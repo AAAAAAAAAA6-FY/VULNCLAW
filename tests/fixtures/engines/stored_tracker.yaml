@@ -1,0 +1,89 @@
+# 存储型漏洞追踪（stored_tracker）fixture —— 语义文档 + DEPTH 口径可见性。
+#
+# oracle_covered 的原因（必读）
+# ---------------------------
+# 本引擎判据依赖两样 yaml fixture **原理上**表达不了的东西：
+#   ① **运行时随机标记**：载荷是 `<i>vstored<hex8></i>`，marker 每次扫描随机生成，
+#      固定响应无法预写它（同类限制见 prototype_pollution / jsonp_hijacking）；
+#   ② **跨请求时序**：必须"注入到 A 端点 → 再从 B 端点回读"才能判定，
+#      而 benchmark 的 fake 是**按 URL 子串匹配的单次请求响应**，不承载跨请求状态。
+#
+# 因此深度覆盖由**单元测试**提供：
+#   tests/test_stored_tracker.py（13 用例，monkeypatch 桩模块级 async_get，
+#   从注入请求的 query 里反解 marker 再按模板构造消费端点响应）。
+#
+# 本文件保留 case 作为**判据与两类误报防线的语义文档**（供人读，不参与打分）。
+oracle_covered: true
+module: vulnclaw.engines.stored_tracker
+class: StoredPayloadTrackerEngine
+engine: stored_tracker
+
+cases:
+  - id: stored_xss_unescaped_tag_echo
+    expect: positive
+    method: check
+    # 注入 <i>MARKER</i> → 消费端点**原样**回显该标签 → HTML 上下文未转义 → High。
+    target: http://127.0.0.1:8090/guestbook
+    responses:
+      /guestbook:
+        status: 200
+        body: '<form action="/guestbook" method="post"><input name="name"></form>'
+      /list:
+        status: 200
+        body: '<div>留言: <i>vstoreddeadbeef</i></div>'
+    evidence_contains: "存储型XSS"
+    reproduction: "curl -s 'http://127.0.0.1:8090/guestbook?name=%3Ci%3Evstoreddeadbeef%3C%2Fi%3E' ; curl -s 'http://127.0.0.1:8090/list'   # 期望 /list 响应中含原样 <i>vstoreddeadbeef</i>"
+
+  - id: escaped_output_is_safe
+    expect: negative
+    method: check
+    # 目标把 <i> 编码为 &lt;i&gt; → tagged 子串匹配不上 → **不报**（关键防误报线）。
+    target: http://127.0.0.1:8090/guestbook
+    responses:
+      /guestbook:
+        status: 200
+        body: '<form action="/guestbook" method="post"><input name="name"></form>'
+      /list:
+        status: 200
+        body: '<div>留言: &lt;i&gt;vstoreddeadbeef&lt;/i&gt;</div>'
+    evidence_contains: ""
+    reproduction: "curl -s 'http://127.0.0.1:8090/list'   # 响应为 &lt;i&gt;...&lt;/i&gt; 形态 → 已编码，不应报存储型 XSS"
+
+  - id: bare_marker_without_tags_is_safe
+    expect: negative
+    method: check
+    # 只回显裸标记（无标签、无报错）→ 不构成可执行上下文 → 不报。
+    target: http://127.0.0.1:8090/search
+    responses:
+      /search:
+        status: 200
+        body: '<div>搜索关键词: vstoreddeadbeef</div>'
+    evidence_contains: ""
+    reproduction: "curl -s 'http://127.0.0.1:8090/search?q=vstoreddeadbeef'   # 纯文本回显不是 XSS 上下文"
+
+  - id: second_order_sqli_error_window
+    expect: positive
+    method: check
+    # 标记与数据库报错特征在同 400 字符窗口内 → 二阶 SQL 注入。
+    target: http://127.0.0.1:8090/guestbook
+    responses:
+      /guestbook:
+        status: 200
+        body: '<form action="/guestbook" method="post"><input name="name"></form>'
+      /report:
+        status: 200
+        body: "<pre>SELECT * FROM t WHERE k='vstoreddeadbeef' You have an error in your SQL syntax;</pre>"
+    evidence_contains: "二阶SQL注入"
+    reproduction: "curl -s 'http://127.0.0.1:8090/guestbook?name=vstoreddeadbeef' ; curl -s 'http://127.0.0.1:8090/report'   # 期望报错窗口内含 marker"
+
+  - id: unrelated_sql_error_far_from_marker
+    expect: negative
+    method: check
+    # 页面既有报错但离标记很远 → 不能算成"我们的输入触发" → 不报（防误报）。
+    target: http://127.0.0.1:8090/report
+    responses:
+      /report:
+        status: 200
+        body: "<pre>You have an error in your SQL syntax</pre>"
+    evidence_contains: ""
+    reproduction: "curl -s 'http://127.0.0.1:8090/report'   # 报错与 marker 不相邻时不应归因于本参数"
