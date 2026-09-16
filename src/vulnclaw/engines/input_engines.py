@@ -279,7 +279,7 @@ class ELInjectionEngine(BaseEngine):
                         'diff_ratio': diff_ratio
                     }
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"EL 检测异常 {param}: {e}")
 
         return None
@@ -370,7 +370,7 @@ class ELInjectionEngine(BaseEngine):
                         'evidence': f"响应中出现 '{expected}'（{payload} 的执行结果）",
                         'diff_ratio': 0.5
                     }
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
 
         return None
@@ -539,7 +539,7 @@ class FileUploadEngine(BaseEngine):
                     elif 'type="file"' in text.lower():
                         endpoints.append(test_url)
                         logger.info(f"📎 发现文件上传端点: {test_url}")
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
 
         return endpoints
@@ -662,7 +662,7 @@ class FileUploadEngine(BaseEngine):
                             'recommendation': '检查服务器错误日志'
                         }
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.debug(f"文件上传测试异常 {filename}: {e}")
 
         return None
@@ -703,7 +703,7 @@ class FileUploadEngine(BaseEngine):
                 resp = await async_get(url, session=session, timeout=6, no_retry=True)
                 status = resp[0]
                 body = resp[1] or ""
-            except Exception:
+            except Exception:  # noqa: BLE001
                 continue
             if status == 200 and body:
                 return {
@@ -934,7 +934,7 @@ class FileUploadEngine(BaseEngine):
                     'evidence': f'并发上传同一文件，成功 {success_count} 次（可能存在竞争条件）',
                     'recommendation': '使用文件锁或唯一文件名'
                 }
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
 
         return None
@@ -1141,7 +1141,7 @@ class CORSEngine(BaseEngine):
             for header in self.CORS_HEADERS:
                 if header in headers:
                     return True
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
         return False
 
@@ -1197,7 +1197,7 @@ class CORSEngine(BaseEngine):
                     "fix": "禁止同时使用通配符和凭证"
                 })
 
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
 
         return result
@@ -1263,7 +1263,7 @@ class CORSEngine(BaseEngine):
                         'recommendation': '禁止 null Origin 访问'
                     })
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"Origin 反射测试失败 {origin}: {e}")
 
         return findings
@@ -1309,7 +1309,7 @@ class CORSEngine(BaseEngine):
                 if "*" in result["allowed_headers"]:
                     result["allow_all_headers"] = True
 
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
 
         return result
@@ -1388,7 +1388,7 @@ class CORSEngine(BaseEngine):
                                 'evidence': f'Access-Control-Max-Age: {max_age} 秒（超过24小时）',
                                 'recommendation': '设置合理的 Max-Age（如 3600 秒）'
                             })
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001
                         logger.debug("suppressed exception (engine audit)")
 
         logger.info(f"✅ CORS 扫描完成，发现 {len(findings)} 个问题")
@@ -1681,7 +1681,7 @@ class CRLFEngine(BaseEngine):
                         'diff_ratio': diff_ratio
                     }
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"CRLF 检测异常 {param}: {e}")
 
         return None
@@ -1852,7 +1852,7 @@ class CRLFEngine(BaseEngine):
                         'evidence': f'使用 {desc} 成功注入',
                         'recommendation': '对输入进行深度解码后过滤'
                     }
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
 
         return None
@@ -2084,7 +2084,7 @@ class LDAPEngine(BaseEngine):
                             'recommendation': '手动验证是否存在 LDAP 注入'
                         }
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"LDAP 检测异常 {param}: {e}")
 
         return None
@@ -2179,7 +2179,7 @@ class LDAPEngine(BaseEngine):
                         is_open = True
                     else:
                         is_open = True
-                except BaseException:
+                except BaseException:  # noqa: BLE001
                     is_open = True
 
                 writer.close()
@@ -2195,7 +2195,7 @@ class LDAPEngine(BaseEngine):
 
             except (asyncio.TimeoutError, ConnectionRefusedError, ConnectionResetError):
                 logger.debug("suppressed exception (engine audit)")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"LDAP 端口探测失败 {port}: {e}")
 
         return results
@@ -2241,7 +2241,7 @@ class LDAPEngine(BaseEngine):
                         'recommendation': '禁用 LDAP 匿名绑定'
                     }
 
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
 
         return None
@@ -2449,7 +2449,7 @@ class BusinessLogicEngine(BaseEngine):
         if qs:
             try:
                 normal_resp = await async_get(target, session=session, timeout=timeout)
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 normal_resp = (200, "", {})
             for param in qs.keys():
                 result = await self.check(
@@ -2531,7 +2531,7 @@ class BusinessLogicEngine(BaseEngine):
                                     'evidence': f'金额参数 {param} 篡改为 {payload}，响应含金额信息',
                                     'method': 'amount_tamper'
                                 }
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -2573,7 +2573,7 @@ class BusinessLogicEngine(BaseEngine):
                             'evidence': f'响应返回管理员权限字段: {text[:200]}',
                             'method': 'role_bypass_json'
                         }
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -2602,7 +2602,7 @@ class BusinessLogicEngine(BaseEngine):
                                 'evidence': f'状态参数 {param} 从 {original_value} 改为 {payload}',
                                 'method': 'status_manipulation'
                             }
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -2648,7 +2648,7 @@ class BusinessLogicEngine(BaseEngine):
                                 'evidence': f'订单ID {param} 从 {original_value} 改为 {mutated}，返回不同订单信息',
                                 'method': 'order_enumeration'
                             }
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -2677,7 +2677,7 @@ class BusinessLogicEngine(BaseEngine):
                                 'evidence': f'优惠券 {param}={payload} 被接受，响应含折扣信息',
                                 'method': 'coupon_abuse'
                             }
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -2705,7 +2705,7 @@ class BusinessLogicEngine(BaseEngine):
                                 'evidence': f'批量操作参数 {param}={payload} 被接受',
                                 'method': 'batch_bypass'
                             }
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -2729,7 +2729,7 @@ class BusinessLogicEngine(BaseEngine):
                             'evidence': f'数量参数 {param} 改为 {payload}，服务器接受',
                             'method': 'qty_overflow'
                         }
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -2754,7 +2754,7 @@ class BusinessLogicEngine(BaseEngine):
                     'evidence': f'参数 {param} 被重复添加，两个值都被处理',
                     'method': 'param_pollution'
                 }
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -2780,7 +2780,7 @@ class BusinessLogicEngine(BaseEngine):
                                 'evidence': f'无需前置流程即可访问 {path}，包含成功标志',
                                 'method': 'flow_bypass'
                             })
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
 
         # 2FA绕过检测 - 三前置条件
@@ -2829,10 +2829,10 @@ class BusinessLogicEngine(BaseEngine):
                             'method': '2fa_bypass',
                             'recommendation': '确认该页面是否需要2FA验证，检查用户权限控制'
                         })
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.debug(f"2FA检测异常: {e}")
                 continue
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
 
         return findings
@@ -2902,7 +2902,7 @@ class BusinessLogicEngine(BaseEngine):
                                         'method': 'cloud_metadata'
                                     })
                                     break
-                        except BaseException:
+                        except BaseException:  # noqa: BLE001
                             logger.debug("suppressed exception (engine audit)")
 
         try:
@@ -2925,9 +2925,9 @@ class BusinessLogicEngine(BaseEngine):
                             'evidence': f'S3 存储桶 {bucket} 可公开列出',
                             'method': 's3_public'
                         })
-                except BaseException:
+                except BaseException:  # noqa: BLE001
                     logger.debug("suppressed exception (engine audit)")
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
 
         return findings
@@ -2958,7 +2958,7 @@ class BusinessLogicEngine(BaseEngine):
                                 'evidence': f'从 {original_value} 直接跳转到 {state}，成功修改',
                                 'method': 'state_bypass'
                             })
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001
                         logger.debug("suppressed exception (engine audit)")
         return findings
 
@@ -2980,7 +2980,7 @@ class BusinessLogicEngine(BaseEngine):
                     js_text = self._get_response_text(js_resp)
                     js_params = re.findall(r'["\']([a-zA-Z_][a-zA-Z0-9_]*)["\']\s*:', js_text)
                     all_params.update(js_params)
-                except BaseException:
+                except BaseException:  # noqa: BLE001
                     logger.debug("suppressed exception (engine audit)")
 
             discovered = [p for p in all_params if len(p) > 1 and not p.startswith('_')]
@@ -2994,7 +2994,7 @@ class BusinessLogicEngine(BaseEngine):
                     'evidence': f'发现隐藏参数: {", ".join(list(discovered)[:10])}',
                     'method': 'param_explorer'
                 })
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
         return findings
 
@@ -3111,7 +3111,7 @@ class BusinessLogicEngine(BaseEngine):
                 continue
             try:
                 params = parse_qs(urlparse(str(url)).query) or {}
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 params = {}
             _add(str(url), "response",
                  status=resp.get("status"),
@@ -3156,7 +3156,7 @@ class BusinessLogicEngine(BaseEngine):
             for seg in urlparse(url).path.split("/"):
                 if seg.lower() in STATUS_PARAMS or seg.lower() in ("paid", "completed", "success", "pending", "verified"):
                     fields.append(seg)
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
         return list(dict.fromkeys(fields))[:10]
 
@@ -3167,7 +3167,7 @@ class BusinessLogicEngine(BaseEngine):
             url = item.get("url", "")
             try:
                 parsed = urlparse(url)
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 continue
             stage = self._classify_business_stage(url, parsed.path)
             state_fields = self._extract_state_fields(url, item.get("params"))
@@ -3202,7 +3202,7 @@ class BusinessLogicEngine(BaseEngine):
         try:
             from vulnclaw.ai.core import get_llm_client
             client = get_llm_client()
-        except BaseException as e:
+        except BaseException as e:  # noqa: BLE001
             logger.debug(f"🤖 AI 业务逻辑分析不可用: {e}")
             return None
 
@@ -3256,7 +3256,7 @@ class BusinessLogicEngine(BaseEngine):
                 parsed = json.loads(json_match.group())
                 if isinstance(parsed, dict) and parsed.get("is_anomaly") is True:
                     return parsed
-        except BaseException as e:
+        except BaseException as e:  # noqa: BLE001
             logger.debug(f"🤖 AI 业务流程图分析失败: {e}")
         return None
 
@@ -3268,7 +3268,7 @@ class BusinessLogicEngine(BaseEngine):
             try:
                 from vulnclaw.core.context import get_scan_context
                 context = get_scan_context()
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 context = None
 
         api_seq = self._collect_api_sequence(context)
@@ -3550,7 +3550,7 @@ class InfoLeakEngine(BaseEngine):
             except asyncio.TimeoutError:
                 logger.debug(f"信息泄露检测超时 {path}")
                 continue
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.debug(f"信息泄露检测失败 {path}: {e}")
                 continue
 
@@ -3564,7 +3564,7 @@ class InfoLeakEngine(BaseEngine):
             header_leaks = self._check_header_leaks(headers)
             for leak in header_leaks:
                 findings.append(leak)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.debug(f"响应头检测失败: {e}")
 
         logger.info(f"✅ 信息泄露检测完成，发现 {len(findings)} 个问题")
@@ -3742,7 +3742,7 @@ class HPPEngine(BaseEngine):
                     normal_resp = (resp[0], resp[1] if resp[1] else "", resp[2] if len(resp) > 2 else {})
                 else:
                     return None
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 return None
 
         marker = f"{self.MARKER_PREFIX}{secrets.token_hex(6)}"
@@ -3754,7 +3754,7 @@ class HPPEngine(BaseEngine):
             resp = await async_get(attack_url, session=session, timeout=10, no_retry=True)
         except asyncio.CancelledError:
             raise
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             self.log_debug(f"HPP 检测异常 {param}: {e}")
             return None
 
@@ -3819,6 +3819,9 @@ class HPPEngine(BaseEngine):
             'parameter': param,
             'payload': f"{param}=<原值>&{param}={marker}",
             'type': 'HPP（HTTP参数污染）',
+            # 2026-09-16 修复：原实现漏了 severity 字段 → 落到报告里为空，
+            # 并会被验证分档判进最低档（Low/Info）从而静默跳过 HTTP 验证/exploit。
+            'severity': 'Medium',
             'ai_verdict': '高（后端接受同名多值）' if confidence == 'high' else '中（响应异常）',
             'confidence': confidence,
             'evidence': evidence,

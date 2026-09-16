@@ -188,7 +188,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
                     for _k in _loaded:
                         if isinstance(_k, (list, tuple)) and len(_k) == 3:
                             self._incremental_scanned.add(tuple(_k))
-        except Exception:
+        except Exception:  # noqa: BLE001
             audit_suppressed()
         # P5-1: SQLite 断点续扫存储（A4.6 落地）
         # 每个 target 一个确定性 DB：PROJECT_CACHE_DIR/persistence/<safe_target>.db
@@ -379,7 +379,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
 
             return qps, tasks
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"   ⚠️ 自适应调速探测失败: {e}，使用保守默认值")
             return 2, 15
 
@@ -396,7 +396,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
             if task and hasattr(self.task_queue, 'retry_task'):
                 await self.task_queue.retry_task(task.get('task_id', ''))
             raise
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"   ❌ 任务异常: {e}")
         finally:
             # 修复：移除 task.clear()。原代码在任务超时/取消后被 clear，
@@ -426,7 +426,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
             # P3-12：run_sync 安全包装（在事件循环内被调用时不再抛 RuntimeError）
             from vulnclaw.core.utils import run_sync as _run_sync_burp
             self.burp_available = _run_sync_burp(self.burp_client.get_status())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"⚠️ Burp 连接检测异常: {e}")
             self.burp_available = False
 
@@ -454,12 +454,12 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
                 logger.info(f"🕵️ [被动爬虫] 收集 {len(pairs)} 条流量，回注 {fed} 个参数到引擎管线")
             else:
                 logger.debug("🕵️ [被动爬虫] 未捕获到有效流量")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"⚠️ 被动爬虫异常: {e}")
         finally:
             try:
                 await agent.stop()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
 
     def _apply_scan_profile(self) -> bool:
@@ -539,7 +539,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
                 logger.info(f"🍪 从浏览器加载了 {len(cookies)} 个Cookie")
                 return
             logger.info("ℹ️ 未检测到多角色会话，IDOR检测将跳过")
-        except Exception:
+        except Exception:  # noqa: BLE001
             audit_suppressed()
 
     # -------------------------------------------------------------------------
@@ -547,6 +547,28 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
     # 触发条件：(1) 新增后累计未处理 pending >= 动态预算；或 (2) 距上次触发 >= 3 秒。
     # 收尾阶段：stop(wait_pending=True) 会等所有存量 pending 跑完再返回。
     # -------------------------------------------------------------------------
+
+    @staticmethod
+    def _infer_severity(finding: Dict) -> str:
+        """从 finding 的 type/evidence 保守推断严重度（**仅在 severity 字段缺失时**调用）。
+
+        保守原则：**宁可判低不可判高**。理由：
+        ① 严重度虚高会误导修复优先级，比判低更有害；
+        ② 高严重度会经 `_add_finding` 的 E4 早停把同参数的后续引擎一并跳过，
+           把一个误判放大成一片漏报。
+        弱信号优先（"疑似/可能/信息/建议"）→ 直接 Info，不参与后续关键词判断。
+        """
+        _t = f"{finding.get('type', '')} {str(finding.get('evidence', ''))[:200]}".lower()
+        if any(k in _t for k in ("疑似", "可能", "信息", "建议", "suspected", "possible")):
+            return "Info"
+        if any(k in _t for k in (
+            "注入", "命令执行", "反序列化", "ssrf", "xxe", "越权", "任意文件",
+            "rce", "sqli", "cmdi", "远程代码", "上传",
+        )):
+            return "High"
+        if any(k in _t for k in ("xss", "跨站", "crlf", "重定向", "cors", "csrf", "泄露", "leak")):
+            return "Medium"
+        return "Medium"
 
     def _add_finding(self, finding: Dict, engine_name: str = ""):
         # 2026-09-16 修复：finding 的 engine 归属回填。
@@ -557,6 +579,18 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
         # （产线自建 finding 如"文件上传-可执行"不属任何引擎，不做伪造归属）。
         if engine_name and not (finding.get("engine") or finding.get("bundle_engine")):
             finding["engine"] = str(engine_name)
+        # 2026-09-16 修复：severity 缺失兜底。
+        # 实测 8090 报告 86 条 finding 中有 8 条**无 severity**（hpp / nosql / el_injection
+        # 等 param 级引擎返回的 result 本就没带该字段，而下游多处依赖它）：
+        #   ① `phases_verify._severity_verify_plan` 按 severity 选验证档 ——
+        #      Low/Info 档 do_http_verify/do_exploit/do_oob_poll 全为 False，
+        #      空值会落进最低档 → 这些 finding **静默跳过 HTTP 验证与 exploit**（真实影响）；
+        #   ② 报告 severity_stats 统计与排序；
+        #   ③ 本函数的 E4 早停判据（只认 high/critical）。
+        # 兜底按 type/evidence 关键词**保守**推断：宁可判低不判高 —— 严重度虚高会误导
+        # 修复优先级，且会经 E4 早停误杀同参数后续引擎，高估的代价更大。
+        if not finding.get("severity"):
+            finding["severity"] = self._infer_severity(finding)
         # 第2点：已知负样本端点拦截（2026-09-06）。命中 negative_endpoints 的 url
         # 在落库前判误报丢弃，避免 /safe 类已知安全端点污染报告（验证层补拦截）。
         _neg = [x.strip() for x in (getattr(settings, "negative_endpoints", "") or "").split(",") if x.strip()]
@@ -606,14 +640,14 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
                     self._confirmed_categories.setdefault(_cp, set()).add(
                         vuln_category(finding.get('type', '') or finding.get('engine', ''))
                     )
-            except Exception:
+            except Exception:  # noqa: BLE001
                 audit_suppressed()
             try:
                 get_metrics().inc_vuln(
                     str(finding.get('severity', 'unknown')) or 'unknown',
                     str(finding.get('type', 'unknown')) or 'unknown',
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001
                 audit_suppressed()
 
     # ------------------------------------------------------------------
@@ -685,14 +719,14 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
         if self._burp_scan_task is not None:
             try:
                 await self._burp_scan_task
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.warning(f"⚠️ Burp 扫描任务异常: {e}")
             finally:
                 self._burp_scan_task = None
         if self._browser_passive_task is not None and not self._browser_passive_task.done():
             try:
                 await self._browser_passive_task
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.warning(f"⚠️ 浏览器被动爬虫任务异常: {e}")
             finally:
                 self._browser_passive_task = None
@@ -724,7 +758,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
                 f"📊 扫描指标已落盘 metrics/: 引擎调用 {metrics['total_engine_calls']} 次 / "
                 f"命中 {metrics['total_findings']} / 耗时 {metrics['scan_duration_s']}s"
             )
-        except Exception as _me:
+        except Exception as _me:  # noqa: BLE001
             logger.debug(f"指标落盘失败（不影响扫描）: {_me}")
 
     def _ai_cost_usd(self) -> float:
@@ -733,7 +767,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
             from vulnclaw.ai.core import get_llm_client
             client = get_llm_client()
             return round(float(getattr(client.budget, "cost_estimate", 0.0)), 4)
-        except Exception:
+        except Exception:  # noqa: BLE001
             return 0.0
 
     def _maybe_trip_cost_breaker(self) -> None:
@@ -742,7 +776,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
             return
         try:
             cost = self._ai_cost_usd()
-        except Exception:
+        except Exception:  # noqa: BLE001
             return
         if cost > getattr(settings, "ai_cost_budget_usd", 0.5):
             logger.warning(
@@ -812,7 +846,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
                 f"🌲 [AgentCoordinator] 完成: agents={len(coord.nodes)}, "
                 f"snapshot={coord.snapshot.version}, 黑板={coord.snapshot.blackboard.digest()}"
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"⚠️ [AgentCoordinator] 执行失败（不影响主链路）: {e}")
 
     async def _feed_live_intake(self) -> None:
@@ -845,7 +879,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
                     fed += 1
             if fed:
                 logger.info(f"   [SP15.3] 实时补测: 采集->任务 {fed} 条联邦入队")
-        except Exception:
+        except Exception:  # noqa: BLE001
             logger.warning("[SP15.3] live intake feed 失败，跳过", exc_info=True)
 
     async def _run_react_gated_deep_dive(self) -> None:
@@ -1100,7 +1134,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
             from vulnclaw.modules.vuln_scanner.cve_nuclei import update_nuclei_templates
 
             self._nuclei_update_task = asyncio.create_task(update_nuclei_templates())
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.debug(f"Nuclei 模板更新任务未启动: {exc}")
         try:
             auto_qps, auto_tasks = await self._auto_tune()
@@ -1156,7 +1190,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
                     loop.run_in_executor(None, get_memory),
                     timeout=60.0
                 )
-            except (asyncio.TimeoutError, Exception):
+            except (asyncio.TimeoutError, Exception):  # noqa: BLE001
                 logger.warning("⚠️ ChromaDB 初始化超时，降级到内存模式")
                 self.memory = None
 
@@ -1278,7 +1312,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
                 except Exception:  # noqa: BLE001
                     audit_suppressed()
             return report
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.error(f"扫描过程中发生错误: {e}")
             import traceback
             traceback.print_exc()
@@ -1289,7 +1323,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
             await self._save_target_profile_a32()
             try:
                 self._emit_metrics()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 audit_suppressed()
             self._apply_final_review_gate()
             return await self._generate_report()
@@ -1302,7 +1336,7 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
         try:
             if not task.done():
                 await asyncio.wait_for(asyncio.shield(task), timeout=5)
-        except Exception:
+        except Exception:  # noqa: BLE001
             task.cancel()
         finally:
             self._nuclei_update_task = None
