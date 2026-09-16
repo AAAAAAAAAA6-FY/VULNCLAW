@@ -548,6 +548,70 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
     # 收尾阶段：stop(wait_pending=True) 会等所有存量 pending 跑完再返回。
     # -------------------------------------------------------------------------
 
+    async def _run_correlate_block(self) -> None:
+        """AI 跨引擎关联（correlate）—— 把已验证发现串成攻击链，产出链级 finding。
+
+        查证实证（2026-09-16）：本项目原有的"关联"**只有确定性规则** ——
+        `phases_executor._run_chain_router` 按 `f["type"]` 字符串匹配串两条硬编码链，
+        `planning/planner` 是确定性后向搜索；**AI 语义关联为零**。
+        本方法补上该层：让 LLM 判断"哪些发现组合起来危害更大"（报告定级与 SRC
+        审核都按此口径）。
+
+        与 chain_router 的边界：chain_router 产出**可执行的后续动作**（去实测）；
+        本方法产出**危害聚合的链级陈述**（供人读、供定级）。互补不替代。
+
+        fail-open：模块缺失 / 关联异常 / LLM 不可用 → 只记 debug，绝不影响报告落盘。
+        """
+        try:
+            from vulnclaw.ai.v100.correlate import correlate_findings
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[correlate] 模块不可用，跳过: {exc}")
+            return
+        _chains: List[Dict] = []
+        try:
+            _chains = await self._run_phase_timeboxed("verify", correlate_findings(self)) or []
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[correlate] 关联失败（不影响报告）: {exc}")
+            return
+        _added = 0
+        for ch in _chains:
+            try:
+                self._add_finding(ch)
+                _added += 1
+            except Exception:  # noqa: BLE001
+                audit_suppressed()
+        if _added:
+            logger.info(f"   🔗 [correlate] AI 关联产出 {_added} 条链级 finding（verdict=likely 待人工复核）")
+
+    async def _run_narrate_block(self) -> None:
+        """AI 报告叙述（narrate）—— 为高价值发现补 impact / remediation_ai / narrative。
+
+        查证实证（2026-09-17）：报告的"修复建议"来自**静态映射表**
+        （`phases_report._match_cwe` → `v.setdefault("remediation", list(suggestions))`），
+        且**完全没有 `impact` 字段** —— 危害描述散落在各引擎硬编码的中文串里。
+        而"能读/改什么数据、能做哪些操作"正是 SRC 审核与修复优先级判断的依据。
+
+        两条纪律写进实现（见 `ai/v100/narrate.py`）：
+        ① **只对高价值发现做**（默认 Critical/High）—— 实测报告 76% 是 Info，
+           给它们写叙述是纯烧钱；
+        ② **绝不覆盖 `remediation`** —— 引擎作者写的修复建议通常比通用 AI 输出更准确；
+           AI 结果写进独立的 `remediation_ai` 供人决定是否采纳。
+
+        fail-open：模块缺失 / 无高价值发现 / LLM 异常 → 只记 debug，绝不影响报告落盘。
+        """
+        try:
+            from vulnclaw.ai.v100.narrate import narrate_findings
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[narrate] 模块不可用，跳过: {exc}")
+            return
+        try:
+            n = await narrate_findings(self)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[narrate] 生成失败（不影响报告）: {exc}")
+            return
+        if n:
+            logger.info(f"   ✍️ [narrate] 已为 {n} 条高价值发现补充业务化危害与修复建议")
+
     @staticmethod
     def _infer_severity(finding: Dict) -> str:
         """从 finding 的 type/evidence 保守推断严重度（**仅在 severity 字段缺失时**调用）。
@@ -1270,6 +1334,21 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
             async with self._stage("verify"):
                 # SH17.1：verify 阶段预算（settings.phase_timeout_verify_s），超时保留原始 findings
                 await self._run_phase_timeboxed("verify", self._run_verify_block())
+
+            # AI 跨引擎关联（correlate，2026-09-16）：把「已确认」的发现串成攻击链。
+            # 位置刻意放在 verify 之后、report 之前：
+            #   - verify 之后 —— 只串已确认（verdict=confirm）的发现，避免把误报串成链
+            #     把危害放大到不可信；
+            #   - report 之前 —— 链级 finding 才能进报告。
+            # **不注册为独立 stage**：`_STAGES` 的索引被 P5-1 续扫按数字比较
+            # （`idx <= self._resume_stage_index`），中间插入会让旧 checkpoint 错位。
+            await self._run_correlate_block()
+
+            # AI 报告叙述（narrate）：为高价值发现补 impact / remediation_ai / narrative。
+            # 查证实证：报告原"修复建议"是静态 CWE 映射表套模板，且**完全没有 impact 字段**。
+            # 顺序：correlate 之后（链级 finding 也能被覆盖）、report 之前（写进报告）；
+            # 同样不注册 stage（保护 P5-1 续扫的 stage 索引数字比较语义）。
+            await self._run_narrate_block()
 
             self._force_gc()
             await self._finalize_nuclei_update()
