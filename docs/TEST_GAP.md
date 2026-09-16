@@ -5,10 +5,10 @@
 > 引擎覆盖 = 引擎注册名是否在任何测试文件中被提到（粗略但足以定位 gap）。
 > 注意：这里统计静态引擎定义；继承名称、模块常量名称或动态注册可能不在 静态表中。运行时实例化/启用数量以扫描报告的 `engine_inventory` 为准。
 
-- 测试文件：**179** 个
-- 测试函数：**2530** 个
-- 引擎总数：**86** ｜ 有测试提及：**86** ｜ **未被提及：0**
-- 深度覆盖（DEPTH）：**86** 个引擎有 evidence+reproduction 深度断言（口径：pytest `*_deep_*` 测试含 evidence/payload 断言，或 fixture 正例带非空 `evidence_contains`+`reproduction`）
+- 测试文件：**186** 个
+- 测试函数：**2630** 个
+- 引擎总数：**87** ｜ 有测试提及：**87** ｜ **未被提及：0**
+- 深度覆盖（DEPTH）：**87** 个引擎有 evidence+reproduction 深度断言（口径：pytest `*_deep_*` 测试含 evidence/payload 断言，或 fixture 正例带非空 `evidence_contains`+`reproduction`）
 
 ## 关键模块覆盖
 
@@ -61,9 +61,11 @@
 | test_engines_offline_oracle.py | 23 |
 | test_plan_e.py | 23 |
 | test_request_feed.py | 23 |
+| test_correlate.py | 22 |
 | test_instructions.py | 22 |
 | test_p3_longterm.py | 22 |
 | test_target_lab.py | 22 |
+| test_identity_pairs.py | 21 |
 | test_sprint3.py | 21 |
 | test_tool_wiring_regressions.py | 21 |
 | test_asset_surface.py | 20 |
@@ -73,6 +75,7 @@
 | test_burp_integration.py | 18 |
 | test_dag_fault_injection.py | 18 |
 | test_helm_chart.py | 18 |
+| test_narrate.py | 18 |
 | test_risk_propagation.py | 18 |
 | test_supply_chain.py | 18 |
 | test_symbolic_executor.py | 18 |
@@ -111,6 +114,7 @@
 | test_interop_api.py | 13 |
 | test_sequence_engines.py | 13 |
 | test_sp17_callgraph_cross.py | 13 |
+| test_stored_tracker.py | 13 |
 | test_unit_rate_limiter.py | 13 |
 | test_biz_oracle.py | 12 |
 | test_oob_evidence.py | 12 |
@@ -132,6 +136,7 @@
 | test_sp23_tier_router.py | 10 |
 | test_stage_tools.py | 10 |
 | test_unit_bundle_parse.py | 10 |
+| test_ai_probe_wiring.py | 9 |
 | test_asset_profile.py | 9 |
 | test_bandit_flywheel.py | 9 |
 | test_business_ir_core.py | 9 |
@@ -139,12 +144,14 @@
 | test_detection_line1.py | 9 |
 | test_io_cli.py | 9 |
 | test_llm_cache.py | 9 |
+| test_oob_selfhost.py | 9 |
 | test_plan_d.py | 9 |
 | test_playbook.py | 9 |
 | test_z24_oob_evidence.py | 9 |
 | test_budget_wiring.py | 8 |
 | test_business_ir_flow.py | 8 |
 | test_core_registry.py | 8 |
+| test_d11_orphan_spy.py | 8 |
 | test_dns_rebinding.py | 8 |
 | test_instruction_auth.py | 8 |
 | test_integration_smoke.py | 8 |
