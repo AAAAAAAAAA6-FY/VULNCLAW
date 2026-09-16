@@ -168,6 +168,15 @@ class Settings(BaseSettings):
     # 供人决定是否采纳）；只对 Critical/High 做（实测报告 76% 是 Info，写叙述是烧钱）；
     # 严格校验 type 精确命中（防把建议安到别的漏洞上）；fail-open。
     ai_narrate_enabled: bool = Field(True, alias="AI_NARRATE_ENABLED")
+    # AI 战术预判允许"真删"的引擎比例上限（2026-09-17）。
+    # 原实现把 skip_engines 降级成"只降分不删"，AI 实际无权删引擎；改为真删后
+    # 必须有上限：prompt 只给 AI 看前 20 个引擎，若全判 skip 会直接打塌覆盖面。
+    # P0 核心引擎由代码硬保护（永不删），不占用本比例。
+    ai_skip_max_ratio: float = Field(0.3, alias="AI_SKIP_MAX_RATIO")
+    # XSS DOM 型静态特征扫描（2026-09-17 接线 `detect_dom_xss`）。
+    # 纯静态 JS 特征匹配 → 产出 severity=Medium/confidence=low 的**线索**（非实锤）；
+    # 同一 URL 只分析一次。误报较高，对噪音敏感的场景可关闭。
+    xss_dom_static_scan: bool = Field(True, alias="XSS_DOM_STATIC_SCAN")
     # 默认模型池（AI_MODELS 未配置时使用；模型名支持 1/2/4/5 别名或全名，任意数量）
     DEFAULT_AI_MODEL_CODES: List[str] = ["1", "2", "4", "5"]
     # AI 档位（AI_MODE）：0~4 五种模式
@@ -1023,7 +1032,7 @@ class Settings(BaseSettings):
                 parsed = json.loads(v_clean)
                 if isinstance(parsed, list):
                     return parsed
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 pass
             items = [m.strip() for m in v.split(",") if m.strip()]
             return items
@@ -1038,7 +1047,7 @@ class Settings(BaseSettings):
                 parsed = json.loads(v_clean)
                 if isinstance(parsed, list):
                     return parsed
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 pass
             return []
         return v
@@ -1057,7 +1066,7 @@ class Settings(BaseSettings):
                 v_clean = re.sub(r',\s*([}\]])', r'\1', v_clean)
                 try:
                     return json.loads(v_clean)
-                except BaseException:
+                except BaseException:  # noqa: BLE001
                     return {}
         return v
 
@@ -1068,7 +1077,7 @@ class Settings(BaseSettings):
             v_clean = re.sub(r',\s*([}\]])', r'\1', v)
             try:
                 return json.loads(v_clean)
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 return {}
         return v
 
@@ -1085,7 +1094,7 @@ class Settings(BaseSettings):
             if s.startswith("["):
                 try:
                     data = json.loads(s)
-                except BaseException:
+                except BaseException:  # noqa: BLE001
                     data = None
                 if isinstance(data, list):
                     return [str(x).strip() for x in data if str(x).strip()]

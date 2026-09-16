@@ -146,7 +146,7 @@ class XSSEngine(BaseEngine):
                     normal_resp = (resp[0], resp[1] if resp[1] else "", resp[2] if len(resp) > 2 else {})
                 else:
                     return None
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 return None
 
         if isinstance(normal_resp, tuple):
@@ -158,6 +158,13 @@ class XSSEngine(BaseEngine):
         is_static = kwargs.get('is_static', False)
 
         if not await self._is_param_reflected(url, param, normal_resp, parsed_query, session):
+            # 无反射 → 反射型不成立；但 **DOM 型仍可能成立**（2026-09-17 接线）。
+            # 这是 `detect_dom_xss`（此前零调用点）唯一合理的触发位置：
+            # 它在反射型没有结论时补一条"静态特征线索"（severity=Medium、confidence=low，
+            # 明确标注需人工复核），而不是把 DOM 型 XSS 整类留成零覆盖。
+            _dom = await self._maybe_dom_xss(url, param, normal_resp)
+            if _dom:
+                return _dom
             self.log_debug(f"参数 {param} 无反射，跳过 XSS 检测")
             return None
 
@@ -191,7 +198,7 @@ class XSSEngine(BaseEngine):
                         )
                         if result:
                             return result
-                except BaseException:
+                except BaseException:  # noqa: BLE001
                     logger.debug("suppressed exception (engine audit)")
 
             result = await self._test_xss_payload(
@@ -244,7 +251,7 @@ class XSSEngine(BaseEngine):
         try:
             resp = await async_get(attack_url, session=session, timeout=settings.timeout, no_retry=True)
             _status, text, _ = await _parse_response(resp)
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             return "body"
         text = text or ""
         if 'vz7q9m2k' not in text:
@@ -344,7 +351,7 @@ class XSSEngine(BaseEngine):
                     'diff_ratio': diff_ratio
                 }
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             self.log_debug(f"XSS 检测异常 {param}: {e}")
 
         return None
@@ -370,7 +377,7 @@ class XSSEngine(BaseEngine):
                 if rs is None:
                     return False
                 res = await rs.render_for_dialog_ex(attack_url)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             self.log_debug(f"XSS 浏览器验证异常: {e}")
             return False
         if res is None:
@@ -422,7 +429,7 @@ class XSSEngine(BaseEngine):
                     return True
 
             return False
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             return True
 
     def _locate_reflection_context(self, text: str, payload: str) -> str:
@@ -459,7 +466,7 @@ class XSSEngine(BaseEngine):
                 if re.match(r"<\s*[a-zA-Z0-9-]*$", between):
                     return "tag"
             return "body"
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             return "body"
 
     def _is_xss_reflected(self, text: str, payload: str) -> bool:
@@ -554,6 +561,64 @@ class XSSEngine(BaseEngine):
                     end = min(len(text), idx + 50)
                     return text[start:end]
         return "检测到JS执行特征"
+
+    async def _maybe_dom_xss(self, url: str, param: str, normal_resp) -> Optional[Dict]:
+        """DOM 型 XSS 的**静态特征**探测（接线，2026-09-17）。
+
+        背景：`detect_dom_xss` 早已实现（静态提取 `<script>`/事件处理器/`javascript:`
+        → 匹配 `DOM_XSS_PATTERNS` + 危险函数 + 用户输入流），但**全项目零调用点**
+        —— 属"已实现但悬空"的能力，DOM 型 XSS 长期零覆盖。
+
+        接线策略（三条保守约束）：
+        ① 只在**反射型未命中之后**尝试：有真反射的结论更强，不必再叠加静态特征；
+        ② **同一 URL 只分析一次**（`_dom_checked` 缓存）：一个页面 N 个参数的静态特征
+           结论完全相同，重复分析纯浪费；
+        ③ **严重度压到 Medium 且 confidence=low**：静态匹配无法区分"危险 sink 确实
+           接了外部输入"与"代码里恰好有个 eval"——真正的实锤要靠浏览器验证
+           （`_verify_xss_browser`，但它需要具体 payload 触发），故这里只作线索上报。
+        """
+        try:
+            if not getattr(settings, "xss_dom_static_scan", True):
+                return None
+            _seen = getattr(self, "_dom_checked", None)
+            if _seen is None:
+                _seen = set()
+                self._dom_checked = _seen
+            _key = str(url or "")
+            if not _key or _key in _seen:
+                return None
+            _seen.add(_key)
+            if not isinstance(normal_resp, tuple) or len(normal_resp) < 2:
+                return None
+            try:
+                _ct = str((normal_resp[2] or {}).get("Content-Type", "") or "")
+            except Exception:  # noqa: BLE001
+                _ct = ""
+            _html = str(normal_resp[1] or "")
+            if _ct and "html" not in _ct.lower():
+                return None          # 非 HTML 响应不做 DOM 分析
+            if len(_html) < 200:
+                return None          # 太短，不可能含有效 JS
+            hits = await self.detect_dom_xss(url, _html, None)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"suppressed exception (engine audit): {exc}")
+            return None
+        if not hits:
+            return None
+        # 只取第一条：同一页面命中的多个"静态特征"本质是同一个根因，避免刷屏。
+        f = dict(hits[0])
+        f["parameter"] = ""
+        f["severity"] = "Medium"
+        f["confidence"] = "low"
+        f["evidence"] = (
+            f"{f.get('evidence', '')}（**静态特征**：页面 JS 中存在危险 sink 与用户输入流的"
+            f"组合迹象；未经浏览器验证，需人工复核是否真能被外部输入触发）"
+        )
+        f["remediation"] = (
+            "① 不要把 location/hash/Storage 等可控来源直接写入 innerHTML / document.write / eval；"
+            "② 需要富文本时使用白名单净化（DOMPurify）；③ 用 Trusted Types + CSP 从平台侧封堵 DOM sink。"
+        )
+        return f
 
     async def detect_dom_xss(
         self,
@@ -812,7 +877,7 @@ class SQLiEngine(BaseEngine):
                     return (status, text, headers)
                 else:
                     return (200, "", {})
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.debug(f"获取正常响应失败: {e}")
         return None
 
@@ -900,7 +965,7 @@ class SQLiEngine(BaseEngine):
                             return db_type, True
                 else:
                     _unhelpful += 1
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
 
         logger.debug(f"[{self.name}] 数据库指纹识别失败，返回 Unknown")
@@ -986,7 +1051,7 @@ class SQLiEngine(BaseEngine):
                 try:
                     new_val = str(int(last) + 1 if last.isdigit() else 1)
                     return payload.replace(last, new_val, -1)
-                except BaseException:
+                except BaseException:  # noqa: BLE001
                     logger.debug("suppressed exception (engine audit)")
         # 准确率修复：无法构造"真逆"时返回 None，而不是返回 "'"。
         # 旧版对单引号/双引号探测 payload 返回 "'" 作 B 样本，A/B 变成
@@ -1023,7 +1088,7 @@ class SQLiEngine(BaseEngine):
         try:
             await async_get(url, session=session, timeout=3, no_retry=True)
             baseline_rtt = time.time() - baseline_start
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             baseline_rtt = 0.5
         threshold = baseline_rtt + 1.0
 
@@ -1085,7 +1150,7 @@ class SQLiEngine(BaseEngine):
                 return True, diff
             return False, diff
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.debug(f"时间盲注验证异常: {e}")
             return False, 0.0
 
@@ -1111,7 +1176,7 @@ class SQLiEngine(BaseEngine):
                     normal_resp = (resp[0], resp[1] if resp[1] else "", resp[2] if len(resp) > 2 else {})
                 else:
                     return None
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 return None
 
         _normal_status, _normal_text = normal_resp[0], normal_resp[1] if normal_resp[1] else ""
@@ -1192,7 +1257,7 @@ class SQLiEngine(BaseEngine):
                     if _has_diff:
                         _any_signal = True
                         break
-                except Exception:
+                except Exception:  # noqa: BLE001
                     continue
 
             if not _any_signal:
@@ -1377,7 +1442,7 @@ class SQLiEngine(BaseEngine):
                                         f"参数 {param} A/B 数字骨架一致且数字令牌不同，"
                                         f"判定无特征布尔差异成立"
                                     )
-                            except BaseException:
+                            except BaseException:  # noqa: BLE001
                                 logger.debug("suppressed exception (engine audit)")
                         if ab_result.get('verified', False):
                             # 准确率修复（纯回显/echo 接口）：这类接口把任意输入原样返回，
@@ -1402,13 +1467,13 @@ class SQLiEngine(BaseEngine):
                                             f"判定纯回显噪声，按 fail-closed 不报布尔盲注"
                                         )
                                         return None
-                            except BaseException:
+                            except BaseException:  # noqa: BLE001
                                 logger.debug("suppressed exception (engine audit)")
                             # ⑧ 第二层补充：A/B逆命题通过后，重放攻击请求做稳定性复核，
                             #    防止一次性抖动通过A/B（SPA/CDN随机差异）
                             try:
                                 rresp = await async_get(attack_url, session=session, timeout=timeout, no_retry=True)
-                            except BaseException:
+                            except BaseException:  # noqa: BLE001
                                 rresp = None
                             if isinstance(rresp, tuple) and len(rresp) >= 2:
                                 r_status, r_text = rresp[0], rresp[1] or ""
@@ -1512,7 +1577,7 @@ class SQLiEngine(BaseEngine):
                                     (bresp[0], self.strip_payload_reflection(bresp[1] or "", benign_probe), {}),
                                     threshold=0.15
                                 )
-                        except BaseException:
+                        except BaseException:  # noqa: BLE001
                             benign_diff = 0.0
                         if benign_diff >= diff_ratio * 0.6:
                             self.log_debug(
@@ -1524,7 +1589,7 @@ class SQLiEngine(BaseEngine):
                         #    （响应内容易变/单次抖动），判定为不稳定 → 跳过
                         try:
                             rresp = await async_get(attack_url, session=session, timeout=timeout, no_retry=True)
-                        except BaseException:
+                        except BaseException:  # noqa: BLE001
                             rresp = None
                         if isinstance(rresp, tuple) and len(rresp) >= 2:
                             r_has, r_diff = self.has_response_diff(
@@ -1597,7 +1662,7 @@ class SQLiEngine(BaseEngine):
                         'method': 'time_based'
                     }
                 self.log_debug(f"请求超时: {attack_url}")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"检测异常: {e}")
         return None
 
@@ -1771,7 +1836,7 @@ class LFIEngine(BaseEngine):
                     normal_resp = (resp[0], resp[1] if resp[1] else "", resp[2] if len(resp) > 2 else {})
                 else:
                     return None
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 return None
 
         if isinstance(normal_resp, tuple):
@@ -1917,7 +1982,7 @@ class LFIEngine(BaseEngine):
                         'suspected': True
                     }
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"LFI 检测异常 {param}: {e}")
 
         return None
@@ -1947,7 +2012,7 @@ class LFIEngine(BaseEngine):
 
             if status in (404, 403) or "not found" in text.lower():
                 return True
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
 
         return True
@@ -2146,7 +2211,7 @@ class CMDIEngine(BaseEngine):
                     normal_resp = (resp[0], resp[1] if resp[1] else "", resp[2] if len(resp) > 2 else {})
                 else:
                     return None
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 return None
 
         if isinstance(normal_resp, tuple):
@@ -2317,7 +2382,7 @@ class CMDIEngine(BaseEngine):
                         'time_based': True,
                         'timeout': True
                     }
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"CMDI 检测异常 {param}: {e}")
 
         return None
@@ -2347,7 +2412,7 @@ class CMDIEngine(BaseEngine):
                     build_attack_url(url, param, payload, parsed_query),
                     session=session, timeout=20, no_retry=True
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass  # 超时也计入"慢"
             slow_times.append(_time.time() - t0)
 
@@ -2362,7 +2427,7 @@ class CMDIEngine(BaseEngine):
                 build_attack_url(url, param, zero_payload, parsed_query),
                 session=session, timeout=10, no_retry=True
             )
-        except Exception:
+        except Exception:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
         fast = _time.time() - t0
 
@@ -2396,7 +2461,7 @@ class CMDIEngine(BaseEngine):
 
             if "test" in text:
                 return True
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
 
         return True
@@ -2577,7 +2642,7 @@ class SSTIEngine(BaseEngine):
         try:
             resp = await async_get(attack_url, session=session, timeout=settings.timeout, no_retry=True)
             _status, text, _ = await _parse_response(resp)
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             return True
         text = text or ""
         if self.L0_PROBE_MARKER in text:
@@ -2733,7 +2798,7 @@ class SSTIEngine(BaseEngine):
                         logger.debug(f"⏭️ SSTI L1 疑似误报: {expected} 在原始响应中已存在或出现在HTML属性中")
                         continue
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"SSTI L1 检测异常: {e}")
 
         return None
@@ -2760,7 +2825,7 @@ class SSTIEngine(BaseEngine):
             resp = await async_get(attack_url, session=session, timeout=settings.timeout, no_retry=True)
             _status, text, _ = await _parse_response(resp)
             return bool(verify_expected in text and len(text) < 10000)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             self.log_debug(f"SSTI 二次复核异常: {e}")
             return False
 
@@ -2835,7 +2900,7 @@ class SSTIEngine(BaseEngine):
                     else:
                         logger.debug(f"⏭️ SSTI L2 疑似误报: {expected} 在原始响应中已存在")
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"SSTI L2 检测异常: {e}")
 
         return None
@@ -2876,7 +2941,7 @@ class SSTIEngine(BaseEngine):
                         'rce_confirmed': True
                     }
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"SSTI L3 检测异常: {e}")
 
         return None
@@ -3080,7 +3145,7 @@ class NoSQLEngine(BaseEngine):
                         'diff_ratio': diff_ratio
                     }
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"NoSQL 检测异常 {param}: {e}")
 
         return None
@@ -3100,7 +3165,7 @@ class NoSQLEngine(BaseEngine):
             content_type = headers.get('Content-Type', '')
             if 'json' in content_type.lower() or 'graphql' in content_type.lower():
                 return True
-        except BaseException:
+        except BaseException:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
 
         return True
@@ -3178,7 +3243,7 @@ class RFIEngine(BaseEngine):
                     normal_resp = (resp[0], resp[1] if resp[1] else "", resp[2] if len(resp) > 2 else {})
                 else:
                     return None
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 return None
 
         normal_status = normal_resp[0]
@@ -3229,7 +3294,7 @@ class RFIEngine(BaseEngine):
                         }
             except asyncio.CancelledError:
                 raise
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 self.log_debug(f"RFI 检测异常 {param}: {e}")
 
         return None

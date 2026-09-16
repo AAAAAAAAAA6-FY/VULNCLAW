@@ -423,6 +423,59 @@ async def _run_idor_dual_session_line(self) -> int:
         return 0
 
 
+def _apply_ai_skip(
+    engine_priority: dict,
+    skip,
+    p0_guard=None,
+    max_ratio=None,
+) -> List[str]:
+    """把 AI 的 `skip_engines` **真正**应用（删除而非降分）—— 纯函数，便于测试。
+
+    背景（2026-09-17 修复）：原实现是 `engine_priority[eng] = max(1, priority - 5)`，
+    只把分数压低；但引擎全集由硬编码表决定、`top-3 + 轮换`算法仍可能把降分后的引擎
+    选进来 → **AI 实际无权删引擎**，与"AI 制定攻击计划"的设计意图不符
+    （这也是方案查证结论里点出的真实缺口）。
+
+    两条保护（防 AI 误判被放大成漏报）：
+      ① `p0_guard`（P0 核心引擎）**永不删**：给 AI 的 prompt 只包含前 20 个引擎，
+         信息不完整时最容易误判的恰恰是这些高频核心项；
+      ② 单次删除数不超过 `max_ratio`（默认 0.3）比例：AI 若把看得到的引擎全判为 skip，
+         覆盖面会直接崩塌 —— 宁可少删，不可漏测。
+
+    Args:
+        engine_priority: 引擎名 → 分数的可变字典（**原地修改**）。
+        skip: AI 给出的待跳过引擎名列表。
+        p0_guard: 受保护、永不删除的引擎名集合。
+        max_ratio: 单次可删除的比例上限（None → 0.3）。
+
+    Returns:
+        实际被删除的引擎名列表（供审计与可解释：删了谁）。
+    """
+    p0 = set(p0_guard or ())
+    try:
+        ratio = 0.3 if max_ratio is None else float(max_ratio)
+    except (TypeError, ValueError):
+        ratio = 0.3
+    ratio = max(0.0, min(1.0, ratio))
+    total = len(engine_priority or {})
+    # 上限至少 1：ratio=0 时仍允许删 1 个 —— 否则配置成 0 会静默禁用整条能力，
+    # 容易被误读成"AI 计划没生效"。
+    cap = max(1, int(total * ratio))
+    dropped: List[str] = []
+    for eng in (skip or []):
+        if not isinstance(eng, str) or eng not in engine_priority:
+            continue
+        if eng in p0:
+            logger.info(f"   🛡️ [AI计划] 拒绝跳过 P0 核心引擎: {eng}")
+            continue
+        if len(dropped) >= cap:
+            logger.info(f"   🛡️ [AI计划] 跳过数已达上限 {cap}（{ratio:.0%}），忽略剩余")
+            break
+        engine_priority.pop(eng, None)
+        dropped.append(eng)
+    return dropped
+
+
 def _collect_write_candidates(brief, target: str = ""):
     """收集"非幂等写操作"候选端点（并发竞态探测目标）。
 
@@ -1524,9 +1577,26 @@ async def _generate_tasks(self):
             skip = data.get("skip_engines", []) or []
             boost = data.get("boost_engines", {}) or {}
             reason = data.get("reasoning", "")
-            for eng in skip:
-                if eng in engine_priority:
-                    engine_priority[eng] = max(1, engine_priority.get(eng, 5) - 5)
+            # 2026-09-17 修复：`skip_engines` 从"只降分"改为**真删**（逻辑见
+            # 模块级纯函数 `_apply_ai_skip`：P0 永不删 + 跳过比例上限，便于单测）。
+            _p0_guard = set()
+            try:
+                from vulnclaw.core.scan_profiles import PRIORITY_P0
+                _p0_guard = set(PRIORITY_P0)
+            except Exception:  # noqa: BLE001
+                logger.debug("suppressed exception (core audit)")
+            _skipped = _apply_ai_skip(
+                engine_priority,
+                skip,
+                p0_guard=_p0_guard,
+                max_ratio=getattr(settings, "ai_skip_max_ratio", 0.3),
+            )
+            if _skipped:
+                self._ai_skipped_engines = _skipped
+                logger.info(
+                    f"   🤖 [AI计划] 按 AI 判断跳过 {len(_skipped)} 个引擎: {_skipped}"
+                    f"（理由: {reason or '未给出'}）"
+                )
             for eng, score in boost.items():
                 if eng in engine_priority and isinstance(score, (int, float)):
                     engine_priority[eng] = min(10, max(int(score), engine_priority.get(eng, 5)))
