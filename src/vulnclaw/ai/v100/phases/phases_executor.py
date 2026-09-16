@@ -505,24 +505,13 @@ async def _execute_with_limiting(self):
             await asyncio.sleep(15)
             try:
                 managed = {id(t) for t in workers} | {id(guard), id(enforcer), id(watchdog)}
-                leaks = []
-                now = time.monotonic()
-                alive_ids = set()
-                for t in asyncio.all_tasks():
-                    if t is asyncio.current_task() or t.done() or id(t) in managed:
-                        continue
-                    tid = id(t)
-                    alive_ids.add(tid)
-                    first = _first_seen.setdefault(tid, now)
-                    age = now - first
-                    if age < _age_limit:
-                        continue  # 短命工作协程：正常，不报
-                    try:
-                        f = t.get_coro().cr_frame
-                        loc = f"{f.f_code.co_filename.split(chr(92))[-1]}:{f.f_lineno}" if f else "?"
-                    except Exception:  # noqa: BLE001
-                        loc = "?"
-                    leaks.append(f"{loc}(age={age:.0f}s)")
+                leaks, alive_ids = _orphan_leak_locations(
+                    [t for t in asyncio.all_tasks() if t is not asyncio.current_task()],
+                    managed,
+                    _first_seen,
+                    time.monotonic(),
+                    _age_limit,
+                )
                 # 回收已结束任务的记录（id 复用前清理，防 dict 无限增长）
                 for tid in [k for k in _first_seen if k not in alive_ids]:
                     _first_seen.pop(tid, None)
@@ -840,6 +829,38 @@ async def _execute_batch(self, task: Dict) -> Optional[List[Dict]]:
             self._add_finding(f)
             logger.info(f"   📦 [Batch] 确认: {f.get('type')} @ {f.get('parameter')}")
     return confirmed or None
+
+
+def _orphan_leak_locations(tasks, managed_ids, first_seen, now, age_limit):
+    """D1.1 纯函数：挑出「存活超过 age_limit」的孤儿协程，返回 (定位串列表, 本轮存活 id 集合)。
+
+    抽成纯函数是为了可测（原逻辑埋在 `_run_task_loop` 的异步闭包里无法单测）。
+    判据：真泄漏 = 长期存活；短命工作协程（gather 出来的引擎子协程、subprocess
+    管道读取协程等）随扫描阶段起落，属正常，不得计入。
+    `first_seen` 由调用方持有并在采样间复用；返回的 alive_ids 供调用方回收记录。
+    """
+    leaks = []
+    alive_ids = set()
+    for t in tasks:
+        try:
+            if t.done():
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        tid = id(t)
+        if tid in managed_ids:
+            continue
+        alive_ids.add(tid)
+        age = now - first_seen.setdefault(tid, now)
+        if age < age_limit:
+            continue
+        try:
+            f = t.get_coro().cr_frame
+            loc = f"{f.f_code.co_filename.split(chr(92))[-1]}:{f.f_lineno}" if f else "?"
+        except Exception:  # noqa: BLE001
+            loc = "?"
+        leaks.append(f"{loc}(age={age:.0f}s)")
+    return leaks, alive_ids
 
 
 def _safe_parse_bundle_json(raw_response: str) -> List[Dict[str, Any]]:
