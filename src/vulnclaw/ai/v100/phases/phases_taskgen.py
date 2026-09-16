@@ -1292,6 +1292,7 @@ async def _generate_tasks(self):
         "css_exfiltration", "dns_rebinding",  # 2026-09-15 新引擎：CSS 数据外泄 / DNS rebinding TOCTOU，全局目标级调度
         "nacos_exposure", "solr_exposure", "confluence_exposure",
         "deep_chimera", "parsing_shadow", "state_chain", "llm_injection",
+        "llm_agent_injection",
     ]
     # P0-3：可达性自检——以 scanner 实际加载的引擎集（_ENGINE_MAP，按 name 索引）为权威，
     # 未进入任一调度池（engine_priority 参数级 / global_engines 目标级）者自动兜底入

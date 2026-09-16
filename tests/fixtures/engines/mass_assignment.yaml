@@ -6,6 +6,16 @@ class: MassAssignmentEngine
 engine: mass_assignment
 
 cases:
+  - id: mass_assignment_role_field
+    expect: positive
+    target: http://127.0.0.1:8080/api
+    responses:
+      /api/profile:
+        status: 200
+        body: '{"role":"vulnclaw_ma_7f3c","email":"alice@x.com"}'
+    evidence_contains: "vulnclaw_ma_7f3c"
+    reproduction: "curl -s -X POST 'http://127.0.0.1:8080/api/profile' -H 'Content-Type: application/json' --data '{\"role\":\"vulnclaw_ma_7f3c\"}'  # 特权字段 role 被原样回显"
+
   - id: mass_assignment_privilege_field
     expect: positive
     target: http://127.0.0.1:8080/api

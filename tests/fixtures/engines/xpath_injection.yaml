@@ -4,6 +4,10 @@
 module: vulnclaw.engines.web_advanced_engines
 class: XPathInjectionEngine
 engine: xpath_injection
+# oracle_covered：布尔盲注 A/B 走 BaseEngine.ab_verify → core.scanner.safe_request
+# （非 async_get），fixture 的 HTTP mock 覆盖不到；已由
+# tests/test_engines_offline_oracle.py::TestXPathBooleanAB 覆盖（桩 safe_request）。
+oracle_covered: true
 
 cases:
   - id: xpath_exception_echo
@@ -40,10 +44,15 @@ cases:
     url: http://127.0.0.1:8080/find?q=x
     param: q
     parsed_query: "q=x"
-    normal_resp: [200, '{"count":0}', {}]
+    # 第二段是布尔盲注 A/B（' and '1'='1 vs ' and '1'='2）：两态必须可区分——
+    # 恒真返回正常结果页、恒假返回空结果页（用 when 按参数值分支）。
+    normal_resp: [200, '<users><count>2</count><user><name>alice</name><email>alice@corp.local</email></user><user><name>bob</name><email>bob@corp.local</email></user></users>', {}]
     responses:
       /find:
-        status: 200
-        body: '{"count":null,"users":[{"name":"alice"}]}'
-    evidence_contains: "count"
+        - when: "q~1'='2"
+          status: 200
+          body: '<users><count>0</count></users>'
+        - status: 200
+          body: '<users><count>2</count><user><name>alice</name><email>alice@corp.local</email></user><user><name>bob</name><email>bob@corp.local</email></user></users>'
+    evidence_contains: "XPath"
     reproduction: "curl -sS -m 8 --get 'http://127.0.0.1:8080/find' --data-urlencode \"q=' or '1'='1\"  # 布尔盲注恒真改变节点集数量，响应结构显著变化(count 变化)"

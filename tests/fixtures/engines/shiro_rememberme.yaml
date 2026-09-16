@@ -7,12 +7,26 @@ class: ShiroRememberMeEngine
 engine: shiro_rememberme
 
 cases:
+  - id: shiro_rememberme_deleteme_header
+    expect: positive
+    target: http://127.0.0.1:8080/admin
+    responses:
+      /admin:
+        status: 200
+        headers:
+          Set-Cookie: "rememberMe=deleteMe; Path=/; Max-Age=0; HttpOnly"
+        body: "logged in as bob"
+    evidence_contains: "rememberMe"
+    reproduction: "curl -s -i 'http://127.0.0.1:8080/admin' -H 'Cookie: rememberMe=deadbeef' | grep -i 'Set-Cookie'  # 响应头回 rememberMe=deleteMe"
+
   - id: shiro_rememberme_deleteme
     expect: positive
     target: http://127.0.0.1:8080/app
     responses:
       /app:
         status: 200
+        headers:
+          Set-Cookie: "rememberMe=deleteMe; Path=/; Max-Age=0; HttpOnly"
         body: "logged in as alice"
     evidence_contains: "rememberMe"
     reproduction: "curl -s -i 'http://127.0.0.1:8080/app' -H 'Cookie: rememberMe=deadbeef' | grep -i 'Set-Cookie'  # 响应 Set-Cookie 回 rememberMe=deleteMe"

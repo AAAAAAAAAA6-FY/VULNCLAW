@@ -5,6 +5,16 @@ class: SpringCloudGatewayEngine
 engine: spring_cloud_gateway
 
 cases:
+  - id: scg_routes_with_filters_exposed
+    expect: positive
+    target: http://127.0.0.1:8080/app
+    responses:
+      /actuator/gateway/routes:
+        status: 200
+        body: '[{"route_id":"api-route","uri":"lb://api-service","predicates":["Path=/v1/**"],"filters":[{"name":"RewritePath"}]}]'
+    evidence_contains: "route_id"
+    reproduction: "curl -s 'http://127.0.0.1:8080/actuator/gateway/routes'  # 未授权读取网关路由（含过滤器链）"
+
   - id: scg_actuator_routes_exposed
     expect: positive
     target: http://127.0.0.1:8080/app

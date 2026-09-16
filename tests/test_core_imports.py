@@ -208,3 +208,16 @@ class TestMainChainSmoke:
                 if pat.match(line):
                     bad.append(f"{p.name}:{i}")
         assert not bad, f"发现表格残留（会导致 SyntaxError）: {bad[:5]}"
+
+
+def test_subdomain_takeover_engine_registered():
+    """子域接管引擎注册冒烟（2026-09-16 新增引擎）。
+
+    注意：audit 的"测试提及"口径**只认 tests/test_*.py**，不认 yaml fixture ——
+    新引擎只加 fixture 会让 GAP 从 0 变 1（dom_clobbering 当年同样踩过）。
+    """
+    from vulnclaw.engines import SubdomainTakeoverEngine
+    e = SubdomainTakeoverEngine()
+    assert e.name == "subdomain_takeover"
+    assert e.TAKEOVER_FINGERPRINTS
+    assert any(s == "GitHub Pages" for s, _p, _a in e.TAKEOVER_FINGERPRINTS)

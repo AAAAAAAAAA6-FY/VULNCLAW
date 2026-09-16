@@ -5,6 +5,20 @@ class: HPPEngine
 engine: hpp
 
 cases:
+  - id: hpp_marker_reflected_json
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/search?q=orig
+    param: q
+    parsed_query: "q=orig"
+    normal_resp: [200, "results for orig", {}]
+    responses:
+      /search:
+        status: 200
+        body: '{"query":"hppprobe9876zy","total":2}'
+    evidence_contains: "hppprobe"
+    reproduction: "curl --get 'http://127.0.0.1:8080/search' --data-urlencode 'q=orig' --data-urlencode 'q=hppprobe9876zy'  # 重复参数后值生效（JSON 响应）"
+
   - id: hpp_marker_reflected_last
     method: check
     expect: positive

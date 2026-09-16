@@ -4,11 +4,11 @@
 > 三方：A 引擎类定义（`engines/*.py`）｜ B 导出（`engines/__init__.py`）｜ C 任务池（`phases_taskgen.py`）。
 > 注意：这里是静态注册矩阵；继承得到的名称、模块常量名称或动态注册可能不在 静态表中。运行时实际发现/实例化数量以扫描报告的 `engine_inventory` 为准。
 
-引擎总数：**83**
+引擎总数：**85**
 
 | 状态 | 数量 | 含义 |
 |---|---|---|
-| OK（已接入注册/调度链路） | 83 | 已出现在 __init__ 导出或 taskgen 任务池（引擎实际为 glob 自动发现，未显式导出属正常） |
+| OK（已接入注册/调度链路） | 85 | 已出现在 __init__ 导出或 taskgen 任务池（引擎实际为 glob 自动发现，未显式导出属正常） |
 | 两处均缺（需确认是否跑得到） | 0 | 既未导出也未入池，需确认是遗漏注册还是已废弃 |
 
 ## 明细
@@ -40,7 +40,7 @@
 | `dom_clobbering` | dom_clobbering.py | DOMClobberingEngine | 是 | 否 | 否 | OK（已接入注册/调度链路） |
 | `dotnet_deserialization` | dotnet_deserialization.py | DotNetDeserializationEngine | 是 | 否 | 是 | OK（已接入注册/调度链路） |
 | `el_injection` | input_engines.py | ELInjectionEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
-| `exposure_fingerprint` | exposure_fingerprint_engine.py | ExposureFingerprintEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
+| `exposure_fingerprint` | exposure_fingerprint_engine.py | ExposureFingerprintEngine | 是 | 否 | 是 | OK（已接入注册/调度链路） |
 | `fastjson_deserialization` | framework_zero_day_engines.py | FastjsonDeserializationEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `file_upload` | input_engines.py | FileUploadEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `graphql` | net_engines.py | GraphQLEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
@@ -56,10 +56,11 @@
 | `jwt` | auth_engines.py | JWTEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `ldap` | input_engines.py | LDAPEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `lfi` | web_engines.py | LFIEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
+| `llm_agent_injection` | llm_security_engines.py | LLMAgentInjectionEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `llm_injection` | llm_security_engines.py | LLMInjectionEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `log4shell` | framework_zero_day_engines.py | Log4ShellEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `mass_assignment` | api_security_engines.py | MassAssignmentEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
-| `metamorphic` | metamorphic_engines.py | MetamorphicEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
+| `metamorphic` | metamorphic_engines.py | MetamorphicEngine | 是 | 否 | 是 | OK（已接入注册/调度链路） |
 | `mobile_api` | mobile_engines.py | MobileAPIEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `nacos_exposure` | middleware_exposure_engines.py | NacosExposureEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `nosql` | web_engines.py | NoSQLEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
@@ -88,6 +89,7 @@
 | `ssti` | web_engines.py | SSTIEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `state_chain` | state_chain.py | StateChainEngine | 是 | 否 | 是 | OK（已接入注册/调度链路） |
 | `struts2_ognl` | framework_zero_day_engines.py | Struts2OGNLEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
+| `subdomain_takeover` | subdomain_takeover.py | SubdomainTakeoverEngine | 是 | 否 | 否 | OK（已接入注册/调度链路） |
 | `swagger_api_doc` | logic_leak_engines_2.py | SwaggerApiDocEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `tls_security` | net_engines.py | TlsSecurityEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `verb_tampering` | logic_leak_engines_2.py | VerbTamperingEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |

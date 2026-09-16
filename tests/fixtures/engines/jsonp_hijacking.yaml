@@ -12,9 +12,20 @@ cases:
     responses:
       /getuser:
         status: 200
-        body: 'vlcjspdeadbeef({"user_id":1,"email":"alice@x.com","phone":"13800000000"})'
+        body: '{{echo:callback}}({"user_id":1,"email":"alice@x.com","phone":"13800000000"})'
     evidence_contains: "email"
-    reproduction: "curl -s 'http://127.0.0.1:8080/getuser?callback=vlcjspdeadbeef'  # 返回含 email 的反射 JSONP"
+    reproduction: "curl -s 'http://127.0.0.1:8080/getuser?callback=<任意名>'  # 端点把随机 callback 名原样回显并包裹敏感字段（engine 用随机名探测，故用模板跟随请求）"
+
+  - id: jsonp_jsonp_param_sensitive_token
+    expect: positive
+    target: http://127.0.0.1:8080/api/account
+    responses:
+      # 另一形态：jsonp 参数名 + /**/ 前缀，包裹 token/phone 等敏感字段
+      /api/account:
+        status: 200
+        body: '/**/{{echo:jsonp}}({"account_id":7,"token":"abc123def456","phone":"13900000000"})'
+    evidence_contains: "token"
+    reproduction: "curl -s 'http://127.0.0.1:8080/api/account?jsonp=trace'  # 端点回显随机 callback 名并包裹 token/phone 敏感字段"
 
   - id: jsonp_no_sensitive
     expect: negative

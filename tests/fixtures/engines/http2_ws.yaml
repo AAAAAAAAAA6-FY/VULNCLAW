@@ -4,6 +4,10 @@
 module: vulnclaw.engines.auxiliary_engines
 class: HTTP2WebSocketEngine
 engine: http2_ws
+# oracle_covered：需真实 HTTP/2 与 WebSocket 握手（101 升级 + Sec-WebSocket-Accept 校验），
+# HTTP 层 mock 无法表达 —— 已由 tests/test_engines_offline_oracle.py::
+# TestWebSocketAnalysis 覆盖（造假 aiohttp session，直接测 _analyze_ws_endpoint）。
+oracle_covered: true
 
 cases:
   - id: http2_support_detected

@@ -183,7 +183,11 @@ class MobileAPIEngine(BaseEngine):
                 resp = await async_get(base, session=session, timeout=8, no_retry=True)
                 if resp is not None and len(resp) > 2:
                     headers = resp[2] or {}
-                    hsts = str(headers.get("strict-transport-security", "") or "").strip()
+                    # 2026-09-16 修复：header 名大小写不敏感（HTTP 语义）。原实现用小写
+                    # 精确 get，遇到普通 dict（key 为标准写法 Strict-Transport-Security）
+                    # 会取不到 → 误报"缺少 HSTS"。
+                    _hdrs = {str(k).lower(): str(v) for k, v in headers.items()}
+                    hsts = (_hdrs.get("strict-transport-security") or "").strip()
                     if not hsts:
                         findings.append({
                             "url": base,

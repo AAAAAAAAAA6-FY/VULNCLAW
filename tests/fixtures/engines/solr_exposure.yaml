@@ -20,6 +20,20 @@ cases:
     evidence_contains: "产品 JSON 特征命中"
     reproduction: "curl -s 'http://127.0.0.1:8080/solr/admin/cores?indexInfo=false&wt=json'  # 未授权读取核心状态/路径"
 
+  - id: solr_admin_unauth_dir_version_leak
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8081
+    responses:
+      # 另一实例：核心目录 + Lucene/Solr 版本一并泄露（不同的特征组合）
+      /solr/admin/cores?indexInfo=false&wt=json:
+        status: 200
+        headers:
+          Content-Type: "application/json"
+        body: '{"status":{"catalog":{"name":"catalog","instanceDir":"/var/solr/data/catalog","dataDir":"/var/solr/data/catalog/data","lucene":{"solr-spec-version":"9.4.0","lucene-spec-version":"9.7.0"}}}}'
+    evidence_contains: "产品 JSON 特征命中"
+    reproduction: "curl -s 'http://127.0.0.1:8081/solr/admin/cores?indexInfo=false&wt=json'  # 未授权读取核心目录与 Lucene/Solr 版本"
+
   - id: solr_cores_not_found
     method: scan
     expect: negative

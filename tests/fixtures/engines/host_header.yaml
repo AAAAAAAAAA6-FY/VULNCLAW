@@ -7,6 +7,17 @@ class: HostHeaderEngine
 engine: host_header
 
 cases:
+  - id: host_header_positive_json_reflection
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/host-api
+    responses:
+      /host-api:
+        status: 200
+        body: '{"requested_host":"evil.com","status":"ok"}'
+    evidence_contains: "evil.com"
+    reproduction: "curl -sS 'http://127.0.0.1:8080/host-api' -H 'Host: evil.com'  # 响应 JSON 回显注入 Host"
+
   - id: host_header_positive_reflection
     method: scan
     expect: positive

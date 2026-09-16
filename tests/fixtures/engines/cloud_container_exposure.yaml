@@ -6,6 +6,16 @@ class: CloudAndContainerExposureEngine
 engine: cloud_container_exposure
 
 cases:
+  - id: kubelet_api_v1_nodes_unauth
+    expect: positive
+    target: http://192.168.10.20:10250
+    responses:
+      /api/v1/nodes:
+        status: 200
+        body: '{"kubelet":{"kubeVersion":"v1.26.4"},"items":[{"metadata":{"name":"node-1","namespace":""}}]}'
+    evidence_contains: "kubelet"
+    reproduction: "curl -s 'http://192.168.10.20:10250/api/v1/nodes'  # 非本地目标 kubelet API 未授权可读"
+
   - id: kubelet_pods_unauth
     expect: positive
     target: http://192.168.10.20:10250

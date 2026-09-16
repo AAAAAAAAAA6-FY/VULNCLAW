@@ -109,6 +109,12 @@ EXPECTED_FINDINGS = {
         "/sqli-db2?id=":                      {"expect": ["SQL注入"], "min_severity": "High",     "tier": "hard"},
         "/secrets.js?q=":                     {"expect": ["密钥泄露"], "min_severity": "High",    "tier": "hard"},
         "/static/knockout-3.4.0.js?q=":       {"expect": ["组件", "CVE"], "min_severity": "Medium", "tier": "hard"},
+        # ===== 产品级 CVE 运行时特征（2026-09-16 新增）=====
+        # 与上方 struts-pom.xml / fastjson-pom.xml（依赖清单审计）不同：这两条测的是
+        # **产品运行时的漏洞特征本身** —— OGNL 求值回显 / rememberMe 响应头。
+        # 判据迁移自 engines fixture（此前只有离线 mock，fixture 甚至无法承载响应头）。
+        "/struts2/action?method=x": {"expect": ["Struts2", "OGNL"],     "min_severity": "Critical", "tier": "hard"},
+        "/shiro/app":               {"expect": ["Shiro", "rememberMe"], "min_severity": "Medium",   "tier": "hard"},
     },
     "negatives": {
         "/safe": "正常端点，不应出现在漏洞报告中（出现即误报）",
@@ -129,10 +135,12 @@ def _ssti_eval(text):
 
 class H(BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
-    def _send(self, code, body, ctype='text/html'):
+    def _send(self, code, body, ctype='text/html', headers=None):
         b = body.encode('utf-8', 'replace')
         self.send_response(code)
         self.send_header('Content-Type', ctype)
+        for _hk, _hv in (headers or {}).items():
+            self.send_header(_hk, _hv)
         self.send_header('Content-Length', str(len(b)))
         self.send_header('Connection', 'close')
         self.end_headers()
@@ -155,9 +163,54 @@ class H(BaseHTTPRequestHandler):
                 '<p><a href="/cors">cors</a></p>'
                 '<p><a href="/deser?data=x">deser</a></p>'
                 '<p><a href="/.env">env</a></p>'
+                '<p><a href="/struts2/action?method=x">struts2</a></p>'
+                '<p><a href="/shiro/app">shiro</a></p>'
+                '<p><a href="/log4j2?q=x">log4j2</a></p>'
                 '<p><a href="/safe">safe(neg)</a></p>'
                 '<p><a href="/__baseline__">baseline</a></p>'
                 '</html>')
+            return
+        # ===== 产品级 CVE 特征端点（2026-09-16 新增）=====
+        # 目的：给"产品级漏洞引擎"提供**真实 HTTP 交互**靶点（此前只有离线 fixture mock）。
+        # 每个端点复刻该产品处于漏洞状态时的**可检测特征**：
+        #   - 回显类（struts2 OGNL 数学水印）
+        #   - 响应头类（shiro rememberMe —— fixture 承载不了响应头，只有真实靶场能测）
+        #   - 解析痕迹类（log4j2 JNDI 表达式进日志回显）
+        if p == '/struts2/action':
+            # S2-045/S2-057 类：OGNL 表达式 %{A+B} 被求值 → 数学水印回显；
+            # 表达式被解析后报错 → 真实产品错误指纹（org.apache.struts2）。
+            val = q.get('method', q.get('q', ['']))[0]
+            m = re.search(r'%\{(?:\s*)?(\d+)\s*\+\s*(\d+)(?:\s*)?\}', val)
+            if m:
+                self._send(200, 'value=' + str(int(m.group(1)) + int(m.group(2))))
+                return
+            if '${' in val and '}' in val and '+' in val:
+                self._send(500,
+                    'ognl.OgnlException: Source is null for getProperty(null, "x")\n'
+                    ' at org.apache.struts2.components.Component.getValue(Component.java:1024)')
+                return
+            self._send(200, 'ok')
+            return
+        if p == '/shiro/app':
+            # Apache Shiro rememberMe 指纹：带无效 rememberMe Cookie → 服务端回
+            # Set-Cookie: rememberMe=deleteMe（CVE-2016-4437 反序列化前奏的框架暴露证据）。
+            cookie = self.headers.get('Cookie', '') or ''
+            if 'rememberme' in cookie.lower():
+                self._send(200, '<html><body>logged in as alice</body></html>',
+                           headers={'Set-Cookie': 'rememberMe=deleteMe; Path=/; Max-Age=0; HttpOnly'})
+                return
+            self._send(200, '<html><body>logged in as alice</body></html>')
+            return
+        if p == '/log4j2':
+            # Log4Shell：${jndi:...} 表达式被日志组件解析后原样进入响应（
+            # 真实漏洞态下这里会外连 LDAP；靶场保留"表达式被带入日志回显"的可检测面）。
+            val = q.get('q', q.get('v', ['']))[0]
+            if 'jndi:' in val.lower():
+                self._send(200, '<html><body>Logged: '
+                                + val.replace('<', '&lt;').replace('>', '&gt;')
+                                + '</body></html>')
+                return
+            self._send(200, '<html><body>ok</body></html>')
             return
         if p == '/xss':
             val = q.get('q', q.get('s', q.get('param', [''])))[0]

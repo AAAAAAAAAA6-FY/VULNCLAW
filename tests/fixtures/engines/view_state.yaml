@@ -10,11 +10,32 @@ cases:
     expect: positive
     target: http://127.0.0.1:8080/Login.aspx
     responses:
+      # GET：取含 __VIEWSTATE 的表单页
       /Login.aspx:
         status: 200
         body: '<input type="hidden" name="__VIEWSTATE" id="__VIEWSTATE" value="/wEPDwUKLTEw"/><input type="hidden" name="__VIEWSTATEGENERATOR" value="CA0B0334"/>'
+    post_responses:
+      # POST：篡改 __VIEWSTATE 后回显 MAC 校验失败（GET/POST 需不同响应）
+      /Login.aspx:
+        status: 500
+        body: "Validation of viewstate MAC failed."
     evidence_contains: "view state mac validation failed"
     reproduction: "curl -sS -m 8 -c cj.txt 'http://127.0.0.1:8080/Login.aspx' >/dev/null && curl -sS -m 8 -b cj.txt -d '__VIEWSTATE=/wEPDwUKLTEx' -d '__VIEWSTATEGENERATOR=CA0B0334' 'http://127.0.0.1:8080/Login.aspx'  # 篡改 __VIEWSTATE 基础字节翻转变体 POST → 回显 MAC 校验失败 → 命中「ViewState未启用MAC校验」"
+
+  - id: viewstate_state_invalid_generator_present
+    expect: positive
+    target: http://127.0.0.1:8080/Account/Login.aspx
+    responses:
+      # 另一形态：带 VIEWSTATEGENERATOR 的页面，篡改后回显"状态信息无效"签名
+      /Account/Login.aspx:
+        status: 200
+        body: '<form><input type="hidden" name="__VIEWSTATE" value="L3dFcGRk"/><input type="hidden" name="__VIEWSTATEGENERATOR" value="CA0B0334"/></form>'
+    post_responses:
+      /Account/Login.aspx:
+        status: 500
+        body: "The state information is invalid for this page and might be corrupted."
+    evidence_contains: "the state information is invalid"
+    reproduction: "curl -sS -m 8 'http://127.0.0.1:8080/Account/Login.aspx' | grep -o '__VIEWSTATE[^>]*' && curl -sS -m 8 -d '__VIEWSTATE=L3dFcGRl' -d '__VIEWSTATEGENERATOR=CA0B0334' 'http://127.0.0.1:8080/Account/Login.aspx'  # 篡改后回显状态无效 → 未启用 MAC 校验"
 
   - id: viewstate_normal_form
     expect: negative

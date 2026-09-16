@@ -5,6 +5,16 @@ class: ContainerPlatformExposureEngine
 engine: container_platform_exposure
 
 cases:
+  - id: k8s_api_version_128_exposed
+    expect: positive
+    target: http://192.168.10.10:6443
+    responses:
+      /version:
+        status: 200
+        body: '{"major":"1","minor":"28","gitVersion":"v1.28.2","platform":"linux/amd64","goVersion":"go1.20.7"}'
+    evidence_contains: "gitVersion"
+    reproduction: "curl -s 'http://192.168.10.10:6443/version'  # 未授权读取 Kubernetes API Server 版本信息"
+
   - id: k8s_api_version_exposed
     expect: positive
     target: http://192.168.10.10:6443

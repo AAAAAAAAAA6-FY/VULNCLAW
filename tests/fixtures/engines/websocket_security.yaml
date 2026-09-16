@@ -6,6 +6,18 @@ class: WebSocketSecurityEngine
 engine: websocket_security
 
 cases:
+  - id: websocket_positive_cswsh_ws_path
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/ws
+    responses:
+      /ws:
+        status: 101
+        body: ""
+        ws_accept: true
+    evidence_contains: "101"
+    reproduction: "curl -s -i 'http://127.0.0.1:8080/ws' -H 'Origin: http://evil.com' -H 'Upgrade: websocket' -H 'Connection: Upgrade'  # 恶意 Origin 握手成功（CSWSH）"
+
   - id: websocket_positive_cswsh
     method: scan
     expect: positive

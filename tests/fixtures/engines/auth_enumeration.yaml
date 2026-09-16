@@ -11,10 +11,29 @@ cases:
     target: http://127.0.0.1:8080
     responses:
       /login:
-        status: 200
-        body: '<form action="/login" method="POST"><input name="username"><input name="password">invalid password</form>'
+        # 引擎对同一端点发两次 POST（admin vs 随机 ghost 用户）比较响应差异，
+        # 故用 when 条件让两种请求得到不同响应（单一固定响应永远无差异 -> 假正例）。
+        - when: "username=admin"
+          status: 200
+          body: '<form action="/login" method="POST"><input name="username"><input name="password">invalid password for this account</form>'
+        - status: 200
+          body: '<form action="/login" method="POST"><input name="username"><input name="password">user not found</form>'
     evidence_contains: "用户枚举"
     reproduction: "curl -s -X POST 'http://127.0.0.1:8080/login' --data 'username=admin&password=wrong'  # admin 报'密码错误'，随机用户报'不存在'"
+
+  - id: login_user_enum_account_not_found
+    expect: positive
+    target: http://127.0.0.1:8080/user/login
+    responses:
+      # 另一形态：随机 ghost 用户命中 "account not found" 存在性提示，admin 无此提示
+      /user/login:
+        - when: "username=admin"
+          status: 200
+          body: '<form action="/user/login" method="POST"><input name="username"><input name="password">invalid credentials, please retry</form>'
+        - status: 200
+          body: '<form action="/user/login" method="POST"><input name="username"><input name="password">account not found</form>'
+    evidence_contains: "用户枚举"
+    reproduction: "curl -s -X POST 'http://127.0.0.1:8080/user/login' --data 'username=admin&password=wrong'  # admin 报凭据错误；换随机用户名则报 account not found（可枚举）"
 
   - id: logout_only_page
     expect: negative

@@ -5,6 +5,20 @@ engine: api_security
 target: http://127.0.0.1:8080/graphql
 
 cases:
+  - id: graphql_endpoint_api_path_discovered
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/graphql
+    param: query
+    parsed_query: ""
+    normal_resp: [200, "", {}]
+    responses:
+      /api/graphql:
+        status: 200
+        body: '{"data":{"__typename":"Query","user":{"id":1,"email":"a@x.com"}}}'
+    evidence_contains: "GraphQL"
+    reproduction: "curl -s -X POST 'http://127.0.0.1:8080/api/graphql' -H 'Content-Type: application/json' --data '{\"query\":\"{__typename}\"}'"
+
   - id: graphql_endpoint_discovered
     method: check
     expect: positive

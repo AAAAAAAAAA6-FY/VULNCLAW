@@ -25,6 +25,25 @@ cases:
     evidence_contains: "产品 JSON 特征命中"
     reproduction: "curl -s 'http://127.0.0.1:8080/nacos/v1/auth/users'  # 未鉴权枚举用户列表"
 
+  - id: nacos_unauth_users_paged
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8848
+    responses:
+      # 另一实例：readiness 带 version 指纹 + 用户列表以分页结构泄露
+      /nacos/v1/console/health/readiness:
+        status: 200
+        headers:
+          Content-Type: "application/json"
+        body: '{"status":"UP","version":"2.2.0"}'
+      /nacos/v1/auth/users:
+        status: 200
+        headers:
+          Content-Type: "application/json"
+        body: '{"totalCount":2,"pageItems":[{"username":"nacos"},{"username":"admin"}]}'
+    evidence_contains: "用户列表"
+    reproduction: "curl -s 'http://127.0.0.1:8848/nacos/v1/auth/users?pageNo=1&pageSize=10'  # 未鉴权分页枚举用户列表（CVE-2021-29441 风险面）"
+
   - id: nacos_health_no_fingerprint
     method: scan
     expect: negative

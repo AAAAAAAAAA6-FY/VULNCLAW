@@ -1,0 +1,58 @@
+# 子域接管（scan 型）：第三方服务"未绑定"指纹正反例。
+# 引擎判定：目标响应命中 TAKEOVER_FINGERPRINTS（GitHub Pages / Heroku 等"资源不存在"文案）。
+# 泛解析差分：仅当"随机兄弟子域解析成功且响应与目标一致"才排除 ——
+#   本 fixture 用 example.com（不可解析），不会触发该分支，判定走纯指纹路径。
+module: vulnclaw.engines.subdomain_takeover
+class: SubdomainTakeoverEngine
+engine: subdomain_takeover
+
+cases:
+  - id: subdomain_takeover_github_pages
+    expect: positive
+    target: http://takeover-probe.example.com
+    responses:
+      takeover-probe.example.com:
+        status: 200
+        body: "<html><body><h1>404</h1><p>There isn't a GitHub Pages site here.</p></body></html>"
+    evidence_contains: "GitHub Pages"
+    reproduction: "curl -s 'http://takeover-probe.example.com' | grep -i \"GitHub Pages site here\""
+
+  - id: subdomain_takeover_heroku
+    expect: positive
+    target: http://heroku-probe.example.com
+    responses:
+      heroku-probe.example.com:
+        status: 404
+        body: "<html><body>No such app</body></html>"
+    evidence_contains: "Heroku"
+    reproduction: "curl -s 'http://heroku-probe.example.com' | grep -i 'No such app'"
+
+  - id: subdomain_takeover_s3_bucket
+    expect: positive
+    target: http://s3-probe.example.com
+    responses:
+      s3-probe.example.com:
+        status: 404
+        body: "<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>"
+    evidence_contains: "AWS S3"
+    reproduction: "curl -s 'http://s3-probe.example.com' | grep -i 'NoSuchBucket'"
+
+  - id: subdomain_takeover_clean_site
+    expect: negative
+    target: http://normal.example.com
+    responses:
+      normal.example.com:
+        status: 200
+        body: "<html><body><h1>Welcome to our site</h1><p>All systems operational.</p></body></html>"
+    evidence_contains: ""
+    reproduction: ""
+
+  - id: subdomain_takeover_generic_404
+    expect: negative
+    target: http://missing.example.com
+    responses:
+      missing.example.com:
+        status: 404
+        body: "<html><body><h1>404 Not Found</h1><p>The requested URL was not found on this server.</p></body></html>"
+    evidence_contains: ""
+    reproduction: ""

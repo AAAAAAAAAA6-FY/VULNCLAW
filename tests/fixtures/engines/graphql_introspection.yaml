@@ -8,6 +8,16 @@ class: GraphQLIntrospectionEngine
 engine: graphql_introspection
 
 cases:
+  - id: graphql_introspection_api_path
+    expect: positive
+    target: http://127.0.0.1:8080/api/graphql
+    responses:
+      /api/graphql:
+        status: 200
+        body: '{"data":{"__schema":{"queryType":{"name":"Query"},"types":[{"name":"User"}]}}}'
+    evidence_contains: "GraphQL"
+    reproduction: "curl -s -X POST 'http://127.0.0.1:8080/api/graphql' -H 'Content-Type: application/json' --data '{\"query\":\"{__schema{queryType{name}}}\"}'"
+
   - id: introspection_enabled
     method: scan
     expect: positive

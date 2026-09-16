@@ -12,11 +12,11 @@ cases:
     url: http://127.0.0.1:8080/order?amount=100
     param: amount
     parsed_query: "amount=100"
-    normal_resp: [200, '{"payable":100}', {}]
+    normal_resp: [200, '{"payable":100,"amount":100,"currency":"USD","note":"order total for the standard checkout flow"}', {}]
     responses:
       /order:
         status: 200
-        body: '{"payable":-100,"voucher_applied":true}'
+        body: '{"payable":-100,"voucher_applied":true,"amount":-100,"currency":"USD","note":"discount applied to order total for this transaction"}'
     evidence_contains: "金额"
     reproduction: "curl -s 'http://127.0.0.1:8080/order?amount=-100'  # 负金额/篡改使应付金额异常"
 
@@ -26,11 +26,11 @@ cases:
     url: http://127.0.0.1:8080/order?qty=2
     param: qty
     parsed_query: "qty=2"
-    normal_resp: [200, '{"total":200}', {}]
+    normal_resp: [200, '{"total":200,"qty":2,"currency":"USD","note":"standard checkout total for two items"}', {}]
     responses:
       /order:
         status: 200
-        body: '{"total":9999999999}'
+        body: '{"total":9999999999,"qty":9999999999,"currency":"USD","note":"quantity overflow accepted by server without validation"}'
     evidence_contains: "数量"
     reproduction: "curl -s 'http://127.0.0.1:8080/order?qty=2147483647'  # 数量越界使总额异常"
 
@@ -54,11 +54,13 @@ cases:
     url: http://127.0.0.1:8080/order?discount=10
     param: discount
     parsed_query: "discount=10"
-    normal_resp: [200, '{"total":100,"discount":10}', {}]
+    normal_resp: [200, '{"total":100,"discount":10,"note":"single discount value applied to this order"}', {}]
     responses:
+      # param=discount 走 _check_param_pollution：引擎追加第二个值 pollution_test，
+      # 要求响应回显该值（两个值都被处理）→ body 必须真含 pollution_test。
       /order:
         status: 200
-        body: '{"total":0,"discount":90,"coupon_applied":"FREE"}'
+        body: '{"total":0,"discount":90,"coupon_applied":"FREE","pollution_test":"echoed by server","note":"both parameter values were processed"}'
     evidence_contains: "优惠券"
     reproduction: "curl -s 'http://127.0.0.1:8080/order?discount=FREE'  # 超优惠/0元折扣绕过原价，服务端应用异常折扣"
 

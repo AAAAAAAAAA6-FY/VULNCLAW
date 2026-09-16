@@ -6,6 +6,20 @@ class: ContainerSecurityEngine
 engine: container_security
 
 cases:
+  - id: etc_kubernetes_mount_risk
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/pod
+    param: config
+    parsed_query: "config=x"
+    normal_resp: [200, "volumes:\n  - name: k8s\n    hostPath:\n      path: /etc/kubernetes\n      type: Directory", {}]
+    responses:
+      /pod:
+        status: 200
+        body: "volumes:\n  - name: k8s\n    hostPath:\n      path: /etc/kubernetes\n      type: Directory"
+    evidence_contains: "/etc/kubernetes"
+    reproduction: "curl -s 'http://127.0.0.1:8080/pod'  # 返回挂载宿主机 /etc/kubernetes 的 Pod 清单（逃逸前置）"
+
   - id: docker_sock_mount_risk
     method: check
     expect: positive

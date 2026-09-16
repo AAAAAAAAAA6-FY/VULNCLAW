@@ -63,6 +63,37 @@ def _test_funcs(path: Path) -> list[str]:
     ]
 
 
+def _resolve_imported_str_const(module_name: str, attr: str) -> str | None:
+    """从本包（vulnclaw.*）模块读取模块级字符串常量。
+
+    用途：引擎可能写 `name = ENGINE_NAME`（常量来自本包其它模块），静态口径若只认
+    本文件字面量就会**少算该引擎**（2026-09-16：symbolic_logic 因此漏计，
+    导致 audit 报 ENGINES=85 而运行时为 86）。仅解析 vulnclaw 包内模块，避免
+    导入外部依赖产生副作用。
+    """
+    if not str(module_name or "").startswith("vulnclaw."):
+        return None
+    rel = module_name[len("vulnclaw."):].replace(".", "/")
+    candidate = SRC / (rel + ".py")
+    if not candidate.is_file():
+        return None
+    try:
+        tree = ast.parse(candidate.read_text(encoding="utf-8", errors="replace"))
+    except Exception:  # noqa: BLE001 - 解析失败按无常量处理
+        return None
+    for st in tree.body:
+        if (
+            isinstance(st, ast.Assign)
+            and len(st.targets) == 1
+            and isinstance(st.targets[0], ast.Name)
+            and st.targets[0].id == attr
+            and isinstance(st.value, ast.Constant)
+            and isinstance(st.value.value, str)
+        ):
+            return st.value.value
+    return None
+
+
 def _engine_names() -> list[tuple[str, str, str]]:
     """(引擎 name, 文件, 类名)"""
     out: list[tuple[str, str, str]] = []
@@ -102,6 +133,22 @@ def _engine_names() -> list[tuple[str, str, str]]:
             bases = class_bases.get(class_name, set())
             return "BaseEngine" in bases or any(is_engine_class(base, seen) for base in bases)
 
+        # `name = CONST` 的常量可能来自本包其它模块（如 symbolic_engine 的
+        # `name = ENGINE_NAME`）→ 建"常量名 → 来源模块"表，供回退解析。
+        # 注意相对 import：`from .symbolic.detectors import X` 的 node.module 是
+        # "symbolic.detectors"（不含包前缀），需按 level 拼回绝对模块名。
+        _pkg = "vulnclaw." + f.relative_to(SRC).with_suffix("").as_posix().replace("/", ".")
+        imported_from: dict[str, str] = {}
+        for _node in ast.walk(tree):
+            if isinstance(_node, ast.ImportFrom) and (_node.module or _node.level):
+                if _node.level:
+                    _base = ".".join(_pkg.split(".")[: -_node.level])
+                    _full = f"{_base}.{_node.module}" if _node.module else _base
+                else:
+                    _full = _node.module
+                for _alias in _node.names:
+                    imported_from[_alias.asname or _alias.name] = _full
+
         for node in ast.walk(tree):
             if not isinstance(node, ast.ClassDef):
                 continue
@@ -117,11 +164,20 @@ def _engine_names() -> list[tuple[str, str, str]]:
                             and tg.id == "name"
                             and (
                                 (isinstance(value, ast.Constant) and isinstance(value.value, str))
-                                or (isinstance(value, ast.Name) and value.id in constants)
+                                or (isinstance(value, ast.Name)
+                                    and (value.id in constants or value.id in imported_from))
                             )
                         ):
-                            resolved = value.value if isinstance(value, ast.Constant) else constants[value.id]
-                            out.append((resolved, f.name, node.name))
+                            if isinstance(value, ast.Constant):
+                                resolved = value.value
+                            elif value.id in constants:
+                                resolved = constants[value.id]
+                            else:
+                                resolved = _resolve_imported_str_const(
+                                    imported_from[value.id], value.id
+                                )
+                            if resolved:
+                                out.append((resolved, f.name, node.name))
     return out
 
 

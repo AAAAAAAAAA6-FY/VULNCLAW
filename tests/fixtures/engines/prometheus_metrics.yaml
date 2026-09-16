@@ -7,6 +7,24 @@ class: PrometheusMetricsExposureEngine
 engine: prometheus_metrics
 
 cases:
+  - id: metrics_go_runtime_exposed
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      /metrics:
+        status: 200
+        body: |
+          # HELP go_goroutines Number of goroutines that currently exist.
+          # TYPE go_goroutines gauge
+          go_goroutines 42
+          go_memstats_alloc_bytes 1.2e+07
+          node_cpu_seconds_total{cpu="0"} 123.4
+          node_memory_MemFree_bytes 8589934592
+          process_resident_memory_bytes 5.5e+07
+    evidence_contains: "Prometheus"
+    reproduction: "curl -s 'http://127.0.0.1:8080/metrics'  # 未授权暴露 Prometheus 指标端点"
+
   - id: metrics_endpoint_exposed
     method: scan
     expect: positive

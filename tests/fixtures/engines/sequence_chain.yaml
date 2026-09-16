@@ -5,6 +5,10 @@
 module: vulnclaw.engines.sequence_engines
 class: SequenceChainEngine
 engine: sequence_chain
+# oracle_covered：本引擎 check() 恒 None（设计如此，不进参数级调度池），
+# 能力入口是 run_sequence(steps) 多步编排 —— 已由 tests/test_engines_offline_oracle.py::
+# TestSequenceChain 覆盖（桩模块级 HTTP，跑单步/两步链与"正确拒绝越序"负例）。
+oracle_covered: true
 
 cases:
   - id: sequence_chain_skip_guard_bypass

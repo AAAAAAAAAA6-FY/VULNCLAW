@@ -6,13 +6,29 @@ class: APIVersionEngine
 engine: api_version
 
 cases:
+  - id: api_multiple_versions_v2_target
+    expect: positive
+    target: http://127.0.0.1:8080/api/v2/users
+    responses:
+      /api/v2/users:
+        status: 200
+        body: '[{"id":1},{"id":2}]'
+      /api/v3/users:
+        status: 200
+        body: '[{"id":1},{"id":2},{"id":3}]'
+    evidence_contains: "多版本"
+    reproduction: "curl -s -o /dev/null -w '%{http_code}\\n' 'http://127.0.0.1:8080/api/v2/users' 'http://127.0.0.1:8080/api/v3/users'  # v2+v3 同时存活"
+
   - id: api_multiple_versions_alive
     expect: positive
     target: http://127.0.0.1:8080/api/v1/users
     responses:
-      /api/v2/users:
+      /api/v1/users:
         status: 200
         body: '[{"id":1}]'
+      /api/v2/users:
+        status: 200
+        body: '[{"id":1},{"id":2}]'
     evidence_contains: "多版本"
     reproduction: "curl -s -o /dev/null -w '%{http_code}\\n' 'http://127.0.0.1:8080/api/v1/users' 'http://127.0.0.1:8080/api/v2/users'  # v1+v2 同时存活"
 

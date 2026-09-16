@@ -22,6 +22,39 @@ cases:
     evidence_contains: "发现 CORS 端点: http://127.0.0.1:8080/cors"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/cors' --data-urlencode 'url=x' → 期望命中「CORS 端点发现」"
 
+  - id: cors_positive_credentials_true
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/cors-cred
+    param: url
+    parsed_query: ""
+    normal_resp: [200, "<html><body>ok</body></html>", {}]
+    responses:
+      /cors-cred:
+        status: 200
+        body: "<html><body>ok</body></html>"
+        headers:
+          Access-Control-Allow-Origin: "https://app.example.com"
+          Access-Control-Allow-Credentials: "true"
+    evidence_contains: "发现 CORS 端点: http://127.0.0.1:8080/cors-cred"
+    reproduction: "curl -sS -i 'http://127.0.0.1:8080/cors-cred' | grep -i 'Access-Control-Allow-Credentials'  # 指定源 + 携带凭据"
+
+  - id: cors_positive_allow_methods_wildcard
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/cors-methods
+    param: url
+    parsed_query: ""
+    normal_resp: [200, "<html><body>ok</body></html>", {}]
+    responses:
+      /cors-methods:
+        status: 200
+        body: "<html><body>ok</body></html>"
+        headers:
+          Access-Control-Allow-Methods: "*"
+    evidence_contains: "发现 CORS 端点: http://127.0.0.1:8080/cors-methods"
+    reproduction: "curl -sS -i 'http://127.0.0.1:8080/cors-methods' | grep -i 'Access-Control-Allow-Methods'  # 方法通配"
+
   - id: cors_negative_no_acao
     method: check
     expect: negative

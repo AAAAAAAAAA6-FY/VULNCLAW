@@ -7,6 +7,10 @@
 module: vulnclaw.engines.symbolic_engine
 class: SymbolicLogicEngine
 engine: symbolic_logic
+# oracle_covered：scan() 以 kwarg `ir`（recon_brief.business_ir）为输入，
+# 无 IR 一律 fail-closed；IR 模型无法用 fixture 表达 —— 已由
+# tests/test_engines_offline_oracle.py::TestSymbolicLogic 覆盖（直接传 IR，纯 dry-run）。
+oracle_covered: true
 
 cases:
   # --- 正例（覆盖不同逻辑洞类：数量越界 / 越权 / 金额篡改 / 幂等-数量） ---

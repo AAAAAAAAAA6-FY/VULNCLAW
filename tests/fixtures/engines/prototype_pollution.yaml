@@ -16,7 +16,7 @@ cases:
     responses:
       /conf:
         status: 200
-        body: '{"__proto__":{"polluted":"vlc_polluted_aa11bb22"},"ok":true}'
+        body: '{"__proto__":{"polluted":"{{echo_match:config:vlc_polluted_[0-9a-f]+}}"},"ok":true}'
     evidence_contains: "vlc_polluted"
     reproduction: "curl -X POST 'http://127.0.0.1:8080/conf' -H 'Content-Type: application/json' --data '{\"__proto__\":{\"polluted\":\"vlcpp\"}}'"
 
@@ -44,13 +44,13 @@ cases:
     responses:
       /conf:
         status: 200
-        body: '{"__proto__":{"polluted":"vlc_polluted_c1d2e3f4"},"ok":true}'
+        body: '{"__proto__":{"polluted":"{{echo_match:config:vlc_polluted_[0-9a-f]+}}"},"ok":true}'
       /api:
         status: 200
         headers:
           Server: "nginx"
           X-Powered-By: "Lodash"
-        body: '{"ok":true,"leaked":{"polluted":"vlc_polluted_c1d2e3f4"}}'
+        body: '{"ok":true,"leaked":{"polluted":"{{echo_match:*:vlc_polluted_[0-9a-f]+}}"}}'
     evidence_contains: "gadget"
     reproduction: "curl -X POST 'http://127.0.0.1:8080/conf' -H 'Content-Type: application/json' --data '{\"__proto__\":{\"polluted\":\"vlcpp\"}}'"
 
@@ -64,7 +64,7 @@ cases:
     responses:
       /api:
         status: 200
-        body: '{"ok":true,"leaked":{"polluted":"vlc_polluted_a5b6c7d8"}}'
+        body: '{"ok":true,"leaked":{"polluted":"{{echo_match:*:vlc_polluted_[0-9a-f]+}}"}}'
     evidence_contains: "原型链污染"
     reproduction: "curl -X POST 'http://127.0.0.1:8080/conf' -H 'Content-Type: application/json' --data '{\"__proto__\":{\"polluted\":\"vlcpp\"}}'"
 

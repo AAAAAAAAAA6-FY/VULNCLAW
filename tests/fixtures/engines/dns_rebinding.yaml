@@ -7,6 +7,10 @@
 module: vulnclaw.engines.net_engines
 class: DnsRebindingEngine
 engine: dns_rebinding
+# oracle_covered：判据依赖两次真实 DNS 解析（TOCTOU / 混合网段），
+# HTTP 层 mock 无法表达 —— 已由 tests/test_engines_offline_oracle.py::
+# TestDnsRebinding 覆盖（桩 _resolve_a，引擎注释明确支持测试注入）。
+oracle_covered: true
 
 cases:
   - id: ttl_toctou_ip_flip

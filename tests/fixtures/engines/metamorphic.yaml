@@ -4,6 +4,10 @@
 module: vulnclaw.engines.metamorphic_engines
 class: MetamorphicEngine
 engine: metamorphic
+# oracle_covered：probe_replay/probe_idor 需"按请求次序返回不同响应"（重放产生不同资源标识），
+# 且需 settings.metamorphic_allow_state_changing 显式授权；已由 tests/test_engines_offline_oracle.py::
+# TestMetamorphic / TestMetamorphicPriceTampering 覆盖。
+oracle_covered: true
 
 cases:
   - id: metamorphic_amount_echo_reaccepted

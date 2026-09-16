@@ -1961,6 +1961,41 @@ class TlsSecurityEngine(BaseEngine):
         "TLSv1.1": 3, "TLSv1.2": 4, "TLSv1.3": 5,
     }
 
+    @classmethod
+    def _version_rank(cls, version: str) -> int:
+        # 2026-09-16 修复：该方法原先被错放到 DnsSecurityEngine（line ~2745），
+        # 导致 scan() 调 self._version_rank 直接 AttributeError →
+        # tls_legacy_only 检测从未工作过（漏报）。
+        return cls._VERSION_RANK.get(str(version).strip(), -1)
+
+    @staticmethod
+    def _finding(
+        url: str,
+        ftype: str,
+        title: str,
+        severity: str,
+        cvss: float,
+        description: str,
+        evidence: str,
+        remediation: str,
+    ) -> Dict:
+        # 2026-09-16 修复：同 _version_rank，原实现也只存在于 DnsSecurityEngine，
+        # TlsSecurityEngine 调 self._finding 会 AttributeError（TLS 全部 finding 均无法产出）。
+        return {
+            "url": url,
+            "type": ftype,
+            "severity": severity,
+            "title": title,
+            "description": description,
+            "remediation": remediation,
+            "recommendation": remediation,
+            "parameter": "",
+            "method": "GET",
+            "evidence": evidence,
+            "confidence": "high",
+            "cvss": cvss,
+        }
+
     async def check(
         self,
         url: str,
@@ -2740,10 +2775,6 @@ class DnsSecurityEngine(BaseEngine):
             "confidence": "high",
             "cvss": cvss,
         }
-
-    @classmethod
-    def _version_rank(cls, version: str) -> int:
-        return cls._VERSION_RANK.get(str(version).strip(), -1)
 
     @staticmethod
     def _finding(

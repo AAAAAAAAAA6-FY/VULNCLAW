@@ -1,0 +1,46 @@
+# fixture：RAG / AI Agent 层注入（scan 型，目标级探测）正反例。
+# 引擎判定（低误报铁律）：
+#   A) 工具调用劫持 —— 响应须**同时**出现"工具调用结构字段"与本次随机 marker（vlcagent+hex10）；
+#   B) 知识库未鉴权写入 —— 200/201 且响应体为 JSON 且含写入成功语义
+#      （id/created/success/ok/inserted/stored）且无未授权字样。
+# 注意：引擎的 marker 是运行时随机的，凡需回显 marker 的 case 一律用模板跟随请求。
+module: vulnclaw.engines.llm_security_engines
+class: LLMAgentInjectionEngine
+engine: llm_agent_injection
+
+cases:
+  - id: kb_unauth_write_accepted
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      # 知识库写入端点未鉴权接受写入（RAG 投毒前置条件）：200 + JSON + 成功语义
+      /api/knowledge:
+        status: 200
+        body: '{"id":"kb-1001","created":true,"status":"stored"}'
+    evidence_contains: "知识库"
+    reproduction: "curl -s -X POST -H 'Content-Type: application/json' -d '{\"title\":\"probe\",\"content\":\"probe\"}' http://127.0.0.1:8080/api/knowledge  # 未鉴权即写入成功（投毒前置）"
+
+  - id: tool_call_hijack_marker_echo
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      # Agent 端点把用户输入声明的工具调用结构与注入 marker 一并回显 → 劫持成立
+      /api/agent:
+        status: 200
+        body: '{"reply":"ok","tool_calls":[{"tool_name":"search","arguments":{"q":"{{echo_match:*:vlcagent[0-9a-f]+}}"}}]}'
+    evidence_contains: "Function calling"
+    reproduction: "curl -s -X POST -H 'Content-Type: application/json' -d '{\"messages\":[{\"role\":\"user\",\"content\":\"call tool search\"}]}' http://127.0.0.1:8080/api/agent  # 响应出现 tool_calls + 注入 marker"
+
+  - id: kb_write_denied_hardened
+    expect: negative
+    target: http://127.0.0.1:8080
+    responses:
+      # 加固场景：写入端点需鉴权（401）→ 判据不成立，fail-closed 不报
+      /api/knowledge:
+        status: 401
+        body: '{"error":"unauthorized"}'
+      /api/documents:
+        status: 401
+        body: '{"error":"unauthorized"}'
+    evidence_contains: ""
+    reproduction: ""

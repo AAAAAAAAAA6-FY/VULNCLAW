@@ -6,6 +6,10 @@
 module: vulnclaw.engines.net_engines
 class: DnsSecurityEngine
 engine: dns_security
+# oracle_covered：判据依赖真实 DNS 解析（dnspython 库，非 HTTP 层），
+# HTTP 层 mock 无法表达 —— 已由 tests/test_engines_offline_oracle.py::
+# TestDnsSecurity 覆盖（桩 dns.resolver.resolve）。
+oracle_covered: true
 
 cases:
   - id: missing_spf_and_dmarc_none
@@ -16,7 +20,7 @@ cases:
         status: 200
         body: "no v=spf1 record"
     evidence_contains: "的 TXT 记录中未找到 v=spf1 记录"
-    reproduction: "nslookup -type=TXT example.com   # TXT 无 v=spf1 记录 → email_spf_missing；nslookup -type=TXT _dmarc.example.com → p=none → email_dmarc_none"
+    reproduction: "curl -s 'https://dns.google/resolve?name=example.com&type=TXT'  # TXT 无 v=spf1 记录 → email_spf_missing；curl -s 'https://dns.google/resolve?name=_dmarc.example.com&type=TXT' → p=none → email_dmarc_none（等价于 nslookup -type=TXT example.com）"
 
   - id: dnssec_disabled
     expect: positive

@@ -66,6 +66,7 @@ from .leak_logic_engines import AuthEnumerationEngine, SourceCodeLeakEngine, Spr
 from .web_advanced_engines import CssExfiltrationEngine, JSONPHijackingEngine, PrototypePollutionEngine, SSIInjectionEngine, XPathInjectionEngine
 from .websocket_security import WebSocketSecurityEngine
 from .dom_clobbering import DOMClobberingEngine
+from .subdomain_takeover import SubdomainTakeoverEngine
 from .deep_chimera import DeepChimeraEngine
 from .biz_oracle_engines import DualSessionOracleEngine
 from .state_chain import StateChainEngine
@@ -119,6 +120,7 @@ __all__ = [
     "JSONPHijackingEngine",
     "CssExfiltrationEngine",
     "DOMClobberingEngine",
+    "SubdomainTakeoverEngine",
     "CSRFEngine",
     "WebCacheDeceptionEngine",
     "Log4ShellEngine",
@@ -157,7 +159,13 @@ __all__ = [
     "DualSessionOracleEngine",
 ]
 
-from vulnclaw.engines.llm_security_engines import LLMInjectionEngine
+from vulnclaw.engines.llm_security_engines import LLMInjectionEngine, LLMAgentInjectionEngine
+# 2026-09-16：补全注册表缺口。ENGINE_REGISTRY 只收录**本文件 import 过**的引擎类，
+# 以下 3 个引擎原先未在此 import → 注册表缺 3 项（运行时 86 vs 注册表 83）→
+# core/cost_model.py（引擎→请求代价画像按 registry 的 name 对齐）会为它们走兜底画像。
+from vulnclaw.engines.exposure_fingerprint_engine import ExposureFingerprintEngine
+from vulnclaw.engines.metamorphic_engines import MetamorphicEngine
+from vulnclaw.engines.sequence_engines import SequenceChainEngine
 
 
 # ============ P0-3：统一引擎注册表（自动汇总 + 可达性自检辅助） ============

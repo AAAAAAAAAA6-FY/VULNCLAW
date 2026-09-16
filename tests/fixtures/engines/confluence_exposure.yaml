@@ -7,6 +7,24 @@ class: ConfluenceExposureEngine
 engine: confluence_exposure
 
 cases:
+  - id: confluence_unauth_space_read
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      /rest/applinks/1.0/manifest:
+        status: 200
+        headers:
+          Content-Type: "application/json"
+        body: '{"applicationLinks":[{"typeId":"confluence","name":"wiki"}]}'
+      /rest/api/content?limit=1:
+        status: 200
+        headers:
+          Content-Type: "application/json"
+        body: '{"results":[{"id":"99123","type":"page","title":"Roadmap-2026"}],"size":1}'
+    evidence_contains: "Confluence"
+    reproduction: "curl -s 'http://127.0.0.1:8080/rest/api/content?limit=1'  # 未授权读取页面内容"
+
   - id: confluence_unauth_content_read
     method: scan
     expect: positive

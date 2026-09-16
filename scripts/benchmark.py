@@ -25,6 +25,7 @@ import argparse
 import asyncio
 import importlib
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -82,24 +83,178 @@ def _load_yaml(path: Path) -> Dict:
     return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
 
-def _make_fake_async_get(responses: Dict):
+_TMPL_RE = re.compile(
+    r"\{\{\s*(echo|echo_match|echo_hex)\s*:\s*([A-Za-z0-9_\-\[\]\.\*]+)\s*(?::\s*([^}]+?)\s*)?\}\}"
+)
+
+
+def _collect_request_values(url, kwargs) -> Dict[str, List[str]]:
+    """收集本次请求携带的所有参数值（URL 全文 + query + data/json 表单体）。
+
+    `__url__` 保存 URL 全文（含 path）：走私类引擎的随机 marker 在**路径**里
+    （如 `GET /smuggled-<hex>`），query/body 解析取不到，只能从 URL 全文提取。
+    """
+    values: Dict[str, List[str]] = {}
+    try:
+        values.setdefault("__url__", []).append(str(url))
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for key, val in parse_qs(urlparse(str(url)).query).items():
+            values.setdefault(key, []).extend(val)
+    except Exception:  # noqa: BLE001 - 解析失败不影响其它来源
+        pass
+    for holder in ("data", "json", "params"):
+        payload = kwargs.get(holder)
+        if isinstance(payload, dict):
+            for key, val in payload.items():
+                values.setdefault(str(key), []).append(str(val))
+        elif isinstance(payload, str):
+            try:
+                for key, val in parse_qs(payload).items():
+                    values.setdefault(key, []).extend(val)
+            except Exception:  # noqa: BLE001
+                pass
+    return values
+
+
+def _merge_history(history: Dict[str, List[str]], values: Dict[str, List[str]]) -> None:
+    """把本次请求的参数值并入历史池（供后续"不带 payload 的验证请求"回放 marker）。"""
+    if history is None:
+        return
+    for key, vals in (values or {}).items():
+        history.setdefault(key, []).extend(vals)
+
+
+def _render_dynamic_body(body: str, url, kwargs, history=None) -> str:
+    """渲染 body 中的动态占位符：`{{echo:param}}`、`{{echo_match:param:regex}}`。
+
+    为什么需要：部分引擎的判据依赖**运行时随机值**——JSONP 引擎的
+    `vlcjsp+token_hex(4)` callback、原型污染引擎的 `vlc_polluted_<hex>` marker、
+    SSI 引擎的 `vlcssi+token_hex(4)` token。写死的 fixture 与随机值永不相等，
+    这些正例就**静默变成假正例**（2026-09-16 健康检查一次拉出 29 个）。
+
+    取值优先级：本次请求参数 → 历史请求池（`history`）。后者是为"落地验证"
+    这类**不带 payload 的后续请求**准备的：如原型污染注入后 GET `/api` 验证，
+    该请求本身不含 marker，但服务端已"记住"了污染，响应里会带 marker。
+
+      - `{{echo:callback}}`              回显 `callback` 参数原值；
+      - `{{echo_match:param:<regex>}}`   从 `param` 参数值里正则提取随机 marker；
+      - `{{echo_match:*:<regex>}}`       从本次 + 历史**全部**参数值里搜。
+    """
+    if "{{" not in body:
+        return body
+    values = _collect_request_values(url, kwargs)
+    history = history or {}
+
+    def _sub(match: "re.Match[str]") -> str:
+        kind, name, pattern = match.group(1), match.group(2), match.group(3)
+        if name == "*":
+            candidates = [v for vals in values.values() for v in vals]
+            candidates += [v for vals in history.values() for v in vals]
+        else:
+            candidates = list(values.get(name) or [])
+            if not candidates:
+                candidates = list(history.get(name) or [])
+        for candidate in candidates:
+            if kind == "echo":
+                return candidate
+            if kind == "echo_hex":
+                # 提取参数值里最长的 hex 串（12 位随机 token 这类；
+                # 正则写法 `[0-9a-f]{12}` 里的 `{}` 会与模板语法冲突，故单独提供）
+                found = re.findall(r"[0-9a-f]{8,}", candidate)
+                if found:
+                    return max(found, key=len)
+                continue
+            if pattern:
+                found = re.search(pattern, candidate)
+                if found:
+                    return found.group(0)
+        return ""
+
+    return _TMPL_RE.sub(_sub, body)
+
+
+def _when_matches(cond: str, values: Dict[str, List[str]], headers=None) -> bool:
+    """匹配 `when` 条件。
+
+    两种来源：
+      - 请求参数值：`param=子串` / `param~正则`
+      - 请求头（不分大小写）：`header:Name=子串` / `header:Name~正则`
+        （弱口令引擎的 Basic 探测就是"同一 URL、按是否带 Authorization 返回不同响应"）
+    """
+    text = str(cond).strip()
+    if text.lower().startswith("header:"):
+        found = re.match(r"header:\s*([A-Za-z0-9_\-]+)\s*(=|~)\s*(.+)$", text, re.I)
+        if not found:
+            return False
+        name, op, want = found.group(1).lower(), found.group(2), found.group(3).strip()
+        source = {str(k).lower(): [str(v)] for k, v in (headers or {}).items()}
+    else:
+        found = re.match(r"([A-Za-z0-9_\-]+)\s*(=|~)\s*(.+)$", text)
+        if not found:
+            return False
+        name, op, want = found.group(1), found.group(2), found.group(3).strip()
+        source = values
+    for candidate in source.get(name) or []:
+        if op == "=" and want in candidate:
+            return True
+        if op == "~" and re.search(want, candidate):
+            return True
+    return False
+
+
+def _select_response(entry, url, kwargs, history=None):
+    """选定本次要用的响应配置。
+
+    `entry` 为 dict 时即单响应（既有格式，向后兼容）；为 list 时按 `when`
+    条件逐条匹配，取首个命中项，最后一条应留作无条件兜底。
+
+    为什么需要：有些引擎的判定**依赖对不同请求给不同响应**——用户枚举引擎
+    分别用 `admin` 与随机 ghost 用户名登录，比较两种响应差异。mock 若对同一
+    URL 恒返回同一响应，差异恒为 0，正例就永远跑不出来（2026-09-16 健康检查
+    发现 app 的 `auth_enumeration::login_user_enum_diff` 正是此因）。
+    """
+    if not isinstance(entry, list):
+        return entry
+    values = _collect_request_values(url, kwargs)
+    headers = kwargs.get("headers") or {}
+    for candidate in entry:
+        if not isinstance(candidate, dict):
+            continue
+        cond = candidate.get("when")
+        if not cond or _when_matches(cond, values, headers):
+            return candidate
+    return None
+
+
+def _make_fake_async_get(responses: Dict, history: Dict = None):
     """按 URL 子串匹配返回预设响应（模拟 async_get 的 (status, text, headers)）。
 
     支持字段：
       - status/body/reflect：既有能力（reflect 把 query 参数值拼入 body）；
+      - body 内的 `{{echo:...}}` / `{{echo_match:...:regex}}` 动态模板（见 _render_dynamic_body）；
       - headers：响应头 dict（CORS 等仅看响应头的引擎需要）；
       - ws_accept：按请求的 Sec-WebSocket-Key 动态计算 RFC6455 Accept 头
         （WebSocket 握手语义：Key 每次随机，故 Accept 无法预写，必须动态计算）。
+
+    `history` 为跨请求共享的参数值池（由 `_run_case` 注入，GET/POST 共用），
+    使"注入请求带来的随机 marker"能在后续验证请求的响应里复现。
     """
     calls = []
+    shared_history: Dict[str, List[str]] = history if history is not None else {}
 
     async def _get(url, *args, **kwargs):
         s = str(url)
         calls.append(s)
+        _merge_history(shared_history, _collect_request_values(s, kwargs))
         for suffix, resp in (responses or {}).items():
             if str(suffix) in s:
+                resp = _select_response(resp, s, kwargs, shared_history)
+                if resp is None:
+                    continue
                 print(f"      [mock] HIT  {s} -> {resp.get('status', 200)}")
-                body = str(resp.get("body", ""))
+                body = _render_dynamic_body(str(resp.get("body", "")), s, kwargs, shared_history)
                 if resp.get("reflect"):
                     values = parse_qs(urlparse(s).query)
                     reflected = " ".join(
@@ -129,29 +284,90 @@ def _make_fake_async_get(responses: Dict):
     return _get
 
 
-def _make_fake_async_post(responses: Dict):
-    """按 URL 子串匹配返回预设 POST 响应。"""
+def _make_fake_async_post(responses: Dict, history: Dict = None):
+    """按 URL 子串匹配返回预设 POST 响应（同样支持动态模板与 headers）。"""
     calls = []
+    shared_history: Dict[str, List[str]] = history if history is not None else {}
 
     async def _post(url, *args, **kwargs):
         s = str(url)
         calls.append(s)
+        _merge_history(shared_history, _collect_request_values(s, kwargs))
         for suffix, resp in (responses or {}).items():
             if str(suffix) in s:
-                return int(resp.get("status", 200)), str(resp.get("body", "")), {}
+                resp = _select_response(resp, s, kwargs, shared_history)
+                if resp is None:
+                    continue
+                body = _render_dynamic_body(str(resp.get("body", "")), s, kwargs, shared_history)
+                return int(resp.get("status", 200)), body, dict(resp.get("headers") or {})
         return 404, "", {}
 
     _post.calls = calls
     return _post
 
 
+def _run_probe_method(spec: Dict, engine, loop, method_name: str) -> List[Dict]:
+    """调用引擎的**专有探针方法**（非 check/scan 的具名方法）。
+
+    为什么需要：部分引擎把能力做成专有方法、不进通用调度池——如 OAuth 的
+    `test_redirect_uri_hijack(url, params, session)`、Metamorphic 的
+    `probe_replay_idempotency(endpoint, params, ...)`。fixture 若只能声明
+    check/scan，这些用例就永远是假正例（明明是引擎真实能力，却测不到）。
+
+    按方法签名尽力注入常见参数：url/endpoint 取 fixture 的 url|target；
+    params 从 parsed_query 解析；session 传 None（引擎内部走已打桩的 HTTP 函数）。
+    返回值归一化为 findings 列表。
+    """
+    probe = getattr(engine, method_name, None)
+    if not callable(probe):
+        print(f"  [!] case {spec.get('id')}: 引擎无方法 {method_name}")
+        return []
+    import inspect
+    from urllib.parse import parse_qsl
+
+    endpoint = spec.get("url", spec.get("target", "http://127.0.0.1:8080"))
+    try:
+        names = set(inspect.signature(probe).parameters)
+    except (TypeError, ValueError):
+        names = set()
+    call_kwargs: Dict = {}
+    if "url" in names:
+        call_kwargs["url"] = endpoint
+    if "endpoint" in names:
+        call_kwargs["endpoint"] = endpoint
+    if "params" in names:
+        call_kwargs["params"] = dict(parse_qsl(str(spec.get("parsed_query") or "")))
+    if "session" in names:
+        call_kwargs["session"] = None
+    try:
+        result = loop.run_until_complete(probe(**call_kwargs))
+    except TypeError:
+        # 签名不兼容 → 退化为单位置参数（endpoint）
+        result = loop.run_until_complete(probe(endpoint))
+    if isinstance(result, list):
+        return [r for r in result if isinstance(r, dict)]
+    if isinstance(result, dict):
+        return [result]
+    if isinstance(result, tuple):
+        return [r for r in result if isinstance(r, dict)]
+    return []
+
+
 def _run_case(spec: Dict, engine, loop) -> List[Dict]:
-    """注入 mock 响应后运行 fixture 声明的 scan 或 check 入口。"""
+    """注入 mock 响应后运行 fixture 声明的 scan / check / 专有探针入口。"""
     module_name = spec.get("module") or getattr(
         engine.__class__, "__module__", ""
     )
-    fake = _make_fake_async_get(spec.get("responses") or {})
-    fake_post = _make_fake_async_post(spec.get("responses") or {})
+    # GET/POST 共享同一个参数值池：注入请求（POST json 体）带来的随机 marker
+    # 需在后续验证请求（GET /api）的响应里复现。
+    shared_history: Dict[str, List[str]] = {}
+    fake = _make_fake_async_get(spec.get("responses") or {}, shared_history)
+    # POST 可用独立的 `post_responses`（缺省回退 responses）——有些引擎对同一 URL 的
+    # GET（取表单/ViewState）与 POST（提交篡改值）要求**不同响应**，
+    # 如 ViewState 引擎：GET 拿 __VIEWSTATE，POST 后应回显 MAC 校验失败。
+    fake_post = _make_fake_async_post(
+        spec.get("post_responses") or spec.get("responses") or {}, shared_history
+    )
     had_benchmark_fake = hasattr(engine, "_benchmark_fake")
     previous_benchmark_fake = getattr(engine, "_benchmark_fake", None)
     setattr(engine, "_benchmark_fake", fake)
@@ -179,8 +395,11 @@ def _run_case(spec: Dict, engine, loop) -> List[Dict]:
                 _extra_saved[_name] = getattr(mod, _name)
                 setattr(mod, _name, fake)
     try:
-        if str(spec.get("method") or "scan").lower() == "check":
+        method_name = str(spec.get("method") or "scan").lower()
+        if method_name == "check":
             normal_resp = spec.get("normal_resp") or [200, "", {}]
+            # 透传 fixture 声明的可选上下文（如 state_chain 二次触发需要的消费端点列表）
+            extra_kwargs = {k: spec[k] for k in ("endpoints", "consumers") if spec.get(k)}
             finding = loop.run_until_complete(
                 engine.check(
                     spec.get("url", spec.get("target", "http://127.0.0.1:8080")),
@@ -188,13 +407,17 @@ def _run_case(spec: Dict, engine, loop) -> List[Dict]:
                     tuple(normal_resp),
                     spec.get("parsed_query", ""),
                     None,
+                    **extra_kwargs,
                 )
             )
             return [finding] if finding else []
-        findings = loop.run_until_complete(
-            engine.scan(spec.get("target", "http://127.0.0.1:8080"), None)
-        )
-        return findings or []
+        if method_name == "scan":
+            findings = loop.run_until_complete(
+                engine.scan(spec.get("target", "http://127.0.0.1:8080"), None)
+            )
+            return findings or []
+        # 专有探针方法（如 oauth.test_redirect_uri_hijack / metamorphic.probe_*）
+        return _run_probe_method(spec, engine, loop, method_name)
     except Exception as exc:  # noqa: BLE001 - 单 case 异常记为未检出
         print(f"  [!] case {spec.get('id')} 执行异常: {exc}")
         return []

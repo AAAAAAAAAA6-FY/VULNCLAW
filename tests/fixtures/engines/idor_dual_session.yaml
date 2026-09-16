@@ -7,6 +7,10 @@
 module: vulnclaw.engines.biz_oracle_engines
 class: DualSessionOracleEngine
 engine: idor_dual_session
+# oracle_covered：diagnose() 需要 IdentityMatrix 双身份矩阵输入（非 HTTP 可表达），
+# 已由 tests/test_engines_offline_oracle.py::TestIdorDualSession 覆盖
+# （桩 dual_session_probe 返回横向泄露差分签名 + 拦截场景 fail-closed 负例）。
+oracle_covered: true
 
 cases:
   - id: cross_account_private_leak

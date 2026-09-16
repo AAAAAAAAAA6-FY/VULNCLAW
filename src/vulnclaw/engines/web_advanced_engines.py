@@ -155,8 +155,12 @@ class SSIInjectionEngine(BaseEngine):
     ]
 
     UNIX_PASSWD_RE = re.compile(r"root:[x*]?:0:0:")
+    # 2026-09-16 修复：原 `[a-z]{2,5}` 既漏 `Wednesday`（`nesday` 为 6 字母），
+    # 也不支持标准缩写形式 `Wed,`——两者都会把真实 SSI DATE_LOCAL 回显判成无回显（漏报）。
     DATE_LOCAL_RE = re.compile(
-        r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]{2,5}, \d{2}-[A-Z][a-z]{2}-\d{4} \d{2}:\d{2}:\d{2}", re.I
+        r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?, "
+        r"\d{2}-[A-Z][a-z]{2}-\d{4} \d{2}:\d{2}:\d{2}",
+        re.I,
     )
     SSI_ERROR_RE = re.compile(
         r"\[an error occurred while processing this directive\]", re.I

@@ -5,11 +5,21 @@ class: APIVersionDiffEngine
 engine: api_version_diff
 
 cases:
+  - id: old_api_version_v2_target
+    expect: positive
+    target: http://127.0.0.1:8080/api/v3/users
+    responses:
+      /api/v1/users:
+        status: 200
+        body: '[{"id":1,"name":"alice"},{"id":2,"name":"bob"},{"id":3,"name":"carol"},{"id":4,"name":"dave"}]'
+    evidence_contains: "可访问"
+    reproduction: "curl -s 'http://127.0.0.1:8080/api/v2/users'  # v3 目标探测到旧版本 v2 仍可访问"
+
   - id: old_api_version_alive
     expect: positive
     target: http://127.0.0.1:8080/api/v2/users
     responses:
-      /api/v2/users:
+      /api/v1/users:
         status: 200
         body: '[{"id":1,"name":"alice"},{"id":2,"name":"bob"},{"id":3,"name":"carol"}]'
     evidence_contains: "可访问"

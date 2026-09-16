@@ -555,8 +555,54 @@ class RequestSmugglingEngine(BaseEngine):
         except BaseException:
             logger.debug("suppressed exception (engine audit)")
 
+        # h2c / HTTP2 降级走私（2026-09-16 新增）：补 HTTP/1.1 CL.TE 之外的协议面
+        await self._detect_h2c_upgrade(target, session, timeout, findings)
+
         logger.info(f"   ✅ Smuggling 完成，发现 {len(findings)} 个问题")
         return findings
+
+    async def _detect_h2c_upgrade(self, target: str, session, timeout, findings: List[Dict]) -> None:
+        """h2c（HTTP/2 cleartext）升级走私检测。
+
+        原理：边缘代理按 HTTP/1.1 解析（且不认识 h2c），后端支持 h2c。攻击者发
+        `Upgrade: h2c` 让**后端**切到 HTTP/2 → 此后用 HTTP/2 语义（如 :method 伪造、
+        双 Content-Length）绕过前端基于 HTTP/1.1 的长度检查，形成 H2.CL/H2.TE 类走私。
+
+        判据（保守 —— 不接受"支持 h2c"就等同"可走私"这种过度推断）：
+          - 服务端回 **101 Switching Protocols** → h2c 升级被接受，暴露面成立（High）；
+          - 回 200/400/426 → 未接受明文升级，不报。
+        """
+        try:
+            headers = {
+                "Upgrade": "h2c",
+                "Connection": "Upgrade, HTTP2-Settings",
+                # 合法的 HTTP/2 SETTINGS 帧（空设置）base64url —— 缺它不少实现直接 400
+                "HTTP2-Settings": "AAMAAABkAAQAAP__",
+            }
+            resp = await async_get(target, headers=headers, session=session,
+                                   timeout=timeout, no_retry=True)
+            status, _text = self._parse_response(resp)
+            if status == 101:
+                findings.append({
+                    'url': target,
+                    'type': 'HTTP请求走私-h2c升级暴露面',
+                    'severity': 'High',
+                    'ai_verdict': '中',
+                    'confidence': 'medium',
+                    'evidence': (
+                        '服务端对 `Upgrade: h2c + HTTP2-Settings` 返回 101 Switching Protocols；'
+                        '若前置代理仅按 HTTP/1.1 解析，攻击者可借 HTTP/2 承载语义'
+                        '（H2.CL / H2.TE）绕过其长度检查实施走私'
+                    ),
+                    'recommendation': (
+                        '边缘代理与后端保持一致的协议处理与规范化；'
+                        '禁用不必要的 h2c 明文升级（仅在内网且已确认一致性时启用）；'
+                        '统一由可信前端重写 Content-Length/Transfer-Encoding'
+                    ),
+                    'method': 'h2c_upgrade_accepted',
+                })
+        except BaseException:
+            logger.debug("suppressed exception (engine audit)")
 
     def _parse_response(self, resp):
         if isinstance(resp, tuple):

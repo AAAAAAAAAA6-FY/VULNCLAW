@@ -5,10 +5,10 @@
 > 引擎覆盖 = 引擎注册名是否在任何测试文件中被提到（粗略但足以定位 gap）。
 > 注意：这里统计静态引擎定义；继承名称、模块常量名称或动态注册可能不在 静态表中。运行时实例化/启用数量以扫描报告的 `engine_inventory` 为准。
 
-- 测试文件：**177** 个
-- 测试函数：**2438** 个
-- 引擎总数：**83** ｜ 有测试提及：**83** ｜ **未被提及：0**
-- 深度覆盖（DEPTH）：**84** 个引擎有 evidence+reproduction 深度断言（口径：pytest `*_deep_*` 测试含 evidence/payload 断言，或 fixture 正例带非空 `evidence_contains`+`reproduction`）
+- 测试文件：**179** 个
+- 测试函数：**2530** 个
+- 引擎总数：**86** ｜ 有测试提及：**86** ｜ **未被提及：0**
+- 深度覆盖（DEPTH）：**86** 个引擎有 evidence+reproduction 深度断言（口径：pytest `*_deep_*` 测试含 evidence/payload 断言，或 fixture 正例带非空 `evidence_contains`+`reproduction`）
 
 ## 关键模块覆盖
 
@@ -36,19 +36,20 @@
 |---|---|
 | test_engines_core.py | 98 |
 | test_platform_security.py | 56 |
+| test_p3_batch2.py | 54 |
 | test_eval_prf.py | 53 |
-| test_sp20_redis_backend.py | 46 |
+| test_sp20_redis_backend.py | 53 |
 | test_engine_adversarial.py | 44 |
 | test_finding_schema.py | 44 |
 | test_unit_recon.py | 44 |
 | test_optimization_c1_c2_c3.py | 42 |
 | test_verification_gateway.py | 41 |
 | test_mcp_server.py | 38 |
+| test_sp20_master.py | 36 |
 | test_cost_model.py | 33 |
 | test_tool_health.py | 33 |
 | test_interop.py | 31 |
 | test_target_capacity_probe.py | 29 |
-| test_p3_batch2.py | 27 |
 | test_s1_deep_react.py | 27 |
 | test_sprint2.py | 27 |
 | test_sprint4.py | 27 |
@@ -56,9 +57,10 @@
 | test_oob_channel.py | 26 |
 | test_session_manager.py | 26 |
 | test_benchmark_eval.py | 24 |
+| test_feedback_ledger.py | 24 |
+| test_engines_offline_oracle.py | 23 |
 | test_plan_e.py | 23 |
 | test_request_feed.py | 23 |
-| test_sp20_master.py | 23 |
 | test_instructions.py | 22 |
 | test_p3_longterm.py | 22 |
 | test_target_lab.py | 22 |
@@ -76,6 +78,7 @@
 | test_symbolic_executor.py | 18 |
 | test_tool_output_guard.py | 18 |
 | test_version_regression_matrix.py | 18 |
+| test_core_imports.py | 17 |
 | test_incremental_scan.py | 17 |
 | test_live_intake.py | 17 |
 | test_sp16_bandit.py | 17 |
@@ -104,14 +107,12 @@
 | test_cve_ingest.py | 13 |
 | test_e33_pure_http_crawler.py | 13 |
 | test_evidence_pack.py | 13 |
-| test_feedback_ledger.py | 13 |
 | test_ffuf_cache.py | 13 |
 | test_interop_api.py | 13 |
 | test_sequence_engines.py | 13 |
 | test_sp17_callgraph_cross.py | 13 |
 | test_unit_rate_limiter.py | 13 |
 | test_biz_oracle.py | 12 |
-| test_core_imports.py | 12 |
 | test_oob_evidence.py | 12 |
 | test_plugin_market.py | 12 |
 | test_sp17_report.py | 12 |
@@ -173,6 +174,7 @@
 | test_js_triage.py | 6 |
 | test_native_tools.py | 6 |
 | test_poc_generator.py | 6 |
+| test_react_tool_loop.py | 6 |
 | test_recon_tools_fixes.py | 6 |
 | test_sp17_export.py | 6 |
 | test_agent_audit_trail.py | 5 |

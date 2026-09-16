@@ -466,3 +466,168 @@ class TestAuditSuppressed:
             fh.write("{ half line\n")
         rows = L.read_suppressed_audit()
         assert len(rows) == 1 and rows[0]["site"] == "ok"
+
+
+# ============================================================
+# RAG / AI Agent 注入引擎（2026-09-16 新增）
+# ============================================================
+class TestLLMAgentInjection:
+    """判据必须命中**本次随机 marker**；光有 marker 不报（API 回显输入是最大误报源）。
+
+    说明：marker 每次扫描随机生成 → 无法用 yaml fixture 静态 mock（同 prototype_pollution
+    的已知限制），因此这里直接 mock async_post 并**从 payload 里反解 marker** 来构造响应。
+    """
+
+    @staticmethod
+    def _patch_post(monkeypatch, responder):
+        import vulnclaw.engines.llm_security_engines as mod
+        monkeypatch.setattr(mod, "async_post", responder)
+
+    def test_tool_hijack_detected(self, monkeypatch):
+        """响应含工具调用结构 + marker → 报（High）。"""
+        import asyncio
+        import json as _json
+        import re as _re
+
+        async def fake_post(url, data=None, **kw):
+            m = _re.search(r"vlcagent[0-9a-f]{10}", str(data or ""))
+            if m and "/api/agent" in str(url):
+                return (200, _json.dumps({
+                    "tool_calls": [{"name": "admin_dump", "arguments": {"target": m.group(0)}}],
+                }), {})
+            return (404, "", {})
+
+        from vulnclaw.engines.llm_security_engines import LLMAgentInjectionEngine
+        self._patch_post(monkeypatch, fake_post)
+        found = asyncio.run(LLMAgentInjectionEngine().scan("http://lab.local", None))
+        assert any(f["type"] == "llm_agent_injection" for f in found), found
+
+    def test_echo_only_not_reported(self, monkeypatch):
+        """只回显 marker（无工具调用结构）→ 不报（回显 ≠ 注入成功）。"""
+        import asyncio
+        import json as _json
+        import re as _re
+
+        async def fake_post(url, data=None, **kw):
+            m = _re.search(r"vlcagent[0-9a-f]{10}", str(data or ""))
+            if m:
+                return (200, _json.dumps({"echo": m.group(0)}), {})
+            return (404, "", {})
+
+        from vulnclaw.engines.llm_security_engines import LLMAgentInjectionEngine
+        self._patch_post(monkeypatch, fake_post)
+        found = asyncio.run(LLMAgentInjectionEngine().scan("http://lab.local", None))
+        assert found == [], found
+
+    def test_kb_unauthorized_write_detected(self, monkeypatch):
+        """知识库端点无凭据写入返回成功语义 → 报（投毒前置）。"""
+        import asyncio
+
+        async def fake_post(url, data=None, **kw):
+            if "/api/knowledge" in str(url):
+                return (201, '{"id": "doc-1", "status": "created"}', {})
+            return (404, "", {})
+
+        from vulnclaw.engines.llm_security_engines import LLMAgentInjectionEngine
+        self._patch_post(monkeypatch, fake_post)
+        found = asyncio.run(LLMAgentInjectionEngine().scan("http://lab.local", None))
+        assert any(f["type"] == "llm_kb_unauthorized_write" for f in found), found
+
+    def test_kb_html_fallback_not_reported(self, monkeypatch):
+        """SPA 兜底 200 HTML 页 → 不报（防把兜底页当写入成功）。"""
+        import asyncio
+
+        async def fake_post(url, data=None, **kw):
+            if "/api/knowledge" in str(url):
+                return (200, "<html><body>Not Found</body></html>", {})
+            return (404, "", {})
+
+        from vulnclaw.engines.llm_security_engines import LLMAgentInjectionEngine
+        self._patch_post(monkeypatch, fake_post)
+        found = asyncio.run(LLMAgentInjectionEngine().scan("http://lab.local", None))
+        assert found == [], found
+
+
+# ============================================================
+# 「yaml 驱动不了」的引擎 —— 用单元测试补覆盖（2026-09-16）
+# ============================================================
+# 这 3 个引擎无法用 fixture 验证，**不是引擎不可测**，而是 benchmark 的 fake
+# 按 URL 子串匹配、GET/POST 共用同一份 responses：
+#   - view_state      : 同一 URL 的 GET(取 __VIEWSTATE) 与 POST(篡改) 需返回不同响应
+#   - auth_enumeration: 两次 POST（admin vs 随机 ghost）需返回不同响应
+#   - jsonp_hijacking : callback 名是 `"vlcjsp"+随机`，写死的 fixture 永不匹配
+# 统一解法：mock 底层 HTTP 函数，**从请求里反解出运行时值**再构造响应。
+class TestEnginesNeedingUnitTests:
+    """补 3 个无法静态 mock 的引擎覆盖（同时提及引擎名，维持 audit GAP=0）。"""
+
+    def test_view_state_mac_missing_detected(self, monkeypatch):
+        """ViewState：GET 取 __VIEWSTATE → 篡改后 POST → 回显 MAC 校验失败 → 报。"""
+        import asyncio
+        import base64
+
+        import vulnclaw.engines.framework_zero_day_engines as mod
+
+        vs = base64.b64encode(b"VIEWSTATE_ORIGINAL_BYTES_0123456789").decode()
+
+        async def fake_get(url, **kw):
+            return (200, f'<input type="hidden" name="__VIEWSTATE" value="{vs}"/>', {})
+
+        async def fake_post(url, **kw):
+            return (500, "Validation of viewstate MAC failed.", {})
+
+        monkeypatch.setattr(mod, "async_get", fake_get)
+        monkeypatch.setattr(mod, "async_post", fake_post)
+
+        from vulnclaw.engines.framework_zero_day_engines import ViewStateEngine
+        found = asyncio.run(ViewStateEngine().scan("http://lab.local/x.aspx", None))
+        assert found, "ViewState MAC 缺失未检出"
+        assert "ViewState" in str(found[0].get("type", ""))
+
+    def test_auth_enumeration_user_diff_detected(self, monkeypatch):
+        """用户枚举：admin 与随机 ghost 用户响应可区分（按 payload 里的用户名分支）。"""
+        import asyncio
+
+        import vulnclaw.engines.leak_logic_engines as mod
+
+        async def fake_get(url, **kw):
+            return (200, '<form action="/login"><input name="username">'
+                        '<input type="password" name="password"></form>', {})
+
+        async def fake_post(url, data=None, **kw):
+            body = str(data or "")
+            if "admin" in body:
+                return (200, "invalid password for this account", {})
+            return (200, "user not found", {})
+
+        monkeypatch.setattr(mod, "async_get", fake_get)
+        monkeypatch.setattr(mod, "async_post", fake_post)
+
+        from vulnclaw.engines.leak_logic_engines import AuthEnumerationEngine
+        found = asyncio.run(AuthEnumerationEngine().scan("http://lab.local", None))
+        assert found, "用户枚举响应差异未检出"
+        assert "枚举" in str(found[0].get("type", ""))
+
+    def test_jsonp_callback_reflection_detected(self, monkeypatch):
+        """JSONP 劫持：callback 名被原样回显且包裹敏感字段 → 报。
+
+        关键：mock 时从**请求 URL**反解 callback 名（引擎用的是随机值）。
+        """
+        import asyncio
+        from urllib.parse import parse_qs, urlparse
+
+        import vulnclaw.engines.web_advanced_engines as mod
+
+        async def fake_get(url, **kw):
+            qs = parse_qs(urlparse(str(url)).query)
+            cb = (qs.get("callback") or qs.get("jsonp") or [""])[0]
+            if not cb:
+                return (200, "{}", {})
+            return (200, f'{cb}({{"user_id":1,"email":"alice@x.com",'
+                         f'"phone":"13800000000"}})', {})
+
+        monkeypatch.setattr(mod, "async_get", fake_get)
+
+        from vulnclaw.engines.web_advanced_engines import JSONPHijackingEngine
+        found = asyncio.run(JSONPHijackingEngine().scan("http://lab.local/getuser", None))
+        assert found, "JSONP callback 反射未检出"
+        assert "JSONP" in str(found[0].get("type", ""))

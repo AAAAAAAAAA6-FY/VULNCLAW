@@ -20,10 +20,14 @@ cases:
     expect: positive
     target: http://127.0.0.1:8080/login
     responses:
+      # 引擎扫描 Set-Cookie 头并逐项检查 Secure/HttpOnly/SameSite ——
+      # 缺任一属性即产出 finding，故 fixture 必须真的带上这枚弱 Cookie。
       /login:
         status: 200
         body: "ok"
-    evidence_contains: "会话"
+        headers:
+          Set-Cookie: "JSESSIONID=abc123; Path=/"
+    evidence_contains: "Cookie"
     reproduction: "curl -sS -m 8 -D - -o /dev/null -X POST -d 'username=admin&password=admin' http://127.0.0.1:8080/login  # 观察 Set-Cookie，缺 Secure/HttpOnly/SameSite 等安全属性 → 弱会话 Cookie 命中"
 
   - id: secured_session

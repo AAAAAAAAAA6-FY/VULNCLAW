@@ -6,6 +6,20 @@ class: Spring4ShellEngine
 engine: spring4shell
 
 cases:
+  - id: spring4shell_invalid_property_classloader
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/upload?file=x
+    param: file
+    parsed_query: "file=x"
+    normal_resp: [200, "upload ok", {}]
+    responses:
+      /upload:
+        status: 500
+        body: "java.lang.IllegalStateException: Invalid property 'classLoader' of bean class [java.lang.Class]"
+    evidence_contains: "classLoader"
+    reproduction: "curl --get 'http://127.0.0.1:8080/upload' --data-urlencode 'file=class.module.classLoader.resources.context.parent.pipeline.first.pattern=v'  # 触发参数绑定链"
+
   - id: spring4shell_request_rejected
     method: check
     expect: positive

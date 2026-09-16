@@ -12,11 +12,12 @@ cases:
     url: http://127.0.0.1:8080/checkout/confirm
     param: order
     parsed_query: "order=100"
-    normal_resp: [200, "<html><body><h1>Confirm your order</h1><p>Please review the following items and confirm payment to complete the purchase.</p><table>...</table></body></html>", {}]
+    normal_resp: [200, "<html><body><h1>Confirm your order</h1><p>Please review the following items and confirm payment to complete the purchase.</p><table>items and totals</table></body></html>", {}]
     responses:
+      # 引擎要求业务页 len>200 且不含登录词，登录页含登录词且与业务页差异显著。
       /checkout/confirm:
         status: 200
-        body: "<html><body><h1>Confirm your order</h1><p>Please review the following items and confirm payment to complete the purchase.</p><table>...</table></body></html>"
+        body: "<html><body><h1>Confirm your order</h1><p>Please review the following items and confirm payment to complete the purchase. Once confirmed the order enters fulfilment immediately and cannot be cancelled or refunded through this page.</p><table>items, quantities and totals</table></body></html>"
       /login:
         status: 200
         body: "<html><body><h1>Sign in</h1><label>请登录后继续</label></body></html>"
@@ -30,11 +31,12 @@ cases:
     url: http://127.0.0.1:8080/admin/dashboard
     param: menu
     parsed_query: "menu=overview"
-    normal_resp: [200, "<html><body><h1>Admin Dashboard</h1><p>Ops overview with active sessions, pending approvals, system metrics and cluster deployment status.</p><table>...</table></body></html>", {}]
+    normal_resp: [200, "<html><body><h1>Admin Dashboard</h1><p>Ops overview with active sessions, pending approvals, system metrics and cluster deployment status.</p><table>metrics and queues</table></body></html>", {}]
     responses:
+      # 引擎要求业务页 len>200 且不含登录词，登录页含登录词且与业务页差异显著。
       /admin/dashboard:
         status: 200
-        body: "<html><body><h1>Admin Dashboard</h1><p>Ops overview with active sessions, pending approvals, system metrics and cluster deployment status.</p><table>...</table></body></html>"
+        body: "<html><body><h1>Admin Dashboard</h1><p>Ops overview with active sessions, pending approvals, system metrics and cluster deployment status. Restricted operations are available to authenticated administrators only.</p><table>metrics, queues and audit trails</table></body></html>"
       /login:
         status: 200
         body: "<html><body><h1>Sign in</h1><label>请登录后继续</label></body></html>"
@@ -46,17 +48,22 @@ cases:
   - id: state_stored_second_order_profile
     method: check
     expect: positive
-    url: http://127.0.0.1:8080/profile/update
+    url: http://127.0.0.1:8080/profile/update?nick=guest
     param: nick
     parsed_query: "nick=guest"
+    # 二次触发分支需要消费端点列表（引擎直接 async_get，必须是完整 URL）；
+    # harness 会把 fixture 的 endpoints 透传给 check(**kwargs)。
+    endpoints:
+      - "http://127.0.0.1:8080/messages"
     normal_resp: [200, "<html><body><h1>Profile</h1><p>edit your display name</p></body></html>", {}]
     responses:
       /profile/update:
         status: 200
         body: "<html><body>profile updated</body></html>"
       /messages:
+        # 消费端点回显注入的存储标记（引擎用随机 stchain_<hex8>，模板跟随请求取值）
         status: 200
-        body: "<html><body><ul class=feed><li>guest echo: stchain_active 可见</li></ul></body></html>"
+        body: "<html><body><ul class=feed><li>echo: {{echo_match:*:stchain_[0-9a-f]+}} visible in feed</li></ul></body></html>"
     evidence_contains: "存储型二次触发"
     reproduction: "curl -sS -m 8 'http://127.0.0.1:8080/profile/update' --data-urlencode 'nick=stchain_a1b2c3d4'  # 第一步注入存储型标记 stchain_<hex8>\ncurl -sS -m 8 'http://127.0.0.1:8080/messages'  # 第二步消费端点回显该标记(HTTP 200) 存储型二次触发"
 

@@ -29,6 +29,15 @@ cases:
     expect: negative
     target: https://127.0.0.1:8080/app
     responses:
+      # HSTS 检查请求的是 base（=target 本身），必须给它带 HSTS 头，
+      # 否则会被判"缺少 HSTS"→ 假负例（之前正是此因）。
+      /app:
+        status: 401
+        # body 用非 JSON 文本：BOLA 探测（/users/1 vs /users/2）会因子串匹配命中本 key，
+        # 相同 JSON 响应会被判"对象级越权"；非 JSON 文本使该判定不成立。
+        body: "unauthorized"
+        headers:
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains"
       /api:
         status: 401
         body: '{"error":"unauthorized"}'

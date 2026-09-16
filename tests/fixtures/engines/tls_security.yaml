@@ -7,6 +7,10 @@
 module: vulnclaw.engines.net_engines
 class: TlsSecurityEngine
 engine: tls_security
+# oracle_covered：TLS 判据依赖真实握手（协议版本/加密套件/证书），
+# HTTP 层 mock 无法表达 —— 已由 tests/test_engines_offline_oracle.py::
+# TestTlsSecurity 覆盖（桩 _handshake / _probe_protocol_support）。
+oracle_covered: true
 
 cases:
   - id: legacy_protocol_and_rc4
@@ -17,7 +21,19 @@ cases:
         status: 200
         body: "ok"
     evidence_contains: "服务端仍可与以下已废弃协议完成握手"
-    reproduction: "openssl s_client -connect 127.0.0.1:443 -tls1_1 2>&1 </dev/null | head -8  # 服务端接受 TLSv1.1 握手 → tls_legacy_protocol_enabled；openssl s_client -connect 127.0.0.1:443 -cipher RC4-SHA 2>&1 </dev/null | head -8  # RC4 套件可达 → tls_weak_cipher"
+    reproduction: "curl -sI --tlsv1.1 --tls-max 1.1 'https://127.0.0.1:443/'  # 仍能完成 TLSv1.1 握手 → tls_legacy_protocol_enabled（等价 openssl s_client -tls1_1）；openssl s_client -connect 127.0.0.1:443 -cipher RC4-SHA 2>&1 </dev/null | head -8  # RC4 套件可达 → tls_weak_cipher"
+
+  - id: weak_cipher_3des_only
+    expect: positive
+    # 单独覆盖 tls_weak_cipher 分支：协商 3DES 弱套件，协议为 TLSv1.2（不触发 legacy 分支），
+    # 与上方 legacy_protocol+RC4 组合 case 区分开，证明弱套件判定独立可检出。
+    target: https://127.0.0.1:443/
+    responses:
+      /:
+        status: 200
+        body: "ok"
+    evidence_contains: "协商套件:"
+    reproduction: "openssl s_client -connect 127.0.0.1:443 -cipher 3DES-SHA 2>&1 </dev/null | head -8  # 3DES 弱套件可达 → tls_weak_cipher（协议为 TLSv1.2 时不触发废弃协议判定）"
 
   - id: tlsv13_aead_valid_cert
     expect: negative
