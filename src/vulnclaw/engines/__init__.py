@@ -70,6 +70,7 @@ from .subdomain_takeover import SubdomainTakeoverEngine
 from .deep_chimera import DeepChimeraEngine
 from .biz_oracle_engines import DualSessionOracleEngine
 from .state_chain import StateChainEngine
+from .stored_tracker import StoredPayloadTrackerEngine
 from .parsing_shadow import ParsingShadowEngine
 from .symbolic_engine import SymbolicLogicEngine
 
@@ -155,6 +156,7 @@ __all__ = [
     "SolrExposureEngine",
     "ParsingShadowEngine",
     "StateChainEngine",
+    "StoredPayloadTrackerEngine",
     "DeepChimeraEngine",
     "DualSessionOracleEngine",
 ]

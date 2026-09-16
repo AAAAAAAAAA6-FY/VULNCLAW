@@ -361,6 +361,16 @@ async def _run_idor_dual_session_line(self) -> int:
             _quota_log("idor_dual_session", int(getattr(settings, "idor_max_probes", 40) or 40),
                        0, 0, note="no_second_identity")
             return 0
+        # 多身份对（2026-09-17 增强）：--instruction 多账号 → 两两对比做 BOLA 越权。
+        # 兼容性：只能构成 1 对时（单账号 + 匿名兜底），行为与改造前**完全一致**。
+        # 预算纪律：`idor_max_probes` 仍然是**总探测数**上限（不是每对一份）——
+        # 身份对变多时预算被分摊，**不会**把请求量按对数放大（防多账号打爆目标）。
+        pairs = im.identity_pairs()
+        if not pairs:
+            logger.info("ℹ️ [IDOR-双会话] 未能构成对比身份对，跳过差分线（fail-closed）")
+            _quota_log("idor_dual_session", int(getattr(settings, "idor_max_probes", 40) or 40),
+                       0, 0, note="no_identity_pair")
+            return 0
         oracle = DualSessionOracleEngine()
         cands = _collect_idor_candidates(self._recon_brief or {}, self.target or "")
         if not cands:
@@ -371,20 +381,41 @@ async def _run_idor_dual_session_line(self) -> int:
         budget = int(getattr(settings, "idor_max_probes", 40) or 40)
         made = 0
         probed = 0
-        for ep, param, val in cands[:budget]:
-            probed += 1
-            try:
-                f = await oracle.diagnose(ep, param, val, im, session_mgr)
-            except Exception:  # noqa: BLE001 - 单候选失败不阻断
-                logger.debug("suppressed exception (core audit)")
+        _seen_keys = set()
+        for _a_role, _b_role in pairs:
+            if made >= budget or probed >= budget:
+                break
+            if not im.set_pair(_a_role, _b_role):
                 continue
-            if f:
+            logger.info(f"👥 [IDOR-双会话] 身份对比: {_a_role} vs {_b_role}")
+            for ep, param, val in cands[:budget]:
+                if made >= budget or probed >= budget:
+                    break
+                probed += 1
+                try:
+                    f = await oracle.diagnose(ep, param, val, im, session_mgr)
+                except Exception:  # noqa: BLE001 - 单候选失败不阻断
+                    logger.debug("suppressed exception (core audit)")
+                    continue
+                if not f:
+                    continue
+                # 去重：多身份对会重复命中同一处越权（`(url, param, type)` 相同）→ 只报一次。
+                # 并把"是哪两个身份对比出来的"写进 finding，便于人工复核（不参与判定）。
+                _k = (str(f.get("url") or ""), str(f.get("parameter") or ""), str(f.get("type") or ""))
+                if _k in _seen_keys:
+                    continue
+                _seen_keys.add(_k)
+                try:
+                    f["identity_pair"] = [_a_role, _b_role]
+                except Exception:  # noqa: BLE001
+                    pass
                 self._add_finding(f)
                 self._idor_findings = getattr(self, "_idor_findings", 0) + 1
                 made += 1
-            if made >= budget:
-                break
-        logger.info(f"🔑 [IDOR-双会话] 差分线完成：{len(cands)} 候选 → {made} 发现")
+        logger.info(
+            f"🔑 [IDOR-双会话] 差分线完成：{len(pairs)} 对身份 × {len(cands)} 候选 "
+            f"→ 探测 {probed}，发现 {made}"
+        )
         _quota_log("idor_dual_session", budget, len(cands), probed, made)
         return made
     except Exception as e:  # noqa: BLE001

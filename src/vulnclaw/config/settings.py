@@ -151,6 +151,23 @@ class Settings(BaseSettings):
     report_sigma_enable: bool = Field(True, alias="REPORT_SIGMA_ENABLE")
 
     # ========== AI 配置 ==========
+    # AI 探针（"AI 层2"）：为参数生成 2-3 个针对性探针，**前置**于固定 payload 列表
+    # （只前置不替代，固定列表完整保留 —— 探针无法证明漏洞不存在，替代即漏报）。
+    # 2026-09-16 补登：此前 `engines/base.py::_ai_probe` 一直是
+    # `getattr(settings, "ai_probe_enabled", True)` 读取该开关，但 settings 里**从未定义**
+    # 过这个字段 → 实际恒为 True，**无法关闭**。补上正式字段（默认 True，与历史行为一致），
+    # 使离线/测试环境可显式关闭，避免 fixture 与 benchmark 触发真实 LLM 调用。
+    ai_probe_enabled: bool = Field(True, alias="AI_PROBE_ENABLED")
+    # AI 跨引擎关联（correlate）：把已验证的发现串成攻击链（危害语义聚合，非新的利用）。
+    # 只吃 verdict=="confirm" 的发现、至少 2 个才成链、链 finding 一律 verdict=likely
+    # 且不伪造引擎归属；fail-open。
+    ai_correlate_enabled: bool = Field(True, alias="AI_CORRELATE_ENABLED")
+    # AI 报告叙述（narrate）：为高价值（Critical/High）发现补 impact / remediation_ai /
+    # narrative —— 报告原"修复建议"是静态 CWE 映射表套模板，且没有 impact 字段。
+    # 纪律：只补不覆盖；**绝不触碰引擎自带的 remediation**（AI 结果写进 remediation_ai
+    # 供人决定是否采纳）；只对 Critical/High 做（实测报告 76% 是 Info，写叙述是烧钱）；
+    # 严格校验 type 精确命中（防把建议安到别的漏洞上）；fail-open。
+    ai_narrate_enabled: bool = Field(True, alias="AI_NARRATE_ENABLED")
     # 默认模型池（AI_MODELS 未配置时使用；模型名支持 1/2/4/5 别名或全名，任意数量）
     DEFAULT_AI_MODEL_CODES: List[str] = ["1", "2", "4", "5"]
     # AI 档位（AI_MODE）：0~4 五种模式
@@ -437,6 +454,11 @@ class Settings(BaseSettings):
     idor_role_cookies_file: str = Field("", alias="IDOR_ROLE_COOKIES_FILE")
     # victim ID 池规模（相邻/随机突变数量），直接喂给 IDOREngine._generate_id_mutations
     idor_victim_mutations: int = Field(6, alias="IDOR_VICTIM_MUTATIONS")
+    # 多角色 IDOR（2026-09-17）：单次扫描最多对比多少"身份对"。
+    # 身份对数随账号数**平方**增长（N 个账号 → C(N,2) 对），而每一对都会实打实发请求
+    # （还会做 victim 突变），必须设上限，否则多账号场景既会打爆目标、也会烧光预算。
+    # 0 = 不限（不推荐）。仅在 >2 个真实角色时才会真正触发截断。
+    idor_max_identity_pairs: int = Field(6, alias="IDOR_MAX_IDENTITY_PAIRS")
     # 公开资源/SPA 壳排除阈值：A/B 均为 200 且 body_sim>=阈值 且无私有标记 → 丢弃
     idor_shell_sim_threshold: float = Field(0.85, alias="IDOR_SHELL_SIM_THRESHOLD")
     # 本阶段探测预算（每个候选端点的最大请求对数量）
