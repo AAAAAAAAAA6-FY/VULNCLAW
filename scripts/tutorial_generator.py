@@ -186,7 +186,7 @@ class TutorialGenerator:
             try:
                 template = self._jinja_env.get_template("tutorial.md.j2")
                 return template.render(**data, now=datetime.now().strftime("%Y-%m-%d %H:%M"))
-            except Exception:
+            except Exception:  # noqa: BLE001
                 pass
 
         # 无 Jinja2 时使用内置模板

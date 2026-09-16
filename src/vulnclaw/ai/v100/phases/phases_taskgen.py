@@ -121,13 +121,13 @@ async def _scan_idor(self):
             try:
                 results = await scan_idor(test_url, session_mgr, roles)
                 idor_findings.extend(results)
-            except Exception:
+            except Exception:  # noqa: BLE001
                 logger.debug("suppressed exception (core audit)")
         for f in idor_findings:
             self._add_finding(f)
             self._idor_findings += 1
         logger.info(f"   ✅发现 {len(idor_findings)} 个IDOR漏洞")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.warning(f"⚠️ IDOR扫描失败: {e}")
 def _collect_invariant_candidates(brief, target: str = ""):
     """B2：收集"动作语义"候选端点（reset/charge/coupon/pay 等 hint 词命中）。"""
@@ -671,7 +671,7 @@ async def _check_default_creds(self):
             self._add_finding(c)
             self._cred_findings += 1
         logger.info(f"   Found {len(creds)} default credentials")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.warning(f"⚠️ 默认凭证检查失败: {e}")
 async def _generate_tasks(self):
     logger.info("🔎 [总指挥] 生成任务...")
@@ -859,7 +859,7 @@ async def _generate_tasks(self):
         if cve_task:
             await self.task_queue.add_task(cve_task, cve_task.get("priority", 10))
             tasks_added += 1
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.debug(f"[CVE任务] 生成异常（不影响主流程）: {e}")
     enable_engine_bundle = os.getenv("ENABLE_ENGINE_BUNDLE", "true").lower() != "false"
     parameter_tasks = 0
@@ -1451,10 +1451,10 @@ async def _gen_cve_task(self) -> dict | None:
                     logger.debug("[CVE任务] CVE 索引构建后仍无法加载，跳过")
                     return None
                 logger.info(f"[CVE任务] CVE 索引离线构建成功（{n} 条）")
-            except Exception as be:
+            except Exception as be:  # noqa: BLE001
                 logger.debug(f"[CVE任务] CVE 索引离线构建失败，跳过: {be}")
                 return None
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.debug(f"[CVE任务] CVE 索引加载失败，跳过: {exc}")
         return None
 
