@@ -466,6 +466,65 @@ class BaseEngine(ABC):
             logger.debug(f"AI Payload 生成失败: {e}")
         return [original_payload]
 
+    async def _probe_payloads(
+        self,
+        url: str,
+        param: str,
+        context_hint: str = "",
+        max_count: int = None,
+        base_payloads: List[Tuple[str, str]] = None,
+    ) -> List[Tuple[str, str]]:
+        """AI 探针前置 + 固定 payload 兜底（"AI 层2"接线，2026-09-16）。
+
+        背景：``_ai_probe``（AI 生成 2-3 个针对性探针）早已实现，但**全项目无任何调用点**
+        —— 属"已定义但悬空"的能力。此处提供统一接线点，让引擎用一行即可获得
+        "AI 优先探针"而无需感知 AI 是否存在。
+
+        设计（顺序即成本模型）：
+          1. **AI 探针排在最前**：低误报、能触发明显差异回显 → 利于"早命中早停"，
+             对多数参数只需 1-3 个请求就能定性；
+          2. **固定 payload 列表完整追加在探针之后，不替代**。
+             理由（保守原则）：AI 探针只能提高"优先命中"的概率，**无法证明漏洞不存在**。
+             若用探针替代固定列表，一旦 AI 判断失误就直接变成漏报，而
+             "探针已覆盖固定列表能力"这一假设**从未被度量**。
+             要真正收窄固定列表，应由命中率统计驱动 —— 参考项目已有的
+             ``growth_shadow_mode`` 范式（先影子统计、有数据后再翻转开关）。
+          3. 开关关闭 / 无参数 / 任何异常 → 返回**纯固定列表**（fail-open 到原行为，
+             绝不因 AI 故障而少发 payload）。
+
+        调用方约定：把返回值当普通 payload 列表遍历即可。
+        """
+        base_payloads = (
+            list(base_payloads)
+            if base_payloads is not None
+            else self.get_payloads(param, max_count)
+        )
+        if not param or not getattr(settings, "ai_probe_enabled", True):
+            return base_payloads
+        try:
+            probes = await self._ai_probe(self.name, url, param, context_hint)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[AI探针] {self.name} 生成失败，降级固定列表: {exc}")
+            return base_payloads
+        if not probes:
+            return base_payloads
+        ordered: List[Tuple[str, str]] = []
+        seen = set()
+        for probe_payload, probe_desc in probes.items():
+            if probe_payload and probe_payload not in seen:
+                seen.add(probe_payload)
+                ordered.append((probe_payload, f"[AI探针] {probe_desc}"))
+        ai_count = len(ordered)
+        for item in base_payloads:
+            if item[0] not in seen:
+                seen.add(item[0])
+                ordered.append(item)
+        logger.debug(
+            f"[AI探针] {self.name}/{param}: AI 前置 {ai_count} 条，"
+            f"固定列表 {len(base_payloads)} 条完整保留（共 {len(ordered)}）"
+        )
+        return ordered
+
     @abstractmethod
     async def check(
         self,

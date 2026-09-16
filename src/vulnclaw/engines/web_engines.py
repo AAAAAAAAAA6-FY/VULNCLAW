@@ -161,12 +161,22 @@ class XSSEngine(BaseEngine):
             self.log_debug(f"参数 {param} 无反射，跳过 XSS 检测")
             return None
 
-        payloads = self.reorder_payloads_by_param(param)
         if is_static:
-            payloads = payloads[:5]
+            # 静态页保持原行为（浅测 5 条）：不引入 AI 探针，避免探针挤占本就很小的配额
+            payloads = self.reorder_payloads_by_param(param)[:5]
         else:
             # P1-③：探针判上下文 → 针对性 payload 优先（检出更快更准；只重排不删除）
             ctx = await self._probe_reflection_context(url, param, parsed_query, session)
+            # AI 层2 接线（2026-09-16）：AI 探针**前置**，固定 payload 列表完整保留。
+            # ⚠️ 不替代固定列表 —— 探针只能提高"优先命中"概率，无法证明漏洞不存在；
+            # 先用探针争取早命中早返回，未命中时仍按原列表穷举（零 FN 风险）。
+            # 传入重排后的列表作为 base，保持原有"按参数名重排"语义不变。
+            payloads = await self._probe_payloads(
+                url,
+                param,
+                context_hint=f"反射上下文={ctx}",
+                base_payloads=self.reorder_payloads_by_param(param),
+            )
             if ctx != "body":
                 payloads = self._prioritize_payloads_for_context(payloads, ctx)
 
