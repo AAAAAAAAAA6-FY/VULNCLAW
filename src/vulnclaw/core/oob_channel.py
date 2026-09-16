@@ -13,7 +13,8 @@ fastjson/struts2 等）此前只做带内回显判定，目标不回显就漏检
 统一接入外带通道，提供：
 
   - token 申请：为每次注入生成唯一随机 token，可拼接成 OOB 地址
-  - 通道分配：interactsh（DNS+HTTP）为主，dnslog.cn（HTTP）为备，均不可用返回 None
+  - 通道分配：interactsh（DNS+HTTP）为主，dnslog.cn（HTTP）为备，selfhost
+    （自托管 HTTP+LDAP，无公网依赖）为末位兜底，均不可用返回 None
   - 回调查询：按 token 过滤，返回匹配的交互记录
   - 盲打判定：wait_for_interaction() 轮询直到出现该 token 的 DNS/HTTP 回调
 
@@ -21,6 +22,14 @@ fastjson/struts2 等）此前只做带内回显判定，目标不回显就漏检
   - 只认「注册过的真实带外域名」发来的回调，绝不使用假域名（fake oast 域名会堵死降级链）。
   - 交互须精确匹配本次 token 才判定命中，避免历史/串台回调解读。
   - 纯本地驱动，interactsh-client 缺失时静默降级，不抛异常。
+
+通道一览（provider 参数）：
+  auto       interactsh → dnslog → selfhost（selfhost 仅本地/私网目标，见 _selfhost_loop_active）
+  interactsh 强制 interactsh（需要 client 二进制 + 可达服务端）
+  dnslog     强制 dnslog.cn（公网第三方，仅 DNS 型）
+  selfhost   强制自托管 OOB 服务器：本机监听器提供 HTTP 与 LDAP/TCP 两型回调，
+             不依赖公网 VPS、不依赖 interactsh-server 二进制。安全默认只绑
+             127.0.0.1（显式配置 OOB_SELFHOST_HOST 才可对外），详见下方边界说明。
 """
 import asyncio
 import atexit
@@ -29,9 +38,10 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, asdict
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.tool_registry import run_tool, load_tool_config, resolve_tool_path
@@ -52,6 +62,25 @@ _OAST_DOMAIN_RE = re.compile(
 # 设置 OOB_INTERACTSH_SERVER（如 https://oob.example.com）后，所有 interactsh
 # 注册/轮询均走该私有服务，摆脱公共 oast.me 的限流与单点故障；未设置则用公共服务器。
 _OOB_INTERACTSH_SERVER = (os.environ.get("OOB_INTERACTSH_SERVER") or "").strip()
+
+# P6-5：自托管 OOB（provider="selfhost"）对外配置。
+# 默认只绑 127.0.0.1（仅本机/私网目标回连）。显式设置 OOB_SELFHOST_HOST
+# （可为 IP 或域名，如 "192.168.1.100" / "oob.example.com"）后：
+#   - 监听器绑定 0.0.0.0（对外可回连）；
+#   - 回调基址 use 配置的 host，供外部目标回连。
+# 安全语义：不设置 = 只信本机回环，杜绝公网任意源打到监听器写假命中。
+_OOB_SELFHOST_HOST = (os.environ.get("OOB_SELFHOST_HOST") or "").strip()
+
+
+def _selfhost_callback_base() -> Tuple[str, str]:
+    """selfhost 通道绑定与回连地址 (bind_host, callback_host)。
+
+    显式配置 OOB_SELFHOST_HOST → 监听所有接口 + 回调基址用配置 host；
+    未配置 → 仅绑 127.0.0.1（安全默认，外部目标回连不到）。
+    """
+    if _OOB_SELFHOST_HOST:
+        return "0.0.0.0", _OOB_SELFHOST_HOST
+    return "127.0.0.1", "127.0.0.1"
 
 
 def validate_interactsh_server(server: Optional[str] = None) -> Dict[str, object]:
@@ -97,6 +126,10 @@ def get_oob_diagnostics() -> Dict[str, object]:
         "client_path": client or "",
         "network_checked": False,
         "callback_verified": False,
+        # 自托管通道（provider="selfhost"）：只报"本进程内是否已就绪"，
+        # 不代表目标真的能回连（那必须靠真实回调验证）。
+        "selfhost_enabled": is_selfhost_active(),
+        "selfhost_authorities": selfhost_authorities(),
     }
 
 # A1.3：支持的带外回调协议（LDAP/RMI/SMB/SMTP + 既有 DNS/HTTP）
@@ -113,14 +146,14 @@ _OOB_PROTOCOLS = ("ldap", "rmi", "smb", "smtp", "dns", "http", "https")
 class LocalOOBListener:
     """本机 HTTP 回调监听器：请求路径逐行写入 hits 文件，供 oracle 轮询。"""
 
-    def __init__(self, hits_file: str):
+    def __init__(self, hits_file: str, host: str = "127.0.0.1"):
         self.hits_file = hits_file
+        self.host = host
         self.port = 0
         self._srv = None
 
     def start(self) -> int:
         import http.server
-        import threading
         hits = self.hits_file
 
         class _H(http.server.BaseHTTPRequestHandler):
@@ -141,7 +174,7 @@ class LocalOOBListener:
             def log_message(self, *args):
                 return
 
-        self._srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        self._srv = http.server.ThreadingHTTPServer((self.host, 0), _H)
         self.port = int(self._srv.server_address[1])
         threading.Thread(target=self._srv.serve_forever, daemon=True).start()
         return self.port
@@ -164,14 +197,14 @@ class LocalLDAPListener:
     ——无需完整 LDAP 协议解码（低误报铁律：只有"目标真回连了本机端口"才算实锤）。
     """
 
-    def __init__(self, hits_file: str):
+    def __init__(self, hits_file: str, host: str = "127.0.0.1"):
         self.hits_file = hits_file
+        self.host = host
         self.port = 0
         self._srv = None
 
     def start(self) -> int:
         import socketserver
-        import threading
         hits = self.hits_file
 
         class _H(socketserver.BaseRequestHandler):
@@ -208,7 +241,7 @@ class LocalLDAPListener:
                     except OSError:
                         pass
 
-        self._srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _H)
+        self._srv = socketserver.ThreadingTCPServer((self.host, 0), _H)
         self.port = int(self._srv.server_address[1])
         threading.Thread(target=self._srv.serve_forever, daemon=True).start()
         return self.port
@@ -226,6 +259,11 @@ _LOCAL_LISTENER: Optional["LocalOOBListener"] = None
 _LOCAL_LDAP_LISTENER: Optional["LocalLDAPListener"] = None
 _LOCAL_HITS_FILE: str = ""
 _LOCAL_LDAP_BASE: str = ""
+# selfhost 回调去重：同一 (token, 协议) 只入库一次。hits 文件行被每轮 poll
+# 重读、且 OOBInteraction 时间戳按生成时刻填充——若走全键去重，时间漂移会让
+# 同一条回调重复入库。一次注入只对应一个 token 一个协议，按 (token, proto)
+# 收敛不丢失证据，且天然兼容同进程多次 poll / 多实例共享同一 hits 文件。
+_SELFHOST_HIT_KEYS: set = set()
 
 
 def enable_local_oob() -> Optional[str]:
@@ -239,17 +277,18 @@ def enable_local_oob() -> Optional[str]:
     global _LOCAL_LISTENER, _LOCAL_LDAP_LISTENER, _LOCAL_HITS_FILE, _LOCAL_LDAP_BASE
     try:
         from vulnclaw.config import settings as _st
+        _bind, _cb = _selfhost_callback_base()
         if _LOCAL_LISTENER is None:
             fd, hits = tempfile.mkstemp(prefix="oob_hits_", suffix=".txt")
             os.close(fd)
-            _LOCAL_LISTENER = LocalOOBListener(hits)
+            _LOCAL_LISTENER = LocalOOBListener(hits, host=_bind)
             _LOCAL_LISTENER.start()
             _LOCAL_HITS_FILE = hits
         if _LOCAL_LDAP_LISTENER is None:
-            _LOCAL_LDAP_LISTENER = LocalLDAPListener(_LOCAL_HITS_FILE)
+            _LOCAL_LDAP_LISTENER = LocalLDAPListener(_LOCAL_HITS_FILE, host=_bind)
             _LOCAL_LDAP_LISTENER.start()
-            _LOCAL_LDAP_BASE = f"ldap://127.0.0.1:{_LOCAL_LDAP_LISTENER.port}"
-        base = f"http://127.0.0.1:{_LOCAL_LISTENER.port}"
+            _LOCAL_LDAP_BASE = f"ldap://{_cb}:{_LOCAL_LDAP_LISTENER.port}"
+        base = f"http://{_cb}:{_LOCAL_LISTENER.port}"
         _st.oob_base_url = base
         _st.oob_hits_file = _LOCAL_HITS_FILE
         return base
@@ -287,6 +326,29 @@ def local_oob_token_seen(token: str) -> bool:
     except OSError:
         pass
     return False
+
+
+def is_selfhost_active() -> bool:
+    """selfhost 通道（provider="selfhost"）是否已在本进程内就绪。
+
+    只报"本进程内是否已启用监听器"，**不代表目标真的能回连**（那必须靠
+    真实回调验证）。
+    """
+    return _LOCAL_LISTENER is not None and _LOCAL_LDAP_LISTENER is not None
+
+
+def selfhost_authorities() -> List[str]:
+    """selfhost 监听器的回调 authority 列表（供诊断/证据标注）。
+
+    返回形如 ["127.0.0.1:54321", "127.0.0.1:54322"]（HTTP 端口、LDAP 端口）；
+    未启用返回空列表。
+    """
+    authorities: List[str] = []
+    if _LOCAL_LISTENER is not None and _LOCAL_LISTENER.port:
+        authorities.append(f"{_selfhost_callback_base()[1]}:{_LOCAL_LISTENER.port}")
+    if _LOCAL_LDAP_LISTENER is not None and _LOCAL_LDAP_LISTENER.port:
+        authorities.append(f"{_selfhost_callback_base()[1]}:{_LOCAL_LDAP_LISTENER.port}")
+    return authorities
 
 
 async def wait_local_oob(token: str, timeout: int = 12) -> bool:
@@ -340,10 +402,22 @@ def disable_local_oob() -> None:
     _LOCAL_LISTENER = None
 
 
+def _selfhost_loop_active() -> bool:
+    """selfhost 回环是否可用于当前扫描：本机/私网目标已启用本地监听。
+
+    语义：仅当 enable_local_oob() 成功（监听器在跑）时才闭环可用；其中
+    OOB_SELFHOST_HOST 显式配置时监听对外，外部目标也能回连；未配置则
+    只信本机回环（maybe_enable_local_oob_for_target 已按目标判定）。
+    """
+    return is_selfhost_active()
+
+
 def maybe_enable_local_oob_for_target(target: str) -> Optional[str]:
     """目标为本机/私网时启用本地 OOB 回环；否则返回 None（绝不启用）。
 
     外部目标回连不到 127.0.0.1，启用只会让每个 OOB 声明白等等待秒数。
+    唯一例外：显式配置 OOB_SELFHOST_HOST（用户自建 OOB 服务器、监听对外）时，
+    外部目标也能回连配置的 host → 允许启用（见 _selfhost_callback_base）。
     """
     try:
         from urllib.parse import urlparse
@@ -359,7 +433,10 @@ def maybe_enable_local_oob_for_target(target: str) -> Optional[str]:
             except Exception:  # noqa: BLE001
                 _local = False
         if not _local:
-            return None
+            # 外部目标回连不到 127.0.0.1；仅当用户显式配置了对外可达的
+            # OOB_SELFHOST_HOST 时才允许启用，否则绝不启用。
+            if not _OOB_SELFHOST_HOST:
+                return None
         base = enable_local_oob()
         if base:
             logger.info(f"[OOB] 本地目标 → 启用本地 OOB 回环: {base}")
@@ -504,6 +581,7 @@ def reset_oob_breaker() -> None:
     _OOB_HIT_COUNT.clear()
     _DOMAIN_CACHE.clear()
     _INTERACTSH_SESSION.clear()
+    _SELFHOST_HIT_KEYS.clear()
     global _OOB_CHANNEL_DOWN_UNTIL
     _OOB_CHANNEL_DOWN_UNTIL = 0.0
 
@@ -588,6 +666,9 @@ class OOBChannel:
           auto       = 自动选择：interactsh 可用则用它，否则 dnslog，否则 None
           interactsh = 强制 interactsh
           dnslog     = 强制 dnslog.cn
+          selfhost   = 强制自托管 OOB：本机监听器提供 HTTP + LDAP/TCP 两型回调，
+                       零公网依赖。仅本机/私网目标可回连（默认只绑 127.0.0.1，
+                       显式配置 OOB_SELFHOST_HOST 才对外）。
         """
         self.provider = provider
         # 审计N：记录上次轮询是否故障（超时/异常/通道错）。用于区分
@@ -609,11 +690,23 @@ class OOBChannel:
     # 域名申请
     # ----------------------------------------------------------
     async def request_domain(self) -> Optional[str]:
-        """申请一个带外根域名（线程安全，缓存复用）。"""
+        """申请一个带外根域名（线程安全，缓存复用）。
+
+        provider="selfhost" 时返回本机监听器 authority（如 "127.0.0.1:54321"，
+        无域名概念）——调用方通过 interaction_url / protocol_callback 拿
+        本地回环地址。auto 链末位在本地/私网目标下以 selfhost 兜底。
+        """
         if self._domain:
             return self._domain
         # P0 熔断：通道熔断期内不再重复申请（注册本身要 8s，失败会拖死 worker）
         if is_channel_down():
+            return None
+        if self.provider == "selfhost":
+            d = await self._request_selfhost_domain()
+            if d:
+                self._domain, self._resolved_provider = d, "selfhost"
+                return d
+            logger.warning("[OOB] selfhost 通道不可用（本机监听器未就绪）。")
             return None
         if self.provider in ("auto", "interactsh"):
             d = await self._request_interactsh_domain()
@@ -629,10 +722,27 @@ class OOBChannel:
             if d:
                 self._domain, self._resolved_provider = d, "dnslog"
                 return d
+        # auto 末位：selfhost 兜底（仅本机/私网目标监听已启用时可闭环）
+        if self.provider == "auto" and _selfhost_loop_active():
+            d = await self._request_selfhost_domain()
+            if d:
+                self._domain, self._resolved_provider = d, "selfhost"
+                return d
         logger.warning("[OOB] 所有带外通道均不可用（无 interactsh-client 且 dnslog 失败）。")
         # P0 熔断：全部通道申请失败 → 通道级熔断，避免后续每个引擎各走一遍 8s 注册
         mark_channel_down("所有带外通道申请失败")
         return None
+
+    async def _request_selfhost_domain(self) -> Optional[str]:
+        """启用/复用本机监听器作为 selfhost 通道；返回 authority（127.0.0.1:PORT）。
+
+        幂等：监听器已在跑则直接复用。返回 ``host:port``（去协议）供
+        interaction_url / protocol_callback 拼接本地回环地址。
+        """
+        base = enable_local_oob()
+        if not base:
+            return None
+        return str(base).split("://", 1)[-1].rstrip("/")
 
     @staticmethod
     def _interactsh_server_args() -> List[str]:
@@ -749,15 +859,23 @@ class OOBChannel:
         return self._domain
 
     def interaction_url(self, token: str, scheme: str = "https") -> Optional[str]:
-        """返回触发回调的 URL：<scheme>://<token>.<domain>/。无域名返回 None。"""
+        """返回触发回调的 URL：<scheme>://<token>.<domain>/。无域名返回 None。
+
+        selfhost 模式：本机监听器无域名概念，回调落在路径上
+        （如 http://127.0.0.1:54321/{token}）。
+        """
         if not self._domain:
             return None
+        if self._resolved_provider == "selfhost":
+            return f"http://{self._domain}/{token}"
         return f"{scheme}://{token}.{self._domain}/"
 
     def dns_label(self, token: str) -> Optional[str]:
         """返回用于 DNS 类注入的完整子域：<token>.<domain>。"""
         if not self._domain:
             return None
+        if self._resolved_provider == "selfhost":
+            return None  # selfhost 无 DNS 型回调（本机监听器捕获 HTTP/LDAP/TCP）
         return f"{token}.{self._domain}"
 
     # ----------------------------------------------------------
@@ -766,10 +884,21 @@ class OOBChannel:
     # 目标一旦以任一协议回连 <token>.<domain>，interactsh 即记录该协议回调。
     # ----------------------------------------------------------
     def protocol_callback(self, token: str, proto: str) -> Optional[str]:
-        """返回指定协议的带外回调目标串（供引擎构造 payload）。无域名返回 None。"""
+        """返回指定协议的带外回调目标串（供引擎构造 payload）。无域名返回 None。
+
+        selfhost 模式：仅 HTTP/LDAP(TCP) 型可回连本机监听器（DNS/SMB/RMI/SMTP
+        无法指向 127.0.0.1 路径），返回本地回环地址；其余协议返回 None。
+        """
         if not self._domain or not token:
             return None
         proto = str(proto).lower()
+        if self._resolved_provider == "selfhost":
+            if proto in ("http", "https"):
+                return f"http://{self._domain}/{token}"
+            if proto == "ldap":
+                _ldap = local_oob_ldap_base()  # ldap://127.0.0.1:PORT
+                return f"{_ldap}/{token}" if _ldap else None
+            return None  # DNS/SMB/RMI/SMTP 型 selfhost 无法回连
         if proto == "dns":
             return f"{token}.{self._domain}"
         if proto in ("http", "https"):
@@ -807,6 +936,8 @@ class OOBChannel:
                 items = await self._poll_interactsh(timeout)
             elif self._resolved_provider == "dnslog":
                 items = await self._poll_dnslog(timeout)
+            elif self._resolved_provider == "selfhost":
+                items = self._poll_selfhost()
         except Exception as exc:  # noqa: BLE001
             # SP15-B 自证口径：任何回查异常（含超时/网络抖动）一律返回空，绝不抛错
             logger.debug(f"[OOB] poll 异常（忽略，返回空）: {exc}")
@@ -818,6 +949,45 @@ class OOBChannel:
                 _it.channel = self._resolved_provider or _it.channel
         self.record_interactions(items)  # A1.4：回调证据链持久化 + 去重
         return items
+
+    def _poll_selfhost(self) -> List[OOBInteraction]:
+        """selfhost 回调拉取：扫描本机 hits 文件，把含 token 的行转成交互。
+
+        行形态：HTTP 型为请求路径（首段即 token），LDAP 型为 "ldap <会话文本>"。
+        token 为 ≥8 位十六进制随机串，正则提取防串台；无 token 行忽略。
+        """
+        try:
+            from vulnclaw.config import settings as _st
+            hits = str(getattr(_st, "oob_hits_file", "") or "").strip()
+        except Exception:  # noqa: BLE001
+            return []
+        if not hits or not os.path.exists(hits):
+            return []
+        _tok_re = re.compile(r"\b([0-9a-f]{8,})\b")
+        out: List[OOBInteraction] = []
+        try:
+            with open(hits, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    m = _tok_re.search(line.lower())
+                    if not m:
+                        continue
+                    token = m.group(1)
+                    proto = "ldap" if line.lower().startswith("ldap") else "http"
+                    # 同一 token 同协议只入库一次（见 _SELFHOST_HIT_KEYS 注释）。
+                    _key = (token, proto)
+                    if _key in _SELFHOST_HIT_KEYS:
+                        continue
+                    _SELFHOST_HIT_KEYS.add(_key)
+                    out.append(OOBInteraction(
+                        token=token, protocol=proto, tag=proto,
+                        raw_protocol=line[:120], channel="selfhost",
+                    ))
+        except OSError:
+            pass
+        return out
 
     async def _poll_interactsh(self, timeout: int) -> List[OOBInteraction]:
         if not load_tool_config("interactsh-client"):
@@ -937,7 +1107,7 @@ class OOBChannel:
         if proc is not None and proc.returncode is None:
             try:
                 proc.terminate()
-            except Exception:
+            except Exception:  # noqa: BLE001
                 logger.debug("suppressed exception (core audit)")
         self._itsh_proc = None
 
@@ -947,7 +1117,7 @@ class OOBChannel:
             self._itsh_reader_task.cancel()
             try:
                 await self._itsh_reader_task
-            except (asyncio.CancelledError, Exception):
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 logger.debug("suppressed exception (core audit)")
             self._itsh_reader_task = None
         self._kill_itsh_sync()
@@ -1024,6 +1194,15 @@ class OOBChannel:
         for it in list(self._itsh_buffer):
             if it.token and it.token.lower() == token and it not in out:
                 out.append(it)
+        # selfhost 通道：hits 文件是本进程「已收到回调」的真源，可能尚未经 poll
+        # 落入审计链——熔断快速路径同样零成本地查一次（FN 防护语义与缓冲一致）。
+        if self._resolved_provider == "selfhost":
+            _chan = local_oob_channel(token)
+            if _chan and not any(it.token and it.token.lower() == token for it in out):
+                out.append(OOBInteraction(
+                    token=token, protocol=_chan, tag=_chan,
+                    raw_protocol="selfhost hits file", channel="selfhost",
+                ))
         return out
 
     async def wait_for_interaction(self, token: str, timeout: int = 15,
@@ -1077,7 +1256,11 @@ class OOBChannel:
     # 便捷：一次盲打探测（申请域名 + 生成 token + 地址）
     # ----------------------------------------------------------
     async def make_probe(self, scheme: str = "https") -> Optional[Dict]:
-        """一步拿到探测所需信息；通道不可用返回 None。"""
+        """一步拿到探测所需信息；通道不可用返回 None。
+
+        selfhost 无 DNS 型回调（dns_label 返回 None），dns 槽位兜底成
+        HTTP 回调地址，避免下游 payload 模板替换时拿到 None 报错。
+        """
         domain = await self.request_domain()
         if not domain:
             return None
@@ -1087,7 +1270,7 @@ class OOBChannel:
             "provider": self._resolved_provider,
             "token": token,
             "url": self.interaction_url(token, scheme),
-            "dns": self.dns_label(token),
+            "dns": self.dns_label(token) or self.interaction_url(token, "http"),
         }
 
     # ----------------------------------------------------------
@@ -1182,4 +1365,9 @@ def get_oob_evidence(token: Optional[str] = None) -> List[Dict]:
 __all__ = [
     "OOBChannel", "OOBInteraction", "make_oob_probe", "get_oob_audit",
     "get_oob_evidence", "validate_interactsh_server", "get_oob_diagnostics",
+    "is_selfhost_active", "selfhost_authorities",
+    "enable_local_oob", "local_oob_ldap_base", "local_oob_token_seen",
+    "wait_local_oob", "local_oob_channel", "maybe_enable_local_oob_for_target",
+    "record_oob_result", "is_oob_blocked", "reset_oob_breaker",
+    "oob_state_snapshot", "target_key_from_url",
 ]
