@@ -4,6 +4,8 @@
 # Licensed under GNU Affero General Public License v3.0 or later.
 
 """Implementation functions for the v100 taskgen phase."""
+import asyncio
+import json
 import os
 import re
 import time
@@ -850,6 +852,8 @@ async def _generate_tasks(self):
             f"🌐 [情报] 引擎优先级已按情报调整: ports={sorted(intel_ports)[:8]} "
             f"hints={intel_hints[:8]} CVE={intel_vuln_count}"
         )
+    # P6-2: AI 战术预判（glm-4-flash，免费）—— 侦察信息喂 AI，微调 skip/boost 引擎
+    await self._ai_tactical_assessment(engine_priority)
     business_param_keywords = ["amount", "price", "total", "role", "status", "order", "coupon", "ids", "admin"]
     tasks_added = 0
     # Z1.2（=D2.4）：情报驱动——指纹组件命中 CVE 索引 → 生成高危 CVE 专项任务（数据腿闭环）
@@ -1424,6 +1428,85 @@ async def _generate_tasks(self):
             await _tl_injector()
         except Exception:  # noqa: BLE001 - 三层规划为增强项，绝不影响任务生成
             logger.debug("suppressed exception (three-layer audit)")
+
+    async def _ai_tactical_assessment(self, engine_priority: dict) -> None:
+        """P6-2/AI 层1：AI 战术预判——侦察信息喂 glm-4-flash，微调引擎 skip/boost。
+
+        只调低或调高引擎优先级分数，不增删引擎；任何失败（连不上/超时/解析错误）
+        都静默降级回原硬编码优先级，绝不阻断任务生成。
+        由扫描开关 settings.ai_tactical_assessment 控制（默认开）。
+        """
+        if not getattr(settings, "ai_tactical_assessment", True):
+            return
+        try:
+            from vulnclaw.ai.core import get_llm_client
+            client = get_llm_client()
+        except Exception:  # noqa: BLE001
+            return  # 枚举降级：保持原优先级
+
+        brief = self._recon_brief or {}
+        tech_stack = brief.get("tech_stack", []) or []
+        apis = brief.get("apis", []) or []
+        crawled = brief.get("crawled_endpoints", []) or []
+        params = brief.get("url_params", []) or []
+        forms = brief.get("forms", []) or []
+        intel = brief.get("intel") or {}
+        try:
+            intel_snippet = json.dumps(intel, ensure_ascii=False, default=str)[:300]
+        except Exception:  # noqa: BLE001
+            intel_snippet = ""
+        top = json.dumps(
+            dict(sorted(engine_priority.items(), key=lambda x: -x[1])[:20]),
+            ensure_ascii=False,
+        )
+        prompt = f"""你是渗透测试战术顾问。根据目标侦察信息，判断哪些漏洞类型值得测、哪些可跳过或浅测。
+
+【目标信息】
+- 技术栈: {', '.join(str(t) for t in tech_stack[:12]) if tech_stack else '未知'}
+- 爬取端点: {len(crawled)} 个
+- API端点: {', '.join(str(a) for a in apis[:8]) if apis else '无'}
+- URL参数: {', '.join(str(p) for p in params[:15]) if params else '无'}
+- 表单: {len(forms)} 个
+- 情报: {intel_snippet or '无'}
+
+【当前引擎优先级（硬编码+情报推断，前20）】
+{top}
+
+只输出JSON，不要任何其他文字：
+{{"skip_engines": ["引擎名", ...], "boost_engines": {{"引擎名": 9, ...}}, "reasoning": "一句话理由"}}
+规则：
+- skip_engines: 明确不该测的引擎（如纯静态站跳过注入类、无用户输入跳过 stored 类）
+- boost_engines: 应提权的引擎+新分数(5-10)，覆盖硬编码优先级
+- 若无法确定，返回 {{}}"""
+        try:
+            result = await asyncio.wait_for(
+                client.ask(
+                    prompt,
+                    system="只输出JSON，不要任何其他文字。",
+                    temperature=0.1, max_tokens=300, task_type="plan",
+                    force_json=True,
+                ),
+                timeout=8.0,
+            )
+            text = result if isinstance(result, str) else str(result)
+            data = json.loads(text.strip().lstrip("```json").rstrip("```").strip())
+            skip = data.get("skip_engines", []) or []
+            boost = data.get("boost_engines", {}) or {}
+            reason = data.get("reasoning", "")
+            for eng in skip:
+                if eng in engine_priority:
+                    engine_priority[eng] = max(1, engine_priority.get(eng, 5) - 5)
+            for eng, score in boost.items():
+                if eng in engine_priority and isinstance(score, (int, float)):
+                    engine_priority[eng] = min(10, max(int(score), engine_priority.get(eng, 5)))
+            if skip or boost:
+                logger.info(
+                    f"🧠 [AI预判] {reason or '已按侦察信息微调'} "
+                    f"| skip={len(skip)} boost={len(boost)}"
+                )
+        except Exception as _tl_exc:  # noqa: BLE001
+            logger.debug(f"🧠 [AI预判] 失败降级，保持原优先级: {type(_tl_exc).__name__}: {_tl_exc}")
+            return
 async def _gen_cve_task(self) -> dict | None:
     """Z1.2（=D2.4）：读 CVE 索引，按指纹组件生成高危 CVE 专项任务。
 

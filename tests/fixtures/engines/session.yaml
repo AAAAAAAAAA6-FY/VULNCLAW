@@ -6,6 +6,24 @@ class: SessionEngine
 engine: session
 
 cases:
+  - id: session_logout_endpoint_discovered
+    expect: positive
+    # 覆盖"注销端点发现"分支：302 跳转即判定发现（提示人工验证注销后会话是否失效）
+    target: http://127.0.0.1:8080
+    responses:
+      /logout:
+        status: 302
+        body: ""
+        headers:
+          Location: "/login"
+      /signout:
+        status: 302
+        body: ""
+        headers:
+          Location: "/login"
+    evidence_contains: "注销端点"
+    reproduction: "curl -sI 'http://127.0.0.1:8080/logout'  # 302 → 发现注销端点；需人工验证注销后 Session 是否真正失效"
+
   - id: session_id_in_url
     expect: positive
     target: http://127.0.0.1:8080/app?sid=abc123

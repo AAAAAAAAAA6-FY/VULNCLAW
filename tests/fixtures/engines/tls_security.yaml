@@ -33,7 +33,7 @@ cases:
         status: 200
         body: "ok"
     evidence_contains: "协商套件:"
-    reproduction: "openssl s_client -connect 127.0.0.1:443 -cipher 3DES-SHA 2>&1 </dev/null | head -8  # 3DES 弱套件可达 → tls_weak_cipher（协议为 TLSv1.2 时不触发废弃协议判定）"
+    reproduction: "curl -sI --ciphers 3DES 'https://127.0.0.1:443/'  # 3DES 套件协商成功 → tls_weak_cipher（等价 openssl s_client -cipher 3DES-SHA）；协议为 TLSv1.2 时不触发废弃协议判定"
 
   - id: tlsv13_aead_valid_cert
     expect: negative

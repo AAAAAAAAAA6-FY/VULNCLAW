@@ -8,6 +8,19 @@ class: InfoLeakEngine
 engine: info_leak
 
 cases:
+  - id: server_header_version_leak
+    expect: positive
+    # 覆盖"Server 头版本泄露"分支（与 .env/git 泄露是不同判定分支）
+    target: http://127.0.0.1:8080
+    responses:
+      /:
+        status: 200
+        body: "<html><body>home</body></html>"
+        headers:
+          Server: "nginx/1.18.0 (Ubuntu)"
+    evidence_contains: "Server"
+    reproduction: "curl -sI 'http://127.0.0.1:8080/'  # Server 头暴露 nginx/1.18.0 精确版本 → 版本泄露"
+
   - id: env_file_with_aws_key
     method: scan
     expect: positive

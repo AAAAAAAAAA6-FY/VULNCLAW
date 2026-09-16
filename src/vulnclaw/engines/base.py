@@ -328,7 +328,7 @@ class BaseEngine(ABC):
                         continue
                     seen_forms.add(form)
                     cleaned = cleaned.replace(form, "")
-            except Exception:
+            except Exception:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
         return cleaned
 
@@ -437,7 +437,7 @@ class BaseEngine(ABC):
                     async with self._normal_resp_lock:
                         self._normal_resp_cache[url] = (fresh, time.time())
                     return fresh
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.debug(f"刷新正常响应失败: {e}")
 
         return (200, "", {})
@@ -462,7 +462,7 @@ class BaseEngine(ABC):
                         payloads.append(item)
                 unique = list(dict.fromkeys([original_payload] + payloads))
                 return unique[:3]
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.debug(f"AI Payload 生成失败: {e}")
         return [original_payload]
 
@@ -586,6 +586,69 @@ class BaseEngine(ABC):
                 if sig.lower() in resp_lower:
                     return waf_name
         return None
+
+    async def _ai_probe(
+        self,
+        engine: str,
+        url: str,
+        param: str,
+        context_hint: str = "",
+    ) -> Dict[str, str]:
+        """P6-3/AI 层2：AI 探针决策——为当前参数生成 2-3 个针对性探针 payload。
+
+        由子引擎 check() 在固定 payload 列表前可选调用（发送前短路：payload 为空则
+        跳过该组、避免无意义打点）。任何失败返回空表，调用方降级回原固定 payload。
+
+        注意：本方法只生成 payload 文本，并不负责发送——发送仍由引擎原有链路完成，
+        AI 仅做「该测什么」的决策（探针清单），规避固定列表的盲区。
+        """
+        if not getattr(settings, "ai_probe_enabled", True):
+            return {}
+        from typing import Dict as _Dict
+        engine_desc = getattr(self, "description", "") or ""
+        if not param:
+            return {}
+        try:
+            from vulnclaw.ai.core import get_llm_client
+            client = get_llm_client()
+        except Exception:  # noqa: BLE001
+            return {}
+        prompt = f"""你是渗透测试专家。为以下场景生成 3 个简洁的漏洞探针 payload（JSON 数组）。
+
+引擎: {engine} - {engine_desc[:80]}
+目标URL: {url[:200]}
+参数名: {param}
+上下文提示: {context_hint or '未知'}
+
+要求：
+- 探针只用于判断"该参数是否可能存在该类型漏洞"，不是完整 exploit
+- 优先无破坏性、低误报、能触发明显差异回显的探针
+- 单条 payload 不含换行，不做 URL 编码（调用方统一编码）
+- 只输出JSON数组: [["payload1", "用途"], ["payload2", "用途"], ["payload3", "用途"]]
+- 若该参数与引擎类型明显无关，输出 []"""
+        try:
+            result = await asyncio.wait_for(
+                client.ask(
+                    prompt,
+                    system="只输出JSON数组，不要任何其他文字。",
+                    temperature=0.2, max_tokens=400, task_type="probe",
+                    force_json=True,
+                ),
+                timeout=6.0,
+            )
+            import json as _json
+            text = result if isinstance(result, str) else str(result)
+            data = _json.loads(text.strip().lstrip("```json").rstrip("```").strip())
+            probes: _Dict[str, str] = {}
+            if isinstance(data, list):
+                for item in data[:3]:
+                    if isinstance(item, list) and len(item) >= 1:
+                        probes[str(item[0])] = str(item[1]) if len(item) >= 2 else "AI探针"
+                    elif isinstance(item, str):
+                        probes[item] = "AI探针"
+            return probes
+        except Exception:  # noqa: BLE001
+            return {}
 
     def get_waf_bypass_payloads(self, waf_type: str) -> List[str]:
         if waf_type in self._waf_bypass_cache:
@@ -737,7 +800,7 @@ class BaseEngine(ABC):
                 if attack_status == 403 or (attack_status == 200 and await self._is_waf_block_page(attack_text)):
                     waf_blocked = True
                     break
-            except Exception:
+            except Exception:  # noqa: BLE001
                 continue
         
         # 如果经典payload未被拦截，直接退出（不是真正的WAF）
@@ -791,7 +854,7 @@ class BaseEngine(ABC):
                         'evidence': f'WAF ({waf_type}) 被绕过',
                         'waf_bypass': True
                     }
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.debug(f"WAF 绕过测试失败: {e}")
 
         # 第二阶段增强：本地规则自适应变异（零成本，先于 AI 生成）
@@ -849,9 +912,9 @@ class BaseEngine(ABC):
                             'waf_bypass': True,
                             'local_mutated': True,
                         }
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001
                     logger.debug(f"本地变异测试失败: {e}")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             logger.debug(f"本地规则变异不可用: {exc}")
 
         if _exhausted():
@@ -914,7 +977,7 @@ class BaseEngine(ABC):
                         'waf_bypass': True,
                         'ai_generated': True
                     }
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.debug(f"AI Payload 测试失败: {e}")
 
         return None
@@ -1041,7 +1104,7 @@ class BaseEngine(ABC):
 
             if elapsed_1 > 3.0 and elapsed_2 > 3.0:
                 return True
-        except Exception:
+        except Exception:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
 
         return False
@@ -1114,7 +1177,7 @@ class BaseEngine(ABC):
             else:
                 return {"verified": False, "diff_ratio": diff_ratio, "reason": "A/B 响应差异过小"}
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             return {"verified": False, "reason": f"验证请求失败: {e}", "diff_ratio": 0.0}
 
     async def detect_time_based(
@@ -1153,10 +1216,10 @@ class BaseEngine(ABC):
                 resp_no_sleep = await async_get(url_no_sleep, session=session, timeout=5, no_retry=True)
                 if isinstance(resp_no_sleep, tuple) and resp_no_sleep[0] != 0:
                     return True, float(sleep_seconds + 2)
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
             return False, 0.0
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.debug(f"时间盲注检测异常: {e}")
             return False, 0.0
 
@@ -1179,7 +1242,7 @@ class BaseEngine(ABC):
                 text = resp[1]
                 if len(text) > 100:
                     return True
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
         return True
 
@@ -1232,7 +1295,7 @@ class BaseEngine(ABC):
                     mutated = obfuscate_payload(payload, level)
                     if mutated != payload:
                         result.append((mutated, f"{desc}(混淆)"))
-                except BaseException:
+                except BaseException:  # noqa: BLE001
                     logger.debug("suppressed exception (engine audit)")
         return result
 

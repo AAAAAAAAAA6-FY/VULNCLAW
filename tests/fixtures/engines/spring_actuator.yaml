@@ -8,6 +8,17 @@ class: SpringActuatorEngine
 engine: spring_actuator
 
 cases:
+  - id: actuator_health_endpoint_exposed
+    expect: positive
+    # 覆盖"health 端点暴露"分支（与 env/heapdump 是不同端点分支）
+    target: http://127.0.0.1:8080
+    responses:
+      /actuator/health:
+        status: 200
+        body: '{"status":"UP","components":{"db":{"status":"UP"},"diskSpace":{"status":"UP"}}}'
+    evidence_contains: "health"
+    reproduction: "curl -s 'http://127.0.0.1:8080/actuator/health'  # 未授权访问健康检查端点（暴露组件拓扑）"
+
   - id: actuator_env_exposed
     method: scan
     expect: positive

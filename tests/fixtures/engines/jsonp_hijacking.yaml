@@ -6,6 +6,17 @@ class: JSONPHijackingEngine
 engine: jsonp_hijacking
 
 cases:
+  - id: jsonp_endpoint_callable_no_sensitive
+    expect: positive
+    # 覆盖"JSONP 端点发现（信息级）"分支：callback 可回显但响应无敏感字段
+    target: http://127.0.0.1:8080/api/public
+    responses:
+      /api/public:
+        status: 200
+        body: '{{echo:callback}}({"status":"ok","items":[]})'
+    evidence_contains: "JSONP"
+    reproduction: "curl -s 'http://127.0.0.1:8080/api/public?callback=trace'  # callback 名被原样回显（无敏感字段）→ 端点发现，信息级"
+
   - id: jsonp_sensitive_callback
     expect: positive
     target: http://127.0.0.1:8080/getuser

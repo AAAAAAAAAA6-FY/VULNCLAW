@@ -6,6 +6,20 @@ class: CORSEngine
 engine: cors
 
 cases:
+  - id: cors_positive_null_origin
+    expect: positive
+    # 覆盖"null Origin"分支：沙箱 iframe / data: 页面可读（与通配符分支不同）
+    target: http://127.0.0.1:8080/api/data
+    responses:
+      /api/data:
+        status: 200
+        body: '{"ok":true}'
+        headers:
+          Access-Control-Allow-Origin: "null"
+          Access-Control-Allow-Credentials: "true"
+    evidence_contains: "null"
+    reproduction: "curl -sI -H 'Origin: null' 'http://127.0.0.1:8080/api/data'  # ACAO: null + 允许凭据 → 沙箱上下文可跨域读取"
+
   - id: cors_positive_wildcard_acao
     method: check
     expect: positive

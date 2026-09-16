@@ -548,7 +548,15 @@ class V100Orchestrator(ModelRoutingMixin, StreamVerifyMixin, FindingEvidenceMixi
     # 收尾阶段：stop(wait_pending=True) 会等所有存量 pending 跑完再返回。
     # -------------------------------------------------------------------------
 
-    def _add_finding(self, finding: Dict):
+    def _add_finding(self, finding: Dict, engine_name: str = ""):
+        # 2026-09-16 修复：finding 的 engine 归属回填。
+        # 原先只有 bundle 路径写 bundle_engine（phases_executor），直接引擎路径从不写
+        # engine —— 而下游多处（如本函数内 vuln_category 兜底、报告按引擎归类、
+        # coverage 账本）都期望该字段存在。实测 8090 报告 105 条 finding 中有 45 条无归属。
+        # 此处统一在落库前补齐：幂等、不覆盖已有值；未传 engine_name 时保持原样
+        # （产线自建 finding 如"文件上传-可执行"不属任何引擎，不做伪造归属）。
+        if engine_name and not (finding.get("engine") or finding.get("bundle_engine")):
+            finding["engine"] = str(engine_name)
         # 第2点：已知负样本端点拦截（2026-09-06）。命中 negative_endpoints 的 url
         # 在落库前判误报丢弃，避免 /safe 类已知安全端点污染报告（验证层补拦截）。
         _neg = [x.strip() for x in (getattr(settings, "negative_endpoints", "") or "").split(",") if x.strip()]

@@ -30,7 +30,7 @@ cases:
         status: 200
         body: "no DS record"
     evidence_contains: "无 DS 记录（DNSSEC 未启用）"
-    reproduction: "nslookup -type=DS example.com   # DS 查询 NoAnswer（无 DS 记录）→ DNSSEC 未启用 → dns_dnssec_missing"
+    reproduction: "curl -s 'https://dns.google/resolve?name=example.com&type=DS'  # DS 查询无 Answer（无 DS 记录）→ DNSSEC 未启用 → dns_dnssec_missing（等价 nslookup -type=DS example.com）"
 
   - id: fully_hardened_email_security
     expect: negative

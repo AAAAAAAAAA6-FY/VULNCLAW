@@ -91,7 +91,7 @@ async def _run_business_logic_scan(self):
                 self._add_finding(r)
                 self._business_findings += 1
                 logger.info(f"   📌 业务逻辑: {r.get('type')}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.warning(f"⚠️ 业务逻辑扫描失败: {e}")
 async def _run_api_version_scan(self):
     try:
@@ -103,7 +103,7 @@ async def _run_api_version_scan(self):
                 self._add_finding(r)
                 self._api_version_findings += 1
                 logger.info(f"   📌 API版本: {r.get('type')}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.warning(f"⚠️ API版本差异扫描失败: {e}")
 async def _run_smuggling_scan(self):
     try:
@@ -115,7 +115,7 @@ async def _run_smuggling_scan(self):
                 self._add_finding(r)
                 self._smuggling_findings += 1
                 logger.info(f"   🩹 请求走私: {r.get('type')}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.warning(f"⚠️ 请求走私扫描失败: {e}")
 async def _run_http2_ws_scan(self):
     try:
@@ -127,7 +127,7 @@ async def _run_http2_ws_scan(self):
                 self._add_finding(r)
                 self._http2_ws_findings += 1
                 logger.info(f"   🔌 HTTP2/WS: {r.get('type')}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.warning(f"⚠️ HTTP2/WS扫描失败: {e}")
 async def _run_cache_poison_scan(self):
     try:
@@ -139,7 +139,7 @@ async def _run_cache_poison_scan(self):
                 self._add_finding(r)
                 self._cache_poison_findings += 1
                 logger.info(f"   🔗 缓存投毒: {r.get('type')}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.warning(f"⚠️ 缓存投毒扫描失败: {e}")
 
 # 步骤3：Burp Scanner 集成 —— 提交扫描 + 轮询 + 结果合并
@@ -230,7 +230,7 @@ async def _run_burp_scan(self):
             f"📥 [Burp] 结果合并完成: 新增 {merged}，升级 {upgraded}，"
             f"共处理 {len(findings)} 条 issue"
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.warning(f"⚠️ Burp Scanner 集成失败: {e}")
 
 
@@ -333,18 +333,25 @@ async def _execute_with_limiting(self):
             except asyncio.CancelledError:
                 logger.warning(f"   ⛔ [w{worker_id}] worker 被 CancelledError 终止 (task={task_id})")
                 raise
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.warning(f"   ❌ [w{worker_id}] 任务异常: "
                                f"{task.get('engine', '?')}/{task.get('param', '')} - {e}")
                 # 兜底完成标记，避免 pending 队列一直悬着
                 try:
                     await self.task_queue.complete_task(task_id, success=False)
-                except Exception:
+                except Exception:  # noqa: BLE001
                     logger.debug("suppressed exception (core audit)")
                 continue
             # 并发安全计数 + 每 10 次日志
             async with count_lock:
                 processed += 1
+                # P6-4/AI 层3：动态引擎重选 —— 每 N 个任务，AI 看中间结果，微调停/增强
+                if (processed > 0 and processed % 20 == 0
+                        and getattr(self, "_ai_reshuffle_enabled", True)):
+                    try:
+                        await self._ai_reshuffle_engines(processed)
+                    except Exception:  # noqa: BLE001 - 增强项异常不影响扫描
+                        logger.debug("suppressed exception (ai reshuffle)")
                 if processed - last_reported >= 10:
                     last_reported = processed
                     try:
@@ -362,7 +369,7 @@ async def _execute_with_limiting(self):
                                 f"   🔧 模型调用: "
                                 f"{', '.join([f'{k}:{v}' for k, v in per_model.items()])}"
                             )
-                    except Exception:
+                    except Exception:  # noqa: BLE001
                         # 日志统计不应影响主流程
                         pass
             # 避免 pylint 抱怨"unused variable"：真实 result 已在 complete_task 中记录
@@ -388,7 +395,7 @@ async def _execute_with_limiting(self):
                 try:
                     drained = await self.task_queue.is_drained()
                     fail = 0
-                except Exception as _qd:
+                except Exception as _qd:  # noqa: BLE001
                     fail += 1
                     if fail >= 5:
                         break
@@ -403,7 +410,7 @@ async def _execute_with_limiting(self):
                 try:
                     # 给所有 worker 一人一个 sentinel（priority=0 最高优先级会立刻被弹出）
                     await self.task_queue.mark_production_done(num_consumers=MAX_CONCURRENT)
-                except Exception as _mp:
+                except Exception as _mp:  # noqa: BLE001
                     logger.warning(f"⛔ [sentinel] 兑底广播 sentinel 失败: {_mp}")
                 queue_ended.set()
     # ============================================================
@@ -457,11 +464,11 @@ async def _execute_with_limiting(self):
                         try:
                             await self.task_queue.complete_task(_tid, success=False)
                             _reaped += 1
-                        except Exception:
+                        except Exception:  # noqa: BLE001
                             logger.debug("suppressed exception (core audit)")
                         try:
                             self._task_pick_ts.pop(_tid, None)
-                        except Exception:
+                        except Exception:  # noqa: BLE001
                             logger.debug("suppressed exception (core audit)")
                     if _reaped:
                         logger.warning(
@@ -469,30 +476,60 @@ async def _execute_with_limiting(self):
                             f"解除 drained 阻塞"
                         )
                 logger.info(info)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001
                 logger.warning(f"   👁 [watchdog] 异常: {e}")
 
     watchdog = asyncio.create_task(_watchdog())
 
     async def _orphan_spy():
-        """D1.1: 孤儿协程诊断——运行中且不属于 worker/guard/spy 的任务打 WARNING 定位。"""
+        """D1.1: 孤儿协程诊断——只报「长期存活」且不属于任何已知组的任务。
+
+        口径修正（2026-09-16，真扫实证）：
+        原实现把 ``asyncio.all_tasks()`` 里所有非 worker/guard 的任务都算作"泄漏"，
+        但其中绝大多数是**正在工作的子任务** —— gather 出来的 bundle/engine 协程
+        （定位点 phases_executor.py:799）、subprocess 的管道读取协程
+        （subprocess.py:181）、aiohttp 内部任务等。实测同一靶场 fast 档扫描中该数值
+        在 121~463 之间**波动并随收尾单调递减**（381→408→…→121），真泄漏不会回落
+        —— 即旧口径报的是误报，还把真正的信号淹没在噪声里。
+
+        真泄漏的判据是**长期存活**：改为按任务 id 记录首次观测时间，只有存活超过
+        ``settings.orphan_task_age_s``（默认 180s）的才计入并告警；短命工作协程静默。
+        同时清理已结束任务的记录，避免 ``_first_seen`` 随扫描无限增长。
+        """
+        _first_seen: Dict[int, float] = {}
+        try:
+            _age_limit = float(getattr(settings, "orphan_task_age_s", 180) or 180)
+        except (TypeError, ValueError):
+            _age_limit = 180.0
         while True:
             await asyncio.sleep(15)
             try:
                 managed = {id(t) for t in workers} | {id(guard), id(enforcer), id(watchdog)}
                 leaks = []
+                now = time.monotonic()
+                alive_ids = set()
                 for t in asyncio.all_tasks():
                     if t is asyncio.current_task() or t.done() or id(t) in managed:
                         continue
+                    tid = id(t)
+                    alive_ids.add(tid)
+                    first = _first_seen.setdefault(tid, now)
+                    age = now - first
+                    if age < _age_limit:
+                        continue  # 短命工作协程：正常，不报
                     try:
                         f = t.get_coro().cr_frame
                         loc = f"{f.f_code.co_filename.split(chr(92))[-1]}:{f.f_lineno}" if f else "?"
                     except Exception:  # noqa: BLE001
                         loc = "?"
-                    leaks.append(loc)
+                    leaks.append(f"{loc}(age={age:.0f}s)")
+                # 回收已结束任务的记录（id 复用前清理，防 dict 无限增长）
+                for tid in [k for k in _first_seen if k not in alive_ids]:
+                    _first_seen.pop(tid, None)
                 if leaks:
                     logger.warning(
-                        f"   👁 [D1.1] 孤儿协程泄漏 {len(leaks)} 个（持续存在则需排查）: {leaks[:5]}"
+                        f"   👁 [D1.1] 孤儿协程泄漏 {len(leaks)} 个"
+                        f"（存活>{_age_limit:.0f}s，持续存在则需排查）: {leaks[:5]}"
                     )
             except Exception as _s:  # noqa: BLE001
                 logger.debug(f"   👁 [D1.1] spy 异常: {_s}")
@@ -534,11 +571,11 @@ async def _execute_with_limiting(self):
                         await self._run_one_task(_g_task, _g_id, execute_semaphore)
                     except asyncio.CancelledError:
                         raise
-                    except Exception as _ge:
+                    except Exception as _ge:  # noqa: BLE001
                         logger.warning(f"   [grace] 补测任务异常 {_g_id}: {_ge}")
                         try:
                             await self.task_queue.complete_task(_g_id, success=False)
-                        except Exception:
+                        except Exception:  # noqa: BLE001
                             logger.debug("suppressed exception (core audit)")
                 n += await self.task_queue.fail_all_pending(
                     reason=f"宽限 {grace:.0f}s 结束", protect=False
@@ -548,7 +585,7 @@ async def _execute_with_limiting(self):
                 f"   [deadline] attack 预算 {attack_budget:.0f}s 耗尽: "
                 f"清空 {n} 个未执行任务, 已产出 finding={len(self.findings) + len(self._pending_verify)}"
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"   [deadline] enforcer 异常: {e}")
 
     enforcer = asyncio.create_task(_deadline_enforcer())
@@ -557,7 +594,7 @@ async def _execute_with_limiting(self):
         # 等 guard 完成后，再 gather 所有 worker 正常退出
         await guard
         await asyncio.gather(*workers, return_exceptions=True)
-    except Exception:
+    except Exception:  # noqa: BLE001
         # 任意异常：先全量 cancel，再上报
         for t in workers + [guard, watchdog, spy]:
             if not t.done():
@@ -569,6 +606,67 @@ async def _execute_with_limiting(self):
         enforcer.cancel()
         spy.cancel()
     logger.info(f"   Execution complete: {processed} tasks")
+
+    async def _ai_reshuffle_engines(self, processed: int) -> None:
+        """P6-4/AI 层3：扫描中途 AI 动态重选 —— 每 N 个任务看一次中间结果，
+        用 glm-4-flash 决定停哪些引擎 / 增强哪些，结果写入 _ai_engine_blacklist。
+
+        fail-safe：连不上/超时/解析错误 → 保持现状，不影响扫描主线。
+        当前执行器按引擎名黑名单消费（见 _run_one_task 顶部），不改入队侧。
+        """
+        if not getattr(settings, "ai_reshuffle_enabled", True):
+            return
+        try:
+            from vulnclaw.ai.core import get_llm_client
+            client = get_llm_client()
+        except Exception:  # noqa: BLE001
+            return
+        # 收集本阶段命中统计（引擎名 → finding 数）
+        findings_by_engine: Dict[str, int] = {}
+        for f in list(getattr(self, "findings", []) or []):
+            eng = f.get("engine") or f.get("type") or ""
+            if eng:
+                findings_by_engine[eng] = findings_by_engine.get(eng, 0) + 1
+        waf_blocks = getattr(self, "_waf_blocks", 0)
+        prompt = f"""你是渗透测试战术顾问。扫描中途，根据当前统计微调引擎策略。
+
+已处理: {processed} 个任务
+各引擎命中: {json.dumps(findings_by_engine, ensure_ascii=False) or '尚无命中'}
+WAF拦截次数: {waf_blocks}
+
+请判断：
+1. 哪些引擎该停（连续无命中/被WAF拦截，做无用功）
+2. 哪些引擎该加资源（已有命中的引擎深挖变种）
+
+只输出JSON，不要任何其他文字：
+{{"stop_engines": ["x", "y"], "boost_engines": ["a", "b"], "reason": "一句话"}}
+若不足以判断，输出 {{}}"""
+        try:
+            result = await asyncio.wait_for(
+                client.ask(
+                    prompt,
+                    system="只输出JSON，不要任何其他文字。",
+                    temperature=0.1, max_tokens=200, task_type="plan",
+                    force_json=True,
+                ),
+                timeout=5.0,
+            )
+            text = result if isinstance(result, str) else str(result)
+            data = json.loads(text.strip().lstrip("```json").rstrip("```").strip())
+            stop = data.get("stop_engines", []) or []
+            boost = data.get("boost_engines", []) or []
+            blacklist = set(getattr(self, "_ai_engine_blacklist", set()))
+            for eng in stop:
+                blacklist.add(str(eng))
+            self._ai_engine_blacklist = blacklist
+            if stop or boost:
+                logger.info(
+                    f"🎯 [AI动态] 停止={stop} 增强={boost} | {data.get('reason', '')}"
+                )
+        except Exception:  # noqa: BLE001 - 增强项异常不影响扫描
+            logger.debug("suppressed exception (ai reshuffle)")
+            return
+
 async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semaphore):
     """单任务完整生命周期（模型选择 → 限流 → 执行），整体受超时约束。
 
@@ -589,7 +687,13 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
             if hasattr(self.task_queue, 'complete_task'):
                 await self.task_queue.complete_task(task_id, success=False)
             return None
-# SP27: 指令消费——排除项过滤 + 重点(target)增强（--instruction 的 Focus/Out of scope）
+    # P6-4/AI 层3：动态引擎黑名单 —— 被 AI 判定为无效的引擎直接跳过（函数体顶层）
+    _ai_bl = getattr(self, "_ai_engine_blacklist", set())
+    if task.get("engine", "") in _ai_bl:
+        if hasattr(self.task_queue, 'complete_task'):
+            await self.task_queue.complete_task(task_id, success=True)
+        return None
+    # SP27: 指令消费——排除项过滤 + 重点(target)增强（--instruction 的 Focus/Out of scope）
     _ins_ctx = getattr(settings, "instruction_context", None)
     if _ins_ctx:
         _tgt = str(task.get("target", ""))
@@ -648,7 +752,7 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
             await self.task_queue.complete_task(task_id, success=False)
         self._task_pick_ts.pop(task_id, None)
         return None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         self._sticky_mark_failed(task)
         logger.warning(f"   [error] 任务异常: {task.get('engine', 'unknown')}/{task.get('param', '')} - {e}")
         if hasattr(self.task_queue, 'complete_task'):
@@ -701,7 +805,7 @@ async def _execute_batch(self, task: Dict) -> Optional[List[Dict]]:
             if isinstance(res, dict):
                 return {**sub, "response_snippet": str(res.get("evidence", ""))[:300]}
             return sub
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             logger.warning(f"   [batch] 子任务执行失败: {e}")
             return sub
 
@@ -713,7 +817,7 @@ async def _execute_batch(self, task: Dict) -> Optional[List[Dict]]:
     prompt = bp.generate_batch_prompt(batch)
     try:
         raw = await self._ask_ai(prompt, compress=True, task_type="verify")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.warning(f"   [batch] AI 判定失败，保留规则结果: {e}")
         return None
     verdicts = bp.parse_batch_response(raw, batch)
@@ -805,7 +909,7 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
                 })
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "   ⚠️ Bundle 引擎 %s 异常（已跳过，不影响其它引擎）: %s",
                     engine_name,
@@ -849,7 +953,7 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
     )
     try:
         parsed = _safe_parse_bundle_json(await self._ask_ai(prompt, compress=True, task_type="verify"))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         logger.warning(f"   ⚠️ Bundle AI 判定失败，保留规则结果: {exc}")
         parsed = []
     by_index = {item.get("index"): item for item in parsed if isinstance(item.get("index"), int)}
@@ -1362,7 +1466,7 @@ async def _execute_cve_scan(self, task: Dict) -> Optional[Dict]:
                 self._nuclei_findings += 1
     except asyncio.TimeoutError:
         logger.warning(f"🎯 [CVE任务] nuclei 专项扫描超时，跳过")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         logger.warning(f"🎯 [CVE任务] 执行异常（不影响主流程）: {e}")
     return None
 
@@ -1426,7 +1530,7 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                             r["chain_info"] = annotate_chain_info(r, target, str(r.get("parameter", "") or "")).get("chain_info")
                         except Exception:  # noqa: BLE001
                             logger.debug("suppressed exception (core audit)")
-                    self._add_finding(r)
+                    self._add_finding(r, engine_name)
                     logger.info(f"   🌐 {engine_name} 发现: {r.get('type')}")
                     if engine_name == "business_logic":
                         self._business_findings += 1
@@ -1439,7 +1543,7 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                     elif engine_name == "cache_poison":
                         self._cache_poison_findings += 1
         self._record_engine_metric(engine_name, time.monotonic() - start, hit=bool(results))
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         self._record_engine_metric(engine_name, time.monotonic() - start, hit=False, error=True)
         logger.warning(f"全局扫描 {engine_name} 失败: {e}")
     return None
@@ -1454,7 +1558,7 @@ async def _fetch_normal_response(self, target: str):
             normal_resp = (200, "", {})
         else:
             normal_resp = (resp[0], resp[1], resp[2] if len(resp) > 2 else {})
-    except BaseException:
+    except BaseException:  # noqa: BLE001
         normal_resp = (200, "", {})
     async with self._normal_responses_lock:
         if target not in self._normal_responses:
@@ -1572,7 +1676,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
     if normal_resp is None and inflight is not None:
         try:
             normal_resp = await asyncio.shield(inflight)
-        except Exception:
+        except Exception:  # noqa: BLE001
             normal_resp = (200, "", {})
         finally:
             async with self._normal_responses_lock:
@@ -1620,6 +1724,12 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             except Exception:  # noqa: BLE001
                 pass
         if result:
+            # 2026-09-16 修复：param 级 finding 的 engine 归属。本路径**不经过**
+            # _add_finding（result 直接进 _pending_verify 待验证队列），原先从不携带
+            # engine 字段 → 报告里这些 finding 无来源归属（实测 8090 报告 45/105 无归属，
+            # 其中 XSS/SQLi 等正来自本路径）。此处统一补齐；setdefault 幂等，
+            # 不覆盖引擎自报值。
+            result.setdefault("engine", engine_name)
             # 自动成长-读取端（2026-09-15）：账本强误报指纹过滤（默认关零影响）。
             # 命中 (vuln_type, 归一化参数) 强误报签名 -> 不进待验证队列，不计命中。
             # 注：此时 result 尚无 parameter 字段（下方排队才补），
@@ -1665,7 +1775,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 self._pending_verify.append(direct_finding)
                 try:
                     await self._stream_notify_pending(1)
-                except Exception as _se:
+                except Exception as _se:  # noqa: BLE001
                     logger.debug("   [StreamVerify] notify direct_finding 失败（不影响 finding）: %s", _se)
                 logger.info(f"   Rule finding queued for verification: {direct_finding.get('type')} (param: {param})")
                 # 仍然将引擎结果也加入待验证（避免漏掉）
@@ -1673,7 +1783,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 self._pending_verify.append(result)
                 try:
                     await self._stream_notify_pending(1)
-                except Exception as _se:
+                except Exception as _se:  # noqa: BLE001
                     logger.debug("   [StreamVerify] notify engine result 失败（不影响 finding）: %s", _se)
                 await self.rate_limiter.record_success(current_model)
                 if provider_key:
@@ -1683,7 +1793,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             self._pending_verify.append(result)
             try:
                 await self._stream_notify_pending(1)
-            except Exception as _se:
+            except Exception as _se:  # noqa: BLE001
                 logger.debug("   [StreamVerify] notify finding 失败（不影响 finding）: %s", _se)
             logger.info(f"   Finding queued for verification: {result.get('type')} (param: {param})")
             await self.rate_limiter.record_success(current_model)
@@ -1706,7 +1816,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             except Exception:  # noqa: BLE001
                 pass
         return None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001
         error_str = str(e)
         await self.rate_limiter.record_failure(current_model, 500, error_str)
         await self._record_model_result(current_model, False, error_str)
