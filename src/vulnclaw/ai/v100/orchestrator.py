@@ -53,6 +53,50 @@ from vulnclaw.engines.http_engines import CachePoisonEngine
 from .phases import bind_phase_methods
 from vulnclaw.core_modules.metrics import get_metrics
 from vulnclaw.modules.live_intake import LiveIntake, drain_pending, set_live_intake
+def build_multi_role_sessions(session_mgr, role_tokens: Dict[str, Dict], domain: str = "127.0.0.1") -> int:
+    """多角色会话装载函数（供 IDOR/BOLA 多账号 E2E 与脚本直接调用）。
+
+    背景：`_init_multi_role` 只为单个 "default" 角色建会话，导致 IDOREngine
+    `scan_with_roles` 拿不到 ≥2 个角色而一直"IDOR 检测将跳过"。本函数为
+    role_tokens 中的每个角色建立独立会话（各自 Authorization / Cookie）并注入
+    session_manager，让多角色扫描链路可被真实调用。
+
+    刻意**不修改** `_init_multi_role` 的行为——单会话默认语义保持不变，
+    多角色装载由调用方显式触发（本文件内最小改动，不动架构）。
+
+    参数
+    ----
+    session_mgr: SessionManager 实例（session_manager.get_session_manager()）
+    role_tokens : {role: {"authorization" 或 "token": str, ["cookie"|"cookies"]: Dict}}
+    domain      : Cookie 域名键（本地 mock 用 127.0.0.1）
+    返回已注入角色数。
+    """
+    count = 0
+    for role, creds in (role_tokens or {}).items():
+        if not isinstance(creds, dict):
+            continue
+        token_dict: Dict[str, str] = {}
+        extra_headers: Dict[str, str] = {}
+        _auth = creds.get("authorization") or creds.get("token") or creds.get("Authorization")
+        if _auth:
+            _bearer = _auth if str(_auth).startswith(("Bearer ", "Basic ")) else f"Bearer {_auth}"
+            token_dict["Authorization"] = _bearer
+            # add_session 在构造 aiohttp.ClientSession 之后才把 token 写进 headers，
+            # 而 aiohttp 构造时已快照该 dict → token 发不出去（真实多角色会 401）。
+            # 用 extra_headers（构造前合并）确保 Authorization 进入会话默认头。
+            extra_headers["Authorization"] = _bearer
+        cookie_dict = creds.get("cookie") or creds.get("cookies")
+        session_mgr.add_session(
+            role=role,
+            cookie_dict=cookie_dict if isinstance(cookie_dict, dict) and cookie_dict else None,
+            token_dict=token_dict or None,
+            extra_headers=extra_headers or None,
+            domain=domain or "127.0.0.1",
+        )
+        count += 1
+    return count
+
+
 class V100Orchestrator:
     """v100 facade coordinating the scan phases."""
     _safe_params = {
