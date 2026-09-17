@@ -22,16 +22,42 @@ from unittest.mock import AsyncMock
 from vulnclaw.ai.core import LLMClient
 
 
+def _reset_shared_state() -> None:
+    """清掉所有**跨用例共享**的类级/单例级状态。
+
+    本文件的用例都走 `LLMClient.ask()`，而 `ask()` 入口有两道会直接抛
+    RuntimeError 的全局闸门；任一处被前序用例改脏，本文件后续用例就全挂，
+    表现为**全量跑顺序失败、单文件跑必过**的顺序依赖：
+
+    1. `LLMClient._blocked_models`（类级 set）：模型命中"内容审核"类错误时写入
+       → `ask()` 抛 `RuntimeError("没有可用的模型（所有模型均被屏蔽）")`
+    2. `provider_failover` 的熔断器 `_breakers`：连续失败后置 OPEN
+       → `ask()` 抛 `RuntimeError("所有模型均被熔断跳过(...)")`
+
+    清理方式与 test_usage_ledger.py / test_core_imports.py 保持一致。
+    """
+    LLMClient._semantic_cache.clear()
+    LLMClient._cache_hits = 0
+    LLMClient._cache_misses = 0
+    LLMClient._blocked_models = set()
+    try:
+        from vulnclaw.ai.provider_failover import get_provider_failover
+        for _cb in get_provider_failover()._breakers.values():
+            _cb._state = "CLOSED"
+            _cb._failures = 0
+            # 必须一并清：前序用例可能把它设成**未来时间戳**（如 now+9999）
+            # 以模拟"熔断期内不自动转 HALF_OPEN"，只重置 _state 会残留该时间戳。
+            _cb._last_fail_time = None
+    except Exception:  # noqa: BLE001 - 熔断器不可用时跳过，不影响本文件用例
+        pass
+
+
 @pytest.fixture(autouse=True)
 def _reset_cache():
-    """每个用例前清空类级语义缓存与命中计数，保证隔离。"""
-    LLMClient._semantic_cache.clear()
-    LLMClient._cache_hits = 0
-    LLMClient._cache_misses = 0
+    """每个用例前后重置共享状态，保证隔离（见 `_reset_shared_state`）。"""
+    _reset_shared_state()
     yield
-    LLMClient._semantic_cache.clear()
-    LLMClient._cache_hits = 0
-    LLMClient._cache_misses = 0
+    _reset_shared_state()
 
 
 def _make_client():
