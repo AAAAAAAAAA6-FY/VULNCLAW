@@ -82,12 +82,18 @@ class AIAuditor:
         # 构建 LLM prompt
         prompt = self._build_audit_prompt(batch, source_code_map)
 
+        # T12: system 收口到注册表（ai_auditor.system），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
         try:
             response = await asyncio.wait_for(
                 self._llm.ask(
                     prompt=prompt,
-                    system="你是高级安全审计专家。分析以下代码扫描发现，判断是否为真实漏洞，"
-                           "过滤误报，并为每个真实漏洞提供修复建议。必须返回 JSON 格式。",
+                    system=_rof(
+                        "ai_auditor.system",
+                        "你是高级安全审计专家。分析以下代码扫描发现，判断是否为真实漏洞，"
+                        "过滤误报，并为每个真实漏洞提供修复建议。必须返回 JSON 格式。",
+                    ),
                     temperature=0.1,
                     max_tokens=4096,
                     force_json=True,
@@ -129,17 +135,25 @@ class AIAuditor:
                 item += f"上下文:\n{context}\n"
             items.append(item)
 
-        return (
-            f"以下是 {len(batch)} 个代码扫描发现。请逐个分析并返回 JSON：\n\n"
-            f"{{\"results\": [{{\n"
-            f"  \"index\": 0,\n"
-            f"  \"is_true_positive\": true/false,\n"
-            f"  \"confidence\": \"HIGH/MEDIUM/LOW\",\n"
-            f"  \"reason\": \"判断理由\",\n"
-            f"  \"suggested_fix\": \"修复代码（如有）\",\n"
-            f"  \"fix_explanation\": \"修复说明\"\n"
-            f"}}]}}\n\n"
-            + "\n\n".join(items)
+        # T12: 收口到注册表（ai_auditor.user），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
+        return _rof(
+            "ai_auditor.user",
+            "以下是 {n_batch} 个代码扫描发现。请逐个分析并返回 JSON：\n"
+            "\n"
+            "{\"results\": [{\n"
+            "  \"index\": 0,\n"
+            "  \"is_true_positive\": true/false,\n"
+            "  \"confidence\": \"HIGH/MEDIUM/LOW\",\n"
+            "  \"reason\": \"判断理由\",\n"
+            "  \"suggested_fix\": \"修复代码（如有）\",\n"
+            "  \"fix_explanation\": \"修复说明\"\n"
+            "}]}\n"
+            "\n"
+            "{items}",
+            n_batch=len(batch),
+            items="\n\n".join(items),
         )
 
     def _parse_audit_response(

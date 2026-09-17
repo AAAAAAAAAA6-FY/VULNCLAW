@@ -124,27 +124,36 @@ class BatchProcessor:
                 tasks_str.append("  - 请对比攻击响应和正常响应的差异")
             tasks_str.append("")
 
-        prompt = f"""
-你是一位渗透测试专家。请分析以下 {len(tasks)} 个{self._get_task_type_name(sub_type)}检测结果，判断每个是否存在漏洞。
+        # T12: 收口到注册表（batch.processor_verdict），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-{''.join(tasks_str)}
-
-重要判断标准：
-1. 如果提供了正常响应片段，请对比攻击响应与正常响应的差异
-2. 如果攻击响应与正常响应几乎相同，很可能没有漏洞
-3. 如果攻击响应包含错误信息、异常输出或敏感数据，可能存在漏洞
-4. 对于时间盲注，如果没有响应时间数据，不要轻易判定为漏洞
-
-输出JSON数组，每个元素对应一个目标，包含：
-- index: 对应目标的编号（从1开始）
-- has_vuln: true/false
-- vuln_type: 漏洞类型名称（如果 has_vuln 为 true）
-- confidence: "高"/"中"/"低"
-- evidence: 证据描述
-- severity: "Critical"/"High"/"Medium"/"Low"
-
-只输出JSON数组，不要其他内容。
-"""
+        prompt = _rof(
+            "batch.processor_verdict",
+            "\n"
+            "你是一位渗透测试专家。请分析以下 {n_tasks} 个{type_name}检测结果，"
+            "判断每个是否存在漏洞。\n"
+            "\n"
+            "{tasks}\n"
+            "\n"
+            "重要判断标准：\n"
+            "1. 如果提供了正常响应片段，请对比攻击响应与正常响应的差异\n"
+            "2. 如果攻击响应与正常响应几乎相同，很可能没有漏洞\n"
+            "3. 如果攻击响应包含错误信息、异常输出或敏感数据，可能存在漏洞\n"
+            "4. 对于时间盲注，如果没有响应时间数据，不要轻易判定为漏洞\n"
+            "\n"
+            "输出JSON数组，每个元素对应一个目标，包含：\n"
+            "- index: 对应目标的编号（从1开始）\n"
+            "- has_vuln: true/false\n"
+            "- vuln_type: 漏洞类型名称（如果 has_vuln 为 true）\n"
+            "- confidence: \"高\"/\"中\"/\"低\"\n"
+            "- evidence: 证据描述\n"
+            "- severity: \"Critical\"/\"High\"/\"Medium\"/\"Low\"\n"
+            "\n"
+            "只输出JSON数组，不要其他内容。\n",
+            n_tasks=len(tasks),
+            type_name=self._get_task_type_name(sub_type),
+            tasks=''.join(tasks_str),
+        )
         return prompt
 
     def parse_batch_response(self, response: str, batch: Dict) -> List[Dict]:

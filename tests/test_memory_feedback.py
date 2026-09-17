@@ -75,6 +75,14 @@ class _TaskgenSelf:
     async def _gen_cve_task(self):
         return None
 
+    async def _ai_tactical_assessment(self, engine_priority):
+        """测试桩：`4ddb157` 起 `_generate_tasks` 会调用 AI 战术预判（真实现会调 LLM）。
+
+        本测试只关心记忆注入/降级行为，与 AI 预判无关 → 桩成 no-op
+        （**尤其重要**：真实现会发 LLM 请求，本测试必须是纯离线的）。
+        """
+        return None
+
     async def _inject_task_memory_hints(self):
         # 模拟 orchestrator.bind_phase_methods 的绑定行为
         await tm._inject_task_memory_hints(self)

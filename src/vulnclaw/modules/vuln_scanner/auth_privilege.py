@@ -410,32 +410,40 @@ class IDORScanner:
                 f"响应片段: {snippet}\n"
             )
 
-        prompt = f"""
-你是一位严谨的安全分析专家。请判断以下是否存在权限绕过（IDOR）漏洞。
+        # T12: 收口到注册表（auth_privilege.idor），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-目标 URL: {url}
-响应差异分数: {diff_score:.2f} (0-1，越高差异越大)
-
-响应对比：
-{chr(10).join(comparison)}
-
-严格判断标准（必须同时满足才算漏洞）：
-1. 不同角色返回的数据结构必须包含"用户特定"的内容（如用户名、邮箱、订单详情等）
-2. 低权限用户能访问到"高权限用户"的数据
-3. 仅当响应的状态码和内容有"显著差异"时才判定为越权
-4. 如果不同角色返回的数据完全相同，或者是公共数据（如首页、文章列表），则不是漏洞
-5. 如果所有角色都返回相同的"无权限"或"登录页"，则不是漏洞
-6. 401/403 状态码视为"认证缺失"，不视为越权
-
-输出 JSON：
-{{
-  "is_idor": true/false,
-  "confidence": "高/中/低",
-  "severity": "Critical/High/Medium",
-  "evidence": "判断依据（50字以内）",
-  "recommendation": "修复建议"
-}}
-"""
+        prompt = _rof(
+            "auth_privilege.idor",
+            "\n"
+            "你是一位严谨的安全分析专家。请判断以下是否存在权限绕过（IDOR）漏洞。\n"
+            "\n"
+            "目标 URL: {url}\n"
+            "响应差异分数: {diff_score} (0-1，越高差异越大)\n"
+            "\n"
+            "响应对比：\n"
+            "{comparison}\n"
+            "\n"
+            "严格判断标准（必须同时满足才算漏洞）：\n"
+            "1. 不同角色返回的数据结构必须包含\"用户特定\"的内容（如用户名、邮箱、订单详情等）\n"
+            "2. 低权限用户能访问到\"高权限用户\"的数据\n"
+            "3. 仅当响应的状态码和内容有\"显著差异\"时才判定为越权\n"
+            "4. 如果不同角色返回的数据完全相同，或者是公共数据（如首页、文章列表），则不是漏洞\n"
+            "5. 如果所有角色都返回相同的\"无权限\"或\"登录页\"，则不是漏洞\n"
+            "6. 401/403 状态码视为\"认证缺失\"，不视为越权\n"
+            "\n"
+            "输出 JSON：\n"
+            "{\n"
+            "  \"is_idor\": true/false,\n"
+            "  \"confidence\": \"高/中/低\",\n"
+            "  \"severity\": \"Critical/High/Medium\",\n"
+            "  \"evidence\": \"判断依据（50字以内）\",\n"
+            "  \"recommendation\": \"修复建议\"\n"
+            "}\n",
+            url=url,
+            diff_score=f"{diff_score:.2f}",
+            comparison=chr(10).join(comparison),
+        )
         try:
             result = await self.client.ask(
                 prompt,
@@ -1067,17 +1075,25 @@ async def _generate_custom_creds(login_url: str, tech_stack: List[str] = None, p
         if form and form.get('csrf_field'):
             csrf_hint = f"页面上有 CSRF Token 字段: {form['csrf_field']}"
 
-        prompt = f"""分析以下登录页面，生成 3-5 个最可能有效的用户名/密码组合。
-规则：
-1. 查看页面中是否有隐藏的默认用户名提示
-2. 查看页面标题或品牌名称（如 "Jenkins" 则用 jenkins:jenkins）
-3. {csrf_hint}
-4. 输出 JSON 数组：[["username1","password1"], ["username2","password2"]]
+        # T12: 收口到注册表（auth_privilege.weak_cred），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-页面标题: {brand}
-页面 HTML（前 2000 字符）:
-{page_html[:2000]}
-"""
+        prompt = _rof(
+            "auth_privilege.weak_cred",
+            "分析以下登录页面，生成 3-5 个最可能有效的用户名/密码组合。\n"
+            "规则：\n"
+            "1. 查看页面中是否有隐藏的默认用户名提示\n"
+            "2. 查看页面标题或品牌名称（如 \"Jenkins\" 则用 jenkins:jenkins）\n"
+            "3. {csrf_hint}\n"
+            "4. 输出 JSON 数组：[[\"username1\",\"password1\"], [\"username2\",\"password2\"]]\n"
+            "\n"
+            "页面标题: {brand}\n"
+            "页面 HTML（前 2000 字符）:\n"
+            "{page_html}\n",
+            csrf_hint=csrf_hint,
+            brand=brand,
+            page_html=page_html[:2000],
+        )
         try:
             result = await client.ask(prompt, system="只输出 JSON 数组。", temperature=0.2, wrap_data=True)
             json_match = re.search(r'\[.*\]', result, re.DOTALL)

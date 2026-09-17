@@ -711,10 +711,16 @@ class HTTPBackend(AgentBackend):
         url = self.agent.url.rstrip("/")
         if not url.endswith("/chat/completions"):
             url = url + "/chat/completions"
+        # T12: 默认 system 收口到注册表（remote.default_system），逐字保留、只换引用。
+        # 注：`delegate_analysis` / `run_remote_analysis` 的**签名默认值**保持原字面量不动
+        #（在默认值里调函数会牵动导入时机），此处是实际发出的那一处。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
         payload = {
             "model": self.agent.model or "remote-agent",
             "messages": [
-                {"role": "system", "content": system or "你是渗透测试助手。"},
+                {"role": "system", "content": system or _rof(
+                    "remote.default_system", "你是渗透测试助手。")},
                 {"role": "user", "content": prompt},
             ],
             "temperature": temperature,

@@ -478,14 +478,23 @@ pentest_platform/
 | interactsh-client | OOB 带外检测 | 同上 |
 | sqlmap | SQL 注入深度验证 | thirdparty/sqlmap/ |
 
-> 🚨 **Burp Suite 用户自备声明**：VULNCLAW 的 `burp-bridge` 扩展（`thirdparty/burp-bridge/vulnclaw-bridge-1.0.8.jar`，源代码 `thirdparty/burp-bridge/VulnclawBridge.java`）为 VULNCLAW 项目自身原创代码，采用与 VULNCLAW 主项目一致的 AGPL-3.0 许可证分发。**Burp Suite Professional 本身是 PortSwigger 公司的商业专有软件，用户需自行安装合法 License 的 Burp Suite ≥ 2026.7 后才可使用 burp-bridge 功能**；本仓库不包含任何 Burp Suite 二进制、注册机或破解补丁。
+> 🚨 **Burp Suite 用户自备声明**：VULNCLAW 的 `burp-bridge` 扩展（`thirdparty/burp-bridge/vulnclaw-bridge-1.0.8.jar`）为 VULNCLAW 项目自身原创代码，采用与 VULNCLAW 主项目一致的 AGPL-3.0 许可证分发。**Burp Suite Professional 本身是 PortSwigger 公司的商业专有软件，用户需自行安装合法 License 的 Burp Suite ≥ 2026.7 后才可使用 burp-bridge 功能**；本仓库不包含任何 Burp Suite 二进制、注册机或破解补丁。
+>
+> ⚠️ **版本能力边界（2026-09-17 实测）**：仓库内提供的 **1.0.8** 只实现了
+> `/vulnclaw/ping`、`/vulnclaw/scan`、`/vulnclaw/status` 三个 HTTP 路由，因此
+> **`burp_intruder`（MCP `burp.intruder`）在 1.0.8 下不可用** —— 它依赖的
+> `/vulnclaw/intruder` 是 **1.1.0** 才加入的。桥的**其余能力（代理历史
+> `proxy_history.jsonl`、审计 `audit_issues.jsonl`、REST 协作）在 1.0.8 下完全正常**。
+> 桥的构建源码**未随本仓库提供**（早期文档曾引用 `VulnclawBridge.java`，该文件不存在），
+> 故无法就地重编译出 1.1.0；调用 `burp_intruder` 时会返回明确诊断，
+> 区分「桥未加载」与「桥版本过低」两种情况。
 
 #### Burp 桥扩展加载说明（拿不到代理历史的 99% 原因）
 
 扫描器与 Burp 的「代理历史」通道依赖 `vulnclaw-bridge.jar` 扩展写入
 `proxy_history.jsonl`（桥目录下的增量事件文件）。**只有把 jar 加载进 Burp
-Extender，代理历史才会被扫描器读取**；若仅开启 Burp REST API，则只能使用
-Intruder / Replay / 协作器，历史数据仍为空。
+Extender，代理历史才会被扫描器读取**；若仅开启 Burp REST API，则无法读取
+代理历史（历史数据仍为空），但 REST 协作通道（Scanner 提交 / Replay）不受影响。
 
 ```text
 加载步骤（Burp Suite ≥ 2026.7 Professional）：

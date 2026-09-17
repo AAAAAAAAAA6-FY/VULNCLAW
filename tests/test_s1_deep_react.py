@@ -511,13 +511,26 @@ async def test_tool_call_fixer_retries_only_once(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
-async def test_memory_layering_doc_type_in_fallback():
-    """PGEN-MEM：降级记忆 doc_type 落库，recall_reusable 复用 recall 不抛错。"""
+async def test_memory_layering_doc_type_in_fallback(tmp_path, monkeypatch):
+    """PGEN-MEM：降级记忆 doc_type 落库，recall_reusable 复用 recall 不抛错。
+
+    2026-09-17 修复（测试的**环境依赖**，不是产品 bug）：
+    原断言查 `mf._data[0]` —— 但 `_MemoryFallback.__init__` 会 `_load_persisted()`
+    加载历史 JSONL，于是 `_data[0]` 常常是**上一次运行留下的旧条目**
+    （doc_type=execution），断言结果与本次写入无关 → 随环境变化的"假失败"。
+    改为：① monkeypatch 持久化路径到 tmp_path（测试隔离，既不读真实历史也不污染）；
+         ② 断言本次新增的那条（`[-1]`）。
+    （顺带去掉重复的 `@pytest.mark.asyncio` 装饰器。）
+    """
+    from vulnclaw.ai import core as _core
+
+    monkeypatch.setattr(
+        _core._MemoryFallback, "_PERSIST_PATH", str(tmp_path / "mem.jsonl"), raising=False
+    )
     mf = _MemoryFallback(max_entries=10)
     await mf.add_experience("http://t1", "sqli", "payload1", True, "ev1", doc_type="reusable")
-    assert mf._data[0]["doc_type"] == "reusable"        # 分层字段落库
-    assert mf._data[0]["target"] == "http://t1"         # 明文目标仅限降级内存模式
+    assert mf._data[-1]["doc_type"] == "reusable"       # 分层字段落库
+    assert mf._data[-1]["target"] == "http://t1"        # 明文目标仅限降级内存模式
     hits = await mf.recall_reusable("sqli", n_results=3)
     assert hits and "sqli" in hits[0]
 

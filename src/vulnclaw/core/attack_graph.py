@@ -545,15 +545,23 @@ class AttackGraph:
                 lines.append(
                     f"- {n}: kind={d.get('kind')} type={d.get('type', '')} "
                     f"severity={d.get('severity', '')} url={str(d.get('url', ''))[:60]}")
-            prompt = (
+            # T12: 收口到注册表（graph.mcts_edge_scores / .system），逐字保留、只换引用。
+            from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
+            prompt = _rof(
+                "graph.mcts_edge_scores",
                 "以下是攻击图中的一个节点及其出边候选。请给每个候选打 0-1 分"
                 "（越高 = 越可能通向 RCE/数据泄露等高危终点），"
                 "只输出 JSON 对象 {节点id: 分数}。\n"
-                f"当前节点: {node_id}\n" + "\n".join(lines)
+                "当前节点: {node_id}\n"
+                "{candidates}",
+                node_id=node_id,
+                candidates="\n".join(lines),
             )
             budget["used"] = int(budget.get("used", 0)) + 1
             resp = client.ask(
-                prompt, system="你是攻击路径评估助手，只输出 JSON。",
+                prompt,
+                system=_rof("graph.mcts_edge_scores.system", "你是攻击路径评估助手，只输出 JSON。"),
                 temperature=0.1, max_tokens=128, retries=1,
                 usage_site="mcts-heuristic",
             )

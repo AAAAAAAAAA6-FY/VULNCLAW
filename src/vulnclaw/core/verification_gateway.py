@@ -226,12 +226,19 @@ async def _llm_prescreen(batch: list[dict]) -> dict[int, dict] | None:
             f"evidence={str(f.get('evidence', ''))[:200]}"
             for i, f in enumerate(batch)
         ]
-        prompt = (
+        # T12: 收口到注册表（gateway.prescreen），逐字保留、只换引用。
+        # 函数内 import 以避免 core <-> ai 的模块级循环依赖；注册表不可用会走
+        # 外层 except（整层粗筛降级跳过），与原有降级语义一致。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
+        prompt = _rof(
+            "gateway.prescreen",
             "你是安全扫描结果粗筛器。以下为多来源合并后的疑似漏洞清单。"
             "只标记「把握非常高的明显误报」，宁漏勿误：不确定的不要标记。\n\n"
-            + "\n".join(lines)
-            + '\n\n只输出 JSON：{"verdicts": [{"index": 0, "likely_vuln": false, "confidence": "high"}]}'
-            '\n（likely_vuln=false 且 confidence=high 表示判定为明显误报）'
+            "{items}"
+            '\n\n只输出 JSON：{"verdicts": [{"index": 0, "likely_vuln": false, "confidence": "high"}]}'
+            '\n（likely_vuln=false 且 confidence=high 表示判定为明显误报）',
+            items="\n".join(lines),
         )
         raw = await client.ask(
             prompt, system="只输出 JSON，不要解释。", temperature=0.0,
@@ -284,18 +291,31 @@ async def multi_agent_verify_batch(batch: list[dict], votes_required: int = 2) -
             for i, f in enumerate(batch)
         ]
         body = "\n".join(lines)
+        # T12: 三个独立视角的定义与单票模板均收口到注册表，逐字保留、只换引用。
+        # 视角差异是"三视角交叉抑制单模型偏好"的基础，故各自单独版本化 + 样例门禁。
+        # 若注册表模块不可用 → 外层 except 使本层返回 None，调用方回退单模型粗筛
+        # （与"全部视角失败即回退"的既有降级语义一致，零回归）。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
         perspectives = (
-            "你是漏洞验证专家A，从**技术可行性**角度审查（该类型漏洞在此技术栈上是否真实可能）：",
-            "你是漏洞验证专家B，从**证据充分性**角度审查（evidence 是否足以支撑结论，还是仅凭猜测）：",
-            "你是漏洞验证专家C，从**误报风险**角度审查（是否为常见误报模式：版本误判/回显误判/公共页面特征）：",
+            _rof("gateway.perspective.tech",
+                 "你是漏洞验证专家A，从**技术可行性**角度审查（该类型漏洞在此技术栈上是否真实可能）："),
+            _rof("gateway.perspective.evidence",
+                 "你是漏洞验证专家B，从**证据充分性**角度审查（evidence 是否足以支撑结论，还是仅凭猜测）："),
+            _rof("gateway.perspective.false_positive",
+                 "你是漏洞验证专家C，从**误报风险**角度审查（是否为常见误报模式：版本误判/回显误判/公共页面特征）："),
         )
 
         async def _one_vote(system: str) -> dict | None:
             try:
-                prompt = (
-                    f"{system}\n以下为待复核的漏洞清单。只标记「把握非常高的明显误报」，"
-                    "不确定的不要标记。\n\n" + body
-                    + '\n\n只输出 JSON：{"verdicts": [{"index": 0, "likely_vuln": false, "confidence": "high"}]}'
+                prompt = _rof(
+                    "gateway.debate_vote",
+                    "{perspective}\n以下为待复核的漏洞清单。只标记「把握非常高的明显误报」，"
+                    "不确定的不要标记。\n\n"
+                    "{items}"
+                    '\n\n只输出 JSON：{"verdicts": [{"index": 0, "likely_vuln": false, "confidence": "high"}]}',
+                    perspective=system,
+                    items=body,
                 )
                 raw = await client.ask(
                     prompt, system="只输出 JSON，不要解释。", temperature=0.0,

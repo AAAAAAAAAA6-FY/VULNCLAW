@@ -1543,25 +1543,39 @@ async def _generate_tasks(self):
             dict(sorted(engine_priority.items(), key=lambda x: -x[1])[:20]),
             ensure_ascii=False,
         )
-        prompt = f"""你是渗透测试战术顾问。根据目标侦察信息，判断哪些漏洞类型值得测、哪些可跳过或浅测。
+        # T12: 收口到注册表（taskgen.tactical_advisor）——逐字保留、只换引用。
+        # 注册表不可用 → 回退内嵌原文（同口径渲染）；外层 except 保持"原优先级"降级。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-【目标信息】
-- 技术栈: {', '.join(str(t) for t in tech_stack[:12]) if tech_stack else '未知'}
-- 爬取端点: {len(crawled)} 个
-- API端点: {', '.join(str(a) for a in apis[:8]) if apis else '无'}
-- URL参数: {', '.join(str(p) for p in params[:15]) if params else '无'}
-- 表单: {len(forms)} 个
-- 情报: {intel_snippet or '无'}
-
-【当前引擎优先级（硬编码+情报推断，前20）】
-{top}
-
-只输出JSON，不要任何其他文字：
-{{"skip_engines": ["引擎名", ...], "boost_engines": {{"引擎名": 9, ...}}, "reasoning": "一句话理由"}}
-规则：
-- skip_engines: 明确不该测的引擎（如纯静态站跳过注入类、无用户输入跳过 stored 类）
-- boost_engines: 应提权的引擎+新分数(5-10)，覆盖硬编码优先级
-- 若无法确定，返回 {{}}"""
+        prompt = _rof(
+            "taskgen.tactical_advisor",
+            "你是渗透测试战术顾问。根据目标侦察信息，判断哪些漏洞类型值得测、哪些可跳过或浅测。\n"
+            "\n"
+            "【目标信息】\n"
+            "- 技术栈: {tech}\n"
+            "- 爬取端点: {n_crawled} 个\n"
+            "- API端点: {apis}\n"
+            "- URL参数: {url_params}\n"
+            "- 表单: {n_forms} 个\n"
+            "- 情报: {intel}\n"
+            "\n"
+            "【当前引擎优先级（硬编码+情报推断，前20）】\n"
+            "{top}\n"
+            "\n"
+            "只输出JSON，不要任何其他文字：\n"
+            '{"skip_engines": ["引擎名", ...], "boost_engines": {"引擎名": 9, ...}, "reasoning": "一句话理由"}\n'
+            "规则：\n"
+            "- skip_engines: 明确不该测的引擎（如纯静态站跳过注入类、无用户输入跳过 stored 类）\n"
+            "- boost_engines: 应提权的引擎+新分数(5-10)，覆盖硬编码优先级\n"
+            "- 若无法确定，返回 {}",
+            tech=', '.join(str(t) for t in tech_stack[:12]) if tech_stack else '未知',
+            n_crawled=len(crawled),
+            apis=', '.join(str(a) for a in apis[:8]) if apis else '无',
+            url_params=', '.join(str(p) for p in params[:15]) if params else '无',
+            n_forms=len(forms),
+            intel=intel_snippet or '无',
+            top=top,
+        )
         try:
             result = await asyncio.wait_for(
                 client.ask(

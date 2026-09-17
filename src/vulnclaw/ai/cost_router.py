@@ -121,13 +121,21 @@ async def pre_screen_candidates(orch, candidates: list, batch_size: int = 40, ti
                 f"url={v.get('url', '')} | param={v.get('parameter') or v.get('param', '')} | "
                 f"evidence={str(v.get('evidence', ''))[:200]}"
             )
-        prompt = (
+        # T12: 收口到注册表（cost_router.prescreen），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
+        prompt = _rof(
+            "cost_router.prescreen",
             "你是安全扫描结果的粗筛器。以下是疑似漏洞候选列表。"
             "请只标记「把握非常高的明显误报」（如静态资源误报、超时兜底、纯 404 推断、"
             "无任何证据的猜测）。宁漏勿误：不确定的条目不要标记，它们会进入昂贵的"
-            "大模型投票验证。\n\n"
-            + "\n".join(lines)
-            + '\n\n只输出 JSON：{"false_positives": [明显误报的 index]}'
+            "大模型投票验证。\n"
+            "\n"
+            "{items}"
+            "\n"
+            "\n"
+            '只输出 JSON：{"false_positives": [明显误报的 index]}',
+            items="\n".join(lines),
         )
         try:
             calls += 1  # 尝试即计数（含失败调用，便于量化粗筛开销）

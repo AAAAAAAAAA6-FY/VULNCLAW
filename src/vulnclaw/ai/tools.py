@@ -14,8 +14,10 @@ AI 工具注册表 - 动态注册所有引擎
 """
 
 import json
+import os
 import re
 import shlex
+import tempfile
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
@@ -191,6 +193,46 @@ def _split_extra(extra: str) -> List[str]:
     """把 Agent 传的附加参数字符串安全拆分为 argv 列表（shlex，支持引号）。"""
     extra = str(extra or "").strip()
     return shlex.split(extra) if extra else []
+
+
+# ffuf 的字典文件缓存路径（首次调用时由 settings.common_dirs 生成，进程内复用）
+_FFUF_WORDLIST_PATH: Optional[str] = None
+
+
+def _ffuf_wordlist() -> str:
+    """ffuf **必需** `-w`：用内置目录字典现场生成一个 wordlist 文件。
+
+    ⚠️ 2026-09-17：原 lambda 只传 `-u <url>/FUZZ`，实测 ffuf 缺 `-w` 会
+    `rc=1` 并回落成打印帮助 → **AI 调用 ffuf 100% 失败**。
+    项目没有 wordlists 目录，唯一现成的目录字典是 `settings.common_dirs`
+    （563 条，与 DNS 爆破同源）。生成一次后在进程内复用；失败返回空串
+    （调用方退化为不带 `-w`，即与修复前行为一致，不引入新崩溃）。
+    """
+    global _FFUF_WORDLIST_PATH
+    if _FFUF_WORDLIST_PATH and os.path.exists(_FFUF_WORDLIST_PATH):
+        return _FFUF_WORDLIST_PATH
+    try:
+        words = [str(w).strip() for w in (settings.common_dirs or []) if str(w).strip()]
+        if not words:
+            return ""
+        fd, path = tempfile.mkstemp(suffix=".txt", prefix="ffuf_words_")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(words))
+        _FFUF_WORDLIST_PATH = path
+        logger.debug(f"[ffuf] 已生成内置字典: {path}（{len(words)} 条）")
+        return path
+    except Exception as exc:  # noqa: BLE001 - 字典生成失败不应影响工具调用
+        logger.debug(f"[ffuf] 字典生成失败（将不带 -w 调用）: {exc}")
+        return ""
+
+
+def _ffuf_args(url: str, extra: str) -> List[str]:
+    """ffuf 参数构造：`-u <url>/FUZZ` +（可得则）`-w <dict>` + Agent 附加参数。"""
+    args = ["-u", str(url or "").rstrip("/") + "/FUZZ"]
+    wl = _ffuf_wordlist()
+    if wl:
+        args += ["-w", wl]
+    return args + _split_extra(extra)
 
 
 class CLITool(BaseTool):
@@ -417,8 +459,19 @@ class BurpIntruderTool(BaseTool):
         except Exception as e:  # noqa: BLE001
             return {"tool": self.name, "success": False, "error": f"Intruder 调用失败: {e}"}
         if result is None:
+            # 2026-09-17：不再笼统报"桥不可用" —— 用 status.json.version 区分
+            # 「桥未加载」与「桥已加载但版本过低（1.0.8 无 /vulnclaw/intruder）」，
+            # 两者的修复动作完全不同，混报会把用户引向错误方向。
+            support: Dict = {}
+            try:
+                support = client.get_intruder_support()
+            except Exception:  # noqa: BLE001 - 诊断失败不改变"不可用"结论
+                support = {}
             return {"tool": self.name, "success": False, "burp_available": False,
-                    "error": "扩展桥不可用（Burp 未运行或未加载 vulnclaw-bridge.jar 1.1.0+）",
+                    "error": support.get("message")
+                             or "扩展桥不可用（Burp 未运行或未加载 vulnclaw-bridge.jar 1.1.0+）",
+                    "bridge_version": support.get("version"),
+                    "bridge_reason": support.get("reason"),
                     "fallback_hint": "可改用 ffuf 做目录模糊枚举"}
         results = result.get("results") or []
         return {
@@ -694,15 +747,23 @@ class ReactToolLoop:
             f"- 调用 {s.get('tool', '?')}: {ReactToolLoop._clip(s.get('observation'), 500)}"
             for s in context[-6:]
         ) or "(尚无观察)"
-        prompt = (
-            "你是通用工具编排 Agent。目标/目标主机：%(target)s\n"
-            "以下为已执行步骤的观察（最新在末尾）：\n%(history)s\n\n"
-            "可用工具清单(经治理注册)：[%(tool_list)s]\n"
+        # T12: 收口到注册表（reacttool.think），逐字保留、只换引用（% 语义 -> {key}）。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
+        prompt = _rof(
+            "reacttool.think",
+            "你是通用工具编排 Agent。目标/目标主机：{target}\n"
+            "以下为已执行步骤的观察（最新在末尾）：\n{history}\n\n"
+            "可用工具清单(经治理注册)：[{tool_list}]\n"
             "每次只输出一个 JSON 动作，无其他文字：\n"
             "  - 若信息已足够得出确定结论，输出 "
-            '{"action":"finish","conclusion":"<你的结论>"}\n'
-            '  - 否则输出 {"action":"call","tool":"<清单内工具名>","extra_args":"<可选参数字符串>"}'
-        ) % {"target": target or "未知", "history": history, "tool_list": tool_list}
+            "{\"action\":\"finish\",\"conclusion\":\"<你的结论>\"}\n"
+            "  - 否则输出 {\"action\":\"call\",\"tool\":\"<清单内工具名>\","
+            "\"extra_args\":\"<可选参数字符串>\"}",
+            target=target or "未知",
+            history=history,
+            tool_list=tool_list,
+        )
         out = await llm.ask(prompt, force_json=True, task_type="react")
         return self._parse_action(out)
 

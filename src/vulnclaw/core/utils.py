@@ -884,17 +884,7 @@ THIRDPARTY_TOOLS = [
             "darwin": "ffuf",
         },
     },
-    {
-        "name": "assetfinder",
-        "ver": "0.1.0",
-        "owner": "tomnomnom",
-        "repo": "assetfinder",
-        "bin": {
-            "win": "assetfinder.exe",
-            "linux": "assetfinder",
-            "darwin": "assetfinder",
-        },
-    },
+    # 2026-09-17 移除 assetfinder 下载条目：工具已下线（subfinder 覆盖度为其 3-5 倍）
     {
         "name": "trivy",
         "ver": "0.59.1",
@@ -949,6 +939,56 @@ THIRDPARTY_TOOLS = [
             "win": "katana.exe",
             "linux": "katana",
             "darwin": "katana",
+        },
+    },
+    # -------- 2026-09-17 补录：修复 recon 里「已接线但二进制缺失」的端点发现增强 --------
+    # 依据：modules/recon.py 的 _detect_cdn / _file_ffuzz / _unfurl_stats / _dedup_with_anew
+    # 早已写好并调用 run_tool(...)，只是二进制从未下载过（运行时 _check_tool 返回 False
+    # 即静默跳过，不报错，所以问题长期不可见）。
+    # 版本号取自 GitHub API 实测的 latest release tag，资产命名已逐个核对。
+    {
+        "name": "cdncheck",
+        "ver": "1.3.1",
+        "owner": "projectdiscovery",
+        "repo": "cdncheck",
+        "bin": {
+            "win": "cdncheck.exe",
+            "linux": "cdncheck",
+            "darwin": "cdncheck",
+        },
+    },
+    {
+        "name": "unfurl",
+        "ver": "0.4.3",
+        "owner": "tomnomnom",
+        "repo": "unfurl",
+        "bin": {
+            "win": "unfurl.exe",
+            "linux": "unfurl",
+            "darwin": "unfurl",
+        },
+    },
+    {
+        "name": "anew",
+        "ver": "0.1.1",
+        "owner": "tomnomnom",
+        "repo": "anew",
+        "bin": {
+            "win": "anew.exe",
+            "linux": "anew",
+            "darwin": "anew",
+        },
+    },
+    {
+        # ⚠️ 上游不是 tomnomnom 而是 mhmdiaa（最初查错 repo，tomnomnom/waybackrobots 是 404）
+        "name": "waybackrobots",
+        "ver": "1.0.1",
+        "owner": "mhmdiaa",
+        "repo": "waybackrobots",
+        "bin": {
+            "win": "waybackrobots.exe",
+            "linux": "waybackrobots",
+            "darwin": "waybackrobots",
         },
     },
 ]
@@ -1155,15 +1195,39 @@ def _tp_release_url(tool: dict) -> tuple[str, str]:
             )
         return url, ext
 
-    # -------- assetfinder (tomnomnom) --------
+    # -------- tomnomnom 系 --------
+    # ⚠️ 2026-09-17 修正记录：本分支当天早些时候曾被误删，理由是"只服务 assetfinder"。
+    # **该判断是错的** —— `waybackurls` 的 owner 同样是 tomnomnom，删掉它会让
+    # waybackurls 的下载 URL 规则失效（被 tests/test_tool_health.py::
+    # test_waybackurls_tomnomnom_rule 当场抓住）。本分支按 {repo} 拼 URL，**与具体工具无关**，
+    # 属通用规则：assetfinder 下线完全不影响它，故恢复。
+    # -------- mhmdiaa 系（waybackrobots）--------
+    # 命名规律：<repo>-v<ver>-<os>-<arch>.<ext>
+    # ⚠️ 注意版本号**带 v 前缀**（`waybackrobots-v1.0.1-windows-amd64.zip`），
+    # 与 tomnomnom 系的 `{repo}-{os}-{arch}-{ver}.ext` 不同，不能复用同一分支。
+    if owner == "mhmdiaa":
+        os_name = {"win": "windows", "linux": "linux", "darwin": "darwin"}[os_key]
+        ext = "zip" if os_key == "win" else "tar.gz"
+        url = (
+            f"https://github.com/{owner}/{repo}/releases/download/"
+            f"v{ver}/{repo}-v{ver}-{os_name}-{arch}.{ext}"
+        )
+        return url, ext
+
     if owner == "tomnomnom":
-        # 例: https://github.com/tomnomnom/assetfinder/releases/download/v0.1.0/assetfinder-windows-386-0.1.0.tgz
+        # 命名规律：<repo>-<os>-<arch>-<ver>.<ext>
+        # ⚠️ 扩展名**随工具/版本而变**，实测（GitHub API 核对 2026-09-17）：
+        #   waybackurls 0.1.0 → .tgz   （早期统一用 tgz）
+        #   unfurl      0.4.3 → .zip   （较新版本已改为 zip）
+        #   anew        0.1.1 → .zip
+        # 故不能写死 tgz —— 写死会让 unfurl/anew 下载 404。
+        _ext = "zip" if repo in ("unfurl", "anew", "fff") else "tgz"
         os_name = {"win": "windows", "linux": "linux", "darwin": "darwin"}[os_key]
         url = (
             f"https://github.com/{owner}/{repo}/releases/download/"
-            f"v{ver}/{repo}-{os_name}-{arch}-{ver}.tgz"
+            f"v{ver}/{repo}-{os_name}-{arch}-{ver}.{_ext}"
         )
-        return url, "tar.gz"
+        return url, ("zip" if _ext == "zip" else "tar.gz")
 
     # -------- trivy --------
     if owner == "aquasecurity":

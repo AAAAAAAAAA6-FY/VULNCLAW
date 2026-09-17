@@ -74,26 +74,40 @@ def _to_record(fact: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
     evidence = str(fact.get("evidence") or "")[:500]
     param = str(fact.get("param") or "")
+    # T12: system 收口到注册表（distill_data.system），逐字保留、只换引用。
+    from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
     result = {
         "messages": [
-            {"role": "system", "content": "你是漏洞研判专家，只基于给定证据给出保守判定。"},
+            {"role": "system", "content": _rof(
+                "distill_data.system",
+                "你是漏洞研判专家，只基于给定证据给出保守判定。")},
             {
                 "role": "user",
-                "content": (
-                    f"漏洞类型: {vuln_type}\n"
-                    f"参数: {param}\n"
-                    f"载荷: {payload}\n"
-                    f"证据: {evidence}\n"
-                    "问：这是真实漏洞还是误报？判定并给出理由。"
+                "content": _rof(
+                    "distill_data.user",
+                    "漏洞类型: {vuln_type}\n"
+                    "参数: {param}\n"
+                    "载荷: {payload}\n"
+                    "证据: {evidence}\n"
+                    "问：这是真实漏洞还是误报？判定并给出理由。",
+                    vuln_type=vuln_type,
+                    param=param,
+                    payload=payload,
+                    evidence=evidence,
                 ),
             },
             {
                 "role": "assistant",
-                "content": (
-                    f"判定: 确认（{vuln_type}）\n"
-                    f"理由: 该载荷在参数 {param or '未知'} 处生效，"
-                    f"证据『{evidence[:200]}』与漏洞特征吻合。\n"
-                    "建议: 人工复核后按严重度修复。"
+                "content": _rof(
+                    "distill_data.assistant",
+                    "判定: 确认（{vuln_type}）\n"
+                    "理由: 该载荷在参数 {param} 处生效，"
+                    "证据『{evidence}』与漏洞特征吻合。\n"
+                    "建议: 人工复核后按严重度修复。",
+                    vuln_type=vuln_type,
+                    param=param or '未知',
+                    evidence=evidence[:200],
                 ),
             },
         ]

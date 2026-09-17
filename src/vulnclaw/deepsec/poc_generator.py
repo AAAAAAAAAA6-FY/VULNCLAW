@@ -271,22 +271,34 @@ class POCGenerator:
             client = get_llm_client()
             if client is None:
                 return None
-            prompt = (
+            # T12: 收口到注册表（pocgen.user / pocgen.system），逐字保留、只换引用。
+            # 这两条是 PoC 的**安全边界**（非破坏/最小影响/不外传），已写入样例门禁：
+            # 任何一条约束句被删，prompt_diff 的 regression_delta < 0 → 阻断合入。
+            from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
+            prompt = _rof(
+                "pocgen.user",
                 "请为以下漏洞生成一个可直接运行的 Python3 PoC 脚本（requests 标准库，"
                 "以 if __name__ == '__main__' 组织）。\n"
-                f"漏洞类型: {finding.get('type', 'unknown')}\n"
-                f"目标 URL: {finding.get('url', '')}\n"
-                f"参数: {finding.get('parameter', '')}\n"
-                f"已观察载荷: {finding.get('payload', '') or finding.get('matched', '')}\n"
-                f"严重度: {finding.get('severity', 'High')}\n"
+                "漏洞类型: {vtype}\n"
+                "目标 URL: {url}\n"
+                "参数: {param}\n"
+                "已观察载荷: {observed}\n"
+                "严重度: {severity}\n"
                 "输出为 JSON 对象，字段：code（脚本全文）、description（一句话说明）、"
                 "validation_steps（验证步骤数组）。硬性约束：1) 非破坏性，不删改数据；"
                 "2) 最小影响，单次验证调用耗时 <=10s，超时终止；3) 不把目标响应外传给任何第三方；"
-                "4) 发送的请求不携带破坏性载荷。"
+                "4) 发送的请求不携带破坏性载荷。",
+                vtype=finding.get('type', 'unknown'),
+                url=finding.get('url', ''),
+                param=finding.get('parameter', ''),
+                observed=finding.get('payload', '') or finding.get('matched', ''),
+                severity=finding.get('severity', 'High'),
             )
             result = await client.ask(
                 prompt,
-                system=(
+                system=_rof(
+                    "pocgen.system",
                     "你是安全研究 PoC 编写专家。只输出合法 JSON（code/description/"
                     "validation_steps 三字段），禁止 markdown 与额外文字。code 必须是"
                     "可直接运行的 Python3 脚本，且严格遵守非破坏、最小影响、单次 <=10s、"

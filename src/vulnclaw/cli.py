@@ -354,6 +354,20 @@ def main(argv: list[str] | None = None) -> None:
         help="E3.2: 增量扫描——只测相对上次目标画像的变化面（复用 A3.2 画像，无基线自动全量建立）。",
     )
     scan_parser.add_argument(
+        "--handoff",
+        action="store_true",
+        help="导出移交包（handoff）：把扫描器**无法自动确认**的可疑情况（低置信发现/线索/"
+             "WAF 拦截等）打包成结构化 JSON 到 _runtime_cache/handoffs/，可整篇交给外部 AI "
+             "分析决策。默认已随扫描自动导出（可用 HANDOFF_ENABLED=false 关闭）。",
+    )
+    scan_parser.add_argument(
+        "--replay",
+        default="",
+        help="重放外部 AI 给出的验证步骤（JSON 文件路径）。安全约束：只接受白名单步骤类型"
+             "（login/http_request/wait/expect）与 HTTP 描述（curl 只解析不执行），"
+             "且请求目标必须落在本扫描目标域内。只对你自己信任的来源使用。",
+    )
+    scan_parser.add_argument(
         "--proxy",
         help="HTTP/HTTPS 代理地址，例如 http://127.0.0.1:8080 （用于通过 Burp 等工具转发流量）。",
     )
@@ -433,7 +447,7 @@ def main(argv: list[str] | None = None) -> None:
     setup_parser.add_argument(
         "--download-thirdparty",
         action="store_true",
-        help="下载/补齐 thirdparty/ 下的二进制工具（nuclei/ffuf/subfinder/httpx/interactsh-client/assetfinder/trivy）",
+        help="下载/补齐 thirdparty/ 下的二进制工具（nuclei/ffuf/subfinder/httpx/interactsh-client/trivy）",
     )
     setup_parser.add_argument(
         "--force",

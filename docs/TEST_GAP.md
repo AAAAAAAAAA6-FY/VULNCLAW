@@ -5,8 +5,8 @@
 > 引擎覆盖 = 引擎注册名是否在任何测试文件中被提到（粗略但足以定位 gap）。
 > 注意：这里统计静态引擎定义；继承名称、模块常量名称或动态注册可能不在 静态表中。运行时实例化/启用数量以扫描报告的 `engine_inventory` 为准。
 
-- 测试文件：**186** 个
-- 测试函数：**2630** 个
+- 测试文件：**190** 个
+- 测试函数：**2698** 个
 - 引擎总数：**87** ｜ 有测试提及：**87** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**87** 个引擎有 evidence+reproduction 深度断言（口径：pytest `*_deep_*` 测试含 evidence/payload 断言，或 fixture 正例带非空 `evidence_contains`+`reproduction`）
 
@@ -59,6 +59,7 @@
 | test_benchmark_eval.py | 24 |
 | test_feedback_ledger.py | 24 |
 | test_engines_offline_oracle.py | 23 |
+| test_handoff_replay.py | 23 |
 | test_plan_e.py | 23 |
 | test_request_feed.py | 23 |
 | test_correlate.py | 22 |
@@ -87,6 +88,7 @@
 | test_sp16_bandit.py | 17 |
 | test_symbolic_objectives.py | 17 |
 | test_xss_context.py | 17 |
+| test_ai_plan_and_dom.py | 16 |
 | test_attack_graph.py | 16 |
 | test_chain_planner.py | 16 |
 | test_dedupe_core.py | 16 |
@@ -97,12 +99,14 @@
 | test_scope_guard.py | 15 |
 | test_sqlite_resume.py | 15 |
 | test_static_audit.py | 15 |
+| test_tool_integration_gaps.py | 15 |
 | test_vulnspec.py | 15 |
 | test_b5_convergence_gate.py | 14 |
 | test_community_nuclei.py | 14 |
 | test_component_osv_ingest.py | 14 |
 | test_dataset_metrics.py | 14 |
 | test_oob_interactsh_offline.py | 14 |
+| test_p3_gaps.py | 14 |
 | test_sandbox_runner.py | 14 |
 | test_sp29_verify_signal_ldap.py | 14 |
 | test_tool_governance.py | 14 |

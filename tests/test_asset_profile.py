@@ -146,6 +146,13 @@ class _StubOrch:
     async def _gen_cve_task(self):
         return None
 
+    async def _ai_tactical_assessment(self, engine_priority):
+        """测试桩：`4ddb157` 起 `_generate_tasks` 会调用 AI 战术预判（真实现会调 LLM）。
+
+        本测试只关心画像/增量逻辑，与 AI 预判无关 → 桩成 no-op。
+        """
+        return None
+
 
 @pytest.mark.asyncio
 async def test_taskgen_default_settings_generates_tasks(monkeypatch):

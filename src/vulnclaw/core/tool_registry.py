@@ -535,7 +535,7 @@ async def _run_tool_impl(
         args: 自定义参数列表（覆盖默认）
         timeout: 超时时间（覆盖配置）
         extra_args: 额外追加的参数
-        stdin_text: 需要写入子进程 stdin 的文本内容（如 httprobe 的域列表）
+        stdin_text: 需要写入子进程 stdin 的文本内容（如从文件读入的目标列表）
 
     Returns:
         {

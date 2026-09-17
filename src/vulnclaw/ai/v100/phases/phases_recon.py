@@ -481,11 +481,30 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                 session=self.session,
                 burp_client=self.burp_client if self.burp_available else None
             )
-            endpoints = await collector.collect(
-                target_domain=domain,
-                subdomains=brief.get("subdomains", []),
-                js_endpoints=brief.get("js_endpoints", []),
-                max_subdomains=settings.max_subdomains or 1000000
+            # ⚠️ 2026-09-17 编排加固：collect() 内部串联了 10+ 次外部工具调用
+            #   （cdncheck → waybackurls/gau → waybackrobots → katana×N → gospider×N
+            #    → fff → anew → unfurl），单次耗时累加可观。此前这里**没有外层超时**，
+            #   任一环节卡住都会把 [8/10] 步骤乃至整个并发组拖住。
+            #   现与本文件其它步骤（如子域收集处的 asyncio.wait_for(..., 120)）保持
+            #   一致的硬超时纪律；超时按"静态收割失败、不影响主流程"处理。
+            #
+            #   超时值 300s 的依据（实测 + 预算约束）：
+            #     ① recon 阶段自身的自适应预算是单目标 480s（`_recompute_phase_budget`），
+            #        本步骤只是 recon 的 [8/10] 一步，**内层必须 < 外层**（该文件既有纪律）；
+            #     ② 内部耗时主项是 katana：30 目标 ÷ 5 并发，配合我们在
+            #        `_crawl_subdomains` 里给 run_tool 显式设的 45s 上限 ⇒ 约 6 波 × 45s
+            #        ≈ 270s，其余步骤（cdncheck/gau/waybackurls/robots/fff/anew/unfurl）
+            #        合计约数十秒。
+            #     故 300s 既能容纳正常收完，也能在真正卡死时把本步骤干净切断
+            #     （外层 recon 预算仍有 ~180s 余量给后续步骤）。
+            endpoints = await asyncio.wait_for(
+                collector.collect(
+                    target_domain=domain,
+                    subdomains=brief.get("subdomains", []),
+                    js_endpoints=brief.get("js_endpoints", []),
+                    max_subdomains=settings.max_subdomains or 1000000
+                ),
+                timeout=300,
             )
             unique_endpoints = list(endpoints)
             logger.info(f"      📊 静态收割完成: {len(unique_endpoints)} 个唯一端点")
@@ -517,6 +536,8 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                     logger.warning(f"      ⚠️ Burp导入失败: {e}")
             else:
                 logger.info(f"      Burp import skipped: {len(unique_endpoints)} endpoints")
+        except TimeoutError:
+            logger.warning("      ⚠️ 静态收割超时（300s 硬上限），跳过本步骤（不影响主流程）")
         except ImportError as e:
             logger.warning(f"      ⚠️ EndpointCollector 导入失败: {e}")
         except Exception as e:

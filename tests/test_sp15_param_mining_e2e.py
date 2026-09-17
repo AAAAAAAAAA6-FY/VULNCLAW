@@ -36,6 +36,14 @@ class _FakeSelf:
     async def _gen_cve_task(self):
         return None
 
+    async def _ai_tactical_assessment(self, engine_priority):
+        """测试桩：`4ddb157` 起 `_generate_tasks` 会调用 AI 战术预判（真实现会调 LLM）。
+
+        本测试只关心参数挖掘的任务入队/去重，与 AI 预判无关 → 桩成 no-op，
+        避免测试依赖外部 LLM 服务，也不改动 engine_priority。
+        """
+        return None
+
 
 def _brief_with_mining(items):
     return {

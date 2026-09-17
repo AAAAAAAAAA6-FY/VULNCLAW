@@ -1354,13 +1354,21 @@ class APISpecParser:
                 return False
 
         client = get_llm_client()
-        prompt = f"""你是一个 API 规范解析专家。以下是一段可能不完整的 API 规范文本。
-请提取 base_url、endpoints（path/method/params/auth）。
-输出 JSON 格式：{{"base_url": "...", "endpoints": [{{"path": "...", "method": "GET", "params": [{{"name": "...", "location": "query", "type": "string", "required": true}}], "auth": "..."}}]}}
+        # T12: 收口到注册表（api_spec.parse），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-文本：
-{content[:4000]}
-"""
+        prompt = _rof(
+            "api_spec.parse",
+            "你是一个 API 规范解析专家。以下是一段可能不完整的 API 规范文本。\n"
+            "请提取 base_url、endpoints（path/method/params/auth）。\n"
+            "输出 JSON 格式：{\"base_url\": \"...\", \"endpoints\": [{\"path\": \"...\", "
+            "\"method\": \"GET\", \"params\": [{\"name\": \"...\", \"location\": \"query\", "
+            "\"type\": \"string\", \"required\": true}], \"auth\": \"...\"}]}\n"
+            "\n"
+            "文本：\n"
+            "{content}\n",
+            content=content[:4000],
+        )
 
         try:
             result = await client.ask(
@@ -1631,19 +1639,27 @@ class APISpecParser:
             })
 
         client = get_llm_client()
-        prompt = f"""你是一位 API 安全专家。请分析以下 API 规范，找出潜在的安全风险。
+        # T12: 收口到注册表（api_spec.security），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-端点列表（共 {len(endpoints)} 个，展示前 20 个）：
-{json.dumps(ep_summary, indent=2, ensure_ascii=False)}
-
-请分析：
-1. 哪些端点缺少认证保护（高风险）
-2. 哪些端点可能包含敏感数据（用户信息、支付信息）
-3. 哪些端点存在参数注入风险（ID、路径参数）
-4. 整体安全评分
-
-输出 JSON：{{"unauthenticated_endpoints": [], "sensitive_endpoints": [], "injection_risk_endpoints": [], "overall_score": 70, "recommendations": []}}
-"""
+        prompt = _rof(
+            "api_spec.security",
+            "你是一位 API 安全专家。请分析以下 API 规范，找出潜在的安全风险。\n"
+            "\n"
+            "端点列表（共 {n_endpoints} 个，展示前 20 个）：\n"
+            "{ep_json}\n"
+            "\n"
+            "请分析：\n"
+            "1. 哪些端点缺少认证保护（高风险）\n"
+            "2. 哪些端点可能包含敏感数据（用户信息、支付信息）\n"
+            "3. 哪些端点存在参数注入风险（ID、路径参数）\n"
+            "4. 整体安全评分\n"
+            "\n"
+            "输出 JSON：{\"unauthenticated_endpoints\": [], \"sensitive_endpoints\": [], "
+            "\"injection_risk_endpoints\": [], \"overall_score\": 70, \"recommendations\": []}\n",
+            n_endpoints=len(endpoints),
+            ep_json=json.dumps(ep_summary, indent=2, ensure_ascii=False),
+        )
         try:
             result = await client.ask(
                 prompt,

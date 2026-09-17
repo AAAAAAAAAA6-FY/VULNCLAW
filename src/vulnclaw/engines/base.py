@@ -672,19 +672,30 @@ class BaseEngine(ABC):
             client = get_llm_client()
         except Exception:  # noqa: BLE001
             return {}
-        prompt = f"""你是渗透测试专家。为以下场景生成 3 个简洁的漏洞探针 payload（JSON 数组）。
+        # T12: 收口到注册表（probe.generate），逐字保留、只换引用；失败回退内嵌原文。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-引擎: {engine} - {engine_desc[:80]}
-目标URL: {url[:200]}
-参数名: {param}
-上下文提示: {context_hint or '未知'}
-
-要求：
-- 探针只用于判断"该参数是否可能存在该类型漏洞"，不是完整 exploit
-- 优先无破坏性、低误报、能触发明显差异回显的探针
-- 单条 payload 不含换行，不做 URL 编码（调用方统一编码）
-- 只输出JSON数组: [["payload1", "用途"], ["payload2", "用途"], ["payload3", "用途"]]
-- 若该参数与引擎类型明显无关，输出 []"""
+        prompt = _rof(
+            "probe.generate",
+            "你是渗透测试专家。为以下场景生成 3 个简洁的漏洞探针 payload（JSON 数组）。\n"
+            "\n"
+            "引擎: {engine} - {engine_desc}\n"
+            "目标URL: {url}\n"
+            "参数名: {param}\n"
+            "上下文提示: {context_hint}\n"
+            "\n"
+            "要求：\n"
+            "- 探针只用于判断\"该参数是否可能存在该类型漏洞\"，不是完整 exploit\n"
+            "- 优先无破坏性、低误报、能触发明显差异回显的探针\n"
+            "- 单条 payload 不含换行，不做 URL 编码（调用方统一编码）\n"
+            "- 只输出JSON数组: [[\"payload1\", \"用途\"], [\"payload2\", \"用途\"], [\"payload3\", \"用途\"]]\n"
+            "- 若该参数与引擎类型明显无关，输出 []",
+            engine=engine,
+            engine_desc=engine_desc[:80],
+            url=url[:200],
+            param=param,
+            context_hint=context_hint or '未知',
+        )
         try:
             result = await asyncio.wait_for(
                 client.ask(

@@ -543,32 +543,40 @@ class IDOREngine(BaseEngine):
                 f"响应片段: {snippet}\n"
             )
 
-        prompt = f"""
-你是一位严谨的安全分析专家。请判断以下是否存在权限绕过（IDOR）漏洞。
+        # T12: 收口到注册表（idor.analyze），逐字保留、只换引用；失败回退内嵌原文。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-目标 URL: {url}
-响应差异分数: {diff_score:.2f}（0-1，越高差异越大）
-
-【重要】响应对比中标注了每个角色的权限层级（高权限/低权限）。
-判断标准：
-1. 如果低权限角色能访问到高权限角色才应有的数据（如 admin 字段、其他用户订单）→ 垂直越权
-2. 如果低权限角色能访问其他低权限角色的私有数据 → 水平越权
-3. 如果只是不同普通用户的数据差异（如各自查看自己的订单）→ 不是越权
-4. 如果所有角色都返回相同的"无权限"页面 → 不是越权
-
-响应对比：
-{chr(10).join(comparison)}
-
-输出 JSON：
-{{
-  "is_idor": true/false,
-  "confidence": "高/中/低",
-  "severity": "Critical/High/Medium",
-  "evidence": "判断依据（50字以内）",
-  "privilege_violation": "水平越权/垂直越权/无",
-  "recommendation": "修复建议"
-}}
-"""
+        prompt = _rof(
+            "idor.analyze",
+            "\n"
+            "你是一位严谨的安全分析专家。请判断以下是否存在权限绕过（IDOR）漏洞。\n"
+            "\n"
+            "目标 URL: {url}\n"
+            "响应差异分数: {diff_score}（0-1，越高差异越大）\n"
+            "\n"
+            "【重要】响应对比中标注了每个角色的权限层级（高权限/低权限）。\n"
+            "判断标准：\n"
+            "1. 如果低权限角色能访问到高权限角色才应有的数据（如 admin 字段、其他用户订单）→ 垂直越权\n"
+            "2. 如果低权限角色能访问其他低权限角色的私有数据 → 水平越权\n"
+            "3. 如果只是不同普通用户的数据差异（如各自查看自己的订单）→ 不是越权\n"
+            "4. 如果所有角色都返回相同的\"无权限\"页面 → 不是越权\n"
+            "\n"
+            "响应对比：\n"
+            "{comparison}\n"
+            "\n"
+            "输出 JSON：\n"
+            "{\n"
+            "  \"is_idor\": true/false,\n"
+            "  \"confidence\": \"高/中/低\",\n"
+            "  \"severity\": \"Critical/High/Medium\",\n"
+            "  \"evidence\": \"判断依据（50字以内）\",\n"
+            "  \"privilege_violation\": \"水平越权/垂直越权/无\",\n"
+            "  \"recommendation\": \"修复建议\"\n"
+            "}\n",
+            url=url,
+            diff_score=f"{diff_score:.2f}",
+            comparison=chr(10).join(comparison),
+        )
         try:
             from vulnclaw.ai.core import get_llm_client
             client = get_llm_client()
@@ -1705,27 +1713,35 @@ class OAuthEngine(BaseEngine):
         return None
 
     async def ai_analyze_oauth(self, url: str, params: Dict, response_text: str) -> Dict:
-        prompt = f"""
-你是一个 OAuth 安全专家。请分析以下 OAuth 授权请求，找出潜在的安全问题。
+        # T12: 收口到注册表（oauth.analyze），逐字保留、只换引用；失败回退内嵌原文。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-授权 URL: {url}
-请求参数: {json.dumps(params, indent=2, ensure_ascii=False)}
-响应片段: {response_text[:1000] if response_text else '无'}
-
-请分析：
-1. 是否存在 redirect_uri 劫持风险
-2. 是否缺少 state 参数（CSRF 风险）
-3. scope 是否包含敏感权限
-4. 其他 OAuth 配置问题
-
-输出 JSON：
-{{
-  "issues": ["问题1", "问题2"],
-  "severity": "Critical/High/Medium/Low",
-  "recommendations": ["建议1", "建议2"],
-  "overall_score": 0-100
-}}
-"""
+        prompt = _rof(
+            "oauth.analyze",
+            "\n"
+            "你是一个 OAuth 安全专家。请分析以下 OAuth 授权请求，找出潜在的安全问题。\n"
+            "\n"
+            "授权 URL: {url}\n"
+            "请求参数: {params_json}\n"
+            "响应片段: {resp}\n"
+            "\n"
+            "请分析：\n"
+            "1. 是否存在 redirect_uri 劫持风险\n"
+            "2. 是否缺少 state 参数（CSRF 风险）\n"
+            "3. scope 是否包含敏感权限\n"
+            "4. 其他 OAuth 配置问题\n"
+            "\n"
+            "输出 JSON：\n"
+            "{\n"
+            "  \"issues\": [\"问题1\", \"问题2\"],\n"
+            "  \"severity\": \"Critical/High/Medium/Low\",\n"
+            "  \"recommendations\": [\"建议1\", \"建议2\"],\n"
+            "  \"overall_score\": 0-100\n"
+            "}\n",
+            url=url,
+            params_json=json.dumps(params, indent=2, ensure_ascii=False),
+            resp=response_text[:1000] if response_text else '无',
+        )
         try:
             from vulnclaw.ai.core import get_llm_client
             client = get_llm_client()

@@ -620,6 +620,54 @@ class XSSEngine(BaseEngine):
         )
         return f
 
+    # ---------------- postMessage 漏洞组合判据（2026-09-17 补齐） ----------------
+    # 查证背景：全项目搜索 `postMessage`/`onmessage` **0 命中** —— 这一类漏洞完全零覆盖。
+    # 判据设计（**三连，缺一不报**）：单有消息监听**不是**漏洞，很多站点合法使用；
+    # 只有"监听 + 无 origin 校验 + 数据流入危险 sink"三者同时成立才构成可利用条件。
+    _MSG_LISTEN_RE = re.compile(
+        r"addEventListener\s*\(\s*['\"]message['\"]|\.onmessage\s*=", re.I
+    )
+    #: origin 校验的常见写法（三种形态，缺一即漏判，务必都覆盖）：
+    #:   ① `e.origin.indexOf('https://ok')` —— **属性访问**：`origin` 后是 `.` 再跟方法名。
+    #:      ⚠️ 这是初版漏判的形态：写成 `origin\s*(?:...|indexOf)` 只允许空白，
+    #:      而真实代码是 `origin.indexOf`，中间的 `.` 让正则整体失配 →
+    #:      "有校验"被误判成"无校验"，进而把这个**安全实现**报成 postMessage 漏洞。
+    #:   ② `e.origin === 'https://ok'` / `!==` —— 直接比较。
+    #:   ③ `'https://ok' === e.origin` —— 字面量在左。
+    #: 设计取舍：不限定变量名（`evt.origin`/`event.originalEvent.origin` 写法各异），
+    #: 但要求 `origin` 后**紧跟** `.方法` 或比较符 —— 这样 `location.origin`（读值、
+    #: 非校验）不会被误判成"已校验"。
+    _ORIGIN_CHECK_RE = re.compile(
+        r"origin\s*\.\s*(?:indexOf|includes|startsWith|test|match|search)"
+        r"|origin\s*(?:===?|!==?)"
+        r"|(?:===?|!==?)\s*['\"]https?://",
+        re.I,
+    )
+    _MSG_SINK_RE = re.compile(
+        r"innerHTML|outerHTML|document\.write|eval\s*\(|insertAdjacentHTML|"
+        r"location\s*=|\.src\s*=",
+        re.I,
+    )
+
+    def _has_unsafe_postmessage(self, js_code: str) -> bool:
+        """postMessage 是否构成可利用缺陷（三连判定，缺一不报）。
+
+        ① 存在 message 事件监听；
+        ② **看不到任何 `event.origin` 校验**（有校验 → 视为安全实现，不报）；
+        ③ `event.data` 能流入危险 sink（innerHTML / document.write / eval /
+           insertAdjacentHTML / location 赋值 / .src 赋值）。
+
+        为什么必须组合判定：仅凭 `addEventListener('message', ...)` 报关，
+        会把大量**合法**跨窗口通信误报成漏洞 —— 这是这类检测最主要的误报源。
+        静态分析仍无法证明"攻击者一定能触达该窗口"，故本项只作线索，
+        由 `_maybe_dom_xss` 统一降级为 Medium + confidence=low 并注明需人工复核。
+        """
+        if not self._MSG_LISTEN_RE.search(js_code):
+            return False
+        if self._ORIGIN_CHECK_RE.search(js_code):
+            return False
+        return bool(self._MSG_SINK_RE.search(js_code))
+
     async def detect_dom_xss(
         self,
         url: str,
@@ -646,6 +694,25 @@ class XSSEngine(BaseEngine):
                     'severity': 'High',
                     'suggestion': '建议手动审查 JS 代码中用户输入的使用方式'
                 })
+
+        # postMessage 漏洞（2026-09-17 补齐 —— 此前全项目 `postMessage` 搜索 0 命中）。
+        # 三连判定（有监听 + 无 origin 校验 + 数据流入危险 sink），**缺一不报**：
+        # 仅凭"存在 message 监听"报关会把大量合法跨窗口通信误报成漏洞。
+        if self._has_unsafe_postmessage(js_code):
+            findings.append({
+                'url': url,
+                'type': 'XSS-DOM型(postMessage未校验origin)',
+                'ai_verdict': '中',
+                'evidence': (
+                    "存在 message 事件监听，且未见 event.origin 校验，"
+                    "事件数据可流入 innerHTML/document.write/eval 等危险 sink"
+                ),
+                'severity': 'High',
+                'suggestion': (
+                    '在 message 处理函数中校验 event.origin 白名单，'
+                    '并避免把 event.data 直接写入 HTML 或交给 eval'
+                ),
+            })
 
         dangerous_funcs = [
             'eval', 'setTimeout', 'setInterval', 'Function',

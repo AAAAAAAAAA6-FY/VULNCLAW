@@ -289,12 +289,79 @@ class SQLMapWrapper:
         """P4-4: sqlmapapi 守护进程是否就绪（就绪则走 REST，否则 CLI）。"""
         return bool(getattr(SQLMapAPIDaemon, "_ready", False))
 
+    # ============================================================
+    # WAF → tamper 选型（2026-09-17：激活此前**从未被调用**的 check_waf）
+    # ============================================================
+    # 实测背景：`thirdparty/sqlmap/tamper/` 有 74 个脚本，但全项目**从未传过 `--tamper`**；
+    # `check_waf()` 能识别 WAF 类型（cloudflare/safedog/宝塔/阿里云…），却**没有任何调用者**
+    # —— 属死代码。"知道有 WAF"这件事从未转化为任何检测能力，导致有 WAF 的站 SQLi 基本哑火。
+    #
+    # 安全边界（重要）：本表只选**纯语法混淆类** tamper
+    # （注释替空格 / 大小写随机 / 字符编码 / 关键字版本化拼接），
+    # **不含任何 RCE、文件读写、堆叠注入类脚本** —— 用途是让 SQLi **检测**在 WAF 下能打进去，
+    # 不是"利用"。
+    _WAF_TAMPER_MAP: Dict[str, List[str]] = {
+        "cloudflare": ["space2comment", "randomcase", "charencode"],
+        "akamai": ["space2comment", "randomcase", "between"],
+        "safedog": ["space2comment", "versionedmorekeywords", "charencode"],
+        "aliyun_waf": ["space2comment", "randomcase", "charencode"],
+        "tencent_waf": ["space2comment", "randomcase", "charencode"],
+        "modsecurity": ["space2comment", "versionedkeywords", "randomcase"],
+        "baota": ["space2comment", "randomcase", "charencode"],
+        "aws_waf": ["space2comment", "randomcase", "charencode"],
+        "gcp_waf": ["space2comment", "randomcase"],
+    }
+    #: 未识别具体 WAF 类型时的兜底（最保守的两种语法混淆）
+    _DEFAULT_TAMPERS: List[str] = ["space2comment", "randomcase"]
+
+    @staticmethod
+    def tamper_dir() -> str:
+        """本地 tamper 脚本目录（不存在返回空串）。"""
+        try:
+            from pathlib import Path as _P
+            base = _P(__file__).resolve().parents[3] / "thirdparty" / "sqlmap" / "tamper"
+            return str(base) if base.is_dir() else ""
+        except Exception:  # noqa: BLE001
+            return ""
+
+    @classmethod
+    def available_tampers(cls) -> List[str]:
+        """列出本地**真实存在**的 tamper 脚本名。
+
+        这步校验很关键：tamper 名写错时 sqlmap 会**直接报错退出**（不是忽略未知项），
+        那就把"想增强检测"变成了"检测直接没了"。所以只传存在的名字。
+        """
+        d = cls.tamper_dir()
+        if not d:
+            return []
+        try:
+            from pathlib import Path as _P
+            return sorted(p.stem for p in _P(d).glob("*.py") if p.stem != "__init__")
+        except Exception:  # noqa: BLE001
+            return []
+
+    @classmethod
+    def pick_tampers(cls, waf_type: str = "") -> List[str]:
+        """按 WAF 类型挑选 tamper 组合（**只返回本地真实存在的脚本名**）。"""
+        avail = set(cls.available_tampers())
+        if not avail:
+            return []
+        names = cls._WAF_TAMPER_MAP.get(str(waf_type or "").lower(), cls._DEFAULT_TAMPERS)
+        picked = [n for n in names if n in avail]
+        if picked and waf_type:
+            logger.info(f"💉 [SQLMap] WAF={waf_type} → 启用 tamper: {','.join(picked)}")
+        return picked
+
     async def extract_data(
         self,
         url: str,
         parameter: str,
         data: str = None,
         method: str = "GET",
+        dbms: str = "",
+        use_auto_tamper: bool = True,
+        technique: str = "",
+        threads: int = 0,
     ) -> Dict:
         """执行 SQLMap 数据提取（P4-4: 优先 sqlmapapi 守护进程，失败回退 CLI）。
 
@@ -302,6 +369,30 @@ class SQLMapWrapper:
             结构化结果字典（API 模式额外附带 raw 原始响应）。
         """
         cookie = self._get_cookie()
+        # 2026-09-17：把 recon / WAF 上下文转成 sqlmap 的**收敛型**参数。
+        # 设计取舍：这里只接"缩小尝试范围 / 提升注入可达性"的参数
+        # （dbms / technique / threads / tamper 语法混淆），
+        # **不接** --os-shell / --file-read / --sql-query 等攻击类参数 ——
+        # 后者在 core/danger_guard 的黑名单里，必须显式放行才可用（本轮已补齐盲区）。
+        _extra: Dict[str, Any] = {}
+        if dbms:
+            _extra["dbms"] = str(dbms).strip().lower()
+            logger.info(f"💉 [SQLMap] 按 recon 指纹限定 DBMS={_extra['dbms']}（减少方言猜测）")
+        if technique:
+            _extra["technique"] = str(technique).upper()
+        if threads and int(threads) > 0:
+            _extra["threads"] = int(threads)
+        if use_auto_tamper:
+            # 激活此前**从未被调用**的 check_waf：识别到 WAF 才启用对应的
+            # 纯语法混淆 tamper（本地存在性已校验，名字写错会导致 sqlmap 直接失败）。
+            try:
+                _waf = (await self.check_waf(url)) or {}
+                _wt = str(_waf.get("waf_type") or "") if _waf.get("has_waf") else ""
+                _tp = self.pick_tampers(_wt)
+                if _tp:
+                    _extra["tamper"] = ",".join(_tp)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"💉 [SQLMap] tamper 自动选型跳过（不影响扫描）: {exc}")
         if self._api_enabled:
             options: Dict[str, Any] = {
                 "level": self.level,
@@ -314,6 +405,7 @@ class SQLMapWrapper:
                 "getColumns": True,
                 "dump": True,
             }
+            options.update(_extra)
             if parameter:
                 options["testParameter"] = parameter
             if method == "POST" and data:
@@ -332,7 +424,7 @@ class SQLMapWrapper:
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"💉 [SQLMap] API 模式失败，回退 CLI: {exc}")
 
-        return await self._extract_via_cli(url, parameter, data, method, cookie)
+        return await self._extract_via_cli(url, parameter, data, method, cookie, extra=_extra)
 
     def _parse_api_results(self, payload: Dict) -> Dict:
         """P4-4: 解析 sqlmapapi /scan/<taskid>/data 的结构化结果。
@@ -382,8 +474,13 @@ class SQLMapWrapper:
         data: str = None,
         method: str = "GET",
         cookie: str = "",
+        extra: Dict[str, Any] = None,
     ) -> Dict:
-        """CLI 模式（sqlmapapi 不可用时的回退路径）。"""
+        """CLI 模式（sqlmapapi 不可用时的回退路径）。
+
+        ``extra``：与 API 模式同语义的**收敛型**参数（dbms / technique / threads / tamper）。
+        回退路径不应比主路径弱 —— 否则"sqlmapapi 没起来"会静默降低检测能力。
+        """
         sqlmap = self._get_sqlmap_path()
         cookie = cookie or self._get_cookie()
         output_file = os.path.join(self._output_dir, "result.json")
@@ -397,6 +494,12 @@ class SQLMapWrapper:
             "--output-dir", self._output_dir,
             "--results", output_file,
         ]
+        # extra → CLI 旗标：**只映射白名单键**（避免把任意字典键拼进命令行）
+        for _k, _flag in (("dbms", "--dbms"), ("technique", "--technique"),
+                          ("threads", "--threads"), ("tamper", "--tamper")):
+            _v = (extra or {}).get(_k)
+            if _v not in (None, "", 0):
+                cmd.extend([_flag, str(_v)])
 
         if parameter:
             cmd.extend(["-p", parameter])
@@ -737,6 +840,7 @@ class SQLMapWrapper:
         data: str = None,
         method: str = "GET",
         timeout: int = 180,
+        dbms: str = "",
     ) -> Dict:
         """SQLi 实锤后的最小化数据提取（只取数据库指纹，不导出业务数据表）。
 
@@ -766,6 +870,11 @@ class SQLMapWrapper:
             cmd.extend(["--data", data])
         if cookie:
             cmd.extend(["--cookie", cookie])
+        # 2026-09-17：recon 指纹 → `--dbms`。实测原先**从不把指纹传给 sqlmap**，
+        # 于是它只能对所有方言盲试（请求更多、命中更慢）。限定方言既省请求也更准。
+        if dbms:
+            cmd.extend(["--dbms", str(dbms)])
+            logger.info(f"💉 [SQLMap] 限定 DBMS={dbms}（来自 recon 指纹）")
 
         def _grab(text: str, label: str) -> str:
             match = _re.search(label + r"\s*:?\s*'?([^\n']+)'?", text, _re.IGNORECASE)

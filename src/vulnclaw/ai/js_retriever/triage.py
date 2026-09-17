@@ -304,7 +304,11 @@ class JSTriage:
         except Exception as exc:  # noqa: BLE001
             logger.debug("[K.2] 档位客户端不可用，降级 C: %s", exc)
             return {}
-        prompt = (
+        # T12: 收口到注册表（triage.js_signature / triage.system），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
+        prompt = _rof(
+            "triage.js_signature",
             "你是 JS 逆向参数分诊器。判断以下前端 JS 中的签名/加密参数生成逻辑"
             "能否脱离浏览器、用纯 Python 复现。\n"
             "只输出一个 JSON 对象，禁止其它文字：\n"
@@ -313,13 +317,16 @@ class JSTriage:
             "REPRODUCIBLE=算法/密钥静态可推，纯逻辑复现即可；\n"
             "EXECUTE=必须实际运行 JS 才能拿到结果（依赖运行时状态）；\n"
             "UNKNOWN=看不出有加密/签名逻辑或无法判断。\n\n"
-            "JS 片段(%d 字符):\n%s" % (len(js_snippet), js_snippet)
+            "JS 片段({n_chars} 字符):\n{js}",
+            n_chars=len(js_snippet),
+            js=js_snippet,
         )
         try:
             raw = await asyncio.wait_for(
                 client.ask(
                     prompt,
-                    system="你是谨慎、只输出 JSON 的逆向工程助手。",
+                    system=_rof("triage.system",
+                                "你是谨慎、只输出 JSON 的逆向工程助手。"),
                     temperature=0.1, max_tokens=300, wrap_data=True,
                     retries=2, use_cache=False, usage_site="js:triage",
                 ),

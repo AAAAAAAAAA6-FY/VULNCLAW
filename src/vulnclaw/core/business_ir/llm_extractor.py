@@ -33,7 +33,22 @@ __all__ = [
     "refine_ir",
 ]
 
-IR_SYSTEM = (
+# T12: 收口到 prompt 注册表（business_ir.system）——逐字保留、只换引用。
+# 注册表不可用/未注册/异常 → 回退内嵌原文（同口径 {key}->replace 渲染）→ 行为零变化。
+try:
+    from vulnclaw.ai.prompt_registry import render_or_fallback as _prompt
+except Exception:  # noqa: BLE001 - 注册表模块不可用 → 用下面的内嵌兜底
+    def _prompt(pid: str, fallback: str, **kwargs: object) -> str:  # type: ignore[misc]
+        try:
+            for _k, _v in kwargs.items():
+                fallback = fallback.replace("{" + str(_k) + "}", str(_v))
+        except Exception:  # noqa: BLE001
+            pass
+        return fallback
+
+
+IR_SYSTEM = _prompt(
+    "business_ir.system",
     "你是 Web 业务逻辑逆向分析器。输入是目标站点的观测（端点/参数/表单）与一份确定性骨架 IR。"
     "你的任务是**补充语义**，不是发明事实：\n"
     "1) 只允许对已给出的端点/参数做增强，禁止新增未观测到的端点或参数；\n"

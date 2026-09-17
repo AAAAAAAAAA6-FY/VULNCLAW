@@ -2,5 +2,21 @@
   "gospider": {
     "ver": "1.1.6",
     "sha256": "9cfe6629470a8ff0a4fa36f5bbb346d4baa1316d4cde0827038dd92380a3b478"
+  },
+  "cdncheck": {
+    "ver": "1.3.1",
+    "sha256": "308f855d968cffba3a95eab7b71622fcd8cc65bcddeaa707b674b4ddfe030d22"
+  },
+  "unfurl": {
+    "ver": "0.4.3",
+    "sha256": "bd0afbe0f129c4320d43b8fadd656d7409b2c5f0141a8a393050da9f04101802"
+  },
+  "anew": {
+    "ver": "0.1.1",
+    "sha256": "5b94d82043e2263b719f249a3e19f6af3653292d98798b01a6938af132fe6b96"
+  },
+  "waybackrobots": {
+    "ver": "1.0.1",
+    "sha256": "6b82811d92876fd48091e9fa3c3601e6b1545842c3305b3a01fcad759a4a657c"
   }
 }

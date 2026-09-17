@@ -64,33 +64,114 @@ tools:
     capability: port_scan
     danger: guarded
   # ---- 描述性条目（允许缺失；缺失只影响对应增强，能力解析自动跳过）----
-  assetfinder:
-    capability: subdomain_enum
-    danger: safe
+  # 2026-09-17 移除 assetfinder：subfinder 覆盖度是它的 3-5 倍（同一 tomnomnom 生态，
+  # subfinder 聚合数十个被动源），保留双实现只增加维护面与下载体积。
   arjun:
     capability: param_discovery
     danger: safe
-  masscan:
-    capability: port_scan
-    danger: guarded
+  # 2026-09-17 移除 masscan 条目：官方不发布 Windows 二进制（GitHub release assets
+  # 实测为空），本平台主力环境为 Windows ⇒ `tool_available("masscan")` 实测 False，
+  # 且已从 `port_scan` 候选链移除。声明与实际能力保持一致，不再留"永远不可用"的条目。
+  # 注：`core/mcp_server.SCANNER_UA_PATTERNS` 里仍有 "masscan" —— 那是**识别他人扫描**
+  # 用的 UA 特征串，与"本平台使用哪些工具"无关，保持不变（同 gobuster/dirbuster 处置）。
   naabu:
     capability: port_scan
     danger: guarded
   nikto:
     capability: web_probe
     danger: safe
-  gobuster:
-    capability: dir_brute
-    danger: safe
-  dirbuster:
-    capability: dir_brute
-    danger: safe
+  # 2026-09-17 移除 gobuster / dirbuster：二者在本项目**零调用**（仅声明），
+  # 且 ffuf 更快、结果可直接 JSON 化（gobuster 需解析文本；dirbuster 是 Java GUI，
+  # 不适合无人值守扫描）。注：`core/mcp_server.SCANNER_UA_PATTERNS` 里仍保留
+  # "gobuster"/"dirbuster" 特征串 —— 那是**识别他人扫描**用的 UA 特征库，
+  # 与"本平台使用哪些工具"无关，故不随本次移除而删。
   curl:
     capability: web_probe
     danger: safe
   EHole:
     capability: fingerprint
     danger: safe
+  # ---- 2026-09-17 补录：以下三个此前"有实无名"（确实在跑，但不在本治理目录里）----
+  dalfox:
+    capability: xss_deep
+    danger: safe
+    # 已接入 AI 可调用工具层（ai/tools.py::_register_cli_tools 注册为 CLITool），
+    # 运行参数在 thirdparty/tools.yaml（--silence --format json --timeout 30 --delay 100），
+    # core/tool_registry._TOOL_FALLBACKS 也已定义兜底（"本地 XSS 引擎"）。
+    # 此前唯独缺本目录的声明 —— 本次补齐，让"在跑的工具"与"受管清单"一致。
+  semgrep:
+    capability: sast
+    danger: safe
+    # pip 安装（非 thirdparty 二进制）：get_tool_path 找不到时回退裸名 "semgrep" 走 PATH。
+    # 由 code/engines/semgrep_adapter.py 直接 create_subprocess_exec 调用，**不经 run_tool**。
+  codeql:
+    capability: sast
+    danger: guarded
+    # GitHub CodeQL CLI（database create → analyze → SARIF 解析），
+    # 由 code/engines/codeql_adapter.py 直接调用，**不经 run_tool**。
+    # danger=guarded：会落盘构建数据库，属重操作。
+  # ---- 2026-09-17 补录（第二批）：实测「二进制存在且可用、但治理目录缺声明」的 4 个 ----
+  # 判定依据：用 core/tool_registry.tool_available() 实测为 True（与 run_tool 解析口径一致），
+  # 但既不在此目录、也不在 ai/tools.py 的 AI 工具表里 —— 属"可调用但无人调用"的孤儿。
+  dirsearch:
+    capability: dir_brute
+    danger: safe
+    # ver 暂缺（如实）：目录型 Python 分发，非 _TOOLS 下载清单安装，且本机
+    # `python dirsearch.py --version` 直接 Traceback（该版本与本机 Python 3.14 不兼容），
+    # 无法实测确认 → 宁可不填也不编造。
+    # 实测路径 thirdparty/dirsearch/dirsearch.py（_build_command 会自动前插解释器）。
+  rustscan:
+    capability: port_scan
+    danger: guarded
+    ver: "2.4.1"          # 实测 `rustscan --version` -> rustscan 2.4.1
+    # 实测路径 thirdparty/rustscan.exe。Rust 实现，全端口扫描显著快于 naabu，
+    # 服务识别需外部 nmap 配合（本机 nmap 已装在 C:\Program Files (x86)\Nmap）。
+  rad:
+    capability: endpoint_discovery
+    danger: safe
+    ver: "1.0"            # 启动 banner 自报 `[Rad 1.0/25e1cc18] Build: [2022-11-04]`
+    # 实测路径 thirdparty/rad.exe。爬虫，与 katana 互补（rad 对 SPA/JS 路由更强）。
+  amass:
+    capability: subdomain_enum
+    danger: guarded
+    ver: "4.2.0"          # 实测 `amass -version` -> v4.2.0
+    # 实测路径 go/bin/amass.EXE（Go 全局安装，不在 thirdparty）。
+    # 与 subfinder 互补：subfinder 偏被动 API 聚合，amass 偏主动枚举 + DNS 区域传输。
+  # ---- 2026-09-17 补录（第三批）：又一组"有实无名" ----
+  # 判定依据：`thirdparty/tools.yaml` 里已有完整配置、`modules/recon.py` 里**真的在调用**、
+  # 且 `tool_available()` 实测为 True，但本治理目录此前漏声明。
+  # ⚠️ 这 5 个**只作描述性声明、不进任何 capabilities.candidates** ——
+  #    它们是"端点收集链上的辅助件"（去重 / 解析统计 / 路径存在性探测 / CDN 识别 /
+  #    robots 历史提取），不是可相互替代的能力实现，塞进候选链会污染能力语义。
+  anew:
+    capability: endpoint_discovery
+    danger: safe
+    ver: "0.1.1"          # 与 core/utils.py::_TOOLS 下载条目一致（本例为下载安装）
+    # 实测可用（thirdparty/anew.exe）。用途：URL 追加去重（recon._dedup_with_anew）。
+  cdncheck:
+    capability: fingerprint
+    danger: safe
+    ver: "1.3.1"          # 与 core/utils.py::_TOOLS 下载条目一致（本例为下载安装）
+    # 实测可用（thirdparty/cdncheck.exe）。用途：CDN/WAF 识别（recon._detect_cdn）。
+  fff:
+    capability: dir_brute
+    danger: safe
+    ver: "0.0.0-20210805215830-544f7e5983ec"   # 实测 `go version -m fff.exe` 的模块版本
+    # 上游不发 release 二进制，只能 `go install github.com/tomnomnom/fff@latest` 安装 →
+    # 版本随拉取时间漂移。此处记录的是**首次安装时的实际版本**，便于审计追溯；
+    # 若后续重装导致版本变化，应更新本字段（这正是"版本钉定"承诺要求的动作）。
+    # 实测可用（Go bin，故不在 thirdparty 顶层）。用途：批量路径存在性探测（recon._file_ffuzz）。
+  unfurl:
+    capability: endpoint_discovery
+    danger: safe
+    ver: "0.4.3"          # 与 core/utils.py::_TOOLS 下载条目一致（本例为下载安装）
+    # 实测可用（thirdparty/unfurl.exe）。用途：URL 各部位解析统计（recon._unfurl_stats）。
+  waybackrobots:
+    capability: endpoint_discovery
+    danger: safe
+    ver: "1.0.1"          # 与 core/utils.py::_TOOLS 下载条目一致（本例为下载安装）
+    # 实测可用（thirdparty/waybackrobots.exe）。用途：Wayback 历史 robots.txt 路径提取
+    # （recon._fetch_robots_paths）。⚠️ 依赖 web.archive.org，本机不可达时会静默返回空。
 
 # 能力级降级链：candidates 按序尝试（缺失/不健康自动跳过）；
 # 全部不可用时落 builtin_fallback（纯内置实现，永远在线）。
@@ -106,23 +187,40 @@ tools:
 #   回归测试见 tests/test_tool_wiring_regressions.py。
 capabilities:
   endpoint_discovery:
-    candidates: [waybackurls, gau, gospider, katana]
+    candidates: [waybackurls, gau, gospider, katana, rad]
     builtin_fallback: crawler_bfs            # modules/recon 同源 BFS 爬虫
+    # 2026-09-17：补 rad（实测可用）。⚠️ candidates 只承担"治理可见性"——真正调度在
+    # modules/recon 的 _collect_* 等硬编码调用处，见本文件顶部"声明 ≠ 接线"纪律。
   subdomain_enum:
-    candidates: [subfinder, assetfinder]
+    candidates: [subfinder, amass]
     builtin_fallback: none
+    # 2026-09-17：原为 [subfinder, assetfinder] → 移除 assetfinder 后成单候选 → 补 amass。
+    # 影响可控：子域收集仍有 DNS 爆破 / crt.sh / OTX / Urlscan 四个**独立**数据源
+    # （modules/recon 的 _collect_brute / _collect_ct / _collect_apis / _collect_urlscan），
+    # 它们不经过本候选链；本链缺失时只是少了"被动聚合 + 主动枚举"这两路。
   liveness:
     candidates: [httpx]
     builtin_fallback: builtin_probe
+    # 注：httprobe 从未列入本候选链（它是 recon.py 里的遗留硬编码分支，已于 2026-09-17 移除）
   template_scan:
     candidates: [nuclei]
     builtin_fallback: none
   dir_brute:
-    candidates: [ffuf, gobuster, dirbuster]
+    candidates: [ffuf, dirsearch]
     builtin_fallback: none
+    # 2026-09-17：原为 [ffuf, gobuster, dirbuster] → 移除零调用的后两者 → 补 dirsearch。
+    # 注意——`core/mcp_server.SCANNER_UA_PATTERNS` 里的 "gobuster"/"dirbuster"
+    # 是**识别他人扫描**用的 UA 特征串，与工具集成无关，保持不变。
   port_scan:
-    candidates: [naabu, masscan, nmap]
+    candidates: [naabu, rustscan, nmap]
     builtin_fallback: builtin_socket_scan    # recon 内置 python-socket 扫描
+    # 2026-09-17 实测（tool_available）：naabu ✓ thirdparty/naabu.exe
+    #   nmap ✓ C:\Program Files (x86)\Nmap\nmap.EXE（经 get_tool_path 走系统 PATH 命中）
+    #   rustscan ✓ thirdparty/rustscan.exe
+    # 已移除 masscan：**masscan 官方不发布 Windows 二进制**（GitHub release assets 实测为空），
+    #   其实现依赖 libpcap raw socket，Windows 支持长期依赖第三方移植。本平台主力环境是
+    #   Windows，留在候选链里只会永远 MISS（虽无害但污染治理视图）。Linux 部署可自行
+    #   apt install masscan 后再加回本链。
   sqli_deep:
     candidates: [sqlmap]
     builtin_fallback: none
@@ -139,8 +237,19 @@ capabilities:
     candidates: [curl, nikto]
     builtin_fallback: none
   sast:
-    candidates: [trivy]
+    candidates: [trivy, semgrep, codeql]
     builtin_fallback: none
+    # 2026-09-17：原为 [trivy]。补入 semgrep / codeql —— 二者是 code/engines 下的
+    # SAST 适配器（各自直调 CLI，不经 run_tool），此前处于"在跑但未声明"状态。
+    # 本候选链对它们主要承担"治理可见性"；实际调度由 code/engines 负责。
+  xss_deep:
+    candidates: [dalfox]
+    builtin_fallback: builtin_xss_engine
+    # 2026-09-17 新增：dalfox 专用 XSS 深度扫描（参数发现 + Payload 验证）。
+    # builtin 兜底对应 core/tool_registry._TOOL_FALLBACKS["dalfox"] 的
+    # "本地 XSS 引擎（xss_echo 规则）"。
+    # 注：builtin_fallback 的取值在 core/tool_governance.py 中只作标签展示
+    # （"全部外部候选不可用，启用内置兜底"），不要求是已注册的函数名。
   fingerprint:
     candidates: [EHole]
     builtin_fallback: builtin_fingerprints    # modules/recon 内置 FINGERPRINTS 中间件指纹

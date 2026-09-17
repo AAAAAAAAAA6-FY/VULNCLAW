@@ -351,6 +351,47 @@ async def run_nuclei_community_line(
 # ============================================================
 
 
+def pick_workflow(tech_stack: Optional[List[str]] = None) -> str:
+    """按技术栈挑选本地 Nuclei workflow（返回路径；无匹配返回空串）。
+
+    背景（2026-09-17）：`thirdparty/nuclei-templates/workflows/` 本地**已有 207 个**
+    workflow（apache / jenkins / activemq / … 的"版本探测 → 对应 CVE → 后续利用"多步编排），
+    但项目**从未传过 `-w`** —— 整个多步攻击链引擎被闲置。
+    （外部论断称"无 workflows 目录"是误判，实测 207 个。）
+
+    设计（保守，三条）：
+      1. **只在技术栈明确命中同名 workflow 时才选** —— workflow 内部会串多个模板，
+         耗时远高于单模板扫描；若配一个"通用 workflow"会给每个目标都跑一遍全量链；
+      2. **只接受本地真实存在**的文件（防路径/名字写错）；
+      3. 无匹配 → 返回空串，调用方退回原来的 `-tags/-id` 单模板路径（**零行为变化**）。
+    """
+    try:
+        from pathlib import Path as _P
+        wf_dir = None
+        # 从本文件向上找含 thirdparty/nuclei-templates/workflows 的目录
+        # （不写死 parents[N]，避免目录层级调整后静默失效）
+        for base in _P(__file__).resolve().parents:
+            cand = base / "thirdparty" / "nuclei-templates" / "workflows"
+            if cand.is_dir():
+                wf_dir = cand
+                break
+        if wf_dir is None:
+            return ""
+        have = {p.name.lower(): p for p in wf_dir.glob("*.yaml")}
+        for raw in (tech_stack or []):
+            key = str(raw or "").strip().lower()
+            if not key:
+                continue
+            for cand in (f"{key}-workflow.yaml", f"{key.replace(' ', '-')}-workflow.yaml"):
+                _p = have.get(cand)
+                if _p is not None:
+                    logger.info(f"🧬 [Nuclei] 技术栈 {key} 命中 workflow: {_p.name}")
+                    return str(_p)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[Nuclei] workflow 选型跳过: {exc}")
+    return ""
+
+
 def build_tags_from_tech(tech_stack: Optional[List[str]], limit: int = 6) -> List[str]:
     """P4-3: 从 reconnaissance 技术栈构建 Nuclei -tags 列表。"""
     if not tech_stack:
@@ -474,6 +515,7 @@ async def run_nuclei_async(
     tech_stack: Optional[List[str]] = None,
     exclude_severity: str = "info",
     template_ids: Optional[List[str]] = None,
+    workflow: Optional[str] = None,
 ) -> List[Dict]:
     """
     异步运行 Nuclei 扫描，返回结果列表。
@@ -482,6 +524,11 @@ async def run_nuclei_async(
       - 所有异常升级为 warning 级日志（原来 debug 级在默认日志级别下不可见）
       - 即使 returncode != 0 也尝试解析输出（nuclei 发现漏洞时非 0 退出）
     Z1.2：新增 template_ids 参数——指定 CVE 模板 ID（-id），用于情报驱动的专项扫描。
+    2026-09-17（workflow）：新增 `workflow` 参数——传本地 workflow yaml 路径时用 `-w`，
+    走 Nuclei 的多步攻击链引擎（版本探测 → 对应 CVE → 后续利用），而不是"单模板单请求"。
+    实测：`thirdparty/nuclei-templates/workflows/` **本地已有 207 个** workflow，
+    但此前从未接线 `-w`（原论断称"不存在"是误判）。workflow 与 `-id`/`-tags` 互斥：
+    指定 workflow 时不再叠加 tags（避免两套模板选择逻辑互相干扰）。
     """
     if not load_tool_config("nuclei"):
         logger.warning(f"⚠️ [Nuclei] 未找到 nuclei 可执行文件 (PATH={os.environ.get('PATH','')[:200]}...)，跳过 CVE 扫描")
@@ -521,11 +568,21 @@ async def run_nuclei_async(
             "-retries", str(settings.nuclei_retries),
             "-rl", str(settings.nuclei_rate_limit),
         ]
+        # 2026-09-17：workflow 优先 —— `-w` 走 Nuclei 的多步攻击链引擎
+        # （版本探测 → 对应 CVE → 后续利用），而不是"单模板单请求"。
+        # 与 -id/-tags **互斥**：workflow 自带 flow 编排，叠加模板选择逻辑会互相干扰。
+        _wf = str(workflow or "").strip()
+        if _wf:
+            if not os.path.exists(_wf):
+                logger.warning(f"⚠️ [Nuclei] workflow 路径不存在，忽略: {_wf}")
+            else:
+                args.extend(["-w", _wf])
+                logger.info(f"🧬 [Nuclei] 使用 workflow 多步编排: {_wf}")
         # Z1.2：指定模板 ID 时用 -id 精确命中（覆盖 tags 无法匹配的 CVE 模板）
         id_list = [str(i).strip() for i in (template_ids or []) if str(i).strip()]
-        if id_list:
+        if id_list and not _wf:
             args.extend(["-id", ",".join(id_list[:50])])
-        if tag_list and not id_list:
+        if tag_list and not id_list and not _wf:
             args.extend(["-tags", ",".join(tag_list)])
         if exclude_severity:
             # P4-3: Info 级模板默认跳过，减少无效噪声

@@ -80,12 +80,27 @@ def _domain_names() -> str:
     return "、".join(DOMAIN_TEMPLATES)
 
 # LLM 标注输出 JSON 的固定 schema
-_ANNOTATE_SYSTEM = "只输出 JSON，不要解释。"
-_ANNOTATE_FORMAT = (
+# T12: 收口到注册表（playbook.annotate.system / .format），逐字保留、只换引用。
+try:
+    from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+except Exception:  # noqa: BLE001 - 注册表不可用 → 内嵌原文兜底（同口径渲染）
+    def _rof(pid: str, fallback: str, **kwargs: object) -> str:  # type: ignore[misc]
+        text = fallback
+        try:
+            for _k, _v in kwargs.items():
+                text = text.replace("{" + str(_k) + "}", str(_v))
+        except Exception:  # noqa: BLE001
+            pass
+        return text
+
+
+_ANNOTATE_SYSTEM = _rof("playbook.annotate.system", "只输出 JSON，不要解释。")
+_ANNOTATE_FORMAT = _rof(
+    "playbook.annotate.format",
     '\n\n只输出 JSON：{"features": [{"feature": "功能名", "domain": "领域名", '
     '"endpoints": ["/reset", "/charge"], "actions": ["动作1", "动作2"]}]}'
     "\n要求：endpoints 只列给出的候选中的路径，可以一个功能对应多个端点；"
-    "无法对应任何端点则该 feature 不输出；没有功能则输出空 features；必须严格 JSON 合法。"
+    "无法对应任何端点则该 feature 不输出；没有功能则输出空 features；必须严格 JSON 合法。",
 )
 
 
@@ -254,18 +269,29 @@ async def _annotate_features_llm(
         clean = re.sub(r"<[^>]+>", " ", home)[:1500]
         clean = " ".join(clean.split())[:1200]
         ep_lines = "\n".join(f"- {u}" for u in endpoints[:120]) or "(无)"
-        prompt = (
+        # T12: 收口到注册表（playbook.annotate），逐字保留、只换引用。
+        prompt = _rof(
+            "playbook.annotate",
             "你是网站功能语义分析器。下面是一个网站目标的首页文字摘要、robots.txt 与候选端点。"
             "请识别其业务功能清单（例如：注册/登录/口令重置/余额充值/转账/提现/优惠券/兑换/支付/订单状态变更），"
             "并给出每个功能涉及的候选端点路径（只从候选中挑，可以多个端点对应一个功能；"
-            "也可以一个端点对应多个功能的不变量检查角度）。\n\n"
-            f"【首页摘要】\n{clean or '(抓取失败)'}\n\n"
-            f"【robots.txt】\n{str(robots)[:600] or '(空)'}\n\n"
-            f"【候选端点】\n{ep_lines}\n\n"
-            "要求：feature 用中文功能名；domain 只能用下属领域之一（"
-            + _domain_names()
-            + "）。"
-            + _ANNOTATE_FORMAT
+            "也可以一个端点对应多个功能的不变量检查角度）。\n"
+            "\n"
+            "【首页摘要】\n"
+            "{home}\n"
+            "\n"
+            "【robots.txt】\n"
+            "{robots}\n"
+            "\n"
+            "【候选端点】\n"
+            "{endpoints}\n"
+            "\n"
+            "要求：feature 用中文功能名；domain 只能用下属领域之一（{domains}）。{fmt}",
+            home=clean or '(抓取失败)',
+            robots=str(robots)[:600] or '(空)',
+            endpoints=ep_lines,
+            domains=_domain_names(),
+            fmt=_ANNOTATE_FORMAT,
         )
         raw = await client.ask(
             prompt,

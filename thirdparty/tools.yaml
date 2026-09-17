@@ -61,14 +61,23 @@ tools:
 
   katana:
     executable: katana.exe
-    default_args: "-silent -json -depth 5 -js-crawl -timeout 30"
+    # ⚠️ 2026-09-17 修正（实测 `katana -h`）：
+    #   原为 "-silent -json ..."，但 katana **没有 -json 这个旗标**（输出 JSONL 的是 `-j` / `-jsonl`）
+    #   实测 `flag provided but not defined: -json` + rc=2 → run_tool 每次失败
+    #   → recon._crawl_subdomains 的 katana 分支完全失效（连纯文本兜底都拿不到）。
+    #   改为 `-jsonl`：与该方法里 `json.loads(line)` + `data.get("url")` 的解析精确匹配。
+    #   （katana 另有 -nc/--no-color 可关 ANSI 色，目前输出走 stdout 解析，暂不需要。）
+    default_args: "-silent -jsonl -depth 5 -js-crawl -timeout 30"
     timeout: 120
     output_format: text
     output_file: false
 
   arjun:
     executable: arjun.exe
-    default_args: "-o json --silent -t 5"
+    # 注意：arjun 没有 --silent / --timeout 长选项（静默是 -q，超时是 -T），
+    # 这里只保留线程数；静默/超时/输出文件由 run_arjun 按次传入，
+    # 因为 default_args 会被前置拼接到每次调用（见 _run_tool_impl）。
+    default_args: "-t 5"
     timeout: 30
     output_format: text
     output_file: false
@@ -97,14 +106,28 @@ tools:
 
   gospider:
     executable: gospider.exe
-    default_args: "-q -s"
+    # ⚠️ 2026-09-17 修正：原为 "-q -s"。实测 gospider 的 `-s, --site` 是**目标站点**（需要值），
+    # 把它留在 default_args 里会与调用点 recon._gospider_crawl 传入的 `-s <url>` 重复，
+    # 参数解析取决于顺序（实测恰好仍能工作，但属侥幸）。只保留静默 -q，
+    # 目标一律由调用方给出。
+    default_args: "-q"
     timeout: 120
     output_format: text
     output_file: false
 
   cdncheck:
     executable: cdncheck.exe
-    default_args: "-json"
+    # ⚠️ 2026-09-17 修正（实测 `cdncheck -h`）：
+    #   原为 "-json"，但 cdncheck **根本没有 -json 这个旗标** ——
+    #   实测直接报 `flag provided but not defined: -json` 且 rc=2，
+    #   于是 run_tool 每次调用都失败 → recon._detect_cdn 永远返回 None，功能完全失效。
+    #   合法旗标：`-j` / `-jsonl`（JSON 输出）、`-resp`（在 CLI 输出里显示识别到的技术名）、
+    #   `-v`（verbose）、`-o <file>`。
+    #   这里选 `-resp -nc`：-resp 让输出带上识别到的技术名（实测
+    #   `www.cloudflare.com [waf] [cloudflare]`），与 _detect_cdn 现有的 `lines[0]`
+    #   解析方式匹配；-nc(no-color) 关掉 ANSI 颜色码 —— 否则该行会带着
+    #   `\x1b[33m...[0m` 被写进 self.cdn_info 与日志，既污染数据也不可读。
+    default_args: "-resp -nc"
     timeout: 60
     output_format: json
     output_file: false
@@ -118,10 +141,14 @@ tools:
 
   fff:
     executable: fff.exe
-    default_args: "-o output.fff"
+    # ⚠️ 2026-09-17 修正：原为 "-o output.fff"。该选项会在**进程 CWD**（项目根）
+    # 创建 output.fff 目录并落盘响应体，而 recon._file_ffuzz 已显式传
+    # `-o <TMP_DIR>`；两个 -o 并存时以后者为准，但前者仍会创建目录 → 污染工作目录。
+    # 现改为空：输出目录一律由调用方指定，不在此处硬编码。
+    default_args: ""
     timeout: 120
     output_format: text
-    output_file: true
+    output_file: false
 
   anew:
     executable: anew.exe

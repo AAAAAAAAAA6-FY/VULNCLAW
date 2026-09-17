@@ -253,26 +253,38 @@ async def verify_with_ai(request: str, response: str) -> Dict:
 
     compressed = limit_response_size(response, 1500)
 
-    prompt = f"""
-你是一位严格的安全漏洞验证专家。请分析以下HTTP交互是否存在安全漏洞。
+    # T12: 收口到注册表（verify_ai.single / .system），逐字保留、只换引用；
+    # 注册表不可用 → 回退内嵌原文（同口径渲染）→ 行为零变化。
+    from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-【请求】: {request[:300]}
-【响应片段】: {compressed}
-
-判断标准：
-1. 必须给出具体证据（引用响应中的异常字符、错误信息或特殊回显）
-2. 如果 confidence 为"高"，必须有明确的攻击成功特征
-3. 如果只是正常的业务响应（如 404、403），不认定为漏洞
-
-输出JSON格式：
-{{"vuln_type":"漏洞类型","confidence":"高/中/低","evidence":"具体判断依据（引用响应中的关键证据）"}}
-"""
+    prompt = _rof(
+        "verify_ai.single",
+        "\n"
+        "你是一位严格的安全漏洞验证专家。请分析以下HTTP交互是否存在安全漏洞。\n"
+        "\n"
+        "【请求】: {request}\n"
+        "【响应片段】: {compressed}\n"
+        "\n"
+        "判断标准：\n"
+        "1. 必须给出具体证据（引用响应中的异常字符、错误信息或特殊回显）\n"
+        "2. 如果 confidence 为\"高\"，必须有明确的攻击成功特征\n"
+        "3. 如果只是正常的业务响应（如 404、403），不认定为漏洞\n"
+        "\n"
+        "输出JSON格式：\n"
+        "{\"vuln_type\":\"漏洞类型\",\"confidence\":\"高/中/低\","
+        "\"evidence\":\"具体判断依据（引用响应中的关键证据）\"}\n",
+        request=request[:300],
+        compressed=compressed,
+    )
     models_to_try = client.models
     last_error = None
 
     for model in models_to_try:
         try:
-            system = "你是一名安全专家，只输出JSON。必须包含 evidence 字段，内容为具体证据。"
+            system = _rof(
+                "verify_ai.single.system",
+                "你是一名安全专家，只输出JSON。必须包含 evidence 字段，内容为具体证据。",
+            )
             result = await client.ask(
                 prompt,
                 system=system,
@@ -392,19 +404,28 @@ async def batch_verify_with_ai(suspects: List[Dict]) -> List[Dict]:
             resp = limit_response_size(s.get('response', ''), 600)
             parts.append(f"## 样本{idx + 1}\n请求: {req}\n响应片段: {resp}\n")
 
-        prompt = f"""你是一个漏洞验证专家。请分析以下HTTP交互，对每个样本输出JSON对象，合并为JSON数组。
-每个样本必须包含 evidence 字段。
+        # T12: 收口到注册表（verify_ai.batch / .system），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-{chr(10).join(parts)}
-
-输出格式：[{{"vuln_type":"类型","confidence":"高/中/低","evidence":"具体证据"}}]
-"""
+        prompt = _rof(
+            "verify_ai.batch",
+            "你是一个漏洞验证专家。请分析以下HTTP交互，对每个样本输出JSON对象，合并为JSON数组。\n"
+            "每个样本必须包含 evidence 字段。\n"
+            "\n"
+            "{samples}\n"
+            "\n"
+            "输出格式：[{\"vuln_type\":\"类型\",\"confidence\":\"高/中/低\",\"evidence\":\"具体证据\"}]\n",
+            samples=chr(10).join(parts),
+        )
 
         try:
             await _vuln_limiter.acquire()
             result = await client.ask(
                 prompt,
-                system="只输出JSON数组，每个元素必须有 evidence 字段。",
+                system=_rof(
+                    "verify_ai.batch.system",
+                    "只输出JSON数组，每个元素必须有 evidence 字段。",
+                ),
                 temperature=0.1,
                 wrap_data=True
             )
@@ -533,33 +554,45 @@ async def verify_nuclei_with_ai_async(
 - 匹配位置: {item.get('matched', '')}
 """)
 
-        prompt = f"""
-你是一个安全漏洞验证专家。请分析以下 Nuclei 扫描发现，判断哪些是真实的漏洞，哪些是误报。
+        # T12: 收口到注册表（verify_ai.nuclei / .system），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-目标 URL: {target_url}
-
-发现列表：
-{chr(10).join(findings_str)}
-
-判断标准（严格）：
-1. 如果发现涉及已知 CVE 且目标技术栈匹配 → 真实漏洞（置信度高）
-2. 如果发现只是扫描到文件存在但无实际利用价值 → 误报（置信度低）
-3. 如果发现是通用规则匹配但缺乏上下文 → 可能是误报（置信度中）
-4. 如果证据中有明确的敏感信息泄露（密码、密钥）→ 真实漏洞
-5. 附带的匹配原文（matched 字段）是判断的关键证据：若命中位置是明显攻击存在/敏感信息/错误配置指纹，应判真实；若仅泛化文本命中而无利用价值，应判误报
-
-请为每个发现输出 JSON 数组：
-[
-  {{"index": 0, "is_real": true/false, "confidence": "高/中/低", "reason": "判断理由"}},
-  {{"index": 1, "is_real": true/false, "confidence": "高/中/低", "reason": "判断理由"}}
-]
-"""
+        prompt = _rof(
+            "verify_ai.nuclei",
+            "\n"
+            "你是一个安全漏洞验证专家。请分析以下 Nuclei 扫描发现，判断哪些是真实的漏洞，"
+            "哪些是误报。\n"
+            "\n"
+            "目标 URL: {target_url}\n"
+            "\n"
+            "发现列表：\n"
+            "{findings}\n"
+            "\n"
+            "判断标准（严格）：\n"
+            "1. 如果发现涉及已知 CVE 且目标技术栈匹配 → 真实漏洞（置信度高）\n"
+            "2. 如果发现只是扫描到文件存在但无实际利用价值 → 误报（置信度低）\n"
+            "3. 如果发现是通用规则匹配但缺乏上下文 → 可能是误报（置信度中）\n"
+            "4. 如果证据中有明确的敏感信息泄露（密码、密钥）→ 真实漏洞\n"
+            "5. 附带的匹配原文（matched 字段）是判断的关键证据：若命中位置是明显攻击存在/"
+            "敏感信息/错误配置指纹，应判真实；若仅泛化文本命中而无利用价值，应判误报\n"
+            "\n"
+            "请为每个发现输出 JSON 数组：\n"
+            "[\n"
+            "  {\"index\": 0, \"is_real\": true/false, \"confidence\": \"高/中/低\", \"reason\": \"判断理由\"},\n"
+            "  {\"index\": 1, \"is_real\": true/false, \"confidence\": \"高/中/低\", \"reason\": \"判断理由\"}\n"
+            "]\n",
+            target_url=target_url,
+            findings=chr(10).join(findings_str),
+        )
 
         try:
             await _vuln_limiter.acquire()
             result = await client.ask(
                 prompt,
-                system="你是一个漏洞验证专家，只输出 JSON 数组。",
+                system=_rof(
+                    "verify_ai.nuclei.system",
+                    "你是一个漏洞验证专家，只输出 JSON 数组。",
+                ),
                 temperature=0.1,
                 wrap_data=True,
                 max_tokens=800

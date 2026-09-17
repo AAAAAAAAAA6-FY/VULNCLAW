@@ -278,56 +278,17 @@ def alive_scan(subdomains: list, compliant: bool = False) -> list:
                 except BaseException:
                     logger.debug("suppressed exception (core audit)")
 
-    # 2. httprobe
-    if shutil.which("httprobe"):
-        logger.info("  [~] 使用 httprobe 探测...")
-        temp_subs = os.path.join(TMP_DIR, "_temp_subs_httprobe.txt")
-        try:
-            with open(temp_subs, "w", encoding="utf-8") as f:
-                for s in cleaned_subs:
-                    f.write(s + "\n")
-
-            with open(temp_subs, 'r', encoding="utf-8") as stdin_file:
-                stdin_data = stdin_file.read()
-
-            # P3-12：run_sync 安全包装
-            from vulnclaw.core.utils import run_sync as _run_sync_tool2
-            result = _run_sync_tool2(
-                run_tool(
-                    "httprobe",
-                    args=["-c", "50", "-t", str(HTTPX_TIMEOUT * 1000)],
-                    stdin_text=stdin_data,
-                    timeout=120,
-                )
-            )
-            success = result.get("success", False)
-            stdout = result.get("output", "") or ""
-
-            if success and stdout:
-                for line in stdout.splitlines():
-                    url = line.strip()
-                    if url.startswith(('http://', 'https://')):
-                        alive.append({
-                            "url": url,
-                            "status": 200,
-                            "title": "N/A",
-                            "technologies": [],
-                            "server": "",
-                            "content_type": "",
-                            "content_length": 0
-                        })
-
-                if alive:
-                    logger.info(f"  [+] httprobe 发现 {len(alive)}/{total_count} 个存活")
-                    return alive
-        except Exception as e:
-            logger.warning(f"  ⚠️ httprobe 探测异常: {e}")
-        finally:
-            if os.path.exists(temp_subs):
-                try:
-                    os.remove(temp_subs)
-                except BaseException:
-                    logger.debug("suppressed exception (core audit)")
+    # 2. httprobe —— **已移除（2026-09-17）**
+    # 移除理由（三条，都有据可查）：
+    #   ① **能力完全被 httpx 覆盖**：httpx 同时给出存活 + 状态码 + 标题 + 技术栈 +
+    #      content-type + content-length（见上面第 1 分支）；httprobe 只能吐
+    #      "哪些 host 有 HTTP 响应"，且这里还得把 status 硬编码成 200、title 写 "N/A";
+    #   ② **它本就不是能力链的一环**：`tool_directory.yaml` 的 liveness candidates
+    #      只有 `[httpx]`（builtin_fallback=builtin_probe），httprobe 从未被列入
+    #      —— 它是遗留的硬编码第二分支，绕过统一的能力解析；
+    #   ③ 移除后探测路径收敛为 **httpx → 内置探测**，降级链语义一致且更短。
+    # 注：`tool_registry.run_tool` 的 docstring 里曾以 httprobe 举例 stdin 用法，
+    # 已同步改为通用表述，避免留下指向已移除工具的示例。
 
     # 3. 内置探测（慢速）
     logger.info("  [~] 使用内置探测（慢速）...")
@@ -432,13 +393,14 @@ COMPLIANT_THREADS = max(10, settings.max_concurrent // 4)
 COMPLIANT_DELAY = 0.5 if settings.compliant else 0
 DNS_TIMEOUT = 5
 SUB_TIMEOUT = 120  # 从 60 提高到 120
-ASSET_TIMEOUT = 120
+# 2026-09-17：ASSET_TIMEOUT 已移除（assetfinder 下线后无使用者）
 DNS_SLEEP_MIN = 0.3
 DNS_SLEEP_MAX = 0.8
 BRUTE_LIMIT = 500
 
 SUBfinder_PATH = get_tool_path("subfinder") or os.path.join(BASE_DIR, "thirdparty", "subfinder")
-ASSETFINDER_PATH = get_tool_path("assetfinder") or os.path.join(BASE_DIR, "thirdparty", "assetfinder")
+# 2026-09-17：ASSETFINDER_PATH 已移除 —— assetfinder 下线
+# （subfinder 是同一生态的主动维护版，被动源覆盖度为 assetfinder 的 3-5 倍）
 
 API_SUBDOMAINS = [
     "api", "graphql", "auth", "oauth", "login", "signin", "signup",
@@ -570,25 +532,9 @@ async def run_subfinder_async(domain: str, timeout: int = SUB_TIMEOUT) -> list:
         return []
 
 
-async def run_assetfinder_async(domain: str, timeout: int = ASSET_TIMEOUT) -> list:
-    """异步执行 assetfinder - 统一走 core.tool_registry.run_tool"""
-    if not ASSETFINDER_PATH or not os.path.exists(ASSETFINDER_PATH):
-        logger.debug("assetfinder 未找到或不可用")
-        return []
-
-    try:
-        result = await run_tool(
-            "assetfinder",
-            args=["-subs-only", domain],
-            timeout=timeout + 10,
-        )
-        if result.get("returncode") == 0:
-            out = result.get("output", "") or ""
-            subs = [line.strip() for line in out.splitlines() if line.strip()]
-            return subs
-    except Exception as e:
-        logger.warning(f"Assetfinder 执行失败: {e}")
-    return []
+# 2026-09-17：`run_assetfinder_async` 已移除（assetfinder 下线）。
+# 原实现只是把 `-subs-only <domain>` 交给 assetfinder 并逐行取结果，
+# 能力完全被 subfinder 覆盖（后者聚合数十个被动源，是同一生态的主动维护版）。
 
 
 def _resolve_wordlist_path(wordlist: str) -> str:
@@ -694,8 +640,9 @@ async def get_subdomains_async(domain: str, compliant: bool = True, skip_subfind
             future.set_exception(e)
         return future
 
-    # 1. 工具扫描（内网目标跳过：subfinder/assetfinder 无法发现回环/私网伪域）
-    # 无损加速：subfinder/assetfinder 不再单独成阶段，与 DNS 爆破/CT/API 一起并发。
+    # 1. 工具扫描（内网目标跳过：subfinder 无法发现回环/私网伪域）
+    # 无损加速：subfinder 不再单独成阶段，与 DNS 爆破/CT/API 一起并发。
+    # 2026-09-17：assetfinder 下线（原与 subfinder 并列），表述随之收敛。
     async def _collect_subfinder() -> list:
         if skip_subfinder or _is_internal_domain(domain):
             return []
@@ -709,18 +656,7 @@ async def get_subdomains_async(domain: str, compliant: bool = True, skip_subfind
             logger.warning(f"  Subfinder 协程异常: {e}")
             return []
 
-    async def _collect_assetfinder() -> list:
-        if _is_internal_domain(domain):
-            return []
-        try:
-            result = await asyncio.wait_for(run_assetfinder_async(domain, ASSET_TIMEOUT), timeout=100.0)
-            return result if isinstance(result, list) else []
-        except asyncio.TimeoutError:
-            logger.warning("  Assetfinder 超时 (100s)，跳过该数据源")
-            return []
-        except Exception as e:
-            logger.warning(f"  Assetfinder 协程异常: {e}")
-            return []
+    # 2026-09-17：`_collect_assetfinder` 已移除（assetfinder 下线）—— 并发源由 6 个减为 5 个
 
     # 无损加速：DNS 爆破 / crt.sh / OTX+Urlscan 独立数据源并发执行，
     # 墙钟时间从 sum(t) 降为 max(t)；各源独立硬超时，单源超时不拖垮整体。
@@ -814,21 +750,20 @@ async def get_subdomains_async(domain: str, compliant: bool = True, skip_subfind
             logger.warning(f"  Urlscan API offload 失败: {e}")
         return set()
 
-    # 2. 全部 6 个数据源（Subfinder/Assetfinder/DNS爆破/crt.sh/OTX/Urlscan）单阶段并发，
+    # 2. 全部 5 个数据源（Subfinder/DNS爆破/crt.sh/OTX/Urlscan）单阶段并发，
     # 墙钟 = max(各源) ≈ 100s，且远低于上层 120s 硬超时——修复了旧版两阶段串行
     # （subfinder 120s + 其余 100s）导致的超时丢数据问题。
-    logger.info("  [并发] Subfinder + Assetfinder + DNS爆破 + crt.sh + OTX + Urlscan 全源并发...")
-    sub_result, ass_result, brute_result, ct_subs, api_subs, us_subs = await asyncio.gather(
+    # 2026-09-17：Assetfinder 下线，并发源由 6 降为 5（gather 解包同步调整，勿错位）。
+    logger.info("  [并发] Subfinder + DNS爆破 + crt.sh + OTX + Urlscan 全源并发...")
+    sub_result, brute_result, ct_subs, api_subs, us_subs = await asyncio.gather(
         _collect_subfinder(),
-        _collect_assetfinder(),
         _collect_brute(),
         _collect_ct(),
         _collect_apis(),
         _collect_urlscan(),
     )
     final_subs.update(sub_result)
-    final_subs.update(ass_result)
-    logger.info(f"  工具扫描发现: {len(sub_result)} + {len(ass_result)} 个")
+    logger.info(f"  工具扫描发现: {len(sub_result)} 个")
     final_subs.update(brute_result)
     final_subs.update(ct_subs)
     final_subs.update(api_subs)
@@ -846,7 +781,7 @@ async def get_subdomains_batch_async(domains: List[str], compliant: bool = True,
                                      max_api_concurrent: int = 5) -> Dict[str, list]:
     """批量子域名收集（P0-4）：
     - subfinder 用 -dL 单进程批量扫描全部目标（减少进程启动与连接开销）
-    - 其余数据源（assetfinder/DNS爆破/crt.sh/OTX/urlscan）按目标限并发
+    - 其余数据源（DNS爆破/crt.sh/OTX/urlscan）按目标限并发
     - 返回 {domain: [subdomains]}（已去重合并）
     """
     if not domains:
@@ -974,9 +909,52 @@ class PortScanner:
         self.ports = getattr(settings, 'port_scan_ports', "80,443,8080,8443,3000,5000,7000,8000,9000,3306,5432,6379,9200,27017")
         self.rate = getattr(settings, 'port_scan_rate', 1000)
 
+    async def _scan_with_rustscan(self, hosts: List[str]) -> Set[int]:
+        """rustscan: 快速端口扫描（Rust 实现，通常显著快于 nmap）。
+
+        ⚠️ 2026-09-17 接线：此前 rustscan 只在治理目录声明、**全项目零调用**
+        （典型的"声明 ≠ 接线"）。实测命令与输出
+        （`rustscan -a 127.0.0.1 -p 135 -g`）：
+          stdout 形如 `127.0.0.1 -> [135]` —— **只列 open 端口**（closed 不出现），
+          加 `-g` 走 grepable 输出以避开默认输出里的 ANSI 颜色码。
+        """
+        if not tool_available("rustscan"):
+            return set()
+        try:
+            result = await run_tool(
+                "rustscan",
+                args=[
+                    "-a", ",".join(str(h) for h in hosts[:64]),
+                    "-p", str(self.ports),
+                    "-b", str(self.rate),
+                    "-g",
+                ],
+                timeout=180,
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"rustscan 扫描异常: {e}")
+            return set()
+
+        ports: Set[int] = set()
+        for line in (result.get("stdout") or "").splitlines():
+            m = re.search(r"->\s*\[([^\]]*)\]", line)
+            if not m:
+                continue
+            for p in m.group(1).split(","):
+                p = p.strip()
+                if p.isdigit():
+                    ports.add(int(p))
+        if ports:
+            logger.info(f"  [+] rustscan 发现 {len(ports)} 个开放端口")
+        return ports
+
     async def _scan_with_nmap(self, hosts: List[str]) -> Set[int]:
         """使用 nmap 扫描（异步安全）"""
-        if not shutil.which("nmap"):
+        # ⚠️ 2026-09-17：原为 shutil.which("nmap") —— 会把"装在 thirdparty/ 但不在
+        #   系统 PATH"的 nmap 误判为不可用。tool_directory.yaml 顶部纪律明令禁止用
+        #   which 做工具门禁（arjun 曾因此永久空转）。改用 tool_available，与
+        #   run_tool 的解析口径完全一致。
+        if not tool_available("nmap"):
             return set()
 
         # 使用临时文件存储主机列表
@@ -1009,11 +987,22 @@ class PortScanner:
                             if not p:
                                 continue
                             if "/" in p:
-                                port_str = p.split("/")[0].strip()
-                                if port_str and port_str.isdigit():
+                                # ⚠️ 2026-09-17 修正（实测 `nmap -oG -` 输出）：
+                                #   grepable 行的端口项格式为
+                                #     <port>/<state>/<proto>/<owner>/<service>/<rpc>/<version>
+                                #   实测样例：`80/closed/tcp//http///`
+                                #   原代码只取 split("/")[0] 拿端口号、**不看 state**，
+                                #   于是把 `closed` 端口也加进"开放端口"集合 → 端口误报
+                                #   （后续还会对这些并不存在的端口做服务探测）。
+                                #   只收 state == open 的端口。
+                                parts = p.split("/")
+                                port_str = parts[0].strip()
+                                state = parts[1].strip().lower() if len(parts) > 1 else ""
+                                if port_str.isdigit() and state == "open":
                                     ports.add(int(port_str))
                             elif p.isdigit():
-                                ports.add(int(p))
+                                # 极简格式（仅端口号）无法判断状态，保守起见不采信
+                                continue
             return ports
         except Exception as e:
             logger.warning(f"nmap 扫描异常: {e}")
@@ -1042,8 +1031,14 @@ class PortScanner:
         if not hosts:
             return set()
 
-        # 优先使用 nmap
-        if self.tool == "nmap" and shutil.which("nmap"):
+        # 2026-09-17：支持 rustscan（settings.port_scan_tool=rustscan 时启用 —— 此前它
+        #   在治理目录有声明但无任何调用）；nmap 的可用性判定同步改为 tool_available。
+        if self.tool == "rustscan" and tool_available("rustscan"):
+            got = await self._scan_with_rustscan(hosts)
+            if got:
+                return got
+            logger.info("  [~] rustscan 未返回开放端口，回退 nmap/内置 socket...")
+        if self.tool == "nmap" and tool_available("nmap"):
             return await self._scan_with_nmap(hosts)
 
         # ICMP 前置存活检查（尽力而为；ping 失败不阻断，回退全量 TCP 探测）
@@ -1275,6 +1270,7 @@ class EndpointCollector:
             "unfurl": {"available": False, "found": 0},
             "fff": {"available": False, "found": 0},
             "anew": {"available": False, "found": 0},
+            "rad": {"available": False, "found": 0},
         }
 
     def _check_tool(self, tool_name: str) -> bool:
@@ -1338,6 +1334,13 @@ class EndpointCollector:
             if gs:
                 logger.info(f"      🕸️ gospider 爬取新增: {len(gs)} 个")
                 all_endpoints.update(gs)
+
+        # 2026-09-17 接线：rad 浏览器爬虫（此前只在治理目录声明、无调用）。
+        # 放在 gospider 之后、fff 之前 —— 与其它爬虫同处"端点发现"阶段。
+        rad_eps = await self._rad_crawl(subs_to_crawl)
+        if rad_eps:
+            logger.info(f"      🛰️ rad 爬取新增: {len(rad_eps)} 个")
+            all_endpoints.update(rad_eps)
 
         if len(all_endpoints) < 30:
             logger.info(f"      📄 端点数量较少（{len(all_endpoints)}），尝试从主站提取链接...")
@@ -1511,44 +1514,76 @@ class EndpointCollector:
         return urls
 
     async def _crawl_subdomains(self, subdomains: List[str]) -> Set[str]:
-        endpoints = set()
+        """katana: 主动爬取子域端点（**并发 + 限流**）。
 
+        ⚠️ 2026-09-17 编排优化：原实现是 `for sub in subdomains[:30]` 内逐个
+        `await run_tool(...)` —— **30 次完全串行**，最坏耗时 = 30 × run_tool 超时
+        （tools.yaml 里 katana timeout=120s ⇒ 理论最坏约 1 小时），是整条端点收集链
+        上最大的时间黑洞。改为 asyncio.gather + Semaphore(5)：
+        墙钟降到约 1/5，同时用信号量约束对目标站的并发压力
+        （与 recon 子域收集处的 `asyncio.gather` 并发风格保持一致）。
+        """
+        endpoints: Set[str] = set()
         if not self._check_tool("katana"):
             self._tool_stats["katana"]["available"] = False
             return endpoints
-
         self._tool_stats["katana"]["available"] = True
-        count_total = 0
 
-        for sub in subdomains[:30]:
-            url = f"https://{sub}" if not sub.startswith('http') else sub
-            try:
+        targets = [f"https://{sub}" if not str(sub).startswith("http") else str(sub)
+                   for sub in subdomains[:30]]
+        if not targets:
+            return endpoints
+
+        sem = asyncio.Semaphore(5)
+
+        async def _one(url: str) -> Set[str]:
+            got: Set[str] = set()
+            async with sem:
+                # ⚠️ run_tool 的 timeout 必须显式给，不能用 tools.yaml 的默认 120s：
+                #   30 目标 ÷ 5 并发 = 6 波 × 120s ≈ 720s，**超过 recon 阶段的自适应
+                #   预算**（单目标 480s；多目标 240×N 封顶 1920s，见
+                #   orchestrator._recompute_phase_budget），会让整个静态收割被外层
+                #   asyncio.wait_for 整体砍掉 —— 那样连已经爬到的部分都拿不到。
+                #   45s × 6 波 ≈ 270s，能装进 recon 预算（内层 < 外层）。
+                #   注：args 里的 `-timeout 15` 是 katana 的【单请求】超时，不限制总时长。
                 result = await run_tool(
                     "katana",
                     args=["-u", url, "-d", "2", "-silent", "-timeout", "15",
                           "-H", f"User-Agent: {settings.user_agent}"],
+                    timeout=45,
                 )
-                if result.get("success"):
-                    count = 0
-                    for line in result.get("stdout", "").splitlines():
-                        line = line.strip()
-                        if not line:
-                            continue
-                        ep = ""
-                        try:
-                            data = json.loads(line)
-                            ep = data.get("url") or ""
-                        except BaseException:
-                            ep = line if line.startswith("http") else ""
-                        if ep and self._is_valid_endpoint(ep, strict=False):
-                            endpoints.add(ep)
-                            count += 1
-                    count_total += count
-            except FileNotFoundError:
-                self._tool_stats["katana"]["available"] = False
-                break
-            except Exception as e:
-                logger.debug(f"         katana 失败: {e}")
+            if not result.get("success"):
+                return got
+            for line in result.get("stdout", "").splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                ep = ""
+                try:
+                    data = json.loads(line)
+                    # ⚠️ katana 的 JSONL 结构是
+                    #     {"timestamp":..., "request":{"method","endpoint","raw"},
+                    #      "response":{...}}
+                    #   —— **没有顶层 "url" 字段**（实测）。端点字段在 request.endpoint；
+                    #   保留 url 兜底以兼容他形。
+                    ep = (data.get("url")
+                          or (data.get("request") or {}).get("endpoint")
+                          or "")
+                except BaseException:
+                    ep = line if line.startswith("http") else ""
+                if ep and self._is_valid_endpoint(ep, strict=False):
+                    got.add(ep)
+            return got
+
+        results = await asyncio.gather(*(_one(u) for u in targets),
+                                       return_exceptions=True)
+        count_total = 0
+        for r in results:
+            if isinstance(r, BaseException):
+                logger.debug(f"         katana 单目标失败: {r}")
+                continue
+            endpoints.update(r)
+            count_total += len(r)
 
         self._tool_stats["katana"]["found"] = count_total
         return endpoints
@@ -1659,51 +1694,172 @@ class EndpointCollector:
         return paths
 
     async def _gospider_crawl(self, subdomains: List[str]) -> Set[str]:
-        """gospider: 轻量级爬虫，解析输出中的 URL"""
-        endpoints = set()
+        """gospider: 轻量级爬虫，解析输出中的 URL（**并发 + 限流**）。
+
+        ⚠️ 2026-09-17 编排优化：原为 `for sub in subdomains[:15]` 逐个串行 await
+        （15 次串行）。与 _crawl_subdomains 同样改为 gather + Semaphore(5)。
+        注意 gospider 的参数：`-s` 是 **target site**（需要一个值），
+        `-d` 是 depth，`--quiet`/`--no-redirect` 见其 help（实测通过）。
+        """
+        endpoints: Set[str] = set()
         if not self._check_tool("gospider"):
             logger.debug("         gospider 未安装")
             return endpoints
         self._tool_stats["gospider"]["available"] = True
-        count_total = 0
-        for sub in subdomains[:15]:
-            url = f"https://{sub}" if not sub.startswith('http') else sub
-            try:
+
+        targets = [f"https://{sub}" if not str(sub).startswith("http") else str(sub)
+                   for sub in subdomains[:15]]
+        if not targets:
+            return endpoints
+
+        sem = asyncio.Semaphore(5)
+
+        async def _one(url: str) -> Set[str]:
+            got: Set[str] = set()
+            async with sem:
                 result = await run_tool(
                     "gospider",
                     args=["-s", url, "-d", "2", "--quiet", "--no-redirect"],
                 )
-                if result.get("success"):
-                    count = 0
-                    for line in result.get("stdout", "").splitlines():
-                        # 行格式如 "https://host/path [200]" 或 "[javascript] https://host/x.js"
-                        m = re.search(r'https?://\S+', line)
-                        if m:
-                            ep = m.group(0).rstrip('.,;]')
-                            if self._is_valid_endpoint(ep, strict=False):
-                                endpoints.add(ep)
-                                count += 1
-                    count_total += count
-            except FileNotFoundError:
-                self._tool_stats["gospider"]["available"] = False
-                break
-            except Exception as e:
-                logger.debug(f"         gospider 失败: {e}")
+            if not result.get("success"):
+                return got
+            for line in result.get("stdout", "").splitlines():
+                # 行格式如 "https://host/path [200]" 或 "[javascript] https://host/x.js"
+                m = re.search(r'https?://\S+', line)
+                if m:
+                    ep = m.group(0).rstrip('.,;]')
+                    if self._is_valid_endpoint(ep, strict=False):
+                        got.add(ep)
+            return got
+
+        results = await asyncio.gather(*(_one(u) for u in targets),
+                                       return_exceptions=True)
+        count_total = 0
+        for r in results:
+            if isinstance(r, BaseException):
+                logger.debug(f"         gospider 单目标失败: {r}")
+                continue
+            endpoints.update(r)
+            count_total += len(r)
+
         self._tool_stats["gospider"]["found"] = count_total
         return endpoints
 
+    async def _rad_crawl(self, subdomains: List[str]) -> Set[str]:
+        """rad: 浏览器爬虫（xray.cool 出品），导出抓到的请求 URL。
+
+        ⚠️ 2026-09-17 接线：此前 rad 只在治理目录声明、**全项目零调用**。
+        实测（`rad --no-banner -t https://example.com --text-output <file>`）：
+          - 输出文件每行形如 `GET https://host/path` —— 是**HTTP 方法 + URL**，
+            不是裸 URL 列表，故解析时用正则提取 URL 段；
+          - 首次运行会在 thirdparty/ 旁生成 `rad_ca.cert` / `rad_ca.key`
+            （其 MITM 代理所需，属工具自身行为）；
+          - 逐目标跑，用 Semaphore(3) 限流（rad 起浏览器内核，比 katana 更重，
+            故并发比 katana(5)/gospider(5) 更保守）。
+        """
+        endpoints: Set[str] = set()
+        if not self._check_tool("rad"):
+            logger.debug("         rad 未安装")
+            return endpoints
+        self._tool_stats["rad"]["available"] = True
+
+        targets = [f"https://{sub}" if not str(sub).startswith("http") else str(sub)
+                   for sub in subdomains[:10]]
+        if not targets:
+            return endpoints
+
+        sem = asyncio.Semaphore(3)
+
+        async def _one(url: str) -> Set[str]:
+            got: Set[str] = set()
+            # ⚠️ 这里**不能**用 mkstemp 先建出空文件：rad 的 `--text-output` 遇到
+            #   **已存在**的输出文件会自动改名（等价 --auto-index，其 help 原文
+            #   "if the file exists, the sequence number is automatically added to the
+            #   file name"）→ 结果我们固定在原路径上读到 0 字节（实测踩到：手工用
+            #   不存在的路径时正常产出 `GET https://host/`，改成 mkstemp 后恒为空）。
+            #   改用"临时目录 + 尚未创建的路径"。
+            #   同时用 `-c` 把 rad 自己的配置文件也钉进该临时目录 —— 否则首次运行会在
+            #   **项目根**生成 rad_config.yml（实测污染工作区）。
+            tmp_dir = tempfile.mkdtemp(prefix="rad_out_")
+            out_path = os.path.join(tmp_dir, "urls.txt")
+            try:
+                async with sem:
+                    await run_tool(
+                        "rad",
+                        args=["--no-banner",
+                              "-c", os.path.join(tmp_dir, "rad_config.yml"),
+                              "-t", url,
+                              "--text-output", out_path],
+                        timeout=60,
+                    )
+                if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                    with open(out_path, "r", encoding="utf-8", errors="replace") as fh:
+                        for line in fh:
+                            m = re.search(r'https?://\S+', line)
+                            if m:
+                                ep = m.group(0).rstrip('.,;]')
+                                if self._is_valid_endpoint(ep, strict=False):
+                                    got.add(ep)
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"         rad 单目标失败: {e}")
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            return got
+
+        results = await asyncio.gather(*(_one(u) for u in targets),
+                                       return_exceptions=True)
+        count_total = 0
+        for r in results:
+            if isinstance(r, BaseException):
+                logger.debug(f"         rad 单目标异常: {r}")
+                continue
+            endpoints.update(r)
+            count_total += len(r)
+        self._tool_stats["rad"]["found"] = count_total
+        return endpoints
+
     async def _file_ffuzz(self, domain: str) -> Set[str]:
-        """fff: 对主站做快速文件模糊测试（内置常见路径字典，仅输出匹配结果）"""
+        """fff: 批量请求候选路径，按响应状态码判定"路径是否存在"。
+
+        ⚠️ 2026-09-17 修正（原接线与工具真实语义不符，已实测确认）：
+          fff（tomnomnom/fff，"The Fairly Fast Fetcher"）**不是目录模糊工具**。
+          它的真实能力是：并发抓取 stdin 上的 URL 列表 → 把命中 `--save-status` 的响应
+          落到 `-o` 目录 → 并把 `<url> <status>` 打到 stdout
+          （**未给 `-o` 时默认写当前目录**）。
+          原实现只喂一个 `https://{domain}`，且用 `-S`(--save 保存**所有**响应) 又不给 `-o`，
+          后果两条：① 产出恒为空（只有一个主页，root 通常还不算有效端点）；
+          ② 响应文件写进**工作目录**，污染项目根。
+          现改为正确用法：内置路径字典拼候选 URL → 只保存"存在"类状态码 → `-o` 固定到
+          TMP_DIR（绝不写工作目录）→ 从 stdout 解析 URL；收尾清掉落盘响应体。
+        """
         endpoints = set()
         if not self._check_tool("fff"):
             logger.debug("         fff 未安装")
             return endpoints
         self._tool_stats["fff"]["available"] = True
+        # 候选路径字典（补上原注释承诺、却一直没实现的"内置常见路径"）
+        words = (
+            "robots.txt", "sitemap.xml", "security.txt", ".well-known/security.txt",
+            ".git/config", ".git/HEAD", ".svn/entries", ".htaccess", ".env",
+            ".env.local", "config.json", "web.config", "package.json", "composer.json",
+            "Dockerfile", "docker-compose.yml", "phpinfo.php", "info.php", "server-status",
+            "admin", "administrator", "login", "register", "console",
+            "api", "api/v1", "api/v2", "graphql", "swagger.json", "openapi.json", "api-docs",
+            "actuator", "actuator/health", "metrics", "health", "debug.log", "error.log",
+            "backup.zip", "backup.tar.gz", "db.sql", "dump.sql", "backup",
+            "uploads", "files", "static", "assets", "docs", "test",
+            "wp-admin", "wp-login.php", "xmlrpc.php", "README.md", "CHANGELOG.md",
+        )
+        urls = [f"https://{domain}/{w.lstrip('/')}" for w in words[:BRUTE_LIMIT]]
+        tmp_out = os.path.join(TMP_DIR, "_fff_out")
         try:
             result = await run_tool(
                 "fff",
-                args=["-d", "1", "-S"],
-                stdin_text=f"https://{domain}",
+                # -o 必须显式给：否则 fff 把响应写到进程 CWD（项目根）
+                # 用 -s 只收"路径存在"类状态码；不用 -S（那是保存全部响应，含 404 噪音）
+                args=["-d", "1", "-o", tmp_out,
+                      "-s", "200", "-s", "301", "-s", "302", "-s", "401", "-s", "403"],
+                stdin_text="\n".join(urls),
             )
             if result.get("success"):
                 count = 0
@@ -1717,6 +1873,13 @@ class EndpointCollector:
                 self._tool_stats["fff"]["found"] = count
         except Exception as e:
             logger.debug(f"         fff 失败: {e}")
+        finally:
+            # 清理落盘的响应体，避免 TMP_DIR 长期堆积
+            try:
+                if os.path.isdir(tmp_out):
+                    shutil.rmtree(tmp_out, ignore_errors=True)
+            except BaseException:
+                logger.debug("suppressed exception (core audit)")
         return endpoints
 
     async def _unfurl_stats(self, urls: Set[str]) -> Dict[str, int]:
@@ -1728,7 +1891,12 @@ class EndpointCollector:
         try:
             result = await run_tool(
                 "unfurl",
-                args=["hosts"],
+                # ⚠️ 2026-09-17 修正（实测 `unfurl -h`）：
+                #   原用 "hosts"，但 unfurl 的 MODE 列表只有 keys / values / keypairs /
+                #   domains / ...，**没有 hosts**。取 hostname 的正确模式是 `domains`
+                #   （"The hostname (e.g. sub.example.com)"）。用错模式导致 unfurl
+                #   报错或无输出 → 下面的 host 统计恒为空。
+                args=["domains"],
                 stdin_text="\n".join(sorted(urls)),
             )
             if result.get("success"):
@@ -1749,7 +1917,13 @@ class EndpointCollector:
         try:
             result = await run_tool(
                 "anew",
-                args=["-q"],
+                # ⚠️ 2026-09-17 修正（实测 `anew -h`）：
+                #   原用 `-q`，但 -q = "quiet mode (no output at all)" → stdout 恒为空，
+                #   下面的解析永远得到空集，函数静默返回原集合（等于没接）。
+                #   正确旗标是 `-d`："don't append anything to the file, just print the
+                #   new lines to stdout" —— 正是"只输出去重后的新行"的语义。
+                #   （该 bug 此前不可见：anew 二进制一直没装，代码路径走不到。）
+                args=["-d"],
                 stdin_text="\n".join(sorted(urls)),
             )
             if result.get("success"):

@@ -617,24 +617,33 @@ async def _execute_with_limiting(self):
             if eng:
                 findings_by_engine[eng] = findings_by_engine.get(eng, 0) + 1
         waf_blocks = getattr(self, "_waf_blocks", 0)
-        prompt = f"""你是渗透测试战术顾问。扫描中途，根据当前统计微调引擎策略。
+        # T12: 收口到注册表（reshuffle.engines / .system），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-已处理: {processed} 个任务
-各引擎命中: {json.dumps(findings_by_engine, ensure_ascii=False) or '尚无命中'}
-WAF拦截次数: {waf_blocks}
-
-请判断：
-1. 哪些引擎该停（连续无命中/被WAF拦截，做无用功）
-2. 哪些引擎该加资源（已有命中的引擎深挖变种）
-
-只输出JSON，不要任何其他文字：
-{{"stop_engines": ["x", "y"], "boost_engines": ["a", "b"], "reason": "一句话"}}
-若不足以判断，输出 {{}}"""
+        prompt = _rof(
+            "reshuffle.engines",
+            "你是渗透测试战术顾问。扫描中途，根据当前统计微调引擎策略。\n"
+            "\n"
+            "已处理: {processed} 个任务\n"
+            "各引擎命中: {engine_hits}\n"
+            "WAF拦截次数: {waf_blocks}\n"
+            "\n"
+            "请判断：\n"
+            "1. 哪些引擎该停（连续无命中/被WAF拦截，做无用功）\n"
+            "2. 哪些引擎该加资源（已有命中的引擎深挖变种）\n"
+            "\n"
+            "只输出JSON，不要任何其他文字：\n"
+            '{"stop_engines": ["x", "y"], "boost_engines": ["a", "b"], "reason": "一句话"}\n'
+            "若不足以判断，输出 {}",
+            processed=processed,
+            engine_hits=json.dumps(findings_by_engine, ensure_ascii=False) or '尚无命中',
+            waf_blocks=waf_blocks,
+        )
         try:
             result = await asyncio.wait_for(
                 client.ask(
                     prompt,
-                    system="只输出JSON，不要任何其他文字。",
+                    system=_rof("reshuffle.engines.system", "只输出JSON，不要任何其他文字。"),
                     temperature=0.1, max_tokens=200, task_type="plan",
                     force_json=True,
                 ),
@@ -967,10 +976,15 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
         }
         for index, item in enumerate(local_results)
     ]
-    prompt = (
+    # T12: 收口到注册表（bundle.verdict），逐字保留、只换引用。
+    from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
+    prompt = _rof(
+        "bundle.verdict",
         "请一次性判断以下多个引擎检测结果。只返回 JSON 数组，每项包含 "
         "index、has_vuln(true/false)、confidence、evidence。\n"
-        f"检测结果\n{json.dumps(evidence, ensure_ascii=False, default=str)}"
+        "检测结果\n{results}",
+        results=json.dumps(evidence, ensure_ascii=False, default=str),
     )
     try:
         parsed = _safe_parse_bundle_json(await self._ask_ai(prompt, compress=True, task_type="verify"))
@@ -1448,9 +1462,25 @@ async def _execute_cve_scan(self, task: Dict) -> Optional[Dict]:
             f"🎯 [CVE任务] 执行 CVE 专项扫描: {len(cve_ids)} 个模板 "
             f"({','.join(str(c)[:20] for c in cve_ids[:5])}...) target={target}"
         )
+        # 2026-09-17：把 recon 技术栈带进来，获得两层增益：
+        #   ① `tech_stack` → tags：模板面收窄到与目标技术相关，显著减少无关请求；
+        #   ② `pick_workflow` → 技术栈命中本地同名 workflow 时（本地 207 个之一），
+        #      改走 Nuclei 的**多步攻击链**（版本探测 → 对应 CVE → 后续利用）。
+        # 优先级说明：CVE 线本身有**明确的 cve_ids 目标**，不应被 workflow 抢走 ——
+        # 把"精确打某个 CVE"换成"跑整条链"既贵又偏离意图，故仅在无 cve_ids 时才用 workflow。
+        # （本函数入口已对空 cve_ids 提前 return，此处的条件是为将来复用留出的显式守卫。）
+        _tech = list((getattr(self, "_recon_brief", {}) or {}).get("tech_stack", []) or [])
+        _wf = ""
+        if not cve_ids:
+            try:
+                from vulnclaw.modules.vuln_scanner.cve_nuclei import pick_workflow
+                _wf = pick_workflow(_tech)
+            except Exception:  # noqa: BLE001
+                logger.debug("suppressed exception (core audit)")
         results = await asyncio.wait_for(
             run_nuclei_async(
-                target, severity="critical,high", timeout=120, template_ids=cve_ids
+                target, severity="critical,high", timeout=120,
+                template_ids=cve_ids, tech_stack=_tech, workflow=_wf or None,
             ),
             timeout=150,
         )
@@ -1590,10 +1620,31 @@ async def _fetch_normal_response(self, target: str):
     return normal_resp
 
 
-async def _maybe_sqlmap_confirm(result: Dict, target: str, param: str) -> None:
+def _dbms_from_tech(tech_stack) -> str:
+    """从 recon 技术栈推断数据库类型，供 sqlmap `--dbms` 使用（2026-09-17）。
+
+    价值：实测项目**从不把指纹传给 sqlmap** → sqlmap 只能对所有方言盲试。
+    限定 DBMS 后既减少请求数（收敛尝试范围），也让 payload 更贴合目标方言。
+    只返回 sqlmap 认可的方言名；识别不出（或非 SQL 类如 mongo）返回空串（不传参）。
+    """
+    _MAP = (
+        ("mariadb", "mysql"), ("percona", "mysql"), ("mysql", "mysql"),
+        ("postgres", "postgresql"), ("pgsql", "postgresql"),
+        ("oracle", "oracle"), ("sql server", "mssql"), ("mssql", "mssql"),
+        ("sqlite", "sqlite"),
+    )
+    low = " ".join(str(t).lower() for t in (tech_stack or []))
+    for kw, name in _MAP:
+        if kw in low:
+            return name
+    return ""
+
+
+async def _maybe_sqlmap_confirm(result: Dict, target: str, param: str, dbms: str = "") -> None:
     """对 SQLi 类检出调用 sqlmap 做轻量确认（不提取数据），成功则 enrich finding。
 
     失败/未实锤均不影响原引擎检测结果（优雅降级）。
+    ``dbms``：由 recon 技术栈推断的数据库类型（可空）。传了它就少走方言盲试。
     """
     rtype = str(result.get("type", ""))
     if "SQL" not in rtype.upper() and "注入" not in rtype and "sql" not in rtype.lower():
@@ -1616,7 +1667,7 @@ async def _maybe_sqlmap_confirm(result: Dict, target: str, param: str) -> None:
             # 实锤后做最小化数据提取（仅数据库指纹，证明可利用性，不导出业务数据）
             if getattr(settings, "sqli_sqlmap_extract", True):
                 try:
-                    ext = await wrapper.extract(target, param, method="GET")
+                    ext = await wrapper.extract(target, param, method="GET", dbms=dbms)
                     if ext.get("extracted"):
                         result["sqlmap_extracted"] = {
                             key: value
@@ -1772,7 +1823,11 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             # S3: SQLi 类检出 → sqlmap 轻量确认（POC 级，不提取数据），升级为实锤
             # 关键：确认失败/异常绝不影响引擎原始检出，避免丢 finding
             try:
-                await _maybe_sqlmap_confirm(result, target, param)
+                # 2026-09-17：把 recon 推断的库类型带进去（原先完全不传指纹）。
+                _dbms = _dbms_from_tech(
+                    (getattr(self, "_recon_brief", {}) or {}).get("tech_stack", [])
+                )
+                await _maybe_sqlmap_confirm(result, target, param, dbms=_dbms)
             except Exception as _ce:  # noqa: BLE001
                 logger.debug("   [SQLMap] 确认异常（忽略，保留引擎判定）: %s", _ce)
             # S2.1: 结构化链信息标注（HTTP状态/可控点/回显特征/可链性），供跨引擎攻击链路由消费

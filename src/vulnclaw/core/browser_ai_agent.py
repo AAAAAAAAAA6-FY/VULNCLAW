@@ -309,18 +309,32 @@ class BrowserAIAgent:
             return {"url": self.page.url, "elements": [], "new_apis": []}
 
     async def decide_action(self, analysis: Dict, history: List[str]) -> Dict:
-        prompt = f"""
-你是渗透测试专家，正在操作浏览器。当前页面有 {len(analysis.get('elements', []))} 个可交互元素。
-URL: {analysis.get('url', '')}
-新发现的 API: {analysis.get('new_apis', [])}
-已执行操作: {history[-5:] if history else '无'}
+        # T12: 收口到注册表（browser.decide_action / .system），逐字保留、只换引用。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-请选择下一步操作，只输出 JSON 格式：
-{{"action": "click", "selector": "CSS选择器", "reasoning": "简短说明"}}
-或 {{"action": "finish", "reasoning": "完成探索"}}
-"""
+        prompt = _rof(
+            "browser.decide_action",
+            "\n"
+            "你是渗透测试专家，正在操作浏览器。当前页面有 {n_elements} 个可交互元素。\n"
+            "URL: {url}\n"
+            "新发现的 API: {new_apis}\n"
+            "已执行操作: {history}\n"
+            "\n"
+            "请选择下一步操作，只输出 JSON 格式：\n"
+            "{\"action\": \"click\", \"selector\": \"CSS选择器\", \"reasoning\": \"简短说明\"}\n"
+            "或 {\"action\": \"finish\", \"reasoning\": \"完成探索\"}\n",
+            n_elements=len(analysis.get('elements', [])),
+            url=analysis.get('url', ''),
+            new_apis=analysis.get('new_apis', []),
+            history=history[-5:] if history else '无',
+        )
         try:
-            result = await self.client.ask(prompt, system="只输出JSON", temperature=0.1, max_tokens=200)
+            result = await self.client.ask(
+                prompt,
+                system=_rof("browser.decide_action.system", "只输出JSON"),
+                temperature=0.1,
+                max_tokens=200,
+            )
             match = re.search(r'\{.*\}', result, re.DOTALL)
             if match:
                 return json.loads(match.group())

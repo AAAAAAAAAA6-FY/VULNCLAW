@@ -177,6 +177,21 @@ class Settings(BaseSettings):
     # 纯静态 JS 特征匹配 → 产出 severity=Medium/confidence=low 的**线索**（非实锤）；
     # 同一 URL 只分析一次。误报较高，对噪音敏感的场景可关闭。
     xss_dom_static_scan: bool = Field(True, alias="XSS_DOM_STATIC_SCAN")
+    # ===== 移交包（handoff，2026-09-17）=====
+    # 把扫描器**无法自动确认**的可疑情况（低置信 finding / 未闭合链 / WAF 拦截线索等）
+    # 打包成结构化 JSON，交给外部强 AI（IDE 助手）判断"值不值得深挖、怎么挖"。
+    # 输出到 `_runtime_cache/handoffs/`，可整篇贴给外部 AI。
+    handoff_enabled: bool = Field(True, alias="HANDOFF_ENABLED")
+    # 单个移交包最多包含多少条线索（防 JSON 过大无法整篇贴出去）。
+    handoff_max_clues: int = Field(30, alias="HANDOFF_MAX_CLUES")
+    # ===== 外部指令重放（--replay，2026-09-17）=====
+    # **安全敏感**：执行外部 AI 给出的步骤清单。三道闸门（见 ai/v100/replay.py）：
+    #   ① 只允许白名单步骤类型（login / http_request / wait / expect），**禁 shell**；
+    #   ② 请求目标必须落在扫描目标域内（防被诱导去打第三方）；
+    #   ③ 危险动作二次确认（复用现有危险参数黑名单）。
+    replay_enabled: bool = Field(True, alias="REPLAY_ENABLED")
+    # 单次重放最多执行多少步（防死循环/雪崩）。
+    replay_max_steps: int = Field(20, alias="REPLAY_MAX_STEPS")
     # 默认模型池（AI_MODELS 未配置时使用；模型名支持 1/2/4/5 别名或全名，任意数量）
     DEFAULT_AI_MODEL_CODES: List[str] = ["1", "2", "4", "5"]
     # AI 档位（AI_MODE）：0~4 五种模式
@@ -556,6 +571,17 @@ class Settings(BaseSettings):
     # ---- SH17.1 阶段预算：per-phase wall-clock 上限（带默认值启用；单阶段超时只中断本阶段跳过继续）----
     phase_timeout_recon_s: int = Field(240, alias="PHASE_TIMEOUT_RECON_S")
     phase_timeout_taskgen_s: int = Field(60, alias="PHASE_TIMEOUT_TASKGEN_S")
+    # 引擎任务并发（= attack 阶段的 worker 数）。
+    # ⚠️ 2026-09-17 补录：代码里已有两处引用它 ——
+    #     ai/v100/phases/phases_executor.py::_execute_with_limiting
+    #     core/target_capacity_probe.py::compute_adaptive_budget
+    #   均为 `getattr(settings, "orchestrator_max_concurrent", 10)`，
+    #   但本文件**从未定义该字段** ⇒ 实际永远落到硬编码兜底 10，
+    #   用户无法通过环境变量调整（实测 `getattr(settings, 'orchestrator_max_concurrent', None)`
+    #   返回 None）。现补为正式字段。
+    #   实际生效的优先级链（phases_executor.py:268）：
+    #     --concurrency 显式指定 > --adaptive 探测推荐 > 容量探测 get_safe_concurrency() > 本默认值
+    orchestrator_max_concurrent: int = Field(10, alias="ORCHESTRATOR_MAX_CONCURRENT")
     phase_timeout_scan_s: int = Field(600, alias="PHASE_TIMEOUT_SCAN_S")
     phase_timeout_chain_router_s: int = Field(90, alias="PHASE_TIMEOUT_CHAIN_ROUTER_S")
     phase_timeout_react_deep_dive_s: int = Field(180, alias="PHASE_TIMEOUT_REACT_DEEP_DIVE_S")

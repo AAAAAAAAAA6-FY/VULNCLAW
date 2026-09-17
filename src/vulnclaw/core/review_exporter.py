@@ -29,7 +29,20 @@ def export_review_manifest(scan_context: ScanContext, output_dir: str, target: s
     """
     导出人工审核清单
     """
-    clues = scan_context.get_review_clues_sorted()
+    # 2026-09-17 修复（本模块此前**从未成功执行过**）：
+    # `ScanContext.get_review_clues_sorted()` 是 **async**（core/context.py:345），
+    # 而原实现是同步直接调用 → 拿到的是 **coroutine 对象**（truthy），
+    # 于是 `if not clues` 永远不成立，紧接着 `len(clues)` / 迭代 coroutine → TypeError。
+    # 这解释了它为何全项目零调用：任何接线都会立刻崩。
+    # 改为**同步直读**已收集的 `review_clues` 并用同样的排序规则（优先级 → 时间戳）——
+    # 导出属于扫描收尾路径，不该为它引入事件循环依赖或 await 传染。
+    clues = list(getattr(scan_context, "review_clues", None) or [])
+    clues.sort(
+        key=lambda x: (
+            PRIORITY_ORDER.get(x.get("priority", "medium") or "medium", 1),
+            x.get("timestamp", 0),
+        )
+    )
     if not clues:
         logger.info("没有收集到任何可疑线索，跳过人工审核清单导出")
         return {"total_clues": 0, "clues": []}

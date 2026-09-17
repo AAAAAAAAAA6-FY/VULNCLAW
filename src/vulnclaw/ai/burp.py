@@ -334,6 +334,48 @@ class BurpClient:
         return (os.environ.get("VULNCLAW_BRIDGE_URL", "").strip().rstrip("/")
                 or "http://127.0.0.1:18181")
 
+    @staticmethod
+    def _parse_bridge_version(raw) -> tuple:
+        """'1.0.8' → (1, 0, 8)；不可解析返回 ()（空元组，比任何版本都小）。"""
+        try:
+            return tuple(int(x) for x in str(raw or "").strip().split(".")[:3])
+        except Exception:  # noqa: BLE001 - 版本串格式未知时按"未知"处理，不抛错
+            return ()
+
+    def get_intruder_support(self) -> Dict:
+        """诊断 burp_intruder 是否真的可用，区分「桥未加载」与「桥版本过低」。
+
+        为什么需要这层诊断（2026-09-17 实测事故）：
+          `run_intruder` 在 HTTP != 200 时只能返回 None，上层据此统一报
+          "Burp 未运行或未加载 vulnclaw-bridge.jar 1.1.0+" —— 但真实原因常常是
+          **桥已加载、工作正常，只是版本低**：`vulnclaw-bridge-1.0.8.jar` 里
+          （实测其 class 常量）只有 `/vulnclaw/{ping,scan,status}` 三个路由，
+          `/vulnclaw/intruder` 是 1.1.0 才新增的。二者修复动作完全不同
+          （一个要装扩展，一个要升级 jar），混为一谈会把用户引向错误方向。
+
+        判据来自 get_bridge_status() 读到的 status.json.version（桥自身写入）。
+        """
+        st = self.get_bridge_status()
+        if not st:
+            return {"supported": False, "reason": "bridge_not_loaded", "version": None,
+                    "message": "未检测到 Burp 扩展桥（桥目录下无 status.json）："
+                               "需在 Burp → Extender 加载 thirdparty/burp-bridge/ 下的 jar，"
+                               "并在 Burp 里正常浏览一次目标以产生心跳"}
+        raw = st.get("version")
+        ver = self._parse_bridge_version(raw)
+        if not ver:
+            return {"supported": False, "reason": "version_unknown", "version": raw,
+                    "message": f"扩展桥版本未知（status.json 未写 version，读到 {raw!r}）："
+                               f"无法确认是否含 /vulnclaw/intruder（该路由需 1.1.0+）"}
+        if ver >= (1, 1, 0):
+            return {"supported": True, "reason": "ok", "version": raw, "message": ""}
+        return {"supported": False, "reason": "version_too_low", "version": raw,
+                "message": f"扩展桥版本过低（当前 {raw}，/vulnclaw/intruder 需 1.1.0+）："
+                           f"{raw} 仅提供 /vulnclaw/ping|scan|status 三个路由，"
+                           f"缺 /vulnclaw/intruder。注意——桥本身工作正常，"
+                           f"Burp 代理历史/审计采集等不受影响，仅 Intruder 模糊测试不可用；"
+                           f"本仓库 thirdparty/burp-bridge/ 内只提供 1.0.8 的 jar"}
+
     async def run_intruder(
         self,
         url: str,

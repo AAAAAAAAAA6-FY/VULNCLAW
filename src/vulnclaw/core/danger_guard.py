@@ -38,7 +38,17 @@ DANGEROUS_OPS: Dict[str, str] = {
 # 工具名 -> 危险参数子串列表。命中即默认拒绝，可在 DANGEROUS_ALLOW 中以
 # "tool:param" 粒度单独放行（如 "sqlmap:--os-shell"）。
 DANGEROUS_TOOL_PARAMS: Dict[str, tuple] = {
-    "sqlmap": ("--os-shell", "--os-pwn", "--priv-esc", "--file-write", "--file-dest"),
+    # 2026-09-17 补齐（实测发现的**闸门盲区**）：
+    #   --file-read ：读取目标任意文件 —— 可读 /etc/shadow、应用配置里的数据库口令、
+    #                 云厂商 AK/SK。危害与 --file-write 同级（"读凭据再横向"是常见攻击链
+    #                 前半段），但此前**不在黑名单**，等于闸门漏了一条；
+    #   --sql-query ：执行任意 SQL 语句（含 UPDATE/DELETE/堆叠），是"改数据"而非"只读"；
+    #   --os-cmd    ：与 --os-shell 同类（单命令执行），原先只挡了 shell 没挡它。
+    # 仍可由 `DANGEROUS_ALLOW="sqlmap:--file-read"` 按既有粒度显式放行。
+    "sqlmap": (
+        "--os-shell", "--os-cmd", "--os-pwn", "--priv-esc",
+        "--file-write", "--file-dest", "--file-read", "--sql-query",
+    ),
     "nmap": ("--script", "-sC"),
     "curl": ("--upload-file", "--data-binary"),
     "msfconsole": ("-x", "--execute-command"),

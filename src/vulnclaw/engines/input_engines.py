@@ -3209,39 +3209,48 @@ class BusinessLogicEngine(BaseEngine):
         steps_text = json.dumps(steps, ensure_ascii=False, indent=1)
         stage_summary = json.dumps(flow.get("stage_summary", {}), ensure_ascii=False)
 
-        prompt = f"""你是资深应用安全专家，负责分析目标网站的业务流程是否存在逻辑漏洞。
+        # T12: 收口到注册表（bizflow.anomaly），逐字保留、只换引用；失败回退内嵌原文。
+        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
-目标站点: {base_url}
-
-侦察到的 API/页面调用序列（可能不完整，可能包含不同角色的请求）:
-{steps_text}
-
-业务阶段分布: {stage_summary}
-
-请分析该业务流程是否存在以下异常：
-1. 跳过支付/免支付（如未经过 /payment 却可直接访问 /success，或订单状态直接变为 paid）
-2. 流程绕过（关键校验步骤缺失，可直接访问后续页面）
-3. 状态跳变（订单状态从初始状态直接跳到 paid/completed，无中间校验）
-4. 批量操作越权（一个请求可影响多个用户/资源的批量操作）
-5. 权限缺失（低权限角色访问高权限端点）
-6. 积分/余额篡改（amount/balance/points 等参数可由客户端指定）
-
-判断原则：
-- 仅凭序列本身无法确认的，保持审慎，confidence 给"低"
-- 序列中明显缺少支付步骤却存在成功页/完成状态标识的，属于高风险
-- 输出必须为 JSON，不要输出其他内容
-
-输出 JSON 格式：
-{{
-  "is_anomaly": true/false,
-  "anomaly_type": "跳过支付/流程绕过/状态跳变/批量操作越权/权限缺失/金额篡改/无",
-  "severity": "Critical/High/Medium/Low",
-  "confidence": "高/中/低",
-  "evidence": "分析依据（100字以内）",
-  "affected_endpoints": ["url1", "url2"],
-  "business_impact": "业务影响说明（50字以内）",
-  "recommendation": "修复建议（50字以内）"
-}}"""
+        prompt = _rof(
+            "bizflow.anomaly",
+            "你是资深应用安全专家，负责分析目标网站的业务流程是否存在逻辑漏洞。\n"
+            "\n"
+            "目标站点: {base_url}\n"
+            "\n"
+            "侦察到的 API/页面调用序列（可能不完整，可能包含不同角色的请求）:\n"
+            "{steps_text}\n"
+            "\n"
+            "业务阶段分布: {stage_summary}\n"
+            "\n"
+            "请分析该业务流程是否存在以下异常：\n"
+            "1. 跳过支付/免支付（如未经过 /payment 却可直接访问 /success，或订单状态直接变为 paid）\n"
+            "2. 流程绕过（关键校验步骤缺失，可直接访问后续页面）\n"
+            "3. 状态跳变（订单状态从初始状态直接跳到 paid/completed，无中间校验）\n"
+            "4. 批量操作越权（一个请求可影响多个用户/资源的批量操作）\n"
+            "5. 权限缺失（低权限角色访问高权限端点）\n"
+            "6. 积分/余额篡改（amount/balance/points 等参数可由客户端指定）\n"
+            "\n"
+            "判断原则：\n"
+            "- 仅凭序列本身无法确认的，保持审慎，confidence 给\"低\"\n"
+            "- 序列中明显缺少支付步骤却存在成功页/完成状态标识的，属于高风险\n"
+            "- 输出必须为 JSON，不要输出其他内容\n"
+            "\n"
+            "输出 JSON 格式：\n"
+            "{\n"
+            "  \"is_anomaly\": true/false,\n"
+            "  \"anomaly_type\": \"跳过支付/流程绕过/状态跳变/批量操作越权/权限缺失/金额篡改/无\",\n"
+            "  \"severity\": \"Critical/High/Medium/Low\",\n"
+            "  \"confidence\": \"高/中/低\",\n"
+            "  \"evidence\": \"分析依据（100字以内）\",\n"
+            "  \"affected_endpoints\": [\"url1\", \"url2\"],\n"
+            "  \"business_impact\": \"业务影响说明（50字以内）\",\n"
+            "  \"recommendation\": \"修复建议（50字以内）\"\n"
+            "}",
+            base_url=base_url,
+            steps_text=steps_text,
+            stage_summary=stage_summary,
+        )
         try:
             result = await client.ask(
                 prompt,

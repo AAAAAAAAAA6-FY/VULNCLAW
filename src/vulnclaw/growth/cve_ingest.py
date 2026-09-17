@@ -161,17 +161,26 @@ class CveIngest:
         """LLM 增强：根据漏洞描述补一个更精准的 matcher 关键词（失败静默回退）。"""
         try:
             from vulnclaw.ai.core import get_llm_client
-            prompt = (
-                f"CVE {draft['cve_id']}: {draft['name']}。"
-                f"描述: {draft.get('source_file') and draft['cve_id']} "
+            # T12: 收口到注册表（growth.cve_enhance / .system），逐字保留、只换引用
+            # （原为 prompt 两段拼接 + "prompt + 后缀"，现合并为单一模板）。
+            from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
+            prompt = _rof(
+                "growth.cve_enhance",
+                "CVE {cve_id}: {name}。"
+                "描述: {desc} "
+                "从这条漏洞描述提炼 1 个可在 HTTP 响应 body 中匹配的关键词，只输出该关键词。",
+                cve_id=draft['cve_id'],
+                name=draft['name'],
+                desc=draft.get('source_file') and draft['cve_id'],
             )
             # 轻量：只要求返回一个用于 HTTP 响应匹配的关键词/正则短语
             result = None
             client = get_llm_client()
             if client is not None and hasattr(client, "ask"):
                 result = client.ask(
-                    prompt + "从这条漏洞描述提炼 1 个可在 HTTP 响应 body 中匹配的关键词，只输出该关键词。",
-                    system="你是漏洞规则优化助手，输出尽量短。",
+                    prompt,
+                    system=_rof("growth.cve_enhance.system", "你是漏洞规则优化助手，输出尽量短。"),
                     temperature=0.1,
                     max_tokens=64,
                     retries=1,
