@@ -10,7 +10,7 @@ import re
 import time
 from urllib.parse import urljoin, urlparse
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.auth.session_manager import get_session_manager
 from vulnclaw.core.settings import settings
 from vulnclaw.core.target_capacity_probe import get_safe_concurrency
@@ -66,7 +66,7 @@ def _host_is_ip(target: str) -> bool:
             return False
         ipaddress.ip_address(host)
         return True
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return False
 
 
@@ -106,7 +106,7 @@ async def _recon(self):
         logger.info(f"   🔎 状态码: {status}, 技术栈: {brief['tech_stack']}")
         logger.info(f"   📋 参数: {len(brief['url_params'])} URL, {len(brief['forms'])} 表单")
         logger.info(f"   API endpoints: {len(brief['apis'])}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"侦察失败: {e}")
     if brief["status"] <= 0:
         # 首次探测失败（超时/被拒，如走 Burp 代理卡住）→ 直连重试一次（30s）
@@ -118,7 +118,7 @@ async def _recon(self):
                 brief["tech_stack"] = self._detect_tech(headers2, text2)
                 self._normal_responses[self.target] = {"status": status2, "text": text2, "headers": headers2}
                 logger.info(f"   🔎 直连重试成功 状态码: {status2}, 技术栈: {brief['tech_stack']}")
-        except Exception as e2:
+        except Exception as e2:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"侦察直连重试失败: {e2}")
     # 挂载点：目标请求能力探测（首次存活探测成功之后、deep_recon 之前）。
     # 结果经模块注册表全局可读，下游消费点（爬虫/全局RPS/引擎并发）无需传参；
@@ -136,7 +136,7 @@ async def _recon(self):
                     logger.warning(f"🛡️ 应用探测 QPS 失败（沿用当前限流）: {_rl_e}")
                 logger.info(f"🛡️ [容量探测] safe_qps={_cap.safe_qps:.1f}, safe_cc={_cap.safe_concurrency} ({_cap.signal}/{_cap.burst_ok})")
             self._capacity_probe = _cap
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"🛡️ 目标容量探测失败（沿用默认限流）: {e}")
 
     # 挂载点：目标反检测基线学习（容量探测之后、deep_recon 之前）。
@@ -164,7 +164,7 @@ async def _recon(self):
                     f"len>{_bs.min_text} ({_bs.fingerprint})"
                 )
             self._anti_scan_baseline = _bs
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"🛡️ 反检测基线学习失败（沿用全局阈值）: {e}")
     if self._enable_deep_recon:
         await self._deep_recon(brief)
@@ -175,7 +175,7 @@ async def _recon(self):
         if arjun_params:
             brief["burp_params"] = list(set(brief.get("burp_params", []) + arjun_params))
             logger.info(f"   Arjun found hidden parameters: {len(arjun_params)}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"Arjun 执行失败: {e}")
     # B: 同源链接爬虫，补 endpoint 覆盖率（默认深度2/上限80，同源+静态过滤+超时+去重）。
     # 让 /sqli /xss 等真实漏洞端点进入引擎扫描队列（深度侦察里的盲点击爬虫仅 deep 模式才跑）。
@@ -228,7 +228,7 @@ async def _recon(self):
         if _ws:
             brief["ws_endpoints"] = sorted(_ws)
             logger.info(f"   🔌 发现 {len(_ws)} 个 WebSocket 端点（已纳入全局 WS 安全扫描）")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         # 检出率排查发现：此失败曾静默吞掉（debug 级），导致端点级 bundle 整段缺失。
         # 升级为 warning + 堆栈，让真扫环境下的爬虫异常直接可见。
         logger.warning(f"同源链接爬虫失败（不影响主流程，但端点覆盖受损）: {e}", exc_info=True)
@@ -243,7 +243,7 @@ async def _recon(self):
     try:
         from vulnclaw.modules.intelligence import enrich_brief_with_intel
         await enrich_brief_with_intel(brief, domain=brief.get("domain", ""))
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"情报补全跳过: {e}")
     backfill_param_mining(brief)
     self._recon_brief = brief
@@ -284,7 +284,7 @@ async def _deep_recon(self, brief: dict):
         logger.info("   ✅ [深度侦察] 完成")
     except TimeoutError:
         logger.warning("   ⚠️ [深度侦察] 超时 (600s)，跳过剩余阶段，继续扫描")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"   ⚠️ [深度侦察] 异常: {e}")
 async def _deep_recon_internal(self, brief: dict, domain: str):
     subs = []
@@ -302,7 +302,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             )
         except TimeoutError:
             logger.warning("      Subdomain collection timeout (120s), skipping")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"      ⚠️ 子域名收集失败: {e}")
         return []
     async def recon_alive():
@@ -329,7 +329,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             return alive_list
         except TimeoutError:
             logger.warning("      Alive scan timeout (180s), skipping")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"      ⚠️ 存活探测失败: {e}")
         return []
     async def run_group1():
@@ -379,7 +379,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                 logger.info("      Nuclei found no high-severity issues")
         except TimeoutError:
             logger.warning("      Nuclei scan timeout (150s), skipping")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"      ⚠️ Nuclei 扫描失败: {e}")
     async def recon_js():
         try:
@@ -407,7 +407,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                     except TimeoutError:
                         logger.debug(f"         ⚠️ JS 分析超时（单JS）: {js_url[:100]}")
                         return {}
-                    except Exception as e:
+                    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         logger.debug(f"         ⚠️ JS 分析失败 {js_url[:100]}: {e}")
                         return {}
             results = await asyncio.gather(*(analyze_one(u) for u in js_urls))
@@ -429,7 +429,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                 })
             if sm_urls:
                 logger.info(f"         🗺️ 发现 {len(sm_urls)} 个泄露的 SourceMap（已上报信息泄露）")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"      ⚠️ JS 分析失败: {e}")
     async def recon_ports():
         try:
@@ -442,7 +442,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             logger.info(f"         Open ports found: {len(brief['open_ports'])}")
         except TimeoutError:
             logger.warning("      Port scan timeout (90s), skipping")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"      ⚠️ 端口扫描失败: {e}")
     async def recon_ffuf():
         if not self._enable_ffuf:
@@ -464,7 +464,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             logger.info(f"         Directories found: {len(dirs)}")
         except TimeoutError:
             logger.warning("      Directory brute-force timeout (120s), skipping")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"      ⚠️ 目录爆破失败: {e}")
     async def recon_collaborator():
         if self.burp_available:
@@ -532,7 +532,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                 try:
                     await collector.import_to_burp(endpoints, limit=200)
                     logger.info(f"      📥 导入 {min(200, len(unique_endpoints))} 个端点到Burp")
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.warning(f"      ⚠️ Burp导入失败: {e}")
             else:
                 logger.info(f"      Burp import skipped: {len(unique_endpoints)} endpoints")
@@ -540,7 +540,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             logger.warning("      ⚠️ 静态收割超时（300s 硬上限），跳过本步骤（不影响主流程）")
         except ImportError as e:
             logger.warning(f"      ⚠️ EndpointCollector 导入失败: {e}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"      ⚠️ 静态收割失败: {e}")
     async def recon_iterative():
         logger.info("      📦 [9/10] 启动盲点击多轮迭代（多轮，纯HTTP）...")
@@ -577,7 +577,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                     logger.info(f"      🔗 合流 {len(_new2)} 个迭代端点 → crawled_endpoints")
             else:
                 logger.info("         ⛔ 迭代未发现新端点")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"      ⚠️ 多轮迭代异常（不影响主流程）: {e}")
     group2_start = time.time()
     logger.info(f"      🚀 [并发组2] 启动 8-9 步骤 start_ts={group2_start:.3f}")
@@ -670,15 +670,15 @@ async def _iterative_api_explorer(self, seed_urls: list[str], max_rounds: int = 
                                         detail_url = urlparse(self.target)._replace(path=f"{base_path}/{s}").geturl()
                                         if detail_url not in visited:
                                             next_queue.append(detail_url)
-                    except BaseException:
-                        logger.debug("suppressed exception (core audit)")
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                        audit_suppressed()
                     if isinstance(resp, tuple) and len(resp) > 2:
                         location = resp[2].get('Location', '')
                         if location and location.startswith('/'):
                             full = urlparse(self.target)._replace(path=location).geturl()
                             if full not in visited:
                                 next_queue.append(full)
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.debug(f"         ⚠️ 探索 {_url} 失败: {e}")
 
         await asyncio.gather(*[_explore_one(u) for u in batch], return_exceptions=True)
@@ -724,7 +724,7 @@ async def _fetch_from_burp(self, brief: dict):
                                 params_found.add(pname)
             brief["burp_params"] = list(params_found)
             logger.info(f"      Burp hidden parameters: {len(params_found)}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"Burp历史获取失败: {e}")
     try:
         _burp_domain = urlparse(self.target).netloc
@@ -736,8 +736,8 @@ async def _fetch_from_burp(self, brief: dict):
                     brief["burp_cookies"] = cookie_dict
                     logger.info(f"      🍪 Burp获取 {len(cookie_dict)} 个Cookie")
                     break
-    except Exception:
-        logger.debug("suppressed exception (core audit)")
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        audit_suppressed()
     try:
         tokens = await self.burp_client.get_tokens_from_history(limit=100)
         if tokens:
@@ -747,8 +747,8 @@ async def _fetch_from_burp(self, brief: dict):
                     brief["burp_tokens"] = token_dict
                     logger.info(f"      🔑 Burp获取 {len(token_dict)} 个Token")
                     break
-    except Exception:
-        logger.debug("suppressed exception (core audit)")
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        audit_suppressed()
     # 步骤2 修复：原逻辑把 Burp 知识库的 issue 类型定义（静态目录）
     # 当作目标漏洞加入 findings，属于严重误报，已移除。
     # 真实的 Burp 扫描结果应通过 send_to_scanner 提交后用
@@ -761,8 +761,8 @@ async def _get_collaborator_domain(self) -> str | None:
         if result and result.get("domain"):
             self.burp._interactsh_domain = result["domain"]
             return result["domain"]
-    except Exception:
-        logger.debug("suppressed exception (core audit)")
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        audit_suppressed()
     return None
 async def _check_collaborator_callback(self):
     if not self._collaborator_domain:
@@ -781,7 +781,7 @@ async def _check_collaborator_callback(self):
                     "source": "burp_collaborator",
                     "confidence": "high",
                 })
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"Collaborator 回调检查失败: {e}")
 def _detect_tech(self, headers: dict, text: str) -> list[str]:
     techs = []

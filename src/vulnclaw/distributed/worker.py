@@ -21,7 +21,7 @@ import time
 import uuid
 from typing import Dict, List, Optional
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.distributed import PROTOCOL_VERSION, validate_envelope
 
 
@@ -124,7 +124,7 @@ class DistributedWorker:
                 stream_key, group_name, id="0", mkstream=True
             )
         except Exception:  # noqa: BLE001 - 组已存在
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
     async def pull_task(self, timeout: int = 5) -> Optional[Dict]:
         """P3-3: 从 Redis Stream 消费组拉取任务。
@@ -152,7 +152,7 @@ class DistributedWorker:
                 count=1,
                 block=(timeout * 1000) if timeout and timeout > 0 else 1,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ [Worker:{self._worker_id}] 拉取任务失败: {exc}")
             return None
 
@@ -237,7 +237,7 @@ class DistributedWorker:
                 "error": f"Task timeout ({self.TASK_TIMEOUT}s)",
                 "worker_id": self._worker_id,
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"❌ [Worker:{self._worker_id}] 任务失败: {exc}")
             self._tasks_failed += 1
             return {
@@ -306,7 +306,7 @@ class DistributedWorker:
                 try:
                     await context.set(_k, _v)
                 except Exception:  # noqa: BLE001
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
         result = await executor(node, context)
 
         if not isinstance(result, dict):
@@ -343,7 +343,7 @@ class DistributedWorker:
             try:
                 await self._redis.xack(stream_key, group_name, msg_id)
             except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
             self._current_msg_id = None
 
         # 推入结果队列
@@ -384,7 +384,7 @@ class DistributedWorker:
                 # 恢复空闲心跳
                 await self._send_heartbeat("idle")
 
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.error(f"❌ [Worker:{self._worker_id}] 任务循环异常: {exc}")
                 await asyncio.sleep(self.TASK_POLL_INTERVAL)
 
@@ -402,7 +402,7 @@ class DistributedWorker:
         try:
             await asyncio.gather(heartbeat_task, task_task)
         except asyncio.CancelledError:
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
     async def stop(self) -> None:
         """停止 Worker。"""

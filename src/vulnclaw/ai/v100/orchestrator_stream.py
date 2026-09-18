@@ -41,14 +41,14 @@ class StreamVerifyMixin:
         """
         try:
             pending_count = len(self._pending_verify)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pending_count = 0
         base = min(50, self._stream_budget_n + pending_count // 10)
         tokens = 50.0
         if self.rate_limiter is not None:
             try:
                 tokens = float(self.rate_limiter.available_tokens())
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 tokens = 50.0
         if tokens >= 25:
             return min(50, base + 10)
@@ -100,7 +100,7 @@ class StreamVerifyMixin:
             task.cancel()
             try:
                 await asyncio.wait_for(task, timeout=settings.request_timeout)
-            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
         logger.info(
             "🧪 [StreamVerify] 已停止: %s 条/%s 批处理, 去重集大小=%s, 错误=%s",
@@ -136,7 +136,7 @@ class StreamVerifyMixin:
                     audit_suppressed()
                 except asyncio.CancelledError:
                     raise
-                except Exception:  # pragma: no cover - 事件 wait 本身不该抛
+                except Exception:  # pragma: no cover - 事件 wait 本身不该抛  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     audit_suppressed()
                 # 清 event 后执行一次增量 flush；如果 pending 仍然不够阈值，
                 # flush 内部会按"至少取 1 条 + 已经 >= timeout_s" 的策略决定是否实际验证。

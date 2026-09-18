@@ -34,7 +34,7 @@ class _ProbeEngine(BaseEngine):
                 if status == 200:
                     headers = resp[2] if len(resp) > 2 else {}
                     return probe_url, text or "", headers, path
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         return None
 
@@ -189,7 +189,7 @@ class SourceCodeLeakEngine(_ProbeEngine):
                     continue
                 status, text = resp[0], resp[1] or ""
                 raw = (text or "").encode("utf-8", "ignore")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self.log_debug(f"源码泄露探测异常 {path}: {e}")
                 continue
 
@@ -265,7 +265,7 @@ class AuthEnumerationEngine(BaseEngine):
         for login_url in candidates:
             try:
                 resp = await async_get(login_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if resp is None:
                 continue
@@ -319,7 +319,7 @@ class AuthEnumerationEngine(BaseEngine):
                 data={"username": username, "password": "vlc_incorrect_xyz"},
                 session=session, timeout=settings.timeout, no_retry=True,
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
 
     async def check(

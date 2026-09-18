@@ -119,7 +119,7 @@ class APIVersionEngine(BaseEngine):
         """探测端点存活，返回 (status, 小写头字典) 或 None。"""
         try:
             resp = await async_get(url, session=session, timeout=8, no_retry=True)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         if not isinstance(resp, tuple) or len(resp) < 2:
             return None

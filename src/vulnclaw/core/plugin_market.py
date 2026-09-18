@@ -121,7 +121,7 @@ class PluginManager:
                 result = func(**payload)
                 if asyncio.iscoroutine(result):
                     await result
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"   [PluginManager] 钩子 {event_name} 异常: {exc}")
 
     def list_registered(self) -> List[str]:
@@ -200,7 +200,7 @@ def _download_plugin_zip(download_url: str, dest_path: str) -> str:
         raise DownloadError(f"下载连接失败: {download_url} - {exc}")
     except DownloadError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         raise DownloadError(f"下载异常: {download_url} - {exc}")
 
 
@@ -355,7 +355,7 @@ def list_available_plugins() -> List[Dict]:
         raise DownloadError("GitHub API 请求超时 (timeout)")
     except DownloadError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         raise DownloadError(f"GitHub API 异常: {exc}")
 
     # 兼容两种格式：

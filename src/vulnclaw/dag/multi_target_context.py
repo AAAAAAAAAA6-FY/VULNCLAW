@@ -50,7 +50,7 @@ class MultiTargetContext(DAGContext):
         except ImportError:
             logger.warning("⚠️ redis 库未安装，MultiTargetContext 降级为内存模式")
             self._redis = None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ Redis 连接失败({exc})，降级为内存模式")
             self._redis = None
 

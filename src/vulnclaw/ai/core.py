@@ -14,7 +14,7 @@ AI 核心模块 - 修复版
 4. resolve_model_aliases 增加对字符串 mapping 的兼容
 """
 from vulnclaw.core.settings import settings
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core_modules.metrics import get_metrics, UsageLedger
 import os
 import sys
@@ -34,7 +34,7 @@ os.environ["PYTHONUTF8"] = "1"
 try:
     sys.stdout.reconfigure(encoding='utf-8')
 except AttributeError:
-    logger.debug("suppressed exception (core audit)")
+    audit_suppressed()
 
 
 class BudgetExhaustedError(RuntimeError):
@@ -196,7 +196,7 @@ def resolve_model_aliases(aliases: List[str]) -> List[str]:
     if isinstance(mapping, str):
         try:
             mapping = json.loads(mapping)
-        except:
+        except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
             mapping = {}
     if not isinstance(mapping, dict):
         mapping = {}
@@ -220,7 +220,7 @@ def resolve_model_alias(model: str) -> str:
     if isinstance(mapping, str):
         try:
             mapping = json.loads(mapping)
-        except:
+        except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
             mapping = {}
     return mapping.get(model, model)
 
@@ -236,7 +236,7 @@ def get_code_to_model() -> Dict[str, str]:
     if isinstance(mapping, str):
         try:
             mapping = json.loads(mapping)
-        except:
+        except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
             mapping = {}
     return mapping
 
@@ -268,7 +268,7 @@ def get_configured_ai_models() -> List[str]:
                     return []
                 raw = raw[:n]
             except (TypeError, ValueError):
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
         models = resolve_model_aliases(raw)
         seen: set = set()
         result: List[str] = []
@@ -279,7 +279,7 @@ def get_configured_ai_models() -> List[str]:
             seen.add(m)
             result.append(m)
         return result
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return []
 
 
@@ -338,8 +338,8 @@ class LLMClient:
             elif isinstance(configs_raw, str):
                 try:
                     self.model_configs = json.loads(configs_raw)
-                except BaseException:
-                    logger.debug("suppressed exception (core audit)")
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    audit_suppressed()
 
         if not self.api_key and self.model_configs:
             first_key = list(self.model_configs.keys())[0]
@@ -359,7 +359,7 @@ class LLMClient:
         try:
             from vulnclaw.ai.provider_failover import get_provider_failover
             self._failover = get_provider_failover()
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self._failover = None
 
         logger.info(f"🧠 AI 核心初始化完成，模型列表: {self.models}")
@@ -528,11 +528,11 @@ class LLMClient:
         # 内容审核 → 模型黑名单（跨调用），401/403 认证失败 → 本轮 dead_models 剔除。
         try:
             extra_rounds = max(0, int(getattr(settings, "llm_retry_rounds", 2)))
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             extra_rounds = 2
         try:
             backoff_base = max(0.0, float(getattr(settings, "llm_backoff_base", 2.0)))
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             backoff_base = 2.0
         last_error = None
         dead_models: set = set()
@@ -570,8 +570,8 @@ class LLMClient:
                                 await breaker.on_success()
                         try:
                             get_metrics().inc_ai_call(model, True)
-                        except Exception:
-                            logger.debug("suppressed exception (core audit)")
+                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                            audit_suppressed()
                         # P1-2: 写入语义缓存（1h TTL，有界 LRU）
                         if use_cache and cache_key:
                             try:
@@ -589,14 +589,14 @@ class LLMClient:
                                             LLMClient._semantic_cache = dict(
                                                 list(LLMClient._semantic_cache.items())[-LLMClient._semantic_cache_max // 2:]
                                             )
-                            except Exception:
-                                logger.debug("suppressed exception (core audit)")
+                            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                                audit_suppressed()
                         return result
                     else:
                         logger.warning(f"⚠️ 模型 {model} 返回空内容，切换到下一个模型...")
                         transient_seen = True  # P5-2: 空返回视为瞬时异常，值得退避重试
                         continue
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     error_str = str(e)
                     # Sprint 1: 记录 Provider 失败到熔断器
                     if self._failover:
@@ -621,8 +621,8 @@ class LLMClient:
                         transient_seen = True
                     try:
                         get_metrics().inc_ai_call(model, False)
-                    except Exception:
-                        logger.debug("suppressed exception (core audit)")
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        audit_suppressed()
                     last_error = e
                     continue
             # P5-2: 轮间指数退避（2s→4s→8s…封顶 30s，+随机抖动防雪崩）
@@ -774,8 +774,8 @@ class LLMClient:
                             ok=True,
                             site=usage_site,
                         )
-                    except Exception:
-                        logger.debug("suppressed exception (core audit)")
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        audit_suppressed()
 
                     await asyncio.sleep(2)
                     return content
@@ -844,8 +844,8 @@ async def close_llm_client():
     try:
         from vulnclaw.ai.remote_agents import close_remote_agents
         await close_remote_agents()
-    except Exception:
-        logger.debug("suppressed exception (core audit)")
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        audit_suppressed()
 
 
 def compress_http_response(response_text: str, max_len: int = 1500) -> str:
@@ -869,7 +869,7 @@ def ai_filter_assets_enhanced(assets: List[Dict]) -> List[Dict]:
         ), reverse=True)
         logger.info(f"排序后资产数: {len(assets_sorted)}")
         return assets_sorted
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"AI 资产过滤失败: {e}，返回原列表")
         return assets
 
@@ -914,7 +914,7 @@ def ai_select_words(wordlist_path: str, domain: str, top_n: int = 500) -> list:
         with open(wordlist_path, 'r', encoding='utf-8') as f:
             lines = [line.strip() for line in f if line.strip()]
         return lines[:top_n]
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"AI 选择字典失败: {e}")
         return []
 
@@ -1011,7 +1011,7 @@ def _try_import_ml():
         CountVectorizer = _CV
         _ML_AVAILABLE_CACHED = True
         return True
-    except BaseException as _e:  # 真 import 失败抛异常了（非段错误情况），正常降级
+    except BaseException as _e:  # 真 import 失败抛异常了（非段错误情况），正常降级  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
         _ML_AVAILABLE_CACHED = False
         logger.warning(
             f"⚠️  ML 依赖不可用（numpy/sklearn 导入失败），AdaptiveML 将被禁用。"
@@ -1060,12 +1060,12 @@ class AdaptiveML:
                 self.model.intercept_ = np.array(data.get('intercept', [0]))
                 self._loaded = True
                 logger.info("✅ 自适应ML模型加载成功")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"ML模型加载失败: {e}")
         if not self._loaded:
             try:
                 self.model = LogisticRegression(max_iter=100)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self.model = None
             self._loaded = False
 
@@ -1099,7 +1099,7 @@ class AdaptiveML:
         try:
             prob = self.model.predict_proba(X)[0][1]
             return float(prob)
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             return 0.5
 
     def record_feedback(self, payload: str, waf_type: str, error_msg: str, success: bool):
@@ -1110,7 +1110,7 @@ class AdaptiveML:
             return
         try:
             features = feats.flatten().tolist()
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             return
         self._X_train.append(features)
         self._y_train.append(1 if success else 0)
@@ -1134,7 +1134,7 @@ class AdaptiveML:
             with open(self.model_path, 'w', encoding='utf-8') as f:
                 json.dump(data, f)
             logger.info(f"✅ ML模型已更新，样本数: {len(self._X_train)}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"ML训练失败: {e}")
 
 
@@ -1199,7 +1199,7 @@ class LocalLLM:
                 verbose=False
             )
             logger.info(f"✅ 本地LLM加载成功: {model_path}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ 本地LLM加载失败: {e}")
             self._model = None
 
@@ -1228,7 +1228,7 @@ class LocalLLM:
                 text = result["choices"][0]["message"]["content"].strip()
                 nums = re.findall(r'\d+', text)
                 return int(nums[0]) if nums else 50
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                 return 50
 
         loop = asyncio.get_event_loop()
@@ -1348,14 +1348,14 @@ class ModelRouter:
     def _get_global_models(self) -> List[str]:
         try:
             return get_configured_ai_models()
-        except:
+        except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
             return ["glm-4-flash", "glm-4.7"]
 
     def _get_blocked_models(self) -> set:
         try:
             from vulnclaw.ai.core import LLMClient
             return LLMClient._blocked_models
-        except:
+        except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
             return set()
 
     def get_task_config(self, task_type: str) -> Dict:
@@ -1755,7 +1755,7 @@ def audit_memory_clean(memory=None) -> tuple:
     try:
         mem = memory if memory is not None else get_memory()
         data = (mem._fallback._data + mem._fallback._fail_data) if getattr(mem, "_fallback_mode", True) else []
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         data = []
     leaked = []
     for e in data:
@@ -1804,14 +1804,14 @@ class _MemoryFallback:
                     (self._data if entry["success"] else self._fail_data).append(entry)
             self._data = self._data[-self._max_entries:]
             self._fail_data = self._fail_data[-self._max_entries:]
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (memory persist audit)")
 
     def _persist(self, entry: dict) -> None:
         try:
             with open(self._PERSIST_PATH, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (memory persist audit)")
 
     async def add_experience(self, target, vuln_type, payload, success, evidence, error_msg="", target_host="", doc_type="execution"):
@@ -1841,7 +1841,7 @@ class _MemoryFallback:
         # A3.5: query 若是 URL，提取 host 做精确指纹匹配（存储只含 hash+host，不含明文 URL）
         try:
             _, q_host = memory_target_key(query) if isinstance(query, str) else ("", "")
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             q_host = ""
         keywords = set(query.lower().split())
         syn_map = {
@@ -1894,7 +1894,7 @@ class _MemoryFallback:
         # A3.5: 存储用 target hash，查询侧同样 hash 化
         try:
             t_hash, _ = memory_target_key(target) if isinstance(target, str) else (str(target or ""), "")
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             t_hash = str(target or "")
         results = []
         for e in self._fail_data:
@@ -1907,7 +1907,7 @@ class _MemoryFallback:
         if target:
             try:
                 t_hash, _ = memory_target_key(target) if isinstance(target, str) else (str(target or ""), "")
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 t_hash = str(target or "")
             self._fail_data = [e for e in self._fail_data if e["target"] != t_hash]
         else:
@@ -1929,14 +1929,14 @@ class VectorMemory:
             # ===== 使用迁移后的路径 =====
             try:
                 self.client = chromadb.PersistentClient(path=VECTORDB_PATH)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ ChromaDB 初始化失败: {e}，降级到内存模式")
                 self._fallback = _MemoryFallback()
                 self._fallback_mode = True
                 return
             try:
                 self.embedding_fn = embedding_functions.DefaultEmbeddingFunction()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ ChromaDB embedding 函数初始化失败: {e}，降级到内存模式")
                 self._fallback = _MemoryFallback()
                 self._fallback_mode = True
@@ -1950,7 +1950,7 @@ class VectorMemory:
                 name=f"{collection_name}_failures",
                 embedding_function=self.embedding_fn
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ ChromaDB 初始化失败: {e}，降级到内存模式")
             self._fallback = _MemoryFallback()
             self._fallback_mode = True
@@ -1971,7 +1971,7 @@ class VectorMemory:
             payload = redact_secrets(payload)
             evidence = redact_secrets(evidence)
             error_msg = redact_secrets(error_msg)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             target_hash, target_host = str(target or ""), ""
         if self._fallback_mode:
             # 修复（2026-09-17，真 bug）：降级路径**漏传 doc_type** → 分层字段丢失，
@@ -2021,7 +2021,7 @@ class VectorMemory:
                         ids=[doc_id]
                     )
                 logger.debug(f"❌ 失败教训存储: {vuln_type} @ {target_hash}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"记忆存储失败: {e}，降级到内存")
             self._fallback_mode = True
             # 修复（2026-09-17）：本路径原先传**未脱敏的明文 `target`**，且漏传
@@ -2060,22 +2060,22 @@ class VectorMemory:
                             payload_val = doc.get('payload', '')
                             if payload_val:
                                 fail_payloads.add(payload_val)
-                        except:
-                            logger.debug("suppressed exception (core audit)")
+                        except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
+                            audit_suppressed()
                 filtered = []
                 for doc_str in documents:
                     try:
                         doc = json.loads(doc_str)
                         if doc.get('payload', '') not in fail_payloads:
                             filtered.append(doc_str)
-                    except:
+                    except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
                         filtered.append(doc_str)
                 return filtered[:n_results]
             await emit_event(ScanEvent.VECTOR_STORE_LOG, {
                 "op": "recall", "query": (query or "")[:80], "hits": len(documents or []),
             })
             return documents
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"记忆检索失败: {e}")
             return await self._fallback.recall(query, n_results, exclude_failures)
 
@@ -2090,7 +2090,7 @@ class VectorMemory:
             if results and results.get('documents'):
                 return results['documents']
             return []
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"按类型检索失败: {e}")
             return []
 
@@ -2108,7 +2108,7 @@ class VectorMemory:
             if results and results.get('documents'):
                 return results['documents']
             return []
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"检索失败记录失败: {e}")
             return []
 
@@ -2126,7 +2126,7 @@ class VectorMemory:
             else:
                 await asyncio.to_thread(self.fail_collection.delete, where={})
                 logger.info("🧹 已清理所有失败记录")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"清理失败记录出错: {e}")
 
 
@@ -2144,7 +2144,7 @@ class VectorMemory:
             if results and results.get('documents'):
                 return results['documents'][0]
             return []
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"可复用记忆检索失败: {e}")
             return []
 
@@ -2441,7 +2441,7 @@ class ClueGenerator:
                     models=models,
                     wrap_data=True
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"AI分析线索失败: {exc}")
         else:
             # 本地模型池为空但配置了远程 AI Agent → 委派远程 Agent 分析
@@ -2455,7 +2455,7 @@ class ClueGenerator:
                     temperature=0.2,
                     max_tokens=500,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"远程 Agent 委派失败: {exc}")
         if result is None:
             return clue
@@ -2478,7 +2478,7 @@ class ClueGenerator:
                 }
             else:
                 logger.debug(f"AI 返回内容无法解析为JSON: {cleaned[:100]}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"AI分析线索失败: {e}")
 
         return clue

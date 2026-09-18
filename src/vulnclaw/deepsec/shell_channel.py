@@ -157,7 +157,7 @@ class ShellChannel:
 
             return output
 
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ [ShellChannel] 命令执行失败: {exc}")
             return ""
 
@@ -183,7 +183,7 @@ class ShellChannel:
                 if test_str in resp.get("text", ""):
                     logger.info(f"🖥️ [ShellChannel] 有效分隔符: {sep}")
                     return sep
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
 
         logger.warning("⚠️ [ShellChannel] 未找到有效分隔符，使用默认 ;")

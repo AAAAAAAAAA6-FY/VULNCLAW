@@ -17,7 +17,7 @@ import time
 from collections import defaultdict, deque
 from typing import Any, Dict, List, Optional
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.context import get_scan_context
 from vulnclaw.core.utils import async_get, build_attack_url
 from vulnclaw.core.auth.session_manager import get_session_manager
@@ -248,7 +248,7 @@ class ReActAgent:
             _safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(target))[:80] or "target"
             self._audit_path = os.path.join(_d, f"{_safe}_{int(time.time())}.jsonl")
         except Exception:  # noqa: BLE001
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
         # A2.1: 角色化子 Agent——窄 prompt + 窄工具集（未知角色/未配置则保持全工具集）
         self.role = str(role or "").strip().lower()
@@ -726,7 +726,7 @@ class ReActAgent:
             resp = await async_get(self.target, session=self.session, timeout=settings.request_timeout)
             status, text, headers = resp
             self.context.tech_stack = self._detect_tech_stack(headers, text)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"侦察请求失败: {e}")
             status = 0
             text = ""
@@ -841,7 +841,7 @@ class ReActAgent:
             with open(self._audit_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
         except Exception:  # noqa: BLE001
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
     async def _think(self, observation: Dict) -> str:
         params_info = observation.get('params', [])
@@ -940,7 +940,7 @@ class ReActAgent:
             self._mark_budget_exhausted()
             logger.warning("⚠️ 思考预算超限：压缩历史后转本地默认决策")
             return "继续使用常见漏洞检测工具探索目标。"
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"思考失败: {e}")
             return "继续使用常见漏洞检测工具探索目标。"
 
@@ -1144,7 +1144,7 @@ class ReActAgent:
                 self._mark_budget_exhausted()
                 logger.warning("⚠️ 决策预算超限：压缩历史后走本地智能降级")
                 break
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"决策失败 (尝试 {attempt + 1}/2): {e}")
                 if attempt == 0:
                     continue
@@ -1310,7 +1310,7 @@ class ReActAgent:
                         self._param_fail_count[param] = max(0, self._param_fail_count[param] - 1)
 
             return result
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"❌ 工具执行失败: {e}")
             return {"error": str(e)}
 
@@ -1443,7 +1443,7 @@ class ReActAgent:
 
         try:
             from vulnclaw.ai.remote_agents import delegate_analysis
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[外询] remote_agents 导入失败，回退本地逻辑: {exc}")
             return {"info": "外部专家不可用，按本地经验继续", "type": "expert_unavailable"}
 
@@ -1580,7 +1580,7 @@ class ReActAgent:
                         from vulnclaw.growth.feedback_ledger import get_feedback_ledger
                         get_feedback_ledger().absorb_finding(
                             f, verdict="confirm", target=self.target)
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         logger.debug("suppressed exception (growth ledger audit)")
                     tool_name = action.get("tool", "unknown")
                     logger.debug(f"📖 记忆已记录: {f.get('type')} (工具: {tool_name})")
@@ -1704,7 +1704,7 @@ class ReActAgent:
         try:
             self._compress_history(keep_last=2)
         except Exception:  # noqa: BLE001
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
     def _skills_context(self, params: List[str] = None, max_chars: int = 900) -> str:
         """P6-1: 按上下文（技术栈/参数/已发现漏洞类型/角色）选取 skills 知识包注入 prompt。
@@ -1762,7 +1762,7 @@ class ReActAgent:
             for key, value in (payload or {}).items():
                 self.blackboard.publish(key, value)
         except Exception:  # noqa: BLE001
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
     # ---------------- A4: 上下文管理 ----------------
     def _global_context(self) -> str:
@@ -1974,7 +1974,7 @@ class PayloadGenerator:
                     if isinstance(p, str) and p != context and len(p) > 2:
                         filtered.append(p)
                 return filtered[:3] if filtered else [context]
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"AI Payload生成失败: {e}")
 
         variants = [context]
@@ -2122,8 +2122,8 @@ def _tool_capability(tool_name: str) -> tuple:
         eng = get_engine_by_name(tool_name)
         if eng is not None:
             has_scan, has_check = engine_capability(eng)
-    except Exception:
-        logger.debug("suppressed exception (core audit)")
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        audit_suppressed()
     _TOOL_CAP_CACHE[tool_name] = (has_scan, has_check)
     return has_scan, has_check
 
@@ -2150,7 +2150,7 @@ class AgentNode:
             from vulnclaw.ai.core import get_llm_client
             if getattr(settings, "ai_mode", 1):
                 self.llm = get_llm_client()
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self.llm = None
 
     async def run(self, target: str, session) -> List[Dict]:
@@ -2165,7 +2165,7 @@ class AgentNode:
                 if isinstance(ep, str) and ep != target:
                     _, ep_full, ep_params = _parse_target(ep)
                     targets.append((ep, ep_full, ep_params))
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
 
         # P6-1: skills 知识包靶向补工具——按上下文（参数名/焦点/已发现漏洞类型/角色）
@@ -2192,7 +2192,7 @@ class AgentNode:
                 if (_t in TOOL_REGISTRY and _t not in tool_names
                         and len(tool_names) < len(self.tools) + 3):
                     tool_names.append(_t)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
 
         findings: List[Dict] = []
@@ -2213,7 +2213,7 @@ class AgentNode:
                                 continue
                             f = await self._call(tool_name, target=full, param=p, session=session)
                             findings = self._merge(findings, f)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"[AgentNode {self.addr}] 工具 {tool_name} 失败: {e}")
 
         if findings:
@@ -2235,7 +2235,7 @@ class AgentNode:
         from vulnclaw.core.scanner import run_engine
         try:
             res = await run_engine(tool_name, target=target or None, param=param or None, session=session)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[AgentNode {self.addr}] run_engine({tool_name}) 跳过: {e}")
             return []
         return self._extract(res)
@@ -2306,7 +2306,7 @@ class AgentCoordinator:
         try:
             from vulnclaw.ai.core import get_memory
             return get_memory()
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
 
     async def recall_memory(self, n_results: int = 5) -> Dict:
@@ -2331,7 +2331,7 @@ class AgentCoordinator:
             for raw in recalled:
                 try:
                     entry = json.loads(raw) if isinstance(raw, str) else (raw or {})
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     continue
                 if not isinstance(entry, dict):
                     continue
@@ -2355,14 +2355,14 @@ class AgentCoordinator:
                         "samples": out["samples"],
                     }
                 })
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
             self._memory_recall = out
             logger.info(
                 f"🧠 [CoordinatorMemory] 召回 {out['recalled']} 条历史经验，"
                 f"高发类型={out['vuln_types'][:3]}"
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[CoordinatorMemory] 召回失败（忽略）: {e}")
         return out
 
@@ -2398,7 +2398,7 @@ class AgentCoordinator:
                 written += 1
             if written:
                 logger.info(f"🧠 [CoordinatorMemory] 沉淀 {written} 条多 agent 经验")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[CoordinatorMemory] 沉淀失败（忽略）: {e}")
         return written
 
@@ -2413,7 +2413,7 @@ class AgentCoordinator:
                 plan = await self._llm_plan_roles(roles)
                 if plan:
                     roles = plan
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"[Coordinator] LLM 编排失败，使用默认角色集: {e}")
 
         # 两波并发：先跑 recon（知识生产者，写入共享黑板端点/漏洞），
@@ -2580,14 +2580,14 @@ class AgentCoordinator:
             ob = getattr(orchestrator, "blackboard", None)
             if ob is not None and hasattr(ob, "publish"):
                 ob.publish("agent_coordinator_knowledge", self.snapshot.blackboard.digest())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ [AgentCoordinator] bridge_into 失败（不影响主链路）: {e}")
 
     async def _llm_plan_roles(self, roles: List[str]) -> Optional[List[str]]:
         try:
             from vulnclaw.ai.core import get_llm_client
             client = get_llm_client()
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         # T12: 收口到注册表（orchestrator.roles / .system），逐字保留、只换引用。
         prompt = _prompt(
@@ -2607,7 +2607,7 @@ class AgentCoordinator:
             data = json.loads(resp)
             if isinstance(data, list) and data:
                 return [str(x) for x in data if str(x) in roles]
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         return None
 

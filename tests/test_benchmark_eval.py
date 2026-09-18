@@ -339,7 +339,7 @@ def _purge_scripts_pycache():
     if p.exists():
         try:
             shutil.rmtree(p, ignore_errors=True)
-        except (Exception, SystemExit):  # IDE safe-delete 钩子会抛 SystemExit，兜底
+        except (Exception, SystemExit):  # IDE safe-delete 钩子会抛 SystemExit，兜底  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
 
 

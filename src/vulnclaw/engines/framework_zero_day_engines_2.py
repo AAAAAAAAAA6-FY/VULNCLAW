@@ -81,7 +81,7 @@ class ShiroRememberMeEngine(BaseEngine):
                         'status_code': status2,
                         'recommendation': '升级 Shiro 至安全版本并更换强随机密钥',
                     })
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self.log_debug(f"Shiro 指纹扫描异常: {e}")
         return findings
 
@@ -118,7 +118,7 @@ class SpringCloudGatewayEngine(BaseEngine):
             probe_url = base + path
             try:
                 resp = await async_get(probe_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if not resp or resp[0] != 200:
                 continue
@@ -162,7 +162,7 @@ class ContainerPlatformExposureEngine(BaseEngine):
         parsed = __import__("urllib.parse", fromlist=["urlparse"]).urlparse(base)
         try:
             api_base = f"{parsed.scheme}://{parsed.netloc}"
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             api_base = base
 
         # Docker Registry v2：/v2/ 返回 200 + Docker-Distribution-Api-Version 头
@@ -186,7 +186,7 @@ class ContainerPlatformExposureEngine(BaseEngine):
                         'recommendation': '对 Registry 启用认证与 TLS，限制 Docker-Distribution-Api-Version 暴露',
                     })
                     return findings
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
         # Kubernetes API Server：/version 返回 JSON 含 gitVersion
@@ -205,7 +205,7 @@ class ContainerPlatformExposureEngine(BaseEngine):
                         'recommendation': '对 kube-apiserver 启用认证 + RBAC，并仅内网/受信网络访问',
                     })
                     return findings
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         return findings
 
@@ -243,7 +243,7 @@ class AdminConsoleExposureEngine(BaseEngine):
             probe_url = base + path
             try:
                 resp = await async_get(probe_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if not resp:
                 continue
@@ -318,7 +318,7 @@ class CloudAndContainerExposureEngine(BaseEngine):
         try:
             parsed = __import__("urllib.parse", fromlist=["urlparse"]).urlparse(base)
             api_base = f"{parsed.scheme}://{parsed.netloc}"
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             api_base = base
 
         # 1) kubelet / etcd 端点探测（非本地才有意义）
@@ -337,14 +337,14 @@ class CloudAndContainerExposureEngine(BaseEngine):
                         findings.append(self._mk(api_base + suffix, label, "High"))
                     elif suffix in ("/manage", "/health") and (self.ETCD_RE.search(text) or "etcd" in text.lower()):
                         findings.append(self._mk(api_base + suffix, label, "High"))
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     continue
 
         # 2) 云元数据各厂商 + IMDSv2（仅从外网目标探测，本地/内网高度保留）
         host = ""
         try:
             host = __import__("urllib.parse", fromlist=["urlparse"]).urlparse(api_base).hostname or ""
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         is_local = (not host) or any(x in host for x in ("localhost", "127."))
         if not is_local:
@@ -360,7 +360,7 @@ class CloudAndContainerExposureEngine(BaseEngine):
                     if resp[0] in (400, 401):
                         # 存在但需凭证：若 400 且无 IMDSv2 令牌头，提示 v2 未强制
                         findings.append(self._mk(meta_url, label+"存在(需令牌/IMDSv2)", "Medium"))
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     continue
             # IMDSv2 阻断验证：AWS v2 需 x-aws-ec2-metadata-token-ttl-seconds 头
             try:
@@ -371,7 +371,7 @@ class CloudAndContainerExposureEngine(BaseEngine):
                         findings.append(self._mk(
                             "http://169.254.169.254/latest/api/token",
                             "IMDSv2 令牌接口可用(建议确认已强制v2)", "Info"))
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
 
         # 3) 去重（与既有 registry/k8s /version 引擎按 url 去重）

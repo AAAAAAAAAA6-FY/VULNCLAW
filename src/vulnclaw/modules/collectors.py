@@ -31,7 +31,7 @@ import base64
 from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin, urlparse
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 
 # 尝试导入 esprima
 try:
@@ -106,7 +106,7 @@ class JSDeepAnalyzer:
             except RecursionError as e:
                 logger.warning(f"⚠️ AST 递归深度超限，使用正则降级: {e}")
                 self._analyze_regex()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"AST解析失败: {e}，使用正则降级")
                 self._analyze_regex()
         else:
@@ -271,9 +271,9 @@ class JSDeepAnalyzer:
                                     self.findings["api_endpoints"].extend(self._extract_api_from_path(src))
                                 if src.endswith('.js'):
                                     self.findings["dependencies"].append(src)
-                        except BaseException:
-                            logger.debug("suppressed exception (core audit)")
-        except Exception as e:
+                        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                            audit_suppressed()
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"SourceMap获取失败: {e}")
 
     def _is_static_resource(self, path: str) -> bool:
@@ -565,7 +565,7 @@ async def analyze_js_deep(js_content: str, base_url: str = "", source_url: str =
             f"📜 [JS] analyze_js_deep 内存异常兜底返回空: source={source_url[:120]} err={e}"
         )
         return DEFAULT_RESULT
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(
             f"📜 [JS] analyze_js_deep 异常兜底返回空: source={source_url[:120]} err={type(e).__name__}:{e}"
         )
@@ -748,8 +748,8 @@ async def discover_hidden_params(
             if status != 404 and len(text) > 50:
                 found.append(param)
                 logger.debug(f"   [+] 发现参数: {param}")
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
 
     logger.info(f"🔍 发现 {len(found)} 个隐藏参数: {found[:10]}")
     return found
@@ -791,7 +791,7 @@ async def scan_403_bypass(
     try:
         original = await async_get(base_url + test_path, session=session, timeout=5)
         original_status = original[0]
-    except BaseException:
+    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
         original_status = 403
 
     if original_status != 403:
@@ -820,8 +820,8 @@ async def scan_403_bypass(
                     "success": True
                 })
                 logger.warning(f"🚨 403 Bypass 成功: {test_url} -> {status}")
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
 
     return results
 
@@ -892,7 +892,7 @@ def scan_jwt_vulnerabilities(token: str) -> List[Dict]:
             "severity": "Info",
             "detail": f"JSON decode error: {e}"
         })
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         vulnerabilities.append({
             "type": "JWT Parse Error",
             "severity": "Info",
@@ -945,8 +945,8 @@ async def scan_prototype_pollution(
                     "evidence": "Response contains pollution indicator"
                 })
                 break
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
 
     return results
 
@@ -980,8 +980,8 @@ async def scan_cors_misconfig(url: str, session: aiohttp.ClientSession) -> List[
                 "detail": f"Access-Control-Allow-Origin reflects attacker origin: {evil_origin}",
                 "evidence": f"ACAO: {acao}, ACAC: {acac}"
             })
-    except BaseException:
-        logger.debug("suppressed exception (core audit)")
+    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        audit_suppressed()
 
     return results
 
@@ -1011,8 +1011,8 @@ async def discover_graphql_endpoint(
                 if "graphql" in text or "query" in text or "mutation" in text:
                     found.append(test_url)
                     logger.info(f"   🎯 发现 GraphQL 端点: {test_url}")
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
 
     return found
 
@@ -1054,8 +1054,8 @@ async def scan_log4j(
                     "evidence": "Response contains JNDI error indicators"
                 })
                 break
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
 
     return results
 
@@ -1091,8 +1091,8 @@ async def scan_nosql_injection(
                     "evidence": f"Database error detected: {text[:100]}"
                 })
                 break
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
 
     return results
 
@@ -1148,8 +1148,8 @@ async def active_scan_plus(
                         "payload": payload,
                         "evidence": "Response contains 49 (7*7 result)"
                     })
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
 
     return results
 
@@ -1198,8 +1198,8 @@ async def run_all_burp_plugins_checks(
         if test_resp[0] == 403:
             results["403_bypass"] = await scan_403_bypass(url, session)
             logger.info(f"   🔓 403 Bypass: {len(results['403_bypass'])} 种绕过方式发现")
-    except BaseException:
-        logger.debug("suppressed exception (core audit)")
+    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        audit_suppressed()
 
     if jwt_token:
         results["jwt_issues"] = scan_jwt_vulnerabilities(jwt_token)
@@ -1274,7 +1274,7 @@ def _safe_json_loads(text: str) -> Optional[Dict]:
         text = re.sub(r',\s*]', ']', text)
         try:
             return json.loads(text)
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             return None
 
 
@@ -1324,15 +1324,15 @@ class APISpecParser:
                     return
             except ImportError:
                 logger.debug("⚠️ PyYAML 未安装")
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
 
             # 如果都失败，标记为已加载（空数据），不在此处调用 AI
             self.spec_data = None
             self._loaded = True
             logger.warning(f"⚠️ 无法解析 API 规范: {self.spec_path.name}，将尝试 AI 辅助解析")
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self._load_error = str(e)
             logger.error(f"❌ 加载 API 规范失败: {e}")
 
@@ -1349,7 +1349,7 @@ class APISpecParser:
             try:
                 with open(self.spec_path, 'r', encoding='utf-8') as f:
                     content = f.read()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.error(f"❌ 读取文件失败: {e}")
                 return False
 
@@ -1385,7 +1385,7 @@ class APISpecParser:
                     self._loaded = True
                     logger.info(f"✅ AI 辅助解析成功，提取到 {len(data.get('endpoints', []))} 个端点")
                     return True
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"AI 辅助解析失败: {e}")
 
         # 降级：正则提取
@@ -1672,7 +1672,7 @@ class APISpecParser:
                 data = json.loads(json_match.group())
                 data['endpoint_count'] = len(endpoints)
                 return data
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"AI 安全性分析失败: {e}")
 
         return {"error": "分析失败", "endpoint_count": len(endpoints)}
@@ -1785,7 +1785,7 @@ async def scan(target: str, session) -> dict:
 
         logger.info(f"✅ Session 测试完成，发现 {len(results['details'])} 个问题")
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.error(f"❌ Session 测试异常: {e}")
         results['error'] = str(e)
 

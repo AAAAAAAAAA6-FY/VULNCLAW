@@ -82,7 +82,7 @@ class XPathInjectionEngine(BaseEngine):
                 if resp is None:
                     continue
                 status, text = resp[0], resp[1] or ""
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self.log_debug(f"XPath 检测异常 {param}: {e}")
                 continue
 
@@ -201,7 +201,7 @@ class SSIInjectionEngine(BaseEngine):
                         'recommendation': '禁用/剥离用户输入中的 SSI 指令，或关闭 SSI 解析',
                     }
                     return enrich_finding(finding)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self.log_debug(f"SSI Token 验证异常: {e}")
 
         payloads = self.reorder_payloads_by_param(param, max_count=7)
@@ -212,7 +212,7 @@ class SSIInjectionEngine(BaseEngine):
                 if resp is None:
                     continue
                 status, text = resp[0], resp[1] or ""
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self.log_debug(f"SSI 检测异常 {param}: {e}")
                 continue
 
@@ -319,7 +319,7 @@ class PrototypePollutionEngine(BaseEngine):
                     if resp is None:
                         continue
                     status, text = resp[0], resp[1] or ""
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     self.log_debug(f"原型污染检测异常 {param}: {e}")
                     continue
 
@@ -346,7 +346,7 @@ class PrototypePollutionEngine(BaseEngine):
                     session=session, timeout=settings.timeout, no_retry=True,
                 )
                 status = resp[0] if resp else 0
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self.log_debug(f"原型污染(JSON)检测异常: {e}")
                 continue
             # JSON 注入难以在响应直接回显，依赖落地验证（二次请求看 marker 是否泄漏）
@@ -398,7 +398,7 @@ class PrototypePollutionEngine(BaseEngine):
         for p in probes:
             try:
                 resp = await async_get(p, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if not resp:
                 continue
@@ -443,7 +443,7 @@ class PrototypePollutionEngine(BaseEngine):
                         patterns.append(str(it["pattern"]))
                     elif isinstance(it, str) and it.strip():
                         patterns.append(it.strip())
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             patterns = []
         if not patterns:
             patterns = list(self.PP_VULNERABLE_FINGERPRINTS)
@@ -461,7 +461,7 @@ class PrototypePollutionEngine(BaseEngine):
     async def _detect_gadget_fingerprint(self, url: str, session) -> Optional[str]:
         try:
             resp = await async_get(url, session=session, timeout=settings.timeout, no_retry=True)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         if not resp or len(resp) < 3:
             return None
@@ -576,7 +576,7 @@ class JSONPHijackingEngine(BaseEngine):
                         'evidence': evidence + '，未检出敏感字段，请人工确认返回内容敏感性与 Referer 校验',
                         'recommendation': '确认 JSONP 返回内容是否敏感，如敏感则禁用 JSONP 或做 Referer 校验',
                     })
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[{self.name}] JSONP 检测异常: {e}")
         return findings
 
@@ -614,7 +614,7 @@ class JSONPHijackingEngine(BaseEngine):
                                       "not allowed", "access denied", "csrf")):
                 return False
             return None
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[{self.name}] 跨域校验探测异常: {e}")
             return None
 
@@ -691,7 +691,7 @@ class CssExfiltrationEngine(BaseEngine):
             if resp is None:
                 return None
             status, text = resp[0], resp[1] or ""
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self.log_debug(f"CSS 外泄检测异常 {param}: {e}")
             return None
 

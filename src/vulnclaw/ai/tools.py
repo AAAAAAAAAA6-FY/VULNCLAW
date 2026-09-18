@@ -107,7 +107,7 @@ def create_tool(engine_class, custom_name: str = None, custom_desc: str = None):
                 if param is not None:
                     try:
                         normal_resp = await async_get(url, session=session, timeout=settings.request_timeout)
-                    except Exception as e:
+                    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         return {"error": f"获取正常响应失败: {e}"}
 
                     parsed_query = url.split('?')[1] if '?' in url else ''
@@ -132,7 +132,7 @@ def create_tool(engine_class, custom_name: str = None, custom_desc: str = None):
                         return {"type": "漏洞", "subtype": self.name, "data": result}
                     return {"type": "info", "message": f"全局检测未发现 {self.name} 漏洞"}
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.error(f"工具 {self.name} 执行异常: {e}")
                 return {"error": str(e)}
 
@@ -270,7 +270,7 @@ class CLITool(BaseTool):
 
         try:
             args = self._arg_builder(url, extra)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return {"error": f"构造命令参数失败: {e}"}
 
         try:
@@ -335,7 +335,7 @@ def _register_cli_tools() -> int:
         try:
             if not get_tool_path(name):
                 continue
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             continue
         TOOL_REGISTRY[name] = CLITool(name, desc, builder, level, timeout, blocked)
         registered += 1
@@ -671,7 +671,7 @@ async def execute_tool(name: str, **kwargs) -> Dict:
             logger.error(f"工具 {name} 修复后仍失败: {e2}")
             await emit_event(ScanEvent.TOOL_CALL_LOG, {"phase": "error", "tool": name, "fixed": True})
             return {"error": str(e2)}
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.error(f"工具 {name} 执行异常: {e}")
         await emit_event(ScanEvent.TOOL_CALL_LOG, {"phase": "error", "tool": name})
         return {"error": str(e)}

@@ -87,7 +87,7 @@ class ParsingShadowEngine(BaseEngine):
             return await self._check_auth_semantic(url, param, parsed_query, session)
         except asyncio.CancelledError:
             raise
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[parsing_shadow] check 异常: {e}")
             return None
 
@@ -101,7 +101,7 @@ class ParsingShadowEngine(BaseEngine):
                     findings.append(each)
         except asyncio.CancelledError:
             raise
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[parsing_shadow] scan 异常: {e}")
         return findings
 
@@ -120,7 +120,7 @@ class ParsingShadowEngine(BaseEngine):
             qs = parse_qs(query or "")
             vals = qs.get(param)
             return vals[0] if vals else ""
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return ""
 
     async def _check_auth_semantic(self, url, param, parsed_query, session) -> Optional[Dict]:
@@ -128,7 +128,7 @@ class ParsingShadowEngine(BaseEngine):
 
         try:
             other = parse_qs(parsed_query or "")
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             other = {}
         other_pairs = [(k, v) for k, v in self._flatten(other) if k != param]
 
@@ -182,7 +182,7 @@ class ParsingShadowEngine(BaseEngine):
         try:
             diff_neg, _ = self.has_response_diff(neg, (vstatus, vtext, {}), threshold=0.20)
             diff_pos, _ = self.has_response_diff(pos, (vstatus, vtext, {}), threshold=0.25)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("[parsing_shadow] 差异计算异常（suppressed）")
             diff_neg = diff_pos = False
 
@@ -322,7 +322,7 @@ class ParsingShadowEngine(BaseEngine):
             resp = await async_get(full, session=session, timeout=10, no_retry=True)
         except asyncio.CancelledError:
             raise
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[parsing_shadow] 请求异常 {full}: {e}")
             return None
         if not isinstance(resp, tuple) or len(resp) < 2:

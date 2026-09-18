@@ -106,7 +106,7 @@ class AIAuditor:
         except asyncio.TimeoutError:
             logger.warning("⚠️ [AIAuditor] LLM 审计超时，保留全部发现")
             return batch, []
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ [AIAuditor] LLM 审计异常: {exc}，保留全部发现")
             return batch, []
 

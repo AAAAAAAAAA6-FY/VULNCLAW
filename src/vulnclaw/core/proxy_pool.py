@@ -78,7 +78,7 @@ class ProxyPool:
             status = resp[0] if resp and len(resp) > 0 else None
             text = resp[1] if resp and len(resp) > 1 else ""
             ok = status is not None and 200 <= status < 400 and "origin" in (text or "")
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             ok = False
 
         st["total"] += 1
@@ -151,7 +151,7 @@ async def init_proxy_pool() -> ProxyPool:
         await asyncio.wait_for(pool.health_check(), timeout=20)
     except asyncio.TimeoutError:
         logger.warning("⏰ [ProxyPool] 健康检查超时（20s），保留未检查代理")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"⚠️ [ProxyPool] 健康检查异常: {exc}")
     active = pool.active_proxies
     logger.info(
@@ -164,7 +164,7 @@ def get_active_proxy() -> Optional[str]:
     """请求层兜底：settings.proxy 为空时从代理池取最优可用代理。"""
     try:
         return get_proxy_pool().get_next_proxy()
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return None
 
 

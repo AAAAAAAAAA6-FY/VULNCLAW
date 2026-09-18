@@ -8,7 +8,7 @@
 import asyncio
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from .graph import (
     DAG,
     DAGNode,
@@ -151,7 +151,7 @@ class DAGScheduler:
                 try:
                     await self._dashboard_task
                 except asyncio.CancelledError:
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
 
     async def _run_loop(self) -> Dict[str, Any]:
         pending: Dict[str, asyncio.Task] = {}
@@ -194,8 +194,8 @@ class DAGScheduler:
                             task.result()
                         except asyncio.CancelledError:
                             logger.debug("node task cancelled (C1)")
-                        except Exception:
-                            logger.debug("suppressed exception (core audit)")
+                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                            audit_suppressed()
                         break
 
             await asyncio.sleep(0.01)
@@ -516,7 +516,7 @@ class DAGScheduler:
                 record["skipped_by"] = skipped_by
             write_dead_letter(self.scan_id, record)
             self._dlq_written += 1
-        except Exception as _dlq_err:
+        except Exception as _dlq_err:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"💀 [DLQ] 写入死信失败: {_dlq_err}")
 
     async def _handle_failure(self, node: DAGNode, node_id: str,
@@ -549,8 +549,8 @@ class DAGScheduler:
             if self._context is not None:
                 try:
                     await self._context.record_node_retry(node_id)
-                except Exception:
-                    logger.debug("suppressed exception (core audit)")
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    audit_suppressed()
             return
 
         if not is_retryable(reason):
@@ -651,7 +651,7 @@ class DAGScheduler:
             await self._handle_failure(node, node_id, e, "timeout")
             return None
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             await self._handle_failure(node, node_id, e, classify_failure(e))
             return None
 

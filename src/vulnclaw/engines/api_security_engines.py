@@ -115,7 +115,7 @@ class APISecurityEngine(BaseEngine):
                 status = resp.status
 
             return status in (200, 400) and ("__typename" in text or "data" in text)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return False
 
     async def _discover_graphql_endpoints(self, base_url: str, session) -> List[str]:
@@ -146,7 +146,7 @@ class APISecurityEngine(BaseEngine):
                     status = resp.status
                 if status in (200, 401, 403):
                     urls.append(url)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
 
         return urls
@@ -168,7 +168,7 @@ class APISecurityEngine(BaseEngine):
                 "Retry-After",
             ]
             return any(h in headers for h in rate_limit_headers)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return False
 
     async def _test_graphql_alias_dos(self, endpoint: str, session) -> Optional[Dict]:
@@ -260,7 +260,7 @@ class APISecurityEngine(BaseEngine):
                     "suggestion": "启用速率限制，设置合理的并发阈值",
                 }
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"速率限制检测异常: {e}")
 
         return None
@@ -304,7 +304,7 @@ class APISecurityEngine(BaseEngine):
                     "suggestion": "在 JWT 中添加 jti 字段，设置合理的过期时间",
                 }
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"JWT 重放检测异常: {e}")
 
         return None
@@ -320,7 +320,7 @@ async def _api_verb_engine(method: str, url: str, payload: Dict, session, timeou
         ) as resp:
             text = await resp.text()
             return resp.status, text
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return None, ""
 
 
@@ -464,7 +464,7 @@ class MassAssignmentEngine(BaseEngine):
                     status = resp.status
                 if status in (200, 401, 403, 405, 422):
                     endpoints.append(url)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         return endpoints
 
@@ -492,7 +492,7 @@ class MassAssignmentEngine(BaseEngine):
             if isinstance(resp, tuple):
                 return resp[0], resp[1] or ""
             return resp.status, (await resp.text()) or ""
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None, ""
 
     async def _persisted(self, session, url: str) -> bool:
@@ -504,7 +504,7 @@ class MassAssignmentEngine(BaseEngine):
             else:
                 text = (await resp.text()) or ""
             return self.MARKER in text
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return False
 
     @staticmethod

@@ -243,7 +243,7 @@ def _build_lab_app():
         if request.method == "POST":
             try:
                 data = await request.json()
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 data = {}
             return web.json_response(data)
         return web.json_response({})
@@ -254,7 +254,7 @@ def _build_lab_app():
             try:
                 form = await request.post()
                 username = form.get("username", "")
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 username = ""
             if username == "admin":
                 return web.Response(text="incorrect password", status=401)
@@ -355,7 +355,7 @@ def _build_lab_app():
         if request.method == "POST":
             try:
                 body = await request.json()
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 body = {}
             q = str(body.get("query") or "")
             if "__schema" in q:

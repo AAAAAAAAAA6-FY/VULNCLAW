@@ -148,7 +148,7 @@ class ProviderFailover:
                 self._current_provider = provider
                 logger.debug(f"   [Failover] {provider} 调用成功")
                 return result
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 await breaker.on_failure()
                 last_error = exc
                 logger.warning(

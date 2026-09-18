@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional
 
 import aiohttp
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import get_tool_path
 from urllib.parse import urlparse
@@ -124,7 +124,7 @@ class SQLMapAPIClient:
                 timeout=aiohttp.ClientTimeout(total=5),
             )
         except Exception:  # noqa: BLE001
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
     async def delete(self, taskid: str) -> None:
         """P4-4: 扫描结束后清理任务，避免服务端堆积。"""
@@ -135,7 +135,7 @@ class SQLMapAPIClient:
                 timeout=aiohttp.ClientTimeout(total=5),
             )
         except Exception:  # noqa: BLE001
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
     async def run(self, url: str, options: Dict, timeout: int = 300) -> Dict:
         """完整一次检测：new → start → 轮询 status → data → delete。"""
@@ -228,14 +228,14 @@ class SQLMapAPIDaemon:
             try:
                 cls._process.terminate()
             except ProcessLookupError:
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
             try:
                 await asyncio.wait_for(cls._process.wait(), timeout=5)
             except Exception:  # noqa: BLE001
                 try:
                     cls._process.kill()
                 except Exception:  # noqa: BLE001
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
             logger.info("💉 [SQLMap] API 服务已停止")
         cls._process = None
 
@@ -621,7 +621,7 @@ class SQLMapWrapper:
                 result["raw"] = raw
             except (json.JSONDecodeError, OSError):
                 raw = None
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
 
         # 解析 SQLMap JSON 结果。结构一：{"data": [{"url": ..., "value": {...}}]}；
         # 结构二：{db_name: {"tables": {tb: {"entries": [...]}}}}。缺失键/异常一律
@@ -683,7 +683,7 @@ class SQLMapWrapper:
                             ):
                                 result["dump"][_tb] = _tmeta["entries"][:5]
             except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
 
         return result
 
@@ -783,7 +783,7 @@ class SQLMapWrapper:
                             waf_type = line.strip()
                             break
             return {"has_waf": has_waf, "waf_type": waf_type}
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return {"has_waf": False, "waf_type": "", "error": "check failed"}
 
     async def confirm(

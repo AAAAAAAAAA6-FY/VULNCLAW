@@ -26,7 +26,7 @@ async def run_distributed_master(args) -> int:
 
     try:
         await master._connect()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print(f"Master 启动失败（Redis 连接失败: {exc}")
         return 1
 
@@ -91,7 +91,7 @@ async def run_distributed_scan(args) -> int:
         try:
             from vulnclaw.modules.recon import get_subdomains_async
             subs = list(await get_subdomains_async(domain, compliant=False))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ [分布式] 子域名收集失败，按小目标处理: {exc}")
         subs = list(dict.fromkeys([s for s in subs if s]))
 
@@ -144,7 +144,7 @@ async def run_distributed_scan(args) -> int:
         for tid in task_ids:
             try:
                 r = await master.get_result(tid, timeout=1800)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ [分布式] 等待任务 {tid} 结果超时: {exc}")
                 r = None
             results[tid] = r

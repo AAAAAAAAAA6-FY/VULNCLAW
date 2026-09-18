@@ -116,7 +116,7 @@ class AdaptiveConcurrency:
                 status = resp.get("status", 200) if isinstance(resp, dict) else 200
                 is_error = status >= 400
                 return {"rt": elapsed, "error": is_error}
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return {"rt": 10.0, "error": True}
 
         # 并发发送探测请求

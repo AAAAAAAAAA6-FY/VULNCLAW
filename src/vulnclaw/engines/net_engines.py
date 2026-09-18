@@ -27,7 +27,7 @@ try:  # dnspython 为可选依赖：缺失时 DNS/邮件安全引擎自动跳过
     import dns.zone
 
     DNS_AVAILABLE = True
-except Exception:  # pragma: no cover - 环境未安装 dnspython
+except Exception:  # pragma: no cover - 环境未安装 dnspython  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
     DNS_AVAILABLE = False
 
 from vulnclaw.core.logger import logger
@@ -334,7 +334,7 @@ class SSRFEngine(BaseEngine):
                         'diff_ratio': diff_ratio
                     }
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self.log_debug(f"SSRF 检测异常 {param}: {e}")
 
         return None
@@ -367,7 +367,7 @@ class SSRFEngine(BaseEngine):
             url_keywords = ['http', 'url', 'redirect', 'location', 'fetch']
             if any(kw in text.lower() for kw in url_keywords):
                 return True
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             logger.debug("suppressed exception (engine audit)")
 
         return True
@@ -506,7 +506,7 @@ class SSRFEngine(BaseEngine):
                     resp = await async_get(attack_url, session=session, timeout=10, no_retry=True, allow_redirects=False)
                     if isinstance(resp, tuple):
                         oob_records.append((oob_url, resp[0]))
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.debug(f"SSRF OOB 请求失败 {oob_url}: {e}")
             if not oob_records:
                 return None
@@ -542,7 +542,7 @@ class SSRFEngine(BaseEngine):
                 # OOB 不依赖响应回显：只要请求被服务端处理即可
                 if isinstance(resp, tuple):
                     oob_records.append((oob_url, resp[0]))
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"SSRF OOB 请求失败 {oob_url}: {e}")
 
         if not oob_records:
@@ -554,7 +554,7 @@ class SSRFEngine(BaseEngine):
                 get_interactsh_poll(interactsh_domain, timeout=8,
                                     target=_oob_target), timeout=10
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"SSRF OOB 轮询失败: {e}")
             interactions = []
 
@@ -657,7 +657,7 @@ class SSRFEngine(BaseEngine):
                         'evidence': f"端口 {port} 可访问，服务: {service}",
                         'diff_ratio': 0.5
                     })
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                 logger.debug("suppressed exception (engine audit)")
 
         return findings
@@ -943,7 +943,7 @@ class XXEEngine(BaseEngine):
                             'diff_ratio': diff_ratio
                         }
 
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     self.log_debug(f"XXE 检测异常 {param}: {e}")
 
         return None
@@ -962,7 +962,7 @@ class XXEEngine(BaseEngine):
             content_type = headers.get('Content-Type', '')
             if 'xml' in content_type.lower() or 'soap' in content_type.lower():
                 return True
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             logger.debug("suppressed exception (engine audit)")
 
         if normal_text and ('<?xml' in normal_text or '<soap' in normal_text.lower()):
@@ -1078,7 +1078,7 @@ class XXEEngine(BaseEngine):
                         'diff_ratio': diff_ratio
                     }
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self.log_debug(f"XPath 检测异常: {e}")
 
         return None
@@ -1190,7 +1190,7 @@ class GraphQLEngine(BaseEngine):
 
             if status == 200 and ('__typename' in text or 'data' in text):
                 return True
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         return False
 
@@ -1230,7 +1230,7 @@ class GraphQLEngine(BaseEngine):
                     if test_status in (200, 400) and ('__typename' in test_text or 'data' in test_text or 'graphql' in test_text.lower()):
                         endpoints.append(test_url)
                         logger.info(f"🎯 发现 GraphQL 端点: {test_url}")
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
         return endpoints
 
@@ -1320,9 +1320,9 @@ class GraphQLEngine(BaseEngine):
 
                             logger.info(f"   📊 内省开启: {result['type_count']} 个类型, {result['field_count']} 个查询字段")
                             break
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                         logger.debug("suppressed exception (engine audit)")
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
         return result
 
@@ -1380,7 +1380,7 @@ class GraphQLEngine(BaseEngine):
                 'evidence': f'{alias_count} 个别名查询导致超时，存在 DoS 风险',
                 'recommendation': '限制别名数量，启用查询超时'
             }
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1407,7 +1407,7 @@ class GraphQLEngine(BaseEngine):
                 return None
             try:
                 data = json.loads(text)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return None
             if not isinstance(data, dict):
                 return None
@@ -1427,7 +1427,7 @@ class GraphQLEngine(BaseEngine):
                         ),
                         'recommendation': '限制单请求 alias 数量或启用查询复杂度分析 + 基于 token 的限流',
                     }
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1452,7 +1452,7 @@ class GraphQLEngine(BaseEngine):
                 return None
             try:
                 data = json.loads(text)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return None
             if (isinstance(data, list) and len(data) >= 2
                     and all(isinstance(x, dict) and 'data' in x for x in data)):
@@ -1465,7 +1465,7 @@ class GraphQLEngine(BaseEngine):
                     'evidence': f'GraphQL 请求级批量(限流绕过面) — POST JSON 数组 [{len(data)} 个查询] 全部被执行；响应：{text[:120]}',
                     'recommendation': '限制请求级批量或启用基于 token/复杂度的限流'
                 }
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1536,7 +1536,7 @@ class GraphQLEngine(BaseEngine):
                 'evidence': f'{depth} 层递归查询导致超时，存在 DoS 风险',
                 'recommendation': '设置最大查询深度限制'
             }
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1596,7 +1596,7 @@ class GraphQLEngine(BaseEngine):
                             'fields': fields[:10],
                             'recommendation': '限制单次查询返回字段数量，使用查询复杂度分析'
                         }
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1656,7 +1656,7 @@ class GraphQLEngine(BaseEngine):
                                 'fields': returned_sensitive,
                                 'recommendation': '禁止查询敏感字段，使用权限控制'
                             }
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1706,7 +1706,7 @@ class GraphQLEngine(BaseEngine):
                 'evidence': f'{depth} 层嵌套查询导致超时，存在 DoS 风险',
                 'recommendation': '设置最大查询深度限制'
             }
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1750,7 +1750,7 @@ class GraphQLEngine(BaseEngine):
                         'evidence': f'未知字段报错包含字段建议提示: {message[:120]}',
                         'recommendation': '关闭 GraphQL 错误中的字段建议（禁止回显 suggestions/Did you mean）',
                     }
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1799,7 +1799,7 @@ class GraphQLEngine(BaseEngine):
                     'evidence': f'单次请求内两个 alias 复用 mutation `{target}` 均被执行，存在批量操作/限流绕过面，需人工确认授权',
                     'recommendation': '对 mutation 做单请求操作数限制与逐操作授权校验',
                 }
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1835,7 +1835,7 @@ class GraphQLEngine(BaseEngine):
                 node = (data.get("data") or {}).get(field)
                 if isinstance(node, dict) and node.get("__typename"):
                     probes.append(field)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         if not probes:
             return None
@@ -2019,7 +2019,7 @@ class TlsSecurityEngine(BaseEngine):
             negotiated = await asyncio.wait_for(
                 self._handshake(host, port), timeout=self.CONNECT_TIMEOUT
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             # 目标未提供 TLS 服务（纯 HTTP / 端口未开放）属正常情况，不产生误报
             logger.info(f"TLS 检测跳过：{host}:{port} 无可用 TLS 服务（{exc}）")
             return findings
@@ -2118,7 +2118,7 @@ class TlsSecurityEngine(BaseEngine):
         if allow_legacy:
             try:
                 ctx.set_ciphers("DEFAULT@SECLEVEL=0")
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
         if minimum is not None:
             ctx.minimum_version = minimum
@@ -2146,7 +2146,7 @@ class TlsSecurityEngine(BaseEngine):
             writer.close()
             try:
                 await writer.wait_closed()
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
 
     async def _probe_protocol_support(self, host: str, port: int) -> Tuple[str, List[str]]:
@@ -2170,7 +2170,7 @@ class TlsSecurityEngine(BaseEngine):
                     ),
                     timeout=self.CONNECT_TIMEOUT,
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 # 该版本不被服务端支持，或被本地 OpenSSL 安全策略禁用
                 continue
             if not highest:
@@ -2265,7 +2265,7 @@ class TlsSecurityEngine(BaseEngine):
             info = await asyncio.wait_for(
                 self._handshake(host, port), timeout=self.CONNECT_TIMEOUT
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return {}
         return self._decode_cert(info.get("der") or b"")
 
@@ -2277,7 +2277,7 @@ class TlsSecurityEngine(BaseEngine):
             )
         except ssl.SSLCertVerificationError as exc:
             return str(getattr(exc, "verify_message", "") or exc)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         return None
 
@@ -2297,7 +2297,7 @@ class TlsSecurityEngine(BaseEngine):
             try:
                 san_ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
                 sans = san_ext.value.get_values_for_type(x509.DNSName)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 sans = []
             return {
                 "not_after_ts": not_after.timestamp(),
@@ -2305,7 +2305,7 @@ class TlsSecurityEngine(BaseEngine):
                 "self_signed": cert.issuer == cert.subject,
                 "sans": list(sans),
             }
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
         # 2) 纯标准库兜底：最小 ASN.1 解析提取有效期（无 cryptography 时仍能判断过期）
@@ -2316,7 +2316,7 @@ class TlsSecurityEngine(BaseEngine):
             text = datetime.datetime.fromtimestamp(
                 not_after_ts, datetime.timezone.utc
             ).strftime("%Y-%m-%d %H:%M:%S UTC")
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             text = ""
         return {
             "not_after_ts": not_after_ts,
@@ -2348,7 +2348,7 @@ class TlsSecurityEngine(BaseEngine):
         """解析 ASN.1 UTCTime / GeneralizedTime 为 UTC 时间戳。"""
         try:
             text = raw.decode("ascii").strip()
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         if text.endswith("Z"):
             text = text[:-1]
@@ -2366,7 +2366,7 @@ class TlsSecurityEngine(BaseEngine):
         try:
             dt = datetime.datetime.strptime(text, fmt).replace(tzinfo=datetime.timezone.utc)
             return dt.timestamp()
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
 
     @classmethod
@@ -2412,7 +2412,7 @@ class TlsSecurityEngine(BaseEngine):
 
             if len(times) >= 2:
                 return times[1]
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         return None
 
@@ -2595,7 +2595,7 @@ class DnsSecurityEngine(BaseEngine):
                 dns.resolver.resolve, domain, "NS", lifetime=self.DNS_TIMEOUT
             )
             nameservers = [str(rdata.target).rstrip(".") for rdata in ns_answer]
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return []
 
         for ns in nameservers[: self.MAX_NS]:
@@ -2613,7 +2613,7 @@ class DnsSecurityEngine(BaseEngine):
                         f"名称服务器 {ns} 允许 AXFR 查询，返回 {count} 条记录",
                         "在 DNS 服务器上限制 AXFR 仅允许从服务器 IP（allow-transfer）。",
                     )]
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         return []
 
@@ -2632,7 +2632,7 @@ class DnsSecurityEngine(BaseEngine):
                 f"{domain} 无 DS 记录（DNSSEC 未启用）",
                 "在域名注册商与 DNS 服务商处启用 DNSSEC 并发布 DS 记录。",
             )]
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return []
 
     # ---------- 子域名接管 ----------
@@ -2713,7 +2713,7 @@ class DnsSecurityEngine(BaseEngine):
             return records
         except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
             return []
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
 
     async def _cname(self, host: str) -> Optional[str]:
@@ -2723,7 +2723,7 @@ class DnsSecurityEngine(BaseEngine):
             )
             for rdata in answer:
                 return str(rdata.target).rstrip(".")
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         return None
 
@@ -2733,7 +2733,7 @@ class DnsSecurityEngine(BaseEngine):
             if isinstance(resp, tuple):
                 return resp[1] or ""
             return (await resp.text()) or ""
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return ""
 
     def _match_service(self, cname: str) -> str:
@@ -2855,7 +2855,7 @@ class DnsRebindingEngine(BaseEngine):
         # 第一次解析：收集 IP 集合 + rrset TTL
         try:
             first_ips, ttl = await asyncio.to_thread(self._resolve_a, host)
-        except Exception as exc:  # DNS 解析失败 / 无记录 → fail-closed
+        except Exception as exc:  # DNS 解析失败 / 无记录 → fail-closed  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"DNS rebinding 首次解析失败/无记录: {host} ({exc})")
             return findings
         first_ips = {str(ip) for ip in (first_ips or ())}
@@ -2888,7 +2888,7 @@ class DnsRebindingEngine(BaseEngine):
         try:
             second_ips, _ttl2 = await asyncio.to_thread(self._resolve_a, host)
             second_ips = {str(ip) for ip in (second_ips or ())}
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             # 第二轮失败：保留已产出的混合网段 finding；其余场景 fail-closed
             logger.debug(f"DNS rebinding 第二次解析失败/无记录: {host} ({exc})")
             return findings

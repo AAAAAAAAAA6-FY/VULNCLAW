@@ -27,7 +27,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from yarl import URL  # 🔧 修复：aiohttp.CookieJar.update_cookies 的 response_url 必须是 yarl.URL
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import resolve_burp_cookies_path
 
@@ -266,7 +266,7 @@ class SessionManager:
             asyncio.get_running_loop()
             return
         except RuntimeError:
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
         try:
             loop = asyncio.get_event_loop()
@@ -281,8 +281,8 @@ class SessionManager:
 
         try:
             loop.run_until_complete(_noop())
-        except Exception:
-            logger.debug("suppressed exception (core audit)")
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            audit_suppressed()
 
         return loop
 
@@ -397,7 +397,7 @@ class SessionManager:
             return False
         try:
             fsize = os.path.getsize(hist)
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             return False
 
         pos = getattr(self, "_bridge_stream_pos", 0)
@@ -503,7 +503,7 @@ class SessionManager:
 
         try:
             mtime = os.path.getmtime(cookie_file)
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             return False
 
         if not force and mtime == self._cookie_file_mtime:
@@ -524,12 +524,12 @@ class SessionManager:
                         with open(backup_file, 'r', encoding='utf-8') as f:
                             all_cookies = json.load(f)
                         logger.info("✅ 已从备份恢复 Cookie 文件")
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                         logger.warning("⚠️ 备份文件也损坏，跳过加载")
                         return False
                 else:
                     return False
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ 读取 Cookie 文件失败: {e}，跳过加载")
                 return False
 
@@ -584,7 +584,7 @@ class SessionManager:
                 await self._reload_cookies_from_file()
             except asyncio.CancelledError:
                 break
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"后台重载异常: {e}")
 
     def start_background_reload(self):
@@ -608,7 +608,7 @@ class SessionManager:
             try:
                 await self._reload_task
             except asyncio.CancelledError:
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
             self._reload_task = None
             logger.info("🔄 后台 Cookie 重载已停止")
 
@@ -677,7 +677,7 @@ class SessionManager:
             if retry_count < 1:
                 return await self.request(role, method, url, timeout, retry_count + 1, **kwargs)
             return 0, "Timeout", {}
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self.stats[role]["failures"] += 1
             self.stats[role]["last_error"] = str(e)
             logger.warning(f"⚠️ 角色 {role} 请求失败: {e}")
@@ -748,7 +748,7 @@ class SessionManager:
                     await asyncio.sleep(0.5)
                     continue
                 return resp
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 if attempt < max_retries - 1:
                     await asyncio.sleep(0.5)
                     continue
@@ -823,8 +823,8 @@ class SessionManager:
         for role, session in self.sessions.items():
             try:
                 await session.close()
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
         logger.info("🔒 所有会话已关闭")
 
     # ============================================================
@@ -934,7 +934,7 @@ class SessionManager:
         except json.JSONDecodeError as e:
             logger.error(f"❌ 解析 Burp 插件文件失败: {e}")
             return 0
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"❌ 加载 Burp 插件文件失败: {e}")
             return 0
 
@@ -965,7 +965,7 @@ async def check_session_health_with_ai(
                 "title": title[:50],
                 "length": len(text)
             })
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             results.append({"url": url, "status": 0, "error": str(e)})
 
     has_401 = any(r.get("status") in (401, 403) for r in results)

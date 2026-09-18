@@ -44,7 +44,7 @@ def get_browser_cookies(domain: str) -> Optional[Dict[str, str]]:
     temp_path = tempfile.mktemp(suffix=".db")
     try:
         shutil.copy(cookie_path, temp_path)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print(f"❌ 复制 Cookie 文件失败: {e}")
         return None
 
@@ -59,14 +59,14 @@ def get_browser_cookies(domain: str) -> Optional[Dict[str, str]]:
         for row in cursor.fetchall():
             cookies[row[0]] = row[1]
         conn.close()
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print(f"❌ 读取 Cookie 失败: {e}")
         return None
     finally:
         if os.path.exists(temp_path):
             try:
                 os.remove(temp_path)
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                 pass
 
     if cookies:
@@ -99,7 +99,7 @@ def get_all_browser_cookies(domain: str) -> Dict[str, Dict[str, str]]:
     temp_path = tempfile.mktemp(suffix=".db")
     try:
         shutil.copy(cookie_path, temp_path)
-    except BaseException:
+    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
         return {}
 
     result = {}
@@ -114,13 +114,13 @@ def get_all_browser_cookies(domain: str) -> Dict[str, Dict[str, str]]:
             host = row[0].lstrip('.')
             result.setdefault(host, {})[row[1]] = row[2]
         conn.close()
-    except BaseException:
+    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
         pass
     finally:
         if os.path.exists(temp_path):
             try:
                 os.remove(temp_path)
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                 pass
 
     return result

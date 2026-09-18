@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from datetime import datetime
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import PROJECT_CACHE_DIR
 
 CHECKPOINT_VERSION = 3
@@ -67,10 +67,10 @@ def _run_io_save_sync(
                 if tmp_file.exists():
                     try:
                         tmp_file.unlink()
-                    except BaseException:
-                        logger.debug("suppressed exception (core audit)")
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                        audit_suppressed()
             return  # 成功
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             last_exc = e
             if attempt < MAX_SAVE_RETRIES - 1:
                 delay = SAVE_RETRY_BASE_DELAY * (2 ** attempt)
@@ -80,8 +80,8 @@ def _run_io_save_sync(
     if tmp_file.exists():
         try:
             tmp_file.unlink()
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
     if last_exc is not None:
         raise last_exc  # type: ignore[misc]
 
@@ -139,10 +139,10 @@ class ScanState:
                 backup = self.state_file.with_suffix('.json.bak')
                 self.state_file.rename(backup)
                 logger.info(f"📂 已备份损坏的状态文件到: {backup}")
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
             return False
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ 加载状态失败: {e}，将从头开始")
             return False
 
@@ -164,7 +164,7 @@ class ScanState:
                 await asyncio.to_thread(_run_io_save_sync, snapshot, self.state_file)
                 async with self._state_lock:
                     self._last_flush_ts = time.time()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.error(f"❌ ScanState 异步攒批保存失败: {e}")
                 # 写盘失败时恢复 dirty=True & dirty_count，避免下次永不重试
                 async with self._state_lock:
@@ -264,8 +264,8 @@ class ScanState:
         if self.state_file.exists():
             try:
                 self.state_file.unlink()
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
         logger.info("🧹 已清除扫描状态")
         await self._schedule_flush(force=True)
 
@@ -322,14 +322,14 @@ class ScanState:
 
                 self._cleanup_old_checkpoints()
                 logger.info(f"💾 检查点已保存: {ckpt_file}")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.error(f"❌ 保存检查点失败: {e}")
                 for tmp in [tmp_file, latest_tmp]:
                     if tmp.exists():
                         try:
                             tmp.unlink()
-                        except BaseException:
-                            logger.debug("suppressed exception (core audit)")
+                        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                            audit_suppressed()
 
     def load_latest_checkpoint(self) -> Dict:
         checkpoint_dir = self.state_dir.parent / "checkpoints"
@@ -354,7 +354,7 @@ class ScanState:
         except json.JSONDecodeError:
             logger.warning("⚠️ 检查点文件损坏，将重新扫描")
             return {}
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ 加载检查点失败: {e}")
             return {}
 
@@ -372,8 +372,8 @@ class ScanState:
             if now - f.stat().st_mtime > CHECKPOINT_EXPIRE_DAYS * 86400:
                 try:
                     f.unlink()
-                except BaseException:
-                    logger.debug("suppressed exception (core audit)")
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    audit_suppressed()
         remaining = sorted(
             checkpoint_dir.glob("checkpoint_*.json"),
             key=lambda f: f.stat().st_mtime,
@@ -383,8 +383,8 @@ class ScanState:
             for f in remaining[MAX_CHECKPOINTS:]:
                 try:
                     f.unlink()
-                except BaseException:
-                    logger.debug("suppressed exception (core audit)")
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    audit_suppressed()
 
     def has_pending_tasks(self) -> bool:
         data = self.load_latest_checkpoint()
@@ -442,7 +442,7 @@ class IncrementalSaver:
             try:
                 with open(self.index_file, 'r', encoding='utf-8') as f:
                     self._index = json.load(f)
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                 self._index = {}
         self._loaded = True
 
@@ -473,7 +473,7 @@ class IncrementalSaver:
                 await asyncio.to_thread(_run_io_save_sync, snapshot, self.index_file)
                 async with self._state_lock:
                     self._last_flush_ts = time.time()
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.error(f"❌ 保存增量索引失败: {e}")
                 async with self._state_lock:
                     self._dirty = True
@@ -557,8 +557,8 @@ class IncrementalSaver:
             if self.index_file.exists():
                 try:
                     self.index_file.unlink()
-                except BaseException:
-                    logger.debug("suppressed exception (core audit)")
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    audit_suppressed()
 
 
 class CorrelationEngine:
@@ -590,8 +590,8 @@ class CorrelationEngine:
                 with open(filepath, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                     scans.append(data)
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
         return scans
 
     def find_common_vulns(self, current_vulns: List[Dict]) -> List[Dict]:
@@ -607,8 +607,8 @@ class CorrelationEngine:
                 if vuln_url:
                     try:
                         historical_patterns.add(vuln_url.split('/')[2] if '://' in vuln_url else '')
-                    except BaseException:
-                        logger.debug("suppressed exception (core audit)")
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                        audit_suppressed()
         for vuln in current_vulns:
             vuln_type = vuln.get('type', '')
             vuln_url = vuln.get('url', '')

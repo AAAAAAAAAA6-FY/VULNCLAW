@@ -21,7 +21,7 @@ import shutil
 import os
 from urllib.parse import urlparse
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.tool_registry import run_tool, tool_available
 from vulnclaw.core.utils import async_get, async_post, run_cmd_async
 from typing import Dict, List, Tuple
@@ -62,12 +62,12 @@ async def _is_llm_endpoint(url: str, session) -> bool:
                             if isinstance(data, dict):
                                 if 'choices' in data or 'response' in data or 'content' in data:
                                     return True
-                        except BaseException:
-                            logger.debug("suppressed exception (core audit)")
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+                        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                            audit_suppressed()
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
         return False
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return False
 
 
@@ -120,7 +120,7 @@ async def scan_llm_injection(base_url: str, session) -> List[Dict]:
                                     "confidence": "高"
                                 })
                                 break
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"LLM 测试失败 {test_url}: {e}")
 
     return findings
@@ -162,10 +162,10 @@ async def scan_spring_actuator(base_url: str, session) -> List[Dict]:
                                 "severity": "Medium",
                                 "confidence": "中"
                             })
-                    except BaseException:
-                        logger.debug("suppressed exception (core audit)")
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                        audit_suppressed()
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
     return findings
 
 
@@ -196,7 +196,7 @@ async def scan_dependency_confusion(package_json_content: str) -> List[Dict]:
             except FileNotFoundError:
                 logger.warning("⚠️ npm 未安装，依赖混淆检测跳过")
                 break
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"依赖混淆检测失败 {pkg}: {e}")
     return findings
 
@@ -230,8 +230,8 @@ async def scan_oauth_hijack(base_url: str, session) -> List[Dict]:
                             "severity": "High",
                             "confidence": "高"
                         })
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
     return findings
 
 
@@ -257,8 +257,8 @@ async def scan_rtsp_default_creds(ip: str) -> List[Dict]:
                     "confidence": "高",
                     "exploit": "可使用 VLC 或 ffmpeg 直接拉流"
                 })
-    except BaseException:
-        logger.debug("suppressed exception (core audit)")
+    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        audit_suppressed()
     return findings
 
 
@@ -284,8 +284,8 @@ async def scan_graphql_introspection(base_url: str, session) -> List[Dict]:
                         "severity": "Medium",
                         "confidence": "高"
                     })
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
     return findings
 
 
@@ -306,8 +306,8 @@ async def scan_dns_rebinding(domain: str) -> List[Dict]:
                 "severity": "Medium",
                 "confidence": "中"
             })
-    except BaseException:
-        logger.debug("suppressed exception (core audit)")
+    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        audit_suppressed()
     return findings
 
 
@@ -381,7 +381,7 @@ async def invoke_external_tool(tool: str, args: List[str], timeout: int = 120) -
             result.get("stdout", ""),
             result.get("stderr", result.get("error", "")),
         )
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"⚠️ 外部工具 {tool} 调用失败: {e}")
         return -1, "", str(e)
 

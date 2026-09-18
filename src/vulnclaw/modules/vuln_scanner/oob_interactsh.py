@@ -97,10 +97,10 @@ async def get_interactsh_poll(domain: str, timeout: int = 15,
         return []
 
 
+# 2026-09-18 修复（F822）：原 __all__ 误列 run_arjun / run_nuclei_async / run_ffuf_async
+# —— 这三个并不属于本模块（分别在 cve_nuclei / directory_ffuf），会让
+# `from oob_interactsh import *` 抛 AttributeError。全仓检索确认无任何调用方引用它们。
 __all__ = [
-    'run_arjun',
-    'run_nuclei_async',
-    'run_ffuf_async',
     'get_interactsh_domain_async',
     'get_interactsh_poll',
 ]

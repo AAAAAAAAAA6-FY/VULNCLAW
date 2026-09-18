@@ -56,7 +56,7 @@ class BurpPluginIntegration:
                 jwt_token=jwt_token or "",
                 params=params or []
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"Burp 插件检测失败: {e}")
             self.results = {}
 

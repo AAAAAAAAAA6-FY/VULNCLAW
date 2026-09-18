@@ -33,7 +33,7 @@ from vulnclaw.core.logger import logger
 
 try:
     from vulnclaw.core.settings import PROJECT_CACHE_DIR
-except Exception:  # pragma: no cover
+except Exception:  # pragma: no cover  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
     PROJECT_CACHE_DIR = os.path.join("_runtime_cache")
 
 _DEFAULT_DRAFTS = os.path.join(PROJECT_CACHE_DIR, "growth", "component_osv_drafts.jsonl")
@@ -59,7 +59,7 @@ class ComponentOsvIngest:
         self._promoted_path = promoted_path or _DEFAULT_PROMOTED
         try:
             os.makedirs(os.path.dirname(self._drafts_path), exist_ok=True)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("growth: component drafts 目录创建失败（忽略）")
 
     # ---------------- 数据腿 ----------------
@@ -68,7 +68,7 @@ class ComponentOsvIngest:
         try:
             from vulnclaw.core.vulnspec.model import _kb_lookup
             return _kb_lookup(eco, pkg) or []
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return []
 
     # ---------------- 草稿生成 ----------------
@@ -90,7 +90,7 @@ class ComponentOsvIngest:
                         str(h.get("la") or ""),
                     )
                 ]
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 affected = hits  # 区间判定异常 → 保守保留全部区间交人审
             if not affected:
                 return None  # 版本落在所有区间之外（已修复/未引入）→ 无声明可产
@@ -170,7 +170,7 @@ class ComponentOsvIngest:
                         out.append(json.loads(line))
                     except json.JSONDecodeError:
                         continue
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("growth: component drafts 读取失败（忽略）")
         return out
 

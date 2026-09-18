@@ -90,7 +90,7 @@ def temp_plugin_dir():
     settings.PLUGIN_DIR = original_plugin_dir
     try:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-    except (Exception, SystemExit):
+    except (Exception, SystemExit):  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         pass
 
 

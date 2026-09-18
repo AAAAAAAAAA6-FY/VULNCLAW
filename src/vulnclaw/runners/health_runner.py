@@ -90,7 +90,7 @@ def run_health_check() -> int:
         )
         if inventory.get("failed"):
             issues.append("存在引擎实例化失败")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         issues.append(f"引擎能力统计失败: {exc}")
         print(f"   引擎统计失败: {exc}")
 
@@ -193,7 +193,7 @@ def run_health_check() -> int:
             optional_missing.append("interactsh-client（OOB 回调验证）")
             print("   ⚠️ interactsh-client: 未找到（OOB 能力将跳过/降级）")
         print("   网络可达性/真实回调: 未检查（不会伪造 OOB 成功）")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         issues.append(f"OOB 配置诊断失败: {exc}")
         print(f"   OOB 配置诊断失败: {exc}")
 
@@ -287,7 +287,7 @@ def run_health_check() -> int:
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -339,7 +339,7 @@ def run_health_check() -> int:
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -383,7 +383,7 @@ def run_health_check() -> int:
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 

@@ -244,7 +244,7 @@ class BatchProcessor:
         except json.JSONDecodeError as e:
             logger.warning(f"批量响应解析失败: {e}")
             return [{"task": task, "has_vuln": False, "vuln_type": "解析失败", "confidence": "低", "evidence": str(e), "severity": "Info", "index": i} for i, task in enumerate(tasks)]
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"批量响应处理失败: {e}")
             return [{"task": task, "has_vuln": False, "vuln_type": "处理失败", "confidence": "低", "evidence": str(e), "severity": "Info", "index": i} for i, task in enumerate(tasks)]
 

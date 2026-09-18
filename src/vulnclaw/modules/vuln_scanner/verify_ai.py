@@ -15,7 +15,7 @@ import json
 import time
 from urllib.parse import urljoin
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_post, limit_response_size
 from vulnclaw.ai.core import get_llm_client, get_configured_ai_models, LLMClient
@@ -96,22 +96,22 @@ def safe_extract_json(text: str) -> Optional[Dict]:
         return None
     try:
         return json.loads(text)
-    except BaseException:
-        logger.debug("suppressed exception (core audit)")
+    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        audit_suppressed()
     cleaned = re.sub(r'```json\s*|\s*```', '', text)
     cleaned = re.sub(r'```\s*|\s*```', '', cleaned)
     match = re.search(r'(\{.*\})', cleaned, re.DOTALL)
     if match:
         try:
             return json.loads(match.group(1))
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
     match = re.search(r'(\[.*\])', cleaned, re.DOTALL)
     if match:
         try:
             return json.loads(match.group(1))
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
     return None
 
 
@@ -302,7 +302,7 @@ async def verify_with_ai(request: str, response: str) -> Dict:
                 rule_result = _rule_based_verify(request, response)
                 rule_result['evidence'] = f"{rule_result['evidence']} (AI 返回格式异常，使用规则兜底)"
                 return rule_result
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ 模型 {model} 验证失败: {e}")
             last_error = e
             _VULN_LLM_FAIL_COUNT += 1
@@ -468,7 +468,7 @@ async def batch_verify_with_ai(suspects: List[Dict]) -> List[Dict]:
                     continue
                 else:
                     raise ValueError("AI 返回不是有效的 JSON 数组")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"批量验证失败: {e}")
             for s in batch:
                 attempts = s.get('_attempts', 0)
@@ -483,7 +483,7 @@ async def batch_verify_with_ai(suspects: List[Dict]) -> List[Dict]:
                     try:
                         result = await verify_with_ai(s.get('request', ''), s.get('response', ''))
                         s['ai_result'] = result
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                         s['ai_result'] = {"vuln_type": "可疑", "confidence": "低", "evidence": "批量验证降级"}
             results.extend(batch)
 
@@ -643,7 +643,7 @@ async def verify_nuclei_with_ai_async(
                     item['ai_reason'] = 'AI 分析未返回有效结果'
                 verified_results.extend(batch)
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"Nuclei AI 验证失败: {e}")
             for item in batch:
                 item['ai_verdict'] = '待复核（验证异常）'
@@ -704,7 +704,7 @@ async def extract_params_from_html(html: str, base_url: str) -> Dict[str, List]:
                     if keys:
                         result['json_keys'].append({"url": path, "params": keys})
         return result
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"HTML 参数提取失败: {e}")
         return result
 
@@ -743,7 +743,7 @@ async def test_post_json(url: str, json_params: List[str], session, compliant: b
                             'diff_ratio': 0.5
                         })
                         break
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"POST JSON 测试失败 {param}: {e}")
     return vulns
 

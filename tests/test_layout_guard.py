@@ -115,19 +115,19 @@ def _purge_src_pycache_before_layout_checks():
         try:
             shutil.rmtree(pycache, ignore_errors=True)
             removed += 1
-        except (Exception, SystemExit):  # SystemExit：IDE safe-delete 钩子会抛，Exception 接不住
+        except (Exception, SystemExit):  # SystemExit：IDE safe-delete 钩子会抛，Exception 接不住  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
     for pyc in SRC_PKG.rglob("*.pyc"):
         try:
             pyc.unlink()
-        except (Exception, SystemExit):
+        except (Exception, SystemExit):  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
     yield
     # 用例跑完后再清一次，避免下个会话继续被上一次的 pyc 污染。
     for pycache in SRC_PKG.rglob("__pycache__"):
         try:
             shutil.rmtree(pycache, ignore_errors=True)
-        except (Exception, SystemExit):
+        except (Exception, SystemExit):  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
 
 

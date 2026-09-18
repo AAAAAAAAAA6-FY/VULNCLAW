@@ -58,7 +58,7 @@ def _build_hard_lab_app():
         if au.startswith("Basic "):
             try:
                 c = base64.b64decode(au.split(" ", 1)[1]).decode()
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 c = ""
             if c == "admin:admin":
                 return web.Response(text="<pre>default creds accepted: admin:admin</pre>")

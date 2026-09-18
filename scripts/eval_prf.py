@@ -24,6 +24,13 @@
     python scripts/eval_prf.py              # 起靶机 + 秒级评测
     python scripts/eval_prf.py --no-lab     # 靶机已在跑，直接评测
 """
+import sys as _sys
+
+# 布局守卫（tests/test_layout_guard.py::test_no_pycache_in_root_or_scripts）要求
+# scripts/ 与仓库根不出现 __pycache__；而本脚本 import scripts/ 下的模块（local_lab 等），
+# 默认行为会生成 scripts/__pycache__ ⇒ 每跑一次评测就把守卫弄红。此处关闭字节码写入。
+_sys.dont_write_bytecode = True
+
 import argparse
 import asyncio
 import collections

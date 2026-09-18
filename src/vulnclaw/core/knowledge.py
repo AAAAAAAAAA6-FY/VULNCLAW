@@ -14,7 +14,7 @@ from typing import Dict, List
 
 import yaml
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 
 _KNOWLEDGE_DIR = os.path.join(os.path.dirname(__file__), "data", "knowledge")
 
@@ -362,8 +362,8 @@ def skill_payloads(skill_id: str) -> List[str]:
             for pl in (data.get(skill_id) or []):
                 if pl not in out:
                     out.append(pl)
-    except Exception:
-        logger.debug("suppressed exception (core audit)")
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        audit_suppressed()
     return out
 
 
@@ -384,8 +384,8 @@ def register_payload(skill_id: str, payload: str) -> bool:
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=1)
         return True
-    except Exception:
-        logger.debug("suppressed exception (core audit)")
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        audit_suppressed()
         return False
 
 
@@ -395,5 +395,5 @@ def reset_payload_ledger() -> None:
         path = _payload_ledger_path()
         if os.path.exists(path):
             os.remove(path)
-    except Exception:
-        logger.debug("suppressed exception (core audit)")
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        audit_suppressed()

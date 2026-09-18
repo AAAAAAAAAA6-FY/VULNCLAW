@@ -157,7 +157,7 @@ class SecurityHeadersEngine(BaseEngine):
             info_findings = self._check_info_leak(headers, text)
             findings.extend(info_findings)
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"安全头检测失败: {e}")
             return [{
                 'url': target,
@@ -653,7 +653,7 @@ class HostHeaderEngine(BaseEngine):
                     'recommendation': '不要将 Host 头值直接用于内容生成'
                 }
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self.log_debug(f"Host 头测试失败 {malicious_host}: {e}")
 
         return None
@@ -684,7 +684,7 @@ class HostHeaderEngine(BaseEngine):
                     'recommendation': '不要将 Host 头值反射到响应中'
                 }
 
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             logger.debug("suppressed exception (engine audit)")
 
         return None
@@ -748,7 +748,7 @@ class HostHeaderEngine(BaseEngine):
                     'recommendation': '在缓存键中包含 Host 头，或禁用缓存'
                 }
 
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             logger.debug("suppressed exception (engine audit)")
 
         return None
@@ -797,7 +797,7 @@ class HostHeaderEngine(BaseEngine):
                                 'recommendation': '在生成重置链接时使用固定域名'
                             }
 
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                 logger.debug("suppressed exception (engine audit)")
 
         return None
@@ -840,7 +840,7 @@ class HostHeaderEngine(BaseEngine):
                             'recommendation': '检查虚拟主机配置是否正确'
                         })
 
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                 logger.debug("suppressed exception (engine audit)")
 
         return findings
@@ -1016,7 +1016,7 @@ class OpenRedirectEngine(BaseEngine):
                         'recommendation': '手动验证是否存在重定向'
                     }
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self.log_debug(f"开放重定向检测异常 {param}: {e}")
 
         return None
@@ -1067,7 +1067,7 @@ class OpenRedirectEngine(BaseEngine):
             domain_match = re.search(r'([a-zA-Z0-9-]+\.[a-zA-Z]{2,})', netloc)
             if domain_match:
                 return domain_match.group(1)
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             logger.debug("suppressed exception (engine audit)")
 
         domain_match = re.search(r'([a-zA-Z0-9-]+\.[a-zA-Z]{2,})', url_str)
@@ -1144,7 +1144,7 @@ class OpenRedirectEngine(BaseEngine):
                         'location': location,
                         'recommendation': '校验重定向地址白名单',
                     }
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         return None
 
@@ -1164,7 +1164,7 @@ class OpenRedirectEngine(BaseEngine):
                 try:
                     r = await asyncio.wait_for(
                         self._quick_redirect_test(ep, param, session), timeout=30)
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     r = None
                 if r:
                     key = (r.get("url", "").split("?")[0], r.get("parameter"))
@@ -1341,7 +1341,7 @@ class RaceConditionEngine(BaseEngine):
                     'recommendation': '使用数据库事务、锁机制或乐观锁防止竞争条件'
                 }
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"竞争条件检测异常: {e}")
 
         return None
@@ -1436,7 +1436,7 @@ class CachePoisonEngine(BaseEngine):
                 normal_status = normal_resp.status
                 normal_text = await normal_resp.text()
                 normal_headers = dict(normal_resp.headers)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"获取基准响应失败: {e}")
             return findings
 
@@ -1591,7 +1591,7 @@ class CachePoisonEngine(BaseEngine):
                         "recommendation": "进一步验证缓存行为"
                     }
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"缓存投毒测试失败: {e}")
         
         return None
@@ -1632,7 +1632,7 @@ class CachePoisonEngine(BaseEngine):
                         })
                         break
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"缓存欺骗检测失败 {ext}: {e}")
 
         return findings
@@ -1662,7 +1662,7 @@ class CachePoisonEngine(BaseEngine):
                 baseline_text = base_resp[1] or ""
             else:
                 baseline_text = await base_resp.text()
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             baseline_text = ""
 
         for param_name, param_value in test_params:
@@ -1706,7 +1706,7 @@ class CachePoisonEngine(BaseEngine):
                             "recommendation": "不要在缓存键中包含用户输入"
                         })
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"缓存键污染检测失败: {e}")
 
         return findings

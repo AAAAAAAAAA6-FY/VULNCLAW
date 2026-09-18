@@ -11,7 +11,7 @@ import gc
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.context import get_scan_context
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get, vuln_category
@@ -204,8 +204,8 @@ class V100Orchestrator:
                     for _k in _loaded:
                         if isinstance(_k, (list, tuple)) and len(_k) == 3:
                             self._incremental_scanned.add(tuple(_k))
-        except Exception:
-            logger.debug("suppressed exception (core audit)")
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            audit_suppressed()
         # P5-1: SQLite 断点续扫存储（A4.6 落地）
         # 每个 target 一个确定性 DB：PROJECT_CACHE_DIR/persistence/<safe_target>.db
         self._resume = bool(resume)
@@ -395,7 +395,7 @@ class V100Orchestrator:
 
             return qps, tasks
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"   ⚠️ 自适应调速探测失败: {e}，使用保守默认值")
             return 2, 15
 
@@ -412,7 +412,7 @@ class V100Orchestrator:
             if task and hasattr(self.task_queue, 'retry_task'):
                 await self.task_queue.retry_task(task.get('task_id', ''))
             raise
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"   ❌ 任务异常: {e}")
         finally:
             # 修复：移除 task.clear()。原代码在任务超时/取消后被 clear，
@@ -437,12 +437,12 @@ class V100Orchestrator:
                     logger.info("🔌 Burp 将在首次 API 调用时自动检测")
                     return
             except RuntimeError:
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
 
             # P3-12：run_sync 安全包装（在事件循环内被调用时不再抛 RuntimeError）
             from vulnclaw.core.utils import run_sync as _run_sync_burp
             self.burp_available = _run_sync_burp(self.burp_client.get_status())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ Burp 连接检测异常: {e}")
             self.burp_available = False
 
@@ -470,12 +470,12 @@ class V100Orchestrator:
                 logger.info(f"🕵️ [被动爬虫] 收集 {len(pairs)} 条流量，回注 {fed} 个参数到引擎管线")
             else:
                 logger.debug("🕵️ [被动爬虫] 未捕获到有效流量")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ 被动爬虫异常: {e}")
         finally:
             try:
                 await agent.stop()
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
 
     def _get_model_pool(self) -> List[str]:
@@ -490,7 +490,7 @@ class V100Orchestrator:
             if not pool:
                 logger.info("ℹ️ 未配置 AI 模型（AI_MODELS 为空），进入纯引擎模式")
             return pool
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"加载模型池失败: {e}，使用默认模型")
             return getattr(settings, 'DEFAULT_AI_MODEL_CODES', ["1", "2", "4", "5"])
 
@@ -663,7 +663,7 @@ class V100Orchestrator:
             )
             await self._record_model_result(model, True)
             return result
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             await self._record_model_result(model, False, str(e))
             fallback_model = await self._get_next_model()
             if fallback_model != model:
@@ -681,7 +681,7 @@ class V100Orchestrator:
                     )
                     await self._record_model_result(fallback_model, True)
                     return result
-                except Exception as e2:
+                except Exception as e2:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     await self._record_model_result(fallback_model, False, str(e2))
                     try:
                         client, provider_key, model_from_balancer = await self.balancer.get_client()
@@ -696,7 +696,7 @@ class V100Orchestrator:
                         )
                         await self._record_model_result(model_from_balancer, True)
                         return result
-                    except Exception as e3:
+                    except Exception as e3:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         await self._record_model_result(fallback_model_name, False, str(e3))
                         raise RuntimeError(f"所有模型调用失败（含负载均衡器）: {e3}")
             try:
@@ -712,7 +712,7 @@ class V100Orchestrator:
                 )
                 await self._record_model_result(model_from_balancer, True)
                 return result
-            except Exception as e3:
+            except Exception as e3:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 await self._record_model_result(fallback_model_name, False, str(e3))
                 raise RuntimeError(f"所有模型调用失败（含负载均衡器）: {e3}")
 
@@ -793,8 +793,8 @@ class V100Orchestrator:
                 logger.info(f"🍪 从浏览器加载了 {len(cookies)} 个Cookie")
                 return
             logger.info("ℹ️ 未检测到多角色会话，IDOR检测将跳过")
-        except Exception:
-            logger.debug("suppressed exception (core audit)")
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            audit_suppressed()
 
     def _finding_verify_key(self, finding: Dict) -> tuple:
         """去重 key：与 _verify_all_findings / _add_finding 口径一致。"""
@@ -822,14 +822,14 @@ class V100Orchestrator:
         """
         try:
             pending_count = len(self._pending_verify)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pending_count = 0
         base = min(50, self._stream_budget_n + pending_count // 10)
         tokens = 50.0
         if self.rate_limiter is not None:
             try:
                 tokens = float(self.rate_limiter.available_tokens())
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 tokens = 50.0
         if tokens >= 25:
             return min(50, base + 10)
@@ -879,8 +879,8 @@ class V100Orchestrator:
             task.cancel()
             try:
                 await asyncio.wait_for(task, timeout=settings.request_timeout)
-            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
-                logger.debug("suppressed exception (core audit)")
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
         logger.info(
             "🧪 [StreamVerify] 已停止: %s 条/%s 批处理, 去重集大小=%s, 错误=%s",
             self._stream_processed_count,
@@ -910,11 +910,11 @@ class V100Orchestrator:
                 try:
                     await asyncio.wait_for(self._stream_event.wait(), timeout=self._stream_timeout_s)
                 except asyncio.TimeoutError:
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
                 except asyncio.CancelledError:
                     raise
-                except Exception:  # pragma: no cover - 事件 wait 本身不该抛
-                    logger.debug("suppressed exception (core audit)")
+                except Exception:  # pragma: no cover - 事件 wait 本身不该抛  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    audit_suppressed()
                 # 清 event 后执行一次增量 flush；如果 pending 仍然不够阈值，
                 # flush 内部会按"至少取 1 条 + 已经 >= timeout_s" 的策略决定是否实际验证。
                 self._stream_event.clear()
@@ -1094,7 +1094,7 @@ class V100Orchestrator:
                 try:
                     self._checkpoint.add_finding(finding)
                 except Exception:  # noqa: BLE001
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
             # E4: 记录已确认高危/严重漏洞的参数（按大类），供早停跳过“同类”剩余引擎
             try:
                 if str(finding.get('severity', '')).lower() in ('high', 'critical'):
@@ -1103,15 +1103,15 @@ class V100Orchestrator:
                     self._confirmed_categories.setdefault(_cp, set()).add(
                         vuln_category(finding.get('type', '') or finding.get('engine', ''))
                     )
-            except Exception:
-                logger.debug("suppressed exception (core audit)")
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
             try:
                 get_metrics().inc_vuln(
                     str(finding.get('severity', 'unknown')) or 'unknown',
                     str(finding.get('type', 'unknown')) or 'unknown',
                 )
-            except Exception:
-                logger.debug("suppressed exception (core audit)")
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
 
     # ------------------------------------------------------------------
     # 轨道2 2.1: PoC 复现信息（reproduction_steps + curl_command）
@@ -1186,13 +1186,13 @@ class V100Orchestrator:
             if isinstance(burp_cookies, dict):
                 cookies.update({str(k): str(v) for k, v in burp_cookies.items()})
         except Exception:  # noqa: BLE001
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
         try:
             if self.session is not None and getattr(self.session, "cookies", None):
                 for k, v in self.session.cookies.items():
                     cookies.setdefault(str(k), str(v))
         except Exception:  # noqa: BLE001
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
         return "; ".join(f"{k}={v}" for k, v in cookies.items())
 
     def _build_curl_command(self, finding: Dict, attack_url: str) -> str:
@@ -1254,7 +1254,7 @@ class V100Orchestrator:
             from vulnclaw.core.models import apply_evidence_schema
             apply_evidence_schema(finding)
         except Exception:  # noqa: BLE001 - 规范层缺席不阻断 finding 落库
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
         # 轨道2 2.2: 双源确认（引擎命中 + Burp 独立确认）
         burp_ok = bool(finding.get("burp_confirmed") or finding.get("burp_verified"))
@@ -1305,7 +1305,7 @@ class V100Orchestrator:
             try:
                 await self._scan_idor()
             except Exception:  # noqa: BLE001 - IDOR 线异常不阻断 extras 其余分支
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
 
         # C 方案社区线（2026-09-08）：Nuclei 社区模板通用检测，与 extras 收尾一并执行
         if (
@@ -1315,7 +1315,7 @@ class V100Orchestrator:
             try:
                 await self._run_nuclei_community_line()
             except Exception:  # noqa: BLE001 - 社区线异常不阻断 extras
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
 
         if self._enable_default_creds:
             await self._check_default_creds()
@@ -1325,21 +1325,21 @@ class V100Orchestrator:
             try:
                 await self._run_sequence_chain_line()
             except Exception:  # noqa: BLE001 - 序列线异常不阻断 extras
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
 
         # 声明驱动产线（2026-09-10）：声明集覆盖老引擎够不到的注入位置
         if getattr(settings, "vulnspec_line_enabled", True):
             try:
                 await self._run_vulnspec_line()
             except Exception:  # noqa: BLE001 - 声明线异常不阻断 extras
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
 
         # 元orphic 不变量产线（ID 越权候选为只读，零副作用）
         if getattr(settings, "metamorphic_line_enabled", True):
             try:
                 await self._run_metamorphic_line()
             except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
 
         if self._enable_business_logic:
             await self._run_business_logic_scan()
@@ -1355,14 +1355,14 @@ class V100Orchestrator:
         if self._burp_scan_task is not None:
             try:
                 await self._burp_scan_task
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ Burp 扫描任务异常: {e}")
             finally:
                 self._burp_scan_task = None
         if self._browser_passive_task is not None and not self._browser_passive_task.done():
             try:
                 await self._browser_passive_task
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ 浏览器被动爬虫任务异常: {e}")
             finally:
                 self._browser_passive_task = None
@@ -1394,7 +1394,7 @@ class V100Orchestrator:
                 f"📊 扫描指标已落盘 metrics/: 引擎调用 {metrics['total_engine_calls']} 次 / "
                 f"命中 {metrics['total_findings']} / 耗时 {metrics['scan_duration_s']}s"
             )
-        except Exception as _me:
+        except Exception as _me:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"指标落盘失败（不影响扫描）: {_me}")
 
     def _ai_cost_usd(self) -> float:
@@ -1403,7 +1403,7 @@ class V100Orchestrator:
             from vulnclaw.ai.core import get_llm_client
             client = get_llm_client()
             return round(float(getattr(client.budget, "cost_estimate", 0.0)), 4)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return 0.0
 
     def _maybe_trip_cost_breaker(self) -> None:
@@ -1412,7 +1412,7 @@ class V100Orchestrator:
             return
         try:
             cost = self._ai_cost_usd()
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return
         if cost > getattr(settings, "ai_cost_budget_usd", 0.5):
             logger.warning(
@@ -1482,7 +1482,7 @@ class V100Orchestrator:
                 f"🌲 [AgentCoordinator] 完成: agents={len(coord.nodes)}, "
                 f"snapshot={coord.snapshot.version}, 黑板={coord.snapshot.blackboard.digest()}"
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ [AgentCoordinator] 执行失败（不影响主链路）: {e}")
 
     async def _feed_live_intake(self) -> None:
@@ -1515,7 +1515,7 @@ class V100Orchestrator:
                     fed += 1
             if fed:
                 logger.info(f"   [SP15.3] 实时补测: 采集->任务 {fed} 条联邦入队")
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning("[SP15.3] live intake feed 失败，跳过", exc_info=True)
 
     async def _run_react_gated_deep_dive(self) -> None:
@@ -1597,7 +1597,7 @@ class V100Orchestrator:
             try:
                 self._checkpoint.save_stage_start(idx, name)
             except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
         try:
             yield True
         finally:
@@ -1605,7 +1605,7 @@ class V100Orchestrator:
                 try:
                     self._checkpoint.save_stage_done(idx, name)
                 except Exception:  # noqa: BLE001
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
 
     async def _run_phase_timeboxed(self, name: str, coro):
         """SH17.1 阶段预算：单阶段 wall-clock 超时只中断本阶段，跳过继续（不整扫报废）。
@@ -1762,7 +1762,7 @@ class V100Orchestrator:
                     "误报率风险偏高，建议配置 AI_MODELS/AI_API_KEY 后再扫"
                 )
         except Exception:  # noqa: BLE001
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
         # P4-3: 后台更新 Nuclei 模板（不阻塞扫描启动，收尾时回收）
         self._nuclei_update_task = None
@@ -1770,7 +1770,7 @@ class V100Orchestrator:
             from vulnclaw.modules.vuln_scanner.cve_nuclei import update_nuclei_templates
 
             self._nuclei_update_task = asyncio.create_task(update_nuclei_templates())
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"Nuclei 模板更新任务未启动: {exc}")
         try:
             auto_qps, auto_tasks = await self._auto_tune()
@@ -1826,7 +1826,7 @@ class V100Orchestrator:
                     loop.run_in_executor(None, get_memory),
                     timeout=60.0
                 )
-            except (asyncio.TimeoutError, Exception):
+            except (asyncio.TimeoutError, Exception):  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning("⚠️ ChromaDB 初始化超时，降级到内存模式")
                 self.memory = None
 
@@ -1919,7 +1919,7 @@ class V100Orchestrator:
                 try:
                     self._checkpoint.save_agent_memory("shared_knowledge", self._ensure_shared_knowledge())
                 except Exception:  # noqa: BLE001
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
             self._apply_final_review_gate()
             async with self._stage("report"):
                 # P5-1: 收尾前把全部 findings 落盘（双保险，_add_finding 增量已覆盖）
@@ -1928,7 +1928,7 @@ class V100Orchestrator:
                         for f in self.findings:
                             self._checkpoint.add_finding(f)
                     except Exception:  # noqa: BLE001
-                        logger.debug("suppressed exception (core audit)")
+                        audit_suppressed()
                 _pt = time.monotonic()
                 report = await self._run_phase_timeboxed("report", self._generate_report())
                 self._phase_timings['report'] = time.monotonic() - _pt
@@ -1942,9 +1942,9 @@ class V100Orchestrator:
                 try:
                     self._checkpoint.mark_finished()
                 except Exception:  # noqa: BLE001
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
             return report
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"扫描过程中发生错误: {e}")
             import traceback
             traceback.print_exc()
@@ -1955,8 +1955,8 @@ class V100Orchestrator:
             await self._save_target_profile_a32()
             try:
                 self._emit_metrics()
-            except Exception:
-                logger.debug("suppressed exception (core audit)")
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
             self._apply_final_review_gate()
             return await self._generate_report()
 
@@ -1968,7 +1968,7 @@ class V100Orchestrator:
         try:
             if not task.done():
                 await asyncio.wait_for(asyncio.shield(task), timeout=5)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             task.cancel()
         finally:
             self._nuclei_update_task = None

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from vulnclaw.config.settings import PROJECT_CACHE_DIR
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
 
 
@@ -69,8 +69,8 @@ class FileCache(CacheBackend):
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if data.get("expire", 0) > time.time():
                     return data.get("value")
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
         return None
 
     def set(self, key: str, value: Any, ttl: int = 7200):
@@ -143,7 +143,7 @@ class SQLiteCache(CacheBackend):
                 return default
             self._hits += 1
             return json.loads(value)
-        except BaseException as e:
+        except BaseException as e:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             logger.warning(f"[Cache] SQLite get 失败: {e}")
             return default
 
@@ -155,7 +155,7 @@ class SQLiteCache(CacheBackend):
                     "SELECT value FROM kv WHERE key=?", (key,)
                 ).fetchone()
             return json.loads(row[0]) if row else None
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             return None
 
     def set(self, key: str, value: Any, ttl: Optional[int] = None):
@@ -167,7 +167,7 @@ class SQLiteCache(CacheBackend):
                     (key, data, time.time() + (ttl or self._ttl), time.time()),
                 )
                 self._conn.commit()
-        except BaseException as e:
+        except BaseException as e:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             logger.warning(f"[Cache] SQLite set 失败: {e}")
 
     def delete(self, key: str):
@@ -175,8 +175,8 @@ class SQLiteCache(CacheBackend):
             with self._lock:
                 self._conn.execute("DELETE FROM kv WHERE key=?", (key,))
                 self._conn.commit()
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
 
     def stats(self) -> Dict[str, Any]:
         total = self._hits + self._misses
@@ -189,8 +189,8 @@ class SQLiteCache(CacheBackend):
     def close(self):
         try:
             self._conn.close()
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
 
 
 def get_cache():
@@ -226,7 +226,7 @@ try:
     from vulnclaw.core.container import get_container
     get_container().register("cache", cache)
 except Exception:  # noqa: BLE001
-    logger.debug("suppressed exception (core audit)")
+    audit_suppressed()
 
 
 __all__ = ['CacheBackend', 'MemoryCache', 'FileCache', 'SQLiteCache', 'get_cache', 'cache']

@@ -34,7 +34,7 @@ from typing import Any, Optional
 from aiohttp import web
 
 from vulnclaw.config.settings import settings
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "vulnclaw-mcp-server"
@@ -673,7 +673,7 @@ class MCPJsonRpcHandler:
             if req_id is not None:
                 return self._success_response(req_id, result)
             return {}
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"MCP 请求处理异常: {exc}\n{traceback.format_exc()}")
             if req_id is not None:
                 return self._error_response(req_id, -32603, str(exc))
@@ -911,7 +911,7 @@ class MCPJsonRpcHandler:
             finally:
                 # 修复：审计结束后关闭共享会话，避免 Unclosed client session 警告
                 await close_shared_session()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"API 审计失败: {exc}\n{traceback.format_exc()}")
             raise ValueError(f"API 审计失败: {exc}")
 
@@ -1003,7 +1003,7 @@ class MCPJsonRpcHandler:
                 )
             finally:
                 await close_shared_session()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"MCP 利用验证失败: {exc}\n{traceback.format_exc()}")
             raise ValueError(f"利用验证失败: {exc}")
 
@@ -1050,7 +1050,7 @@ class MCPJsonRpcHandler:
                 report = await _run_quietly(agent.run())
             finally:
                 await close_shared_session()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"MCP 深度渗透失败: {exc}\n{traceback.format_exc()}")
             raise ValueError(f"深度渗透失败: {exc}")
 
@@ -1456,7 +1456,7 @@ class MCPJsonRpcHandler:
             )
         except ValueError as exc:
             raise ValueError(str(exc))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"MCP engine.run 失败: {exc}\n{traceback.format_exc()}")
             raise ValueError(f"引擎执行失败: {exc}")
 
@@ -1504,7 +1504,7 @@ class MCPStdioServer:
             await self._read_loop()
         except asyncio.CancelledError:
             logger.info("MCP Server 收到取消信号")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"MCP Server 异常退出: {exc}\n{traceback.format_exc()}")
 
     async def _read_loop(self) -> None:
@@ -1540,7 +1540,7 @@ class MCPStdioServer:
                     self._write_response(response)
             except json.JSONDecodeError:
                 continue
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.error(f"消息处理异常: {exc}")
                 buffer = b""
 
@@ -1928,7 +1928,7 @@ class MCPHttpServer:
 
         try:
             body = await request.json()
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return web.json_response(
                 {"jsonrpc": "2.0", "error": {"code": -32700, "message": "Parse error"}},
                 status=400,
@@ -1977,7 +1977,7 @@ class MCPHttpServer:
             if server is not None and getattr(server, "sockets", None):
                 self._actual_port = server.sockets[0].getsockname()[1]
         except Exception:  # noqa: BLE001
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
         scope = "本机（外网不可达）" if is_local_host(self._host) else "外部网络"
         logger.info(f"MCP HTTP Server 已启动: http://{self._host}:{self.actual_port}/mcp")
@@ -1991,7 +1991,7 @@ class MCPHttpServer:
             while True:
                 await asyncio.sleep(3600)
         except asyncio.CancelledError:
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
         finally:
             await self._runner.cleanup()
 
@@ -2180,7 +2180,7 @@ async def scan_worker(event_bus: Optional[ScanEventBus] = None) -> None:
                 completed_at=time.time(),
             )
 
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"Scan Worker 扫描失败: {scan_id} - {exc}\n{traceback.format_exc()}")
             await bus.update_job(
                 scan_id,
@@ -2224,7 +2224,7 @@ def main() -> None:
         asyncio.run(run_mcp_server())
     except KeyboardInterrupt:
         logger.info("MCP Server 已停止")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.error(f"MCP Server 启动失败: {exc}")
         sys.exit(1)
 

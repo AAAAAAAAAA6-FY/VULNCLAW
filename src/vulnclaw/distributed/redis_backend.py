@@ -116,7 +116,7 @@ class RedisContext:
                         logger.info(f"🔄 [RedisContext] WAL 回放 {n} 条（{origin}）")
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"⚠️ [RedisContext] WAL 回放失败: {exc}")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self._fallback_mode = True
             self._redis = None
             self._degraded_reason = f"connect: {type(exc).__name__}: {exc}"
@@ -355,7 +355,7 @@ class RedisContext:
             try:
                 serialized = self._serialize(value)
                 await self._redis.set(self._make_key(key), serialized)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ [RedisContext] set 失败，降级: {exc}")
                 self._fallback_write(key, value)
 
@@ -374,7 +374,7 @@ class RedisContext:
                 if data is None:
                     return default
                 return self._deserialize(data)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ [RedisContext] get 失败，降级: {exc}")
                 return self._fallback_data.get(key, default)
 
@@ -409,7 +409,7 @@ class RedisContext:
                     await self._redis.set(self._make_key(key), self._serialize(current))
                 else:
                     await self._redis.set(self._make_key(key), self._serialize(value))
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ [RedisContext] update 失败，降级: {exc}")
                 self._update_in_memory(key, value)
 
@@ -447,7 +447,7 @@ class RedisContext:
                 raw = await self._redis.get(self._make_key(key))
                 await self._redis.delete(self._make_key(key))
                 return self._deserialize(raw)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ [RedisContext] get_and_clear 失败: {exc}")
                 return self._fallback_delete(key)
 
@@ -475,7 +475,7 @@ class RedisContext:
                 if batch:
                     await self._mget_into(result, batch, prefix_len)
                 return result
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ [RedisContext] get_all 失败: {exc}")
                 return dict(self._fallback_data)
 
@@ -527,7 +527,7 @@ class RedisContext:
                         await self._redis.delete(*raw_keys)
                         removed += len(raw_keys)
                 logger.info(f"🧹 [RedisContext] 清空 {removed} 个键")
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ [RedisContext] clear 失败: {exc}")
                 self._fallback_data.clear()
                 self._wal_append("clear", "*")
@@ -544,5 +544,5 @@ class RedisContext:
 
             try:
                 return await self._redis.exists(self._make_key(key)) > 0
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return key in self._fallback_data

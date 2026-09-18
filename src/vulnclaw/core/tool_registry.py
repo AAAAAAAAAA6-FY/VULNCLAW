@@ -417,7 +417,7 @@ async def _sandbox_docker(cmd: List[str], timeout: int, stdin_text: Optional[str
     try:
         client = docker.from_env()
         client.ping()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         raise SandboxUnavailableError(f"Docker 守护进程不可用: {exc}")
     image = image or getattr(settings, "sandbox_image", "alpine:latest")
     try:
@@ -437,12 +437,12 @@ async def _sandbox_docker(cmd: List[str], timeout: int, stdin_text: Optional[str
         return exit_status, stdout, stderr
     except SandboxUnavailableError:
         raise
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         raise SandboxUnavailableError(f"Docker 执行失败: {exc}")
     finally:
         try:
             client.containers.get(container.id).remove(force=True)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
 
 
@@ -452,15 +452,25 @@ async def sandbox_run(cmd: List[str], timeout: int, stdin_text: Optional[str] = 
     """统一沙箱执行入口。
 
     - level=read：直接 local（无需隔离，省开销）。
-    - level in (write,destructive)：若 settings.sandbox_enabled 且后端可用则隔离执行，
-      否则退回 local。docker 后端不可用时明确告警并降级。
+    - level in (write,destructive)：
+        · **危险模式（DANGEROUS_MODE=allow）下默认强制 docker 隔离**（2026-09-18 加固）——
+          危险模式才会真正执行 write/destructive 动作，此时 local 后端等于"零隔离直接跑"，
+          风险与收益不匹配。用户显式配了非 local 的 sandbox_backend 时尊重其选择。
+        · 否则按 settings.sandbox_enabled 取 sandbox_backend。
+      任一情况下 docker 不可用都会明确告警并降级 local（fail-open，不阻断扫描）。
     backend 可显式指定（测试/未来协调器复用），None 时按 settings 推导。
     返回 (returncode, stdout, stderr)。
     """
     if backend is None:
         backend = "local"
-        if level in ("write", "destructive") and getattr(settings, "sandbox_enabled", False):
-            backend = getattr(settings, "sandbox_backend", "local")
+        if level in ("write", "destructive"):
+            _danger = str(getattr(settings, "dangerous_mode", "deny") or "deny").strip().lower()
+            _configured = str(getattr(settings, "sandbox_backend", "local") or "local").strip().lower()
+            if _danger == "allow" and _configured == "local":
+                backend = "docker"
+                logger.info("🔒 [Sandbox] 危险模式：write/destructive 动作默认走 docker 隔离")
+            elif getattr(settings, "sandbox_enabled", False):
+                backend = _configured
     if backend == "docker":
         try:
             return await _sandbox_docker(cmd, timeout, stdin_text)
@@ -691,7 +701,7 @@ async def _run_tool_impl(
 
         return result
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.error(f"❌ [Tool] {name} 执行失败: {e}")
         return _finalize_failure(name, str(e), cmd=cmd_str)
 

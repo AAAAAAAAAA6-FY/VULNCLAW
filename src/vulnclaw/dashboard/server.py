@@ -318,7 +318,7 @@ class DashboardServer:
                 return JSONResponse({"error": "unauthorized"}, status_code=401)
             try:
                 body = await request.json()
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return JSONResponse({"error": "invalid json body"}, status_code=400)
             if not isinstance(body, dict) or "format" not in body or "payload" not in body:
                 return JSONResponse({"error": "body 需含 format 与 payload"}, status_code=400)
@@ -469,7 +469,7 @@ class DashboardServer:
                     "timestamp": time.time(),
                     "data": status,
                 })
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ [Dashboard] 推送异常: {exc}")
 
             await asyncio.sleep(0.5)  # 500ms 推送间隔，延迟 < 1s
@@ -504,7 +504,7 @@ class DashboardServer:
                 single_connection_client=True,
             )
             await asyncio.wait_for(self._redis.ping(), timeout=socket_timeout)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self._redis = None
             self._redis_backoff_until = now + self._redis_backoff_seconds
             return None
@@ -530,7 +530,7 @@ class DashboardServer:
                 "completed_tasks": result_queue_len,
                 "timestamp": time.time(),
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return {"error": str(exc)}
 
     @staticmethod
@@ -554,7 +554,7 @@ class DashboardServer:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ [Dashboard] 报告解析失败 {path.name}: {exc}")
             return None
 
@@ -567,7 +567,7 @@ class DashboardServer:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(report, f, indent=2, ensure_ascii=False, default=str)
             return path
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ [Dashboard] 报告保存失败: {exc}")
             return None
 
@@ -586,7 +586,7 @@ class DashboardServer:
             webhook_dir.mkdir(parents=True, exist_ok=True)
             with open(webhook_dir / "feed.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ [Dashboard] webhook feed 写入失败: {exc}")
 
     async def _get_scans(self) -> List[Dict]:
@@ -718,7 +718,7 @@ class DashboardServer:
                     max_tasks=max_tasks,
                     initial_qps=initial_qps,
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.error(f"❌ [Dashboard] 扫描失败 {scan_id} ({target}): {exc}")
                 return
             finally:
@@ -755,7 +755,7 @@ class DashboardServer:
                     "tasks_completed": info.get("tasks_completed", "0"),
                 })
             return workers
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return []
 
     async def start(self) -> None:

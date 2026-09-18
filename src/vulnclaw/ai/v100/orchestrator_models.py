@@ -55,7 +55,7 @@ class ModelRoutingMixin:
             if not pool:
                 logger.info("ℹ️ 未配置 AI 模型（AI_MODELS 为空），进入纯引擎模式")
             return pool
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"加载模型池失败: {e}，使用默认模型")
             return getattr(settings, 'DEFAULT_AI_MODEL_CODES', ["1", "2", "4", "5"])
 
@@ -237,7 +237,7 @@ class ModelRoutingMixin:
             )
             await self._record_model_result(model, True)
             return result
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             await self._record_model_result(model, False, str(e))
             fallback_model = await self._get_next_model()
             if fallback_model != model:
@@ -255,7 +255,7 @@ class ModelRoutingMixin:
                     )
                     await self._record_model_result(fallback_model, True)
                     return result
-                except Exception as e2:
+                except Exception as e2:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     await self._record_model_result(fallback_model, False, str(e2))
                     try:
                         client, provider_key, model_from_balancer = await self.balancer.get_client()
@@ -270,7 +270,7 @@ class ModelRoutingMixin:
                         )
                         await self._record_model_result(model_from_balancer, True)
                         return result
-                    except Exception as e3:
+                    except Exception as e3:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         await self._record_model_result(fallback_model_name, False, str(e3))
                         raise RuntimeError(f"所有模型调用失败（含负载均衡器）: {e3}")
             try:
@@ -286,6 +286,6 @@ class ModelRoutingMixin:
                 )
                 await self._record_model_result(model_from_balancer, True)
                 return result
-            except Exception as e3:
+            except Exception as e3:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 await self._record_model_result(fallback_model_name, False, str(e3))
                 raise RuntimeError(f"所有模型调用失败（含负载均衡器）: {e3}")

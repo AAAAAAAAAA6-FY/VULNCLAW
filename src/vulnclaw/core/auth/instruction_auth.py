@@ -129,7 +129,7 @@ async def _http_form_login(
     ) as client:
         try:
             resp = await client.get(login_url)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"指令登录降级失败（加载登录页）: {exc}")
             return None
 
@@ -161,7 +161,7 @@ async def _http_form_login(
                 resp = await client.get(action, params=data)
             else:
                 resp = await client.post(action, data=data)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"指令登录降级失败（提交表单）: {exc}")
             return None
 
@@ -169,7 +169,7 @@ async def _http_form_login(
         # 而最终 resp.cookies 只含最终响应自身，会漏掉登录会话 cookie。
         try:
             cookies = {k: v for k, v in client.cookies.items() if k and v}
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             cookies = {k: v for k, v in resp.cookies.items() if k and v}
         if not cookies:
             logger.warning("指令登录降级：目标未下发任何 Cookie")
@@ -198,7 +198,7 @@ async def _login_one(login_url: str, acct: Acct) -> Optional[Dict[str, str]]:
             )
             if cookies:
                 return cookies
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"Playwright 登录异常，改用 HTTP 降级: {exc}")
 
     return await _http_form_login(login_url, acct.username, acct.password)
@@ -214,7 +214,7 @@ async def _register_role_sessions(domain: str, role_cookies) -> None:
         from vulnclaw.core.auth.session_manager import get_session_manager
 
         sm = get_session_manager()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"指令多角色注册跳过（session_manager 不可用）: {exc}")
         return
     for role, cookies in role_cookies:
@@ -225,7 +225,7 @@ async def _register_role_sessions(domain: str, role_cookies) -> None:
                 domain=domain,
             )
             logger.info(f"🔑 指令角色会话已注册: ins:{role or 'user'}（{len(cookies)} 条 Cookie）")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"指令角色会话注册失败（{role or 'user'}）: {exc}")
 
 
@@ -256,7 +256,7 @@ async def try_instruction_login(
     for idx, acct in enumerate(ins.accounts):
         try:
             cookies = await _login_one(login_url, acct)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"指令登录异常（{acct.username}:{_MASKED}）: {exc}")
             continue
         if not cookies:

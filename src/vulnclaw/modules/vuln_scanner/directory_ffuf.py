@@ -14,7 +14,7 @@ import time
 
 import re
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core_modules.cache import SQLiteCache
 from typing import List, Tuple
@@ -68,7 +68,7 @@ async def run_ffuf_async(target: str, concurrency: int = 20, timeout: int = 120)
                     lines = [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
                 logger.info(f"📂 [FFUF] 从字典文件 {s} 加载 {len(lines)} 条")
                 return lines
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"📂 [FFUF] 读取字典文件 {s} 失败: {exc}")
                 return []
         # 否则作为 逗号分隔 的内联字典
@@ -215,7 +215,7 @@ async def run_ffuf_async(target: str, concurrency: int = 20, timeout: int = 120)
                         )
                 except json.JSONDecodeError as e:
                     logger.warning(f"📂 [FFUF] JSON 解析失败: {e}，尝试用纯文本预览: {open(output_file,'r',encoding='utf-8',errors='ignore').read()[:300]}")
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.warning(f"📂 [FFUF] 读取/解析输出异常: {e}")
         logger.info(f"📂 [FFUF] 发现目录: {len(dirs)} 条")
         # P1-1 修复补全：此前只有读没有写（缓存永远 miss、增量模式从未生效）。
@@ -230,7 +230,7 @@ async def run_ffuf_async(target: str, concurrency: int = 20, timeout: int = 120)
     except asyncio.TimeoutError:
         logger.warning(f"📂 [FFUF] 进程通信超时 (> {timeout + 30}s)；cmd={' '.join(cmd)}")
         return []
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(
             f"📂 [FFUF] 运行异常: {e} (exit={code})；stderr[:300]={(err or '')[:300]}"
         )
@@ -240,8 +240,8 @@ async def run_ffuf_async(target: str, concurrency: int = 20, timeout: int = 120)
             if os.path.exists(f):
                 try:
                     os.unlink(f)
-                except BaseException:
-                    logger.debug("suppressed exception (core audit)")
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    audit_suppressed()
 
 
 __all__ = ['run_ffuf_async']

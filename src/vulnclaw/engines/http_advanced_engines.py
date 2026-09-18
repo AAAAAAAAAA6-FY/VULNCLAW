@@ -108,7 +108,7 @@ class CSRFEngine(BaseEngine):
                         'evidence': f'{method.upper()} 表单 action="{action}" 未发现 CSRF Token（字段: {", ".join(input_names[:8])}）',
                         'recommendation': '状态变更表单加入随机 CSRF Token（同步器令牌模式）并服务端校验',
                     })
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[{self.name}] CSRF 检测异常: {e}")
         return findings
 
@@ -199,7 +199,7 @@ class WebCacheDeceptionEngine(BaseEngine):
                     'evidence': f'动态内容可通过 .css 伪装路径访问（长度比 {len_ratio:.0%}），但未检出缓存命中证据头，请人工确认 CDN/代理缓存行为',
                     'recommendation': '人工确认前端缓存/代理是否缓存此类带扩展名路径',
                 })
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[{self.name}] 缓存欺骗检测异常: {e}")
         return findings
 

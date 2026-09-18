@@ -225,7 +225,7 @@ class IDOREngine(BaseEngine):
             if status >= 500:
                 return None
             return text or ""
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
 
     def _idor_other_user(self, base: str, txt: str) -> bool:
@@ -247,7 +247,7 @@ class IDOREngine(BaseEngine):
         for _t in (base, txt):
             try:
                 _j = _json.loads(_t)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return False
             if not isinstance(_j, dict):
                 return False
@@ -335,7 +335,7 @@ class IDOREngine(BaseEngine):
     f"🚨 发现 IDOR: {test_url} ({param}={mutated_value})")
                             break
 
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.debug(f"IDOR 测试异常: {e}")
 
         return findings
@@ -391,7 +391,7 @@ class IDOREngine(BaseEngine):
                 mutations.append("")
                 mutations.append(f"{num}a")
                 mutations.append(f"a{num}")
-            except:
+            except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
                 logger.debug("suppressed exception (engine audit)")
 
         elif re.match(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', original_id, re.I):
@@ -423,7 +423,7 @@ class IDOREngine(BaseEngine):
                     new_encoded = base64.b64encode(decoded).decode()
                     if new_encoded != original_id:
                         mutations.append(new_encoded)
-            except:
+            except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
                 logger.debug("suppressed exception (engine audit)")
 
         elif re.match(r'^[0-9a-f]{32,64}$', original_id, re.I):
@@ -590,7 +590,7 @@ class IDOREngine(BaseEngine):
             json_match = re.search(r'\{.*\}', cleaned, re.DOTALL)
             if json_match:
                 return json.loads(json_match.group())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"AI 验证 IDOR 失败: {e}")
 
         if diff_score > 0.4 and sensitive_data:
@@ -668,7 +668,7 @@ class IDOREngine(BaseEngine):
                             'role_privilege': role_privilege,
                             'recommendation': '检查权限中间件配置'
                         })
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"垂直越权检测异常: {e}")
 
         return findings
@@ -1055,7 +1055,7 @@ class JWTEngine(BaseEngine):
                 'severity': 'Info',
                 'detail': f'无法解码 JWT: {e}'
             })
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             analysis['vulnerabilities'].append({
                 'type': 'JWT 分析异常',
                 'severity': 'Info',
@@ -1084,7 +1084,7 @@ class JWTEngine(BaseEngine):
                     decoded = jwt_lib.decode(token, secret, algorithms=[alg])
                     if decoded:
                         return secret
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     continue
             return None
 
@@ -1144,7 +1144,7 @@ class JWTEngine(BaseEngine):
                     'evidence': '相同 Token 两次请求返回相同响应',
                     'recommendation': '建议在 JWT 中添加 jti 字段或过期时间较短'
                 }
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1176,7 +1176,7 @@ class JWTEngine(BaseEngine):
         try:
             header = json.loads(self._b64url_decode(parts[0]))
             payload = json.loads(self._b64url_decode(parts[1]))
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         header["alg"] = "none"
         eh = self._b64url_encode(json.dumps(header, separators=(",", ":")).encode())
@@ -1192,7 +1192,7 @@ class JWTEngine(BaseEngine):
             return None
         try:
             header = json.loads(self._b64url_decode(parts[0]))
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         alg = (header.get("alg") or "").upper()
         if not alg.startswith("HS"):
@@ -1217,7 +1217,7 @@ class JWTEngine(BaseEngine):
         try:
             header = json.loads(self._b64url_decode(parts[0]))
             payload = json.loads(self._b64url_decode(parts[1]))
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         payload.update(claims)
         alg = (header.get("alg") or "HS256").upper()
@@ -1250,7 +1250,7 @@ class JWTEngine(BaseEngine):
             if st_ok < 400:  # 弱判定：伪造被接受即可疑（服务端可能完全不校验）
                 return None
             return False
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
@@ -1262,7 +1262,7 @@ class JWTEngine(BaseEngine):
                 continue
             try:
                 status, text, headers = await async_get(ep, session=session, timeout=8, no_retry=True)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             tokens = set(re.findall(self.JWT_PATTERN, text or ""))
             for hname, hval in (headers or {}).items():
@@ -1443,7 +1443,7 @@ class OAuthEngine(BaseEngine):
                         'status': status
                     })
                     logger.info(f"🎯 发现 OAuth 授权端点: {test_url}")
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
 
         for path in self.TOKEN_PATHS:
@@ -1463,7 +1463,7 @@ class OAuthEngine(BaseEngine):
                         'status': status
                     })
                     logger.info(f"🎯 发现 OAuth Token 端点: {test_url}")
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
 
         return endpoints
@@ -1483,7 +1483,7 @@ class OAuthEngine(BaseEngine):
             return '编码/双重编码'
         try:
             host = urlparse(payload).hostname or ''
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             host = ''
         # 白名单后缀附加：合法域被追加攻击者后缀（如 trusted.com.evil.com）
         if host.endswith('.evil.com') and 'trusted.com' in host:
@@ -1518,10 +1518,10 @@ class OAuthEngine(BaseEngine):
                     status = resp.status
                     try:
                         body = await resp.text()
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         body = ""
                     headers = resp.headers
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
                 continue
 
@@ -1624,7 +1624,7 @@ class OAuthEngine(BaseEngine):
                         'evidence': f'允许添加额外 Scope: {evil_scope}，原 Scope: {orig_scope}',
                         'recommendation': '验证请求的 Scope 是否属于客户端允许的范围'
                     }
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1669,7 +1669,7 @@ class OAuthEngine(BaseEngine):
                         'evidence': f'client_id 可被替换为 {fake_client}，仍返回授权码',
                         'recommendation': '验证 client_id 与回调 URI 的绑定关系'
                     }
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1755,7 +1755,7 @@ class OAuthEngine(BaseEngine):
             json_match = re.search(r'\{.*\}', cleaned, re.DOTALL)
             if json_match:
                 return json.loads(json_match.group())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"AI OAuth 分析失败: {e}")
 
         return {"issues": [], "severity": "Low", "recommendations": [], "overall_score": 70}
@@ -1850,7 +1850,7 @@ class SessionEngine(BaseEngine):
                     if entropy_finding:
                         findings.append(entropy_finding)
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"Session 检测失败: {e}")
 
         logout_findings = await self._test_logout_bypass(target, session)
@@ -1976,7 +1976,7 @@ class SessionEngine(BaseEngine):
                         "recommendation": "手动验证注销后 Session 是否失效"
                     })
                     break
-            except:
+            except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
                 logger.debug("suppressed exception (engine audit)")
 
         return findings
@@ -2029,7 +2029,7 @@ class SessionEngine(BaseEngine):
                     "evidence": f"注入 '{session_name}={fixed_value}' 后服务器未重新生成会话 Cookie，存在会话固定风险",
                     "recommendation": "登录成功时重新生成 Session ID 并轮换 Cookie 值"
                 })
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"会话固定检测失败: {e}")
         return findings
 
@@ -2059,7 +2059,7 @@ class SessionEngine(BaseEngine):
                                 "若注销后会话仍有效则存在'同时登录不失效'风险",
                     "recommendation": "设置合理的会话过期时间；注销时强制服务端使会话失效"
                 })
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
         return findings
 
@@ -2151,7 +2151,7 @@ class WeakCredentialEngine(BaseEngine):
                 continue
             try:
                 _bresp = await async_get(ep, session=session, timeout=self.TIMEOUT, no_retry=True)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if not _bresp or _bresp[0] != 401:
                 continue
@@ -2165,7 +2165,7 @@ class WeakCredentialEngine(BaseEngine):
                 try:
                     _resp = await async_get(ep, session=session, timeout=self.TIMEOUT, no_retry=True,
                                             headers={"Authorization": f"Basic {_tok}"})
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     continue
                 _st = _resp[0]
                 _txt = _resp[1] or ""
@@ -2211,7 +2211,7 @@ class WeakCredentialEngine(BaseEngine):
                 resp = await async_get(url, session=session, timeout=self.TIMEOUT, no_retry=True)
                 status = resp[0]
                 text = resp[1] or ""
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if status in (401, 405):
                 endpoints.append(url)
@@ -2276,7 +2276,7 @@ class WeakCredentialEngine(BaseEngine):
                 if status not in (404, 405, 415):
                     return status, text, headers
                 last = (status, text, headers)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         return last
 
@@ -2360,7 +2360,7 @@ class PasswordResetEngine(BaseEngine):
                     if status in (200, 301, 302, 405):
                         found.append(u)
                         break
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     continue
         return found
 
@@ -2400,7 +2400,7 @@ class PasswordResetEngine(BaseEngine):
             body = str(base_resp[1] or "") if base_resp else ""
             status_none = base_resp[0] if base_resp else 0
             probed.append((body, status_none))
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             probed = []
         if probed:
             # 存在明显"不存在"提示 → 响应区分账号存在性 = 用户枚举面
@@ -2441,7 +2441,7 @@ class PasswordResetEngine(BaseEngine):
                         "evidence": "对同一账号连续两次重置请求均返回可用状态，缺少速率限制或验证码校验",
                         "recommendation": "为密码重置增加图形/短信验证码、失败锁定与速率限制",
                     })
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
         return out
 
@@ -2454,7 +2454,7 @@ class PasswordResetEngine(BaseEngine):
             data[p] = account
         try:
             resp = await async_post(url, data=data, session=session, timeout=8)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         if isinstance(resp, tuple):
             return resp

@@ -59,7 +59,7 @@ class TestSentinelGuardResilience:
                         try:
                             await q.is_drained()
                             fail = 0
-                        except Exception:
+                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                             fail += 1
                             if fail >= 5:
                                 break

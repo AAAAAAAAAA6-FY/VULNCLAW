@@ -24,7 +24,7 @@ def _httpbin_reachable() -> bool:
     try:
         with urllib.request.urlopen(f"{HTTPBIN}/get", timeout=6) as r:
             return r.status == 200
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return False
 
 

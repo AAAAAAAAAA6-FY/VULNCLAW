@@ -79,7 +79,7 @@ class PayloadMutator:
                 variants.add(enc2)
         except (TypeError, ValueError, urllib.parse.URLError) as exc:
             logger.debug("encode 失败: %s", exc)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning("encode 未知异常: %s", exc)
 
         variants.add(payload.replace(" ", "\u00a0"))

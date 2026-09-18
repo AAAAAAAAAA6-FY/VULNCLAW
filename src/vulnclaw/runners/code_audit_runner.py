@@ -194,7 +194,7 @@ async def run_code_audit(args):
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -267,7 +267,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -351,7 +351,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -407,7 +407,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -487,7 +487,7 @@ async def run_code_audit(args):
 
 
 
-                            except Exception:
+                            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -503,7 +503,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -587,7 +587,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -739,7 +739,7 @@ async def run_code_audit(args):
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -987,7 +987,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 

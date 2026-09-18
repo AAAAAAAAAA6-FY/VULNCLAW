@@ -65,7 +65,7 @@ class BackupFileLeakEngine(BaseEngine):
             probe_url = f"{base}/{path}"
             try:
                 resp = await async_get(probe_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if not resp or resp[0] != 200:
                 continue
@@ -121,7 +121,7 @@ class SwaggerApiDocEngine(BaseEngine):
             probe_url = base + path
             try:
                 resp = await async_get(probe_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if not resp or resp[0] != 200:
                 continue
@@ -143,7 +143,7 @@ class SwaggerApiDocEngine(BaseEngine):
             probe_url = base + path
             try:
                 resp = await async_get(probe_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if not resp or resp[0] != 200:
                 continue
@@ -189,7 +189,7 @@ class GraphQLIntrospectionEngine(BaseEngine):
                     ep, json={"query": self.SCHEMA_QUERY},
                     session=session, timeout=settings.timeout, no_retry=True,
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if not resp:
                 continue
@@ -240,7 +240,7 @@ class RateLimitEngine(BaseEngine):
         for login_url in candidates:
             try:
                 resp = await async_get(login_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if not resp:
                 continue
@@ -255,7 +255,7 @@ class RateLimitEngine(BaseEngine):
                         login_url, data={"username": ghost, "password": "vlc_wrong_xyz"},
                         session=session, timeout=settings.timeout, no_retry=True,
                     )
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     break
                 if not r:
                     break
@@ -297,7 +297,7 @@ class VerbTamperingEngine(BaseEngine):
         base = target.split("?")[0].rstrip("/")
         try:
             resp = await async_options(base, session=session, timeout=settings.timeout)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return findings
         if not resp:
             return findings
@@ -359,7 +359,7 @@ class PrometheusMetricsExposureEngine(BaseEngine):
             probe_url = base + path
             try:
                 resp = await async_get(probe_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if not resp or resp[0] != 200:
                 continue
@@ -449,7 +449,7 @@ class JsLibraryCveEngine(BaseEngine):
                 status, text = resp[0], resp[1] or ""
             else:
                 status, text = resp.status, (await resp.text()) or ""
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return findings
         if status != 200 or not text:
             return findings
@@ -508,7 +508,7 @@ class JsLibraryCveEngine(BaseEngine):
             while len(parts) < 3:
                 parts.append(0)
             return tuple(parts[:3])
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
 
     @staticmethod
@@ -581,7 +581,7 @@ class BackendComponentFingerprintEngine(BaseEngine):
             else:
                 status, body = resp.status, (await resp.text()) or ""
                 headers = dict(resp.headers)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return findings
         if status not in (200, 301, 302, 403, 500):
             return findings
@@ -643,7 +643,7 @@ class BackendComponentFingerprintEngine(BaseEngine):
             while len(parts) < 3:
                 parts.append(0)
             return tuple(parts[:3])
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
 
     def _mk(self, url: str, title: str, sev: str, cve: str, risk: str, ver: str) -> Dict:

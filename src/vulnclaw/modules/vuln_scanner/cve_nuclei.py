@@ -23,7 +23,7 @@ import os
 import json
 import time
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 
 
 # ============================================================
@@ -112,7 +112,7 @@ async def run_arjun(url: str, timeout: int = 30) -> List[str]:
             err = str(result.get("stderr") or result.get("error") or "")
             logger.debug(f"Arjun 执行失败: {err[:200]}")
         return params
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"Arjun 运行异常: {e}")
         return []
     finally:
@@ -256,7 +256,7 @@ async def run_nuclei_community_line(
         extra = await collect_line_targets(brief or {}, budget)
         targets += [t for t in extra if t and t.rstrip("/") != (target or "").rstrip("/")]
     except Exception:  # noqa: BLE001 - 目标收集失败不影响主域根
-        logger.debug("suppressed exception (core audit)")
+        audit_suppressed()
     logger.info(f"🧬 [Nuclei社区线] 模板健康 OK({count}), 准备扫描 {len(targets)} 个目标(severity={severity}, timeout={timeout}s)")
     # 审计M：nuclei 在本机/小站点常整体超时（真扫实证：每端点 300s、exit=-1、
     # 输出 0B、0 结果），逐端点重试会把整轮预算烧光（extras 曾自适应给到 1704s，
@@ -433,7 +433,7 @@ async def update_nuclei_templates(timeout: int = 300) -> bool:
     except asyncio.TimeoutError:
         logger.warning(f"🧬 [Nuclei] 模板更新超时 ({timeout}s)")
         return False
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"🧬 [Nuclei] 模板更新异常: {e}")
         return False
 
@@ -648,7 +648,7 @@ async def run_nuclei_async(
     except asyncio.TimeoutError:
         logger.warning(f"🧬 [Nuclei] 进程通信超时 (> {timeout + 30}s)；cmd={' '.join(cmd)}")
         return []
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(
             f"🧬 [Nuclei] 运行异常: {e} (exit={code})；stderr[:300]={(err or '')[:300]}"
         )
@@ -657,8 +657,8 @@ async def run_nuclei_async(
         if os.path.exists(output_file):
             try:
                 os.unlink(output_file)
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
 
 
 # ============================================================
@@ -749,7 +749,7 @@ async def run_nikto(target: str, timeout: int = 180) -> List[Dict]:
             if os.path.exists(out_path):
                 os.unlink(out_path)
         except OSError:
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
 
 # ============================================================

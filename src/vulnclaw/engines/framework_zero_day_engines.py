@@ -259,7 +259,7 @@ class Log4ShellEngine(BaseEngine):
                 if resp is None:
                     continue
                 status, text = resp[0], resp[1] or ""
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self.log_debug(f"Log4Shell 检测异常 {param}: {e}")
                 continue
 
@@ -357,7 +357,7 @@ class FastjsonDeserializationEngine(BaseEngine):
                 if resp is None:
                     continue
                 status, text = resp[0], resp[1] or ""
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self.log_debug(f"Fastjson 检测异常 {param}: {e}")
                 continue
 
@@ -439,7 +439,7 @@ class Struts2OGNLEngine(BaseEngine):
                 if resp is None:
                     continue
                 status, text = resp[0], resp[1] or ""
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self.log_debug(f"OGNL 检测异常 {param}: {e}")
                 continue
 
@@ -468,7 +468,7 @@ class Struts2OGNLEngine(BaseEngine):
                 if resp is None:
                     continue
                 text = resp[1] or ""
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if not isinstance(text, str):
                 continue
@@ -541,7 +541,7 @@ class Spring4ShellEngine(BaseEngine):
                 if resp is None:
                     continue
                 status, text = resp[0], resp[1] or ""
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self.log_debug(f"Spring4Shell 检测异常 {param}: {e}")
                 continue
             if not isinstance(text, str):
@@ -603,7 +603,7 @@ class ViewStateEngine(BaseEngine):
 
             try:
                 decoded = base64.b64decode(original, validate=False)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 decoded = b""
             tampered_bytes = bytearray((decoded or b"\x00" * 16))
             tampered_bytes[len(tampered_bytes) // 2] ^= 0x01
@@ -636,7 +636,7 @@ class ViewStateEngine(BaseEngine):
                         'recommendation': '启用 ViewState MAC(enableViewStateMac=true + machineKey),或升级 .NET 4.5.2+ 并保留兼容开关',
                     })
                     return findings
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[{self.name}] ViewState 检测异常: {e}")
         return findings
 

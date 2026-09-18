@@ -108,7 +108,7 @@ class ProviderBalancer:
                 config["client"] = client
                 config["available"] = True
                 logger.info(f"   ✅ {config['name']} 客户端就绪")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"   ❌ {config['name']} 初始化失败: {e}")
                 config["available"] = False
 

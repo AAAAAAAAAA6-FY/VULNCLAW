@@ -14,7 +14,7 @@ AI 驱动的浏览器交互代理 - 最终稳定版 v4.0
 """
 from vulnclaw.ai.core import get_llm_client
 from vulnclaw.core.settings import settings
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 import os
 import json
 import asyncio
@@ -139,7 +139,7 @@ class BrowserAIAgent:
                 await self.playwright.stop()
             self._started = False
             logger.info("🌐 浏览器代理已停止")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"浏览器关闭失败: {e}")
 
     async def _capture_request(self, route):
@@ -154,8 +154,8 @@ class BrowserAIAgent:
                 })
                 if len(self.captured_requests) > 500:
                     self.captured_requests = self.captured_requests[-500:]
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
         await route.continue_()
 
     def _capture_console(self, msg):
@@ -175,7 +175,7 @@ class BrowserAIAgent:
                                                      "application/xml", "text/xml", "text/css",
                                                      "application/javascript", "text/javascript")):
                     body = await response.text()
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 body = ""
             pair = {
                 "url": url,
@@ -189,8 +189,8 @@ class BrowserAIAgent:
             self.captured_pairs.append(pair)
             if len(self.captured_pairs) > 1000:
                 self.captured_pairs = self.captured_pairs[-1000:]
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
 
     async def passive_crawl(self, start_url: str, timeout: int = 30) -> List[Dict]:
         """轻量被动爬虫：启动浏览器 → 导航目标 → 等待网络空闲 → 收集请求/响应对。
@@ -206,11 +206,11 @@ class BrowserAIAgent:
             try:
                 await self.page.goto(start_url, wait_until="networkidle",
                                      timeout=min(timeout * 1000, 60000))
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 try:
                     await self.page.goto(start_url, wait_until="load",
                                          timeout=min(timeout * 1000, 60000))
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.warning(f"⚠️ [PassiveCrawl] 页面加载超时/失败: {e}")
             await asyncio.sleep(3)
             try:
@@ -218,7 +218,7 @@ class BrowserAIAgent:
                 await asyncio.sleep(2)
                 await self.page.evaluate("window.scrollTo(0, 0)")
                 await asyncio.sleep(1)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
             try:
                 current_url = self.page.url
@@ -247,16 +247,16 @@ class BrowserAIAgent:
                                              timeout=min(timeout * 500, 15000))
                         visited += 1
                         await asyncio.sleep(2)
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         pass
                 if current_url != start_url:
                     try:
                         await self.page.goto(start_url, wait_until="networkidle",
                                              timeout=min(timeout * 500, 15000))
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         pass
-            except Exception:
-                logger.debug("suppressed exception (core audit)")
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
             pairs = list(self.captured_pairs)
             logger.info(f"🕵️ [PassiveCrawl] 完成: {len(pairs)} 个请求/响应对, "
                         f"{len(self.captured_requests)} 个路由截获")
@@ -304,7 +304,7 @@ class BrowserAIAgent:
                 "new_apis": list(set(apis)),
                 "console_errors": [log for log in self.console_logs if log['type'] in ('error', 'warning')]
             }
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"页面分析失败: {e}")
             return {"url": self.page.url, "elements": [], "new_apis": []}
 
@@ -339,7 +339,7 @@ class BrowserAIAgent:
             if match:
                 return json.loads(match.group())
             return {"action": "finish", "reasoning": "无法解析"}
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             return {"action": "finish", "reasoning": "AI决策失败"}
 
     async def execute_action(self, action: Dict) -> bool:
@@ -361,7 +361,7 @@ class BrowserAIAgent:
             logger.info(f"🖱️ AI 点击: {selector} ({action.get('reasoning', '')})")
             try:
                 await self.page.click(selector, timeout=5000)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"常规点击失败，尝试按文本查找: {e}")
                 reasoning = action.get('reasoning', '')
                 keywords = re.findall(r'[\u4e00-\u9fa5]+', reasoning)
@@ -374,7 +374,7 @@ class BrowserAIAgent:
                             return True
                 try:
                     await self.page.evaluate(f"document.querySelector('{selector}')?.click()")
-                except BaseException:
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                     logger.warning("JS点击也失败，跳过")
                     self._consecutive_failures += 1
                     if self._consecutive_failures >= 3:
@@ -399,7 +399,7 @@ class BrowserAIAgent:
 
             try:
                 await self.page.goto(start_url, wait_until="networkidle", timeout=_get_timeout())
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                 await self.page.goto(start_url, timeout=_get_timeout())
 
             await asyncio.sleep(3)
@@ -442,7 +442,7 @@ class BrowserAIAgent:
                     inputs: Array.from(f.querySelectorAll('input')).map(i => ({name: i.name, type: i.type}))
                 }))
             """)
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             return []
 
 

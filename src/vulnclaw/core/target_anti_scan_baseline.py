@@ -135,7 +135,7 @@ async def detect_anti_scan_baseline(
                 max_l = max(max_l, l_)
                 max_p = max(max_p, pp)
                 ok += 1
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         if ok == 0:
             logger.warning("反检测基线：采样全失败，沿用出厂默认阈值")

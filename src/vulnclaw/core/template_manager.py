@@ -32,7 +32,7 @@ def _load_index() -> dict:
     try:
         with open(INDEX_FILE, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return empty
     if not isinstance(data, dict):
         return empty

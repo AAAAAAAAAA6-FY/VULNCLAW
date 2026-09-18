@@ -50,7 +50,7 @@ def test_plan_line_no_candidates_records_telemetry():
     # 保证 InvariantDiffEngine 可被 import（即便真实引擎缺依赖），空候选不会实例化它
     try:
         import vulnclaw.engines.invariant_diff_engine as ide  # noqa: F401
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         ide = types.ModuleType("vulnclaw.engines.invariant_diff_engine")
         import sys
         sys.modules["vulnclaw.engines.invariant_diff_engine"] = ide

@@ -64,7 +64,7 @@ class ReflectiveValidator:
                 return status, text, resp_headers
         except asyncio.TimeoutError:
             logger.debug("[ReflectiveValidator] 请求超时")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[ReflectiveValidator] 请求失败: {e}")
         return 0, "", {}
 

@@ -33,7 +33,7 @@ from typing import Dict, List, Optional, Set
 
 import yaml
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.paths import PROJECT_ROOT
 
 # ============================================================
@@ -167,7 +167,7 @@ def parse_cve_template(path: str) -> Optional[CVEEntry]:
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             data = yaml.safe_load(f)
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return None
     if not isinstance(data, dict):
         return None
@@ -638,7 +638,7 @@ async def _fetch_github_advisories() -> List[CVEEntry]:
             try:
                 cvss = float((adv.get("cvss") or {}).get("score") or 0) or None
             except (TypeError, ValueError):
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
             out.append(CVEEntry(
                 cve_id=cid, name=cid,
                 severity=sev if sev in _SEVERITY_ORDER else "medium",

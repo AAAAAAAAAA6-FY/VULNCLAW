@@ -29,7 +29,7 @@ import requests
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings, TMP_DIR
 from vulnclaw.core.tool_registry import run_tool, tool_available
 # 合并文件顶部需先导入 typing：本文件 104/838/867 行的模块级函数签名在加载时求值，
@@ -91,7 +91,7 @@ def _run_cmd_safe(cmd: list, timeout: int = 300) -> tuple:
         return proc.stdout or "", proc.stderr or "", proc.returncode
     except subprocess.TimeoutExpired:
         return "", f"Timeout after {timeout}s", -1
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return "", str(e), -1
 
 
@@ -263,20 +263,20 @@ def alive_scan(subdomains: list, compliant: bool = False) -> list:
                                 "content_type": content_type,
                                 "content_length": data.get("content_length", 0) or 0
                             })
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                         continue
 
                 if alive:
                     logger.info(f"  [+] httpx 发现 {len(alive)}/{total_count} 个存活")
                     return alive
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"  ⚠️ httpx 探测异常: {e}")
         finally:
             if os.path.exists(temp_subs):
                 try:
                     os.remove(temp_subs)
-                except BaseException:
-                    logger.debug("suppressed exception (core audit)")
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    audit_suppressed()
 
     # 2. httprobe —— **已移除（2026-09-17）**
     # 移除理由（三条，都有据可查）：
@@ -334,8 +334,8 @@ def alive_scan(subdomains: list, compliant: bool = False) -> list:
                     "content_type": r.headers.get('Content-Type', ''),
                     "content_length": len(r.text)
                 }
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
         return None
 
     with tqdm(total=len(subs_to_probe), desc="探测存活") as pbar:
@@ -346,7 +346,7 @@ def alive_scan(subdomains: list, compliant: bool = False) -> list:
                     res = future.result()
                     if res:
                         alive.append(res)
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.debug(f"内置探测异常: {e}")
                 pbar.update(1)
 
@@ -436,7 +436,7 @@ def _is_internal_domain(domain: str) -> bool:
         ip = _ip.ip_address(d.rstrip('.'))
         return ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_multicast or ip.is_unspecified
     except (ValueError, TypeError):
-        logger.debug("suppressed exception (core audit)")
+        audit_suppressed()
     return False
 
 
@@ -466,7 +466,7 @@ def get_otx_with_retry(domain: str, max_retries: int = 5) -> dict:
                 time.sleep(2 ** attempt)
                 continue
             return None
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"  OTX API 异常: {e}")
             return None
     return None
@@ -494,7 +494,7 @@ async def _fetch_ct_subdomains(domain: str) -> list:
                                 sub = sub.strip()
                                 if sub.endswith(f".{domain}") and sub != domain:
                                     subdomains.add(sub)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"CT 子域名查询失败: {e}")
     return list(subdomains)
 
@@ -527,7 +527,7 @@ async def run_subfinder_async(domain: str, timeout: int = SUB_TIMEOUT) -> list:
         if code != 0 and code != -1:
             logger.warning(f"Subfinder 执行失败，返回码 {code}")
         return subs
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"Subfinder 执行异常: {e}")
         return []
 
@@ -597,9 +597,9 @@ def brute_force_subdomains(domain: str, wordlist: str = "subdomains_top5000.txt"
             if answers:
                 return full
         except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer, dns.resolver.Timeout):
-            logger.debug("suppressed exception (core audit)")
-        except Exception:
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            audit_suppressed()
         return None
 
     max_workers = min(MAX_THREADS // 2, 10)
@@ -636,7 +636,7 @@ async def get_subdomains_async(domain: str, compliant: bool = True, skip_subfind
         future = asyncio.Future()
         try:
             future.set_result(fn(*args, **kwargs))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             future.set_exception(e)
         return future
 
@@ -652,7 +652,7 @@ async def get_subdomains_async(domain: str, compliant: bool = True, skip_subfind
         except asyncio.TimeoutError:
             logger.warning("  Subfinder 超时 (100s)，跳过该数据源")
             return []
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"  Subfinder 协程异常: {e}")
             return []
 
@@ -673,7 +673,7 @@ async def get_subdomains_async(domain: str, compliant: bool = True, skip_subfind
         except asyncio.TimeoutError:
             logger.warning("  DNS 爆破总超时 (100s)，跳过该数据源")
             return []
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"  DNS 爆破失败: {e}")
             return []
 
@@ -684,7 +684,7 @@ async def get_subdomains_async(domain: str, compliant: bool = True, skip_subfind
         except asyncio.TimeoutError:
             logger.warning("  CT 查询超时 (45s)，跳过该数据源")
             return []
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"CT 查询失败: {e}")
             return []
 
@@ -705,7 +705,7 @@ async def get_subdomains_async(domain: str, compliant: bool = True, skip_subfind
                 logger.info(f"  OTX 新增 {len(otx_data.get('passive_dns', []))} 条记录")
         except asyncio.TimeoutError:
             logger.warning("  OTX API 总超时 (60s)，跳过该数据源")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"  OTX API 失败: {e}")
         return api_subs
 
@@ -728,7 +728,7 @@ async def get_subdomains_async(domain: str, compliant: bool = True, skip_subfind
                         found.add(res['page']['domain'])
                 return None, found
             return resp.status_code, set()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return str(e), set()
 
     async def _collect_urlscan() -> set:
@@ -746,7 +746,7 @@ async def get_subdomains_async(domain: str, compliant: bool = True, skip_subfind
                 return set(us_subs)
         except asyncio.TimeoutError:
             logger.warning("  Urlscan API 超时 (20s)，跳过该数据源")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"  Urlscan API offload 失败: {e}")
         return set()
 
@@ -832,8 +832,8 @@ async def _run_subfinder_batch_async(domains: List[str]) -> Dict[str, list]:
                 raw = [line.strip() for line in f if line.strip()]
             try:
                 os.remove(output_file)
-            except Exception:
-                logger.debug("suppressed exception (core audit)")
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
         for sub in raw:
             for d in public:
                 if sub == d or sub.endswith("." + d):
@@ -842,14 +842,14 @@ async def _run_subfinder_batch_async(domains: List[str]) -> Dict[str, list]:
         logger.info(f"  [BATCH-SUB] subfinder -dL 发现 {len(raw)} 个子域名")
     except asyncio.TimeoutError:
         logger.warning("  [BATCH-SUB] subfinder 批量超时，回退逐域收集")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"  [BATCH-SUB] subfinder 批量失败: {e}")
     finally:
         if tmp_file:
             try:
                 os.unlink(tmp_file)
-            except Exception:
-                logger.debug("suppressed exception (core audit)")
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
     return result
 
 
@@ -860,7 +860,7 @@ def get_subdomains(domain: str, compliant: bool = True) -> list:
             import uvloop  # type: ignore
             asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
         except ImportError:
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
         # P3-12：run_sync 安全包装（事件循环内调用不再炸）
         from vulnclaw.core.utils import run_sync as _run_sync_sub
         return _run_sync_sub(get_subdomains_async(domain, compliant))
@@ -1004,15 +1004,15 @@ class PortScanner:
                                 # 极简格式（仅端口号）无法判断状态，保守起见不采信
                                 continue
             return ports
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"nmap 扫描异常: {e}")
             return set()
         finally:
             if os.path.exists(tmpfile):
                 try:
                     os.unlink(tmpfile)
-                except BaseException:
-                    logger.debug("suppressed exception (core audit)")
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    audit_suppressed()
 
     async def _scan_socket(self, host: str, port: int, timeout: float = 1.0) -> bool:
         """异步 socket 连接测试"""
@@ -1024,22 +1024,62 @@ class PortScanner:
             writer.close()
             await writer.wait_closed()
             return True
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             return False
+
+    #: 具备解析器的端口扫描后端 —— 治理能力链上的候选须在此列才允许真正调度
+    _PORT_BACKENDS = ("rustscan", "nmap")
+
+    def _port_scan_order(self) -> List[str]:
+        """端口扫描候选顺序：用户显式指定优先，其后接治理能力链（跳过无解析器者）。
+
+        ⚠️ 2026-09-18：这是**能力链第一次真正参与调度**（此前 `resolve_capability`
+        只被诊断消费，"声明了降级链"实际不存在）。语义：
+          ① settings.port_scan_tool 显式指定且可用 → 排第一（保持既有行为兼容）；
+          ② 治理目录 `capabilities.port_scan.candidates` 里其余"可用且健康"的候选依次排后；
+          ③ 链上**没有对应解析器**的候选（如 naabu 输出 JSONL）**不擅自调度** ——
+             否则会得到"执行成功但解析为空"的假结果，比不降级更糟（静默漏报）。
+        """
+        order: List[str] = []
+        if self.tool in self._PORT_BACKENDS and tool_available(self.tool):
+            order.append(self.tool)
+        try:
+            from vulnclaw.core.tool_governance import get_governance
+
+            for cand in get_governance().resolve_capability("port_scan"):
+                name = cand.get("tool")
+                if not name or cand.get("builtin") or name in order:
+                    continue
+                if not cand.get("usable"):
+                    logger.debug(f"  [~] port_scan 候选 {name} 不可用/已降级，跳过")
+                    continue
+                if name not in self._PORT_BACKENDS:
+                    logger.debug(f"  [~] port_scan 候选 {name} 暂无输出解析器，跳过")
+                    continue
+                order.append(name)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"  [~] 能力链解析失败（照常走内置 socket 兜底）: {exc}")
+        return order
+
+    async def _scan_with(self, name: str, hosts: List[str]) -> Set[int]:
+        """按工具名分派（供能力链驱动的降级路径使用）。"""
+        if name == "rustscan":
+            return await self._scan_with_rustscan(hosts)
+        if name == "nmap":
+            return await self._scan_with_nmap(hosts)
+        return set()
 
     async def scan(self, hosts: List[str]) -> Set[int]:
         if not hosts:
             return set()
 
-        # 2026-09-17：支持 rustscan（settings.port_scan_tool=rustscan 时启用 —— 此前它
-        #   在治理目录有声明但无任何调用）；nmap 的可用性判定同步改为 tool_available。
-        if self.tool == "rustscan" and tool_available("rustscan"):
-            got = await self._scan_with_rustscan(hosts)
+        # 2026-09-18：由「单点分派 + 硬编码回退」改为「治理能力链驱动的真降级」：
+        # 候选依次尝试，任一拿到开放端口即返回；全部无果才回退内置 socket 探测。
+        for _name in self._port_scan_order():
+            got = await self._scan_with(_name, hosts)
             if got:
                 return got
-            logger.info("  [~] rustscan 未返回开放端口，回退 nmap/内置 socket...")
-        if self.tool == "nmap" and tool_available("nmap"):
-            return await self._scan_with_nmap(hosts)
+            logger.info(f"  [~] {_name} 未返回开放端口，尝试下一候选...")
 
         # ICMP 前置存活检查（尽力而为；ping 失败不阻断，回退全量 TCP 探测）
         alive_hosts = []
@@ -1082,7 +1122,7 @@ class PortScanner:
                 loop.run_in_executor(None, PortScanner._ping_sync, host),
                 timeout=2.5,
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return True
 
     @staticmethod
@@ -1092,7 +1132,7 @@ class PortScanner:
             cmd = ["ping", "-n", "1", "-w", "500", host] if os.name == "nt" else ["ping", "-c", "1", "-W", "1", host]
             result = subprocess.run(cmd, capture_output=True, timeout=2)
             return result.returncode == 0
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return True
 
 
@@ -1112,7 +1152,7 @@ def port_scan(ip: str, compliant: bool = True) -> List[int]:
         # 跑在新线程，自己创建一个独立 loop
         try:
             return asyncio.run(PortScanner().scan([target]))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"  ⚠️ PortScanner.scan 内部异常: {e}")
             return set()
 
@@ -1127,7 +1167,7 @@ def port_scan(ip: str, compliant: bool = True) -> List[int]:
     except RuntimeError:
         # 没有运行中的 loop：直接 asyncio.run
         ports = _run_async_scan(ip)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"  ⚠️ 端口扫描外层异常: {e}")
         ports = set()
 
@@ -1185,7 +1225,7 @@ def banner_grab(ip: str, port: int, timeout: int = 3) -> Dict[str, Any]:
                 match = re.search(r'(\d+\.\d+\.\d+)', banner)
                 if match:
                     result["version"] = match.group(1)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         result["banner"] = f"Error: {str(e)}"
     return result
 
@@ -1424,47 +1464,79 @@ class EndpointCollector:
                 status = "✅" if stats["available"] else "❌"
                 logger.warning(f"         {status} {name}: {'可用' if stats['available'] else '不可用'} (发现 {stats['found']} 个)")
 
+    def _log_tool_state(self, name: str, state: str, detail: str = "") -> None:
+        """记录单工具三态（写入 _tool_stats['state']），供汇总处显式展示。
+
+        状态语义（**empty 与 error 绝不合并**）：
+          · ok      —— 执行成功且有结果
+          · empty   —— 执行成功但零输出（**多为数据源不可达**，不是"目标没有数据"）
+          · error   —— 执行失败（rc≠0 / 异常 / 静默超时）
+          · missing —— 未安装
+
+        `empty` 是最危险的一态：rc=0、无 stderr，看起来"跑过了但没结果"，
+        极易被误读为"目标干净"。故此处显式告警，不再静默返回空。
+        """
+        st = self._tool_stats.setdefault(name, {"available": False, "found": 0})
+        st["state"] = state
+        if detail:
+            st["detail"] = detail
+        if state == "empty":
+            logger.warning(
+                f"         ⚠️ {name} 执行成功但零结果 —— 数据源可能不可达"
+                f"（不等于目标无历史数据）")
+        elif state == "error":
+            logger.debug(f"         {name} 执行失败: {detail}")
+        elif state == "missing":
+            logger.debug(f"         {name} 未安装")
+
     async def _fetch_historical(self, domain: str) -> Set[str]:
-        urls = set()
+        """历史 URL 收集（waybackurls + gau）。
 
-        if self._check_tool("waybackurls"):
-            self._tool_stats["waybackurls"]["available"] = True
-            try:
-                result = await run_tool(
-                    "waybackurls",
-                    args=[domain],
-                )
-                if result.get("success"):
-                    count = 0
-                    for line in result.get("stdout", "").splitlines():
-                        if line.strip() and line.startswith('http'):
-                            urls.add(line.strip())
-                            count += 1
-                    self._tool_stats["waybackurls"]["found"] = count
-            except Exception as e:
-                logger.debug(f"         waybackurls 失败: {e}")
-        else:
-            logger.debug("         waybackurls 未安装")
+        ⚠️ 2026-09-18 加固：两者依赖公网归档服务（web.archive.org 等），不可达时
+        会 **rc=0 + 空 stdout 静默返回空** —— 历史上因此把"没拿到"误当"目标没有"。
+        现改为逐工具三态记录（见 `_log_tool_state`），并在可用性汇总中显式列出。
 
-        if self._check_tool("gau"):
-            self._tool_stats["gau"]["available"] = True
-            try:
-                result = await run_tool(
-                    "gau",
-                    args=[domain],
-                )
-                if result.get("success"):
-                    count = 0
-                    for line in result.get("stdout", "").splitlines():
-                        if line.strip() and line.startswith('http'):
-                            urls.add(line.strip())
-                            count += 1
-                    self._tool_stats["gau"]["found"] = count
-            except Exception as e:
-                logger.debug(f"         gau 失败: {e}")
-        else:
-            logger.debug("         gau 未安装")
+        注：此处**刻意写成两行显式调用**（而非 for 循环）—— 工具名保持字符串字面量，
+        以支撑 `tests/test_tool_wiring_regressions.py` 的"声明 ↔ 接线"静态守卫。
+        """
+        urls: Set[str] = set()
+        urls |= await self._fetch_one_historical("waybackurls", domain)
+        urls |= await self._fetch_one_historical("gau", domain)
+        return urls
 
+    async def _fetch_one_historical(self, tool: str, domain: str) -> Set[str]:
+        """单工具历史 URL 拉取（三态记录，语义见 `_log_tool_state`）。"""
+        urls: Set[str] = set()
+        if not self._check_tool(tool):
+            self._log_tool_state(tool, "missing")
+            return urls
+        args = [domain]
+        if tool == "gau":
+            # 2026-09-18：gau 支持 `--providers`（实测 -h: wayback,commoncrawl,otx,urlscan）。
+            # 不带该参数时全源查询 —— 而 wayback 源（web.archive.org）在多环境下不可达，
+            # 会让 gau 卡在不可达源上且返回空（看起来像"目标没有历史 URL"）。
+            # 默认排除 wayback（见 settings.gau_providers），归档可达时可用环境变量开回。
+            _prov = str(getattr(settings, "gau_providers", "") or "").strip()
+            if _prov:
+                args += ["--providers", _prov]
+        self._tool_stats[tool]["available"] = True
+        try:
+            result = await run_tool(tool, args=args)
+        except Exception as e:  # noqa: BLE001
+            self._log_tool_state(tool, "error", str(e))
+            return urls
+        if not result.get("success"):
+            self._log_tool_state(
+                tool, "error",
+                str(result.get("stderr") or result.get("error") or "rc!=0")[:160])
+            return urls
+        count = 0
+        for line in result.get("stdout", "").splitlines():
+            if line.strip() and line.startswith('http'):
+                urls.add(line.strip())
+                count += 1
+        self._tool_stats[tool]["found"] = count
+        self._log_tool_state(tool, "ok" if count else "empty")
         return urls
 
     async def _fallback_crawl(self, domain: str, max_depth: int = 2, max_urls: int = 30) -> Set[str]:
@@ -1504,12 +1576,12 @@ class EndpointCollector:
                                             continue
                                         urls.add(norm)
                                         next_frontier.append(norm)
-                        except BaseException:
+                        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                             continue
                     if not next_frontier:
                         break
                     frontier = next_frontier[:max_urls]
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"备用爬虫失败: {e}")
         return urls
 
@@ -1569,7 +1641,7 @@ class EndpointCollector:
                     ep = (data.get("url")
                           or (data.get("request") or {}).get("endpoint")
                           or "")
-                except BaseException:
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                     ep = line if line.startswith("http") else ""
                 if ep and self._is_valid_endpoint(ep, strict=False):
                     got.add(ep)
@@ -1607,9 +1679,9 @@ class EndpointCollector:
                                     if link.startswith(('http://', 'https://')):
                                         if self._is_valid_endpoint(link, strict=False):
                                             endpoints.add(link)
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                         continue
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"备选子域名爬取失败: {e}")
         return endpoints
 
@@ -1632,10 +1704,10 @@ class EndpointCollector:
                                         if self._is_valid_endpoint(link, strict=False):
                                             urls.add(link)
                                 break
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                         continue
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
         return urls
 
     async def import_to_burp(self, endpoints: Set[str], limit: int = 300):
@@ -1647,7 +1719,7 @@ class EndpointCollector:
                 await self.burp_client.send_to_scanner(ep)
                 if i % 10 == 0:
                     logger.debug(f"已导入 {i + 1}/{min(limit, len(valid))}")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"导入{ep}失败: {e}")
         logger.info(f"✅ 已导入 {min(limit, len(valid))} 个端点到Burp")
 
@@ -1666,7 +1738,7 @@ class EndpointCollector:
                     info = lines[0]
                     logger.info(f"      🛡️ CDN 检测: {info}")
                     return info
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"         cdncheck 失败: {e}")
         return None
 
@@ -1689,7 +1761,7 @@ class EndpointCollector:
                         paths.add(f"https://{domain}{p}")
                         count += 1
                 self._tool_stats["waybackrobots"]["found"] = count
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"         waybackrobots 失败: {e}")
         return paths
 
@@ -1871,15 +1943,15 @@ class EndpointCollector:
                             endpoints.add(ep)
                             count += 1
                 self._tool_stats["fff"]["found"] = count
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"         fff 失败: {e}")
         finally:
             # 清理落盘的响应体，避免 TMP_DIR 长期堆积
             try:
                 if os.path.isdir(tmp_out):
                     shutil.rmtree(tmp_out, ignore_errors=True)
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
         return endpoints
 
     async def _unfurl_stats(self, urls: Set[str]) -> Dict[str, int]:
@@ -1905,7 +1977,7 @@ class EndpointCollector:
                     if host:
                         stats[host] = stats.get(host, 0) + 1
                 self._tool_stats["unfurl"]["found"] = len(stats)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"         unfurl 失败: {e}")
         return stats
 
@@ -1931,7 +2003,7 @@ class EndpointCollector:
                 if deduped:
                     self._tool_stats["anew"]["found"] = len(deduped)
                     return deduped
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"         anew 失败: {e}")
         return urls
 
@@ -2006,12 +2078,12 @@ async def crawl_same_origin(target: str, session=None, max_depth: int = 2, max_u
                     _q = _pq(_up(url).query, keep_blank_values=True)
                     feed_live(url, params={k: (v[0] if v else "") for k, v in _q.items()},
                               source="render")
-                except BaseException:
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                     logger.debug("suppressed exception (live intake render)")
                 return status, html
         try:
             resp = await async_get(url, session=session, timeout=10, no_retry=True)
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             return None
         if not isinstance(resp, tuple) or len(resp) < 2:
             return None

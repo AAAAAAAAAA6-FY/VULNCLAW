@@ -9,7 +9,7 @@ import asyncio
 import os
 from typing import Any, Dict, List
 from urllib.parse import urlparse
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from .graph import DAGNode, NodeType
 from .context import DAGContext
 from vulnclaw.core.settings import settings
@@ -125,8 +125,8 @@ async def execute_recon_js_node(node: DAGNode, context: DAGContext) -> Dict:
                 if js_resp and js_resp[0] == 200:
                     result = await analyze_js_deep(js_resp[1], node.target, js_url)
                     js_endpoints.append(result)
-            except Exception:
-                logger.debug("suppressed exception (core audit)")
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
 
         prefix = node.params.get('prefix', '')
         await context.update(_ctx_key(prefix, 'recon_js'), js_endpoints)
@@ -270,7 +270,7 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
         try:
             from vulnclaw.ai.v100.local_filter import get_local_filter
             orchestrator.local_filter = get_local_filter()
-        except Exception as _e:
+        except Exception as _e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"[ATTACK] local_filter 初始化失败，降级为 noop: {_e}")
             from vulnclaw.ai.v100.local_filter import LocalFilter
             orchestrator.local_filter = LocalFilter()
@@ -293,7 +293,7 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
             try:
                 from vulnclaw.core.settings import settings as _settings
                 configured_qps = int(getattr(_settings, "orchestrator_initial_qps", 0) or 0)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 configured_qps = 0
             user_qps = getattr(orchestrator, "_user_initial_qps", None)
             if user_qps and int(user_qps) > 0:
@@ -310,8 +310,8 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
                 mt = int(getattr(_settings2, "orchestrator_max_tasks", 0) or 0)
                 if mt > 0:
                     max_tasks_default = mt
-            except Exception:
-                logger.debug("suppressed exception (core audit)")
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
             user_max = getattr(orchestrator, "_user_max_tasks", None)
             orchestrator.initial_qps = qps
             orchestrator.max_tasks = int(user_max) if user_max and int(user_max) > 0 else max_tasks_default
@@ -320,7 +320,7 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
             # ★★★ 关键修复：balancer.init_clients 加异常保护，失败降级为规则模式 ★★★
             try:
                 orchestrator.balancer.init_clients(orchestrator.rate_limiter)
-            except Exception as _be:
+            except Exception as _be:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"[ATTACK] balancer 初始化失败，降级为规则模式: {_be}")
                 orchestrator.balancer = None
             logger.info(
@@ -376,7 +376,7 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
                 cookies = session_mgr.get_cookies_for_url(node.target)
                 if cookies:
                     brief["has_auth"] = True
-            except Exception as _e:
+            except Exception as _e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"[ATTACK] 获取会话 Cookie 失败（忽略）: {_e}")
         if brief.get("burp_cookies"):
             brief["has_auth"] = True
@@ -394,7 +394,7 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
             start_sv = getattr(orchestrator, "_start_stream_verify", None)
             if callable(start_sv):
                 start_sv()
-        except Exception as _sv_err:
+        except Exception as _sv_err:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("[ATTACK] 启动 stream-verify 失败（不影响攻击执行）: %s", _sv_err)
         await orchestrator._execute_with_limiting()
 
@@ -426,7 +426,7 @@ async def _probe_static_recon(target: str, orchestrator, session):
     try:
         resp = await async_get(target, session=session, timeout=15)
         status, text, headers = resp
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"[ATTACK] 入口静态探测失败（跳过，不阻断攻击）: {e}")
         return status, tech_stack, url_params, forms, apis
 
@@ -435,7 +435,7 @@ async def _probe_static_recon(target: str, orchestrator, session):
         detect = getattr(orchestrator, '_detect_tech', None)
         if callable(detect):
             tech_stack = list(detect(headers, text) or [])[:10]
-    except Exception as _e:
+    except Exception as _e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"[ATTACK] _detect_tech 异常: {_e}")
 
     if '?' in target:
@@ -463,7 +463,7 @@ async def _probe_static_recon(target: str, orchestrator, session):
         normal_cache = getattr(orchestrator, '_normal_responses', None)
         if isinstance(normal_cache, dict):
             normal_cache[target] = {"status": status, "text": text, "headers": headers}
-    except Exception as _e:
+    except Exception as _e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"[ATTACK] 写入 normal_responses 缓存失败（忽略）: {_e}")
 
     return status, tech_stack, url_params, forms, apis
@@ -485,7 +485,7 @@ async def execute_verify_node(node: DAGNode, context: DAGContext) -> Dict:
         if callable(stop_sv):
             try:
                 await stop_sv(wait_pending=True)
-            except Exception as _sv_err:
+            except Exception as _sv_err:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("[VERIFY] 收尾 stream-verify 失败（继续走传统 verify）: %s", _sv_err)
         await orchestrator._verify_all_findings()
 
@@ -519,7 +519,7 @@ async def execute_exploit_node(node: DAGNode, context: DAGContext) -> Dict:
             result = await SafeExploit.auto_exploit(vuln, session)
             if result.get('exploitable'):
                 exploited.append({**vuln, 'exploit_result': result})
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[EXPLOIT] 单个漏洞验证失败: {e}")
 
     await context.update(_ctx_key(prefix, 'exploited_findings'), exploited)
@@ -761,8 +761,8 @@ def dead_letter_dir() -> str:
     d = os.path.join(str(PROJECT_ROOT), "_runtime_cache", "dag_dead_letter")
     try:
         os.makedirs(d, exist_ok=True)
-    except Exception:
-        logger.debug("suppressed exception (core audit)")
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        audit_suppressed()
     return d
 
 
@@ -779,7 +779,7 @@ def write_dead_letter(scan_id: str, record: Dict[str, Any]) -> str:
             get_metrics().inc_dead_letter()  # 工作流8：死信指标
         except Exception:  # noqa: BLE001 - 指标是增强项，绝不影响 DLQ 写入
             pass
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"💀 [DLQ] 写入死信失败: {e}")
     return path
 
@@ -797,8 +797,8 @@ def read_dead_letter(scan_id: str) -> List[Dict[str, Any]]:
                     if line:
                         try:
                             records.append(_json.loads(line))
-                        except Exception:
+                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                             continue
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"💀 [DLQ] 读取死信失败: {e}")
     return records

@@ -131,6 +131,6 @@ class DOMClobberingEngine(BaseEngine):
                     "recommendation": "禁止 javascript: URL（href/action/src/formaction），使用 CSP 严格策略",
                     "hits": href_hits,
                 })
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[{self.name}] DOM Clobbering 检测异常: {e}")
         return findings

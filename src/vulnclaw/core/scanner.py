@@ -79,7 +79,7 @@ def _do_load_engines():
         module_name = f"vulnclaw.engines.{module_path.stem}"
         try:
             module = importlib.import_module(module_name)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ 引擎模块加载失败 {module_path.name}: {exc}")
             continue
 
@@ -103,7 +103,7 @@ def _do_load_engines():
 
             try:
                 engine = engine_class()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ 引擎实例化失败 {engine_class.__name__}: {exc}")
                 failed.append({"name": name, "class": engine_class.__name__, "error": str(exc)})
                 continue
@@ -295,7 +295,7 @@ async def run_engine(engine_name, target=None, url=None, param=None, session=Non
     try:
         from vulnclaw.core.coverage import get_coverage_ledger
         _ledger = get_coverage_ledger(target=str(target))
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         _ledger = None
     _asset = str(url or target)
     try:
@@ -312,7 +312,7 @@ async def run_engine(engine_name, target=None, url=None, param=None, session=Non
                 try:
                     _ledger.record_skipped(_asset, engine_name,
                                            f"no_entry(scan={has_scan},check={has_check},param={bool(param)})")
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     pass
             raise ValueError(
                 f"引擎 {engine_name} 无可用入口（scan={has_scan}, check={has_check}, param={bool(param)}）"
@@ -321,7 +321,7 @@ async def run_engine(engine_name, target=None, url=None, param=None, session=Non
             try:
                 _ledger.record_run(_asset, engine_name,
                                    findings=len(_out) if isinstance(_out, list) else 0)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
         # 自动成长-读取端（2026-09-15）：账本强误报指纹过滤（默认关零影响）。
         # 命中 (vuln_type, 归一化参数) 强误报签名的 finding 不进主链路；
@@ -339,7 +339,7 @@ async def run_engine(engine_name, target=None, url=None, param=None, session=Non
         if _ledger is not None and not isinstance(e, ValueError):
             try:
                 _ledger.record_failed(_asset, engine_name, str(e)[:200])
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
         raise
     finally:
@@ -390,7 +390,7 @@ def _http2_available() -> bool:
     try:
         from vulnclaw.core.http_client import http2_enabled
         return http2_enabled()
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return False
 
 
@@ -399,7 +399,7 @@ def _http2_request_api():
     try:
         from vulnclaw.core.http_client import http2_get, http2_post
         return http2_get, http2_post
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return None, None
 
 
@@ -506,14 +506,14 @@ async def safe_request(
                 try:
                     from vulnclaw.modules.js_crypto_restore import JSCryptoRestorer
                     js_crypto_context["crypto_points"] = JSCryptoRestorer().analyze(text)
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.debug("suppressed exception (js_crypto_restore)")
 
             # ===== Metrics 埋点：请求计数 + 响应时间 =====
             try:
                 get_metrics().inc_request(method.upper(), int(status) if status is not None else 0)
                 get_metrics().observe_response_time(time.monotonic() - start_ts)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
 
             # ===== 反制检测（警告模式） =====
@@ -579,7 +579,7 @@ async def safe_request(
             if status < 500 and status not in (429, 408):
                 try:
                     cache.set(cache_key, (status, text, headers), ttl=300)
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     audit_suppressed()
 
             # 成功返回
@@ -594,7 +594,7 @@ async def safe_request(
                 continue
             try:
                 get_metrics().inc_engine_failure("http")
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
             return None
         except aiohttp.ClientError as e:
@@ -605,10 +605,10 @@ async def safe_request(
                 continue
             try:
                 get_metrics().inc_engine_failure("http")
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
             return None
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"安全请求失败 {url}: {e}")
             if retry_count < max_retries:
                 await asyncio.sleep(1)
@@ -616,7 +616,7 @@ async def safe_request(
                 continue
             try:
                 get_metrics().inc_engine_failure("http")
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
             return None
 

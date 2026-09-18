@@ -125,7 +125,7 @@ class StateChainEngine(BaseEngine):
             await asyncio.sleep(self._STEP)
             if not isinstance(inject_resp, tuple) or not inject_resp:
                 return None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"state_chain 二次注入失败: {exc}")
             return None
 
@@ -135,7 +135,7 @@ class StateChainEngine(BaseEngine):
             try:
                 resp = await async_get(ep, session=session, timeout=10, no_retry=True)
                 await asyncio.sleep(self._STEP)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"state_chain 消费端点请求失败: {exc}")
                 continue
             if not isinstance(resp, tuple) or len(resp) < 2:
@@ -195,7 +195,7 @@ class StateChainEngine(BaseEngine):
         try:
             resp = await async_get(url, session=session, timeout=10, no_retry=True)
             await asyncio.sleep(self._STEP)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"state_chain 越序探测失败: {exc}")
             return None
         if not isinstance(resp, tuple) or len(resp) < 2:
@@ -218,7 +218,7 @@ class StateChainEngine(BaseEngine):
         try:
             login_resp = await async_get(login_url, session=session, timeout=10, no_retry=True)
             await asyncio.sleep(self._STEP)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"state_chain 登录端点探测失败: {exc}")
             return None
         if not isinstance(login_resp, tuple) or len(login_resp) < 2:
@@ -235,7 +235,7 @@ class StateChainEngine(BaseEngine):
                 (login_status, login_text, {}),
                 threshold=0.3,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"state_chain 差异判定失败: {exc}")
             return None
         if not has_diff:

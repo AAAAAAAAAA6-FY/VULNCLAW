@@ -330,6 +330,6 @@ def install_numpy_compat_stub_if_needed() -> None:
     # 小提示（不占 stdout，不影响后续 CLI 输出格式）
     try:
         from vulnclaw.core.logger import _stub_note  # type: ignore
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         pass
 

@@ -9,10 +9,12 @@ import json
 import os
 import re
 import time
-from typing import Optional
+# List 用于 _apply_ai_skip 的签名与变量注解（2026-09-18 补齐：此前缺失，py3.11/3.12 下
+# import 本模块会因函数注解求值抛 NameError；本机 py3.14 有 PEP 649 延迟注解故未暴露）
+from typing import List, Optional
 
 from vulnclaw.ai.v100.batch_processor import BatchProcessor
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.auth.session_manager import get_session_manager
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import cap
@@ -124,7 +126,7 @@ async def _scan_idor(self):
                 results = await scan_idor(test_url, session_mgr, roles)
                 idor_findings.extend(results)
             except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
         for f in idor_findings:
             self._add_finding(f)
             self._idor_findings += 1
@@ -162,7 +164,7 @@ def _quota_log(line: str, limit: int, candidates: int, executed: int,
         get_coverage_ledger().record_quota(
             line, limit, candidates, executed, findings=findings, note=note)
     except Exception:  # noqa: BLE001 - 遥测永不致命
-        logger.debug("suppressed exception (core audit)")
+        audit_suppressed()
 
 
 async def _run_invariant_diff_line(self) -> int:
@@ -395,7 +397,7 @@ async def _run_idor_dual_session_line(self) -> int:
                 try:
                     f = await oracle.diagnose(ep, param, val, im, session_mgr)
                 except Exception:  # noqa: BLE001 - 单候选失败不阻断
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
                     continue
                 if not f:
                     continue
@@ -564,7 +566,7 @@ async def _run_sequence_chain_line(self) -> int:
             try:
                 f = await engine.detect_race(url, session=None, method="POST")
             except Exception:  # noqa: BLE001 - 单候选失败不阻断
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
                 continue
             if f:
                 self._add_finding(f)
@@ -637,7 +639,7 @@ async def _run_vulnspec_line(self) -> int:
             try:
                 findings = await runner.run(spec_from_url(ep, "GET"))
             except Exception:  # noqa: BLE001 - 单端点失败不阻断
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
                 continue
             for f in findings or []:
                 self._add_finding(f)
@@ -680,7 +682,7 @@ async def _run_metamorphic_line(self) -> int:
             try:
                 findings = await engine.probe_spec(spec_from_url(ep, "GET"))
             except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
                 continue
             for f in findings or []:
                 self._add_finding(f)
@@ -1513,115 +1515,117 @@ async def _generate_tasks(self):
         except Exception:  # noqa: BLE001 - 三层规划为增强项，绝不影响任务生成
             logger.debug("suppressed exception (three-layer audit)")
 
-    async def _ai_tactical_assessment(self, engine_priority: dict) -> None:
-        """P6-2/AI 层1：AI 战术预判——侦察信息喂 glm-4-flash，微调引擎 skip/boost。
+async def _ai_tactical_assessment(self, engine_priority: dict) -> None:
+    """P6-2/AI 层1：AI 战术预判——侦察信息喂 glm-4-flash，微调引擎 skip/boost。
 
-        只调低或调高引擎优先级分数，不增删引擎；任何失败（连不上/超时/解析错误）
-        都静默降级回原硬编码优先级，绝不阻断任务生成。
-        由扫描开关 settings.ai_tactical_assessment 控制（默认开）。
-        """
-        if not getattr(settings, "ai_tactical_assessment", True):
-            return
-        try:
-            from vulnclaw.ai.core import get_llm_client
-            client = get_llm_client()
-        except Exception:  # noqa: BLE001
-            return  # 枚举降级：保持原优先级
+    只调低或调高引擎优先级分数，不增删引擎；任何失败（连不上/超时/解析错误）
+    都静默降级回原硬编码优先级，绝不阻断任务生成。
+    由扫描开关 settings.ai_tactical_assessment 控制（默认开）。
+    """
+    if not getattr(settings, "ai_tactical_assessment", True):
+        return
+    try:
+        from vulnclaw.ai.core import get_llm_client
+        client = get_llm_client()
+    except Exception:  # noqa: BLE001
+        return  # 枚举降级：保持原优先级
 
-        brief = self._recon_brief or {}
-        tech_stack = brief.get("tech_stack", []) or []
-        apis = brief.get("apis", []) or []
-        crawled = brief.get("crawled_endpoints", []) or []
-        params = brief.get("url_params", []) or []
-        forms = brief.get("forms", []) or []
-        intel = brief.get("intel") or {}
-        try:
-            intel_snippet = json.dumps(intel, ensure_ascii=False, default=str)[:300]
-        except Exception:  # noqa: BLE001
-            intel_snippet = ""
-        top = json.dumps(
-            dict(sorted(engine_priority.items(), key=lambda x: -x[1])[:20]),
-            ensure_ascii=False,
+    brief = self._recon_brief or {}
+    tech_stack = brief.get("tech_stack", []) or []
+    apis = brief.get("apis", []) or []
+    crawled = brief.get("crawled_endpoints", []) or []
+    params = brief.get("url_params", []) or []
+    forms = brief.get("forms", []) or []
+    intel = brief.get("intel") or {}
+    try:
+        intel_snippet = json.dumps(intel, ensure_ascii=False, default=str)[:300]
+    except Exception:  # noqa: BLE001
+        intel_snippet = ""
+    top = json.dumps(
+        dict(sorted(engine_priority.items(), key=lambda x: -x[1])[:20]),
+        ensure_ascii=False,
+    )
+    # T12: 收口到注册表（taskgen.tactical_advisor）——逐字保留、只换引用。
+    # 注册表不可用 → 回退内嵌原文（同口径渲染）；外层 except 保持"原优先级"降级。
+    from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
+    prompt = _rof(
+        "taskgen.tactical_advisor",
+        "你是渗透测试战术顾问。根据目标侦察信息，判断哪些漏洞类型值得测、哪些可跳过或浅测。\n"
+        "\n"
+        "【目标信息】\n"
+        "- 技术栈: {tech}\n"
+        "- 爬取端点: {n_crawled} 个\n"
+        "- API端点: {apis}\n"
+        "- URL参数: {url_params}\n"
+        "- 表单: {n_forms} 个\n"
+        "- 情报: {intel}\n"
+        "\n"
+        "【当前引擎优先级（硬编码+情报推断，前20）】\n"
+        "{top}\n"
+        "\n"
+        "只输出JSON，不要任何其他文字：\n"
+        '{"skip_engines": ["引擎名", ...], "boost_engines": {"引擎名": 9, ...}, "reasoning": "一句话理由"}\n'
+        "规则：\n"
+        "- skip_engines: 明确不该测的引擎（如纯静态站跳过注入类、无用户输入跳过 stored 类）\n"
+        "- boost_engines: 应提权的引擎+新分数(5-10)，覆盖硬编码优先级\n"
+        "- 若无法确定，返回 {}",
+        tech=', '.join(str(t) for t in tech_stack[:12]) if tech_stack else '未知',
+        n_crawled=len(crawled),
+        apis=', '.join(str(a) for a in apis[:8]) if apis else '无',
+        url_params=', '.join(str(p) for p in params[:15]) if params else '无',
+        n_forms=len(forms),
+        intel=intel_snippet or '无',
+        top=top,
+    )
+    try:
+        result = await asyncio.wait_for(
+            client.ask(
+                prompt,
+                system="只输出JSON，不要任何其他文字。",
+                temperature=0.1, max_tokens=300, task_type="plan",
+                force_json=True,
+            ),
+            timeout=8.0,
         )
-        # T12: 收口到注册表（taskgen.tactical_advisor）——逐字保留、只换引用。
-        # 注册表不可用 → 回退内嵌原文（同口径渲染）；外层 except 保持"原优先级"降级。
-        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
-
-        prompt = _rof(
-            "taskgen.tactical_advisor",
-            "你是渗透测试战术顾问。根据目标侦察信息，判断哪些漏洞类型值得测、哪些可跳过或浅测。\n"
-            "\n"
-            "【目标信息】\n"
-            "- 技术栈: {tech}\n"
-            "- 爬取端点: {n_crawled} 个\n"
-            "- API端点: {apis}\n"
-            "- URL参数: {url_params}\n"
-            "- 表单: {n_forms} 个\n"
-            "- 情报: {intel}\n"
-            "\n"
-            "【当前引擎优先级（硬编码+情报推断，前20）】\n"
-            "{top}\n"
-            "\n"
-            "只输出JSON，不要任何其他文字：\n"
-            '{"skip_engines": ["引擎名", ...], "boost_engines": {"引擎名": 9, ...}, "reasoning": "一句话理由"}\n'
-            "规则：\n"
-            "- skip_engines: 明确不该测的引擎（如纯静态站跳过注入类、无用户输入跳过 stored 类）\n"
-            "- boost_engines: 应提权的引擎+新分数(5-10)，覆盖硬编码优先级\n"
-            "- 若无法确定，返回 {}",
-            tech=', '.join(str(t) for t in tech_stack[:12]) if tech_stack else '未知',
-            n_crawled=len(crawled),
-            apis=', '.join(str(a) for a in apis[:8]) if apis else '无',
-            url_params=', '.join(str(p) for p in params[:15]) if params else '无',
-            n_forms=len(forms),
-            intel=intel_snippet or '无',
-            top=top,
-        )
+        text = result if isinstance(result, str) else str(result)
+        data = json.loads(text.strip().lstrip("```json").rstrip("```").strip())
+        skip = data.get("skip_engines", []) or []
+        boost = data.get("boost_engines", {}) or {}
+        reason = data.get("reasoning", "")
+        # 2026-09-17 修复：`skip_engines` 从"只降分"改为**真删**（逻辑见
+        # 模块级纯函数 `_apply_ai_skip`：P0 永不删 + 跳过比例上限，便于单测）。
+        _p0_guard = set()
         try:
-            result = await asyncio.wait_for(
-                client.ask(
-                    prompt,
-                    system="只输出JSON，不要任何其他文字。",
-                    temperature=0.1, max_tokens=300, task_type="plan",
-                    force_json=True,
-                ),
-                timeout=8.0,
+            from vulnclaw.core.scan_profiles import PRIORITY_P0
+            _p0_guard = set(PRIORITY_P0)
+        except Exception:  # noqa: BLE001
+            audit_suppressed()
+        _skipped = _apply_ai_skip(
+            engine_priority,
+            skip,
+            p0_guard=_p0_guard,
+            max_ratio=getattr(settings, "ai_skip_max_ratio", 0.3),
+        )
+        if _skipped:
+            self._ai_skipped_engines = _skipped
+            logger.info(
+                f"   🤖 [AI计划] 按 AI 判断跳过 {len(_skipped)} 个引擎: {_skipped}"
+                f"（理由: {reason or '未给出'}）"
             )
-            text = result if isinstance(result, str) else str(result)
-            data = json.loads(text.strip().lstrip("```json").rstrip("```").strip())
-            skip = data.get("skip_engines", []) or []
-            boost = data.get("boost_engines", {}) or {}
-            reason = data.get("reasoning", "")
-            # 2026-09-17 修复：`skip_engines` 从"只降分"改为**真删**（逻辑见
-            # 模块级纯函数 `_apply_ai_skip`：P0 永不删 + 跳过比例上限，便于单测）。
-            _p0_guard = set()
-            try:
-                from vulnclaw.core.scan_profiles import PRIORITY_P0
-                _p0_guard = set(PRIORITY_P0)
-            except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
-            _skipped = _apply_ai_skip(
-                engine_priority,
-                skip,
-                p0_guard=_p0_guard,
-                max_ratio=getattr(settings, "ai_skip_max_ratio", 0.3),
+        for eng, score in boost.items():
+            if eng in engine_priority and isinstance(score, (int, float)):
+                engine_priority[eng] = min(10, max(int(score), engine_priority.get(eng, 5)))
+        if skip or boost:
+            logger.info(
+                f"🧠 [AI预判] {reason or '已按侦察信息微调'} "
+                f"| skip={len(skip)} boost={len(boost)}"
             )
-            if _skipped:
-                self._ai_skipped_engines = _skipped
-                logger.info(
-                    f"   🤖 [AI计划] 按 AI 判断跳过 {len(_skipped)} 个引擎: {_skipped}"
-                    f"（理由: {reason or '未给出'}）"
-                )
-            for eng, score in boost.items():
-                if eng in engine_priority and isinstance(score, (int, float)):
-                    engine_priority[eng] = min(10, max(int(score), engine_priority.get(eng, 5)))
-            if skip or boost:
-                logger.info(
-                    f"🧠 [AI预判] {reason or '已按侦察信息微调'} "
-                    f"| skip={len(skip)} boost={len(boost)}"
-                )
-        except Exception as _tl_exc:  # noqa: BLE001
-            logger.debug(f"🧠 [AI预判] 失败降级，保持原优先级: {type(_tl_exc).__name__}: {_tl_exc}")
-            return
+    except Exception as _tl_exc:  # noqa: BLE001
+        logger.debug(f"🧠 [AI预判] 失败降级，保持原优先级: {type(_tl_exc).__name__}: {_tl_exc}")
+        return
+
+
 async def _gen_cve_task(self) -> dict | None:
     """Z1.2（=D2.4）：读 CVE 索引，按指纹组件生成高危 CVE 专项任务。
 
@@ -1962,7 +1966,7 @@ async def _inject_three_layer_plan(self):
         logger.debug(f"[ThreeLayer] 战略层注入失败（不影响任务生成）: {exc}")
 
 
-__all__ = ['_check_default_creds', '_gen_cve_task', '_generate_tasks', '_collect_idor_candidates', '_inject_task_memory_hints', '_run_idor_dual_session_line', '_run_invariant_diff_line', '_run_nuclei_community_line', '_run_sequence_chain_line', '_collect_write_candidates',
+__all__ = ['_check_default_creds', '_ai_tactical_assessment', '_gen_cve_task', '_generate_tasks', '_collect_idor_candidates', '_inject_task_memory_hints', '_run_idor_dual_session_line', '_run_invariant_diff_line', '_run_nuclei_community_line', '_run_sequence_chain_line', '_collect_write_candidates',
                  '_run_vulnspec_line', '_run_metamorphic_line', '_collect_probe_endpoints',
                  '_run_playbook_line', '_run_symbolic_line', '_run_chain_planner_line', '_scan_idor']
 

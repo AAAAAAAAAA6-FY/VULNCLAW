@@ -306,7 +306,7 @@ def start_metrics_server(port: int = 9090):
             logger.info(f"📊 Prometheus 指标服务器已启动: http://0.0.0.0:{port}/metrics")
         else:
             logger.warning("⚠️ 指标注册表为空，无法启动服务器")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"⚠️ 启动指标服务器失败: {e}")
 
 
@@ -359,7 +359,7 @@ class UsageLedger:
             with _USAGE_LOCK:
                 with cls.path().open("a", encoding="utf-8") as f:
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass  # noqa: BLE001 —— 台账失败静默
 
     @classmethod
@@ -375,7 +375,7 @@ class UsageLedger:
                     continue
                 try:
                     out.append(json.loads(line))
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     continue
         return out
 

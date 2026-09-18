@@ -111,7 +111,7 @@ def _json_body(data) -> str:
         if data.strip().startswith(("{", "[")):
             try:
                 return _json.dumps(_json.loads(data), ensure_ascii=False, default=str)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return _json.dumps(data, ensure_ascii=False, default=str)
         return _json.dumps(data, ensure_ascii=False, default=str)
     return _json.dumps(data, ensure_ascii=False, default=str)
@@ -423,7 +423,7 @@ def generate_html_report(report_data, html_file="report.html", detail: str = 'fu
             logger.info(f"📊 [回归基线] {reg.strip().splitlines()[-1]}")
         logger.info(f"📄 HTML 报告已保存至 {html_file}")
         return True
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.error(f"❌ 生成 HTML 报告失败: {e}")
         try:
             txt_file = Path(html_file).with_suffix(".txt")
@@ -440,7 +440,7 @@ def generate_html_report(report_data, html_file="report.html", detail: str = 'fu
                             evidence = evidence[:MAX_EVIDENCE_LENGTH] + "\n... [证据过长，请查看 JSON 报告]"
                         f.write(f"  证据: {evidence}\n")
             logger.info(f"📄 纯文本报告已保存至 {txt_file}")
-        except Exception as e2:
+        except Exception as e2:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"❌ 降级报告也失败: {e2}")
         return False
 
@@ -476,7 +476,7 @@ def normalize_vulns(vulns):
         try:
             from vulnclaw.core.models import apply_evidence_schema
             v = apply_evidence_schema(dict(v))
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             v = dict(v)
         unique.append(v)
 

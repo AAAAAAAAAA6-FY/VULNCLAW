@@ -7,7 +7,7 @@
 """Implementation functions for the v100 verify phase."""
 import asyncio
 from typing import Any, Dict, Optional
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
 from vulnclaw.ai.core import get_llm_client
 from vulnclaw.modules.vuln_scanner import get_interactsh_poll
@@ -48,7 +48,7 @@ def _llm_degraded(self) -> bool:
             return False
         qps = float(getattr(rl, "current_qps", threshold + 1.0))
         return qps < threshold
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return False
 def _local_rule_verify(self, vuln: Dict) -> str:
     """LLM 降级时的本地规则验证（纯静态，0 成本）。
@@ -461,7 +461,7 @@ async def _verify_all_findings(self):
             _checked = await cross_check_findings([v for _, v in verify_items])
             if _checked:
                 logger.info(f"🧬[交叉验证层] 完成 {_checked} 条开源工具对照")
-        except BaseException as _cross_exc:  # 对照失败绝不影响主流程
+        except BaseException as _cross_exc:  # 对照失败绝不影响主流程  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             logger.debug(f"[E 交叉验证层] 异常（忽略）: {_cross_exc}")
     verification_semaphore = self._concurrency_semaphore
     async def verify_one(vuln, preset_ai_result=None):
@@ -718,7 +718,7 @@ async def _verify_all_findings(self):
                             # P2-2: OOB 回调确认是强证据，confidence 置 100
                             if exploit_result.get("confidence") == 100:
                                 vuln["confidence"] = 100
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.debug(f"安全验证异常: {e}")
                 vuln["severity"] = ai_result.get("severity", "High") if ai_confirmed else "High"
                 vuln["confidence"] = "高"
@@ -754,7 +754,7 @@ async def _verify_all_findings(self):
                         logger.warning(f"   LLM降级且本地规则未命中，保守保留待复核: {vuln_type}")
         except asyncio.CancelledError:
             raise
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"   ❌ 验证异常： {e}")
             if vuln.get('ai_verdict') in ['高', '高（WAF绕过）']:
                 vuln['confidence'] = '中（验证异常兜底）'
@@ -815,7 +815,7 @@ async def _verify_all_findings(self):
                 f"verify:batch={_site_tokens('verify:batch')}"
             )
         except Exception:  # noqa: BLE001
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
     logger.info(f"   Cross verification complete: {verified_count}/{total} confirmed ({MAX_AI_VERIFY} AI quota)")
 async def _verify_cross(
     self,
@@ -869,13 +869,13 @@ async def _verify_cross(
         try:
             from vulnclaw.ai.core import get_model_router
             verify_models = get_model_router().get_models_for_task("verify", max_models=3)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             verify_models = []
         for vm in verify_models:
             try:
                 client = get_llm_client(force_new=False, models=[vm])
                 available_models.append((vm, client))
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         for provider_key in self.balancer.get_all_providers():
             if any(key == provider_key for key, _ in available_models):
@@ -887,13 +887,13 @@ async def _verify_cross(
                     timeout=5.0
                 )
                 available_models.append((provider_key, client))
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         if preferred_model and not any(key == preferred_model for key, _ in available_models):
             try:
                 preferred_client = get_llm_client(force_new=False, models=[preferred_model])
                 available_models.insert(0, (preferred_model, preferred_client))
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("首选验证模型不可用: %s", preferred_model)
         if len(available_models) < max(3, model_count):
             for model in self._model_pool:
@@ -904,7 +904,7 @@ async def _verify_cross(
                 try:
                     client = get_llm_client(force_new=False, models=[model])
                     available_models.append((model, client))
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     continue
         if len(available_models) < 1:
             logger.warning("⚠️ 无可用模型进行交叉验证，返回保守结果")
@@ -981,7 +981,7 @@ async def _verify_cross(
                     is_vuln = "是" in result or "true" in result.lower()
                 votes.append(is_vuln)
                 logger.debug(f"模型 {provider_key} 判定: {is_vuln}")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"模型 {provider_key} 验证失败: {e}")
                 votes.append(False)
         confirmed_count = sum(votes)
@@ -1015,7 +1015,7 @@ async def _verify_cross(
                 "confidence": "low",
                 "votes": [{"provider": selected_models[i][0], "is_vuln": v} for i, v in enumerate(votes)]
             }
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"AI验证失败: {e}")
         return {"confirmed": False, "votes": [], "severity": "Low"}
 async def _poll_collaborator_callback(self, expected_scan_id: Optional[str] = None):
@@ -1055,7 +1055,7 @@ async def _poll_collaborator_callback(self, expected_scan_id: Optional[str] = No
                     return inter
             return False
         return interactions[0] if interactions else False
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"Collaborator 鍥炶繛杞失败: {e}")
         return False
 async def _verify_with_burp_repeater(self, vuln: Dict) -> Dict:
@@ -1184,7 +1184,7 @@ async def llm_judge_dedup(orch, findings: list) -> list:
             import json as _json
             try:
                 keep = _json.loads(clean_ai_json(resp))
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 keep = []
             if isinstance(keep, list) and keep:
                 keepset = {int(x) for x in keep if str(x).isdigit()}
@@ -1301,4 +1301,4 @@ def _apply_final_review_gate(self) -> None:
         logger.warning(f"终稿收敛异常（跳过，保留原样）: {_ge}")
 
 
-__all__ = ['_severity_verify_plan', '_should_upgrade_low_info', '_llm_degraded', '_local_rule_verify', '_verify_all_findings', '_verify_cross', '_poll_collaborator_callback', '_verify_with_burp_repeater', 'llm_judge_dedup', 'hallucination_suppress', '_run_verify_block', '_apply_final_review_gate']
+__all__ = ['_severity_verify_plan', '_verify_cross_batch', '_should_upgrade_low_info', '_llm_degraded', '_local_rule_verify', '_verify_all_findings', '_verify_cross', '_poll_collaborator_callback', '_verify_with_burp_repeater', 'llm_judge_dedup', 'hallucination_suppress', '_run_verify_block', '_apply_final_review_gate']

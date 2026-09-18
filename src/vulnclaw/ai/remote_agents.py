@@ -42,7 +42,7 @@ from typing import Any, Dict, List, Optional
 
 import aiohttp
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
 
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
@@ -82,7 +82,7 @@ def _is_local_url(url: str) -> bool:
     try:
         host = urllib.parse.urlparse(url).hostname or ""
         return host.strip().lower() in LOCAL_HOSTS
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return False
 
 
@@ -125,14 +125,14 @@ def _validate_agent(raw: Dict[str, Any]) -> Optional[RemoteAgent]:
         if isinstance(extra, str):
             try:
                 extra = json.loads(extra)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 extra = {}
 
         args = raw.get("args") or []
         if isinstance(args, str):
             try:
                 args = json.loads(args)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 args = shlex.split(args)
         args = [str(a) for a in args]
 
@@ -140,7 +140,7 @@ def _validate_agent(raw: Dict[str, Any]) -> Optional[RemoteAgent]:
         if isinstance(env, str):
             try:
                 env = json.loads(env)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 env = {}
         env = {str(k): str(v) for k, v in env.items()}
 
@@ -160,7 +160,7 @@ def _validate_agent(raw: Dict[str, Any]) -> Optional[RemoteAgent]:
             extra_headers={str(k): str(v) for k, v in (extra or {}).items()},
             ssl_verify=bool(raw.get("ssl_verify", True)),
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"远程 Agent 配置解析失败: {exc}")
         return None
 
@@ -171,7 +171,7 @@ def get_remote_agents() -> List[RemoteAgent]:
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return []
     if not isinstance(raw, list):
         return []
@@ -232,7 +232,7 @@ def _normalize_remote_result(result: Any) -> Dict[str, Any]:
             try:
                 return json.loads(result)
             except json.JSONDecodeError:
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
         return {"stdout": result, "success": True}
     return {"output": result, "success": True}
 
@@ -476,8 +476,8 @@ class MCPStdioBackend(AgentBackend):
             try:
                 self._proc.kill()
                 await asyncio.wait_for(self._proc.wait(), timeout=5)
-            except Exception:
-                logger.debug("suppressed exception (core audit)")
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
             self._proc = None
 
 
@@ -547,7 +547,7 @@ class MCPSSEBackend(AgentBackend):
                     data_lines = []
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"MCP SSE Agent[{self.agent.name}] 读取循环异常: {exc}")
         finally:
             for fut in list(self._pending.values()):
@@ -673,7 +673,7 @@ class MCPSSEBackend(AgentBackend):
             try:
                 await asyncio.wait_for(self._reader_task, timeout=2)
             except (asyncio.CancelledError, asyncio.TimeoutError):
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
             self._reader_task = None
         if self._sse_response is not None:
             self._sse_response.close()
@@ -830,8 +830,8 @@ class CLIBackend(AgentBackend):
         except asyncio.TimeoutError:
             try:
                 proc.kill()
-            except Exception:
-                logger.debug("suppressed exception (core audit)")
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
             raise RuntimeError(f"CLI Agent 超时（{self.agent.timeout}s）")
         if proc.returncode != 0:
             raise RuntimeError(
@@ -915,7 +915,7 @@ async def close_remote_agents() -> None:
         for backend in list(_backend_cache.values()):
             try:
                 await backend.close()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"关闭远程 Agent 后端失败: {exc}")
         _backend_cache.clear()
 
@@ -946,7 +946,7 @@ async def delegate_analysis(
                 logger.info(f"远程 Agent[{agent.name}]({agent.type}/{agent.transport}) 委派成功")
                 return text
             last_error = RuntimeError(f"Agent[{agent.name}] 返回空结果")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             last_error = exc
             logger.warning(f"远程 Agent[{agent.name}]({agent.type}/{agent.transport}) 委派失败: {exc}")
     if last_error:
@@ -995,7 +995,7 @@ async def delegate_task(
             result = await backend.execute(name, arguments or {})
             logger.info(f"远程 Agent[{agent.name}]({agent.type}/{agent.transport}) 任务 {name} 委派成功")
             return _normalize_remote_result(result)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             last_error = exc
             logger.warning(f"远程 Agent[{agent.name}]({agent.type}/{agent.transport}) 任务 {name} 委派失败: {exc}")
     if last_error:
@@ -1025,7 +1025,7 @@ async def delegate_deep(
             result = await backend.deep(target, context or {}, max_iterations)
             logger.info(f"远程 Agent[{agent.name}]({agent.type}/{agent.transport}) 深度渗透 {target} 委派成功")
             return _normalize_remote_result(result)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             last_error = exc
             logger.warning(f"远程 Agent[{agent.name}]({agent.type}/{agent.transport}) 深度渗透 {target} 委派失败: {exc}")
     if last_error:

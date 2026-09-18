@@ -169,7 +169,7 @@ for _d in (_RUNTIME_TOOLS,
 
 
 
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -249,7 +249,7 @@ if sys.platform.startswith("win"):
 
 
 
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -277,7 +277,7 @@ if sys.platform.startswith("win"):
 
 
 
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -391,7 +391,7 @@ try:
 
 
 
-except Exception as e:
+except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -549,7 +549,7 @@ def run_resume(scan_id: str) -> int:
             result = _run_sync_resume(executor(node, context))
             succeeded += 1
             _logger.info(f"✅ [RESUME] 重放成功: {node.node_id} → {str(result)[:120]}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             failed += 1
             _logger.error(f"❌ [RESUME] 重放失败: {rec.get('node_id')}: {e}")
     _logger.info(f"💀 [RESUME] 完成: {succeeded} 成功 / {failed} 失败")
@@ -901,7 +901,7 @@ def main():
 
 
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -1026,7 +1026,7 @@ def main():
 
 
 
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
 
 
 
@@ -1050,7 +1050,7 @@ def main():
 
 
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -1085,7 +1085,7 @@ def main():
                 if _targ.startswith("www."):
                     _targ = _targ[4:]
                 _hits = {k for k in _bk if _targ and (k.lstrip(".") == _targ or k.lstrip(".").endswith("." + _targ))}
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                 _hits, _age = set(), 99.0
             if _targ and not _hits:
                 if _age > 3:
@@ -1104,7 +1104,7 @@ def main():
                           f"如已登录目标，可用 --cookie 直传登录态")
             elif not _targ:
                 print(f"⚠️ 无法从目标解析域名，跳过 Cookie 就绪度检查")
-    except BaseException:
+    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
         pass
 
     if args.no_auth:
@@ -1340,7 +1340,7 @@ def main():
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 

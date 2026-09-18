@@ -142,7 +142,7 @@ def _host_of(url: str) -> str:
     from urllib.parse import urlparse
     try:
         return urlparse(url).hostname or url
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return url
 
 

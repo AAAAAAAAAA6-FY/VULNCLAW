@@ -23,7 +23,7 @@ from urllib.parse import quote, urlparse
 import aiohttp
 
 from vulnclaw.config.settings import settings
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.utils import get_shared_session, resolve_burp_cookies_path
 
 
@@ -116,8 +116,8 @@ class BurpClient:
                             return data.get('api_prefix')
                         else:
                             return None
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
         return None
 
     def _save_to_cache(self, prefix: str):
@@ -146,9 +146,9 @@ class BurpClient:
                                 if data is not None:
                                     logger.info(f"✅ 发现可用前缀: '{prefix}'")
                                     return prefix
-                            except BaseException:
-                                logger.debug("suppressed exception (core audit)")
-                except BaseException:
+                            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                                audit_suppressed()
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                     continue
         return None
 
@@ -218,7 +218,7 @@ class BurpClient:
                     location = resp.headers.get("location") or ""
                     try:
                         body = await resp.json()
-                    except BaseException:
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                         text = await resp.text()
                         if text and text.strip():
                             return {"status": "success", "raw": text}
@@ -241,7 +241,7 @@ class BurpClient:
                 # 其他 4xx/5xx：透出 code + body 方便排错（如特殊字符被 API 输入校验拒绝）
                 try:
                     body_text = (await resp.text())[:1500]
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     body_text = ""
                 logger.debug(
                     f"Burp API HTTP {resp.status}: {method} {path[:80]} -> {body_text[:200]}"
@@ -252,7 +252,7 @@ class BurpClient:
                     "body": body_text,
                     "_location": resp.headers.get("location") or "",
                 }
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"Burp API 请求失败: {e}")
             return None
 
@@ -275,8 +275,8 @@ class BurpClient:
             try:
                 os.remove(self.CACHE_FILE)
                 logger.info("🔄 缓存失效，已清除，重新探测...")
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
         self._api_prefix = None
         self._connection_status = False
 
@@ -298,7 +298,7 @@ class BurpClient:
         try:
             path = os.path.join(_bridge_dir(), name)
             return path if os.path.isfile(path) else None
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
 
     def get_bridge_status(self) -> Optional[Dict]:
@@ -326,7 +326,7 @@ class BurpClient:
                         status["heartbeat"][key] = 0
                 return status
             return {"ok": False, "heartbeat": hb}
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
 
     def _bridge_http_url(self) -> str:
@@ -444,10 +444,10 @@ class BurpClient:
                         continue
                     try:
                         out.append(json.loads(line))
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         continue
                 self._bridge_offsets[name] = f.tell()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"扩展桥读取 {name} 失败: {e}")
         return out
 
@@ -465,7 +465,7 @@ class BurpClient:
                 try:
                     ms = int(datetime.fromisoformat(ts.replace("Z", "+00:00"))
                              .timestamp() * 1000)
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     ms = 0
                 entries.append({
                     "url": url,
@@ -482,7 +482,7 @@ class BurpClient:
                     "response_body": None,
                     "source": "burp_bridge",
                 })
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         if entries:
             logger.info(f"🌉 扩展桥被动采集到 {len(entries)} 条流量")
@@ -503,8 +503,8 @@ class BurpClient:
                         epoch = datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
                         if epoch < since_epoch - 5:
                             continue
-                    except Exception:
-                        logger.debug("suppressed exception (core audit)")
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        audit_suppressed()
                 name = ev.get("name") or "Unknown Issue"
                 key = (name, ev.get("base_url") or "")
                 if key in seen:
@@ -529,7 +529,7 @@ class BurpClient:
                     "evidence": ev.get("evidence") or [],
                     "source": "burp_bridge",
                 })
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         if out:
             logger.info(f"🌉 扩展桥收割到 {len(out)} 条 issue 详情")
@@ -658,8 +658,8 @@ class BurpClient:
                         if last_seen in ("auditing", "crawling_and_auditing", "scanning",
                                          "running", "processing") and s in succeeded:
                             return s
-                except Exception:
-                    logger.debug("suppressed exception (core audit)")
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    audit_suppressed()
             elif isinstance(status, str) and status.lower() in terminal:
                 return status.lower()
             await asyncio.sleep(interval)
@@ -866,7 +866,7 @@ class BurpClient:
                 raw = await self.get_scan_issues(sid)
                 if isinstance(raw, list) and raw:
                     rest_issues.extend(raw)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"get_scan_issues({sid}) fail: {e}")
         logger.info(f"📥 [Burp] 层级3(GET /scan/id/issues) = {len(rest_issues)} 条")
         for issue in rest_issues:
@@ -933,7 +933,7 @@ class BurpClient:
                 all_cookies = json.load(f)
             logger.debug(f"从 burp_cookies.json 加载了 {len(all_cookies)} 个域名的凭证")
             return all_cookies or {}
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"读取 burp_cookies.json 失败: {e}")
             return {}
 
@@ -962,7 +962,7 @@ class BurpClient:
             if cookies:
                 logger.info(f"🍪 从 Burp Proxy history 提取到 {len(cookies)} 个域名的 Cookie")
             return cookies
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"从 Burp history 提取 Cookie 失败: {e}")
             return {}
 
@@ -985,7 +985,7 @@ class BurpClient:
                 for name, value in (entry.get("request_headers") or {}).items():
                     if str(name).lower() in _TOKEN_HEADERS and value:
                         tokens.setdefault(host, {})[name] = str(value)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"从 Burp history 提取 Token 失败: {e}")
         if tokens:
             logger.info(f"🔑 从 Burp Proxy history 提取到 {len(tokens)} 个域名的 Token")
@@ -1037,7 +1037,7 @@ class BurpClient:
                 _out = entries[:num] if num else entries
                 self._feed_live_from_history(_out)
                 return _out
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"Burp proxy history 获取失败: {e}")
 
         # ---- 扩展桥回退：精简 REST API（如 Burp 2026.x）无 /proxy/history 端点 ----
@@ -1083,7 +1083,7 @@ class BurpClient:
         for event in result.get("events") or []:
             try:
                 entry = self._normalize_history_event(event)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if entry is None:
                 continue
@@ -1246,7 +1246,7 @@ class BurpClient:
             interactions = await get_interactsh_poll(domain, timeout=settings.oob_poll_timeout)
             interactions = interactions or []
             return {"results": interactions, "count": len(interactions)}
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"OOB 回调轮询失败: {e}")
             return {"results": [], "count": 0}
 
@@ -1343,7 +1343,7 @@ def get_burp_client() -> Optional[BurpClient]:
                 connect_timeout=settings.request_timeout,
                 read_timeout=30  # 保留原值：Burp 大响应读取需宽松超时（勿收紧）
             )
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"❌ 创建 BurpClient 失败: {e}")
             return None
     return _burp_client

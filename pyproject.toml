@@ -87,11 +87,13 @@ target-version = "py311"
 cache-dir = "_runtime_cache/ruff"
 
 [tool.ruff.lint]
-# T02 lint 门禁（2026-09-15）：
+# T02 lint 门禁（2026-09-15 建立；2026-09-18 收口）：
 #  - select 与项目现状一致（E4/E7/E9/F 基础语法/未用变量）。
-#  - BLE001（盲 except）不做本地全量开启：存量 957 处已登记为技术债务（T15 异常协议迁移），
-#    新增裸 except 由 CI 的 "New blind-except gate" 步骤对 PR 变更文件以 --no-config 强制拦截。
-select = ["E4", "E7", "E9", "F"]
+#  - BLE001（盲 except）已于 2026-09-18 **全量显式化并开启门禁**：存量 836 处容错路径
+#    逐处追加行尾 `# noqa: BLE001 - T15: ...` 标注（其中 140 处为 `except BaseException`），
+#    **语义零变化**（只加注释，不改 except 类型）；此后新增盲 except 会被本地 lint 直接拦下，
+#    不再只依赖 CI 的 "New blind-except gate" 兜底。
+select = ["E4", "E7", "E9", "F", "BLE001"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["E501"]

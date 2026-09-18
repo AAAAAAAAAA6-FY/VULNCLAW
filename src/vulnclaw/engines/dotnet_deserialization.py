@@ -42,7 +42,7 @@ class DotNetDeserializationEngine(BaseEngine):
             pooled = PayloadPool.load("dotnet_deserialization")
             if pooled:
                 self.PAYLOADS = pooled
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
     # ---------------- 被动特征 ----------------
@@ -161,7 +161,7 @@ class DotNetDeserializationEngine(BaseEngine):
                 _status, text = getattr(resp, 'status', 0), str(resp)
                 headers = {}
             headers_str = "\n".join(f"{k}: {v}" for k, v in (headers or {}).items())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[DotNetDeserialization] 目标请求失败: {e}")
             return findings
 
@@ -219,7 +219,7 @@ class DotNetDeserializationEngine(BaseEngine):
                             })
                             logger.info(f"[DotNetDeserialization] 主动命中: {param} -> {desc}")
                             break
-                    except Exception as e:
+                    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         logger.debug(f"[DotNetDeserialization] Payload 测试失败: {e}")
 
         logger.info(f"[DotNetDeserialization] 完成，发现 {len(findings)} 个 .NET 反序列化特征")
@@ -260,7 +260,7 @@ class DotNetDeserializationEngine(BaseEngine):
                         'evidence': f'参数 {param} 注入 {desc} 后出现 .NET 反序列化错误回显',
                         'method': 'dotnet_deserialization',
                     }
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"[DotNetDeserialization] check 失败: {e}")
         return None
 

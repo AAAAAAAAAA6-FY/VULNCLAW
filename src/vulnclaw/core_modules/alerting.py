@@ -19,7 +19,7 @@
 import asyncio
 import time
 import aiohttp
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
 from typing import Any, Dict, List, Optional
 
@@ -93,7 +93,7 @@ class AlertSender:
 
                 if attempt < self._max_retries - 1:
                     await asyncio.sleep(self._retry_delay * (attempt + 1))
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.error(f"❌ 告警发送失败 (尝试 {attempt + 1}/{self._max_retries}): {e}")
                 if attempt < self._max_retries - 1:
                     await asyncio.sleep(self._retry_delay * (attempt + 1))
@@ -205,10 +205,10 @@ class AlertSender:
                         if isinstance(data, dict) and data.get("errcode") not in (0, None):
                             logger.warning(f"⚠️ 钉钉告警返回异常: {str(data)[:200]}")
                             return False
-                    except Exception:
-                        logger.debug("suppressed exception (core audit)")
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        audit_suppressed()
                     return True
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"❌ 钉钉告警发送失败: {e}")
             return False
 
@@ -256,10 +256,10 @@ class AlertSender:
                         if isinstance(data, dict) and data.get("code") not in (0, None):
                             logger.warning(f"⚠️ 飞书告警返回异常: {str(data)[:200]}")
                             return False
-                    except Exception:
-                        logger.debug("suppressed exception (core audit)")
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        audit_suppressed()
                     return True
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"❌ 飞书告警发送失败: {e}")
             return False
 
@@ -285,7 +285,7 @@ class AlertSender:
                     payload = {"msgtype": "text", "text": {"content": message}}
                 async with session.post(self.webhook_url, json=payload, timeout=10) as resp:
                     return resp.status == 200
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"❌ 企业微信告警发送失败: {e}")
             return False
 
@@ -308,7 +308,7 @@ class AlertSender:
                     })
                 async with session.post(self.webhook_url, json=payload, timeout=10) as resp:
                     return resp.status in (200, 201, 204)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"❌ 通用告警发送失败: {e}")
             return False
 

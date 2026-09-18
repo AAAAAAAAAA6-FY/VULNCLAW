@@ -175,14 +175,28 @@ def _is_restricted_ip(ip: str) -> bool:
     return addr.is_loopback or addr.is_private or addr.is_link_local
 
 
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on", "enable", "enabled"})
+
+
+def _truthy(value) -> bool:
+    """把配置值解析为开关真值：接受 1/true/yes/on（大小写不敏感）。
+
+    背景：早期实现只判 `str(x) != "1"`，用户按直觉配 `SSRF_GUARD=true` 或 `=on`
+    会**静默不生效** —— 安全开关以"用户以为开了、实际没开"的方式失效，是比
+    "直接报错"更危险的失效方向，故这里统一收口为真值解析。
+    """
+    return str(value if value is not None else "").strip().lower() in _TRUTHY_VALUES
+
+
 def check_ssrf(url: str) -> None:
-    """平台级 SSRF/DNS-rebinding 防护：SSRF_GUARD=1 时启用。
+    """平台级 SSRF/DNS-rebinding 防护：SSRF_GUARD 为真值时启用。
 
     - 解析 host → 对每个解析 IP 判定 loopback/private/link-local，不在 SSRF_ALLOW_PRIVATE 内即拒绝。
     - DNS-rebinding：记录首次解析 IP，重解析不一致 → 拒绝。
-    默认（SSRF_GUARD != "1"）关闭，保持现有行为。
+    默认关闭（见 settings.py 注释：**本工具主用途含内网/本地靶场，默认拦私网会废掉主链路**），
+    开启用 SSRF_GUARD=1（或 true/yes/on）配合 SSRF_ALLOW_PRIVATE 放行授权网段。
     """
-    if str(getattr(settings, "ssrf_guard", "0") or "") != "1":
+    if not _truthy(getattr(settings, "ssrf_guard", "0")):
         return  # 默认关闭
     if not url.lower().startswith(("http://", "https://")):
         return
@@ -388,7 +402,7 @@ async def _http2_request(
     except (httpx.TimeoutException, httpx.HTTPError) as exc:
         logger.debug(f"HTTP/2 {method} 请求错误 {url}: {exc}")
         return None
-    except Exception as exc:  # 兜底：任何异常都返回 None，由调用方回退 aiohttp
+    except Exception as exc:  # 兜底：任何异常都返回 None，由调用方回退 aiohttp  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"HTTP/2 {method} 请求异常 {url}: {exc}")
         return None
 

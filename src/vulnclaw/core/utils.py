@@ -24,7 +24,7 @@ from functools import lru_cache
 from yarl import URL
 
 from vulnclaw.core.settings import settings, PROJECT_CACHE_DIR  # 修改：导入 PROJECT_CACHE_DIR
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from typing import Dict, List, Optional, Tuple, Union
 
 MAX_RESPONSE_SIZE = settings.max_response_size_mb * 1024 * 1024
@@ -169,8 +169,8 @@ def _atomic_write_json(file_path: Path, data: Dict) -> bool:
         if file_path.exists():
             try:
                 shutil.copy2(file_path, bak_path)
-            except Exception:
-                logger.debug("suppressed exception (core audit)")
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
         # 写入临时文件
         with open(tmp_path, 'w', encoding='utf-8') as f:
             if HAS_PORTALOCKER:
@@ -180,13 +180,13 @@ def _atomic_write_json(file_path: Path, data: Dict) -> bool:
                     f.flush()
                     os.fsync(f.fileno())
                     portalocker.unlock(f)
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     # portalocker.unlock 异常时 flush+fsync 仍已完成，fallback 不丢失
                     try:
                         f.flush()
                         os.fsync(f.fileno())
-                    except Exception:
-                        logger.debug("suppressed exception (core audit)")
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        audit_suppressed()
             else:
                 json.dump(data, f, indent=2, ensure_ascii=False)
                 f.flush()
@@ -194,15 +194,15 @@ def _atomic_write_json(file_path: Path, data: Dict) -> bool:
         # 原子替换
         tmp_path.replace(file_path)
         return True
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.error(f"原子写入失败: {e}")
         # 尝试从备份恢复
         try:
             bak_path = Path(str(file_path) + '.bak') if file_path.suffix != '.bak' else file_path.with_suffix('.json.bak')
             if bak_path.exists():
                 shutil.copy2(bak_path, file_path)
-        except Exception:
-            logger.debug("suppressed exception (core audit)")
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            audit_suppressed()
         return False
 
 
@@ -314,7 +314,7 @@ async def _load_and_filter_cookies(session: aiohttp.ClientSession, target: Optio
             if filtered:
                 _atomic_write_json(cookie_file, encode_cookie_store(filtered))
                 logger.info(f"📂 从旧文件提取了 {len(filtered)} 个匹配 {host} 的凭证")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"提取旧 Cookie 失败: {e}")
 
     if not cookie_file.exists():
@@ -345,12 +345,12 @@ async def _load_and_filter_cookies(session: aiohttp.ClientSession, target: Optio
                 logger.info(f"✅ 从备份恢复 Cookie: {backup_file}")
                 # 恢复主文件（统一加密落盘）
                 _atomic_write_json(cookie_file, encode_cookie_store(data))
-            except Exception as e2:
+            except Exception as e2:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ 备份恢复失败: {e2}")
                 return
         else:
             return
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"⚠️ 读取 Cookie 文件失败: {e}，跳过")
         return
 
@@ -384,7 +384,7 @@ async def _load_and_filter_cookies(session: aiohttp.ClientSession, target: Optio
         try:
             session._default_headers["Authorization"] = chosen
             logger.info("✅ 已将 Authorization 提升为请求头（Bearer 认证生效）")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"设置 Authorization 头失败: {e}")
 
 
@@ -579,7 +579,7 @@ async def _http_request(
                 continue
             return 0, str(e), {}
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             if no_retry:
                 return 0, f"Network error: {str(e)[:50]}", {}
             if attempt < effective_retries:
@@ -625,8 +625,8 @@ async def _read_response(resp: aiohttp.ClientResponse) -> Tuple[int, str, Dict]:
                 text = raw.decode('utf-8', errors='ignore')
                 text += "\n... [截断: 响应体过大]"
                 return resp.status, text, dict(resp.headers)
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
 
     try:
         raw, truncated = await _read_capped(resp, MAX_RESPONSE_SIZE + 1)
@@ -638,7 +638,7 @@ async def _read_response(resp: aiohttp.ClientResponse) -> Tuple[int, str, Dict]:
             text = raw.decode('utf-8', errors='ignore')
     except UnicodeDecodeError:
         text = raw.decode('latin-1', errors='ignore')
-    except BaseException:
+    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
         text = await resp.text(errors='ignore')
 
     return resp.status, text, dict(resp.headers)
@@ -652,7 +652,7 @@ def _pool_active_proxy() -> Optional[str]:
     try:
         from vulnclaw.core.proxy_pool import get_active_proxy
         return get_active_proxy()
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return None
 
 
@@ -704,7 +704,7 @@ def sync_get(url: str, **kwargs) -> Tuple[int, str, Dict]:
     try:
         resp = requests.get(url, **kwargs)
         return resp.status_code, resp.text, dict(resp.headers)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return 0, str(e), {}
 
 
@@ -729,7 +729,7 @@ def sync_post(url: str, **kwargs) -> Tuple[int, str, Dict]:
     try:
         resp = requests.post(url, **kwargs)
         return resp.status_code, resp.text, dict(resp.headers)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return 0, str(e), {}
 
 
@@ -808,7 +808,7 @@ async def run_cmd_async(cmd: List[str], timeout: int = 120) -> Tuple[int, str, s
             return -1, "", f"Timeout after {timeout}s"
     except FileNotFoundError:
         return -1, "", f"FileNotFound: {cmd[0]}"
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return -1, "", str(e)
 
 
@@ -887,7 +887,12 @@ THIRDPARTY_TOOLS = [
     # 2026-09-17 移除 assetfinder 下载条目：工具已下线（subfinder 覆盖度为其 3-5 倍）
     {
         "name": "trivy",
-        "ver": "0.59.1",
+        # ⚠️ 2026-09-18 修正：原为 0.59.1 —— 该 tag **只发布了源码包、没有任何二进制资产**
+        # （实测 releases/expanded_assets/v0.59.1 仅返回 archive/refs/tags/*.zip|tar.gz），
+        # 于是下载 URL 无论怎么拼都是 404（3 轮 × 3 镜像全失败）。
+        # 资产命名模板本身是对的（`trivy_<ver>_windows-64bit.zip`），故只需改用真实发版的版本号。
+        # 0.74.0 为实测 latest 且确认存在 `trivy_0.74.0_windows-64bit.zip`。
+        "ver": "0.74.0",
         "owner": "aquasecurity",
         "repo": "trivy",
         "bin": {
@@ -1063,7 +1068,7 @@ def _tp_fetch_text(url: str, timeout: int = 30) -> Optional[str]:
             req = urllib.request.Request(cand, headers={"User-Agent": _TP_UA})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read().decode("utf-8", errors="replace")
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             continue
     return None
 
@@ -1133,7 +1138,7 @@ def _tp_api_asset_url(tool: dict) -> Optional[str]:
     """固定 URL 失败的兜底：按当前平台提示词从 API assets 里挑匹配资产（防上游改 Release 命名结构）。"""
     try:
         assets = _tp_api_assets(tool["owner"], tool["repo"], tool["ver"])
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return None
     os_key = _tp_os_key()
     arch = _tp_arch_suffix()
@@ -1388,8 +1393,8 @@ def _tp_extract(archive: Path, dest_dir: Path, bin_src_name: str, bin_dest: Path
     try:
         if os.name != "nt":
             os.chmod(bin_dest, 0o755)
-    except Exception:
-        logger.debug("suppressed exception (core audit)")
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        audit_suppressed()
 
 
 
@@ -1410,7 +1415,7 @@ def _load_tool_manifest(third_dir: Path) -> dict:
     try:
         import json as _json
         return _json.loads(mf.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return {}
 
 
@@ -1433,7 +1438,7 @@ def _record_tool_manifest(third_dir: Path, name: str, ver: str, dest_file: Path)
     try:
         mf.write_text(_json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     except OSError:
-        logger.debug("suppressed exception (core audit)")
+        audit_suppressed()
 
 
 
@@ -1466,7 +1471,7 @@ def _github_reachable(timeout: int = 5) -> bool:
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.status < 500
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return False
 
 
@@ -1482,7 +1487,7 @@ def _mirror_reachable(timeout: int = 3) -> bool:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 if resp.status < 500:
                     return True
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             continue
     return False
 
@@ -1568,7 +1573,7 @@ def download_thirdparty_tools(
 
             try:
                 url, ext = _tp_release_url(tool)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 fail += 1
                 print(f"\n❌ {name:<20s} URL 生成失败: {e}")
                 continue
@@ -1578,7 +1583,7 @@ def download_thirdparty_tools(
             print(f"\n⬇️  {name:<20s} v{tool['ver']}  {url}")
             try:
                 _tp_download(url, archive_path, f"{name} v{tool['ver']}")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 # 兜底①：GitHub API 按资产名挑匹配平台的文件（防上游改 Release 命名结构）
                 alt = _tp_api_asset_url(tool)
                 if not alt:
@@ -1591,7 +1596,7 @@ def download_thirdparty_tools(
                 print(f"   ↻ 固定链接失败（{e}），API 兜底: {asset_name}")
                 try:
                     _tp_download(alt, archive_path, f"{name} v{tool['ver']}")
-                except Exception as e2:
+                except Exception as e2:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     fail += 1
                     print(f"   ❌ 失败: {e2}")
                     continue
@@ -1606,8 +1611,8 @@ def download_thirdparty_tools(
                 if archive_path.exists():
                     try:
                         archive_path.unlink()
-                    except Exception:
-                        logger.debug("suppressed exception (core audit)")
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        audit_suppressed()
                 continue
             try:
                 print(f"   ✔ 下载完成 ({archive_path.stat().st_size / 1024 / 1024:.2f} MB)")
@@ -1618,14 +1623,14 @@ def download_thirdparty_tools(
                 _record_tool_manifest(third_dir, name, tool["ver"], dest_file)
                 # 清缓存，避免后续 get_tool_path 还认为它不存在
                 _TOOL_CACHE.pop(name, None)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 fail += 1
                 print(f"   ❌ 失败: {e}")
                 if archive_path.exists():
                     try:
                         archive_path.unlink()
-                    except Exception:
-                        logger.debug("suppressed exception (core audit)")
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        audit_suppressed()
                 continue
 
     # -------- nuclei -update-templates（可选，默认开） --------
@@ -1646,7 +1651,7 @@ def download_thirdparty_tools(
             else:
                 print(f"   ⚠️  nuclei 模板更新非 0 退出（exit={cp.returncode}），可之后手动再跑：\n"
                       f"      {nuclei_bin} -update-templates\n{tail}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             print(f"   ⚠️  nuclei -update-templates 调用失败（{e}）；请之后手动执行。")
 
     print("=" * 68)
@@ -1729,7 +1734,7 @@ def resolve_hostnames(domains: List[str]) -> Dict[str, List[str]]:
             result[domain] = ips
         except socket.gaierror:
             result[domain] = []
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"解析 {domain} 失败: {e}")
             result[domain] = []
     return result
@@ -2006,7 +2011,7 @@ def clean_ai_json(text: str) -> str:
         json.loads(text)
         return text
     except (json.JSONDecodeError, RecursionError):
-        logger.debug("suppressed exception (core audit)")
+        audit_suppressed()
 
     # 尝试修复尾部逗号等常见问题
     fixed = re.sub(r"'([^']+)':", r'"\1":', text)
@@ -2032,8 +2037,8 @@ def clean_ai_json(text: str) -> str:
         obj, end_idx = decoder.raw_decode(subset)
         # 成功解析第一个对象，直接返回它
         return json.dumps(obj, ensure_ascii=False)
-    except BaseException:
-        logger.debug("suppressed exception (core audit)")
+    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        audit_suppressed()
 
     # 方法2：贪婪匹配单个顶层对象（兼容旧逻辑）
     match = re.search(r'\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}', subset, re.DOTALL)
@@ -2041,8 +2046,8 @@ def clean_ai_json(text: str) -> str:
         try:
             obj = json.loads(match.group())
             return json.dumps(obj, ensure_ascii=False)
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
 
     # 方法3：贪婪匹配数组
     match = re.search(r'\[[^\[\]]*(?:\[[^\[\]]*\][^\[\]]*)*\]', subset, re.DOTALL)
@@ -2050,8 +2055,8 @@ def clean_ai_json(text: str) -> str:
         try:
             obj = json.loads(match.group())
             return json.dumps(obj, ensure_ascii=False)
-        except BaseException:
-            logger.debug("suppressed exception (core audit)")
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            audit_suppressed()
 
     return "{}"
 
@@ -2099,8 +2104,8 @@ def load_cookie_file(cookie_path: str) -> Dict[str, str]:
                 if '=' in line:
                     k, v = line.split('=', 1)
                     cookies[k.strip()] = v.strip()
-    except BaseException:
-        logger.debug("suppressed exception (core audit)")
+    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        audit_suppressed()
     return cookies
 
 

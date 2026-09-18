@@ -129,10 +129,10 @@ class ContainerSecurityEngine(BaseEngine):
                         if risk_finding:
                             findings.append(risk_finding)
                             break
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     continue
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"ContainerSecurity 扫描异常: {e}")
 
         logger.info(f"   ✅ ContainerSecurity 完成，发现 {len(findings)} 个风险")

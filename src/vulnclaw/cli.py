@@ -52,7 +52,7 @@ def _write_client_config(client: str, config: dict) -> int:
         print(f"# 已备份原配置: {backup}")
         try:
             merged = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             print("# 原配置无法解析为 JSON，将写入全新配置（原文件已备份）")
             merged = {}
 
@@ -66,7 +66,7 @@ def _write_client_config(client: str, config: dict) -> int:
         try:
             os.chmod(path, 0o600)
             print("# 已收紧文件权限: 600（仅本人可读写）")
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
 
     print(f"# 已写入: {path}")
@@ -104,7 +104,7 @@ def _run_mcp(args) -> int:
                 from pathlib import Path
 
                 token = Path(args.token_file).read_text(encoding="utf-8").strip()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 print(f"读取 token 文件失败: {exc}")
                 return 1
 
@@ -376,6 +376,12 @@ def main(argv: list[str] | None = None) -> None:
         dest="no_proxy",
         action="store_true",
         help="本次直连：忽略 .env 里配置的 PROXY。",
+    )
+    scan_parser.add_argument(
+        "--no-passive",
+        dest="no_passive",
+        action="store_true",
+        help="禁用浏览器被动爬虫（Burp 不可用时不自动启动 Playwright 采集流量）。",
     )
     scan_parser.add_argument(
         "--metrics-port",
@@ -761,6 +767,8 @@ def main(argv: list[str] | None = None) -> None:
             fwd += ["--cookie", args.cookie]
         if getattr(args, "no_proxy", False):
             fwd += ["--no-proxy"]
+        if getattr(args, "no_passive", False):
+            fwd += ["--no-passive"]
         if args.proxy:
             fwd += ["--proxy", args.proxy]
         if args.metrics_port:

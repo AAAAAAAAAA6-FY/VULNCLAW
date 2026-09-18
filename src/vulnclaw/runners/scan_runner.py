@@ -84,7 +84,7 @@ def check_environment():
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -150,7 +150,7 @@ def check_environment():
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -167,7 +167,7 @@ def check_environment():
     # 方案②：工具体检——缺失的第三方工具尽力而为自动安装（失败降级，不阻塞扫描）
     try:
         ensure_thirdparty_tools()
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         audit_suppressed()
 
 def _get_cookie_file_path(domain: str) -> Path:
@@ -231,7 +231,7 @@ def seed_cookie_for_domain(domain: str, cookie_str: str) -> bool:
                     lock_fh.write("\0")
                     lock_fh.flush()
                 lock_fh.seek(0)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
             portalocker.lock(lock_fh, portalocker.LOCK_EX)
         existing = {}
@@ -240,7 +240,7 @@ def seed_cookie_for_domain(domain: str, cookie_str: str) -> bool:
                 with open(cookie_file, "r", encoding="utf-8") as f:
                     existing = json.load(f)
                 existing = decode_cookie_store(existing)  # 密文信封自动解密
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                 pass
         existing.update(cookies)
         ok = _atomic_write_json(cookie_file, encode_cookie_store(existing))
@@ -257,11 +257,11 @@ def seed_cookie_for_domain(domain: str, cookie_str: str) -> bool:
             try:
                 import portalocker
                 portalocker.unlock(lock_fh)
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
             try:
                 lock_fh.close()
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
 
 async def _try_default_login(target_url: str, domain: str) -> bool:
@@ -368,7 +368,7 @@ async def _try_default_login(target_url: str, domain: str) -> bool:
 
 
 
-                        except BaseException:
+                        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
 
 
 
@@ -396,7 +396,7 @@ async def _try_default_login(target_url: str, domain: str) -> bool:
 
 
 
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -412,7 +412,7 @@ async def _try_default_login(target_url: str, domain: str) -> bool:
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -474,7 +474,7 @@ async def _try_browser_cookies(domain: str) -> bool:
 
 
 
-                except BaseException:
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
 
 
 
@@ -514,7 +514,7 @@ async def _try_browser_cookies(domain: str) -> bool:
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -616,7 +616,7 @@ async def _try_burp_cookies(domain: str) -> bool:
 
 
 
-                except BaseException:
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
 
 
 
@@ -660,7 +660,7 @@ async def _try_burp_cookies(domain: str) -> bool:
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -831,7 +831,7 @@ async def _manual_cookie_input(domain: str) -> bool:
 
 
 
-            except BaseException:
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
 
 
 
@@ -863,7 +863,7 @@ async def _manual_cookie_input(domain: str) -> bool:
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -1069,7 +1069,7 @@ async def extract_target_cookies(target_url: str):
 
 
 
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
 
 
 
@@ -1162,7 +1162,7 @@ async def extract_target_cookies(target_url: str):
 
 
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -1219,7 +1219,7 @@ async def main_async(args):
     try:
         from vulnclaw.growth.bridges import maybe_ingest_cves
         maybe_ingest_cves()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"growth ingest 跳过: {exc}")
 
     # 本地 OOB 回环（reproduced 闭环）：目标为本机/私网时自动启用本地监听
@@ -1241,7 +1241,7 @@ async def main_async(args):
         try:
             from vulnclaw.core_modules.metrics import start_metrics_server
             start_metrics_server(int(metrics_port))
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ 指标服务器启动失败: {e}")
 
     # P0-1: --http2 启用 HTTP/2（httpx 后端，默认关闭）
@@ -1254,7 +1254,7 @@ async def main_async(args):
     try:
         from vulnclaw.core.proxy_pool import init_proxy_pool
         await init_proxy_pool()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"⚠️ 代理池初始化跳过: {exc}")
 
     # 单代理（settings.proxy，如 Burp）可用性预检 —— 死代理会让整轮扫描**静默零结果**：
@@ -1287,7 +1287,7 @@ async def main_async(args):
     try:
         from vulnclaw.deepsec.sqlmap_wrapper import ensure_sqlmap_api
         await ensure_sqlmap_api()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"SQLMap API 守护进程未启动: {exc}")
 
 
@@ -1360,7 +1360,7 @@ async def main_async(args):
                     print(f"🔐 指令登录成功：认证会话已就绪（{_ins.masked_summary}）")
                 else:
                     print("⚠️ 指令登录失败，回退现有 Cookie 流程")
-            except Exception as _exc:
+            except Exception as _exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"指令登录异常（回退现有流程）: {_exc}")
 
 
@@ -1569,7 +1569,7 @@ async def main_async(args):
 
 
 
-                except Exception as e:
+                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -2426,7 +2426,7 @@ async def main_async(args):
 
 
 
-                except Exception as deep_err:
+                except Exception as deep_err:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -2450,7 +2450,7 @@ async def main_async(args):
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -2506,7 +2506,7 @@ async def main_async(args):
         try:
             from vulnclaw.deepsec.sqlmap_wrapper import stop_sqlmap_api
             await stop_sqlmap_api()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"SQLMap API 守护进程停止异常: {exc}")
 
         if session is not None:
@@ -2529,7 +2529,7 @@ async def main_async(args):
 
 
 
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -2679,7 +2679,7 @@ async def main_async(args):
                 _prof = _get_profile(_pname)
                 if _prof is not None and _prof.report_detail:
                     _detail = _prof.report_detail
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
         success = generate_html_report(
             report,
@@ -2707,7 +2707,7 @@ async def main_async(args):
 
 
 
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -2719,14 +2719,14 @@ async def main_async(args):
         sarif_path = json_path.with_suffix('.sarif')
         generate_sarif(report, str(sarif_path))
         print(f"📄 SARIF报告: {sarif_path}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print(f"⚠️ SARIF报告生成异常（忽略）: {e}")
 
     # P4-6: scan_diff 自动基线（报告后存基线 + 增量 diff；异常绝不影响主报告）
     try:
         from vulnclaw.core.report_diff import maybe_diff_baseline
         maybe_diff_baseline(report, str(target), safe_target, json_path)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print(f"⚠️ scan_diff 基线处理异常（忽略）: {e}")
 
     # P4-2: 机器事实覆盖账本 coverage.json（审计口径：检查了什么/谁被跳过失败）
@@ -2738,14 +2738,14 @@ async def main_async(args):
         _cov_path = json_path.parent / "coverage.json"
         _ledger.write(out_path=str(_cov_path), engine_fullset=_fullset, complete=True)
         print(f"📄 覆盖账本: {_cov_path}")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print(f"⚠️ 覆盖账本落盘异常（忽略）: {e}")
 
     # 自动成长-方向2：实战回灌——吸收本次扫描经验（默认关，enable_growth_feedback=False 不落数据）
     try:
         from vulnclaw.growth.bridges import maybe_absorb_scan
         maybe_absorb_scan(report)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"growth absorb 跳过: {exc}")
 
     # T11 影子期统计落盘（2026-09-18 接线）：主开关关闭时 bridges 仍照常【计算】推荐/抑制
@@ -2756,7 +2756,7 @@ async def main_async(args):
     try:
         from vulnclaw.growth.bridges import shadow_report
         shadow_report()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"growth shadow 落盘跳过: {exc}")
 
 

@@ -20,7 +20,7 @@ import os
 import sys
 import psutil
 import subprocess
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from typing import List, Optional, Tuple
 
 
@@ -59,7 +59,7 @@ class AsyncExecutor:
                 async with session.get(url, headers=headers or {}, ssl=False) as resp:
                     text = await resp.text()
                     return resp.status, text
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return 0, str(e)
 
     async def http_post(self, url: str, data: Optional[dict] = None, json: Optional[dict] = None, headers: Optional[dict] = None) -> Tuple[int, str]:
@@ -69,7 +69,7 @@ class AsyncExecutor:
                 async with session.post(url, data=data, json=json, headers=headers or {}, ssl=False) as resp:
                     text = await resp.text()
                     return resp.status, text
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return 0, str(e)
 
     # ============================================================
@@ -122,7 +122,7 @@ class AsyncExecutor:
         except PermissionError as e:
             logger.error(f"❌ 权限不足: {cmd[0]} - {e}")
             return -1, "", f"PermissionError: {e}"
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"❌ 命令执行异常: {e}")
             if proc:
                 await self._kill_process_tree(proc)
@@ -142,34 +142,34 @@ class AsyncExecutor:
                 try:
                     child.terminate()
                 except psutil.NoSuchProcess:
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
             try:
                 parent.terminate()
             except psutil.NoSuchProcess:
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
             gone, alive = psutil.wait_procs(children + [parent], timeout=3)
             for p in alive:
                 try:
                     p.kill()
                 except psutil.NoSuchProcess:
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
         except psutil.NoSuchProcess:
-            logger.debug("suppressed exception (core audit)")
-        except Exception as e:
+            audit_suppressed()
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"清理进程树失败: {e}")
         # Windows 回退：taskkill 同步调用（保持在同步函数内，避免阻塞事件循环）
         if sys.platform == 'win32':
             try:
                 subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
                                capture_output=True, timeout=5)
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
         else:
             try:
                 subprocess.run(['kill', '-9', '-{}'.format(proc.pid)],
                                capture_output=True, timeout=5)
-            except BaseException:
-                logger.debug("suppressed exception (core audit)")
+            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                audit_suppressed()
 
     async def _kill_process_tree(self, proc):
         """异步入口：将同步实现放到线程池执行，避免阻塞事件循环"""

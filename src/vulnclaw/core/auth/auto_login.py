@@ -93,11 +93,11 @@ async def auto_login_and_get_cookie(
                     print(f"❌ 登录失败，未检测到成功标识: {success_indicator}")
                     await browser.close()
                     return None
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 print(f"❌ 自动登录异常: {e}")
                 await browser.close()
                 return None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print(f"❌ Playwright 启动失败: {e}")
         return None
 

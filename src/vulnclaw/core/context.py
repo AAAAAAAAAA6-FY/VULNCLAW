@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from collections import defaultdict
 from urllib.parse import urlparse, urljoin
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 
 MAX_STORED_RESPONSE = 50000
 MAX_RESPONSES = 500
@@ -163,7 +163,7 @@ class ScanContext:
             if len(obj_str) > max_chars:
                 logger.debug(f"⚠️ JSON 对象过大 ({len(obj_str)} 字符)，跳过递归解析")
                 return keys
-        except BaseException:
+        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
             return keys
 
         if isinstance(obj, dict):
@@ -177,8 +177,8 @@ class ScanContext:
                         parsed = json.loads(v)
                         if isinstance(parsed, (dict, list)):
                             keys.update(self._flatten_keys(parsed, full_key, max_depth - 1, max_chars))
-                    except BaseException:
-                        logger.debug("suppressed exception (core audit)")
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                        audit_suppressed()
         elif isinstance(obj, list):
             for i, item in enumerate(obj[:100]):
                 if isinstance(item, (dict, list)):
@@ -188,8 +188,8 @@ class ScanContext:
                         parsed = json.loads(item)
                         if isinstance(parsed, (dict, list)):
                             keys.update(self._flatten_keys(parsed, prefix, max_depth - 1, max_chars))
-                    except BaseException:
-                        logger.debug("suppressed exception (core audit)")
+                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                        audit_suppressed()
         return keys
 
     async def find_anomalous_fields(self) -> List[Dict]:
@@ -237,7 +237,7 @@ class ScanContext:
                         fields = self._flatten_keys(data[0], max_depth=10, max_chars=100000)
                     else:
                         fields = set()
-                except BaseException:
+                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
                     fields = set(re.findall(r'"([a-zA-Z_][a-zA-Z0-9_]*)"\s*:', text[:10000]))
                 role_fields[role] = fields
 

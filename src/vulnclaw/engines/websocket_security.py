@@ -72,7 +72,7 @@ class WebSocketSecurityEngine(BaseEngine):
                         findings.append(msg)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"[websocket_security] 探测 {ws_url} 异常: {exc}")
 
         # A7 增强：明文 ws:// 检测（仅 HTTPS 站点对比 wss vs ws）
@@ -88,7 +88,7 @@ class WebSocketSecurityEngine(BaseEngine):
                         findings.append(finding)
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.debug(f"[websocket_security] 明文探测 {clear_url} 异常: {exc}")
 
         # D2: 对爬取发现的 WebSocket 端点做真实握手探测（而非仅猜测常见路径）
@@ -104,7 +104,7 @@ class WebSocketSecurityEngine(BaseEngine):
                         findings.append(msg)
             except asyncio.CancelledError:
                 raise
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"[websocket_security] 发现端点探测 {ep} 异常: {exc}")
 
         logger.info(f"WebSocketSecurityEngine: {len(findings)} findings")
@@ -124,7 +124,7 @@ class WebSocketSecurityEngine(BaseEngine):
 
         try:
             resp = await async_get(ws_url, session=session, timeout=8, no_retry=True, headers=headers, allow_redirects=False)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         if not isinstance(resp, tuple) or len(resp) < 2:
             return None
@@ -184,11 +184,11 @@ class WebSocketSecurityEngine(BaseEngine):
             async with session.ws_connect(ws_url, timeout=5) as ws:
                 try:
                     await ws.send_str(marker)
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     return None
                 try:
                     reply = await ws.receive(timeout=4)
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     return None
                 if reply.type in (aiohttp.WSMsgType.TEXT, aiohttp.WSMsgType.BINARY):
                     data = reply.data
@@ -205,7 +205,7 @@ class WebSocketSecurityEngine(BaseEngine):
                             "evidence": f"向 {ws_url} 发送含标记 {marker} 的消息被原样回显",
                             "remediation": "对 WebSocket 消息做服务端过滤/校验，禁止反射回显用户输入",
                         }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[websocket_security] 消息层探测 {ws_url} 异常: {exc}")
         return None
 
@@ -221,7 +221,7 @@ class WebSocketSecurityEngine(BaseEngine):
         }
         try:
             resp = await async_get(ws_url, session=session, timeout=8, no_retry=True, headers=headers, allow_redirects=False)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         if not isinstance(resp, tuple) or len(resp) < 2:
             return None

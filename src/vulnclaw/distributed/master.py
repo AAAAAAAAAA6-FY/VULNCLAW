@@ -23,7 +23,7 @@ import json
 import time
 from typing import Dict, List, Optional
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.distributed import PROTOCOL_VERSION, validate_envelope
 
 
@@ -88,7 +88,7 @@ class DistributedMaster:
                 stream_key, group_name, id="0", mkstream=True
             )
         except Exception:  # noqa: BLE001 - 消费组已存在
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
     async def submit_task(self, task: Dict) -> str:
         """P3-3: 提交任务到 Redis Stream 队列。
@@ -419,7 +419,7 @@ class DistributedMaster:
                 health = await self.check_workers()
                 for dead_worker in health["dead"]:
                     await self.handle_dead_worker(dead_worker)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"⚠️ [Master] 监控异常: {exc}")
 
             await asyncio.sleep(self.HEARTBEAT_CHECK_INTERVAL)

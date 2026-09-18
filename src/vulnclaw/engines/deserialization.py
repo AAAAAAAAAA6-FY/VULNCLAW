@@ -52,7 +52,7 @@ class DeserializationEngine(BaseEngine):
                     (str(item.get("payload", "")), str(item.get("description") or item.get("_subcategory", "")), str(item.get("_subcategory", "")))
                     for item in pooled
                 ]
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
     # ---------------- 被动特征（响应文本/头/Cookie/URL） ----------------
@@ -223,7 +223,7 @@ class DeserializationEngine(BaseEngine):
                 _status, text = getattr(resp, 'status', 0), str(resp)
                 headers = {}
             headers_str = "\n".join(f"{k}: {v}" for k, v in (headers or {}).items())
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[Deserialization] 目标请求失败: {e}")
             return findings
 
@@ -293,7 +293,7 @@ class DeserializationEngine(BaseEngine):
                             findings.append(finding)
                             logger.info(f"[Deserialization] 主动命中: {param} -> {desc}")
                             break
-                    except Exception as e:
+                    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         logger.debug(f"[Deserialization] Payload 测试失败: {e}")
 
         logger.info(f"[Deserialization] 完成，发现 {len(findings)} 个反序列化特征")
@@ -335,7 +335,7 @@ class DeserializationEngine(BaseEngine):
                         'evidence': f'参数 {param} 注入 {desc} 后出现 {tech} 反序列化错误回显',
                         'method': 'deserialization',
                     }
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"[Deserialization] check 失败: {e}")
         return None
 
@@ -370,7 +370,7 @@ class DeserializationEngine(BaseEngine):
         try:
             token = "vulnclaw".encode("utf-8").hex()[:6]
             scan_id = f"deser{token}"
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             scan_id = "deservc"
 
         # 1) Java URLDNS → DNS OOB
@@ -386,18 +386,18 @@ class DeserializationEngine(BaseEngine):
                     test_url = build_attack_url(url, param, dns_host, parsed_query)
                     try:
                         await safe_request(test_url, session, method="GET", timeout=8)
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         logger.debug("suppressed exception (engine audit)")
                     try:
                         interactions = await get_interactsh_poll(domain, timeout=8)
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         interactions = []
                     for inter in interactions or []:
                         raw = str(inter.get("raw-request", "")) if isinstance(inter, dict) else str(inter)
                         if scan_id in raw or scan_id in str(inter.get("q-type", "")):
                             return "DNS 回调命中(DNSlog/URLDNS)"
                 return ""
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return ""
 
         # 2) Python / PHP / Node / Ruby：无害延时（标准库 sleep 类 payload，观察时间差）
@@ -413,7 +413,7 @@ class DeserializationEngine(BaseEngine):
                 # 简化：以时间差判定（无注入 payload，仅观察错误回显已命中后的稳定签名）
                 # 这里不真正 sleep（避免误判），返回空串表示"错误回显已足够"
                 return ""
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return ""
         return ""
 
