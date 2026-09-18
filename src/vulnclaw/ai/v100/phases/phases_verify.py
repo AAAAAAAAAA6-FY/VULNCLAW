@@ -907,8 +907,14 @@ async def _verify_cross(
                 except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     continue
         if len(available_models) < 1:
-            logger.warning("⚠️ 无可用模型进行交叉验证，返回保守结果")
-            return {"confirmed": False, "confidence": "low"}
+            # 无可用模型 = 验证基础设施不可用，属"**未能验证**"而非"**已证伪**"。
+            # 显式标注 insufficient_evidence，避免上游把 infra 抖动读成"AI 判定为误报"
+            # 而把真漏洞当误报抑制掉（与 multi_agent_verify_batch 的弃权纪律一致）。
+            logger.warning("⚠️ 无可用模型进行交叉验证，返回保守结果（不可作为证伪依据）")
+            return {"confirmed": False, "confidence": "unknown",
+                    "insufficient_evidence": True, "votes": [], "valid_votes": 0,
+                    "abstained": 0,
+                    "reason": "验证基础设施不可用（无可用模型），不得据此判定为误报"}
         # --- 第一层并发：多模型投票并行化 ---
         # 串行版本会等待每个 provider 的 ask() 返回后再发起下一个，
         # 这里改为同时发起最多 3 路 ask()，再等全部完成后做 majority 统计。
@@ -931,7 +937,8 @@ async def _verify_cross(
                     timeout=_VERIFY_CROSS_TIMEOUT,
                 )
             except asyncio.TimeoutError as te:
-                # gather 调用 return_exceptions=True，跨实例投票遇异常按 False
+                # gather 用 return_exceptions=True，超时/异常统一交回主循环。
+                # ⚠️ 返回异常 = **弃权**（不计票），不再按 False 计成反对票（2026-09-18 修）。
                 return te
         # Keep provider order stable so votes and reports remain deterministic,
         # while allowing the three independent model calls to overlap.
@@ -943,7 +950,11 @@ async def _verify_cross(
             ),
             timeout=30
         )
-        votes = []
+        # 投票明细：只有"**成功返回并给出判定**"的路由才计入 votes。
+        # 调用失败 / 解析失败 = 验证基础设施不可用 = **弃权**（不计票、不拉高门槛）。
+        votes: list = []
+        vote_rows: list = []
+        abstained = 0
         # 结构化语义确认产物收集器（成立理由/证据引用/curl PoC，首个非空胜出）
         reasons: dict = {}
         try:
@@ -954,8 +965,15 @@ async def _verify_cross(
             if isinstance(result, asyncio.CancelledError):
                 raise result
             if isinstance(result, Exception):
-                logger.debug(f"模型 {provider_key} 验证失败: {result}")
-                votes.append(False)
+                # 2026-09-18 修正：原实现在此 append(False)，把"调用失败"当成"判定为否"
+                # 的**反对票** —— 与本项目 multi_agent_verify_batch 的既有纪律
+                # （无标记=反对票，**调用失败=弃权**）自相矛盾。后果：required_votes=2 时
+                # 只要 2 路里挂 1 路，真漏洞的得票上限就只剩 1，被静默压成
+                # confirmed=False（**漏报真洞**）。
+                logger.debug(f"模型 {provider_key} 未产出有效判定（计弃权）: {result}")
+                abstained += 1
+                vote_rows.append({"provider": provider_key, "is_vuln": None,
+                                  "abstained": True, "error": type(result).__name__})
                 continue
             try:
                 data = (safe_extract_json(str(result))
@@ -980,19 +998,38 @@ async def _verify_cross(
                     # 兼容回退：非 JSON 输出沿用原关键词判定（零行为回归）
                     is_vuln = "是" in result or "true" in result.lower()
                 votes.append(is_vuln)
+                vote_rows.append({"provider": provider_key, "is_vuln": is_vuln,
+                                  "abstained": False})
                 logger.debug(f"模型 {provider_key} 判定: {is_vuln}")
             except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-                logger.debug(f"模型 {provider_key} 验证失败: {e}")
-                votes.append(False)
+                logger.debug(f"模型 {provider_key} 判定解析失败（计弃权）: {e}")
+                abstained += 1
+                vote_rows.append({"provider": provider_key, "is_vuln": None,
+                                  "abstained": True, "error": type(e).__name__})
+        valid_votes = len(votes)
         confirmed_count = sum(votes)
-        required_votes = 2 if len(selected_models) > 1 else 1
+        # 法定人数按**原本选中的模型数**计算（多模型 = 要求达成一致）；弃权只影响
+        # "能否达成法定人数"，**绝不**计成反对票（见上方修正说明）。
+        quorum = 2 if len(selected_models) > 1 else 1
+        base = {"votes": vote_rows, "valid_votes": valid_votes, "abstained": abstained,
+                "quorum": quorum}
+        if valid_votes < quorum:
+            # ⚠️ 有效票不足法定人数 = 验证**未能完成**，而非"验证后判定为否"。
+            # 保持 confirmed=False（与旧行为一致，**不新增误报面** —— 不能因为只剩
+            # 1 个模型说"是"，就在缺票的情况下自动升级为 High），但显式标注
+            # insufficient_evidence，让上游/报告把"没验成"与"验完是误报"分开，
+            # 避免 infra 抖动被读成"AI 判定为误报"而把真漏洞抑制掉（漏报）。
+            logger.warning(
+                f"⚠️ 交叉验证有效票不足（有效 {valid_votes}/法定 {quorum}，"
+                f"弃权 {abstained} 路）：属**未能验证**，不得作为证伪依据"
+            )
+            return {**base, "confirmed": False, "confidence": "unknown",
+                    "insufficient_evidence": True,
+                    "reason": (f"验证未能完成（有效票 {valid_votes}/法定 {quorum}，"
+                               f"{abstained} 路模型不可用），不得据此判定为误报")}
+        required_votes = quorum
         if confirmed_count >= required_votes:
-            out = {
-                "confirmed": True,
-                "severity": "High",
-                "confidence": "高",
-                "votes": [{"provider": selected_models[i][0], "is_vuln": v} for i, v in enumerate(votes)]
-            }
+            out = {**base, "confirmed": True, "severity": "High", "confidence": "高"}
             # 结构化语义确认产物（供报告/复现消费）：成立理由 + 证据引用 + curl PoC
             if reasons.get("reason"):
                 out["ai_reason"] = reasons["reason"]
@@ -1001,20 +1038,10 @@ async def _verify_cross(
             if reasons.get("curl_poc"):
                 out["curl_poc"] = reasons["curl_poc"]
             return out
-        elif confirmed_count == 1:
-            return {
-                "confirmed": False,
-                "severity": "Medium",
-                "confidence": "medium",
-                "reason": "单模型确认，建议人工复核",
-                "votes": [{"provider": selected_models[i][0], "is_vuln": v} for i, v in enumerate(votes)]
-            }
-        else:
-            return {
-                "confirmed": False,
-                "confidence": "low",
-                "votes": [{"provider": selected_models[i][0], "is_vuln": v} for i, v in enumerate(votes)]
-            }
+        if confirmed_count == 1:
+            return {**base, "confirmed": False, "severity": "Medium",
+                    "confidence": "medium", "reason": "单模型确认，建议人工复核"}
+        return {**base, "confirmed": False, "confidence": "low"}
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"AI验证失败: {e}")
         return {"confirmed": False, "votes": [], "severity": "Low"}

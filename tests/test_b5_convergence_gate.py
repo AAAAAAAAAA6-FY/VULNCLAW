@@ -142,5 +142,103 @@ def test_gate_empty_findings_noop():
     assert o._pending_review == []
 
 
+# ---------------------------------------------------- 交叉验证：弃权 vs 反对票
+class _StubClient:
+    def __init__(self, reply):
+        self._reply = reply
+
+    async def ask(self, *a, **kw):
+        if isinstance(self._reply, Exception):
+            raise self._reply
+        return self._reply
+
+
+class _StubBalancer:
+    """按 provider 名返回预置应答（Exception 表示调用失败）。"""
+
+    def __init__(self, specs):
+        self._specs = dict(specs)
+
+    def get_all_providers(self):
+        return list(self._specs)
+
+    async def get_client_by_provider(self, key):
+        return _StubClient(self._specs[key]), None, None
+
+
+def _verify_stub(specs):
+    o = Orchestrator.__new__(Orchestrator)
+    o.balancer = _StubBalancer(specs)
+    o._model_pool = []
+    return o
+
+
+def _patch_models(monkeypatch):
+    """固定可用模型集合 = stub balancer 的提供方，避免真实 provider 探测。"""
+    import vulnclaw.ai.core as ai_core
+    from vulnclaw.ai.v100.phases import phases_verify as pv
+
+    monkeypatch.setattr(pv, "get_llm_client",
+                        lambda **kw: _StubClient('{"confirmed": "是"}'))
+    monkeypatch.setattr(
+        ai_core, "get_model_router",
+        lambda: type("_R", (), {"get_models_for_task": lambda self, t, max_models=3: []})(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_verify_cross_model_failure_is_abstention_not_negative_vote(monkeypatch):
+    """回归（2026-09-18）：模型**调用失败 = 弃权**，不得计成"判定为否"的反对票。
+
+    原实现在异常分支 `votes.append(False)`，把 infra 故障记成反对票 —— 与本项目
+    `multi_agent_verify_batch` 的既定纪律（无标记=反对票，**调用失败=弃权**）自相矛盾：
+    2 路里挂 1 路会被记成"两路分歧"，而不是"只有 1 路给出了判定"。
+    """
+    from vulnclaw.ai.v100.phases import phases_verify as pv
+
+    _patch_models(monkeypatch)
+    o = _verify_stub({
+        "good": '{"confirmed": "是", "reason": "证据吻合"}',
+        "bad": RuntimeError("provider 挂了"),
+    })
+    res = await pv._verify_cross(o, {"type": "xss", "url": "http://t/x?q=1"}, model_count=2)
+
+    assert res["abstained"] == 1
+    assert res["valid_votes"] == 1
+    assert res["quorum"] == 2
+    assert res["insufficient_evidence"] is True, "缺票属'未能验证'，必须显式标注"
+    assert res["confirmed"] is False, "缺票时**不得**自动升级为确认（不新增误报面）"
+    rows = {r["provider"]: r for r in res["votes"]}
+    assert rows["bad"]["abstained"] is True
+    assert rows["bad"]["is_vuln"] is None, "失败的路由不得被记成反对票"
+    assert rows["good"]["is_vuln"] is True
+
+
+@pytest.mark.asyncio
+async def test_verify_cross_majority_unchanged(monkeypatch):
+    """弃权修正不得削弱正常多数票：两路都有效且同判"是" → 照常确认。"""
+    from vulnclaw.ai.v100.phases import phases_verify as pv
+
+    _patch_models(monkeypatch)
+    o = _verify_stub({"m1": '{"confirmed": "是"}', "m2": '{"confirmed": "是"}'})
+    res = await pv._verify_cross(o, {"type": "xss", "url": "http://t/x?q=1"}, model_count=2)
+    assert res["confirmed"] is True
+    assert res["valid_votes"] == 2
+    assert res.get("insufficient_evidence") is not True
+
+
+@pytest.mark.asyncio
+async def test_verify_cross_two_valid_denials_not_insufficient(monkeypatch):
+    """两路都有效且都判"否" = 验证**已完成**并判否，不得标成"未能验证"。"""
+    from vulnclaw.ai.v100.phases import phases_verify as pv
+
+    _patch_models(monkeypatch)
+    o = _verify_stub({"m1": '{"confirmed": "否"}', "m2": '{"confirmed": "否"}'})
+    res = await pv._verify_cross(o, {"type": "xss", "url": "http://t/x?q=1"}, model_count=2)
+    assert res["confirmed"] is False
+    assert res.get("insufficient_evidence") is not True
+    assert res["abstained"] == 0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "--capture=no"]))
