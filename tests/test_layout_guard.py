@@ -23,6 +23,7 @@ ALLOWED_ROOT_ITEMS = {
     "src", "tests", "docs", "scripts", "assets", "thirdparty",
     "pyproject.toml", "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
     "HANDOFF.md",  # 跨 Agent 交接文档（有意放根目录；此前漏登记导致 root_is_clean 误红）
+    "AGENTS.md",  # 跨 AI 接入口/文档存放约定（2026-09-18 定为权威文件，有意放根目录；漏登记曾致 root_is_clean 变红）
     "LICENSE", ".gitignore", ".pre-commit-config.yaml",
     "_runtime_cache", "venv", ".vscode", ".idea", ".trae", ".codebuddy",
     # 薄壳入口与启动/环境文件
