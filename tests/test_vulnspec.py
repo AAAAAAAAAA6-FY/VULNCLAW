@@ -46,6 +46,30 @@ def test_validate_reports_bad_time_threshold():
     assert any("threshold" in e for e in validate(bad))
 
 
+def test_posix_classes_are_translated_for_python_re():
+    """回归（2026-09-18）：外部规则集（gitleaks 是 **Go** 规则）的 POSIX 字符类必须翻译。
+
+    Python 的 `re` **不支持** `[[:alnum:]]`，会把它当成"含 `[ : a l n u m ]` 这些
+    **字面字符**"的字符类 ⇒ **不报错、不抛异常，但静默失配**（只在 3.12+ 给一条 FutureWarning）。
+    实测暴露：secret_leak 声明里 gitleaks 的 `pat[[:alnum:]]{14}\\.[a-f0-9]{64}`
+    匹配不到真实形态的 Airtable token。
+    """
+    from vulnclaw.core.vulnspec.model import _translate_posix_classes
+
+    assert _translate_posix_classes("pat[[:alnum:]]{14}") == "pat[A-Za-z0-9]{14}"
+    assert _translate_posix_classes("[[:digit:]]+") == "[0-9]+"
+    # 未知类必须原样保留 —— 绝不猜
+    assert _translate_posix_classes("[[:nosuch:]]") == "[[:nosuch:]]"
+
+    d = from_dict({"id": "posix", "name": "p", "category": "c", "payloads": ["p"],
+                   "detect": {"type": "regex",
+                              "patterns": ["pat[[:alnum:]]{14}\\.[a-f0-9]{64}"]}})
+    rx = d.detect.compiled()
+    assert rx, "翻译后必须可编译"
+    token = "pat" + "Abc123Def456Gh" + "." + ("a" * 64)
+    assert rx[0].search(token), "翻译后必须能匹配真实形态的 token"
+
+
 def test_applies_to_location_and_param_hints():
     lfi = get_spec("lfi")
     assert lfi.applies_to("query", "file") is True      # 命中 param_hints

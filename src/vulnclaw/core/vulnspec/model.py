@@ -75,6 +75,32 @@ _MISS = object()
 _RE_CACHE: Dict[str, Any] = {}
 
 # ------------------------------------------------------------------
+# POSIX 字符类翻译（[[:alnum:]] → [A-Za-z0-9]）
+# ------------------------------------------------------------------
+# 为什么必须翻译：外部规则集（gitleaks 等）是 **Go/PCRE 语法**，用 POSIX 字符类；
+# Python 的 `re` **不支持**，会把 `[[:alnum:]]` 当成"含 [ : a l n u m ] 这些字面字符"
+# 的字符类 ⇒ **不报错、不抛异常，但静默失配**（只在 3.12+ 给一条 FutureWarning）。
+# 实测（2026-09-18 外部验收暴露）：secret_leak 声明里 gitleaks 的
+# `pat[[:alnum:]]{14}\.[a-f0-9]{64}` 匹配不到真实 Airtable token。
+_POSIX_CLASSES: Dict[str, str] = {
+    "alnum": "[A-Za-z0-9]", "alpha": "[A-Za-z]", "digit": "[0-9]",
+    "xdigit": "[0-9A-Fa-f]", "space": r"\s", "blank": r"[ \t]",
+    "upper": "[A-Z]", "lower": "[a-z]", "word": r"\w", "ascii": r"[\x00-\x7F]",
+}
+# POSIX 类在正则里的实际写法是 **[[:xxx:]]**（外层方括号 + 内层的类），
+# 因此必须连外层一起吃掉，否则会产出 `[[A-Za-z0-9]]` 这种嵌套类（语义又错了）。
+_POSIX_RE = re.compile(r"\[\[:([a-z]+):\]\]")
+
+
+def _translate_posix_classes(pattern: str) -> str:
+    """把 POSIX 字符类翻译成 Python 等价写法（未知类原样保留，绝不猜）。"""
+    if "[[:" not in (pattern or ""):
+        return pattern
+    return _POSIX_RE.sub(
+        lambda m: _POSIX_CLASSES.get(m.group(1), m.group(0)), pattern
+    )
+
+# ------------------------------------------------------------------
 # 组件漏洞知识库（OSV 影响区间；由 scripts/build_component_kb.py 生成）
 # ------------------------------------------------------------------
 # 为什么需要：手写阈值宽度受限于人力且会过期；KB 让宽度 = 数据覆盖面。
@@ -136,6 +162,7 @@ class DetectRule:
         """
         out = []
         for p in self.patterns:
+            p = _translate_posix_classes(p)
             rx = _RE_CACHE.get(p, _MISS)
             if rx is _MISS:
                 try:
