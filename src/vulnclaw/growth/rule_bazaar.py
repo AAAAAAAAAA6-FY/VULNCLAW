@@ -37,8 +37,19 @@ _VALID_SEVERITY = {"info", "low", "medium", "high", "critical"}
 _SOURCE_REPUTATION = {"github_verified": 3, "community": 2, "local": 1}
 
 
+# 指纹只允许由"规则内容"决定。以下字段随**导入时刻/来源/成长统计**变化，一旦纳入指纹：
+#   · 生产：同一规则跨秒再导入会算出不同指纹 ⇒ 去重失效、池内重复堆积；
+#   · 测试：test_duplicate_skipped 在"两次导入跨秒"时随机变红（全量并行下 IO 压力大
+#     更容易跨秒，表现为"单独跑绿、全量随机红"）。
+# 2026-09-18 修复：原先指纹对**整个 rule dict**（含 added_ts）做 SHA256。
+_VOLATILE_FINGERPRINT_FIELDS = (
+    "added_ts", "success_hits", "fp_hits", "source", "reputation", "fingerprint",
+)
+
+
 def _rule_fingerprint(rule: Dict[str, Any]) -> str:
-    raw = json.dumps(rule, ensure_ascii=False, sort_keys=True, default=str)
+    stable = {k: v for k, v in rule.items() if k not in _VOLATILE_FINGERPRINT_FIELDS}
+    raw = json.dumps(stable, ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 

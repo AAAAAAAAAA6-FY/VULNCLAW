@@ -69,6 +69,30 @@ class TestImport:
         assert res["imported"] == 0
         assert res["duplicates"] == 2
 
+    def test_fingerprint_ignores_volatile_fields(self):
+        """回归（2026-09-18）：指纹只能由规则内容决定。
+
+        原实现把 `added_ts` 也纳入指纹 ⇒ 同一规则**跨秒**再导入会算出不同指纹、
+        被当成新规则重复入库（生产 bug）；测试侧则表现为 `test_duplicate_skipped`
+        在全量并行（IO 压力大、两次导入易跨秒）时随机变红。
+        这里直接对指纹函数断言，避免 monkeypatch 全局 time 带来的副作用。
+        """
+        base = {
+            "path": "/x/a.yaml", "rule_id": "test-xss-001", "name": "Test XSS",
+            "severity": "medium", "tags": "xss", "payload": "<script>",
+            "raw_yaml": "id: test-xss-001",
+        }
+        f1 = rb._rule_fingerprint({**base, "added_ts": "2026-09-18T00:00:01+0800",
+                                   "success_hits": 0, "fp_hits": 0, "source": "local",
+                                   "reputation": 1})
+        f2 = rb._rule_fingerprint({**base, "added_ts": "2026-09-18T00:00:59+0800",
+                                   "success_hits": 9, "fp_hits": 3, "source": "community",
+                                   "reputation": 3})
+        assert f1 == f2, "指纹必须忽略 added_ts / 来源 / 成长统计等易变字段（否则去重跨秒失效）"
+
+        f3 = rb._rule_fingerprint({**base, "path": "/x/b.yaml"})
+        assert f1 != f3, "内容不同（路径不同）必须得到不同指纹，否则去重会误杀"
+
     def test_bad_and_invalid_skipped(self, tmp_path):
         src = tmp_path / "rules"
         src.mkdir()
