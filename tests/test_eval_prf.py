@@ -452,6 +452,38 @@ async def test_manifest_fail_closed_when_preflight_fails(tmp_path, monkeypatch):
     assert rc == 2
 
 
+def test_quarantined_endpoint_excluded_from_scoring(tmp_path, capsys):
+    """隔离真值：**真值已失效**（目标 5xx / 下线 / 改版）的端点不得计入 TP/FN。
+
+    否则"真值过期"会被伪装成"扫描器漏报"，污染验收结论。
+    2026-09-18 实测：testasp `/search.asp?tfSearch=` 现直接返回 HTTP 500（三种编码 3/3），
+    清单里 2026-09-12 记录的"原样未转义反射"已失效 —— 此时扫描器不报 XSS 是**正确**判据。
+    """
+    p = tmp_path / "m.json"
+    p.write_text(json.dumps({
+        "target": "http://demo.testfire.net",
+        "endpoints": {},
+        "quarantined": {"/search.asp?tfSearch=": "端点现返回 500，真值失效"},
+    }, ensure_ascii=False), encoding="utf-8")
+
+    data = eval_prf._load_manifest(str(p))
+    assert data["endpoints"] == {}
+    assert "/search.asp?tfSearch=" in data["quarantined"]
+    out = capsys.readouterr().out
+    # 必须**显式播报**，不能把"隔离"做成另一种静默失真
+    assert "隔离真值" in out
+    assert "/search.asp?tfSearch=" in out
+
+
+def test_testasp_manifest_quarantines_the_stale_truth():
+    """生产清单本身：必须仍是合法 JSON，且那条过期正样本确实进了 quarantined。"""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "scripts", "benchmarks", "testasp_external.json")
+    data = eval_prf._load_manifest(path)
+    assert data["endpoints"] == {}, "失效真值不得留在 endpoints 里虚报 FN"
+    assert "/search.asp?tfSearch=" in (data.get("quarantined") or {})
+
+
 @pytest.mark.asyncio
 async def test_live_refuses_external_without_authorization():
     """未声明授权时外部目标必须拒绝（返回 3），且不发任何请求。"""

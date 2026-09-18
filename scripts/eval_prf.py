@@ -220,6 +220,14 @@ def _load_manifest(path: str) -> dict:
             "       要用于本评测，请改写成端点级真值：\n"
             '       "endpoints": {"/path?q=": {"expect": ["XSS"], "tier": "hard"}}'
         )
+    # 隔离真值（quarantined）：曾经确认、但**现已无法复核**的端点（目标 5xx / 下线 / 改版）。
+    # 不计入 TP/FN —— 否则真值失效会被伪装成"扫描器漏报"，污染验收结论。
+    # 这里显式播报，避免"悄悄忽略"变成另一种静默失真。
+    _q = data.get("quarantined")
+    if isinstance(_q, dict) and _q:
+        print(f"[eval] ⚠️ 清单含 {len(_q)} 条**隔离真值**（未计入 TP/FN）：")
+        for _ep, _why in _q.items():
+            print(f"        {_ep} <- {str(_why)[:90]}")
     return data
 
 
