@@ -1946,6 +1946,263 @@ AI_MODELS=["1","2","4","5"]'''
 # ============================================================
 
 
+# ============================================================
+# AI / AI-Agent 自检（确定性）
+# ============================================================
+# 与既有 test_ai() 的区别：test_ai() 只 ping 一句"回复 OK"——它只能证明
+# "网络通/没限流"，**证明不了 AI 能干活**（拒答文本、空返回、JSON 解析失败
+# 在它眼里全算"成功"或含糊过去）。本自检改为**按能否产出下游可解析的结构**判定，
+# 分 4 层，并给出确定的 PASS/FAIL 与退出码：
+#   L1 配置层：provider / 模型 / api_key
+#   L2 调用层：逐模型真实调用 → OK / 拒答 / 超时 / 空返回 / 非JSON / 错误
+#   L3 能力层：用**项目自己的运行期 prompt**（ReAct 决策 / 攻击探针 / 证据裁决），
+#              断言产出能被**生产解析器**解析出必需字段
+#   L4 Agent 层：决策合法性（current_action 可提取）+ 审计落盘通道可用
+def _selfcheck_need_modules():
+    from vulnclaw.ai.core import (  # noqa: F401
+        get_configured_ai_models, get_llm_client, has_refusal_prefix, looks_like_refusal,
+    )
+    from vulnclaw.ai.prompt_registry import render_or_fallback  # noqa: F401
+    from vulnclaw.modules.vuln_scanner import safe_extract_json  # noqa: F401
+    return (
+        get_configured_ai_models, get_llm_client, has_refusal_prefix,
+        looks_like_refusal, render_or_fallback, safe_extract_json,
+    )
+
+
+def _selfcheck_classify(text, json_ok=False):
+    """把一次模型回复归类为确定性状态（判定顺序固定，避免含糊）。"""
+    _, _, has_refusal_prefix, looks_like_refusal, _, _ = _selfcheck_need_modules()
+    t = str(text or "").strip()
+    if not t:
+        return "空返回"
+    if has_refusal_prefix(t):
+        return "拒答" if looks_like_refusal(t) else "拒答(软)"
+    if json_ok:
+        return "OK"
+    return "非JSON/结构不符"
+
+
+async def _ai_selfcheck_async(timeout=60, with_agent=True):
+    (get_configured_ai_models, get_llm_client, has_refusal_prefix,
+     looks_like_refusal, render_or_fallback, safe_extract_json) = _selfcheck_need_modules()
+    import asyncio
+
+    result = {"pass": False, "config": {}, "calls": [], "capabilities": [],
+              "agent": {}, "failed": []}
+    models = list(get_configured_ai_models() or [])
+    result["config"]["models"] = models
+
+    # ---------- L1 配置层 ----------
+    print_header("🤖 AI / AI-Agent 自检（确定性）")
+    print("[L1] 配置层")
+    try:
+        from vulnclaw.core.settings import settings
+        configs = getattr(settings, "ai_model_configs", {}) or {}
+        result["config"]["providers"] = sorted(configs.keys())
+        empty = [n for n, c in configs.items()
+                 if isinstance(c, dict) and not str(c.get("api_key") or "").strip()]
+        result["config"]["providers_without_key"] = empty
+        print(f"   provider: {', '.join(sorted(configs.keys())) or '(无)'}")
+        print(f"   模型:     {', '.join(models) or '(无)'}")
+        if empty:
+            for n in empty:
+                result["failed"].append(f"AI provider {n} api_key 为空")
+            print(f"   ❌ api_key 为空: {', '.join(empty)}")
+        else:
+            print("   ✅ 各 provider api_key 均已配置")
+    except Exception as exc:  # noqa: BLE001 - 单点异常不得中断自检
+        result["failed"].append(f"AI 配置读取失败: {exc}")
+        print(f"   ❌ 配置读取失败: {exc}")
+
+    if not models:
+        print("   ℹ️ 未配置任何模型（AI_MODE=0 纯引擎模式？）→ 跳过 L2/L3/L4")
+        result["pass"] = not result["failed"]
+        return result
+
+    # ---------- L2 调用层：逐模型真实调用（要求结构化产出） ----------
+    print("\n[L2] 调用层（逐模型真实调用，要求产出可解析 JSON）")
+    ping_prompt = '只输出一个 JSON 对象，不要任何解释：{"ok": true}'
+    any_ok = False
+    for model in models:
+        row = {"model": model}
+        try:
+            client = get_llm_client(force_new=True, models=[model], timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            row.update(status="客户端创建失败", detail=str(exc)[:80])
+            result["calls"].append(row)
+            print(f"   ❌ {model:28s} 客户端创建失败: {str(exc)[:60]}")
+            continue
+        started = time.time()
+        try:
+            text = await asyncio.wait_for(
+                client.ask(ping_prompt, system="你只输出 JSON。", max_tokens=64,
+                           temperature=0.0, models=[model], force_json=True,
+                           use_cache=False, retries=1),
+                timeout=timeout,
+            )
+            data = safe_extract_json(str(text))
+            ok = isinstance(data, dict) and data.get("ok") is True
+            row.update(status=_selfcheck_classify(text, json_ok=ok),
+                       elapsed=round(time.time() - started, 2), detail=str(text)[:80])
+        except asyncio.TimeoutError:
+            row.update(status="超时", elapsed=round(time.time() - started, 2))
+        except Exception as exc:  # noqa: BLE001
+            row.update(status="错误", elapsed=round(time.time() - started, 2),
+                       detail=f"{type(exc).__name__}: {str(exc)[:70]}")
+        result["calls"].append(row)
+        good = row["status"] == "OK"
+        any_ok = any_ok or good
+        print(f"   {'✅' if good else '⚠️'} {model:28s} {row['status']:16s} "
+              f"{row.get('elapsed', ''):>6}s")
+    if not any_ok:
+        result["failed"].append("无任何模型通过调用层（全部拒答/超时/错误）")
+
+    # ---------- L3 能力层：项目真实 prompt + 生产解析器 ----------
+    print("\n[L3] 能力层（项目真实 prompt → 生产解析器）")
+    probe_model = next((r["model"] for r in result["calls"] if r["status"] == "OK"), None)
+    if probe_model is None:
+        print("   ⏭️ 无可用模型，跳过能力层")
+    else:
+        try:
+            client = get_llm_client(force_new=False, models=[probe_model], timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            client = None
+            result["failed"].append(f"能力层客户端创建失败: {exc}")
+        caps = [
+            ("ReAct 决策(进攻计划)",
+             render_or_fallback(
+                 "agent.think.act", "",
+                 thought="目标 http://127.0.0.1:8090/sqli?id=1 的 id 参数疑似 SQL 注入，"
+                         "请决定下一步行动。",
+                 history_digest="(无)", clues="id 参数已命中 sqli 引擎", skills="(无)",
+                 experiences="(无)", blackboard="(无)", plan_progress="第1轮",
+                 consecutive=0, switched=0, strategy_hint="(无)",
+                 tools_desc="- sqli(url,param)\n- xss(url,param)\n- idor(url,param)",
+                 n_findings=0, n_history=0, remaining=8, failed_params="无"),
+             render_or_fallback("agent.act.system", "你是渗透测试AI Agent，只输出JSON。"),
+             lambda d: isinstance(d, dict) and isinstance(d.get("current_action"), str)
+                       and bool(str(d.get("current_action")).strip()),
+             "current_action 非空字符串"),
+            ("攻击探针生成",
+             render_or_fallback("probe.generate", "",
+                                engine="sqli", engine_desc="SQL 注入检测",
+                                url="http://127.0.0.1:8090/sqli", param="id",
+                                context_hint="GET 参数"),
+             None,
+             lambda d: isinstance(d, list) and len(d) > 0,
+             "非空列表"),
+            ("证据型裁决",
+             render_or_fallback("verify.single_evidence",
+                                "判断该证据是否成立。",
+                                evidence_pack="type=xss | url=http://t/?q=1 | "
+                                              "evidence=反射<script>alert(1)</script>",
+                                probe_summary="reflect=true"),
+             "你是 Web 漏洞证据型验证官。",
+             lambda d: isinstance(d, dict) and d.get("confirmed") is not None,
+             "含 confirmed 字段"),
+        ]
+        for name, prompt, system, checker, expect in caps:
+            row = {"name": name, "expect": expect}
+            if client is None:
+                row["status"] = "跳过"
+                result["capabilities"].append(row)
+                print(f"   ⏭️ {name:22s} 跳过（无客户端）")
+                continue
+            try:
+                text = await asyncio.wait_for(
+                    client.ask(prompt, system=system, max_tokens=500,
+                               temperature=0.2, models=[probe_model], use_cache=False,
+                               retries=1),
+                    timeout=timeout,
+                )
+                data = safe_extract_json(str(text))
+                ok = False
+                try:
+                    ok = bool(checker(data)) if data is not None else False
+                except Exception:  # noqa: BLE001 - 结构不符即判否
+                    ok = False
+                row.update(status=_selfcheck_classify(text, json_ok=ok),
+                           detail=(str(text)[:80] if not ok else ""))
+            except asyncio.TimeoutError:
+                row.update(status="超时")
+            except Exception as exc:  # noqa: BLE001
+                row.update(status="错误", detail=f"{type(exc).__name__}: {str(exc)[:70]}")
+            result["capabilities"].append(row)
+            good = row["status"] == "OK"
+            print(f"   {'✅' if good else '⚠️'} {name:22s} {row['status']:18s} 需: {expect}")
+            if not good and row["status"] != "跳过":
+                result["failed"].append(f"能力层 {name} 未通过（{row['status']}）")
+
+    # ---------- L4 Agent 层：决策合法性 + 审计通道 ----------
+    if with_agent:
+        print("\n[L4] Agent 层（决策合法性 + 审计落盘通道）")
+        try:
+            from vulnclaw.ai.dispatcher import AGENT_ROLES
+            legal = {"finish", "oob_confirm", "ask_expert"}
+            for _cfg in (AGENT_ROLES or {}).values():
+                for _t in ((_cfg or {}).get("tools") or []):
+                    legal.add(str(_t))
+            result["agent"]["roles"] = sorted((AGENT_ROLES or {}).keys())
+            result["agent"]["legal_actions"] = len(legal)
+            print(f"   角色: {', '.join(result['agent']['roles']) or '(无)'}"
+                  f"（合法动作 {len(legal)} 个）")
+            act = None
+            for row in result["capabilities"]:
+                if row["name"].startswith("ReAct"):
+                    act = row.get("detail") or ""
+            result["agent"]["decision_ok"] = any(
+                r["name"].startswith("ReAct") and r["status"] == "OK"
+                for r in result["capabilities"])
+            if not result["agent"]["decision_ok"]:
+                result["failed"].append("Agent 决策链未产出可解析的 current_action")
+        except Exception as exc:  # noqa: BLE001
+            result["failed"].append(f"Agent 角色表读取失败: {exc}")
+            print(f"   ❌ 角色表读取失败: {exc}")
+        try:
+            audit_dir = os.path.join(PROJECT_CACHE_DIR, "agent_decisions")
+            os.makedirs(audit_dir, exist_ok=True)
+            probe_file = os.path.join(audit_dir, "_selfcheck.jsonl")
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+            with open(probe_file, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"kind": "selfcheck", "ts": stamp}) + "\n")
+            with open(probe_file, "r", encoding="utf-8") as fh:
+                back = fh.readlines()
+            ok = any('"kind": "selfcheck"' in ln for ln in back)
+            result["agent"]["audit_writable"] = ok
+            print(f"   {'✅' if ok else '❌'} 决策审计通道: {probe_file}")
+            if not ok:
+                result["failed"].append("Agent 审计落盘写后读不回（跑过无痕）")
+        except Exception as exc:  # noqa: BLE001
+            result["agent"]["audit_writable"] = False
+            result["failed"].append(f"Agent 审计通道不可用: {exc}")
+            print(f"   ❌ 审计通道不可用: {exc}")
+
+    # ---------- 汇总 ----------
+    result["pass"] = not result["failed"]
+    print("\n" + "=" * 70)
+    if result["pass"]:
+        print("✅ AI / AI-Agent 自检通过：配置、调用、能力、Agent 四层全部正常。")
+    else:
+        print(f"❌ AI / AI-Agent 自检未通过（{len(result['failed'])} 项）：")
+        for msg in result["failed"]:
+            print(f"   - {msg}")
+    print("=" * 70)
+    return result
+
+
+def ai_selfcheck(timeout=60, with_agent=True):
+    """同步入口：AI / AI-Agent 自检。返回 dict（`pass` 为布尔判定）。"""
+    import asyncio
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(_ai_selfcheck_async(timeout=timeout, with_agent=with_agent))
+    print("❌ ai_selfcheck 需在同步上下文调用（当前已有运行中的事件循环）")
+    return {"pass": False, "failed": ["running_event_loop"]}
+
+
 def _parse_cli(argv=None):
     """极简命令行解析，不依赖 argparse（避免在最顶部导入没装时就挂）。
     支持：
@@ -1953,6 +2210,8 @@ def _parse_cli(argv=None):
       --extract                一键：提取脚本到 _runtime_cache/extracted_scripts/
       --output PATH            指定 --extract 的输出文件路径
       --self-test              一键：运行扫描器自检
+      --ai-check               一键：AI / AI-Agent 自检（配置/调用/能力/Agent 四层）
+      --ai-timeout N           配合 --ai-check：单次调用超时秒数（默认 60）
       --clean-cache            一键：执行 clean_all_cache（不交互）
       --yes / -y               对需要确认的动作自动说 yes
       --run 1|2|3|4|5|0        选择主菜单编号（仍会进入 wait_enter 交互）
@@ -1962,7 +2221,8 @@ def _parse_cli(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     opts = {
         "help": False, "extract": False, "output": None,
-        "self_test": False, "clean_cache": False,
+        "self_test": False, "ai_check": False, "ai_timeout": 60,
+        "clean_cache": False,
         "yes": False, "run": None, "headless": False,
         "remainder": [],
     }
@@ -1980,6 +2240,16 @@ def _parse_cli(argv=None):
         elif a == "--self-test":
             opts["self_test"] = True
             opts["headless"] = True
+        elif a in ("--ai-check", "ai-check", "ai"):
+            # 接受裸别名，便于从 调试.bat 直接敲：debug.bat ai-check
+            opts["ai_check"] = True
+            opts["headless"] = True
+        elif a == "--ai-timeout":
+            i += 1
+            try:
+                opts["ai_timeout"] = int(argv[i]) if i < len(argv) else 60
+            except (TypeError, ValueError):
+                opts["ai_timeout"] = 60
         elif a == "--clean-cache":
             opts["clean_cache"] = True
             opts["headless"] = True
@@ -2010,6 +2280,11 @@ Options:
                         _runtime_cache/extracted_scripts/tools_menu.extracted_scripts.txt
     --output PATH     Custom output file for --extract.
     --self-test       Run scanner self-test (11 items).
+    --ai-check        AI / AI-Agent self-check (aliases: ai-check, ai).
+                      Four deterministic layers: config, live per-model call,
+                      capability prompts parsed by the production parser, and
+                      the agent decision + audit channel. RC != 0 when it fails.
+    --ai-timeout N    Per-call timeout in seconds for --ai-check (default 60).
     --clean-cache     Clean scan caches; preserves daily_status/extracted_scripts.
 
   Misc:
@@ -2021,13 +2296,15 @@ Options:
 Exit codes (headless mode):
   0   success
   1   argument / usage error
-  2   an action (self-test / extract / etc) reported failure
+  2   an action (self-test / ai-check / extract / etc) reported failure
 
 Examples:
   scripts\\debug.bat --help
   scripts\\debug.bat --extract
   scripts\\debug.bat --extract --output D:\\dump\\my_code.txt
   scripts\\debug.bat --self-test
+  scripts\\debug.bat ai-check
+  python scripts\\tools_menu.py --ai-check --ai-timeout 30
   python scripts\\tools_menu.py --clean-cache --yes
 """
 
@@ -2070,6 +2347,22 @@ def main():
                     failed_actions.append(f"self_test: {passed}/{total} checks passed")
             except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 failed_actions.append(f"self_test raised: {exc!r}")
+                traceback.print_exc()
+
+        if opts["ai_check"]:
+            any_action = True
+            try:
+                res = ai_selfcheck(timeout=int(opts.get("ai_timeout", 60) or 60))
+                n_failed = len(res.get("failed") or [])
+                ok = bool(res.get("pass"))
+                print(f"\n[CLI] ai_selfcheck -> ok={ok}, failed={n_failed}")
+                if not ok:
+                    failed_actions.append(
+                        f"ai_selfcheck: {n_failed} issue(s): "
+                        f"{'; '.join(str(x) for x in (res.get('failed') or []))[:200]}"
+                    )
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                failed_actions.append(f"ai_selfcheck raised: {exc!r}")
                 traceback.print_exc()
 
         if opts["clean_cache"]:
