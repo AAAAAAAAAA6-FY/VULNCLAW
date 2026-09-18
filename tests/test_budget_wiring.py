@@ -9,6 +9,29 @@ import pytest
 from vulnclaw.ai.core import BudgetExhaustedError, TokenBudget, get_token_budget
 
 
+@pytest.fixture(autouse=True)
+def _isolate_llm_shared_state():
+    """LLM 语义缓存 / Provider 熔断是**进程级共享状态**，会制造"顺序依赖"假失败。
+
+    2026-09-18 全量回归实测：本文件 `TestLLMBudgetDegrade::test_degraded_shrinks_max_tokens`
+    在全量跑时红、单独跑绿 —— 说明它 `ask()` 时命中了其它用例遗留的语义缓存/熔断态。
+    跑前统一复位，保证用例自洽（不依赖执行顺序）。口径与 tests/test_core_imports.py 的
+    同类夹具保持一致。
+    """
+    try:
+        from vulnclaw.ai.core import LLMClient
+        LLMClient._semantic_cache.clear()
+        LLMClient._blocked_models = set()
+        from vulnclaw.ai.provider_failover import get_provider_failover
+        for cb in get_provider_failover()._breakers.values():
+            cb._state = "CLOSED"
+            cb._failures = 0
+            cb._last_fail_time = None
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        pass
+    yield
+
+
 class TestTokenBudgetStreaks:
     @pytest.mark.asyncio
     async def test_exceed_sets_degraded_and_streaks(self):

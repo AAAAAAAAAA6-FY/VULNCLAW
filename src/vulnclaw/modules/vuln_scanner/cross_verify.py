@@ -21,6 +21,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil  # noqa: F401 - 看似未使用，实为测试的 monkeypatch 目标（勿删）
+# ⚠️ 上面这行 import 不要删：tests/test_plan_e.py 通过字符串路径
+#     monkeypatch.setattr("vulnclaw.modules.vuln_scanner.cross_verify.shutil", fake_sh)
+# 替换本模块的 shutil 以模拟"工具缺失"分支。2026-09-18 一次 `ruff --fix` 曾按 F401
+# 把它删掉，导致该测试与 test_cross_biz_rules_run_no_tool 报 AttributeError。
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional

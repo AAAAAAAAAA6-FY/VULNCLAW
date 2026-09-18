@@ -551,3 +551,129 @@ class TestMainChainLiveSmoke:
             "taskgen 未产出任何任务 —— 主链路不可用（这正是 2026-09-18 的故障形态："
             "测试全绿但扫描 0 任务 0 结果）")
         assert len(tasks) >= 3, f"任务数异常偏少（{len(tasks)}），检查生成逻辑是否被截断"
+
+
+# ==================================================================
+# 注解可用性守卫（2026-09-18 事故驱动）
+# ==================================================================
+def _has_future_annotations(tree) -> bool:
+    import ast
+
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            if any(a.name == "annotations" for a in node.names):
+                return True
+    return False
+
+
+def _is_type_checking_test(node) -> bool:
+    import ast
+
+    if isinstance(node, ast.Name):
+        return node.id == "TYPE_CHECKING"
+    if isinstance(node, ast.Attribute):
+        return node.attr == "TYPE_CHECKING"
+    return False
+
+
+def _type_checking_imports(tree) -> dict:
+    """`if TYPE_CHECKING:` 块内导入的名字 -> 导入行号。"""
+    import ast
+
+    names = {}
+    for node in tree.body:
+        if not isinstance(node, ast.If) or not _is_type_checking_test(node.test):
+            continue
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Import):
+                for a in sub.names:
+                    names[(a.asname or a.name).split(".")[0]] = sub.lineno
+            elif isinstance(sub, ast.ImportFrom):
+                for a in sub.names:
+                    names[a.asname or a.name] = sub.lineno
+    return names
+
+
+def _ann_names(annotation) -> set:
+    import ast
+
+    out = set()
+    if annotation is None:
+        return out
+    for node in ast.walk(annotation):
+        if isinstance(node, ast.Name):
+            out.add(node.id)
+    return out
+
+
+def _signature_annotation_names(tree) -> dict:
+    """函数签名（含嵌套函数）注解里用到的名字 -> 函数定义行号。
+
+    只取**签名**注解：它们在 py<3.14 于 import 时求值。函数体内部的局部变量注解
+    按 PEP 526 **不求值**，故不纳入（避免误报）。
+    """
+    import ast
+
+    used = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        anns = [a.annotation for a in list(node.args.args)
+                + list(node.args.posonlyargs) + list(node.args.kwonlyargs)]
+        for extra in (node.args.vararg, node.args.kwarg):
+            anns.append(extra.annotation if extra is not None else None)
+        anns.append(node.returns)
+        for ann in anns:
+            for nm in _ann_names(ann):
+                used.setdefault(nm, node.lineno)
+    return used
+
+
+class TestAnnotationNamesResolvable:
+    """揪出「注解里引用了运行时不可解析的名字」。
+
+    事故（2026-09-18，同一天连撞两次）：`phases_taskgen` 缺 `List`、
+    `tutorial_generator` 缺 `Dict` —— 函数签名注解在 py3.11/3.12 于 **import 时求值**
+    ⇒ NameError 崩掉整条链路；而本机 py3.14 因 PEP 649 延迟注解**完全静默**
+    ⇒ 典型"本机全绿、CI 必红"。`ruff --select F821` 能查"名字根本不存在"，
+    但查不到 **`if TYPE_CHECKING:` 保护导入**：静态看名字在作用域里、运行时该分支不执行。
+
+    本守卫用 AST 静态分析（不执行被扫代码）：对没有
+    `from __future__ import annotations` 的模块，比对「签名注解用到的名字」
+    vs「仅 TYPE_CHECKING 块内导入的名字」，交集即崩点。
+    """
+
+    def test_no_type_checking_only_names_in_signature_annotations(self):
+        import ast
+        import pathlib
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        files = []
+        for sub in ("src", "tests", "scripts"):
+            files.extend(sorted((root / sub).rglob("*.py")))
+        entry = root / "scan.py"
+        if entry.exists():
+            files.append(entry)
+
+        problems = []
+        for path in files:
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8-sig", errors="replace"),
+                                 filename=str(path))
+            except SyntaxError as exc:
+                problems.append(f"{path}:{exc.lineno}: SyntaxError {exc.msg}")
+                continue
+            if _has_future_annotations(tree):
+                continue  # 注解变字符串、永不求值
+            only_tc = _type_checking_imports(tree)
+            if not only_tc:
+                continue
+            for name, lineno in sorted(_signature_annotation_names(tree).items(),
+                                       key=lambda kv: kv[1]):
+                if name in only_tc:
+                    problems.append(
+                        f"{path}:{lineno}: 注解用了 `{name}`，但它只在 TYPE_CHECKING 块内"
+                        f"导入（第 {only_tc[name]} 行）⇒ py<3.14 求值即 NameError")
+        assert not problems, (
+            "注解里引用了运行时不可解析的名字（本机 py3.14 会静默、py3.12 会 import 崩）：\n"
+            + "\n".join(problems[:20]))
