@@ -1011,9 +1011,13 @@ class Settings(BaseSettings):
     # 三层 AI 决策（ai/v100/decision_layers.py）：战略/战术层规划以 strategic_priority 注入任务生成。
     ai_three_layer: bool = Field(False, alias="AI_THREE_LAYER")
     # RL bandit 状态持久化路径（ai/v100/bandit.py）：非空才落盘（tmp+os.replace 原子写）。
-    rl_bandit_state_path: str = Field("", alias="RL_BANDIT_STATE_PATH")
+    # 2026-09-18 默认行为收敛：此前为空 ⇒ rl_bandit_enabled=True 却每进程冷启动，
+    # 跨扫描经验永不累积（RL 策略学习实际未闭环）。改默认落 _runtime_cache（运行时不入库）。
+    rl_bandit_state_path: str = Field("_runtime_cache/rl_bandit_state.json", alias="RL_BANDIT_STATE_PATH")
     # 自动成长：OSV 情报增量摄入 → 组件声明草稿台账（growth/component_osv_ingest.py）。
-    enable_growth_ingest: bool = Field(False, alias="ENABLE_GROWTH_INGEST")
+    # 2026-09-18 默认行为收敛：此前默认关 ⇒ 数据飞轮"只靠一次性回灌、日常不转"。
+    # 该路径读本地 cve_index（无网络调用），失败静默，仅产草稿台账供人审，不改主结果。
+    enable_growth_ingest: bool = Field(True, alias="ENABLE_GROWTH_INGEST")
     # Redis 断连 fail-stop（distributed/redis_backend，P0-8）：开启后 Redis 不可用
     # 直接抛错，禁止降级到节点本地内存（默认关，保持无 Redis 单机可用性）。
     redis_fail_stop: bool = Field(False, alias="REDIS_FAIL_STOP")
@@ -1126,6 +1130,75 @@ class Settings(BaseSettings):
                     return [str(x).strip() for x in data if str(x).strip()]
             return [item.strip() for item in s.split(",") if item.strip()]
         return v
+
+    # ============================================================
+    # 幽灵配置收口（2026-09-17 全量审计补录）
+    # ------------------------------------------------------------
+    # 背景：下列字段早就被代码以 `getattr(settings, "<name>", <默认>)` 读取，
+    #       但本文件**从未声明**它们 —— pydantic extra="ignore" 下读取端永远
+    #       拿到 getattr 的兜底值，**用户/环境变量配了也不生效**；
+    #       其中 no_passive 更严重：`settings.no_passive = True` 的赋值方式
+    #       会直接抛 ValueError("object has no field")，属崩溃级。
+    # 原则：默认值**逐字对齐调用点 getattr 的兜底值** ⇒ 补齐后**零行为变化**，
+    #       只是让这批开关/阈值第一次真正可配置。
+    # 纪律：新增配置必须同时在本文件声明，禁止只写 getattr 兜底（守卫断言见
+    #       tests/test_core_imports.py::TestSettingsNoGhost）。
+    # ============================================================
+    # ---- Agent 监控护栏（ai/dispatcher.py::AgentMonitor）----
+    agent_monitor_same_tool_limit: int = Field(5, alias="AGENT_MONITOR_SAME_TOOL_LIMIT")
+    agent_monitor_total_tool_limit: int = Field(100, alias="AGENT_MONITOR_TOTAL_TOOL_LIMIT")
+    agent_repeat_block_limit: int = Field(3, alias="AGENT_REPEAT_BLOCK_LIMIT")
+    agent_race_max_targets: int = Field(2, alias="AGENT_RACE_MAX_TARGETS")
+    # ---- Agent 规则预算（ai/core.py 规则引擎四件套）----
+    rule_max_calls_per_tool: int = Field(3, alias="RULE_MAX_CALLS_PER_TOOL")
+    rule_max_consecutive_no_find: int = Field(3, alias="RULE_MAX_CONSECUTIVE_NO_FIND")
+    rule_think_time_seconds: float = Field(3.0, alias="RULE_THINK_TIME_SECONDS")
+    rule_tool_timeout_seconds: int = Field(120, alias="RULE_TOOL_TIMEOUT_SECONDS")
+    # ---- AI 决策层开关 ----
+    ai_reshuffle_enabled: bool = Field(True, alias="AI_RESHUFFLE_ENABLED")
+    ai_tactical_assessment: bool = Field(True, alias="AI_TACTICAL_ASSESSMENT")
+    scan_memory_enabled: bool = Field(True, alias="SCAN_MEMORY_ENABLED")
+    memory_recall_topk: int = Field(8, alias="MEMORY_RECALL_TOPK")
+    max_extra_engines_per_param: int = Field(3, alias="MAX_EXTRA_ENGINES_PER_PARAM")
+    browser_headless: bool = Field(True, alias="BROWSER_HEADLESS")
+    business_ir_enabled: bool = Field(True, alias="BUSINESS_IR_ENABLED")
+    # ---- 验证/收敛层 ----
+    final_review_gate: bool = Field(True, alias="FINAL_REVIEW_GATE")
+    verify_fallback_qps_threshold: float = Field(2.5, alias="VERIFY_FALLBACK_QPS_THRESHOLD")
+    # XSS 独立复检（core/exploit_verify.py）：默认 False，需显式打开且已装 playwright
+    verify_xss_browser: bool = Field(False, alias="VERIFY_XSS_BROWSER")
+    filter_min_interval: int = Field(10, alias="FILTER_MIN_INTERVAL")
+    filter_skip_threshold: int = Field(50, alias="FILTER_SKIP_THRESHOLD")
+    # ---- 引擎/工具预算 ----
+    engine_cache_max_size: int = Field(100, alias="ENGINE_CACHE_MAX_SIZE")
+    nuclei_community_max_fail: int = Field(3, alias="NUCLEI_COMMUNITY_MAX_FAIL")
+    nuclei_community_timeout_cap: int = Field(120, alias="NUCLEI_COMMUNITY_TIMEOUT_CAP")
+    stored_tracker_max_consumers: int = Field(6, alias="STORED_TRACKER_MAX_CONSUMERS")
+    stored_tracker_crawl_timeout: float = Field(25.0, alias="STORED_TRACKER_CRAWL_TIMEOUT")
+    vulnspec_request_budget: int = Field(60, alias="VULNSPEC_REQUEST_BUDGET")
+    # ---- JS 逆向（ai/js_retriever）----
+    js_signer_audit_dir: str = Field("_runtime_cache/js_signer", alias="JS_SIGNER_AUDIT_DIR")
+    js_signer_max_gen_per_target: int = Field(20, alias="JS_SIGNER_MAX_GEN_PER_TARGET")
+    js_triage_audit_dir: str = Field("_runtime_cache/js_triage", alias="JS_TRIAGE_AUDIT_DIR")
+    # ---- 编排/限流 ----
+    backpressure_high: int = Field(500, alias="BACKPRESSURE_HIGH")
+    backpressure_low: int = Field(200, alias="BACKPRESSURE_LOW")
+    rate_limiter_cooldown_base: float = Field(30.0, alias="RATE_LIMITER_COOLDOWN_BASE")
+    rate_limiter_max_wait: float = Field(60.0, alias="RATE_LIMITER_MAX_WAIT")
+    orchestrator_initial_qps: int = Field(0, alias="ORCHESTRATOR_INITIAL_QPS")
+    orchestrator_max_tasks: int = Field(0, alias="ORCHESTRATOR_MAX_TASKS")
+    # ---- 会话/登录/仪表盘 ----
+    auth_login_timeout: int = Field(15, alias="AUTH_LOGIN_TIMEOUT")
+    cookie_reload_interval: int = Field(15, alias="COOKIE_RELOAD_INTERVAL")
+    dashboard_ws_queue_size: int = Field(256, alias="DASHBOARD_WS_QUEUE_SIZE")
+    # 禁用浏览器被动爬虫（scan_main.py --no-passive 赋值写入此字段）
+    no_passive: bool = Field(False, alias="NO_PASSIVE")
+    # gau 的数据源（`gau -h` 实测支持 wayback,commoncrawl,otx,urlscan）。
+    # 默认**排除 wayback**：本机/多数环境 `web.archive.org` 不可达（实测 WinError 10060），
+    # 而 gau 不带 --providers 时会全源查询 → 卡在不可达源上，且返回空结果看起来像
+    # "目标没有历史 URL"（静默失败）。保留 commoncrawl/otx/urlscan 仍能拿到真实历史数据。
+    # 归档服务可达时可用 GAU_PROVIDERS=wayback,commoncrawl,otx,urlscan 显式开回。
+    gau_providers: str = Field("commoncrawl,otx,urlscan", alias="GAU_PROVIDERS")
 
     model_config = SettingsConfigDict(
         env_file=".env",

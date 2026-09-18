@@ -28,7 +28,7 @@ from vulnclaw.ai.v100 import run_v100_scan
 from vulnclaw.config import PROJECT_CACHE_DIR, settings
 from vulnclaw.core.auth.instruction_auth import try_instruction_login
 from vulnclaw.core.instructions import load_instruction
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.utils import close_shared_session, ensure_thirdparty_tools, get_shared_session, resolve_burp_cookies_path
 from vulnclaw.runners.code_audit_runner import run_code_audit
 from vulnclaw.core.detectors.spa_detector import SpaFingerprintDetector
@@ -168,7 +168,7 @@ def check_environment():
     try:
         ensure_thirdparty_tools()
     except Exception:
-        logger.debug("suppressed exception (core audit)")
+        audit_suppressed()
 
 def _get_cookie_file_path(domain: str) -> Path:
 
@@ -1197,6 +1197,23 @@ async def extract_target_cookies(target_url: str):
         print("⚠️ Cookie 获取失败，扫描将使用无认证模")
 
 async def main_async(args):
+
+    # 出站防护状态提示（纯告警零行为变化）：平台级 SSRF/DNS-rebinding 与出站白名单默认关闭
+    # 系内网/靶场主用途的刻意选择；公网扫描场景提醒用户当前出站请求不受平台收敛。
+    try:
+        from vulnclaw.core.http_client import _truthy
+        _ssrf_off = not _truthy(getattr(settings, "ssrf_guard", "0"))
+        _egress_off = not str(getattr(settings, "egress_allowlist", "") or "").strip()
+        if _ssrf_off:
+            if _egress_off:
+                logger.warning(
+                    "⚠️ 平台级 SSRF/DNS-rebinding 防护未开启（SSRF_GUARD 非真值）且出站白名单为空："
+                    "公网扫描如需防护，请设 SSRF_GUARD=1（配合 SSRF_ALLOW_PRIVATE 放行授权网段）"
+                )
+            else:
+                logger.warning("⚠️ 平台级 SSRF/DNS-rebinding 防护未开启（SSRF_GUARD 非真值），仅靠出站白名单约束")
+    except Exception:  # noqa: BLE001 纯提示失败不影响扫描
+        pass
 
     # 自动成长-方向1：CVE 情报增量摄入 -> 规则草稿（默认关，enable_growth_ingest=False 不摄入）
     try:
@@ -2730,6 +2747,17 @@ async def main_async(args):
         maybe_absorb_scan(report)
     except Exception as exc:
         logger.debug(f"growth absorb 跳过: {exc}")
+
+    # T11 影子期统计落盘（2026-09-18 接线）：主开关关闭时 bridges 仍照常【计算】推荐/抑制
+    # 判定，但只在进程内存累计（_SHADOW_STATS）—— 而 shadow_report()/shadow_stats()
+    # 此前全仓零调用 ⇒ 进程一退统计即丢，"先影子、有数据再翻转 enable_growth_feedback"
+    # 的设计从未拿到数据背书。此处扫描收尾落盘快照（含推荐/抑制两个命中率 + 当前开关值）。
+    # 失败静默，绝不影响报告落盘。
+    try:
+        from vulnclaw.growth.bridges import shadow_report
+        shadow_report()
+    except Exception as exc:
+        logger.debug(f"growth shadow 落盘跳过: {exc}")
 
 
 
