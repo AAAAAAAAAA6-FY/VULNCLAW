@@ -38,7 +38,9 @@ jobs:
           pip install ruff pytest pytest-cov pytest-asyncio
 
       - name: Lint with ruff
-        run: ruff check src/vulnclaw --select E9,F63,F7 --statistics
+        # 2026-09-18：质量债全量收口后放开到本地同口径（E4/E7/E9/F + BLE001），
+        # 范围也补齐 scripts 与 scan.py；去掉 --statistics 以便失败时直接给出行号。
+        run: ruff check src tests scripts scan.py
 
       - name: New blind-except gate (T02)
         # T02 增量门禁：对 PR 变更的 .py 文件强制零裸 except（BLE001）。
@@ -56,7 +58,11 @@ jobs:
           fi
 
       - name: Run tests
-        run: pytest tests/ -q --tb=no --cov=src/vulnclaw --cov-report=term
+        # 输出策略对齐其余 workflow（egress_ssrf_guard / fastjson_log4shell / mutation_fuzz /
+        # platform_checks / version-regression 均为 --tb=short），此处 --tb=no 是唯一例外：
+        # 它会把失败位置与断言上下文全部吞掉，CI 只剩红叉却无从定位。
+        # -rfE：末尾汇总 failed/error 清单，便于直接跳转到具体用例。
+        run: pytest tests/ -q --tb=short -rfE --cov=src/vulnclaw --cov-report=term
 
       - name: Detection benchmark gate (D7.4)
         # 对照基线报告与剧本红线（检出率 recall）验证引擎不退化；
