@@ -2598,7 +2598,15 @@ async def main_async(args):
     except Exception as e:  # noqa: BLE001 - 指标是增强项，绝不影响报告落盘
         logger.debug(f"扫描结局指标写入失败（忽略）: {e}")
 
-    json_path = REPORT_DIR / f"report_{safe_target}_{timestamp}.json"
+    # 2026-09-18：文件名必须唯一。原实现只到秒级 ⇒ 同一目标在同一秒内跑两次
+    # （并行评测 / 回归脚本 / 重跑）会算出**完全相同**的路径，后一次扫描静默覆盖
+    # 前一次报告（数据丢失，且 maybe_diff_baseline 会拿被覆盖后的内容做 diff）。
+    # 后缀 = PID + 微秒取模：跨进程、同进程重复调用均不重名。
+    # 下游消费方（detect_regression / failure_rootcause_audit / engine_audit /
+    # run_code_audit）一律 glob("report_*.json") + mtime 排序取最新，**不解析**
+    # 文件名中的时间戳 ⇒ 追加后缀不破坏"取最新报告"逻辑。
+    _uniq = f"{os.getpid()}{time.time_ns() % 1000000:06d}"
+    json_path = REPORT_DIR / f"report_{safe_target}_{timestamp}_{_uniq}.json"
 
     # 自动成长-读取端兜底（2026-09-15）：报告写盘前按账本强误报指纹再滤一遍。
     # 引擎双端（scanner.run_engine / executor._execute_engine_check）已过滤过一轮，

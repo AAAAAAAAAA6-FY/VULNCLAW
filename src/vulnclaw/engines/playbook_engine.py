@@ -483,10 +483,10 @@ class PlaybookEngine:
         if fn is None or not book.actions:
             return None
         try:
-            start = asyncio.get_event_loop().time()
+            start = asyncio.get_running_loop().time()
             results: list[dict] = []
             for act in book.actions:
-                if asyncio.get_event_loop().time() - start > budget_s:
+                if asyncio.get_running_loop().time() - start > budget_s:
                     logger.debug(f"[PLAYBOOK] 执行预算耗尽，截断剧本 {book.id}")
                     break
                 url = _with_params(act.url, act.params)

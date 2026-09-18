@@ -275,7 +275,9 @@ async def resolve_ip(host: str) -> Optional[str]:
     except OSError:
         audit_suppressed()
     try:
-        loop = asyncio.get_event_loop()
+        # 协程内必须用 get_running_loop()：get_event_loop() 在 3.12+ 的 running-loop
+        # 上下文已弃用（DeprecationWarning），未来版本在无 running loop 时直接抛错。
+        loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, socket.gethostbyname, host)
     except Exception:  # noqa: BLE001
         return None

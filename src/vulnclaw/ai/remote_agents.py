@@ -403,9 +403,9 @@ class MCPStdioBackend(AgentBackend):
             proc.stdin.write(data.encode("utf-8"))
             await proc.stdin.drain()
 
-            deadline = asyncio.get_event_loop().time() + self.agent.timeout
+            deadline = asyncio.get_running_loop().time() + self.agent.timeout
             while True:
-                remaining = deadline - asyncio.get_event_loop().time()
+                remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
                     raise asyncio.TimeoutError("stdio Agent 响应超时")
                 line = await asyncio.wait_for(self._read_line(), timeout=remaining)
@@ -597,7 +597,9 @@ class MCPSSEBackend(AgentBackend):
             if params is not None:
                 payload["params"] = params
 
-            loop = asyncio.get_event_loop()
+            # 协程内用 get_running_loop()：get_event_loop() 在 3.12+ 的 running-loop
+            # 上下文已弃用（DeprecationWarning），未来版本无 running loop 时直接抛错。
+            loop = asyncio.get_running_loop()
             fut: asyncio.Future = loop.create_future()
             self._pending[req_id] = fut
 

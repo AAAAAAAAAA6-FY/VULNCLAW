@@ -1336,14 +1336,14 @@ class GraphQLEngine(BaseEngine):
         query = f"query {{ {aliases} }}"
 
         try:
-            start_time = asyncio.get_event_loop().time()
+            start_time = asyncio.get_running_loop().time()
             resp = await async_post(
                 endpoint,
                 json={"query": query},
                 session=session,
                 timeout=30
             )
-            elapsed = asyncio.get_event_loop().time() - start_time
+            elapsed = asyncio.get_running_loop().time() - start_time
 
             if isinstance(resp, tuple):
                 status = resp[0]
@@ -1483,14 +1483,14 @@ class GraphQLEngine(BaseEngine):
         query = f"query {{ user(id: 1) {{ {recursive} }} }}"
 
         try:
-            start_time = asyncio.get_event_loop().time()
+            start_time = asyncio.get_running_loop().time()
             resp = await async_post(
                 endpoint,
                 json={"query": query},
                 session=session,
                 timeout=30
             )
-            elapsed = asyncio.get_event_loop().time() - start_time
+            elapsed = asyncio.get_running_loop().time() - start_time
 
             if isinstance(resp, tuple):
                 status = resp[0]
@@ -1675,14 +1675,14 @@ class GraphQLEngine(BaseEngine):
         query = f"query {{ {nesting} }}"
 
         try:
-            start_time = asyncio.get_event_loop().time()
+            start_time = asyncio.get_running_loop().time()
             resp = await async_post(
                 endpoint,
                 json={"query": query},
                 session=session,
                 timeout=30
             )
-            elapsed = asyncio.get_event_loop().time() - start_time
+            elapsed = asyncio.get_running_loop().time() - start_time
 
             if isinstance(resp, tuple):
                 resp[0]

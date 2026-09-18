@@ -1227,7 +1227,8 @@ class LocalLLM:
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return 50
 
-        loop = asyncio.get_event_loop()
+        # 协程内用 get_running_loop()：get_event_loop() 在 3.12+ 的 running-loop 上下文已弃用。
+        loop = asyncio.get_running_loop()
         try:
             score = await asyncio.wait_for(
                 loop.run_in_executor(None, _sync_call),

@@ -703,7 +703,11 @@ async def run_code_audit(args):
 
 
 
-    json_path = report_dir / f"code_audit_{target_name}_{timestamp}.json"
+    # 2026-09-18：文件名必须唯一。原实现只到秒级 ⇒ 同一仓库在同一秒内并发审计 /
+    # 重跑会算出同一路径，后一次静默覆盖前一次报告（数据丢失）。
+    # 后缀 = PID + 微秒取模，跨进程与同进程重复调用均不重名。
+    _uniq = f"{os.getpid()}{time.time_ns() % 1000000:06d}"
+    json_path = report_dir / f"code_audit_{target_name}_{timestamp}_{_uniq}.json"
 
 
 
