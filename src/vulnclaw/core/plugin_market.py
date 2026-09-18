@@ -444,12 +444,15 @@ def install_plugin(name: str, version: str = "latest") -> Dict:
     # 8. 更新 manifest
     if "plugins" not in manifest:
         manifest["plugins"] = {}
-    from datetime import datetime
+    # 2026-09-18：datetime.utcnow() 已弃用（py3.12 起告警、未来版本移除）。改用 aware 的
+    # now(timezone.utc)，再把 "+00:00" 归一为 "Z" —— 产出与原先**逐字符同格式**的
+    # naive-UTC 时间戳（既有 manifest 与测试样例均为 "....Z" 形态），零行为变化。
+    from datetime import datetime, timezone
     manifest["plugins"][name] = {
         "version": pmf.get("version", "0.0.0"),
         "path": str(plugin_dir),
         "hooks": list(pmf.get("hooks", {}).keys()),
-        "installed_at": datetime.utcnow().isoformat() + "Z",
+        "installed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
     _save_installed_manifest(manifest)
     logger.info(f"📦 插件 {name} 安装成功: {plugin_dir}")
