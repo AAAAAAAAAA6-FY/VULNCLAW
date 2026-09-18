@@ -142,7 +142,7 @@ def _collect_nuclei_hits(out_file: Optional[Path], result: Dict) -> List[dict]:
                 continue
             try:
                 hits.append(json.loads(raw))
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 hits.append({"raw": raw})
     if not hits:
         for raw in (result.get("stdout") or "").splitlines():
@@ -151,7 +151,7 @@ def _collect_nuclei_hits(out_file: Optional[Path], result: Dict) -> List[dict]:
                 continue
             try:
                 hits.append(json.loads(raw))
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 if raw and not raw.startswith("["):
                     hits.append({"raw": raw})
     return hits
@@ -222,7 +222,7 @@ async def cross_check_findings(findings: List[dict]) -> int:
                 changed = await _run_spec(vuln, spec)
                 if changed is not None:
                     checked += 1
-            except BaseException as exc:  # 对照失败绝不影响原判定  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception as exc:  # 对照失败绝不影响原判定  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"[交叉验证层] 对照异常（忽略）: {exc}")
 
     await asyncio.gather(*(_one(v) for v in findings))

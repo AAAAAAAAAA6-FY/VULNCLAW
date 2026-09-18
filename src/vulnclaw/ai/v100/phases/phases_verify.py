@@ -461,7 +461,7 @@ async def _verify_all_findings(self):
             _checked = await cross_check_findings([v for _, v in verify_items])
             if _checked:
                 logger.info(f"🧬[交叉验证层] 完成 {_checked} 条开源工具对照")
-        except BaseException as _cross_exc:  # 对照失败绝不影响主流程  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception as _cross_exc:  # 对照失败绝不影响主流程  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[E 交叉验证层] 异常（忽略）: {_cross_exc}")
     verification_semaphore = self._concurrency_semaphore
     async def verify_one(vuln, preset_ai_result=None):

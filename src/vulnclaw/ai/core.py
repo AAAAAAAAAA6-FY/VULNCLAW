@@ -338,7 +338,7 @@ class LLMClient:
             elif isinstance(configs_raw, str):
                 try:
                     self.model_configs = json.loads(configs_raw)
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     audit_suppressed()
 
         if not self.api_key and self.model_configs:
@@ -1009,7 +1009,7 @@ def _try_import_ml():
         CountVectorizer = _CV
         _ML_AVAILABLE_CACHED = True
         return True
-    except BaseException as _e:  # 真 import 失败抛异常了（非段错误情况），正常降级  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+    except Exception as _e:  # 真 import 失败抛异常了（非段错误情况），正常降级  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         _ML_AVAILABLE_CACHED = False
         logger.warning(
             f"⚠️  ML 依赖不可用（numpy/sklearn 导入失败），AdaptiveML 将被禁用。"
@@ -1097,7 +1097,7 @@ class AdaptiveML:
         try:
             prob = self.model.predict_proba(X)[0][1]
             return float(prob)
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return 0.5
 
     def record_feedback(self, payload: str, waf_type: str, error_msg: str, success: bool):
@@ -1108,7 +1108,7 @@ class AdaptiveML:
             return
         try:
             features = feats.flatten().tolist()
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return
         self._X_train.append(features)
         self._y_train.append(1 if success else 0)
@@ -1224,7 +1224,7 @@ class LocalLLM:
                 text = result["choices"][0]["message"]["content"].strip()
                 nums = re.findall(r'\d+', text)
                 return int(nums[0]) if nums else 50
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return 50
 
         loop = asyncio.get_event_loop()

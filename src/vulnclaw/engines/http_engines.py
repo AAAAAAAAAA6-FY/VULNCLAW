@@ -684,7 +684,7 @@ class HostHeaderEngine(BaseEngine):
                     'recommendation': '不要将 Host 头值反射到响应中'
                 }
 
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
         return None
@@ -748,7 +748,7 @@ class HostHeaderEngine(BaseEngine):
                     'recommendation': '在缓存键中包含 Host 头，或禁用缓存'
                 }
 
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
         return None
@@ -797,7 +797,7 @@ class HostHeaderEngine(BaseEngine):
                                 'recommendation': '在生成重置链接时使用固定域名'
                             }
 
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
 
         return None
@@ -840,7 +840,7 @@ class HostHeaderEngine(BaseEngine):
                             'recommendation': '检查虚拟主机配置是否正确'
                         })
 
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
 
         return findings
@@ -1067,7 +1067,7 @@ class OpenRedirectEngine(BaseEngine):
             domain_match = re.search(r'([a-zA-Z0-9-]+\.[a-zA-Z]{2,})', netloc)
             if domain_match:
                 return domain_match.group(1)
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
         domain_match = re.search(r'([a-zA-Z0-9-]+\.[a-zA-Z]{2,})', url_str)

@@ -67,7 +67,7 @@ def _run_io_save_sync(
                 if tmp_file.exists():
                     try:
                         tmp_file.unlink()
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         audit_suppressed()
             return  # 成功
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
@@ -80,7 +80,7 @@ def _run_io_save_sync(
     if tmp_file.exists():
         try:
             tmp_file.unlink()
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
     if last_exc is not None:
         raise last_exc  # type: ignore[misc]
@@ -139,7 +139,7 @@ class ScanState:
                 backup = self.state_file.with_suffix('.json.bak')
                 self.state_file.rename(backup)
                 logger.info(f"📂 已备份损坏的状态文件到: {backup}")
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
             return False
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
@@ -264,7 +264,7 @@ class ScanState:
         if self.state_file.exists():
             try:
                 self.state_file.unlink()
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
         logger.info("🧹 已清除扫描状态")
         await self._schedule_flush(force=True)
@@ -328,7 +328,7 @@ class ScanState:
                     if tmp.exists():
                         try:
                             tmp.unlink()
-                        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                             audit_suppressed()
 
     def load_latest_checkpoint(self) -> Dict:
@@ -372,7 +372,7 @@ class ScanState:
             if now - f.stat().st_mtime > CHECKPOINT_EXPIRE_DAYS * 86400:
                 try:
                     f.unlink()
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     audit_suppressed()
         remaining = sorted(
             checkpoint_dir.glob("checkpoint_*.json"),
@@ -383,7 +383,7 @@ class ScanState:
             for f in remaining[MAX_CHECKPOINTS:]:
                 try:
                     f.unlink()
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     audit_suppressed()
 
     def has_pending_tasks(self) -> bool:
@@ -442,7 +442,7 @@ class IncrementalSaver:
             try:
                 with open(self.index_file, 'r', encoding='utf-8') as f:
                     self._index = json.load(f)
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self._index = {}
         self._loaded = True
 
@@ -557,7 +557,7 @@ class IncrementalSaver:
             if self.index_file.exists():
                 try:
                     self.index_file.unlink()
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     audit_suppressed()
 
 
@@ -590,7 +590,7 @@ class CorrelationEngine:
                 with open(filepath, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                     scans.append(data)
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
         return scans
 
@@ -607,7 +607,7 @@ class CorrelationEngine:
                 if vuln_url:
                     try:
                         historical_patterns.add(vuln_url.split('/')[2] if '://' in vuln_url else '')
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         audit_suppressed()
         for vuln in current_vulns:
             vuln_type = vuln.get('type', '')

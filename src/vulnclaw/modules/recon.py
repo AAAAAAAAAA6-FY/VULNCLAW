@@ -262,7 +262,7 @@ def alive_scan(subdomains: list, compliant: bool = False) -> list:
                                 "content_type": content_type,
                                 "content_length": data.get("content_length", 0) or 0
                             })
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         continue
 
                 if alive:
@@ -274,7 +274,7 @@ def alive_scan(subdomains: list, compliant: bool = False) -> list:
             if os.path.exists(temp_subs):
                 try:
                     os.remove(temp_subs)
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     audit_suppressed()
 
     # 2. httprobe —— **已移除（2026-09-17）**
@@ -333,7 +333,7 @@ def alive_scan(subdomains: list, compliant: bool = False) -> list:
                     "content_type": r.headers.get('Content-Type', ''),
                     "content_length": len(r.text)
                 }
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
         return None
 
@@ -999,7 +999,7 @@ class PortScanner:
             if os.path.exists(tmpfile):
                 try:
                     os.unlink(tmpfile)
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     audit_suppressed()
 
     async def _scan_socket(self, host: str, port: int, timeout: float = 1.0) -> bool:
@@ -1012,7 +1012,7 @@ class PortScanner:
             writer.close()
             await writer.wait_closed()
             return True
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return False
 
     #: 具备解析器的端口扫描后端 —— 治理能力链上的候选须在此列才允许真正调度
@@ -1557,7 +1557,7 @@ class EndpointCollector:
                                             continue
                                         urls.add(norm)
                                         next_frontier.append(norm)
-                        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                             continue
                     if not next_frontier:
                         break
@@ -1622,7 +1622,7 @@ class EndpointCollector:
                     ep = (data.get("url")
                           or (data.get("request") or {}).get("endpoint")
                           or "")
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     ep = line if line.startswith("http") else ""
                 if ep and self._is_valid_endpoint(ep, strict=False):
                     got.add(ep)
@@ -1660,7 +1660,7 @@ class EndpointCollector:
                                     if link.startswith(('http://', 'https://')):
                                         if self._is_valid_endpoint(link, strict=False):
                                             endpoints.add(link)
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         continue
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"备选子域名爬取失败: {e}")
@@ -1685,9 +1685,9 @@ class EndpointCollector:
                                         if self._is_valid_endpoint(link, strict=False):
                                             urls.add(link)
                                 break
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         continue
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
         return urls
 
@@ -1931,7 +1931,7 @@ class EndpointCollector:
             try:
                 if os.path.isdir(tmp_out):
                     shutil.rmtree(tmp_out, ignore_errors=True)
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
         return endpoints
 
@@ -2059,12 +2059,12 @@ async def crawl_same_origin(target: str, session=None, max_depth: int = 2, max_u
                     _q = _pq(_up(url).query, keep_blank_values=True)
                     feed_live(url, params={k: (v[0] if v else "") for k, v in _q.items()},
                               source="render")
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.debug("suppressed exception (live intake render)")
                 return status, html
         try:
             resp = await async_get(url, session=session, timeout=10, no_retry=True)
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         if not isinstance(resp, tuple) or len(resp) < 2:
             return None

@@ -154,7 +154,7 @@ class BrowserAIAgent:
                 })
                 if len(self.captured_requests) > 500:
                     self.captured_requests = self.captured_requests[-500:]
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
         await route.continue_()
 
@@ -189,7 +189,7 @@ class BrowserAIAgent:
             self.captured_pairs.append(pair)
             if len(self.captured_pairs) > 1000:
                 self.captured_pairs = self.captured_pairs[-1000:]
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
     async def passive_crawl(self, start_url: str, timeout: int = 30) -> List[Dict]:
@@ -339,7 +339,7 @@ class BrowserAIAgent:
             if match:
                 return json.loads(match.group())
             return {"action": "finish", "reasoning": "无法解析"}
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return {"action": "finish", "reasoning": "AI决策失败"}
 
     async def execute_action(self, action: Dict) -> bool:
@@ -374,7 +374,7 @@ class BrowserAIAgent:
                             return True
                 try:
                     await self.page.evaluate(f"document.querySelector('{selector}')?.click()")
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.warning("JS点击也失败，跳过")
                     self._consecutive_failures += 1
                     if self._consecutive_failures >= 3:
@@ -399,7 +399,7 @@ class BrowserAIAgent:
 
             try:
                 await self.page.goto(start_url, wait_until="networkidle", timeout=_get_timeout())
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 await self.page.goto(start_url, timeout=_get_timeout())
 
             await asyncio.sleep(3)
@@ -442,7 +442,7 @@ class BrowserAIAgent:
                     inputs: Array.from(f.querySelectorAll('input')).map(i => ({name: i.name, type: i.type}))
                 }))
             """)
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return []
 
 

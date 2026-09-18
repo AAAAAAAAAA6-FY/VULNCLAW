@@ -397,7 +397,7 @@ class SessionManager:
             return False
         try:
             fsize = os.path.getsize(hist)
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return False
 
         pos = getattr(self, "_bridge_stream_pos", 0)
@@ -503,7 +503,7 @@ class SessionManager:
 
         try:
             mtime = os.path.getmtime(cookie_file)
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return False
 
         if not force and mtime == self._cookie_file_mtime:
@@ -524,7 +524,7 @@ class SessionManager:
                         with open(backup_file, 'r', encoding='utf-8') as f:
                             all_cookies = json.load(f)
                         logger.info("✅ 已从备份恢复 Cookie 文件")
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         logger.warning("⚠️ 备份文件也损坏，跳过加载")
                         return False
                 else:
@@ -823,7 +823,7 @@ class SessionManager:
         for role, session in self.sessions.items():
             try:
                 await session.close()
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
         logger.info("🔒 所有会话已关闭")
 

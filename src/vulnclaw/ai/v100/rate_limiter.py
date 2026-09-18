@@ -136,7 +136,7 @@ class AdaptiveRateLimiter:
         if not isinstance(error_msg, str):
             try:
                 error_msg = str(error_msg)
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 error_msg = repr(error_msg)
         if len(error_msg) > 200:
             error_msg = error_msg[:200] + "..."

@@ -69,7 +69,7 @@ class FileCache(CacheBackend):
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if data.get("expire", 0) > time.time():
                     return data.get("value")
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
         return None
 
@@ -143,7 +143,7 @@ class SQLiteCache(CacheBackend):
                 return default
             self._hits += 1
             return json.loads(value)
-        except BaseException as e:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"[Cache] SQLite get 失败: {e}")
             return default
 
@@ -155,7 +155,7 @@ class SQLiteCache(CacheBackend):
                     "SELECT value FROM kv WHERE key=?", (key,)
                 ).fetchone()
             return json.loads(row[0]) if row else None
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
 
     def set(self, key: str, value: Any, ttl: Optional[int] = None):
@@ -167,7 +167,7 @@ class SQLiteCache(CacheBackend):
                     (key, data, time.time() + (ttl or self._ttl), time.time()),
                 )
                 self._conn.commit()
-        except BaseException as e:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"[Cache] SQLite set 失败: {e}")
 
     def delete(self, key: str):
@@ -175,7 +175,7 @@ class SQLiteCache(CacheBackend):
             with self._lock:
                 self._conn.execute("DELETE FROM kv WHERE key=?", (key,))
                 self._conn.commit()
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
     def stats(self) -> Dict[str, Any]:
@@ -189,7 +189,7 @@ class SQLiteCache(CacheBackend):
     def close(self):
         try:
             self._conn.close()
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
 

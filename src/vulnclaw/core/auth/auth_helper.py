@@ -55,7 +55,7 @@ def verify_cookie_sync(domain: str, cookies: Dict[str, str]) -> bool:
             text = resp.text.lower()
             if 'login' not in text and 'sign in' not in text and '请登录' not in text:
                 return True
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             continue
     return False
 
@@ -139,7 +139,7 @@ def auto_login(target, username, password, login_url=None):
                     login_url = test_url
                     print(f"[+] 发现登录页面: {login_url}")
                     break
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         if login_url is None:
             print("❌ 未自动检测到登录页面，请手动指定 --login-url")

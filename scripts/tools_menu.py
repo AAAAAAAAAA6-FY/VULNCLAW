@@ -197,19 +197,19 @@ def read_current_env():
                 try:
                     val = line.split('=', 1)[1].strip()
                     current_config['configs'] = json.loads(val)
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     current_config['configs'] = None
             elif line.startswith('AI_MODELS='):
                 try:
                     val = line.split('=', 1)[1].strip()
                     current_config['models'] = json.loads(val)
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     current_config['models'] = None
             elif line.startswith('AI_TASK_ALLOCATION='):
                 try:
                     val = line.split('=', 1)[1].strip()
                     current_config['allocation'] = json.loads(val)
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     current_config['allocation'] = None
     return current_config if current_config else None
 
@@ -363,7 +363,7 @@ def test_ai():
                 if test_client is not None:
                     try:
                         await test_client.close()
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         pass
 
         async def run_all_tests():
@@ -511,7 +511,7 @@ def extract_code(output_file=None):
                     with open(fpath, 'r', encoding='gbk') as f:
                         content = f.read()
                     out.write(content)
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     out.write("# 编码错误，跳过二进制文件\n")
             except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 out.write(f"# 读取失败: {e}\n")
@@ -610,7 +610,7 @@ def check_disk_space():
         print(f"\n💾 磁盘空间: 总计 {total_gb:.1f}GB, 已用 {used_percent:.1f}%, 剩余 {free_gb:.1f}GB")
         if free_gb < 1:
             print("⚠️ 警告: 剩余空间不足 1GB，建议清理临时文件")
-    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         pass
 
 # ============================================================
@@ -645,7 +645,7 @@ async def _test_models_locally(models_list: list) -> dict:
             if client is not None:
                 try:
                     await client.close()
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     pass
         results[model] = {"elapsed": elapsed, "success": success}
     return results
@@ -717,7 +717,7 @@ async def _fetch_all_ai_scores_with_metrics(models_list: list, metrics: dict) ->
     finally:
         try:
             await client.close()
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
 
 
@@ -1253,7 +1253,7 @@ def self_test(return_summary=False):
                 finally:
                     try:
                         await client.close()
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         pass
             if asyncio.run(test()):
                 print(f"   ✅ AI 模型 {client.models[0]} 连接正常")
@@ -1400,7 +1400,7 @@ def setup_environment():
             print("❌ Python 未安装，请先安装 Python 3.8+")
             return
         print(f"✅ {result.stdout.strip()}")
-    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print("❌ Python 未安装，请先安装 Python 3.8+")
         return
     print("\n[2/6] 安装 Python 依赖包...")
@@ -1710,7 +1710,7 @@ def clean_all_cache(interactive=True, auto_yes=False, _runtime_preserve_subdirs=
                         size = os.path.getsize(full)
                     except OSError:
                         size = 0
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 size = 0
             kind = "目录" if os.path.isdir(full) else "文件"
             to_delete.append((kind, full, size))
@@ -1740,7 +1740,7 @@ def clean_all_cache(interactive=True, auto_yes=False, _runtime_preserve_subdirs=
                                         fp = os.path.join(dp, f)
                                         if os.path.exists(fp):
                                             size += os.path.getsize(fp)
-                            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                                 pass
                             to_delete.append(("目录", full, size))
                             print(f"  📁 {os.path.basename(full)} ({size / 1024 / 1024:.2f} MB)")
@@ -1858,7 +1858,7 @@ AI_MODELS=["1","2","4","5"]'''
             client = chromadb.PersistentClient(path=vectordb_path)
             fixes_applied.append("ChromaDB 已重建")
             print("   ✅ ChromaDB 已重建")
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             print("   ❌ 无法自动修复 ChromaDB，请手动检查")
 
     print("\n4. 检查 AI 模型配置...")

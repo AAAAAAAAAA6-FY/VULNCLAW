@@ -670,7 +670,7 @@ async def _iterative_api_explorer(self, seed_urls: list[str], max_rounds: int = 
                                         detail_url = urlparse(self.target)._replace(path=f"{base_path}/{s}").geturl()
                                         if detail_url not in visited:
                                             next_queue.append(detail_url)
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         audit_suppressed()
                     if isinstance(resp, tuple) and len(resp) > 2:
                         location = resp[2].get('Location', '')

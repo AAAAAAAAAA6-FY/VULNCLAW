@@ -286,7 +286,7 @@ class APIVersionDiffEngine(BaseEngine):
                 version_matches = re.findall(r'"version"\s*[:=]\s*"v?(\d+)"', text)
                 if version_matches:
                     current_version = version_matches[0]
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
 
         if current_version:
@@ -309,7 +309,7 @@ class APIVersionDiffEngine(BaseEngine):
                             'evidence': f'API v{v} 可访问，可能包含未修复漏洞',
                             'method': 'api_version_diff'
                         })
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.debug("suppressed exception (engine audit)")
 
         logger.info(f"   ✅ APIVersion 完成，发现 {len(findings)} 个问题")
@@ -358,7 +358,7 @@ class HTTP2WebSocketEngine(BaseEngine):
                             'evidence': '服务器支持 HTTP/2，可能存在 HTTP/2 请求走私风险',
                             'method': 'http2_support'
                         })
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
         # 2. WebSocket 端点发现与安全检测（CSWSH / Accept 校验 / 消息注入）
@@ -372,9 +372,9 @@ class HTTP2WebSocketEngine(BaseEngine):
                         findings.extend(
                             await self._analyze_ws_endpoint(ws_url, sess, timeout=5)
                         )
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         continue
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
         logger.info(f"   ✅ HTTP2/WS 完成，发现 {len(findings)} 个问题")
@@ -433,7 +433,7 @@ class HTTP2WebSocketEngine(BaseEngine):
                             'evidence': 'WebSocket 端点无需认证即可访问',
                             'method': 'websocket_unauth',
                         })
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
         # 2) CSWSH：使用恶意 Origin 发起真实 WebSocket 连接
@@ -467,9 +467,9 @@ class HTTP2WebSocketEngine(BaseEngine):
                             'payload': payload,
                             'method': 'websocket_message_injection',
                         })
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.debug("suppressed exception (engine audit)")
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
         return findings
@@ -549,9 +549,9 @@ class RequestSmugglingEngine(BaseEngine):
                             'evidence': '走私探测后后续请求超时，连接疑似被污染（需手工复核）',
                             'method': 'request_smuggling_suspected'
                         })
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     logger.debug("suppressed exception (engine audit)")
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
         # h2c / HTTP2 降级走私（2026-09-16 新增）：补 HTTP/1.1 CL.TE 之外的协议面
@@ -600,7 +600,7 @@ class RequestSmugglingEngine(BaseEngine):
                     ),
                     'method': 'h2c_upgrade_accepted',
                 })
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
     def _parse_response(self, resp):

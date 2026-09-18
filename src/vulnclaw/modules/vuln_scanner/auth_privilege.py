@@ -166,7 +166,7 @@ class IDORScanner:
                 mutations.append("999999")
                 mutations.append("0")
                 mutations.append("-1")
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
 
         elif re.match(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', original_id, re.I):
@@ -195,7 +195,7 @@ class IDORScanner:
                     new_encoded = base64.urlsafe_b64encode(decoded).decode().rstrip('=')
                     if new_encoded != original_id:
                         mutations.append(new_encoded)
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
 
         elif re.match(r'^[0-9a-f]{32,64}$', original_id, re.I):
@@ -226,9 +226,9 @@ class IDORScanner:
                                 if new_id and new_id != original_id:
                                     mutations.append(new_id)
                             break
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         continue
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
 
         mutations.append('null')
@@ -266,7 +266,7 @@ class IDORScanner:
                 data = json.loads(text)
                 parsed_jsons.append(data)
                 is_json = True
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 parsed_jsons.append(None)
 
         unique_statuses = len(set(statuses))
@@ -1003,7 +1003,7 @@ async def _smart_discover_login_pages(target_url: str, session, timeout: int = 1
                         'status': status
                     })
                     logger.debug(f"发现登录入口: {test_url}")
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
     # 方法2：从首页提取链接（AI 辅助）
@@ -1033,7 +1033,7 @@ async def _smart_discover_login_pages(target_url: str, session, timeout: int = 1
                                         'form': form,
                                         'status': status2
                                     })
-                            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                                 audit_suppressed()
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"首页链接提取失败: {e}")

@@ -1286,7 +1286,7 @@ class BaseEngine(ABC):
                 resp_no_sleep = await async_get(url_no_sleep, session=session, timeout=5, no_retry=True)
                 if isinstance(resp_no_sleep, tuple) and resp_no_sleep[0] != 0:
                     return True, float(sleep_seconds + 2)
-            except BaseException:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
             return False, 0.0
         except Exception as e:  # noqa: BLE001
@@ -1312,7 +1312,7 @@ class BaseEngine(ABC):
                 text = resp[1]
                 if len(text) > 100:
                     return True
-            except BaseException:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
         return True
 
@@ -1365,7 +1365,7 @@ class BaseEngine(ABC):
                     mutated = obfuscate_payload(payload, level)
                     if mutated != payload:
                         result.append((mutated, f"{desc}(混淆)"))
-                except BaseException:  # noqa: BLE001
+                except Exception:  # noqa: BLE001
                     logger.debug("suppressed exception (engine audit)")
         return result
 

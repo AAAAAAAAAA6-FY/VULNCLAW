@@ -61,9 +61,9 @@ async def _is_llm_endpoint(url: str, session) -> bool:
                             if isinstance(data, dict):
                                 if 'choices' in data or 'response' in data or 'content' in data:
                                     return True
-                        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                             audit_suppressed()
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
         return False
     except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
@@ -161,9 +161,9 @@ async def scan_spring_actuator(base_url: str, session) -> List[Dict]:
                                 "severity": "Medium",
                                 "confidence": "中"
                             })
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         audit_suppressed()
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
     return findings
 
@@ -229,7 +229,7 @@ async def scan_oauth_hijack(base_url: str, session) -> List[Dict]:
                             "severity": "High",
                             "confidence": "高"
                         })
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
     return findings
 
@@ -256,7 +256,7 @@ async def scan_rtsp_default_creds(ip: str) -> List[Dict]:
                     "confidence": "高",
                     "exploit": "可使用 VLC 或 ffmpeg 直接拉流"
                 })
-    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         audit_suppressed()
     return findings
 
@@ -283,7 +283,7 @@ async def scan_graphql_introspection(base_url: str, session) -> List[Dict]:
                         "severity": "Medium",
                         "confidence": "高"
                     })
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
     return findings
 
@@ -305,7 +305,7 @@ async def scan_dns_rebinding(domain: str) -> List[Dict]:
                 "severity": "Medium",
                 "confidence": "中"
             })
-    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         audit_suppressed()
     return findings
 

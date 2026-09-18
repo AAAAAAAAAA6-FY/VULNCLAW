@@ -1611,7 +1611,7 @@ async def _fetch_normal_response(self, target: str):
             normal_resp = (200, "", {})
         else:
             normal_resp = (resp[0], resp[1], resp[2] if len(resp) > 2 else {})
-    except BaseException:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         normal_resp = (200, "", {})
     async with self._normal_responses_lock:
         if target not in self._normal_responses:

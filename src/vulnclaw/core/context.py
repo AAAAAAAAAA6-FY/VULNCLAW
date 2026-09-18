@@ -163,7 +163,7 @@ class ScanContext:
             if len(obj_str) > max_chars:
                 logger.debug(f"⚠️ JSON 对象过大 ({len(obj_str)} 字符)，跳过递归解析")
                 return keys
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return keys
 
         if isinstance(obj, dict):
@@ -177,7 +177,7 @@ class ScanContext:
                         parsed = json.loads(v)
                         if isinstance(parsed, (dict, list)):
                             keys.update(self._flatten_keys(parsed, full_key, max_depth - 1, max_chars))
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         audit_suppressed()
         elif isinstance(obj, list):
             for i, item in enumerate(obj[:100]):
@@ -188,7 +188,7 @@ class ScanContext:
                         parsed = json.loads(item)
                         if isinstance(parsed, (dict, list)):
                             keys.update(self._flatten_keys(parsed, prefix, max_depth - 1, max_chars))
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         audit_suppressed()
         return keys
 
@@ -237,7 +237,7 @@ class ScanContext:
                         fields = self._flatten_keys(data[0], max_depth=10, max_chars=100000)
                     else:
                         fields = set()
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     fields = set(re.findall(r'"([a-zA-Z_][a-zA-Z0-9_]*)"\s*:', text[:10000]))
                 role_fields[role] = fields
 

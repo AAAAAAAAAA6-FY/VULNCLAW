@@ -239,7 +239,7 @@ def seed_cookie_for_domain(domain: str, cookie_str: str) -> bool:
                 with open(cookie_file, "r", encoding="utf-8") as f:
                     existing = json.load(f)
                 existing = decode_cookie_store(existing)  # 密文信封自动解密
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
         existing.update(cookies)
         ok = _atomic_write_json(cookie_file, encode_cookie_store(existing))
@@ -367,7 +367,7 @@ async def _try_default_login(target_url: str, domain: str) -> bool:
 
 
 
-                        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -473,7 +473,7 @@ async def _try_browser_cookies(domain: str) -> bool:
 
 
 
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -615,7 +615,7 @@ async def _try_burp_cookies(domain: str) -> bool:
 
 
 
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -830,7 +830,7 @@ async def _manual_cookie_input(domain: str) -> bool:
 
 
 
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
@@ -1068,7 +1068,7 @@ async def extract_target_cookies(target_url: str):
 
 
 
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 

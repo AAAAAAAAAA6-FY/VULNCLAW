@@ -116,7 +116,7 @@ class BurpClient:
                             return data.get('api_prefix')
                         else:
                             return None
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
         return None
 
@@ -146,9 +146,9 @@ class BurpClient:
                                 if data is not None:
                                     logger.info(f"✅ 发现可用前缀: '{prefix}'")
                                     return prefix
-                            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                                 audit_suppressed()
-                except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     continue
         return None
 
@@ -218,7 +218,7 @@ class BurpClient:
                     location = resp.headers.get("location") or ""
                     try:
                         body = await resp.json()
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         text = await resp.text()
                         if text and text.strip():
                             return {"status": "success", "raw": text}
@@ -275,7 +275,7 @@ class BurpClient:
             try:
                 os.remove(self.CACHE_FILE)
                 logger.info("🔄 缓存失效，已清除，重新探测...")
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
         self._api_prefix = None
         self._connection_status = False

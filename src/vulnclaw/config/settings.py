@@ -1062,7 +1062,7 @@ class Settings(BaseSettings):
                 parsed = json.loads(v_clean)
                 if isinstance(parsed, list):
                     return parsed
-            except BaseException:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 pass
             items = [m.strip() for m in v.split(",") if m.strip()]
             return items
@@ -1077,7 +1077,7 @@ class Settings(BaseSettings):
                 parsed = json.loads(v_clean)
                 if isinstance(parsed, list):
                     return parsed
-            except BaseException:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 pass
             return []
         return v
@@ -1096,7 +1096,7 @@ class Settings(BaseSettings):
                 v_clean = re.sub(r',\s*([}\]])', r'\1', v_clean)
                 try:
                     return json.loads(v_clean)
-                except BaseException:  # noqa: BLE001
+                except Exception:  # noqa: BLE001
                     return {}
         return v
 
@@ -1107,7 +1107,7 @@ class Settings(BaseSettings):
             v_clean = re.sub(r',\s*([}\]])', r'\1', v)
             try:
                 return json.loads(v_clean)
-            except BaseException:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 return {}
         return v
 
@@ -1124,7 +1124,7 @@ class Settings(BaseSettings):
             if s.startswith("["):
                 try:
                     data = json.loads(s)
-                except BaseException:  # noqa: BLE001
+                except Exception:  # noqa: BLE001
                     data = None
                 if isinstance(data, list):
                     return [str(x).strip() for x in data if str(x).strip()]

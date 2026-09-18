@@ -162,13 +162,13 @@ class AsyncExecutor:
             try:
                 subprocess.run(['taskkill', '/F', '/T', '/PID', str(proc.pid)],
                                capture_output=True, timeout=5)
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
         else:
             try:
                 subprocess.run(['kill', '-9', '-{}'.format(proc.pid)],
                                capture_output=True, timeout=5)
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
 
     async def _kill_process_tree(self, proc):

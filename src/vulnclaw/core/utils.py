@@ -625,7 +625,7 @@ async def _read_response(resp: aiohttp.ClientResponse) -> Tuple[int, str, Dict]:
                 text = raw.decode('utf-8', errors='ignore')
                 text += "\n... [截断: 响应体过大]"
                 return resp.status, text, dict(resp.headers)
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
     try:
@@ -638,7 +638,7 @@ async def _read_response(resp: aiohttp.ClientResponse) -> Tuple[int, str, Dict]:
             text = raw.decode('utf-8', errors='ignore')
     except UnicodeDecodeError:
         text = raw.decode('latin-1', errors='ignore')
-    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         text = await resp.text(errors='ignore')
 
     return resp.status, text, dict(resp.headers)
@@ -2037,7 +2037,7 @@ def clean_ai_json(text: str) -> str:
         obj, end_idx = decoder.raw_decode(subset)
         # 成功解析第一个对象，直接返回它
         return json.dumps(obj, ensure_ascii=False)
-    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         audit_suppressed()
 
     # 方法2：贪婪匹配单个顶层对象（兼容旧逻辑）
@@ -2046,7 +2046,7 @@ def clean_ai_json(text: str) -> str:
         try:
             obj = json.loads(match.group())
             return json.dumps(obj, ensure_ascii=False)
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
     # 方法3：贪婪匹配数组
@@ -2055,7 +2055,7 @@ def clean_ai_json(text: str) -> str:
         try:
             obj = json.loads(match.group())
             return json.dumps(obj, ensure_ascii=False)
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
     return "{}"
@@ -2104,7 +2104,7 @@ def load_cookie_file(cookie_path: str) -> Dict[str, str]:
                 if '=' in line:
                     k, v = line.split('=', 1)
                     cookies[k.strip()] = v.strip()
-    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         audit_suppressed()
     return cookies
 

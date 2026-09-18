@@ -271,7 +271,7 @@ class JSDeepAnalyzer:
                                     self.findings["api_endpoints"].extend(self._extract_api_from_path(src))
                                 if src.endswith('.js'):
                                     self.findings["dependencies"].append(src)
-                        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                             audit_suppressed()
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"SourceMap获取失败: {e}")
@@ -742,7 +742,7 @@ async def discover_hidden_params(
             if status != 404 and len(text) > 50:
                 found.append(param)
                 logger.debug(f"   [+] 发现参数: {param}")
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
     logger.info(f"🔍 发现 {len(found)} 个隐藏参数: {found[:10]}")
@@ -785,7 +785,7 @@ async def scan_403_bypass(
     try:
         original = await async_get(base_url + test_path, session=session, timeout=5)
         original_status = original[0]
-    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         original_status = 403
 
     if original_status != 403:
@@ -814,7 +814,7 @@ async def scan_403_bypass(
                     "success": True
                 })
                 logger.warning(f"🚨 403 Bypass 成功: {test_url} -> {status}")
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
     return results
@@ -939,7 +939,7 @@ async def scan_prototype_pollution(
                     "evidence": "Response contains pollution indicator"
                 })
                 break
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
     return results
@@ -974,7 +974,7 @@ async def scan_cors_misconfig(url: str, session: aiohttp.ClientSession) -> List[
                 "detail": f"Access-Control-Allow-Origin reflects attacker origin: {evil_origin}",
                 "evidence": f"ACAO: {acao}, ACAC: {acac}"
             })
-    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         audit_suppressed()
 
     return results
@@ -1005,7 +1005,7 @@ async def discover_graphql_endpoint(
                 if "graphql" in text or "query" in text or "mutation" in text:
                     found.append(test_url)
                     logger.info(f"   🎯 发现 GraphQL 端点: {test_url}")
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
     return found
@@ -1048,7 +1048,7 @@ async def scan_log4j(
                     "evidence": "Response contains JNDI error indicators"
                 })
                 break
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
     return results
@@ -1085,7 +1085,7 @@ async def scan_nosql_injection(
                     "evidence": f"Database error detected: {text[:100]}"
                 })
                 break
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
     return results
@@ -1142,7 +1142,7 @@ async def active_scan_plus(
                         "payload": payload,
                         "evidence": "Response contains 49 (7*7 result)"
                     })
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
 
     return results
@@ -1192,7 +1192,7 @@ async def run_all_burp_plugins_checks(
         if test_resp[0] == 403:
             results["403_bypass"] = await scan_403_bypass(url, session)
             logger.info(f"   🔓 403 Bypass: {len(results['403_bypass'])} 种绕过方式发现")
-    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         audit_suppressed()
 
     if jwt_token:
@@ -1264,7 +1264,7 @@ def _safe_json_loads(text: str) -> Optional[Dict]:
         text = re.sub(r',\s*]', ']', text)
         try:
             return json.loads(text)
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
 
 
@@ -1314,7 +1314,7 @@ class APISpecParser:
                     return
             except ImportError:
                 logger.debug("⚠️ PyYAML 未安装")
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
 
             # 如果都失败，标记为已加载（空数据），不在此处调用 AI

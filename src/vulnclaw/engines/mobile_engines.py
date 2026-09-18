@@ -153,7 +153,7 @@ class MobileAPIEngine(BaseEngine):
                         "method": "mobile_anonymous_access",
                     })
                     break
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         return findings
 
@@ -197,7 +197,7 @@ class MobileAPIEngine(BaseEngine):
                             "evidence": f"HTTPS API 未启用 Strict-Transport-Security: {base}",
                             "method": "mobile_missing_hsts",
                         })
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
         return findings
 
@@ -250,7 +250,7 @@ class MobileAPIEngine(BaseEngine):
                         "pair": [url, alt_url],
                     })
                     break
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
         return findings
 

@@ -367,7 +367,7 @@ class SSRFEngine(BaseEngine):
             url_keywords = ['http', 'url', 'redirect', 'location', 'fetch']
             if any(kw in text.lower() for kw in url_keywords):
                 return True
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
         return True
@@ -657,7 +657,7 @@ class SSRFEngine(BaseEngine):
                         'evidence': f"端口 {port} 可访问，服务: {service}",
                         'diff_ratio': 0.5
                     })
-            except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
 
         return findings
@@ -962,7 +962,7 @@ class XXEEngine(BaseEngine):
             content_type = headers.get('Content-Type', '')
             if 'xml' in content_type.lower() or 'soap' in content_type.lower():
                 return True
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
         if normal_text and ('<?xml' in normal_text or '<soap' in normal_text.lower()):
@@ -1320,7 +1320,7 @@ class GraphQLEngine(BaseEngine):
 
                             logger.info(f"   📊 内省开启: {result['type_count']} 个类型, {result['field_count']} 个查询字段")
                             break
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         logger.debug("suppressed exception (engine audit)")
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")

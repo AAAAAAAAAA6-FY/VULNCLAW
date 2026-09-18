@@ -96,7 +96,7 @@ def safe_extract_json(text: str) -> Optional[Dict]:
         return None
     try:
         return json.loads(text)
-    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         audit_suppressed()
     cleaned = re.sub(r'```json\s*|\s*```', '', text)
     cleaned = re.sub(r'```\s*|\s*```', '', cleaned)
@@ -104,13 +104,13 @@ def safe_extract_json(text: str) -> Optional[Dict]:
     if match:
         try:
             return json.loads(match.group(1))
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
     match = re.search(r'(\[.*\])', cleaned, re.DOTALL)
     if match:
         try:
             return json.loads(match.group(1))
-        except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
     return None
 
@@ -483,7 +483,7 @@ async def batch_verify_with_ai(suspects: List[Dict]) -> List[Dict]:
                     try:
                         result = await verify_with_ai(s.get('request', ''), s.get('response', ''))
                         s['ai_result'] = result
-                    except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
+                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         s['ai_result'] = {"vuln_type": "可疑", "confidence": "低", "evidence": "批量验证降级"}
             results.extend(batch)
 
