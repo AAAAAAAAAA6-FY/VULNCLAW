@@ -23,7 +23,7 @@ def load_agents():
     try:
         parsed = json.loads(val)
         return parsed if isinstance(parsed, list) else None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print(f"[x] REMOTE_AGENTS 解析失败: {e}"); return None
 
 def check(agent):
@@ -47,7 +47,7 @@ def check(agent):
         except urllib.error.HTTPError as e:
             code = e.code; data = {}
             try: data = json.loads(e.read() or b"{}")
-            except Exception: pass
+            except Exception: pass  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         if code == 200:
             choices = data.get("choices"); ok = isinstance(choices, list) and bool(choices)
             if ok:
@@ -59,7 +59,7 @@ def check(agent):
         if code == 429: return {"name": name, "ok": False, "note": f"HTTP {code} 被限流（可能暂时）"}
         msg = str(data.get("error") or data.get("message") or "")[:120]
         return {"name": name, "ok": False, "note": f"HTTP {code} {msg}"}
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return {"name": name, "ok": False, "note": f"网络/超时: {type(e).__name__}: {str(e)[:100]}"}
 
 def main():

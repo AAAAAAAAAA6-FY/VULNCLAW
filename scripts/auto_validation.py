@@ -45,7 +45,7 @@ _RT = os.path.join(_PROJECT_ROOT, "_runtime_cache", "tools")
 for _sub in ("", "nuclei", "uncover"):
     try:
         os.makedirs(os.path.join(_RT, _sub), exist_ok=True)
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         pass
 for _k, _v in (
     ("HOME",               _RT),
@@ -69,14 +69,14 @@ if sys.platform.startswith("win"):
             if hasattr(_stream, "reconfigure"):
                 _stream.reconfigure(encoding="utf-8", errors="replace")
                 continue
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
         if hasattr(_stream, "buffer"):
             try:
                 setattr(sys, _name,
                         _io.TextIOWrapper(_stream.buffer, encoding="utf-8",
                                           errors="replace", line_buffering=True))
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
 del _HERE, _PROJECT_ROOT, _RT, _sub, _k, _v, _name, _stream
 
@@ -228,7 +228,7 @@ def start_dashboard() -> tuple[subprocess.Popen, pathlib.Path, pathlib.Path]:
         try:
             if p.exists():
                 p.unlink()
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
     env = os.environ.copy()
     env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
@@ -265,7 +265,7 @@ def terminate(proc: subprocess.Popen, timeout: float = 8.0) -> tuple[bool, Optio
             except subprocess.TimeoutExpired:
                 pass
             return True, proc.returncode
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return False, None
 
 
@@ -284,7 +284,7 @@ def run_step(name: str, args: list[str], cwd: pathlib.Path,
             try:
                 if p.exists():
                     p.unlink()
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
     try:
         env = os.environ.copy()
@@ -313,7 +313,7 @@ def run_step(name: str, args: list[str], cwd: pathlib.Path,
         try:
             with open(stderr_log, "ab", buffering=0) as err:
                 err.write(f"[auto_validation] launcher exception: {type(exc).__name__}: {exc}\n".encode("utf-8"))
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
         code = 1
     elapsed_ms = (time.perf_counter() - t0) * 1000

@@ -27,7 +27,7 @@ def fetch(url: str, timeout: float = 3.0):
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return -1, ""
 
 
@@ -40,7 +40,7 @@ async def main() -> int:
     for attr in ("metamorphic_enabled", "metamorphic_allow_state_changing"):
         try:
             setattr(settings, attr, True)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
     if not getattr(settings, "metamorphic_allow_state_changing", False):
         print("[E2E] 无法开启 metamorphic_allow_state_changing，金额/重放用例将跳过")
@@ -102,11 +102,11 @@ async def main() -> int:
         try:
             from vulnclaw.core.utils import close_shared_session
             await close_shared_session()
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
         try:
             proc.wait(timeout=5)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             proc.kill()
 
 

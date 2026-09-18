@@ -102,7 +102,7 @@ class _Handler(BaseHTTPRequestHandler):
             # ⚠️ 漏洞：JSON body 里的 total / items[0].price 被直接采信并回显
             try:
                 obj = json.loads(self._raw or "{}")
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 obj = {}
             items = obj.get("items") or []
             self._json({

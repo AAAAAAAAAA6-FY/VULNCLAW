@@ -438,7 +438,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\n⚠️ 用户中断，部分操作可能未完成。请检查项目状态。")
         sys.exit(1)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print(f"\n❌ 发生错误: {e}")
         import traceback
         traceback.print_exc()

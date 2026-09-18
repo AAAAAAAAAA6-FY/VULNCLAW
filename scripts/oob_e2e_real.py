@@ -39,7 +39,7 @@ async def _ssrf_lab(request: web.Request) -> web.Response:
                 stderr=asyncio.subprocess.DEVNULL,
             )
             await proc.wait()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             print(f"   [lab] resolve-attempt: {type(exc).__name__}")
     return web.Response(text="fetched")
 

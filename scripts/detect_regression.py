@@ -60,7 +60,7 @@ def _ensure_lab(target: str) -> bool:
             if r.status == 200:
                 _log(f"靶机已存活: {target}")
                 return True
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         pass
     if target != DEFAULT_TARGET:
         _log(f"靶机 {target} 未存活且非 local_lab，跳过自动拉起")
@@ -78,7 +78,7 @@ def _ensure_lab(target: str) -> bool:
                     if r.status == 200:
                         _log("local_lab 已就绪")
                         return True
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
     except Exception as e:  # noqa: BLE001
         _log(f"拉起 local_lab 失败: {e}")

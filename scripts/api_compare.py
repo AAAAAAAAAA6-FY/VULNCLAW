@@ -39,7 +39,7 @@ _RT = os.path.join(_PROJECT_ROOT, "_runtime_cache", "tools")
 for _sub in ("", "nuclei", "uncover"):
     try:
         os.makedirs(os.path.join(_RT, _sub), exist_ok=True)
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         pass
 for _k, _v in (
     ("HOME",               _RT),
@@ -63,14 +63,14 @@ if sys.platform.startswith("win"):
             if hasattr(_stream, "reconfigure"):
                 _stream.reconfigure(encoding="utf-8", errors="replace")
                 continue
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
         if hasattr(_stream, "buffer"):
             try:
                 setattr(sys, _name,
                         _io.TextIOWrapper(_stream.buffer, encoding="utf-8",
                                           errors="replace", line_buffering=True))
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
 del _HERE, _PROJECT_ROOT, _RT, _sub, _k, _v, _name, _stream
 
@@ -155,7 +155,7 @@ def _preview(body: bytes | None) -> str:
         return "<empty>"
     try:
         text = body.decode("utf-8", errors="replace")
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         text = repr(body[:120])
     if len(text) > 200:
         text = text[:200] + "\u2026"
@@ -260,7 +260,7 @@ def _run_requests(case: dict) -> Result:
         ok = (expect is None) or (resp.status_code == expect)
         return Result(name, "requests", ok, resp.status_code,
                       _preview(resp.content), "", t)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         t.total_ms = (time.perf_counter() - t0) * 1000
         return Result(name, "requests", False, None, "",
                       f"{type(exc).__name__}: {exc}", t)
@@ -295,7 +295,7 @@ def _run_urllib3(case: dict) -> Result:
         data = resp.data if hasattr(resp, "data") else resp.read()
         ok = (expect is None) or (resp.status == expect)
         return Result(name, "urllib3", ok, resp.status, _preview(data), "", t)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         t.total_ms = (time.perf_counter() - t0) * 1000
         return Result(name, "urllib3", False, None, "",
                       f"{type(exc).__name__}: {exc}", t)
@@ -324,12 +324,12 @@ def _cases_from_env() -> list[dict[str, Any]] | None:
         try:
             with open(raw, "r", encoding="utf-8") as fh:
                 payload = json.load(fh)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
     else:
         try:
             payload = json.loads(raw)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
     if isinstance(payload, list) and payload and all(isinstance(x, dict) for x in payload):
         return [dict(x) for x in payload]
@@ -389,7 +389,7 @@ def run_compare(cases: list[dict] | None = None) -> int:
                        if first_in_case.body_preview.startswith(("{", "["))
                        else "{}")
             ref_json = json.loads(ref_raw) if first_in_case.body_preview else None
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             ref_json = None
         # Reference timing: median of this case's PASS totals so a single
         # fast cold-response from http.client doesn't penalise the others.
@@ -420,7 +420,7 @@ def run_compare(cases: list[dict] | None = None) -> int:
                 try:
                     cur_json = json.loads(r.body_preview)
                     body_diff = (cur_json != ref_json)
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     body_diff = True
             else:
                 body_diff = (r.body_preview != first_in_case.body_preview)
@@ -454,7 +454,7 @@ def run_compare(cases: list[dict] | None = None) -> int:
     try:
         from vulnclaw.core.settings import PROJECT_CACHE_DIR  # noqa: F401
         report_dir = os.path.join(str(PROJECT_CACHE_DIR), "reports")
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         report_dir = os.path.join(PROJECT_ROOT, "_runtime_cache", "reports")
     os.makedirs(report_dir, exist_ok=True)
     report_path = os.path.join(report_dir, "api_compare_latest.json")

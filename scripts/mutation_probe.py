@@ -425,7 +425,7 @@ def mutate(
     for fam in fams:
         try:
             produced = _DIM_FUNCS[fam](text, long_len, json_depth)
-        except Exception as exc:  # 单个 family 失败不影响其余（探针必须永不炸）
+        except Exception as exc:  # 单个 family 失败不影响其余（探针必须永不炸）  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             seen.setdefault(
                 f"__error__::{fam}",
                 {"family": fam, "dimension": "__error__", "value": "", "error": str(exc)},

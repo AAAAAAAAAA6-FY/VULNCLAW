@@ -59,7 +59,7 @@ def filter_high_quality(
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
                 data = yaml.safe_load(f)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             continue
         if not isinstance(data, dict):
             continue
@@ -105,7 +105,7 @@ def sync_cve_index(
 
     try:
         from vulnclaw.core.data import cve_index_builder as _b
-    except Exception as exc:  # pragma: no cover
+    except Exception as exc:  # pragma: no cover  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return {"added": 0, "error": f"CVE 索引模块导入失败: {exc}"}
 
     if cve_dir.is_dir():

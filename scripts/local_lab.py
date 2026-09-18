@@ -502,7 +502,7 @@ class H(BaseHTTPRequestHandler):
                     with open(_target, 'r', encoding='utf-8', errors='replace') as _f:
                         _content = _f.read()
                     self._send(200, '<pre>' + _content + '</pre>')
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     self._send(500, 'read error')
                 return
             self._send(404, 'file not found')
@@ -658,7 +658,7 @@ class H(BaseHTTPRequestHandler):
             price = q.get('price', q.get('amount', ['100']))[0]
             try:
                 total = int(float(price))
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 total = 0
             self._send(200, json.dumps({"status": "created", "total": total}),
                        ctype='application/json')

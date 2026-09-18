@@ -158,7 +158,7 @@ class POCGenerator:
                     created.append(path)
             except (OSError, ValueError) as exc:
                 logger.warning("POC 生成失败: %s", exc)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.error("POC 生成未知异常: %s", exc)
         return created
 

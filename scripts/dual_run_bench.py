@@ -54,7 +54,7 @@ def fetch(url: str, timeout: float = 3.0):
     try:
         with urllib.request.urlopen(url, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return -1, ""
 
 
@@ -114,7 +114,7 @@ async def run_engine_side(cls_path: str, url: str, param: str):
     parsed_query = urlparse(url).query
     try:
         baseline = await async_get(url, session=None, timeout=10, no_retry=True)
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         baseline = (0, "", {})
 
     _orig = AntiScanDetector.analyze_response
@@ -252,12 +252,12 @@ async def main() -> int:
         proc.terminate()
         try:
             proc.wait(timeout=5)
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             proc.kill()
         try:
             from vulnclaw.core.utils import close_shared_session
             await close_shared_session()
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
 
 

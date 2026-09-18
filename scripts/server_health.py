@@ -41,7 +41,7 @@ _RT = os.path.join(_PROJECT_ROOT, "_runtime_cache", "tools")
 for _sub in ("", "nuclei", "uncover"):
     try:
         os.makedirs(os.path.join(_RT, _sub), exist_ok=True)
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         pass
 for _k, _v in (
     ("HOME",               _RT),
@@ -65,14 +65,14 @@ if sys.platform.startswith("win"):
             if hasattr(_stream, "reconfigure"):
                 _stream.reconfigure(encoding="utf-8", errors="replace")
                 continue
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
         if hasattr(_stream, "buffer"):
             try:
                 setattr(sys, _name,
                         _io.TextIOWrapper(_stream.buffer, encoding="utf-8",
                                           errors="replace", line_buffering=True))
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
 del _HERE, _PROJECT_ROOT, _RT, _sub, _k, _v, _name, _stream
 
@@ -215,7 +215,7 @@ def _start_server(cmd: list[str] | None, base: str) -> LaunchState:
             with open(stderr_path, "rb") as fh:
                 raw = fh.read()
             state.stderr_preview = raw.decode("utf-8", errors="replace")[-800:]
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             state.stderr_preview = "(process exited before stderr could be read)"
     return state
 
@@ -338,7 +338,7 @@ def run(argv: list[str] | None = None) -> int:
     try:
         from vulnclaw.core.settings import PROJECT_CACHE_DIR  # noqa: F401
         report_dir = os.path.join(str(PROJECT_CACHE_DIR), "reports")
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         report_dir = os.path.join(PROJECT_ROOT, "_runtime_cache", "reports")
     os.makedirs(report_dir, exist_ok=True)
     report_path = os.path.join(report_dir, "server_health_latest.json")

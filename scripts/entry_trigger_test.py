@@ -38,7 +38,7 @@ _RT = os.path.join(_PROJECT_ROOT, "_runtime_cache", "tools")
 for _sub in ("", "nuclei", "uncover"):
     try:
         os.makedirs(os.path.join(_RT, _sub), exist_ok=True)
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         pass
 for _k, _v in (
     ("HOME",               _RT),
@@ -62,14 +62,14 @@ if sys.platform.startswith("win"):
             if hasattr(_stream, "reconfigure"):
                 _stream.reconfigure(encoding="utf-8", errors="replace")
                 continue
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
         if hasattr(_stream, "buffer"):
             try:
                 setattr(sys, _name,
                         _io.TextIOWrapper(_stream.buffer, encoding="utf-8",
                                           errors="replace", line_buffering=True))
-            except Exception:
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
 del _HERE, _PROJECT_ROOT, _RT, _sub, _k, _v, _name, _stream
 
@@ -124,7 +124,7 @@ def run_checks() -> int:
     try:
         from vulnclaw.core.settings import PROJECT_CACHE_DIR  # noqa: F401
         results.append(("from vulnclaw.core.settings import PROJECT_CACHE_DIR", True, PROJECT_CACHE_DIR))
-    except Exception as exc:  # pragma: no cover
+    except Exception as exc:  # pragma: no cover  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         results.append(("from vulnclaw.core.settings import PROJECT_CACHE_DIR", False, repr(exc)))
 
     # Print report

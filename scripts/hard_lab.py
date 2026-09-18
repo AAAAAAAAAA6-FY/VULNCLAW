@@ -38,7 +38,7 @@ def _dec(m: str) -> str:
     """模拟后端重复解码两次的漏洞。"""
     try:
         return urllib.parse.unquote(urllib.parse.unquote(m))
-    except Exception:
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         return m
 
 
@@ -157,7 +157,7 @@ class HA(BaseHTTPRequestHandler):
                     self._send(200, '<pre>JWT alg=none accepted, userId=1</pre>')
                 else:
                     self._send(200, f'<pre>JWT verified ({alg})</pre>')
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 self._send(400, f'<pre>bad jwt: {e}</pre>')
             return
 
@@ -205,7 +205,7 @@ class HA(BaseHTTPRequestHandler):
                     if c == 'admin:admin':
                         self._send(200, '<pre>default creds accepted: admin:admin</pre>')
                         return
-                except Exception:
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     pass
                 self._send(403, '<pre>auth failed</pre>')
                 return

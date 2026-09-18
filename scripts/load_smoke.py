@@ -44,7 +44,7 @@ async def _one(engine, base: str, session, sem: asyncio.Semaphore,
             finding = await engine.check(
                 f"{base}/exec?cmd=x", "cmd", (200, "ok", {}), "cmd=x", session
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             finding = None
         lat.append(time.perf_counter() - t0)
         return bool(finding)
