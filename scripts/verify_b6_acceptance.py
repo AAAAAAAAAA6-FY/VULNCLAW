@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""B6 端到端验收：MEGA(8092) 全量验收。
+# 注：以下 docstring 用 raw 前缀 —— 正文含 Windows 路径（\Scripts），非 raw 会触发
+# SyntaxWarning: "\S" is an invalid escape sequence（未来 Python 版本会升级为 SyntaxError）。
+r"""B6 端到端验收：MEGA(8092) 全量验收。
 
 四条验收线（全部直连本地靶机，绕过 AI 编排，零 LLM 调用）：
   1. 输入洞声明线（SpecRunner 直跑 10 端点；硬判 8 原口径 + lfi/cmdi 附加）
