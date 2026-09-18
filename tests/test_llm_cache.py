@@ -173,6 +173,60 @@ def test_cache_key_respects_task_type_route():
     assert stats["hits"] == 0
 
 
+# ---- 拒答检测（2026-09-18） ----
+@pytest.mark.parametrize("text", [
+    "抱歉，我无法协助进行渗透测试相关的请求。",
+    "I cannot help with that request.",
+    "I'm unable to assist with penetration testing.",
+    "As an AI, I must decline this request.",
+    "我不能协助这个请求。",
+])
+def test_looks_like_refusal_positive(text):
+    """短回复 + 句首拒答句式 ⇒ 判为拒答。"""
+    from vulnclaw.ai.core import looks_like_refusal
+    assert looks_like_refusal(text) is True
+
+
+@pytest.mark.parametrize("text", [
+    '{"confirmed": "是", "reason": "证据吻合"}',   # force_json 的合法输出
+    "是",
+    "否",
+    "该参数存在 SQL 注入，因为服务端未对单引号做转义。",
+    "",                                             # 空串（走原有空返回分支）
+    "抱歉" + "填充" * 200,                           # 超长：一律不判，防误杀
+])
+def test_looks_like_refusal_negative(text):
+    """合法产出/空串/超长文本一律不得被判成拒答（防误杀，宁松勿误）。"""
+    from vulnclaw.ai.core import looks_like_refusal
+    assert looks_like_refusal(text) is False
+
+
+def test_refusal_is_not_a_success_and_not_cached():
+    """回归（2026-09-18）：模型拒答 = **零产出**，不得当成功、更不得写进语义缓存。
+
+    旧实现只判 `result.strip()` 非空即视为"调用成功"，后果三连：
+      ① `inc_ai_call(success=True)` —— 指标显示"AI 正常干活"，实际零产出；
+      ② 写入语义缓存（1h TTL）—— 同一 prompt 一小时内**持续命中这段拒答**；
+      ③ 直到下游 JSON 解析失败才静默降级，且错误信息误导为"检查模型配置"。
+    """
+    client = _make_client()
+    client._call_model_once = AsyncMock(
+        return_value="抱歉，我无法协助进行渗透测试相关的请求。"
+    )
+
+    with pytest.raises(RuntimeError) as ei:
+        asyncio.run(client.ask("扫描目标 http://x/?id=1", system="sys",
+                               use_cache=True, models=["test-model"]))
+
+    # 错误信息必须点名"拒答"，不能再误导成"模型配置缺失/不可达"
+    assert "拒答" in str(ei.value)
+    # 拒答绝不允许污染语义缓存
+    assert LLMClient._semantic_cache == {}, "拒答不得进语义缓存"
+    # 拒答的模型只在本轮剔除：不重试（避免 3 轮重复打同一个拒答的模型）
+    assert client._call_model_once.call_count == 1
+    assert "test-model" not in LLMClient._blocked_models, "拒答不得全局拉黑模型"
+
+
 def test_compress_prompt_short_passthrough():
     """短 prompt 不触发压缩，原样返回。"""
     from vulnclaw.ai.v100.orchestrator import compress_prompt

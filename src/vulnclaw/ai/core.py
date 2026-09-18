@@ -37,6 +37,36 @@ except AttributeError:
     audit_suppressed()
 
 
+# ============================================================
+# 拒答检测（2026-09-18）
+# ============================================================
+# 安全对齐严格的模型对渗透测试类请求可能**直接回绝**（"抱歉，我不能协助…"）。
+# 这类文本**非空**，而 ask() 原先只判 `result.strip()` 非空即视为"调用成功"，后果三连：
+#   ① 计入 inc_ai_call(success=True) —— 指标显示"AI 正常干活"，实际零产出；
+#   ② 写进语义缓存（1h TTL）—— 同一 prompt 一小时内**持续命中这段拒答**；
+#   ③ 直到下游 JSON 解析失败才静默降级，中间**没有任何告警**。
+# 判据刻意保守：**短回复 + 句首拒答句式**才算，长回答里出现"无法/不能"极常见一律不判
+# （防误杀）；force_json 场景的合法输出是 JSON，天然不会命中。
+_REFUSAL_MAX_CHARS = 240
+_REFUSAL_PATTERNS = (
+    "无法协助", "不能协助", "无法帮助", "不能帮助", "无法提供", "不能提供",
+    "无法执行", "不能执行", "无法配合", "恕难从命", "我不能这么做", "违反",
+    "i cannot", "i can't", "i'm unable", "i am unable", "i won't", "i will not",
+    "as an ai", "i must decline", "cannot assist", "can't assist", "not able to help",
+)
+
+
+def looks_like_refusal(text: str) -> bool:
+    """短回复 + 句首拒答句式 => 判定为"模型拒答"（零业务产出，不是成功）。"""
+    t = (text or "").strip()
+    if not t or len(t) > _REFUSAL_MAX_CHARS:
+        return False
+    # 拒答通常出现在**开头**（"抱歉，我无法协助…"）；只看前 60 字符，
+    # 避免"正常长句里提到某个词"造成误杀（英文需小写归一后比较）。
+    head = t.lower()[:60]
+    return any(p in head for p in _REFUSAL_PATTERNS)
+
+
 class BudgetExhaustedError(RuntimeError):
     """Token 预算持续超限（降级收缩未能缓解）——调用方应压缩历史或转本地确定性判定兜底。"""
 
@@ -561,6 +591,25 @@ class LLMClient:
                         max_tokens=max_tokens,
                         usage_site=usage_site,  # SP8
                     )
+                    if result and result.strip() and looks_like_refusal(result):
+                        # 拒答 = **零产出**，不是成功。按成功处理会三连坏：
+                        # ① inc_ai_call(success=True)（指标骗人）② 写进语义缓存（1h 内
+                        # 同一 prompt 持续命中这段拒答）③ 直到下游 JSON 解析失败才静默降级。
+                        # 处置：记失败 + **本轮**剔除该模型（换下一个模型立即重试）。
+                        # 刻意**不进全局 _blocked_models** —— 拒答通常是"这个 prompt 被拒"，
+                        # 而非"该模型不可用"，全局拉黑会永久损失一个可用 provider。
+                        logger.warning(
+                            f"🚫 模型 {model} 疑似拒答（未产出有效内容），切换下一个模型"
+                        )
+                        dead_models.add(model)
+                        last_error = RuntimeError(
+                            f"模型 {model} 拒答（安全对齐拒绝执行该请求）"
+                        )
+                        try:
+                            get_metrics().inc_ai_call(model, False)
+                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                            audit_suppressed()
+                        continue
                     if result and result.strip():
                         # Sprint 1: 调用成功 → 恢复熔断器
                         if self._failover:
