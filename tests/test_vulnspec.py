@@ -70,6 +70,25 @@ def test_posix_classes_are_translated_for_python_re():
     assert rx[0].search(token), "翻译后必须能匹配真实形态的 token"
 
 
+@pytest.mark.asyncio
+async def test_send_normalizes_non_tuple_response_to_request_error():
+    """回归（2026-09-18）：自定义 requester 返回非 3-tuple（如 None）时，_send 必须
+    把"没拿到响应"计为请求错误并告警，不能让 run() 静默跳过（request_errors 仍为 0
+    却判不出），把失败伪装成已测且干净。"""
+    from vulnclaw.core.vulnspec.runner import SpecRunner
+    from vulnclaw.core.attack_surface import spec_from_url
+
+    async def bad_requester(spec):
+        return None  # httpx 路径失败时可能返回 None
+
+    runner = SpecRunner(requester=bad_requester)
+    resp, _ = await runner._send(spec_from_url("http://example.com/", "GET"))
+    assert resp[0] == 0
+    assert isinstance(resp, tuple) and len(resp) == 3
+    assert isinstance(resp[2], dict)
+    assert runner.request_errors == 1
+
+
 def test_applies_to_location_and_param_hints():
     lfi = get_spec("lfi")
     assert lfi.applies_to("query", "file") is True      # 命中 param_hints

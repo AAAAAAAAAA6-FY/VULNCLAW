@@ -231,6 +231,33 @@ def _load_manifest(path: str) -> dict:
     return data
 
 
+async def _reset_runtime_state_between_rounds() -> None:
+    """评测 --repeat 每轮开头：清掉跨轮共享的可变状态，保证每轮从干净 HTTP 状态出发。
+
+    根因（2026-09-18）：SpecRunner 默认 session=None，async_get 在 utils.py:546 落到
+    共享 aiohttp 会话 `_SHARED_SESSION`；评测进程全程不关它，于是跨轮共享会话的连接复用 /
+    默认头(cookie)污染 / 代理池漂移残留，导致"同进程重复跑同目标结果不一致"。每轮重置即可
+    消除整类非确定性。失败一律静默跳过（重置本身是尽力而为，不应阻断评测）。
+    """
+    try:
+        from vulnclaw.core.utils import close_shared_session
+        await close_shared_session()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from vulnclaw.core.proxy_pool import reset_proxy_pool
+        reset_proxy_pool()
+    except Exception:  # noqa: BLE001
+        pass
+    for _mod, _fn in (("vulnclaw.core.oob_channel", "reset_oob_breaker"),
+                      ("vulnclaw.core.context", "reset_scan_context")):
+        try:
+            mod = __import__(_mod, fromlist=[_fn])
+            getattr(mod, _fn)()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _host_of(url: str) -> str:
     from urllib.parse import urlparse as _up
     try:
@@ -733,6 +760,11 @@ async def _main(no_lab: bool, line: str = "spec", target: str = "",
     runs = []
     for _i in range(repeats):
         if repeats > 1:
+            # 每轮重置跨轮共享的可变状态：SpecRunner 默认 session=None，async_get 在
+            # utils.py:546 落到共享 aiohttp 会话 `_SHARED_SESSION`；进程不关它，连接复用 /
+            # 默认头(cookie)污染 / 代理池漂移会跨轮残留，导致"同进程重复跑同目标结果不一致"
+            # （2026-09-18 实测 httpbin CORS 端点 6 轮里 1 轮判不出）。每轮重建即消除整类非确定性。
+            await _reset_runtime_state_between_rounds()
             _log(f"—— 第 {_i + 1}/{repeats} 轮 ——")
         one = []
         for expected, base, src_name, mode in jobs:

@@ -484,6 +484,15 @@ def test_testasp_manifest_quarantines_the_stale_truth():
     assert "/search.asp?tfSearch=" in (data.get("quarantined") or {})
 
 
+def test_reset_runtime_state_between_rounds_is_callable():
+    """评测每轮重置钩子必须存在且可调用（失败静默跳过，故不抛即过）。
+
+    它是 httpbin CORS 端点跨轮翻转的修复核心：每轮关共享会话 / 重置代理池 /
+    OOB 熔断 / 基线缓存，消除"同进程重复跑同目标结果不一致"。
+    """
+    asyncio.run(eval_prf._reset_runtime_state_between_rounds())
+
+
 @pytest.mark.asyncio
 async def test_live_refuses_external_without_authorization():
     """未声明授权时外部目标必须拒绝（返回 3），且不发任何请求。"""

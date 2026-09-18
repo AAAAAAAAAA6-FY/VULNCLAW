@@ -529,6 +529,16 @@ class SpecRunner:
         except Exception as exc:  # noqa: BLE001 - 单请求失败不阻断
             logger.debug(f"vulnspec 请求失败: {exc}")
             resp = (0, "", {})
+        # 归一化：任何"非规范响应"（自定义 requester 可能返回 None / 2-tuple；
+        # 或响应头不是 dict）一律视作请求失败并告警——否则 run() 会静默 continue
+        # （request_errors 仍为 0 却判不出），把"没拿到响应"伪装成"目标干净/未命中"。
+        if not (isinstance(resp, tuple) and len(resp) == 3):
+            logger.warning("vulnspec 响应非 3-tuple，按请求失败处理: %r", resp)
+            resp = (0, "", {})
+        elif not isinstance(resp[2], dict):
+            logger.warning("vulnspec 响应头非 dict(%s)，按缺响应头处理",
+                           type(resp[2]).__name__)
+            resp = (0, resp[1], {})
         if isinstance(resp, tuple) and resp and resp[0] == 0:
             # 状态 0 = 根本没拿到响应（网络/代理/DNS）。计数以便上层把"执行失败"
             # 与"目标干净"区分开；不阻断探测本身。

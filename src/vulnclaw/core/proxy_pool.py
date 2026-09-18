@@ -140,6 +140,17 @@ def get_proxy_pool() -> ProxyPool:
     return _pool
 
 
+def reset_proxy_pool() -> None:
+    """清空代理池单例（评测/测试每轮复用进程时强制重建，避免跨轮健康状态漂移）。
+
+    代理池的 banned/permanently-down 状态是进程级可变状态，跨 --repeat 轮残留会让
+    不同轮拿到不同出口代理，进而使同一目标（尤其依赖出口链路的 CDN/带 ACAO 反射的端点）
+    在不同轮给出不同响应。见 vulnclaw/scripts/eval_prf.py 的每轮重置。
+    """
+    global _pool
+    _pool = None
+
+
 async def init_proxy_pool() -> ProxyPool:
     """P3-4: 扫描启动时探测全部代理并剔除坏代理（总超时兜底，不阻塞扫描）。"""
     pool = get_proxy_pool()
@@ -170,5 +181,6 @@ def get_active_proxy() -> Optional[str]:
 
 __all__ = [
     "ProxyPool", "get_proxy_pool", "init_proxy_pool", "get_active_proxy",
+    "reset_proxy_pool",
     "PROBE_URL", "BAN_THRESHOLD", "BAN_SECONDS", "LOW_SUCCESS_RATE",
 ]
