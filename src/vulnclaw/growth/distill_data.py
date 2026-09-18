@@ -16,6 +16,7 @@
 - 确定性过滤 + 去重（vuln_type|param|payload 指纹）。
 - 不引入 heavy 依赖：torch/transformers 仅在有 GPU 时按需 import。
 """
+import hashlib
 import json
 import os
 from typing import Any, Dict, Optional
@@ -32,6 +33,25 @@ _CONFIDENCE_OK = {"high", "confirmed", "verify", "true"}
 
 def _default_out_path() -> str:
     return os.path.join("_runtime_cache", "growth", "distill_dataset.jsonl")
+
+
+def _record_fingerprint(fact: Dict[str, Any]) -> str:
+    """训练样本的**稳定**去重指纹（只由结构化内容决定）。
+
+    2026-09-18：原实现拿渲染后的 `messages[-1].content` 当去重键，而该文本里嵌的是
+    `evidence[:200]`（**被截断**）⇒ 两条真实样本只要前 200 字符相同就被误判为重复而
+    丢弃（训练集样本数偏少）。本模块 docstring 声明的口径本就是
+    「vuln_type|param|payload 指纹」，实现与声明不一致，此处按声明收口。
+    与 growth/rule_bazaar 指纹同型：去重键必须只由内容决定，不含截断/时变字段。
+    """
+    raw = "\x1f".join((
+        str(fact.get("vuln_type") or "").strip(),
+        str(fact.get("param") or ""),
+        str(fact.get("payload") or "").strip(),
+        str(fact.get("evidence") or "")[:500],
+        str(fact.get("verdict") or "").lower(),
+    ))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def gpu_available() -> bool:
@@ -77,6 +97,8 @@ def _to_record(fact: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
     result = {
+        # 稳定去重指纹（落盘一并保存，供 export_training_data 跨运行去重；见其说明）
+        "fingerprint": _record_fingerprint(fact),
         "messages": [
             {"role": "system", "content": _rof(
                 "distill_data.system",
@@ -124,7 +146,8 @@ def export_training_data(
     out_path = os.path.abspath(out_path or _default_out_path())
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
-    seen = set()
+    seen = set()          # 新记录（带 fingerprint）：按稳定结构化指纹去重
+    seen_legacy = set()   # 升级前的历史行（无 fingerprint）：按原渲染文本键去重
     if os.path.exists(out_path):
         with open(out_path, "r", encoding="utf-8") as fh:
             for line in fh:
@@ -132,12 +155,19 @@ def export_training_data(
                 if not line:
                     continue
                 try:
-                    msg = json.loads(line).get("messages", [])
-                    fp = str(msg[-1]["content"]) if msg else ""
+                    _old = json.loads(line)
+                    fp = str(_old.get("fingerprint") or "")
+                    if fp:
+                        seen.add(fp)
+                        continue
+                    # 历史行无法反算新指纹（文本里的 evidence 是被截断过的），
+                    # 但它的 messages 渲染文本与新记录**逐字一致**（本次改动只新增
+                    # fingerprint 字段、未改渲染）⇒ 用原文本键仍可正确去重，不会重复导出。
+                    msg = _old.get("messages", [])
+                    if msg:
+                        seen_legacy.add(str(msg[-1]["content"]))
                 except Exception:  # noqa: BLE001
-                    fp = ""
-                if fp:
-                    seen.add(fp)
+                    continue
 
     exported = 0
     skipped = 0
@@ -148,8 +178,9 @@ def export_training_data(
         if rec is None:
             skipped += 1
             continue
-        fp = rec["messages"][-1]["content"]
-        if fp in seen:
+        fp = rec["fingerprint"]
+        # 新 vs 新 按指纹；新 vs 历史 按渲染文本键（两把钥匙各管一段，互不混淆）
+        if fp in seen or rec["messages"][-1]["content"] in seen_legacy:
             continue
         seen.add(fp)
         with open(out_path, "a", encoding="utf-8") as fh:

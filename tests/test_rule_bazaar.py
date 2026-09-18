@@ -93,6 +93,33 @@ class TestImport:
         f3 = rb._rule_fingerprint({**base, "path": "/x/b.yaml"})
         assert f1 != f3, "内容不同（路径不同）必须得到不同指纹，否则去重会误杀"
 
+    def test_record_outcome_preserves_all_rows(self, tmp_path):
+        """回归（2026-09-18）：成长回灌走**原子重写**，不得丢行、不得留 tmp。
+
+        原实现用 `open(index,"w")` 整表覆盖，而 import_rules 走 `open(...,"a")` 追加
+        写同一文件 ⇒ 并发时「读-改-写」会截断并覆盖对方刚追加的行。改为
+        「唯一 tmp + os.replace」后，验证「导入 → 回灌 → 再导入」三轮数据齐全。
+        """
+        src = tmp_path / "rules"
+        src.mkdir()
+        _write(src / "a.yaml", VALID_YAML)
+        pool = tmp_path / "pool"
+        bz = rb.RuleBazaar(str(pool))
+        assert bz.import_rules(str(src / "*.yaml"))["imported"] == 1
+        fp = bz.rows()[0]["fingerprint"]
+        assert bz.record_outcome(fp, "confirm") is True
+
+        # 回灌之后再导入一条新规则（走追加写）：重写不得把它覆盖掉
+        _write(src / "b.yaml", VALID_YAML.replace("test-xss-001", "test-xss-002"))
+        assert bz.import_rules(str(src / "*.yaml"))["imported"] == 1
+
+        rows = bz.rows()
+        assert len(rows) == 2, "原子重写后两条规则都必须还在"
+        assert {r["rule_id"] for r in rows} == {"test-xss-001", "test-xss-002"}
+        arow = [r for r in rows if r["rule_id"] == "test-xss-001"][0]
+        assert arow["success_hits"] == 1, "回灌计数必须被保留"
+        assert not list(pool.glob("*.tmp")), "原子重写不得留下临时文件"
+
     def test_bad_and_invalid_skipped(self, tmp_path):
         src = tmp_path / "rules"
         src.mkdir()

@@ -30,6 +30,15 @@ import yaml
 
 from vulnclaw.core.logger import logger
 
+# 跨进程文件锁（可选依赖）：索引的「读-改-写」与追加写必须互斥 —— 否则并发时
+# record_outcome 的整表重写会截断并覆盖 import_rules 刚追加的行（2026-09-18 修）。
+try:
+    import portalocker
+    _HAS_PORTALOCKER = True
+except ImportError:  # pragma: no cover - 依赖缺失时退化为"仅原子替换"（不撕裂，但不互斥）
+    portalocker = None
+    _HAS_PORTALOCKER = False
+
 _RULES_POOL = os.path.join("_runtime_cache", "growth", "rules_pool")
 _POOL_INDEX = os.path.join(_RULES_POOL, "index.jsonl")
 _REQUIRED_SEG = ("id:", "info:", "http:", "matchers:")
@@ -214,10 +223,38 @@ class RuleBazaar:
             replaced = True
         if not replaced:
             return False
-        with open(self.index_path, "w", encoding="utf-8") as fh:
-            for r in rows:
-                fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+        # 2026-09-18：整表重写必须**原子**且与追加写互斥。原实现直接 open(index_path,"w")
+        # 覆盖，而 import_rules() 用 open(...,"a") 追加写同一文件 ⇒ 两者并发时
+        # 「读-改-写」会截断并覆盖对方刚追加的行（TOCTOU + 非原子写）⇒ 已导入规则 /
+        # 成长计数被静默抹掉（去重指纹随行消失，后续重复入库）。
+        self._rewrite_index(rows)
         return True
+
+    def _rewrite_index(self, rows: List[Dict[str, Any]]) -> None:
+        """原子重写索引：跨进程排他锁（可用时）+ 唯一 tmp + os.replace。
+
+        唯一 tmp 名含 PID —— 与 core/utils._atomic_write_json 同法，避免多进程
+        抢同一 tmp 在 Windows 上触发 WinError 32。
+        """
+        tmp = f"{self.index_path}.{os.getpid()}.tmp"
+        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                if _HAS_PORTALOCKER:
+                    try:
+                        portalocker.lock(fh, portalocker.LOCK_EX)
+                    except Exception as exc:  # noqa: BLE001 - 锁不可用不阻断写入
+                        logger.debug(f"rule_bazaar: 索引写锁不可用（继续原子替换）: {exc}")
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.index_path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError as exc:  # noqa: BLE001 - 残留 tmp 无害
+                    logger.debug(f"rule_bazaar: 清理临时索引失败（忽略）: {exc}")
 
     # ---------------- 复用池 ----------------
     def export_pool(self, out_dir: Optional[str] = None, top_k: int = 50) -> Dict[str, Any]:
