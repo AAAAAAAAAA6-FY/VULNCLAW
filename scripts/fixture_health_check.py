@@ -45,7 +45,7 @@ def main() -> int:
         help="只跑指定引擎（fixture 文件名，不含 .yaml；可逗号分隔或多次传入）",
     )
     ap.add_argument("--quiet", action="store_true", help="吞掉引擎/mock 的逐条打印，只留汇总")
-    ap.add_argument("--report", help="报告输出路径（默认 docs/FIXTURE_HEALTH.md）")
+    ap.add_argument("--report", help="报告输出路径（默认 docs/reports/FIXTURE_HEALTH.md）")
     args = ap.parse_args()
 
     # 引擎的 INFO/DEBUG 日志会淹没汇总，统一静音（不影响判定逻辑）
@@ -103,7 +103,7 @@ def main() -> int:
     report = "\n".join(lines)
     print(report)
     # 落盘报告：即使调用方把退出码 1 当失败，报告文件仍可读
-    out = Path(args.report) if args.report else (ROOT / "docs" / "FIXTURE_HEALTH.md")
+    out = Path(args.report) if args.report else (ROOT / "docs" / "reports" / "FIXTURE_HEALTH.md")
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
         "# fixture 健康检查报告\n\n"

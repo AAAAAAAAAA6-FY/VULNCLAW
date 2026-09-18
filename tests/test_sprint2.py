@@ -12,7 +12,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from unittest.mock import patch, MagicMock, AsyncMock
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -72,7 +72,6 @@ class TestRepoManager:
 # ============================================================
 import zipfile  # noqa: E402
 
-import pytest  # noqa: E402
 
 
 class TestRepoManagerSecurityBoundaries:
@@ -491,7 +490,6 @@ class TestScanCodeArg:
 
     def test_code_arg_exists(self):
         """TC-CLI-01: --code 参数可被 argparse 解析。"""
-        import scan
 
         # 模拟解析
         parser = MagicMock()

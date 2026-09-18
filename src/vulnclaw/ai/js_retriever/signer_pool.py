@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import base64
 import json
-import re
 import threading
 import time
 from pathlib import Path
@@ -168,7 +167,7 @@ class SignerPool:
         signed = self.signed_for(url, ts)
         if signed is None:
             return None
-        param = [k for k in signed if k in ("sign",) or k == signed.get("param")] or ["sign"]
+        param = [k for k in signed if k in ("sign",) or k == signed.get("param")] or ["sign"]  # noqa: F841 - 赋值用于触发副作用或保留调试线索
         # signed 结构：{param_name: value, "ts":..., "mode":...} —— 提取实际签名参数
         sign_kv = {k: v for k, v in signed.items() if k not in ("ts", "mode")}
         pairs = []

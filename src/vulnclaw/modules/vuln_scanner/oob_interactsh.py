@@ -4,9 +4,6 @@
 # This file is part of VULNCLAW / pentest_platform.
 # Licensed under GNU Affero General Public License v3.0 or later.
 
-from vulnclaw.core.tool_registry import run_tool, load_tool_config
-import asyncio
-import json
 
 from vulnclaw.core.logger import logger
 from typing import Dict, List, Optional

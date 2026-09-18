@@ -731,7 +731,7 @@ def main(argv: list[str] | None = None) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     interop_sub = interop_parser.add_subparsers(dest="interop_command", required=True)
-    iop_formats = interop_sub.add_parser("formats", help="打印支持矩阵（import/export 能力）")
+    iop_formats = interop_sub.add_parser("formats", help="打印支持矩阵（import/export 能力）")  # noqa: F841 - 赋值用于触发副作用或保留调试线索
     iop_import = interop_sub.add_parser("import", help="把外部格式导入为统一 JSONL 或链式导出")
     iop_import.add_argument("fmt", help="输入格式（nuclei_jsonl/jsonl/vulnclaw_json/burp_xml/zap_json/sarif/csv/raw_http）")
     iop_import.add_argument("file", help="输入文件路径（- 表 stdin）")

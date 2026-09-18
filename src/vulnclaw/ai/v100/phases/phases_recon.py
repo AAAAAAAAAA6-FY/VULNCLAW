@@ -55,7 +55,7 @@ def _host_is_ip(target: str) -> bool:
     """判断目标 host 是否为 IP 地址（IP 靶机无需做子域枚举等外部侦察）。"""
     try:
         import ipaddress
-        from urllib.parse import urljoin, urlparse
+        from urllib.parse import urlparse
         netloc = urlparse(target).netloc
         if netloc.startswith('['):  # IPv6 字面量 [addr]:port
             end = netloc.find(']')
@@ -213,7 +213,7 @@ async def _recon(self):
         if _crawled:
             # D5: URL 价值排序——带参数/API/敏感路径的端点优先进入扫描队列
             def _rank(u: str) -> int:
-                _l = u.lower(); _s = 0
+                _l = u.lower(); _s = 0  # noqa: E702 - 保持单行紧凑写法
                 if '?' in _l:
                     _s += 3
                 if any(k in _l for k in ('/api/', '/admin', '/login', '/console', '/config', '/user', '/account', '/dashboard', '/manage')):
@@ -552,7 +552,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                 seed_urls.extend(cap([ep for ep in brief["apis"] if ep.startswith('/') or ep.startswith('http')], settings.max_crawl_seed_urls))
             if brief.get("found_dirs"):
                 def _dp(d):
-                    if isinstance(d, dict): return d.get('path') or d.get('url') or d.get('endpoint') or ''
+                    if isinstance(d, dict): return d.get('path') or d.get('url') or d.get('endpoint') or ''  # noqa: E701 - 保持单行紧凑写法
                     return d if isinstance(d, str) else str(d)
                 seed_urls.extend([
                     self.target.rstrip('/') + ('/' + p if not p.startswith('/') else p)
@@ -625,7 +625,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
 async def _iterative_api_explorer(self, seed_urls: list[str], max_rounds: int = 8) -> list[str]:
     discovered = set()
     queue = list(seed_urls)
-    round_num = 0; visited = set()
+    round_num = 0; visited = set()  # noqa: E702 - 保持单行紧凑写法
     logger.info(f"   Iterative API explorer started: {len(seed_urls)} seed URLs, max {max_rounds} rounds")
     while queue and round_num < max_rounds:
         round_num += 1

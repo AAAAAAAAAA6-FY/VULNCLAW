@@ -113,7 +113,7 @@ def check_env(vulhub_dir: str = DEFAULT_VULHUB_DIR) -> Dict[str, Any]:
         raw = p.stdout.decode("utf-8", errors="replace")
         if "\x00" in raw:
             raw = raw.replace("\x00", "")
-        lines = [l.strip() for l in raw.splitlines() if l.strip()]
+        lines = [l.strip() for l in raw.splitlines() if l.strip()]  # noqa: E741 - 沿用既有变量名
         status["distro_list"] = "; ".join(lines)
         status["distro"] = bool(lines)
     except Exception as exc:  # noqa: BLE001
@@ -163,7 +163,7 @@ def cmd_list(vulhub_dir: str) -> int:
         print(f"[失败] 无法列出靶场：{r['err'] or r['out']}", file=sys.stderr)
         _print_install_guide()
         return EXIT_ENV_MISSING
-    items = [l for l in r["out"].splitlines() if l.strip()]
+    items = [l for l in r["out"].splitlines() if l.strip()]  # noqa: E741 - 沿用既有变量名
     print(json.dumps({"count": len(items), "labs": items}, ensure_ascii=False, indent=2))
     return 0
 

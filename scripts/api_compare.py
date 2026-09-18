@@ -75,18 +75,18 @@ if sys.platform.startswith("win"):
 del _HERE, _PROJECT_ROOT, _RT, _sub, _k, _v, _name, _stream
 
 # ===== REAL business imports start BELOW this line =====
-import json
-import socket
-import ssl
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from dataclasses import dataclass, asdict
-from typing import Any
+import json  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import socket  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import ssl  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import time  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import urllib.error  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import urllib.parse  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import urllib.request  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from dataclasses import dataclass, asdict  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from typing import Any  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-import urllib3  # type: ignore
-import requests  # type: ignore
+import urllib3  # type: ignore  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import requests  # type: ignore  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:

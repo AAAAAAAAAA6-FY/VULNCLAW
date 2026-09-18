@@ -4,7 +4,7 @@
 
 任务清单 v2：项目中大量使用 SP*/A*/C*/D*/E* 编号（如 SP15.3、A4.4、D4.2、E5.2），
 但全项目没有索引，导致"编号→文件→含义"全靠口口相传。本脚本扫描 src 下所有
-Python 文件，抽取编号及其上下文，生成 docs/CODE_INDEX.md 索引表。
+Python 文件，抽取编号及其上下文，生成 docs/reports/CODE_INDEX.md 索引表。
 
 原则：**只索引不解释**——不臆测编号含义，只记录它在哪、上下文那一行写了什么。
 未来写设计文档时再逐个补说明。
@@ -12,7 +12,7 @@ Python 文件，抽取编号及其上下文，生成 docs/CODE_INDEX.md 索引�
 用法：
     python scripts/gen_code_index.py
 输出：
-    docs/CODE_INDEX.md
+    docs/reports/CODE_INDEX.md
 """
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "vulnclaw"
-OUT = ROOT / "docs" / "CODE_INDEX.md"
+OUT = ROOT / "docs" / "reports" / "CODE_INDEX.md"
 
 # SP15.3 / A4.4 / C1 / D4.2 / E5.2 —— 大写前缀 + 数字（可含点分小版本）
 PAT = re.compile(r"\b(SP|A|C|D|E)(\d+(?:\.\d+)*)\b")

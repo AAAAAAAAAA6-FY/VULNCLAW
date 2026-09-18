@@ -301,7 +301,7 @@ class IDORScanner:
         if lengths and sum(lengths) > 0:
             mean_len = sum(lengths) / len(lengths)
             if mean_len > 0:
-                variance = sum((l - mean_len) ** 2 for l in lengths) / len(lengths)
+                variance = sum((l - mean_len) ** 2 for l in lengths) / len(lengths)  # noqa: E741 - 沿用既有变量名
                 cv = (variance ** 0.5) / mean_len
                 length_score = min(1.0, cv * 2)
             else:
@@ -690,14 +690,10 @@ __all__ = [
 4. 支持现代 SPA（React/Vue）的 Token 提取
 """
 
-import re
-import json
-from urllib.parse import urljoin, urlparse
-from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urljoin  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from typing import Any, Dict, List, Optional, Set, Tuple  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-from vulnclaw.core.logger import logger
-from vulnclaw.core.scanner import safe_request
-from vulnclaw.ai.core import get_llm_client
+from vulnclaw.core.scanner import safe_request  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 # 常见默认凭证
 DEFAULT_CREDENTIALS = [

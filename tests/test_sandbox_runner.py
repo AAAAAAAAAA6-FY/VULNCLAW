@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """SP1 无 Docker 自动降级沙箱链：进程级隔离执行 PoC（策略/执行/越界/超时）。"""
-import asyncio
 import sys
 import textwrap
 

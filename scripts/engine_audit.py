@@ -13,7 +13,7 @@
 用法：
     python scripts/engine_audit.py [--top N] [--reports 3]
 输出：
-    docs/engine_disposition_report.md
+    docs/reports/engine_disposition_report.md
 """
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "vulnclaw"
 ENG = SRC / "engines"
 DOCS = ROOT / "docs"
-REPORT_PATH = DOCS / "engine_disposition_report.md"
+REPORT_PATH = DOCS / "reports" / "engine_disposition_report.md"
 
 # 引擎名在 yaml/配置里也可能出现，一并统计
 EXTRA_SCAN_DIRS = [SRC / "core" / "data"]
@@ -202,7 +202,7 @@ def main() -> int:
         f"| 靶场未覆盖·不可判死 | {len(cand)} | 现有靶场无法评估，需先补场景 fixture（G.1） |",
         f"| 需补样本/存疑 | {len(nosample)} | 类别被靶场覆盖但零命中，可能是引擎弱或样例不典型 |",
         f"| 保留 | {len(keep)} | 近期有命中，确认有效 |",
-        f"| 可下线结论 | **0** | 无足够依据，**不建议下线任何引擎** |",
+        "| 可下线结论 | **0** | 无足够依据，**不建议下线任何引擎** |",
         "",
         "## 明细",
         "",

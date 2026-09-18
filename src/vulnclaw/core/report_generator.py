@@ -808,7 +808,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
             {f'<br><span style="color:#666;">参数: </span>{vuln_param}' if vuln_param else ''}
             {f'<br><span style="color:#666;">置信度: </span><strong>{vuln_confidence}</strong>' if vuln_confidence else ''}
             {source_badge}
-            {f'<br>' + ev_badges_html if ev_badges_html else ''}
+            {'<br>' + ev_badges_html if ev_badges_html else ''}
             <br>
             <span style="color:#666;">证据: </span>
             <pre style="background:#f8f9fa; padding:8px; border-radius:4px; overflow-x:auto; white-space:pre-wrap; word-wrap:break-word; max-height:300px; font-size:12px; margin:4px 0;">{evidence}</pre>
@@ -1285,7 +1285,7 @@ def _build_poc_python(vuln: Dict) -> str:
     method = str(vuln.get("method", "") or "GET").upper()
     target = url
     if param and payload:
-        from urllib.parse import quote, urlsplit, urlunsplit
+        from urllib.parse import quote, urlsplit
         parts = urlsplit(url)
         sep = "&" if parts.query else "?"
         target = urlsplit(url)._replace(query=parts.query + sep + urllib_quote(param) + "=" + quote(payload, safe="")).geturl()

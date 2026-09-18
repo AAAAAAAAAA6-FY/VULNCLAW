@@ -21,7 +21,7 @@ import time
 import aiohttp
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
-from typing import Any, Dict, List, Optional
+from typing import Dict, List, Optional
 
 
 class AlertSender:

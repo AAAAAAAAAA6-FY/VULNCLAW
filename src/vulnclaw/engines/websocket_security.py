@@ -240,7 +240,7 @@ class WebSocketSecurityEngine(BaseEngine):
             "severity": "medium",
             "title": "WebSocket 明文传输（ws:// 未强制 TLS）",
             "description": (
-                f"HTTPS 站点上的 WebSocket 端点同时接受明文 ws:// 升级（101），"
+                "HTTPS 站点上的 WebSocket 端点同时接受明文 ws:// 升级（101），"
                 "未强制使用 wss://，攻击者可对 WebSocket 流量实施中间人窃听/篡改。"
             ),
             "remediation": "对所有 WebSocket 端点强制使用 wss://（TLS）",

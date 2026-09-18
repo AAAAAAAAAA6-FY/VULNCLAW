@@ -14,7 +14,6 @@
 import asyncio
 
 import pytest
-import pytest_asyncio
 
 from vulnclaw.engines.net_engines import DnsRebindingEngine
 

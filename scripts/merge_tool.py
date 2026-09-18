@@ -9,10 +9,10 @@ import os
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 import sys
 sys.dont_write_bytecode = True
-import shutil
-import re
-from datetime import datetime
-from pathlib import Path
+import shutil  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import re  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from datetime import datetime  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from pathlib import Path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 PROJECT_ROOT = Path(__file__).parent.absolute()
 BACKUP_DIR = PROJECT_ROOT / "_merge_backup"
@@ -195,9 +195,9 @@ def append_to_file(target: Path, source_files: list):
             new_lines.append(line)
         src_content = '\n'.join(new_lines)
         # 添加分隔标记
-        content += f"\n\n# ============================================================\n"
+        content += "\n\n# ============================================================\n"
         content += f"# 合并自: {src}\n"
-        content += f"# ============================================================\n\n"
+        content += "# ============================================================\n\n"
         content += src_content
     write_file(target, content)
     print(f"   ✅ 合并完成: {target}")
@@ -222,9 +222,9 @@ def create_file(target: Path, source_files: list):
             skip = False
             new_lines.append(line)
         src_content = '\n'.join(new_lines)
-        content += f"# ============================================================\n"
+        content += "# ============================================================\n"
         content += f"# 合并自: {src}\n"
-        content += f"# ============================================================\n\n"
+        content += "# ============================================================\n\n"
         content += src_content
         content += "\n\n"
     write_file(target, content)

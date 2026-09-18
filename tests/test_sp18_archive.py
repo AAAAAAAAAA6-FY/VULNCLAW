@@ -9,7 +9,6 @@
 import os
 import zipfile
 
-import pytest
 
 from vulnclaw.core.archive import batch_targets, build_scan_archive, zip_archive
 

@@ -12,7 +12,6 @@ evidence AI 验证（prompt 含 matched，输出契约不变）/ 开关回滚 / 
 """
 import asyncio
 
-import pytest
 
 from vulnclaw.config import settings
 from vulnclaw.modules.vuln_scanner import (collect_line_targets,

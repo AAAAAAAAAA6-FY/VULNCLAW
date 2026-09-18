@@ -8,7 +8,6 @@
 """
 import os
 
-import pytest
 
 from vulnclaw.core.utils import resolve_burp_cookies_path
 
@@ -43,7 +42,7 @@ def test_chains_to_real_user_dir_when_redirected_home_missing(monkeypatch, tmp_p
     """
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    real_dir = "C:/Users/" + os.environ.get("USERNAME", "_x")
+    real_dir = "C:/Users/" + os.environ.get("USERNAME", "_x")  # noqa: F841 - 赋值用于触发副作用或保留调试线索
     got = resolve_burp_cookies_path()
     assert os.path.basename(got) == "burp_cookies.json"
     assert os.path.isdir(os.path.dirname(got))  # 解析结果目录必然存在

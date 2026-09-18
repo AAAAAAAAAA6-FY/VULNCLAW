@@ -31,7 +31,6 @@ from vulnclaw.core.instructions import load_instruction
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.utils import close_shared_session, ensure_thirdparty_tools, get_shared_session, resolve_burp_cookies_path
 from vulnclaw.runners.code_audit_runner import run_code_audit
-from vulnclaw.core.detectors.spa_detector import SpaFingerprintDetector
 
 COOKIE_DIR = Path(PROJECT_CACHE_DIR) / "cookies"
 REPORT_DIR = Path(PROJECT_CACHE_DIR) / "reports"

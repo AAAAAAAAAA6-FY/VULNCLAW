@@ -29,7 +29,7 @@ if _pycache.exists():
     except (Exception, SystemExit):  # noqa: BLE001 — 清不掉就退化为"不再写新 pyc"
         sys.dont_write_bytecode = True
 
-from benchmark import (
+from benchmark import (  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
     TargetScenario,
     evaluate_report,
     load_scenarios,

@@ -917,13 +917,13 @@ async def _generate_tasks(self):
         if intel_ports & {3306, 5432, 1433, 1521, 27017} or any(
             h in ("mysql", "postgresql", "mssql", "mongodb", "oracle") for h in intel_hints
         ):
-            _bump("sqli", 3); _bump("nosql", 2)
+            _bump("sqli", 3); _bump("nosql", 2)  # noqa: E702 - 保持单行紧凑写法
         if any(h in ("java", "tomcat", "spring", "weblogic", "jboss", "jenkins", "elasticsearch") for h in intel_hints):
-            _bump("el_injection", 3); _bump("xxe", 2); _bump("deserialization", 2)
+            _bump("el_injection", 3); _bump("xxe", 2); _bump("deserialization", 2)  # noqa: E702 - 保持单行紧凑写法
         if any(h in ("redis", "memcached", "elasticsearch") for h in intel_hints):
             _bump("ssrf", 3)
         if any(h in ("php", "apache", "nginx", "wordpress", "joomla", "drupal") for h in intel_hints):
-            _bump("lfi", 2); _bump("rfi", 2)
+            _bump("lfi", 2); _bump("rfi", 2)  # noqa: E702 - 保持单行紧凑写法
         if any(h in ("iis", "asp", "aspx", "dotnet") for h in intel_hints):
             _bump("dotnet_deserialization", 3)
         if 6379 in intel_ports or 11211 in intel_ports:
@@ -1202,7 +1202,6 @@ async def _generate_tasks(self):
         # 防御：此处用独立裸会话补爬一次，绕开 recon 侧会话状态；失败不阻断任务生成。
         logger.warning("   [TaskGen] crawled_endpoints 为空——使用独立裸会话补爬一次")
         try:
-            from urllib.parse import urlparse as _up, parse_qs as _pq
             from vulnclaw.modules.recon import crawl_same_origin as _cso
             import aiohttp as _aio
             async with _aio.ClientSession() as _bare:

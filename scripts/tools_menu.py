@@ -58,20 +58,17 @@ if sys.platform.startswith("win"):
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 pass
 del _RT, _sub, _k, _v, _n, _s
-import io
-import shutil
-import fnmatch
-import subprocess
-import traceback
-import json
-import re
-import importlib
-import tempfile
-import asyncio
-import time
-import glob
-from pathlib import Path
-from datetime import datetime
+import shutil  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import fnmatch  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import subprocess  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import traceback  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import json  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import re  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import importlib  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import asyncio  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import time  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from pathlib import Path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from datetime import datetime  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 # ===== 导入 PROJECT_CACHE_DIR（core.settings 不存在时回退，避免首次运行直接炸）=====
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -502,9 +499,9 @@ def extract_code(output_file=None):
         out.write("# ========== 文件内容 ==========\n\n")
         for i, fpath in enumerate(files, 1):
             rel = os.path.relpath(fpath, root)
-            out.write(f"================================================================================\n")
+            out.write("================================================================================\n")
             out.write(f"[{i}/{total}] 文件: {rel}\n")
-            out.write(f"================================================================================\n\n")
+            out.write("================================================================================\n\n")
             try:
                 with open(fpath, 'r', encoding='utf-8') as f:
                     content = f.read()
@@ -515,7 +512,7 @@ def extract_code(output_file=None):
                         content = f.read()
                     out.write(content)
                 except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
-                    out.write(f"# 编码错误，跳过二进制文件\n")
+                    out.write("# 编码错误，跳过二进制文件\n")
             except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 out.write(f"# 读取失败: {e}\n")
             out.write("\n\n")
@@ -538,7 +535,7 @@ def clean_temp():
     if os.path.exists(runtime_cache):
         try:
             shutil.rmtree(runtime_cache, ignore_errors=True)
-            print(f"✅ 已删除运行时缓存目录: _runtime_cache/")
+            print("✅ 已删除运行时缓存目录: _runtime_cache/")
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             print(f"⚠️ 删除 _runtime_cache 失败: {e}")
 
@@ -920,7 +917,7 @@ def manage_task_allocation(models_list, configs):
             if models_for_task:
                 print(f"    └─ 模型: {', '.join(models_for_task)}")
             else:
-                print(f"    └─ ⚠️ 未分配任何模型")
+                print("    └─ ⚠️ 未分配任何模型")
         print("\n" + "-" * 40)
         print("  操作:")
         print("    1. 修改某个任务的模型列表")
@@ -1004,7 +1001,7 @@ def ai_auto_allocate(models_list, configs):
     for m in sorted_models[3:]:
         if m["total"] >= 240:
             backup_models.append(m["model"])
-    print(f"\n📊 自动分配结果:")
+    print("\n📊 自动分配结果:")
     print(f"   🥇 主力模型: {primary} (总分: {sorted_models[0]['total']})")
     if len(sorted_models) >= 2:
         print(f"   🥈 辅助模型: {secondary} (总分: {sorted_models[1]['total']})")
@@ -1039,7 +1036,7 @@ def ai_auto_allocate(models_list, configs):
             if models:
                 print(f"    └─ {', '.join(models)}")
             else:
-                print(f"    └─ ⚠️ 未分配")
+                print("    └─ ⚠️ 未分配")
     print("\n" + "-" * 40)
     confirm = input("是否保存此分配方案？(y/n): ").strip().lower()
     if confirm == 'y':
@@ -1059,9 +1056,9 @@ def manage_ai_config():
         print(f"   模型列表: {', '.join(current['models'])}")
         print(f"   模型数量: {len(current['models'])} 个")
         if current.get('allocation'):
-            print(f"   ✅ 任务分配方案: 已配置")
+            print("   ✅ 任务分配方案: 已配置")
         else:
-            print(f"   ⚠️ 任务分配方案: 未配置（使用默认）")
+            print("   ⚠️ 任务分配方案: 未配置（使用默认）")
     else:
         print("⚠️ 未检测到当前 AI 配置，或配置不完整。")
     print("\n" + "-" * 40)
@@ -1330,7 +1327,7 @@ def self_test(return_summary=False):
         results.append(False)
     print("\n9. 检查 Playwright 浏览器...")
     try:
-        import playwright
+        import playwright  # noqa: F401 - 导入用于可用性探测或注册副作用
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
@@ -1383,7 +1380,7 @@ def self_test(return_summary=False):
         status = "✅ 通过" if passed else "❌ 失败"
         print(f"{name:.<20} {status}")
     if all(results):
-        print(f"\n🎉 所有检查通过，扫描器可以正常运行！")
+        print("\n🎉 所有检查通过，扫描器可以正常运行！")
     else:
         failed = sum(1 for r in results if not r)
         print(f"\n⚠️ 有 {failed} 项检查未通过，部分功能可能受限。")
@@ -1784,7 +1781,7 @@ def clean_all_cache(interactive=True, auto_yes=False, _runtime_preserve_subdirs=
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             print(f"⚠️ 删除失败 {safe_relpath(path, root)}: {e}")
 
-    print(f"\n✅ 清理完成！")
+    print("\n✅ 清理完成！")
     print(f"   - 删除 {deleted_count} 项")
     print(f"   - 释放约 {deleted_size / 1024 / 1024:.2f} MB 空间")
     check_disk_space()

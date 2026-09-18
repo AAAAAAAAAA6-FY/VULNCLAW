@@ -477,7 +477,6 @@ class MassAssignmentEngine(BaseEngine):
         """
         try:
             if as_form:
-                from urllib.parse import urlencode as _ue
                 import aiohttp
                 form = aiohttp.FormData(payload)
                 resp = await async_post(

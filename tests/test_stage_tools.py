@@ -4,7 +4,6 @@
 覆盖：STAGE_TO_ROLE 映射正确性；stage_tool_keys 白名单收敛；
 ReActAgent(stage=...) 工具集裁剪；role 优先于 stage；未知/空阶段保持全量。
 """
-import pytest
 
 from vulnclaw.ai.dispatcher import AGENT_ROLES, STAGE_TO_ROLE, stage_tool_keys
 

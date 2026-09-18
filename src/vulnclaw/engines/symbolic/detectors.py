@@ -17,7 +17,7 @@
 
 **零网络**：本模块全部是纯函数（差分复核的输入由调用方给），便于离线测试与审计。
 """
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence
 
 from .objectives import Objective, ObjectiveResult
 from .values import LinExpr

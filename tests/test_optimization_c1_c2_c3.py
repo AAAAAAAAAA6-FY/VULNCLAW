@@ -5,12 +5,9 @@
   2. 引擎调用基础链路 (BaseEngine / PayloadMutator 集成)
   3. 工具调用 (PayloadMutator / VulnPrioritizer / POCGenerator)
 """
-import json
 import os
 import sys
 import tempfile
-from pathlib import Path
-from unittest import mock
 
 import pytest
 

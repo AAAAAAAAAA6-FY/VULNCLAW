@@ -8,7 +8,6 @@ webhook feed 写到 tmp_path 下的缓存目录，测试后由 tmp_path 自动�
 import asyncio
 import json
 
-import pytest
 
 from vulnclaw.dashboard import server as _server
 from vulnclaw.dashboard.server import DashboardServer
@@ -64,7 +63,7 @@ class TestWebhookIngest:
         # feed 落盘
         feed = tmp_path / "webhook" / "feed.jsonl"
         assert feed.is_file()
-        lines = [l for l in feed.read_text(encoding="utf-8").splitlines() if l.strip()]
+        lines = [l for l in feed.read_text(encoding="utf-8").splitlines() if l.strip()]  # noqa: E741 - 沿用既有变量名
         assert len(lines) == 1
         ev = json.loads(lines[0])
         assert ev["accepted"] == 1 and ev["format"] == "nuclei_jsonl"

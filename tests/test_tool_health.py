@@ -45,7 +45,7 @@ def _clear_dead_candidates():
 class TestPlanToolInstall:
     def test_all_missing_returns_all(self, monkeypatch, tmp_path):
         _fake_settings(monkeypatch, tmp_path)
-        tiny = _tiny_tools(monkeypatch, tmp_path)
+        tiny = _tiny_tools(monkeypatch, tmp_path)  # noqa: F841 - 赋值用于触发副作用或保留调试线索
         missing = utils.plan_tool_install()
         assert {t["name"] for t in missing} == {"waybackurls", "katana"}
 

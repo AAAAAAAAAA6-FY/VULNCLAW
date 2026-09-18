@@ -21,13 +21,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import shutil
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from vulnclaw.core.audit_receipt import build_receipt_chain
 from vulnclaw.core.logger import logger
+from vulnclaw.config.settings import settings
 
 GOVERNANCE_VERSION = "1.0.0"
 _DIR_YAML = Path(__file__).resolve().parent / "data" / "tool_directory.yaml"
@@ -335,6 +335,44 @@ class ToolGovernance:
         return out
 
     # ---------------- 总览 ----------------
+    def sandbox_status(self) -> Dict:
+        """沙箱隔离是否**真的生效**（而不只是配置开着的）。
+
+        ⚠️ 为什么需要它：`sandbox_enabled` 默认 True，但后端默认 `local` ——
+        local 后端**没有隔离**（只是集中审计）。更关键的是：危险模式（DANGEROUS_MODE=allow）
+        下 write/destructive 动作会**默认改走 docker**（见 tool_registry.sandbox_run），
+        而 docker 不可用时是**静默降级 local**（只有一条 warning）—— 使用者很容易以为
+        "危险模式有隔离"，实际没有。本方法把真实状态摊开。
+        """
+        enabled = bool(getattr(settings, "sandbox_enabled", False))
+        backend = str(getattr(settings, "sandbox_backend", "local") or "local")
+        danger = str(getattr(settings, "dangerous_mode", "deny") or "deny").strip().lower()
+        docker_ok: Optional[bool]
+        try:
+            import docker  # noqa: F401
+        except ImportError:
+            docker_ok = None  # SDK 未安装
+        else:
+            try:
+                import docker as _d
+
+                _d.from_env().ping()
+                docker_ok = True
+            except Exception:  # noqa: BLE001
+                docker_ok = False
+        # 推演"危险模式下 write/destructive 的**实际**后端"
+        if danger == "allow" and backend == "local":
+            effective = "docker" if docker_ok else "local(降级！无隔离)"
+        elif enabled:
+            effective = backend if (backend != "docker" or docker_ok) else "local(降级！无隔离)"
+        else:
+            effective = "local(沙箱总开关关闭)"
+        return {"enabled": enabled, "configured_backend": backend,
+                "dangerous_mode": danger, "docker_sdk_available": docker_ok is not None,
+                "docker_daemon_reachable": docker_ok,
+                "effective_for_write_destructive": effective,
+                "note": "local 后端=无进程隔离（仅集中审计）；docker 不可用时自动降级 local"}
+
     def status_snapshot(self) -> Dict:
         tools = []
         for name in self.all_tool_names():
@@ -361,9 +399,21 @@ class ToolGovernance:
                     self.chain_file.read_text(encoding="utf-8")).get("chain_root", ""))
         except Exception:  # noqa: BLE001
             pass
+        # 2026-09-18：把 `resolve_capability` 接进快照 —— 此前它**全项目零调用点**（死代码），
+        # 导致治理目录里的"能力降级链"只是纸面声明。此处让它成为真实消费点：
+        # 快照消费方（CLI tools / 健康检查 / 审计脚本）可直接看到每个能力的候选可用性。
+        # 注意语义边界：它只做"可用性解析 + 内置兜底标注"，**不是调度器** ——
+        # 真实调度仍在各模块硬编码的 run_tool(...) 调用处。
+        capabilities: Dict[str, List[Dict]] = {}
+        for cap_name in sorted((self.directory().get("capabilities") or {}).keys()):
+            try:
+                capabilities[cap_name] = self.resolve_capability(cap_name)
+            except Exception as exc:  # noqa: BLE001
+                capabilities[cap_name] = [{"error": f"{type(exc).__name__}: {exc}"}]
         return {"governance_version": GOVERNANCE_VERSION,
                 "directory_version": self.directory().get("version"),
-                "tools": tools, "integrity_chain_root": chain_root}
+                "tools": tools, "capabilities": capabilities,
+                "integrity_chain_root": chain_root}
 
     def verify_all(self) -> List[Dict]:
         """强制全量完整性校验（CLI tools verify）。"""

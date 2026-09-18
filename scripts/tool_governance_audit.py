@@ -25,6 +25,52 @@ ROOT = Path(__file__).resolve().parents[1]
 DIR_YAML = ROOT / "src" / "vulnclaw" / "core" / "data" / "tool_directory.yaml"
 
 
+_PROBE_TIMEOUT = 20
+# 这些字样出现即说明"文件在但跑不起来"（缺 DLL / 架构不符 / 权限 / 解释器缺失）
+_BAD_MARKERS = ("not a valid win32", "cannot execute", "no such file", "error while loading",
+                "permission denied", "bad cpu type", "is not recognized")
+
+
+def _probe_tools(names):
+    """健康探针：真跑一条最小命令（-h），验"可执行"而非仅"文件存在"。
+
+    返回 [(tool, state, detail)]，state ∈ EXECUTABLE / UNEXECUTABLE / MISSING / ERROR。
+
+    为什么需要它：`tool_available()` 只解析路径，**不保证跑得起来** —— 缺 DLL、
+    架构不符、权限不足、脚本型工具缺解释器，都要到真正调用时才炸。
+    历史教训（第 62-65 轮）：5 个工具二进制从未安装、代码却在跑 → 永久静默空转。
+
+    判据刻意**不看 rc**：`-h` 在多数 CLI 上返回 1/2（用法提示），
+    真正要判的是"有没有产出输出"以及"是否命中失败特征"。
+    """
+    import subprocess
+    from vulnclaw.core.tool_registry import resolve_tool_path
+
+    rows = []
+    for name in names:
+        try:
+            path = resolve_tool_path(name)
+        except Exception as exc:  # noqa: BLE001
+            rows.append((name, "ERROR", f"resolve 异常: {exc}")); continue  # noqa: E702 - 保持单行紧凑写法
+        if not path:
+            rows.append((name, "MISSING", "")); continue  # noqa: E702 - 保持单行紧凑写法
+        cmd = [str(path), "-h"]
+        if str(path).lower().endswith(".py"):
+            cmd = [sys.executable, str(path), "-h"]  # 脚本型工具（如 sqlmap 的 .py）
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=_PROBE_TIMEOUT)
+            blob = ((r.stdout or "") + (r.stderr or "")).strip()
+            low = blob.lower()
+            if not blob or any(m in low for m in _BAD_MARKERS):
+                rows.append((name, "UNEXECUTABLE",
+                             blob.splitlines()[0][:90] if blob else "无输出"))
+            else:
+                rows.append((name, "EXECUTABLE", blob.splitlines()[0][:90]))
+        except Exception as exc:  # noqa: BLE001
+            rows.append((name, "ERROR", f"{type(exc).__name__}: {exc}"[:90]))
+    return rows
+
+
 def main() -> int:
     if not DIR_YAML.exists():
         print(f"NO_TOOL_DIRECTORY {DIR_YAML}")
@@ -72,6 +118,27 @@ def main() -> int:
            "verify_on_use": verify, "score": score}
     print(f"GOVERNANCE={json.dumps(gov, ensure_ascii=False)}")
     print(f"评分说明：受管率100% + 版本钉定率{pin_rate*100:.0f}% + 校验开关{1 if verify else 0} -> {score}/100")
+
+    # ---- 外部工具健康探针（--probe）：验"可执行"，而不只是"文件存在" ----
+    if "--probe" in sys.argv:
+        try:
+            _src = ROOT / "src"
+            if str(_src) not in sys.path:
+                sys.path.insert(0, str(_src))
+            try:
+                from vulnclaw.core.numpy_compat import install_numpy_compat_stub_if_needed
+                install_numpy_compat_stub_if_needed()
+            except Exception:  # noqa: BLE001
+                pass
+            print("| tool | probe | 首行输出 |")
+            print("|---|---|---|")
+            rows = _probe_tools(sorted(tools.keys()))
+            for name, state, detail in rows:
+                print(f"| `{name}` | {state} | {detail} |")
+            bad = [r for r in rows if r[1] in ("UNEXECUTABLE", "ERROR")]
+            print(f"PROBE_UNEXECUTABLE={len(bad)} {[r[0] for r in bad]}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"PROBE_UNAVAILABLE {type(exc).__name__}: {exc}")
     return 0
 
 

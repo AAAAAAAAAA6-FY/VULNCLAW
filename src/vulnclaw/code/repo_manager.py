@@ -23,7 +23,7 @@ import asyncio
 import os
 import shutil
 import zipfile
-from typing import Iterable, Optional
+from typing import Optional
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.utils import get_tool_path

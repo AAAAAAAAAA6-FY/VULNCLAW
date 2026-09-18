@@ -2793,7 +2793,7 @@ class BusinessLogicEngine(BaseEngine):
                 if resp and resp.status == 200:
                     has_two_fa = True
                     break
-            except:
+            except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
                 continue
         
         if not has_two_fa:

@@ -586,17 +586,11 @@ Burp 插件能力模拟器 v2.1
 修复：正则回溯风险优化，限制输入长度
 """
 
-import re
-import json
-import base64
-import time
-import asyncio
-import urllib.parse
-from typing import Any
-from urllib.parse import urljoin, urlparse
+import time  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import urllib.parse  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-from vulnclaw.core.logger import logger
-from vulnclaw.core.utils import async_get, async_post
+from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.utils import async_get, async_post  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 # ============================================================
@@ -879,7 +873,7 @@ def scan_jwt_vulnerabilities(token: str) -> List[Dict]:
                 "detail": f"Uses {header.get('alg')}, vulnerable to brute force if secret is weak"
             })
 
-        if payload.get('admin') == True:
+        if payload.get('admin') == True:  # noqa: E712 - 保持与既有比较写法一致
             vulnerabilities.append({
                 "type": "Admin Privilege in JWT",
                 "severity": "High",
@@ -1239,7 +1233,7 @@ __all__ = [
 """
 浏览器收集器 - 从 core/browser_ai_agent.py 分离
 """
-from vulnclaw.core.browser_ai_agent import BrowserAIAgent, create_browser_agent, HAS_PLAYWRIGHT
+from vulnclaw.core.browser_ai_agent import BrowserAIAgent, create_browser_agent, HAS_PLAYWRIGHT  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 __all__ = ['BrowserAIAgent', 'create_browser_agent', 'HAS_PLAYWRIGHT']
 
@@ -1254,15 +1248,11 @@ API 规范解析器 - 修复版 v2.1
 支持 AI 辅助解析（当格式不标准时）。
 修复：懒加载，避免在 __init__ 中执行异步操作导致死锁
 """
-import json
-import re
-import asyncio
-from pathlib import Path
-from typing import Any, Dict, List, Optional
-from urllib.parse import urljoin
+from pathlib import Path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from typing import Dict, List, Optional  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-from vulnclaw.core.logger import logger
-from vulnclaw.ai.core import get_llm_client
+from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.ai.core import get_llm_client  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 def _safe_json_loads(text: str) -> Optional[Dict]:
@@ -1720,11 +1710,7 @@ __all__ = ['APISpecParser', '_safe_json_loads']
 """
 Session 管理深度测试
 """
-import re
-import asyncio
-from urllib.parse import urlparse
-from vulnclaw.core.logger import logger
-from vulnclaw.core.utils import async_get
+from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 async def scan(target: str, session) -> dict:

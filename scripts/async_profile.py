@@ -12,7 +12,7 @@ DAG 调度。DeepSeek 建议"全局重构"——本脚本只做体检、出清�
 用法：
     python scripts/async_profile.py [--top 10]
 输出：
-    docs/async_hotpath_report.md
+    docs/reports/async_hotpath_report.md
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "vulnclaw"
 ENG = SRC / "engines"
-OUT = ROOT / "docs" / "async_hotpath_report.md"
+OUT = ROOT / "docs" / "reports" / "async_hotpath_report.md"
 
 # CPU 密集特征：特征名 -> (匹配的函数/属性名片段, 单项权重)
 FEATURES = {
@@ -140,9 +140,9 @@ def main() -> int:
     lines = [
         "# 异步热路径体检报告（H.1）",
         "",
-        f"分析方法：AST 静态扫描 `engines/*.py` 中引擎类的 `check/scan/_check/_scan/run`，"
-        f"统计循环、嵌套、正则、编解码、阻塞 sleep、同步 IO、哈希等 CPU 密集特征并打分。  ",
-        f"**本报告只体检、不修改任何引擎行为**（重构成果见 H.2）。",
+        "分析方法：AST 静态扫描 `engines/*.py` 中引擎类的 `check/scan/_check/_scan/run`，"
+        "统计循环、嵌套、正则、编解码、阻塞 sleep、同步 IO、哈希等 CPU 密集特征并打分。  ",
+        "**本报告只体检、不修改任何引擎行为**（重构成果见 H.2）。",
         "",
         "## Top 热路径",
         "",

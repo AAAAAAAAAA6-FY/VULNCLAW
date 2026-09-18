@@ -48,11 +48,11 @@ def compress_prompt(prompt: str, max_len: int = 16000) -> str:
         len(prompt), len(header + body), len(kept),
     )
     return header + body
-from vulnclaw.engines.auxiliary_engines import APIVersionDiffEngine, RequestSmugglingEngine, HTTP2WebSocketEngine
-from vulnclaw.engines.http_engines import CachePoisonEngine
-from .phases import bind_phase_methods
-from vulnclaw.core_modules.metrics import get_metrics
-from vulnclaw.modules.live_intake import LiveIntake, drain_pending, set_live_intake
+from vulnclaw.engines.auxiliary_engines import APIVersionDiffEngine, RequestSmugglingEngine, HTTP2WebSocketEngine  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.engines.http_engines import CachePoisonEngine  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from .phases import bind_phase_methods  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core_modules.metrics import get_metrics  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.modules.live_intake import LiveIntake, drain_pending, set_live_intake  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 def build_multi_role_sessions(session_mgr, role_tokens: Dict[str, Dict], domain: str = "127.0.0.1") -> int:
     """多角色会话装载函数（供 IDOR/BOLA 多账号 E2E 与脚本直接调用）。
 

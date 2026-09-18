@@ -215,7 +215,7 @@ def test_pr_markdown_empty_verified():
 # ============================================================
 # 盲复现验证闸门
 # ============================================================
-import asyncio
+import asyncio  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 def _guard():

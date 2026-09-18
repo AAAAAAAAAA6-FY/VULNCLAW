@@ -1400,7 +1400,6 @@ class MCPJsonRpcHandler:
 
     async def _tool_finding_review(self, args: dict) -> dict:
         """finding.review：人工复核回写，形成机检→人判→回流闭环。"""
-        import os as _os
         scan_id = (args.get("scan_id") or "").strip()
         finding_id = (args.get("finding_id") or "").strip()
         verdict = (args.get("verdict") or "").strip()

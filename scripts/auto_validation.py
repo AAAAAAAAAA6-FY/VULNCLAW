@@ -81,16 +81,16 @@ if sys.platform.startswith("win"):
 del _HERE, _PROJECT_ROOT, _RT, _sub, _k, _v, _name, _stream
 
 # ===== REAL business imports start BELOW this line =====
-import datetime as _dt
-import json
-import pathlib
-import socket
-import subprocess
-import time
-from dataclasses import dataclass, field
-from typing import List, Optional
+import datetime as _dt  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import json  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import pathlib  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import socket  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import subprocess  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import time  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from dataclasses import dataclass, field  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from typing import List, Optional  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-import requests  # type: ignore
+import requests  # type: ignore  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR  = PROJECT_ROOT / "scripts"
@@ -430,7 +430,7 @@ def write_report(run: Run, dash_stdout: pathlib.Path, dash_stderr: pathlib.Path)
     lines.append(f"- PYEXE        = `{PYEXE}`")
     lines.append(f"- DASHBOARD    = python -m dashboard.server --host {DASHBOARD_HOST} --port {DASHBOARD_PORT}")
     lines.append(f"- health bat   = `start_server_health.bat --no-launch --base {DASHBOARD_BASE}`")
-    lines.append(f"- compare bat  = `start_api_compare.bat` (DEFAULT_CASES overridden to dashboard endpoints)")
+    lines.append("- compare bat  = `start_api_compare.bat` (DEFAULT_CASES overridden to dashboard endpoints)")
     lines.append("")
     REPORT_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
 

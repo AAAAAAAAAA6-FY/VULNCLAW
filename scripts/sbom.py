@@ -283,7 +283,7 @@ def render_licenses_md(bom: dict) -> str:
         "",
         f"- 组件总数（已安装 + pyproject 声明）：**{total}**",
         f"- 许可证未标注（UNKNOWN）：**{unknown}**",
-        f"- 数据源：`pyproject.toml` + 本机 `importlib.metadata`",
+        "- 数据源：`pyproject.toml` + 本机 `importlib.metadata`",
         f"- 生成时间（UTC）：{bom['metadata']['timestamp']}",
         "- 命名口径：许可证字符串**原样取自上游元数据**（既有 SPDX 标识如 `MIT`/`Apache-2.0`，",
         "  也有分类器叶子名如 `MIT License`/`BSD License`），不做归一化改写，避免引入错误推断。",

@@ -204,7 +204,6 @@ class TestSourceAttribution:
         assert _render_source_attribution_section([]) == ""
 
     def test_html_and_markdown_render_attribution(self, tmp_path):
-        from vulnclaw.core.report_generator import render_html
         rep = {
             "target": "http://t.example.com",
             "vulnerabilities": [

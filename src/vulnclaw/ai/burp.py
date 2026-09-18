@@ -878,10 +878,10 @@ class BurpClient:
         dedup: List[Dict] = []
         seen_f = set()
         for f in findings:
-            if not isinstance(f, dict): continue
+            if not isinstance(f, dict): continue  # noqa: E701 - 保持单行紧凑写法
             k = (str(f.get("type") or f.get("name")),
                  str(f.get("url"))[:200])
-            if k in seen_f: continue
+            if k in seen_f: continue  # noqa: E701 - 保持单行紧凑写法
             seen_f.add(k)
             dedup.append(f)
         logger.info(

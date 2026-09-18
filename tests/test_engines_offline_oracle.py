@@ -21,7 +21,6 @@ import asyncio
 import types
 from typing import Dict
 
-import pytest
 
 
 def _run(coro):

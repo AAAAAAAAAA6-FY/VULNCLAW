@@ -41,9 +41,8 @@ UTF-8 变体），只有把所有层剥干净之后，写入的语义破坏载�
 """
 
 import asyncio
-import html
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse, parse_qs, quote
 
 from vulnclaw.core.logger import logger
@@ -351,9 +350,9 @@ class DeepChimeraEngine(BaseEngine):
             "confidence": confidence,
             "cvss": float(cvss),
             "reproduction_steps": (
-                f"1. 对该参数注入多层编码载荷（URL+HTML+JSON 堆叠）；"
-                f"2. 观察响应是否把载荷还原为可执行形态或出现一致差异方向；"
-                f"3. 对照不含载荷的正常请求，确认信号不复现。"
+                "1. 对该参数注入多层编码载荷（URL+HTML+JSON 堆叠）；"
+                "2. 观察响应是否把载荷还原为可执行形态或出现一致差异方向；"
+                "3. 对照不含载荷的正常请求，确认信号不复现。"
             ),
             # 内部私有标记，供筛选器使用，返回前剥除
             "_dc_strong_families": strong_count,

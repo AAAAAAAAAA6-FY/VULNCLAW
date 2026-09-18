@@ -25,7 +25,6 @@ from vulnclaw.core.cost_model import (
     DEFAULT_REQUEST_LATENCY_MS,
     CostEstimate,
     estimate_scan_cost,
-    risk_benefit_ratio,
 )
 
 __all__ = [

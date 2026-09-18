@@ -25,10 +25,8 @@ verdict -> 执行后端策略（E1 verdict 三档复用）：
 """
 import asyncio
 import os
-import shlex
 import shutil
 import sys
-import tempfile
 import time
 import uuid
 from typing import Any, Dict, List, Optional

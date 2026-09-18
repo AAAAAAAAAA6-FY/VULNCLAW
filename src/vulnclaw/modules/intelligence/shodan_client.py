@@ -31,7 +31,7 @@ import json
 import socket
 from typing import Any, Dict, List, Optional
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
 
 SHODAN_HOST_API = "https://api.shodan.io/shodan/host/{ip}"
@@ -273,7 +273,7 @@ async def resolve_ip(host: str) -> Optional[str]:
         socket.inet_aton(host)
         return host
     except OSError:
-        logger.debug("suppressed exception (core audit)")
+        audit_suppressed()
     try:
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(None, socket.gethostbyname, host)

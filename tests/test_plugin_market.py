@@ -11,31 +11,27 @@ Sprint 1 验收专用
 5. 断网/限流等异常场景降级
 """
 
-import os
 import sys
-import json
 import tempfile
 import shutil
 import pytest
-from unittest.mock import patch, MagicMock, Mock
+from unittest.mock import patch, MagicMock
 from pathlib import Path
 
 # 确保项目根目录在 sys.path
 PROJECT_ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from vulnclaw.core.plugin_market import (
+from vulnclaw.core.plugin_market import (  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
     list_available_plugins,
     install_plugin,
     uninstall_plugin,
     list_installed_plugins,
-    PluginManager,
-    PluginManifestError,
     ChecksumMismatchError,
     PluginNotFoundError,
     DownloadError,
 )
-from vulnclaw.core.settings import settings
+from vulnclaw.core.settings import settings  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 # ============================================================

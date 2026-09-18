@@ -9,10 +9,9 @@ import json
 import socket
 import sys
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any
 from unittest.mock import patch
 
-import aiohttp
 import pytest
 from aiohttp import web
 

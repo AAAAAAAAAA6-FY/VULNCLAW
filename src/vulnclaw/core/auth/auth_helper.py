@@ -13,7 +13,6 @@ import os
 import tempfile
 import requests
 from vulnclaw.core.settings import settings
-from vulnclaw.core.settings import settings
 from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup
 from typing import Dict, List

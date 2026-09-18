@@ -309,39 +309,39 @@ del _RUNTIME_TOOLS, _d, _name, _stream
 
 
 
-import asyncio
+import asyncio  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 
-import argparse
+import argparse  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 
-import datetime
+import datetime  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 
-import json
+import json  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 
-import re
+import re  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 
-import time
+import time  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 
-import traceback
+import traceback  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 
-from pathlib import Path
+from pathlib import Path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 
-from urllib.parse import urlparse
+from urllib.parse import urlparse  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 
@@ -349,8 +349,8 @@ from urllib.parse import urlparse
 
 
 
-from dotenv import load_dotenv
-from pathlib import Path as _P
+from dotenv import load_dotenv  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from pathlib import Path as _P  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 load_dotenv(str(_P(__file__).resolve().parent.parent.parent / ".env"))  # 强制项目根 .env，防 cwd 漂移漏加载
 
 
@@ -496,14 +496,14 @@ REPORT_DIR = Path(PROJECT_CACHE_DIR) / "reports"
 
 
 
-from vulnclaw.runners.scan_runner import (  # noqa: F401
+from vulnclaw.runners.scan_runner import (  # noqa: F401, E402
     main_async,
     check_environment,
     _get_cookie_file_path,
 )
-from vulnclaw.runners.health_runner import run_health_check  # noqa: F401
-from vulnclaw.runners.code_audit_runner import run_code_audit  # noqa: F401
-from vulnclaw.runners.distributed_runner import (  # noqa: F401
+from vulnclaw.runners.health_runner import run_health_check  # noqa: F401, E402
+from vulnclaw.runners.code_audit_runner import run_code_audit  # noqa: F401, E402
+from vulnclaw.runners.distributed_runner import (  # noqa: F401, E402
     run_distributed_master,
     run_distributed_scan,
     run_distributed_worker,
@@ -1072,7 +1072,8 @@ def main():
 
     # Cookie 就绪度自检：burp 文件存在但目标域无匹配 / 文件老化 -> 警示
     try:
-        import json as _json, os as _os
+        import json as _json
+        import os as _os
         from vulnclaw.core.utils import resolve_burp_cookies_path
         import time as _time
         _bf = resolve_burp_cookies_path()
@@ -1103,7 +1104,7 @@ def main():
                     print(f"ℹ️ burp_cookies.json 中未找到 {args.target} 的 Cookie（最近 {_age:.0f} 天更新过）。"
                           f"如已登录目标，可用 --cookie 直传登录态")
             elif not _targ:
-                print(f"⚠️ 无法从目标解析域名，跳过 Cookie 就绪度检查")
+                print("⚠️ 无法从目标解析域名，跳过 Cookie 就绪度检查")
     except BaseException:  # noqa: BLE001 - T15: 需保证清理故捕获 BaseException（勿改语义，待单独评估）
         pass
 

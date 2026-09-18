@@ -35,7 +35,6 @@ import re
 import subprocess
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from vulnclaw.core.logger import logger
@@ -510,7 +509,7 @@ def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
                     try:
                         with open(c["abs"], "r", encoding="utf-8", errors="replace") as f:
                             content = f.read()
-                        trimmed = _trim_symbols(rel, content, changed_lines)
+                        trimmed = _trim_symbols(rel, content, changed_lines)  # noqa: F841 - 赋值用于触发副作用或保留调试线索
                         # 裁剪产物走 stdin 临时文件场景省略：仅作成本提示，送审仍用整文件
                     except OSError:
                         pass

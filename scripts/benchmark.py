@@ -679,7 +679,7 @@ def main() -> int:
         loop.close()
 
 
-import os as _os
+import os as _os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 # ---------------------------------------------------------------------------

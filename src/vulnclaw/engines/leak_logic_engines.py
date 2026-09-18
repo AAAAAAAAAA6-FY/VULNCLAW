@@ -13,7 +13,6 @@ SpringActuatorEngine / SourceCodeLeakEngine / AuthEnumerationEngine
 import random
 from typing import Dict, List, Optional, Tuple
 
-from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get, async_post
 from vulnclaw.engines.base import BaseEngine

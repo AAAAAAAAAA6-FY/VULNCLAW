@@ -339,7 +339,7 @@ class TestCliInterop:
         code = self._run(["interop", "import", "nuclei_jsonl", str(p)])
         assert code == 0
         out = capsys.readouterr().out
-        lines = [l for l in out.splitlines() if l.strip()]
+        lines = [l for l in out.splitlines() if l.strip()]  # noqa: E741 - 沿用既有变量名
         assert lines, "导入成功后 stdout 应按统一 JSONL 输出"
         assert json.loads(lines[0]).get("rule_id") == "CVE-2021-44228"
 

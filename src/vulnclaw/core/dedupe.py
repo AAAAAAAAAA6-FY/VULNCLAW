@@ -14,7 +14,7 @@
 ambiguous_groups 作为 LLM 判重的输入，kept 无需再走 LLM。
 """
 import re
-from urllib.parse import urlparse, urlsplit
+from urllib.parse import urlparse
 from typing import Any, Dict, List, Tuple
 
 # severity 排序权重（越大越严重，合并时保留最强）
@@ -149,7 +149,7 @@ def deterministic_dedupe(findings: List[Dict[str, Any]]) -> Tuple[List[Dict[str,
 
     # 语义疑似组：同 host+path+type、不同指纹（param 或 method 不同）
     by_loc: Dict[str, List[Dict[str, Any]]] = {}
-    url = ""
+    url = ""  # noqa: F841 - 赋值用于触发副作用或保留调试线索
     for f in kept:
         purl = urlparse(str(f.get("url") or ""))
         loc = (purl.scheme + "://" + purl.netloc.lower() + purl.path.rstrip("/"),

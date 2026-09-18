@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, Optional, Sequence
 
 from vulnclaw.core.logger import logger
 
-from .planner import AttackChain, blocking_facts
+from .planner import AttackChain
 
 __all__ = ["verify_chain", "dry_run", "execute_chain"]
 

@@ -581,7 +581,7 @@ def test_kb_matches_maven_groupid_artifactid():
     pom = ('<dependency><groupId>org.apache.struts</groupId>'
            '<artifactId>struts2-core</artifactId><version>2.5.12</version></dependency>')
     libs = {h[0] for h in decl.detect.component_hits(pom)}
-    assert any("struts2-core" in l for l in libs), libs
+    assert any("struts2-core" in l for l in libs), libs  # noqa: E741 - 沿用既有变量名
 
 
 @pytest.mark.skipif(not _kb_ready(), reason="KB 未生成")
@@ -600,7 +600,7 @@ def test_kb_no_false_positive_for_unknown_package():
     pom = ('<dependency><groupId>com.example</groupId>'
            '<artifactId>totally-not-a-real-pkg-xyz</artifactId><version>9.9.9</version></dependency>')
     libs = {h[0] for h in decl.detect.component_hits(pom)}
-    assert not any("totally-not-a-real-pkg-xyz" in l for l in libs), libs
+    assert not any("totally-not-a-real-pkg-xyz" in l for l in libs), libs  # noqa: E741 - 沿用既有变量名
 
 
 @pytest.mark.asyncio

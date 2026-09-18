@@ -618,7 +618,7 @@ class ViewStateEngine(BaseEngine):
             resp2 = await async_post(target, data=post_data, session=session, timeout=settings.timeout, no_retry=True)
             if resp2 is None:
                 return findings
-            status, post_text = resp2[0], resp2[1] or ""
+            status, post_text = resp2[0], resp2[1] or ""  # noqa: F841 - 赋值用于触发副作用或保留调试线索
             if not isinstance(post_text, str):
                 return findings
             post_lower = post_text.lower()

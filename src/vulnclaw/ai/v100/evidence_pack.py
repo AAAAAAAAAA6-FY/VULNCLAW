@@ -13,7 +13,6 @@
 所有输出为纯字符串，无副作用；任何异常都不上抛（fail-closed：宁可少喂不可喂错）。
 """
 import re
-import time
 
 EVIDENCE_PACK_MAX_CHARS = 3000   # 单候选 token 预算（字符）
 RESP_HEAD_KEEP = 2000            # 响应体头部保留字符数

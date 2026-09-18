@@ -131,7 +131,7 @@ def _evaluate(report_path: str, expected) -> dict:
                 fp_list.append(v)
                 break
 
-    tp, fn, fp_extra = [], [], []
+    tp, fn, fp_extra = [], [], []  # noqa: F841 - 赋值用于触发副作用或保留调试线索
     if expected:
         for ep, spec in expected["endpoints"].items():
             ep_path = ep.split("?")[0]

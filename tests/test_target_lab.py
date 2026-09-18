@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """方向3 自举靶机验证：靶机生命周期 + 覆盖度量报告结构。"""
-import asyncio
 
 import pytest
 

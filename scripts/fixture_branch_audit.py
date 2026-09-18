@@ -24,7 +24,6 @@
 from __future__ import annotations
 
 import ast
-import sys
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
@@ -33,7 +32,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "vulnclaw"
 FIXTURES = ROOT / "tests" / "fixtures" / "engines"
-OUT = ROOT / "docs" / "FIXTURE_BRANCH_GAP.md"
+OUT = ROOT / "docs" / "reports" / "FIXTURE_BRANCH_GAP.md"
 
 
 def _type_literals(path: Path, class_name: str) -> Tuple[Set[str], bool]:

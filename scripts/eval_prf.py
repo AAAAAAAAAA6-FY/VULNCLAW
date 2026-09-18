@@ -31,19 +31,19 @@ import sys as _sys
 # 默认行为会生成 scripts/__pycache__ ⇒ 每跑一次评测就把守卫弄红。此处关闭字节码写入。
 _sys.dont_write_bytecode = True
 
-import argparse
-import asyncio
-import collections
-import json
-import logging
-import os
-import subprocess
-import tempfile
-import sys
-import time
-import urllib.request
-import re
-from pathlib import Path
+import argparse  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import asyncio  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import collections  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import json  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import logging  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import subprocess  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import tempfile  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import sys  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import time  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import urllib.request  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import re  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from pathlib import Path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 # 评测脚本只关心 P/R/F1：屏蔽 vulnclaw 导入期的 INFO 噪音，让结果一眼可读
 # （WARNING 及以上保留，异常仍可见）

@@ -2,8 +2,6 @@
 """E1 攻击图与路径计算单测：模型构建 / 级联 / TOP 路径 / 导出 / E1.4 打通。"""
 import json
 
-import networkx as nx
-import pytest
 
 from vulnclaw.core.attack_graph import (
     AttackGraph,

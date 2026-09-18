@@ -21,7 +21,6 @@
 
 确定性：事实集是 frozenset、转移按 id 排序、派生为纯函数 → 同输入同输出。
 """
-from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Tuple
 

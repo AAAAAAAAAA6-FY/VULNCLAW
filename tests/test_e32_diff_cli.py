@@ -105,7 +105,6 @@ class TestScanMainArgparse:
     """scan_main.main() 的 argparse 接受 --diff（请求转发路径可达）。"""
 
     def test_help_mentions_diff(self):
-        import argparse
         import io
         import sys
 

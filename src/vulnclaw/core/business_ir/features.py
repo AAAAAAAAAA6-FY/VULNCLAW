@@ -19,7 +19,7 @@
 **不允许**把骨架当高置信结论用。
 """
 import re
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Sequence
 
 __all__ = [
     "infer_domain",

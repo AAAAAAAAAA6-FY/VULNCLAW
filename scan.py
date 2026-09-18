@@ -8,8 +8,8 @@ _SRC = str((Path(__file__).parent / "src").resolve())
 while _SRC in sys.path:
     sys.path.remove(_SRC)
 sys.path.insert(0, _SRC)
-from vulnclaw.core.numpy_compat import install_numpy_compat_stub_if_needed
+from vulnclaw.core.numpy_compat import install_numpy_compat_stub_if_needed  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 install_numpy_compat_stub_if_needed()
-from vulnclaw.cli import main
+from vulnclaw.cli import main  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 if __name__ == "__main__":
     main()

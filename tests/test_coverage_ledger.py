@@ -10,7 +10,7 @@ from vulnclaw.core.coverage import CoverageLedger, run_engine_tracked
 
 class TestRecordAndRollup:
     def test_rollup_engine_asset(self):
-        l = CoverageLedger(target="http://t.example.com")
+        l = CoverageLedger(target="http://t.example.com")  # noqa: E741 - 沿用既有变量名
         l.record_run("http://t.example.com", "sqli", findings=2)
         l.record_run("http://t.example.com", "xss", findings=1)
         l.record_skipped("http://t.example.com", "ssrf", "无参数入口")
@@ -20,7 +20,7 @@ class TestRecordAndRollup:
         assert snap["rollup"]["by_asset"]["http://t.example.com"]["skipped"] == 1
 
     def test_exception_track_marks_failed(self):
-        l = CoverageLedger()
+        l = CoverageLedger()  # noqa: E741 - 沿用既有变量名
         with pytest.raises(ValueError):
             with l.track("http://t.example.com", "cmdi"):
                 raise ValueError("boom")
@@ -28,7 +28,7 @@ class TestRecordAndRollup:
         assert snap["rollup"]["by_engine"]["cmdi"]["failed"] == 1
 
     def test_track_success_records_ran(self):
-        l = CoverageLedger()
+        l = CoverageLedger()  # noqa: E741 - 沿用既有变量名
         with l.track("http://t.example.com", "lfi"):
             pass
         snap = l.snapshot()
@@ -37,7 +37,7 @@ class TestRecordAndRollup:
 
 class TestGaps:
     def test_never_ran_engine_reported(self):
-        l = CoverageLedger()
+        l = CoverageLedger()  # noqa: E741 - 沿用既有变量名
         l.record_run("http://t.example.com", "sqli")
         gaps = l.gaps(engine_fullset=["sqli", "xss", "ssrf"])
         issues = {g["engine"]: g["issue"] for g in gaps}
@@ -47,7 +47,7 @@ class TestGaps:
 
 class TestWrite:
     def test_write_json(self, tmp_path):
-        l = CoverageLedger(target="http://t.example.com")
+        l = CoverageLedger(target="http://t.example.com")  # noqa: E741 - 沿用既有变量名
         l.record_run("http://t.example.com", "sqli", findings=1)
         out = l.write(out_path=str(tmp_path / "cov.json"), complete=False)
         assert os.path.exists(out)
@@ -59,7 +59,7 @@ class TestWrite:
         assert obj["rollup"]["by_engine"]["sqli"]["ran"] == 1
 
     def test_complete_flag(self):
-        l = CoverageLedger()
+        l = CoverageLedger()  # noqa: E741 - 沿用既有变量名
         l.record_run("a", "e")
         assert l.snapshot(complete=True)["complete"] is True
 
@@ -80,7 +80,7 @@ class TestTrackedWrapper:
         async def _fake(name, **kw):
             return [{"type": "X", "url": kw.get("target") or ""}]
         monkeypatch.setattr("vulnclaw.core.scanner.run_engine", _fake)
-        l = CoverageLedger()
+        l = CoverageLedger()  # noqa: E741 - 沿用既有变量名
         await run_engine_tracked("xss", l, target="http://t.example.com")
         snap = l.snapshot()
         assert snap["rollup"]["by_engine"]["xss"]["ran"] >= 1
@@ -90,7 +90,7 @@ class TestTrackedWrapper:
         async def _boom(name, **kw):
             raise RuntimeError("engine blew up")
         monkeypatch.setattr("vulnclaw.core.scanner.run_engine", _boom)
-        l = CoverageLedger()
+        l = CoverageLedger()  # noqa: E741 - 沿用既有变量名
         with pytest.raises(RuntimeError):
             await run_engine_tracked("lfi", l, target="http://t.example.com")
         snap = l.snapshot()

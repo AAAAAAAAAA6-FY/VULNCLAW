@@ -8,7 +8,7 @@
 """BusinessIR 数据结构 / 校验 / 归一化（版本 `ir-1`）。
 
 IR 是 A 池三件套的**中间表示**：A2 产出它，A1（符号执行）与 A3（链规划器）消费它。
-因此本文件的字段名就是三方接口契约（见 docs/TASKLIST_BEYOND_STRIX.md §28.1），
+因此本文件的字段名就是三方接口契约（见 docs/records/TASKLIST_BEYOND_STRIX.md §28.1），
 **改字段名等于改接口**，必须同步三方。
 
 纪律：

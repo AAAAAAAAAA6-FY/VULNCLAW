@@ -144,11 +144,11 @@ class H(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(b)))
         self.send_header('Connection', 'close')
         self.end_headers()
-        try: self.wfile.write(b)
-        except BrokenPipeError: pass
+        try: self.wfile.write(b)  # noqa: E701 - 保持单行紧凑写法
+        except BrokenPipeError: pass  # noqa: E701 - 保持单行紧凑写法
 
     def do_GET(self):
-        u = urlparse(self.path); p = u.path; q = parse_qs(u.query)
+        u = urlparse(self.path); p = u.path; q = parse_qs(u.query)  # noqa: E702 - 保持单行紧凑写法
         if p == '/':
             self._send(200, '<html><h1>Local Lab</h1>'
                 '<p><a href="/xss?s=hello">xss</a></p>'
@@ -252,9 +252,9 @@ class H(BaseHTTPRequestHandler):
         if p == '/sqli':
             val = q.get('id', q.get('uid', q.get('q', [''])))[0]
             if "'1'='1" in val or "' OR '1'='1" in val or '1=1' in val:
-                self._send(200, '<pre>2 rows returned</pre>'); return
+                self._send(200, '<pre>2 rows returned</pre>'); return  # noqa: E702 - 保持单行紧凑写法
             if "'1'='2" in val or '1=2' in val:
-                self._send(200, '<pre>0 rows returned</pre>'); return
+                self._send(200, '<pre>0 rows returned</pre>'); return  # noqa: E702 - 保持单行紧凑写法
             if "'" in val or '"' in val:
                 self._send(500, "<pre>SQLite error: SELECT * FROM users WHERE id='" + val + "' <br>near \"&quot;\": syntax error</pre>")
                 return
@@ -521,9 +521,9 @@ class H(BaseHTTPRequestHandler):
             val = q.get('id', [''])[0]
             # 布尔盲注：无报错，只有行数差异 → 必须靠差分判据
             if "'1'='1" in val or '1=1' in val or '1 = 1' in val:
-                self._send(200, '<pre>2 rows returned</pre>'); return
+                self._send(200, '<pre>2 rows returned</pre>'); return  # noqa: E702 - 保持单行紧凑写法
             if "'1'='2" in val or '1=2' in val or '1 = 2' in val:
-                self._send(200, '<pre>0 rows returned</pre>'); return
+                self._send(200, '<pre>0 rows returned</pre>'); return  # noqa: E702 - 保持单行紧凑写法
             self._send(200, '<pre>1 row: id=' + val + '</pre>')
             return
         if p == '/ssrf':
@@ -673,7 +673,7 @@ class H(BaseHTTPRequestHandler):
     def do_POST(self):
         p = urlparse(self.path).path
         length = int(self.headers.get('Content-Length', 0))
-        if length: self.rfile.read(length)
+        if length: self.rfile.read(length)  # noqa: E701 - 保持单行紧凑写法
         if p.startswith('/upload') or '/file' in p or '/import' in p:
             self._send(200, '<body>upload success: /uploads/test.txt saved</body>')
             return

@@ -27,7 +27,7 @@ def _isolate_shadow(monkeypatch):
 def ledger(tmp_path, monkeypatch):
     reset_feedback_ledger()
     p = tmp_path / "feedback.jsonl"
-    l = FeedbackLedger(str(p))
+    l = FeedbackLedger(str(p))  # noqa: E741 - 沿用既有变量名
     monkeypatch.setattr("vulnclaw.growth.feedback_ledger._FEEDBACK_PATH", str(p))
     yield l
     reset_feedback_ledger()

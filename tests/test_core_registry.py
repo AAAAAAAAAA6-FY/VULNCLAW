@@ -1,6 +1,5 @@
 """核心模块测试：工具注册表"""
 
-import pytest
 from vulnclaw.ai.tools import TOOL_REGISTRY, ENGINE_CONFIGS
 
 

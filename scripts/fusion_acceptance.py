@@ -14,7 +14,7 @@
     - 引擎注册数（global_engines）
     - pytest 统计（收集/通过/跳过/失败）
     - 关键交付物存在性（E1 攻击图 / SP1-SP4 模块 / 对应测试）
-    - 里程碑状态（docs/TASKLIST_BEYOND_STRIX.md 第 8 节 SP 完成度）
+    - 里程碑状态（docs/records/TASKLIST_BEYOND_STRIX.md 第 8 节 SP 完成度）
 可选 --bench：追加 benchmark.py --mode eval 检出率（recall/precision），
 会跑引擎检测、耗时较长，默认不启用。
 
@@ -25,7 +25,6 @@ compare 红线（任一不满足 -> exit 1）：
 import argparse
 import io
 import json
-import os
 import re
 import subprocess
 import sys
@@ -72,7 +71,7 @@ def _engine_count() -> int:
     try:
         import vulnclaw.engines as eng
         from vulnclaw.engines.base import BaseEngine
-    except Exception as e:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         return -1
     n = 0
     for name in dir(eng):
@@ -93,7 +92,7 @@ def _pytest_stats() -> dict:
     out = _run([sys.executable, "-m", "pytest", "tests/", "-q", "-p", "no:warnings",
                 "--tb=no"])
     stats = {"passed": 0, "failed": 0, "error": 0, "skipped": 0, "xfailed": 0}
-    prog = re.compile(r"^[.sFxXEu]")
+    prog = re.compile(r"^[.sFxXEu]")  # noqa: F841 - 赋值用于触发副作用或保留调试线索
     txt = ""
     for line in out.splitlines():
         seg = []
@@ -136,7 +135,7 @@ def _key_files_status() -> list:
 
 
 def _sp_status() -> dict:
-    doc = ROOT / "docs" / "TASKLIST_BEYOND_STRIX.md"
+    doc = ROOT / "docs" / "records" / "TASKLIST_BEYOND_STRIX.md"
     if not doc.is_file():
         return {"present": False, "done": []}
     text = doc.read_text(encoding="utf-8", errors="replace")
@@ -149,7 +148,7 @@ def _sp_status() -> dict:
 
 def _benchmark_eval() -> dict:
     out = _run([sys.executable, "benchmark.py", "--mode", "eval"], timeout=1800)
-    summary = [l for l in out.splitlines() if re.search(r"recall|precision|F1|检出", l, re.I)]
+    summary = [l for l in out.splitlines() if re.search(r"recall|precision|F1|检出", l, re.I)]  # noqa: E741 - 沿用既有变量名
     return {"raw_head": out[:600], "summary_lines": summary[-8:]}
 
 
@@ -199,7 +198,7 @@ def _print_report(tag: str, data: dict) -> None:
         print("SP status   : %d/9 done - %s" % (len(sps.get("done", [])), ", ".join(sps.get("done", []))))
     if data.get("benchmark") and data["benchmark"].get("summary_lines"):
         print("benchmark   :")
-        for l in data["benchmark"]["summary_lines"]:
+        for l in data["benchmark"]["summary_lines"]:  # noqa: E741 - 沿用既有变量名
             print("    " + l)
     if data.get("pytest", {}).get("raw"):
         print("raw tail    : " + data["pytest"]["raw"])

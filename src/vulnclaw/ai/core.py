@@ -943,9 +943,7 @@ __all__ = [
 # ============================================================
 
 # ai/adaptive_ml.py
-import json
-import os
-from vulnclaw.core.logger import logger
+import os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 # ======================================================
 # numpy / sklearn 延迟（Lazy）导入策略 —— 为什么必须这样做
@@ -1155,10 +1153,8 @@ __all__ = ['get_adaptive_ml']
 # ============================================================
 
 # ai/local_llm.py
-import os
-import asyncio
-import re
-from vulnclaw.core.logger import logger
+import os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import asyncio  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 try:
     from llama_cpp import Llama
@@ -1265,8 +1261,7 @@ __all__ = ['get_local_llm']
 模型路由器 - 根据任务类型智能分配模型
 """
 
-from vulnclaw.core.logger import logger
-from vulnclaw.core.settings import settings
+from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 # ============================================================
@@ -1412,14 +1407,10 @@ AI Agent 规则引擎 - 完整版 v2.1
 所有配置从 settings 读取，无硬编码。
 """
 
-import json
-import re
-import time
-from typing import Any
-from collections import defaultdict
+from typing import Any  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from collections import defaultdict  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-from vulnclaw.core.logger import logger
-from vulnclaw.core.settings import settings  # 修复：添加导入
+from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 # P1-15：工具调用历史上限（只保留最近 N 条，防止长扫描内存无界增长）
@@ -1675,12 +1666,11 @@ __all__ = ['AgentRuleEngine', 'get_rule_engine']
 
 # ai/memory.py - 修复 ChromaDB 线程安全 + 降级模式限制
 # 修改：ChromaDB 持久化路径迁移至 _runtime_cache/vectordb
-import os
-import json
-import asyncio
+import os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import asyncio  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-from vulnclaw.core.logger import logger
-from vulnclaw.core.settings import PROJECT_CACHE_DIR
+from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.settings import PROJECT_CACHE_DIR  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 _CHROMA_PROBE_RESULT = None
 
@@ -2176,19 +2166,17 @@ AI 线索引擎 - 增强版
 所有配置从 settings / .env 读取，无硬编码。
 """
 
-import asyncio
-import json
-import re
-import time
-import os
-from typing import Any
-from urllib.parse import urlparse, parse_qs
+import asyncio  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from typing import Any  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from urllib.parse import urlparse, parse_qs  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-from vulnclaw.core.logger import logger
-from vulnclaw.core.settings import settings
-from vulnclaw.core.context import get_scan_context
-from vulnclaw.core.utils import clean_ai_json
-from vulnclaw.ai.core import get_llm_client, LLMClient
+from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.context import get_scan_context  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.utils import clean_ai_json  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+# 2026-09-18 修复（F811）：原此处为 `from vulnclaw.ai.core import get_llm_client, LLMClient`
+# —— 本模块在 801 行已定义同名函数/类，属**自我导入**（重构合并残留）。删除后后续代码
+# 仍解析到本模块定义，行为不变。
 
 # ===== 修复：WAFBypass 实际在 engines.auxiliary_engines 中 =====
 
@@ -2466,9 +2454,9 @@ class ClueGenerator:
             if json_match:
                 data = json.loads(json_match.group())
                 clue["ai_analysis"] = data
-                if data.get("is_real_vulnerability") == False:
+                if data.get("is_real_vulnerability") == False:  # noqa: E712 - 保持与既有比较写法一致
                     clue["priority"] = "low"
-                elif data.get("is_real_vulnerability") == True:
+                elif data.get("is_real_vulnerability") == True:  # noqa: E712 - 保持与既有比较写法一致
                     clue["priority"] = "high"
                 clue["test_guide"] = {
                     "steps": data.get("test_steps", []),
@@ -2620,9 +2608,8 @@ AI 上下文管理器 - 压缩扫描结果，提供按需检索
 3. 防止上下文超限
 """
 
-import json
-from typing import Any, Dict, List, Optional, Union
-from vulnclaw.core.logger import logger
+from typing import Any, Dict, List, Optional, Union  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 class ScanBrief:

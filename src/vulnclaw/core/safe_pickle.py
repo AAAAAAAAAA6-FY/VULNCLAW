@@ -8,14 +8,9 @@
 "适用于 Redis / DAG 共享上下文的 pickle 兜底分支：JSON 能表达的值优先 JSON，"
 "仅当值无法 JSON 序列化时才走 pickle，且加载时用白名单限制，即使缓存被不可信方写入也无法执行任意代码。"
 
-import builtins
-import collections
-import datetime
-import decimal
-import fractions
-import io
-import pickle
-from typing import Any
+import io  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import pickle  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from typing import Any  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 # 允许的全局名白名单：模块名 -> 允许的名称集合。
 # 仅放行无 RCE 能力的纯数据类型模块（值对象恢复所需的最小集）。

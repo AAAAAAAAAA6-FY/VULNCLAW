@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
-from vulnclaw.core.utils import async_get, async_post
+from vulnclaw.core.utils import async_post
 from vulnclaw.engines.base import BaseEngine, enrich_finding
 
 

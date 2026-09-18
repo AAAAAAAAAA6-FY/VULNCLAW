@@ -60,15 +60,15 @@ def build_items(n: int) -> List[Dict]:
             )
         else:
             evidence = (
-                f"响应无差异，特征词未出现；"
-                f"probe 观测: ok=false, reason=timeout"
+                "响应无差异，特征词未出现；"
+                "probe 观测: ok=false, reason=timeout"
             )
         items.append({
             "index": i,
             "type": "sqli" if i % 4 == 0 else "xss",
             "url": f"http://127.0.0.1:8090/item{i}?q=1",
             "param": "q",
-            "payload": f"' OR 1=1--",
+            "payload": "' OR 1=1--",
             "evidence": evidence,
             "truth": truth,
         })

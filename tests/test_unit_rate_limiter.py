@@ -5,7 +5,6 @@
 import asyncio
 import time
 
-import pytest
 
 from vulnclaw.ai.v100.rate_limiter import AdaptiveRateLimiter
 

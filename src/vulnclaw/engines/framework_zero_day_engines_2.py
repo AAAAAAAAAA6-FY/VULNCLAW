@@ -76,7 +76,7 @@ class ShiroRememberMeEngine(BaseEngine):
                         'payload': 'rememberMe=deadbeef',
                         'type': 'Shiro框架-rememberMe指纹(deleteMe)',
                         'severity': 'Medium', 'ai_verdict': '中', 'confidence': 'high',
-                        'evidence': f'注入无效 rememberMe Cookie 后，响应 Set-Cookie 回 `rememberMe=deleteMe` '
+                        'evidence': '注入无效 rememberMe Cookie 后，响应 Set-Cookie 回 `rememberMe=deleteMe` '
                                     '—— Apache Shiro 框架暴露，存在 CVE-2016-4437 反序列化风险面',
                         'status_code': status2,
                         'recommendation': '升级 Shiro 至安全版本并更换强随机密钥',

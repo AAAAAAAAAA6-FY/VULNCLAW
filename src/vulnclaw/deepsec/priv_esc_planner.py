@@ -19,7 +19,7 @@
   5. 代码与日志不含 emoji（Windows GBK 控制台安全）。
 """
 import json
-from typing import Dict, List, Optional
+from typing import Dict, List
 
 from vulnclaw.core.danger_guard import guard as _default_guard
 from vulnclaw.core.logger import logger

@@ -43,7 +43,7 @@ import time
 from dataclasses import dataclass, asdict
 from typing import Dict, List, Optional, Tuple
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.tool_registry import run_tool, load_tool_config, resolve_tool_path
 
 # 缓存已申请的域名，避免同一 agent 反复申请
@@ -771,7 +771,7 @@ class OOBChannel:
             return None
         try:
             tag = secrets.token_hex(4)
-            sf = os.path.join(tempfile.gettempdir(), f"itsh_{tag}.yaml")
+            sf = os.path.join(tempfile.gettempdir(), f"itsh_{tag}.yaml")  # noqa: F841 - 赋值用于触发副作用或保留调试线索
             ps = os.path.join(tempfile.gettempdir(), f"itsh_{tag}_payload.txt")
             server_note = f" (server={_OOB_INTERACTSH_SERVER})" if _OOB_INTERACTSH_SERVER else ""
             logger.info(f"[OOB] 注册 interactsh 域名{server_note}")
@@ -813,7 +813,7 @@ class OOBChannel:
                     with open(path, encoding="utf-8", errors="replace") as f:
                         candidates.append(f.read()[:2000])
                 except OSError:
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
         for text in candidates:
             m = _OAST_DOMAIN_RE.search(text or "")
             if m:
@@ -1108,7 +1108,7 @@ class OOBChannel:
             try:
                 proc.terminate()
             except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
         self._itsh_proc = None
 
     async def aclose(self) -> None:
@@ -1118,7 +1118,7 @@ class OOBChannel:
             try:
                 await self._itsh_reader_task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
             self._itsh_reader_task = None
         self._kill_itsh_sync()
 

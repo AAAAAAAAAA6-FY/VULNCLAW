@@ -20,7 +20,6 @@ from aiohttp.test_utils import TestServer
 
 from vulnclaw.engines.http_engines import HostHeaderEngine, OpenRedirectEngine
 from vulnclaw.engines.net_engines import GraphQLEngine, SSRFEngine
-from vulnclaw.core.settings import settings
 from vulnclaw.engines.auth_engines import JWTEngine
 from vulnclaw.engines.web_engines import (
     CMDIEngine,
@@ -673,7 +672,7 @@ async def test_nosql_detected_under_param_reorder(p1_base, session):
     eng.max_payloads = 8
     t0 = time.monotonic()
     # parsed_query 里 q 不是第一个参数 → 检验引擎不依赖"参数位置"
-    r = await eng.check("a=1&b=2&q=1", "q", _normal(), "a=1&b=2&q=1", session)
+    r = await eng.check("a=1&b=2&q=1", "q", _normal(), "a=1&b=2&q=1", session)  # noqa: F841 - 赋值用于触发副作用或保留调试线索
     # 直接打真实端点
     r2 = await eng.check(f"{p1_base}/p1/nosql?a=1&q=1", "q", _normal(), "a=1&q=1", session)
     assert r2, f"NoSQL 未检出真实注入（FN, 参数顺序）: {r2}"

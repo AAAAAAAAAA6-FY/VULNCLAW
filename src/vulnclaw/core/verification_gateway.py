@@ -678,7 +678,10 @@ def build_verified_sarif(findings: list[dict], gateway_version: str = GATEWAY_VE
                 "physicalLocation": {"artifactLocation": {"uri": str(f.get("url", ""))}},
             }],
             "properties": {
-                "verified": f.get("status") == "verified",
+                # 2026-09-18 修复（F601）：此处原键名 "verified" 与下方 G 组规范字段
+                # "verified": bool(f.get("verified")) 重复 ⇒ 一直是后者覆盖前者。
+                # 派生值改名为 status_verified 予以保留，既有读取方行为不变。
+                "status_verified": f.get("status") == "verified",
                 "status": f.get("status"),
                 "confidence": f.get("confidence"),
                 "signals": f.get("signals", []),

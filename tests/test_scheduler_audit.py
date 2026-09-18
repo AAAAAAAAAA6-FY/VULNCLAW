@@ -385,8 +385,8 @@ class TestParamMapIndexedGc:
         async def _main():
             q = SmartTaskQueue(max_size=2)
             a = await q.add_task(_t(engine="a", param="p"), priority=1)
-            b = await q.add_task(_t(engine="b", param="q"), priority=5)
-            c = await q.add_task(_t(engine="c", param="r"), priority=9)  # 淘汰 a
+            b = await q.add_task(_t(engine="b", param="q"), priority=5)  # noqa: F841 - 赋值用于触发副作用或保留调试线索
+            c = await q.add_task(_t(engine="c", param="r"), priority=9)  # 淘汰 a  # noqa: F841 - 赋值用于触发副作用或保留调试线索
             assert a not in q._pending_tasks
             for k in ("p", "q", "r"):
                 for tid in q._param_task_map.get(k, []):

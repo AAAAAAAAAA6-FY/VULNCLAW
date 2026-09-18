@@ -588,7 +588,7 @@ class SQLMapWrapper:
                 else:
                     _lines = stdout.splitlines()
                     _idx = next(
-                        (i for i, l in enumerate(_lines) if l.strip() == line),
+                        (i for i, l in enumerate(_lines) if l.strip() == line),  # noqa: E741 - 沿用既有变量名
                         -1,
                     )
                     for _nxt in _lines[_idx + 1:]:

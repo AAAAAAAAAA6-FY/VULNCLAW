@@ -9,9 +9,7 @@
   - D3 sigma 分档（实锤高优先 / pending_review 降档）
 """
 import asyncio
-from types import SimpleNamespace
 
-import pytest
 
 from vulnclaw.ai.v100.phases import phases_executor as pe
 from vulnclaw.ai.v100.phases import phases_report as pr

@@ -5,7 +5,6 @@
 - export_pdf：优先 weasyprint / reportlab（可选依赖）；未装时优雅降级返回 None 不抛错
 """
 import csv
-import importlib.util
 import io
 
 import pytest

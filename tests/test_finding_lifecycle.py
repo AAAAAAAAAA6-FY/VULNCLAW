@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """SP10 finding 生命周期台账测试。"""
-import json
 
-import pytest
 
 from vulnclaw.core import finding_lifecycle as fl
 

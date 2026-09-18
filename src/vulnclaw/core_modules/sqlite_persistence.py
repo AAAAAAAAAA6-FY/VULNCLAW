@@ -23,7 +23,6 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import PROJECT_CACHE_DIR
 
 CHECKPOINT_VERSION = 1

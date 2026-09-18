@@ -27,7 +27,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .state import AppState, StateMachine, Transition
+from .state import StateMachine, Transition
 from .values import DEFAULT_WINDOW, Sym
 
 __all__ = ["Goal", "Path", "ExplorationResult", "explore", "best_path", "render_plan"]

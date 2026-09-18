@@ -13,11 +13,9 @@
 """
 
 import asyncio
-import random
 import re
 import secrets
-import time
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Optional, Tuple
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.utils import build_attack_url, async_get, async_post

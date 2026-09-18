@@ -12,7 +12,7 @@
 用法：
     python scripts/test_coverage_audit.py
 输出：
-    docs/TEST_GAP.md
+    docs/reports/TEST_GAP.md
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / "tests"
 SRC = ROOT / "src" / "vulnclaw"
-OUT = ROOT / "docs" / "TEST_GAP.md"
+OUT = ROOT / "docs" / "reports" / "TEST_GAP.md"
 FIXTURES = ROOT / "tests" / "fixtures" / "engines"
 
 # 关键模块（安全/正确性敏感，必须有测试覆盖）
@@ -281,11 +281,11 @@ def main() -> int:
     lines = [
         "# 测试覆盖盘点与 gap 报告（I.3）",
         "",
-        f"> 由 `scripts/test_coverage_audit.py` 生成，**只盘点不自动补测**。",
-        f"> 统计口径：测试函数 = `tests/test_*.py` 中以 `test_` 开头的函数；",
-        f"> 引擎覆盖 = 引擎注册名是否在任何测试文件中被提到（粗略但足以定位 gap）。",
-        f"> 注意：这里统计静态引擎定义；继承名称、模块常量名称或动态注册可能不在 "
-        f"静态表中。运行时实例化/启用数量以扫描报告的 `engine_inventory` 为准。",
+        "> 由 `scripts/test_coverage_audit.py` 生成，**只盘点不自动补测**。",
+        "> 统计口径：测试函数 = `tests/test_*.py` 中以 `test_` 开头的函数；",
+        "> 引擎覆盖 = 引擎注册名是否在任何测试文件中被提到（粗略但足以定位 gap）。",
+        "> 注意：这里统计静态引擎定义；继承名称、模块常量名称或动态注册可能不在 "
+        "静态表中。运行时实例化/启用数量以扫描报告的 `engine_inventory` 为准。",
         "",
         f"- 测试文件：**{len(files)}** 个",
         f"- 测试函数：**{total}** 个",
@@ -352,7 +352,7 @@ def _parse_args():
     ap = argparse.ArgumentParser(description="测试覆盖盘点（I.3）")
     ap.add_argument(
         "--stdout-only", action="store_true",
-        help="只打印统计，不写 docs/TEST_GAP.md（文档清理期间避免重建已删除的报告）",
+        help="只打印统计，不写 docs/reports/TEST_GAP.md（文档清理期间避免重建已删除的报告）",
     )
     return ap.parse_args()
 

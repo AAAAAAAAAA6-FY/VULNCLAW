@@ -5,7 +5,6 @@
 # Licensed under GNU Affero General Public License v3.0 or later.
 
 """A1 状态机 + 路径探索器回归测试（hermetic：零网络、零 LLM、纯确定性）。"""
-import pytest
 
 from vulnclaw.engines.symbolic import IntInterval, LinCmp, LinExpr, Sym
 from vulnclaw.engines.symbolic.executor import (

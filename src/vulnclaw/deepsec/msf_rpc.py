@@ -27,7 +27,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
 
 try:
@@ -225,7 +225,7 @@ class MsfRpcClient:
         try:
             await self._call("session.stop", str(session_id))
         except Exception:  # noqa: BLE001
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
 
 
 def suggest_module(finding: Dict, tech_stack: Optional[List[str]] = None) -> Optional[str]:

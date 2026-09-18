@@ -74,7 +74,7 @@ class LessonStore:
 
     def has_false_positive(self, target_hash: str, vuln_type: str) -> bool:
         return any("误报" in l.reason or "false_positive" in l.reason
-                   for l in self.query(target_hash, vuln_type))
+                   for l in self.query(target_hash, vuln_type))  # noqa: E741 - 沿用既有变量名
 
 
 # 便捷单例

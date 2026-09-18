@@ -2,7 +2,6 @@
 # -*- coding: utf-8 -*-
 """B2：L3 差分不变量引擎单测（标准库微型靶场，零外部请求）。"""
 import asyncio
-import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import parse_qsl, urlparse

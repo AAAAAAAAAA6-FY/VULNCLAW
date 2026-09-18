@@ -17,7 +17,6 @@
 
 import json
 import re
-import shutil
 import os
 from urllib.parse import urlparse
 

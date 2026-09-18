@@ -6,7 +6,6 @@
 输出格式支持 .py / .html / .sh。
 """
 import argparse
-import datetime
 import hashlib
 import json
 import os

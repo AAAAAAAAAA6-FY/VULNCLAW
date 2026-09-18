@@ -161,13 +161,16 @@ __all__ = [
     "DualSessionOracleEngine",
 ]
 
-from vulnclaw.engines.llm_security_engines import LLMInjectionEngine, LLMAgentInjectionEngine
+# ⚠️ 本段 import 是**注册必需**，不是"未使用"：下方 ENGINE_REGISTRY 由 globals() 汇总，
+# 只有在此 import 过的引擎类才会进注册表（2026-09-16 曾因漏 import 导致运行时 86 vs 注册表 83）。
+# 因此 ruff 的 F401 在此属**误报**，逐条显式豁免（2026-09-18）。
+from vulnclaw.engines.llm_security_engines import LLMInjectionEngine, LLMAgentInjectionEngine  # noqa: F401
 # 2026-09-16：补全注册表缺口。ENGINE_REGISTRY 只收录**本文件 import 过**的引擎类，
 # 以下 3 个引擎原先未在此 import → 注册表缺 3 项（运行时 86 vs 注册表 83）→
 # core/cost_model.py（引擎→请求代价画像按 registry 的 name 对齐）会为它们走兜底画像。
-from vulnclaw.engines.exposure_fingerprint_engine import ExposureFingerprintEngine
-from vulnclaw.engines.metamorphic_engines import MetamorphicEngine
-from vulnclaw.engines.sequence_engines import SequenceChainEngine
+from vulnclaw.engines.exposure_fingerprint_engine import ExposureFingerprintEngine  # noqa: F401
+from vulnclaw.engines.metamorphic_engines import MetamorphicEngine  # noqa: F401
+from vulnclaw.engines.sequence_engines import SequenceChainEngine  # noqa: F401
 
 
 # ============ P0-3：统一引擎注册表（自动汇总 + 可达性自检辅助） ============

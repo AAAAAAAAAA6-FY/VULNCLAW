@@ -75,7 +75,6 @@ if sys.platform.startswith("win"):
 del _HERE, _PROJECT_ROOT, _RT, _sub, _k, _v, _name, _stream
 
 # ===== REAL business imports start BELOW this line =====
-from pathlib import Path  # noqa: E402
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:

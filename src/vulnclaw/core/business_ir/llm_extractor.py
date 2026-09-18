@@ -20,7 +20,7 @@ LLM 只做四件事（其余一律不允许，防止幻觉污染 A1 的判定输
 import asyncio
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 from vulnclaw.core.logger import logger
 

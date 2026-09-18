@@ -1559,7 +1559,7 @@ class CachePoisonEngine(BaseEngine):
             if isinstance(resp2, tuple):
                 status2, text2, resp_headers2 = resp2
             else:
-                status2 = resp2.status
+                status2 = resp2.status  # noqa: F841 - 赋值用于触发副作用或保留调试线索
                 text2 = await resp2.text()
                 resp_headers2 = dict(resp2.headers)
 

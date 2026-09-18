@@ -499,4 +499,4 @@ async def _generate_report(self) -> Dict:
     report = apply_lifecycle(report)
     return report
 __all__ = ['_generate_report']
-from typing import Dict
+from typing import Dict  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import

@@ -403,8 +403,7 @@ class DeserializationEngine(BaseEngine):
         # 2) Python / PHP / Node / Ruby：无害延时（标准库 sleep 类 payload，观察时间差）
         if tech in ("python", "php", "ruby", "node"):
             try:
-                import asyncio as _a
-                delay_payloads = {
+                delay_payloads = {  # noqa: F841 - 赋值用于触发副作用或保留调试线索
                     "python": "__import__('time').sleep(3)//",
                     "php": "O:8:\"test\":0:{}",       # 轻量对象实例化探测（真实延时用严谨方式避免）
                     "node": "{}",

@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """方向5 本地规则集市：导入校验/去重/排名/回灌/导出。"""
-import json
 
 from vulnclaw.growth import rule_bazaar as rb
 

@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """C4-C10 三档分级单测：verdict = confirm / likely / suspicious。"""
-import pytest
 
 from vulnclaw.ai.v100.orchestrator import V100Orchestrator
 

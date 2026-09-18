@@ -21,7 +21,6 @@
 
 import os
 import json
-import socket
 import time
 import subprocess
 import shutil
@@ -370,21 +369,13 @@ __all__ = ['alive_scan', 'port_scan']
 4. 优化工具调用异常捕获
 """
 
-import os
-import time
-import dns.resolver
-import concurrent.futures
-import random
-import json
-import aiohttp
-import asyncio
-import subprocess
-import requests
-import uuid
-from concurrent.futures import ThreadPoolExecutor
-from vulnclaw.core.utils import get_tool_path
-from vulnclaw.core.logger import logger
-from vulnclaw.core.settings import settings, TMP_DIR
+import dns.resolver  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import concurrent.futures  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import random  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import aiohttp  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import uuid  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.utils import get_tool_path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.settings import settings  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -892,15 +883,12 @@ __all__ = ['get_subdomains', 'get_subdomains_async']
 3. 内置扫描改用异步 socket（asyncio.open_connection）
 4. 增加超时控制
 """
-import shutil
-import asyncio
-import tempfile
-import os
-import re
-from typing import Any, Dict, List, Optional, Set
+import tempfile  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import re  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from typing import Dict, List  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-from vulnclaw.core.logger import logger
-from vulnclaw.core.settings import settings
+from vulnclaw.core.settings import settings  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 class PortScanner:
@@ -1241,15 +1229,8 @@ __all__ = ['PortScanner', 'port_scan', 'port_scan_detailed', 'banner_grab']
 端点自动收集器 - 整合子域名爬取、历史数据、JS端点，统一去重
 修复：保留 .json/.xml 等标准 API 后缀
 """
-import asyncio
-import subprocess
-import json
-import re
-import shutil
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import urljoin, urlparse, urlunparse  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-from vulnclaw.core.logger import logger
-from vulnclaw.core.tool_registry import run_tool, tool_available
 
 # ============================================================
 # E3.3: 纯 HTTP 兜底爬虫——零外部工具依赖（方案③）

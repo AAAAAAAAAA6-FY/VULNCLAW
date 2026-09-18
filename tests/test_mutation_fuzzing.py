@@ -24,7 +24,7 @@ import posixpath
 import sys
 import time
 from html import escape as _html_escape
-from urllib.parse import parse_qsl, quote, unquote, urlparse
+from urllib.parse import parse_qsl, unquote, urlparse
 
 import pytest
 import pytest_asyncio

@@ -6,13 +6,8 @@ Sprint 3 验收测试骨架。
 运行: pytest tests/test_sprint3.py -v --tb=short
 """
 
-import asyncio
-import json
-import os
 import sys
-import tempfile
 from pathlib import Path
-from unittest.mock import patch, MagicMock, AsyncMock
 
 import pytest
 

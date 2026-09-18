@@ -23,12 +23,12 @@ if sys.platform.startswith("win"):
     for _n in ("stdout", "stderr"):
         _s = getattr(sys, _n)
         try:
-            if hasattr(_s, "reconfigure"): _s.reconfigure(encoding="utf-8", errors="replace"); continue
-        except Exception: pass  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            if hasattr(_s, "reconfigure"): _s.reconfigure(encoding="utf-8", errors="replace"); continue  # noqa: E702, E701 - 保持单行紧凑写法
+        except Exception: pass  # noqa: BLE001, E701 - T15: 容错路径，单点异常不得中断主流程
         if hasattr(_s, "buffer"):
             try:
                 setattr(sys, _n, _io.TextIOWrapper(_s.buffer, encoding="utf-8", errors="replace", line_buffering=True))
-            except Exception: pass  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception: pass  # noqa: BLE001, E701 - T15: 容错路径，单点异常不得中断主流程
     os.environ.setdefault("TQDM_DISABLE", "1")
 
 # 4. 屏蔽上次扫描残留的 .env 配置（ALLOWED_SCOPE/PROXY）对测试的影响：
@@ -36,7 +36,7 @@ if sys.platform.startswith("win"):
 os.environ["ALLOWED_SCOPE"] = ""
 os.environ["PROXY"] = ""
 
-import pytest
+import pytest  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)

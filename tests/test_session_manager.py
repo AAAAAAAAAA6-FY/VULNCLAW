@@ -211,9 +211,8 @@ class TestBridgeAuthSync:
     @pytest.mark.asyncio
     async def test_sync_extracts_auth_cookies(self, tmp_path, monkeypatch):
         from vulnclaw.core.auth.session_manager import (
-            SessionManager, _bridge_proxy_history_path,
+            SessionManager,
         )
-        import os
 
         hist = tmp_path / "proxy_history.jsonl"
         hist.write_text(
@@ -264,7 +263,6 @@ class TestBridgeAuthSync:
 
     @pytest.mark.asyncio
     async def test_sync_then_reload_updates_session(self, tmp_path, monkeypatch):
-        import os
         from vulnclaw.core.auth.session_manager import SessionManager
 
         hist = tmp_path / "proxy_history.jsonl"

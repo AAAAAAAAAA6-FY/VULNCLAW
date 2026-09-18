@@ -13,7 +13,7 @@ import json
 
 import pytest
 
-from vulnclaw.ai.tools import ReactToolLoop, TOOL_REGISTRY
+from vulnclaw.ai.tools import ReactToolLoop
 
 
 class _QueueLLM:
@@ -50,7 +50,6 @@ def loop_off(monkeypatch):
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_t09_1_multi_step_converges_to_conclusion(loop_on, monkeypatch):
-    from vulnclaw.ai import tools as aitools
 
     loop = ReactToolLoop(
         llm=_QueueLLM([

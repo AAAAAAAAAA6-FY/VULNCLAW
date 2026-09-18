@@ -57,7 +57,7 @@ def test_detect_vulnerable_multirole():
                    or "越权" in f.get("type", "") for f in findings)
         assert any("profile/2" in f.get("url", "") for f in findings)
     finally:
-        server.shutdown(); server.server_close()
+        server.shutdown(); server.server_close()  # noqa: E702 - 保持单行紧凑写法
 
 
 def test_correct_mode_no_false_positive():
@@ -67,7 +67,7 @@ def test_correct_mode_no_false_positive():
         findings = _scan_detect(base, mod.TOKENS["alice"])
         assert findings == [], f"正确版不应误报，实际检出: {findings}"
     finally:
-        server.shutdown(); server.server_close()
+        server.shutdown(); server.server_close()  # noqa: E702 - 保持单行紧凑写法
 
 
 def test_build_multi_role_sessions_closes_gap():
@@ -118,7 +118,7 @@ def test_scan_with_roles_runs_and_detects_with_verifier():
         assert any("IDOR" in f.get("type", "") or "越权" in f.get("type", "")
                    for f in findings), "多角色链路配验证器应能产出越权 finding"
     finally:
-        server.shutdown(); server.server_close()
+        server.shutdown(); server.server_close()  # noqa: E702 - 保持单行紧凑写法
 
 
 def test_scan_with_roles_needs_two_roles():

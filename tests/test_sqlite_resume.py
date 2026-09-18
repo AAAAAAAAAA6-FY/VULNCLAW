@@ -11,7 +11,6 @@
 """
 import time
 
-import pytest
 
 from vulnclaw.ai.v100.orchestrator import V100Orchestrator
 from vulnclaw.core_modules.sqlite_persistence import (

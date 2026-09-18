@@ -188,7 +188,7 @@ async def main() -> int:
     gate_pass = len(lfinds) == 0 or (gate["n_downgraded"] == len(lfinds) and gate["n_pending"] == len(lfinds))
 
     # 5) 度量表
-    total = len(hits)
+    total = len(hits)  # noqa: F841 - 赋值用于触发副作用或保留调试线索
     hit_n = len(hard_hit & HARD_REQUIRE)
     n_inv = sum((f.get("playbook") or {}).get("n_violations", 0) for f in lfinds)
     print()
@@ -197,7 +197,7 @@ async def main() -> int:
     print(f"  逻辑洞端点覆盖       : {len(covered)}/4  ({'PASS' if logic_pass else 'FAIL'})")
     print(f"  负样本误报           : {neg_total}  ({'PASS' if neg_total == 0 else 'FAIL'})")
     print(f"  收敛门未背书降级     : {gate['n_downgraded']}/{len(lfinds)}  ({'PASS' if gate_pass else 'FAIL'})")
-    inv_total = sum(getattr(b, "n_violations", None) is not None and 1 or 0 for b in books) if books else 0
+    inv_total = sum(getattr(b, "n_violations", None) is not None and 1 or 0 for b in books) if books else 0  # noqa: F841 - 赋值用于触发副作用或保留调试线索
     print(f"  不变量违反候选/剧本  : {n_inv}/{len(books)} 差分证实（黑盒，符号证明 NA）")
     print(f"  总耗时               : {time.time() - t0:.1f}s")
     print("=" * 40)

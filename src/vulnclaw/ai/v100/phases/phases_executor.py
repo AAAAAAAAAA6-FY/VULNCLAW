@@ -12,7 +12,7 @@ import ast
 import json
 import re
 from typing import Any, Dict, List, Optional
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.scanner import safe_request, get_engine_by_name
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import cap, get_tool_path, vuln_category
@@ -27,6 +27,76 @@ from vulnclaw.core.http_client import url_in_scope, parse_scope
 # ============================================================
 # D 方案: 引擎目标域硬约束 + 粘滞剔除簿记（2026-09-08）
 # ============================================================
+async def _ai_reshuffle_engines(self, processed: int) -> None:
+    """P6-4/AI 层3：扫描中途 AI 动态重选 —— 每 N 个任务看一次中间结果，
+    用 glm-4-flash 决定停哪些引擎 / 增强哪些，结果写入 _ai_engine_blacklist。
+
+    fail-safe：连不上/超时/解析错误 → 保持现状，不影响扫描主线。
+    当前执行器按引擎名黑名单消费（见 _run_one_task 顶部），不改入队侧。
+    """
+    if not getattr(settings, "ai_reshuffle_enabled", True):
+        return
+    try:
+        from vulnclaw.ai.core import get_llm_client
+        client = get_llm_client()
+    except Exception:  # noqa: BLE001
+        return
+    # 收集本阶段命中统计（引擎名 → finding 数）
+    findings_by_engine: Dict[str, int] = {}
+    for f in list(getattr(self, "findings", []) or []):
+        eng = f.get("engine") or f.get("type") or ""
+        if eng:
+            findings_by_engine[eng] = findings_by_engine.get(eng, 0) + 1
+    waf_blocks = getattr(self, "_waf_blocks", 0)
+    # T12: 收口到注册表（reshuffle.engines / .system），逐字保留、只换引用。
+    from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
+
+    prompt = _rof(
+        "reshuffle.engines",
+        "你是渗透测试战术顾问。扫描中途，根据当前统计微调引擎策略。\n"
+        "\n"
+        "已处理: {processed} 个任务\n"
+        "各引擎命中: {engine_hits}\n"
+        "WAF拦截次数: {waf_blocks}\n"
+        "\n"
+        "请判断：\n"
+        "1. 哪些引擎该停（连续无命中/被WAF拦截，做无用功）\n"
+        "2. 哪些引擎该加资源（已有命中的引擎深挖变种）\n"
+        "\n"
+        "只输出JSON，不要任何其他文字：\n"
+        '{"stop_engines": ["x", "y"], "boost_engines": ["a", "b"], "reason": "一句话"}\n'
+        "若不足以判断，输出 {}",
+        processed=processed,
+        engine_hits=json.dumps(findings_by_engine, ensure_ascii=False) or '尚无命中',
+        waf_blocks=waf_blocks,
+    )
+    try:
+        result = await asyncio.wait_for(
+            client.ask(
+                prompt,
+                system=_rof("reshuffle.engines.system", "只输出JSON，不要任何其他文字。"),
+                temperature=0.1, max_tokens=200, task_type="plan",
+                force_json=True,
+            ),
+            timeout=5.0,
+        )
+        text = result if isinstance(result, str) else str(result)
+        data = json.loads(text.strip().lstrip("```json").rstrip("```").strip())
+        stop = data.get("stop_engines", []) or []
+        boost = data.get("boost_engines", []) or []
+        blacklist = set(getattr(self, "_ai_engine_blacklist", set()))
+        for eng in stop:
+            blacklist.add(str(eng))
+        self._ai_engine_blacklist = blacklist
+        if stop or boost:
+            logger.info(
+                f"🎯 [AI动态] 停止={stop} 增强={boost} | {data.get('reason', '')}"
+            )
+    except Exception:  # noqa: BLE001 - 增强项异常不影响扫描
+        logger.debug("suppressed exception (ai reshuffle)")
+        return
+
+
 def _engine_task_target_allowed(self, task) -> tuple:
     """D2: 引擎任务目标域硬约束（fail-closed）。
 
@@ -340,7 +410,7 @@ async def _execute_with_limiting(self):
                 try:
                     await self.task_queue.complete_task(task_id, success=False)
                 except Exception:  # noqa: BLE001
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
                 continue
             # 并发安全计数 + 每 10 次日志
             async with count_lock:
@@ -465,11 +535,11 @@ async def _execute_with_limiting(self):
                             await self.task_queue.complete_task(_tid, success=False)
                             _reaped += 1
                         except Exception:  # noqa: BLE001
-                            logger.debug("suppressed exception (core audit)")
+                            audit_suppressed()
                         try:
                             self._task_pick_ts.pop(_tid, None)
                         except Exception:  # noqa: BLE001
-                            logger.debug("suppressed exception (core audit)")
+                            audit_suppressed()
                     if _reaped:
                         logger.warning(
                             f"   🧹 [D1.3] 强制回收 {_reaped} 个滞留任务(>300s)，"
@@ -565,7 +635,7 @@ async def _execute_with_limiting(self):
                         try:
                             await self.task_queue.complete_task(_g_id, success=False)
                         except Exception:  # noqa: BLE001
-                            logger.debug("suppressed exception (core audit)")
+                            audit_suppressed()
                 n += await self.task_queue.fail_all_pending(
                     reason=f"宽限 {grace:.0f}s 结束", protect=False
                 )
@@ -596,74 +666,6 @@ async def _execute_with_limiting(self):
         spy.cancel()
     logger.info(f"   Execution complete: {processed} tasks")
 
-    async def _ai_reshuffle_engines(self, processed: int) -> None:
-        """P6-4/AI 层3：扫描中途 AI 动态重选 —— 每 N 个任务看一次中间结果，
-        用 glm-4-flash 决定停哪些引擎 / 增强哪些，结果写入 _ai_engine_blacklist。
-
-        fail-safe：连不上/超时/解析错误 → 保持现状，不影响扫描主线。
-        当前执行器按引擎名黑名单消费（见 _run_one_task 顶部），不改入队侧。
-        """
-        if not getattr(settings, "ai_reshuffle_enabled", True):
-            return
-        try:
-            from vulnclaw.ai.core import get_llm_client
-            client = get_llm_client()
-        except Exception:  # noqa: BLE001
-            return
-        # 收集本阶段命中统计（引擎名 → finding 数）
-        findings_by_engine: Dict[str, int] = {}
-        for f in list(getattr(self, "findings", []) or []):
-            eng = f.get("engine") or f.get("type") or ""
-            if eng:
-                findings_by_engine[eng] = findings_by_engine.get(eng, 0) + 1
-        waf_blocks = getattr(self, "_waf_blocks", 0)
-        # T12: 收口到注册表（reshuffle.engines / .system），逐字保留、只换引用。
-        from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
-
-        prompt = _rof(
-            "reshuffle.engines",
-            "你是渗透测试战术顾问。扫描中途，根据当前统计微调引擎策略。\n"
-            "\n"
-            "已处理: {processed} 个任务\n"
-            "各引擎命中: {engine_hits}\n"
-            "WAF拦截次数: {waf_blocks}\n"
-            "\n"
-            "请判断：\n"
-            "1. 哪些引擎该停（连续无命中/被WAF拦截，做无用功）\n"
-            "2. 哪些引擎该加资源（已有命中的引擎深挖变种）\n"
-            "\n"
-            "只输出JSON，不要任何其他文字：\n"
-            '{"stop_engines": ["x", "y"], "boost_engines": ["a", "b"], "reason": "一句话"}\n'
-            "若不足以判断，输出 {}",
-            processed=processed,
-            engine_hits=json.dumps(findings_by_engine, ensure_ascii=False) or '尚无命中',
-            waf_blocks=waf_blocks,
-        )
-        try:
-            result = await asyncio.wait_for(
-                client.ask(
-                    prompt,
-                    system=_rof("reshuffle.engines.system", "只输出JSON，不要任何其他文字。"),
-                    temperature=0.1, max_tokens=200, task_type="plan",
-                    force_json=True,
-                ),
-                timeout=5.0,
-            )
-            text = result if isinstance(result, str) else str(result)
-            data = json.loads(text.strip().lstrip("```json").rstrip("```").strip())
-            stop = data.get("stop_engines", []) or []
-            boost = data.get("boost_engines", []) or []
-            blacklist = set(getattr(self, "_ai_engine_blacklist", set()))
-            for eng in stop:
-                blacklist.add(str(eng))
-            self._ai_engine_blacklist = blacklist
-            if stop or boost:
-                logger.info(
-                    f"🎯 [AI动态] 停止={stop} 增强={boost} | {data.get('reason', '')}"
-                )
-        except Exception:  # noqa: BLE001 - 增强项异常不影响扫描
-            logger.debug("suppressed exception (ai reshuffle)")
-            return
 
 async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semaphore):
     """单任务完整生命周期（模型选择 → 限流 → 执行），整体受超时约束。
@@ -887,7 +889,7 @@ def _safe_parse_bundle_json(raw_response: str) -> List[Dict[str, Any]]:
             if isinstance(parsed, dict):
                 return [parsed]
         except (json.JSONDecodeError, TypeError):
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
         try:
             parsed = ast.literal_eval(candidate)
             if isinstance(parsed, list):
@@ -895,7 +897,7 @@ def _safe_parse_bundle_json(raw_response: str) -> List[Dict[str, Any]]:
             if isinstance(parsed, dict):
                 return [parsed]
         except (ValueError, SyntaxError, TypeError):
-            logger.debug("suppressed exception (core audit)")
+            audit_suppressed()
     results = []
     pattern = re.compile(
         r"(?:index|idx|\"index\"|'index')\s*[:=]\s*(\d+).*?"
@@ -1011,7 +1013,7 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
                     result, task.get("url") or self.target, str(task.get("param") or "")
                 ).get("chain_info")
             except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
     bundle_results = [item["result"] for item in local_results]
     # S1.2: 记录 bundle 首次执行结果（供 ReAct 深挖判断"本地判定模糊"）
     try:
@@ -1476,7 +1478,7 @@ async def _execute_cve_scan(self, task: Dict) -> Optional[Dict]:
                 from vulnclaw.modules.vuln_scanner.cve_nuclei import pick_workflow
                 _wf = pick_workflow(_tech)
             except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
         results = await asyncio.wait_for(
             run_nuclei_async(
                 target, severity="critical,high", timeout=120,
@@ -1516,7 +1518,7 @@ async def _execute_cve_scan(self, task: Dict) -> Optional[Dict]:
             if hasattr(self, "_nuclei_findings"):
                 self._nuclei_findings += 1
     except asyncio.TimeoutError:
-        logger.warning(f"🎯 [CVE任务] nuclei 专项扫描超时，跳过")
+        logger.warning("🎯 [CVE任务] nuclei 专项扫描超时，跳过")
     except Exception as e:  # noqa: BLE001
         logger.warning(f"🎯 [CVE任务] 执行异常（不影响主流程）: {e}")
     return None
@@ -1565,7 +1567,7 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
             try:
                 self._checkpoint.mark_task_done(engine_name, target, "")
             except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
     try:
         if engine_name == "info_leak":
             max_paths = task.get("max_paths", 150)  # 修复：使用传入的参数
@@ -1580,7 +1582,7 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                         try:
                             r["chain_info"] = annotate_chain_info(r, target, str(r.get("parameter", "") or "")).get("chain_info")
                         except Exception:  # noqa: BLE001
-                            logger.debug("suppressed exception (core audit)")
+                            audit_suppressed()
                     self._add_finding(r, engine_name)
                     logger.info(f"   🌐 {engine_name} 发现: {r.get('type')}")
                     if engine_name == "business_logic":
@@ -1663,7 +1665,7 @@ async def _maybe_sqlmap_confirm(result: Dict, target: str, param: str, dbms: str
             try:
                 result["poc"] = wrapper.generate_poc(result)
             except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
             # 实锤后做最小化数据提取（仅数据库指纹，证明可利用性，不导出业务数据）
             if getattr(settings, "sqli_sqlmap_extract", True):
                 try:
@@ -1774,7 +1776,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 try:
                     self._checkpoint.mark_task_done(engine_name, target, param)
                 except Exception:  # noqa: BLE001
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
         result = await asyncio.wait_for(
             engine.check(
                 url=target,
@@ -1834,7 +1836,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             try:
                 result = annotate_chain_info(result, target, param)
             except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (core audit)")
+                audit_suppressed()
             if 'role' in kwargs and 'response' in kwargs:
                 await self.context.store_role_response(
                     kwargs.get('role', 'default'),
@@ -1906,4 +1908,4 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             except Exception:  # noqa: BLE001
                 pass
         return None
-__all__ = ['_run_business_logic_scan', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_run_burp_scan', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_merge_react_findings', '_run_chain_router', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed']
+__all__ = ['_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_run_burp_scan', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_merge_react_findings', '_run_chain_router', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed']

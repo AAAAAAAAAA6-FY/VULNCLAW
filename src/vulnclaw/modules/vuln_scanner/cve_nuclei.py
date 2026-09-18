@@ -17,13 +17,13 @@ from typing import Dict, List, Optional
 # modules/tools.py
 """工具调用封装：Arjun、Nuclei、FFUF、Interactsh 等"""
 
-import asyncio
-import tempfile
-import os
-import json
-import time
+import asyncio  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import tempfile  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import json  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import time  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-from vulnclaw.core.logger import audit_suppressed, logger
+from vulnclaw.core.logger import audit_suppressed, logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 # ============================================================

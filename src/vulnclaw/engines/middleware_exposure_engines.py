@@ -19,7 +19,6 @@
 import re
 from typing import Dict, List, Optional, Tuple
 
-from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get
 from vulnclaw.engines.base import BaseEngine

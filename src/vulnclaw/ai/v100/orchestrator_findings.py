@@ -11,7 +11,7 @@
 """
 from typing import Dict
 
-from vulnclaw.core.logger import logger, audit_suppressed
+from vulnclaw.core.logger import audit_suppressed
 from vulnclaw.core.settings import settings
 
 

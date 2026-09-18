@@ -11,7 +11,7 @@
 用法：
     python scripts/engine_registry_check.py
 输出：
-    docs/engine_registry_matrix.md
+    docs/reports/engine_registry_matrix.md
 """
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ SRC = ROOT / "src" / "vulnclaw"
 ENG = SRC / "engines"
 INIT_PY = ENG / "__init__.py"
 TASKGEN = SRC / "ai" / "v100" / "phases" / "phases_taskgen.py"
-OUT = ROOT / "docs" / "engine_registry_matrix.md"
+OUT = ROOT / "docs" / "reports" / "engine_registry_matrix.md"
 
 
 def _read(p: Path) -> str:
@@ -206,7 +206,7 @@ def main() -> int:
     lines = [
         "# 引擎注册一致性矩阵（G.3）",
         "",
-        f"> 由 `scripts/engine_registry_check.py` 生成，**只核对不改注册**。",
+        "> 由 `scripts/engine_registry_check.py` 生成，**只核对不改注册**。",
         "> 三方：A 引擎类定义（`engines/*.py`）｜ B 导出（`engines/__init__.py`）｜ "
         "C 任务池（`phases_taskgen.py`）。",
         "> 注意：这里是静态注册矩阵；继承得到的名称、模块常量名称或动态注册可能不在 "

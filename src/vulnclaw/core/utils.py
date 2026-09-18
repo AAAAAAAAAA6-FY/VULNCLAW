@@ -1513,8 +1513,8 @@ def ensure_thirdparty_tools(auto_install: bool | None = None) -> tuple:
     logger.info(f"🛠️ [工具体检] 缺失 {len(missing)} 个第三方工具: {names}")
     if not auto:
         logger.info(
-            f"🛠️ [工具体检] TOOL_AUTO_INSTALL=false，跳过自动安装；可手动: "
-            f"python scan.py setup --download-thirdparty"
+            "🛠️ [工具体检] TOOL_AUTO_INSTALL=false，跳过自动安装；可手动: "
+            "python scan.py setup --download-thirdparty"
         )
         return 0, len(missing)
     if not _github_reachable() and not _mirror_reachable():
@@ -1657,9 +1657,9 @@ def download_thirdparty_tools(
     print("=" * 68)
     print(f"📊 下载完成：成功 {ok} / 失败 {fail}")
     if fail == 0:
-        print(f"✅ 全部就绪。现在可以直接： python scan.py scan -t https://example.com")
+        print("✅ 全部就绪。现在可以直接： python scan.py scan -t https://example.com")
     else:
-        print(f"ℹ️  失败项会自动降级；可重跑 setup --download-thirdparty（会只补缺失的，很快）。")
+        print("ℹ️  失败项会自动降级；可重跑 setup --download-thirdparty（会只补缺失的，很快）。")
         if not _tp_mirrors():
             print("   国内网络可在 .env 设 TOOL_DOWNLOAD_MIRRORS=https://gh-proxy.com/,https://ghproxy.net/ 启用镜像加速（逗号分隔多个）。")
     print("=" * 68)

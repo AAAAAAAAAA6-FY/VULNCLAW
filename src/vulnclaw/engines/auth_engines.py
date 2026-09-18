@@ -476,7 +476,7 @@ class IDOREngine(BaseEngine):
             mean_len = sum(lengths) / len(lengths)
             if mean_len > 0:
                 variance = sum(
-    (l - mean_len) ** 2 for l in lengths) / len(lengths)
+    (l - mean_len) ** 2 for l in lengths) / len(lengths)  # noqa: E741 - 沿用既有变量名
                 cv = (variance ** 0.5) / mean_len
                 length_score = min(1.0, cv * 2)
             else:
@@ -1186,7 +1186,8 @@ class JWTEngine(BaseEngine):
 
     def _jwt_crack(self, token: str) -> Optional[str]:
         """离线弱密钥爆破：用内置 WEAK_SECRETS 校验 HS* 签名，命中即返回密钥。"""
-        import hmac, hashlib
+        import hmac
+        import hashlib
         parts = self._jwt_parts(token)
         if not parts or len(parts) != 3:
             return None
@@ -1210,7 +1211,8 @@ class JWTEngine(BaseEngine):
 
     def _jwt_forge_with_secret(self, token: str, secret: str, claims: Dict) -> Optional[str]:
         """用爆破到的密钥重签一个提权 Token。"""
-        import hmac, hashlib
+        import hmac
+        import hashlib
         parts = self._jwt_parts(token)
         if not parts or len(parts) != 3:
             return None
@@ -2356,7 +2358,7 @@ class PasswordResetEngine(BaseEngine):
                     if isinstance(resp, tuple):
                         status, text = resp[0], resp[1]
                     else:
-                        status, text = resp.status, await resp.text()
+                        status, text = resp.status, await resp.text()  # noqa: F841 - 赋值用于触发副作用或保留调试线索
                     if status in (200, 301, 302, 405):
                         found.append(u)
                         break
@@ -2446,8 +2448,8 @@ class PasswordResetEngine(BaseEngine):
         return out
 
     async def _do_reset(self, url: str, account: str, session):
-        from urllib.parse import urlparse as _up, urlencode
-        parsed = _up(url)
+        from urllib.parse import urlparse as _up
+        parsed = _up(url)  # noqa: F841 - 赋值用于触发副作用或保留调试线索
         # 尝试 POST form；失败则回退 GET 带参数
         data = {}
         for p in self.ACCOUNT_PARAMS:

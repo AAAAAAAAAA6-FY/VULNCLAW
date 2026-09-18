@@ -8,7 +8,6 @@
   否则持久缓存会污染 P/R/F1 评测（eval_prf.py 依赖此开关）。
 """
 import os
-import time
 from pathlib import Path
 
 import pytest
@@ -101,6 +100,5 @@ class TestEvalIsolation:
         )
         if _SCRIPTS not in sys.path:
             sys.path.insert(0, _SCRIPTS)
-        import eval_prf  # noqa: F402  导入即触发 setdefault
         logging.disable(logging.NOTSET)  # 撤销 eval_prf 的全局日志抑制副作用
         assert os.environ.get("VULNCLAW_FFUF_CACHE") == "0"

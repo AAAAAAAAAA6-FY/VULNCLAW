@@ -9,7 +9,6 @@
       无回调不写字段；空 dict 不写；http 回调生成 curl；enrich_finding 链路。
 """
 
-import pytest
 
 from vulnclaw.engines.base import attach_oob_evidence, enrich_finding
 
@@ -61,7 +60,7 @@ class TestAttachOobEvidence:
         assert "oob_evidence" not in f or isinstance(f["oob_evidence"], dict)
 
     def test_query_interface_used(self, monkeypatch):
-        mod = _install_fake_oob(monkeypatch)
+        mod = _install_fake_oob(monkeypatch)  # noqa: F841 - 赋值用于触发副作用或保留调试线索
         f = attach_oob_evidence({"url": "http://t/x", "oob_token": "tok9"})
         oe = f.get("oob_evidence")
         assert oe and oe["token"] == "tok9"

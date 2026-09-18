@@ -16,7 +16,7 @@
 不引入第三方库，线程安全（RLock）。
 """
 import threading
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict
 
 
 class Container:

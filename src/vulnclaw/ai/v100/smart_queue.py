@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass, field
 
 from vulnclaw.ai.v100.bandit import ContextualBandit, key_from_task  # SP16.1
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import audit_suppressed, logger
 from typing import Dict, List, Optional, Tuple
 
 
@@ -198,7 +198,7 @@ class SmartTaskQueue:
                         if not self._param_task_map[_p0]:
                             self._param_task_map.pop(_p0, None)
                 except Exception:  # noqa: BLE001
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
                 task = PrioritizedTask(
                     _final_priority, time.time(), task_id, task_data, 0, 3
                 )
@@ -338,7 +338,7 @@ class SmartTaskQueue:
                         if not self._param_task_map[_p]:
                             self._param_task_map.pop(_p, None)
                 except Exception:  # noqa: BLE001
-                    logger.debug("suppressed exception (core audit)")
+                    audit_suppressed()
             if success:
                 self._stats["total_success"] += 1
             else:

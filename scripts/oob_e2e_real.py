@@ -13,7 +13,6 @@
 import asyncio
 import sys
 
-import aiohttp
 from aiohttp import web
 
 from vulnclaw.core.oob_channel import OOBChannel

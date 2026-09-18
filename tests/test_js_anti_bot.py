@@ -7,7 +7,7 @@
 """
 import asyncio
 
-from vulnclaw.ai.js_retriever import JSTriage, safe_for_sandbox
+from vulnclaw.ai.js_retriever import JSTriage
 from vulnclaw.ai.js_retriever.triage import (
     detect_anti_bot_features,
     eval_recipe_for_report,

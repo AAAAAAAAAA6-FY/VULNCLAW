@@ -33,7 +33,6 @@
 import argparse
 import asyncio
 import json
-import os
 import re
 import sys
 import threading
@@ -176,7 +175,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         print("=" * 60)
         print(f"  target : {base}")
-        print(f"  roles  : alice(id=1) / bob(id=2)")
+        print("  roles  : alice(id=1) / bob(id=2)")
         print(f"  mode   : {'正确版(负例)' if args.correct else '越权mock(正例)'}")
         if not args.correct:
             print("  finding: " + (findings[0]['type'] if findings else "<无>"))

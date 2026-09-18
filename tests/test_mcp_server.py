@@ -7,7 +7,6 @@
 import asyncio
 import json
 import time
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -213,7 +212,6 @@ class TestMCPJsonRpcHandler:
     @pytest.mark.asyncio
     async def test_scan_stop_running_cancels_task(self, handler, bus):
         """运行中任务：cancel 底层 Task 且不报错。"""
-        import vulnclaw.core.mcp_server as m
 
         scenario = {"cancelled": False}
         started = asyncio.Event()

@@ -16,14 +16,15 @@ import os
 os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 import sys
 sys.dont_write_bytecode = True
-import asyncio
-import json
-import re
-from datetime import datetime
-from pathlib import Path
-from typing import Optional
+import json  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import re  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from datetime import datetime  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from pathlib import Path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+# Dict 用于多处签名/结构化字段注解（2026-09-18 补齐：此前缺失，py3.11/3.12 下
+# 注解求值会抛 NameError；本机 py3.14 有 PEP 649 延迟注解故未暴露 —— 与 List 同型）
+from typing import Dict, Optional  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-from vulnclaw.core.logger import logger
+from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
 class TutorialGenerator:
@@ -240,7 +241,7 @@ class TutorialGenerator:
                 md += f"- Payload: `{f['payload'][:100]}`\n"
             md += "\n"
 
-        md += f"## 4. 漏洞验证\n\n"
+        md += "## 4. 漏洞验证\n\n"
         md += f"- 总计: {verify.get('total', 0)}\n"
         md += f"- 已验证: {verify.get('verified', 0)}\n"
         md += f"- 误报过滤: {verify.get('false_positives', 0)}\n\n"
@@ -249,7 +250,7 @@ class TutorialGenerator:
         for chain in exploit.get("chains", []):
             md += f"- {chain}\n"
 
-        md += f"\n## 6. 修复建议\n\n"
+        md += "\n## 6. 修复建议\n\n"
         for i, f in enumerate(findings, 1):
             if f.get("remediation"):
                 md += f"### #{i} 修复建议\n{f['remediation']}\n\n"

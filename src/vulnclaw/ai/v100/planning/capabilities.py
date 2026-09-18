@@ -21,7 +21,7 @@
 来源三路（与 §28.4 一致）：① IR endpoints ② IR transitions ③ 已有 findings。
 **只读优先**：写动作 `side_effect=True`，默认不进规划（需显式允许）。
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 __all__ = [

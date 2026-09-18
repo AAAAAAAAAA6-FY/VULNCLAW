@@ -11,7 +11,6 @@
     [E2E] PASS — 签名前置链路可用（K.3 症状成立）
 """
 import base64
-import json
 import subprocess
 import sys
 import time

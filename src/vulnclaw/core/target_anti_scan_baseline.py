@@ -15,7 +15,7 @@ import math
 import re
 import uuid
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Optional
 
 import aiohttp
 
@@ -129,7 +129,7 @@ async def detect_anti_scan_baseline(
                     _probe(p), timeout=18,
                 )
                 txt = await resp.text()
-                status = resp.status
+                status = resp.status  # noqa: F841 - 赋值用于触发副作用或保留调试线索
                 u, l_, pp = _count_features(txt)
                 max_u = max(max_u, u)
                 max_l = max(max_l, l_)

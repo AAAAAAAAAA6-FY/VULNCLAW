@@ -381,7 +381,10 @@ class ScanContext:
         links_count = sum(len(v) for v in self.url_graph.values() if isinstance(v, set))
         params_count = sum(len(v) for v in self.param_index.values() if isinstance(v, set))
         return {
-            "total_urls": len(self._responses),
+            # 2026-09-18 修复（F601）：此处原键名也是 "total_urls"，与下方 self.total_urls 重复
+            # ⇒ 后者覆盖前者，len(self._responses) 的值被静默丢弃。改名为语义准确的
+            # responses_count（新增键，不改变任何既有读取方的行为）。
+            "responses_count": len(self._responses),
             "links_count": links_count,
             "params_count": params_count,
             "sensitive_leaks": len(self.sensitive_leaks),

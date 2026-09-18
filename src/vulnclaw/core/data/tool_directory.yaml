@@ -41,7 +41,23 @@ tools:
     danger: guarded
   trivy:
     capability: sast
+    # ⚠️ 2026-09-18 修正：下载条目原写 ver=0.59.1 —— 该 tag **只发布源码包、无二进制资产**
+    # （实测 releases/expanded_assets/v0.59.1 仅返回 archive/refs/tags/*），
+    # 于是下载恒定 404、二进制长期缺失（--probe 报 MISSING）。
+    # 改用 v0.74.0（实测存在 trivy_0.74.0_windows-64bit.zip）→ 已下载成功，
+    # `trivy --version` 实测 RC=0 / Version 0.74.0。
+    ver: "0.74.0"
     danger: safe
+  commix:
+    capability: cross_check
+    danger: guarded
+    # 2026-09-18 补录（"声明 ≠ 接线"清单扫描发现）：由
+    # modules/vuln_scanner/cross_verify.py::_run_commix 经 run_tool("commix") 直调 ——
+    # CMDi 类 finding 的开源二次对照（cross_check_enabled 默认 True）。
+    # 此前它**不在任何清单**（治目/tools.yaml/tools_auto/AI specs 全无）⇒
+    # tool_available("commix") 恒 False ⇒ 该对照从未真正执行过（与 arjun 同型）。
+    # 现状：二进制未安装（Python 脚本型工具，Windows 需 pip/git 安装），
+    # 属"已接线但二进制缺失"，fail-open 跳过，不影响主流程。
   gitleaks:
     capability: secret_scan
     danger: safe
@@ -113,13 +129,10 @@ tools:
   # ---- 2026-09-17 补录（第二批）：实测「二进制存在且可用、但治理目录缺声明」的 4 个 ----
   # 判定依据：用 core/tool_registry.tool_available() 实测为 True（与 run_tool 解析口径一致），
   # 但既不在此目录、也不在 ai/tools.py 的 AI 工具表里 —— 属"可调用但无人调用"的孤儿。
-  dirsearch:
-    capability: dir_brute
-    danger: safe
-    # ver 暂缺（如实）：目录型 Python 分发，非 _TOOLS 下载清单安装，且本机
-    # `python dirsearch.py --version` 直接 Traceback（该版本与本机 Python 3.14 不兼容），
-    # 无法实测确认 → 宁可不填也不编造。
-    # 实测路径 thirdparty/dirsearch/dirsearch.py（_build_command 会自动前插解释器）。
+  # ⚠️ 2026-09-18 移除 dirsearch 声明：实测 `thirdparty/dirsearch/` **目录不存在**
+  # （递归搜索 thirdparty 也无任何 dirsearch 入口）。此前（第 68 轮）补录时记录
+  # 为"入口 thirdparty/dirsearch/dirsearch.py"——该判断与磁盘实况不符。
+  # 现状：既无二进制/脚本、也无调用点，属"纸面声明"→ 按治理纪律移除（而非留空壳）。
   rustscan:
     capability: port_scan
     danger: guarded
@@ -186,6 +199,11 @@ tools:
 #     ③ 结果解析对得上该工具真实输出结构
 #   回归测试见 tests/test_tool_wiring_regressions.py。
 capabilities:
+  # 交叉验证层（cross_verify.py 的 CMDi 开源二次对照）；commix 未安装时
+  # raise 不了降级——该层本身 fail-open（工具缺失/失败一律保留引擎原判定）。
+  cross_check:
+    candidates: [commix]
+    builtin_fallback: none
   endpoint_discovery:
     candidates: [waybackurls, gau, gospider, katana, rad]
     builtin_fallback: crawler_bfs            # modules/recon 同源 BFS 爬虫
@@ -206,9 +224,10 @@ capabilities:
     candidates: [nuclei]
     builtin_fallback: none
   dir_brute:
-    candidates: [ffuf, dirsearch]
+    candidates: [ffuf]
     builtin_fallback: none
-    # 2026-09-17：原为 [ffuf, gobuster, dirbuster] → 移除零调用的后两者 → 补 dirsearch。
+    # 2026-09-18：dirsearch 已移除（实测 thirdparty/dirsearch/ 不存在）→ 候选链收敛为 ffuf。
+    # 2026-09-17：原为 [ffuf, gobuster, dirbuster] → 移除零调用的后两者。
     # 注意——`core/mcp_server.SCANNER_UA_PATTERNS` 里的 "gobuster"/"dirbuster"
     # 是**识别他人扫描**用的 UA 特征串，与工具集成无关，保持不变。
   port_scan:

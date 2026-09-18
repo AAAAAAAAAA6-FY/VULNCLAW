@@ -25,7 +25,6 @@ import base64
 import fnmatch
 import json
 import os
-import pickle
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -681,7 +680,7 @@ class TestDegradedWAL:
     @staticmethod
     def _read_wal(path):
         with open(path, encoding="utf-8") as fh:
-            return [l for l in fh.read().splitlines() if l.strip()]
+            return [l for l in fh.read().splitlines() if l.strip()]  # noqa: E741 - 沿用既有变量名
 
     def test_degraded_writes_land_in_wal(self, tmp_path):
         """降级期 set 必须落 WAL（否则恢复后无从回放）。"""

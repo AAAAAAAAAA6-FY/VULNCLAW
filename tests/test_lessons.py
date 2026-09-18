@@ -4,8 +4,6 @@
 # This file is part of VULNCLAW / pentest_platform.
 
 """A3.4 教训库单测（使用临时文件，避免污染默认 lessons.jsonl）。"""
-import os
-import tempfile
 
 from vulnclaw.ai.memory.lessons.lesson_store import LessonStore
 

@@ -19,8 +19,15 @@ import threading
 import uuid
 from datetime import datetime
 
-# ===== 获取项目根目录（src/vulnclaw/core/logger.py → 上溯 3 级，与 paths.py 对齐）=====
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# ===== 获取项目根目录 =====
+# src/vulnclaw/core/logger.py → 上溯 **4** 级才是项目根：
+#   core → vulnclaw → src → <项目根>
+# ⚠️ 2026-09-18 修正：此前只上溯 3 级 ⇒ PROJECT_ROOT 实际为 `<项目>/src`
+#   ⇒ LOG_DIR 落到 `src/_runtime_cache/logs/`（**不在 .gitignore 内，污染仓库**，
+#   且与 paths.PROJECT_CACHE_DIR 指向的目录不一致，日志/审计被写到两个地方）。
+#   此处不再 import paths（避免底层模块引入循环依赖），直接按 4 级推导。
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__)))))
 
 # ===== 日志目录迁移至 _runtime_cache/logs =====
 LOG_DIR = os.path.join(PROJECT_ROOT, "_runtime_cache", "logs")

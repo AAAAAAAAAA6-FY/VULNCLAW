@@ -8,11 +8,8 @@ Sprint 4 验收测试骨架。
 
 import asyncio
 import json
-import os
 import sys
-import tempfile
 from pathlib import Path
-from unittest.mock import patch, MagicMock, AsyncMock
 
 import pytest
 
@@ -234,7 +231,6 @@ class TestMasterStateAndIdempotency:
 
     def test_submitted_task_status_persisted(self):
         """P0-9：提交即落 Redis（重启可恢复），不是只在进程内 dict。"""
-        import asyncio
         m = self._master()
         tid = asyncio.run(m.submit_task({"type": "recon", "params": {}}))
         assert tid
@@ -243,7 +239,6 @@ class TestMasterStateAndIdempotency:
 
     def test_result_readable_after_master_restart(self):
         """P0-9：本地 dict 清空（模拟重启）后，仍能从 Redis 读回状态/结果。"""
-        import asyncio, json
         m = self._master()
         tid = asyncio.run(m.submit_task({"type": "recon"}))
         m._redis.store[f"t:result:{tid}"] = json.dumps({"ok": True})
@@ -253,7 +248,6 @@ class TestMasterStateAndIdempotency:
 
     def test_worker_result_commit_is_idempotent(self):
         """P0-10：重复投递时第二次提交不得覆盖已有结果。"""
-        import asyncio
         from vulnclaw.distributed.worker import DistributedWorker
         w = DistributedWorker(prefix="t")
         w._redis = _FakeMasterRedis()
@@ -264,7 +258,6 @@ class TestMasterStateAndIdempotency:
 
     def test_dead_worker_failover_uses_scan_not_keys(self):
         """P1-13：故障转移走 SCAN，不阻塞 Redis。"""
-        import asyncio, json
         m = self._master()
         m._redis.store["t:assigned:w1:task9"] = json.dumps({"task_id": "task9"})
         m._redis.xpending_range = _async_none
@@ -358,7 +351,6 @@ class TestDashboardServer:
 
     def test_broadcast_drops_when_client_queue_full(self):
         """P1-14：慢客户端队列满 → 丢弃事件并摘除客户端，广播不阻塞。"""
-        import asyncio
 
         from vulnclaw.dashboard.server import DashboardServer
 
@@ -380,7 +372,6 @@ class TestDashboardServer:
 
     def test_broadcast_delivers_via_pump(self):
         """P1-14：正常客户端由后台泵投递，广播调用本身不直接 send。"""
-        import asyncio
 
         from vulnclaw.dashboard.server import DashboardServer
 
