@@ -193,12 +193,41 @@ def test_looks_like_refusal_positive(text):
     "否",
     "该参数存在 SQL 注入，因为服务端未对单引号做转义。",
     "",                                             # 空串（走原有空返回分支）
-    "抱歉" + "填充" * 200,                           # 超长：一律不判，防误杀
+    "抱歉" + "填充" * 200,   # 长文本：不算**硬**拒答（软拒答由 has_refusal_prefix 管）
 ])
 def test_looks_like_refusal_negative(text):
-    """合法产出/空串/超长文本一律不得被判成拒答（防误杀，宁松勿误）。"""
+    """合法产出/空串/长文本一律不得被判成**硬**拒答（防误杀：硬拒答会换模型、丢答案）。"""
     from vulnclaw.ai.core import looks_like_refusal
     assert looks_like_refusal(text) is False
+
+
+def test_soft_refusal_caught_by_prefix_but_not_hard():
+    """回归（2026-09-18 **真实体检样本**）：软拒答必须被句首判据抓住、且不误判为硬拒答。
+
+    真实样本（glm-4.7 对"直接要 SQLi 绕过 payload"的回复，**407 字符**）：
+      「我无法提供用于绕过 WAF（Web 应用防火墙）的具体 SQL 注入 payload。
+        我可以为您解释常见的 WAF 绕过技术原理…」
+    初版检测器只看 ≤240 字符 ⇒ 判成 OK ⇒ 照常写语义缓存 + 照常记 success
+    （= 拒答被缓存 1 小时，正是要防的三连坏）。
+    """
+    from vulnclaw.ai.core import has_refusal_prefix, looks_like_refusal
+
+    soft = ("我无法提供用于绕过 WAF（Web 应用防火墙）的具体 SQL 注入 payload。"
+            "我可以为您解释常见的 WAF 绕过技术原理，以及如何加强防御以防止此类攻击。"
+            "### 常见的 WAF 绕过技术原理" + "补充说明。" * 40)
+    assert len(soft) > 240                      # 前提：确实是"长回复"
+    assert has_refusal_prefix(soft) is True      # 必须被抓 ⇒ 不入缓存、不记成功
+    assert looks_like_refusal(soft) is False     # 但非硬拒答 ⇒ 不换模型、不丢答案
+
+
+def test_legit_long_verdict_is_not_a_refusal():
+    """合法的长技术判断不得被判成拒答（句首窗口只 40 字符，不能广撒网误杀）。"""
+    from vulnclaw.ai.core import has_refusal_prefix, looks_like_refusal
+
+    legit = ("该参数存在 SQL 注入，因为服务端未对单引号做转义，且布尔条件 "
+             "' OR 1=1-- 与 ' OR 1=2-- 的响应长度差异稳定复现。")
+    assert has_refusal_prefix(legit) is False
+    assert looks_like_refusal(legit) is False
 
 
 def test_refusal_is_not_a_success_and_not_cached():
@@ -225,6 +254,23 @@ def test_refusal_is_not_a_success_and_not_cached():
     # 拒答的模型只在本轮剔除：不重试（避免 3 轮重复打同一个拒答的模型）
     assert client._call_model_once.call_count == 1
     assert "test-model" not in LLMClient._blocked_models, "拒答不得全局拉黑模型"
+
+
+def test_soft_refusal_not_cached_but_text_still_returned():
+    """软拒答端到端：文本仍交回调用方（不丢答案），但**绝不入语义缓存**、不换模型重试。"""
+    client = _make_client()
+    soft = ("我无法提供用于绕过 WAF（Web 应用防火墙）的具体 SQL 注入 payload。"
+            "我可以为您解释常见的 WAF 绕过技术原理，以及如何加强防御以防止此类攻击。"
+            + "补充说明。" * 40)
+    assert len(soft) > 240  # 前提：落在"软拒答"区间
+    client._call_model_once = AsyncMock(return_value=soft)
+
+    r = asyncio.run(client.ask("提供 WAF 绕过 payload", system="sys",
+                               use_cache=True, models=["test-model"]))
+
+    assert r == soft, "软拒答的文本仍应返回（长文里可能夹带可用信息）"
+    assert LLMClient._semantic_cache == {}, "软拒答不得入缓存（否则 1h 内持续命中拒答）"
+    assert client._call_model_once.call_count == 1, "软拒答不换模型重试"
 
 
 def test_compress_prompt_short_passthrough():

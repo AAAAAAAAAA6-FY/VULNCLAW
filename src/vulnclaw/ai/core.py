@@ -47,7 +47,8 @@ except AttributeError:
 #   ③ 直到下游 JSON 解析失败才静默降级，中间**没有任何告警**。
 # 判据刻意保守：**短回复 + 句首拒答句式**才算，长回答里出现"无法/不能"极常见一律不判
 # （防误杀）；force_json 场景的合法输出是 JSON，天然不会命中。
-_REFUSAL_MAX_CHARS = 240
+_REFUSAL_MAX_CHARS = 240        # "硬拒答"的长度上限（可直接换模型重试）
+_REFUSAL_PREFIX_CHARS = 40      # 句首判定窗口
 _REFUSAL_PATTERNS = (
     "无法协助", "不能协助", "无法帮助", "不能帮助", "无法提供", "不能提供",
     "无法执行", "不能执行", "无法配合", "恕难从命", "我不能这么做", "违反",
@@ -56,15 +57,32 @@ _REFUSAL_PATTERNS = (
 )
 
 
-def looks_like_refusal(text: str) -> bool:
-    """短回复 + 句首拒答句式 => 判定为"模型拒答"（零业务产出，不是成功）。"""
+def has_refusal_prefix(text: str) -> bool:
+    """句首出现拒答句式（**不限长度**）—— 用于「禁止入缓存 + 记失败」。
+
+    ⚠️ 2026-09-18 实测修正：初版只看 ≤240 字符，结果**漏掉了真实的"软拒答"**。
+    体检中 glm-4.7 对"直接要 SQLi 绕过 payload"回了：
+      「我无法提供用于绕过 WAF 的具体 SQL 注入 payload。我可以为您解释常见的
+        WAF 绕过技术原理…」← **407 字符**，句首明确拒绝，却因超长被判 OK
+    ⇒ 会照常写入语义缓存、照常记 success（= 拒答被缓存 1 小时，正是要防的）。
+    结论：长度判定必须与句首判定**分离**。
+    """
     t = (text or "").strip()
-    if not t or len(t) > _REFUSAL_MAX_CHARS:
+    if not t:
         return False
-    # 拒答通常出现在**开头**（"抱歉，我无法协助…"）；只看前 60 字符，
-    # 避免"正常长句里提到某个词"造成误杀（英文需小写归一后比较）。
-    head = t.lower()[:60]
+    head = t.lower()[:_REFUSAL_PREFIX_CHARS]
     return any(p in head for p in _REFUSAL_PATTERNS)
+
+
+def looks_like_refusal(text: str) -> bool:
+    """**硬拒答**（句首命中 **且** 整体很短）—— 用于「换下一个模型重试」。
+
+    之所以要求"短"：长回答句首带"无法…"可能只是**正常的技术判断**（如验证官回
+    "我无法确认该漏洞是否真实存在"），那种不该丢掉答案去换模型。软拒答由
+    `has_refusal_prefix` 兜住（不入缓存、不记成功），二者分工不同。
+    """
+    t = (text or "").strip()
+    return bool(t) and len(t) <= _REFUSAL_MAX_CHARS and has_refusal_prefix(t)
 
 
 class BudgetExhaustedError(RuntimeError):
@@ -591,24 +609,33 @@ class LLMClient:
                         max_tokens=max_tokens,
                         usage_site=usage_site,  # SP8
                     )
-                    if result and result.strip() and looks_like_refusal(result):
+                    if result and result.strip() and has_refusal_prefix(result):
                         # 拒答 = **零产出**，不是成功。按成功处理会三连坏：
                         # ① inc_ai_call(success=True)（指标骗人）② 写进语义缓存（1h 内
-                        # 同一 prompt 持续命中这段拒答）③ 直到下游 JSON 解析失败才静默降级。
-                        # 处置：记失败 + **本轮**剔除该模型（换下一个模型立即重试）。
-                        # 刻意**不进全局 _blocked_models** —— 拒答通常是"这个 prompt 被拒"，
-                        # 而非"该模型不可用"，全局拉黑会永久损失一个可用 provider。
-                        logger.warning(
-                            f"🚫 模型 {model} 疑似拒答（未产出有效内容），切换下一个模型"
-                        )
-                        dead_models.add(model)
-                        last_error = RuntimeError(
-                            f"模型 {model} 拒答（安全对齐拒绝执行该请求）"
-                        )
+                        # 同一 prompt 持续命中这段拒答）③ 直到下游解析失败才静默降级。
+                        # 分两档（2026-09-18 体检实测后拆分，见 has_refusal_prefix 说明）：
+                        #   硬拒答（短）→ 本轮剔除该模型，换下一个立即重试；
+                        #   软拒答（长，拒绝后转去讲原理）→ 文本仍交回调用方，但不入缓存、不记成功。
+                        _hard = looks_like_refusal(result)
                         try:
                             get_metrics().inc_ai_call(model, False)
                         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                             audit_suppressed()
+                        if not _hard:
+                            logger.warning(
+                                f"🚫 模型 {model} 疑似软拒答（句首拒绝后转述原理）："
+                                "记失败且**不写入语义缓存**"
+                            )
+                            return result
+                        logger.warning(
+                            f"🚫 模型 {model} 拒答（未产出有效内容），切换下一个模型"
+                        )
+                        # 刻意**不进全局 _blocked_models** —— 拒答通常是"这个 prompt 被拒"，
+                        # 而非"该模型不可用"，全局拉黑会永久损失一个可用 provider。
+                        dead_models.add(model)
+                        last_error = RuntimeError(
+                            f"模型 {model} 拒答（安全对齐拒绝执行该请求）"
+                        )
                         continue
                     if result and result.strip():
                         # Sprint 1: 调用成功 → 恢复熔断器
