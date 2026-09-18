@@ -2147,10 +2147,6 @@ async def _ai_selfcheck_async(timeout=60, with_agent=True):
             result["agent"]["legal_actions"] = len(legal)
             print(f"   角色: {', '.join(result['agent']['roles']) or '(无)'}"
                   f"（合法动作 {len(legal)} 个）")
-            act = None
-            for row in result["capabilities"]:
-                if row["name"].startswith("ReAct"):
-                    act = row.get("detail") or ""
             result["agent"]["decision_ok"] = any(
                 r["name"].startswith("ReAct") and r["status"] == "OK"
                 for r in result["capabilities"])
