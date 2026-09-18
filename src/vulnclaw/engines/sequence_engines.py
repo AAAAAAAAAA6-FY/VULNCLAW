@@ -143,6 +143,7 @@ class SequenceChainEngine(BaseEngine):
             return None
 
         successes: List[Tuple[int, str]] = []
+        oracle_errors = 0
         for r in results:
             if isinstance(r, Exception) or not isinstance(r, tuple) or len(r) < 2:
                 continue
@@ -156,7 +157,16 @@ class SequenceChainEngine(BaseEngine):
             try:
                 if oracle(st, text):
                     successes.append((st, text))
-            except Exception:  # noqa: BLE001 - oracle 自行裁决，异常即跳过
+            except Exception as exc:  # noqa: BLE001
+                # 2026-09-18：oracle 抛异常**不能静默吞掉**。历史事故同型 —— runner 的
+                # 异常保护把 oracle 的 TypeError 吞掉 ⇒ 该响应被跳过 ⇒ 成功数 <2 ⇒
+                # 真竞态被报成"无竞态"（**真 bug 伪装成 FN**）。
+                # 仍不计为成功（避免误报），但必须留下可诊断痕迹并计数上报。
+                oracle_errors += 1
+                logger.warning(
+                    f"sequence_chain: oracle 判定异常（该响应未计入成功数）: "
+                    f"{type(exc).__name__}: {exc}"
+                )
                 continue
 
         if len(successes) < 2:
@@ -184,6 +194,9 @@ class SequenceChainEngine(BaseEngine):
                 f"并发 {conc} 次 → {len(successes)} 次业务成功"
                 f"（状态码 {sorted({s for s, _ in successes})}）"
                 + (f"；业务标识样本: {uniq[:3]}" if uniq else "")
+                # 判定异常必须写进证据：否则"oracle 坏了导致成功数偏少"会以
+                # "看起来干净的证据"呈现，正是"真 bug 伪装成 FN"的温床。
+                + (f"；⚠️ {oracle_errors} 个响应因判定异常未能裁决" if oracle_errors else "")
             ),
             "remediation": (
                 "对非幂等写操作加幂等键（Idempotency-Key）/ 分布式锁 / 数据库唯一约束，"
@@ -237,7 +250,14 @@ class SequenceChainEngine(BaseEngine):
         try:
             if not oracle(f_st, first[1] or ""):
                 return None  # 单次都没成功 -> 端点/参数不对，不并发
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
+            # oracle 自身抛异常 = **无法裁决**，不能与"判定为否"混同（否则 oracle 有
+            # bug 时整条竞态链永久不触发，真漏洞被静默漏掉）。此处仍不并发（fail-closed
+            # 防误报），但必须把异常打出来，避免"引擎坏了"被读成"目标没有竞态"。
+            logger.warning(
+                f"sequence_chain: 预检1 oracle 判定异常，放弃并发: "
+                f"{type(exc).__name__}: {exc}"
+            )
             return None
 
         try:
@@ -255,8 +275,16 @@ class SequenceChainEngine(BaseEngine):
         if ok:
             try:
                 ok = bool(oracle(s_st, second[1] or ""))
-            except Exception:  # noqa: BLE001
-                ok = False
+            except Exception as exc:  # noqa: BLE001
+                # ⚠️ 关键区分（2026-09-18 修）：oracle 抛异常 ≠「判定为否」。
+                # 原实现把异常当成 ok=False ⇒ 落到下方 `return False` = 断言
+                # 「**存在基础防重、无竞态**」—— 一个确定性结论，而真相是"无法裁决"。
+                # 改为返回 None（不可裁决，fail-closed 不并发），不再伪造结论。
+                logger.warning(
+                    f"sequence_chain: 预检2 oracle 判定异常（不可裁决，不并发）: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+                return None
         if not ok:
             # 串行第二次即被拒 -> 存在基础防重，无竞态，零并发
             return False

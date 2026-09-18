@@ -119,6 +119,63 @@ async def test_race_skips_get_unless_explicitly_allowed():
     assert f is not None
 
 
+# ------------------------------------------------- oracle 异常不得冒充结论
+@pytest.mark.asyncio
+async def test_preflight_oracle_error_is_not_a_dedup_conclusion():
+    """回归（2026-09-18）：预检中 oracle 抛异常 = 「**不可裁决**」，
+    **不得**被断言成「存在基础防重、无竞态」。
+
+    原实现把 oracle 异常当成 ok=False ⇒ 落到 `return False`（一个确定性结论）。
+    这在 oracle 自身有 bug 时会让该端点的竞态检测**永久不触发**，而报告上完全看不出
+    异常 —— 正是本项目复盘过的「真 bug 伪装成 FN」形态。
+    """
+    eng = SequenceChainEngine()
+    calls = {"n": 0}
+
+    async def _req(url, **kwargs):
+        calls["n"] += 1
+        return (200, '{"success": true, "order_id": "ORD900001"}', {})
+
+    def _oracle_raises(status, text):
+        raise TypeError("判定逻辑写错了（模拟 m.groups() >= 1 那类事故）")
+
+    f = await eng.detect_race(
+        "https://x.test/coupon/claim", method="POST", concurrency=4,
+        requester=_req, oracle=_oracle_raises,
+    )
+    assert f is None          # 仍 fail-closed：不并发、不误报
+    assert calls["n"] == 1    # 预检1 即中止：既不重试也不进入并发
+
+
+@pytest.mark.asyncio
+async def test_race_oracle_error_surfaces_in_evidence():
+    """回归：并发判定阶段 oracle 抛异常必须留下**可诊断痕迹**。
+
+    构造「预检 2 次正常 + 并发 4 个响应里前 2 个判成功、后 2 个 oracle 抛异常」，
+    断言真竞态仍产出（未被埋没），且证据里显式标注"未能裁决"的响应数 ——
+    否则"oracle 坏了导致成功数偏少"会以干净证据的形式伪装成正常结论。
+    """
+    eng = SequenceChainEngine()
+    calls = {"n": 0}
+
+    def oracle(status, text):
+        calls["n"] += 1
+        if calls["n"] <= 4:   # 2 次预检 + 并发前 2 个响应
+            return True
+        raise ValueError("oracle 在部分响应上抛异常（模拟判定逻辑 bug）")
+
+    async def _req(url, **kwargs):
+        return (200, '{"success": true, "order_id": "ORD700001"}', {})
+
+    f = await eng.detect_race(
+        "https://x.test/coupon/claim", method="POST", concurrency=4,
+        requester=_req, oracle=oracle,
+    )
+    assert f is not None
+    assert f["race_success_count"] == 2
+    assert "判定异常未能裁决" in f["evidence"]
+
+
 # ---------------------------------------------------------------- 多步序列
 @pytest.mark.asyncio
 async def test_sequence_passes_variable_between_steps():
