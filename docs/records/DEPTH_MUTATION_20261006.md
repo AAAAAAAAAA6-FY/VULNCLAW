@@ -373,6 +373,29 @@ POSITIVE_TOTAL=394  MISS=4  MISS_RATE=0.0102
 退出码恒为 0（结果看stdout 与报告）；出现 `INVALID` 即表示工具自身出错、
 结论不可信，需先修工具。
 
+### 9.8 第二轮（JWT scan 路径）复现方式
+
+```bash
+# 变异验证：4 个有效变异 + 1 个等价变异对照
+./venv/Scripts/python.exe scripts/_mut_verify_jwt_scan.py
+
+# 守卫本体（14 项）
+./venv/Scripts/python.exe -m pytest tests/test_jwt_weak_secret.py -q
+
+# 验证"缺依赖必须报红而非跳过"（用 meta_path 屏蔽 jwt）
+./venv/Scripts/python.exe -c "
+import sys, importlib.abc, pytest
+class B(importlib.abc.MetaPathFinder):
+    def find_spec(s, n, p=None, t=None):
+        if n=='jwt' or n.startswith('jwt.'): raise ImportError('simulated')
+sys.meta_path.insert(0, B())
+sys.exit(pytest.main(['tests/test_jwt_weak_secret.py::test_pyjwt_importable','-q']))
+"
+```
+
+`scripts/_mut_verify_jwt_scan.py` 退出码 0 = 有效变异全 KILLED **且** 基线绿；
+出现 `INVALID` 同样表示工具自身出错。
+
 ---
 
 ## 八、给对面的交回清单
@@ -381,3 +404,99 @@ POSITIVE_TOTAL=394  MISS=4  MISS_RATE=0.0102
 2. **两个 P2 建议**（P2-1 接 CI、P2-2 评估 `--strict-evidence`），均**不阻塞**当前合入。
 3. **一条补充观察**：88 个 yaml fixture 无 pytest 消费者，建议写进 `TEST_GAP.md`。
 4. **未提交**，等对面复现后入档。
+
+---
+
+## 九、第二轮：JWT「两条路径」补测（f76843a 之后追加）
+
+### 9.1 触发原因
+
+`f76843a` 修了 `_try_weak_secret()` 的 `[:50]` 截断与PyJWT 依赖声明，
+但**同一引擎里还有一条独立实现完全没被覆盖** —— 实测
+`grep -c "_jwt_crack" tests/test_jwt_weak_secret.py` = **0**。
+
+| | `_try_weak_secret()`（check 路径） | `_jwt_crack()`（scan 路径） |
+|---|---|---|
+| 调用方 | `check()` | `scan()`（真实目标探测） |
+| finding type | `弱密钥爆破` | `JWT-弱密钥伪造`（Critical） |
+| 实现依赖 | **PyJWT**（`import jwt`） | **纯标准库** `hmac`/`hashlib` |
+| 字典范围 | `WEAK_SECRETS` + `_advanced_weak_secrets` | 仅 `WEAK_SECRETS` |
+
+⇒ **两者是两份独立代码，依赖契约也相反。** 只锁check 路径，
+scan 路径处于零覆盖状态 —— 而它才是产出 Critical finding 的那条。
+
+### 9.2 结论：scan 路径本来就健康（但此前无证据）
+
+实测 `_jwt_crack` 全量 106 条去重字典，最坏情况（密钥在末尾）耗时 **0.37ms**：
+
+| 探针 | 字典索引 | `_jwt_crack` |
+|---|---|---|
+| `redis` | 50 | ✅命中 |
+| `grafana` | 56 | ✅ 命中 |
+| `jenkins` | 58 | ✅ 命中 |
+| `nexus` | 60 | ✅ 命中 |
+| 字典外密钥 | — | ✅ 不误报 |
+
+⇒ 它**从未截断、也不依赖 PyJWT**，上一次事故没有伤到它。
+**但"没坏"不等于"被守住"** ⇒ 补了 5 项零 PyJWT 依赖的守卫。
+
+### 9.3 ⚠️ 等价变异：一次"SURVIVED"其实是正常的
+
+新守卫写完后照例做变异验证，M3（删掉整段
+`if not alg.startswith("HS"): return None`）**SURVIVED**。
+
+排查结论：**这不是守卫失效，而是等价变异**（equivalent mutant）——
+删掉 HS 过滤后，`mapping.get(alg)` 对任何非 HS* 算法仍返回 `None`，
+下一行 `if digestmod is None: return None` 照样拦住
+⇒ **两道防线行为冗余，任何行为级断言都区分不了**。
+
+处理方式：
+1. M3 换成**非等价**的等价物「分支取反」（`not alg.startswith` → `alg.startswith`）
+   ⇒ 立刻 KILLED；
+2. 删除 HS 过滤降级为 `EQ1` **等价变异对照**，仍然实跑并记录，
+   并在脚本里写明"SURVIVED 属预期"。
+
+**工程含义（非缺陷，是防御深度）：**
+- `mapping` 兜底是 HS 过滤的**后备保险**；
+- 但若维护者将来把 `"RS256": hashlib.sha256` 误加进 `mapping`，
+  HS 过滤就是**唯一**能拦住"非对称算法被当 HMAC 爆破"的闸门。
+
+### 9.4 ⚠️ 守卫自身的 `importorskip` 也是同类静默失效
+
+`test_pyjwt_importable` 原为 `pytest.importorskip("jwt")`
+⇒ **缺 PyJWT 时是"跳过"而非"失败"**，连带同组 4 条一起跳过，
+**CI 会全绿，而能力是关闭的** —— 与本次事故形态完全一致。
+
+改为 `pytest.fail`，并实测验证：
+
+```
+BLOCK-OK: No module named 'jwt' (simulated missing PyJWT)
+FAILED tests/test_jwt_weak_secret.py::test_pyjwt_importable
+  Failed: PyJWT 不可 import —— 弱密钥爆破（check 路径）能力在本环境已关闭。
+        修复：pip install -e ".[full]"（CI 已配）或 pip install PyJWT
+```
+
+### 9.5 数字订正
+
+`WEAK_SECRETS` 注释此前写「108 条 + 高级字典 10 条」。
+实测**原始 108 条、去重后 106 条**（`test`/`test123` 各重复一次）。
+注释已补全，避免"过期数字掩盖事实"。
+
+### 9.6 本轮结果
+
+| 项 | 结果 |
+|---|---|
+| `tests/test_jwt_weak_secret.py` | **14 项全过**（原 9 + 新 5） |
+| `scripts/_mut_verify_jwt_scan.py` | 有效变异 **4/4 KILLED** + 等价变异 EQ1 对照 |
+| `pytest -k "jwt or ssrf_payload"` | **31 项全过**，0 失败 |
+| 源码改动 | **0行**（`_jwt_crack` 本来就健康，本轮只补守卫） |
+
+### 9.7 沉淀：区分「假绿」的两种成因
+
+| 现象 | 判定方法 | 处理 |
+|---|---|---|
+| 守卫没抓住变异 | 换**非等价**变异重试；仍红 ⇒ 守卫生效 | 修守卫 |
+| 变异**本来就无法被行为断言区分** | 读源码确认存在**冗余防线** | 记为等价变异，降级为对照，**写明原因** |
+
+⇒ **「SURVIVED」不能一律当 bug，也不能一律放过。**
+必须回到源码问一句：**这次改动真的改变了可观测行为吗？**

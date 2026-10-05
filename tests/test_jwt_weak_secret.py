@@ -103,10 +103,27 @@ def test_pyjwt_declared_in_optional_dependencies():
 
 
 def test_pyjwt_importable():
-    """本机必须真的能import —— 否则前一条只是"写了声明但没装"。"""
-    jwt_lib = pytest.importorskip(
-        "jwt", reason="PyJWT 未安装：弱密钥爆破能力在本环境已关闭"
-    )
+    """本机必须真的能 import —— 否则前一条只是「写了声明但没装」。
+
+    ⚠️ 这里**故意用 `pytest.fail` 而不是 `pytest.importorskip`**（2026-10-06 改）。
+    原实现是 importorskip ⇒ 缺 PyJWT 时本条"跳过"，
+    连带下面 4 条也一起跳过 ⇒ **CI 全绿，而能力是关闭的**。
+    这正是本次事故的形态（依赖缺失 ⇒ 静默失能 ⇒ 回归看不见），
+    守卫本身绝不能重蹈覆辙。
+
+    依赖：CI 已改`pip install -e ".[full]"`（含 PyJWT），
+    本地开发环境应 `pip install -e ".[full]"` 或 `pip install PyJWT`。
+    """
+    try:
+        import jwt as jwt_lib
+    except ImportError as e:
+        pytest.fail(
+            "PyJWT 不可 import —— 弱密钥爆破（check 路径）能力在本环境已关闭。\n"
+            "  修复：pip install -e \".[full]\"（CI 已配）或 pip install PyJWT\n"
+            f"  原始错误：{e}\n"
+            "  注意：本条刻意 fail 而非 skip —— 依赖缺失是能力静默失能，"
+            "绝不能以'跳过'形式伪装成通过。"
+        )
     assert hasattr(jwt_lib, "decode"), "PyJWT API 不符预期（缺 decode）"
 
 
@@ -117,7 +134,8 @@ def test_weak_secret_dictionary_not_truncated(engine):
     """全量字典都必须参与尝试，不得有静默上限。
 
     历史：原实现是 `list(dict.fromkeys(...))[:50]`，
-    而 `WEAK_SECRETS` 有 108 条 + 高级字典 10 条
+    而 `WEAK_SECRETS` 有 108 条（去重后 106 —— `test`/`test123` 各重复一次）
+    + 高级字典 10 条
     ⇒ **58 条被静默丢弃**，丢的全是 redis/jenkins/nexus/kibana/grafana 等
     真实部署高频弱密钥。
 
@@ -249,3 +267,111 @@ def test_jwt_weak_secret_fixtures_have_no_evidence_miss(case_id):
         f"{case_id}（{ypath.name}）: finding 中不含「弱密钥」—— 分支未产出。"
         f"实际产出={blob[:200]}"
     )
+
+
+# ============================================================
+# 4. `scan` 路径（_jwt_crack）—— 与上面 check 路径是**两条独立实现**
+# ============================================================
+# 背景：`_try_weak_secret()`（check 路径，产 finding type「弱密钥爆破」）
+# 与 `_jwt_crack()`（scan 路径，产「JWT-弱密钥伪造」）是**两份独立代码**：
+#   - check 路径：import PyJWT，逐条 decode 验签
+#   - scan 路径 ：纯标准库 hmac/hashlib 自行验签，**不依赖 PyJWT**
+# 2026-10-06 修复只覆盖了 check 路径 ⇒ 若只锁 check 路径，
+# scan 路径将处于**零覆盖**状态（实测 test 文件内`_jwt_crack` 出现 0 次）。
+#
+# 本组**刻意不 import PyJWT**：即使 PyJWT 缺失，
+# scan 路径的弱密钥爆破能力也必须被守卫住 —— 它本来就不依赖 PyJWT。
+
+
+def _hs256_token_stdlib(secret: str, claims: dict | None = None) -> str:
+    """用**标准库**签一个 HS256 token（不依赖 PyJWT，与被测实现同构）。"""
+    import base64
+    import hashlib
+    import hmac
+    import json as _json
+
+    def b64(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    head = b64(_json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    body = b64(_json.dumps(claims or {"sub": "1"}, separators=(",", ":")).encode())
+    signing_input = f"{head}.{body}".encode()
+    sig = b64(hmac.new(secret.encode(), signing_input, hashlib.sha256).digest())
+    return f"{head}.{body}.{sig}"
+
+
+def test_scan_path_crack_covers_whole_dictionary(engine):
+    """scan 路径（`_jwt_crack`）必须能命中字典**尾部**的密钥。
+
+    这是与 check 路径对等的"截断守卫"，但走**另一份实现**。
+    `WEAK_SECRETS` 共 106 条，`redis`/`jenkins`/`nexus` 等真实部署高频
+    弱密钥排在索引 50 之后 ⇒ 任何形式的 `[:N]` 截断都会让它们静默失效。
+    """
+    secrets = list(dict.fromkeys(list(engine.WEAK_SECRETS)))
+    for sec in MUST_BE_REACHABLE:
+        assert sec in secrets, f"字典里根本没有 {sec!r}，守卫样本已过期"
+        token = _hs256_token_stdlib(sec)
+        hit = engine._jwt_crack(token)
+        assert hit == sec, (
+            f"scan 路径用密钥 {sec!r}（索引 {secrets.index(sec)}）签的 token "
+            f"未被_weak_crack 命中（返回 {hit!r}）⇒ 该实现存在静默截断"
+        )
+
+
+def test_scan_path_crack_dictionary_tail_reachable(engine):
+    """字典**最后一条**也必须可达 —— 比抽样更严，直接钉住边界。
+
+    抽样（前若干条 + 指定几条）可能整体落在截断线以内而假绿；
+    这条从尾部反向验证，让任何 `[:N]` 都必然踩雷。
+    """
+    secrets = list(dict.fromkeys(list(engine.WEAK_SECRETS)))
+    tail = secrets[-1]
+    hit = engine._jwt_crack(_hs256_token_stdlib(tail))
+    assert hit == tail, (
+        f"字典最后一条 {tail!r}（索引 {len(secrets) - 1}）签出的 token 未命中"
+        f"（返回 {hit!r}）⇒ scan 路径的尝试范围被截断了"
+    )
+
+
+def test_scan_path_crack_rejects_unknown_secret(engine):
+    """反例：字典外密钥不得误报（守住 scan 路径修复的另一半）。"""
+    secret = "not_in_dictionary_zzz_9f3a"
+    hit = engine._jwt_crack(_hs256_token_stdlib(secret))
+    assert hit is None, f"scan 路径把字典外密钥 {secret!r} 误报为弱密钥（{hit!r}）"
+
+
+def test_scan_path_ignores_non_hs_algorithms(engine):
+    """非 HS*算法不得走弱密钥爆破（守住 alg 分支判定）。"""
+    import base64
+    import json as _json
+
+    def b64(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    # 造一个 alg=none 的 token：`_jwt_crack` 必须直接放行而不是"命中"
+    head = b64(_json.dumps({"alg": "none", "typ": "JWT"}, separators=(",", ":")).encode())
+    body = b64(_json.dumps({"sub": "1"}, separators=(",", ":")).encode())
+    assert engine._jwt_crack(f"{head}.{body}.") is None, "alg=none 被当成弱密钥命中了"
+
+
+def test_both_paths_agree_on_same_secret(engine):
+    """两条路径对同一密钥必须**结论一致** —— 防"一份修好另一份没修"。
+
+    check 路径需要 PyJWT；缺失时本条跳过（scan 路径仍由上面几条守住）。
+    这是本组唯一的跨路径一致性断言。
+    """
+    import asyncio
+
+    pytest.importorskip("jwt", reason="跨路径一致性需要 PyJWT")
+    import jwt as jwt_lib
+
+    for sec in MUST_BE_REACHABLE:
+        token = jwt_lib.encode({"sub": "1"}, sec, algorithm="HS256")
+        via_check = asyncio.run(
+            engine._try_weak_secret(token, "HS256", token.split("."))
+        )
+        via_scan = engine._jwt_crack(token)
+        assert via_check == via_scan == sec, (
+            f"密钥 {sec!r}: check 路径={via_check!r} / scan 路径={via_scan!r}"
+            f" ⇒ 两条路径结论不一致，其中一条已失效"
+        )
