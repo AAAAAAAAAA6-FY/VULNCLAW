@@ -111,6 +111,18 @@
 | 2026-09-30 | Host 头注入两个分支恒不可达（真子集） | `engines/http_engines.py:636` | 「链接篡改」「内容篡改」都是 `_is_host_reflected`（`host in text`）的真子集 ⇒ 走到此处必然已 return；语义已被「反射」覆盖故删除。 | [2026-09-30-host-header-dead-branches.md](./2026-09-30-host-header-dead-branches.md) |
 | 2026-09-30 | JS 沙箱 mkstemp 在 try 之外 ⇒ B 路静默降级 C 路 | `ai/js_retriever/triage.py:265` | 临时文件异常穿透「返回 dict + reason」契约冒到 triage() 兜底 ⇒ 与"沙箱压根没跑起来"无法区分（实证 `reason='exec_exception'`，裸压 20/20 全 exec_ok）。 | [2026-09-30-js-sandbox-mkstemp-outside-try.md](./2026-09-30-js-sandbox-mkstemp-outside-try.md) |
 
+### 2026-10-05 审计工具自身的口径缺陷（定向审计新发现，3 条）
+
+> 本波**不属于** incidents 迁移波次：是 2026-10-05 一次定向审计（基线 `5ecef1d`）
+> 新发现并**已修复**的缺陷，守卫在 `tests/test_output_persist_guards.py`
+> （5 条，变异验证 **5/5 KILLED**）。
+
+| 日期 | 标题 | 原始位置 | 一句话结论 | 文件 |
+|---|---|---|---|---|
+| 2026-10-05 | 报告归档后消费方"只读活目录" ⇒ 命中统计恒零 | `core/utils.py:1780,1526`、`scripts/engine_audit.py:109` | 归档轮转把冷 `report_*` **全量**收进 `reports/reports_archive.zip`，而 5 个消费方**无一**实现 zip 回退 ⇒ `engine_audit` 的"近扫描命中"列全 0、"保留"分类恒 0（实测 `live=0 / archived=13`）。**数据在，只是没人读。** | [2026-10-05-report-archive-consumers-blind.md](./2026-10-05-report-archive-consumers-blind.md) |
+| 2026-10-05 | 引擎集合三套口径（96 / 87 / 86）污染去留决策 | `scripts/engine_audit.py:138`、`engines/__init__.py`、`scripts/engine_registry_check.py:64` | AST 无过滤 **96** ≠ `len(ENGINE_REGISTRY)` **87**（铁律 13 的权威口径）≠ AST+`is_engine_class` **86**；96 里含 `BaseEngine`/`CaseInsensitiveDict`/`Playbook` 等**非引擎**，且 6 个注册引擎被记成类名 ⇒ **即使修好归档也永远 join 不上命中数** | [2026-10-05-engine-set-three-calibers.md](./2026-10-05-engine-set-three-calibers.md) |
+| 2026-10-05 | 失败根因审计读不到输入时静默报 0 且 exit 0 | `scripts/failure_rootcause_audit.py:33,38` | `except Exception: return []` 让"路径不存在 / JSON 损坏"与"报告里 0 条 finding"**不可区分** ⇒ 什么都没读到也输出 `FINDINGS=0` + exit 0；同场景 `detect_regression.py:106` 是响亮 `FileNotFoundError`（**一响一哑**） | [2026-10-05-rootcause-audit-silent-zero.md](./2026-10-05-rootcause-audit-silent-zero.md) |
+
 ## 二、口径与统计
 
 - 盘点口径见 `_runtime_cache/incidents_inventory.md`（ripgrep 输出，非 PowerShell 中文正则）。

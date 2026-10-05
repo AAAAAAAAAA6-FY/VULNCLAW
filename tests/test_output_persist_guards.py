@@ -446,3 +446,251 @@ def test_interrupted_stub_report_is_serializable():
     text = json.dumps({"target": "t", "error": "x", "vulnerabilities": []},
                       indent=2, ensure_ascii=False, default=str)
     assert json.loads(text)["vulnerabilities"] == []
+
+
+# ==========================================================================
+# 7) 审计脚本的「报告消费」契约（2026-10-05）
+#
+# 同源缺陷：归档轮转（`core/utils.py::_roll_runtime`）把冷 `report_*` **全量**收进
+# `reports/reports_archive.zip`（活文件保护窗口默认 1h），而消费方才发现自己只
+# glob 了**活目录**。实测：`live_report_json=0` / `archived_report_json=13`。
+#
+#   F-001  `engine_audit.load_recent_hits` 只读活目录 ⇒ 命中列全 0、KEEP 恒 0
+#   F-002  `engine_audit` 的引擎集合用 AST 口径（96）而非 `ENGINE_REGISTRY`（87），
+#          且命中数按 finding 的 engine 字段（注册名）统计 ⇒ 那 6 个永远 join 不上
+#   F-003  `failure_rootcause_audit._load` 静默 `return []` ⇒ 读不到 == "无异常 + exit 0"；
+#          且 `_latest_report` 用 `*.json` 会把 `coverage.json` 当扫描报告选中
+#
+# 这一节用 importlib **按路径加载脚本模块本身**（`scripts/` 不是包）；
+# 不 import vulnclaw 的模块（除 F-002 那条必须比对注册表），避免额外 __pycache__。
+# ==========================================================================
+SCRIPTS_DIR = os.path.join(ROOT, "scripts")
+ENGINE_AUDIT_PY = os.path.join(SCRIPTS_DIR, "engine_audit.py")
+ROOTCAUSE_PY = os.path.join(SCRIPTS_DIR, "failure_rootcause_audit.py")
+
+
+def _load_script(path: str, name: str):
+    """按路径加载 `scripts/*.py`（它不是包，import 语句用不了）。"""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_rootcause_audit_ignores_non_report_json(tmp_path, monkeypatch):
+    """「最新报告」必须只认 `report_*.json`。
+
+    归档后活目录只剩 `coverage.json` / `needs_review_*.json` 等**非报告** JSON，
+    用 `*.json` 会把它们当成扫描报告选中 ⇒ 统计一份根本不是报告的产物。
+    """
+    mod = _load_script(ROOTCAUSE_PY, "fra_glob_guard")
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "coverage.json").write_text("{}", encoding="utf-8")
+    (reports / "needs_review_x.json").write_text("[]", encoding="utf-8")
+    monkeypatch.setattr(mod, "REPORTS", reports)
+    assert mod._latest_report() is None, (
+        "coverage.json 之类非报告 JSON 被当成扫描报告选中了 —— "
+        "glob 必须收窄到 report_*.json")
+
+
+def test_rootcause_audit_load_fails_loudly(tmp_path, monkeypatch, capsys):
+    """读不到报告必须**响亮失败**，不能静默成 `FINDINGS=0` + exit 0。"""
+    import sys
+
+    mod = _load_script(ROOTCAUSE_PY, "fra_loud_guard")
+    missing = tmp_path / "nope.json"
+    with pytest.raises(Exception):
+        mod._load(str(missing))
+    monkeypatch.setattr(sys, "argv", ["failure_rootcause_audit.py",
+                                      "--report", str(missing)])
+    rc = mod.main()
+    out = capsys.readouterr().out
+    assert rc != 0, "读不到报告却返回 0 ⇒ 与『报告里 0 条 finding』不可区分"
+    assert "LOAD_FAILED" in out, f"缺少 LOAD_FAILED 标识，实际输出: {out!r}"
+
+
+def test_engine_audit_reads_archived_reports(tmp_path, monkeypatch):
+    """归档 zip 里的 `report_*.json` 也必须被统计（否则命中列恒 0、KEEP 恒 0）。"""
+    import zipfile
+
+    mod = _load_script(ENGINE_AUDIT_PY, "ea_archive_guard")
+    fake_root = tmp_path / "proj"
+    reports = fake_root / "_runtime_cache" / "reports"
+    reports.mkdir(parents=True)
+    payload = {"vulnerabilities": [{"engine": "xss_scanner"},
+                                   {"engine": "xss_scanner"},
+                                   {"engine": "sqli_scanner"}]}
+    with zipfile.ZipFile(reports / "reports_archive.zip", "w") as z:
+        z.writestr("report_t_20261004_123436_111.json", json.dumps(payload))
+        # 重复归档变体（同名加 `<epoch>_` 前缀）——不得被当成第二份报告
+        z.writestr("1791088476_report_t_20261004_123436_111.json",
+                   json.dumps(payload))
+    monkeypatch.setattr(mod, "ROOT", fake_root)
+    hits, labels = mod.load_recent_hits(3)
+    assert hits.get("xss_scanner") == 2, f"归档报告未被统计，hits={hits}"
+    assert len(labels) == 1, f"同一份报告的重复归档变体被重复计入: {labels}"
+    assert labels[0].endswith("(archived)"), f"归档来源未标注: {labels}"
+
+
+def test_engine_audit_reads_rolled_archives(tmp_path, monkeypatch):
+    """滚动归档 `reports_archive.<n>.zip` 也必须读。
+
+    2026-10-05 **外部交叉验证**提出、已核实：`core/utils.py::_roll_if_oversize`
+    在归档超限时会把 `reports_archive.zip` 轮转成带编号文件
+    （`utils.py:1693` 用 `glob("%s.*.zip" % stem)` 收拾），只读第一个会漏掉更早的报告。
+    """
+    import zipfile
+
+    mod = _load_script(ENGINE_AUDIT_PY, "ea_rolled_guard")
+    fake_root = tmp_path / "proj"
+    reports = fake_root / "_runtime_cache" / "reports"
+    reports.mkdir(parents=True)
+    with zipfile.ZipFile(reports / "reports_archive.1.zip", "w") as z:
+        z.writestr("report_t_20261001_010101_1.json",
+                   json.dumps({"vulnerabilities": [{"engine": "rolled_only"}]}))
+    monkeypatch.setattr(mod, "ROOT", fake_root)
+    hits, labels = mod.load_recent_hits(3)
+    assert hits.get("rolled_only") == 1, f"滚动归档未被读取: hits={hits} labels={labels}"
+
+
+def test_engine_audit_surfaces_unreadable_archive(tmp_path, monkeypatch):
+    """归档**读不出来必须可见**，不得静默等同"归档里没有报告"。
+
+    2026-10-05 **外部交叉验证**指出这是修复自身引入的静默失败（`except: pass`），
+    与本项目静默失败家族同型 ⇒ 必须留下可见痕迹。
+    """
+    mod = _load_script(ENGINE_AUDIT_PY, "ea_warn_guard")
+    fake_root = tmp_path / "proj"
+    reports = fake_root / "_runtime_cache" / "reports"
+    reports.mkdir(parents=True)
+    (reports / "reports_archive.zip").write_bytes(b"this is not a zip file")
+    monkeypatch.setattr(mod, "ROOT", fake_root)
+    _hits, labels = mod.load_recent_hits(3)
+    assert any("ARCHIVE_UNREADABLE" in x for x in labels), (
+        "损坏的归档被静默吞掉 ⇒ 与『归档里没有报告』不可区分: "
+        f"labels={labels}")
+
+
+def test_engine_audit_engine_set_matches_registry():
+    """引擎集合必须等于 `ENGINE_REGISTRY`（MEMORY 铁律 13）。
+
+    AST 口径（`iter_engine_classes`）会混入 `BaseEngine` / `CaseInsensitiveDict` /
+    `Playbook` / `_ProbeEngine` 等**非引擎实体**，并把 6 个注册引擎记成类名
+    （`api_version` ↔ `APIVersionEngine` 等）⇒ 实测 96 vs 注册表 87。
+    """
+    from vulnclaw.engines import ENGINE_REGISTRY
+
+    mod = _load_script(ENGINE_AUDIT_PY, "ea_registry_guard")
+    engines, dropped, _registry_only = mod.select_engines(mod.iter_engine_classes())
+    names = {str(e["name"]) for e in engines}
+    assert names == set(ENGINE_REGISTRY), (
+        "审计报告的引擎集合偏离 ENGINE_REGISTRY：多出 %r，缺少 %r"
+        % (sorted(names - set(ENGINE_REGISTRY))[:8],
+           sorted(set(ENGINE_REGISTRY) - names)[:8]))
+    assert dropped, (
+        "AST 口径本应剔除若干非引擎实体，实际一个都没剔除 —— "
+        "守卫定位可能失效（不是通过）")
+
+
+def test_rootcause_audit_reads_vulnerabilities_key(tmp_path, monkeypatch, capsys):
+    """真实扫描报告把 finding 列表写在 `vulnerabilities` 下 —— 必须能读出来。
+
+    2026-10-05 **外部交叉验证**发现（已实测复现）：`_load` 原先只认
+    `findings` / `results`，而扫描器主报告用的是 `vulnerabilities`
+    ⇒ 一份含 **117 条** finding 的真实报告被读成 **0 条**，仍输出
+    `FINDINGS=0` + exit 0。即：把"文件读不到"改成响亮失败**并没有**堵住
+    主路径的静默零（铁律 12：只修第一处＝假闭环）。
+    """
+    import sys
+
+    mod = _load_script(ROOTCAUSE_PY, "fra_vulnkey_guard")
+    p = tmp_path / "report_x.json"
+    p.write_text(json.dumps({
+        "target": "t",
+        "vulnerabilities": [
+            {"severity": "High", "type": "sqli", "url": "http://a/1"},
+            {"severity": "Low", "type": "xss", "url": "http://a/2"},
+        ],
+    }), encoding="utf-8")
+    assert len(mod._load(str(p))) == 2, (
+        "报告用 `vulnerabilities` 键时被读成 0 条 ⇒ 主路径静默零"
+        "（实测真实报告 117 条被读成 0）")
+    monkeypatch.setattr(sys, "argv",
+                        ["failure_rootcause_audit.py", "--report", str(p)])
+    rc = mod.main()
+    out = capsys.readouterr().out
+    assert rc == 0, f"合法报告不应非零退出，实际 {rc}"
+    assert "FINDINGS=2" in out, f"真实报告应报 2 条 finding，实际输出: {out!r}"
+
+
+def test_report_archive_helpers_find_rolled_and_reject_paths(tmp_path):
+    """共享归档 helper：滚动归档要列全、条目要能读、**必须拒绝路径片段**。
+
+    这三个 helper（`core/utils.py`）是 dashboard / MCP / 审计脚本的共用查找面
+    —— 同一语义只能有一处实现（铁律 12）。
+    """
+    import zipfile
+
+    from vulnclaw.core.utils import (iter_report_archives,
+                                     list_archived_report_names,
+                                     read_archived_report_text)
+
+    d = tmp_path / "reports"
+    d.mkdir()
+    with zipfile.ZipFile(d / "reports_archive.2.zip", "w") as z:
+        z.writestr("report_t_20261001_000000_1.json",
+                   json.dumps({"vulnerabilities": [{"a": 1}]}))
+    with zipfile.ZipFile(d / "reports_archive.zip", "w") as z:
+        z.writestr("report_t_20261002_000000_2.json",
+                   json.dumps({"vulnerabilities": [{"b": 2}]}))
+
+    assert len(iter_report_archives(d)) == 2, "滚动归档没被列全（reports_archive.<n>.zip）"
+    names = list_archived_report_names(d)
+    assert len(names) == 2, f"归档条目没列全: {names}"
+    text = read_archived_report_text(d, names[0])
+    assert text and json.loads(text)["vulnerabilities"], "归档条目读不出来"
+    # 只接受裸条目名 ⇒ 否则退化成"任意读 zip 成员"。
+    # ⚠️ 断言必须**有判别力**：只断言 `None` 会被"该成员本来就不存在"蒙混过关
+    # （变异验证实测 SURVIVED）。故在 zip 里**真的放一个带斜杠的成员**——
+    # 一旦防护被去掉，它就会被读出来 ⇒ 断言才会红。
+    with zipfile.ZipFile(d / "reports_archive.2.zip", "a") as z:
+        z.writestr("sub/inner.json", json.dumps({"vulnerabilities": [{"c": 3}]}))
+    assert read_archived_report_text(d, "sub/inner.json") is None, (
+        "带路径片段的条目名被接受了 ⇒ 退化成任意读 zip 成员")
+    assert read_archived_report_text(d, "../" + names[0]) is None
+
+
+def test_engine_audit_engine_selection_wired_in_main():
+    """`main()` 必须真的**走**注册表口径，而不只是"存在一个正确的辅助函数"。
+
+    变异验证教训（2026-10-05 实测）：只断言 `select_engines()` 的语义时，把 `main`
+    里的调用点退回 `iter_engine_classes()`（即 `engines, dropped, only = iter_engine_classes(), [], []`）
+    **守卫仍然全绿（SURVIVED）** —— 守住了实现，没守住**接线**，属"覆盖错觉"。
+    故补这条 AST 接线断言，与上面的语义断言**成对**才构成完整防线。
+    """
+    tree = _tree(ENGINE_AUDIT_PY)
+    fn = _func(tree, "main", ENGINE_AUDIT_PY)
+    wired = []
+    for node in ast.walk(fn):
+        if not isinstance(node, ast.Assign):
+            continue
+        # ⚠️ 目标是**元组解包**（`engines, dropped, only = select_engines(...)`），
+        # 不是裸 Name —— 只匹配 ast.Name 会让本守卫在干净代码上恒红（实测踩过）。
+        names: list[str] = []
+        for t in node.targets:
+            if isinstance(t, ast.Name):
+                names.append(t.id)
+            elif isinstance(t, (ast.Tuple, ast.List)):
+                names.extend(e.id for e in t.elts if isinstance(e, ast.Name))
+        if "engines" not in names:
+            continue
+        if isinstance(node.value, ast.Call):
+            f = node.value.func
+            wired.append(f.id if isinstance(f, ast.Name)
+                         else getattr(f, "attr", "<expr>"))
+    assert "select_engines" in wired, (
+        "main() 里 `engines` 不是经 select_engines() 赋值的 ⇒ 引擎集合又回到 AST 口径"
+        f"（实际调用: {wired!r}）")

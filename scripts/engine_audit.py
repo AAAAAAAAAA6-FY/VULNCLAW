@@ -24,6 +24,8 @@ import json
 import os
 import re
 import sys
+import time
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -106,16 +108,97 @@ def count_refs(blob: str, name: str) -> int:
     return len(re.findall(rf"\b{re.escape(name)}\b", blob))
 
 
+def _archive_paths() -> list[Path]:
+    """所有 reports 归档 zip —— **含滚动归档**。
+
+    `core/utils.py::_roll_if_oversize` 在归档超过上限时会把 `reports_archive.zip`
+    轮转成带编号的文件（`utils.py:1693` 用 `glob("%s.*.zip" % stem)` 收拾它们）。
+    只读第一个文件会漏掉更早的那批报告。
+    """
+    reports_dir = ROOT / "_runtime_cache" / "reports"
+    return sorted(p for p in reports_dir.glob("reports_archive*.zip") if p.is_file())
+
+
+def _stamp_to_mtime(name: str) -> float:
+    """从 `report_<target>_<YYYYMMDD_HHMMSS>_<uniq>.json` 解析时间戳 → epoch。
+
+    归档条目内部没有可信 mtime（zip 时间由写入方决定），故用**文件名里的时间戳**
+    排序——这也正是扫描侧命名保证唯一的那个时间戳（见 runners/scan_runner.py）。
+    """
+    m = re.search(r"_(\d{8}_\d{6})_", os.path.basename(name))
+    if not m:
+        return 0.0
+    try:
+        return time.mktime(time.strptime(m.group(1), "%Y%m%d_%H%M%S"))
+    except ValueError:
+        return 0.0
+
+
 def load_recent_hits(n: int) -> tuple[dict[str, int], list[str]]:
-    """从最近 n 份报告统计引擎命中数（finding 的 engine/source/type 字段）。"""
-    paths = sorted(
-        glob.glob(str(ROOT / "_runtime_cache" / "reports" / "report_*.json")),
-        key=os.path.getmtime, reverse=True,
-    )[:n]
-    hits: dict[str, int] = {}
-    for p in paths:
+    """从最近 n 份报告统计引擎命中数（finding 的 engine/source/type 字段）。
+
+    ⚠️ **归档也算数**（2026-10-05 修正）：`core/utils.py::_roll_runtime` 每次扫描启动
+    时把冷 `report_*` **全量**收进 `reports/reports_archive.zip`（活文件保护窗口默认
+    1h），而本函数原先只 glob 活目录 ⇒ 归档后恒返回空、报告印 `(无报告)`、
+    "近扫描命中"列全为 0、"保留"分类恒为 0。
+    实测：`live_report_json = 0` / `archived_report_json = 13`（数据在，只是没人读）。
+
+    后续两处补正（2026-10-05 外部交叉验证提出，均已核实）：
+      1. 滚动归档 `reports_archive.<n>.zip` 也要读（`_roll_if_oversize` 会产生）；
+      2. 归档**读不出来必须可见**，不得 `except: pass` —— 否则"归档损坏"与
+         "归档里没有报告"不可区分，与本项目静默失败家族同型。
+    """
+    reports_dir = ROOT / "_runtime_cache" / "reports"
+    entries: list[tuple[float, str, str]] = []  # (排序键, 引用, "live"|"archived")
+    warnings: list[str] = []
+
+    for p in glob.glob(str(reports_dir / "report_*.json")):
+        entries.append((os.path.getmtime(p), p, "live"))
+
+    for zpath in _archive_paths():
         try:
-            d = json.load(open(p, encoding="utf-8"))
+            with zipfile.ZipFile(zpath) as z:
+                for name in z.namelist():
+                    if name.endswith(".json") and "report_" in os.path.basename(name):
+                        entries.append((_stamp_to_mtime(name), name, "archived"))
+        except Exception as exc:  # noqa: BLE001 - 但不静默：见下 warnings
+            warnings.append(f"ARCHIVE_UNREADABLE {zpath.name}: {type(exc).__name__}")
+
+    # 先按时间倒序，再按"去掉数字前缀"的规范名去重：
+    # `_zip_into` 对**重复归档**的同一文件会加 `<epoch>_` 前缀再写一份
+    # （实测同一份 report_http___127_0_0_1_18080_20261004_123436_*.json 在 zip 里
+    # 以 `report_...` / `1791088476_report_...` 两种名字共出现 3 次），
+    # 不去重会让 `--reports 3` 实际只分析 1 份不同报告。
+    entries.sort(key=lambda t: t[0], reverse=True)
+    seen_names: set[str] = set()
+    deduped: list[tuple[float, str, str]] = []
+    for ts, ref, kind in entries:
+        canon = re.sub(r"^\d+_", "", os.path.basename(ref))
+        if canon in seen_names:
+            continue
+        seen_names.add(canon)
+        deduped.append((ts, ref, kind))
+    chosen = deduped[:n]
+
+    hits: dict[str, int] = {}
+    for _ts, ref, kind in chosen:
+        try:
+            if kind == "live":
+                with open(ref, encoding="utf-8") as fh:
+                    d = json.load(fh)
+            else:
+                # 归档条目：到**所有**归档里找它 —— 滚动归档下条目未必在第一个 zip 里
+                d = None
+                for _zp in _archive_paths():
+                    try:
+                        with zipfile.ZipFile(_zp) as z:
+                            if ref in z.namelist():
+                                d = json.loads(z.read(ref).decode("utf-8", "replace"))
+                                break
+                    except Exception:  # noqa: BLE001
+                        continue
+                if d is None:
+                    continue
         except Exception:  # noqa: BLE001
             continue
         vs = d.get("vulnerabilities") or d.get("findings") or []
@@ -127,7 +210,48 @@ def load_recent_hits(n: int) -> tuple[dict[str, int], list[str]]:
                 if val:
                     hits[val] = hits.get(val, 0) + 1
                     break
-    return hits, [os.path.basename(p) for p in paths]
+
+    labels = [
+        os.path.basename(r) + (" (archived)" if k == "archived" else "")
+        for _t, r, k in chosen
+    ]
+    # 归档读不出来时把告警拼进来源列表 ⇒ 会显示在报告头部的"命中统计参考报告"一行，
+    # 不静默（原实现 `except: pass` 会让"归档损坏"看起来像"归档里没有报告"）。
+    return hits, labels + warnings
+
+
+def select_engines(ast_engines: list[dict]) -> tuple[list[dict], list[str], list[str]]:
+    """把 AST 口径的引擎列表**归一到注册表口径**。
+
+    返回 `(engines, dropped_ast_names, registry_only_names)`。
+
+    ⚠️ 为什么必须有（2026-10-05 实测）：`iter_engine_classes()` 只做"扫类 + 取 name"，
+    会把**非引擎实体**一起算进来——实测多出 15 项，其中 `BaseEngine`（基类）、
+    `CaseInsensitiveDict`（数据结构）、`Playbook` / `PlaybookAction`（IR 数据类）、
+    `WAFBypass`、`AntiScanDetector`、`_ProbeEngine` 根本不是引擎；另外 6 个注册引擎
+    被以**类名**计数（`api_version` ↔ `APIVersionEngine`、`deep_chimera`、
+    `parsing_shadow`、`state_chain`、`symbolic_logic`、`websocket_security`），
+    于是它们在 AST 口径里"消失"：87 − 6 + 15 = 96。
+
+    危害是叠加的：`load_recent_hits()` 的命中数按 finding 的 `engine/source/type`
+    字段（即**注册名**）统计，而本报告的行按类名建 ⇒ 那 6 个引擎**即使修好归档读取
+    （F-001）也永远 join 不上命中数**，永远显示 0。
+
+    MEMORY 铁律 13：引擎数一律 `len(ENGINE_REGISTRY)` 现取。
+    """
+    from vulnclaw.engines import ENGINE_REGISTRY  # noqa: PLC0415 - 脚本按需导入 src
+
+    reg_names = sorted(ENGINE_REGISTRY.keys())
+    reg_set = set(reg_names)
+    ast_by_name = {str(e["name"]): e for e in ast_engines}
+    dropped_ast = sorted(n for n in ast_by_name if n not in reg_set)
+    engines = [
+        ast_by_name.get(n)
+        or {"name": n, "class": "", "file": "", "bases": [], "lines": 0}
+        for n in reg_names
+    ]
+    registry_only = sorted(n for n in reg_names if n not in ast_by_name)
+    return engines, dropped_ast, registry_only
 
 
 def main() -> int:
@@ -135,7 +259,7 @@ def main() -> int:
     ap.add_argument("--reports", type=int, default=3, help="参考最近几份扫描报告（默认 3）")
     args = ap.parse_args()
 
-    engines = iter_engine_classes()
+    engines, dropped_ast, registry_only = select_engines(iter_engine_classes())
     if not engines:
         print("NO_ENGINE_FOUND")
         return 2
@@ -181,6 +305,13 @@ def main() -> int:
         f"盘点引擎总数：**{total}** ｜ 靶场未覆盖·不可判死：**{len(cand)}** ｜ "
         f"需补样本/存疑：**{len(nosample)}** ｜ 保留：**{len(keep)}**  ",
         f"命中统计参考报告：{', '.join(report_files) if report_files else '(无报告)'}",
+        f"引擎集合口径：`ENGINE_REGISTRY`（{len(engines)} 个）"
+        + (f" ｜ AST 口径多出且已剔除：{len(dropped_ast)} 个" if dropped_ast else "")
+        + (
+            f" ｜ 仅有注册名、无 AST 信息：{', '.join(registry_only)}"
+            if registry_only
+            else ""
+        ),
         "",
         "> 本报告由 `scripts/engine_audit.py` 生成，**只出报告不改代码**。",
         "",

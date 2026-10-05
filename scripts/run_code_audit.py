@@ -45,15 +45,28 @@ def main():
     if result.stderr:
         print("[stderr]", result.stderr[:500])
     
-    # 4. 查找报告
+    # 4. 查找报告（活目录 + 归档 zip —— 归档轮转会把活目录清空）
     print("\n[4/4] 查找生成报告...")
-    report_files = list((PROJECT_ROOT / "_runtime_cache" / "reports").glob("report_*.json"))
+    reports_dir = PROJECT_ROOT / "_runtime_cache" / "reports"
+    report_files = list(reports_dir.glob("report_*.json"))
     if report_files:
         latest = max(report_files, key=lambda f: f.stat().st_mtime)
         print(f"   ✅ 最新报告: {latest}")
         print(f"   📄 大小: {latest.stat().st_size} bytes")
     else:
-        print("   ⚠️ 未找到报告文件，扫描可能未成功")
+        # 2026-10-05：`compact_runtime_artifacts` 会把冷 `report_*` 全量收进
+        # `reports_archive*.zip`，此后活目录为空。原实现只打印一句"未找到"，
+        # 与"扫描真的没产出"不可区分 ⇒ 这里显式报出归档里的存量。
+        try:
+            from vulnclaw.core.utils import list_archived_report_names
+            archived = list_archived_report_names(reports_dir)
+        except Exception:  # noqa: BLE001 - 缺 PYTHONPATH 时退化为原提示
+            archived = []
+        if archived:
+            print(f"   ℹ️ 活目录无报告，归档 zip 里有 {len(archived)} 份"
+                  f"（最新 {archived[-1]}）")
+        else:
+            print("   ⚠️ 未找到报告文件，扫描可能未成功")
     
     print("\n" + "=" * 60)
     print("  ✅ 代码审计执行完成")

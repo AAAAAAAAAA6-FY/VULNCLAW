@@ -1501,6 +1501,59 @@ def _runtime_cache_dir() -> str:
     return os.path.join(root, "_runtime_cache")
 
 
+def iter_report_archives(reports_dir) -> list:
+    """列出所有扫描报告归档 zip —— **含滚动归档** `reports_archive.<n>.zip`。
+
+    2026-10-05：归档轮转（`compact_runtime_artifacts` 的 reports 分支 +
+    `_roll_if_oversize`）会把冷 `report_*` **全量**收进 zip，滚动后还会出现带编号的
+    归档文件。消费方只 glob 活目录会**静默丢掉全部历史报告**——
+    实测 `live_report_json = 0` / `archived_report_json = 13`（数据在，只是没人读）。
+    """
+    try:
+        return sorted(p for p in Path(str(reports_dir)).glob("reports_archive*.zip")
+                      if p.is_file())
+    except OSError:
+        return []
+
+
+def list_archived_report_names(reports_dir) -> list:
+    """归档 zip 内的报告条目名（只列名字，不读内容）。"""
+    import zipfile as _zip
+
+    names: list = []
+    for zp in iter_report_archives(reports_dir):
+        try:
+            with _zip.ZipFile(zp) as z:
+                names.extend(n for n in z.namelist()
+                             if n.endswith(".json")
+                             and "report_" in os.path.basename(n))
+        except Exception as exc:  # noqa: BLE001 - 容错但**不静默**：归档损坏必须可见
+            logger.warning(f"⚠️ 报告归档不可读 {zp.name}: {type(exc).__name__}: {exc}")
+    return names
+
+
+def read_archived_report_text(reports_dir, name: str) -> Optional[str]:
+    """按条目名从任意归档 zip 读报告原文；读不到返回 `None`。
+
+    只接受**裸条目名**（与 `os.path.basename` 相同），不接受路径片段 —— 否则这个
+    函数会退化成"任意读取 zip 内成员"的口子（同 `validate_safe_filename_fragment`
+    的思路）。读失败会告警，不静默返回 None。
+    """
+    import zipfile as _zip
+
+    base = os.path.basename(str(name))
+    if not base or base != str(name):
+        return None
+    for zp in iter_report_archives(reports_dir):
+        try:
+            with _zip.ZipFile(zp) as z:
+                if name in z.namelist():
+                    return z.read(name).decode("utf-8", "replace")
+        except Exception as exc:  # noqa: BLE001 - 同上：告警而非静默
+            logger.warning(f"⚠️ 报告归档读取失败 {zp.name}: {type(exc).__name__}: {exc}")
+    return None
+
+
 def compact_runtime_artifacts(junk_max_age_h: float = 2.0,
                              keep_persistence: int = 3,
                              keep_cookies: int = 4,

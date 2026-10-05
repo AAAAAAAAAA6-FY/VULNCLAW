@@ -1599,8 +1599,36 @@ class MCPJsonRpcHandler:
         """report.get：读取扫描报告原文。按 scan_id 精确匹配，缺省返回最新报告。"""
         import glob as _glob
         import os as _os
+        from vulnclaw.core.utils import (list_archived_report_names,
+                                         read_archived_report_text)
         scan_id = (args.get("scan_id") or "").strip()
         report_dir = self._report_dir()
+
+        def _archived_lookup(want: str):
+            """归档里按 scan_id 子串找一份报告 → (条目名, 原文)；没有则 (None, None)。
+
+            2026-10-05：`compact_runtime_artifacts` 每次扫描启动会把冷 `report_*`
+            **全量**收进 `reports_archive*.zip`（活文件窗口默认 1h）⇒ 此后活目录为空，
+            只 glob 活目录会让本工具对**所有历史扫描**都报"未找到"。
+            """
+            cands = sorted(n for n in list_archived_report_names(report_dir)
+                           if not want or want in _os.path.basename(n))
+            if not cands:
+                return None, None
+            return cands[-1], read_archived_report_text(report_dir, cands[-1])
+
+        def _payload(name: str, report: dict, archived: bool) -> dict:
+            out = {
+                "report_file": _os.path.basename(name),
+                "scan_id_hint": scan_id or None,
+                "report": report,
+            }
+            if archived:
+                out["archived"] = True
+            return {"content": [{"type": "text",
+                                 "text": json.dumps(out, ensure_ascii=False,
+                                                    default=str)}]}
+
         try:
             files = sorted(_glob.glob(str(report_dir / "report_*.json")),
                            key=_os.path.getmtime, reverse=True)
@@ -1614,26 +1642,35 @@ class MCPJsonRpcHandler:
                 # ⇒ 外部 agent 会把**另一个目标**的漏洞清单当成本次扫描结论去写报告。
                 # 工具描述（:549-550）承诺"精确匹配"，实现却是"子串匹配 + 兜底全量" ⇒
                 # 改为 fail-closed：匹配不到就报错，绝不返回别的扫描。
-                raise ValueError(
-                    f"未找到 scan_id={scan_id} 的报告（不做跨扫描兜底：宁可报错，"
-                    f"也不能把其它扫描的结果当成本次结论）"
-                )
+                # 2026-10-05：fail-closed **不变**，但把查找面从"活目录"扩到"活目录+归档"
+                # —— 归档里确实有该 scan_id 时返回它是**精确匹配**，不是兜底。
+                _name, _text = _archived_lookup(scan_id)
+                if _name is None:
+                    raise ValueError(
+                        f"未找到 scan_id={scan_id} 的报告（不做跨扫描兜底：宁可报错，"
+                        f"也不能把其它扫描的结果当成本次结论）"
+                    )
+                try:
+                    return _payload(_name, json.loads(_text), True)
+                except Exception as e:  # noqa: BLE001
+                    raise ValueError(f"归档报告读取失败 {_name}: {e}")
             files = matched
         if not files:
-            raise ValueError("未找到任何扫描报告")
+            # 活目录为空（已被归档轮转清空）→ 退回归档里最新的一份
+            _name, _text = _archived_lookup("")
+            if _name is None:
+                raise ValueError("未找到任何扫描报告")
+            try:
+                return _payload(_name, json.loads(_text), True)
+            except Exception as e:  # noqa: BLE001
+                raise ValueError(f"归档报告读取失败 {_name}: {e}")
         latest = files[0]
         try:
             with open(latest, encoding="utf-8") as fh:
                 report = json.load(fh)
         except Exception as e:  # noqa: BLE001
             raise ValueError(f"报告读取失败: {e}")
-        payload = {
-            "report_file": _os.path.basename(latest),
-            "scan_id_hint": scan_id or None,
-            "report": report,
-        }
-        return {"content": [{"type": "text",
-                             "text": json.dumps(payload, ensure_ascii=False, default=str)}]}
+        return _payload(latest, report, False)
 
     async def _tool_finding_review(self, args: dict) -> dict:
         """finding.review：人工复核回写，形成机检→人判→回流闭环。"""

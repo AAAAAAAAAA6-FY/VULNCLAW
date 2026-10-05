@@ -573,14 +573,32 @@ class DashboardServer:
             reports_dir / f"report_{scan_id}.json",
         ]
         path = next((c for c in candidates if c.is_file()), None)
-        if path is None:
-            return None
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            logger.warning(f"⚠️ [Dashboard] 报告解析失败 {path.name}: {exc}")
-            return None
+        if path is not None:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                logger.warning(f"⚠️ [Dashboard] 报告解析失败 {path.name}: {exc}")
+                return None
+        # 2026-10-05：活目录里没有 → 再查归档 zip。
+        # `compact_runtime_artifacts` 每次扫描启动会把冷 `report_*` **全量**收进
+        # `reports_archive*.zip`（活文件窗口默认 1h）⇒ 此后活目录为空，
+        # 面板点进任何历史扫描都会"报告不存在"。这里按 scan_id 子串精确匹配条目，
+        # 取不到仍旧返回 None（**不改变原来的失败语义**，只是扩大查找面）。
+        from vulnclaw.core.utils import (list_archived_report_names,
+                                         read_archived_report_text)
+        for name in sorted(list_archived_report_names(reports_dir), reverse=True):
+            if scan_id not in Path(name).name:
+                continue
+            text = read_archived_report_text(reports_dir, name)
+            if not text:
+                continue
+            try:
+                return json.loads(text)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"⚠️ [Dashboard] 归档报告解析失败 {Path(name).name}: {exc}")
+                return None
+        return None
 
     def _save_report(self, report: Dict, target: str, scan_id: str) -> Optional[Path]:
         """把扫描结果落盘为报告 JSON（供 /api/scans 等接口读取）。"""
@@ -616,7 +634,7 @@ class DashboardServer:
             logger.warning(f"⚠️ [Dashboard] webhook feed 写入失败: {exc}")
 
     async def _get_scans(self) -> List[Dict]:
-        """获取扫描列表（按报告文件修改时间倒序）。"""
+        """获取扫描列表（按报告文件修改时间倒序；**含归档里的历史报告**）。"""
         scans = []
         reports_dir = self._reports_dir()
         if not reports_dir.is_dir():
@@ -626,10 +644,12 @@ class DashboardServer:
         files += list(reports_dir.glob("web_*.json"))
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
+        live_names = set()
         for path in files[:100]:
             report = self._load_report(path.stem)
             if report is None:
                 continue
+            live_names.add(path.name)
             findings = report.get("vulnerabilities", [])
             scans.append({
                 "scan_id": path.stem,
@@ -644,6 +664,43 @@ class DashboardServer:
                 "severity_stats": report.get("severity_stats", {}),
                 "report_file": path.name,
             })
+
+        # 2026-10-05：归档里的历史报告也要列出来（标 `archived=True`）。
+        # `compact_runtime_artifacts` 每次扫描启动会把冷 `report_*` **全量**收进
+        # `reports_archive*.zip` ⇒ 活目录清空后面板会显示"一份扫描都没有"，
+        # 用户视角等同于"报告全丢了"。扫描 id 用**条目名去 .json**，
+        # 与 `_load_report()` 的归档分支按子串匹配一致，点进去能正常打开。
+        from vulnclaw.core.utils import (list_archived_report_names,
+                                         read_archived_report_text)
+        added = 0
+        for name in sorted(list_archived_report_names(reports_dir), reverse=True):
+            base = Path(name).name
+            if base in live_names or added >= 100:
+                continue
+            text = read_archived_report_text(reports_dir, name)
+            if not text:
+                continue
+            try:
+                report = json.loads(text)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"⚠️ [Dashboard] 归档报告解析失败 {base}: {exc}")
+                continue
+            findings = report.get("vulnerabilities", [])
+            scans.append({
+                "scan_id": base[:-5] if base.endswith(".json") else base,
+                "target": report.get("target", ""),
+                "scan_time": report.get("scan_time", ""),
+                "status": "completed",
+                "elapsed_seconds": report.get("elapsed_seconds"),
+                "total_tasks": report.get("total_tasks"),
+                "processed_tasks": report.get("processed_tasks"),
+                "findings_count": len(findings),
+                "verified_findings": report.get("verified_findings", 0),
+                "severity_stats": report.get("severity_stats", {}),
+                "report_file": base,
+                "archived": True,
+            })
+            added += 1
         return scans
 
     async def _get_scan_detail(self, scan_id: str) -> Dict:
