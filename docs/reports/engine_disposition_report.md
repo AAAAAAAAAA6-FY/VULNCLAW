@@ -1,6 +1,6 @@
 # 边缘引擎处置建议（G.2 盘点报告）
 
-生成时间：2026-10-05 20:16:47  
+生成时间：2026-10-06 01:10:38  
 盘点引擎总数：**87** ｜ 靶场未覆盖·不可判死：**58** ｜ 需补样本/存疑：**19** ｜ 保留：**10**  
 命中统计参考报告：report_http___127_0_0_1_18080_20261004_123436_32124798300.json (archived), report_https___signup_ticketmaster_com_bugbountytest_20260929_043212_182776336200.json (archived), report_https___signup_ticketmaster_com_bugbountytest_20260929_015908_16864214800.json (archived)
 引擎集合口径：`ENGINE_REGISTRY`（87 个） ｜ AST 口径多出且已剔除：15 个 ｜ 仅有注册名、无 AST 信息：api_version, deep_chimera, parsing_shadow, state_chain, symbolic_logic, websocket_security
@@ -113,7 +113,7 @@
 | `mobile_api` | MobileAPIEngine | mobile_engines.py | 4 | 3 | 198 | 中 | 保留 |
 | `idor` | IDOREngine | auth_idor_engines.py | 70 | 8 | 638 | 高 | 保留 |
 | `race_condition` | RaceConditionEngine | http_engines.py | 15 | 11 | 184 | 中 | 保留 |
-| `ssrf` | SSRFEngine | net_ssrf_engines.py | 78 | 11 | 650 | 高 | 保留 |
+| `ssrf` | SSRFEngine | net_ssrf_engines.py | 79 | 11 | 665 | 高 | 保留 |
 
 ## 下一步
 

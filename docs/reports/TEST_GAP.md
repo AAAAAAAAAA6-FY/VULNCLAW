@@ -5,8 +5,8 @@
 > 引擎覆盖 = 引擎注册名是否在任何测试文件中被提到（粗略但足以定位 gap）。
 > 注意：这里统计静态引擎定义；继承名称、模块常量名称或动态注册可能不在 静态表中。运行时实例化/启用数量以扫描报告的 `engine_inventory` 为准。
 
-- 测试文件：**218** 个
-- 测试函数：**3281** 个
+- 测试文件：**220** 个
+- 测试函数：**3293** 个
 - 引擎总数：**87** ｜ 有测试提及：**87** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**87** 个引擎的**类名出现**在「名含 `_deep_` 且正文含evidence/payload 字样」的**测试函数**源码里 —— ⚠️ **这是存在性/文本口径，不等于断言有效**：类名出现在 import 或任意一行即可计入，「断言是否真的校验了该引擎」**本脚本不检查**。2026-10-05 修正：只认 `test*` 函数（helper 不再算深度测试）、判定改用 AST 反解文本（注释不再计入）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 
@@ -205,10 +205,12 @@
 | test_httpbin_live.py | 6 |
 | test_idor_multirole_e2e.py | 6 |
 | test_js_triage.py | 6 |
+| test_jwt_weak_secret.py | 6 |
 | test_oob_url_probe.py | 6 |
 | test_poc_generator.py | 6 |
 | test_react_tool_loop.py | 6 |
 | test_sp17_export.py | 6 |
+| test_ssrf_payload_coverage.py | 6 |
 | test_agent_audit_trail.py | 5 |
 | test_parsing_shadow.py | 5 |
 | test_prompt_registry_guard.py | 5 |

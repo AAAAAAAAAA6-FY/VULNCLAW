@@ -424,11 +424,33 @@ class JWTEngine(BaseEngine):
         try:
             import jwt as jwt_lib
         except ImportError:
+            # 2026-10-06：此前是**静默 return None** —— 未装 PyJWT 时整项弱密钥
+            # 爆破能力消失（severity=Critical 级检出），不报错、不降级、只少检出，
+            # 连 fixture 都只表现为"4 条 evidence 未命中"，极难归因。
+            # ⇒ 改为显式告警：让"依赖缺失"与"密钥确实不弱"在日志上可区分。
+            logger.warning(
+                "⚠️ [JWT] PyJWT 未安装 ⇒ HS* 弱密钥爆破能力已关闭"
+                "（严重度 Critical 的检出项）。安装：pip install 'vulnclaw[full]'"
+            )
             return None
 
         secrets_to_test = list(self.WEAK_SECRETS)
         secrets_to_test.extend(getattr(self, '_advanced_weak_secrets', []))
-        secrets_to_test = list(dict.fromkeys(secrets_to_test))[:50]
+        secrets_to_test = list(dict.fromkeys(secrets_to_test))
+        # 2026-10-06：原为 `[:50]`，把字典从 108 条截到 50 条。
+        # ⇒ **58 条被静默丢弃**，且丢的全是真实场景高频弱密钥
+        #   （redis / elastic / kibana / grafana / jenkins / nexus / ...）
+        # 实测：用 `redis` 签的 token 在截断下**检不出**（密钥排在第 50 条之后）。
+        # 离线验签是纯 CPU 的 HMAC-SHA256，108 条实测耗时在毫秒级
+        # ⇒ 没必要为省这点时间砍一半字典（与 SSRF 的max_payloads 同型缺陷：
+        #   一个"看起来像性能调优"的旋钮，实则决定能力有无，且不报错）。
+        # 现按类属性 WEAK_SECRET_TRIES_CAP 控制，留一个显式的预算旋钮。
+        cap = getattr(self, 'WEAK_SECRET_TRIES_CAP', None)
+        if cap:
+            secrets_to_test = secrets_to_test[:cap]
+        if not secrets_to_test:
+            logger.warning("⚠️ [JWT] 弱密钥字典为空，无法进行弱密钥爆破")
+            return None
 
         def _decode_sync():
             for secret in secrets_to_test:

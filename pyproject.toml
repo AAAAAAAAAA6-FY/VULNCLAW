@@ -62,7 +62,16 @@ dev = [
 #   chromadb             -> orchestrator 向量记忆（ai/core.py，import chromadb）
 #   tree-sitter / tree_sitter_languages -> SP16.3 调用链 AST 定义表（code/graph.py）
 #   fakeredis            -> E6 分布式分片在无 Redis 环境下的模拟后端（distributed/*）
-#   uvicorn              -> Dashboard 服务（dashboard/server.py）
+#   uvicorn-> Dashboard 服务（dashboard/server.py）
+#   PyJWT                -> JWT 引擎 HS* 弱密钥爆破（engines/auth_token_engines.py:425）
+#
+# 2026-10-06 新增 PyJWT（此前**任何依赖段都没声明它**，属隐式依赖）：
+#   `_try_weak_secret()` 是 `try: import jwt / except ImportError: return None`，
+#   ⇒ 未装时**整项JWT 弱密钥爆破能力静默关闭**，不报错、不降级、只少检出。
+#   且它产出的 finding 是 severity=**Critical**（可伪造任意 Token 提权），
+#   属"不装就等于少一个 Critical 级检测"，比curl_cffi 更该装 ⇒ 进 full 而非 stealth。
+#   CI（ci.yml 只 `pip install -e .`）此前同样不装 ⇒ 该缺陷在 CI 上也存在。
+#   回归锁：tests/test_jwt_weak_secret.py（含依赖缺失时的可观测性断言）。
 full = [
     "curl_cffi>=0.7.0",
     "chromadb>=0.4.0",
@@ -70,6 +79,7 @@ full = [
     "tree_sitter_languages>=1.10.0",
     "fakeredis>=2.20.0",
     "uvicorn>=0.27.0",
+    "PyJWT>=2.8.0",
 ]
 # 隐身渲染后端：scrapling[fetchers] 提供 AsyncStealthySession（基于 patchright 的
 # 指纹伪造/反爬 fetch）。仅用于 core/render_session.py 的 fetch() 取 HTML 路径；

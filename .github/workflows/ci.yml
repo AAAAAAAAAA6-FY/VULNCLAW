@@ -32,9 +32,13 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e .
-          # pytest-asyncio 必装：全量测试大量使用（pyproject asyncio_mode="strict"），
+          # 装 full 段：PyJWT 在此（JWT HS* 弱密钥爆破依赖它）。此前 CI 只
+          # `pip install -e .`，而 PyJWT 属optional ⇒ CI 上该能力静默关闭，
+          # 却因引擎靠其他分支仍返回 finding 而"看不出来"
+          # （docs/reports/EVIDENCE_MISS.md 曾记录 4 条静默归因缺口）。
+          # 另：pytest-asyncio 必装 —— 全量测试大量使用（pyproject asyncio_mode="strict"），
           # 缺失会导致 collection error 而非失败用例。
+          pip install -e ".[full]"
           pip install ruff pytest pytest-cov pytest-asyncio
 
       - name: Lint with ruff
@@ -78,9 +82,10 @@ jobs:
         run: |
           python scripts/benchmark.py \
             --min-detection-rate 0.8 \
-            --max-false-rate 0.2
+            --max-false-rate 0.2 \
+            --strict-evidence
 
-      #2026-10-06 新增。此前本脚本不在任何 workflow 里（只被一次性审计脚本
+      # 2026-10-06 新增。此前本脚本不在任何 workflow 里（只被一次性审计脚本
       # _runtime_cache/audit_20261005/run_audits.ps1 调用），导致"引擎实跑是否符合
       # fixture 声明"这件事**默认不会自动触发** —— 而它恰恰是已被变异检查证明
       # 有效的能力（scripts/depth_mutation_check.py：10 引擎 × 2 类变异 = 20/20 KILLED）。

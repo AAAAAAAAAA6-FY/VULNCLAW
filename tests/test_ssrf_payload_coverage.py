@@ -109,6 +109,55 @@ def test_no_payload_is_silently_truncated(ssrf_engine):
     )
 
 
+#: payload 条数上界（2026-10-06 对面建议加的"未来增长撞红"闸门）。
+#:
+#: 为什么需要：`max_payloads = None` 语义是**无上界**。2026-10-06 那次修复把
+#: "截断"换成了"全量"，方向对，但同时把上界也取消了。风险在**未来**：
+#: payloads 已经从 ~70 涨到 89（"≈70 个"那句过期旁注就是这么来的）。
+#: 无上界 ⇒ 继续增长会**静默放大 HTTP 请求量**。
+#:
+#: 为什么这些路径没有自动兜底：主链路有界
+#: （`ai/v100/phases/phases_executor.py:2265` 运行时用整数覆写
+#: `engine.max_payloads = payload_limit`），但**非主链路**没有：
+#: `scripts/benchmark.py`、MCP `engine.run`、直接调用 —— 全量 89 条。
+#: `HTTP_MAX_REQUESTS_PER_TARGET`（settings.py:1499）与 breaker
+#: （core/utils.py / core/oob_channel.py）不保证覆盖这些路径。
+#:
+#: 阈值依据（实测全库 15 个带 payload 的引擎）：
+#:   ssrf=89（唯一 outlier）· cmdi=63 · el_injection=61 · xss=58
+#:   crlf=47 · ldap=38 · nosql=36 · open_redirect=31 · xxe=22 ·中位数=31
+#: ⇒ 96 保留约 8% 余量：够正常增补，又能在"悄悄涨一波"时撞红。
+PAYLOAD_COUNT_CEILING = 96
+
+
+def test_payload_count_under_ceiling():
+    """payload 条数不得超过 PAYLOAD_COUNT_CEILING（防未来静默放大请求量）。
+
+    这条与 `test_no_payload_is_silently_truncated` 是**一对反向约束**：
+    - 那条防"截断"（少发 ⇒ 能力丢失）
+    - 这条防"膨胀"（多发 ⇒ 成本失控）
+    两者夹出一条窄带，payload 增长必须**显式复核预算**才能通过。
+    """
+    total = len(ssrf_engine_payloads())
+    assert total <= PAYLOAD_COUNT_CEILING, (
+        f"SSRF payload 数 {total} 超过上界 {PAYLOAD_COUNT_CEILING}。"
+        f"请在复核下列事项后再调高该上界：\n"
+        f"  1) 非主链路（benchmark.py / MCP engine.run / 直接调用）"
+        f"没有 payload_limit 覆写，会按全量发起请求；\n"
+        f"  2) HTTP_MAX_REQUESTS_PER_TARGET / breaker 是否覆盖该引擎；\n"
+        f"  3) 新增 payload 是否真有必要（能否合并/用参数化替代）。"
+    )
+
+
+def ssrf_engine_payloads() -> list:
+    """取 ssrf 引擎的 payload 列表（独立成函数便于多处复用）。"""
+    from vulnclaw.core.scanner import get_engine_by_name
+
+    engine = get_engine_by_name("ssrf")
+    assert engine is not None, "SSRF 引擎未注册"
+    return list(engine.payloads)
+
+
 def test_ssrf_fixture_health_has_no_bad_case():
     """端到端锁：ssrf 的fixture 必须零 BAD（回归即红）。
 
