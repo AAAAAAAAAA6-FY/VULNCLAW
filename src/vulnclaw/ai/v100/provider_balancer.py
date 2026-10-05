@@ -420,6 +420,29 @@ class ProviderBalancer:
             if config["available"] and config["weight"] < 5:
                 config["weight"] = min(10, config["weight"] + 0.05)
 
+            # 2026-10-05：**vendor 级连坐** —— 可用性/冷却在同一 vendor 的所有条目间共享。
+            #
+            # 为什么必须有：`_expand_enabled_models` 造出的 `<provider>::<model>` 条目
+            # 与基条目**共用同一个端点与账户配额**。实测的 429 是**账户级**
+            # （`余额不足或无可用资源包`，影响该 vendor 全部模型，不是单个模型）。
+            # 若健康状态不共享，vendor 进冷却后**兄弟条目照样把流量打进刚失败的供应商**，
+            # 尤其会毁掉 expensive 档（verify / planning）的可靠性。
+            # 这条由全量回归的 `test_sp23_tier_router::test_failover_within_tier_subset` 抓出。
+            #
+            # 已知代价（有界、可接受）：单个模型配额耗尽会连坐同 vendor 的健康模型。
+            # 判定依据：冷却仅 60s 且成功后自动恢复；而"打进已知故障供应商"
+            # 的代价（整轮 verify 失败）更高 —— fail-safe 优先。
+            _base = config.get("_base_provider") or provider_key
+            for _k, _cfg in self.providers.items():
+                if _k == provider_key:
+                    continue
+                if _k != _base and _cfg.get("_base_provider") != _base:
+                    continue
+                _cfg["available"] = config["available"]
+                _cfg["consecutive_failures"] = config["consecutive_failures"]
+                if not config["available"]:
+                    _cfg["cooldown_until"] = config["cooldown_until"]
+
     def get_stats(self) -> Dict:
         """获取统计信息"""
         stats = {}

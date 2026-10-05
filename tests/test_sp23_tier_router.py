@@ -89,6 +89,39 @@ async def test_failover_within_tier_subset(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_vendor_health_shared_across_expanded_entries(monkeypatch):
+    """vendor 进冷却后，同 vendor 的 `<provider>::<model>` 兄弟条目必须**一起**不可用。
+
+    2026-10-05：`_expand_enabled_models` 新增的条目与基条目**共用同一端点与账户配额**
+    （实测 429 是账户级的"余额不足或无可用资源包"，影响该 vendor 全部模型）。
+    若不共享健康状态，vendor 故障后兄弟条目照样把流量打进刚失败的供应商 ——
+    对 expensive 档（verify / planning）尤其致命。
+
+    本守卫固化"vendor 级连坐"，**两个方向都查**（基 → 兄弟、兄弟 → 基）。
+    """
+    b = _enable_tier(monkeypatch, _make_balancer())
+    sibs = {k: c["_base_provider"] for k, c in b.providers.items()
+            if c.get("_base_provider")}
+    if not sibs:
+        pytest.skip("当前配置没有扩展出的兄弟条目（AI_MODELS 的模型都已有基条目）")
+    sib = next(k for k, base in sibs.items() if base == "zhipu")
+
+    # 方向一：基条目失败 → 兄弟条目一起冷却
+    for _ in range(3):
+        await b.record_result("zhipu", False)
+    assert b.providers["zhipu"]["available"] is False
+    assert b.providers[sib]["available"] is False, "vendor 冷却未连坐到兄弟条目"
+    assert b.providers[sib]["cooldown_until"] > 0, "兄弟条目没有继承冷却截止时间"
+
+    # 方向二：兄弟条目失败 → 基条目（及同 vendor 其他条目）一起冷却
+    b2 = _enable_tier(monkeypatch, _make_balancer())
+    for _ in range(3):
+        await b2.record_result(sib, False)
+    assert b2.providers[sib]["available"] is False
+    assert b2.providers["zhipu"]["available"] is False, "兄弟条目失败未连坐到基条目"
+
+
+@pytest.mark.asyncio
 async def test_unconfigured_tier_fields_default_fallback(monkeypatch):
     monkeypatch.delattr(settings, "model_tier_routing", raising=False)
     monkeypatch.delattr(settings, "tier_cheap_codes", raising=False)
