@@ -663,6 +663,35 @@ def test_report_archive_helpers_find_rolled_and_reject_paths(tmp_path):
     assert read_archived_report_text(d, "../" + names[0]) is None
 
 
+def test_governance_probe_classifies_missing_dependency_as_unexecutable():
+    """探针必须把"能启动但缺依赖"的脚本入口判成 UNEXECUTABLE。
+
+    2026-10-05：`_BAD_MARKERS` 原先漏了 `No module named` / traceback ⇒
+    一个因缺依赖而必然失败的脚本包装入口会被判成 **EXECUTABLE**（假阳性）。
+    机制来自诊断报告 `SCANNER_DIAGNOSIS_20261005.md` 的 P0-1，经复核实为真。
+
+    ⚠️ 这条守卫**同时**断言"正常用法提示必须判 EXECUTABLE" —— 防止有人照该报告
+    的建议改成 `rc == 0`（`-h` 在多数 CLI 上返回 1/2，那会把**大量能正常跑的工具
+    误杀**，比假阳性更糟：会让人去补一个本来好好的工具）。
+    """
+    mod = _load_script(os.path.join(SCRIPTS_DIR, "tool_governance_audit.py"),
+                       "tga_probe_guard")
+    for blob in (
+        "C:\\Python\\python.exe: No module named sqlmap",
+        # ⚠️ 这条**必须只含 traceback 这一个特征串**：早先的写法里同时带了
+        # `ImportError`，于是删掉 traceback 特征串后守卫仍绿（变异验证实测 SURVIVED）。
+        # 每条用例都要能**单独**证明对应特征串在起作用。
+        'Traceback (most recent call last):\n  File "x.py", line 3\nValueError: boom',
+        "ImportError: cannot import name 'x'",
+        "python: can't open file 'x.py': [Errno 2] No such file or directory",
+        "",
+    ):
+        assert mod._classify_probe(blob) == "UNEXECUTABLE", f"未识别为不可用: {blob!r}"
+    for blob in ("Usage: sqlmap [options]", "Usage of fff.exe:",
+                 "___\n       __H__\n ___ ___[)]_____"):
+        assert mod._classify_probe(blob) == "EXECUTABLE", f"误杀正常输出: {blob!r}"
+
+
 def test_engine_audit_engine_selection_wired_in_main():
     """`main()` 必须真的**走**注册表口径，而不只是"存在一个正确的辅助函数"。
 

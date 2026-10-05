@@ -27,8 +27,37 @@ DIR_YAML = ROOT / "src" / "vulnclaw" / "core" / "data" / "tool_directory.yaml"
 
 _PROBE_TIMEOUT = 20
 # 这些字样出现即说明"文件在但跑不起来"（缺 DLL / 架构不符 / 权限 / 解释器缺失）
-_BAD_MARKERS = ("not a valid win32", "cannot execute", "no such file", "error while loading",
-                "permission denied", "bad cpu type", "is not recognized")
+# 2026-10-05：补**脚本/解释器型工具的缺依赖与崩溃**特征 —— 原表漏了 `No module named`
+# 与 traceback，于是一个"能启动但必然失败"的脚本包装入口会被判成 EXECUTABLE，
+# 让工具可用性出现**假阳性**（诊断报告 SCANNER_DIAGNOSIS_20261005.md 的 P0-1
+# 提出的机制，经复核为真；但该报告建议的"改判 exit_code == 0"**不采纳**，
+# 理由见 `_classify_probe` 的 docstring）。
+_BAD_MARKERS = (
+    "not a valid win32", "cannot execute", "no such file", "error while loading",
+    "permission denied", "bad cpu type", "is not recognized",
+    # --- 2026-10-05 补：缺依赖 / 解释器崩溃 ---
+    "no module named", "modulenotfounderror", "importerror",
+    "traceback (most recent call last)", "syntaxerror",
+    "can't open file", "cannot find the file", "the system cannot find",
+    "command not found",
+)
+
+
+def _classify_probe(blob: str) -> str:
+    """按探针输出判定 `EXECUTABLE` / `UNEXECUTABLE`（抽成纯函数，便于守卫直测）。
+
+    **刻意不看 rc**（沿用原设计，2026-10-05 复核后保留）：
+    `-h` 在多数 CLI 上返回 1/2（用法提示），按 rc 判会把**大量能正常跑的工具**
+    误判为不可用 —— 那比起假阳性更糟（会让人去"补"一个本来好好的工具）。
+    真正要判的是：**有没有产出输出** + **是否命中失败特征串**。
+    """
+    text = (blob or "").strip()
+    if not text:
+        return "UNEXECUTABLE"
+    low = text.lower()
+    if any(m in low for m in _BAD_MARKERS):
+        return "UNEXECUTABLE"
+    return "EXECUTABLE"
 
 
 def _probe_tools(names):
@@ -60,8 +89,8 @@ def _probe_tools(names):
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=_PROBE_TIMEOUT)
             blob = ((r.stdout or "") + (r.stderr or "")).strip()
-            low = blob.lower()
-            if not blob or any(m in low for m in _BAD_MARKERS):
+            state = _classify_probe(blob)
+            if state == "UNEXECUTABLE":
                 rows.append((name, "UNEXECUTABLE",
                              blob.splitlines()[0][:90] if blob else "无输出"))
             else:
