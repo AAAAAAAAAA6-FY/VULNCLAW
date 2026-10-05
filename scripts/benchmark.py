@@ -520,6 +520,30 @@ def main() -> int:
         help="正例须命中 evidence_contains 才计 TP（默认关＝沿用历史口径，保证可复现）",
     )
     ap.add_argument(
+        # 2026-10-06新增（P2-2 评估用）：只报告分支归因，不改变判定。
+        #
+        # 为什么需要：`_evidence_matches` 的存在意义是拦「分支静默失效」
+        # （引擎还活着，但命中的是别的分支 ⇒ 粗判定 `len(findings)>0` 照样算 TP）。
+        # 但直接开 `--strict-evidence` 做门禁风险大：历史口径一直是
+        # 「有 finding 即 TP」，一开会让大批 case 变 FN ⇒ 门禁立刻红。
+        # ⇒ 先用本开关把「evidence 未命中」的 case 全部列出来并计数，
+        #   评估真实规模后再决定是否升级为门禁。
+        #
+        # 与 `--strict-evidence` 的关系：互斥（都涉及归因，语义相反，
+        # 同时给会让人误解哪个在生效）。
+        "--report-evidence-miss", action="store_true",
+        help=(
+            "只报告分支归因缺口：打印 evidence_matched=False 的 case 明细与计数，"
+            "但**不改变 TP/FP 判定**（默认口径不变）。用于评估"
+            "--strict-evidence 若设为门禁的冲击面。与 --strict-evidence 互斥。"
+        ),
+    )
+    ap.add_argument(
+        # 只报告模式下把明细写到这里（默认打印到 stdout）
+        "--evidence-miss-report", default="",
+        help="配合 --report-evidence-miss：把明细写入该 markdown 路径",
+    )
+    ap.add_argument(
         "--mode", choices=("fixtures", "eval"), default="fixtures",
         help="fixtures 运行引擎 mock 基准；eval 评估已有扫描报告",
     )
@@ -553,6 +577,16 @@ def main() -> int:
         help="fixtures 模式最高总体误报率",
     )
     args = ap.parse_args()
+
+    # 2026-10-06（P2-2）：两个开关都改变/观察归因，语义相反，
+    # 同时给会让人误解到底哪个在生效 ⇒ 直接拒绝而不是默默按其中一个跑。
+    if args.strict_evidence and args.report_evidence_miss:
+        print(
+            "ARG_CONFLICT: --strict-evidence 与 --report-evidence-miss 互斥。\n"
+            "  前者改判定（正例须命中证据才计 TP），后者只报告不改判定。\n"
+            "  若要评估门禁冲击面，请只传 --report-evidence-miss。"
+        )
+        return 2
 
     if args.mode == "eval":
         if not args.report:
@@ -606,6 +640,8 @@ def main() -> int:
     loop = asyncio.new_event_loop()
     try:
         rows: List[Dict] = []
+        # 2026-10-06（P2-2）：分支归因缺口清单（--report-evidence-miss 用）
+        evidence_misses: List[Dict] = []
         stats: Dict[str, Dict[str, int]] = {}
 
         for f in sorted(FIXTURE_DIR.glob("*.yaml")):
@@ -639,6 +675,32 @@ def main() -> int:
                     # 默认沿用历史口径（有 finding 即 TP）；--strict-evidence 才要求证据命中。
                     ok = found and (evidence_matched or not args.strict_evidence)
                     verdict = "TP" if ok else "FN"
+                    # 2026-10-06（P2-2）：只报告模式下收集「检出但证据未命中」的 case。
+                    # 这正是 --strict-evidence 会被判FN 的那一批 ⇒ 它的冲击面。
+                    # 条件里的 not strict_evidence 保证本模式与门禁模式互斥不串味。
+                    if (
+                        args.report_evidence_miss
+                        and not args.strict_evidence
+                        and expect == "positive"
+                        and found
+                        and not evidence_matched
+                    ):
+                        evidence_misses.append(
+                            {
+                                "engine": engine_name,
+                                "case": case.get("id"),
+                                "file": f.name,
+                                "evidence_expect": str(case.get("evidence_contains") or "")[:120],
+                                "produced": " | ".join(
+                                    str(
+                                        finding.get(key) or ""
+                                    )
+                                    for finding in (findings[:2] or [{}])
+                                    for key in ("type", "title", "evidence")
+                                    if str(finding.get(key) or "").strip()
+                                )[:160],
+                            }
+                        )
                 else:
                     verdict = "FP" if found else "TN"
                 top = (findings[0].get("title") or findings[0].get("type") or "") if findings else ""
@@ -769,6 +831,48 @@ def main() -> int:
             )
             for row in branch_miss_rows[:40]:
                 print(f"    - {row['engine']}/{row['case']}  期望证据: {row['evidence_expect']}")
+
+        # ---- P2-2 评估报告（--report-evidence-miss）----
+        # 只报告、不改判定：把「若开 --strict-evidence 会有多少 case变 FN」
+        # 摊开成可决策的清单。退出码仍按既有门禁口径，**不被本模式影响**。
+        if args.report_evidence_miss:
+            total_pos = sum(1 for r in rows if r.get("expect") == "positive")
+            rate = (len(evidence_misses) / total_pos) if total_pos else 0.0
+            print("=" * 96)
+            print(
+                f"EVIDENCE_MISS_REPORT mode=report-only(判定未改) "
+                f"POSITIVE_TOTAL={total_pos} MISS={len(evidence_misses)} "
+                f"MISS_RATE={_format_metric(rate)}"
+            )
+            print(
+                f"  ⇒ 若把 --strict-evidence 设为门禁，这 {len(evidence_misses)} 条"
+                f"将由 TP 变 FN（约 {_format_metric(rate)} 的正例）。"
+            )
+            if args.evidence_miss_report:
+                dest = Path(args.evidence_miss_report)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                md = [
+                    "# 分支归因缺口清单（--report-evidence-miss，只报告不改判定）",
+                    "",
+                    f"- 正例总数：**{total_pos}**",
+                    f"- `evidence_matched=False`：**{len(evidence_misses)}**",
+                    f"- 占比：**{_format_metric(rate)}**",
+                    "",
+                    "> 「检出但证据未命中」= 引擎还活着，但命中的**可能不是本case 想证明的分支**。",
+                    "> 这类回归靠 `len(findings)>0` 的粗判定**抓不到**，只有归因能抓。",
+                    "> 本清单用于评估把 `--strict-evidence` 升级为 CI 门禁的冲击面——",
+                    "> **它本身不改变任何判定**。",
+                    "",
+                    "| 引擎 | case | 期望证据 | 实际产出（前 160 字） |",
+                    "|---|---|---|---|",
+                ]
+                for row in evidence_misses:
+                    md.append(
+                        f"| `{row['engine']}` | `{row['case']}` "
+                        f"| `{row['evidence_expect'][:60]}` | `{row['produced'][:80]}` |"
+                    )
+                dest.write_text("\n".join(md) + "\n", encoding="utf-8")
+                print(f"EVIDENCE_MISS_REPORT_FILE={dest}")
         print("=" * 96)
 
         if args.save:

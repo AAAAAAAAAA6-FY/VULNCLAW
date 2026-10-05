@@ -80,6 +80,21 @@ jobs:
             --min-detection-rate 0.8 \
             --max-false-rate 0.2
 
+      #2026-10-06 新增。此前本脚本不在任何 workflow 里（只被一次性审计脚本
+      # _runtime_cache/audit_20261005/run_audits.ps1 调用），导致"引擎实跑是否符合
+      # fixture 声明"这件事**默认不会自动触发** —— 而它恰恰是已被变异检查证明
+      # 有效的能力（scripts/depth_mutation_check.py：10 引擎 × 2 类变异 = 20/20 KILLED）。
+      #
+      # 退出码语义已是门禁（见脚本 docstring）：0 = 全部符合 expect；1 = 存在 BAD
+      #（正例实跑 False = 假正例 / 负例实跑 True = 假负例）。
+      # 基线：2026-10-06 接入时 BAD=0 / 583 case（接入前长期为 BAD=1，
+      # 根因是 SSRFEngine.max_payloads=80 把端口扫描段整段截断，已修）。
+      - name: Fixture health gate (engine regression)
+        run: |
+          python scripts/fixture_health_check.py \
+            --quiet \
+            --report docs/reports/FIXTURE_HEALTH.md
+
       - name: Dataset metrics gate (real results v1)
         # 口径见 docs/DATASET_SPEC.md：environment_error/unknown 不进分母；
         # reproduction_rate 仅报告不设门禁（当前为 0）

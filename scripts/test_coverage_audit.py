@@ -199,15 +199,20 @@ def _deep_test_blob(files: list[Path]) -> str:
             tree = ast.parse(text)
         except Exception:  # noqa: BLE001
             continue
-        src_lines = text.splitlines()
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             if "_deep_" not in node.name:
                 continue
-            seg = "\n".join(
-                src_lines[node.lineno - 1: node.end_lineno or node.lineno]
-            )
+            # 2026-10-05：**只认测试函数**。原先不过滤前缀 ⇒ helper 也被当成"深度测试"，
+            # 并把整段实现塞进 blob（实测命中 `_deep_decode` / `_deep_timebound` /
+            # `_openai_deep_handler`），制造假阳性。
+            if not node.name.startswith("test"):
+                continue
+            # 2026-10-05：标记判定改用 **AST 反解文本**（`ast.unparse`）—— 注释天然不计入。
+            # 原先用原始源码行 ⇒ 一个只写注释 `# evidence + payload` 的函数就合格
+            # （MEMORY 铁律 A5 同族：「纯文本正则守卫把注释当代码」）。
+            seg = ast.unparse(node)
             # "_deep_positive(...)" 助手内部固定执行 evidence+payload 复现断言，
             # 调用它即视为满足深度口径
             has_evidence = "evidence" in seg or "_deep_positive(" in seg
@@ -290,9 +295,13 @@ def main() -> int:
         f"- 测试文件：**{len(files)}** 个",
         f"- 测试函数：**{total}** 个",
         f"- 引擎总数：**{len(engines)}** ｜ 有测试提及：**{len(covered)}** ｜ **未被提及：{len(gap)}**",
-        f"- 深度覆盖（DEPTH）：**{depth}** 个引擎有 evidence+reproduction 深度断言"
-        f"（口径：pytest `*_deep_*` 测试含 evidence/payload 断言，或 fixture 正例带"
-        f"非空 `evidence_contains`+`reproduction`）",
+        f"- 深度覆盖（DEPTH）：**{depth}** 个引擎的**类名出现**在「名含 `_deep_` 且正文含"
+        f"evidence/payload 字样」的**测试函数**源码里 —— ⚠️ **这是存在性/文本口径，"
+        f"不等于断言有效**：类名出现在 import 或任意一行即可计入，"
+        f"「断言是否真的校验了该引擎」**本脚本不检查**。"
+        f"2026-10-05 修正：只认 `test*` 函数（helper 不再算深度测试）、"
+        f"判定改用 AST 反解文本（注释不再计入）。"
+        f"（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）",
         "",
         "## 关键模块覆盖",
         "",

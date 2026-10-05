@@ -6,9 +6,9 @@
 > 注意：这里统计静态引擎定义；继承名称、模块常量名称或动态注册可能不在 静态表中。运行时实例化/启用数量以扫描报告的 `engine_inventory` 为准。
 
 - 测试文件：**218** 个
-- 测试函数：**3280** 个
+- 测试函数：**3281** 个
 - 引擎总数：**87** ｜ 有测试提及：**87** ｜ **未被提及：0**
-- 深度覆盖（DEPTH）：**87** 个引擎有 evidence+reproduction 深度断言（口径：pytest `*_deep_*` 测试含 evidence/payload 断言，或 fixture 正例带非空 `evidence_contains`+`reproduction`）
+- 深度覆盖（DEPTH）：**87** 个引擎的**类名出现**在「名含 `_deep_` 且正文含evidence/payload 字样」的**测试函数**源码里 —— ⚠️ **这是存在性/文本口径，不等于断言有效**：类名出现在 import 或任意一行即可计入，「断言是否真的校验了该引擎」**本脚本不检查**。2026-10-05 修正：只认 `test*` 函数（helper 不再算深度测试）、判定改用 AST 反解文本（注释不再计入）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 
 ## 关键模块覆盖
 
@@ -57,11 +57,11 @@
 | test_target_capacity_probe.py | 29 |
 | test_oob_channel.py | 28 |
 | test_sprint2.py | 28 |
+| test_output_persist_guards.py | 27 |
 | test_s1_deep_react.py | 27 |
 | test_scheduler_audit.py | 27 |
 | test_sprint4.py | 27 |
 | test_symbolic_core.py | 27 |
-| test_output_persist_guards.py | 26 |
 | test_session_manager.py | 26 |
 | test_llm_cache.py | 25 |
 | test_benchmark_eval.py | 24 |

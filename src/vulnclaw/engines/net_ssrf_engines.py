@@ -37,11 +37,26 @@ class SSRFEngine(BaseEngine):
     description = "SSRF 服务端请求伪造检测引擎"
 
     # 覆盖全部 payload（内网IP/段、云元数据、file/dict/gopher/ftp 协议、
-    # URL 绕过、地址变形、内网端口扫描 ≈70 个）。
-    # 原 max_payloads=20 会把协议/变形/端口段整体截断，导致真实扫描
+    # URL 绕过、地址变形、内网端口扫描）。
+    # 历史：原max_payloads=20 会把协议/变形/端口段整体截断，导致真实扫描
     # 与 fixture 均漏检 file://、dict://、整数 IP 绕过、SSH banner 等核心场景。
-    # 慢速场景由 is_static（payloads[:8]）与 compliant 模式另行控制。
-    max_payloads = 80
+    #
+    # 2026-10-06 修正：20 → 80 **仍然不够**。实际 payload 总数已增长到 **89 条**
+    # （注释里"≈70 个"早已过期，恰恰是它掩盖了截断问题），而端口扫描段
+    # （SSH/MySQL/PostgreSQL/Redis/MongoDB/ES/Kafka/Zookeeper/Memcached）
+    # 的起始索引**正好是 80** ⇒ `payloads[:80]` 只取索引 0..79，
+    # **整段 9 条端口 payload 被整段切掉**（实测 `get_payloads('url')`
+    # 返回 80 条且不含任何 `:22`）。
+    # 症状：`tests/fixtures/engines/ssrf.yaml::ssh_banner_reflected`
+    # 在 fixture_health_check 里长期报 BAD（假正例）——
+    # **不是 fixture 写错，是引擎够不着那个 payload**。
+    #
+    # ⇒ 改为不设上限（None = 全量）。理由：SSRF 的判定是"任一payload 命中"
+    #   ⇒ 截断只损失覆盖、不产生误报；端口扫描段承载的是内网服务识别能力，
+    #   砍掉等于能力回退。慢速场景仍由 is_static（payloads[:8]）与
+    #   compliant 模式（每 payload sleep 0.3）另行控制，不受此处影响。
+    # 回归锁：tests/test_ssrf_payload_coverage.py 断言端口段全量可达。
+    max_payloads = None  # 全量（89 条）——勿再改小，会切掉端口扫描段
 
     # 优先测试的参数名
     priority_params = [
