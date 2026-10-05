@@ -84,6 +84,10 @@ class ProviderBalancer:
             }
         }
 
+        # 2026-10-05：把 `AI_MODELS` 里每个**已启用模型**都注册成独立条目。
+        # 必须放在 `_history` 之前，否则新 key 没有历史队列。
+        self._expand_enabled_models()
+
         self._history = {p: deque(maxlen=60) for p in self.providers}
         self._lock = asyncio.Lock()
         self._initialized = False
@@ -94,6 +98,87 @@ class ProviderBalancer:
         self._recovery_success_threshold = 2
 
         logger.info("🔄 负载均衡器初始化: %d 个供应商 (含故障恢复)" % len(self.providers))
+
+    # 模型名前缀 → provider key 的归属提示（仅在精确匹配失败时使用）
+    _PROVIDER_HINTS = (
+        ("glm", "zhipu"), ("charglm", "zhipu"), ("cogview", "zhipu"),
+        ("qwen", "aliyun"), ("qwq", "aliyun"),
+    )
+
+    def _provider_key_for_model(self, model: str) -> Optional[str]:
+        """判定能服务该模型的 provider key（只返回**已存在**的 key）。
+
+        顺序：① 已有条目的 `model` 精确匹配；② 前缀提示（glm*→zhipu / qwen*→aliyun）；
+        ③ 含 `/` 的第三方命名（`vendor/model[:tag]`）→ openrouter。
+        判定不出来返回 None（**不猜**）。
+        """
+        m = str(model or "").strip()
+        if not m:
+            return None
+        for k, cfg in self.providers.items():
+            if str(cfg.get("model", "")).strip() == m:
+                return k
+        low = m.lower()
+        for prefix, pkey in self._PROVIDER_HINTS:
+            if low.startswith(prefix) and pkey in self.providers:
+                return pkey
+        if "/" in m and "openrouter" in self.providers:
+            return "openrouter"
+        return None
+
+    def _expand_enabled_models(self) -> None:
+        """为 `AI_MODELS` 里每个已启用模型建立独立 provider 条目。
+
+        ⚠️ 为什么必须有（2026-10-05 实测）：本类原先的数据模型是
+        **「一个 provider 只能有一个 model」**，硬编码为
+        `glm-4-flash` / `qwen-plus-2025-07-28` / `nvidia/...:free`。
+        而档位码经 `AI_MODEL_ALIASES` 解析出的是
+        `glm-4-flash` / `qwen3.7-flash` / **`glm-4.7`** ⇒
+
+            `_providers_for_codes(['4','5'])`  ->  **[]**（实测）
+            `get_client_for_tier('expensive')` -> 走"无匹配供应商 → **回退全量池**"
+
+        而全量池里**根本没有 glm-4.7** ⇒ 「验证/计划用大模型」这一声明
+        **从未生效过**（铁律 15 声明≠接线）。账本佐证：`glm-4.7` 仅 6/534 次调用。
+
+        扩展方式为**增量**：原 3 个 key 原样保留（向后兼容），新增
+        `"<provider>::<model>"` 条目并各自持有独立 client。
+        """
+        try:
+            from vulnclaw.config.settings import settings as _st
+
+            codes = list(_st.ai_models or [])
+            aliases = dict(_st.ai_model_aliases or {})
+        except Exception:  # noqa: BLE001 - 读不到配置就不扩展（绝不阻断初始化）
+            return
+        for code in codes:
+            model = str(aliases.get(str(code), str(code)) or "").strip()
+            if not model or model in self.providers:
+                continue
+            if any(str(c.get("model", "")).strip() == model
+                   for c in self.providers.values()):
+                continue  # 已存在同模型条目，不重复
+            pkey = self._provider_key_for_model(model)
+            if not pkey:
+                logger.warning(
+                    "⚠️ 已启用模型 %s 找不到归属 provider ⇒ 档位路由会忽略它"
+                    "（配置缺失，不是静默跳过）", model)
+                continue
+            entry = dict(self.providers[pkey])
+            entry.update({
+                "name": f"{self.providers[pkey].get('name', pkey)}:{model}",
+                "model": model,
+                "client": None,
+                "available": True,
+                "fail_count": 0,
+                "success_count": 0,
+                "last_fail": 0,
+                "current_qps": 0,
+                "cooldown_until": 0,
+                "consecutive_failures": 0,
+                "_base_provider": pkey,
+            })
+            self.providers[f"{pkey}::{model}"] = entry
 
     def init_clients(self, rate_limiter=None):
         if self._initialized:
@@ -221,7 +306,16 @@ class ProviderBalancer:
                 return await self.get_client()
             keys = self._providers_for_codes(self._tier_codes(tier))
             if not keys:
-                logger.debug(f"[tier-router] 档位 {tier} 无匹配供应商，回退全量池")
+                # ⚠️ 2026-10-05：原先这里是 `logger.debug` ⇒ 档位匹配为空**几乎看不见**，
+                # 而"回退全量池"意味着**该档位的语义被静默丢弃**（实测：expensive 档
+                # 恒为空 ⇒「验证/计划用大模型」从未生效，账本 glm-4.7 仅 6/534 次）。
+                # 改为 warning 并带出可行动信息：档位、码、以及池里到底有什么模型。
+                logger.warning(
+                    "⚠️ [tier-router] 档位 %s 的模型码 %r **匹配不到任何 provider**，"
+                    "已回退全量池（该档位语义丢失）。池中模型: %r",
+                    tier, self._tier_codes(tier),
+                    [str(c.get("model", "")) for c in self.providers.values()],
+                )
                 return await self.get_client()
             now = time.time()
             usable = []

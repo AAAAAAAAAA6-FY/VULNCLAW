@@ -97,3 +97,49 @@ def test_budget_gate_semantics():
     assert not gate.allow()  # 第 3 次起一律拒绝
     assert not gate.consume()  # used=3 → 超预算
     assert gate.stats() == {"used": 3, "max": 2}
+
+
+# ==========================================================================
+# 档位路由必须真的能解析到 provider（2026-10-05，铁律 15「声明≠接线」）
+#
+# 实测缺陷：`ProviderBalancer.providers` 原先是**硬编码**的
+#   glm-4-flash / qwen-plus-2025-07-28 / nvidia/nemotron-...:free
+# 而档位码经 `AI_MODEL_ALIASES` 解析出 glm-4-flash / qwen3.7-flash / **glm-4.7**
+# ⇒ `_providers_for_codes(['4','5'])` **恒为空** ⇒ `get_client_for_tier('expensive')`
+# 走"无匹配供应商 → 回退全量池"，而池里没有 glm-4.7
+# ⇒ 「验证/计划用大模型」**从未生效**（账本佐证：glm-4.7 仅 6/534 次调用）。
+# ==========================================================================
+def test_tier_codes_resolve_to_real_providers():
+    """每个档位的模型码都必须匹配到 provider 条目（不得静默回退全量池）。"""
+    from vulnclaw.ai.v100.provider_balancer import ProviderBalancer
+
+    balancer = ProviderBalancer()
+    pool_models = sorted(str(c.get("model", "")).strip()
+                         for c in balancer.providers.values())
+    for tier in ("cheap", "expensive"):
+        codes = balancer._tier_codes(tier)
+        keys = balancer._providers_for_codes(codes)
+        assert keys, (
+            f"档位 {tier} 的码 {codes!r} 匹配不到任何 provider "
+            f"⇒ get_client_for_tier 会静默回退全量池（档位语义丢失）。"
+            f"池中模型: {pool_models}")
+
+
+def test_every_enabled_model_is_in_provider_pool():
+    """`AI_MODELS` 里**每个已启用模型**都必须在 provider 池里有条目。
+
+    这是比上一条更强的断言：它直接在"配置启用"与"路由可见"之间建等式，
+    任何一边新增模型而另一边没跟上，立刻红。
+    """
+    from vulnclaw.ai.v100.provider_balancer import ProviderBalancer
+
+    balancer = ProviderBalancer()
+    pool_models = {str(c.get("model", "")).strip()
+                   for c in balancer.providers.values()}
+    aliases = dict(getattr(settings, "ai_model_aliases", None) or {})
+    enabled = [str(aliases.get(str(code), str(code)))
+               for code in (getattr(settings, "ai_models", None) or [])]
+    missing = [m for m in enabled if m and m not in pool_models]
+    assert not missing, (
+        f"这些已启用模型不在档位路由的 provider 池里（档位路由永远用不到它们）: "
+        f"{missing}；池中模型: {sorted(pool_models)}")
