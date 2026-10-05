@@ -611,12 +611,25 @@ class V100Orchestrator(FindingEvidenceMixin):
         self._share_knowledge(f"model:{model}", success=success, detail=error_msg or "ok")
 
     async def _get_model_stats(self) -> Dict:
+        # ⚠️ 本方法与 `orchestrator_models.py::_get_model_stats` 是**同源两份实现**
+        # （铁律 12：同一语义 ≥2 套实现 ⇒ 只修一处＝假闭环）。改这里必须同步改那边。
         async with self._model_lock:
-            return {
+            stats = {
                 "total_calls": sum(self._model_stats.values()),
                 "per_model": dict(self._model_stats),
                 "failures": dict(self._model_failures),
             }
+        # 2026-10-05：补真实 token 用量（原先只有调用次数 ⇒ 事后算不出花了多少）。
+        try:
+            from vulnclaw.ai.core import TokenBudget
+
+            _totals = TokenBudget.totals_snapshot()
+            stats["tokens_per_model"] = _totals
+            stats["total_tokens"] = sum(v["total_tokens"] for v in _totals.values())
+        except Exception:  # noqa: BLE001 - 统计缺失不得影响扫描
+            stats["tokens_per_model"] = {}
+            stats["total_tokens"] = 0
+        return stats
 
     async def get_rate_stats_cached(self) -> Dict:
         now = time.time()

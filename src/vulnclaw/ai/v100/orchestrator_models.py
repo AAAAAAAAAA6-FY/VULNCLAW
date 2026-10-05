@@ -120,11 +120,25 @@ class ModelRoutingMixin:
 
     async def _get_model_stats(self) -> Dict:
         async with self._model_lock:
-            return {
+            stats = {
                 "total_calls": sum(self._model_stats.values()),
                 "per_model": dict(self._model_stats),
                 "failures": dict(self._model_failures),
             }
+        # 2026-10-05：补**真实 token 用量**。原先报告只有调用次数（`total_calls`/
+        # `per_model`）⇒ 事后算不出"这次扫描花了多少 token / 多少钱"。
+        # 数据源：`TokenBudget` 的进程级按模型累计（`ai/core.py::totals_snapshot`）。
+        # 统计失败绝不影响扫描（缺失即报空，不编数）。
+        try:
+            from vulnclaw.ai.core import TokenBudget
+
+            _totals = TokenBudget.totals_snapshot()
+            stats["tokens_per_model"] = _totals
+            stats["total_tokens"] = sum(v["total_tokens"] for v in _totals.values())
+        except Exception:  # noqa: BLE001 - 统计缺失不得影响扫描
+            stats["tokens_per_model"] = {}
+            stats["total_tokens"] = 0
+        return stats
 
 
     async def get_rate_stats_cached(self) -> Dict:

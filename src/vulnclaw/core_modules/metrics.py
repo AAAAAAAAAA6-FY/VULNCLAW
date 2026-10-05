@@ -384,7 +384,13 @@ class UsageLedger:
     @classmethod
     def record(cls, provider, model, prompt_tokens=0, completion_tokens=0,
                ms=0.0, ok=True, site=None):
-        """记一行；任何异常都不上抛（台账失败必须静默）。"""
+        """记一行；异常不上抛（台账绝不阻断业务），但**必须留痕**。
+
+        2026-10-05：原 docstring 写"台账失败必须静默"、实现是 `except: pass`。
+        但成本台账是"token/钱花在哪"的**唯一机器事实** —— 静默丢行会让
+        "账本有 N 条"与"实际调用 N 次"不可区分。实测：某次扫描报告口径
+        **1254 次**调用，账本同日只有 **97 条**（差 13 倍），无法判断是漏记还是口径不同。
+        """
         try:
             row = {
                 "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -399,8 +405,15 @@ class UsageLedger:
             with _USAGE_LOCK:
                 with cls.path().open("a", encoding="utf-8") as f:
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            pass  # noqa: BLE001 —— 台账失败静默
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            try:
+                import logging as _logging
+
+                _logging.getLogger(__name__).warning(
+                    "⚠️ 成本台账写入失败，该行丢失（账本不再完整）: %s: %s",
+                    type(exc).__name__, exc)
+            except Exception:  # noqa: BLE001 - 告警本身失败就真的只能放弃
+                pass
 
     @classmethod
     def rows(cls):

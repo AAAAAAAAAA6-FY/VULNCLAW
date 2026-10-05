@@ -519,6 +519,18 @@ class Settings(BaseSettings):
     # A4.4: 任务分层成本路由——filter 档便宜模型先粗筛，verify 档贵模型只做真验证
     filter_first_verify: bool = Field(True, alias="FILTER_FIRST_VERIFY")
     verify_llm_call_budget: int = Field(120, alias="VERIFY_LLM_CALL_BUDGET")
+    # 2026-10-05: AI 调用之间的最小间隔（秒）。
+    # 原实现是 `ai/core.py` 里写死的 `await asyncio.sleep(2)` —— 按真实报告口径
+    # 一次扫描 1254 次调用 × 2s ≈ **42 分钟人为延迟**（受并发摊薄，但仍是吞吐瓶颈）。
+    # 限流本就由 rate limiter 负责，这个固定 sleep 是多余的。
+    # **默认 2.0 = 保持原行为**，要提速请在 .env 下调（如 `AI_CALL_MIN_INTERVAL_S=0.2`）。
+    ai_call_min_interval_s: float = Field(2.0, alias="AI_CALL_MIN_INTERVAL_S")
+    # 2026-10-05: 模型单价表（USD / 1M tokens），JSON。
+    # 形如 `{"glm-4-flash": {"in": 0.02, "out": 0.03}, "*": {"in": 0.5, "out": 1.0}}`
+    # 原实现写死 `tokens/1000 * 0.01` ⇒ 固定 **$10/百万**，与任何真实单价无关，
+    # 使 `AI_COST_BUDGET_USD` 这个熔断旋钮失真（对 flash 档高估约两个数量级）。
+    # 留空则用内置默认档（见 `ai/core.py::_model_price_usd`）。
+    ai_model_prices: str = Field("", alias="AI_MODEL_PRICES")
     # ===== A 方案: AI 层认知升级——证据包 + 探测前置 =====
     # 关闭则回退旧行为（evidence[:200] + 无 probe 观测），零行为变化
     verify_evidence_pack: bool = Field(True, alias="VERIFY_EVIDENCE_PACK")

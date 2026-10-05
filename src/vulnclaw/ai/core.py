@@ -93,6 +93,62 @@ class BudgetExhaustedError(RuntimeError):
 class TokenBudget:
     """Token 预算管理 - 单例模式，全局共享"""
 
+    # ---- 进程级按模型 token 累计（2026-10-05）----
+    # 报告此前只写 `total_calls` / `per_model`（**调用次数**），没有 token 数
+    # ⇒ 事后无法回答"这次扫描花了多少 token / 多少钱"。全局账本
+    # `metrics/usage.jsonl` 是**跨扫描**的，不按扫描切分，替代不了这个。
+    token_totals: Dict[str, List[int]] = {}  # model -> [prompt_tokens, completion_tokens]
+
+    @classmethod
+    def totals_snapshot(cls) -> Dict[str, Dict[str, int]]:
+        """`{model: {"prompt_tokens", "completion_tokens", "total_tokens"}}`。"""
+        out: Dict[str, Dict[str, int]] = {}
+        for _m, _pc in dict(cls.token_totals).items():
+            _p, _c = int(_pc[0]), int(_pc[1])
+            out[_m] = {"prompt_tokens": _p, "completion_tokens": _c,
+                       "total_tokens": _p + _c}
+        return out
+
+    @classmethod
+    def reset_token_totals(cls) -> None:
+        """清空进程级累计（每轮扫描开始/测试隔离用）。"""
+        cls.token_totals = {}
+
+    @staticmethod
+    def _price_usd(model: Optional[str]) -> tuple:
+        """返回 `(输入单价, 输出单价)`，单位 **USD / 1M tokens**。
+
+        ⚠️ 2026-10-05 修正：原实现是 `(prompt+completion) / 1000 * 0.01`
+        —— 等价于**固定 $10 / 百万 tokens，与模型单价完全无关**。
+        对 flash 档（真实量级约 $0.02–0.15/百万）高估约**两个数量级**，
+        于是 `AI_COST_BUDGET_USD` 这个熔断旋钮**与实际花费脱钩**。
+
+        优先级：`settings.AI_MODEL_PRICES`（JSON，按模型名查，支持 `"*"` 通配）
+        → 内置默认档。读不出来一律退默认，**绝不影响调用**。
+        """
+        _default_in, _default_out = 0.5, 1.0  # USD/1M，国内中档模型量级
+        table: dict = {}
+        try:
+            import json as _json
+
+            from vulnclaw.config.settings import settings as _st
+
+            # 显式属性访问（**不用 getattr 兜底**）：`test_core_imports.py::
+            # TestNoNewGetattrSettingsFallback` 明确要求新增配置读取走显式属性，
+            # 否则字段一旦漏声明，用户的 env 配置会静默失效（幽灵配置家族）。
+            raw = _st.ai_model_prices or ""
+            if raw:
+                parsed = _json.loads(raw)
+                if isinstance(parsed, dict):
+                    table = parsed
+        except Exception:  # noqa: BLE001 - 价格表读不出就用默认档
+            table = {}
+        row = table.get(model or "") or table.get("*") or {}
+        try:
+            return (float(row.get("in", _default_in)), float(row.get("out", _default_out)))
+        except Exception:  # noqa: BLE001
+            return (_default_in, _default_out)
+
     def __init__(self, max_total_tokens: int = 5000000, max_rounds: int = 999999):
         self.max_total_tokens = max_total_tokens
         self.max_rounds = max_rounds
@@ -105,13 +161,23 @@ class TokenBudget:
         self._degraded_cooldown = 60
         self._degraded_streaks = 0
 
-    async def consume(self, prompt_tokens: int, completion_tokens: int) -> bool:
-        """记录token消耗，返回True=正常，False=降级模式"""
+    async def consume(self, prompt_tokens: int, completion_tokens: int,
+                      model: Optional[str] = None) -> bool:
+        """记录 token 消耗，返回 True=正常，False=降级模式。
+
+        `model` 用于按**真实单价**折算成本（2026-10-05 起）；缺省时走通配档。
+        """
         async with self._lock:
             used = prompt_tokens + completion_tokens
             self.total_tokens_used += used
             self.round_count += 1
-            self.cost_estimate += (prompt_tokens + completion_tokens) / 1000 * 0.01
+            _pin, _pout = self._price_usd(model)
+            self.cost_estimate += (prompt_tokens / 1_000_000) * _pin + \
+                                  (completion_tokens / 1_000_000) * _pout
+            # 进程级按模型累计 ⇒ 供扫描报告写出真实 token 用量（见 totals_snapshot）
+            _acc = type(self).token_totals.setdefault(str(model or "<unknown>"), [0, 0])
+            _acc[0] += int(prompt_tokens or 0)
+            _acc[1] += int(completion_tokens or 0)
 
             if self.total_tokens_used > self.max_total_tokens:
                 if not self._degraded_mode:
@@ -547,6 +613,21 @@ class LLMClient:
         if not self.api_key:
             raise ValueError("❌ API Key 未配置")
 
+        if not usage_site:
+            # SP8 补全（2026-10-05）：未打标签的调用在成本台账里 `site=""`，
+            # 实测占**38% 的 token 且无法归因** —— 看不见的消耗没法优化。
+            # 这里兜底成调用方函数名（`inspect.currentframe().f_back` 取一帧，
+            # 比 `inspect.stack()` 便宜得多；标签失败绝不影响调用本身）。
+            try:
+                import inspect as _inspect
+
+                _fr = _inspect.currentframe()
+                usage_site = "auto:" + (
+                    _fr.f_back.f_code.co_name if _fr and _fr.f_back else "unknown"
+                )
+            except Exception:  # noqa: BLE001 - 标签失败不得影响调用
+                usage_site = "auto:unknown"
+
         if max_tokens < 20:
             max_tokens = 20
 
@@ -964,7 +1045,8 @@ class LLMClient:
                     prompt_tokens = usage.get('prompt_tokens', len(prompt) // 3)
                     completion_tokens = usage.get('completion_tokens', len(content) // 3)
 
-                    consume_ok = await self.budget.consume(prompt_tokens, completion_tokens)
+                    consume_ok = await self.budget.consume(prompt_tokens, completion_tokens,
+                                                           model=model)
                     if not consume_ok:
                         logger.warning(f"⚠️ 模型 {model} 触发降级模式")
 
@@ -984,7 +1066,22 @@ class LLMClient:
                     except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         audit_suppressed()
 
-                    await asyncio.sleep(2)
+                    # 2026-10-05：原先这里是写死的 `await asyncio.sleep(2)`。
+                    # 按真实报告口径（单次扫描 1254 次调用）≈ **42 分钟人为延迟**，
+                    # 而限流本就由 rate limiter 负责 ⇒ 改为可配置间隔。
+                    # **默认值仍是 2.0，行为不变**；提速请在 .env 下调
+                    # `AI_CALL_MIN_INTERVAL_S`（例如 0.2）。
+                    _gap = 2.0
+                    try:
+                        from vulnclaw.config.settings import settings as _st_gap
+
+                        # 显式属性访问（同 `_price_usd` 的理由：不用 getattr 兜底，
+                        # 否则字段漏声明时用户的 env 配置静默失效）
+                        _gap = max(0.0, float(_st_gap.ai_call_min_interval_s))
+                    except Exception:  # noqa: BLE001 - 读配置失败按默认间隔
+                        _gap = 2.0
+                    if _gap > 0:
+                        await asyncio.sleep(_gap)
                     return content
 
             except asyncio.TimeoutError as e:

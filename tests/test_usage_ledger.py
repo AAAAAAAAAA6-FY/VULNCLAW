@@ -87,8 +87,16 @@ async def test_ask_passes_usage_site_to_ledger(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_ask_default_site_is_empty(tmp_path, monkeypatch):
-    """未传 usage_site 时台账行 site 为空串（不写 None）。"""
+async def test_ask_default_site_is_auto_tagged(tmp_path, monkeypatch):
+    """未传 usage_site 时，台账行 site 必须被**兜底标注**为调用方（`auto:<函数名>`）。
+
+    ⚠️ 契约变更（2026-10-05）：原契约是"未传则为空串"，本测试原先断言 `site == ""`。
+    改的理由有实测数据支撑：账本里 `site=""` 的调用占 **38% 的 token 且无法归因**
+    （`<none>` 172 次 / 91,690 tokens）——**看不见的消耗没法优化**，而这正是
+    "成本台账"存在的唯一目的。故未标注时兜底成调用方函数名。
+
+    注意仍要求是**字符串**（不写 None）——这一条原契约不变。
+    """
     monkeypatch.setattr(UsageLedger, "path", lambda: tmp_path / "usage.jsonl")
     UsageLedger.reset()
 
@@ -104,7 +112,123 @@ async def test_ask_default_site_is_empty(tmp_path, monkeypatch):
     c._semaphore = None
     c._session = None
     await c.ask("hi", use_cache=False)
-    assert UsageLedger.rows()[-1]["site"] == ""
+    site = UsageLedger.rows()[-1]["site"]
+    assert isinstance(site, str) and site, "site 必须是非空字符串（不得为 None/空）"
+    # ask() 的**直接调用方**是本测试函数 ⇒ 标签应指向它
+    assert site == "auto:test_ask_default_site_is_auto_tagged", (
+        f"未标注调用应兜底成调用方函数名，实际: {site!r}")
+
+
+@pytest.mark.asyncio
+async def test_explicit_usage_site_is_preserved(tmp_path, monkeypatch):
+    """显式传入的 usage_site 必须**原样保留**，不得被 auto 兜底覆盖。"""
+    monkeypatch.setattr(UsageLedger, "path", lambda: tmp_path / "usage.jsonl")
+    UsageLedger.reset()
+
+    async def _fake_call(self, model, prompt, system, temperature, max_tokens,
+                         usage_site=None):
+        UsageLedger.record(provider=self.provider, model=model, prompt_tokens=1,
+                           completion_tokens=1, ms=1.0, ok=True, site=usage_site)
+        return "resp"
+
+    monkeypatch.setattr(LLMClient, "_call_model_once", _fake_call)
+    c = LLMClient(provider="test", api_key="k", models=["m1"], api_base="http://x",
+                  budget=TokenBudget(max_total_tokens=1_000_000, max_rounds=999999))
+    c._semaphore = None
+    c._session = None
+    await c.ask("hi", use_cache=False, usage_site="filter:prescreen")
+    assert UsageLedger.rows()[-1]["site"] == "filter:prescreen"
+
+
+# ==========================================================================
+# token 用量必须能进报告（2026-10-05）
+#
+# 背景：报告 `ai_model_usage` 原先只有 `total_calls` / `per_model`（**调用次数**），
+# 没有 token 数 ⇒ 事后无法回答"这次扫描花了多少 token / 多少钱"。
+# 全局账本 `metrics/usage.jsonl` 是跨扫描的，替代不了"按扫描切分"。
+# ==========================================================================
+def test_token_budget_accumulates_per_model_and_resets():
+    """`TokenBudget` 必须按模型累计 token，且可重置（报告按轮取快照）。"""
+    from vulnclaw.ai.core import TokenBudget
+
+    TokenBudget.reset_token_totals()
+    try:
+        b = TokenBudget(max_total_tokens=10_000_000, max_rounds=999999)
+        _run(b.consume(1000, 500, model="m-a"))
+        _run(b.consume(200, 100, model="m-a"))
+        _run(b.consume(50, 10, model="m-b"))
+        snap = TokenBudget.totals_snapshot()
+        assert snap["m-a"] == {"prompt_tokens": 1200, "completion_tokens": 600,
+                               "total_tokens": 1800}, snap
+        assert snap["m-b"]["total_tokens"] == 60, snap
+        # 成本折算必须按**真实单价**（默认档 0.5/1.0 USD 每百万）:
+        #   consume(1000,500,m-a) -> 1000/1e6*0.5 + 500/1e6*1.0 = 0.001
+        #   consume(200,100,m-a)  -> 0.0001 + 0.0001           = 0.0002
+        #   consume(50,10,m-b)    -> 0.000025 + 0.00001        = 0.000035
+        # 合计 0.001235。**旧实现（写死 $10/百万）会得 0.015**（差 12 倍）——
+        # 故断言上界 0.005 具备判别力，能杀掉"退回硬编码单价"的变异。
+        assert b.cost_estimate < 0.005, (
+            f"成本折算疑似退回硬编码单价（$10/百万）：{b.cost_estimate}")
+        # 逐模型累计必须真进快照，否则报告里的 total_tokens 会是 0
+        TokenBudget.reset_token_totals()
+        assert TokenBudget.totals_snapshot() == {}, "reset_token_totals 没生效"
+    finally:
+        TokenBudget.reset_token_totals()
+
+
+def _run(coro):
+    """跑一个协程（不引入 pytest-asyncio 依赖的轻量写法）。"""
+    import asyncio
+
+    return asyncio.new_event_loop().run_until_complete(coro)
+
+
+def test_both_get_model_stats_expose_token_totals():
+    """**两份**同源 `_get_model_stats` 都必须暴露 token 用量（铁律 12）。
+
+    `orchestrator.py` 与 `orchestrator_models.py` 各有一份**逐字相同**的实现
+    （同一语义 ≥2 套实现）—— 只改一处就是假闭环，会变成"按哪条路径出报告"
+    决定有没有 token 数。
+
+    ⚠️ 断言必须**有判别力**（变异验证实测过两次教训）：只找 `"total_tokens"`
+    这个字符串常量是**不够的** —— 异常兜底那行 `stats["total_tokens"] = 0`
+    里也有它，删掉真正的求和赋值后守卫照样绿（SURVIVED）。
+    故这里要求的是**一次 `stats["total_tokens"] = sum(...)` 赋值**。
+    """
+    import ast
+    import os
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    targets = [
+        os.path.join(root, "src", "vulnclaw", "ai", "v100", "orchestrator.py"),
+        os.path.join(root, "src", "vulnclaw", "ai", "v100", "orchestrator_models.py"),
+    ]
+    missing = []
+    for path in targets:
+        with open(path, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=path)
+        found = False
+        for node in ast.walk(tree):
+            if not (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name == "_get_model_stats"):
+                continue
+            for sub in ast.walk(node):
+                if not isinstance(sub, ast.Assign) or not sub.targets:
+                    continue
+                tgt = sub.targets[0]
+                if not (isinstance(tgt, ast.Subscript)
+                        and isinstance(tgt.slice, ast.Constant)
+                        and tgt.slice.value == "total_tokens"):
+                    continue
+                val = sub.value
+                if (isinstance(val, ast.Call) and isinstance(val.func, ast.Name)
+                        and val.func.id == "sum"):
+                    found = True
+        if not found:
+            missing.append(os.path.basename(path))
+    assert not missing, (
+        "这些文件的 _get_model_stats 没有 `stats[\"total_tokens\"] = sum(...)` "
+        f"⇒ 报告拿不到 token 用量（只有调用次数）: {missing}")
 
 
 @pytest.mark.asyncio
