@@ -85,6 +85,11 @@ extracted_scripts*/
 _merge_backup/
 .trae/
 .codebuddy/
+# 2026-10-05：**agent 记忆目录一律不入库**，与前两个同待遇。
+# 唯一记忆位置是 `.codebuddy/memory/`（AGENTS.md 第一节约定）。
+# `.workbuddy/` 曾因漏配此规则被 `git add -A` 提交过一次（a7bbaa2），
+# 已 `git rm -r --cached` 撤回并在此忽略 —— 记忆留在本地，仓库只收正式记录。
+.workbuddy/
 build/
 dist/
 src/vulnclaw.egg-info/
