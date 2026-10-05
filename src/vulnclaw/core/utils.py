@@ -11,15 +11,20 @@
 import os
 import sys
 import json
+import time
 import random
 import asyncio
+import hashlib
 import aiohttp
 import shutil
 import socket
 import re
+import contextvars
 import platform
 import urllib.parse
+import weakref
 from pathlib import Path
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from yarl import URL
 
@@ -35,6 +40,114 @@ _READ_CHUNK = 65536
 _SHARED_SESSION: Optional[aiohttp.ClientSession] = None
 _SHARED_SESSION_LOCK = asyncio.Lock()
 _LAST_TARGET: Optional[str] = None
+
+# ========== 共享会话租约（2026-10-03） ==========
+# 事故背景：`close_shared_session()` 与 `get_shared_session(target=…)` 的"切target"
+# 分支都**无条件 close 掉这个模块级全局单例**，而不关心此刻谁正拿着它。
+# 真实触发路径（MCP）：`scan_worker` 持共享会话跑**整轮 V100 扫描**（数十分钟），
+# 期间客户端任意一个 `tools/call`（scan.api_audit / exploit.verify / scan.deep）
+# 走完 `finally: close_shared_session()` 就把 worker 的会话关掉 ⇒ worker 后续所有
+# HTTP 抛 `Session is closed` ⇒ 引擎层 `except: audit_suppressed()` 吞掉
+# ⇒ **整轮扫描静默变成 0 结果/半截报告**。切 target 分支（`:373`）同理：
+# 任何"不同 target 的请求"都会把别人在用的会话抽走。
+#
+# 修法：租约（引用计数）。
+#  1) 持有租约期间，释放端**不真正关闭**，只减计数 ⇒ 互不影响；
+#  2) 被"切 target"换下的旧会话若**仍有租约**，进入待关闭队列，
+#     等租约归零再关（持有者手里的引用始终有效）；
+#  3) 未走租约的既有调用点语义完全不变（计数为 0 时行为与改动前一致）。
+_SHARED_SESSION_LEASES = 0
+_SESSION_LEASE_LOCK = asyncio.Lock()
+_PENDING_CLOSE_SESSIONS: "list[aiohttp.ClientSession]" = []
+
+
+# 不可作文件名的字符（Windows 最严格：含路径分隔符、盘符、保留字符）
+_UNSAFE_FILENAME_CHARS = ('/', '\\', ':', '*', '?', '"', '<', '>', '|')
+
+
+def validate_safe_filename_fragment(name: str, *, field: str = "name") -> str:
+    """校验 `name` 是**安全文件名片段**（fail-closed），否则抛 ValueError。
+
+    2026-10-03 提取为共享工具。此前同一份校验被内联复制在
+    `core/mcp_server.py:1651`（`finding.review` 的 P0-4 修复）与
+    `code/repo_manager.py::_extract_repo_name`（`..` 逃逸致rmtree 越界删除）两处，
+    而 `dashboard/server.py::_load_report` **漏了**——`reports_dir / scan_id`
+    直接拼用户可控的 `scan_id`（HTTP 端点可达，且**默认配置**回环绑定+无 token
+    即可触发）⇒ 实测 `scan_id="../../../../etc/passwd"` 可读任意文件。
+    复制粘贴式的校验必然漏一处，故收敛为唯一函数。
+
+    规则：非空、不含路径分隔符/盘符/`..`/Windows 保留字符、首尾无空白。
+    Windows 保留设备名（CON/NUL/COM1…）一并拒绝——它们即使带扩展名也不可创建。
+    """
+    if not name or name.strip() != name or any(c in name for c in _UNSAFE_FILENAME_CHARS) \
+            or ".." in name:
+        raise ValueError(
+            f"{field} 含非法字符（禁止路径分隔符/盘符/'..'/首尾空白），只允许字母数字与短横/下划线")
+    stem = name.split(".")[0].upper()
+    if stem in {"CON", "PRN", "AUX", "NUL"} or re.fullmatch(r"(COM|LPT)[1-9]", stem):
+        raise ValueError(f"{field} 是 Windows 保留设备名: {name!r}")
+    return name
+
+
+async def kill_subprocess_on_timeout(process) -> None:
+    """超时后**终止并回收**子进程（`asyncio.wait_for` 不会替你做这件事）。
+
+    2026-10-03 新增。事故链：`await asyncio.wait_for(process.communicate(), t)`
+    超时只抛 `TimeoutError`，**它既不 kill 也不 wait 由调用方创建的进程** ⇒
+    ① 子进程继续在后台跑（孤儿进程，大仓库扫描时占 CPU/内存）；
+    ② 它**仍持有输出文件句柄** ⇒ 调用方 `finally` 里的 `os.unlink` /
+    `shutil.rmtree` 在 **Windows 上必然失败**（`WinError 32` / 静默失败）
+    ⇒ 临时目录逐轮泄漏；且 semgrep 适配器里那个 `PermissionError` 会在
+    `finally` 中**替换掉**原本要抛的 `TimeoutError`，把真实原因掩盖成
+    "权限错误"，排障方向被带偏。
+
+    必须 `kill()` 后再 `await wait()`：不 wait 的话句柄可能仍未释放，
+    清理依旧失败。整段对已退出进程幂等。
+    """
+    if process is None or process.returncode is not None:
+        return
+    try:
+        process.kill()
+    except (ProcessLookupError, OSError):
+        pass  # 已退出/无权限，交给 wait 判定
+    try:
+        await process.wait()
+    except Exception:  # noqa: BLE001 - 回收失败不得上抛（这是超时清理路径）
+        audit_suppressed()
+
+
+@asynccontextmanager
+async def shared_session_lease(target: Optional[str] = None):
+    """共享会话的**租约**用法（取代"get完再在 finally 里 close"）。
+
+    只有最后一个租约释放时才真正关闭会话。用于"长耗时后台任务 + 短请求"
+    混跑的场景（MCP 正是如此），避免短请求把长任务的会话关掉。
+    """
+    global _SHARED_SESSION_LEASES
+    async with _SESSION_LEASE_LOCK:
+        _SHARED_SESSION_LEASES += 1
+    try:
+        yield await get_shared_session(target)
+    finally:
+        async with _SESSION_LEASE_LOCK:
+            _SHARED_SESSION_LEASES = max(0, _SHARED_SESSION_LEASES - 1)
+            last = _SHARED_SESSION_LEASES == 0
+        if last:
+            await close_shared_session()
+
+
+async def _close_if_unleased(session) -> None:
+    """仅在**无活跃租约**时关闭；否则记账，等租约归零后由 release 收尾。"""
+    global _PENDING_CLOSE_SESSIONS
+    if session is None or session.closed:
+        return
+    if _SHARED_SESSION_LEASES > 0:
+        _PENDING_CLOSE_SESSIONS.append(session)
+        return
+    try:
+        await session.close()
+    except Exception:  # noqa: BLE001 - 关会话失败绝不外抛（收尾路径）
+        audit_suppressed()
 
 # 漏洞大类映射：早停机制按“大类”而非整参数生效，
 # 避免同参数上 XSS 被确认后把 SQLi/SSTI/LFI/CMDi 等正交漏洞大类一并误杀。
@@ -63,6 +176,65 @@ def vuln_category(name: str) -> str:
         if needle in n:
             return cat
     return 'misc'
+
+
+# ============================================================
+# 浏览器指纹头（2026-09-25，指纹型 WAF 对抗）
+# ============================================================
+# 背景：pornbox WAF 对"薄请求头"（只有 UA+Accept+Accept-Language）直接判脚本并 429
+# （与速率无关，见 recon.py:2411 / core/utils.py:921 实证；降速治不了）。补齐真实
+# 浏览器全套请求头，让每个请求看起来像正常 Chrome，从根上消除该指纹。
+_BROWSER_FP_HEADERS = {
+    "Accept-Encoding": "gzip, deflate, br",
+    "Connection": "keep-alive",
+    "Upgrade-Insecure-Requests": "1",
+    "Sec-Fetch-Site": "same-origin",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-User": "?1",
+    "Sec-Fetch-Dest": "document",
+    "Sec-CH-UA": '"Chromium";v="121", "Not(A:Brand";v="24", "Google Chrome";v="121"',
+    "Sec-CH-UA-Mobile": "?0",
+    "Sec-CH-UA-Platform": '"Windows"',
+    "Priority": "u=0, i",
+}
+
+
+def _enrich_browser_fingerprint(headers: dict, url: str) -> None:
+    """setdefault 补齐浏览器指纹头；并动态设同源 Referer（真实浏览器行为）。
+
+    只在 key 缺失时补，绝不覆盖调用方已显式指定的头（如 API 请求自身的 Accept）。
+    """
+    for k, v in _BROWSER_FP_HEADERS.items():
+        headers.setdefault(k, v)
+    try:
+        _o = urllib.parse.urlparse(url or "")
+        if _o.scheme and _o.netloc:
+            headers.setdefault("Referer", f"{_o.scheme}://{_o.netloc}/")
+    except Exception:  # noqa: BLE001 - 指纹补全失败绝不影响请求
+        pass
+
+
+_identity_rot_idx = 0
+
+
+def rotate_shared_identity() -> None:
+    """429 时尽量切到另一个已登录角色（user1/user2…），让 WAF 见到的来源身份变化，
+    逃避按单账户累积的限流/封禁。最佳努力：角色 <2 或任何异常都静默 no-op。
+
+    注意：仅影响下次启动的扫描（当前运行进程已加载模块，不受本文件改动影响）。
+    """
+    global _identity_rot_idx
+    try:
+        from vulnclaw.core.auth.session_manager import get_session_manager
+        sm = get_session_manager()
+        roles = list(sm.sessions.keys())
+        if len(roles) < 2:
+            return
+        _identity_rot_idx = (_identity_rot_idx + 1) % len(roles)
+        nxt = roles[_identity_rot_idx]
+        sm.apply_role_to_shared_session(_SHARED_SESSION, nxt)
+    except Exception:  # noqa: BLE001 - 轮换失败绝不影响主流程
+        pass
 
 
 # ============================================================
@@ -125,21 +297,77 @@ def _dpapi(data: bytes, protect: bool) -> Optional[bytes]:
         return None
 
 
+_COOKIE_KEY_FILE = ".vulnclaw_cookie.key"
+
+
+def _cookie_key_path() -> Path:
+    """跨平台 Fernet 密钥文件路径（与 cookie 同目录）。"""
+    COOKIE_DIR.mkdir(parents=True, exist_ok=True)
+    return COOKIE_DIR / _COOKIE_KEY_FILE
+
+
+def _get_fernet():
+    """取 Fernet 实例 —— **非 Windows** 的 cookie 加密后端。失败一律返回 None ⇒ 降级明文。
+
+    · 密钥首次使用时随机生成并落盘；尽力收紧权限（POSIX 0600；Windows 的 chmod 语义有限，
+      仅尽力而为）。
+    · ⚠️ 密钥文件丢失 = 已加密 cookie 不可恢复（与 DPAPI 换用户同理），属预期取舍。
+    · 依赖 `cryptography`；未安装/失败返回 None，**绝不硬失败**。
+    """
+    try:
+        from cryptography.fernet import Fernet
+    except Exception:  # noqa: BLE001
+        logger.debug("suppressed exception (cookie fernet import)")
+        return None
+    path = _cookie_key_path()
+    try:
+        if path.exists():
+            key = path.read_bytes().strip()
+        else:
+            key = Fernet.generate_key()
+            fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, key)
+            finally:
+                os.close(fd)
+        try:
+            if os.name == "posix":
+                os.chmod(path, 0o600)
+        except Exception:  # noqa: BLE001
+            pass
+        return Fernet(key)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"Cookie 加密密钥不可用（降级明文）: {exc}")
+        return None
+
+
 def encode_cookie_store(data: Dict) -> Dict:
-    """把 cookie 字典编码为落盘形态（Windows: DPAPI 密文信封；其余原样）。"""
+    """把 cookie 字典编码为落盘形态。
+
+    优先级：Windows DPAPI → 跨平台 Fernet（开关 `settings.cookie_store_encrypt`）→ 明文。
+    Fernet 与 DPAPI **复用同一个** `__vulnclaw_encrypted__` 信封 ⇒ 解码侧无需区分平台。
+    """
     try:
         import base64
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
         sealed = _dpapi(raw, protect=True)
         if sealed:
             return {_COOKIE_ENVELOPE_KEY: base64.b64encode(sealed).decode("ascii")}
+        if settings.cookie_store_encrypt:
+            f = _get_fernet()
+            if f is not None:
+                return {_COOKIE_ENVELOPE_KEY: base64.b64encode(f.encrypt(raw)).decode("ascii")}
     except Exception:  # noqa: BLE001
         logger.debug("suppressed exception (cookie encrypt)")
     return data
 
 
 def decode_cookie_store(data) -> Dict:
-    """解码落盘 cookie 形态：密文信封自动解密；明文（历史/非 Windows）原样返回。"""
+    """解码落盘 cookie 形态：密文信封自动解密；明文（历史/降级）原样返回。
+
+    解密按 ① DPAPI → ② Fernet 顺序尝试。**注意 ② 不受开关控制**：否则一旦把开关关掉，
+    历史密文会立刻解不开 ⇒ 返回 {} ⇒ **登录态全丢**（不可逆），故解密永远两条路都试。
+    """
     if not isinstance(data, dict):
         return {}
     sealed = data.get(_COOKIE_ENVELOPE_KEY)
@@ -147,10 +375,22 @@ def decode_cookie_store(data) -> Dict:
         return data
     try:
         import base64
-        raw = _dpapi(base64.b64decode(sealed), protect=False)
-        if raw is None:
-            logger.warning("⚠️ Cookie 密文解密失败（非本机/非当前用户？），忽略该文件")
-            return {}
+        blob = base64.b64decode(sealed)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"⚠️ Cookie 密文解析失败（base64）: {e}")
+        return {}
+    raw = _dpapi(blob, protect=False)
+    if raw is None:
+        f = _get_fernet()
+        if f is not None:
+            try:
+                raw = f.decrypt(blob)
+            except Exception:  # noqa: BLE001 - 可能是 DPAPI 密文，交给下面统一告警
+                raw = None
+    if raw is None:
+        logger.warning("⚠️ Cookie 密文解密失败（非本机/非当前用户/密钥丢失？），忽略该文件")
+        return {}
+    try:
         parsed = json.loads(raw.decode("utf-8"))
         return parsed if isinstance(parsed, dict) else {}
     except Exception as e:  # noqa: BLE001
@@ -240,8 +480,9 @@ async def get_shared_session(target: Optional[str] = None) -> aiohttp.ClientSess
     async with _SHARED_SESSION_LOCK:
         # 双检：避免多个并发任务同时穿过 fast path 后重复新建 session
         if target and target != _LAST_TARGET and _SHARED_SESSION is not None:
-            if not _SHARED_SESSION.closed:
-                await _SHARED_SESSION.close()
+            # 2026-10-03：原为无条件 `await close()`，会把**正被他人持有**的会话抽走
+            # （见文件头"共享会话租约"注释）。改为按租约判定：有人用就先记账。
+            await _close_if_unleased(_SHARED_SESSION)
             _SHARED_SESSION = None
             _LAST_TARGET = None
 
@@ -253,23 +494,35 @@ async def get_shared_session(target: Optional[str] = None) -> aiohttp.ClientSess
             #   force_close=False  keepalive 复用（默认 false）
             connector = aiohttp.TCPConnector(
                 ssl=False,
-                limit=200,
-                limit_per_host=40,
-                ttl_dns_cache=300,          # 优化4：DNS 缓存 300s（已实现，保留）
+                limit=settings.http_pool_limit,
+                limit_per_host=settings.http_pool_limit_per_host,
+                ttl_dns_cache=settings.http_dns_cache_ttl,
                 force_close=False,          # 优化6：keepalive 复用
-                keepalive_timeout=60,       # 优化6：空闲连接保持 60s，避免反复三次握手
+                keepalive_timeout=settings.http_keepalive_timeout,
             )
-            timeout = aiohttp.ClientTimeout(total=settings.timeout, connect=15)
+            timeout = aiohttp.ClientTimeout(total=settings.timeout, connect=settings.http_connect_timeout)
             _SHARED_SESSION = aiohttp.ClientSession(
                 connector=connector,
                 timeout=timeout,
-                headers={"User-Agent": settings.user_agent},
+                # 2026-10-03 接 `settings.extra_headers`（此前字段零消费 ⇒ 设 EXTRA_HEADERS 无效，
+                # HackerOne 等需要自定义头的目标无法带请求头）。声明默认 {}，默认行为不变。
+                # 放在 user_agent **之后**合并：允许用户覆盖 UA，但仅限本项显式配置。
+                # 范围说明：这里只覆盖走共享会话的主出口；`core/http_client.py` 与各直连
+                # aiohttp 调用点（少数）未接，属独立一轮工作。
+                headers={"User-Agent": settings.user_agent, **(settings.extra_headers or {})},
             )
+            # 登记簿兜底：`close_shared_session()` 已存在，但调用点可能被
+            # `if session is not None` 之类的门槛跳过（DAG/多目标路径实测如此）。
+            # 登记后收尾的 `close_all_registered_sessions()` 必然扫到它。
+            # 安全性：`get_shared_session()` 对已关闭会话会重建（见上方判断），
+            # 故"提前关闭"不会让后续请求拿到死会话。
+            register_session(_SHARED_SESSION)
             _LAST_TARGET = target
             await _load_and_filter_cookies(_SHARED_SESSION, target)
         elif target and target != _LAST_TARGET:
             _LAST_TARGET = target
             _SHARED_SESSION.cookie_jar.clear()
+            reset_http_budget()  # 换目标 ⇒ 重置单目标请求预算
             await _load_and_filter_cookies(_SHARED_SESSION, target)
 
         return _SHARED_SESSION
@@ -357,6 +610,18 @@ async def _load_and_filter_cookies(session: aiohttp.ClientSession, target: Optio
     injected_count = 0
     auth_candidates = {}  # domain -> Authorization 值（已规范化带 Bearer 前缀）
     for domain, cookies in data.items():
+        # `_meta` 等以 `_` 开头的键是 cookie 文件的元数据（last_update/source），
+        # 不是域名 —— 跳过，否则会被当成一个 host 注入两条伪 Cookie 并计入
+        # "已注入 N 个域的凭证"（统计虚高）。
+        if str(domain).startswith("_"):
+            continue
+        # 兼容脏数据：cookies 必须是 {name: value} 对象。历史文件里混进过
+        # `boxsessid: "<字符串>"` 这类裸条目，遍历到它会对 str 调 .items()
+        # 抛 AttributeError，被外层 except 捕获后直接 return —— 导致整批
+        # Cookie 注入中断、统计丢失。这里跳过异常条目而不是整体放弃。
+        if not isinstance(cookies, dict):
+            logger.warning(f"⚠️ Cookie 条目格式异常（应为对象）: {domain}，已跳过")
+            continue
         url_obj = URL(f"http://{domain}")
         for key, value in cookies.items():
             session.cookie_jar.update_cookies({key: value}, response_url=url_obj)
@@ -389,11 +654,84 @@ async def _load_and_filter_cookies(session: aiohttp.ClientSession, target: Optio
 
 
 async def close_shared_session():
-    global _SHARED_SESSION
+    """关闭共享会话。**有活跃租约时不关闭**（否则会关掉别人正在用的会话）。"""
+    global _SHARED_SESSION, _PENDING_CLOSE_SESSIONS
     async with _SHARED_SESSION_LOCK:
-        if _SHARED_SESSION and not _SHARED_SESSION.closed:
-            await _SHARED_SESSION.close()
-        _SHARED_SESSION = None
+        session, _SHARED_SESSION = _SHARED_SESSION, None
+        pending, _PENDING_CLOSE_SESSIONS = list(_PENDING_CLOSE_SESSIONS), []
+        if _SHARED_SESSION_LEASES > 0:
+            # 仍有人持有：把当前会话也记账，等最后一个租约释放时再关
+            if session is not None and not session.closed:
+                _PENDING_CLOSE_SESSIONS.append(session)
+            return
+        for s in [session, *pending]:
+            if s is None or s.closed:
+                continue
+            try:
+                await s.close()
+            except Exception:  # noqa: BLE001 - 关会话失败绝不外抛（收尾路径）
+                audit_suppressed()
+
+
+# ============================================================
+# 自建会话登记簿（2026-09-19）
+# ============================================================
+# 见 docs/records/incidents/2026-09-19-unclosed-client-session.md —— `Unclosed client
+# session` 曾在每个目标收尾必出（自建 ClientSession 没有统一关闭出口）。
+# 收口方式（纪律）：凡是**扫描期自建**的长生命周期会话，建好后 `register_session(s)`；
+# 收尾（scan_runner finally）调一次 `close_all_registered_sessions()`。
+# 设计约束：弱引用集合（不阻止 GC、不制造强引用环）、幂等（关过的跳过、
+# 关完清空）、静默（单个 close 失败绝不外抛，绝不影响出报告）。
+_REGISTERED_SESSIONS: "weakref.WeakSet[aiohttp.ClientSession]" = weakref.WeakSet()
+
+
+def register_session(session) -> bool:
+    """登记一个自建 aiohttp 会话，供收尾统一关闭。
+
+    幂等、静默：重复登记 / 不可弱引用 / 传入 None 都只是无事发生。
+    返回是否登记成功（调用方无需关心，仅便于测试与排障）。
+    """
+    try:
+        if session is None:
+            return False
+        _REGISTERED_SESSIONS.add(session)
+        return True
+    except TypeError:
+        # 不支持弱引用的对象：忽略（收尾扫不到它，不因此中断主流程）
+        return False
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        audit_suppressed()
+        return False
+
+
+async def close_all_registered_sessions() -> int:
+    """关闭登记簿里所有"尚未关闭"的自建会话，返回实际关闭数。
+
+    语义保证（供 scan_runner 收尾调用）：
+      · **幂等**：已关闭的跳过；无论成败都清空登记簿（下次扫描重新登记）；
+      · **静默**：单个会话 close() 抛异常只吞掉并继续，本函数永不外抛；
+      · 弱引用已失效（对象被 GC）的条目自然消失，不影响计数。
+    """
+    try:
+        pending = list(_REGISTERED_SESSIONS)
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        return 0
+    closed = 0
+    for sess in pending:
+        try:
+            if sess is None or getattr(sess, "closed", True):
+                continue
+            await sess.close()
+            closed += 1
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            audit_suppressed()
+    try:
+        _REGISTERED_SESSIONS.clear()
+    except Exception:  # noqa: BLE001
+        audit_suppressed()
+    if closed:
+        logger.debug(f"🔒 已关闭 {closed} 个扫描期自建 aiohttp 会话")
+    return closed
 
 
 # ============================================================
@@ -403,6 +741,13 @@ class _RateLimiter:
     """代理：统一使用 ai.v100.rate_limiter.AdaptiveRateLimiter 作为唯一实现。
     为避免 core/utils ↔ ai.v100.rate_limiter ↔ core.settings 的循环导入，
     将 impl 初始化放在首次 acquire() 时懒加载。"""
+
+    # 2026-09-24：HTTP 通道使用独立桶名，与 LLM 模型桶（"glm-4-flash" 等默认名）
+    # 命名隔离。虽然 core/utils 的 impl 是独立实例（record_success 的 LLM 抬升
+    # 不会传导过来），但共用默认模型名曾让 429 降速/容量探测的 set_qps 语义
+    # 靠"默认参数恰好对上"维持，任何一侧改默认名都会静默错位。
+    HTTP_BUCKET = "http_target"
+
     def __init__(self, rate: float):
         self.rate = rate
         self._impl = None
@@ -424,16 +769,295 @@ class _RateLimiter:
         await self._ensure_impl()
         # AdaptiveRateLimiter.acquire 语义等价（单令牌获取），兜底兼容旧签名
         for _ in range(max(1, int(tokens))):
-            await self._impl.acquire()
+            await self._impl.acquire(self.HTTP_BUCKET)
 
     async def set_qps(self, qps: float):
         """运行时动态调整全局 HTTP 限流 QPS（目标容量探测结果应用）。"""
         self.rate = qps
         await self._ensure_impl()
-        await self._impl.set_qps(qps)
+        await self._impl.set_qps(qps, self.HTTP_BUCKET)
 
 
 _global_rate_limit = _RateLimiter(settings.rps)
+
+
+def clamp_qps_to_rps(qps: float) -> float:
+    """外部来源（容量探测等）的 QPS 建议必须钳制在操作者配置口径内。
+
+    背景（2026-09-24）：容量探测 safe_qps 封顶 target_probe_qps_cap（默认 50），
+    不感知 RPS 配置；曾把 RPS=3 的会话抬到 ~5.6 QPS——突破 HackerOne 政策口径。
+    只降不升（orchestrator 的 _probed_qps 分支本就如此），下限由 set_qps 的
+    _min_qps 保证。异常时原样返回（不因钳制失败阻塞应用）。
+    """
+    try:
+        return round(min(float(qps), max(float(settings.rps), 0.5)), 2)
+    except Exception:  # noqa: BLE001 - 钳制失败绝不影响调用方
+        try:
+            return float(qps)
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+
+_global_rate_limit = _RateLimiter(settings.rps)
+
+
+# ============================================================
+# 方案 B：HTTP 请求/响应归档（2026-09-19）
+# ============================================================
+# 目标：把扫描期间的逐请求明细落盘为 JSONL，供人/AI 排查"为什么这个 payload
+# 没报/报了"（现状只有 finding 证据字段与 Burp history）。设计取舍：
+#   · 默认关闭（HTTP_ARCHIVE=false）→ 出口处只多读一次 settings 属性，其余零开销；
+#   · 默认只归档"候选/异常"（HTTP_ARCHIVE_FULL=false）→ 真实扫描里全量 JSONL 是
+#     几十万行 / GB 级，且绝大多数是无关的 200 静态资源。候选 = 状态码 >=400 /
+#     3xx 外跳 / 请求失败(无响应) / 引擎显式 mark_http_archive_candidate()；
+#   · 候选判定**只用响应自身特征**，不引入与基线/上下文的耦合（基线跨轮会变，
+#     耦合后归档逻辑会反过来影响检测主链路）；
+#   · 敏感头默认脱敏（只留 名/长度/sha256 前 8 位），body 截断，单文件超 64MB 滚动；
+#   · 任何归档异常一律吞掉（audit_suppressed），绝不影响请求本身与主流程。
+_ARCHIVE_DIRNAME = "http_archive"
+_ARCHIVE_MAX_BYTES = 64 * 1024 * 1024  # 单文件上限，超出滚动为 *.jsonl.1
+_ARCHIVE_SENSITIVE_HEADERS = frozenset({
+    "cookie", "set-cookie", "authorization", "x-auth-token", "x-api-key",
+    "proxy-authorization",
+})
+_ARCHIVE_SELF_FILE = os.path.abspath(__file__)
+# 标准库目录（Windows 下 site-packages 亦在其下）：用于把 asyncio/aiohttp 等
+# 框架帧从 "caller" 推断里剔除——它们对定位"是哪个引擎发的请求"毫无帮助。
+_ARCHIVE_STDLIB_DIR = os.path.dirname(os.path.abspath(os.__file__))
+# 显式候选标记（引擎在"疑似命中/需复核"时调用，作用于**紧随其后**的请求）。
+# contextvars 语义：asyncio 下每个 task 持有独立副本，不会跨并发任务串味。
+_ARCHIVE_CANDIDATE_MARK: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
+    "vulnclaw_http_archive_candidate", default=None
+)
+_ARCHIVE_PATH: Optional[str] = None  # 本进程的归档文件（懒创建，避免无归档时建目录/建文件）
+
+
+def mark_http_archive_candidate(reason: str) -> None:
+    """把**紧随其后的那个 HTTP 请求**标记为归档候选（仅在 HTTP_ARCHIVE 开启时有意义）。
+
+    用法（引擎侧，无需改动本模块）：在"疑似命中/需要人工复核"的请求前调用一次即可；
+    标记是一次性的，被下一个归档判定消费。任何失败都静默——它绝不能影响扫描。
+    """
+    try:
+        _ARCHIVE_CANDIDATE_MARK.set(str(reason or "marked")[:120])
+    except Exception:  # noqa: BLE001 - 标记失败绝不能影响主流程
+        audit_suppressed()
+
+
+def _archive_file_path() -> str:
+    """本进程归档文件路径（懒创建；名=时间戳_pid_随机）。"""
+    global _ARCHIVE_PATH
+    if _ARCHIVE_PATH is None:
+        d = Path(PROJECT_CACHE_DIR) / _ARCHIVE_DIRNAME
+        d.mkdir(parents=True, exist_ok=True)
+        _ARCHIVE_PATH = str(
+            d / f"{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}_{os.urandom(3).hex()}.jsonl"
+        )
+    return _ARCHIVE_PATH
+
+
+def _reset_http_archive_state() -> None:
+    """重置归档进程内状态（文件路径 + 候选标记）；供测试与长驻进程复用。"""
+    global _ARCHIVE_PATH
+    _ARCHIVE_PATH = None
+    try:
+        _ARCHIVE_CANDIDATE_MARK.set(None)
+    except Exception:  # noqa: BLE001
+        audit_suppressed()
+
+
+def _archive_open_append(path: str):
+    """以行缓冲追加方式打开归档文件（单独抽出：便于测试模拟"打开文件失败"）。"""
+    return open(path, "a", encoding="utf-8", newline="\n")
+
+
+def _archive_mask_secret(name: str, value) -> Dict:
+    """敏感值 → {name,len,sha256_8}，**绝不落原值**。"""
+    raw = value if isinstance(value, str) else ("" if value is None else str(value))
+    return {
+        "name": name,
+        "len": len(raw),
+        "sha256_8": hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:8],
+    }
+
+
+def _archive_sanitize_headers(headers, raw_secrets: bool) -> Dict:
+    """头字典 → 可落盘形态；敏感头（除非 raw_secrets）只留长度与哈希。"""
+    out: Dict = {}
+    for k, v in (headers or {}).items():
+        name = str(k)
+        if not raw_secrets and name.lower() in _ARCHIVE_SENSITIVE_HEADERS:
+            out[name] = _archive_mask_secret(name, v)
+        else:
+            out[name] = v if isinstance(v, str) else str(v)
+    return out
+
+
+def _archive_truncate(text, limit: int) -> Tuple[str, bool]:
+    """截断到 limit 个字符，返回 (文本, 是否截断)。"""
+    if not isinstance(text, str):
+        text = "" if text is None else str(text)
+    if limit <= 0 or len(text) <= limit:
+        return text, False
+    return text[:limit], True
+
+
+def _archive_body_text(body) -> str:
+    """请求体 → 文本（bytes 按 utf-8 尽力解码；dict/list 走 JSON）。"""
+    if body is None:
+        return ""
+    if isinstance(body, str):
+        return body
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body).decode("utf-8", "replace")
+    try:
+        return json.dumps(body, ensure_ascii=False, default=str)
+    except Exception:  # noqa: BLE001
+        return str(body)
+
+
+def _archive_is_external_redirect(url: str, headers) -> bool:
+    """3xx 且 Location 指向外部域（跨站跳转常是被忽略的检测/利用信号）。"""
+    loc = ""
+    for k, v in (headers or {}).items():
+        if str(k).lower() == "location":
+            loc = str(v)
+            break
+    if not loc:
+        return False
+    try:
+        dst = (urllib.parse.urlparse(loc).hostname or "").lower()
+        src = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return False
+    if not dst or not src:
+        return False  # 相对跳转 = 站内
+    return dst != src and not dst.endswith("." + src)
+
+
+def _archive_frame_label(frame) -> Optional[str]:
+    """栈帧 → "file:line"；本模块或标准库/框架帧返回 None（不是业务调用方）。"""
+    try:
+        fname = os.path.abspath(frame.f_code.co_filename)
+    except Exception:  # noqa: BLE001
+        return None
+    if fname == _ARCHIVE_SELF_FILE or fname.startswith(_ARCHIVE_STDLIB_DIR + os.sep):
+        return None
+    return f"{os.path.basename(fname)}:{frame.f_lineno}"
+
+
+def _archive_caller() -> str:
+    """调用方 "file:line"（最近的**业务**栈帧；只在真正归档时计算）。
+
+    两条路径，缺一不可：
+      ① 异步：被事件循环恢复的协程帧，其 `f_back` 指向 asyncio 内部（实测恒为
+         `events.py:NN`，零信息量），真实调用关系只在 Task 的 **await 链**里 ——
+         故用 `Task.get_stack()` 取 `_http_request` 帧之前最近的业务帧；
+      ② 同步（sync_get/sync_post）：直接按 `f_back` 上溯即可。
+    本模块自身与标准库/第三方库（asyncio/aiohttp/…）的帧一律跳过。
+    """
+    try:
+        task = None
+        try:
+            task = asyncio.current_task()
+        except RuntimeError:
+            task = None  # 无运行中的事件循环（同步路径）
+        if task is not None:
+            frames = task.get_stack(limit=None) or []
+            idx = -1
+            for i, fr in enumerate(frames):
+                if (fr.f_code.co_name == "_http_request"
+                        and os.path.abspath(fr.f_code.co_filename) == _ARCHIVE_SELF_FILE):
+                    idx = i
+                    break
+            if idx > 0:  # 有外层业务协程时，取紧邻 _http_request 的那个
+                for fr in reversed(frames[:idx]):
+                    label = _archive_frame_label(fr)
+                    if label:
+                        return label
+        frame = sys._getframe(1)
+        while frame is not None:
+            label = _archive_frame_label(frame)
+            if label:
+                return label
+            frame = frame.f_back
+    except Exception:  # noqa: BLE001
+        audit_suppressed()
+    return ""
+
+
+def _archive_write_line(line: str) -> None:
+    """追加一行 JSONL；文件超 64MB 先滚动为 *.jsonl.1（用 os.replace，不删文件）。"""
+    path = _archive_file_path()
+    try:
+        if os.path.exists(path) and os.path.getsize(path) >= _ARCHIVE_MAX_BYTES:
+            os.replace(path, path + ".1")
+    except OSError:
+        audit_suppressed()
+    with _archive_open_append(path) as f:
+        f.write(line)
+
+
+def _archive_http_exchange(
+    method: str,
+    url: str,
+    req_headers: Optional[Dict] = None,
+    req_body=None,
+    result: Optional[Tuple[int, str, Dict]] = None,
+    elapsed_ms: float = 0.0,
+    error: str = "",
+    candidate: Optional[bool] = None,
+) -> None:
+    """归档一次 HTTP 交换（候选过滤 + 脱敏 + 截断 + 全异常静默）。
+
+    热路径约定：**第一条语句**就是开关判定，关闭时立即返回（不做任何字符串
+    处理/栈回溯/JSON 构造）。返回 None，永不抛异常。
+    """
+    if not settings.http_archive:
+        return
+    try:
+        full = bool(settings.http_archive_full)
+        status, text, resp_headers = result if result else (0, "", {})
+
+        marked = _ARCHIVE_CANDIDATE_MARK.get()
+        if marked is not None:
+            _ARCHIVE_CANDIDATE_MARK.set(None)  # 一次性标记，只作用于紧随其后的请求
+
+        if candidate is None:
+            candidate = bool(
+                marked                       # 引擎显式标记（疑似命中）
+                or error                     # 请求失败（超时/拒连/网络错误）
+                or status == 0               # 无响应
+                or status >= 400             # 异常状态码
+                or (300 <= status < 400 and _archive_is_external_redirect(url, resp_headers))
+            )
+        if not full and not candidate:
+            return
+
+        body_limit = max(0, int(settings.http_archive_max_body_kb or 0)) * 1024
+        raw_secrets = bool(settings.http_archive_raw_secrets)
+        req_body_text, req_trunc = _archive_truncate(_archive_body_text(req_body), body_limit)
+        resp_body_text, resp_trunc = _archive_truncate(text, body_limit)
+
+        record = {
+            "ts": round(time.time(), 3),
+            "method": method,
+            "url": url,
+            "status": status,
+            "elapsed_ms": round(elapsed_ms, 1),
+            "candidate": bool(candidate),
+            "candidate_reason": marked or (error[:200] if error else ""),
+            "req_headers": _archive_sanitize_headers(req_headers, raw_secrets),
+            "req_body": req_body_text,
+            "req_body_truncated": req_trunc,
+            "resp_headers": _archive_sanitize_headers(resp_headers, raw_secrets),
+            "resp_body": resp_body_text,
+            "resp_body_truncated": resp_trunc,
+            "caller": _archive_caller(),
+        }
+        _archive_write_line(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+    except Exception:  # noqa: BLE001 - 归档失败绝不影响主流程/请求本身
+        audit_suppressed()
 
 
 # ============================================================
@@ -472,10 +1096,10 @@ def _egress_ssrf_block_reason(url: str) -> Optional[str]:
     （EGRESS_ALLOWLIST 为空 且 SSRF_GUARD != "1"）零 import、零开销返回 None，
     行为与旧版完全一致；命中返回拦截原因字符串，调用方据此返回 (0, 原因, {})。
     """
-    if not (
-        getattr(settings, "egress_allowlist", "")
-        or str(getattr(settings, "ssrf_guard", "0")) == "1"
-    ):
+    # 2026-10-05 修：原判 `str(settings.ssrf_guard) == "1"` 与 check_ssrf 的
+    # 真值解析（1/true/yes/on/enable/enabled）口径分裂 ⇒ SSRF_GUARD=true 时 httpx
+    # 通道拦截、aiohttp 主链路静默不检查。改为只判"配没配"，真值留给 check_ssrf。
+    if not (settings.egress_allowlist or str(settings.ssrf_guard or "").strip()):
         return None
     from vulnclaw.core.http_client import (
         check_egress, check_ssrf, EgressBlockError, SSRFGuardError,
@@ -487,6 +1111,843 @@ def _egress_ssrf_block_reason(url: str) -> Optional[str]:
         logger.warning(f"🛡️ 出站安全防护拦截请求 {url}: {exc}")
         return str(exc)
     return None
+
+
+# ============================================================
+# 请求活性心跳 + 代理出口（2026-09-20，真扫实证驱动）
+# 见 docs/records/incidents/2026-09-20-bare-session-bypass-burp.md
+# ============================================================
+_LAST_REQUEST_TS: float = 0.0
+
+
+def seconds_since_last_request() -> float:
+    """距最近一次**真实发出**的 HTTP 请求过了多少秒。
+
+    用途：进度心跳（`scan_main._run_scan_with_exit_cleanup`）。收尾阶段（AI 分析 /
+    PoC 生成 / 报告渲染）按设计不发目标请求 —— 这个数字把"正常收尾"与"真卡死"分开。
+    见 docs/records/incidents/2026-09-20-heartbeat-and-buffered-log-hang.md —— 实测：10 分钟
+    无请求 + 日志被 MemoryHandler 缓冲 ⇒ 用户以为扫描卡死。
+    """
+    t0 = _LAST_REQUEST_TS
+    if not t0:
+        return float("inf")
+    return max(0.0, time.time() - t0)
+
+
+def active_proxy() -> Optional[str]:
+    """当前生效的代理（``settings.proxy`` 优先，其次代理池）。
+
+    **自建会话**的调用方（裸 ``aiohttp.ClientSession()``）必须显式把它传进每次请求。
+    见 docs/records/incidents/2026-09-20-bare-session-bypass-burp.md —— 真扫实证：裸会话
+    不带代理 ⇒ 那部分流量绕过 Burp（归档里出现直连公网 IP 的请求），既在 Burp 里看不到，
+    也拿不到 Burp 的容错/可视化。
+    """
+    try:
+        return settings.proxy or _pool_active_proxy() or None
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        return None
+
+
+# 协议解析错标记：对端回了 `HTTP/2 200 OK` 这类**非 HTTP/1.x 起始行**（或畸形状态行）时，
+# aiohttp 抛 `400, message="Bad status line: Expected dot: b'HTTP/2 200 OK'"`。
+# 复用同一条被污染的 keep-alive 连接会让整批请求全灭（pornbox 真扫：连续 status 0）。
+_PROTO_PARSE_MARKERS = (
+    "bad status line", "expected dot", "http/2 ", "invalid http version", "expected hh",
+)
+
+
+def _is_protocol_parse_error(err: BaseException) -> bool:
+    """是否为"起始行不可解析"类协议错误（换一条新连接可解）。"""
+    text = f"{type(err).__name__} {err}".lower()
+    return any(m in text for m in _PROTO_PARSE_MARKERS)
+
+
+def mark_network_activity() -> None:
+    """把"平台发起了一次对目标的网络活动"记到心跳时间戳上。
+
+    **覆盖外部工具**（katana / httpx / nuclei / ffuf …）：它们不走 ``_http_request``，
+    但同样是对目标的真实请求。
+    见 docs/records/incidents/2026-09-20-bare-session-bypass-burp.md —— 不记的话心跳会显示
+    "尚未发出请求"，把"工具正在跑"误报成"没有请求"（真扫实证：Burp 代理历史里近 1 小时
+    2131 条流量，而心跳写着"尚未发出请求"——只统计了平台自己的 aiohttp 客户端）。
+    """
+    global _LAST_REQUEST_TS
+    _LAST_REQUEST_TS = time.time()
+
+
+# ============================================================
+# 目标 429 实时降速（2026-09-21，真扫实证驱动）
+# ============================================================
+# 背景（实测定性）：一轮 pornbox 扫描的 HTTP 归档 216 条异常里 **429 占 70、请求失败 121**，
+# 而全局 QPS 仍是 3 ⇒ ①任务卡 240s 超时（13 个）②队列积压（结束时仍有 109 个没跑）
+# ③429 限流页被当成"正常基线"⇒ 批量误报。原实现只有 **LLM 侧**认 429
+# （ai/v100/rate_limiter.py），**目标侧 429 完全没有反应**。
+_TARGET_429: Dict[str, float] = {"last_ts": 0.0, "hits": 0.0, "last_ok_ts": 0.0, "ceiling": 0.0}
+
+# ============================================================
+# 请求去重 + 目标失败熔断（2026-09-27 实证驱动）
+# ============================================================
+# 背景（实测）：一轮 pornbox 扫描 5616 条归档请求里 —— 无响应/失败 3808(67.8%)、
+# 被限流 429 1036(18.4%)、完全重复请求 1581(28.2%)、拿到完整页面 0 条。
+# 命中率为 0 时继续发请求只是把浪费放大：既打爆目标限流，又撑爆 Burp 内存。
+# 故加两道闸门：①相同请求短期内只发一次；②某 host 连续失败达阈值即熔断冷却。
+#
+# ⚠️ 去重**默认关闭**（settings.http_dedup_enabled）：IDOR / 越权类 oracle 会用
+# **同一 URL** 换不同身份各打一次来比对差异，纯 URL 去重会把第二身份的请求吞掉
+# ⇒ 直接漏报。故去重键含 Cookie，且默认不开；确认场景后再开。
+_DEDUP_SEEN: Dict[str, float] = {}
+_DEDUP_MAX = 20000
+_TARGET_FAIL: Dict[str, Dict[str, float]] = {}
+
+
+def _req_dedup_key(method: str, url: str, body, headers) -> str:
+    """去重键：方法 + URL + body + Cookie（含身份，避免误吞换身份的对比请求）。"""
+    import hashlib
+    cookie = ""
+    for k, v in (headers or {}).items():
+        if str(k).lower() == "cookie":
+            cookie = str(v)
+            break
+    raw = "%s|%s|%s|%s" % (str(method).upper(), str(url), body or "", cookie)
+    return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()
+
+
+def http_dedup_should_skip(method: str, url: str, body=None, headers=None) -> bool:
+    """相同请求（同方法/URL/body/Cookie）在 TTL 内已发过 ⇒ True（应跳过）。"""
+    if not settings.http_dedup_enabled:
+        return False
+    try:
+        key = _req_dedup_key(method, url, body, headers)
+        now = time.time()
+        ttl = float(settings.http_dedup_ttl_s or 600)
+        if key in _DEDUP_SEEN and now - _DEDUP_SEEN[key] < ttl:
+            return True
+        _DEDUP_SEEN[key] = now
+        if len(_DEDUP_SEEN) > _DEDUP_MAX:  # 淘汰最旧的一半，防内存膨胀
+            for k in sorted(_DEDUP_SEEN, key=_DEDUP_SEEN.get)[:_DEDUP_MAX // 2]:
+                _DEDUP_SEEN.pop(k, None)
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
+def _target_host(url: str) -> str:
+    try:
+        return (urllib.parse.urlparse(str(url)).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def http_breaker_tripped(url: str) -> bool:
+    """该 host 是否已因连续失败进入熔断冷却（冷却期内请求应直接短路）。"""
+    host = _target_host(url)
+    if not host:
+        return False
+    st = _TARGET_FAIL.get(host)
+    if not st:
+        return False
+    return time.time() < float(st.get("until", 0.0))
+
+
+def http_breaker_remaining(url: str) -> float:
+    st = _TARGET_FAIL.get(_target_host(url)) or {}
+    return max(0.0, float(st.get("until", 0.0)) - time.time())
+
+
+def reset_http_breaker(host: str = "") -> None:
+    """重置目标失败熔断器（与 `reset_http_budget` 对称的诊断/测试接口，无行为变更）。
+
+    见 docs/records/incidents/2026-09-30-target-fail-breaker-host-key.md —— `_TARGET_FAIL`
+    是**进程级**全局且键**仅 hostname、不含端口** ⇒ 同一主机的不同端口/多轮扫描共享同一个
+    熔断状态，而切目标时只有 `get_shared_session` 会顺手清**预算**、熔断器**没有**任何
+    重置入口（实测：一个用例发 ~150 个 404 就打到 60s 冷却 ⇒ 后续同主机用例全部被
+    `[REQUEST-BREAKER]` 短路、lab 收到 0 请求 ⇒ "单跑过、批量挂"）。
+    """
+    try:
+        if host:
+            _TARGET_FAIL.pop(_target_host(host), None)
+        else:
+            _TARGET_FAIL.clear()
+    except Exception:  # noqa: BLE001 - 重置失败绝不影响调用方
+        pass
+
+
+def note_target_fail(url: str) -> None:
+    """请求失败（无响应/异常）计数；连续达阈值 ⇒ 该 host 熔断冷却。"""
+    host = _target_host(url)
+    if not host:
+        return
+    now = time.time()
+    st = _TARGET_FAIL.setdefault(host, {"fails": 0.0, "until": 0.0})
+    if now < float(st.get("until", 0.0)):
+        return
+    st["fails"] = float(st.get("fails", 0.0)) + 1.0
+    threshold = float(settings.http_breaker_fail_threshold or 25)
+    if st["fails"] >= threshold:
+        cooldown = float(settings.http_breaker_cooldown_s or 60)
+        st["until"] = now + cooldown
+        st["fails"] = 0.0
+        logger.warning(
+            f"🛑 [失败熔断] {host} 连续失败达 {threshold:.0f} 次 → 冷却 {cooldown:.0f}s，"
+            f"期间请求直接跳过（避免空转）")
+
+
+def note_target_success(url: str) -> None:
+    """成功/有响应 ⇒ 清零该 host 的连续失败计数（熔断自愈）。"""
+    host = _target_host(url)
+    if host and host in _TARGET_FAIL:
+        _TARGET_FAIL[host]["fails"] = 0.0
+
+
+# ------------------------------------------------------------
+# 单目标请求预算（2026-09-27）：多目标扫描时给请求数封顶
+# ------------------------------------------------------------
+_HTTP_REQ_COUNT: Dict[str, int] = {}
+
+
+def reset_http_budget(host: str = "") -> None:
+    """重置请求预算计数（切换扫描目标时调用）。host 为空则全清。"""
+    if host:
+        _HTTP_REQ_COUNT.pop(_target_host(host), None)
+    else:
+        _HTTP_REQ_COUNT.clear()
+
+
+def _count_http_request(url: str) -> None:
+    host = _target_host(url)
+    if host:
+        _HTTP_REQ_COUNT[host] = _HTTP_REQ_COUNT.get(host, 0) + 1
+
+
+def http_budget_exhausted(url: str) -> bool:
+    """该 host 是否已用尽单目标请求预算（0/负 = 不限制）。"""
+    budget = effective_http_budget(url)
+    if budget <= 0:
+        return False
+    host = _target_host(url)
+    if not host:
+        return False
+    return _HTTP_REQ_COUNT.get(host, 0) >= budget
+
+
+# ------------------------------------------------------------
+# 按目标规模自动分档预算（2026-09-27）
+# ------------------------------------------------------------
+# 小站给 300 就够，大站（5 万+ 场景页的 SPA）给 3000 反而必然漏。
+# 分档依据 = recon/爬虫上报的**已发现端点数**；未上报时取最小档（保守起步）。
+_TARGET_SCALE: Dict[str, int] = {}      # host -> 已发现端点数
+_TIERS_CACHE: Optional[list] = None
+
+
+def note_target_scale(host_or_url: str, assets: int) -> None:
+    """recon/爬虫上报该目标已发现端点数。只增不减（多轮爬取取最大值）。"""
+    try:
+        host = _target_host(host_or_url) or str(host_or_url).lower()
+        if not host:
+            return
+        n = int(assets or 0)
+        if n > int(_TARGET_SCALE.get(host, 0) or 0):
+            _TARGET_SCALE[host] = n
+    except Exception:  # noqa: BLE001 - 分档上报失败绝不影响主流程
+        pass
+
+
+def _parse_budget_tiers() -> list:
+    """解析 HTTP_BUDGET_TIERS（JSON 数组，元素 {"max_assets":N,"budget":M}）。
+
+    按 max_assets 升序，max_assets=-1 为"之上全部"兜底档（排最后）。
+    配置缺失/格式错 ⇒ 返回空列表 ⇒ 回落静态预算（绝不因配置问题中断扫描）。
+    """
+    global _TIERS_CACHE
+    if _TIERS_CACHE is not None:
+        return _TIERS_CACHE
+    tiers = []
+    try:
+        import json as _json
+        raw = str(settings.http_budget_tiers or "").strip()
+        if raw:
+            parsed = _json.loads(raw)
+            if isinstance(parsed, list):
+                for item in parsed:
+                    if not isinstance(item, dict):
+                        continue
+                    ma = int(item.get("max_assets", 0))
+                    bg = int(item.get("budget", 0))
+                    if bg > 0:
+                        tiers.append((ma, bg))
+                tiers.sort(key=lambda x: (x[0] < 0, x[0]))
+    except Exception:  # noqa: BLE001
+        tiers = []
+    _TIERS_CACHE = tiers
+    return tiers
+
+
+def effective_http_budget(url: str) -> int:
+    """该 host 生效的请求预算：自动分档优先，否则静态预算。
+
+    兜底链（务必不出错）：任何异常 → 回落 `http_max_requests_per_target`；
+    静态值 > 0 时作为**硬上限**（min）防止分档失控。
+    """
+    try:
+        explicit = int(settings.http_max_requests_per_target or 0)
+        if not settings.http_budget_auto_enabled:
+            return explicit
+        tiers = _parse_budget_tiers()
+        if not tiers:
+            return explicit
+        host = _target_host(url)
+        assets = int(_TARGET_SCALE.get(host, 0) or 0)
+        chosen = tiers[-1][1]
+        for ma, bg in tiers:
+            if ma < 0 or assets <= ma:
+                chosen = bg
+                break
+        if explicit > 0:
+            chosen = min(chosen, explicit)
+        return chosen
+    except Exception:  # noqa: BLE001
+        return int(settings.http_max_requests_per_target or 0)
+
+
+def http_budget_stats() -> Dict[str, int]:
+    """各 host 已发请求数（诊断用）。"""
+    return dict(_HTTP_REQ_COUNT)
+
+
+def target_429_stats() -> Dict[str, float]:
+    """429 降速计数器（诊断用）。"""
+    return dict(_TARGET_429)
+
+
+def note_target_ok() -> None:
+    """**429 降速后的自动回升（AIMD）**：连续 `target_429_recover_s` 秒无 429 就往上抬。
+
+    为什么需要：降速只减不增 ⇒ 一次瞬时限流会把全局 QPS 永久压在地板（0.5），
+    整轮都在爬。现在按 AIMD（加性增、乘性减）慢慢恢复，上限＝初始 RPS。
+    调用点在 `_http_request` 的成功路径（status < 400），开销只有一次比较。
+    """
+    try:
+        now = time.time()
+        last_429 = float(_TARGET_429.get("last_ts") or 0.0)
+        if not last_429:
+            return
+        recover_s = float(settings.target_429_recover_s or 60)
+        if now - last_429 < recover_s:
+            return
+        if now - float(_TARGET_429.get("last_ok_ts") or 0.0) < 5.0:  # 每 5s 最多抬一次
+            return
+        ceiling = float(_TARGET_429.get("ceiling") or 0.0) or float(settings.rps or 3)
+        cur = float(getattr(_global_rate_limit, "rate", 0) or 0)
+        if cur >= ceiling:
+            return
+        step = float(settings.target_429_recover_step or 0.25)
+        new_qps = min(ceiling, max(cur * (1.0 + step), cur + 0.1))
+        _global_rate_limit.rate = new_qps
+        _TARGET_429["last_ok_ts"] = now
+        logger.info(f"🐇 [429 回升] 已 {now - last_429:.0f}s 无 429 → 全局 QPS {cur:.2f} → {new_qps:.2f}")
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            loop.create_task(_global_rate_limit.set_qps(new_qps))
+    except Exception:  # noqa: BLE001 - 回升逻辑失败绝不影响请求
+        pass
+
+
+def note_target_429(url: str = "") -> None:
+    """目标返回 429（限流）时**实时降速**：每 5s 最多反应一次，全局 QPS 减半（地板 0.5）。
+
+    同步上下文也能工作：直接改 `_global_rate_limit.rate`（限流器下一轮取令牌即生效），
+    并尽力在事件循环里 `set_qps` 让底层限流器同步。任何异常静默（绝不因降速逻辑影响主流程）。
+    """
+    now = time.time()
+    try:
+        if now - float(_TARGET_429.get("last_ts") or 0.0) < 5.0:
+            return
+        _TARGET_429["last_ts"] = now
+        _TARGET_429["hits"] = float(_TARGET_429.get("hits") or 0.0) + 1.0
+        cur = float(getattr(_global_rate_limit, "rate", 0) or 0)
+        if cur <= 0:
+            cur = float(settings.rps or 3)
+        if not _TARGET_429.get("ceiling"):
+            _TARGET_429["ceiling"] = cur  # 记录初始档位，供 AIMD 回升时作为上限
+        _floor = float(settings.target_429_qps_floor or 2.0)
+        new_qps = max(_floor, cur * 0.7)
+        _global_rate_limit.rate = new_qps
+        # 2026-09-25：指纹型 429 降速治不了，但"换身份"能逃逸单账户限流/封禁。
+        # 每次 429 尽量切到另一个已登录角色（user1/user2…），与降速并行，互不阻塞。
+        rotate_shared_identity()
+        logger.warning(
+            f"🐢 [429 降速] 目标限流（第 {int(_TARGET_429['hits'])} 次）→ "
+            f"全局 QPS {cur:.2f} → {new_qps:.2f}（已尝试切换身份；url={str(url)[:70]}）"
+        )
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not None:
+            loop.create_task(_global_rate_limit.set_qps(new_qps))
+    except Exception:  # noqa: BLE001 - 降速逻辑失败绝不影响请求
+        pass
+
+
+# ============================================================
+# 过程文件瘦身（2026-09-21，用户反馈"过程文件太多"）
+# ============================================================
+def _runtime_cache_dir() -> str:
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))))
+    return os.path.join(root, "_runtime_cache")
+
+
+def compact_runtime_artifacts(junk_max_age_h: float = 2.0,
+                             keep_persistence: int = 3,
+                             keep_cookies: int = 4,
+                             live_grace_s: float = 3600.0,
+                             dry_run: bool = False) -> Dict[str, int]:
+    """把 `_runtime_cache` 的过程文件**无损合并成少量归档**（每次扫描启动时调用）。
+
+    2026-09-21 第三版（用户口径："**我要完整的过程，只是把这些文件合并就行了**"）。
+      ⇒ 语义从"按数量删除"改为"**多文件 → 单归档**"，**不丢任何过程内容**。
+
+    合并表（冷文件；源文件并入归档成功后即删源，幂等）：
+      | 来源                              | 归档                       | 形式            |
+      |-----------------------------------|----------------------------|-----------------|
+      | `logs/scan_*.log`                 | `logs/all.log`             | 文本顺序追加     |
+      | `metrics/metrics_*.json`          | `metrics/all.jsonl`        | 每文件一行 JSON  |
+      | `http_archive/*.jsonl`            | `http_archive/all.jsonl`   | 原生行追加       |
+      | `agent_decisions/*.jsonl`         | `agent_decisions/archive.zip` | zip          |
+      | `dag_dead_letter/*.jsonl`         | `dag_dead_letter/archive.zip` | zip          |
+      | `baseline/*.json`、`ir/*.json`    | 各自 `archive.zip`          | zip             |
+      | `persistence/*`（冷）             | `persistence/archive.zip`  | zip（保 3 个热） |
+      | `cookies/*.json`（冷）            | `cookies/archive.zip`      | zip（保 4 个热） |
+      | `reports/poc/*`（冷）             | `reports/poc_archive.zip`  | zip             |
+      | `reports/report_*`（冷轮次）      | `reports/reports_archive.zip` | zip          |
+      | 根目录杂项 + `*.tmp/.bak/.old`    | `_runtime_cache/misc_archive.zip` | zip      |
+
+    为什么"能读回"的目录用 zip 而不是拼接：`dag_dead_letter/<scan_id>.jsonl`、
+    `baseline/<slug>.json`、`persistence/*.db` 等会被代码按**文件名**读回，
+    拼接会破坏按名读取；zip 保持"一个文件一份原始内容"，需要时解开即用。
+
+    安全约束（两条，缺一不可）：
+      - **先写后删**：归档写入并 flush/校验成功后才删源；中途异常保留源文件；
+      - **活文件保护**：mtime 新于 `live_grace_s`（默认 1h）的一律不动 ——
+        运行中的轮次正在读写 Burp 桥 / 当前轮 DB / cookie jar / 缓存。
+      - `tools/` 只读豁免：nuclei 模板库等 14k+ 是**能力本体**，不是过程产物。
+    `ruff/`、`pytest/` 是**可随时重建的工具缓存**（非过程记录）⇒ 直接删。
+    返回各计数；任何异常静默（合并绝不阻断扫描）。`dry_run=True` 只报不删。
+    """
+    import glob as _glob
+    import json as _json
+    import re as _re
+    import zipfile as _zip
+
+    out = {"logs_merged": 0, "metrics_merged": 0, "archives_merged": 0,
+           "decisions_merged": 0, "dead_letters_merged": 0, "baseline_merged": 0,
+           "ir_merged": 0, "persistence_merged": 0, "cookies_merged": 0,
+           "poc_merged": 0, "reports_merged": 0, "misc_merged": 0,
+           "cache_deleted": 0, "empty_deleted": 0}
+    base = _runtime_cache_dir()
+    if not os.path.isdir(base):
+        return out
+    now = time.time()
+    grace = max(0.0, float(live_grace_s))
+
+    def _is_live(p: str) -> bool:
+        """活文件保护：刚被写过（可能正被运行中的轮次持有）→ 不动它。"""
+        try:
+            return (now - os.path.getmtime(p)) < grace
+        except OSError:
+            return True
+
+    def _cold(pattern: str, exclude: tuple = ()) -> list:
+        """收集"冷文件"（非活文件），按 mtime 升序（旧 → 新，保证归档内时间有序）。"""
+        try:
+            files = [p for p in _glob.glob(pattern)
+                     if os.path.isfile(p) and os.path.basename(p) not in exclude]
+        except Exception:  # noqa: BLE001
+            return []
+        return sorted([p for p in files if not _is_live(p)], key=os.path.getmtime)
+
+    def _rm(p: str, key: str) -> bool:
+        if _is_live(p):
+            return False
+        try:
+            if os.path.isfile(p):
+                if dry_run:
+                    out[key] += 1
+                    return True
+                try:
+                    os.remove(p)
+                except OSError:
+                    # ruff/pytest 缓存里的 CACHEDIR.TAG/.gitignore 是**只读**属性，
+                    # Windows 下 os.remove 会被拒 —— 去掉只读位再删一次。
+                    import stat as _stat
+                    os.chmod(p, _stat.S_IWRITE | _stat.S_IREAD)
+                    os.remove(p)
+                out[key] += 1
+                return True
+        except OSError:
+            return False
+        return False
+
+    def _append_text(target: str, files: list, key: str) -> None:
+        """文本顺序追加（每份加来源分隔头）；**写入成功才删源**。"""
+        if not files:
+            return
+        try:
+            if not dry_run:
+                with open(target, "a", encoding="utf-8") as w:
+                    for p in files:
+                        stamp = time.strftime("%Y-%m-%d %H:%M:%S",
+                                              time.localtime(os.path.getmtime(p)))
+                        w.write("\n%s\n===== %s | %s =====\n%s\n"
+                                % ("-" * 70, os.path.basename(p), stamp, "-" * 70))
+                        ok = True
+                        try:
+                            with open(p, "r", encoding="utf-8", errors="replace") as r:
+                                while True:
+                                    chunk = r.read(1 << 20)
+                                    if not chunk:
+                                        break
+                                    w.write(chunk)
+                        except Exception:  # noqa: BLE001 - 读失败则不删源
+                            ok = False
+                            w.write("[读取失败，源文件保留]\n")
+                        w.flush()
+                        try:
+                            os.fsync(w.fileno())
+                        except OSError:
+                            pass
+                        if ok:
+                            _rm(p, key)
+            else:
+                for _p in files:
+                    out[key] += 1
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _append_json_objects(target: str, files: list, key: str) -> None:
+        """每个 JSON 文件 → 归档里一行 `{"_src":..., "_mtime":..., "data":...}`。"""
+        if not files:
+            return
+        try:
+            if not dry_run:
+                with open(target, "a", encoding="utf-8") as w:
+                    for p in files:
+                        try:
+                            with open(p, "r", encoding="utf-8", errors="replace") as r:
+                                payload = _json.load(r)
+                        except Exception:  # noqa: BLE001 - 解析失败则不删源
+                            continue
+                        w.write(_json.dumps({"_src": os.path.basename(p),
+                                             "_mtime": os.path.getmtime(p),
+                                             "data": payload}, ensure_ascii=False) + "\n")
+                        w.flush()
+                        try:
+                            os.fsync(w.fileno())
+                        except OSError:
+                            pass
+                        _rm(p, key)
+            else:
+                for _p in files:
+                    out[key] += 1
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _roll_if_oversize(target: str, files: list = ()) -> None:
+        """2026-09-22：归档单文件**轮转上限**（根治"扫一次涨几十 GB"）。
+
+        背景（用户实测清过 70GB）：本模块把每轮 metrics/http_archive 的 jsonl
+        **无上限追加**进 all.jsonl，各 `*_archive.zip` 也只增不减 —— 而目标 429/失败
+        响应全部满足归档条件（>=400），一轮数万条 × 单条 32KB ⇒ GB 级，跨轮线性累积。
+        规则：现有体积 + 本次待追加体积 > RUNTIME_ROLL_MAX_MB 时，把现有内容打包成
+        `<stem>.<时间戳>.zip` 后新建空文件续写，并只保留最近 RUNTIME_ROLL_KEEP 个轮转包
+        （轮转包自身也有界）。
+        """
+        if dry_run or not target:
+            return
+        try:
+            _max_mb = float(settings.runtime_roll_max_mb or 0)
+            if _max_mb <= 0:
+                return
+            _cur = os.path.getsize(target) if os.path.isfile(target) else 0
+            if _cur <= 0:
+                return  # 无既有内容可轮转
+            _add = 0
+            for p in files:
+                try:
+                    _add += os.path.getsize(p)
+                except OSError:
+                    pass
+            if (_cur + _add) <= _max_mb * 1048576:
+                return
+            d, b = os.path.split(target)
+            stem = os.path.splitext(b)[0]
+            zpath = os.path.join(d, "%s.%s.zip" % (stem, time.strftime("%Y%m%d_%H%M%S")))
+            with _zip.ZipFile(zpath, "w", _zip.ZIP_DEFLATED) as z:
+                z.write(target, b)
+            os.remove(target)
+            keep = int(settings.runtime_roll_keep or 0)
+            rolls = sorted(_glob.glob(os.path.join(d, "%s.*.zip" % stem)),
+                           key=os.path.getmtime)
+            for old in (rolls[:-keep] if keep > 0 else rolls):
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+            logger.info(
+                "🧹 [归档轮转] %s 超 %dMB → 打包 %s（轮转包保留最近 %d 个）",
+                b, int(_max_mb), os.path.basename(zpath), keep,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _append_lines(target: str, files: list, key: str) -> None:
+        """JSONL 原生行追加（源本身已是 jsonl，逐行搬运）。"""
+        if not files:
+            return
+        try:
+            if not dry_run:
+                with open(target, "a", encoding="utf-8") as w:
+                    for p in files:
+                        ok = True
+                        try:
+                            with open(p, "r", encoding="utf-8", errors="replace") as r:
+                                while True:
+                                    chunk = r.read(1 << 20)
+                                    if not chunk:
+                                        break
+                                    w.write(chunk)
+                        except Exception:  # noqa: BLE001
+                            ok = False
+                        w.flush()
+                        try:
+                            os.fsync(w.fileno())
+                        except OSError:
+                            pass
+                        if ok:
+                            _rm(p, key)
+            else:
+                for _p in files:
+                    out[key] += 1
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _zip_into(target: str, files: list, key: str) -> None:
+        """把文件原样塞进 zip（`archive.zip`，追加写入）；**校验条目存在才删源**。
+
+        2026-09-22：追加前做轮转上限检查 —— 各 `*_archive.zip` 原实现只增不减
+        （同名加后缀、永不清理），是"扫一次涨几十 GB"的另一半来源。
+        """
+        if not files:
+            return
+        _roll_if_oversize(target)
+        try:
+            if dry_run:
+                for _p in files:
+                    out[key] += 1
+                return
+            with _zip.ZipFile(target, "a", _zip.ZIP_DEFLATED) as z:
+                for p in files:
+                    name = os.path.basename(p)
+                    try:
+                        if name in z.namelist():  # 同名（跨来源）加后缀避免覆盖
+                            name = "%d_%s" % (int(os.path.getmtime(p)), name)
+                        z.write(p, name)
+                    except Exception:  # noqa: BLE001
+                        continue
+            with _zip.ZipFile(target) as z:
+                names = set(z.namelist())
+            for p in files:
+                if os.path.basename(p) in names:
+                    _rm(p, key)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _keep_newest_cold(pattern: str, keep: int, key: str, target: str,
+                          exclude: tuple = ()) -> None:
+        """冷文件保留最新 `keep` 个作为独立文件，更旧的并入 `target` 归档。"""
+        cold = _cold(pattern, exclude)  # 升序：旧 → 新
+        if len(cold) <= max(0, int(keep)):
+            return
+        _zip_into(target, cold[:len(cold) - max(0, int(keep))], key)
+
+    # ---- 报告：同轮 json/html/sarif 一起归档，`coverage.json` 等热文件由活文件保护兜住 ----
+    try:
+        groups: Dict[str, list] = {}
+        for p in _cold(os.path.join(base, "reports", "report_*")):
+            m = _re.search(r"_(\d{8}_\d{6})_", os.path.basename(p))
+            key = m.group(1) if m else os.path.basename(p)
+            groups.setdefault(key, []).append(p)
+        stale = []
+        for _key, files in groups.items():
+            stale.extend(files)
+        _zip_into(os.path.join(base, "reports", "reports_archive.zip"), stale, "reports_merged")
+    except Exception:  # noqa: BLE001
+        pass
+
+    # ---- PoC：冷文件全部收进 zip（一个文件一份原始脚本，需要时解开即用）----
+    _zip_into(os.path.join(base, "reports", "poc_archive.zip"),
+              _cold(os.path.join(base, "reports", "poc", "*")), "poc_merged")
+
+    # ---- 纯记录类：拼接成单文件（内容按时间有序，便于直接阅读/检索）----
+    # 2026-09-22：追加前先做**轮转上限**检查（否则 all.jsonl 跨轮无限膨胀 —— 用户实测 70GB）
+    _metrics_all = os.path.join(base, "metrics", "all.jsonl")
+    _metrics_in = _cold(os.path.join(base, "metrics", "metrics_*.json"),
+                        exclude=("all.jsonl",))
+    _roll_if_oversize(_metrics_all, _metrics_in)
+    _append_json_objects(_metrics_all, _metrics_in, "metrics_merged")
+    _arch_all = os.path.join(base, "http_archive", "all.jsonl")
+    _arch_in = _cold(os.path.join(base, "http_archive", "*.jsonl"),
+                     exclude=("all.jsonl",))
+    _roll_if_oversize(_arch_all, _arch_in)
+    _append_lines(_arch_all, _arch_in, "archives_merged")
+
+    # ---- 会被代码按文件名读回的目录：统一用 zip 保全（保最新的作为独立文件）----
+    _keep_newest_cold(os.path.join(base, "agent_decisions", "*.jsonl"), 1,
+                      "decisions_merged",
+                      os.path.join(base, "agent_decisions", "archive.zip"))
+    _keep_newest_cold(os.path.join(base, "dag_dead_letter", "*.jsonl"), 1,
+                      "dead_letters_merged",
+                      os.path.join(base, "dag_dead_letter", "archive.zip"))
+    _keep_newest_cold(os.path.join(base, "baseline", "*.json"), 1, "baseline_merged",
+                      os.path.join(base, "baseline", "archive.zip"))
+    _keep_newest_cold(os.path.join(base, "ir", "*.json"), 1, "ir_merged",
+                      os.path.join(base, "ir", "archive.zip"))
+    _keep_newest_cold(os.path.join(base, "persistence", "*"), max(0, int(keep_persistence)),
+                      "persistence_merged",
+                      os.path.join(base, "persistence", "archive.zip"))
+    # 见 docs/records/incidents/2026-09-22-auth-material-archived.md —— `cookies/*.json` 是
+    # **认证素材**（平台按域名读回后决定本轮是否认证态）。原实现把它 zip 进
+    # `cookies/archive.zip` + 删源 ⇒ 归档包不是读取路径 ⇒ 下一轮退化为**壳上扫描**（只剩
+    # 1 键 boxsessid，`GET /` 返回 3496B 兜底壳）。故**永不 zip**，只做数量上限清理。
+    _cookie_files = _cold(os.path.join(base, "cookies", "*.json"))
+    _cookie_keep = max(1, int(keep_cookies))
+    for _old_cookie in _cookie_files[:max(0, len(_cookie_files) - _cookie_keep)]:
+        _rm(_old_cookie, "cookies_merged")
+
+    # ---- 日志：0 字节壳直接删；旧轮次日志按时间顺序并入 logs/all.log ----
+    try:
+        for p in _cold(os.path.join(base, "logs", "scan_*")):
+            try:
+                if os.path.getsize(p) == 0:
+                    _rm(p, "empty_deleted")
+            except OSError:
+                continue
+        _append_text(os.path.join(base, "logs", "all.log"),
+                     _cold(os.path.join(base, "logs", "scan_*")), "logs_merged")
+    except Exception:  # noqa: BLE001
+        pass
+
+    # ---- 根目录杂项（`lab_out.txt`/`nuclei_diag.txt`/旧 `_*` 调试件）→ misc_archive.zip ----
+    # 注意：只归档**冷却过**的（junk_max_age_h），且 `rl_bandit_state.json` 是跨轮学习状态，永不归档。
+    try:
+        misc_zip = os.path.join(base, "misc_archive.zip")
+        junk = []
+        for p in _glob.glob(os.path.join(base, "*")):
+            if not os.path.isfile(p):
+                continue
+            if os.path.basename(p) in ("rl_bandit_state.json", "misc_archive.zip"):
+                continue
+            try:
+                if (now - os.path.getmtime(p)) > junk_max_age_h * 3600.0 and not _is_live(p):
+                    junk.append(p)
+            except OSError:
+                continue
+        # 一次性副产物目录（工具菜单导出等）：同样冷却后归档
+        for _jd in ("extracted_scripts",):
+            for p in _cold(os.path.join(base, _jd, "*")):
+                try:
+                    if (now - os.path.getmtime(p)) > junk_max_age_h * 3600.0:
+                        junk.append(p)
+                except OSError:
+                    continue
+        _zip_into(misc_zip, sorted(set(junk), key=os.path.getmtime), "misc_merged")
+    except Exception:  # noqa: BLE001
+        pass
+
+    # ---- 工具缓存目录（ruff/pytest）：**可随时重建的缓存，不是过程记录** ⇒ 清空并删空目录 ----
+    # 用 os.walk 而非 glob：Python `glob` **不匹配点号开头的文件**（`.gitignore`/`CACHEDIR.TAG`
+    # 这类缓存标记因此长期漏网，是"清了还有残留"的真凶）。
+    for _cd in ("ruff", "pytest"):
+        cdir = os.path.join(base, _cd)
+        try:
+            for dp, _dn, fns in os.walk(cdir):
+                for _f in fns:
+                    _rm(os.path.join(dp, _f), "cache_deleted")
+            for dp, _dn, _fn in sorted(os.walk(cdir), reverse=True):
+                try:
+                    if not os.listdir(dp):
+                        if not dry_run:
+                            os.rmdir(dp)
+                except OSError:
+                    pass
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ---- 轮转/临时/陈旧锁（*.old / *.tmp / *.bak / *.lock）→ 一并收进 misc_archive.zip ----
+    # `.lock` 只在**冷 + 超过 junk_max_age_h** 时收（例：`cookies/concurrent-test.local.lock`
+    # 躺了 6 天）；正在用的锁在保护窗内，不会被动。
+    try:
+        misc_zip = os.path.join(base, "misc_archive.zip")
+        stale = []
+        _tools_prefix = os.path.join(base, "tools") + os.sep
+        for pat in ("**/*.old", "**/*.tmp", "**/*.bak", "**/*.lock"):
+            for p in _glob.glob(os.path.join(base, pat), recursive=True):
+                # 2026-09-21 性能修复（自己引入的回归）：`tools/` 是第三方工具负载
+                # （nuclei 模板库 14k+ 文件、深层目录树），本模块**已声明它只读豁免**，
+                # 但这条 `**` 递归 glob 仍会走进去 ⇒ 实测给每次启动凭空加上 ~100 秒
+                # （22:17:54 启动总览 → 22:19:38 才打印"过程文件无损归档"）。
+                if p.startswith(_tools_prefix):
+                    continue
+                try:
+                    if os.path.isfile(p) and (now - os.path.getmtime(p)) > junk_max_age_h * 3600.0:
+                        if not _is_live(p):
+                            stale.append(p)
+                except OSError:
+                    continue
+        _zip_into(misc_zip, sorted(set(stale), key=os.path.getmtime), "misc_merged")
+    except Exception:  # noqa: BLE001
+        pass
+
+    if any(out.values()):
+        logger.info(f"🧹 [合并] 过程文件无损归档{'（dry-run）' if dry_run else ''}: {out}")
+    return out
+
+
+# 兼容旧名（历史调用点/测试）：语义已从"瘦身删除"变为"无损合并"，见上。
+prune_runtime_artifacts = compact_runtime_artifacts
+
+
+def count_runtime_files(exempt_dirs: tuple = ("tools",)) -> Dict[str, int]:
+    """统计 `_runtime_cache` 里"真正的过程文件"数量（默认豁免 `tools/` 第三方负载）。
+
+    用途：瘦身后自证收敛效果（`tools/nuclei-templates` 有 14k+ yaml，算进去毫无意义）。
+    """
+    base = _runtime_cache_dir()
+    total, live = 0, 0
+    now = time.time()
+    per_dir: Dict[str, int] = {}
+    if not os.path.isdir(base):
+        return {"total": 0, "live_1h": 0}
+    for dp, dn, fn in os.walk(base):
+        rel = os.path.relpath(dp, base).replace("\\", "/")
+        top = rel.split("/")[0]
+        if top in exempt_dirs:
+            dn[:] = []
+            continue
+        for f in fn:
+            p = os.path.join(dp, f)
+            total += 1
+            try:
+                if (now - os.path.getmtime(p)) < 3600.0:
+                    live += 1
+            except OSError:
+                pass
+            per_dir[rel] = per_dir.get(rel, 0) + 1
+    return {"total": total, "live_1h": live, "per_dir": per_dir}
 
 
 async def _http_request(
@@ -502,7 +1963,7 @@ async def _http_request(
 ) -> Tuple[int, str, Dict]:
     # E5.1 越界硬拦截：默认（allowed_scope 为空）放行，兼容旧行为；
     # 配置后仅白名单内主机可出网，越界请求直接抛 ScopeGuardError（不可被 LLM 绕过）。
-    if getattr(settings, "allowed_scope", ""):
+    if settings.allowed_scope:
         from vulnclaw.core.http_client import url_in_scope, ScopeGuardError
         if not url_in_scope(url):
             raise ScopeGuardError(
@@ -521,17 +1982,32 @@ async def _http_request(
     elif timeout == settings.timeout:
         timeout = _timeout_for_url(url, settings.timeout)
 
+    # 2026-09-27：命中率为 0 时继续发请求只是放大浪费 —— 先过两道闸门
+    _req_body = kwargs.get('data') if kwargs.get('data') is not None else kwargs.get('json')
+    if http_dedup_should_skip(method, url, _req_body, headers):
+        return 0, "[REQUEST-DEDUPLICATED] 与近期请求完全相同，已跳过", {}
+    if http_breaker_tripped(url):
+        return 0, "[REQUEST-BREAKER] %s 熔断冷却中，跳过（剩余 %.0fs）" % (
+            _target_host(url), http_breaker_remaining(url)), {}
+    if http_budget_exhausted(url):
+        return 0, "[REQUEST-BUDGET] %s 已达单目标请求预算上限 %d，跳过" % (
+            _target_host(url), int(settings.http_max_requests_per_target or 0)), {}
+    _count_http_request(url)
+
     await _global_rate_limit.acquire()
 
     # 合规：任何请求路径都必须带配置的 User-Agent（政策强制，如 HackerOne 的
     # audibleresearcher_<h1name>），调用方未显式指定时兜底注入。
     headers = dict(headers or {})
     headers.setdefault('User-Agent', settings.user_agent)
+    # 2026-09-25：指纹型 WAF 对抗——补齐真实浏览器全套请求头（见 _enrich_browser_fingerprint）。
+    _enrich_browser_fingerprint(headers, url)
 
     # 代理解析：必须区分"**没传** proxy"与"**显式传 None**（明确要直连）"。
-    # 踩过的坑（2026-09-12）：旧写法 `proxy or settings.proxy or 池` 会让
-    # `async_get(url, proxy=None)` 依旧走配置代理——于是"直连重试"（phases_recon 的
-    # 兜底）实际还在用同一个坏代理重试，等于没兜底。真实目标上表现为静默零结果。
+    # 见 docs/records/incidents/2026-09-12-proxy-none-sentinel.md —— 旧写法
+    # `proxy or settings.proxy or 池` 会让 `async_get(url, proxy=None)` 依旧走配置代理
+    # ⇒ "直连重试"（phases_recon 兜底）实际还在用同一个坏代理重试，等于没兜底
+    # （真实目标上表现为静默零结果）。故用 `_UNSET` 哨兵做三态判别。
     _sentinel = kwargs.pop('proxy', _UNSET)
     if _sentinel is _UNSET:
         proxy = settings.proxy or _pool_active_proxy()
@@ -548,57 +2024,177 @@ async def _http_request(
 
     effective_retries = 0 if no_retry else max_retries
 
+    # 方案 B：归档开关只在出口读一次（关闭时后续只多一次局部布尔判断）。
+    _archive_on = bool(settings.http_archive)
+    _archive_t0 = time.perf_counter() if _archive_on else 0.0
+
+    def _arch_fail(err: str) -> None:
+        """归档"请求失败/无响应"（超时、拒连、TLS/WAF 掐断同样值得排查）。"""
+        if _archive_on:
+            _archive_http_exchange(
+                method, url, headers,
+                kwargs.get('data') if kwargs.get('data') is not None else kwargs.get('json'),
+                None, (time.perf_counter() - _archive_t0) * 1000.0, error=err,
+            )
+
+    _proto_retry_done = False  # 协议解析错（HTTP/2 起始行等）只重放一次，避免放大请求
+
     for attempt in range(effective_retries + 1):
+        global _LAST_REQUEST_TS
+        _LAST_REQUEST_TS = time.time()  # 心跳：真实发请求的时间戳（供进度可见性）
         try:
-            current_timeout = timeout * (1 + 0.5 * attempt) if not no_retry else timeout
+            current_timeout = timeout * (1 + settings.http_retry_timeout_growth * attempt) if not no_retry else timeout
             if session is not None:
                 async with session.request(
                     method, url,
                     headers=headers or {},
                     ssl=False,
-                    timeout=aiohttp.ClientTimeout(total=current_timeout, connect=15),
+                    timeout=aiohttp.ClientTimeout(total=current_timeout, connect=settings.http_connect_timeout),
                     **kwargs
                 ) as resp:
-                    return await _read_response(resp)
+                    _result = await _read_response(resp)
             else:
                 async with aiohttp.ClientSession() as temp_session:
                     async with temp_session.request(
                         method, url,
                         headers=headers or {},
                         ssl=False,
-                        timeout=aiohttp.ClientTimeout(total=current_timeout, connect=15),
+                        timeout=aiohttp.ClientTimeout(total=current_timeout, connect=settings.http_connect_timeout),
                         **kwargs
                     ) as resp:
-                        return await _read_response(resp)
+                        _result = await _read_response(resp)
+            if _archive_on:
+                _archive_http_exchange(
+                    method, url, headers,
+                    kwargs.get('data') if kwargs.get('data') is not None else kwargs.get('json'),
+                    _result, (time.perf_counter() - _archive_t0) * 1000.0,
+                )
+            # 2026-09-21：目标 429 ⇒ 立即降速（AIMD 乘性减）；成功（<400）⇒ 静默期后缓慢回升
+            try:
+                if isinstance(_result, tuple) and _result:
+                    _st429 = int(_result[0] or 0)
+                    if _st429 == 429:
+                        note_target_429(url)
+                    elif 0 < _st429 < 400:
+                        note_target_ok()
+                        note_target_success(url)
+                    elif _st429 == 0 or _st429 >= 500:
+                        # 只有「目标无响应(0)」或「服务端故障(5xx)」才算"目标不合作"。
+                        # 4xx（404/401/403/406…）说明目标**活着并正常应答**，是扫描常态
+                        # —— 敏感路径探测/目录爆破/指纹轮询必然产生大量 404；此前把它们
+                        # 也计入失败 ⇒ 连续 25 个 404 就打开熔断 60s，扫描器**自断粮草**。
+                        # 实测（2026-09-30 本地靶场 local_lab）：72 个真值端点跑出 161 次
+                        # 伪失败、2 个端点结论不可信。429 已在上方单独处理（AIMD 降速）。
+                        note_target_fail(url)
+                    else:
+                        # 其余 4xx：目标有响应 ⇒ 清零连续失败计数（熔断自愈）。
+                        note_target_success(url)
+            except Exception:  # noqa: BLE001
+                pass
+            return _result
 
         except asyncio.TimeoutError as e:
+            note_target_fail(url)
             if no_retry:
-                return 0, f"Timeout after {timeout}s", {}
+                _arch_fail(f"Timeout after {timeout}s")
+                return 0, f"[REQUEST-FAILED] Timeout after {timeout}s", {}
             if attempt < effective_retries:
-                await asyncio.sleep(2 ** attempt + random.uniform(0, 2))
+                await asyncio.sleep(settings.http_retry_backoff_base ** attempt + random.uniform(0, settings.http_retry_backoff_jitter))
                 continue
-            return 0, str(e), {}
+            _arch_fail(str(e))
+            return 0, f"[REQUEST-FAILED] Timeout after {timeout}s", {}
 
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            note_target_fail(url)
+            # 见 docs/records/incidents/2026-09-20-protocol-parse-error-retry.md ——
+            #   **协议解析错专用兜底**：实测（pornbox 真扫）连接池里被污染的 keep-alive 连接
+            #   会让对端以 `HTTP/2 200 OK` 这类起始行回包，aiohttp 抛 `Bad status line:
+            #   Expected dot` ⇒ 复用该连接会让整批请求全灭（归档里连续 status 0、引擎全静默）。
+            #   处置：换**全新会话/全新连接**（同代理、同 SSL 策略）重放一次；仍失败才走原有
+            #   兜底。仅触发一次，避免放大请求。
+            if (not _proto_retry_done) and _is_protocol_parse_error(e):
+                _proto_retry_done = True
+                try:
+                    _fresh = aiohttp.ClientSession(
+                        connector=aiohttp.TCPConnector(ssl=False, limit=2)
+                    )
+                    try:
+                        async with _fresh.request(
+                            method, url,
+                            headers=headers or {},
+                            ssl=False,
+                            timeout=aiohttp.ClientTimeout(total=timeout, connect=settings.http_connect_timeout),
+                            **kwargs
+                        ) as _resp:
+                            _fresh_result = await _read_response(_resp)
+                        logger.warning(
+                            f"♻️ [协议解析错] 新连接重放成功 {method} {url} "
+                            f"（原错误: {str(e)[:60]}）"
+                        )
+                        if _archive_on:
+                            _archive_http_exchange(
+                                method, url, headers,
+                                kwargs.get('data') if kwargs.get('data') is not None else kwargs.get('json'),
+                                _fresh_result, (time.perf_counter() - _archive_t0) * 1000.0,
+                            )
+                        try:
+                            if isinstance(_fresh_result, tuple) and _fresh_result \
+                                    and int(_fresh_result[0] or 0) == 429:
+                                note_target_429(url)  # 2026-09-21：429 降速（重放路径同样要管）
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return _fresh_result
+                    finally:
+                        await _fresh.close()
+                except Exception as _fresh_err:  # noqa: BLE001
+                    audit_suppressed()
+                    e = _fresh_err  # 用新错误继续走原兜底（失败文本更贴近事实）
             if no_retry:
-                return 0, f"Network error: {str(e)[:50]}", {}
+                _arch_fail(f"Network error: {str(e)[:50]}")
+                return 0, f"[REQUEST-FAILED] Network error: {str(e)[:50]}", {}
             if attempt < effective_retries:
-                await asyncio.sleep(2 ** attempt + random.uniform(0, 2))
+                await asyncio.sleep(settings.http_retry_backoff_base ** attempt + random.uniform(0, settings.http_retry_backoff_jitter))
                 continue
-            return 0, str(e), {}
+            _arch_fail(str(e))
+            return 0, f"[REQUEST-FAILED] {str(e)[:200]}", {}
 
-    return 0, "Max retries exceeded", {}
+    return 0, "[REQUEST-FAILED] Max retries exceeded", {}
+
+
+def is_timeout_result(resp) -> bool:
+    """判断 async_get/async_post 的返回值是否代表「请求超时」。
+
+    见 docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md —— `_http_request`
+    把 `asyncio.TimeoutError` **吞成返回值** `(0, "[REQUEST-FAILED] Timeout after …s", {})`
+    **从不抛异常** ⇒ 引擎里所有 `except asyncio.TimeoutError` 都是死分支，且真实超时时探针
+    拿到的是 **status 0**（目标挂死时静默零发现）。需要判超时的引擎应改用本函数。
+
+    判据（契约，留在本文件）：status 为 0/None 且文本含 `Timeout after`
+    （`_http_request` 的固定编码）。
+    """
+    try:
+        if isinstance(resp, (tuple, list)):
+            status = resp[0] if len(resp) > 0 else None
+            text = resp[1] if len(resp) > 1 else ""
+        else:
+            status = getattr(resp, "status", None)
+            text = ""
+    except Exception:  # noqa: BLE001 - 判定函数不得抛
+        return False
+    try:
+        return int(status or 0) == 0 and "Timeout after" in str(text)
+    except (TypeError, ValueError):
+        return False
 
 
 async def _read_capped(resp: aiohttp.ClientResponse, limit: int) -> Tuple[bytes, bool]:
     """读满响应体（上限 limit 字节），返回 (原始字节, 是否截断)。
 
-    ⚠️ 踩过的坑（2026-09-15）：aiohttp 的 ``StreamReader.read(n)`` **只要缓冲里有
-    数据就返回**，并不保证读满 n 字节——旧写法 ``read(MAX_RESPONSE_SIZE + 1)`` 因此
-    把 1MB 响应静默截断成首个 chunk（实测 130915 字节），表现为：
-      · 大页面证据/分析不完整；
-      · 基线走完整文本、攻击响应被截断 → 长度差被误判为"响应长度异常变化"（误报）。
-    这里改为循环读到 EOF 或达到上限，内存占用上限 = limit + 一个 chunk。
+    见 docs/records/incidents/2026-09-15-stream-reader-short-read.md —— aiohttp 的
+    ``StreamReader.read(n)`` **只要缓冲里有数据就返回**，并不保证读满 n 字节——旧写法
+    ``read(MAX_RESPONSE_SIZE + 1)`` 因此把 1MB 响应静默截断成首个 chunk（实测 130915 字节），
+    表现为：① 大页面证据/分析不完整；② 基线走完整文本、攻击响应被截断 ⇒ 长度差被误判为
+    "响应长度异常变化"（误报）。这里改为循环读到 EOF 或达到上限，内存占用上限 = limit + 一个 chunk。
     """
     chunks: List[bytes] = []
     total = 0
@@ -701,11 +2297,21 @@ def sync_get(url: str, **kwargs) -> Tuple[int, str, Dict]:
     if _blocked:
         return 0, f"Blocked by egress/SSRF guard: {_blocked}", {}
 
+    _t0 = time.perf_counter()
     try:
         resp = requests.get(url, **kwargs)
-        return resp.status_code, resp.text, dict(resp.headers)
+        _result = (resp.status_code, resp.text, dict(resp.headers))
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        return 0, str(e), {}
+        # 失败文本加 `[REQUEST-FAILED]` 前缀：异常原文不是服务端响应，
+        # 引擎的错误特征匹配必须先识别它（否则一次客户端报错会被当"服务端错误回显"）
+        _result = (0, f"[REQUEST-FAILED] {str(e)[:200]}", {})
+    # 方案 B：同步出口同样收口（开关关闭时 _archive_http_exchange 首行即返回）
+    _archive_http_exchange(
+        'GET', url, kwargs.get('headers'),
+        kwargs.get('data') if kwargs.get('data') is not None else kwargs.get('json'),
+        _result, (time.perf_counter() - _t0) * 1000.0,
+    )
+    return _result
 
 
 def sync_post(url: str, **kwargs) -> Tuple[int, str, Dict]:
@@ -726,11 +2332,19 @@ def sync_post(url: str, **kwargs) -> Tuple[int, str, Dict]:
     if _blocked:
         return 0, f"Blocked by egress/SSRF guard: {_blocked}", {}
 
+    _t0 = time.perf_counter()
     try:
         resp = requests.post(url, **kwargs)
-        return resp.status_code, resp.text, dict(resp.headers)
+        _result = (resp.status_code, resp.text, dict(resp.headers))
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        return 0, str(e), {}
+        _result = (0, f"[REQUEST-FAILED] {str(e)[:200]}", {})
+    # 方案 B：同步出口同样收口（开关关闭时 _archive_http_exchange 首行即返回）
+    _archive_http_exchange(
+        'POST', url, kwargs.get('headers'),
+        kwargs.get('data') if kwargs.get('data') is not None else kwargs.get('json'),
+        _result, (time.perf_counter() - _t0) * 1000.0,
+    )
+    return _result
 
 
 # ============================================================
@@ -806,6 +2420,12 @@ async def run_cmd_async(cmd: List[str], timeout: int = 120) -> Tuple[int, str, s
             proc.kill()
             await proc.wait()
             return -1, "", f"Timeout after {timeout}s"
+        except asyncio.CancelledError:
+            # 2026-10-04：取消路径（阶段 timebox / Ctrl+C 后 asyncio.run 取消在途任务）
+            # 必须单独处理——`except Exception` 捕不到 CancelledError（Py3.8 起继承
+            # BaseException）⇒ 子进程继续在后台跑并占住管道句柄。裸 raise 保持取消语义。
+            await kill_subprocess_on_timeout(proc)
+            raise
     except FileNotFoundError:
         return -1, "", f"FileNotFound: {cmd[0]}"
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
@@ -887,11 +2507,11 @@ THIRDPARTY_TOOLS = [
     # 2026-09-17 移除 assetfinder 下载条目：工具已下线（subfinder 覆盖度为其 3-5 倍）
     {
         "name": "trivy",
-        # ⚠️ 2026-09-18 修正：原为 0.59.1 —— 该 tag **只发布了源码包、没有任何二进制资产**
-        # （实测 releases/expanded_assets/v0.59.1 仅返回 archive/refs/tags/*.zip|tar.gz），
-        # 于是下载 URL 无论怎么拼都是 404（3 轮 × 3 镜像全失败）。
-        # 资产命名模板本身是对的（`trivy_<ver>_windows-64bit.zip`），故只需改用真实发版的版本号。
-        # 0.74.0 为实测 latest 且确认存在 `trivy_0.74.0_windows-64bit.zip`。
+        # 见 docs/records/incidents/2026-09-18-trivy-version-no-binary.md —— 原为 0.59.1：
+        #   该 tag **只发布源码包、没有任何二进制资产**（实测 releases/expanded_assets/v0.59.1
+        #   仅返回 archive/refs/tags/*）⇒ 下载 URL 无论怎么拼都是 404（3 轮 × 3 镜像全失败）。
+        #   资产命名模板本身是对的（`trivy_<ver>_windows-64bit.zip`），故只换版本号；
+        #   0.74.0 为实测 latest 且确认存在 `trivy_0.74.0_windows-64bit.zip`。
         "ver": "0.74.0",
         "owner": "aquasecurity",
         "repo": "trivy",
@@ -947,9 +2567,9 @@ THIRDPARTY_TOOLS = [
         },
     },
     # -------- 2026-09-17 补录：修复 recon 里「已接线但二进制缺失」的端点发现增强 --------
-    # 依据：modules/recon.py 的 _detect_cdn / _file_ffuzz / _unfurl_stats / _dedup_with_anew
-    # 早已写好并调用 run_tool(...)，只是二进制从未下载过（运行时 _check_tool 返回 False
-    # 即静默跳过，不报错，所以问题长期不可见）。
+    # 见 docs/records/incidents/2026-09-11-declared-not-wired.md —— 同型：modules/recon.py 的
+    #   _detect_cdn / _file_ffuzz / _unfurl_stats / _dedup_with_anew 早已写好并调用 run_tool(...)，
+    #   只是二进制从未下载过（_check_tool 返回 False 即静默跳过、不报错 ⇒ 问题长期不可见）。
     # 版本号取自 GitHub API 实测的 latest release tag，资产命名已逐个核对。
     {
         "name": "cdncheck",
@@ -1130,7 +2750,7 @@ def _tp_api_assets(owner: str, repo: str, ver: str) -> list:
     req = urllib.request.Request(
         api, headers={"User-Agent": _TP_UA, "Accept": "application/vnd.github+json"}
     )
-    with urllib.request.urlopen(req, timeout=15) as resp:
+    with urllib.request.urlopen(req, timeout=settings.http_connect_timeout) as resp:
         return (json.loads(resp.read().decode("utf-8")) or {}).get("assets", []) or []
 
 
@@ -1201,11 +2821,11 @@ def _tp_release_url(tool: dict) -> tuple[str, str]:
         return url, ext
 
     # -------- tomnomnom 系 --------
-    # ⚠️ 2026-09-17 修正记录：本分支当天早些时候曾被误删，理由是"只服务 assetfinder"。
-    # **该判断是错的** —— `waybackurls` 的 owner 同样是 tomnomnom，删掉它会让
-    # waybackurls 的下载 URL 规则失效（被 tests/test_tool_health.py::
-    # test_waybackurls_tomnomnom_rule 当场抓住）。本分支按 {repo} 拼 URL，**与具体工具无关**，
-    # 属通用规则：assetfinder 下线完全不影响它，故恢复。
+    # 见 docs/records/incidents/2026-09-17-tomnomnom-branch-deleted.md —— 本分支曾以"只服务
+    #   assetfinder"为由被误删：**该判断是错的** —— `waybackurls` 的 owner 同样是 tomnomnom，
+    #   删掉它会让 waybackurls 的下载 URL 规则失效（被 tests/test_tool_health.py::
+    #   test_waybackurls_tomnomnom_rule 当场抓住）。本分支按 {repo} 拼 URL、**与具体工具无关**，
+    #   属通用规则：assetfinder 下线完全不影响它 ⇒ 恢复。
     # -------- mhmdiaa 系（waybackrobots）--------
     # 命名规律：<repo>-v<ver>-<os>-<arch>.<ext>
     # ⚠️ 注意版本号**带 v 前缀**（`waybackrobots-v1.0.1-windows-amd64.zip`），
@@ -1643,7 +3263,7 @@ def download_thirdparty_tools(
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                timeout=600,
+                timeout=settings.external_tool_timeout,
             )
             tail = "\n".join(cp.stdout.splitlines()[-6:]) if cp.stdout else ""
             if cp.returncode == 0:
@@ -1855,11 +3475,106 @@ def ensure_scheme(url: str, default_scheme: str = "https") -> str:
     return f"{default_scheme}://{url.lstrip('/')}"
 
 
+def normalize_target_url(raw: str, default_scheme: str = "https") -> str:
+    """把用户输入的目标归一化成可请求的绝对 URL（幂等：重复调用结果不变）。
+
+    容忍常见粘贴形态：包裹字符（反引号/引号/书名号/括号）、任意空白、`HTTP://Host/`、
+    `http:/host`、`http:host`、`//host`、完全无前缀的 `host`、`host:8080`、`ftp://host`
+    （非 http(s) 协议降级为 default_scheme 并告警）。
+    scheme 与 host 统一小写（host 大小写不敏感；避免 E5 白名单因大小写差异静默误拦），
+    path/query/fragment 大小写保持原样。无法解析为合法目标时抛 ValueError。
+    """
+    if raw is None or not str(raw).strip():
+        raise ValueError("目标为空")
+    s = re.sub(r"\s+", "", str(raw))
+    s = s.strip("`'\"<>()[],;")
+    if not s:
+        raise ValueError("目标为空（仅含空白/引号/反引号）")
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.\-]*):/*", s)
+    # 注意：`host.com:8080` 会被上面的正则命中 scheme 位，但真实 scheme 不含 '.'，
+    # 故带点的候选一律按"主机:端口"处理，避免把 host 当协议吃掉。
+    if m and "." not in m.group(1):
+        scheme = m.group(1).lower()
+        rest = s[m.end():]
+        if scheme not in ("http", "https"):
+            logger.warning(f"⚠️ 目标协议 {scheme}:// 非 http(s)，已按 {default_scheme} 处理: {raw}")
+            scheme = default_scheme
+    elif s.startswith("//"):
+        scheme, rest = default_scheme, s.lstrip("/")
+    else:
+        scheme, rest = default_scheme, s
+    rest = rest.lstrip("/")
+    if not rest:
+        raise ValueError(f"目标缺少主机名: {raw}")
+    parsed = urllib.parse.urlparse(f"{scheme}://{rest}")
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError(f"目标主机名无法解析: {raw}")
+    try:
+        parsed.port  # 端口非法（如 host:abc）在此抛 ValueError
+    except ValueError as exc:
+        raise ValueError(f"目标端口非法: {raw}") from exc
+    if re.search(r"[^a-z0-9._\-\[\]:]", host):
+        raise ValueError(f"目标主机名含非法字符: {raw}")
+    netloc = parsed.netloc
+    if "@" in netloc:
+        userinfo, _, hostport = netloc.rpartition("@")
+        netloc = f"{userinfo}@{hostport.lower()}"
+    else:
+        netloc = netloc.lower()
+    return urllib.parse.urlunparse(
+        (scheme, netloc, parsed.path, parsed.params, parsed.query, parsed.fragment)
+    )
+
+
+def restore_original_url(url: str, param: str = '', payload: str = '') -> str:
+    """把"注入后的 URL"还原成原始端点（``finding["url"]`` 的统一契约）。
+
+    见 docs/records/incidents/2026-09-20-finding-url-payload-contamination.md —— 不少引擎把**拼好载荷的 URL** 直接写进 ``finding["url"]``，下游（Burp 候选 / 验证层 / 复现命令 / 去重键）拿到后再拼一次就产生 ``...?login_email=*?login_email=*`` 畸形 URL；畸形请求的客户端解析失败文本又可能被误当"服务端错误回显"。
+
+    规则（保守：结构对不上就原样返回，绝不猜测业务参数）：
+      1. query 段里再出现 ``?`` ⇒ 只保留第一个 ``?`` 之前的部分；
+      2. 给了 ``param``+``payload`` 且 query 中存在该键值对（原文 / 百分号编码等价）
+         ⇒ 删除该对；``payload`` 为空时不做键值对删除（避免误删业务参数）；
+      3. 清洗后 query 为空 ⇒ 去掉 ``?``；无法解析的输入原样返回。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return raw
+    from urllib.parse import urlsplit, urlunsplit, unquote, unquote_plus
+    try:
+        scheme, netloc, path, query, fragment = urlsplit(raw)
+    except ValueError:
+        return raw
+    if not query:
+        return raw
+    if "?" in query:  # 规则 1：注入叠注入的残骸
+        query = query.split("?", 1)[0]
+    pairs = [seg for seg in query.split("&") if seg]
+    if param and payload:
+        pl = {str(payload), unquote(str(payload)), unquote_plus(str(payload))}
+        kept = []
+        for seg in pairs:
+            k, _, v = seg.partition("=")
+            if unquote(k) == str(param) and ({unquote(v), unquote_plus(v)} & pl):
+                continue  # 规则 2：这条就是注入对
+            kept.append(seg)
+        pairs = kept
+    return urlunsplit((scheme, netloc, path, "&".join(pairs), fragment))
+
+
 def build_attack_url(base_url: str, param: str, payload: str, original_query: str = '') -> str:
     from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
     base_url = ensure_scheme(base_url, "https")  # 补全 scheme，避免无协议 URL 使请求失败
     parsed = urlparse(base_url)
-    qs = parse_qs(parsed.query) if parsed.query else {}
+    # 2026-09-20：防"注入叠注入"。若传入 URL 已带注入痕迹（query 里再出现 "?"，如
+    # `...?login_email=*?login_email=*`），只保留第一个 "?" 之前的查询。
+    # 成因：部分引擎把**注入后的 URL**写进 finding["url"]，下游再对 finding 的 URL 注入一次，
+    # 叠成的畸形 URL 会直接触发客户端解析失败，而失败文本又可能被误当"服务端错误特征"。
+    _q = parsed.query
+    if "?" in _q:
+        _q = _q.split("?", 1)[0]
+    qs = parse_qs(_q) if _q else {}
     if original_query and not qs:
         qs = parse_qs(original_query)
     qs[param] = [payload]
@@ -1911,6 +3626,11 @@ _REDACT_RULES: Tuple[Tuple[re.Pattern, str], ...] = (
                 r"secret[_-]?key|client[_-]?secret|password|passwd|pwd)(\s*[:=]\s*)"
                 r"[\"']?([^\s\"'&,;]{4,})"), r"\1\2" + REDACT_MASK),
     # PEM 私钥块
+    # ⚠️ 不要给这里的 `[\s\S]*?` 加长度上限！2026-10-03 实测：加 `{0,8192}` 上限后
+    # **50KB 的真实 PEM 块不再被遮蔽**（masked=False）⇒ 私钥明文直接进日志。
+    # 且性能收益为零（攻击输入 `'-----BEGIN ' + 'A '*30000` 两种写法均 <1ms）。
+    # 审计曾判定此式"Θ(n²) DoS"，实测证伪：`-----BEGIN ` 起始位极少，
+    # `[A-Z ]*` 逐格回退的代价可忽略；真正的扫描量≈ 起始位数 × n。
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"),
      REDACT_MASK),
 )
@@ -1936,6 +3656,67 @@ def redact_secrets(text, mask: str = REDACT_MASK) -> str:
         return text if isinstance(text, str) else ""
 
 
+# ============================================================
+# LLM 供应商内容审核规避：prompt 敏感词**等长掩码**（2026-09-19）
+# ============================================================
+# 现象（真扫实证，2026-09-19 23:44）：目标是成人站时，AI 验证/深度挖掘的 prompt 带上
+#   页面正文后被供应商内容审核拦下（智谱 `400 code 1301 contentFilter`，连续 3 组）
+#   ⇒ AI 调用整批失败、对应引擎降级为"保留规则结果"⇒ AI 确认率下降（不漏报但少确认）。
+# 做法：在 LLM 请求的唯一出口（`ai/core.LLMClient._call_model_once` 组装 messages 处）
+#   把词表命中的词做**等长掩码**：保留长度/位置，AI 仍能判断"此处有内容但被遮蔽"，
+#   且**不碰**安全术语与 payload（`SQL injection` / `<script>alert(1)</script>` /
+#   `../etc/passwd` 等原样保留）—— 只削减"与检测无关且会触发审核"的成分。
+# 边界：只降低触发概率，不保证 100% 绕过供应商审核；仍被拦时按原逻辑降级。
+_PROVIDER_FILTER_TERMS = (
+    # 成人内容通用词（目标页面标题/正文高频）
+    "porn", "porno", "xxx", "nsfw", "nude", "nudes", "naked", "escort",
+    "camgirl", "webcam", "hardcore", "hentai", "milf", "adult",
+    # 本站族品牌名：出现在 URL/标题里，对 AI 判断无价值，掩掉可显著降低触发率
+    "analvids", "pornbox", "pornworld", "ddfcash", "ddfcontent", "chaturbate",
+)
+
+
+def _provider_filter_regex(extra_terms=None):
+    """构造敏感词正则（长词优先、大小写不敏感、**子串匹配**）；无词返回 None。
+
+    刻意用子串而非词边界：**掩错无害，漏掩致命** —— 一旦被内容审核拦下，该批 AI 调用
+    整体失败（引擎降级为"保留规则结果"）。所以宁可把 `pornhub` 这类变体一并掩掉。
+    """
+    terms = list(_PROVIDER_FILTER_TERMS)
+    for t in (extra_terms or []):
+        t = str(t or "").strip()
+        if len(t) >= 3:            # 过短的词误伤率太高，忽略
+            terms.append(t)
+    if not terms:
+        return None
+    uniq = sorted({t.lower() for t in terms}, key=len, reverse=True)
+    return re.compile("|".join(re.escape(t) for t in uniq), re.IGNORECASE)
+
+
+def scrub_provider_terms(text, extra_terms=None) -> Tuple[str, int]:
+    """把供应商审核敏感词做**等长掩码**，返回 ``(处理后文本, 命中次数)``。
+
+    等长（`*` × 词长）而不是删除：保留长度与相对位置，AI 仍能看出"这里原本有内容但被
+    遮蔽"，避免把上下文抹平造成误判。fail-open：任何异常都返回原文，绝不吞掉 prompt。
+    """
+    try:
+        if not isinstance(text, str) or not text:
+            return text, 0
+        pat = _provider_filter_regex(extra_terms)
+        if pat is None:
+            return text, 0
+        hits = 0
+
+        def _mask(m):
+            nonlocal hits
+            hits += 1
+            return "*" * len(m.group(0))
+
+        return pat.sub(_mask, text), hits
+    except Exception:  # noqa: BLE001 - 脱敏失败必须原样放行
+        return text, 0
+
+
 def limit_response_size(text: str, max_len: int = 2000) -> str:
     if not text:
         return ""
@@ -1954,11 +3735,186 @@ def cap(seq, limit: int):
 
 
 # ============================================================
+# 端点池（recon_brief["crawled_endpoints"]）统一口径 —— 2026-09-21
+# ============================================================
+# 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 该 key 的元素形态
+#   长期不统一（Burp 侧写裸字符串、爬虫侧写字典）+ 同源爬虫整体赋值覆盖。
+# 收敛策略（纪律，留在本文件）：①取 URL 一律走 `endpoint_url()`（两形态都吃）；
+#   ②写池一律走 `merge_endpoints()`（只合并不覆盖、输出恒为字典形态、去重键走 `endpoint_key()`）。
+_SANE_PARAM_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-\.]{0,63}$")
+_BAD_PARAM_CHARS = ("<", ">", "%", "{", "}", "$", ";", " ", "\t", "\n", '"', "'", "\\",
+                    "(", ")", "[", "]", "+", "*", "?", "/", "=", "&", "|", "^", "!", "#")
+
+
+def normalize_param_name(name) -> str:
+    """返回**可直接使用**的参数名；不合法返回 ""（交由调用方丢弃）。
+
+    真实请求参数 = 字母/`_` 开头、只含字母数字与 `_ - .`、长度 1~64。
+    实测反例（一轮队列里出现，各占一个任务 × 90s 超时 ⇒ 白烧且必误报）：
+      · `<%- year %>` / `{{ name }}` / `${x}` —— EJS / Handlebars 模板片段
+      · `amp;flowEntry`、`amp;o2v` —— HTML 实体 `&amp;` **未解码**就按 `&` 切分
+      · 含空格 / 括号 / 引号的碎片
+    `amp;` 按"实体残留"**修复**（剥掉前缀）而不是丢弃 —— 原样放行毫无意义
+    （注入 `amp;flowEntry=payload` 不是真实参数），修复后 `flowEntry` 才是可用名。
+    """
+    if not isinstance(name, str):
+        return ""
+    n = (name or "").strip()
+    if not n:
+        return ""
+    if n.lower().startswith("amp;"):
+        n = n[4:].strip()
+    if not n or any(c in n for c in _BAD_PARAM_CHARS):
+        return ""
+    return n if _SANE_PARAM_RE.match(n) else ""
+
+
+_TEMPLATE_MARKERS = ("<%", "%>", "{{", "}}", "${")
+
+
+def looks_like_template_url(url: str) -> bool:
+    """URL 是否含前端模板占位符（EJS `<%= %>` / Handlebars `{{}}` / JS 模板 `${}`）。
+
+    实测（2026-09-22 一轮）：`js_endpoints` 里混入
+    `https://www.pornbox.com/application/videos/<%- id %>` 这类**模板 URL**，
+    真机请求直接 `400`（浪费目标请求 + 占满 90s 超时 + 必然误报）。
+    """
+    u = str(url or "")
+    return any(m in u for m in _TEMPLATE_MARKERS)
+
+
+def is_sane_param_name(name) -> bool:
+    """参数名卫生闸门（判据见 `normalize_param_name`）。"""
+    return bool(normalize_param_name(name))
+
+
+def endpoint_key(url: str) -> str:
+    """端点级归一化键：scheme/host 小写、去 fragment/query/尾部 '/'、去默认端口。
+
+    用于**同一端点的跨来源去重**（js_endpoints 与 crawled_endpoints 常含同一 URL，SPA 典型）。
+    刻意不复用 `normalize_target_url` —— 那个是"目标入口"语义（补 scheme、做校验），
+    会改 URL 形态，不适合做端点相等比较。解析失败（无 scheme/host 或端口非法）返回 ""；
+    调用方须把 "" 视为"不可归一"，不得用 "" 参与去重。
+    """
+    try:
+        from urllib.parse import urlparse
+
+        _p = urlparse(str(url or "").strip())
+        _scheme = (_p.scheme or "").lower()
+        _host = (_p.hostname or "").lower()
+        if not _scheme or not _host:
+            return ""
+        _port = _p.port  # 端口非法（如 http://h:abc/）抛 ValueError → 走 except 返回 ""
+        if _port is None or (_scheme == "http" and _port == 80) or (
+            _scheme == "https" and _port == 443
+        ):
+            _netloc = _host
+        else:
+            _netloc = f"{_host}:{_port}"
+        return f"{_scheme}://{_netloc}{(_p.path or '').rstrip('/')}"
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def endpoint_url(item) -> str:
+    """从端点池元素取 URL：`str` 原样返回，字典取 `url`/`endpoint`/`target`，否则 ""。"""
+    if isinstance(item, str):
+        return item
+    if isinstance(item, dict):
+        for _k in ("url", "endpoint", "target"):
+            _v = item.get(_k)
+            if isinstance(_v, str) and _v:
+                return _v
+    return ""
+
+
+def _params_of_endpoint(item) -> list:
+    """取端点元素的参数名列表：字典优先用其 `params`，否则从 URL query 派生。"""
+    if isinstance(item, dict):
+        _p = item.get("params")
+        if isinstance(_p, (list, tuple, set)):
+            _out = [str(x) for x in _p if x]
+            if _out:
+                return _out
+    _u = endpoint_url(item)
+    if "?" not in _u:
+        return []
+    return [p.split("=", 1)[0] for p in _u.split("?", 1)[1].split("&") if "=" in p]
+
+
+def merge_endpoints(existing, new, limit: int = 0) -> list:
+    """按 `endpoint_key` 去重**合并**端点池，统一输出 `{"url","params"}` 字典形态。
+
+    合并语义（刻意如此）：`existing` 在前保序（保来源优先级：Burp 历史吸收通常先入池），
+    同一端点再次出现时**并入参数名集合**而不是丢弃；`limit>0` 时截断至该长度。
+    （形参刻意不叫 `cap` —— 会遮蔽模块级 `cap()` 函数，实测已栽一次。）
+    """
+    _out: list = []
+    _idx: dict = {}
+    for _src in (existing or [], new or []):
+        for _it in _src:
+            _u = endpoint_url(_it)
+            if not _u:
+                continue
+            # 2026-09-22：模板 URL 闸门（`<%- id %>` 这类前端模板占位符被当真实端点，
+            # 真机请求直接 400 ⇒ 白烧请求与 90s 超时）。判据见 looks_like_template_url。
+            if looks_like_template_url(_u):
+                continue
+            _k = endpoint_key(_u) or _u
+            _ps = _params_of_endpoint(_it)
+            _hit = _idx.get(_k)
+            if _hit is None:
+                _idx[_k] = len(_out)
+                _out.append({"url": _u, "params": list(dict.fromkeys(_ps))})
+                continue
+            _merged = list(dict.fromkeys(list(_out[_hit].get("params") or []) + _ps))
+            _out[_hit]["params"] = _merged
+            # URL 形态择优：带 query 的更"有信息量"（消费方用它判断可控点）
+            if "?" in _u and "?" not in str(_out[_hit].get("url") or ""):
+                _out[_hit]["url"] = _u
+    return cap(_out, limit)
+
+
+# ============================================================
 # P1-5：云厂商实例元数据（IMDS）端点 —— 统一权威清单
 # ============================================================
 # 收敛背景：SSRF 引擎 / 云容器暴露引擎 / 业务逻辑引擎三处各自硬编码了 169.254.169.254
 # 等云元数据端点，且厂商与路径互不一致（有的缺腾讯云/OpenStack，有的多写重复 AWS 路径）。
-# 这里集中维护一份全厂商清单，供三处引用，保证覆盖范围一致、单点维护。
+# 这里集中维护一份全厂商清单，供各处引用，保证覆盖范围一致、单点维护。
+# 消费方（改动时必须同步核对，守卫见 tests/test_ssrf_metadata_endpoints.py）：
+#   - engines/net_ssrf_engines.py:83        SSRF 引擎 payload（`*CLOUD_METADATA_ENDPOINTS`）
+#   - engines/framework_zero_day_engines_2.py:300  云容器暴露引擎探测目标（CLOUD_META）
+#   - engines/input_business_engines.py:67  业务逻辑引擎按厂商派生（CLOUD_METADATA）
+#   - engines/net_engines.py:27             re-export 兼容壳（未消费，见该文件 noqa）
+#   - core/sandbox.py:_metadata_deny_hosts  沙箱出口防护的拒绝主机集（**防护点**）
+# ⚠️ 不在本清单范围内的相关地址（改动前先想清楚，它们各有归属）：
+#   - 192.0.0.192 / fd00:ec2::254：Oracle Cloud 与 AWS IMDS IPv6，只在
+#     `sandbox.py:_EXTRA_METADATA_HOSTS` 作为出口拦截扩展（收录进来会改动 SSRF payload 集）；
+#   - http://169.254.169.254/latest/api/token：AWS IMDSv2 令牌端点，硬编码在
+#     `framework_zero_day_engines_2.py` 的IMDSv2 阻断验证里（需要自定义请求头，非纯 GET payload）。
+# 集中维护一份全云厂商元数据端点清单。**当前 6 个消费点**：
+#   engines/net_ssrf_engines.py:83            SSRF 引擎 payload（主动探测）
+#   engines/framework_zero_day_engines_2.py:300  云容器暴露引擎 CLOUD_META
+#   engines/input_business_engines.py:67      业务逻辑引擎的厂商分桶
+#   engines/net_engines.py:27                  re-export 兼容壳
+#   core/sandbox.py::_metadata_deny_hosts()   沙箱出口拦截（防护）
+#   tests/test_ssrf_metadata_endpoints.py      守卫
+#
+# ⚠️ **这份清单承担两个不同角色，集合本应不同**：
+#   ① **主动探测**（payload）：发出去就是攻击请求，条目越多探测成本与噪音越高；
+#   ② **出口拦截**（防护）：漏一个就是防护缺口，集合应当是超集。
+# 因此**沙箱侧另有一个 `_EXTRA_METADATA_HOSTS`**（`core/sandbox.py`）承载
+# "只该拦、不值得主动探测"的端点（Oracle Cloud `192.0.0.192`、AWS IMDS IPv6
+# `fd00:ec2::254`）。**这不是重复，是角色分工**——守卫测试会校验两者并集
+# 覆盖沙箱拒绝集，且扩展项进入本清单时必须同步从扩展集删除。
+#
+# 已刻意**不**收进本清单的（见 docs/records/2026-10-04-audit-handoff.md §6）：
+#   · AWS IMDSv2 令牌端点 `/latest/api/token` —— 它需要自定义
+#     `X-aws-ec2-metadata-token-ttl-seconds` 请求头，作为纯 GET payload 塞进来只会
+#     发出无意义的裸请求；该验证由 framework_zero_day_engines_2 单独完成。
+#   · `/latest/meta-data/instance-id` —— `deepsec/exploit_chain.py` 需要按厂商语义
+#     挑选目标，不宜全量灌入。
+#   · `127.0.0.1:22/:6379` 等内网服务端口 —— 不是元数据端点，属另一类清单。
 CLOUD_METADATA_ENDPOINTS = (
     # AWS EC2 IMDSv1（含常见敏感路径）
     ("http://169.254.169.254/latest/meta-data/", "AWS EC2 元数据"),
@@ -1975,6 +3931,15 @@ CLOUD_METADATA_ENDPOINTS = (
     # Azure
     ("http://169.254.169.254/metadata/instance?api-version=2017-08-01", "Azure 元数据"),
     ("http://169.254.169.254/metadata/instance?api-version=2021-02-01", "Azure 元数据(v2021)"),
+    # 2026-10-04 扩容：Azure **WireServer**（主机级虚拟 IP）。它与 IMDS 并列且**无需
+    # IMDS 认证**即可拿到证书/DNS/DHCP 等主机级信息，是 Azure 环境下 SSRF 的经典目标；
+    # 原清单只收了 IMDS ⇒ 该攻击面完全缺失。守卫会验证沙箱出口对它与其它条目一致拒绝。
+    ("http://168.63.129.16/", "Azure WireServer 主机插件"),
+    # 2026-10-04 扩容：AWS **ECS task metadata**（169.254.170.2，与 EC2 的 .169.254
+    # **不同**，容易漏）。v2 的 /v2/credentials 直接返回**任务 IAM role 临时凭证**，
+    # 是容器环境逃逸的经典链路；原清单只有 EC2 那条 ⇒ 容器场景完全没覆盖。
+    ("http://169.254.170.2/v2/credentials", "ECS task IAM 凭证(v2)"),
+    ("http://169.254.170.2/v2/metadata", "ECS task 元数据(v2)"),
     # 阿里云
     ("http://100.100.100.200/latest/meta-data/", "阿里云 ECS 元数据"),
     ("http://100.100.100.200/latest/meta-data/ram/security-credentials/", "阿里云 RAM 凭证"),
@@ -2132,7 +4097,7 @@ def classify_severity(vuln_type: str, evidence: str = "", payload: str = "") -> 
     return "Low"
 
 
-@lru_cache(maxsize=1000)
+@lru_cache(maxsize=settings.lru_cache_maxsize)
 def score_asset_value_cached(
     url: str,
     status: int,
@@ -2194,6 +4159,44 @@ def score_asset_value(url, status=200, content_type='', content_length=0, tech_s
 
 
 # ============================================================
+# 原子写（2026-10-04）
+# ============================================================
+def atomic_write_text(path, text: str, encoding: str = "utf-8") -> str:
+    """原子写文本：先写同目录唯一名 `.tmp`，再 `os.replace` 覆盖目标。
+
+    为什么必须有（本项目已实测踩坑）：裸 `open(path, "w")` 会**立即截断**目标
+    文件、再增量写，中途异常 / 中断 / 磁盘满 ⇒ 目标位置留**半截文件**。而消费方
+    （扫描主报告 → `detect_regression` / `failure_rootcause_audit` / `engine_audit` /
+    `run_code_audit` 一律 `glob("report_*.json")` + mtime 排序取最新）**无法分辨**
+    "半截" 与 "完整" ⇒ 会把坏文件当成最新报告选中，故障延迟到下游解析时才炸、
+    且看不出是写入截断。范本：`ai/v100/bandit.py::save_state`、`_atomic_write_json`。
+
+    - tmp 名带 PID：并发写同一文件时不抢同一 tmp，避免 Windows 上 `os.replace`
+      前 tmp 被他人占用导致 `WinError 32`（与 `_atomic_write_json` 同约束）。
+    - `flush` + `fsync`：确保数据真正落盘后再 replace（否则 replace 出来的可能
+      仍是空文件——这正是"原子但丢数据"的假修复）。
+    - 失败路径清 tmp 后**原样抛出**：写不出主产物必须让上层看见，绝不静默降级。
+    """
+    p = Path(path)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    ok = False
+    try:
+        with open(tmp, "w", encoding=encoding) as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(str(tmp), str(p))
+        ok = True
+    finally:
+        if not ok:
+            try:
+                tmp.unlink(missing_ok=True)
+            except Exception:  # noqa: BLE001 - 清 tmp 失败绝不能盖掉原始异常
+                pass
+    return str(p)
+
+
+# ============================================================
 # 导出
 # ============================================================
 __all__ = [
@@ -2210,5 +4213,10 @@ __all__ = [
     'obfuscate_payload', 'load_cookie_file',
     'classify_severity',
     'score_asset_value',
-    'get_shared_session', 'close_shared_session'
+    'get_shared_session', 'close_shared_session', 'shared_session_lease',
+    'validate_safe_filename_fragment', 'kill_subprocess_on_timeout',
+    'register_session', 'close_all_registered_sessions',
+    'atomic_write_text',
+    'mark_http_archive_candidate',
+    'scrub_provider_terms',
 ]

@@ -14,8 +14,28 @@ from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.auth.session_manager import get_session_manager
 from vulnclaw.core.settings import settings
 from vulnclaw.core.target_capacity_probe import get_safe_concurrency
-from vulnclaw.core.utils import async_get, cap, limit_response_size
+from vulnclaw.core.utils import async_get, cap, limit_response_size, merge_endpoints, normalize_param_name
 from vulnclaw.modules.vuln_scanner import run_arjun
+
+
+def _crawl_registry(orch) -> set:
+    """本次目标内「本仓爬虫已真实抓取过」的 URL 登记簿（跨爬虫去重，2026-09-19）。
+
+    存在原因：一条 recon 里有多套爬虫（同源 BFS / 迭代探索器 / 兜底 HTTP / 外部
+    katana 等），此前各自维护 `visited`，**同一页面会被不同爬虫重复请求**——
+    纯属对目标的额外流量与时间浪费。
+
+    刻意只登记**我们自己抓取过的** URL（同源 BFS / 迭代探索器）：这些页面的参数
+    已随 `results` 进入 crawled_endpoints，跳过重复抓取不丢信息。
+    **不登记**外部工具（katana/gospider/gau…）的输出——它们只产 URL 不产参数，
+    若登记会让迭代探索器跳过这些页面、参数提取丢失（得不偿失）。
+    按目标存放（挂在 orchestrator 上），多目标扫描互不串味。
+    """
+    reg = getattr(orch, "_crawled_by_us", None)
+    if reg is None:
+        reg = set()
+        orch._crawled_by_us = reg
+    return reg
 
 
 def backfill_param_mining(brief: dict, pool_path: str | None = None) -> None:
@@ -24,14 +44,15 @@ def backfill_param_mining(brief: dict, pool_path: str | None = None) -> None:
     仅当 enable_param_mining 开启且池文件有候选时回灌；由 recon.brief_param_mining()
     幂等合并（已有条目优先、强信号优先截断）。默认关/无文件/坏行均静默降级。
     """
-    if not getattr(settings, "enable_param_mining", False):
+    if not settings.enable_param_mining:
         return
     try:
-        from vulnclaw.modules.recon import brief_param_mining, param_pool_path
+        from vulnclaw.modules.recon import brief_param_mining, param_candidates_for_host, param_pool_path
     except Exception:  # noqa: BLE001
         return
     path = pool_path if pool_path is not None else param_pool_path()
     pool = []
+    _bad_names = 0
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as _pf:
             for _line in _pf:
@@ -43,11 +64,27 @@ def backfill_param_mining(brief: dict, pool_path: str | None = None) -> None:
                 except Exception:  # noqa: BLE001
                     continue
                 if isinstance(_it, dict) and _it.get("url") and _it.get("param"):
+                    # 2026-09-22：参数名卫生闸门 —— 丢弃模板片段（`<%- year %>`、`{{x}}`）
+                    # 与非法字符碎片；`amp;xxx` 这类 HTML 实体残留按修复后名字使用
+                    # （原样放行 = 注入 `amp;xxx=payload`，不是真实参数 ⇒ 必然误报且白烧 90s/任务）。
+                    _clean = normalize_param_name(str(_it.get("param") or ""))
+                    if not _clean:
+                        _bad_names += 1
+                        continue
+                    _it["param"] = _clean
                     pool.append(_it)
     except FileNotFoundError:
         return
     except Exception:  # noqa: BLE001
         return
+    # 2026-09-22：宿主闸门 —— 池文件全局共享，若不按目标域过滤会把**其它目标/本地靶场**
+    # 的历史候选回灌进来（实测 900 条 `127.0.0.1:8090` 残留 ⇒ 队列虚高 + 同一参数被跑 20~68 次）。
+    if pool:
+        pool = param_candidates_for_host(pool, str(brief.get("target") or "") or "")
+    if _bad_names:
+        logger.info(
+            f"   [SP15.2] 参数名卫生闸门已剔除 {_bad_names} 条"
+            f"（模板片段/HTML 实体残留/页面文本单词，见 is_sane_param_name）")
     if pool and callable(brief_param_mining):
         brief["param_mining"] = brief_param_mining(brief, pool)
         logger.info(f"   [SP15.2] 参数池回灌 brief: {len(pool)} 条候选入 brief")
@@ -102,7 +139,13 @@ async def _recon(self):
         for pattern in api_patterns:
             matches = re.findall(pattern, text)
             brief["apis"].extend([m for m in matches if len(m) > 2])
-        self._normal_responses[self.target] = {"status": status, "text": text, "headers": headers}
+        # 2026-09-19 契约修复：此处原写 `{"status":…, "text":…, "headers":…}`（dict）。
+        # 唯一读者 `phases_executor._execute_engine_check` 把它当 `(status, text, headers)`
+        # 传给 `engine.check(normal_resp=…)`，而引擎按「tuple 或 aiohttp 响应对象」二态兼容
+        # —— dict 是无人兜的第三态：9 个引擎直接 TypeError（coverage.json 实测 ran=0/failed=n，
+        # 如 xxe×4、nosql、ssti、el_injection、ssrf、jwt、container_security、crlf、deserialization），
+        # 另有十余个经 `get_normal_text/status` 拿到**空基线**（守卫恒真/分支静默关闭）。
+        self._normal_responses[self.target] = (status, text, headers)
         logger.info(f"   🔎 状态码: {status}, 技术栈: {brief['tech_stack']}")
         logger.info(f"   📋 参数: {len(brief['url_params'])} URL, {len(brief['forms'])} 表单")
         logger.info(f"   API endpoints: {len(brief['apis'])}")
@@ -116,7 +159,8 @@ async def _recon(self):
             if status2 > 0:
                 brief["status"] = status2
                 brief["tech_stack"] = self._detect_tech(headers2, text2)
-                self._normal_responses[self.target] = {"status": status2, "text": text2, "headers": headers2}
+                # 同上：直连重试路径同样写 tuple（契约统一，见上方注释）
+                self._normal_responses[self.target] = (status2, text2, headers2)
                 logger.info(f"   🔎 直连重试成功 状态码: {status2}, 技术栈: {brief['tech_stack']}")
         except Exception as e2:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"侦察直连重试失败: {e2}")
@@ -124,17 +168,19 @@ async def _recon(self):
     # 结果经模块注册表全局可读，下游消费点（爬虫/全局RPS/引擎并发）无需传参；
     # 探测失败/超时仅告警，绝对不影响主流程（probed=False → 消费点回退默认值）。
     self._capacity_probe = None
-    if getattr(settings, "enable_target_probe", True):
+    if settings.enable_target_probe:
         try:
             from vulnclaw.core.target_capacity_probe import run_capacity_probe
             _cap = await asyncio.wait_for(run_capacity_probe(self.target), timeout=settings.target_probe_timeout_s)
             if _cap and _cap.probed:
-                from vulnclaw.core.utils import _global_rate_limit
+                from vulnclaw.core.utils import _global_rate_limit, clamp_qps_to_rps
                 try:
-                    await _global_rate_limit.set_qps(_cap.safe_qps)
+                    _applied = clamp_qps_to_rps(_cap.safe_qps)
+                    await _global_rate_limit.set_qps(_applied)
                 except Exception as _rl_e:  # noqa: BLE001
                     logger.warning(f"🛡️ 应用探测 QPS 失败（沿用当前限流）: {_rl_e}")
-                logger.info(f"🛡️ [容量探测] safe_qps={_cap.safe_qps:.1f}, safe_cc={_cap.safe_concurrency} ({_cap.signal}/{_cap.burst_ok})")
+                    _applied = _cap.safe_qps
+                logger.info(f"🛡️ [容量探测] safe_qps={_cap.safe_qps:.1f}→应用{_applied:.2f}, safe_cc={_cap.safe_concurrency} ({_cap.signal}/{_cap.burst_ok})")
             self._capacity_probe = _cap
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"🛡️ 目标容量探测失败（沿用默认限流）: {e}")
@@ -143,7 +189,7 @@ async def _recon(self):
     # 采样目标"正常页面"动态特征 → 自动推导蜜罐/假404 判定阈值，
     # 让 Audible 类 SPA 大站免于被固定阈值误判为蜜罐而停摆（零手动）。
     self._anti_scan_baseline = None
-    if getattr(settings, "enable_anti_scan_baseline", True):
+    if settings.enable_anti_scan_baseline:
         try:
             from vulnclaw.core.target_anti_scan_baseline import detect_anti_scan_baseline
             _bs = await asyncio.wait_for(
@@ -153,9 +199,9 @@ async def _recon(self):
                     # 采样内容与运行时一致，避免"登录态 426 UUID vs 未登录采样 2"失配。
                     session=getattr(self, "session", None),
                     concurrency=2,  # 采样受限并发，避免对目标造成扫描耦合压力
-                    samples=getattr(settings, "anti_scan_baseline_samples", 6),
+                    samples=settings.anti_scan_baseline_samples,
                 ),
-                timeout=int(getattr(settings, "target_probe_timeout_s", 45) or 45),
+                timeout=int(settings.target_probe_timeout_s or 45),
             )
             if _bs and _bs.probed:
                 logger.info(
@@ -192,6 +238,7 @@ async def _recon(self):
             crawl_hash_routing=settings.crawl_hash_routing,
             crawl_websocket=settings.crawl_websocket,
             ws_endpoints=_ws,
+            crawled_by_us=_crawl_registry(self),
         )
         logger.info(f"   🕷️ [同源爬虫] 返回端点数: {len(_crawled or {})}")
         if not _crawled:
@@ -206,6 +253,7 @@ async def _recon(self):
                         crawl_hash_routing=settings.crawl_hash_routing,
                         crawl_websocket=settings.crawl_websocket,
                         ws_endpoints=_ws,
+                        crawled_by_us=_crawl_registry(self),
                     )
                 logger.info(f"   🕷️ [同源爬虫] 裸会话重试返回端点数: {len(_crawled or {})}")
             except Exception as _re:  # noqa: BLE001
@@ -223,8 +271,14 @@ async def _recon(self):
                 return _s + min(_l.count('/'), 5)
             _eps = [{"url": u, "params": p} for u, p in _crawled.items()]
             _eps.sort(key=lambda e: _rank(e["url"]), reverse=True)
-            brief["crawled_endpoints"] = _eps
-            logger.info(f"   🕷️ 同源链接爬虫发现 {len(_crawled)} 个可注入端点（已按价值排序）")
+            # 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 原为 `= _eps` 整体赋值，会把 Burp 已入池端点全丢掉；且爬虫写字典形态、Burp 写裸字符串，只认 str 的消费方（IDOR/不变量/竞态/探针/playbook）随即全拿 0 候选。故改为 merge_endpoints（去重合并、保序、参数取并集、形态统一为字典）。
+            _before_n = len(brief.get("crawled_endpoints") or [])
+            brief["crawled_endpoints"] = merge_endpoints(
+                brief.get("crawled_endpoints"), _eps)
+            logger.info(
+                f"   🕷️ 同源链接爬虫发现 {len(_crawled)} 个可注入端点（已按价值排序）；"
+                f"端点池 {_before_n} → {len(brief['crawled_endpoints'])}"
+                f"（合并保留 Burp 等前序来源）")
         if _ws:
             brief["ws_endpoints"] = sorted(_ws)
             logger.info(f"   🔌 发现 {len(_ws)} 个 WebSocket 端点（已纳入全局 WS 安全扫描）")
@@ -232,7 +286,10 @@ async def _recon(self):
         # 检出率排查发现：此失败曾静默吞掉（debug 级），导致端点级 bundle 整段缺失。
         # 升级为 warning + 堆栈，让真扫环境下的爬虫异常直接可见。
         logger.warning(f"同源链接爬虫失败（不影响主流程，但端点覆盖受损）: {e}", exc_info=True)
-        brief["crawled_endpoints"] = []
+        # 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 原为 `= []`：爬虫一失败就把 Burp 已入池的端点也扔掉（与上面覆盖事故同源）。改为只告警、不动已有素材。
+        logger.warning(
+            f"   🕷️ [同源爬虫] 失败但**保留已有端点池** "
+            f"{len(brief.get('crawled_endpoints') or [])} 条")
     session_mgr = get_session_manager()
     if session_mgr:
         cookies = session_mgr.get_cookies_for_url(self.target)
@@ -279,13 +336,41 @@ async def _recon(self):
 async def _deep_recon(self, brief: dict):
     logger.info("   🚀 [深度侦察] 启动...")
     domain = brief["domain"]
+    # 2026-09-20（诊断实证后修复）：预算此前**硬编码 600s**，且内层 nuclei 单次就吃 600s
+    # （NUCLEI_RUN_TIMEOUT）⇒ 超时后"跳过剩余阶段"，实测 pornbox 一轮 API 端点 0 / 目录 0 /
+    # 子域 0，只剩首页素材，引擎全在空跑。现在：①预算可配（DEEP_RECON_TIMEOUT_S）；
+    # ②记录**哪些步骤真跑完**，超时告警直接点名缺口（而不是只说"跳过剩余阶段"）；
+    # ③nuclei 内部按剩余预算自我收敛（见 recon_nuclei），不再独占整段预算。
+    _budget = float(settings.deep_recon_timeout_s or 600)
+    self._deep_recon_deadline = time.time() + _budget
+    self._deep_recon_done = []
+    logger.info(f"   🚀 [深度侦察] 预算 {_budget:.0f}s（DEEP_RECON_TIMEOUT_S 可调）")
     try:
-        await asyncio.wait_for(self._deep_recon_internal(brief, domain), timeout=600)
-        logger.info("   ✅ [深度侦察] 完成")
+        await asyncio.wait_for(self._deep_recon_internal(brief, domain), timeout=_budget)
+        logger.info(f"   ✅ [深度侦察] 完成（步骤: {self._deep_recon_done}）")
     except TimeoutError:
-        logger.warning("   ⚠️ [深度侦察] 超时 (600s)，跳过剩余阶段，继续扫描")
+        _all = ("subdomains", "nuclei", "js", "ports", "ffuf", "collaborator", "alive")
+        _left = [s for s in _all if s not in self._deep_recon_done]
+        logger.warning(
+            f"   ⚠️ [深度侦察] 超时 ({_budget:.0f}s)：已完成 {self._deep_recon_done or '无'}，"
+            f"**未完成** {_left}（这些素材缺失会直接降低本轮检出）。已采集部分保留并继续扫描；"
+            f"重跑可调大 DEEP_RECON_TIMEOUT_S 或调小 NUCLEI_RUN_TIMEOUT。"
+        )
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"   ⚠️ [深度侦察] 异常: {e}")
+
+async def _track_deep_step(self, name: str, coro):
+    """包装一个深度侦察步骤：无论成功/失败/超时都在 `_deep_recon_done` 记账。
+
+    用途：超时告警能如实点名"哪些步骤没跑完"（此前只有一句"跳过剩余阶段"，无法定位）。
+    """
+    try:
+        return await coro
+    finally:
+        try:
+            self._deep_recon_done.append(name)
+        except Exception:  # noqa: BLE001 - 记账失败绝不影响步骤结果
+            pass
 async def _deep_recon_internal(self, brief: dict, domain: str):
     subs = []
     alive = []
@@ -298,7 +383,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             logger.info(f"      📥 [1/10] 收集子域名... start_ts={time.time():.3f}")
             return await asyncio.wait_for(
                 get_subdomains_async(domain, compliant=False),
-                timeout=120
+                timeout=settings.recon_template_timeout_s
             )
         except TimeoutError:
             logger.warning("      Subdomain collection timeout (120s), skipping")
@@ -315,7 +400,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             loop = asyncio.get_running_loop()
             alive_list = await asyncio.wait_for(
                 loop.run_in_executor(None, lambda: alive_scan(subs, False)),
-                timeout=180
+                timeout=settings.recon_enum_timeout_s
             )
             # 指纹增强（EHole，可选外部工具）：缺失/超时/异常一律静默跳过
             try:
@@ -337,8 +422,12 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
         group1_start = time.time()
         logger.info(f"      🚀 [并发组1] 启动 1-7 步骤 start_ts={group1_start:.3f}")
         group1_results = await asyncio.gather(
-            recon_subdomains(), recon_nuclei(), recon_js(),
-            recon_ports(), recon_ffuf(), recon_collaborator(),
+            self._track_deep_step("subdomains", recon_subdomains()),
+            self._track_deep_step("nuclei", recon_nuclei()),
+            self._track_deep_step("js", recon_js()),
+            self._track_deep_step("ports", recon_ports()),
+            self._track_deep_step("ffuf", recon_ffuf()),
+            self._track_deep_step("collaborator", recon_collaborator()),
             return_exceptions=True,
         )
         group1_elapsed = time.time() - group1_start
@@ -348,7 +437,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
         brief["subdomains"] = subs
         logger.info(f"         ✅发现 {len(subs)} 个子域名")
         alive_start = time.time()
-        alive_result = await recon_alive()
+        alive_result = await self._track_deep_step("alive", recon_alive())
         alive = alive_result if isinstance(alive_result, list) else []
         brief["alive_assets"] = alive
         logger.info(f"         ✅发现 {len(alive)} 个存活资产，耗时 {time.time() - alive_start:.2f}s")
@@ -358,10 +447,19 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
     async def recon_nuclei():
         try:
             from vulnclaw.modules.vuln_scanner import run_nuclei_async, verify_nuclei_with_ai_async
-            logger.info(f"      🔬 [3/10] Nuclei CVE 扫描... start_ts={time.time():.3f}")
+            # 2026-09-20：nuclei 单次调用原样用 NUCLEI_RUN_TIMEOUT（生产 600s）= 独吞整段
+            # 深度侦察预算，导致 JS/端口/目录等同组步骤全被截断。改为按**剩余预算**收敛：
+            # 最多用一半剩余时间，且给同组步骤留下 ≥90s。
+            _dl = float(getattr(self, "_deep_recon_deadline", time.time() + 600))
+            _rem = max(90.0, (_dl - time.time()) * 0.5)
+            # 见 docs/records/incidents/2026-09-21-nuclei-deep-recon-throughput.md —— 根因是**吞吐**不是模板（RATE_LIMIT=2 × 27k 模板 ⇒ 600s 覆盖率约 4%）⇒ nuclei 只在"定向"时跑（severity 收窄 critical,high）；240s 连 13,742 模板的元数据加载都不够故上调 600，安全性由下方 min(剩余×0.5, 本值) 保证，只是天花板。
+            _drn = float(settings.deep_recon_nuclei_timeout_s or 600)
+            _nuc_to = float(min(int(settings.nuclei_run_timeout or 600), _rem, _drn))
+            logger.info(f"      🔬 [3/10] Nuclei CVE 扫描... 预算 {_nuc_to:.0f}s "
+                        f"（定向 critical,high；全量扫描在本环境覆盖率≈4%，已限时）start_ts={time.time():.3f}")
             results = await asyncio.wait_for(run_nuclei_async(
-                self.target, severity="critical,high,medium,low", timeout=settings.nuclei_run_timeout,
-                tech_stack=brief.get("tech_stack", [])), timeout=settings.nuclei_run_timeout + 30)
+                self.target, severity="critical,high", timeout=int(_nuc_to),
+                tech_stack=brief.get("tech_stack", [])), timeout=_nuc_to + 30)
             brief["nuclei_results"] = cap(results, settings.max_nuclei_results)
             if results:
                 logger.info(f"      🔬 AI正在过滤 {len(results)} 条nuclei结果...")
@@ -450,7 +548,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
         try:
             from vulnclaw.modules.vuln_scanner import run_ffuf_async
             logger.info(f"      📂 [6/10] 目录爆破... start_ts={time.time():.3f}")
-            dirs = await asyncio.wait_for(run_ffuf_async(self.target, concurrency=20), timeout=120)
+            dirs = await asyncio.wait_for(run_ffuf_async(self.target, concurrency=settings.recon_ffuf_concurrency), timeout=120)
             brief["found_dirs"] = cap(dirs, settings.max_found_dirs)
             for item in cap(dirs, settings.max_found_dirs):
                 path = item.get("path") or item.get("url") or item.get("endpoint") if isinstance(item, dict) else item
@@ -560,7 +658,10 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                     for p in [_dp(d)] if p
                 ])
             seed_urls = cap(list(set(seed_urls)), settings.max_crawl_seed_urls)
-            iterative_urls = await self._iterative_api_explorer(seed_urls, max_rounds=settings.max_crawl_rounds)
+            iterative_urls = await self._iterative_api_explorer(
+                seed_urls, max_rounds=settings.max_crawl_rounds,
+                crawled_by_us=_crawl_registry(self),
+            )
             if iterative_urls:
                 brief["js_endpoints"] = cap(list(set(brief.get("js_endpoints", []) + iterative_urls)), settings.max_iterative_urls)
                 logger.info(f"         ✅迭代发现 {len(iterative_urls)} 个新端点")
@@ -590,12 +691,12 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
     logger.info(f"      ✅ [并发组2] 完成，耗时 {time.time() - group2_start:.2f}s")
 
     ## ===== B4 资产面枚举端（道3）：6 面并发 + 授权合并进目标池（2026-09-11） =====
-    if getattr(settings, "asset_surface_enabled", True):
+    if settings.asset_surface_enabled:
         try:
             from vulnclaw.modules.asset_surface import enumerate_asset_surface
             _surface = await asyncio.wait_for(
                 enumerate_asset_surface(self.target, domain=domain, brief=brief),
-                timeout=int(getattr(settings, "asset_surface_budget_s", 90) or 90) + 10,
+                timeout=int(settings.asset_surface_budget_s or 90) + 10,
             )
             if _surface and isinstance(_surface, dict):
                 brief["asset_surface"] = _surface
@@ -622,30 +723,42 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
         except Exception as _be:  # noqa: BLE001
             logger.warning(f"      \u26A0\uFE0F [B4] 资产面枚举失败（不影响主流程）: {_be}")
 
-async def _iterative_api_explorer(self, seed_urls: list[str], max_rounds: int = 8) -> list[str]:
+async def _iterative_api_explorer(self, seed_urls: list[str], max_rounds: int = 8, crawled_by_us=None) -> list[str]:
+    from vulnclaw.modules.recon import crawl_key
+
     discovered = set()
     queue = list(seed_urls)
     round_num = 0; visited = set()  # noqa: E702 - 保持单行紧凑写法
+    _skipped = 0
     logger.info(f"   Iterative API explorer started: {len(seed_urls)} seed URLs, max {max_rounds} rounds")
     while queue and round_num < max_rounds:
         round_num += 1
         next_queue = []
         batch = cap(queue, settings.max_crawl_batch)
         logger.info(f"      💚 第{round_num} 轮：处理 {len(batch)} 个URL")
-        _cc = get_safe_concurrency() or int(getattr(settings, "max_crawl_concurrency", 0) or 16)
+        _cc = get_safe_concurrency() or int(settings.max_crawl_concurrency or 16)
         _sem = asyncio.Semaphore(_cc)
 
         async def _explore_one(u: str):
+            nonlocal _skipped
             async with _sem:
                 if u in visited:
                     return
                 visited.add(u)
                 _url = urlparse(self.target)._replace(path=u).geturl() if u.startswith('/') else u
+                if crawled_by_us is not None and crawl_key(_url) in crawled_by_us:
+                    # 本次扫描里同源 BFS / 本探索器已**真实抓取**过这一页（参数已随
+                    # results 进入 crawled_endpoints）⇒ 不重复请求（消除多爬虫无用功），
+                    # 也不算"新发现"。未登记过的 URL 一律照常抓，绝不因此漏页。
+                    _skipped += 1
+                    return
                 try:
                     resp = await async_get(_url, session=self.session, timeout=10)
                     status, text = resp[0], resp[1]
                     if status != 200:
                         return
+                    if crawled_by_us is not None:
+                        crawled_by_us.add(crawl_key(_url))
                     discovered.add(_url)
                     if '<html' in text.lower() or '<a ' in text.lower():
                         hrefs = re.findall(r'href=["\']([^"\']+)["\']', text, re.IGNORECASE)
@@ -682,9 +795,25 @@ async def _iterative_api_explorer(self, seed_urls: list[str], max_rounds: int = 
                     logger.debug(f"         ⚠️ 探索 {_url} 失败: {e}")
 
         await asyncio.gather(*[_explore_one(u) for u in batch], return_exceptions=True)
-        queue = cap(list(set(next_queue)), settings.max_crawl_batch)
-        logger.info(f"      ✅第{round_num} 轮完成！发现 {len(queue)} 个新URL")
-    logger.info(f"   ✅ [多轮迭代] 完成，共发现 {len(discovered)} 个唯一URL")
+        # 2026-09-19 完整性修复（原实现有两处**静默丢弃**已发现的 URL）：
+        #   ① 本轮 batch 之外的队尾（`rest`）：原实现直接丢（`queue` 被 next_queue 整个覆盖）
+        #      ⇒ 队列比 batch 长时，多出来的 URL 永远轮不到。
+        #   ② 下一轮队列被 cap 到 max_crawl_batch（fast 档=30）：本轮新发现的 URL
+        #      超出部分同样被丢。
+        # 现：① 队尾顺延到下一轮；② 队列按迭代发现总量上限 MAX_ITERATIVE_URLS 约束
+        # （0=不限制）。每轮**处理量**仍由 max_crawl_batch 限制 ⇒ 对目标的请求量不增，
+        # 但"已发现的 URL"不再凭空消失。
+        rest = list(queue[len(batch):])
+        queue = cap(list(set(rest + next_queue)), settings.max_iterative_urls)
+        logger.info(f"      ✅第{round_num} 轮完成！发现 {len(queue)} 个新URL"
+                    + (f"（跳过 {_skipped} 个已抓取 URL，未重复请求）" if _skipped else ""))
+    if queue:
+        logger.warning(
+            f"   ⚠️ [多轮迭代] 轮数用尽（MAX_CRAWL_ROUNDS={max_rounds}），仍有 "
+            f"{len(queue)} 个已发现 URL 未处理（要更深可调大 MAX_CRAWL_ROUNDS）"
+        )
+    logger.info(f"   ✅ [多轮迭代] 完成，共发现 {len(discovered)} 个唯一URL"
+                + (f"，跳过 {_skipped} 个已抓取 URL" if _skipped else ""))
     return list(discovered)
 def _extract_strings_from_json(self, obj, depth=0) -> list[str]:
     if depth > 5:
@@ -707,25 +836,131 @@ def _is_likely_id(self, value: str) -> bool:
     if re.match(r'^[0-9a-f]{32,64}$', value, re.IGNORECASE):
         return True
     return False
+def _absorb_burp_history(brief: dict, history: list, safe_params, cap_endpoints: int = 300) -> tuple:
+    """把 Burp 历史（REST + 扩展桥合并）吸收为**参数集 + scope 内端点池**。
+
+    2026-09-20 新增（诊断实证）：桥里有 14751 条真实流量，平台原先只取 100 条 history、
+    且只从前 50 条 URL 里抠参数 ⇒ 登录后的 API 攻击面全丢，端点级引擎（IDOR/越权/SQLi）
+    只能对着首页空转。现在全量解析并**把端点并入 `crawled_endpoints`**（该 key 是
+    IDOR/竞态/不变量/playbook/nuclei 等消费方的统一入口）。
+
+    安全边界：只吸收 `allowed_scope` 命中的 URL；**校验器不可用/异常一律丢弃（fail-closed）**，
+    绝不把桥里的越界外域流量放进扫描队列。
+    返回 (参数个数, 并入端点数, 越界丢弃数)。
+    """
+    params_found = set(brief.get("burp_params") or [])
+    endpoints: list = []
+    seen: set = set()
+    out_of_scope = 0
+    # 2026-09-22（用户要求 #1）：**自身流量过滤**。
+    # 实测：桥里目标域请求 548 条是**我们自己**发的（UA = 项目 UA），真实浏览器只有 12 条；
+    # 样例 `GET /?eval='+AND+1=1--+`、`?eval=${7*7}` 全是我们注入的 payload。
+    # 吸收它们 = **自产自销**：引擎把自己造的 URL 当"目标真实攻击面"再喂回任务生成
+    # （报告里 `load_file`/`trace` 这类臆造参数即由此来，SSRF 必然 0 回调）。
+    # 判据用 UA（唯一可靠来源标记）；非 dict 项（裸字符串）无法判定来源 ⇒ 保守保留。
+    _self_ua = str(settings.user_agent or "").strip().lower()
+    self_skipped = 0
+    scope = str(settings.allowed_scope or "").strip()
+    checker = None
+    if scope:
+        try:
+            from vulnclaw.core.http_client import url_in_scope as checker  # type: ignore
+        except Exception:  # noqa: BLE001 - 校验器不可用 → 后续全部按越界丢弃
+            checker = None
+    for item in history or []:
+        try:
+            url = str(item.get("url") or "") if isinstance(item, dict) else str(item or "")
+        except Exception:  # noqa: BLE001
+            continue
+        if not url.startswith(("http://", "https://")):
+            continue
+        # 自身流量过滤（见上方 _self_ua 注释）：UA 命中项目 UA ⇒ 是我们自己发的，跳过
+        if _self_ua and isinstance(item, dict):
+            _ua = ""
+            for _k, _v in (item.get("request_headers") or {}).items():
+                if str(_k).lower() == "user-agent":
+                    _ua = str(_v).strip().lower()
+                    break
+            if _ua and _ua == _self_ua:
+                self_skipped += 1
+                continue
+        if scope:
+            try:
+                if checker is None or not checker(url):
+                    out_of_scope += 1
+                    continue
+            except Exception:  # noqa: BLE001 - 校验异常按越界处理
+                out_of_scope += 1
+                continue
+        _url_params: list = []
+        if "?" in url:
+            for part in url.split("?", 1)[1].split("&"):
+                if "=" in part:
+                    pname = part.split("=", 1)[0]
+                    if pname:
+                        _url_params.append(pname)
+                        if pname not in (safe_params or ()):
+                            params_found.add(pname)
+        if url not in seen:
+            seen.add(url)
+            # 2026-09-21：改为写入**字典形态**（与同源爬虫 / deep-recon 合流侧一致）并带上该
+            # URL 自己的参数名。原为裸字符串 —— 而 IDOR/竞态/不变量/探针/playbook 等消费方
+            # 仍按 `isinstance(u, str)` 过滤，写 str 会让这些端点**对它们不可见**（实测
+            # `idor_dual_session candidates=0`，3 个身份白装）。
+            endpoints.append({"url": url, "params": list(dict.fromkeys(_url_params))})
+    if self_skipped:
+        logger.info(
+            f"      🧹 [Burp] 自身扫描流量已剔除 {self_skipped} 条"
+            f"（UA={_self_ua[:40]}；防端点池/参数集自产自销）")
+    brief["burp_params"] = sorted(params_found)
+    added = 0
+    if endpoints:
+        existing = list(brief.get("crawled_endpoints") or [])
+        fresh = endpoints[: max(0, int(cap_endpoints or 300))]
+        _before = len(existing)
+        # merge_endpoints：只合并不覆盖（去重键 = 端点归一）+ 统一字典形态 + 参数取并集
+        brief["crawled_endpoints"] = merge_endpoints(existing, fresh)
+        added = max(0, len(brief["crawled_endpoints"]) - _before)
+    return len(params_found), added, out_of_scope
+
+
 async def _fetch_from_burp(self, brief: dict):
     logger.info("   🔌 [Burp] 获取历史数据...")
+    history: list = []
     try:
-        history = await self.burp_client.get_history_since(0, limit=100)
+        history = await self.burp_client.get_history_since(0, limit=100) or []
         if history:
             logger.info(f"      Burp history entries: {len(history)}")
-            params_found = set()
-            for item in history[:50]:
-                url = item.get('url', '')
-                if '?' in url:
-                    for part in url.split('?')[1].split('&'):
-                        if '=' in part:
-                            pname = part.split('=')[0]
-                            if pname and pname not in self._safe_params:
-                                params_found.add(pname)
-            brief["burp_params"] = list(params_found)
-            logger.info(f"      Burp hidden parameters: {len(params_found)}")
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"Burp历史获取失败: {e}")
+    # 2026-09-20：**扩展桥 JSONL 是端点池主力**（本地增量读、零网络成本）。
+    try:
+        _bridge_limit = int(settings.burp_bridge_history_limit or 2000)
+        _bridge_hist = self.burp_client.get_history_from_bridge(limit=_bridge_limit) or []
+        if not _bridge_hist:
+            # 2026-09-20 实测：桥增量 offset 是**单消费者**语义——本进程内 live_intake 被动采集
+            # 已经先取走（日志"扩展桥被动采集到 268 条流量"），这里再读为 0 ⇒ 端点池 +0。
+            # 退化路径：直接读文件尾部（独立 offset），保证端点素材拿到手。
+            try:
+                _bridge_hist = self.burp_client.history_tail(limit=_bridge_limit) or []
+                if _bridge_hist:
+                    logger.info(f"      🌉 桥增量已被其它消费者取空 → 改读文件尾部 {len(_bridge_hist)} 条")
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"桥尾部读取失败: {e}")
+        if _bridge_hist:
+            logger.info(f"      🌉 扩展桥历史 entries: {len(_bridge_hist)}（上限 {_bridge_limit}）")
+            history = list(history) + list(_bridge_hist)
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"扩展桥历史获取失败: {e}")
+    if history:
+        try:
+            _n_params, _n_eps, _n_oos = _absorb_burp_history(
+                brief, history, self._safe_params,
+                cap_endpoints=int(settings.burp_endpoint_cap or 300))
+            logger.info(f"      Burp hidden parameters: {_n_params} 个；"
+                        f"端点入池 +{_n_eps}（越界丢弃 {_n_oos} 条）")
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            logger.debug(f"Burp 历史吸收失败: {e}")
     try:
         _burp_domain = urlparse(self.target).netloc
         cookies = await self.burp_client.get_cookies_from_history(limit=100, target_domain=_burp_domain)
@@ -738,6 +973,57 @@ async def _fetch_from_burp(self, brief: dict):
                     break
     except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         audit_suppressed()
+    # ===== 2026-09-22：认证素材补全（本轮**最高价值**修复，"挖不到真实漏洞"的根因）=====
+    # 实测：该目标有验证门槛 —— 只带 `boxsessid` 时**任意路径都返回同一份 3496B 兜底壳**
+    # （匿名/仅 boxsessid 的 body sha256 完全相同）；带上**真实浏览器那套 cookie**
+    # （boxaverified/agree18/boxvid/pornboxcookie…）后：`/` → 302 跳 /application、
+    # `/application/model/123796` → **200 / 239,876B 真实页面**。
+    # 原实现只从**响应 Set-Cookie** + `~/burp_cookies.json` 取会话 ⇒ 只有 `boxsessid` 一个键
+    # ⇒ 所有引擎都在兜底壳上检测（这正是"nuclei 全 0 / ffuf 0 目录 / 14 条壳上误报"的共同原因）。
+    # 现在从桥历史里把真实浏览器请求携带的完整 Cookie 集取出来，并**三处落地**：
+    #   ① `brief["burp_cookies"]`（curl 复现/审计口径）② 活会话 `session_manager.add_cookies`
+    #   （引擎后续请求立即生效）③ 目标 cookie 文件（下一轮同样生效）。
+    try:
+        _host = urlparse(self.target).hostname or ""
+        _dom = urlparse(self.target).netloc
+        _base = _host[4:] if _host.startswith("www.") else _host
+        _real_ck = self.burp_client.get_request_cookies_from_bridge(
+            domains=[_host, _base], exclude_ua=str(settings.user_agent or "")) or {}
+        if _real_ck:
+            _merged = dict(_real_ck)
+            _merged.update(brief.get("burp_cookies") or {})   # 已有的响应侧 Cookie 优先覆盖
+            brief["burp_cookies"] = _merged
+            brief["has_auth"] = True
+            # ② 活会话：让引擎后续请求立刻带上完整集
+            try:
+                session_mgr = get_session_manager()
+                if session_mgr is not None:
+                    session_mgr.add_cookies(_base or _dom, dict(_merged))
+                logger.info(f"      🍪 [认证素材] 已注入活会话 {len(_merged)} 个 Cookie"
+                            f"（boxaverified={'有' if 'boxaverified' in _merged else '无'}）")
+            except Exception as _ie:  # noqa: BLE001 - 注入失败不阻断 recon
+                logger.debug(f"Cookie 注入会话失败: {_ie}")
+            # ③ 落盘（下一轮/其它消费者同样拿得到）：保持与既有文件同构 {domain: {name: value}}
+            try:
+                import json as _json
+                from vulnclaw.config import PROJECT_CACHE_DIR as _PCD
+                _cf = os.path.join(str(_PCD), "cookies", f"{_base or _dom}.json")
+                _data = {}
+                if os.path.exists(_cf):
+                    try:
+                        with open(_cf, "r", encoding="utf-8") as _f:
+                            _data = _json.load(_f) or {}
+                    except Exception:  # noqa: BLE001
+                        _data = {}
+                for _k in {_dom, _host, _base} - {""}:
+                    _data[_k] = {**( _data.get(_k) or {}), **_merged}
+                with open(_cf, "w", encoding="utf-8") as _f:
+                    _json.dump(_data, _f, ensure_ascii=False, indent=2)
+                logger.info(f"      🍪 [认证素材] 已落盘 {_cf}（{len(_merged)} 键）")
+            except Exception as _pe:  # noqa: BLE001 - 落盘失败不影响本轮
+                logger.debug(f"Cookie 落盘失败: {_pe}")
+    except Exception as _ce:  # noqa: BLE001 - 补全失败不得中断 recon
+        logger.debug(f"真实浏览器 Cookie 集补全失败: {_ce}")
     try:
         tokens = await self.burp_client.get_tokens_from_history(limit=100)
         if tokens:
@@ -809,7 +1095,7 @@ async def _persist_recon_memory(self):
     与扫描收尾 _persist_scan_memory 互补，让 taskgen 阶段能召回同指纹历史经验。
     开关 scan_memory_enabled=False / 无 memory / 空 brief 一律静默跳过，绝不抛错。
     """
-    if not getattr(settings, "scan_memory_enabled", True):
+    if not settings.scan_memory_enabled:
         return
     try:
         memory = getattr(self, "memory", None)
@@ -845,5 +1131,5 @@ async def _persist_recon_memory(self):
         logger.debug(f"[ScanMemory] recon 写入失败（不影响侦察）: {exc}")
 
 
-__all__ = ['_check_collaborator_callback', '_deep_recon', '_deep_recon_internal', '_detect_tech', '_extract_strings_from_json', '_fetch_from_burp', '_get_collaborator_domain', '_is_likely_id', '_iterative_api_explorer', '_persist_recon_memory', '_recon']
+__all__ = ['_check_collaborator_callback', '_deep_recon', '_deep_recon_internal', '_detect_tech', '_extract_strings_from_json', '_fetch_from_burp', '_get_collaborator_domain', '_is_likely_id', '_iterative_api_explorer', '_persist_recon_memory', '_recon', '_track_deep_step']
 

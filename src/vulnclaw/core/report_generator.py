@@ -12,6 +12,7 @@
 
 import datetime
 import os
+import re
 from pathlib import Path
 from typing import Dict, List, Optional
 
@@ -29,6 +30,87 @@ SEVERITY_COLORS = {
 }
 
 MAX_EVIDENCE_LENGTH = 5000
+
+# ---------------------------------------------------------------- Markdown 注入
+# 2026-10-04：Markdown 报告存在**两处真实注入点**（HTML 报告侧已由 html_escape.escape 覆盖，
+# 唯独 markdown 这条路径当时是裸插）。markdown 报告是**交付物**，客户会在 GitHub /
+# 网页预览 / 编辑器里打开，而 `evidence` 来自**被扫描服务器的响应**——攻击者可控。
+#
+# 1. **围栏逃逸**（严重）：原先固定用 ``` 包裹 evidence。若响应里含 ```，
+#    会**提前闭合围栏**，其后的内容被当作 raw HTML 渲染 ⇒ 攻击者可在报告里
+#    插入任意 HTML/JS（图片热链即可外带数据）。用**动态围栏**根治：
+#    围栏长度 = 内容中最长反引号序列 + 1（CommonMark 规则，GitHub 原生支持），
+#    **不改动证据内容本身**，可读性与取证价值都不损失。
+# 2. **raw HTML 注入**：url / vuln_type / OOB 字段裸插，`<img src=x onerror=...>`
+#    会被直接渲染。仅中和 HTML 元字符（`<` `>` `&`），保留 URL 的可读性。
+
+_FENCE_RUN = re.compile(r"`+")
+
+def md_fence(text: str, min_len: int = 3) -> str:
+    """返回一个**不会出现在 text 内**的围栏串（动态加长，防御围栏逃逸）。"""
+    runs = _FENCE_RUN.findall(text or "")
+    longest = max((len(r) for r in runs), default=0)
+    return "`" * max(min_len, longest + 1)
+
+def md_escape_inline(text) -> str:
+    """中和 markdown 行内上下文里的 HTML 元字符，防 raw HTML 注入。
+
+    只处理 `<` `>` `&` 三个字符：足以阻断 `<img onerror=...>` 这类注入，
+    又不会把 `https://...` 里的字符弄坏（URL 里本就不含这三个的语义用法）。
+    """
+    s = str(text if text is not None else "")
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+def _indent_continuation(text, prefix: str = "    ") -> str:
+    """把多行文本的**续行统一缩进**，使其无法伪造出新的顶级条目。
+
+    用于**纯文本报告**：报告是交付物，会被人**逐行阅读**做人工复核。若`evidence`
+    含换行（它来自被扫描服务器的响应，可控），就能凭空插出一条
+    `- [Critical] ...` 顶级"漏洞"条目 ⇒ 报告被误读，即真实的完整性危害。
+
+    只给**续行**加前缀，**首行与单行内容一字不改**（不做 `repr()`/转义，那会毁掉
+    取证可读性——curl 命令、HTTP 报文必须保持原样）。
+    换行统一为 `\\n`（`\\r\\n`/`\\r` 同样处理），避免不同平台差异。
+
+    ⚠️实测踩过的坑：最初对**所有**行（含首行与单行值）都加前缀，结果
+    `- [High] SQLi: http://t/x` 变成 `- [    High]     SQLi:     http://t/x`
+    —— 防注入做到了，却把正常报告的可读性弄坏了。**安全修复不该有可读性代价**。
+    """
+    s = str(text if text is not None else "")
+    s = s.replace("\r\n", "\n").replace("\r", "\n")
+    lines = s.split("\n")
+    if len(lines) == 1:
+        return lines[0]
+    return "\n".join([lines[0]] + [prefix + ln for ln in lines[1:]])
+
+def _json_for_script(obj) -> str:
+    """把对象序列化成**可安全嵌入 `<script>`** 的 JSON 字面量（OWASP 做法）。
+
+    2026-10-04：交互攻击图数据原先直接 `_json.dumps(...)` 拼进
+    `<script>window.__AG_DATA__ = %s;</script>`。**JSON 序列化不等于可安全嵌入 HTML**：
+    浏览器解析 `<script>` 时只认 `</script` 作为结束标记，**不处理 JS 字符串语义**，
+    所以只要任意字符串字段里出现 `</script><img src=x onerror=...>`，就会**提前闭合
+    script 标签**并注入任意 HTML/JS —— 而 JSON 看起来"已经转义过"，极具迷惑性
+    （这正是它躲过前面 `html.escape` 全面检查的原因）。
+
+    修法（JSON 原生支持 `\\uXXXX`，JS 解析后完全等价，**数据零损失**）：
+      `<` → `<`、`` ` `` → `、`&` → `&`（防 `</script>` 与 HTML 实体提前解析）
+    另外一并处理 U+2028/U+2029：它们在 JS **字符串字面量**里是行终止符，
+    ES2019 之前会导致语法错误，JSON 却不认为它们需要转义。
+
+    ⚠️ 全局替换是安全的：JSON 的结构字符（`{}[]:,"`）不含上述字符，
+    它们只可能出现在字符串值内部。
+    """
+    # 本模块其它地方（_json_body）用**函数内局部 import**，这里同理：模块顶层
+    # 没有 `_json` 这个名字，直接写 `_json.dumps` 会 NameError。
+    import json as _json
+
+    s = _json.dumps(obj, ensure_ascii=False)
+    return (s.replace("<", "\\u003c")
+             .replace(">", "\\u003e")
+             .replace("&", "\\u0026")
+             .replace("\u2028", "\\u2028")
+             .replace("\u2029", "\\u2029"))
 
 # --- P2-5: OWASP 修复建议映射（类型关键字 → CWE / OWASP 2021 / 修复要点） ---
 OWASP_REMEDIATION = {
@@ -76,7 +158,6 @@ OWASP_REMEDIATION = {
                 "fix": "参考 OWASP ASVS / WSTG 针对漏洞类型进行加固"}
 }
 
-
 def _build_curl_command(vuln: Dict) -> str:
     """P2-5/B5: 由 finding 字段生成可执行的 curl 复现命令（支持 method/body/headers）。"""
     url = str(vuln.get("url", ""))
@@ -103,7 +184,6 @@ def _build_curl_command(vuln: Dict) -> str:
         parts.append("--data " + _json_body(data))
     return " ".join(parts)
 
-
 def _json_body(data) -> str:
     """把 data 序列化为可嵌入 curl --data 的字符串。"""
     import json as _json
@@ -115,7 +195,6 @@ def _json_body(data) -> str:
                 return _json.dumps(data, ensure_ascii=False, default=str)
         return _json.dumps(data, ensure_ascii=False, default=str)
     return _json.dumps(data, ensure_ascii=False, default=str)
-
 
 def _build_reproduction_steps(vuln: Dict) -> List[str]:
     """P2-5: 生成漏洞复现步骤。"""
@@ -134,7 +213,6 @@ def _build_reproduction_steps(vuln: Dict) -> List[str]:
         steps.append(f"5. 一键复现（nuclei PoC）：`{repro}`")
     return steps
 
-
 # ============================================================
 # A8.3：漏报率回归基线（已知靶场命中率持续监控）
 # 通过环境变量 REGRESSION_BASELINE 指向基线 JSON（{"expect":[{cve_id,url?}...]}），
@@ -149,7 +227,6 @@ def _extract_cve_ids(finding: Dict) -> List[str]:
     if isinstance(poc, dict):
         text += " " + str(poc.get("cve_id", ""))
     return _re.findall(r"CVE-\d{4}-\d+", text, _re.IGNORECASE)
-
 
 def compute_false_negative(expected: List[Dict], actual: List[Dict]) -> Dict:
     """已知靶场基线 -> 漏报率统计。
@@ -178,7 +255,6 @@ def compute_false_negative(expected: List[Dict], actual: List[Dict]) -> Dict:
         "fn_rate": fn_rate, "missed_list": missed[:50],
     }
 
-
 def evaluate_regression_baseline(baseline_path: str, findings: List[Dict]) -> Optional[Dict]:
     """读基线文件（JSON: {"expect":[...]}），计算漏报率；失败返回 None。"""
     try:
@@ -193,13 +269,15 @@ def evaluate_regression_baseline(baseline_path: str, findings: List[Dict]) -> Op
         logger.warning(f"[回归基线] 读取/计算失败: {e}")
         return None
 
-
 def _regression_block(report_data: Dict) -> str:
     """A8.3：若设置 REGRESSION_BASELINE，返回漏报率 Markdown 段（否则空串）。"""
     path = os.environ.get("REGRESSION_BASELINE", "").strip()
     if not path:
         return ""
-    findings = report_data.get("vulnerabilities", []) or []
+    # 2026-10-04：基线评估也须用**去重后**的 findings。原先用原始列表，
+    # 多引擎重复报出同一 finding 时会把它**重复计入**"新增/已修复"判定，
+    # 使漏报率等指标失真（同一 URL 被算成多条新增）。
+    findings = normalize_vulns(report_data.get("vulnerabilities", []) or [])
     metrics = evaluate_regression_baseline(path, findings)
     if not metrics:
         return ""
@@ -210,8 +288,6 @@ def _regression_block(report_data: Dict) -> str:
         f"- 本次命中: {metrics['detected']}\n"
         f"- 漏报: {metrics['missed']}（漏报率 {metrics['fn_rate'] * 100:.1f}%）\n"
     )
-
-
 
 _AG_D3_CDN = "https://cdn.jsdelivr.net/npm/d3@7"
 _AG_D3_BODY = r"""
@@ -291,7 +367,6 @@ def ensure_attack_graph(report_data) -> None:
     except Exception as exc:  # noqa: BLE001
         logger.debug(f"E1.5 攻击图兜底构建失败（忽略）: {exc}")
 
-
 def ensure_risk_propagation(report_data) -> None:
     """E1.5+ 风险传播兜底：攻击图就绪后在报告上补 ``risk_propagation`` 块（与 E1.5 同模式）。
 
@@ -324,11 +399,9 @@ def ensure_risk_propagation(report_data) -> None:
     except Exception as exc:  # noqa: BLE001
         logger.debug(f"E1.5+ 风险传播构建失败（忽略）: {exc}")
 
-
 def _build_attack_graph_block(report_data):
     """E1.3: 由报告攻击图生成 HTML 段（交互 D3 图 + 离线可见的 TOP 路径列表）。"""
     import html as html_escape
-    import json as _json
     ensure_attack_graph(report_data)
     ag = report_data.get("attack_graph") or {}
     paths = report_data.get("attack_paths") or []
@@ -351,7 +424,7 @@ def _build_attack_graph_block(report_data):
     nodes = ag.get("nodes") or []
     if not nodes:
         return paths_html, ""
-    ag_json = _json.dumps({"nodes": nodes, "edges": ag.get("edges") or []}, ensure_ascii=False)
+    ag_json = _json_for_script({"nodes": nodes, "edges": ag.get("edges") or []})
     script_html = (
         '<script src="%s" '
         "onerror=\"var _fb=document.getElementById('attackGraphFallback'); if(_fb){_fb.style.display='block';"
@@ -361,7 +434,6 @@ def _build_attack_graph_block(report_data):
     script_html += '<script>window.__AG_DATA__ = %s;</script>' % ag_json
     script_html += _AG_D3_BODY
     return paths_html, script_html
-
 
 def _build_risk_block(report_data) -> str:
     """E1.5+：风险传播 TOP 资产表（纯 HTML，无 JS/CDN 依赖，离线必可见）。
@@ -402,20 +474,23 @@ def _build_risk_block(report_data) -> str:
         '资产分为其漏洞分之和（封顶 100）。</p>'
     )
 
-
 def generate_html_report(report_data, html_file="report.html", detail: str = 'full', max_findings: int = 50, max_evidence: int = MAX_EVIDENCE_LENGTH):
     """生成 HTML 报告 - 同步版本"""
     try:
         # C1.4: 渲染前先落盘 PoC 产物并标注 finding（异常隔离，绝不影响报告主流程）
+        # 2026-10-03：接 `settings.report_include_poc`（此前无条件生成 ⇒ 设 REPORT_INCLUDE_POC=false 无效）。
+        # 声明默认 True，故默认行为不变。
         try:
-            _base_dir = os.path.dirname(os.path.abspath(html_file)) or "."
-            generate_poc_artifacts(report_data, _base_dir)
+            from vulnclaw.config.settings import settings as _st
+            if _st.report_include_poc:
+                _base_dir = os.path.dirname(os.path.abspath(html_file)) or "."
+                generate_poc_artifacts(report_data, _base_dir)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[C1.4] PoC 产物生成失败（忽略）: {exc}")
         ensure_attack_graph(report_data)  # E1.5：非 AI 路径攻击图兜底（缺失才构建）
         html_content = render_html(report_data, detail=detail, max_findings=max_findings, max_evidence=max_evidence)
-        with open(html_file, 'w', encoding='utf-8') as f:
-            f.write(html_content)
+        from vulnclaw.core.utils import atomic_write_text as _awt_html  # 2026-10-04 原子写（禁裸 open('w') 截断，见 test_output_persist_guards.py）
+        _awt_html(html_file, html_content)
         # A8.3：漏报率回归基线（仅当 REGRESSION_BASELINE 设置）
         reg = _regression_block(report_data)
         if reg:
@@ -427,23 +502,42 @@ def generate_html_report(report_data, html_file="report.html", detail: str = 'fu
         logger.error(f"❌ 生成 HTML 报告失败: {e}")
         try:
             txt_file = Path(html_file).with_suffix(".txt")
-            with open(txt_file, 'w', encoding='utf-8') as f:
-                f.write(f"扫描报告 - {report_data.get('target', 'Unknown')}\n")
-                f.write(f"生成时间: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-                f.write(f"漏洞总数: {len(report_data.get('vulnerabilities', []))}\n\n")
-                f.write("漏洞明细:\n")
-                for v in report_data.get('vulnerabilities', []):
-                    f.write(f"- [{v.get('severity', 'Unknown')}] {v.get('type')}: {v.get('url', '')}\n")
-                    if v.get('evidence'):
-                        evidence = v.get('evidence', '')
-                        if len(evidence) > MAX_EVIDENCE_LENGTH:
-                            evidence = evidence[:MAX_EVIDENCE_LENGTH] + "\n... [证据过长，请查看 JSON 报告]"
-                        f.write(f"  证据: {evidence}\n")
+            # 2026-10-04：**跨格式口径一致性**修复。
+            # 本段原先用 `report_data.get('vulnerabilities', [])` 的**原始**列表，
+            # 而 HTML/Markdown/SARIF 等**全仓 7 处**都走 `normalize_vulns()`
+            # （按 url+type+parameter **去重** + severity 规范化）。
+            # ⇒ 同一批findings 若被多个引擎重复报出（同 URL 同类型同参数），
+            #    HTML 显示去重后的 N 条、TXT 却显示原始 M 条（M > N），
+            #    **同一份交付物的不同格式给出不同的"漏洞总数"**，客户对比时会判为矛盾；
+            #    且TXT 的明细里会**逐条列出重复条目**。
+            # 降级报告尤其不该有自己的口径——它常常是客户唯一拿到的版本。
+            _txt_vulns = normalize_vulns(report_data.get('vulnerabilities', []))
+            from vulnclaw.core.utils import atomic_write_text as _awt_txt
+            _lines = [f"扫描报告 - {report_data.get('target', 'Unknown')}\n",
+                      f"生成时间: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n",
+                      f"漏洞总数: {len(_txt_vulns)}\n\n", "漏洞明细:\n"]
+            for v in _txt_vulns:
+                # 2026-10-04：①**内容完整性**——type/url/evidence 来自扫描结果（部分源自
+                # 被扫描服务器的响应 ⇒可控），原先直接内插，任一字段含换行就能伪造出新的
+                # 顶级条目（如 evidence="HTTP/1.1 200 OK\n- [Critical] 已修复: http://x/"），
+                # **人工复核时被误导**；纯文本报告虽不执行代码，但它是**交付物**，被误读
+                # 就是真实危害。⇒ 多行内容统一缩进成续行（内容一字不改，只加前缀空格）。
+                # ②**原子写**——整篇先攒进 _lines 再一次性落盘（原先裸 open('w') 逐行写，
+                # 中途异常 ⇒ 降级报告留半截，而它常常是客户唯一拿到的版本）。
+                _vtype = _indent_continuation(str(v.get('type', '') or ''))
+                _vurl = _indent_continuation(str(v.get('url', '') or ''))
+                _vsev = _indent_continuation(str(v.get('severity', 'Unknown') or ''))
+                _lines.append(f"- [{_vsev}] {_vtype}: {_vurl}\n")
+                if v.get('evidence'):
+                    evidence = v.get('evidence', '')
+                    if len(evidence) > MAX_EVIDENCE_LENGTH:
+                        evidence = evidence[:MAX_EVIDENCE_LENGTH] + "\n... [证据过长，请查看 JSON 报告]"
+                    _lines.append(f"  证据: {_indent_continuation(evidence)}\n")
+            _awt_txt(txt_file, "".join(_lines))
             logger.info(f"📄 纯文本报告已保存至 {txt_file}")
         except Exception as e2:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"❌ 降级报告也失败: {e2}")
         return False
-
 
 # ===== 报告预处理：跨引擎去重 + 严重度排序（提升报告可用性）=====
 SEVERITY_RANK = {
@@ -451,6 +545,36 @@ SEVERITY_RANK = {
     '严重': 0, '高': 1, '中': 2, '低': 3, '信息': 4,
 }
 
+# 2026-10-03：severity 归一映射（键=归一前的小写/中文形态，值=报告标准档）。
+# 与 `SEVERITY_RANK` 的键集保持一致——凡是能被排序识别的取值，都能被归一。
+SEVERITY_CANON = {
+    'critical': 'Critical', 'high': 'High', 'medium': 'Medium',
+    'low': 'Low', 'info': 'Info',
+    'informational': 'Info', 'none': 'Info', 'unknown': 'Info',
+    '严重': 'Critical', '高': 'High', '中': 'Medium',
+    '低': 'Low', '信息': 'Info',
+}
+
+def normalize_severity(value) -> str:
+    """把 severity 归一到标准 5 档（首字母大写）。
+
+    2026-10-03 新增。背景：**同一份报告数据里severity 有多种大小写形式并存**——
+    `core/vulnspec/builtin.py`（26+ 处）与 `cross_verify.py:48` 用**全小写**
+    `"high"`/`"critical"`，`modules/collectors.py`、`auth_privilege.py` 用
+    **首字母大写** `"High"`/`"Critical"`，还有 `"MEDIUM"` 这类全大写。
+    而 `render_html` 用 `v.get('severity') == 'Critical'` **精确匹配首字母大写**
+    ⇒ 小写/全大写变体的漏洞在 HTML 的严重性卡片与图表里**全部计 0**。
+
+    实测（混合大小写 5 条）：`compact_report.summary.by_severity` 正确给出
+    `critical:1, high:2, medium:1, info:1`，而 HTML 图表输出 `0,1,0,0,1`
+    ⇒ 报告自相矛盾，且**"严重"漏洞在图上消失**。
+
+    口径统一到首字母大写（与 `phases_verify.py::_SEV_RANK`、`_classify_finding_verdict`
+    一致）。未识别的取值归 `Info`——HTML 只有 5 个卡片，若归到桶外会导致
+    "卡片合计 ≠ 漏洞总数"。
+    """
+    key = str(value or "").strip().lower()
+    return SEVERITY_CANON.get(key, "Info")
 
 def normalize_vulns(vulns):
     """渲染前统一处理漏洞列表。
@@ -462,6 +586,20 @@ def normalize_vulns(vulns):
     seen = set()
     unique = []
     for v in vulns or []:
+        # 2026-10-04：脏数据防护。`enrich_report` 原本自带的循环有
+        # `isinstance(f, dict)` 保护，但 `normalize_vulns` 没有——它此前总是**最后**
+        # 才被调用，脏数据（`None` / 字符串 / 列表）会先被上游过滤掉。
+        # 一旦把它提到 enrichment **入口**（统一口径，见下方回写），
+        # 脏数据就会直接撞上 `v.get(...)` ⇒ AttributeError，报告渲染整块崩掉。
+        #
+        # ⚠️ 这里是**原样保留**而不是丢弃：`enrich_report` 的既有契约是
+        # "跳过 enrich，但保留条目"（`test_finding_schema.py::
+        # test_enrich_report_survives_bad_findings` 断言 `vulnerabilities[2]`
+        # 仍是原索引位置的那个有效 dict）。**静默删除脏数据会让下游按下标取值
+        # 的代码错位**，比带着一个可见的坏条目更危险。
+        if not isinstance(v, dict):
+            unique.append(v)
+            continue
         key = (
             str(v.get('url', '')),
             str(v.get('type', '')),
@@ -478,9 +616,21 @@ def normalize_vulns(vulns):
             v = apply_evidence_schema(dict(v))
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             v = dict(v)
+        # 2026-10-03：渲染前把 severity 归一到标准首字母大写。放在这里是因为
+        # `compact_report` 与 `render_html` **都**先调本函数——一处归一，
+        # summary / 严重性卡片 / Chart.js 图表三处口径从此必然一致。
+        # 缺失 severity 时不补字段（保持既有"不计入任何档"的行为）。
+        if v.get("severity") is not None:
+            v["severity"] = normalize_severity(v["severity"])
         unique.append(v)
 
     def rank(v):
+        # 2026-10-04：`normalize_vulns` 现在会**原样保留**脏数据（见上方注释），
+        # 所以排序键也必须能处理非 dict，否则 `unique.sort(key=rank)` 会崩。
+        # 用 (1, 0) 让坏条目**排到最后**——既不崩，也不会抢占正常漏洞的位置
+        # （真实排序键是 (档位, -cvss)，档位从 0 起，故1 一定更靠后）。
+        if not isinstance(v, dict):
+            return (1, 0.0)
         severity = str(v.get('severity', '')).strip().lower()
         try:
             cvss = float(v.get('cvss') or 0)
@@ -490,7 +640,6 @@ def normalize_vulns(vulns):
 
     unique.sort(key=rank)
     return unique
-
 
 def _truncate_text(value, max_chars: int) -> str:
     """???????????????????????????"""
@@ -503,7 +652,6 @@ def _truncate_text(value, max_chars: int) -> str:
     if max_chars <= len(suffix):
         return text[:max_chars].rstrip()
     return text[: max_chars - len(suffix)].rstrip() + suffix
-
 
 def compact_report(report_data, detail: str = "summary", max_findings: int = 25, max_evidence: int = MAX_EVIDENCE_LENGTH):
     """???????????? CLI/API ???????
@@ -574,7 +722,6 @@ def compact_report(report_data, detail: str = "summary", max_findings: int = 25,
     base["vulnerabilities"] = selected
     return base
 
-
 # ============================================================
 # SP17.4 企业级报告增强（A 线）：
 #   - suggest_remediation：按严重级返回分级修复建议（可单测）
@@ -589,7 +736,6 @@ _REMEDIATION_TIER_TEMPLATES = {
     "low": "观察项：持续评估该风险，定期复核研判并跟踪处置阈值",
 }
 
-
 def suggest_remediation(severity, existing_remediation=""):
     """SP17.4：按严重级返回分级修复建议文本。
 
@@ -603,7 +749,6 @@ def suggest_remediation(severity, existing_remediation=""):
         return existing + "；" + template
     return template
 
-
 def _target_host(url) -> str:
     """从 URL 提取主机名（用于排名目标统计）；无有效主机返回空串。"""
     u = str(url or "").strip()
@@ -611,7 +756,6 @@ def _target_host(url) -> str:
         return ""
     u = u.split("://", 1)[-1]
     return (u.split("/", 1)[0] or "").strip()
-
 
 def build_distribution(findings):
     """SP17.4：按 (type, severity) 交叉统计漏洞分布。
@@ -643,7 +787,6 @@ def build_distribution(findings):
         "ranked_targets": ranked_targets,
     }
 
-
 def enrich_report(report_data):
     """SP17.4：为报告 dict 注入 distribution 与逐条 remediation_tier。
 
@@ -652,7 +795,12 @@ def enrich_report(report_data):
     B1：同时就地补写 finding schema v1 附加键（apply_schema_inplace，纯新增，
     非 dict 条目跳过，保证坏 finding 不阻断报告链路）。
     """
-    vulns = report_data.get("vulnerabilities") or []
+    vulns = normalize_vulns(report_data.get("vulnerabilities") or [])
+    # 2026-10-04：`build_distribution` 的入参改为**去重后**的 vulns。
+    # 它产出的 `distribution.by_severity` 被 HTML 分布图/严重级卡片与 PDF 表格**共用**；
+    # 原先用原始列表 ⇒ 分布图按"含重复"统计，而同一份报告的漏洞明细已按去重后展示，
+    # **图上的数字与明细条目对不上**。在 enrichment 入口统一口径，
+    # 比在每个消费方各自normalize 更根治（漏一处就又是一次口径断裂）。
     report_data["distribution"] = build_distribution(vulns)
     for f in vulns:
         if not isinstance(f, dict):
@@ -661,15 +809,23 @@ def enrich_report(report_data):
             str(f.get("severity") or "").lower(), f.get("remediation")
         )
         apply_schema_inplace(f)
+    # 2026-10-04：把去重结果**回写**到 report_data。
+    # 上面 `normalize_vulns` 内部会 `dict(v)` 复制每一条，所以 `vulns` 是**新列表**，
+    # 对它的 enrich（`remediation_tier` / `apply_schema_inplace`）**不会**反映到
+    # `report_data["vulnerabilities"]` 里的原对象。原先不回写，导致：
+    #   - distribution（去重口径）与 vulnerabilities（原始口径）**同时存在于同一 dict**，
+    #     任何直接读 `report_data["vulnerabilities"]` 的消费方都会拿到未去重、
+    #     且未经 enrich 的数据 ⇒ 口径断裂（这正是 CSV/PDF/基线三处要单独修的原因）。
+    # 回写后，所有消费方默认拿到同一份"已去重 + 已 enrich"的数据，
+    # 个别地方再调normalize_vulns 也只是幂等操作。
+    report_data["vulnerabilities"] = vulns
     return report_data
-
 
 def _is_pending_review(vuln: Dict) -> bool:
     """判定 finding 是否处于“待人工复核”状态（验证层未能 AI 确认但保留）。"""
     text = " ".join(str(vuln.get(k, "")) for k in
                     ("ai_verdict", "confidence", "verification_method"))
     return any(k in text for k in ("待人工复核", "待复核", "已跳过验证", "预算已满"))
-
 
 def render_pending_review_section(vulns: List[Dict]) -> str:
     """渲染“待人工复核”分组：把验证层保留但未 AI 确认的漏洞集中列出，便于人工判别。"""
@@ -700,7 +856,6 @@ def render_pending_review_section(vulns: List[Dict]) -> str:
     parts.append("</ul>")
     return "".join(parts)
 
-
 def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, max_evidence: int = MAX_EVIDENCE_LENGTH):
     """渲染 HTML 报告内容 - 修复：证据截断"""
     import html as html_escape
@@ -718,6 +873,36 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
     low = len([v for v in vulns if v.get('severity') == 'Low'])
     info = len([v for v in vulns if v.get('severity') == 'Info'])
     pending_review = len([v for v in vulns if _is_pending_review(v)])
+
+    # 2026-10-03 修：资产卡片此前读 `report.get('alive')` / `get('high_value')`，
+    # 而报告里**从来没有这两个键**——真实字段是 `alive_assets`（`phases_report.py`
+    # 从 recon 黑洞板 `brief["alive_assets"]` 透传）⇒ 两张卡片**恒为 0**，
+    # 即使扫到几百个存活主机，用户看到的仍是"存活资产 0"。
+    # 全仓 grep 确认：0 处写入 `report["alive"]` / `report["high_value"]`。
+    #数据链已逐环验证：dag/executor.py:198/207 产出 `recon_alive` → :465 读回
+    # `alive` → :491 写入 `brief["alive_assets"]` → phases_report 透传 → 本卡片。
+    _alive_raw = enhanced_report.get("alive_assets")
+    if _alive_raw is None:
+        _alive_raw = enhanced_report.get("alive")   # 兼容外部数据源可能提供的旧键
+    if isinstance(_alive_raw, (list, tuple, set)):
+        alive_count = len(_alive_raw)
+    elif isinstance(_alive_raw, (int, float)):
+        alive_count = int(_alive_raw)               # 旧语义：直接是计数
+    else:
+        alive_count = 0
+    # 2026-10-04：「高价值资产」全仓**无任何数据源**，且本项目未定义该口径
+    # （`ai/v100/narrate.py` 里的 `high_value` 指的是"高价值**漏洞**"= Critical/High，
+    #  与"高价值资产"不是一回事）⇒ 不编数据。要启用需先给出判定口径
+    # （子域归属？关键业务面？），属产品决策。
+    # 但**不能显示 0**：0 在用户眼里是"没有高价值资产"这个**否定结论**，
+    # 而真实状态是"该指标从未定义"这种**未知**，两者渲染成同一个东西必然误读。
+    # ⇒ 区分「真的是 0」与「未启用」，宁可诚实标注也不编数字，
+    #也不单方面删卡片（删不删是产品决策，"要不要诚实标注它没启用"不是）。
+    high_value_count = enhanced_report.get("high_value") or 0
+    _hv_defined = enhanced_report.get("high_value") is not None
+    high_value_display = (
+        str(high_value_count) if _hv_defined
+        else '<span title="本项目未定义「高价值资产」的判定口径，暂不统计">未启用</span>')
 
     # 漏洞类型分布（Chart.js 饼图数据，Top 8）
     import json
@@ -883,8 +1068,8 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
         <p><strong>生成时间:</strong> {enhanced_report.get('scan_time', datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))}</p>
 
         <div class="summary">
-            <div class="summary-card"><div class="number">{enhanced_report.get('alive', 0)}</div>存活资产</div>
-            <div class="summary-card"><div class="number">{enhanced_report.get('high_value', 0)}</div>高价值资产</div>
+            <div class="summary-card"><div class="number">{alive_count}</div>存活资产</div>
+            <div class="summary-card"><div class="number" style="font-size:20px">{high_value_display}</div>高价值资产</div>
             <div class="summary-card"><div class="number">{vuln_count}</div>漏洞总数</div>
             <div class="summary-card"><div class="number" style="color:red">{critical}</div>严重</div>
             <div class="summary-card"><div class="number" style="color:red">{high}</div>高</div>
@@ -1015,7 +1200,6 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
     """
     return html_content
 
-
 def render_type_filter_options(vulns):
     """P2-5: 类型筛选下拉选项（按漏洞类型去重）。"""
     seen = []
@@ -1030,7 +1214,6 @@ def render_type_filter_options(vulns):
         f'<option value="{html_escape.escape(t)}">{html_escape.escape(t)}</option>'
         for t in seen
     )
-
 
 def render_owasp_summary(vulns):
     """P2-5: 报告末尾 OWASP 修复建议汇总表（按漏洞类型去重）。"""
@@ -1067,7 +1250,6 @@ def render_owasp_summary(vulns):
         )
     parts.append('</table>')
     return "".join(parts)
-
 
 def render_review_section(report_data):
     """渲染人工审核清单部分 - 修复：证据截断"""
@@ -1120,7 +1302,6 @@ def render_review_section(report_data):
 
     return ''.join(html_parts)
 
-
 def render_ai_test_guide(clue):
     """渲染 AI 测试指南"""
     ai = clue.get('ai_analysis')
@@ -1147,20 +1328,24 @@ def render_ai_test_guide(clue):
     </details>
     '''
 
-
 def generate_markdown_report(report_data, output_path, detail: str = 'full', max_findings: int = 30, max_evidence: int = MAX_EVIDENCE_LENGTH):
     """生成 Markdown 报告"""
     lines = []
     enrich_report(report_data)  # SP17.4：注入 distribution 与 remediation_tier
-    lines.append(f"# 渗透测试报告 - {report_data.get('target', 'Unknown')}")
+    lines.append(f"# 渗透测试报告 - {md_escape_inline(report_data.get('target', 'Unknown'))}")
     lines.append("")
     lines.append(f"**生成时间**: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    lines.append(f"**目标**: {report_data.get('target', '')}")
+    lines.append(f"**目标**: {md_escape_inline(report_data.get('target', ''))}")
     lines.append("")
     lines.append("## 概览统计")
     lines.append("")
     lines.append(f"- **子域名总数**: {len(report_data.get('subdomains', []))}")
-    lines.append(f"- **存活资产**: {report_data.get('alive', 0)}")
+    _alive_md = report_data.get("alive_assets")
+    if _alive_md is None:
+        _alive_md = report_data.get("alive")
+    _alive_n = (len(_alive_md) if isinstance(_alive_md, (list, tuple, set))
+                else int(_alive_md) if isinstance(_alive_md, (int, float)) else 0)
+    lines.append(f"- **存活资产**: {_alive_n}")   # 2026-10-03：同上，改读真实字段 `alive_assets`
     lines.append(f"- **漏洞总数**: {len(normalize_vulns(report_data.get('vulnerabilities', [])))}")
     lines.append("")
 
@@ -1178,9 +1363,9 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
             if len(evidence) > _ev_max:
                 evidence = evidence[:_ev_max] + "\n... [证据过长，请查看 JSON 报告]"
             lines.append("")
-            lines.append(f"### {vuln_type}")
-            lines.append(f"- **严重性**: {severity}")
-            lines.append(f"- **URL**: {url}")
+            lines.append(f"### {md_escape_inline(vuln_type)}")
+            lines.append(f"- **严重性**: {md_escape_inline(severity)}")
+            lines.append(f"- **URL**: {md_escape_inline(url)}")
             # G 组: 五档证据标记（与 HTML/SARIF 同语义，仅打印为真的档位）
             _ev_flags = []
             if v.get("rule_hit"):
@@ -1196,22 +1381,25 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
             if _ev_flags:
                 lines.append(f"- **证据链路**: {' | '.join(_ev_flags)}")
             lines.append("- **证据**:")
-            lines.append("```")
+            _fence = md_fence(evidence)
+            lines.append(_fence)
             lines.append(evidence)
-            lines.append("```")
+            lines.append(_fence)
             _oob = v.get("oob_evidence")
             if isinstance(_oob, dict) and (_oob.get("ts") or _oob.get("detail")):
                 lines.append("")
                 lines.append("**带外回调证据 (OOB)**:")
-                lines.append(f"- 通道: {_oob.get('channel', 'dns')}")
-                lines.append(f"- 时间: {_oob.get('ts', '')}")
+                lines.append(f"- 通道: {md_escape_inline(_oob.get('channel', 'dns'))}")
+                lines.append(f"- 时间: {md_escape_inline(_oob.get('ts', ''))}")
                 if _oob.get("token"):
-                    lines.append(f"- token: {_oob.get('token')}")
+                    lines.append(f"- token: {md_escape_inline(_oob.get('token'))}")
                 if _oob.get("detail"):
+                    _detail = str(_oob.get("detail"))[:MAX_EVIDENCE_LENGTH]
                     lines.append("- detail:")
-                    lines.append("```")
-                    lines.append(str(_oob.get("detail"))[:MAX_EVIDENCE_LENGTH])
-                    lines.append("```")
+                    _dfence = md_fence(_detail)
+                    lines.append(_dfence)
+                    lines.append(_detail)
+                    lines.append(_dfence)
             _src = str(v.get("source") or "").strip()
             if _src:  # R2-A S2: 单条溯源标记
                 _label, _ = _source_label(_src)
@@ -1229,9 +1417,9 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
         lines.append("")
         lines.append("验证层保留但 AI/技术验证未能 100% 确认，需人工判别是否真实漏洞：")
         for v in pending[:30]:
-            lines.append(f"- **{v.get('type', '未知')}** @ `{v.get('url', '')}` "
-                         f"(参数: {v.get('parameter', '') or '-'}) — "
-                         f"{v.get('ai_verdict', v.get('confidence', ''))}")
+            lines.append(f"- **{md_escape_inline(v.get('type', '未知'))}** @ `{md_escape_inline(v.get('url', ''))}` "
+                         f"(参数: {md_escape_inline(v.get('parameter', '') or '-')}) — "
+                         f"{md_escape_inline(v.get('ai_verdict', v.get('confidence', '')))}")
 
     # R2-A S2: 溯源来源分布段
     _src_counter = {}
@@ -1258,7 +1446,7 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
         lines.append("产物位于报告同目录 `poc/` 子目录，可直接 `python poc_xx.py` 运行复现：")
         lines.append("")
         for a in arts[:30]:
-            lines.append(f"- `{a.get('file', '')}` — {a.get('type', '')} [{a.get('origin', '')}]")
+            lines.append(f"- `{md_escape_inline(a.get('file', ''))}` — {md_escape_inline(a.get('type', ''))} [{md_escape_inline(a.get('origin', ''))}]")
 
     # A8.3：漏报率回归基线段（仅当 REGRESSION_BASELINE 设置）
     reg = _regression_block(report_data)
@@ -1270,9 +1458,6 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
         f.write("\n".join(lines))
 
     logger.info(f"📄 Markdown 报告已保存至 {output_path}")
-
-
-
 
 # ============================================================
 # B5: 高危跨平台可运行 PoC 脚本（不依赖 curl，python 内置库）
@@ -1295,11 +1480,9 @@ def _build_poc_python(vuln: Dict) -> str:
         note=payload or param or url,
     )
 
-
 def urllib_quote(s):
     from urllib.parse import quote as _q
     return _q(s, safe="")
-
 
 _POC_TEMPLATE = """import sys
 import urllib.request
@@ -1327,7 +1510,6 @@ if __name__ == "__main__":
     main()
 """
 
-
 # ============================================================
 # C1.4: PoC 产物落盘 + 报告挂接
 # 每个确认漏洞自动生成可运行 PoC 产物文件（<报告目录>/poc/），报告内附链接。
@@ -1336,7 +1518,6 @@ if __name__ == "__main__":
 # ============================================================
 _POC_GEN = None
 
-
 def _get_poc_generator():
     """惰性单例 POCGenerator（函数内 import，避免模块加载期依赖）。"""
     global _POC_GEN
@@ -1344,7 +1525,6 @@ def _get_poc_generator():
         from vulnclaw.deepsec.poc_generator import POCGenerator
         _POC_GEN = POCGenerator()
     return _POC_GEN
-
 
 def _run_poc_coro(coro):
     """同步报告流程中执行 async PoC 生成；已处于事件循环内时落到独立线程。"""
@@ -1357,7 +1537,6 @@ def _run_poc_coro(coro):
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
         return ex.submit(asyncio.run, coro).result()
 
-
 # 中文漏洞类型 → POCGenerator 模板（真实扫描 type 串为中文，TEMPLATE_MAP 英文键覆盖不到）
 _CN_TYPE_TEMPLATE = [
     ("sql注入", "sqli.py.j2"), ("sql 注入", "sqli.py.j2"), ("sqli", "sqli.py.j2"),
@@ -1366,7 +1545,6 @@ _CN_TYPE_TEMPLATE = [
     ("命令注入", "rce.py.j2"), ("命令执行", "rce.py.j2"),
     ("代码执行", "rce.py.j2"), ("rce", "rce.py.j2"),
 ]
-
 
 def _poc_template_name(vuln: Dict) -> Optional[str]:
     """漏洞类型命中 POCGenerator 静态模板则返回模板名（不走 LLM 路径）。"""
@@ -1383,12 +1561,10 @@ def _poc_template_name(vuln: Dict) -> Optional[str]:
             return tpl
     return None
 
-
 def _safe_poc_stem(idx: int, vuln: Dict) -> str:
     import re as _re
     vtype = _re.sub(r"[^0-9A-Za-z]+", "_", str(vuln.get("type", "vuln"))).strip("_")[:40] or "vuln"
     return "poc_{:02d}_{}".format(idx, vtype)
-
 
 def generate_poc_artifacts(report_data: Dict, base_dir: str, max_artifacts: int = 20) -> List[Dict]:
     """C1.4: 为漏洞生成可运行 PoC 产物文件，并在 finding 上标注相对路径。
@@ -1475,7 +1651,6 @@ def generate_poc_artifacts(report_data: Dict, base_dir: str, max_artifacts: int 
         logger.info(f"[C1.4] PoC 产物 {len(artifacts)} 份已落盘 {poc_dir}")
     return artifacts
 
-
 def _render_poc_artifacts_section(report_data: Dict) -> str:
     """C1.4: HTML 报告中的 PoC 产物清单段（无产物返回空串）。"""
     arts = report_data.get("poc_artifacts") or []
@@ -1494,7 +1669,6 @@ def _render_poc_artifacts_section(report_data: Dict) -> str:
             '<h3 style="margin:0 0 8px;">PoC 产物（C1.4，可运行脚本随报告交付）</h3>'
             '<ul style="margin:0;padding-left:18px;line-height:1.9;">%s</ul></div>') % rows
 
-
 # ============================================================
 # R2-A S2: 漏洞来源溯源可视化（source=param_mining / live:* ）
 # 让"这条洞是从哪条采集/挖掘链路来的"在报告里一眼可见：
@@ -1509,7 +1683,6 @@ _SOURCE_LABELS = {
 }
 _SOURCE_COLORS = {"live": "#0d6efd"}
 
-
 def _source_label(src: str) -> tuple:
     """来源串 → (中文标签, 颜色)。未登记来源按原样展示。"""
     src = str(src or "").strip()
@@ -1519,7 +1692,6 @@ def _source_label(src: str) -> tuple:
         chan = src.split(":", 1)[1]
         return f"实时采集 · {chan}", _SOURCE_COLORS["live"]
     return f"来源 {src}", "#6c757d"
-
 
 def _source_badge(vuln: Dict) -> str:
     """单条 finding 的溯源徽标（无 source 字段返回空串）。"""
@@ -1531,7 +1703,6 @@ def _source_badge(vuln: Dict) -> str:
     return (f'<br><span style="display:inline-block;margin:4px 0;padding:2px 8px;'
             f'border-radius:10px;background:{color};color:#fff;font-size:12px;">'
             f'溯源: {_html_escape.escape(label)}</span>')
-
 
 def _render_source_attribution_section(vulns: List[Dict]) -> str:
     """R2-A S2: 来源汇总段（各来源检出数与占比）。全部无 source 时返回空串。"""
@@ -1562,7 +1733,6 @@ def _render_source_attribution_section(vulns: List[Dict]) -> str:
             f'共 {total} 条发现带来源标记（参数挖掘 / 实时采集补测链路）</p>'
             '<ul style="margin:0;padding-left:18px;line-height:1.9;">'
             f'{"".join(rows)}</ul></div>')
-
 
 # ============================================================
 # B5/H2: SARIF 2.1.0 输出（持续集成/DevSecOps 消费）
@@ -1631,7 +1801,6 @@ def generate_sarif(report_data: Dict, out_path: str = "") -> Dict:
         logger.info("[SARIF] 已输出至 %s", out_path)
     return sarif
 
-
 def _sarif_level(severity: str) -> str:
     sev = str(severity).lower()
     if sev in ("critical", "high"):
@@ -1639,7 +1808,6 @@ def _sarif_level(severity: str) -> str:
     if sev == "medium":
         return "warning"
     return "note"
-
 
 def _sarif_graphs(report_data: dict) -> dict:
     """SP4: E1 攻击图 -> SARIF 2.1.0 run.graphs + graphTraversals。
@@ -1694,7 +1862,6 @@ def _sarif_graphs(report_data: dict) -> dict:
         })
     return {"graphs": graphs, "traversals": traversals}
 
-
 # ============================================================
 # B5/H3: 代码级修复片段（按漏洞类型给最小加固示例）
 # ============================================================
@@ -1709,7 +1876,6 @@ def build_fix_snippet(vuln: Dict) -> str:
     if not code:
         code = _FIX_SNIPPETS["default"]
     return code
-
 
 _FIX_SNIPPETS = {
     "sql": "# 参数化查询（禁止字符串拼接）\ncur = db.execute('SELECT * FROM users WHERE id = ?', (user_id,))",
@@ -1729,8 +1895,6 @@ _FIX_SNIPPETS = {
     "deserialization": "对不可信输入禁用 native 反序列化，改用安全格式(如 JSON schema 校验)或加签名",
     "default": "# 依据具体漏洞类型，参考 OWASP ASVS / WSTG 给出针对性加固代码",
 }
-
-
 
 def _render_lifecycle_block(report: Dict) -> str:
     """SP10.3: 治理台账视角——按生命周期（新增/持续/已修复）分组渲染。无数据返回空串。"""
@@ -1763,7 +1927,6 @@ def _render_lifecycle_block(report: Dict) -> str:
     return ('<div style="background:#fff8f0;border:1px solid #f0d9c0;border-radius:8px;padding:12px;margin:16px 0;">'
             '<h3 style="margin:0 0 8px;">漏洞治理台账（SP10）</h3>%s%s</div>') % (chips, fixed_html)
 
-
 # ============================================================
 # B5/H4: 两次扫描结果 diff（新增/已修复/持续存在）
 # ============================================================
@@ -1795,7 +1958,6 @@ def diff_reports(baseline: Dict, current: Dict) -> Dict:
         },
     }
 
-
 # ============================================================
 # SP17.4.3: 商业交付导出 - CSV / PDF 双格式（A 线）
 #   - export_csv: findings 明细导出 CSV（UTF-8 BOM，Excel 友好），纯 stdlib
@@ -1807,7 +1969,6 @@ _CSV_COLUMNS = (
     "source", "remediation_tier", "remediation",
 )
 
-
 def export_csv(report_data, path):
     """SP17.4.3: 把 findings 明细导出为 CSV，返回写入的绝对路径。
 
@@ -1816,7 +1977,10 @@ def export_csv(report_data, path):
     """
     import csv
     enrich_report(report_data)
-    findings = report_data.get("vulnerabilities", []) or []
+    # 2026-10-04：跨格式口径统一。CSV 导出原先用**原始**列表，而 HTML/Markdown/
+    # SARIF/JSON 走 `normalize_vulns()`（去重）⇒ 同一份交付物里CSV 会**多出重复行**，
+    # 客户拿 CSV 做统计/排序时与 HTML 对不上。
+    findings = normalize_vulns(report_data.get("vulnerabilities", []) or [])
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=_CSV_COLUMNS)
         writer.writeheader()
@@ -1827,14 +1991,12 @@ def export_csv(report_data, path):
             })
     return os.path.abspath(path)
 
-
 def _export_pdf_weasyprint(report_data, path):
     """weasyprint 后端：直接复用 render_html 的 HTML 字符串转 PDF。"""
     from weasyprint import HTML
     html_content = render_html(report_data)
     HTML(string=html_content).write_pdf(path)
     return os.path.abspath(path)
-
 
 def _export_pdf_reportlab(report_data, path):
     """reportlab 后端：单页 PDF（标题/统计摘要/简易表格），不做复杂排版。"""
@@ -1844,7 +2006,7 @@ def _export_pdf_reportlab(report_data, path):
     from reportlab.platypus import (Paragraph, SimpleDocTemplate, Spacer,
                                     Table, TableStyle)
     enrich_report(report_data)
-    vulns = report_data.get("vulnerabilities", []) or []
+    vulns = normalize_vulns(report_data.get("vulnerabilities", []) or [])
     by_severity = (report_data.get("distribution") or {}).get("by_severity") or {}
     styles = getSampleStyleSheet()
     doc = SimpleDocTemplate(path, pagesize=landscape(A4))
@@ -1879,7 +2041,6 @@ def _export_pdf_reportlab(report_data, path):
     doc.build(story)
     return os.path.abspath(path)
 
-
 def export_pdf(report_data, path):
     """SP17.4.3: 导出单页 PDF，返回写入绝对路径或 None。
 
@@ -1897,7 +2058,6 @@ def export_pdf(report_data, path):
         return None
     logger.warning("[SP17.4.3] 未安装 weasyprint/reportlab，跳过 PDF 导出（可选依赖缺失）")
     return None
-
 
 __all__ = [
     "suggest_remediation",

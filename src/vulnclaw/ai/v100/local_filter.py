@@ -33,8 +33,8 @@ class LocalFilter:
         }
 
         # 从 settings 读取阈值
-        self._min_interval = getattr(settings, 'filter_min_interval', 10)
-        self._skip_threshold = getattr(settings, 'filter_skip_threshold', 50)
+        self._min_interval = settings.filter_min_interval
+        self._skip_threshold = settings.filter_skip_threshold
 
         # 静态资源扩展名
         self._static_extensions = {

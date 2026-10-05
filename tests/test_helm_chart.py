@@ -241,10 +241,17 @@ def test_kubectl_dry_run_when_available():
     if not kubectl:
         pytest.skip("环境无 kubectl，跳过 kustomize 解析验证（kubectl apply -k 需真实集群/CLI）")
     # 离线第一关：kustomize 渲染（纯客户端，不需要任何集群）
-    render = subprocess.run(
-        [kubectl, "kustomize", K8S_DIR],
-        capture_output=True, text=True, timeout=120,
-    )
+    try:
+        render = subprocess.run(
+            [kubectl, "kustomize", K8S_DIR],
+            capture_output=True, text=True, timeout=120,
+        )
+    except OSError as exc:
+        # 2026-09-30 修（实测）：`shutil.which("kubectl")` 能命中，但本环境下真正执行会
+        # 抛 `OSError: [WinError 50] 不支持该请求`（同源错误见本机 safe-delete 钩子）
+        # ⇒ 原来的"无 kubectl 才跳过"判定过窄，把"**存在却执行不了**"判成了产品缺陷。
+        # 本用例的意图是"kubectl 可用时验证 kustomize 能渲染"，故执行受限同样属环境跳过。
+        pytest.skip(f"kubectl 存在但无法执行（环境/平台限制）: {exc}")
     assert render.returncode == 0, f"kubectl kustomize 渲染失败:\n{render.stderr}"
     assert "kind:" in render.stdout, "kustomize 渲染输出不含任何资源（kustomization.yaml 未生效）"
 

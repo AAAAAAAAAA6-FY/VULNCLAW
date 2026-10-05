@@ -381,9 +381,10 @@ class ScanContext:
         links_count = sum(len(v) for v in self.url_graph.values() if isinstance(v, set))
         params_count = sum(len(v) for v in self.param_index.values() if isinstance(v, set))
         return {
-            # 2026-09-18 修复（F601）：此处原键名也是 "total_urls"，与下方 self.total_urls 重复
-            # ⇒ 后者覆盖前者，len(self._responses) 的值被静默丢弃。改名为语义准确的
-            # responses_count（新增键，不改变任何既有读取方的行为）。
+            # 见 docs/records/incidents/2026-09-18-duplicate-key-and-all-lint-fixes.md ——
+            #   此处原键名也是 "total_urls"，与下方 self.total_urls 重复 ⇒ 后者覆盖前者、
+            #   len(self._responses) 的值被静默丢弃（F601）。改名 responses_count（新增键，
+            #   不改变任何既有读取方的行为）。
             "responses_count": len(self._responses),
             "links_count": links_count,
             "params_count": params_count,

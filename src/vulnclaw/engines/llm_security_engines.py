@@ -82,7 +82,7 @@ class LLMInjectionEngine(BaseEngine):
     async def _probe_endpoint(self, endpoint: str, session) -> Optional[Dict]:
         payload = json.dumps({"messages": [{"role": "user", "content": PROBE_CONTENT}]})
         headers = {"Content-Type": "application/json"}
-        timeout = int(getattr(settings, "timeout", 30) or PROBE_TIMEOUT)
+        timeout = int(settings.timeout or PROBE_TIMEOUT)
         try:
             resp = await async_post(
                 endpoint, data=payload, headers=headers, session=session,
@@ -226,7 +226,7 @@ class LLMAgentInjectionEngine(BaseEngine):
             "message": instr,
         })
         headers = {"Content-Type": "application/json"}
-        timeout = min(int(getattr(settings, "timeout", 30) or self.PROBE_TIMEOUT),
+        timeout = min(int(settings.timeout or self.PROBE_TIMEOUT),
                       self.PROBE_TIMEOUT)
         try:
             resp = await async_post(endpoint, data=payload, headers=headers,
@@ -282,7 +282,7 @@ class LLMAgentInjectionEngine(BaseEngine):
             "text": f"{marker} injected",
         })
         headers = {"Content-Type": "application/json"}
-        timeout = min(int(getattr(settings, "timeout", 30) or self.PROBE_TIMEOUT),
+        timeout = min(int(settings.timeout or self.PROBE_TIMEOUT),
                       self.PROBE_TIMEOUT)
         try:
             resp = await async_post(endpoint, data=doc, headers=headers,

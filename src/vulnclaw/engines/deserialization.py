@@ -208,7 +208,7 @@ class DeserializationEngine(BaseEngine):
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         import asyncio  # H.2: top3 热路径线程池隔离——纯 CPU 子函数走 to_thread 不阻塞事件循环
         findings: List[Dict] = []
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
         logger.info(f"[Deserialization] 检测反序列化特征 (CWE-502): {target}")
 
         parsed = urlparse(target)
@@ -311,7 +311,7 @@ class DeserializationEngine(BaseEngine):
         stacks = self._detect_stack(normal_resp[1] if normal_resp else "")
         if not stacks:
             stacks = ['java', 'php', 'python']
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
 
         from vulnclaw.core.scanner import safe_request
         for payload, desc, tech in self._select_payloads(stacks):

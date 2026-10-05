@@ -633,25 +633,7 @@ class HostHeaderEngine(BaseEngine):
                     'recommendation': '验证 Host 头值，防止重定向劫持'
                 }
 
-            if self._is_host_in_urls(text, malicious_host):
-                return {
-                    'url': target,
-                    'type': 'Host 头注入-链接篡改',
-                    'severity': 'Medium',
-                    'host': malicious_host,
-                    'evidence': f'响应中的 URL 包含注入的 Host 头值: {malicious_host}',
-                    'recommendation': '使用相对路径或固定域名生成 URL'
-                }
-
-            if status == 200 and malicious_host in text:
-                return {
-                    'url': target,
-                    'type': 'Host 头注入-内容篡改',
-                    'severity': 'Medium',
-                    'host': malicious_host,
-                    'evidence': f'响应内容包含注入的 Host 头值: {malicious_host}',
-                    'recommendation': '不要将 Host 头值直接用于内容生成'
-                }
+            # 见 docs/records/incidents/2026-09-30-host-header-dead-branches.md —— 此处原有「链接篡改」（要求 _is_host_in_urls）与「内容篡改」（要求 malicious_host in text）两个分支**恒不可达**：_is_host_reflected 的实现就是 `host in text`，这两个条件都是它的真子集 ⇒ 走到这里必然已 return。其语义已被「Host 头注入-反射」完全覆盖，故删除，避免后续维护被误导。
 
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self.log_debug(f"Host 头测试失败 {malicious_host}: {e}")
@@ -696,16 +678,6 @@ class HostHeaderEngine(BaseEngine):
         encoded_host = host.replace('.', '%2e')
         if encoded_host in text:
             return True
-
-        return False
-
-    def _is_host_in_urls(self, text: str, host: str) -> bool:
-        url_pattern = r'https?://[^"\'\s<>]+'
-        urls = re.findall(url_pattern, text)
-
-        for url in urls:
-            if host in url:
-                return True
 
         return False
 
@@ -1424,7 +1396,7 @@ class CachePoisonEngine(BaseEngine):
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         findings = []
         urlparse(target)
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
 
         logger.info(f"🔗 开始缓存投毒检测: {target}")
 
@@ -1532,7 +1504,7 @@ class CachePoisonEngine(BaseEngine):
         normal_text: str,
         session
     ) -> Optional[Dict]:
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
         try:
             # 第一阶段：带注入头请求（期望缓存Miss）
             headers = {header_name: header_value}
@@ -1604,7 +1576,7 @@ class CachePoisonEngine(BaseEngine):
     ) -> List[Dict]:
         findings = []
         urlparse(url)
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
 
         static_exts = ["css", "js", "png", "jpg", "svg", "ico", "txt", "pdf", "html", "json"]
 
@@ -1643,7 +1615,7 @@ class CachePoisonEngine(BaseEngine):
         session
     ) -> List[Dict]:
         findings = []
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
 
         # 准确率修复：探测值必须"独特"——旧版 ("normal", "1") 的 "1"
         # 几乎出现在任何 HTML 页面（httpbin 主页即误报），且缺少基线对比。

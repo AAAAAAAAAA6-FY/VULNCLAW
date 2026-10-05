@@ -29,7 +29,10 @@ from yarl import URL  # 🔧 修复：aiohttp.CookieJar.update_cookies 的 respo
 
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
-from vulnclaw.core.utils import resolve_burp_cookies_path
+from vulnclaw.core.utils import (  # noqa: E402
+    register_session, resolve_burp_cookies_path, _get_cookie_file_path,
+    encode_cookie_store, decode_cookie_store, _atomic_write_json,
+)
 
 
 
@@ -233,6 +236,18 @@ class SessionManager:
             "User-Agent": settings.user_agent,
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "en-US,en;q=0.9",
+            # 2026-09-25：指纹型 WAF 对抗——补齐真实浏览器全套请求头（薄头会被判脚本直接 429）。
+            "Accept-Encoding": "gzip, deflate, br",
+            "Connection": "keep-alive",
+            "Upgrade-Insecure-Requests": "1",
+            "Sec-Fetch-Site": "same-origin",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-User": "?1",
+            "Sec-Fetch-Dest": "document",
+            "Sec-CH-UA": '"Chromium";v="121", "Not(A:Brand";v="24", "Google Chrome";v="121"',
+            "Sec-CH-UA-Mobile": "?0",
+            "Sec-CH-UA-Platform": '"Windows"',
+            "Priority": "u=0, i",
         }
 
         self.auto_refresh: bool = True
@@ -241,7 +256,7 @@ class SessionManager:
         # 2026-09-08: 60s -> settings.CONN_COOKIE_RELOAD_INTERVAL（默认 15s），
         # 登录态自动保鲜更快生效（Burp 桥同步 -> 文件 -> 会话加载）。
         self._cookie_reload_interval = int(
-            getattr(settings, "cookie_reload_interval", 15) or 15
+            settings.cookie_reload_interval or 15
         )
         self._last_reload_time = 0
         self._cookie_file_mtime = 0
@@ -368,6 +383,14 @@ class SessionManager:
             logger.debug(f"🔑 角色 {role} 添加 Token: {list(token_dict.keys())}")
 
         # connector / ClientSession 已在上方 "loop_ok 分支 / 临时 loop 分支" 统一构造
+        # 2026-09-19：角色会话被**就地覆盖**时（多目标/多账号扫描同一进程内重复注册
+        # 同名角色，如 default / ins:*），旧会话变成无人引用的孤儿 → aiohttp
+        # `ClientSession.__del__` 报 "Unclosed client session"（每站收尾必出）。
+        # 只登记"已被顶替、确认无人再使用"的旧会话；**当前**会话仍由本类 close_all()
+        # 管理（不登记，避免同进程内后续扫描拿到已关闭的角色会话）。
+        _prev = self.sessions.get(role)
+        if _prev is not None and _prev is not session:
+            register_session(_prev)
         self.sessions[role] = session
         self.cookie_jars[role] = jar
 
@@ -437,6 +460,24 @@ class SessionManager:
 
         # 推进偏移（无论有无变更，已读行不重复消费）
         self._bridge_stream_pos = fsize
+        # 同步到目标专属 Cookie 文件（权威落点）：使下一轮/读取方立即拿到最新认证态。
+        # 见 docs/records/incidents/2026-09-24-cookie-reload-source.md —— 此前只依赖 legacy ~/burp_cookies.json，桥里已更新的凭证在下一轮又退回去（reload 源收口）。
+        try:
+            for _d, _creds in found.items():
+                if _d in ("_meta",):
+                    continue
+                _pf = _get_cookie_file_path(_d)
+                _existing: Dict[str, str] = {}
+                if _pf.exists():
+                    try:
+                        with open(_pf, "r", encoding="utf-8") as _f:
+                            _existing = decode_cookie_store(json.load(_f)) or {}
+                    except Exception:  # noqa: BLE001
+                        _existing = {}
+                _existing.update(_creds)
+                _atomic_write_json(_pf, encode_cookie_store(_existing))
+        except Exception as _e:  # noqa: BLE001
+            logger.debug(f"per-domain cookie 同步失败（非致命）: {_e}")
         if not found:
             return False
 
@@ -536,6 +577,11 @@ class SessionManager:
             updated = False
             for domain, creds in all_cookies.items():
                 if not isinstance(creds, dict):
+                    continue
+                # `_meta` 等以 `_` 开头的键是 cookie 文件**自身的元数据**（由
+                # `_sync_bridge_auth_cookies_to_file` 写入），不是域名 —— 静默跳过。
+                # 修因：原实现把它当域名判无效，每 15s 刷一条"纯 TLD"告警（噪声）。
+                if str(domain).startswith("_"):
                     continue
                 if not _is_valid_cookie_domain(domain):
                     logger.warning(f"⚠️ 跳过无效 Cookie 域名: '{domain}'（纯 TLD）")
@@ -700,6 +746,22 @@ class SessionManager:
                 else:
                     self.sessions[role]._default_headers[k] = v
             self.tokens[role] = new_creds['tokens']
+
+    def apply_role_to_shared_session(self, session, role: str) -> bool:
+        """2026-09-25：把某角色的 Cookie 注入到共享会话（用于 429 时切换身份，
+        逃避按单账户累积的限流/封禁）。无该角色 / 无 Cookie / 异常时静默返回 False，
+        绝不破坏现有登录态。"""
+        try:
+            if session is None or role not in self.cookies:
+                return False
+            cookies = self.cookies.get(role) or {}
+            if not cookies:
+                return False
+            cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
+            session._default_headers["Cookie"] = cookie_str
+            return True
+        except Exception:  # noqa: BLE001 - 轮换失败绝不影响主流程
+            return False
 
     # ============================================================
     # 多角色请求对比
@@ -917,7 +979,13 @@ class SessionManager:
                     if cookies:
                         self.cookie_manager.add_cookies_sync(norm_host, cookies)
                         valid_count += 1
-                    if tokens:
+                    # 见 docs/records/incidents/2026-09-21-cookie-only-no-role-registered.md ——
+                    #   原实现**只有 `tokens` 非空才 `add_session` 注册角色** ⇒ 纯 Cookie 凭证
+                    #   （Burp 导出的绝大多数就是纯 Cookie）只写进 cookie_manager、`self.sessions`
+                    #   始终为空 ⇒ `get_roles()` 返回 `[]` ⇒ IDOR-双会话差分线整条跳过
+                    #   （实测 3 个域名凭证加载成功、却一条越权检测都没跑）。故**只要有 Cookie
+                    #   或 Token 就注册角色**（角色名 `burp_<host>`）。
+                    if cookies or tokens:
                         safe_domain = norm_host.replace('.', '_')[:30] or "unknown"
                         role_name = f"burp_{safe_domain}"
                         self.add_session(
@@ -926,6 +994,19 @@ class SessionManager:
                             token_dict=tokens or None,
                             domain=norm_host
                         )
+                        logger.info(f"👥 已注册角色 {role_name}（cookies={len(cookies)} tokens={len(tokens)}）")
+                        # 见 docs/records/incidents/2026-09-22-auth-material-archived.md ——
+                        #   认证素材薄弱时**必须显式告警**：此前静默继续，用户无从得知"本轮实为
+                        #   匿名/壳级扫描"（实测 pornbox 只剩 `boxsessid` 1 键 ⇒ 所有引擎都打在
+                        #   3496B 兜底壳上：零检出 + 误报；只有 15 键完整 Cookie 才 302 拿真页）。
+                        if len(cookies) < 3 and not tokens:
+                            logger.warning(
+                                "🔐 [认证态] %s 仅 %d 个 Cookie（<3）⇒ 极可能是**未登录/兜底壳**态，"
+                                "认证类引擎（IDOR / 越权 / 业务逻辑）与依赖真实页面的引擎结果不可信。"
+                                "恢复办法：用 Burp 内置浏览器登录目标并浏览几个页面（桥会记录完整 Cookie），"
+                                "或写 `_runtime_cache/cookies/<域>.json`。",
+                                norm_host, len(cookies),
+                            )
 
                 logger.info(f"✅ 从 Burp 插件加载了 {valid_count} 个域名的凭证（已过滤无效域名）")
                 self.start_background_reload()

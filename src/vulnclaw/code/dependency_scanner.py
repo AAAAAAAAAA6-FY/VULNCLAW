@@ -15,7 +15,7 @@ import os
 from typing import List, Dict
 
 from vulnclaw.core.logger import logger
-from vulnclaw.core.utils import get_tool_path
+from vulnclaw.core.utils import get_tool_path, kill_subprocess_on_timeout
 
 
 # --- 支持的依赖文件模式 ---
@@ -144,6 +144,7 @@ class DependencyScanner:
         cwd: str = None,
     ) -> List[Dict]:
         """执行扫描工具并标准化结果。"""
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -175,8 +176,15 @@ class DependencyScanner:
             return normalizer(raw_json)
 
         except asyncio.TimeoutError:
+            # 2026-10-04：wait_for 超时不杀子进程 ⇒ pip-audit / npm audit 继续在后台
+            # 解析整棵依赖树（孤儿进程）；取消路径（阶段 timebox / Ctrl+C）同理，
+            # 且 `except FileNotFoundError` 捕不到 CancelledError。
+            await kill_subprocess_on_timeout(process)
             logger.warning(f"⚠️ [DependencyScanner] {tool_name} 超时 ({self.timeout}s)")
             return []
+        except asyncio.CancelledError:
+            await kill_subprocess_on_timeout(process)
+            raise
         except FileNotFoundError:
             logger.warning(f"⚠️ [DependencyScanner] {tool_name} 未安装，跳过")
             return []

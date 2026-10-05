@@ -28,6 +28,7 @@ class AsyncExecutor:
     def __init__(self, max_concurrent: int = 50, timeout: int = 10):
         self._session: Optional[aiohttp.ClientSession] = None
         self._semaphore = asyncio.Semaphore(max_concurrent)
+        self._max_concurrent = max_concurrent
         self._timeout = timeout
         self._running_processes = []  # 跟踪子进程
         # ===== 修复：添加异步锁保护 =====
@@ -42,7 +43,7 @@ class AsyncExecutor:
             if self._session is None or self._session.closed:
                 connector = aiohttp.TCPConnector(
                     ssl=False,
-                    limit=self._semaphore._value,
+                    limit=self._max_concurrent,
                     force_close=True
                 )
                 self._session = aiohttp.ClientSession(
@@ -122,6 +123,15 @@ class AsyncExecutor:
         except PermissionError as e:
             logger.error(f"❌ 权限不足: {cmd[0]} - {e}")
             return -1, "", f"PermissionError: {e}"
+        except asyncio.CancelledError:
+            # 2026-10-04：取消路径必须单独处理。`except Exception` **捕不到**
+            # CancelledError（Py3.8 起继承 BaseException）⇒ 子进程继续在后台跑，
+            # 而 `finally` 又把它从 `_running_processes` 摘掉 ⇒ 不仅漏进程，
+            # 连 `close()` 的兜底清理都够不着（泄漏 + 丢追踪双重失效）。
+            # 裸 raise 保持取消语义不变。
+            if proc:
+                await self._kill_process_tree(proc)
+            raise
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"❌ 命令执行异常: {e}")
             if proc:

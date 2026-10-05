@@ -1,7 +1,7 @@
 # G.1/组 D fixture：业务逻辑漏洞（check 型）正反例。
 # 引擎判定：金额/数量/角色/状态/订单/优惠券类参数的关键分支（_check_payment_amount /
 # _check_qty_overflow / _check_param_pollution 等）发现篡改/绕过信号。
-module: vulnclaw.engines.input_engines
+module: vulnclaw.engines.input_business_engines
 class: BusinessLogicEngine
 engine: business_logic
 
@@ -61,7 +61,10 @@ cases:
       /order:
         status: 200
         body: '{"total":0,"discount":90,"coupon_applied":"FREE","pollution_test":"echoed by server","note":"both parameter values were processed"}'
-    evidence_contains: "优惠券"
+    # 2026-09-30 修正：本 case 投的 param=discount 属 PAYMENT_AMOUNT_PARAMS（非 COUPON_PARAMS），
+    # 实际命中的是「支付金额篡改(负数)」分支；「优惠券」分支的证据只能由
+    # business_coupon_abuse（param=coupon）覆盖，故此处按实际分支证据原文修正。
+    evidence_contains: "金额参数 discount 篡改为 -1"
     reproduction: "curl -s 'http://127.0.0.1:8080/order?discount=FREE'  # 超优惠/0元折扣绕过原价，服务端应用异常折扣"
 
   - id: business_skip_payment_step
@@ -91,3 +94,220 @@ cases:
         body: '{"total":90,"discount":10,"applied":true}'
     evidence_contains: ""
     reproduction: ""
+
+  # ===== 2026-09-30 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：business_logic 8 个 type
+  # 分支仅 4 个正例）=====
+  # 隔离手法：check() 会按固定顺序跑多个 _check_* 并只返回**最高危的一条**，
+  # 因此每个正例都让 param 只落进目标分支的参数表（见 input_engines.py 的
+  # PAYMENT_AMOUNT/ROLE/STATUS/ORDER/COUPON/BATCH/QTY 常量），其它分支自然为空。
+
+  - id: business_role_privilege_escalation
+    method: check
+    expect: positive
+    # 覆盖"业务逻辑-权限提升(管理员)"分支：_check_role_bypass 的 admin_score>=2 判据
+    # （响应里出现 >=2 个管理特征词：dashboard/admin/config…）；param 必须不在
+    # PAYMENT_AMOUNT/STATUS/ORDER/COUPON/BATCH/QTY 表内，且原值不是 admin/root
+    url: http://127.0.0.1:8080/account?role=user
+    param: role
+    parsed_query: "role=user"
+    normal_resp: [200, '{"role":"user"}', {}]
+    responses:
+      /account:
+        status: 200
+        body: '<html><title>Admin Dashboard</title><nav>admin config</nav></html>'
+    evidence_contains: "个管理特征"
+    reproduction: "curl -s 'http://127.0.0.1:8080/account?role=admin'  # 低权用户改 role=admin，响应出现 3 个管理特征词（dashboard/admin/config）"
+
+  - id: business_role_json_is_admin
+    method: check
+    expect: positive
+    # 覆盖"业务逻辑-权限提升(JSON)管理员"分支：admin_score<2 但正文含 `"is_admin": true`
+    # （注意与上一条互斥——特征词 >=2 时会先被上一条吃掉）
+    url: http://127.0.0.1:8080/account?role=user
+    param: role
+    parsed_query: "role=user"
+    normal_resp: [200, '{"role":"user"}', {}]
+    responses:
+      /account:
+        status: 200
+        body: '{"status":"ok","is_admin": true}'
+    evidence_contains: "响应返回管理员权限字段"
+    reproduction: "curl -s 'http://127.0.0.1:8080/account?role=admin'  # 响应直接回显 \"is_admin\": true → 客户端可写权限字段"
+
+  - id: business_order_idor
+    method: check
+    expect: positive
+    # 覆盖"业务逻辑-订单枚举(IDOR)"分支：_check_order_enumeration 对数字 ID 做 ±offset
+    # 变异；响应须是**不同**的另一份订单且含 order/invoice 等关键词
+    url: http://127.0.0.1:8080/api/orders?order_id=1000
+    param: order_id
+    parsed_query: "order_id=1000"
+    normal_resp: [200, '{"order_id":1000}', {}]
+    responses:
+      /api/orders:
+        status: 200
+        body: '{"order_id":999,"invoice":"INV-999","customer":"victim","total":42,"status":"shipped"}'
+    evidence_contains: "返回不同订单信息"
+    reproduction: "curl -s 'http://127.0.0.1:8080/api/orders?order_id=999'  # 改订单号即拿到他人订单 → 越权遍历"
+
+  - id: business_batch_operation_bypass
+    method: check
+    expect: positive
+    # 覆盖"业务逻辑-批量操作越权(全部)"分支：_check_batch_operation 用 all/* /逗号ID 等
+    # 批量 payload，响应回含 deleted/updated/success/processed 且长度 > 50 即命中
+    url: http://127.0.0.1:8080/api/users?ids=1
+    param: ids
+    parsed_query: "ids=1"
+    normal_resp: [200, '{"ids":1}', {}]
+    responses:
+      /api/users:
+        status: 200
+        body: '{"result":"success","message":"bulk delete processed for all selected records"}'
+    evidence_contains: "批量操作参数"
+    reproduction: "curl -s 'http://127.0.0.1:8080/api/users?ids=all'  # 单请求传 all 即批量生效 → 批量越权"
+
+  - id: business_param_pollution
+    method: check
+    expect: positive
+    # 覆盖"业务逻辑-参数污染"分支：_check_param_pollution 追加同名第二值 pollution_test，
+    # 响应回显该 marker 即判定后端同时处理两个值。param 必须**不在**任何业务参数表内
+    # （否则会先被更危的 High/Critical 分支占据返回值），靠 URL 命中 /checkout 过业务门禁
+    url: http://127.0.0.1:8080/checkout?page=2
+    param: page
+    parsed_query: "page=2"
+    normal_resp: [200, '{"page":2}', {}]
+    responses:
+      /checkout:
+        status: 200
+        body: '{"page":"2","pollution_test":"echoed","note":"both values processed by backend"}'
+    evidence_contains: "被重复添加"
+    reproduction: "curl -s 'http://127.0.0.1:8080/checkout?page=2&page=pollution_test'  # 同名参数两值均被后端处理"
+
+  - id: business_coupon_abuse
+    method: check
+    expect: positive
+    # 覆盖"业务逻辑-优惠券滥用({desc})"分支：param 必须落在 COUPON_PARAMS
+    # （coupon/voucher/promo/discount_code/gift_card/redeem_code）才进 _check_coupon_abuse。
+    # ⚠️ 上面的既有正例 business_price_bypass_coupon 用的是 param=discount，而 discount 属于
+    # PAYMENT_AMOUNT_PARAMS ⇒ 它实际命中的是"支付金额篡改"（Critical 优先返回），
+    # 声明 evidence「优惠券」在被测链路上拿不到（strict-evidence 口径会判未覆盖）。
+    # 本条用真正的券码参数隔离该分支。
+    url: http://127.0.0.1:8080/coupon?coupon=SAVE10
+    param: coupon
+    parsed_query: "coupon=SAVE10"
+    normal_resp: [200, '{"coupon":"SAVE10","applied":false}', {}]
+    responses:
+      /coupon:
+        status: 200
+        body: '{"coupon":"TEST","applied":true,"discount":10,"total":90}'
+    evidence_contains: "优惠券"
+    reproduction: "curl -s 'http://127.0.0.1:8080/coupon?coupon=FREE'  # 任意券码被接受并返回折扣信息 → 优惠券滥用/0元购"
+
+  # ---------- scan 型分支（scan() 里的 _scan_flow_bypass / _scan_race_conditions /
+  # _scan_cloud_vulns / _scan_state_machine / _param_explorer）----------
+  # 注意：scan() 的 mock 只按 URL 子串命中，故每个正例**只**让目标分支需要的路径命中，
+  # 其余路径一律 404（避免误触发别的分支）；_run_case 用 `scan(target, None)` 调用，
+  # 无法传 kwargs，max_paths / enable_ai 等均取默认。
+
+  - id: business_flow_bypass_success_page
+    method: scan
+    expect: positive
+    # 覆盖"业务逻辑-流程绕过(成功页)"：_scan_flow_bypass 直接访问 base+成功页路径，
+    # 200 且正文含 success/thank/complete 等成功标志、不含 login/sign in 即命中
+    target: http://127.0.0.1:8080/shop
+    responses:
+      /success:
+        status: 200
+        body: "<html><body><h1>Payment complete</h1><p>Thank you! Your transaction was successful.</p></body></html>"
+    evidence_contains: "无需前置流程即可访问"
+    reproduction: "curl -s 'http://127.0.0.1:8080/payment/success'  # 未走下单/支付流程即可直达成功页"
+
+  - id: business_race_stock_oversell
+    method: scan
+    expect: positive
+    # 覆盖"业务逻辑-竞态条件(库存超卖)"：target 命中 RACE_KEYWORDS("order") 后并发 10 次 POST，
+    # 成功 >=2 次即报（并发真实下单 → 可能超卖）
+    target: http://127.0.0.1:8080/order
+    responses: {}
+    post_responses:
+      /order:
+        status: 200
+        body: '{"order_id":1,"status":"created","stock":1}'
+    evidence_contains: "可能超卖"
+    reproduction: "for i in $(seq 1 10); do curl -s -X POST 'http://127.0.0.1:8080/order' -H 'Content-Type: application/json' --data '{\"product_id\":\"1\",\"quantity\":1}' & done; wait  # 10 并发下单全部成功 → 库存超卖"
+
+  - id: business_race_coupon_reuse
+    method: scan
+    expect: positive
+    # 覆盖"业务逻辑-竞态条件(优惠券重复使用)"：target 含 coupon/redeem 时并发 10 次提交同一券码，
+    # 响应含 success >=2 次即命中
+    target: http://127.0.0.1:8080/redeem
+    responses: {}
+    post_responses:
+      /redeem:
+        status: 200
+        body: '{"success":true,"message":"coupon applied to your order"}'
+    evidence_contains: "同一优惠券"
+    reproduction: "for i in $(seq 1 10); do curl -s -X POST 'http://127.0.0.1:8080/redeem' -H 'Content-Type: application/json' --data '{\"coupon_code\":\"TEST\"}' & done; wait  # 同一券码并发 10 次全部核销成功"
+
+  - id: business_cloud_metadata_ssrf
+    method: scan
+    expect: positive
+    # 覆盖"云元数据泄露-{厂商}"：_scan_cloud_vulns 对 url 型参数逐个追加云 IMDS 端点，
+    # 200 且正文含 ami-id/instance-id/security-credentials 且长度 > 50 即命中
+    target: http://127.0.0.1:8080/fetch?url=http://example.com
+    responses:
+      /fetch:
+        status: 200
+        body: "ami-id: i-0abcdef1234567890\ninstance-id: i-0abcdef1234567890\nsecurity-credentials: web-role"
+    evidence_contains: "通过 SSRF 访问"
+    reproduction: "curl -s 'http://127.0.0.1:8080/fetch?url=http://169.254.169.254/latest/meta-data/'  # 参数可控 URL 直通云元数据 → 泄露实例凭证"
+
+  - id: business_s3_bucket_public
+    method: scan
+    expect: positive
+    # 覆盖"S3存储桶公开"：目标正文出现 {bucket}.s3.{region}.amazonaws.com 时，
+    # 引擎回访 https://{bucket}.s3.amazonaws.com/，响应含 ListBucketResult/Key 即命中
+    target: http://127.0.0.1:8080/index.html
+    responses:
+      /index.html:
+        status: 200
+        body: '<html><body><img src="https://acme-assets.s3.us-east-1.amazonaws.com/logo.png"></body></html>'
+      s3.amazonaws.com:
+        status: 200
+        body: '<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>acme-assets</Name><Key>backup.zip</Key></ListBucketResult>'
+    evidence_contains: "可公开列出"
+    reproduction: "curl -s 'https://acme-assets.s3.amazonaws.com/'  # 未授权即可 ListBucket → 存储桶公开"
+
+  - id: business_state_machine_bypass
+    method: scan
+    expect: positive
+    # 覆盖"状态机绕过-{state}"：query 含 STATUS_PARAMS 时，从 pending 直接跳 paid/completed…
+    # 只要 200 且正文含目标状态或 success 即命中（无中间校验）
+    target: http://127.0.0.1:8080/checkout?status=pending
+    responses:
+      /checkout:
+        status: 200
+        body: '{"status":"paid","message":"payment success"}'
+    evidence_contains: "直接跳转"
+    reproduction: "curl -s 'http://127.0.0.1:8080/checkout?status=paid'  # pending 订单直接改 paid，跳过支付流程"
+
+  - id: business_param_explorer_discovery
+    method: scan
+    expect: positive
+    # 覆盖"参数探索发现"：_param_explorer 从响应 HTML 的 <input name=...> 与 JS/JSON 键
+    # 里抽取隐藏参数，发现即产出 Info 级 finding
+    target: http://127.0.0.1:8080/search
+    responses:
+      /search:
+        status: 200
+        body: '<html><body><form><input name="debug_mode" type="hidden"><input name="internal_flag" value="1"></form></body></html>'
+    evidence_contains: "发现隐藏参数"
+    reproduction: "curl -s 'http://127.0.0.1:8080/search' | grep -o 'name=\"[^\"]*\"'  # 表单暴露 debug_mode/internal_flag 等未文档化参数"
+
+  # 未覆盖分支（**不可 fixture 化**，非本文件遗漏）：
+  #   `业务逻辑-2FA绕过`：该分支必须先 await SpaFingerprintDetector.detect()，而 fixture 运行时
+  #     session 恒为 None（benchmark `_run_case` 传 None）⇒ detect() 内部 `self.session.get`
+  #     抛 AttributeError，外层 `except Exception: continue` 吞掉 ⇒ 受保护页恒被跳过，分支在
+  #     **基准环境内**不可达（真实扫描有 session，可达）。需 benchmark 支持注入 session 才能补。
+  #   `业务逻辑-AI流程异常`：_ai_flow_analysis 依赖扫描上下文 + LLM 调用，离线 fixture 无此通道。

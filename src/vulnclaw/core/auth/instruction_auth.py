@@ -28,6 +28,7 @@ from typing import Dict, Optional
 from urllib.parse import urljoin
 
 from vulnclaw.config import PROJECT_CACHE_DIR
+from vulnclaw.config.settings import settings
 from vulnclaw.core.auth.auto_login import HAS_PLAYWRIGHT, auto_login_and_get_cookie
 from vulnclaw.core.instructions import Acct, Instruction
 from vulnclaw.core.logger import logger
@@ -123,7 +124,10 @@ async def _http_form_login(
     async with httpx.AsyncClient(
         follow_redirects=True,
         timeout=15,
-        verify=False,
+        # 2026-10-04：原硬编码 verify=False。默认仍为 False（自签靶机是本项目主场景），
+        # 但 VULNCLAW_TLS_VERIFY=1 可开启严格校验——此路径**提交用户名密码**，
+        # 校验关闭时凭证可被中间人截获，故提交前会显式告警。
+        verify=bool(settings.tls_verify),
         headers={"User-Agent": "Mozilla/5.0 (VULNCLAW)"},
         transport=transport,
     ) as client:
@@ -155,6 +159,12 @@ async def _http_form_login(
                 data[i["name"]] = username
             else:  # hidden 及其它：保留页面默认值（如 CSRF token）
                 data[i["name"]] = i.get("value", "")
+
+        # 2026-10-04：提交**凭证**前显式告知证书校验状态（此前硬编码 verify=False 且静默）。
+        # 账号密码会经此信道传输，校验关闭时可被中间人截获。
+        if not bool(settings.tls_verify):
+            logger.warning("证书校验已关闭（VULNCLAW_TLS_VERIFY=1 可开启）："
+                           "本次表单登录凭证可被中间人截获，仅在授权测试环境使用")
 
         try:
             if form["method"] == "get":

@@ -243,3 +243,45 @@ def test_collect_idor_candidates():
 def test_collect_idor_candidates_empty():
     assert phases_taskgen._collect_idor_candidates(
         {"crawled_endpoints": ["https://x.test/about"]}, "https://x.test/") == []
+
+
+def test_collect_idor_candidates_accepts_dict_pool():
+    """回归（2026-09-21 事故）：端点池元素是 `{"url","params"}` 字典时也必须产出候选。
+
+    生产实况：recon 同源爬虫 / deep-recon 合流 / taskgen 补爬写入的都是字典形态，而
+    `_collect_idor_candidates` 原来只按 `isinstance(u, str)` 过滤 ⇒ 一旦爬虫有结果，
+    本线恒 0 候选（实测日志 `[IDOR-双会话] 无带 ID 参数的候选端点，跳过`，
+    3 个可用身份白装 = 多账号能力形同虚设）。
+    """
+    brief = {"crawled_endpoints": [
+        {"url": "https://x.test/profile?id=101", "params": ["id"]},
+        {"url": "https://x.test/static/app.js", "params": []},
+        {"url": "https://x.test/order?order_id=abc&page=2", "params": ["order_id", "page"]},
+    ]}
+    out = phases_taskgen._collect_idor_candidates(brief, "https://x.test/")
+    params = sorted(set(p for _, p, _ in out))
+    assert "id" in params and "order_id" in params
+
+
+def test_merge_endpoints_keeps_burp_pool_and_unifies_form():
+    """回归：端点池**只合并不覆盖**、输出统一字典形态、同端点参数取并集。
+
+    事故现场：`_recon` 同源爬虫用 `brief["crawled_endpoints"] = _eps` **整体赋值**，把
+    Burp 历史吸收已入池的端点（实测 `端点入池 +117`）整批丢掉；且写入侧形态不一
+    （Burp 写裸字符串、爬虫写字典）⇒ 只认字符串的消费方（IDOR/不变量/竞态/探针/playbook）
+    全线拿 0 候选。本测试锁死"合并 + 字典形态 + 参数并集"三条契约。
+    """
+    from vulnclaw.core.utils import merge_endpoints
+
+    burp = [{"url": "https://x.test/model/7/view?id=7", "params": ["id"]}]
+    crawler = [{"url": "https://x.test/", "params": []},
+               {"url": "https://x.test/login", "params": []}]
+    pool = merge_endpoints(burp, crawler)
+    urls = [e["url"] for e in pool]
+    assert all(isinstance(e, dict) and e.get("url") for e in pool), pool
+    assert "https://x.test/model/7/view?id=7" in urls, "Burp 端点不得被爬虫结果覆盖"
+    assert len(urls) == 3, pool
+    # 归一后同一端点的两种写法 → 合并为一条、参数并集
+    dup = merge_endpoints([{"url": "https://A.test/x?id=1", "params": ["id"]}],
+                          [{"url": "https://a.test/x?uid=2", "params": ["uid"]}])
+    assert len(dup) == 1 and dup[0]["params"] == ["id", "uid"], dup

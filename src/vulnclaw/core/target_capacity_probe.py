@@ -115,17 +115,18 @@ def compute_adaptive_budget(pending: int, worker: Optional[int] = None,
     与 scan 外层预算同源调用，保证 内层 < 外层。
     """
     if worker is None:
-        worker = int(get_safe_concurrency() or getattr(_default_settings, "orchestrator_max_concurrent", 10))
+        worker = int(get_safe_concurrency() or _default_settings.orchestrator_max_concurrent)
     if rt_ms is None:
         _c = get_capacity()
         rt_ms = (_c.avg_rt_ms if (_c and _c.probed) else 200.0)
     if per_task_s is None:
-        per_task_s = float(getattr(_default_settings, "attack_per_task_s", 4.0))
+        per_task_s = float(_default_settings.attack_per_task_s)
     # rt 比率下限 0.5：单任务耗时由 AI 验证主导，极快目标（本地靶机 rt~3ms）不应把
-    # 单任务成本压到趋近 0，否则预算被算小 → 攻击阶段被地板截断（实测检出率 20% 根因之一）
+    # 单任务成本压到趋近 0，否则预算被算小 → 攻击阶段被地板截断
+    # （见 docs/records/incidents/2026-09-21-attack-budget-truncation.md；实测检出率 20% 根因之一）
     _t = per_task_s * max(rt_ms / 200.0, 0.5)
     _needed = (max(int(pending), 0) * _t / max(int(worker), 1)) * safety
-    _lo = float(floor if floor is not None else getattr(_default_settings, "attack_node_budget", 500.0))
+    _lo = float(floor if floor is not None else _default_settings.attack_node_budget)
     _v = max(_needed, _lo)
     if cap is not None:
         _v = min(_v, float(cap))
@@ -144,11 +145,11 @@ async def run_capacity_probe(target: str, *, settings: Any = None,
     任何失败都只会产生 probed=False 的结果，绝不 re-raise 影响主流程。
     """
     cfg = settings if settings is not None else _default_settings
-    if not getattr(cfg, "enable_target_probe", True):
+    if not cfg.enable_target_probe:
         r = CapacityResult(probed=False)
         set_capacity(target, r)
         return r
-    timeout_s = float(getattr(cfg, "target_probe_timeout_s", 45) or 45)
+    timeout_s = float(cfg.target_probe_timeout_s or 45)
     try:
         return await asyncio.wait_for(
             _run_impl(target, cfg=cfg, send_one=send_one), timeout=timeout_s
@@ -167,7 +168,7 @@ async def _run_impl(target: str, *, cfg: Any, send_one: Optional[Callable]) -> C
         # 探测专属独立会话直连：天然绕过 _global_rate_limit，不污染共享会话与 LLM 限流桶
         async with aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(ssl=False, limit=8, enable_cleanup_closed=True),
-            timeout=aiohttp.ClientTimeout(total=float(getattr(cfg, "timeout", 15) or 15)),
+            timeout=aiohttp.ClientTimeout(total=float(cfg.timeout or 15)),
         ) as sess:
             send_one = _make_default_send(cfg, sess)
             prober = _Prober(target, send_one, cfg)
@@ -183,20 +184,20 @@ async def _run_impl(target: str, *, cfg: Any, send_one: Optional[Callable]) -> C
 # 默认发送器（独立会话直连 + scope/代理校验）
 # ============================================================
 def _make_default_send(cfg: Any, session: aiohttp.ClientSession) -> Callable:
-    ua = (getattr(cfg, "user_agent", None) or "").strip() or \
-        (getattr(_default_settings, "user_agent", None) or "").strip() or \
+    ua = (cfg.user_agent or "").strip() or \
+        (_default_settings.user_agent or "").strip() or \
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36"
 
     async def send_one(target: str, qps: Optional[float] = None) -> ProbeSample:
-        timeout = float(getattr(cfg, "timeout", 15) or 15)
-        max_body = int(getattr(cfg, "target_probe_max_body", 65536) or 65536)
-        proxy = getattr(cfg, "proxy", None) or getattr(_default_settings, "proxy", None)
+        timeout = float(cfg.timeout or 15)
+        max_body = int(cfg.target_probe_max_body or 65536)
+        proxy = cfg.proxy or _default_settings.proxy
         parsed = urllib.parse.urlparse(target)
         if parsed.hostname and parsed.hostname.lower() in ("127.0.0.1", "localhost"):
             proxy = None  # 与 core/utils._http_request 行为一致：本机地址强制不走代理
         # E5.1 scope 硬约束（未配置则放行，兼容旧行为）
-        scope = (getattr(cfg, "allowed_scope", "") or "").strip() or \
-            (getattr(_default_settings, "allowed_scope", "") or "").strip()
+        scope = (cfg.allowed_scope or "").strip() or \
+            (_default_settings.allowed_scope or "").strip()
         if scope:
             try:
                 from vulnclaw.core.http_client import url_in_scope, ScopeGuardError
@@ -294,9 +295,9 @@ class _Prober:
 
     # ---- 2) 渐进加压 ----
     async def _progressive(self) -> float:
-        levels = getattr(self.cfg, "target_probe_levels", None) or [2.0, 4.0, 8.0, 16.0]
-        duration = float(getattr(self.cfg, "target_probe_duration_s", 1.0) or 1.0)
-        ok_ratio = float(getattr(self.cfg, "target_probe_ok_ratio", 0.95) or 0.95)
+        levels = self.cfg.target_probe_levels or [2.0, 4.0, 8.0, 16.0]
+        duration = float(self.cfg.target_probe_duration_s or 1.0)
+        ok_ratio = float(self.cfg.target_probe_ok_ratio or 0.95)
         last_ok = 0.0
         cur = 0.0
         for level in levels:
@@ -342,8 +343,8 @@ class _Prober:
 
     # ---- 3) 短突发确认 ----
     async def _burst(self, safe_qps: float) -> None:
-        mult = float(getattr(self.cfg, "target_probe_burst_multiplier", 2.5) or 2.5)
-        burst_dur = float(getattr(self.cfg, "target_probe_burst_duration_s", 0.5) or 0.5)
+        mult = float(self.cfg.target_probe_burst_multiplier or 2.5)
+        burst_dur = float(self.cfg.target_probe_burst_duration_s or 0.5)
         qps = safe_qps * mult
         n = max(2, min(20, round(burst_dur * qps)))
         interval = (burst_dur / n) if burst_dur > 0 and n > 0 else 0.0
@@ -371,13 +372,13 @@ class _Prober:
 
     # ---- 4) 收口 ----
     def _finalize(self, raw_qps: float) -> None:
-        cap_qps = float(getattr(self.cfg, "target_probe_qps_cap", 50) or 50)
-        cap_cc = int(getattr(self.cfg, "target_probe_concurrency_cap", 64) or 64)
-        factor = float(getattr(self.cfg, "target_probe_safety_factor", 0.7) or 0.7)
+        cap_qps = float(self.cfg.target_probe_qps_cap or 50)
+        cap_cc = int(self.cfg.target_probe_concurrency_cap or 64)
+        factor = float(self.cfg.target_probe_safety_factor or 0.7)
         r = self.result
         if raw_qps <= 0:
             # 首档即降级：取最低档为原始值，仍走安全系数但下沉下限
-            levels = getattr(self.cfg, "target_probe_levels", None) or [2.0]
+            levels = self.cfg.target_probe_levels or [2.0]
             raw_qps = min(float(x) for x in levels)
             if r.signal == "":
                 r.signal = "floor"

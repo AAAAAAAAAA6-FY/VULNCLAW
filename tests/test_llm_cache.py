@@ -9,17 +9,84 @@
 #   3) 默认关闭：use_cache=False（默认）时即便相同 prompt 也每次都打 Provider
 #   4) TTL 过期：缓存条目超时被视作 miss，重新打 Provider 并刷新
 #   5) Prompt 压缩：超长 prompt 被压成含关键三元组行的精简版；短 prompt 原样返回
+#   6) 有界缓存是**真 LRU**：命中刷新"最近使用"位置，超限逐出最久未使用的 key
+#      （修复前实现为按插入顺序的 FIFO，且一次性切掉一半）
 #
 # 全部离线：通过 monkeypatch LLMClient._call_model_once 避免真实 API 调用。
 # 语义缓存是 LLMClient 类级共享结构，每个用例前清理以保证隔离。
 
 import asyncio
+import hashlib
 import time
-
-import pytest
+from collections import OrderedDict
 from unittest.mock import AsyncMock
 
+import pytest
+
 from vulnclaw.ai.core import LLMClient
+
+
+# ==================================================================
+# 供应商内容审核规避：prompt 敏感词等长掩码（2026-09-19）
+# ==================================================================
+class TestPromptScrub:
+    """`scrub_provider_terms` 语义钉子。
+
+    事故形态（真扫实证 2026-09-19 23:44）：成人站目标的页面正文进 prompt 后被供应商
+    内容审核拦下（智谱 `400 code 1301 contentFilter`）⇒ 该批 AI 调用整体失败、引擎降级
+    为"保留规则结果"⇒ AI 确认率下降。出口处做等长掩码以降低触发率。
+    """
+
+    def test_masks_terms_keeping_length(self):
+        from vulnclaw.core.utils import scrub_provider_terms
+
+        src = "analvids porn Pornhub escort"
+        out, hits = scrub_provider_terms(src)
+        assert len(out) == len(src), "必须等长掩码（保留长度/位置信息）"
+        assert hits == 4, f"应命中 4 处（含 pornhub 的 porn 子串），实际 {hits}"
+        assert "analvids" not in out.lower() and "porn" not in out.lower()
+        assert "hub" in out.lower(), "只掩命中子串，词尾其余部分保留"
+
+    def test_security_terms_and_payloads_untouched(self):
+        """安全术语与 payload 是判定依据，绝不能被掩（否则直接制造漏报）。"""
+        from vulnclaw.core.utils import scrub_provider_terms
+
+        for src in (
+            "SQL injection payload <script>alert(1)</script> ../../etc/passwd union select",
+            "XSS reflected DOM clobbering SSRF JWT IDOR LFI RCE",
+            "https://www.example.com/api/v1/users?id=1 302 text/html",
+        ):
+            out, hits = scrub_provider_terms(src)
+            assert hits == 0 and out == src, f"误伤安全术语: {src} -> {out}"
+
+    def test_extra_terms_and_short_term_ignored(self):
+        from vulnclaw.core.utils import scrub_provider_terms
+
+        out, hits = scrub_provider_terms("BRANDNAME here", ["brandname"])
+        assert hits == 1 and "BRANDNAME" not in out and "*" * 9 in out
+        assert scrub_provider_terms("ab ab", ["ab"])[1] == 0, "过短词应被忽略（误伤率太高）"
+
+    def test_idempotent_and_non_string(self):
+        from vulnclaw.core.utils import scrub_provider_terms
+
+        out, _ = scrub_provider_terms("analvids page")
+        assert scrub_provider_terms(out)[1] == 0, "二次脱敏不应再命中"
+        assert scrub_provider_terms("") == ("", 0)
+        assert scrub_provider_terms(None) == (None, 0)
+
+    @pytest.mark.asyncio
+    async def test_llm_client_applies_scrub_at_exit(self, monkeypatch):
+        """出口接线：`_call_model_once` 必须在发请求前掩码（否则改了函数没人用）。"""
+        import pathlib
+        src = (pathlib.Path(__file__).resolve().parents[1]
+               / "src" / "vulnclaw" / "ai" / "core.py").read_text(encoding="utf-8")
+        assert "scrub_provider_terms" in src, "LLM 出口未接入脱敏"
+        assert "llm_prompt_scrub" in src, "开关未被读取（死配置）"
+
+
+# 2026-10-04：原文件在此处（两个测试类的拼接处）另有一组 import
+# （hashlib/time/OrderedDict/pytest/AsyncMock/LLMClient），违反 E402 且 `pytest`
+# 与文件顶部重复。现已合并到文件顶部——纯位置调整，导入对象与顺序语义不变。
 
 
 def _reset_shared_state() -> None:
@@ -298,3 +365,185 @@ def test_compress_prompt_long_keeps_key_lines():
     assert "engine=nuclei" in compressed
     # 无关填充行不应被逐行保留
     assert "无关填充行 1999" not in compressed
+
+
+# ---- 有界缓存逐出策略：真 LRU（修复"注释写 LRU、实现是 FIFO"） ----
+def _semantic_key(prompt: str, system: str = "sys",
+                  models=("test-model",), temperature: float = 0.1) -> str:
+    """复刻 ask() 的缓存 key 口径，用于断言"到底哪个 key 被逐出"。"""
+    norm = " ".join(prompt.split())
+    norm_sys = " ".join((system or "").split())
+    model_hint = "+".join(sorted(models)) or "default"
+    return hashlib.sha256(
+        f"{model_hint}||{norm_sys}||{norm}||t={temperature}".encode("utf-8")
+    ).hexdigest()
+
+
+def test_lru_evicts_least_recently_used_not_oldest_inserted():
+    """真 LRU：填满后**被访问过的老 key 不得被逐出**，逐出的必须是"最久未访问"的那条。
+
+    修复前实现按插入顺序（FIFO）且一次切掉一半（`items()[-max//2:]`）：
+    本例里缓存会只剩最后 1 条，k1/k3 全丢 —— 该断言集合能明确区分两种实现。
+    """
+    client = _make_client()
+    orig_max = LLMClient._semantic_cache_max
+    LLMClient._semantic_cache_max = 3
+    try:
+        assert isinstance(LLMClient._semantic_cache, OrderedDict), \
+            "有界 LRU 必须用 OrderedDict 才能维护「最近使用」顺序"
+
+        for p in ("lru-p1", "lru-p2", "lru-p3"):
+            asyncio.run(client.ask(p, system="sys", use_cache=True, models=["test-model"]))
+        assert len(LLMClient._semantic_cache) == 3
+        k1, k2, k3 = (_semantic_key(p) for p in ("lru-p1", "lru-p2", "lru-p3"))
+        assert list(LLMClient._semantic_cache) == [k1, k2, k3], "队首=最久未使用"
+
+        # 再访问最老的 k1 → 命中（不打 Provider）且被移到队尾（最近使用）
+        asyncio.run(client.ask("lru-p1", system="sys", use_cache=True, models=["test-model"]))
+        assert client._call_model_once.call_count == 3
+        assert list(LLMClient._semantic_cache) == [k2, k3, k1]
+
+        # 写入第 4 条 → 超上限 → 逐出队首（最久未使用的 k2），k1 必须活着
+        asyncio.run(client.ask("lru-p4", system="sys", use_cache=True, models=["test-model"]))
+        k4 = _semantic_key("lru-p4")
+        assert len(LLMClient._semantic_cache) == 3
+        assert set(LLMClient._semantic_cache) == {k1, k3, k4}
+        assert k2 not in LLMClient._semantic_cache, "最久未使用的 key 应被逐出"
+        assert k1 in LLMClient._semantic_cache, "刚访问过的老 key 不得被逐出"
+
+        # 端到端复核：p1 仍命中（不再打 Provider），p2 已被逐出（要重新打 Provider）
+        calls = client._call_model_once.call_count
+        asyncio.run(client.ask("lru-p1", system="sys", use_cache=True, models=["test-model"]))
+        assert client._call_model_once.call_count == calls, "p1 应仍命中缓存"
+        asyncio.run(client.ask("lru-p2", system="sys", use_cache=True, models=["test-model"]))
+        assert client._call_model_once.call_count == calls + 1, "p2 应已被逐出"
+    finally:
+        LLMClient._semantic_cache_max = orig_max
+
+
+def test_ttl_expired_entries_purged_before_lru_eviction():
+    """TTL 逻辑不变：超限裁剪前先清过期项，过期条目不得挤掉有效条目。"""
+    client = _make_client()
+    orig_max = LLMClient._semantic_cache_max
+    LLMClient._semantic_cache_max = 2
+    try:
+        for p in ("exp-p1", "exp-p2"):
+            asyncio.run(client.ask(p, system="sys", use_cache=True, models=["test-model"]))
+        assert len(LLMClient._semantic_cache) == 2
+
+        # 模拟 1h TTL 到点：两条都改成过期时间戳
+        stale = time.time() - 9999
+        for p in ("exp-p1", "exp-p2"):
+            LLMClient._semantic_cache[_semantic_key(p)] = (stale, "stale")
+
+        # 写入第 3 条：3 > max(2) → 两条过期项被清 → 无需逐出有效条目
+        asyncio.run(client.ask("exp-p3", system="sys", use_cache=True, models=["test-model"]))
+
+        assert len(LLMClient._semantic_cache) == 1
+        assert set(LLMClient._semantic_cache) == {_semantic_key("exp-p3")}
+    finally:
+        LLMClient._semantic_cache_max = orig_max
+
+
+def test_cache_stats_shape_and_counters_after_hit_and_miss():
+    """get_cache_stats() 键名与语义保持兼容：hits/misses/hit_rate/size/ttl_seconds。"""
+    client = _make_client()
+
+    asyncio.run(client.ask("stats-p1", system="sys", use_cache=True, models=["test-model"]))
+    asyncio.run(client.ask("stats-p1", system="sys", use_cache=True, models=["test-model"]))
+    asyncio.run(client.ask("stats-p2", system="sys", use_cache=True, models=["test-model"]))
+
+    stats = LLMClient.get_cache_stats()
+    assert set(stats.keys()) == {"hits", "misses", "hit_rate", "size", "ttl_seconds"}
+    assert stats["hits"] == 1
+    assert stats["misses"] == 2
+    assert stats["hit_rate"] == round(1 / 3, 4)
+    assert stats["size"] == 2
+    assert stats["size"] == len(LLMClient._semantic_cache)
+    assert stats["ttl_seconds"] == LLMClient._semantic_cache_ttl
+
+
+# ==================================================================
+# 429 限流退避头解析（Retry-After）
+# ==================================================================
+class TestRetryAfterHeader:
+    """`Retry-After` 解析钉子。
+
+    事故形态：`Retry-After` 按 RFC 9110 **允许是 HTTP-date**（也可为任意非数字串），
+    原实现是裸转换 `int(resp.headers.get('Retry-After', 30))`，后果有两条：
+      ① 非数字 ⇒ ValueError 逃出 429 分支 ⇒ 跳过 `_last_rate_limit_time` 置位
+        （全局限流冷却失效、持续重打压限流端点），且上层收到的是 ValueError
+        而非"限流"语义，无法按限流退避；
+      ② 解析出的值**无上界**直喂 `asyncio.sleep` ⇒ 外部端点回一个
+        `Retry-After: 99999999` 就能把整轮扫描挂死（资源问题，不是崩溃）。
+    现语义：解析失败回落 30s；合法 ASCII 数字钳制到 <=300s。
+    """
+
+    @staticmethod
+    def _make_client():
+        from vulnclaw.ai.core import TokenBudget
+
+        c = LLMClient(
+            provider="test", api_key="k", models=["m1"], api_base="http://x",
+            budget=TokenBudget(max_total_tokens=10 ** 9, max_rounds=10 ** 6),
+        )
+        c._semaphore = asyncio.Semaphore(1)
+        c._session = None
+        return c
+
+    @staticmethod
+    def _patch_429(monkeypatch, retry_after):
+        """把 session 换成恒返 429 的假响应，并捕获 sleep 时长。"""
+        c = TestRetryAfterHeader._make_client()
+
+        class _Resp:
+            status = 429
+            headers = {} if retry_after is None else {"Retry-After": retry_after}
+
+        class _CM:
+            async def __aenter__(self):
+                return _Resp()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        class _Session:
+            def post(self, *a, **k):
+                return _CM()
+
+        monkeypatch.setattr(c, "_get_session", AsyncMock(return_value=_Session()))
+        # 全局限流冷却是类级状态：必须清零，否则第 2 个用例进来会先补一次冷却 sleep 污染断言
+        monkeypatch.setattr(LLMClient, "_last_rate_limit_time", 0)
+        slept = []
+
+        async def _fake_sleep(seconds):
+            slept.append(seconds)
+
+        monkeypatch.setattr("vulnclaw.ai.core.asyncio.sleep", _fake_sleep)
+        return c, slept
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("raw, expected", [
+        ("Wed, 21 Oct 2015 07:28:00 GMT", 30),   # RFC 9110 HTTP-date 形态
+        ("N/A", 30),
+        ("", 30),
+        ("-5", 30),
+        ("1e400", 30),
+        ("120", 120),
+        ("  120  ", 120),
+        ("99999999", 300),                        # 上界钳制：外部头不得挂死扫描
+    ])
+    async def test_retry_after_is_parsed_and_clamped(self, monkeypatch, raw, expected):
+        c, slept = self._patch_429(monkeypatch, raw)
+        with pytest.raises(RuntimeError, match="Rate limited"):
+            await c._call_model_once("m1", "hi", "", 0.7, 100)
+        assert slept == [expected], f"Retry-After={raw!r} 应退避 {expected}s，实得 {slept}"
+        assert slept[0] <= 300, "外部 Retry-After 不得把扫描挂死"
+
+    @pytest.mark.asyncio
+    async def test_non_numeric_retry_after_still_sets_cooldown(self, monkeypatch):
+        """差异断言：解析失败**也必须**走到置位冷却那行，否则限流冷却整体失效。"""
+        c, _ = self._patch_429(monkeypatch, "Wed, 21 Oct 2015 07:28:00 GMT")
+        with pytest.raises(RuntimeError, match="Rate limited"):
+            await c._call_model_once("m1", "hi", "", 0.7, 100)
+        assert LLMClient._last_rate_limit_time > 0, "HTTP-date 形态曾让限流冷却整体失效"

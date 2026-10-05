@@ -1,5 +1,5 @@
 engine: crlf
-module: vulnclaw.engines.input_engines
+module: vulnclaw.engines.input_header_engines
 class: CRLFEngine
 name: CRLF 注入（响应特征匹配）
 description: |

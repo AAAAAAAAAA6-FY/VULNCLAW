@@ -1,7 +1,7 @@
 # CORS fixture（正反例）。
 # 说明：mock（benchmark._make_fake_async_get）已支持 headers 字段，
 # CORSEngine.check 依据响应头 Access-Control-* 判定，正例靠 ACAO: * 表达。
-module: vulnclaw.engines.input_engines
+module: vulnclaw.engines.input_header_engines
 class: CORSEngine
 engine: cors
 
@@ -80,3 +80,107 @@ cases:
       /cors-safe:
         status: 200
         body: "<html><body>ok</body></html>"
+
+  # ===== 2026-09-29 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：cors 9 个 type
+  # 分支此前仅 4 个正例，其中 3 个都只覆盖 check() 的「CORS 端点发现」）=====
+  # 目标：每个 finding.type 至少一条正例证明判定分支可达（防回归静默失效）。
+  # 均走 scan（CORSEngine.scan → test_cors_config / test_origin_reflection / test_preflight），
+  # mock 的 async_options 与 async_get 同一份 responses（benchmark._run_case 会一并打桩）。
+  # 各用例只留一个缺陷特征、其余配齐 ⇒ 分支可达性可单独归因。
+  - id: cors_positive_wildcard_config
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cors-wild
+    responses:
+      /cors-wild:
+        status: 200
+        headers:
+          Access-Control-Allow-Origin: "*"
+        body: "<html><body>ok</body></html>"
+    evidence_contains: "Access-Control-Allow-Origin: * 允许任意域名跨域访问"
+    reproduction: "curl -sS -i -H 'Origin: https://evil.com' 'http://127.0.0.1:8080/cors-wild'  # ACAO 为通配符（无 ACA-Credentials）→ 命中「CORS 通配符配置」(Medium)"
+
+  - id: cors_positive_wildcard_with_credentials
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cors-wild-cred
+    responses:
+      /cors-wild-cred:
+        status: 200
+        headers:
+          Access-Control-Allow-Origin: "*"
+          Access-Control-Allow-Credentials: "true"
+        body: "<html><body>ok</body></html>"
+    evidence_contains: "Access-Control-Allow-Origin: * 且 Access-Control-Allow-Credentials: true，允许凭证跨域"
+    reproduction: "curl -sS -i -H 'Origin: https://evil.com' 'http://127.0.0.1:8080/cors-wild-cred'  # 通配符 + 允许凭据 → 命中「CORS 通配符 + 凭证允许」(Critical)"
+
+  - id: cors_positive_origin_reflected
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cors-reflect
+    responses:
+      # ATTACKER_ORIGINS[:5] 的第 1 个：ACAO 恒等于它 ⇒ 循环到第 1 个 Origin 即 `acao == origin`
+      /cors-reflect:
+        status: 200
+        headers:
+          Access-Control-Allow-Origin: "https://evil-test-123456.com"
+        body: "<html><body>ok</body></html>"
+    evidence_contains: "Access-Control-Allow-Origin 反射了攻击者域名 https://evil-test-123456.com"
+    reproduction: "curl -sS -i -H 'Origin: https://evil-test-123456.com' 'http://127.0.0.1:8080/cors-reflect' | grep -i 'access-control-allow-origin'  # ACAO 原样反射 Origin → 命中「CORS Origin 反射」(High，带凭据则 Critical)"
+
+  - id: cors_positive_origin_partial_reflect
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cors-partial
+    responses:
+      # acao 含攻击者域名特征但不等值（"https://evil.com" 是它的子串）⇒ 走部分反射分支
+      /cors-partial:
+        status: 200
+        headers:
+          Access-Control-Allow-Origin: "https://evil.com.evil.com"
+        body: "<html><body>ok</body></html>"
+    evidence_contains: "Access-Control-Allow-Origin 包含攻击者域名特征: https://evil.com.evil.com"
+    reproduction: "curl -sS -i -H 'Origin: https://evil.com' 'http://127.0.0.1:8080/cors-partial' | grep -i 'access-control-allow-origin'  # 白名单按后缀匹配（evil.com.evil.com 含 evil.com 子串）→ 命中「CORS Origin 部分反射」(Medium)"
+
+  - id: cors_positive_allow_all_methods
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cors-preflight-methods
+    responses:
+      # 预检（OPTIONS）返回 200 ⇒ supports_preflight；ACA-Methods 含 * ⇒ allow_all_methods
+      /cors-preflight-methods:
+        status: 200
+        headers:
+          Access-Control-Allow-Methods: "*"
+        body: "<html><body>ok</body></html>"
+    evidence_contains: "Access-Control-Allow-Methods: * 允许任意 HTTP 方法"
+    reproduction: "curl -sS -i -X OPTIONS -H 'Origin: https://test.example.com' -H 'Access-Control-Request-Method: GET' 'http://127.0.0.1:8080/cors-preflight-methods'  # 预检允许任意方法 → 命中「CORS 允许所有方法」(Medium)"
+
+  - id: cors_positive_allow_all_headers
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cors-preflight-headers
+    responses:
+      /cors-preflight-headers:
+        status: 200
+        headers:
+          Access-Control-Allow-Headers: "*"
+        body: "<html><body>ok</body></html>"
+    evidence_contains: "Access-Control-Allow-Headers: * 允许任意请求头"
+    reproduction: "curl -sS -i -X OPTIONS -H 'Origin: https://test.example.com' -H 'Access-Control-Request-Headers: Content-Type' 'http://127.0.0.1:8080/cors-preflight-headers'  # 预检允许任意请求头 → 命中「CORS 允许所有头」(Low)"
+
+  - id: cors_positive_max_age_too_long
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cors-preflight-maxage
+    responses:
+      # 86401 > 86400（24h）；ACA-Methods 用真实值，避免顺带触发 allow_all_methods
+      /cors-preflight-maxage:
+        status: 200
+        headers:
+          Access-Control-Allow-Methods: "GET, POST"
+          Access-Control-Allow-Headers: "Content-Type"
+          Access-Control-Max-Age: "86401"
+        body: "<html><body>ok</body></html>"
+    evidence_contains: "Access-Control-Max-Age: 86401 秒（超过24小时）"
+    reproduction: "curl -sS -i -X OPTIONS -H 'Origin: https://test.example.com' -H 'Access-Control-Request-Method: GET' 'http://127.0.0.1:8080/cors-preflight-maxage'  # 预检缓存 86401 秒 > 24h → 命中「CORS Max-Age 过长」(Low)"

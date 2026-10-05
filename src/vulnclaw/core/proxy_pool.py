@@ -136,7 +136,7 @@ def get_proxy_pool() -> ProxyPool:
     """代理池单例（懒加载：从 settings.proxy_list 初始化）。"""
     global _pool
     if _pool is None:
-        _pool = ProxyPool(list(getattr(settings, "proxy_list", None) or []))
+        _pool = ProxyPool(list(settings.proxy_list or []))
     return _pool
 
 

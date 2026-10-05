@@ -29,7 +29,7 @@
 - 验收：扫描后生成 `_runtime_cache/reports/chain_of_thought_xxx.md`
 
 ### 3. 业务逻辑引擎 AI 增强
-- 文件：`engines/input_engines.py` 的 `BusinessLogicEngine`
+- 文件：`engines/input_business_engines.py` 的 `BusinessLogicEngine`（2026-09-30 家族拆分后实现所在模块；`input_engines.py` 现为 re-export 兼容壳）
 - 功能：让 LLM 理解业务流程状态机，检测复杂逻辑漏洞
 - 验收：能检测到多步骤业务逻辑绕过
 

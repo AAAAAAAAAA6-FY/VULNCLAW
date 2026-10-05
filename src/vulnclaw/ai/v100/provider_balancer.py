@@ -66,11 +66,13 @@ class ProviderBalancer:
                 "cooldown_until": 0,
                 "consecutive_failures": 0,
             },
-            "siliconflow": {
-                "name": "硅基流动",
-                "model": "deepseek-ai/DeepSeek-V3.1-Terminus",
-                "weight": 7,
-                "qps_limit": 3,
+            # 2026-09-27：硅基流动下线后补的**独立第三方**来源（OpenRouter 免费模型），
+            # 让 4-AI 投票拥有一票非国产厂商的独立意见。
+            "openrouter": {
+                "name": "OpenRouter",
+                "model": "nvidia/nemotron-3-super-120b-a12b:free",
+                "weight": 6,
+                "qps_limit": 2,
                 "available": True,
                 "fail_count": 0,
                 "success_count": 0,
@@ -91,7 +93,7 @@ class ProviderBalancer:
         self._cooldown_seconds = 60
         self._recovery_success_threshold = 2
 
-        logger.info("🔄 三供应商负载均衡器初始化 (含故障恢复)")
+        logger.info("🔄 负载均衡器初始化: %d 个供应商 (含故障恢复)" % len(self.providers))
 
     def init_clients(self, rate_limiter=None):
         if self._initialized:
@@ -215,7 +217,7 @@ class ProviderBalancer:
         try:
             if tier not in ("cheap", "expensive"):
                 return await self.get_client()
-            if not getattr(settings, "model_tier_routing", False):
+            if not settings.model_tier_routing:
                 return await self.get_client()
             keys = self._providers_for_codes(self._tier_codes(tier))
             if not keys:

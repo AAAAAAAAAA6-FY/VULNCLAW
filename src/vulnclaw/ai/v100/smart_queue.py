@@ -106,6 +106,23 @@ class SmartTaskQueue:
         # 参数-任务关联（用于提升相关任务优先级）
         self._param_task_map: Dict[str, List[str]] = {}
 
+        # 2026-09-22：入队去重——同 (target,param,engine) 已在队/待执行 ⇒ 不再入队。
+        # 背景：taskgen 有 15 处 add_task（参数级/api/js/crawled/覆盖兜底/子域…），
+        # 多来源常产出同一组合（实测同一端点被打 36 次 ⇒ 白烧目标请求 + 必重复 finding）。
+        # 开关 QUEUE_DEDUP_ENABLE（默认开）；受保护任务（param_mining/live:*）不去重。
+        self._dedup_enable = True
+        try:
+            from vulnclaw.config.settings import settings as _st
+            self._dedup_enable = bool(int(getattr(_st, "queue_dedup_enable", 1) or 0))
+        except Exception:  # noqa: BLE001
+            pass
+        self._enqueued_keys: Dict[str, str] = {}   # 去重键 -> 持有该键的 task_id
+        self._dedup_keys_cap = 200_000
+        self._stats["total_deduped"] = 0
+        # 2026-09-22：参数名卫生闸（最后一道）——任务记忆注入/动态回灌仍可能带历史垃圾
+        # 参数名（实证：5 处源头闸门后仍有 99 个 `<%- month.getName() %>` 任务入队）。
+        self._stats["total_param_rejected"] = 0
+
         logger.info("📋 智能任务队列已创建")
 
     @staticmethod
@@ -145,6 +162,22 @@ class SmartTaskQueue:
                 queue[pos] = item
                 return
 
+    def _record_dedup_key(self, key: str, task_id: str) -> None:
+        """登记入队键（有界，防长驻复用下无限膨胀）。
+
+        只保留"仍在 pending"的键；仍超限时整体清空⇒去重退化为不去重（只损优化，不丢任务）。
+        """
+        if not key:
+            return
+        self._enqueued_keys[key] = task_id
+        if len(self._enqueued_keys) <= self._dedup_keys_cap:
+            return
+        self._enqueued_keys = {
+            k: v for k, v in self._enqueued_keys.items() if v in self._pending_tasks
+        }
+        if len(self._enqueued_keys) > self._dedup_keys_cap:
+            self._enqueued_keys.clear()
+
     async def add_task(self, task_data: Dict, priority: int = 5) -> str:
         """
         添加任务
@@ -165,6 +198,43 @@ class SmartTaskQueue:
                         _final_priority = self._bandit.adjust(priority, _bk)
                 except Exception as _be:  # noqa: BLE001
                     logger.debug(f"[bandit] 调权失败，按原始优先级入队: {_be}")
+
+            # 2026-09-22：参数名卫生闸（最后一道收口，任务记忆注入/动态回灌仍可能带
+            # 历史垃圾参数名）。`amp;` 实体就地修复后保留任务；模板片段/非法名丢弃
+            #（不占队列位、不烧 90s 超时、不污染 finding）。
+            try:
+                _p_raw = task_data.get("param") if isinstance(task_data, dict) else None
+                if _p_raw:
+                    from vulnclaw.core.utils import normalize_param_name as _npn
+                    _p_clean = _npn(str(_p_raw))
+                    if not _p_clean:
+                        self._stats["total_param_rejected"] += 1
+                        logger.debug("[queue] 拒收垃圾参数任务: %s/%s", task_data.get("engine"), _p_raw)
+                        return task_id
+                    if _p_clean != str(_p_raw):
+                        task_data = dict(task_data)
+                        task_data["param"] = _p_clean
+            except Exception as _pe:  # noqa: BLE001 - 闸门异常不得阻断入队
+                logger.debug(f"[queue] 参数闸门跳过: {_pe}")
+
+            # 2026-09-22：入队去重——同 (target,param,engine) 已在队/待执行 ⇒ 丢弃本次。
+            # 判据用 _pending_tasks：任务被 complete/fail/淘汰后键自动失效 ⇒ 不影响重试
+            #（重试走 retry_task 直接 heappush，本不经过 add_task）与增量扫描。
+            _dk = ""
+            if self._dedup_enable and not is_protected_task(task_data):
+                try:
+                    _dk = key_from_task(task_data) or ""
+                except Exception as _de:  # noqa: BLE001
+                    logger.debug(f"[queue] 去重键计算失败，按不去重处理: {_de}")
+                    _dk = ""
+                if _dk:
+                    _prev = self._enqueued_keys.get(_dk)
+                    if _prev and _prev in self._pending_tasks:
+                        self._stats["total_deduped"] += 1
+                        logger.debug(
+                            "[queue] 去重丢弃重复任务 %s（已在队: %s）", _dk, _prev
+                        )
+                        return task_id
 
             # 检查队列大小
             if len(self._queue) >= self._max_size:
@@ -205,6 +275,7 @@ class SmartTaskQueue:
                 self._queue[lowest_pos] = task
                 self._heap_wrap(self._queue, lowest_pos)
                 self._pending_tasks[task_id] = task
+                self._record_dedup_key(_dk, task_id)
 
                 # 记录参数关联
                 param = task_data.get("param", "")
@@ -219,6 +290,7 @@ class SmartTaskQueue:
             heapq.heappush(self._queue, task)
             self._pending_tasks[task_id] = task
             self._stats["total_added"] += 1
+            self._record_dedup_key(_dk, task_id)
 
             # 记录参数关联
             param = task_data.get("param", "")
@@ -284,9 +356,16 @@ class SmartTaskQueue:
     async def mark_production_done(self, num_consumers: int = 1) -> None:
         """瓶颈3：通知 num_consumers 个并发消费者"生产端封板"。
 
-        具体做法：向堆内以 priority=0 塞入 N 个 sentinel（调用方守护者
-        已确认队列 drained，sentinel 会立即被弹出），消费者各收到一个
-        → 全部退出 while 循环。
+        具体做法：向堆内塞入 N 个 sentinel（调用方守护者已确认队列 drained），
+        消费者各收到一个 → 全部退出 while 循环。
+
+        注意 priority=0 的语义：`PrioritizedTask.__lt__` 已反转为「数值大者先出队」，
+        故 priority=0 实为**最低**优先级（旧措辞「sentinel 会立即被弹出」是反转前的
+        口径）。功能上无害 —— 本方法只在 is_drained() 为真（队列已空）时才调用，
+        堆内除 sentinel 外无其它任务；且即便有任务残留，「先执行任务、后弹 sentinel」
+        也是期望行为。get_next_full 按 task_id 识别 sentinel，priority 只影响顺序
+        ⇒ 不要为了「sentinel 抢先」去改 priority 值。
+
         num_consumers 必须和实际 worker 数一致，否则会"剩一个 worker 一直等"或
         "sentinel 多塞了被 get_next 当成 None 丢"。
         """
@@ -461,6 +540,10 @@ class SmartTaskQueue:
         注意：这是同步"快速写入"版本，只适合在外部已经拿到锁/不需要并发
         安全的调用方。orchestrator 的 workers 路径统一使用 async 的
         mark_production_done / is_drained 版本，不要走这里。
+
+        另：下面 sentinel 的 priority=0 在 __lt__ 反转后是**最低**优先级（详见
+        mark_production_done 的说明）；「立即被弹出」的旧措辞已过时，功能上无害，
+        不要改动 priority 值。
         """
         self._drained = True
         self._production_done = True

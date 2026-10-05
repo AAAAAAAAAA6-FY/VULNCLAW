@@ -5,6 +5,12 @@
 设计要点：
   - **不依赖真实靶场**：每个 case 自带 responses，benchmark 把它注入引擎模块的
     async_get，从而可离线、可重复地评估引擎（含合并后的规则驱动引擎）。
+  - ⚠️ **「离线」有一个前提（2026-10-01 实测）**：HTTP 层确实不出网，但 `base.py::_ai_probe`
+    的 **AI 探针默认开启**（`settings.ai_probe_enabled` 默认 True，全仓库无一处置 False），
+    而 XSS 引擎每次参数探测都会先调它（`web_xss_engines.py:167` 是全项目唯一调用点）
+    ⇒ 实测真发大模型请求（open.bigmodel.cn / dashscope.aliyuncs.com 各一条真实 POST）。
+    **需要完全离线请设 `AI_PROBE_ENABLED=0`** —— 该字段 2026-09-16 补登时的自述意图原文就是
+    「避免 fixture 与 benchmark 触发真实 LLM 调用」，但**此前从未被接上**（典型的声明≠接线）。
     这正好补上"local_lab 只覆盖十余类漏洞、其余引擎无法评估"的缺口。
   - **正反例成对**：positive = 应检出（漏了就是 FN）；negative = 不应检出
     （报了就是 FP）。这样"零误报的零发现"骗不了人。
@@ -25,6 +31,7 @@ import argparse
 import asyncio
 import importlib
 import json
+import os
 import re
 import sys
 import time
@@ -34,6 +41,17 @@ from typing import Dict, List
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+
+# 2026-10-01 接线：本脚本自述「可离线」，但 AI 探针（settings.ai_probe_enabled，默认 True）
+# 会让 XSS 路径真发大模型请求（实测 open.bigmodel.cn / dashscope.aliyuncs.com 各一条真实 POST）。
+# 该字段 2026-09-16 补登时的自述意图原文就是「避免 fixture 与 benchmark 触发真实 LLM 调用」，
+# 但 `.env`/`.env.example`/scripts/CI 全仓库从未设置过它 ⇒ 属典型「声明≠接线」。
+# 这里用 setdefault 接上：默认关闭（真离线、不耗配额、不把 fixture 数据外发）；
+# 需要连同 AI 探针一起评估时显式 `set AI_PROBE_ENABLED=1` 覆盖即可（此时下方会打印提示）。
+# 必须在任何 vulnclaw 导入之前执行 —— settings 在实例化时读取 env。
+# 实测依据：开关开/关两次全量基准的 TP/FN/FP/TN、branch_miss、detection_rate **逐项相同**
+# （探针「只前置不替代，固定列表完整保留」），故不影响既有基线可比性。
+os.environ.setdefault("AI_PROBE_ENABLED", "0")
 
 # 复刻 scan.py：在任何 vulnclaw 导入前先装 numpy 兼容桩（Python 3.13+/Windows 防段错误）
 try:
@@ -236,7 +254,11 @@ def _make_fake_async_get(responses: Dict, history: Dict = None):
       - body 内的 `{{echo:...}}` / `{{echo_match:...:regex}}` 动态模板（见 _render_dynamic_body）；
       - headers：响应头 dict（CORS 等仅看响应头的引擎需要）；
       - ws_accept：按请求的 Sec-WebSocket-Key 动态计算 RFC6455 Accept 头
-        （WebSocket 握手语义：Key 每次随机，故 Accept 无法预写，必须动态计算）。
+        （WebSocket 握手语义：Key 每次随机，故 Accept 无法预写，必须动态计算）；
+      - delay：可选延迟（秒，float/int），命中响应后 `await asyncio.sleep(delay)`
+        再返回 —— 供**按请求耗时判定**的分支在 mock 下也可 fixture 化
+        （如 GraphQL 别名碰撞/递归查询/深度嵌套的「性能问题」型，判据 elapsed > 阈值）。
+        不写该键即完全不 await ⇒ 与历史行为逐字节一致。
 
     `history` 为跨请求共享的参数值池（由 `_run_case` 注入，GET/POST 共用），
     使"注入请求带来的随机 marker"能在后续验证请求的响应里复现。
@@ -276,6 +298,8 @@ def _make_fake_async_get(responses: Dict, history: Dict = None):
                             ).digest()
                         ).decode("utf-8")
                         resp_headers["Sec-WebSocket-Accept"] = accept
+                if resp.get("delay"):  # 可选延迟（秒）→ 模拟慢响应，不写则不 await（零行为变化）
+                    await asyncio.sleep(float(resp["delay"]))
                 return int(resp.get("status", 200)), body, resp_headers
         print(f"      [mock] MISS {s} -> 404")
         return 404, "", {}
@@ -285,7 +309,12 @@ def _make_fake_async_get(responses: Dict, history: Dict = None):
 
 
 def _make_fake_async_post(responses: Dict, history: Dict = None):
-    """按 URL 子串匹配返回预设 POST 响应（同样支持动态模板与 headers）。"""
+    """按 URL 子串匹配返回预设 POST 响应（同样支持动态模板与 headers）。
+
+    与 `_make_fake_async_get` 一致支持可选的 `delay` 键（秒，float/int）：
+    命中响应后 `await asyncio.sleep(delay)` 再返回，供按耗时判定的分支 fixture 化。
+    不写该键即完全不 await ⇒ 与历史行为逐字节一致。
+    """
     calls = []
     shared_history: Dict[str, List[str]] = history if history is not None else {}
 
@@ -299,6 +328,8 @@ def _make_fake_async_post(responses: Dict, history: Dict = None):
                 if resp is None:
                     continue
                 body = _render_dynamic_body(str(resp.get("body", "")), s, kwargs, shared_history)
+                if resp.get("delay"):  # 可选延迟（秒）→ 模拟慢响应，不写则不 await（零行为变化）
+                    await asyncio.sleep(float(resp["delay"]))
                 return int(resp.get("status", 200)), body, dict(resp.get("headers") or {})
         return 404, "", {}
 
@@ -315,7 +346,8 @@ def _run_probe_method(spec: Dict, engine, loop, method_name: str) -> List[Dict]:
     check/scan，这些用例就永远是假正例（明明是引擎真实能力，却测不到）。
 
     按方法签名尽力注入常见参数：url/endpoint 取 fixture 的 url|target；
-    params 从 parsed_query 解析；session 传 None（引擎内部走已打桩的 HTTP 函数）。
+    params 从 parsed_query 解析；jwt_token 取 fixture 的 jwt_token；
+    session 传 None（引擎内部走已打桩的 HTTP 函数）。
     返回值归一化为 findings 列表。
     """
     probe = getattr(engine, method_name, None)
@@ -337,6 +369,11 @@ def _run_probe_method(spec: Dict, engine, loop, method_name: str) -> List[Dict]:
         call_kwargs["endpoint"] = endpoint
     if "params" in names:
         call_kwargs["params"] = dict(parse_qsl(str(spec.get("parsed_query") or "")))
+    if "jwt_token" in names:
+        # JWT 重放探针 detect_jwt_replay(url, jwt_token, session) 需要 fixture 提供令牌。
+        # 旧实现不注入它 ⇒ 首次调用 TypeError、退化到 probe(endpoint) 仍缺 2 个位置参数
+        # ⇒ case 直接返回 []，「JWT 重放攻击」这个分支永远测不到（假 FN）。
+        call_kwargs["jwt_token"] = str(spec.get("jwt_token") or "")
     if "session" in names:
         call_kwargs["session"] = None
     try:
@@ -439,9 +476,49 @@ def _run_case(spec: Dict, engine, loop) -> List[Dict]:
             delattr(engine, "_benchmark_fake")
 
 
+def _evidence_matches(case: Dict, findings: List[Dict]) -> bool:
+    """正例是否命中 fixture 声明的 evidence_contains（= 分支归因，而非「有没有 finding」）。
+
+    为什么需要：本模块既有判定是 `found = len(findings) > 0`，**任何一条 finding 都算
+    TP** ⇒ 引擎即便命中的是**别的分支**也照样通过，「分支静默失效」不会被拦下
+    （fixture 审计的初衷正是防这个）。本函数把声明的证据子串与实际产出的证据/识别文本
+    比对，供 --strict-evidence 闸门与 FIXTURE_BRANCH_RATE 指标使用。
+
+    声明为列表时要求**全部**命中；比对范围＝finding 的证据与识别文本拼接：
+    evidence / evidence_chain / proof / response_evidence / title / type / description。
+
+    比对**不区分大小写**（`Tomcat` vs `tomcat`、`As an AI` vs `as an ai` 只是措辞差异，
+    不改变是哪个分支产出的），但**区分空白与标点**（那属于真的措辞不同，应当被暴露出来）。
+    """
+    expected = case.get("evidence_contains")
+    if not expected:
+        return False
+    wants = [
+        str(item).lower()
+        for item in (expected if isinstance(expected, list) else [expected])
+        if str(item)
+    ]
+    if not wants:
+        return False
+    keys = (
+        "evidence", "evidence_chain", "proof", "response_evidence",
+        "title", "type", "description",
+    )
+    blob = "\n".join(
+        str(finding.get(key) or "")
+        for finding in findings
+        for key in keys
+    ).lower()
+    return all(want in blob for want in wants)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--save", action="store_true", help="写入基线文件")
+    ap.add_argument(
+        "--strict-evidence", action="store_true",
+        help="正例须命中 evidence_contains 才计 TP（默认关＝沿用历史口径，保证可复现）",
+    )
     ap.add_argument(
         "--mode", choices=("fixtures", "eval"), default="fixtures",
         help="fixtures 运行引擎 mock 基准；eval 评估已有扫描报告",
@@ -556,14 +633,20 @@ def main() -> int:
                 findings = _run_case(case, engine, loop) if engine else []
                 elapsed_seconds = time.perf_counter() - started
                 found = len(findings) > 0
+                # 分支归因：有 finding ≠ 命中了本 case 想证明的那个分支。
+                evidence_matched = _evidence_matches(case, findings)
                 if expect == "positive":
-                    verdict = "TP" if found else "FN"
+                    # 默认沿用历史口径（有 finding 即 TP）；--strict-evidence 才要求证据命中。
+                    ok = found and (evidence_matched or not args.strict_evidence)
+                    verdict = "TP" if ok else "FN"
                 else:
                     verdict = "FP" if found else "TN"
                 top = (findings[0].get("title") or findings[0].get("type") or "") if findings else ""
                 rows.append({
                     "file": f.name, "engine": engine_name, "case": case.get("id"),
                     "expect": expect, "found": found, "verdict": verdict,
+                    "evidence_matched": evidence_matched,
+                    "evidence_expect": str(case.get("evidence_contains") or "")[:60],
                     "severity": (findings[0].get("severity") if findings else ""),
                     "top": top[:48],
                     "evidence": any(
@@ -591,7 +674,15 @@ def main() -> int:
 
         # ---- 输出 ----
         print("=" * 96)
-        print(" 引擎 benchmark（fixture 驱动，离线可重复）")
+        print(" 引擎 benchmark（fixture 驱动；HTTP 层离线可重复）")
+        try:  # 2026-10-01：AI 探针默认开启会真调大模型 ⇒ 跑前显式提示，不再静默耗配额
+            from vulnclaw.core.settings import settings as _settings
+
+            if getattr(_settings, "ai_probe_enabled", True):
+                print(" ⚠️ AI 探针已开启（AI_PROBE_ENABLED 默认 True）：XSS 路径会真实调用大模型"
+                      "（消耗配额）。需要完全离线请设 AI_PROBE_ENABLED=0")
+        except Exception:  # noqa: BLE001 - 提示失败不得影响基准本身
+            pass
         print("=" * 96)
         print(f"{'引擎':<24}{'用例':<34}{'期望':<10}{'检出':<8}{'判定':<8}严重级/标题")
         print("-" * 96)
@@ -625,8 +716,19 @@ def main() -> int:
         )
         detection_rate = (tot["TP"] / pos) if pos else 0.0
         false_rate = (tot["FP"] / neg) if neg else 0.0
+        # 分支级口径：正例里有多少条**证据确实命中**（与「有没有 finding」解耦）。
+        positives = [row for row in rows if row["expect"] == "positive"]
+        branch_matched = sum(1 for row in positives if row["evidence_matched"])
+        branch_miss_rows = [
+            row for row in positives if row["found"] and not row["evidence_matched"]
+        ]
+        branch_miss = len(branch_miss_rows)
+        branch_rate = (branch_matched / len(positives)) if positives else None
         quality = {
             "case_count": len(rows),
+            "branch_matched_count": branch_matched,
+            "branch_miss_count": branch_miss,
+            "branch_rate": branch_rate,
             "evidence_count": sum(1 for row in rows if row["evidence"]),
             "evidence_rate": (
                 sum(1 for row in rows if row["evidence"]) / len(rows)
@@ -654,6 +756,19 @@ def main() -> int:
             f"FIXTURE_REQUESTS={quality['request_count']} "
             f"FIXTURE_ELAPSED_SECONDS={quality['elapsed_seconds']:.6f}"
         )
+        print(
+            f"FIXTURE_BRANCH_RATE={_format_metric(branch_rate)} "
+            f"FIXTURE_BRANCH_MATCHED={branch_matched} "
+            f"FIXTURE_BRANCH_MISS={branch_miss} "
+            f"STRICT_EVIDENCE={int(bool(args.strict_evidence))}"
+        )
+        if branch_miss_rows:
+            print(
+                f"[!] 分支归因未命中 {branch_miss} 条"
+                "（有 finding，但声明的 evidence_contains 未出现在证据里 ⇒ 可能命中的是别的分支）:"
+            )
+            for row in branch_miss_rows[:40]:
+                print(f"    - {row['engine']}/{row['case']}  期望证据: {row['evidence_expect']}")
         print("=" * 96)
 
         if args.save:

@@ -47,7 +47,7 @@ class CSRFEngine(BaseEngine):
         re.I,
     )
 
-    MAX_FINDINGS = 5
+    MAX_FINDINGS = settings.http_advanced_max_findings
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         findings: List[Dict] = []

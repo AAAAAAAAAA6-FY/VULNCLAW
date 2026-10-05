@@ -1,7 +1,7 @@
 # G.1/组 D fixture：会话安全（scan 型）正反例。
 # 引擎判定：Set-Cookie 缺少 Secure/HttpOnly/SameSite 等安全属性、Session ID 暴露在 URL、
 # 会话熵不足 / 注销不失效等（此处覆盖" Session ID 在 URL"与弱会话 Cookie）。
-module: vulnclaw.engines.auth_engines
+module: vulnclaw.engines.auth_token_engines
 class: SessionEngine
 engine: session
 
@@ -57,3 +57,44 @@ cases:
         body: "welcome"
     evidence_contains: ""
     reproduction: ""
+
+  # ===== 2026-09-29 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：session 11 个 type 分支
+  # 仅 3 个正例）===== 三条熵检测分支此前**从未被正例证明可达**。
+  # 顺带实锤一个真 BUG 并已修：`_analyze_session_id_entropy` 里「^\d{10}$ 时间戳」判据原先排在
+  # 「^[0-9]+$ 纯数字」之后 ⇒ 10 位纯数字必然先被前一条吃掉，时间戳分支**永远不可达**
+  # （现已把更具体的判据前置）。sid_timestamp 这条正例就是它的可达性证明。
+  - id: session_id_too_short
+    expect: positive
+    target: http://127.0.0.1:8080/login
+    responses:
+      /login:
+        status: 200
+        body: "ok"
+        headers:
+          Set-Cookie: "session=abc"
+    evidence_contains: "长度仅 3 字符"
+    reproduction: "curl -sS -m 8 -D - -o /dev/null http://127.0.0.1:8080/login  # Set-Cookie session=abc（<16 字符）→ 命中「Session ID 长度过短」"
+
+  - id: session_id_digits_only
+    expect: positive
+    target: http://127.0.0.1:8080/login
+    responses:
+      /login:
+        status: 200
+        body: "ok"
+        headers:
+          Set-Cookie: "session=1234567890123456"
+    evidence_contains: "仅包含数字"
+    reproduction: "curl -sS -m 8 -D - -o /dev/null http://127.0.0.1:8080/login  # 16 位纯数字 Session ID → 命中「Session ID 字符集过于简单」"
+
+  - id: session_id_timestamp
+    expect: positive
+    target: http://127.0.0.1:8080/login
+    responses:
+      /login:
+        status: 200
+        body: "ok"
+        headers:
+          Set-Cookie: "session=1790626450"
+    evidence_contains: "看起来像时间戳"
+    reproduction: "curl -sS -m 8 -D - -o /dev/null http://127.0.0.1:8080/login  # 10 位纯数字（时间戳型）Session ID → 命中「Session ID 可能为时间戳」（需引擎内判据顺序已修正）"

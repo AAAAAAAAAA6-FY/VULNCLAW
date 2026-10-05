@@ -4,7 +4,7 @@
 #      一并产出 tls_legacy_protocol_enabled / tls_weak_cipher 两条 finding。
 # 反例：TLSv1.3 + AEAD 套件（TLS_AES_128_GCM_SHA256）+ 有效证书 -> 无 finding；纯 HTTP 目标也 skip。
 # evidence_contains / reproduction 为深度统计口径字段（组 E 统计脚本读取）。
-module: vulnclaw.engines.net_engines
+module: vulnclaw.engines.net_tls_dns_engines
 class: TlsSecurityEngine
 engine: tls_security
 # oracle_covered：TLS 判据依赖真实握手（协议版本/加密套件/证书），

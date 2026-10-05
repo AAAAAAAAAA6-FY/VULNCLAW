@@ -1,4 +1,4 @@
-module: vulnclaw.engines.auth_engines
+module: vulnclaw.engines.auth_idor_engines
 class: IDOREngine
 engine: idor
 

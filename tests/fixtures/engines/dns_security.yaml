@@ -3,7 +3,7 @@
 # 正例：无 SPF（email_spf_missing）+ DMARC 策略 p=none（email_dmarc_none）+ 未启用 DNSSEC（dns_dnssec_missing）。
 # 反例：SPF -all + DMARC p=quarantine + 已发布 DKIM/DS 记录 -> 无 finding。
 # evidence_contains / reproduction 为深度统计口径字段（组 E 统计脚本读取）。
-module: vulnclaw.engines.net_engines
+module: vulnclaw.engines.net_tls_dns_engines
 class: DnsSecurityEngine
 engine: dns_security
 # oracle_covered：判据依赖真实 DNS 解析（dnspython 库，非 HTTP 层），

@@ -10,6 +10,7 @@ Prometheus 指标暴露模块 - 完整版
 可选功能：通过 --metrics-port 启用
 """
 import random
+from typing import Dict
 
 from vulnclaw.core.logger import logger
 
@@ -87,6 +88,7 @@ class Metrics:
             self.dead_letters = DummyCounter()
             self.engine_duration = DummyHistogram()
             self.registry = None
+            self._burp_probe_stats = {"ok": 0, "skipped": 0, "error": 0}
             return
 
         self._enabled = True
@@ -171,6 +173,12 @@ class Metrics:
             ['result'],
             registry=self.registry
         )
+        self.burp_probe = Counter(
+            'scanner_burp_probe_total',
+            'Burp pre-submit outbound probe outcomes (ok/skipped/error)',
+            ['result'],
+            registry=self.registry
+        )
         self.queue_length = Gauge(
             'scanner_queue_length',
             'Pending task queue length — Redis/内存队列积压',
@@ -193,6 +201,7 @@ class Metrics:
             buckets=[0.1, 0.5, 1, 2, 5, 10, 30, 60, 120],
             registry=self.registry
         )
+        self._burp_probe_stats = {"ok": 0, "skipped": 0, "error": 0}
 
     def inc_vuln(self, severity: str, vuln_type: str):
         if self._enabled:
@@ -256,6 +265,17 @@ class Metrics:
         if self._enabled:
             self.oob_events.labels(result=str(result or "unknown")).inc()
 
+    def inc_burp_probe(self, result: str):
+        """Burp 提交前出站探针计数：ok / skipped / error（skipped 高即 Upstream Proxy/JVM 代理被劫持）。"""
+        r = str(result or "unknown")
+        self._burp_probe_stats[r] = self._burp_probe_stats.get(r, 0) + 1
+        if self._enabled:
+            self.burp_probe.labels(result=r).inc()
+
+    def burp_probe_stats(self) -> Dict[str, int]:
+        """返回 Burp 出站探针结果分布（用于扫描结局指标落盘）。"""
+        return dict(self._burp_probe_stats)
+
     def set_queue_length(self, count: int):
         if self._enabled:
             self.queue_length.set(int(count or 0))
@@ -291,19 +311,39 @@ def get_metrics() -> Metrics:
     return _metrics
 
 
-def start_metrics_server(port: int = 9090):
+def start_metrics_server(port: int = 9090, addr: str | None = None):
+    """启动 Prometheus 指标服务器。
+
+    ⚠️ 安全默认（2026-10-03 修）：`enable_metrics` 声明默认 **True**，
+    而 `prometheus_client.start_http_server` 的 `addr` 默认是 **`0.0.0.0`**
+    —— 两者叠加等于"每次扫描默认在所有网卡上开一个**无认证**的 /metrics"。
+    该库没有任何鉴权/白名单能力，因此这里把默认绑定收紧为**回环**，
+    要对外暴露必须显式配 `METRICS_BIND_ADDR=0.0.0.0`（并自行加反代/网络隔离）。
+    口径对齐 `dashboard/server.py:110-118` 的"非回环需显式确认"思路。
+    """
     global _metrics_server_started
     if _metrics_server_started:
         return
     if not PROMETHEUS_AVAILABLE:
         logger.warning("⚠️ prometheus_client 未安装，无法启动指标服务器")
         return
+    if addr is None:
+        try:
+            from vulnclaw.config.settings import settings as _st
+            addr = str(getattr(_st, "metrics_bind_addr", "") or "127.0.0.1")
+        except Exception:  # noqa: BLE001 - 配置不可用时不得阻断指标启动
+            addr = "127.0.0.1"
     try:
         metrics = get_metrics()
         if metrics.registry is not None:
-            start_http_server(port, registry=metrics.registry)
+            start_http_server(port, addr=addr, registry=metrics.registry)
             _metrics_server_started = True
-            logger.info(f"📊 Prometheus 指标服务器已启动: http://0.0.0.0:{port}/metrics")
+            logger.info(f"📊 Prometheus 指标服务器已启动: http://{addr}:{port}/metrics")
+            if addr not in ("127.0.0.1", "::1", "localhost"):
+                logger.warning(
+                    f"⚠️ 指标端点绑定在 {addr}（非回环）且**无任何鉴权**："
+                    f"任何能连到该端口的主机都能读取全部扫描指标。确认网络已隔离。"
+                )
         else:
             logger.warning("⚠️ 指标注册表为空，无法启动服务器")
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程

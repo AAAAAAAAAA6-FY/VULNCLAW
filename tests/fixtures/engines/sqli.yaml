@@ -1,7 +1,7 @@
 # G.1 fixture：SQL 注入参数级 check 正反例（P0 补齐，后端离线 mock）。
 # 正例统一采用引擎 SQL_ERROR_PHRASES 唯一指纹（报错注入回显）驱动检出；
 # 反例覆盖安全页面/WAF 拦截/5xx 服务器错误/重定向等维度，杜绝误报。
-module: vulnclaw.engines.web_engines
+module: vulnclaw.engines.web_injection_engines
 class: SQLiEngine
 engine: sqli
 

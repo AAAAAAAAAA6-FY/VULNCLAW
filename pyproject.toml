@@ -41,6 +41,9 @@ dependencies = [
     # 跨进程文件锁（core/utils.py _atomic_write_json / Cookie 并发写）：多开扫描时
     # 防止同一目标域 Cookie 文件并发写损坏与丢更新；未安装时静默降级为无锁（仅告警）
     "portalocker>=2.0.0",
+    # 非 Windows 的 Cookie 落盘加密后端（core/utils.py Fernet；Windows 走 DPAPI 标准库，不依赖它）。
+    # 未安装时 _get_fernet() 返回 None ⇒ 自动降级明文（仅 debug 日志），绝不硬失败。
+    "cryptography>=42.0",
 ]
 
 [project.optional-dependencies]
@@ -68,6 +71,14 @@ full = [
     "fakeredis>=2.20.0",
     "uvicorn>=0.27.0",
 ]
+# 隐身渲染后端：scrapling[fetchers] 提供 AsyncStealthySession（基于 patchright 的
+# 指纹伪造/反爬 fetch）。仅用于 core/render_session.py 的 fetch() 取 HTML 路径；
+# DOM-XSS 执行级判定（render_for_dialog_ex）/ exploit 实锤（evaluate_on_render）仍走
+# playwright/patchright（scrapling 不暴露底层 Page 句柄）。代码内为可选导入，未装时
+# 整条链静默降级纯 HTTP，不阻塞 pip install . 与主流程。
+stealth = [
+    "scrapling[fetchers]>=0.4.0",
+]
 
 [project.scripts]
 vulnclaw = "vulnclaw.cli:main"
@@ -87,12 +98,17 @@ target-version = "py311"
 cache-dir = "_runtime_cache/ruff"
 
 [tool.ruff.lint]
-# T02 lint 门禁（2026-09-15 建立；2026-09-18 收口）：
-#  - select 与项目现状一致（E4/E7/E9/F 基础语法/未用变量）。
-#  - BLE001（盲 except）已于 2026-09-18 **全量显式化并开启门禁**：存量 836 处容错路径
-#    逐处追加行尾 `# noqa: BLE001 - T15: ...` 标注（其中 140 处为 `except BaseException`），
-#    **语义零变化**（只加注释，不改 except 类型）；此后新增盲 except 会被本地 lint 直接拦下，
-#    不再只依赖 CI 的 "New blind-except gate" 兜底。
+# T02 lint 门禁（2026-09-15 建立；2026-09-18 **全量收口**）：
+#  - select = E4/E7/E9/F（基础语法/未用变量）+ BLE001（盲 except）。
+#  - 2026-09-18 该范围已**全部清零**（603 → 0）：352 处由 `ruff --fix` 自动修，
+#    241 处刻意写法（env/sys.path 前置后再 import、单行紧凑语句、既有变量名等）逐行显式豁免；
+#    另修 4 个真缺陷：`List`/`Dict` 注解缺失（py3.11/3.12 下 import 崩，本机 py3.14 被
+#    PEP 649 延迟注解掩盖）、`ai/core.py` 自我导入、`core/context.py` 与
+#    `core/verification_gateway.py` 的重复字典键（后键静默覆盖前键）。
+#  - **盲 except 语义已收窄**：217 处 `except BaseException` → `except Exception`
+#    （原写法会吞 KeyboardInterrupt/SystemExit，实际症状是 Ctrl+C 无法中断长扫描）。
+#  - 此后任何新增违规都会被本地 lint 直接拦下，本地与 CI 口径一致（CI 仍保留
+#    "New blind-except gate" 对 PR 变更文件做二次兜底）。
 select = ["E4", "E7", "E9", "F", "BLE001"]
 
 [tool.ruff.lint.per-file-ignores]

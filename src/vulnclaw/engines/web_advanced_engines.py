@@ -155,8 +155,7 @@ class SSIInjectionEngine(BaseEngine):
     ]
 
     UNIX_PASSWD_RE = re.compile(r"root:[x*]?:0:0:")
-    # 2026-09-16 修复：原 `[a-z]{2,5}` 既漏 `Wednesday`（`nesday` 为 6 字母），
-    # 也不支持标准缩写形式 `Wed,`——两者都会把真实 SSI DATE_LOCAL 回显判成无回显（漏报）。
+    # 见 docs/records/incidents/2026-09-16-ssi-weekday-regex-gap.md —— 原 `[a-z]{2,5}` 既漏 `Wednesday`（nesday 为 6 字母）也不支持 `Wed,` 缩写 ⇒ 真实 SSI DATE_LOCAL 回显被判成无回显（漏报）。故星期名逐项枚举 + 后缀可选组（缩写与全名都接受）。
     DATE_LOCAL_RE = re.compile(
         r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?, "
         r"\d{2}-[A-Z][a-z]{2}-\d{4} \d{2}:\d{2}:\d{2}",
@@ -495,7 +494,7 @@ class JSONPHijackingEngine(BaseEngine):
         re.I,
     )
 
-    MAX_BODY_PARSE = 65536
+    MAX_BODY_PARSE = settings.http_body_parse_max_bytes
 
     @staticmethod
     def _append_param(url: str, key: str, value: str) -> str:

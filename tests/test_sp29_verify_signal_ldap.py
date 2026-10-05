@@ -85,3 +85,19 @@ class TestTechnicalSignal:
                                           "evidence": "响应长度异常变化 5.0%"}) is False
         assert _technical_signal_present({"type": "信息泄露", "evidence": "xxx"}) is False
         assert _local_rule_verify(None, {"type": "信息泄露", "evidence": "xxx"}) == ""
+
+    def test_d2a_sql_negation_context_excluded(self):
+        """D2① 回归：否定语境（'未发现 sql 报错'）不得命中 sql_error_marker。"""
+        v = {"type": "SQL注入-报错注入", "evidence": "未发现 sql 报错，疑似无注入点"}
+        assert _local_rule_verify(None, v) == ""
+
+    def test_d2a_sql_positive_context_still_matched(self):
+        """D2① 正向护栏：肯定语境的 sql 报错仍应命中 sql_error_marker。"""
+        v = {"type": "SQL注入-报错注入",
+             "evidence": "You have an error in your SQL syntax near '1'"}
+        assert _local_rule_verify(None, v) == "sql_error_marker"
+
+    def test_d2a_no_injection_negation_excluded(self):
+        """D2①：'没有/未发现' 类否定语境不得命中任何关键词标记。"""
+        v = {"type": "SQL注入", "evidence": "没有发现 sql 注入，响应正常"}
+        assert _local_rule_verify(None, v) == ""

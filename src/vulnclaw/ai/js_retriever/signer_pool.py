@@ -100,9 +100,9 @@ class SignerPool:
         self._gen_count: dict[str, int] = {}
         self._lock = threading.Lock()
         if audit_dir is None:
-            audit_dir = getattr(settings, "js_signer_audit_dir", "_runtime_cache/js_signer")
+            audit_dir = settings.js_signer_audit_dir
         self.audit_dir = Path(str(audit_dir))
-        self._budget = int(getattr(settings, "js_signer_max_gen_per_target", 20) or 20)
+        self._budget = int(settings.js_signer_max_gen_per_target or 20)
 
     # -- 注册 ---------------------------------------------------------------
     def register(self, endpoint_pattern: str, recipe: dict) -> bool:

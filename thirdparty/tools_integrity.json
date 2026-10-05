@@ -1,0 +1,101 @@
+{
+  "schema": 1,
+  "note": "第三方工具 SHA256 完整性清单；由 python scripts/verify_tools.py --update 生成，已存在项合并保留，勿手工编辑。缺失工具不移除记录（跨平台安全）。",
+  "registry": "thirdparty/tools.yaml",
+  "algorithms": [
+    "SHA-256"
+  ],
+  "tools": {
+    "arjun": {
+      "executable": "arjun.exe",
+      "sha256": "430e4f0e31e7873e12caffa92449d0a8c536b62238cb193883779418fa1cdd6c",
+      "size": 108362,
+      "source": "thirdparty",
+      "path": "arjun/arjun.exe"
+    },
+    "dalfox": {
+      "executable": "dalfox.exe",
+      "sha256": "abd82854da79fdc0c669a53f2f5ad14cc51fc43837108236fba1a7d4a96c96aa",
+      "size": 25506304,
+      "source": "thirdparty",
+      "path": "dalfox.exe"
+    },
+    "ffuf": {
+      "executable": "ffuf.exe",
+      "sha256": "7236ae1544e2ec38590f451898914a9005108d56b98dc65362d13c9974641196",
+      "size": 10211328,
+      "source": "thirdparty",
+      "path": "ffuf.exe"
+    },
+    "gau": {
+      "executable": "gau.exe",
+      "sha256": "748f9a51d3b2a6889d6c0957b86011fddbe2e8702c64c9ddfd4e274b5ec13a1f",
+      "size": 8886784,
+      "source": "thirdparty",
+      "path": "gau.exe"
+    },
+    "gospider": {
+      "executable": "gospider.exe",
+      "sha256": "9cfe6629470a8ff0a4fa36f5bbb346d4baa1316d4cde0827038dd92380a3b478",
+      "size": 13096448,
+      "source": "thirdparty",
+      "path": "gospider.exe"
+    },
+    "httpx": {
+      "executable": "httpx.exe",
+      "sha256": "8e6d1df4df12a2cd3a1a74e658a251963b6e191b6b24a047d565fe92947debb2",
+      "size": 38114816,
+      "source": "thirdparty",
+      "path": "httpx.exe"
+    },
+    "interactsh-client": {
+      "executable": "interactsh-client.exe",
+      "sha256": "f3bc61e2206efb8bc92cc0a8c117f6a09aa02a9e4d932d1cb74c3691d903c7fa",
+      "size": 29552128,
+      "source": "thirdparty",
+      "path": "interactsh-client.exe"
+    },
+    "katana": {
+      "executable": "katana.exe",
+      "sha256": "e281be66d81eb4f86c01918955279bb8f55ae79f23bb8a01fd8a038b8e4a4801",
+      "size": 49131008,
+      "source": "thirdparty",
+      "path": "katana.exe"
+    },
+    "naabu": {
+      "executable": "naabu.exe",
+      "sha256": "5a9648c3b0b50bae50b276716fc2f76f30c0bf979329f0c82ae19e20cc696d3c",
+      "size": 28837376,
+      "source": "thirdparty",
+      "path": "naabu.exe"
+    },
+    "nmap": {
+      "executable": "nmap.exe",
+      "sha256": "3d98fe8e4c8838252dfaf3880819130cc74413fae86ca051d2bc524103c440cb",
+      "size": 3078072,
+      "source": "PATH",
+      "path": "nmap.exe"
+    },
+    "nuclei": {
+      "executable": "nuclei.exe",
+      "sha256": "73d5e5b0dde9ea5d5fc15dcc34c756148ccae20dc431a21e611af11b8649b480",
+      "size": 144920576,
+      "source": "thirdparty",
+      "path": "nuclei.exe"
+    },
+    "subfinder": {
+      "executable": "subfinder.exe",
+      "sha256": "90ad4f7d81d5c43eb40c4cec13db9faabcc6f41c1df7f3162da422de4fc05477",
+      "size": 30048256,
+      "source": "thirdparty",
+      "path": "subfinder.exe"
+    },
+    "waybackurls": {
+      "executable": "waybackurls.exe",
+      "sha256": "874ca332378b6d02492ef20b74bd935b9e1604335a5e714ff8675b1f359a884d",
+      "size": 6588928,
+      "source": "thirdparty",
+      "path": "waybackurls.exe"
+    }
+  }
+}

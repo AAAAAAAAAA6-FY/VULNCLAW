@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin, urlparse
 
 from vulnclaw.core.logger import audit_suppressed, logger
+from vulnclaw.core.settings import settings
 
 # 尝试导入 esprima
 try:
@@ -88,7 +89,7 @@ class JSDeepAnalyzer:
     ]
 
     # 修复：最大递归深度限制
-    MAX_RECURSION_DEPTH = 100
+    MAX_RECURSION_DEPTH = settings.collector_max_recursion_depth
 
     async def analyze(self) -> Dict:
         if not self.js_content:
@@ -96,7 +97,10 @@ class JSDeepAnalyzer:
         logger.info(f"📜 分析 JS: {self.source_url or 'inline'} ({len(self.js_content)} 字符)")
 
         # 1. 检查 SourceMap
-        await self._extract_source_map()
+        # 2026-10-03：接 `settings.crawl_js_sourcemap`（此前无条件执行 ⇒ 设 CRAWL_JS_SOURCEMAP=false 无效，
+        # 且 step 4 的下载也会跟着白跑一次网络请求）。声明默认 True，默认行为不变。
+        if settings.crawl_js_sourcemap:
+            await self._extract_source_map()
 
         # 2. 尝试 AST 解析（带递归深度保护）
         if ESPRIMA_AVAILABLE and len(self.js_content) < 500000:
@@ -122,7 +126,7 @@ class JSDeepAnalyzer:
             logger.debug(f"[JS] gitleaks 密钥增强跳过: {e}")
 
         # 4. 尝试从 SourceMap 中提取更多信息
-        if self.findings["source_map_url"]:
+        if settings.crawl_js_sourcemap and self.findings["source_map_url"]:
             await self._fetch_source_map()
 
         # 过滤静态资源，只保留 API 路径
@@ -257,8 +261,10 @@ class JSDeepAnalyzer:
         if not self.findings["source_map_url"]:
             return
         try:
+            from vulnclaw.core.utils import active_proxy as _active_proxy
+            _px = _active_proxy()   # 2026-09-20：自建会话不得绕过 Burp
             async with aiohttp.ClientSession() as session:
-                async with session.get(self.findings["source_map_url"], timeout=10, ssl=False) as resp:
+                async with session.get(self.findings["source_map_url"], timeout=10, ssl=False, proxy=_px) as resp:
                     if resp.status == 200:
                         data = await resp.text()
                         try:

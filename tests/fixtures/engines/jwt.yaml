@@ -1,5 +1,5 @@
 engine: jwt
-module: vulnclaw.engines.auth_engines
+module: vulnclaw.engines.auth_token_engines
 class: JWTEngine
 name: JWT 攻击检测（alg:none 算法混淆）
 description: |
@@ -100,3 +100,265 @@ cases:
     normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsIng1YyI6WyJNSUlEYXpDQ0FsT2dBd0lCQWdJVUprMXp6WloiXX0.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IngifQ.</body></html>", {}]
     evidence_contains: "X5C 自包含证书链"
     reproduction: "curl -sS -m 8 -H 'Authorization: Bearer eyJhbGciOiJSUzI1NiIsIng1YyI6WyJNSUlEYXpDQ0FsT2dBd0lCQWdJVUprMXp6WloiXX0.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IngifQ.' http://127.0.0.1:8080/api/profile # x5c 自包含证书链：header 内嵌证书链，弱库直接用其验签（攻击者自签即可伪造）"
+
+  # ===== 2026-09-30 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：JWTEngine 子树共 26 处
+  # finding type 字面量、去重后 25 个（含 check 的容器型 `JWT漏洞`），而原 fixture 的 9 个正例里
+  # jwt_jwk_embed 与 jwt_kid_selfref 只证明了同一个「JWK 自包含注入」分支）=====
+  # 口径：每个用例只让**一个**分支可达（单 token、单次 check 调用），evidence_contains 精确抄自
+  # auth_engines.py 中该分支的 evidence 汇总文本（`发现 N 个问题: <type 列表>`），逐条可归因；
+  # 分支判定条件见每例注释。JWT 串均为离线构造（真实 base64url + 真实 HMAC 签名），
+  # 用 `curl` 或 jwt.io 均可用同样串复现。
+  - id: jwt_invalid_format_two_segments
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ4In0</body></html>", {}]
+    # 命中 _analyze_jwt `len(parts) != 3` 早退分支（L829-835）⇒ 「Invalid JWT Format」(Info)。
+    # 期望证据=`发现 1 个问题: Invalid JWT Format`（引擎"证据兜底"统一口径）。
+    # ⚠️ 2026-09-30 实测：兜底代码加在**最终** return 之前（L1073-1081），而本分支在 L835
+    # 就已 `return analysis` ⇒ 该路径 evidence 仍为空串、严格口径仍判 FN（已回报 team-lead，
+    # 待引擎把兜底也覆盖到早退点；届时本用例应自动转为 PASS，无需再改 fixture）。
+    evidence_contains: "发现 1 个问题: Invalid JWT Format"
+    reproduction: "curl -sS -m 8 http://127.0.0.1:8080/api/profile # 响应体里是 2 段 JWT（缺签名段）→ 命中「Invalid JWT Format」(Info)"
+
+  - id: jwt_weak_secret_cracked
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中第 872-882 行：header.alg 为 HS256 且 _try_weak_secret 用 WEAK_SECRETS（含 'secret'）
+    # 成功验签 ⇒ 「弱密钥爆破」(Critical)。token 用密钥 "secret" 真实 HMAC-SHA256 签名。
+    # 依赖 PyJWT（未安装时该分支静默不可达，返回 None）。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IngifQ.nlNmTO5OAD3fh7GMixzA39J2Y1MduOgVMYsz0Fy4f84</body></html>", {}]
+    evidence_contains: "弱密钥爆破"
+    reproduction: "curl -sS -m 8 -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IngifQ.nlNmTO5OAD3fh7GMixzA39J2Y1MduOgVMYsz0Fy4f84' http://127.0.0.1:8080/api/profile # token 用弱密钥 secret 签名（hashcat -m 16500 或 jwt_tool -C -d dict.txt 可爆出）→ 命中「弱密钥爆破」(Critical)"
+
+  - id: jwt_claim_privilege_escalation
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中第 986-1001 行：payload 含 PRIVILEGE_FIELDS（admin/role/is_admin 等）且值为
+    # true/1/admin 等真值 ⇒ 「Claim 注入（特权提升）」(High)。payload 仅 {sub,admin} 无 exp，
+    # 因此伴随「缺少过期时间」，本用例只归因特权提升分支。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ4IiwiYWRtaW4iOnRydWV9.c2ln</body></html>", {}]
+    evidence_contains: "Claim 注入（特权提升）"
+    reproduction: "curl -sS -m 8 -H 'Authorization: Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ4IiwiYWRtaW4iOnRydWV9.c2ln' http://127.0.0.1:8080/api/profile # payload 里 admin=true 明文可改 → 命中「Claim 注入（特权提升）」(High)"
+
+  - id: jwt_sensitive_payload_leak
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中第 1003-1017 行：payload 含 SENSITIVE_PAYLOAD_FIELDS（password/email/token 等）且有值
+    # ⇒ 「敏感信息泄露」(Medium)。payload 刻意不含特权字段，避免与 Claim 注入分支混同。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ4IiwicGFzc3dvcmQiOiJQQHNzdzByZDEyMyJ9.c2ln</body></html>", {}]
+    evidence_contains: "敏感信息泄露"
+    reproduction: "curl -sS -m 8 http://127.0.0.1:8080/api/profile # 解 base64 可见 payload.password=P@ssw0rd123（JWT 仅 base64，非加密）→ 命中「敏感信息泄露」(Medium)"
+
+  - id: jwt_expired_token
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中第 1021-1027 行：exp 为数值且 exp < now ⇒ 「Token 已过期」(Info)。
+    # exp=1000000000（2001-09-09）是固定过去时间，断言永久稳定。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ4IiwiZXhwIjoxMDAwMDAwMDAwfQ.c2ln</body></html>", {}]
+    evidence_contains: "Token 已过期"
+    reproduction: "curl -sS -m 8 http://127.0.0.1:8080/api/profile # payload.exp=1000000000（2001 年）早已过期 → 命中「Token 已过期」(Info)"
+
+  - id: jwt_exp_too_long
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中第 1028-1033 行：exp > now + 365 天 ⇒ 「过期时间过长」(Low)。
+    # exp=4102444800（2100-01-01）为固定未来时间，断言永久稳定。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ4IiwiZXhwIjo0MTAyNDQ0ODAwfQ.c2ln</body></html>", {}]
+    evidence_contains: "过期时间过长"
+    reproduction: "curl -sS -m 8 http://127.0.0.1:8080/api/profile # payload.exp=4102444800（2100 年，远超 1 年）→ 命中「过期时间过长」(Low)"
+
+  - id: jwt_exp_missing
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中第 1034-1041 行 else 分支：payload 无 exp ⇒ 「缺少过期时间」(Medium)。
+    # 该 token 只有 nonce 一个 claim，不走特权/敏感/alg/kid/jku/x5* 任何分支 ⇒ 单独归因。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJub25jZSI6ImFiYyJ9.c2ln</body></html>", {}]
+    evidence_contains: "缺少过期时间"
+    reproduction: "curl -sS -m 8 http://127.0.0.1:8080/api/profile # payload 无 exp 字段（永不过期）→ 命中「缺少过期时间」(Medium)"
+
+  - id: jwt_iat_in_future
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中第 1043-1050 行：iat 为数值且 iat > now + 3600 ⇒ 「签发时间在未来」(Low)。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ4IiwiaWF0Ijo0MTAyNDQ0ODAwfQ.c2ln</body></html>", {}]
+    evidence_contains: "签发时间在未来"
+    reproduction: "curl -sS -m 8 http://127.0.0.1:8080/api/profile # payload.iat=4102444800（2100 年）未来签发 → 命中「签发时间在未来」(Low)"
+
+  - id: jwt_aud_tampered
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中第 1052-1058 行：aud 为字符串且含 'attacker' ⇒ 「受众篡改」(Medium)。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ4IiwiYXVkIjoiYXR0YWNrZXIuZXhhbXBsZS5jb20ifQ.c2ln</body></html>", {}]
+    evidence_contains: "受众篡改"
+    reproduction: "curl -sS -m 8 http://127.0.0.1:8080/api/profile # payload.aud=attacker.example.com（受众被改成攻击者域）→ 命中「受众篡改」(Medium)"
+
+  - id: jwt_decode_failed
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中 `except json.JSONDecodeError` 分支：header 合法，payload 段 base64 解出
+    # `{"a`（非法 JSON）⇒ 「JWT 解码失败」(Info)。
+    # 证据由 return 前的统一兜底补齐（原先写在 try 末尾的汇总会被异常跳过 ⇒ evidence 恒空）。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJh.c2ln</body></html>", {}]
+    evidence_contains: "发现 1 个问题: JWT 解码失败"
+    reproduction: "curl -sS -m 8 http://127.0.0.1:8080/api/profile # payload 段 base64 解出 `{\"a` 非法 JSON → 命中「JWT 解码失败」(Info)"
+
+  - id: jwt_analysis_exception
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中通用 `except Exception` 分支：payload 段解出 JSON 标量 123（非对象），
+    # 走到 `field in payload` 时抛 TypeError ⇒ 「JWT 分析异常」(Info)。
+    # 证据由 return 前的统一兜底补齐（同上）。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.MTIz.c2ln</body></html>", {}]
+    evidence_contains: "发现 1 个问题: JWT 分析异常"
+    reproduction: "curl -sS -m 8 http://127.0.0.1:8080/api/profile # payload 段解出 JSON 数字 123（合法 JSON 但不是对象）→ 命中「JWT 分析异常」(Info)"
+
+  - id: jwt_kid_embedded_jwk_ref
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中第 952-960 行：header.jwk 存在且 header.jwk.kid == header.kid（kid=k1）⇒
+    # 「kid 引用内嵌 JWK」(High)。原 jwt_kid_selfref 同样触达该分支，但它的 evidence_contains
+    # 写的是「JWK 自包含注入」⇒ 该分支此前**没有自己的归因断言**，本用例补上。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIiwiandrIjp7Imt0eSI6IlJTQSIsIm4iOiJhYmMiLCJlIjoiQVFBQiIsImtpZCI6ImsxIn19.eyJzdWIiOiJ4In0.c2ln</body></html>", {}]
+    evidence_contains: "kid 引用内嵌 JWK"
+    reproduction: "curl -sS -m 8 -H 'Authorization: Bearer eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIiwiandrIjp7Imt0eSI6IlJTQSIsIm4iOiJhYmMiLCJlIjoiQVFBQiIsImtpZCI6ImsxIn19.eyJzdWIiOiJ4In0.c2ln' http://127.0.0.1:8080/api/profile # header.kid=k1 且 header.jwk.kid=k1：kid 直接指向内嵌公钥，弱库会用其验签（自签即通过）→ 命中「kid 引用内嵌 JWK」(High)"
+
+  - id: jwt_kid_advanced_pool_traversal
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中第 896-905 行（高级 payload 分支）：kid=`..%2F..%2F..%2F..%2Fetc%2Fpasswd` 里没有
+    # 字面量 `../`、`/etc/passwd`、`..\` ⇒ 第 887 行的基础判据不命中，由 payload_pool.yaml
+    # jwt_advanced.kid_path_traversal 条目 `..%2F..%2F..%2F..%2Fetc%2Fpasswd` 命中（URL 编码型遍历）。
+    # 注意：两个子分支共用同一个 type 字面量「KID 路径注入」，evidence 文本相同 ⇒
+    # evidence_contains 只能证明「该 type 可达」，无法把两条子分支区分开（已作为报告项上报）。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsImtpZCI6Ii4uJTJGLi4lMkYuLiUyRi4uJTJGZXRjJTJGcGFzc3dkIn0.eyJzdWIiOiJ4In0.c2ln</body></html>", {}]
+    evidence_contains: "KID 路径注入"
+    reproduction: "curl -sS -m 8 -H 'Authorization: Bearer eyJhbGciOiJSUzI1NiIsImtpZCI6Ii4uJTJGLi4lMkYuLiUyRi4uJTJGZXRjJTJGcGFzc3dkIn0.eyJzdWIiOiJ4In0.c2ln' http://127.0.0.1:8080/api/profile # kid=..%2F..%2F..%2F..%2Fetc%2Fpasswd（URL 编码遍历，绕字面量匹配）→ 命中「KID 路径注入」(High)"
+
+  - id: jwt_jku_advanced_pool_host
+    method: check
+    expect: positive
+    url: http://127.0.0.1:8080/api/profile
+    param: token
+    # 命中第 925-939 行（高级 payload 分支）：jku 主机 attacker.com 不含 localhost/127.0.0.1/evil
+    # ⇒ 第 917 行基础判据不命中，由 payload_pool.yaml jwt_advanced.jku_injection 条目
+    # `https://attacker.com/.well-known/jwks.json`（netloc 相等）命中。
+    # 同 KID：两条 JKU 子分支共用同一个 type 字面量，evidence 文本相同 ⇒ 只能证明 type 可达。
+    normal_resp: [200, "<html><body>token: eyJhbGciOiJSUzI1NiIsImprdSI6Imh0dHBzOi8vYXR0YWNrZXIuY29tLy53ZWxsLWtub3duL2p3a3MuanNvbiJ9.eyJzdWIiOiJ4In0.c2ln</body></html>", {}]
+    evidence_contains: "JKU 注入"
+    reproduction: "curl -sS -m 8 -H 'Authorization: Bearer eyJhbGciOiJSUzI1NiIsImprdSI6Imh0dHBzOi8vYXR0YWNrZXIuY29tLy53ZWxsLWtub3duL2p3a3MuanNvbiJ9.eyJzdWIiOiJ4In0.c2ln' http://127.0.0.1:8080/api/profile # jku 指向攻击者 JWK Set（主机名不含 localhost/evil，走 pool 的 netloc 匹配）→ 命中「JKU 注入（恶意 JWK Set URL）」(High)"
+
+  # ---------- scan 型：主动伪造验证（check 只做静态分析，这三条分支只在 scan 里产出）----------
+  # 判据（_jwt_accepted）：伪造 Token 取到 <400 且**任一对照组被拒**才算 True；
+  # 伪造与两份对照全放行 ⇒ 记「疑似(泛接受)」。mock 用 `when: header:Authorization~<串>`
+  # 按请求头区分同一 URL 的响应（伪造/垃圾/畸形三种 Token 走不同分支）。
+  - id: jwt_scan_none_forgery_accepted
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/api/profile
+    responses:
+      127.0.0.1:8080:
+        # 1) alg=none 伪造 Token（_jwt_forge_none 产出的 header 段）→ 服务端接受
+        - when: "header:Authorization~eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0"
+          status: 200
+          body: "accepted"
+        # 2) 结构合法垃圾 Token（固定串 eyJhbGciOiJIUzI1NiJ9...AAAAAA）→ 被拒
+        - when: "header:Authorization=AAAAAA"
+          status: 401
+          body: "denied"
+        # 3) 畸形串对照 not-a-jwt → 被拒
+        - when: "header:Authorization=not-a-jwt"
+          status: 400
+          body: "bad"
+        # 4) 无条件兜底＝首个无 Authorization 的 GET，body 里带原始 JWT（密钥不在 WEAK_SECRETS，
+        #    避免同时触发「JWT-弱密钥伪造」混同归因）
+        - status: 200
+          body: "<html><body>token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IngifQ.zcZ-0-yxRbpr5I33UsRier1BApzLW96BLDRLp2BI7QA</body></html>"
+    evidence_contains: "接受 alg=none 伪造 Token"
+    reproduction: "python scripts/benchmark.py --mode fixtures # 等价手测：curl -sS -m 8 -H 'Authorization: Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.e30.' http://127.0.0.1:8080/api/profile 返回 200，而 -H 'Authorization: Bearer not-a-jwt' 返回 400 → 命中「JWT-alg=none伪造」(High)"
+
+  - id: jwt_scan_none_forgery_weak_accept
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/api/profile
+    responses:
+      # 全部请求恒 200（含两份对照 Token）⇒ 伪造被接受但对照未被拒 ⇒ 弱判定「疑似(泛接受)」
+      127.0.0.1:8080:
+        status: 200
+        body: "<html><body>token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IngifQ.zcZ-0-yxRbpr5I33UsRier1BApzLW96BLDRLp2BI7QA</body></html>"
+    evidence_contains: "服务端可能完全不做 JWT 校验"
+    reproduction: "python scripts/benchmark.py --mode fixtures # 等价手测：任何 Authorization（含 not-a-jwt）都返回 200 → 服务端可能完全不校验 JWT → 命中「JWT-alg=none疑似(服务端泛接受)」(Medium)"
+
+  - id: jwt_scan_weak_key_forgery
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/api/profile
+    responses:
+      127.0.0.1:8080:
+        # 1) _jwt_forge_with_secret 用爆破出的密钥重签的提权 Token（payload 段含 admin/role）→ 被接受
+        - when: "header:Authorization~eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IngiLCJhZG1pbiI6dHJ1ZSwicm9sZSI6ImFkbWluIiwiaXNfYWRtaW4iOnRydWV9"
+          status: 200
+          body: "accepted"
+        - when: "header:Authorization=AAAAAA"
+          status: 401
+          body: "denied"
+        - when: "header:Authorization=not-a-jwt"
+          status: 400
+          body: "bad"
+        # alg=none 伪造（先于弱密钥爆破被执行）必须被拒，否则会走「JWT-alg=none伪造」分支
+        - when: "header:Authorization~eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0"
+          status: 400
+          body: "bad"
+        # 兜底＝首个无 Authorization 的 GET，body 里的 JWT 用弱密钥 secret 真实签名（_jwt_crack 命中）
+        - status: 200
+          body: "<html><body>token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IngifQ.nlNmTO5OAD3fh7GMixzA39J2Y1MduOgVMYsz0Fy4f84</body></html>"
+    evidence_contains: "可重签提权 Token"
+    reproduction: "python scripts/benchmark.py --mode fixtures # 等价手测：token 用 secret 签名（离线 HMAC 爆破命中），重签带 admin:true 的 Token 后请求返回 200 而 not-a-jwt 返回 400 → 命中「JWT-弱密钥伪造」(Critical)"
+
+  # ---------- 专有探针：重放检测（最后一个此前无正例的 type 分支）----------
+  # `detect_jwt_replay(url, jwt_token, session)`（auth_engines.py:1129-1163）：同一 Token 连发两次
+  # （中间 sleep 2s），若 status 与 body **完全一致** ⇒ 判「JWT 重放攻击」(Medium)：
+  # 说明服务端未做 jti/一次性校验、也没有防重放窗口。mock 对同一 URL 恒返回同一份响应，
+  # 天然满足"两次相同"，故用单条 responses 即可（探针自身 2s sleep 会给基准加 2 秒，属预期）。
+  # 依赖 benchmark._run_probe_method 按签名注入 jwt_token（2026-09-30 已支持）。
+  - id: jwt_replay_same_response
+    method: detect_jwt_replay
+    expect: positive
+    target: http://127.0.0.1:8080/api/me
+    jwt_token: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IngifQ.nlNmTO5OAD3fh7GMixzA39J2Y1MduOgVMYsz0Fy4f84
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        body: "<html><body>welcome, user 1234567890 (idempotent page)</body></html>"
+    evidence_contains: "相同 Token 两次请求返回相同响应"
+    reproduction: "curl -sS -m 8 -w '%{http_code}' -o r1.txt -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IngifQ.nlNmTO5OAD3fh7GMixzA39J2Y1MduOgVMYsz0Fy4f84' http://127.0.0.1:8080/api/me && curl -sS -m 8 -w '%{http_code}' -o r2.txt -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IngifQ.nlNmTO5OAD3fh7GMixzA39J2Y1MduOgVMYsz0Fy4f84' http://127.0.0.1:8080/api/me # 同一 Bearer Token 连发两次，同状态码且响应体逐字节一致（无 jti/一次性票据、无防重放窗口）→ 命中「JWT 重放攻击」(Medium)"
+
+
+
+
+

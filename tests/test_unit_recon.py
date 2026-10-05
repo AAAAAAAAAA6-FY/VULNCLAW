@@ -1,5 +1,7 @@
 """单元测试：_is_internal_domain 内网/回环/伪TLD 分类器 + SP14.1-B 参数挖掘器。"""
 import json as _json
+from urllib.parse import parse_qs as _parse_qs
+from urllib.parse import urlparse as _urlparse
 
 import pytest
 
@@ -91,24 +93,51 @@ class TestEdgeCases:
 # ============================================================
 # SP14.1-B: D3.5 参数挖掘器（词典 + 差异判定 + 入池）
 # ============================================================
+def _probe_value(url: str, name: str):
+    """取请求 URL 里指定参数的**真实探针值**（探针值每次调用随机，绝不能写死）。"""
+    try:
+        return _parse_qs(_urlparse(url).query).get(name, [None])[0]
+    except Exception:  # noqa: BLE001 - 桩里只做尽力解析
+        return None
+
+
 def _mk_get(responses):
-    """responses: {"<url子串>": (status, text), "_base": (status, text)}；未命中词返回基线。"""
+    """responses: {"<参数名>": (status, text 或 callable(token)->text), "_base": (status, text)}。
+
+    ⚠️ 2026-09-30 修正（关键）：探针值**已不是固定字面量** —— `recon.py` 自 2026-09-21 起
+    改用 `_new_probe_token()` 每次随机（旧的固定值 `vulnclaw_p0` 自带产品名指纹，被 WAF
+    一条规则打成整轮 429；见 recon.py:2421-2430，该常量已标注"已废弃"）。
+    旧版本按 `"debug=vulnclaw_p0"` **子串**匹配 URL ⇒ 恒不命中，后果是：
+      · 3 条正例（reflected / diff_len / status_change）恒红；
+      · 3 条反例（404 / 小长度差 / 5xx）断言 `== []` ⇒ 退化成**空转断言**，代码错了也照样过。
+    现改为按**参数名**识别，并从 URL 里取回真实探针值回显 ⇒ 正例真产出、反例真被判据过滤。
+    """
     async def fake_async_get(url, **kw):
         for key, val in responses.items():
-            if key != "_base" and key and key in url:
-                return val + ({},)
-        return responses.get("_base", (200, "hello")) + ({},)
+            if key == "_base" or not key:
+                continue
+            token = _probe_value(url, key)
+            if token is None:
+                continue
+            status, text = val
+            if callable(text):
+                text = text(token)
+            return (status, text, {})
+        base = responses.get("_base", (200, "hello"))
+        return (base[0], base[1], {})
     return fake_async_get
 
 
 class TestParamMiner:
+    # 注：每条都显式传 wordlist ⇒ 只探测目标词，避开 recon.py 的
+    # 「连续 3 词与基线无差异即停发」止损（否则目标词可能压根轮不到就被短路）。
     @pytest.mark.asyncio
     async def test_reflected_signal(self, monkeypatch):
         monkeypatch.setattr(core_utils, "async_get", _mk_get({
             "_base": (200, "welcome home"),
-            "debug=vulnclaw_p0": (200, "welcome home vulnclaw_p0"),
+            "debug": (200, lambda tok: f"welcome home {tok}"),
         }))
-        out = await mine_params("http://t.example.com/?id=1")
+        out = await mine_params("http://t.example.com/?id=1", wordlist=["debug"])
         hit = [c for c in out if c["param"] == "debug"]
         assert hit and hit[0]["signal"] == "reflected"
         assert hit[0]["base_len"] == len("welcome home")
@@ -117,9 +146,9 @@ class TestParamMiner:
     async def test_diff_len_signal(self, monkeypatch):
         monkeypatch.setattr(core_utils, "async_get", _mk_get({
             "_base": (200, "welcome home"),
-            "order=vulnclaw_p0": (200, "welcome home" + "x" * 200),
+            "order": (200, lambda tok: "welcome home" + "x" * 200),
         }))
-        out = await mine_params("http://t.example.com/")
+        out = await mine_params("http://t.example.com/", wordlist=["order"])
         hit = [c for c in out if c["param"] == "order"]
         assert hit and hit[0]["signal"] == "diff_len"
 
@@ -127,9 +156,9 @@ class TestParamMiner:
     async def test_status_change_signal(self, monkeypatch):
         monkeypatch.setattr(core_utils, "async_get", _mk_get({
             "_base": (200, "welcome home"),
-            "file=vulnclaw_p0": (403, "forbidden page" * 10),
+            "file": (403, lambda tok: "forbidden page" * 10),
         }))
-        out = await mine_params("http://t.example.com/")
+        out = await mine_params("http://t.example.com/", wordlist=["file"])
         hit = [c for c in out if c["param"] == "file"]
         assert hit and hit[0]["signal"] == "status_change"
 
@@ -137,9 +166,9 @@ class TestParamMiner:
     async def test_5xx_and_0_noise_skipped(self, monkeypatch):
         monkeypatch.setattr(core_utils, "async_get", _mk_get({
             "_base": (200, "welcome home"),
-            "admin=vulnclaw_p0": (500, "server error" * 50),
+            "admin": (500, lambda tok: "server error" * 50),
         }))
-        assert await mine_params("http://t.example.com/") == []
+        assert await mine_params("http://t.example.com/", wordlist=["admin"]) == []
         assert await mine_params("") == []  # 非法 URL 防御
 
     @pytest.mark.asyncio
@@ -220,30 +249,31 @@ class TestNoiseRules:
         """404 是全参数常态噪声 → 不计入 status_change（反例钉死）。"""
         monkeypatch.setattr(core_utils, "async_get", _mk_get({
             "_base": (200, "welcome home"),
-            "admin=vulnclaw_p0": (404, "not found page" * 10),
+            "admin": (404, lambda tok: "not found page" * 10),
         }))
-        assert await mine_params("http://t.example.com/") == []
+        # 探针这次**确实命中**了 admin（返回 404），判据必须把它滤掉 ⇒ 修桩后这条才真有区分力
+        assert await mine_params("http://t.example.com/", wordlist=["admin"]) == []
 
     @pytest.mark.asyncio
     async def test_small_len_delta_ignored(self, monkeypatch):
         """长度差 <64 视为噪声 → 不收录（反例钉死）。"""
         monkeypatch.setattr(core_utils, "async_get", _mk_get({
             "_base": (200, "welcome home"),
-            "q=vulnclaw_p0": (200, "welcome home" + "x" * 10),
+            "q": (200, lambda tok: "welcome home" + "x" * 10),
         }))
-        assert await mine_params("http://t.example.com/") == []
+        assert await mine_params("http://t.example.com/", wordlist=["q"]) == []
 
     @pytest.mark.asyncio
     async def test_pool_entry_fields_complete(self, tmp_path, monkeypatch):
         """入池字段完整性：四字段齐全且类型正确。"""
         monkeypatch.setattr(core_utils, "async_get", _mk_get({
             "_base": (200, "welcome home"),
-            "debug=vulnclaw_p0": (200, "welcome home vulnclaw_p0"),
+            "debug": (200, lambda tok: f"welcome home {tok}"),
         }))
         monkeypatch.setattr(recon_mod, "param_pool_path",
                             lambda: str(tmp_path / "pool.jsonl"))
         recon_mod._PARAM_POOL_SEEN.clear()
-        out = await mine_params("http://t.example.com/?id=1")
+        out = await mine_params("http://t.example.com/?id=1", wordlist=["debug"])
         assert out and append_param_candidates(out) == len(out)
         rec = _json.loads((tmp_path / "pool.jsonl").read_text(encoding="utf-8").splitlines()[0])
         assert set(rec) == {"param", "url", "base_len", "signal"}

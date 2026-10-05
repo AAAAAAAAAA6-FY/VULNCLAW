@@ -6,8 +6,10 @@
 
 # dag/executor.py
 import asyncio
+import functools
 import os
-from typing import Any, Dict, List
+import time as _time_module
+from typing import Any, Dict, List, Tuple
 from urllib.parse import urlparse
 from vulnclaw.core.logger import audit_suppressed, logger
 from .graph import DAGNode, NodeType
@@ -18,6 +20,131 @@ from vulnclaw.core.utils import cap
 
 def _ctx_key(target_prefix: str, key: str) -> str:
     return f"{target_prefix}_{key}" if target_prefix else key
+
+
+# ============================================================
+# 节点级 scope 闸门（2026-10-03 安全加固，**fail-closed**）
+#
+# 背景：`task["target"]` / `task["params"]` 原样进 DAGNode，而本文件此前**零处**
+# 出现 url_in_scope / danger_guard / require_approval / compliance_mode
+# ⇒ 谁能往任务队列里投一条 `{"type":"attack_engine","target":"http://任意主机"}`，
+#   worker 就会对越界目标跑全套攻击/验证/侦察节点（exploit_deep 还有 exploit_chain
+#   闸门兜着，但 attack/verify/recon 之前完全没有）。
+#
+# 修法：在**唯一的执行器入口**（NODE_EXECUTORS）统一包一层 scope 校验，
+# 使下列入口全部受益（它们都只认这张表）：
+#   - dag/scheduler.py：DAGScheduler.register_executor → run()
+#   - scan_main.py:543：`scan.py resume` 死信重放
+#   - distributed/worker.py:292：分布式 worker `_execute_node`
+#   - 本文件 `execute_node()`
+#
+# 口径与 `core/http_client.url_in_scope` 完全一致：
+#   - `ALLOWED_SCOPE` **未配置** ⇒ 恒放行（不收紧单机/靶场默认用法）；
+#   - 回环地址放行（与 http_client 一致，本地靶场链路不能被打死）；
+#   - scope 判定本身异常 ⇒ fail-closed（拒绝执行）。
+# ============================================================
+
+
+class NodeScopeViolation(RuntimeError):
+    """节点目标越界（不在 ``allowed_scope`` 内）⇒ fail-closed 拒绝执行。"""
+
+
+#: 节点 params 里**真正会被拿去发请求**的字段（只查这几个，避免误伤无关参数）
+_SCOPE_PARAM_KEYS = ("target", "url", "domain")
+
+
+def _normalize_probe_url(value: Any) -> str:
+    """``example.com`` → ``http://example.com``（``url_in_scope`` 吃 URL，不是裸 host）。"""
+    v = str(value or "").strip()
+    if not v:
+        return ""
+    return v if "://" in v else "http://" + v.lstrip("/")
+
+
+def node_scope_probes(node: Any) -> List[Tuple[str, str]]:
+    """列出该节点上需要做 scope 判定的 (字段名, URL) 对。"""
+    probes: List[Tuple[str, str]] = []
+    target = str(getattr(node, "target", "") or "").strip()
+    if target:
+        probes.append(("target", _normalize_probe_url(target)))
+    params = getattr(node, "params", None)
+    if isinstance(params, dict):
+        for key in _SCOPE_PARAM_KEYS:
+            raw = str(params.get(key) or "").strip()
+            if raw:
+                probes.append((f"params.{key}", _normalize_probe_url(raw)))
+    return probes
+
+
+def node_scope_violations(node: Any) -> List[str]:
+    """返回该节点上**越界**的 (字段, URL) 描述列表；空列表 = 全部在 scope 内 / 未配置 scope。"""
+    probes = node_scope_probes(node)
+    if not probes:
+        return []
+    try:
+        from vulnclaw.core.http_client import parse_scope, url_in_scope
+
+        entries = parse_scope()
+    except Exception as exc:  # noqa: BLE001 - 判定不可用时必须 fail-closed
+        logger.error(f"[SCOPE] scope 判定不可用，按越界处理（fail-closed）: {exc}")
+        return [f"scope_check_unavailable:{exc}"]
+
+    if not entries:
+        return []  # 未配置 scope = 不越界（保持单机默认用法）
+
+    bad: List[str] = []
+    for field, url in probes:
+        try:
+            ok = bool(url_in_scope(url, entries))
+        except Exception:  # noqa: BLE001 - 单条判定失败按越界处理
+            ok = False
+        if not ok:
+            bad.append(f"out_of_scope:{field}={url}")
+    return bad
+
+
+def _reject_out_of_scope(node: Any, violations: List[str]) -> "NodeScopeViolation":
+    """记 error 台账（死信 jsonl）并构造要抛出的异常。"""
+    node_id = str(getattr(node, "node_id", "") or "")
+    node_type = getattr(getattr(node, "node_type", None), "value", "?")
+    detail = (
+        f"目标越界（不在 allowed_scope 内），拒绝执行: {', '.join(violations)}"
+    )
+    logger.error(
+        f"🚫 [SCOPE] 节点 {node_id}（{node_type}）{detail}"
+        f" target={getattr(node, 'target', '')!r}"
+    )
+    # error 台账：与调度器写进 node.error 的记录同源可查（DLQ 是本仓唯一的节点级失败台账）
+    try:
+        write_dead_letter("scope_guard", {
+            "ts": _time_module.strftime("%Y-%m-%d %H:%M:%S"),
+            "node_id": node_id,
+            "node_type": node_type,
+            "target": getattr(node, "target", ""),
+            "reason": "scope_violation",
+            "state": "rejected",
+            "error": detail,
+        })
+    except Exception:  # noqa: BLE001 - 台账失败绝不影响拒绝
+        audit_suppressed()
+    return NodeScopeViolation(detail)
+
+
+def scope_guarded(fn):
+    """给节点执行器包一层 fail-closed 的 scope 前置闸门。
+
+    刻意**不改变**原函数的 `__name__`（functools.wraps）—— `tests/test_sprint2.py` /
+    `tests/test_sprint3.py` 直接断言 `NODE_EXECUTORS[..].__name__`。
+    """
+
+    @functools.wraps(fn)
+    async def _guarded(node: DAGNode, context: DAGContext):
+        violations = node_scope_violations(node)
+        if violations:
+            raise _reject_out_of_scope(node, violations)
+        return await fn(node, context)
+
+    return _guarded
 
 
 async def execute_recon_sub_node(node: DAGNode, context: DAGContext) -> Dict:
@@ -42,7 +169,7 @@ async def execute_recon_sub_node(node: DAGNode, context: DAGContext) -> Dict:
     logger.info(f"🔍 [RECON-SUB] 子域名收集: {domain}")
 
     try:
-        subdomains = await get_subdomains_async(domain, compliant=False)
+        subdomains = await get_subdomains_async(domain, compliant=settings.compliant)
         await context.update(_ctx_key(node.params.get('prefix', ''), 'recon_subdomains'), subdomains)
         logger.info(f"✅ [RECON-SUB] 完成: {len(subdomains)} 个子域名")
         return {'subdomains': subdomains, 'count': len(subdomains)}
@@ -292,7 +419,7 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
             # 但仍受 ResourceGovernor llm=7 的全局上限保护，不会把第三方打爆。
             try:
                 from vulnclaw.core.settings import settings as _settings
-                configured_qps = int(getattr(_settings, "orchestrator_initial_qps", 0) or 0)
+                configured_qps = int(_settings.orchestrator_initial_qps or 0)
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 configured_qps = 0
             user_qps = getattr(orchestrator, "_user_initial_qps", None)
@@ -307,7 +434,7 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
             max_tasks_default = 200
             try:
                 from vulnclaw.core.settings import settings as _settings2
-                mt = int(getattr(_settings2, "orchestrator_max_tasks", 0) or 0)
+                mt = int(_settings2.orchestrator_max_tasks or 0)
                 if mt > 0:
                     max_tasks_default = mt
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
@@ -462,7 +589,9 @@ async def _probe_static_recon(target: str, orchestrator, session):
         # 避免 taskgen 同一页面再发 1 次重复请求。
         normal_cache = getattr(orchestrator, '_normal_responses', None)
         if isinstance(normal_cache, dict):
-            normal_cache[target] = {"status": status, "text": text, "headers": headers}
+            # 2026-09-19 契约修复：与 phases_recon 同因——`_normal_responses` 必须统一为
+            # `(status, text, headers)` 三元组，否则引擎侧 dict 属性访问 TypeError / 空基线。
+            normal_cache[target] = (status, text, headers)
     except Exception as _e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"[ATTACK] 写入 normal_responses 缓存失败（忽略）: {_e}")
 
@@ -655,26 +784,64 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
     return result
 
 
+def resolve_dangerous_flag(node: Any, params: Dict[str, Any]) -> bool:
+    """`params["dangerous"]` **只是申请，不是授权** —— 最终口径与本地路径完全一致。
+
+    2026-10-03 安全加固：此前 `dangerous = params.get("dangerous", False)` 意味着
+    **投递方给自己提权**（分布式场景里 params 来自 Redis 队列，任何能连上 Redis 的一方
+    都能写 `{"dangerous": true}`）。现在改为：申请 ∧ 本地门卫放行 —— 门卫口径就是
+    `core/danger_guard.guard.require_approval("exploit_chain", ...)`
+    （COMPLIANCE_MODE 默认 ON ⇒ 硬拒绝；DANGEROUS_MODE=deny ⇒ 拒绝；
+    只有操作者本机显式 `--dangerous`/allow 才为真）。
+
+    与 `deepsec/exploit_chain.py::execute` 里的那道闸门是**同一次判定**（幂等重复调用，
+    只会多一条审计记录），不改变任何既有语义。
+    """
+    requested = bool((params or {}).get("dangerous", False))
+    if not requested:
+        return False
+    try:
+        from vulnclaw.core.danger_guard import guard
+
+        allowed = bool(guard.require_approval(
+            "exploit_chain", f"node={getattr(node, 'node_id', '?')}"))
+    except Exception as exc:  # noqa: BLE001 - 门卫不可用时按拒绝处理
+        logger.error(f"[EXPLOIT_DEEP] 危险操作门卫不可用，按拒绝处理: {exc}")
+        return False
+    if not allowed:
+        logger.warning(
+            "🚫 [EXPLOIT_DEEP] 投递方申请 dangerous=True，但本地门卫拒绝"
+            "（COMPLIANCE_MODE 开启或 DANGEROUS_MODE=deny）⇒ 降级为仅生成 POC。"
+            "**投递方不能自我提权。**"
+        )
+    return allowed
+
+
 async def execute_deep_exploit_node(node: DAGNode, context: DAGContext) -> Dict:
     """Sprint 3: 深度利用节点。
 
     接收已确认漏洞列表，编排利用链（SQLi/LFI/RCE/XSS），
-    生成 POC 或执行实际利用（--dangerous 模式）。
+    生成 POC 或执行实际利用（仅当**本地**危险操作门卫放行时）。
 
     node.params 支持：
-        - dangerous: bool       是否实际执行利用（默认 False，仅生成 POC）
+        - dangerous: bool       **申请**是否实际执行利用（还要过本地门卫，见
+                                resolve_dangerous_flag；默认 False = 仅生成 POC）
         - max_chains: int       最大利用链数量（默认 10）
         - findings_key: str     从 context 读取漏洞列表的 key（默认 "verified_findings"）
     """
     import time as _time
     start = _time.time()
     params = node.params or {}
-    dangerous = params.get("dangerous", False)
+    dangerous_requested = bool(params.get("dangerous", False))
+    dangerous = resolve_dangerous_flag(node, params)
     max_chains = params.get("max_chains", 10)
     findings_key = params.get("findings_key", "verified_findings")
     prefix = params.get("prefix", "")
 
-    logger.info(f"⛓️ [EXPLOIT_DEEP] 深度利用开始: dangerous={dangerous} max={max_chains}")
+    logger.info(
+        f"⛓️ [EXPLOIT_DEEP] 深度利用开始: dangerous={dangerous} "
+        f"(requested={dangerous_requested}) max={max_chains}"
+    )
 
     # 1. 从 context 读取已确认漏洞（DAGContext.get/update 为协程方法，必须 await）
     findings = await context.get(findings_key, [])
@@ -713,6 +880,7 @@ async def execute_deep_exploit_node(node: DAGNode, context: DAGContext) -> Dict:
             "failed": len([r for r in results if not r.get("success")]),
             "elapsed": round(elapsed, 2),
             "dangerous_mode": dangerous,
+            "dangerous_requested": dangerous_requested,
         },
     }
 
@@ -728,7 +896,8 @@ async def execute_deep_exploit_node(node: DAGNode, context: DAGContext) -> Dict:
     return result
 
 
-NODE_EXECUTORS = {
+#: 未加 scope 闸门的原始执行器表（保留引用，便于测试与将来"明知越界仍要跑"的显式场景）
+RAW_NODE_EXECUTORS = {
     NodeType.RECON: execute_recon_node,
     NodeType.RECON_SUB: execute_recon_sub_node,
     NodeType.RECON_ALIVE: execute_recon_alive_node,
@@ -743,6 +912,13 @@ NODE_EXECUTORS = {
     NodeType.SUBGRAPH: execute_subgraph_node,
     NodeType.CODE_SCAN: execute_code_scan_node,  # Sprint 2
     NodeType.EXPLOIT_DEEP: execute_deep_exploit_node,  # Sprint 3
+}
+
+# ★ 对外唯一权威执行器表：**每个入口都先过 fail-closed 的 scope 闸门**。
+#   越界目标 ⇒ 记 error 台账（死信 jsonl）+ 抛 NodeScopeViolation，由调度器标 FAILED。
+#   未配置 ALLOWED_SCOPE 时闸门恒放行 ⇒ 现有单机 / 靶场 / 分布式默认行为**零变化**。
+NODE_EXECUTORS = {
+    nt: scope_guarded(fn) for nt, fn in RAW_NODE_EXECUTORS.items()
 }
 
 

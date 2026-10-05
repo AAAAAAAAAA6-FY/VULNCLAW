@@ -84,7 +84,7 @@ async def _run_oob_scan(
     # 对私网目标不可达 → 改用 127.0.0.1 的 HTTP/LDAP(TCP) 监听器闭环：JNDI（ldap/rmi）
     # 与 HTTP 型载荷都能被本机监听器捕获，DNS 型载荷本地无法回连，跳过。
     from vulnclaw.config import settings as _st
-    _local_base = str(getattr(_st, "oob_base_url", "") or "").strip().rstrip("/")
+    _local_base = str(_st.oob_base_url or "").strip().rstrip("/")
     _local_ldap = local_oob_ldap_base()
     if _local_base and _local_ldap:
         token = secrets.token_hex(8)
@@ -144,7 +144,7 @@ async def _run_oob_scan(
 
     token = probe["token"]
     obs_http = probe["url"]          # https://<token>.<domain>/
-    obs_dns = f"{token}.{probe['domain']}"
+    obs_dns = probe.get("dns") or f"{token}.{probe['domain']}"  # URL 型通道（webhook/selfhost）无 DNS 形态，make_probe 的 dns 槽已兜底成回调 URL，此处不得再按 {token}.{domain} 自拼
     logger.debug(f"[{engine_name}] OOB 盲打 -> {obs_dns}")
 
     for template in payload_templates:
@@ -180,7 +180,7 @@ async def _run_oob_scan(
     proto = first.protocol
     ts = (first.extra or {}).get("timestamp") or first.extra.get("time") or first.time or ""
     # Z2.4：把带外回调节点时间戳 + 可复现命令写入 evidence（报告含实锤证据）
-    repro_curl = f"curl -s --max-time 5 'http://{obs_dns}/'"
+    repro_curl = f"curl -s --max-time 5 '{obs_dns}'" if "://" in obs_dns else f"curl -s --max-time 5 'http://{obs_dns}/'"
     return enrich_finding({
         'url': url,
         'parameter': param,

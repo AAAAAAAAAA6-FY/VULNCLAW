@@ -14,7 +14,7 @@ from urllib.parse import urlparse
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.context import get_scan_context
 from vulnclaw.core.settings import settings
-from vulnclaw.core.utils import async_get, vuln_category
+from vulnclaw.core.utils import async_get, vuln_category, restore_original_url
 from vulnclaw.core.scanner import _load_engines
 from vulnclaw.core.oob_channel import reset_oob_breaker
 from vulnclaw.core.auth.session_manager import get_session_manager
@@ -48,11 +48,23 @@ def compress_prompt(prompt: str, max_len: int = 16000) -> str:
         len(prompt), len(header + body), len(kept),
     )
     return header + body
+
+def _norm_evidence(ev: str) -> str:
+    """去重用：抹掉证据里的动态片段（随机 token / 端口 / 时间戳 / OOB 回调域名），
+    使同源同型但带随机值（如 SSRF OOB 回调 ID）的发现能正确合并，避免报告噪声。"""
+    import re
+    s = str(ev or "").lower()
+    s = re.sub(r"[0-9a-f]{12,}", "<hex>", s)
+    s = re.sub(r"\d{9,13}", "<ts>", s)
+    s = re.sub(r":\d{2,5}", ":<port>", s)
+    s = re.sub(r"[a-z0-9]{10,}\.(oast|oob|burpcollaborator|interactsh)", "<oob>", s)
+    return s.strip()
 from vulnclaw.engines.auxiliary_engines import APIVersionDiffEngine, RequestSmugglingEngine, HTTP2WebSocketEngine  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 from vulnclaw.engines.http_engines import CachePoisonEngine  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 from .phases import bind_phase_methods  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 from vulnclaw.core_modules.metrics import get_metrics  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 from vulnclaw.modules.live_intake import LiveIntake, drain_pending, set_live_intake  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.ai.v100.orchestrator_findings import FindingEvidenceMixin  # noqa: E402 - PoC 富化方法统一收口到 mixin（2026-09-24）
 def build_multi_role_sessions(session_mgr, role_tokens: Dict[str, Dict], domain: str = "127.0.0.1") -> int:
     """多角色会话装载函数（供 IDOR/BOLA 多账号 E2E 与脚本直接调用）。
 
@@ -97,7 +109,7 @@ def build_multi_role_sessions(session_mgr, role_tokens: Dict[str, Dict], domain:
     return count
 
 
-class V100Orchestrator:
+class V100Orchestrator(FindingEvidenceMixin):
     """v100 facade coordinating the scan phases."""
     _safe_params = {
         'callback', '_', 'timestamp', 'nonce', 'version', 'format',
@@ -117,6 +129,8 @@ class V100Orchestrator:
         self.shared_knowledge = self._ensure_shared_knowledge()
         self._normal_responses_lock = asyncio.Lock()
         self._normal_responses: Dict[str, Dict] = {}
+        # 2026-09-21：基线时间戳（供 TTL 老化 + 坏基线自愈）。见 NORMAL_BASELINE_TTL_S。
+        self._normal_responses_ts: Dict[str, float] = {}
         self._max_normal_responses = 500
         # 优化5: 基线响应 single-flight（同一 URL 的并发任务只发一次 baseline GET）
         self._normal_resp_inflight: Dict[str, Any] = {}
@@ -196,8 +210,8 @@ class V100Orchestrator:
         try:
             import os as _os
             import json as _json
-            if getattr(settings, "incremental_scan", False):
-                _ip = getattr(settings, "incremental_state_file", "") or ""
+            if settings.incremental_scan:
+                _ip = settings.incremental_state_file or ""
                 if _ip and _os.path.exists(_ip):
                     with open(_ip, "r", encoding="utf-8") as _f:
                         _loaded = _json.load(_f)
@@ -247,6 +261,10 @@ class V100Orchestrator:
         self._coord_dispatch_count: int = 0  # SP18 协调器派发子 agent 数
         # SH17.1 阶段预算：per-phase wall-clock 上限（settings 带默认值；<=0 不限制）
         self._phase_timeouts_hit: List[str] = []
+        # 2026-10-03：阶段**异常终止**台账（与 _phase_timeouts_hit 对称）。
+        # 起因：DualAgent 的 gather(return_exceptions=True) 把异常对象整个丢弃，
+        # ⇒ scan/agent_coordinator 崩了也照样产出"看起来完整"的报告。
+        self._phase_errors_hit: List[Dict[str, str]] = []
         self._phase_budgets: Dict[str, int] = {}
         for _n in self._STAGES:
             _b = int(getattr(settings, f'phase_timeout_{_n}_s', 0) or 0)
@@ -265,7 +283,7 @@ class V100Orchestrator:
         self._http2_ws_findings = 0
         self._cache_poison_findings = 0
         self._task_counter = 0
-        self._concurrency_semaphore = asyncio.Semaphore(7)
+        self._concurrency_semaphore = asyncio.Semaphore(settings.scan_concurrency)
         self._stats_ttl = 1.0
         self._rate_stats_cache: Optional[Tuple[float, Dict]] = None
         self._model_stats_cache: Optional[Tuple[float, Dict]] = None
@@ -330,11 +348,17 @@ class V100Orchestrator:
         score = 0
         try:
             logger.info("   📊 正在探测目标抗压能力...")
+            _t_probe_start = time.perf_counter()
             status, body, headers = await async_get(self.target, session=self.session, timeout=settings.request_timeout)
+            # 延迟反馈（2026-09-19）：同一次探测请求顺带测真实 RT，不产生额外流量。
+            rt_ms = (time.perf_counter() - _t_probe_start) * 1000.0
 
-            cf_ray = headers.get('CF-Ray', '')
-            server = headers.get('Server', '')
-            x_powered = headers.get('X-Powered-By', '')
+            # 见 docs/records/incidents/2026-09-16-header-name-case-sensitive.md —— 头名大小写敏感会让 CDN(+20/+15) 与 WAF 头(+5) 分支静默失效、score 恒低 ⇒ 档位永远落最保守档。统一转小写键查询（打分权重与档位阈值完全不变）。
+            _h = {str(k).lower(): v for k, v in (headers or {}).items()}
+
+            cf_ray = _h.get('cf-ray', '')
+            server = _h.get('server', '')
+            x_powered = _h.get('x-powered-by', '')
 
             if cf_ray or 'cloudflare' in server.lower():
                 score += 20
@@ -363,7 +387,7 @@ class V100Orchestrator:
 
             waf_headers = ['x-sucuri-id', 'x-akamai-transformed', 'x-iinfo', 'x-cdn', 'x-protected-by']
             for h in waf_headers:
-                if h in headers:
+                if h in _h:  # 走归一化后的头表（原 `h in headers` 对 HTTP/2 小写头名失效）
                     score += 5
                     logger.info(f"      🔍 检测到 WAF 头部: {h} (+5)")
                     break
@@ -387,6 +411,43 @@ class V100Orchestrator:
 
             logger.info(f"   ⚡ 自适应调速: {level}")
             logger.info(f"      📊 抗压分数: {score} 分 → QPS: {qps}, 并发任务: {tasks}")
+
+            # 延迟反馈降档（2026-09-19）：score 只反映"目标是什么"（CDN/WAF/后端），
+            # 完全不反映"此刻有多慢"。弱网或目标已过载时 score 仍可能很高，
+            # 只按 score 给高档位就是持续加压。这里用刚刚这次探测的真实 RT 兜底降档，
+            # 不需要任何额外请求。阈值 0 = 关闭。
+            _slow_ms = int(settings.auto_tune_slow_latency_ms or 0)
+            if _slow_ms > 0 and rt_ms > _slow_ms:
+                _qps_before, _tasks_before = qps, tasks
+                qps = min(qps, 2)
+                tasks = min(tasks, 15)
+                logger.warning(
+                    f"      🐌 延迟降档: latency={rt_ms:.0f}ms > 阈值 {_slow_ms}ms → "
+                    f"降档 qps={qps}(原 {_qps_before}), tasks={tasks}(原 {_tasks_before})"
+                )
+
+            # 可选增强：容量探测（ENABLE_TARGET_PROBE）已跑过时，叠加其安全上限（取 min）。
+            # 探针是 opt-in、结果来自模块级缓存（本次不发新请求）；任何异常一律忽略 ——
+            # 探针问题绝不能中断调速（T15 容错纪律）。
+            if settings.enable_target_probe:
+                try:
+                    from vulnclaw.core.target_capacity_probe import (
+                        get_safe_concurrency,
+                        get_safe_qps,
+                    )
+
+                    _probed_qps = get_safe_qps(self.target)
+                    _probed_tasks = get_safe_concurrency(self.target)
+                    # 口径：qps/tasks 全程保持 **int**（探针返回 float，向下取整更保守）；
+                    # 下游 get_rate_limiter(initial_qps) 不该收到 float。
+                    if _probed_qps is not None and int(_probed_qps) < int(qps):
+                        qps = int(_probed_qps)
+                        logger.info(f"      📉 容量探测上限生效: QPS → {qps}")
+                    if _probed_tasks is not None and int(_probed_tasks) < int(tasks):
+                        tasks = int(_probed_tasks)
+                        logger.info(f"      📉 容量探测上限生效: 并发任务 → {tasks}")
+                except Exception as _pe:  # noqa: BLE001 - T15: 探针异常不得影响调速
+                    logger.debug(f"      ⚠️ 容量探测上限读取失败（忽略）: {_pe}")
 
             if self._user_initial_qps is not None:
                 qps = self._user_initial_qps
@@ -492,7 +553,7 @@ class V100Orchestrator:
             return pool
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"加载模型池失败: {e}，使用默认模型")
-            return getattr(settings, 'DEFAULT_AI_MODEL_CODES', ["1", "2", "4", "5"])
+            return settings.DEFAULT_AI_MODEL_CODES
 
     def _models_for_task(self, task_type: str) -> List[str]:
         """P2-1: 任务类型 → 候选模型列表（router 推荐 ∩ 全局池）。
@@ -747,7 +808,9 @@ class V100Orchestrator:
             if prof.scan_timeout_s:
                 try:
                     from vulnclaw.config.settings import settings
-                    settings.max_scan_time = int(prof.scan_timeout_s)
+                    # PROFILE_SCAN_TIMEOUT_S>0 时覆盖模式自带墙钟（env 可调，0=不覆盖）
+                    _ovr = int(settings.profile_scan_timeout_override or 0)
+                    settings.max_scan_time = _ovr if _ovr > 0 else int(prof.scan_timeout_s)
                 except Exception as exc:  # noqa: BLE001 - 超时覆盖失败不阻塞
                     logger.debug(f"模式超时应用失败（忽略）: {exc}")
             logger.info(
@@ -976,15 +1039,14 @@ class V100Orchestrator:
         为避免和 stop_stream_verify 并发时互相打架，这里再临时用 batch 替换 pending 列表。
         """
         # 保存 & 替换：让 _verify_all_findings 只处理这批增量。
-        # 修复：_stream_flush_pending 在收集批次时就已把条目加入 _stream_touched_keys，
-        # 而 _verify_all_findings 会跳过 touched 条目 → stream 批次从未真正验证
-        # （表现为"增量批次 #N: X 条"后紧跟"收尾阶段跳过 X 条"，finding 全部丢失）。
-        # 验证前临时摘除 batch keys，验证后恢复，收尾阶段仍不会重复处理。
+        # 见 docs/records/incidents/2026-09-22-streamverify-touched-keys.md —— flush 收集批次时就已加入 `_stream_touched_keys`，而 `_verify_all_findings` 会**跳过 touched 条目** ⇒ 批次从未真正验证（"增量批次 #N: X 条"后紧跟"收尾阶段跳过 X 条"，finding 全部丢失）。故验证前临时摘除 batch keys、验证后恢复，收尾阶段仍不会重复处理。
         batch_keys = {self._finding_verify_key(v) for v in batch}
         async with self._pending_verify_lock:
             saved_pending = list(self._pending_verify)
             self._pending_verify = list(batch)
             self._stream_touched_keys -= batch_keys
+            # 见 docs/records/incidents/2026-09-22-streamverify-touched-keys.md —— 摘取瞬间 pending 只剩本批次 ⇒ 进度行"发现"数字跳水（实测 110→49），日志误导；记下摘取前数量供进度行加回。
+            self._verify_inflight = len(saved_pending)
         _batch_ok = False
         try:
             await self._verify_all_findings()
@@ -1011,6 +1073,8 @@ class V100Orchestrator:
                         merged.append(v)
                         seen_keys.add(self._finding_verify_key(v))
                 self._pending_verify = merged
+                # 验证批次处理完毕，摘取补偿清零（进度行恢复正常口径）
+                self._verify_inflight = 0
 
 
     @staticmethod
@@ -1053,10 +1117,251 @@ class V100Orchestrator:
                 return "likely" if is_real else "suspicious"
             return "suspicious"
         return "likely" if is_real else "suspicious"
-    def _add_finding(self, finding: Dict):
+    def _restore_finding_url(self, finding: Dict) -> None:
+        """把 ``finding["url"]`` 从"注入后 URL"还原为原始端点（就地，失败静默）。
+
+        2026-09-20 收口：约 50 处 finding 构造直接把 ``build_attack_url(...)`` 的结果写进
+        ``url``（web_engines / net_engines / input_engines / framework_zero_day_engines /
+        web_advanced_engines / deserialization …），下游拿它再注入一次就叠成
+        ``?login_email=*?login_email=*``：既进报告与 Burp 候选，又可能触发客户端解析失败
+        而被误当"服务端错误回显"。逐引擎改造约 50 处易漏，故在入库口单点收口。
+        载荷仍保留在 ``payload``/``parameter``（复现命令由 ``build_reproduction`` 重建），不丢信息。
+        """
+        if not isinstance(finding, dict):
+            return
+        try:
+            raw = str(finding.get("url") or "")
+            clean = restore_original_url(
+                raw,
+                str(finding.get("parameter") or ""),
+                str(finding.get("payload") or finding.get("attack_payload") or ""),
+            )
+            if clean and clean != raw:
+                finding["url"] = clean
+                logger.debug(f"   [URL清洗] {raw} -> {clean}")
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            audit_suppressed()
+
+    def _funnel_bump(self, kind: str, n: int = 1, reason: str = "") -> None:
+        """记录一次"命中漏斗"事件（引擎命中 / 进验证队列 / 入库 / 丢弃+原因）。
+
+        为什么需要（2026-09-21，用户："为什么什么有用的结果都没有"）：
+          实测一轮 `coverage.stats.findings_total=23`（引擎确实命中 23 条），但报告只有 2 条；
+          中间 21 条的**去向完全无法回答** —— 只能靠翻日志逐段猜（本轮排查花了 6 次探查）。
+          铁证方法：checkpoint DB 的 `finding` 表（P5-1 每次 `_add_finding` 都落库）只有 2 行
+          ⇒ 那 21 条**从未入库**，不是"入库后被删"。
+        本方法把这些事件计数，报告前由 `_funnel_summary()` 落盘
+        `_runtime_cache/metrics/finding_funnel.jsonl`（每轮一行）+ 打一行 INFO 摘要，
+        使"为什么没结果"从"翻日志猜"变成"看一行账"。任何异常静默，绝不阻断扫描。
+        """
+        try:
+            f = getattr(self, "_funnel", None)
+            if not isinstance(f, dict):
+                f = {"engine_hits": 0, "queued_for_verify": 0, "published": 0, "dropped": {}}
+                self._funnel = f
+            if kind == "dropped":
+                _r = reason or "unknown"
+                f["dropped"][_r] = int(f["dropped"].get(_r, 0)) + int(n)
+            elif isinstance(f.get(kind), int):
+                f[kind] += int(n)
+        except Exception:  # noqa: BLE001 - 记账绝不阻断扫描
+            pass
+
+    def _pending_review_add(self, kind: str = "finding", reason: str = "", finding=None,
+                            hint: str = "", extra=None) -> Optional[Dict]:
+        """统一"存疑/待复核"台账入口（2026-09-21，用户："统一记录在报告里，方便 AI agent 再次验证"）。
+
+        为什么统一：此前"扫描器自己拿不准"的信息散落且大多不可见 ——
+          `bundle` 判非漏洞走 `logger.debug`；OOB"已注入未回调"仍带 verdict=confirm 混进报告；
+          引擎/阶段超时只留一行 WARNING；合规拦截只打印一次；catch-all 抑制静默跳过。
+          ⇒ 报告只有"结论"，没有"哪里没测到/为什么没确认"，复核无从下手。
+        本方法把所有这类信息收成**一条规范化条目**（原因枚举 + 给复核 AI 的 hint + 最小复现上下文），
+        随报告落盘 `report["pending_review"]` 与同目录 `needs_review_*.md/.jsonl`。
+        **只记录、不改判**；任何异常静默（台账绝不阻断出报告）。
+        """
+        try:
+            from vulnclaw.core.pending_review import build_entry
+
+            entries = self._pending_review
+            _rid = "RV-%04d" % (len(entries) + 1)
+            e = build_entry(kind=kind, reason=reason, finding=finding, hint=hint,
+                            extra=extra, review_id=_rid)
+            entries.append(e)
+            return e
+        except Exception:  # noqa: BLE001
+            audit_suppressed()
+            return None
+
+    def _collect_runtime_review_gaps(self) -> None:
+        """把"运行期才知道"的存疑项补进台账（报告前调用一次）：catch-all 抑制汇总。
+
+        这些不是 finding 级事件（数量多、无单条价值），但**必须留痕**：否则"12 条 OAuth 猜测
+        路径被判兜底页后静默消失"这种事，复核 AI 完全看不到（既不在漏洞列表，也不在台账）。
+        """
+        try:
+            from vulnclaw.core.catch_all import get_suppressed
+
+            for _host, _paths in (get_suppressed() or {}).items():
+                if not _paths:
+                    continue
+                self._pending_review_add(
+                    kind="suppressed_summary", reason="catch_all_suppressed",
+                    extra={"host": _host, "count": len(_paths), "paths": list(_paths)[:40],
+                           "note": "这些路径因与'不存在路径'响应同签名被判为 SPA 兜底页，未产出 finding"},
+                )
+        except Exception:  # noqa: BLE001
+            audit_suppressed()
+        # 合规拦截汇总（被拦 = 没做成的验证）：例如 exploit_verify 被拦 ⇒ 注入类漏洞永远
+        # 只能停在"疑似"。不复核就无法区分"验证没过"与"根本没让验证"。
+        try:
+            from vulnclaw.core.danger_guard import compliance_blocks
+
+            for _b in compliance_blocks() or []:
+                self._pending_review_add(
+                    kind="gap", reason="compliance_blocked",
+                    extra={"op": _b.get("op"), "detail": _b.get("detail"),
+                           "danger_mode": _b.get("mode"),
+                           "note": "合规模式（COMPLIANCE_MODE）拦截；如需真实验证需 COMPLIANCE_MODE=0"},
+                )
+        except Exception:  # noqa: BLE001
+            audit_suppressed()
+
+    def _funnel_summary(self) -> None:
+        """漏斗账本落盘 + 一行摘要（报告生成前调用，见 `_apply_final_review_gate` 尾部）。"""
+        try:
+            import json as _json
+            import os as _os
+
+            from vulnclaw.core.coverage import get_coverage_ledger
+
+            # 报告前把"运行期才知道"的存疑项（catch-all 抑制汇总等）补进台账
+            self._collect_runtime_review_gaps()
+
+            f = self._funnel if isinstance(getattr(self, "_funnel", None), dict) else {}
+            try:
+                _snap = get_coverage_ledger(str(getattr(self, "target", "") or "")).snapshot()
+                f["engine_hits"] = int((( _snap.get("stats") or {}).get("findings_total")) or 0)
+            except Exception:  # noqa: BLE001
+                f.setdefault("engine_hits", 0)
+            f["report_findings"] = len(getattr(self, "findings", []) or [])
+            f["target"] = str(getattr(self, "target", "") or "")
+            f["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            try:
+                _p = _os.path.join("_runtime_cache", "metrics", "finding_funnel.jsonl")
+                _os.makedirs(_os.path.dirname(_p), exist_ok=True)
+                with open(_p, "a", encoding="utf-8") as _w:
+                    _w.write(_json.dumps(f, ensure_ascii=False) + "\n")
+            except Exception:  # noqa: BLE001
+                pass
+            _drp = ", ".join(f"{k}={v}" for k, v in sorted((f.get("dropped") or {}).items())) or "无"
+            logger.info(
+                "🧾 [命中漏斗] 引擎原始命中 %d ｜ 进验证队列 %d ｜ 入库 %d ｜ 报告 %d ｜ 待复核台账 %d ｜ 丢弃: %s",
+                f.get("engine_hits", 0), f.get("queued_for_verify", 0),
+                f.get("published", 0), f.get("report_findings", 0),
+                len(getattr(self, "_pending_review", []) or []), _drp,
+            )
+            _gap = int(f.get("engine_hits", 0)) - int(f.get("published", 0)) - int(f.get("queued_for_verify", 0))
+            if _gap > 0:
+                logger.warning(
+                    "⚠️ [命中漏斗] %d 条引擎命中**既未入库也未进验证队列**（原因见上方 dropped 分布；"
+                    "账本: _runtime_cache/metrics/finding_funnel.jsonl）", _gap,
+                )
+        except Exception:  # noqa: BLE001 - 账本绝不阻断出报告
+            pass
+
+    async def _confirm_oob_pending(self, wait_s: Optional[float] = None) -> Dict[str, int]:
+        """OOB 盲打闭环：对 `oob_pending` finding 做一次**集中长轮询**（按 scan_id 精确配对）。
+
+        为什么需要（2026-09-21，用户："给 OOB 盲打补证实链路"）：
+          `engines/net_engines.py` 的 OOB SSRF 分支先做短轮询，未命中就返回
+          `oob_pending=True` 的 Medium finding，并注释写明"交由 verify 阶段长轮询按 scan_id
+          配对确认"。实测两点都不达标：
+            ① verify 侧 `wait_local_oob(timeout=3)` + `_poll_collaborator_callback` 只等 3~4s
+               —— 而 DNS 外带/目标排队回连常需几十秒 ⇒ 基本必然"未确认"；
+            ② **未命中时 finding 原样放行**，仍带 `verdict=confirm` / `confidence=high` /
+               `ai_verdict=真实漏洞` ⇒ 报告里出现"已注入、零回调"却高置信度的条目
+               （人工复核确认零回调 = 误报；`core/models.py` 只打了"待确认≠已验证"的补丁，
+                没管报告字段与分桶，所以报告表面仍是"已确认"）。
+        本方法在报告前一次性做对：
+          ① 命中（scan_id 出现在回调原文里）→ `oob_confirmed=True`、`verdict=confirm`、
+             Medium→**High**（真回连才配 High）、证据追加回调原文；
+          ② 无回调 → **抹掉伪装字段**（`verdict=pending_review` / `ai_verdict=待OOB确认（无回调）` /
+             `confidence=low`）并移入 `pending_review` 桶，绝不留在"已确认漏洞"列表。
+        `OOB_CONFIRM_WAIT_S` 控制等待秒数（默认 60；<=0 = 关闭本步，零行为变更）。异常静默。
+        """
+        out = {"pending": 0, "confirmed": 0, "downgraded": 0}
+        try:
+            _wait = float(settings.oob_confirm_wait_s or 0) \
+                if wait_s is None else float(wait_s)
+            if _wait <= 0:
+                return out
+            pend = [f for f in (getattr(self, "findings", []) or [])
+                    if isinstance(f, dict) and f.get("oob_pending") and not f.get("oob_confirmed")]
+            if not pend:
+                return out
+            out["pending"] = len(pend)
+            domain = str(getattr(self, "_collaborator_domain", "") or "") or next(
+                (str(f.get("oob_domain") or "") for f in pend if f.get("oob_domain")), "")
+            records: list = []
+            if domain:
+                from vulnclaw.modules.vuln_scanner import get_interactsh_poll
+
+                logger.info(f"📡 [OOB闭环] 对 {len(pend)} 条待确认盲打做集中长轮询"
+                            f"（≤{_wait:.0f}s, domain={domain}）")
+                try:
+                    records = await asyncio.wait_for(
+                        get_interactsh_poll(domain, timeout=int(max(1, _wait)),
+                                            target=str(getattr(self, "target", "") or "")),
+                        timeout=_wait + 20) or []
+                except Exception as exc:  # noqa: BLE001 - 轮询异常按"未确认"处理
+                    logger.warning(f"📡 [OOB闭环] 轮询异常（按未确认处理）: {exc}")
+            blob = " ".join(str(r) for r in records)
+            for f in pend:
+                sid = str(f.get("oob_scan_id") or "")
+                if sid and sid in blob:
+                    f["oob_confirmed"] = True
+                    f["oob_pending"] = False
+                    f["verdict"] = "confirm"
+                    f["confidence"] = "high"
+                    if str(f.get("severity", "")).strip().capitalize() == "Medium":
+                        f["severity"] = "High"
+                    f["ai_verdict"] = "真实漏洞（OOB 回调已确认）"
+                    f["oob_evidence"] = blob[:300]
+                    out["confirmed"] += 1
+                    logger.info(f"   ✅ [OOB闭环] 回调命中确认: {f.get('type')} "
+                                f"(param={f.get('parameter')}, scan_id={sid})")
+                else:
+                    f["verdict"] = "pending_review"
+                    f["confidence"] = "low"
+                    f["ai_verdict"] = "待OOB确认（无回调）"
+                    f["pending_review_reason"] = (
+                        f"OOB 盲打已注入但 {_wait:.0f}s 内无 DNS/HTTP 回调（scan_id={sid}）")
+                    f["oob_pending"] = False        # 已处理过，避免终稿门重复降级
+                    # 统一台账（用户："统一记录在报告里方便 AI 再次验证"）：带上 scan_id/域名/等待时长，
+                    # 复核 AI 可直接照 payload 重放并做 ≥120s 长轮询。
+                    self._pending_review_add(
+                        kind="finding", reason="oob_no_callback", finding=f,
+                        extra={"scan_id": sid, "oob_domain": str(f.get("oob_domain") or ""),
+                               "waited_s": int(_wait),
+                               "note": "已注入未回调；若目标 egress 被封禁则不可证实"})
+                    out["downgraded"] += 1
+                    logger.warning(f"   ⚠️ [OOB闭环] 无回调 → 降级为待人工复核: {f.get('type')} "
+                                   f"(param={f.get('parameter')}, scan_id={sid})")
+            logger.info(f"📡 [OOB闭环] 完成: 待确认 {out['pending']} / 回调确认 {out['confirmed']}"
+                        f" / 无回调降级 {out['downgraded']}")
+        except Exception:  # noqa: BLE001 - 闭环失败绝不影响出报告
+            audit_suppressed()
+        return out
+
+    def _add_finding(self, finding: Dict, source: str = ""):
+        # 见 docs/records/incidents/2026-09-19-global-scan-batch-swallowed.md —— `_execute_global_scan` 以 `_add_finding(r, engine_name)` 两参调用而原签名只有 finding ⇒ TypeError 被外层 `except Exception` 吞成"全局扫描 xxx 失败"，并中止该引擎**本批全部**结果入库（生产日志实证：cors / open_redirect / dns_security）。现改为可选 source 形参并按调用方原意回填 finding["source"]，单参调用方行为不变。
+        if source and isinstance(finding, dict):
+            finding.setdefault("source", source)
+        # 2026-09-20：入库前统一还原"注入后的 URL"（收口点，详见 _restore_finding_url）
+        self._restore_finding_url(finding)
         # 第2点：已知负样本端点拦截（2026-09-06）。命中 negative_endpoints 的 url
         # 在落库前判误报丢弃，避免 /safe 类已知安全端点污染报告（验证层补拦截）。
-        _neg = [x.strip() for x in (getattr(settings, "negative_endpoints", "") or "").split(",") if x.strip()]
+        _neg = [x.strip() for x in (settings.negative_endpoints or "").split(",") if x.strip()]
         if _neg:
             _url = str(finding.get("url", ""))
             if any(n in _url for n in _neg):
@@ -1066,6 +1371,34 @@ class V100Orchestrator:
             finding["verdict"] = self._classify_finding_verdict(finding)
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"verdict 分级失败，跳过: {exc}")
+        # 2026-09-22：**结果去重（同源重复）** —— url + type 相同且**证据字符串完全相同**
+        # ⇒ 视为同一条，只累加计数、不改判定口径。
+        # 实测：静态特征型 DOM XSS 被 8 个字典参数各报一条（18 条实为 1 条），
+        #      一轮 45 条 finding 只有 27 个唯一 (type,param) ⇒ 约 40% 是重复条目，
+        #      既淹没报告也把"待复核台账"撑成噪声。合并时保留重复参数列表便于溯源。
+        # 2026-09-22：**结果去重（同源重复）** —— (url, type) 相同且**证据（去动态 token 后）相同**
+        # ⇒ 视为同一条，只累加计数、合并参数清单，不改判定口径。
+        # 实测：静态特征型 DOM XSS 被 8 个字典参数各报一条（18 条实为 1 条）；OOB SSRF 回调带
+        # 随机 token 也会炸出大量"重复"条目 ⇒ 用 _norm_evidence 归一后再比，噪声合并。
+        _ev = _norm_evidence(finding.get("evidence") or "")
+        _ukey = (str(finding.get("url", "")), str(finding.get("type", "")))
+        if _ev:
+            for _f in self.findings:
+                if (str(_f.get("url", "")), str(_f.get("type", ""))) == _ukey and \
+                        _norm_evidence(_f.get("evidence") or "") == _ev:
+                    _f["dup_count"] = int(_f.get("dup_count") or 1) + 1
+                    try:
+                        _dup = _f.setdefault("dup_params", [])
+                        _p = str(finding.get("parameter") or "")
+                        if _p and _p not in _dup:
+                            _dup.append(_p)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
+                        self._funnel_bump("dedup_dropped", 1, "evidence_identical")
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
         key = (
             finding.get('url', ''),
             finding.get('parameter', ''),
@@ -1080,6 +1413,7 @@ class V100Orchestrator:
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"finding 后处理跳过: {exc}")
             self.findings.append(finding)
+            self._funnel_bump("published")  # 命中漏斗：入库计数
             self._seen_ut.add((str(finding.get("url", "")), str(finding.get("type", ""))))
             # SP16.1 回注：产出 finding → bandit 正样本（默认关，无代价）
             # K2: _bandit 在 run() 内第1669行才初始化，此前 _add_finding 可能已被全局
@@ -1116,179 +1450,10 @@ class V100Orchestrator:
     # ------------------------------------------------------------------
     # 轨道2 2.1: PoC 复现信息（reproduction_steps + curl_command）
     # ------------------------------------------------------------------
-    _REPRO_EXPECTATION = {
-        "sqli": "响应出现数据库报错（如 You have an error in your SQL syntax）或布尔/延时差异",
-        "nosql": "响应出现 NoSQL 报错，或条件恒真/恒假返回不同",
-        "xss": "payload 原样回显且未转义（查看页面源码确认未被编码）",
-        "cmdi": "响应中包含命令执行结果（如 uid=0(root) 或 whoami 输出）",
-        "rce": "响应中包含命令执行结果（如 uid=0(root)）",
-        "lfi": "响应中包含目标文件内容（如 /etc/passwd 的 root:x:0:0）",
-        "rfi": "远程文件内容被包含并在服务端执行",
-        "ssrf": "服务端发起对外请求（OOB/DNS 回调或内网响应回显）",
-        "xxe": "外部实体内容被解析回显或产生 OOB 回调",
-        "ssti": "模板表达式被求值（如 {{7*7}} → 49）",
-        "el_injection": "EL/SpEL 表达式被求值（如 ${7*7} → 49）",
-        "deserialization": "反序列化被触发（延时 / OOB 回调 / 命令执行迹象）",
-        "open_redirect": "响应 301/302 且 Location 指向外部域名",
-        "idor": "可访问或篡改其他用户对象的资源",
-        "file_upload": "上传文件可被访问且在服务端被解析执行",
-        "jwt": "伪造/篡改的 token 被服务端接受",
-        "oauth": "redirect_uri / state 校验被绕过",
-        "cors": "Access-Control-Allow-Origin 反射任意 Origin 且允许凭证",
-        "crlf": "响应头被注入（Set-Cookie 或自定义头）",
-        "host_header": "Host 头被反射进链接或缓存键",
-        "cache_poison": "缓存被写入恶意内容，其他用户可命中",
-        "graphql": "GraphQL 内省/注入查询返回预期数据",
-        "info_leak": "响应中包含敏感信息（路径 / 堆栈 / 密钥）",
-        "security_headers": "缺失关键安全响应头（CSP / HSTS / X-Frame-Options）",
-        "race_condition": "并发请求导致状态不一致（超额 / 重复提交）",
-        "business_logic": "业务逻辑校验被绕过（金额 / 数量 / 权限）",
-        "ldap": "LDAP 查询被注入，返回非预期条目",
-        "xpath": "XPath 表达式被注入，返回非预期节点",
-        "hpp": "同名参数被拼接，服务端行为与预期不一致",
-        "smuggling": "前后端解析不一致，请求被走私",
-    }
-
-    @staticmethod
-    def _sh_quote(value: str) -> str:
-        """shell 单引号安全转义（payload 常含引号，直接拼接会破坏命令）。"""
-        return "'" + str(value).replace("'", "'\\''") + "'"
-
-    def _expected_observation(self, finding: Dict) -> str:
-        """2.1: 按漏洞类型给出"预期现象"描述。"""
-        vtype = str(finding.get("type", "")).lower()
-        for key, expect in self._REPRO_EXPECTATION.items():
-            if key in vtype:
-                return expect
-        return "响应与正常基线出现显著差异（对比状态码 / 长度 / 内容）"
-
-    def _build_repro_url(self, finding: Dict) -> str:
-        """2.1: 构造复现 URL（GET 时把 payload 注入目标参数）。"""
-        url = str(finding.get("url") or self.target or "").strip()
-        param = finding.get("parameter") or finding.get("param") or ""
-        payload = str(finding.get("payload") or "")
-        method = str(finding.get("method") or "GET").upper()
-        if not param or not payload or method != "GET":
-            return url
-        try:
-            from vulnclaw.core.utils import build_attack_url
-
-            base, _, query = url.partition("?")
-            return build_attack_url(base, param, payload, query)
-        except Exception:  # noqa: BLE001
-            return url
-
-    def _request_cookie_header(self) -> str:
-        """2.1: 提取复现所需的 Cookie（会话 + Burp 抓取）。"""
-        cookies: Dict[str, str] = {}
-        try:
-            burp_cookies = (self._recon_brief or {}).get("burp_cookies") or {}
-            if isinstance(burp_cookies, dict):
-                cookies.update({str(k): str(v) for k, v in burp_cookies.items()})
-        except Exception:  # noqa: BLE001
-            audit_suppressed()
-        try:
-            if self.session is not None and getattr(self.session, "cookies", None):
-                for k, v in self.session.cookies.items():
-                    cookies.setdefault(str(k), str(v))
-        except Exception:  # noqa: BLE001
-            audit_suppressed()
-        return "; ".join(f"{k}={v}" for k, v in cookies.items())
-
-    def _build_curl_command(self, finding: Dict, attack_url: str) -> str:
-        """2.1: 生成可直接复制执行的 curl 复现命令。"""
-        method = str(finding.get("method") or "GET").upper()
-        if method not in ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"):
-            method = "GET"
-        param = finding.get("parameter") or finding.get("param") or ""
-        payload = str(finding.get("payload") or "")
-
-        parts = [f"curl -i -s -k -X {method}", self._sh_quote(attack_url)]
-
-        if method != "GET" and param and payload:
-            parts.append(f"--data-urlencode {self._sh_quote(f'{param}={payload}')}")
-        elif method != "GET":
-            parts.append(f"--data {self._sh_quote(finding.get('data', '') or '')}")
-
-        for header_key, header_val in (finding.get("headers") or {}).items():
-            if str(header_key).lower() in ("cookie", "content-length", "host"):
-                continue
-            parts.append(f"-H {self._sh_quote(f'{header_key}: {header_val}')}")
-
-        if getattr(settings, "report_include_cookie", True):
-            cookie = self._request_cookie_header()
-            if cookie:
-                parts.append(f"-H {self._sh_quote(f'Cookie: {cookie}')}")
-
-        return " ".join(p for p in parts if p)
-
-    def _enrich_finding(self, finding: Dict) -> Dict:
-        """轨道2 2.1/2.2: 为单条 finding 补齐复现信息与双源确认标记。"""
-        attack_url = self._build_repro_url(finding)
-        curl = self._build_curl_command(finding, attack_url)
-        method = str(finding.get("method") or "GET").upper()
-        param = finding.get("parameter") or finding.get("param") or ""
-        payload = str(finding.get("payload") or "")
-        expected = self._expected_observation(finding)
-
-        finding.setdefault("curl_command", curl)
-        finding.setdefault("reproduction", {
-            "method": method,
-            "url": attack_url,
-            "parameter": param,
-            "payload": payload,
-            "expected": expected,
-        })
-        finding.setdefault("reproduction_steps", [
-            f"1. 以 {method} 方法请求: {attack_url}"
-            + (f"（参数 {param} 赋值为 payload）" if param and payload else ""),
-            f"2. 注入 Payload: {payload[:300]}" if payload else "2. 无需额外 payload，直接请求目标 URL",
-            f"3. 预期现象: {expected}",
-            f"4. 复现命令（可直接复制执行）: {curl}",
-        ])
-
-        # G 组: 五档证据规范字段（rule_hit / response_evidence / verified /
-        # reproduced / oob_success）。此处先按当前信号归一；verify 阶段落锤
-        # 后报告路径（normalize_vulns）会基于最终状态重算，二者口径一致。
-        try:
-            from vulnclaw.core.models import apply_evidence_schema
-            apply_evidence_schema(finding)
-        except Exception:  # noqa: BLE001 - 规范层缺席不阻断 finding 落库
-            audit_suppressed()
-
-        # 轨道2 2.2: 双源确认（引擎命中 + Burp 独立确认）
-        burp_ok = bool(finding.get("burp_confirmed") or finding.get("burp_verified"))
-        if burp_ok:
-            finding["cross_confirmed"] = True
-            sources = [str(s) for s in (finding.get("confirmation_sources") or [])]
-            if "burp" not in sources:
-                sources.append("burp")
-            primary = str(finding.get("engine") or finding.get("type") or "engine")
-            if primary not in sources:
-                sources.insert(0, primary)
-            finding["confirmation_sources"] = sources
-        else:
-            finding.setdefault("cross_confirmed", False)
-        return finding
-
-    def _record_engine_metric(self, name: str, elapsed: float, hit: bool, timeout: bool = False, error: bool = False) -> None:
-        m = self._engine_metrics.setdefault(
-            name, {"calls": 0, "hits": 0, "timeouts": 0, "errors": 0, "total_time": 0.0}
-        )
-        m["calls"] += 1
-        m["total_time"] += elapsed
-        if hit:
-            m["hits"] += 1
-        if timeout:
-            m["timeouts"] += 1
-        if error:
-            m["errors"] += 1
-        # 工作流8：引擎耗时导出到 Prometheus（P95/P99 由 histogram_quantile 计算）
-        try:
-            from vulnclaw.core_modules.metrics import get_metrics
-            get_metrics().observe_engine_duration(name, elapsed)
-        except Exception:  # noqa: BLE001 - 指标是增强项，绝不影响引擎执行
-            pass
+    # 注：以下 PoC 复现/富化方法（_REPRO_EXPECTATION / _sh_quote / _expected_observation /
+    # _build_repro_url / _request_cookie_header / _build_curl_command / _enrich_finding /
+    # _record_engine_metric）已统一收口到 `orchestrator_findings.FindingEvidenceMixin`
+    # （V100Orchestrator 已继承之），避免两份实现分叉（2026-09-24 修复）。
 
     async def _run_extras_block(self) -> None:
         """SH17.1：extras 阶段主体（与 Burp 并行，收尾合并）。"""
@@ -1309,7 +1474,7 @@ class V100Orchestrator:
 
         # C 方案社区线（2026-09-08）：Nuclei 社区模板通用检测，与 extras 收尾一并执行
         if (
-            getattr(settings, "nuclei_community_line", True)
+            settings.nuclei_community_line
             or True  # _enable_idor 关闭时社区线仍可独立跑（开关单独控制，fail-closed 内部保证）
         ):
             try:
@@ -1321,21 +1486,21 @@ class V100Orchestrator:
             await self._check_default_creds()
 
         # 多步序列 / 并发竞态线（2026-09-10）：默认关闭（会真实重复提交业务动作，有副作用）
-        if getattr(settings, "sequence_chain_enabled", False):
+        if settings.sequence_chain_enabled:
             try:
                 await self._run_sequence_chain_line()
             except Exception:  # noqa: BLE001 - 序列线异常不阻断 extras
                 audit_suppressed()
 
         # 声明驱动产线（2026-09-10）：声明集覆盖老引擎够不到的注入位置
-        if getattr(settings, "vulnspec_line_enabled", True):
+        if settings.vulnspec_line_enabled:
             try:
                 await self._run_vulnspec_line()
             except Exception:  # noqa: BLE001 - 声明线异常不阻断 extras
                 audit_suppressed()
 
         # 元orphic 不变量产线（ID 越权候选为只读，零副作用）
-        if getattr(settings, "metamorphic_line_enabled", True):
+        if settings.metamorphic_line_enabled:
             try:
                 await self._run_metamorphic_line()
             except Exception:  # noqa: BLE001
@@ -1379,6 +1544,7 @@ class V100Orchestrator:
             from vulnclaw.core.utils import _atomic_write_json
             metrics_dir = Path(str(RUNTIME_DIR)) / "metrics"
             metrics_dir.mkdir(parents=True, exist_ok=True)
+            from vulnclaw.core_modules.metrics import get_metrics
             metrics = {
                 "target": self.target,
                 "scan_duration_s": round(_t.time() - self._start_time, 2),
@@ -1388,6 +1554,7 @@ class V100Orchestrator:
                 "engine_metrics": self._engine_metrics,
                 "phase_timings": self._phase_timings,
                 "model_stats": self._model_stats,
+                "burp_probe": get_metrics().burp_probe_stats(),
             }
             _atomic_write_json(metrics_dir / f"metrics_{_t.strftime('%Y%m%d_%H%M%S')}.json", metrics)
             logger.info(
@@ -1408,25 +1575,25 @@ class V100Orchestrator:
 
     def _maybe_trip_cost_breaker(self) -> None:
         """C3: AI 成本预算熔断。扫描阶段累计成本超预算则降级为纯引擎模式（ai_mode=0），防失控。"""
-        if not getattr(settings, "ai_cost_circuit_breaker", True):
+        if not settings.ai_cost_circuit_breaker:
             return
         try:
             cost = self._ai_cost_usd()
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return
-        if cost > getattr(settings, "ai_cost_budget_usd", 0.5):
+        if cost > settings.ai_cost_budget_usd:
             logger.warning(
                 f"💸 [C3 熔断] AI 累计成本 ${cost:.4f} 超预算 "
-                f"${getattr(settings, 'ai_cost_budget_usd', 0.5):.4f}，降级为纯引擎模式（ai_mode=0）"
+                f"${settings.ai_cost_budget_usd:.4f}，降级为纯引擎模式（ai_mode=0）"
             )
             settings.ai_mode = 0
 
     def _save_incremental_state(self) -> None:
         """E1: 增量扫描——把本次已扫 (engine, target, param) 落盘，供下次运行跳过。"""
         try:
-            if not getattr(settings, "incremental_scan", False):
+            if not settings.incremental_scan:
                 return
-            _ip = getattr(settings, "incremental_state_file", "") or ""
+            _ip = settings.incremental_state_file or ""
             if not _ip:
                 return
             from pathlib import Path
@@ -1443,7 +1610,7 @@ class V100Orchestrator:
         只在 incremental_scan 开启时写入；失败静默（不影响扫描主流程）。
         """
         try:
-            if not getattr(settings, "incremental_scan", False):
+            if not settings.incremental_scan:
                 return
             brief = getattr(self, "_recon_brief", None)
             if not brief:
@@ -1454,7 +1621,7 @@ class V100Orchestrator:
             await save_profile(self.target, profile)
             logger.info(
                 f"   🗃️ [A3.2] 目标画像已落库: {len(profile.get('assets', {}))} 个端点指纹"
-                f"（TTL {getattr(settings, 'asset_profile_ttl_hours', 168.0)}h）"
+                f"（TTL {settings.asset_profile_ttl_hours}h）"
             )
         except Exception as _e:  # noqa: BLE001
             logger.debug(f"   [A3.2] 画像保存失败（忽略）: {_e}")
@@ -1467,16 +1634,36 @@ class V100Orchestrator:
         并发执行，复用确定性引擎（Tier-1）并把发现合并进 findings。任何异常都被吞掉，
         绝不影响主链路出报告。
         """
-        if not getattr(settings, "agent_coordinator_enabled", False):
+        if not settings.agent_coordinator_enabled:
             return
         try:
             from vulnclaw.ai.dispatcher import AgentCoordinator
             coord = AgentCoordinator(self.target, self.session)
             # P6-2: 开跑前召回目标历史经验（同指纹跨会话学习），收尾沉淀本次成果
             await coord.recall_memory()
-            await coord.coordinate()
-            coord.bridge_into(self)  # 把多 agent 共享知识（含 recon 产出）并入 findings/黑板
-            await coord.persist_memory()
+            # ============================================================
+            # 2026-09-21 P0 修复（真扫实证：44 条引擎命中 → 报告 22 条，15 条"既未入库也未进验证"）
+            # ------------------------------------------------------------
+            # 丢失来源就在这里：`bridge_into`（把副 agent 的 findings 并回主 findings + 黑板）
+            # 原先写在 `await coord.coordinate()` **之后**，而 agent_coordinator 阶段由
+            # `_run_phase_timeboxed` 的 `asyncio.wait_for` 控制预算 —— 实测该阶段 900s 超时
+            # （`⏱️ [SH17.1] 阶段超时: agent_coordinator（预算 900s）`），CancelledError 从
+            # `coordinate()` 抛出 ⇒ **bridge_into 永远不执行** ⇒ 副 agent 全部发现原地蒸发。
+            # 对账证据：丢失的引擎恰好是协调器派发的那批工具型引擎
+            #   security_headers 8 / business_logic 6 / info_leak 4 / host_header 2 / idor 1。
+            # 修法：把"并回"放进 `finally` —— 任务被取消时 finally 依然执行，且 `bridge_into`
+            # 是**同步**函数，在取消态下调用安全。`persist_memory` 是 async，取消态下 await 会
+            # 立刻再抛 CancelledError，故用 shield + 异常静默（记忆落盘属增强项，丢了不影响出报告）。
+            # ============================================================
+            try:
+                await coord.coordinate()
+            finally:
+                coord.bridge_into(self)
+                logger.info("   🔀 [AgentCoordinator] 阶段收口（含超时/取消）→ 副 agent 发现已并回主链路")
+                try:
+                    await asyncio.shield(coord.persist_memory())
+                except Exception:  # noqa: BLE001 - 记忆落盘失败不影响主链路
+                    audit_suppressed()
             self._coord_dispatch_count = int(getattr(coord, "nodes", None) and len(coord.nodes) or 0)
             logger.info(
                 f"🌲 [AgentCoordinator] 完成: agents={len(coord.nodes)}, "
@@ -1492,7 +1679,7 @@ class V100Orchestrator:
         写入点回注（后续增强）。评分不达标/重复注入面由 LiveIntake 内部滤除。
         """
         try:
-            if not getattr(settings, "live_intake_enabled", False):
+            if not settings.live_intake_enabled:
                 return
             if getattr(self, "_live_intake", None) is None:
                 return
@@ -1531,7 +1718,7 @@ class V100Orchestrator:
               （见 phases_executor._merge_react_findings），与引擎来源（engine）区分，
               进入 verify 与报告；不破坏既有 finding 结构，source 为新增可选字段。
         """
-        if not getattr(settings, "enable_react_dive", False):
+        if not settings.enable_react_dive:
             # 未开启 deep：保持与现状完全一致，交给 _run_react_deep_dive 打印"未开启"后返回。
             return await self._run_react_deep_dive()
         logger.info(
@@ -1624,6 +1811,13 @@ class V100Orchestrator:
         except asyncio.TimeoutError:
             self._phase_timeouts_hit.append(name)
             logger.warning(f"⏱️ [SH17.1] 阶段超时: {name}（预算 {budget}s），跳过继续")
+            # 统一台账：阶段被中断 ⇒ 该阶段在跑的东西**没测完**（实测 agent_coordinator 900s
+            # 超时直接让 security_headers/business_logic/info_leak/host_header/idor 的产出消失）。
+            # 复核 AI 需要知道"哪些阶段没跑完"，否则会把"没测到"误读成"没有问题"。
+            self._pending_review_add(
+                kind="gap", reason="phase_timeout",
+                extra={"phase": name, "budget_s": int(budget),
+                       "note": "该阶段被 wait_for 中断，阶段内产出可能不完整（不是'没漏洞'）"})
             return None
 
     def _recompute_phase_budget(self, name: str) -> float:
@@ -1636,14 +1830,35 @@ class V100Orchestrator:
                     and hasattr(self.task_queue, "pending_count") else 0)
         _findings = len(getattr(self, "findings", []) or [])
         _targets = len(getattr(self, "targets", []) or [getattr(self, "target", "")]) or 1
+        # 2026-09-21 "完整性优先"（用户："不想再扫不完整"）：引入**全局剩余时间**作兜底。
+        # 起因（实测定性）：`scan` 阶段预算 = compute_adaptive_budget(启动时的 pending) —— 早期
+        # pending 只有几十，算出的预算被早定死；随后 live_intake / 参数挖掘不断入队，预算早早
+        # 耗尽 ⇒ 结束时队列还剩 109 个任务没跑（145 只跑 98）。现在只要全局时间还够，
+        # 扫描阶段就按"剩余全局时间"给足，不再被早期采样低估。
+        if not getattr(self, "_budget_epoch_ts", 0.0):
+            self._budget_epoch_ts = time.time()
+        _elapsed = max(0.0, time.time() - float(self._budget_epoch_ts))
+        _max_scan = float(settings.max_scan_time or 3600)
+        _remaining = max(0.0, _max_scan - _elapsed)
+        _completeness = bool(settings.scan_completeness_mode)
         if name == "scan":
-            return compute_adaptive_budget(_pending, cap=float(getattr(settings, "max_scan_time", 3600))) + 80
+            _base = compute_adaptive_budget(_pending, cap=_max_scan) + 80
+            if _completeness:
+                return max(_base, _remaining)
+            return _base
         if name == "recon":
-            # recon 自身发现规模，开始前未知；按目标数缩放，单目标维持地板 240
+            # recon 自身发现规模，开始前未知；按目标数缩放，单目标=地板
             # 大站防线（2026-09-07）：爬虫产出常在预算尾部才成批出现（audible 745 端点于
-            # 239s 附近就绪），固定 240s 地板会把刚要入队的爬取掐断。floor 只是 wall-clock
-            # 上限，小站提前返回不受影响，故可安全放大：单目标 240→480，多目标 ×8 封顶。
-            _floor = 480.0 if _targets <= 1 else min(240.0 * _targets, 1920.0)
+            # 239s 附近就绪），固定地板会把刚要入队的爬取掐断。floor 只是 wall-clock
+            # 上限，小站提前返回不受影响，故可安全放大：单目标=地板，多目标 ×8 封顶。
+            # 2026-09-19：地板由硬编码 480 改为 settings.recon_budget_floor_s（公网生产
+            # 实测 480 必然截断——recon 内层含 nuclei 240s + 静态收割 300s 等，3/5 站命中
+            # 阶段超时）；默认值不变=零行为变更，生产用 .env 提到 ≥900。
+            _floor_seed = float(settings.recon_budget_floor_s or 480)
+            # 见 docs/records/incidents/2026-09-21-inner-outer-timeout-contradiction.md —— 外层预算 < 内层 ⇒ 深度侦察预算永远用不满，且砍点恰好落在 Burp 历史入池 / 资产面收尾上（实测 3048 条流量刚入池 23 个端点就被掐）。故由代码强制 外层 ≥ 内层 + 300s，不再依赖 .env 注释里的人为纪律。
+            _inner = float(settings.deep_recon_timeout_s or 600)
+            _floor_seed = max(_floor_seed, _inner + 300.0)
+            _floor = _floor_seed if _targets <= 1 else min(max(240.0 * _targets, _floor_seed), 1920.0)
             return compute_adaptive_budget(_targets, worker=1, rt_ms=200.0, per_task_s=40.0, floor=_floor)
         if name == "taskgen":
             return compute_adaptive_budget(_targets, worker=1, rt_ms=200.0, per_task_s=20.0, floor=60.0)
@@ -1653,16 +1868,23 @@ class V100Orchestrator:
             "chain_router": 0.8, "react_deep_dive": 2.0, "report": 0.4, "fallback": 1.0,
         }.get(name, 1.0)
         _floor = float(getattr(settings, f"phase_timeout_{name}_s", 120) or 120)
-        return compute_adaptive_budget(_findings, worker=1, per_task_s=_per, floor=_floor)
+        _budget = compute_adaptive_budget(_findings, worker=1, per_task_s=_per, floor=_floor)
+        if _completeness:
+            # 完整性优先：findings 少时原逻辑只给 floor（extras 实测被 480s 掐断，而 IDOR/竞态/
+            # 不变量这些"探测类"产线恰恰在 0 finding 时仍需跑完）⇒ 至少给到
+            # PHASE_TIMEOUT_MIN_S（默认 900s），上限仍是"全局剩余时间"。
+            _phase_min = float(settings.phase_timeout_min_s or 900)
+            _budget = max(_budget, min(_remaining, _phase_min))
+        return _budget
 
     def _coord_enabled(self, name: str) -> bool:
         """SP18: 协调阶段是否被配置启用（关闭时跳过，不写 0 假值）。"""
         if name == "chain_router":
-            return bool(getattr(settings, "enable_chain_router", True))
+            return bool(settings.enable_chain_router)
         if name == "react_deep_dive":
-            return bool(getattr(settings, "enable_react_dive", False))
+            return bool(settings.enable_react_dive)
         if name == "agent_coordinator":
-            return bool(getattr(settings, "agent_coordinator_enabled", False))
+            return bool(settings.agent_coordinator_enabled)
         return True
 
     async def _record_coord_timing(self, name: str, enabled_stage: bool, coro):
@@ -1717,6 +1939,9 @@ class V100Orchestrator:
         try:
             loaded = self._checkpoint.load_findings()
             for f in loaded:
+                # 2026-09-20：历史检查点可能存的是旧版"注入后 URL"（清洗是后加的），
+                # 回填前先还原，避免脏 URL 经续扫直接进最终报告。
+                self._restore_finding_url(f)
                 key = (
                     f.get('url', ''), f.get('parameter', ''), f.get('type', ''),
                     f.get('method', 'unknown'),
@@ -1789,13 +2014,13 @@ class V100Orchestrator:
             self.batch_processor = BatchProcessor(max_batch_size=settings.ai_batch_size)
             self.local_filter = get_local_filter()
             self._bandit = None
-            if getattr(settings, "rl_bandit_enabled", False):
+            if settings.rl_bandit_enabled:
                 from vulnclaw.ai.v100.bandit import ContextualBandit
                 self._bandit = ContextualBandit(
-                    influence=int(getattr(settings, "rl_bandit_influence", 2) or 2),
-                    feed_dir=str(getattr(settings, "rl_bandit_feed_dir", "") or ""),
+                    influence=int(settings.rl_bandit_influence or 2),
+                    feed_dir=str(settings.rl_bandit_feed_dir or ""),
                     # P3-⑤：跨扫描状态持久化（默认空=不落盘，行为不变）
-                    state_path=str(getattr(settings, "rl_bandit_state_path", "") or ""),
+                    state_path=str(settings.rl_bandit_state_path or ""),
                 )
             self.task_queue = SmartTaskQueue(max_size=2000, bandit=self._bandit)
             self._live_intake = LiveIntake()  # SP15.3 D4.2 实时补测管线（默认关）
@@ -1806,7 +2031,7 @@ class V100Orchestrator:
             self._seed_resume_state()
 
             self._browser_passive_task = None
-            if not self.burp_available and not getattr(settings, "no_passive", False):
+            if not self.burp_available and not settings.no_passive:
                 self._browser_passive_task = asyncio.create_task(self._run_browser_passive())
 
             self.balancer.init_clients(self.rate_limiter)
@@ -1832,7 +2057,7 @@ class V100Orchestrator:
 
             # DualAgent：广度（主链路 scan）+ 深度（AgentCoordinator）并行开关判定。
             # 需 dual_agent_parallel 与 agent_coordinator_enabled 同时开启；任一关闭走原串行路径。
-            _dual = bool(getattr(settings, "dual_agent_parallel", False)) and self._coord_enabled("agent_coordinator")
+            _dual = bool(settings.dual_agent_parallel) and self._coord_enabled("agent_coordinator")
             self._dual_agent_coord_elapsed = 0.0
             if _dual:
                 logger.info("   [DualAgent] 已启用双智能体并行：广度 scan 与深度 AgentCoordinator 同时执行")
@@ -1857,11 +2082,33 @@ class V100Orchestrator:
                     # 副 agent 受 phase_timeout_agent_coordinator_s 软截止，到点收割不拖累主链路，
                     # 汇合墙钟 = max(主链路, 副通道) 而非串行相加。
                     _t0 = time.monotonic()
-                    await asyncio.gather(
+                    # 2026-10-03 修**静默崩溃**（这是默认路径：dual_agent_parallel 与
+                    # agent_coordinator_enabled 的声明默认值皆为 True）。原实现
+                    # `await gather(..., return_exceptions=True)` **把返回的异常对象整个丢掉**，
+                    # 而 _run_phase_timeboxed 只捕 TimeoutError ⇒ scan / agent_coordinator 段
+                    # 任何其它异常（引擎注册崩、findings 结构错、AttributeError…）都会被吞掉，
+                    # 流程继续走 chain_router→extras→verify→report ⇒ **产出一份"看起来完整"的
+                    # 报告，而 scan 阶段其实整体崩了**。复核 AI 无法区分"没测到"与"没问题"。
+                    # 修法沿用本文件既有台账范式（见 _run_phase_timeboxed 的 phase_timeout）：
+                    # error 级留痕 + 记 pending_review(kind="gap")。
+                    _gathered = await asyncio.gather(
                         self._run_phase_timeboxed("scan", self._execute_with_limiting()),
                         self._run_phase_timeboxed("agent_coordinator", self._run_agent_coordinator()),
                         return_exceptions=True,
                     )
+                    for _pname, _r in zip(("scan", "agent_coordinator"), _gathered):
+                        if isinstance(_r, BaseException):
+                            _err = f"{type(_r).__name__}: {_r}"[:300]
+                            self._phase_errors_hit.append({"phase": _pname, "error": _err})
+                            logger.error(
+                                f"❌ [DualAgent] {_pname} 阶段异常终止（已被 gather 收拢，"
+                                f"此前会被静默丢弃）: {_err}"
+                            )
+                            self._pending_review_add(
+                                kind="gap", reason="phase_error",
+                                extra={"phase": _pname, "error": _err,
+                                       "note": "该阶段异常终止，产出可能不完整（不是'没漏洞'）"},
+                            )
                     self._dual_agent_coord_elapsed = time.monotonic() - _t0
                     logger.info(
                         f"   [DualAgent] 广度+深度并行汇合（副 agent 段耗时 {self._dual_agent_coord_elapsed:.0f}s）"
@@ -1920,6 +2167,10 @@ class V100Orchestrator:
                     self._checkpoint.save_agent_memory("shared_knowledge", self._ensure_shared_knowledge())
                 except Exception:  # noqa: BLE001
                     audit_suppressed()
+            # 2026-09-21 OOB 盲打闭环（用户："给 OOB 盲打补证实链路"）：报告前集中长轮询 ——
+            # 命中回调 → 升 High；无回调 → 抹掉 verdict=confirm/confidence=high/真实漏洞 这些
+            # 伪装字段并移入 pending_review。必须先于终稿门执行，让门看到最终状态。
+            await self._confirm_oob_pending()
             self._apply_final_review_gate()
             async with self._stage("report"):
                 # P5-1: 收尾前把全部 findings 落盘（双保险，_add_finding 增量已覆盖）

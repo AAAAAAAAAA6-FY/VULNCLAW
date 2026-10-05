@@ -8,6 +8,25 @@ import pytest
 import vulnclaw.core.static_audit as sa
 
 
+@pytest.fixture(autouse=True)
+def _isolate_audit_cache(tmp_path, monkeypatch):
+    """把静态审计的缓存/台账目录隔离到 `tmp_path`（**autouse，全类生效**）。
+
+    2026-10-03 修复测试隔离缺陷。此前 `_METRICS_DIR`（`static_audit.py:72`）是
+    指向**真实** `_runtime_cache/metrics` 的模块级常量，`static_audit_cache.json`
+    因而在**测试之间共享** ⇒ 结果取决于执行顺序：
+
+      * 同一命令里把本文件跑两遍 ⇒ 第二遍 `cache_hits == 3`（期望 0）、
+        `findings_count == 0`（期望 3）、deepsec 失败留痕丢失 —— 已实测复现；
+      * 全量跑时，只要**任何**先跑的测试往这个缓存里写过，
+        `test_cache_skip_reduces_audit_set` 就会红。
+
+    这类"顺序依赖"最坏的地方在于：它让全量闸门的红/绿**不可信**（本次新增 9 个
+    用例仅改变执行顺序，就把 3 条从绿翻红）。
+    """
+    monkeypatch.setattr(sa, "_METRICS_DIR", str(tmp_path / "metrics"))
+
+
 @pytest.fixture
 def repo(tmp_path):
     """构造一个无 git 的源码目录（src 保留，tests/node_modules 剔除）。"""

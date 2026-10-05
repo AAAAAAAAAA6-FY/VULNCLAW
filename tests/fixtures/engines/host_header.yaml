@@ -37,3 +37,83 @@ cases:
       /host-safe:
         status: 200
         body: "<html><body>ok</body></html>"
+
+  # ===== 2026-09-29 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：host_header 8 个 type
+  # 分支此前仅 2 个正例）=====
+  # 目标：每个 finding.type 至少一条正例证明判定分支可达（防回归静默失效）。
+  # scan 的探测顺序（http_engines.HostHeaderEngine.scan）：
+  #   _test_host_reflection → _test_cache_poisoning → _test_password_reset_bypass
+  #   → _probe_virtual_hosts → _test_single_host(MALICIOUS_HOSTS[:5])。
+  # 各用例只留一个缺陷特征、其余配齐（body 保持短且不含任何被注入的 Host 字面量），
+  # 以免 `_is_host_reflected` 先命中而遮蔽被测分支。
+  - id: host_header_positive_reflection_probe
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/host-reflect-probe
+    responses:
+      # _test_host_reflection 用固定探针 reflection-test-123456.com（先于其它分支执行）
+      /host-reflect-probe:
+        status: 200
+        body: "<html><body>Host: reflection-test-123456.com</body></html>"
+    evidence_contains: 'Host 头值 "reflection-test-123456.com" 在响应中反射'
+    reproduction: "curl -sS 'http://127.0.0.1:8080/host-reflect-probe' -H 'Host: reflection-test-123456.com'  # 响应回显该 Host → 命中「Host 头反射」(High)"
+
+  - id: host_header_positive_redirect_hijack
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/host-redirect
+    responses:
+      # body 不含 evil.com（否则先命中反射分支）；302 + Location 携带注入的 Host
+      /host-redirect:
+        status: 302
+        headers:
+          Location: "https://evil.com/login"
+        body: "<html><body>redirecting</body></html>"
+    evidence_contains: "重定向到注入的 Host: https://evil.com/login"
+    reproduction: "curl -sS -i 'http://127.0.0.1:8080/host-redirect' -H 'Host: evil.com' | grep -i '^location'  # Location 用注入的 Host 拼接 → 命中「Host 头注入-重定向劫持」(High)"
+
+  - id: host_header_positive_cache_poison
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/host-cache
+    responses:
+      # _test_cache_poisoning：带 Host 请求的响应含 public/max-age ⇒ Host 可能影响缓存键
+      /host-cache:
+        status: 200
+        headers:
+          Cache-Control: "public, max-age=60"
+        body: "<html><body>ok</body></html>"
+    evidence_contains: "响应包含缓存头，Host 头可能影响缓存键"
+    reproduction: "curl -sS -i 'http://127.0.0.1:8080/host-cache' -H 'Host: cache-test-1.com' | grep -i 'cache-control'  # 响应可公共缓存且缓存键未含 Host → 命中「Host 头缓存投毒（潜在）」(Medium)"
+
+  - id: host_header_positive_password_reset_hijack
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/host-pwreset
+    responses:
+      # 注意顺序：更具体的路径必须在兜底键之前（mock 取首个"键是 URL 子串"的条目）
+      /host-pwreset/reset-password:
+        status: 200
+        body: '<html><body><a href="https://reset-hijack.com/reset?token=1">Reset</a></body></html>'
+      /host-pwreset:
+        status: 200
+        body: "<html><body>ok</body></html>"
+    evidence_contains: "密码重置链接包含注入的 Host: https://reset-hijack.com/reset?token=1"
+    reproduction: "curl -sS 'http://127.0.0.1:8080/host-pwreset/reset-password' -H 'Host: reset-hijack.com'  # 重置链接用注入的 Host 生成 → 命中「Host 头注入-密码重置劫持」(Critical)"
+
+  - id: host_header_positive_virtual_host
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/host-vhost
+    responses:
+      # _probe_virtual_hosts：Host=<vhost>.netloc 时仍 200 且 body>100 且不含 404/Not Found
+      /host-vhost:
+        status: 200
+        body: "<html><head><title>Internal Portal</title></head><body><h1>Welcome to the internal portal</h1><p>This default virtual host page is served for any Host header value.</p></body></html>"
+    evidence_contains: '虚拟主机 "admin.127.0.0.1:8080" 可访问，返回 200'
+    reproduction: "curl -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8080/host-vhost' -H 'Host: admin.127.0.0.1:8080'  # 伪造 vhost 仍返回真实页面 → 命中「虚拟主机发现」(Info)"
+
+  # 暂不可 fixture 化（死分支，见汇报）：`Host 头注入-链接篡改` 与 `Host 头注入-内容篡改`
+  # 均要求 "malicious_host 出现在响应体中"，而 _test_single_host 在它们之前已用同一判据
+  # （_is_host_reflected(text, malicious_host) == host in text）命中「Host 头注入-反射」并 return，
+  # 故二者在当前判据顺序下永不可达 —— 仅报告，不在本 fixture 里编造必失败用例。

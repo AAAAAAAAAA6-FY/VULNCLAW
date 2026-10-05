@@ -34,11 +34,16 @@ class FindingEvidenceMixin:
 
 
     def _build_repro_url(self, finding: Dict) -> str:
-        """2.1: 构造复现 URL（GET 时把 payload 注入目标参数）。"""
+        """2.1: 构造复现 URL（GET 语义下把 payload 注入目标参数）。
+
+        见 docs/records/incidents/2026-09-20-repro-url-missing-payload.md —— `method` 常是引擎的**检测手法标记**（oob_ssrf / oob_dns / crlf…）而非真实 HTTP 动词，旧实现见非 GET 就原样返回 ⇒ 复现命令不含 payload。故白名单之外一律按 GET 语义注入。
+        """
         url = str(finding.get("url") or self.target or "").strip()
         param = finding.get("parameter") or finding.get("param") or ""
         payload = str(finding.get("payload") or "")
         method = str(finding.get("method") or "GET").upper()
+        if method not in ("GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"):
+            method = "GET"  # 引擎检测手法标记 → 按 GET 复现
         if not param or not payload or method != "GET":
             return url
         try:
@@ -88,7 +93,7 @@ class FindingEvidenceMixin:
                 continue
             parts.append(f"-H {self._sh_quote(f'{header_key}: {header_val}')}")
 
-        if getattr(settings, "report_include_cookie", True):
+        if settings.report_include_cookie:
             cookie = self._request_cookie_header()
             if cookie:
                 parts.append(f"-H {self._sh_quote(f'Cookie: {cookie}')}")

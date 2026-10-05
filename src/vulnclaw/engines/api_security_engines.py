@@ -9,16 +9,44 @@ API 安全深度检测引擎
 覆盖：GraphQL 批量查询 DoS、速率限制绕过、JWT 重放
 """
 import asyncio
+import json
 import time
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from vulnclaw.core.logger import logger
-from vulnclaw.core.utils import async_get, async_post
+from vulnclaw.core.settings import settings
+from vulnclaw.core.utils import async_get, async_post, is_timeout_result
 from vulnclaw.engines.base import BaseEngine
 
 
 __all__ = ['APISecurityEngine', 'MassAssignmentEngine']
+
+
+def _graphql_probe_positive(status: int, text: str) -> bool:
+    """GraphQL 端点判定（纯函数，便于离线单测与变异验证）。
+
+    判据：status 为 200/400 且（含 ``__typename`` 子串，或 JSON 顶层含 ``data``/``errors`` 键）。
+
+    收紧依据（2026-10-05，boundaries-r2）：原 ``"data" in text`` 子串匹配会把含 ``data`` 的普通
+    响应误判为 GraphQL 端点 —— 典型如 SPA 首页的 Vue scoped-CSS 属性 ``data-v-xxxxxx``、
+    ``{"data":null,...}``、``{"status":404,"data":null}``；同时真 GraphQL 返回 400+``{"errors":[...]}``
+    却因不含 ``"data"`` 子串被判 False（假阴性）。
+
+    ⚠️ 已知残留（本轮不改）：``{"data":null,...}`` / ``{"status":404,"data":null}`` 仍判 True ——
+    ``data:null`` 是合法 GraphQL 响应，要求非 null 会引入假阴性，属产品决策。
+    """
+    if status not in (200, 400):
+        return False
+    if "__typename" in text:
+        return True
+    try:
+        obj = json.loads(text)
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        return False
+    return isinstance(obj, dict) and ("data" in obj or "errors" in obj)
+
+
 class APISecurityEngine(BaseEngine):
     """API 安全深度检测引擎"""
 
@@ -30,11 +58,11 @@ class APISecurityEngine(BaseEngine):
     GRAPHQL_TIMEOUT = 10
 
     # 速率限制绕过配置
-    RATE_LIMIT_CONCURRENCY = 30
+    RATE_LIMIT_CONCURRENCY = settings.api_rate_limit_concurrency
     RATE_LIMIT_TIMEOUT = 5
 
     # JWT 重放检测配置
-    JWT_REPLAY_INTERVAL = 2
+    JWT_REPLAY_INTERVAL = settings.jwt_replay_interval_s
     JWT_REPLAY_COUNT = 3
 
     async def check(
@@ -99,7 +127,13 @@ class APISecurityEngine(BaseEngine):
         return findings
 
     async def _is_graphql_endpoint(self, url: str, session) -> bool:
-        """检测是否为 GraphQL 端点"""
+        """检测是否为 GraphQL 端点。
+
+        判据收紧（2026-10-05，boundaries-r2 / evidence-continue）：原 ``"data" in text`` 子串匹配会把
+        含 ``data`` 的普通响应误判为 GraphQL 端点（SPA 首页 Vue scoped-CSS ``data-v-xxxxxx``、
+        ``{"data":null,...}``、``{"status":404,"data":null}``），同时真 GraphQL 返回 400+``{"errors":[...]}``
+        却因不含 ``"data"`` 子串被判 False（假阴性）。新判据见 ``_graphql_probe_positive``。
+        """
         try:
             resp = await async_post(
                 url,
@@ -114,7 +148,7 @@ class APISecurityEngine(BaseEngine):
                 text = await resp.text()
                 status = resp.status
 
-            return status in (200, 400) and ("__typename" in text or "data" in text)
+            return _graphql_probe_positive(status, text)
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return False
 
@@ -193,6 +227,17 @@ class APISecurityEngine(BaseEngine):
                 status = resp.status
                 text = await resp.text()
 
+            # 见 docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md —— async_post 超时是**返回 status=0 + "Timeout after ..."** 而非抛异常 ⇒ 原 `except asyncio.TimeoutError` 恒不可达；而下面两个判据分别要求 status==200 / status==400，真实超时的 status 0 两个都不满足 ⇒ **目标被别名查询挂死时 DoS 面静默漏报**。故在此显式判定。
+            if is_timeout_result(resp):
+                return {
+                    "url": endpoint,
+                    "type": "GraphQL 别名碰撞 DoS（超时）",
+                    "severity": "Critical",
+                    "evidence": f"{self.GRAPHQL_ALIAS_COUNT} 个别名查询导致超时",
+                    "confidence": "高",
+                    "suggestion": "限制别名数量，设置查询超时",
+                }
+
             if status == 200 and elapsed > 3:
                 return {
                     "url": endpoint,
@@ -213,15 +258,9 @@ class APISecurityEngine(BaseEngine):
                     "suggestion": "启用查询超时限制",
                 }
 
-        except asyncio.TimeoutError:
-            return {
-                "url": endpoint,
-                "type": "GraphQL 别名碰撞 DoS（超时）",
-                "severity": "Critical",
-                "evidence": f"{self.GRAPHQL_ALIAS_COUNT} 个别名查询导致超时",
-                "confidence": "高",
-                "suggestion": "限制别名数量，设置查询超时",
-            }
+        # 见 docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md —— 原 `except asyncio.TimeoutError` 恒不可达（超时是返回值 status=0 而非异常）；其语义已上移到本函数响应解析之后的 `is_timeout_result` 判定。注意：删掉它后本 try 会失去唯一的 handler（SyntaxError），故补回一个兜底 except，语义＝容错路径，与本文件其它函数的既有风格一致。
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            logger.debug(f"GraphQL 别名碰撞 DoS 检测异常: {e}")
 
         return None
 
@@ -359,7 +398,7 @@ class MassAssignmentEngine(BaseEngine):
         "/api/v1/account", "/profile", "/account", "/settings", "/api/user/update",
     )
 
-    MAX_ENDPOINTS = 6
+    MAX_ENDPOINTS = settings.api_security_max_endpoints
     TIMEOUT = 6
 
     async def check(

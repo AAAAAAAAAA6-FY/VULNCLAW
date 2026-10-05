@@ -53,7 +53,11 @@ class FakeSession:
     async def __aexit__(self, *a):
         return False
 
-    def get(self, url, timeout=None, ssl=False):
+    def get(self, url, timeout=None, ssl=False, proxy=None):
+        # 2026-09-30 补 `proxy`：`_fallback_crawl` 自 2026-09-20 起显式传
+        # `proxy=_px`（"自建会话不得绕过 Burp"，recon.py:1610）。旧桩签名缺该参数 ⇒
+        # TypeError 被宽 except 吞掉 ⇒ 爬虫恒返回空集（实测 3 个用例全红，且"空集"
+        # 与"真的没链接"无法区分，属最危险的自欺型失败）。桩本就该镜像真实接口。
         self.calls.append(url)
         status, html = self._pages.get(url, (404, ""))
         return FakeResp(status, html)

@@ -60,7 +60,7 @@ _DANGEROUS_HINTS = (
 )
 
 #: 单步等待上限（秒）—— 防外部给的 `wait: 99999` 把扫描挂死
-_MAX_WAIT_S = 60.0
+_MAX_WAIT_S = settings.replay_max_wait_s
 
 
 def _has_shell_meta(text: str) -> Optional[str]:
@@ -263,7 +263,7 @@ async def run_replay(orch, src, session=None) -> Dict:
     返回 ``{"total","executed","blocked","results":[{"index","type","ok","reason","response"}]}``
     """
     report: Dict = {"total": 0, "executed": 0, "blocked": 0, "results": []}
-    if not getattr(settings, "replay_enabled", True):
+    if not settings.replay_enabled:
         logger.warning("⚠️ [replay] 开关关闭（REPLAY_ENABLED=false），拒绝执行")
         return report
     steps = load_steps(src)
@@ -271,7 +271,7 @@ async def run_replay(orch, src, session=None) -> Dict:
         logger.warning("⚠️ [replay] 指令为空或无法解析")
         return report
     try:
-        cap = int(getattr(settings, "replay_max_steps", 20) or 20)
+        cap = int(settings.replay_max_steps or 20)
     except (TypeError, ValueError):
         cap = 20
     if len(steps) > cap:

@@ -263,7 +263,7 @@ class POCGenerator:
 
         system 固化约束：非破坏性、最小影响、单次验证 <=10s、不外传目标数据。
         """
-        if not getattr(settings, "enable_llm_poc", True):
+        if not settings.enable_llm_poc:
             return None
         try:
             from vulnclaw.ai.core import get_llm_client

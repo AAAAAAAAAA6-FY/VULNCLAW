@@ -359,3 +359,289 @@ async def test_mcp_burp_intruder_routes(monkeypatch):
     assert seen["payloads"] == "a,b"
     payload = json.loads(res["content"][0]["text"])
     assert payload["ok"] == 2
+
+
+# ============================================================
+# 砖 4：扫描收尾「取消未到终态的 Burp 扫描」（BURP_CANCEL_ON_FINISH）
+#   现象：VULNCLAW 扫描已结束，Burp 端 crawl+audit 仍在后台跑。
+#   全部离线：桩掉网络方法，只跑真实 cancel_unfinished / scan_and_collect 逻辑。
+# ============================================================
+def _burp_stub(statuses, bridge_issues=None, cancel_raises=False):
+    """最小 BurpClient 桩：绕过 __init__（不读缓存、不连 Burp），只桩掉网络方法。"""
+    from vulnclaw.ai.burp import BurpClient
+
+    c = object.__new__(BurpClient)
+    c._scan_ids = []
+    c.cancelled = []
+
+    async def _get_status(force_refresh=False):
+        return True
+
+    async def _scan_status(scan_id):
+        return statuses.get(scan_id)
+
+    async def _cancel_scan(scan_id):
+        if cancel_raises:
+            raise RuntimeError("cancel endpoint down")
+        c.cancelled.append(scan_id)
+        return True
+
+    def _bridge(since_epoch=0):  # 真实 get_issues_from_bridge 是**同步**方法（无 await）
+        return list(bridge_issues or [])
+
+    async def _no_issues(scan_id):
+        return []
+
+    c.get_status = _get_status
+    c.get_scan_status = _scan_status
+    c.cancel_scan = _cancel_scan
+    c.get_issues_from_bridge = _bridge
+    c.get_scan_issues = _no_issues
+    return c
+
+
+@pytest.mark.asyncio
+async def test_cancel_unfinished_cancels_only_unfinished():
+    """① 未到终态的 scan_id 会被取消；查不到状态的不取消。"""
+    from vulnclaw.ai.burp import BurpClient
+
+    c = _burp_stub({
+        "1": {"scan_status": "crawling_and_auditing"},
+        "2": {"status": "Running"},
+        "3": None,             # 查不到状态 → 保守跳过
+        "4": {},               # 状态字段缺失 → 保守跳过
+    })
+    n = await BurpClient.cancel_unfinished(c, ["1", "2", "3", "4"])
+    assert n == 2
+    assert c.cancelled == ["1", "2"]
+
+
+@pytest.mark.asyncio
+async def test_cancel_unfinished_skips_terminal_states():
+    """② 已到终态（completed/succeeded/failed/cancelled）一律不取消。"""
+    from vulnclaw.ai.burp import BurpClient
+
+    c = _burp_stub({
+        "1": {"scan_status": "completed"},
+        "2": {"scan_status": "succeeded"},
+        "3": {"scan_status": "failed"},
+        "4": {"scan_status": "cancelled"},
+        "5": {"scan_status": "aborted"},
+    })
+    n = await BurpClient.cancel_unfinished(c, ["1", "2", "3", "4", "5"])
+    assert n == 0
+    assert c.cancelled == []
+
+
+@pytest.mark.asyncio
+async def test_scan_and_collect_cancels_unfinished_scan(monkeypatch):
+    """③ 端到端接线：轮询超时（未到终态）的 scan 在收割后被取消，issue 照常返回。"""
+    from vulnclaw.ai.burp import BurpClient
+    from vulnclaw.config.settings import settings
+
+    monkeypatch.setattr(settings, "burp_cancel_on_finish", True)
+    issue = {"issue_name": "SQL injection", "severity": "High",
+             "url": "http://t/x?id=1"}
+    c = _burp_stub({"9": {"scan_status": "crawling_and_auditing"}},
+                   bridge_issues=[issue])
+    c._scan_ids = ["9"]
+
+    findings = await BurpClient.scan_and_collect(
+        c, urls=[], wait_timeout=0)  # timeout=0 → 立即超时，不睡眠
+    assert c.cancelled == ["9"]
+    assert len(findings) == 1
+    assert findings[0]["url"] == "http://t/x?id=1"
+
+
+@pytest.mark.asyncio
+async def test_scan_and_collect_does_not_cancel_finished_scan(monkeypatch):
+    """④ 已到终态（wait_for_scan 拿到终态）的 scan 不进取消流程。"""
+    from vulnclaw.ai.burp import BurpClient
+    from vulnclaw.config.settings import settings
+
+    monkeypatch.setattr(settings, "burp_cancel_on_finish", True)
+    c = _burp_stub({"9": {"scan_status": "succeeded"}},
+                   bridge_issues=[{"issue_name": "XSS", "severity": "High",
+                                   "url": "http://t/x"}])
+    c._scan_ids = ["9"]
+
+    findings = await BurpClient.scan_and_collect(c, urls=[], wait_timeout=1)
+    assert c.cancelled == []      # 已完成的绝不取消
+    assert len(findings) == 1     # 但 issue 照收
+
+
+@pytest.mark.asyncio
+async def test_scan_and_collect_cancel_failure_keeps_findings(monkeypatch):
+    """⑤ 取消失败（异常）不得抛出、不得丢已收集 findings。"""
+    from vulnclaw.ai.burp import BurpClient
+    from vulnclaw.config.settings import settings
+
+    monkeypatch.setattr(settings, "burp_cancel_on_finish", True)
+    c = _burp_stub({"9": {"scan_status": "crawling_and_auditing"}},
+                   bridge_issues=[{"issue_name": "Open redirect",
+                                   "severity": "Medium", "url": "http://t/r"}],
+                   cancel_raises=True)
+    c._scan_ids = ["9"]
+
+    findings = await BurpClient.scan_and_collect(c, urls=[], wait_timeout=0)
+    assert c.cancelled == []
+    assert len(findings) == 1
+    assert findings[0]["url"] == "http://t/r"
+
+
+@pytest.mark.asyncio
+async def test_cancel_unfinished_exception_is_silent():
+    """⑤b 单方法层：取消接口异常时 cancel_unfinished 静默返回 0，不抛异常。"""
+    from vulnclaw.ai.burp import BurpClient
+
+    c = _burp_stub({"1": {"scan_status": "crawling"}}, cancel_raises=True)
+    assert await BurpClient.cancel_unfinished(c, ["1"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_scan_and_collect_cancel_disabled_by_setting(monkeypatch):
+    """⑥ 开关 BURP_CANCEL_ON_FINISH=False 时必须真读且不取消（保留旧行为）。"""
+    from vulnclaw.ai.burp import BurpClient
+    from vulnclaw.config.settings import settings
+
+    monkeypatch.setattr(settings, "burp_cancel_on_finish", False)
+    c = _burp_stub({"9": {"scan_status": "crawling_and_auditing"}},
+                   bridge_issues=[{"issue_name": "X", "severity": "High",
+                                   "url": "http://t/x"}])
+    c._scan_ids = ["9"]
+
+    findings = await BurpClient.scan_and_collect(c, urls=[], wait_timeout=0)
+    assert c.cancelled == []      # 关 → 完全不碰取消接口
+    assert len(findings) == 1
+
+
+# ============================================================
+# 砖 5：「取消」必须如实（2026-09-19 实测翻车后的修复）
+#   事故：Burp 2026.7.3 的 `/scan/{id}/cancel` **恒 HTTP 500**（cancel/pause/stop ×
+#   POST/PUT 六种组合全覆盖；桥也只有 ping/scan/status 三路由、无取消通道），而
+#   `cancel_scan` 用 `result is not None` 判成功 ⇒ 打"🛑 已取消"假日志，12 分钟后
+#   复查该 scan 仍在 auditing。等价于"按路径存在性验收"的老毛病。
+# ============================================================
+def test_request_ok_rejects_http_errors():
+    """真成功判据：`_request` 对 4xx/5xx 返回 dict（不是 None），不能当成功。"""
+    from vulnclaw.ai.burp import BurpClient
+
+    ok = BurpClient._request_ok
+    assert ok(None) is False
+    assert ok({"status": "http_500", "code": 500,
+               "body": '{"error":"Internal server error"}'}) is False
+    assert ok({"status": "http_404", "code": 404}) is False
+    assert ok({"status": "http_200", "code": 200}) is True
+    assert ok({"scan_id": "3"}) is True     # 200 解析出的正常体
+    assert ok([]) is True                   # GET /scan/{id}/issues 的列表体
+
+
+@pytest.mark.asyncio
+async def test_cancel_unfinished_reports_leftovers_honestly(monkeypatch):
+    """取消失败：不得计入"已取消"，且必须把仍在跑的 scan_id 报出来（供 GUI 手动清理）。"""
+    from vulnclaw.ai import burp as burp_mod
+    from vulnclaw.ai.burp import BurpClient
+
+    msgs = []
+
+    class _RecLogger:
+        def warning(self, m, *a, **k):
+            msgs.append((str(m) % a) if a else str(m))
+
+        def info(self, m, *a, **k):
+            msgs.append((str(m) % a) if a else str(m))
+
+        def debug(self, *a, **k):
+            pass
+
+    monkeypatch.setattr(burp_mod, "logger", _RecLogger())
+    c = _burp_stub({"7": {"scan_status": "crawling_and_auditing"}})
+
+    async def _cancel_false(scan_id):
+        return False
+
+    c.cancel_scan = _cancel_false
+    n = await BurpClient.cancel_unfinished(c, ["7"])
+    assert n == 0, "取消失败不得计入已取消（原实现会谎报成功）"
+    assert c.cancelled == []
+    assert any("仍在 Burp 端运行" in m and "7" in m for m in msgs), \
+        f"未如实报告遗留扫描: {msgs[:3]}"
+
+
+# ============================================================
+# 砖 6：提交给 Burp 的候选必须过 scope（2026-09-20 合规红线）
+#   事故：`_collect_burp_candidates` 原样接受页面/JS 里的**外域绝对 URL** ⇒ 把
+#   `https://www.google.com/robots.txt`、`https://hwnds.ddfstatic.com/...` 提交给
+#   Burp Scanner，Burp 随即审计了 scope 外资产（本轮 SARIF 里实见 google.com 的 issue）。
+# ============================================================
+def test_burp_candidates_filter_out_of_scope(monkeypatch):
+    from types import SimpleNamespace
+
+    from vulnclaw.ai.v100.phases import phases_executor as pe
+    from vulnclaw.config.settings import settings
+
+    # conftest 会把 ALLOWED_SCOPE 清空 ⇒ 退化判据=「主域/子域」；这里显式置空保证确定性
+    monkeypatch.setattr(settings, "allowed_scope", "", raising=False)
+    monkeypatch.setattr(settings, "engine_target_scope_enforce", True, raising=False)
+    orch = SimpleNamespace(
+        target="https://www.pornbox.com/",
+        findings=[],
+        _recon_brief={
+            "js_endpoints": ["https://www.pornbox.com/a", "/b",
+                             "https://www.google.com/robots.txt",
+                             "https://cdn.example.org/lib.js"],
+            "apis": ["https://hwnds.ddfstatic.com/x.webm"],
+        },
+    )
+    out = pe._collect_burp_candidates(orch)
+    assert "https://www.pornbox.com/a" in out, f"站内端点被误杀: {out}"
+    assert "https://www.pornbox.com/b" in out, f"相对端点未归一化入队: {out}"
+    assert not any(("google.com" in u or "ddfstatic.com" in u or "example.org" in u)
+                   for u in out), f"越界候选被提交给 Burp Scanner（合规红线）: {out}"
+
+
+# ============================================================
+# 砖 7：**收割侧** scope 过滤（2026-09-20）
+#   事故：桥是整个 Burp 实例的 issue 流；用户手动浏览别的站点产生的 issue 也被
+#   按时间窗收割进本轮报告（ddfcontent 21 条里 13 条如此，含 google.com）。
+# ============================================================
+def test_issue_in_scope_judgement():
+    from vulnclaw.ai.burp import BurpClient
+
+    ok = BurpClient._issue_in_scope
+    hint = "https://www.ddfcontent.com/"
+    assert ok("https://www.ddfcontent.com/", hint) is True
+    assert ok("https://ddfcontent.com/x", hint) is True          # 目标父域（同一站点）
+    assert ok("https://api.www.ddfcontent.com/x", hint) is True  # 目标子域
+    # 兄弟主机（cdn.<父域>）**不是** www.<父域> 的子域，且 HackerOne 声明范围只列 www.*
+    # ⇒ 按"严格 scope"丢弃（宁可少报，不可对范围外资产出结论）
+    assert ok("https://cdn.ddfcontent.com/a.js", hint) is False
+    assert ok("https://www.google.com/robots.txt", hint) is False
+    assert ok("https://fonts.googleapis.com/css", hint) is False
+    assert ok("https://hwnds.ddfstatic.com/a.webm", hint) is False
+    assert ok("jquery.min.map", hint) is True, "无 host（相对 URL）无法判定，保守保留"
+
+
+@pytest.mark.asyncio
+async def test_scan_and_collect_drops_out_of_scope_bridge_issues(monkeypatch):
+    """桥收割必须剔除 scope 外 issue（否则用户自己浏览的站点会混进我们的报告）。"""
+    from vulnclaw.ai.burp import BurpClient
+    from vulnclaw.config.settings import settings
+
+    monkeypatch.setattr(settings, "burp_cancel_on_finish", False)
+    monkeypatch.setattr(settings, "allowed_scope", "", raising=False)
+    c = _burp_stub(
+        {"9": {"scan_status": "succeeded"}},
+        bridge_issues=[
+            {"issue_name": "Robots.txt file", "severity": "Information",
+             "url": "https://www.google.com/robots.txt"},
+            {"issue_name": "TLS certificate", "severity": "Information",
+             "url": "https://www.ddfcontent.com/"},
+        ],
+    )
+    c._scan_ids = ["9"]
+    findings = await BurpClient.scan_and_collect(
+        c, urls=[], wait_timeout=1, scope_hint="https://www.ddfcontent.com/")
+    urls = [str(f.get("url")) for f in findings]
+    assert any("ddfcontent.com" in u for u in urls), f"目标域 issue 被误杀: {urls}"
+    assert not any("google.com" in u for u in urls), f"scope 外 issue 未剔除: {urls}"

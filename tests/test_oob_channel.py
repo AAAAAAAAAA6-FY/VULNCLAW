@@ -109,6 +109,10 @@ def _fake_run_tool(stdout: str, returncode: int = 0):
 
 @pytest_asyncio.fixture(autouse=True)
 async def _clean_cache(monkeypatch):
+    # 2026-09-21：webhook.site 通道默认**在测试中关闭** —— 测试必须离线、确定性；
+    # 链上新增它之后，auto 在本机真能拿到 token（实测可达）会让"降级到 dnslog / 全通道
+    # 不可用返回 None"这两个用例失真。需要它的用例自行 monkeypatch 开启。
+    monkeypatch.setattr(oob_mod, "_OOB_WEBHOOK_ENABLED", False)
     oob_mod._DOMAIN_CACHE.clear()
     oob_mod._INTERACTSH_SESSION.clear()
     yield
@@ -536,3 +540,71 @@ class TestInteractshConfiguration:
         assert result["configured"] is False
         assert result["network_checked"] is False
         assert result["callback_verified"] is False
+
+
+# ============================================================
+# 9. webhook.site 通道（2026-09-21 新增）
+# ============================================================
+# 背景：本环境 dnslog.cn **TCP 超时**、interactsh 公共 API **DNS 不可解析**、
+# Burp Collaborator（oastify/oast.pro）**TLS 被重置** ⇒ 原 auto 链全断、OOB 盲打无法闭环。
+# webhook.site 的 token/记录 API 从本机可达（实测）且它是公网服务、目标能回连 ⇒ 闭环成立。
+class TestWebhookChannel:
+    _UUID = "11111111-2222-3333-4444-555555555555"
+
+    def test_url_and_dns_shapes(self):
+        ch = oob_mod.OOBChannel(provider="webhook")
+        ch._domain = self._UUID
+        ch._resolved_provider = "webhook"
+        url = ch.interaction_url("abcd1234ef56", "https")
+        assert url.startswith("https://webhook.site/"), url
+        assert url.endswith("/%s/abcd1234ef56" % self._UUID), url
+        # webhook 为 URL 型通道 → 无 DNS 型回调（make_probe 会用 url 兜底 dns 槽）
+        assert ch.dns_label("abcd1234ef56") is None
+
+    @pytest.mark.asyncio
+    async def test_poll_extracts_token_even_with_appended_path(self, monkeypatch):
+        """真实目标常在回连 URL 后追加路径/文件名 ⇒ token 提取不能只认末段（实测踩过）。"""
+        import aiohttp
+
+        uuid = self._UUID
+
+        class _Resp:
+            status = 200
+
+            async def json(self, content_type=None):
+                return {"data": [
+                    {"url": "https://webhook.site/%s/abcd1234ef56" % uuid,
+                     "method": "GET", "ip": "203.0.113.9", "user_agent": "target"},
+                    {"url": "https://webhook.site/%s/abcd1234ef56/steal.txt?x=1" % uuid,
+                     "method": "GET", "ip": "203.0.113.9", "user_agent": "target"},
+                    {"url": "https://webhook.site/%s/othertoken99" % uuid,
+                     "method": "GET", "ip": "198.51.100.7"},
+                ]}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+        class _Sess:
+            def get(self, *a, **k):
+                return _Resp()
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+        monkeypatch.setattr(aiohttp, "ClientSession", lambda *a, **k: _Sess())
+        ch = oob_mod.OOBChannel(provider="webhook")
+        ch._domain = self._UUID
+        ch._resolved_provider = "webhook"
+        ch._wh_uuid = self._UUID
+        hits = await ch._poll_webhook(timeout=5)
+        assert sorted(h.token for h in hits) == [
+            "abcd1234ef56", "abcd1234ef56", "othertoken99"], (
+            [h.token for h in hits], repr(ch._wh_uuid), getattr(ch, "_last_poll_error", ""))
+        assert hits[0].from_addr == "203.0.113.9"
+        assert all(h.protocol == "http" and h.channel == "webhook" for h in hits)

@@ -77,7 +77,7 @@ class AdaptiveConcurrency:
 
     def _boost_initial_for(self, target: str) -> int:
         """按目标类型返回本次探测的起步并发（可高起步目标 ×local_boost，封顶 max）。"""
-        boost = getattr(settings, "adaptive_concurrency_local_boost", 3)
+        boost = settings.adaptive_concurrency_local_boost
         if boost <= 1 or not self._is_local_target(target):
             return self.initial
         return min(self.max_val, self.initial * boost)

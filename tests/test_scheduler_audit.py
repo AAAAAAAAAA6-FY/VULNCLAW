@@ -10,6 +10,7 @@ C. 重试退避期使用 RETRYING 态 + run_loop 提交去重：同一节点并�
 D. 队列满且新任务优先级不占优 → 丢弃但必须打警告（不再静默丢失）。
 """
 import asyncio
+import random
 import time
 
 from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
@@ -343,6 +344,70 @@ class TestBanditFailSafe:
         asyncio.run(_main())
 
 
+class TestEnqueueDedup:
+    """K: 入队去重——同 (target,param,engine) 已在队/待执行 ⇒ 不再入队（2026-09-22）。
+
+    实战：taskgen 有 15 处 add_task（参数级 / api / js / crawled / 覆盖兜底 / 子域…），
+    多来源常产出同一组合，实测同一端点被打 36 次 ⇒ 白烧目标请求、且必然产生重复 finding。
+    开关 QUEUE_DEDUP_ENABLE（默认开）；受保护补测任务不去重。
+    """
+
+    def test_identical_task_not_enqueued_twice(self):
+        async def _main():
+            q = SmartTaskQueue()
+            await q.add_task(_t(engine="xss", param="q"), priority=8)
+            tid2 = await q.add_task(_t(engine="xss", param="q"), priority=8)
+            assert len(q._pending_tasks) == 1        # 第二次未占位
+            assert tid2 not in q._pending_tasks      # API 语义不变：仍返回 task_id
+            assert q._stats["total_deduped"] == 1
+            assert q._stats["total_added"] == 1
+
+        asyncio.run(_main())
+
+    def test_different_param_or_engine_still_enqueued(self):
+        async def _main():
+            q = SmartTaskQueue()
+            await q.add_task(_t(engine="xss", param="q"), priority=8)
+            await q.add_task(_t(engine="xss", param="p"), priority=8)
+            await q.add_task(_t(engine="sqli", param="q"), priority=8)
+            assert len(q._pending_tasks) == 3        # 不同组合不受影响
+            assert q._stats["total_deduped"] == 0
+
+        asyncio.run(_main())
+
+    def test_protected_source_not_deduped(self):
+        """param_mining / live:* 是刻意补测（SP21.2 受保护），去重会把补测误杀。"""
+        async def _main():
+            q = SmartTaskQueue()
+            await q.add_task(_t(engine="xss", param="q", source="param_mining"), priority=8)
+            await q.add_task(_t(engine="xss", param="q", source="param_mining"), priority=8)
+            assert len(q._pending_tasks) == 2
+
+        asyncio.run(_main())
+
+    def test_key_released_after_completion(self):
+        """任务完成后键释放 ⇒ 不永久锁死该组合（重试与增量扫描不受影响）。"""
+        async def _main():
+            q = SmartTaskQueue()
+            t1 = await q.add_task(_t(engine="xss", param="q"), priority=8)
+            await q.complete_task(t1, success=True)
+            await q.add_task(_t(engine="xss", param="q"), priority=8)
+            assert q._stats["total_deduped"] == 0
+            assert q._stats["total_added"] == 2
+
+        asyncio.run(_main())
+
+    def test_switch_off_keeps_old_behavior(self):
+        async def _main():
+            q = SmartTaskQueue()
+            q._dedup_enable = False
+            await q.add_task(_t(engine="xss", param="q"), priority=8)
+            await q.add_task(_t(engine="xss", param="q"), priority=8)
+            assert len(q._pending_tasks) == 2
+
+        asyncio.run(_main())
+
+
 class TestCompletedTrimKeepsRecent:
     """I2: 保序裁剪——只裁最早完成者，最近完成的必须保留（set 无序切片会误裁）。"""
 
@@ -391,5 +456,119 @@ class TestParamMapIndexedGc:
             for k in ("p", "q", "r"):
                 for tid in q._param_task_map.get(k, []):
                     assert tid in q._pending_tasks  # 索引中不得残留已淘汰 id
+
+        asyncio.run(_main())
+
+
+class TestParamHygieneGate:
+    """M: 入队参数名卫生闸（最后一道，2026-09-22）——任务记忆注入/动态回灌仍可能
+    携带历史垃圾参数名（实证：5 处源头闸门后仍有 99 个 `<%- month.getName() %>` /
+    `amp;utm_campaign` 任务入队）。`amp;` 就地修复保留任务；模板片段/非法名丢弃。"""
+
+    def test_amp_entity_fixed_in_place(self):
+        async def _main():
+            q = SmartTaskQueue()
+            await q.add_task(_t(engine="xss", param="amp;utm_campaign"), priority=8)
+            tasks = list(q._pending_tasks.values())
+            assert len(tasks) == 1
+            assert tasks[0].task_data["param"] == "utm_campaign"   # 修复而非丢弃
+
+        asyncio.run(_main())
+
+    def test_template_param_task_dropped(self):
+        async def _main():
+            q = SmartTaskQueue()
+            tid = await q.add_task(_t(engine="xss", param="<%- month.getName() %>"), priority=8)
+            assert len(q._pending_tasks) == 0          # 不占队列位
+            assert q._stats["total_param_rejected"] == 1
+            assert tid not in q._pending_tasks         # API 语义不变
+
+        asyncio.run(_main())
+
+    def test_protected_task_also_gated(self):
+        """受保护任务不被 fail_all_pending 误杀 ≠ 免检 —— 垃圾参数的补测毫无价值。"""
+        async def _main():
+            q = SmartTaskQueue()
+            await q.add_task(_t(engine="xss", param="<%- x %>", source="param_mining"), priority=8)
+            assert len(q._pending_tasks) == 0
+
+        asyncio.run(_main())
+
+    def test_legitimate_params_untouched(self):
+        async def _main():
+            q = SmartTaskQueue()
+            for p in ("id", "user_id", "q", "url", "query", "api_key"):
+                await q.add_task(_t(engine="xss", param=p), priority=8)
+            assert len(q._pending_tasks) == 6
+            assert q._stats["total_param_rejected"] == 0
+
+        asyncio.run(_main())
+
+
+class TestPriorityOrdering:
+    """N: 出队顺序契约——priority 数值大者先出队（最小堆 + `__lt__` 反转）。
+
+    历史事故：heapq 默认数值小者先出队，priority=6 的全局任务先于 priority=8-10 的
+    crawl 端点任务执行 ⇒ 高价值 XSS/SQLi 端点任务在 attack 预算内未被执行而漏检。
+    本组覆盖两条入队路径：① heappush 直插；② 队列满时覆盖"数值最小槽位"后走
+    `_heap_wrap` 局部堆修复（该处若与 `__lt__` 语义不一致，出队顺序会乱）。
+
+    注：engine/param 逐个唯一 ⇒ 与入队去重键（target|param|engine）无关，去重开/关
+    两种实现下断言均成立。
+    """
+
+    def test_higher_priority_pops_first(self):
+        async def _main():
+            q = SmartTaskQueue()
+            cases = [("p3", 3), ("p9", 9), ("p5", 5), ("p10", 10), ("p1", 1)]
+            for i, (eng, prio) in enumerate(cases):
+                await q.add_task(_t(engine=eng, param=f"c{i}"), priority=prio)
+            order = []
+            for _ in range(len(cases)):
+                full = await q.get_next_full()
+                assert full is not None
+                order.append(full[1]["engines"][0])
+            assert order == ["p10", "p9", "p5", "p3", "p1"]  # 降序，不是升序
+            assert await q.get_next_full() is None
+
+        asyncio.run(_main())
+
+    def test_eviction_heap_wrap_keeps_priority_order(self):
+        """队列满 ⇒ 覆盖最低优先级槽位 + `_heap_wrap`，出队仍须降序。"""
+        async def _main():
+            q = SmartTaskQueue(max_size=3)
+            for i, (eng, prio) in enumerate([("f0", 4), ("f1", 4), ("f2", 6)]):
+                await q.add_task(_t(engine=eng, param=f"d{i}"), priority=prio)
+            await q.add_task(_t(engine="hi9", param="d9"), priority=9)  # 掏掉一个 4
+            await q.add_task(_t(engine="hi8", param="d8"), priority=8)  # 再掏掉一个 4
+            assert q.get_pending_count() == 3
+            order = []
+            for _ in range(3):
+                full = await q.get_next_full()
+                assert full is not None
+                order.append(full[1]["engines"][0])
+            assert order == ["hi9", "hi8", "f2"]
+
+        asyncio.run(_main())
+
+    def test_random_mixed_ops_never_break_heap_invariant(self):
+        """随机插入/淘汰混合压力下，出队序列不得出现降序被破坏（堆不变量回归）。"""
+        async def _main():
+            rnd = random.Random(20260930)
+            q = SmartTaskQueue(max_size=8)
+            prio = {}
+            for i in range(60):
+                p = rnd.randint(1, 10)
+                eng = f"r{i}"
+                prio[eng] = p
+                await q.add_task(_t(engine=eng, param=f"z{i}"), priority=p)
+            got = []
+            while True:
+                full = await q.get_next_full()
+                if full is None:
+                    break
+                got.append(prio[full[1]["engines"][0]])
+            assert len(got) == 8                       # max_size 是硬上界
+            assert got == sorted(got, reverse=True)    # 恒为"数值大者先出队"
 
         asyncio.run(_main())

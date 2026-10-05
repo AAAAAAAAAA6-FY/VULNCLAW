@@ -1,6 +1,6 @@
 # G.1/组 D fixture：OAuth 端点发现（check 型）正反例。
 # 引擎判定：URL 命中 OAuth 授权/令牌端点路径（/oauth/authorize、/token 等）即报端点发现。
-module: vulnclaw.engines.auth_engines
+module: vulnclaw.engines.auth_token_engines
 class: OAuthEngine
 engine: oauth
 
@@ -64,3 +64,95 @@ cases:
         body: "denied"
     evidence_contains: ""
     reproduction: ""
+
+  # ===== 2026-09-29 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：oauth 7 个 type 分支仅 2 个正例）=====
+  # 目标：每个 finding `type` 判定分支至少有一个可达正例，防回归时静默失效。
+  # 注意：test_redirect_uri_hijack 的循环用的是 REDIRECT_URI_PAYLOADS 第一个元素
+  # （https://evil.com/callback），与 params 里传入的 redirect_uri 无关（被循环覆盖）。
+  # 仅要求 params 含 redirect_uri 键以通过早退守卫。
+
+  # 覆盖「OAuth Redirect URI 外域反射」分支：3xx 跳转把攻击者 host 反射进 Location、无授权码
+  # （与已覆盖的「绕过」分支互斥——绕过要求 Location 含 code=/token=）。
+  - id: oauth_redirect_uri_external_reflection
+    method: test_redirect_uri_hijack
+    expect: positive
+    url: http://127.0.0.1:8080/oauth/authorize?client_id=demo&redirect_uri=https://trusted.com&response_type=code
+    param: redirect_uri
+    parsed_query: "redirect_uri=https://trusted.com&client_id=demo&response_type=code"
+    normal_resp: [200, "authorize page", {}]
+    responses:
+      /oauth/authorize:
+        status: 302
+        body: ""
+        headers:
+          Location: "https://evil.com/something"
+    evidence_contains: "服务端将 redirect_uri"
+    reproduction: "curl -s -D- 'http://127.0.0.1:8080/oauth/authorize?redirect_uri=https://evil.com/callback'  # 302 反射到外域且无 code=/token= → 命中「OAuth Redirect URI 外域反射」"
+
+  # 覆盖「OAuth State 参数缺失」分支：授权请求带 response_type+client_id 但无 state（CSRF 风险）。
+  # 该方法不发起 HTTP 请求，仅依赖 params 判定，故 responses 不会被命中（保留以贴合结构）。
+  - id: oauth_state_missing
+    method: test_state_missing
+    expect: positive
+    url: http://127.0.0.1:8080/oauth/authorize?client_id=demo&response_type=code
+    param: state
+    parsed_query: "client_id=demo&response_type=code"
+    normal_resp: [200, "authorize page", {}]
+    responses:
+      /oauth/authorize:
+        status: 200
+        body: "authorize page"
+    evidence_contains: "授权请求中未包含 state 参数"
+    reproduction: "curl -s 'http://127.0.0.1:8080/oauth/authorize?client_id=demo&response_type=code'  # 无 state 参数 → 命中「OAuth State 参数缺失」"
+
+  # 覆盖「OAuth Scope 权限提升」分支：附加敏感 scope 后服务端仍下发授权码（302 + Location 含 code=）。
+  - id: oauth_scope_elevation
+    method: test_scope_elevation
+    expect: positive
+    url: http://127.0.0.1:8080/oauth/authorize?client_id=demo&response_type=code&scope=openid
+    param: scope
+    parsed_query: "client_id=demo&response_type=code&scope=openid"
+    normal_resp: [200, "authorize page", {}]
+    responses:
+      /oauth/authorize:
+        status: 302
+        body: ""
+        headers:
+          Location: "https://trusted.com/callback?code=abc123"
+    evidence_contains: "允许添加额外 Scope:"
+    reproduction: "curl -s -D- 'http://127.0.0.1:8080/oauth/authorize?client_id=demo&response_type=code&scope=openid%20admin'  # 302 且 Location 含 code= → 命中「OAuth Scope 权限提升」"
+
+  # 覆盖「OAuth Client ID 篡改」分支：client_id 被替换为其他值后服务端仍下发授权码（302 + Location 含 code=）。
+  - id: oauth_client_id_swap
+    method: test_client_id_swap
+    expect: positive
+    url: http://127.0.0.1:8080/oauth/authorize?client_id=demo&response_type=code&redirect_uri=https://trusted.com
+    param: client_id
+    parsed_query: "client_id=demo&response_type=code&redirect_uri=https://trusted.com"
+    normal_resp: [200, "authorize page", {}]
+    responses:
+      /oauth/authorize:
+        status: 302
+        body: ""
+        headers:
+          Location: "https://trusted.com/callback?code=abc123"
+    evidence_contains: "client_id 可被替换为"
+    reproduction: "curl -s -D- 'http://127.0.0.1:8080/oauth/authorize?client_id=1234567890&response_type=code&redirect_uri=https://trusted.com'  # 302 且 Location 含 code= → 命中「OAuth Client ID 篡改」"
+
+  # 覆盖「OAuth 并发授权码竞争」分支：并发 5 次请求均拿到授权码（Location 含 code=）。
+  # 该方法 asyncio.gather 5 次 async_get，mock 每次都回 302 + code=，满足 len(success_codes) >= 2。
+  - id: oauth_race_condition
+    method: test_race_condition
+    expect: positive
+    url: http://127.0.0.1:8080/oauth/authorize?client_id=demo&response_type=code&redirect_uri=https://trusted.com
+    param: code
+    parsed_query: "client_id=demo&response_type=code&redirect_uri=https://trusted.com"
+    normal_resp: [200, "authorize page", {}]
+    responses:
+      /oauth/authorize:
+        status: 302
+        body: ""
+        headers:
+          Location: "https://trusted.com/callback?code=abc123"
+    evidence_contains: "并发请求产生"
+    reproduction: "并发 5 次 curl -s -D- 'http://127.0.0.1:8080/oauth/authorize?client_id=demo&response_type=code&redirect_uri=https://trusted.com'  # 多次均 302 且 Location 含 code= → 命中「OAuth 并发授权码竞争」"

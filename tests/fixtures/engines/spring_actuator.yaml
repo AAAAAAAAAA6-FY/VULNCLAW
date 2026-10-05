@@ -43,6 +43,23 @@ cases:
     evidence_contains: "heapdump"
     reproduction: "fixture 复现（离线 mock）：curl -sSI 'http://127.0.0.1:8080/actuator/heapdump' → 期望命中「Spring Actuator heapdump 泄露」"
 
+  # ---------- 2026-09-29 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：spring_actuator 4 个
+  # type 分支仅 3 个正例）------ 覆盖「Spring Actuator 端点暴露」通用 JSON 兜底分支
+  # （leak_logic_engines.py:114）。构造 actuator 根目录 JSON，且不含 env/health 特征，
+  # 使分支 1/2/3 均不命中、落入分支 4。
+  - id: actuator_json_endpoint_exposed
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      /actuator:
+        status: 200
+        headers:
+          content-type: application/json
+        body: '{"_links":{"self":{"href":"http://127.0.0.1:8080/actuator"}}}'
+    evidence_contains: "返回 JSON"
+    reproduction: "fixture 复现（离线 mock）：curl -sS 'http://127.0.0.1:8080/actuator' → 返回 actuator 根 JSON 目录（无 env/health 特征）→ 命中「Spring Actuator 端点暴露」"
+
   # ---------- 反例 ----------
   - id: all_paths_404
     method: scan

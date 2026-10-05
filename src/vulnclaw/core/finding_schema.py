@@ -34,7 +34,10 @@ G 组是**渲染口径**（HTML/MD/SARIF 徽标），其 ``verified = rule_hit o
   - 不采信 G 组派生字段 ``verified`` / ``reproduced``（已被 rule_hit / OOB 污染）；
   - ``exploited`` 归入 verification（而不是 G 组的 reproduction）；
   - 需要独立复现证据时只认 ``exploit_reproduced`` / ``revalidated`` /
-    ``blind_repro=confirmed`` 这类**原生复现信号**。
+    ``blind_repro=confirmed`` 这类**原生复现信号**；
+  - 但**共享** ``2026-09-20-oob-pending-not-verified`` 的两道硬约束（OOB 待确认 /
+    "疑似"型不得被 ``verdict`` / ``ai_verdict`` 措辞顶成 verified）——否则同一批
+    finding 会在报告里出现"G 组 verified=False / 本 schema status=verified"的双口径矛盾。
 
 兼容策略（只增不改）
 ------------------
@@ -191,7 +194,15 @@ _OOB_KEYS: Tuple[str, ...] = (
     "oob_success", "oob_confirmed", "oob_callback", "collaborator_callback",
     "oob_verified",
 )
-_OOB_METHOD_TOKENS: Tuple[str, ...] = ("oob", "collaborator", "dnslog")
+#: OOB 实锤 method 白名单（**精确匹配**，非子串）：只有真正收到回调的确认型 method 才计入。
+#: 否定/待定措辞（oob_no_callback / oob_pending / oob_timeout / oob_none / oob_waiting /
+#: oob_dns / oob_ssrf / oob_http）一律不得升级为 OOB 实锤（见
+#: docs/records/incidents/2026-09-20-oob-pending-not-verified.md）。
+#: 与 core.models._OOB_CONFIRMED_METHODS 必须逐字一致（一致性断言见
+#: tests/test_evidence_schema_consistency.py::test_oob_confirmed_method_set_consistent）。
+_OOB_CONFIRMED_METHODS: Tuple[str, ...] = (
+    "oob_callback", "oob_engine_confirmed", "collaborator_callback",
+)
 
 # --- false positive（不是五级之一，而是终态判定）---
 _FALSE_POSITIVE_FLAGS: Tuple[str, ...] = (
@@ -352,11 +363,45 @@ def response_evidence_signals(finding: Any) -> List[str]:
     return hits
 
 
+def _has_native_verification_signal(finding: Dict[str, Any]) -> bool:
+    """是否存在**原生**信号（规则命中 / OOB 实锤 / 独立复现 / 验证层背书）。
+
+    刻意**不含** ``verdict`` / ``ai_verdict`` 措辞，也**不含** response_evidence：
+    措辞是**结论的载体**不是**证据的来源**，让它参与推导等于自己证明自己；
+    响应里有可展示文本只说明"有东西可给人看"，不说明"漏洞为真"。
+    判据与 ``core.models.apply_evidence_schema`` 的 ``_native_signal`` 保持同口径。
+    """
+    f = _as_dict(finding)
+    if rule_match_signals(f) or oob_signals(f) or reproduction_signals(f):
+        return True
+    if any(_truthy(f.get(k)) for k in _VERIFICATION_KEYS):
+        return True
+    return _norm_text(f.get("blind_repro")) == "confirmed"
+
+
 def verification_signals(finding: Any) -> List[str]:
     """verification 级命中信号名（只认原生验证信号 + 裁决词）。"""
     f = _as_dict(finding)
+    # 见 docs/records/incidents/2026-09-20-oob-pending-not-verified.md —— 两条硬约束，
+    # 与 core.models.apply_evidence_schema 同口径（G 组渲染口径早已加，本schema 是后建的
+    # 第二套口径，此前**漏了**这两道约束 ⇒ 同一批 finding 在报告里出现
+    # "G 组 verified=False / schema status=verified" 的自相矛盾双口径）：
+    #   ① OOB 待确认（已注入、未回调）= 证据尚未到位，任何下游派生都不得升级为
+    #      verification。起因：目标零回调的 SSRF 盲打被 verdict=confirm /
+    #      ai_verdict="真实漏洞" 顶成"已验证"（人工复核为误报）。
+    #   ② "疑似"型 finding 在无任何原生信号时，措辞不能替代原生信号。起因：CRLF 纯
+    #      diff 分支（diff_ratio 0.986，加个怪参数后整页都变了）被顶成"已验证"，复核为误报。
+    # 两处都**只往下压、不往上抬**：finding 本体与其措辞字段一字不改，只是不进"已验证"口径。
+    if bool(f.get("oob_pending") or f.get("oob_waiting")) and not oob_signals(f):
+        return []
+    _type = str(f.get("type") or "")
+    if ("疑似" in _type or "suspected" in _type.lower()) and not _has_native_verification_signal(f):
+        return []
     hits = sorted(k for k in _VERIFICATION_KEYS if _truthy(f.get(k)))
     method = _method_text(f)
+    # D4（U5 产品决策，lead 拍板保留现状）：此处对 _VERIFICATION_METHOD_TOKENS 采用子串匹配
+    # 作为**肯定性** verification token（命中即上抬为"已验证"）。收紧为精确白名单会引入假阴性
+    # （漏判真实 verified 的 method 写法），风险高于宽松带来的偶发误判，故故意保持宽松、不收紧。
     if any(tok in method for tok in _VERIFICATION_METHOD_TOKENS):
         hits.append("verification_method")
     verdict = _norm_text(f.get("verdict"))
@@ -381,7 +426,7 @@ def oob_signals(finding: Any) -> List[str]:
     f = _as_dict(finding)
     hits = sorted(k for k in _OOB_KEYS if _truthy(f.get(k)))
     method = _method_text(f)
-    if any(tok in method for tok in _OOB_METHOD_TOKENS):
+    if method in _OOB_CONFIRMED_METHODS:
         hits.append("verification_method")
     oob_ev = f.get("oob_evidence")
     if isinstance(oob_ev, dict) and (
@@ -754,4 +799,124 @@ __all__ = [
     "advance_status", "resolve_status",
     "to_schema_v1", "to_schema_v1_many", "apply_schema_inplace",
     "is_schema_v1", "schema_gap_summary",
+    # 合规模式（HackerOne 核心不合格清单）
+    "COMPLIANCE_MODE_ENV", "compliance_mode_enabled",
+    "classify_core_ineligible", "split_core_ineligible",
 ]
+
+
+# ============================================================
+# HackerOne「核心不合格发现」合规模式（2026-09-20，**默认开启**）
+#   依据：HackerOne Core Ineligible Findings（2025-05-20）—— 以下类别在赏金/VDP 项目里
+#   视为**无效**（除非能证明真实安全影响）：理论性/需罕见交互、可选加固缺失、需危险测试。
+#   做法：报告生成前把这些 finding 移出报告（原始数据不丢，进 compliance_filtered 供复核），
+#   以免"20 条 note 级噪声"淹没真正可提交的漏洞。
+#   关闭：环境变量 COMPLIANCE_MODE=0（或 .env 里设 COMPLIANCE_MODE=0）。
+# ============================================================
+COMPLIANCE_MODE_ENV = "COMPLIANCE_MODE"
+
+# (匹配关键词, 类别, 不合格理由) —— 关键词按"命中 finding 的 type + evidence + url"判定
+CORE_INELIGIBLE_RULES = (
+    # ---- 可选的安全防护步骤 / 缺少最佳实践 ----
+    (("tls", "ssl", "certificate", "证书", "https api 未启用", "hsts"),
+     "TLS/证书/传输加固", "可选加固缺失（官方明确列为无效）"),
+    (("header", "头", "csp", "content-security-policy", "x-frame", "x-content-type",
+      "referrer-policy", "permissions-policy", "strict-transport-security",
+      "transport-security", "x-xss-protection", "expect-ct"),
+     "安全响应头", "缺失安全头属最佳实践建议，不计奖金"),
+    (("dnssec", "spf", "dkim", "dmarc", "dns 安全"),
+     "邮件/DNS 可选安全功能", "SPF/DKIM/DMARC/DNSSEC 属可选，官方明确无效"),
+    (("cookie", "httponly", "secure flag", "samesite"),
+     "Cookie 属性", "缺 HttpOnly/Secure/SameSite 属最佳实践，不计奖金"),
+    (("rate limit", "限流", "brute force", "暴力破解", "账号锁定", "ratelimit"),
+     "速率限制类", "限流相关问题官方原则性不收"),
+    # ---- 理论性 / 无实际安全影响 ----
+    (("version", "banner", "版本", "指纹", "技术栈", "server info", "x-powered-by"),
+     "版本/指纹披露", "软件版本、banner 披露属不合格"),
+    (("stack trace", "error message", "错误信息", "报错信息", "debug"),
+     "错误信息泄露", "描述性错误信息/堆栈属不合格"),
+    (("cors", "跨源资源共享", "跨域资源共享"),
+     "CORS 宽松（无影响）", "无实际安全影响的 CORS 配置不合规"),
+    (("open redirect", "开放重定向", "任意跳转"),
+     "开放重定向", "除非能证明额外安全影响，否则不合格"),
+    (("csv injection", "csv 注入"),
+     "CSV 注入", "官方明确不合格"),
+    (("self xss", "自 xss", "self-xss"),
+     "自 XSS", "仅能打自己，不合格"),
+    (("clickjack", "点击劫持", "tabnabbing", "反向标签劫持"),
+     "点击劫持/Tabnabbing", "无敏感操作的点击类问题不合格"),
+    (("content spoofing", "内容伪造", "文本注入", "text injection"),
+     "内容伪造/文本注入", "官方明确不合格"),
+    (("broken link", "断链劫持", "dead link"),
+     "断链劫持", "官方明确不合格"),
+    (("logout csrf", "登出 csrf", "csrf 登出"),
+     "无敏感操作的 CSRF", "登出等无敏感操作的表单 CSRF 不合格"),
+    (("robots.txt", "sitemap", "目录列表", "directory listing"),
+     "信息性文件", "robots/目录列举属信息性，不计奖金"),
+    # ---- 需危险测试（默认禁做）----
+    (("dos", "拒绝服务", "压测", "flood", "资源耗尽"),
+     "DoS/可用性影响", "官方禁止（可能影响系统可用性），合规模式下不做"),
+    (("social engineering", "钓鱼", "社工"),
+     "社工/钓鱼", "官方禁止"),
+)
+
+
+def compliance_mode_enabled() -> bool:
+    """合规模式开关：**默认开**（``COMPLIANCE_MODE`` 未设置或非 '0'/'false' 时为开）。"""
+    try:
+        import os as _os  # 局部导入：避免模块级 `os` 被遮蔽导致恒真（实测踩到）
+
+        raw = str(_os.environ.get(COMPLIANCE_MODE_ENV, "") or "").strip().lower()
+        if raw in ("0", "false", "no", "off"):
+            return False
+        return True
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def classify_core_ineligible(finding: Any) -> Optional[Dict[str, str]]:
+    """判断 finding 是否属 HackerOne「核心不合格发现」；是则返回 {category, reason}，否则 None。
+
+    **保守**：只在 type/evidence 文本命中上述类别时才判不合格；命中即说明"按官方口径不计奖金"，
+    不代表它一定无害（故原始数据保留在 compliance_filtered）。
+    """
+    f = _as_dict(finding)
+    text = " ".join(str(f.get(k) or "") for k in (
+        "type", "vuln_type", "category", "title", "evidence", "recommendation", "url"))
+    text = text.lower()
+    if not text.strip():
+        return None
+    for keywords, category, reason in CORE_INELIGIBLE_RULES:
+        for kw in keywords:
+            if kw in text:
+                return {"category": category, "reason": reason, "matched": kw}
+    return None
+
+
+def split_core_ineligible(findings) -> tuple:
+    """按"核心不合格清单"拆分 findings -> (可报告列表, 被过滤列表, 类别计数)。
+
+    ⚠️ **默认关闭**（2026-09-20 用户明确要求：报告要显示全部，不要过滤）：
+    仅当显式设 ``REPORT_INELIGIBLE_FILTER=1`` 时才真正过滤；否则原样返回全部
+    ⇒ 默认零行为变化，报告内容完整。
+    （分类能力保留，供**人工复核/提交前自检**使用：见 `classify_core_ineligible`。）
+    """
+    try:
+        import os as _os
+
+        if str(_os.environ.get("REPORT_INELIGIBLE_FILTER", "0") or "0").strip() != "1":
+            return list(findings or []), [], {}
+    except Exception:  # noqa: BLE001
+        return list(findings or []), [], {}
+    kept, dropped, by_cat = [], [], {}
+    for f in (findings or []):
+        hit = classify_core_ineligible(f)
+        if hit:
+            item = dict(_as_dict(f))
+            item["ineligible_category"] = hit["category"]
+            item["ineligible_reason"] = hit["reason"]
+            dropped.append(item)
+            by_cat[hit["category"]] = by_cat.get(hit["category"], 0) + 1
+        else:
+            kept.append(f)
+    return kept, dropped, by_cat

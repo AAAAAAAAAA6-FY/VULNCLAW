@@ -111,7 +111,7 @@ class SequenceChainEngine(BaseEngine):
         **opts
     ) -> Optional[Dict]:
         """对单个业务端点做并发竞态探测。返回 finding 或 None（fail-closed）。"""
-        if not getattr(settings, "sequence_chain_enabled", True):
+        if not settings.sequence_chain_enabled:
             return None
         if not str(url or "").startswith(("http://", "https://")):
             return None
@@ -120,7 +120,7 @@ class SequenceChainEngine(BaseEngine):
         if method == "GET" and not opts.get("allow_get"):
             return None  # GET 默认幂等查询，不做竞态（避免误报）
 
-        conc = int(concurrency or getattr(settings, "sequence_race_concurrency", 8) or 8)
+        conc = int(concurrency or settings.sequence_race_concurrency or 8)
         conc = max(2, min(conc, 20))
         oracle = oracle or default_biz_oracle
         req = requester or (async_post if method != "GET" else async_get)
@@ -158,10 +158,7 @@ class SequenceChainEngine(BaseEngine):
                 if oracle(st, text):
                     successes.append((st, text))
             except Exception as exc:  # noqa: BLE001
-                # 2026-09-18：oracle 抛异常**不能静默吞掉**。历史事故同型 —— runner 的
-                # 异常保护把 oracle 的 TypeError 吞掉 ⇒ 该响应被跳过 ⇒ 成功数 <2 ⇒
-                # 真竞态被报成"无竞态"（**真 bug 伪装成 FN**）。
-                # 仍不计为成功（避免误报），但必须留下可诊断痕迹并计数上报。
+                # 见 docs/records/incidents/2026-09-18-oracle-exception-swallowed.md —— oracle 抛异常**不能静默吞掉**：该响应被跳过 ⇒ 成功数 <2 ⇒ 真竞态被报成"无竞态"（真 bug 伪装成 FN）。仍不计为成功（避免误报），但必须留 warning 痕迹并计数上报。
                 oracle_errors += 1
                 logger.warning(
                     f"sequence_chain: oracle 判定异常（该响应未计入成功数）: "
@@ -303,11 +300,11 @@ class SequenceChainEngine(BaseEngine):
         **opts
     ) -> Optional[Dict]:
         """按步骤执行业务链，步骤间提取变量注入后续步骤；末步由 oracle 裁决。"""
-        if not getattr(settings, "sequence_chain_enabled", True):
+        if not settings.sequence_chain_enabled:
             return None
         if not steps:
             return None
-        max_steps = int(getattr(settings, "sequence_max_steps", self._MAX_STEPS) or self._MAX_STEPS)
+        max_steps = int(settings.sequence_max_steps or self._MAX_STEPS)
         steps = list(steps)[:max_steps]
         oracle = oracle or default_biz_oracle
 

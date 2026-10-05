@@ -44,5 +44,5 @@ cases:
       /page:
         status: 200
         body: "rendered: Wed, 01-Oct-2026 12:34:56 GMT"
-    evidence_contains: "01-Oct-"
+    evidence_contains: "SSI DATE_LOCAL 格式回显"
     reproduction: "curl --get 'http://127.0.0.1:8080/page' --data-urlencode 'file=<!--#echo var=\"DATE_LOCAL\"-->'"

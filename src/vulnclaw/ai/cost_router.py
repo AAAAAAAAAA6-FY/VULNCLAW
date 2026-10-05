@@ -57,7 +57,7 @@ async def _tier_ask_ai(orch, tier, prompt, system, temperature, max_tokens, usag
     开关关闭时行为与旧版完全一致。
     """
     try:
-        if not getattr(settings, "model_tier_routing", False):
+        if not settings.model_tier_routing:
             return await orch._ask_ai(
                 prompt, system=system, temperature=temperature,
                 max_tokens=max_tokens, task_type="filter", usage_site=usage_site,

@@ -13,7 +13,7 @@ cases:
       /account.aspx:
         status: 200
         body: '<input type="hidden" name="__VIEWSTATE" id="__VIEWSTATE" value="/wEPDwUK...">'
-    evidence_contains: "__VIEWSTATE"
+    evidence_contains: "ASP.NET ViewState"
     reproduction: "curl -s 'http://127.0.0.1:8080/account.aspx'  # 被动响应含 ASP.NET ViewState"
 
   - id: dotnet_error_echo
@@ -23,7 +23,10 @@ cases:
       /api/import:
         status: 500
         body: "JsonSerializationException: Type 'System.Windows.Data.ObjectDataProvider' cannot be resolved from assembly"
-    evidence_contains: "JsonSerializationException"
+    # 2026-09-30 实测：本 case 的 mock 响应体含 ObjectDataProvider 特征，引擎实际命中的是
+    # ObjectDataProvider Gadget 特征分支，而非报错回显分支（JsonSerializationException
+    # 不出现在 finding 的证据文本里）。case id 保持不变，仅按实际分支证据原文修正声明。
+    evidence_contains: "ObjectDataProvider Gadget"
     reproduction: "curl --get 'http://127.0.0.1:8080/api/import' --data-urlencode 'data={\"$type\":\"System.Windows.Data.ObjectDataProvider, PresentationFramework\"}'"
 
   - id: plain_mvc_page

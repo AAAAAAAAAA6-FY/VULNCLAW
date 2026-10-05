@@ -18,7 +18,7 @@
 所有决策写入内存审计环，供 MCP 工具 scan.danger_guard_status 查询。
 """
 import sys
-from typing import Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from vulnclaw.config.settings import settings
 
@@ -32,29 +32,175 @@ DANGEROUS_OPS: Dict[str, str] = {
     "remote_task_execution": "将本地工具调用委派给远程 AI Agent 执行（远程 Agent 实际发送载荷）",
     "remote_deep_penetrate": "由远程 AI Agent 自主执行单点深度渗透（远程 Agent 实际攻击目标）",
     "privilege_escalation": "尝试权限提升（对已获低权 shell 的目标执行提权验证命令）",
+    # ---- 2026-10-03（G-03/G-05）：与"工具名 ≠ op 名"配套补齐的两个动作类 ----
+    # 这两个 op 由 `TOOL_DANGER_PROFILES` 的别名表引用，是"工具名 → 动作名"映射的落点；
+    # 单独补它们是为了让 `shell` 类工具与"sqlmap 拖库"在 `require_approval` 语义里
+    # 也有明确身份（此前它们只能靠参数黑名单间接拦，主路径无身份 ⇒ 拼错即放行）。
+    "shell_command_exec": "执行 shell/终端命令（受控沙箱与终端类工具；白名单含 curl/wget 等出网命令）",
+    "db_data_extraction": "对已确认的注入点做数据库结构/数据导出（sqlmap --dbs/--columns/--dump 等拖库动作）",
 }
 
-# A5.4: 工具+危险参数注册表（工具级审批粒度，配合 E5.2 联动）
-# 工具名 -> 危险参数子串列表。命中即默认拒绝，可在 DANGEROUS_ALLOW 中以
-# "tool:param" 粒度单独放行（如 "sqlmap:--os-shell"）。
-DANGEROUS_TOOL_PARAMS: Dict[str, tuple] = {
-    # 2026-09-17 补齐（实测发现的**闸门盲区**）：
-    #   --file-read ：读取目标任意文件 —— 可读 /etc/shadow、应用配置里的数据库口令、
-    #                 云厂商 AK/SK。危害与 --file-write 同级（"读凭据再横向"是常见攻击链
-    #                 前半段），但此前**不在黑名单**，等于闸门漏了一条；
-    #   --sql-query ：执行任意 SQL 语句（含 UPDATE/DELETE/堆叠），是"改数据"而非"只读"；
-    #   --os-cmd    ：与 --os-shell 同类（单命令执行），原先只挡了 shell 没挡它。
-    # 仍可由 `DANGEROUS_ALLOW="sqlmap:--file-read"` 按既有粒度显式放行。
-    "sqlmap": (
-        "--os-shell", "--os-cmd", "--os-pwn", "--priv-esc",
-        "--file-write", "--file-dest", "--file-read", "--sql-query",
-    ),
-    "nmap": ("--script", "-sC"),
-    "curl": ("--upload-file", "--data-binary"),
-    "msfconsole": ("-x", "--execute-command"),
+# ============================================================================
+# 工具危险画像（G5 分级 + A5.4 参数黑名单 + 工具名→op 别名）—— **单一数据源**
+# ============================================================================
+# 为什么要这张表（G-05 事故，两套命名静默放行）：
+#   `DANGEROUS_OPS` 的键是**动作名**（msf_exploit / exploit_verify / msf_shell_write …），
+#   而闸门（`require_tool_approval`）实际收到的是**工具名**（msf / metasploit / msfconsole /
+#   burp_intruder / shell …）。两套命名之间**没有任何映射表**，`is_dangerous("msf")` 恒 False
+#   ⇒ 只要调用方写的工具名不在动作名集合里，就**静默放行**（fail-open，实测 4 个危险工具
+#   在 COMPLIANCE_MODE=ON 下 allowed=True）。本表把别名一次写死，让"危险归属"只有一个出处。
+#
+# 三个字段的语义（**别混用**，这是 G-04 修复时最容易搞错的地方）：
+#   op       : 该工具在 DANGEROUS_OPS 里的动作 id。供 `require_tool_approval` 审批与
+#              COMPLIANCE_MODE 硬上限使用 —— 这是"某工具是否危险"的**唯一权威**。
+#   level    : read / write / destructive —— 工具**本身**会不会改变目标状态。供
+#              `tool_registry.run_tool`（唯一执行前拦截点）决定沙箱与放行；
+#              未列出的工具一律 read = 不阻断常规扫描。
+#   dual_use : 该工具既能只读探测又能造成影响（sqlmap/nmap/curl…）。为 True 时，
+#              **非合规档仍只按 `params` 参数黑名单拦截**（否则默认档的正常扫描会被
+#              打成"什么都跑不了"），但 COMPLIANCE_MODE=ON 时**整工具硬拒**。
+#   params   : 危险参数子串黑名单，命中即拒（可在 DANGEROUS_ALLOW 里按 "tool:param" 放行）。
+#
+# 以后新增工具怎么对齐（纪律，别再靠"记得手写"）：
+#   1) 先在 `core/data/tool_directory.yaml` 声明（工具治理唯一权威；注意那里的 `danger:`
+#      字段只用于报告展示，**闸门不读它**，别拿它当门禁依据）；
+#   2) 只要该工具**可能造成影响**，必须在本表登记 `op` —— 不登记 = 合规模式管不到它；
+#   3) 越界行为写进 `params`（闸门按子串命中，含子串变体如 `--dump` ⊃ `--dump-format`）；
+#   4) 纯只读扫描工具（nuclei/katana/EHole/subfinder…）**不要**登记 —— 登记即默认被拒。
+TOOL_DANGER_PROFILES: Dict[str, Dict[str, Any]] = {
+    # ---- Metasploit 系：调起即"执行利用"，任何档位都危险（tier A）----
+    "msf": {"op": "msf_exploit", "level": "destructive"},
+    "metasploit": {"op": "msf_exploit", "level": "destructive"},
+    "msf_payload": {"op": "msf_exploit", "level": "destructive"},
+    "exploit": {"op": "msf_exploit", "level": "destructive"},
+    # -x/--execute-command = 交互式执行任意 MSF 模块（含利用与后渗透）
+    "msfconsole": {"op": "msf_exploit", "level": "destructive",
+                   "params": ("-x", "--execute-command")},
+    "msf_shell": {"op": "msf_shell_write", "level": "destructive"},
+    "meterpreter": {"op": "msf_shell_write", "level": "destructive"},
+    # ---- shell / 终端类：白名单里就有 curl/wget/python ⇒ 任意出网 + 任意本地执行 ----
+    "shell": {"op": "shell_command_exec", "level": "write"},
+    "sandbox": {"op": "shell_command_exec", "level": "write"},
+    "bash": {"op": "shell_command_exec", "level": "write"},
+    "cmd": {"op": "shell_command_exec", "level": "write"},
+    "powershell": {"op": "shell_command_exec", "level": "write"},
+    # ---- 双用途外部工具：合规模式整工具硬拒；非合规档只按 params 参数黑名单 ----
+    # sqlmap：见 docs/records/incidents/2026-09-17-danger-param-gate-gap.md ——
+    #   `--file-read`（读任意文件：/etc/shadow、配置里的数据库口令、云 AK/SK）危害与
+    #   `--file-write` 同级、`--sql-query` 是"改数据"而非只读、`--os-cmd` 与 `--os-shell` 同类，
+    #   此前**全不在黑名单**。2026-10-03 追加 `--dump`（真拖库；作为子串同时覆盖
+    #   `--dump-format` 等变体）。
+    #   ⚠️ **故意不收** `--dbs` / `--columns` / `--tables`：它们只列库/表/列**结构**，
+    #   与 `--dump`（导出行数据）差一个量级；收进来会把"非合规档下的常规深验证"
+    #   （既有守卫 `test_tool_param_blacklist` 明确要求 `--batch --dbs` 放行）一起打死。
+    #   结构枚举类入口（extract / enumerate_columns）在 sqlmap_wrapper 侧整体过闸门（G-03），
+    #   那里才是该管的地方 —— 闸门按**动作**分，不在参数黑名单里堆字。
+    #   仍可由 `DANGEROUS_ALLOW="sqlmap:--file-read"` 按既有粒度显式放行。
+    "sqlmap": {
+        "op": "db_data_extraction", "level": "write", "dual_use": True,
+        "params": (
+            "--os-shell", "--os-cmd", "--os-pwn", "--priv-esc",
+            "--file-write", "--file-dest", "--file-read", "--sql-query",
+            "--dump",
+        ),
+    },
+    # curl：--upload-file/--data-binary 可上传文件、提交任意请求体（改变目标状态）
+    "curl": {"op": "exploit_verify", "level": "write", "dual_use": True,
+             "params": ("--upload-file", "--data-binary")},
+    # nmap：--script/-sC 走 NSE（可直接执行利用脚本），纯 -sV 端口/版本探测属正常侦察
+    "nmap": {"op": "exploit_verify", "level": "read", "dual_use": True,
+             "params": ("--script", "-sC")},
+    # Burp Intruder：对标记位逐 payload 主动发包（模糊测试即攻击流量）
+    "burp_intruder": {"op": "exploit_verify", "level": "write", "dual_use": True},
+    # commix（CMDi 二次对照，2026-10-05 补登记）：
+    #   `core/data/tool_directory.yaml:51` 声明 `danger: guarded` 且已由
+    #   `modules/vuln_scanner/cross_verify.py:126` 经 `run_tool("commix")) 接入产线，
+    #   但此前**不在本表** ⇒ COMPLIANCE_MODE=ON 管不到它（铁律10 第一类失效：
+    #   工具名未登记 ⇒ 恒放行）。
+    #   为何按 `dual_use` + 参数黑名单登记、而不是整工具拦死：
+    #     产线实际调用是 `--url … --batch --level 1`（纯检测，**无** `--exec`），
+    #     整工具拦死会把 CMDi 的开源二次对照整个关掉，属于误伤正常检测；
+    #     而 commix 带 `--exec`/`--exec-cmd` 会在目标上执行系统命令 = 真实副作用。
+    #   登记为 `dual_use` 后与 curl/nmap **同型**（实测三档行为）：
+    #     · COMPLIANCE_MODE=ON（默认档）：整工具硬拒（合规硬上限，允许清单绕不过）
+    #       —— 与 nmap/curl 一致，不是新特例；
+    #     · COMPLIANCE_MODE=OFF + 默认 deny：纯检测放行、带 --exec/--exec-cmd 拒绝；
+    #     · COMPLIANCE_MODE=OFF + DANGEROUS_MODE=allow：放行。
+    "commix": {"op": "exploit_verify", "level": "read", "dual_use": True,
+               "params": ("--exec", "--exec-cmd", "--os-cmd", "--reverse-shell")},
+    # nuclei：**有意不登记**（2026-10-05 审计结论，待产品决策，勿擅自加回）。
+    #   `tool_directory.yaml:145` 标 `danger: guarded`，且实测确有副作用面：
+    #     · `-t <全量社区模板目录>`（cve_nuclei.py:702-714，含 file/headless/javascript 协议），
+    #       `nuclei_tags_from_stack=False` ⇒ 不按技术栈收窄；
+    #     · `-w <workflow>` 多步攻击链 —— pick_workflow()（cve_nuclei.py:407）从本地
+    #       207 个 workflow 里选"版本探测 → 对应 CVE → **后续利用**"的编排，
+    #       生产接线点 phases_executor.py:1884-1891。
+    #   冲突点：`tests/test_danger_guard.py::test_danger_tool_alias_table_negative_control`
+    #     明确把 `nuclei` 列为**只读扫描工具负控**，并断言 `tool_danger_level == "read"`。
+    #     按 curl/nmap 同型登记会让它在默认档（COMPLIANCE_MODE=ON）被**整工具拒绝**
+    #     —— 而 nuclei 是主力扫描器，等于默认档直接失去 nuclei 能力。
+    #   ⇒ 这是"安全收紧 vs 默认扫描能力"的产品取舍，不是单纯缺陷，交产品决策。
+    #     若决定收紧，最小改动＝本表加
+    #       "nuclei": {"op": "exploit_verify", "level": "write", "dual_use": True,
+    #                 "params": ("-w ", "-workflow", "-code", "-payloads", "-exec")},
+    #     并同步把上面那条负控的 "nuclei" 移出参数化列表。
 }
+
+# 向后兼容视图（保持旧名字与旧形状：tool -> tuple(危险参数)）
+# ⚠️ 由上表**派生**，不再单独维护 —— 此前 `tool_registry._DANGER_LEVELS` 与本文件
+# 各写一份、语义还不一致（两处都要改、漏一处就静默放行），现统一为单一数据源。
+# 2026-10-04：那个 `_DANGER_LEVELS` 派生视图本身零消费（G-04 改造后 `grade_danger_op`
+# 已改走 `tool_danger_level()`），已从 tool_registry 删除；本行是**唯一**幸存的兼容视图。
+DANGEROUS_TOOL_PARAMS: Dict[str, Tuple[str, ...]] = {
+    _name: tuple(_p.get("params") or ())
+    for _name, _p in TOOL_DANGER_PROFILES.items()
+    if _p.get("params")
+}
+
+
+def resolve_tool_danger_profile(tool: str) -> Optional[Dict[str, Any]]:
+    """工具名（大小写不敏感）→危险画像；未登记返回 None。
+
+    注意与 `is_dangerous(op)` 的区别：那边查的是**动作名**，这边查的是**工具名**，
+    两套命名的桥就是本函数（历史上缺失 ⇒ 别名工具全部 fail-open 放行）。
+    """
+    name = str(tool or "").strip().lower()
+    if not name:
+        return None
+    return TOOL_DANGER_PROFILES.get(name)
+
+
+def tool_danger_op(tool: str) -> Optional[str]:
+    """工具名 → 危险 op_id（DANGEROUS_OPS 的键）；未登记返回 None。"""
+    profile = resolve_tool_danger_profile(tool)
+    return str(profile["op"]) if profile and profile.get("op") else None
+
+
+def tool_danger_level(tool: str) -> str:
+    """工具名 → read / write / destructive（未登记 = read = 不阻断常规扫描）。"""
+    profile = resolve_tool_danger_profile(tool)
+    level = str((profile or {}).get("level") or "read")
+    return level if level in ("read", "write", "destructive") else "read"
+
+
+def tool_dual_use(tool: str) -> bool:
+    """该工具是否"双用途"（既能只读探测又能造成影响）。"""
+    profile = resolve_tool_danger_profile(tool)
+    return bool((profile or {}).get("dual_use"))
 
 _AUDIT_LIMIT = 200
+
+# 2026-09-21：合规模式拦截记录（供报告"待复核台账"汇总 —— 被拦 = 没做成的验证，必须留痕）。
+# 形如 [{"op": "exploit_verify", "detail": "...", "mode": "deny"}]；进程级、有界。
+_COMPLIANCE_LIMIT = 100
+_COMPLIANCE_BLOCKS: List[dict] = []
+
+
+def compliance_blocks() -> List[dict]:
+    """读取（并清空）本轮被合规拦下的危险动作清单。"""
+    out = list(_COMPLIANCE_BLOCKS)
+    del _COMPLIANCE_BLOCKS[:]
+    return out
 
 # 模式别名：兼容 .env 里已存在的布尔写法（DANGEROUS_MODE=false/true）
 _MODE_ALIASES = {
@@ -77,6 +223,33 @@ class DangerGuard:
         self._mode: str = _normalize_mode(settings.dangerous_mode)
         self._allow_list: set = set(settings.dangerous_allow_list or [])
         self._audit: List[dict] = []
+        # 2026-09-20 合规模式（默认开）：危险动作**硬上限**——即使 --dangerous/DANGEROUS_MODE=allow
+        # 也不放行（用户需求："默认启动但不造成大的危害"）。常规扫描不受影响、报告不过滤。
+        self._compliance: bool = bool(settings.compliance_mode)
+        self._compliance_logged: bool = False
+
+    @property
+    def compliance(self) -> bool:
+        return self._compliance
+
+    def set_compliance(self, enabled: bool) -> None:
+        """切换合规模式（危险动作硬上限）。
+
+        2026-09-20：`--dangerous`（且满足双因子）**显式退出**合规模式 = 恢复旧语义
+        （真实执行利用/利用链/MSF/提权/远程载荷）。默认（不传 flag）保持合规 ⇒ 安全启动。
+        """
+        self._compliance = bool(enabled)
+        if not self._compliance:
+            self._compliance_logged = False
+            try:
+                from vulnclaw.core.logger import logger
+
+                logger.warning(
+                    "⚠️ [合规模式] 已**退出**（危险动作不再被硬拦截）：利用执行/利用链/MSF/"
+                    "提权验证/远程载荷将可真实执行——请确认已获目标授权。"
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     def set_mode(self, mode: str) -> None:
         normalized = _normalize_mode(mode)
@@ -95,7 +268,21 @@ class DangerGuard:
         """是否允许执行 op。返回 True=放行，False=拒绝。非危险操作恒放行。"""
         if not self.is_dangerous(op):
             return True
-        if op in self._allow_list or self._mode == "allow":
+        if self._compliance:
+            allowed = False          # 合规模式硬上限：一律拒绝（无论 --dangerous / allow 清单）
+            self._log_compliance(op)
+            # 2026-09-21 用户需求："难以判定或存疑的统一记录在报告里，方便 AI agent 再次验证"。
+            # 被合规拦下的验证动作 = **没做成的验证**（例如 exploit_verify 被拦 ⇒ 注入类
+            # 漏洞永远停在"疑似"）。日志只打一次、报告里原先毫无痕迹 ⇒ 复核方会误以为
+            # "验证也做了但没确认"。这里全量记录，报告收尾汇总进待复核台账。
+            try:
+                _COMPLIANCE_BLOCKS.append({"op": str(op), "detail": str(detail)[:200],
+                                           "mode": str(self._mode)})
+                if len(_COMPLIANCE_BLOCKS) > _COMPLIANCE_LIMIT:
+                    del _COMPLIANCE_BLOCKS[:-_COMPLIANCE_LIMIT]
+            except Exception:  # noqa: BLE001 - 记录失败绝不影响判定
+                pass
+        elif op in self._allow_list or self._mode == "allow":
             allowed = True
         elif self._mode == "prompt":
             allowed = self._prompt(op, detail)
@@ -111,6 +298,21 @@ class DangerGuard:
             self._audit = self._audit[-_AUDIT_LIMIT:]
         return allowed
 
+    def _log_compliance(self, op: str) -> None:
+        """合规模式拦截日志（只打一次，避免刷屏）。"""
+        if self._compliance_logged:
+            return
+        self._compliance_logged = True
+        try:
+            from vulnclaw.core.logger import logger
+
+            logger.warning(
+                "🛡️ [合规模式] 危险动作一律拒绝（COMPLIANCE_MODE 默认开启）：首个被拦 "
+                f"{op}。常规扫描不受影响、报告不过滤；如需旧的 --dangerous 语义请设 COMPLIANCE_MODE=0"
+            )
+        except Exception:  # noqa: BLE001 - 日志失败不影响判定
+            pass
+
     def _prompt(self, op: str, detail: str) -> bool:
         if not sys.stdin or not sys.stdin.isatty():
             return False
@@ -120,30 +322,60 @@ class DangerGuard:
         except (EOFError, KeyboardInterrupt):
             return False
 
-    def require_tool_approval(self, tool: str, args_text: str, detail: str = "") -> bool:
-        """A5.4: 工具+参数级审批（E5.2 联动）。
+    def tool_danger_op(self, tool: str) -> Optional[str]:
+        """工具名 → 危险 op_id（G-05 别名表；未登记返回 None）。"""
+        return tool_danger_op(tool)
 
-        危险判定：工具本身在 DANGEROUS_OPS，或参数命中 DANGEROUS_TOOL_PARAMS 黑名单。
+    def require_tool_approval(self, tool: str, args_text: str, detail: str = "") -> bool:
+        """A5.4: 工具+参数级审批（E5.2 联动）—— G-05 修复：先查"工具名 → 危险 op"别名表。
+
+        危险判定（按此顺序，缺一即 fail-open 前的显式放行）：
+          1. **别名表**（`TOOL_DANGER_PROFILES`）：`msf`/`metasploit`/`msfconsole`/`shell`/
+             `burp_intruder` 这类**工具名**映射到 `DANGEROUS_OPS` 的**动作名**。
+             修复前只查 `is_dangerous(tool)`（拿动作名当工具名查，恒 False），
+             于是别名工具在 COMPLIANCE_MODE=ON 下**实测 allowed=True**（静默放行）。
+          2. **参数黑名单**（`profiles[tool]["params"]`）：`--os-shell`/`--dump`/`--script`…
+             命中即走审批（大小写不敏感的工具名查找，历史行为不变）。
+          3. **合规模式硬上限**：双用途工具（dual_use，如 sqlmap/nmap/curl）在
+             COMPLIANCE_MODE=ON 时**整工具拒绝**（默认档不让 Agent 自主调它们）；
+             非合规档仍只按 ② 拦参数，避免把默认档正常扫描一起打死。
+
         DANGEROUS_ALLOW 支持工具级（写工具名）与参数级（写 "tool:param"）两种粒度，
-        在 deny 模式下单独放行。所有决策写入内存审计环。
+        在 deny 模式下单独放行（**合规模式是硬上限，允许清单与 --dangerous 都绕不过**）。
+        所有决策写入内存审计环。
         """
         args_text = str(args_text or "")
+        name = str(tool or "").strip().lower()
+        profile = resolve_tool_danger_profile(tool)
         hit_param = next(
-            (p for p in DANGEROUS_TOOL_PARAMS.get(tool, ()) if p in args_text), None
+            (p for p in ((profile or {}).get("params") or ()) if p and p in args_text),
+            None,
         )
-        if not self.is_dangerous(tool) and hit_param is None:
+        # 工具名本身若就是动作名（dispatcher 等旧调用方的写法）也算命中
+        op = tool_danger_op(tool)
+        if op is None and self.is_dangerous(name):
+            op = name
+        if op is None and hit_param is None:
+            return True
+        # 双用途工具：只有合规模式 ON 时才整工具硬拒；非合规档按参数黑名单走
+        tool_level_danger = op is not None and not bool((profile or {}).get("dual_use"))
+        if not tool_level_danger and hit_param is None and not self._compliance:
             return True
 
         # 允许清单判定：参数级优先（"tool:param"），其次工具级
-        allow_key = f"{tool}:{hit_param}" if hit_param else tool
-        if tool in self._allow_list or allow_key in self._allow_list or self._mode == "allow":
+        allow_key = f"{name}:{hit_param}" if hit_param else name
+        if self._compliance:
+            allowed = False          # 合规模式硬上限（同 require_approval）
+            self._log_compliance(f"{name}:{hit_param or '(工具级)'}")
+        elif name in self._allow_list or allow_key in self._allow_list or self._mode == "allow":
             allowed = True
         elif self._mode == "prompt":
-            allowed = self._prompt(tool, f"{detail or ''} 危险参数={hit_param or '(工具级)'}")
+            allowed = self._prompt(name, f"{detail or ''} 危险参数={hit_param or '(工具级)'}")
         else:  # deny / 其他
             allowed = False
         self._audit.append({
-            "op": tool,
+            "op": name,
+            "danger_op": op,          # 别名表解析出的动作名（便于报告区分"因何被拦"）
             "detail": f"{detail} param={hit_param or '(tool-level)'}".strip(),
             "allowed": allowed,
             "mode": self._mode,
@@ -158,4 +390,6 @@ class DangerGuard:
 
 guard = DangerGuard()
 
-__all__ = ["DangerGuard", "DANGEROUS_OPS", "DANGEROUS_TOOL_PARAMS", "guard"]
+__all__ = ["DangerGuard", "DANGEROUS_OPS", "DANGEROUS_TOOL_PARAMS", "guard",
+           "compliance_blocks", "TOOL_DANGER_PROFILES", "resolve_tool_danger_profile",
+           "tool_danger_op", "tool_danger_level", "tool_dual_use"]

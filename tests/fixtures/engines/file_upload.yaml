@@ -1,4 +1,4 @@
-module: vulnclaw.engines.input_engines
+module: vulnclaw.engines.input_content_engines
 class: FileUploadEngine
 engine: file_upload
 

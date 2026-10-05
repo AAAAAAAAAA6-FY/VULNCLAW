@@ -55,7 +55,7 @@ class DownloadError(RuntimeError):
 
 def _get_plugins_dir() -> Path:
     """获取插件目录（支持 settings.PLUGIN_DIR 动态覆盖）。"""
-    plugin_dir = getattr(settings, "PLUGIN_DIR", None)
+    plugin_dir = settings.PLUGIN_DIR
     if plugin_dir:
         p = Path(plugin_dir)
     else:
@@ -338,7 +338,7 @@ def list_available_plugins() -> List[Dict]:
     Raises:
         DownloadError: 网络错误、超时、HTTP 403 限流等。
     """
-    repo = getattr(settings, "plugin_market_repo", "vulnclaw/plugins")
+    repo = settings.plugin_market_repo
     url = GITHUB_API.format(repo=repo)
     try:
         resp = requests.get(url, timeout=15, headers={"Accept": "application/vnd.github+json"})

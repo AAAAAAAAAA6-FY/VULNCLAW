@@ -22,7 +22,9 @@ from typing import Dict, List, Optional, Tuple
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
-from vulnclaw.core.utils import build_attack_url, async_get, obfuscate_payload, ensure_scheme
+from vulnclaw.core.utils import (
+    build_attack_url, async_get, obfuscate_payload, ensure_scheme, is_timeout_result,
+)
 from vulnclaw.core.detectors.spa_detector import SpaFingerprintDetector
 from vulnclaw.core.reflective_validator import ReflectiveValidator
 
@@ -247,7 +249,7 @@ class BaseEngine(ABC):
     def __init__(self, spa_detector: Optional[SpaFingerprintDetector] = None):
         self._waf_bypass_cache: Dict[str, List[str]] = {}
         self._payload_cache: Dict[str, List[Tuple[str, str]]] = {}
-        self._cache_max_size = getattr(settings, "engine_cache_max_size", 100)
+        self._cache_max_size = settings.engine_cache_max_size
         self._ai_generator = None
         self._enable_smart_waf = os.getenv("ENABLE_SMART_WAF_BYPASS", "false").lower() == "true"
         self._waf_bypass_tool = None
@@ -347,6 +349,14 @@ class BaseEngine(ABC):
 
         normal_status, normal_text = normal_resp[0], normal_resp[1]
         attack_status, attack_text = attack_resp[0], attack_resp[1]
+
+        # 2026-09-21（坏基线修复，纵深防御）：**基线为空/缺失时绝不产出 diff**。
+        # 原实现只在 normal_status==200 时兜底，非 200 的空基线会算出
+        # length_diff=|attack|/max(1,0)=巨大 ⇒ total_diff≈1.0 ⇒ 全站"疑似"误报
+        # （历史上还被"请求失败伪造 (200,'',{})"的坏基线喂过一整轮）。
+        # 基线不可用 = 没有可比对象 ⇒ 直接判无差异，交由引擎的其它真信号分支。
+        if not str(normal_text or "").strip():
+            return False, 0.0
 
         # 双方文本全空且状态码相同：无任何可比内容，直接判无差异。
         # （下方特例只覆盖 normal_status==200；302/500 等空响应组合会落入
@@ -499,7 +509,7 @@ class BaseEngine(ABC):
             if base_payloads is not None
             else self.get_payloads(param, max_count)
         )
-        if not param or not getattr(settings, "ai_probe_enabled", True):
+        if not param or not settings.ai_probe_enabled:
             return base_payloads
         try:
             probes = await self._ai_probe(self.name, url, param, context_hint)
@@ -661,7 +671,7 @@ class BaseEngine(ABC):
         注意：本方法只生成 payload 文本，并不负责发送——发送仍由引擎原有链路完成，
         AI 仅做「该测什么」的决策（探针清单），规避固定列表的盲区。
         """
-        if not getattr(settings, "ai_probe_enabled", True):
+        if not settings.ai_probe_enabled:
             return {}
         from typing import Dict as _Dict
         engine_desc = getattr(self, "description", "") or ""
@@ -805,7 +815,7 @@ class BaseEngine(ABC):
         normal_resp: Tuple[int, str, Dict]
     ) -> Optional[Dict]:
         # 全局 WAF 绕过开关
-        if not getattr(settings, 'enable_waf_bypass', True):
+        if not settings.enable_waf_bypass:
             return None
 
         from vulnclaw.core.scanner import safe_request
@@ -818,9 +828,9 @@ class BaseEngine(ABC):
         # 绕过链是「经典签名确认 → 静态绕过 → 本地变异 → AI 生成」四段，
         # 每段都可能发十几个请求；对"一律 403 的硬拦截目标"会退化为无界放大
         # （对抗性测试请求预算被击穿，且 AI 段无网络时会长时间挂起）。
-        budget_left = int(getattr(settings, "waf_bypass_max_requests", 8) or 8)
+        budget_left = int(settings.waf_bypass_max_requests or 8)
         deadline = time.monotonic() + float(
-            getattr(settings, "waf_bypass_max_seconds", 15) or 15)
+            settings.waf_bypass_max_seconds or 15)
         # 子步骤（_verify_waf_bypass_success）通过 _waf_bypass_take() 共用这份预算
         self._waf_bypass_budget = {"left": budget_left, "deadline": deadline}
 
@@ -884,7 +894,7 @@ class BaseEngine(ABC):
         bypass_payloads = [p for p in bypass_payloads if p != original_payload][:10]
         bypass_payloads.extend(self.get_waf_bypass_payloads(waf_type))
 
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
 
         for bypass_payload in bypass_payloads[:15]:
             if _exhausted():
@@ -1193,7 +1203,7 @@ class BaseEngine(ABC):
 
         url_a = build_attack_url(url, param, payload_a, parsed_query)
         url_b = build_attack_url(url, param, payload_b, parsed_query)
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
 
         try:
             tasks = [
@@ -1269,26 +1279,23 @@ class BaseEngine(ABC):
 
         try:
             start_sleep = time.time()
-            await async_get(url_sleep, session=session, timeout=sleep_seconds + 5, no_retry=True)
+            resp_sleep = await async_get(url_sleep, session=session, timeout=sleep_seconds + 5, no_retry=True)
             elapsed_sleep = time.time() - start_sleep
 
             start_no_sleep = time.time()
             resp_no_sleep = await async_get(url_no_sleep, session=session, timeout=10, no_retry=True)
             elapsed_no_sleep = time.time() - start_no_sleep
 
+            # 见 docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md —— async_get 超时时是**返回 status=0 + "Timeout after ..."** 而**不是抛异常** ⇒ 原 `except asyncio.TimeoutError` 恒不可达。其原意是「注入请求超时、而对照组可达 ⇒ 强信号」，这里显式复现该语义。
+            if is_timeout_result(resp_sleep) and not is_timeout_result(resp_no_sleep) \
+                    and not (isinstance(resp_no_sleep, tuple) and resp_no_sleep[0] == 0):
+                return True, float(sleep_seconds + 2)
+
             diff = elapsed_sleep - elapsed_no_sleep
             if diff > 3.0:
                 return True, diff
             return False, diff
 
-        except asyncio.TimeoutError:
-            try:
-                resp_no_sleep = await async_get(url_no_sleep, session=session, timeout=5, no_retry=True)
-                if isinstance(resp_no_sleep, tuple) and resp_no_sleep[0] != 0:
-                    return True, float(sleep_seconds + 2)
-            except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (engine audit)")
-            return False, 0.0
         except Exception as e:  # noqa: BLE001
             logger.debug(f"时间盲注检测异常: {e}")
             return False, 0.0
@@ -1301,7 +1308,7 @@ class BaseEngine(ABC):
         session
     ) -> bool:
         test_payloads = ["'", '"', "1'", '1"', "test"]
-        getattr(settings, 'timeout', 30)
+        settings.timeout
 
         for probe in test_payloads[:3]:
             try:
@@ -1380,16 +1387,29 @@ class BaseEngine(ABC):
     def get_normal_text(self, normal_resp: Tuple[int, str, Dict]) -> str:
         if isinstance(normal_resp, tuple):
             return normal_resp[1]
+        # 2026-09-19：dict 形态基线必须能取到 text。此前 getattr(dict,'text','') 恒返回 ""
+        # ⇒ 用本方法的十余个引擎（log4shell/fastjson/struts2/spring4shell/xpath 等）
+        # 把「空基线」当真实基线：`not rxo.search(normal_text)` 恒真（守卫形同不存在、易误报），
+        # `normal_status=0` 让布尔盲注分支静默关闭。生产写入点已统一为 tuple，这里兜第三态。
+        if isinstance(normal_resp, dict):
+            return str(normal_resp.get("text", "") or "")
         return getattr(normal_resp, 'text', '')
 
     def get_normal_status(self, normal_resp: Tuple[int, str, Dict]) -> int:
         if isinstance(normal_resp, tuple):
             return normal_resp[0]
+        if isinstance(normal_resp, dict):
+            try:
+                return int(normal_resp.get("status", 0) or 0)
+            except (TypeError, ValueError):
+                return 0
         return getattr(normal_resp, 'status', 0)
 
     def get_headers(self, resp: Tuple[int, str, Dict]) -> CaseInsensitiveDict:
         if isinstance(resp, tuple) and len(resp) > 2:
             return CaseInsensitiveDict.from_dict(resp[2])
+        if isinstance(resp, dict) and resp.get("headers"):
+            return CaseInsensitiveDict.from_dict(resp["headers"])
         return CaseInsensitiveDict()
 
     def log_debug(self, message: str) -> None:

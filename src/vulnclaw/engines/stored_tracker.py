@@ -96,7 +96,7 @@ class StoredPayloadTrackerEngine(BaseEngine):
             return None
         try:
             max_consumers = int(
-                getattr(settings, "stored_tracker_max_consumers", _DEFAULT_MAX_CONSUMERS)
+                settings.stored_tracker_max_consumers
                 or _DEFAULT_MAX_CONSUMERS
             )
         except (TypeError, ValueError):
@@ -207,7 +207,7 @@ class StoredPayloadTrackerEngine(BaseEngine):
             from vulnclaw.modules.recon import crawl_same_origin
             crawled = await asyncio.wait_for(
                 crawl_same_origin(url, session=session, max_depth=1, max_urls=40),
-                timeout=float(getattr(settings, "stored_tracker_crawl_timeout", 25) or 25),
+                timeout=float(settings.stored_tracker_crawl_timeout or 25),
             )
             if isinstance(crawled, dict):
                 for ep in list(crawled.keys()):

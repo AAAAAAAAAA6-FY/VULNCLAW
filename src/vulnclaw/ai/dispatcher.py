@@ -19,7 +19,7 @@ from typing import Any, Dict, List, Optional
 
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.context import get_scan_context
-from vulnclaw.core.utils import async_get, build_attack_url
+from vulnclaw.core.utils import async_get, build_attack_url, restore_original_url
 from vulnclaw.core.auth.session_manager import get_session_manager
 from vulnclaw.core.settings import settings
 
@@ -116,10 +116,7 @@ AGENT_ROLES: Dict[str, Dict[str, object]] = {
             "business_logic", "session", "jwt", "ldap",
         ],
     },
-    # 2026-09-17 补齐：原先只有 4 个角色，`chain`（链式利用）与 `report`（报告撰写）
-    # 在项目里只以"阶段/能力函数"形式存在（`phases_report.py`、`chain_verifier`），
-    # 没有专业 Agent 与窄 prompt。补上后 `STAGE_TO_ROLE` 的 chain_router/report 映射
-    # 才有对应角色，AgentCoordinator 也能显式派生这两个专业节点。
+    # 见 docs/records/incidents/2026-09-17-agent-roles-missing.md —— chain/report 此前只有「阶段/能力函数」、没有对应角色 ⇒ STAGE_TO_ROLE 映射落空、AgentCoordinator 派不出这两个专业节点。
     "chain": {
         "system": _role_system(
             "agent.role.chain",
@@ -152,10 +149,7 @@ STAGE_TO_ROLE: Dict[str, str] = {
     "taskgen": "analysis",  # 任务生成：注入分析类工具
     "execute": "exploit",   # 执行/深挖：利用验证类工具
     "verify": "verify",     # 验证：判定复核类工具
-    # 2026-09-17 补齐：原先只有 4 个角色，`chain`（链式利用）与 `report`（报告撰写）
-    # 在项目里**只有"阶段"或"能力函数"**（`phases_report.py`、`chain_verifier`），
-    # 没有对应的专业 Agent 与窄 prompt/窄工具集。两阶段映射对齐后，
-    # `stage_tool_keys("chain_router")` / `("report")` 才有正确的白名单。
+    # 见 docs/records/incidents/2026-09-17-agent-roles-missing.md —— 补角色与补映射必须同改：只加映射则阶段拿不到白名单（退化为全量），只加角色则该角色永远不会被选中。
     "chain_router": "chain",   # 链路由阶段：链式利用推理
     "report": "report",        # 报告阶段：业务化叙述
 }
@@ -227,9 +221,9 @@ class ReActAgent:
         self.focus_param = str(focus_param or "").strip()
 
         # 从 .env 读取硬编码配置
-        self.max_iterations = max_iterations or getattr(settings, 'agent_max_iterations', 15)
-        self._max_failures_per_param = getattr(settings, 'agent_max_failures_per_param', 3)
-        self._consecutive_failures_threshold = getattr(settings, 'agent_consecutive_failures_threshold', 6)
+        self.max_iterations = max_iterations or settings.agent_max_iterations
+        self._max_failures_per_param = settings.agent_max_failures_per_param
+        self._consecutive_failures_threshold = settings.agent_consecutive_failures_threshold
 
         self.llm = get_llm_client()
         self.memory = get_memory()           # 从 ai.core 获取
@@ -321,9 +315,9 @@ class ReActAgent:
         self._same_tool_streak: int = 0
         self._last_monitor_tool: Optional[str] = None
         self._total_tool_calls: int = 0
-        self._monitor_same_tool_limit: int = int(getattr(settings, 'agent_monitor_same_tool_limit', 5))
-        self._monitor_total_tool_limit: int = int(getattr(settings, 'agent_monitor_total_tool_limit', 100))
-        self._repeat_block_limit: int = int(getattr(settings, 'agent_repeat_block_limit', 3))
+        self._monitor_same_tool_limit: int = int(settings.agent_monitor_same_tool_limit)
+        self._monitor_total_tool_limit: int = int(settings.agent_monitor_total_tool_limit)
+        self._repeat_block_limit: int = int(settings.agent_repeat_block_limit)
 
     def _ensure_shared_knowledge(self) -> Dict:
         shared = getattr(self.context, self._shared_knowledge_key, None)
@@ -1279,16 +1273,30 @@ class ReActAgent:
         # ReAct 直接调利用类工具时的防御性预留，不会误伤正常检测工具。
         try:
             from vulnclaw.core.danger_guard import DANGEROUS_OPS, guard
-            _op = tool_name if tool_name in DANGEROUS_OPS else None
-            if _op is None and "msf" in tool_name.lower():
-                _op = "msf_exploit"
+            # 2026-10-03：改用**工具名 → 危险 op 的映射**（`tool_danger_op`，
+            # 与 `core/tool_registry.py` 的分级门同源）。原实现只拿 `tool_name` 去撞
+            # `DANGEROUS_OPS` 的**动作名**键（msf_exploit / msf_shell_write…）外加硬编码
+            # `"msf" in name` ⇒ ReAct 调 `execute_tool("shell"/"sqlmap"/"curl")`
+            # **完全绕过**门卫（实测 `allowed=True`）。保留原键名匹配作兼容路径。
+            _op = None
+            _probe = getattr(guard, "tool_danger_op", None) or globals().get("tool_danger_op")
+            if callable(_probe):
+                try:
+                    _op = _probe(tool_name)
+                except Exception:  # noqa: BLE001 - 画像查询失败按"未命中"处理，仍走键名兜底
+                    _op = None
+            if _op is None and tool_name in DANGEROUS_OPS:
+                _op = tool_name
             if _op and not guard.require_approval(_op, f"{tool_name} @ {self.target}"):
                 logger.warning(
                     f"🚫 [DangerGuard] 危险操作「{_op}」未获批准，跳过 {tool_name}（拒绝执行）"
                 )
                 return {"error": f"危险操作 {_op} 未获批准（DangerGuard deny）", "guard_denied": True}
         except Exception as _ge:  # noqa: BLE001
-            logger.debug(f"[DangerGuard] 检查失败（放行兜底）: {_ge}")
+            # 2026-10-03：fail-closed —— 门卫自身异常时**不得放行**（原为 debug 日志 + 放行兜底，
+            # 意味着"门卫坏了 = 全部工具放行"）。与 run_tool / sqlmap 入口的处理保持一致。
+            logger.error(f"[DangerGuard] 检查异常，按拒绝处理（fail-closed）: {_ge}")
+            return {"error": f"危险操作检查失败（fail-closed 拒绝）: {_ge}", "guard_denied": True}
 
         try:
             result = await execute_tool(tool_name, **params)
@@ -1503,6 +1511,30 @@ class ReActAgent:
 
         return True
 
+    def _clean_finding_urls(self, items: Any) -> list:
+        """入库前把"注入后的 URL"还原为原始端点（与 orchestrator._add_finding 同口径）。
+
+        2026-09-20：AI/工具返回的 finding 也可能带 `?p=payload` 形式的注入 URL，
+        下游再注入就叠成 `?p=*?p=*`。此处统一清洗，载荷仍留在 payload 字段。
+        非 dict 原样返回；异常静默（清洗失败不允许影响结果入库）。
+        """
+        seq = items if isinstance(items, list) else [items]
+        for f in seq:
+            if not isinstance(f, dict):
+                continue
+            try:
+                raw = str(f.get("url") or "")
+                clean = restore_original_url(
+                    raw, str(f.get("parameter") or ""),
+                    str(f.get("payload") or f.get("attack_payload") or ""),
+                )
+                if clean and clean != raw:
+                    f["url"] = clean
+                    logger.debug(f"   [URL清洗] {raw} -> {clean}")
+            except Exception:  # noqa: BLE001 - T15: 容错路径
+                audit_suppressed()
+        return seq
+
     async def _observe(self, result: Any) -> Dict:
         if isinstance(result, dict):
             # P0-2: 工具输出信任信封——外部原始输出包 <UNTRUSTED_TOOL_OUTPUT>，
@@ -1527,20 +1559,20 @@ class ReActAgent:
                 return {"type": "error", "message": result["error"], "data": result}
 
             if "type" in result and ("漏洞" in result.get("type", "") or "注入" in result.get("type", "")):
-                self.findings.append(result)
+                self.findings.append(self._clean_finding_urls(result)[0])
                 self._publish_blackboard({"vulns": [result]})
                 return {"type": "finding", "message": f"发现 {result.get('type')}", "data": result}
 
             if "vulnerabilities" in result:
                 vulns = result.get("vulnerabilities", [])
                 if vulns:
-                    self.findings.extend(vulns)
+                    self.findings.extend(self._clean_finding_urls(vulns))
                     self._publish_blackboard({"vulns": vulns})
                     return {"type": "findings", "message": f"发现 {len(vulns)} 个漏洞", "data": vulns}
 
             for key in ["sqli", "xss", "lfi", "cmdi", "ssti", "ssrf", "xxe", "idor", "jwt"]:
                 if key in result and result[key]:
-                    self.findings.extend(result[key])
+                    self.findings.extend(self._clean_finding_urls(result[key]))
                     self._publish_blackboard({"vulns": result[key]})
                     return {"type": "findings", "message": f"在 {key} 检测中发现漏洞", "data": result[key]}
 
@@ -1553,7 +1585,7 @@ class ReActAgent:
             return {"type": "info", "message": "工具执行完成，无异常发现", "data": result}
 
         if isinstance(result, list) and result:
-            self.findings.extend(result)
+            self.findings.extend(self._clean_finding_urls(result))
             self._publish_blackboard({"vulns": result})
             return {"type": "findings", "message": f"发现 {len(result)} 个漏洞", "data": result}
 
@@ -1799,7 +1831,7 @@ class ReActAgent:
         """
         if not isinstance(result, dict):
             return result
-        max_chars = int(getattr(settings, "context_clip_max_chars", 1500))
+        max_chars = int(settings.context_clip_max_chars)
         for raw_key in ("stdout", "stderr", "raw_output", "output"):
             raw = result.get(raw_key)
             if isinstance(raw, str) and len(raw) > max_chars:
@@ -2147,8 +2179,11 @@ class AgentNode:
         self.system = role_cfg.get("system", "")
         self.llm = None
         try:
-            from vulnclaw.ai.core import get_llm_client
-            if getattr(settings, "ai_mode", 1):
+            from vulnclaw.ai.core import get_llm_client, is_ai_enabled
+            # 2026-10-03：原为 `if settings.ai_mode:`，而 ai_mode 未设置时是 None
+            # （falsy）⇒ "未设置"被当成"纯引擎"，子 agent 静默拿不到 LLM。
+            # 判据统一走 is_ai_enabled()（=模型池非空），口径同 get_configured_ai_models。
+            if is_ai_enabled():
                 self.llm = get_llm_client()
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self.llm = None
@@ -2408,7 +2443,10 @@ class AgentCoordinator:
         if not self._memory_recall:
             await self.recall_memory()
         # LLM 根编排（可选）：可用则让 LLM 决定角色顺序/裁剪；否则默认全跑
-        if getattr(settings, "ai_mode", 1):
+        # 2026-10-03：原为 `if settings.ai_mode:`，None（未设置）会被当成关闭 ⇒
+        # 根编排在默认配置下永不执行。判据见 ai/core.py::is_ai_enabled 的注释。
+        from vulnclaw.ai.core import is_ai_enabled
+        if is_ai_enabled():
             try:
                 plan = await self._llm_plan_roles(roles)
                 if plan:
@@ -2480,7 +2518,7 @@ class AgentCoordinator:
         """A2.4: 竞争协作总开关（默认关=零行为变更）；复用 enable_agent_race 预留字段。"""
         try:
             from vulnclaw.config.settings import settings
-            return bool(getattr(settings, "enable_agent_race", False))
+            return bool(settings.enable_agent_race)
         except Exception:  # noqa: BLE001
             return False
 
@@ -2489,7 +2527,7 @@ class AgentCoordinator:
         if max_n <= 0:
             try:
                 from vulnclaw.config.settings import settings
-                max_n = int(getattr(settings, "agent_race_max_targets", 2))
+                max_n = int(settings.agent_race_max_targets)
             except Exception:  # noqa: BLE001
                 max_n = 2
         cands: list[str] = []

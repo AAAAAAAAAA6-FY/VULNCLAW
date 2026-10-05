@@ -37,6 +37,67 @@ class TestAllListsAreHonest:
                     f"{mod.__name__}.__all__ 里的 {name} 不可调用"
 
 
+class TestGlobalScanFindingArity:
+    """2026-09-19 回归红线：`_execute_global_scan` 用 `_add_finding(r, engine_name)` 两参调用。
+
+    为什么存在：原签名 `_add_finding(self, finding)` 只有一参 → 每次调用抛 TypeError，
+    被 `_execute_global_scan` 外层 `except Exception` 吞成"全局扫描 xxx 失败"，该引擎
+    **本批全部结果静默丢弃**（生产日志实证 cors / open_redirect / dns_security）。
+    本测试把"两参调用必须可用"与"source 回填语义"钉死。
+    """
+
+    @staticmethod
+    def _stub():
+        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+
+        stub = SimpleNamespace(
+            _finding_keys=set(), findings=[], _seen_ut=set(),
+            _confirmed_params=set(), _confirmed_categories={},
+        )
+        stub._classify_finding_verdict = lambda f: "likely"
+        stub._enrich_finding = lambda f: None
+        # 2026-09-22：同步前轮改动 —— `_add_finding` 入库前统一调 `_restore_finding_url`
+        # （URL 还原收口点）与 `_funnel_bump("published")`（漏斗计数）。测试桩补 no-op，
+        # 否则 AttributeError 吞掉整批断言。
+        stub._restore_finding_url = lambda f: None
+        stub._funnel_bump = lambda stage: None
+        return V100Orchestrator, stub
+
+    def test_two_arg_call_records_finding_and_source(self):
+        cls, stub = self._stub()
+        cls._add_finding(
+            stub,
+            {"url": "https://t/cors", "type": "CORS 配置不当", "severity": "Medium"},
+            "cors",
+        )
+        assert len(stub.findings) == 1, "两参调用必须能入库（旧签名 TypeError → 整批结果被吞）"
+        assert stub.findings[0]["source"] == "cors"
+
+    def test_single_arg_call_still_works(self):
+        cls, stub = self._stub()
+        cls._add_finding(stub, {"url": "https://t/x", "type": "X", "severity": "Low"})
+        assert len(stub.findings) == 1
+        assert "source" not in stub.findings[0], "单参调用不应凭空产生 source"
+
+    def test_existing_source_not_overwritten(self):
+        cls, stub = self._stub()
+        cls._add_finding(
+            stub, {"url": "https://t/z", "type": "Y", "source": "engine_x"}, "cors"
+        )
+        assert stub.findings[0]["source"] == "engine_x"
+
+    def test_global_scan_call_site_matches_signature(self):
+        """调用点守卫：phases_executor 的 `_add_finding(r, engine_name)` 必须与签名兼容。"""
+        import inspect
+
+        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+
+        params = list(inspect.signature(V100Orchestrator._add_finding).parameters.values())
+        # self + 至少两个可传位置参数（finding、source）
+        assert len(params) >= 3, f"_add_finding 必须接受 source 形参，当前签名={params}"
+        assert params[2].default != inspect.Parameter.empty, "source 必须是可选参数（兼容单参调用方）"
+
+
 class TestExtrasBlockDependencies:
     """_run_extras_block / _scan_idor 引用的 self 方法必须在绑定后存在。
 

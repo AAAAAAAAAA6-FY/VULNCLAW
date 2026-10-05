@@ -16,11 +16,13 @@
   2) **每次全新 profile 的指纹高度雷同**。webdriver 标志、无历史、无插件、
      固定视口，逐次重建反而更容易被判为机器人——这恰好与"绕过反爬"的目标相反。
 
-借鉴 Scrapling（BSD-3）的两条长处：
-  · **会话复用**：浏览器只起一次，page 池化跨 URL 复用（本模块）
-  · **隐身后端优先**：优先 `patchright`（Playwright 的隐身 fork，消除
-    navigator.webdriver 等自动化特征），缺失时回退标准 Playwright。
-    Scrapling 的 StealthyFetcher 亦基于 patchright，此处同构采用其思路而非引其源码。
+借鉴 Scrapling（BSD-3）的两条长处，并自 0.4.x 起**直接复用其包**作为最优先 fetch 后端：
+  · **会话复用**：浏览器只起一次，page 池化跨 URL 复用（本模块 / StealthySession 同源思路）
+  · **隐身后端优先**：优先 `scrapling[fetchers]` 的 `AsyncStealthySession`（基于 patchright，
+    指纹伪造/反爬更强），缺失时回退 `patchright` → `playwright`，再回退纯 HTTP。
+    **注意**：scrapling 仅用于 `fetch()` 取 HTML；DOM-XSS 执行级判定（`render_for_dialog_ex`）
+    与 exploit 实锤（`evaluate_on_render`）依赖活的 Page 句柄，scrapling 不暴露该对象，
+    故这两条路径仍走 playwright/patchright。
 
 可选依赖策略：两后端都缺失 → `open_render_session()` 返回 None，调用方回退纯
 HTTP 爬取（与旧行为完全一致，零回归）。任何异常一律返回 None / 关闭会话，
@@ -61,14 +63,23 @@ def _load_backend() -> Tuple[Optional[Any], Optional[str]]:
     return None, None
 
 
+def _scrapling_available() -> bool:
+    """`scrapling[fetchers]` 是否已安装（仅作 fetch 后端，不影响 dialog/evaluate）。"""
+    try:
+        importlib.import_module("scrapling.fetchers")
+        return True
+    except Exception:  # noqa: BLE001 - 可选依赖缺失视为不可用
+        return False
+
+
 def render_backend_name() -> Optional[str]:
-    """当前可用的渲染后端名（patchright / playwright），都不可用返回 None。"""
-    return _load_backend()[1]
+    """当前可用的渲染后端名（patchright / playwright / scrapling），都不可用返回 None。"""
+    return _load_backend()[1] or ("scrapling" if _scrapling_available() else None)
 
 
 def render_available() -> bool:
     """是否存在可用的渲染后端。"""
-    return _load_backend()[1] is not None
+    return render_backend_name() is not None
 
 
 class RenderSession:
@@ -94,6 +105,7 @@ class RenderSession:
         self._browser: Optional[Any] = None
         self._pool: List[Any] = []
         self._sem: Optional[asyncio.Semaphore] = None
+        self._stealth: Optional[Any] = None
 
     # ---- 生命周期 ----
     async def __aenter__(self) -> Optional["RenderSession"]:
@@ -103,28 +115,67 @@ class RenderSession:
         await self.close()
 
     async def start(self) -> bool:
-        """启动浏览器。成功返回 True；后端缺失/启动失败返回 False（调用方回退 HTTP）。"""
+        """启动渲染后端。成功返回 True；所有后端缺失/启动失败返回 False（调用方回退 HTTP）。
+
+        后端优先级（fetch 路径）：scrapling(AsyncStealthySession) → patchright/playwright。
+        dialog/evaluate 路径只用 playwright/patchright（scrapling 不暴露底层 Page 句柄）。
+        """
+        # 1) 隐身 fetch 后端（scrapling），独立于 playwright/patchright
+        self._stealth = await self._try_start_scrapling()
+
+        # 2) playwright/patchright：用于 dialog/evaluate 与 fetch 兜底
         module, name = _load_backend()
-        if module is None:
+        if module is not None:
+            try:
+                self._pw_ctx = module.async_playwright()
+                pw = await self._pw_ctx.__aenter__()
+                self._browser = await pw.chromium.launch(
+                    headless=self.headless,
+                    args=["--disable-blink-features=AutomationControlled"],
+                )
+                self.backend = name or ""
+                self._sem = asyncio.Semaphore(self.max_pages)
+                logger.debug(f"渲染会话已启动（后端={self.backend}, 页池={self.max_pages}）")
+            except Exception as exc:  # noqa: BLE001 - 仅 dialog/evaluate 受影响
+                logger.debug(f"playwright/patchright 启动失败（dialog/evaluate 不可用）: {exc}")
+                self._pw_ctx = None
+                self._browser = None
+                self._sem = None
+
+        # 任一后端可用即算成功（scrapling 单独也能完成 fetch）
+        if self._stealth is None and self._browser is None:
             return False
+        if self.backend == "" and self._stealth is not None:
+            self.backend = "scrapling"
+        return True
+
+    async def _try_start_scrapling(self) -> Optional[Any]:
+        """尝试建立 scrapling 隐身 fetch 后端；不可用返回 None。
+
+        优先用异步 `AsyncStealthySession`（契合本模块的 async 上下文）；若其不可用
+        （未安装 / 仅存同步 StealthySession / 启动失败）一律禁用并回退，绝不阻塞主流程。
+        """
         try:
-            self._pw_ctx = module.async_playwright()
-            pw = await self._pw_ctx.__aenter__()
-            self._browser = await pw.chromium.launch(
-                headless=self.headless,
-                args=["--disable-blink-features=AutomationControlled"],
-            )
-            self.backend = name or ""
-            self._sem = asyncio.Semaphore(self.max_pages)
-            logger.debug(f"渲染会话已启动（后端={self.backend}, 页池={self.max_pages}）")
-            return True
+            from scrapling.fetchers import AsyncStealthySession
+        except Exception:  # noqa: BLE001 - 可选依赖缺失视为不可用
+            return None
+        try:
+            sess = AsyncStealthySession(headless=self.headless)
+            await sess.__aenter__()
+            logger.debug("scrapling 隐身 fetch 后端已启动")
+            return sess
         except Exception as exc:  # noqa: BLE001 - 启动失败一律降级
-            logger.debug(f"渲染会话启动失败（回退 HTTP 爬取）: {exc}")
-            await self.close()
-            return False
+            logger.debug(f"scrapling 隐身后端不可用（回退 playwright/patchright）: {exc}")
+            return None
 
     async def close(self) -> None:
-        """关闭所有 page / browser / playwright 上下文；重复调用安全。"""
+        """关闭 scrapling 隐身后端 / 所有 page / browser / playwright 上下文；重复调用安全。"""
+        if self._stealth is not None:
+            try:
+                await self._stealth.__aexit__(None, None, None)
+            except Exception:  # noqa: BLE001
+                pass
+            self._stealth = None
         for page in self._pool:
             try:
                 if not page.is_closed():
@@ -185,19 +236,38 @@ class RenderSession:
     # ---- 取数 ----
     async def fetch(self, url: str, wait_until: str = "networkidle",
                     timeout_ms: Optional[int] = None) -> Optional[Tuple[int, str]]:
-        """渲染 URL，返回 (状态码, HTML)；失败返回 None（调用方回退 HTTP）。"""
-        if self._browser is None:
-            return None
-        timeout = int(timeout_ms or self.timeout_ms)
-        try:
-            async with self._page() as page:
-                resp = await page.goto(url, timeout=timeout, wait_until=wait_until)
-                status = resp.status if resp is not None else 200
-                html = await page.content()
-                return int(status), (html or "")
-        except Exception as exc:  # noqa: BLE001 - 单页失败不影响会话/其他页
-            logger.debug(f"渲染失败 {url}: {exc}")
-            return None
+        """渲染 URL，返回 (状态码, HTML)；失败返回 None（调用方回退 HTTP）。
+
+        优先级：scrapling 隐身后端 → playwright/patchright 直接渲染。
+        """
+        if self._stealth is not None:
+            try:
+                page = await self._stealth.fetch(
+                    url,
+                    network_idle=(wait_until == "networkidle"),
+                )
+                if page is not None:
+                    status = int(getattr(page, "status", 200) or 200)
+                    # scrapling 的 Response 用 html_content 承载原始 HTML；
+                    # .text 是选择器文本（整页响应时恒为空），.html 不存在 —— 不可按后者取。
+                    html = getattr(page, "html_content", None)
+                    if not html:
+                        html = getattr(page, "text", "") or ""
+                    return int(status), (html or "")
+            except Exception as exc:  # noqa: BLE001 - scrapling 失败落到 playwright 分支
+                logger.debug(f"scrapling fetch 失败 {url}: {exc}")
+        if self._browser is not None:
+            timeout = int(timeout_ms or self.timeout_ms)
+            try:
+                async with self._page() as page:
+                    resp = await page.goto(url, timeout=timeout, wait_until=wait_until)
+                    status = resp.status if resp is not None else 200
+                    html = await page.content()
+                    return int(status), (html or "")
+            except Exception as exc:  # noqa: BLE001 - 单页失败不影响会话/其他页
+                logger.debug(f"渲染失败 {url}: {exc}")
+                return None
+        return None
 
     async def render_for_dialog(self, url: str, wait_ms: int = 1500,
                                 timeout_ms: Optional[int] = None) -> Optional[bool]:

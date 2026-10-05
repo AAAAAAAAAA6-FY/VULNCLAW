@@ -233,7 +233,7 @@ def run_health_check() -> int:
 
 
 
-            configs = getattr(settings, "ai_model_configs", {}) or {}
+            configs = settings.ai_model_configs or {}
 
 
 
@@ -315,7 +315,7 @@ def run_health_check() -> int:
 
 
 
-        template_dir = getattr(settings, "nuclei_template_dir", "")
+        template_dir = settings.nuclei_template_dir
 
 
 

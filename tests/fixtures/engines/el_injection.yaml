@@ -1,6 +1,6 @@
 # G.1/组 D fixture：EL 表达式注入（check 型）正反例。
 # 引擎用算术回显（${7*7}->49）与 #{} 变体判定：攻击响应出现运算结果且基线无即命中。
-module: vulnclaw.engines.input_engines
+module: vulnclaw.engines.input_injection_engines
 class: ELInjectionEngine
 engine: el_injection
 
@@ -44,5 +44,5 @@ cases:
       /el:
         status: 200
         body: "computed=4928"
-    evidence_contains: "4928"
+    evidence_contains: "响应中新出现 '49'"
     reproduction: "curl --get 'http://127.0.0.1:8080/el' --data-urlencode 'expr=#{7*7}7'"

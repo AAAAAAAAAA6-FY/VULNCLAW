@@ -201,12 +201,14 @@ def _with_params(url: str, params: dict[str, str]) -> str:
 
 def _collect_seed_endpoints(brief: dict | None, target: str) -> list[str]:
     """合并 brief 多源端点（crawled + js + apis + 根），去重保序。"""
+    from vulnclaw.core.utils import endpoint_url
+
     seen, out = set(), []
     sources = []
     if brief:
-        sources += [u for u in (brief.get("crawled_endpoints") or []) if isinstance(u, str)]
-        sources += [u for u in (brief.get("js_endpoints") or []) if isinstance(u, str)]
-        sources += [u for u in (brief.get("apis") or []) if isinstance(u, str)]
+        # 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 原来只认裸字符串，而 recon 同源爬虫 / deep-recon 合流写入的是字典 ⇒ 种子端点在"有爬虫结果"时恒为空。故统一走 `endpoint_url` 取 URL（兼容 `{"url","params"}` 字典形态）。
+        for _k in ("crawled_endpoints", "js_endpoints", "apis"):
+            sources += [u for u in (endpoint_url(x) for x in (brief.get(_k) or [])) if u]
     if target and str(target).startswith(("http://", "https://")):
         sources.append(str(target))
     for raw in sources:

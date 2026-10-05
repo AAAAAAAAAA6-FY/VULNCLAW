@@ -97,6 +97,13 @@ candidate → suspected → verified → reproduced → oob_confirmed     （检
    依赖词表稳定性；B2 生命周期引入结构化状态后应逐步弱化文本判定；
 3. 现有代码多处把"规则命中"直接呈现为"已确认"（报告文本层），属展示面问题，
    本轮未做破坏性修改。
+4. **2026-10-04 已收敛一处**：本 schema 曾漏掉
+   [2026-09-20-oob-pending-not-verified](./records/incidents/2026-09-20-oob-pending-not-verified.md)
+   的两道硬约束（OOB 待确认 / "疑似"型不得被 `verdict`·`ai_verdict` 措辞顶成 verified），
+   导致同一批 finding 出现"G 组 `verified=False` / 本 schema `status=verified`"的双口径矛盾。
+   现已在 `verification_signals()` 入口补齐，并由
+   `tests/test_finding_schema.py::TestWordingIsNotEvidence::test_matches_g_group_caliber`
+   钉住两套口径必须一致。上文第 2 条（`ai_verdict` 弱结构化信号）**仍然成立**。
 
 ## 8. 复现
 

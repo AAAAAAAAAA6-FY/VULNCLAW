@@ -44,3 +44,58 @@ cases:
       /profile:
         status: 200
         body: '{"user":"demo"}'
+
+  # ===== 2026-09-30 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：api_security 5 个 type
+  # 分支仅 2 个正例）=====
+  # 说明：APISecurityEngine 只有 check/scan 两个公共入口，别名碰撞 DoS 与速率限制绕过是
+  # **私有探针方法**（benchmark 的 `_run_probe_method` 支持按方法名直调），故这两条用
+  # `method: <方法名>` 隔离对应分支，避免 check 内部按顺序提前 return 遮蔽。
+  - id: graphql_alias_dos_timeout_400
+    method: _test_graphql_alias_dos
+    expect: positive
+    # 覆盖"GraphQL 别名碰撞 DoS（超时）"的 400+timeout 分支：
+    # status==400 且正文含 timeout → evidence「别名查询导致超时」（与 asyncio.TimeoutError 分支同 type）
+    url: http://127.0.0.1:8080/graphql
+    post_responses:
+      /graphql:
+        status: 400
+        body: '{"errors":[{"message":"Query timeout exceeded while resolving 100 aliases"}]}'
+    evidence_contains: "别名查询导致超时"
+    reproduction: "curl -sS -m 15 -X POST 'http://127.0.0.1:8080/graphql' -H 'Content-Type: application/json' --data '{\"query\":\"query { a0: __typename a1: __typename ... }\"}'  # 100 个别名 → 400 + timeout"
+
+  - id: rate_limit_bypass_no_429
+    method: check
+    expect: positive
+    # 覆盖"速率限制绕过风险"分支：走 check 完整链路 ——
+    #   _is_graphql_endpoint(POST 回 {'"ok":true}，不含 __typename/data → 否) →
+    #   _has_rate_limit_header(响应带 X-RateLimit-Limit → 是) → _test_rate_limit_bypass
+    #   （30 次并发全部 200 且无 429 → success_rate 1.0）
+    url: http://127.0.0.1:8080/api/v1/orders
+    param: page
+    parsed_query: "page=1"
+    normal_resp: [200, '{"ok":true}', {}]
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        body: '{"ok":true}'
+        headers:
+          X-RateLimit-Limit: "100"
+    evidence_contains: "无限流响应"
+    reproduction: "for i in $(seq 1 30); do curl -s -o /dev/null -w '%{http_code} ' 'http://127.0.0.1:8080/api/v1/orders'; done  # 30 并发全 200、无 429 → 速率限制可绕过"
+
+  # ===== 2026-09-30：用 mock 新增的 `delay` 键覆盖「按请求耗时判定」的分支 =====
+  # 分支：`_test_graphql_alias_dos` 的 `if status == 200 and elapsed > 3`（High）。
+  # 此前因 benchmark 的 mock 无延迟能力而不可 fixture 化；现已支持 `delay`（秒），
+  # 且**不写该键即完全不 await ⇒ 与历史行为逐字节一致**。
+  # 断言只取 evidence 中**不随耗时变化**的部分（耗时数字由 elapsed 决定，不能写死）。
+  - id: graphql_alias_dos_elapsed_over_3s
+    method: _test_graphql_alias_dos
+    expect: positive
+    target: http://127.0.0.1:8080/graphql-slow
+    responses:
+      /graphql-slow:
+        status: 200
+        delay: 3.5
+        body: '{"data":{"a0":1}}'
+    evidence_contains: "个别名查询耗时"
+    reproduction: "curl -s -X POST -H 'Content-Type: application/json' --data @alias.json 'http://127.0.0.1:8080/graphql-slow'  # 别名查询 200、无 errors、耗时 >3s → 命中「GraphQL 别名碰撞 DoS」(High)"

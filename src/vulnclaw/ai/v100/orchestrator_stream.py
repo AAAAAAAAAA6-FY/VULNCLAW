@@ -210,6 +210,8 @@ class StreamVerifyMixin:
             saved_pending = list(self._pending_verify)
             self._pending_verify = list(batch)
             self._stream_touched_keys -= batch_keys
+            # 2026-09-22（全流程排查修复6）：摘取期间进度行口径保真（与 orchestrator.py 同步）
+            self._verify_inflight = len(saved_pending)
         _batch_ok = False
         try:
             await self._verify_all_findings()
@@ -236,6 +238,8 @@ class StreamVerifyMixin:
                         merged.append(v)
                         seen_keys.add(self._finding_verify_key(v))
                 self._pending_verify = merged
+                # 验证批次处理完毕，摘取补偿清零（进度行恢复正常口径）
+                self._verify_inflight = 0
 
 
     @staticmethod

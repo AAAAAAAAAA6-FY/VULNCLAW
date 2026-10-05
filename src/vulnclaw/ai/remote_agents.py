@@ -120,7 +120,7 @@ def _validate_agent(raw: Dict[str, Any]) -> Optional[RemoteAgent]:
             )
             return None
 
-        timeout = int(raw.get("timeout") or getattr(settings, "remote_agent_timeout", 60) or 60)
+        timeout = int(raw.get("timeout") or settings.remote_agent_timeout or 60)
         extra = raw.get("headers") or {}
         if isinstance(extra, str):
             try:
@@ -167,7 +167,7 @@ def _validate_agent(raw: Dict[str, Any]) -> Optional[RemoteAgent]:
 
 def get_remote_agents() -> List[RemoteAgent]:
     """返回当前配置下启用的远程 AI Agent 列表（0~N 个，已过安全校验）。"""
-    raw = getattr(settings, "remote_agents", None) or []
+    raw = settings.remote_agents or []
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
@@ -834,7 +834,21 @@ class CLIBackend(AgentBackend):
                 proc.kill()
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
+            # 2026-10-04：kill 后必须 wait —— 不 wait 则子进程未被回收，管道/句柄
+            # 仍被占着（Windows 上句柄有限，跑久了会"跑不动"）。
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except Exception:  # noqa: BLE001 - 回收失败不得上抛（这是超时清理路径）
+                audit_suppressed()
             raise RuntimeError(f"CLI Agent 超时（{self.agent.timeout}s）")
+        except asyncio.CancelledError:
+            # 取消路径：kill + wait 后裸 raise，保持取消语义。
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), timeout=5)
+            except Exception:  # noqa: BLE001 - 清理失败不得上抛
+                audit_suppressed()
+            raise
         if proc.returncode != 0:
             raise RuntimeError(
                 f"CLI Agent 退出码 {proc.returncode}: {(stderr or b'').decode('utf-8', 'replace')[:200]}"

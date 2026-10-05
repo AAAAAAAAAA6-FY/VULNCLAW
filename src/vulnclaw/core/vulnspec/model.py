@@ -126,7 +126,7 @@ def _kb_lookup(eco: str, pkg: str) -> List[Dict[str, str]]:
     """查 KB：生态 + 包名 → 影响区间列表。"""
     try:
         from vulnclaw.core.settings import settings  # 延迟导入，避免模型层耦合配置
-        path = str(getattr(settings, "component_kb_path", "") or "")
+        path = str(settings.component_kb_path or "")
     except Exception:  # noqa: BLE001
         return []
     kb = _load_component_kb(path)

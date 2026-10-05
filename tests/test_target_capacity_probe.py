@@ -248,10 +248,13 @@ class TestSetQps:
         # 其他 LLM 模型桶不受影响
         assert rl._model_qps["qwen-plus-2025-07-28"] == 3
 
-        # 1 秒窗口内允许 8 次
-        waits = [run(rl.acquire("glm-4-flash")) for _ in range(8)]
-        assert all(w == 0 for w in waits)
-        assert run(rl.acquire("glm-4-flash")) > 0  # 第 9 次需等待
+        # 严格间隔（2026-09-24 语义，2026-09-30 更正此处断言）：qps=8 ⇒ 两两间隔 ≥ 1/8s。
+        # 原断言"1 秒窗口内允许 8 次全免费"是旧窗口语义，已废弃（窗口语义会放行 ~2×qps
+        # 突发，实测 RPS=3 出现 ~5/s）；这里只验"set_qps 后的生效速率"，不验突发能力。
+        need = 1.0 / 8
+        waits = [run(rl.acquire("glm-4-flash")) for _ in range(3)]
+        assert waits[0] == 0
+        assert all(w >= need * 0.8 for w in waits[1:]), f"qps=8 未按严格间隔节流: {waits}"
 
     def test_set_qps_clamped_to_bounds(self):
         rl = AdaptiveRateLimiter(initial_qps=3)

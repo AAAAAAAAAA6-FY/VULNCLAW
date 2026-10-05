@@ -33,6 +33,9 @@ venv/
 thirdparty/venv/
 thirdparty/*/.venv/
 .env
+# ⚠️ 备份文件名形如 .env.bak-<时间戳>（后缀不是 .bak），"*.bak" 匹配不到，
+# 曾导致 5 个含明文 API Key 的 .env.bak-* 被 git 跟踪（2026-09-30 发现）⇒ 必须显式写 .env.bak*。
+.env.bak*
 
 # ============ 其他临时 ============
 *.bak

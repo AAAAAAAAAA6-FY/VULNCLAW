@@ -9,28 +9,18 @@
 - identity_matrix.IdentityMatrix: A/B 双身份矩阵（真实第2角色 → 第二账号文件 → 匿名兜底）
 - diff_oracle.dual_session_probe / oracle_verdict: 并发双发差分 + 三态判定（fail-closed）
 
-懒导出（2026-09-17 修复循环导入）
---------------------------------
-原实现在包初始化时 **eager import** `diff_oracle`；而 `diff_oracle` 顶层依赖
-`engines.auth_engines`，engines 层又反向依赖 `core.biz_oracle.diff_oracle`，形成：
-
-    core.biz_oracle.__init__
-      → diff_oracle
-        → engines.auth_engines
-          → engines.biz_oracle_engines
-            → core.biz_oracle.diff_oracle   ← 仍是"部分初始化"的模块 ✗
-
-实测报错：
-
-    ImportError: cannot import name 'dual_session_probe' from partially initialized
-    module 'vulnclaw.core.biz_oracle.diff_oracle' (most likely due to a circular import)
-
-触发面很广：**任何** `import vulnclaw.core.biz_oracle.identity_matrix` 的代码
-（例如新增的多角色身份枚举测试）都会先执行本 `__init__`，从而踏进这个循环。
+懒导出（PEP 562 `__getattr__`）
+------------------------------
+见 docs/records/incidents/2026-09-17-biz-oracle-circular-import.md —— 原实现在包初始化时
+**eager import** `diff_oracle`，而 `diff_oracle` 顶层依赖 `engines.auth_engines`、
+engines 层又反向依赖 `core.biz_oracle.diff_oracle` ⇒ 循环导入（实测
+`ImportError: cannot import name 'dual_session_probe' from partially initialized module
+...`）。触发面很广：**任何** `import vulnclaw.core.biz_oracle.identity_matrix` 的代码都会
+先执行本 `__init__`，从而踏进这个循环。
 
 解法：保留 `from vulnclaw.core.biz_oracle import X` 的用法**完全不变**，
-但把 `diff_oracle` 的两个符号改为**按需加载**（PEP 562 `__getattr__`）——
-只有真正取用符号时才 import，从而打破初始化期的循环依赖。
+但把 `diff_oracle` 的两个符号改为**按需加载** —— 只有真正取用符号时才 import，
+从而打破初始化期的循环依赖。
 """
 from vulnclaw.core.biz_oracle.identity_matrix import IdentityMatrix
 

@@ -69,8 +69,8 @@ _RECOVERY_SECONDS = 120
 # 重试队列（修复：增加尝试次数计数器）
 _pending_retry_verifications: List[Dict] = []
 _pending_retry_lock = asyncio.Lock()
-_RETRY_EXPIRE_SECONDS = 600
-_MAX_RETRY_ATTEMPTS = 3
+_RETRY_EXPIRE_SECONDS = settings.verify_retry_expire_s
+_MAX_RETRY_ATTEMPTS = settings.verify_max_retry_attempts
 
 
 def get_vuln_llm_client():
@@ -184,20 +184,26 @@ def _rule_based_verify(request: str, response: str) -> Dict:
 # 清理过期重试项
 # ============================================================
 async def _clean_expired_retries():
-    async with _pending_retry_lock:
-        global _pending_retry_verifications
-        now = time.time()
-        valid_items = []
-        for item in _pending_retry_verifications:
-            if now - item.get('timestamp', 0) < _RETRY_EXPIRE_SECONDS:
-                # 检查尝试次数
-                if item.get('attempts', 0) < _MAX_RETRY_ATTEMPTS:
-                    valid_items.append(item)
-                else:
-                    logger.debug(f"⏭️ 任务已重试 {_MAX_RETRY_ATTEMPTS} 次，丢弃: {item.get('request', '')[:50]}")
+    """清理过期重试项。
+
+    ⚠️ 调用方**已持有** `_pending_retry_lock`（见 `verify_with_ai` 的两处调用）。
+    `asyncio.Lock` **非重入**，本函数原先自己又 `async with` 一次 ⇒ 同task
+    二次 acquire 永久阻塞（100% 挂死）。2026-10-03 修：锁只由调用方持有。
+    本函数约定：**调用方必须已持锁**。
+    """
+    global _pending_retry_verifications
+    now = time.time()
+    valid_items = []
+    for item in _pending_retry_verifications:
+        if now - item.get('timestamp', 0) < _RETRY_EXPIRE_SECONDS:
+            # 检查尝试次数
+            if item.get('attempts', 0) < _MAX_RETRY_ATTEMPTS:
+                valid_items.append(item)
             else:
-                logger.debug(f"⏭️ 任务已过期，丢弃: {item.get('request', '')[:50]}")
-        _pending_retry_verifications = valid_items
+                logger.debug(f"⏭️ 任务已重试 {_MAX_RETRY_ATTEMPTS} 次，丢弃: {item.get('request', '')[:50]}")
+        else:
+            logger.debug(f"⏭️ 任务已过期，丢弃: {item.get('request', '')[:50]}")
+    _pending_retry_verifications = valid_items
 
 
 # ============================================================
@@ -251,7 +257,9 @@ async def verify_with_ai(request: str, response: str) -> Dict:
         rule_result['evidence'] = f"{rule_result['evidence']} (未配置 AI 模型，使用规则降级)"
         return rule_result
 
-    compressed = limit_response_size(response, 1500)
+    # 见 docs/records/incidents/2026-09-27-ai-verify-truncation.md —— 截断上限改为可配置：原硬编码 1500 字符，而 SPA 页面可达 24 万字符 ⇒ AI 只看到约千分之一的片段，"看不出来"多源于此。
+    compressed = limit_response_size(
+        response, int(settings.ai_verify_response_chars or 4000))
 
     # T12: 收口到注册表（verify_ai.single / .system），逐字保留、只换引用；
     # 注册表不可用 → 回退内嵌原文（同口径渲染）→ 行为零变化。
@@ -273,7 +281,7 @@ async def verify_with_ai(request: str, response: str) -> Dict:
         "输出JSON格式：\n"
         "{\"vuln_type\":\"漏洞类型\",\"confidence\":\"高/中/低\","
         "\"evidence\":\"具体判断依据（引用响应中的关键证据）\"}\n",
-        request=request[:300],
+        request=request[:int(settings.ai_verify_request_chars or 1500)],
         compressed=compressed,
     )
     models_to_try = client.models
@@ -400,8 +408,8 @@ async def batch_verify_with_ai(suspects: List[Dict]) -> List[Dict]:
 
         parts = []
         for idx, s in enumerate(batch):
-            req = s.get('request', '')[:250]
-            resp = limit_response_size(s.get('response', ''), 600)
+            req = s.get('request', '')[:int(settings.ai_verify_batch_request_chars or 800)]
+            resp = limit_response_size(s.get('response', ''), int(settings.ai_verify_batch_response_chars or 1500))
             parts.append(f"## 样本{idx + 1}\n请求: {req}\n响应片段: {resp}\n")
 
         # T12: 收口到注册表（verify_ai.batch / .system），逐字保留、只换引用。
@@ -506,7 +514,7 @@ async def verify_nuclei_with_ai_async(
         return []
     if evidence is None:
         try:
-            evidence = bool(getattr(settings, "nuclei_ai_evidence", True))
+            evidence = bool(settings.nuclei_ai_evidence)
         except Exception:  # noqa: BLE001 - settings 不可用时默认开启
             evidence = True
 
@@ -595,7 +603,7 @@ async def verify_nuclei_with_ai_async(
                 ),
                 temperature=0.1,
                 wrap_data=True,
-                max_tokens=800
+                max_tokens=settings.verify_max_tokens
             )
             data = safe_extract_json(result)
 
@@ -721,7 +729,7 @@ async def test_post_json(url: str, json_params: List[str], session, compliant: b
             test_json[param] = payload
             try:
                 if compliant:
-                    await asyncio.sleep(0.3)
+                    await asyncio.sleep(settings.verify_poll_interval_s)
                 resp = await async_post(url, json=test_json, session=session, timeout=settings.timeout)
                 if isinstance(resp, tuple):
                     resp_text, resp_status = resp[1], resp[0]

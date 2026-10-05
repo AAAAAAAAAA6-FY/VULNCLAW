@@ -24,7 +24,13 @@ import time
 from typing import Dict, List, Optional
 
 from vulnclaw.core.logger import audit_suppressed, logger
-from vulnclaw.distributed import PROTOCOL_VERSION, validate_envelope
+from vulnclaw.core.settings import settings
+from vulnclaw.distributed import (
+    PROTOCOL_VERSION,
+    envelope_fatal_errors,
+    sign_task,
+    warn_unsigned_transport,
+)
 
 
 class DistributedMaster:
@@ -33,8 +39,8 @@ class DistributedMaster:
     管理任务分发、Worker 监控和故障转移。
     """
 
-    HEARTBEAT_TIMEOUT = 30  # 秒
-    HEARTBEAT_CHECK_INTERVAL = 10  # 检查间隔
+    HEARTBEAT_TIMEOUT = settings.master_heartbeat_timeout_s  # 秒
+    HEARTBEAT_CHECK_INTERVAL = settings.master_heartbeat_check_interval_s  # 检查间隔
     TASK_TIMEOUT = 600  # 单任务超时 10 分钟
 
     def __init__(
@@ -106,13 +112,15 @@ class DistributedMaster:
         task["submitted_at"] = time.time()
         task["status"] = "pending"
 
-        # P2-19 编排端口协议：投递前校验信封。
-        # 只告警不阻断 —— 新字段/新版本节点接入时老 Master 不应直接拒收，
-        # 是否 reject 由调用方决定（本处选择"可观测地放行"）。
-        ok, errs = validate_envelope(
+        # P2-19 编排端口协议：投递前自检信封。
+        # 仍是"只告警不阻断"——Master 是生产者，`submit_batch` 里单条异常会中断整批；
+        # 真正的 fail-closed 闸门在**消费侧**：worker.pull_task 对同一份判据做致命阻断
+        # （丢弃 + ACK + 记 error 台账）。这里告警是为了让"投出去的东西有问题"可观测。
+        fatal = envelope_fatal_errors(
             "task", task, task.get("protocol_version", PROTOCOL_VERSION))
-        if not ok:
-            logger.warning(f"⚠️ [Master] 任务信封不合规（仍投递）: {errs}")
+        if fatal:
+            logger.warning(
+                f"⚠️ [Master] 任务信封结构不合规（仍投递，worker 将拒收）: {fatal}")
         # P3-3: 任务 TTL（默认 单任务超时 + 60s 余量）
         if "ttl" not in task:
             task["ttl"] = self.TASK_TIMEOUT + 60
@@ -127,6 +135,12 @@ class DistributedMaster:
         }
         self._task_status[task_id] = status
         await self._persist_task_status(task_id, status)
+
+        # 任务签名（2026-10-03）：Redis 无认证 ⇒ 配置 DISTRIBUTED_TASK_HMAC_KEY 后
+        # 投递方签名、消费方验签。**未配置时只打显著告警，不阻断**（单机默认用法）。
+        # 必须在所有字段定稿（task_id/submitted_at/status/ttl）之后签名。
+        warn_unsigned_transport("master")
+        sign_task(task)
 
         # 推入 Stream 队列（多 worker 消费组公平分发）
         await self._ensure_stream()

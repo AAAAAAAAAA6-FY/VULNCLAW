@@ -41,17 +41,18 @@ tools:
     danger: guarded
   trivy:
     capability: sast
-    # ⚠️ 2026-09-18 修正：下载条目原写 ver=0.59.1 —— 该 tag **只发布源码包、无二进制资产**
-    # （实测 releases/expanded_assets/v0.59.1 仅返回 archive/refs/tags/*），
-    # 于是下载恒定 404、二进制长期缺失（--probe 报 MISSING）。
-    # 改用 v0.74.0（实测存在 trivy_0.74.0_windows-64bit.zip）→ 已下载成功，
+    # 见 docs/records/incidents/2026-09-18-trivy-version-no-binary.md —— 下载条目原写
+    # ver=0.59.1：该 tag **只发布源码包、无二进制资产**（实测 releases/expanded_assets/
+    # v0.59.1 仅返回 archive/refs/tags/*）⇒ 下载恒定 404、二进制长期缺失（--probe 报
+    # MISSING）。改用 v0.74.0（实测存在 `trivy_0.74.0_windows-64bit.zip`）→ 已下载成功，
     # `trivy --version` 实测 RC=0 / Version 0.74.0。
     ver: "0.74.0"
     danger: safe
   commix:
     capability: cross_check
     danger: guarded
-    # 2026-09-18 补录（"声明 ≠ 接线"清单扫描发现）：由
+    # 2026-09-18 补录（"声明 ≠ 接线"清单扫描发现，见
+    # docs/records/incidents/2026-09-11-declared-not-wired.md）：由
     # modules/vuln_scanner/cross_verify.py::_run_commix 经 run_tool("commix") 直调 ——
     # CMDi 类 finding 的开源二次对照（cross_check_enabled 默认 True）。
     # 此前它**不在任何清单**（治目/tools.yaml/tools_auto/AI specs 全无）⇒
@@ -130,6 +131,7 @@ tools:
   # 判定依据：用 core/tool_registry.tool_available() 实测为 True（与 run_tool 解析口径一致），
   # 但既不在此目录、也不在 ai/tools.py 的 AI 工具表里 —— 属"可调用但无人调用"的孤儿。
   # ⚠️ 2026-09-18 移除 dirsearch 声明：实测 `thirdparty/dirsearch/` **目录不存在**
+  # （"声明 ≠ 接线"同型，见 docs/records/incidents/2026-09-11-declared-not-wired.md）
   # （递归搜索 thirdparty 也无任何 dirsearch 入口）。此前（第 68 轮）补录时记录
   # 为"入口 thirdparty/dirsearch/dirsearch.py"——该判断与磁盘实况不符。
   # 现状：既无二进制/脚本、也无调用点，属"纸面声明"→ 按治理纪律移除（而非留空壳）。
@@ -189,14 +191,10 @@ tools:
 # 能力级降级链：candidates 按序尝试（缺失/不健康自动跳过）；
 # 全部不可用时落 builtin_fallback（纯内置实现，永远在线）。
 #
-# ⚠️ 声明 ≠ 接线（大写纪律，源于实测事故 2026-09-11）：
-#   `param_discovery: candidates: [arjun]` 曾长期"已声明但全程空转"——arjun 实际
-#   一次都没执行过，由 5 处串联缺陷造成（shutil.which 误判门禁 / --timeout 非法旗标 /
-#   default_args 里 --silent 非法 / run_tool 按裸可执行名解析不到子目录 / 结果 JSON 键名
-#   认错）。教训：把某工具写进本文件后，必须同时确认
-#     ① 可用性判定走 core.tool_registry.tool_available（禁止 shutil.which）
-#     ② 调用旗标与该工具 `-h` 实际输出一致
-#     ③ 结果解析对得上该工具真实输出结构
+# ⚠️ 声明 ≠ 接线（大写纪律）：见 docs/records/incidents/2026-09-11-declared-not-wired.md ——
+#   `param_discovery: candidates: [arjun]` 曾长期"已声明但全程空转"（5 处串联缺陷）。
+#   把某工具写进本文件后，必须同时确认：① 可用性判定走 core.tool_registry.tool_available（禁止 shutil.which）
+#   ② 调用旗标与该工具 `-h` 实际输出一致 ③ 结果解析对得上该工具真实输出结构。
 #   回归测试见 tests/test_tool_wiring_regressions.py。
 capabilities:
   # 交叉验证层（cross_verify.py 的 CMDi 开源二次对照）；commix 未安装时

@@ -138,6 +138,9 @@ class TestDangerGuardApproval:
         guard = DangerGuard()
         guard.set_mode("deny")
         guard._allow_list = set()
+        # 同 tests/test_danger_guard.py：先退出合规硬上限，本组测 mode/允许清单/审计语义
+        # （合规模式下 require_approval 一律拒绝，即使 mode=allow 也不放行，属有意设计）。
+        guard.set_compliance(False)
         return guard
 
     def test_deny_blocks_dangerous_ops(self):
@@ -287,6 +290,73 @@ class TestLogRedaction:
         self._apply(rec, filt)
         assert "abcdef" not in rec.msg
         assert "[REDACTED]" in rec.msg
+
+
+class TestRedactSecrets:
+    r"""`core/utils.py::redact_secrets` 本体守卫。
+
+    此前 `TestLogRedaction` 只测了 logger 的 `_RedactFilter`（过滤链的一层），
+    **`redact_secrets` 本身零覆盖** —— 而它是"导出/打印前把明文凭据替换掉"的
+    最后一道防线，坏了不会报错、只会把凭据写进日志/报告。
+
+    2026-10-03 起因：审计建议给 PEM 私钥规则的 `[\s\S]*?` 加长度上限"治 ReDoS"，
+    实测发现那样做会让 **50KB 的真实 PEM 块不再被遮蔽**（私钥明文进日志），
+    而性能收益为零 ⇒ 改动被回退。这里把"必须遮蔽"钉死，防止有人再犯同样的
+    "为了性能牺牲安全"。
+    """
+
+    def test_masks_common_credential_shapes(self):
+        from vulnclaw.core.utils import redact_secrets
+        cases = [
+            "Authorization: Bearer abcSecret123456",
+            "authorization = basic YWRtaW46cHc=",
+            "Set-Cookie: session=abc123; Path=/",
+            "api_key=sk-abcdef123456",
+            'password: "hunter2hunter2"',
+            "client_secret=abcdefghijkl",
+        ]
+        for raw in cases:
+            out = redact_secrets(raw)
+            assert "REDACTED" in out, f"未遮蔽: {raw}"
+        assert "abcSecret123456" not in redact_secrets(cases[0])
+        assert "hunter2hunter2" not in redact_secrets(cases[4])
+
+    def test_masks_real_pem_private_key(self):
+        """真实 PEM 块（含正文 50KB）必须被整体遮蔽。"""
+        from vulnclaw.core.utils import redact_secrets
+        pem = (
+            "-----BEGIN RSA PRIVATE KEY-----\n"
+            + ("MIIEowIBAAKCAQEA" + "A" * 60 + "\n") * 1200
+            + "-----END RSA PRIVATE KEY-----"
+        )
+        assert len(pem) > 50_000
+        out = redact_secrets(f"leaked key:\n{pem}\ndone")
+        assert "MIIEowIBAAKCAQEA" not in out, "PEM 私钥正文泄漏到输出"
+        assert "REDACTED" in out
+
+    def test_masks_pem_with_various_headers(self):
+        from vulnclaw.core.utils import redact_secrets
+        for hdr in ("RSA", "DSA", "EC", "OPENSSH", "PRIVATE"):
+            pem = f"-----BEGIN {hdr} PRIVATE KEY-----\nAAAA\n-----END {hdr} PRIVATE KEY-----"
+            out = redact_secrets(pem)
+            assert "AAAA" not in out, f"{hdr} 私钥未遮蔽"
+
+    def test_fail_open_keeps_content_on_exception(self):
+        """脱敏失败必须**原样放行**（宁可泄漏也不丢日志）。"""
+        from vulnclaw.core import utils as core_utils
+        orig = core_utils._REDACT_RULES
+        core_utils._REDACT_RULES = ((None, None),)  # 触发 AttributeError
+        try:
+            out = core_utils.redact_secrets("api_key=abcdef123456")
+            assert "abcdef123456" in out, "fail-open 未生效：异常吞掉了内容"
+        finally:
+            core_utils._REDACT_RULES = orig
+
+    def test_non_string_and_empty_inputs(self):
+        from vulnclaw.core.utils import redact_secrets
+        assert redact_secrets(None) == ""
+        assert redact_secrets("") == ""
+        assert redact_secrets(12345) == "12345"
 
 
 class TestCompressionBombGuard:

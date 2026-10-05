@@ -430,6 +430,14 @@ def apply_patches(plan, repo_root, dry_run=True):
             continue
         try:
             with open(target, "r", encoding="utf-8") as fh:
+                # 2026-10-04：此处**故意保持 `utf-8` 而不是 `utf-8-sig`**，与上方
+                # 读报告处**故意不同**。原因：源码文件的 BOM 是**有语义**的
+                # （部分解释器/工具要求文件以 BOM 开头标识编码）。用 `utf-8-sig` 读会把
+                # BOM **吃掉**，随后 `write(target, encoding="utf-8")` 写回时
+                # BOM 就**丢了** ⇒ `--apply` 可能破坏用户源码的编码约定。
+                # 代价是带 BOM 的源码会被记 `read error` 而跳过（有记录、非静默）。
+                # 🔑 **两处都是 `open(..., encoding=...)`，但"该不该容错 BOM"的答案相反**
+                # ——判断依据是"BOM 在该文件里是否承载语义"，不是"写法是否一致"。
                 text = fh.read()
         except OSError as exc:
             result["skipped"].append({"finding_id": finding_id, "file": file_rel, "reason": f"read error: {exc}"})
@@ -480,7 +488,14 @@ def main(argv=None):
         print(_USAGE)
         return 2
     try:
-        with open(report_path, "r", encoding="utf-8") as fh:
+        # 2026-10-04：`utf-8` → `utf-8-sig`（**仅限本处读报告**）。
+        # 实测（E2E）：报告 JSON 带 UTF-8 BOM 时，`json.load` 抛
+        # `Unexpected UTF-8 BOM`，此处按空报告降级 ⇒ CLI 输出
+        # `plan=0 patches=0`，**用户会误读成"没有需要修复的漏洞"**，
+        # 而真实原因是"文件没读进来"。带 BOM 的报告很常见：PowerShell
+        # `Out-File`/`Set-Content`、Excel 导出、各类 JSON 工具链都会加。
+        # `utf-8-sig` 对无 BOM 文件行为完全一致，对有 BOM 文件自动跳过 BOM。
+        with open(report_path, "r", encoding="utf-8-sig") as fh:
             report_data = json.load(fh)
     except (OSError, ValueError) as exc:
         logger.warning("autofix: 读取报告失败，按空报告降级处理: %s", exc)

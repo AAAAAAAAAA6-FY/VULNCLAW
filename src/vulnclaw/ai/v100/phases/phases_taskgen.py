@@ -16,8 +16,9 @@ from typing import List, Optional
 from vulnclaw.ai.v100.batch_processor import BatchProcessor
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.auth.session_manager import get_session_manager
+from vulnclaw.core.scan_profiles import engine_allowlist_for
 from vulnclaw.core.settings import settings
-from vulnclaw.core.utils import cap
+from vulnclaw.core.utils import cap, endpoint_key, endpoint_url, merge_endpoints
 
 # 性能优化1：静态资源扩展名（源头丢弃，不进入引擎检测流程）
 STATIC_RESOURCE_EXTENSIONS = frozenset({
@@ -69,6 +70,58 @@ def _same_origin(scan_target: str, url: str) -> bool:
         return False
 
 
+# 2026-09-22：同内容端点被折叠后**仍然要跑**的"与 body 无关"的检查。
+# 这些引擎的判据只看响应头/状态行为/协议层，不看页面正文 ⇒ 让同内容的非代表端点跑它们
+# 不构成重复劳动（而参数注入/反射/模板类检测在相同 body 上跑就是纯重复）。
+_HEADER_ONLY_ENGINES = frozenset({
+    "security_headers", "cors", "host_header", "cache_poison",
+    "verb_tampering", "http2_ws", "api_version",
+})
+
+
+def _scope_allowed(url: str) -> bool:
+    """2026-09-22（全流程排查修复3）：taskgen 侧 scope 预过滤。
+
+    实测 fonts.googleapis.com/css?family= 这类第三方域端点被生成成任务，直到执行层
+    [D2] 才被剔除 —— 白烧一个队列位 + 一条 pick 日志。此处用平台既有 url_in_scope
+    在入队前拦截（scope 未配置时放行 = fail-open，与全局口径一致）。
+    """
+    try:
+        from vulnclaw.core.http_client import url_in_scope
+        return bool(url_in_scope(url))
+    except Exception:  # noqa: BLE001 - 判定失败时保持旧行为（放行，由执行层兜底）
+        return True
+
+
+def _normalize_endpoint_target(url: str) -> str:
+    """端点级归一化键（单一权威实现已上移至 `core.utils.endpoint_key`）。
+
+    保留本函数只为不改既有调用点与测试：语义与历史完全一致（scheme/host 小写、去
+    fragment/query/尾部 '/'、去默认端口；解析失败返回 ""，调用方须视为"不可归一"）。
+    """
+    return endpoint_key(url)
+
+
+def _params_from_endpoint_query(url: str) -> List[str]:
+    """从端点 URL 自带 query 派生待测参数名；无（合法）query 退化为 ["id"]。
+
+    JS 端点循环与其参数提示预扫描共用同一份推导逻辑（避免两处实现漂移）。
+
+    2026-09-22：加**参数名卫生闸门**。实测一轮队列里出现 `<%- year %>`、
+    `<%- period.value %>`（EJS/Handlebars 模板片段）与 `amp;flowEntry`、`amp;o2v`
+    （HTML 实体 `&amp;` **未解码**就按 `&` 切分）——它们来自页面/JS 里的 URL 文本，
+    不是真实请求参数，却各占一个任务 × 90s 超时（纯白烧且必误报）。
+    """
+    from vulnclaw.core.utils import normalize_param_name
+
+    _q = url.split('?', 1)[1] if '?' in url else ''
+    # normalize 会顺带修掉 `amp;xxx` 这种 HTML 实体残留，并丢掉模板片段
+    _names = [normalize_param_name(p.split('=', 1)[0])
+              for p in _q.split('&') if '=' in p]
+    _sane = [n for n in _names if n]
+    return _sane or ["id"]
+
+
 # 凭据类参数提示词：命中即视为鉴权/密钥材料，不应进入通用注入模糊循环
 # （fuzzing API key / token 值做 SQLi/XSS 收益极低且易触发 WAF；token 类
 # 专用引擎仍可在其自身逻辑里覆盖必要场景）。
@@ -100,6 +153,7 @@ def _is_credential_param(param: str) -> bool:
 async def _scan_idor(self):
     # ---- B 方案差分线（2026-09-08）：双会话差分水平越权，单身份也自动配对匿名身份 ----
     await self._run_idor_dual_session_line()
+    await self._run_veteran_digest_line()
     await self._run_invariant_diff_line()
     await self._run_playbook_line()
     await self._run_symbolic_line()
@@ -136,8 +190,19 @@ async def _scan_idor(self):
 def _collect_invariant_candidates(brief, target: str = ""):
     """B2：收集"动作语义"候选端点（reset/charge/coupon/pay 等 hint 词命中）。"""
     from vulnclaw.engines.invariant_diff_engine import ACTION_HINTS
+    from vulnclaw.core.utils import looks_like_template_url
 
-    cands = [u for u in (brief or {}).get("crawled_endpoints", []) or [] if isinstance(u, str) and u]
+    # 2026-09-21：改用 endpoint_url 取 URL（兼容 dict 形态）。原来只认裸字符串，而 recon
+    # 同源爬虫 / deep-recon 合流写入的是 {"url","params"} 字典 ⇒ 本线在有爬虫结果时恒 0 候选。
+    # 2026-09-22（全流程排查修复4）：实测该线 2 候选 → 0 发现 —— 端点池在自身流量过滤后
+    # 变薄，深度线跟着枯竭。候选源扩展到 js_endpoints/apis（JS bundle 里常含 reset/coupon
+    # 这类动作路径）；同时过滤模板片段 URL（`<%- x %>` 不是真实端点，白跑深挖）。
+    _pool = list((brief or {}).get("crawled_endpoints", []) or [])
+    _pool += list((brief or {}).get("js_endpoints", []) or [])
+    _pool += list((brief or {}).get("apis", []) or [])
+    cands = [endpoint_url(u) for u in _pool]
+    cands = [u for u in cands if u and not looks_like_template_url(str(u))]
+    cands = cap(cands, 400)
     if target and str(target).startswith(("http://", "https://")):
         cands.insert(0, str(target))
     out, seen = [], set()
@@ -169,7 +234,7 @@ def _quota_log(line: str, limit: int, candidates: int, executed: int,
 
 async def _run_invariant_diff_line(self) -> int:
     """B2 差分不变量线：动作语义端点 → 不变量检查器 → finding。返回产出数。"""
-    if not getattr(settings, "invariant_diff_enabled", True):
+    if not settings.invariant_diff_enabled:
         return 0
     try:
         from vulnclaw.engines.invariant_diff_engine import InvariantDiffEngine
@@ -177,10 +242,10 @@ async def _run_invariant_diff_line(self) -> int:
         cands = _collect_invariant_candidates(self._recon_brief or {}, self.target or "")
         if not cands:
             logger.info("ℹ️ [INVARIANT] 无可疑动作语义端点，跳过")
-            _quota_log("invariant_diff", int(getattr(settings, "invariant_diff_max_probes", 30) or 30),
+            _quota_log("invariant_diff", int(settings.invariant_diff_max_probes or 30),
                        0, 0, note="no_candidates")
             return 0
-        budget = int(getattr(settings, "invariant_diff_max_probes", 30) or 30)
+        budget = int(settings.invariant_diff_max_probes or 30)
         engine = InvariantDiffEngine()
         made = 0
         probed = 0
@@ -203,7 +268,7 @@ async def _run_invariant_diff_line(self) -> int:
 async def _run_playbook_line(self) -> int:
     """B3 剧本生成器线：LLM 功能语义标注 → 结构化剧本 → 逐动作差分。返回产出数。"""
     try:
-        if not getattr(settings, "playbook_enabled", True):
+        if not settings.playbook_enabled:
             return 0
         from datetime import datetime
 
@@ -213,8 +278,8 @@ async def _run_playbook_line(self) -> int:
         books = await engine.generate_playbooks(
             self._recon_brief or {}, self.target or "", session=self.session
         )
-        max_books = int(getattr(settings, "playbook_max_playbooks", 10) or 10)
-        budget = float(getattr(settings, "playbook_budget_s", 120) or 120)
+        max_books = int(settings.playbook_max_playbooks or 10)
+        budget = float(settings.playbook_budget_s or 120)
         made = 0
         for book in books[:max_books]:
             book.generated_at = datetime.now().isoformat(timespec="seconds")
@@ -265,7 +330,7 @@ async def _run_symbolic_line(self) -> int:
         需显式打开 `symbolic_auto_report` 才落账 —— 未经验证的推导绝不污染报告。
     """
     try:
-        if not getattr(settings, "symbolic_enabled", True):
+        if not settings.symbolic_enabled:
             return 0
         brief = self._recon_brief or {}
         if not isinstance(brief, dict):
@@ -290,7 +355,7 @@ async def _run_symbolic_line(self) -> int:
         if not findings:
             return 0
 
-        auto = bool(getattr(settings, "symbolic_auto_report", False))
+        auto = bool(settings.symbolic_auto_report)
         made = 0
         for f in findings:
             f["needs_verification"] = True
@@ -312,12 +377,23 @@ async def _run_symbolic_line(self) -> int:
 def _collect_idor_candidates(brief, target: str = ""):
     """收集带 ID 类参数的候选端点 (url, param, value)。只使用真实观测端点（证据优先，宁缺毋滥）。"""
     from vulnclaw.engines.auth_engines import IDOREngine
+    from vulnclaw.core.utils import looks_like_template_url
 
     _id = IDOREngine()
     seen = set()
     out = []
-    cands = [u for u in (brief or {}).get("crawled_endpoints", []) or []
-             if isinstance(u, str) and u]
+    # 2026-09-21：兼容 dict 形态。原来只认裸字符串，而 recon 同源爬虫 / deep-recon 合流 /
+    # Burp 历史吸收（本轮已改）写入的是 {"url","params"} 字典 ⇒ 本线恒 0 候选
+    # （实测 `[IDOR-双会话] 无带 ID 参数的候选端点，跳过`，3 个可用身份白装）。
+    # 2026-09-22（全流程排查修复4）：实测该线 3 对身份×2 候选 → 0 发现 —— 端点池
+    # 在自身流量过滤后变薄。候选源扩展到 js_endpoints/apis（JS 里常带 ?id=/uid= 形态的
+    # 端点），并过滤模板片段 URL；双会话线是最接近"赏金可提交"的产出形态，候选层不能饿死。
+    _pool = list((brief or {}).get("crawled_endpoints", []) or [])
+    _pool += list((brief or {}).get("js_endpoints", []) or [])
+    _pool += list((brief or {}).get("apis", []) or [])
+    cands = [endpoint_url(u) for u in _pool]
+    cands = [u for u in cands if u and not looks_like_template_url(str(u))]
+    cands = cap(cands, 400)
     if target and str(target).startswith(("http://", "https://")):
         cands.insert(0, str(target))
     for u in cands:
@@ -343,8 +419,18 @@ async def _run_chain_planner_line(self) -> int:
 
 async def _run_idor_dual_session_line(self) -> int:
     """B 方案差分线：双会话差分水平越权，单身份也自动配对匿名身份。返回产出 finding 数。"""
-    if not getattr(settings, "idor_dual_session", True):
+    if not settings.idor_dual_session:
         return 0
+    # 2026-09-24：profile 白名单闸门（声明≠接线收口最后一处）。
+    # 模式生效且白名单不含 idor ⇒ 整条差分线不跑；解析失败 fail-open 为"照常跑"。
+    try:
+        from vulnclaw.core.scan_profiles import engine_allowlist_for
+        _allow = engine_allowlist_for(self)
+        if _allow is not None and "idor" not in _allow:
+            logger.info("ℹ️ [IDOR-双会话] 模式白名单不含 idor，跳过差分线")
+            return 0
+    except Exception:  # noqa: BLE001 - 白名单解析失败不得打断
+        pass
     try:
         from urllib.parse import urlparse as _up
 
@@ -360,8 +446,14 @@ async def _run_idor_dual_session_line(self) -> int:
         domain = _up(self.target or "").netloc or ""
         if await im.ensure_second_identity(domain) is None:
             logger.info("ℹ️ [IDOR-双会话] 无可用第二身份，跳过差分线（fail-closed，不降级猜测）")
-            _quota_log("idor_dual_session", int(getattr(settings, "idor_max_probes", 40) or 40),
+            _quota_log("idor_dual_session", int(settings.idor_max_probes or 40),
                        0, 0, note="no_second_identity")
+            # 统一台账：整条越权差分线**没跑**是"没测到"而非"没问题"，
+            # 复核 AI 需要据此决定是否补第二账号重跑（这也是本轮报告最该被复核的缺口之一）。
+            self._pending_review_add(
+                kind="gap", reason="no_second_identity",
+                extra={"domain": domain, "line": "idor_dual_session",
+                       "note": "无第二身份 ⇒ 水平越权/IDOR 差分未执行"})
             return 0
         # 多身份对（2026-09-17 增强）：--instruction 多账号 → 两两对比做 BOLA 越权。
         # 兼容性：只能构成 1 对时（单账号 + 匿名兜底），行为与改造前**完全一致**。
@@ -370,17 +462,17 @@ async def _run_idor_dual_session_line(self) -> int:
         pairs = im.identity_pairs()
         if not pairs:
             logger.info("ℹ️ [IDOR-双会话] 未能构成对比身份对，跳过差分线（fail-closed）")
-            _quota_log("idor_dual_session", int(getattr(settings, "idor_max_probes", 40) or 40),
+            _quota_log("idor_dual_session", int(settings.idor_max_probes or 40),
                        0, 0, note="no_identity_pair")
             return 0
         oracle = DualSessionOracleEngine()
         cands = _collect_idor_candidates(self._recon_brief or {}, self.target or "")
         if not cands:
             logger.info("ℹ️ [IDOR-双会话] 无带 ID 参数的候选端点，跳过")
-            _quota_log("idor_dual_session", int(getattr(settings, "idor_max_probes", 40) or 40),
+            _quota_log("idor_dual_session", int(settings.idor_max_probes or 40),
                        0, 0, note="no_candidates")
             return 0
-        budget = int(getattr(settings, "idor_max_probes", 40) or 40)
+        budget = int(settings.idor_max_probes or 40)
         made = 0
         probed = 0
         _seen_keys = set()
@@ -425,6 +517,34 @@ async def _run_idor_dual_session_line(self) -> int:
         return 0
 
 
+async def _run_veteran_digest_line(self) -> int:
+    """老手模拟器线（2026-09-24）：读桥 history → 语义清单 → 假设卡 → 单变量差分实验。
+
+    与 payload 撒网车道互补：把「读请求-出假设-做实验」的老手手艺自动化。
+    全程 fail-closed：匿名与登录态同内容=公开资源=非洞；判据不齐不出卡不出 finding。
+    """
+    if not settings.veteran_lane:
+        return 0
+    try:
+        from vulnclaw.core.veteran_digest import run_veteran_lane
+    except Exception as e:  # noqa: BLE001 - 模块缺失不阻断 extras
+        logger.warning(f"⚠️ [老手线] 模块加载失败: {e}")
+        return 0
+    try:
+        _cards, _findings = await run_veteran_lane(
+            self.target or "",
+            max_cards=int(settings.veteran_max_cards or 30))
+        for _f in _findings:
+            self._add_finding(_f)
+        if _cards:
+            logger.info(
+                f"🧠 [老手线] 假设卡 {_cards} 张 → 候选发现 {len(_findings)} 条（未验证，走复核）")
+        return len(_findings)
+    except Exception as e:  # noqa: BLE001 - 单线失败不阻断主流程
+        logger.warning(f"⚠️ [老手线] 执行异常: {e}")
+        return 0
+
+
 def _apply_ai_skip(
     engine_priority: dict,
     skip,
@@ -433,16 +553,7 @@ def _apply_ai_skip(
 ) -> List[str]:
     """把 AI 的 `skip_engines` **真正**应用（删除而非降分）—— 纯函数，便于测试。
 
-    背景（2026-09-17 修复）：原实现是 `engine_priority[eng] = max(1, priority - 5)`，
-    只把分数压低；但引擎全集由硬编码表决定、`top-3 + 轮换`算法仍可能把降分后的引擎
-    选进来 → **AI 实际无权删引擎**，与"AI 制定攻击计划"的设计意图不符
-    （这也是方案查证结论里点出的真实缺口）。
-
-    两条保护（防 AI 误判被放大成漏报）：
-      ① `p0_guard`（P0 核心引擎）**永不删**：给 AI 的 prompt 只包含前 20 个引擎，
-         信息不完整时最容易误判的恰恰是这些高频核心项；
-      ② 单次删除数不超过 `max_ratio`（默认 0.3）比例：AI 若把看得到的引擎全判为 skip，
-         覆盖面会直接崩塌 —— 宁可少删，不可漏测。
+    见 docs/records/incidents/2026-09-17-ai-skip-engines-not-applied.md —— 原实现只是降分 ⇒ `top-3 + 轮换`仍可能把降分后的引擎选进来，AI 实际无权删引擎。现改为**真删**并加两条保护：① P0 核心引擎永不删（AI 只看得到前 20 个，信息不完整）；② 单次删除数 ≤ max_ratio（默认 0.3），宁可少删不可漏测。
 
     Args:
         engine_priority: 引擎名 → 分数的可变字典（**原地修改**）。
@@ -506,16 +617,18 @@ def _collect_write_candidates(brief, target: str = ""):
         u = form.get("action") or form.get("url") or ""
         if isinstance(u, str) and u.startswith(("http://", "https://")):
             cands.append(u)
-    cands.extend(u for u in (brief or {}).get("crawled_endpoints", []) or []
-                 if isinstance(u, str) and u)
+    # 2026-09-21：兼容 dict 形态（竞态线原为 str-only 过滤 ⇒ 爬虫结果对它不可见）
+    cands.extend(
+        u for u in (endpoint_url(x) for x in (brief or {}).get("crawled_endpoints", []) or [])
+        if u)
     if target and str(target).startswith(("http://", "https://")):
         cands.insert(0, str(target))
 
     # 安全闸：白名单优先 + 资金类默认排除（竞态成功 = 真实业务/资金变动）
     allowlist = [s.strip() for s in str(
-        getattr(settings, "sequence_endpoint_allowlist", "") or "").split(",") if s.strip()]
-    allow_financial = bool(getattr(settings, "sequence_allow_financial", False))
-    allow_irreversible = bool(getattr(settings, "sequence_allow_irreversible", False))
+        settings.sequence_endpoint_allowlist or "").split(",") if s.strip()]
+    allow_financial = bool(settings.sequence_allow_financial)
+    allow_irreversible = bool(settings.sequence_allow_irreversible)
     financial = _re.compile(
         r"(?:pay|payment|transfer|withdraw|recharge|refund|提现|转账|支付|充值|退款)",
         _re.IGNORECASE,
@@ -543,7 +656,7 @@ async def _run_sequence_chain_line(self) -> int:
     默认关闭（settings.sequence_chain_enabled=False），仅在明确授权且
     接受副作用时开启。返回产出 finding 数。
     """
-    if not getattr(settings, "sequence_chain_enabled", False):
+    if not settings.sequence_chain_enabled:
         return 0
     try:
         from vulnclaw.engines.sequence_engines import SequenceChainEngine
@@ -555,10 +668,10 @@ async def _run_sequence_chain_line(self) -> int:
         cands = _collect_write_candidates(self._recon_brief or {}, self.target or "")
         if not cands:
             logger.info("ℹ️ [序列链] 无非幂等写操作候选端点，跳过")
-            _quota_log("sequence_chain", int(getattr(settings, "sequence_max_probes", 3) or 3),
+            _quota_log("sequence_chain", int(settings.sequence_max_probes or 3),
                        0, 0, note="no_candidates")
             return 0
-        budget = int(getattr(settings, "sequence_max_probes", 3) or 3)
+        budget = int(settings.sequence_max_probes or 3)
         made = 0
         probed = 0
         for url in cands[:budget]:
@@ -587,8 +700,10 @@ def _collect_probe_endpoints(brief, target: str = ""):
     只取真实观测端点（crawled_endpoints / forms action），证据优先。
     """
     eps = []
-    for u in (brief or {}).get("crawled_endpoints", []) or []:
-        if isinstance(u, str) and u.startswith(("http://", "https://")):
+    for _it in (brief or {}).get("crawled_endpoints", []) or []:
+        # 2026-09-21：兼容 dict 形态（探针线原为 str-only 过滤 ⇒ 爬虫结果对它不可见）
+        u = endpoint_url(_it)
+        if u.startswith(("http://", "https://")):
             eps.append(u)
     for form in (brief or {}).get("forms", []) or []:
         if not isinstance(form, dict):
@@ -615,7 +730,7 @@ async def _run_vulnspec_line(self) -> int:
     价值：覆盖老引擎够不到的注入位置（JSON / header / cookie / 路径段），
     并以"加声明不加代码"的方式覆盖 22 类漏洞。返回产出 finding 数。
     """
-    if not getattr(settings, "vulnspec_line_enabled", True):
+    if not settings.vulnspec_line_enabled:
         return 0
     try:
         from vulnclaw.core.attack_surface import spec_from_url
@@ -627,10 +742,10 @@ async def _run_vulnspec_line(self) -> int:
         eps = _collect_probe_endpoints(self._recon_brief or {}, self.target or "")
         if not eps:
             logger.info("ℹ️ [声明线] 无候选端点，跳过")
-            _quota_log("vulnspec", int(getattr(settings, "vulnspec_max_endpoints", 10) or 10),
+            _quota_log("vulnspec", int(settings.vulnspec_max_endpoints or 10),
                        0, 0, note="no_candidates")
             return 0
-        budget = int(getattr(settings, "vulnspec_max_endpoints", 10) or 10)
+        budget = int(settings.vulnspec_max_endpoints or 10)
         runner = SpecRunner()
         made = 0
         probed = 0
@@ -658,7 +773,7 @@ async def _run_metamorphic_line(self) -> int:
     只读元规则（ID 越权候选）随开关默认执行；金额篡改 / 重放等会改变业务状态的
     规则由 `metamorphic_allow_state_changing` 另行控制（默认关闭）。
     """
-    if not getattr(settings, "metamorphic_line_enabled", True):
+    if not settings.metamorphic_line_enabled:
         return 0
     try:
         from vulnclaw.core.attack_surface import spec_from_url
@@ -670,10 +785,10 @@ async def _run_metamorphic_line(self) -> int:
         eps = _collect_probe_endpoints(self._recon_brief or {}, self.target or "")
         if not eps:
             logger.info("ℹ️ [元规则线] 无候选端点，跳过")
-            _quota_log("metamorphic", int(getattr(settings, "metamorphic_max_endpoints", 10) or 10),
+            _quota_log("metamorphic", int(settings.metamorphic_max_endpoints or 10),
                        0, 0, note="no_candidates")
             return 0
-        budget = int(getattr(settings, "metamorphic_max_endpoints", 10) or 10)
+        budget = int(settings.metamorphic_max_endpoints or 10)
         engine = MetamorphicEngine()
         made = 0
         probed = 0
@@ -697,15 +812,15 @@ async def _run_metamorphic_line(self) -> int:
 
 async def _run_nuclei_community_line(self) -> int:
     """C 方案社区线：Nuclei 社区模板通用检测（主域根 + 端点预算）。返回产出 finding 数。"""
-    if not getattr(settings, "nuclei_community_line", True):
+    if not settings.nuclei_community_line:
         logger.info("ℹ️ [Nuclei社区线] 已关闭（NUCLEI_COMMUNITY_LINE=false）")
         return 0
     try:
         from vulnclaw.modules.vuln_scanner import run_nuclei_community_line, verify_nuclei_with_ai_async
-        severity = str(getattr(settings, "nuclei_line_severity", "critical,high") or "critical,high")
-        timeout = int(getattr(settings, "nuclei_line_timeout", 180) or 180)
-        budget = int(getattr(settings, "nuclei_line_endpoint_budget", 10) or 0)
-        min_tpl = int(getattr(settings, "nuclei_line_min_templates", 300) or 300)
+        severity = str(settings.nuclei_line_severity or "critical,high")
+        timeout = int(settings.nuclei_line_timeout or 180)
+        budget = int(settings.nuclei_line_endpoint_budget or 0)
+        min_tpl = int(settings.nuclei_line_min_templates or 300)
         logger.info("🧬 [Nuclei社区线] 通用检测外置：模板扫描启动（社区检测线）")
         results = await run_nuclei_community_line(
             self.target, self._recon_brief or {},
@@ -753,7 +868,7 @@ async def _check_default_creds(self):
             self.session,
             self._recon_brief.get("tech_stack", []),
             timeout=10,
-            max_attempts=20
+            max_attempts=settings.taskgen_max_attempts
         )
         for c in creds:
             self._add_finding(c)
@@ -765,7 +880,7 @@ async def _generate_tasks(self):
     logger.info("🔎 [总指挥] 生成任务...")
     # 任务膨胀控制（2026-09-06 第1点）：生成侧总上限，超出截断端点级/参数挖掘尾部，
     # 保留参数级/api/js/global 核心与 B 段前部高价值端点。0=不限制（兼容旧行为）。
-    _total_cap = int(getattr(settings, "max_total_tasks", 0) or 0)
+    _total_cap = int(settings.max_total_tasks or 0)
     # 分段预算（2026-09-07 大站修复）：端点级(B)独立额度，不被参数级/参数挖掘挤爆。
     # 大站爬出的真实端点必须获得检测机会：B 额度 = max(全局上限, 端点量×单端点引擎数×2)，
     # 防爆上限 2000（仍受 max_scan_time 与任务消费自然收敛）。参数级/参数挖掘保持全局口径。
@@ -785,6 +900,30 @@ async def _generate_tasks(self):
     if not all_params:
         all_params = ["id", "page", "user", "file", "q", "s", "cat", "product", "order", "view"]
     all_params = cap(all_params, settings.max_url_params)
+    # 2026-09-22：参数名卫生闸门（**第三个来源**）——url_params/forms/burp_params 是参数级
+    # 主循环的直接来源，此前未过闸门（前两处闸门分别落在 _params_from_endpoint_query 与
+    # phases_recon.backfill_param_mining），实测队列里仍有 ~19% 的参数是模板片段
+    # （`<%- id %>`）或 HTML 实体残留（`amp;xxx`）。每个垃圾参数 = 一个任务 × 90s 超时
+    # ⇒ 纯白烧且必然误报。兜底：全被判非法时退化回默认字典，保持"无参数不空转"语义。
+    from vulnclaw.core.utils import normalize_param_name as _npn
+    _pp_before = len(all_params)
+    _pp_clean: List[str] = []
+    _pp_seen: set = set()
+    for _p in all_params:
+        _c = _npn(str(_p or ""))
+        if not _c or _c in _pp_seen:
+            continue
+        _pp_seen.add(_c)
+        _pp_clean.append(_c)
+    if len(_pp_clean) != _pp_before:
+        logger.info(
+            f"   🧹 [参数闸门] 参数级候选 {_pp_before} → {len(_pp_clean)}"
+            f"（剔除 {_pp_before - len(_pp_clean)} 个模板片段/非法参数名）"
+        )
+    if _pp_clean:
+        all_params = _pp_clean
+    elif _pp_before:
+        all_params = ["id", "page", "user", "file", "q", "s", "cat", "product", "order", "view"]
     # A3.2: 目标画像增量——加载上次画像，未变资产相关任务不入队（只测变化面）
     # 兜底默认实现：增量关闭/画像不可用时，任何资产一律视为“已变化”→ 全量不跳过。
     def _a32_never_unchanged(*_args, **_kwargs):
@@ -796,7 +935,7 @@ async def _generate_tasks(self):
     _a32_assets = {}
     _a32_target_unchanged = False
     self._a32_skipped = 0
-    if getattr(settings, "incremental_scan", False):
+    if settings.incremental_scan:
         try:
             from vulnclaw.core_modules.asset_profile import (
                 crawl_asset_unchanged as crawl_asset_unchanged,
@@ -811,7 +950,7 @@ async def _generate_tasks(self):
             )
             _a32_prev = load_prev_profile(self.target)
             if _a32_prev and not profile_expired(
-                _a32_prev, float(getattr(settings, "asset_profile_ttl_hours", 168.0))
+                _a32_prev, float(settings.asset_profile_ttl_hours)
             ):
                 _a32_assets = _a32_prev.get("assets") or {}
                 _a32_target_unchanged = _a32_prev.get("surface_fp") == surface_fp(self._recon_brief)
@@ -885,7 +1024,7 @@ async def _generate_tasks(self):
         "parsing_shadow": 6,
     }
     # SP27: 指令重点(focus)提升对应引擎优先级（--instruction 直写账号密码时可顺带指定重点）
-    _ins_ctx = getattr(settings, "instruction_context", None)
+    _ins_ctx = settings.instruction_context
     if _ins_ctx:
         if _ins_ctx.focus:
             _fc = " ".join(str(x).lower() for x in _ins_ctx.focus)
@@ -911,7 +1050,7 @@ async def _generate_tasks(self):
     intel_hints = [str(h).lower() for h in (intel.get("service_hints") or [])]
     intel_ports = set(intel.get("ports") or [])
     intel_vuln_count = len(intel.get("vulns") or [])
-    if getattr(settings, "tci_adaptive_planning", True) and (intel_hints or intel_ports):
+    if settings.tci_adaptive_planning and (intel_hints or intel_ports):
         def _bump(engine: str, delta: int, cap: int = 10) -> None:
             engine_priority[engine] = min(cap, engine_priority.get(engine, 5) + delta)
         if intel_ports & {3306, 5432, 1433, 1521, 27017} or any(
@@ -964,9 +1103,20 @@ async def _generate_tasks(self):
     # （参数少时 top3+轮换轮不完尾部引擎，实测 8766 靶机 67/81 引擎 never_ran）。
     covered_engines = set()
     # B: 业务流建模/竞争条件总开关——关闭时从引擎池移除 business_logic/race_condition
-    if not getattr(settings, "business_flow_modeling", True):
+    if not settings.business_flow_modeling:
         engine_priority.pop("business_logic", None)
         engine_priority.pop("race_condition", None)
+    # 2026-09-24：扫描模式引擎白名单收口 —— profile.engines 此前只影响成本估算/预算/深度，
+    # 而参数级池是上面的硬编码字典 ⇒ --profile X 照样全量跑（实测 burp-led 下
+    # ssti/crlf/el_injection 全在执行）。在所有派生路径之前按白名单一次性裁掉池外引擎；
+    # 下方轮换/爬虫补测/参数挖掘/覆盖兜底均以本池为唯一来源，一处收口全局生效。
+    _prof_allow = engine_allowlist_for(self)
+    if _prof_allow is not None:
+        _dropped = sorted(set(engine_priority) - _prof_allow)
+        engine_priority = {k: v for k, v in engine_priority.items() if k in _prof_allow}
+        logger.info(
+            f"   [模式] 引擎白名单生效：参数级池保留 {len(engine_priority)} 个，裁掉 {_dropped}"
+        )
     for param in all_params:
         if _a32_target_unchanged:
             self._a32_skipped += 1
@@ -986,7 +1136,7 @@ async def _generate_tasks(self):
             priority = base_priority
             if is_business and engine_name == "business_logic":
                 priority = 10
-            if getattr(settings, "tci_adaptive_planning", True):
+            if settings.tci_adaptive_planning:
                 if 'java' in tech_lower and engine_name in ['el_injection', 'xxe']:
                     priority += 2
                 if 'php' in tech_lower and engine_name in ['lfi', 'ssti']:
@@ -1007,7 +1157,7 @@ async def _generate_tasks(self):
         if remaining_engines:
             _remain_n = len(remaining_engines)
             _params_n = max(1, len(all_params))
-            _max_extra = int(getattr(settings, "max_extra_engines_per_param", 3) or 3)
+            _max_extra = int(settings.max_extra_engines_per_param or 3)
             _k = max(1, min(_max_extra, -(-_remain_n // _params_n)))  # ceil 除法
             for _i in range(_k):
                 _eng = remaining_engines[(rotation_offset + _i) % _remain_n][0]
@@ -1068,12 +1218,12 @@ async def _generate_tasks(self):
         _pool.discard("")
         uncovered = [e for e in sorted(_pool) if e not in covered_engines]
         # 默认 20：小目标上无条件补满会让请求量翻倍（保守优先，需要全量补齐时设 0）
-        _fb_max = int(getattr(settings, "coverage_fallback_max", 20) or 0)
+        _fb_max = int(settings.coverage_fallback_max or 0)
         if _fb_max:
             uncovered = uncovered[:_fb_max]
         if uncovered:
             _fb_param = all_params[0] if all_params else "id"
-            _fb_chunk = max(1, int(getattr(settings, "coverage_fallback_chunk", 4) or 4))
+            _fb_chunk = max(1, int(settings.coverage_fallback_chunk or 4))
             _fb_added = 0
             for _i in range(0, len(uncovered), _fb_chunk):
                 _grp = uncovered[_i:_i + _fb_chunk]
@@ -1138,6 +1288,8 @@ async def _generate_tasks(self):
             continue
         if api.startswith('/'):
             full_api = self.target.rstrip('/') + api
+            if not _scope_allowed(full_api):
+                continue  # 2026-09-22：越界域在 taskgen 拦截（修复3）
             task_data = {
                 "type": "api_check",
                 "engine": "graphql" if '/graphql' in api else "sqli",
@@ -1152,6 +1304,32 @@ async def _generate_tasks(self):
                 task_data["signed_url"] = _signed
             await self.task_queue.add_task(task_data, 8)
             tasks_added += 1
+    # 跨来源端点去重（缺口1，2026-09-19）：js_endpoints 与 crawled_endpoints 常含同一 URL
+    # （SPA 典型）→ 此前两循环各扫一次。做法：先对 JS 端点做一遍轻量预扫描，得到
+    # 「归一化 target -> JS 侧推得的参数名」提示表；JS 任务本身**延迟**到爬虫循环之后入队，
+    # 以便用「爬虫侧实际覆盖到的 target」判去重（爬虫侧无参时用提示表补全参数，参数不丢）。
+    _js_pending: List[tuple] = []   # (task_data, 归一化 target, priority)
+    _js_param_hints: dict = {}      # 归一化 target -> set(参数名)
+    _crawl_norms: set = set()       # 爬虫侧**实际产出任务**的归一化 target
+    for _js_api in cap(self._recon_brief.get("js_endpoints", []), settings.max_js_endpoints):
+        if not isinstance(_js_api, str) or not _js_api:
+            continue
+        if _js_api.startswith('http'):
+            _jscan_url = _js_api
+        elif _js_api.startswith('/'):
+            _jscan_url = self.target.rstrip('/') + _js_api
+        else:
+            continue
+        if _is_static_resource_url(_jscan_url):
+            continue
+        if not _scope_allowed(_jscan_url):
+            continue  # 2026-09-22：越界域在 taskgen 拦截（修复3），不再白烧队列位
+        _jscan_norm = _normalize_endpoint_target(_jscan_url.split('?')[0])
+        if not _jscan_norm:
+            continue
+        _js_param_hints.setdefault(_jscan_norm, set()).update(
+            _p for _p in _params_from_endpoint_query(_jscan_url) if _p
+        )
     for js_api in cap(self._recon_brief.get("js_endpoints", []), settings.max_js_endpoints):
         if not isinstance(js_api, str) or not js_api:
             continue
@@ -1167,9 +1345,12 @@ async def _generate_tasks(self):
         if _is_static_resource_url(full_api):
             static_skipped += 1
             continue
+        if not _scope_allowed(full_api):
+            continue  # 2026-09-22：越界域在 taskgen 拦截（修复3）
         # 从端点自身 query 派生参数（修复 /xss?s=hello 的 s 永不被探测）；无 query 退化为 id
-        _jq = full_api.split('?', 1)[1] if '?' in full_api else ''
-        _jparams = [p.split('=')[0] for p in _jq.split('&') if '=' in p] or ["id"]
+        _jparams = _params_from_endpoint_query(full_api)
+        _jtarget = full_api.split('?')[0]
+        _jnorm = _normalize_endpoint_target(_jtarget)
         _jl = full_api.lower()
         if '/api' in _jl or '/graphql' in _jl or re.search(r'/sqli|/sql|/inject', _jl):
             _jengine = "sqli"
@@ -1183,17 +1364,16 @@ async def _generate_tasks(self):
             task_data = {
                 "type": "api_check",
                 "engine": _jengine,
-                "target": full_api.split('?')[0],
+                "target": _jtarget,
                 "param": _jp,
                 "priority": 7,
                 "payload_limit": 8,
                 "created_at": time.time()
             }
-            _signed = _signer_augment(full_api.split('?')[0])
+            _signed = _signer_augment(_jtarget)
             if _signed:
                 task_data["signed_url"] = _signed
-            await self.task_queue.add_task(task_data, 7)
-            tasks_added += 1
+            _js_pending.append((task_data, _jnorm, 7))
     # B: 同源链接爬虫发现的端点 → 喂进引擎循环（target=端点URL，param=端点自带参数）
     _crawled = self._recon_brief.get("crawled_endpoints", []) or []
     if not _crawled:
@@ -1213,20 +1393,67 @@ async def _generate_tasks(self):
                 )
             if _c2:
                 _crawled = [{"url": u, "params": sorted(p)} for u, p in _c2.items()]
-                self._recon_brief["crawled_endpoints"] = _crawled  # 回填 brief 供 extras 等消费
-                logger.info(f"   [TaskGen] 裸会话补爬成功: {len(_crawled)} 个端点已入端点级任务流")
+                # 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 原为**整体赋值**回填，会把 Burp 历史吸收（recon 阶段）已入池的端点整个覆盖掉。改为合并回填。
+                _before_n = len(self._recon_brief.get("crawled_endpoints") or [])
+                self._recon_brief["crawled_endpoints"] = merge_endpoints(
+                    self._recon_brief.get("crawled_endpoints"), _crawled)
+                logger.info(
+                    f"   [TaskGen] 裸会话补爬成功: {len(_crawled)} 个端点已入端点级任务流"
+                    f"（端点池 {_before_n} → {len(self._recon_brief['crawled_endpoints'])}）")
         except Exception as _ce:  # noqa: BLE001
             logger.warning(f"   [TaskGen] 裸会话补爬失败（继续无端点级任务）: {_ce}")
+    # 2026-09-22（用户质疑"爬虫是否爬了大量相似信息 / 这怎么处理"）：**同内容端点折叠**。
+    # 端点池只做 URL 级去重（crawl_key/endpoint_key），而实测本站大量路径返回**同一份
+    # SPA 骨架**（catch-all 基线即实证：不同路径响应逐字节一致）⇒ 对每个端点都跑
+    # 85 个引擎 = 对同一 body 重复检测。规则（保守）：
+    #   · 只归并**指纹完全一致**（body sha256 相同）的端点；
+    #   · 每组的**代表端点仍跑全量引擎**；
+    #   · 非代表端点**降级**为 `_HEADER_ONLY_ENGINES`（头部/协议类，与 body 无关）；
+    #   · 取不到指纹（非 200/非 HTML/超时）的端点**不折叠**（fail-open）。
+    _fold_to_rep: dict = {}
+    try:
+        if bool(int(settings.content_fold_enable or 0)):
+            from vulnclaw.core.catch_all import (
+                fingerprint_urls, fold_plan, same_content_groups,
+            )
+            _urls_for_fp = []
+            for _it0 in cap(_crawled, settings.max_crawl_endpoints):
+                _u0 = _it0.get("url") if isinstance(_it0, dict) else _it0
+                if _u0:
+                    _urls_for_fp.append(str(_u0).split('?')[0])
+            _fp = await fingerprint_urls(
+                sorted(set(_urls_for_fp)),
+                session=getattr(self, "session", None),
+                limit=int(settings.content_fold_probe_max or 48),
+            )
+            _fold_to_rep = fold_plan(same_content_groups(_fp))
+            if _fold_to_rep:
+                logger.info(
+                    "🔬 [内容折叠] %s 个端点与其代表端点**内容完全一致** → 降级为头部级检查"
+                    "（代表端点仍跑全量引擎；取不到指纹的端点不折叠）",
+                    len(_fold_to_rep),
+                )
+    except Exception as _fe:  # noqa: BLE001 - 折叠失败绝不影响任务生成
+        logger.debug(f"   [内容折叠] 跳过: {_fe}")
+
     for _item in cap(_crawled, settings.max_crawl_endpoints):
         _ep_url = _item.get("url") if isinstance(_item, dict) else _item
         _ep_params = _item.get("params") if isinstance(_item, dict) else None
         if not _ep_url or _is_static_resource_url(_ep_url):
             continue
+        if not _scope_allowed(str(_ep_url)):
+            continue  # 2026-09-22：越界域在 taskgen 拦截（修复3）
         _etarget = _ep_url.split('?')[0]  # 去掉 query，由 param 注入（避免 query 重复）
         _ep_params = [p for p in (_ep_params or []) if p and isinstance(p, str)]
+        _norm = _normalize_endpoint_target(_etarget)
         if _a32_target_unchanged or crawl_asset_unchanged(_a32_assets, _ep_url, _ep_params):
             self._a32_skipped += 1
             continue
+        if _norm and not _ep_params and _norm in _js_param_hints:
+            # 跨来源去重前置（缺口1）：同一 target 的 JS 侧已推得参数名 → 补到爬虫侧，
+            # 避免落入下面「无参端点覆盖」分支变成只发引擎映射任务（参数级检测丢失）。
+            _ep_params = sorted(_js_param_hints[_norm])
+            logger.debug(f"   [跨来源去重] 爬虫端点 {_etarget} 参数由 JS 侧补全: {_ep_params}")
         if not _ep_params:
             # 无参端点覆盖（线1.3）：不造默认 "id" 参数，按路径特征映射目标级引擎任务
             _el0 = _etarget.lower()
@@ -1237,7 +1464,7 @@ async def _generate_tasks(self):
                 _mapped_engine = "idor"
             elif re.search(r'/admin|/manage|/console', _el0):
                 _mapped_engine = "weak_credential"
-            elif re.search(r'/ssrf|/fetch|/proxy', _el0):
+            elif re.search(r'/ssrf|/fetch|/proxy', _el0) and "ssrf" in engine_priority:
                 # SSRF 型无参端点覆盖：侦察未抓到 url 参数时，补发 url 参数探测任务，
                 # 由 SSRF 引擎 _is_ssrf_param 对 url 放行（防 /ssrf 整轮零任务）
                 await self.task_queue.add_task({
@@ -1251,7 +1478,9 @@ async def _generate_tasks(self):
                     "source": "crawl_noparam_ssrf",
                 }, engine_priority.get("ssrf", 7))
                 tasks_added += 1
-            if _mapped_engine:
+                if _norm:
+                    _crawl_norms.add(_norm)  # 该 target 已由爬虫侧覆盖 → JS 侧同 target 任务可去重
+            if _mapped_engine and (_prof_allow is None or _mapped_engine in _prof_allow):
                 await self.task_queue.add_task({
                     "type": "global_scan",
                     "engine": _mapped_engine,
@@ -1262,7 +1491,16 @@ async def _generate_tasks(self):
                     "source": "crawl_noparam",
                 }, engine_priority.get(_mapped_engine, 8))
                 tasks_added += 1
+                if _norm:
+                    _crawl_norms.add(_norm)
             continue
+        # 2026-09-22（第五个漏点）：端点池 dict 的 params 名单直接进任务 —— 池写入侧
+        # merge_endpoints 只挡模板 URL、不清洗 params 名单 ⇒ 池内历史垃圾参数名
+        # （`<%- x %>` / `amp;xxx`）经 source=crawl 任务复活进队列。
+        _ep_params = [
+            _npn(str(_p0 or "")) for _p0 in (_ep_params or [])
+        ]
+        _ep_params = [_p0 for _p0 in _ep_params if _p0]
         _test_params = cap(_ep_params, settings.max_test_params_per_endpoint) or ["id"]
         _el = _etarget.lower()
         _hint = []
@@ -1295,6 +1533,12 @@ async def _generate_tasks(self):
             if _remain:
                 _sel.append(_remain[self._rotation_offset % len(_remain)])
                 self._rotation_offset += 1
+            # 2026-09-22：同内容端点降级 —— 非代表端点只保留"与 body 无关"的检查
+            # （参数注入/反射/模板类在**相同 body** 上跑是纯重复劳动；代表端点已覆盖）。
+            if _fold_to_rep.get(_etarget):
+                _sel = [e for e in _sel if e in _HEADER_ONLY_ENGINES]
+                if not _sel:
+                    continue
             task_data = {
                 "type": "engine_bundle",
                 "engines": _sel,
@@ -1307,18 +1551,38 @@ async def _generate_tasks(self):
             }
             await self.task_queue.add_task(task_data, task_data["priority"])
             tasks_added += 1
+            if _norm:
+                _crawl_norms.add(_norm)
             if _cap_b and tasks_added >= _cap_b:
                 logger.warning(f"   [任务上限] 端点级任务截断（额度 {_cap_b}，保留前序端点）")
                 break
+    # 跨来源端点去重 flush（缺口1）：JS 端点任务延迟至此入队——归一化 target 已被爬虫侧
+    # engine_bundle（引擎面更宽，含 sqli/xss）实际覆盖者跳过，杜绝同一 URL 被
+    # api_check 与 engine_bundle 两套引擎各扫一次（SPA 场景两来源大量重叠）。
+    # 注：只对**真正产出任务**的爬虫 target 去重（A3.2 跳过/无参且无引擎映射/cap 截断者
+    # 不计入 _crawl_norms），否则会把 JS 侧任务也一起丢掉 = 白丢覆盖。
+    _js_dedup_skipped = 0
+    for _js_task, _js_norm, _js_pri in _js_pending:
+        if _js_norm and _js_norm in _crawl_norms:
+            _js_dedup_skipped += 1
+            continue
+        await self.task_queue.add_task(_js_task, _js_pri)
+        tasks_added += 1
+    if _js_dedup_skipped:
+        logger.info(
+            f"   🔗 [跨来源去重] 跳过 {_js_dedup_skipped} 条 JS 端点任务"
+            f"（同 URL 已由爬虫端点级 bundle 覆盖；本轮爬虫覆盖端点 {len(_crawl_norms)} 个，"
+            f"JS 延迟入队 {len(_js_pending)} 条）"
+        )
     # C: param_mining（B 侧 recon.py 写入的 D3.5 参数挖掘结果）-> 参数池补测
-    if getattr(settings, "scan_param_mining", True):
+    if settings.scan_param_mining:
         _pmined = self._recon_brief.get("param_mining", []) or []
         _pm_seen = set()
         # 跨靶场隔离（先过滤后截断）：池为全局累积，仅消费与本次扫描目标同源条目，
         # 避免外域残留占满 max_param_mining 配额把真实同源条目挤掉（fail-closed）。
         _pm_scan_tgt = getattr(self, "target", "")
         _pm_kept = 0
-        _pm_cap = int(getattr(settings, "max_param_mining", 0) or 0)
+        _pm_cap = int(settings.max_param_mining or 0)
         for _item in _pmined:
             _pu = _item.get("url") if isinstance(_item, dict) else None
             _pp = _item.get("param") if isinstance(_item, dict) else None
@@ -1332,6 +1596,17 @@ async def _generate_tasks(self):
             _pm_kept += 1
             _pm_target = _pu.split('?')[0]
             _pm_param = str(_pp)
+            # 2026-09-22（第四个漏点，消费侧）：参数池是**持久全局文件**，回灌侧闸门
+            # （backfill_param_mining）只过滤新写入，池里**历史垃圾条目**（模板片段
+            # `<%- year %>`、实体残留 `amp;xxx`）会经 brief.param_mining 复活进队列 ——
+            # 实测本轮 attack 队列仍有 `<%- year %>` 且 🧹 日志未触发（说明 all_params
+            # 干净、垃圾全从这条路径进来）。消费侧必须再过同一道闸。
+            from vulnclaw.core.utils import normalize_param_name as _pm_npn
+            _pm_param = _pm_npn(_pm_param)
+            if not _pm_param:
+                _pm_bad_n = getattr(self, "_pm_bad_n", 0) + 1
+                self._pm_bad_n = _pm_bad_n
+                continue
             if _a32_target_unchanged or crawl_asset_unchanged(_a32_assets, _pu, [_pm_param]):
                 self._a32_skipped += 1
                 continue
@@ -1364,10 +1639,13 @@ async def _generate_tasks(self):
         logger.info(f"   🗑️ [静态资源过滤] 源头丢弃 {static_skipped} 个静态资源 URL")
     if _pm_foreign:
         logger.info(f"   🧭 [参数池隔离] 丢弃 {_pm_foreign} 个非本次目标（跨靶场残留）条目")
+    _pm_bad_n = int(getattr(self, "_pm_bad_n", 0) or 0)
+    if _pm_bad_n:
+        logger.info(f"   🧹 [参数闸门·消费侧] 丢弃 {_pm_bad_n} 个模板片段/非法参数名（池内历史垃圾）")
     if self._a32_skipped:
         logger.info(
             f"   🗃️ [A3.2] 增量扫描：跳过未变资产相关任务 {self._a32_skipped} 个"
-            f"（画像 TTL {getattr(settings, 'asset_profile_ttl_hours', 168.0)}h，二次扫描只测变化面）"
+            f"（画像 TTL {settings.asset_profile_ttl_hours}h，二次扫描只测变化面）"
         )
     global_engines = [
         "api_version_diff", "request_smuggling", "http2_ws",
@@ -1382,6 +1660,14 @@ async def _generate_tasks(self):
         "nacos_exposure", "solr_exposure", "confluence_exposure",
         "deep_chimera", "parsing_shadow", "state_chain", "llm_injection",
         "llm_agent_injection",
+        # 2026-10-03 显式登记：以下 7 个原先**不在任何静态调度池**，只靠下方 P0-3 的
+        # 「可达性自检自动兜底」才进目标级池 ⇒ 兜底一旦被 except 吞掉（`get_all_engines()`
+        # 异常时只打 debug 日志）它们会**静默不调度**，而基准直接驱动引擎、发现不了。
+        # 实测（AST 扫全仓）：87 个注册引擎里静态未入池的正是这 7 个 + `_known_unscheduled`
+        # 的 2 个（graphql_introspection / symbolic_logic，由其它引擎内部承接、不独立调度）。
+        # 显式登记与原兜底**结果等价**（兜底同样在白名单过滤之前入池），但不再承重。
+        "dom_clobbering", "exposure_fingerprint", "subdomain_takeover",
+        "metamorphic", "sequence_chain", "stored_tracker", "idor_dual_session",
     ]
     # P0-3：可达性自检——以 scanner 实际加载的引擎集（_ENGINE_MAP，按 name 索引）为权威，
     # 未进入任一调度池（engine_priority 参数级 / global_engines 目标级）者自动兜底入
@@ -1405,7 +1691,19 @@ async def _generate_tasks(self):
             )
             global_engines = list(global_engines) + _unreached
     except Exception as _re_exc:  # noqa: BLE001 - 引擎集不可用时跳过自检，不影响调度
-        logger.debug(f"[engines] 可达性自检跳过（引擎集不可用）: {_re_exc}")
+        # 2026-10-03 由 debug 提为 warning：自检被跳过意味着"兜底入池"这条保底失效
+        # （未显式登记的引擎会静默不调度），属**能力静默丢失**，不能只留在 debug 里。
+        logger.warning(
+            "[engines] 可达性自检跳过（引擎集不可用）：%s；"
+            "未显式登记的引擎将不会被自动兜底入池，请确认 engine_priority/global_engines 是否完整",
+            _re_exc,
+        )
+    # 2026-09-24：目标级（global）引擎同样受模式白名单约束（含 _unreached 兜底入池的引擎）
+    if _prof_allow is not None:
+        _g_dropped = sorted(set(global_engines) - _prof_allow)
+        global_engines = [e for e in global_engines if e in _prof_allow]
+        if _g_dropped:
+            logger.info(f"   [模式] 目标级引擎池裁掉白名单外引擎: {_g_dropped}")
     for engine_name in global_engines:
         # 修复：info_leak 扫描路径数提升至 150
         if engine_name == "info_leak":
@@ -1414,7 +1712,7 @@ async def _generate_tasks(self):
                 "engine": engine_name,
                 "target": self.target,
                 "priority": 6,
-                "max_paths": 150  # 修复：增加路径数
+                "max_paths": settings.max_paths  # 2026-10-03：150 硬编码 → settings（此前字段零消费，.env 的 MAX_PATHS 完全无效）
             }, priority=6)
         else:
             await self.task_queue.add_task({
@@ -1428,7 +1726,7 @@ async def _generate_tasks(self):
     # 子域资产级任务（2026-09-07）：recon 发现的子域进入引擎任务池，弥合大站"子域零消费"漏洞。
     # 每个子域派发轻量全局引擎子集（scan 型、根路径探测）；数量按 max_subdomain_targets 分摊预算，
     # 并遵守 max_total_tasks 总上限截断（与端点级/参数挖掘段口径一致）。
-    if getattr(settings, "enable_subdomain_taskgen", True):
+    if settings.enable_subdomain_taskgen:
         # 优先消费存活资产（recon 存活探测结果），空则回退全量子域，避免打死域发探测
         _subdomains = (
             self._recon_brief.get("alive_assets")
@@ -1470,7 +1768,7 @@ async def _generate_tasks(self):
                     continue
                 _sub_targets.append(_h)
             _sub_targets = list(dict.fromkeys(_sub_targets))  # 保序去重
-            _cap_subs = int(getattr(settings, "max_subdomain_targets", 10) or 0)
+            _cap_subs = int(settings.max_subdomain_targets or 0)
             if _cap_subs and len(_sub_targets) > _cap_subs:
                 logger.info(
                     f"   [子域任务] 发现 {len(_sub_targets)} 个子域，按 max_subdomain_targets={_cap_subs} "
@@ -1521,7 +1819,7 @@ async def _ai_tactical_assessment(self, engine_priority: dict) -> None:
     都静默降级回原硬编码优先级，绝不阻断任务生成。
     由扫描开关 settings.ai_tactical_assessment 控制（默认开）。
     """
-    if not getattr(settings, "ai_tactical_assessment", True):
+    if not settings.ai_tactical_assessment:
         return
     try:
         from vulnclaw.ai.core import get_llm_client
@@ -1592,8 +1890,7 @@ async def _ai_tactical_assessment(self, engine_priority: dict) -> None:
         skip = data.get("skip_engines", []) or []
         boost = data.get("boost_engines", {}) or {}
         reason = data.get("reasoning", "")
-        # 2026-09-17 修复：`skip_engines` 从"只降分"改为**真删**（逻辑见
-        # 模块级纯函数 `_apply_ai_skip`：P0 永不删 + 跳过比例上限，便于单测）。
+        # 见 docs/records/incidents/2026-09-17-ai-skip-engines-not-applied.md —— `skip_engines` 从"只降分"改为**真删**（逻辑见模块级纯函数 `_apply_ai_skip`：P0 永不删 + 跳过比例上限，便于单测）。
         _p0_guard = set()
         try:
             from vulnclaw.core.scan_profiles import PRIORITY_P0
@@ -1604,7 +1901,7 @@ async def _ai_tactical_assessment(self, engine_priority: dict) -> None:
             engine_priority,
             skip,
             p0_guard=_p0_guard,
-            max_ratio=getattr(settings, "ai_skip_max_ratio", 0.3),
+            max_ratio=settings.ai_skip_max_ratio,
         )
         if _skipped:
             self._ai_skipped_engines = _skipped
@@ -1863,7 +2160,7 @@ async def _inject_task_memory_hints(self):
     memory_boost（0-1）。查询失败 / 空库 / 开关关闭一律静默跳过，绝不抛错、
     绝不改变既有任务结构。
     """
-    if not getattr(settings, "scan_memory_enabled", True):
+    if not settings.scan_memory_enabled:
         return
     try:
         memory = getattr(self, "memory", None)
@@ -1875,7 +2172,7 @@ async def _inject_task_memory_hints(self):
         brief = getattr(self, "_recon_brief", None)
         tech_stack = brief.get("tech_stack", []) if isinstance(brief, dict) else []
         query = f"{target} {' '.join(str(t) for t in tech_stack[:5])}".strip()
-        topk = int(getattr(settings, "memory_recall_topk", 8))
+        topk = int(settings.memory_recall_topk)
         recalled = await memory.recall(query, n_results=topk)
         if not recalled:
             return
@@ -1965,7 +2262,7 @@ async def _inject_three_layer_plan(self):
         logger.debug(f"[ThreeLayer] 战略层注入失败（不影响任务生成）: {exc}")
 
 
-__all__ = ['_check_default_creds', '_ai_tactical_assessment', '_gen_cve_task', '_generate_tasks', '_collect_idor_candidates', '_inject_task_memory_hints', '_run_idor_dual_session_line', '_run_invariant_diff_line', '_run_nuclei_community_line', '_run_sequence_chain_line', '_collect_write_candidates',
+__all__ = ['_check_default_creds', '_ai_tactical_assessment', '_gen_cve_task', '_generate_tasks', '_collect_idor_candidates', '_inject_task_memory_hints', '_run_idor_dual_session_line', '_run_invariant_diff_line', '_run_nuclei_community_line', '_run_sequence_chain_line', '_run_veteran_digest_line', '_collect_write_candidates',
                  '_run_vulnspec_line', '_run_metamorphic_line', '_collect_probe_endpoints',
                  '_run_playbook_line', '_run_symbolic_line', '_run_chain_planner_line', '_scan_idor']
 

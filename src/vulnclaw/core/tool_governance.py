@@ -344,9 +344,9 @@ class ToolGovernance:
         而 docker 不可用时是**静默降级 local**（只有一条 warning）—— 使用者很容易以为
         "危险模式有隔离"，实际没有。本方法把真实状态摊开。
         """
-        enabled = bool(getattr(settings, "sandbox_enabled", False))
-        backend = str(getattr(settings, "sandbox_backend", "local") or "local")
-        danger = str(getattr(settings, "dangerous_mode", "deny") or "deny").strip().lower()
+        enabled = bool(settings.sandbox_enabled)
+        backend = str(settings.sandbox_backend or "local")
+        danger = str(settings.dangerous_mode or "deny").strip().lower()
         docker_ok: Optional[bool]
         try:
             import docker  # noqa: F401

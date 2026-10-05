@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from vulnclaw.core.audit_receipt import build_receipt_chain, verify_receipt_chain
+from vulnclaw.core.finding_schema import _has_native_verification_signal, oob_signals
 from vulnclaw.core.logger import logger
 
 GATEWAY_VERSION = "1.0.0"
@@ -630,8 +631,6 @@ def score_confidence(f: dict) -> int:
         score += 25
     if f.get("rule_hit"):
         score += 40
-    if int(f.get("corroboration") or 1) > 1:
-        score += 10
     if f.get("probe_confirmed"):
         score += 20
     if f.get("llm_gate_reject"):
@@ -649,15 +648,43 @@ def score_confidence(f: dict) -> int:
     return max(0, min(100, int(score)))
 
 
+def _verification_blocked(f: dict) -> bool:
+    """两道硬约束是否命中（命中 ⇒ ``status_of`` 不得给 verified）。
+
+    见 ``docs/records/incidents/2026-09-20-oob-pending-not-verified.md``：前两套口径
+    （G 组 ``core/models.py:177-196``、schema v1 ``core/finding_schema.py:395-399``）
+    早有这两道，本函数这套**状态口径**此前漏了 ⇒ 同一份 finding 三方结论打架。
+
+    判据**直接复用**前两套的信号定义（不另发明第三套）：
+    ``oob_signals`` 判 OOB 实锤、``_has_native_verification_signal`` 判原生验证信号
+    （与 G 组 ``_native_signal`` 同口径，由 ``tests/test_evidence_schema_consistency.py``
+    钉住）。
+
+      ① OOB 待确认（已注入、未回调）= 证据尚未到位，任何下游派生都不得升级为已验证；
+      ② "疑似"型 finding 在无任何原生信号时，措辞不能替代原生信号。
+    """
+    if bool(f.get("oob_pending") or f.get("oob_waiting")) and not oob_signals(f):
+        return True
+    _type = str(f.get("type") or "")
+    if ("疑似" in _type or "suspected" in _type.lower()) and not _has_native_verification_signal(f):
+        return True
+    return False
+
+
 def status_of(f: dict) -> str:
     # 盲复现打不中 → 不进 verified 台账（降级待复核，不删除：保护凭证链不可变）
     if str(f.get("blind_repro") or "") == "refuted":
         return "needs_review"
+    # 2026-10-05 硬约束（跨口径守卫）：`_verification_blocked` 命中时把 verified
+    # **封顶**为 likely。**只往下压、不往上抬** —— finding 本体与其措辞字段一字不改
+    # （本函数是纯读函数，从不写 f），只是不进"已验证"口径；needs_review / likely /
+    # unverified 三档原有语义完全不变。
+    _blocked = _verification_blocked(f)
     if f.get("probe_confirmed") or f.get("rule_hit"):
-        return "verified"
+        return "likely" if _blocked else "verified"
     score = int(f.get("confidence") or 0)
     if score >= 70:
-        return "verified"
+        return "likely" if _blocked else "verified"
     if score >= 55:
         return "likely"
     return "unverified"
@@ -678,9 +705,9 @@ def build_verified_sarif(findings: list[dict], gateway_version: str = GATEWAY_VE
                 "physicalLocation": {"artifactLocation": {"uri": str(f.get("url", ""))}},
             }],
             "properties": {
-                # 2026-09-18 修复（F601）：此处原键名 "verified" 与下方 G 组规范字段
-                # "verified": bool(f.get("verified")) 重复 ⇒ 一直是后者覆盖前者。
-                # 派生值改名为 status_verified 予以保留，既有读取方行为不变。
+                # 见 docs/records/incidents/2026-09-18-duplicate-key-and-all-lint-fixes.md ——
+                #   此处原键名 "verified" 与下方 G 组规范字段重复 ⇒ 一直是后者覆盖前者
+                #   （F601）。派生值改名为 status_verified 予以保留，既有读取方行为不变。
                 "status_verified": f.get("status") == "verified",
                 "status": f.get("status"),
                 "confidence": f.get("confidence"),
@@ -773,7 +800,7 @@ async def run_gateway(
         _debate_on = False
         try:
             from vulnclaw.core.settings import settings as _settings
-            _debate_on = bool(getattr(_settings, "multi_agent_verify", False))
+            _debate_on = bool(_settings.multi_agent_verify)
         except Exception:  # noqa: BLE001
             _debate_on = False
         if _debate_on:

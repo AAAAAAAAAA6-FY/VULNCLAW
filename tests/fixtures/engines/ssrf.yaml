@@ -1,5 +1,5 @@
 # G.1 fixture：SSRF 参数级 check 正反例。
-module: vulnclaw.engines.net_engines
+module: vulnclaw.engines.net_ssrf_engines
 class: SSRFEngine
 engine: ssrf
 

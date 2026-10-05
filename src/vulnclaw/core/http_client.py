@@ -43,10 +43,48 @@ class ScopeGuardError(Exception):
     """E5.1: 请求超出 allowed_scope 白名单，被 HTTP 客户端层硬拦截。"""
 
 
+def _normalize_scope_entry(entry: str) -> str:
+    """白名单条目归一化：`https://WWW.X.com/` / `.x.com` / `*.x.com` 统一成小写 host。
+
+    2026-09-19：此前条目原样参与比较，用户写 `https://www.x.com/`（带协议/路径）或
+    大写域名时永不命中 → E5 fail-closed 把全部请求拦掉（表现为"扫描什么都失败"）。
+    CIDR 与精确 IP 原样保留；通配前缀 `*.` 与前置点语义等价（条目已命中自身+子域）。
+    """
+    e = str(entry or "").strip()
+    if not e:
+        return ""
+    if "/" in e:
+        try:
+            import ipaddress as _ia
+            _ia.ip_network(e, strict=False)
+            return e
+        except ValueError:
+            pass  # 非 CIDR（域+路径形态）→ 继续剥协议与路径
+    if "://" in e:
+        e = e.split("://", 1)[1]
+    e = e.lstrip("*.")
+    e = e.split("/", 1)[0].split("?", 1)[0].strip().rstrip(".").lower()
+    return e
+
+
 def parse_scope() -> list:
     """解析 allowed_scope（逗号分隔条目：域名 / *.通配域 / CIDR / 精确 IP）。"""
-    raw = str(getattr(settings, "allowed_scope", "") or "")
-    return [s.strip() for s in raw.split(",") if s.strip()]
+    raw = str(settings.allowed_scope or "")
+    return [e for e in (_normalize_scope_entry(s) for s in raw.split(",")) if e]
+
+
+def _is_loopback_host(host: str) -> bool:
+    """host 是否为回环（localhost / ::1 / 127.0.0.0/8）。"""
+    h = (host or "").strip().lower().strip("[]")
+    if not h:
+        return False
+    if h == "localhost" or h.endswith(".localhost"):
+        return True
+    try:
+        import ipaddress as _ia
+        return _ia.ip_address(h).is_loopback
+    except ValueError:
+        return False
 
 
 def url_in_scope(url: str, scope_entries=None) -> bool:
@@ -61,10 +99,21 @@ def url_in_scope(url: str, scope_entries=None) -> bool:
         return True
     try:
         from urllib.parse import urlparse
-        host = urlparse(url).hostname or ""
+        host = (urlparse(url).hostname or "").lower()  # host 大小写不敏感
     except Exception:  # noqa: BLE001
         return True
     if not host:
+        return True
+    # 回环地址一律放行（2026-09-30 修）：E5 守卫的目的是**合规**（不越界扫外部主机），
+    # 而 127.0.0.0/8 / ::1 必然是**操作者本机**、不可能是第三方资产 ⇒ 拦它只会把项目
+    # 自己的本地靶场链路整个废掉。实测：`.env` 配 ALLOWED_SCOPE=signup.ticketmaster.com
+    # 时 `scripts/eval_prf.py` 72 个真值端点 **69 个探测失败**（ScopeGuardError 被
+    # SpecRunner 吞成 status=0 ⇒ 计 request_errors ⇒ 端点记 ERR，Recall 变成假指标）；
+    # `tests/conftest.py` 也只能靠手清 ALLOWED_SCOPE 绕开。
+    # 与本文件 `check_ssrf` 的口径一致（"本工具主用途含内网/本地靶场"）。
+    # ⚠️ 私网段（10/172.16/192.168）**不豁免** —— 那可能是第三方内网，仍需显式列入
+    #    allowed_scope（已支持 CIDR，如 `10.0.0.0/8`）；对内的 SSRF 防护另有 SSRF_GUARD 专线。
+    if _is_loopback_host(host):
         return True
     import ipaddress as _ia
     for entry in scope_entries:
@@ -93,7 +142,7 @@ def _looks_like_cidr(entry: str, host: str) -> bool:
 
 async def _scope_guard(request) -> None:
     """httpx event_hooks.request 守卫：白名单外的请求直接 raise 拦截（不可被 LLM 绕过）。"""
-    if not getattr(settings, "allowed_scope", ""):
+    if not settings.allowed_scope:
         return
     url = str(request.url)
     if not url.startswith(("http://", "https://")):
@@ -138,7 +187,7 @@ def check_egress(url: str) -> None:
 
     默认（配置为空）放行一切，保持现有扫描行为。
     """
-    raw = str(getattr(settings, "egress_allowlist", "") or "").strip()
+    raw = str(settings.egress_allowlist or "").strip()
     entries = [e.strip() for e in raw.split(",") if e.strip()]
     if not entries:
         return  # 默认放开
@@ -196,14 +245,14 @@ def check_ssrf(url: str) -> None:
     默认关闭（见 settings.py 注释：**本工具主用途含内网/本地靶场，默认拦私网会废掉主链路**），
     开启用 SSRF_GUARD=1（或 true/yes/on）配合 SSRF_ALLOW_PRIVATE 放行授权网段。
     """
-    if not _truthy(getattr(settings, "ssrf_guard", "0")):
+    if not _truthy(settings.ssrf_guard):
         return  # 默认关闭
     if not url.lower().startswith(("http://", "https://")):
         return
     host = _parse_host(url)
     if not host:
         return
-    allow_nets = _parse_allow_networks(str(getattr(settings, "ssrf_allow_private", "") or ""))
+    allow_nets = _parse_allow_networks(str(settings.ssrf_allow_private or ""))
     try:
         infos = socket.getaddrinfo(host, None)
     except socket.gaierror:
@@ -297,18 +346,21 @@ class _SessionManager:
             if self._client is None or self._client.is_closed:
                 headers = {"User-Agent": settings.user_agent}
                 limits = httpx.Limits(
-                    max_connections=200,
-                    max_keepalive_connections=40,
+                    max_connections=settings.http_pool_limit,
+                    max_keepalive_connections=settings.http_pool_limit_per_host,
                 )
                 timeout = httpx.Timeout(
-                    connect=15,
+                    connect=settings.http_connect_timeout,
                     read=settings.timeout,
-                    write=30,
-                    pool=30,
+                    write=settings.http_write_timeout,
+                    pool=settings.http_pool_timeout,
                 )
                 self._client = httpx.AsyncClient(
                     http2=True,
-                    verify=False,  # 与 aiohttp ssl=False 保持一致
+                    # 2026-10-04：原硬编码 verify=False（与 aiohttp ssl=False 保持一致）。
+                    # 默认仍为 False（自签靶机是本项目主场景，改 True 会让内网靶机连不上），
+                    # 但 VULNCLAW_TLS_VERIFY=1 可开启严格校验。
+                    verify=bool(settings.tls_verify),
                     headers=headers,
                     limits=limits,
                     timeout=timeout,
@@ -331,7 +383,7 @@ _session_manager = _SessionManager()
 
 def http2_enabled() -> bool:
     """HTTP/2 是否启用：需要 httpx+h2 可用 且 settings.http2=True。"""
-    return bool(HTTPX_AVAILABLE and getattr(settings, "http2", False))
+    return bool(HTTPX_AVAILABLE and settings.http2)
 
 
 def get_http2_manager() -> _SessionManager:

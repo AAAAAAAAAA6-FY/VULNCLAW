@@ -139,3 +139,44 @@ async def test_default_off_normal_request_ok(lab, session):
     status, text, _headers = await async_get(f"{lab}/ok", session=session, no_retry=True)
     assert status == 200
     assert text == "alive"
+
+
+# ============================================================
+# F. E5 越界守卫：**回环一律放行**（2026-09-30 修）
+#
+# 背景：E5 守卫的目的是**合规**（不越界扫外部主机），而 127.0.0.0/8 / ::1 必然是
+# 操作者本机、不可能是第三方资产 ⇒ 拦它只会把项目自己的本地靶场链路整个废掉。
+# 实测：`.env` 配 ALLOWED_SCOPE=signup.ticketmaster.com 时，scripts/eval_prf.py 的
+# 72 个真值端点 **69 个探测失败**（ScopeGuardError 被 SpecRunner 吞成 status=0 ⇒
+# 计 request_errors ⇒ 端点记 ERR，"Recall 100%" 变成只有 1 个端点支撑的假指标）；
+# tests/conftest.py 也只能靠手清 ALLOWED_SCOPE 绕开。
+# 与本文件 C 组（SSRF_GUARD）口径一致：对内的 SSRF 防护另有专线，E5 只管合规越界。
+# ============================================================
+def test_loopback_is_exempt_from_e5_scope(monkeypatch):
+    """回环地址即使不在 allowed_scope 内也必须放行（本地靶场/自测链路可用性）。"""
+    from vulnclaw.core.http_client import url_in_scope
+
+    monkeypatch.setattr(settings, "allowed_scope", "signup.example.com")
+    for u in ("http://127.0.0.1:8090/xss?q=1", "http://127.1.2.3/",
+              "http://localhost:8090/", "http://LOCALHOST/a",
+              "http://[::1]:8090/", "https://127.0.0.1/"):
+        assert url_in_scope(u) is True, f"回环地址被 E5 守卫误拦: {u}"
+
+
+def test_private_ranges_still_guarded_by_e5(monkeypatch):
+    """⚠️ 私网段**故意不豁免**：可能是第三方内网，仍需显式列入 allowed_scope。"""
+    from vulnclaw.core.http_client import url_in_scope
+
+    monkeypatch.setattr(settings, "allowed_scope", "signup.example.com")
+    for u in ("http://10.0.0.5/", "http://192.168.1.10/", "http://172.16.0.9/",
+              "http://169.254.169.254/", "http://evil.example.com/"):
+        assert url_in_scope(u) is False, f"越界地址未被 E5 守卫拦截: {u}"
+
+
+def test_explicit_cidr_still_allows_listed_private(monkeypatch):
+    """显式把私网写进 allowed_scope（CIDR）时仍放行 —— 豁免逻辑没弄坏 CIDR 分支。"""
+    from vulnclaw.core.http_client import url_in_scope
+
+    monkeypatch.setattr(settings, "allowed_scope", "10.0.0.0/8")
+    assert url_in_scope("http://10.1.2.3/") is True
+    assert url_in_scope("http://192.168.1.1/") is False

@@ -342,7 +342,7 @@ class TestBlindGatePolicy:
             d["confidence"] = gw.score_confidence(d)
         assert conf["confidence"] > incon["confidence"] > refu["confidence"]
         assert gw.status_of(conf) == "verified"
-        assert gw.status_of(incon) == "verified"
+        assert gw.status_of(incon) == "likely"  # D3: 多源一致(corroboration)不再驱动 verified
         assert gw.status_of(refu) == "needs_review"  # 打不中不进 verified 台账
 
     @pytest.mark.asyncio
@@ -511,3 +511,137 @@ class TestEvidenceSchema:
         assert props["verified"] is True
         # 未触发 OOB / 复现的条目必须显式为 False，勿把 None/缺失渲染成真
         assert props["reproduced"] is False and props["oob_success"] is False
+
+
+# ============================================================
+# 跨口径守卫：第三套口径（status_of）补齐 OOB 待确认 / 疑似型两道硬约束
+#   依据 docs/records/incidents/2026-09-20-oob-pending-not-verified.md。
+#   前两套（G 组 models.apply_evidence_schema / schema v1 finding_schema）早已有这两道，
+#   status_of 此前漏了 ⇒ 同一份 finding 三方结论打架。本组断言的是**三套口径一致**，
+#   只测 status_of 自身没有意义（护栏缺失时它照样返回 verified，但无人发现）。
+# ============================================================
+_SCHEMA_VERIFIED_STATUSES = frozenset({"verified", "reproduced", "oob_confirmed"})
+
+
+def _three_calibers(f: dict) -> tuple[bool, str, str]:
+    """同一份 finding 分别过三套口径 → (G组verified, schema.status, status_of)。"""
+    from vulnclaw.core.finding_schema import to_schema_v1
+    from vulnclaw.core.models import apply_evidence_schema
+    return (bool(apply_evidence_schema(dict(f))["verified"]),
+            str(to_schema_v1(dict(f)).get("status") or ""),
+            gw.status_of(dict(f)))
+
+
+class TestCrossCaliberHardConstraints:
+    def test_oob_pending_never_verified_in_any_caliber(self):
+        """护栏①：OOB 待确认（已注入、未回调）三套口径一律不给 verified。"""
+        f = {"type": "sqli", "url": "http://t/a?id=1", "severity": "high",
+             "evidence": "SQL syntax error near ' AND 1=1",
+             "rule_hit": "local_rule:sql_error", "oob_pending": True,
+             "verdict": "confirm", "ai_verdict": "真实漏洞"}
+        g_verified, s_status, gw_status = _three_calibers(f)
+        assert g_verified is False
+        assert s_status not in _SCHEMA_VERIFIED_STATUSES
+        assert gw_status != "verified", "OOB 待确认被 status_of 顶成了 verified"
+
+    def test_oob_waiting_never_verified(self):
+        """oob_waiting 与 oob_pending 同义（对齐前两套）。"""
+        g_verified, s_status, gw_status = _three_calibers(
+            {"type": "ssrf", "url": "http://t/a?url=", "evidence": "injected",
+             "oob_waiting": True, "probe_confirmed": True})
+        assert g_verified is False
+        assert s_status not in _SCHEMA_VERIFIED_STATUSES
+        assert gw_status != "verified"
+
+    def test_oob_pending_with_real_callback_still_verifiable(self):
+        """护栏①只压"待确认"：**收到实锤回调**时不得连带压掉（不能误伤）。"""
+        f = {"type": "ssrf", "url": "http://t/a?url=", "evidence": "callback received",
+             "oob_pending": True, "oob_callback": True, "rule_hit": "local_rule:url_fetch",
+             "confidence": 90}
+        assert gw._verification_blocked(f) is False, "有 OOB 实锤时护栏①仍拦 ⇒ 误伤"
+        assert gw.status_of(f) == "verified"
+
+    def test_suspected_without_native_signal_never_verified(self):
+        """护栏②：疑似型 + 无原生信号 + 只有措辞 ⇒ 三套一律不给 verified。"""
+        f = {"type": "CRLF注入-疑似(基础CRLF)", "url": "http://t/a?q=x",
+             "evidence": "diff_ratio=0.986", "ai_verdict": "真实漏洞",
+             "verdict": "confirm", "confidence": 90}
+        g_verified, s_status, gw_status = _three_calibers(f)
+        assert g_verified is False
+        assert s_status not in _SCHEMA_VERIFIED_STATUSES
+        assert gw_status != "verified", "疑似型被 status_of 顶成了 verified"
+
+    def test_suspected_en_wording_never_verified(self):
+        """护栏②的英文写法（type 小写含 suspected）；confidence=90 确保无护栏时会判 verified。"""
+        f = {"type": "open-redirect-suspected", "url": "http://t/a?u=",
+             "evidence": "302 -> evil", "verdict": "confirm", "confidence": 90}
+        assert gw.status_of(f) == "likely"  # 护栏封顶
+        g_verified, s_status, gw_status = _three_calibers(f)
+        assert g_verified is False
+        assert s_status not in _SCHEMA_VERIFIED_STATUSES
+        assert gw_status != "verified"
+
+    def test_suspected_with_native_signal_not_blocked(self):
+        """护栏②只压"无原生信号"：疑似型但有 rule_hit 时不得压（不能误伤）。"""
+        f = {"type": "CRLF注入-疑似(基础CRLF)", "url": "http://t/a?q=x",
+             "evidence": "Set-Cookie: a=1", "rule_hit": "local_rule:crlf_header"}
+        assert gw._verification_blocked(f) is False, "有原生信号时护栏②仍拦 ⇒ 误伤"
+        assert gw.status_of(f) == "verified"
+
+    def test_normal_finding_not_regressed(self):
+        """不能误伤：rule_hit 存在且无 oob_pending / 疑似 ⇒ status_of 仍给 verified。"""
+        f = {"type": "sqli", "url": "http://t/a?id=1", "evidence": "SQL syntax error",
+             "rule_hit": "local_rule:sql_error", "severity": "high"}
+        assert gw._verification_blocked(f) is False
+        assert gw.status_of(f) == "verified"
+        # probe_confirmed 路径同样不受护栏影响
+        f2 = dict(f, probe_confirmed=True, confidence=90)
+        assert gw.status_of(f2) == "verified"
+
+    def test_constraints_only_push_down_never_up(self):
+        """护栏只影响判定结果：finding 本体与其措辞字段一字不改。"""
+        f = {"type": "CRLF注入-疑似(基础CRLF)", "url": "http://t/a?q=x",
+             "evidence": "diff_ratio=0.986", "verdict": "confirm", "ai_verdict": "真实漏洞"}
+        before = dict(f)
+        gw.status_of(f)
+        assert f == before, "status_of 改写了 finding 本体（护栏必须只往下压）"
+
+    def test_degenerate_inputs_do_not_raise(self):
+        """空白 / 缺失 / None 字段不得抛异常。"""
+        for f in [{}, {"type": None}, {"type": "", "oob_pending": None, "confidence": None},
+                  {"type": "疑似"}, {"type": "suspected"}, {"type": "x", "rule_hit": ""},
+                  {"type": "疑似", "oob_waiting": False}, {"type": "疑似", "oob_pending": 0},
+                  {"type": "x", "oob_pending": True, "oob_success": False}]:
+            assert isinstance(gw.status_of(f), str)
+            assert isinstance(gw._verification_blocked(f), bool)
+
+    def test_native_signal_reused_not_reinvented(self):
+        """护栏②必须复用前两套的信号定义，不得另发明第三套。"""
+        import vulnclaw.core.finding_schema as fs
+        # 护栏引用的就是 schema v1 那一份（models._native_signal 与它同口径，
+        # 该一致性已由 tests/test_evidence_schema_consistency.py 钉住）
+        assert gw._has_native_verification_signal is fs._has_native_verification_signal
+        assert gw.oob_signals is fs.oob_signals
+        # 护栏一旦拦下，第三套口径不得与前两套打架（前两套此时必然也不给 verified）
+        for f in self._GUARD2_CORPUS:
+            if not gw._verification_blocked(f):
+                continue
+            g_verified, s_status, gw_status = _three_calibers(f)
+            assert g_verified is False, f"护栏拦了但 G 组仍给 verified: {f}"
+            assert s_status not in _SCHEMA_VERIFIED_STATUSES, f"护栏拦了但 schema 仍给验证类: {f}"
+            assert gw_status != "verified", f"护栏拦了但第三套口径仍给 verified: {f}"
+
+    _GUARD2_CORPUS = [
+        {"type": "CRLF注入-疑似(基础CRLF)", "ai_verdict": "真实漏洞", "verdict": "confirm"},
+        {"type": "open-redirect-suspected", "verdict": "confirm"},
+        {"type": "疑似", "rule_hit": "local_rule:crlf"},
+        {"type": "疑似", "oob_callback": True},
+        {"type": "疑似", "blind_repro": "confirmed"},
+        {"type": "疑似", "probe_confirmed": True},
+        {"type": "suspected", "revalidated": True},
+        {"type": "疑似", "evidence": "resp diff", "confidence": 90},
+        {"type": "sqli", "ai_verdict": "真实漏洞", "verdict": "confirm"},
+        {"type": "sqli", "rule_hit": "local_rule:sql_error"},
+        {"type": "sqli", "oob_callback": True},
+        {"type": "sqli", "evidence": "resp diff", "confidence": 90},
+    ]

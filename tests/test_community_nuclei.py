@@ -71,6 +71,131 @@ def test_collect_ignores_non_http():
     assert out == ["https://ok.test/z"]
 
 
+# ---------------- 2b. 模板目录接线（2026-09-19 修复回归） ----------------
+
+def test_run_nuclei_passes_template_dir_and_no_update_check(monkeypatch, tmp_path):
+    """必须显式传 `-t <模板目录>` 且带 `-disable-update-check`。
+
+    为什么：此前**从不传 -t**，nuclei 便用自身默认模板目录；而 scan_main 会把
+    HOME/USERPROFILE 重定向到 `_runtime_cache/tools` ⇒ 该目录可能不可见 ⇒ 实测
+    长时间零输出，平台侧表现为「nuclei 超时(240s) + 输出 0B」（5/5 目标复现）。
+    """
+    from vulnclaw.modules.vuln_scanner import cve_nuclei as _cn
+
+    (tmp_path / "x.yaml").write_text("id: x\n", encoding="utf-8")
+    monkeypatch.setattr(_cn.settings, "nuclei_template_dir", str(tmp_path))
+    monkeypatch.setattr(_cn, "load_tool_config", lambda *a, **k: True)
+    captured = {}
+
+    async def _fake_run_tool(name, args=None, timeout=None, **kw):
+        captured["name"] = name
+        captured["args"] = list(args or [])
+        captured["timeout"] = timeout
+        return {"returncode": 0, "stdout": "", "stderr": "", "cmd": "nuclei"}
+
+    monkeypatch.setattr(_cn, "run_tool", _fake_run_tool)
+    _run(_cn.run_nuclei_async("https://t.test/"))
+
+    args = captured["args"]
+    assert captured["name"] == "nuclei"
+    assert "-t" in args, "必须显式指定模板目录（缺 -t 会退回 nuclei 默认目录）"
+    assert args[args.index("-t") + 1] == str(tmp_path)
+    assert "-disable-update-check" in args, "必须禁用更新探测（本环境到 GitHub 不通，只会白等）"
+
+
+def test_run_nuclei_fail_closed_when_template_dir_missing(monkeypatch, tmp_path):
+    """模板目录缺失必须 fail-closed：返回 [] 且**不启动** nuclei 进程。"""
+    from vulnclaw.modules.vuln_scanner import cve_nuclei as _cn
+
+    monkeypatch.setattr(_cn.settings, "nuclei_template_dir", str(tmp_path / "not-exist"))
+    monkeypatch.setattr(_cn, "load_tool_config", lambda *a, **k: True)
+    called = {"n": 0}
+
+    async def _fake_run_tool(*a, **k):
+        called["n"] += 1
+        return {"returncode": 0, "stdout": "", "stderr": "", "cmd": "nuclei"}
+
+    monkeypatch.setattr(_cn, "run_tool", _fake_run_tool)
+    assert _run(_cn.run_nuclei_async("https://t.test/")) == []
+    assert called["n"] == 0, "目录缺失不得真的去跑 nuclei"
+
+
+# ---------------- 2c. 多目标批量 `-l`（2026-09-19） ----------------
+
+def test_run_nuclei_batch_uses_target_list_file(monkeypatch, tmp_path):
+    """传 targets 时必须走 `-l <临时清单>`，不再用 `-u`。
+
+    为什么：nuclei 每次启动都要加载 2.7 万模板元数据（数十秒），逐目标起进程会把
+    这份固定开销重复付 N 次；批量一次只付一次（内部自带并发）。
+    """
+    from vulnclaw.modules.vuln_scanner import cve_nuclei as _cn
+
+    (tmp_path / "x.yaml").write_text("id: x\n", encoding="utf-8")
+    monkeypatch.setattr(_cn.settings, "nuclei_template_dir", str(tmp_path))
+    monkeypatch.setattr(_cn, "load_tool_config", lambda *a, **k: True)
+    captured = {}
+
+    async def _fake_run_tool(name, args=None, timeout=None, **kw):
+        captured["args"] = list(args or [])
+        _i = captured["args"].index("-l")
+        with open(captured["args"][_i + 1], encoding="utf-8") as _f:
+            captured["list_content"] = _f.read()
+        return {"returncode": 0, "stdout": "", "stderr": "", "cmd": "nuclei"}
+
+    monkeypatch.setattr(_cn, "run_tool", _fake_run_tool)
+    _run(_cn.run_nuclei_async("https://a.test/", targets=["https://b.test/"]))
+
+    assert "-l" in captured["args"] and "-u" not in captured["args"]
+    assert captured["list_content"].split() == ["https://a.test/", "https://b.test/"]
+
+
+def test_run_nuclei_single_target_keeps_u_flag(monkeypatch, tmp_path):
+    """未传 targets 时保持 `-u` 原行为（零行为变更）。"""
+    from vulnclaw.modules.vuln_scanner import cve_nuclei as _cn
+
+    (tmp_path / "x.yaml").write_text("id: x\n", encoding="utf-8")
+    monkeypatch.setattr(_cn.settings, "nuclei_template_dir", str(tmp_path))
+    monkeypatch.setattr(_cn, "load_tool_config", lambda *a, **k: True)
+    captured = {}
+
+    async def _fake_run_tool(name, args=None, timeout=None, **kw):
+        captured["args"] = list(args or [])
+        return {"returncode": 0, "stdout": "", "stderr": "", "cmd": "nuclei"}
+
+    monkeypatch.setattr(_cn, "run_tool", _fake_run_tool)
+    _run(_cn.run_nuclei_async("https://a.test/"))
+
+    assert "-u" in captured["args"] and "-l" not in captured["args"]
+
+
+def test_run_nuclei_keeps_partial_results_on_timeout(monkeypatch, tmp_path):
+    """超时必须保留 `-o` 里已写入的部分命中（纯增益，不涉及模板选择）。
+
+    为什么：nuclei 的 `-o` 是**增量写**——进程被超时杀掉前命中的结果已在文件里；
+    原实现 `except asyncio.TimeoutError: return []` 会把它们一起丢掉（纯漏报）。
+    """
+    from vulnclaw.modules.vuln_scanner import cve_nuclei as _cn
+
+    (tmp_path / "x.yaml").write_text("id: x\n", encoding="utf-8")
+    monkeypatch.setattr(_cn.settings, "nuclei_template_dir", str(tmp_path))
+    monkeypatch.setattr(_cn, "load_tool_config", lambda *a, **k: True)
+
+    async def _timeout_run_tool(name, args=None, timeout=None, **kw):
+        _args = list(args or [])
+        _i = _args.index("-o")
+        with open(_args[_i + 1], "w", encoding="utf-8") as f:
+            f.write(
+                '{"template-id":"tpl-x","severity":"high","info":{"name":"XSS"},'
+                '"matched-at":"https://t/a?q=1","host":"https://t"}\n'
+            )
+        raise asyncio.TimeoutError  # 模拟工具被超时杀掉
+
+    monkeypatch.setattr(_cn, "run_tool", _timeout_run_tool)
+    out = _run(_cn.run_nuclei_async("https://t.test/", timeout=1))
+    assert len(out) == 1, "超时前已写入的命中不得被丢弃"
+    assert out[0]["template"] == "tpl-x" and out[0]["severity"] == "high"
+
+
 # ---------------- 3. fail-closed ----------------
 
 def test_line_fail_closed_when_no_templates(monkeypatch):

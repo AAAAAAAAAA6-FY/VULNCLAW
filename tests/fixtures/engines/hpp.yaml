@@ -1,6 +1,6 @@
 # G.1/组 D fixture：HTTP 参数污染（HPP，check 型）正反例。
 # 引擎双值注入（&param=marker），marker 被回显或响应与基线差异明显即命中。
-module: vulnclaw.engines.input_engines
+module: vulnclaw.engines.input_header_engines
 class: HPPEngine
 engine: hpp
 
@@ -16,7 +16,13 @@ cases:
       /search:
         status: 200
         body: '{"query":"hppprobe9876zy","total":2}'
-    evidence_contains: "hppprobe"
+        # reflect: true ⇒ mock 把请求 query 的全部参数值拼进响应体，
+        # 让引擎注入的 hppprobe<hex> marker 真实回显 ⇒ 触发「marker 被回显」分支。
+        reflect: true
+    # 2026-09-30 实测：HPPEngine 的 finding 只在 evidence/type/description 三键里承载
+    # 证据文本，marker 本身不进任何比对键 ⇒ `hppprobe` 作为证据断言恒不命中。
+    # 故按「回显」分支实际产出的证据原文声明（该分支已由 reflect 真实触发）。
+    evidence_contains: "同名参数双值注入后，后端采用 last（后值生效） 语义，marker 被回显"
     reproduction: "curl --get 'http://127.0.0.1:8080/search' --data-urlencode 'q=orig' --data-urlencode 'q=hppprobe9876zy'  # 重复参数后值生效（JSON 响应）"
 
   - id: hpp_marker_reflected_last
@@ -30,7 +36,10 @@ cases:
       /search:
         status: 200
         body: "results for hppprobe marker（后值生效）"
-    evidence_contains: "hppprobe"
+        # 同 hpp_marker_reflected_json：reflect 让注入的 hppprobe<hex> marker 真实回显。
+        reflect: true
+    # 2026-09-30 实测：理由同上（marker 不进比对键）。按「回显」分支证据原文声明。
+    evidence_contains: "同名参数双值注入后，后端采用 last（后值生效） 语义，marker 被回显"
     reproduction: "curl --get 'http://127.0.0.1:8080/search' --data-urlencode 'q=orig' --data-urlencode 'q=hppprobe0123ab'"
 
   - id: hpp_normal_page

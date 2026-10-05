@@ -13,6 +13,8 @@ image:
   pullPolicy: IfNotPresent
 
 #: 已有 Secret 名（键 = 环境变量名）；留空则不注入（容器降级运行，同 compose 的 `required: false`）
+#: 分布式签名键 `DISTRIBUTED_TASK_HMAC_KEY` 也走这个 Secret（master/worker 共用同一个 key）；
+#: 不配置不阻断启动，但 master/worker 会打显著告警"任务信封无签名校验"。
 existingSecret: ""
 
 #: 通用环境变量（非敏感）

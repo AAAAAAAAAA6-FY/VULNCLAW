@@ -130,6 +130,15 @@ class MsfRpcClient:
         self._disabled = True  # 凭据错误 → 本次扫描内不再重试
         return False
 
+    def _mark_unavailable(self, reason: str) -> None:
+        """把 MSF 不可用登记进平台能力表（供启动总览/诊断显示，避免"跑了但静默无结果"）。"""
+        try:
+            from vulnclaw.core.tool_registry import note_capability_unavailable
+
+            note_capability_unavailable("msf_rpc", reason)
+        except Exception:  # noqa: BLE001 - 登记失败绝不影响主流程
+            pass
+
     async def is_available(self) -> bool:
         """探测 msfrpcd 是否可用。"""
         if not self.enabled:
@@ -164,6 +173,22 @@ class MsfRpcClient:
 
         if not guard.require_approval("msf_exploit", f"module={module} rhost={rhost}:{rport}"):
             return {"success": False, "module": module, "error": "danger_denied: MSF 利用被权限门卫拒绝"}
+
+        # 见 docs/records/incidents/2026-09-20-msf-unavailable-disguised.md —— MSF 同样属
+        #   "依赖外部环境的危险能力"：缺 msgpack/凭据/msfrpcd 时**显式标记 unavailable**，
+        #   而不是让 _call 返回 {} 后伪装成"模块执行未成功"（两者处置完全不同）。
+        if not self.enabled:
+            reason = ("未安装 msgpack（pip install msgpack）" if not HAS_MSGPACK
+                      else "未配置 MSF_RPC_PASSWORD" if not self.password
+                      else "本次扫描内已因凭据错误禁用")
+            self._mark_unavailable(reason)
+            return {"success": False, "unavailable": True, "module": module,
+                    "error": f"[UNAVAILABLE] MSF RPC 不可用：{reason}"}
+        if not await self.is_available():
+            reason = f"msfrpcd 未连通/登录失败（{self.host}:{self.port}）"
+            self._mark_unavailable(reason)
+            return {"success": False, "unavailable": True, "module": module,
+                    "error": f"[UNAVAILABLE] MSF RPC 不可用：{reason}"}
         opts: Dict[str, Any] = {"RHOSTS": rhost, "RPORT": int(rport)}
         if payload:
             opts["PAYLOAD"] = payload

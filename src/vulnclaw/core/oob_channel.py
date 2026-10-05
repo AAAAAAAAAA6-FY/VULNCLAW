@@ -24,8 +24,9 @@ fastjson/struts2 等）此前只做带内回显判定，目标不回显就漏检
   - 纯本地驱动，interactsh-client 缺失时静默降级，不抛异常。
 
 通道一览（provider 参数）：
-  auto       interactsh → dnslog → selfhost（selfhost 仅本地/私网目标，见 _selfhost_loop_active）
+  auto       interactsh → webhook → dnslog → selfhost（selfhost 仅本地/私网目标，见 _selfhost_loop_active）
   interactsh 强制 interactsh（需要 client 二进制 + 可达服务端）
+  webhook    强制 webhook.site 公网回连（无域名、URL 型；本环境唯一可达通道，见 _OOB_WEBHOOK_ENABLED）
   dnslog     强制 dnslog.cn（公网第三方，仅 DNS 型）
   selfhost   强制自托管 OOB 服务器：本机监听器提供 HTTP 与 LDAP/TCP 两型回调，
              不依赖公网 VPS、不依赖 interactsh-server 二进制。安全默认只绑
@@ -70,6 +71,18 @@ _OOB_INTERACTSH_SERVER = (os.environ.get("OOB_INTERACTSH_SERVER") or "").strip()
 #   - 回调基址 use 配置的 host，供外部目标回连。
 # 安全语义：不设置 = 只信本机回环，杜绝公网任意源打到监听器写假命中。
 _OOB_SELFHOST_HOST = (os.environ.get("OOB_SELFHOST_HOST") or "").strip()
+
+# P6-6（2026-09-21）：webhook.site 公网回连通道（provider="webhook"）。
+# 为什么加（本环境实测）：dnslog.cn **TCP 超时**、interactsh 公共 API **DNS 不可解析**、
+# Burp Collaborator（oastify.com / oast.pro）**TCP 通但 TLS 被重置** ⇒ 原 auto 链
+# （interactsh→dnslog→selfhost）在本机**全断**，连续 6 次零回调还被当成"目标外发被封禁"。
+# 而 webhook.site 的 token 申请/记录查询 API 从本机**可达（实测 0.59s）**，且它是公网服务、
+# **目标能回连** ⇒ "目标回连 + 我们查记录"闭环成立（自测已验：回连记录含来源 IP/UA）。
+# 语义：该通道**无域名**，只有 URL（https://webhook.site/<uuid>/<token>），故 dns_label 返回 None。
+# 开关：OOB_WEBHOOK_ENABLE=0 可关闭（默认开）。
+_OOB_WEBHOOK_BASE = (os.environ.get("OOB_WEBHOOK_BASE") or "https://webhook.site").strip().rstrip("/")
+_OOB_WEBHOOK_ENABLED = str(os.environ.get("OOB_WEBHOOK_ENABLE", "1")).strip().lower() not in (
+    "0", "false", "no", "off")
 
 
 def _selfhost_callback_base() -> Tuple[str, str]:
@@ -685,6 +698,8 @@ class OOBChannel:
         self._domain: Optional[str] = None
         self._resolved_provider: Optional[str] = None
         self._itsh_session_file: Optional[str] = None
+        # webhook.site 通道的 token uuid（无域名概念；回连 URL = <base>/<uuid>/<token>）
+        self._wh_uuid: Optional[str] = None
 
     # ----------------------------------------------------------
     # 域名申请
@@ -716,6 +731,17 @@ class OOBChannel:
                 return d
             if self.provider == "interactsh":
                 logger.warning("[OOB] interactsh 通道不可用，无降级。")
+                return None
+        # 见 docs/records/incidents/2026-09-21-oob-provider-order.md —— webhook.site 置于
+        #   dnslog 之前：本环境实测 dnslog.cn 超时不可达、webhook 可达；顺序对不可用的通道
+        #   **零成本**（各自有自己的失败短路/缓存）。
+        if self.provider in ("auto", "webhook"):
+            d = await self._request_webhook_domain()
+            if d:
+                self._domain, self._resolved_provider = d, "webhook"
+                return d
+            if self.provider == "webhook":
+                logger.warning("[OOB] webhook 通道不可用，无降级。")
                 return None
         if self.provider in ("auto", "dnslog"):
             d = await self._request_dnslog_domain()
@@ -848,6 +874,49 @@ class OOBChannel:
             logger.warning(f"[OOB] dnslog 申请失败: {e}")
         return None
 
+    async def _request_webhook_domain(self) -> Optional[str]:
+        """webhook.site 通道（2026-09-21 新增；本环境唯一可达的 OOB 通道）。
+
+        返回 token uuid（该通道**无域名**，故 `interaction_url` 特判成
+        `<base>/<uuid>/<token>`；`dns_label` 返回 None = 无 DNS 型回调）。
+
+        网络纪律：用**直连 aiohttp 会话**（不经 Burp 代理）—— 第三方服务不该混进
+        目标流量/污染 Burp 桥历史；`aiohttp` 默认不读环境代理变量，天然直连。
+        """
+        if not _OOB_WEBHOOK_ENABLED:
+            return None
+        cached = _DOMAIN_CACHE.get("webhook")
+        if cached:
+            self._wh_uuid = cached
+            return cached
+        try:
+            import aiohttp
+            async with aiohttp.ClientSession() as _s:
+                async with _s.post(
+                        f"{_OOB_WEBHOOK_BASE}/token",
+                        timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    # 实测 webhook.site 的 `POST /token` 返回 **201**（不是 200）⇒ 判 2xx
+                    if resp.status not in (200, 201, 202):
+                        logger.warning(f"[OOB] webhook.site 申请失败: HTTP {resp.status}")
+                        return None
+                    data = await resp.json(content_type=None)
+            uuid = str((data or {}).get("uuid") or "").strip()
+            if uuid:
+                self._wh_uuid = uuid
+                # 返回值必须是**带点**的形态：调用方（`collaborator_generate` 等）用
+                # `"." in domain` 判定"是否真的拿到通道"，而裸 uuid 没有点 ⇒ 会被误判成
+                # "无可用 OOB 通道，本轮跳过 OOB 检测"（实测踩到：token 申请成功却全轮跳过）。
+                _dom = "%s/%s" % (_OOB_WEBHOOK_BASE.split("//", 1)[-1].rstrip("/"), uuid)
+                _DOMAIN_CACHE["webhook"] = _dom
+                logger.info(
+                    f"[OOB] 已申请 webhook.site token: {uuid}"
+                    f"（回连 URL = {_OOB_WEBHOOK_BASE}/{uuid}/<token>）")
+                return _dom
+            logger.warning("[OOB] webhook.site 申请响应无 uuid")
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[OOB] webhook.site 申请失败: {e}")
+        return None
+
     # ----------------------------------------------------------
     # token 与地址拼接
     # ----------------------------------------------------------
@@ -868,6 +937,12 @@ class OOBChannel:
             return None
         if self._resolved_provider == "selfhost":
             return f"http://{self._domain}/{token}"
+        if self._resolved_provider == "webhook":
+            # 无域名：回调 URL 即 https://webhook.site/<uuid>/<token>（token 落在路径上，
+            # 轮询按"uuid 之后的第一段"取值，见 _poll_webhook）。
+            # `_domain` 可能是 "webhook.site/<uuid>" 形态 ⇒ 取末段当 uuid。
+            _uid = self._wh_uuid or str(self._domain).split("/")[-1]
+            return f"{_OOB_WEBHOOK_BASE}/{_uid}/{token}"
         return f"{scheme}://{token}.{self._domain}/"
 
     def dns_label(self, token: str) -> Optional[str]:
@@ -876,6 +951,8 @@ class OOBChannel:
             return None
         if self._resolved_provider == "selfhost":
             return None  # selfhost 无 DNS 型回调（本机监听器捕获 HTTP/LDAP/TCP）
+        if self._resolved_provider == "webhook":
+            return None  # webhook 同为 URL 型、无 DNS 型回调（调用方按 make_probe 的 dns 槽兜底）
         return f"{token}.{self._domain}"
 
     # ----------------------------------------------------------
@@ -934,6 +1011,8 @@ class OOBChannel:
         try:
             if self._resolved_provider == "interactsh":
                 items = await self._poll_interactsh(timeout)
+            elif self._resolved_provider == "webhook":
+                items = await self._poll_webhook(timeout)
             elif self._resolved_provider == "dnslog":
                 items = await self._poll_dnslog(timeout)
             elif self._resolved_provider == "selfhost":
@@ -949,6 +1028,68 @@ class OOBChannel:
                 _it.channel = self._resolved_provider or _it.channel
         self.record_interactions(items)  # A1.4：回调证据链持久化 + 去重
         return items
+
+    async def _poll_webhook(self, timeout: int = 15) -> List[OOBInteraction]:
+        """拉取 webhook.site 记录并转成 OOBInteraction（token = 回调 URL 的**末段路径**）。
+
+        为什么按末段取 token：`interaction_url` 生成的是 `<base>/<uuid>/<token>`，
+        目标回连时该路径原样到达 ⇒ 末段即本次注入的 token，与其它通道
+        "<token>.<domain>" 的精确匹配语义一致（防串台，见 interactions_for）。
+        异常一律静默并记 `_last_poll_error`（fail-open；按 N 号审计口径，
+        "我们没问到"绝不累加目标级熔断——否则通道故障会被误判成"目标外发被封禁"）。
+        """
+        uuid = str(self._wh_uuid or "").strip()
+        if not uuid:
+            # 缓存里可能是 "webhook.site/<uuid>" 的域名形态（见 _request_webhook_domain）
+            _cached = str(_DOMAIN_CACHE.get("webhook") or "").strip()
+            uuid = _cached.split("/")[-1] if "/" in _cached else _cached
+        if not uuid:
+            return []
+        out: List[OOBInteraction] = []
+        try:
+            import aiohttp
+            url = (f"{_OOB_WEBHOOK_BASE}/token/{uuid}/requests"
+                   f"?sorting=newest&per_page=100")
+            async with aiohttp.ClientSession() as _s:
+                async with _s.get(url, timeout=aiohttp.ClientTimeout(
+                        total=max(6, min(int(timeout or 15), 20)))) as resp:
+                    if resp.status != 200:
+                        self._last_poll_error = f"webhook HTTP {resp.status}"
+                        return []
+                    data = await resp.json(content_type=None)
+            for rec in ((data or {}).get("data") or []):
+                try:
+                    _u = str(rec.get("url") or "")
+                    _path = _u.split("?", 1)[0]
+                    _seg = [s for s in _path.rstrip("/").split("/") if s]
+                    # token =「uuid 之后的第一段」为**权威**判据（我们生成的形态就是
+                    # `<base>/<uuid>/<token>`）——**不能只认末段**：真实 SSRF 回连时目标常在
+                    # 其后追加路径/文件名（实测：`<base>/<uuid>/<token>/x.txt` 末段是后缀）。
+                    if uuid and uuid in _seg:
+                        _after = _seg[_seg.index(uuid) + 1:]
+                    else:
+                        _after = _seg[2:] if len(_seg) > 2 else []   # 跳过 scheme/host
+                    _tok = _after[0] if _after else ""
+                    # 极端兜底：结构被改写时找 hex token，但**必须排除 uuid 自身的片段**
+                    # （否则会命中 `11111111-...` 这种 uuid 前 8 位，把无关记录错绑成本次 token）。
+                    if not _tok:
+                        _cand = re.findall(r"\b([0-9a-f]{8,})\b", _path.lower())
+                        _tok = next((c for c in _cand
+                                     if not (uuid and c in uuid.lower())), "")
+                    if not _tok or _tok == uuid:
+                        continue
+                    out.append(OOBInteraction(
+                        token=_tok, protocol="http", tag="http",
+                        time=str(rec.get("created_at") or ""),
+                        from_addr=str(rec.get("ip") or ""),
+                        raw_protocol=f"{rec.get('method') or 'GET'} {_u}"[:200],
+                        extra=rec, channel="webhook"))
+                except Exception:  # noqa: BLE001 - 单条记录异常不影响整批
+                    continue
+        except Exception as e:  # noqa: BLE001
+            self._last_poll_error = f"webhook poll error: {e}"[:200]
+            logger.debug(f"[OOB] webhook 轮询失败: {e}")
+        return out
 
     def _poll_selfhost(self) -> List[OOBInteraction]:
         """selfhost 回调拉取：扫描本机 hits 文件，把含 token 的行转成交互。

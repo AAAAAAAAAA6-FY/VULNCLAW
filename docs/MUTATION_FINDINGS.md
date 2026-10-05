@@ -94,7 +94,7 @@ python -m pytest tests/test_mutation_fuzzing.py -q --disable-warnings --duration
 
 ### 5.3 `LFIEngine._is_file_param` 恒返回 `True`（准入闸门形同虚设）
 
-`src/vulnclaw/engines/web_engines.py` 中 `_is_file_param` 三条路径都返回 `True`（命中关键字返回 True；异常被吞掉后继续；末尾无条件 `return True`）。于是 `check()` 里那段
+`src/vulnclaw/engines/web_file_engines.py` 中 `_is_file_param` 三条路径都返回 `True`（2026-10-01 路径更正：2026-09-30 家族拆分后该函数位于 `web_file_engines.py:348`；`web_engines.py` 现为 re-export 兼容壳，已 grep 不到该名）（命中关键字返回 True；异常被吞掉后继续；末尾无条件 `return True`）。于是 `check()` 里那段
 `if not await self._is_file_param(...): return None` 的早退**永不会触发**：任何参数名都会跑 LFI 全量 payload 表。
 
 * 影响：请求数被放大（对非文件参数也打全量路径穿越 payload），属于**请求侧无界放大**。

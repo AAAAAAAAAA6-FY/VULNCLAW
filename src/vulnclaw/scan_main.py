@@ -468,22 +468,22 @@ except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得�
 
 
 # ============================================================
-
-
-
-# Cookie 分离工具 - 修复：统一存于 _runtime_cache/cookies/
-
-
-
+# ⚠️ 死定义已清理（2026-10-04）：本模块下方曾重复定义
+#     COOKIE_DIR = Path(PROJECT_CACHE_DIR) / "cookies"
+#   但**零消费** —— AST 逐符号核实：本模块内无任何读取点（既无函数使用，
+#   也无 from vulnclaw.scan_main import COOKIE_DIR）⇒ 已删除，避免"两处
+#   真相"误导后来人以为改这里就能改 cookie 落盘位置。
+#   cookie 目录的真实读写方是 core/utils.py:254（_get_cookie_file_path /
+#   _cookie_key_path）；runners/scan_runner.py:36 与
+#   core/auth/instruction_auth.py:36 也各自重复推导同一个值（已活体核实四者
+#   恒等，路径中枢见 paths.py:16）。
+# ⚠️ 紧邻的 REPORT_DIR 经同样核实也是**零消费**死定义，属同类残留，
+#   **已一并移除**（见下方 :486 注释）。
 # ============================================================
 
 
 
-COOKIE_DIR = Path(PROJECT_CACHE_DIR) / "cookies"
-
-
-
-REPORT_DIR = Path(PROJECT_CACHE_DIR) / "reports"
+# 2026-10-04：此处原有 REPORT_DIR 定义，经 AST 逐符号核实为真死定义（本模块0 读取点、0 字符串引用），已移除；报告落盘真实来源是 paths.REPORT_DIR。⚠️ 本行必须保持 1:1 等行数替换——dag/executor.py:37 按行号引用本文件 :543，docs/THREAT_MODEL.md:31 引用 774-786，任何行数变动都会让这些交叉引用失效。
 
 
 
@@ -571,6 +571,180 @@ def _apply_diff_flag(args) -> bool:
         return False
     return True
 
+async def _progress_heartbeat(stop_evt: "asyncio.Event", interval: float = 60.0) -> None:
+    """周期性进度心跳（2026-09-20，真扫实证驱动）。
+
+    为什么需要：收尾阶段（AI 分析 / PoC 生成 / 报告渲染）按设计**不发目标请求**，
+    而文件日志走的是 ``MemoryHandler(capacity=50)`` 缓冲（瓶颈6 优化）——两者叠加时
+    外部看到的是"10 分钟没有任何请求、``logs/scan_*.log`` 还是 0 字节"，被误判为卡死
+    （pornbox 真扫用户实证）。心跳把「运行时长 + 距上次目标请求秒数」写进日志并**立即刷盘**，
+    让"正常收尾"与"真卡死"一眼可分。任何异常都静默，绝不影响扫描。
+    """
+    import time as _time
+
+    # ⚠️ import 也必须进 try（2026-09-30 修）：本函数是 `asyncio.create_task` 起的**后台任务**，
+    # 其契约是"任何异常都静默，绝不影响扫描"。而原实现把三条 import 放在任何 try 之外 ——
+    # 一旦 import 期抛异常（实测长测试会话下出现 `OSError: [WinError 6] 句柄无效`，与
+    # pytest 临时目录/本机清理钩子叠加有关），异常会留在任务里、在事件循环收尾时冒出来，
+    # 污染完全无辜的用例。这里把全部逻辑纳入 try。
+    try:
+        from vulnclaw.core.logger import audit_suppressed, flush_logs, logger
+        from vulnclaw.core.utils import seconds_since_last_request
+    except Exception:  # noqa: BLE001 - 心跳连依赖都导不进时静默退出
+        return
+
+    t0 = _time.monotonic()
+    while not stop_evt.is_set():
+        try:
+            await asyncio.wait_for(stop_evt.wait(), timeout=interval)
+            return
+        except asyncio.TimeoutError:
+            pass
+        except Exception:  # noqa: BLE001 - 心跳永不抛
+            return
+        try:
+            idle = seconds_since_last_request()
+            idle_txt = "尚未发出请求" if idle == float("inf") else f"{idle:.0f}s 前"
+            logger.info(
+                f"⏳ [心跳] 运行 {int(_time.monotonic() - t0)}s | "
+                f"最近一次网络活动(平台客户端/外部工具): {idle_txt}"
+            )
+            flush_logs()
+        except Exception:  # noqa: BLE001 - 心跳失败不得影响扫描
+            audit_suppressed()
+
+
+async def _run_replay_only(args) -> int:
+    """SP-REPLAY: `--replay <file.json>` 独立模式——执行外部验证步骤并落盘结果，不跑整轮扫描。
+
+    为什么补这个分支（2026-09-29 修「声明≠接线」）：`--replay` 自 2026-09-17 起只有
+    CLI 形参（cli.py）与执行器（ai/v100/replay.py::run_replay），**全仓库无消费点、
+    run_replay 零调用**；且 cli.py 的 `scan` 子命令按**白名单**拼转发参数，`--replay`
+    不在名单里 ⇒ 即使传了也被静默丢弃。最终表现：handoff 文档教外部 AI 执行的
+    `vulnclaw scan --replay <file.json>` **跑不通**。
+    接线＝三处齐备：cli.py 转发 + 本模块 parser 声明 + 本函数消费（缺一处即失效）。
+
+    语义：重放是**验证**动作（不需要整轮扫描），故执行完直接退出。三道闸门与目标域锁定
+    由 `validate_step` 负责（见 ai/v100/replay.py），本函数只做编排、打印与落盘。
+    退出码：0=有步骤执行成功；1=全部被拦/失败；2=用法错误（缺目标或文件不存在）。
+    """
+    import types as _types
+
+    from vulnclaw.ai.v100.replay import run_replay
+
+    src = str(getattr(args, "replay", "") or "").strip()
+    target = str(getattr(args, "target", "") or "").strip()
+    if not target:
+        print("⚠️ [replay] 需要 -t/--target：它用于**目标域锁定**"
+              "（只允许打目标域及其子域，防被诱导去打第三方）")
+        return 2
+    if not src or not Path(src).is_file():
+        print(f"❌ [replay] 指令文件不存在: {src}")
+        return 2
+
+    print(f"🔁 [replay] 执行验证步骤: {src}")
+    print(f"   目标域锁定: {target}（同域/子域才放行）")
+    # run_replay 只用 orch.target 做域校验 ⇒ 给最小 shim 即可，无需整轮扫描实例
+    report = await run_replay(_types.SimpleNamespace(target=target), src)
+    for r in (report.get("results") or []):
+        _resp = r.get("response") if isinstance(r.get("response"), dict) else {}
+        _extra = f" → HTTP {_resp.get('status')} / {_resp.get('length')}B" if _resp else ""
+        _why = f"  ({r.get('reason')})" if r.get("reason") else ""
+        print(f"   {'✅' if r.get('ok') else '🚫'} #{r.get('index')} {r.get('type')}{_extra}{_why}")
+    print(f"🔁 [replay] 完成：共 {report.get('total')} 步，执行 {report.get('executed')}，"
+          f"被拦/失败 {report.get('blocked')}")
+    try:
+        out_dir = Path(PROJECT_CACHE_DIR) / "handoffs"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out = out_dir / f"replay_result_{time.strftime('%Y%m%d_%H%M%S')}.json"
+        out.write_text(
+            json.dumps({"target": target, "src": src, **report}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        print(f"📄 [replay] 结果已落盘: {out}")
+    except Exception as _exc:  # noqa: BLE001 - 落盘失败不影响重放本身
+        print(f"⚠️ [replay] 结果落盘失败（忽略）: {_exc}")
+    return 0 if int(report.get("executed") or 0) > 0 else 1
+
+
+async def _run_scan_with_exit_cleanup(args) -> None:
+    """扫描主流程 + **进程退出级**会话收口（2026-09-19 资源泄漏收尾第二段）。
+
+    为什么收在这里：`SessionManager` 是**进程级单例**（`get_session_manager()` 全局缓存），
+    其 `close_all()` 在生产路径**零调用点** ⇒ 当前角色会话活到进程退出才被 GC，
+    aiohttp `ClientSession.__del__` 报「Unclosed client session」。
+
+    **不能**放进「每站收尾」（`scan_runner` 的 finalize）：同进程后续扫描/目标会拿到
+    已关闭的角色会话，`session.request` 抛 `RuntimeError: Session is closed`，被兜底
+    `except` 降级成 `(0, err, {})` ⇒ IDOR 等依赖多角色的检测**静默失效**。
+    本函数挂在 CLI 单次调用的进程边界上（`asyncio.run` 只跑一次，见下方 main()），
+    此时已无任何后续扫描，关闭是安全的。
+
+    收口失败一律静默：绝不影响已产出的报告、退出码与 stdout。
+    """
+    stop_evt = asyncio.Event()
+    heartbeat = asyncio.create_task(_progress_heartbeat(stop_evt))
+    try:
+        await main_async(args)
+    finally:
+        stop_evt.set()
+        heartbeat.cancel()
+        try:
+            from vulnclaw.core.auth.session_manager import get_session_manager
+
+            await get_session_manager().close_all()
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            try:
+                from vulnclaw.core.logger import audit_suppressed
+
+                audit_suppressed()
+            except Exception:  # noqa: BLE001 - 连日志都不可用时彻底静默（收尾绝不能再抛）
+                pass
+        # --- 2026-09-21 退出级会话兜底：消除 `Unclosed client session`（真扫实证 ×2）---
+        # 为什么还需要这一步：`SessionManager.close_all()` 只管**平台自己的角色会话**，
+        # 而 `modules/recon.py`、`modules/collectors.py`、`ai/v100/replay.py`、
+        # `phases_taskgen.py`（裸会话补爬）等会各自 `aiohttp.ClientSession()`——
+        # 异常路径上提前 return 时 `async with` 覆盖不到 ⇒ GC 时报 Unclosed client session，
+        # 既是噪音，也是**真实的连接/套接字泄漏**。
+        # 这里在事件循环仍存活的退出点做一次兜底收口（gc 扫一遍，一次性，退出后无并发）。
+        try:
+            import gc
+
+            import aiohttp
+            from vulnclaw.core.logger import logger as _lg
+
+            _stray = [o for o in gc.get_objects()
+                      if isinstance(o, aiohttp.ClientSession) and not o.closed]
+            for _s in _stray:
+                try:
+                    await _s.close()
+                except Exception:  # noqa: BLE001 - 单个会话关不掉不影响其它
+                    pass
+            if _stray:
+                _lg.info(f"🔒 退出兜底：已关闭 {len(_stray)} 个残留 aiohttp 会话（防连接泄漏）")
+        except Exception:  # noqa: BLE001 - 兜底清理绝不影响退出码与报告
+            pass
+        # --- 2026-09-21 退出级**无损合并**（用户："把这些文件合并就行了"）---
+        # 启动时那次合并受 `live_grace_s`（默认 1h）保护，**本轮刚写的**过程文件动不了；
+        # 而进程退出时已无并发写者（Burp 桥 / ffuf 缓存不在合并范围内），故此处用
+        # 很短的 60s 保护窗再合一次：本轮 logs/metrics/http_archive/PoC/报告 一并归档 ⇒
+        # 一轮跑完目录立刻收敛，不必等下一轮启动。
+        # 注意：checkpoint DB（`persistence/*.db`）刚才还在写 ⇒ 仍在保护窗内，不会被动，
+        # `--resume-scan` 不受影响。失败一律静默，绝不影响已产出的报告与退出码。
+        try:
+            from vulnclaw.core.logger import flush_logs
+
+            flush_logs()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from vulnclaw.core.utils import compact_runtime_artifacts
+
+            compact_runtime_artifacts(junk_max_age_h=0.5, live_grace_s=60)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def main():
 
 
@@ -605,6 +779,12 @@ def main():
                         help='本次直连（忽略 .env 的 PROXY；.env 里配了未启动的 Burp 代理时用）')
     parser.add_argument('--no-passive', dest='no_passive', action='store_true',
                         help='禁用浏览器被动爬虫（Burp 不可用时不自动启动 Playwright 采集流量）')
+    # 2026-09-29：--replay 接线（此前只有 cli.py 形参 + replay.py 执行器，**无消费点**）
+    parser.add_argument('--replay', default='',
+                        help='外部验证步骤重放（JSON 文件路径）：逐条执行白名单步骤'
+                             '（login/http_request/wait/expect）并落盘结果；执行完即退出，'
+                             '不跑整轮扫描。安全约束：curl 只解析不执行（禁 shell）+ '
+                             '请求目标必须落在 -t 目标域内（同域/子域）。')
 
 
 
@@ -790,10 +970,74 @@ def main():
         second_factor = getattr(args, "dangerous_confirm", False) or os.environ.get("DANGEROUS_CONFIRM") == "1"
         if interactive or second_factor:
             guard.set_mode("allow")
+            # 2026-09-20：合规模式默认开（危险动作硬拦截）。`--dangerous` 是**显式退出**：
+            # 语义 = "我知道我在做什么，允许真实执行利用"。没有这一步，--dangerous 会被
+            # 合规上限完全覆盖 ⇒ 变成空开关（用户实测指出）。
+            guard.set_compliance(False)
+            print("⚠️ [合规模式] 因 --dangerous（+双因子）已退出合规模式："
+                  "将真实执行利用验证/利用链/MSF/提权验证/远程载荷 —— 请确认目标在授权范围内。")
         else:
             print("⚠️ [DangerGuard] 检测到 --dangerous 但处于非交互环境且缺第二因子"
                   "(--dangerous-confirm / DANGEROUS_CONFIRM=1)，已自动保持 deny 模式，"
                   "不会真实执行利用。如需突破只读，请在交互终端运行或显式传递第二因子。")
+
+    # --- 2026-09-20 启动总览：把"边界到底在哪"打在脸上，避免再出现"这个开关到底有没有用"的疑问 ---
+    # 说明：scope（授权范围）与危险模式是**两个独立维度**——dangerous 只解审批门，不解范围门。
+    try:
+        from vulnclaw.config.settings import settings as _s
+        from vulnclaw.core import danger_guard as _dg
+
+        _g = _dg.guard
+        _scope_raw = str(_s.allowed_scope or "").strip()
+        _scope_n = len([e for e in _scope_raw.split(",") if e.strip()])
+        _scope_txt = (f"{_scope_n} 条白名单（越界请求被 HTTP 客户端层硬拦）"
+                      if _scope_raw else "未配置 = 不限制（建议显式配置）")
+        print("=" * 72)
+        print("🛡️  启动总览")
+        print(f"    授权范围 : {_scope_txt}")
+        print(f"    危险门卫 : mode={_g.mode} | 合规上限={'ON（危险动作一律拒绝）' if _g.compliance else 'OFF（可真实执行利用）'}")
+        print(f"    执法动作 : {'仅 PoC/只读验证（安全）' if (_g.compliance or _g.mode != 'allow') else '真实利用执行（需授权！）'}")
+        # 危险能力可用性：Docker 落地（write/destructive 强制隔离）与 MSF RPC。环境不具备时
+        # **明确标"不可用"**，与"被权限拒绝"区分开——前者给权限也做不到（2026-09-20）。
+        try:
+            from vulnclaw.core.sandbox_runner import docker_available as _dock_ok
+
+            _docker_txt = "可用" if _dock_ok() else "不可用（未装 Docker / 未开虚拟化）"
+        except Exception:  # noqa: BLE001 - 探测失败只影响展示
+            _docker_txt = "探测失败"
+        _msf_txt = ("已配置（未探测连通性）"
+                    if str(_s.msf_rpc_password or "") else "不可用（未配置 MSF_RPC_PASSWORD）")
+        print(f"    危险能力 : Docker 隔离={_docker_txt} | MSF RPC={_msf_txt}")
+        try:
+            from vulnclaw.core.tool_registry import unavailable_capabilities as _unav
+
+            _un = _unav()
+            if _un:
+                print("    已标禁用 : " + "；".join(f"{k}={v}" for k, v in list(_un.items())[:3]))
+        except Exception:  # noqa: BLE001
+            pass
+        print("    提示     : 范围门与危险门相互独立 —— 即使 --dangerous 也无法越界扫描；"
+              "COMPLIANCE_MODE=0 等价于退出合规上限")
+        print("=" * 72)
+    except Exception:  # noqa: BLE001 - 总览打印失败绝不影响扫描
+        pass
+
+    # --- 2026-09-21 过程文件**无损合并**（用户："我要完整的过程，只是把这些文件合并就行了"）---
+    # 语义：同类多个小文件 → 单归档（先写归档成功再删源），**不丢内容**；
+    # 运行中的活文件（Burp 桥/当前轮 DB/cookie jar，mtime < RUNTIME_LIVE_GRACE_S）一律不动。
+    try:
+        from vulnclaw.core.utils import compact_runtime_artifacts
+
+        _merged = compact_runtime_artifacts(
+            junk_max_age_h=float(settings.runtime_junk_max_age_h or 2),
+            keep_persistence=int(settings.runtime_keep_persistence or 3),
+            keep_cookies=int(settings.runtime_keep_cookies or 4),
+            live_grace_s=float(settings.runtime_live_grace_s or 3600),
+        )
+        if any(_merged.values()):
+            print(f"🧹 [合并] 过程文件无损归档: {_merged}")
+    except Exception:  # noqa: BLE001 - 合并失败绝不影响扫描
+        pass
 
     # --- S1: --deep 开启 ReAct 深挖（对本地判定模糊的参数做 LLM 多轮深度渗透） ---
     if getattr(args, "deep", False):
@@ -932,18 +1176,27 @@ def main():
 
 
 
-    # 2026-09-08: 目标 URL 清洗——剥掉聊天/终端复制带来的反引号、引号、首尾空格，
-    # 否则 `https://vercel.com` 这类粘贴会原样进入 URL，触发 E5 越界拦截与侦察失败。
+    # 2026-09-08: 目标 URL 清洗——剥掉聊天/终端复制带来的反引号、引号、首尾空格。
+    # 2026-09-19: 升级为完整归一化（core.utils.normalize_target_url）：无前缀/错协议/
+    # 大小写/多余斜杠/`host:port` 一律吃掉，保证后续 urlparse().hostname 必非空
+    # （此前 `-t pornbox.com` 会得到 hostname=None，Cookie 就绪检查与请求 URL 全废）。
+    from vulnclaw.core.utils import normalize_target_url as _normalize_target_url
     if getattr(args, 'target', None):
-        args.target = args.target.strip().strip("`'\"").strip()
-        if not args.target:
-            parser.error("-t/--target 提供的 URL 为空（仅含反引号/引号）")
+        try:
+            args.target = _normalize_target_url(args.target)
+        except ValueError as _exc:
+            parser.error(f"-t/--target 无法解析为合法目标: {_exc}")
     if getattr(args, 'target_list', None):
         args.target_list = str(args.target_list).strip()
 
     # P1-3: resume 重放死信队列（不要求 -t，执行完直接退出）
     if getattr(args, 'resume', False):
         sys.exit(run_resume(getattr(args, 'scan_id', '') or ''))
+
+    # SP-REPLAY: --replay 独立重放模式（2026-09-29 接线）。放在目标归一化之后
+    # （域锁定要的是 normalize 过的 args.target），执行完直接退出、不跑整轮扫描。
+    if getattr(args, 'replay', ''):
+        sys.exit(asyncio.run(_run_replay_only(args)))
 
     # 插件市场 CLI 子命令不需要 -t 目标（与 --health 同理豁免）
     _plugin_cli = (
@@ -1325,7 +1578,8 @@ def main():
 
 
 
-        asyncio.run(main_async(args))
+        # 进程边界收口：主流程 + 会话管理器当前角色会话（见 _run_scan_with_exit_cleanup）。
+        asyncio.run(_run_scan_with_exit_cleanup(args))
 
 
 

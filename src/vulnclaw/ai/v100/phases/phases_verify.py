@@ -42,7 +42,7 @@ def _llm_degraded(self) -> bool:
     阈值可通过 settings.verify_fallback_qps_threshold 配置（默认 2.5）。
     """
     try:
-        threshold = float(getattr(settings, "verify_fallback_qps_threshold", 2.5))
+        threshold = float(settings.verify_fallback_qps_threshold)
         rl = getattr(self, "rate_limiter", None)
         if rl is None:
             return False
@@ -67,6 +67,17 @@ def _local_rule_verify(self, vuln: Dict) -> str:
     vuln_type_l = vuln_type.lower()
     evidence = str(vuln.get("evidence", ""))
     ev = evidence.lower()
+    # D2①（2026-10-05 修）：否定语境下的证据关键词不得当作命中。
+    # 例：evidence="未发现 sql 报错" 含 "sql" 却是"未发现"⇒ 不能判 sql_error_marker。
+    # 仅作用于下方"关键词文本匹配"分支；上方引擎结构化标志（file_read/cmd_exec…）不受影响。
+    _NEGATION = (
+        "未发现", "未检出", "未检测到", "未出现", "未返回", "未触发", "未成功",
+        "没有", "不存在", "无报错", "无错误", "无异常", "无注入", "无漏洞", "无回显",
+        "no error", "no sql", "no injection", "not found", "not detected",
+        "not vulnerable",
+    )
+    if any(n in evidence or n in ev for n in _NEGATION):
+        return ""
     # 2) evidence 关键词分类匹配
     if "ldap" in vuln_type_l:
         if any(k in ev for k in (
@@ -239,7 +250,7 @@ async def _verify_cross_batch(self, group: list) -> Optional[Dict[int, Dict]]:
         {组内下标: {"confirmed": bool, "confidence": str, ...}}；
         未启用 / 解析失败 / 异常 → None（调用方回退逐条验证，不降低准确率）。
     """
-    if len(group) < 2 or not getattr(settings, "verify_batch_ai", True):
+    if len(group) < 2 or not settings.verify_batch_ai:
         return None
 
     lines = []
@@ -398,8 +409,8 @@ async def _verify_all_findings(self):
         else:
             low_info.append(v)
     pending_sorted = critical_high + medium + low_info
-    MAX_AI_VERIFY = 80
-    MAX_LOW_INFO_VERIFY = 30
+    MAX_AI_VERIFY = settings.verify_max_concurrent_ai
+    MAX_LOW_INFO_VERIFY = settings.verify_max_low_info_ai
     verified_count = 0
     total = len(pending_sorted)
     # Reserve the complete verification budget before starting any work.  This
@@ -433,11 +444,11 @@ async def _verify_all_findings(self):
     gate = None
     prescreen_local: list = []
     prescreen_total = len(verify_items)
-    if getattr(settings, "filter_first_verify", True) and verify_items:
+    if settings.filter_first_verify and verify_items:
         try:
             from vulnclaw.ai.cost_router import VerifyBudgetGate, pre_screen_candidates
 
-            gate = VerifyBudgetGate(int(getattr(settings, "verify_llm_call_budget", 120)))
+            gate = VerifyBudgetGate(int(settings.verify_llm_call_budget))
             self._a44_gate = gate
             fp_ids, _ps_calls = await pre_screen_candidates(self, [v for _, v in verify_items])
             if fp_ids:
@@ -455,7 +466,7 @@ async def _verify_all_findings(self):
         except Exception as _a44_exc:  # noqa: BLE001
             logger.debug(f"[A4.4] 粗筛不可用，候选全量进 verify: {_a44_exc}")
     # ===== E 方案: 交叉验证层（开源工具对照）=====
-    if getattr(settings, "cross_check_enabled", True) and verify_items:
+    if settings.cross_check_enabled and verify_items:
         try:
             from vulnclaw.modules.vuln_scanner.cross_verify import cross_check_findings
             _checked = await cross_check_findings([v for _, v in verify_items])
@@ -592,10 +603,10 @@ async def _verify_all_findings(self):
             return ai_result, burp_verified
     # A 方案步骤2/3: 断言前置——组装证据包、并发 probe，客观信号落回 finding。
     # 必须在 batch 分组（下方 _verify_cross_batch 调用）之前执行，否则 batch prompt 吃不到。
-    if getattr(settings, "verify_evidence_pack", True) or getattr(settings, "verify_probe_before_ai", True):
+    if settings.verify_evidence_pack or settings.verify_probe_before_ai:
         for _pv in verify_items:
             _pv[1]["evidence_pack"] = build_evidence_pack(_pv[1], None)
-        if getattr(settings, "verify_probe_before_ai", True) and not self._llm_degraded():
+        if settings.verify_probe_before_ai and not self._llm_degraded():
             await asyncio.gather(
                 # 调度审计L：显式以模块函数形态调用并传入 self/vuln。
                 # 经 bind_phase_methods 绑定后 self._probe_before_ai(v) 偶发把 v 当作
@@ -614,7 +625,7 @@ async def _verify_all_findings(self):
     preset_ai: Dict[int, Dict] = {}
     batch_groups = 0
     batch_items = 0
-    if getattr(settings, "verify_batch_ai", True) and len(verify_items) > 1:
+    if settings.verify_batch_ai and len(verify_items) > 1:
         groups: Dict[tuple, list] = {}
         for _, vuln in verify_items:
             gkey = (
@@ -669,7 +680,10 @@ async def _verify_all_findings(self):
             continue
         if action == "bundle":
             if vuln.get("ai_verdict") == "非漏洞":
-                logger.debug(f"   ❌ Bundle 判定未确认： {vuln_type} (参数： {vuln_param})")
+                # 2026-09-21：此处原为 `logger.debug`（默认不可见）⇒ 真扫里"引擎命中了、
+                # 报告里没有"完全查不到原因。改为 INFO + 计入命中漏斗账本。
+                self._funnel_bump("dropped", 1, "bundle_ai_nonvuln")
+                logger.info(f"   ❌ Bundle 判定非漏洞（丢弃）： {vuln_type} (参数： {vuln_param})")
                 continue
             vuln["confidence"] = "high" if vuln.get("ai_verdict") == "真实漏洞" else "medium (rule fallback)"
             self._add_finding(_downgrade_unconfirmed_verdict(vuln))
@@ -919,7 +933,7 @@ async def _verify_cross(
         # 串行版本会等待每个 provider 的 ask() 返回后再发起下一个，
         # 这里改为同时发起最多 3 路 ask()，再等全部完成后做 majority 统计。
         # 每路请求单独超时 20s，防止单路模型卡死拖慢整条流式验证。
-        _VERIFY_CROSS_TIMEOUT = 20.0
+        _VERIFY_CROSS_TIMEOUT = settings.verify_cross_timeout_s
         async def ask_model(provider_key, client):
             try:
                 return await asyncio.wait_for(
@@ -938,7 +952,7 @@ async def _verify_cross(
                 )
             except asyncio.TimeoutError as te:
                 # gather 用 return_exceptions=True，超时/异常统一交回主循环。
-                # ⚠️ 返回异常 = **弃权**（不计票），不再按 False 计成反对票（2026-09-18 修）。
+                # ⚠️ 返回异常 = **弃权**（不计票）—— 见 docs/records/incidents/2026-09-18-verify-call-failure-counted-as-no.md：按 False 计成反对票会让 required_votes 永远凑不够，真洞被压成 confirmed=False。
                 return te
         # Keep provider order stable so votes and reports remain deterministic,
         # while allowing the three independent model calls to overlap.
@@ -965,11 +979,7 @@ async def _verify_cross(
             if isinstance(result, asyncio.CancelledError):
                 raise result
             if isinstance(result, Exception):
-                # 2026-09-18 修正：原实现在此 append(False)，把"调用失败"当成"判定为否"
-                # 的**反对票** —— 与本项目 multi_agent_verify_batch 的既有纪律
-                # （无标记=反对票，**调用失败=弃权**）自相矛盾。后果：required_votes=2 时
-                # 只要 2 路里挂 1 路，真漏洞的得票上限就只剩 1，被静默压成
-                # confirmed=False（**漏报真洞**）。
+                # 见 docs/records/incidents/2026-09-18-verify-call-failure-counted-as-no.md —— 原实现 append(False)，把"调用失败"当成反对票（既有纪律是「调用失败=弃权」）⇒ required_votes=2 时只要挂 1 路，真漏洞得票上限只剩 1，被静默压成 confirmed=False。
                 logger.debug(f"模型 {provider_key} 未产出有效判定（计弃权）: {result}")
                 abstained += 1
                 vote_rows.append({"provider": provider_key, "is_vuln": None,
@@ -1178,7 +1188,7 @@ _SEV_RANK = {"Critical": 5, "High": 4, "Medium": 3, "Low": 2, "Info": 1}
 async def llm_judge_dedup(orch, findings: list) -> list:
     """C9: 同 type+url 且参数不同的多条 finding，用模型二次判定是否同一底层漏洞，
     合并降噪（保留最高档位，证据合并；不丢弃漏洞信息）。"""
-    if not getattr(settings, "llm_as_judge_dedup", False):
+    if not settings.llm_as_judge_dedup:
         return findings
     if len(findings) < 2:
         return findings
@@ -1236,7 +1246,7 @@ async def llm_judge_dedup(orch, findings: list) -> list:
 def hallucination_suppress(orch, findings: list) -> list:
     """C10: 幻觉抑制。丢弃被模型明确判定为'非漏洞/误报/幻觉'的 finding（清理 LLM
     误报产生的噪音），但 Critical/High 一律保留以免漏报。"""
-    if not getattr(settings, "hallucination_suppression", False):
+    if not settings.hallucination_suppression:
         return findings
     out = []
     dropped = 0
@@ -1266,7 +1276,7 @@ async def _run_verify_block(self) -> None:
     await self._verify_all_findings()
     # C9/C10: AI 去重 + 幻觉抑制（配置默认开启；异常则保留原始结果，绝不阻断出报告）
     try:
-        if getattr(settings, "llm_as_judge_dedup", False) or getattr(settings, "hallucination_suppression", False):
+        if settings.llm_as_judge_dedup or settings.hallucination_suppression:
             from vulnclaw.ai.v100.phases.phases_verify import llm_judge_dedup, hallucination_suppress
             self.findings = await llm_judge_dedup(self, self.findings)
             self.findings = hallucination_suppress(self, self.findings)
@@ -1286,7 +1296,7 @@ def _apply_final_review_gate(self) -> None:
     开关：settings.final_review_gate（默认 True）。幂等。
     """
     try:
-        if not getattr(settings, "final_review_gate", True):
+        if not settings.final_review_gate:
             return
         _doubt_markers = ("待人工复核", "低优先级", "非漏洞", "预算已满",
                           "未确认", "无回显/无响应证据", "响应异常", "LLM 降级", "LLM降级")
@@ -1313,11 +1323,14 @@ def _apply_final_review_gate(self) -> None:
             f["severity"] = "Info"
             f["verdict"] = "pending_review"
             f["pending_review_reason"] = av or "验证未背书（engine 模板）"
-            self._pending_review.append({
-                k: f.get(k) for k in ("url", "type", "parameter", "ai_verdict",
-                                      "original_severity", "payload", "evidence")
-                if f.get(k) is not None
-            })
+            # 统一台账（用户："统一记录在报告里方便 AI 再次验证"）：把"降级为待复核"的原因、
+            # 原判严重性与 AI 裁决一起留给复核 AI（原实现只留 6 个裸字段，看不出为什么降级）。
+            self._pending_review_add(
+                kind="finding",
+                reason=("suspicious_type" if "疑似" in str(f.get("type") or "") else "low_confidence"),
+                finding=f,
+                extra={"ai_verdict": av, "original_severity": sev, "gate": "final_review",
+                       "note": "verify 未背书且缺实锤证据，已降为 Info"})
             downgraded += 1
         if downgraded:
             logger.warning(
@@ -1326,6 +1339,13 @@ def _apply_final_review_gate(self) -> None:
             )
     except Exception as _ge:  # noqa: BLE001
         logger.warning(f"终稿收敛异常（跳过，保留原样）: {_ge}")
+    # 2026-09-21 命中漏斗账本（报告前最后一站）：把"引擎原始命中 → 进验证 → 入库 → 报告"
+    # 的每一步计数落盘并打一行摘要，使"为什么什么结果都没有"永远可回答（详见 _funnel_bump 注释）。
+    # 放在终稿门**之后**：此处 `self.findings` 已是最终待出报告集合 ⇒ published/report 计数才有意义。
+    try:
+        self._funnel_summary()
+    except Exception:  # noqa: BLE001 - 账本失败绝不影响出报告
+        pass
 
 
 __all__ = ['_severity_verify_plan', '_verify_cross_batch', '_should_upgrade_low_info', '_llm_degraded', '_local_rule_verify', '_verify_all_findings', '_verify_cross', '_poll_collaborator_callback', '_verify_with_burp_repeater', 'llm_judge_dedup', 'hallucination_suppress', '_run_verify_block', '_apply_final_review_gate']

@@ -25,6 +25,7 @@ import asyncio
 import hashlib
 import threading
 import time
+from collections import OrderedDict
 import aiohttp
 from typing import Any, Dict, List, Optional, Tuple, Union
 from vulnclaw.dashboard.server import ScanEvent, emit_event
@@ -192,7 +193,17 @@ class TokenBudget:
 
 
 _TOKEN_BUDGET_SINGLETON = None
-_TOKEN_BUDGET_LOCK = asyncio.Lock()
+# 2026-10-04：原先是 `asyncio.Lock()`，且**全仓库从未被使用**——纯粹的"虚假安全感"。
+# 两个问题：
+#   1. **没用**：作者显然意识到了这个竞态（所以建了锁），但 `get_token_budget` 的
+#      check-then-set 完全没引用它 ⇒ 后来人看到这行会误以为"这里有保护"。
+#   2. **用不了**：`get_token_budget` 是**同步函数**（返回 `TokenBudget`，非 await），
+#      `asyncio.Lock` 必须 `async with`，在同步函数里根本没有 await 点可用。
+# ⇒ 改为 `threading.Lock()`：本函数确实可能被多线程并发调用（模块内多处
+# `ThreadPoolExecutor`；`reset()` 自身就用 `ThreadPoolExecutor` 兜 asyncio 无loop 的情况），
+# 且 `TokenBudget` 内部状态是**成本计数器**——一旦 check-then-set 竞态分裂出两个实例，
+# 两者**各自独立计数**，会让预算上限实际失效（超支一倍），属正确性问题而非性能问题。
+_TOKEN_BUDGET_LOCK = threading.Lock()
 # P0-6：按 scan_id 隔离的预算实例（避免并发扫描互相污染计数）
 _TOKEN_BUDGET_BY_SCAN: dict = {}
 
@@ -202,44 +213,53 @@ def get_token_budget(
     max_rounds: int = 999999,
     scan_id: Optional[str] = None,
 ) -> TokenBudget:
-    """取预算实例。传 scan_id → 该扫描独占实例；不传 → 兼容旧进程级单例。"""
+    """取预算实例。传 scan_id → 该扫描独占实例；不传 → 兼容旧进程级单例。
+
+    2026-10-04：check-then-set 改为**在锁内**完成。原先无保护：
+        budget = _TOKEN_BUDGET_BY_SCAN.get(scan_id)   # ← 读到 None
+        budget = TokenBudget(...)                     # ← 构造期间可被别的线程插入
+        _TOKEN_BUDGET_BY_SCAN[scan_id] = budget       # ← 覆盖
+    两个线程会各自造一个实例，后写覆盖先写，**先拿到实例的调用方仍在用它**——
+    于是同一 scan 出现两份独立计数器，预算上限失效。
+    """
     global _TOKEN_BUDGET_SINGLETON
-    if scan_id:
-        budget = _TOKEN_BUDGET_BY_SCAN.get(scan_id)
-        if budget is None:
-            budget = TokenBudget(
+    with _TOKEN_BUDGET_LOCK:
+        if scan_id:
+            budget = _TOKEN_BUDGET_BY_SCAN.get(scan_id)
+            if budget is None:
+                budget = TokenBudget(
+                    max_total_tokens=max_total_tokens,
+                    max_rounds=max_rounds,
+                )
+                _TOKEN_BUDGET_BY_SCAN[scan_id] = budget
+            return budget
+        if _TOKEN_BUDGET_SINGLETON is None:
+            _TOKEN_BUDGET_SINGLETON = TokenBudget(
                 max_total_tokens=max_total_tokens,
-                max_rounds=max_rounds,
+                max_rounds=max_rounds
             )
-            _TOKEN_BUDGET_BY_SCAN[scan_id] = budget
-        return budget
-    if _TOKEN_BUDGET_SINGLETON is None:
-        _TOKEN_BUDGET_SINGLETON = TokenBudget(
-            max_total_tokens=max_total_tokens,
-            max_rounds=max_rounds
-        )
-    return _TOKEN_BUDGET_SINGLETON
+        return _TOKEN_BUDGET_SINGLETON
 
 
 def release_token_budget(scan_id: Optional[str] = None) -> None:
-    """释放按 scan 隔离的预算实例（扫描结束时调用，防长驻内存泄漏）。"""
-    if scan_id:
-        _TOKEN_BUDGET_BY_SCAN.pop(scan_id, None)
-        return
-    _TOKEN_BUDGET_BY_SCAN.clear()
+    """释放按 scan 隔离的预算实例（扫描结束时调用，防长驻内存泄漏）。
+
+    2026-10-04：与 `get_token_budget` **共用同一把锁**。它改的是同一份字典，
+    若不加锁，会与并发中的 `get` 撞出 `KeyError`（`.pop` 后另一方再 pop）
+    或"刚创建的实例被立刻清掉、调用方拿到已失效预算"。
+    """
+    with _TOKEN_BUDGET_LOCK:
+        if scan_id:
+            _TOKEN_BUDGET_BY_SCAN.pop(scan_id, None)
+            return
+        _TOKEN_BUDGET_BY_SCAN.clear()
 
 
 def resolve_model_aliases(aliases: List[str]) -> List[str]:
     """修复：支持 mapping 为字符串或 dict"""
     if not aliases:
         return []
-    mapping = getattr(settings, 'ai_model_aliases', {
-        "1": "glm-4-flash",
-        "2": "qwen-plus-2025-07-28",
-        "3": "glm-4.5-air",
-        "4": "deepseek-ai/DeepSeek-V3.1-Terminus",
-        "5": "glm-4.7"
-    })
+    mapping = settings.ai_model_aliases
     # 修复：如果 mapping 是字符串，尝试解析为 JSON
     if isinstance(mapping, str):
         try:
@@ -258,13 +278,7 @@ def resolve_model_aliases(aliases: List[str]) -> List[str]:
 
 
 def resolve_model_alias(model: str) -> str:
-    mapping = getattr(settings, 'ai_model_aliases', {
-        "1": "glm-4-flash",
-        "2": "qwen-plus-2025-07-28",
-        "3": "glm-4.5-air",
-        "4": "deepseek-ai/DeepSeek-V3.1-Terminus",
-        "5": "glm-4.7"
-    })
+    mapping = settings.ai_model_aliases
     if isinstance(mapping, str):
         try:
             mapping = json.loads(mapping)
@@ -274,13 +288,7 @@ def resolve_model_alias(model: str) -> str:
 
 
 def get_code_to_model() -> Dict[str, str]:
-    mapping = getattr(settings, 'ai_model_aliases', {
-        "1": "glm-4-flash",
-        "2": "qwen-plus-2025-07-28",
-        "3": "glm-4.5-air",
-        "4": "deepseek-ai/DeepSeek-V3.1-Terminus",
-        "5": "glm-4.7"
-    })
+    mapping = settings.ai_model_aliases
     if isinstance(mapping, str):
         try:
             mapping = json.loads(mapping)
@@ -299,10 +307,10 @@ def get_configured_ai_models() -> List[str]:
     所有读 AI 模型池的地方都应统一走这里，避免兜底默认值不一致。
     """
     try:
-        mode = getattr(settings, 'ai_mode', None)
-        raw = getattr(settings, 'ai_models', None)
+        mode = settings.ai_mode
+        raw = settings.ai_models
         if not raw:
-            raw = list(getattr(settings, 'DEFAULT_AI_MODEL_CODES', ["1", "2", "4", "5"]))
+            raw = list(settings.DEFAULT_AI_MODEL_CODES)
         if isinstance(raw, str):
             raw = [m.strip() for m in raw.split(",") if m.strip()]
         elif isinstance(raw, (list, tuple)):
@@ -331,6 +339,22 @@ def get_configured_ai_models() -> List[str]:
         return []
 
 
+def is_ai_enabled() -> bool:
+    """当前配置下 AI 是否可用（= 档位规则解析后仍有可用模型）。
+
+    ⚠️ 判据只能问"模型池是否为空"，**不要写 `if settings.ai_mode:`**。
+    `ai_mode` 是 `Optional[int]` 的0~4 档位，**`None` 表示"未设置"、按
+    `get_configured_ai_models` 的规则走"用 AI_MODELS 全部"，属于 AI 启用态**；
+    唯一表示"关闭"的是显式 `0`（纯引擎模式，也是成本熔断的降级目标，
+    见 `ai/v100/orchestrator.py:1589` `settings.ai_mode = 0`）。
+    历史事故（2026-10-03 修）：`ai/dispatcher.py` 的子 agent LLM 注入与 LLM
+    角色根编排都用 `if settings.ai_mode:` 判定，而 `None` 是 falsy ⇒
+    "未设置"被当成"关闭"，两条编排路径在默认配置（`.env` 不含 AI_MODE）下**静默不跑**。
+    与 `get_llm_client` 内部口径一致（都用 `get_configured_ai_models()`）。
+    """
+    return bool(get_configured_ai_models())
+
+
 def get_remote_agents() -> List[Dict[str, Any]]:
     """返回当前配置下启用的远程 AI Agent 列表（0~N 个，已过安全校验）。"""
     from vulnclaw.ai.remote_agents import get_remote_agents as _get_remote_agents
@@ -341,8 +365,12 @@ class LLMClient:
     _blocked_models = set()
     _last_rate_limit_time = 0
     _rate_limit_cooldown = 60
-    # ===== P1-2: 语义缓存（类级共享，sha256(model+system+prompt)，1h TTL） =====
-    _semantic_cache: Dict[str, Tuple[float, str]] = {}
+    # ===== P1-2: 语义缓存（类级共享，sha256(model+system+prompt+temperature)，1h TTL） =====
+    # 结构是 **真 LRU**（OrderedDict，队首=最久未使用，队尾=最近使用）：
+    # 命中/写入都 move_to_end，超上限从队首 popitem(last=False) 逐出。
+    # ⚠️ 旧实现用普通 dict + `items()[-max//2:]` 切片裁剪：那是**按插入顺序的 FIFO**，
+    #    且一次批量丢弃一半（缓存热度被打散、命中率抖动），注释却写成"有界 LRU"。
+    _semantic_cache: "OrderedDict[str, Tuple[float, str]]" = OrderedDict()
     _semantic_lock = threading.Lock()
     _cache_hits = 0
     _cache_misses = 0
@@ -361,10 +389,10 @@ class LLMClient:
         max_rounds: int = 999999,
         budget: Optional[TokenBudget] = None,
     ):
-        self.provider = provider or getattr(settings, 'ai_provider', 'zhipu')
-        self.api_base = api_base or getattr(settings, 'ai_api_base', 'https://open.bigmodel.cn/api/paas/v4/')
-        self.api_key = api_key or getattr(settings, 'ai_api_key', '')
-        self.timeout = timeout or getattr(settings, 'ai_timeout', 300)
+        self.provider = provider or settings.ai_provider
+        self.api_base = api_base or settings.ai_api_base
+        self.api_key = api_key or settings.ai_api_key
+        self.timeout = timeout or settings.ai_timeout
 
         if budget is not None:
             self.budget = budget
@@ -379,7 +407,7 @@ class LLMClient:
         self.models = [m for m in self.models if m not in LLMClient._blocked_models]
 
         self.model_configs = {}
-        configs_raw = getattr(settings, 'ai_model_configs', None)
+        configs_raw = settings.ai_model_configs
         if configs_raw:
             if isinstance(configs_raw, dict):
                 self.model_configs = configs_raw
@@ -418,7 +446,16 @@ class LLMClient:
         return "glm-4.7" in model_name
 
     def _get_model_provider(self, model_name: str) -> str:
-        """Sprint 1: 模型名 → Provider 映射（用于熔断器分组）。"""
+        """模型名 → Provider 映射。
+
+        ⚠️ 本方法**同时**用于两处，二者语义不同，改动需谨慎：
+        ① `_call_model_once` 取 `AI_MODEL_CONFIGS[provider]` 的 base_url/api_key
+           （endpoint 解析，core.py:837）——这里"未知模型归 zhipu"是**有意的
+           兜底**：默认部署就是智谱，未知模型名仍应走智谱接口。
+        ② 熔断器分组（`breaker_for` 的入参）。
+        ② 里"未知归 zhipu"是**错的**（见 `_breaker_group`），故熔断分组不再复用
+        本方法，改用 `_breaker_group`。
+        """
         mn = model_name.lower()
         if "glm" in mn or "zhipu" in mn:
             return "zhipu"
@@ -427,6 +464,34 @@ class LLMClient:
         if "deepseek" in mn:
             return "siliconflow"
         return "zhipu"
+
+    def _breaker_group(self, model_name: str) -> str:
+        """熔断器分组键：把 provider 解析失败**隔离**到模型名自身。
+
+        为什么不能直接用 `_get_model_provider` 的返回值分组（2026-10-05 修复）：
+        ① siliconflow 缺口 —— deepseek 系模型映射为 `siliconflow`，而默认
+           `PROVIDER_PRIORITY=['zhipu','aliyun']` 不含它 ⇒ 旧代码
+           `_breakers.get('siliconflow')` 恒 None ⇒ `if breaker:` 静默跳过 ⇒
+           **siliconflow 的失败永远不记入任何熔断器**（现由
+           `ProviderFailover.breaker_for` 按需创建补上）。
+        ② 归 zhipu 污染 —— 旧默认分支把**所有未知模型名**（gpt-4o / claude /
+           moonshot / kimi / 任何 OpenRouter `xxx/yyy:free`）一律归 zhipu。
+           这些模型的失败会累加到**智谱**的熔断器上，攒够 3 次把智谱熔断 ⇒
+           真正健康的智谱模型被误跳过（`ask` 直接抛"所有模型均被熔断跳过"）。
+
+        故：能解析出已知厂商就用该厂商；解析不出则回落到**模型名本身**作为
+        分组键 —— 失败照样进熔断器（不丢记账），但只污染自己这一组，
+        不会误杀无关 provider。分组键是模型名而非厂商名是刻意的：熔断器度量的是
+        "这个调用目标可不可用"，同名模型背后换厂商时才会归组，不影响可用性判断。
+        """
+        mn = (model_name or "").lower()
+        if "glm" in mn or "zhipu" in mn:
+            return "zhipu"
+        if "qwen" in mn or "tongyi" in mn:
+            return "aliyun"
+        if "deepseek" in mn:
+            return "siliconflow"
+        return f"unresolved:{model_name}"
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -522,7 +587,7 @@ class LLMClient:
         # P1-2: 语义缓存查缓存（命中直接返回，省 Token / 省调用）。
         # key = sha256(解析后模型集合 + system + prompt + temperature)——
         # temperature 参与 key 防"采样档位不同缓存串味"；失效策略为 1h TTL +
-        # FIFO 超标裁剪（见写入侧），全类共享、进程内单实例。
+        # **LRU** 超标逐出（见写入侧），全类共享、进程内单实例。
         cache_key = None
         if use_cache:
             norm = " ".join(prompt.split())
@@ -537,9 +602,13 @@ class LLMClient:
                 if item is not None:
                     ts, value = item
                     if now - ts <= LLMClient._semantic_cache_ttl:
+                        # LRU：命中即刷新"最近使用"位置（move_to_end），
+                        # 使其在后续超限逐出时排到最后，而不是按插入时间被清掉。
+                        LLMClient._semantic_cache.move_to_end(cache_key)
                         LLMClient._cache_hits += 1
                         logger.debug(f"♻️ [LLMCache] 语义缓存命中: {cache_key[:12]}")
                         return value
+                    # TTL 过期项立刻清除（不参与 LRU 排序，避免占用容量）
                     LLMClient._semantic_cache.pop(cache_key, None)
                 LLMClient._cache_misses += 1
 
@@ -590,11 +659,11 @@ class LLMClient:
         # 瞬时错误（5xx/超时/连接/限流/空返回）→ 整轮退避后重试；永久错误不重试：
         # 内容审核 → 模型黑名单（跨调用），401/403 认证失败 → 本轮 dead_models 剔除。
         try:
-            extra_rounds = max(0, int(getattr(settings, "llm_retry_rounds", 2)))
+            extra_rounds = max(0, int(settings.llm_retry_rounds))
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             extra_rounds = 2
         try:
-            backoff_base = max(0.0, float(getattr(settings, "llm_backoff_base", 2.0)))
+            backoff_base = max(0.0, float(settings.llm_backoff_base))
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             backoff_base = 2.0
         last_error = None
@@ -607,10 +676,14 @@ class LLMClient:
                 if model in dead_models:
                     continue
                 # Sprint 1: 检查该模型所属 Provider 的熔断状态
+                # 走 ProviderFailover 公共方法 breaker_for()，不再跨模块直读私有
+                # _breakers。语义与 ask_with_failover 不同：ask_with_failover 是
+                # "按 priority 切换 provider"，这里需要的是"按**本模型列表**跳过
+                # 熔断的模型"，由本方法自己决定跳过与切换。
                 if self._failover:
-                    provider = self._get_model_provider(model)
-                    breaker = self._failover._breakers.get(provider)
-                    if breaker and breaker.state == "OPEN":
+                    provider = self._breaker_group(model)
+                    breaker = self._failover.breaker_for(provider)
+                    if breaker.state == "OPEN":
                         logger.info(f"🔌 [Failover] {provider} 熔断中，跳过模型 {model}")
                         breaker_skipped.add(model)
                         continue
@@ -637,9 +710,18 @@ class LLMClient:
                         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                             audit_suppressed()
                         if not _hard:
+                            # 刻意**不记熔断失败、也不记成功**（2026-10-05 复核）：
+                            # 拒答是**内容/安全对齐**的判定，不是 provider 可用性问题
+                            # ——请求已 200 返回、内容非空，链路是通的。若记 on_failure，
+                            # 连续 3 次"这个 prompt 被拒"就会把**健康**的 provider 熔断，
+                            # 而拒答与 prompt 主题强相关（SQLi/绕过类必被拒），等于让
+                            # 熔断器按话题误杀可用 provider；若记 on_success，则会清零
+                            # 该 provider 真实的网络/5xx 失败计数，掩盖抖动。
+                            # 与下方硬拒答"不进 _blocked_models"是同一条理由：
+                            # 拒答 = 这个 prompt 被拒 ≠ 该模型不可用。
                             logger.warning(
                                 f"🚫 模型 {model} 疑似软拒答（句首拒绝后转述原理）："
-                                "记失败且**不写入语义缓存**"
+                                "**不记熔断账**（拒答≠不可用）且不写入语义缓存"
                             )
                             return result
                         logger.warning(
@@ -647,6 +729,8 @@ class LLMClient:
                         )
                         # 刻意**不进全局 _blocked_models** —— 拒答通常是"这个 prompt 被拒"，
                         # 而非"该模型不可用"，全局拉黑会永久损失一个可用 provider。
+                        # 同理**不记熔断失败**（理由见上方软拒答注释）：熔断器度量的是
+                        # 端点可用性，拒答是内容策略判定，记进去会误杀健康 provider。
                         dead_models.add(model)
                         last_error = RuntimeError(
                             f"模型 {model} 拒答（安全对齐拒绝执行该请求）"
@@ -655,20 +739,21 @@ class LLMClient:
                     if result and result.strip():
                         # Sprint 1: 调用成功 → 恢复熔断器
                         if self._failover:
-                            provider = self._get_model_provider(model)
-                            breaker = self._failover._breakers.get(provider)
-                            if breaker:
-                                await breaker.on_success()
+                            provider = self._breaker_group(model)
+                            await self._failover.breaker_for(provider).on_success()
                         try:
                             get_metrics().inc_ai_call(model, True)
                         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                             audit_suppressed()
-                        # P1-2: 写入语义缓存（1h TTL，有界 LRU）
+                        # P1-2: 写入语义缓存（1h TTL，有界 **LRU**）
                         if use_cache and cache_key:
                             try:
                                 with LLMClient._semantic_lock:
                                     LLMClient._semantic_cache[cache_key] = (time.time(), result)
+                                    # 写入即"最近使用"：同一 prompt 重写时也刷新位置
+                                    LLMClient._semantic_cache.move_to_end(cache_key)
                                     if len(LLMClient._semantic_cache) > LLMClient._semantic_cache_max:
+                                        # ① 先清 TTL 过期项（可一次性释放容量，比逐出有效条目划算）
                                         now = time.time()
                                         expired = [
                                             k for k, (t, _) in LLMClient._semantic_cache.items()
@@ -676,14 +761,29 @@ class LLMClient:
                                         ]
                                         for k in expired:
                                             LLMClient._semantic_cache.pop(k, None)
-                                        if len(LLMClient._semantic_cache) > LLMClient._semantic_cache_max:
-                                            LLMClient._semantic_cache = dict(
-                                                list(LLMClient._semantic_cache.items())[-LLMClient._semantic_cache_max // 2:]
-                                            )
+                                        # ② 仍未收敛 → 按 LRU 逐个逐出**队首（最久未使用）**。
+                                        #    旧实现是 `items()[-max//2:]` 切片保留末半：一次丢 50%、
+                                        #    且顺序口径是"插入时间"而非"最近使用时间"，热 key 会被误杀。
+                                        while len(LLMClient._semantic_cache) > LLMClient._semantic_cache_max:
+                                            LLMClient._semantic_cache.popitem(last=False)
                             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                                 audit_suppressed()
                         return result
                     else:
+                        # 空返回 = **Provider 侧异常**（与拒答相反）：本行自己的注释
+                        # 就把它归入"瞬时异常"（transient_seen=True ⇒ 退避重试），
+                        # 而退避重试的同类条件（5xx/超时/限流）走 except 分支时
+                        # **都记了 on_failure**。故此处同样记失败，保持熔断器
+                        # "Provider 不可用"这一单一语义的一致性；否则空返回会成为
+                        # 唯一一条既重试又不记账的路径，凭空吃掉 failure_threshold
+                        # 名额却让熔断器看不见。
+                        # ⚠️ 现状：_call_model_once 对空内容是 raise（见其
+                        # "模型返回空内容"），故生产路径走的是 except 分支、已记账；
+                        # 本分支仅在 _call_model_once 被覆写/桩化时可达。保留记账
+                        # 是为语义一致，不依赖其可达性。
+                        if self._failover:
+                            provider = self._breaker_group(model)
+                            await self._failover.breaker_for(provider).on_failure()
                         logger.warning(f"⚠️ 模型 {model} 返回空内容，切换到下一个模型...")
                         transient_seen = True  # P5-2: 空返回视为瞬时异常，值得退避重试
                         continue
@@ -691,10 +791,8 @@ class LLMClient:
                     error_str = str(e)
                     # Sprint 1: 记录 Provider 失败到熔断器
                     if self._failover:
-                        provider = self._get_model_provider(model)
-                        breaker = self._failover._breakers.get(provider)
-                        if breaker:
-                            await breaker.on_failure()
+                        provider = self._breaker_group(model)
+                        await self._failover.breaker_for(provider).on_failure()
                     if "内容审核" in error_str or "contentFilter" in error_str:
                         logger.warning(f"🚫 模型 {model} 因内容审核被屏蔽，加入黑名单")
                         LLMClient._blocked_models.add(model)
@@ -751,6 +849,24 @@ class LLMClient:
         async with self._semaphore:
             prompt = self._clean_string(prompt)
             system = self._clean_string(system)
+
+            # 供应商内容审核规避（2026-09-19）：成人站目标的页面正文会让 prompt 被审核拦下
+            # （智谱 400 code 1301 contentFilter）⇒ AI 调用整批失败。出口处统一等长掩码敏感词；
+            # 安全术语与 payload 不受影响（见 core.utils.scrub_provider_terms）。
+            if settings.llm_prompt_scrub:
+                try:
+                    from vulnclaw.core.utils import scrub_provider_terms
+                    _extra = [t for t in str(
+                        settings.llm_prompt_scrub_terms or "").split(",") if t.strip()]
+                    prompt, _n1 = scrub_provider_terms(prompt, _extra)
+                    system, _n2 = scrub_provider_terms(system, _extra)
+                    if _n1 or _n2:
+                        logger.info(
+                            f"🫥 [PromptScrub] 掩码 {_n1 + _n2} 处敏感词"
+                            f"（防供应商内容审核拦截；安全术语与 payload 未动）"
+                        )
+                except Exception:  # noqa: BLE001 - T15: 容错路径，脱敏失败必须放行原文
+                    audit_suppressed()
 
             messages = []
             if system:
@@ -809,14 +925,14 @@ class LLMClient:
                     json=payload,
                     headers=headers,
                     ssl=False,
-                    timeout=aiohttp.ClientTimeout(
-                        total=model_timeout,
-                        connect=60,
-                        sock_read=sock_read_timeout
-                    )
+                    timeout=aiohttp.ClientTimeout(total=model_timeout, connect=60, sock_read=sock_read_timeout),
                 ) as resp:
                     if resp.status == 429:
-                        retry_after = int(resp.headers.get('Retry-After', 30))
+                        # Retry-After 按 RFC 9110 可为 HTTP-date 或任意非数字串：裸 int() 抛 ValueError 会逃出
+                        # 本分支（跳过 _last_rate_limit_time 置位 ⇒ 限流冷却失效，且上层收到 ValueError 而非限流
+                        # 信号）；其值还直喂 asyncio.sleep，外部端点可用超大值挂死扫描 ⇒ 回落默认 + 上界钳制。
+                        _ra = str(resp.headers.get('Retry-After') or 30).strip()
+                        retry_after = min(int(_ra), 300) if (_ra.isascii() and _ra.isdigit()) else 30
                         logger.warning(f"⚠️ 触发限流，等待 {retry_after}s...")
                         LLMClient._last_rate_limit_time = time.time()
                         await asyncio.sleep(retry_after)
@@ -889,6 +1005,41 @@ class LLMClient:
 _llm_client: Optional[LLMClient] = None
 
 
+# 模型名 → provider 归属提示（用于按模型解析正确的厂商接口）
+_MODEL_PROVIDER_HINTS = (
+    ("glm", "zhipu"),
+    ("qwen", "aliyun"),
+    ("deepseek", "siliconflow"),
+)
+
+
+def _resolve_provider_for_models(models) -> tuple:
+    """按请求的模型名判定应使用 AI_MODEL_CONFIGS 里的哪个 provider。
+
+    见 docs/records/incidents/2026-09-27-model-provider-routing.md —— 旧实现只取配置里第一个 provider ⇒ 多厂商模型全被送到同一接口、必然失败。判定顺序：OpenRouter（含 / 或 :free）→ 名称前缀（glm/qwen/deepseek）；只按主模型判定，防混合列表误送。
+    """
+    configs = settings.ai_model_configs or {}
+    if not configs:
+        return None, "", ""
+    names = [str(m).lower() for m in (models or []) if m]
+    if not names:
+        return None, "", ""
+    # 只按**主模型（列表第一个）**判定：一个 LLMClient 只对应一个厂商接口，
+    # 若按"任一匹配"解析，混合列表会把 qwen 模型误送到 OpenRouter 接口。
+    primary = names[0]
+    # OpenRouter：形如 nvidia/xxx:free（含 "/"，或 :free 后缀）
+    if "/" in primary or primary.endswith(":free"):
+        c = configs.get("openrouter")
+        if c:
+            return "openrouter", c.get("base_url", ""), c.get("api_key", "")
+    for hint, prov in _MODEL_PROVIDER_HINTS:
+        if primary.startswith(hint):
+            c = configs.get(prov)
+            if c:
+                return prov, c.get("base_url", ""), c.get("api_key", "")
+    return None, "", ""
+
+
 def get_llm_client(
     max_total_tokens: int = 5000000,
     max_rounds: int = 999999,
@@ -899,19 +1050,24 @@ def get_llm_client(
 ) -> LLMClient:
     global _llm_client
     if force_new or _llm_client is None:
-        timeout = timeout or getattr(settings, 'ai_timeout', 300)
+        timeout = timeout or settings.ai_timeout
         if models is None:
             models = get_configured_ai_models()
-        api_key = getattr(settings, 'ai_api_key', '')
-        api_base = getattr(settings, 'ai_api_base', 'https://open.bigmodel.cn/api/paas/v4/')
+        api_key = settings.ai_api_key
+        api_base = settings.ai_api_base
+        # 2026-09-27：按模型解析正确的厂商接口。旧实现只取 AI_MODEL_CONFIGS 的第一个
+        # provider，导致 aliyun / openrouter 的模型被送到智谱接口 ⇒ 必然失败。
+        _prov, _p_base, _p_key = _resolve_provider_for_models(models)
+        if _prov and _p_base and _p_key:
+            api_base, api_key = _p_base, _p_key
         if not api_key:
-            configs = getattr(settings, 'ai_model_configs', {})
+            configs = settings.ai_model_configs
             if configs:
                 first = list(configs.keys())[0]
                 api_key = configs[first].get('api_key', '')
                 api_base = configs[first].get('base_url', api_base)
         _llm_client = LLMClient(
-            provider=getattr(settings, 'ai_provider', 'zhipu'),
+            provider=settings.ai_provider,
             models=models,
             api_base=api_base,
             api_key=api_key,
@@ -1019,6 +1175,7 @@ __all__ = [
     'resolve_model_alias',
     'get_code_to_model',
     'get_configured_ai_models',
+    'is_ai_enabled',
     'compress_http_response',
     'ai_filter_assets_enhanced',
     'ai_predict_vuln_type',
@@ -1245,7 +1402,6 @@ __all__ = ['get_adaptive_ml']
 
 # ai/local_llm.py
 import os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-import asyncio  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 try:
     from llama_cpp import Llama
@@ -1363,14 +1519,18 @@ from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path �
 def _get_task_model_mapping() -> Dict[str, Dict]:
     default_mapping = {
         "verify": {"recommended": ["glm-4-flash", "glm-4.7"], "fallback": ["qwen-plus-2025-07-28"], "description": "漏洞验证"},
-        "nuclei_verify": {"recommended": ["glm-4-flash", "glm-4.7"], "fallback": ["deepseek-ai/DeepSeek-V3.1-Terminus"], "description": "Nuclei结果验证"},
+        # 2026-09-27：硅基流动余额耗尽(402)已下线。其原占位置改为「多模型轮流顶位」——
+        # 单个免费/低价模型额度有限，故排成有序链：前一个失败/额度耗尽 ⇒ 自动取下一个。
+        "nuclei_verify": {"recommended": ["glm-4-flash", "glm-4.7"], "fallback": ["qwen3.7-flash", "qwen3.6-flash"], "description": "Nuclei结果验证"},
         "idor_detect": {"recommended": ["glm-4-flash", "glm-4.7"], "fallback": ["qwen-plus-2025-07-28"], "description": "IDOR越权检测"},
-        "strategy_decision": {"recommended": ["glm-4.7", "glm-4-flash"], "fallback": ["deepseek-ai/DeepSeek-V3.1-Terminus"], "description": "策略决策"},
+        "strategy_decision": {"recommended": ["glm-4.7", "glm-4-flash"], "fallback": ["qwen3.7-flash", "qwen3.6-flash"], "description": "策略决策"},
         "agent_summary": {"recommended": ["glm-4-flash"], "fallback": ["glm-4.7"], "description": "Agent总结"},
         "red_blue_judge": {"recommended": ["glm-4.7", "glm-4-flash"], "fallback": ["qwen-plus-2025-07-28"], "description": "红蓝对抗评判"},
-        "multi_ai_negotiate": {"recommended": ["glm-4.7", "glm-4-flash", "deepseek-ai/DeepSeek-V3.1-Terminus"], "fallback": ["qwen-plus-2025-07-28"], "description": "多AI协商"},
+        "multi_ai_negotiate": {"recommended": ["glm-4.7", "glm-4-flash", "qwen3.7-flash"], "fallback": ["qwen3.6-flash", "qwen-plus-2025-07-28"], "description": "多AI协商"},
         "model_scoring": {"recommended": ["glm-4-flash"], "fallback": ["glm-4.7"], "description": "模型打分"},
-        "vote_participant": {"recommended": ["glm-4-flash", "glm-4.7"], "fallback": ["qwen-plus-2025-07-28", "deepseek-ai/DeepSeek-V3.1-Terminus"], "description": "投票参与"},
+        # 4-AI 投票池：2 主 + 有序备用链。原第 4 席是硅基流动(已下线)，现由多个
+        # qwen 模型**轮流顶这同一个位置**（单模型额度有限，耗尽即顺位取下一个）。
+        "vote_participant": {"recommended": ["glm-4-flash", "glm-4.7"], "fallback": ["qwen-plus-2025-07-28", "qwen3.7-flash", "qwen3.6-flash"], "description": "投票参与"},
         "clue_analysis": {"recommended": ["glm-4-flash"], "fallback": ["glm-4.7"], "description": "线索分析"},
         "default": {"recommended": ["glm-4-flash", "glm-4.7"], "fallback": ["qwen-plus-2025-07-28"], "description": "默认任务"},
         # A4.4 任务分层模型路由档位
@@ -1378,7 +1538,7 @@ def _get_task_model_mapping() -> Dict[str, Dict]:
         "classify": {"recommended": ["glm-4-flash"], "fallback": ["glm-4.7"], "description": "分类"},
         "plan": {"recommended": ["glm-4.7", "glm-4-flash"], "fallback": ["qwen-plus-2025-07-28"], "description": "计划/策略生成（贵模型）"}
     }
-    custom = getattr(settings, 'ai_task_allocation', {})
+    custom = settings.ai_task_allocation
     if custom:
         result = default_mapping.copy()
         for task_id, config in custom.items():
@@ -1521,10 +1681,10 @@ class AgentRuleEngine:
 
         # 规则配置（可覆盖）
         self.rules = {
-            "max_calls_per_tool": getattr(settings, 'rule_max_calls_per_tool', 3),
-            "max_consecutive_no_find": getattr(settings, 'rule_max_consecutive_no_find', 3),
-            "think_time_seconds": getattr(settings, 'rule_think_time_seconds', 3),
-            "tool_timeout_seconds": getattr(settings, 'rule_tool_timeout_seconds', 120),
+            "max_calls_per_tool": settings.rule_max_calls_per_tool,
+            "max_consecutive_no_find": settings.rule_max_consecutive_no_find,
+            "think_time_seconds": settings.rule_think_time_seconds,
+            "tool_timeout_seconds": settings.rule_tool_timeout_seconds,
         }
 
         # 从 .env 读取规则配置
@@ -1759,7 +1919,12 @@ __all__ = ['AgentRuleEngine', 'get_rule_engine']
 # ai/memory.py - 修复 ChromaDB 线程安全 + 降级模式限制
 # 修改：ChromaDB 持久化路径迁移至 _runtime_cache/vectordb
 import os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-import asyncio  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+
+# 2026-10-04：此处原有第二行 `import asyncio`（带 E402 豁免注释），但模块顶部 L24
+# 已导入 asyncio，属**重复的模块级绑定**（ruff F811）。删除对行为**零影响**
+# （同一个绑定对象），纯粹消除遮蔽——被遮蔽的名字会让后续静态检查判据失真。
+# 另注：撰写本注释时曾在此处引用那条 E402 豁免指令原文，导致 ruff 把注释里的
+# 文字当成真指令解析并报 "Invalid noqa directive"；故此处不复述其字面形式。
 
 from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 from vulnclaw.core.settings import PROJECT_CACHE_DIR  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import

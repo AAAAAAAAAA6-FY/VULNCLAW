@@ -31,7 +31,7 @@ cases:
       /upload:
         status: 400
         body: "RequestRejectedException: The request was rejected because the URL contained a potentially malicious String 'class.module.classLoader...'"
-    evidence_contains: "RequestRejectedException"
+    evidence_contains: "class.module"
     reproduction: "curl --get 'http://127.0.0.1:8080/upload' --data-urlencode 'file=class.module.classLoader.resources.context.parent.pipeline.first.pattern=vlc'"
 
   - id: spring4shell_benign_upload

@@ -48,7 +48,7 @@ def impersonate_enabled() -> bool:
         return False
     try:
         from vulnclaw.core.settings import settings
-        return bool(getattr(settings, "http_impersonate", False))
+        return bool(settings.http_impersonate)
     except Exception:  # noqa: BLE001
         return False
 
@@ -56,7 +56,7 @@ def impersonate_enabled() -> bool:
 def _browser() -> str:
     try:
         from vulnclaw.core.settings import settings
-        return str(getattr(settings, "http_impersonate_browser", "chrome") or "chrome")
+        return str(settings.http_impersonate_browser or "chrome")
     except Exception:  # noqa: BLE001
         return "chrome"
 
@@ -201,7 +201,7 @@ def get_impersonate_pool(force_new: bool = False) -> ImpersonatePool:
         if _pool is None or force_new:
             try:
                 from vulnclaw.core.settings import settings
-                browsers = list(getattr(settings, "http_impersonate_pool", None) or [])
+                browsers = list(settings.http_impersonate_pool or [])
             except Exception:  # noqa: BLE001
                 browsers = ["chrome", "firefox", "safari"]
             _pool = ImpersonatePool(browsers=browsers)
@@ -212,7 +212,7 @@ async def _pick_session() -> tuple[Any | None, ImpersonatePool | None]:
     """按开关选取会话：rotate 开 → 池；否则单例会话（兼容 SP16.2 行为）。"""
     try:
         from vulnclaw.core.settings import settings
-        rotating = bool(getattr(settings, "http_impersonate_rotate", False))
+        rotating = bool(settings.http_impersonate_rotate)
     except Exception:  # noqa: BLE001
         rotating = False
     if rotating:
@@ -236,6 +236,33 @@ async def impersonate_request(
     """伪装通道请求。返回 (status, text, headers) 或 None（不可用/异常→调用方降级）。"""
     sess, pool = await _pick_session()
     if sess is None:
+        return None
+    # ===== 出站安全闸门（2026-10-05 补）：本通道原先**零接线** =====
+    # `scanner.safe_request` 的通道排序是 impersonate > http2 > aiohttp，而
+    # HTTP_IMPERSONATE 默认 True + curl_cffi 已安装 ⇒ **非本地目标的全部引擎流量都从本通道出网**。
+    # 但 ALLOWED_SCOPE / EGRESS_ALLOWLIST / SSRF_GUARD 三道门只接在另两条备选通道上
+    # （utils._http_request、http_client._http2_request）⇒ 实测：同一越界 URL
+    # `url_in_scope()` 判 False，`utils.async_get` 抛 ScopeGuardError，而本通道照样发请求并返 200。
+    # 口径与既有两条通道对齐：scope 抛 ScopeGuardError（与 aiohttp 主链路一致，调用方已能处理）；
+    # egress/ssrf 记 warning 并返回 None（与 httpx 通道一致）。闸门不可用 ⇒ fail-closed。
+    try:
+        from vulnclaw.core.http_client import (
+            EgressBlockError, ScopeGuardError, SSRFGuardError,
+            check_egress, check_ssrf, url_in_scope,
+        )
+        from vulnclaw.core.settings import settings as _settings
+
+        if _settings.allowed_scope and not url_in_scope(url):
+            raise ScopeGuardError(
+                "E5 越界请求被 HTTP 客户端层拦截（超出 allowed_scope）: %s" % url
+            )
+        check_egress(url)
+        check_ssrf(url)
+    except (EgressBlockError, SSRFGuardError) as _exc:
+        logger.warning("出站安全防护拦截请求 %s: %s", url, _exc)
+        return None
+    except ImportError as _exc:
+        logger.error("出站安全闸门不可用，拒绝请求（fail-closed）: %s", _exc)
         return None
     kwargs: dict[str, Any] = {"timeout": float(timeout) if timeout else 15.0}
     if params is not None:

@@ -72,7 +72,7 @@ class DualSessionOracleEngine(BaseEngine):
         if not str(endpoint or "").startswith(("http://", "https://")):
             return None
 
-        shell_sim = float(getattr(settings, "idor_shell_sim_threshold", 0.85) or 0.85)
+        shell_sim = float(settings.idor_shell_sim_threshold or 0.85)
 
         # 1) 自属基线：身份 B 能否直接拿走身份 A 的自身资源（最强证明）
         base_sig = await dual_session_probe(
@@ -83,7 +83,7 @@ class DualSessionOracleEngine(BaseEngine):
 
         # 2) 突变 victim 池：邻近对象 ID（互补证明：B 可横扫邻接资源）
         leak_sigs: List[tuple] = []
-        budget = int(getattr(settings, "idor_victim_mutations", 6) or 6)
+        budget = int(settings.idor_victim_mutations or 6)
         for mv in self._idor._generate_id_mutations(own_value)[:budget]:
             if not mv or mv == own_value:
                 continue

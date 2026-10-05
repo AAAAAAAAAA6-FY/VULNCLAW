@@ -36,7 +36,7 @@ from vulnclaw.core.settings import settings
 
 SHODAN_HOST_API = "https://api.shodan.io/shodan/host/{ip}"
 CENSYS_HOST_API = "https://search.censys.io/api/v2/hosts/{ip}"
-MAX_INTEL_IPS = 3
+MAX_INTEL_IPS = settings.intel_max_ips
 
 # Shodan product / module → 引擎可用的服务类型提示（用于 payload 决策与 Nuclei tags）
 _SERVICE_HINTS: Dict[str, List[str]] = {

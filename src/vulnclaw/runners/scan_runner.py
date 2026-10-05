@@ -21,6 +21,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from typing import Optional
 from urllib.parse import urlparse
 
 from vulnclaw.ai.core import close_llm_client
@@ -29,7 +30,7 @@ from vulnclaw.config import PROJECT_CACHE_DIR, settings
 from vulnclaw.core.auth.instruction_auth import try_instruction_login
 from vulnclaw.core.instructions import load_instruction
 from vulnclaw.core.logger import audit_suppressed, logger
-from vulnclaw.core.utils import close_shared_session, ensure_thirdparty_tools, get_shared_session, resolve_burp_cookies_path
+from vulnclaw.core.utils import close_all_registered_sessions, close_shared_session, ensure_thirdparty_tools, get_shared_session, normalize_target_url, resolve_burp_cookies_path
 from vulnclaw.runners.code_audit_runner import run_code_audit
 
 COOKIE_DIR = Path(PROJECT_CACHE_DIR) / "cookies"
@@ -44,6 +45,16 @@ def check_environment():
 
 
     print("🔍 检查环..")
+
+    # 2026-09-19：清理上一轮遗留的工具孤儿进程（扫描被强杀时 Python finally 不会执行，
+    # 子工具会继续在后台跑）。只处理 thirdparty/ 下**父进程已消失**的进程，
+    # 父进程仍存活的（= 正在跑的其它扫描）一律跳过，绝不误杀。
+    try:
+        from vulnclaw.core.tool_registry import reap_orphan_tools
+
+        reap_orphan_tools()
+    except Exception:  # noqa: BLE001 - 清理是增强项，绝不影响启动
+        pass
 
 
 
@@ -222,7 +233,10 @@ def seed_cookie_for_domain(domain: str, cookie_str: str) -> bool:
     try:
         if HAS_PORTALOCKER:
             import portalocker
-            lock_fh = open(cookie_file.with_suffix(".lock"), "a+")
+            # 2026-10-04：显式 encoding。Windows 上 `open()` 文本模式默认用locale
+            # 编码（GBK），跨机器/跨 locale 行为不一致；此处虽只写 1 字节锁标记，
+            # 但显式声明可避免"换台机器就炸"这类环境相关故障。
+            lock_fh = open(cookie_file.with_suffix(".lock"), "a+", encoding="utf-8")
             # Windows msvcrt 锁按字节范围生效：空文件锁不住 → 先保证有 1 字节
             try:
                 lock_fh.seek(0, os.SEEK_END)
@@ -1195,14 +1209,68 @@ async def extract_target_cookies(target_url: str):
 
         print("⚠️ Cookie 获取失败，扫描将使用无认证模")
 
+def scope_preflight(target: str, scope_entries: Optional[list] = None) -> Optional[str]:
+    """E5 启动自检：目标不在 ``allowed_scope`` 内时返回**错误说明文本**，否则 None。
+
+    2026-09-20 真扫实证（同一晚连踩两轮才发现，故前置 fail-fast）：
+      HackerOne 官方 scope 常写成 `https://www.X/` 形态 ⇒ `.env ALLOWED_SCOPE=www.X`；
+      而扫描目标写成裸域 `X`（或反过来）⇒ `http_client.url_in_scope()` 为 False ⇒
+      **平台自己的 HTTP 客户端层把全部目标请求拦掉**：Burp 里零流量、引擎/FFUF 全 0 结果、
+      心跳长时间无活动 —— 典型的"看起来在跑，其实完全空转"。
+    本地/私网目标（靶场 / local_lab）豁免：scope 是给外部目标用的。
+    """
+    try:
+        from urllib.parse import urlparse as _urlparse
+
+        from vulnclaw.core.http_client import parse_scope, url_in_scope
+
+        entries = list(scope_entries) if scope_entries is not None else parse_scope()
+        tgt = str(target or "").strip()
+        if not entries or not tgt:
+            return None
+        host = (_urlparse(tgt).hostname or "").lower()
+        if not host:
+            return None
+        try:
+            import ipaddress as _ia
+
+            _ip = _ia.ip_address(host)
+            if _ip.is_private or _ip.is_loopback or _ip.is_link_local:
+                return None          # 靶场/内网豁免
+        except ValueError:
+            if host in ("localhost",) or host.endswith(".local"):
+                return None
+        if url_in_scope(tgt, entries):
+            return None
+        return (
+            "❌ [E5 启动自检] 目标不在 allowed_scope 内 ⇒ 平台 HTTP 客户端会拦截"
+            "**所有**目标请求（扫描必然空转）\n"
+            f"    目标         : {tgt}\n"
+            f"    allowed_scope: {', '.join(entries)}\n"
+            "    处置：① 改用 in-scope 的形态（scope 写 www.X 时目标就用 https://www.X/）；"
+            "或 ② 把该域名按**官方授权范围**加进 .env 的 ALLOWED_SCOPE"
+            "（官方 scope 无通配符时，擅自加 apex/子域属越界，别乱加）。"
+        )
+    except Exception:  # noqa: BLE001 - 自检本身绝不影响扫描
+        return None
+
+
 async def main_async(args):
+
+    # E5 启动自检（fail-fast）：目标不在 allowed_scope ⇒ 全部请求会被 HTTP 客户端层拦掉，
+    # 扫描必然空转（真扫实证）。这里直接中止，避免"跑一晚上什么都没扫到"。
+    _scope_err = scope_preflight(str(getattr(args, "target", "") or ""))
+    if _scope_err:
+        logger.error(_scope_err)
+        print("❌ 启动中止：目标与 ALLOWED_SCOPE 不匹配（详见上方日志；修正后重跑）")
+        raise SystemExit(2)
 
     # 出站防护状态提示（纯告警零行为变化）：平台级 SSRF/DNS-rebinding 与出站白名单默认关闭
     # 系内网/靶场主用途的刻意选择；公网扫描场景提醒用户当前出站请求不受平台收敛。
     try:
         from vulnclaw.core.http_client import _truthy
-        _ssrf_off = not _truthy(getattr(settings, "ssrf_guard", "0"))
-        _egress_off = not str(getattr(settings, "egress_allowlist", "") or "").strip()
+        _ssrf_off = not _truthy(settings.ssrf_guard)
+        _egress_off = not str(settings.egress_allowlist or "").strip()
         if _ssrf_off:
             if _egress_off:
                 logger.warning(
@@ -1232,10 +1300,10 @@ async def main_async(args):
         logger.debug(f"本地 OOB 回环跳过: {exc}")
 
     # P0-5: --metrics-port 启动 Prometheus 指标服务器
-    metrics_port = getattr(args, 'metrics_port', 0) or getattr(settings, 'metrics_port', 0)
+    metrics_port = getattr(args, 'metrics_port', 0) or settings.metrics_port
     # P0-5b: ENABLE_METRICS=true 且未显式指定端口时使用默认 9090（默认开后的接线）
-    if not metrics_port and getattr(settings, 'enable_metrics', False):
-        metrics_port = int(getattr(settings, 'metrics_port', 0) or 9090)
+    if not metrics_port and settings.enable_metrics:
+        metrics_port = int(settings.metrics_port or 9090)
     if metrics_port:
         try:
             from vulnclaw.core_modules.metrics import start_metrics_server
@@ -1260,7 +1328,7 @@ async def main_async(args):
     # 请求全部失败，而失败在结果里与"目标干净"无法区分（真实目标实测踩过）。
     # 只告警、不改路由决策，把"静默空转"变成"显性可处置"。
     try:
-        _pxy = getattr(settings, "proxy", None)
+        _pxy = settings.proxy
         if _pxy and isinstance(target, str) and target.startswith(("http://", "https://")):
             from vulnclaw.core.utils import async_get as _ag
             _via = await _ag(target, timeout=10, no_retry=True)
@@ -1392,7 +1460,25 @@ async def main_async(args):
 
 
 
-    print(f"认证模式: {'已认证' if not args.no_auth else '未认证'}")
+    # 真实认证态：以「目标 Cookie 文件是否实际落盘」为准，而非仅看 --no-auth 开关，
+    # 避免「cookie 获取失败却显示已认证」的误导（tm_scan.log 第29行 vs 第36行矛盾）。
+    _auth_real = False
+    try:
+        from urllib.parse import urlparse as _up
+        _t = str(getattr(args, "target", "") or "")
+        _h = (_up(_t).hostname or "").lower()
+        if _h.startswith("www."):
+            _h = _h[4:]
+        if _h:
+            _cf = _get_cookie_file_path(_h)
+            if _cf and _cf.exists():
+                _auth_real = True
+    except Exception:  # noqa: BLE001 - 仅影响显示，绝不中断扫描
+        _auth_real = False
+    if not _auth_real and not args.no_auth:
+        print("认证模式: 未认证（Cookie 未实际加载，将按无认证运行）")
+    else:
+        print(f"认证模式: {'已认证' if not args.no_auth else '未认证'}")
 
 
 
@@ -1564,7 +1650,14 @@ async def main_async(args):
 
 
 
-                        targets = [line.strip() for line in f if line.strip() and not line.strip().startswith('#')]
+                        _raw_targets = [line.strip() for line in f if line.strip() and not line.strip().startswith('#')]
+                        # 2026-09-19：列表内每行与 -t 同口径归一化（无前缀/错协议/大小写都不再出错）
+                        targets = []
+                        for _ln in _raw_targets:
+                            try:
+                                targets.append(normalize_target_url(_ln))
+                            except ValueError as _exc:
+                                print(f"⚠️ 跳过无法解析的目标 {_ln!r}: {_exc}")
 
 
 
@@ -2434,18 +2527,18 @@ async def main_async(args):
 
 
     except KeyboardInterrupt:
-
-
-
         print("\n⚠️ 用户中断")
-
-
-
         error_info = "用户中断"
-
-
-
-        return
+        # 2026-10-04：**不再 return**。原实现裸 return，而报告落盘段在其后
+        # ⇒「跑太久所以 Ctrl+C」恰恰是最需要保留已获发现的那一刻，却成了唯一
+        # 拿不到报告的路径（紧邻的 except Exception 分支同位置会造 stub 并落盘）。
+        # report 由 `report = await run_v100_scan(...)` 一次性赋值；中断发生在该
+        # await 期间时 report 仍是 None ⇒ 只在非 dict 时补 stub，绝不覆盖已经
+        # 跑出来的完整报告。
+        if not isinstance(report, dict):
+            report = {"target": target, "error": error_info,
+                      "scan_time": datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                      "vulnerabilities": [], "severity_stats": {}, "elapsed_seconds": 0}
 
 
 
@@ -2508,11 +2601,29 @@ async def main_async(args):
         except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"SQLMap API 守护进程停止异常: {exc}")
 
-        if session is not None:
+        # 2026-09-19 资源泄漏收口（"Unclosed client session" 每站收尾必出）：
+        # ① 原实现挂在 `if session is not None:` 上 —— DAG/多目标路径该变量恒为 None
+        #    （见本函数上方 `if args.dag and args.target_list: session = None`），
+        #    导致共享会话（含引擎内部经 get_shared_session() 自建的）从不关闭；
+        # ② 自建会话登记簿统一收尾（会话管理器换角色留下的旧会话、身份矩阵匿名会话等）。
+        # 两者都 try/except 静默 + 幂等，**关闭失败绝不影响出报告**。
+        try:
 
 
 
             await close_shared_session()
+
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+
+            logger.debug(f"共享会话关闭异常（忽略）: {exc}")
+
+        try:
+
+            await close_all_registered_sessions()
+
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+
+            logger.debug(f"自建会话关闭异常（忽略）: {exc}")
 
 
 
@@ -2544,7 +2655,17 @@ async def main_async(args):
 
 
 
-    safe_target = re.sub(r'[^a-zA-Z0-9]', '_', target)
+    # 2026-10-04：加长度上限。原实现把**完整 URL** 逐字符替换成 `_`，几百字符的目标
+    # 会产出同样长的文件名，`report_{safe_target}_{ts}_{uniq}.json` 叠上报告目录后可能
+    # 突破 Windows MAX_PATH(260) ⇒ 落盘失败（异常又被下方容错吞掉，表现为"报告没生成"）。
+    # 截断时补目标串的短哈希，保证不同目标**不会撞名**（撞名会让后一次扫描静默覆盖
+    # 前一次的报告，数据丢失）。
+    _safe_raw = re.sub(r'[^a-zA-Z0-9]', '_', target)
+    if len(_safe_raw) > 80:
+        import hashlib
+        _h = hashlib.sha1(_safe_raw.encode("utf-8")).hexdigest()[:10]
+        _safe_raw = _safe_raw[:69] + '_' + _h
+    safe_target = _safe_raw
 
 
 
@@ -2645,13 +2766,42 @@ async def main_async(args):
 
 
 
-    with open(json_path, 'w', encoding='utf-8') as f:
+    # 2026-09-21 用户需求："对于扫描器本身难以判定或者存疑的，统一记录在扫描报告里面，
+    # 方便类似你这样的 AI agent 来再次验证"。除 `report["pending_review"]`（结构化明细）外，
+    # 再落两份**给复核方直接消费**的产物：
+    #   needs_review_<target>_<ts>.md   —— 人/AI 一屏看懂：按原因分组 + 建议动作 + 复现命令
+    #   needs_review_<target>_<ts>.jsonl —— 机器逐条消费（便于批量重跑验证/喂给 agent）
+    # 失败静默：台账产物绝不影响报告落盘。
+    try:
+        _pr = list((report or {}).get("pending_review") or [])
+        if _pr:
+            from vulnclaw.core.pending_review import to_markdown
 
+            _base = f"needs_review_{safe_target}_{timestamp}_{_uniq}"
+            _rp_md = REPORT_DIR / f"{_base}.md"
+            _rp_jl = REPORT_DIR / f"{_base}.jsonl"
+            _meta = {"target": str(target), "ts": timestamp,
+                     "summary": (report or {}).get("pending_review_summary") or {}}
+            _rp_md.write_text(to_markdown(_pr, target=str(target), meta=_meta), encoding="utf-8")
+            with open(_rp_jl, "w", encoding="utf-8") as _prf:
+                for _e in _pr:
+                    _prf.write(json.dumps(_e, ensure_ascii=False, default=str) + "\n")
+            report["needs_review_files"] = [str(_rp_md), str(_rp_jl)]
+            logger.info(f"🧾 待复核台账已落盘: {len(_pr)} 条 → {_rp_md.name} / {_rp_jl.name}")
+    except Exception as _pr_e:  # noqa: BLE001 - 台账产物绝不影响报告落盘
+        logger.debug(f"待复核台账落盘失败（忽略）: {_pr_e}")
 
-
-        json.dump(report, f, indent=2, ensure_ascii=False, default=str)
-
-
+    # 2026-10-04：主报告改**原子写**。原实现 `open(json_path,'w')` 会**立即截断**
+    # 目标文件、再增量 `json.dump`，且无 tmp+os.replace、整段不在任何 try 内
+    # ⇒ 中断/磁盘满会在盘上留**半截 JSON**。而同函数上游的待复核台账落盘
+    # （:2785-2792）是有 try/except 优雅降级的 ⇒ 次要产物有保护、主报告反而裸写。
+    # 危害已确认：下游消费方（detect_regression / failure_rootcause_audit /
+    # engine_audit / run_code_audit）一律 `glob("report_*.json")` + mtime 取最新，
+    # **不解析文件名** ⇒ 半截文件会被选中，故障延迟到下游解析时才炸、且看不出
+    # 是写入截断。范本：`ai/v100/bandit.py::save_state`、`core/utils.atomic_write_text`。
+    # 写不出主产物必须让上层看见（原实现同样是裸奔抛异常）⇒ 不加静默降级。
+    from vulnclaw.core.utils import atomic_write_text as _awt
+    _awt(json_path, json.dumps(report, indent=2, ensure_ascii=False, default=str))
 
     print(f"📄 JSON报告: {json_path}")
 
@@ -2721,13 +2871,16 @@ async def main_async(args):
         print(f"⚠️ HTML报告生成异常: {e}")
 
     # P4-1: SARIF 2.1.0 输出（CI/DevSecOps 消费；异常绝不影响主报告）
-    try:
-        from vulnclaw.core.report_generator import generate_sarif
-        sarif_path = json_path.with_suffix('.sarif')
-        generate_sarif(report, str(sarif_path))
-        print(f"📄 SARIF报告: {sarif_path}")
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        print(f"⚠️ SARIF报告生成异常（忽略）: {e}")
+    # 2026-10-03：接 `settings.report_sarif`（此前无条件生成 ⇒ 设 REPORT_SARIF=false 无效）。
+    # 声明默认 True，故接线对默认行为零影响，只是让开关真正生效。
+    if settings.report_sarif:
+        try:
+            from vulnclaw.core.report_generator import generate_sarif
+            sarif_path = json_path.with_suffix('.sarif')
+            generate_sarif(report, str(sarif_path))
+            print(f"📄 SARIF报告: {sarif_path}")
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            print(f"⚠️ SARIF报告生成异常（忽略）: {e}")
 
     # P4-6: scan_diff 自动基线（报告后存基线 + 增量 diff；异常绝不影响主报告）
     try:

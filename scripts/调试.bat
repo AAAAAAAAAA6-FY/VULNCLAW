@@ -30,6 +30,10 @@ if "%ARGS%"=="" (
   echo   PROJECT_ROOT: %PROJECT_ROOT%
   echo   Python:       %PYEXE%
   echo ============================================================
+  echo   AI self-check : debug.bat ai-check
+  echo                   (config / live call / capability / agent)
+  echo   Scanner check : debug.bat --self-test
+  echo ============================================================
   echo.
 )
 "%PYEXE%" -u "%PROJECT_ROOT%\scripts\tools_menu.py" %ARGS%

@@ -465,7 +465,7 @@ async def safe_request(
 
     start_ts = time.monotonic()
     retry_count = 0
-    max_retries = 3
+    max_retries = settings.scan_max_retries
     local_target = _is_local_target(url)
 
     while retry_count <= max_retries:
@@ -532,9 +532,9 @@ async def safe_request(
                 # 自适应（2026-09-07）：强蜜罐特征（动态UUID/随机占位符）2 条即消极，
                 # 弱特征用配置值（默认 3）；配置中更大值也封顶 3，防无限拖延。
                 if any(("UUID" in _i or "占位符" in _i) for _i in (anti_result.get("issues") or [])):
-                    _slump_th_ = min(int(getattr(settings, "anti_scan_honeypot_consecutive", 3) or 3), 2)
+                    _slump_th_ = min(int(settings.anti_scan_honeypot_consecutive or 3), 2)
                 else:
-                    _slump_th_ = int(getattr(settings, "anti_scan_honeypot_consecutive", 3) or 3)
+                    _slump_th_ = int(settings.anti_scan_honeypot_consecutive or 3)
                 _cnt = _HONEYPOT_SLUMP.get(_hst, 0) + 1
                 _HONEYPOT_SLUMP[_hst] = _cnt
                 if _cnt == _slump_th_:
@@ -564,20 +564,21 @@ async def safe_request(
                     logger.warning(f"⚠️ 限流/封禁重试 {max_retries} 次失败，放弃请求")
                     return None
 
-            # ===== N2 修复：5xx 直接返回，不再退避重试 =====
-            # 对安全扫描器而言 5xx 是**判定信号**而非瞬时故障：报错型注入（error-based）
-            # 本就以 500 + 数据库错误页呈现，调用方（如 web_engines SQLi 攻击响应处理）
-            # 恰恰需要这个 500 响应体去匹配 SQL 报错短语。
-            # 旧逻辑对每个 500 退避重试 3 轮（2s/4s/8s ≈ 14s 每请求），而
-            # probe_param / ab_verify 等引擎链路全部走 safe_request，导致 SQLi 全量
-            # 检测累计耗时 74~114s，撞上编排层 asyncio.wait_for(timeout=120) 预算被杀
-            # → 静默 return None（N2：SQLi 生产链路漏报根因）。
-            # 附带收益：不再把同一攻击载荷重复发送给目标最多 4 次。
+            # ===== 5xx 直接返回，不再退避重试 =====
+            # 见 docs/records/incidents/2026-09-19-n2-5xx-retry-sqli-miss.md —— 对安全扫描器
+            # 而言 5xx 是**判定信号**而非瞬时故障（报错型注入本就以 500 + 数据库错误页呈现，
+            # 调用方恰恰需要这个响应体去匹配 SQL 报错短语）；旧逻辑每个 500 重试 3 轮
+            # ⇒ SQLi 全量检测累计 74~114s，撞 `asyncio.wait_for(120)` 被杀后静默 return None。
+            # 纪律：此处**不重试**（附带收益：不再把同一攻击载荷重复发送给目标最多 4 次）。
             if status >= 500:
                 logger.debug(f"5xx 响应直接返回（不重试）: HTTP {status} {url}")
 
             if status < 500 and status not in (429, 408):
                 try:
+                    # 注：`cache` 是 `core_modules.cache` 的 **CacheBackend 实例**
+                    # （memory/file/sqlite/redis 四种后端都有 `.set(key, value, ttl)`），
+                    # TTL 由后端自己管 ⇒ 这里**不要**自造 dict 写入或手写过期时间戳
+                    # （2026-09 曾有人据此把 `.set` 当成"dict 没有的方法"误判为缓存失效）。
                     cache.set(cache_key, (status, text, headers), ttl=300)
                 except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     audit_suppressed()
@@ -586,7 +587,11 @@ async def safe_request(
             return status, text, headers
 
         except asyncio.TimeoutError:
-            logger.debug(f"安全请求超时 {url} (尝试 {retry_count + 1}/{max_retries + 1})")
+            # 2026-10-03 debug→warning：重试耗尽后返回 None，而上层所有引擎把 None 当
+            # "没有响应" ⇒ **"请求失败"与"目标无此漏洞"不可区分**，且默认 INFO 视阈下
+            # 这条 debug 完全不可见 ⇒ 一次持续故障 = 全量引擎静默零结果。
+            # 注意：真正的修法是给引擎"第三态"（本次未做，属契约级改造）；先把可见性补上。
+            logger.warning(f"安全请求超时（重试已耗尽）{url} (尝试 {retry_count + 1}/{max_retries + 1})——本请求**未完成**，不等于目标无此漏洞")
             if retry_count < max_retries:
                 wait = min(2 ** retry_count * 2, 16)
                 await asyncio.sleep(wait)
@@ -598,7 +603,7 @@ async def safe_request(
                 audit_suppressed()
             return None
         except aiohttp.ClientError as e:
-            logger.debug(f"安全请求客户端错误 {url}: {e} (尝试 {retry_count + 1}/{max_retries + 1})")
+            logger.warning(f"安全请求客户端错误（重试已耗尽）{url}: {e} (尝试 {retry_count + 1}/{max_retries + 1})——本请求**未完成**，不等于目标无此漏洞")
             if retry_count < max_retries:
                 await asyncio.sleep(1)
                 retry_count += 1
@@ -609,7 +614,7 @@ async def safe_request(
                 audit_suppressed()
             return None
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            logger.debug(f"安全请求失败 {url}: {e}")
+            logger.warning(f"安全请求失败（重试已耗尽）{url}: {e}——本请求**未完成**，不等于目标无此漏洞")
             if retry_count < max_retries:
                 await asyncio.sleep(1)
                 retry_count += 1

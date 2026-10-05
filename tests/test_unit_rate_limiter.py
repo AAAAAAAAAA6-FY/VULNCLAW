@@ -19,13 +19,25 @@ class TestAcquire:
         wait = run(rl.acquire("glm-4-flash"))
         assert wait == 0
 
-    def test_burst_limited_by_qps(self):
-        """qps=2 时，第 3 个 1 秒窗口内请求必须返回等待。"""
+    def test_strict_interval_pacing_under_qps(self):
+        """qps=2 ⇒ **严格间隔**：每次 acquire 之间至少间隔 1/qps，禁止突发。
+
+        2026-09-30 改：原断言（"前 2 次免费、第 3 次才等"）是**旧窗口语义**，已被
+        `rate_limiter.acquire` 的 2026-09-24 改动废弃 —— 注释原文："旧窗口语义在空转后
+        首个 1s 窗口会放行 ~2×qps（实测 Burp 里 RPS=3 出现 ~5/s 突发），故改为严格间隔、
+        仅削平突发、持续速率不变"。本用例断言**新的、被文档化的**节奏性质（放行间隔），
+        而不是"某一时刻的等待次数"——后者对实现细节过度耦合。
+        """
         rl = AdaptiveRateLimiter(initial_qps=2)
+        need = 1.0 / 2
+        t0 = time.time()
         waits = [run(rl.acquire("glm-4-flash")) for _ in range(3)]
-        assert waits[0] == 0
-        assert waits[1] == 0
-        assert waits[2] > 0  # 超过窗口配额，需要等待
+        elapsed = time.time() - t0
+        assert waits[0] == 0, "首个请求必须立即可发"
+        for w in waits[1:]:
+            assert w >= need * 0.8, f"间隔不足 1/qps，突发未被削平（need={need}）: {w}"
+        # 3 次请求至少要跨越 2 个间隔，墙钟应与之量级一致（防"只返回 wait 不真 sleep"回归）
+        assert elapsed >= need * 2 * 0.8, f"实际未按 qps 节流: elapsed={elapsed}"
 
     def test_unknown_model_uses_default_qps(self):
         rl = AdaptiveRateLimiter(initial_qps=3)
@@ -77,6 +89,8 @@ class TestCooldown:
 
     def test_cooldown_acquire_returns_wait(self):
         rl = self._make_limiter()
+        # acquire() 现已在内部落实 sleep；封顶 _max_wait_time，避免本单测因 429 冷却(~30s)变慢
+        rl._max_wait_time = 1.0
         run(rl.record_failure("glm-4-flash", status_code=429, error_msg="RateLimit"))
         wait = run(rl.acquire("glm-4-flash"))
         assert wait > 0

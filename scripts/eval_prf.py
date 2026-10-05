@@ -391,6 +391,96 @@ def _stop_local_oob(listener, hits_file: str) -> None:
             pass
 
 
+_FAIL_REASONS: "collections.Counter" = collections.Counter()
+
+
+def _short_reason(text) -> str:
+    """把失败响应文本压成可归类的短标签（`[REQUEST-XXX]` 闸门名 / 异常名 / 前 40 字）。"""
+    s = str(text or "").strip()
+    m = re.match(r"\[REQUEST-([A-Z]+)\]", s)
+    if m:
+        return "gate:" + m.group(1)
+    if "Timeout" in s:
+        return "timeout"
+    if not s:
+        return "status0(空文本)"
+    return s[:40]
+
+
+def _install_http_error_recorder() -> None:
+    """给 SpecRunner 用的 async_get/async_post 包一层，**分类统计** status=0 的原因。
+
+    为什么需要：`SpecRunner.request_errors` 只给**计数**，不给原因 —— `_send()` 把异常
+    也统一吞成 `(0,"",{})`（只写 debug 日志）⇒ 与"闸门短路（[REQUEST-BUDGET]/
+    [REQUEST-BREAKER]，同样是 status 0）"在结果里完全无法区分，排查"端点 ERR"只能盲猜。
+    实测（2026-09-30）：133 次失败里混着预算短路/熔断/异常三类，分类后才能定位。
+    只包 runner 模块内绑定的那两个名字（**不改被测代码**）。
+    """
+    try:
+        from vulnclaw.core.vulnspec import runner as _r
+    except Exception:  # noqa: BLE001
+        return
+    for _name in ("async_get", "async_post"):
+        _orig = getattr(_r, _name, None)
+        if _orig is None or getattr(_orig, "_prf_recorded", False):
+            continue
+
+        def _make(inner):
+            async def _rec(*a, **k):
+                try:
+                    resp = await inner(*a, **k)
+                except Exception as exc:  # noqa: BLE001 - 记录后原样抛出，不改变语义
+                    _FAIL_REASONS[f"异常:{type(exc).__name__}"] += 1
+                    raise
+                if isinstance(resp, tuple) and resp and resp[0] == 0:
+                    _FAIL_REASONS[_short_reason(resp[1])] += 1
+                return resp
+            _rec._prf_recorded = True
+            return _rec
+
+        setattr(_r, _name, _make(_orig))
+
+
+def _disable_http_dedup() -> None:
+    """评测进程关闭请求去重（仅本次进程，不写 .env），并打印以保证可审计。
+
+    为什么必须关：`.env` 里 `HTTP_DEDUP_ENABLED=true` 会让**相同请求在 600s 内只发一次**，
+    重复探针直接返回 `[REQUEST-DEDUPLICATED]`（status=0）⇒ 被 SpecRunner 计成
+    `request_errors` ⇒ 端点判为 ERR"结论不可信"。
+    实测（2026-09-30）：133 次失败中 **132 次是去重短路**，2 个端点被单列。
+    测"检出能力"必须让每个探针**真的发出去**——去重是生产端的省流量优化，属测量噪声。
+    （注：`vulnclaw.config.settings` 经 `config/__init__.py` 重导出后解析到的是
+    Settings **实例**而非模块，故此处直接改属性即生效。）
+    """
+    try:
+        sys.path.insert(0, str(ROOT / "src"))   # 与 _disable_proxy 一致：此阶段 src 可能还不在 sys.path
+        from vulnclaw.config import settings as _st
+        _st.http_dedup_enabled = False
+        _log("评测：已关闭请求去重（HTTP_DEDUP_ENABLED，仅本次进程）")
+    except Exception as exc:  # noqa: BLE001
+        _log(f"关闭请求去重失败（忽略）: {exc}")
+
+
+def _reset_http_gates() -> None:
+    """重置进程级 HTTP 闸门（单目标请求预算 / 失败熔断器）——**每个端点探测前**调用。
+
+    ⚠️ 必须每个端点都重置（2026-09-30 实测定位）：生产扫描的请求预算按**已发现端点数**
+    自动分档（`core.utils.note_target_scale`，由 recon/爬虫上报，见 .env HTTP_BUDGET_TIERS），
+    而评测**没有爬虫阶段** ⇒ 资产数恒为 0 ⇒ **恒落最小档 budget=300**。72 个真值端点
+    共用一个 300 次预算 ⇒ 后半段请求全部被 `[REQUEST-BUDGET]` 短路（status=0 ⇒ 被
+    SpecRunner 计为 request_errors）⇒ 端点被记 ERR、"未命中"结论不可信。
+    实测症状：**161 次请求失败 + 2 个端点不可信，而真实检出率其实是 100%**。
+    失败熔断器同理会跨端点累积（同为进程级全局、键 `_target_host` 不含端口）。静默失败
+    （重置是尽力而为，不应阻断评测）。
+    """
+    try:
+        from vulnclaw.core.utils import reset_http_breaker, reset_http_budget
+        reset_http_budget()
+        reset_http_breaker()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _disable_proxy() -> None:
     """--no-proxy：显式关闭 settings.proxy / 代理池，用于外部测试集验收。
 
@@ -577,6 +667,8 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
     from vulnclaw.core.attack_surface import spec_from_url
     from vulnclaw.core.vulnspec import BUILTIN_SPECS, SpecRunner
 
+    _install_http_error_recorder()
+    _FAIL_REASONS.clear()
     runner = SpecRunner()
     t0 = time.time()
 
@@ -595,6 +687,7 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
             na.append(ep)
             tier_stat[tier]["na"] += 1
             continue
+        _reset_http_gates()
         _err0 = getattr(runner, "request_errors", 0)
         try:
             if line == "engine":
@@ -707,6 +800,10 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
     if req_err:
         print(f"\n  ⚠️ 请求失败共 {req_err} 次（网络/代理/DNS）：失败请求不等于目标干净"
               f"（检查 PROXY 或加 --no-proxy）")
+        if _FAIL_REASONS:
+            print("     失败原因分类（区分「闸门短路」与「真异常/超时」）：")
+            for _r, _n in _FAIL_REASONS.most_common(6):
+                print(f"       {_n:>5}  {_r}")
     print("=" * 64)
     return stats
 
@@ -719,6 +816,8 @@ async def _main(no_lab: bool, line: str = "spec", target: str = "",
     """评测入口：真实目标(单) / 自建靶机 / 一个或多个外部测试集清单。"""
     if no_proxy:
         _disable_proxy()
+    # 去重是生产端省流量优化，但会把"重复探针"伪装成"没拿到响应"⇒ 评测必须关掉。
+    _disable_http_dedup()
     if target:
         return await _run_live(target, line=line, json_out=json_out, authorized=authorized)
 

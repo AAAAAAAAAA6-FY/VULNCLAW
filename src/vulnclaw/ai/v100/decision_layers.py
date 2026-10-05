@@ -204,7 +204,7 @@ def three_layer_enabled() -> bool:
     """开关读取（默认关；任何异常视为关）。"""
     try:
         from vulnclaw.core.settings import settings
-        return bool(getattr(settings, "ai_three_layer", False))
+        return bool(settings.ai_three_layer)
     except Exception:  # noqa: BLE001
         return False
 

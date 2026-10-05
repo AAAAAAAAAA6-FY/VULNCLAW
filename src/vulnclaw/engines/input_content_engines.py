@@ -1,0 +1,1159 @@
+# -*- coding: utf-8 -*-
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 VULNCLAW Authors (see README & LICENSE)
+# This file is part of VULNCLAW / pentest_platform.
+# Licensed under GNU Affero General Public License v3.0 or later.
+
+# engines/input_content_engines.py
+"""input_content_engines —— 由 input_engines.py（input_engines）按漏洞家族拆分而来（2026-09-30）。
+
+原模块保留为 re-export 兼容壳；fixture 的 `module:` 字段已同步指向本模块。
+"""
+
+import asyncio
+import random
+import re
+import aiohttp
+from vulnclaw.core.logger import audit_suppressed, logger
+from vulnclaw.core.settings import settings
+from vulnclaw.core.utils import async_get, async_post
+from vulnclaw.engines.base import BaseEngine
+from typing import Dict, List, Optional, Tuple
+
+# 敏感信息扫描的输入长度上限（ReDoS 护栏，2026-10-03）。
+# 背景：下游 15+ 条正则对全文逐条 `re.findall`，而 text 上游只受 MAX_RESPONSE_SIZE
+# （默认 50MB）约束 ⇒ 目标方返回一段长 base64/字典文本即可让 `email` 模式退化成
+# Θ(n²) 回溯。2MB 足以覆盖真实页面里全部有意义的敏感信息。
+_SENSITIVE_SCAN_LIMIT = 2 * 1024 * 1024
+
+
+class FileUploadEngine(BaseEngine):
+    """文件上传漏洞检测引擎"""
+
+    name = "file_upload"
+    description = "文件上传漏洞检测引擎"
+
+    # ===== 优先测试的参数名 =====
+    priority_params = [
+        "file", "upload", "image", "avatar", "profile",
+        "picture", "photo", "attachment", "document",
+        "media", "content", "asset", "import", "files",
+        "photo", "logo", "banner", "icon", "thumbnail"
+    ]
+
+    # ===== 测试文件类型 =====
+    TEST_FILES = [
+        # (filename, content, description, content_type)
+        ("test.php", "<?php echo 'test'; ?>", "PHP文件", "application/octet-stream"),
+        ("test.phtml", "<?php echo 'test'; ?>", "PHTML文件", "application/octet-stream"),
+        ("test.php5", "<?php echo 'test'; ?>", "PHP5文件", "application/octet-stream"),
+        ("test.asp", "<% Response.Write(\"test\") %>", "ASP文件", "application/octet-stream"),
+        ("test.aspx", "<%@ Page Language=\"C#\" %>", "ASPX文件", "application/octet-stream"),
+        ("test.jsp", "<% out.println(\"test\"); %>", "JSP文件", "application/octet-stream"),
+        ("test.html", "<html><body>test</body></html>", "HTML文件", "text/html"),
+        ("test.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\"></svg>", "SVG XSS", "image/svg+xml"),
+        ("test.txt", "This is a test file", "TXT文件", "text/plain"),
+        ("test.jpg", "\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00", "JPEG图片", "image/jpeg"),
+        ("test.png", "\x89PNG\r\n\x1A\n\x00\x00\x00\rIHDR", "PNG图片", "image/png"),
+        ("test.gif", "GIF89a\x01\x00\x01\x00\x80\x00\x00\xFF\xFF\xFF\x00\x00\x00\x21\xF9\x04\x01\x00\x00\x00\x00\x2C\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3B", "GIF图片", "image/gif"),
+        ("test.hta", "<html><head><title>test</title></head><body>test</body></html>", "HTA文件", "application/hta"),
+        ("test.htaccess", "AddType application/x-httpd-php .php", "HTACCESS文件", "text/plain"),
+        ("shell.php.jpg", "<?php echo 'test'; ?>", "双扩展名-JPG", "image/jpeg"),
+        ("shell.php.png", "<?php echo 'test'; ?>", "双扩展名-PNG", "image/png"),
+        ("shell.php.gif", "<?php echo 'test'; ?>", "双扩展名-GIF", "image/gif"),
+        ("shell.phar", "<?php echo 'test'; ?>", "PHAR文件", "application/octet-stream"),
+        ("shell.inc", "<?php echo 'test'; ?>", "INC文件", "application/octet-stream"),
+        ("shell.php%00.jpg", "<?php echo 'test'; ?>", "空字节绕过", "image/jpeg"),
+    ]
+
+    # ===== 上传成功标志 =====
+    SUCCESS_INDICATORS = [
+        "uploaded", "success", "upload success", "uploaded successfully",
+        "file saved", "saved", "file created", "created",
+        "upload ok", "ok", "successfully", "completed",
+        "文件上传成功", "上传成功", "上传完成",
+        "存储成功", "保存成功",
+    ]
+
+    # ===== 路径泄露模式 =====
+    PATH_PATTERNS = [
+        r'/(?:uploads?|files|media|images?|assets?|storage)/[^"\'\s<>]+',
+        r'/(?:tmp|temp|upload)/[^"\'\s<>]+',
+        r'/var/www/[^"\'\s<>]+',
+        r'[A-Z]:\\[^"\'\s<>]+',
+        r'https?://[^"\'\s<>]+/(?:uploads?|files|media)/[^"\'\s<>]+',
+    ]
+
+    async def check(
+        self,
+        url: str,
+        param: str,
+        normal_resp: Tuple[int, str, Dict],
+        parsed_query: str,
+        session,
+        **kwargs
+    ) -> Optional[Dict]:
+        """
+        文件上传检测入口
+        """
+        # 检查是否为上传端点
+        url_lower = url.lower()
+        upload_keywords = ['upload', 'file', 'import', 'avatar', 'profile', 'picture', 'photo', 'image', 'media']
+        if any(kw in url_lower for kw in upload_keywords):
+            return {
+                'url': url,
+                'type': '文件上传端点发现',
+                'ai_verdict': '信息',
+                'evidence': f'发现文件上传端点: {url}',
+                'diff_ratio': 0.0,
+                'is_upload_endpoint': True
+            }
+        return None
+
+    # ============================================================
+    # 上传端点发现
+    # ============================================================
+
+    async def discover_endpoints(
+        self,
+        base_url: str,
+        session
+    ) -> List[str]:
+        """
+        发现文件上传端点
+
+        参数:
+            base_url: 基础 URL
+            session: aiohttp ClientSession
+        """
+        endpoints = []
+        base = base_url.rstrip('/')
+
+        # 检查常见上传路径
+        upload_paths = [
+            "/upload", "/uploads", "/file", "/files", "/media", "/assets",
+            "/api/upload", "/api/uploads", "/api/file", "/api/files",
+            "/upload/", "/uploads/", "/file/", "/files/",
+            "/import", "/imports", "/export", "/exports",
+            "/avatar", "/avatars", "/profile/picture", "/profile/photo",
+            "/image/upload", "/images/upload", "/photo/upload",
+            "/document/upload", "/documents/upload", "/attachment/upload",
+            "/admin/upload", "/admin/uploads", "/admin/file",
+            "/cms/upload", "/cms/uploads",
+        ]
+
+        for path in upload_paths:
+            test_url = base + path
+            try:
+                resp = await async_get(test_url, session=session, timeout=5)
+                if isinstance(resp, tuple):
+                    status = resp[0]
+                    text = resp[1]
+                else:
+                    status = resp.status
+                    text = await resp.text()
+
+                # 检查是否为上传页面（包含文件上传表单）
+                if status == 200:
+                    if 'enctype="multipart/form-data"' in text.lower():
+                        endpoints.append(test_url)
+                        logger.info(f"📎 发现文件上传端点: {test_url}")
+                    elif 'type="file"' in text.lower():
+                        endpoints.append(test_url)
+                        logger.info(f"📎 发现文件上传端点: {test_url}")
+            except Exception:  # noqa: BLE001
+                logger.debug("suppressed exception (engine audit)")
+
+        return endpoints
+
+    # ============================================================
+    # 核心上传检测
+    # ============================================================
+
+    async def test_upload(
+        self,
+        upload_url: str,
+        param_name: str,
+        test_file: Tuple[str, str, str, str],
+        session
+    ) -> Optional[Dict]:
+        """
+        测试单个文件上传
+
+        参数:
+            upload_url: 上传目标 URL
+            param_name: 文件参数名（默认 file）
+            test_file: (filename, content, description, content_type)
+            session: aiohttp ClientSession
+        """
+        filename, content, description, content_type = test_file
+
+        # 尝试不同的参数名
+        param_names = [param_name, "file", "upload", "image", "avatar", "photo", "picture", "media", "attachment"]
+        if param_name and param_name not in param_names:
+            param_names.insert(0, param_name)
+
+        for pname in param_names[:3]:
+            try:
+                # 创建 multipart form data
+                data = aiohttp.FormData()
+                data.add_field(pname, content, filename=filename, content_type=content_type)
+
+                resp = await async_post(
+                    upload_url,
+                    data=data,
+                    session=session,
+                    timeout=settings.timeout
+                )
+
+                if isinstance(resp, tuple):
+                    status = resp[0]
+                    text = resp[1]
+                else:
+                    status = resp.status
+                    text = await resp.text()
+
+                # ===== 检测上传成功 =====
+                if self._is_upload_success(text):
+                    # 提取可能返回的文件路径
+                    filepath = self._extract_filepath(text)
+                    finding = {
+                        'url': upload_url,
+                        'parameter': pname,
+                        'filename': filename,
+                        'file_type': description,
+                        'type': f'文件上传漏洞({description})',
+                        'severity': 'High',
+                        'ai_verdict': '高',
+                        'evidence': f'文件 {filename} 被接受，响应包含成功标志',
+                        'filepath': filepath,
+                        'status': status,
+                        'recommendation': '限制文件类型，执行内容验证'
+                    }
+                    # B2: 上传后回连访问验证（确认是否可被公开访问甚至被解析执行）
+                    access = await self._verify_uploaded_access(
+                        upload_url, filepath, filename, session
+                    )
+                    if access:
+                        finding['upload_verified'] = True
+                        finding['severity'] = 'Critical'
+                        finding['type'] = f'文件上传-可访问/可执行({description})'
+                        finding['evidence'] = (
+                            f'{finding["evidence"]}；上传后访问 {access["url"]} '
+                            f'返回 HTTP {access["status"]}'
+                            + ('，且文件内容被原样返回（可直接访问/被解析执行）'
+                               if access.get('echoed') else '（文件可公开访问）')
+                        )
+                        finding['recommendation'] = (
+                            '将上传目录与 Web 目录隔离并禁用其脚本执行权限，'
+                            '校验文件内容类型、随机重命名存储，禁止直接返回可访问路径'
+                        )
+                    return finding
+
+                # ===== 检测路径泄露 =====
+                path = self._extract_filepath(text)
+                if path:
+                    return {
+                        'url': upload_url,
+                        'parameter': pname,
+                        'filename': filename,
+                        'file_type': description,
+                        'type': f'文件上传-路径泄露({description})',
+                        'severity': 'Medium',
+                        'ai_verdict': '中',
+                        'evidence': f'响应泄露文件路径: {path}',
+                        'filepath': path,
+                        'status': status,
+                        'recommendation': '不要在响应中返回文件路径'
+                    }
+
+                # ===== 检测异常响应 =====
+                if status in (500, 400, 403) and len(text) > 100:
+                    error_keywords = ['php', 'script', 'execute', 'permission', 'denied', 'syntax', 'error', 'exception']
+                    if any(kw in text.lower() for kw in error_keywords):
+                        return {
+                            'url': upload_url,
+                            'parameter': pname,
+                            'filename': filename,
+                            'file_type': description,
+                            'type': f'文件上传-异常响应({description})',
+                            'severity': 'Medium',
+                            'ai_verdict': '中',
+                            'evidence': f'服务器返回错误: {text[:200]}',
+                            'status': status,
+                            'recommendation': '检查服务器错误日志'
+                        }
+
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"文件上传测试异常 {filename}: {e}")
+
+        return None
+
+    # ============================================================
+    # 响应分析
+    # ============================================================
+
+    async def _verify_uploaded_access(
+        self,
+        upload_url: str,
+        filepath: Optional[str],
+        filename: str,
+        session,
+    ) -> Optional[Dict]:
+        """B2: 上传成功后回连访问该文件，确认是否可被公开访问甚至被解析执行。
+
+        仅做只读 GET 请求（不执行任何命令），依据 HTTP 200 与内容回显判定；
+        访问不到时返回 None，不改变原有检出结论。
+        """
+        from urllib.parse import urlparse as _urlparse
+
+        parsed = _urlparse(upload_url)
+        base = f"{parsed.scheme}://{parsed.netloc}"
+        candidates: List[str] = []
+
+        if filepath:
+            if filepath.startswith(("http://", "https://")):
+                candidates.append(filepath)
+            else:
+                candidates.append(base + (filepath if filepath.startswith("/") else "/" + filepath))
+        # 兜底：尝试常见上传目录
+        for folder in ("/uploads/", "/upload/", "/files/", "/static/uploads/", "/media/"):
+            candidates.append(base + folder + filename)
+
+        for url in candidates[:5]:
+            try:
+                resp = await async_get(url, session=session, timeout=6, no_retry=True)
+                status = resp[0]
+                body = resp[1] or ""
+            except Exception:  # noqa: BLE001
+                continue
+            if status == 200 and body:
+                return {
+                    "url": url,
+                    "status": status,
+                    "echoed": filename.lower() in str(body).lower(),
+                }
+        return None
+
+    def _is_upload_success(self, text: str) -> bool:
+        """检测上传是否成功"""
+        text_lower = text.lower()
+        for indicator in self.SUCCESS_INDICATORS:
+            if indicator.lower() in text_lower:
+                return True
+        return False
+
+    def _extract_filepath(self, text: str) -> Optional[str]:
+        """从响应中提取文件路径"""
+        for pattern in self.PATH_PATTERNS:
+            matches = re.findall(pattern, text, re.I)
+            if matches:
+                # 过滤掉明显的 URL 编码
+                for match in matches:
+                    if '%' not in match or len(match) > 20:
+                        return match[:200]
+        return None
+
+    # ============================================================
+    # MIME 类型绕过
+    # ============================================================
+
+    async def test_mime_bypass(
+        self,
+        upload_url: str,
+        param_name: str,
+        session
+    ) -> List[Dict]:
+        """
+        测试 MIME 类型绕过
+
+        将 PHP 文件的 Content-Type 改为 image/jpeg
+        """
+        findings = []
+
+        mime_bypass_files = [
+            ("shell.php", "<?php echo 'test'; ?>", "PHP (MIME绕过)", "image/jpeg"),
+            ("shell.php", "<?php echo 'test'; ?>", "PHP (MIME绕过)", "image/png"),
+            ("shell.php", "<?php echo 'test'; ?>", "PHP (MIME绕过)", "image/gif"),
+            ("shell.php", "<?php echo 'test'; ?>", "PHP (MIME绕过)", "application/octet-stream"),
+            ("shell.asp", "<% Response.Write(\"test\") %>", "ASP (MIME绕过)", "image/jpeg"),
+            # 内容型绕过：魔数头 + 代码（验证是否可通过白名单内容校验但被当脚本保存/执行）
+            ("shell.php", "GIF89a\x01\x00\x01\x00\x00\x00\x00;<?php echo 'test'; ?>", "PHP (内容型绕过-GIF魔数)", "image/gif"),
+            ("shell.php", "\xff\xd8\xff\xe0<?php echo 'test'; ?>", "PHP (内容型绕过-JPEG魔数)", "image/jpeg"),
+            ("shell.png", "\x89PNG\r\n\x1a\n<?php echo 'test'; ?>", "PHP (内容型绕过-PNG魔数)", "image/png"),
+            ("shell.php", "<?php /*000000000*/ __halt_compiler(); ?><?php echo 'test'; ?>", "PHP (内容型绕过-halt_compiler)", "application/octet-stream"),
+            ("shell.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert('xss')</script></svg>", "SVG (内容型绕过-隐式XSS)", "image/svg+xml"),
+        ]
+
+        for filename, content, description, content_type in mime_bypass_files:
+            result = await self.test_upload(
+                upload_url,
+                param_name,
+                (filename, content, description, content_type),
+                session
+            )
+            if result:
+                findings.append(result)
+
+        return findings
+
+    # ============================================================
+    # 双扩展名绕过
+    # ============================================================
+
+    async def test_double_extension(
+        self,
+        upload_url: str,
+        param_name: str,
+        session
+    ) -> List[Dict]:
+        """
+        测试双扩展名绕过
+
+        文件名为 shell.php.jpg, shell.php.png 等
+        """
+        findings = []
+
+        double_ext_files = [
+            ("shell.php.jpg", "<?php echo 'test'; ?>", "双扩展名 JPG"),
+            ("shell.php.png", "<?php echo 'test'; ?>", "双扩展名 PNG"),
+            ("shell.php.gif", "<?php echo 'test'; ?>", "双扩展名 GIF"),
+            ("shell.aspx.jpg", "<% Response.Write(\"test\") %>", "双扩展名 JPG"),
+            ("shell.jsp.jpg", "<% out.println(\"test\"); %>", "双扩展名 JPG"),
+        ]
+
+        for filename, content, description in double_ext_files:
+            result = await self.test_upload(
+                upload_url,
+                param_name,
+                (filename, content, description, "image/jpeg"),
+                session
+            )
+            if result:
+                findings.append(result)
+
+        return findings
+
+    # ============================================================
+    # 大小写绕过
+    # ============================================================
+
+    async def test_case_bypass(
+        self,
+        upload_url: str,
+        param_name: str,
+        session
+    ) -> List[Dict]:
+        """
+        测试大小写绕过
+
+        文件名为 shell.PhP, shell.pHp 等
+        """
+        findings = []
+
+        case_files = [
+            ("shell.PhP", "<?php echo 'test'; ?>", "大小写绕过 PhP"),
+            ("shell.pHp", "<?php echo 'test'; ?>", "大小写绕过 pHp"),
+            ("shell.PHP", "<?php echo 'test'; ?>", "大小写绕过 PHP"),
+            ("shell.php5", "<?php echo 'test'; ?>", "大小写绕过 php5"),
+        ]
+
+        for filename, content, description in case_files:
+            result = await self.test_upload(
+                upload_url,
+                param_name,
+                (filename, content, description, "application/octet-stream"),
+                session
+            )
+            if result:
+                findings.append(result)
+
+        return findings
+
+    # ============================================================
+    # 空字节绕过
+    # ============================================================
+
+    async def test_null_byte_bypass(
+        self,
+        upload_url: str,
+        param_name: str,
+        session
+    ) -> List[Dict]:
+        """
+        测试空字节绕过
+
+        文件名为 shell.php%00.jpg
+        """
+        findings = []
+
+        # 注意：实际请求中需要正确编码
+        null_byte_files = [
+            ("shell.php%00.jpg", "<?php echo 'test'; ?>", "空字节绕过"),
+            ("shell.asp%00.jpg", "<% Response.Write(\"test\") %>", "空字节绕过"),
+        ]
+
+        for filename, content, description in null_byte_files:
+            result = await self.test_upload(
+                upload_url,
+                param_name,
+                (filename, content, description, "image/jpeg"),
+                session
+            )
+            if result:
+                findings.append(result)
+
+        return findings
+
+    # ============================================================
+    # 竞争条件测试
+    # ============================================================
+
+    async def test_race_condition(
+        self,
+        upload_url: str,
+        param_name: str,
+        session
+    ) -> Optional[Dict]:
+        """
+        测试文件上传竞争条件
+
+        并发上传同一文件名，检测是否触发 race condition
+        """
+        filename = f"race_{random.randint(1000, 9999)}.txt"
+        content = f"Race test content {random.randint(1000, 9999)}"
+
+        try:
+            # 创建多个并发任务
+            tasks = []
+            for _ in range(10):
+                data = aiohttp.FormData()
+                data.add_field(param_name, content, filename=filename)
+                tasks.append(async_post(upload_url, data=data, session=session, timeout=10))
+
+            responses = await asyncio.gather(*tasks, return_exceptions=True)
+
+            success_count = 0
+            for resp in responses:
+                if isinstance(resp, Exception):
+                    continue
+                if isinstance(resp, tuple):
+                    status = resp[0]
+                    text = resp[1]
+                else:
+                    status = resp.status
+                    text = await resp.text()
+
+                if status < 400 and self._is_upload_success(text):
+                    success_count += 1
+
+            if success_count > 1:
+                return {
+                    'url': upload_url,
+                    'parameter': param_name,
+                    'type': '文件上传-竞争条件',
+                    'severity': 'Medium',
+                    'evidence': f'并发上传同一文件，成功 {success_count} 次（可能存在竞争条件）',
+                    'recommendation': '使用文件锁或唯一文件名'
+                }
+        except Exception:  # noqa: BLE001
+            logger.debug("suppressed exception (engine audit)")
+
+        return None
+
+    # ============================================================
+    # 主扫描方法
+    # ============================================================
+
+    async def scan(
+        self,
+        target: str,
+        session,
+        **kwargs
+    ) -> List[Dict]:
+        """
+        完整的文件上传扫描
+
+        参数:
+            target: 目标 URL
+            session: aiohttp ClientSession
+        """
+        findings = []
+
+        # 1. 发现上传端点
+        endpoints = await self.discover_endpoints(target, session)
+
+        if not endpoints:
+            logger.info("ℹ️ 未发现文件上传端点，跳过检测")
+            return findings
+
+        logger.info(f"📎 发现 {len(endpoints)} 个文件上传端点")
+
+        for endpoint in endpoints:
+            logger.info(f"📤 测试文件上传端点: {endpoint}")
+
+            # 探测参数名
+            param_name = "file"
+
+            # 2. 测试各种文件类型
+            for test_file in self.TEST_FILES[:15]:
+                result = await self.test_upload(endpoint, param_name, test_file, session)
+                if result:
+                    findings.append(result)
+                    # 如果找到高危漏洞，继续测试其他绕过方式
+                    if result.get('severity') == 'High':
+                        break
+
+            # 3. MIME 类型绕过
+            if not any(f.get('severity') == 'High' for f in findings):
+                results = await self.test_mime_bypass(endpoint, param_name, session)
+                findings.extend(results)
+
+            # 4. 双扩展名绕过
+            if not any(f.get('severity') == 'High' for f in findings):
+                results = await self.test_double_extension(endpoint, param_name, session)
+                findings.extend(results)
+
+            # 5. 大小写绕过
+            if not any(f.get('severity') == 'High' for f in findings):
+                results = await self.test_case_bypass(endpoint, param_name, session)
+                findings.extend(results)
+
+            # 6. 空字节绕过
+            if not any(f.get('severity') == 'High' for f in findings):
+                results = await self.test_null_byte_bypass(endpoint, param_name, session)
+                findings.extend(results)
+
+            # 7. 竞争条件
+            result = await self.test_race_condition(endpoint, param_name, session)
+            if result:
+                findings.append(result)
+
+        findings = self._collapse_access_findings(findings)
+        logger.info(f"✅ 文件上传扫描完成，发现 {len(findings)} 个问题")
+        return findings
+
+    def _collapse_access_findings(self, findings: List[Dict]) -> List[Dict]:
+        """降噪：把同一上传点的"可访问/可执行"逐类型条目聚合为 1 条。
+
+        实测：9 个上传点 × 27 种绕过 = 243 条 Info，占全量 vulnerabilities 约
+        75%，把真实高危（LFI / CRLF / 反序列化）淹在噪声里。
+        仅合并同 (url, parameter) 的 `文件上传-可访问/可执行(...)`：severity 取
+        最高，绕过类型全量保留在 `bypass_types`，判定依据不丢，只压缩条目数。
+        """
+        prefix = "文件上传-可访问/可执行"
+        sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+        out: List[Dict] = []
+        groups: Dict[Tuple[str, str], List[Dict]] = {}
+        for f in findings or []:
+            if str(f.get("type") or "").startswith(prefix):
+                key = (str(f.get("url") or ""), str(f.get("parameter") or ""))
+                groups.setdefault(key, []).append(f)
+            else:
+                out.append(f)
+
+        for (_url, _param), items in groups.items():
+            types: List[str] = []
+            for f in items:
+                d = (str(f.get("type") or "")[len(prefix):].strip().strip("()")
+                     or str(f.get("file_type") or ""))
+                if d and d not in types:
+                    types.append(d)
+            best = max(items, key=lambda f: sev_rank.get(
+                str(f.get("severity") or "").lower(), 0))
+            merged = dict(best)
+            merged["type"] = prefix
+            merged["bypass_types"] = types
+            merged["bypass_count"] = len(types)
+            shown = "、".join(types[:8]) + ("等" if len(types) > 8 else "")
+            merged["evidence"] = (
+                f"{len(types)} 种绕过方式均上传成功且可访问/可执行：{shown}。"
+                f"{best.get('evidence') or ''}"
+            )
+            out.append(merged)
+
+        if findings and len(findings) != len(out):
+            logger.info(f"📎 [降噪] 上传可访问类聚合：{len(findings)} -> {len(out)} 条")
+        return out
+
+
+class InfoLeakEngine(BaseEngine):
+    """信息泄露检测引擎 - 修复版：降低误报率"""
+
+    name = "info_leak"
+    description = "信息泄露检测引擎（误报优化版）"
+
+    SENSITIVE_PATHS = [
+        "/.git/HEAD", "/.git/config", "/.git/index", "/.git/logs/HEAD",
+        "/.git/refs/heads/master", "/.svn/entries", "/.svn/wc.db",
+        "/.hg/hgrc", "/.hg/dirstate",
+        "/.env", "/.env.local", "/.env.production", "/.env.development",
+        "/.env.example", "/.aws/credentials", "/.aws/config",
+        "/.ssh/id_rsa", "/.ssh/authorized_keys", "/.bash_history",
+        "/wp-config.php", "/config.php", "/settings.inc.php",
+        "/application/config/config.php", "/app/config/parameters.yml",
+        "/config/database.php", "/web.config", "/web.xml", "/.htaccess",
+        "/.htpasswd", "/nginx.conf", "/php.ini",
+        "/backup.zip", "/backup.tar.gz", "/backup.sql", "/db_backup.sql",
+        "/dump.sql", "/old.zip", "/old.tar.gz",
+        "/composer.json", "/composer.lock", "/package.json",
+        "/package-lock.json", "/requirements.txt", "/pom.xml",
+        "/Dockerfile", "/docker-compose.yml", "/Makefile",
+        "/error.log", "/access.log", "/debug.log", "/logs/error.log",
+        "/logs/access.log", "/var/log/error.log",
+        "/swagger.json", "/swagger-ui.html", "/openapi.json",
+        "/api-docs", "/api-docs.json", "/docs", "/redoc",
+        "/graphql/playground", "/graphiql", "/playground",
+        "/v2/api-docs", "/v3/api-docs",
+        "/phpinfo.php", "/info.php", "/test.php", "/debug.php",
+        "/server-status", "/server-info", "/status", "/health",
+        "/actuator/health", "/actuator/info", "/actuator/env",
+        "/metrics", "/prometheus",
+        "/", "/admin/", "/images/", "/css/", "/js/", "/assets/",
+        "/files/", "/media/", "/uploads/", "/download/",
+        "/static/", "/public/", "/content/", "/storage/",
+        "/robots.txt", "/sitemap.xml", "/crossdomain.xml",
+        "/favicon.ico", "/humans.txt", "/security.txt",
+        "/.well-known/security.txt",
+    ]
+
+    HIGH_RISK_PATHS = [
+        '/.git/config', '/.git/HEAD', '/.git/index',
+        '/.env', '/.env.local', '/.env.production', '/.env.development',
+        '/wp-config.php', '/config.php', '/settings.inc.php',
+        '/.aws/credentials', '/.aws/config',
+        '/backup.sql', '/db_backup.sql', '/dump.sql',
+        '/.ssh/id_rsa', '/.ssh/authorized_keys',
+        '/etc/passwd', '/etc/shadow', '/etc/hosts',
+        '/proc/self/environ', '/proc/self/cmdline',
+        '/web.config', '/web.xml', '/appsettings.json',
+        '/secrets.yml', '/secrets.yaml', '/credentials.json',
+        '/composer.json', '/composer.lock', '/package.json',
+        '/.htaccess', '/.htpasswd'
+    ]
+
+    DIRECTORY_LISTING_INDICATORS = [
+        "Index of /", "Parent Directory", "<title>Index of",
+        "[DIR]", "[TXT]", "[SND]", "Directory Listing",
+        "Directory listing", "<pre>", "nginx directory listing",
+        "Apache directory listing", "IIS directory listing",
+        "Directory: /", "Folder: ",
+    ]
+
+    async def check(
+        self,
+        url: str,
+        param: str,
+        normal_resp: Tuple[int, str, Dict],
+        parsed_query: str,
+        session,
+        **kwargs
+    ) -> Optional[Dict]:
+        return None
+
+    # ============================================================
+    # scan 方法（修复：支持 max_paths + 误报过滤）
+    # ============================================================
+
+    async def scan(
+        self,
+        target: str,
+        session,
+        **kwargs
+    ) -> List[Dict]:
+        findings = []
+        base_url = target.rstrip('/')
+        timeout = settings.timeout
+        import asyncio  # H.2 扩展：目录列表判定/敏感数据提取是全文正则（≤50 路径×N 模式），纯 CPU 挪线程池
+
+        max_paths = kwargs.get('max_paths')
+        if max_paths is None:
+            max_paths = kwargs.get('max_payloads', 50)
+        if not isinstance(max_paths, int) or max_paths < 1:
+            max_paths = 50
+        max_paths = min(max_paths, len(self.SENSITIVE_PATHS))
+
+        logger.info(f"🔍 开始信息泄露检测: {target} (扫描 {max_paths}/{len(self.SENSITIVE_PATHS)} 个路径)")
+
+        paths_to_scan = self.SENSITIVE_PATHS[:max_paths]
+
+        for path in paths_to_scan:
+            test_url = base_url + path
+            try:
+                resp = await async_get(test_url, session=session, timeout=5)
+                if isinstance(resp, tuple):
+                    status, text, headers = resp
+                else:
+                    status = resp.status
+                    text = await resp.text()
+                    headers = dict(resp.headers)
+
+                if status == 404:
+                    continue
+
+                # ===== SPA 全捕获（catch-all）闸门（**单一收口点**）=====
+                # 见 docs/records/incidents/2026-09-21-info-leak-spa-catch-all.md —— 事故：一轮 9 条 info_leak **全误报**；SPA 对**任意未知路径**返回同一份兜底页（与随机瞎编路径响应体 **sha256 完全相同**）⇒ 下游所有"路径猜测 + 200 + 关键词"判据**全中**。既然与"不存在路径"逐字节一致，"此文件存在/泄露"的结论不成立 ⇒ 在所有分支之前统一挡掉（与 OAuth / 密码重置 / 后台暴露同一道门，见 `core/catch_all.py`）；判定不可用时放行（fail-open，绝不误杀真 finding）。
+                try:
+                    from vulnclaw.core.catch_all import is_catch_all
+
+                    if await is_catch_all(test_url, status=status, body=text, session=session):
+                        continue
+                except Exception:  # noqa: BLE001 - fail-open：判不了就照旧走原判据
+                    audit_suppressed()
+
+                if await asyncio.to_thread(self._is_directory_listing, text):
+                    findings.append({
+                        'url': test_url,
+                        'type': f'目录列表: {path}',
+                        'severity': 'Medium',
+                        'evidence': '目录列表已开启，可浏览目录内容',
+                        'path': path,
+                        'status': status,
+                        'recommendation': '关闭目录列表功能'
+                    })
+                    continue
+
+                # ===== 修复：提取敏感数据（已收紧正则） =====
+                # 2026-09-21：单点隔离 —— 敏感数据抽取失败**不得**连带跳过本路径后续的
+                # .git/.env/备份/日志/robots/API 文档分支。原实现让抽取异常落进外层
+                # `except: continue` ⇒ 一次抽取失败 = **整条路径漏检**（已由 internal_ip 的
+                # 捕获组元组 bug 实测触发）。现在降级为空结果，继续走其余分支。
+                try:
+                    sensitive_matches = await asyncio.to_thread(
+                        self._extract_sensitive_data, text)
+                except Exception as _se:  # noqa: BLE001 - 降级而非跳过
+                    logger.debug(f"敏感数据抽取失败（继续走其余分支） {test_url}: {_se}")
+                    sensitive_matches = {}
+                if sensitive_matches:
+                    for label, matches in sensitive_matches.items():
+                        # 跳过 aws_secret 的误报（无 aws_key 佐证且出现次数过多）
+                        if label == 'aws_secret':
+                            if len(matches) > 2 and 'aws_key' not in sensitive_matches:
+                                logger.debug(f"      ⏭️ 跳过疑似误报: aws_secret (无 aws_key 佐证，出现 {len(matches)} 次)")
+                                continue
+                            # 如果匹配到的内容都是纯十六进制，也跳过
+                            all_hex = all(re.match(r'^[0-9a-f]+$', m, re.I) for m in matches)
+                            if all_hex:
+                                logger.debug("      ⏭️ 跳过疑似误报: aws_secret (纯十六进制字符串)")
+                                continue
+
+                        severity = 'High' if label in ['aws_key', 'private_key', 'github_token'] else 'Medium'
+                        # 如果 label 是 aws_secret 且没有 aws_key 佐证，降低严重性
+                        if label == 'aws_secret' and 'aws_key' not in sensitive_matches:
+                            severity = 'Low'
+
+                        findings.append({
+                            'url': test_url,
+                            'type': f'敏感信息泄露: {label}',
+                            'severity': severity,
+                            'evidence': f'发现 {len(matches)} 个 {label}: {", ".join(matches[:3])}',
+                            'path': path,
+                            'status': status,
+                            'matches': matches[:5],
+                            'recommendation': '移除响应中的敏感信息'
+                        })
+                    continue
+
+                if status == 200 and len(text) > 10:
+                    if '.git' in path:
+                        if 'ref:' in text or 'commit' in text:
+                            findings.append({
+                                'url': test_url,
+                                'type': f'Git 仓库泄露: {path}',
+                                'severity': 'Critical',
+                                'evidence': 'Git 文件可访问，可能泄露源代码',
+                                'path': path,
+                                'status': status,
+                                'recommendation': '移除 .git 目录或设置访问控制'
+                            })
+                            continue
+
+                    if '.env' in path:
+                        if any(kw in text for kw in ['DB_', 'API_', 'SECRET', 'KEY', 'PASSWORD']):
+                            findings.append({
+                                'url': test_url,
+                                'type': f'环境变量泄露: {path}',
+                                'severity': 'Critical',
+                                'evidence': '环境配置文件可访问，包含敏感信息',
+                                'path': path,
+                                'status': status,
+                                'recommendation': '禁止访问 .env 文件'
+                            })
+                            continue
+
+                    # 见 docs/records/incidents/2026-09-30-backup-file-unreachable-condition.md —— 原判据恒不可达：要求"备份后缀 AND 路径含 .php/.ini/.conf"，而备份归档（/backup.zip 等）都不含这些子串 ⇒ 候选恒为空、这个 High 分支从未产出过 finding。现分两类判定：源码/配置副本沿用原判据；备份归档额外要求响应体具备**备份内容特征**（避免 SPA catch-all 的 200 HTML 壳误报）。
+                    _src_backup = path.endswith(('.bak', '.old', '.backup', '.swp', '~')) and (
+                        '.php' in path or '.ini' in path or '.conf' in path)
+                    _upper_text = text[:4096].upper()
+                    _archive_backup = path.endswith(('.zip', '.tar.gz', '.tgz', '.sql')) and (
+                        text[:2] == 'PK'                      # zip 本地文件头魔数
+                        or 'INSERT INTO' in _upper_text       # SQL dump 特征
+                        or 'CREATE TABLE' in _upper_text
+                        or 'DROP TABLE' in _upper_text
+                    )
+                    if _src_backup or _archive_backup:
+                        findings.append({
+                            'url': test_url,
+                            'type': f'备份文件泄露: {path}',
+                            'severity': 'High',
+                            'evidence': '备份文件可访问，可能包含源代码',
+                            'path': path,
+                            'status': status,
+                            'recommendation': '删除备份文件'
+                        })
+                        continue
+
+                    if 'log' in path.lower():
+                        # 2026-09-21：在原关键词判据之外加**日志语义门**。
+                        # 原判据（正文含 error/exception/warning/fatal）在 SPA 站上必中 ——
+                        # 兜底页 JS 里就有 `browserPinError`/`cookieError` 这类标识符，
+                        # 于是一批不存在的 log 路径被批量判成"日志文件泄露"（本次 7 条误报）。
+                        # 真日志必须有日志行证据：时间戳（ISO / Apache CLF）或异常栈帧。
+                        _log_evidence = bool(re.search(
+                            r'\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}'      # ISO 时间戳
+                            r'|\[\d{1,2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2}'          # Apache CLF
+                            r'|Traceback \(most recent call last\)'              # Python 栈
+                            r'|\bat [\w.$<>]+\([\w.$]+\.java:\d+\)',             # Java 栈帧
+                            text or ''))
+                        if _log_evidence and any(
+                                kw in text.lower()
+                                for kw in ['error', 'exception', 'warning', 'fatal']):
+                            findings.append({
+                                'url': test_url,
+                                'type': f'日志文件泄露: {path}',
+                                'severity': 'Medium',
+                                'evidence': '日志文件可访问，包含错误信息',
+                                'path': path,
+                                'status': status,
+                                'recommendation': '限制日志文件访问'
+                            })
+                            continue
+                        logger.debug(
+                            f"      ⏭️ 跳过疑似误报（无日志行证据，疑 SPA 兜底页）: {test_url}")
+
+                    if any(kw in path.lower() for kw in ['swagger', 'openapi', 'api-docs', 'graphql']):
+                        if '{"' in text or '{"openapi"' in text or '{"swagger"' in text:
+                            findings.append({
+                                'url': test_url,
+                                'type': f'API 文档泄露: {path}',
+                                'severity': 'Low',
+                                'evidence': 'API 文档可访问，可能泄露 API 结构',
+                                'path': path,
+                                'status': status,
+                                'recommendation': '限制 API 文档访问或移除'
+                            })
+                            continue
+
+                    if path in ['/robots.txt', '/sitemap.xml']:
+                        # 2026-09-21：加**语义门** —— 真 robots.txt/sitemap.xml 必是纯文本/XML 形态；
+                        # 返回 HTML（含 SPA 兜底页）一律不算。原判据只有"路径在清单里 + 200"，
+                        # 兜底页必然命中（本次 2 条误报：/robots.txt、/sitemap.xml 与随机
+                        # 瞎编路径响应体 sha256 完全相同、均为 text/html 3496B）。
+                        _head = (text or '').lstrip()[:600].lower()
+                        _looks_like = (
+                            'user-agent' in _head or 'disallow' in _head
+                            or 'sitemap:' in _head or _head.startswith('<?xml')
+                            or '<urlset' in _head
+                        )
+                        _hdr_ct = ''
+                        try:
+                            for _k, _v in (headers or {}).items():
+                                if str(_k).lower() == 'content-type':
+                                    _hdr_ct = str(_v).lower()
+                                    break
+                        except Exception:  # noqa: BLE001 - 头不可用不阻断
+                            _hdr_ct = ''
+                        if _looks_like and 'text/html' not in _hdr_ct:
+                            findings.append({
+                                'url': test_url,
+                                'type': f'信息文件: {path}',
+                                'severity': 'Info',
+                                'evidence': f'{path} 可访问，可能泄露目录结构',
+                                'path': path,
+                                'status': status,
+                                'recommendation': '检查是否包含敏感路径'
+                            })
+                            continue
+                        logger.debug(
+                            f"      ⏭️ 跳过疑似误报（非 robots/XML 语义，疑 SPA 兜底页）: {test_url}")
+
+            # 见 docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md —— 原 `except asyncio.TimeoutError` 恒不可达（async_get 超时是**返回值** status=0 而非异常）；与原语义完全等价（两个 handler 都是 log+continue）⇒ 删除后行为零变化，超时场景仍由下面的通用 handler 覆盖。
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"信息泄露检测失败 {path}: {e}")
+                continue
+
+        try:
+            resp = await async_get(target, session=session, timeout=timeout)
+            if isinstance(resp, tuple):
+                headers = resp[2] if len(resp) > 2 else {}
+            else:
+                headers = resp.headers
+
+            header_leaks = self._check_header_leaks(headers)
+            for leak in header_leaks:
+                findings.append(leak)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"响应头检测失败: {e}")
+
+        logger.info(f"✅ 信息泄露检测完成，发现 {len(findings)} 个问题")
+        return findings
+
+    # ============================================================
+    # 辅助方法
+    # ============================================================
+
+    def _is_directory_listing(self, text: str) -> bool:
+        text_lower = text.lower()
+        for indicator in self.DIRECTORY_LISTING_INDICATORS:
+            if indicator.lower() in text_lower:
+                return True
+        return False
+
+    # ============================================================
+    # 修复：_extract_sensitive_data（核心修复）
+    # ============================================================
+    def _extract_sensitive_data(self, text: str) -> Dict[str, List[str]]:
+        """提取敏感信息 - 修复版：大幅降低误报率
+
+        2026-10-03 加输入长度上限（ReDoS 防护）：下游是 15+ 条正则对**全文**逐条
+        `re.findall`，而 `text` 上游只受 `MAX_RESPONSE_SIZE`（默认 **50MB**）约束
+        ⇒ 目标方（攻击者）只要返回一段不含`@` 的长base64/字典文本，就能让
+        `email` 模式退化��� **Θ(n²) 多项式回溯**（1MB 即可让单核跑数分钟），
+        50MB 则完全不可完成。真实敏感信息不会出现在"前若干 MB 之外"才有意义的位置，
+        故截断是安全的。截断必须发生在**三次预清理 sub之后**（那三次 sub 自身是
+        线性的，且能显著缩短正文）。
+        """
+        import re
+        result = {}
+
+        # 先移除 Base64 图片/字体数据，避免误报
+        text = re.sub(r'data:image/[^;]+;base64,[A-Za-z0-9+/=]+', '[BASE64_IMAGE]', text)
+        text = re.sub(r'data:font/[^;]+;base64,[A-Za-z0-9+/=]+', '[BASE64_FONT]', text)
+        # 移除 CSS 中的哈希值
+        text = re.sub(r'[a-f0-9]{32,64}(?=[;\s\}])', '[CSS_HASH]', text, flags=re.I)
+
+        # ReDoS 护栏：见docstring。2MB 足以覆盖绝大多数真实页面的全部敏感信息。
+        if len(text) > _SENSITIVE_SCAN_LIMIT:
+            logger.info(
+                f"[sensitive] 正文 {len(text)} 字节超过扫描上限 {_SENSITIVE_SCAN_LIMIT}，"
+                f"仅扫描前 {_SENSITIVE_SCAN_LIMIT} 字节（防 ReDoS）"
+            )
+            text = text[:_SENSITIVE_SCAN_LIMIT]
+
+        patterns = {
+            # 邮箱：本地部分与总长都加上界（RFC 5321local-part ≤ 64、域名 ≤ 253）。
+            # 去掉无界 `+` 后单次匹配从 O(n) 降到 O(64) ⇒ 消除 Θ(n²)，
+            # 而**真实邮箱一律在界内**⇒ 检测能力零损失（原先超长的只是误报）。
+            'email': r'[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{1,252}\.[a-zA-Z]{2,24}',
+            'phone': r'1[3-9]\d{9}',
+            'id_card': r'\d{18}|\d{17}X',
+            'credit_card': r'\d{16,19}',
+            # AWS Access Key：以 AKIA/ASIA 开头，长度 16/20
+            'aws_key': r'AKIA[0-9A-Z]{16}',
+            # AWS Secret Key：长度 40，必须包含大小写字母混合，前后不能有字母数字
+            'aws_secret': r'(?<![A-Za-z0-9/+=])(?=.*[a-z])(?=.*[A-Z])[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])',
+            # JWT：必须在常见上下文中
+            'jwt': r'(?:Bearer\s+|Authorization:\s*["\']?|["\'](?:token|access_token|refresh_token|id_token)["\']\s*[:=]\s*["\']?)eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+',
+            'google_api_key': r'AIza[0-9A-Za-z\\-_]{35}',
+            'github_token': r'gh[pousr]_[A-Za-z0-9]{36}',
+            'slack_webhook': r'hooks\.slack\.com/services/T[a-zA-Z0-9_]{8,10}/B[a-zA-Z0-9_]{8,10}/[a-zA-Z0-9_]{24}',
+            'stripe_key': r'[sr]k_(live|test)_[0-9a-zA-Z]{24}',
+            'openai_key': r'sk-[a-zA-Z0-9]{40,128}',
+            'private_key': r'-----BEGIN (?:RSA|DSA|EC|OPENSSH) PRIVATE KEY-----',
+            # 见 docs/records/incidents/2026-09-21-capture-group-findall-tuple.md —— 内层分组必须写成**非捕获组** `(?:...)`：带捕获组时 `re.findall` 返回**元组**，喂给下方 `re.match` 会 TypeError，而该异常被路径级 `except: continue` 吞掉 ⇒ 正文里出现内网 IP 样式字符串就会让整条路径所有检测被跳过（漏报）。
+            'internal_ip': r'(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2[0-9]|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})',
+            'database_dsn': r'(mysql|postgresql|mongodb|redis|sqlite)://[^"\'\s<>]+',
+        }
+
+        for label, pattern in patterns.items():
+            matches = re.findall(pattern, text, re.I)
+            if matches:
+                filtered = []
+                for m in set(matches):
+                    # 见 docs/records/incidents/2026-09-21-capture-group-findall-tuple.md —— 带捕获组的模式会让 re.findall 返回**元组**，直接喂给 re.match 会 TypeError（并让整条路径检测被 except 跳过 ⇒ 漏报）。
+                    # 这里统一压平成字符串，任何后续新增模式都不会再触发同一坑。
+                    if isinstance(m, tuple):
+                        m = next((x for x in m if isinstance(x, str) and x), "")
+                    if not isinstance(m, str) or not m:
+                        continue
+                    # 跳过纯十六进制（可能是哈希或 CSS 类名）
+                    if re.match(r'^[0-9a-f]{16,128}$', m, re.I) and not re.match(
+                        r'^(?:AKIA|ASIA|sk-|gh_)', m, re.I
+                    ):
+                        continue
+                    # 跳过包含明显 CSS/JS 特征的
+                    if any(x in m for x in ['.css', '.js', '.png', '.jpg', '.gif', '.svg', '.woff', '.ttf']):
+                        continue
+                    # 跳过全是数字的（可能是随机数）
+                    if re.match(r'^\d+$', m) and len(m) > 10:
+                        continue
+                    filtered.append(m)
+                if filtered:
+                    result[label] = filtered[:5]
+
+        # 如果同时匹配到 aws_secret 和 aws_key，保留 aws_key 更可靠
+        if 'aws_secret' in result and result.get('aws_key'):
+            # 有 aws_key 佐证，保留
+            pass
+        elif 'aws_secret' in result and len(result.get('aws_secret', [])) > 2:
+            # 没有 aws_key 且出现多次，标记为可疑
+            result['_note'] = 'aws_secret 出现多次且无 aws_key 佐证，可能为误报'
+
+        return result
+
+    def _check_header_leaks(self, headers: Dict) -> List[Dict]:
+        findings = []
+        server = headers.get('Server', '')
+        if server:
+            if re.search(r'\d+\.\d+\.\d+', server):
+                findings.append({
+                    'url': '',
+                    'type': 'Server 头版本泄露',
+                    'severity': 'Low',
+                    'evidence': f'Server: {server}',
+                    'recommendation': '隐藏或移除版本号'
+                })
+
+        x_powered_by = headers.get('X-Powered-By', '')
+        if x_powered_by:
+            findings.append({
+                'url': '',
+                'type': 'X-Powered-By 头泄露技术栈',
+                'severity': 'Low',
+                'evidence': f'X-Powered-By: {x_powered_by}',
+                'recommendation': '移除 X-Powered-By 头'
+            })
+
+        x_aspnet = headers.get('X-AspNet-Version', '')
+        if x_aspnet:
+            findings.append({
+                'url': '',
+                'type': 'ASP.NET 版本泄露',
+                'severity': 'Low',
+                'evidence': f'X-AspNet-Version: {x_aspnet}',
+                'recommendation': '移除 X-AspNet-Version 头'
+            })
+
+        x_aspnet_mvc = headers.get('X-AspNetMvc-Version', '')
+        if x_aspnet_mvc:
+            findings.append({
+                'url': '',
+                'type': 'ASP.NET MVC 版本泄露',
+                'severity': 'Low',
+                'evidence': f'X-AspNetMvc-Version: {x_aspnet_mvc}',
+                'recommendation': '移除 X-AspNetMvc-Version 头'
+            })
+
+        x_generator = headers.get('X-Generator', '')
+        if x_generator:
+            findings.append({
+                'url': '',
+                'type': 'X-Generator 头泄露技术信息',
+                'severity': 'Info',
+                'evidence': f'X-Generator: {x_generator}',
+                'recommendation': '移除 X-Generator 头'
+            })
+
+        return findings
+
+

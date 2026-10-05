@@ -48,6 +48,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlsplit
 
+from vulnclaw.config.settings import PROJECT_CACHE_DIR
 from vulnclaw.core.finding_schema import (
     GOVERNANCE_STATUSES,
     STATUS_ACCEPTED,
@@ -77,7 +78,10 @@ FINGERPRINT_SCHEMA_VERSION = 1
 #: 基线文件魔数（用于区分"基线文件"与"扫描报告"）
 BASELINE_MAGIC = "vulnclaw.baseline"
 #: 默认基线目录（调用方可传显式路径覆盖）
-DEFAULT_BASELINE_DIR = os.path.join("_runtime_cache", "baselines")
+# 2026-10-04：原为相对路径 `_runtime_cache/baselines` ⇒ CWD 依赖（从快捷方式/计划任务/
+# 服务启动会落到意外目录，表现为"基线静默失效"）。`PROJECT_CACHE_DIR` 基于 `PROJECT_ROOT`
+# 的绝对路径，默认值同为 `_runtime_cache` ⇒ 默认行为完全一致。
+DEFAULT_BASELINE_DIR = os.path.join(PROJECT_CACHE_DIR, "baselines")
 
 #: 指纹必需键（load 侧结构校验用）
 _REQUIRED_KEYS: Tuple[str, ...] = (

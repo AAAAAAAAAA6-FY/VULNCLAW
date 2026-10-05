@@ -131,15 +131,46 @@ class TestRepoManagerSecurityBoundaries:
         assert not (ws / "evil" / "link.txt").exists()
 
     def test_symlink_source_rejected(self, tmp_path):
+        """本地目录源为链接（符号链接 **或 Windows junction**）时必须拒绝。
+
+        2026-10-05 修正 fixture：原实现用 `os.symlink(dir, link)` 造链接，
+        但在 Windows 上它**造不出真链接**（实测本机 Python 3.14 下建出的是
+        一个**空目录**：`st_file_attributes=0x10` 无重解析点、`os.readlink` 报
+        WinError 4390「不是一个重解析点」、`os.path.islink()` 恒 False）
+        ⇒ fixture"成功"但根本没造出链接，于是断言必然失败
+        （表现为 `DID NOT RAISE`，看起来像安全检查失效，实则是 fixture 坏了）。
+        现改用 `os.path.isjunction()`（Py3.12+，Windows）或 `mklink /J` 造真 junction，
+        造不出则 return 跳过（与原意图一致：环境不支持就不硬测）。
+        """
+        import subprocess
+
         from vulnclaw.code.repo_manager import RepoManager
         real = tmp_path / "real_repo"
         real.mkdir()
         (real / "a.py").write_text("x=1", encoding="utf-8")
         link = tmp_path / "link_repo"
-        try:
-            os.symlink(str(real), str(link))
-        except (OSError, NotImplementedError):  # pragma: no cover
+
+        made = False
+        isjunction = getattr(os.path, "isjunction", None)
+        if hasattr(os, "symlink") and callable(isjunction):
+            try:
+                os.symlink(str(real), str(link), target_is_directory=True)
+                made = isjunction(str(link))          # 必须是**真** junction 才算成功
+            except (OSError, NotImplementedError):
+                made = False
+        if not made and os.name == "nt":
+            # 回退：mklink /J 造目录联接（免管理员）
+            r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)],
+                               capture_output=True)
+            made = r.returncode == 0 and link.exists()
+        if not made:  # pragma: no cover - 环境不支持真链接
             return
+
+        # 前置自检：确认 fixture 这次真的造出了链接（否则测试会假失败）
+        from vulnclaw.code.repo_manager import _is_link_like
+        assert _is_link_like(str(link)), (
+            "fixture 未能造出链接/junction，本用例将失去意义（勿静默通过）")
+
         with pytest.raises(RuntimeError, match="符号链接"):
             self._run(RepoManager(workspace=str(tmp_path / "ws4")).clone_repo(str(link)))
 
@@ -509,6 +540,45 @@ class TestScanCodeArg:
             stdin=subprocess.DEVNULL,  # 避免继承 pytest 捕获的无效句柄 (WinError 6/50)
         )
         assert "code" in result.stdout
+
+
+def test_is_link_like_detects_junction_on_windows(tmp_path):
+    """`_is_link_like` 必须能识别 Windows junction（`os.path.islink` 不能）。
+
+    这是 2026-10-05 修掉的真实边界缺陷的守卫：
+    `os.path.islink()` 对 junction/目录联接返回 **False**，而 `realpath()` 会跟随它
+    ⇒ 旧的 `clone_repo` 源链接检查在 Windows 上形同虚设，实测外部目录被 copytree 进来。
+
+    本用例在**能造出真 junction** 的平台上验证；造不出则跳过（不假失败）。
+    """
+    import subprocess
+
+    from vulnclaw.code.repo_manager import _is_link_like
+
+    real = tmp_path / "real_dir"
+    real.mkdir()
+    (real / "marker.txt").write_text("x", encoding="utf-8")
+    link = tmp_path / "linked_dir"
+
+    made = False
+    isjunction = getattr(os.path, "isjunction", None)
+    if hasattr(os, "symlink") and callable(isjunction):
+        try:
+            os.symlink(str(real), str(link), target_is_directory=True)
+            made = isjunction(str(link))
+        except (OSError, NotImplementedError):
+            made = False
+    if not made and os.name == "nt":
+        r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)],
+                           capture_output=True)
+        made = r.returncode == 0 and link.exists()
+    if not made:  # pragma: no cover - 环境不支持
+        pytest.skip("本平台无法创建 junction/符号链接")
+
+    assert _is_link_like(str(link)), (
+        "_is_link_like 未识别 junction —— clone_repo 的源链接边界检查会重新失效")
+    assert not _is_link_like(str(real)), (
+        "_is_link_like 把普通目录误判成链接 ⇒ 正常代码审计会被无端拒绝")
 
 
 if __name__ == "__main__":

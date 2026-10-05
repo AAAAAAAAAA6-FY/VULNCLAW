@@ -279,7 +279,10 @@ class CLITool(BaseTool):
                 logger.warning(f"🚫 [DangerGuard] 工具 {self.name} 未获审批（工具级门禁）")
                 return {"error": f"工具 {self.name} 未获审批（DangerGuard 工具级门禁）", "guard_denied": True}
         except Exception as _ge:  # noqa: BLE001
-            logger.debug(f"[DangerGuard] 工具级检查失败（放行兜底）: {_ge}")
+            # 2026-10-03：fail-closed —— 原为 `logger.debug("放行兜底")`，等于
+            # "门卫坏了 = 工具直接执行"。与 core/tool_registry.py 的执行前拦截点一致。
+            logger.error(f"[DangerGuard] 工具级检查失败，按拒绝处理（fail-closed）: {_ge}")
+            return {"error": f"工具级危险检查失败（fail-closed 拒绝）: {_ge}", "guard_denied": True}
 
         result = await run_tool(self.name, args=args, timeout=self.timeout)
         ok = bool(result.get("success"))
@@ -446,7 +449,12 @@ class BurpIntruderTool(BaseTool):
                 return {"tool": self.name, "success": False, "guard_denied": True,
                         "error": "工具未获审批（DangerGuard 工具级门禁）"}
         except Exception as _ge:  # noqa: BLE001
-            logger.debug(f"[DangerGuard] 工具级检查失败（放行兜底）: {_ge}")
+            # 2026-10-03：fail-closed（同上，另一处调用点：burp_intruder）
+            logger.error(f"[DangerGuard] 工具级检查失败，按拒绝处理（fail-closed）: {_ge}")
+            return {
+                "error": f"工具级危险检查失败（fail-closed 拒绝）: {_ge}",
+                "guard_denied": True,
+            }
 
         client = get_burp_client()
         if client is None:
@@ -597,6 +605,34 @@ class SandboxTool(BaseTool):
     ]
 
     async def execute(self, command: str, args: str = "", **kwargs) -> Dict:
+        # 2026-10-05 门禁下沉（铁律10：`run_tool` 不含工具级门禁 ⇒ 新增直连点静默失守）。
+        # 背景：本工具此前**自身无门禁**，安全性完全依赖 `ai/dispatcher.py:1290` 的
+        #   fail-closed 兜底。但 `execute_tool` 是公共入口，`core/mcp_server.py:1547/1577`
+        #   会**直连**它 ⇒ 任何新增直调点都会静默绕过 DangerGuard。
+        # 处置：按 `core/tool_registry.py:944` 的同型范本（`remote_task_execution`）
+        #   把门禁放进 execute 自身，dispatcher 那层退化为纵深防御而非唯一防线。
+        # op 名不是硬编码 `"shell_command_exec"` 而是查表：`shell → shell_command_exec`
+        #   （`core/danger_guard.py::TOOL_DANGER_PROFILES` 别名表，单一数据源）。
+        try:
+            from vulnclaw.core.danger_guard import guard
+            _op = guard.tool_danger_op(self.name)
+            if _op and not guard.require_approval(_op, f"{self.name}: {command} {args}"[:200]):
+                return {
+                    "success": False,
+                    "error": f"危险操作 {_op} 未获批准（DangerGuard deny）",
+                    "cmd": command,
+                    "guard_denied": True,
+                }
+        except Exception as exc:  # noqa: BLE001
+            # fail-closed：门卫自身异常时**不得放行**（与 dispatcher:1296-1300 同口径）
+            logger.error(f"[DangerGuard] shell 沙箱审批异常，拒绝执行（fail-closed）: {exc}")
+            return {
+                "success": False,
+                "error": f"DangerGuard 审批异常，fail-closed 拒绝执行: {exc}",
+                "cmd": command,
+                "guard_denied": True,
+            }
+
         from vulnclaw.core.sandbox import run_sandboxed
         arg_list = shlex.split(args) if args else []
         return await run_sandboxed(command, arg_list, timeout=self.timeout)
@@ -692,9 +728,9 @@ class ReactToolLoop:
 
     def __init__(self, llm=None, max_steps: int = None, max_context_chars: int = None):
         self.llm = llm
-        self.max_steps = int(max_steps or getattr(settings, "react_tool_loop_max_steps", 6) or 6)
+        self.max_steps = int(max_steps or settings.react_tool_loop_max_steps or 6)
         self.max_context_chars = int(
-            max_context_chars or getattr(settings, "react_tool_loop_max_context_chars", 4000) or 4000
+            max_context_chars or settings.react_tool_loop_max_context_chars or 4000
         )
         self._local_idx = 0
 
@@ -708,7 +744,7 @@ class ReactToolLoop:
 
     def enabled(self) -> bool:
         """循环是否开启（默认关）。"""
-        return bool(getattr(settings, "react_tool_loop", False))
+        return bool(settings.react_tool_loop)
 
     def _get_llm(self):
         if self.llm is not None:

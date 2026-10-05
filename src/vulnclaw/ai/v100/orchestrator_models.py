@@ -57,7 +57,7 @@ class ModelRoutingMixin:
             return pool
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"加载模型池失败: {e}，使用默认模型")
-            return getattr(settings, 'DEFAULT_AI_MODEL_CODES', ["1", "2", "4", "5"])
+            return settings.DEFAULT_AI_MODEL_CODES
 
 
     def _models_for_task(self, task_type: str) -> List[str]:

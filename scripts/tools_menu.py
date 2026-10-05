@@ -2072,7 +2072,7 @@ async def _ai_selfcheck_async(timeout=60, with_agent=True):
         caps = [
             ("ReAct 决策(进攻计划)",
              render_or_fallback(
-                 "agent.think.act", "",
+                 "agent.think.act", '\n你是渗透测试AI Agent。根据以下思考，决定下一步行动。\n\n【思考】\n{thought}\n\n【历史纪要（S3.3 长程压缩）】\n{history_digest}\n\n【线索（S3.2 ClueEngine）】\n{clues}\n\n【技能知识包（P6-1 skills，按上下文命中）】\n{skills}\n\n【历史经验（S3.1 跨会话记忆）】\n{experiences}\n\n【共享黑板（A2.2 子 Agent 结构化 state）】\n{blackboard}\n\n【计划进度（A1.2 Plan-then-Act）】\n{plan_progress}\n\n【策略状态（A1.3 反思循环）】\n连续失败 {consecutive} 次，累计切换策略 {switched} 次。\n{strategy_hint}\n\n【可用工具】\n{tools_desc}\n- oob_confirm(score=0.95)(url,param,payload,timeout): Z3.4 无回显盲打假设验证——注入带外地址轮询回调，回调=Critical 实锤。payload 模板含 {{OBS_DNS}}/{{OBS_HTTP}} 占位。规则引擎全 miss 时对 log4shell/fastjson/ssrf/xxe 等盲打使用（可作 current_action）。\n- ask_expert(score=0.8)(question,context): 困惑时外询——知识盲区/判断依据不足时委派外部 Agent 拿第二意见（REMOTE_AGENTS 未配置则自动降级）。只传分析文本，禁止密钥/OOB token/路径。\n\n【当前状态】\n- 已发现漏洞: {n_findings}\n- 已执行操作数: {n_history}\n- 剩余轮次: {remaining}\n- 已失败参数: {failed_params}\n\n请制定一个不超过5步的进攻计划（plan），并选择当前执行的第一步（current_action）。\n输出JSON格式：\n{\n    "plan": ["sqli", "idor", "xss"],\n    "current_action": "sqli",\n    "params": {"param": "id"},\n    "reason": "为什么要选择这个工具"\n}\n\n如果认为已经完成测试，输出：\n{\n    "plan": [],\n    "current_action": "finish",\n    "reason": "完成原因"\n}\n',
                  thought="目标 http://127.0.0.1:8090/sqli?id=1 的 id 参数疑似 SQL 注入，"
                          "请决定下一步行动。",
                  history_digest="(无)", clues="id 参数已命中 sqli 引擎", skills="(无)",
@@ -2085,7 +2085,7 @@ async def _ai_selfcheck_async(timeout=60, with_agent=True):
                        and bool(str(d.get("current_action")).strip()),
              "current_action 非空字符串"),
             ("攻击探针生成",
-             render_or_fallback("probe.generate", "",
+             render_or_fallback("probe.generate", '你是渗透测试专家。为以下场景生成 3 个简洁的漏洞探针 payload（JSON 数组）。\n\n引擎: {engine} - {engine_desc}\n目标URL: {url}\n参数名: {param}\n上下文提示: {context_hint}\n\n要求：\n- 探针只用于判断"该参数是否可能存在该类型漏洞"，不是完整 exploit\n- 优先无破坏性、低误报、能触发明显差异回显的探针\n- 单条 payload 不含换行，不做 URL 编码（调用方统一编码）\n- 只输出JSON数组: [["payload1", "用途"], ["payload2", "用途"], ["payload3", "用途"]]\n- 若该参数与引擎类型明显无关，输出 []',
                                 engine="sqli", engine_desc="SQL 注入检测",
                                 url="http://127.0.0.1:8090/sqli", param="id",
                                 context_hint="GET 参数"),
@@ -2094,7 +2094,7 @@ async def _ai_selfcheck_async(timeout=60, with_agent=True):
              "非空列表"),
             ("证据型裁决",
              render_or_fallback("verify.single_evidence",
-                                "判断该证据是否成立。",
+                                '你是 Web 漏洞证据型验证官。你的唯一职责：基于下方【证据包】与【probe 观测结果】做客观裁决。\n\n【裁决规则】\n1. 反射/XSS 回显类漏洞：只有观测到载荷回显（reflect=true）或明确的状态/长度/内容差分才允许 confirm；\n2. 无任何客观证据，或 probe 观测缺失/失败（ok=false）：一律判"证据不足"，不得 confirm；\n3. 绝不猜测、绝不脑补；宁可"证据不足"也不误判。\n\n【证据包】\n{evidence_pack}\n\n【probe 观测结果】\n{probe_summary}\n\n请只回答问题并**仅输出一个 JSON 对象**（不要 markdown 代码块、不要额外文字）：\n{"confirmed": "是|否|证据不足", "confidence": "high|medium|low", "reason": "一条最有力的证据行", "evidence_ref": ["证据1", "证据2"], "curl_poc": "复现该判定的 curl 命令（单行可直接执行）"}\n规则：证据不足/无法构造 curl 时对应字段给空字符串或空数组，绝不编造。',
                                 evidence_pack="type=xss | url=http://t/?q=1 | "
                                               "evidence=反射<script>alert(1)</script>",
                                 probe_summary="reflect=true"),

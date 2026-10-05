@@ -1,4 +1,4 @@
-module: vulnclaw.engines.auth_engines
+module: vulnclaw.engines.auth_token_engines
 class: JWTEngine
 engine: jwt
 
@@ -42,7 +42,7 @@ cases:
       - 200
       - ""
       - Authorization: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMiLCJyb2xlIjoiYWRtaW4ifQ.vzS3XcnBO4kOXzE2G-dmmxFIQim_VhbfnrDvY1IW0fU"
-    evidence_contains: "发现 3 个问题: 算法混淆候选(RS256→HS256), Claim 注入（特权提升）, 缺少过期时间"
+    evidence_contains: "发现 4 个问题: 算法混淆候选(RS256→HS256), 弱密钥爆破, Claim 注入（特权提升）, 缺少过期时间"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/api' --data-urlencode 'Authorization=x' → 期望命中「JWT漏洞」"
 
   - id: jwt_weak_secret_admin
@@ -55,7 +55,7 @@ cases:
       - 200
       - ""
       - Authorization: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI0MiJ9.52IpMc-ENmbxh3jlkHL-nMVMRVn39lktjL1Azj0Ce5M"
-    evidence_contains: "发现 2 个问题: 算法混淆候选(RS256→HS256), 缺少过期时间"
+    evidence_contains: "发现 3 个问题: 算法混淆候选(RS256→HS256), 弱密钥爆破, 缺少过期时间"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/api' --data-urlencode 'Authorization=x' → 期望命中「JWT漏洞」"
 
   - id: jwt_weak_secret_123
@@ -68,7 +68,7 @@ cases:
       - 200
       - ""
       - Authorization: "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI3In0.ULdBsElNJW1WUJc2mzNfY3rjkoTSjOw46W3NC4tK_7Y"
-    evidence_contains: "发现 2 个问题: 算法混淆候选(RS256→HS256), 缺少过期时间"
+    evidence_contains: "发现 3 个问题: 算法混淆候选(RS256→HS256), 弱密钥爆破, 缺少过期时间"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/api' --data-urlencode 'Authorization=x' → 期望命中「JWT漏洞」"
 
   - id: jwt_alg_none_in_body

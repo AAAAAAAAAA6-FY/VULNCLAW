@@ -36,22 +36,68 @@ spec:
               value: "{{ include "vulnclaw.redisUrl" . }}"
             - name: OOB_INTERACTSH_SERVER
               value: {{ .Values.env.OOB_INTERACTSH_SERVER | quote }}
+            {{- /*
+              分布式任务签名 key（2026-10-03）：与 worker 必须用同一个 key。
+              走 existingSecret 指向的 Secret（键名 = 环境变量名）；未配置 existingSecret
+              时不注入 —— master 仍可启动（单机/本机 Redis 默认用法不受影响），但会打显著告警。
+              optional: true ⇒ Secret 里没这个键时不阻塞 Pod 启动。
+            */}}
+            {{- if .Values.existingSecret }}
+            - name: DISTRIBUTED_TASK_HMAC_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.existingSecret }}
+                  key: DISTRIBUTED_TASK_HMAC_KEY
+                  optional: true
+            {{- end }}
           readinessProbe:
             exec:
+              # 业务层探活：master 进程仍在运行（精确匹配 `--master` argv 令牌）+ Redis 可达。
+              # 旧版只 ping Redis，进程崩了仍报 Ready（假健康）。
               command:
                 - python
                 - -c
-                - "import redis; redis.Redis.from_url('{{ include "vulnclaw.redisUrl" . }}', socket_timeout=3).ping()"
+                - |-
+                  import pathlib, redis, sys
+                  def _alive(tok):
+                      for p in pathlib.Path('/proc').glob('*/cmdline'):
+                          try:
+                              if tok in p.read_bytes().split(b'\0'):
+                                  return True
+                          except Exception:
+                              continue
+                      return False
+                  try:
+                      ok = bool(redis.Redis.from_url('{{ include "vulnclaw.redisUrl" . }}', socket_timeout=3).ping())
+                  except Exception:
+                      ok = False
+                  sys.exit(0 if ok and _alive(b'--master') else 1)
             initialDelaySeconds: {{ .Values.probes.startupPeriodSeconds }}
             periodSeconds: {{ .Values.probes.intervalSeconds }}
             timeoutSeconds: {{ .Values.probes.timeoutSeconds }}
             failureThreshold: {{ .Values.probes.failureThreshold }}
           livenessProbe:
             exec:
+              # 业务层探活：master 进程仍在运行（精确匹配 `--master` argv 令牌）+ Redis 可达。
+              # 旧版只 ping Redis，进程崩了仍报 Ready（假健康）。
               command:
                 - python
                 - -c
-                - "import redis; redis.Redis.from_url('{{ include "vulnclaw.redisUrl" . }}', socket_timeout=3).ping()"
+                - |-
+                  import pathlib, redis, sys
+                  def _alive(tok):
+                      for p in pathlib.Path('/proc').glob('*/cmdline'):
+                          try:
+                              if tok in p.read_bytes().split(b'\0'):
+                                  return True
+                          except Exception:
+                              continue
+                      return False
+                  try:
+                      ok = bool(redis.Redis.from_url('{{ include "vulnclaw.redisUrl" . }}', socket_timeout=3).ping())
+                  except Exception:
+                      ok = False
+                  sys.exit(0 if ok and _alive(b'--master') else 1)
             initialDelaySeconds: {{ .Values.probes.startupPeriodSeconds }}
             periodSeconds: {{ .Values.probes.intervalSeconds }}
             timeoutSeconds: {{ .Values.probes.timeoutSeconds }}

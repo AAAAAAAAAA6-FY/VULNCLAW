@@ -33,9 +33,30 @@ services:
     mem_limit: 2g
     cpus: "2.0"
     healthcheck:
-      # liveness/readiness 合一：进程活着且 Redis 可达即 healthy。
-      # master 为无端口控制台进程，直接以 redis-py 探活（slim 镜像内可用）。
-      test: ["CMD", "python", "-c", "import redis; redis.Redis.from_url('redis://redis:6379/0', socket_timeout=3).ping()"]
+      # 业务层探活（两条件缺一即 unhealthy）：
+      #   ① master 进程仍在运行 —— 扫 /proc 各进程 argv，**精确匹配 `--master` 令牌**
+      #   ② Redis 可达
+      # 旧版只 ping Redis：master 进程崩了容器仍报 healthy（假健康），故补 ①。
+      # 用精确 argv 令牌而非子串，探针自身进程（python -c "<脚本>"）不会被误算成业务进程。
+      test:
+        - CMD
+        - python
+        - "-c"
+        - |-
+          import pathlib, redis, sys
+          def _alive(tok):
+              for p in pathlib.Path('/proc').glob('*/cmdline'):
+                  try:
+                      if tok in p.read_bytes().split(b'\0'):
+                          return True
+                  except Exception:
+                      continue
+              return False
+          try:
+              ok = bool(redis.Redis.from_url('redis://redis:6379/0', socket_timeout=3).ping())
+          except Exception:
+              ok = False
+          sys.exit(0 if ok and _alive(b'--master') else 1)
       interval: 15s
       timeout: 5s
       retries: 5
@@ -63,7 +84,26 @@ services:
     mem_limit: 4g
     cpus: "3.0"
     healthcheck:
-      test: ["CMD", "python", "-c", "import redis; redis.Redis.from_url('redis://redis:6379/0', socket_timeout=3).ping()"]
+      # 同 master：进程存活（精确匹配 `--worker` argv 令牌）+ Redis 可达，缺一即 unhealthy。
+      test:
+        - CMD
+        - python
+        - "-c"
+        - |-
+          import pathlib, redis, sys
+          def _alive(tok):
+              for p in pathlib.Path('/proc').glob('*/cmdline'):
+                  try:
+                      if tok in p.read_bytes().split(b'\0'):
+                          return True
+                  except Exception:
+                      continue
+              return False
+          try:
+              ok = bool(redis.Redis.from_url('redis://redis:6379/0', socket_timeout=3).ping())
+          except Exception:
+              ok = False
+          sys.exit(0 if ok and _alive(b'--worker') else 1)
       interval: 15s
       timeout: 5s
       retries: 5

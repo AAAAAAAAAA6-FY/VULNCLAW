@@ -13,6 +13,7 @@ generate_html_report/traceback），模块头仅保留函数体全局引用。
 import datetime
 import json
 import os
+import sys
 
 async def run_code_audit(args):
 
@@ -1003,4 +1004,30 @@ async def run_code_audit(args):
 
 
 
+    # 2026-10-04：退出码。此前**恒定 return 0**，即使 `errors` 非空（克隆失败 /
+    # Semgrep 崩/ CodeQL 缺失 / AI 审计异常）也报成功 ⇒ CI 与自动化**无法检出失败**。
+    #
+    # 为什么不直接改成 `return 1 if errors else 0`：
+    #   `tests/test_scan_main.py::test_semgrep_missing_degrade` 把
+    #   「semgrep 缺失 + errors 非空 => 退出码 0」当作**正常降级路径**断言。
+    #   改默认值等于单方面变更 CLI 契约 ⇒ 必须先有"致命 vs 可降级"的口径定义（产品决策）。
+    #
+    # 因此采取**渐进式**：默认行为**分毫未变**（仍 return 0，不撞任何现有测试），
+    # 仅在显式开启严格模式时按 `errors` 返回非零，让 CI 能自己选择口径：
+    #     python -m vulnclaw.runners.code_audit_runner <repo> --strict-exit
+    #     CODE_AUDIT_STRICT_EXIT=1 python -m vulnclaw.runners.code_audit_runner <repo>
+    # 注意 `errors` 本身早已在**三处可见**（报告 dict `errors` 字段、markdown「错误明细」
+    # 章节、控制台 `⚠️ 错误: N`），所以不存在"失败不可见"的问题，缺的只是退出码语义。
+    if _strict_exit_requested() and errors:
+        print(f"❌ 严格模式：{len(errors)} 个错误，退出码 1", file=sys.stderr)
+        return 1
     return 0
+
+
+def _strict_exit_requested() -> bool:
+    """是否要求"有错误即非零退出"（默认关闭，保持历史契约不变）。"""
+    if os.environ.get("CODE_AUDIT_STRICT_EXIT", "").strip().lower() in ("1", "true", "yes", "on"):
+        return True
+    # 命令行开关：宽松匹配，避免 `in` 误伤 argv 里恰好含 "strict" 的仓库名
+    return any(str(a).lstrip("-").lower() in ("strict-exit", "strict_exit")
+               for a in sys.argv[1:])

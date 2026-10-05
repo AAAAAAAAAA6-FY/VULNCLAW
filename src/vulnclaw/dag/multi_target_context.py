@@ -30,7 +30,10 @@ class MultiTargetContext(DAGContext):
     """
 
     def __init__(self, redis_url: Optional[str] = None, prefix: str = ""):
-        self._redis_url = redis_url or getattr(settings, "REDIS_URL", None)
+        # 修复（2026-09-24）：原为 getattr(settings, "REDIS_URL", None)——pydantic 字段
+        # 是小写 redis_url，大写读取恒 None ⇒ 配了 REDIS_URL 也永远静默降级内存。
+        # 空串=未配置 → None → 内存模式（与 docstring 契约一致）。
+        self._redis_url = redis_url or str(settings.redis_url or "").strip() or None
         self._prefix = prefix
         self._redis = None
         self._memory: Dict[str, Any] = {}  # 降级内存存储

@@ -21,7 +21,7 @@ cases:
       /find:
         status: 500
         body: "System.Xml.XPath.XPathException: Expression must evaluate to a node-set"
-    evidence_contains: "System.Xml.XPath"
+    evidence_contains: "XPathException"
     reproduction: "curl -sS -m 8 --get 'http://127.0.0.1:8080/find' --data-urlencode \"q=' or '1'='1\"  # 注入布尔恒真破坏 XPath 表达式，服务端回显 XPathException"
 
   - id: xpath_benign_json

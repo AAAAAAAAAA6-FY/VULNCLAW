@@ -332,7 +332,7 @@ def _bucket_probe_sync(bucket: str, provider: str, url_tpl: str, absent_markers:
 async def _enum_cloud_buckets(domain: str, budget_left: float) -> dict:
     """面5-云资产：派生候选桶名 x 多厂商存在性探测（仅信息收集）。"""
     out = {"buckets": [], "public_buckets": []}
-    if getattr(settings, "osint_disable", False) or _is_internal_host(domain or ""):
+    if settings.osint_disable or _is_internal_host(domain or ""):
         return out
     brand = _brand_from(domain)
     if not brand:
@@ -507,7 +507,11 @@ async def _enum_supply_chain(target: str, brief: dict, budget_left: float) -> di
 async def _enum_public_repos(domain: str, budget_left: float) -> dict:
     """面7-公开仓库线索：GitHub 搜索（org/repo/用户），无 token 静默降级。"""
     out = {"repos": []}
-    if getattr(settings, "osint_disable", False) or _is_internal_host(domain or ""):
+    # 2026-10-03 接线 `asset_surface_repos`（此前是**纯死配置**：`ASSET_SURFACE_REPOS=false`
+    # 拦不住任何东西）。它是"是否允许把目标域名送进 GitHub 搜索"的**合规/隐私闸门**
+    # （HackerOne 等平台对第三方 OSINT 外传有明确限制），之前只有 `osint_disable` 总闸。
+    # 默认 True ⇒ 零行为变化，只是把开关真正接上。
+    if settings.osint_disable or not settings.asset_surface_repos or _is_internal_host(domain or ""):
         return out
     base = _strip_www(domain or "")
     if not base:
@@ -538,7 +542,7 @@ def _github_search(queries: list) -> list:
     out = []
     try:
         import requests as _rq
-        token = getattr(settings, "github_token", "") or ""
+        token = settings.github_token or ""
         headers = {"Accept": "application/vnd.github+json", "User-Agent": "vulnclaw-b4"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -592,7 +596,7 @@ async def enumerate_asset_surface(
         "lines": {...},                    # 合并建议（key -> 新列表）
       }
     """
-    budget = int(budget_s or getattr(settings, "asset_surface_budget_s", 0) or 90)
+    budget = int(budget_s or settings.asset_surface_budget_s or 90)
     base = _base_domain(domain or urlparse(target).netloc)
     brief = brief or {}
     started = asyncio.get_running_loop().time()

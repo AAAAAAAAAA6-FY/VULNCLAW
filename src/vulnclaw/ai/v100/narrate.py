@@ -51,7 +51,7 @@ __all__ = ["narrate_findings", "parse_narratives", "HIGH_VALUE_SEVERITIES", "app
 #: 默认只在"高价值"严重度上生成叙述（成本控制：Low/Info 数量大、价值低）
 HIGH_VALUE_SEVERITIES = ("Critical", "High")
 #: 单次最多处理多少个 type 簇（防止 prompt 过长与被滥用）
-MAX_TYPE_CLUSTERS = 12
+MAX_TYPE_CLUSTERS = settings.narrate_max_type_clusters
 
 
 def _sev(f: Dict[str, Any]) -> str:
@@ -199,7 +199,7 @@ async def narrate_findings(orch, *, max_clusters: int = MAX_TYPE_CLUSTERS) -> in
 
     fail-open：开关关闭 / 无高价值发现 / LLM 异常 / 解析失败 → 返回 0，绝不抛。
     """
-    if not getattr(settings, "ai_narrate_enabled", True):
+    if not settings.ai_narrate_enabled:
         logger.debug("[narrate] 开关关闭，跳过")
         return 0
     findings = getattr(orch, "findings", None) or []

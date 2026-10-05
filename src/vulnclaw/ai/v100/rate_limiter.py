@@ -38,8 +38,8 @@ class AdaptiveRateLimiter:
 
         self._min_qps = 0.5
         self._max_qps = 20
-        self._cooldown_base = getattr(settings, 'rate_limiter_cooldown_base', 30)
-        self._max_wait_time = getattr(settings, 'rate_limiter_max_wait', 60)
+        self._cooldown_base = settings.rate_limiter_cooldown_base
+        self._max_wait_time = settings.rate_limiter_max_wait
 
         self._success_window = deque(maxlen=20)
         self._failure_window = deque(maxlen=20)
@@ -58,25 +58,37 @@ class AdaptiveRateLimiter:
             self._total_requests += 1
             self._ensure_model(model)
 
+            wait = 0.0
+            # 冷却优先：仍在冷却期内则等待到结束（含 0.5s 缓冲）
             if model in self._cooldown_until:
                 cooldown_end = self._cooldown_until[model]
-                if cooldown_end > time.time():
-                    wait = cooldown_end - time.time() + 0.5
-                    return wait
+                remaining = cooldown_end - time.time()
+                if remaining > 0:
+                    wait = max(wait, remaining + 0.5)
 
             current_qps = self._model_qps.get(model, self.current_qps)
             history = self._request_history[model]
             now = time.time()
-            recent = [t for t in history if t > now - 1.0]
-            request_count = len(recent)
+            # 2026-09-24 严格间隔语义：距上一请求不足 1/qps 时补足等待。
+            # 旧窗口语义（"近 1s 计数 ≥ qps 才等 1/qps"）在空转后首个 1s 窗口
+            # 会放行 ~2×qps 个请求（实测 Burp 里 RPS=3 出现 ~5/s 突发），持续性
+            # 速率不变、仅削平突发；对 LLM 桶同样更保守（防供应商 429）。
+            if current_qps > 0 and history:
+                need = 1.0 / float(current_qps)
+                elapsed = now - history[-1]
+                if elapsed < need:
+                    wait = max(wait, need - elapsed)
 
-            if request_count >= current_qps:
-                wait = 1.0 / current_qps
-                wait += (self._total_requests % 10) * 0.01
-                return wait
+            if wait > 0:
+                # ★ 关键修复：在 acquire 内部真正 sleep，调用方无需再处理返回值。
+                # 此前 acquire 只返回 wait、所有调用方（HTTP 全局限流 / verify AI / 模型选择）
+                # 都丢弃该返回值，导致限流完全不生效。封顶在 _max_wait_time，避免 worker
+                # 因长冷却被永久卡死；返回值仍是真实 wait（供统计/上层按需使用）。
+                await asyncio.sleep(min(wait, self._max_wait_time))
+                now = time.time()
 
             history.append(now)
-            return 0
+            return wait
 
     async def set_qps(self, qps: float, model: str = "glm-4-flash") -> None:
         """运行时动态调整限流 QPS（目标请求能力探测结果应用）。

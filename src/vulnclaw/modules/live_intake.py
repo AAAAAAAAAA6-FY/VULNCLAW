@@ -15,6 +15,7 @@ settings.live_intake_enabled 开启时把质量达标的**新参数注入面**
 """
 from collections.abc import Callable
 
+from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.modules.request_feed import RequestFeed, acq_score
 
@@ -23,9 +24,24 @@ def _pick_engines(priority: int = 8) -> list[str]:
     """默认高优引擎集（与 taskgen 消费侧口径一致，取 max_engines_per_param 个）。"""
     try:
         from vulnclaw.ai.v100.phases import phases_taskgen as _ptg
+
         es = sorted(_ptg.engine_priority.items(), key=lambda x: x[1], reverse=True)
-        out = [e for e, _ in es[: getattr(settings, "max_engines_per_param", 3)]]
-        return out or []
+        # 2026-10-03 修**能力静默失效**（默认档实测）：此处原为裸切片 `es[:N]`，
+        # 而 `max_engines_per_param` 的声明默认是 **0**；`0` 在 `core.utils.cap()` 的
+        # 语义里是"不限制"（taskgen 两处消费点都走 cap），但裸切片 `es[:0]` 得到**空列表**
+        # ⇒ 本函数造出 `"engines": []` 的 bundle 任务，执行侧 `if not engines: return None`
+        # 把它当"成功、零结果"**静默吞掉**（无日志）⇒ live_intake 在默认/fast/strong/
+        # aggressive 档全部失效（只有 safe 档因 `_apply_profile` 设成 3 才幸免）。
+        # 修法：**不**改字段默认值（改了会连带改变 taskgen 的参数级引擎广度），
+        # 改用项目自己的 `cap()`，让两个消费方共用同一套 "0=不限制" 语义。
+        from vulnclaw.core.utils import cap
+
+        picked = cap([e for e, _ in es], int(settings.max_engines_per_param or 0))
+        if not picked:
+            logger.warning(
+                "[live_intake] 引擎集为空（engine_priority 无可选项?）——不再产出空 bundle 任务"
+            )
+        return picked
     except Exception:  # noqa: BLE001 - 引擎选择兜底（缺依赖时返回空集由调用方容错）
         return []
 
@@ -45,13 +61,13 @@ class LiveIntake:
             params: dict[str, str] | None = None,
             source: str = "live") -> list[dict] | None:
         """馈入一次经手请求。返回生成的补测任务列表（未开/未达标/重复返回 None）。"""
-        if not getattr(settings, "live_intake_enabled", False):
+        if not settings.live_intake_enabled:
             return None
         if not self._feed.add(url, method=method, params=params, source=source):
             return None
         rec = self._feed.records()[-1]
         score = acq_score(rec)
-        if score < getattr(settings, "live_intake_min_score", 4):
+        if score < settings.live_intake_min_score:
             self._rejected_low_score += 1
             return None
         tasks: list[dict] = []
@@ -62,7 +78,7 @@ class LiveIntake:
                 continue
             self._emitted.add(key)
             self._emitted_count += 1
-            prio = getattr(settings, "live_intake_priority", 8)
+            prio = settings.live_intake_priority
             td = {
                 "type": "engine_bundle",
                 "engines": _pick_engines(prio),
@@ -122,7 +138,7 @@ def feed_live(url: str, method: str = "GET",
               source: str = "live") -> list[dict] | None:
     """采集点回注一次经手请求（同步可用，异常全吞）。返回生成的任务或 None。"""
     live = _LIVE
-    if live is None or not getattr(settings, "live_intake_enabled", False):
+    if live is None or not settings.live_intake_enabled:
         return None
     try:
         tasks = live.hit(url, method=method, params=params, source=source)

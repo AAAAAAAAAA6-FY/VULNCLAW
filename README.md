@@ -4,7 +4,7 @@ AI 驱动的自动化渗透测试平台（v103 · 基于 v100 限流感知编排
 
 > 对外里程碑版本 v103 | PyPI 语义化版本 0.1.0 | License: AGPL-3.0-or-later（含 Classpath Exception）
 
-> 37 个漏洞检测引擎 · 5 模型 AI 交叉验证 · 分布式多节点 · 侦察/攻击/验证/报告全链路自动化
+> 87 个漏洞检测引擎（口径：运行时 `len(ENGINE_REGISTRY)`） · 5 模型 AI 交叉验证 · 分布式多节点 · 侦察/攻击/验证/报告全链路自动化
 
 ---
 
@@ -16,10 +16,11 @@ AI 驱动的自动化渗透测试平台（v103 · 基于 v100 限流感知编排
 2. **AI 是增强层，不是主体**——模型无关（BYOK）、Agent 可插（MCP）；模型越强，验证层越值钱。
 3. **合规是不可协商的底座**——危险操作默认 deny、scope 校验、人工审批、防篡改审计凭证链。
 
-- 完整架构图与分层职责：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- 编号（SP\*/A\*/C\*/D\*/E\*）索引：[docs/CODE_INDEX.md](docs/CODE_INDEX.md)
-- 引擎去留盘点：[docs/engine_disposition_report.md](docs/engine_disposition_report.md)
-- 异步热路径体检：[docs/async_hotpath_report.md](docs/async_hotpath_report.md)
+- 完整架构图与分层职责：[docs/design/architecture.md](docs/design/architecture.md)
+- 编号（SP\*/A\*/C\*/D\*/E\*）索引：`python scripts/gen_code_index.py` → `docs/reports/CODE_INDEX.md`
+- 引擎去留盘点：`python scripts/engine_audit.py` → `docs/reports/engine_disposition_report.md`
+- 异步热路径体检：`python scripts/async_profile.py` → `docs/reports/async_hotpath_report.md`
+- **工作记录与文档存放约定**：[AGENTS.md](AGENTS.md)
 
 > **仅限对你拥有书面授权的目标进行测试**；使用者自担全部责任，与作者无关。
 
@@ -57,6 +58,7 @@ AI 驱动的自动化渗透测试平台（v103 · 基于 v100 限流感知编排
 - [常用入口](#常用入口)
 - [目录结构](#目录结构)
 - [内置引擎清单](#内置引擎清单)
+- [检出率自评](#检出率自评)
 - [第三方工具依赖](#第三方工具依赖)
 - [商业授权与定价](#商业授权与定价)
 - [输出产物](#输出产物)
@@ -90,7 +92,7 @@ flowchart TD
     P3 --> P4["phases_verify<br/>多模型投票 + OOB + SafeExploit"]
     P4 --> P5["phases_report<br/>HTML/JSON 报告 + CWE 修复建议"]
 
-    P3 --> ENG["engines/<br/>37 个 BaseEngine 插件"]
+    P3 --> ENG["engines/<br/>87 个 BaseEngine 插件"]
     P1 --> MOD["modules/recon<br/>子域 / 端点 / 指纹"]
     P3 --> TOOLS["thirdparty/<br/>nuclei / sqlmap / ffuf"]
 
@@ -116,7 +118,7 @@ src/vulnclaw/ai/v100/orchestrator.py   ← V100Orchestrator 编排器（阶段�
    └── phases/phases_report.py     报告生成
    │
    ▼
-src/vulnclaw/engines/   37 个漏洞检测引擎（BaseEngine 插件体系）
+src/vulnclaw/engines/   87 个漏洞检测引擎（BaseEngine 插件体系）
 src/vulnclaw/modules/   recon（侦察）/ collectors（采集）/ vuln_scanner（漏洞扫描 6 子模块）
 src/vulnclaw/core/      settings / logger / scanner / mcp_server / danger_guard / report_generator
 thirdparty/             外部工具与字典（nuclei、sqlmap、ffuf 等二进制）
@@ -437,7 +439,7 @@ pentest_platform/
 ├── src/vulnclaw/        📦 唯一主包（src-layout）
 │   ├── cli.py           统一 CLI（scan / code / health 子命令，兼容旧参数转发）
 │   ├── core/            框架核心（settings/logger/scanner/persistence/report_generator/utils/paths）
-│   ├── engines/         37 个检测引擎（BaseEngine 自动装配，含反序列化）
+│   ├── engines/         87 个检测引擎（BaseEngine 自动装配，含反序列化）
 │   ├── ai/              AI 编排（v100 当前版 + provider_failover + tools）
 │   ├── modules/         recon / collectors / vuln_scanner
 │   ├── dag/  distributed/  deepsec/  code/  dashboard/
@@ -465,6 +467,48 @@ pentest_platform/
 > v103 起 `business_logic` 引擎新增 **AI 业务流程分析**（默认开启，可用环境变量 `ENABLE_BUSINESS_AI_ANALYSIS=false` 关闭）：从扫描上下文收集 API 调用序列并构建业务流程图，由 LLM 识别跳过支付、流程绕过、状态跳变、批量越权等异常流程，输出带 `ai_report` 详细分析（业务影响 / 修复建议 / 受影响端点）的漏洞报告。
 >
 > v105 新增引擎：`mobile`（移动端 API 安全：弱认证/明文传输/越权）、`container_security`（容器/K8s 配置风险）、`api_security`（API 深度检测：GraphQL DoS/速率限制绕过/JWT 重放）。
+
+## 检出率自评
+
+> 规则：**只写能指回命令的数字**。没有实例/没有实测的能力不写数字——宁可留空，不编造。
+
+### 本地真值靶场（已实测）
+
+```bash
+python scripts/eval_prf.py            # 自动拉起靶机（127.0.0.1:8090）并直跑声明线评测
+```
+
+| 指标 | 数值 | 口径 |
+|---|---|---|
+| 真值端点 | 72 | `scripts/local_lab.py` 真值表端点数（含 base 10 / hard 62） |
+| Recall（检出率） | 100.0% | TP 70 /（TP 70 + FN 0）；NA 端点不计入分母 |
+| Precision（精确率） | 100.0% | TP 70 /（TP 70 + FP 0），负样本端点零误报 |
+| F1 | 100.0% | 2PR/(P+R) |
+| 耗时 | 251.7s | 单轮，本机（进程内关闭请求去重 ⇒ 无缓存全量重放） |
+
+- 测试日期：**2026-10-01**；引擎数口径 **87**（运行时 `len(ENGINE_REGISTRY)`，与 `docs/reports/TEST_GAP.md` 一致）。
+- NA 2 个：`/struts2/action?method=x`、`/shiro/app` —— 当前**无声明覆盖**，属功能缺口，**不计入 Recall 分母**（否则等于用"没写声明"冒充"漏报"）。
+- 该轮有 1 次请求失败（原因分类 `gate:FAILED`），未落在任何真值端点的探测窗口内 ⇒ `ERR(探测失败)=0`，本轮数字有效。
+
+### 第三方靶场（剧本已接线，本机缺实例）
+
+DVWA / WAVSEP 的剧本是**类别级**期望清单（`expected_vulns`），由 `benchmark.py --mode eval` 与一份真实扫描报告比对：
+
+```bash
+# DVWA（需先自行起 PHP + MySQL 的 DVWA，并用 scan.py 扫出报告）
+python scripts/benchmark.py --mode eval \
+  --scenarios-dir scripts/benchmarks/dvwa.yaml \
+  --report _runtime_cache/reports/report_<target>_<ts>.json
+
+# WAVSEP（需先自行起 Java + Tomcat 的 WAVSEP）
+python scripts/benchmark.py --mode eval \
+  --scenarios-dir scripts/benchmarks/wavsep.yaml \
+  --report _runtime_cache/reports/report_<target>_<ts>.json
+```
+
+**为何这里没有第三方数字：** 本机 `php` / `java` / `javac` / `mysql` 全部缺失，且 Docker 守护进程不可用（`docker info` 报 `failed to connect to the docker API at npipe:////./pipe/dockerDesktopLinuxEngine`）；DVWA 需 PHP+MySQL、WAVSEP 需 Java+Tomcat ⇒ **实例拉不起来**。没有实例就没有数字，故本 README 不列 DVWA/WAVSEP 的 recall/precision。
+
+链路本身已自检可跑通（两次 `EXIT=0`）：用仓库自带样例报告 `scripts/benchmarks/baseline_report.json` 分别跑两个剧本，DVWA 剧本输出 `EVAL_RECALL=1.0000 EVAL_PRECISION=0.7500`，WAVSEP 剧本输出 `EVAL_RECALL=0.2857 EVAL_PRECISION=0.5000`。这两组是**样例报告与剧本的比对**，只证明 `--mode eval` 可用，**不代表任何靶场的检出能力**。
 
 ## 第三方工具依赖
 

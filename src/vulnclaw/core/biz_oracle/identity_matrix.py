@@ -21,6 +21,7 @@ from typing import List, Optional, Tuple
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
+from vulnclaw.core.utils import register_session
 
 _TOKEN_KEYS = ("authorization", "x-api-key", "x-auth-token", "api-key")
 
@@ -81,7 +82,7 @@ class IdentityMatrix:
             return []
         # ins:* 是用户用 --instruction 显式提供的账号 → 价值最高，排前面
         roles.sort(key=lambda r: (0 if r.startswith("ins:") else 1))
-        if include_anon and getattr(settings, "idor_anon_pair", True) and "oracle_anon" not in roles:
+        if include_anon and settings.idor_anon_pair and "oracle_anon" not in roles:
             roles.append("oracle_anon")
         return roles
 
@@ -94,7 +95,7 @@ class IdentityMatrix:
         if not r:
             return None
         if r == "oracle_anon":
-            return "oracle_anon" if getattr(settings, "idor_anon_pair", True) else None
+            return "oracle_anon" if settings.idor_anon_pair else None
         try:
             return r if r in (self._mgr.get_roles() or []) else None
         except Exception:  # noqa: BLE001
@@ -137,7 +138,7 @@ class IdentityMatrix:
         不设上限会在多账号场景下把目标打爆（也会烧掉扫描预算）。
         """
         real = self.list_identities(include_anon=False)
-        anon_ok = (getattr(settings, "idor_anon_pair", True)
+        anon_ok = (settings.idor_anon_pair
                    if include_anon is None else bool(include_anon))
         if len(real) >= 2:
             from itertools import combinations
@@ -147,7 +148,7 @@ class IdentityMatrix:
         else:
             logger.debug("[多角色矩阵] 无足够真实身份，无法构造对比对（fail-closed）")
             return []
-        _limit = int(max_pairs or getattr(settings, "idor_max_identity_pairs", 6) or 0)
+        _limit = int(max_pairs or settings.idor_max_identity_pairs or 0)
         if _limit > 0 and len(pairs) > _limit:
             logger.info(
                 f"👥 [多角色矩阵] 身份对 {len(pairs)} 对超过上限 {_limit}，截断（防请求量爆炸）"
@@ -162,21 +163,45 @@ class IdentityMatrix:
         if self._role_b is not None:
             return self._role_b
         roles = self._mgr.get_roles() or []
+        # 见 docs/records/incidents/2026-09-21-cookie-only-no-role-registered.md —— 原实现对
+        #   "没有主身份"与"没有第二身份"打同一条「无可用第二身份」，而实测真凶是**角色注册
+        #   为空**（cookie-only 凭证不注册角色），排查被这句话带偏过 ⇒ 把"空角色表"单独说明。
+        # 见 docs/records/incidents/2026-09-21-cross-site-identity-pairing.md —— 多域名凭证会
+        #   产生 `burp_www_analvids_com` 这类**别的站点**的角色；原实现拿 `roles[0]` 当 A、
+        #   任取另一个当 B ⇒ 把外站账号当本目标第二账号做差分（结论完全无效）。故**先按目标
+        #   域过滤**，只在同域角色里选 A/B；域信息缺失时回退原行为（不制造新回归）。
+        _clean = (domain or "").lower().lstrip(".")
+        if _clean.startswith("www."):
+            _clean = _clean[4:]
+
+        def _role_domain(r: str) -> str:
+            try:
+                d = str((getattr(self._mgr, "stats", {}) or {}).get(r, {}).get("domain") or "").lower().lstrip(".")
+            except Exception:  # noqa: BLE001
+                return ""
+            return d[4:] if d.startswith("www.") else d
+
+        if _clean:
+            _same = [r for r in roles if _role_domain(r) in ("", _clean)]
+            if _same:
+                roles = _same
+            else:
+                logger.info(f"👥 [双身份矩阵] 无同域角色（目标 {_clean}），仅能用匿名兜底")
+                roles = []
         self._role_a = "default" if "default" in roles else (roles[0] if roles else None)
         if self._role_a is None:
-            logger.info("ℹ️ [双身份矩阵] 无主身份会话，差分无意义（跳过）")
+            logger.info("ℹ️ [双身份矩阵] 角色表为空（无主身份会话），差分无意义（跳过）"
+                        "—— 检查凭证是否只带 Cookie 而未注册角色")
             return None
-        if len(roles) >= 2:
-            for r in roles:
-                if r != self._role_a:
-                    self._role_b = r
-                    break
+        _others = [r for r in roles if r != self._role_a]
+        if _others:
+            self._role_b = _others[0]
             logger.info(f"👥 [双身份矩阵] 双身份就绪: A={self._role_a} B={self._role_b}")
             return self._role_b
         _b_file = await self._load_role_file(domain)
         if _b_file is not None:
             return _b_file
-        if getattr(settings, "idor_anon_pair", True):
+        if settings.idor_anon_pair:
             await self._ensure_anon()
             if self._anon_session is not None:
                 self._role_b = "oracle_anon"
@@ -191,7 +216,7 @@ class IdentityMatrix:
         if self._tried_file or not domain:
             return None
         self._tried_file = True
-        path = str(getattr(settings, "idor_role_cookies_file", "") or "").strip()
+        path = str(settings.idor_role_cookies_file or "").strip()
         if not path or not os.path.exists(path):
             return None
         try:
@@ -243,6 +268,11 @@ class IdentityMatrix:
         if loop_ok:
             self._anon_session = aiohttp.ClientSession(
                 headers=headers, connector=aiohttp.TCPConnector(ssl=False, limit=16))
+            # 2026-09-19：`close()` 在本项目**没有任何调用点**（IdentityMatrix 在
+            # taskgen 里是局部对象，函数返回即成垃圾）→ 匿名会话必然泄漏
+            # （aiohttp `ClientSession.__del__` 报 "Unclosed client session"）。
+            # 登记入册，由 scan_runner 收尾统一关闭。
+            register_session(self._anon_session)
             return
         _loop = asyncio.new_event_loop()
 

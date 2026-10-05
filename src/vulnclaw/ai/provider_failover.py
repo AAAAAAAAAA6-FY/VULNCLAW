@@ -9,8 +9,10 @@
 在 ProviderBalancer 之上增加一层故障转移逻辑：当主 Provider 连续失败时
 自动切换到备用 Provider，并支持熔断恢复（CLOSED → OPEN → HALF_OPEN）。
 
-集成点：ai/core.py 的 LLMClient.ask() 需集成 ProviderFailover（约 30 行）。
-配置项：core/settings.py 增加 PROVIDER_PRIORITY。
+集成点：ai/core.py 的 LLMClient.ask() 通过**公共方法** `breaker_for()` 逐模型
+查询/记账本模块的熔断器（不走 `ask_with_failover`：那方法的语义是"在 priority
+列表里切换 provider"，而 ask() 的语义是"在给定模型列表里跳过熔断的模型"，
+两者不可互换）。配置项：core/settings.py 增加 PROVIDER_PRIORITY。
 """
 import asyncio
 import time
@@ -18,6 +20,54 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
+
+# 熔断阈值/熔断超时的**兜底值**。
+# ✅ 已修（2026-10-05）：`config/settings.py` 已补声明 `provider_circuit_breaker`
+#    （`Dict[str, Dict[str, int]]`，alias `PROVIDER_CIRCUIT_BREAKER`），本函数改为消费它。
+#    此前按 `<provider>_failure_threshold` 动态拼名读取、而 Settings 从未声明 ⇒
+#    `extra="ignore"` 下用户配 `ZHIPU_FAILURE_THRESHOLD=5` 永远读不到（已实测确认）。
+#    选字典而非固定字段的原因：provider 名来自可配的 `PROVIDER_PRIORITY`，
+#    固定字段必然漏掉自定义 provider ⇒ 又变成新的假旋钮。
+# ⚠️ 遗留的**守卫盲区**：`TestSettingsNoGhost` 只匹配字面量 `getattr(settings,"xxx",…)`，
+#    f-string 拼名形态仍匹配不到 ⇒ 本类"动态幽灵"守卫层面尚未覆盖（已记入交接文档）。
+DEFAULT_FAILURE_THRESHOLD = 3
+DEFAULT_TIMEOUT_SECONDS = 60
+
+
+def _new_breaker(provider: str) -> "CircuitBreaker":
+    """按 provider 名新建熔断器（阈值/超时来自 `settings.provider_circuit_breaker`）。
+
+    配置格式：`{"zhipu": {"failure_threshold": 5, "timeout_seconds": 30}}`。
+    缺项或配置异常一律回落到 `DEFAULT_FAILURE_THRESHOLD` / `DEFAULT_TIMEOUT_SECONDS`
+    （3 / 60，与原 getattr 兜底值逐一相同 ⇒ 行为零变化）。
+    """
+    failure_threshold = DEFAULT_FAILURE_THRESHOLD
+    timeout_seconds = DEFAULT_TIMEOUT_SECONDS
+    try:
+        # **显式属性**读取（不用 getattr 兜底）：字段已在 config/settings.py 正式声明
+        # （alias PROVIDER_CIRCUIT_BREAKER），pydantic 字段一旦声明实例属性恒存在 ⇒
+        # 内联默认值属死代码，用 getattr 反而被 TestNoNewGetattrSettingsFallback
+        # 棘轮守卫拦下（该守卫明写：新增配置读取必须走显式属性）。
+        # 外层 try 仍保留：熔断器是**保护性组件**，配置读取失败不应中断扫描。
+        conf = (settings.provider_circuit_breaker or {}).get(provider) or {}
+        # ⚠️ `int(...)` 可能抛（配了非数字/布尔串）⇒ 各自独立 try，回落默认值而非崩掉扫描
+        try:
+            failure_threshold = int(conf.get("failure_threshold", failure_threshold))
+        except (TypeError, ValueError):
+            logger.warning(
+                f"[Failover] {provider}.failure_threshold 配置非法，回落 {DEFAULT_FAILURE_THRESHOLD}")
+        try:
+            timeout_seconds = int(conf.get("timeout_seconds", timeout_seconds))
+        except (TypeError, ValueError):
+            logger.warning(
+                f"[Failover] {provider}.timeout_seconds 配置非法，回落 {DEFAULT_TIMEOUT_SECONDS}")
+    except Exception as exc:  # noqa: BLE001
+        # 熔断器是"保护性组件"，它的配置读失败不应中断扫描 ⇒ 回落默认
+        logger.warning(f"[Failover] 读取 provider_circuit_breaker 失败，用默认阈值: {exc}")
+    return CircuitBreaker(
+        failure_threshold=failure_threshold,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 class CircuitBreakerOpenError(RuntimeError):
@@ -95,15 +145,9 @@ class ProviderFailover:
     """
 
     def __init__(self, priority: Optional[List[str]] = None):
-        self.priority = priority or getattr(
-            settings, "PROVIDER_PRIORITY", ["zhipu", "aliyun", "siliconflow"]
-        )
+        self.priority = priority or settings.provider_priority
         self._breakers: Dict[str, CircuitBreaker] = {
-            p: CircuitBreaker(
-                failure_threshold=getattr(settings, f"{p}_failure_threshold", 3),
-                timeout_seconds=getattr(settings, f"{p}_timeout_seconds", 60),
-            )
-            for p in self.priority
+            p: _new_breaker(p) for p in self.priority
         }
         self._current_provider: Optional[str] = None
         logger.info(f"🔌 ProviderFailover 初始化: {self.priority}")
@@ -111,6 +155,39 @@ class ProviderFailover:
     @property
     def current_provider(self) -> Optional[str]:
         return self._current_provider
+
+    def breaker_for(self, provider: str) -> CircuitBreaker:
+        """取指定 provider 的熔断器（**不存在则按需创建**并记账）。
+
+        供 ai/core.py 的 LLMClient.ask() 使用，取代此前跨模块直读私有
+        `self._failover._breakers.get(provider)`。语义与 `ask_with_failover`
+        **不同**，不可互换：
+
+        - `ask_with_failover`：**按 priority 顺序切换 provider**，把"调哪个
+          provider"这件事交给本模块，失败自动换下一个，全败抛
+          AllProvidersFailedError。
+        - `breaker_for`：**不发起任何调用**，只把"某个 provider 的熔断状态 /
+          记账入口"交给调用方，让调用方按**自己给定的模型列表**决定跳过与切换。
+
+        按需创建的原因：熔断表原先只含 `provider_priority` 里的 provider，而
+        core.py 的 `_get_model_provider` 会把 deepseek 映射成 `siliconflow`——
+        它不在默认 PROVIDER_PRIORITY=['zhipu','aliyun'] 里 ⇒ `.get()` 恒为 None
+        ⇒ `if breaker:` 静默跳过 ⇒ **siliconflow 系模型的失败永远不记入任何
+        熔断器**（熔断器只对 zhipu/aliyun 可见）。改为按需创建后，任何被路由到的
+        provider 都自带熔断器，失败不再静默丢失。
+
+        Args:
+            provider: provider 名（来自 core.py 的模型名映射）。
+
+        Returns:
+            该 provider 的 CircuitBreaker（永不返回 None）。
+        """
+        breaker = self._breakers.get(provider)
+        if breaker is None:
+            breaker = _new_breaker(provider)
+            self._breakers[provider] = breaker
+            logger.info(f"   [Failover] provider {provider} 不在 priority {self.priority}，按需创建熔断器")
+        return breaker
 
     def get_status(self) -> Dict[str, Dict]:
         """返回各 Provider 的熔断状态快照。"""

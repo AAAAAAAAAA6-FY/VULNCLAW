@@ -31,7 +31,7 @@ cases:
       /pod:
         status: 200
         body: "volumes:\n  - name: docker\n    hostPath:\n      path: /var/run/docker.sock\n      type: Socket"
-    evidence_contains: "/var/run/docker.sock"
+    evidence_contains: '/var/run/docker\.sock'
     reproduction: "curl -s 'http://127.0.0.1:8080/pod'  # 返回含 Docker socket 挂载的 K8s 清单"
 
   - id: clean_pod_manifest

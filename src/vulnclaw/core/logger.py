@@ -22,9 +22,9 @@ from datetime import datetime
 # ===== 获取项目根目录 =====
 # src/vulnclaw/core/logger.py → 上溯 **4** 级才是项目根：
 #   core → vulnclaw → src → <项目根>
-# ⚠️ 2026-09-18 修正：此前只上溯 3 级 ⇒ PROJECT_ROOT 实际为 `<项目>/src`
-#   ⇒ LOG_DIR 落到 `src/_runtime_cache/logs/`（**不在 .gitignore 内，污染仓库**，
-#   且与 paths.PROJECT_CACHE_DIR 指向的目录不一致，日志/审计被写到两个地方）。
+# 见 docs/records/incidents/2026-09-18-project-root-wrong-level.md —— 此前只上溯 3 级
+#   ⇒ PROJECT_ROOT 实为 `<项目>/src` ⇒ LOG_DIR 落到 `src/_runtime_cache/logs/`（不在
+#   .gitignore 内、污染仓库），且与 paths.PROJECT_CACHE_DIR 不一致（日志/审计写进两个地方）。
 #   此处不再 import paths（避免底层模块引入循环依赖），直接按 4 级推导。
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
@@ -33,8 +33,30 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
 LOG_DIR = os.path.join(PROJECT_ROOT, "_runtime_cache", "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
 
-# ===== 日志文件名 =====
-LOG_FILE = os.path.join(LOG_DIR, f"scan_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
+# ===== 日志文件名（2026-09-21：合并为**单一滚动日志**）=====
+# 用户口径："我要完整的过程，只是把这些文件合并就行了"。
+# 历史问题：一轮扫描产 `scan_<ts>.log`（文件日志）+ `scan_<ts>.stdout.log`（控制台重定向），
+#   十几轮就堆出二十多个日志文件。现在**所有轮次按时间顺序追加进同一个 all.log**
+#   （RotatingFileHandler 到 50MB 自动切 all.log.1/.2/.3 ⇒ 单日志上限 200MB），
+#   内容完整不丢，目录里始终只有 1 个（+ 轮转备份）。
+LOG_FILE = os.path.join(LOG_DIR, "all.log")
+
+
+def _write_session_banner() -> None:
+    """在统一日志里写入一条"轮次开始"分隔（失败静默，绝不影响扫描）。"""
+    try:
+        import sys as _sys
+        argv = " ".join(_sys.argv[1:])[:200]
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write("\n%s\n" % ("=" * 78))
+            f.write("===== 轮次开始 %s | pid=%d | argv=%s =====\n"
+                    % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), argv))
+            f.write("%s\n" % ("=" * 78))
+    except Exception:  # noqa: BLE001 - 分隔写入失败不得影响扫描
+        pass
+
+
+_write_session_banner()
 
 # ===== 平台自保护：日志凭据脱敏过滤器（fail-open，脱敏异常绝不影响日志）=====
 class _RedactFilter(logging.Filter):
@@ -119,6 +141,23 @@ class _JsonFormatter(logging.Formatter):
 
 
 # ===== 配置根日志记录器 =====
+def _memory_capacity() -> int:
+    """文件日志缓冲阈值（条）。
+
+    默认 50 条一刷（瓶颈6：避免每条日志同步刷盘阻塞事件循环）。
+    **调试用覆盖**（2026-09-20，VS Code 场景）：设环境变量
+    ``PENTEST_LOG_MEMORY_CAPACITY=1`` ⇒ 每条日志立即落盘，
+    这样在调试器里"代码跑到哪、日志出到哪"实时可对上（否则收尾/静默期
+    文件看着是 0 字节，会被误判为卡死）。
+    """
+    try:
+        raw = os.environ.get('PENTEST_LOG_MEMORY_CAPACITY') \
+            or getattr(__builtins__, 'PENTEST_LOG_MEMORY_CAPACITY', 50)
+        return int(raw) or 50
+    except (TypeError, ValueError):
+        return 50
+
+
 if not logging.getLogger().handlers:
     # 结构化日志开关：STRUCTURED_LOG=1 → 控制台+文件都用 JSON 格式（含 trace_id）
     _structured = os.environ.get("STRUCTURED_LOG", "0") == "1"
@@ -166,7 +205,10 @@ if not logging.getLogger().handlers:
     #   flushLevel=WARNING ：一旦出现 WARNING/ERROR 立刻 flush，
     #                        保证严重错误不落"还在 buffer 里进程就崩"的风险
     # ============================================================
-    LOG_MEMORY_CAPACITY = int(getattr(__builtins__, 'PENTEST_LOG_MEMORY_CAPACITY', 50)) or 50
+    # 2026-09-20：支持**环境变量**覆盖（VS Code 调试用）——设 `PENTEST_LOG_MEMORY_CAPACITY=1`
+    # 则每条日志立即刷盘，配合调试器可以实时看到"代码运行到哪、日志出到哪"；
+    # 生产不设该变量时行为与原来完全一致（默认 50 条一刷）。
+    LOG_MEMORY_CAPACITY = _memory_capacity()
     buffered_file_handler = MemoryHandler(
         capacity=LOG_MEMORY_CAPACITY,
         flushLevel=logging.WARNING,
@@ -183,6 +225,22 @@ if not logging.getLogger().handlers:
 
 # ===== 获取模块日志记录器 =====
 logger = logging.getLogger("pentest_agent")
+
+
+def flush_logs() -> None:
+    """立即把缓冲中的日志刷入文件（**长静默期可见性**用）。
+
+    见 docs/records/incidents/2026-09-20-heartbeat-and-buffered-log-hang.md —— 文件侧是
+    ``MemoryHandler(capacity=50)``，收尾阶段（AI 分析 / PoC 生成 / 报告渲染，约 10 分钟）
+    日志记录不足 50 条 ⇒ 日志看着像 0 字节、用户以为扫描卡死（真扫实证）。心跳/阶段边界处
+    调用本函数，保证"正在干什么"随时可见。失败一律静默。
+    """
+    for handler in logging.getLogger().handlers:
+        try:
+            handler.flush()
+        except Exception:  # noqa: BLE001 - 刷盘失败绝不影响主流程
+            pass
+
 
 # ===== P3-2: 注册到 DI 容器（供测试注入 mock）=====
 try:

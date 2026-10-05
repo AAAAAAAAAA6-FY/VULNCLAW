@@ -1,7 +1,7 @@
 # G.1 fixture：NoSQL 注入参数级 check 正反例。
 # 正例验证服务端返回 MongoDB 风格错误签名（unknown operator $ne）→ 注入可触发；
 # 负例为正常登录失败响应，注入 payload 与正常响应无差异，不误报。
-module: vulnclaw.engines.web_engines
+module: vulnclaw.engines.web_injection_engines
 class: NoSQLEngine
 engine: nosql
 

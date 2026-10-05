@@ -18,5 +18,9 @@
   "waybackrobots": {
     "ver": "1.0.1",
     "sha256": "6b82811d92876fd48091e9fa3c3601e6b1545842c3305b3a01fcad759a4a657c"
+  },
+  "trivy": {
+    "ver": "0.74.0",
+    "sha256": "4c532e1f28f53282dc364671e87381cd77760fa9cafab143f576449c2207cdd5"
   }
 }

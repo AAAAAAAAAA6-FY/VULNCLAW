@@ -1,4 +1,4 @@
-module: vulnclaw.engines.net_engines
+module: vulnclaw.engines.net_ssrf_engines
 class: XXEEngine
 engine: xxe
 

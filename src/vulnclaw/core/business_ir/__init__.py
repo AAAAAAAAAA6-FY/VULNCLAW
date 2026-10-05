@@ -64,7 +64,7 @@ def business_ir_enabled() -> bool:
     try:
         from vulnclaw.core.settings import settings
 
-        return bool(getattr(settings, "business_ir_enabled", True))
+        return bool(settings.business_ir_enabled)
     except Exception:  # noqa: BLE001 - 配置读取失败按开启（后续步骤各自 fail-closed）
         return True
 

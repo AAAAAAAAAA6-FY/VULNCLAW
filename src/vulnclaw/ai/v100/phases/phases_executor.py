@@ -11,8 +11,9 @@ import time
 import ast
 import json
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from vulnclaw.core.logger import audit_suppressed, logger
+from vulnclaw.core.scan_profiles import engine_allowlist_for
 from vulnclaw.core.scanner import safe_request, get_engine_by_name
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import cap, get_tool_path, vuln_category
@@ -25,6 +26,75 @@ from vulnclaw.ai.v100.smart_queue import is_protected_task
 from vulnclaw.core.http_client import url_in_scope, parse_scope
 
 # ============================================================
+# 异常归因：引擎自身 bug 不得记到 LLM 供应商头上
+# ============================================================
+# 见 docs/records/incidents/2026-09-19-exception-attribution-provider.md —— 兜底 except 曾无条件记供应商失败 ⇒ 引擎自身 TypeError/KeyError 全被当成供应商 500（实测 12 次），QPS 被连打折、排查结论失准，且默认日志级别下不可见。故归因采**白名单**（见下方 _PROVIDER_HINT_TOKENS / _PROVIDER_STATUS_RE），其余一律不碰 LLM 侧记账。
+_PROVIDER_HINT_TOKENS: Tuple[str, ...] = (
+    # --- 限流 / 配额 ---
+    "rate limit", "ratelimit", "rate_limit", "too many requests", "quota",
+    # --- LLM 客户端自身抛出的错误文案（见 ai/core.py）---
+    "api error", "api 返回错误", "所有模型调用均失败", "没有可用的模型",
+    "模型返回空", "返回空 choices", "内容审核", "content_filter",
+    "api key", "apikey", "invalid api key",
+    # --- 网关/连接层 ---
+    "server disconnected", "bad gateway", "service unavailable",
+    "gateway timeout", "connection reset", "connection aborted",
+    # --- 供应商主机/接口名（出现在异常消息里即基本可判定为 LLM 调用）---
+    "zhipu", "bigmodel", "dashscope", "aliyuncs", "deepseek", "siliconflow",
+    "moonshot", "volces", "openai", "anthropic", "chat/completions",
+)
+
+# HTTP 状态码必须**与 HTTP/API 语境词同现**才算供应商错误，
+# 避免 "payload 500 bytes" 这类引擎异常被误判（错误方向的误判同样有害：
+# 会把目标侧网络问题算成供应商故障并压低 QPS）。
+_PROVIDER_STATUS_RE = re.compile(
+    r"(?:http|status|api|error|错误|返回|响应|code)\D{0,16}(?:408|429|500|502|503|504)",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_provider_error(exc: BaseException) -> bool:
+    """白名单式归因：该异常是否来自 **LLM 供应商调用**（而非引擎自身代码 bug）。
+
+    True  = 超时 / 限流 / 供应商 5xx / LLM 客户端自报错误 → 照旧记 QPS 与模型健康；
+    False = 引擎自身异常（AttributeError/TypeError/KeyError/ValueError/...）
+            或无法归因的异常 → 只记引擎指标 + coverage，**不动 LLM 侧**。
+    """
+    if exc is None:
+        return False
+    # ① 超时视为供应商/网络侧（与既有 `except asyncio.TimeoutError` 分支口径一致）
+    if isinstance(exc, asyncio.TimeoutError):
+        return True
+    # ② HTTP 状态码 + 语境词。**只用 str(exc) 做匹配**：类名（如 RuntimeError）
+    #    自带 "error" 会假冒语境词，把 "payload 500 bytes" 这类引擎异常误判。
+    try:
+        msg = str(exc)
+    except Exception:  # noqa: BLE001 - str() 都炸的异常对象按"无法归因"处理
+        msg = ""
+    if _PROVIDER_STATUS_RE.search(msg):
+        return True
+    # ③ 文案白名单（大小写不敏感）；此处带上类名（`RateLimitError` 之类本身即信号）
+    text = f"{type(exc).__name__}: {msg}"
+    low = text.lower()
+    if any(_tok in low for _tok in _PROVIDER_HINT_TOKENS):
+        return True
+    # ④ 异常对象自带的状态码属性（部分 HTTP 库会带）
+    for _attr in ("status", "status_code", "code"):
+        try:
+            _val = getattr(exc, _attr, None)
+        except Exception:  # noqa: BLE001 - 属性描述符可能抛异常
+            _val = None
+        if isinstance(_val, int) and _val in (408, 429, 500, 502, 503, 504):
+            return True
+    # ⑤ 引擎自身 bug 的典型类型：显式判否（保证归因可审计，不靠"兜底默认"）
+    if isinstance(exc, (AttributeError, TypeError, KeyError, IndexError, NameError,
+                        UnboundLocalError, ZeroDivisionError, NotImplementedError,
+                        ImportError, RecursionError, StopIteration)):
+        return False
+    # ⑥ 其余未识别异常：不归因到 LLM（宁可漏记，不可把引擎 bug 记成供应商故障）
+    return False
+
+# ============================================================
 # D 方案: 引擎目标域硬约束 + 粘滞剔除簿记（2026-09-08）
 # ============================================================
 async def _ai_reshuffle_engines(self, processed: int) -> None:
@@ -34,7 +104,7 @@ async def _ai_reshuffle_engines(self, processed: int) -> None:
     fail-safe：连不上/超时/解析错误 → 保持现状，不影响扫描主线。
     当前执行器按引擎名黑名单消费（见 _run_one_task 顶部），不改入队侧。
     """
-    if not getattr(settings, "ai_reshuffle_enabled", True):
+    if not settings.ai_reshuffle_enabled:
         return
     try:
         from vulnclaw.ai.core import get_llm_client
@@ -145,7 +215,7 @@ def _sticky_mark_failed(self, task) -> None:
     key = (str(task.get("engine", "")), str(task.get("target", "")), str(task.get("param", "")))
     n = self._sticky_fail_counter.get(key, 0) + 1
     self._sticky_fail_counter[key] = n
-    threshold = int(getattr(settings, "sticky_fail_threshold", 2))
+    threshold = int(settings.sticky_fail_threshold)
     if n >= threshold:
         self._sticky_blacklist.add(key)
         logger.warning(
@@ -214,23 +284,129 @@ async def _run_cache_poison_scan(self):
 
 # 步骤3：Burp Scanner 集成 —— 提交扫描 + 轮询 + 结果合并
 _BURP_SEV_RANK = {"Info": 0, "Low": 1, "Medium": 2, "High": 3, "Critical": 4}
-_BURP_MAX_SUBMIT = 10  # 避免打爆 Burp / 目标（请求数翻倍）
+# 每轮提交上限：改为可配置（`BURP_MAX_SUBMIT`，默认 10=原硬编码值）。
+# 可调的现实理由：部分 Burp 版本 REST 取消不可用（实测 2026.7.3 恒 500），未跑完的任务
+# 只能在 GUI 手动取消 ⇒ 想少留后台任务就调小。见 settings.burp_max_submit 注释。
+_BURP_MAX_SUBMIT = int(settings.burp_max_submit or 10)  # 避免打爆 Burp / 目标（请求数翻倍）
+# 2026-09-22（全流程排查修复2）：大文件/敏感操作页不提交给 Burp 主动扫描 ——
+# 大文件是纯浪费（下载 + 审计无意义），敏感操作页（密码重置/激活重发/登出）触发 Burp
+# 表单审计 = 对生产目标做高危动作，违反"生产目标禁大流量/爆破"红线。
+_BURP_SKIP_PATH_RE = re.compile(
+    r"\.(dmg|zip|exe|msi|pkg|tar|gz|tgz|iso|apk|dmg|mp4|mp3|avi|pdf|7z|rpm|deb)(?:[?#]|$)"
+    r"|/logout(?:[/?]|$)|/reset-password|/resend-activation|/forgot-password|/password-reset",
+    re.IGNORECASE,
+)
+
+
+def _burp_scan_options() -> dict:
+    """Burp Scanner 提交选项（2026-09-21，Burp 能力最大化；默认空 dict = 行为与改动前一致）。
+
+    两个可选旋钮（都在 settings/.env，默认空串 = 不传）：
+      · `BURP_SCAN_CONFIGURATION`：Burp 具名扫描配置名（Burp GUI → 设置 → 扫描配置 里的名字）。
+        传了就按该配置跑（例如选审计项最全的档）；名字不存在时 Burp 会 400 拒掉 ⇒
+        `send_to_scanner` 会自动回退"只传 urls"再提交一次 —— **本开关不可能导致"一个端点都提交不出去"**。
+      · `BURP_SCAN_SCOPE`：显式 scope（如 `https://www.pornbox.com/`）。默认空：不传时 Burp
+        只爬种子 URL 及其目录（对正在 429 限流的目标这是**保守且正确**的选择）；填了则让 Burp
+        在整个 scope 内自由爬取（覆盖更广，但请求量显著上升，需自行权衡）。
+    """
+    opts: dict = {}
+    _cfg = str(settings.burp_scan_configuration or "").strip()
+    if _cfg:
+        opts["scan_configurations"] = [{"type": "NamedConfiguration", "name": _cfg}]
+    _scope = str(settings.burp_scan_scope or "").strip()
+    if _scope:
+        opts["scope"] = {"type": "SimpleScope", "include": [{"rule": _scope}]}
+    return opts
+
+
+def _burp_candidate_key(url: str) -> tuple:
+    """Burp 候选去重键：host + path + **参数名集合**（忽略参数值）。
+
+    为什么不能像以前那样只按 `url.split("?")[0]` 去重：Burp Scanner 的**主动审计需要参数**
+    （实测：只有带查询串的 URL 才会被它逐参数 fuzz），把 `?id=1&skin=x` 裁成裸路径 =
+    把这个端点降级成"只能做被动检查"。反过来，同一路径上不同参数组合是**不同**的攻击面，
+    必须分别提交（如 `?id=` 与 `?id=&uid=`）。
+    参数值不参与去重，且提交时会被裁剪（见 `_burp_candidate_url`），避免把长/敏感值带出去。
+    """
+    try:
+        from urllib.parse import urlparse as _up, parse_qsl as _pql
+        p = _up(str(url or ""))
+        names = tuple(sorted({str(k) for k, _v in _pql(p.query, keep_blank_values=True) if k}))
+        return (p.hostname or "", (p.path or "/").rstrip("/") or "/", names)
+    except Exception:  # noqa: BLE001 - 解析异常退化为原样字符串键（不会崩）
+        return (str(url or ""), "", ())
+
+
+def _burp_candidate_url(url: str, max_params: int = 8, max_val_len: int = 40) -> str:
+    """把候选 URL 归一为"可提交且信息量最大"的形态：保留参数名 + 截短的参数值。
+
+    保留参数值的原因：Burp 会先按该 URL 取一次基线响应再做 fuzz；空值可能直接 400/500，
+    基线就废了。截短（40 字符）是为了不带出会话令牌/长签名这类"不该外传的原文"。
+    参数个数上限 8：超过的按原序裁剪（Burp 对单 URL 的参数 fuzz 是逐参数的，8 个已足够）。
+    """
+    try:
+        from urllib.parse import urlparse as _up, parse_qsl as _pql, urlencode as _ue
+        p = _up(str(url or ""))
+        if not p.query:
+            return str(url or "")
+        pairs = [(k, v[:max_val_len]) for k, v in _pql(p.query, keep_blank_values=True) if k][:max_params]
+        if not pairs:
+            return f"{p.scheme}://{p.netloc}{p.path}"
+        return f"{p.scheme}://{p.netloc}{p.path}?{_ue(pairs)}"
+    except Exception:  # noqa: BLE001 - 解析异常原样返回
+        return str(url or "")
 
 
 def _collect_burp_candidates(self):
-    """端点级去重：只提交自家引擎未产出 finding 的攻击面 URL。"""
+    """端点级去重：只提交自家引擎未产出 finding 的攻击面 URL。
+
+    见 docs/records/incidents/2026-09-20-burp-scope-redline.md —— 原来原样接受 `js_endpoints`/`apis` 里的**绝对 URL**，页面/JS 引用的外域（实测把 google.com/robots.txt、第三方 CDN 提交给了 Burp Scanner）⇒ Burp 去审计了 scope 外资产。现复用 D2 硬约束 `_engine_task_target_allowed`（fail-closed）逐条过滤，越界只记日志、**不提交**。
+
+    2026-09-21 扩容（用户决策："把 Burp 能力最大化"）：
+    原实现只从 `js_endpoints + apis` 取候选（上一轮实测这两项合计 3 条 → 实提交 2 个），
+    而 Burp Scanner 的价值恰恰在**审计代理历史里那些带参数的端点**（实测 burp_params=116、
+    端点入池 +117 条躺在 `crawled_endpoints` 里没人用）。现在来源扩展为四路：
+      ① `crawled_endpoints`（Burp 桥/REST 历史吸收的端点池 = 主力）
+      ② `js_endpoints` ③ `apis` ④ `found_dirs`（目录爆破结果拼绝对 URL）
+    并用 `_burp_candidate_key` 按"路径 + 参数名集合"去重、**带参数的排前面**
+    （无参 URL 对 Burp 只能触发被动检查），参数值截短后提交。
+    """
     base = str(getattr(self, "target", "")).rstrip("/")
     scanned = set()
     for f in getattr(self, "findings", []) or []:
         u = str(f.get("url") or "")
         if u:
-            scanned.add(u.split("?")[0].rstrip("/"))
+            scanned.add(_burp_candidate_key(u))
 
     brief = getattr(self, "_recon_brief", None) or {}
-    raw = []
-    for ep in (brief.get("js_endpoints") or []) + (brief.get("apis") or []):
-        ep = str(ep)
-        if not ep or len(ep) < 2:
+    src = {}
+    raw_srcs = []
+    # ① Burp 端点池（主力）：_absorb_burp_history 写入的 crawled_endpoints
+    _pool = []
+    for _ep in (brief.get("crawled_endpoints") or []):
+        _u = _ep.get("url") if isinstance(_ep, dict) else _ep
+        if _u:
+            _pool.append(str(_u))
+    src["端点池"] = len(_pool)
+    raw_srcs.extend(_pool)
+    # ② JS 解析端点 ③ API 定义 ④ 目录爆破
+    _js = [str(x) for x in (brief.get("js_endpoints") or []) if x]
+    _api = [str(x) for x in (brief.get("apis") or []) if x]
+    _dirs = [str(x) for x in (brief.get("found_dirs") or []) if x]
+    src["JS"] = len(_js)
+    src["API"] = len(_api)
+    src["目录"] = len(_dirs)
+    raw_srcs.extend(_js + _api + _dirs)
+
+    scored = []          # [(是否带参数, 参数个数, url)]
+    seen = set()
+    oos = 0
+    _bad_tpl = 0
+    _bad_skip = 0
+    from vulnclaw.core.utils import looks_like_template_url as _looks_tpl
+    for ep in raw_srcs:
+        ep = str(ep or "").strip()
+        if len(ep) < 2:
             continue
         if ep.startswith(("http://", "https://")):
             url = ep
@@ -238,17 +414,46 @@ def _collect_burp_candidates(self):
             url = base + ep
         else:
             continue  # 无法归一化的跳过
-        url = url.split("?")[0].rstrip("/")
-        if url in scanned or url == base:
+        if not url or url == base:
             continue
-        raw.append(url)
+        # 2026-09-22（全流程排查修复2）：第四个垃圾漏点 —— 模板片段/HTML 实体残留 URL
+        # 曾被直接提交给 Burp 主动扫描（日志实证 content_id=%3C%25-...%25%3E 与
+        # amp%3Butm_medium）。`looks_like_template_url` 只接了端点池（merge_endpoints），
+        # 本函数是提交前的最后一道闸。`&amp;` 实体按 & 修复后再判。
+        if "amp;" in url:
+            url = url.replace("&amp;", "&").replace("?amp;", "?")
+        if _looks_tpl(url):
+            _bad_tpl += 1
+            continue
+        if _BURP_SKIP_PATH_RE.search(url):
+            _bad_skip += 1
+            continue
+        key = _burp_candidate_key(url)
+        if key in scanned or key in seen:
+            continue
+        # 越界候选剔除（与引擎任务同一口径；fail-closed）
+        if settings.engine_target_scope_enforce:
+            _ok, _why = _engine_task_target_allowed(self, {"target": url})
+            if not _ok:
+                oos += 1
+                logger.debug(f"   [Burp] 越界候选剔除（不提交给 Burp Scanner）: {url[:120]} ({_why})")
+                continue
+        seen.add(key)
+        _np = len(key[2])
+        scored.append((1 if _np else 0, _np, url))
 
-    seen = set()
-    ordered = []
-    for u in raw:
-        if u not in seen:
-            seen.add(u)
-            ordered.append(u)
+    # 带参数的优先（参数多的优先）：Burp 的注入类审计必须有参数才有用武之地
+    scored.sort(key=lambda t: (-t[0], -t[1]))
+    ordered = [_burp_candidate_url(t[2]) for t in scored]
+    _withp = sum(1 for t in scored if t[0])
+    if ordered:
+        logger.info(
+            "🔍 [Burp] 候选来源 "
+            + "、".join(f"{k}={v}" for k, v in src.items())
+            + f" → 去重后 {len(ordered)}（带参数 {_withp}，越界剔除 {oos}，"
+            f"模板/实体剔除 {_bad_tpl}，大文件/敏感页跳过 {_bad_skip}），"
+            f"本次提交 {min(len(ordered), _BURP_MAX_SUBMIT)}（上限 BURP_MAX_SUBMIT={_BURP_MAX_SUBMIT}）"
+        )
     return ordered[:_BURP_MAX_SUBMIT]
 
 
@@ -266,42 +471,138 @@ async def _run_burp_scan(self):
         candidates = _collect_burp_candidates(self)
         if candidates:
             logger.info(f"🔍 [Burp] 提交 {len(candidates)} 个端点给 Burp Scanner（自家引擎未覆盖）")
-        findings = await self.burp_client.scan_and_collect(urls=candidates)
-        if not findings:
-            return
-
-        merged = 0
-        upgraded = 0
-        for nf in findings:
-            key = (
-                nf.get("url", ""),
-                nf.get("parameter", ""),
-                nf.get("type", ""),
-                nf.get("method", "unknown"),
-            )
-            existing = None
-            for f in self.findings:
-                if (f.get("url", ""), f.get("parameter", ""),
-                        f.get("type", ""), f.get("method", "unknown")) == key:
-                    existing = f
-                    break
-            if existing is not None:
-                old_rank = _BURP_SEV_RANK.get(str(existing.get("severity", "Low")), 1)
-                new_rank = _BURP_SEV_RANK.get(str(nf.get("severity", "Medium")), 2)
-                if new_rank > old_rank:
-                    existing["severity"] = nf.get("severity")
-                    upgraded += 1
-                existing["burp_confirmed"] = True
-            else:
-                self._add_finding(nf)
-                self._burp_findings += 1
-                merged += 1
-        logger.info(
-            f"📥 [Burp] 结果合并完成: 新增 {merged}，升级 {upgraded}，"
-            f"共处理 {len(findings)} 条 issue"
+        findings = await self.burp_client.scan_and_collect(
+            urls=candidates, scope_hint=str(getattr(self, "target", "") or ""),
+            # 2026-09-21：等待窗口改为可配（原硬编码 60s）。用户实证"总是有爬虫会中断" ——
+            # Burp 的 crawl+audit 通常远超 60s ⇒ 平台必然放弃等待、只收割前 60s 的结果，
+            # 而该版本 REST 取消恒 500 又停不掉它 ⇒ GUI 里表现为"任务中断/未完成"。
+            wait_timeout=int(settings.burp_wait_timeout_s or 60),
+            # 2026-09-21（Burp 能力最大化）：可选传扫描配置/scope，默认空 = 保持 Burp 默认行为。
+            # 传了但被 Burp 拒（配置名不存在等）会自动回退空 body 重提一次，见 _burp_scan_options。
+            options=_burp_scan_options(),
         )
+        # 未达终态的 Burp 任务 → 写进"待复核台账"（用户核心需求：存疑统一留痕供 AI 复核）。
+        # 这些任务在 Burp GUI 里**有完整的审计结果**，只是平台没等到 / 没收割。
+        try:
+            _unf = list(getattr(self.burp_client, "unfinished_scans", []) or [])
+            if _unf:
+                self._pending_review_add(
+                    kind="gap", reason="dependency",
+                    extra={"line": "burp_scanner", "unfinished_scan_ids": _unf,
+                           "candidates": len(candidates or []),
+                           "note": "Burp crawl+audit 未达终态即被放弃（等待窗口到点）；"
+                                   "完整审计结果需在 Burp → 仪表盘 → 任务 里查看"})
+        except Exception:  # noqa: BLE001 - 留痕失败绝不影响主流程
+            audit_suppressed()
+        if findings:
+            self._merge_burp_findings(findings, tag="extras 阶段")
+        # 2026-09-29：**无论 scan_and_collect 拿到没有**都再走一次水位收割。
+        # 原实现是 `if not findings: return` —— 恰好在最需要兜底时（findings 为空，
+        # 例如桥 offset 已被同进程别的调用者读走、或 Burp 还在后台 crawl）直接返回，
+        # 让 584 条里的绝大多数永远进不了报告。详见 `_ingest_burp_bridge` 注释。
+        self._ingest_burp_bridge(tag="extras 阶段(水位)")
     except Exception as e:  # noqa: BLE001
         logger.warning(f"⚠️ Burp Scanner 集成失败: {e}")
+
+
+def _ingest_burp_bridge(self, tag: str = "扩展桥水位收割") -> int:
+    """按**持久化水位**收割扩展桥 issue 并入账（跨轮次不丢、重复调用幂等）。
+
+    2026-09-29（修「平台报告只反映 Burp 发现的一小部分」，用户实证 run5 报告
+    `burp_findings=0` 而桥里有本目标 584 条）：
+      原链路有两个漏点 —— ①桥 reads 的 offset 是单消费者语义（extras 先读走，
+      报告前只剩 0 条）；②收割带 `since=本轮启动时间` 窗口，Burp 后台任务跨轮产出的
+      issue 落在「轮次之间的死区」永远没人收。详见 `BurpClient.ingest_bridge_issues`。
+    这里统一走水位通道，extras 阶段与报告前都调用；`_merge_burp_findings` 按
+    url+type 去重 ⇒ 重复调用不会重复入库。纯本地读，零目标负载。
+    返回本次新入账条数。
+    """
+    if not getattr(self, "burp_available", False) or not getattr(self, "burp_client", None):
+        return 0
+    try:
+        raw = self.burp_client.ingest_bridge_issues() or []
+    except Exception as _exc:  # noqa: BLE001 - 收割失败绝不影响主流程
+        logger.debug(f"[Burp] 水位收割跳过: {_exc}")
+        return 0
+    if not raw:
+        return 0
+    from vulnclaw.ai.burp import BurpClient
+
+    scope_hint = str(getattr(self, "target", "") or "")
+    kept = []
+    dropped = 0
+    for it in raw:
+        try:
+            _u = str(it.get("url") or "")
+            if scope_hint and not BurpClient._issue_in_scope(_u, scope_hint):
+                dropped += 1
+                continue
+            nf = BurpClient.normalize_issue(it)
+            if not nf:
+                continue
+            nf["source"] = "burp_scanner"
+            nf["bridge_confirmed"] = True
+            if not nf.get("remediation") and it.get("issue_remediation"):
+                nf["remediation"] = it["issue_remediation"]
+            if it.get("evidence"):
+                nf["evidence"] = it["evidence"]
+            kept.append(nf)
+        except Exception:  # noqa: BLE001 - 单条异常不阻断整批
+            continue
+    if dropped:
+        logger.warning(
+            f"⚠️ [Burp] 水位收割剔除 {dropped} 条 scope 外 issue"
+            f"（同一 Burp 实例里其他目标/手动浏览的产物，不是本目标检出）"
+        )
+    if not kept:
+        logger.info(f"📥 [Burp] {tag}: 桥有新行但本目标可用 0 条")
+        return 0
+    merged, _upgraded = self._merge_burp_findings(kept, tag=tag)
+    return merged
+
+
+def _merge_burp_findings(self, findings, tag: str = "") -> tuple:
+    """把 Burp 归一化后的 finding 合并进主 findings，返回 (新增, 升级)。
+
+    合并规则（双源冲突取高 severity）：
+      - url+parameter+type+method 与已有 finding 相同 → 不重复添加，
+        若 Burp 严重级更高则升级已有 finding 并标记 burp_confirmed；
+      - 否则作为新 finding 加入，source=burp_scanner。
+    2026-09-21：从 `_run_burp_scan` 抽出，供**报告前延迟收割**复用（见 phases_report 的
+    `_late_harvest_burp`）——Burp 在后台跑完的审计结果必须能二次入账，且走同一套
+    双源合并/严重级升级口径，避免两处逻辑漂移。
+    """
+    merged = 0
+    upgraded = 0
+    for nf in (findings or []):
+        key = (
+            nf.get("url", ""),
+            nf.get("parameter", ""),
+            nf.get("type", ""),
+            nf.get("method", "unknown"),
+        )
+        existing = None
+        for f in self.findings:
+            if (f.get("url", ""), f.get("parameter", ""),
+                    f.get("type", ""), f.get("method", "unknown")) == key:
+                existing = f
+                break
+        if existing is not None:
+            old_rank = _BURP_SEV_RANK.get(str(existing.get("severity", "Low")), 1)
+            new_rank = _BURP_SEV_RANK.get(str(nf.get("severity", "Medium")), 2)
+            if new_rank > old_rank:
+                existing["severity"] = nf.get("severity")
+                upgraded += 1
+            existing["burp_confirmed"] = True
+        else:
+            self._add_finding(nf)
+            self._burp_findings += 1
+            merged += 1
+    logger.info(
+        f"📥 [Burp] {tag}结果合并完成: 新增 {merged}，升级 {upgraded}，"
+        f"共处理 {len(findings or [])} 条 issue"
+    )
+    return merged, upgraded
 
 
 async def _execute_with_limiting(self):
@@ -311,7 +612,7 @@ async def _execute_with_limiting(self):
         self.rate_limiter = get_rate_limiter(getattr(self, 'initial_qps', 3))
         logger.warning("⚠️ [_execute_with_limiting] 自动创建 rate_limiter（兜底）")
     logger.info("⚔️ [攻击执行] 开始执行（多消费者并发模式）...")
-    if getattr(settings, "engine_target_scope_enforce", True):
+    if settings.engine_target_scope_enforce:
         from urllib.parse import urlparse as _up_d
         _mh = str(getattr(self, "target", "") or "")
         _main_host = (_up_d(_mh).hostname or "?").lower() if _mh else "?"
@@ -319,7 +620,7 @@ async def _execute_with_limiting(self):
         logger.info(
             f"   [D2] 引擎目标域硬约束 ON: 主域={_main_host} "
             f"scope={_scope_entries or '未配置(退化为仅主域)'} "
-            f"粘滞剔除阈值={getattr(settings, 'sticky_fail_threshold', 2)}"
+            f"粘滞剔除阈值={settings.sticky_fail_threshold}"
         )
     # 消费点3：引擎任务并发优先读目标请求能力探测结果（未探测/失败 → None → 原静态默认值）
     from vulnclaw.core.target_capacity_probe import get_safe_concurrency
@@ -335,21 +636,48 @@ async def _execute_with_limiting(self):
                 logger.info(f"   [adaptive] 目标探测推荐并发: {_adaptive_rec}")
         except Exception as exc:  # noqa: BLE001 - 探测失败回退原并发
             logger.debug(f"自适应并发探测失败（忽略）: {exc}")
-    MAX_CONCURRENT = _profile_conc or int(get_safe_concurrency() or getattr(settings, "orchestrator_max_concurrent", 10))
-    # 第3次修复：attack 阶段预算硬顶（settings.attack_node_budget，P0 已收口为正式字段，
-    # 默认 500s 且须小于外层 phase_timeout_scan_s=600）。LLM QPS 降级(1.5~2.1)时任务
-    # 墙钟时间不可控，用 deadline 保证 attack 节点耗时上限。超预算任务判败出队
-    # （SP21.2：动态补测任务 protected 保留宽限窗口），已产出的 finding 已进 StreamVerify 队列。
-    # 超时工作量自适应（2026-09-06）：与 scan 外层预算同源(compute_adaptive_budget)，
-    # 保证 内层 < 外层。封顶用外层动态预算-余量（外层已在 orchestrator taskgen 后重算）。
+    MAX_CONCURRENT = _profile_conc or int(get_safe_concurrency() or settings.orchestrator_max_concurrent)
+    # attack 阶段预算硬顶：默认 500s，须小于外层 phase_timeout_scan_s=600（保证内层 < 外层）。
+    # 超预算任务判败出队（SP21.2：动态补测任务 protected 保留宽限窗口），已产出的 finding 已进 StreamVerify 队列。
     from vulnclaw.core.target_capacity_probe import get_capacity, compute_adaptive_budget
     _worker = MAX_CONCURRENT  # 已取 get_safe_concurrency() or 静态默认值
     _cap = get_capacity()
     _avg_rt_ms = (_cap.avg_rt_ms if (_cap and _cap.probed) else 200.0)
     _pending = self.task_queue.pending_count() if hasattr(self.task_queue, "pending_count") else 0
     _outer = float((getattr(self, "_phase_budgets", {}) or {}).get(
-        "scan", getattr(settings, "phase_timeout_scan_s", 600)))
+        "scan", settings.phase_timeout_scan_s))
     attack_budget = min(compute_adaptive_budget(_pending, _worker, _avg_rt_ms), _outer - 80)
+    # ============================================================
+    # 2026-09-21 完整性模式：attack 预算按"全局剩余时间"放宽（真扫实证驱动，P0）
+    # ------------------------------------------------------------
+    # 问题：上式只按**进入 attack 那一瞬**的 pending 采样估算（211 任务 → 500s，等价于
+    #   假设 ~24s/任务），但实测单任务含 WAF 绕过循环 / LLM 判定 / 90s 自适应超时，
+    #   普遍 30~90s；且 live_intake / 联邦补测(sp15.3) / Burp 入池在 attack 期间**持续入队**
+    #   （生成时 159 → 实际待执行 211+）。结果 12:56:28 开跑、13:04:48 预算到点硬截断，
+    #   watchdog 最后一条是 `queue=150 pending=160 drained=False` ⇒ **150 个任务被原地丢弃**，
+    #   这就是"一轮跑不完整"的主因（上一轮 98/145、报告里 never_ran 一堆，同一个病根）。
+    # 对策：完整性模式下，上限改为「全局剩余 − 后续阶段预留(verify/extras/coordinator/report
+    #   各 900s 地板 → 留 3600s)」。**零额外耗时**：attack 的 worker 循环在队列真正 drain 时
+    #   会由 queue_ended/sentinel 自行退出，所以把 ceiling 抬高只是"别提前砍"，
+    #   不会让本来就跑完的轮次多花一秒。
+    # ============================================================
+    if bool(settings.scan_completeness_mode):
+        try:
+            _epoch = float(getattr(self, "_budget_epoch_ts", 0.0)) or time.time()
+            _elapsed = max(0.0, time.time() - _epoch)
+            _max_scan = float(settings.max_scan_time or 3600)
+            _reserve = float(settings.attack_budget_reserve_s or 3600)
+            _ceiling = max(0.0, (_max_scan - _elapsed) - _reserve) - 80.0
+            _ceiling = min(_ceiling, float(_outer) - 80.0)
+            if _ceiling > attack_budget:
+                logger.info(
+                    f"   [deadline] attack 预算按完整性模式放宽: {attack_budget:.0f}s → {_ceiling:.0f}s"
+                    f"（全局剩余 {_max_scan - _elapsed:.0f}s − 后续阶段预留 {_reserve:.0f}s；"
+                    f"队列 drain 即提前退出，不产生额外耗时）"
+                )
+                attack_budget = _ceiling
+        except Exception:  # noqa: BLE001 - 预算放宽失败回退原自适应值，绝不阻断扫描
+            audit_suppressed()
     self._attack_deadline_ts = time.time() + attack_budget
     logger.info(f"   [deadline] attack 阶段预算(自适应): {attack_budget:.0f}s | 待执行={_pending} worker={_worker} rt={_avg_rt_ms:.0f}ms 外层={_outer:.0f}s")
     # 调度信号量：worker 并发跑 _run_one_task，但真正调用任务体再限流一层。
@@ -383,7 +711,7 @@ async def _execute_with_limiting(self):
             if full is None:
                 # 队列为空但尚未发 sentinel → 短暂退让（避免消费者“空转”抢锁）
                 # 正常路径下 sentinel 守望者很快就会封队，这里等一下即退出
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(settings.backpressure_poll_interval_s)
                 continue
             task_id, task = full
             _pick_ts = getattr(self, "_task_pick_ts", None)
@@ -432,7 +760,8 @@ async def _execute_with_limiting(self):
                         logger.info(
                             f"   📊 进度: {processed} 个任务 "
                             f"QPS: {stats['current_qps']:.1f}, "
-                            f"发现: {len(self.findings) + len(self._pending_verify)}"
+                            # 2026-09-22（排查修复6）：加回验证批次摘取中的数量，避免"发现"数字跳水
+                            f"发现: {len(self.findings) + len(self._pending_verify) + int(getattr(self, '_verify_inflight', 0) or 0)}"
                         )
                         if per_model:
                             logger.info(
@@ -493,7 +822,7 @@ async def _execute_with_limiting(self):
     async def _watchdog():
         """诊断 watchdog：每 30s 输出队列/worker 状态，用于定位静默挂起点。"""
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(settings.engine_bundle_cooldown_s)
             try:
                 q = self.task_queue
                 alive = sum(1 for w in workers if not w.done())
@@ -567,12 +896,18 @@ async def _execute_with_limiting(self):
         同时清理已结束任务的记录，避免 ``_first_seen`` 随扫描无限增长。
         """
         _first_seen: Dict[int, float] = {}
+        # 2026-09-22（全流程排查修复5）：长驻协程甄别 —— 实测一轮扫描报警 200+ 次，
+        # 栈集中 session_manager.py:596（15s Cookie 重载心跳）与 aio.py:235（连接池内部
+        # 常驻协程），age 随扫描单调增长但**不是泄漏**。判据：同一栈定位连续 ≥3 轮出现
+        # ⇒ 归类为长驻协程，降为一次性 INFO；之后仅对"新面孔"打 WARNING，真信号不再被淹没。
+        _loc_rounds: Dict[str, int] = {}
+        _resident_locs: set = set()
         try:
-            _age_limit = float(getattr(settings, "orphan_task_age_s", 180) or 180)
+            _age_limit = float(settings.orphan_task_age_s or 180)
         except (TypeError, ValueError):
             _age_limit = 180.0
         while True:
-            await asyncio.sleep(15)
+            await asyncio.sleep(settings.engine_backoff_sleep_s)
             try:
                 managed = {id(t) for t in workers} | {id(guard), id(enforcer), id(watchdog)}
                 leaks, alive_ids = _orphan_leak_locations(
@@ -586,10 +921,21 @@ async def _execute_with_limiting(self):
                 for tid in [k for k in _first_seen if k not in alive_ids]:
                     _first_seen.pop(tid, None)
                 if leaks:
-                    logger.warning(
-                        f"   👁 [D1.1] 孤儿协程泄漏 {len(leaks)} 个"
-                        f"（存活>{_age_limit:.0f}s，持续存在则需排查）: {leaks[:5]}"
-                    )
+                    for _l in leaks:
+                        _key = _l.split("(age=")[0]
+                        _loc_rounds[_key] = _loc_rounds.get(_key, 0) + 1
+                        if _loc_rounds[_key] >= 3 and _key not in _resident_locs:
+                            _resident_locs.add(_key)
+                            logger.info(
+                                f"   👁 [D1.1] 定位 {_key} 连续 {_loc_rounds[_key]} 轮存在，"
+                                f"归类为长驻协程（后续静默，不再计入泄漏）"
+                            )
+                    _fresh = [lk for lk in leaks if lk.split("(age=")[0] not in _resident_locs]
+                    if _fresh:
+                        logger.warning(
+                            f"   👁 [D1.1] 孤儿协程泄漏 {len(_fresh)} 个"
+                            f"（存活>{_age_limit:.0f}s，持续存在则需排查）: {_fresh[:5]}"
+                        )
             except Exception as _s:  # noqa: BLE001
                 logger.debug(f"   👁 [D1.1] spy 异常: {_s}")
 
@@ -604,7 +950,7 @@ async def _execute_with_limiting(self):
         """
         await asyncio.sleep(attack_budget)
         try:
-            grace = float(getattr(settings, "attack_dynamic_grace_s", 45.0))
+            grace = float(settings.attack_dynamic_grace_s)
             n = await self.task_queue.fail_all_pending(
                 reason=f"attack 预算 {attack_budget:.0f}s 耗尽", protect=True
             )
@@ -677,7 +1023,7 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
     3. 超时/异常一律判败出队，不再 requeue（240s x 3 重试 = 960s 是耗时失控主因）。
     """
     # D2: 引擎目标域硬约束（fail-closed）——外域任务在被消费前剔除，不发任何请求。
-    if getattr(settings, "engine_target_scope_enforce", True):
+    if settings.engine_target_scope_enforce:
         allowed, reason = _engine_task_target_allowed(self, task)
         if not allowed:
             logger.warning(
@@ -694,7 +1040,7 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
             await self.task_queue.complete_task(task_id, success=True)
         return None
     # SP27: 指令消费——排除项过滤 + 重点(target)增强（--instruction 的 Focus/Out of scope）
-    _ins_ctx = getattr(settings, "instruction_context", None)
+    _ins_ctx = settings.instruction_context
     if _ins_ctx:
         _tgt = str(task.get("target", ""))
         if _ins_ctx.exclude and any(_k in _tgt for _k in _ins_ctx.exclude):
@@ -713,20 +1059,41 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
             if hasattr(self.task_queue, 'complete_task'):
                 await self.task_queue.complete_task(task_id, success=False)
             return None
+        _task_cap = float(settings.engine_task_timeout_s or 90)
+        _task_cap_max = float(settings.engine_task_timeout_max_s or 240)
+        # 自适应用时上限（2026-09-21，用户："不想再扫不完整"）：按「剩余预算 ÷ 剩余任务数 × 3」
+        # 动态分配 —— 队列长时自动收敛（保整轮跑完），队列短时放宽（保单任务做透）。
+        # 下限/上限均可配：ENGINE_TASK_TIMEOUT_S / ENGINE_TASK_TIMEOUT_MAX_S。
+        _pending_tasks = 0
+        try:
+            _pending_tasks = int(self.task_queue.pending_count())
+        except Exception:  # noqa: BLE001
+            _pending_tasks = 0
+        if (bool(settings.scan_completeness_mode)
+                and budget > 0 and _pending_tasks > 0):
+            _task_cap = max(_task_cap, min(_task_cap_max, (budget / float(_pending_tasks)) * 3.0))
         if budget > 0:
-            timeout = max(10.0, min(240.0, budget))
+            timeout = max(10.0, min(_task_cap, budget))
+            # 2026-09-22（全流程排查修复1a）：engine_bundle 整体超时按引擎数放大 ——
+            # 实测 305/1010（30%）超时任务全是 bundle（日志 engine=unknown）：bundle 内多引擎
+            # 并发受全局 bundle_sem + 429 降速约束，90s 单任务上限对 bundle 不成立 ⇒ 判败时
+            # bundle 内已跑出的结果一并丢弃 = 系统性漏检。仍受阶段剩余预算封顶。
+            if task.get("type") == "engine_bundle":
+                _bn = max(1, len(task.get("engines") or []) or 1)
+                timeout = max(10.0, min(_task_cap * _bn, budget))
         else:
-            # SP21.2: 动态补测任务在预算耗尽后仍给宽限窗口（<=60s 上限）
-            grace = float(getattr(settings, "attack_dynamic_grace_s", 45.0))
+            # SP21.2: 动态补测任务在预算耗尽后仍给宽限窗口（可配，默认 45s）
+            grace = float(settings.attack_dynamic_grace_s)
             timeout = max(10.0, min(60.0, grace))
+            if task.get("type") == "engine_bundle":
+                timeout = min(timeout * max(1, len(task.get("engines") or []) or 1), 300.0)
     else:
-        timeout = 240.0
+        timeout = float(settings.engine_task_timeout_max_s or 240)
 
     async def _lifecycle():
         model = await asyncio.wait_for(self._get_next_model(), timeout=settings.subprocess_timeout)
-        wait_time = await asyncio.wait_for(self.rate_limiter.acquire(model), timeout=60)
-        if wait_time > 0:
-            await asyncio.sleep(min(wait_time, 30))
+        # acquire() 内部已按冷却/QPS 自行 sleep（封顶 _max_wait_time），无需调用方再 sleep
+        await self.rate_limiter.acquire(model)
         async with semaphore:
             return await self._safe_execute_task(task)
 
@@ -923,22 +1290,61 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
     单个引擎异常不会让整个 bundle 失败，而是过滤后保留剩下的正常结果。
     """
     engines = task.get("engines", [])
+    # 2026-09-24：模式白名单保险丝 —— 任务生成侧有历史多路径（参数轮换/爬虫/参数挖掘/
+    # extras 产线等），即便某条漏滤，执行层也不跑白名单外引擎（fail-closed 到"少跑"
+    # 而非"多跑"，宁可少测不越模式承诺）。
+    _allow = engine_allowlist_for(self)
+    if _allow is not None:
+        _filtered = [e for e in engines if e in _allow]
+        if len(_filtered) != len(engines):
+            logger.debug(
+                "   [模式] bundle 裁掉白名单外引擎: %s",
+                sorted(set(engines) - set(_filtered)),
+            )
+        engines = _filtered
     if not engines:
+        # 2026-10-03：区分"任务缺 engines 键"与"被白名单裁空"——原先两者都只 `return None`，
+        # 而上层 `_safe_execute_task` 当"任务无结果"处理（不重试、不计数）⇒ 报告里看不出这个
+        # 任务**从未跑过**。与 `modules/live_intake.py` 的空 bundle 同型（上游已修）。
+        if not task.get("engines"):
+            logger.error(
+                "   [bundle] 任务缺 engines 键，判定未执行（不是'无漏洞'）: %s", str(task)[:200],
+            )
+        else:
+            logger.warning("   [bundle] 白名单裁剪后引擎为空，任务未执行: %s", task.get("type"))
         return None
 
+    # 见 docs/records/incidents/2026-09-19-bundle-semaphore-global-limit.md —— 原实现硬编码 2 **且缓存到实例** ⇒ 从"每 bundle 限 2"变成"全扫描限 2"，实测 526 个子协程卡在下方 `async with bundle_sem` 一行、队列推进仅约 3 任务/分钟。现改为可配置（`BUNDLE_ENGINE_CONCURRENCY`，默认 4），保持"全局闸门"语义；HTTP 仍受 RPS 全局限流二次约束。
     bundle_sem = getattr(self, "_bundle_engine_semaphore", None)
     if bundle_sem is None:
-        bundle_sem = asyncio.Semaphore(2)
+        _sem_limit = max(1, int(settings.bundle_engine_concurrency or 4))
+        bundle_sem = asyncio.Semaphore(_sem_limit)
         self._bundle_engine_semaphore = bundle_sem
+
+    # 2026-09-22（全流程排查修复1b）：单引擎子超时 —— 429 降速环境下单个慢引擎会拖死
+    # 整个 bundle（外层判败后 bundle 内其它引擎已跑出的结果一并丢弃）。给每个引擎独立
+    # wait_for：慢引擎只废自己，其余引擎结果保留（部分结果语义，与函数既有"单引擎异常
+    # 不影响整个 bundle"一致）。
+    _per_engine = float(settings.engine_task_timeout_s or 90)
 
     async def _run_one(engine_name: str):
         async with bundle_sem:
             try:
-                return await self._execute_engine_check({
-                    **task,
-                    "type": "engine_check",
-                    "engine": engine_name,
-                })
+                return await asyncio.wait_for(
+                    self._execute_engine_check({
+                        **task,
+                        "type": "engine_check",
+                        "engine": engine_name,
+                    }),
+                    timeout=_per_engine,
+                )
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "   ⏱ [Bundle] 引擎 %s 子超时（%.0fs），跳过该引擎（其余引擎结果保留）",
+                    engine_name,
+                    _per_engine,
+                )
+                return None
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
@@ -968,7 +1374,7 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
     if not local_results:
         return None
     # A4.3: 工具输出裁剪——每条 evidence 超阈值截断，防止 nuclei/ffuf 千行输出撑爆 LLM token
-    _clip_max = int(getattr(settings, "context_clip_max_chars", 1500))
+    _clip_max = int(settings.context_clip_max_chars)
     evidence = [
         {
             "index": index,
@@ -1047,20 +1453,20 @@ async def _run_react_deep_dive(self):
     if not getattr(self, "_ai_enabled", True):
         logger.info("ℹ️ [ReActDive] 纯引擎模式（AI 未配置），跳过深挖")
         return
-    if not getattr(settings, "enable_react_dive", False):
+    if not settings.enable_react_dive:
         logger.info("ℹ️ [ReActDive] 未开启（ENABLE_REACT_DIVE=false / 未传 --deep），跳过深挖")
         return
     # A2.3: 多 Agent 编排模式（角色化子 Agent + 共享黑板 + 竞争协作）优先
-    if getattr(settings, "enable_agent_roles", False):
+    if settings.enable_agent_roles:
         await self._run_multi_agent_dive()
         return
     candidates = self._collect_react_candidates()
     if not candidates:
         logger.info("ℹ️ [ReActDive] 无本地判定模糊参数，跳过深挖")
         return
-    max_params = int(getattr(settings, "react_dive_max_params", 3))
-    max_iters = int(getattr(settings, "react_dive_max_iterations", 5))
-    per_budget = float(getattr(settings, "react_dive_budget", 150.0))
+    max_params = int(settings.react_dive_max_params)
+    max_iters = int(settings.react_dive_max_iterations)
+    per_budget = float(settings.react_dive_budget)
     logger.info(
         f"🤖 [ReActDive] 深挖阶段启动：{len(candidates)} 个模糊参数，"
         f"深挖前 {max_params} 个（每参数 ≤{max_iters} 轮，预算 {per_budget:.0f}s）"
@@ -1069,7 +1475,7 @@ async def _run_react_deep_dive(self):
 
     # S3.2: 唤醒 ClueEngine——用 recon 发现的 URL 预生成线索并注入 Agent 决策候选
     clue_engine = None
-    if getattr(settings, "enable_clue_engine", True):
+    if settings.enable_clue_engine:
         try:
             from vulnclaw.ai.core import ClueEngine
             clue_engine = ClueEngine(self.session, self.target)
@@ -1109,7 +1515,7 @@ def _collect_react_candidates(self) -> List[str]:
         return []
     # 验收/调试：REACT_DIVE_FORCE=true 时跳过"模糊"门槛，把所有已执行参数交深挖，
     # 用于验证 ReActAgent 链路本身（默认关闭，不改变正常扫描行为）。
-    if getattr(settings, "react_dive_force", False):
+    if settings.react_dive_force:
         forced = [p for p in bundle_results if p]
         logger.warning(
             f"⚠️ [ReActDive] react_dive_force 已开启：跳过模糊判定门槛，"
@@ -1170,7 +1576,7 @@ async def _run_chain_router(self):
       - 文件上传 / LFI -> 验证上传产物是否可被服务端解析执行（-> RCE 链）
     所有链式 finding 标记 source=chain_router。
     """
-    if not getattr(settings, "enable_chain_router", True):
+    if not settings.enable_chain_router:
         logger.debug("[ChainRouter] 未开启（ENABLE_CHAIN_ROUTER=false），跳过")
         return
     findings = getattr(self, "findings", None) or []
@@ -1358,10 +1764,10 @@ async def _run_multi_agent_dive(self):
         return
     from vulnclaw.ai.dispatcher import AGENT_ROLES, Blackboard, ReActAgent
 
-    max_params = int(getattr(settings, "multi_agent_max_params", 1))
-    max_iters = int(getattr(settings, "multi_agent_max_iterations", 4))
-    per_budget = float(getattr(settings, "react_dive_budget", 150.0))
-    race = bool(getattr(settings, "enable_agent_race", False))
+    max_params = int(settings.multi_agent_max_params)
+    max_iters = int(settings.multi_agent_max_iterations)
+    per_budget = float(settings.react_dive_budget)
+    race = bool(settings.enable_agent_race)
     roles = [r for r in ("analysis", "verify") if r in AGENT_ROLES]
 
     logger.info(
@@ -1555,12 +1961,25 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
         logger.debug(f"   ⚠️ 引擎 {engine_name} 无 scan 方法")
         return None
     start = time.monotonic()
+    # 见 docs/records/incidents/2026-09-20-coverage-ledger-global-scan-gap.md —— 目标级引擎走本路径（`engine.scan`），此前完全不记账 ⇒ coverage 只有 32 row 而实际执行 41 个，已产出 finding 的引擎也被判成 never_ran。此处补齐与 `_execute_engine_check` 同口径的旁路记账（异常零传播）。
+    _gc_ledger = None
+    try:
+        from vulnclaw.core.coverage import get_coverage_ledger
+
+        _gc_ledger = get_coverage_ledger(target=str(target))
+    except Exception:  # noqa: BLE001 - 记账不可用绝不影响扫描
+        _gc_ledger = None
     # E1: 增量扫描——跳过上次已扫全局引擎
     # P5-1: 续扫模式下（_resume_skip_done）复用同一跳过逻辑，避免重扫已扫引擎
-    if getattr(settings, "incremental_scan", False) or getattr(self, "_resume_skip_done", False):
+    if settings.incremental_scan or getattr(self, "_resume_skip_done", False):
         _gkey = (engine_name, target, "")
         if _gkey in self._incremental_scanned:
             logger.info(f"   ⏭️ [增量] 已扫过全局引擎: {engine_name}")
+            if _gc_ledger is not None:
+                try:
+                    _gc_ledger.record_skipped(str(target), engine_name, "incremental_already_scanned")
+                except Exception:  # noqa: BLE001
+                    pass
             return None
         self._incremental_scanned.add(_gkey)
         if getattr(self, "_checkpoint", None) is not None:
@@ -1570,7 +1989,7 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                 audit_suppressed()
     try:
         if engine_name == "info_leak":
-            max_paths = task.get("max_paths", 150)  # 修复：使用传入的参数
+            max_paths = task.get("max_paths", settings.max_paths)  # 2026-10-03：兜底 150 → settings，与 taskgen 同一口径
             results = await engine.scan(target, self.session, max_paths=max_paths, endpoints=_global_scan_endpoints(self))
         else:
             results = await engine.scan(target, self.session, endpoints=_global_scan_endpoints(self))
@@ -1595,30 +2014,80 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                         self._http2_ws_findings += 1
                     elif engine_name == "cache_poison":
                         self._cache_poison_findings += 1
+                else:
+                    # 2026-09-21 命中漏斗（用户："为什么什么有用的结果都没有"）：
+                    # 全局引擎**命中了**但被 (url,type) 去重挡下时，原实现**静默跳过** ⇒
+                    # 覆盖率账本记着"命中 N 条"、报告里 0 条，中间去向无从解释。
+                    # 现在显式记账 + INFO 可见（下一轮就能一眼定位漏斗在哪一段漏水）。
+                    self._funnel_bump("dropped", 1, "dedup_seen_ut")
+                    logger.info(f"   ♻️ {engine_name} 命中被 (url,type) 去重挡下: {r.get('type')}")
         self._record_engine_metric(engine_name, time.monotonic() - start, hit=bool(results))
+        if _gc_ledger is not None:
+            try:
+                _gc_ledger.record_run(str(target), engine_name,
+                                      findings=len(results or []),
+                                      duration=round(time.monotonic() - start, 3))
+            except Exception:  # noqa: BLE001 - 记账失败绝不影响扫描
+                pass
     except Exception as e:  # noqa: BLE001
         self._record_engine_metric(engine_name, time.monotonic() - start, hit=False, error=True)
         logger.warning(f"全局扫描 {engine_name} 失败: {e}")
+        if _gc_ledger is not None:
+            try:
+                _gc_ledger.record_failed(str(target), engine_name, str(e)[:200])
+            except Exception:  # noqa: BLE001
+                pass
     return None
-async def _fetch_normal_response(self, target: str):
-    """优化5: 拉取基线响应并写入缓存（single-flight 保证同 target 只请求一次）。"""
+def _baseline_unusable(resp) -> bool:
+    """基线是否**不可用**（非 200 / 空文本 / 形态不对）。
+
+    2026-09-21 坏基线修复配套判据：不可用的基线绝不能参与"响应差异"比较，
+    否则会算出 length_diff≈巨大 ⇒ diff≈1.0 ⇒ 全站"疑似"误报。
+    """
+    try:
+        status = int(resp[0] or 0)
+        text = str(resp[1] or "")
+    except Exception:  # noqa: BLE001 - 形态不对一律视为不可用
+        return True
+    return status != 200 or not text.strip()
+
+
+async def _fetch_normal_response(self, target: str, force: bool = False):
+    """拉取基线响应并写入缓存（single-flight）。
+
+    2026-09-21 重写（坏基线修复）：原实现有两处致命——
+      ① 请求失败/异常时**伪造 `(200, "", {})` 并落缓存**；
+      ② 写缓存时"已存在就不覆盖"。
+    两者叠加 ⇒ 一次早期的限流/WAF 页会被缓存**整个扫描周期**，之后所有 diff 类引擎都在跟
+    错基线比（实测：真基线 3496B 且逐字节稳定、连不带 Cookie 都同 sha，引擎却报 diff 0.9857，
+    并产出多条"疑似"误报）。
+    现在：失败**不落缓存**（返回 `(0,"",{})` 明确不可用，后续任务会重试）；只有可用基线才
+    缓存并记时间戳；`force=True` 时覆盖旧值（供 TTL 老化/坏基线自愈）。
+    """
     if not hasattr(self, "_normal_resp_inflight"):
         self._normal_resp_inflight = {}
+    if not hasattr(self, "_normal_responses_ts"):
+        self._normal_responses_ts = {}
     try:
-        resp = await safe_request(target, self.session, method="GET", timeout=10)
-        if resp is None:
-            logger.debug("   ⚠️ safe_request 返回 None，使用默认空响应")
-            normal_resp = (200, "", {})
-        else:
-            normal_resp = (resp[0], resp[1], resp[2] if len(resp) > 2 else {})
+        resp = await safe_request(target, self.session, method="GET", timeout=15)
+        normal_resp = ((resp[0], resp[1], resp[2] if len(resp) > 2 else {})
+                       if resp is not None else (0, "", {}))
     except Exception:  # noqa: BLE001
-        normal_resp = (200, "", {})
+        normal_resp = (0, "", {})
+    if _baseline_unusable(normal_resp):
+        logger.warning(
+            f"   ⚠️ 基线不可用（status={normal_resp[0]}, len={len(str(normal_resp[1] or ''))}）: {target}"
+            f" —— 不落缓存（后续任务会重试），该轮 diff 类判据按无基线处理"
+        )
+        return normal_resp
     async with self._normal_responses_lock:
-        if target not in self._normal_responses:
+        if force or target not in self._normal_responses:
             if len(self._normal_responses) >= self._max_normal_responses:
                 oldest_key = next(iter(self._normal_responses))
                 del self._normal_responses[oldest_key]
+                self._normal_responses_ts.pop(oldest_key, None)
             self._normal_responses[target] = normal_resp
+            self._normal_responses_ts[target] = time.time()
     return normal_resp
 
 
@@ -1651,7 +2120,7 @@ async def _maybe_sqlmap_confirm(result: Dict, target: str, param: str, dbms: str
     rtype = str(result.get("type", ""))
     if "SQL" not in rtype.upper() and "注入" not in rtype and "sql" not in rtype.lower():
         return
-    if not getattr(settings, "sqli_sqlmap_confirm", True):
+    if not settings.sqli_sqlmap_confirm:
         return
     if get_tool_path("sqlmap") is None:
         return
@@ -1667,7 +2136,7 @@ async def _maybe_sqlmap_confirm(result: Dict, target: str, param: str, dbms: str
             except Exception:  # noqa: BLE001
                 audit_suppressed()
             # 实锤后做最小化数据提取（仅数据库指纹，证明可利用性，不导出业务数据）
-            if getattr(settings, "sqli_sqlmap_extract", True):
+            if settings.sqli_sqlmap_extract:
                 try:
                     ext = await wrapper.extract(target, param, method="GET", dbms=dbms)
                     if ext.get("extracted"):
@@ -1704,7 +2173,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
         return None
     self._processed_params.add(param)
     # D1.2: 粘滞墓碑——已被剔除的粘滞任务不再占 worker
-    if int(getattr(settings, "sticky_fail_threshold", 2)) > 0:
+    if int(settings.sticky_fail_threshold) > 0:
         if not hasattr(self, "_sticky_blacklist"):
             self._sticky_blacklist = set()
         _skey = (engine_name, target, str(param or ""))
@@ -1713,7 +2182,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             return None
     # E4: 早停——该参数已确认同类高危/严重漏洞才跳过（按漏洞大类生效），
     # 避免 XSS 确认后把同参数的 SQLi/SSTI/LFI/CMDi 等正交大类一并误杀（漏报根因）。
-    if getattr(settings, "engine_early_stop_on_confirmed", True) and (target, param) in self._confirmed_params:
+    if settings.engine_early_stop_on_confirmed and (target, param) in self._confirmed_params:
         _confirmed_cats = self._confirmed_categories.get((target, param), set())
         _eng_cat = vuln_category(engine_name)
         if _eng_cat in _confirmed_cats:
@@ -1721,7 +2190,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             return None
     # E1: 增量扫描——跳过上次已扫端点/参数
     # P5-1: 续扫模式下（_resume_skip_done）复用同一跳过逻辑，避免重扫已扫 (engine,target,param)
-    if getattr(settings, "incremental_scan", False) or getattr(self, "_resume_skip_done", False):
+    if settings.incremental_scan or getattr(self, "_resume_skip_done", False):
         _inc_key = (engine_name, target, param)
         if _inc_key in self._incremental_scanned:
             logger.info(f"   ⏭️ [增量] 已扫过: {engine_name} {param}")
@@ -1741,22 +2210,52 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
         _ledger = None
     # 优化5: 获取正常响应（single-flight）—— 并发任务对同一 target 只发一次 baseline GET。
     # 注意：key 保持完整 URL（含 query），不按 path 归一化，避免基线语义变化引发误报。
+    # 2026-09-21（坏基线修复）：加"不可用/过期即重取"。扫描可跑 30 分钟，早期一次限流/WAF 页
+    # 会被原实现永久缓存 ⇒ 之后所有 diff 判据全错（实测产出多条误报）。
+    _ttl = float(settings.normal_baseline_ttl_s or 300)
+    _need_refresh = False
+    inflight = None
     async with self._normal_responses_lock:
         normal_resp = self._normal_responses.get(target)
-        inflight = self._normal_resp_inflight.get(target)
-        if normal_resp is None and inflight is None:
-            inflight = asyncio.ensure_future(_fetch_normal_response(self, target))
-            self._normal_resp_inflight[target] = inflight
-    if normal_resp is None and inflight is not None:
+        _ts = float(getattr(self, "_normal_responses_ts", {}).get(target) or 0.0)
+        _stale = bool(normal_resp is not None and (time.time() - _ts) > _ttl)
+        _bad = bool(normal_resp is not None and _baseline_unusable(normal_resp))
+        _need_refresh = normal_resp is None or _stale or _bad
+        if _need_refresh:
+            inflight = self._normal_resp_inflight.get(target)
+            if inflight is None:
+                if _stale or _bad:
+                    logger.info(
+                        f"   ♻️ 基线{'过期' if _stale else '不可用'}（age={time.time() - _ts:.0f}s, "
+                        f"ttl={_ttl:.0f}s）→ 重新拉取: {target}"
+                    )
+                inflight = asyncio.ensure_future(
+                    _fetch_normal_response(self, target, force=normal_resp is not None))
+                self._normal_resp_inflight[target] = inflight
+    if _need_refresh and inflight is not None:
         try:
             normal_resp = await asyncio.shield(inflight)
         except Exception:  # noqa: BLE001
-            normal_resp = (200, "", {})
+            normal_resp = (0, "", {})
         finally:
             async with self._normal_responses_lock:
                 self._normal_resp_inflight.pop(target, None)
     if normal_resp is None:
-        normal_resp = (200, "", {})
+        normal_resp = (0, "", {})
+    if _baseline_unusable(normal_resp):
+        logger.debug(
+            f"   ⚠️ 本轮无可用基线（target={target}）→ diff 类判据自动失效，不产出疑似"
+        )
+    # 2026-09-19 契约归一（纵深防御）：`_normal_responses` 历史上出现过 dict 写入形态
+    # （recon/dag 写 dict、本文件 _fetch_normal_response 写 tuple，且本文件不覆盖已有值），
+    # 而引擎按「tuple 或 aiohttp 响应对象」二态兼容 ⇒ dict 会让 9 个引擎直接 TypeError
+    # （coverage.json 实测该轮 12/48 引擎失败）、十余个引擎拿到空基线。写完一处兜底。
+    if isinstance(normal_resp, dict):
+        normal_resp = (
+            normal_resp.get("status", 0),
+            normal_resp.get("text", "") or "",
+            normal_resp.get("headers", {}) or {},
+        )
     parsed_query = target.split('?')[1] if '?' in target else ''
     current_model = await self._get_next_model()
     provider_key = self._model_to_provider.get(current_model)
@@ -1770,7 +2269,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
         if engine_name == "state_chain":
             # 二次/存储型触发需要已知消费端点列表；recon 未发现端点时引擎自行跳过该分支
             kwargs["endpoints"] = _global_scan_endpoints(self)
-        if getattr(settings, "incremental_scan", False) or getattr(self, "_resume_skip_done", False):
+        if settings.incremental_scan or getattr(self, "_resume_skip_done", False):
             self._incremental_scanned.add((engine_name, target, param))
             if getattr(self, "_checkpoint", None) is not None:
                 try:
@@ -1798,11 +2297,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             except Exception:  # noqa: BLE001
                 pass
         if result:
-            # 2026-09-16 修复：param 级 finding 的 engine 归属。本路径**不经过**
-            # _add_finding（result 直接进 _pending_verify 待验证队列），原先从不携带
-            # engine 字段 → 报告里这些 finding 无来源归属（实测 8090 报告 45/105 无归属，
-            # 其中 XSS/SQLi 等正来自本路径）。此处统一补齐；setdefault 幂等，
-            # 不覆盖引擎自报值。
+            # 见 docs/records/incidents/2026-09-16-param-finding-missing-engine.md —— 本路径不经过 _add_finding（result 直接进 _pending_verify）⇒ 原先从不携带 engine 字段，实测 8090 报告 45/105 无归属。此处统一补齐；setdefault 幂等，不覆盖引擎自报值。
             result.setdefault("engine", engine_name)
             # 自动成长-读取端（2026-09-15）：账本强误报指纹过滤（默认关零影响）。
             # 命中 (vuln_type, 归一化参数) 强误报签名 -> 不进待验证队列，不计命中。
@@ -1859,6 +2354,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 # 仍然将引擎结果也加入待验证（避免漏掉）
                 result["parameter"] = param
                 self._pending_verify.append(result)
+                self._funnel_bump("queued_for_verify")
                 try:
                     await self._stream_notify_pending(1)
                 except Exception as _se:  # noqa: BLE001
@@ -1869,6 +2365,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 return result
             result["parameter"] = param
             self._pending_verify.append(result)
+            self._funnel_bump("queued_for_verify")
             try:
                 await self._stream_notify_pending(1)
             except Exception as _se:  # noqa: BLE001
@@ -1886,7 +2383,16 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
         await self.rate_limiter.record_failure(current_model, 408, "Timeout")
         if provider_key:
             await self.balancer.record_result(provider_key, success=False, status_code=408)
-        logger.warning(f"   ⏭️ 引擎检查超时(60s): {engine_name} {param}")
+        # 2026-09-21：文案原写 60s，但上面 `asyncio.wait_for(..., timeout=120)` 实际是 120s
+        # （误导排查，实测 security_headers/info_leak 各 ~120s 即止）；同时计入命中漏斗——
+        # 超时是"引擎命中被丢"的主要来源之一。
+        self._funnel_bump("dropped", 1, "engine_timeout")
+        logger.warning(f"   ⏭️ 引擎检查超时(120s): {engine_name} {param}")
+        # 统一台账：超时=**没测完**，不是"没问题"。复核 AI 可据此单独重跑该引擎+参数。
+        self._pending_review_add(
+            kind="gap", reason="engine_timeout",
+            extra={"engine": engine_name, "param": param, "target": str(target),
+                   "timeout_s": 120})
         self._record_engine_metric(engine_name, time.monotonic() - _t0, hit=False, timeout=True)
         if _ledger is not None:
             try:
@@ -1896,11 +2402,21 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
         return None
     except Exception as e:  # noqa: BLE001
         error_str = str(e)
-        await self.rate_limiter.record_failure(current_model, 500, error_str)
-        await self._record_model_result(current_model, False, error_str)
-        if provider_key:
-            await self.balancer.record_result(provider_key, success=False, status_code=500)
-        logger.debug(f"   ❌ 执行失败: {e}")
+        # 2026-09-19 归因修复：引擎自身异常（契约不符导致的 TypeError/KeyError 等）
+        # 不再冒充"LLM 供应商 500"去打折模型 QPS / 累加模型失败计数。
+        if _looks_like_provider_error(e):
+            await self.rate_limiter.record_failure(current_model, 500, error_str)
+            await self._record_model_result(current_model, False, error_str)
+            if provider_key:
+                await self.balancer.record_result(provider_key, success=False, status_code=500)
+            logger.warning(f"   ❌ 执行失败（归因: LLM 供应商）: {engine_name}/{param} - {e}")
+        else:
+            # 引擎自身代码 bug：只记引擎指标 + coverage ledger，LLM 侧零影响。
+            # 用 warning 而非 debug —— 这类异常此前在默认日志级别下完全隐身。
+            logger.warning(
+                f"   🐞 引擎自身异常（归因: 引擎，不计入 LLM 失败）: "
+                f"{engine_name}/{param} - {type(e).__name__}: {e}"
+            )
         self._record_engine_metric(engine_name, time.monotonic() - _t0, hit=False, error=True)
         if _ledger is not None:
             try:
@@ -1908,4 +2424,4 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             except Exception:  # noqa: BLE001
                 pass
         return None
-__all__ = ['_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_run_burp_scan', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_merge_react_findings', '_run_chain_router', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed']
+__all__ = ['_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_run_burp_scan', '_ingest_burp_bridge', '_merge_burp_findings', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_merge_react_findings', '_run_chain_router', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed']

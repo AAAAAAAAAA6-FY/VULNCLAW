@@ -16,7 +16,8 @@ import tempfile
 from typing import List, Dict
 
 from vulnclaw.core.logger import logger
-from vulnclaw.core.utils import get_tool_path
+from vulnclaw.core.settings import settings
+from vulnclaw.core.utils import get_tool_path, kill_subprocess_on_timeout
 
 
 class CodeQLAdapter:
@@ -57,6 +58,9 @@ class CodeQLAdapter:
             RuntimeError: codeql 未安装或扫描失败。
             asyncio.TimeoutError: 扫描超时。
         """
+        if not settings.enable_sast:
+            logger.info("  [~] SAST 已关闭（ENABLE_SAST=0），跳过 CodeQL 扫描")
+            return []
         codeql = self._get_codeql_path()
         tmp_dir = tempfile.mkdtemp(prefix="codeql_")
 
@@ -84,13 +88,22 @@ class CodeQLAdapter:
 
         except asyncio.TimeoutError:
             logger.error(f"❌ [CodeQL] 扫描超时 ({self.timeout}s)")
+            # 2026-10-03：子进程已在 `_create_database` / `_analyze` 各自的
+            # TimeoutError 分支里被终止（那里才有 process 句柄）；
+            # 本方法内没有 process 局部变量，不要在这里引用。
             raise
         except FileNotFoundError:
             raise RuntimeError("codeql 未安装，请从 https://codeql.github.com/ 下载")
         finally:
-            # 清理临时目录
+            # 清理临时目录。ignore_errors=True 会把"被占用导致删不掉"完全隐藏，
+            # 这里改为显式告警——CodeQL DB 动辄几十 MB，泄漏代价很高。
             import shutil
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+            if os.path.exists(tmp_dir):
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                if os.path.exists(tmp_dir):
+                    logger.warning(
+                        f"⚠️ [CodeQL] 临时目录删除不完整（可能有残留 codeql 进程占用）: {tmp_dir}"
+                    )
 
     async def _create_database(self, codeql: str, source: str, db_path: str) -> None:
         """创建 CodeQL 数据库。"""
@@ -107,9 +120,18 @@ class CodeQLAdapter:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await asyncio.wait_for(
-            process.communicate(), timeout=self.timeout // 2
-        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(), timeout=self.timeout // 2
+            )
+        except asyncio.TimeoutError:
+            # 2026-10-03：超时不杀进程 ⇒ codeql 继续建库并占住 tmp_dir/DB
+            await kill_subprocess_on_timeout(process)
+            raise
+        except asyncio.CancelledError:
+            # 2026-10-04：取消路径同样要杀（CancelledError 不是 Exception 子类）。
+            await kill_subprocess_on_timeout(process)
+            raise
         if process.returncode != 0:
             raise RuntimeError(
                 f"CodeQL database create 失败: {stderr.decode().strip()[:300]}"
@@ -132,9 +154,18 @@ class CodeQLAdapter:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        stdout, stderr = await asyncio.wait_for(
-            process.communicate(), timeout=self.timeout
-        )
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(), timeout=self.timeout
+            )
+        except asyncio.TimeoutError:
+            # 2026-10-03：同上，analyze 超时也必须终止进程
+            await kill_subprocess_on_timeout(process)
+            raise
+        except asyncio.CancelledError:
+            # 2026-10-04：取消路径同样要杀。
+            await kill_subprocess_on_timeout(process)
+            raise
         if process.returncode != 0:
             err = stderr.decode().strip()
             logger.warning(f"⚠️ [CodeQL] 分析退出码={process.returncode}: {err[:200]}")

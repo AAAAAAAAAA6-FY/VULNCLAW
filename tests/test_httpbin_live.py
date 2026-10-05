@@ -38,6 +38,22 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(autouse=True)
+def _runtime_network_guard():
+    """运行期复核可达性 —— 模块级 skipif 只在**收集期**探测一次。
+
+    2026-09-30 修（实测）：收集期探测恰好通过、执行期网络掉线时，用例会以
+    `assert 0 == 200`（status=0 表示压根没拿到响应）判红 —— 那是环境抖动，
+    不是"平台 HTTP 层坏了"，与模块注释声明的口径（"避免离线 CI 抖动"）不一致。
+    这里在每个用例开头用**同源探测**（urllib 直连）复核：不可达 ⇒ skip。
+
+    ⚠️ 判别力未被削弱：若 urllib 可达而 vulnclaw 的 `async_get` 拿到 0，
+    说明问题出在**平台 HTTP 层**（正是本文件要测的东西）⇒ 断言照常判红。
+    """
+    if not _httpbin_reachable():
+        pytest.skip("httpbin.org 运行期不可达（离线/网络受限），跳过 live 集成测试")
+
+
 def test_httpbin_get_returns_200_and_json():
     """GET httpbin.org/get：状态码 200，且返回 JSON 含 url 字段。"""
     # proxy=None 强制直连（绕过代理池轮换）；use_shared=False 让每次调用在当前

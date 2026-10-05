@@ -66,7 +66,7 @@ class SpecRunner:
             points = enumerate_points(spec)
         points = list(points)
         max_requests = int(
-            budget or getattr(settings, "vulnspec_request_budget", 60) or 60
+            budget or settings.vulnspec_request_budget or 60
         )
         # 有状态 oracle（idor_multisession / flow）：需多次请求或跨身份，单请求循环表达不了 → 单独处理
         idor_out: List[Dict] = []
@@ -471,11 +471,11 @@ class SpecRunner:
         want_path = str(ex.get("path") or "")
         if want_path and urlparse(spec.url).path != want_path:
             return None
-        base = str(getattr(settings, "oob_base_url", "") or "").strip().rstrip("/")
-        hits_file = str(getattr(settings, "oob_hits_file", "") or "").strip()
+        base = str(settings.oob_base_url or "").strip().rstrip("/")
+        hits_file = str(settings.oob_hits_file or "").strip()
         if not base or not hits_file:
             return None
-        wait_s = float(getattr(settings, "oob_wait_seconds", 6.0) or 6.0)
+        wait_s = float(settings.oob_wait_seconds or 6.0)
         token = f"vlc{int(time.time() * 1000)}{random.randint(1000, 9999)}"
         payload = f"{base}/{token}"
 
@@ -562,8 +562,9 @@ class SpecRunner:
         if payload.lower() in low:
             return False
         # 转义实体版本出现 -> 已转义（不可执行）。
-        # 实测坑（2026-09-12）：早期漏替换单引号 `'` → `&#39;`，
-        # 于是 `'><svg/onload=alert(1)>` 这类载荷明明被转义却被判"未转义"而误报 XSS。
+        # 见 docs/records/incidents/2026-09-12-vulnspec-external-fp.md —— 早期漏替换单引号
+        #   `'` → `&#39;`，于是 `'><svg/onload=alert(1)>` 这类载荷明明被转义却被判
+        #   "未转义"而误报 XSS。
         escaped_variant = (payload.replace("&", "&amp;").replace("<", "&lt;")
                                   .replace(">", "&gt;").replace('"', "&quot;")
                                   .replace("'", "&#39;"))

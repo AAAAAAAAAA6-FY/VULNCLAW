@@ -444,6 +444,7 @@ def _build_lab_app():
 @pytest_asyncio.fixture
 async def lab_base():
     _LAB_HITS.clear()
+    # 全局熔断器/请求预算由 tests/conftest.py 的 autouse 夹具统一重置（见该处注释）。
     app = _build_lab_app()
     server = TestServer(app)
     await server.start_server(host="127.0.0.1", port=None)
@@ -674,6 +675,86 @@ async def test_open_redirect_no_false_positive_on_static(lab_base, session):
     url = f"{lab_base}/safe?next=home"
     result = await eng.check(url, "next", _normal_resp(), "next=home", session)
     assert result is None, f"OpenRedirect 引擎在静态端点上误报: {result}"
+
+
+# ============================================================
+# 6. SPA 全捕获（catch-all）误报收口 —— 2026-09-21 事故回归
+# ============================================================
+# 事故现场（pornbox 一轮报告里 9 条 info_leak 全部误报）：
+#   SPA 站对**任意未知路径**都返回同一份兜底页 —— 实测 `/.git/logs/HEAD`、`/error.log`、
+#   `/access.log`、`/debug.log`、`/logs/*`、`/var/log/error.log`、`/robots.txt`、`/sitemap.xml`
+#   与"随机瞎编路径"的响应体 **sha256 完全相同**（200 / 3496B / text/html）；
+#   且兜底页 JS 里天然含 `browserPinError`、`cookieError` 字样 ⇒ 旧的
+#   "路径含 log + 正文含 error/exception/warning/fatal" 判据全中。
+_SPA_SHELL = (
+    "<html><script>function cookieError(){if(navigator.cookieEnabled){check();"
+    "setTimeout(reload, 15000);}}function browserPinError(){setTimeout(check, 100);}</script></html>"
+)
+
+
+@pytest.mark.asyncio
+async def test_info_leak_suppressed_on_spa_catch_all(monkeypatch):
+    """SPA 全捕获站：任意路径返回同一份兜底页 ⇒ info_leak **不得**产出任何 finding。"""
+    from vulnclaw.core import catch_all
+    from vulnclaw.engines.input_engines import InfoLeakEngine
+
+    async def fake_get(url, **kwargs):
+        return (200, _SPA_SHELL, {"Content-Type": "text/html; charset=utf-8"})
+
+    monkeypatch.setattr("vulnclaw.engines.input_content_engines.async_get", fake_get)  # 2026-09-30 拆分：InfoLeakEngine 已移至此模块
+    monkeypatch.setattr("vulnclaw.core.utils.async_get", fake_get)
+    catch_all.invalidate()
+    try:
+        out = await InfoLeakEngine().scan("https://spa.example", None, max_paths=150)
+    finally:
+        catch_all.invalidate()
+    assert out == [], f"SPA 兜底页不得产出 finding（catch-all 未收口）: {out}"
+
+
+@pytest.mark.asyncio
+async def test_info_leak_still_reports_real_env_leak(monkeypatch):
+    """反向守卫：真泄露必须仍然报（catch-all 门不得误杀真 finding）。
+
+    同时是**第二个真实缺陷**的回归：
+      `internal_ip` 模式原带捕获组 `172\\.(1[6-9]|...)` ⇒ `re.findall` 返回**元组**，
+      循环里 `re.match(pattern, m)` 抛 `TypeError`；异常落在 `.git/.env/日志/robots`
+      分支**之前**的 `except: continue` ⇒ **只要正文含内网 IP 样式字符串，整条路径漏检**。
+      本用例的 env 正文特意含 `DB_HOST=10.0.0.5`：修复前该断言必失败（实测），修复后通过。
+    """
+    from vulnclaw.core import catch_all
+    from vulnclaw.engines.input_engines import InfoLeakEngine
+
+    env_body = "APP_ENV=prod\nDB_HOST=10.0.0.5\nDB_PASSWORD=Sup3rSecret\nAPI_KEY=abcd1234"
+
+    async def fake_get(url, **kwargs):
+        if str(url).endswith("/.env"):
+            return (200, env_body, {"Content-Type": "text/plain"})
+        return (404, "not found", {"Content-Type": "text/plain"})
+
+    monkeypatch.setattr("vulnclaw.engines.input_content_engines.async_get", fake_get)  # 2026-09-30 拆分：InfoLeakEngine 已移至此模块
+    monkeypatch.setattr("vulnclaw.core.utils.async_get", fake_get)
+    catch_all.invalidate()
+    try:
+        out = await InfoLeakEngine().scan("https://spa.example", None, max_paths=150)
+    finally:
+        catch_all.invalidate()
+    assert any("/.env" in str(f.get("url", "")) for f in out), f"真 .env 泄露被误杀: {out}"
+
+
+def test_merge_endpoints_drops_template_urls(monkeypatch):
+    """模板 URL 闸门：`<%- id %>` 这类前端模板占位符不得进端点池（真机请求=400）。"""
+    from vulnclaw.core.utils import merge_endpoints
+
+    pool = merge_endpoints(
+        [{"url": "https://x.test/api/orders?id=1", "params": ["id"]}],
+        [{"url": "https://x.test/application/videos/<%- id %>", "params": ["id"]},
+         {"url": "https://x.test/{{name}}/detail", "params": []},
+         {"url": "https://x.test/api/users?uid=2", "params": ["uid"]}],
+    )
+    urls = [e["url"] for e in pool]
+    assert any("api/orders" in u for u in urls), urls
+    assert any("api/users" in u for u in urls), urls
+    assert not any("<%" in u or "{{" in u for u in urls), urls
 
 
 @pytest.mark.asyncio
@@ -1727,3 +1808,122 @@ async def test_graphql_deep_endpoint_and_no_false_positive(lab_base, session):
     empty = await eng.scan(f"{lab_base}/safe", session)
     assert empty == [], f"GraphQL 引擎在无 GraphQL 端点目标误报: {empty}"
     _deep_timebound(t0, 30)
+
+
+# ============================================================
+# 同内容端点折叠（2026-09-22，用户质疑"爬虫是否爬了大量相似信息 / nuclei 是否重复检测"）
+# ------------------------------------------------------------
+# 实测本站对任意路径返回**同一份 SPA 骨架**（catch-all 基线即实证：不同路径响应逐字节
+# 一致），而爬虫/端点池只做 **URL 级**去重 ⇒ 同一份内容的不同 URL 各自生成任务、各自
+# 进 nuclei 目标。折叠规则保守：只归并 sha256 完全一致的；非 HTML/非 200 不入表；
+# 代表端点仍跑全量；非代表降级到"与 body 无关"的检查。
+# ============================================================
+@pytest.mark.asyncio
+async def test_fingerprint_urls_and_fold_plan(monkeypatch):
+    from vulnclaw.core import catch_all
+
+    shell = "S" * 200
+
+    async def fake_get(url, **kwargs):
+        u = str(url)
+        if u.endswith(("/a", "/b", "/c")):
+            return (200, shell, {"Content-Type": "text/html; charset=utf-8"})
+        if u.endswith("/json"):
+            return (200, '{"ok":true}', {"Content-Type": "application/json"})
+        if u.endswith("/404"):
+            return (404, "nope", {"Content-Type": "text/html"})
+        return (200, "Y" * 300, {"Content-Type": "text/html"})
+
+    monkeypatch.setattr("vulnclaw.core.utils.async_get", fake_get)
+    urls = ["https://t/a", "https://t/b", "https://t/c", "https://t/json",
+            "https://t/404", "https://t/other"]
+    fp = await catch_all.fingerprint_urls(urls)
+
+    assert fp["https://t/a"] == fp["https://t/b"] == fp["https://t/c"], fp
+    assert "https://t/json" not in fp, "非 HTML 响应不得参与折叠"
+    assert "https://t/404" not in fp, "非 200 响应不得参与折叠"
+    assert "https://t/other" in fp, "独有内容也有指纹（是否成组由 same_content_groups 判定）"
+    assert fp["https://t/other"] != fp["https://t/a"], "不同内容不得同指纹"
+
+    plan = catch_all.fold_plan(catch_all.same_content_groups(fp))
+    assert set(plan) == {"https://t/b", "https://t/c"}, plan
+    assert set(plan.values()) == {"https://t/a"}, plan
+
+
+def test_fold_plan_stable_and_skips_singletons():
+    from vulnclaw.core.catch_all import fold_plan, same_content_groups
+
+    fp = {"https://t/long/path": "S", "https://t/x": "S", "https://t/alone": "Z"}
+    groups = same_content_groups(fp)
+    assert len(groups) == 1, "单成员组必须被剔除（不折叠独有内容）"
+    plan = fold_plan(groups)
+    assert plan == {"https://t/long/path": "https://t/x"}, plan   # 代表取更短的 URL
+
+    # 输入顺序打乱 ⇒ 结果完全一致（稳定可复现，便于复核）
+    fp2 = {"https://t/x": "S", "https://t/long/path": "S"}
+    assert fold_plan(same_content_groups(fp2)) == plan
+
+
+def test_header_only_engines_are_body_independent():
+    """降级清单的语义守卫：折叠后保留的引擎必须是"与响应体无关"的检查。
+
+    判据（人工核对后钉死）：这些引擎只看响应头/状态/协议行为。若将来有人把
+    参数注入类（sqli/xss/ssti…）塞进这个集合，本用例会立刻变红。
+    """
+    from vulnclaw.ai.v100.phases import phases_taskgen as tg
+
+    banned = {"sqli", "xss", "ssti", "cmdi", "lfi", "rfi", "xxe", "ssrf", "idor",
+              "deserialization", "log4shell", "el_injection", "nosql", "crlf"}
+    assert not (set(tg._HEADER_ONLY_ENGINES) & banned), \
+        f"降级清单里混入了依赖响应体的引擎: {set(tg._HEADER_ONLY_ENGINES) & banned}"
+    assert "security_headers" in tg._HEADER_ONLY_ENGINES
+
+
+# ==================================================================
+# 调度可达性：注册引擎必须**静态**入池（2026-10-03）
+# ==================================================================
+class TestEngineSchedulingReachability:
+    """每个注册引擎都必须静态落在 engine_priority / global_engines / _known_unscheduled 之一。
+
+    为什么钉这条（真实事故苗头）：`phases_taskgen` 里的「可达性自检」会把未入池的引擎
+    **自动兜底**进目标级池，但那段代码被 `except` 包住且原只打 `debug` 日志 ⇒
+    `get_all_engines()` 一旦异常，兜底失效，未入池的引擎会**静默不调度**；而基准是
+    **直接驱动引擎**的，发现不了（`tests/` 里对该机制当时 0 覆盖）。
+    现在 7 个原"只靠兜底"的引擎已显式登记，本用例确保兜底**不再承重**。
+    """
+
+    @staticmethod
+    def _pools():
+        import ast
+        import pathlib
+
+        from vulnclaw.engines import ENGINE_REGISTRY
+
+        p = (pathlib.Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
+             / "ai" / "v100" / "phases" / "phases_taskgen.py")
+        tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
+        prio, glob, known = set(), set(), set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Assign):
+                continue
+            nm = getattr(node.targets[0], "id", None)
+            if nm == "engine_priority" and isinstance(node.value, ast.Dict):
+                prio = {k.value for k in node.value.keys if isinstance(k, ast.Constant)}
+            elif nm == "global_engines" and isinstance(node.value, (ast.List, ast.Tuple)):
+                glob = {e.value for e in node.value.elts if isinstance(e, ast.Constant)}
+            elif nm == "_known_unscheduled" and isinstance(node.value, (ast.Set, ast.List, ast.Tuple)):
+                known = {e.value for e in node.value.elts if isinstance(e, ast.Constant)}
+        return set(ENGINE_REGISTRY), prio, glob, known
+
+    def test_every_registered_engine_is_statically_scheduled(self):
+        reg, prio, glob, known = self._pools()
+        missing = reg - prio - glob - known
+        assert not missing, (
+            "这些注册引擎静态未入任何调度池、只靠运行时兜底（兜底失效即静默不调度）: "
+            f"{sorted(missing)}；请加入 global_engines，或在 _known_unscheduled 里显式声明"
+            "「由其它引擎内部承接、不独立调度」并写明理由")
+
+    def test_known_unscheduled_is_declared_and_real(self):
+        reg, _prio, _glob, known = self._pools()
+        assert known, "_known_unscheduled 为空：请确认「有意不独立调度」的引擎是否被漏声明"
+        assert known <= reg, f"_known_unscheduled 含未注册引擎名: {sorted(known - reg)}"

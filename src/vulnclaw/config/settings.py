@@ -30,6 +30,12 @@ _PKG_ROOT_DIR = Path(__file__).resolve().parents[3]
 class Settings(BaseSettings):
     # ========== 基础配置 ==========
     target: str = ""
+    # ⚠️ 下面两项是**无消费点的死配置**（2026-10-03 逐条复审确认，勿以为配了生效）：
+    #   output_dir —— 报告落盘实际用 paths.py:15 REPORT_DIR / runners/scan_runner.py:36，
+    #     两者都硬编码 <项目根>/_runtime_cache/reports；
+    #   debug —— 日志等级在 core/logger.py:168/187/218/222 全部硬编码（console=INFO、
+    #     file=DEBUG）。排障请用各模块的 log_debug()/logger.debug。
+    # 证据与处置见 tests/test_core_imports.py::TestSettingsNoGhost._KNOWN_DEAD。
     output_dir: str = "_runtime_cache/reports"
     debug: bool = False
     compliant: bool = Field(False, alias="COMPLIANT")
@@ -37,6 +43,13 @@ class Settings(BaseSettings):
     # ========== 危险操作权限模型（Danger Guard） ==========
     # deny=默认拒绝 / prompt=交互确认 / allow=放行（CLI --dangerous 或 DANGEROUS_MODE=allow）
     dangerous_mode: str = Field("deny", alias="DANGEROUS_MODE")
+    # ========== 合规模式（2026-09-20，**默认开启**） ==========
+    # 用户需求：把 `--dangerous` 从"要显式开启的激进开关"**反转**为"默认就安全"的合规模式。
+    #   合规模式 ON ⇒ 危险动作（利用执行 / shell 写入 / MSF / 破坏性载荷）**硬拒绝**，
+    #   即使传了 `--dangerous` 或 DANGEROUS_MODE=allow 也不放行（硬上限，防"打大了"）；
+    #   常规扫描（全部引擎）不受影响，**报告内容完整、不过滤**。
+    #   关闭：COMPLIANCE_MODE=0（恢复旧的 --dangerous 语义）。
+    compliance_mode: bool = Field(True, alias="COMPLIANCE_MODE")
     # 在 deny 模式下单独放行的操作，逗号分隔（如 DANGEROUS_ALLOW="exploit_verify"）
     dangerous_allow_list: Annotated[List[str], NoDecode] = Field(default_factory=list, alias="DANGEROUS_ALLOW")
 
@@ -44,6 +57,22 @@ class Settings(BaseSettings):
     rps: float = Field(2.0, alias="RPS")
     timeout: int = Field(30, alias="TIMEOUT")
     max_concurrent: int = Field(10, alias="MAX_CONCURRENT")
+    # 2026-10-04：TLS 证书校验开关。
+    # 本项目面向**自签名证书的靶机**（`http_client.py` 注释明说"与 aiohttp ssl=False 保持一致"），
+    # 所以**默认 False**（维持历史行为，改成True 会让大量内网/自签靶机直接连不上）。
+    # 但 `verify=False` 意味着**凭证与扫描数据可被中间人截获/篡改**，其中
+    # `core/auth/auth_helper.py` 的登录 POST 与 `core/auth/instruction_auth.py` 的
+    # 表单登录会**提交用户名密码**——风险最高。
+    # ⇒ 提供此开关让用户能按场景收紧：VULNCLAW_TLS_VERIFY=1 即开启严格校验。
+    tls_verify: bool = Field(False, alias="VULNCLAW_TLS_VERIFY")
+    # _auto_tune 的延迟反馈阈值（2026-09-19）：头部打分只回答"目标是谁"，不回答"现在有多慢"，
+    # 弱网/目标过载时照样会给高档位。单次探测请求耗时超过本阈值即强制降档（qps≤2 / tasks≤15），
+    # 零额外流量。设 0 表示关闭该降档。
+    auto_tune_slow_latency_ms: int = Field(2000, alias="AUTO_TUNE_SLOW_LATENCY_MS")
+    # bundle 引擎检查的**全局**并发上限（2026-09-19 显式化）。
+    # 见 docs/records/incidents/2026-09-19-bundle-semaphore-global-limit.md —— `Semaphore(2)` 被缓存到 orchestrator 实例 ⇒ 语义从"每 bundle（参数）内部限 2"变成"整个扫描全局限 2"，实测 526 个子协程全卡在 `async with bundle_sem` 一行。默认 4（比原值宽松一档）。
+    # 安全性：HTTP 请求仍受 `core/utils._global_rate_limit`（=RPS）二次约束，调大**不会**突破 RPS 口径。
+    bundle_engine_concurrency: int = Field(4, alias="BUNDLE_ENGINE_CONCURRENCY")
     proxy: Optional[str] = Field(None, alias="PROXY")
     proxy_list: Annotated[List[str], NoDecode] = Field(default_factory=list, alias="PROXY_LIST")
     # ===== 带外回连（OOB）声明线（2026-09-12）=====
@@ -60,6 +89,8 @@ class Settings(BaseSettings):
     external_sigs_path: str = Field(os.path.join("thirdparty", "rules", "external_sigs.json"),
                                     alias="EXTERNAL_SIGS_PATH")
     max_scan_time: int = Field(3600, alias="MAX_SCAN_TIME")
+    # 见 docs/records/incidents/2026-09-30-cookie-store-encryption.md —— 非 Windows 无 DPAPI ⇒ 落盘 cookie 此前恒为明文。置 True 时改用 Fernet，与 DPAPI 复用同一个 `__vulnclaw_encrypted__` 信封 ⇒ 解码侧无需区分平台。代价：密钥文件丢失 = 已加密 cookie 不可恢复；依赖缺失则降级明文，绝不硬失败。
+    cookie_store_encrypt: bool = Field(True, alias="COOKIE_STORE_ENCRYPT")
     # E5.1 scope 硬约束白名单（逗号分隔：example.com 匹配自身及子域；*.*.example.com 通配；10.0.0.0/8 CIDR；精确 IP）
     allowed_scope: str = Field("", alias="ALLOWED_SCOPE")
 
@@ -72,6 +103,19 @@ class Settings(BaseSettings):
     ssrf_guard: str = Field("0", alias="SSRF_GUARD")
     # SSRF_ALLOW_PRIVATE：SSRF_GUARD=1 时的私网/回环放行白名单（逗号分隔 CIDR/单 IP，如 10.0.0.0/8,127.0.0.1）。
     ssrf_allow_private: str = Field("", alias="SSRF_ALLOW_PRIVATE")
+
+    # ========== HTTP 请求/响应归档（方案 B，2026-09-19）==========
+    # 目的：让人/AI 助手拿到扫描期间的**逐请求明细**（现状只有 finding 证据字段与 Burp history），
+    # 用于排查"为什么这个 payload 没报/报了"。四个字段默认全关 = 零行为变更、热路径近零开销。
+    # 归档落 _runtime_cache/http_archive/<时间戳>_<pid>_<随机>.jsonl（已 gitignore）。
+    http_archive: bool = Field(False, alias="HTTP_ARCHIVE")
+    # False（默认）＝只归档"候选/异常"请求：状态码 >=400 / 3xx 外跳 / 请求失败 /
+    # 引擎显式标记（utils.mark_http_archive_candidate）。True＝全量归档（真实扫描下可达 GB 级）。
+    http_archive_full: bool = Field(False, alias="HTTP_ARCHIVE_FULL")
+    # 单条记录里 req_body/resp_body 的最大长度（KB，超出截断并置 *_truncated=true）。
+    http_archive_max_body_kb: int = Field(32, alias="HTTP_ARCHIVE_MAX_BODY_KB")
+    # 即便 HTTP_ARCHIVE_FULL=true，敏感头也只落 {name,len,sha256_8}；仅当显式置 1 才写原值（明文凭据落盘，慎用）。
+    http_archive_raw_secrets: bool = Field(False, alias="HTTP_ARCHIVE_RAW_SECRETS")
 
     # ========== OSINT 外发合规（2026-09-08） ==========
     # 默认开启：recon 会把目标域名发往公网 OSINT 源（crt.sh / AlienVault OTX / urlscan.io）。
@@ -103,6 +147,9 @@ class Settings(BaseSettings):
     password_reset: bool = Field(True, alias="PASSWORD_RESET")
     cloud_container_exposure: bool = Field(True, alias="CLOUD_CONTAINER_EXPOSURE")
     backend_component_cve: bool = Field(True, alias="BACKEND_COMPONENT_CVE")
+    # ⚠️ backend_component_cve 是**无消费点的死配置**（2026-10-03 复审）：引擎
+    #   BackendComponentFingerprintEngine（engines/logic_leak_engines_2.py:526）的真实
+    #   闸门是同文件 :571 的 component_cve_check ⇒ 开关要设就设 COMPONENT_CVE_CHECK。
 
     # ========== 请求头 ==========
     user_agent: str = Field(
@@ -111,6 +158,7 @@ class Settings(BaseSettings):
     )
     extra_headers: Dict[str, str] = Field(default_factory=dict, alias="EXTRA_HEADERS")
     # 单目标 Nuclei 运行超时（秒）：SPA 大站 120s 跑不完 CVE 模板，默认放宽到 240s
+    # 见 docs/records/incidents/2026-09-27-nuclei-run-timeout-20000.md —— 此处曾为 20000（≈5.5 小时）⇒ nuclei 单次即吃满整个深度侦察预算，实测"API 端点 0 / 目录 0 / 只剩首页素材"。改回 240s 与注释/测试对齐。
     nuclei_run_timeout: int = Field(240, alias="NUCLEI_RUN_TIMEOUT")
 
     # ===== C 方案: 通用检测外置到 Nuclei/社区（2026-09-08）=====
@@ -150,13 +198,20 @@ class Settings(BaseSettings):
     # D3: 报告证据运营——每条 finding 附加 evidence_chain + sigma 置信度分档并参与排序。
     report_sigma_enable: bool = Field(True, alias="REPORT_SIGMA_ENABLE")
 
+    # ===== 供应商内容审核规避（2026-09-19，成人站目标的实证问题）=====
+    # 现象：目标是成人站时，AI 验证/深度挖掘的 prompt 会带上页面正文，被供应商内容审核
+    # 拦下（智谱 `400 code 1301 contentFilter`，实测 23:44 连续 3 组）⇒ AI 调用整批失败、
+    # 引擎降级为"保留规则结果"⇒ AI 确认率下降（不漏报但少确认）。
+    # 处置：在 LLM 请求的**唯一出口**（`ai/core.LLMClient._call_model_once` 组装 messages 处）
+    # 对**等长掩码**敏感词（保留长度/位置信息，安全术语与 payload 不碰）。
+    llm_prompt_scrub: bool = Field(True, alias="LLM_PROMPT_SCRUB")
+    # 追加词表（逗号分隔），用于补充平台内置词表未覆盖的目标特有词。
+    llm_prompt_scrub_terms: str = Field("", alias="LLM_PROMPT_SCRUB_TERMS")
+
     # ========== AI 配置 ==========
     # AI 探针（"AI 层2"）：为参数生成 2-3 个针对性探针，**前置**于固定 payload 列表
     # （只前置不替代，固定列表完整保留 —— 探针无法证明漏洞不存在，替代即漏报）。
-    # 2026-09-16 补登：此前 `engines/base.py::_ai_probe` 一直是
-    # `getattr(settings, "ai_probe_enabled", True)` 读取该开关，但 settings 里**从未定义**
-    # 过这个字段 → 实际恒为 True，**无法关闭**。补上正式字段（默认 True，与历史行为一致），
-    # 使离线/测试环境可显式关闭，避免 fixture 与 benchmark 触发真实 LLM 调用。
+    # 见 docs/records/incidents/2026-09-16-settings-ghost-fields.md —— 此前本字段**从未定义**而代码用 getattr 兜底读取 ⇒ 实际恒为 True、无法关闭，fixture/benchmark 会触发真实 LLM 调用。补为正式字段（默认 True，与历史行为一致）。
     ai_probe_enabled: bool = Field(True, alias="AI_PROBE_ENABLED")
     # AI 跨引擎关联（correlate）：把已验证的发现串成攻击链（危害语义聚合，非新的利用）。
     # 只吃 verdict=="confirm" 的发现、至少 2 个才成链、链 finding 一律 verdict=likely
@@ -179,10 +234,10 @@ class Settings(BaseSettings):
     xss_dom_static_scan: bool = Field(True, alias="XSS_DOM_STATIC_SCAN")
     # ===== 移交包（handoff，2026-09-17）=====
     # 把扫描器**无法自动确认**的可疑情况（低置信 finding / 未闭合链 / WAF 拦截线索等）
-    # 打包成结构化 JSON，交给外部强 AI（IDE 助手）判断"值不值得深挖、怎么挖"。
-    # 输出到 `_runtime_cache/handoffs/`，可整篇贴给外部 AI。
-    handoff_enabled: bool = Field(True, alias="HANDOFF_ENABLED")
-    # 单个移交包最多包含多少条线索（防 JSON 过大无法整篇贴出去）。
+    # 打包成结构化 JSON 交给外部强 AI 判断；单包最多 handoff_max_clues 条线索。
+    # ⚠️ **整个 handoff 功能未接线**（2026-10-04 复核）：唯一产出方
+    #   `ai/v100/handoff.py::write_handoff()` 全仓零调用点 ⇒ 下列开关设什么都不产生移交包；
+    handoff_enabled: bool = Field(True, alias="HANDOFF_ENABLED")  # 不接线是行为决策，非缺陷
     handoff_max_clues: int = Field(30, alias="HANDOFF_MAX_CLUES")
     # ===== 外部指令重放（--replay，2026-09-17）=====
     # **安全敏感**：执行外部 AI 给出的步骤清单。三道闸门（见 ai/v100/replay.py）：
@@ -246,7 +301,8 @@ class Settings(BaseSettings):
     ai_timeout: int = Field(300, alias="AI_TIMEOUT")
 
     # ========== A4.4: 任务分层模型路由（便宜粗筛 / 贵验证，复用 AI_MODE 档位 + provider_failover） ==========
-    model_tier_routing: bool = Field(True, alias="MODEL_TIER_ROUTING")  # 默认关=零行为变更；开=粗筛/分类走 cheap 档，验证/计划走 expensive 档
+    # 见 docs/records/incidents/2026-09-30-settings-comment-vs-default.md —— 本行注释原写「默认关=零行为变更」，与 Field 默认值 True **相反**。现值 True ＝默认开启（粗筛/分类走 cheap，验证/计划走 expensive）；真正关闭需显式设 MODEL_TIER_ROUTING=false（.env 当前未覆盖本项）。
+    model_tier_routing: bool = Field(True, alias="MODEL_TIER_ROUTING")
     tier_cheap_codes: List[str] = Field(default_factory=lambda: ["1", "2"], alias="TIER_CHEAP_CODES")  # 便宜快模型码（粗筛/分类）
     tier_expensive_codes: List[str] = Field(default_factory=lambda: ["4", "5"], alias="TIER_EXPENSIVE_CODES")  # 贵模型码（验证/计划）
     ai_api_base: str = Field("https://open.bigmodel.cn/api/paas/v4/", alias="AI_API_BASE")
@@ -259,10 +315,21 @@ class Settings(BaseSettings):
     ai_delegate_timeout: int = Field(25, alias="AI_DELEGATE_TIMEOUT")            # 远程/委派分析单次超时（原 25）
     ai_router_timeout: int = Field(90, alias="AI_ROUTER_TIMEOUT")                # 分层路由/候选粗筛超时（原 90）
     ai_batch_size: int = Field(5, alias="AI_BATCH_SIZE")                         # AI 批处理大小（BatchProcessor 原 5）
-    subprocess_timeout: int = Field(30, alias="SUBPROCESS_TIMEOUT")              # 外部工具子进程超时（原 30）
+    subprocess_timeout: int = Field(60, alias="SUBPROCESS_TIMEOUT")  # 2026-09-21: 30→60              # 外部工具子进程超时（原 30）
     chain_flush_timeout: int = Field(900, alias="CHAIN_FLUSH_TIMEOUT")           # 流式落盘最终冲刷超时（原 900）
     oob_domain_timeout: int = Field(20, alias="OOB_DOMAIN_TIMEOUT")              # OOB 域名申请超时（原 20）
     oob_poll_timeout: int = Field(10, alias="OOB_POLL_TIMEOUT")                  # OOB 轮询超时（原 10）
+    # HTTP/2 客户端（httpx）超时/连接池——原硬编码 15/30/30，外置便于受限目标调优
+    http_connect_timeout: int = Field(15, alias="HTTP_CONNECT_TIMEOUT")
+    http_write_timeout: int = Field(30, alias="HTTP_WRITE_TIMEOUT")
+    http_pool_timeout: int = Field(30, alias="HTTP_POOL_TIMEOUT")
+    # OOB 盲打"集中长轮询"等待秒数（2026-09-21，用户："给 OOB 盲打补证实链路"）。
+    # 背景：SSRF-OOB 引擎先短轮询，未命中就返回 `oob_pending` 的 Medium finding，
+    # 等 verify 阶段按 scan_id 配对确认；但 verify 侧只等 3~4s（DNS 外带常需几十秒）
+    # ⇒ 永远"未确认"，且 finding 仍带 verdict=confirm/confidence=high 混进报告（复核为误报）。
+    # 现在报告前统一做一次长轮询：命中→升 High；无回调→降级进 pending_review。
+    # 设为 0 关闭本步（零行为变更）。
+    oob_confirm_wait_s: int = Field(60, alias="OOB_CONFIRM_WAIT_S")
 
     # ========== 硬编码参数改为 env 读取（新增通用字段） ==========
     # 自动成长-方向2 读取端（2026-09-15）：经验账本反哺扫描主链路。
@@ -278,7 +345,16 @@ class Settings(BaseSettings):
     agent_max_iterations: int = Field(15, alias="AGENT_MAX_ITERATIONS")
     agent_max_failures_per_param: int = Field(3, alias="AGENT_MAX_FAILURES_PER_PARAM")
     agent_consecutive_failures_threshold: int = Field(6, alias="AGENT_CONSECUTIVE_FAILURES_THRESHOLD")
-    max_paths: int = Field(150, alias="MAX_PATHS")  # 默认提高到150，避免漏扫
+    # 2026-09-21：150→600（用户要求"别再扫不完整"）
+    # 2026-10-03：**已接线**（此前字段零消费 ⇒ 这条改动从未生效）。
+    #   消费点：phases_taskgen.py（info_leak global_scan 任务）与
+    #   phases_executor.py（执行侧兜底），两处口径已统一。
+    # ⚠️ 别再把它当"高风险接线"（曾有此误判并写进审计报告）：实测
+    #   InfoLeakEngine.SENSITIVE_PATHS 只有 **99** 项，而引擎侧有
+    #   `max_paths = min(max_paths, len(SENSITIVE_PATHS))`
+    #   ⇒ 旧的硬编码 150 就已被 99 饱和，接成 600 是**零行为变化**，
+    #   不存在"覆盖扩大 4 倍"的风险。想提高覆盖得先往 SENSITIVE_PATHS 加路径。
+    max_paths: int = Field(600, alias="MAX_PATHS")
     # ========== S1: ReActAgent 接入 V100 主链路（深挖阶段） ==========
     enable_react_dive: bool = Field(True, alias="ENABLE_REACT_DIVE")  # 默认开（深挖受预算/无AI降级保护）；--deep 或 env 显式控制
     # 验收/调试用：跳过"本地判定模糊"门槛强制深挖（默认关）。
@@ -299,14 +375,14 @@ class Settings(BaseSettings):
     # ========== DualAgent 双智能体并行（广度=主链路 scan 与 深度=AgentCoordinator 同时执行） ==========
     # 开启后 agent_coordinator 不再串行追加在 scan 之后，而是与 scan 阶段 gather 并行：
     # 副 agent 仍受 phase_timeout_agent_coordinator_s 预算软截止（到点结果照常合并），
-    # 总墙钟 = max(主链路, 副通道) 而非相加。默认关闭=零行为变更。
+    # 总墙钟 = max(主链路, 副通道) 而非相加。
+    # 见 docs/records/incidents/2026-09-30-settings-comment-vs-default.md —— 上方原写「默认关闭=零行为变更」，与 Field 实际默认 True **相反**。现值 True ＝默认开启（agent_coordinator 与 scan 并行，不再串行追加）；真正关闭需显式设 DUAL_AGENT_PARALLEL=false（.env 当前未覆盖本项）。
     dual_agent_parallel: bool = Field(True, alias="DUAL_AGENT_PARALLEL")
     # ========== P5: 韧性（LLM 调用指数退避） ==========
     llm_retry_rounds: int = Field(2, alias="LLM_RETRY_ROUNDS")  # 全模型轮询外的额外重试轮数（0=单轮兼容旧行为）
     llm_backoff_base: float = Field(2.0, alias="LLM_BACKOFF_BASE")  # 退避基数秒：2s→4s→8s…（+抖动，封顶 30s）
     # ========== P3/P7: 沙箱执行层（高危动作隔离；exploit_verify 联动） ==========
-    # 注：这几个字段此前从未定义，而 P3 的 sandbox_run 用 getattr 默认值读取，
-    # 导致沙箱"实现存在但永远关闭"——与 agent_coordinator_enabled 同型陷阱。
+    # 见 docs/records/incidents/2026-09-16-settings-ghost-fields.md —— 这几个字段此前从未定义，而 P3 的 sandbox_run 用 getattr 默认值读取 ⇒ 沙箱"实现存在但永远关闭"（与 agent_coordinator_enabled 同型陷阱）。
     sandbox_enabled: bool = Field(True, alias="SANDBOX_ENABLED")  # 总开关（默认开：local 进程隔离沙箱，后端不可用自动降级）
     sandbox_backend: str = Field("local", alias="SANDBOX_BACKEND")  # local / docker
     sandbox_image: str = Field("alpine:latest", alias="SANDBOX_IMAGE")
@@ -329,10 +405,45 @@ class Settings(BaseSettings):
     # ========== Burp 配置 ==========
     burp_api_url: str = Field("http://127.0.0.1:1337", alias="BURP_API_URL")
     burp_api_key: str = Field("", alias="BURP_API_KEY")
+    # 扫描收尾「取消未完成的 Burp 扫描」开关（2026-09-19 新增）。
+    # 语义：scan_and_collect 只等 BURP wait_timeout 秒就转扩展桥收割，但 Burp 端的
+    #       crawl+audit 会在后台继续跑完整轮（现象：VULNCLAW 扫描已结束，Burp 仍在爬取）。
+    #       True = 收割完 issue 后调用 BurpClient.cancel_unfinished()，只取消**未到终态**的
+    #       scan；已到终态（completed/succeeded/…）与查不到状态的绝不取消。
+    # 风险：被取消的 scan 在 Burp GUI 显示 canceled，之后无法在 GUI 看到其完整审计结果
+    #       （已通过 REST/扩展桥收割的 issue 不受影响）。需保留旧行为时置 False。
+    burp_cancel_on_finish: bool = Field(True, alias="BURP_CANCEL_ON_FINISH")
+    # Burp 扫描等待窗口（秒，2026-09-21 新增，默认 60 = 原硬编码行为）。
+    # 背景（用户实证："总是有爬虫会中断"）：`scan_and_collect` 只等 60s 就转扩展桥收割，
+    # 而 Burp 的 crawl+audit 通常要几分钟~几十分钟 ⇒ **必然被放弃**，只有极小的任务能在
+    # 60s 内跑完（GUI 里表现为"4 号爬虫中断/3 号已完成"）。把它调大（如 180~300）可让平台
+    # 等到 Burp 任务自然终态并收割**完整** issue。代价：占 extras 阶段 900s 预算的一部分
+    # （`_run_burp_scan` 是并发子任务，不阻塞 extras 其它线，故影响有限）。
+    burp_wait_timeout_s: int = Field(60, alias="BURP_WAIT_TIMEOUT_S")
+    # 每轮提交给 Burp Scanner 的端点数上限（2026-09-19 从硬编码 `_BURP_MAX_SUBMIT=10` 提上来）。
+    # 为什么要可调：**部分 Burp 版本 REST 取消不可用**（实测 2026.7.3：`/scan/{id}/cancel`
+    # 及 pause/stop 六种组合全部 HTTP 500，桥也只有 ping/scan/status 三个路由、无取消通道）
+    # ⇒ 未跑完的 Burp 任务只能在 GUI 手动取消。想少留后台任务就把本值调小（代价=Burp 侧覆盖下降）。
+    burp_max_submit: int = Field(10, alias="BURP_MAX_SUBMIT")
+    # ===== 2026-09-21 Burp 能力最大化：两个**默认空（=零行为变化）**的可选旋钮 =====
+    # 具名扫描配置名（Burp GUI → 设置 → 扫描配置 里的名字）。传了就按该配置审计；
+    # 名字不存在会被 Burp 400 拒 ⇒ send_to_scanner 自动回退"只传 urls"重提一次，
+    # 所以本项**不可能**导致端点提交失败。留空 = 用 Burp GUI 的默认配置（最稳）。
+    burp_scan_configuration: str = Field("", alias="BURP_SCAN_CONFIGURATION")
+    # 显式 scope 规则（如 `https://www.pornbox.com/`）。留空 = Burp 只爬种子 URL 及其目录
+    # （对正在 429 限流的目标这是保守且正确的默认）；填了会让 Burp 在整个 scope 内自由爬取，
+    # 覆盖更广但请求量显著上升。
+    burp_scan_scope: str = Field("", alias="BURP_SCAN_SCOPE")
 
     # ========== 工具路径 ==========
     thirdparty_dir: str = Field(str(_PKG_ROOT_DIR / "thirdparty"), alias="THIRDPARTY_DIR")
     nuclei_template_dir: str = Field(os.path.expanduser("~/nuclei-templates"), alias="NUCLEI_TEMPLATE_DIR")
+    # 工具禁用清单（逗号分隔工具名，大小写不敏感）：命中的工具一律按"不可用/未配置"处理。
+    # 2026-09-19 新增：用于关掉**在本环境不可达或零收益**的外置工具，避免每轮白等与无谓子进程——
+    # 例：interactsh-client（oast 服务端不通，OOB 已降级 dnslog/selfhost）、ehole/fff（缺二进制）、
+    # gospider/waybackurls/waybackrobots（实测恒零结果，历史 URL 已由 gau 覆盖）。
+    # 生效点单一收口在 core/tool_registry.resolve_tool_path（tool_available/run_tool 口径一致）。
+    tool_denylist: str = Field("", alias="TOOL_DENYLIST")
     # 方案②：工具体检——缺失第三方工具启动时尽力而为自动安装（默认开，GitHub 不通静默跳过）
     tool_auto_install: bool = Field(True, alias="TOOL_AUTO_INSTALL")
     # 方案②+：下载健壮性——GitHub 直连失败时按序尝试的镜像前缀（逗号分隔，镜像 URL=前缀+原始完整 URL；空=仅直连）
@@ -361,6 +472,8 @@ class Settings(BaseSettings):
     # 拉满覆盖改为 False：不限制 tags，扫描 ~/nuclei-templates 全量模板库。
     # 需要提速时设 NUCLEI_TAGS_FROM_STACK=true 恢复按指纹裁剪。
     nuclei_tags_from_stack: bool = Field(False, alias="NUCLEI_TAGS_FROM_STACK")
+    # 见 docs/records/incidents/2026-09-29-nuclei-interactsh-hang.md —— nuclei 启动即向境外 interactsh 注册客户端，本环境不通 ⇒ 卡在握手上：进程活着、CPU 不涨、一个目标请求都不发，平台侧表现为"扫描卡死"，这是历史「nuclei 恒超时 + 输出 0B」的根因。置 1 ⇒ 传 `-no-interactsh`（代价：放弃依赖 OOB 的 nuclei 模板）。
+    nuclei_no_interactsh: bool = Field(False, alias="NUCLEI_NO_INTERACTSH")
     # P4-4 SQLMap API 守护进程
     sqlmap_api_url: str = Field("http://127.0.0.1:8775", alias="SQLMAP_API_URL")
     sqlmap_api_autostart: bool = Field(True, alias="SQLMAP_API_AUTOSTART")
@@ -394,6 +507,9 @@ class Settings(BaseSettings):
     # E4: 请求复用（core/utils.get_shared_session）开关
     reuse_shared_session: bool = Field(True, alias="REUSE_SHARED_SESSION")
     # E6: 分布式分片（无 Redis 走 fakeredis 模拟）
+    # ⚠️ distributed_scan 是**无消费点的死配置**（2026-10-03 复审）：分布式唯一权威
+    #   通道是 CLI 旗标 --distributed（scan_main.py:937 → :1164 → runners/distributed_runner.py）。
+    #   刻意不读 env，避免"两个真相"互相覆盖。
     distributed_scan: bool = Field(False, alias="DISTRIBUTED_SCAN")
 
     # ========== C组 AI 架构 ==========
@@ -419,6 +535,11 @@ class Settings(BaseSettings):
     danger_level_destructive_allow: bool = Field(False, alias="DANGER_LEVEL_DESTRUCTIVE_ALLOW")
 
     # ========== H组 交付 ==========
+    # 2026-10-03：`report_sarif` / `report_include_poc` / `crawl_js_sourcemap` /
+    #   `extra_headers` 此前是**零消费的死配置**（用户设了以为生效、实际无效），
+    #   现已全部接线：scan_runner（SARIF）、report_generator（PoC 产物）、
+    #   modules/collectors.js（sourceMap 两处）、core/utils共享会话（自定义头）。
+    #   四项声明默认值都与原硬编码行为一致，故接线**零行为变化**。
     report_sarif: bool = Field(True, alias="REPORT_SARIF")               # 输出 SARIF 文件
     report_include_poc: bool = Field(True, alias="REPORT_INCLUDE_POC")   # 高危必带可运行 PoC
     scan_diff: bool = Field(True, alias="SCAN_DIFF")                     # 两次扫描 diff/趋势
@@ -435,6 +556,18 @@ class Settings(BaseSettings):
     crawl_authed: bool = Field(False, alias="CRAWL_AUTHED")              # 认证后爬取
     crawl_hash_routing: bool = Field(True, alias="CRAWL_HASH_ROUTING")   # SPA hash 路由爬取（D2）
     crawl_websocket: bool = Field(True, alias="CRAWL_WEBSOCKET")         # WebSocket 端点爬取（D2）
+    # 见 docs/records/incidents/2026-09-27-hardcoded-caps-env-ized.md —— 原实现把 max_depth=2 / max_urls=80 硬编码在函数签名里（recon.crawl_same_origin）⇒ 对 SPA 大站（5 万+ 场景页）覆盖率极低、大量端点从未被发现。改为可配置并放大默认值，追求"尽量爬全"。
+    crawl_max_depth: int = Field(4, alias="CRAWL_MAX_DEPTH")
+    crawl_max_urls: int = Field(1500, alias="CRAWL_MAX_URLS")
+    # 纯 HTTP 兜底爬虫（无 katana/gospider 等外部工具时）
+    crawl_fallback_max_depth: int = Field(3, alias="CRAWL_FALLBACK_MAX_DEPTH")
+    crawl_fallback_max_urls: int = Field(300, alias="CRAWL_FALLBACK_MAX_URLS")
+    crawl_fallback_subdomains: int = Field(50, alias="CRAWL_FALLBACK_SUBDOMAINS")
+    # 见 docs/records/incidents/2026-09-27-hardcoded-caps-env-ized.md —— 原硬编码 请求[:300] / 响应 1500 字符，而 SPA 页面可达 24 万字符 ⇒ AI 只看到约千分之一的片段，"AI 看不出来"由此而来。
+    ai_verify_request_chars: int = Field(1500, alias="AI_VERIFY_REQUEST_CHARS")
+    ai_verify_response_chars: int = Field(4000, alias="AI_VERIFY_RESPONSE_CHARS")
+    ai_verify_batch_request_chars: int = Field(800, alias="AI_VERIFY_BATCH_REQUEST_CHARS")
+    ai_verify_batch_response_chars: int = Field(1500, alias="AI_VERIFY_BATCH_RESPONSE_CHARS")
     tci_adaptive_planning: bool = Field(True, alias="TCI_ADAPTIVE_PLANNING")  # TCI 自适应规划总开关（E3）
     business_flow_modeling: bool = Field(True, alias="BUSINESS_FLOW_MODELING")  # 业务流建模/竞争条件总开关（B）
 
@@ -446,13 +579,23 @@ class Settings(BaseSettings):
     alert_webhook: str = Field("", alias="ALERT_WEBHOOK")
     enable_metrics: bool = Field(True, alias="ENABLE_METRICS")
     metrics_port: int = Field(9090, alias="METRICS_PORT")
+    # 指标端点绑定地址。默认回环：`prometheus_client.start_http_server` 的 addr
+    # 默认是 0.0.0.0 且**无任何鉴权**（该库无鉴权能力），若跟着默认走就等于
+    # 每次扫描对所有网卡开一个可读的 /metrics。要对外暴露须显式改 0.0.0.0
+    # 并自行加反代/网络隔离（消费点 core_modules/metrics.py::start_metrics_server）。
+    metrics_bind_addr: str = Field("127.0.0.1", alias="METRICS_BIND_ADDR")
     http2: bool = Field(True, alias="HTTP2")
     # ---- SP27 指令上下文（运行时注入，非 env；--instruction 解析结果，taskgen 消费）----
     instruction_context: object = None
     max_response_size_mb: int = Field(50, alias="MAX_RESPONSE_SIZE_MB")
+    # ⚠️ cache_ttl 是**无消费点的死配置**（2026-10-03 复审）：真正被读的是
+    #   cache_ttl_seconds（CACHE_TTL_SECONDS，见 core_modules/cache.py:24/43/76/211），
+    #   两者默认值同为 7200 ⇒ 设 CACHE_TTL 无效，请设 CACHE_TTL_SECONDS。
     cache_ttl: int = Field(7200, alias="CACHE_TTL")
     cache_backend: str = Field("memory", alias="CACHE_BACKEND")
-    redis_url: str = Field("redis://localhost:6379/0", alias="REDIS_URL")
+    # 空串=未配置：DAG 上下文降级内存（原默认 localhost 会让"按需启用"语义失效）；
+    # CACHE_BACKEND=redis 时 redis_cache 自行兜底 localhost。
+    redis_url: str = Field("", alias="REDIS_URL")
     # K.2 JS 沙箱单次执行超时(s)：原硬编码 10s 在高负载（全量测试/多任务并发）下
     # 会把 node 冷启动+执行挤爆 → B 路误降级 C。加宽默认并允许 env 覆盖。
     js_sandbox_timeout: float = Field(30.0, alias="JS_SANDBOX_TIMEOUT")
@@ -543,8 +686,9 @@ class Settings(BaseSettings):
     max_nuclei_results: int = Field(0, alias="MAX_NUCLEI_RESULTS")         # 报告/简报保留的 nuclei 条数（0=全部）
     max_crawl_endpoints: int = Field(0, alias="MAX_CRAWL_ENDPOINTS")       # 爬虫端点喂给引擎的数量（替代原 CRAWL_ENDPOINT_CAP）
     # ---- D3.5 参数挖掘（SP14.1，A 线；探测/消费两侧各自独立开关）----
-    # enable_param_mining：挖掘器本体开关（探测侧，默认关控成本）；
+    # enable_param_mining：挖掘器本体开关（探测侧）；
     # scan_param_mining：挖掘结果入任务生成（消费侧总开关，可与探测侧独立控制）。
+    # 见 docs/records/incidents/2026-09-30-settings-comment-vs-default.md —— 上方原写「默认关控成本」，但两个 Field 默认值**都是 True** ⇒ 默认开启。本环境实测：.env 设了 `SCAN_PARAM_MINING=false` ⇒ 消费侧实际关闭；`ENABLE_PARAM_MINING` 未被覆盖 ⇒ 探测侧实际开启（两侧开关确实可独立生效）。
     scan_param_mining: bool = Field(True, alias="SCAN_PARAM_MINING")
     enable_param_mining: bool = Field(True, alias="ENABLE_PARAM_MINING")
     # ---- D4.2 采集→任务实时生成（SP15.3/SP15.5，A 线；默认开，含预算软截止保护）----
@@ -569,16 +713,67 @@ class Settings(BaseSettings):
     # ---- SP16.3 调用链上下文（A 线；enrich_findings 入口可达性证据增强）----
     scan_callgraph: bool = Field(True, alias="SCAN_CALLGRAPH")
     # ---- SH17.1 阶段预算：per-phase wall-clock 上限（带默认值启用；单阶段超时只中断本阶段跳过继续）----
-    phase_timeout_recon_s: int = Field(240, alias="PHASE_TIMEOUT_RECON_S")
-    phase_timeout_taskgen_s: int = Field(60, alias="PHASE_TIMEOUT_TASKGEN_S")
+    phase_timeout_recon_s: int = Field(900, alias="PHASE_TIMEOUT_RECON_S")  # 2026-09-21: 240→900
+    # 见 docs/records/incidents/2026-09-20-deep-recon-budget-truncation.md —— 深度侦察内部墙钟预算（原硬编码 600s），超时会丢弃未完成步骤（nuclei/JS/端口/目录…）⇒ 实测一轮 API 端点 0、目录 0、只剩首页素材，整轮无有效结果。生产公网建议 ≥900，且配合 NUCLEI_RUN_TIMEOUT ≤ 其一半。
+    deep_recon_timeout_s: int = Field(600, alias="DEEP_RECON_TIMEOUT_S")
+    # 深度侦察里 **nuclei 那一步的独立限时**（秒，2026-09-21）。为什么单独限：
+    # 实测（两轮真扫）nuclei 在深度侦察里拿满 600s 仍输出 0B —— `NUCLEI_RATE_LIMIT=2`
+    # 配 2.7 万模板，600s 只能发 ~1200 个请求（覆盖率约 4%），物理上扫不完。
+    # 现在 severity 收窄 critical,high + 本值限时，省下的时间让给端点素材采集
+    # （端点数量才是检出率瓶颈：本轮只有 2 个唯一端点）。
+    # 2026-09-25 实测：240s 对 13,742 模板连**元数据加载**都不够，本步直接超时 0B ⇒ 上调 600。
+    # 600 是安全的：phases_recon 里 _nuc_to = min(NUCLEI_RUN_TIMEOUT, 剩余预算×0.5, 本值)，
+    # "剩余×0.5" 已保证同组 JS/FFUF 步骤留 ≥90s ⇒ 本值只是天花板，实际由剩余预算钳制。
+    deep_recon_nuclei_timeout_s: int = Field(600, alias="DEEP_RECON_NUCLEI_TIMEOUT_S")
+    # 见 docs/records/incidents/2026-09-21-baseline-ttl-stale.md —— `_normal_responses` 原为"一次缓存整个扫描周期" ⇒ 早期限流/WAF 页被永久复用，之后所有 diff 类引擎都在跟错基线比、批量产误报（实测真基线 3496B 且逐字节稳定，引擎却报 diff 0.9857）。超过本 TTL 即重新拉取。
+    normal_baseline_ttl_s: int = Field(300, alias="NORMAL_BASELINE_TTL_S")
+    # 见 docs/records/incidents/2026-09-21-engine-task-timeout-hardcoded.md —— 原**硬编码 240s**：实测被限流时 13 个任务各卡满 240s，队列积压到 109 个直接跑不完。收紧到 90s 先保"整轮跑完"，需要更久可设 ENGINE_TASK_TIMEOUT_S。
+    engine_task_timeout_s: int = Field(90, alias="ENGINE_TASK_TIMEOUT_S")
+    # 见 docs/records/incidents/2026-09-21-engine-task-timeout-hardcoded.md —— 完整性优先模式下实际值＝min(本值, 剩余预算÷剩余任务×3)：队列长时收敛保跑完、队列短时放宽保做透（用户"不想再扫不完整"）。
+    engine_task_timeout_max_s: int = Field(240, alias="ENGINE_TASK_TIMEOUT_MAX_S")
+    # **完整性优先**总开关（2026-09-21）：开启后 ①scan 阶段预算按"全局剩余时间"兜底，
+    # 不再被启动时的 pending 采样低估；②探测类阶段（extras/verify/agent_coordinator…）
+    # 至少给 PHASE_TIMEOUT_MIN_S；③单任务超时自适应。目标：**一次跑完整个队列**。
+    scan_completeness_mode: bool = Field(True, alias="SCAN_COMPLETENESS_MODE")
+    phase_timeout_min_s: int = Field(900, alias="PHASE_TIMEOUT_MIN_S")
+    # attack 预算放宽时给**后续阶段**预留的时间（秒）。完整性模式下 attack 上限 =
+    # 「全局剩余(max_scan_time − 已耗时) − 本值」：verify/extras/agent_coordinator/report
+    # 各有 900s 地板 ⇒ 默认 3600 刚好留满。attack 队列 drain 会自行退出，故上限放宽零成本。
+    attack_budget_reserve_s: int = Field(3600, alias="ATTACK_BUDGET_RESERVE_S")
+    # ===== 过程文件**无损合并**（2026-09-21 第三版，用户："我要完整的过程，只是把这些文件合并就行了"）=====
+    # 语义：**不删内容**，同类多个小文件合并成单归档（logs→all.log，metrics→all.jsonl…），
+    #       PoC/报告/DB/ir 等按文件名读回的目录打成 archive.zip。历史每轮固定新增
+    #       3 报告 + N PoC + 1 metrics + 1 http_archive + 2 日志 ⇒ 十几轮就几十个文件。
+    runtime_junk_max_age_h: int = Field(2, alias="RUNTIME_JUNK_MAX_AGE_H")   # 根目录杂项/临时件几小时后归档
+    runtime_keep_persistence: int = Field(3, alias="RUNTIME_KEEP_PERSISTENCE")  # persistence 冷文件保留个数
+    runtime_keep_cookies: int = Field(4, alias="RUNTIME_KEEP_COOKIES")      # cookies 冷 jar 保留个数
+    # **活文件保护窗口**：mtime 在新窗口内的文件一律不动 —— 运行中的轮次正在读写
+    # Burp 桥 / 当前轮 checkpoint DB / cookie jar / ffuf 缓存，误删会打断扫描。
+    runtime_live_grace_s: int = Field(3600, alias="RUNTIME_LIVE_GRACE_S")
+    # 目标 429 自适应档位（2026-09-21，AIMD）：乘性降（减半）+ 加性回升。
+    # 地板默认 1.0：实测地面 0.5 QPS 会让一轮的请求量（~600-1200）在 attack 预算内跑不完；
+    # 而真凶其实是**固定探针值 `vulnclaw_p0` 触发的 WAF 规则**（已改为随机值），降速只是兜底。
+    target_429_qps_floor: float = Field(1.0, alias="TARGET_429_QPS_FLOOR")
+    target_429_recover_s: int = Field(60, alias="TARGET_429_RECOVER_S")      # 无 429 多久后开始回升
+    target_429_recover_step: float = Field(0.25, alias="TARGET_429_RECOVER_STEP")  # 每次回升比例
+    # Burp 桥历史 → 端点池（2026-09-20）：桥 JSONL 是本地流量金矿（实测一轮 14751 条），
+    # 原先只取 REST 的 100 条 history ⇒ 登录后 API 攻击面全丢。这里给读取上限与入池条数上限。
+    burp_bridge_history_limit: int = Field(2000, alias="BURP_BRIDGE_HISTORY_LIMIT")
+    burp_endpoint_cap: int = Field(1000, alias="BURP_ENDPOINT_CAP")  # 2026-09-21: 300→1000
+    # recon 阶段预算**地板**（秒）。原为 orchestrator._recompute_phase_budget 内硬编码 480：
+    # 单目标即用该值，多目标按 240×N 放大（封顶 1920s），不低于本值。
+    # 2026-09-19 改为可配：公网生产目标实测**必然被截断**——recon 内层含 nuclei(默认 240s) +
+    # 静态收割 wait_for(300s) + 子域/OSINT(100s+) + katana 多波，任一组合即超 480s，
+    # 5 站实测 3 站命中 `⏱️ [SH17.1] 阶段超时: recon`（侦察被砍 ⇒ 后续阶段少料）。
+    # 生产公网建议 ≥900；本地靶场可维持 480。
+    # 见 docs/records/incidents/2026-09-30-settings-comment-vs-default.md —— 此处原写 ".env: RECON_BUDGET_FLOOR_S=900" 已过期（.env 实际是 1500，值更严、无风险），故删掉过期引用值。Field 默认值仍是 480（本地靶场口径）。
+    recon_budget_floor_s: int = Field(480, alias="RECON_BUDGET_FLOOR_S")
+    phase_timeout_taskgen_s: int = Field(300, alias="PHASE_TIMEOUT_TASKGEN_S")  # 2026-09-21: 60→300
     # 引擎任务并发（= attack 阶段的 worker 数）。
-    # ⚠️ 2026-09-17 补录：代码里已有两处引用它 ——
-    #     ai/v100/phases/phases_executor.py::_execute_with_limiting
-    #     core/target_capacity_probe.py::compute_adaptive_budget
-    #   均为 `getattr(settings, "orchestrator_max_concurrent", 10)`，
-    #   但本文件**从未定义该字段** ⇒ 实际永远落到硬编码兜底 10，
-    #   用户无法通过环境变量调整（实测 `getattr(settings, 'orchestrator_max_concurrent', None)`
-    #   返回 None）。现补为正式字段。
+    # 见 docs/records/incidents/2026-09-16-settings-ghost-fields.md —— 代码里已有两处引用它
+    # （phases_executor.py::_execute_with_limiting、target_capacity_probe.py::compute_adaptive_budget），
+    # 均为 `getattr(settings, "orchestrator_max_concurrent", 10)`，但本文件**从未定义该字段**
+    # ⇒ 实际永远落到硬编码兜底 10，用户无法通过环境变量调整。现补为正式字段。
     #   实际生效的优先级链（phases_executor.py:268）：
     #     --concurrency 显式指定 > --adaptive 探测推荐 > 容量探测 get_safe_concurrency() > 本默认值
     orchestrator_max_concurrent: int = Field(10, alias="ORCHESTRATOR_MAX_CONCURRENT")
@@ -592,11 +787,18 @@ class Settings(BaseSettings):
     # 超时工作量自适应：无容量探测时的单任务经验耗时(秒，含引擎执行+AI验证)，有探测RT时按真实RT缩放
     attack_per_task_s: float = Field(4.0, alias="ATTACK_PER_TASK_S")
     # SP21.2 动态补测任务（param_mining / live:*）宽限窗口（原 getattr 兜底 45s 收口为正式字段）
-    attack_dynamic_grace_s: float = Field(45.0, alias="ATTACK_DYNAMIC_GRACE_S")
-    phase_timeout_agent_coordinator_s: int = Field(120, alias="PHASE_TIMEOUT_AGENT_COORDINATOR_S")
+    attack_dynamic_grace_s: float = Field(120.0, alias="ATTACK_DYNAMIC_GRACE_S")  # 2026-09-21: 45→120
+    phase_timeout_agent_coordinator_s: int = Field(900, alias="PHASE_TIMEOUT_AGENT_COORDINATOR_S")  # 120→900
     phase_timeout_extras_s: int = Field(480, alias="PHASE_TIMEOUT_EXTRAS_S")
     phase_timeout_verify_s: int = Field(120, alias="PHASE_TIMEOUT_VERIFY_S")
     phase_timeout_report_s: int = Field(60, alias="PHASE_TIMEOUT_REPORT_S")
+    # 2026-10-04：**未接线**（勿以为配了生效）。阶段预算在
+    # `orchestrator.py:270` 用 `getattr(settings, f"phase_timeout_{name}_s")` 动态读取，
+    # 遍历的是 `orchestrator._STAGES = [recon, taskgen, scan, chain_router,
+    # react_deep_dive, agent_coordinator, extras, verify, report]` —— **不含 fallback**，
+    # 故本项无任何消费点（全仓精确引用 0）。`orchestrator.py:1868` 的 `_per` 权重表里
+    # 虽有 `"fallback": 1.0`，但那条路径同样以 `_STAGES` 为准。
+    # 要启用需先把 fallback 纳入阶段预算表，属行为变更 ⇒ 待决策，勿擅自接线。
     phase_timeout_fallback_s: int = Field(180, alias="PHASE_TIMEOUT_FALLBACK_S")
 
     # ---- B4 资产面枚举端（道3，2026-09-11）----
@@ -624,13 +826,34 @@ class Settings(BaseSettings):
     # 默认只补 20 个——小目标上无条件补满会让请求量翻倍，宁可少补、逐轮摊薄。
     coverage_fallback_max: int = Field(20, alias="COVERAGE_FALLBACK_MAX")     # 最多补多少引擎（0=不限）
     coverage_fallback_chunk: int = Field(4, alias="COVERAGE_FALLBACK_CHUNK")  # 每个兜底 bundle 的引擎数
+    queue_dedup_enable: int = Field(1, alias="QUEUE_DEDUP_ENABLE")            # 入队去重：同 (target,param,engine) 已在队/待执行则不再入队（1=开，0=关）
+    # 2026-09-22：运行时归档**轮转上限**（根治"扫一次涨几十 GB"）。compact_runtime_artifacts
+    # 会把每轮的 metrics/http_archive jsonl **无上限追加**进 all.jsonl（目标 429/失败响应全归档，
+    # 每轮数万条 × 单条上限 32KB ⇒ GB 级），且各种 *_archive.zip 只增不减 ⇒ 用户实测清过 70GB。
+    # 超过上限即打包成 <name>.<时间戳>.zip 续写，并只保留最近 RUNTIME_ROLL_KEEP 个轮转包。
+    runtime_roll_max_mb: int = Field(256, alias="RUNTIME_ROLL_MAX_MB")        # 归档单文件上限(MB)，0=不轮转
+    runtime_roll_keep: int = Field(2, alias="RUNTIME_ROLL_KEEP")              # 轮转包保留个数
+    # 2026-09-22：**同内容端点折叠**（根治"对同一份内容重复检测"）——爬虫/端点池只有 URL
+    # 级去重，同内容（body sha256 相同）的不同 URL 会各自生成任务、各自进 nuclei 目标
+    # （实测 11 目标 × 13786 模板匹配 = 同一内容重复跑 11 遍）。保守规则：只归并
+    # sha256 完全一致的，代表端点仍跑全量，非代表端点降级到"与 body 无关"的检查。
+    content_fold_enable: int = Field(1, alias="CONTENT_FOLD_ENABLE")           # 1=开，0=关（旧行为）
+    content_fold_probe_max: int = Field(48, alias="CONTENT_FOLD_PROBE_MAX")    # 单轮最多探测多少个 URL 取指纹
+    nuclei_content_fold_probe: int = Field(16, alias="NUCLEI_CONTENT_FOLD_PROBE")  # nuclei 目标折叠探测上限
     negative_endpoints: str = Field("", alias="NEGATIVE_ENDPOINTS")          # 已知负样本端点（逗号分隔，如 /safe）；命中则落库前判误报丢弃
     max_test_params_per_endpoint: int = Field(0, alias="MAX_TEST_PARAMS_PER_ENDPOINT")  # 单端点测试参数数
     max_burp_history: int = Field(0, alias="MAX_BURP_HISTORY")             # Burp 历史解析条数
+    # ↑ 2026-10-04：**未接线**（勿以为配了生效）。全仓精确引用 0 处；
+    #   Burp 历史读取走各自模块内的常量/参数，不读本项。
     max_subdomains: int = Field(0, alias="MAX_SUBDOMAINS")                  # 子域收集上限（0=不限制）
     # 子域资产级任务（2026-09-07）：让 recon 发现的子域进入引擎任务池，弥合大站"子域零消费"漏洞
     enable_subdomain_taskgen: bool = Field(True, alias="ENABLE_SUBDOMAIN_TASKGEN")
-    max_subdomain_targets: int = Field(10, alias="MAX_SUBDOMAIN_TARGETS")   # 每轮最多测多少个子域（预算分摊；0=不限制）
+    max_subdomain_targets: int = Field(50, alias="MAX_SUBDOMAIN_TARGETS")   # 2026-09-21：10→50（每轮最多测多少子域；0=不限制）
+    # ========== 能力总开关（2026-09-23）：固定 scope / 纯 Web 黑盒场景可关闭，砍重复流量与无效任务 ==========
+    # 默认 True = 保持既有行为完全不变（灰度开关）；关闭只跳过对应阶段，不影响其它链路。
+    enable_subdomain_enum: bool = Field(True, alias="ENABLE_SUBDOMAIN_ENUM")  # 子域枚举（subfinder+DNS爆破+crt.sh+OTX+Urlscan）
+    enable_port_scan: bool = Field(True, alias="ENABLE_PORT_SCAN")            # 端口扫描（rustscan/nmap/内置 socket）
+    enable_sast: bool = Field(True, alias="ENABLE_SAST")                      # 源码审计（semgrep/codeql 适配器）
     # ---- AntiScan 反制判定阈值（2026-09-07 配置化；默认值=原硬编码值，行为不变）----
     anti_scan_uuid_threshold: int = Field(15, alias="ANTI_SCAN_UUID_THRESHOLD")              # 蜜罐：动态UUID数量阈值
     anti_scan_honeypot_min_text: int = Field(8000, alias="ANTI_SCAN_HONEYPOT_MIN_TEXT")      # 蜜罐：配合UUID的正文长度阈值
@@ -647,6 +870,10 @@ class Settings(BaseSettings):
     anti_scan_backoff_base: float = Field(3.0, alias="ANTI_SCAN_BACKOFF_BASE")                # 退避：wait=min(base*2^retry, max)
     anti_scan_backoff_max: float = Field(30.0, alias="ANTI_SCAN_BACKOFF_MAX")
     anti_scan_honeypot_consecutive: int = Field(3, alias="ANTI_SCAN_HONEYPOT_CONSECUTIVE")      # 蜜罐消极区：同主机连续 N 条蜜罐/假404 后放弃其请求（大站防拖死）
+    # 2026-10-05 补声明：engines/auxiliary_engines.py:79/144/183 一直经 _afn()/_resolve_anti()
+    #   读本项，但本文件从未声明 ⇒ extra="ignore" 下 ANTI_SCAN_HONEYPOT_BIG_PAGE 配了也不生效，
+    #   三个读取点恒取兜底值 512000。默认值与兜底值一致 ⇒ 声明后行为零变化，仅旋钮变为可配。
+    anti_scan_honeypot_big_page: int = Field(512000, alias="ANTI_SCAN_HONEYPOT_BIG_PAGE")      # 蜜罐：正文 >= 本值视为完整 SPA 外壳（大页），跳过后续正文类判定
     # ---- 目标反检测基线（2026-09-07 自动校准蜜罐/假404 阈值；Audible 类 SPA 大站免误判）----
     enable_anti_scan_baseline: bool = Field(True, alias="ENABLE_ANTI_SCAN_BASELINE")
     anti_scan_baseline_samples: int = Field(6, alias="ANTI_SCAN_BASELINE_SAMPLES")        # 采样页面数（含随机路径）
@@ -657,6 +884,16 @@ class Settings(BaseSettings):
     nuclei_rate_limit: int = Field(5, alias="NUCLEI_RATE_LIMIT")                       # -rl
     nuclei_retries: int = Field(1, alias="NUCLEI_RETRIES")                             # -retries
     nuclei_per_host_timeout: int = Field(120, alias="NUCLEI_PER_HOST_TIMEOUT")         # -timeout
+    # 2026-09-19 新增：多目标批量扫描。nuclei 每次启动都要加载 2.7 万模板的元数据（Windows 上
+    # 数十秒），逐目标起进程会把这份**固定开销重复付 N 次**；开启后社区线把多个端点合并成
+    # 一次 `-l targets.txt` 调用（nuclei 内部并发），启动开销只付一次。默认 False=零行为变更。
+    nuclei_batch_targets: bool = Field(False, alias="NUCLEI_BATCH_TARGETS")
+
+    # FFUF 目录爆破参数（2026-09-19：外部工具并入统一限流治理）
+    # 背景：run_ffuf_async 的调用方此前硬编码 `-c 20`，完全绕过平台 RPS/并发约束——
+    # 对生产授权目标是唯一可能被厂商判定为「大流量/暴力破解」的动作（也只有它不受 E5 之外的限流管）。
+    ffuf_concurrency: int = Field(10, alias="FFUF_CONCURRENCY")   # -c 硬上限（调用方传值再取 min）
+    ffuf_rate: int = Field(0, alias="FFUF_RATE")                  # -rate；0 = 继承全局 RPS
 
     @model_validator(mode="after")
     def _apply_profile(self):
@@ -987,8 +1224,26 @@ class Settings(BaseSettings):
 
     # ========== Sprint 1: Provider 故障转移 ==========
     provider_priority: List[str] = Field(
-        default_factory=lambda: ["zhipu", "aliyun", "siliconflow"],
+        default_factory=lambda: ["zhipu", "aliyun"],
         alias="PROVIDER_PRIORITY"
+    )
+    # 2026-10-05 补声明：熔断器阈值/超时。此前 `ai/provider_failover.py` 用
+    #   `getattr(settings, f"{provider}_failure_threshold", 3)` **动态拼名**读取，
+    #   而本文件从未声明任何 `<provider>_failure_threshold` / `<provider>_timeout_seconds`
+    #   ⇒ `extra="ignore"` 下恒取兜底 3/60，用户在 .env 配 `ZHIPU_FAILURE_THRESHOLD=5`
+    #   **不生效**（已实测：设了 env 仍返回兜底 3）。
+    #
+    # 为什么用**字典**而不是像 `chain_planner_*` 那样补一组固定字段：
+    #   `provider_priority` 本身可配（用户可填任意 provider 名），固定字段必然漏掉
+    #   新增/自定义的 provider ⇒ 又变成"配了不生效"的假旋钮。
+    #   字典按 provider 名取值，天然覆盖任意 provider。
+    # 格式：`{"<provider>": {"failure_threshold": 3, "timeout_seconds": 60}}`；
+    #   缺项回落 `ai/provider_failover.py::DEFAULT_FAILURE_THRESHOLD/_TIMEOUT_SECONDS`
+    #   （3 / 60），与原兜底值逐一相同 ⇒ 声明后运行时行为零变化。
+    # ⚠️ 该动态 f-string 读取形态**逃过了 `TestSettingsNoGhost` 守卫**（守卫只匹配
+    #   字面量 `getattr(settings, "xxx", ...)`，拼名匹配不到）—— 属守卫已知盲区。
+    provider_circuit_breaker: Dict[str, Dict[str, int]] = Field(
+        default_factory=dict, alias="PROVIDER_CIRCUIT_BREAKER"
     )
 
     # ========== Sprint 1: 插件市场 ==========
@@ -1018,6 +1273,11 @@ class Settings(BaseSettings):
     # 2026-09-18 默认行为收敛：此前默认关 ⇒ 数据飞轮"只靠一次性回灌、日常不转"。
     # 该路径读本地 cve_index（无网络调用），失败静默，仅产草稿台账供人审，不改主结果。
     enable_growth_ingest: bool = Field(True, alias="ENABLE_GROWTH_INGEST")
+    # 2026-10-05 补声明：growth/bridges.py:25 定义键、:101 经 _flag() 读取后传入
+    #   CveIngest.ingest_batch(enable_llm=...)，但本文件从未声明 ⇒ extra="ignore" 下
+    #   ENABLE_GROWTH_INGEST_LLM 配了也不生效，恒为 False（LLM 草稿增强实际不可用）。
+    #   默认 False 与原兜底一致 ⇒ 声明后行为零变化，仅旋钮变为可配。
+    enable_growth_ingest_llm: bool = Field(False, alias="ENABLE_GROWTH_INGEST_LLM")
     # Redis 断连 fail-stop（distributed/redis_backend，P0-8）：开启后 Redis 不可用
     # 直接抛错，禁止降级到节点本地内存（默认关，保持无 Redis 单机可用性）。
     redis_fail_stop: bool = Field(False, alias="REDIS_FAIL_STOP")
@@ -1052,6 +1312,34 @@ class Settings(BaseSettings):
 
     # ========== Sprint 1: 插件目录 ==========
     PLUGIN_DIR: str = Field(str(_PKG_ROOT_DIR / "thirdparty" / "plugins"))
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _blank_bool_env_is_unset(cls, v, info):
+        """**空字符串环境变量 = 未设置**，而不是"非法值"（**仅限 bool 字段**）。
+
+        2026-10-04：新增 `tls_verify` 后实测发现——bool 型环境变量被设为空串时
+        （`VULNCLAW_TLS_VERIFY=`、CI 里 `export DEBUG=`、docker `-e X` 不给值、
+        Helm/K8s 里 `value: ""`），pydantic 抛
+        `ValidationError: Input should be a valid boolean, input_value=''`
+        ⇒ **整个应用启动即崩**，且报错完全指不到"是哪个环境变量"。
+
+        空 env 是**极常见**的写法（不是用户的错），把"没给值"解释成"非法值"是错误语义。
+
+        ⚠️ **两个实测踩过的坑**：
+        1. 最初写成对 `"*"` 无条件 `return None`，导致 `int`/`str`/`Dict` 字段（值为空串时）
+           收到 `None` ⇒ **93 个测试文件全部 error**。故必须先判`annotation is bool`。
+        2. 收窄后仍报错——`return None` 不行：bool 字段非 Optional，收到 None 依旧
+           `Input should be a valid boolean [input_value=None]`。必须回落到**字段默认值**
+           （`fld.default`），这样 `COMPLIANCE_MODE=""` 也能正确回落到True。
+
+        非空值原样透传，**不改变任何既有解析行为**。
+        """
+        if isinstance(v, str) and v.strip() == "":
+            fld = cls.model_fields.get(getattr(info, "field_name", "") or "")
+            if fld is not None and fld.annotation is bool:
+                return fld.default
+        return v
 
     @field_validator("ai_models", mode="before")
     @classmethod
@@ -1162,6 +1450,24 @@ class Settings(BaseSettings):
     max_extra_engines_per_param: int = Field(3, alias="MAX_EXTRA_ENGINES_PER_PARAM")
     browser_headless: bool = Field(True, alias="BROWSER_HEADLESS")
     business_ir_enabled: bool = Field(True, alias="BUSINESS_IR_ENABLED")
+    # ---- 利用链规划（ai/v100/planning/line.py::run_chain_planner_line，消费 business_ir）----
+    # 2026-10-05 补声明：这 5 个名字此前只在 line.py:30 的 _flag() 里被 getattr 读取，
+    # 本文件从未声明 ⇒ extra="ignore" 下 env 配了永不生效（旋钮永久不可配）。
+    # 该产线已在 phases 中接线，故不是"死代码"而是"假旋钮"——配了不生效比没有更误导。
+    # 默认值与 _flag() 的兜底值逐一相同 ⇒ 声明后运行时行为零变化，仅旋钮变为可配。
+    chain_planner_enabled: bool = Field(True, alias="CHAIN_PLANNER_ENABLED")            # 链规划产线总开关
+    chain_planner_allow_side_effect: bool = Field(False, alias="CHAIN_PLANNER_ALLOW_SIDE_EFFECT")  # 允许规划含副作用的链（默认严守）
+    chain_planner_max_chains: int = Field(5, alias="CHAIN_PLANNER_MAX_CHAINS")           # 单轮最多规划多少条链
+    chain_planner_max_depth: int = Field(8, alias="CHAIN_PLANNER_MAX_DEPTH")            # 单条链最大步数
+    chain_planner_auto_report: bool = Field(False, alias="CHAIN_PLANNER_AUTO_REPORT")   # 干跑闭合后是否直接入账（默认只记日志）
+    # ---- Playwright 自动登录选择器（core/auth/auto_login.py；env 可覆盖，默认硬编码兜底）----
+    # 三级优先级：函数显式参数 > 此处 env 配置 > 硬编码默认值（见 auto_login.py）。
+    # 此前这 4 个名字仅在 auto_login.py 被 getattr(_st, ...) 读取却无 Field 声明，
+    # 导致 env 旋钮实际无效（声明≠接线残留）；现补齐声明让配置真正生效。
+    login_username_selector: str = Field("#username", alias="LOGIN_USERNAME_SELECTOR")
+    login_password_selector: str = Field("#password", alias="LOGIN_PASSWORD_SELECTOR")
+    login_submit_selector: str = Field("#login-btn", alias="LOGIN_SUBMIT_SELECTOR")
+    login_success_indicator: str = Field("dashboard", alias="LOGIN_SUCCESS_INDICATOR")
     # ---- 验证/收敛层 ----
     final_review_gate: bool = Field(True, alias="FINAL_REVIEW_GATE")
     verify_fallback_qps_threshold: float = Field(2.5, alias="VERIFY_FALLBACK_QPS_THRESHOLD")
@@ -1176,6 +1482,22 @@ class Settings(BaseSettings):
     stored_tracker_max_consumers: int = Field(6, alias="STORED_TRACKER_MAX_CONSUMERS")
     stored_tracker_crawl_timeout: float = Field(25.0, alias="STORED_TRACKER_CRAWL_TIMEOUT")
     vulnspec_request_budget: int = Field(60, alias="VULNSPEC_REQUEST_BUDGET")
+    # 2026-09-27：单目标 HTTP 请求总预算（0/负 = 不限）。多目标扫描时防止请求数
+    # 随目标数线性爆炸；超预算后该目标的请求直接短路，把时间让给下一个目标。
+    http_max_requests_per_target: int = Field(0, alias="HTTP_MAX_REQUESTS_PER_TARGET")
+    # 2026-09-27：按**目标规模自动分档**给请求预算。tiers 为 JSON 数组，按 max_assets
+    # 升序；取第一个满足 assets <= max_assets 的档；max_assets=-1 表示"之上全部"兜底档。
+    # 解析失败/未配置 ⇒ 回落 http_max_requests_per_target（绝不因配置问题中断扫描）。
+    http_budget_auto_enabled: bool = Field(False, alias="HTTP_BUDGET_AUTO_ENABLED")
+    http_budget_tiers: str = Field("", alias="HTTP_BUDGET_TIERS")
+    # 2026-09-27：请求节流三件套。注意 Settings 为 extra="ignore"，**未在此声明的
+    # 环境变量不会被 getattr(settings, ...) 读到**（实测返回 None ⇒ 开关静默失效）。
+    # URL 去重：默认关（IDOR 换身份比对有风险），去重键含 Cookie。
+    http_dedup_enabled: bool = Field(False, alias="HTTP_DEDUP_ENABLED")
+    http_dedup_ttl_s: float = Field(600.0, alias="HTTP_DEDUP_TTL_S")
+    # 失败熔断：连续失败达阈值 ⇒ 该 host 冷却，避免空转重试
+    http_breaker_fail_threshold: int = Field(25, alias="HTTP_BREAKER_FAIL_THRESHOLD")
+    http_breaker_cooldown_s: float = Field(60.0, alias="HTTP_BREAKER_COOLDOWN_S")
     # ---- JS 逆向（ai/js_retriever）----
     js_signer_audit_dir: str = Field("_runtime_cache/js_signer", alias="JS_SIGNER_AUDIT_DIR")
     js_signer_max_gen_per_target: int = Field(20, alias="JS_SIGNER_MAX_GEN_PER_TARGET")
@@ -1199,6 +1521,100 @@ class Settings(BaseSettings):
     # "目标没有历史 URL"（静默失败）。保留 commoncrawl/otx/urlscan 仍能拿到真实历史数据。
     # 归档服务可达时可用 GAU_PROVIDERS=wayback,commoncrawl,otx,urlscan 显式开回。
     gau_providers: str = Field("commoncrawl,otx,urlscan", alias="GAU_PROVIDERS")
+
+    # ========== 运行时魔法数字（统一外置，2026-09-24） ==========
+    # 背景：下列原散落在 utils.py / cache.py 等中央热路径的字面量，现集中声明为可配置项；
+    #       默认值**逐字对齐代码现状** ⇒ 零行为变化。
+    # 纪律：新增配置必须在此声明（tests/test_core_imports.py::TestSettingsNoGhost 守卫）。
+    # ---- HTTP 客户端连接池 ----
+    http_pool_limit: int = Field(200, alias="HTTP_POOL_LIMIT")
+    http_pool_limit_per_host: int = Field(40, alias="HTTP_POOL_LIMIT_PER_HOST")
+    http_dns_cache_ttl: int = Field(300, alias="HTTP_DNS_CACHE_TTL")
+    http_keepalive_timeout: int = Field(60, alias="HTTP_KEEPALIVE_TIMEOUT")
+    http_connect_timeout: int = Field(15, alias="HTTP_CONNECT_TIMEOUT")
+    # ---- HTTP 重试退避 ----
+    http_retry_timeout_growth: float = Field(0.5, alias="HTTP_RETRY_TIMEOUT_GROWTH")
+    http_retry_backoff_base: float = Field(2.0, alias="HTTP_RETRY_BACKOFF_BASE")
+    http_retry_backoff_jitter: float = Field(2.0, alias="HTTP_RETRY_BACKOFF_JITTER")
+    # ---- 工具下载 / 外部进程 ----
+    # 2026-10-04：**未接线**（勿以为配了生效）。全仓精确引用 0 处；
+    # 工具下载重试间隔取自同组其它项或模块内常量，不读本项。
+    tool_download_retry_sleep_base: float = Field(0.5, alias="TOOL_DOWNLOAD_RETRY_SLEEP_BASE")
+    external_tool_timeout: int = Field(600, alias="EXTERNAL_TOOL_TIMEOUT")
+    # ---- 缓存 ----
+    cache_ttl_seconds: int = Field(7200, alias="CACHE_TTL_SECONDS")
+    cache_sqlite_default_ttl: int = Field(86400, alias="CACHE_SQLITE_DEFAULT_TTL")
+    lru_cache_maxsize: int = Field(1000, alias="LRU_CACHE_MAXSIZE")
+    # ---- Recon 侦察（modules/recon.py 模块级常量 / 各数据源硬超时外置）----
+    recon_httpx_timeout: int = Field(15, alias="RECON_HTTPX_TIMEOUT")
+    recon_dns_timeout: int = Field(5, alias="RECON_DNS_TIMEOUT")
+    recon_subdomain_timeout: int = Field(120, alias="RECON_SUBDOMAIN_TIMEOUT")
+    recon_dns_sleep_min: float = Field(0.3, alias="RECON_DNS_SLEEP_MIN")
+    recon_dns_sleep_max: float = Field(0.8, alias="RECON_DNS_SLEEP_MAX")
+    recon_brute_limit: int = Field(500, alias="RECON_BRUTE_LIMIT")
+    compliant_delay: float = Field(0.5, alias="COMPLIANT_DELAY")
+    recon_subfinder_wait_s: float = Field(100.0, alias="RECON_SUBFINDER_WAIT_S")
+    recon_dns_brute_wait_s: float = Field(100.0, alias="RECON_DNS_BRUTE_WAIT_S")
+    recon_crtsh_wait_s: float = Field(45.0, alias="RECON_CRTSH_WAIT_S")
+    recon_otx_wait_s: float = Field(60.0, alias="RECON_OTX_WAIT_S")
+    recon_urlscan_wait_s: float = Field(20.0, alias="RECON_URLSCAN_WAIT_S")
+    recon_urlscan_http_timeout: int = Field(15, alias="RECON_URLSCAN_HTTP_TIMEOUT")
+    recon_port_scan_semaphore: int = Field(200, alias="RECON_PORT_SCAN_SEMAPHORE")
+    recon_port_probe_timeout: float = Field(1.0, alias="RECON_PORT_PROBE_TIMEOUT")
+    recon_ping_wait_s: float = Field(2.5, alias="RECON_PING_WAIT_S")
+    recon_crawl_semaphore: int = Field(5, alias="RECON_CRAWL_SEMAPHORE")
+    recon_rad_semaphore: int = Field(3, alias="RECON_RAD_SEMAPHORE")
+    bug_bounty_tag: str = Field("lyk20080208", alias="BUG_BOUNTY_TAG")
+    # ---- 老手模拟器（core/veteran_digest，2026-09-24）----
+    # 读请求→出假设→单变量差分实验；fail-closed（匿名与登录态同内容=公开资源=非洞）
+    veteran_lane: bool = Field(True, alias="VETERAN_LANE")
+    veteran_max_cards: int = Field(30, alias="VETERAN_MAX_CARDS")
+    # 覆盖扫描模式自带墙钟（秒；0=不覆盖）。背景：burp-led 1800s 把 scan 阶段压到
+    # 1213s，实测 9 个已排队任务被"预算耗尽直接判败出队"（2026-09-24 13:07）。
+    profile_scan_timeout_override: int = Field(0, alias="PROFILE_SCAN_TIMEOUT_S")
+
+    # ========== 魔法数字外置（SP：散落各模块的字面量收口为 env 可调，默认=原值零行为变化） ==========
+    verify_retry_expire_s: int = Field(600, alias="VERIFY_RETRY_EXPIRE_S")
+    verify_max_retry_attempts: int = Field(3, alias="VERIFY_MAX_RETRY_ATTEMPTS")
+    verify_poll_interval_s: float = Field(0.3, alias="VERIFY_POLL_INTERVAL_S")
+    verify_max_tokens: int = Field(800, alias="VERIFY_MAX_TOKENS")
+    replay_max_wait_s: float = Field(60.0, alias="REPLAY_MAX_WAIT_S")
+    engine_bundle_cooldown_s: int = Field(30, alias="ENGINE_BUNDLE_COOLDOWN_S")
+    engine_backoff_sleep_s: int = Field(15, alias="ENGINE_BACKOFF_SLEEP_S")
+    backpressure_poll_interval_s: float = Field(0.05, alias="BACKPRESSURE_POLL_INTERVAL_S")
+    verify_max_concurrent_ai: int = Field(80, alias="VERIFY_MAX_CONCURRENT_AI")
+    verify_max_low_info_ai: int = Field(30, alias="VERIFY_MAX_LOW_INFO_AI")
+    verify_cross_timeout_s: float = Field(20.0, alias="VERIFY_CROSS_TIMEOUT_S")
+    recon_template_timeout_s: int = Field(120, alias="RECON_TEMPLATE_TIMEOUT_S")
+    recon_enum_timeout_s: int = Field(180, alias="RECON_ENUM_TIMEOUT_S")
+    recon_ffuf_concurrency: int = Field(20, alias="RECON_FFUF_CONCURRENCY")
+    taskgen_max_attempts: int = Field(20, alias="TASKGEN_MAX_ATTEMPTS")
+    scan_concurrency: int = Field(7, alias="SCAN_CONCURRENCY")
+    narrate_max_type_clusters: int = Field(12, alias="NARRATE_MAX_TYPE_CLUSTERS")
+    correlate_max_findings_to_llm: int = Field(40, alias="CORRELATE_MAX_FINDINGS_TO_LLM")
+    dns_max_ns: int = Field(4, alias="DNS_MAX_NS")
+    dns_concurrency: int = Field(10, alias="DNS_CONCURRENCY")
+    race_min_interval_s: float = Field(0.5, alias="RACE_MIN_INTERVAL_S")
+    auth_max_endpoints: int = Field(3, alias="AUTH_MAX_ENDPOINTS")
+    api_rate_limit_concurrency: int = Field(30, alias="API_RATE_LIMIT_CONCURRENCY")
+    api_security_max_endpoints: int = Field(6, alias="API_SECURITY_MAX_ENDPOINTS")
+    jwt_replay_interval_s: int = Field(2, alias="JWT_REPLAY_INTERVAL_S")
+
+    # ---- 魔法数字外置·第二轮补余（默认=原字面量零行为变化）----
+    http_advanced_max_findings: int = Field(5, alias="HTTP_ADVANCED_MAX_FINDINGS")
+    http_body_parse_max_bytes: int = Field(65536, alias="HTTP_BODY_PARSE_MAX_BYTES")
+    collector_max_recursion_depth: int = Field(100, alias="COLLECTOR_MAX_RECURSION_DEPTH")
+    intel_max_ips: int = Field(3, alias="INTEL_MAX_IPS")
+    worker_heartbeat_interval_s: int = Field(15, alias="WORKER_HEARTBEAT_INTERVAL_S")
+    worker_task_poll_interval_s: int = Field(2, alias="WORKER_TASK_POLL_INTERVAL_S")
+    master_heartbeat_timeout_s: int = Field(30, alias="MASTER_HEARTBEAT_TIMEOUT_S")
+    master_heartbeat_check_interval_s: int = Field(10, alias="MASTER_HEARTBEAT_CHECK_INTERVAL_S")
+    logic_leak_max_attempts: int = Field(5, alias="LOGIC_LEAK_MAX_ATTEMPTS")
+    scan_max_retries: int = Field(3, alias="SCAN_MAX_RETRIES")
+    sqlmap_poll_max: int = Field(24, alias="SQLMAP_POLL_MAX")
+    burp_poll_interval_s: int = Field(10, alias="BURP_POLL_INTERVAL_S")
+    recon_retry_backoff_base_s: int = Field(2, alias="RECON_RETRY_BACKOFF_BASE_S")
+    alerting_max_retries: int = Field(3, alias="ALERTING_MAX_RETRIES")
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -28,10 +28,10 @@ class AlertSender:
     """告警发送器 - 带重试机制"""
 
     def __init__(self, webhook_url: Optional[str] = None):
-        self.webhook_url = webhook_url or getattr(settings, 'alert_webhook', '')
+        self.webhook_url = webhook_url or settings.alert_webhook
         self._last_alert_time = 0
         self._min_interval = 10
-        self._max_retries = 3
+        self._max_retries = settings.alerting_max_retries
         self._retry_delay = 2
 
     async def send(

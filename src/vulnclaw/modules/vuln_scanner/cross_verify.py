@@ -24,8 +24,8 @@ import json
 import shutil  # noqa: F401 - 看似未使用，实为测试的 monkeypatch 目标（勿删）
 # ⚠️ 上面这行 import 不要删：tests/test_plan_e.py 通过字符串路径
 #     monkeypatch.setattr("vulnclaw.modules.vuln_scanner.cross_verify.shutil", fake_sh)
-# 替换本模块的 shutil 以模拟"工具缺失"分支。2026-09-18 一次 `ruff --fix` 曾按 F401
-# 把它删掉，导致该测试与 test_cross_biz_rules_run_no_tool 报 AttributeError。
+# 替换本模块的 shutil 以模拟"工具缺失"分支。
+# 见 docs/records/incidents/2026-09-18-ruff-fix-removed-patch-target.md —— 一次 `ruff --fix` 曾按 F401 把这行 import 删掉，导致该测试与 test_cross_biz_rules_run_no_tool 报 AttributeError。
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -168,7 +168,7 @@ async def _run_nuclei(vuln: Dict, spec: Dict) -> Optional[bool]:
     if not url:
         return None
     from vulnclaw.core.tool_registry import run_tool
-    timeout = int(getattr(settings, "cross_check_timeout", 120))
+    timeout = int(settings.cross_check_timeout)
     out_file: Optional[Path] = None
     with tempfile.TemporaryDirectory(prefix="cross_nuclei_") as td:
         out_file = Path(td) / "nuclei_out.jsonl"
@@ -206,11 +206,11 @@ async def _run_spec(vuln: Dict, spec: Dict) -> Optional[bool]:
 
 async def cross_check_findings(findings: List[dict]) -> int:
     """对候选做开源工具对照，返回实际执行对照的条数。fail-open。"""
-    if not getattr(settings, "cross_check_enabled", True):
+    if not settings.cross_check_enabled:
         return 0
     if not findings:
         return 0
-    batch = int(getattr(settings, "cross_check_batch", 3))
+    batch = int(settings.cross_check_batch)
     sem = asyncio.Semaphore(max(1, batch))
     checked = 0
 
@@ -219,7 +219,7 @@ async def cross_check_findings(findings: List[dict]) -> int:
         vuln["cross_tool_checked"] = True
         spec = _find_spec(vuln)
         if spec is None:
-            if getattr(settings, "cross_check_biz_rule", True) and _is_biz(vuln):
+            if settings.cross_check_biz_rule and _is_biz(vuln):
                 _apply_biz_rule(vuln)
             return
         async with sem:

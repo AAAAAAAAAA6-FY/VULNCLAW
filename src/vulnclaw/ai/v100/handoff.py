@@ -206,7 +206,7 @@ def build_handoff_document(orch) -> Dict:
 
     try:
         try:
-            cap = int(getattr(settings, "handoff_max_clues", 30) or 30)
+            cap = int(settings.handoff_max_clues or 30)
         except (TypeError, ValueError):
             cap = 30
         truncated = 0
@@ -255,8 +255,19 @@ def build_handoff_document(orch) -> Dict:
 
 
 def write_handoff(orch, out_dir: str = "") -> str:
-    """把移交包写入磁盘，返回文件路径（失败返回空串，绝不影响扫描收尾）。"""
-    if not getattr(settings, "handoff_enabled", True):
+    """把移交包写入磁盘，返回文件路径（失败返回空串，绝不影响扫描收尾）。
+
+    ⚠️ **未接线（2026-10-04 复核；team-lead 拍板不接线）**：本函数是移交包的**唯一
+    产出方**，但**全仓零调用点**（除自身 def 与 `__all__` 外，只有 tests 直接调
+    `build_handoff_document`/`collect_handoff_items`）⇒ **扫描流程从不会产出移交包**。
+    唯一读 `settings.handoff_enabled` 的地方就是下面第一行（死配置：设什么都不生效）；
+    `cli.py scan --handoff` 同样零读取、传了不触发导出。
+
+    **为何不接线**：移交包"何时生成"（扫描收尾？每次扫描？仅失败时？）是**行为决策**，
+    不该由审计方单方面定。与 `PHASE_TIMEOUT_FALLBACK_S` 同类——**功能从未接过**，
+    不是被移除。接线前请勿把 `--handoff` / `HANDOFF_ENABLED` 当功能开关依赖。
+    """
+    if not settings.handoff_enabled:
         logger.debug("[handoff] 开关关闭，跳过")
         return ""
     try:

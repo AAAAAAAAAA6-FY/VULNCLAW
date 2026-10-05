@@ -1,6 +1,6 @@
 # G.1 fixture：LDAP 注入参数级 check 正反例（组 D 深度补充）。
 # evidence_contains / reproduction 为深度统计口径字段（组 E 统计脚本读取）。
-module: vulnclaw.engines.input_engines
+module: vulnclaw.engines.input_injection_engines
 class: LDAPEngine
 engine: ldap
 

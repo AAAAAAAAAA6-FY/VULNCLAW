@@ -146,7 +146,7 @@ class DotNetDeserializationEngine(BaseEngine):
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         import asyncio  # H.2: top3 热路径线程池隔离
         findings: List[Dict] = []
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
         logger.info(f"[DotNetDeserialization] 检测 .NET 反序列化特征 (CWE-502): {target}")
 
         parsed = urlparse(target)
@@ -234,7 +234,7 @@ class DotNetDeserializationEngine(BaseEngine):
         session,
         **kwargs
     ) -> Optional[Dict]:
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
 
         from vulnclaw.core.scanner import safe_request
         for payload, desc in self.PAYLOADS:

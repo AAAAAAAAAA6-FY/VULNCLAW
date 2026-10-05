@@ -1,7 +1,7 @@
 # G.1 fixture：SSTI 模板注入参数级 check 正反例。
 # 正例仅验证"算术表达式被服务端模板引擎求值"（L1），不做 RCE 实锤；
 # 负例为普通渲染响应，注入 payload 不产生计算结果。
-module: vulnclaw.engines.web_engines
+module: vulnclaw.engines.web_injection_engines
 class: SSTIEngine
 engine: ssti
 

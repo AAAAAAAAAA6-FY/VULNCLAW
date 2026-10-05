@@ -15,7 +15,8 @@ import os
 from typing import List, Dict
 
 from vulnclaw.core.logger import logger
-from vulnclaw.core.utils import get_tool_path
+from vulnclaw.core.settings import settings
+from vulnclaw.core.utils import get_tool_path, kill_subprocess_on_timeout
 
 
 # --- 标准化漏洞数据模型 ---
@@ -72,6 +73,9 @@ class SemgrepAdapter:
             RuntimeError: semgrep 未安装或扫描失败。
             asyncio.TimeoutError: 扫描超时。
         """
+        if not settings.enable_sast:
+            logger.info("  [~] SAST 已关闭（ENABLE_SAST=0），跳过 Semgrep 扫描")
+            return []
         semgrep = self._get_semgrep_path()
         rule_set = rules or self.config
         output_file = os.path.join(path, ".semgrep_results.json")
@@ -110,13 +114,30 @@ class SemgrepAdapter:
 
         except asyncio.TimeoutError:
             logger.error(f"❌ [Semgrep] 扫描超时 ({self.timeout}s)")
+            # 2026-10-03：wait_for 超时**不会**杀子进程 ⇒ 进程继续跑并持有
+            # output_file 句柄 ⇒ 下面 finally 的 os.unlink 在 Windows 上必然
+            # WinError 32，且该 PermissionError 会在 finally 中**替换掉**本该
+            # 抛给调用方的 TimeoutError，把真实原因掩盖成"权限错误"。
+            await kill_subprocess_on_timeout(process)
+            raise
+        except asyncio.CancelledError:
+            # 2026-10-04：取消路径（阶段 timebox / Ctrl+C）——TimeoutError 之外，
+            # CancelledError 也要杀：否则 semgrep 继续跑并占住 output_file 句柄，
+            # 下面 finally 的 os.unlink 在 Windows 上必然 WinError 32。裸 raise 保语义。
+            await kill_subprocess_on_timeout(process)
             raise
         except FileNotFoundError:
             raise RuntimeError("semgrep 未安装，请运行 pip install semgrep")
         finally:
-            # 清理临时文件
+            # 清理临时文件。**清理失败只告警、不上抛**：否则会覆盖掉真正的异常类型。
             if os.path.exists(output_file):
-                os.unlink(output_file)
+                try:
+                    os.unlink(output_file)
+                except OSError as exc:
+                    logger.warning(
+                        f"⚠️ [Semgrep] 临时结果文件删除失败（可能有残留进程占用）: "
+                        f"{output_file}（{exc}）"
+                    )
 
     def _normalize(self, raw: Dict) -> List[Dict]:
         """将 Semgrep 原始 JSON 转为标准化漏洞格式。"""

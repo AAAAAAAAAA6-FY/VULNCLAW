@@ -48,6 +48,11 @@ def _fake_orch(budgets):
         return self._phase_budgets.get(name, 0)
 
     f._recompute_phase_budget = _recompute.__get__(f)
+    # 2026-09-30 补齐：超时路径会调用 `self._pending_review_add(...)`（orchestrator.py:1175
+    # 的"统一待复核台账"入口，真实 orchestrator 上必然存在）。本桩是 SimpleNamespace
+    # 假对象，缺该方法 ⇒ 超时一旦发生就 AttributeError（实测 2 个用例全红）。
+    # 台账与 timebox 行为无关，这里桩成 no-op。
+    f._pending_review_add = lambda *a, **k: None
     return f
 
 

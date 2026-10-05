@@ -2,10 +2,125 @@
 """批量摸底修复的单元测试（ffuf stdout 回退 / katana 解析 / ToolGov 降级消噪 / OOB 缺失短路 / nuclei 超时配置）。"""
 import asyncio
 
+import pytest
+
 from vulnclaw.modules.vuln_scanner.directory_ffuf import _parse_ffuf_stdout_rows
 from vulnclaw.core.tool_governance import ToolGovernance
 from vulnclaw.core import oob_channel
 from vulnclaw.config.settings import settings
+
+
+# ---------------- 0. 孤儿工具进程治理（2026-09-19） ----------------
+# 注：本机 IDE 注入的 safe-delete 钩子会拦截**真实的进程 kill**（OSError(50)），
+# 所以这里一律用假进程对象验证行为，不真起子进程、不真杀——判据等价且可稳定复现。
+
+
+def test_sandbox_local_kills_process_tree_on_timeout(monkeypatch):
+    """超时路径必须调用进程树清理。
+
+    为什么：`_sandbox_local` 原实现超时只 `wait_for` 取消等待、从不 kill
+    ⇒ katana/nuclei/ffuf 在后台继续跑成孤儿（实测 20 个残留，任务管理器可见）。
+    """
+    from vulnclaw.core import tool_registry as _tr
+
+    class _FakeProc:
+        pid = 4242
+        returncode = -1
+
+        def kill(self):  # pragma: no cover - 由 _kill_process_tree 内部调用
+            pass
+
+        async def communicate(self, *a, **k):
+            # 直接抛 TimeoutError（而非等 wait_for 取消）→ 协程被正式 await，无未等待警告
+            raise asyncio.TimeoutError
+
+        async def wait(self):
+            return -1
+
+    class _FakeAsyncio:
+        """只替换 tool_registry 模块内的 asyncio 引用，不动全局模块。"""
+
+        TimeoutError = asyncio.TimeoutError
+        CancelledError = asyncio.CancelledError
+        subprocess = asyncio.subprocess
+
+        @staticmethod
+        async def create_subprocess_exec(*a, **k):
+            return _FakeProc()
+
+        @staticmethod
+        async def wait_for(coro, timeout):
+            raise asyncio.TimeoutError
+
+    killed = []
+
+    async def _fake_kill_tree(proc, tool_name=""):
+        killed.append(getattr(proc, "pid", None))
+
+    monkeypatch.setattr(_tr, "asyncio", _FakeAsyncio)
+    monkeypatch.setattr(_tr, "_kill_process_tree", _fake_kill_tree)
+
+    import pytest
+
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.new_event_loop().run_until_complete(
+            _tr._sandbox_local(["dummy-tool"], 1, None)
+        )
+    assert killed == [4242], "超时必须先清理进程树再抛错，否则工具会变成孤儿进程"
+
+
+def test_reap_orphan_tools_kills_only_dead_parent_subprocesses(monkeypatch, tmp_path):
+    """启动清理的安全边界：只杀**已声明工具**中"父进程已消失"的残留进程。
+
+    判据（2026-09-19 二次修正）：按"已声明工具名"匹配，而非"exe 在 thirdparty/ 下"——
+    后者会漏掉装在别处的工具（实测 katana 实际位于 `C:\\Users\\<u>\\go\\bin\\katana.exe`，
+    首版清理返回 0 个）。
+
+    - 父进程仍存活（= 正常扫描在跑的工具）→ 跳过；
+    - 非工具进程（系统/用户程序）→ 绝不碰。
+    """
+    import os as _os
+
+    import psutil as _ps
+
+    from vulnclaw.core import tool_registry as _tr
+
+    class _FakeProc:
+        def __init__(self, name, ppid):
+            self.info = {"pid": 1, "name": name, "ppid": ppid}
+            self.killed = False
+
+        def kill(self):
+            self.killed = True
+
+    orphan = _FakeProc("katana.exe", 999999)              # 已声明工具 + 父进程已死 → 杀
+    live_parent = _FakeProc("nuclei.exe", _os.getpid())   # 已声明工具 + 父进程存活 → 跳过
+    nontool = _FakeProc("notepad.exe", 999999)            # 非工具进程 → 绝不碰
+
+    monkeypatch.setattr(
+        _ps, "process_iter", lambda attrs=None: iter([orphan, live_parent, nontool])
+    )
+    monkeypatch.setattr(_ps, "pid_exists", lambda pid: pid == _os.getpid())
+
+    assert _tr.reap_orphan_tools() >= 1
+    assert orphan.killed is True
+    assert live_parent.killed is False, "父进程存活时不得清理（会误杀活跃扫描的工具）"
+    assert nontool.killed is False, "非本项目工具进程绝不碰"
+
+
+def test_install_kill_on_exit_job_is_safe_and_idempotent():
+    """Job Object 安装必须幂等且绝不抛异常（失败静默降级）。
+
+    真实效果（父进程被**硬杀**后子进程被自动带走 = "手动关闭也关得干净"）已由
+    临时验收脚本实测 PASS；本用例守"安全不炸 + 可重复调用"这条底线。
+    """
+    from vulnclaw.core.tool_registry import install_kill_on_exit_job
+
+    first = install_kill_on_exit_job()
+    assert isinstance(first, bool)
+    second = install_kill_on_exit_job()
+    assert isinstance(second, bool)
+    assert second is True or first is False  # 幂等：第二次沿用首次结果
 
 
 # ---------------- 1. ffuf stdout 表格回退解析 ----------------
@@ -72,6 +187,18 @@ def test_oob_skips_itsh_when_binary_missing(monkeypatch):
     async def fake_dnslog(self):
         return None
 
+    async def fake_webhook(self):
+        return None
+
+    # 2026-09-30 修：auto 链自 2026-09-21 起是
+    #   interactsh → **webhook.site** → dnslog → selfhost（见 oob_channel 模块 docstring）。
+    # 当时只桩了 dnslog ⇒ 未桩的 webhook 通道会**真实打 webhook.site API** 并返回 URL，
+    # 于是 `assert out is None` 恒红（实测 `assert 'webhook.site/6647…' is None`），
+    # 且本用例变成**依赖外网**的不确定用例。这里把 webhook/selfhost 一并桩掉：
+    # 本用例要验的是"**itsh 二进制缺失 ⇒ 立即短路、绝不调 run_tool**"（否则走 8s 注册），
+    # 不是"整条链是否可达" —— 后者属于通道自身的连通性测试。
+    monkeypatch.setattr(OOBChannel, "_request_webhook_domain", fake_webhook)
+    monkeypatch.setattr(oob_channel, "_selfhost_loop_active", lambda: False)
     monkeypatch.setattr(oob_channel, "is_channel_down", lambda: False)
     # 复位 interactsh 短期熔断，避免前序用例真实注册失败后短路本用例
     monkeypatch.setattr(oob_channel, "_ITSH_DOWN_UNTIL", 0.0)
@@ -91,4 +218,129 @@ def test_oob_skips_itsh_when_binary_missing(monkeypatch):
 
 # ---------------- 4. nuclei 超时配置 ----------------
 def test_settings_nuclei_run_timeout_default():
-    assert settings.nuclei_run_timeout == 240
+    """断言**字段声明默认值**（240），而不是当前生效值。
+
+    2026-09-19 修：原写法 `settings.nuclei_run_timeout == 240` 断言的是"当前生效值"，
+    于是生产用 `.env` 把它提到 600（nuclei 实测需要更长窗口）后，本用例必然红——
+    那是环境差异，不是回归。改为查 pydantic 字段默认值 + 生效值必须为正整数。
+    """
+    from vulnclaw.config.settings import Settings
+
+    declared = Settings.model_fields["nuclei_run_timeout"].default
+    assert declared == 240
+    assert isinstance(settings.nuclei_run_timeout, int) and settings.nuclei_run_timeout > 0
+
+
+# ---------------- 5. 爬虫：跨爬虫去重 + 深度/广度完整性（2026-09-19） ----------------
+# 背景：一条 recon 里并存多套爬虫（同源 BFS / 迭代探索器 / 兜底 HTTP / 外部 katana）。
+#   · 重复做无用功：各自维护 visited ⇒ 同一页面被不同爬虫重复请求（对目标的额外流量）；
+#   · 覆盖不完整：① 同源爬虫对「带 query 的链接」只记参数、不深入 ⇒ 只能经带参链接
+#     到达的页面永远爬不到；② 迭代探索器把 batch 之外的队尾、以及下一轮队列超出
+#     max_crawl_batch 的部分**静默丢弃**。下面 4 个用例分别钉住这些判据（全部零真实网络）。
+
+
+def test_crawl_key_normalizes_scheme_host_path():
+    """去重键：scheme/host 大小写、fragment、尾斜杠折叠；**query 必须保留**（不同页面）。"""
+    from vulnclaw.modules.recon import crawl_key
+
+    assert crawl_key("HTTPS://T.Example/Path/") == crawl_key("https://t.example/Path")
+    assert crawl_key("https://t.example/a#frag") == "https://t.example/a"
+    assert crawl_key("https://t.example") == "https://t.example/"
+    # query 不同 ⇒ 不同页面，绝不能折叠成同一个键
+    assert crawl_key("https://t.example/a?x=1") != crawl_key("https://t.example/a")
+    # 非 URL 串原样返回（不抛）
+    assert crawl_key("/relative/path") == "/relative/path"
+
+
+@pytest.mark.asyncio
+async def test_same_origin_crawler_follows_query_links(monkeypatch):
+    """带 query 的同源链接必须**入队深入**（原实现只记参数就 continue，覆盖不完整）。"""
+    from vulnclaw.core import utils as _u
+    from vulnclaw.modules import recon as _recon
+
+    fetched = []
+
+    async def _fake_get(url, **kw):
+        fetched.append(url)
+        if url.rstrip("/") == "https://t.example":
+            return 200, '<a href="/a">A</a><a href="/b?q=1">B</a>', {}
+        return 200, "ok", {}
+
+    monkeypatch.setattr(_u, "async_get", _fake_get)
+    reg: set = set()
+    out = await _recon.crawl_same_origin(
+        "https://t.example/", session=None, max_depth=2, max_urls=80, render=False,
+        crawled_by_us=reg,
+    )
+    assert "https://t.example/b?q=1" in fetched, "带 query 的链接没有被深入抓取（覆盖不完整）"
+    assert out.get("https://t.example/b?q=1") == ["q"], "带参链接的参数没有被记录"
+    # 真实抓取过的 URL 必须登记进跨爬虫去重簿（否则后面还会被重复请求）
+    assert _recon.crawl_key("https://t.example/a") in reg
+    assert _recon.crawl_key("https://t.example/b?q=1") in reg
+
+
+@pytest.mark.asyncio
+async def test_iterative_explorer_skips_urls_already_crawled_by_us(monkeypatch):
+    """迭代探索器**不得重复抓取**本仓已抓过的页面（消除多爬虫无用功）。"""
+    from types import SimpleNamespace
+
+    from vulnclaw.ai.v100.phases import phases_recon as pr
+    from vulnclaw.modules.recon import crawl_key as _ck
+
+    calls = []
+
+    async def _fake_get(url, **kw):
+        calls.append(url)
+        return 200, "<html>no links</html>", {}
+
+    monkeypatch.setattr(pr, "async_get", _fake_get)
+    monkeypatch.setattr(pr, "get_safe_concurrency", lambda: 8)
+    reg = {_ck("https://t.example/already")}
+    orch = SimpleNamespace(
+        target="https://t.example/", session=None,
+        _extract_strings_from_json=lambda d: [], _is_likely_id=lambda s: False,
+    )
+    out = await pr._iterative_api_explorer(
+        orch, ["https://t.example/already", "https://t.example/fresh"],
+        max_rounds=1, crawled_by_us=reg,
+    )
+    assert calls == ["https://t.example/fresh"], f"重复抓取了已抓过的页面: {calls}"
+    assert "https://t.example/fresh" in out
+    assert _ck("https://t.example/fresh") in reg, "新抓取的页面未登记（下一轮还会重复）"
+
+
+@pytest.mark.asyncio
+async def test_iterative_explorer_keeps_discovered_beyond_batch(monkeypatch):
+    """fast 档（batch=2）下已发现的 URL **不得**被静默丢弃。
+
+    两处原实现丢弃点：① `batch` 之外的队尾（queue 被 next_queue 整个覆盖）；
+    ② 下一轮队列超出 max_crawl_batch 的部分。这里 batch=2、共 5 个链接、4 轮，
+    原实现只能抓到 2 个，修复后 5 个全部抓到。
+    """
+    from types import SimpleNamespace
+
+    from vulnclaw.ai.v100.phases import phases_recon as pr
+
+    links = "".join(f'<a href="/p{i}">p{i}</a>' for i in range(1, 6))
+    calls = []
+
+    async def _fake_get(url, **kw):
+        calls.append(url)
+        body = links if url.rstrip("/") == "https://t.example" else "<html>leaf</html>"
+        return 200, body, {}
+
+    monkeypatch.setattr(pr, "async_get", _fake_get)
+    monkeypatch.setattr(pr, "get_safe_concurrency", lambda: 8)
+    monkeypatch.setattr(settings, "max_crawl_batch", 2, raising=False)
+    monkeypatch.setattr(settings, "max_iterative_urls", 0, raising=False)
+
+    orch = SimpleNamespace(
+        target="https://t.example/", session=None,
+        _extract_strings_from_json=lambda d: [], _is_likely_id=lambda s: False,
+    )
+    await pr._iterative_api_explorer(
+        orch, ["https://t.example/"], max_rounds=4, crawled_by_us=set(),
+    )
+    got = {u for u in calls if u.rstrip("/") != "https://t.example"}
+    assert got == {f"https://t.example/p{i}" for i in range(1, 6)}, (
+        f"已发现的 URL 被丢弃（原实现把队尾/下一轮队列 cap 掉）: 只抓到 {sorted(got)}")

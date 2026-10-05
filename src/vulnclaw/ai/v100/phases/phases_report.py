@@ -299,8 +299,190 @@ def _build_evidence_chain(vuln: Dict, cap_len: int = 4000) -> List[str]:
     return out
 
 
+async def _late_harvest_burp(self) -> None:
+    """报告前的 Burp 延迟收割（2026-09-21，Burp 能力最大化）。
+
+    为什么必须在报告前**再收一次**：`BURP_CANCEL_ON_FINISH=0` 之后，等待窗口（默认 240s）
+    到点并不会终止 Burp 的 crawl+audit —— 它会在平台继续跑 verify/extras/report 期间**自己跑完**，
+    并把 issue 增量写进扩展桥的 `audit_issues.jsonl`。而 extras 阶段那次收割只覆盖等待窗口内
+    产出的 issue ⇒ 后台跑完的结果**永远进不了报告**（上一轮 `burp_findings=0` 的一半原因在此）。
+    这也正是用户截图里"Burp 任务还在跑、报告里却什么都没有"的机制。
+
+    纯本地增量读：零目标负载、零 Burp 请求。链路 = 桥 JSONL 增量 → 归一化 → scope 过滤
+    （桥写的是**整个 Burp 实例**的 issue 流，含用户手动浏览别的站点产生的，必须剔除）
+    → 与 extras 阶段同一套 `_merge_burp_findings`（双源去重 + 严重级升级 + burp_confirmed）。
+    """
+    if not getattr(self, "burp_available", False) or not getattr(self, "burp_client", None):
+        return
+    # 2026-09-29（修「平台报告漏掉 Burp 的 95% 发现」）：改走 **持久化水位** 收割。
+    # 原实现有两个漏点，叠加后 run5 报告的 `burp_findings=0`（桥里本目标实有 584 条）：
+    #   ① `get_issues_from_bridge` 走 `_read_new_lines` 的**进程内 offset**（单消费者
+    #      语义）——extras 阶段先读走，这里就只能读到 0 条；
+    #   ② `since=self._start_time` 时间窗——Burp 后台 crawl+audit 跨轮产出，这些 issue
+    #      落在「轮次之间的死区」：上轮已结束（无读取者）、下轮窗口又太新，**没人收**
+    #      （实测 584 条里 415 条如此）。
+    # 水位文件落在桥目录，跨进程/跨轮次续收；`_merge_burp_findings` 按 url+type 去重
+    # ⇒ 与 extras 阶段重复调用也不会重复入库（幂等）。
+    self._ingest_burp_bridge(tag="报告前水位收割")
+
+
+def _collect_unreachable_surfaces(self, cap: int = 50) -> Dict:
+    """未覆盖面登记：把"识别到但打不通/进不去"的业务面显式写进报告（2026-09-29 新增）。
+
+    为什么必须有（用户实证）：报告此前只有"引擎×资产"的**调度**覆盖（coverage.json），
+    完全没有"这块业务没测到、原因是卡在登录/风控/超时"的登记 —— 复核方会把
+    「没测到」误读成「没问题」。赏金实战里最常见的恰恰是**业务无法触发**
+    （登录/MFA/邀请制/地区限制/付费墙），这类必须留痕并写清原因。
+
+    数据源＝HTTP 归档（`HTTP_ARCHIVE=1`；默认**只归档候选/异常**：状态 >=400、
+    外部跳转、请求失败/无响应、引擎显式标记）⇒ 天然就是"被拒/打不通"的集合。
+    纯本地读：不发任何请求、不解压；任何异常返回空结构（绝不影响出报告）。
+    分类口径：401/403＝缺会话或权限；429＝被限流；5xx＝服务端错误；0＝无响应（超时/拒连）。
+    """
+    out: Dict = {"counts": {}, "auth_gated": [], "rate_limited": [],
+                 "server_error": [], "no_response": [], "note": "",
+                 "source": "http_archive", "window_start_ts": 0.0}
+    try:
+        import glob as _glob
+        import json as _json
+        from pathlib import Path as _Path
+        from urllib.parse import urlparse as _up
+
+        from vulnclaw.config import PROJECT_CACHE_DIR as _CACHE
+    except Exception:  # noqa: BLE001 - 依赖不可用即放弃该字段（不影响报告其余部分）
+        return out
+    try:
+        since = float(getattr(self, "_start_time", 0) or 0)
+        out["window_start_ts"] = since
+        buckets: Dict[str, Dict[str, Dict]] = {
+            "auth_gated": {}, "rate_limited": {}, "server_error": {}, "no_response": {},
+            # not_found 只计数不列举（404 在 SPA/catch-all 目标上会刷屏，但"有多少"仍是有用信号）
+            "not_found": {},
+        }
+        pat = str(_Path(str(_CACHE)) / "http_archive" / "*.jsonl")
+        for fp in sorted(_glob.glob(pat)):
+            try:
+                with open(fp, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = _json.loads(line)
+                        except Exception:  # noqa: BLE001 - 单行损坏跳过
+                            continue
+                        if not isinstance(rec, dict):
+                            continue
+                        if since and float(rec.get("ts") or 0) < since:
+                            continue          # 只登记**本次扫描窗口**内的
+                        _url = str(rec.get("url") or "")
+                        if not _url.lower().startswith(("http://", "https://")):
+                            continue
+                        try:
+                            _status = int(rec.get("status") or 0)
+                        except Exception:  # noqa: BLE001 - 状态异常按"无响应"处理
+                            _status = 0
+                        _kind = ("auth_gated" if _status in (401, 403)
+                                 else "rate_limited" if _status == 429
+                                 else "server_error" if _status >= 500
+                                 else "not_found" if _status == 404
+                                 else "no_response" if _status == 0 else "")
+                        if not _kind:
+                            continue
+                        _p = _up(_url)
+                        # 去重键＝方法+主机+路径（忽略 query：同一接口不同参数算一个面）
+                        _key = f"{str(rec.get('method') or 'GET').upper()} {_p.scheme}://{_p.netloc}{_p.path}"
+                        _b = buckets[_kind]
+                        if _key not in _b:
+                            _b[_key] = {"endpoint": _key, "url": _url[:300],
+                                        "status": _status,
+                                        "reason": str(rec.get("candidate_reason") or "")[:160]}
+            except Exception:  # noqa: BLE001 - 单个归档文件读失败跳过
+                continue
+        for _kind, _items in buckets.items():
+            out["counts"][_kind] = len(_items)
+            # not_found（404）只留计数：SPA / catch-all 目标会刷屏，逐条列举没有信息量
+            out[_kind] = [] if _kind == "not_found" else list(_items.values())[:cap]
+        out["counts"]["total"] = sum(out["counts"].get(k, 0)
+                                     for k in ("auth_gated", "rate_limited",
+                                               "server_error", "no_response"))
+        if out["counts"]["total"] or out["counts"].get("not_found"):
+            out["note"] = (
+                "下列业务面/接口本轮**未覆盖成功**（被拒/限流/错误/无响应）：auth_gated 多为"
+                "需要登录态或更高权限（含 MFA/邀请制/地区限制），rate_limited 为被目标限流，"
+                "server_error/no_response 为服务端错误或网络不可达；not_found 只给**计数**"
+                "（404 数量，供 SPA/catch-all 目标参考，不逐条列举）。复核时**不要**把它们"
+                "当作『已测且无问题』。数据源＝HTTP 归档（候选/异常请求；不含 200 正常流量）。"
+            )
+        else:
+            out["note"] = ("本次扫描窗口内未观察到被拒/错误类请求"
+                           "（或 HTTP_ARCHIVE 未开启、无候选流量）。")
+    except Exception:  # noqa: BLE001 - 登记失败绝不影响出报告
+        logger.debug("[report] 未覆盖面登记跳过")
+    return out
+
+
+def _build_review_manifest_safe(orch) -> Dict:
+    """构建人工审核清单（`review_manifest`），**任何异常都降级为空清单**。
+
+    2026-10-03 新增。此前该字段全仓无人写入 ⇒ HTML 报告永远显示
+    "✅ 无可疑线索，无需人工审核"（虚假安全感）。
+
+    纪律：本函数在**报告生成的 dict 字面量里**被调用，属收尾路径——
+    线索导出失败（目录无权限、context 缺失、字段异常）**绝不能中断出报告**，
+    故全段 fail-safe；失败时返回 `{"total_clues": 0, "clues": []}`（等价于旧行为）。
+    """
+    empty = {"total_clues": 0, "clues": []}
+    try:
+        from vulnclaw.core.review_exporter import export_review_manifest
+        ctx = getattr(orch, "context", None)
+        if ctx is None:
+            return empty
+        import os
+
+        from vulnclaw.config import PROJECT_CACHE_DIR
+        out_dir = os.path.join(PROJECT_CACHE_DIR, "reports", "review_clues")
+        target = str(getattr(orch, "target", "") or "")
+        manifest = export_review_manifest(ctx, out_dir, target)
+        return manifest if isinstance(manifest, dict) else empty
+    except Exception as exc:  # noqa: BLE001 - 线索导出绝不影响出报告
+        from vulnclaw.core.logger import logger
+        logger.warning(f"[report] 人工审核清单构建失败（报告其余部分不受影响）: {exc}")
+        return empty
+
+
 async def _generate_report(self) -> Dict:
     from vulnclaw.core.scanner import get_engine_inventory
+
+    # 2026-09-21（Burp 能力最大化，用户决策）：**报告前延迟收割**。
+    # 必须在下面的"合规模式过滤"之前调用：这样晚到的 Burp issue 与 extras 阶段收的
+    # issue 走完全相同的后处理（合规清单过滤 / CWE 注入 / 严重级排序 / sigma 分档）。
+    try:
+        await _late_harvest_burp(self)
+    except Exception as _exc:  # noqa: BLE001 - 收割失败绝不影响出报告
+        logger.debug(f"[Burp] 报告前延迟收割跳过: {_exc}")
+
+    # ===== HackerOne 合规模式（2026-09-20，**默认开**：COMPLIANCE_MODE=0 可关）=====
+    # 依据官方「核心不合格发现」清单，把**不计奖金**的类别移出报告：
+    #   TLS/证书/传输加固、安全响应头、SPF/DKIM/DMARC/DNSSEC、Cookie 属性、速率限制类、
+    #   版本/指纹披露、错误信息泄露、无影响的 CORS、开放重定向、CSV 注入、自 XSS、
+    #   点击劫持/Tabnabbing、内容伪造/文本注入、断链劫持、无敏感操作的 CSRF、robots 类、
+    #   以及**需危险测试**类（DoS/社工）。
+    #   ⇒ 报告只留"可提交"的漏洞，避免 note 级噪声淹没真结果；原始数据不丢，
+    #     被过滤项写入 compliance_filtered 供人工复核（不计奖金≠无害）。
+    try:
+        from vulnclaw.core.finding_schema import split_core_ineligible
+
+        _kept, _dropped, _by_cat = split_core_ineligible(self.findings)
+        if _dropped:
+            logger.info(
+                f"🛡️ [合规模式] 按 HackerOne 核心不合格清单过滤 {len(_dropped)} 条（不计奖金）: "
+                + ", ".join(f"{k}×{v}" for k, v in sorted(_by_cat.items(), key=lambda x: -x[1])[:8])
+            )
+            self.findings = _kept
+            self._compliance_filtered = _dropped
+    except Exception as _exc:  # noqa: BLE001 - 合规过滤异常绝不影响报告
+        logger.debug(f"[合规模式] 过滤跳过: {_exc}")
 
     elapsed = int(time.time() - self._start_time)
     severity_count = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Info": 0}
@@ -346,7 +528,7 @@ async def _generate_report(self) -> Dict:
     findings_ordered = [v for _i, v in ordered]
     # D3: 证据链合并 + sigma 分档注入（可控开关，默认开）
     sigma_stats: Dict = {}
-    if getattr(settings, "report_sigma_enable", True):
+    if settings.report_sigma_enable:
         for _v in findings_ordered:
             _sc, _bucket = _sigma_score(_v)
             _v["sigma_score"] = _sc
@@ -354,6 +536,13 @@ async def _generate_report(self) -> Dict:
             _v.setdefault("evidence_chain", _build_evidence_chain(_v))
             sigma_stats[_bucket] = sigma_stats.get(_bucket, 0) + 1
     cross_confirmed_count = sum(1 for v in self.findings if v.get("cross_confirmed"))
+    # 2026-09-21：待复核台账总览（用户："难以判定或存疑的统一记录在报告里，方便 AI agent 再次验证"）
+    try:
+        from vulnclaw.core.pending_review import summarize as _pr_summarize
+
+        _pending_review_summary = _pr_summarize(list(getattr(self, "_pending_review", []) or []))
+    except Exception:  # noqa: BLE001 - 总览失败绝不影响出报告
+        _pending_review_summary = {}
 
     rate_stats = await self.get_rate_stats_cached()
     filter_stats = self.local_filter.get_stats()
@@ -361,6 +550,50 @@ async def _generate_report(self) -> Dict:
     queue_stats = self.task_queue.get_stats()
     balancer_stats = self.balancer.get_stats()
     model_stats = await self.get_model_stats_cached()
+    # 2026-09-29（成本口径修正）：`model_stats.per_model` 来自 `_select_model` —— 每次
+    # **选中模型**就 +1，含重试/降级/被本地预筛拦下的那些，**不是真实计费调用**
+    # （实测 run5 报告 1254 次 vs 真实 API 调用 97 次 ⇒ 差 ~13 倍，会让人误判成本）。
+    # 这里补 `ai_token_ledger`：**本次扫描窗口内**的真实调用数与 token，
+    # 来源＝UsageLedger 台账（埋点单点在 ai/core.py，落盘 metrics/usage.jsonl）。
+    ai_token_ledger: Dict = {}
+    try:
+        from vulnclaw.core_modules.metrics import UsageLedger
+
+        _since = time.strftime('%Y-%m-%dT%H:%M:%S',
+                               time.localtime(float(self._start_time)))
+        _rows = [r for r in UsageLedger.rows() if str(r.get('ts') or '') >= _since]
+        _by_model: Dict = {}
+        _by_site: Dict = {}
+        _tp = _tc = 0
+        for _r in _rows:
+            _p = int(_r.get('prompt_tokens') or 0)
+            _c = int(_r.get('completion_tokens') or 0)
+            _tp += _p
+            _tc += _c
+            for _bucket, _key in (
+                (_by_model, f"{_r.get('provider') or ''}/{_r.get('model') or ''}"),
+                (_by_site, str(_r.get('site') or '(unknown)')),
+            ):
+                _a = _bucket.setdefault(
+                    _key, {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
+                _a["calls"] += 1
+                _a["prompt_tokens"] += _p
+                _a["completion_tokens"] += _c
+        ai_token_ledger = {
+            "calls": len(_rows),
+            "prompt_tokens": _tp,
+            "completion_tokens": _tc,
+            "total_tokens": _tp + _tc,
+            "by_model": _by_model,
+            "by_site": _by_site,
+            "note": ("**真实** AI 调用数与 token 台账（metrics/usage.jsonl，本次扫描窗口内）。"
+                     "同级的 ai_model_usage/per_model 是**选模型次数**（含重试/降级/被本地预筛"
+                     "拦下的），不是计费调用数——估成本请用本字段。"),
+        }
+    except Exception as _exc:  # noqa: BLE001 - 台账注入失败绝不影响出报告
+        logger.debug(f"[report] AI 用量台账注入跳过: {_exc}")
+    # 2026-09-29：未覆盖面登记（此前报告完全没有"没测到哪、为什么"的字段）
+    unreachable_surfaces = _collect_unreachable_surfaces(self)
     engine_inventory = get_engine_inventory()
     # T12：本次扫描实际用到的 prompt 版本（key+version），落报告顶部元数据，
     # 失败静默降级为空列表，绝不让审计字段缺失打断报告生成。
@@ -392,6 +625,31 @@ async def _generate_report(self) -> Dict:
         "vulnerabilities": findings_ordered,
         "severity_stats": severity_count,
         "pending_review": list(getattr(self, "_pending_review", []) or []),
+        # 2026-09-21 用户需求："难以判定或存疑的统一记录在报告里，方便 AI agent 再次验证"。
+        # `pending_review` = 规范化台账明细（原因枚举 + hint + 最小复现上下文）；
+        # 这里再给一个**总览**，复核方先看分布再决定读哪条（明细结构见 core/pending_review.py）。
+        "pending_review_summary": _pending_review_summary,
+        # 2026-09-29：合规过滤台账进报告（此前只落在 `self._compliance_filtered` 未落盘
+        # ⇒ 被过滤项在报告里完全无痕，用户侧表现为"看平台说没洞、看 Burp 一堆"）。
+        # 该过滤器默认关（REPORT_INELIGIBLE_FILTER=0），开启时才非空；明细瘦身到前 200 条。
+        "compliance_filtered_count": len(getattr(self, "_compliance_filtered", []) or []),
+        "compliance_filtered": [
+            {
+                "type": str(_cf.get("type") or ""),
+                "url": str(_cf.get("url") or "")[:300],
+                "severity": str(_cf.get("severity") or ""),
+                "source": str(_cf.get("source") or ""),
+                "ineligible_category": str(_cf.get("ineligible_category") or ""),
+                "ineligible_reason": str(_cf.get("ineligible_reason") or "")[:200],
+            }
+            for _cf in (getattr(self, "_compliance_filtered", []) or [])[:200]
+            if isinstance(_cf, dict)
+        ],
+        "needs_review_note": (
+            "本报告含扫描器自身判不准的条目：既未确认成洞、也未确认误报（引擎超时/阶段超时/"
+            "OOB 无回调/合规拦截/catch-all 抑制/疑似型）。每条带 reason/hint/复现命令，"
+            "供人工或 AI agent 二次验证；明细同目录 needs_review_*.md / .jsonl。"
+        ),
         # 轨道2 2.2: 双引擎交叉确认统计
         "cross_confirmed_count": cross_confirmed_count,
         # 轨道2 2.3: 按 CWE 去重的修复建议（报告 Remediation 段）
@@ -405,9 +663,27 @@ async def _generate_report(self) -> Dict:
         "found_dirs": self._recon_brief.get("found_dirs", []),
         "burp_params": self._recon_brief.get("burp_params", []),
         "burp_cookies": bool(self._recon_brief.get("burp_cookies")),
+        # 2026-10-03接`review_manifest`（此前是**死字段**）。
+        # 缺陷：HTML 模板 `core/report_generator.py:1136` 读 `report_data.get('review_manifest')`
+        # 渲染"人工审核线索"区块，而**全仓 0 处写入该键** ⇒ 报告**永远**显示
+        # "✅ 无可疑线索，无需人工审核"（`report_generator.py:1137-1138`的空分支）
+        # ⇒ **虚假安全感**：扫描期间收集的待人工确认线索一条都不会出现在报告里。
+        # 数据源一直都在：`core/context.py` 的 `ScanContext.review_clues`
+        # （`orchestrator.py:128 self.context = get_scan_context()`），
+        # 导出函数 `core/review_exporter.py::export_review_manifest` 也早已修好
+        # （2026-09-17 事故：它此前调 async 方法拿到 coroutine，任何接线都会立刻崩），
+        # 但**全项目零调用**（`ai/v100/handoff.py:29` 注释亦记录此事实）。
+        # 落盘目录用**专用子目录** `reports/review_clues/`，避免 json/html 片段
+        # 混进报告根目录（那里会被"按 mtime 找最新报告"的逻辑扫到）。
+        "review_manifest": _build_review_manifest_safe(self),
         "burp_tokens": bool(self._recon_brief.get("burp_tokens")),
         "collaborator_domain": self._collaborator_domain,
         "ai_model_usage": model_stats,
+        # 2026-09-29：`ai_model_usage` 是**选模型次数**（口径见其 note）；真实成本看下面这个。
+        "ai_token_ledger": ai_token_ledger,
+        # 2026-09-29：未覆盖面登记——"识别到但打不通/进不去"的业务面（含 401/403 缺会话、
+        # 429 限流、5xx、无响应），避免复核方把"没测到"误读成"没问题"。
+        "unreachable_business_surfaces": unreachable_surfaces,
         "sigma_stats": sigma_stats,
         "performance": {
             "rate_limiter": rate_stats,
@@ -442,7 +718,9 @@ async def _generate_report(self) -> Dict:
     logger.info(f"      Cache poisoning: {self._cache_poison_findings}")
     other = len(self.findings) - self._nuclei_findings - self._idor_findings - self._cred_findings - self._burp_findings - self._business_findings - self._api_version_findings - self._smuggling_findings - self._http2_ws_findings - self._cache_poison_findings
     logger.info(f"      Other engines: {other}")
-    logger.info("   🤖 AI模型调用统计:")
+    # 2026-09-29：改标签 —— 原写"AI模型调用统计"会让人把它当真实调用数（实测差 ~13 倍）
+    logger.info("   🤖 AI 模型*选中*次数（含重试/降级/被本地预筛拦下；"
+                "真实调用与 token 见报告 ai_token_ledger）:")
     for model, count in model_stats.get('per_model', {}).items():
         failures = model_stats.get('failures', {}).get(model, 0)
         logger.info(f"      {model}: {count} 次（失败: {failures}）")

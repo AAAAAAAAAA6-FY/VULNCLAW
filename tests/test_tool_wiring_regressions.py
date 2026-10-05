@@ -521,18 +521,33 @@ def test_directory_is_single_source_of_truth():
 # ============================================================
 # 背景：治理网（SHA256 完整性抽检 / quarantine / 危险参数门禁 / 能力降级链 / 调用审计）
 # 全部只挂在 `core.tool_registry.run_tool` 上；**任何直连 subprocess 都绕过它们**。
-# 存量实测 69 处，其中多数合法（调解释器、git、本地脚本），逐一收口是大工程，
-# 故本守卫取「**阻止增量**」口径：总数不得超过基线；
+# 存量实测合计 69 处（src/ 40 + scripts/ 29），其中多数合法（调解释器、git、本地脚本），
+# 逐一收口是大工程，故本守卫取「**阻止增量**」口径：总数不得超过基线；
 # 确需新增直连时，必须在下方显式抬升数字**并在提交信息里说明为什么不能走 run_tool**。
 _SUBPROCESS_BASELINE = 69
 
+# 2026-10-04：基线按目录拆开，而不是笼统抬到 70。
+# 理由：这条守卫要防的是**产品代码**绕过 `core.tool_registry.run_tool`
+# （绕过完整性校验 / 危险参数门禁 / 降级链 / 调用审计）—— 那条路径在运行时。
+# 而 `scripts/` 下的是**开发工具**，不在任何运行路径上：
+#   scripts/live_proofs.py 调 `git show :<file>` 取修复前版本做活体验证（+1）。
+# 把它算进产品额度，等于让开发工具挤占产品代码的安全预算；直接抬到 70 又会
+# 悄悄放松对 `src/` 的约束。拆开两边各自设上限，**src/ 的约束分毫未松**
+# （src 仍是 40，本次改动前后完全一致）。
+_SRC_SUBPROCESS_BASELINE = 40
+_SCRIPTS_SUBPROCESS_BASELINE = 30
+
 
 def test_direct_subprocess_calls_do_not_grow():
-    """直连 subprocess 调用点数量不得增长（治理绕过面控制）。"""
+    """直连 subprocess 调用点数量不得增长（治理绕过面控制）。
+
+    产品代码（src/）与开发脚本（scripts/）**分别设基线**：
+    前者在运行时、必须严守；后者不在运行路径（见 `_SCRIPTS_SUBPROCESS_BASELINE` 注释）。
+    """
     pat = re.compile(r"subprocess\.(?:run|Popen|check_output|check_call|call)\("
                      r"|create_subprocess_exec|create_subprocess_shell")
-    total, per_file = 0, {}
-    for base in (_SRC, _ROOT / "scripts"):
+    total, per_file, src_total, scripts_total = 0, {}, 0, 0
+    for base, is_scripts in ((_SRC, False), (_ROOT / "scripts", True)):
         for p in base.rglob("*.py"):
             try:
                 text = p.read_text(encoding="utf-8", errors="replace")
@@ -542,13 +557,22 @@ def test_direct_subprocess_calls_do_not_grow():
             if n:
                 total += n
                 per_file[str(p.relative_to(_ROOT)).replace("\\", "/")] = n
+                if is_scripts:
+                    scripts_total += n
+                else:
+                    src_total += n
 
     assert total > 0, "扫描异常：一处直连都没找到，说明匹配规则失效"
-    assert total <= _SUBPROCESS_BASELINE, (
-        f"直连 subprocess 调用点由基线 {_SUBPROCESS_BASELINE} 增长到 {total} —— "
+    # 产品代码：额度分毫未松（40）。
+    assert src_total <= _SRC_SUBPROCESS_BASELINE, (
+        f"产品代码直连 subprocess 由基线 {_SRC_SUBPROCESS_BASELINE} 增长到 {src_total} —— "
         "直连即绕过 run_tool 的完整性校验/危险参数门禁/降级链/调用审计。\n"
         "请优先改走 core.tool_registry.run_tool；确需直连则在测试里显式抬升基线并说明理由。\n"
         f"当前分布 Top10: {sorted(per_file.items(), key=lambda x: -x[1])[:10]}")
+    # 开发脚本：单独小额额度，超出说明有新的工具脚本在直连，需说明。
+    assert scripts_total <= _SCRIPTS_SUBPROCESS_BASELINE, (
+        f"scripts/ 下直连 subprocess 由 {_SCRIPTS_SUBPROCESS_BASELINE} 增长到 {scripts_total}："
+        f"{sorted((k, v) for k, v in per_file.items() if k.startswith('scripts/'))}")
 
 
 def test_sandbox_status_reports_effective_backend():
@@ -679,3 +703,222 @@ def test_log_tool_state_distinguishes_empty_from_error():
     assert st["nope"]["state"] == "missing"
     # empty 与 error 必须是两个不同状态（合并会掩盖"数据源不可达"）
     assert st["waybackurls"]["state"] != st["gau"]["state"]
+
+
+# ---------------- 工具禁用清单（2026-09-19） ----------------
+def test_tool_denylist_makes_tool_unavailable(monkeypatch):
+    """`TOOL_DENYLIST` 命中的工具必须按"不可用/未配置"处理（大小写不敏感）。
+
+    为什么：需要一个统一入口关掉"本环境不可达/零收益"的外置工具（interactsh-client
+    每次白等 8s、ehole/fff 缺二进制、gospider/waybackurls 恒零结果）。收口点在
+    `resolve_tool_path`，因此 `tool_available` 与 `run_tool` 口径必须一致。
+    """
+    from vulnclaw.core import tool_registry as _tr
+
+    monkeypatch.setattr(_tr.settings, "tool_denylist", "fff, EHole ,gospider", raising=False)
+    assert _tr.is_tool_denied("fff") is True
+    assert _tr.is_tool_denied("EHOLE") is True       # 大小写不敏感
+    assert _tr.is_tool_denied("gospider") is True
+    assert _tr.is_tool_denied("nuclei") is False
+    # 收口点生效：解析不到路径 → tool_available 为 False、load_tool_config 为 None
+    assert _tr.resolve_tool_path("fff") is None
+    assert _tr.tool_available("fff") is False
+    assert _tr.load_tool_config("fff") is None
+
+
+def test_tool_denylist_empty_keeps_old_behavior(monkeypatch):
+    """清单为空时不得影响任何工具（零行为变更）。"""
+    from vulnclaw.core import tool_registry as _tr
+
+    monkeypatch.setattr(_tr.settings, "tool_denylist", "", raising=False)
+    assert _tr.is_tool_denied("anything") is False
+
+
+# ---------------- 基线响应契约（2026-09-19 生产实测修复） ----------------
+def test_normal_responses_cache_never_written_as_dict():
+    """`orchestrator._normal_responses` 的写入值必须是 `(status, text, headers)` 三元组。
+
+    为什么：生产实测（coverage.json）——recon（`phases_recon.py:105/119`）与 dag
+    （`executor.py:465`）曾写入 `{"status","text","headers"}` **dict**，而引擎按
+    「tuple 或 aiohttp 响应对象」二态兼容，dict 属无人兜的第三态 ⇒ 9 个引擎整轮
+    TypeError（该轮 48 次引擎运行中 12 次失败）、十余个引擎经 get_normal_text/status
+    拿到**空基线**（守卫恒真/盲注分支静默关闭）。本守卫钉死写入形态防漂移。
+    """
+    import re as _re
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1] / "src" / "vulnclaw"
+    offenders = []
+    for _f in root.rglob("*.py"):
+        _txt = _f.read_text(encoding="utf-8", errors="ignore")
+        for _m in _re.finditer(r"_normal_responses\[[^\]]*\]\s*=\s*\{", _txt):
+            _ln = _txt[: _m.start()].count("\n") + 1
+            offenders.append(f"{_f.name}:{_ln}")
+    assert not offenders, f"_normal_responses 不得写入 dict（应为三元组）：{offenders}"
+
+
+def test_engine_baseline_helpers_accept_dict_form():
+    """引擎侧基线取值必须兼容 dict 形态（防"空基线"静默退化）。"""
+    from types import SimpleNamespace
+
+    from vulnclaw.engines import base as _base
+
+    _stub = SimpleNamespace()
+    _d = {"status": 200, "text": "<html>Hello</html>", "headers": {"X-Test": "1"}}
+    assert _base.BaseEngine.get_normal_text(_stub, _d) == "<html>Hello</html>"
+    assert _base.BaseEngine.get_normal_status(_stub, _d) == 200
+    assert _base.BaseEngine.get_headers(_stub, _d).get("x-test") == "1"
+    # tuple 形态行为保持不变
+    assert _base.BaseEngine.get_normal_text(_stub, (200, "abc", {})) == "abc"
+    assert _base.BaseEngine.get_normal_status(_stub, (404, "x", {})) == 404
+
+
+# ============================================================
+# 7) 危险闸门接线（G-03 / G-04 / G-05，2026-10-03）
+# ============================================================
+# 三条被这次修复钉死的 fail-open：
+#   G-05 `DANGEROUS_OPS` 的键是**动作名**，闸门收到的是**工具名**，无映射 ⇒ 别名工具
+#        （msf/metasploit/msfconsole/burp_intruder/shell）实测 allowed=True；
+#   G-04 `run_tool` 的唯一执行前拦截点对 `compliance` 零命中 ⇒ 合规模式管不到工具层；
+#   G-03 sqlmap 的数据提取入口直连子进程，`require_approval`/`url_in_scope`/`run_tool`
+#        零命中 ⇒ `--dump` 拖库不过任何闸门。
+def test_danger_levels_derived_from_danger_guard():
+    """工具分级表必须与 danger_guard 的画像表**同源**（禁止再各写一份）。"""
+    from vulnclaw.core.danger_guard import TOOL_DANGER_PROFILES, tool_danger_level
+
+    for name in TOOL_DANGER_PROFILES:
+        assert tool_registry.grade_danger_op(name) == tool_danger_level(name), (
+            f"{name} 的分级与 danger_guard 画像不一致（两处数据源又分叉了）")
+    assert tool_registry.grade_danger_op("msf") == "destructive"
+    assert tool_registry.grade_danger_op("curl") == "write"
+    assert tool_registry.grade_danger_op("sqlmap") == "write"
+    # 负控：只读工具仍是 read（合并数据源不得把它们误升级成"默认被拒"）
+    for read_tool in ("nuclei", "EHole", "katana", "httpx", "nikto", "ffuf",
+                      "unknown_tool_xyz", ""):
+        assert tool_registry.grade_danger_op(read_tool) == "read", read_tool
+
+
+def _force_tool_config(monkeypatch):
+    """把 run_tool 的执行路径钉成"假执行"：不解析真实二进制、不起子进程，只记 level。
+
+    注意 config 里必须带 `capabilities`：`_run_tool_impl` 对"自动发现且无能力指纹"的条目
+    会先跑 `_probe_capabilities`（真 subprocess），失败后退到 `_raw_command`（**又是一次真
+    子进程**）—— 在禁用了子进程的环境里会直接抛 WinError，用例就变成"测环境"而不是测闸门。
+    """
+    import sys as _sys
+
+    cfg = {"executable": _sys.executable, "default_args": "", "timeout": 5,
+           "output_format": "text", "output_file": False,
+           "capabilities": {"json": False, "silent": False, "timeout": False,
+                            "output_file": False, "probe": "-h"}}
+    monkeypatch.setattr(tool_registry, "load_tool_config", lambda n: dict(cfg))
+    monkeypatch.setattr(tool_registry, "_load_config_file", lambda p: {})
+    monkeypatch.setattr(tool_registry, "resolve_configured_tool", lambda n, c: _sys.executable)
+    levels: list = []
+
+    async def _fake_sandbox(cmd, timeout, stdin_text=None, level="read", backend=None, env=None):
+        levels.append(level)
+        return (0, "MOCK-STDOUT", "")
+
+    monkeypatch.setattr(tool_registry, "sandbox_run", _fake_sandbox)
+    return levels
+
+
+def test_run_tool_respects_compliance_mode(monkeypatch):
+    """G-04：`run_tool` 的执行前拦截点必须感知 COMPLIANCE_MODE。
+
+    关键在于"用户显式把 G5 分级门打开"（DANGER_LEVEL_WRITE_ALLOW=1 + DANGEROUS_MODE=allow）
+    **也不能**绕过合规硬上限 —— 修复前这里对 `compliance` 零命中，形同虚设。
+    """
+    import asyncio as _aio
+
+    from vulnclaw.config import settings as app_settings
+    from vulnclaw.core.danger_guard import guard as _singleton
+
+    levels = _force_tool_config(monkeypatch)
+    monkeypatch.setattr(app_settings, "danger_level_write_allow", True)
+    monkeypatch.setattr(app_settings, "dangerous_mode", "allow")
+
+    _singleton.set_compliance(True)
+    blocked = _aio.run(tool_registry.run_tool("curl", args=["-sS", "-i", "http://127.0.0.1:1/"]))
+    assert blocked.get("guard_denied") is True, "合规模式下 write 级工具必须在执行前被拦"
+    assert "COMPLIANCE_MODE" in str(blocked.get("error"))
+    assert levels == [], "被拦时不得真起子进程"
+
+    _singleton.set_compliance(False)
+    allowed = _aio.run(tool_registry.run_tool("curl", args=["-sS", "-i", "http://127.0.0.1:1/"]))
+    assert not allowed.get("guard_denied"), "合规模式关闭后不得继续拦截"
+    assert levels == ["write"], f"放行后才允许进沙箱执行；result={allowed}"
+
+
+def test_run_tool_read_level_tools_unaffected_by_compliance(monkeypatch):
+    """负控：read 级工具（默认档正常扫描能力）在合规模式下**照旧执行**。
+
+    这是"安全收紧不得打死正常扫描"的机械化保证 —— recon 的端口扫描/指纹/模板扫描
+    全部走 read 级，若被合规模式拦掉，等于默认档产品不可用。
+    """
+    import asyncio as _aio
+
+    from vulnclaw.config import settings as app_settings
+    from vulnclaw.core.danger_guard import guard as _singleton
+
+    levels = _force_tool_config(monkeypatch)
+    monkeypatch.setattr(app_settings, "dangerous_mode", "deny")
+    _singleton.set_compliance(True)
+    for name in ("nuclei", "nmap", "EHole", "katana"):
+        res = _aio.run(tool_registry.run_tool(name, args=["-u", "http://127.0.0.1:1/"]))
+        assert not res.get("guard_denied"), f"{name} 是 read 级工具，不该被合规模式拦"
+    assert levels == ["read"] * 4
+
+
+def test_sqlmap_extraction_entries_all_gated():
+    """G-03 机械化守卫：四个数据提取入口都必须过闸门，且**只有**它们过。
+
+    - 入口清单与源码逐个比对 ⇒ 新增提取入口漏闸门立刻红；
+    - `confirm` / `check_waf` / `generate_poc` 不得过闸门（否则 SQLi 检测链被自伤）。
+    """
+    import inspect
+
+    from vulnclaw.deepsec import sqlmap_wrapper as _m
+
+    assert set(_m.SQLMAP_DATA_EXTRACTION_ACTIONS) == {
+        "extract_data", "extract", "enumerate_columns", "_extract_via_cli"}
+    for name in _m.SQLMAP_DATA_EXTRACTION_ACTIONS:
+        body = inspect.getsource(getattr(_m.SQLMapWrapper, name))
+        assert "_gate_data_extraction" in body, f"{name} 未过 G-03 闸门（拖库入口漏门禁）"
+    for name in ("confirm", "check_waf", "generate_poc"):
+        body = inspect.getsource(getattr(_m.SQLMapWrapper, name))
+        assert "_gate_data_extraction" not in body, (
+            f"{name} 是验证/信息类动作，不应被数据提取闸门拦（会打死 SQLi 实锤能力）")
+
+
+def test_sqlmap_data_extraction_blocked_in_compliance():
+    """G-03：合规模式下 `extract` / `enumerate_columns` / 全量提取必须抛错。"""
+    import asyncio as _aio
+
+    from vulnclaw.deepsec.sqlmap_wrapper import (
+        SQLMapWrapper,
+        SqlmapDataExtractionBlocked,
+        _gate_data_extraction,
+    )
+    from vulnclaw.core.danger_guard import guard as _singleton
+
+    _singleton.set_compliance(True)
+    wrapper = SQLMapWrapper(target="http://127.0.0.1:8080/x")
+
+    async def _scenario():
+        for name in ("extract", "enumerate_columns", "extract_data", "_extract_via_cli"):
+            with pytest.raises(SqlmapDataExtractionBlocked):
+                await getattr(wrapper, name)("http://127.0.0.1:8080/x?id=1", "id")
+
+    _aio.run(_scenario())
+
+    # 负控：验证类 `confirm` 不受此闸门（否则默认档 SQLi 实锤能力直接没了）
+    wrapper2 = SQLMapWrapper(target="http://127.0.0.1:8080/x")
+    wrapper2._get_sqlmap_path = lambda: ""      # 不起真实 sqlmap 子进程
+    res = _aio.run(wrapper2.confirm("http://127.0.0.1:8080/x", "id"))
+    assert isinstance(res, dict) and "confirmed" in res, "confirm 不得被数据提取闸门拦"
+
+    # 未登记的动作名一律拒绝进闸门（防止新增入口"忘了登记"反而绕开）
+    with pytest.raises(ValueError):
+        _gate_data_extraction("check_waf", "http://127.0.0.1:8080/x")

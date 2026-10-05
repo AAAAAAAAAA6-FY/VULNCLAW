@@ -227,7 +227,7 @@ class RateLimitEngine(BaseEngine):
     description = "登录接口爆破/速率限制缺失检测（需人工复核）"
 
     LOGIN_PATHS = ["/login", "/signin", "/api/login", "/user/login", "/auth/login", "/account/login"]
-    MAX_ATTEMPTS = 5
+    MAX_ATTEMPTS = settings.logic_leak_max_attempts
     LOCKOUT_HINTS = re.compile(
         r"(?i)(rate\s*limit|too\s*many\s*attempts|account\s*locked|temporarily\s*lock|"
         r"brute\s*force|短信?发送过.{0,4}频繁|请求过.{0,4}频繁|captcha|验证码)",

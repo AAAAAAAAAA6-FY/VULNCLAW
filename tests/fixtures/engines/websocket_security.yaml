@@ -38,3 +38,21 @@ cases:
       /app-safe:
         status: 200
         body: "<html><body>ok</body></html>"
+
+  # ---------- 2026-09-29 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：websocket_security 3 个
+  # type 分支仅 2 个正例）------ 覆盖「websocket_cleartext」（明文 ws:// 未强制 TLS）。
+  # 引擎仅在 target scheme=https 时跑 _probe_cleartext（websocket_security.py:79-92），
+  # 故 target 必须为 https；mock 用 ws_accept 动态计算 RFC6455 Accept 头使握手校验通过。
+  # 注：`websocket_message_echo` 由 session.ws_connect() 真实 WS 连接产出，benchmark 传
+  # session=None 且仅打桩 async_get，无存活 echo 服务端 ⇒ 暂不可 fixture 化（见汇报）。
+  - id: websocket_cleartext_ws_accepted
+    method: scan
+    expect: positive
+    target: https://127.0.0.1:8080
+    responses:
+      /chat:
+        status: 101
+        body: ""
+        ws_accept: true
+    evidence_contains: "明文 ws://"
+    reproduction: "fixture 复现（离线 mock）：HTTPS 站点明文 ws://127.0.0.1:8080/chat 升级成功（101）→ 命中「WebSocket 明文传输（ws:// 未强制 TLS）」"

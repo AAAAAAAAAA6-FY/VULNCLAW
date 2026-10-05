@@ -2,7 +2,7 @@
 # evidence_contains / reproduction 为深度统计口径字段：
 #   evidence_contains = finding.evidence 必含的关键标记；
 #   reproduction = 一行复现说明 / curl 命令（组 E 统计脚本读取，缺失容忍为 0）。
-module: vulnclaw.engines.web_engines
+module: vulnclaw.engines.web_injection_engines
 class: CMDIEngine
 engine: cmdi
 

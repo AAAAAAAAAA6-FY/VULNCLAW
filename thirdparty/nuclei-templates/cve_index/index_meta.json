@@ -1,0 +1,12 @@
+{
+  "built_at": "2026-09-24 22:10:10",
+  "source": "C:\\Users\\39624\\Desktop\\pentest_platform\\thirdparty\\nuclei-templates\\cves.json",
+  "count": 4320,
+  "by_severity": {
+    "medium": 1637,
+    "critical": 1493,
+    "high": 1175,
+    "low": 15
+  },
+  "components": 4551
+}

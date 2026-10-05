@@ -3,7 +3,7 @@
 #   按 SENSITIVE_PATHS 依次 GET（默认前 50 个），跳过 404；命中其一即：
 #     - 响应含目录列表特征(DIRECTORY_LISTING_INDICATORS) → 目录遍历泄露；
 #     - 否则 _extract_sensitive_data 命中密钥/凭据正则 → 信息泄露。
-module: vulnclaw.engines.input_engines
+module: vulnclaw.engines.input_content_engines
 class: InfoLeakEngine
 engine: info_leak
 
@@ -79,3 +79,164 @@ cases:
       /.git/config:
         status: 404
         body: '{"status":404}'
+
+  # ===== 2026-09-30 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：info_leak 5 个 type
+  # 分支仅 3 个正例）=====
+  # 引擎判定顺序（InfoLeakEngine.scan）：先遍历 SENSITIVE_PATHS 判路径型分支，
+  # 最后对 target 取一次响应头跑 _check_header_leaks。故响应头类正例只需 key "/"
+  # （会同时命中路径循环与 target），正文做成"良性"以免附带路径型 finding。
+
+  - id: x_powered_by_leak
+    method: scan
+    expect: positive
+    # 覆盖"X-Powered-By 头泄露技术栈"分支（_check_header_leaks）
+    target: http://127.0.0.1:8080
+    responses:
+      /:
+        status: 200
+        body: "<html><body>welcome to our site</body></html>"
+        headers:
+          X-Powered-By: "PHP/7.4.33"
+    evidence_contains: "X-Powered-By"
+    reproduction: "curl -sI 'http://127.0.0.1:8080/'  # 响应头暴露 X-Powered-By: PHP/7.4.33 → 技术栈泄露"
+
+  - id: aspnet_version_leak
+    method: scan
+    expect: positive
+    # 覆盖"ASP.NET 版本泄露"分支
+    target: http://127.0.0.1:8080
+    responses:
+      /:
+        status: 200
+        body: "<html><body>welcome to our site</body></html>"
+        headers:
+          X-AspNet-Version: "4.0.30319"
+    evidence_contains: "X-AspNet-Version"
+    reproduction: "curl -sI 'http://127.0.0.1:8080/'  # 响应头暴露 X-AspNet-Version: 4.0.30319 → ASP.NET 版本泄露"
+
+  - id: aspnet_mvc_version_leak
+    method: scan
+    expect: positive
+    # 覆盖"ASP.NET MVC 版本泄露"分支
+    target: http://127.0.0.1:8080
+    responses:
+      /:
+        status: 200
+        body: "<html><body>welcome to our site</body></html>"
+        headers:
+          X-AspNetMvc-Version: "5.2"
+    evidence_contains: "X-AspNetMvc-Version"
+    reproduction: "curl -sI 'http://127.0.0.1:8080/'  # 响应头暴露 X-AspNetMvc-Version: 5.2 → MVC 版本泄露"
+
+  - id: x_generator_leak
+    method: scan
+    expect: positive
+    # 覆盖"X-Generator 头泄露技术信息"分支
+    target: http://127.0.0.1:8080
+    responses:
+      /:
+        status: 200
+        body: "<html><body>welcome to our site</body></html>"
+        headers:
+          X-Generator: "Drupal 9 (https://www.drupal.org)"
+    evidence_contains: "X-Generator"
+    reproduction: "curl -sI 'http://127.0.0.1:8080/'  # 响应头暴露 X-Generator: Drupal 9 → CMS 指纹泄露"
+
+  - id: git_repo_head_exposed
+    method: scan
+    expect: positive
+    # 覆盖"Git 仓库泄露: {path}"分支（'.git' in path 且正文含 ref:/commit；
+    # 注意正文**不能**含敏感数据正则命中项，否则会先被"敏感信息泄露"分支 continue 掉）
+    target: http://127.0.0.1:8080
+    responses:
+      /.git/HEAD:
+        status: 200
+        body: "ref: refs/heads/main\n"
+    evidence_contains: "Git 文件可访问"
+    reproduction: "curl -s 'http://127.0.0.1:8080/.git/HEAD'  # 返回 ref: refs/heads/main → .git 目录可下载源码"
+
+  - id: env_file_keywords_exposed
+    method: scan
+    expect: positive
+    # 覆盖"环境变量泄露: {path}"分支（'.env' in path 且正文含 DB_/API_/SECRET/KEY/PASSWORD；
+    # 正文刻意不含任何敏感数据正则可命中项，隔离于"敏感信息泄露"分支）
+    target: http://127.0.0.1:8080
+    responses:
+      /.env:
+        status: 200
+        body: |
+          APP_NAME=shop
+          APP_DEBUG=false
+          DB_HOST=db.internal
+          DB_PASSWORD=hunter2
+          API_SECRET=abc123
+    evidence_contains: "环境配置文件可访问"
+    reproduction: "curl -s 'http://127.0.0.1:8080/.env'  # 返回 DB_/API_/SECRET 等环境配置 → 配置与口令泄露"
+
+  - id: log_file_exposed
+    method: scan
+    expect: positive
+    # 覆盖"日志文件泄露: {path}"分支：'log' in path 时须过**日志语义门**
+    # （ISO 时间戳 / Apache CLF / Python 或 Java 栈帧），再叠加 error/exception 关键词
+    target: http://127.0.0.1:8080
+    responses:
+      /error.log:
+        status: 200
+        body: |
+          2026-09-30 12:34:56 ERROR [app.core] connection refused
+          Traceback (most recent call last):
+            File "main.py", line 12, in <module>
+    evidence_contains: "日志文件可访问"
+    reproduction: "curl -s 'http://127.0.0.1:8080/error.log'  # 返回带时间戳与栈帧的真实日志行 → 日志文件可访问"
+
+  - id: directory_listing_enabled
+    method: scan
+    expect: positive
+    # 覆盖"目录列表: {path}"分支（_is_directory_listing 命中任一指标即报，且提前 continue）
+    target: http://127.0.0.1:8080
+    responses:
+      /.htaccess:
+        status: 200
+        body: '<html><head><title>Index of /.htaccess</title></head><body><pre><a href="../">Parent Directory</a></pre></body></html>'
+    evidence_contains: "目录列表已开启"
+    reproduction: "curl -s 'http://127.0.0.1:8080/.htaccess'  # 路径以目录列表形式返回（Index of /）→ 目录浏览开启"
+
+  - id: sensitive_db_dsn_and_github_token
+    method: scan
+    expect: positive
+    # 覆盖"敏感信息泄露: {label}"分支中**非 aws_key** 的 label 通道
+    # （database_dsn / github_token / internal_ip 三条正则与 label→severity 映射）
+    target: http://127.0.0.1:8080
+    responses:
+      /config/database.php:
+        status: 200
+        body: |
+          $dsn = "postgresql://user:pass@10.0.0.5:5432/app";
+          $gh  = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    evidence_contains: "github_token"
+    reproduction: "curl -s 'http://127.0.0.1:8080/config/database.php'  # 正文含数据库 DSN / GitHub Token / 内网 IP → 多类凭据泄露"
+
+  # ===== 2026-09-30：「备份文件泄露」死分支已修复并转为可 fixture 化 =====
+  # 原问题：判据要求 path 后缀 ∈ (.bak/.old/.backup/.swp/~) **且** 含 .php/.ini/.conf，
+  #   而 SENSITIVE_PATHS 的备份项只有 /backup.zip、/old.tar.gz、/backup.sql 等
+  #   —— 没有一条同时满足 ⇒ 候选恒为空，该 High 分支从未产出过任何 finding。
+  # 修法（input_engines.py）：分两类判定 —— 源码/配置的备份副本沿用原判据；
+  #   备份归档（.zip/.tar.gz/.tgz/.sql）额外要求响应体具备**备份内容特征**
+  #   （zip 魔数 PK / INSERT INTO / CREATE TABLE / DROP TABLE），避免 SPA catch-all 的
+  #   200 HTML 壳误报 ⇒ 无需改动 SENSITIVE_PATHS，因此**不扰动前 50 项扫描窗口**。
+  - id: info_leak_backup_archive_zip
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      /backup.zip:
+        status: 200
+        body: "PKfake-zip-archive-content-for-fixture"
+    evidence_contains: "备份文件泄露: /backup.zip"
+    reproduction: "curl -s -i 'http://127.0.0.1:8080/backup.zip'  # 200 且正文以 zip 魔数 PK 开头 ⇒ 命中「备份文件泄露: /backup.zip」(High)"
+
+  # 仍未覆盖（**harness 截断，非代码缺陷**）：
+  #   `API 文档泄露: {path}` / `信息文件: {path}`（/robots.txt、/sitemap.xml）：目标路径在
+  #     SENSITIVE_PATHS 里分别位于下标 53+ / 92+（实测 /robots.txt=92、共 99 项），而 benchmark
+  #     用 `scan(target, None)` 调用 ⇒ max_paths 取默认 50 ⇒ 下标 >=50 的路径根本不进扫描；
+  #     真实扫描走 taskgen 的 max_paths 可覆盖。

@@ -9,6 +9,7 @@
 人工审核清单导出模块
 将 ScanContext 中收集的可疑线索导出为 JSON 和 HTML 片段
 """
+import html as html_escape
 import json
 import time
 from pathlib import Path
@@ -29,11 +30,11 @@ def export_review_manifest(scan_context: ScanContext, output_dir: str, target: s
     """
     导出人工审核清单
     """
-    # 2026-09-17 修复（本模块此前**从未成功执行过**）：
-    # `ScanContext.get_review_clues_sorted()` 是 **async**（core/context.py:345），
-    # 而原实现是同步直接调用 → 拿到的是 **coroutine 对象**（truthy），
-    # 于是 `if not clues` 永远不成立，紧接着 `len(clues)` / 迭代 coroutine → TypeError。
-    # 这解释了它为何全项目零调用：任何接线都会立刻崩。
+    # 见 docs/records/incidents/2026-09-17-review-exporter-never-ran.md —— 本模块此前
+    # **从未成功执行过**：`ScanContext.get_review_clues_sorted()` 是 **async**
+    # （core/context.py:345），原实现同步直接调用 ⇒ 拿到 **coroutine 对象**（truthy）
+    # ⇒ `if not clues` 永远不成立，紧接着 `len(clues)` / 迭代 coroutine → TypeError
+    # （这解释了它为何全项目零调用：任何接线都会立刻崩）。
     # 改为**同步直读**已收集的 `review_clues` 并用同样的排序规则（优先级 → 时间戳）——
     # 导出属于扫描收尾路径，不该为它引入事件循环依赖或 await 传染。
     clues = list(getattr(scan_context, "review_clues", None) or [])
@@ -51,9 +52,9 @@ def export_review_manifest(scan_context: ScanContext, output_dir: str, target: s
         'target': target,
         'generated_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         'total_clues': len(clues),
-        'high_priority_count': sum(1 for c in clues if c['priority'] == 'high'),
-        'medium_priority_count': sum(1 for c in clues if c['priority'] == 'medium'),
-        'low_priority_count': sum(1 for c in clues if c['priority'] == 'low'),
+        'high_priority_count': sum(1 for c in clues if c.get('priority') == 'high'),
+        'medium_priority_count': sum(1 for c in clues if c.get('priority') == 'medium'),
+        'low_priority_count': sum(1 for c in clues if c.get('priority') == 'low'),
         'clues': clues
     }
 
@@ -81,26 +82,35 @@ def export_review_manifest(scan_context: ScanContext, output_dir: str, target: s
 
 
 def _build_review_html(manifest: Dict) -> str:
-    """生成 HTML 片段（内部使用）"""
+    """生成 HTML 片段（内部使用）
+
+    2026-10-03 修：原先对 clue 的字段用**直接下标**（`clue['evidence']` 等）⇒ 只要
+    `review_clues` 里某条线索缺 `evidence`/`suggestion`/`url`/`type`/`priority` 任一，
+    就抛 `KeyError`。这是继 2026-09-17 async bug（`2026-09-17-review-exporter-never-ran.md`）
+    之后**又一道"从未成功运行"的门**：该模块被修过一轮，但因为这个 KeyError 依旧
+    无人敢接线（至今零调用）。线索字典来自多个产生点，字段并不保证齐全，
+    故统一改用 `.get()` 并给占位符。
+    """
     lines = []
     lines.append('<div class="review-section">')
-    lines.append(f'<h2>🧑‍💻 人工审核清单（共 {manifest["total_clues"]} 条）</h2>')
+    lines.append(f'<h2>🧑‍💻 人工审核清单（共 {manifest.get("total_clues", 0)} 条）</h2>')
     lines.append('<p style="color:#666;">以下线索扫描器未能自动确认为漏洞，但具有较高可疑度，建议手动验证。</p>')
 
     for priority in ['high', 'medium', 'low']:
-        clues = [c for c in manifest['clues'] if c['priority'] == priority]
+        clues = [c for c in manifest.get('clues', []) if c.get('priority') == priority]
         if not clues:
             continue
         label = PRIORITY_LABELS.get(priority, priority)
         lines.append(f'<h3>{label} 优先级（{len(clues)} 条）</h3>')
         lines.append('<ul style="list-style-type: none; padding-left: 0;">')
         for clue in clues:
+            _url = html_escape.escape(str(clue.get('url', '') or ''))
             lines.append(f'''
             <li style="background:#f8f9fa; margin:8px 0; padding:12px; border-radius:6px; border-left:4px solid {_priority_color(priority)};">
-                <div><strong>🔗 URL:</strong> <a href="{clue['url']}" target="_blank">{clue['url']}</a></div>
-                <div><strong>📌 类型:</strong> {clue['type']}</div>
-                <div><strong>📝 证据:</strong> {clue['evidence']}</div>
-                <div><strong>💡 建议:</strong> {clue['suggestion']}</div>
+                <div><strong>🔗 URL:</strong> <a href="{_url}" target="_blank">{_url}</a></div>
+                <div><strong>📌 类型:</strong> {html_escape.escape(str(clue.get('type', '') or '未知'))}</div>
+                <div><strong>📝 证据:</strong> {html_escape.escape(str(clue.get('evidence', '') or '—'))}</div>
+                <div><strong>💡 建议:</strong> {html_escape.escape(str(clue.get('suggestion', '') or '—'))}</div>
                 {_render_params(clue.get('params', {}))}
                 {_render_raw(clue.get('raw', {}))}
                 {_render_ai_guide(clue)}

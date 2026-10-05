@@ -102,11 +102,11 @@ class DashboardServer:
         # （慢客户端只会丢自己的事件，不会把背压传导到 emit_event 调用方）
         self._ws_queues: Dict[Any, Any] = {}
         self._ws_pumps: Dict[Any, Any] = {}
-        self._ws_queue_size = int(getattr(settings, "dashboard_ws_queue_size", 256) or 256)
+        self._ws_queue_size = int(settings.dashboard_ws_queue_size or 256)
         self._dropped_events = 0
         self._broadcast_task = None
         self._redis = None
-        self._token = getattr(settings, "dashboard_token", "") or ""
+        self._token = settings.dashboard_token or ""
         # 合规收口（fail-closed）：非回环绑定必须配置 token，否则**拒绝启动**——
         # 无鉴权对外暴露 = 局域网内任何主机都可查看结果并远程发起扫描。
         # 回环绑定保持无鉴权放行（本地便利，零行为回归），仅提示。
@@ -125,6 +125,17 @@ class DashboardServer:
         # succeeds, so recovery is still fast.
         self._redis_backoff_until: float = 0.0
         self._redis_backoff_seconds: float = 10.0
+        # 2026-10-04：后台扫描任务的**强引用**。裸 `asyncio.create_task(_run())` 的
+        # Task 没人持有，实际代价有两项（**注意不是"被 GC 回收"**——实测 CPython 的
+        # event loop 在 `_ready` 队列里对未完成 Task 持**强**引用，`gc.collect()` 压测
+        # 下裸调用照样跑完；官方那句"保存引用避免 task 消失"是防御性建议，不是当前行为）：
+        #   (a) **异常无人 retrieve**——`_run` 里的 `except Exception` 捕不到
+        #       CancelledError/BaseException，`finally` 的 `close_shared_session()`
+        #       自身抛出也会逃出 ⇒ 只能等 asyncio 回收时打一句
+        #       "Task exception was never retrieved"，且**异常就此丢失**（无人能处理）；
+        #   (b) **无法取消**——没有 handle 就没有 `task.cancel()` ⇒ 扫描无法被中止。
+        # 处置同 `_ws_pumps`：存集合 + 完成即丢弃，故并发多轮扫描不会互相覆盖。
+        self._scan_tasks: Set[asyncio.Task] = set()
 
         logger.info(f"📊 [Dashboard] 初始化: {host}:{port}")
 
@@ -539,8 +550,21 @@ class DashboardServer:
         return Path(PROJECT_CACHE_DIR) / "reports"
 
     def _load_report(self, scan_id: str) -> Optional[Dict]:
-        """按 scan_id 加载报告 JSON。兼容带/不带 .json 后缀及 report_ 前缀。"""
+        """按 scan_id 加载报告 JSON。兼容带/不带 .json 后缀及 report_ 前缀。
+
+        2026-10-03 安全修复（路径穿越）：原先 `reports_dir / scan_id` 直接拼接
+        未经校验的 `scan_id`（来自 HTTP 端点，且**默认配置**就是回环绑定 + 无
+        `DASHBOARD_TOKEN`）⇒ 实测 `scan_id="../../../../etc/passwd"` 可读任意文件，
+        且三个候选里`f"report_{scan_id}.json"` 同样逃逸。
+        现统一走共享校验（与 `mcp_server.finding.review` / `repo_manager` 同一函数）。
+        """
         if not scan_id:
+            return None
+        from vulnclaw.core.utils import validate_safe_filename_fragment
+        try:
+            validate_safe_filename_fragment(scan_id, field="scan_id")
+        except ValueError as exc:
+            logger.warning(f"⚠️ [Dashboard] 拒绝非法 scan_id: {exc}")
             return None
         reports_dir = self._reports_dir()
         candidates = [
@@ -560,6 +584,8 @@ class DashboardServer:
 
     def _save_report(self, report: Dict, target: str, scan_id: str) -> Optional[Path]:
         """把扫描结果落盘为报告 JSON（供 /api/scans 等接口读取）。"""
+        from vulnclaw.core.utils import validate_safe_filename_fragment
+        validate_safe_filename_fragment(scan_id, field="scan_id")
         try:
             reports_dir = self._reports_dir()
             reports_dir.mkdir(parents=True, exist_ok=True)
@@ -727,7 +753,10 @@ class DashboardServer:
                 saved = self._save_report(report, target, scan_id)
                 logger.info(f"📄 [Dashboard] 扫描完成: {scan_id} → {saved or '报告保存失败'}")
 
-        asyncio.create_task(_run())
+        # 2026-10-04：必须持强引用 —— 异常才有人 retrieve、扫描才可被 cancel（见 __init__ 注释）
+        _scan_task = asyncio.create_task(_run())
+        self._scan_tasks.add(_scan_task)
+        _scan_task.add_done_callback(self._scan_tasks.discard)
         logger.info(f"📊 [Dashboard] 已提交扫描任务: {scan_id} → {target}")
         return {
             "success": True,

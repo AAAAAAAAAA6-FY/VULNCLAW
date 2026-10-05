@@ -2,7 +2,7 @@
 # 正例 schema 仅含良构字段（status），别名碰撞/递归/批量提取均不命中，
 # 保证唯一 finding = 内省开启；负例为无 GraphQL 端点的普通页面。
 # evidence_contains / reproduction 为深度统计口径字段（组 E 统计脚本读取）。
-module: vulnclaw.engines.net_engines
+module: vulnclaw.engines.net_graphql_engines
 class: GraphQLEngine
 engine: graphql
 
@@ -114,3 +114,257 @@ cases:
         body: '{"data":{"__typename":"Query"}}'
     evidence_contains: ""
     reproduction: "fixture 复现（离线 mock）：单请求未返回多 alias 结果 → 期望无 alias 批量 finding"
+
+  # ===== 2026-09-29 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：graphql 18 个 type 分支仅 3 个正例）
+  # 目标：每个判定分支都有正例证明可达，防回归静默失效。
+  # 隔离策略：能用私有探针方法（method 直接指到 test_*）单独触发的，绝不用 scan 整链路；
+  # 只有需要内省 schema 上下文（敏感字段/批量变更/字段提取）的分支才用 method: scan，
+  # 此时内省开启本身即正确前置，故附带 1 条「内省开启」finding 属预期（evidence 仍命中目标分支）。
+
+  # —— 端点发现（check 入口，_is_graphql_endpoint 命中 /graphql 路径）→ 免 mock POST ——
+  - id: graphql_endpoint_discovery
+    expect: positive
+    method: check
+    target: http://127.0.0.1:8080/graphql
+    responses:
+      /graphql:
+        status: 200
+        body: '{"data":{"__typename":"Query"}}'
+    evidence_contains: "发现 GraphQL 端点"
+    reproduction: "GraphQLEngine.check -> _is_graphql_endpoint 命中 GRAPHQL_PATHS 中的 /graphql → 产「GraphQL 端点发现」"
+
+  # —— 别名碰撞：100 个别名查询返回 errors ——
+  - id: graphql_alias_collision_error
+    expect: positive
+    method: test_alias_collision
+    target: http://127.0.0.1:8080/graphql
+    responses:
+      /graphql:
+        status: 200
+        body: '{"errors":[{"message":"Too many aliases (max 100)"}]}'
+    evidence_contains: "个别名查询返回错误"
+    reproduction: "POST /graphql query{a0:__typename ... a99:__typename} → 服务端返回 errors → 命中「GraphQL 别名碰撞攻击」"
+
+  # —— 递归查询：返回 errors（深度超限）——
+  - id: graphql_recursive_query_error
+    expect: positive
+    method: test_recursive_query
+    target: http://127.0.0.1:8080/graphql
+    responses:
+      /graphql:
+        status: 200
+        body: '{"errors":[{"message":"Field user exceeds maximum depth of 10"}]}'
+    evidence_contains: "层递归查询返回错误"
+    reproduction: "POST /graphql 10 层嵌套 friends{name...} → 服务端返回 errors → 命中「GraphQL 递归查询攻击」"
+
+  # —— 递归查询：无深度限制（data.user 成功返回）——
+  - id: graphql_recursive_no_depth_limit
+    expect: positive
+    method: test_recursive_query
+    target: http://127.0.0.1:8080/graphql
+    responses:
+      /graphql:
+        status: 200
+        body: '{"data":{"user":{"name":"alice","friends":[{"name":"bob"}]}}}'
+    evidence_contains: "层递归查询成功返回"
+    reproduction: "POST /graphql 10 层嵌套 → 服务端成功返回 data.user → 命中「GraphQL 递归查询攻击（无深度限制）」DoH"
+
+  # —— 字段建议泄漏（suggestions / Did you mean）——
+  - id: graphql_suggestions_leak
+    expect: positive
+    method: test_suggestions_leak
+    target: http://127.0.0.1:8080/graphql
+    responses:
+      /graphql:
+        status: 200
+        body: '{"errors":[{"message":"Cannot query field nonexistentfieldzzz. Did you mean user?"}]}'
+    evidence_contains: "未知字段报错包含字段建议提示"
+    reproduction: "POST /graphql query{nonexistentfieldzzz} → 报错回显 Did you mean → 命中「GraphQL 字段建议泄漏(suggestions)」"
+
+  # —— 内省关闭-字段猜解暴露（绕过 scan 门禁，直接打探针）——
+  - id: graphql_introspection_closed_guessing
+    expect: positive
+    method: test_without_introspection
+    target: http://127.0.0.1:8080/graphql
+    responses:
+      /graphql:
+        status: 200
+        body: '{"data":{"me":{"__typename":"User"}}}'
+    evidence_contains: "内省已关闭但通过常见字段名猜解命中可访问字段"
+    reproduction: "POST /graphql {me{__typename}} 成功返回 → 内省关闭仍可猜解命中字段 → 命中「GraphQL 内省关闭-字段猜解暴露」"
+
+  # —— 批量字段提取（数据过量）：内省开启 + 响应 data 顶层 >10 键 ——
+  - id: graphql_batch_field_extraction
+    expect: positive
+    method: scan
+    target: http://127.0.0.1:8080
+    responses:
+      /graphql:
+        status: 200
+        body: '{"data":{"__schema":{"queryType":{"name":"Query"},"types":[{"name":"Query","kind":"OBJECT","fields":[{"name":"status","type":{"name":"String","kind":"SCALAR"}}]}]},"e1":1,"e2":1,"e3":1,"e4":1,"e5":1,"e6":1,"e7":1,"e8":1,"e9":1,"e10":1,"e11":1,"e12":1,"e13":1,"e14":1,"e15":1}}'
+    evidence_contains: "一次查询返回"
+    reproduction: "scan → 内省开启后批量提取查询 → 响应 data 顶层 16 键 → 命中「GraphQL 批量字段提取（数据过量）」（附带内省开启 finding）"
+
+  # —— 敏感字段泄露：内省暴露 Account 类型含 password/token/secret，并可被查询返回 ——
+  - id: graphql_sensitive_field_leak
+    expect: positive
+    method: scan
+    target: http://127.0.0.1:8080
+    responses:
+      /graphql:
+        status: 200
+        body: '{"data":{"__schema":{"queryType":{"name":"Query"},"types":[{"name":"Query","kind":"OBJECT","fields":[{"name":"status","type":{"name":"String","kind":"SCALAR"}}]},{"name":"User","kind":"OBJECT","fields":[{"name":"id","type":{"name":"String","kind":"SCALAR"}},{"name":"name","type":{"name":"String","kind":"SCALAR"}},{"name":"password","type":{"name":"String","kind":"SCALAR"}},{"name":"token","type":{"name":"String","kind":"SCALAR"}},{"name":"secret","type":{"name":"String","kind":"SCALAR"}},{"name":"email","type":{"name":"String","kind":"SCALAR"}}]}]},"user":{"password":"p","token":"t","secret":"s","id":"1","name":"u","email":"a@b.c"}}}'
+    evidence_contains: "成功提取敏感字段"
+    reproduction: "scan → 内省暴露 Account(password/token/secret) → 查询返回 data.account 含敏感键 → 命中「GraphQL 敏感字段泄露」（附带内省开启 finding）"
+
+  # —— alias 批量变更（越权/限流绕过面）：内省暴露 update 类 mutation，单请求两 alias 均执行 ——
+  - id: graphql_mutation_idor_batch
+    expect: positive
+    method: scan
+    target: http://127.0.0.1:8080
+    responses:
+      /graphql:
+        status: 200
+        body: '{"data":{"__schema":{"queryType":{"name":"Query"},"mutationType":{"name":"Mutation"},"types":[{"name":"Query","kind":"OBJECT","fields":[{"name":"status","type":{"name":"String","kind":"SCALAR"}}]},{"name":"Mutation","kind":"OBJECT","fields":[{"name":"updateUser","type":{"name":"String","kind":"SCALAR"}}]}]},"updateUser":{"a":{"__typename":"X"},"b":{"__typename":"X"}}}}'
+    evidence_contains: "单次请求内两个 alias 复用 mutation"
+    reproduction: "scan → 内省暴露 updateUser mutation → 单请求两 alias 复用均执行返回 → 命中「GraphQL alias 批量变更(越权/限流绕过面)」（附带内省开启 finding）"
+
+  # ===== 2026-09-30 补分支（第二批，fix_graphql2）：type 级 18 个分支中 12 个已有正例；
+  # 本次补的 3 条属**分支级**（同一 type 的不同判定/构造路径），防"路径静默失效"。
+  # 余下 6 个分支为时序类，当前 mock 无法触发，原因见文件末尾注释块。
+
+  # —— 端点发现（POST 探针分支）：目标路径不在 GRAPHQL_PATHS 内，只能靠 POST __typename 探针命中 ——
+  - id: graphql_endpoint_discovery_via_post_probe
+    expect: positive
+    method: check
+    target: http://127.0.0.1:8080/api/v1/dynamic-gql
+    responses:
+      /api/v1/dynamic-gql:
+        status: 200
+        body: '{"data":{"__typename":"Query"}}'
+    evidence_contains: "发现 GraphQL 端点: http://127.0.0.1:8080/api/v1/dynamic-gql"
+    reproduction: "GraphQLEngine.check -> _is_graphql_endpoint 路径不匹配 GRAPHQL_PATHS（无 /graphql、/gql、/query 等子串）→ 退回 POST {query:'query { __typename }'} 探针，status 200 且响应含 data → 产「GraphQL 端点发现」；证据里的 URL 指认是本分支（路径命中分支产不出该 URL）"
+
+  # —— 字段建议泄漏（extensions.suggestions 分支）：与已有 did-you-mean 文案分支互斥 ——
+  - id: graphql_suggestions_extension_leak
+    expect: positive
+    method: test_suggestions_leak
+    target: http://127.0.0.1:8080/graphql
+    responses:
+      /graphql:
+        status: 200
+        body: '{"errors":[{"message":"Cannot query field nonexistentfieldzzz on type Query","extensions":{"suggestions":["user","users","viewer"]}}]}'
+    evidence_contains: "未知字段报错回显 suggestions"
+    reproduction: "POST /graphql query{nonexistentfieldzzz} → errors[0].extensions.suggestions 非空 → 命中「GraphQL 字段建议泄漏(suggestions)」的结构化 suggestions 分支（源码里先于 Did you mean 文案分支判定）"
+
+  # —— 批量字段提取（内省驱动分支）：内省 query 字段 >= 5 时用内省字段构造查询 ——
+  # 与已有 graphql_batch_field_extraction 的区别：那条内省只暴露 1 个字段 ⇒ 走 COMMON_FIELDS 兜底分支。
+  # 本条用 when 让"兜底分支的响应"只有 1 个键 ⇒ 若内省驱动分支回归/失效，本 case 直接 FN（可归因）。
+  - id: graphql_batch_field_extraction_introspection_driven
+    expect: positive
+    method: scan
+    target: http://127.0.0.1:8080
+    responses:
+      /graphql:
+        - when: "query~__schema"
+          status: 200
+          body: '{"data":{"__schema":{"queryType":{"name":"Query"},"types":[{"name":"Query","kind":"OBJECT","fields":[{"name":"status","type":{"name":"String","kind":"SCALAR"}},{"name":"title","type":{"name":"String","kind":"SCALAR"}},{"name":"description","type":{"name":"String","kind":"SCALAR"}},{"name":"category","type":{"name":"String","kind":"SCALAR"}},{"name":"tag","type":{"name":"String","kind":"SCALAR"}},{"name":"count","type":{"name":"String","kind":"SCALAR"}}]}]}}}'
+        - when: "query~status title"
+          status: 200
+          body: '{"data":{"status":1,"title":2,"description":3,"category":4,"tag":5,"count":6,"e1":1,"e2":1,"e3":1,"e4":1,"e5":1,"e6":1,"e7":1}}'
+        - status: 200
+          body: '{"data":{"status":1}}'
+    evidence_contains: "一次查询返回 13 个字段"
+    reproduction: "scan → 内省 Query 暴露 6 个字段(>=5) → test_batch_field_extraction 走内省驱动分支 query{status title description category tag count} → 响应 data 顶层 13 键(>10) → 命中「GraphQL 批量字段提取（数据过量）」（附带内省开启 finding）"
+
+  # ===== 暂不可 fixture 化的分支（只记录，不写假用例）=====
+  # 1) 判据依赖**真实耗时**，benchmark mock 无延迟注入能力（_make_fake_async_post 只认
+  #    status/body/headers/when，无 delay/sleep 键；全仓库无 fixture 用过延迟）：
+  #   · GraphQL 别名碰撞攻击（性能问题）    test_alias_collision: status==200 且无 errors 且 elapsed > 5
+  #   · GraphQL 递归查询攻击（性能问题）    test_recursive_query: status==200 且无 errors 且 data 无 user 且 elapsed > 8
+  #   · GraphQL 深度嵌套攻击（性能问题）    test_deep_nesting: 完全不看响应，仅 elapsed > 10
+  #   现实中可达（慢响应 200），要 fixture 化须给 mock 加 `delay` 键（改动在 scripts/benchmark.py，非本文件）。
+  # 2) 「超时」三分支已于 2026-09-30 **修复并转为可 fixture 化**（原为死分支）：
+  #   根因：core/utils.py::_http_request 把 asyncio.TimeoutError 吞成返回值
+  #   (0, "[REQUEST-FAILED] Timeout after Ns", {})，从不向调用方抛出，而三个探针都只写在
+  #   `except asyncio.TimeoutError:` 里 ⇒ 恒不可达；且真实超时时 status=0，会被
+  #   `if status == 200` 直接跳过 ⇒ 目标挂死时 DoS 面静默零发现。
+  #   修法：新增 core/utils.py::is_timeout_result(resp)，三个探针改为取回响应后显式判定
+  #   （并删除死的 except 块）。下面 3 条正例即证明其可达：mock 用 status: 0 +
+  #   "[REQUEST-FAILED] Timeout after Ns" 复现 _http_request 的超时编码。
+  - id: graphql_alias_collision_timeout
+    method: test_alias_collision
+    expect: positive
+    target: http://127.0.0.1:8080/graphql
+    responses:
+      /graphql:
+        status: 0
+        body: "[REQUEST-FAILED] Timeout after 30s"
+    evidence_contains: "100 个别名查询导致超时，存在 DoS 风险"
+    reproduction: "curl -s -X POST -H 'Content-Type: application/json' --data @payload.json http://127.0.0.1:8080/graphql  # payload = 100 个别名 a0..a99: __typename；服务端 30s 无响应 ⇒ 命中「GraphQL 别名碰撞攻击（超时）」(High)"
+
+  - id: graphql_recursive_query_timeout
+    method: test_recursive_query
+    expect: positive
+    target: http://127.0.0.1:8080/graphql
+    responses:
+      /graphql:
+        status: 0
+        body: "[REQUEST-FAILED] Timeout after 30s"
+    evidence_contains: "10 层递归查询导致超时，存在 DoS 风险"
+    reproduction: "curl -s -X POST -H 'Content-Type: application/json' --data @payload.json http://127.0.0.1:8080/graphql  # payload = 10 层 friends 递归；服务端 30s 无响应 ⇒ 命中「GraphQL 递归查询攻击（超时）」(High)"
+
+  - id: graphql_deep_nesting_timeout
+    method: test_deep_nesting
+    expect: positive
+    target: http://127.0.0.1:8080/graphql
+    responses:
+      /graphql:
+        status: 0
+        body: "[REQUEST-FAILED] Timeout after 30s"
+    evidence_contains: "8 层嵌套查询导致超时，存在 DoS 风险"
+    reproduction: "curl -s -X POST -H 'Content-Type: application/json' --data @payload.json http://127.0.0.1:8080/graphql  # payload = 8 层 profile 嵌套；服务端 30s 无响应 ⇒ 命中「GraphQL 深度嵌套攻击（超时）」(High)"
+
+  # ===== 2026-09-30：三探针的「性能问题」型改用 mock 新增的 `delay` 键覆盖 =====
+  # 分支：test_alias_collision `elapsed > 5` / test_recursive_query `elapsed > 8` /
+  # test_deep_nesting `elapsed > 10`。此前因 mock 无延迟能力不可 fixture 化（见本文件上方旧注释）。
+  # `delay` 为向后兼容的可选键：不写即完全不 await ⇒ 历史行为逐字节不变。
+  # 断言只取 evidence 里**不随耗时变化**的部分（耗时数字由 elapsed 决定，不能写死）。
+  - id: graphql_alias_collision_perf
+    method: test_alias_collision
+    expect: positive
+    target: http://127.0.0.1:8080/graphql-slow
+    responses:
+      # 必须 status==200 且响应 JSON **无 'errors' 键**，才会轮到 elapsed > 5 判据
+      /graphql-slow:
+        status: 200
+        delay: 5.5
+        body: '{"data":{"a0":1}}'
+    evidence_contains: "个别名查询耗时"
+    reproduction: "curl -s -X POST -H 'Content-Type: application/json' --data @payload.json 'http://127.0.0.1:8080/graphql-slow'  # 100 个别名查询、200 且无 errors、耗时 >5s → 命中「GraphQL 别名碰撞攻击（性能问题）」(Low)"
+
+  - id: graphql_recursive_query_perf
+    method: test_recursive_query
+    expect: positive
+    target: http://127.0.0.1:8080/graphql-slow
+    responses:
+      # 必须 status==200、无 'errors'、且 data 里没有 'user'，才会轮到 elapsed > 8 判据
+      /graphql-slow:
+        status: 200
+        delay: 8.5
+        body: '{"data":{}}'
+    evidence_contains: "层递归查询耗时"
+    reproduction: "curl -s -X POST -H 'Content-Type: application/json' --data @payload.json 'http://127.0.0.1:8080/graphql-slow'  # 10 层递归查询、无 errors、data 无 user、耗时 >8s → 命中「GraphQL 递归查询攻击（性能问题）」(Medium)"
+
+  - id: graphql_deep_nesting_perf
+    method: test_deep_nesting
+    expect: positive
+    target: http://127.0.0.1:8080/graphql-slow
+    responses:
+      # 该探针完全不看响应内容，只看耗时 > 10
+      /graphql-slow:
+        status: 200
+        delay: 10.5
+        body: '{"data":{}}'
+    evidence_contains: "层嵌套查询耗时"
+    reproduction: "curl -s -X POST -H 'Content-Type: application/json' --data @payload.json 'http://127.0.0.1:8080/graphql-slow'  # 8 层嵌套查询耗时 >10s → 命中「GraphQL 深度嵌套攻击（性能问题）」(Medium)"

@@ -58,3 +58,242 @@ cases:
         body: "<html><body>hello</body></html>"
     evidence_contains: "Strict-Transport-Security"
     reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/ -o /dev/null  # 响应头仅含 X-Frame-Options/X-Content-Type-Options/Referrer-Policy，缺失 HSTS 与 CSP → 命中两个 High 级安全头缺失"
+
+  # ===== 2026-09-29 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：security_headers 15 个
+  # type 分支仅 2 个正例）===== 目标是"每个判定分支都有正例证明可达"，防回归时静默失效。
+  # 各用例把**其它 required 头配齐**，只留一个待验证缺陷 ⇒ 分支可达性可单独归因。
+  - id: hsts_without_max_age
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "includeSubDomains"
+          Content-Security-Policy: "default-src 'self'"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "nosniff"
+          Referrer-Policy: "no-referrer"
+        body: "<html></html>"
+    evidence_contains: "缺乏 max-age"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # HSTS 无 max-age → 命中「HSTS 缺乏 max-age」"
+
+  - id: hsts_max_age_too_short
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "max-age=3600; includeSubDomains"
+          Content-Security-Policy: "default-src 'self'"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "nosniff"
+          Referrer-Policy: "no-referrer"
+        body: "<html></html>"
+    evidence_contains: "max-age: 3600 秒"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # HSTS max-age=3600 < 31536000 → 命中「HSTS max-age 过短」"
+
+  - id: hsts_missing_include_subdomains
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "max-age=31536000"
+          Content-Security-Policy: "default-src 'self'"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "nosniff"
+          Referrer-Policy: "no-referrer"
+        body: "<html></html>"
+    evidence_contains: "未包含 includeSubDomains"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # HSTS 缺 includeSubDomains → 命中「HSTS 缺乏 includeSubDomains」"
+
+  - id: csp_missing_default_src
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+          Content-Security-Policy: "script-src 'self'"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "nosniff"
+          Referrer-Policy: "no-referrer"
+        body: "<html></html>"
+    evidence_contains: "未包含 default-src"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # CSP 无 default-src → 命中「CSP 缺乏 default-src」"
+
+  - id: csp_allows_unsafe_inline
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+          Content-Security-Policy: "default-src 'self'; script-src 'unsafe-inline'"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "nosniff"
+          Referrer-Policy: "no-referrer"
+        body: "<html></html>"
+    evidence_contains: "CSP 包含 unsafe-inline"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # CSP 含 unsafe-inline → 命中「CSP 允许 unsafe-inline」"
+
+  - id: csp_allows_unsafe_eval
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+          Content-Security-Policy: "default-src 'self'; script-src 'unsafe-eval'"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "nosniff"
+          Referrer-Policy: "no-referrer"
+        body: "<html></html>"
+    evidence_contains: "CSP 包含 unsafe-eval"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # CSP 含 unsafe-eval（无 unsafe-inline）→ 命中「CSP 允许 unsafe-eval」"
+
+  - id: csp_default_src_wildcard
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+          Content-Security-Policy: "default-src *"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "nosniff"
+          Referrer-Policy: "no-referrer"
+        body: "<html></html>"
+    evidence_contains: "default-src 包含通配符"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # CSP default-src * → 命中「CSP default-src 过于宽泛」"
+
+  - id: xfo_invalid_value
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+          Content-Security-Policy: "default-src 'self'"
+          X-Frame-Options: "ALLOW-FROM https://example.com"
+          X-Content-Type-Options: "nosniff"
+          Referrer-Policy: "no-referrer"
+        body: "<html></html>"
+    evidence_contains: "应为 DENY 或 SAMEORIGIN"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # XFO 非 DENY/SAMEORIGIN → 命中「X-Frame-Options 配置无效」"
+
+  - id: xcto_not_nosniff
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+          Content-Security-Policy: "default-src 'self'"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "sniff"
+          Referrer-Policy: "no-referrer"
+        body: "<html></html>"
+    evidence_contains: "应为 nosniff"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # XCTO 非 nosniff → 命中「X-Content-Type-Options 配置错误」"
+
+  - id: referrer_policy_weak
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+          Content-Security-Policy: "default-src 'self'"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "nosniff"
+          Referrer-Policy: "unsafe-url"
+        body: "<html></html>"
+    evidence_contains: "建议使用 no-referrer 或 strict-origin"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # Referrer-Policy: unsafe-url → 命中「Referrer-Policy 配置弱」"
+
+  - id: cache_control_without_no_cache
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+          Content-Security-Policy: "default-src 'self'"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "nosniff"
+          Referrer-Policy: "no-referrer"
+          Cache-Control: "public, max-age=600"
+        body: "<html></html>"
+    evidence_contains: "Cache-Control: public, max-age=600"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # Cache-Control 无 no-cache/no-store → 命中「Cache-Control 缺乏缓存控制」"
+
+  - id: cookie_missing_flags
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+          Content-Security-Policy: "default-src 'self'"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "nosniff"
+          Referrer-Policy: "no-referrer"
+          Set-Cookie: "sid=abc123; Path=/"
+        body: "<html></html>"
+    evidence_contains: "Cookie 未设置 HttpOnly 标志"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # Set-Cookie 无 Secure/HttpOnly/SameSite → 命中三条 Cookie 标志缺失"
+
+  - id: optional_headers_missing_only
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      127.0.0.1:8080:
+        status: 200
+        headers:
+          Content-Type: text/html
+          Strict-Transport-Security: "max-age=31536000; includeSubDomains"
+          Content-Security-Policy: "default-src 'self'"
+          X-Frame-Options: "DENY"
+          X-Content-Type-Options: "nosniff"
+          Referrer-Policy: "no-referrer"
+        body: "<html></html>"
+    evidence_contains: "Permissions-Policy 响应头缺失（非必须）"
+    reproduction: "curl -sS -m 8 -D - http://127.0.0.1:8080/  # required 全配齐，仅非必需头缺失 → 命中「建议添加安全头: *」（Low 分支）"

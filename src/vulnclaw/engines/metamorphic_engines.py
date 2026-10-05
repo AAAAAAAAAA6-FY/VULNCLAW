@@ -356,11 +356,11 @@ class MetamorphicEngine(BaseEngine):
     # 工具方法
     # ------------------------------------------------------------------
     def _enabled(self) -> bool:
-        return bool(getattr(settings, "metamorphic_enabled", True))
+        return bool(settings.metamorphic_enabled)
 
     def _state_changing_allowed(self) -> bool:
         """金额篡改/重放会改变业务状态（创建订单/重复提交），需显式授权。"""
-        return bool(getattr(settings, "metamorphic_allow_state_changing", False))
+        return bool(settings.metamorphic_allow_state_changing)
 
     def _ok(self, resp) -> bool:
         """响应可用且判定为业务成功（fail-closed）。"""

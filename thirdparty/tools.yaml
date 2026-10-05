@@ -73,7 +73,14 @@ tools:
     output_file: false
 
   arjun:
-    executable: arjun.exe
+    # 2026-09-20 修复：原为裸文件名 `arjun.exe` ⇒ `resolve_tool_path("arjun.exe")`
+    # 只查系统 PATH 与 thirdparty **顶层**，而 arjun 实际在**子目录**
+    # `thirdparty/arjun/arjun.exe` ⇒ 恒解析失败、报"未找到工具: arjun.exe"，
+    # 参数挖掘线（param_discovery: [arjun]）全程空转。
+    # 改成**注册名** `arjun`：走 core.tool_registry.resolve_tool_path 的
+    # "目录型分发"分支（thirdparty/<name>/<name>.exe）⇒ 一次命中。
+    # （同理：thirdparty 顶层放一份 arjun.exe 作为兜底，双保险。）
+    executable: arjun
     # 注意：arjun 没有 --silent / --timeout 长选项（静默是 -q，超时是 -T），
     # 这里只保留线程数；静默/超时/输出文件由 run_arjun 按次传入，
     # 因为 default_args 会被前置拼接到每次调用（见 _run_tool_impl）。

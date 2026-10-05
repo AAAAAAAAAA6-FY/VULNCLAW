@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from vulnclaw.core.cost_model import (
     DEFAULT_REQUEST_LATENCY_MS,
@@ -34,6 +34,7 @@ __all__ = [
     "PRIORITY_P0",
     "PRIORITY_P1",
     "engine_priority",
+    "engine_allowlist_for",
     "get_profile",
     "list_profiles",
     "apply_budget",
@@ -189,6 +190,22 @@ PROFILES: Dict[str, ScanProfile] = {
         report_detail="summary",
         budget_requests=1_000,
     ),
+    "burp-led": ScanProfile(
+        name="burp-led",
+        description=(
+            "Burp 主导：把 XSS/SQLi/CMDi/LFI/SSRF/SSTI/XXE/信息泄露等「通用 Web 审计」车道"
+            "交给 Burp Scanner（需 Burp 在线且已登录），原生引擎只保留 Burp 不覆盖或更深的专业"
+            "车道（反序列化/IDOR/JWT/文件上传/API/双会话），显著降低对目标的重复流量与复核量。"
+            "⚠️ 假设 Burp 已在线；Burp 不可用时勿用本模式（会丢失通用 Web 覆盖）。"
+        ),
+        # 保留：Burp Scanner 不覆盖或平台更深的专业车道
+        engines=("deserialization", "idor", "jwt", "file_upload", "api_security", "idor_dual_session"),
+        default_payload_depth=8,
+        concurrency=5,
+        scan_timeout_s=1_800,
+        report_detail="full",
+        budget_requests=0,  # 不限（重叠车道已摘，无需靠预算裁减）
+    ),
 }
 
 #: 报告详细度合法值（与 report_generator.compact_report 对齐）
@@ -208,6 +225,33 @@ def get_profile(name: str) -> ScanProfile:
 def list_profiles() -> List[str]:
     """全部模式名（声明顺序，确定性）。"""
     return list(PROFILES)
+
+
+def engine_allowlist_for(orchestrator: Any) -> Optional[frozenset]:
+    """扫描模式生效时返回其引擎白名单；未启用模式返回 ``None``（不过滤）。
+
+    背景（2026-09-24 定案的"声明≠接线"）：``profile.engines`` 此前只参与成本估算 /
+    ``apply_budget`` / payload 深度 / 报告详细度，**不参与实际引擎调度** ——
+    taskgen 的参数级引擎池是硬编码字典，orchestrator 里按 ``prof.engines`` 过滤
+    ``self.engines`` 的逻辑对它无效（实测 ``--profile burp-led`` 下 ssti/crlf/
+    el_injection 照样全量跑）。
+
+    数据源取 orchestrator 实例状态（``_apply_scan_profile`` 成功时已按
+    ``profile.engines`` 过滤 ``self.engines``），保证「声明 → 调度」单一口径。
+    纯函数：只读属性、无 IO / 无副作用；解析失败一律返回 ``None``（退化为不过滤，
+    绝不让模式功能反过来打断扫描主流程）。
+    """
+    try:
+        if not getattr(orchestrator, "scan_profile_applied", False):
+            return None
+        names = {
+            str(getattr(e, "name", "") or "")
+            for e in (getattr(orchestrator, "engines", None) or [])
+        }
+        names.discard("")
+        return frozenset(names) or None
+    except Exception:  # noqa: BLE001 - 白名单解析失败不得阻断调度
+        return None
 
 
 # ---------------------------------------------------------------

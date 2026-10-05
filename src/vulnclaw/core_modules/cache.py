@@ -21,7 +21,7 @@ class CacheBackend:
     def get(self, key: str) -> Optional[Any]:
         raise NotImplementedError
 
-    def set(self, key: str, value: Any, ttl: int = 7200):
+    def set(self, key: str, value: Any, ttl: int = settings.cache_ttl_seconds):
         raise NotImplementedError
 
     def delete(self, key: str):
@@ -40,7 +40,7 @@ class MemoryCache(CacheBackend):
             return None
         return self._data.get(key)
 
-    def set(self, key: str, value: Any, ttl: int = 7200):
+    def set(self, key: str, value: Any, ttl: int = settings.cache_ttl_seconds):
         self._data[key] = value
         self._expire[key] = time.time() + ttl
 
@@ -73,7 +73,7 @@ class FileCache(CacheBackend):
                 audit_suppressed()
         return None
 
-    def set(self, key: str, value: Any, ttl: int = 7200):
+    def set(self, key: str, value: Any, ttl: int = settings.cache_ttl_seconds):
         path = self._get_path(key)
         data = {"value": value, "expire": time.time() + ttl}
         path.write_text(json.dumps(data), encoding="utf-8")
@@ -98,7 +98,7 @@ class SQLiteCache(CacheBackend):
     _class_lock = threading.Lock()
     _instances: Dict[str, "SQLiteCache"] = {}
 
-    def __new__(cls, name="default", db_path=None, ttl=86400):
+    def __new__(cls, name="default", db_path=None, ttl=settings.cache_sqlite_default_ttl):
         with cls._class_lock:
             if name not in cls._instances:
                 inst = super().__new__(cls)
@@ -106,7 +106,7 @@ class SQLiteCache(CacheBackend):
                 cls._instances[name] = inst
             return cls._instances[name]
 
-    def __init__(self, name="default", db_path=None, ttl=86400):
+    def __init__(self, name="default", db_path=None, ttl=settings.cache_sqlite_default_ttl):
         if getattr(self, "_path", None):
             return  # 单例已初始化
         if db_path is None:
@@ -203,12 +203,12 @@ def get_cache():
     - redis       外部 Redis（需安装 redis 包并启动服务）；多进程/分布式共享时用；
                   包缺失或连接失败时**回退 memory** 并告警（绝不因缓存拖垮扫描）
     """
-    backend = getattr(settings, 'cache_backend', 'memory')
+    backend = settings.cache_backend
     if backend == "file":
         return FileCache()
     if backend == "sqlite":
         # 通用键空间与 ffuf 缓存分库，避免键冲突
-        return SQLiteCache(name="general", ttl=7200)
+        return SQLiteCache(name="general", ttl=settings.cache_ttl_seconds)
     if backend == "redis":
         try:
             from vulnclaw.core_modules.redis_cache import RedisCache

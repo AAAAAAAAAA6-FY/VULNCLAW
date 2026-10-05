@@ -100,9 +100,18 @@ _ANTI_BOT_PATTERNS = [
 ]
 _STRING_LIT_RE = re.compile(r"([\"'])(?:\\.|(?!\1).)*?\1", re.S)
 
+# 剥字符串字面量时的输入长度上限（ReDoS 护栏，2026-10-03）。
+# `_STRING_LIT_RE` 带 `re.S` + 惰性 `.*?`，对每个引号起始位都要扩到文件尾 ⇒
+# Θ(n·引号数)。压缩 JS 引号密度高（每几十字节一个）⇒ 实测仍是 n² 量级。
+# 目标 JS 全文由攻击者控制且**原先无任何长度上限** ⇒ 可稳定构造 CPU DoS。
+# 2MB 足以覆盖真实前端 bundle 的特征检测需求（特征都在文件头部/模块定义处）。
+_STRIP_LIMIT = 2 * 1024 * 1024
+
 
 def _strip_string_literals(js: str) -> str:
     """剥掉字符串字面量，避免把 payload/文案里的 'debugger' 当特征误杀。"""
+    if len(js) > _STRIP_LIMIT:
+        js = js[:_STRIP_LIMIT]
     return _STRING_LIT_RE.sub(" ", js)
 
 
@@ -160,7 +169,7 @@ class JSTriage:
         # 可注入 LLM 回调（测试替身/后续替换模型档位）；None=默认 cheap 档直调
         self._llm_ask = llm_ask or self._llm_ask_default
         if audit_dir is None:
-            audit_dir = getattr(settings, "js_triage_audit_dir", "_runtime_cache/js_triage")
+            audit_dir = settings.js_triage_audit_dir
         self.audit_dir = Path(str(audit_dir))
 
     # -- 主入口 ------------------------------------------------------------
@@ -262,37 +271,53 @@ class JSTriage:
         if not node:
             return {"ok": False, "safe": True, "reason": "node_unavailable"}
         script = _NODE_WRAPPER.replace("{js}", js)
-        fd, tmp = tempfile.mkstemp(suffix=".js", prefix="vulnclaw_triage_")
-        try:
-            with io.open(fd, "w", encoding="utf-8") as fh:
-                fh.write(script)
+        # 见 docs/records/incidents/2026-09-30-js-sandbox-mkstemp-outside-try.md —— mkstemp 必须在 try 之内：否则临时目录/句柄异常会**穿透本函数"返回 dict + reason"的契约**、直接冒到 triage() 兜底 ⇒ B 路静默降级 C，与"沙箱压根没跑起来"无法区分（实证 `reason='exec_exception'`，失败在临时文件层而非 node/判据：裸压 `_sandbox_execute` 20/20 全 exec_ok）。
+        #
+        # 有界重试一次，**只对 exec_exception**（瞬时故障：Windows 偶发
+        # `OSError: [WinError 6] 句柄无效`，长会话/外部清理钩子叠加时更易现）。
+        # 安全与确定性结论一律不重试：unsafe_features_blocked 已在上方直接返回；
+        # timeout / exec_error 是确定性结果，重试只浪费时间。重试幂等（每次新临时
+        # 文件、不携带任何外部状态），故不会放大对目标或本机的影响。
+        result = None
+        for _attempt in range(2):
+            fd = tmp = None
             try:
-                # 超时可配置（JS_SANDBOX_TIMEOUT，默认 30s）：原硬编码 10s 在全量测试
-                # 负载下会被 node 冷启动+调度挤爆 → TimeoutExpired → B 路误降级 C（实测 flaky）。
-                sandbox_timeout = float(getattr(settings, "js_sandbox_timeout", 30.0))
-                proc = await asyncio.to_thread(
-                    subprocess.run,
-                    [node, "--max-old-space-size=64", tmp],
-                    capture_output=True, text=True, encoding="utf-8",
-                    errors="replace", timeout=sandbox_timeout,
-                )
-            except subprocess.TimeoutExpired:
-                return {"ok": False, "safe": True, "reason": "timeout"}
-            out = proc.stdout or ""
-            if "__EXIT__OK__" in out:
-                return {"ok": True, "safe": True, "reason": "exec_ok",
-                        "stdout_tail": out[-400:]}
-            err = (proc.stderr or "").strip().splitlines()
-            return {"ok": False, "safe": True, "reason": "exec_error",
-                    "error": err[-1] if err else "unknown"}
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("[K.2] node 沙箱执行异常: %s", exc)
-            return {"ok": False, "safe": True, "reason": "exec_exception"}
-        finally:
-            try:
-                Path(tmp).unlink()
-            except OSError:
-                pass
+                fd, tmp = tempfile.mkstemp(suffix=".js", prefix="vulnclaw_triage_")
+                with io.open(fd, "w", encoding="utf-8") as fh:
+                    fh.write(script)
+                try:
+                    # 超时可配置（JS_SANDBOX_TIMEOUT，默认 30s）：原硬编码 10s 在全量测试
+                    # 负载下会被 node 冷启动+调度挤爆 → TimeoutExpired → B 路误降级 C（实测 flaky）。
+                    sandbox_timeout = float(settings.js_sandbox_timeout)
+                    proc = await asyncio.to_thread(
+                        subprocess.run,
+                        [node, "--max-old-space-size=64", tmp],
+                        capture_output=True, text=True, encoding="utf-8",
+                        errors="replace", timeout=sandbox_timeout,
+                    )
+                except subprocess.TimeoutExpired:
+                    return {"ok": False, "safe": True, "reason": "timeout"}
+                out = proc.stdout or ""
+                if "__EXIT__OK__" in out:
+                    return {"ok": True, "safe": True, "reason": "exec_ok",
+                            "stdout_tail": out[-400:]}
+                err = (proc.stderr or "").strip().splitlines()
+                return {"ok": False, "safe": True, "reason": "exec_error",
+                        "error": err[-1] if err else "unknown"}
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[K.2] node 沙箱执行异常: %s", exc)
+                # 与上面 exec_error 分支口径对齐：**带上原因**。此前只写 debug 日志、
+                # 字典里无 error 字段 ⇒ 上层只能看到 "exec_exception" 四个字，
+                # 排查"为什么降级 C"完全无据（本次定位就卡在这里）。
+                result = {"ok": False, "safe": True, "reason": "exec_exception",
+                          "error": f"{type(exc).__name__}: {exc}"[:200]}
+            finally:
+                if tmp:
+                    try:
+                        Path(tmp).unlink()
+                    except OSError:
+                        pass
+        return result
 
     # -- LLM 分诊（默认实现：cheap 档 1 次调用） ---------------------------
     async def _llm_ask_default(self, js_snippet):
@@ -330,7 +355,7 @@ class JSTriage:
                     temperature=0.1, max_tokens=300, wrap_data=True,
                     retries=2, use_cache=False, usage_site="js:triage",
                 ),
-                timeout=float(getattr(settings, "ai_router_timeout", 90)),
+                timeout=float(settings.ai_router_timeout),
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("[K.2] LLM 分诊调用失败，降级 C: %s", exc)

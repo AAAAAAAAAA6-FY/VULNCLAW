@@ -53,7 +53,7 @@ from vulnclaw.core.settings import settings
 __all__ = ["correlate_findings", "build_chain_finding", "parse_chains"]
 
 #: 单次喂给 LLM 的发现上限（成本控制；超出的按严重度截断）
-MAX_FINDINGS_TO_LLM = 40
+MAX_FINDINGS_TO_LLM = settings.correlate_max_findings_to_llm
 #: 严重度合法集合（AI 给其它值时降级为链内最高）
 _VALID_SEVERITY = ("Critical", "High", "Medium", "Low", "Info")
 _SEV_RANK = {s: i for i, s in enumerate(_VALID_SEVERITY)}  # 越小越严重
@@ -220,7 +220,7 @@ async def correlate_findings(orch, *, max_findings: int = MAX_FINDINGS_TO_LLM) -
 
     fail-open：开关关闭 / 已确认发现不足 2 条 / LLM 不可用 / 解析失败 → 返回 []。
     """
-    if not getattr(settings, "ai_correlate_enabled", True):
+    if not settings.ai_correlate_enabled:
         logger.debug("[correlate] 开关关闭，跳过")
         return []
     try:

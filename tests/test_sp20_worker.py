@@ -17,7 +17,13 @@
 - e) execute_task：未知 type -> status=failed 且不抛错；
 - f) report_result：写 result key、删 assigned、XACK stream、RPUSH results 队列；
 - g) get_stats：基础字段齐全。
+- h) stop()：有界排空 —— 只**等待** in-flight 收尾，**绝不代任务 ACK**；受上限约束、可被取消中断
+    （2026-09-30 新增：审计项「Worker 缺优雅停机」的正确修法，见文末）。
+- i) start()：子循环异常时**连带回收兄弟任务** —— gather 默认不取消其余任务，
+    而 `_heartbeat_loop` 无任何兜底 ⇒ 心跳一挂，任务循环会变无主孤儿继续消费
+    Master 派发的任务（2026-10-04 新增：全仓 asyncio 正确性审计）。
 """
+import asyncio
 import json
 import time
 from unittest.mock import AsyncMock
@@ -210,3 +216,128 @@ async def test_g_get_stats_basic_fields(fake_redis):
 
     w._current_task = None
     assert w.get_stats()["current_task"] is None
+
+
+# ---------------------------------------------------------------------------
+# h) stop()：有界排空（只等不 ACK）
+#
+# 背景：审计称「Worker 缺优雅停机」。正确修法**不是**在 stop() 里补 ACK ——
+# ACK 的归属是 report_result()（任务真正完成后才 ACK）。若在 stop 里裸 ACK，
+# 消息会从消费组删除、Master 不再重分配 ⇒ **静默丢任务**，比"不排空"更糟。
+# 所以这里锁死的不变量是：**任何情况下 stop() 都不调用 xack**。
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_h1_stop_without_inflight_closes_redis(fake_redis):
+    w = await _connected_worker(fake_redis)
+    await w.stop()
+    fake_redis.close.assert_awaited_once()
+    fake_redis.xack.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_h2_stop_waits_inflight_without_acking(fake_redis, monkeypatch):
+    """in-flight 任务在窗口内收尾 ⇒ stop() 等到它结束，但**绝不代它 ACK**。"""
+    monkeypatch.setattr(DistributedWorker, "STOP_DRAIN_TIMEOUT", 5.0)
+    monkeypatch.setattr(DistributedWorker, "STOP_DRAIN_POLL", 0.05)
+    w = await _connected_worker(fake_redis)
+    w._current_task = {"task_id": "t-100"}
+    w._current_msg_id = "msg-100"
+
+    async def _finish_soon():
+        await asyncio.sleep(0.2)
+        w._current_task = None  # 模拟 report_result 走完后清空
+
+    bg = asyncio.create_task(_finish_soon())
+    await w.stop()
+    await bg
+
+    assert w._current_task is None                  # 排空成功
+    fake_redis.close.assert_awaited_once()
+    fake_redis.xack.assert_not_awaited()            # 关键：不代 ACK
+    assert w._current_msg_id == "msg-100"           # 未 ACK ⇒ 由 report_result 负责
+
+
+@pytest.mark.asyncio
+async def test_h3_stop_drain_is_bounded_and_leaves_unacked(fake_redis, monkeypatch):
+    """in-flight 永不结束 ⇒ stop() 必须在上限内退出，且保持未 ACK（不静默丢任务）。"""
+    monkeypatch.setattr(DistributedWorker, "STOP_DRAIN_TIMEOUT", 0.3)
+    monkeypatch.setattr(DistributedWorker, "STOP_DRAIN_POLL", 0.05)
+    w = await _connected_worker(fake_redis)
+    w._current_task = {"task_id": "t-101"}
+    w._current_msg_id = "msg-101"
+
+    t0 = time.time()
+    await w.stop()
+    elapsed = time.time() - t0
+
+    assert elapsed < 3.0, f"排空未受上限约束，耗时 {elapsed:.1f}s"
+    assert w._current_task is None
+    fake_redis.close.assert_awaited_once()
+    fake_redis.xack.assert_not_awaited()            # 超时也不 ACK ⇒ Master 会重分配
+    assert w._current_msg_id == "msg-101"
+
+
+@pytest.mark.asyncio
+async def test_h4_stop_drain_interrupted_by_cancel_still_closes_redis(fake_redis, monkeypatch):
+    """排空途中被取消（二次 Ctrl+C）⇒ 立即退出，且仍要关 Redis、不 ACK。"""
+    monkeypatch.setattr(DistributedWorker, "STOP_DRAIN_TIMEOUT", 10.0)
+    monkeypatch.setattr(DistributedWorker, "STOP_DRAIN_POLL", 0.05)
+    w = await _connected_worker(fake_redis)
+    w._current_task = {"task_id": "t-102"}
+
+    stop_task = asyncio.create_task(w.stop())
+    await asyncio.sleep(0.2)
+    stop_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stop_task
+
+    fake_redis.close.assert_awaited_once()          # finally 保证连接不泄漏
+    fake_redis.xack.assert_not_awaited()
+
+
+# ---------------------------------------------------------------------------
+# i) start()：子循环异常必须连带回收兄弟任务（2026-10-04 新增）
+#
+# 事故：`asyncio.gather` 默认 `return_exceptions=False` ⇒ 任一子任务抛错就**立即上抛
+# 且不取消其余任务**。而这里两侧不对称：`_task_loop` 自带 `except Exception` 兜底，
+# `_heartbeat_loop` **完全没有**兜底 ⇒ 心跳侧一次 Redis 断连就让 `start()` 抛出去，
+# `task_task` 变成无主孤儿：继续 pull_task / 执行任务，而 `stop()` 只等 `_current_task`
+# 收尾、根本够不到那个循环 ⇒ 一个"已经死了"的 worker 仍在悄悄消费 Master 派发的任务
+# 且永不上报结果。
+#
+# 为什么用**行为断言**而不是静态扫 `gather` 写法：全仓 46 处 gather 里绝大多数是正确
+# 的（子协程自带 try/except、或配 return_exceptions=True、或显式 cancel 回收 ——
+# 见 phases_executor.py:1361、mcp_server.py:2322-2326、phases_executor.py:1796-1803）。
+# 静态特征匹配必然误报，而会误报的守卫必然被加白名单绕过，最终养成"又误报"的忽略
+# 习惯，连真缺陷一起忽略。宁可退化成一条零误报的行为断言。
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_i1_start_cancels_task_loop_when_heartbeat_loop_raises(fake_redis, monkeypatch):
+    """心跳循环抛错 ⇒ start() 上抛，且任务循环**必须**收到取消（不得变成无主孤儿）。"""
+    w = await _connected_worker(fake_redis)
+    monkeypatch.setattr(DistributedWorker, "register", AsyncMock())  # start() 开头会 register
+
+    task_loop_cancelled = False
+
+    async def _boom():
+        # 心跳侧真实故障的替身：_heartbeat_loop 本身没有任何 except 兜底
+        raise RuntimeError("redis down")
+
+    async def _forever():
+        nonlocal task_loop_cancelled
+        try:
+            await asyncio.sleep(3600)  # 模拟"永不结束的任务循环"
+        except asyncio.CancelledError:
+            task_loop_cancelled = True
+            raise
+
+    monkeypatch.setattr(w, "_heartbeat_loop", _boom)
+    monkeypatch.setattr(w, "_task_loop", _forever)
+
+    with pytest.raises(RuntimeError, match="redis down"):
+        await w.start()
+
+    assert task_loop_cancelled is True, (
+        "gather 抛错后任务循环未被取消 ⇒ 它会继续 pull_task/执行任务，"
+        "而 start() 已退出、stop() 也够不到它（孤儿 worker 静默消费 Master 任务）"
+    )

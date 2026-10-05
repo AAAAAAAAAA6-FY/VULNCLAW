@@ -4,7 +4,7 @@
 # 反例：TTL=3600 单 IP 稳定（两次一致）-> 无 finding；值得注意：仅低 TTL 且两轮 IP 稳定
 #       按 fail-closed 铁律也不产出 finding（宁漏不误报）。
 # evidence_contains / reproduction 为深度统计口径字段（组 E 统计脚本读取）。
-module: vulnclaw.engines.net_engines
+module: vulnclaw.engines.net_tls_dns_engines
 class: DnsRebindingEngine
 engine: dns_rebinding
 # oracle_covered：判据依赖两次真实 DNS 解析（TOCTOU / 混合网段），

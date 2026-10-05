@@ -60,6 +60,11 @@ async def _probe_docker_async(docker_bin: str, timeout: int) -> bool:
         proc.kill()
         await proc.wait()
         return False
+    except asyncio.CancelledError:
+        # 2026-10-04：取消路径——`except Exception`（调用方 docker_available）捕不到
+        # CancelledError ⇒ docker version 探测进程继续在后台跑。裸 raise 保持取消语义。
+        proc.kill()
+        raise
     return proc.returncode == 0 and bool(out and out.strip())
 
 
@@ -115,7 +120,7 @@ def _target_in_scope(url: str) -> bool:
       - 校验抛异常/解析失败    → **False（fail-closed）** 并留可诊断日志
     """
     from vulnclaw.config.settings import settings
-    scope = getattr(settings, "allowed_scope", "")
+    scope = settings.allowed_scope
     if not scope:
         return True
     try:
@@ -180,6 +185,12 @@ async def run_isolated(
             return {"success": False, "timeout": True, "backend": "process",
                     "error": f"isolated 执行超时 ({timeout}s)", "cmd": " ".join(argv),
                     "duration": round(time.time() - started, 2)}
+        except asyncio.CancelledError:
+            # 2026-10-04：取消路径下 `except Exception` 捕不到 CancelledError
+            # （BaseException 子类）⇒ PoC 子进程继续在后台跑并占住 workdir 句柄，
+            # Windows 上后续 rmtree 静默失败。裸 raise 保持取消语义。
+            proc.kill()
+            raise
         stdout = out.decode("utf-8", "ignore")
         stderr = err.decode("utf-8", "ignore")
         if len(stdout) > max_output:

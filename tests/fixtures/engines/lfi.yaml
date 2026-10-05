@@ -1,4 +1,4 @@
-module: vulnclaw.engines.web_engines
+module: vulnclaw.engines.web_file_engines
 class: LFIEngine
 engine: lfi
 

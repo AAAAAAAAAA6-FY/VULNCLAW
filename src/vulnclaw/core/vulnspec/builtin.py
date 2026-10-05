@@ -305,10 +305,10 @@ _BUILTIN: List[Dict] = [
         "category": "info_disclosure",
         "payloads": ["{__schema{types{name}}}", "{__typename}",
                      "query{__schema{queryType{name}}}"],
-        # ⚠️ 只认**内省响应的 JSON 键形态**（"__schema": / "__typename": / "queryType":），
-        # 不能只搜 __schema 字样：真实误报（2026-09-12 外部测试集实测）——
-        # 回显型服务（如 httpbin /get）会把我们发出去的 payload `{__schema{types{name}}}`
-        # 原样回显，于是"我方载荷的回显"被误判成"内省开放"。
+        # ⚠️ 只认**内省响应的 JSON 键形态**（"__schema": / "__typename": / "queryType":）。
+        # 见 docs/records/incidents/2026-09-12-vulnspec-external-fp.md —— 不能只搜 __schema
+        #   字样：回显型服务（如 httpbin /get）会把我们发出去的 payload 原样回显，于是
+        #   "我方载荷的回显"被误判成"内省开放"（外部测试集实测）。
         "detect": {"type": "regex",
                    "patterns": [r'"__schema"\s*:', r'"__typename"\s*:', r'"queryType"\s*:'],
                    "require_content_type": "json"},
@@ -835,7 +835,7 @@ def _inject_external_sigs() -> None:
     """
     try:
         from vulnclaw.core.settings import settings
-        path = str(getattr(settings, "external_sigs_path", "") or "")
+        path = str(settings.external_sigs_path or "")
         if not path or not os.path.isfile(path):
             return
         with open(path, "r", encoding="utf-8") as fh:

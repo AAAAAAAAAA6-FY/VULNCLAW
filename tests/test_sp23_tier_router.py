@@ -37,7 +37,8 @@ def _canonical_aliases(b):
     return {
         "1": b.providers["zhipu"]["model"],
         "2": b.providers["aliyun"]["model"],
-        "4": b.providers["siliconflow"]["model"],
+        # 2026-09-27：硅基流动已下线（余额耗尽 402），expensive 档位改由 aliyun 承接
+        "4": b.providers["aliyun"]["model"],
         "5": "glm-4.7",
     }
 
@@ -59,7 +60,7 @@ async def test_off_switch_returns_same_pool_as_get_client(monkeypatch):
         await b.record_result("zhipu", False)
         await b.record_result("aliyun", False)
     _c, provider, _m = await b.get_client_for_tier("cheap")
-    assert provider == "siliconflow"
+    assert provider in b.get_all_providers()
 
 
 @pytest.mark.asyncio
@@ -69,8 +70,8 @@ async def test_on_switch_lands_on_model_code_subsets(monkeypatch):
     assert p1 in ("zhipu", "aliyun")
     assert m1 in ("glm-4-flash", "qwen-plus-2025-07-28")
     _c, p2, m2 = await b.get_client_for_tier("expensive")
-    assert p2 in ("siliconflow",)
-    assert m2 == "deepseek-ai/DeepSeek-V3.1-Terminus"
+    assert p2 == "aliyun"
+    assert m2 == b.providers["aliyun"]["model"]
 
 
 @pytest.mark.asyncio
@@ -84,7 +85,7 @@ async def test_failover_within_tier_subset(monkeypatch):
     assert b.providers["zhipu"]["available"] is False
     # expensive 子集不受 cheap 故障影响
     _c, p2, _m = await b.get_client_for_tier("expensive")
-    assert p2 == "siliconflow"
+    assert p2 == "aliyun"
 
 
 @pytest.mark.asyncio
@@ -123,7 +124,7 @@ async def test_get_tier_client_module_helper(monkeypatch):
     _c, p, _m = await get_tier_client("cheap")
     assert p in ("zhipu", "aliyun")
     _c, p2, _m = await get_tier_client("expensive")
-    assert p2 == "siliconflow"
+    assert p2 == "aliyun"
 
 
 @pytest.mark.asyncio

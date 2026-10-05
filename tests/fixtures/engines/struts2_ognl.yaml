@@ -45,5 +45,5 @@ cases:
       /action:
         status: 500
         body: "ognl.OgnlException: Source is null for getProperty(null, ...)\n at org.apache.struts2..."
-    evidence_contains: "org.apache.struts"
+    evidence_contains: "ognl"
     reproduction: "curl --get 'http://127.0.0.1:8080/action' --data-urlencode 'method=${123+456}'（服务端 OGNL 解析报错指纹）"

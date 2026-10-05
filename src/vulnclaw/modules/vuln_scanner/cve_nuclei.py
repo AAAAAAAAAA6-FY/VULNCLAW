@@ -93,7 +93,8 @@ async def run_arjun(url: str, timeout: int = 30) -> List[str]:
         result = await run_tool(
             "arjun",
             args=["-u", url, "-T", str(timeout), "-q", "-o", out_path],
-            timeout=timeout + 30,
+            # 见 docs/records/incidents/2026-09-20-arjun-timeout-breaker.md —— 原来 `timeout+30`（默认 60s）对参数爆破**太短**：arjun 要发几百个请求（`-T` 只是**单请求**上限）⇒ pornbox 真扫 `arjun 超时(60s)` ×10 → ToolGov 熔断 600s、全程零产出。故总超时随单请求上限同步放大：timeout × 4 + 60，地板 180s。
+            timeout=max(180, timeout * 4 + 60),
         )
 
         params: List[str] = []
@@ -257,18 +258,41 @@ async def run_nuclei_community_line(
         targets += [t for t in extra if t and t.rstrip("/") != (target or "").rstrip("/")]
     except Exception:  # noqa: BLE001 - 目标收集失败不影响主域根
         audit_suppressed()
+    # 见 docs/records/incidents/2026-09-22-nuclei-content-fold.md —— **内容折叠**：
+    # `collect_line_targets` 只做 URL 级去重（剥 query 后按路径），而同内容（body sha256
+    # 相同）的不同路径会全部进清单 ⇒ 11 目标 × 13786 模板 = 对**同一份内容**重复跑 11 遍
+    # （每轮 240s 超时、恒 0 结果）。此处同内容只保留 1 个代表；取不到指纹（非 200/非 HTML/
+    # 超时）的目标**一律保留**（fail-open，绝不误删）。
+    try:
+        if len(targets) > 2 and bool(int(settings.content_fold_enable or 0)):
+            from vulnclaw.core.catch_all import (
+                fingerprint_urls, fold_plan, same_content_groups,
+            )
+            _probe = int(settings.nuclei_content_fold_probe or 16)
+            _fp = await fingerprint_urls(targets, limit=_probe)
+            _plan = fold_plan(same_content_groups(_fp))
+            if _plan:
+                _before = len(targets)
+                targets = [t for t in targets if t not in _plan]
+                logger.info(
+                    "🔬 [Nuclei社区线] 内容折叠: %s → %s 个目标（%s 个同内容端点归并到代表）",
+                    _before, len(targets), len(_plan),
+                )
+    except Exception:  # noqa: BLE001 - 折叠失败绝不影响扫描
+        audit_suppressed()
+
     logger.info(f"🧬 [Nuclei社区线] 模板健康 OK({count}), 准备扫描 {len(targets)} 个目标(severity={severity}, timeout={timeout}s)")
     # 审计M：nuclei 在本机/小站点常整体超时（真扫实证：每端点 300s、exit=-1、
     # 输出 0B、0 结果），逐端点重试会把整轮预算烧光（extras 曾自适应给到 1704s，
     # 而 nuclei 一条结果都没产出）。对策：
     #   ① 单端点超时封顶（默认 120s）；
     #   ② 连续"疑似超时"达阈值即熔断本轮剩余目标，不再逐个白等。
-    _cap = int(getattr(settings, "nuclei_community_timeout_cap", 120) or 120)
+    _cap = int(settings.nuclei_community_timeout_cap or 120)
     if timeout > _cap:
         logger.info(f"🧬 [Nuclei社区线] 单端点超时封顶: {timeout}s → {_cap}s")
         timeout = _cap
     _fail = {"n": 0, "aborted": False}
-    _max_fail = max(1, int(getattr(settings, "nuclei_community_max_fail", 3) or 3))
+    _max_fail = max(1, int(settings.nuclei_community_max_fail or 3))
 
     out: list = []
     seen_key: set = set()
@@ -316,7 +340,36 @@ async def run_nuclei_community_line(
                 r["line_target"] = url
                 out.append(r)
 
-    await asyncio.gather(*(_scan_one(u) for u in targets), return_exceptions=True)
+    # 2026-09-19：多目标批量路径（NUCLEI_BATCH_TARGETS=1 且目标>1 时启用）。
+    # 逐端点调用的问题不是"并发不够"，而是**每个端点都要重新加载 2.7 万模板元数据**——
+    # 目标一多，固定开销线性叠加；批量 `-l` 让 nuclei 自己并发，启动只付一次。
+    # 零行为变更：默认关闭，关闭时完全走原逐端点路径（保留其熔断语义）。
+    _batch_on = bool(settings.nuclei_batch_targets) and len(targets) > 1
+    if _batch_on:
+        _bto = max(int(timeout), min(int(timeout) * 2, int(settings.nuclei_run_timeout or 600)))
+        logger.info(
+            f"🧬 [Nuclei社区线] 批量模式: {len(targets)} 个目标 → 单次 -l 调用(timeout={_bto}s)"
+        )
+        _brs: list = []
+        try:
+            _brs = await run_nuclei_async(
+                targets[0], severity=severity, timeout=_bto, targets=targets[1:]
+            )
+        except Exception as _be:  # noqa: BLE001 - 批量失败按"本轮无结果"处理（不阻断主流程）
+            logger.warning(f"🧬 [Nuclei社区线] 批量调用失败: {_be}")
+        for r in _brs or []:
+            _k = (r.get("template") or "", r.get("matched") or "", r.get("url") or "")
+            _kk = (_k[0].encode("utf-8", "replace"), _k[1].encode("utf-8", "replace"),
+                   _k[2].encode("utf-8", "replace"))
+            if _kk in seen_key:
+                continue
+            seen_key.add(_kk)
+            r = dict(r)
+            # 批量模式下 line_target 取该结果自己的 url（nuclei 结果自带），否则退回首个目标
+            r["line_target"] = str(r.get("url") or "").rstrip("/") or targets[0]
+            out.append(r)
+    else:
+        await asyncio.gather(*(_scan_one(u) for u in targets), return_exceptions=True)
 
     # D 方案补充：Nikto Web 漏洞扫描（声明未接线的 web_probe 能力）。
     # 仅在主域根跑一次（不摊到端点预算，避免耗时爆炸）；结果与 nuclei 同源去重 +
@@ -458,7 +511,7 @@ async def _native_template_audit(
         from vulnclaw.core.native_templates import load_template, run_template
     except Exception:  # noqa: BLE001
         return
-    base = os.path.expanduser(getattr(settings, "nuclei_template_dir", "") or "~/nuclei-templates")
+    base = os.path.expanduser(settings.nuclei_template_dir or "~/nuclei-templates")
     if not os.path.isdir(base):
         logger.debug("🧬 [原生模板审计] 模板目录不存在，跳过")
         return
@@ -507,6 +560,45 @@ async def _native_template_audit(
         logger.info(f"🧬 [原生模板审计] 一致样例: {tid}")
 
 
+def _parse_nuclei_output(output_file: str) -> List[Dict]:
+    """解析 nuclei `-o`(jsonl) 输出为统一结果列表。
+
+    见 docs/records/incidents/2026-09-19-nuclei-timeout-drop-partial.md —— 本函数抽出（原为 run_nuclei_async 内联块）就是为了让**超时路径也能解析**：nuclei 的 `-o` 是**增量写**，进程被超时杀掉前已命中的结果就在文件里；原先 `except asyncio.TimeoutError: return []` 会把它们一并丢掉 = 纯漏报。任何解析异常都退化为"返回已解析部分"，绝不抛出。
+    """
+    results: List[Dict] = []
+    try:
+        if not os.path.exists(output_file):
+            return results
+        if os.path.getsize(output_file) == 0:
+            logger.warning("🧬 [Nuclei] 输出文件为空，跳过解析（未发现漏洞或工具未写入结果）")
+            return results
+        with open(output_file, 'r', encoding='utf-8') as f:
+            line_no = 0
+            for line in f:
+                line_no += 1
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    data = json.loads(line)
+                    info = data.get('info', {}) or {}
+                    results.append({
+                        'template': data.get('template-id', ''),
+                        'severity': data.get('severity', ''),
+                        'info': info.get('description', '') or info.get('name', ''),
+                        'matched': data.get('matched-at', ''),
+                        'url': data.get('host', ''),
+                        'raw': data
+                    })
+                except json.JSONDecodeError as e:
+                    logger.warning(
+                        f"🧬 [Nuclei] JSON 解析失败（L{line_no}）: {e} line[:120]={line[:120]}"
+                    )
+    except Exception as e:  # noqa: BLE001 - 解析异常按"返回已解析部分"处理
+        logger.warning(f"🧬 [Nuclei] 结果解析异常（返回已解析部分 {len(results)} 条）: {e}")
+    return results
+
+
 async def run_nuclei_async(
     target: str,
     severity: str = "critical,high,medium,low",
@@ -516,6 +608,7 @@ async def run_nuclei_async(
     exclude_severity: str = "info",
     template_ids: Optional[List[str]] = None,
     workflow: Optional[str] = None,
+    targets: Optional[List[str]] = None,
 ) -> List[Dict]:
     """
     异步运行 Nuclei 扫描，返回结果列表。
@@ -547,11 +640,28 @@ async def run_nuclei_async(
             "fast": "critical,high",
             "balanced": "critical,high,medium",
             "full": "critical,high,medium,low",
-        }.get(str(getattr(settings, "nuclei_template_tier", "balanced") or "balanced").lower(),
+        }.get(str(settings.nuclei_template_tier or "balanced").lower(),
               "critical,high,medium")
         if _tier_sev and _tier_sev != severity:
             severity = _tier_sev
             logger.info(f"🧬 [Nuclei] 按模板档位 {settings.nuclei_template_tier} 收窄 severity -> {severity}")
+
+    # 见 docs/records/incidents/2026-09-19-nuclei-missing-template-dir.md —— 此前**从不传 `-t`**，nuclei 乃用默认 `~/nuclei-templates`，而 scan_main 把 HOME/USERPROFILE 重定向到 `_runtime_cache/tools` ⇒ 目录不存在 ⇒ 退化为联网找模板并静默等到被超时杀掉（实测 >75s 零输出、5/5 目标复现）。故显式传 `-t <模板目录>` + `-disable-update-check`，目录不可用则 fail-closed。
+    _tdir = str(settings.nuclei_template_dir or "").strip()
+    _tdir_abs = os.path.expanduser(_tdir) if _tdir else ""
+    if _tdir_abs and not os.path.isabs(_tdir_abs):
+        try:
+            from vulnclaw.paths import PROJECT_ROOT as _PROJECT_ROOT_DIR
+
+            _tdir_abs = os.path.join(str(_PROJECT_ROOT_DIR), _tdir_abs)
+        except Exception:  # noqa: BLE001 - 解析失败按未配置处理（fail-closed）
+            _tdir_abs = ""
+    if not _tdir_abs or not os.path.isdir(_tdir_abs):
+        logger.warning(
+            f"⚠️ [Nuclei] 模板目录缺失/不可用，跳过本次扫描（fail-closed，绝不空跑）: "
+            f"{_tdir_abs or '(未配置 NUCLEI_TEMPLATE_DIR)'}"
+        )
+        return []
 
     # 创建临时输出文件
     with tempfile.NamedTemporaryFile(mode='w+', suffix='.json', delete=False) as f:
@@ -559,15 +669,57 @@ async def run_nuclei_async(
 
     code = -999
     out = err = ""
+    cmd = ""  # 提前初始化：异常分支（如超时/run_tool 直接抛错）也会引用它
+    target_file = ""  # 批量模式（-l）的临时目标清单；finally 中清理
     try:
-        args = [
-            "-u", target,
+        # 多目标批量（`-l`）：nuclei 每次启动都要加载 2.7 万模板的元数据（Windows 上数十秒），
+        # 逐目标起进程等于把这份**固定开销重复付 N 次**；批量一次只付一次（内部自带并发）。
+        # 单目标/未传 targets 时保持 `-u` 原行为（零行为变更）。
+        _tlist = [str(t).strip() for t in (targets or []) if str(t).strip()]
+        if _tlist:
+            _base_t = str(target).strip()
+            _tlist = [_base_t] + [t for t in _tlist if t != _base_t]
+        if len(_tlist) > 1:
+            _tf = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8")
+            _tf.write("\n".join(_tlist))
+            _tf.close()
+            target_file = _tf.name
+            _target_arg = ["-l", target_file]
+            logger.info(
+                f"🧬 [Nuclei] 批量模式：{len(_tlist)} 个目标经 `-l` 单次调用"
+                f"（省 {len(_tlist) - 1} 次模板元数据加载）"
+            )
+        else:
+            _target_arg = ["-u", target]
+        args = _target_arg + [
             "-severity", severity,
             "-o", output_file,
             "-timeout", str(settings.nuclei_per_host_timeout),
             "-retries", str(settings.nuclei_retries),
             "-rl", str(settings.nuclei_rate_limit),
         ]
+        # 见 docs/records/incidents/2026-09-20-nuclei-template-not-recursive.md —— `-t <模板库根目录>` **不递归**：根目录下只有协议子目录（实测 top_level_yaml=0）⇒ nuclei 报 `no templates found`、整轮全灭，而平台自检是**递归**统计报 OK(13786)，两套口径不一致长期掩盖了这个 P1。故逐个显式传协议子目录（workflows 走 `-w`；helpers/profiles/cve_index 排除）。
+        _tpl_subs = [d for d in (
+            "http", "dns", "network", "ssl", "cloud", "headless",
+            "javascript", "file",
+        ) if os.path.isdir(os.path.join(_tdir_abs, d))]
+        if _tpl_subs:
+            for _sub in _tpl_subs:
+                args.extend(["-t", os.path.join(_tdir_abs, _sub)])
+            logger.info(
+                f"🧬 [Nuclei] 模板按协议子目录显式加载 {len(_tpl_subs)} 个: "
+                f"{', '.join(_tpl_subs)}（根目录直挂会被 nuclei 判为 no templates）"
+            )
+        else:
+            args.extend(["-t", _tdir_abs])
+        args.append("-disable-update-check")
+        # 见 docs/records/incidents/2026-09-29-nuclei-interactsh-hang.md —— nuclei 启动即向**境外 interactsh OOB** 注册客户端，本环境不可达 ⇒ 卡在 `178.128.212.209:443` 握手：进程活着、CPU 78s 只 +0.7s、**一个目标请求都不发**（平台侧即"卡死"，且让整轮扫描在 recon 阶段白等）。NUCLEI_NO_INTERACTSH=1 ⇒ 传 `-no-interactsh` 跳过注册（代价：放弃 OOB 型模板）。
+        if bool(settings.nuclei_no_interactsh):
+            args.append("-no-interactsh")
+            logger.info("🧬 [Nuclei] 已禁用内置 interactsh OOB 注册"
+                        "（NUCLEI_NO_INTERACTSH=1；避免卡在不可达的境外 OOB 服务端）")
+        # 先落一份命令串：异常/超时分支要在 run_tool 返回之前就用到它
+        cmd = "nuclei " + " ".join(args)
         # 2026-09-17：workflow 优先 —— `-w` 走 Nuclei 的多步攻击链引擎
         # （版本探测 → 对应 CVE → 后续利用），而不是"单模板单请求"。
         # 与 -id/-tags **互斥**：workflow 自带 flow 编排，叠加模板选择逻辑会互相干扰。
@@ -615,29 +767,10 @@ async def run_nuclei_async(
             if file_size == 0:
                 logger.warning("🧬 [Nuclei] 输出文件为空，跳过解析（未发现漏洞或工具未写入结果）")
             else:
-                with open(output_file, 'r', encoding='utf-8') as f:
-                    line_no = 0
-                    for line in f:
-                        line_no += 1
-                        line = line.strip()
-                        if not line:
-                            continue
-                        try:
-                            data = json.loads(line)
-                            info = data.get('info', {})
-                            results.append({
-                                'template': data.get('template-id', ''),
-                                'severity': data.get('severity', ''),
-                                'info': info.get('description', '') or info.get('name', ''),
-                                'matched': data.get('matched-at', ''),
-                                'url': data.get('host', ''),
-                                'raw': data
-                            })
-                        except json.JSONDecodeError as e:
-                            logger.warning(f"🧬 [Nuclei] JSON 解析失败（L{line_no}）: {e} line[:120]={line[:120]}")
+                results = _parse_nuclei_output(output_file)
         logger.info(f"🧬 [Nuclei] 解析完成，共 {len(results)} 条结果")
         # P1-5：原生模板一致性审计（开关默认关；只读对比，不影响主结果）
-        if getattr(settings, "native_templates_compare", False):
+        if settings.native_templates_compare:
             try:
                 await _native_template_audit(
                     target, {str(r.get("template") or "") for r in results}, timeout=timeout
@@ -646,8 +779,15 @@ async def run_nuclei_async(
                 logger.debug(f"🧬 [原生模板审计] 未执行: {e}")
         return results
     except asyncio.TimeoutError:
-        logger.warning(f"🧬 [Nuclei] 进程通信超时 (> {timeout + 30}s)；cmd={' '.join(cmd)}")
-        return []
+        # 见 docs/records/incidents/2026-09-19-nuclei-timeout-drop-partial.md —— 超时不再直接丢弃结果：nuclei 的 `-o` 是**增量写**，原先 `return []` 会把已确认的命中一起丢掉（纯漏报，且与模板选择无关）。这里解析已写入的部分结果，模板/severity/tags 一律不动（不漏报、不改误报面）。
+        logger.warning(
+            f"🧬 [Nuclei] 进程通信超时 (> {timeout + 30}s)；保留已写入的部分结果"
+            f"（-o 为增量写）；cmd={' '.join(cmd)}"
+        )
+        _partial = _parse_nuclei_output(output_file)
+        if _partial:
+            logger.warning(f"🧬 [Nuclei] 超时前已写入 {len(_partial)} 条命中，已保留（未丢弃）")
+        return _partial
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(
             f"🧬 [Nuclei] 运行异常: {e} (exit={code})；stderr[:300]={(err or '')[:300]}"
@@ -657,6 +797,11 @@ async def run_nuclei_async(
         if os.path.exists(output_file):
             try:
                 os.unlink(output_file)
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
+        if target_file and os.path.exists(target_file):
+            try:
+                os.unlink(target_file)  # 批量模式临时目标清单
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
 

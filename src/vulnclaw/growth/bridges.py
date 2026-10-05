@@ -172,7 +172,7 @@ def _shadow_enabled() -> bool:
     """影子模式开关（默认开）：主开关关闭时是否仍"跑判定但只统计"。"""
     try:
         from vulnclaw.config.settings import settings
-        return bool(getattr(settings, "growth_shadow_mode", True))
+        return bool(settings.growth_shadow_mode)
     except Exception:  # noqa: BLE001 - settings 不可用时保守开启
         return True
 

@@ -10,7 +10,14 @@
 - extract_data: 自动提取数据库信息（banner/当前库/所有库/表/列/数据）
 - generate_poc: 生成 SQLMap 命令行 POC
 
-安全约束：实际提取仅在 --dangerous 模式下执行。
+安全约束（2026-10-03 起以代码为准）：
+  - **验证类**动作（confirm / check_waf / generate_poc）默认可用 —— 它们只复核
+    "注入点是否存在" 与 WAF 指纹，不读业务数据、不改变目标状态；
+  - **数据提取类**动作（extract_data / extract / enumerate_columns / _extract_via_cli）
+    必须过 `core/danger_guard`（`db_data_extraction`）+ `http_client.url_in_scope`
+    两道闸门，默认 COMPLIANCE_MODE=ON 时**一律拒绝**（见 `_gate_data_extraction`）。
+    此前这些入口直连子进程、**不过任何闸门**（调用方的 `sqli_sqlmap_confirm` /
+    `sqli_sqlmap_extract` 是功能开关，不是安全闸门）。
 """
 import asyncio
 import json
@@ -24,7 +31,7 @@ import aiohttp
 
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
-from vulnclaw.core.utils import get_tool_path
+from vulnclaw.core.utils import get_tool_path, kill_subprocess_on_timeout
 from urllib.parse import urlparse
 
 
@@ -37,6 +44,65 @@ def _invoke(tool_path: str) -> List[str]:
     if tool_path and str(tool_path).endswith(".py"):
         return [sys.executable, tool_path]
     return [tool_path] if tool_path else []
+
+
+class SqlmapDataExtractionBlocked(RuntimeError):
+    """数据提取类动作被合规模式 / scope 门 / 危险门卫拒绝（G-03，fail-closed）。"""
+
+
+# 数据提取类动作清单（收口在 `_gate_data_extraction`；**新增提取入口必须登记到这里**）。
+SQLMAP_DATA_EXTRACTION_ACTIONS = (
+    "extract_data",     # 全量提取（--banner/--dbs/--tables/--columns/--dump，含 API 模式 dump=True）
+    "extract",          # 最小化提取（DBMS 指纹 / 当前库 / 当前用户 / 表名）
+    "enumerate_columns",  # 列枚举（--columns，结构探测）
+    "_extract_via_cli",   # CLI 回退路径（与 extract_data 同一命令构造）
+)
+
+
+def _gate_data_extraction(action: str, url: str = "") -> None:
+    """数据提取类动作的**唯一闸门**（G-03，fail-closed：不放行 ⇒ 抛异常，绝不静默继续）。
+
+    为什么要这道门（历史缺陷）：这些入口直接起 sqlmap 子进程
+    （命令行含 `--banner --current-db --current-user --dbs --tables --columns --dump`），
+    **既不过 `http_client.url_in_scope`（scope 门）也不过 `tool_registry.run_tool`（工具门）**
+    ⇒ COMPLIANCE_MODE=ON 也完全拦不住拖库。而调用方 `phases_executor._maybe_sqlmap_confirm`
+    里的 `sqli_sqlmap_confirm` / `sqli_sqlmap_extract` 开关是**功能开关**（"要不要做这一步"），
+    不是安全闸门，不能当合规依据。
+
+    两道判定（都缺一不可）：
+      1. `url_in_scope`（ALLOWED_SCOPE 配置了就必须命中；未配置 = 未启用对外扫描，保持放行）
+      2. `guard.require_approval("db_data_extraction")` —— COMPLIANCE_MODE 默认 ON ⇒ 硬拒绝
+         （即使 DANGEROUS_MODE=allow / DANGEROUS_ALLOW 也绕不过，与 require_approval 一致）
+
+    **边界（不要越界扩大）**：`confirm` / `check_waf` / `generate_poc` **不**走这道门 ——
+    它们只复核注入点是否存在，既不读业务数据也不改目标状态，是 SQLi 检测链的正常组成部分。
+    """
+    if action not in SQLMAP_DATA_EXTRACTION_ACTIONS:
+        raise ValueError(f"未登记的数据提取动作: {action}（请先登记到 SQLMAP_DATA_EXTRACTION_ACTIONS）")
+    detail = f"action={action} url={url}"[:200]
+    try:
+        from vulnclaw.core.danger_guard import guard
+    except Exception as exc:  # noqa: BLE001 - 门卫不可用 ⇒ fail-closed（绝不静默放行拖库）
+        raise SqlmapDataExtractionBlocked(
+            f"danger_guard 不可用，拒绝数据提取（fail-closed）: {exc}"
+        ) from exc
+    try:
+        from vulnclaw.core.http_client import url_in_scope
+
+        _in_scope = bool(url_in_scope(url))
+    except Exception as exc:  # noqa: BLE001 - scope 判定异常按 fail-closed（不猜）
+        raise SqlmapDataExtractionBlocked(
+            f"scope 判定失败，拒绝数据提取（fail-closed）: {exc}"
+        ) from exc
+    if not _in_scope:
+        raise SqlmapDataExtractionBlocked(
+            f"目标不在 ALLOWED_SCOPE 内，拒绝数据提取: {url}"
+        )
+    if not guard.require_approval("db_data_extraction", detail):
+        raise SqlmapDataExtractionBlocked(
+            f"数据提取类动作被拒绝（COMPLIANCE_MODE 默认开启）: {detail}。"
+            "如确需在授权目标上执行，显式设 COMPLIANCE_MODE=0 并自行承担合规责任。"
+        )
 
 
 # ============================================================
@@ -205,7 +271,7 @@ class SQLMapAPIDaemon:
             logger.info(f"💉 [SQLMap] sqlmapapi 不可用，回退 CLI 模式: {exc}")
             return False
 
-        for _ in range(24):  # 最多等待 ~12s
+        for _ in range(settings.sqlmap_poll_max):  # 最多等待 ~12s
             await asyncio.sleep(0.5)
             if cls._process.returncode is not None:
                 logger.warning("💉 [SQLMap] sqlmapapi 进程退出，回退 CLI 模式")
@@ -266,7 +332,39 @@ class SQLMapWrapper:
         self.level = level
         self.risk = risk
         self._sqlmap_path: Optional[str] = None
+        # 2026-10-03：此前 `mkdtemp` 在 __init__ 无条件创建，但清理只写在
+        # `_extract_via_cli` 的 finally 里 ⇒ 该类的**其余所有入口**
+        # （confirm / extract / enumerate_columns / _extract_via_cli 之外的路径）
+        # 每建一个实例就在 %TEMP% 留一个 `sqlmap_XXXX` 目录。
+        # 而 `phases_executor.py:2128` 的 SQLi 引擎任务是**每条参数一个实例**
+        # ⇒ 大批量扫描时目录数与任务数同阶增长。
         self._output_dir = tempfile.mkdtemp(prefix="sqlmap_")
+        self._cleaned = False
+
+    def cleanup(self) -> None:
+        """删除本实例的临时目录（幂等）。
+
+        2026-10-03 新增：`ignore_errors=True` 会把"被残留进程占用导致删不掉"
+        完全隐藏，故这里在删不掉时告警。
+        """
+        if self._cleaned or not self._output_dir:
+            return
+        self._cleaned = True
+        import shutil
+        if os.path.isdir(self._output_dir):
+            shutil.rmtree(self._output_dir, ignore_errors=True)
+            if os.path.isdir(self._output_dir):
+                logger.warning(
+                    f"⚠️ [SQLMap] 临时目录删除不完整（可能有残留 sqlmap 进程占用）: "
+                    f"{self._output_dir}"
+                )
+
+    def __del__(self):
+        """兜底清理：即使调用方忘了显式 cleanup（含异常路径/未用 CLI 的入口）。"""
+        try:
+            self.cleanup()
+        except Exception:  # noqa: BLE001 - __del__ 里绝不能抛
+            pass
 
     def _get_sqlmap_path(self) -> str:
         """获取 sqlmap 可执行文件路径。"""
@@ -290,13 +388,14 @@ class SQLMapWrapper:
         return bool(getattr(SQLMapAPIDaemon, "_ready", False))
 
     # ============================================================
-    # WAF → tamper 选型（2026-09-17：激活此前**从未被调用**的 check_waf）
+    # WAF → tamper 选型（激活此前**从未被调用**的 check_waf）
     # ============================================================
-    # 实测背景：`thirdparty/sqlmap/tamper/` 有 74 个脚本，但全项目**从未传过 `--tamper`**；
-    # `check_waf()` 能识别 WAF 类型（cloudflare/safedog/宝塔/阿里云…），却**没有任何调用者**
-    # —— 属死代码。"知道有 WAF"这件事从未转化为任何检测能力，导致有 WAF 的站 SQLi 基本哑火。
+    # 见 docs/records/incidents/2026-09-17-sqlmap-context-never-passed.md —— 实测背景：
+    #   `thirdparty/sqlmap/tamper/` 有 74 个脚本，但全项目**从未传过 `--tamper`**；
+    #   `check_waf()` 能识别 WAF 类型却**没有任何调用者**（死代码）⇒ "知道有 WAF"从未转化为
+    #   检测能力，有 WAF 的站 SQLi 基本哑火。
     #
-    # 安全边界（重要）：本表只选**纯语法混淆类** tamper
+    # 安全边界（重要，纪律留在本文件）：本表只选**纯语法混淆类** tamper
     # （注释替空格 / 大小写随机 / 字符编码 / 关键字版本化拼接），
     # **不含任何 RCE、文件读写、堆叠注入类脚本** —— 用途是让 SQLi **检测**在 WAF 下能打进去，
     # 不是"利用"。
@@ -368,9 +467,13 @@ class SQLMapWrapper:
         Returns:
             结构化结果字典（API 模式额外附带 raw 原始响应）。
         """
+        # G-03 闸门：全量提取（含 API 模式 dump=True）属数据提取类，默认合规档拒绝
+        _gate_data_extraction("extract_data", url)
         cookie = self._get_cookie()
-        # 2026-09-17：把 recon / WAF 上下文转成 sqlmap 的**收敛型**参数。
-        # 设计取舍：这里只接"缩小尝试范围 / 提升注入可达性"的参数
+        # 见 docs/records/incidents/2026-09-17-sqlmap-context-never-passed.md —— 把 recon /
+        #   WAF 上下文转成 sqlmap 的**收敛型**参数：实测原先从不把指纹传给 sqlmap，它只能对
+        #   所有方言盲试（请求更多、命中更慢）。
+        # 设计取舍（纪律，留在本文件）：这里只接"缩小尝试范围 / 提升注入可达性"的参数
         # （dbms / technique / threads / tamper 语法混淆），
         # **不接** --os-shell / --file-read / --sql-query 等攻击类参数 ——
         # 后者在 core/danger_guard 的黑名单里，必须显式放行才可用（本轮已补齐盲区）。
@@ -481,6 +584,8 @@ class SQLMapWrapper:
         ``extra``：与 API 模式同语义的**收敛型**参数（dbms / technique / threads / tamper）。
         回退路径不应比主路径弱 —— 否则"sqlmapapi 没起来"会静默降低检测能力。
         """
+        # G-03 闸门：CLI 回退路径与 API 路径同等对待（同一套 `--dump` 级命令）
+        _gate_data_extraction("_extract_via_cli", url)
         sqlmap = self._get_sqlmap_path()
         cookie = cookie or self._get_cookie()
         output_file = os.path.join(self._output_dir, "result.json")
@@ -541,13 +646,18 @@ class SQLMapWrapper:
 
         except asyncio.TimeoutError:
             logger.error(f"❌ [SQLMap] 超时 ({self.timeout}s)")
+            # 2026-10-03：wait_for 超时不杀子进程 ⇒ sqlmap 继续拖库并占住
+            # 临时目录 ⇒ 下面 rmtree 静默失败、目录泄漏，且进程变孤儿。
+            await kill_subprocess_on_timeout(process)
             return {"error": "timeout", "banner": "", "databases": []}
+        except asyncio.CancelledError:
+            # 2026-10-04：取消路径同样要杀（finally 的 cleanup 仍会跑，删临时目录）。
+            await kill_subprocess_on_timeout(process)
+            raise
         except FileNotFoundError:
             raise RuntimeError("sqlmap 未安装")
         finally:
-            # 清理临时目录
-            import shutil
-            shutil.rmtree(self._output_dir, ignore_errors=True)
+            self.cleanup()
 
     def _parse_results(self, output_file: str, stdout: str) -> Dict:
         """解析 SQLMap 输出。
@@ -733,6 +843,11 @@ class SQLMapWrapper:
         sqlmap = self._get_sqlmap_path()
         cmd = _invoke(sqlmap) + ["-u", url, "--batch", "--identify-waf"]
 
+        # 2026-10-04：process 先置 None —— 子进程创建调用自身抛错时它未绑定，
+        # 下面的 except 分支引用它会变成 NameError（连降级结果都出不来）。
+        # （注释刻意不写函数全名：`tests/test_tool_wiring_regressions.py` 的
+        #   "直连 subprocess 不得增长"守卫是**纯文本正则**，会把注释当调用点。）
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -783,6 +898,17 @@ class SQLMapWrapper:
                             waf_type = line.strip()
                             break
             return {"has_waf": has_waf, "waf_type": waf_type}
+        except asyncio.TimeoutError:
+            # 2026-10-04：与 `_extract_via_cli` 同口径。`asyncio.wait_for` 超时**只抛
+            # TimeoutError，既不 kill 也不 wait 调用方创建的进程** ⇒ sqlmap 继续在
+            # 后台探测 WAF。SQLi 引擎每条参数一个 wrapper 实例 ⇒ 孤儿进程逐轮累积。
+            await kill_subprocess_on_timeout(process)
+            return {"has_waf": False, "waf_type": "", "error": "timeout"}
+        except asyncio.CancelledError:
+            # 取消路径（阶段 timebox / Ctrl+C 后 asyncio.run 取消在途任务）同样要清理：
+            # `except Exception` 捕不到 CancelledError（BaseException 子类）。
+            await kill_subprocess_on_timeout(process)
+            raise
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return {"has_waf": False, "waf_type": "", "error": "check failed"}
 
@@ -815,6 +941,7 @@ class SQLMapWrapper:
             cmd.extend(["--data", data])
         if cookie:
             cmd.extend(["--cookie", cookie])
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -829,6 +956,12 @@ class SQLMapWrapper:
                 "parameter": parameter,
                 "evidence": (out[-500:] if not confirmed else "sqlmap 确认注入点存在"),
             }
+        except asyncio.TimeoutError:
+            await kill_subprocess_on_timeout(process)
+            return {"confirmed": False, "parameter": parameter, "evidence": "timeout"}
+        except asyncio.CancelledError:
+            await kill_subprocess_on_timeout(process)
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"💉 [SQLMap] 轻量确认失败: {exc}")
             return {"confirmed": False, "parameter": parameter, "evidence": str(exc)}
@@ -846,7 +979,11 @@ class SQLMapWrapper:
 
         获取 DBMS banner / 当前库名 / 当前用户 / 是否 DBA，
         用于把“疑似注入”升级为“已验证可利用”，不做表数据 dump。
+
+        ⚠️ G-03：属**数据提取类**动作（读库 → 已被利用的证明材料），默认合规档拒绝；
+        `confirm`（只复核注入点是否存在）不受此限制。
         """
+        _gate_data_extraction("extract", url)
         import re as _re
 
         sqlmap = self._get_sqlmap_path()
@@ -870,8 +1007,9 @@ class SQLMapWrapper:
             cmd.extend(["--data", data])
         if cookie:
             cmd.extend(["--cookie", cookie])
-        # 2026-09-17：recon 指纹 → `--dbms`。实测原先**从不把指纹传给 sqlmap**，
-        # 于是它只能对所有方言盲试（请求更多、命中更慢）。限定方言既省请求也更准。
+        # 见 docs/records/incidents/2026-09-17-sqlmap-context-never-passed.md —— recon 指纹 →
+        #   `--dbms`：实测原先**从不把指纹传给 sqlmap**，它只能对所有方言盲试（请求更多、
+        #   命中更慢）。限定方言既省请求也更准。
         if dbms:
             cmd.extend(["--dbms", str(dbms)])
             logger.info(f"💉 [SQLMap] 限定 DBMS={dbms}（来自 recon 指纹）")
@@ -880,6 +1018,7 @@ class SQLMapWrapper:
             match = _re.search(label + r"\s*:?\s*'?([^\n']+)'?", text, _re.IGNORECASE)
             return match.group(1).strip() if match else ""
 
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -908,6 +1047,12 @@ class SQLMapWrapper:
                 "union_position": union_pos,
                 "raw_tail": out[-600:],
             }
+        except asyncio.TimeoutError:
+            await kill_subprocess_on_timeout(process)
+            return {"extracted": False, "evidence": "timeout"}
+        except asyncio.CancelledError:
+            await kill_subprocess_on_timeout(process)
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[SQLMap] 数据提取失败: {exc}")
             return {"extracted": False, "evidence": str(exc)}
@@ -962,7 +1107,10 @@ class SQLMapWrapper:
         验证注入面：通过 sqlmap 的 --columns -D <db> 仅枚举表列名（structure 而非数据）。
         为控制时间与流量，默认由调用方在已确认注入后主动触发（extract 不做 --columns，
         extract 只做 --tables 表名）。本方法供上层按需调用。
+
+        ⚠️ G-03：属**数据提取类**动作（结构枚举），默认合规档拒绝。
         """
+        _gate_data_extraction("enumerate_columns", url)
         import re as _re
         sqlmap = self._get_sqlmap_path()
         cookie = self._get_cookie()
@@ -1003,6 +1151,7 @@ class SQLMapWrapper:
                     out.append(n)
             return out[:50]
 
+        process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -1017,6 +1166,12 @@ class SQLMapWrapper:
                 "union_position": self._parse_union_position(out),
                 "raw_tail": out[-800:],
             }
+        except asyncio.TimeoutError:
+            await kill_subprocess_on_timeout(process)
+            return {"extracted": False, "evidence": "timeout"}
+        except asyncio.CancelledError:
+            await kill_subprocess_on_timeout(process)
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[SQLMap] 列枚举失败: {exc}")
             return {"extracted": False, "evidence": str(exc)}

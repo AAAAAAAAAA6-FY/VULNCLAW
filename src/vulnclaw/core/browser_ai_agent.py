@@ -55,7 +55,7 @@ def _get_profile_dir(profile_name: str = "chrome_profile_a") -> str:
 
 class BrowserAIAgent:
     def __init__(self, headless: bool = None, proxy: str = None):
-        self.headless = headless if headless is not None else getattr(settings, 'browser_headless', True)
+        self.headless = headless if headless is not None else settings.browser_headless
         self.proxy = proxy or _get_default_proxy()
         self.user_data_dir_a = _get_profile_dir("chrome_profile_a")
         self.user_data_dir_b = _get_profile_dir("chrome_profile_b")

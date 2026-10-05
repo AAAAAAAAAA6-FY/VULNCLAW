@@ -180,7 +180,8 @@ def test_idor_path_id_extraction_and_mutation():
 
 @pytest.mark.asyncio
 async def test_jwt_accepted_400_branch(monkeypatch):
-    from vulnclaw.engines import auth_engines
+    # 2026-09-30 引擎拆分：JWTEngine 已移至 auth_token_engines；打桩必须打在引擎所在模块
+    from vulnclaw.engines import auth_token_engines as auth_engines
 
     async def _fake_get(ep, session=None, timeout=8, no_retry=True, headers=None):
         au = (headers or {}).get("Authorization", "")

@@ -124,19 +124,12 @@ class AntiScanDetector:
     def is_fake_404(text: str, status: int) -> Tuple[bool, str]:
         """检测是否为假 404
 
-        2026-09-08 修复（SPA 大站免误判）：
-        - 若目标基线已学：响应与正常页同量级（>= 基线 min_text x 0.7）视为
-          SPA 软404 外壳（正常现象），不再判假404。此前 Audible 软404 外壳
-          必含 login/home 词 → 全站误判"假404包含正常内容" → 消极区/退避。
-        - content_indicators 收窄为强登录信号词，去掉 home/index/dashboard/admin
-          这类任意 SPA 外壳都含的宽泛词。
+        见 docs/records/incidents/2026-09-08-spa-shell-keyword-false-positives.md —— SPA 软 404 外壳必含 login/home 等宽泛词 ⇒ 关键词判据全站误判（消极区/退避）。故改为：与正常页同量级即视为 SPA 软 404 外壳（正常现象）；content_indicators 收窄为强登录信号词。
         """
         if status != 404:
             return False, ""
         n = len(text)
-        # 2026-09-08: 基线量级门限（与限流判定同口径：采样峰值 x 0.8）。
-        # SPA 软404 外壳 = 完整 UI 外壳，与正常页同量级 => 视为正常现象，不判假404。
-        # 此前 Audible 软404 外壳必含 home/login 词 -> 全站误判 -> 消极区/退避。
+        # 见 docs/records/incidents/2026-09-08-spa-shell-keyword-false-positives.md —— 基线量级门限（与限流判定同口径：采样峰值 x 0.8）：与正常页同量级 ⇒ 视为 SPA 软 404 外壳，不判假 404。
         try:
             from vulnclaw.core.target_anti_scan_baseline import get_anti_scan_baseline
             _bl = get_anti_scan_baseline()
@@ -268,7 +261,7 @@ class APIVersionDiffEngine(BaseEngine):
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         findings = []
         urlparse(target)
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
 
         logger.info(f"📌 [APIVersion] 检测 API 版本差异: {target}")
 
@@ -339,7 +332,7 @@ class HTTP2WebSocketEngine(BaseEngine):
         findings = []
         parsed = urlparse(target)
         base = f"{parsed.scheme}://{parsed.netloc}"
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
 
         logger.info(f"🔌 [HTTP2/WS] 检测 HTTP/2 与 WebSocket: {target}")
 
@@ -490,7 +483,7 @@ class RequestSmugglingEngine(BaseEngine):
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         findings = []
-        timeout = getattr(settings, 'timeout', 30)
+        timeout = settings.timeout
 
         logger.info(f"📦 [Smuggling] 检测 HTTP 请求走私: {target}")
 

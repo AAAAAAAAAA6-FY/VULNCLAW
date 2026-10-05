@@ -107,8 +107,12 @@ class TestLoadFromBurpPlugin:
         assert sm.cookie_manager.cookie_map["example.com"] == {"session": "abc123", "csrf": "tok"}
         assert sm.cookie_manager.cookie_map["sub.example.com"] == {"session": "xyz"}
         assert sm.tokens.get("burp_sub_example_com") == {"authorization": "Bearer eyJ0"}
-        # 仅含 token 的域名才建立会话；纯 Cookie 域名只写入 cookie_map
-        assert "burp_example_com" not in sm.sessions
+        # 2026-09-22 语义同步：源码已改为"**只要有 Cookie 或 Token 就注册角色**"
+        # （角色名 `burp_<host>`）—— 目的是让 get_roles()/多角色路由/身份矩阵真正拿到身份。
+        # 历史事故：纯 Cookie 域不建会话 ⇒ 「IDOR-双会话」差分线被跳过、
+        # 经典 IDOR 引擎打印 `skipped: at least two roles are required`，
+        # 实测 3 个域名凭证加载成功却一条越权检测都没跑。
+        assert "burp_example_com" in sm.sessions
         assert "burp_sub_example_com" in sm.sessions
         await sm.close_all()
 

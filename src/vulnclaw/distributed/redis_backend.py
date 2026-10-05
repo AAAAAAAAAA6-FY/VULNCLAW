@@ -43,7 +43,7 @@ def _fail_stop_default() -> bool:
     """
     try:
         from vulnclaw.config.settings import settings
-        return bool(getattr(settings, "redis_fail_stop", False))
+        return bool(settings.redis_fail_stop)
     except Exception:  # noqa: BLE001
         return False
 
@@ -210,8 +210,8 @@ class RedisContext:
         """
         try:
             from vulnclaw.config.settings import settings
-            self._wal_enabled = bool(getattr(settings, "redis_wal_enabled", True))
-            configured = str(getattr(settings, "redis_wal_path", "") or "").strip()
+            self._wal_enabled = bool(settings.redis_wal_enabled)
+            configured = str(settings.redis_wal_path or "").strip()
         except Exception:  # noqa: BLE001 - settings 不可用时保守开启
             self._wal_enabled = True
             configured = ""

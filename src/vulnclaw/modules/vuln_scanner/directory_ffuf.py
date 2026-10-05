@@ -43,11 +43,19 @@ async def run_ffuf_async(target: str, concurrency: int = 20, timeout: int = 120)
         logger.warning(f"⚠️ [FFUF] 未找到 ffuf 可执行文件 (PATH={os.environ.get('PATH','')[:200]}...)，跳过目录爆破")
         return []
 
+    # 见 docs/records/incidents/2026-09-19-ffuf-unthrottled.md —— FFUF 此前是**唯一**不受平台 RPS/并发约束的外部工具（调用方硬编码 `-c 20`），对生产授权目标即为"大流量/爆破"嫌疑动作。故在执行入口按 settings 收敛：-c 取 min(调用方值, FFUF_CONCURRENCY 上限)；-rate 取 FFUF_RATE（0 = 继承全局 RPS），显式把 ffuf 并入平台速率口径。
+    _conc_cap = int(settings.ffuf_concurrency or 0)
+    if _conc_cap > 0:
+        concurrency = max(1, min(int(concurrency or _conc_cap), _conc_cap))
+    _rate = int(settings.ffuf_rate or 0)
+    if _rate <= 0:
+        _rate = int(settings.rps or 0)
+
     # ========== 修复 1：正确解析 4 种 wordlist 输入 ==========
     # 支持：(a) List[str] 内嵌；(b) str = 逗号分隔；(c) str = 文件路径；
     #      (d) settings.directory_dict_path 外部字典合并
-    base_wordlist = getattr(settings, "common_dirs", None)
-    extra_dict_path = getattr(settings, "directory_dict_path", None) or None
+    base_wordlist = settings.common_dirs
+    extra_dict_path = settings.directory_dict_path or None
 
     def _load_wordlist(source):
         """把 common_dirs 可能的 4 种形态统一成 List[str] 去重并过滤空行。"""
@@ -134,7 +142,10 @@ async def run_ffuf_async(target: str, concurrency: int = 20, timeout: int = 120)
             f"重试上次 404/429 路径 {len(old_not_found)} 条，本轮 wordlist={len(wordlist)}"
         )
 
-    logger.info(f"📂 [FFUF] 启动: target={target} concurrency={concurrency} timeout={timeout}s dict_entries={len(wordlist)}")
+    logger.info(
+        f"📂 [FFUF] 启动: target={target} concurrency={concurrency} "
+        f"rate={_rate or '-'}/s timeout={timeout}s dict_entries={len(wordlist)}"
+    )
 
     # 写入临时字典
     with tempfile.NamedTemporaryFile(mode='w+', suffix='.txt', delete=False, encoding='utf-8') as f:
@@ -157,6 +168,8 @@ async def run_ffuf_async(target: str, concurrency: int = 20, timeout: int = 120)
             "-o", output_file,
             "-of", "json",
         ]
+        if _rate > 0:
+            args += ["-rate", str(_rate)]
         tool_result = await run_tool("ffuf", args=args, timeout=timeout)
         code = tool_result.get("returncode", -1)
         out = tool_result.get("stdout", "")

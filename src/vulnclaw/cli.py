@@ -205,7 +205,8 @@ def _run_interop(args) -> int:
     """interop 子命令分发：formats / import / export。
 
     全部离线确定性；stdout 只承载数据（供管道消费），人读摘要走 stderr。
-    输入文件不存在 / 未知格式 → 退出码 2。
+    输入文件不存在 / 非 UTF-8 编码 / 读取失败 / 未知格式 → 一律 rc=2 + 单行中文
+    stderr（`sys.exit(2)` 或 `return 2`），**绝不容忍裸 traceback**。
     """
     from vulnclaw.core import interop as _iop
 
@@ -217,8 +218,23 @@ def _run_interop(args) -> int:
         if not os.path.isfile(path):
             print("输入文件不存在: {}".format(path), file=sys.stderr)
             sys.exit(2)
-        with open(path, "r", encoding="utf-8") as _fh:
-            return _fh.read()
+        # 2026-10-04：解码/读取异常必须在这里收口。原实现的 `open+read` 裸奔，
+        # 而调用点的 `except ValueError` **只包住下游的 import_any**、`_read` 在它
+        # **上面** ⇒ UnicodeDecodeError（ValueError 子类）整条逃出 main() ⇒
+        # rc=1 + 裸 traceback，与"文件不存在"的干净 rc=2 契约不一致（实测复现）。
+        # 这不是理论问题：interop 的立意就是导入外部产物，而**中文locale 的Windows
+        # 上 Burp/ZAP 导出的 XML 正是 GBK** —— 最典型的输入恰好命中这条路径。
+        # 三种输入错误统一为 rc=2 + 单行中文 stderr；契约见
+        # tests/test_output_persist_guards.py::test_interop_non_utf8_contract。
+        try:
+            with open(path, "r", encoding="utf-8") as _fh:
+                return _fh.read()
+        except UnicodeDecodeError:
+            print("输入文件不是 UTF-8 编码: {}".format(path), file=sys.stderr)
+            sys.exit(2)
+        except OSError as exc:
+            print("输入文件读取失败: {}".format(exc), file=sys.stderr)
+            sys.exit(2)
 
     if action == "formats":
         matrix = _iop.supported_formats()
@@ -228,10 +244,11 @@ def _run_interop(args) -> int:
         return 0
 
     if action == "import":
-        try:
-            text = _read(args.file)
-        except SystemExit:
-            raise
+        # 2026-10-04：删掉原先包裹 `_read` 的 `try: ... except SystemExit: raise`。
+        # 那是**惰性反模式**：`_read` 自己 `sys.exit(2)`，这里原样重抛，与"根本不
+        # catch"行为零差异（两侧都得到 SystemExit(code=2)，已实测）⇒ 零语义，
+        # 却在阅读时制造"这里显式处理过 SystemExit、有 fail-fast 保护"的错觉。
+        text = _read(args.file)
         try:
             res = _iop.import_any(text, args.fmt)
         except ValueError as exc:
@@ -246,10 +263,7 @@ def _run_interop(args) -> int:
         return 0
 
     if action == "export":
-        try:
-            text = _read(args.file)
-        except SystemExit:
-            raise
+        text = _read(args.file)
         try:
             res = _iop.import_any(text, "jsonl")
         except ValueError as exc:
@@ -272,7 +286,7 @@ def main(argv: list[str] | None = None) -> None:
         # P1-3: python scan.py resume --scan-id xxx -> 转发为 --resume --scan-id xxx
         _run_scan_main(["--resume", *argv[1:]])
         return
-    elif argv[0] not in ("scan", "code", "health", "mcp", "setup", "verify", "tools", "bandit-report", "bandit-train", "archive", "flywheel", "baseline", "interop"):
+    elif argv[0] not in ("scan", "code", "health", "mcp", "setup", "verify", "tools", "bandit-report", "bandit-train", "archive", "flywheel", "baseline", "interop", "autofix"):
         # 兼容模式：非子命令 -> 旧 scan.py 风格直接转发（保留全量旧参数行为）
         _run_scan_main(argv)
         return
@@ -308,8 +322,9 @@ def main(argv: list[str] | None = None) -> None:
     scan_parser.add_argument(
         "--profile",
         default="",
-        help="扫描预算模式（fast/standard/deep/low-noise/oob/api）：收窄引擎集合与 payload 深度、"
-             "设定并发/超时/报告详细度；空=不启用（保持默认全量行为）。",
+        help="扫描预算模式（fast/standard/deep/low-noise/oob/api/burp-led）：收窄引擎集合与 payload 深度、"
+             "设定并发/超时/报告详细度；空=不启用（保持默认全量行为）。burp-led=把通用 Web 审计交给"
+             "Burp Scanner，原生只跑专业车道（需 Burp 在线）。",
     )
     scan_parser.add_argument(
         "--adaptive",
@@ -356,9 +371,9 @@ def main(argv: list[str] | None = None) -> None:
     scan_parser.add_argument(
         "--handoff",
         action="store_true",
-        help="导出移交包（handoff）：把扫描器**无法自动确认**的可疑情况（低置信发现/线索/"
-             "WAF 拦截等）打包成结构化 JSON 到 _runtime_cache/handoffs/，可整篇交给外部 AI "
-             "分析决策。默认已随扫描自动导出（可用 HANDOFF_ENABLED=false 关闭）。",
+        help="[当前未接线·留档兼容] 移交包（handoff）导出开关。移交包由 ai/v100/handoff.py 的 "
+             "write_handoff() 产出，但该函数全仓零调用点 ⇒ 传本参数不触发任何导出（默认行为亦不导出）。"
+             "真正开关是 settings.handoff_enabled（HANDOFF_ENABLED，默认 true），需先接线 write_handoff 才生效。",
     )
     scan_parser.add_argument(
         "--replay",
@@ -711,7 +726,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     baseline_sub = baseline_parser.add_subparsers(dest="baseline_command", required=True)
     bs_save = baseline_sub.add_parser("save", help="保存当前扫描为基线")
-    bs_save.add_argument("--target", default="", help="目标标识（用于默认路径/指纹 target）")
+    bs_save.add_argument("--target", default="", help="[当前未接线·留档兼容] 目标标识。core/baseline.py::save_baseline(scan_result, path) 无 target 形参，--out 缺省时已自行取报告指纹里的 target 落盘（_runtime_cache/baselines/<target>.json）⇒ 传本参数无任何效果。")
     bs_save.add_argument("--report", required=True, help="当前扫描报告 JSON 路径")
     bs_save.add_argument("--out", default="", help="输出基线路径（默认 _runtime_cache/baselines/<target>.json）")
     bs_diff = baseline_sub.add_parser("diff", help="比对当前 vs 基线")
@@ -765,6 +780,10 @@ def main(argv: list[str] | None = None) -> None:
             fwd += ["--diff"]
         if getattr(args, "cookie", None):
             fwd += ["--cookie", args.cookie]
+        # 2026-09-29：`--replay` 必须显式转发 —— 这里是**白名单**拼参，
+        # 不写进 fwd 就等于静默丢弃（此前 `--replay` 正是因此完全失效）。
+        if getattr(args, "replay", ""):
+            fwd += ["--replay", args.replay]
         if getattr(args, "no_proxy", False):
             fwd += ["--no-proxy"]
         if getattr(args, "no_passive", False):

@@ -32,7 +32,7 @@ class RedisCache:
                 "redis 包未安装（pip install redis）；或改用 CACHE_BACKEND=sqlite"
             ) from e
         self._default_ttl = default_ttl
-        _url = url or getattr(settings, "redis_url", None) or "redis://localhost:6379/0"
+        _url = url or settings.redis_url or "redis://localhost:6379/0"
         # decode_responses=True：统一拿 str，省去逐处 decode
         self._client = redis.Redis.from_url(_url, decode_responses=True)
         # 立即探活：连不上就在这里抛错，让 get_cache 回退，而不是扫描中途炸

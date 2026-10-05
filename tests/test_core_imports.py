@@ -246,8 +246,8 @@ class TestSettingsNoGhost:
         root = pathlib.Path(__file__).resolve().parents[1]
         # 排除紧邻 '/'、'.'、引号 的 settings.（那是文件路径/字符串，不是配置对象）
         attr = re.compile(r"(?<![/\w.'\"])\bsettings\.([a-z_][a-z0-9_]*)")
-        getattr_ = re.compile(
-            r"""getattr\(\s*[\w.]*settings[\w.]*\s*,\s*['"]([a-z_][a-z0-9_]*)['"]""")
+        getattr_ = re.compile(  # 2026-10-05 补别名盲区：首参除 settings 族外亦接受 `_st`（`settings as _st` 主导别名），否则 getattr(_st, "x", D) 形态的幽灵读取整类逃逸本守卫
+            r"""getattr\(\s*(?:[\w.]*settings[\w.]*|_st)\s*,\s*['"]([a-z_][a-z0-9_]*)['"]""")
         refs = {}
         for base in (root / "src", root / "scripts"):
             for p in base.rglob("*.py"):
@@ -300,14 +300,6 @@ class TestSettingsNoGhost:
         finally:
             settings.no_passive = original
 
-    # 2026-09-18 审计确认的**存量死配置**（在 settings 里声明了，但全项目无消费点）。
-    # 处置建议（待排期，本轮只做"阻止增量"）：
-    #   · 建议**接线**：`xss_browser_timeout`（浏览器验证超时）、`crawl_js_sourcemap`、
-    #     `crawl_render_spa`（爬取能力开关，对应 D3.2/SPA 渲染）、`cache_ttl`；
-    #   · 建议确认无外部依赖后**删除**：`debug`、`output_dir`、`max_paths`、
-    #     `max_burp_history`、`distributed_scan`、`provider_priority`、
-    #     `component_cve_check`、`backend_component_cve`、`cloud_container_exposure`、
-    #     `password_reset`（后四个疑为早期引擎开关残留，现由 scan_profiles 控制）。
     # 通过 f-string / 变量批量读取的字段族（静态扫描按名字匹配不到），按前缀豁免。
     _DYN_FAMILY_PREFIXES = (
         "phase_timeout_",     # getattr(settings, f"phase_timeout_{name}_s")
@@ -316,24 +308,64 @@ class TestSettingsNoGhost:
         "tool_download_",     # 下载相关的 key 循环读取
     )
 
-    # 2026-09-18 审计确认的**存量死配置**（在 settings 里声明了，但全项目无消费点）。
+    # ==================================================================
+    # 存量死配置白名单 —— 2026-10-03 逐条复审后重写
+    #
+    # 为什么必须重写：白名单是**永久豁免**，会连带掩盖此后新增的死配置，
+    # 所以"进白名单"必须等于"已有人为它负责"。原白名单 23 项里没有任何一条
+    # 写明"为什么它可以继续死"，等于 23 个永久盲区。
+    #
+    # 复审方法（正则 + AST 双口径，覆盖 `settings as X` 别名导入与大写字段名）：
+    #   src/ + scripts/ 全量扫 `settings.<name>` / `getattr(settings,"<name>")` /
+    #   字符串字面量，`tests/` 内的引用不算消费点。
+    # 结论：23 项中 **11 项已被证明有真实消费点**（陈旧条目，已从本白名单删除，
+    #   今后由 `dead = fields - refs` 正常守护）；仅剩 12 项，按性质分两类，
+    #   **每项都带可复审的理由**：
+    #   [B] 真死且用户会期待它生效（"配了不生效"＝真实缺陷）→ 建议接线，待排期
+    #   [C] 真死但无害（与更权威的等价通道重复 / 刻意不开放）→ 保留白名单
+    #
+    # 口径提醒：下面 [B]/[C] 中的 `backend_component_cve` / `debug` / `max_paths`
+    # 三项**其实已被第二层字符串扫描掩盖**（名字恰好也出现在
+    # `logic_leak_engines_2.py:537` 的引擎名、`paths.py` 等处的 "debug" 字面量、
+    # `phases_taskgen.py:1701` 的 task dict key 里）⇒ 它们留在白名单是**文档作用**
+    # （记录"这是有名字的假消费点"），不是替守卫兜底。别据此以为守卫看得见它们。
     _KNOWN_DEAD = frozenset({
-        # --- A 类：既无 `settings.X` 访问、也无字符串提及（静态全无痕迹）---
-        "DEFAULT_AI_MODEL_CODES", "PLUGIN_DIR",          # 与模块级常量同名冗余
-        "api_bola_test", "asset_surface_repos",          # 早期引擎开关/配置残留
-        "burp_api_key", "burp_api_url",                  # Burp 侧疑似直接读环境变量，绕过 settings
-        "extra_headers", "report_include_poc", "report_sarif",
-        # --- B 类：有字符串提及，但无可达消费点（声明后未接线）---
-        "xss_browser_timeout", "crawl_js_sourcemap", "crawl_render_spa", "cache_ttl",
-        "debug", "output_dir", "max_paths", "max_burp_history", "distributed_scan",
-        "provider_priority", "component_cve_check", "backend_component_cve",
-        "cloud_container_exposure", "password_reset",
+        # report_include_poc：core/report_generator.py:409-414 无条件
+        #   generate_poc_artifacts()，"高危必带可运行 PoC"无法关闭。
+        "report_include_poc",
+        # max_burp_history：ai/burp.py:454/493/1596/1706 的 limit 全是函数默认参数
+        #   （50 / 2000 / 100 / 50），MAX_BURP_HISTORY 从不参与（默认 0）。
+        "max_burp_history",
+
+        # ---------- [C] 无害保留：与"更权威的等价通道"重复，声明本身无独立语义 ----------
+        # cache_ttl：真正被消费的是 twin 字段 cache_ttl_seconds（settings.py:1434，
+        #   core_modules/cache.py:24/43/76/211），两者默认值同为 7200 ⇒ 纯重复声明。
+        "cache_ttl",
+        # output_dir：paths.py:15 REPORT_DIR 与 runners/scan_runner.py:36 均硬编码
+        #   <项目根>/_runtime_cache/reports；报告落盘刻意不与 settings 耦合。
+        "output_dir",
+        # distributed_scan：唯一权威通道是 CLI 旗标 --distributed
+        #   （scan_main.py:937 → :1164 → runners/distributed_runner.py）。
+        #   再加一个 env 开关会出现"两个真相"，且二者无法互相覆盖。
+        "distributed_scan",
+        # debug：日志等级在 core/logger.py:168/187/218/222 全部硬编码
+        #   （console=INFO、file=DEBUG）；.env:3 的 DEBUG=false 无消费点。
+        #   排障已有 log_debug()/logger.debug，不需要全局 DEBUG 洪水开关。
+        "debug",
+        # backend_component_cve：引擎 BackendComponentFingerprintEngine
+        #   （engines/logic_leak_engines_2.py:526）的真实闸门是**同文件 :571** 的
+        #   _st.component_cve_check ⇒ 本字段是第二个重复开关，设它没有任何效果。
+        "backend_component_cve",
+        # phase_timeout_fallback_s：orchestrator.py 动态读 f"phase_timeout_{name}_s" 只遍历
+        #   _STAGES（不含 fallback），本字段从未被读；此前被 _DYN_FAMILY_PREFIXES 的
+        #   "phase_timeout_" 前缀豁免掩盖 ⇒ 显式登记，避免逃逸复审。
+        "phase_timeout_fallback_s",
+        # tool_download_retry_sleep_base：工具下载重试间隔取自同组其它项/模块常量，
+        #   本字段从未被读；被 "tool_download_" 前缀豁免掩盖 ⇒ 显式登记。
+        "tool_download_retry_sleep_base",
     })
-    # 后续处置建议（按性价比）：
-    #   · 优先**接线**：`extra_headers`（通用请求头）、`report_include_poc` / `report_sarif`
-    #     （报告开关）、`burp_api_key`/`burp_api_url`（让 Burp 凭证走统一配置）、
-    #     `xss_browser_timeout`（浏览器验证超时）；
-    #   · 建议**删除**：A 类里与模块常量重复的两个 + 早期引擎开关残留 4 个。
+    # [B] 类接线属**产品行为变更**（max_paths 尤其会改默认扫描深度），不在本轮动手；
+    #     证据与风险评估见交付报告。接线时须同步删掉对应白名单项。
 
     @staticmethod
     def _referenced_settings_names():
@@ -344,9 +376,20 @@ class TestSettingsNoGhost:
         # 排除紧邻 '/'、'.'、引号 的（那是文件路径/字符串，如 "/settings.py"、"settings.py"）。
         # 注意**不能**排除前导 `_`/字母：`_settings.target`、`self.settings.x` 都是真实读取
         # （首版把 \w 也排除掉 → `_settings.` 全漏 → 报出一堆假死配置）。
-        attr = re.compile(r"(?<![/.\"'])settings\.([a-z_][a-z0-9_]*)")
-        getattr_ = re.compile(
-            r"""getattr\(\s*[\w.]*settings[\w.]*\s*,\s*['"]([a-z_][a-z0-9_]*)['"]""")
+        # 2026-10-03 补**大写字段名**盲区：原先名捕获组是 `[a-z_]`（小写开头的
+        # 标识符形状），因此 `settings.DEFAULT_AI_MODEL_CODES` / `settings.PLUGIN_DIR`
+        # 这类**大写字段的真实读取**一律看不见 → 它们只能进 _KNOWN_DEAD 白名单，
+        # 而白名单是永久豁免 ⇒ 等于"有消费点也永远不被复审"。改为 `[A-Za-z_]\w*`。
+        attr = re.compile(r"(?<![/.\"'])settings\.([A-Za-z_]\w*)")
+        # 2026-10-03 补**别名感知**盲区：此前只认字面量 `settings.` 前缀，而
+        # `from vulnclaw.config.settings import settings as _st`（函数内别名导入，
+        # 实测 `modules/recon.py:2174`）会让 `_st.crawl_max_depth` 这类**真实读取**
+        # 被误判成"死配置"（crawl_max_depth / crawl_max_urls 曾因此误报红）。
+        # 口径：同一文件内出现 `settings as X` 或 `X = settings` 绑定时，X 也算 settings。
+        alias_re = re.compile(
+            r"""settings\s+as\s+([A-Za-z_]\w*)|(\w+)\s*=\s*[\w.]*settings\b""")
+        getattr_ = re.compile(  # 2026-10-05 同上：getattr 形态须与上方点形态的别名口径对齐（alias_re 已认 `_st`），否则两处口径分裂
+            r"""getattr\(\s*(?:[\w.]*settings[\w.]*|_st)\s*,\s*['"]([A-Za-z_]\w*)['"]""")
         names = set()
         blobs = []
         for base in (root / "src", root / "scripts"):
@@ -359,10 +402,17 @@ class TestSettingsNoGhost:
                 except OSError:
                     continue
                 blobs.append(text)
+                # 别名感知：本文件内 `settings as X` / `X = settings` 的绑定同样算读取
+                aliases = {m.group(1) or m.group(2) for m in alias_re.finditer(text)}
+                pat = attr
+                if aliases:
+                    alt = "|".join(sorted(re.escape(a) for a in aliases if a))
+                    pat = re.compile(
+                        r"(?<![/.\"'])(?:settings|" + alt + r")\.([A-Za-z_]\w*)")
                 for line in text.splitlines():
                     if line.strip().startswith("#"):
                         continue
-                    for m in attr.finditer(line):
+                    for m in pat.finditer(line):
                         if line[m.end():m.end() + 1] == "(":  # 方法调用
                             continue
                         names.add(m.group(1))
@@ -396,6 +446,571 @@ class TestSettingsNoGhost:
         assert not dead, (
             "新增配置项没有任何消费点（settings.<name> / getattr 均未用到）→ 属死配置；"
             "请接线，或加入 _KNOWN_DEAD 并写明理由: " + str(sorted(dead)))
+
+
+class TestNoNewGetattrSettingsFallback:
+    """**棘轮守卫**：禁止新增 `getattr(settings, "<字面量>", <默认>)` 兜底读取。
+
+    背景（2026-10-01 全量实测 + 外部评审）：`src/vulnclaw/**/*.py` 现有
+    450 处 `getattr(settings, "<name>", <默认>)` 兜底读取，去重 **304 个字段名**。
+    这种写法在 pydantic `extra="ignore"` 下是一条**静默失效**通道：字段若未在
+    `config/settings.py` 声明，用户配了也不生效，读取端永远拿兜底值；且它比
+    `settings.<name>` 更隐蔽 —— 不抛 AttributeError、IDE 也不告警。
+
+    `TestSettingsNoGhost` 只保证"引用的名字 ⊆ Settings 字段"，**管不住增量**：
+    新写 `getattr(settings, "rps", 1.0)` 时字段往往已存在 ⇒ 幽灵守卫全绿，
+    但项目里就此多一条兜底读取 —— 字段一旦改名/删除就退回静默失效。
+
+    本守卫是**棘轮**（只许收紧，不许放松）：
+      · 出现基线之外的**新名字** ⇒ 失败（必须改写成显式属性 `settings.<name>`）；
+      · 某个名字已从代码中消失 ⇒ 通过（仅提示可顺手从基线删除）。
+
+    口径：只认**字符串字面量**名（单/双引号皆可）；`getattr(settings, some_var, ...)`
+    这类**动态名**不计入棘轮集合（当前 8 处，见 `_runtime_cache/ratchet_stats.md`）。
+
+    基线来源：2026-10-01 AST 全量扫描快照，逐条可回溯到 `文件:行`，
+    数据落盘于 `_runtime_cache/ratchet_stats.md`。
+    """
+
+    # 冻结基线：2026-10-01 扫描得到的 304 个字段名（原样快照，逐条可回溯）。
+    # 维护规则：**只许删**（名字从代码中消失后顺手删掉）；**新增一律失败** ——
+    # 正确做法是把 `getattr(settings, "x", d)` 改写成显式属性读取。
+    _BASELINE_NAMES = frozenset()  # 2026-10-03：全仓 getattr 兜底读取已收敛为显式属性
+    # （原 304 名字基线全部作废：pydantic 字段一旦声明，实例属性恒存在 ⇒ 内联默认值是死代码，
+    #   getattr(settings, "x", D) 与 settings.x 运行时**完全等价**，故可无损收敛。
+    #   现在任何新增 getattr 兜底都落在基线之外 ⇒ 直接失败，守卫反而更硬。）
+
+    # ------------------------------------------------------------------
+    # 2026-10-05 新增：别名形态基线（10 项）
+    #
+    # 起因：本守卫的 AST 口径此前只认字面量 `settings` / `*_settings`，而项目里
+    # 大量用**局部导入别名** `from ... import settings as _st` 后再 `getattr(_st, ...)`
+    # ⇒ 整类逃逸。补上别名感知后一次扫出下列 10 项（MEMORY.md 早前记为"14 行、
+    # 名字全部已声明、无活幽灵"，即当时靠人工核查兜底，守卫看不见）。
+    #
+    # 为什么**登记基线而不是改代码**：它们与"字段漏声明"是两回事 —— 10 项字段
+    # 全部已在 Settings 声明（逐项实测，见 2026-10-05 日志），所以**不存在配置
+    # 静默失效**。真正的语义是**导入韧性**：这些点都是「函数内 try: 局部导入 →
+    # except: 用兜底」，配置模块异常时该功能仍能以默认值工作（metrics 绑地址、
+    # Burp scope 放行、队列去重、退避参数、登录选择器）。把 try/except 拆掉换成
+    # 顶层显式属性读取会把这份韧性一并丢掉，**属行为变更而非缺陷修复**。
+    #
+    # 维护规则同上游：只许删；新增别名形态 getattr 仍一律失败。
+    _BASELINE_ALIAS_NAMES = frozenset({
+        "allowed_scope",              # ai/burp.py:1284  Burp scope 放行（配置不可用 ⇒ 不设限）
+        "anti_scan_backoff_base",     # core/scanner.py:556 反制退避基数
+        "anti_scan_backoff_max",      # core/scanner.py:557 反制退避上限
+        "login_username_selector",    # core/auth/auto_login.py:58  登录选择器（配置不可用 ⇒ 硬编码）
+        "login_password_selector",    # core/auth/auto_login.py:61
+        "login_submit_selector",      # core/auth/auto_login.py:64
+        "login_success_indicator",    # core/auth/auto_login.py:67
+        "metrics_bind_addr",          # core_modules/metrics.py:333（配置不可用 ⇒ 127.0.0.1）
+        "queue_dedup_enable",         # ai/v100/smart_queue.py:116（配置不可用 ⇒ 保持去重）
+        "tool_download_mirrors",      # core/utils.py:2651（局部导入；空 ⇒ 走默认源）
+        "tool_download_retries",      # core/utils.py:2950（局部导入；配置不可用 ⇒ 重试 3 次）
+    })
+
+    # 防退化下限：扫描逻辑写坏（如路径变了 / glob 失效）会得到空集而"静默通过"。
+    _MIN_FILES = 200
+
+    @staticmethod
+    def _collect_literal_getattr_names():
+        """AST 扫描 `src/vulnclaw/**/*.py`，收集 `getattr(<settings>, "<字面量>", ...)`。
+
+        返回 {字段名: ["相对路径:行", ...]}。只做**一次**全仓 glob + 逐文件 AST 解析
+        （线性复杂度，无 O(n^2) 嵌套扫描）；用 AST 而非正则是因为要天然跳过
+        注释/字符串里的假命中。
+        """
+        import ast
+        import pathlib
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        base = root / "src" / "vulnclaw"
+        sites = {}
+        n_files = 0
+
+        def _is_settings_obj(node, aliases=frozenset()):
+            # 覆盖 `settings` / `_settings` / `self.settings` / `cfg.settings` 等形态
+            if isinstance(node, ast.Attribute):
+                return node.attr == "settings"
+            if isinstance(node, ast.Name):
+                # ⚠️ 顺序要点：别名判定必须与字面量判定**并列**放在同一分支内。
+                # 若把别名判定另起一个 `if isinstance(node, ast.Name) and ...` 放在
+                # 前面分支之后，前面的 `return` 会让它**永远不可达**（死代码 ⇒ 零检测力，
+                # 且测试仍全绿）。此处合并为一个 return 是该修复的核心。
+                return (node.id == "settings"
+                        or node.id.endswith("_settings")
+                        or node.id in aliases)
+            return False
+
+        def _settings_aliases(tree):
+            """本文件内所有「settings 的别名」：`_st` / `_ast` / `_s` / `cfg` 等。
+
+            两种来源：
+              · `from ... import settings as X`（ImportFrom，alias.asname）——
+                实测拼法有 `_st`(11 处) / `_s`(exploit_verify.py:244) /
+                `_ast`(scanner.py:554) / `_default_settings`(target_capacity_probe.py:30)
+                等多种，**故不硬编码名字清单**，改为扫出本文件内所有别名；
+              · `X = settings`（Assign，值为 settings 本身或以 settings 结尾的属性链）。
+
+            背景：本守卫此前只认字面量 `settings` / `*_settings`，因此
+            `getattr(_st, "x", D)` 形态**整类逃逸**（MEMORY.md 记为"主导别名
+            形态仍有 14 行，名字全部已声明、无活幽灵"——即当时靠人工核查兜底，
+            守卫本身看不见）。补上后 `getattr(_st, ...)` 新增会立刻失败。
+            """
+            found = set()
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    for a in node.names:
+                        if a.name != "settings" or not a.asname:
+                            continue
+                        # 区分 `import settings as X`（配置对象）与 `import settings as s`（子模块）
+                        if getattr(node, "module", "") and node.module.endswith("settings"):
+                            found.add(a.asname)
+                elif isinstance(node, ast.Assign) and len(node.targets) == 1:
+                    tgt, val = node.targets[0], node.value
+                    if not isinstance(tgt, ast.Name):
+                        continue
+                    if (isinstance(val, ast.Name) and val.id == "settings") or (
+                            isinstance(val, ast.Attribute) and val.attr == "settings"):
+                        found.add(tgt.id)
+            return found
+
+        for path in sorted(base.rglob("*.py")):
+            n_files += 1
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8-sig", errors="replace"),
+                                 filename=str(path))
+            except (OSError, SyntaxError):
+                continue
+            rel = path.relative_to(root).as_posix()
+            aliases = _settings_aliases(tree)
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id == "getattr"):
+                    continue
+                if len(node.args) < 2:
+                    continue
+                if not _is_settings_obj(node.args[0], aliases):
+                    continue
+                key = node.args[1]
+                if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                    name = key.value
+                    if name.isidentifier():
+                        sites.setdefault(name, []).append("%s:%d" % (rel, node.lineno))
+        return sites, n_files
+
+    def test_no_new_getattr_settings_fallback(self):
+        """新增的 `getattr(settings, "<name>", ...)` 兜底读取一律失败。"""
+        sites, n_files = self._collect_literal_getattr_names()
+
+        # 防退化：扫描失效（空集）不得静默通过
+        assert n_files >= self._MIN_FILES, (
+            "扫描到的源码文件异常偏少（%d），棘轮守卫可能已失效" % n_files)
+
+        new_names = sorted(set(sites) - self._BASELINE_NAMES - self._BASELINE_ALIAS_NAMES)
+        if new_names:
+            detail = ", ".join("%s @%s" % (n, sites[n][0]) for n in new_names[:10])
+            raise AssertionError(
+                "新增了 getattr 兜底读取（%d 个）: %s | 新增配置读取必须走显式属性 "
+                "settings.<name>，不能 getattr 兜底（否则字段漏声明时用户配置静默失效）；"
+                "确需保留请说明理由并同步更新基线。" % (len(new_names), detail))
+
+        # 棘轮只许收紧：名字消失不算错，仅提示可顺手清理基线。
+        gone = sorted((self._BASELINE_NAMES | self._BASELINE_ALIAS_NAMES) - set(sites))
+        if gone:
+            import warnings
+            warnings.warn(
+                "以下名字已不再用 getattr 兜底读取，可顺手从基线删除: %s"
+                % gone, stacklevel=2)
+
+    def test_alias_baseline_entries_still_referenced(self):
+        """别名基线**不得腐化**：每个登记项都必须在代码里真实存在。
+
+        为什么需要这条：`_BASELINE_ALIAS_NAMES` 是永久豁免，若条目对应的代码被
+        删掉/改名而基线没同步，条目就成了"掩盖空集"的盲区（棘轮守卫自身失效却
+        仍全绿）。这里反向断言"登记的每个名字都还活着"，让基线腐化立刻失败。
+        """
+        sites, _ = self._collect_literal_getattr_names()
+        missing = sorted(self._BASELINE_ALIAS_NAMES - set(sites))
+        assert not missing, (
+            "别名基线中的名字在代码里已不存在（基线腐化，会掩盖扫描失效）: %s "
+            "—— 请同步从 _BASELINE_ALIAS_NAMES 删除。" % missing)
+
+
+class TestNoGhostViaSettingsWrapper:
+    """**动态幽灵族守卫**：经「settings 取值包装函数」读取的名字也必须已声明。
+
+    背景（2026-10-05 实测定位，本轮修 3 组 9 项）：项目里有一类读取形态是
+    先定义一个本地包装函数，再由调用点传入**名字**：
+
+        def _flag(name, default):        # auxiliary_engines.py:33 / line.py:30 / bridges.py:28
+            return getattr(settings, name, default)
+        ...
+        if not _flag("chain_planner_enabled", True): ...
+
+    这里 `getattr` 的**首参是变量 `name` 而非 settings**、**次参是变量而非字面量**，
+    于是两道既有守卫都看不见它：
+      · `TestSettingsNoGhost` 的 getattr 正则要求次参是字符串字面量 → 漏；
+      · `TestNoNewGetattrSettingsFallback` 的 AST 口径要求首参是 settings 对象 → 漏。
+    结果是 pydantic `extra="ignore"` 下**用户配了 env 也不生效**，读取端恒取兜底值。
+
+    本轮实际修复（补声明，默认值与原兜底逐一相同 ⇒ 运行时行为零变化）：
+      · `chain_planner_*` 5 项（line.py:83/103/111/112/131）
+      · `anti_scan_honeypot_big_page`（auxiliary_engines.py:79）
+      · `enable_growth_ingest_llm`（bridges.py:101，经模块常量间接传入）
+
+    口径：
+      · 包装函数集合由 AST **自动发现**（函数体内存在 `getattr(settings族, <变量名>, ...)`），
+        不写死函数名 —— 新增包装函数无需改本守卫；
+      · 名字来源覆盖两条路径：**字面量实参** 与 **模块级字符串常量**（后者是
+        growth/bridges.py 的实际写法，只查字面量会漏）；
+      · 包装函数定义处自身的 `getattr` 不计入（那是函数签名，不是读取点）。
+    """
+
+    # 防退化下限：扫描写坏会得到空集而"静默通过"
+    _MIN_WRAPPERS = 2
+    _MIN_NAMES = 8
+
+    @staticmethod
+    def _scan():
+        """返回 (包装函数名集合, {被读取名: ["文件:行", ...]})。"""
+        import ast
+        import pathlib
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        base = root / "src" / "vulnclaw"
+        wrappers = set()
+        names = {}
+
+        def _is_settings_obj(node):
+            # `settings` / `_settings` / `self.settings` / `cfg.settings`
+            if isinstance(node, ast.Name):
+                return node.id == "settings" or node.id.endswith("_settings")
+            if isinstance(node, ast.Attribute):
+                return node.attr == "settings"
+            return False
+
+        for path in sorted(base.rglob("*.py")):
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8-sig", errors="replace"),
+                                 filename=str(path))
+            except (OSError, SyntaxError):
+                continue
+            rel = path.relative_to(root).as_posix()
+
+            # ① 自动发现包装函数：函数体内有 getattr(settings族, <非字面量>, ...)
+            for fn in ast.walk(tree):
+                if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                for node in ast.walk(fn):
+                    if not (isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Name)
+                            and node.func.id == "getattr"
+                            and len(node.args) >= 2
+                            and _is_settings_obj(node.args[0])
+                            and not isinstance(node.args[1], ast.Constant)):
+                        continue
+                    wrappers.add(fn.name)
+                    break
+
+            # ② 模块级字符串常量（供调用点以变量名间接传参）
+            consts = {}
+            for stmt in tree.body:
+                if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                        and isinstance(stmt.targets[0], ast.Name)
+                        and isinstance(stmt.value, ast.Constant)
+                        and isinstance(stmt.value.value, str)):
+                    consts[stmt.targets[0].id] = stmt.value.value
+
+            # ③ 收集调用点传入的名字：字面量 或 模块级常量
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                        and node.func.id in wrappers and node.args):
+                    continue
+                arg = node.args[0]
+                if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                    val = arg.value
+                elif isinstance(arg, ast.Name) and arg.id in consts:
+                    val = consts[arg.id]
+                else:
+                    continue  # 真正的运行时变量名：静态不可判定，不纳入
+                if val.isidentifier():
+                    names.setdefault(val, []).append("%s:%d" % (rel, node.lineno))
+        return wrappers, names
+
+    def test_no_ghost_via_settings_wrapper(self):
+        """经包装函数读取的每个配置名都必须在 Settings 里声明。"""
+        from vulnclaw.config.settings import Settings
+
+        fields = set(getattr(Settings, "model_fields", {}) or {})
+        wrappers, names = self._scan()
+
+        # 防退化：扫描失效（空集）不得静默通过
+        assert len(wrappers) >= self._MIN_WRAPPERS, (
+            "未发现任何 settings 取值包装函数（扫到 %d 个），扫描可能已失效: %s"
+            % (len(wrappers), sorted(wrappers)))
+        assert len(names) >= self._MIN_NAMES, (
+            "经包装函数读取的名字异常偏少（%d 个），扫描可能已失效: %s"
+            % (len(names), sorted(names)))
+
+        ghost = {k: v for k, v in names.items() if k not in fields}
+        assert not ghost, (
+            "经包装函数读取了未声明的配置项（配了也不生效）: " + "; ".join(
+                f"{k} @{v[:2]}" for k, v in sorted(ghost.items())[:10]))
+
+
+class TestNoGhostViaDynamicName:
+    """**运行时拼名幽灵守卫**：名字在**运行时才拼出来**的 settings 读取必须已声明。
+
+    与既有守卫的分工（三条互补的正交口径，不重复）：
+
+      · `TestSettingsNoGhost` / `TestNoNewGetattrSettingsFallback` —— 名字是**字面量**；
+      · `TestNoGhostViaSettingsWrapper` —— 名字是**包装函数的形参**，由调用点以
+        字面量/模块常量传入；
+      · **本守卫** —— 名字由 f-string / `%` / `.format()` / `+` 在**运行时拼装**，
+        或来自**函数内局部变量**（`if/else` 分支各赋一个字符串字面量）。
+        前两者对这两类形态都完全无感：字面量正则要求次参是 `['"]…['"]`，
+        AST 守卫要求名字可从调用点静态枚举。
+
+    真实案例（`ai/provider_failover.py`，本轮前）：`getattr(settings, f"{provider}_failure_threshold", 3)`
+    自定义 provider 永远读不到 —— 字段没声明 ⇒ extra="ignore" 下用户配了被丢弃。
+    该处已改为读 `settings.provider_circuit_breaker` 字典，但**形态仍在别处存在**
+    （`orchestrator.py:270/1870` 的 `f"phase_timeout_{…}_s"`），故本守卫防将来。
+
+    口径与**零误报**设计（项目铁律：宁退化零误报集合断言，也不要会误报的守卫）：
+
+      1. **首参严格收窄**为 settings族（`settings` / `*_settings` / `X.settings`），
+         `getattr(cfg, name, None)` 这类非 settings 对象**根本进不来**（已实测全仓
+         无"名字带 _settings 的非 pydantic 局部变量"，且此口径与既有包装守卫一致）。
+      2. **拼装名（f-string/%/format/+）** 不去猜运行时取值，只做**族形状校验**：
+         把字面量片段转成正则（`{…}`/`%s` → `.+?`），要求**至少有一个已声明字段
+         匹配该形状**。这是**可靠**而非启发式：若没有任何已声明字段匹配该族，
+         则该站在运行时读到的**每一个**可能名字都未声明 ⇒ 确实是幽灵。
+      3. **局部变量名**：只认"同函数内被赋为字符串字面量"的可枚举情形，逐名断言已声明；
+         枚举不出来（形参/外部变量）就**退出本守卫口径**，交给包装守卫，避免误报。
+      4. **棘轮 + 强制理由**：每个在册站点必须在 `_KNOWN_DYNAMIC` 里带**非空理由**
+         登记；新站点（红）或登记项已消失（基线腐化，白）都会失败。
+      5. 纯静态读文件 + `ast.parse`，**零副作用**（不写盘、不派生子进程、不改工作区）。
+    """
+
+    # 防退化下限：扫描写坏会得到空集而"静默通过"
+    _MIN_FILES = 300
+    _MIN_SITES = 3
+    _MIN_RESOLVED = 2
+    _MAX_RESOLVE = 64   # 单站点枚举上限，防组合爆炸
+
+    # 在册动态读取站点：{归一化键: 理由}。键 = "<相对路径>::<ast.unparse(调用)>"，
+    # 用unparse 而非行号，这样代码挪行不会误报，改了拼名逻辑则必须重新登记。
+    _KNOWN_DYNAMIC = {
+        "src/vulnclaw/ai/v100/orchestrator.py::getattr(settings, f'phase_timeout_{_n}_s', 0)":
+            "阶段预算族：__init__ 遍历类常量 _STAGES（9 项）读 phase_timeout_<stage>_s，"
+            "族形状校验通过（9 项均已声明）。名字在运行时拼装，只能按族校验。",
+        "src/vulnclaw/ai/v100/orchestrator.py::getattr(settings, f'phase_timeout_{name}_s', 120)":
+            "同族：_recompute_phase_budget(name) 的 name 取自 _STAGES 及 _per 字典的 "
+            "fallback 键，phase_timeout_fallback_s 亦已声明（见 _KNOWN_DEAD 备注）。",
+        "src/vulnclaw/ai/v100/provider_balancer.py::getattr(settings, key, None)":
+            "局部变量名：_tier_codes 内 if/else 各赋一个字符串字面量，可静态枚举为 "
+            "tier_cheap_codes / tier_expensive_codes，两项均已声明。",
+        "scripts/metamorphic_e2e.py::setattr(settings, attr, True)":
+            "for attr in (\"metamorphic_enabled\", \"metamorphic_allow_state_changing\") "
+            "的可枚举局部名，两项均已声明（未声明时 extra=ignore 下 setattr 会抛 "
+            "ValueError，属启动崩溃风险）。",
+    }
+
+    @staticmethod
+    def _is_settings_obj(node):
+        """settings 族判定（与既有包装守卫同口径，避免两处口径分裂）。"""
+        import ast
+        if isinstance(node, ast.Name):
+            return node.id == "settings" or node.id.endswith("_settings")
+        if isinstance(node, ast.Attribute):
+            return node.attr == "settings"
+        return False
+
+    @staticmethod
+    def _shape_regex(name_node):
+        """把"运行时拼名"表达式抽象成族形状正则；不是拼装形态则返回 None。
+
+        只保留**字面量片段**并把插值占位符换成 `.+?`；`%s`/`.format()` 的 `{}` 同理。
+        非字面量成分一律当占位符 ⇒ 只会让形状更宽（更易匹配到已声明字段），
+        不会把真幽灵判成已声明，方向上永不产生误报。
+        """
+        import ast
+        import re
+
+        def _esc(text):
+            # `%s`/`%d`/`{0}`/`{}` 一律退化成通配，其余字面量再转义。
+            # Python 3.7+ 的 re.escape 只转义 ASCII 标点，故 % { } 会被转义，需还原。
+            tmp = re.escape(text).replace(r"\%", "%").replace(r"\{", "{").replace(r"\}", "}")
+            return re.sub(r"%[-+ #0-9.]*[a-zA-Z]|\{[^{}]*\}", ".+?", tmp)
+
+        def _frag(node):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return _esc(node.value)
+            return ".+?"
+
+        if isinstance(name_node, ast.JoinedStr):          # f"phase_timeout_{x}_s"
+            return "".join(_frag(v) for v in name_node.values)
+        if isinstance(name_node, ast.BinOp):
+            if isinstance(name_node.op, ast.Mod):         # "a_%s" % x
+                return _frag(name_node.left)
+            if isinstance(name_node.op, ast.Add):         # "a_" + x
+                return _frag(name_node.left) + _frag(name_node.right)
+            return None
+        if (isinstance(name_node, ast.Call)                    # "a_{}".format(x)
+                and isinstance(name_node.func, ast.Attribute)
+                and name_node.func.attr in ("format", "join")
+                and isinstance(name_node.func.value, ast.Constant)
+                and isinstance(name_node.func.value.value, str)):
+            return re.sub(r"%[-+ #0-9.]*[sd]|\{[^{}]*\}", ".+?", name_node.func.value.value)
+        return None
+
+    @staticmethod
+    def _enclosing_func(node, parents):
+        import ast
+
+        cur = parents.get(node)
+        while cur is not None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return cur
+            cur = parents.get(cur)
+        return None
+
+    @staticmethod
+    def _local_literal_names(fn, var):
+        """枚举函数内被赋成字符串字面量的局部变量取值；不可枚举返回 None。
+
+        只认两种**可判定**来源：单目标赋值 `x = "lit"`、以及 `for x in ("lit", …)`。
+        形参不计入（那是包装函数形态，归既有守卫）。
+        """
+        import ast
+        names = set()
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign):
+                if (len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+                        and node.targets[0].id == var
+                        and isinstance(node.value, ast.Constant)
+                        and isinstance(node.value.value, str)):
+                    names.add(node.value.value)
+            elif isinstance(node, ast.For):
+                tgt = node.target
+                if (isinstance(tgt, ast.Name) and tgt.id == var
+                        and isinstance(node.iter, (ast.List, ast.Tuple, ast.Set))):
+                    for elt in node.iter.elts:
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            names.add(elt.value)
+                        else:
+                            return None
+        return names or None
+
+    @classmethod
+    def _scan(cls):
+        """返回 (站点键 -> ["文件:行"], 可枚举名字 -> ["文件:行"], 扫到的文件数)。"""
+        import ast
+        import pathlib
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        sites = {}
+        resolved = {}
+        n_files = 0
+        for base in (root / "src", root / "scripts"):
+            for p in sorted(base.rglob("*.py")):
+                try:
+                    text = p.read_text(encoding="utf-8-sig", errors="replace")
+                    tree = ast.parse(text, filename=str(p))
+                except (OSError, SyntaxError, ValueError):
+                    continue
+                n_files += 1
+                rel = p.relative_to(root).as_posix()
+                parents = {}
+                for node in ast.walk(tree):
+                    for child in ast.iter_child_nodes(node):
+                        parents[child] = node
+
+                for node in ast.walk(tree):
+                    if not (isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Name)
+                            and node.func.id in ("getattr", "setattr")
+                            and len(node.args) >= 2
+                            and cls._is_settings_obj(node.args[0])):
+                        continue
+                    name_node = node.args[1]
+                    if isinstance(name_node, ast.Constant):
+                        continue  # 字面量：既有守卫的地盘
+                    where = "%s:%d" % (rel, node.lineno)
+                    pattern = cls._shape_regex(name_node)
+                    if pattern is not None:
+                        # 运行时拼装：登记站点 + 按族形状校验
+                        sites.setdefault("%s::%s" % (rel, ast.unparse(node)), []).append(where)
+                        resolved.setdefault("\x00shape:" + pattern, []).append(where)
+                        continue
+                    # 局部变量名：仅在可枚举时纳入
+                    if not isinstance(name_node, ast.Name):
+                        continue
+                    fn = cls._enclosing_func(node, parents)
+                    if fn is None:
+                        continue
+                    a = fn.args
+                    if name_node.id in {x.arg for x in
+                                        (*a.posonlyargs, *a.args, *a.kwonlyargs,
+                                         *([a.vararg] if a.vararg else []),
+                                         *([a.kwarg] if a.kwarg else []))}:
+                        continue  # 形参 ⇒ 包装函数形态，交给 TestNoGhostViaSettingsWrapper
+                    names = cls._local_literal_names(fn, name_node.id)
+                    if not names or len(names) > cls._MAX_RESOLVE:
+                        continue  # 不可枚举 ⇒ 静默退出本口径（宁漏不误报）
+                    sites.setdefault("%s::%s" % (rel, ast.unparse(node)), []).append(where)
+                    for n in names:
+                        resolved.setdefault(n, []).append(where)
+        return sites, resolved, n_files
+
+    def test_dynamic_settings_name_declared(self):
+        """运行时拼名/局部名读到的每个配置名都必须在 Settings 里声明。"""
+        from vulnclaw.config.settings import Settings
+
+        fields = set(getattr(Settings, "model_fields", {}) or {})
+        sites, resolved, n_files = self._scan()
+
+        # 防退化：扫描写坏会得到空集而"静默通过"
+        assert n_files >= self._MIN_FILES, (
+            "扫到的源码文件异常偏少（%d），扫描可能已失效" % n_files)
+        assert len(sites) >= self._MIN_SITES, (
+            "未发现任何动态拼名读取站点（扫到 %d 个），扫描可能已失效: %s"
+            % (len(sites), sorted(sites)))
+        assert len(resolved) >= self._MIN_RESOLVED, (
+            "动态读取解析结果异常偏少（%d 个），扫描可能已失效: %s"
+            % (len(resolved), sorted(resolved)[:5]))
+
+        # ① 棘轮 + 强制理由：新站点必须先登记理由
+        unknown = sorted(set(sites) - set(self._KNOWN_DYNAMIC))
+        assert not unknown, (
+            "新增了运行时拼名的settings 读取（%d 处）: %s —— 守卫无法静态枚举其名字，"
+            "请改为显式属性 settings.<name>，或确认无幽灵后在 _KNOWN_DYNAMIC 登记并写明理由。"
+            % (len(unknown), "; ".join(unknown[:5])))
+        empty_reason = sorted(k for k, v in self._KNOWN_DYNAMIC.items() if not (v or "").strip())
+        assert not empty_reason, "在册动态站点必须写明豁免理由，不得留空: %s" % empty_reason
+
+        # ② 基线不得腐化：登记的站点必须还存在于代码里
+        gone = sorted(set(self._KNOWN_DYNAMIC) - set(sites))
+        assert not gone, (
+            "在册动态站点在代码里已不存在（基线腐化，会掩盖扫描失效）: %s "
+            "—— 请同步从 _KNOWN_DYNAMIC 删除。" % gone)
+
+        # ③ 名字/族形状必须已声明
+        import re
+        ghosts = {}
+        for key, where in sorted(resolved.items()):
+            if key.startswith("\x00shape:"):
+                pat = "^" + key[len("\x00shape:"):] + "$"
+                if not any(re.match(pat, f) for f in fields):
+                    ghosts["family " + pat] = where
+            elif key not in fields:
+                ghosts[key] = where
+        assert not ghosts, (
+            "运行时拼名读到了未声明的配置项（配了也不生效）: "
+            + "; ".join("%s @%s" % (k, v[:2]) for k, v in list(ghosts.items())[:10]))
 
 
 class TestPhaseBinding:
@@ -677,3 +1292,1399 @@ class TestAnnotationNamesResolvable:
         assert not problems, (
             "注解里引用了运行时不可解析的名字（本机 py3.14 会静默、py3.12 会 import 崩）：\n"
             + "\n".join(problems[:20]))
+
+
+# ==================================================================
+# A：自建 aiohttp 会话登记簿（2026-09-19，「Unclosed client session」收口）
+# ==================================================================
+class _FakeSession:
+    """假会话：只实现收口逻辑需要的 `.closed` 与 `close()`（不起真实 aiohttp）。"""
+
+    def __init__(self, closed: bool = False, boom: bool = False):
+        self.closed = closed
+        self.boom = boom
+        self.close_calls = 0
+
+    async def close(self):
+        self.close_calls += 1
+        if self.boom:
+            raise RuntimeError("close() 故意抛异常（验证收尾静默）")
+        self.closed = True
+
+
+class TestSessionRegistry:
+    """`register_session` / `close_all_registered_sessions` 语义钉子。
+
+    背景：扫描期自建会话（共享会话被 DAG 路径跳过关闭、会话管理器换角色留下的
+    孤儿会话、身份矩阵匿名会话）都没有统一关闭出口 → aiohttp `__del__` 报
+    「Unclosed client session」（每站收尾必出）。收口后必须保证：
+    登记幂等、关闭幂等、单个关闭失败不阻断、不影响出报告。
+    """
+
+    @staticmethod
+    async def _reset():
+        from vulnclaw.core.utils import close_all_registered_sessions
+        await close_all_registered_sessions()
+
+    @pytest.mark.asyncio
+    async def test_register_then_close_all_is_idempotent(self):
+        from vulnclaw.core.utils import (
+            close_all_registered_sessions, register_session)
+        await self._reset()
+        s1, s2 = _FakeSession(), _FakeSession()
+        assert register_session(s1) is True
+        assert register_session(s2) is True
+        assert register_session(s1) is True, "重复登记必须幂等"
+
+        assert await close_all_registered_sessions() == 2
+        assert s1.closed and s2.closed
+        # 幂等：登记簿已清空，再关一次无事发生（不重复 close）
+        assert await close_all_registered_sessions() == 0
+        assert s1.close_calls == 1 and s2.close_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_already_closed_and_none_are_skipped(self):
+        from vulnclaw.core.utils import (
+            close_all_registered_sessions, register_session)
+        await self._reset()
+        assert register_session(None) is False
+        dead = _FakeSession(closed=True)
+        assert register_session(dead) is True
+        assert await close_all_registered_sessions() == 0
+        assert dead.close_calls == 0, "已关闭的会话不得重复关闭"
+
+    @pytest.mark.asyncio
+    async def test_close_failure_is_silent_and_does_not_block_others(self):
+        from vulnclaw.core.utils import (
+            close_all_registered_sessions, register_session)
+        await self._reset()
+        bad, good = _FakeSession(boom=True), _FakeSession()
+        register_session(bad)
+        register_session(good)
+        # 不抛异常（收尾绝不影响出报告），只统计成功的
+        assert await close_all_registered_sessions() == 1
+        assert good.closed is True
+        assert bad.close_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_non_weakrefable_object_is_ignored(self):
+        from vulnclaw.core.utils import (
+            close_all_registered_sessions, register_session)
+        await self._reset()
+        assert register_session(()) is False, "不可弱引用对象应被静默忽略"
+        assert await close_all_registered_sessions() == 0
+
+    @pytest.mark.asyncio
+    async def test_gc_ed_session_does_not_break_close_all(self):
+        from vulnclaw.core.utils import (
+            close_all_registered_sessions, register_session)
+        await self._reset()
+        tmp = _FakeSession()
+        register_session(tmp)
+        del tmp  # 弱引用集合不阻止回收
+        assert await close_all_registered_sessions() == 0
+
+    def test_scan_runner_closes_registry_unconditionally(self):
+        """源码级守卫：收尾的关闭调用**不得**再挂在 `if session is not None:` 上。
+
+        事故形态：DAG/多目标路径局部 `session` 恒为 None ⇒ 共享会话（含引擎
+        内部经 get_shared_session() 自建的那些）从不关闭。
+        """
+        import pathlib
+        src = (pathlib.Path(__file__).resolve().parents[1]
+               / "src" / "vulnclaw" / "runners" / "scan_runner.py").read_text(
+                   encoding="utf-8")
+        assert "close_all_registered_sessions()" in src, "收尾未调用会话登记簿收口"
+        # 事故形态：`if session is not None:` 门槛（DAG/多目标路径该变量恒为 None）。
+        # 只查代码行——注释里提及该门槛是说明性文字，不算问题。
+        code_lines = [ln for ln in src.splitlines() if not ln.strip().startswith("#")]
+        assert "if session is not None:" not in "\n".join(code_lines), (
+            "close_shared_session 仍被 `if session is not None:` 门槛挡住"
+            "（DAG/多目标路径下共享会话永不关闭）")
+
+
+# ==================================================================
+# B：引擎自身异常不得记到 LLM 供应商头上（2026-09-19）
+# ==================================================================
+class TestEngineErrorAttribution:
+    """归因判据 + 兜底 except 记账分流。
+
+    事故背景：`_execute_engine_check` 兜底 except 无条件把异常记成
+    `rate_limiter.record_failure(model, 500, err)` / 模型失败 +1 / balancer 失败 ⇒
+    引擎自身 TypeError（响应契约不符）会把模型 QPS ×0.7 连打折，排查"模型不稳"
+    时被误导；且只 `logger.debug`，默认不可见。
+    """
+
+    @staticmethod
+    def _classify():
+        from vulnclaw.ai.v100.phases.phases_executor import _looks_like_provider_error
+        return _looks_like_provider_error
+
+    def test_pure_function_table(self):
+        import asyncio
+        f = self._classify()
+
+        class _HttpErr(Exception):
+            status = 429
+
+        # 引擎自身 bug 族 → False
+        for exc in (TypeError("'dict' object has no attribute 'status'"),
+                    KeyError(1), AttributeError("no attr"), IndexError("idx"),
+                    ValueError("payload too long"),
+                    RuntimeError("payload 500 bytes"),   # 裸数字不得误判
+                    RuntimeError("engine internal parse failed")):
+            assert f(exc) is False, f"引擎自身异常被误判为供应商错误: {exc!r}"
+
+        # 供应商侧 → True
+        class _MockStatus(Exception):
+            status_code = 503
+
+        for exc in (asyncio.TimeoutError(),
+                    RuntimeError("API error 429: rate limit exceeded"),
+                    RuntimeError("API error 500: internal"),
+                    RuntimeError("HTTP 503 Service Unavailable"),
+                    RuntimeError("所有模型调用均失败: zhipu 连接被重置"),
+                    RuntimeError("Rate limited, please retry later"),
+                    _MockStatus("boom"),
+                    _HttpErr("boom")):
+            assert f(exc) is True, f"供应商异常未被识别: {exc!r}"
+
+        assert f(None) is False
+
+    @pytest.mark.asyncio
+    async def test_engine_typeerror_does_not_touch_llm_accounting(self, monkeypatch):
+        """用例①：引擎 TypeError → 模型 QPS 不掉、模型失败计数不增。"""
+        rec = await self._drive_engine_check(monkeypatch, TypeError("'str' object has no attribute 'status'"))
+        assert rec["result"] is None
+        assert rec["rate_limiter_failures"] == [], "引擎 bug 不得记 LLM 失败（会打折 QPS）"
+        assert rec["model_results"] == [], "引擎 bug 不得累加模型失败计数"
+        assert rec["balancer_calls"] == [], "引擎 bug 不得记 provider 失败"
+        # 但要照常记账：引擎指标 + coverage ledger
+        assert rec["engine_metrics"] and rec["engine_metrics"][0][1]["error"] is True
+        assert rec["ledger_failed"], "引擎异常仍必须落 coverage（否则 ran≠有效覆盖）"
+
+    @pytest.mark.asyncio
+    async def test_provider_429_still_degrades_model(self, monkeypatch):
+        """用例②：provider 429/超时 → 照旧降级记账（模型 QPS/健康照打）。"""
+        rec = await self._drive_engine_check(
+            monkeypatch, RuntimeError("API error 429: rate limit exceeded"))
+        assert rec["result"] is None
+        assert rec["rate_limiter_failures"], "供应商 429 必须记账（维持限流保护）"
+        assert rec["rate_limiter_failures"][0][0] == "glm-x"
+        assert rec["model_results"] and rec["model_results"][0][1] is False
+        assert rec["balancer_calls"], "provider 失败必须通知 balancer"
+        assert rec["engine_metrics"] and rec["engine_metrics"][0][1]["error"] is True
+        assert rec["ledger_failed"]
+
+    @staticmethod
+    async def _drive_engine_check(monkeypatch, exc):
+        """真调 `phases_executor._execute_engine_check`，命中其兜底 `except` 分支。
+
+        说明：**没有**退化成只测纯函数 —— 这里用 SimpleNamespace 桩 orchestrator，
+        填该函数走到 except 前会读到的状态，引擎 check 直接抛 `exc`
+        （零请求、零等待），因此断言的是**真代码路径**的记账分流。
+        """
+        import asyncio
+        from types import SimpleNamespace
+
+        import vulnclaw.core.coverage as _cov
+        from vulnclaw.ai.v100.phases import phases_executor as pe
+
+        class _BoomEngine:
+            name = "xss"
+            max_payloads = 5
+
+            async def check(self, **kwargs):
+                raise exc
+
+        class _RateLimiter:
+            def __init__(self):
+                self.failures = []
+                self.successes = 0
+
+            async def record_failure(self, *a):
+                self.failures.append(a)
+
+            async def record_success(self, *a):
+                self.successes += 1
+
+        class _Balancer:
+            def __init__(self):
+                self.calls = []
+
+            async def record_result(self, *a, **kw):
+                self.calls.append((a, kw))
+
+        class _Ledger:
+            def __init__(self):
+                self.ran = []
+                self.failed = []
+
+            def record_run(self, *a, **kw):
+                self.ran.append((a, kw))
+
+            def record_failed(self, *a, **kw):
+                self.failed.append((a, kw))
+
+            def record_skipped(self, *a, **kw):
+                pass
+
+        ledger = _Ledger()
+        monkeypatch.setattr(pe, "get_engine_by_name", lambda _n: _BoomEngine())
+        monkeypatch.setattr(_cov, "get_coverage_ledger", lambda *a, **kw: ledger)
+
+        rl, bal, metrics, model_results = _RateLimiter(), _Balancer(), [], []
+        target = "http://127.0.0.1:9/"
+
+        async def _next_model():
+            return "glm-x"
+
+        async def _record_model_result(model, ok, msg=""):
+            model_results.append((model, ok, msg))
+
+        orch = SimpleNamespace(
+            target=target,
+            session=None,
+            _collaborator_domain="",
+            _processed_params=set(),
+            _confirmed_params=set(),
+            _confirmed_categories={},
+            _incremental_scanned=set(),
+            _resume_skip_done=False,
+            _pending_verify=[],
+            _normal_responses_lock=asyncio.Lock(),
+            _normal_responses={target: (200, "", {})},
+            _normal_resp_inflight={},
+            _model_to_provider={"glm-x": "zhipu"},
+            _total_engine_calls=0,
+            rate_limiter=rl,
+            balancer=bal,
+            local_filter=None,
+            _get_next_model=_next_model,
+            _record_model_result=_record_model_result,
+            _record_engine_metric=lambda *a, **kw: metrics.append((a, kw)),
+        )
+        task = {"engine": "xss", "target": target, "param": "q", "payload_limit": 1}
+        result = await pe._execute_engine_check(orch, task)
+        return {
+            "result": result,
+            "rate_limiter_failures": rl.failures,
+            "model_results": model_results,
+            "balancer_calls": bal.calls,
+            "engine_metrics": metrics,
+            "ledger_failed": ledger.failed,
+        }
+
+
+# ==================================================================
+# A2：会话管理器的「进程退出级」收口（2026-09-19，泄漏收尾第二段）
+# ==================================================================
+class TestSessionManagerExitCleanup:
+    """`SessionManager.close_all()` 必须真关角色会话，且**只在 CLI 进程边界**调用。
+
+    为什么单独钉：`close_all()` 在本仓历史上**零调用点** ⇒ 当前角色会话活到进程退出
+    被 GC，报「Unclosed client session」。而它**不能**放进每站收尾——同进程后续扫描
+    会拿到已关闭的角色会话，`request` 抛 `RuntimeError: Session is closed` 后被兜底
+    `except` 降级成 `(0, err, {})` ⇒ IDOR 等多角色检测**静默失效**。
+    """
+
+    @pytest.mark.asyncio
+    async def test_close_all_closes_role_sessions(self):
+        from vulnclaw.core.auth.session_manager import SessionManager
+
+        async def _noop():
+            return None
+
+        sm = SessionManager()
+        sm.stop_background_reload = _noop  # 不启后台重载任务
+        s1, s2 = _FakeSession(), _FakeSession()
+        sm.sessions = {"default": s1, "ins:admin": s2}
+        await sm.close_all()
+        assert s1.closed is True and s2.closed is True
+        assert s1.close_calls == 1 and s2.close_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_close_all_is_silent_when_a_session_close_fails(self):
+        from vulnclaw.core.auth.session_manager import SessionManager
+
+        async def _noop():
+            return None
+
+        sm = SessionManager()
+        sm.stop_background_reload = _noop
+        bad, good = _FakeSession(boom=True), _FakeSession()
+        sm.sessions = {"broken": bad, "default": good}
+        await sm.close_all()  # 单个 close 失败不得外抛
+        assert good.closed is True
+        assert bad.close_calls == 1
+
+    @pytest.mark.asyncio
+    async def test_wrapper_always_closes_even_when_scan_raises(self, monkeypatch):
+        """包装函数：主流程炸了也必须收口，且收口自身炸了不得外抛。"""
+        import vulnclaw.core.auth.session_manager as smgr
+        import vulnclaw.scan_main as sm_mod
+
+        seen = {}
+
+        async def _boom_main(args):
+            seen["main"] = args
+            raise RuntimeError("扫描主流程故意失败")
+
+        class _Mgr:
+            async def close_all(self):
+                seen["closed"] = True
+                raise RuntimeError("收口故意炸：绝不允许外抛覆盖原异常")
+
+        monkeypatch.setattr(sm_mod, "main_async", _boom_main)
+        monkeypatch.setattr(smgr, "get_session_manager", lambda: _Mgr())
+
+        with pytest.raises(RuntimeError, match="扫描主流程故意失败"):
+            await sm_mod._run_scan_with_exit_cleanup("ARGS")
+        assert seen["main"] == "ARGS"
+        assert seen["closed"] is True, "主流程异常时收口被跳过（泄漏回退）"
+
+    @pytest.mark.asyncio
+    async def test_wrapper_closes_manager_on_success(self, monkeypatch):
+        import vulnclaw.core.auth.session_manager as smgr
+        import vulnclaw.scan_main as sm_mod
+
+        seen = {}
+
+        async def _ok_main(args):
+            seen["main"] = args
+
+        class _Mgr:
+            async def close_all(self):
+                seen["closed"] = True
+
+        monkeypatch.setattr(sm_mod, "main_async", _ok_main)
+        monkeypatch.setattr(smgr, "get_session_manager", lambda: _Mgr())
+
+        assert await sm_mod._run_scan_with_exit_cleanup("ARGS") is None
+        assert seen["main"] == "ARGS"
+        assert seen["closed"] is True
+
+    def test_scan_path_uses_wrapper_not_bare_main_async(self):
+        """源码级钉子：扫描主流程必须走退出收口包装（防被改回裸调）。"""
+        import pathlib
+        src = (pathlib.Path(__file__).resolve().parents[1]
+               / "src" / "vulnclaw" / "scan_main.py").read_text(encoding="utf-8")
+        code = "\n".join(ln for ln in src.splitlines()
+                         if not ln.strip().startswith("#"))
+        assert "asyncio.run(_run_scan_with_exit_cleanup(args))" in code, (
+            "扫描主流程未走退出收口包装（会话管理器当前角色会话会泄漏）")
+        assert "asyncio.run(main_async(args))" not in code, (
+            "扫描主流程仍裸调 main_async ⇒ 退出收口被绕过")
+        # 反向钉子：收口**不得**挂在每站收尾（否则同进程后续扫描拿到已关闭会话）。
+        runner_src = (pathlib.Path(__file__).resolve().parents[1]
+                      / "src" / "vulnclaw" / "runners" / "scan_runner.py").read_text(
+                          encoding="utf-8")
+        assert "close_all()" not in "\n".join(
+            ln for ln in runner_src.splitlines() if not ln.strip().startswith("#")
+        ), "会话管理器收口被放进每站收尾（多目标/多轮会拿到已关闭的角色会话）"
+
+
+# ==================================================================
+# C：bundle 引擎并发上限可配置（2026-09-19，watchdog「孤儿协程」假泄漏根因）
+# ==================================================================
+class TestBundleEngineConcurrency:
+    """`_execute_engine_bundle` 的全局信号量上限必须来自 settings **且真正被使用**。
+
+    事故形态（真扫实证）：`Semaphore(2)` 硬编码且缓存到 orchestrator 实例 ⇒ 语义从
+    注释原意「每个 bundle（参数）内部限 2」变成「整个扫描全局限 2」，526 个 bundle
+    子协程全卡在 `async with bundle_sem` 一行（被 watchdog 报成"孤儿协程泄漏"），
+    10 个 worker 实际只有 2 个在干活、队列推进约 3 任务/分钟。
+    """
+
+    @pytest.mark.asyncio
+    async def test_semaphore_limit_follows_setting(self, monkeypatch):
+        from types import SimpleNamespace
+
+        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.config.settings import settings
+
+        monkeypatch.setattr(settings, "bundle_engine_concurrency", 7, raising=False)
+        seen = []
+
+        async def _fake_check(task):
+            seen.append(task["engine"])
+            return None  # 全 None ⇒ local_results 为空，函数在 1050 行提前返回
+
+        orch = SimpleNamespace(_execute_engine_check=_fake_check)
+        await pe._execute_engine_bundle(orch, {"engines": ["a", "b", "c"]})
+        assert sorted(seen) == ["a", "b", "c"], "三个引擎未被并发执行"
+        sem = orch._bundle_engine_semaphore
+        assert sem._value == 7, (
+            f"bundle 并发上限未取 settings（现值 {sem._value}，期望 7）——"
+            f"若被改回硬编码 2，全部 bundle 子协程会重新挤在同一个闸门上")
+
+    @pytest.mark.asyncio
+    async def test_semaphore_is_shared_across_bundles(self, monkeypatch):
+        """同一 orchestrator 内**复用**同一闸门（全局闸门语义，防止越改越松）。"""
+        from types import SimpleNamespace
+
+        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.config.settings import settings
+
+        monkeypatch.setattr(settings, "bundle_engine_concurrency", 3, raising=False)
+
+        async def _fake_check(task):
+            return None
+
+        orch = SimpleNamespace(_execute_engine_check=_fake_check)
+        await pe._execute_engine_bundle(orch, {"engines": ["a"]})
+        first = orch._bundle_engine_semaphore
+        await pe._execute_engine_bundle(orch, {"engines": ["b"]})
+        assert orch._bundle_engine_semaphore is first, "闸门未复用（每 bundle 各建一个=放开全局限制）"
+
+
+# ==================================================================
+# D：误报治理（2026-09-20）——客户端失败文本不得当"服务端输出"
+#    + 注入不得叠加
+# ==================================================================
+class TestClientFailureIsNotEvidence:
+    """事故：一次客户端 HTTP/2 解析失败（`Bad status line: Expected dot`）被报成
+    "LDAP注入(通配符-全部匹配)"，证据就是异常原文。两级成因：
+      1. `_http_request` 失败时把异常文本当响应正文返回；
+      2. `_has_ldap_error` 子串匹配，指示器里的 "AD" 命中 "B**ad**"。
+    """
+
+    def test_bad_status_line_not_ldap_error(self):
+        from vulnclaw.engines.input_engines import LDAPEngine
+
+        eng = object.__new__(LDAPEngine)
+        text = ('400, message="Bad status line:\\n  Expected dot:\\n\\n  '
+                "b'HTTP/2 200 OK'\\n          ^\", url='https://t/?a=*?a=*'")
+        assert LDAPEngine._has_ldap_error(eng, text) is False, \
+            "客户端解析错误（'Bad' 含 'ad'）不得被当 LDAP 错误特征"
+
+    def test_request_failed_sentinel_never_evidence(self):
+        from vulnclaw.engines.input_engines import LDAPEngine
+
+        eng = object.__new__(LDAPEngine)
+        for t in ("[REQUEST-FAILED] LDAPException: invalid DN",
+                  "[REQUEST-FAILED] Network error: connection reset",
+                  "[REQUEST-FAILED] Timeout after 30s"):
+            assert LDAPEngine._has_ldap_error(eng, t) is False, f"失败文本被当证据: {t}"
+
+    def test_real_ldap_errors_still_detected(self):
+        from vulnclaw.engines.input_engines import LDAPEngine
+
+        eng = object.__new__(LDAPEngine)
+        for t in ("javax.naming.directory.InvalidSearchFilterException: invalid DN",
+                  "LDAPException: bad search filter",
+                  "OpenLDAP: size limit exceeded",
+                  "com.sun.jndi.toolkit.dir.InvalidSearchFilterException"):
+            assert LDAPEngine._has_ldap_error(eng, t) is True, f"真 LDAP 报错漏检: {t}"
+
+    def test_build_attack_url_no_double_injection(self):
+        from vulnclaw.core.utils import build_attack_url
+
+        u = build_attack_url("https://t.example/?login_email=*?login_email=*",
+                             "login_email", "*")
+        assert u.count("?") == 1, f"出现注入叠加（畸形 URL 会引发客户端解析错误）: {u}"
+        assert u.startswith("https://t.example/?"), u
+
+
+class TestHackerOneComplianceMode:
+    """合规模式（2026-09-20）：**报告不过滤** + **危险动作默认硬拦截**。
+
+    用户口径修正（重要）：报告要**显示全部**；把 `--dangerous` 反转成"默认开启的合规模式"——
+    不依赖 `--dangerous` 就能跑，且不会对目标造成大危害。分类能力保留（人工复核用）。
+    """
+
+    def test_report_is_complete_by_default(self, monkeypatch):
+        """默认**不过滤**报告（用户明确要求）：全量展示，包括 TLS/CORS/版本披露等。"""
+        from vulnclaw.core.finding_schema import split_core_ineligible
+
+        findings = [{'type': 'TLS 配置问题'}, {'type': 'SQL注入'}, {'type': 'CORS 跨源资源共享'}]
+        monkeypatch.delenv('REPORT_INELIGIBLE_FILTER', raising=False)
+        kept, dropped, by_cat = split_core_ineligible(findings)
+        assert len(kept) == 3 and dropped == [] and by_cat == {}, (kept, dropped, by_cat)
+
+    def test_classifier_available_for_manual_review(self, monkeypatch):
+        """分类器仍可用（提交前人工自检）：显式开 REPORT_INELIGIBLE_FILTER=1 才过滤。"""
+        from vulnclaw.core.finding_schema import split_core_ineligible
+
+        findings = [
+            {'type': 'SQL注入', 'evidence': 'union select 回显'},
+            {'type': 'HTTPS API 未启用 Strict-Transport-Security', 'url': 'https://x'},
+            {'type': '跨源资源共享: 信任任意Origin', 'url': 'https://x/api.js'},
+            {'type': 'DNS/域名安全检测: DNSSEC 未启用', 'url': 'x.com'},
+            {'type': 'Open Redirect 开放重定向', 'url': 'https://x/r'},
+        ]
+        monkeypatch.setenv('REPORT_INELIGIBLE_FILTER', '1')
+        kept, dropped, by_cat = split_core_ineligible(findings)
+        assert [f['type'] for f in kept] == ['SQL注入'], kept
+        assert len(dropped) == 4 and len(by_cat) >= 3, (dropped, by_cat)
+
+    def test_danger_guard_blocks_dangerous_in_compliance_mode(self, monkeypatch):
+        """合规模式（默认开）：即使 --dangerous / DANGEROUS_MODE=allow 也**拒绝**危险动作。"""
+        from vulnclaw.config.settings import settings
+        from vulnclaw.core.danger_guard import DangerGuard
+
+        monkeypatch.setattr(settings, 'compliance_mode', True, raising=False)
+        monkeypatch.setattr(settings, 'dangerous_mode', 'allow', raising=False)
+        monkeypatch.setattr(settings, 'dangerous_allow_list', ['exploit_verify'], raising=False)
+        g = DangerGuard()
+        assert g.compliance is True
+        # exploit_verify 是 DANGEROUS_OPS 里的真实 op_id；合规模式下即便 allow 清单也拒绝
+        assert g.require_approval('exploit_verify') is False, "合规模式必须拒绝危险动作"
+        assert g.require_approval('some_read_only_op') is True, "非危险操作照常放行"
+
+    def test_bad_baseline_never_produces_diff(self):
+        """坏基线（空/非 200）绝不能被当成"差异巨大"⇒ 这是 5 条误报的共同根因。"""
+        from vulnclaw.ai.v100.phases.phases_executor import _baseline_unusable
+        from vulnclaw.engines.base import BaseEngine
+
+        assert _baseline_unusable((0, '', {})) is True
+        assert _baseline_unusable((200, '', {})) is True
+        assert _baseline_unusable((500, 'err', {})) is True
+        assert _baseline_unusable(None) is True
+        assert _baseline_unusable((200, 'real page', {})) is False
+
+        class _E(BaseEngine):
+            name = 't_baseline_probe'
+            description = 'test'
+
+            async def check(self, url, param, normal_resp, parsed_query, session, **kwargs):
+                return None
+
+        eng = _E()
+        assert eng.has_response_diff((0, '', {}), (200, 'x' * 3000, {})) == (False, 0.0)
+        assert eng.has_response_diff((200, '', {}), (200, 'x' * 3000, {})) == (False, 0.0)
+        # 正例：真正不同的长响应仍应判为有差异（避免一刀切把引擎废掉）
+        base = ' '.join('w%d' % i for i in range(400))
+        other = ' '.join('z%d' % i for i in range(400))
+        has, ratio = eng.has_response_diff((200, base, {}), (200, other, {}))
+        assert has and ratio > 0.2, (has, ratio)
+
+    def test_suspicious_finding_needs_native_signal(self):
+        """'疑似'型 finding 不得被 AI 措辞顶成 verified（纯 diff 误报的污染链，实测过）。"""
+        from vulnclaw.core.models import apply_evidence_schema
+
+        f = apply_evidence_schema({
+            'type': 'CRLF注入-疑似(基础CRLF)', 'url': 'https://t/?src=%0d%0a', 'parameter': 'src',
+            'payload': '%0d%0a', 'diff_ratio': 0.9857, 'evidence': '响应长度异常变化 98.6%',
+            'ai_verdict': '真实漏洞', 'verdict': 'confirm',
+        })
+        assert f['verified'] is False, '疑似 + 无原生信号 ⇒ 不得 verified'
+        assert f['reproduced'] is False
+        # 反例：有原生信号（规则命中）时，疑似型仍可 verified
+        g = apply_evidence_schema({'type': 'CRLF注入-疑似(x)', 'rule_hit': 'local_rule:crlf'})
+        assert g['verified'] is True
+
+    def test_burp_informational_issue_filtered(self):
+        """Burp 自认"纯信息性"的 Info issue 不进报告；Low 以上即使同措辞也保留。"""
+        from vulnclaw.ai import burp as _burp
+
+        _cls = getattr(_burp, 'BurpClient', None) or next(
+            v for v in vars(_burp).values()
+            if isinstance(v, type) and hasattr(v, 'normalize_issue'))
+        tls = {'issueName': 'TLS certificate', 'severity': 'Information',
+               'url': 'https://www.pornbox.com/',
+               'issueDetail': 'The server presented a valid, trusted TLS certificate. '
+                              'This issue is purely informational.'}
+        assert _cls.normalize_issue(tls) is None
+        assert _cls.normalize_issue(dict(tls, severity='Low')) is not None
+
+    def test_target_429_halves_global_qps(self, monkeypatch):
+        """目标 429 必须触发实时降速（此前只有 LLM 侧认 429，目标侧毫无反应）。"""
+        from vulnclaw.config.settings import settings
+        from vulnclaw.core import utils as u
+
+        monkeypatch.setattr(settings, 'rps', 4.0, raising=False)
+        u._global_rate_limit.rate = 4.0
+        u._TARGET_429['last_ts'] = 0.0
+        u._TARGET_429['hits'] = 0.0
+        u.note_target_429('https://t.example/?a=1')
+        # 2026-09-27：实现为 AIMD **乘性减 ×0.7**（非减半），4.0 → 2.8。
+        # 旧断言写 2.0（减半）与实现不符，按实现修正，避免长期红灯掩盖真实回归。
+        assert abs(u._global_rate_limit.rate - 2.8) < 0.01
+        # 5s 内重复 429 不重复降（避免抖动式过度降速）
+        u.note_target_429('https://t.example/?a=2')
+        assert abs(u._global_rate_limit.rate - 2.8) < 0.01
+        # 地板：默认 TARGET_429_QPS_FLOOR=1.0（2026-09-21 由 0.5 上调——0.5 会让一轮的
+        # 请求量在 attack 预算内跑不完；且实测真凶是探针指纹而非速率）
+        monkeypatch.setattr(settings, 'target_429_qps_floor', 1.0, raising=False)
+        u._TARGET_429['last_ts'] = 0.0
+        u._global_rate_limit.rate = 1.2
+        u.note_target_429('https://t.example/?a=3')
+        assert u._global_rate_limit.rate == 1.0
+
+    def test_param_probe_token_is_random(self):
+        """参数探测值必须随机且不含产品名（固定 'vulnclaw_p0' 是 429 风暴根因）。"""
+        from vulnclaw.modules.recon import _new_probe_token
+
+        a, b = _new_probe_token(), _new_probe_token()
+        assert a != b
+        for tok in (a, b):
+            assert 'vulnclaw' not in tok.lower()
+            assert 3 <= len(tok) <= 16
+
+    def test_target_429_recovers_qps_after_quiet_period(self, monkeypatch):
+        """429 降速后必须有 AIMD 回升（否则一次瞬时限流把整轮永久压在地板）。"""
+        from vulnclaw.config.settings import settings
+        from vulnclaw.core import utils as u
+
+        monkeypatch.setattr(settings, 'rps', 4.0, raising=False)
+        monkeypatch.setattr(settings, 'target_429_qps_floor', 1.0, raising=False)
+        monkeypatch.setattr(settings, 'target_429_recover_s', 60, raising=False)
+        monkeypatch.setattr(settings, 'target_429_recover_step', 0.25, raising=False)
+        u._TARGET_429.update({'last_ts': 0.0, 'hits': 0.0, 'last_ok_ts': 0.0, 'ceiling': 0.0})
+        u._global_rate_limit.rate = 4.0
+        u.note_target_429('https://t.example/')           # 4.0 → 2.8 (AIMD ×0.7)
+        assert abs(u._global_rate_limit.rate - 2.8) < 0.01
+        u._TARGET_429['last_ts'] = 0.0                     # 允许再次降
+        u.note_target_429('https://t.example/')           # 2.8 → 1.96
+        assert abs(u._global_rate_limit.rate - 1.96) < 0.01
+        # 刚 429 过 ⇒ 不回升
+        u.note_target_ok()
+        assert abs(u._global_rate_limit.rate - 1.96) < 0.01
+        # 静默超过 recover_s ⇒ 回升 25%（1.0 → 1.25）
+        import time as _t
+        u._TARGET_429['last_ts'] = _t.time() - 120
+        u._TARGET_429['last_ok_ts'] = 0.0
+        u.note_target_ok()
+        assert u._global_rate_limit.rate > 1.0
+
+    def test_compact_runtime_artifacts_merges_without_loss(self, tmp_path, monkeypatch):
+        """过程文件**无损合并**（用户："我要完整的过程，只是把这些文件合并就行了"）。
+
+        断言三件事：① 旧日志内容**完整**并入 `logs/all.log`（是搬运不是丢弃）；
+        ② 0 字节壳删除；③ metrics 冷文件 → `metrics/all.jsonl` 带 `_src` 溯源；
+        ④ 活文件（mtime 在保护窗口内）绝不被合并/删除。
+        """
+        import json
+        import os
+        import time as _t
+
+        from vulnclaw.core import utils as u
+
+        base = tmp_path / '_runtime_cache'
+        (base / 'logs').mkdir(parents=True)
+        (base / 'metrics').mkdir(parents=True)
+        now = _t.time()
+        old_log = base / 'logs' / 'scan_20200101_000000.log'
+        old_log.write_text('OLD-LOG-CONTENT', encoding='utf-8')
+        empty_log = base / 'logs' / 'scan_20200101_000001.log'
+        empty_log.write_text('', encoding='utf-8')
+        os.utime(old_log, (now - 7200, now - 7200))
+        os.utime(empty_log, (now - 7200, now - 7200))
+        metric = base / 'metrics' / 'metrics_20200101_000000.json'
+        metric.write_text(json.dumps({'hits': 3}), encoding='utf-8')
+        os.utime(metric, (now - 7200, now - 7200))
+        live = base / 'live_state.json'          # 刚被写 ⇒ 活文件保护
+        live.write_text('{"live": 1}', encoding='utf-8')
+
+        monkeypatch.setattr(u, '_runtime_cache_dir', lambda: str(base))
+        out = u.compact_runtime_artifacts(junk_max_age_h=2)
+
+        all_log = (base / 'logs' / 'all.log').read_text(encoding='utf-8')
+        assert 'OLD-LOG-CONTENT' in all_log, all_log
+        assert not old_log.exists() and not empty_log.exists()
+        assert out['logs_merged'] == 1 and out['empty_deleted'] == 1, out
+
+        merged = (base / 'metrics' / 'all.jsonl').read_text(encoding='utf-8').strip()
+        rec = json.loads(merged.splitlines()[0])
+        assert rec['data'] == {'hits': 3} and rec['_src'].startswith('metrics_'), rec
+        assert not metric.exists() and out['metrics_merged'] == 1, out
+
+        assert live.exists(), '活文件被误动'
+        assert out['misc_merged'] == 0, out
+
+    def test_roll_if_oversize_caps_archive_growth(self, tmp_path, monkeypatch):
+        """2026-09-22 回归：归档单文件**轮转上限**（根治"扫一次涨几十 GB"）。
+
+        背景（用户实测清过 70GB）：`compact_runtime_artifacts` 把每轮 metrics/http_archive
+        的 jsonl **无上限追加**进 all.jsonl（目标 429/失败响应全满足 >=400 归档条件，
+        一轮数万条 × 单条 32KB ⇒ GB 级），且各 `*_archive.zip` 只增不减。
+        判据：all.jsonl 超过 RUNTIME_ROLL_MAX_MB ⇒ 打包成 `all.<ts>.zip` 后新建续写，
+        轮转包只保留 RUNTIME_ROLL_KEEP 个。
+        """
+        import os
+        import time as _t
+
+        from vulnclaw.core import utils as u
+
+        base = tmp_path / '_runtime_cache'
+        (base / 'metrics').mkdir(parents=True)
+        allj = base / 'metrics' / 'all.jsonl'
+        allj.write_text('X' * (2 * 1024 * 1024), encoding='utf-8')   # 2MB，已超 1MB 上限
+        now = _t.time()
+        metric = base / 'metrics' / 'metrics_20200101_000000.json'
+        metric.write_text('{"hits": 1}', encoding='utf-8')
+        os.utime(metric, (now - 7200, now - 7200))
+
+        monkeypatch.setattr(u, '_runtime_cache_dir', lambda: str(base))
+        monkeypatch.setattr(u.settings, 'runtime_roll_max_mb', 1, raising=False)
+        monkeypatch.setattr(u.settings, 'runtime_roll_keep', 1, raising=False)
+        out = u.compact_runtime_artifacts(junk_max_age_h=2)
+
+        rolls = list((base / 'metrics').glob('all.*.zip'))
+        assert rolls, '超过上限未轮转'
+        assert len(rolls) <= 1, '轮转包未按 keep 收敛: %s' % rolls
+        assert out['metrics_merged'] == 1, out
+        new_text = allj.read_text(encoding='utf-8')
+        assert 'X' * 100 not in new_text, '旧内容未被轮转走'
+        assert 'hits' in new_text, '本轮内容未续写'
+
+    def test_roll_disabled_when_zero(self, tmp_path, monkeypatch):
+        """RUNTIME_ROLL_MAX_MB=0 时保持旧行为（零行为变更的可选开关）。"""
+        import os
+        import time as _t
+
+        from vulnclaw.core import utils as u
+
+        base = tmp_path / '_runtime_cache'
+        (base / 'metrics').mkdir(parents=True)
+        allj = base / 'metrics' / 'all.jsonl'
+        allj.write_text('OLD' * 1000, encoding='utf-8')
+        now = _t.time()
+        metric = base / 'metrics' / 'metrics_20200101_000000.json'
+        metric.write_text('{"hits": 2}', encoding='utf-8')
+        os.utime(metric, (now - 7200, now - 7200))
+
+        monkeypatch.setattr(u, '_runtime_cache_dir', lambda: str(base))
+        monkeypatch.setattr(u.settings, 'runtime_roll_max_mb', 0, raising=False)
+        out = u.compact_runtime_artifacts(junk_max_age_h=2)
+
+        assert not list((base / 'metrics').glob('all.*.zip')), '关闭时不应轮转'
+        text = allj.read_text(encoding='utf-8')
+        assert text.startswith('OLD') and 'hits' in text, out
+
+    def test_burp_history_tail_ignores_consumed_offset(self, tmp_path, monkeypatch):
+        """桥增量 offset 被别的消费者取空后，尾部读取仍须拿到最近的流量（端点池兜底）。"""
+        import json as _json
+
+        from vulnclaw.ai import burp as _burp
+
+        _cls = getattr(_burp, 'BurpClient', None) or next(
+            v for v in vars(_burp).values()
+            if isinstance(v, type) and hasattr(v, 'get_history_from_bridge'))
+        path = tmp_path / 'proxy_history.jsonl'
+        path.write_text('\n'.join(
+            _json.dumps({'url': f'https://t.example/{i}'}) for i in range(10)), encoding='utf-8')
+
+        client = _cls.__new__(_cls)           # 不跑 __init__，避免网络/配置依赖
+        monkeypatch.setattr(client, '_bridge_file', lambda name: str(path), raising=False)
+        got = client.history_tail(limit=3)
+        assert [e['url'] for e in got] == ['https://t.example/7', 'https://t.example/8', 'https://t.example/9']
+        # 增量读取此时会返回空（offset=0 首次读全文），但尾部读取与它互不影响
+        assert client.history_tail(limit=0)[0]['url'] == 'https://t.example/0'
+
+    def test_burp_history_absorbed_into_endpoint_pool(self, monkeypatch):
+        """桥流量必须进端点池，且**越界一律丢弃**（fail-closed）。"""
+        from vulnclaw.ai.v100.phases import phases_recon as pr
+        from vulnclaw.config.settings import settings
+
+        monkeypatch.setattr(settings, 'allowed_scope', 'www.pornbox.com', raising=False)
+        brief = {'crawled_endpoints': ['https://www.pornbox.com/?a=1'], 'burp_params': ['a']}
+        history = [
+            {'url': 'https://www.pornbox.com/api/user?id=7&trace=1'},
+            {'url': 'https://www.pornbox.com/api/user?id=7&trace=1'},   # 重复
+            {'url': 'https://evil.example/collect?x=1'},                # 越界
+            {'url': 'https://cdn.other.com/a.js'},                      # 越界
+            {'url': '/relative/ignored'},                               # 非绝对 URL
+            'https://www.pornbox.com/list?page=2',                      # 纯字符串形态
+        ]
+        n_params, n_added, n_oos = pr._absorb_burp_history(
+            brief, history, safe_params=('a',), cap_endpoints=10)
+        assert n_oos == 2, n_oos
+        assert n_added == 2, n_added
+        assert 'id' in brief['burp_params'] and 'trace' in brief['burp_params']
+        assert 'page' in brief['burp_params']
+        assert 'a' in brief['burp_params'] and brief['burp_params'].count('a') == 1
+        urls = [e if isinstance(e, str) else e.get('url') for e in brief['crawled_endpoints']]
+        assert any('api/user?id=7' in str(u) for u in urls)
+        assert not any('evil.example' in str(u) or 'other.com' in str(u) for u in urls)
+        # 2026-09-21：端点池必须**统一为字典形态**并携带该端点的参数名 —— 原来这里写裸字符串，
+        # 而 IDOR/不变量/竞态/探针/playbook 等消费方只认字符串之外的形态（或只认字符串），
+        # 两形态混用导致多线恒 0 候选（详见 core.utils.endpoint_url 的说明）。
+        assert all(isinstance(e, dict) and e.get('url') for e in brief['crawled_endpoints']), \
+            brief['crawled_endpoints']
+        _api = next(e for e in brief['crawled_endpoints'] if 'api/user' in e['url'])
+        assert 'id' in _api['params'] and 'trace' in _api['params'], _api
+
+    def test_deep_recon_tracks_completed_steps(self):
+        """深度侦察超时告警要能点名未完成步骤 ⇒ 每步完成必须记账（含异常路径）。"""
+        import asyncio
+
+        from vulnclaw.ai.v100.phases import phases_recon as pr
+
+        class _Stub:
+            pass
+
+        stub = _Stub()
+        stub._deep_recon_done = []
+
+        async def _ok():
+            return 1
+
+        async def _boom():
+            raise RuntimeError('step failed')
+
+        assert asyncio.run(pr._track_deep_step(stub, 'nuclei', _ok())) == 1
+        try:
+            asyncio.run(pr._track_deep_step(stub, 'ffuf', _boom()))
+        except RuntimeError:
+            pass
+        assert stub._deep_recon_done == ['nuclei', 'ffuf']
+
+    def test_oob_pending_never_marked_verified(self):
+        """OOB 待确认（已注入未回调）不得被下游 verdict/ai_verdict 顶成 verified/reproduced。"""
+        from vulnclaw.core.models import apply_evidence_schema
+
+        # 复现真实误报形态：pending + 零回调，但下游写了 verdict=confirm / ai_verdict=真实漏洞
+        f = apply_evidence_schema({
+            'type': 'SSRF-OOB盲打待确认(DNS/HTTP外带)', 'url': 'https://t/', 'parameter': 'id',
+            'payload': 'http://x.dnslog.cn/', 'confidence': 'low',
+            'oob_pending': True, 'oob_success': False, 'oob_domain': 'x.dnslog.cn',
+            'verdict': 'confirm', 'ai_verdict': '真实漏洞', 'evidence': '已注入，等待回调',
+        })
+        assert f['verified'] is False, '待确认不得进已验证'
+        assert f['reproduced'] is False
+        assert f['response_evidence'] is True  # 证据文本仍在，只是不升级为验证
+        # 正例：真回调（oob_confirmed）仍然 verified
+        ok = apply_evidence_schema({'type': 'SSRF-OOB盲打确认', 'oob_confirmed': True})
+        assert ok['verified'] is True and ok['oob_success'] is True
+
+    def test_crlf_payload_not_double_encoded(self):
+        """CRLF 载荷必须先 unquote 再注入：单编码才可能注入，双重编码是自欺（实测已证）。"""
+        from urllib.parse import unquote
+
+        from vulnclaw.core.utils import build_attack_url
+
+        payload = '%0d%0aSet-Cookie: token=evil%0d%0a'
+        bad = build_attack_url('https://t/', 'login_csrf', payload, '')
+        assert '%250D%250A' in bad.upper(), '旧行为（保持可见以便回归识别）'
+        good = build_attack_url('https://t/', 'login_csrf', unquote(payload), '')
+        assert '%0D%0A' in good.upper() and '%250D' not in good.upper(), good
+        # 显式的多重编码条目仍保留原意（unquote 一次再编码 = 同样的多重编码）
+        two = build_attack_url('https://t/', 'p', unquote('%250d%250a'), '')
+        assert '%250D%250A' in two.upper(), two
+
+    def test_repro_url_injects_payload_for_engine_method(self):
+        """引擎检测手法（oob_ssrf 等）不是 HTTP 动词，也必须注入 payload（否则 curl 无法复现）。"""
+        from vulnclaw.ai.v100.orchestrator_findings import FindingEvidenceMixin
+
+        class _Stub(FindingEvidenceMixin):
+            target = 'https://www.pornbox.com/'
+            _recon_brief = {}
+
+        f = {'url': 'https://www.pornbox.com/', 'parameter': 'id',
+             'payload': 'http://oob.example/', 'method': 'oob_ssrf'}
+        url = _Stub()._build_repro_url(f)
+        assert 'id=http%3A%2F%2Foob.example%2F' in url, url
+        # 真 POST 仍不注入 query
+        assert _Stub()._build_repro_url(dict(f, method='POST')) == 'https://www.pornbox.com/'
+
+    def test_sandbox_write_refuses_when_docker_unavailable(self, monkeypatch):
+        """Docker 不可用时 write/destructive 危险动作必须**显式不可用**，不得静默降级 local。"""
+        import asyncio
+
+        from vulnclaw.config.settings import settings
+        from vulnclaw.core import tool_registry as tr
+
+        monkeypatch.setattr(settings, 'dangerous_mode', 'allow', raising=False)
+        monkeypatch.setattr(settings, 'sandbox_backend', 'local', raising=False)
+        monkeypatch.setattr(settings, 'dangerous_mode', 'allow', raising=False)
+        tr._UNAVAILABLE_CAPS.clear()
+
+        async def _boom(*a, **k):
+            raise tr.SandboxUnavailableError("测试：无虚拟化")
+
+        monkeypatch.setattr(tr, '_sandbox_docker', _boom)
+        called_local = {'n': 0}
+
+        async def _local(*a, **k):
+            called_local['n'] += 1
+            return (0, 'leaked', '')
+
+        monkeypatch.setattr(tr, '_sandbox_local', _local)
+        rc, out, err = asyncio.run(tr.sandbox_run(['echo', 'x'], 5, None, level='write'))
+        assert rc == -1 and 'UNAVAILABLE' in err, (rc, err)
+        assert called_local['n'] == 0, "危险动作不得降级 local 执行"
+        assert tr.unavailable_capabilities().get('docker_sandbox')
+        # 只读动作仍应 fail-open 降级 local（不影响常规扫描）
+        tr._UNAVAILABLE_CAPS.clear()
+        rc2, out2, _e2 = asyncio.run(tr.sandbox_run(['echo', 'x'], 5, None, level='read'))
+        assert rc2 == 0 and out2 == 'leaked'
+
+    def test_dangerous_flag_exits_compliance_mode(self, monkeypatch):
+        """`--dangerous`（+双因子）⇒ 显式退出合规模式（否则该开关会被合规上限吃掉，变成空开关）。"""
+        from vulnclaw.config.settings import settings
+        from vulnclaw.core.danger_guard import DangerGuard
+
+        monkeypatch.setattr(settings, 'compliance_mode', True, raising=False)
+        monkeypatch.setattr(settings, 'dangerous_mode', 'deny', raising=False)
+        g = DangerGuard()
+        assert g.require_approval('exploit_verify') is False
+        g.set_mode('allow')
+        assert g.require_approval('exploit_verify') is False, "只 set_mode 不能穿透合规上限"
+        g.set_compliance(False)          # ← scan_main 在 --dangerous+双因子 时调用
+        assert g.require_approval('exploit_verify') is True, "--dangerous 必须恢复旧语义"
+
+    def test_danger_guard_restores_legacy_when_compliance_off(self, monkeypatch):
+        """COMPLIANCE_MODE=0 ⇒ 恢复旧 --dangerous 语义（放行）。"""
+        from vulnclaw.config.settings import settings
+        from vulnclaw.core.danger_guard import DangerGuard
+
+        monkeypatch.setattr(settings, 'compliance_mode', False, raising=False)
+        monkeypatch.setattr(settings, 'dangerous_mode', 'allow', raising=False)
+        g = DangerGuard()
+        assert g.require_approval('exploit_verify') is True
+
+
+class TestFindingUrlContract:
+    """``finding["url"]`` 一律指向**原始端点**：
+
+    约 50 处 finding 构造把 `build_attack_url(...)` 的结果写进 url，下游再注入一次就叠成
+    `?a=*?a=*` —— 畸形 URL 会引发客户端解析错误，失败文本又可能被误当服务端错误回显。
+    修法：在统一入库口（orchestrator._add_finding / dispatcher._observe）还原，
+    载荷仍留在 payload/parameter，复现命令由 build_reproduction 重建。
+    """
+
+    def test_double_injection_artifact_removed(self):
+        from vulnclaw.core.utils import restore_original_url
+
+        assert restore_original_url("https://t.example/?login_email=*?login_email=*",
+                                    "login_email", "*") == "https://t.example/"
+
+    def test_injected_pair_removed_but_other_params_kept(self):
+        from vulnclaw.core.utils import restore_original_url
+
+        assert restore_original_url("https://t.example/p?a=1&x=*&b=2", "x", "*") \
+            == "https://t.example/p?a=1&b=2"
+
+    def test_percent_encoded_payload_removed(self):
+        from vulnclaw.core.utils import restore_original_url
+
+        assert restore_original_url("https://t.example/p?id=1&x=%2A", "x", "*") \
+            == "https://t.example/p?id=1"
+
+    def test_clean_url_and_missing_payload_untouched(self):
+        from vulnclaw.core.utils import restore_original_url
+
+        clean = "https://t.example/p?id=1&x=hello"
+        assert restore_original_url(clean, "x", "*") == clean, "载荷不在 URL 时不得改动"
+        assert restore_original_url(clean, "x", "") == clean, "无 payload 时不做键值对删除"
+        assert restore_original_url("", "x", "*") == ""
+        assert restore_original_url("not a url", "x", "y") == "not a url"
+
+    def test_protocol_parse_error_detected_and_retried_once(self):
+        """对端回 `HTTP/2 200 OK` 这类起始行 ⇒ 判定为"换连接可解"的协议错。"""
+        from vulnclaw.core.utils import _is_protocol_parse_error
+
+        msg = ('400, message="Bad status line:\\n  Expected dot:\\n\\n  '
+               "b'HTTP/2 200 OK'\\n          ^\", url='https://t.example/'")
+        assert _is_protocol_parse_error(RuntimeError(msg)) is True
+        assert _is_protocol_parse_error(RuntimeError("connection reset")) is False
+        assert _is_protocol_parse_error(RuntimeError("Timeout after 30s")) is False
+
+    def test_seconds_since_last_request_and_flush_logs(self):
+        from vulnclaw.core.logger import flush_logs
+        from vulnclaw.core.utils import mark_network_activity, seconds_since_last_request
+
+        # 进程内尚未发过请求 ⇒ inf（心跳会显示"尚未发出请求"）
+        assert seconds_since_last_request() in (float("inf"), 0.0) or seconds_since_last_request() >= 0
+        # 外部工具打点后（katana/httpx 等），"最近网络活动"必须被刷新
+        mark_network_activity()
+        assert seconds_since_last_request() < 5, "外部工具流量必须计入心跳"
+        flush_logs()  # 不得抛异常、幂等
+        flush_logs()
+
+    def test_run_tool_marks_network_activity(self):
+        """外部工具流量要计入心跳（否则心跳会把"工具在跑"显示成"尚未发出请求"）。"""
+        import inspect
+
+        from vulnclaw.core import tool_registry
+
+        src = inspect.getsource(tool_registry.run_tool)
+        assert 'mark_network_activity' in src, "run_tool 未打点：心跳口径会漏掉所有外部工具流量"
+
+    def test_active_proxy_follows_settings(self):
+        from vulnclaw.core.utils import active_proxy
+
+        px = active_proxy()
+        assert px is None or isinstance(px, str)
+
+    def test_log_capacity_env_override(self, monkeypatch):
+        """PENTEST_LOG_MEMORY_CAPACITY=1 ⇒ 每条日志立即落盘（VS Code 调试实时可见运行过程）。
+
+        注：本机 subprocess 被安全外壳拦（WinError 50），故直接单测容量计算函数。
+        """
+        from vulnclaw.core.logger import _memory_capacity
+
+        assert _memory_capacity() == 50, "默认必须仍是 50 条一刷（不得改变生产行为）"
+        monkeypatch.setenv('PENTEST_LOG_MEMORY_CAPACITY', '1')
+        assert _memory_capacity() == 1, "调试用 env 覆盖未生效"
+        monkeypatch.setenv('PENTEST_LOG_MEMORY_CAPACITY', 'abc')
+        assert _memory_capacity() == 50, "非法值必须回退默认，不得抛异常"
+
+    def test_launch_json_keeps_user_configs_and_adds_debug(self):
+        """`.vscode/launch.json`：既不能覆盖用户原有配置，也要有续扫/实时日志调试配置。"""
+        import io
+        import json
+        import os
+
+        path = os.path.join('.vscode', 'launch.json')
+        assert os.path.exists(path), "缺少 .vscode/launch.json"
+        cfg = json.load(io.open(path, encoding='utf-8-sig'))
+        configs = cfg.get('configurations') or []
+        names = [c.get('name', '') for c in configs]
+        assert any('local_lab 8090' in n for n in names), f"用户原有配置被覆盖: {names}"
+        resume = [c for c in configs if '--resume-scan' in (c.get('args') or [])]
+        assert resume, f"缺少 --resume-scan 续扫调试配置: {names}"
+        assert all((c.get('env') or {}).get('PENTEST_LOG_MEMORY_CAPACITY') == '1' for c in resume), \
+            "续扫调试配置必须开 PENTEST_LOG_MEMORY_CAPACITY=1（否则日志被缓冲，看不到运行时过程）"
+
+    def test_scope_preflight_blocks_out_of_scope_target(self):
+        """启动自检：目标不在 allowed_scope 时必须拦下（否则整轮空转）。
+
+        实证场景：HackerOne 官方 scope 是 `https://www.X/`，目标写成裸域 `X` ⇒
+        `url_in_scope` 为 False ⇒ 平台 HTTP 客户端拦掉所有请求（Burp 零流量、引擎全 0）。
+        """
+        from vulnclaw.runners.scan_runner import scope_preflight
+
+        scope = ['www.pornbox.com', 'www.ddfcash.com']
+        assert scope_preflight('https://www.pornbox.com/', scope) is None, "in-scope 目标不该被拦"
+        err = scope_preflight('https://pornbox.com/', scope)
+        assert err and 'E5 启动自检' in err, "裸域目标必须被自检拦下"
+        assert 'www.pornbox.com' in err, "错误信息要给出 allowed_scope 便于对照"
+
+    def test_scope_preflight_exempts_local_targets(self):
+        """靶场/内网目标豁免（local_lab 用），不受 scope 约束。"""
+        from vulnclaw.runners.scan_runner import scope_preflight
+
+        scope = ['www.pornbox.com']
+        for local in ('http://127.0.0.1:8090', 'http://localhost:8092', 'http://192.168.1.10/'):
+            assert scope_preflight(local, scope) is None, f"本地目标不该被拦: {local}"
+
+    def test_tool_targets_are_scope_filtered(self, monkeypatch):
+        """外部工具（katana/rad/备用爬虫）的目标必须按 allowed_scope 过滤。
+
+        动机：工具不经过 E5 客户端，官方 scope 无通配符时爬子域=越界（真扫实测发生过）。
+        未来要放开子域：把 ALLOWED_SCOPE 写成 apex 或 `*.X`，平台与工具同一口径。
+        """
+        from vulnclaw.config.settings import settings
+        from vulnclaw.modules.recon import _scope_filter_urls
+
+        monkeypatch.setattr(settings, 'allowed_scope', 'www.pornbox.com', raising=False)
+        urls = ['https://www.pornbox.com/', 'https://cdn.pornbox.com/x.js', 'https://evil.com/']
+        kept = _scope_filter_urls(urls)
+        assert kept == ['https://www.pornbox.com/'], kept
+
+        # 放开子域只需改一处：apex 或通配写法
+        monkeypatch.setattr(settings, 'allowed_scope', 'pornbox.com', raising=False)
+        assert len(_scope_filter_urls(urls)) == 2, "apex 规则应覆盖 apex + 全部子域"
+
+        # 未配置 scope ⇒ 零行为变化
+        monkeypatch.setattr(settings, 'allowed_scope', '', raising=False)
+        assert _scope_filter_urls(urls) == urls
+
+    def test_scope_preflight_noop_without_scope(self):
+        """未配置 scope（默认）⇒ 放行，行为零变化。"""
+        from vulnclaw.runners.scan_runner import scope_preflight
+
+        assert scope_preflight('https://anything.example/', []) is None
+
+    @pytest.mark.asyncio
+    async def test_heartbeat_emits_progress_line(self, caplog):
+        """收尾期（按设计无目标请求）必须能看见心跳，否则会被误判为卡死。"""
+        import asyncio
+        import logging
+
+        from vulnclaw.scan_main import _progress_heartbeat
+
+        stop = asyncio.Event()
+        caplog.set_level(logging.INFO)
+        task = asyncio.create_task(_progress_heartbeat(stop, interval=0.05))
+        await asyncio.sleep(0.25)
+        stop.set()
+        task.cancel()
+        assert any("心跳" in r.getMessage() for r in caplog.records), "收尾期必须能看到进度心跳"
+
+    def test_orchestrator_cleans_url_on_ingest(self):
+        """单点收口真的生效（不依赖逐引擎改造）。"""
+        from types import SimpleNamespace
+
+        from vulnclaw.ai.v100.orchestrator import V100Orchestrator as Orchestrator
+
+        fake = SimpleNamespace(
+            _finding_keys=set(), findings=[], _seen_ut=set(),
+            _confirmed_params=set(), _confirmed_categories={},
+            _bandit=None, _checkpoint=None,
+            _classify_finding_verdict=lambda f: "suspicious",
+            _enrich_finding=lambda f: None,
+            # 2026-09-21：`_add_finding` 现在会打一次命中漏斗计数（`_funnel_bump("published")`），
+            # 替身必须满足该契约，否则报 AttributeError（存量红测，与端点池修复无关）。
+            _funnel_bump=lambda *a, **k: None,
+        )
+        # 用真实的清洗实现（只替身掉无关的副作用）
+        fake._restore_finding_url = lambda f: Orchestrator._restore_finding_url(fake, f)
+        f = {"url": "https://t.example/?login_email=*?login_email=*",
+             "parameter": "login_email", "payload": "*", "type": "LDAP注入(通配符-全部匹配)"}
+        Orchestrator._add_finding(fake, f)
+        assert f["url"] == "https://t.example/", f
+        assert fake.findings and fake.findings[0]["url"] == "https://t.example/"
+
+    def test_identical_evidence_is_deduplicated(self):
+        """同 url + 同类型 + 证据完全相同 ⇒ 合并为一条（只累加计数）。
+
+        实战：静态特征型 DOM XSS 被 8 个字典参数各报一条（18 条实为 1 条），
+        一轮 45 条 finding 只有 27 个唯一 (type,param) ⇒ 约 40% 是重复条目。
+        """
+        from types import SimpleNamespace
+
+        from vulnclaw.ai.v100.orchestrator import V100Orchestrator as Orchestrator
+
+        fake = SimpleNamespace(
+            _finding_keys=set(), findings=[], _seen_ut=set(),
+            _confirmed_params=set(), _confirmed_categories={},
+            _bandit=None, _checkpoint=None,
+            _classify_finding_verdict=lambda f: "suspicious",
+            _enrich_finding=lambda f: None,
+            _funnel_bump=lambda *a, **k: None,
+        )
+        fake._restore_finding_url = lambda f: Orchestrator._restore_finding_url(fake, f)
+        base = {"url": "https://t.example/page", "type": "XSS-DOM型",
+                "method": "GET", "evidence": "same static feature"}
+        Orchestrator._add_finding(fake, dict(base, parameter="email"))
+        Orchestrator._add_finding(fake, dict(base, parameter="price"))
+        Orchestrator._add_finding(fake, dict(base, parameter="username"))
+        assert len(fake.findings) == 1, fake.findings
+        assert fake.findings[0]["dup_count"] == 3, fake.findings[0]
+        assert set(fake.findings[0]["dup_params"]) == {"price", "username"}
+
+        # 证据不同（且参数不同）⇒ 不合并（防误杀真 finding）
+        Orchestrator._add_finding(fake, dict(base, parameter="phone",
+                                             evidence="different evidence"))
+        assert len(fake.findings) == 2, fake.findings
+        assert fake.findings[1]["parameter"] == "phone"
+
+
+# ==================================================================
+# E：引擎家族壳（2026-09-30 纯搬运式拆分）公开 API 冻结守卫
+# ==================================================================
+class TestEngineShellApiFrozen:
+    """web/input/net/auth 四个引擎壳的公开 API 拆分后必须与拆分前一致。
+
+    事故背景（为什么必须钉）：2026-09-30 把四个大模块按漏洞家族拆成新模块
+    （web_injection/web_xss/web_file/web_engines_shared、input_content/business/
+    header/injection、net_tls_dns/ssrf/graphql、auth_token/idor/credential/
+    auth_engines_shared），原文件降级为 **re-export 兼容壳**。
+
+    拆分是**纯搬运** ⇒ 壳的公开 API 必须一字不差。漏搬一个名字的后果是
+    `from vulnclaw.engines.<壳> import X` 立刻 ImportError；而这类洞在
+    "测试全绿" 下也能潜伏 —— 既有测试只会 import 它自己用到的那些名字，
+    8 处 src 侧显式 import 之外的引用点（scripts/、fixtures YAML 的 `module:` 字段）
+    不会被任何用例覆盖。
+
+    快照来源（2026-10-01 核验）：`git show HEAD:src/vulnclaw/engines/<壳>.py`
+    取拆分前原文 → AST 提取「顶层类名 + 非下划线顶层 函数/赋值/导入绑定」→ 与当前壳
+    `dir()` 做**双向差集**。核验结论：4 个壳「少了什么」均为 0；`__all__` 仅 net_engines
+    **新增** `DnsRebindingEngine`（拆分前它与 `dns` 同在顶层 try 内、未进旧 `__all__`
+    ⇒ 属兼容增强、不破坏既有 import），故按现状冻结。
+
+    钉三件事：
+      1. `__all__` 集合 == 拆分前快照（少一个/多一个都要显式说明并更新本表）；
+      2. `__all__` 里每个名字都真的能从壳上取到（防"声明了但没 re-export"）；
+      3. 外部打桩/外部引用用到的共享常量与兼容再导出名在**壳**上可取
+         （tests/ 会按 `<壳>.<name>` 打桩，scripts/ 会按属性读）。
+    """
+
+    # 拆分前 `__all__` 的冻结快照（net_engines 含拆分时新增的 DnsRebindingEngine）
+    _FROZEN_ALL = {
+        "web_engines": [
+            "CMDIEngine", "LFIEngine", "NoSQLEngine", "RFIEngine",
+            "SQLiEngine", "SSTIEngine", "XSSEngine",
+        ],
+        "input_engines": [
+            "BusinessLogicEngine", "CORSEngine", "CRLFEngine", "ELInjectionEngine",
+            "FileUploadEngine", "HPPEngine", "InfoLeakEngine", "LDAPEngine",
+        ],
+        "net_engines": [
+            "DnsRebindingEngine", "DnsSecurityEngine", "GraphQLEngine",
+            "SSRFEngine", "TlsSecurityEngine", "XXEEngine",
+        ],
+        "auth_engines": [
+            "IDOREngine", "JWTEngine", "OAuthEngine", "PasswordResetEngine",
+            "SessionEngine", "WeakCredentialEngine",
+        ],
+    }
+
+    # 壳 -> {共享常量: 定义它的实现模块}（外部按 `<壳>.<常量>` 打桩，见下方注释）
+    _SHARED_CONSTS = {
+        # test_engine_adversarial / test_mutation_fuzzing 等按壳打桩 WAF/不稳定阈值
+        "web_engines": {
+            "_WAF_BLOCK_BAIL": "web_engines_shared",
+            "_FINGERPRINT_UNHELPFUL_BAIL": "web_injection_engines",
+            "_UNSTABLE_BAIL": "web_injection_engines",
+        },
+        "input_engines": {},
+        # tests/test_engines_offline_oracle.py 会 patch auth 壳上的该函数
+        "auth_engines": {"_is_catch_all_safe": "auth_engines_shared"},
+        "net_engines": {},
+    }
+
+    # 壳 -> 必须保持可达的**非 `__all__`** 兼容名（有真实外部引用点，逐条注明出处）
+    _COMPAT_EXPORTS = {
+        "web_engines": (
+            "_parse_response",          # 外部按壳路径取用（原文件 import 头再导出）
+            "settings",                 # tests/test_ai_plan_and_dom.py 打桩 settings.xss_dom_static_scan
+        ),
+        "input_engines": (
+            "audit_suppressed",         # 原 import 头再导出（引擎内审计抑制计数）
+            "_build_cloud_metadata",    # 云元数据构造器（原模块级函数）
+        ),
+        "net_engines": (
+            "dns",                      # tests/test_engines_offline_oracle.py: net_mod.dns.resolver 打桩
+            "DNS_AVAILABLE",            # dns 可用性旗标（顶层 try 的产物）
+            "async_get",                # tests/test_benchmark_eval.py 断言 net_engines.async_get 身份
+        ),
+        "auth_engines": (
+            "settings",                 # 原 import 头再导出
+        ),
+    }
+
+    @staticmethod
+    def _shell(name):
+        import importlib
+        return importlib.import_module("vulnclaw.engines." + name)
+
+    def test_shell_all_matches_frozen_snapshot(self):
+        """壳 `__all__` 集合必须等于拆分前快照（防"搬家时漏搬/多搬"）。"""
+        problems = []
+        for shell_name, expected in sorted(self._FROZEN_ALL.items()):
+            actual = list(getattr(self._shell(shell_name), "__all__", []) or [])
+            if sorted(actual) != sorted(expected):
+                lost = sorted(set(expected) - set(actual))
+                added = sorted(set(actual) - set(expected))
+                problems.append(
+                    "vulnclaw.engines.%s: missing=%s added=%s" % (shell_name, lost, added))
+        assert not problems, (
+            "引擎壳公开 API 与拆分前快照不一致（拆分是纯搬运，壳 API 必须冻结；"
+            "确属有意变更请同步更新 _FROZEN_ALL 并注明理由）: " + "; ".join(problems))
+
+    def test_every_all_name_is_gettable_from_shell(self):
+        """`__all__` 里每个名字都必须真的能从壳上取到（否则 `from ... import X` 必炸）。"""
+        problems = []
+        for shell_name in sorted(self._FROZEN_ALL):
+            mod = self._shell(shell_name)
+            problems += [
+                "vulnclaw.engines.%s.%s" % (shell_name, n)
+                for n in (getattr(mod, "__all__", []) or [])
+                if not hasattr(mod, n)
+            ]
+        assert not problems, (
+            "壳 `__all__` 里的名字取不到（re-export 漏了 / 底层导入失败）: "
+            + ", ".join(problems))
+
+    def test_shared_constants_reachable_from_shell_and_impl(self):
+        """共享常量在**壳**（打桩路径）与**实现模块**（真身）上都必须存在。"""
+        problems = []
+        for shell_name, consts in sorted(self._SHARED_CONSTS.items()):
+            shell = self._shell(shell_name)
+            for const, impl_mod in sorted(consts.items()):
+                if not hasattr(shell, const):
+                    problems.append(
+                        "vulnclaw.engines.%s.%s 缺失（外部按壳路径打桩会 AttributeError）"
+                        % (shell_name, const))
+                if not hasattr(self._shell(impl_mod), const):
+                    problems.append(
+                        "vulnclaw.engines.%s.%s 缺失（常量真身没了）" % (impl_mod, const))
+        assert not problems, "共享常量缺失: " + ", ".join(problems)
+
+    def test_compat_reexports_still_reachable(self):
+        """非 `__all__` 的兼容再导出名（外部打桩/属性读取的真实引用点）不得消失。"""
+        problems = []
+        for shell_name, names in sorted(self._COMPAT_EXPORTS.items()):
+            shell = self._shell(shell_name)
+            problems += [
+                "vulnclaw.engines.%s.%s" % (shell_name, n)
+                for n in names if not hasattr(shell, n)
+            ]
+        assert not problems, (
+            "壳上的兼容再导出名消失（外部打桩/引用点会 AttributeError）: "
+            + ", ".join(problems))
+
+
+# ==================================================================
+# N1：asyncio「裸创建任务」守卫（2026-10-04，全仓 asyncio 正确性审计）
+# ==================================================================
+class TestNoBareAsyncioTaskCreation:
+    """禁止**裸**创建 asyncio 任务：返回值既不赋值、也不登记进任何集合。
+
+    两处 fire-and-forget 都是裸调用（2026-10-04 全仓 asyncio 审计）：
+      · `dashboard/server.py` 的 `asyncio.create_task(_run())`（启动后台扫描）
+      · `core/target_anti_scan_baseline.py` 的 `asyncio.ensure_future(session.close())`
+
+    ⚠️ **真实代价不是"任务被 GC 回收"**（此前注释写错，已由实测纠正）：CPython 的
+    event loop 在 `_ready` 队列里对**未完成** Task 持**强**引用，`gc.collect()` 反复施压
+    下裸调用照样跑完；CPython 文档里"Save a reference to the result of this function,
+    to avoid a task disappearing mid-execution"是**防御性建议**，不是对当前行为的描述。
+    留着错误依据会让后人以为"CPython 行为与此不同"而做无谓加固。
+    实际代价是两项：
+      (a) **异常无人 retrieve** —— 只会在 Task 被回收时由 asyncio 打一句
+          "Task exception was never retrieved"，且**异常就此丢失**，无人能处理。
+          （`dashboard` 那个尤其要注意：`_run` 里的 `except Exception` 捕不到
+          `CancelledError`/BaseException，`finally` 的 `close_shared_session()` 自身抛出
+          也会逃出 —— 正是"覆盖错觉"。）
+      (b) **无法取消 / 无法等待** —— 没有 handle 就没有 `task.cancel()`。
+
+    口径刻意极窄、只为**零误报**：只抓 `ast.Expr`（纯表达式语句）形态的
+    `asyncio.create_task(...)` / `asyncio.ensure_future(...)`。该形态与「结果被赋给
+    变量 / 存进 self. 集合 / 传给 add_done_callback」在语法上完全互斥，因此不会误伤
+    任何正确写法；反之若扩到「结果没被 await」就会误伤 `create_task` 后紧跟
+    `await task` 等正常模式。`asyncio.gather(...)` 返回的是 Future（调用者 await 它、
+    内部 Task 由 gather 自己持引用），故不在本口径内。
+    ⚠️ **实测确认的盲区**：本守卫抓不到「先赋值再丢弃」（`x = create_task(...)` 后
+    `del x`）—— 那是为换取零误报而**刻意接受**的边界，不是遗漏。
+
+    已知未覆盖（另行跟踪，勿当本守卫已覆盖）：`loop.create_task(...)` 形式的裸调用
+    目前有两处（`core/utils.py` 的 429 实时降速 / AIMD 回升），本轮**故意不改**。
+    理由是**收益低于成本**，不是"改不了"：两处都已在同一函数内同步写好
+    `_global_rate_limit.rate`（真正生效的那个字段），底层 `_impl.set_qps` 的同步
+    会在**下一次 429 事件**时自动补上 ⇒ 属可自愈的短暂不一致。
+    （该文件被 25+ 处行号交叉引用锁定、增删行代价高，是次要因素；
+    **不要把理由写成"行号锁定所以无解"** —— 等行数替换并不需要分号，把注释压几行
+    就能腾出行数；那样写会让后人误以为无解而永久放弃。）
+    """
+
+    _FACTORIES = ("create_task", "ensure_future")
+
+    @staticmethod
+    def _bare_task_sites():
+        """返回 src/ 下所有「裸创建任务」的位置（相对路径:行号），已排序。"""
+        import ast
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
+        hits = []
+        for path in sorted(root.rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                # 只认 Expr：调用结果被直接丢弃的纯语句形态
+                if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
+                    continue
+                func = node.value.func
+                if not isinstance(func, ast.Attribute):
+                    continue
+                # 必须是 `asyncio.create_task` / `asyncio.ensure_future`（限定调用），
+                # 避免把自定义的 loop.create_task 混进来（见类 docstring 的未覆盖声明）
+                owner = func.value
+                owner_name = owner.id if isinstance(owner, ast.Name) else getattr(owner, "attr", "")
+                if owner_name == "asyncio" and func.attr in TestNoBareAsyncioTaskCreation._FACTORIES:
+                    rel = path.relative_to(root).as_posix()
+                    hits.append(f"{rel}:{node.lineno}")
+        return sorted(hits)
+
+    def test_no_bare_task_creation_in_src(self):
+        hits = self._bare_task_sites()
+        assert hits == [], (
+            "以下位置裸创建 asyncio 任务，返回值无人持有 ⇒ 异常无人 retrieve、且无法取消:\n  "
+            + "\n  ".join(hits)
+            + "\n修法：先赋给局部变量，再存进 self./模块级集合，"
+              "并 add_done_callback(collection.discard) 保证完成即移除、并发多轮也不互相覆盖。"
+        )

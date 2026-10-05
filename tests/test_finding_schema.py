@@ -226,6 +226,104 @@ class TestDetectionIndependence:
 
 
 # ============================================================
+# 2b. 措辞不是证据（2026-09-20 事故，见
+#     docs/records/incidents/2026-09-20-oob-pending-not-verified.md）
+# ============================================================
+class TestWordingIsNotEvidence:
+    """`verdict` / `ai_verdict` 是**结论载体**不是**证据来源**，不得自己证明自己。
+
+    事故原样复现（当年人工复核**全为误报**）：
+      ① SSRF 盲打待确认：`oob_pending=True`、目标**零回调**，下游却写
+         `verdict=confirm` / `ai_verdict=真实漏洞`；
+      ② CRLF `CRLF注入-疑似(基础CRLF)`：纯 diff 分支（diff_ratio 0.986，加个怪参数后
+         整页都变了，与被测漏洞无关），同样被措辞顶成"已验证"。
+    G 组渲染口径（`core.models.apply_evidence_schema`）早已加这两道硬约束；本schema 是
+    后建的第二套口径，此前**漏了** ⇒ 同一批 finding 在报告里会同时出现
+    `verified=False`（G 组）与 `status=verified`（本 schema）的自相矛盾双口径。
+    """
+
+    def test_oob_pending_not_upgraded_by_wording(self):
+        out = to_schema_v1(_finding(
+            type="SSRF-OOB盲打待确认(DNS/HTTP外带)", confidence="low",
+            oob_pending=True, oob_success=False, oob_domain="x.dnslog.cn",
+            verdict="confirm", ai_verdict="真实漏洞", evidence="已注入，等待回调",
+        ))
+        # 不得进"已验证"口径
+        assert out["detection"][DET_VERIFICATION] is False
+        assert out["detection"][DET_REPRODUCTION] is False
+        assert out["detection"][DET_OOB_CONFIRMED] is False
+        assert out["verification"]["verified"] is False
+        assert out["verification"]["signals"] == []
+        assert out["reproduction"]["reproduced"] is False
+        assert out["oob"]["confirmed"] is False
+        assert out["status"] not in (STATUS_VERIFIED, STATUS_REPRODUCED,
+                                     STATUS_OOB_CONFIRMED)
+        # 措辞字段与 confidence 一字不改（只压"已验证"派生，不动证据本身、不丢 finding）
+        assert out["verdict"] == "confirm"
+        assert out["ai_verdict"] == "真实漏洞"
+        assert out["confidence"] == "low"
+        # 证据文本仍在（只是不升级为验证）
+        assert out["detection"][DET_RESPONSE_EVIDENCE] is True
+        assert out["evidence_items"]
+
+    def test_oob_pending_real_callback_still_verified(self):
+        """反例：真收到回调时待确认标记不得反过来压制实锤。"""
+        out = to_schema_v1(_finding(
+            type="SSRF-OOB盲打确认", oob_pending=True, oob_confirmed=True,
+            verdict="confirm", ai_verdict="真实漏洞",
+        ))
+        assert out["detection"][DET_OOB_CONFIRMED] is True
+        assert out["oob"]["confirmed"] is True
+        assert out["status"] == STATUS_OOB_CONFIRMED
+
+    def test_oob_waiting_alias_also_guarded(self):
+        """`oob_waiting` 是同义键，与 G 组口径一致都要压。"""
+        assert compute_detection(
+            _finding(oob_waiting=True, verdict="confirm"))[DET_VERIFICATION] is False
+
+    def test_suspicious_type_not_upgraded_by_wording(self):
+        out = to_schema_v1(_finding(
+            type="CRLF注入-疑似(基础CRLF)", parameter="src", diff_ratio=0.9857,
+            evidence="响应长度异常变化 98.6%", ai_verdict="真实漏洞", verdict="confirm",
+        ))
+        assert out["detection"][DET_VERIFICATION] is False
+        assert out["verification"]["verified"] is False
+        assert out["status"] not in (STATUS_VERIFIED, STATUS_REPRODUCED)
+        assert out["confidence"] != "medium"   # 措辞不得把置信度抬到 verification 档
+
+    def test_suspicious_with_native_signal_still_verified(self):
+        """反例：疑似型若真有原生信号（规则命中），不得被一并压掉。"""
+        out = to_schema_v1(_finding(
+            type="CRLF注入-疑似(x)", rule_hit="local_rule:crlf",
+            ai_verdict="真实漏洞", verdict="confirm",
+        ))
+        assert out["detection"][DET_VERIFICATION] is True
+        assert out["verification"]["verified"] is True
+
+    def test_wording_still_lights_verification_without_pending(self):
+        """守卫只拦"待确认/疑似"，普通 finding 的既有裁决词行为不变（防过度收紧）。"""
+        det = compute_detection(_finding(verdict="confirm", ai_verdict="真实漏洞"))
+        assert det[DET_VERIFICATION] is True
+
+    def test_matches_g_group_caliber(self):
+        """两套口径必须给出同一结论（报告里G 组与 schema 不得互相打脸）。"""
+        from vulnclaw.core.models import apply_evidence_schema
+
+        for raw in (
+            _finding(type="SSRF-OOB盲打待确认(DNS/HTTP外带)", confidence="low",
+                     oob_pending=True, verdict="confirm", ai_verdict="真实漏洞",
+                     evidence="已注入，等待回调"),
+            _finding(type="CRLF注入-疑似(基础CRLF)", evidence="diff 98.6%",
+                     ai_verdict="真实漏洞", verdict="confirm"),
+        ):
+            g = apply_evidence_schema(dict(raw))
+            s = to_schema_v1(dict(raw))
+            assert g["verified"] is False, raw["type"]
+            assert s["detection"][DET_VERIFICATION] is False, raw["type"]
+            assert s["verification"]["verified"] is False, raw["type"]
+
+
+# ============================================================
 # 3. finding_id 稳定性
 # ============================================================
 class TestFindingId:

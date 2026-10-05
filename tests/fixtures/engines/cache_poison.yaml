@@ -49,3 +49,141 @@ cases:
         body: "<html><body>static page</body></html>"
     evidence_contains: "Cache-Control"
     reproduction: "curl -sS -m 8 -D - -o /dev/null 'http://127.0.0.1:8080/'  # 响应缺 Cache-Control/Pragma → 命中「缓存策略未配置-Low」"
+
+  # ===== 2026-09-29 补分支（依据 docs/reports/FIXTURE_BRANCH_GAP.md：cache_poison 6 个 type
+  # 分支此前仅 2 个正例）=====
+  # 目标：每个 finding.type 至少一条正例证明判定分支可达（防回归静默失效）。
+  # scan 探测顺序（http_engines.CachePoisonEngine.scan）：
+  #   _analyze_cache_headers → TEST_HEADERS 头注入 → EXTRA_POISON_HEADERS 头注入
+  #   → _test_cache_deception → _test_cache_key_pollution。
+  # 无 `when` 的用例靠"响应头本身"表达缺陷；需要"同一 URL 两种响应"的分支用 `when`
+  # （header:Name=value / param=value，见 scripts/benchmark.py::_when_matches）。
+  # 所有用例的兜底响应都带 no-store，避免顺带触发「缓存策略未配置/允许缓存」两个头部分支。
+  - id: cache_poison_positive_cacheable_allow
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cp-maxage
+    responses:
+      # 仅 max-age、无 public、也未禁用（no-store/no-cache）⇒ 命中"允许缓存"分支
+      /cp-maxage:
+        status: 200
+        headers:
+          Cache-Control: "max-age=3600"
+        body: "<html><body>ok</body></html>"
+    evidence_contains: "Cache-Control: max-age=3600 允许缓存，且未禁止 no-store"
+    reproduction: "curl -sS -m 8 -D - -o /dev/null 'http://127.0.0.1:8080/cp-maxage'  # Cache-Control 仅 max-age、无 no-store/no-cache → 命中「缓存投毒风险（允许缓存）」(Medium)"
+
+  - id: cache_poison_positive_vary_host
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cp-vary
+    responses:
+      # 必须已禁用缓存（no-store）才能走到 Vary 分支：否则先被"允许缓存"分支截胡
+      /cp-vary:
+        status: 200
+        headers:
+          Cache-Control: "no-store"
+          Vary: "Host, Accept-Encoding"
+        body: "<html><body>ok</body></html>"
+    evidence_contains: "Vary: Host, Accept-Encoding 包含 Host，若 Host 可被注入则可能影响缓存键"
+    reproduction: "curl -sS -m 8 -D - -o /dev/null 'http://127.0.0.1:8080/cp-vary' | grep -i '^vary'  # Vary 含 Host → 命中「缓存键包含 Host（潜在缓存投毒）」(Low)"
+
+  - id: cache_poison_positive_header_reflection
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cp-reflect
+    responses:
+      # 两阶段：带 X-Forwarded-Host 的响应必须"可缓存"（否则直接 return None），
+      # 随后不带该头的响应仍反射注入值 ⇒ 判定为缓存投毒（High）。
+      /cp-reflect:
+        - when: "header:X-Forwarded-Host=evil-cache-test.com"
+          status: 200
+          headers:
+            Cache-Control: "max-age=3600"
+          body: "<html><body>probe ok</body></html>"
+        - status: 200
+          headers:
+            Cache-Control: "no-store"
+          body: "<html><body>cached host: evil-cache-test.com</body></html>"
+    evidence_contains: "第一阶段带注入头请求后，第二阶段响应仍反射注入值 evil-cache-test.com"
+    reproduction: "先 curl -sS 'http://127.0.0.1:8080/cp-reflect' -H 'X-Forwarded-Host: evil-cache-test.com'，再不带该头请求，响应体仍含 evil-cache-test.com → 命中「缓存投毒-头反射(X-Forwarded-Host)」(High)"
+
+  - id: cache_poison_positive_response_diff
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cp-diff
+    responses:
+      # 带注入头的响应可缓存且体积与基线差 >100 字节，但第二阶段的响应不再反射注入值
+      # ⇒ 只能判定"响应差异"（Info），与上一个用例（头反射）区分开。
+      /cp-diff:
+        - when: "header:X-Forwarded-Host=evil-cache-test.com"
+          status: 200
+          headers:
+            Cache-Control: "max-age=3600"
+          body: "<html><head><title>Dashboard</title></head><body><h1>Account overview</h1><p>This page renders the account overview panel and a long list of navigation entries for the dashboard console.</p></body></html>"
+        - status: 200
+          headers:
+            Cache-Control: "no-store"
+          body: "<html><body>small page</body></html>"
+    evidence_contains: "注入 X-Forwarded-Host 后响应变化，但未确认缓存投毒"
+    reproduction: "对比带/不带 'X-Forwarded-Host: evil-cache-test.com' 两次 GET 'http://127.0.0.1:8080/cp-diff'，响应体长度差异 >100 字节但未复现注入值 → 命中「缓存投毒-响应差异(X-Forwarded-Host)」(Info)"
+
+  - id: cache_poison_positive_cache_deception
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cp-deception
+    responses:
+      # 更具体的路径键必须排在兜底键之前（mock 取第一个"键是 URL 子串"的条目）
+      /cp-deception/test.css:
+        status: 200
+        headers:
+          Content-Type: "text/html; charset=utf-8"
+        body: "<html><head><title>Account</title></head><body><h1>Your account dashboard</h1><p>Static asset path but dynamic HTML body returned.</p></body></html>"
+      /cp-deception:
+        status: 200
+        headers:
+          Cache-Control: "no-store"
+        body: "<html><body>app shell</body></html>"
+    evidence_contains: "访问 http://127.0.0.1:8080/cp-deception/test.css 返回了 text/html; charset=utf-8 内容（正常应返回静态资源），可能存在缓存欺骗"
+    reproduction: "curl -sS -i 'http://127.0.0.1:8080/cp-deception/test.css'  # 静态资源后缀却返回 text/html 动态页面 → 命中「缓存欺骗(Web Cache Deception)」(High)"
+
+  - id: cache_poison_positive_key_pollution_reflect
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cp-keypoll
+    responses:
+      # 参数值被回显，且基线响应里没有该值（新出现才计反射）。
+      # 兜底响应带 no-store ⇒ 不会顺带触发「可缓存参数」分支（该分支要求 public/max-age）。
+      /cp-keypoll:
+        - when: "normal=cacheprobe7x9q"
+          status: 200
+          headers:
+            Cache-Control: "no-store"
+          body: "<html><body>echo: cacheprobe7x9q</body></html>"
+        - status: 200
+          headers:
+            Cache-Control: "no-store"
+          body: "<html><body>app shell</body></html>"
+    evidence_contains: "参数 normal=cacheprobe7x9q 被反射到响应中"
+    reproduction: "curl -sS 'http://127.0.0.1:8080/cp-keypoll?normal=cacheprobe7x9q'  # 参数值被回显到响应体（基线无此值）→ 命中「缓存键污染-参数反射(normal)」(Medium)"
+
+  - id: cache_poison_positive_key_pollution_cacheable
+    method: scan
+    expect: positive
+    target: http://127.0.0.1:8080/cp-keycache
+    responses:
+      # 走"可缓存参数"分支的第二条款：响应可缓存 + 参数值出现在**响应头**里（不是响应体）
+      # ⇒ 只产「缓存键污染-可缓存参数」，不产「参数反射」，两个分支可分别归因。
+      /cp-keycache:
+        - when: "evil~script"
+          status: 200
+          headers:
+            Cache-Control: "max-age=3600"
+            X-Cache-Debug: "<script>alert(1)</script>"
+          body: "<html><body>app shell</body></html>"
+        - status: 200
+          headers:
+            Cache-Control: "no-store"
+          body: "<html><body>app shell</body></html>"
+    evidence_contains: "包含参数的响应被缓存 (evil=<script>alert(1)</script>)"
+    reproduction: "curl -sS -i --get 'http://127.0.0.1:8080/cp-keycache' --data-urlencode 'evil=<script>alert(1)</script>'  # 可缓存响应把参数值带进响应头 → 命中「缓存键污染-可缓存参数」(High)"

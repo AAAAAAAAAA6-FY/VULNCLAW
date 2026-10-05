@@ -51,9 +51,9 @@ def get_backpressure_gate() -> BackpressureGate:
         try:
             from vulnclaw.core.settings import settings
             _gate = BackpressureGate(
-                high=int(getattr(settings, "backpressure_high", 500) or 500),
-                low=int(getattr(settings, "backpressure_low", 200) or 200),
-                enabled=bool(getattr(settings, "backpressure_enabled", False)),
+                high=int(settings.backpressure_high or 500),
+                low=int(settings.backpressure_low or 200),
+                enabled=bool(settings.backpressure_enabled),
             )
         except Exception:  # noqa: BLE001
             _gate = BackpressureGate()

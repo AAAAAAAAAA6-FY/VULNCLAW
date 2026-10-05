@@ -29,12 +29,18 @@ from vulnclaw.deepsec.sqlmap_wrapper import SQLMapWrapper
 from vulnclaw.modules.vuln_scanner.cve_nuclei import pick_workflow
 
 
-def _repo_root_marker(rel: str) -> Path:
-    """从测试文件向上找含指定相对路径的仓库根（不写死 parents[N]）。"""
+def _repo_root_marker(rel: str) -> "Path | None":
+    """从测试文件向上找含指定相对路径的仓库根；**找不到返回 None**。
+
+    ⚠️ 2026-09-30 修：原实现找不到时返回 `Path("")`，而 `str(Path("")) == "."` 是**真值**
+    ⇒ 下面 `if not str(root): pytest.skip(...)` 永不触发 ⇒ 模板未安装时拿 `.`（当前工作目录）
+    去 glob，恒得 0 个文件 ⇒ 误报"workflow 数量异常偏少"。改 None 哨兵后语义与注释一致：
+    **本地没有该数据就跳过，而不是判红**（跳过才是事实，判红会掩盖真实缺失原因）。
+    """
     for base in Path(__file__).resolve().parents:
         if (base / rel).exists():
             return base
-    return Path("")
+    return None
 
 
 class TestTamperSelection:
@@ -88,14 +94,14 @@ class TestWorkflowSelection:
 
     def test_workflow_dir_has_files(self):
         root = _repo_root_marker("thirdparty/nuclei-templates/workflows")
-        if not str(root):
+        if root is None:
             pytest.skip("本地无 nuclei-templates/workflows")
         d = root / "thirdparty" / "nuclei-templates" / "workflows"
         assert len(list(d.glob("*.yaml"))) > 50, "workflow 数量异常偏少"
 
     def test_pick_hits_a_real_file(self):
         root = _repo_root_marker("thirdparty/nuclei-templates/workflows")
-        if not str(root):
+        if root is None:
             pytest.skip("本地无 workflows")
         d = root / "thirdparty" / "nuclei-templates" / "workflows"
         samples = sorted(p.name for p in d.glob("*-workflow.yaml"))

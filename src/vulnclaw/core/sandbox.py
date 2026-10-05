@@ -30,6 +30,11 @@ _FORBIDDEN_SUBSTRINGS = (
     "sudo", "chmod", "chown", "mv ", "cp ", "dd ", "mkfs", "/etc/",
     "/bin/", "/usr/", "/var/", "/sys/", "c:\\",
 )
+# 白名单里的解释器 + "代码入口"开关 = **任意代码执行**（见 `_is_allowed`）。
+# 这类 payload 里没有 `;`/`|`/`$` 等字符 ⇒ 参数黑名单在结构上挡不住它，
+# 只能按"解释器 × 代码入口开关"组合禁（2026-10-05 补）。
+_CODE_EXEC_COMMANDS = ("python", "python3")
+_CODE_EXEC_FLAGS = ("-c", "-m", "-")
 
 SANDBOX_TIMEOUT = int(os.getenv("SANDBOX_TIMEOUT", "30"))
 SANDBOX_MAX_OUTPUT = int(os.getenv("SANDBOX_MAX_OUTPUT", "4096"))
@@ -43,19 +48,71 @@ def _is_allowed(command: str, args: List[str]) -> bool:
         return False
     for a in args:
         a = str(a)
-        if any(bad in a for bad in _FORBIDDEN_SUBSTRINGS):
+        # 2026-10-05 修：原为**大小写敏感**子串匹配 ⇒ `cat C:\...\.env`（大写盘符）与
+        # `/ETC/passwd` 实测 allowed=True —— 黑名单条目只有小写 `c:\` / `/etc/`。
+        # 统一按小写比较：条目均为小写 ASCII，只会更严，不会误放行。
+        low = a.lower()
+        if any(bad in low for bad in _FORBIDDEN_SUBSTRINGS):
             return False
+    # 2026-10-05 修：`python -c "<任意代码>"` 实测 allowed=True 且出口闸不管它
+    # （python 不在 `_NETWORK_COMMANDS` 里）⇒ 沙箱"从根本上杜绝 shell 逃逸"的承诺
+    # 在这条路径上不成立。此处按组合禁，不移除 `python`（它是白名单既有能力）。
+    if base in _CODE_EXEC_COMMANDS and any(
+        str(a).strip().lower() in _CODE_EXEC_FLAGS
+        or str(a).strip().lower().startswith("-c")
+        for a in args
+    ):
+        return False
     return True
 
 
 # ---- P0-3 出口防护：网络命令目标地址校验 ----
 _NETWORK_COMMANDS = {"curl", "wget", "ping", "dig", "host", "nslookup", "whois", "http"}
-# 域名型拒绝（云元数据/内网命名）
+# 域名型拒绝（内网命名后缀）。云元数据域名**不在此硬编码**：由 `_metadata_deny_hosts()`
+# 从统一权威清单 `core.utils.CLOUD_METADATA_ENDPOINTS` 派生（P1-5 单点维护）。
 _DENY_HOST_SUFFIXES = (
-    ".internal", ".local", ".localdomain", ".home.arpa",
-    "metadata.google.internal", "instance-data",
+    ".internal", ".local", ".localdomain", ".home.arpa", "instance-data",
 )
-_METADATA_IPS = ("169.254.169.254", "100.100.100.200", "192.0.0.192", "fd00:ec2::254")
+# 权威清单未收录、但出口**必须**拦的元数据主机：Oracle Cloud 192.0.0.192 与
+# AWS IMDS IPv6 fd00:ec2::254。刻意不并入 CLOUD_METADATA_ENDPOINTS —— 那份清单同时是
+# SSRF 引擎的 payload 源（engines/net_ssrf_engines.py）与云容器暴露引擎的探测目标，
+# 往里加条目等于改动主动探测请求集，超出"消除重复"的范围。
+# 守卫：tests/test_ssrf_metadata_endpoints.py 断言本集合 ⊆ 清单主机 ∪ _EXTRA_METADATA_HOSTS。
+_EXTRA_METADATA_HOSTS = ("192.0.0.192", "fd00:ec2::254")
+_METADATA_HOSTS: Optional[frozenset] = None
+
+
+def _metadata_deny_hosts() -> frozenset:
+    """云元数据主机拒绝集 = 权威清单派生主机名（小写）∪ `_EXTRA_METADATA_HOSTS`。
+
+    单点维护收益：新增云厂商只需改 `core/utils.py` 清单一处，沙箱出口防护自动覆盖
+    （守卫 `tests/test_ssrf_metadata_endpoints.py::test_every_listed_host_denied_by_sandbox`）。
+    延迟 import：`core.utils` 依赖 aiohttp/settings，本模块沿用函数内 import 惯例。
+    导入失败时降级为仅扩展集并记 error（不让闸门把整个 shell 工具打崩）：`core.utils`
+    是硬依赖、失败非瞬时，故缓存该降级态避免每次调用刷日志。当前清单下覆盖面与正常态
+    等价（169.254./100.100. 前缀规则 + `.internal` 后缀规则已覆盖清单全部主机）；
+    **若将来新增的厂商主机既不落在这两类规则内，必须同时验证降级态**。
+    """
+    global _METADATA_HOSTS
+    if _METADATA_HOSTS is None:
+        hosts = {h.lower() for h in _EXTRA_METADATA_HOSTS}
+        try:
+            from urllib.parse import urlsplit
+
+            from vulnclaw.core.utils import CLOUD_METADATA_ENDPOINTS
+        except Exception as exc:  # noqa: BLE001 - 闸门不可用时降级而非抛崩（记 error 不静默）
+            logger.error(f"[Sandbox] 云元数据清单不可用，出口拒绝集降级为扩展集: {exc}")
+            _METADATA_HOSTS = frozenset(hosts)
+            return _METADATA_HOSTS
+        for url, _label in CLOUD_METADATA_ENDPOINTS:
+            try:
+                host = (urlsplit(url).hostname or "").strip().lower()
+            except ValueError:  # 清单里若混入非法 URL：跳过该条，不拖垮整个闸门
+                continue
+            if host:
+                hosts.add(host)
+        _METADATA_HOSTS = frozenset(hosts)
+    return _METADATA_HOSTS
 
 
 def _egress_target_denied(arg: str) -> bool:
@@ -87,9 +144,9 @@ def _egress_target_denied(arg: str) -> bool:
         return False
     if host.lower() in ("localhost", "localhost.localdomain", "ip6-localhost", "::1"):
         return True
-    if host in _METADATA_IPS or host.startswith("169.254.") or host.startswith("100.100."):
-        return True
     low = host.lower()
+    if low in _metadata_deny_hosts() or host.startswith("169.254.") or host.startswith("100.100."):
+        return True
     if any(low == suf.lstrip(".") or low.endswith(suf) for suf in _DENY_HOST_SUFFIXES):
         return True
     try:
@@ -102,11 +159,28 @@ def _egress_target_denied(arg: str) -> bool:
     )
 
 
+def _scope_allows(target: str) -> bool:
+    """scope 门判定（fail-closed：闸门不可用即拒绝）。
+
+    2026-10-03 新增。原 `_egress_guard` 只判"内网/本机/云元数据"，**从不判
+    `ALLOWED_SCOPE`** ⇒ 沙箱里的 `curl`/`wget`/`http` 可向任意公网发包。
+    `url_in_scope` 自身在 scope 未配置时放行（保持既有"无 scope 不限制"行为），
+    且回环/localhost 豁免 ⇒ 本地靶场链路不受影响。
+    """
+    try:
+        from vulnclaw.core.http_client import url_in_scope as _u
+
+        return bool(_u(target))
+    except Exception as exc:  # noqa: BLE001 - 安全闸门不可用时必须拒绝而非放行
+        logger.error(f"[Sandbox] scope 闸门不可用，按拒绝处理: {exc}")
+        return False
+
+
 def _egress_guard(command: str, args: List[str]) -> Optional[str]:
     """网络命令出口校验；放行返回 None，拒绝返回可读原因。"""
     try:
         from vulnclaw.config.settings import settings
-        if not getattr(settings, "sandbox_egress_guard", True):
+        if not settings.sandbox_egress_guard:
             return None
     except Exception:  # noqa: BLE001 - 配置不可读时不阻断（功能可用性优先）
         return None
@@ -116,6 +190,15 @@ def _egress_guard(command: str, args: List[str]) -> Optional[str]:
     for a in args:
         if _egress_target_denied(str(a)):
             return f"网络目标位于内网/本机/云元数据地址段，沙箱出口已拒绝: {a}"
+        # 2026-10-03 补 scope 门（对齐"权限三层"第①层：scope 门不可越界）。
+        # 实测缺口：ALLOWED_SCOPE=signup.ticketmaster.com 时
+        #   `curl -X POST -d id=1 http://example.com/x` → allowed=True，
+        # 而同一时刻 url_in_scope("https://evil.example.org/a") = False
+        # ⇒ ReAct Agent（ai/dispatcher.py:1288）与 MCP `scan.deep`
+        # （core/mcp_server.py:1050）可借 shell 工具向**任意公网**发包/写数据。
+        # 口径：只对**形似 URL 的参数**（含 "://"）判定，避免把 -X/-d/-T 这类开关误判。
+        if "://" in str(a) and not _scope_allows(str(a)):
+            return f"目标不在 ALLOWED_SCOPE 范围内，沙箱出口已拒绝: {a}"
     return None
 
 
@@ -152,6 +235,12 @@ async def run_sandboxed(
             await proc.wait()
             return {"success": False, "timeout": True,
                     "error": f"Sandbox 执行超时 ({timeout}s)"}
+        except asyncio.CancelledError:
+            # 2026-10-04：取消路径下 `except Exception` 捕不到 CancelledError
+            # （BaseException 子类）⇒ 子进程继续在后台跑并占住 SANDBOX_WORKDIR 句柄。
+            # 裸 raise 保持取消语义。
+            proc.kill()
+            raise
         stdout = out.decode("utf-8", "ignore")
         stderr = err.decode("utf-8", "ignore")
         if len(stdout) > SANDBOX_MAX_OUTPUT:
