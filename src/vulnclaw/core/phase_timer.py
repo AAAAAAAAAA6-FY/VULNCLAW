@@ -39,6 +39,35 @@ from typing import Dict, List, Optional
 #: 自动推断会随代码重构漂移，反而不可信。
 PHASES = ("recon", "ai_orchestrate", "verify", "report")
 
+#: DAG 节点类型 → 阶段 的映射（`dag/graph.py::NodeType` 的 `.value` 为准）。
+#:
+#: 2026-10-06 实测补：`--dag` 模式下 `scan_runner` 走的是 `if args.dag:` 分支，
+#: 而原先唯一的 `ai_orchestrate` 埋点挂在 **`else`（非 DAG）分支**里
+#: ⇒ **DAG 模式下整个台账恒为全 0**（"看起来有台账，实则一个数都没有"，
+#: 与 2026-10-06 归档事故同型）。
+#:
+#: DAG 模式的真实数据源是 `dag_profile.nodes[*].duration_ms`（`scheduler._build_profile`
+#: 已按节点记录毫秒耗时 + 类型）⇒ 这里把它折算进对应阶段，**不新增任何计时开销**。
+#:
+#: ⚠️ 未列出的类型（如 `subgraph`）是**结构性容器**、不是工作阶段，
+#: 归入 `unattributed`（这正是"故意暴露"的意义：读者能看到差额）。
+DAG_TYPE_TO_PHASE: Dict[str, str] = {
+    "recon": "recon",
+    "recon_sub": "recon",
+    "recon_alive": "recon",
+    "recon_nuclei": "recon",
+    "recon_js": "recon",
+    "recon_port": "recon",
+    "recon_ffuf": "recon",
+    "attack": "ai_orchestrate",
+    "exploit": "ai_orchestrate",
+    "exploit_deep": "ai_orchestrate",
+    "code_scan": "ai_orchestrate",
+    "deserialization": "ai_orchestrate",
+    "verify": "verify",
+    "report": "report",
+}
+
 
 class PhaseTimer:
     """阶段计时器：累计 duration 与调用次数。
@@ -105,26 +134,101 @@ class PhaseTimer:
         except (TypeError, ValueError) as exc:
             self._errors.append(f"add_call({name}): {exc}")
 
+    def absorb_dag_profile(self, dag_profile: object) -> int:
+        """把 `report["dag_profile"]` 的**真实节点耗时**折算进各阶段。
+
+        2026-10-06 实测补的**关键缺口**：原先唯一的 `ai_orchestrate` 埋点
+        在 `scan_runner` 的**非 DAG 分支**里，而 `--dag` 走另一条分支
+        ⇒ DAG 模式下台账恒全 0。本方法让 DAG 模式也有真实数字，
+        **不新增任何计时开销**（`scheduler._build_profile` 已经按节点
+        记好毫秒耗时与类型）。
+
+        返回成功折算的节点数。任何异常只记录不抛（台账绝不阻断扫描）。
+        """
+        if not isinstance(dag_profile, dict):
+            return 0
+        nodes = dag_profile.get("nodes")
+        if not isinstance(nodes, dict):
+            return 0
+        absorbed = 0
+        for node_id, info in nodes.items():
+            try:
+                if not isinstance(info, dict):
+                    continue
+                phase = DAG_TYPE_TO_PHASE.get(str(info.get("type") or ""))
+                if phase is None:
+                    continue
+                # `duration_ms` 为 None 表示该节点从未真正跑完（未开始/被取消）
+                # ⇒ 不能当 0 计入，那会把"没跑"说成"跑了但 0 秒"。
+                raw_ms = info.get("duration_ms")
+                if raw_ms is None:
+                    continue
+                self._durations[phase] = self._durations.get(phase, 0.0) + max(
+                    0.0, float(raw_ms) / 1000.0
+                )
+                self._calls[phase] = self._calls.get(phase, 0) + 1
+                absorbed += 1
+            except (TypeError, ValueError) as exc:
+                self._errors.append(f"absorb_dag_profile({node_id}): {exc}")
+        return absorbed
+
     def snapshot(self, total_seconds: Optional[float] = None) -> Dict[str, object]:
         """导出可直接放进报告的结构。
 
         字段设计（每条都有明确判据，便于机器消费）：
-            ``total_seconds``  顶层总耗时（调用方给，通常是 elapsed_seconds）
+            ``total_seconds``  顶层总耗时（调用方给，通常是 elapsed_seconds；
+                               缺省时回退为计时器自身存活时长）
             ``phases``         每阶段的 duration_seconds / calls / pct
-            ``unattributed_seconds``  **总耗时减去各阶段之和**
+            ``coverage_pct``   四阶段合计占总耗时的百分比 —— 直接回答
+              「台账覆盖了多少」
+            ``unattributed_seconds``  **总耗时减去各阶段之和**（带符号）
             ``unattributed_pct``它占多少 —— 不可解释的比例越高，
               说明台账覆盖越差
+            ``over_attributed_seconds``  阶段之和**超过**总耗时的部分
+              （台账自相矛盾时非空，说明两处计时口径不一致）
+            ``unmeasured_phases`` **压根没被计时**的阶段名单
+            ``fully_attributed``  是否"总耗时已被完整解释"的布尔判据
             ``timer_errors``   计时器自身的错误（**不静默**）
 
         ⚠️ `unattributed_seconds` 是**故意暴露**的：
         若不报它，"阶段耗时加起来对不上总耗时"这件事就会被藏起来
         —— 那正是本次事故的形态（26 分钟无处可查）。
+
+        ⚠️⛔ 2026-10-06 **端到端实测打脸**（这是本模块最重要的一条）：
+        第一次真跑出报告后，台账长这样：
+
+            total_seconds=489.0  ai_orchestrate=490.44  其余三阶段=0.0
+            coverage_pct=100.3   unattributed_pct=0.0
+
+        `unattributed_pct: 0.0` 读起来像"489 秒全部解释清楚了"，
+        而真相是 **recon/verify/report 三个阶段根本没埋点**
+        （`ai_orchestrate` 一个阶段就把总数盖过了）。
+        原实现里的 ``max(0.0, total - measured)`` 正是帮凶：
+        它把"矛盾"夹成 0，让台账在最该报警的时候报了最好的消息。
+        ⇒ 由此确立本模块的判据：
+            **宁可直接说"没测出来"，也不要把未测量说成零耗时。**
+
+        ⚠️ 2026-10-06 实测补：`total_seconds` 缺失时**不能全字段变 None**。
+        原实现下 `unattributed_pct=None`，台账就"什么都答不出来"——
+        而报告确实可能没有 `elapsed_seconds`（DAG 异常路径就是）。
+        ⇒ 回退用计时器自身存活时长（`_t0` 到此刻），
+        宁可给一个**偏保守**的总数，也好过把问题藏起来。
         """
+        total = total_seconds
+        total_source = "report"
+        try:
+            if not isinstance(total, (int, float)) or float(total) <= 0:
+                total = max(0.0, time.time() - self._t0)
+                total_source = "timer_liveness"
+        except (TypeError, ValueError):
+            total = None
+            total_source = "unknown"
+
         phases: Dict[str, Dict[str, object]] = {}
         for name in PHASES:
             dur = round(self._durations.get(name, 0.0), 2)
             calls = self._calls.get(name, 0)
-            pct = round(dur / total_seconds * 100, 1) if total_seconds else None
+            pct = round(dur / total * 100, 1) if total else None
             phases[name] = {
                 "duration_seconds": dur,
                 "calls": calls,
@@ -133,15 +237,36 @@ class PhaseTimer:
         measured = sum(v["duration_seconds"] for v in phases.values())  # type: ignore[index]
         unattributed = None
         unattributed_pct = None
-        if total_seconds:
-            unattributed = round(max(0.0, total_seconds - measured), 2)
-            unattributed_pct = round(unattributed / total_seconds * 100, 1)
+        coverage_pct = None
+        over_attributed = None
+        if total:
+            # ⛔ 2026-10-06 端到端实测打脸：`max(0.0, total - measured)`
+            #   把"阶段耗时超过总耗时"这种**自相矛盾**悄悄夹成 0，
+            #   于是 `unattributed_pct` 报 0.0% ⇒ 读起来像"100% 都解释清了"，
+            #   而真实情况是四阶段里三个**根本没被计时**。
+            #   ⇒ 差额**原样带符号**输出，并单独给出 over_attributed_seconds。
+            delta = total - measured
+            unattributed = round(delta, 2)
+            unattributed_pct = round(delta / total * 100, 1)
+            coverage_pct = round(measured / total * 100, 1)
+            if delta < 0:
+                over_attributed = round(-delta, 2)
+
+        # ⛔ 「有几个阶段压根没被计时」必须显式报出来。
+        #   否则 phases 里三项0.0/calls=0 会被读成"这三个阶段确实不耗时"，
+        #   而真实含义是"没埋点"——这正是"未执行"伪装成"已执行但无发现"的同型错误。
+        unmeasured = [n for n in PHASES if self._calls.get(n, 0) == 0]
         return {
-            "total_seconds": round(total_seconds, 2) if total_seconds else None,
+            "total_seconds": round(total, 2) if total else None,
+            "total_source": total_source,
             "phases": phases,
             "measured_seconds": round(measured, 2),
+            "coverage_pct": coverage_pct,
             "unattributed_seconds": unattributed,
             "unattributed_pct": unattributed_pct,
+            "over_attributed_seconds": over_attributed,
+            "unmeasured_phases": unmeasured,
+            "fully_attributed": bool(total) and not unmeasured and delta >= 0,
             "timer_errors": list(self._errors),
         }
 
@@ -150,6 +275,10 @@ def install_on_report(report: object, timer: PhaseTimer) -> bool:
     """把台账挂到 report 的 ``performance.phase_breakdown``。
 
     返回是否成功。**失败只记录、不抛**（台账不该让扫描失败）。
+
+    ⚠️ `elapsed_seconds` 缺失/非数值时**照样挂载**（`snapshot` 会回退到
+    计时器存活时长）。原实现在这种情况下 `total=None` ⇒ pct 全 None，
+    台账变成"存在但答不出任何问题"——比不装更糟，因为它看起来像有台账。
     """
     if not isinstance(report, dict):
         return False

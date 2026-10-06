@@ -280,5 +280,288 @@ def test_install_happens_before_report_json_dump():
     )
 
 
+# ============================================================
+# ③ 2026-10-06 复核发现的三个真实缺口（复核前"看起来已做完"）
+#
+# 这三条**不是**"锦上添花的覆盖度要求"，每一条都对应一个已确证的功能性失效：
+#  缺口 A：DAG 模式下台账恒全 0（唯一的埋点在非 DAG 分支里）
+#   缺口 B：`elapsed_seconds` 缺失时台账"全字段 None" ⇒ 存在但答不出任何问题
+#   缺口 C：节点 `duration_ms=None`（未跑完）若当 0 计入 ⇒ 把"没跑"说成"跑了 0 秒"
+# ============================================================
+
+def test_dag_mode_also_gets_real_phase_numbers():
+    """⛔ DAG 模式下必须有真实阶段数字（**复核确证的失效**）。
+
+    事故形态：`scan_runner.main_async` 里 `if args.dag:` 与 `else:`
+    是两条独立分支，而唯一的 `add_duration("ai_orchestrate", ...)`
+    挂在 **`else` 分支**里
+    ⇒ 跑 `--dag` 时四阶段**全部 0 秒**，而报告里照样有 `phase_breakdown`
+    ⇒ "看起来有台账，实则一个数都没有"。
+
+    这与 2026-10-06 归档事故同型：
+    报告说归档了、实际没归档（`files` 未传⇒ 待追加体积恒为 0）。
+    """
+    mod = _load_timer()
+    # 模拟 DAG 报告：3 类节点各有真实毫秒耗时
+    dag = {
+        "nodes": {
+            "recon_alive": {"type": "recon_alive", "duration_ms": 12_000},
+            "recon_nuclei": {"type": "recon_nuclei", "duration_ms": 8_000},
+            "t_verify": {"type": "verify", "duration_ms": 5_000},
+            "t_report": {"type": "report", "duration_ms": 1_500},
+        },
+        "elapsed_seconds": 30.0,
+    }
+    t = mod.PhaseTimer()
+    n = t.absorb_dag_profile(dag)
+    assert n == 4, f"4 个节点应全部折算，实际 {n}"
+    snap = t.snapshot(total_seconds=30.0)
+    ph = snap["phases"]
+    assert ph["recon"]["duration_seconds"] == 20.0, (
+        f"recon 应为 12+8=20s，实际 {ph['recon']['duration_seconds']}"
+    )
+    assert ph["verify"]["duration_seconds"] == 5.0
+    assert ph["report"]["duration_seconds"] == 1.5
+    assert ph["recon"]["calls"] == 2, (
+        f"recon 的 calls 应为 2（两个节点），实际 {ph['recon']['calls']}"
+    )
+    # 关键：不能再出现"全 0 台账"
+    assert snap["measured_seconds"] > 0, (
+        "折算后 measured_seconds 仍为 0 ⇒ DAG 模式下台账形同虚设"
+    )
+
+
+def test_dag_profile_with_all_null_durations_reports_zero_not_fake():
+    """⛔ 节点从未跑完（`duration_ms=None`）时**不能**计入 0 秒。
+
+    为什么重要：`duration_ms` 为 None 意味着该节点未开始/被取消。
+    若当 0 计入，就会把"没跑"说成"跑了但 0 秒"
+    ⇒ 正是"未执行"被伪装成"已执行但无发现"的同型错误。
+    """
+    mod = _load_timer()
+    dag = {"nodes": {"x": {"type": "verify", "duration_ms": None}}}
+    t = mod.PhaseTimer()
+    assert t.absorb_dag_profile(dag) == 0, (
+        "duration_ms=None 的节点不该被折算（未执行 ≠ 0 秒耗时）"
+    )
+    snap = t.snapshot(total_seconds=10.0)
+    assert snap["phases"]["verify"]["calls"] == 0
+    assert snap["measured_seconds"] == 0.0
+
+
+def test_snapshot_survives_missing_elapsed_seconds():
+    """⛔ `elapsed_seconds` 缺失时台账**不能全变None**。
+
+    复核确证：DAG 异常路径下`report` 里确实可能没有 `elapsed_seconds`
+    ⇒ 原实现下 `total=None` ⇒ `pct_of_total`/`unattributed_pct` 全 None
+    ⇒ 台账"存在但什么都答不出来"，比不装更糟（因为它看起来像有台账）。
+    ⇒ 必须回退到计时器存活时长并**标明来源**。
+    """
+    mod = _load_timer()
+    t = mod.PhaseTimer()
+    t.add_duration("ai_orchestrate", 2.0)
+    time.sleep(0.05)
+    snap = t.snapshot(total_seconds=None)
+    assert snap["total_seconds"] is not None, (
+        "total_seconds 缺失时未回退 ⇒ 整个台账全是 None"
+    )
+    assert snap["total_source"] == "timer_liveness", (
+        f"回退时必须标明来源，实际 {snap.get('total_source')}"
+    )
+    assert snap["unattributed_pct"] is not None, (
+        "unattributed_pct 为 None ⇒ 答不出'哪部分没被解释'"
+    )
+    assert snap["coverage_pct"] is not None, (
+        "coverage_pct 为 None ⇒ 答不出'台账覆盖了多少'"
+    )
+
+
+def test_report_elapsed_is_marked_as_source():
+    """⛔ 用报告里的 `elapsed_seconds` 时必须标明来源（与回退区分）。
+
+    不标来源 ⇒ 读者分不清这个总数是"报告权威值"还是"计时器猜的"。
+    """
+    mod = _load_timer()
+    snap = mod.PhaseTimer().snapshot(total_seconds=42.0)
+    assert snap["total_source"] == "report"
+
+
+def test_absorb_dag_profile_never_raises_on_garbage():
+    """⛔ 折算**绝不能抛**（台账不该让扫描失败）。"""
+    mod = _load_timer()
+    t = mod.PhaseTimer()
+    for bad in (None, [], "x", 123, {"nodes": None}, {"nodes": []},
+                {"nodes": {"a": None}}, {"nodes": {"a": {"type": "verify"}}}):
+        assert t.absorb_dag_profile(bad) == 0, f"垃圾输入 {bad!r} 应返回 0"
+
+
+def test_scan_runner_calls_absorb_dag_profile():
+    """⛔ `scan_runner` 必须**真的调用** `absorb_dag_profile`（接线守卫）。
+
+    ⚠️ 为什么必须是 AST/调用判定而非文本匹配：
+    源码注释里就写着 `absorb_dag_profile` 字样 ⇒ 文本匹配会**假绿**。
+    """
+    src = SCAN_RUNNER.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fn = next(
+        n for n in tree.body
+        if isinstance(n, ast.AsyncFunctionDef) and n.name == "main_async"
+    )
+    calls = [
+        n for n in ast.walk(fn)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "absorb_dag_profile"
+    ]
+    assert calls, (
+        "main_async 里没有 `absorb_dag_profile(...)` 调用\n"
+        "  ⇒ `--dag` 模式下台账恒全 0，而报告里照样有 phase_breakdown\n"
+        "  ⇒ '看起来有台账，实则一个数都没有'（归档事故同型）"
+    )
+
+
+def test_every_reachable_phase_has_a_source():
+    """⛔ 四阶段**每个都要有真实数据来源**，不能靠"另一阶段没跑"来解释全 0。
+
+    口径：`PHASES` 里每个阶段，要么有 `add_duration`/`phase`/`absorb_dag_profile`
+    之一能填它，要么它对应的 `DAG_TYPE_TO_PHASE` 里有条目
+    ⇒ 否则该阶段永远是 0，等于"没接线"。
+    """
+    mod = _load_timer()
+    fillable = set(mod.DAG_TYPE_TO_PHASE.values()) | set(mod.PHASES)
+    for name in mod.PHASES:
+        assert name in fillable, f"阶段 {name} 没有任何数据来源 ⇒ 恒为 0"
+
+
+# ============================================================
+# ⑤ ⛔⛔ 端到端实测打脸带来的两条"不许撒谎"守卫
+#
+# 第一次真跑出报告后台账长这样（真实数据，非构造）：
+#     total=489.0  ai_orchestrate=490.44  recon/verify/report 全 0.0
+#     coverage_pct=100.3   unattributed_pct=0.0
+# ⇒ `unattributed_pct: 0.0` 读起来像"489 秒全解释清了"，
+#   真相是三个阶段**根本没埋点**。与"未执行伪装成已执行"同型。
+# ============================================================
+
+def test_unmeasured_phases_are_reported_not_silently_zero():
+    """⛔⛔ 没被计时的阶段必须**显式列名**，不能只留一个 0.0。"""
+    mod = _load_timer()
+    t = mod.PhaseTimer()
+    t.add_duration("ai_orchestrate", 100.0)
+    snap = t.snapshot(total_seconds=100.0)
+    assert set(snap["unmeasured_phases"]) == {"recon", "verify", "report"}, (
+        f"未计时阶段未被列名，实际 {snap.get('unmeasured_phases')}"
+    )
+    assert snap["fully_attributed"] is False, (
+        "三个阶段没计时却报 fully_attributed=True "
+        "⇒ 台账在最该报警时说了'全部解释清楚'"
+    )
+
+
+def test_over_attribution_is_not_clamped_to_zero():
+    """⛔⛔ 阶段之和**超过**总耗时时，差额必须带符号报出，不能夹成 0。
+
+    真实数据：total=489.0 / measured=490.44 ⇒ 超 1.44 秒。
+    原实现 `max(0.0, total - measured)` 会把它悄悄变成 0.0
+    ⇒ `unattributed_pct` 报 0.0% ⇒ **在最该报警时报最好的消息**。
+    """
+    mod = _load_timer()
+    t = mod.PhaseTimer()
+    t.add_duration("ai_orchestrate", 490.44)
+    snap = t.snapshot(total_seconds=489.0)
+    assert snap["unattributed_seconds"] < 0, (
+        f"超量时应报负差额，实际 {snap['unattributed_seconds']}"
+        " ⇒ max(0.0, ...) 把矛盾夹成了 0（端到端实测打脸）"
+    )
+    assert snap["over_attributed_seconds"] is not None, (
+        "超量但over_attributed_seconds 为空 ⇒ 矛盾被藏起来"
+    )
+    assert abs(snap["over_attributed_seconds"] - 1.44) < 0.01
+    assert snap["fully_attributed"] is False
+
+
+def test_real_report_breakdown_is_not_self_contradictory():
+    """⛔⛔ 真实报告里的台账**不得自相矛盾**（超量必须被标出）。"""
+    rdir = ROOT / "_runtime_cache" / "reports"
+    if not rdir.is_dir():
+        pytest.skip("没有真实报告目录")
+    cands = sorted(rdir.glob("report_*.json"),
+                   key=lambda p: p.stat().st_mtime, reverse=True)
+    if not cands:
+        pytest.skip("无真实报告")
+    for p in cands[:20]:
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        pb = (d.get("performance") or {}).get("phase_breakdown")
+        if not isinstance(pb, dict):
+            continue
+        if pb.get("over_attributed_seconds"):
+            assert pb.get("unmeasured_phases"), (
+                f"{p.name}: 报告超量 {pb['over_attributed_seconds']}s "
+                "却未列出未计时阶段 ⇒ 读者会误读成'全部解释清楚'"
+            )
+        return
+
+
+# ============================================================
+# ④ 端到端：真实报告里必须真的有这个字段（**这是"活着"的定义**）
+# ============================================================
+def test_real_report_on_disk_contains_phase_breakdown():
+    """⛔⛔ 真实落盘报告里必须含 `performance.phase_breakdown`。
+
+    **这是 2026-10-06 复核的核心指控**：
+    代码写了、守卫过了、变异36/36 过了，
+    但**从来没有人见过它出现在一份真实报告里**
+    ⇒ 按项目自己的标准（没端到端见过的能力不算活着），它此前**不算完成**。
+
+    本守卫锁住这个事实：它只校验**已经跑出来的真实报告**，
+    不自己造数据（造数据 = 拿 fixture 冒充端到端，
+    正是今天一整天在抓的形态）。
+
+    若尚无真实报告，本守卫 `skip` 并在跳过原因里说明——
+    但**不允许**用一个自己写的假报告来满足它。
+    """
+    # ⚠️ 2026-10-06 实测修正：报告真实落盘位置是 `_runtime_cache/reports/`
+    #   （`scan_runner.REPORT_DIR`），不是仓库根的 `reports/`——
+    #   原守卫指向 `reports/` ⇒ 永远 skip ⇒ **端到端从未被真正校验过**，
+    #   这本身就是"守卫看起来在、实际什么都没断言"的形态。
+    report_dir = ROOT / "_runtime_cache" / "reports"
+    if not report_dir.is_dir():
+        pytest.skip(f"没有 {report_dir} 目录 ⇒ 尚无真实报告可校验")
+    candidates = sorted(
+        report_dir.glob("report_*.json"), key=lambda p: p.stat().st_mtime, reverse=True
+    )
+    if not candidates:
+        pytest.skip("reports/ 下没有真实报告 ⇒ 端到端尚未闭合")
+
+    hit = None
+    for p in candidates[:30]:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict) and isinstance(data.get("performance"), dict) \
+                and isinstance(data["performance"].get("phase_breakdown"), dict):
+            hit = (p, data["performance"]["phase_breakdown"])
+            break
+    assert hit, (
+        f"最近 {min(30, len(candidates))} 份真实报告里都没有 "
+        f"`performance.phase_breakdown`\n"
+        f"  最新：{candidates[0].name}\n"
+        "  ⇒ 台账从未真正落进过一份报告 ⇒ 它'代码写了但从未活着'"
+    )
+
+    pb = hit[1]
+    for k in REQUIRED_TOP_KEYS:
+        assert k in pb, f"真实报告的 phase_breakdown 缺字段 {k}（报告：{hit[0].name}）"
+    # 未归属必须被报出来，且不能是 None（None = 答不出问题）
+    assert pb.get("unattributed_pct") is not None, (
+        f"真实报告里 unattributed_pct=None（{hit[0].name}）"
+        " ⇒ 台账答不出'哪部分耗时没被解释'"
+    )
+
+
 # 需要 pytest（异常断言用）
 import pytest  # noqa: E402

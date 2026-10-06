@@ -2314,6 +2314,22 @@ async def main_async(args):
 
 
 
+
+
+
+                # 2026-10-06：把 DAG 的**真实节点耗时**折算进阶段台账。
+                # 缺陷背景：原先唯一的 `ai_orchestrate` 埋点挂在**非 DAG 分支**
+                # （`else:` 里）⇒ `--dag` 模式下整个台账恒为全 0
+                # （“看起来有台账，实则一个数都没有”，与归档事故同型）。
+                # 数据源 `dag_profile.nodes[*].duration_ms` 由 scheduler 已算好，
+                # 这里零额外开销。失败只记录、不阻断扫描。
+                try:
+                    _absorbed = _ptimer.absorb_dag_profile(results["dag_profile"])
+                    if _absorbed:
+                        logger.info(f"阶段台账：已折算 {_absorbed} 个 DAG 节点的真实耗时")
+                except Exception as _ad_exc:  # noqa: BLE001 - 台账绝不阻断
+                    logger.debug(f"阶段台账折算 DAG 耗时跳过（忽略）: {_ad_exc}")
+
                 # 结果摘要里同步一Top3 慢节点视图，避免扫描结束时再全量 grep 日志
 
 
