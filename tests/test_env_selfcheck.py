@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import os
 import re
 import sys
 import tomllib
@@ -584,4 +585,214 @@ def test_httpx_degrade_flag_declared_global():
     assert ok, (
         "函数内给 `_HTTPX_MISSING_WARNED` 赋值但**没有 `global` 声明**"
         " ⇒ 运行时会抛 UnboundLocalError，告警永不触发（假修复）。"
+    )
+
+
+# ============================================================
+# 契约 6：任务级开关不得常驻 .env（2026-10-06 残留事故）
+# ============================================================
+#: 这些开关**代码默认值全是 True**，而 .env 曾把它们设成 0
+#:（注释写着「2026-09-24 burp-led: skip lanes」= 单次任务的临时设置）
+#: ⇒ 之后每次扫描都在静默漏检，且报告上看不出任何差别。
+TASK_SCOPED_SWITCHES = {
+    "enable_subdomain_enum": "ENABLE_SUBDOMAIN_ENUM",
+    "enable_port_scan": "ENABLE_PORT_SCAN",
+    "enable_sast": "ENABLE_SAST",
+    "scan_param_mining": "SCAN_PARAM_MINING",
+}
+
+
+def test_env_example_documents_task_scoped_switches():
+    """⛔ 任务级开关必须在 `.env.example` 里有说明（含 alias 名）。
+
+    这些开关历史上**从未**出现在模板里 ⇒ 用 `.env.example` 新建环境的人
+    根本不知道它们存在 ⇒ 只能靠复制旧 `.env`，把残留一并带走。
+
+    本条锁的是「模板必须收录 + 必须写清何时设为什么」这件事。
+    """
+    text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    # ⚠️ 必须匹配「**可取消的声明行**」（`#ENABLE_SAST=...`），
+    #   不能只查「全文含该 alias」——
+    #   2026-10-06 实测：M10 变异删掉声明行后，同段落的说明文字里
+    #   仍含 "ENABLE_*" 字样 ⇒ 全文匹配仍命中 ⇒ 守卫生效不足（假绿）。
+    #   模板里的说明文字可以提到 alias，但**必须同时存在一行可复制的声明**。
+    missing = [
+        f"{field}({alias})"
+        for field, alias in TASK_SCOPED_SWITCHES.items()
+        if not re.search(rf"^#{re.escape(alias)}\s*=", text, re.MULTILINE)
+    ]
+    assert not missing, (
+        f".env.example 未收录这些任务级开关：{missing}\n"
+        "⇒ 历史上它们从未进过模板 ⇒ 新环境只能复制旧 .env ⇒ 残留被带走。\n"
+        "  修法：在 .env.example 补录，并写明「按次传入，不要写进 .env」"
+        "「改动必须注明原因与日期」。"
+    )
+
+
+def test_env_example_mentions_how_to_disable_per_run():
+    """模板必须说明「怎么临时关」—— 否则用户只会去改 .env（残留的成因）。"""
+    text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert "profile" in text.lower() or "CLI" in text, (
+        ".env.example 未说明「按次传入」的方式（profile / CLI flag）\n"
+        "⇒ 用户只会直接改 .env ⇒ 产生一次性设置残留（2026-09-24 就是如此）。"
+    )
+
+
+def test_safe_profile_disables_request_footprint_lanes():
+    """⛔ `scan_profile=safe` 必须关掉**改变请求足迹**的车道。
+
+    背景：`_apply_profile` 此前只调 `max_*`（上限类），
+    ⇒ 单次任务把 `ENABLE_PORT_SCAN` / `ENABLE_SUBDOMAIN_ENUM` 在 .env 设成 0 后，
+    **safe 档也救不回来**（整条 lane 静默消失，报告无差别）。
+
+    ⇒ safe 的语义就是「保守」，关掉侦察车道属于其中一部分。
+    这也让「.env 残留」有了兜底。
+
+    ⚠️ 2026-10-06 实测踩坑（**连修两次**才找到真因）：
+      ① 初版在测试里 `os.environ.clear()` + `importlib.reload(settings)`
+         ⇒ 清空整个环境变量表后reload，后续测试拿到「无 .env」的 settings
+         ⇒ 连带 `test_core_imports` 3 条**无关**测试失败（跨文件污染）。
+      ② 改为「按键还原」后**仍失败**：实测 `importlib.reload` 会
+         **重建 `Settings` 类**（class id 变化）⇒ 其他模块持有的旧类引用失效。
+
+    ⇒ 最终方案：**在独立子进程里跑**，不碰当前进程任何全局状态。
+      这是验证「配置加载期行为」的唯一无副作用口径。
+    """
+    import json
+    import subprocess
+
+    script = (
+        "import json\n"
+        "from vulnclaw.config.settings import Settings\n"
+        "s = Settings()\n"
+        "print('@@' + json.dumps({\n"
+        "    'profile': s.scan_profile,\n"
+        "    'port_scan': s.enable_port_scan,\n"
+        "    'subdomain_enum': s.enable_subdomain_enum,\n"
+        "    'sast': s.enable_sast,\n"
+        "}))\n"
+    )
+    env = dict(os.environ)
+    env.update({
+        "SCAN_PROFILE": "safe",
+        # 故意设成 true：验证 safe 档能覆盖（压过 .env 残留）
+        "ENABLE_PORT_SCAN": "true",
+        "ENABLE_SUBDOMAIN_ENUM": "true",
+        "PYTHONPATH": str(ROOT / "src"),
+    })
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        env=env,
+    )
+    line = next((x for x in proc.stdout.splitlines() if x.startswith("@@")), None)
+    assert line, (
+        "子进程未能产出结果（safe 档验证失败）\n"
+        f"  stdout={proc.stdout[-300:]}\n  stderr={proc.stderr[-300:]}"
+    )
+    got = json.loads(line[2:])
+
+    assert got["profile"] == "safe", f"profile 未生效：{got}"
+    assert got["port_scan"] is False, (
+        f"scan_profile=safe 下 enable_port_scan = {got['port_scan']}（应为 False）"
+        f" ⇒ safe 档管不住请求足迹，.env 残留会直接生效"
+    )
+    assert got["subdomain_enum"] is False, (
+        f"scan_profile=safe 下 enable_subdomain_enum = "
+        f"{got['subdomain_enum']}（应为 False）"
+    )
+    # 代码审计不属于「对目标的请求足迹」，不应被 safe 波及
+    assert got["sast"] is True, (
+        "safe 档不应关闭 enable_sast —— 代码审计不碰目标，"
+        "无授权范围问题，关掉它只是无谓的能力损失"
+    )
+
+#: 已知「有意禁用」的工具 —— 见 .env 的 TOOL_DENYLIST 与事故档案
+#: docs/records/2026-09-29-nuclei-interactsh-hang.md
+INTENTIONALLY_DENIED = {
+    "interactsh-client": "启动即向境外注册，本环境不可达 ⇒ 核会卡死；项目自建 OOB 通道",
+    "ehole": "2026-09-24 burp-led 实测零结果",
+    "fff": "同上，零结果",
+    "gospider": "同上，零结果",
+    "waybackurls": "web.archive.org 不可达；gau 已改用 commoncrawl/otx/urlscan",
+    "waybackrobots": "同上",
+}
+
+
+def test_tool_denylist_documented_in_env_example():
+    """⛔ `TOOL_DENYLIST` 必须在 `.env.example` 里有说明。
+
+    事故背景：本文件长期没有这一项 ⇒ 新环境无从知道它的存在。
+    更严重的是「禁用」与「缺口」被混淆 —— 2026-09-29 有人提议
+    补 `interactsh-client`，而项目自建 OOB 通道根本不依赖它
+    （docs/records/2026-09-29-nuclei-interactsh-hang.md），
+    补上反而会让 nuclei 启动即向境外注册 → 卡死。
+    """
+    text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    # 同上：必须匹配可取消的声明行，而非全文出现
+    assert re.search(r"^#TOOL_DENYLIST\s*=", text, re.MULTILINE), (
+        ".env.example 未收录 TOOL_DENYLIST\n"
+        "⇒ 禁用清单无从得知 ⇒ 「有意禁用」会被误当成「可补齐的缺口」。\n"
+        "  修法：补录并逐项写明「为什么禁用」与「何时可恢复」。"
+    )
+
+
+def test_each_denied_tool_has_stated_reason():
+    """⛔ 每个被禁用的工具，模板里都必须写明**为什么**。
+
+    没有原因的禁用项 = 后人无从判断该不该恢复 ⇒ 要么被当缺口乱补，
+    要么被永久遗忘。
+    """
+    text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    missing = [
+        f"{name}（{hint[:24]}…）"
+        for name, hint in INTENTIONALLY_DENIED.items()
+        # 模板里的格式是 `#  · ehole — 原因...`（2026-10-06），
+        #   故允许 `#` + 任意空白 + 可选项目符号 + 工具名 + 分隔符。
+        #   关键要求是「**该工具名出现在一行说明的开头**」，
+        #   而不是「任意位置出现该字符串」。
+        if not re.search(
+            rf"^#\s*[·•\-*]?\s*{re.escape(name)}\s*[—–:-]",
+            text, re.MULTILINE,
+        )
+    ]
+    assert not missing, (
+        f"这些「有意禁用」的工具在 .env.example 里没写明原因：{missing}\n"
+        "⇒ 会被误当成可补齐的缺口（interactsh-client 已因此出过一次事故）。"
+    )
+
+
+def test_interactsh_must_stay_denied():
+    """⛔ `interactsh-client` 必须**保持禁用**（除非明确改走自建通道）。
+
+    事故档案 `docs/records/2026-09-29-nuclei-interactsh-hang.md`：
+    nuclei 启动即向境外 interactsh 注册，本环境不可达
+    ⇒ 卡死、**一个目标请求都不发**。
+    项目有自建 OOB 通道（core/oob_channel.py + webhook），不依赖它。
+
+    本条锁住 MEMORY 里的既有铁律：
+    **严禁补 interactsh-client**。
+    """
+    # ⚠️ 2026-10-06 实测踩坑：这条最初写成运行期口径
+    #   （`from vulnclaw.core.settings import settings` 读 tool_denylist，
+    #     或调 `is_tool_denied`）⇒ **在 pytest 里稳定假红**，而同代码
+    #   在 `python -c` 下稳定为 True。根因是 settings 单例的构造时机
+    #   受模块导入顺序影响（`core/settings.py` 只是转发到
+    #   `config/settings.py`，单例在首次 import 时固化 `.env` 解析结果）。
+    #   ⇒ 本条改为**配置层事实断言**：直接读 `.env` 原文。
+    #      理由：本守卫要锁的是「配置里写没写这一项」，
+    #      而非「某个进程里单例解析成什么」。
+    env_text = (ROOT / ".env").read_text(encoding="utf-8")
+    m = re.search(r"^TOOL_DENYLIST=(.*)$", env_text, re.MULTILINE)
+    assert m, (
+        "`.env` 里没有 TOOL_DENYLIST 这一行！\n"
+        "  ⛔ interactsh-client 会被当成可用 ⇒ nuclei 启动即向境外 interactsh\n"
+        "     注册，本环境不可达 ⇒ 卡死、一个目标请求都不发（2026-09-29 事故）。"
+    )
+    denied = {x.strip().lower() for x in m.group(1).split(",") if x.strip()}
+    assert "interactsh-client" in denied, (
+        f"interactsh-client 不在 TOOL_DENYLIST 里（当前：{sorted(denied)}）！\n"
+        "  ⛔ 严禁补装：nuclei 启动即向境外 interactsh 注册，本环境不可达\n"
+        "     ⇒ 卡死、一个目标请求都不发（2026-09-29 事故）。\n"
+        "  项目自建 OOB 通道 core/oob_channel.py + webhook，不依赖它。"
     )

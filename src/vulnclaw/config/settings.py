@@ -936,6 +936,19 @@ class Settings(BaseSettings):
             self.coverage_fallback_max = 8  # safe 档兜底更保守：只补最缺的少数引擎
             self.max_subdomains = 50
             self.enable_target_probe = True  # safe 档保留探测——动态测容量反而降低压力
+            # 2026-10-06：safe 档**必须同时关掉「会改变对目标请求足迹」的车道**。
+            #
+            # 背景：`_apply_profile` 此前只调「上限类」参数（max_*），
+            # ⇒ 单次任务若把ENABLE_PORT_SCAN / ENABLE_SUBDOMAIN_ENUM 在 .env 里
+            # 设成 false（2026-09-24 burp-led 那次就是这么做的），
+            #    **safe 档也救不回来** —— 端口扫描/子域名枚举直接整条 lane 消失，
+            #    报告上却看不出任何差别（✅ 型静默失能）。
+            #
+            # ⇒ safe 的语义应当是「保守」，而关掉侦察车道**正是**保守的一部分。
+            #    这也让「临时设置残留」有了兜底：safe 档下无论 .env 写了什么，
+            #    这两条都不会执行。
+            self.enable_port_scan = False
+            self.enable_subdomain_enum = False
         return self
 
     # 目录爆破字典（200+ 条，按 OWASP 常见路径分类）

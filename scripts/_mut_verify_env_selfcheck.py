@@ -39,6 +39,8 @@ GUARD = ROOT / "tests" / "test_env_selfcheck.py"
 SETTINGS = ROOT / "src" / "vulnclaw" / "config" / "settings.py"
 RUNNER = ROOT / "src" / "vulnclaw" / "runners" / "code_audit_runner.py"
 HTTPX = ROOT / "src" / "vulnclaw" / "core" / "http_client.py"
+SETTINGS_CFG = ROOT / "src" / "vulnclaw" / "config" / "settings.py"
+ENV_EXAMPLE = ROOT / ".env.example"
 TEST_FILE = "tests/test_env_selfcheck.py"
 
 VENV_PY = ROOT / "venv" / "Scripts" / "python.exe"
@@ -53,6 +55,8 @@ BACKUPS = {
     SETTINGS: _TMP / "envmut_settings.py",
     RUNNER: _TMP / "envmut_runner.py",
     HTTPX: _TMP / "envmut_http_client.py",
+    SETTINGS_CFG: _TMP / "envmut_settings_cfg.py",
+    ENV_EXAMPLE: _TMP / "envmut_env_example",
 }
 
 MUTATIONS = [
@@ -83,6 +87,28 @@ MUTATIONS = [
         GUARD,
         '    "torch": "本机无 NVIDIA GPU，训练/蒸馏路径属有意降级",\n',
         '    "torch_unused_mutation": "x",  # MUTATION: 理由被掏空\n',
+    ),
+    (
+        "M9_safe_profile_loses_footprint_guard",
+        "safe 档不再关掉端口扫描/子域名枚举（残留兜底失效）",
+        ROOT / "src" / "vulnclaw" / "config" / "settings.py",
+        "            self.enable_port_scan = False\n"
+        "            self.enable_subdomain_enum = False",
+        "            pass  # MUTATION: safe 档不再兜底",
+    ),
+    (
+        "M10_env_example_drops_switch_docs",
+        ".env.example 删掉 ENABLE_* 说明（残留复发）",
+        ROOT / ".env.example",
+        "#ENABLE_SAST=true             # 代码审计",
+        "# MUTATION: ENABLE_SAST 说明被删",
+    ),
+    (
+        "M11_denylist_docs_removed",
+        ".env.example 删掉 TOOL_DENYLIST 说明（禁用又变回'缺口'）",
+        ROOT / ".env.example",
+        "#TOOL_DENYLIST=",
+        "# MUTATION: TOOL_DENYLIST 说明被删",
     ),
     (
         "M7_httpx_degrade_silent",
@@ -193,7 +219,9 @@ def main() -> int:
             #   拿 tomllib 能解析的 pyproject.toml 去 ast.parse ⇒ 必然报
             #   "cannot assign to expression"，被误判成 INVALID。
             try:
-                if target.suffix == ".toml":
+                if target.suffix in (".example",) or target.name == ".env.example":
+                    pass  # 纯文本，无需语法校验
+                elif target.suffix == ".toml":
                     tomllib.loads(mutated)
                 else:
                     ast.parse(mutated)
