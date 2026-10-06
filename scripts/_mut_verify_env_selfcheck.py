@@ -47,6 +47,8 @@ GOV_AUDIT = ROOT / "scripts" / "tool_governance_audit.py"
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 AB_SCRIPT = ROOT / "scripts" / "authorized_target_ab_compare.py"
 UTILS = ROOT / "src" / "vulnclaw" / "core" / "utils.py"
+PHASE_TIMER = ROOT / "src" / "vulnclaw" / "core" / "phase_timer.py"
+SCAN_RUNNER = ROOT / "src" / "vulnclaw" / "runners" / "scan_runner.py"
 TEST_FILE = "tests/test_env_selfcheck.py"
 
 VENV_PY = ROOT / "venv" / "Scripts" / "python.exe"
@@ -69,6 +71,8 @@ BACKUPS = {
     CI_YML: _TMP / "envmut_ci.yml",
     AB_SCRIPT: _TMP / "envmut_ab.py",
     UTILS: _TMP / "envmut_utils.py",
+    PHASE_TIMER: _TMP / "envmut_phase_timer.py",
+    SCAN_RUNNER: _TMP / "envmut_scan_runner.py",
 }
 
 MUTATIONS = [
@@ -99,6 +103,43 @@ MUTATIONS = [
         GUARD,
         '    "torch": "本机无 NVIDIA GPU，训练/蒸馏路径属有意降级",\n',
         '    "torch_unused_mutation": "x",  # MUTATION: 理由被掏空\n',
+    ),
+    (
+        "M32_phase_timer_swallows_exception",
+        "计时器吞掉阶段内异常（改变主流程控制流，违反只加观测）",
+        PHASE_TIMER,
+        "        try:\n            yield\n        finally:\n",
+        "        try:\n            yield\n        except Exception:  # MUTATION: 吞异常，改变主流程控制流\n            return\n        finally:\n",
+    ),
+    (
+        "M33_drop_unattributed_fields",
+        "台账不再报 unattributed（26 分钟失踪又被藏起来）",
+        PHASE_TIMER,
+        '            "unattributed_seconds": unattributed,\n'
+        '            "unattributed_pct": unattributed_pct,',
+        '            "unattributed_seconds": None,  # MUTATION: 不再暴露\n'
+        '            "unattributed_pct": None,',
+    ),
+    (
+        "M34_phase_breakdown_install_removed",
+        "scan_runner 不再挂载台账（建了但不进报告 = 等于没有）",
+        SCAN_RUNNER,
+        "        if not _install_pb(report, _ptimer):",
+        "        if False:  # MUTATION: 不再挂载\n            pass\n        elif False:",
+    ),
+    (
+        "M35_phase_marks_removed",
+        "scan_runner 去掉全部埋点（台账恒为全 0）",
+        SCAN_RUNNER,
+        '            _ptimer.add_duration("ai_orchestrate", time.perf_counter() - _ai_t0)',
+        '            pass  # MUTATION: 无埋点',
+    ),
+    (
+        "M36_phases_always_listed_removed",
+        "未计时阶段不再列出（未计时与耗时为 0 无法区分）",
+        PHASE_TIMER,
+        "        for name in PHASES:",
+        "        for name in [k for k, v in self._durations.items() if v]:  # MUTATION",
     ),
     (
         "M27_archive_roll_drops_files_arg",
@@ -332,6 +373,7 @@ _GUARD_FILES = [
     TEST_FILE,
     "tests/test_core_imports.py",
     "tests/test_archive_budget.py",
+    "tests/test_phase_breakdown.py",
     "tests/test_tool_governance.py",
     "tests/test_tool_path_resolution.py",
 ]

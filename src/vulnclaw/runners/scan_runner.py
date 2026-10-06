@@ -1257,6 +1257,14 @@ def scope_preflight(target: str, scope_entries: Optional[list] = None) -> Option
 
 async def main_async(args):
 
+    # 2026-10-06：阶段耗时台账（**只加观测，不改任何判定/控制流**）。
+    # 事故背景见 docs/records/SCAN_TIME_ATTRIBUTION_20261006.md：
+    # 一次 1708s 的扫描里，AI 调用节流只占 140s（8.2%），
+    # **剩下 1568s（26 分钟）无处可查** —— 报告只有一个 `elapsed_seconds`。
+    from vulnclaw.core.phase_timer import PhaseTimer as _PhaseTimer
+
+    _ptimer = _PhaseTimer()
+
     # E5 启动自检（fail-fast）：目标不在 allowed_scope ⇒ 全部请求会被 HTTP 客户端层拦掉，
     # 扫描必然空转（真扫实证）。这里直接中止，避免"跑一晚上什么都没扫到"。
     _scope_err = scope_preflight(str(getattr(args, "target", "") or ""))
@@ -2414,6 +2422,8 @@ async def main_async(args):
 
 
 
+            # 阶段：ai_orchestrate（v100 编排：引擎调用 + AI 决策）
+            _ai_t0 = time.perf_counter()
             report = await run_v100_scan(
 
 
@@ -2439,6 +2449,8 @@ async def main_async(args):
 
 
             )
+            # 阶段耗时：ai_orchestrate
+            _ptimer.add_duration("ai_orchestrate", time.perf_counter() - _ai_t0)
 
 
 
@@ -2706,6 +2718,17 @@ async def main_async(args):
                 report["cost_estimate"] = _cost
     except Exception as e:  # noqa: BLE001 - 成本估算为增强项，绝不影响报告落盘
         logger.debug(f"成本估算写入失败（忽略）: {e}")
+
+    # 2026-10-06：挂载阶段耗时台账（**必须在报告 JSON 落盘之前**，
+    # 否则台账自己也会被压进归档、读者看不到 —— 那就等于没有）。
+    # 放在 `cost_estimate` 之后：此时 `elapsed_seconds` 已定稿。
+    try:
+        from vulnclaw.core.phase_timer import install_on_report as _install_pb
+
+        if not _install_pb(report, _ptimer):
+            logger.warning("阶段耗时台账挂载失败：report 不是 dict")
+    except Exception as _pb_exc:  # noqa: BLE001 - 台账绝不阻断报告落盘
+        logger.warning(f"阶段耗时台账挂载失败（忽略）: {_pb_exc}")
 
     # 工作流8：扫描结局指标（成功率 = success / 全部结局）
     try:
@@ -3064,3 +3087,4 @@ async def main_async(args):
 
 
     print("=" * 70)
+
