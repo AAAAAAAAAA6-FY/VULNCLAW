@@ -167,42 +167,132 @@ async def _ai_reshuffle_engines(self, processed: int) -> None:
         return
 
 
+def _scan_authorized_hosts(self) -> list:
+    """本轮**实际授权**要扫的目标（=用户显式指定的目标，不是白名单全集）。
+
+    ⛔ 2026-10-06 P0（法律风险，实测 35 条带 SQL payload 的请求越界）：
+    `ALLOWED_SCOPE` 被当成了"**授权扫这些域**"，而它的真实语义是
+    "**最多只许碰这些域**"（一个**上界**）。
+    ⇒ 靶标是 `127.0.0.1` 时，白名单里的 `signup.ticketmaster.com`
+    被"授权"了 ⇒ **对第三方生产站发了注入 payload**。
+
+    复现（阳性对照，`target=127.0.0.1` + 原 `.env`）：
+        parse_scope()                   = ['signup.ticketmaster.com']
+        url_in_scope(越界URL, entries)  = True
+        _engine_task_target_allowed(...) = (True, 'allowed_scope 白名单')← 放行！
+
+    ⇒ 修法：**白名单降级为上界（必要非充分）**，授权集合另取
+    「用户显式指定的目标」。多目标扫描（`--target` / `--target-list`）
+    的每一个目标都进授权集合 ⇒ **不破坏多目标能力**。
+
+    ⚠️ 返回 **原始字符串**而非 host：端口信息要保留。
+      原实现有"同主机端口隔离"（本地多靶场 8791 vs 8090 不能串扫），
+      只留 host 会把该保护弄丢 ⇒ 那本身就是回归。
+    """
+    out = []
+    for attr in ("targets", "_targets"):
+        v = getattr(self, attr, None) or []
+        if isinstance(v, (list, tuple, set)):
+            out.extend(str(x) for x in v if x)
+    t = str(getattr(self, "target", "") or "")
+    if t:
+        out.append(t)
+    # 去重保序
+    seen, uniq = set(), []
+    for x in out:
+        if x and x not in seen:
+            seen.add(x)
+            uniq.append(x)
+    return uniq
+
+
+def _host_of(url: str) -> str:
+    """取 URL 的小写 host；解析失败返回 ""（调用方据此 fail-closed）。"""
+    from urllib.parse import urlparse as _up
+    try:
+        return (_up(str(url or "")).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _authority_allows(url: str, authorities) -> bool:
+    """url 是否命中**某个显式授权目标**（自身 / 子域；端口须一致）。
+
+    ⚠️ 子域语义与 `url_in_scope` 一致：授权 apex 覆盖其所有子域。
+    ⚠️ 端口语义（2026-10-06 修复时保留，原实现已有）：
+      防「同主机多服务（本地多靶场 8791 vs 8090）跨目标串扫」。
+      判定口径与原实现一致 —— **只在两侧端口都显式给出时才比对**：
+      任务带显式端口且与授权目标的显式端口不同 ⇒ 拒绝；
+      任一侧端口是"默认值"（由 scheme 推出）⇒ 不因此拒绝。
+      （否则`http://127.0.0.1/x` 会被 `target=http://127.0.0.1:18997/`
+      误拒—— 原实现不会，这是一处回归。）
+    """
+    from urllib.parse import urlparse as _up
+    try:
+        p = _up(str(url or ""))
+        host = (p.hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return False
+    if not host:
+        return False
+    for a in authorities or ():
+        try:
+            ap = _up(str(a))
+            ah = (ap.hostname or "").lower().lstrip("*.")
+        except Exception:  # noqa: BLE001
+            continue
+        if not ah or not (host == ah or host.endswith("." + ah)):
+            continue
+        # 两端口都显式给出才比对（原实现口径，避免误拒默认端口）
+        if p.port is not None and ap.port is not None and p.port != ap.port:
+            continue
+        return True
+    return False
+
+
 def _engine_task_target_allowed(self, task) -> tuple:
     """D2: 引擎任务目标域硬约束（fail-closed）。
 
-    目标必须满足以下任一条件才放行：
-      - 命中 ALLOWED_SCOPE 白名单（URL 级）；
-      - 属于主扫描目标的域或子域（主域判定即使 ALLOWED_SCOPE 未配置也生效）。
-    其余一律拒绝且不发起任何请求。
+    ⛔ 2026-10-06 语义修正（本函数曾是 P0 越界根源）：
+    原实现把"命中 `ALLOWED_SCOPE`"当作**充分授权**，于是
+    **白名单里的任何域**都能被发包 —— 而 `ALLOWED_SCOPE` 的真实语义是
+    **"最多只许碰这些域"（上界）**，不是"**授权去扫这些域**"。
+
+    现语义（授权 = 上界 ∧ 显式目标，缺一不可）：
+      ① **上界**：`url_in_scope()` 必须通过（不得越出 `ALLOWED_SCOPE`）；
+      ② **授权**：host 必须命中**用户显式指定的目标**
+        （`self.target` / 多目标集合），覆盖其子域，端口须一致。
+
+    ⇒ `ALLOWED_SCOPE` 仍是**必要的**（防越出授权上限），
+      但**不再充分**（不能凭"在白名单里"就获得发包权）。
+
+    ⚠️ `ALLOWED_SCOPE` 未配置时上界不生效，但 ② 仍要求命中显式目标
+      ⇒ 依然 fail-closed。
     """
     try:
-        from urllib.parse import urlparse as _up_d
         target = str(task.get("target", "") or "")
         if not target:
             return True, "无目标"
-        parsed = _up_d(target)
-        host = (parsed.hostname or "").lower()
+        host = _host_of(target)
         if not host:
             return True, "目标无 host（相对路径，交由请求层判定）"
-        main_parsed = _up_d(str(getattr(self, "target", "") or ""))
-        main = (main_parsed.hostname or "").lower()
-        if main and (host == main or host.endswith("." + main)):
-            # 同主机端口隔离：主目标显式指定端口时，任务有效端口须一致，
-            # 防同主机多服务（本地多靶场 8791 vs 8090）跨目标串扫。
-            main_port = main_parsed.port
-            if main_port is not None:
-                task_port = parsed.port if parsed.port is not None else (
-                    443 if (parsed.scheme or "").lower() == "https" else 80)
-                if task_port != main_port:
-                    entries = parse_scope()
-                    if entries and url_in_scope(target, entries):
-                        return True, "allowed_scope 白名单"
-                    return False, f"host={host} 端口越界(main:{main_port} task:{task_port})"
-            return True, "主域/子域"
+
+        authorities = _scan_authorized_hosts(self)
+        # ① 上界：不得越出 ALLOWED_SCOPE
         entries = parse_scope()
-        if entries and url_in_scope(target, entries):
-            return True, "allowed_scope 白名单"
-        return False, f"host={host} 不在授权域(main={main or '未知'} scope={entries or '未配置'})"
+        if entries and not url_in_scope(target, entries):
+            return False, (
+                f"host={host} 越出 ALLOWED_SCOPE 上界（scope={entries}）"
+                "—— 不发任何请求"
+            )
+        # ② 授权：必须命中用户显式指定的目标（含子域、端口一致）
+        if _authority_allows(target, authorities):
+            return True, "显式目标/子域"
+        return False, (
+            f"host={host} 未获授权（不在本轮显式目标内："
+            f"{[str(a) for a in authorities] or '无'}）"
+            "—— ALLOWED_SCOPE 只是上界，非授权"
+        )
     except Exception as _e:  # noqa: BLE001
         return False, f"域校验异常: {_e}"
 
@@ -617,9 +707,17 @@ async def _execute_with_limiting(self):
         _mh = str(getattr(self, "target", "") or "")
         _main_host = (_up_d(_mh).hostname or "?").lower() if _mh else "?"
         _scope_entries = parse_scope()
+        # 2026-10-06 P0：把"授权集合"与"上界"都记进实例，
+        # 让 `phases_report` 能写进报告（可复核，而非只在日志里）
+        self._d2_enabled = True
+        self._d2_scope_entries = list(_scope_entries or [])
+        self._d2_authorized = [str(x) for x in _scan_authorized_hosts(self)]
+        self._d2_dropped = 0
+        self._d2_dropped_hosts = {}
         logger.info(
             f"   [D2] 引擎目标域硬约束 ON: 主域={_main_host} "
-            f"scope={_scope_entries or '未配置(退化为仅主域)'} "
+            f"scope(上界)={_scope_entries or '未配置(退化为仅主域)'} "
+            f"授权目标={self._d2_authorized} "
             f"粘滞剔除阈值={settings.sticky_fail_threshold}"
         )
     # 消费点3：引擎任务并发优先读目标请求能力探测结果（未探测/失败 → None → 原静态默认值）
@@ -1026,8 +1124,19 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
     if settings.engine_target_scope_enforce:
         allowed, reason = _engine_task_target_allowed(self, task)
         if not allowed:
+            # 2026-10-06 P0：剔除必须**有可见计数**，不能静默丢弃。
+            # 静默丢弃 ⇒ 读者以为"没这类任务" ⇒ 与"✅ 已扫描而实际 0"同型。
+            try:
+                self._d2_dropped = getattr(self, "_d2_dropped", 0) + 1
+                self._d2_dropped_hosts = dict(getattr(self, "_d2_dropped_hosts", {}))
+                _h = _host_of(str(task.get("target", "") or ""))
+                if _h:
+                    self._d2_dropped_hosts[_h] = self._d2_dropped_hosts.get(_h, 0) + 1
+            except Exception:  # noqa: BLE001 - 计数绝不阻断主流程
+                pass
             logger.warning(
-                f"   [D2] 越界目标剔除: {task.get('engine', '?')}/"
+                f"   [D2] 越界目标剔除（累计 {getattr(self, '_d2_dropped', 0)}）: "
+                f"{task.get('engine', '?')}/"
                 f"{task.get('param', '')} target={str(task.get('target', ''))[:120]} ({reason})"
             )
             if hasattr(self.task_queue, 'complete_task'):

@@ -161,6 +161,10 @@ class V100Orchestrator(FindingEvidenceMixin):
         # 工作流10：扫描预算模式（空=不启用，保持全量默认行为）
         self.scan_profile_name = str(profile or "")
         self.scan_profile_applied = False
+        # recon 阶段预算上界（秒）。None = 不设上界（**生产默认**，地板由
+        # RECON_BUDGET_FLOOR_S 与 DEEP_RECON_TIMEOUT_S+300 决定）。
+        # 仅当用户**显式选定档位**且该档位带墙钟时才被 _apply_scan_profile 收紧。
+        self._recon_budget_ceiling_s = None
         self.scan_payload_depth = 0
         self.scan_payload_depth_map = {}
         self.scan_concurrency = 0
@@ -826,6 +830,51 @@ class V100Orchestrator(FindingEvidenceMixin):
                     settings.max_scan_time = _ovr if _ovr > 0 else int(prof.scan_timeout_s)
                 except Exception as exc:  # noqa: BLE001 - 超时覆盖失败不阻塞
                     logger.debug(f"模式超时应用失败（忽略）: {exc}")
+            # ---- recon 阶段预算上界（2026-10-07）--------------------------------
+            # 见docs/records/incidents/2026-10-07-recon-floor-inner-timeout-coupling.md
+            #
+            # 为什么需要：recon 地板在 _recompute_phase_budget 里是
+            #   max(RECON_BUDGET_FLOOR_S, DEEP_RECON_TIMEOUT_S + 300)
+            # **两个变量耦合** ⇒ 生产 .env(1500/1200) 下地板硬性 1500s，
+            # 轻档位(low-noise/fast)也降不下来 ⇒ "最小工作量端到端验证"不可能。
+            #
+            # ⚠️ 为什么**必须同时压内层**：只压外层地板会造出
+            # 「外层 < 内层」⇒ 深度侦察永远跑不满、外层 wait_for 先cancel，
+            # 即 2026-09-21 那次事故（见 2026-09-21-inner-outer-timeout-contradiction.md）。
+            #   故内层也压到「上界 - 300」，保持外层 ≥ 内层 + 300 的不变量。
+            #
+            # 纪律：仅在**用户显式选定档位**时生效（选档位本身就是显式意图）；
+            # 缺省不选档位 ⇒ 本分支不执行 ⇒ 生产默认逐位不变（1500s 地板保持）。
+            _ceil = None
+            try:
+                _ceil = prof.effective_recon_ceiling_s()
+            except Exception:  # noqa: BLE001 - 上界推导失败不得阻断档位应用
+                _ceil = None
+            # PROFILE_SCAN_TIMEOUT_S 是用户对"档位墙钟"的显式覆盖 ⇒ 上界跟着它走，
+            # 否则会出现「墙钟被覆盖成 120s、recon 却仍按档位 900s 排」的半生效。
+            try:
+                from vulnclaw.config.settings import settings as _st2
+                _ovr2 = int(getattr(_st2, "profile_scan_timeout_override", 0) or 0)
+                if _ovr2 > 0 and _ceil:
+                    _ceil = min(int(_ceil), _ovr2)
+            except Exception:  # noqa: BLE001 - 覆盖读取失败不阻断
+                pass
+            if _ceil and _ceil > 0:
+                self._recon_budget_ceiling_s = int(_ceil)
+                # 内层同步收紧：内层 ≤ 上界 - 300（留出与生产同等的收尾余量）
+                try:
+                    from vulnclaw.config.settings import settings as _st
+                    _inner_cap = max(60, int(_ceil) - 300)
+                    _old_inner = int(getattr(_st, "deep_recon_timeout_s", 600) or 600)
+                    if _old_inner > _inner_cap:
+                        _st.deep_recon_timeout_s = _inner_cap
+                        logger.info(
+                            f"🔻 recon 预算上界 {int(_ceil)}s（来自档位 {prof.name} 墙钟）："
+                            f"内层 DEEP_RECON_TIMEOUT_S {_old_inner}s → {_inner_cap}s，"
+                            f"外层地板同步收敛（保持 外层 ≥ 内层 + 300）"
+                        )
+                except Exception as exc2:  # noqa: BLE001 - 收紧失败不阻断扫描
+                    logger.debug(f"recon 内层收紧失败（忽略，仍用原值）: {exc2}")
             logger.info(
                 f"🎯 扫描模式 {prof.name}: 引擎 {len(self.engines)} 个 / payload 深度 "
                 f"{prof.default_payload_depth} / 并发 {prof.concurrency} / 请求预算 "
@@ -1871,6 +1920,20 @@ class V100Orchestrator(FindingEvidenceMixin):
             # 见 docs/records/incidents/2026-09-21-inner-outer-timeout-contradiction.md —— 外层预算 < 内层 ⇒ 深度侦察预算永远用不满，且砍点恰好落在 Burp 历史入池 / 资产面收尾上（实测 3048 条流量刚入池 23 个端点就被掐）。故由代码强制 外层 ≥ 内层 + 300s，不再依赖 .env 注释里的人为纪律。
             _inner = float(settings.deep_recon_timeout_s or 600)
             _floor_seed = max(_floor_seed, _inner + 300.0)
+            # ---- 2026-10-07：档位上界（显式意图才生效）--------------------------
+            # ⚠️ 这两个变量**不能单独压**：只压 RECON_BUDGET_FLOOR_S 会被上面的 max()
+            #    顶回 `_inner + 300`（生产 .env 1200 ⇒ 地板硬性 1500s，日志仍打 1500）。
+            #    这就是"最小工作量验证跑不起来"的真因（详见
+            #    docs/records/incidents/2026-10-07-recon-floor-inner-timeout-coupling.md）。
+            #
+            # 档位给了 scan_timeout_s 就意味着"本轮墙钟上界是这么多"⇒ recon 地板不得超过它。
+            # 未选档位时 `_recon_budget_ceiling_s` 为 None ⇒ 本段不生效，生产默认不变。
+            #
+            # ⚠️ 取 min() 而非直接赋值：档位上界**只收紧不放宽**——
+            #    若 .env 的地板本就低于档位墙钟（小靶场口径 480），保持 480 不被抬到 900。
+            _ceil = getattr(self, "_recon_budget_ceiling_s", None)
+            if _ceil and int(_ceil) > 0:
+                _floor_seed = min(_floor_seed, float(int(_ceil)))
             _floor = _floor_seed if _targets <= 1 else min(max(240.0 * _targets, _floor_seed), 1920.0)
             return compute_adaptive_budget(_targets, worker=1, rt_ms=200.0, per_task_s=40.0, floor=_floor)
         if name == "taskgen":
@@ -2165,7 +2228,20 @@ class V100Orchestrator(FindingEvidenceMixin):
 
             async with self._stage("verify"):
                 # SH17.1：verify 阶段预算（settings.phase_timeout_verify_s），超时保留原始 findings
-                await self._run_phase_timeboxed("verify", self._run_verify_block())
+                # 2026-10-06（P0-3）：补verify 耗时记账。
+                # 缺陷：`verify` 走 `_run_phase_timeboxed` 但**从不写 `_phase_timings`**
+                #   （对比 recon/scan/report 都有）⇒ 阶段台账里 verify 恒为 0
+                #   ⇒ 端到端实测报告显示 `unmeasured_phases` 含 verify。
+                # 只加观测，不改判定/控制流（含异常路径）。
+                _verify_t0 = time.monotonic()
+                try:
+                    await self._run_phase_timeboxed("verify", self._run_verify_block())
+                finally:
+                    try:
+                        self._phase_timings['verify'] = (
+                            time.monotonic() - _verify_t0)
+                    except Exception:  # noqa: BLE001 - 计时绝不阻断
+                        pass
 
             self._force_gc()
             await self._finalize_nuclei_update()

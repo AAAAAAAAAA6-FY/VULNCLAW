@@ -89,6 +89,20 @@ class ScanProfile:
         scan_timeout_s: 墙钟超时（秒；0 = 不限）。
         report_detail: 报告详细度（与 report_generator.compact_report 口径一致）。
         budget_requests: 请求预算上限（0 = 不限）；apply_budget 用它裁减。
+        recon_budget_ceiling_s: recon 阶段预算**上界**（秒；``None`` = 不设上界）。
+
+            ⚠️ 为什么需要这个字段（2026-10-07，`DEEP_RECON_TIMEOUT_S` 耦合事故）：
+            recon 阶段地板在 ``orchestrator._recompute_phase_budget`` 里是
+            ``max(RECON_BUDGET_FLOOR_S, DEEP_RECON_TIMEOUT_S + 300)`` ——
+            **两个变量是耦合的**，只压`RECON_BUDGET_FLOOR_S` 会被 ``max`` 顶回去
+            （生产 .env 是1500/1200 ⇒ 地板硬性 1500s≈ 25 分钟，任何轻档位都降不下来）。
+
+            本字段让"档位说了 900 秒墙钟"真正成为**全局上界**：recon 地板不得超过它，
+            且内层``DEEP_RECON_TIMEOUT_S`` 同步收紧以保持
+            「外层 ≥ 内层 + 300s」不变量（否则会重演 2026-09-21「内层> 外层」矛盾）。
+
+            纪律：**只在用户显式选择档位时生效**（档位本身就是显式意图），
+            缺省 ``None`` ⇒ 生产默认逐位不变。
     """
 
     name: str
@@ -101,6 +115,19 @@ class ScanProfile:
     scan_timeout_s: int = 0
     report_detail: str = "full"
     budget_requests: int = 0
+    recon_budget_ceiling_s: Optional[int] = None
+
+    def effective_recon_ceiling_s(self) -> Optional[int]:
+        """本档位实际施加的recon 上界（秒）；``None`` = 不施加。
+
+        默认取 ``scan_timeout_s``（0/None 视为不施加）——
+        语义：**档位承诺的墙钟就是全局上界**，recon 不得排到它之外。
+        ``recon_budget_ceiling_s`` 可显式覆盖（用于"档位墙钟很宽但 recon 想更窄"）。
+        """
+        if self.recon_budget_ceiling_s is not None:
+            explicit = int(self.recon_budget_ceiling_s)
+            return explicit if explicit > 0 else None
+        return int(self.scan_timeout_s) if int(self.scan_timeout_s) > 0 else None
 
     def payload_count_for(self, engine_name: str) -> int:
         """返回某引擎在本模式下的 payload 深度（显式覆盖优先）。"""

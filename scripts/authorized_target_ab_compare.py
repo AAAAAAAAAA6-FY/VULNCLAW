@@ -275,7 +275,16 @@ def main() -> int:
                 print(f"{name:<16}{str(a):>12}{str(b):>12}{'—':>16}")
         print("=" * 62)
         print("\n⚠️ 本脚本**只报告不判定**。要恢复某项，在 .env 里删掉对应行即为代码默认"
-              "（ENABLE_* 默认 true/false 见 settings.py）；或改用 --profile safe。")
+              "（ENABLE_* 默认 true/false 见 settings.py）；"
+              "或**按次用环境变量临时覆盖**（不改 .env）："
+              "`ENABLE_PORT_SCAN=1 ENABLE_SUBDOMAIN_ENUM=1 ./venv/Scripts/python.exe scan.py ...`。"
+              # ⚠️ 2026-10-07 订正：原文此处写的是「或改用 --profile safe」，**两个错**：
+              #   ① `--profile safe` 档位**不存在**（--profile 的合法值只有 PROFILES 的 8 个键）。
+              #   ② `--profile`（预算档）**根本不碰** enable_* 车道开关，接上它也恢复不了。
+              #   ③ `SCAN_PROFILE=safe` 是另一条轴，且方向**相反**——它强制把
+              #      port_scan/subdomain_enum 关掉（settings._apply_profile），不是恢复。
+              #   ⇒ ENABLE_* 无 CLI flag，只能走 env 临时覆盖或直接改 .env。
+              )
 
         payload = {"target": target, "external": external,
                    "off": {**mo, "seconds": off["seconds"], "exit": off["exit"]},

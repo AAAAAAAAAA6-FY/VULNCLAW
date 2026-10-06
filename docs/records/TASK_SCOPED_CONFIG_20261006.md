@@ -59,7 +59,26 @@ if self.scan_profile == "safe":
 safe 档关掉它只是无谓的能力损失。守卫已把这条钉住。
 
 ⇒ 这样一来，即使将来又有人往 `.env` 塞残留，
-**至少 `--profile safe` 是可靠的兜底**。
+**至少 `SCAN_PROFILE=safe` 是可靠的兜底**。
+
+>🔴🔴 **2026-10-07 订正（原文保留，不抹除）**
+>
+> 本节三处把 SCAN_PROFILE 轴的 `safe` 档写成了 CLI 形式 `--profile safe`（第 42/62/72 行）。
+> **`--profile safe` 这个档位从来不存在。** 本节描述的代码修复**本身是完全正确的**——
+> 错的只是把它记成了 CLI flag，导致后续排查两次误以为"有个叫 safe 的轻量档"而绕路。
+>
+> 根因：**仓库里有两条同名不同物的 "profile" 轴**，此前无人明确区分：
+>
+> | 轴 | 入口 | 合法值 | 管什么 |
+> |---|---|---|---|
+> | 扫描预算档 | CLI `--profile` → `core/scan_profiles.py::PROFILES` | fast / standard / deep / **low-noise** / oob / api / budget / burp-led | 引擎集合 / payload 深度 / 并发 / 请求预算 / 报告详细度 |
+> | 请求足迹档 | env `SCAN_PROFILE` → `settings._apply_profile` | strong（默认）/ **safe** / aggressive | `max_*` 上限类+ `enable_*` 开关类 |
+>
+> ⇒ 本节的"safe 档"**一律指 `SCAN_PROFILE=safe`**（第二轴），
+> 而 **`--profile` 的最轻档是 `low-noise`**（`budget_requests=400`, `concurrency=2`, `scan_timeout_s=900`）。
+>
+> ⚠️ 另注：第二轴的 `safe` **方向是"关小"**（强制关闭 port_scan/subdomain_enum），
+> 所以它**不能**用来"恢复"被`.env` 残留关掉的车道 —— 那是本节原措辞的另一处误导。
 
 ---
 
@@ -69,7 +88,7 @@ safe 档关掉它只是无谓的能力损失。守卫已把这条钉住。
 
 新增段落写明：
 - 每个开关的**影响面**（哪些碰目标、哪些不碰）；
-- **正确用法是按次传入**（`--profile safe` / CLI flag），**不要写进 `.env`**；
+- **正确用法是按次传入**（env 临时覆盖；原文写的 `--profile safe` 见上方订正），**不要写进 `.env`**；
 - 判据：任何 `ENABLE_*` 写成与代码默认值不同，
   **必须在模板里写清「为什么」和「什么时候恢复」**。
 

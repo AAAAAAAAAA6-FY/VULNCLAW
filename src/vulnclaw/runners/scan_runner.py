@@ -2467,6 +2467,20 @@ async def main_async(args):
             )
             # 阶段耗时：ai_orchestrate
             _ptimer.add_duration("ai_orchestrate", time.perf_counter() - _ai_t0)
+            # 2026-10-06（P0-3）：折算编排层逐阶段耗时 ⇒ 补齐 recon/verify/report。
+            # 缺陷：唯一埋点是 `ai_orchestrate` 的整段墙钟，
+            #   而编排层 `V100Orchestrator._phase_timings` 里**本来就有**
+            #   recon/verify/report 的真实耗时（只是没进报告、台账也读不到）
+            #   ⇒ 端到端实测报告里 `unmeasured_phases` 含这三项。
+            # 数据源零额外开销（编排层本来就记了）。
+            try:
+                _pt = (report or {}).get("phase_timings") if isinstance(report, dict) else None
+                if isinstance(_pt, dict) and _pt:
+                    _n = _ptimer.absorb_phase_timings(_pt)
+                    if _n:
+                        logger.info(f"阶段台账：已折算编排层 {_n} 个阶段（phase_timings）")
+            except Exception as _pt_exc:  # noqa: BLE001 - 台账绝不阻断
+                logger.debug(f"阶段台账折算 phase_timings 跳过（忽略）: {_pt_exc}")
 
 
 

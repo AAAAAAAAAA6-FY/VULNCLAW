@@ -351,6 +351,7 @@ from urllib.parse import urlparse  # noqa: E402 - 刻意的 env/sys.path 前置�
 
 from dotenv import load_dotenv  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 from pathlib import Path as _P  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.cli import _profile_help_text  # noqa: E402 - --profile help 与 PROFILES 同源派生
 load_dotenv(str(_P(__file__).resolve().parent.parent.parent / ".env"))  # 强制项目根 .env，防 cwd 漂移漏加载
 
 
@@ -767,8 +768,11 @@ def main():
 
     parser.add_argument('--initial-qps', type=int, default=3, help='初始QPS')
     parser.add_argument('--profile', default='',
-                        help='扫描预算模式（fast/standard/deep/low-noise/oob/api）：收窄引擎集合与 payload 深度、'
-                             '设定并发/超时/报告详细度；空=不启用（保持默认全量行为）')
+                        # ⚠️ 2026-10-07：档位列表改为**从 PROFILES 派生**（复用 cli._profile_help_text），
+                        #   不再手写。原文案列了 fast/standard/deep/low-noise/oob/api
+                        #   —— 漏了 `budget` **和 `burp-led`**（`--help` 拼不出来的档位 = 事实不存在）。
+                        #   同源派生后两处 help 文本不可能再各自漂移。
+                        help=_profile_help_text())
     parser.add_argument('--adaptive', action='store_true',
                         help='启用自适应并发（按目标 RTT/错误率动态调节；默认关闭）')
 

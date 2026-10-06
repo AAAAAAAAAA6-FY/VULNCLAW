@@ -19,6 +19,27 @@ import vulnclaw.bootstrap  # noqa: F401  环境固化
 from vulnclaw.paths import PROJECT_ROOT  # noqa: F401  确保路径锚定加载
 
 
+def _profile_help_text() -> str:
+    """`--profile` 的 help 文案：**档位列表从 PROFILES 派生**，不手写。
+
+    ⚠️ 2026-10-07（"声明≠实际"家族）：此前 `cli.py` 与 `scan_main.py` 各自手写档位列表，
+    两处**都不完整**（都漏了 `budget`，`scan_main.py` 还多漏 `burp-led`）
+    ⇒ 用户照 `--help` 拼出的档位名会被 `get_profile()` fail-closed 抛 `ValueError`。
+    派生后新增档位自动出现，不会再漂移。
+
+    ⚠️ 别与 `SCAN_PROFILE`（strong/safe/aggressive）混淆—— 那是**另一条轴**，
+    见 `settings._apply_profile`；`safe` **不是**本 flag 的合法值。
+    """
+    from vulnclaw.core.scan_profiles import PROFILES
+
+    return (
+        f"扫描预算模式（{'/'.join(PROFILES)}）：收窄引擎集合与 payload 深度、"
+        "设定并发/超时/报告详细度；空=不启用（保持默认全量行为）。"
+        "burp-led=把通用 Web 审计交给 Burp Scanner，原生只跑专业车道（需 Burp 在线）。"
+        "⚠️ 此处不接受 safe（SCAN_PROFILE 轴的档位，不是本flag 的合法值）。"
+    )
+
+
 def _run_scan_main(argv: list[str]) -> None:
     """以旧参数风格执行 scan_main（保留原 argparse 全量行为）。"""
     sys.argv = [str(PROJECT_ROOT / "scan.py")] + argv
@@ -322,9 +343,13 @@ def main(argv: list[str] | None = None) -> None:
     scan_parser.add_argument(
         "--profile",
         default="",
-        help="扫描预算模式（fast/standard/deep/low-noise/oob/api/burp-led）：收窄引擎集合与 payload 深度、"
-             "设定并发/超时/报告详细度；空=不启用（保持默认全量行为）。burp-led=把通用 Web 审计交给"
-             "Burp Scanner，原生只跑专业车道（需 Burp 在线）。",
+        # ⚠️ 2026-10-07：档位列表改为**从 PROFILES 派生**，不再手写。
+        #   此前两处help 文本各自手写 ⇒ 都漏了 `budget`（scan_main.py 还多漏 `burp-led`），
+        #   即"声明≠实际"家族的又一例：用户按 --help 拼档位名会直接撞 ValueError。
+        #   派生后新增档位自动出现在 --help，杜绝再次漂移。
+        #   ⚠️ 别与 `SCAN_PROFILE`（strong/safe/aggressive，见 settings._apply_profile）
+        #     混淆—— 那是**另一条轴**，且 `safe` 不是本flag 的合法值。
+        help=_profile_help_text(),
     )
     scan_parser.add_argument(
         "--adaptive",

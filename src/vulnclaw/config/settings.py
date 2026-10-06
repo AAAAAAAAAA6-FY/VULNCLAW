@@ -914,6 +914,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _apply_profile(self):
+        # ⚠️ 2026-10-07：本函数属于 **SCAN_PROFILE 轴（strong/safe/aggressive）**，
+        # 与 CLI `--profile` 预算档（fast/standard/deep/low-noise/oob/api/budget/burp-led，
+        # 见 core/scan_profiles.py::PROFILES）**是两条同名不同物的轴**。
+        # ⇒ **`--profile safe` 不存在**（曾两次让人绕路）：本处的 "safe" 只能通过 env
+        #    `SCAN_PROFILE=safe` 达成。同名导致长期混淆，引用档位时务必先确认是哪条轴。
         # scan_profile=safe 时套用保守上限；strong/aggressive 保持默认（0=不限制=最强）
         if self.scan_profile == "safe":
             self.max_url_params = 30

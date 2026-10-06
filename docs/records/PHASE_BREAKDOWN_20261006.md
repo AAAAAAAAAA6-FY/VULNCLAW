@@ -177,10 +177,31 @@ M36_phases_always_listed_removed     未计时阶段不再列出
 **ON arm 45 分钟未完成**，说明本地靶标上的扫描本来就重。
 
 ⇒ **待验证项**（按优先级）：
-1. 用 `--profile safe` 或更小的靶标跑通一次，确认真实报告里有 `phase_breakdown`
+1. 用 `--profile low-noise` 或更小的靶标跑通一次，确认真实报告里有 `phase_breakdown`
+   >🔴 **2026-10-07 订正**：原文此处写 `--profile safe`，**该档位不存在**（写这一行的人
+   > 大概是被同名的 `SCAN_PROFILE=safe` 带偏了）。`--profile` 最轻档是 `low-noise`。
+   > 原文保留在上，仅档位名订正 —— 这条待办本身是对的，只是照抄会直接失败。
 2. 拿到 `unattributed_pct` 的真实数值 —— 它会直接回答
    「四阶段覆盖了多少、剩下多少仍未解释」
 3. 有了台账再重做那三项配置的 A/B（本次未做）
+
+> ✅ **2026-10-07 第1 项已完成**（第 2/3 项仍未做）。
+>
+> 配方（**不设任何 recon env**，靠档位上界即可收敛；`.env` 全程未改）：
+>
+> ```bash
+> ALLOWED_SCOPE=127.0.0.1 PROFILE_SCAN_TIMEOUT_S=120 PHASE_TIMEOUT_MIN_S=60 \
+> ./venv/Scripts/python.exe scan.py -t http://127.0.0.1:18997/ \
+>   --profile low-noise --max-tasks 3 --no-proxy --no-passive
+> ```
+>
+> 实测：`[deadline] recon 阶段预算 = 120s`（生产默认是 **1500s**），
+> 内层 `DEEP_RECON_TIMEOUT_S` 由 1200s 自动收到 60s；
+> 报告落盘 `_runtime_cache/reports/report_*18997*.json`，`performance.phase_breakdown` 有值。
+>
+> 这同时验证了 P1-2 的修复（见
+> `incidents/2026-10-07-recon-floor-inner-timeout-coupling.md`）：
+> **只压`RECON_BUDGET_FLOOR_S` 无效**（被 `max(inner+300)`顶回）这条也再次得到印证。
 
 ### ② 变异 36 条需重跑确认
 

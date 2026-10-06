@@ -134,6 +134,67 @@ class PhaseTimer:
         except (TypeError, ValueError) as exc:
             self._errors.append(f"add_call({name}): {exc}")
 
+    def absorb_phase_timings(self, phase_timings: object) -> int:
+        """把编排层 `orchestrator._phase_timings` 折算进四阶段。
+
+        2026-10-06 P0-3（非 DAG 路径三段埋点）：
+        `V100Orchestrator` **本来就**逐阶段记了真实耗时
+        （`_phase_timings['recon'|'scan'|'report'...]`，
+        由 `_record_coord_timing` / 各阶段 `_pt` 埋点写入），
+        但**没人把它喂进台账** ⇒ `recon`/`report` 恒为 0
+        ⇒ 端到端实测报告里 `unmeasured_phases` 含这两项。
+        ⇒ 这里做映射折算，**零额外计时开销**。
+
+        映射（编排阶段名 → 台账阶段名）：
+            ``recon``            → ``recon``
+            ``scan``/``taskgen``/``attack`` 等攻击段 → ``ai_orchestrate``
+            ``verify``           → ``verify``
+            ``report``           → ``report``
+
+        ⚠️ 编排层的 `scan` 段是"引擎执行"，与 `ai_orchestrate` 同义；
+           若两者同时存在，**取较大者**而非相加——
+           相加会把同一段时间**重复计入**（虚高覆盖率）。
+        """
+        if not isinstance(phase_timings, dict):
+            return 0
+        mapping = {
+            "recon": "recon",
+            "taskgen": "ai_orchestrate",
+            "scan": "ai_orchestrate",
+            "attack": "ai_orchestrate",
+            "chain_router": "ai_orchestrate",
+            "react_deep_dive": "ai_orchestrate",
+            "agent_coordinator": "ai_orchestrate",
+            "extras": "ai_orchestrate",
+            "fallback": "ai_orchestrate",
+            "verify": "verify",
+            "report": "report",
+        }
+        # 先按阶段聚合（多个编排阶段可能映射到同一台账阶段）
+        agg: Dict[str, float] = {}
+        counts: Dict[str, int] = {}
+        for name, secs in phase_timings.items():
+            phase = mapping.get(str(name))
+            if phase is None:
+                continue
+            try:
+                v = float(secs)
+            except (TypeError, ValueError):
+                continue
+            if v <= 0:
+                continue
+            if phase == "ai_orchestrate":
+                # 攻击段之间是串行/包含关系不确定 ⇒ 取最大，不相加（防重复计入）
+                agg[phase] = max(agg.get(phase, 0.0), v)
+            else:
+                agg[phase] = agg.get(phase, 0.0) + v
+            counts[phase] = counts.get(phase, 0) + 1
+        for phase, dur in agg.items():
+            self._durations[phase] = dur
+            # calls 至少为 1（该阶段确实被计时到了）
+            self._calls[phase] = max(self._calls.get(phase, 0), counts.get(phase, 0))
+        return len(agg)
+
     def absorb_dag_profile(self, dag_profile: object) -> int:
         """把 `report["dag_profile"]` 的**真实节点耗时**折算进各阶段。
 

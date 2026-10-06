@@ -685,12 +685,32 @@ async def _generate_report(self) -> Dict:
         # 429 限流、5xx、无响应），避免复核方把"没测到"误读成"没问题"。
         "unreachable_business_surfaces": unreachable_surfaces,
         "sigma_stats": sigma_stats,
+        # 2026-10-06（P0-3）：把编排层逐阶段耗时**写进报告**。
+        # 之前它只落在 metrics_*.json（另一个文件）⇒ scan_runner 的阶段台账
+        # 拿不到 ⇒ 非 DAG 路径 recon/verify/report 恒 0。
+        # 现在随报告一起落盘 ⇒ 台账可直接折算（零额外计时开销）。
+        "phase_timings": dict(getattr(self, "_phase_timings", {}) or {}),
         "performance": {
             "rate_limiter": rate_stats,
             "local_filter": filter_stats,
             "batch_processor": {"enabled": True, **batch_stats},
             "smart_queue": queue_stats,
-            "balancer": balancer_stats
+            "balancer": balancer_stats,
+            # 2026-10-06 P0（D2 越界）：越界剔除**必须进报告**。
+            # 静默丢弃 ⇒ 复核方读报告时以为"没有这类任务"⇒
+            # 与「✅ 已扫描而实际 0」同型（今天一整天在抓的形态）。
+            "scope_enforcement": {
+                "enabled": bool(getattr(self, "_d2_enabled", None)) or None,
+                "dropped": int(getattr(self, "_d2_dropped", 0) or 0),
+                "dropped_by_host": dict(getattr(self, "_d2_dropped_hosts", {}) or {}),
+                "authorized_targets": [str(x) for x in
+                                       (getattr(self, "_d2_authorized", None) or [])],
+                "allowed_scope": [str(x) for x in
+                                  (getattr(self, "_d2_scope_entries", None) or [])],
+                "note": ("ALLOWED_SCOPE 只是**上界**（最多只许碰这些域）；"
+                         "实际发包还需命中本轮**显式目标**。"
+                         "dropped>0 即表示有任务因越界被剔除（未发任何请求）"),
+            },
         },
         "summary": {
             "total_findings": len(self.findings),
