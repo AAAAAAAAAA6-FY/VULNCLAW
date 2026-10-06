@@ -41,6 +41,7 @@ RUNNER = ROOT / "src" / "vulnclaw" / "runners" / "code_audit_runner.py"
 HTTPX = ROOT / "src" / "vulnclaw" / "core" / "http_client.py"
 SETTINGS_CFG = ROOT / "src" / "vulnclaw" / "config" / "settings.py"
 ENV_EXAMPLE = ROOT / ".env.example"
+DEPSCAN = ROOT / "src" / "vulnclaw" / "code" / "dependency_scanner.py"
 TEST_FILE = "tests/test_env_selfcheck.py"
 
 VENV_PY = ROOT / "venv" / "Scripts" / "python.exe"
@@ -57,6 +58,7 @@ BACKUPS = {
     HTTPX: _TMP / "envmut_http_client.py",
     SETTINGS_CFG: _TMP / "envmut_settings_cfg.py",
     ENV_EXAMPLE: _TMP / "envmut_env_example",
+    DEPSCAN: _TMP / "envmut_depscan.py",
 }
 
 MUTATIONS = [
@@ -87,6 +89,42 @@ MUTATIONS = [
         GUARD,
         '    "torch": "本机无 NVIDIA GPU，训练/蒸馏路径属有意降级",\n',
         '    "torch_unused_mutation": "x",  # MUTATION: 理由被掏空\n',
+    ),
+    (
+        "M16_timeout_uses_getattr_fallback",
+        "把显式属性访问改回 getattr 兜底（项目守卫明令禁止）",
+        ROOT / "src" / "vulnclaw" / "code" / "dependency_scanner.py",
+        "            timeout = int(settings.dependency_scan_timeout_s or 300)",
+        '            timeout = int(getattr(settings, "dependency_scan_timeout_s", 0) or 300)',
+    ),
+    (
+        "M12_drop_pyproject_from_denylist",
+        "依赖白名单移除 pyproject.toml（现代项目又被打回结构性失效）",
+        ROOT / "src" / "vulnclaw" / "code" / "dependency_scanner.py",
+        '        "requirements.txt", "pyproject.toml", "uv.lock", "Pipfile",',
+        '        "requirements.txt", "Pipfile",',
+    ),
+    (
+        "M13_restore_bare_pip_audit_fallback",
+        "恢复 get_tool_path or 裸名（工具缺失又被静默吞）",
+        ROOT / "src" / "vulnclaw" / "code" / "dependency_scanner.py",
+        '        pip_audit = get_tool_path("pip-audit")\n',
+        '        pip_audit = get_tool_path("pip-audit") or "pip-audit"\n',
+    ),
+    (
+        "M14_drop_absolute_path",
+        "去掉绝对路径转换（pip-audit 在错误目录找文件）",
+        ROOT / "src" / "vulnclaw" / "code" / "dependency_scanner.py",
+        "            req_abs = req if os.path.isabs(req) else os.path.join(path, req)\n"
+        "            cmd = [pip_audit, \"-r\", req_abs, \"-f\", \"json\"]",
+        "            cmd = [pip_audit, \"-r\", req, \"-f\", \"json\"]  # MUTATION",
+    ),
+    (
+        "M15_hardcode_timeout_back_to_120",
+        "把 timeout 硬编码回 120s（静默截断）",
+        ROOT / "src" / "vulnclaw" / "code" / "dependency_scanner.py",
+        "    def __init__(self, timeout: int = 0):",
+        "    def __init__(self, timeout: int = 120):  # MUTATION",
     ),
     (
         "M9_safe_profile_loses_footprint_guard",
@@ -162,9 +200,26 @@ def _write(p: Path, text: str) -> None:
     p.write_bytes(body.replace("\n", nl).encode("utf-8"))
 
 
+#: 本脚本的变异会改`src/vulnclaw/{code,config,core}/`，
+#: 而**抓这些改动的守卫不只在本文件里**：
+#:   · tests/test_core_imports.py —— 禁 getattr 兜底、幽灵配置、死配置等
+#:   · tests/test_tool_governance.py —— 工具治理
+#:   · tests/test_tool_path_resolution.py —— get_tool_path（改 core/utils 时）
+#: ⚠️ 2026-10-06 实测踩坑：只跑 TEST_FILE 时，M16（改回 getattr 兜底）
+#:    **SURVIVED** —— 因为抓它的是 test_core_imports 里的棘轮守卫，
+#    根本没被执行到。⇒ 变异验证**必须覆盖所有相关守卫文件**，
+#    否则「SURVIVED」会被误读成"守卫无效"，而真相是"守卫没跑"。
+_GUARD_FILES = [
+    TEST_FILE,
+    "tests/test_core_imports.py",
+    "tests/test_tool_governance.py",
+    "tests/test_tool_path_resolution.py",
+]
+
+
 def run_tests() -> tuple[int, str]:
     proc = subprocess.run(
-        [str(VENV_PY), "-m", "pytest", TEST_FILE, "-q", "-p", "no:warnings", "--tb=no"],
+        [str(VENV_PY), "-m", "pytest", *_GUARD_FILES, "-q", "-p", "no:warnings", "--tb=no"],
         cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     return proc.returncode, (proc.stdout or "")[-1200:]

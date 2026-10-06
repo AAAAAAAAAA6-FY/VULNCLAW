@@ -743,6 +743,11 @@ class Settings(BaseSettings):
     engine_task_timeout_s: int = Field(90, alias="ENGINE_TASK_TIMEOUT_S")
     # 见 docs/records/incidents/2026-09-21-engine-task-timeout-hardcoded.md —— 完整性优先模式下实际值＝min(本值, 剩余预算÷剩余任务×3)：队列长时收敛保跑完、队列短时放宽保做透（用户"不想再扫不完整"）。
     engine_task_timeout_max_s: int = Field(240, alias="ENGINE_TASK_TIMEOUT_MAX_S")
+    # 2026-10-06：依赖扫描超时，此前**硬编码 120s**（DependencyScanner.__init__）。
+    # 实测 pip-audit 对 43 个已知漏洞的查询**超过 120s** ⇒ 触发 TimeoutError
+    # ⇒ 被吞成 `return []` ⇒ 报告上「依赖 CVE: 0」与"扫过没发现"无法区分。
+    # 与上面 ENGINE_TASK_TIMEOUT_S 同型（硬编码超时 ⇒ 静默截断结果）。
+    dependency_scan_timeout_s: int = Field(300, alias="DEPENDENCY_SCAN_TIMEOUT_S")
     # **完整性优先**总开关（2026-09-21）：开启后 ①scan 阶段预算按"全局剩余时间"兜底，
     # 不再被启动时的 pending 采样低估；②探测类阶段（extras/verify/agent_coordinator…）
     # 至少给 PHASE_TIMEOUT_MIN_S；③单任务超时自适应。目标：**一次跑完整个队列**。

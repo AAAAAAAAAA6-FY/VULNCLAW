@@ -796,3 +796,274 @@ def test_interactsh_must_stay_denied():
         "     ⇒ 卡死、一个目标请求都不发（2026-09-29 事故）。\n"
         "  项目自建 OOB 通道 core/oob_channel.py + webhook，不依赖它。"
     )
+
+
+# ============================================================
+# 契约 7：「工具/能力不可用」不得静默返回（2026-10-06 家族固化）
+# ============================================================
+#: 「不可用」的判定锚点。⚠️ 必须**收紧**：
+#:   早先用 (exist|path|enabled|...) 会命中 243 处，其中 242 处是
+#:   正常控制流（`if not cookie_file.exists(): return None`）⇒ 不可用。
+#:   只保留「工具/能力可用性」语义，命中降到 17 处（真缺口仅 1）。
+_UNAVAILABILITY_ANCHORS = (
+    "tool_available", "_AVAILABLE", "is_available", "which(", "find_spec",
+)
+
+
+def _iter_unavailable_silent_returns():
+    """找出「不可用 ⇒ 裸 return/pass 且块内无任何日志」的点。"""
+    hits = []
+    for f in (SRC).rglob("*.py"):
+        try:
+            text = f.read_text(encoding="utf-8", errors="ignore")
+            tree = ast.parse(text)
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.If):
+                continue
+            cond = ast.get_source_segment(text, node.test) or ""
+            if not any(k in cond for k in _UNAVAILABILITY_ANCHORS):
+                continue
+            seg = (ast.get_source_segment(text, node) or "").lower()
+            if any(k in seg for k in ("logger", "print(", "warn")):
+                continue          # 已有告警 ⇒ 合规
+            for stmt in node.body:
+                if isinstance(stmt, (ast.Return, ast.Pass)):
+                    # ⚠️ 必须用 as_posix()：Windows 上 str(Path) 产出
+                    #   `ai\core.py`（反斜杠），而 _KNOWN_OK 里写的是
+                    #   `ai/core.py` ⇒ 直接比会**全部不匹配** ⇒ 守卫误报
+                    #   一堆假缺口（2026-10-06 实测踩到）。
+                    hits.append(f"{f.relative_to(SRC).as_posix()}:{node.lineno}")
+                    break
+    return hits
+
+
+#: 已确认「有兜底机制 / 无害」的点 —— 不在守卫管辖范围。
+#: 每条都必须写明理由，否则本清单会变成垃圾桶（变异 M4 就是防这个）。
+_KNOWN_OK = {
+    # nmap/rustscan/EHole：recon.py 有 _port_scan_order 候选降级 + logger.debug，
+    # 且 project已有注释说明「禁止用 which 做门禁」，改用 tool_available。
+    "modules/recon.py",
+    # tool_registry._UNAVAILABLE_CAPS：治理层的显式不可用集合，
+    # 命中时上层会走「工具不可用」的既有流程。
+    "core/tool_registry.py",
+    # msf_rpc.is_available()：调用方显式先探测再调用，不存在隐式降级。
+    "deepsec/msf_rpc.py",
+    # report_generator 的 find_spec 分支：仅决定是否加PDF 页，不丢能力。
+    "core/report_generator.py",
+    # metrics/prometheus：监控非核心，且模块导入期已有提示。
+    "core_modules/metrics.py",
+    # code/graph.py：tree-sitter 缺失 ⇒ 调用图不可用，但入口有显式日志。
+    "code/graph.py",
+    # ai/core.py 的 *_AVAILABLE：AI 能力探测，缺能力时上层按无 AI 走。
+    "ai/core.py",
+    # core/impersonate.py:47 —— `impersonate_enabled()` 是**纯查询函数**
+    # （回答"能否伪装"），返回 False 就是**正确答案**，不是缺口。
+    # 真缺口形态是"该报结果时返回空且不告警"，与查询函数性质不同。
+    "core/impersonate.py",
+    # modules/collectors.py:155 —— 源码注释**明写**：
+    #   「失败/缺失/超时一律静默跳过，绝不打断主分析」
+    # 且 gitleaks 是 JS 密钥提取的**可选增强**（主链路不依赖）⇒ 有意设计。
+    "modules/collectors.py",
+}
+
+
+def test_unavailable_capability_never_returns_silently():
+    """⛔ 「工具/能力不可用」必须**说出来**，不得静默 return。
+
+    这是SAST 家族（配置层/工具层/路径层/流水线层/降级层）的**通用守卫**。
+    新引入的同族缺陷会被它自动抓住。
+
+    口径说明（为什么必须收紧）：
+      宽口径（`exist|path|enabled`）⇒ 243 处，其中 **242 处是正常控制流**
+      （如 `if not cookie_file.exists(): return None`）
+      ⇒ 那样的守卫会永远红 ⇒ 必被绕过。
+      收紧到「工具/能力可用性」锚点 ⇒ 17 处，逐个定性后只剩真缺口。
+    """
+    hits = [
+        h for h in _iter_unavailable_silent_returns()
+        if h.split(":")[0] not in _KNOWN_OK
+    ]
+    assert not hits, (
+        "以下位置「工具/能力不可用 ⇒ 静默 return」且块内无任何告警：\n"
+        + "\n".join(f"  - {h}" for h in hits)
+        + "\n\n⇒ 能力凭空消失、无人知晓（✅ 型静默失能）。\n"
+        "  修法：在该分支内加显式告警，或把它登记进 `_KNOWN_OK`"
+        "（并写明为何它不算缺口）。\n"
+        f"  已登记的合规点：{sorted(_KNOWN_OK)}"
+    )
+
+
+def test_known_ok_entries_have_reasons():
+    """`_KNOWN_OK` 每条都必须有理由注释 —— 防它变成"什么都往里塞"的垃圾桶。"""
+    for path in _KNOWN_OK:
+        assert (SRC / path).exists(), (
+            f"_KNOWN_OK 里的 {path} 已不存在 ⇒ 请重新评估该条是否仍合规"
+        )
+    # 理由写在测试文件的注释里，这里做最小存在性校验：
+    # 至少有 7 条，且每条对应的文件确实存在（上面已校验）
+    assert len(_KNOWN_OK) >= 7, f"_KNOWN_OK 条目过少：{len(_KNOWN_OK)}"
+
+
+# ============================================================
+# 契约 8：依赖扫描不得对现代Python 项目结构性失效（2026-10-06）
+# ============================================================
+def test_dependency_scanner_recognizes_pyproject():
+    """⛔ 依赖文件白名单必须含 `pyproject.toml`。
+
+    事故：`DEPENDENCY_FILES['python']` 此前是
+    `["requirements.txt", "Pipfile", ..., "setup.py"]` —— **没有 pyproject.toml**
+    ⇒ 凡是只用 pyproject 声明依赖的项目（现代主流形态，**含本项目自己**）
+    会被整条跳过 ⇒ **依赖 CVE 扫描结构性失效**，
+    而日志只打 `logger.debug`（默认看不见）⇒ 与「扫过、无漏洞」无法区分。
+    """
+    from vulnclaw.code.dependency_scanner import DEPENDENCY_FILES
+
+    py_files = DEPENDENCY_FILES.get("python", [])
+    assert "pyproject.toml" in py_files, (
+        f"依赖白名单缺 pyproject.toml：{py_files}\n"
+        "⇒ 只用 pyproject 声明依赖的项目会被整条跳过"
+        "（本项目自己就是这种形态）⇒ 依赖 CVE 扫描结构性失效。"
+    )
+    assert "requirements.txt" in py_files, "requirements.txt 不能被移除（传统形态仍需支持）"
+
+
+def test_dependency_scanner_reports_missing_pip_audit():
+    """⛔ pip-audit 不可用时必须 **warning**，且**不得回退到裸名**。
+
+    事故：原实现是 `get_tool_path("pip-audit") or "pip-audit"`
+    ⇒ 工具缺失时回退到裸名 ⇒ `create_subprocess_exec` 抛 `FileNotFoundError`
+    ⇒ 被 `_run_tool` 的 `except` 吞成 `return []`
+    ⇒ 报告上只显示「依赖 CVE: 0」，**与"扫过没发现"无法区分**。
+
+    而本机 pip-audit 只装在系统 Python（venv 里没有）
+    ⇒ 这条路径是**常态而非例外**。
+    """
+    import ast as _ast
+
+    src = (SRC / "code" / "dependency_scanner.py").read_text(encoding="utf-8")
+    tree = _ast.parse(src)
+
+    fn = next(
+        (n for n in _ast.walk(tree)
+         if isinstance(n, ast.AsyncFunctionDef) and n.name == "_scan_python"),
+        None,
+    )
+    assert fn is not None, "找不到 _scan_python（签名可能变了，守卫需同步）"
+    seg = _ast.get_source_segment(src, fn) or ""
+
+    # ⚠️ 必须用 **AST 判定**，不能用 `'or "pip-audit"' in seg` ——
+    #   2026-10-06 实测：修复后源码里**唯一**出现该字符串的地方
+    #   是我写的那行**解释历史缺陷的注释**
+    #   （`# 2026-10-06：原先是 get_tool_path(...) or "pip-audit",`）
+    #   ⇒ 文本匹配稳定假红。
+    #   真缺口形态是 `X = get_tool_path(...) or "pip-audit"` 这种
+    #   **BoolOp（or）表达式**，用 AST 精确识别。
+    has_bare_fallback = False
+    for sub in ast.walk(fn):
+        if (
+            isinstance(sub, ast.BoolOp)
+            and isinstance(sub.op, ast.Or)
+            and any(
+                isinstance(c, ast.Constant) and c.value == "pip-audit"
+                for c in sub.values
+            )
+        ):
+            has_bare_fallback = True
+            break
+    assert not has_bare_fallback, (
+        "`_scan_python` 仍在回退到裸名 `get_tool_path(...) or \"pip-audit\"`\n"
+        "⇒ 工具缺失时抛 FileNotFoundError 被吞成 []\n"
+        "⇒ 报告上「依赖 CVE: 0」与「扫过没发现」无法区分。"
+    )
+    assert "pip-audit 不可用" in seg, (
+        "`_scan_python` 缺「pip-audit 不可用 ⇒ 未执行」的显式告警"
+        " ⇒ 又一处✅ 型静默失能。"
+    )
+
+
+def test_pyproject_export_fallback_exists():
+    """⛔「只有 pyproject、无 lock」必须有回退路径。
+
+    `pip-audit --locked` 要求目录里真有 lock 文件，否则报
+    `no lockfiles found` ⇒ 只用 pyproject 的项目（现代主流形态）
+    仍然拿不到结果。
+    """
+    from vulnclaw.code.dependency_scanner import DependencyScanner
+
+    assert hasattr(DependencyScanner, "_export_pyproject_requirements"), (
+        "缺少 `_export_pyproject_requirements` 回退"
+        " ⇒ 「只有 pyproject、无 lock」的项目恒为 0 条依赖 CVE"
+    )
+    # 真跑一次导出，确认能用（本项目自己的 pyproject）
+    import tempfile
+    from pathlib import Path
+
+    out = DependencyScanner()._export_pyproject_requirements(str(ROOT))
+    try:
+        assert out, "对本项目自己的 pyproject.toml 导出失败"
+        body = Path(out).read_text(encoding="utf-8")
+        assert "aiohttp" in body, f"导出内容不含已知依赖：{body[:200]}"
+        assert ";" not in body, f"环境标记未被剥离：{body[:200]}"
+    finally:
+        if out:
+            Path(out).unlink(missing_ok=True)
+
+
+def test_dependency_scan_uses_absolute_path():
+    """⛔ pip-audit 的 `-r` 必须是**绝对路径**。
+
+    事故：`_scan_python` 传的是 `files` 里的**裸文件名**
+    （如 `"requirements.txt"`），而 `_run_tool` 的 `cwd` 参数是 `None`
+    ⇒ 子进程继承调用方 CWD（可能是项目根之外）
+    ⇒ pip-audit 报 `invalid requirements input: requirements.txt`
+    ⇒ returncode=1 且 stdout 为空 ⇒ 被当成"失败"吞成 `[]`
+    ⇒ 报告上「依赖 CVE: 0」与"根本没扫"完全一样。
+
+    实测（2026-10-06）：修前 0 条，修后 43 条（与 CLI 直连一致）。
+    """
+    import ast as _ast
+
+    src = (SRC / "code" / "dependency_scanner.py").read_text(encoding="utf-8")
+    tree = _ast.parse(src)
+    fn = next(
+        (n for n in _ast.walk(tree)
+         if isinstance(n, ast.AsyncFunctionDef) and n.name == "_scan_python"),
+        None,
+    )
+    assert fn is not None, "找不到 _scan_python"
+    seg = _ast.get_source_segment(src, fn) or ""
+    assert "req_abs" in seg and "os.path.isabs(req)" in seg, (
+        "`_scan_python` 未把 requirements 文件转成绝对路径。\n"
+        "  ⇒ 子进程在错误的工作目录找文件 ⇒ pip-audit 报 invalid input"
+        " ⇒ return [] ⇒ 报告上「依赖 CVE: 0」与「根本没扫」无法区分。"
+    )
+
+
+def test_dependency_scan_timeout_is_configurable():
+    """⛔ 依赖扫描超时必须**可配**，不得硬编码 120s。
+
+    实测：pip-audit 对 43 个已知漏洞的查询**超过 120s**
+    ⇒ 触发 TimeoutError ⇒ 被吞成 `return []`
+    ⇒ 又一处「扫了 0 条 vs 根本没扫」不可区分。
+
+    与 MEMORY 记录的 `ENGINE_TASK_TIMEOUT_S` 同型：
+    **硬编码超时 ⇒ 静默截断结果**。
+    """
+    from vulnclaw.code.dependency_scanner import DependencyScanner
+
+    # 默认构造应读配置（> 120）
+    assert DependencyScanner().timeout >= 300, (
+        f"默认 timeout = {DependencyScanner().timeout}s（应 >= 300）。\n"
+        "  实测 pip-audit 查 43 个漏洞超过 120s ⇒ 会被静默截断成 0 条。"
+    )
+    # 显式传参仍应生效
+    assert DependencyScanner(timeout=42).timeout == 42, "显式 timeout 未生效"
+
+    # 配置项必须存在
+    from vulnclaw.core.settings import settings
+
+    assert getattr(settings, "dependency_scan_timeout_s", None), (
+        "缺少 `dependency_scan_timeout_s` 配置项 ⇒ 超时无法按环境调整"
+    )
