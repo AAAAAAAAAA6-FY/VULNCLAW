@@ -1139,3 +1139,182 @@ def test_capability_sweep_self_check_is_robust():
     )
     # 自检失败必须以非 0 退出码收场
     assert "return 2" in src, "自检失败必须 return 2（结论不可信）"
+
+
+# ============================================================
+# 契约10：工具「真能跑」探针（_classify_probe）必须被守卫覆盖
+# ============================================================
+#: `scripts/tool_governance_audit.py::_classify_probe` 的 docstring 明写
+#: 「抽成纯函数，便于守卫直测」—— 但本轮（2026-10-06）实测发现
+#: **它至今没有任何测试引用**（`grep _classify_probe tests/` = 0 命中），
+#: 且 `--probe` **未接进 CI**。
+#:
+#: ⇒ 两层缺口叠加后果：工具可用性的判据本身可以**静默退化**
+#: （新增 `_BAD_MARKERS` 条目时没人发现、少判一个特征时没人发现），
+#: 而 CI 里根本没有这道门。
+#:
+#: 🔑 这一层正是今天 9 个真缺陷所在的层（配置/工具/路径/流水线），
+#:    **fixture 结构上抓不到**（fixture 通过替换 async_get 打桩 HTTP，
+#:    完全绕开工具解析与子进程调用）。
+
+
+def _load_governance_audit():
+    """以模块方式载入 tool_governance_audit（它是脚本，需绕过 __main__）。"""
+    import importlib.util
+
+    path = ROOT / "scripts" / "tool_governance_audit.py"
+    spec = importlib.util.spec_from_file_location("_gov_audit", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_classify_probe_detects_missing_dependency():
+    """⛔ 缺依赖 / 解释器崩溃的特征串必须判为 UNEXECUTABLE。
+
+    事故原型（2026-10-05，已修但**无测试保护**）：
+    `sqlmap` 解析到一个 `C://Users//...//bin//sqlmap.BAT`，
+    内容是 `python -m sqlmap`，而那个 python 是**另一个环境**
+    ⇒ 探针输出 `No module named sqlmap`
+    ⇒ 原 `_BAD_MARKERS` 里**没有** `no module named`
+    ⇒ 被判成 EXECUTABLE ⇒ **工具可用性假阳性**。
+
+    本机当前实测：`tool_governance_audit.py --probe`
+    正确报出 `sqlmap | UNEXECUTABLE` ⇒ 修复在位。
+    本条锁住它不再退化。
+    """
+    mod = _load_governance_audit()
+    assert mod._classify_probe(
+        "C://python.exe: No module named sqlmap"
+    ) == "UNEXECUTABLE", (
+        "`No module named` 未被判为 UNEXECUTABLE ⇒ 缺依赖的脚本包装"
+        " 会被误报为可用（工具可用性假阳性，2026-10-05 的真实缺陷形态）"
+    )
+
+
+def test_classify_probe_empty_output_is_unexecutable():
+    """⛔ 空输出 = UNEXECUTABLE（跑不起来不会有任何产出）。"""
+    mod = _load_governance_audit()
+    for blob in ("", "   ", "\n\t "):
+        assert mod._classify_probe(blob) == "UNEXECUTABLE", (
+            f"空输出 {blob!r} 应判 UNEXECUTABLE，实际 "
+            f"{mod._classify_probe(blob)!r} ⇒ 无输出的工具会被误报可用"
+        )
+
+
+def test_classify_probe_ignores_returncode_noise():
+    """⛔ 判定**不得**依赖 returncode —— 这是有意设计，必须锁住。
+
+    `-h` 在多数 CLI 上返回 1/2（用法提示），若按 rc 判会把**大量
+    能正常跑的工具**误判为不可用 ⇒ 那比起假阳性更糟
+    （会让人去"补"一个本来好好的工具）。
+
+    ⇒ 反向断言：输出是**正常用法提示**时，即便它来自 `rc!=0` 的场景，
+    也必须判 EXECUTABLE。
+    """
+    mod = _load_governance_audit()
+    usage_blobs = (
+        "flag provided but not defined: -version",      # ffuf / 多数 Go CLI
+        "Usage: sqlmapapi.py [options]",                # sqlmapapi
+        "httpx is a fast and multi-purpose HTTP toolkit",  # httpx -h
+        "Scanner for vulnerabilities in container images",  # trivy -h
+    )
+    for blob in usage_blobs:
+        assert mod._classify_probe(blob) == "EXECUTABLE", (
+            f"正常用法提示被判为 UNEXECUTABLE：{blob[:60]!r}\n"
+            "  ⇒ 守卫本身退化成「按输出关键字猜」，会误报大量可用工具"
+        )
+
+
+def test_bad_markers_cover_crash_signatures():
+    """⛔ `_BAD_MARKERS` 必须覆盖两类失败：启动失败 + 运行期崩溃。"""
+    mod = _load_governance_audit()
+    required = {
+        "启动失败": ("not a valid win32", "cannot execute", "permission denied"),
+        "缺依赖": ("no module named", "importerror", "modulenotfounderror"),
+        "崩溃": ("traceback (most recent call last)", "syntaxerror"),
+        "找不到": ("cannot find the file", "no such file", "command not found"),
+    }
+    table = tuple(m.lower() for m in mod._BAD_MARKERS)
+    missing = [
+        f"{grp}:{m}"
+        for grp, items in required.items()
+        for m in items
+        if m not in table
+    ]
+    assert not missing, (
+        f"_BAD_MARKERS 缺少特征串：{missing}\n"
+        "  ⇒ 缺依赖/崩溃型的工具包装会被判成可用"
+        "（2026-10-05 事故：sqlmap 因 `No module named` 未被识别）。"
+    )
+
+
+def test_probe_is_wired_into_ci():
+    """⛔ 工具健康探针必须接进 CI，否则判据退化无人知晓。
+
+    2026-10-06 实测：`grep tool_governance_audit .github/workflows/` = **0 命中**。
+    ⇒ 本地跑出 `PROBE_UNEXECUTABLE=1 ['sqlmap']`，CI 却完全不知情。
+    """
+    import re as _re
+
+    wf = ROOT / ".github" / "workflows"
+    assert wf.is_dir(), ".github/workflows 不存在 ⇒ 无法校验 CI 接线"
+    hits = [
+        f.name
+        for f in wf.glob("*.yml")
+        if "tool_governance_audit" in f.read_text(encoding="utf-8")
+    ]
+    assert hits, (
+        "CI 里没有任何 workflow 调用 tool_governance_audit\n"
+        "  ⇒ 工具「真能跑」这一层没有门禁，判据退化（如 _BAD_MARKERS 被改窄）"
+        " 不会让 CI 变红。\n"
+        "  修法：加一步 `python scripts/tool_governance_audit.py --probe`，"
+        "并对 PROBE_UNEXECUTABLE 非空时失败（例外需在脚本内显式豁免并写理由）。"
+    )
+    # 接了还不够，必须带 --probe（不带就是只查声明不查可执行性）
+    assert any(
+        "--probe" in (wf / h).read_text(encoding="utf-8") for h in hits
+    ), f"workflow {hits} 调用了审计脚本但**没带 --probe** ⇒ 等于没接"
+
+
+def test_tool_governance_audit_has_no_silent_arg_ignoring():
+    """⛔ CI 里调用的审计脚本**必须真的认那个参数**（否则步骤空转）。
+
+    事故（2026-10-06 本轮实测）：我在 CI 步骤里写
+    `tool_governance_audit.py --probe --report docs/reports/TOOL_GOVERNANCE.md`
+    ⇒ 脚本**没有 argparse**，只靠 `"--probe" in sys.argv` 判断
+    ⇒ `--report` 被**静默忽略**、退出码 0、**报告文件根本没生成**
+    ⇒ CI 步骤看起来在落盘，实际什么都没写
+    ⇒ 与今天修的「声明≠接线」同型：**参数名写错不会报错**。
+
+    本条改为断言「CI 里的命令行参数都能被脚本识别」——
+    优先用 `argparse`（未知参数会报错），若脚本仍是裸 `in sys.argv`
+    则要求 CI 不给它传它不认的参数。
+    """
+    import re as _re
+
+    src = (ROOT / "scripts" / "tool_governance_audit.py").read_text(encoding="utf-8")
+    uses_argparse = "argparse" in src
+    accepts = set(_re.findall(r'"(--[a-z-]+)"', src))
+
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    m = _re.search(
+        r"tool_governance_audit\.py((?:[^\n]|\\\\\n)*)", ci
+    )
+    assert m, "CI 里找不到 tool_governance_audit 调用"
+    called = set(_re.findall(r"(--[a-z-]+)", m.group(1)))
+    unknown = called - accepts
+    assert not unknown, (
+        f"CI 传给 tool_governance_audit.py 的参数它不认：{sorted(unknown)}\n"
+        f"  脚本实际只认：{sorted(accepts) or '（无--参数，靠裸 sys.argv）'}\n"
+        "  ⇒ 参数被静默忽略、退出码 0、报告没生成，"
+        "CI 步骤看起来在跑实际空转（声明≠接线，同型）。\n"
+        "  修法：给脚本加 argparse（未知参数会报错），"
+        "或 CI 只传它认的参数（落盘用 shell 重定向）。"
+    )
+    if not uses_argparse and unknown == set():
+        # 现状是裸 sys.argv：额外要求「不得传入任何参数」时要有 --probe
+        assert "--probe" in called, (
+            "tool_governance_audit.py 只能裸 sys.argv，"
+            "CI 必须显式传 --probe 才会有可执行性探针"
+        )

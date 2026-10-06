@@ -43,6 +43,8 @@ SETTINGS_CFG = ROOT / "src" / "vulnclaw" / "config" / "settings.py"
 ENV_EXAMPLE = ROOT / ".env.example"
 DEPSCAN = ROOT / "src" / "vulnclaw" / "code" / "dependency_scanner.py"
 SWEEP = ROOT / "scripts" / "capability_liveness_sweep.py"
+GOV_AUDIT = ROOT / "scripts" / "tool_governance_audit.py"
+CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 TEST_FILE = "tests/test_env_selfcheck.py"
 
 VENV_PY = ROOT / "venv" / "Scripts" / "python.exe"
@@ -61,6 +63,8 @@ BACKUPS = {
     ENV_EXAMPLE: _TMP / "envmut_env_example",
     DEPSCAN: _TMP / "envmut_depscan.py",
     SWEEP: _TMP / "envmut_sweep.py",
+    GOV_AUDIT: _TMP / "envmut_gov_audit.py",
+    CI_YML: _TMP / "envmut_ci.yml",
 }
 
 MUTATIONS = [
@@ -91,6 +95,34 @@ MUTATIONS = [
         GUARD,
         '    "torch": "本机无 NVIDIA GPU，训练/蒸馏路径属有意降级",\n',
         '    "torch_unused_mutation": "x",  # MUTATION: 理由被掏空\n',
+    ),
+    (
+        "M19_bad_markers_drop_no_module_named",
+        "_BAD_MARKERS 去掉 no module named（缺依赖又被判可用 = 2026-10-05 事故形态）",
+        ROOT / "scripts" / "tool_governance_audit.py",
+        '    "no module named", "modulenotfounderror", "importerror",',
+        '    "modulenotfounderror", "importerror",  # MUTATION',
+    ),
+    (
+        "M20_probe_removed_from_ci",
+        "CI 里去掉 --probe（工具可执行性探针形同没接）",
+        ROOT / ".github" / "workflows" / "ci.yml",
+        "          python scripts/tool_governance_audit.py --probe \\",
+        "          python scripts/tool_governance_audit.py  # MUTATION: 无 --probe",
+    ),
+    (
+        "M21_governance_audit_dropped_from_ci",
+        "CI 里整个删掉 tool_governance_audit 调用",
+        ROOT / ".github" / "workflows" / "ci.yml",
+        "      - name: Tool liveness probe gate (can it really run)",
+        "      - name: MUTATION: 工具探针步骤被删",
+    ),
+    (
+        "M22_ci_passes_unrecognized_arg",
+        "CI 给审计脚本传它不认的 --report（静默忽略 = 步骤空转）",
+        ROOT / ".github" / "workflows" / "ci.yml",
+        "          python scripts/tool_governance_audit.py --probe \\",
+        "          python scripts/tool_governance_audit.py --probe --report docs/x.md \\",
     ),
     (
         "M17_failopen_proven_without_evidence",
@@ -290,7 +322,9 @@ def main() -> int:
             #   拿 tomllib 能解析的 pyproject.toml 去 ast.parse ⇒ 必然报
             #   "cannot assign to expression"，被误判成 INVALID。
             try:
-                if target.suffix == ".py" and target.name == "capability_liveness_sweep.py":
+                if target.suffix in (".yml", ".yaml"):
+                    pass  # 纯文本
+                elif target.suffix == ".py" and target.name == "capability_liveness_sweep.py":
                     ast.parse(mutated)  # 语法层面必须有效
                 elif target.suffix in (".example",) or target.name == ".env.example":
                     pass  # 纯文本，无需语法校验

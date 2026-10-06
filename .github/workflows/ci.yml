@@ -100,6 +100,25 @@ jobs:
             --quiet \
             --report docs/reports/FIXTURE_HEALTH.md
 
+      - name: Tool liveness probe gate (can it really run)
+        # 工具「真能跑」探针。`tool_available()` 只解析路径、不保证跑得起来——
+        # 缺 DLL、架构不符、脚本型工具缺解释器，都要到真正调用时才炸
+        # （2026-10-05：sqlmap 解析到一个内容为 `python -m sqlmap` 的 .BAT，
+        #  而那个 python 是**另一个环境** ⇒ No module named sqlmap）。
+        #
+        # ⚠️ 刻意**不因PROBE_UNEXECUTABLE 非空就失败**：
+        #   本机/CI 上部分工具本就不装（Docker 沙箱、部分 Go 工具链…），
+        #   硬失败会让这道门永红 ⇒ 必被绕过 ⇒ 比没有门更糟
+        #   （同 MEMORY 铁律：有意禁用 ≠ 可补齐的缺口）。
+        #   本步只做两件事：① 真跑一遍并把结论落盘（人可审计）
+        #                        ② 判据退化（_BAD_MARKERS 被改窄）由 pytest 守卫抓，
+        #                           见 tests/test_env_selfcheck.py::test_bad_markers_cover_crash_signatures
+        #   ⚠️ 该脚本**没有落盘能力**（只认 `--probe`，无 --report 参数，
+        #     多传会被静默忽略 —— 实测 2026-10-06）⇒ 用 shell 重定向。
+        run: |
+          python scripts/tool_governance_audit.py --probe \
+            | tee docs/reports/TOOL_GOVERNANCE.md
+
       - name: Dataset metrics gate (real results v1)
         # 口径见 docs/DATASET_SPEC.md：environment_error/unknown 不进分母；
         # reproduction_rate 仅报告不设门禁（当前为 0）
