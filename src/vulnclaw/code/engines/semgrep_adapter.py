@@ -80,7 +80,25 @@ class SemgrepAdapter:
         rule_set = rules or self.config
         output_file = os.path.join(path, ".semgrep_results.json")
 
-        cmd = [semgrep, "scan", "--json", "--output", output_file]
+        # 2026-10-06 P0 修复：**必须**加 --no-git-ignore。
+        #
+        # 缺陷：原命令缺此flag ⇒ semgrep 默认只扫「git 跟踪的文件」。
+        # 而本项目 `RepoManager.clone_repo` 的默认落点是
+        #   `_runtime_cache/code_workspace/`（repo_manager.py:137）
+        # 正好被 `.gitignore` 第2 行 `_runtime_cache/` **整目录覆盖**。
+        # 两条主链路都受影响，且是**恒为 0**，不是"有时漏"：
+        #   dag/executor.py:713-724  clone_repo → SemgrepAdapter().scan(repo_path)
+        #   runners/code_audit_runner.py:190/238  同上
+        # semgrep 自己的stderr 会说：
+        #   "Scan was limited to files tracked by git" / "Targets scanned: 0"
+        # 而本适配器随后打的是「✅ 扫描完成: 0 个发现」
+        # ⇒ **看起来扫过了、实则全漏**，比打 ⚠️ 的静默失能危险一个量级。
+        #
+        # 另：不给 --no-git-ignore 时，目标若恰在 git 仓库内，
+        # 被 .gitignore 忽略的 vendored 依赖（vendor/ node_modules/）
+        # 也会一并漏掉。
+        cmd = [semgrep, "scan", "--json", "--output", output_file,
+               "--no-git-ignore"]
         if rule_set and rule_set != "auto":
             cmd.extend(["--config", rule_set])
         cmd.append(path)
@@ -106,7 +124,36 @@ class SemgrepAdapter:
             if os.path.exists(output_file):
                 raw = json.loads(open(output_file, "r", encoding="utf-8").read())
                 findings = self._normalize(raw)
-                logger.info(f"✅ [Semgrep] 扫描完成: {len(findings)} 个发现")
+
+                # 2026-10-06 P0 修复配套：**禁止「扫了 0 个文件」也打 ✅**。
+                # 「✅ 完成: 0 个发现」是自相矛盾的组合—— 读者无法区分
+                #   (a) 真的扫了 N 个文件、确实没发现问题（正常）
+                #   (b) 一个文件都没扫（目标被 gitignore / 路径写错 / 规则不适用）
+                # 而 (b) 是 P0 缺陷的表征。semgrep 的 `paths.scanned` 给了判据。
+                scanned = len(raw.get("paths", {}).get("scanned", []) or [])
+                skipped = len(raw.get("paths", {}).get("skipped", []) or [])
+                errs = raw.get("errors") or []
+                if scanned == 0 and not findings:
+                    logger.warning(
+                        f"⚠️ [Semgrep] **扫描了 0 个文件**（skipped={skipped}, "
+                        f"errors={len(errs)}）⇒ 结果不可信，不是「无漏洞」。\n"
+                        f"   目标：{path}\n"
+                        f"   常见原因：① 目标在 .gitignore 内且未加 --no-git-ignore"
+                        f"（本适配器已加，若仍为 0 请确认 semgrep 版本支持）"
+                        f" ② 路径不存在/为空 ③ 规则集不匹配该语言"
+                        f" ④ 目录内全是二进制/生成代码"
+                    )
+                elif errs:
+                    # 有文件被扫但同时有错误：结果**部分可信**，必须让人知道
+                    logger.warning(
+                        f"⚠️ [Semgrep] 扫描完成但有 {len(errs)} 个文件报错"
+                        f"（scanned={scanned}, skipped={skipped}）⇒ 结果可能不完整"
+                    )
+                else:
+                    logger.info(
+                        f"✅ [Semgrep] 扫描完成: {len(findings)} 个发现"
+                        f"（已扫 {scanned} 个文件）"
+                    )
                 return findings
             else:
                 logger.warning("⚠️ [Semgrep] 结果文件不存在")

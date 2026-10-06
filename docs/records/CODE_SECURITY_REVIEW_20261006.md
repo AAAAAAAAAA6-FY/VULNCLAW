@@ -135,19 +135,118 @@ cmd.append(path)
 `semgrep_adapter.py:109` 打的是 `✅ ... 0 个发现`，
 `_normalize` 对空 `results` 不会报错 ⇒ **完全静默**。
 
-### 4.4 修法（未实施，待派工）
+### 4.4 修法
+
+**已实施**，见第七节（含日志口径配套修复 + 5 项行为守卫 + 5/5 变异验证）。
 
 ```python
 # semgrep_adapter.py:83 附近
 cmd = [semgrep, "scan", "--json", "--output", output_file,
        "--no-git-ignore"]          # ← 补这一项
 ```
-并补一条守卫（用被 gitignore 的目录当fixture，断言能检出），
-否则下次重构又会把它删掉。
 
-> 顺带：`codeql_adapter.py` 需同样核验（CodeQL 对非 git 目录的行为不同），
-> 以及 `dependency_scanner.py` 的 `pip-audit` 是否也有接线问题
-> （本机 `pip-audit` 同样在系统 Python 里、venv 里没有）。
+> **CodeQL 已核验无此缺陷**（用 `--source-root` 传目录，不做 git 索引筛选），
+> 无需同款修复。详见 §7.3。
+
+---
+
+## 七、修复实施记录（2026-10-06 定级 P0，已完成）
+
+### 7.1 ⭐ 严重度升级：P1 → **P0-行为级**
+
+对面派工单要求先查的一件事，**实测确认成立且比预想更严重**：
+
+```
+RepoManager().workspace = C:\...\_runtime_cache\code_workspace
+$ git check-ignore -v  _runtime_cache/code_workspace/app.py
+.gitignore:2:_runtime_cache/   ← 整目录覆盖
+退出码 0
+```
+
+⚠️对面猜的是 `.gitignore` 里有 `_runtime_cache/target_repos/`，
+**实际是第 2 行 `_runtime_cache/` 整目录**——`code_workspace` 同样在覆盖范围内。
+
+**两条主链路都 100% 命中**（不是"有时漏"）：
+
+| 调用点 | 链路 |
+|---|---|
+| `dag/executor.py:713` → **718** | `clone_repo` → `SemgrepAdapter().scan(repo_path)`（同一 repo_path） |
+| `runners/code_audit_runner.py:190` → **234/238** | `clone_repo` → `SemgrepAdapter(config="auto")` |
+
+⇒ MCP `code.audit` / DAG `code_scan` **名义存在、实际恒为 0**。
+**P0-行为级**（不是 P1）。
+
+### 7.2 三件套实施
+
+**① 修代码**（`src/vulnclaw/code/engines/semgrep_adapter.py`）
+- `cmd` 加 `--no-git-ignore`，附完整根因注释
+- **配套日志口径修复**（对面方法论 ①）：用 `paths.scanned` 区分
+  「扫了 0 个文件」与「扫了 N 个文件但 0 发现」：
+  - 0 文件 ⇒ 打 `⚠️ 扫描了 0 个文件` + 列出 4 个常见原因，**不再打 ✅**
+  - 有文件但有 error ⇒ 打 `⚠️ 结果可能不完整`
+  - 正常 ⇒ 打 `✅ ... （已扫 N 个文件）`
+
+**② 行为守卫**（`tests/test_sast_clone_workspace_scan.py`，5 项）
+| 项 | 锁什么 |
+|---|---|
+| `test_clone_workspace_is_gitignored` | 落点必须被 ignore（**守卫自身失效检测**，无外部依赖永远执行） |
+| `test_semgrep_detects_vuln_in_clone_workspace` | ⭐主用例：clone 真实落点里的 SQLi 必须检出（**行为口径**，非 flag 存在性） |
+| `test_semgrep_normalized_fields_are_populated` | file/line/engine 不得为空 |
+| `test_zero_files_scanned_does_not_log_success` | 0 文件不得打 ✅ |
+| `test_real_scan_logs_success_with_file_count` | ✅ 必须带「已扫 N 个文件」计数（对照项，防"一律不打 ✅"） |
+
+**③ 变异验证**（`scripts/_mut_verify_sast_gitignore.py`）
+```
+M1_remove_no_git_ignore          去掉 --no-git-ignore          KILLED ✅
+M2_restore_success_log           恢复「✅ 0 个发现」            KILLED ✅
+M3_workspace_outside_gitignore   落点移出 gitignore             KILLED ✅
+M4_normalize_drops_fields        _normalize 丢 file 字段        KILLED ✅
+M5_no_file_count_in_log          ✅ 不带文件计数                 KILLED ✅
+                              有效变异 5/5 + 还原自检双绿
+```
+
+### 7.3 CodeQL 核验：**无同类缺陷**
+
+`codeql_adapter.py:113` 用 `--source-root=<dir>` 传目录，
+不做 git 索引筛选（`index` 命中 0）⇒ **不受本缺陷影响，无需同款修复**。
+
+---
+
+## 八、本轮方法论教训（三条，都是自己踩的）
+
+### 8.1 ⭐ 变异脚本会污染源码，且"还原自检"也可能骗人
+
+**两次**实测踩坑：
+1. 只靠外层 `finally` 还原 ⇒ 中途 `continue` 导致源码停在污染态
+   ⇒ 表现是「后续基线莫名变红」，白查一轮。
+2. 逐个变异后 `write_text(originals[...])` 仍不够——
+   连续变异不同文件时快照与写入交错，
+   **`# MUTATION: 不带文件计数` 竟留在源码里，而自检报绿**。
+
+⇒ 修法：① 每个变异后**立刻**还原，不依赖外层 `finally`；
+　　 ② 收尾做**文本还原 + 字节级比对**两轮；
+　　　 ③ 不一致时以**退出码 2** 收场，结论直接判不可信。
+
+### 8.2 `settings` 在导入期锁定，测试里改环境变量无效
+
+守卫初版用 `monkeypatch.setenv("ENABLE_SAST","1")`，
+日志却是 `[~] SAST 已关闭（ENABLE_SAST=0）` ⇒ **SAST 根本没跑**，
+4 项守卫全红。若当时不查日志，会误判成"修复无效"。
+
+⇒ 必须在 fixture 里**直接改 `settings.enable_sast` 属性**并还原。
+（与探针脚本 `_probe_sast_silent_loss.py` 踩的是同一个坑，两次都踩。）
+
+### 8.3 caplog 的 logger 名要用常量引用
+
+项目 logger 名实测为 `pentest_agent`（不是模块名，也不是 `vulnclaw`）。
+传错 ⇒ `caplog.records` 为空 ⇒ **「日志守卫」本身变成永远绿的假守卫**。
+
+⇒ `logger=PROJECT_LOGGER_NAME`（从 `vulnclaw.core.logger` 导入 `.name`），
+**不要硬编码字符串**。
+
+> 🔑 三条都指向同一件事：
+> **测试基础设施和被测代码一样会静默失能，必须自己也被断言。**
+
 
 ---
 
@@ -157,9 +256,14 @@ cmd = [semgrep, "scan", "--json", "--output", output_file,
 
 -✅ **同意**：APK 静态分析（Manifest 权限、证书校验、硬编码密钥提取）
   确实是**投入产出比最高**的补齐方向，且能复用 `code/` 现有架构。
-- ⚠️ **但**：如果按本报告 §2.1 的现状，**先补SAST 的接线问题**成本更低、
+- ⚠️ **但**：如果按本报告 §2.1 的现状，**先修SAST 的接线问题**成本更低、
   收益更直接 —— 已有1812 行代码 + 已装 semgrep，只差"让它能被找到"。
   **先接线、再扩域**，否则新写的移动端模块会重演同样的静默失能。
+
+> **2026-10-06 更新**：SAST 主链路缺陷（§4）已修复并定为 **P0**（§7），
+> 现已可正常检出。移动端仍可作为下一域，但优先级可下调——
+> 建议先做**环境自检守卫**（见 §六第2 条建议），
+> 把"工具装了但项目认为它没有"这个家族一次性堵住，再扩新域。
 
 ---
 
@@ -171,6 +275,49 @@ cmd = [semgrep, "scan", "--json", "--output", output_file,
    否则命中数虚高 3~4 个数量级（§三）。
 3. **文件数 7→ 8**（两个 `__init__.py`）。
 4. **新发现一条真实缺陷**：gitignore 目标被扫成 0 条却打印 ✅（§四），
-   建议列为 P1 —— 它让整个 SAST 在常见路径下静默漏报。
+   **已定为 P0 并修复**（§七）：`clone_repo` 默认落点被整目录覆盖，
+   两条主链路 100% 恒为 0。
 5. **优先级建议调整**：先修 SAST 接线（低成本、已有代码），
    再扩移动端（新领域）。理由见 §五。
+
+---
+
+## 九、对面两条方法论建议的落实情况
+
+### 9.1 「✅ 型静默失能」比「⚠️ 型」危险一个量级 —— **已落进代码**
+
+采纳，并按建议实现了「产出计数」判据（§7.2 ①）：
+
+| 场景 | 修复前 | 修复后 |
+|---|---|---|
+| 扫了 0 个文件 | `✅ 扫描完成: 0 个发现` | `⚠️ **扫描了 0 个文件**（skipped=N, errors=M）⇒ 结果不可信` + 4 个常见原因 |
+| 有文件但有解析错误 | 无任何提示 | `⚠️ 扫描完成但有 N 个文件报错 ⇒ 结果可能不完整` |
+| 正常 0 发现 | `✅ 0 个发现`（与上者混淆） | `✅ 0 个发现（已扫 N 个文件）` |
+
+判据用 semgrep 的 `paths.scanned` / `paths.skipped` / `errors`，
+并配M2/M5 两个变异确保**不会回退成"一律不打 ✅"**或"回到自相矛盾口径"。
+
+### 9.2 「环境自检」守卫 —— **建议采纳，但本轮未做，理由如下**
+
+对面建议：断言"声明了可选能力的工具/依赖，要么可用、要么**明确报告不可用**"，
+一次性堵住整个家族（PyJWT / semgrep / pip-audit 都属此类）。
+
+**同意方向，但要注意一个陷阱**：若写成"缺工具就 fail"，
+则**本机（Docker/Vulhub 不可用、web.archive.org 不可达、无 GPU）
+与所有开发机都会红** ⇒ 守卫会变成噪声而被忽略，
+这正是 `TOOL_DENYLIST` 那类"有意降级"被误当成缺口的后果。
+
+建议的落地形态（**待派工**）：
+1. 只对**「已声明为可选能力 + 被主链路引用」**的工具做断言
+   （如 semgrep/codeql），不管DENYLIST 里那些有意禁用的；
+2. 判定分三档并**显式落档**：
+   - 可用 ⇒ 正常执行
+   - 不可用 ⇒ **必须在扫描报告里列出"因缺 X 未执行的检查项"**
+     （关键不是让测试红，而是让**报告**说清）
+3. 本机已确认 semgrep 装在系统 Python 而项目 venv/PATH 没有 ——
+   若要真正启用，需先决定它是**依赖**（进 `full` 段）还是**外部工具**
+   （进 `tool_directory.yaml`）。这是**产品决策**，不宜由AI单方面定。
+
+> 🔑 这一点也呼应MEMORY 里的既有铁律：
+> **「有意禁用」与「可补齐的缺口」必须分开判**，
+> 否则就会造出一个永红的守卫逼人绕过它。
