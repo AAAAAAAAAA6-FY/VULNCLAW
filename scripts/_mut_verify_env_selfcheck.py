@@ -45,6 +45,8 @@ DEPSCAN = ROOT / "src" / "vulnclaw" / "code" / "dependency_scanner.py"
 SWEEP = ROOT / "scripts" / "capability_liveness_sweep.py"
 GOV_AUDIT = ROOT / "scripts" / "tool_governance_audit.py"
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
+AB_SCRIPT = ROOT / "scripts" / "authorized_target_ab_compare.py"
+UTILS = ROOT / "src" / "vulnclaw" / "core" / "utils.py"
 TEST_FILE = "tests/test_env_selfcheck.py"
 
 VENV_PY = ROOT / "venv" / "Scripts" / "python.exe"
@@ -65,6 +67,8 @@ BACKUPS = {
     SWEEP: _TMP / "envmut_sweep.py",
     GOV_AUDIT: _TMP / "envmut_gov_audit.py",
     CI_YML: _TMP / "envmut_ci.yml",
+    AB_SCRIPT: _TMP / "envmut_ab.py",
+    UTILS: _TMP / "envmut_utils.py",
 }
 
 MUTATIONS = [
@@ -95,6 +99,73 @@ MUTATIONS = [
         GUARD,
         '    "torch": "本机无 NVIDIA GPU，训练/蒸馏路径属有意降级",\n',
         '    "torch_unused_mutation": "x",  # MUTATION: 理由被掏空\n',
+    ),
+    (
+        "M27_archive_roll_drops_files_arg",
+        "归档轮转漏传 files（P0 事故根因回归：单轮可涨 121GB）",
+        UTILS,
+        "        _roll_if_oversize(target, files)",
+        "        _roll_if_oversize(target)  # MUTATION: 漏传 files",
+    ),
+    (
+        "M28_archive_oversize_back_to_info",
+        "轮转告警退回 logger.info（默认不可见 = 静默撑爆）",
+        UTILS,
+        "            logger.warning(\n"
+        "                \"⚠️ [归档轮转] %s 超 %dMB（现有 %d 字节 + 待追加 %d 字节）\"",
+        "            logger.info(  # MUTATION: 退回 INFO 默认看不见\n"
+        "                \"[归档轮转] %s 超 %dMB（现有 %d 字节 + 待追加 %d 字节）\"",
+    ),
+    (
+        "M29_prune_rolls_deletes_oversize",
+        "轮转包超预算即删（实测会连带丢整批数据）",
+        UTILS,
+        "        for r in survivors:\n            try:\n                if os.path.getsize(r) > max_bytes:\n                    logger.warning(\n",
+        "        for r in survivors:\n            try:\n                if os.path.getsize(r) > max_bytes:\n                    os.remove(r)  # MUTATION: 删了就丢数据\n                    logger.warning(\n",
+    ),
+    (
+        "M30_drop_post_append_budget_check",
+        "去掉追加后的预算核对（兜底消失）",
+        UTILS,
+        "            _enforce_archive_budget(target)",
+        "            pass  # MUTATION: 无追加后核对",
+    ),
+    (
+        "M31_archive_failure_back_to_silent",
+        "归档失败退回except: pass（计数说已归档、数据其实丢了）",
+        UTILS,
+        "            _enforce_archive_budget(target)\n"
+        "        except Exception as exc:  # noqa: BLE001",
+        "            pass  # MUTATION: 无预算核对\n"
+        "        except Exception:  # noqa: BLE001  # MUTATION: 退回静默",
+    ),
+    (
+        "M23_ab_back_to_global_latest_report",
+        "A/B 脚本改回「全局最新报告」（两个 arm 串号）",
+        AB_SCRIPT,
+        "        new_files = [p for p in rp.glob(\"report_*.json\") if p.name not in before]",
+        "        new_files = sorted(rp.glob(\"report_*.json\"), key=lambda x: x.stat().st_mtime)  # MUTATION",
+    ),
+    (
+        "M24_ab_drop_snapshot",
+        "A/B 脚本去掉报告目录快照（无法绑定 arm）",
+        AB_SCRIPT,
+        "    before = {p.name for p in rp.glob(\"report_*.json\")} if rp.is_dir() else set()",
+        "    before = set()  # MUTATION: 无快照",
+    ),
+    (
+        "M25_ab_server_back_to_single_thread",
+        "A/B 靶标服务改回单线程 TCPServer（41KB traceback 回归）",
+        AB_SCRIPT,
+        "class _QuietTCPServer(socketserver.ThreadingTCPServer):",
+        "class _QuietTCPServer(socketserver.TCPServer):  # MUTATION",
+    ),
+    (
+        "M26_ab_server_silence_all_errors",
+        "A/B 靶标服务静默**所有**异常（真实故障也被藏）",
+        AB_SCRIPT,
+        "        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):\n            return",
+        "        return  # MUTATION: 全静默",
     ),
     (
         "M19_bad_markers_drop_no_module_named",
@@ -260,6 +331,7 @@ def _write(p: Path, text: str) -> None:
 _GUARD_FILES = [
     TEST_FILE,
     "tests/test_core_imports.py",
+    "tests/test_archive_budget.py",
     "tests/test_tool_governance.py",
     "tests/test_tool_path_resolution.py",
 ]

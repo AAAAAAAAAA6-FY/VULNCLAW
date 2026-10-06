@@ -1750,9 +1750,18 @@ def compact_runtime_artifacts(junk_max_age_h: float = 2.0,
                     os.remove(old)
                 except OSError:
                     pass
-            logger.info(
-                "🧹 [归档轮转] %s 超 %dMB → 打包 %s（轮转包保留最近 %d 个）",
-                b, int(_max_mb), os.path.basename(zpath), keep,
+            # 🔴 2026-10-06 P0：**INFO → WARNING**。
+            # 今天整个磁盘撑爆事故里，"归档在长大/在轮转"这件事
+            # 只打过 INFO ⇒ 默认日志级别下**完全不可见**
+            # ⇒ 用户看到的是「C 盘突然满了」，而不是「归档超限了」。
+            # 与"✅ 型静默失能"同族：跑过了、没报错、但没人知道。
+            logger.warning(
+                "⚠️ [归档轮转] %s 超 %dMB（现有 %d 字节 + 待追加 %d 字节）"
+                "→ 打包 %s（轮转包保留最近 %d 个）。\n"
+                "   若频繁触发，说明单轮产出的过程文件过大，"
+                "请检查是否有异常响应（如 429/失败）被大量归档。",
+                b, int(_max_mb), _cur, _add,
+                os.path.basename(zpath), keep,
             )
         except Exception:  # noqa: BLE001
             pass
@@ -1796,7 +1805,15 @@ def compact_runtime_artifacts(junk_max_age_h: float = 2.0,
         """
         if not files:
             return
-        _roll_if_oversize(target)
+        # 🔴 2026-10-06 P0：**必须把 files 传进去**。
+        # 原实现是 `_roll_if_oversize(target)`（files 缺省 = ()）⇒
+        #   轮转判据里 `_add = 0` ⇒ 变成「**现有归档体积 + 0 > 256MB**」
+        #   ⇒ 只看追加**之前**的体积。
+        # 后果（实测）：一次扫描就能把 `persistence/archive.zip`
+        #   从 0 涨到 **121 GB**（C 盘 0 GB → 121.3 GB，磁盘被撑爆）。
+        #   追加**之后**没有任何再检查 ⇒ 阈值形同虚设。
+        # 判定依据见 docs/records/RUNTIME_ARCHIVE_BLOWUP_20261006.md
+        _roll_if_oversize(target, files)
         try:
             if dry_run:
                 for _p in files:
@@ -1816,6 +1833,132 @@ def compact_runtime_artifacts(junk_max_age_h: float = 2.0,
             for p in files:
                 if os.path.basename(p) in names:
                     _rm(p, key)
+
+            # 🔴 2026-10-06 P0：**追加后再检查一次**。
+            # 只在追加前检查是不够的 —— 判据里的「现有体积 + 待追加体积」
+            # 依赖 files 列表，异常路径下仍可能超出。
+            # 这一道把「静默长到撑爆磁盘」变成「立刻可见」。
+            _enforce_archive_budget(target)
+        except Exception as exc:  # noqa: BLE001
+            # 🔴 2026-10-06：原先是 `except Exception: pass` —— **完全静默**。
+            # 实测症状（2026-10-06）：`out[key] += 1` 已把计数 +3、
+            # 源文件也被 `_rm` 删了 3 个，但 **archive.zip 根本没生成**
+            # ⇒ 报告/计数说"已归档"，实际**过程数据丢失**且日志无任何痕迹。
+            # 这与「✅ 型静默失能」同族：跑过了、没报错、数据没了。
+            # ⇒ 必须可见。注意保留"不阻断扫描"的原语义（只告警，不抛）。
+            logger.warning(
+                "⚠️ [归档失败] %s 写入异常（%s: %s）"
+                "⇒ 本批 %d 个文件的归档**未完成**。\n"
+                "   注意：源文件可能已被删除（先写后删的顺序保证了这点），"
+                "即这批过程数据可能**已丢失**。",
+                os.path.basename(target), type(exc).__name__, exc, len(files),
+            )
+
+    def _prune_rolls_by_budget(d: str, stem: str, keep: int,
+                               max_bytes: float, max_mb: float) -> None:
+        """轮转包体积预算：按 mtime 保留最近 `keep` 个，其余删除；
+        **留下的每一个也要逐个核对体积**，超限即删。
+
+        为什么「保留 N 个」不够（2026-10-06 实测）：
+        `keep=1` 时轮转包是唯一一份，而它是**已超限内容的原样打包**
+        ⇒ 体积与超限内容同量级（实测 128 B > 8 B 预算）
+        ⇒ 轮转只是把大文件换了个名字，磁盘压力一点没降。
+
+        🔑 语义说明：**这里会丢历史**（超预算的旧轮转包被删）。
+        与 `compact_runtime_artifacts` 的"无损合并"承诺冲突，
+        但**磁盘写满是更硬的约束** —— 无界增长会让整台机器不可用。
+        保留 `keep` 个最新轮转包，其余以磁盘可用性为优先。
+        """
+        rolls = sorted(_glob.glob(os.path.join(d, "%s.*.zip" % stem)),
+                       key=os.path.getmtime)
+        survivors = rolls[-(keep if keep > 0 else len(rolls)):] if keep > 0 else []
+        for r in [x for x in rolls if x not in survivors]:
+            try:
+                os.remove(r)
+            except OSError:
+                pass
+        # 🔴 2026-10-06 **实测踩坑后改**：这里**不删**超预算的轮转包。
+        # 原实现"超预算即删"，实测症状（2026-10-06）：
+        #   预算 8 KB + 单轮归档 57 KB ⇒ 刚写好的 archive.zip 被轮转成包
+        #   ⇒ 该包又超预算被删 ⇒ 主文件已remove ⇒ **这批数据彻底消失**，
+        #   而计数仍显示 `persistence_merged: 3`（源文件也已删）
+        #   ⇒ 报告说"已归档 3 个"，实际**一个都没留下**。
+        #
+        # ⇒ 原则：**「不丢数据」优先于「不超预算」**。
+        #   磁盘超限是"资源紧张"，数据丢失是"不可恢复"——
+        #   前者可通过清理别处缓解，后者不可逆。
+        #   超预算时只**告警**，让用户/上层决定怎么处理。
+        for r in survivors:
+            try:
+                if os.path.getsize(r) > max_bytes:
+                    logger.warning(
+                        "⚠️ [归档超限] 轮转包 %s（%.1f MB / %d 字节）"
+                        " 超过预算 %d MB（%d 字节）。\n"
+                        "   **保留而不删除** —— 丢数据不可恢复，"
+                        "磁盘紧张可通过清理其他文件缓解。\n"
+                        "   若频繁出现，说明单轮产出过大，需调"
+                        "RUNTIME_ROLL_MAX_MB 或排查异常响应（如 429）。",
+                        os.path.basename(r), os.path.getsize(r) / 1048576.0,
+                        os.path.getsize(r), int(max_mb), max_bytes,
+                    )
+            except OSError:
+                pass
+
+    def _enforce_archive_budget(target: str) -> None:
+        """追加后强制执行归档体积预算；超限则立刻轮转 + 打 WARNING。
+
+        🔴 为什么必须"追加后再查"（2026-10-06 实测事故）：
+        `RUNTIME_ROLL_MAX_MB=256` 这个阈值**一直存在**、配置也正确，
+        但因调用方漏传 `files` ⇒ 判据里「待追加体积」恒为 0
+        ⇒ 归档能从 0 单轮涨到 121 GB 而**没有任何告警**。
+        ⇒ 光有阈值不够，必须有**事后强制检查 + 可见告警**。
+
+        与 `_roll_if_oversize` 的分工：
+          · `_roll_if_oversize`：**追加前**按「现有 + 待追加」预判（省一次重打包）
+          · `_enforce_archive_budget`：**追加后**核对实际结果（兜底，不可省）
+
+        告警级别用 WARNING 而非 INFO —— 今天整个事故里
+        「归档在长大」这件事只打过 INFO，默认看不见。
+        """
+        if dry_run or not target or not os.path.isfile(target):
+            return
+        try:
+            _max_mb = float(settings.runtime_roll_max_mb or 0)
+            if _max_mb <= 0:
+                return
+            _max_bytes = _max_mb * 1048576
+            _size = os.path.getsize(target)
+            if _size <= _max_bytes:
+                return
+            # 超限：立刻轮转（把当前内容打包并移走），使主文件归零
+            d, b = os.path.split(target)
+            stem = os.path.splitext(b)[0]
+            zpath = os.path.join(
+                d, "%s.%s.zip" % (stem, time.strftime("%Y%m%d_%H%M%S"))
+            )
+            with _zip.ZipFile(zpath, "w", _zip.ZIP_DEFLATED) as z:
+                z.write(target, b)
+            os.remove(target)
+            # 🔴 2026-10-06：轮转包**自身也要有预算**。
+            # 实测（被守卫 test_archive_never_exceeds_budget_end_to_end 抓到）：
+            #   keep=1 时轮转包是唯一一份，而它是「已超限内容」的原样打包
+            #   ⇒ 体积与超限内容同量级（实测 128 B > 8 B 预算）
+            #   ⇒ 只清「保留几个」不查「每个多大」⇒ 轮转只是把大文件换了名字。
+            _prune_rolls_by_budget(d, stem,
+                                   int(settings.runtime_roll_keep or 0),
+                                   _max_bytes, _max_mb)
+            # ⚠️ 用「原始字节数」而不是 %.1f MB：
+            #   实测2026-10-06，预算压到 1KB 验证时 %.1f MB 输出
+            #   「实测 0.0 MB > 预算 0 MB」—— **两个 0，谁都看不出超了多少**。
+            #   超限告警的价值在于「超出多少」，单位不能把它抹成 0。
+            logger.warning(
+                "⚠️ [归档超限] %s 实测 %.1f MB（%d 字节）> 预算 %d MB（%d 字节）"
+                "⇒ 已轮转（保留最近 %d 个）。\n"
+                "   若频繁触发，说明单轮产出的过程文件过大，"
+                "请检查是否有异常响应（如 429/失败）被大量归档。",
+                b, _size / 1048576.0, _size, int(_max_mb),
+                _max_bytes, keep,
+            )
         except Exception:  # noqa: BLE001
             pass
 

@@ -85,8 +85,48 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _start_http() -> tuple[socketserver.TCPServer, int]:
-    srv = socketserver.TCPServer(("127.0.0.1", 0), _QuietHandler)
+class _QuietTCPServer(socketserver.ThreadingTCPServer):
+    """Threading + 静默良性断连（2026-10-06 修）。
+
+    🔴 原用`socketserver.TCPServer`（**单线程**），扫描器并发探测时
+    请求排队 → 客户端超时先断开 → 服务端 `handle_error` 把
+    `ConnectionResetError` / `BrokenPipeError` 打成traceback
+    ⇒ 单次实验刷出 **41 KB** 无用日志，且淹没真实输出。
+
+    两处都要改：
+    ① Threading ⇒ 并发探测不会互相阻塞（也更接近真实靶标）
+    ② `handle_error` 静默**良性**断连；非良性异常仍要打
+       （全静默会把真实故障也藏起来 —— 那是另一种失能）。
+    """
+
+    daemon_threads = True
+    allow_reuse_address = True
+
+    #: 客户端主动断开属正常现象（扫描器超时后不等响应）。
+    #: 这些 errno 不值得打 traceback。
+    _BENIGN_ERRNOS = {
+        10054,  # WSAECONNRESET - Windows: 对端强制关闭
+        10053,  # WSAECONNABORTED
+        32,     # EPIPE  - Unix: 管道已关闭
+        54,     # ECONNRESET (BSD/macOS)
+        104,    # ECONNRESET (Linux)
+    }
+
+    def handle_error(self, request, client_address):  # noqa: D102
+        import errno as _errno
+        import sys as _sys
+
+        exc = _sys.exc_info()[1]
+        eno = getattr(exc, "errno", None)
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            return
+        if eno in self._BENIGN_ERRNOS:
+            return
+        super().handle_error(request, client_address)
+
+
+def _start_http() -> tuple[socketserver.ThreadingTCPServer, int]:
+    srv = _QuietTCPServer(("127.0.0.1", 0), _QuietHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     return srv, srv.server_address[1]
 
@@ -118,6 +158,16 @@ def _run_scan(target: str, on: bool, extra_env: dict, timeout: int) -> dict:
 
     cmd = [str(PY), str(ROOT / "scan.py"), "scan", "-t", target,
            "--profile", "fast", "--no-proxy"]
+
+    # 2026-10-06 修「报告串号」缺陷：扫描**前后**各拍一次报告目录快照，
+    # 本 arm 结束后新增的 report_*.json 才是它自己的产出。
+    # ⚠️ 原实现是 `_extract` 里 `sorted(glob, key=mtime)[-1]`（全局最新）
+    #    ⇒ **两个 arm 会拿到同一份报告** ⇒ 对比数字完全失真。
+    #    本次实验恰好没出错，是因为 ON arm 超时、只生成 1 份报告
+    #    ⇒ 这是「运气好」，不是「设计对」。
+    rp = ROOT / "_runtime_cache" / "reports"
+    before = {p.name for p in rp.glob("report_*.json")} if rp.is_dir() else set()
+
     t0 = time.time()
     try:
         proc = subprocess.run(cmd, cwd=str(ROOT), env=env, capture_output=True,
@@ -128,11 +178,24 @@ def _run_scan(target: str, on: bool, extra_env: dict, timeout: int) -> dict:
         out = ((exc.stdout or b"").decode("utf-8", "replace")
                if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
         rc = -1
-    return {"exit": rc, "seconds": round(time.time() - t0, 1), "out": out}
+
+    # 取本次新增的报告（按 mtime 排序取最新一份）
+    produced: str | None = None
+    if rp.is_dir():
+        new_files = [p for p in rp.glob("report_*.json") if p.name not in before]
+        if new_files:
+            produced = str(max(new_files, key=lambda x: x.stat().st_mtime))
+    return {"exit": rc, "seconds": round(time.time() - t0, 1), "out": out,
+            "report": produced}
 
 
-def _extract(out: str) -> dict:
-    """从扫描输出里抽三项指标。抽不到就如实标 None，**不猜**。"""
+def _extract(out: str, report: str | None = None) -> dict:
+    """从扫描输出里抽三项指标。抽不到就如实标 None，**不猜**。
+
+    `report` 必须是**该 arm 自己产出的报告路径**（由 `_run_scan` 的
+    前后快照算出）。传 None 时**不猜、不回退到"最新一份"** ——
+    串号会让对比结论完全失真，宁可留 None。
+    """
     res = {"findings": None, "requests": None}
     for line in out.splitlines():
         low = line.lower()
@@ -145,18 +208,18 @@ def _extract(out: str) -> dict:
             if digits:
                 res["requests"] = int(digits[0])
     res["report_json"] = None
-    rp = ROOT / "_runtime_cache" / "reports"
-    if rp.is_dir():
-        cands = sorted(rp.glob("report_*.json"), key=lambda p: p.stat().st_mtime)
-        if cands:
-            try:
-                data = json.loads(cands[-1].read_text(encoding="utf-8", errors="replace"))
-                for key in ("vulnerabilities", "findings", "results"):
-                    if isinstance(data.get(key), list):
-                        res["report_json"] = len(data[key])
-                        break
-            except Exception:  # noqa: BLE001
-                pass
+    res["report_name"] = None
+    if report:
+        rp = Path(report)
+        res["report_name"] = rp.name
+        try:
+            data = json.loads(rp.read_text(encoding="utf-8", errors="replace"))
+            for key in ("vulnerabilities", "findings", "results"):
+                if isinstance(data.get(key), list):
+                    res["report_json"] = len(data[key])
+                    break
+        except Exception:  # noqa: BLE001 - 报告损坏/不存在时如实留 None
+            pass
     return res
 
 
@@ -194,7 +257,8 @@ def main() -> int:
         on = _run_scan(target, True, {}, args.timeout)
         print(f"      exit={on['exit']}  耗时={on['seconds']}s")
 
-        mo, mn = _extract(off["out"]), _extract(on["out"])
+        mo = _extract(off["out"], off.get("report"))
+        mn = _extract(on["out"], on.get("report"))
         rows = [
             ("finding 数", mo["findings"], mn["findings"]),
             ("报告 JSON 条数", mo["report_json"], mn["report_json"]),

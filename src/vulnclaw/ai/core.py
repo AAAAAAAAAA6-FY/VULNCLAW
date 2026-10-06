@@ -1066,11 +1066,24 @@ class LLMClient:
                     except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         audit_suppressed()
 
-                    # 2026-10-05：原先这里是写死的 `await asyncio.sleep(2)`。
-                    # 按真实报告口径（单次扫描 1254 次调用）≈ **42 分钟人为延迟**，
-                    # 而限流本就由 rate limiter 负责 ⇒ 改为可配置间隔。
+                    # 2026-10-05：原先这里是写死的 `await asyncio.sleep(2)`，
+                    # 改为可配置间隔（限流本就由 rate limiter 负责）。
                     # **默认值仍是 2.0，行为不变**；提速请在 .env 下调
                     # `AI_CALL_MIN_INTERVAL_S`（例如 0.2）。
+                    #
+                    # ⚠️ 2026-10-06 **实测订正**：原注释写「单次扫描 1254 次调用
+                    # ≈ 42 分钟人为延迟」，**该估算与实测差 17.9 倍**：
+                    #   真实报告（report_...20261006_161502.json）
+                    #     rate_limiter.success_requests = **70** 次
+                    #     70 × 2.0s = **140s = 2.3 分钟**，
+                    #     占该次扫描（1708s）的**8.2%**
+                    #   1254 × 2.0s = 42 分钟 ⇒ 估算是实测的 17.9 倍
+                    # ⇒ 🔑 **节流不是扫描耗时的主要矛盾**，调它最多省 2 分钟。
+                    #    不要照旧估算判断"AI 慢"就去优化这一项。
+                    #    归因详见 docs/records/SCAN_TIME_ATTRIBUTION_20261006.md
+                    # ⚠️ 另注：报告 `performance.local_filter.min_interval=10`
+                    #    是 `core_modules/alerting.py` 的**告警节流**，
+                    #    **不是**这里的 AI 调用节流 —— 同名字段别搞混。
                     _gap = 2.0
                     try:
                         from vulnclaw.config.settings import settings as _st_gap

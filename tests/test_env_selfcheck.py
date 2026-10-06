@@ -1318,3 +1318,121 @@ def test_tool_governance_audit_has_no_silent_arg_ignoring():
             "tool_governance_audit.py 只能裸 sys.argv，"
             "CI 必须显式传 --probe 才会有可执行性探针"
         )
+
+
+# ============================================================
+# 契约 12：A/B 对比脚本必须「报告不串号」（2026-10-06）
+# ============================================================
+def _ab_script() -> str:
+    return (ROOT / "scripts" / "authorized_target_ab_compare.py").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_ab_compare_does_not_use_global_latest_report():
+    """⛔ A/B 脚本不得用「全局最新报告」给某个 arm 记账。
+
+    缺陷（2026-10-06 实测）：`_extract` 里
+    `sorted(rp.glob("report_*.json"), key=mtime)[-1]`
+    ⇒ **两个 arm 拿到同一份报告** ⇒ 对比数字完全失真。
+
+    ⚠️ 本次实验**恰好没出错**（ON arm 超时、只生成 1 份报告），
+    这是**运气好，不是设计对**。一旦两arm 都完成，
+    OFF 会被记上 ON 的数字 ⇒ 结论反向。
+
+    ⇒ 正确口径：扫描**前后**各拍一次报告目录快照，
+    本 arm 新增的那份才是它的产出；拿不到就**留 None，不猜**。
+    """
+    import ast as _ast
+
+    src = _ab_script()
+    tree = _ast.parse(src)
+    fn = next(
+        (n for n in _ast.walk(tree) if isinstance(n, ast.FunctionDef)
+         and n.name == "_extract"),
+        None,
+    )
+    assert fn is not None, "找不到 _extract（签名可能变了，守卫需同步）"
+
+    # AST 判定：不允许 `sorted(...)` 取 [-1] 的mtime 取法
+    has_global_latest = False
+    for sub in _ast.walk(fn):
+        # `cands[-1]` 且cands 来自 glob ⇒ 全局最新
+        if (
+            isinstance(sub, ast.Subscript)
+            and isinstance(sub.value, ast.Name)
+            and sub.value.id == "cands"
+            and isinstance(sub.slice, ast.Constant)
+            and sub.slice.value == -1
+        ):
+            has_global_latest = True
+    # 更宽松的文本兜底：函数体里不该再出现 report_*.json 的 glob
+    seg = _ast.get_source_segment(src, fn) or ""
+    assert not has_global_latest and 'glob("report_*.json")' not in seg, (
+        "`_extract` 仍在用「全局最新一份报告」给 arm 记账\n"
+        "  ⇒ 两个 arm 会拿到同一份报告 ⇒ 对比数字失真"
+        "（本次实验恰好因ON 超时而未暴露，属运气）。\n"
+        "  修法：`_run_scan` 前后拍报告目录快照，"
+        "把新增的那份绑定给该 arm；`_extract` 按传入路径读，"
+        "拿不到就留 None。"
+    )
+
+
+def test_ab_compare_binds_report_per_arm():
+    """⛔ `_run_scan` 必须记录本 arm 新生成的报告路径。"""
+    import ast as _ast
+
+    src = _ab_script()
+    tree = _ast.parse(src)
+    fn = next(
+        (n for n in _ast.walk(tree) if isinstance(n, ast.FunctionDef)
+         and n.name == "_run_scan"),
+        None,
+    )
+    assert fn is not None, "找不到 _run_scan"
+    seg = _ast.get_source_segment(src, fn) or ""
+    assert "before" in seg and "not in before" in seg, (
+        "`_run_scan` 没有做「扫描前后报告目录快照」"
+        " ⇒ 无法把报告绑定到具体 arm ⇒ 报告串号无法避免"
+    )
+    assert '"report"' in seg, (
+        "`_run_scan` 的返回 dict 里没有 `report` 键"
+        " ⇒ 调用方拿不到该 arm 的报告路径"
+    )
+
+
+def test_ab_http_server_quiets_benign_disconnect():
+    """⛔ 本地靶标 HTTP 服务必须 Threading + 静默**良性**断连。
+
+    缺陷（2026-10-06 实测）：用单线程 `socketserver.TCPServer`，
+    扫描器并发探测时请求排队 → 客户端超时先断开
+    → `handle_error` 把 `ConnectionResetError` 打成 traceback
+    ⇒ 单次实验刷出 **41 KB** 无用日志、淹没真实输出。
+
+    ⚠️ 但**不能全静默** —— 那会把真实故障也藏起来（另一种失能）。
+    ⇒ 要求：静默 `ConnectionResetError`/`BrokenPipeError`，
+    其他异常仍走 `super().handle_error`。
+    """
+    import ast as _ast
+
+    src = _ab_script()
+    tree = _ast.parse(src)
+    names = {n.name for n in _ast.walk(tree)
+             if isinstance(n, ast.ClassDef)}
+    assert "_QuietTCPServer" in names, (
+        "缺少 _QuietTCPServer（Threading + 静默良性断连）\n"
+        "  ⇒ 本地靶标会把客户端超时断开打成 41 KB traceback。"
+    )
+    cls = next(n for n in _ast.walk(tree)
+               if isinstance(n, ast.ClassDef) and n.name == "_QuietTCPServer")
+    bases = [ast.unparse(b) for b in cls.bases]
+    assert any("ThreadingTCPServer" in b for b in bases), (
+        f"_QuietTCPServer 的基类是 {bases}，必须是 ThreadingTCPServer\n"
+        "  ⇒ 单线程服务在并发探测下会排队 → 连接被客户端提前关闭 → 刷 traceback"
+    )
+    seg = _ast.get_source_segment(src, cls) or ""
+    assert "ConnectionResetError" in seg and "super().handle_error" in seg, (
+        "`_QuietTCPServer.handle_error` 必须**只**静默良性断连\n"
+        "  （ConnectionResetError/BrokenPipeError），其他异常走 super()\n"
+        "  ⇒ 全静默会把真实故障也藏起来，那是另一种失能。"
+    )
