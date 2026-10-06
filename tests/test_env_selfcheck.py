@@ -499,3 +499,89 @@ def test_code_audit_runner_reports_disabled_sast_in_errors():
         "读起来像扫过了、实际根本没扫（✅ 型静默失能，流水线层）。\n"
         "  修法：与 CodeQL 保持一致 —— 开不了就errors.append 如实登记。"
     )
+
+
+# ============================================================
+# 契约 5：核心降级路径必须可观测（2026-10-06 http_client 实例）
+# ============================================================
+def test_http2_degrade_path_is_observable():
+    """⛔ `http_client` 的 HTTP/2 降级路径必须**至少告警一次**。
+
+    实例：`if not HTTPX_AVAILABLE: return None`
+    ⇒ 返回 None 与「请求真的失败」在上层**完全无法区分**
+    ⇒ httpx 缺失时整条 HTTP/2 路径静默失效。
+
+    本条**运行口径**（httpx 本机已装，用 monkeypatch 模拟缺失）——
+    比源码口径强，因为它验证的是「真的会在降级时说话」。
+
+    ⚠️ 2026-10-06 首版写成源码口径且忘了 `global` 声明 ⇒
+       实测抛 UnboundLocalError 而告警根本不触发（假修复）。
+       ⇒ 本条用运行口径守住，避免再次"改了但没生效"。
+    """
+    import asyncio
+    import logging
+
+    pytest.importorskip("httpx", reason="httpx 未装，降级路径本机不会触发")
+    from vulnclaw.core import http_client as h
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(h, "HTTPX_AVAILABLE", False)
+    monkey.setattr(h, "_HTTPX_MISSING_WARNED", False)
+    records: list[tuple[int, str]] = []
+    handler = logging.Handler()
+    # ⚠️ 必须记 level，不能只记消息 ——
+    #2026-10-06 实测：首版只断言「消息里含 HTTP2」，
+    # 变异把 logger.warning 改成 logger.debug 后**消息依然存在** ⇒ 守卫生效不足。
+    # 降级告警必须是 WARNING 及以上（INFO/debug 等于没报）。
+    handler.emit = lambda r: records.append((r.levelno, r.getMessage()))
+    h.logger.addHandler(handler)
+    old_level = h.logger.level
+    h.logger.setLevel(logging.DEBUG)
+    try:
+        asyncio.run(h._http2_request("GET", "https://example.com"))
+    finally:
+        h.logger.removeHandler(handler)
+        h.logger.setLevel(old_level)
+        monkey.undo()
+
+    lvl = logging.WARNING
+    warn = [m for lv_, m in records if lv_ >= lvl and ("HTTP2" in m or "httpx" in m)]
+    assert warn, (
+        f"HTTPX 不可用时 `_http2_request` 静默返回 None，"
+        f"且**没有 WARNING 及以上**的告警（实际记录：{records}）"
+        f" ⇒ 与「请求真的失败」无法区分（✅ 型静默失能）。\n"
+        f"  修法：加 logger.warning（建议只打一次，避免刷屏）。\n"
+        f"  注意：logger.info / logger.debug **不算** —— 用户默认看不到。"
+    )
+
+
+def test_httpx_degrade_flag_declared_global():
+    """`_HTTPX_MISSING_WARNED` 的写入必须带 `global`（否则 UnboundLocalError）。
+
+    这条单独锁住 2026-10-06 实测踩过的坑：函数内有赋值 ⇒ Python 视为局部变量
+    ⇒ 不加 `global` 直接抛 `UnboundLocalError`，告警永不触发。
+    """
+    import ast as _ast
+
+    src = (SRC / "core" / "http_client.py").read_text(encoding="utf-8")
+    tree = _ast.parse(src)
+    ok = False
+    for node in _ast.walk(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        seg = _ast.get_source_segment(src, node) or ""
+        if "_HTTPX_MISSING_WARNED = True" not in seg:
+            continue
+        # ⚠️ 必须用 ast.walk 扫**整个子树**，不能只看 node.body ——
+        #    `global` 语句写在 `if not HTTPX_AVAILABLE:` 内部（2026-10-06 实测），
+        #    只扫直接子节点会漏掉 ⇒ 守卫假绿。
+        for sub in _ast.walk(node):
+            if isinstance(sub, _ast.Global) and any(
+                n == "_HTTPX_MISSING_WARNED" for n in sub.names
+            ):
+                ok = True
+                break
+    assert ok, (
+        "函数内给 `_HTTPX_MISSING_WARNED` 赋值但**没有 `global` 声明**"
+        " ⇒ 运行时会抛 UnboundLocalError，告警永不触发（假修复）。"
+    )

@@ -38,6 +38,11 @@ except ImportError:  # pragma: no cover
     HTTPX_AVAILABLE = False
     logger.info("ℹ️  httpx[http2] 未安装，HTTP/2 不可用（pip install httpx[http2] 可启用）")
 
+#: httpx 缺失告警**只打一次**的标志（2026-10-06）。
+#: 模块导入时已经打过一条 info；运行期若每次请求都打会刷屏，
+#: 而完全不打又等于「静默失能」⇒ 只在首次真正走到降级路径时补一条 warning。
+_HTTPX_MISSING_WARNED = False
+
 
 class ScopeGuardError(Exception):
     """E5.1: 请求超出 allowed_scope 白名单，被 HTTP 客户端层硬拦截。"""
@@ -427,6 +432,21 @@ async def _http2_request(
     **kwargs: Any,
 ) -> Optional[Tuple[int, str, Dict[str, str]]]:
     if not HTTPX_AVAILABLE:
+        # 2026-10-06：原为裸 `return None`，属"✅ 型静默失能"同族。
+        # 返回 None 与「请求真的失败」在上层**完全无法区分**
+        # ⇒ httpx 缺失时整条 HTTP/2 路径静默失效，而日志里什么都没有。
+        # 保留降级行为（httpx 是可选增强），但必须**说一次**（每次都打会刷屏）。
+        #
+        # ⚠️ 必须 `global`：本函数内有赋值，Python 会把它当局部变量 ⇒ 不加则
+        #    UnboundLocalError（2026-10-06 实测踩到）。
+        global _HTTPX_MISSING_WARNED
+        if not _HTTPX_MISSING_WARNED:
+            logger.warning(
+                "⚠️ [HTTP2] httpx 未安装 ⇒ HTTP/2 路径已关闭，"
+                "所有请求回退到 aiohttp（功能降级但不失败）。"
+                "修复：pip install \"httpx[http2]\""
+            )
+            _HTTPX_MISSING_WARNED = True
         return None
     client = await _session_manager.get_client(url)
     # aiohttp -> httpx 参数映射

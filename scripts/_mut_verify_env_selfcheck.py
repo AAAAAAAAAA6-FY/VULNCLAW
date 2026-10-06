@@ -38,6 +38,7 @@ PYPROJECT = ROOT / "pyproject.toml"
 GUARD = ROOT / "tests" / "test_env_selfcheck.py"
 SETTINGS = ROOT / "src" / "vulnclaw" / "config" / "settings.py"
 RUNNER = ROOT / "src" / "vulnclaw" / "runners" / "code_audit_runner.py"
+HTTPX = ROOT / "src" / "vulnclaw" / "core" / "http_client.py"
 TEST_FILE = "tests/test_env_selfcheck.py"
 
 VENV_PY = ROOT / "venv" / "Scripts" / "python.exe"
@@ -51,6 +52,7 @@ BACKUPS = {
     GUARD: _TMP / "envmut_guard.py",
     SETTINGS: _TMP / "envmut_settings.py",
     RUNNER: _TMP / "envmut_runner.py",
+    HTTPX: _TMP / "envmut_http_client.py",
 }
 
 MUTATIONS = [
@@ -83,6 +85,22 @@ MUTATIONS = [
         '    "torch_unused_mutation": "x",  # MUTATION: 理由被掏空\n',
     ),
     (
+        "M7_httpx_degrade_silent",
+        "http_client 降级路径不再告警（静默失能回归）",
+        ROOT / "src" / "vulnclaw" / "core" / "http_client.py",
+        "            logger.warning(\n"
+        "                \"⚠️ [HTTP2] httpx 未安装 ⇒ HTTP/2 路径已关闭，\"",
+        "            logger.debug(  # MUTATION: 降级不再告警\n"
+        "                \"[HTTP2] httpx 未安装 ⇒ HTTP/2 路径已关闭，\"",
+    ),
+    (
+        "M8_missing_global_stmt",
+        "删掉 global 声明（UnboundLocalError ⇒ 告警永不触发）",
+        ROOT / "src" / "vulnclaw" / "core" / "http_client.py",
+        "        global _HTTPX_MISSING_WARNED\n",
+        "",
+    ),
+    (
         "M6_runner_swallows_disabled_sast",
         "runner 里 SAST 关闭不再 errors.append（第三重缺陷回归）",
         ROOT / "src" / "vulnclaw" / "runners" / "code_audit_runner.py",
@@ -97,6 +115,25 @@ MUTATIONS = [
         "    enable_sast_renamed_probe: bool = Field(",
     ),
 ]
+
+
+def _read(p: Path) -> str:
+    """统一按 LF 读入 —— ⚠️ 必须归一化换行（Windows 源码是 CRLF，
+    而变异锚点里写 LF ⇒ `old not in original` 永远为假 ⇒ 全部 SKIP。
+    SKIP 是最危险的结果：看起来像"变异无效"，实际是"根本没测"。
+
+    2026-10-06 实测：M7（http_client 降级告警）因此一直 SURVIVED，
+    被误读成"守卫无效"，实际是锚点根本没命中。
+    """
+    return p.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+
+def _write(p: Path, text: str) -> None:
+    """写回时保持原文件换行风格（避免产生 git 伪改动）。"""
+    raw = p.read_bytes()
+    nl = "\r\n" if b"\r\n" in raw else "\n"
+    body = text.replace("\r\n", "\n")
+    p.write_bytes(body.replace("\n", nl).encode("utf-8"))
 
 
 def run_tests() -> tuple[int, str]:
@@ -128,7 +165,7 @@ def main() -> int:
             print(f"❌ 目标文件不存在：{f}")
             return 2
         shutil.copy2(f, b)
-    originals = {f: f.read_text(encoding="utf-8") for f in BACKUPS}
+    originals = {f: _read(f) for f in BACKUPS}
 
     results: list[tuple[str, str, str]] = []
     restore_ok = True
@@ -149,7 +186,7 @@ def main() -> int:
             original = originals[target]
             if old not in original:
                 results.append((name, desc, "SKIP"))
-                print(f"\n[{name}] {desc}\n  ⚠️ 锚点未命中，跳过")
+                print(f"\n[{name}] {desc}\n  ⛔ 锚点未命中 ⇒ 变异**根本没执行**，结论无效！")
                 continue
             mutated = original.replace(old, new, 1)
             # ⚠️ 语法检查必须按文件类型分流（2026-10-06 实测翻车）：
@@ -172,7 +209,7 @@ def main() -> int:
             target.write_text(mutated, encoding="utf-8")
             try:
                 probe_line = next((x for x in new.splitlines() if x.strip()), "")
-                landed = bool(probe_line) and probe_line.strip()[:50] in target.read_text(encoding="utf-8")
+                landed = bool(probe_line) and probe_line.strip()[:50] in _read(target)
                 rc, out = run_tests()
                 killed = rc != 0
                 status = "KILLED ✅" if killed else "SURVIVED ❌"
@@ -182,7 +219,7 @@ def main() -> int:
                 if not killed:
                     print("  ⛔ 守卫未抓住该变异 ⇒ 该守卫无效，必须修")
             finally:
-                target.write_text(originals[target], encoding="utf-8")
+                _write(target, originals[target])
     finally:
         print("\n" + "=" * 74)
         print("还原自检")
