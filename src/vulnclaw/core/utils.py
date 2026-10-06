@@ -3339,14 +3339,87 @@ def download_thirdparty_tools(
     return ok, fail
 
 
+#: 必须强制指向**项目 venv 自带解释器**的工具名。
+#: 这些不是"外部工具"，走 PATH 可能命中另一个 Python 环境
+#: （2026-10-06 实测：`get_tool_path('python')` 命中过
+#: `workbuddy\binaries\python\3.14.3\python.EXE` —— 那是**另一个环境**，
+#: site-packages 不同 ⇒ 难以定位的诡异问题）。
+#: 代码内部起子进程应直接用 `sys.executable`，此处只服务治理层/工具清单。
+_INTERPRETER_ALIASES = frozenset({"python", "python3", "py"})
+
+
+def _interpreter_bin_dir() -> Optional[str]:
+    """返回当前解释器所在环境的可执行文件目录，找不到返回 None。
+
+    - venv（Windows）：`<venv>\\Scripts`
+    - venv（POSIX）：`<venv>/bin`
+    - 非 venv：返回 None（避免把系统全局工具误判成"项目工具已就绪"）
+
+    ⚠️ 必须判 venv —— 否则系统 Python 下会返回 `C:\\Windows\\System32` 之类，
+    把无关的系统可执行文件误认为项目依赖已就绪。
+    """
+    try:
+        exe = sys.executable
+    except Exception:  # noqa: BLE001 - 极端情况下 sys.executable 可能不可用
+        return None
+    if not exe:
+        return None
+
+    base = os.path.dirname(os.path.abspath(exe))
+    if not base or not os.path.isdir(base):
+        return None
+
+    venv_markers = (
+        os.path.join(os.path.dirname(base), "pyvenv.cfg"),  # <venv>/pyvenv.cfg
+        os.path.join(base, "pyvenv.cfg"),                   # 少数布局
+    )
+    is_venv = any(os.path.exists(m) for m in venv_markers)
+    if not is_venv and os.path.basename(base) not in ("Scripts", "bin"):
+        return None
+    return base
+
+
 def get_tool_path(tool_name: str) -> Optional[str]:
+    """解析工具的可执行文件路径。查找优先级：
+
+    1. **解释器类工具**（`python`/`python3`/`py`）→ 项目 venv 自带解释器
+       （必须先于 PATH，否则会命中另一个 Python 环境）；
+    2. `PATH`（尊重用户显式指定）；
+    3. **项目 venv 的 `Scripts`/`bin`**（2026-10-06 补齐，见下）；
+    4. `thirdparty/`（含别名与目录型分发）。
+
+    2026-10-06 P0 闭环：原实现只有 ①②④，**完全不查 venv**，
+    导致 `pip install` 装进 venv 的工具全部不可见。实测
+    `venv/Scripts/semgrep.exe` 存在而 `get_tool_path('semgrep')` 返回 None
+    ⇒ SAST 能力恒为 0（且日志打 ✅，属"✅ 型静默失能"）。
+    同型受害者：pip-audit / ruff / mypy / pytest 等**凡是 pip 装的**。
+    """
     if tool_name in _TOOL_CACHE:
         return _TOOL_CACHE[tool_name]
 
+    scripts_dir = _interpreter_bin_dir()
+
+    # ① 解释器类工具：强制指向项目 venv
+    if tool_name.lower() in _INTERPRETER_ALIASES and scripts_dir:
+        for nm in ("python.exe", "python"):
+            c0 = os.path.join(scripts_dir, nm)
+            if os.path.exists(c0):
+                _TOOL_CACHE[tool_name] = c0
+                return c0
+
+    # ② PATH
     path = shutil.which(tool_name)
     if path:
         _TOOL_CACHE[tool_name] = path
         return path
+
+    # ③ 项目 venv 的 Scripts/bin（pip 装的东西都在这）
+    if scripts_dir:
+        for ext in (".exe", ".cmd", ".bat", ""):
+            cand = os.path.join(scripts_dir, tool_name + ext)
+            if os.path.exists(cand):
+                _TOOL_CACHE[tool_name] = cand
+                return cand
 
     # 工具名别名（2026-09-07）：Windows 下 sqlmap 是 Python 包，无 sqlmapapi 可执行文件，
     # 真实入口为 thirdparty/sqlmap/sqlmapapi.py；别名命中后 _invoke 会自动前置 python。
