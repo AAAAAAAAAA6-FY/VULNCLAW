@@ -44,6 +44,12 @@ dependencies = [
     # 非 Windows 的 Cookie 落盘加密后端（core/utils.py Fernet；Windows 走 DPAPI 标准库，不依赖它）。
     # 未安装时 _get_fernet() 返回 None ⇒ 自动降级明文（仅 debug 日志），绝不硬失败。
     "cryptography>=42.0",
+    # 2026-10-06：yarl 是**模块级裸 import**（core/utils.py:29、core/auth/session_manager.py:28），
+    # 用来构造 aiohttp.CookieJar.update_cookies 所需的 response_url。
+    # 虽由 aiohttp 传递依赖带入，但「直接 import 就必须直接声明」——
+    # 否则将来 aiohttp 换掉 yarl（或改用内置 URL 类型）时，import 该模块即崩。
+    # 同型事故：PyJWT 未声明 ⇒ 弱密钥爆破能力静默关闭。
+    "yarl>=1.17.0",
 ]
 
 [project.optional-dependencies]

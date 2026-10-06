@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 VULNCLAW Authors (see README & LICENSE)
+
+"""对环境自检守卫做变异验证（2026-10-06 「装了但项目看不见」家族事故）。
+
+纪律：**没差异 ≠ 没问题**。每个变异必须让对应守卫变红（KILLED）。
+M3/M4 是**守卫自检变异**（对面特别要求的一类）——
+验证"把守卫自己的前提/口径拿掉，守卫会不会失效"。
+
+变异清单
+--------
+M1  制造静默 return        ⇒ 契约 1 必须红
+M2  从 pyproject 删掉 yarl  ⇒ 契约 2 严级必须红
+M3  守卫自检：把"模块级裸import"判据去掉（让 AST 口径失效）⇒ 契约 2 必须红
+M4  守卫自检：把 EXEMPT 全清空（模拟"豁免清单变成垃圾桶"）⇒豁免自检必须红
+M5  让 enable_sast 属性消失 ⇒ 契约 3 必须红
+
+还原纪律（2026-10-06 SAST 那轮踩过两次）：
+① 每个变异后**立刻**还原，不依赖外层 finally；
+② 收尾**文本 + 字节双轮**比对；
+③ 不一致 ⇒ 退出码 2，结论不可信。
+"""
+from __future__ import annotations
+
+import ast
+import os
+import shutil
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PROBE = ROOT / "src" / "vulnclaw" / "core" / "target_capacity_probe.py"
+PYPROJECT = ROOT / "pyproject.toml"
+GUARD = ROOT / "tests" / "test_env_selfcheck.py"
+SETTINGS = ROOT / "src" / "vulnclaw" / "config" / "settings.py"
+TEST_FILE = "tests/test_env_selfcheck.py"
+
+VENV_PY = ROOT / "venv" / "Scripts" / "python.exe"
+if not VENV_PY.exists():
+    VENV_PY = sys.executable
+
+_TMP = Path(os.environ.get("TEMP", "/tmp"))
+BACKUPS = {
+    PROBE: _TMP / "envmut_probe.py",
+    PYPROJECT: _TMP / "envmut_pyproject.toml",
+    GUARD: _TMP / "envmut_guard.py",
+    SETTINGS: _TMP / "envmut_settings.py",
+}
+
+MUTATIONS = [
+    (
+        "M1_silent_importerror_return",
+        "把 E5 scope 的告警还原成静默 pass（契约 1 的目标形态）",
+        PROBE,
+        "            except ImportError as e:",
+        "            except ImportError:\n                pass\n            if False:  # MUTATION",
+    ),
+    (
+        "M2_remove_yarl_declaration",
+        "把 yarl 声明注释掉（等价于未声明，契约 2 严级）",
+        PYPROJECT,
+        '    "yarl>=1.17.0",\n',
+        '    # "yarl>=1.17.0",  # MUTATION: 声明被移除\n',
+    ),
+    (
+        "M3_guard_selfcheck_invert_col_offset",
+        "守卫自检：模块级判据反向（函数内 import 也被当模块级）",
+        GUARD,
+        "            if node.col_offset != 0:\n                continue  # 只看模块级",
+        "            if node.col_offset == 0:  # MUTATION: 判据反向\n                continue",
+    ),
+    (
+        "M4_guard_selfcheck_empty_exempt",
+        "守卫自检：把 EXEMPT 清空（豁免清单失去约束力）",
+        GUARD,
+        '    "torch": "本机无 NVIDIA GPU，训练/蒸馏路径属有意降级",\n',
+        '    "torch_unused_mutation": "x",  # MUTATION: 理由被掏空\n',
+    ),
+    (
+        "M5_sast_switch_not_discoverable",
+        "让 enable_sast 不可读（契约 3）",
+        SETTINGS,
+        "    enable_sast: bool = Field(",
+        "    enable_sast_renamed_probe: bool = Field(",
+    ),
+]
+
+
+def run_tests() -> tuple[int, str]:
+    proc = subprocess.run(
+        [str(VENV_PY), "-m", "pytest", TEST_FILE, "-q", "-p", "no:warnings", "--tb=no"],
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    return proc.returncode, (proc.stdout or "")[-1200:]
+
+
+def restore_all(backups: dict[Path, Path], originals: dict[Path, str]) -> bool:
+    ok = True
+    for f in backups:
+        f.write_text(originals[f], encoding="utf-8")
+    for f, b in backups.items():
+        if f.read_bytes() != b.read_bytes():
+            shutil.copy2(b, f)
+            print(f"  ↻ {f.relative_to(ROOT)} 行尾被改，已按备份字节还原")
+        same = f.read_bytes() == b.read_bytes()
+        print(f"  {'✅' if same else '❌'} {f.relative_to(ROOT)}")
+        if not same:
+            ok = False
+    return ok
+
+
+def main() -> int:
+    for f, b in BACKUPS.items():
+        if not f.exists():
+            print(f"❌ 目标文件不存在：{f}")
+            return 2
+        shutil.copy2(f, b)
+    originals = {f: f.read_text(encoding="utf-8") for f in BACKUPS}
+
+    results: list[tuple[str, str, str]] = []
+    restore_ok = True
+    try:
+        print("=" * 74)
+        print("基线（未变异）")
+        print("=" * 74)
+        rc, out = run_tests()
+        tail = out.strip().splitlines()[-1] if out.strip() else "(no output)"
+        print(f"基线退出码={rc}  {tail}")
+        baseline_green = rc == 0
+        if not baseline_green:
+            print("❌ 基线就红 ⇒ 变异无意义，先修基线")
+        else:
+            print("✅ 基线绿（可作为对照）")
+
+        for name, desc, target, old, new in MUTATIONS:
+            original = originals[target]
+            if old not in original:
+                results.append((name, desc, "SKIP"))
+                print(f"\n[{name}] {desc}\n  ⚠️ 锚点未命中，跳过")
+                continue
+            mutated = original.replace(old, new, 1)
+            # ⚠️ 语法检查必须按文件类型分流（2026-10-06 实测翻车）：
+            #   拿 tomllib 能解析的 pyproject.toml 去 ast.parse ⇒ 必然报
+            #   "cannot assign to expression"，被误判成 INVALID。
+            try:
+                if target.suffix == ".toml":
+                    tomllib.loads(mutated)
+                else:
+                    ast.parse(mutated)
+            except Exception as e:
+                results.append((name, desc, "INVALID"))
+                print(f"\n[{name}] {desc}\n  ❌ 语法错误: {type(e).__name__}: {e}")
+                continue
+            if mutated == original:
+                results.append((name, desc, "INVALID"))
+                print(f"\n[{name}] {desc}\n  ❌ replace 未生效")
+                continue
+
+            target.write_text(mutated, encoding="utf-8")
+            try:
+                probe_line = next((x for x in new.splitlines() if x.strip()), "")
+                landed = bool(probe_line) and probe_line.strip()[:50] in target.read_text(encoding="utf-8")
+                rc, out = run_tests()
+                killed = rc != 0
+                status = "KILLED ✅" if killed else "SURVIVED ❌"
+                results.append((name, desc, status))
+                print(f"\n[{name}] {desc}")
+                print(f"  落地={landed}  退出码={rc}  {status}")
+                if not killed:
+                    print("  ⛔ 守卫未抓住该变异 ⇒ 该守卫无效，必须修")
+            finally:
+                target.write_text(originals[target], encoding="utf-8")
+    finally:
+        print("\n" + "=" * 74)
+        print("还原自检")
+        print("=" * 74)
+        restore_ok = restore_all(BACKUPS, originals)
+        for b in BACKUPS.values():
+            b.unlink(missing_ok=True)
+        if not restore_ok:
+            print("  ⛔ 源码未完全还原！请 `git checkout --` 后重跑。")
+
+    print("\n" + "=" * 74)
+    print("变异验证汇总")
+    print("=" * 74)
+    if not restore_ok:
+        print("  ❌ 源码未还原，结论不可信（退出码 2）")
+        return 2
+    killed_n = sum(1 for r in results if r[2].startswith("KILLED"))
+    for name, desc, status in results:
+        print(f"  {status:12s} {name:36s} {desc}")
+    print(f"\n  KILLED {killed_n}/{len(results)}")
+    if killed_n == len(results) and baseline_green:
+        print("  ✅ 全部变异被抓住 ⇒ 环境自检守卫真实有效")
+        return 0
+    print("  ❌ 存在未被抓住的变异 / 基线异常 ⇒ 守卫需返工")
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

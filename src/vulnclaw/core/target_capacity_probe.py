@@ -205,8 +205,20 @@ def _make_default_send(cfg: Any, session: aiohttp.ClientSession) -> Callable:
                     raise ScopeGuardError(
                         f"E5 越界请求被容量探测拦截（超出 allowed_scope）: {target}"
                     )
-            except ImportError:
-                pass
+            except ImportError as e:
+                # 2026-10-06：原先是 `except ImportError: pass`（静默吞掉）。
+                # 后果不是"少一项能力"，而是 **E5 scope 硬约束整体失效** ——
+                # 容量探测会继续对 `allowed_scope` 之外的���标发请求，
+                # 且**没有任何地方报告这件事**（属"✅ 型静默失能"家族）。
+                #
+                # 保留放行行为（兼容旧行为 + 依赖是项目自有模块，正常不会缺），
+                # 但必须**显式告警**，让"约束没生效"这件事可被观测。
+                logger.warning(
+                    "⚠️ [E5-scope] 无法导入 scope 守卫（%s）⇒ "
+                    "allowed_scope 约束在容量探测中**未生效**，"
+                    "将对越界目标继续发送请求。请检查 core.http_client 完整性。",
+                    e,
+                )
 
         start = time.perf_counter()
         t_headers = start

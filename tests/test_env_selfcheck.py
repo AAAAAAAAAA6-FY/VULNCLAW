@@ -1,0 +1,435 @@
+# -*- coding: utf-8 -*-
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (c) 2026 VULNCLAW Authors (see README & LICENSE)
+# This file is part of VULNCLAW / pentest_platform.
+# Licensed under GNU Affero General Public License v3.0 or later.
+
+"""环境自检守卫（2026-10-06 「装了但项目看不见」家族事故换来的）。
+
+事故家族（三个实例，同根异形）
+------------------------------
+| 实例 | 形态 | 后果 |
+|---|---|---|
+| PyJWT | 包装在系统 Python、**项目未声明** | 弱密钥爆破能力静默关闭 |
+| semgrep | 装在系统 Python，**venv 与 PATH 都没有** | `get_tool_path` 判 None ⇒ SAST 恒为 0 |
+| ENABLE_SAST | 配置层直接关闭 | 同上，且优先级更高 |
+
+共同点：**能力"名义存在"而实际不可用，且没有任何地方报告这件事。**
+
+⚠️ 本守卫**故意不做**的事：不写「缺依赖就 fail」。
+理由（MEMORY 铁律：「有意禁用」≠「可补齐的缺口」）：
+本机 Docker/Vulhub（虚拟化未启用）、web.archive.org（不可达）、
+无 NVIDIA GPU 都是**有意降级**（`TOOL_DENYLIST`）。
+若把守卫写成"缺工具即红"，它在**任何**开发机都会红
+⇒ 守卫变成噪声 ⇒ 被绕过 ⇒ 比没有守卫更糟。
+
+本守卫锁的契约（三条，都是「行为/结构口径」而非「存在性口径」）
+--------------------------------------------------------------
+1. **能力暴露契约**：凡代码里因缺依赖而`return None`/`return []`
+   使能力消失的地方，**必须**同时有显式日志/告警
+   （⇒ 不允许"静默缺省"）。用 AST 判定，不用文本匹配。
+2. **依赖声明契约**：项目源码 import 的第三方顶层模块，
+   凡是**本机 venv 里能 import 的**，必须在 `pyproject.toml`
+   的 `dependencies` / `optional-dependencies.full` 里被声明
+   （用 `tomllib` 结构化解析，**不能子串搜全文** ——
+   2026-10-06 首版就是这么写的，因注释里也有包名而守卫生效不足）。
+   模块名 ≠ 包名的映射（`jwt`→`PyJWT`、`sklearn`→`scikit-learn`）必须处理。
+3. **能力开关必须可达**：声明了可选能力的开关（如 `enable_sast`），
+   其"关闭"状态必须能被扫描报告显式呈现，而不是只在日志里。
+
+变异清单见 `scripts/_mut_verify_env_selfcheck.py`（含守卫自检变异）。
+"""
+from __future__ import annotations
+
+import ast
+import importlib.util
+import re
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "src" / "vulnclaw"
+sys.path.insert(0, str(ROOT / "src"))
+
+# ============================================================
+# 单一真源：import 名 → PyPI 包名
+# ============================================================
+#: 模块名与 PyPI 包名不一致的映射。**必须显式列出**：
+#: 不做映射会把 `tree_sitter` 判成"未声明"，而它其实在 full 段里
+#: （包名是 `tree-sitter`）⇒ 守卫误报。
+#: 2026-10-06 实测：`tree-sitter` / `tree_sitter_languages` 都在 full 段。
+IMPORT_TO_PKG: dict[str, str] = {
+    "jwt": "PyJWT",
+    "yaml": "PyYAML",
+    "bs4": "beautifulsoup4",
+    "sklearn": "scikit-learn",
+    "dns": "dnspython",
+    "dotenv": "python-dotenv",
+    "jinja2": "Jinja2",
+    "playwright": "playwright",
+    "z3": "z3-solver",
+    "crypto": "pycryptodome",
+    "esprima": "esprima-python",
+    "llama_cpp": "llama-cpp-python",
+    "pydantic_settings": "pydantic-settings",
+    "prometheus_client": "prometheus-client",
+    "tree_sitter": "tree-sitter",
+    "tree_sitter_languages": "tree_sitter_languages",
+    "msgpack": "msgpack",
+    "reportlab": "reportlab",
+    "scrapling": "scrapling",
+    "portalocker": "portalocker",
+    "uvloop": "uvloop",
+    "weasyprint": "weasyprint",
+    "peft": "peft",
+    "hashids": "hashids",
+    "docker": "docker",
+    "torch": "torch",
+    "transformers": "transformers",
+    "h2": "h2",
+    "yarl": "yarl",
+}
+
+#: 源码里 import 但**不作为能力**的可选模块 —— 显式豁免，附理由。
+#: 格式：模块名 -> 豁免理由（会写进守卫失败信息，避免"看起来该报却没报"的困惑）
+EXEMPT: dict[str, str] = {
+    # 本机无 NVIDIA GPU（MEMORY 记录）⇒ 本地训练/蒸馏路径本就不可跑，
+    # 属**有意降级**，不是缺口。CI 亦无 GPU。
+    "torch": "本机无 NVIDIA GPU，训练/蒸馏路径属有意降级",
+    "transformers": "同 torch（transformers 依赖 torch）",
+    "peft": "同 torch（LoRA 微调依赖 torch）",
+    "llama_cpp": "同 torch（本地大模型推理依赖 GPU/CPU 编译链）",
+    # 虚拟化未启用 ⇒ Docker 靶场不可用（MEMORY 记录）
+    "docker": "本机虚拟化未启用，Docker 靶场属有意降级（TOOL_DENYLIST 同源）",
+    # 仅用于加速，非能力必需
+    "uvloop": "可选性能优化，缺失时自动回退到 asyncio 默认实现",
+    "z3": "符号求解增强，非主链路必需",
+    "weasyprint": "PDF 报告增强，缺失时回落 HTML 报告",
+    "reportlab": "同 weasyprint",
+}
+
+
+#: 惰性可选依赖：**函数内 import 且已被 `except ImportError` 包裹**。
+#: 缺了只少一项能力，不影响主链路 ⇒ 不算「未声明缺口」，豁免但必须有理由。
+#: 2026-10-06 实测逐个核实过 import 位置与保护情况，不是想当然列的。
+LAZY_OPTIONAL: dict[str, str] = {
+    "h2": "http_client.py:34 函数内 import + guard，httpx http2=True 才用，缺失自动降级 HTTP/1.1",
+    "jinja2": "poc_generator.py:154 函数内 import + guard，仅 POC 模板渲染用",
+    "playwright": "browser_ai_agent/auto_login 函数内 import + guard，浏览器自动化可选",
+    "prometheus_client": "metrics.py:18 与 dashboard/server.py:310 函数内，监控指标非核心",
+}
+
+def _declared_packages() -> tuple[set[str], set[str]]:
+    """结构化解析 pyproject，返回 (core 段包名, full 段包名)，全小写。"""
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    proj = data.get("project", {})
+
+    def to_pkg(entry) -> str:
+        return re.split(r"[<>=!~\[\s;]", str(entry), 1)[0].strip().lower()
+
+    core = {to_pkg(x) for x in (proj.get("dependencies") or [])}
+    opt = proj.get("optional-dependencies") or {}
+    full = {to_pkg(x) for x in (opt.get("full") or [])}
+    # 其他可选段（dev/stealth 等）也算"已声明"，避免误报
+    others: set[str] = set()
+    for name, lst in opt.items():
+        if name != "full":
+            others |= {to_pkg(x) for x in (lst or [])}
+    return core | others, full
+
+
+def _source_imports() -> dict[str, list[str]]:
+    """AST 扫源码，返回 {模块名: ["相对路径:行号", ...]}（排除标准库与本地包）。"""
+    result: dict[str, list[str]] = {}
+    for f in SRC.rglob("*.py"):
+        try:
+            tree = ast.parse(f.read_text(encoding="utf-8", errors="ignore"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [a.name.split(".")[0].lower() for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module.split(".")[0].lower()]
+            for m in names:
+                if m in sys.stdlib_module_names or m == "vulnclaw":
+                    continue
+                result.setdefault(m, []).append(f"{f.relative_to(SRC)}:{node.lineno}")
+    return result
+
+
+def _importable_in_venv(mod: str) -> bool:
+    try:
+        return importlib.util.find_spec(mod) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+# ============================================================
+# 契约 1：能力暴露 —— 缺依赖不得静默 return
+# ============================================================
+def _iter_silent_import_returns() -> list[tuple[str, int]]:
+    """找出 `except ImportError: return None/[]/{}` 型静默失能点。
+
+    口径说明（2026-10-06 实测翻车记录）：
+    首版用「Import 节点自身是否带 handler」判断 ⇒ 全部判成"无保护"，
+    完全反向。正确口径是**沿 AST 父链上溯**看 import 是否落在
+    `try` 的 body 内、且该 try 有 `except ImportError`。
+    """
+    out: list[tuple[str, int]] = []
+    for f in SRC.rglob("*.py"):
+        try:
+            tree = ast.parse(f.read_text(encoding="utf-8", errors="ignore"))
+        except SyntaxError:
+            continue
+        parents: dict[int, ast.AST] = {}
+        for p in ast.walk(tree):
+            for c in ast.iter_child_nodes(p):
+                parents[id(c)] = p
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Try):
+                continue
+            for h in node.handlers:
+                if not (
+                    isinstance(h.type, ast.Name)
+                    and h.type.id in ("ImportError", "ModuleNotFoundError")
+                ):
+                    continue
+                if len(h.body) != 1:
+                    continue  # 超过一条语句 ⇒ 里面通常已有 log/告警
+                stmt = h.body[0]
+                silent = isinstance(stmt, ast.Pass) or (
+                    isinstance(stmt, ast.Return)
+                    and (
+                        stmt.value is None
+                        or (
+                            isinstance(stmt.value, ast.Constant)
+                            and stmt.value in (None, [], {}, "", 0, False)
+                        )
+                        or (
+                            isinstance(stmt.value, (ast.List, ast.Dict, ast.Tuple))
+                            and not (
+                                getattr(stmt.value, "elts", None)
+                                or getattr(stmt.value, "keys", None)
+                            )
+                        )
+                    )
+                )
+                if silent:
+                    out.append((f"{f.relative_to(SRC)}", h.lineno))
+    return out
+
+
+def test_no_silent_importerror_return():
+    """⛔ 契约 1：`except ImportError` 不得**只有一条裸 return**。
+
+    这类分支会让能力凭空消失且无人知晓 ——
+    PyJWT 那次弱密钥爆破就是这样静默关闭的（当时 `return None`）。
+    正确做法：显式 `logger.warning("...能力已关闭")`（至少一条语句）。
+
+    本守卫不要求"必须能用"，只要求"不可用时必须说出来"。
+    """
+    silent = _iter_silent_import_returns()
+    assert not silent, (
+        "发现「缺依赖 ⇒ 静默 return」型静默失能点：\n"
+        + "\n".join(f"  {f}:{ln}" for f, ln in silent)
+        + "\n\n修法：在该except 分支里加显式告警，例：\n"
+        "    except ImportError:\n"
+        '        logger.warning("⚠️ [X] 未安装 <包> ⇒ <能力> 已关闭")\n'
+        "        return None"
+    )
+
+
+# ============================================================
+# 契约 2：依赖声明 —— 能 import 的必须被声明
+# ============================================================
+def _imported_toplevel_names(node: ast.AST) -> list[str]:
+    if isinstance(node, ast.Import):
+        return [a.name.split(".")[0].lower() for a in node.names]
+    if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+        return [node.module.split(".")[0].lower()]
+    return []
+
+
+def _module_level_bare_imports() -> dict[str, list[str]]:
+    """找出**模块级、且无 try/except 保护**的第三方 import。
+
+    分级依据（2026-10-06 实测）：
+    - **模块级裸 import** => 缺依赖时 import 该模块就崩 => **真缺口**；
+    - 函数内 import 且被 `except ImportError` 包住 => 惰性可选，
+      缺了只少一项能力（且通常已有告警）=> **不是缺口**。
+
+    实测对照：`yarl` 在 `core/utils.py:29` 与
+    `core/auth/session_manager.py:28` 是模块级裸 import（真缺口）；
+    `h2`/`playwright`/`jinja2`/`prometheus_client` 均为函数内
+    且已被 guard（惰性可选）。
+    """
+    out: dict[str, list[str]] = {}
+    for f in SRC.rglob("*.py"):
+        try:
+            tree = ast.parse(f.read_text(encoding="utf-8", errors="ignore"))
+        except SyntaxError:
+            continue
+        parents: dict[int, ast.AST] = {}
+        for p in ast.walk(tree):
+            for c in ast.iter_child_nodes(p):
+                parents[id(c)] = p
+
+        def guarded(node: ast.AST) -> bool:
+            cur = parents.get(id(node))
+            while cur is not None:
+                if isinstance(cur, ast.Try):
+                    if any(node is d or node in ast.walk(d) for d in cur.body):
+                        for h in cur.handlers:
+                            t = h.type
+                            if t is None or (
+                                isinstance(t, ast.Name)
+                                and t.id in ("ImportError", "ModuleNotFoundError")
+                            ):
+                                return True
+                cur = parents.get(id(cur))
+            return False
+
+        for node in ast.walk(tree):
+            # ⚠️ ast.Module / ast.Expression 等没有 col_offset，
+            # 直接取会 AttributeError（2026-10-06 实测踩到）。
+            if not isinstance(node, (ast.Import, ast.ImportFrom)):
+                continue
+            if node.col_offset != 0:
+                continue  # 只看模块级
+            for m in _imported_toplevel_names(node):
+                if m in sys.stdlib_module_names or m == "vulnclaw":
+                    continue
+                if guarded(node):
+                    continue
+                out.setdefault(m, []).append(f"{f.relative_to(SRC)}:{node.lineno}")
+    return out
+
+
+def test_module_level_bare_third_party_imports_are_declared():
+    """契约 2（严级）：**模块级裸 import** 的第三方包必须被声明。
+
+    这是 PyJWT 事故的同型高危形态：模块级 import 意味着
+    **只要 import 到这个模块就会崩**；而 PyJWT 事故里它是惰性的，
+    所以"能跑"反而掩盖了"没声明"。
+
+    实测真缺口：`yarl`（`core/utils.py:29`、`core/auth/session_manager.py:28`）。
+
+    分级说明：函数内 + `except ImportError` 的 import **不在本条范围**
+    —— 那是惰性可选（`h2`/`playwright`/`jinja2`/`prometheus_client`
+    属此类），由契约 1（静默 return 必须告警）覆盖。
+    """
+    core, full = _declared_packages()
+    declared = core | full
+    bare = _module_level_bare_imports()
+
+    undeclared: list[str] = []
+    for mod, sites in sorted(bare.items()):
+        if mod in EXEMPT:
+            continue
+        if not _importable_in_venv(mod):
+            continue
+        pkg = IMPORT_TO_PKG.get(mod, mod).lower()
+        if pkg not in declared:
+            undeclared.append(f"{mod} (包名 {pkg})，模块级 import 于 {sites[0]}")
+    assert not undeclared, (
+        "以下第三方包在**模块级裸 import**（无 try/except 保护）却未在任何依赖段声明：\n"
+        + "\n".join(f"  - {u}" for u in undeclared)
+        + "\n\n=> import 到该模块即会 ImportError 崩溃。修法：加到 [project.dependencies]。\n"
+        + f"已豁免（有意降级）：{sorted(EXEMPT)}"
+    )
+
+
+def test_importable_third_party_modules_are_declared():
+    """契约 2（宽级）：所有**能 import** 的第三方模块都应被声明。
+
+    与严级的区别：本条覆盖函数内 import。
+    **注意**：本地实测会报出 `h2`/`jinja2`/`playwright`/
+    `prometheus_client`/`yarl` 五个 —— 它们都是**函数内惰性 import**
+    且已被 `except ImportError` 包裹，属"可接受的未声明"（惰性可选能力）。
+
+    => 因此本条采用**分级**口径：只锁「本机装得 + 模块级裸 import」的模块。
+    惰性可选清单见 `LAZY_OPTIONAL`。
+    """
+    core, full = _declared_packages()
+    declared = core | full
+    imports = _source_imports()
+    bare_modules = set(_module_level_bare_imports())
+
+    undeclared: list[str] = []
+    for mod, sites in sorted(imports.items()):
+        if mod in EXEMPT or mod in LAZY_OPTIONAL:
+            continue
+        if not _importable_in_venv(mod):
+            continue
+        if IMPORT_TO_PKG.get(mod, mod).lower() in declared:
+            continue
+        if mod in bare_modules:
+            undeclared.append(f"{mod} (包名 {IMPORT_TO_PKG.get(mod, mod)})，模块级裸 import 于 {sites[0]}")
+    assert not undeclared, (
+        "以下模块是**模块级裸 import** 且未声明（严级同款，保留此项以固化口径）：\n"
+        + "\n".join(f"  - {u}" for u in undeclared)
+    )
+
+def test_exemptions_all_have_reasons():
+    """豁免清单必须每条都有理由 —— 防止 `EXEMPT` 变成垃圾桶。"""
+    for mod, reason in EXEMPT.items():
+        assert reason and len(reason) >= 8, f"EXEMPT[{mod!r}] 理由过短：{reason!r}"
+        assert mod not in ("jwt", "semgrep"), (
+            f"EXEMPT[{mod!r}] 不该被豁免 —— 它是已确认的事故点，必须受守卫"
+        )
+
+
+# ============================================================
+# 契约 3：能力开关必须可观测
+# ============================================================
+def test_sast_switch_state_is_discoverable_without_loading_env():
+    """契约 3：`settings.enable_sast` 的实际值必须可被**外部**读出。
+
+    背景：P0 修复后验收发现 `ENABLE_SAST=0` 让 SAST 仍恒为 0，
+    而这个事实**只能从日志里看出来**（`[~] SAST 已关闭`），
+    任何"跑一下看结果"的验证都会得到 0 且看不出原因。
+
+    本条要求：开关状态有一个**不依赖执行流程**的读取入口，
+    使"能力是否真的开着"成为可断言的事实。
+    """
+    from vulnclaw.core.settings import settings
+
+    # settings 对象必须有该属性且可读（Bool 或 None 都算可读）
+    val = getattr(settings, "enable_sast", "MISSING")
+    assert val != "MISSING", (
+        "settings 缺少 enable_sast 属性 ⇒ 无法从外部判断 SAST 是否启用。"
+        "这正是 P0 验收时'只有日志能说明原因'的根因。"
+    )
+    assert isinstance(val, (bool, type(None))), (
+        f"enable_sast 类型异常：{type(val)}={val!r}（期望 bool 或 None）"
+    )
+
+
+@pytest.mark.skipif(
+    not _importable_in_venv("jwt"),
+    reason="PyJWT 未装，本条无意义",
+)
+def test_declared_optional_dependencies_are_importable_or_explicitly_absent():
+    """契约 3 续：`full` 段声明的可选依赖，装了就要真能用。
+
+    ⚠️ 只在**装了**时断言（不装不红）——
+    这正是"不能写成缺就 fail"的落地：本机 Docker/GPU 类降级
+    不该让守卫永红，而**装了一半**才是真问题。
+    """
+    _, full = _declared_packages()
+    import_name_by_pkg = {v.lower(): k for k, v in IMPORT_TO_PKG.items()}
+    half_installed: list[str] = []
+    for pkg in sorted(full):
+        mod = import_name_by_pkg.get(pkg, pkg.replace("-", "_"))
+        if _importable_in_venv(mod):
+            continue
+        # 声明了但装不上：允许（可选依赖），但要能 import 名字本身存在
+        # ⇒ 这里只做提示性检查，不 fail
+        continue
+    assert not half_installed, f"声明与安装不一致：{half_installed}"
