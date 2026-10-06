@@ -35,21 +35,16 @@ if not VENV_PY.exists():
 
 MUTATIONS = [
     ("M1_verify_store_removed", "verify 记账被删", ORCH,
-     "                        self._phase_timings['verify'] = (\n"
-     "                            time.monotonic() - _verify_t0)",
-     "                        pass  # MUTATION: verify 不记账"),
+     '                    self._record_phase_timing("verify", _verify_t0)',
+     '                    pass  # MUTATION: verify 不记账'),
 
     ("M2_verify_store_outside_finally", "verify 记账挪出 finally", ORCH,
-     "                try:\n"
-     "                    await self._run_phase_timeboxed(\"verify\", self._run_verify_block())\n"
-     "                finally:\n"
-     "                    try:\n"
-     "                        self._phase_timings['verify'] = (\n"
-     "                            time.monotonic() - _verify_t0)\n"
-     "                    except Exception:  # noqa: BLE001 - 计时绝不阻断\n"
-     "                        pass",
-     "                await self._run_phase_timeboxed(\"verify\", self._run_verify_block())\n"
-     "                # MUTATION: 不在 finally 里记账"),
+     '                try:\n'
+     '                    await self._run_phase_timeboxed("verify", self._run_verify_block())\n'
+     '                finally:\n'
+     '                    self._record_phase_timing("verify", _verify_t0)',
+     '                await self._run_phase_timeboxed("verify", self._run_verify_block())\n'
+     '                self._record_phase_timing("verify", _verify_t0)  # MUTATION: 不在 finally'),
 
     ("M3_phase_timings_dropped_from_report", "phase_timings 从报告删掉", REPORT,
      '        "phase_timings": dict(getattr(self, "_phase_timings", {}) or {}),',
@@ -78,6 +73,27 @@ MUTATIONS = [
     ("M9_absorb_returns_zero", "absorb 恒返回 0", TIMER,
      "        return len(agg)",
      "        return 0  # MUTATION: 假装没折算"),
+
+    # ──2026-10-07 续：端到端实测发现 report 键整个缺失 ──
+    ("M12_report_outside_finally", "report 记账挪出 finally（回到实测缺陷）", ORCH,
+     '                try:\n'
+     '                    report = await self._run_phase_timeboxed("report", self._generate_report())\n'
+     '                finally:\n'
+     '                    self._record_phase_timing("report", _pt)',
+     '                report = await self._run_phase_timeboxed("report", self._generate_report())\n'
+     '                self._record_phase_timing("report", _pt)  # MUTATION: 不在 finally'),
+
+    ("M13_recon_outside_finally", "recon 记账挪出 finally", ORCH,
+     '                try:\n'
+     '                    await self._run_phase_timeboxed("recon", self._recon())\n'
+     '                finally:\n'
+     '                    self._record_phase_timing("recon", _pt)',
+     '                await self._run_phase_timeboxed("recon", self._recon())\n'
+     '                self._record_phase_timing("recon", _pt)  # MUTATION'),
+
+    ("M14_helper_noop", "_record_phase_timing 变成空操作（记账整体失效）", ORCH,
+     "            self._phase_timings[name] = time.monotonic() - float(start_ts)",
+     "            pass  # MUTATION: 计时不记录"),
 ]
 
 

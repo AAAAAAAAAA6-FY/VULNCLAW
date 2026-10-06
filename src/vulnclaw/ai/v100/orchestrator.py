@@ -1963,6 +1963,32 @@ class V100Orchestrator(FindingEvidenceMixin):
             return bool(settings.agent_coordinator_enabled)
         return True
 
+    def _record_phase_timing(self, name: str, start_ts: float) -> None:
+        """把某阶段耗时记进 `_phase_timings`（**绝不抛**）。
+
+        2026-10-07（P0-3 续）新增的**单一记账入口**。
+        起因是端到端实测发现 `phase_timings` 里 **`report` 键整个缺失**
+        ⇒ 报告 `unmeasured_phases` 含 `report`。
+
+        根因是一类**同型缺陷**：`recon`/`taskgen`/`scan`/`report`
+        都写成"顺序两行"——
+
+            await self._run_phase_timeboxed(...)
+            self._phase_timings[x] = time.monotonic() - _pt
+
+        ⇒ **一旦该阶段抛异常/超时，第二行永远不执行**
+        ⇒ 该段耗时**彻底消失**，台账里表现为 `0.0`
+        ⇒ 读起来像"这个阶段不耗时"，真实是"没测出来"
+        ⇒ 与「未执行伪装成已执行但无发现」同型。
+
+        ⇒ 统一改为在 `finally` 里调本方法，**异常路径也记账**。
+        计时失败（理论上不该发生）也不阻断主流程。
+        """
+        try:
+            self._phase_timings[name] = time.monotonic() - float(start_ts)
+        except Exception:  # noqa: BLE001 - 计时绝不阻断主流程
+            logger.debug(f"[phase_timing] 记录 {name} 耗时失败（忽略）")
+
     async def _record_coord_timing(self, name: str, enabled_stage: bool, coro):
         """SP18: 执行协调阶段协程，仅当阶段实际启用时写入耗时与编排账本起止时间。"""
         _start = time.monotonic()
@@ -2139,12 +2165,22 @@ class V100Orchestrator(FindingEvidenceMixin):
                 logger.info("   [DualAgent] 已启用双智能体并行：广度 scan 与深度 AgentCoordinator 同时执行")
             _pt = time.monotonic()
             async with self._stage("recon"):
-                await self._run_phase_timeboxed("recon", self._recon())
-            self._phase_timings['recon'] = time.monotonic() - _pt
+                # 2026-10-07（P0-3 续）：计时包进 finally。
+                # 实测打脸：`phase_timings` 里 report 键**整个缺失**
+                # ⇒ 端到端报告 `unmeasured_phases` 含 `report`。
+                # 根因同型：recon/taskgen/scan/report 都只在**不抛异常**时记账
+                # ⇒ 一超时/抛异常该段耗时**彻底消失**，读起来是"0 秒"、
+                # 真实是"没测出来"（未执行伪装成已执行）。
+                try:
+                    await self._run_phase_timeboxed("recon", self._recon())
+                finally:
+                    self._record_phase_timing("recon", _pt)
             _pt = time.monotonic()
             async with self._stage("taskgen"):
-                await self._run_phase_timeboxed("taskgen", self._generate_tasks())
-            self._phase_timings['taskgen'] = time.monotonic() - _pt
+                try:
+                    await self._run_phase_timeboxed("taskgen", self._generate_tasks())
+                finally:
+                    self._record_phase_timing("taskgen", _pt)
             await self._feed_live_intake()
             async with self._stage("scan"):
                 # 在任务执行之前启动流水线验证后台协程，任务边产出 finding 边验证。
@@ -2191,7 +2227,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                     )
                 else:
                     await self._run_phase_timeboxed("scan", self._execute_with_limiting())
-                self._phase_timings['scan'] = time.monotonic() - _pt
+                self._record_phase_timing("scan", _pt)
 
             # C3: 成本预算熔断——扫描阶段累计 AI 成本超预算则降级纯引擎模式，防失控
             self._maybe_trip_cost_breaker()
@@ -2237,11 +2273,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                 try:
                     await self._run_phase_timeboxed("verify", self._run_verify_block())
                 finally:
-                    try:
-                        self._phase_timings['verify'] = (
-                            time.monotonic() - _verify_t0)
-                    except Exception:  # noqa: BLE001 - 计时绝不阻断
-                        pass
+                    self._record_phase_timing("verify", _verify_t0)
 
             self._force_gc()
             await self._finalize_nuclei_update()
@@ -2270,8 +2302,15 @@ class V100Orchestrator(FindingEvidenceMixin):
                     except Exception:  # noqa: BLE001
                         audit_suppressed()
                 _pt = time.monotonic()
-                report = await self._run_phase_timeboxed("report", self._generate_report())
-                self._phase_timings['report'] = time.monotonic() - _pt
+                # 2026-10-07（P0-3 续）：report 计时同样放进 finally。
+                # 实测打脸：`phase_timings` 里**没有 report 键**
+                # ⇒ 端到端报告 `unmeasured_phases` 含 `report`
+                # ⇒ 原实现只在**不抛异常**时才记账，一超时就彻底消失
+                # （与 verify 的漏记同型：异常路径丢耗时）。
+                try:
+                    report = await self._run_phase_timeboxed("report", self._generate_report())
+                finally:
+                    self._record_phase_timing("report", _pt)
             # SH17.1: 实际命中的阶段超时写进报告（账本可查）
             if isinstance(report, dict):
                 report["phase_timeouts"] = list(self._phase_timeouts_hit)

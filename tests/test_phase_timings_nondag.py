@@ -42,6 +42,23 @@ def _load_timer():
     return mod
 
 
+def _recorded_phases(tree) -> set:
+    """走 `_record_phase_timing()` 记账入口的阶段名集合。
+
+    2026-10-07 起记账统一到该入口（原先是散落的直接赋值）。
+    ⚠️ 排除记账函数自身的形参 `name`（那不是阶段名）。
+    """
+    return {
+        c.args[0].value
+        for c in ast.walk(tree)
+        if isinstance(c, ast.Call)
+        and isinstance(c.func, ast.Attribute)
+        and c.func.attr == "_record_phase_timing"
+        and c.args and isinstance(c.args[0], ast.Constant)
+        and c.args[0].value != "name"
+    }
+
+
 # ============================================================
 # ① `verify` 必须记账（它曾是唯一漏记的阶段）
 # ============================================================
@@ -50,22 +67,16 @@ def test_verify_phase_timing_is_recorded():
 
     实测缺陷：它走 `_run_phase_timeboxed("verify", ...)`，
     而 recon/scan/report 都有 `_phase_timings[...] = ...` 埋点，
-    **唯独 verify 没有** ⇒ 台账里 verify 恒 0。
+    **唯独verify 没有** ⇒ 台账里 verify 恒 0。
+
+    ⚠️ 2026-10-07 修订：记账已统一到 `_record_phase_timing()` 单一入口
+    （原先是散落各处的 `self._phase_timings[x] = ...` 直接赋值），
+    ⇒ 本守卫改为查该入口的调用集合。
     """
     tree = ast.parse(ORCH.read_text(encoding="utf-8"))
-    stores = [
-        n for n in ast.walk(tree)
-        if isinstance(n, ast.Assign)
-        for t in n.targets
-        if isinstance(t, ast.Subscript)
-        and isinstance(t.value, ast.Attribute)
-        and t.value.attr == "_phase_timings"
-        and isinstance(t.slice, ast.Constant)
-        and t.slice.value in ("recon", "verify", "report")
-    ]
-    got = sorted({s.targets[0].slice.value for s in stores})
-    assert "verify" in got, (
-        f"`_phase_timings` 记了 {got}，但**缺 verify**"
+    recorded = _recorded_phases(tree)
+    assert "verify" in recorded, (
+        f"记了 {sorted(recorded)}，但**缺 verify**"
         " ⇒ verify 阶段耗时恒为 0，台账答不出'验证花了多久'"
     )
 
@@ -75,19 +86,163 @@ def test_verify_timing_is_in_finally_block():
 
     否则 verify 一超时/抛异常 → 该段耗时**彻底消失**
     ⇒ 与"未执行伪装成已执行"同型：读起来是0，实际是"没测出来"。
+
+    ⚠️ 用 **AST 结构判定**（`finalbody` 里的 Call 节点），
+    不用 `ast.unparse` 文本匹配 —— 后者会先栽在引号转义上，
+    而且注释里的同名字符串会造成假绿（本项目已多次踩坑）。
     """
     tree = ast.parse(ORCH.read_text(encoding="utf-8"))
     found = False
     for n in ast.walk(tree):
         if not isinstance(n, ast.Try) or not n.finalbody:
             continue
-        seg = ast.unparse(n.finalbody)
-        if "_phase_timings['verify']" in seg or '_phase_timings["verify"]' in seg:
-            found = True
-            break
+        for stmt in n.finalbody:
+            for c in ast.walk(stmt):
+                if (isinstance(c, ast.Call)
+                        and isinstance(c.func, ast.Attribute)
+                        and c.func.attr == "_record_phase_timing"
+                        and c.args and isinstance(c.args[0], ast.Constant)
+                        and c.args[0].value == "verify"):
+                    found = True
     assert found, (
         "verify 计时不在 finally 里 ⇒ 异常/超时路径下该段耗时会彻底丢失"
     )
+
+
+def test_record_phase_timing_helper_actually_writes():
+    """⛔⛔ `_record_phase_timing` 必须**真的写** `_phase_timings`。
+
+    ⚠️ 这条是变异验证补上的（**M14 SURVIVED**）：
+    把函数体改成 `pass`（= 计时整体失效、所有阶段又变0）
+    时，**所有已有守卫依然全绿** ——
+    因为它们只查"调用点在不在 finally 里"，**没人查被调用者到底干什么**。
+
+    ⇒ 典型"守卫查名字、不查行为"假绿。
+    ⇒ 断言必须落在"函数体里有对 `_phase_timings` 的订阅赋值"上。
+    """
+    tree = ast.parse(ORCH.read_text(encoding="utf-8"))
+    fn = next(
+        (n for n in ast.walk(tree)
+         if isinstance(n, ast.FunctionDef) and n.name == "_record_phase_timing"),
+        None,
+    )
+    assert fn is not None, "找不到 `_record_phase_timing` 方法（改名了？守卫需同步）"
+    writes = [
+        n for n in ast.walk(fn)
+        if isinstance(n, ast.Assign)
+        for t in n.targets
+        if isinstance(t, ast.Subscript)
+        and isinstance(t.value, ast.Attribute)
+        and t.value.attr == "_phase_timings"
+    ]
+    assert writes, (
+        "`_record_phase_timing` 函数体里没有对 `_phase_timings` 的赋值"
+        " ⇒ 它是个空操作，所有阶段计时都会丢失"
+        "（调用点守卫全绿也没用 —— 被调用者什么都不做）"
+    )
+
+
+def test_record_phase_timing_never_raises():
+    """⛔ `_record_phase_timing` 必须吞掉异常（计时绝不阻断主流程）。"""
+    tree = ast.parse(ORCH.read_text(encoding="utf-8"))
+    fn = next(n for n in ast.walk(tree)
+              if isinstance(n, ast.FunctionDef) and n.name == "_record_phase_timing")
+    has_bare_handler = any(
+        isinstance(h.type, ast.Name) and h.type.id == "Exception"
+        for n in ast.walk(fn) if isinstance(n, ast.Try)
+        for h in n.handlers
+    )
+    assert has_bare_handler, (
+        "`_record_phase_timing` 没有兜底 except ⇒ 计时异常会打断扫描主流程"
+    )
+
+
+# ============================================================
+# ②⛔ 同型缺陷：`report` 键整个缺失（2026-10-07 端到端实测打脸）
+#
+# 第一次非 DAG 端到端跑出来的 `phase_timings`：
+#     {"recon": 422.5, "taskgen": 18.1, "scan": 234.2,
+#      "chain_router":..., "agent_coordinator":..., "verify": 0.006}
+#     ← **没有 `report` 键**
+# ⇒ 报告 `unmeasured_phases` 含 `report`
+# ⇒ 根因同型：`await ...` 与 `self._phase_timings['report'] = ...`
+#   是**顺序两行**，一旦该阶段抛异常/超时，第二行永不执行。
+# ============================================================
+def test_report_phase_timing_is_recorded():
+    """⛔⛔ `report` 必须记账（实测它曾整个缺失）。"""
+    tree = ast.parse(ORCH.read_text(encoding="utf-8"))
+    calls = {
+        c.args[0].value
+        for c in ast.walk(tree)
+        if isinstance(c, ast.Call)
+        and isinstance(c.func, ast.Attribute)
+        and c.func.attr == "_record_phase_timing"
+        and c.args
+        and isinstance(c.args[0], ast.Constant)
+    }
+    for phase in ("recon", "taskgen", "scan", "verify", "report"):
+        assert phase in calls, (
+            f"`{phase}` 没有走 `_record_phase_timing` 记账"
+            " ⇒ 异常路径下该段耗时彻底消失（台账显示 0 = '没测出来'而非'不耗时'）"
+        )
+
+
+def test_all_phase_timing_calls_are_in_finally_or_gather():
+    """⛔⛔ 每个 `_record_phase_timing` 调用都必须在 `finally` 里。
+
+    ⚠️ 例外：`scan` 走 `asyncio.gather(..., return_exceptions=True)`
+    ⇒ 异常被 gather 收拢、**不会向上抛到调用点**
+    ⇒ 那条路径天然安全，本守卫显式按行号确认它在 gather 之后（不是放过）。
+
+    ⚠️⚠️ 写这个守卫时我第一版犯了两个错（都被本守卫自己抓出来）：
+      ① 拿 `str.find()` 的**字符偏移**去比 `lineno`（**行号**）⇒ 单位不一致
+      ② `find` 全文搜索 ⇒ 拿到的是**第一个** `return_exceptions=True`
+         （本文件测试代码里也有一个）⇒ 判断依据落到错误的行
+      ⇒ 正确做法：一律用 **AST 行号**，并在同一 `Try`/`gather` 结构内判定。
+    """
+    tree = ast.parse(ORCH.read_text(encoding="utf-8"))
+
+    # gather(..., return_exceptions=True) 所在的行号集合（AST，非文本偏移）
+    gather_lines = {
+        n.lineno for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "gather"
+        and any(kw.arg == "return_exceptions" for kw in n.keywords)
+    }
+    assert gather_lines, "找不到 gather(..., return_exceptions=True) ⇒ 守卫前提失效"
+
+    # finally 内的调用
+    protected = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Try) and n.finalbody:
+            for c in ast.walk(ast.Module(body=n.finalbody, type_ignores=[])):
+                if (isinstance(c, ast.Call)
+                        and isinstance(c.func, ast.Attribute)
+                        and c.func.attr == "_record_phase_timing"
+                        and c.args and isinstance(c.args[0], ast.Constant)):
+                    protected.add(c.lineno)
+
+    calls = [
+        c for c in ast.walk(tree)
+        if isinstance(c, ast.Call)
+        and isinstance(c.func, ast.Attribute)
+        and c.func.attr == "_record_phase_timing"
+        and c.args and isinstance(c.args[0], ast.Constant)
+        and c.args[0].value != "name"
+    ]
+    assert calls, "没有任何阶段计时调用 ⇒ 守卫前提失效"
+
+    for c in calls:
+        phase = c.args[0].value
+        if c.lineno in protected:
+            continue
+        # 例外：位于 gather(return_exceptions=True) 之后的 scan
+        assert phase == "scan" and any(g < c.lineno for g in gather_lines), (
+            f"`{phase}` 的计时在 line {c.lineno}，既不在 finally 里，"
+            f"也不在 gather(return_exceptions=True)（行 {sorted(gather_lines)}）之后"
+            " ⇒ 该阶段抛异常时耗时彻底消失"
+        )
 
 
 # ============================================================
