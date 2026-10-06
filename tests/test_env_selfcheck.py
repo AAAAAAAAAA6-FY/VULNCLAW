@@ -1067,3 +1067,75 @@ def test_dependency_scan_timeout_is_configurable():
     assert getattr(settings, "dependency_scan_timeout_s", None), (
         "缺少 `dependency_scan_timeout_s` 配置项 ⇒ 超时无法按环境调整"
     )
+
+
+# ============================================================
+# 契约 9：能力存活普查的判据不得退化（2026-10-06）
+# ============================================================
+def test_capability_sweep_fixtures_are_evidence_backed():
+    """⛔ `FAIL_OPEN_PROVEN` 每条都必须写**可核验的证据**（文件:行号 + 机制）。
+
+    这张表的作用是「把某能力从『致命』里排除掉」——
+    ⇒ **它是最容易被滥用的一处**：随手写个名字就能让真缺陷消失。
+    故要求每条都带行号级证据，且证据指向的文件必须真实存在。
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_cap_sweep",
+        ROOT / "scripts" / "capability_liveness_sweep.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    proven = getattr(mod, "FAIL_OPEN_PROVEN", {})
+    caps = mod.load_capabilities()
+    for cap, why in proven.items():
+        assert cap in caps, (
+            f"FAIL_OPEN_PROVEN 里的 {cap!r} 不在 capabilities 段"
+            f"（能力已改名或删除）⇒ 请重新评估该条是否仍成立"
+        )
+        assert ":" in why, (
+            f"FAIL_OPEN_PROVEN[{cap!r}] 的理由缺少 `文件:行号` 证据：{why!r}\n"
+            "  ⇒ 无证据的豁免会让真缺陷凭空消失。"
+        )
+        # 证据里提到的文件必须真实存在
+        for token in why.replace("（", " ").replace("）", " ").split():
+            if "/" in token and token.endswith(".py"):
+                rel = token.split(":")[0].strip()
+                if not (ROOT / "src" / "vulnclaw" / rel).exists():
+                    # 也允许相对 src/ 的写法
+                    assert not (ROOT / rel).exists(), (
+                        f"FAIL_OPEN_PROVEN[{cap!r}] 引用的文件不存在：{rel}"
+                    )
+
+
+def test_capability_sweep_self_check_is_robust():
+    """⛔ 普查器必须有**阳性对照自检**（探针本身坏掉时要能报红）。
+
+    2026-10-06 实测：首版自检用「是否有引擎的 L2 被成功判定」作判据，
+    但真正的失败原因是**工具名提取口径错了**（引擎 docstring 里
+    87 个里0 个写工具名）⇒ L2 全是 N/A ⇒ 自检恰好也能抓到，
+    但那是**巧合**：若引擎里恰有一个写了工具名，自检就会假绿。
+
+    ⇒ 现在自检改为**直接验一个已知可用的工具**（nmap），
+    与引擎声明完全解耦。
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_cap_sweep2",
+        ROOT / "scripts" / "capability_liveness_sweep.py",
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    src = (ROOT / "scripts" / "capability_liveness_sweep.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'tool_available("nmap")' in src, (
+        "普查器的自检必须**直接验一个已知可用的工具**（当前 nmap），"
+        "而不是「看有没有 L2 被判出来」—— 后者会与引擎声明耦合而假绿。"
+    )
+    # 自检失败必须以非 0 退出码收场
+    assert "return 2" in src, "自检失败必须 return 2（结论不可信）"

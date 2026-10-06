@@ -42,6 +42,7 @@ HTTPX = ROOT / "src" / "vulnclaw" / "core" / "http_client.py"
 SETTINGS_CFG = ROOT / "src" / "vulnclaw" / "config" / "settings.py"
 ENV_EXAMPLE = ROOT / ".env.example"
 DEPSCAN = ROOT / "src" / "vulnclaw" / "code" / "dependency_scanner.py"
+SWEEP = ROOT / "scripts" / "capability_liveness_sweep.py"
 TEST_FILE = "tests/test_env_selfcheck.py"
 
 VENV_PY = ROOT / "venv" / "Scripts" / "python.exe"
@@ -59,6 +60,7 @@ BACKUPS = {
     SETTINGS_CFG: _TMP / "envmut_settings_cfg.py",
     ENV_EXAMPLE: _TMP / "envmut_env_example",
     DEPSCAN: _TMP / "envmut_depscan.py",
+    SWEEP: _TMP / "envmut_sweep.py",
 }
 
 MUTATIONS = [
@@ -89,6 +91,20 @@ MUTATIONS = [
         GUARD,
         '    "torch": "本机无 NVIDIA GPU，训练/蒸馏路径属有意降级",\n',
         '    "torch_unused_mutation": "x",  # MUTATION: 理由被掏空\n',
+    ),
+    (
+        "M17_failopen_proven_without_evidence",
+        "FAIL_OPEN_PROVEN 去掉证据（真缺陷被凭空豁免）",
+        ROOT / "scripts" / "capability_liveness_sweep.py",
+        '    "cross_check": (\n        "modules/vuln_scanner/cross_verify.py:219 无条件设 "',
+        '    "cross_check": ("无证据的豁免",\n        "modules/vuln_scanner/cross_verify.py:219 无条件设 "',
+    ),
+    (
+        "M18_sweep_selfcheck_decoupled",
+        "普查器自检改回耦合式（假绿风险）",
+        ROOT / "scripts" / "capability_liveness_sweep.py",
+        '    _probe = tool_available("nmap")',
+        "    _probe = None  # MUTATION: 自检与引擎声明耦合",
     ),
     (
         "M16_timeout_uses_getattr_fallback",
@@ -274,7 +290,9 @@ def main() -> int:
             #   拿 tomllib 能解析的 pyproject.toml 去 ast.parse ⇒ 必然报
             #   "cannot assign to expression"，被误判成 INVALID。
             try:
-                if target.suffix in (".example",) or target.name == ".env.example":
+                if target.suffix == ".py" and target.name == "capability_liveness_sweep.py":
+                    ast.parse(mutated)  # 语法层面必须有效
+                elif target.suffix in (".example",) or target.name == ".env.example":
                     pass  # 纯文本，无需语法校验
                 elif target.suffix == ".toml":
                     tomllib.loads(mutated)
