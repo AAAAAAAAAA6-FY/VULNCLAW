@@ -227,64 +227,81 @@ async def run_code_audit(args):
 
 
 
-        try:
+        # 2026-10-06 P0 闭环（第三重）：**能力被配置关闭时必须进 errors**。
+        #
+        # 事故：`SemgrepAdapter.scan()` 在 `ENABLE_SAST=0` 时
+        # **正常返回 [] 而不抛异常** ⇒ 下面那个 `except Exception` 根本不触发
+        # => errors 里没有 Semgrep 条目
+        # => 摘要上只显示「Semgrep 发现: 0」，读起来像"扫过了、没发现问题"，
+        #    实际是**根本没扫**
+        # => MCP code.audit 的 partial 判定也拿不到依据
+        #    （对照：CodeQL 未安装时是显式 errors.append，所以它能报出来）
+        from vulnclaw.config.settings import settings as _sast_settings
+        if not _sast_settings.enable_sast:
+            _msg = "Semgrep 未执行（ENABLE_SAST=0，代码审计能力已关闭）"
+            errors.append(_msg)
+            print(f"⚠️ {_msg}")
+        else:
+            try:
 
 
 
-            from vulnclaw.code.engines.semgrep_adapter import SemgrepAdapter
+                from vulnclaw.code.engines.semgrep_adapter import SemgrepAdapter
 
 
 
-            adapter = SemgrepAdapter(config="auto", timeout=300)
+                adapter = SemgrepAdapter(config="auto", timeout=300)
 
 
 
-            rulesets = ['p/python', 'p/flask', 'p/secrets', 'p/command-injection']
+                rulesets = ['p/python', 'p/flask', 'p/secrets', 'p/command-injection']
 
 
 
-            for ruleset in rulesets:
+                for ruleset in rulesets:
 
 
 
-                print(f"🔍 Semgrep 扫描规则 {ruleset} ...")
+                    print(f"🔍 Semgrep 扫描规则 {ruleset} ...")
 
 
 
-                batch = await adapter.scan(repo_path, rules=ruleset)
+                    batch = await adapter.scan(repo_path, rules=ruleset)
 
 
 
-                findings.extend(batch)
+                    findings.extend(batch)
 
 
 
-            semgrep_findings_count = len(findings)
+                semgrep_findings_count = len(findings)
 
 
 
-            print(f"Semgrep 扫描完成: {len(findings)} 个发")
+                print(f"Semgrep 扫描完成: {len(findings)} 个发")
 
 
 
 
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
-            errors.append(f"Semgrep 扫描失败: {e}")
+                errors.append(f"Semgrep 扫描失败: {e}")
 
 
 
-            print(f"Semgrep 扫描失败: {e}")
+                print(f"Semgrep 扫描失败: {e}")
 
 
 
-            import traceback
+                import traceback
 
 
 
-            traceback.print_exc()
+            except Exception as e:  # noqa: BLE001 - T15: 单点异常不得中断主流程
+                errors.append(f"Semgrep 扫描失败: {e}")
+                print(f"Semgrep 扫描失败: {e}")
 
 
 

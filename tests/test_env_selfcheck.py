@@ -433,3 +433,69 @@ def test_declared_optional_dependencies_are_importable_or_explicitly_absent():
         # ⇒ 这里只做提示性检查，不 fail
         continue
     assert not half_installed, f"声明与安装不一致：{half_installed}"
+
+
+# ============================================================
+# 契约 4：流水线层「能力被关闭」必须进 errors（2026-10-06 第三重）
+# ============================================================
+def test_code_audit_runner_reports_disabled_sast_in_errors():
+    """⛔ `code_audit_runner` 在 SAST 关闭时**必须**往 `errors` 里登记。
+
+    事故（第三重）：`SemgrepAdapter.scan()` 在 `ENABLE_SAST=0` 时
+    **正常返回 `[]` 而不抛异常** ⇒ runner 里的 `except Exception` 根本不触发
+    ⇒ `errors` 里没有 Semgrep 条目
+    ⇒ 摘要只显示「Semgrep 发现: 0」，读起来像"扫过了、没发现问题"，
+    实际是**根本没扫** ⇒ MCP `code.audit` 的 `partial` 判定也拿不到依据。
+
+    对照组：CodeQL 未安装时是显式 `errors.append(...)`，所以它能报出来 ——
+    Semgrep 此前与CodeQL **行为不一致**，这本身就是缺陷。
+
+    本条用**源码结构口径**（非运行口径）判定，理由：
+    真实运行需要 semgrep 可执行文件，在别的机器上会 skip ⇒ 守卫生效不足。
+    """
+    import ast as _ast
+
+    src = (SRC / "runners" / "code_audit_runner.py").read_text(encoding="utf-8")
+    tree = _ast.parse(src)
+
+    # ⚠️ 2026-10-06 首版守卫有洞（变异验证 M6 SURVIVED 暴露）：
+    #   原实现逐**语句**找 `"errors.append" in stmt and "Semgrep" in stmt`，
+    #   而实际代码是两句：
+    #       _msg = "Semgrep 未执行（...）"
+    #       errors.append(_msg)          ← 这句**不含** "Semgrep" 字面
+    #   ⇒ 把 append 改成 pass 后守卫仍绿 ⇒ **假绿守卫**。
+    #
+    # 修法：判定**整个 if/else 块**的源码里是否同时出现
+    #「enable_sast」+「errors.append」+「Semgrep」，而不是逐语句看。
+    found = False
+    for node in _ast.walk(tree):
+        if not isinstance(node, _ast.If):
+            continue
+        seg = _ast.get_source_segment(src, node) or ""
+        if "enable_sast" not in seg:
+            continue
+        # ⚠️ 也不能只看「块里含 errors.append」——
+        #   else 分支里有 `SemgrepAdapter`，含 "Semgrep" 子串，
+        #   变异把 append 改成 pass 后块里仍能凑齐三个关键字 ⇒ 仍会假绿。
+        # ⇒ 必须判定 **`enable_sast` 关闭那一侧**（if 体 / else 的 else 体）
+        #   自身含 errors.append。
+        for branch in (node.body, node.orelse):
+            if not branch:
+                continue
+            bseg = "\n".join(
+                _ast.get_source_segment(src, st) or "" for st in branch
+            )
+            if "Semgrep" in bseg and "errors.append" in bseg:
+                # 必须是「因为 SAST 关闭而append」的那一侧：
+                # 即该分支所在的一侧不含 SemgrepAdapter 的实际调用
+                if "SemgrepAdapter" not in bseg:
+                    found = True
+                    break
+        if found:
+            break
+    assert found, (
+        "code_audit_runner 里找不到「SAST 关闭时 errors.append(Semgrep...)」的分支\n"
+        "⇒ SAST 关闭时摘要上只显示「Semgrep 发现: 0」，"
+        "读起来像扫过了、实际根本没扫（✅ 型静默失能，流水线层）。\n"
+        "  修法：与 CodeQL 保持一致 —— 开不了就errors.append 如实登记。"
+    )

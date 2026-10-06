@@ -37,6 +37,7 @@ PROBE = ROOT / "src" / "vulnclaw" / "core" / "target_capacity_probe.py"
 PYPROJECT = ROOT / "pyproject.toml"
 GUARD = ROOT / "tests" / "test_env_selfcheck.py"
 SETTINGS = ROOT / "src" / "vulnclaw" / "config" / "settings.py"
+RUNNER = ROOT / "src" / "vulnclaw" / "runners" / "code_audit_runner.py"
 TEST_FILE = "tests/test_env_selfcheck.py"
 
 VENV_PY = ROOT / "venv" / "Scripts" / "python.exe"
@@ -49,6 +50,7 @@ BACKUPS = {
     PYPROJECT: _TMP / "envmut_pyproject.toml",
     GUARD: _TMP / "envmut_guard.py",
     SETTINGS: _TMP / "envmut_settings.py",
+    RUNNER: _TMP / "envmut_runner.py",
 }
 
 MUTATIONS = [
@@ -79,6 +81,13 @@ MUTATIONS = [
         GUARD,
         '    "torch": "本机无 NVIDIA GPU，训练/蒸馏路径属有意降级",\n',
         '    "torch_unused_mutation": "x",  # MUTATION: 理由被掏空\n',
+    ),
+    (
+        "M6_runner_swallows_disabled_sast",
+        "runner 里 SAST 关闭不再 errors.append（第三重缺陷回归）",
+        ROOT / "src" / "vulnclaw" / "runners" / "code_audit_runner.py",
+        "            errors.append(_msg)",
+        "            pass  # MUTATION: 不再 errors.append（缺陷回归）",
     ),
     (
         "M5_sast_switch_not_discoverable",
