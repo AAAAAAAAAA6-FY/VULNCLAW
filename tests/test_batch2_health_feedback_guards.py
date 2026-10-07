@@ -40,14 +40,18 @@ def test_record_result_unknown_key_is_not_silent():
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, ast.AsyncFunctionDef) and n.name == "record_result")
     # 找 `if provider_key not in self.providers:` 的那个分支
+    # ⚠️⚠️ 必须**在 record_result 内**找 —— 全仓至少两处同名判断：
+    #   `get_client_by_provider` 里那处是 `raise ValueError`（语义完全不同）。
+    #   用 ast.walk 全文找会取到**第一个**（= get_client_by_provider 的）
+    #   ⇒ 变异 M1/M2 改record_result 的分支时守卫仍绿（实测 M1/M2 SURVIVED）。
     guard = None
-    for n in ast.walk(fn):
+    for n in ast.walk(fn):          # fn 已是 record_result
         if isinstance(n, ast.If):
             s = ast.unparse(n.test)
             if "not in self.providers" in s and "provider_key" in s:
                 guard = n
                 break
-    assert guard is not None, "找不到归属校验分支（结构变了？）"
+    assert guard is not None, "record_result 里找不到归属校验分支（结构变了？）"
 
     seg = ast.unparse(guard)
     # ⚠️⚠️ 判据必须是**日志内容**，不是"有没有日志调用"
@@ -71,16 +75,31 @@ def test_record_result_unknown_key_is_not_silent():
 
 
 def test_record_result_unknown_key_does_not_raise():
-    """⛔ 归属不上时**不许抛异常**（否则会打断扫描主流程）。"""
+    """⛔⛔ record_result 的归属分支**不许抛异常**（会打断扫描主流程）。
+
+    ⚠️ 这条同时是变异 M2 的捕获点。
+    对照：`get_client_by_provider` 里的同名判断**就该** raise
+    （那是"显式取一个不存在的供应商"，语义不同）⇒ 守卫必须限定在
+    `record_result` 内，否则会误判。
+    """
     tree = ast.parse(BAL.read_text(encoding="utf-8"))
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, ast.AsyncFunctionDef) and n.name == "record_result")
+    # 只看 record_result 内、归属判断之后的语句
+    guard = None
     for n in ast.walk(fn):
-        if isinstance(n, ast.Raise):
-            seg = ast.unparse(n)
-            assert "not in self.providers" not in seg, (
-                "归属校验分支里抛异常 ⇒ 记个健康账会打断扫描"
-            )
+        if isinstance(n, ast.If):
+            s = ast.unparse(n.test)
+            if "not in self.providers" in s and "provider_key" in s:
+                guard = n
+                break
+    assert guard is not None
+    raises = [n for n in ast.walk(guard) if isinstance(n, ast.Raise)]
+    assert not raises, (
+        f"record_result 的归属分支里抛了异常："
+        f"{[ast.unparse(r) for r in raises]}"
+        " ⇒ 记个健康账会打断扫描主流程（M2 变异的捕获点）"
+    )
 
 
 # ============================================================
@@ -196,18 +215,30 @@ def test_orchestrator_records_provider_key_on_both_paths():
         # ⚠️⚠️ 逐赋值点判定（变异 M7/M8 的根因）：
         #   两个赋值点各自都要有回写；只查"函数内任一处有"⇒ 删一处仍绿。
         # 做法：把该赋值点所在的 try 块**单独**取出来查。
-        blk = None
-        for n in ast.walk(fn):
-            if isinstance(n, ast.Try) and any(
-                    a is assign or (hasattr(a, "lineno") and a.lineno == assign.lineno)
-                    for a in ast.walk(n)):
-                if assign.lineno in range(n.lineno, n.end_lineno + 1):
-                    blk = n
-                    break
+        # ⚠️⚠️⚠️ 第三层坑：不能用"整个 try 块"判 —— 同一个 try 里
+        #   **同时**含成功回写与失败回写（M7/M8 的捕获点就在这）。
+        #   删掉其中一个，另一个仍让"块里有 True 也有 False"成立
+        #   ⇒ 变异 M7/M8 双双 SURVIVED。
+        # ⇒ 正确口径：**回写必须紧邻该赋值点**（同一 try 且行号在赋值点之后
+        #   的 12 行内），这样删掉任一个都会让该赋值点"没有回写"。
+        # ⚠️ 第四层坑：要取**最内层**含该赋值点的 try
+        #   （fallback 结构是try 套 try，外层不含回写）
+        #⇒ 取**范围最小**的那个（end - lineno 最小）。
+        cands = [n for n in ast.walk(fn)
+                 if isinstance(n, ast.Try)
+                 and n.lineno <= assign.lineno <= n.end_lineno
+                 and any("provider_key" in ast.unparse(s)
+                         for s in list(n.body) + [h for hh in n.handlers for h in hh.body])]
+        assert cands, f"line {assign.lineno} 所在 try 块内完全没有 provider_key 回写"
+        blk = min(cands, key=lambda n: n.end_lineno - n.lineno)
         assert blk is not None, f"line {lineno} 的赋值不在任何 try 块内"
-        bseg = ast.unparse(blk)
+        # 只取赋值点**之后**的语句（成功回写）
+        after = [s for s in blk.body if s.lineno > assign.lineno]
+        bseg = ast.unparse(ast.Module(body=after, type_ignores=[]))
         btrue = "record_result(provider_key, True)" in bseg.replace(" ", " ")
-        bfalse = "record_result(provider_key, False)" in bseg.replace(" ", " ")
+        # 失败回写在 handler 里
+        hseg = "".join(ast.unparse(h) for h in blk.handlers)
+        bfalse = "record_result(provider_key, False)" in hseg.replace(" ", " ")
         assert btrue, (
             f"line {lineno} 所在的 try 块里**没有成功回写**"
             " ⇒ 该路径成功不进balancer 账（M7 变异的捕获点）"
@@ -245,4 +276,134 @@ def test_provider_key_writeback_never_blocks_main_flow():
     assert covered, (
         "provider_key 回写**没有包在 try 里**"
         " ⇒ 记账异常（如锁问题）会打断扫描主流程"
+    )
+    # ⚠️⚠️ 变异 M9 的捕获点：上面只查"回写语句落在某个 try 的行号范围内"，
+    #   但把 `try:` / `except:` 两层**删掉**、回写裸露在函数体里，
+    #   行号依然落在外层 try 范围内 ⇒ 仍绿。
+    # ⇒ 必须查：**回写语句自身是否在一个"只包着它"的 try 的 body 里**，
+    #   且该try 必须带handler（否则 try 没有 except 也等于裸奔）。
+    naked = []
+    for w in writes:
+        # 找直接包含该语句的 try（同层，非外层）
+        host = None
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Try) and any(
+                    s is w for stmt in n.body for s in ast.walk(stmt)):
+                if n.lineno <= w.lineno <= n.end_lineno:
+                    host = n
+        if host is None or not host.handlers:
+            naked.append(w.lineno)
+    assert not naked, (
+        f"回写语句在 line {naked} **没有自己的 try/except 包裹**"
+        " ⇒ 记账异常会直接打断扫描主流程（M9 变异的捕获点）"
+    )
+
+
+# ============================================================
+# T2-3 verify（最大 LLM 消费者）必须回写健康
+# ============================================================
+VERIFY = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_verify.py"
+
+
+def test_verify_writes_health_feedback():
+    """⛔⛔ verify 的 LLM 调用**成功与失败都必须回写 balancer**。
+
+    实测（修复前）：全仓 `balancer.record_result` 的 6 个调用点
+    **全在 `phases_executor`**，`phases_verify` 一处都没有
+    ⇒ verify 侧厂商永远进不了冷却统计。
+    """
+    src = VERIFY.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    # 定位 ask_model 闭包
+    fn = next((n for n in ast.walk(tree)
+               if isinstance(n, ast.AsyncFunctionDef) and n.name == "ask_model"), None)
+    assert fn is not None, "找不到 ask_model（结构变了？）"
+    seg = ast.unparse(fn)
+    assert "record_result" in seg, (
+        "verify 的 ask_model **没有回写 balancer**"
+        " ⇒ 这条路径（最大的 LLM 消费者）的健康反馈恒为零"
+    )
+    # 成功与失败都要有
+    assert "record_result" in seg and "True" in seg, "verify 成功侧未回写"
+    assert "_feedback(provider_key, False" in seg, (
+        "verify 失败侧未回写 ⇒ 厂商失败永远进不了冷却统计"
+    )
+
+
+def test_verify_normalizes_provider_key_before_recording():
+    """⛔⛔⛔ **必须先归一 provider_key**，否则回写等于记了个空气。
+
+    ⚠️⚠️ 这是任务书点名的陷阱：`available_models` 里
+    **既有 provider key 也有模型名**（模型名来自模型路由器，
+    provider key 来自 `get_all_providers()`）。
+    ⇒ 不归一就直接 `record_result(model_name, ...)`，
+      会命中 `provider_balancer` 的
+      `if provider_key not in self.providers: return`
+      **静默丢弃** ⇒ 看起来改了，实际**零效果**。
+
+    变异做法：删掉归一函数 ⇒ 守卫必须红。
+    """
+    tree = ast.parse(VERIFY.read_text(encoding="utf-8"))
+    fn = next(n for n in ast.walk(tree)
+              if isinstance(n, ast.AsyncFunctionDef) and n.name == "ask_model")
+    seg = ast.unparse(fn)
+    assert "_norm_key" in seg, (
+        "ask_model 没有归一函数 `_norm_key`"
+        " ⇒ 模型名会直接当 provider_key 传给 record_result"
+        " ⇒ 命中静默 return = 记了个空气（看起来改了，实际零效果）"
+    )
+    # 归一必须查"是否已是 provider key"
+    assert "get_all_providers" in seg, (
+        "归一逻辑未检查'是否已是 provider key'"
+        " ⇒ 模型名与 provider key 混用无法区分"
+    )
+    assert "_model_to_provider" in seg, (
+        "归一逻辑未查 `_model_to_provider` 映射"
+        " ⇒ 纯模型名（如 glm-4-flash）归一不到厂商"
+    )
+    # 回写必须走归一后的 key
+    assert "_feedback(_norm_key" in seg or "_norm_key(key)" in seg or (
+        "record_result(_norm_key" in seg), (
+        "回写没有使用归一后的 key ⇒ 归一写了但没被用（等于没归一）"
+    )
+
+
+def test_verify_feedback_never_blocks():
+    """⛔ verify 的回写必须吞异常（记账失败不得中断验证）。"""
+    tree = ast.parse(VERIFY.read_text(encoding="utf-8"))
+    fn = next(n for n in ast.walk(tree)
+              if isinstance(n, ast.AsyncFunctionDef) and n.name == "_feedback")
+    handlers = [
+        h for n in ast.walk(fn) if isinstance(n, ast.Try) for h in n.handlers
+    ]
+    assert handlers, "回写函数没有 except ⇒ 记账异常会中断验证"
+    assert any(isinstance(h.type, ast.Name) and h.type.id == "Exception"
+               for h in handlers), (
+        "回写函数的 except 不是宽泛的 Exception"
+        " ⇒ 别的异常类型仍会中断验证"
+    )
+
+
+def test_verify_control_flow_unchanged():
+    """⛔⛔ **控制流不许变**：超时仍返回异常对象（弃权），其它异常仍上抛。
+
+    这是 T2-3 的回归护栏 —— 加回写很容易顺手改了异常语义，
+    而弃权/反对票的区分有专门的事故档案
+    （2026-09-18-verify-call-failure-counted-as-no）。
+    """
+    tree = ast.parse(VERIFY.read_text(encoding="utf-8"))
+    fn = next(n for n in ast.walk(tree)
+              if isinstance(n, ast.AsyncFunctionDef) and n.name == "ask_model")
+    seg = ast.unparse(fn)
+    # 超时分支必须 `return te`（弃权，不计票）
+    assert "except asyncio.TimeoutError" in seg, "超时分支被改动"
+    assert "return te" in seg, (
+        "超时不再返回异常对象 ⇒ 弃权语义被改"
+        "（按 False 计成反对票会让 required_votes 永远凑不够，"
+        "真洞被压成 confirmed=False）"
+    )
+    # 通用异常必须 raise（不能吞）
+    assert "raise" in seg.split("except Exception")[-1] or seg.count("raise") >= 1, (
+        "通用异常没有上抛 ⇒ 被静默吞掉"
+        " ⇒ verify 会误以为'没发现问题'（与弃权混淆）"
     )

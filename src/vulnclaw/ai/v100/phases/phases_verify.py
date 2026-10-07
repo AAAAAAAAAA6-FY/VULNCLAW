@@ -935,8 +935,41 @@ async def _verify_cross(
         # 每路请求单独超时 20s，防止单路模型卡死拖慢整条流式验证。
         _VERIFY_CROSS_TIMEOUT = settings.verify_cross_timeout_s
         async def ask_model(provider_key, client):
+            # ⚠️ 2026-10-07（T2-3）：verify 是**最大的 LLM 消费者**，
+            # 但原先成功/失败**都不回写 balancer** ⇒ 这条路径的健康反馈是零。
+            # 实测：全仓 `balancer.record_result` 的调用点全在 `phases_executor`
+            #（6 处），`phases_verify` 一处都没有。
+            # ⇒ 后果：verify 侧厂商**永远进不了冷却统计**。
+            #
+            # ⚠️⚠️ **关键陷阱**：`available_models` 里**既有 provider key
+            #   也有模型名**（见上方组装：模型名来自模型路由器，
+            #   provider key 来自 `get_all_providers()`）。
+            #   ⇒ 必须先经 `_model_to_provider` 归一，
+            #   否则 `record_result` 会在 `provider_balancer` 的
+            #   `if provider_key not in self.providers: return` 处
+            #   **静默丢弃 = 记了个空气**（看起来改了，实际零效果）。
+            def _norm_key(k: str) -> str:
+                """把模型名归一到 provider key；已是 provider key 则原样返回。"""
+                k = str(k or "")
+                try:
+                    if k in self.balancer.get_all_providers():
+                        return k
+                except Exception:  # noqa: BLE001 - 归一失败不该阻断验证
+                    pass
+                try:
+                    return self._model_to_provider.get(k) or k
+                except Exception:  # noqa: BLE001
+                    return k
+
+            async def _feedback(key: str, ok: bool, code: int = 0) -> None:
+                """回写健康（记账绝不阻断验证主流程）。"""
+                try:
+                    await self.balancer.record_result(_norm_key(key), ok, code)
+                except Exception:  # noqa: BLE001
+                    logger.debug("verify 侧 balancer 记账失败（忽略）")
+
             try:
-                return await asyncio.wait_for(
+                _r = await asyncio.wait_for(
                     client.ask(
                         prompt,
                         system=("Answer ONLY a single JSON object per the schema; "
@@ -950,10 +983,20 @@ async def _verify_cross(
                     ),
                     timeout=_VERIFY_CROSS_TIMEOUT,
                 )
+                # ⚠️ 必须 await 后才记账：拿到响应才代表这次真的成功
+                await _feedback(provider_key, True)
+                return _r
             except asyncio.TimeoutError as te:
                 # gather 用 return_exceptions=True，超时/异常统一交回主循环。
                 # ⚠️ 返回异常 = **弃权**（不计票）—— 见 docs/records/incidents/2026-09-18-verify-call-failure-counted-as-no.md：按 False 计成反对票会让 required_votes 永远凑不够，真洞被压成 confirmed=False。
+                await _feedback(provider_key, False, 408)
                 return te
+            except Exception as _e:  # noqa: BLE001 - 记账后才原样抛出，不改控制流
+                # ⚠️ 原先这里没有 except（异常交给 gather 收拢）
+                #   ⇒ 厂商失败**完全进不了冷却统计**。
+                #   这里只补记账，异常照常向上抛（**控制流不变**）。
+                await _feedback(provider_key, False)
+                raise
         # Keep provider order stable so votes and reports remain deterministic,
         # while allowing the three independent model calls to overlap.
         selected_models = available_models[:max(1, min(model_count, 3))]
