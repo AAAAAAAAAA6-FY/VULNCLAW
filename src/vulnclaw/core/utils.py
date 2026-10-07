@@ -837,8 +837,19 @@ def mark_http_archive_candidate(reason: str) -> None:
 
     用法（引擎侧，无需改动本模块）：在"疑似命中/需要人工复核"的请求前调用一次即可；
     标记是一次性的，被下一个归档判定消费。任何失败都静默——它绝不能影响扫描。
+
+    ⚠️ 开关关闭时**不留标记**（2026-10-07 修）。原因：标记的唯一消费点在
+    `_archive_http_exchange`，而该函数**第一条语句**就是 `if not settings.http_archive:
+    return` —— 开关关着时消费点根本到不了，标记会滞留在 ContextVar 里。
+    而 `ContextVar.set()` 写的是**当前上下文**：`asyncio.run` 的 Task 只继承一份
+    **副本**，Task 内的 `set(None)` 清不掉外层留下的那份。于是标记会跨请求/跨测试
+    泄漏，等开关被后续代码打开时，"本该跳过的干净 200"会被上一个请求的残留理由
+    强制拉进归档（实测：干净 200 被记成 candidate=True，reason=上一次的理由）。
+    这就是"单跑全绿、合跑红"与"期望 1 实际 3"的一个确定机制。
     """
     try:
+        if not settings.http_archive:
+            return  # 开关关着 ⇒ 不会有任何归档判定来消费它 ⇒ 别写标记
         _ARCHIVE_CANDIDATE_MARK.set(str(reason or "marked")[:120])
     except Exception:  # noqa: BLE001 - 标记失败绝不能影响主流程
         audit_suppressed()
