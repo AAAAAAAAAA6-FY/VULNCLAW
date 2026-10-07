@@ -210,7 +210,19 @@ class AdaptiveRateLimiter:
                 "rate_limit_count": self._rate_limit_count,
                 "failures": dict(self._failures),
                 "cooldowns": {m: max(0, t - now) for m, t in self._cooldown_until.items()},
-                "success_rate": f"{self._success_requests / max(1, self._total_requests) * 100:.1f}%"
+                "success_rate": f"{self._success_requests / max(1, self._total_requests) * 100:.1f}%",
+                # ⚠️ 2026-10-07（T2-2）**口径说明**（不改动任何计数字段）：
+                # `success_requests` 的唯一自增点是 `record_success`（:122-124），
+                # 而全仓唯一调用点在 `phases_executor.py:2423/2471/2483/2487`
+                # —— **全部在 `_execute_engine_check` 内**
+                # ⇒ 它数的是**引擎检查**次数，**不是 LLM 调用次数**。
+                # 依据：实测 success_requests=70 == total_engine_calls=70。
+                # ⇒ 读这个字段时别当成"模型被调用的次数"。
+                "_metric_note": (
+                    "success_requests / total_requests 计的是**引擎检查**次数"
+                    "（record_success 的全部调用点都在 _execute_engine_check 内，"
+                    "与 total_engine_calls 同步），**不是 LLM 调用数**。"
+                ),
             }
 
     def get_wait_time(self, model: str = "glm-4-flash") -> float:

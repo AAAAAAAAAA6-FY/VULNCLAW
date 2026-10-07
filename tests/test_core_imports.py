@@ -241,33 +241,66 @@ class TestSettingsNoGhost:
 
     @staticmethod
     def _collect_refs():
+        """收集 `settings.<field>` 与 `getattr(settings|_st, "<field>", D)` 的引用点。
+
+        ⚠️ 2026-10-07：改为 **AST 判定**（原先按行正则）。原实现只用两条规则排除：
+        「整行以 # 开头」与「属性名后紧跟 `(`（方法调用）」——
+        **docstring / 字符串字面量里的 `settings._apply_profile` 两条都不满足**
+        ⇒ 把 **方法名误报成"幽灵配置"**（`cli.py` 的 `--profile` 帮助文本里引用了
+        `settings._apply_profile`，而它是 `settings.py` 上的**方法**、不在 `model_fields` 里）。
+        AST 只看真实属性访问节点，**字符串常量（含 docstring）天然不参与**，
+        方法调用也被显式排除（与旧实现的 `(` 规则等价）。
+        """
+        import ast
         import pathlib
-        import re
+        import re as _re
         root = pathlib.Path(__file__).resolve().parents[1]
-        # 排除紧邻 '/'、'.'、引号 的 settings.（那是文件路径/字符串，不是配置对象）
-        attr = re.compile(r"(?<![/\w.'\"])\bsettings\.([a-z_][a-z0-9_]*)")
-        getattr_ = re.compile(  # 2026-10-05 补别名盲区：首参除 settings 族外亦接受 `_st`（`settings as _st` 主导别名），否则 getattr(_st, "x", D) 形态的幽灵读取整类逃逸本守卫
-            r"""getattr\(\s*(?:[\w.]*settings[\w.]*|_st)\s*,\s*['"]([a-z_][a-z0-9_]*)['"]""")
+        ident = _re.compile(r"^[a-z_][a-z0-9_]*$")
+
+        def _is_settings_name(n) -> bool:
+            return (isinstance(n, ast.Name)
+                    and (n.id == "_st" or n.id == "settings" or n.id.endswith("settings")))
+
         refs = {}
         for base in (root / "src", root / "scripts"):
             for p in base.rglob("*.py"):
                 try:
-                    text = p.read_text(encoding="utf-8", errors="replace")
+                    tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
                 except OSError:
-                    continue
+                    continue  # 读不到就跳过（权限/临时文件）
+                # ⚠️ 2026-10-07：**语法错误必须响亮**，不许静默跳过。
+                # 实测教训：变异验证时用 -replace 注入代码破坏了 cli.py 的语法，
+                # 而这里 `except (OSError, SyntaxError): continue` 把整个文件**静默跳过**
+                # ⇒ 该文件的全部引用都不被检查 ⇒ 注入的真幽灵也收不到 ⇒
+                # **守卫显示 SURVIVED，看起来像"零检测力"，实际是文件被跳过了。**
+                # 语法坏掉本就该报错（代码跑不起来），所以直接抛。
+                except SyntaxError as _se:
+                    raise AssertionError(
+                        f"守卫无法解析 {p.relative_to(root)}（SyntaxError: {_se.msg} @line {_se.lineno}）"
+                        " —— 语法错误的文件会被整份跳过，其 settings 引用将不被检查；"
+                        "请先修语法，不要让它静默失明"
+                    ) from _se
                 rel = str(p.relative_to(root)).replace("\\", "/")
-                for i, line in enumerate(text.splitlines(), 1):
-                    if line.strip().startswith("#"):
+                # 方法调用（settings.foo(...)）不算配置读取 —— 与旧实现的 `(` 规则等价
+                call_funcs = {id(n.func) for n in ast.walk(tree)
+                              if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
+                for node in ast.walk(tree):
+                    name = None
+                    if isinstance(node, ast.Attribute) and _is_settings_name(node.value):
+                        if id(node) in call_funcs:
+                            continue
+                        name = node.attr
+                    elif (isinstance(node, ast.Call)
+                          and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+                          and len(node.args) >= 2 and _is_settings_name(node.args[0])
+                          and isinstance(node.args[1], ast.Constant)
+                          and isinstance(node.args[1].value, str)):
+                        name = node.args[1].value
+                    if not name or not ident.match(name):
                         continue
-                    for m in attr.finditer(line):
-                        name = m.group(1)
-                        if name in TestSettingsNoGhost._NOISE:
-                            continue
-                        if line[m.end():m.end() + 1] == "(":  # 方法调用
-                            continue
-                        refs.setdefault(name, []).append(f"{rel}:{i}")
-                    for m in getattr_.finditer(line):
-                        refs.setdefault(m.group(1), []).append(f"{rel}:{i}")
+                    if name in TestSettingsNoGhost._NOISE:
+                        continue
+                    refs.setdefault(name, []).append(f"{rel}:{node.lineno}")
         return refs
 
     def test_no_ghost_settings_reference(self):
@@ -330,9 +363,16 @@ class TestSettingsNoGhost:
     # `phases_taskgen.py:1701` 的 task dict key 里）⇒ 它们留在白名单是**文档作用**
     # （记录"这是有名字的假消费点"），不是替守卫兜底。别据此以为守卫看得见它们。
     _KNOWN_DEAD = frozenset({
-        # report_include_poc：core/report_generator.py:409-414 无条件
-        #   generate_poc_artifacts()，"高危必带可运行 PoC"无法关闭。
-        "report_include_poc",
+        # ⚠️ 2026-10-07 **移除** "report_include_poc"：它**早已被接线** ——
+        #   `core/report_generator.py:481-485` 现在读 `_st.report_include_poc`
+        #   （2026-10-03 的修复：此前无条件 `generate_poc_artifacts()` ⇒
+        #    设 `REPORT_INCLUDE_POC=false` 无效）。本条目当时漏删，
+        #   一直以"死配置"身份留在白名单里。
+        #   **为什么旧守卫没发现**：`_collect_refs` 原先是文本正则 `\bsettings\.`，
+        #   **只匹配 `settings.` 前缀，漏掉别名 `_st.`** ⇒ **假阴性**（白名单里的
+        #   字段其实有消费者，守卫却看不见）。2026-10-07 改为 **AST 判定**
+        #   （接受 `settings` / `_st` / `*settings`）后立刻抓出本条 ——
+        #   这是"文本匹配冒充语义分析"的又一实证（MEMORY 铁律 A5）。
         # max_burp_history：ai/burp.py:454/493/1596/1706 的 limit 全是函数默认参数
         #   （50 / 2000 / 100 / 50），MAX_BURP_HISTORY 从不参与（默认 0）。
         "max_burp_history",

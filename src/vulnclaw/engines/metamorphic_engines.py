@@ -119,7 +119,26 @@ class MetamorphicEngine(BaseEngine):
         requester: Optional[Callable[..., Any]] = None,
         **opts
     ) -> Optional[Dict]:
-        if not self._enabled() or not self._state_changing_allowed():
+        # ⚠️ 2026-10-07（T1-5）：原为 `if not self._enabled() or not self._state_changing_allowed(): return None`
+        # —— 合并条件**静默返回**，产线入口无任何披露 ⇒ 3 个探针里2 个被关
+        # 而外部只看"探针数"⇒ 读起来像"跑过了没发现"。
+        # 实测：metamorphic_enabled=True 但 allow_state_changing=False
+        #   ⇒ probe_price_tampering / probe_replay_idempotency 均返回 None（仅 1/3 存活）。
+        # ⚠️ **门禁本身不是缺陷**（tests/test_metamorphic_engines.py 明确断言
+        #   需显式授权）—— 缺陷是**不可见性**，故只加日志、不改控制流。
+        #拆开两个条件，让日志能指明是哪个门禁挡的。
+        if not self._enabled():
+            logger.info(
+                "[metamorphic] 跳过探针：元态引擎未启用"
+                "（METAMORPHIC_ENABLED=0）—— 不是「未发现问题」"
+            )
+            return None
+        if not self._state_changing_allowed():
+            logger.info(
+                "[metamorphic] 跳过探针：%s 属状态改写探针，"
+                "需显式授权（METAMORPHIC_ALLOW_STATE_CHANGING=0）—— 不是「未发现问题」",
+                "price_tampering",
+            )
             return None
         params = dict(params or {})
         fields = detect_amount_fields(params)
@@ -200,7 +219,19 @@ class MetamorphicEngine(BaseEngine):
         requester: Optional[Callable[..., Any]] = None,
         **opts
     ) -> Optional[Dict]:
-        if not self._enabled() or not self._state_changing_allowed():
+        # ⚠️ 2026-10-07（T1-5）：同上，拆开合并条件以便日志指明是哪个门禁。
+        if not self._enabled():
+            logger.info(
+                "[metamorphic] 跳过探针：元态引擎未启用"
+                "（METAMORPHIC_ENABLED=0）—— 不是「未发现问题」"
+            )
+            return None
+        if not self._state_changing_allowed():
+            logger.info(
+                "[metamorphic] 跳过探针：%s 属状态改写探针，"
+                "需显式授权（METAMORPHIC_ALLOW_STATE_CHANGING=0）—— 不是「未发现问题」",
+                "replay_idempotency",
+            )
             return None
         params = dict(params or {})
 

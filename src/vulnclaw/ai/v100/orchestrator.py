@@ -773,9 +773,22 @@ class V100Orchestrator(FindingEvidenceMixin):
                             usage_site=usage_site or None,
                         )
                         await self._record_model_result(model_from_balancer, True)
+                        # ⚠️ 2026-10-07（T2-4）：`provider_key` 是 `get_client()` 一并返回的，
+                        # 原先取到后**从未被引用** ⇒ 这条路径的成败**不回写 balancer 账**。
+                        # 现补回写（`provider_key` 来自真实选择，不会误记）。
+                        try:
+                            await self.balancer.record_result(provider_key, True)
+                        except Exception:  # noqa: BLE001 - 记账绝不阻断
+                            logger.debug("balancer 记账失败（忽略）")
                         return result
                     except Exception as e3:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         await self._record_model_result(fallback_model_name, False, str(e3))
+                        # ⚠️ 2026-10-07（T2-4）：失败侧同样补回写，
+                        # 否则"失败"永远进不了冷却统计（T2-1 的健康反馈缺口）。
+                        try:
+                            await self.balancer.record_result(provider_key, False)
+                        except Exception:  # noqa: BLE001 - 记账绝不阻断
+                            logger.debug("balancer 记账失败（忽略）")
                         raise RuntimeError(f"所有模型调用失败（含负载均衡器）: {e3}")
             try:
                 client, provider_key, model_from_balancer = await self.balancer.get_client()
@@ -789,9 +802,19 @@ class V100Orchestrator(FindingEvidenceMixin):
                     usage_site=usage_site or None,
                 )
                 await self._record_model_result(model_from_balancer, True)
+                # ⚠️ 2026-10-07（T2-4）：同上（主路径），provider_key 原先被丢弃。
+                try:
+                    await self.balancer.record_result(provider_key, True)
+                except Exception:  # noqa: BLE001 - 记账绝不阻断
+                    logger.debug("balancer 记账失败（忽略）")
                 return result
             except Exception as e3:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 await self._record_model_result(fallback_model_name, False, str(e3))
+                # ⚠️ 2026-10-07（T2-4）：失败侧同样补回写。
+                try:
+                    await self.balancer.record_result(provider_key, False)
+                except Exception:  # noqa: BLE001 - 记账绝不阻断
+                    logger.debug("balancer 记账失败（忽略）")
                 raise RuntimeError(f"所有模型调用失败（含负载均衡器）: {e3}")
 
     def _apply_scan_profile(self) -> bool:
@@ -854,7 +877,12 @@ class V100Orchestrator(FindingEvidenceMixin):
             # 否则会出现「墙钟被覆盖成 120s、recon 却仍按档位 900s 排」的半生效。
             try:
                 from vulnclaw.config.settings import settings as _st2
-                _ovr2 = int(getattr(_st2, "profile_scan_timeout_override", 0) or 0)
+                # 2026-10-07：由 `getattr(_st2, "profile_scan_timeout_override", 0)` 改为**显式属性读取**。
+                # 该字段已在 `config/settings.py:1609` 声明（`Field(0, alias="PROFILE_SCAN_TIMEOUT_S")`）
+                # ⇒ 实例属性恒存在、内联默认值 0 是死代码，两种写法运行时完全等价。
+                # 棘轮守卫 §TestNoNewGetattrSettingsFallback：字面量 getattr 是 `extra="ignore"` 下的
+                # 静默失效通道（字段改名后不抛错、读取端永远拿兜底值）。
+                _ovr2 = int(_st2.profile_scan_timeout_override or 0)
                 if _ovr2 > 0 and _ceil:
                     _ceil = min(int(_ceil), _ovr2)
             except Exception:  # noqa: BLE001 - 覆盖读取失败不阻断
@@ -865,7 +893,13 @@ class V100Orchestrator(FindingEvidenceMixin):
                 try:
                     from vulnclaw.config.settings import settings as _st
                     _inner_cap = max(60, int(_ceil) - 300)
-                    _old_inner = int(getattr(_st, "deep_recon_timeout_s", 600) or 600)
+                    # 2026-10-07：由 `getattr(_st, "deep_recon_timeout_s", 600)` 改为**显式属性读取**。
+                    # 该字段已在 `config/settings.py:730` 声明（`Field(600, alias="DEEP_RECON_TIMEOUT_S")`）
+                    # ⇒ pydantic 实例属性恒存在，内联默认值 600 是**死代码**，
+                    # 两种写法运行时完全等价。棘轮守卫 `TestNoNewGetattrSettingsFallback`
+                    # 的理由：`getattr(..., "字面量", 默认)` 在 `extra="ignore"` 下是**静默失效通道**
+                    # （字段改名/删除后不抛错、IDE 不告警，读取端永远拿兜底值）。
+                    _old_inner = int(_st.deep_recon_timeout_s or 600)
                     if _old_inner > _inner_cap:
                         _st.deep_recon_timeout_s = _inner_cap
                         logger.info(

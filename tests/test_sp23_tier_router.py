@@ -120,6 +120,35 @@ async def test_vendor_health_shared_across_expanded_entries(monkeypatch):
     assert b2.providers[sib]["available"] is False
     assert b2.providers["zhipu"]["available"] is False, "兄弟条目失败未连坐到基条目"
 
+    # ============ 2026-10-07（T2-5）：补「真会切走」断言 ============
+    # ⚠️ 本测试原先**只断言状态标记**（available / cooldown_until），
+    #   **从不调用 `get_client_for_tier`** ⇒ 子代理三重验证发现：
+    #   把 `get_client_for_tier` 冻成"永远返回已冷却的 zhipu"，
+    #   **上面三条断言依然全绿** ⇒ 守卫"看着在查路由、其实没查"。
+    # ⇒ 补：造一个「可达厂商 > 1」的前提，然后断言**路由真的切到别的厂商**。
+    b3 = _enable_tier(monkeypatch, _make_balancer())
+    keys3 = b3._providers_for_codes(b3._tier_codes("cheap"))
+    vendors3 = {k.split("::")[0] for k in keys3}
+    if len(vendors3) < 2:
+        # 单厂商配置下无法验证跨厂商切换 ⇒ 明确 skip 而不是静默通过
+        pytest.skip(
+            f"cheap 档只有单一厂商可达（{sorted(vendors3)}）"
+            " ⇒ 无法验证'切走'（本机 .env 只配了 zhipu 时属预期）"
+        )
+    # 先确认切换前确实落在某个厂商
+    _c0, p0, _m0 = await b3.get_client_for_tier("cheap")
+    assert p0, "切换前就拿不到 provider_key ⇒ 前提失效"
+    # 把 cheap 档**所有**候选都打下 ⇒ 应当切到别的厂商（或明确回退告警）
+    for k in keys3:
+        for _ in range(3):
+            await b3.record_result(k, False)
+    _c1, p1, _m1 = await b3.get_client_for_tier("cheap")
+    # 全冷却 ⇒ 允许回退全量池，但**必须换厂商**（否则路由被冻死）
+    assert p1.split("::")[0] != p0.split("::")[0], (
+        f"cheap 档全部候选已冷却，路由却仍返回同一厂商 {p0!r}"
+        " ⇒ 路由被冻死（守卫只查标记不查切走 ⇒ 查不出来）"
+    )
+
 
 @pytest.mark.asyncio
 async def test_unconfigured_tier_fields_default_fallback(monkeypatch):

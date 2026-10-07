@@ -330,7 +330,30 @@ class ProviderBalancer:
                 if cooldown > 0 and now > cooldown:
                     usable.append(key)
             if not usable:
-                logger.debug(f"[tier-router] 档位 {tier} 无可用供应商，回退全量池")
+                # ⚠️ 2026-10-07（T1-3）：此处原为 `logger.debug`，是 :313-318
+                # **同族残留**（那处今天已修为 warning）。
+                # 实测（expensive 档单成员 ['zhipu::glm-4.7'] 连续失败 3 次后）：
+                #   仅产生 [('DEBUG', '档位 expensive 无可用供应商，回退全量池')]
+                #   而 logger.py:168 控制台=INFO ⇒ **控制台完全不可见**
+                #   ⇒ 调用方拿到的是"大模型档位的供应商"（aliyun qwen-plus），
+                #      **既非大模型、也非该档语义**，且无人知晓。
+                # 改为 warning 并带出该档候选各自的 available / 冷却剩余，
+                # 与 :313-318 同格式（可行动信息）。
+                # ⚠️ 2026-10-07：原先想用嵌套 dict comprehension 内联算冷却剩余，
+                #   括号嵌套到 4 层（实测写错一次）⇒ 改为先算好再拼，可读性优先。
+                _cand_state = {}
+                for _k in keys:
+                    _cfg = self.providers.get(_k) or {}
+                    _cd = float(_cfg.get("cooldown_until", 0) or 0)
+                    _cand_state[_k] = {
+                        "available": bool(_cfg.get("available")),
+                        "cooldown_remaining": max(0.0, round(_cd - now, 1)),
+                    }
+                logger.warning(
+                    "⚠️ [tier-router] 档位 %s 的供应商**全部不可用**（冷却中或未就绪），"
+                    "已回退全量池（该档位语义丢失）。候选: %r",
+                    tier, _cand_state,
+                )
                 return await self.get_client()
             return await self._select_client(keys)
         except Exception as exc:  # noqa: BLE001
@@ -384,6 +407,25 @@ class ProviderBalancer:
         """记录结果，用于动态调整权重 - 异步版本"""
         async with self._lock:
             if provider_key not in self.providers:
+                # ⚠️ 2026-10-07（T2-1）：原先**静默 return** ⇒ 归属不上的 key
+                # 丢掉健康账时**无任何痕迹**，读起来像"该厂商没被用过"。
+                #
+                # 实测（phases_executor:2370`self._model_to_provider.get(current_model)`）：
+                # 路由器给的模型名可能**不在**该映射里（映射由 `_expand_enabled_models`
+                # 填充，与选择端的候选集不是同一份）⇒ 生产唯一的健康反馈
+                # 只能记到 zhipu 系key 上，**aliyun/openrouter 在记录上不可能出现**。
+                # ⚠️ 这也是 T2-3 的陷阱点：回写健康前**必须先归一 provider_key**，
+                #    否则会静默走到这里 = 记了个空气。
+                #
+                # ⇒ 改为 debug + 带出可行动信息（不抛、不改控制流）。
+                # 用 debug 而非 warning：这是**选择端候选集**的常态现象，
+                # 每次调用都 warning 会刷屏（实测 70 次/轮）。
+                logger.debug(
+                    f"[balancer] 健康反馈丢弃：provider_key={provider_key!r} "
+                    f"不在已登记供应商内（可能该模型无厂商归属）"
+                    f" ⇒ 本次结果**未记入任何厂商账**。"
+                    f"已登记: {sorted(self.providers)}"
+                )
                 return
 
             config = self.providers[provider_key]

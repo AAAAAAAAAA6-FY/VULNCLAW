@@ -20,14 +20,30 @@
 
 | 字段 | 值 | 含义 |
 |---|---|---|
-| `rate_limiter.success_requests` | **70** | AI 调用成功次数 |
+| `rate_limiter.success_requests` | **70** | ⚠️ **引擎检查**成功次数，**不是** AI 调用（见下方口径更正） |
 | `balancer.zhipu.success` | 43 | 智谱主账号 |
 | `balancer.zhipu::glm-4.7.success` | 27 | glm-4.7 |
-| `aiyun` / `openrouter` / `qwen3.7-flash` | **0** | **完全未参与** |
+| `aiyun` / `openrouter` / `qwen3.7-flash` | **0** | **未参与引擎检查**（⚠️ 不能据此断定未参与 AI 调用） |
 | `rate_limiter.failures` | 全 **0** | 无失败、无cooldown |
 | `smart_queue.total_added` | 19 | 入队任务数 |
 | `total_tasks` / `processed_tasks` | 19 / 19 | 全部处理完 |
-| `total_engine_calls` | **70** | ⚠️ **与 AI 调用数完全相等** |
+| `total_engine_calls` | **70** | 引擎调用总数（与上面相等是**因为同源**，非巧合） |
+
+> 🔴 **2026-10-07 口径更正（T2-2）**：上表原写 `success_requests` 是
+> "AI 调用成功次数"、`total_engine_calls` 与 AI 调用数"完全相等" —— **措辞错误**。
+>
+> **实测依据**：`record_success` 唯一实现 `rate_limiter.py:122-124`，
+> 全仓唯一调用点 `phases_executor.py:2423/2471/2483/2487`
+> **全部在 `_execute_engine_check` 内** ⇒ 它与 `total_engine_calls`
+> （`:2399` 唯一自增点）**同源、同步增长**。
+> 实测 `success_requests=70 == total_engine_calls=70`
+> ⇒ 二者相等是**必然**的，不能读成"70 次 AI 调用"。
+>
+> ⇒ **影响**：本表"aliyun/openrouter = 0 ⇒ 完全未参与"这一结论**过强**。
+> 它只证明这些厂商**未参与引擎检查**；
+> 要证明 AI 调用分布看 `ai_token_ledger`（真实计费调用数）。
+> 代码侧已补口径说明键 `_metric_note`
+> （`phases_report.py` / `rate_limiter.get_stats`）。
 
 ### 关键换算
 

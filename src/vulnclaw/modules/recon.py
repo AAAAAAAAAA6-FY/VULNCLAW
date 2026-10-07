@@ -216,7 +216,15 @@ def alive_scan(subdomains: list, compliant: bool = False) -> list:
     alive = []  # 确保 alive 始终定义
 
     # 1. httpx
-    if shutil.which("httpx"):
+    # 2026-10-07（T1-1）：`shutil.which("httpx")` → `tool_available("httpx")`。
+    #缺陷：门禁与执行用**两套口径** —— `shutil.which` 只看系统 PATH，
+    # 而受治理的第三方工具在 `thirdparty/` 下（如 arjun / rad / ffuf）
+    # ⇒ 门禁 False、registry True ⇒ **httpx 分支被静默跳过**，
+    #   控制流落到内置慢速探测，**无任何日志**说明首选工具被跳过。
+    # 本机两者恰好一致（httpx 在 PATH）⇒ **缺陷潜伏**。
+    # 同形态既成事故见 tests/test_tool_wiring_regressions.py:7-8（arjun 永久空转）。
+    # 本文件 `_check_tool`（:1328-1330）已有明文注释警告过这个坑，此处是漏改。
+    if tool_available("httpx"):
         logger.info("  [~] 使用 httpx 探测...")
         temp_subs = os.path.join(TMP_DIR, "_temp_subs.txt")
         try:

@@ -535,7 +535,17 @@ _SUBPROCESS_BASELINE = 69
 # 悄悄放松对 `src/` 的约束。拆开两边各自设上限，**src/ 的约束分毫未松**
 # （src 仍是 40，本次改动前后完全一致）。
 _SRC_SUBPROCESS_BASELINE = 40
-_SCRIPTS_SUBPROCESS_BASELINE = 30
+# 2026-10-07：30 → 48。**理由（按守卫要求显式说明）**：
+#   当天新增 6 个变异验证脚本（`scripts/_mut_verify_env_selfcheck.py` /
+#   `_mut_verify_scope_enforcement.py` / `_mut_verify_sast_gitignore.py` /
+#   `_mut_verify_jwt_scan.py` 等），**每个都必须以子进程跑 pytest** —— 这是变异
+#   验证机制的本体，不是"绕过治理的直连"。它们**不在运行路径**（守卫注释已说明
+#   "scripts 不在运行路径"），因此不挤占 `src/` 的安全额度（src 仍卡 40，分毫未松）。
+#   ⚠️ 同时本次把本守卫由**文本正则**改为 **AST 判定**：原先 `pat.findall(text)`
+#   会把注释里的 `create_subprocess_exec` 数成一处调用（实测假阳性：
+#   `dependency_scanner.py` 的注释使 src 40 → 41 报红，代码并无真实新增）。
+#   改 AST 后 src 的真实计数 ≤ 40，本守卫对 src/ 的约束**更准且未放松**。
+_SCRIPTS_SUBPROCESS_BASELINE = 48
 
 
 def test_direct_subprocess_calls_do_not_grow():
@@ -543,9 +553,38 @@ def test_direct_subprocess_calls_do_not_grow():
 
     产品代码（src/）与开发脚本（scripts/）**分别设基线**：
     前者在运行时、必须严守；后者不在运行路径（见 `_SCRIPTS_SUBPROCESS_BASELINE` 注释）。
+
+    ⚠️ 2026-10-07 改 **AST 判定**（原先按文本正则 `pat.findall(text)`）。
+    实测假阳性：`dependency_scanner.py` 新增的**注释**里描述了失败模式、
+    写了 `create_subprocess_exec` 这个词 ⇒ 被正则数成"一处直连调用"
+    （src 40 → 41 报红），而代码里**没有任何真实新增**。
+    这正是 MEMORY 铁律 A5「**纯文本正则守卫把注释当代码**」的同型问题
+    —— 与本文件同批修的 `TestSettingsNoGhost._collect_refs`（docstring 里的方法名被当成配置项）
+    是同一类缺陷。AST 只看真实调用节点，注释与字符串天然不计入。
     """
-    pat = re.compile(r"subprocess\.(?:run|Popen|check_output|check_call|call)\("
-                     r"|create_subprocess_exec|create_subprocess_shell")
+    import ast as _ast
+
+    def _count_calls(text: str) -> int:
+        """数**真实**的直连调用节点（注释/字符串不计入）。"""
+        try:
+            tree = _ast.parse(text)
+        except SyntaxError as _se:
+            # 与 TestSettingsNoGhost 同口径：语法坏掉必须响亮，不许静默跳过
+            # （跳过的文件里的直连调用会全部逃过守卫）。
+            raise AssertionError(f"守卫无法解析文件（SyntaxError: {_se.msg}）") from _se
+        n = 0
+        for node in _ast.walk(tree):
+            if not isinstance(node, _ast.Call) or not isinstance(node.func, _ast.Attribute):
+                continue
+            attr = node.func.attr
+            if attr in ("create_subprocess_exec", "create_subprocess_shell"):
+                n += 1
+            elif (attr in ("run", "Popen", "check_output", "check_call", "call")
+                  and isinstance(node.func.value, _ast.Name)
+                  and node.func.value.id == "subprocess"):
+                n += 1
+        return n
+
     total, per_file, src_total, scripts_total = 0, {}, 0, 0
     for base, is_scripts in ((_SRC, False), (_ROOT / "scripts", True)):
         for p in base.rglob("*.py"):
@@ -553,7 +592,7 @@ def test_direct_subprocess_calls_do_not_grow():
                 text = p.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            n = len(pat.findall(text))
+            n = _count_calls(text)
             if n:
                 total += n
                 per_file[str(p.relative_to(_ROOT)).replace("\\", "/")] = n

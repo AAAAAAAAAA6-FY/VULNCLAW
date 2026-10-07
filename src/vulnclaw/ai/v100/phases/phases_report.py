@@ -549,6 +549,24 @@ async def _generate_report(self) -> Dict:
     batch_stats = self.batch_processor.get_stats()
     queue_stats = self.task_queue.get_stats()
     balancer_stats = self.balancer.get_stats()
+    # ⚠️ 2026-10-07（T2-2）**口径更正**：`balancer.*.success` 计的是
+    # **引擎检查次数**，**不是 LLM 调用次数**。
+    # 证据：`record_success` 唯一实现 `rate_limiter.py:122-124`，全仓唯一调用点
+    #   `phases_executor.py:2423/2471/2483/2487` —— **全部在 `_execute_engine_check` 内**；
+    #   且与 `self._total_engine_calls`（`:2399` 唯一自增点）同步增长。
+    #   实测：success_requests=70 == total_engine_calls=70 == zhipu(43)+glm-4.7(27)
+    # ⇒ **`balancer.aliyun = 0` 证明不了备用厂商没参与 AI 调用**。
+    #⇒ 这里补口径说明键（**不改变任何既有数值**），
+    #   避免复核方把它读成"LLM 调用分布"。
+    # ⚠️ 与上面 `ai_token_ledger` 的区别：后者才是**真实计费调用数**。
+    balancer_stats = dict(balancer_stats or {})
+    balancer_stats["_metric_note"] = (
+        "按**引擎检查**计数（唯一自增点=total_engine_calls，"
+        "record_success 的全部调用点都在 _execute_engine_check 内），"
+        "**不是 LLM 调用数**。⇒ 某厂商计数为 0 不代表它没参与 AI 调用；"
+        "真实调用数看 ai_token_ledger。计数字段本身未改动。"
+    )
+    balancer_stats["_metric_field"] = "success"
     model_stats = await self.get_model_stats_cached()
     # 2026-09-29（成本口径修正）：`model_stats.per_model` 来自 `_select_model` —— 每次
     # **选中模型**就 +1，含重试/降级/被本地预筛拦下的那些，**不是真实计费调用**

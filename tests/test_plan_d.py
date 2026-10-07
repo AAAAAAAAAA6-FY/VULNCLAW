@@ -43,11 +43,24 @@ def test_engine_target_allowed_scope_empty(monkeypatch):
 
 
 def test_engine_target_allowed_with_scope(monkeypatch):
-    """ALLOWED_SCOPE 配置后：白名单 + 主域 + 通配子域放行，无关域拒绝。"""
+    """ALLOWED_SCOPE 是**上界**、不是授权（2026-10-06 P0 语义修正）。
+
+    ⛔ 本用例原断言期待 `x.audible.com` **放行**（因 `*.audible.com` 在 ALLOWED_SCOPE 里）——
+       那正是 P0 越界事故的语义：靶标 `127.0.0.1` 时，白名单里的
+       `signup.ticketmaster.com` 被当成"已授权"，于是**对第三方生产站发了注入 payload**
+       （实测 35 条带 SQL payload 的请求越界，事故档案见
+       `docs/records/incidents/2026-10-07-allowed-scope-treated-as-authorization.md`）。
+    ⇒ 现语义：授权 = **上界 ∧ 显式目标**，白名单里的域**不再自动获得发包权**。
+    """
     monkeypatch.setattr(settings, "allowed_scope", "example.com, *.audible.com")
     s = _FakeSelf("https://example.com/")
+    # 显式目标（含其子域）→ 放行
     assert pe._engine_task_target_allowed(s, {"target": "https://a.example.com/z"})[0]
-    assert pe._engine_task_target_allowed(s, {"target": "https://x.audible.com/q"})[0]
+    # ⛔ 关键回归断言：**在白名单里但不是显式目标** → 必须拒绝（这是 P0 的语义本身）
+    ok, reason = pe._engine_task_target_allowed(s, {"target": "https://x.audible.com/q"})
+    assert not ok, "ALLOWED_SCOPE 里的域被当成授权 ⇒ 这就是 P0 越界事故的语义"
+    assert "未获授权" in reason
+    # 越出上界 / 无关域 → 拒绝
     assert not pe._engine_task_target_allowed(s, {"target": "https://audible2.com/q"})[0]
     assert not pe._engine_task_target_allowed(s, {"target": "https://notexample.com/"})[0]
 
@@ -59,16 +72,45 @@ def test_engine_target_allowed_no_host_passes():
 
 
 def test_engine_target_port_isolation(monkeypatch):
-    """同主机多靶场：主目标显式端口时，异端口任务拒绝（防跨靶场串扫）。"""
+    """同主机多靶场：主目标显式端口时，异端口任务拒绝（防跨靶场串扫）。
+
+    ⚠️ 2026-10-06 语义修正后，异端口在**外层**被"不在显式目标内"更早拦下
+       ⇒ 本用例改为断言「拒绝 + 原因指向显式目标」；
+       **端口语义本身另由 `test_authority_allows_port_semantics` 直接钉住**（保留可测性）。
+    """
     monkeypatch.setattr(settings, "allowed_scope", "")
     s = _FakeSelf("http://127.0.0.1:8791/")
     assert pe._engine_task_target_allowed(s, {"target": "http://127.0.0.1:8791/x"})[0]
     ok, reason = pe._engine_task_target_allowed(s, {"target": "http://127.0.0.1:8090/xss"})
     assert not ok
-    assert "端口" in reason
+    assert "未获授权" in reason or "端口" in reason
     # 主目标无显式端口（默认 80/443）时不启用端口隔离（兼容普通域名扫描）
     s2 = _FakeSelf("https://example.com/")
     assert pe._engine_task_target_allowed(s2, {"target": "https://example.com:8443/x"})[0]
+
+
+def test_authority_allows_port_semantics():
+    """直接钉住**端口语义**（2026-10-06 修复时明确保留，原实现已有）。
+
+    为什么单独测：外层 `_engine_task_target_allowed` 会先用"不在显式目标内"拦下异端口，
+    因此端口比对是否真的还在，**只有直接调 `_authority_allows` 才能证明**。
+    口径：**只在两侧都显式给出端口时才比对** —— 任一侧是默认端口则不因此拒绝
+    （否则 `http://127.0.0.1/x` 会被 `target=http://127.0.0.1:18997/` 误拒，那是回归）。
+    """
+    A = pe._authority_allows
+    # 两侧都显式给端口且不同 → 拒绝（防本地多靶场串扫）
+    assert not A("http://127.0.0.1:8090/x", ["http://127.0.0.1:8791/"])
+    # 端口一致 → 放行
+    assert A("http://127.0.0.1:8791/x", ["http://127.0.0.1:8791/"])
+    # 任一侧是默认端口（由 scheme 推出）→ 不因此拒绝
+    assert A("http://127.0.0.1/x", ["http://127.0.0.1:18997/"])
+    # 授权 apex 覆盖其子域
+    assert A("https://a.example.com/z", ["https://example.com/"])
+    # 外域拒绝
+    assert not A("https://evil.net/x", ["https://example.com/"])
+    # 无 host 拒绝
+    assert not A("/static/app.js", ["https://example.com/"])
+
 
 
 # ---------------- D1: 粘滞剔除 ----------------

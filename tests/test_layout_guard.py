@@ -26,6 +26,13 @@ ALLOWED_ROOT_ITEMS = {
     "AGENTS.md",  # 跨 AI 接入口/文档存放约定（2026-09-18 定为权威文件，有意放根目录；漏登记曾致 root_is_clean 变红）
     "LICENSE", ".gitignore", ".pre-commit-config.yaml",
     "_runtime_cache", "venv", ".vscode", ".idea", ".trae", ".codebuddy",
+    # archify 技能的图表产物目录（**工具产物**，与 .ruff_cache/.pytest_cache/htmlcov 同类）。
+    # 2026-10-07 登记：archify 按 `<type>-<slug>-<时间戳>` 建子目录，未登记曾致 root_is_clean 变红。
+    # 已加入 .gitignore；要留档的图请把最终 HTML 复制到 docs/ 或 _runtime_cache/。
+    ".archify",
+    # 已废弃的 WorkBuddy 记忆目录：记忆已统一到 `.codebuddy/memory/`（见提交 7618a46），
+    # 目录保留仅作历史留痕（内含指向 canonical 的重定向说明）。已 gitignore。
+    ".workbuddy",
     # 薄壳入口与启动/环境文件
     "scan.py", ".env", ".env.example",
     "start_vulnclaw.sh", "start_vulnclaw.ps1",

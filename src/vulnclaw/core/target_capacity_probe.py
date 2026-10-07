@@ -146,6 +146,21 @@ async def run_capacity_probe(target: str, *, settings: Any = None,
     """
     cfg = settings if settings is not None else _default_settings
     if not cfg.enable_target_probe:
+        # ⚠️ 2026-10-07（T1-4）：原分支**零日志**⇒ 能力关闭后
+        # `get_safe_qps()` / `get_safe_concurrency()` 静默返回 None，
+        # 下游全链路沿用静态默认限流，**读起来像"探测过、目标没压力"**。
+        # 实测插桩：关闭时`_run_impl` 调用 0 次、日志空串；
+        #           强制打开同一不可达目标 → 调用 1 次、probed=False
+        #           ⇒ 差异只来自这个开关。
+        # 本仓已有同类披露规范（视为标准）：
+        #   code_audit_runner.py「Semgrep 未执行（ENABLE_SAST=0，代码审计能力已关闭）」
+        #   dependency_scanner「未执行（不是「无漏洞」）」
+        #   modules/recon.py「端口扫描已关闭（ENABLE_PORT_SCAN=0），跳过」
+        # **纯披露，不改控制流**。
+        logger.warning(
+            "🛡️ [容量探测] 未执行（ENABLE_TARGET_PROBE=0）→ 全链路沿用静态默认限流"
+            "（不是「目标无压力」）"
+        )
         r = CapacityResult(probed=False)
         set_capacity(target, r)
         return r
