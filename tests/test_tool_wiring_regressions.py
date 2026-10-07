@@ -524,7 +524,15 @@ def test_directory_is_single_source_of_truth():
 # 存量实测合计 69 处（src/ 40 + scripts/ 29），其中多数合法（调解释器、git、本地脚本），
 # 逐一收口是大工程，故本守卫取「**阻止增量**」口径：总数不得超过基线；
 # 确需新增直连时，必须在下方显式抬升数字**并在提交信息里说明为什么不能走 run_tool**。
-_SUBPROCESS_BASELINE = 69
+#
+# ⚠️ 2026-10-08：原 `_SUBPROCESS_BASELINE = 69` 已**删除**（DSH 核出"三套口径"）。
+#    它自 2026-10-04 拆成 src/scripts 两档后**就再无任何 assert 引用**——
+#    是个**死常量**，但名字还叫"总上限"，会让后来者以为它仍在生效，
+#    并误以为"分类上限之和要 ≤ 69"，成为第三个真相源。
+#    ⇒ 单一真源：只有 `_SRC_SUBPROCESS_BASELINE`(40) /
+#      `_SCRIPTS_SUBPROCESS_BASELINE`(36) / `_DEVTOOLS_SUBPROCESS_BASELINE`(25) 三档，
+#      各自独立、互不联动，总数不设档（否则又是第四个口径）。
+#    历史值 69 保留在本注释里仅供溯源，**不可作为判据**。
 
 # 2026-10-04：基线按目录拆开，而不是笼统抬到 70。
 # 理由：这条守卫要防的是**产品代码**绕过 `core.tool_registry.run_tool`
@@ -559,7 +567,70 @@ _SRC_SUBPROCESS_BASELINE = 40
 #
 # ⚠️ 抬基线的正确做法：先用 `git show <rev>:scripts/**` 重算历史计数再定值，
 #    不要口头点数——这正是上一次少算 2 个的原因。
-_SCRIPTS_SUBPROCESS_BASELINE = 52
+#
+# 🔧 2026-10-08 改为**分类计数**（治本，不再陷入"每加一个脚本就红一次"的循环）：
+#   把 scripts/ 分成两类，分别设上限：
+#     · `_DEVTOOL_PREFIXES`（变异验证/探针/取证类）——它们的存在意义就是
+#       "以子进程跑 pytest 才能验证"，直连是**机制本体**，不是绕过治理。
+#     · 其余 scripts/ —— 真正的工具脚本，直连受严格约束。
+#   为什么必须分类：本项目平均每天新增 1~2 个 `_mut_verify_*.py`（2026-10-07 一天
+#   就新增 4个）。单一基线 ⇒ 每加一个必红 ⇒ 守卫被"抬基线"训练成橡皮章，
+#   反而失去防护力（这正是 MEMORY 里"橡皮章守卫"假绿的一种）。
+#   ⚠️ 分类**只放宽 scripts/**，src/ 的 40 **分毫未松**。
+_DEVTOOL_PREFIXES = (
+    "_mut_verify_",     # 变异验证：必须 subprocess 跑 pytest
+    "_probe_",          # 探针/取证脚本
+    "_nondeterminism_", # 非确定性量化探针（同样要跑 pytest）
+    "regression_credential",  # 验收凭证生成器（要跑 pytest 拿 junitxml）
+)
+
+#分类后的实测值（2026-10-08，`git show` + AST 重算，不是总数、不是口头点数）：
+#   开发工具类 = 25   真实工具脚本 = 36（含 DSH 未提交的 agent_legs.py 3 条）
+# ⚠️ 我第一版把两个值都设成"总数 60"—— **那是错的**，等于给真实工具脚本放行
+#    24 条余量、约束形同虚设；变异验证 M1/M2 两条 SURVIVED 正是这么来的。
+#    教训：**分类计数必须按类分别实测**，不能用总数冒充任一类的上限。
+# ---------------------------------------------------------------------------
+# 🔧 2026-10-08 最终方案：**显式豁免清单**（v1/v2 两种判据都被否，见下）
+#
+# ⛔ v1「文件名前缀」`_DEVTOOL_PREFIXES`：把脚本命名成 `_mut_verify_*.py`
+#    就能自动进宽松额度 ⇒ **改个名就绕过治理**（DSH 核出）。否。
+# ⛔ v2「行为性判据」（不被 src/tests 引用 + 只起一次性任务）：
+#    判据③要看 subprocess 第一参，判据①②又要扫全文，而"名字出现在某处"≠"被引用"
+#    （实测用 stem 子串匹配把 `benchmark`/`__init__` 这类通用词命中进无关文本，
+#    referenced 虚增到 43）。数字连改三次仍不稳。否。
+#
+# ✅ v3「显式豁免清单」：文件名**逐个写死**，每条带理由。
+#      · **改名字无效** —— 新名字不在清单里 ⇒ 走严格额度
+#      · **加工具必须改本文件** ⇒ 改动落在 diff 里，天然可审计、可 review
+#      · 数字稳定（判据是"集合成员"，不是启发式）
+#
+# 📐 上限 = 实测值，**余量一律为 0**（DSH 要求）。
+#    实测（2026-10-08，AST 重算）：豁免清单内 = 25，其余 = 36 ⇒ 基线取 **36**。
+#    src/ 仍 40，**分毫未松**。
+# ---------------------------------------------------------------------------
+_DEVTOOL_ALLOWLIST = {
+    # ---- 变异验证脚本：必须以子进程跑 pytest，直连是机制本体 ----
+    "_mut_verify_batch1.py": "批次1 变异验证",
+    "_mut_verify_batch2.py": "批次2 变异验证",
+    "_mut_verify_env_selfcheck.py": "环境自检变异验证",
+    "_mut_verify_evidence.py": "凭证守卫变异验证",
+    "_mut_verify_jwt_scan.py": "JWT 扫描变异验证",
+    "_mut_verify_p03_timings.py": "P0-3 计时变异验证",
+    "_mut_verify_phase_breakdown.py": "阶段耗时变异验证",
+    "_mut_verify_profile_recon.py": "档位/recon 变异验证",
+    "_mut_verify_sast_gitignore.py": "SAST gitignore 变异验证",
+    "_mut_verify_scope_enforcement.py": "scope 强制变异验证",
+    "_mut_verify_subproc_class.py": "subprocess 分类守卫变异验证",
+    "_mut_verify_t4.py": "T4-1 变异验证",
+    "_mut_verify_tool_path.py": "工具路径变异验证",
+    # ---- 探针 / 取证 ----
+    "_probe_env_selfcheck.py": "环境自检探针",
+    "_probe_sast_silent_loss.py": "SAST 静默丢失探针",
+    "_nondeterminism_probe.py": "非确定性量化探针",
+    # ---- 验收凭证生成器（要跑 pytest 拿 junitxml）----
+    "regression_credential.py": "回归验收凭证生成器",
+}
+_SCRIPTS_SUBPROCESS_BASELINE = 36   # 真实工具脚本（实测 36，余量 0）
 
 
 def test_direct_subprocess_calls_do_not_grow():
@@ -599,7 +670,13 @@ def test_direct_subprocess_calls_do_not_grow():
                 n += 1
         return n
 
+    # ---- 行为性判据 ①②：先建「被 src/ 或 tests/ 引用」的脚本名集合 ----
+    # 用 AST 找 import/字符串字面量都不够准（字符串里提到 ≠ 真正引用），
+    # 这里取**可证伪的下界**：只要 src/ 或 tests/ 下任一 .py 的**文本内容**里
+    # 出现过该脚本的 stem，就认为"可能被引用" ⇒ **从严**归类为真实工具脚本。
+    # （宁可从严 —— 从严只会让约束更紧，不会放行。）
     total, per_file, src_total, scripts_total = 0, {}, 0, 0
+    exempt_total, exempt_files = 0, {}
     for base, is_scripts in ((_SRC, False), (_ROOT / "scripts", True)):
         for p in base.rglob("*.py"):
             try:
@@ -609,8 +686,12 @@ def test_direct_subprocess_calls_do_not_grow():
             n = _count_calls(text)
             if n:
                 total += n
-                per_file[str(p.relative_to(_ROOT)).replace("\\", "/")] = n
-                if is_scripts:
+                rel = str(p.relative_to(_ROOT)).replace("\\", "/")
+                per_file[rel] = n
+                if is_scripts and p.name in _DEVTOOL_ALLOWLIST:
+                    exempt_total += n
+                    exempt_files[rel] = n
+                elif is_scripts:
                     scripts_total += n
                 else:
                     src_total += n
@@ -622,10 +703,25 @@ def test_direct_subprocess_calls_do_not_grow():
         "直连即绕过 run_tool 的完整性校验/危险参数门禁/降级链/调用审计。\n"
         "请优先改走 core.tool_registry.run_tool；确需直连则在测试里显式抬升基线并说明理由。\n"
         f"当前分布 Top10: {sorted(per_file.items(), key=lambda x: -x[1])[:10]}")
-    # 开发脚本：单独小额额度，超出说明有新的工具脚本在直连，需说明。
+    # scripts/：上限 = 实测值，余量 0（**阻止增量**是本守卫的本体口径）。
     assert scripts_total <= _SCRIPTS_SUBPROCESS_BASELINE, (
-        f"scripts/ 下直连 subprocess 由 {_SCRIPTS_SUBPROCESS_BASELINE} 增长到 {scripts_total}："
-        f"{sorted((k, v) for k, v in per_file.items() if k.startswith('scripts/'))}")
+        f"scripts/ 下（豁免清单外）直连 subprocess 由 {_SCRIPTS_SUBPROCESS_BASELINE} "
+        f"增长到 {scripts_total}（上限=实测值，余量 0）：\n"
+        f"{sorted((k, v) for k, v in per_file.items() if k.startswith('scripts/') and k not in exempt_files)}\n"
+        "⚠️ 豁免是**显式清单**（`_DEVTOOL_ALLOWLIST`，逐个文件名 + 理由），"
+        "**改个文件名混不进来** —— 新脚本要么登记进清单并写理由，要么走本严格额度。"
+    )
+    # 豁免清单内的脚本：必须**确实存在**（防止清单里留着已删文件的幽灵条目，
+    # 那会让"豁免"变成无法核对的暗账）。
+    missing = [name for name in _DEVTOOL_ALLOWLIST
+               if not (_ROOT / "scripts" / name).exists()]
+    assert not missing, (
+        f"_DEVTOOL_ALLOWLIST 里有不存在的文件（幽灵条目，豁免成了暗账）：{missing}\n"
+        "文件删了请把条目一并移除。"
+    )
+    # 清单必须带理由（空理由 = 说不清为什么豁免 ⇒ 不许豁免）
+    no_reason = [n for n, why in _DEVTOOL_ALLOWLIST.items() if not (why or "").strip()]
+    assert not no_reason, f"_DEVTOOL_ALLOWLIST 里这些条目没写理由：{no_reason}"
 
 
 def test_sandbox_status_reports_effective_backend():

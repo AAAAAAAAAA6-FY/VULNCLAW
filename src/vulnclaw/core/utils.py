@@ -838,6 +838,23 @@ def mark_http_archive_candidate(reason: str) -> None:
     用法（引擎侧，无需改动本模块）：在"疑似命中/需要人工复核"的请求前调用一次即可；
     标记是一次性的，被下一个归档判定消费。任何失败都静默——它绝不能影响扫描。
 
+    ⛔⛔ **未接线（2026-10-07 核实，T4-2 决策）** —— 本函数在 `src/` 下**零调用**。
+
+    证据（AST 的 `Call` 节点遍历，不是文本查找——`config/settings.py` 的字段注释里
+    写了本函数名，用文本查会得到假阳性"已接线"）：`src/**/*.py` 命中数 = 0。
+
+    后果：归档判定的 5 条候选来源里，「引擎显式标记」这一条**恒为 False**。
+    也就是说**一条"返回 200 但疑似命中"的请求（正是本函数的设计目标）不会被归档**
+    —— 而 `settings.py` 里开归档的目的正是"排查为什么这个 payload 没报/报了"，
+    最需要留痕的那一类恰好留不下。
+
+    同类"声明≠接线"取证：全仓"需人工复核/candidate_reason"命中的都是 finding 的
+    description/evidence 文本（如 `engines/web_xss_engines.py:604`），**不触发任何归档标记**。
+
+    若将来要接线：`tests/test_t4_archive_mark_leak.py::TestProductionWiringStatus`
+    会转红（属预期），届时请同步更新本段与 T4-2 决策文档
+    `docs/records/incidents/2026-10-07-t4-2-archive-candidate-unwired.md`。
+
     ⚠️ 开关关闭时**不留标记**（2026-10-07 修）。原因：标记的唯一消费点在
     `_archive_http_exchange`，而该函数**第一条语句**就是 `if not settings.http_archive:
     return` —— 开关关着时消费点根本到不了，标记会滞留在 ContextVar 里。

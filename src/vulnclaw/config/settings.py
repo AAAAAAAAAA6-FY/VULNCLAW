@@ -111,6 +111,11 @@ class Settings(BaseSettings):
     http_archive: bool = Field(False, alias="HTTP_ARCHIVE")
     # False（默认）＝只归档"候选/异常"请求：状态码 >=400 / 3xx 外跳 / 请求失败 /
     # 引擎显式标记（utils.mark_http_archive_candidate）。True＝全量归档（真实扫描下可达 GB 级）。
+    # ⚠️ 2026-10-07（T4-2 定案）：上面第 4 条「引擎显式标记」**当前恒不生效** ——
+    #    `mark_http_archive_candidate` 在 src/ 下**零调用**（AST 核实），属"声明≠接线"。
+    #    ⇒ 默认模式下，一条"返回 200 但疑似命中"的请求**不会**被归档。
+    #    接线与否待拍板；决策文档见
+    #    docs/records/incidents/2026-10-07-t4-2-archive-candidate-unwired.md
     http_archive_full: bool = Field(False, alias="HTTP_ARCHIVE_FULL")
     # 单条记录里 req_body/resp_body 的最大长度（KB，超出截断并置 *_truncated=true）。
     http_archive_max_body_kb: int = Field(32, alias="HTTP_ARCHIVE_MAX_BODY_KB")
