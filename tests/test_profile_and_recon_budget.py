@@ -546,6 +546,13 @@ class TestDocsNoPhantomProfile:
     _SELF = {
         "tests/test_profile_and_recon_budget.py",
         "scripts/_mut_verify_profile_recon.py",
+        # 2026-10-07（T1-2）：本批新增的两个文件同属"必须引用该字面量才能守住它"的类别
+        #  —— test_batch1_disclosure_guards 断言 `.env` 不得教它、
+        #     _mut_verify_batch1的 M11 变异就是"让 .env 重新教它"。
+        # 两者都必须**原样写出** `--profile safe` 才有意义 ⇒ 按设计意图豁免。
+        # ⚠️ 豁免的是"文件"，不是"文件里所有行" —— 仍受 marks 行内订正规则约束。
+        "tests/test_batch1_disclosure_guards.py",
+        "scripts/_mut_verify_batch1.py",
     }
 
     def _offending_lines(self) -> list[tuple[str, int, str]]:

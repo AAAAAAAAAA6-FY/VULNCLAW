@@ -284,14 +284,22 @@ def test_provider_key_writeback_never_blocks_main_flow():
     #   且该try 必须带handler（否则 try 没有 except 也等于裸奔）。
     naked = []
     for w in writes:
-        # 找直接包含该语句的 try（同层，非外层）
-        host = None
-        for n in ast.walk(fn):
-            if isinstance(n, ast.Try) and any(
-                    s is w for stmt in n.body for s in ast.walk(stmt)):
-                if n.lineno <= w.lineno <= n.end_lineno:
-                    host = n
-        if host is None or not host.handlers:
+        # ⚠️⚠️⚠️ 第五层坑：不能"行号落在某 try 范围内"就算有保护——
+        #   实测 line 807 的回写同时落在 try[806]（自己的）
+        #   与 try[793]（外层）里⇒ 把 try[806] 删掉后仍会被外层兜住
+        #   ⇒ 变异 M9 SURVIVED。
+        # ⇒ 正解：取**最内层**（范围最小）那个**直接包含**该语句的 try，
+        #   并要求它有 handler。
+        cands = [n for n in ast.walk(fn)
+                 if isinstance(n, ast.Try) and n.handlers
+                 and any(s is w for stmt in n.body for s in ast.walk(stmt))]
+        if not cands:
+            naked.append(w.lineno)
+            continue
+        innermost = min(cands, key=lambda n: n.end_lineno - n.lineno)
+        # 最内层 try 必须是**专门**给这行包的保护：
+        # 它的 body 只能少量语句（若包含大段业务代码说明是外层那个）
+        if len(innermost.body) > 3:
             naked.append(w.lineno)
     assert not naked, (
         f"回写语句在 line {naked} **没有自己的 try/except 包裹**"

@@ -34,12 +34,18 @@ if not VENV_PY.exists():
     VENV_PY = Path(sys.executable)
 
 MUTATIONS = [
+    # ⚠️ M1 必须**整段替换**（不是只换logger.debug 那一行）：
+    #   只换行首会让后面的 f-string 仍留在源码里 ⇒ 短语"健康反馈丢弃"还在
+    #   ⇒ 守卫（按短语判定）必然通过 ⇒ 假绿。
+    #   教训：锚点要覆盖**整个待删单元**，不是它的第一行。
     ("M1_silent_drop_again", "归属丢失退回静默 return（恢复 T2-1）", BAL,
      '                logger.debug(\n'
-     '                    f"[balancer] 健康反馈丢弃：provider_key={provider_key!r} "',
-     '                logger.debug("MUTATION: 无披露")\n'
-     '                _unused = (\n'
-     '                    f"[balancer] 健康反馈丢弃：provider_key={provider_key!r} "'),
+     '                    f"[balancer] 健康反馈丢弃：provider_key={provider_key!r} "\n'
+     '                    f"不在已登记供应商内（可能该模型无厂商归属）"\n'
+     '                    f" ⇒ 本次结果**未记入任何厂商账**。"\n'
+     '                    f"已登记: {sorted(self.providers)}"\n'
+     '                )',
+     '                pass  # MUTATION: 静默丢弃，无披露'),
 
     ("M2_drop_raises", "归属丢弃改抛异常（会打断扫描）", BAL,
      '                logger.debug(\n'
@@ -80,7 +86,11 @@ MUTATIONS = [
      '                    logger.debug("balancer 记账失败（忽略）")',
      '                pass  # MUTATION: 无失败回写'),
 
+    # ⚠️ 必须带**上一行注释**做唯一定位：四处回写形态完全相同，
+    #   只靠 try/except 三行会命中第一处（fallback 内），
+    #   而守卫的"最内层 try"判定也跟着失效 ⇒ 假绿。
     ("M9_writeback_not_guarded", "回写不包 try（记账异常会打断主流程）", ORCH,
+     '                # ⚠️ 2026-10-07（T2-4）：同上（主路径），provider_key 原先被丢弃。\n'
      '                try:\n'
      '                    await self.balancer.record_result(provider_key, True)\n'
      '                except Exception:  # noqa: BLE001 - 记账绝不阻断\n'
