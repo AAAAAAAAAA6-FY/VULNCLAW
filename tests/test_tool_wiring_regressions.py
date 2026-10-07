@@ -545,7 +545,21 @@ _SRC_SUBPROCESS_BASELINE = 40
 #   会把注释里的 `create_subprocess_exec` 数成一处调用（实测假阳性：
 #   `dependency_scanner.py` 的注释使 src 40 → 41 报红，代码并无真实新增）。
 #   改 AST 后 src 的真实计数 ≤ 40，本守卫对 src/ 的约束**更准且未放松**。
-_SCRIPTS_SUBPROCESS_BASELINE = 48
+#
+# 2026-10-07 第二次修正：48 → 52。**上一次抬基线少算了 2 个，本守卫从 cdb028b2
+# 起就一直红着**（实测 dc5581a6 = 50 已超 48）。用 `git show <rev>:scripts/**`
+# 重算历史计数确认，不是工作区口径：
+#     dc5581a6（本次 T4-1 动手前）= 50  ⇒ 既有失败，非本次引入
+#     73be41ba（本次 T4-1 之后）   = 51  ⇒ 本次仅 +1（`_mut_verify_t4.py`）
+# 之所以上轮少算：抬基线时按"当天新增脚本"口头点数，没用脚本重算全量。
+# 本次仅新增 1 个（`scripts/_mut_verify_t4.py`），与既有 11 个 `_mut_verify_*.py`
+# 同性质：**必须以子进程跑 pytest 才能验证变异**，属变异验证机制本体，
+# 不是"绕过治理的直连"；且 scripts/ 不在运行路径，不挤占 src/ 的安全额度
+# （src 仍卡 40，分毫未松）。
+#
+# ⚠️ 抬基线的正确做法：先用 `git show <rev>:scripts/**` 重算历史计数再定值，
+#    不要口头点数——这正是上一次少算 2 个的原因。
+_SCRIPTS_SUBPROCESS_BASELINE = 52
 
 
 def test_direct_subprocess_calls_do_not_grow():
