@@ -626,6 +626,11 @@ _DEVTOOL_ALLOWLIST = {
     #    写下这条时它刚把自己顶爆：基线 36→37 ⇒ 守卫立刻红。
     #    ⇒ 教训：`scripts/` 下新建任何 `_mut_verify_*.py`，**同一个动作里**必须登记。
     "_mut_verify_subproc_baseline.py": "subprocess 豁免登记守卫的变异验证",
+    # ⚠️⚠️ 这是**同一个人在同一天第二次**犯同一个错：项 2 收口时新建了
+    #    `_mut_verify_defect_d2.py`（也要 subprocess 跑 pytest）却忘了登记，
+    #    **带着一条红的测试提交了**（`test_direct_subprocess_calls_do_not_grow`）。
+    #    ⇒ 纪律补充：新脚本 ⇒ **先登记，再跑测试，最后提交**（三步顺序不能颠倒）。
+    "_mut_verify_defect_d2.py": "缺陷 D 运行时守卫（M-D1/D2/D3）变异验证",
     "_mut_verify_env_selfcheck.py": "环境自检变异验证",
     "_mut_verify_evidence.py": "凭证守卫变异验证",
     "_mut_verify_jwt_scan.py": "JWT 扫描变异验证",
