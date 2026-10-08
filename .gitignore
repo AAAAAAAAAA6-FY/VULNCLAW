@@ -171,3 +171,9 @@ thirdparty/extensions/                    # 整个 extensions 旧目录（只有
 # ---------- 2026-09-05 未跟踪大项（注释与规则分开行，规则行不带行尾注释） ----------
 thirdparty/BurpSuite V2026.7.3/
 vulnclaw-backup-*.bundle
+
+# archify 技能图表产物目录（工具产物，2026-10-07）
+.archify/
+
+# visualize 插件的卡片副本目录（工具产物，2026-10-08；与 .archify 同类）
+viz/

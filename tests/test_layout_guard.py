@@ -30,6 +30,11 @@ ALLOWED_ROOT_ITEMS = {
     # 2026-10-07 登记：archify 按 `<type>-<slug>-<时间戳>` 建子目录，未登记曾致 root_is_clean 变红。
     # 已加入 .gitignore；要留档的图请把最终 HTML 复制到 docs/ 或 _runtime_cache/。
     ".archify",
+    # visualize 插件的卡片副本目录（**工具产物**，与上面的 .archify 同类）。
+    # 2026-10-08 登记：visualize 会把每个卡片的 HTML 副本写进工作区根目录的 viz/，
+    # 未登记曾致 root_is_clean 变红（实证失败信息 `根目录出现未登记条目: ['viz']`）。
+    # 已加入 .gitignore；要留档的卡片请复制到 docs/ 或 _runtime_cache/。
+    "viz",
     # 已废弃的 WorkBuddy 记忆目录：记忆已统一到 `.codebuddy/memory/`（见提交 7618a46），
     # 目录保留仅作历史留痕（内含指向 canonical 的重定向说明）。已 gitignore。
     ".workbuddy",
