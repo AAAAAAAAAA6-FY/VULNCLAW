@@ -615,6 +615,17 @@ _DEVTOOL_ALLOWLIST = {
     "_mut_verify_defect_a.py": "缺陷 A（mark_task_done 时机）变异验证",
     "_mut_verify_defect_b.py": "缺陷 B（去重键口径）变异验证",
     "_mut_verify_defect_ce.py": "缺陷 C+E（截断标记 / 异常不静默）变异验证",
+    # 2026-10-09 补登记（第 3 批收口）：与上面 a/b/ce **同类**的变异验证脚本，
+    # 上次交付漏登记 ⇒ 全量唯一失败（36→39）。
+    # ⚠️ 选「登记」而不是「抬基线到 39」：清单里已有 `_mut_verify_defect_a/b/ce.py`，
+    #    把 d/g/i 也登记才**一致**；若抬基线，同类脚本会一半在清单内、一半在清单外。
+    "_mut_verify_defect_d.py": "缺陷 D（子域任务日志口径）变异验证",
+    "_mut_verify_defect_g.py": "缺陷 G（审计动态 type 标记）变异验证",
+    "_mut_verify_defect_i.py": "缺陷 I（max_payloads=None 哨兵）变异验证",
+    # ⚠️ 连**变异验证脚本自己**也要登记（它也要 subprocess 跑 pytest）。
+    #    写下这条时它刚把自己顶爆：基线 36→37 ⇒ 守卫立刻红。
+    #    ⇒ 教训：`scripts/` 下新建任何 `_mut_verify_*.py`，**同一个动作里**必须登记。
+    "_mut_verify_subproc_baseline.py": "subprocess 豁免登记守卫的变异验证",
     "_mut_verify_env_selfcheck.py": "环境自检变异验证",
     "_mut_verify_evidence.py": "凭证守卫变异验证",
     "_mut_verify_jwt_scan.py": "JWT 扫描变异验证",
