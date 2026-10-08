@@ -42,6 +42,11 @@ from typing import Dict, List
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+# 2026-10-09 修缺陷 E：异常输出改用 logger（写 **stderr**）。
+# `print` 写 stdout，会被 `fixture_health_check.py` 的 `--quiet`
+# （`redirect_stdout(io.StringIO())`）静默吞掉 ⇒ 异常不可观察。
+from vulnclaw.core.logger import logger  # noqa: E402 - 必须在 sys.path 前置之后
+
 # 2026-10-01 接线：本脚本自述「可离线」，但 AI 探针（settings.ai_probe_enabled，默认 True）
 # 会让 XSS 路径真发大模型请求（实测 open.bigmodel.cn / dashscope.aliyuncs.com 各一条真实 POST）。
 # 该字段 2026-09-16 补登时的自述意图原文就是「避免 fixture 与 benchmark 触发真实 LLM 调用」，
@@ -455,9 +460,24 @@ def _run_case(spec: Dict, engine, loop) -> List[Dict]:
             return findings or []
         # 专有探针方法（如 oauth.test_redirect_uri_hijack / metamorphic.probe_*）
         return _run_probe_method(spec, engine, loop, method_name)
-    except Exception as exc:  # noqa: BLE001 - 单 case 异常记为未检出
-        print(f"  [!] case {spec.get('id')} 执行异常: {exc}")
-        return []
+    except Exception as exc:  # noqa: BLE001
+        # ⚠️ 2026-10-09 修缺陷 E（Medium）：原实现是
+        #      `print(...)` + `return []`  ⇒ **把异常静默转成「未检出」**。
+        #   后果链（对 `expect=negative` 用例）：
+        #     吞异常 → 返回 [] → `hit = False` → 健康检查的 `if hit:` 不成立
+        #     → 不判假负例 ⇒ **算健康 ⇒ 假绿**。
+        #   而 `fixture_health_check.py:86` 那段 `except` 因此**永不触发**
+        #   ⇒ 变成「看起来有、实际死掉」的守卫。
+        #
+        #   改法两点：
+        #   ① 用 **logger.error**（写 stderr）—— `print` 写 stdout，
+        #      会被 `fixture_health_check` 的 `--quiet`（`redirect_stdout`）静默吞掉。
+        #      ⚠️ 已 grep 消费方：`benchmark.py` 只被**子进程**调用
+        #      （`fusion_acceptance.py:150`），**无人解析本句格式** ⇒ 改动安全。
+        #   ② **重新抛出** —— 让调用方能区分「跑通了但没发现」与「崩了」。
+        #      这是让 `fixture_health_check` 那段 except 复活的关键。
+        logger.error(f"  [!] case {spec.get('id')} 执行异常: {exc}")
+        raise
     finally:
         spec["_request_count"] = len(fake.calls)
         spec["_post_count"] = len(fake_post.calls)

@@ -761,6 +761,41 @@ async def sandbox_run(cmd: List[str], timeout: int, stdin_text: Optional[str] = 
     return await _sandbox_local(cmd, timeout, stdin_text, env=env)
 
 
+#: stdout / stderr 的截断上限（与截断标记配套；改动须同步 `_truncate_with_marks`）
+_STDOUT_LIMIT = 5000
+_STDERR_LIMIT = 500
+
+
+def _truncate_with_marks(stdout_text: str, stderr_text: str) -> Dict[str, object]:
+    """截断工具输出并**带上可判定的截断标记**。
+
+    2026-10-09 修缺陷 C（Medium）：原先截断是**静默**的 —— 消费者拿到 5000 字符
+    残片，无法区分「工具只输出了这么多」和「被我们砍了」；而 `output_file` 默认
+    又是 False ⇒ 完整输出既不进 stdout（被砍）也不落文件（没开）⇒ **彻底丢失**。
+
+    本函数返回 4 个键（**加字段**，不改既有字段 ⇒ 现有消费者不受影响；已核实全仓
+    无 `set(result.keys()) == {...}` 这类严格断言）：
+
+      * `stdout` / `stderr`  —— 截断后的值（行为不变）
+      * `stdout_truncated` / `stderr_truncated` —— 是否发生截断
+      * `stdout_full_len` / `stderr_full_len` —— 截断前的**真实**长度
+
+    ⚠️ 为什么抽成独立函数：行为测试要**直接调用**它。若内联在 `run_tool` 内，
+    测试只能改成源码文本匹配，而文本匹配拦不住"删掉字段"这类变异
+    （第 2 批变异验证 M9 就因此 SURVIVED）。
+    """
+    out_trunc = len(stdout_text) > _STDOUT_LIMIT
+    err_trunc = len(stderr_text) > _STDERR_LIMIT
+    return {
+        "stdout": stdout_text[:_STDOUT_LIMIT] if out_trunc else stdout_text,
+        "stderr": stderr_text[:_STDERR_LIMIT] if err_trunc else stderr_text,
+        "stdout_truncated": out_trunc,
+        "stdout_full_len": len(stdout_text),
+        "stderr_truncated": err_trunc,
+        "stderr_full_len": len(stderr_text),
+    }
+
+
 async def run_tool(
     name: str,
     args: Optional[List[str]] = None,
@@ -1023,15 +1058,21 @@ async def _run_tool_impl(
             logger.warning(f"⏰ [Tool] {name} 超时 ({timeout}s)")
             return _finalize_failure(name, f"Timeout after {timeout}s", -1, cmd_str)
 
+        # ⚠️ 2026-10-09 修缺陷 C（Medium）：原先截断是**静默**的 ——
+        #   消费者拿到 5000 字符残片，无法区分「工具只输出了这么多」和
+        #   「被我们砍了」；而 `output_file` 默认又是 False（:219）
+        #   ⇒ 完整输出既不进 stdout（被砍）也不落文件（没开）⇒ **彻底丢失**。
+        #   加截断标记后至少可识别（落盘与否是另一项独立决策）。
         result = {
             "success": returncode == 0,
             "returncode": returncode,
-            "stdout": stdout_text[:5000] if len(stdout_text) > 5000 else stdout_text,
-            "stderr": stderr_text[:500] if len(stderr_text) > 500 else stderr_text,
             "cmd": cmd_str,
             "output": None,
             "output_file": None
         }
+        # 截断 + 标记（抽成独立函数以便**行为测试**直接调用 ——
+        # 若内联在此，测试只能做源码文本匹配，而文本匹配拦不住"删字段"这类变异）
+        result.update(_truncate_with_marks(stdout_text, stderr_text))
         # A5.5: 统一记录调用结果；失败时附降级路径
         record_tool_result(name, result["success"])
         if not result["success"]:

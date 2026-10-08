@@ -34,6 +34,9 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from benchmark import _run_case  # noqa: E402
+# 2026-10-09 修缺陷 E：运行异常必须**始终可见**（写 stderr），
+# 不能被 `--quiet` 的 `redirect_stdout` 吞掉。
+from vulnclaw.core.logger import logger  # noqa: E402
 
 FIXTURE_DIR = ROOT / "tests" / "fixtures" / "engines"
 
@@ -78,13 +81,23 @@ def main() -> int:
             total += 1
             expect = str(case.get("expect") or "positive").lower()
             try:
+                # ⚠️ 2026-10-09 修缺陷 E：`--quiet` **只静默正常输出**，错误必须可见。
+                #   原先 `redirect_stdout` 把 `benchmark.py` 那句 `print(异常)` 一起吞了
+                #   ⇒ 异常完全不可观察。现在 benchmark 侧改走 `logger.error`（写 stderr），
+                #   本处的 redirect_stdout **影响不到**它 ⇒ 错误在任何模式下都可见。
                 if args.quiet:
                     with redirect_stdout(io.StringIO()):
                         hit = bool(_run_case(dict(case, module=spec["module"]), engine, loop))
                 else:
                     hit = bool(_run_case(dict(case, module=spec["module"]), engine, loop))
             except Exception as exc:  # noqa: BLE001
-                bad.append((path.stem, str(case.get("id")), f"运行异常: {exc}"))
+                # ⚠️ 这段 except 曾是**死代码**：内层 `_run_case` 把异常吞成 `[]` 返回
+                #   ⇒ 本处永不触发。现 `_run_case` 重新抛出 ⇒ 本段复活。
+                #   ⇒ 关键语义：**「运行异常」≠「健康」** —— 一律进 `bad`（不进 `known`），
+                #     哪怕 `oracle_covered` 为真（已知偏差不等于运行错误）。
+                why = f"运行异常: {exc}"
+                logger.error(f"  [!] fixture {path.stem}::{case.get('id')} {why}")
+                bad.append((path.stem, str(case.get("id")), why))
                 continue
             if expect == "positive":
                 pos += 1
