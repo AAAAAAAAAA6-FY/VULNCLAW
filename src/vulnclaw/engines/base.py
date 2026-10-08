@@ -244,6 +244,28 @@ class BaseEngine(ABC):
     ab_verify_threshold: float = 0.25
     time_based_threshold: float = 4.5
 
+    # 2026-10-09：**样本型引擎**标记。
+    # 默认 False = 目标型引擎（吃 URL，HTTP 语义）。
+    # 置 True = 只吃**本地样本路径**（PE/ELF/APK/DEX/…），对 URL 无意义。
+    #
+    # 为什么需要这个标记：`phases_taskgen` 的覆盖率兜底会**把每个已注册引擎都塞进
+    # 调度池**（见该文件「引擎池 = engine_priority + 全量注册引擎」注释），并用扫描
+    # target（一个 URL）当参数。样本型引擎被这样调起来只会：逐条 WARNING + 零产出，
+    # 且**在覆盖率统计里伪装成"该能力已覆盖"**——即本项目反复出现的「注册 ≠ 接线」。
+    #   ⇒ 兜底池**必须**排除 requires_artifact 引擎；它们的调用只能由显式生产者入队。
+    #   ⇒ 反过来：置 True 的引擎**必须有生产者**，否则它就是"造好但跑不到"，
+    #      当前 re_static / mobile_static **确实没有生产者**：全仓 grep
+    #      (`requires_artifact|artifact://|artifact_path|sample_path`) 确认 `src/` 里
+    #      不存在"把本地样本路径入队"的调度路径。该现状**不靠注释保证**，而是被两处钉住：
+    #        ① `phases_taskgen._known_unscheduled` 里显式声明「有意不参与目标级调度」
+    #           —— 未声明则 tests/test_engines_core.py::TestEngineSchedulingReachability 直接红；
+    #        ② tests/test_re_static_guard.py::test_every_artifact_engine_is_declared_unscheduled
+    #           把耦合「requires_artifact=True ⇒ 必须已在 _known_unscheduled」钉死
+    #           ⇒ 新增样本型引擎却忘了声明，会在两处同时红。
+    #      ⚠️ 若将来补上生产者（把样本路径入队），**必须同步把该引擎移出
+    #         `_known_unscheduled` 并改为真实调度**，否则就是"声明与实现相反"。
+    requires_artifact: bool = False
+
     NORMAL_RESP_CACHE_TTL: int = 60
 
     def __init__(self, spa_detector: Optional[SpaFingerprintDetector] = None):

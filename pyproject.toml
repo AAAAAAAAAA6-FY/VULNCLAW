@@ -110,6 +110,17 @@ re = [
     "pyaxmlparser>=0.3.31",
     "androguard>=4.1.4",
 ]
+# 内网 / Active Directory 只读枚举，engines/ad_enum_engine.py。
+#   ldap3     -> LDAP 查询（匿名 bind + users/groups/computers/trusts + machineAccountQuota）
+#   impacket  -> 可选 SMB null session 检查（仅当 scan(..., smb=True) 时才 import）
+# 两者都是 importlib.import_module() 的可选导入：未装时引擎**仍然注册**，
+# 且必然留下一条 logger.warning（"capability unavailable"），绝不静默返回空。
+# ⚠️ 刻意不声明 ldapdomaindump / bloodhound / crackmapexec 等第三方 AD 工具 ——
+#    本引擎自己发 LDAP 查询，不 shell out；声明它们就是"声明了但没人 import"的空声明。
+ad = [
+    "ldap3>=2.9.1",
+    "impacket>=0.12.0",
+]
 
 [project.scripts]
 vulnclaw = "vulnclaw.cli:main"

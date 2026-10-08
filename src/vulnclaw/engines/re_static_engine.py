@@ -31,6 +31,10 @@ class REStaticEngine(BaseEngine):
     description = "Offline static analysis of PE, ELF, APK, and DEX artifacts"
     priority_params: List[str] = []
     max_payloads = 0
+    # 样本型引擎：只吃本地样本路径，不吃 URL。
+    # 置 True ⇒ 覆盖率兜底池会**跳过**它（否则每轮扫描都会拿 URL 调它，逐条告警，
+    # 且在覆盖率统计里伪装成"RE 能力已覆盖"）。见 `base.py` 该字段的注释。
+    requires_artifact = True
 
     async def check(
         self,

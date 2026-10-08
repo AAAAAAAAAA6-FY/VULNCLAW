@@ -288,5 +288,304 @@ class TestSourceTruth:
             _fn_node(fn)   # 找不到会 raise AssertionError
 
 
+# ============================================================================
+# P0（2026-10-09 定案）：默认配置下 `_execute_global_scan` 必须把引擎产出交回来
+# ============================================================================
+#
+# ## 缺陷本体（与缺陷 A 同源、共用同一个变量）
+#
+# 缺陷 A 那次修复把 `mark_task_done` 从 `await` **之前**挪到了**之后**，但 `_cp` 的
+# **绑定**仍留在 `if settings.incremental_scan or getattr(self, "_resume_skip_done", False):`
+# 块内（缩进 8），而它唯一的读取点 `if _cp is not None:` 在 `try:` 内、该 `if` 块**之外**。
+#
+#   ⇒ `settings.incremental_scan` 默认 False（`config/settings.py:508`
+#     `incremental_scan: bool = Field(False, alias="INCREMENTAL_SCAN")`；实测本项目 `.env`
+#     未设该键、运行时读到 False）且 `_resume_skip_done` 为假时，`_cp` **从未绑定**
+#   ⇒ 首次读取即 `UnboundLocalError: cannot access local variable '_cp' where it is not
+#     associated with a value`。
+#
+# ## 为什么后果远重于「崩一下」
+#
+# 那个读取点在 `await engine.scan(...)` **之后** ⇒ 引擎**真的跑了、请求真的发出去了**，然后：
+#
+#   ① `if results:` 整块不执行 ⇒ **该引擎本轮全部 findings 被丢弃**；
+#   ② `_record_engine_metric(..., hit=bool(results))` 不执行，except 分支把它记成
+#      `hit=False, error=True`（**把成功记成失败**）；
+#   ③ `_gc_ledger.record_run(...)` 不执行，改走 `record_failed(...)`；
+#   ④ 日志 `全局扫描 X 失败: cannot access local variable '_cp'...` **把责任推给引擎**。
+#
+# ⇒ **默认配置下每一个目标级引擎（静态登记 40 个）都零产出。** 这与
+#   `docs/records/incidents/2026-09-19-global-scan-batch-swallowed.md` 记的是同一个失败模式。
+#
+# ## 为什么本文件原有的守卫抓不到它
+#
+# `TestMarkDoneAfterExecution` 全是**结构/顺序**断言：它只验证
+# 「`mark_task_done` 被 `if _cp is not None` 包裹」「且在 await 之后」——
+# **无论 `_cp` 在哪里绑定，这几条都成立**。`UnboundLocalError` 只能由**行为**抓到。
+# 而该路径原先在 `tests/` 下**零行为覆盖**（全量 3948 项全绿也没抓到它）。
+# ⇒ 本段补的正是那条行为覆盖，外加一条机理级的结构守卫（`TestCheckpointVariableBinding`）。
+#
+# ## 判据设计（避免自证）
+#
+#   * 正例：默认配置 + 引擎返回 1 条 ⇒ 必须**入库**、指标 `hit=True/error=False`、
+#     ledger 记 `record_run` 而**非** `record_failed`、且**不得**出现失败日志；
+#   * 反例（探针自检）：引擎真抛异常 ⇒ 必须不入库、`hit=False/error=True`、记 `record_failed`，
+#     且**必须**留下「全局扫描 … 失败」的 warning —— 这条同时证明「无失败日志」判据
+#     **真的能看见失败**（否则该判据恒真 = 假绿）。
+
+
+class _FakeLedger:
+    """只记录三类调用，用来区分「记成跑过」与「记成失败」。"""
+
+    def __init__(self):
+        self.runs = []
+        self.failed = []
+        self.skipped = []
+
+    def record_run(self, target, engine, findings=0, duration=0.0):
+        self.runs.append((target, engine, findings))
+
+    def record_failed(self, target, engine, reason):
+        self.failed.append((target, engine, reason))
+
+    def record_skipped(self, target, engine, reason):
+        self.skipped.append((target, engine, reason))
+
+
+class _StubOrch:
+    """只提供 `_execute_global_scan` 真正会碰到的属性（逐个读源码 `:2065-2172` 对齐）。"""
+
+    def __init__(self, target, checkpoint=None):
+        self.target = target
+        self.targets = [target]
+        self.session = None
+        self._incremental_scanned = set()
+        self._resume_skip_done = False
+        self._checkpoint = checkpoint
+        self._seen_ut = set()
+        self._findings = []
+        self._business_findings = 0
+        self._api_version_findings = 0
+        self._smuggling_findings = 0
+        self._http2_ws_findings = 0
+        self._cache_poison_findings = 0
+        self.metrics = []
+        self.funnel = []
+
+    def _dedup_key(self, r):
+        return (r.get("url"), r.get("type"))
+
+    def _add_finding(self, r, engine_name=None):
+        self._findings.append((engine_name, r))
+
+    def _funnel_bump(self, *args, **kwargs):
+        self.funnel.append((args, kwargs))
+
+    def _record_engine_metric(self, engine_name, elapsed, hit=False, error=False):
+        self.metrics.append((engine_name, bool(hit), bool(error)))
+
+
+class _FakeCheckpoint:
+    def __init__(self):
+        self.done = []
+
+    def mark_task_done(self, engine, target, param):
+        self.done.append((engine, target, param))
+
+
+_P0_TARGET = "https://p0.example.com/"
+_P0_ENGINE = "p0_probe_engine"
+
+
+def _drive_global_scan(monkeypatch, scan_impl, *, incremental=False, resume=False,
+                       checkpoint=None, scanned=(), target=_P0_TARGET):
+    """用**真的** `_execute_global_scan` 跑一轮，只替换外部依赖（引擎/端点/账本/开关）。"""
+    from vulnclaw.ai.v100.phases import phases_executor as ex
+    from vulnclaw.config.settings import settings
+
+    monkeypatch.setattr(settings, "incremental_scan", incremental, raising=False)
+
+    orch = _StubOrch(target, checkpoint=checkpoint)
+    orch._incremental_scanned = set(scanned)
+    orch._resume_skip_done = resume
+    ledger = _FakeLedger()
+    calls = {"n": 0}
+
+    class _Engine:
+        async def scan(self, tgt, session=None, **kwargs):
+            calls["n"] += 1
+            return await scan_impl()
+
+    monkeypatch.setattr(ex, "get_engine_by_name", lambda name: _Engine())
+    monkeypatch.setattr(ex, "_global_scan_endpoints", lambda _orch: [])
+    # `get_coverage_ledger` 是**函数内惰性导入**（phases_executor.py:2076）⇒ 必须打到源模块。
+    monkeypatch.setattr("vulnclaw.core.coverage.get_coverage_ledger",
+                        lambda target=None: ledger)
+
+    asyncio.run(ex._execute_global_scan(orch, {"engine": _P0_ENGINE, "target": target}))
+    return orch, ledger, calls
+
+
+class TestGlobalScanKeepsEngineOutput:
+    """P0 守卫：默认配置下引擎产出必须入库，且**不得**被记成失败。"""
+
+    def test_default_config_keeps_engine_findings(self, monkeypatch):
+        async def _impl():
+            return [{"url": "https://p0.example.com/x", "type": "p0_probe", "parameter": "q"}]
+
+        orch, ledger, calls = _drive_global_scan(monkeypatch, _impl)
+
+        assert calls["n"] == 1, "前置条件：引擎必须真的被调用一次"
+        assert [f[0] for f in orch._findings] == [_P0_ENGINE], (
+            "默认配置（INCREMENTAL_SCAN 未开、非续扫）下引擎产出被丢弃了 —— "
+            f"这正是 P0：`_cp` 未绑定抛 UnboundLocalError 被外层 except 吞掉。"
+            f"实收 findings = {orch._findings}"
+        )
+        assert orch.metrics == [(_P0_ENGINE, True, False)], (
+            f"成功路径的指标必须是 hit=True/error=False，实收 {orch.metrics}"
+        )
+        assert ledger.runs == [(_P0_TARGET, _P0_ENGINE, 1)], (
+            f"成功路径必须记 record_run(findings=1)，实收 {ledger.runs}"
+        )
+        assert ledger.failed == [], f"成功路径**不得**记成失败：{ledger.failed}"
+
+    def test_default_config_leaves_no_failure_log(self, monkeypatch, caplog):
+        async def _impl():
+            return [{"url": "https://p0.example.com/x", "type": "p0_probe"}]
+
+        with caplog.at_level("WARNING"):
+            _drive_global_scan(monkeypatch, _impl)
+
+        bad = [r.getMessage() for r in caplog.records if "失败" in r.getMessage()]
+        assert bad == [], (
+            f"成功路径不得出现失败日志（P0 时这里会是 '全局扫描 {_P0_ENGINE} 失败: "
+            f"cannot access local variable ...'）：{bad}"
+        )
+
+    def test_failure_path_is_still_observable(self, monkeypatch, caplog):
+        """**反向对照**：引擎真抛异常时上面两个判据必须真的能看见（否则恒真 = 假绿）。"""
+        async def _impl():
+            raise RuntimeError("p0 probe: engine blew up")
+
+        with caplog.at_level("WARNING"):
+            orch, ledger, calls = _drive_global_scan(monkeypatch, _impl)
+
+        assert calls["n"] == 1, "前置条件：引擎被调用了才会抛"
+        assert orch._findings == [], "引擎抛异常时不得入库任何 finding"
+        assert orch.metrics == [(_P0_ENGINE, False, True)], (
+            f"异常路径必须记 hit=False/error=True，实收 {orch.metrics}"
+        )
+        assert len(ledger.failed) == 1, f"异常路径必须记 record_failed，实收 {ledger.failed}"
+        assert ledger.runs == [], "异常路径不得记 record_run"
+        msgs = [r.getMessage() for r in caplog.records]
+        assert any("失败" in m and _P0_ENGINE in m for m in msgs), (
+            "异常路径必须留下可观察的失败日志（本条同时证明上一条『无失败日志』"
+            f"判据不是恒真）：{msgs}"
+        )
+
+    def test_incremental_mode_skips_already_scanned(self, monkeypatch):
+        async def _impl():
+            return [{"url": "https://p0.example.com/x", "type": "p0_probe"}]
+
+        orch, ledger, calls = _drive_global_scan(
+            monkeypatch, _impl, incremental=True,
+            scanned=[(_P0_ENGINE, _P0_TARGET, "")],
+        )
+        assert calls["n"] == 0, "增量模式下已扫过的引擎不得再被调用（E1 去重语义）"
+        assert orch._findings == []
+        assert len(ledger.skipped) == 1, f"跳过必须记账（否则是无痕跳过）：{ledger.skipped}"
+
+    def test_incremental_first_run_keeps_findings_and_marks_done(self, monkeypatch):
+        """反向对照：修复**没有**破坏增量路径（既保产出、又按缺陷 A 的语义记完成）。"""
+        async def _impl():
+            return [{"url": "https://p0.example.com/x", "type": "p0_probe"}]
+
+        cp = _FakeCheckpoint()
+        orch, ledger, calls = _drive_global_scan(
+            monkeypatch, _impl, incremental=True, checkpoint=cp,
+        )
+        assert calls["n"] == 1
+        assert [f[0] for f in orch._findings] == [_P0_ENGINE], orch._findings
+        assert cp.done == [(_P0_ENGINE, _P0_TARGET, "")], (
+            f"增量模式成功后必须记完成（缺陷 A 的语义），实收 {cp.done}"
+        )
+
+    def test_resume_mode_marks_done_after_success(self, monkeypatch):
+        async def _impl():
+            return []
+
+        cp = _FakeCheckpoint()
+        _drive_global_scan(monkeypatch, _impl, resume=True, checkpoint=cp)
+        assert cp.done == [(_P0_ENGINE, _P0_TARGET, "")], (
+            f"续扫模式（P5-1）成功后必须记完成，实收 {cp.done}"
+        )
+
+    def test_default_mode_does_not_mark_done(self, monkeypatch):
+        """**反向对照 2**：本修复刻意**不**改默认模式语义。
+
+        默认模式不写 checkpoint 是**既有意图** —— `_execute_engine_check` 里
+        `if ...: _cp2 = getattr(...)` / `else: _cp2 = None` 的对称写法就是直接证据。
+        ⇒ 本修复只补 `else: _cp = None`（与 `_cp2` 对称），**不**把默认模式也变成"记完成"
+        （那属于本修复之外的**行为变更**）。这条守住"只修 P0、不顺手改语义"。
+        """
+        async def _impl():
+            return []
+
+        cp = _FakeCheckpoint()
+        _drive_global_scan(monkeypatch, _impl, checkpoint=cp)   # incremental=False, resume=False
+        assert cp.done == [], (
+            f"默认模式不该写 checkpoint（本修复刻意保持行为不变）：{cp.done}"
+        )
+
+
+class TestCheckpointVariableBinding:
+    """机理级结构守卫：`_cp` / `_cp2` 属「**条件绑定、无条件读取**」变量。
+
+    只读点在 `try:` 内、绑定却藏在某个 `if` 里 ⇒ 该 `if` 不成立时读取即
+    `UnboundLocalError`（P0 的完整机理）。判据：
+      * 若该变量**已改为无条件绑定** ⇒ 安全，放行；
+      * 否则，**每个**绑定它的 `if` 都必须有 `else`，且 `else` 里也得绑定它。
+    """
+
+    @pytest.mark.parametrize("fn_name,var", [
+        ("_execute_global_scan", "_cp"),
+        ("_execute_engine_check", "_cp2"),
+    ])
+    def test_conditional_binding_has_an_else_branch(self, fn_name, var):
+        node = _fn_node(fn_name)
+        stmts = _flatten(node)
+        binds = [s for s in stmts
+                 if isinstance(s, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == var for t in s.targets)]
+        assert binds, (
+            f"{fn_name} 里找不到对 `{var}` 的赋值 —— 锚点已失效，本守卫会恒绿，请先重新定位"
+        )
+
+        cond_ifs = [s for s in stmts
+                    if isinstance(s, ast.If) and any(b in ast.walk(s) for b in binds)]
+        if not cond_ifs:
+            return   # 已改为无条件绑定 ⇒ 不可能 UnboundLocalError，放行
+
+        for ifnode in cond_ifs:
+            assert ifnode.orelse, (
+                f"{fn_name}: `{var}` 只在 `{ast.unparse(ifnode.test)}` 成立时才绑定，"
+                f"**没有 else 分支兜底** ⇒ 该条件不成立时下游 `if {var} is not None:` "
+                f"会抛 UnboundLocalError，并被外层 except 吞成"
+                f"『全局扫描 … 失败』且**丢弃该引擎全部产出**（P0 的机理）"
+            )
+            else_src = " ; ".join(ast.unparse(s) for s in ifnode.orelse)
+            assert var in else_src, (
+                f"{fn_name}: `{var}` 的 else 分支没有绑定它（else 内容 = `{else_src}`）"
+                f"⇒ UnboundLocalError 依旧可能发生"
+            )
+
+    def test_anchor_functions_still_present(self):
+        for fn in ("_execute_global_scan", "_execute_engine_check"):
+            stmts = _flatten(_fn_node(fn))
+            assert any("_cp" in ast.unparse(s) for s in stmts), (
+                f"{fn} 里已看不到 checkpoint 变量 —— 本文件的守卫锚点可能整体失效"
+            )
+
+
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(pytest.main([__file__, "-v"]))

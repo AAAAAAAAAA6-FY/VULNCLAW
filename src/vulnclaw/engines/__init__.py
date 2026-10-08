@@ -160,6 +160,8 @@ __all__ = [
     "DeepChimeraEngine",
     "DualSessionOracleEngine",
     "REStaticEngine",
+    "MobileStaticEngine",
+    "ADEnumEngine",
 ]
 
 # ⚠️ 本段 import 是**注册必需**，不是"未使用"：下方 ENGINE_REGISTRY 由 globals() 汇总，
@@ -176,6 +178,13 @@ from vulnclaw.engines.sequence_engines import SequenceChainEngine  # noqa: F401
 # 样本身份编成 artifact://sha256/<digest>/<name> 以通过 findings_fingerprint 去重键。
 # 与上面同理：不在此 import 就不会进 ENGINE_REGISTRY。
 from vulnclaw.engines.re_static_engine import REStaticEngine  # noqa: F401
+# 2026-10-09：离线静态移动端分析（APK）。同为样本型引擎，`requires_artifact = True`
+# ⇒ 不进覆盖率兜底池（否则每轮扫描会拿 URL 调它），其调用需显式生产者。
+from vulnclaw.engines.mobile_static_engine import MobileStaticEngine  # noqa: F401
+# 2026-10-09：内网/AD 只读枚举（LDAP + 可选 SMB）。**目标型**引擎（吃 host，不吃样本），
+# 故 `requires_artifact` 保持默认 False ⇒ 它会进覆盖率兜底池；但 `_authorize` 要求
+# 显式 authorities，兜底池只传 URL 时会被 fail-closed 拒绝（见 tests/test_ad_enum_guard.py）。
+from vulnclaw.engines.ad_enum_engine import ADEnumEngine  # noqa: F401
 
 
 # ============ P0-3：统一引擎注册表（自动汇总 + 可达性自检辅助） ============

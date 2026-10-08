@@ -2099,12 +2099,54 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
         #   **记完成（`mark_task_done`，跨轮次持久化）移到执行成功之后**。
         #   ⚠️ 两者语义不同，勿混改（混改会引入新缺陷）。
         _cp = getattr(self, "_checkpoint", None)
+    else:
+        # ⚠️ 2026-10-09 修 P0（既有缺陷，非本轮引入）：`_cp` 原先**只在上面那个 `if` 块内
+        #   绑定**（缩进 8），而它唯一的读取点在下面 `try` 内、该 `if` 块**之外**
+        #   ⇒ 当 `settings.incremental_scan` 为假（**默认值**：`config/settings.py:508`
+        #   `incremental_scan: bool = Field(False, alias="INCREMENTAL_SCAN")`；实测本项目
+        #   `.env` 未设该键、运行时读到 `False`）且 `_resume_skip_done` 为假时，
+        #   `_cp` **从未绑定** ⇒ 首次读取即
+        #   `UnboundLocalError: cannot access local variable '_cp' where it is not associated with a value`。
+        #   ⚠️ 真实后果远不止"崩一下" —— 那个读取点在 `await engine.scan(...)` **之后**
+        #     ⇒ 引擎**真的跑了、请求真的发出去了**，然后：
+        #       ① `if results:` 整块不执行 ⇒ **该引擎本轮全部 findings 被丢弃**；
+        #       ② `_record_engine_metric(..., hit=bool(results))` 不执行，except 分支把它
+        #          记成 `hit=False, error=True`；
+        #       ③ `_gc_ledger.record_run(...)` 不执行，改走 `record_failed(...)`；
+        #       ④ 日志把责任推给引擎：`全局扫描 X 失败: cannot access local variable '_cp'...`
+        #          —— **引擎其实成功了，被吞的是产出**。
+        #   ⇒ 默认配置下**每一个**目标级引擎（静态登记 40 个）都零产出。这与
+        #     `docs/records/incidents/2026-09-19-global-scan-batch-swallowed.md` 记的是
+        #     **同一个失败模式**（异常被外层 `except` 吞成"全局扫描 X 失败"并丢弃整批结果）。
+        #   ⇒ 改法：补上 `else` 分支把 `_cp` 绑成 `None`，即**与 `_execute_engine_check`
+        #     里 `_cp2` 的既有写法对称**（见下方该函数 `if ...: _cp2 = getattr(...)` /
+        #     `else: _cp2 = None`）—— 那是作者意图的直接证据：「只在增量/续扫模式下记完成」。
+        #     刻意**不**改成无条件绑定：那会让默认模式也开始写 checkpoint，
+        #     属于本修复之外的**行为变更**（此处只修 P0，不顺手改语义）。
+        #   ⇒ 覆盖：`tests/` 原先对该路径**零行为覆盖**（全量 3948 项全绿也没抓到它）；
+        #     已补 `tests/test_defect_a_mark_done_timing.py::TestGlobalScanKeepsEngineOutput`，
+        #     并实测「撤掉本修复 ⇒ 该测试变红、恢复 ⇒ 变绿」。
+        _cp = None
     try:
+        # 2026-10-09：目标级引擎同样补传 `authorities`（本轮**显式授权**目标集，
+        # 与 `_engine_task_target_allowed` 的 ② 同源，见 `_scan_authorized_hosts`）。
+        # 起因：`ad_enum`（内网/AD 枚举）是严格 fail-closed 的引擎 —— 它要求
+        # 「上界 ∧ 显式 authorities」缺一不可（与 D2 门同一条铁律）。此前本路径不传
+        # authorities ⇒ ad_enum 每轮都被调起、每轮都被拒绝：**零产出，却在 coverage
+        # 账本里记成"该引擎已跑"** = 静默的能力膨胀（本项目反复出现的「声明≠现实」）。
+        # 补传后它才真正按「显式目标」工作；越界目标依旧被它自己的 `_authorize` 拒绝。
+        # ⚠️ 安全性：实测静态登记的 40/40 个全局引擎 `scan` 签名均含 `**kwargs`
+        #   （探针 `_runtime_cache/verify/_probe_scan_signatures.py`：会因该 kwarg
+        #   TypeError 的引擎数 = 0）⇒ 对既有引擎**零行为影响**，它们只是多收一个不用的 kwarg。
         if engine_name == "info_leak":
             max_paths = task.get("max_paths", settings.max_paths)  # 2026-10-03：兜底 150 → settings，与 taskgen 同一口径
-            results = await engine.scan(target, self.session, max_paths=max_paths, endpoints=_global_scan_endpoints(self))
+            results = await engine.scan(target, self.session, max_paths=max_paths,
+                                        authorities=_scan_authorized_hosts(self),
+                                        endpoints=_global_scan_endpoints(self))
         else:
-            results = await engine.scan(target, self.session, endpoints=_global_scan_endpoints(self))
+            results = await engine.scan(target, self.session,
+                                        authorities=_scan_authorized_hosts(self),
+                                        endpoints=_global_scan_endpoints(self))
         # 引擎**成功返回**后才记完成（失败会走下面的 except，不写 checkpoint ⇒ 下轮可重试）
         if _cp is not None:
             try:

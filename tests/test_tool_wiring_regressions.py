@@ -647,6 +647,11 @@ _DEVTOOL_ALLOWLIST = {
     # ⇒ 顺序仍然是「1.新脚本 → 2.登记 → 3.跑测试 → 4.提交」；本次是**先跑了一次**才发现，
     #    结果一样（没带着红测试提交），但浪费一轮。守卫本身工作正常，没有放宽。
     "_mut_verify_re_static.py": "逆向静态引擎（PE/ELF/APK/DEX）变异验证",
+    # 移动端 / 内网 AD 两个引擎的变异验证（同日交付）。**第四次**遇到同一个坑，
+    # 但这次**按顺序先登记再跑**：前三次都是先跑守卫、看到 36→3N 红了才回来补登记。
+    # ⇒ 顺序「1.新脚本 → 2.登记 → 3.跑测试 → 4.提交」，本次没有浪费任何一轮。
+    "_mut_verify_mobile_static.py": "移动端静态引擎（APK/manifest/权限/导出组件）变异验证",
+    "_mut_verify_ad_enum.py": "内网 AD 枚举引擎（授权两层/quota/SMB）变异验证",
     "_mut_verify_sast_gitignore.py": "SAST gitignore 变异验证",
     "_mut_verify_scope_enforcement.py": "scope 强制变异验证",
     "_mut_verify_subproc_class.py": "subprocess 分类守卫变异验证",

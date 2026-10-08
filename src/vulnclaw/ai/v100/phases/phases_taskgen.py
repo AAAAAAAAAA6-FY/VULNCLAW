@@ -1260,15 +1260,7 @@ async def _generate_tasks(self):
         # 后者是关键：idor_dual_session / metamorphic / sequence_chain / exposure_fingerprint
         # 等引擎不进参数级轮换，却照样被 coverage 计进 never_ran（实测 8090 目标 66 个
         # never_ran 主要来自这批池外引擎），只补 engine_priority 压根降不下来。
-        _pool = set(engine_priority)
-        try:
-            _reg = getattr(self, "engines", None) or {}
-            if isinstance(_reg, dict):
-                _pool |= {str(getattr(e, "name", "") or k) for k, e in _reg.items()}
-            else:
-                _pool |= {str(getattr(e, "name", "") or "") for e in _reg}
-        except Exception:  # noqa: BLE001
-            pass
+        _pool = _coverage_fallback_pool(engine_priority, getattr(self, "engines", None))
         _pool.discard("")
         uncovered = [e for e in sorted(_pool) if e not in covered_engines]
         # 默认 20：小目标上无条件补满会让请求量翻倍（保守优先，需要全量补齐时设 0）
@@ -1722,6 +1714,14 @@ async def _generate_tasks(self):
         # 显式登记与原兜底**结果等价**（兜底同样在白名单过滤之前入池），但不再承重。
         "dom_clobbering", "exposure_fingerprint", "subdomain_takeover",
         "metamorphic", "sequence_chain", "stored_tracker", "idor_dual_session",
+        # 2026-10-09 新增：内网 / AD 枚举（ldap3 + 可选 impacket/SMB）。
+        # **目标型**引擎（吃 host，`requires_artifact` 保持默认 False）⇒ 目标级调度正确。
+        # 它内部 `_authorize` 要求「上界 ∧ 显式 authorities」缺一不可；而
+        # `_execute_global_scan` 原先**不传 authorities** ⇒ 每轮都会被 fail-closed 拒绝
+        # （零产出，却在 coverage 账本里记成"AD 能力已跑"）。已在该处同步补传
+        # `authorities=_scan_authorized_hosts(self)`（实测 40/40 全局引擎 scan 均有
+        # `**kwargs`，补传零风险）。⇒ 到此它才**真能被调度且真有授权输入**。
+        "ad_enum",
     ]
     # P0-3：可达性自检——以 scanner 实际加载的引擎集（_ENGINE_MAP，按 name 索引）为权威，
     # 未进入任一调度池（engine_priority 参数级 / global_engines 目标级）者自动兜底入
@@ -1732,9 +1732,26 @@ async def _generate_tasks(self):
         _loaded_names = {getattr(e, "name", None) or type(e).__name__ for e in _loaded}
         _param_set = set(engine_priority.keys())
         _global_set = set(global_engines)
-        # 已知"有意不独立调度"的引擎（由其它引擎内部承接能力），不算漏调度，
+        # 已知"有意不独立调度"的引擎，不算漏调度，
         # 排除在兜底之外，避免重复执行。例：graphql_introspection 由 graphql 引擎端点级内省承接。
-        _known_unscheduled = {"graphql_introspection", "symbolic_logic"}
+        # 2026-10-09：本集合现有**两种**「有意不独立调度」的理由，逐条写在下面：
+        #   ⓐ 能力由其它引擎内部承接（原义）
+        #   ⓑ **样本型引擎**：调用需要本地样本路径（`requires_artifact = True`），
+        #      而本文件/`_execute_global_scan` 的调度一律发扫描 target（一个 URL）
+        #      ⇒ 拿 URL 调它们只会逐条告警 + 零产出，且在覆盖率统计里伪装成
+        #      "该能力已覆盖"。同时全仓 grep（`requires_artifact|artifact://|
+        #      artifact_path|sample_path`）确认 `src/` 里**不存在**把本地样本路径
+        #      入队的调度路径 ⇒ 现状如实声明为「无生产者、不参与目标级调度」。
+        # ⚠️ 两种理由**必须都写清**：本集合的语义已从 ⓐ 扩展为「ⓐ ∨ ⓑ」，
+        #    不能靠"放进这个集合"就隐去真实原因（那正是本项目反对的"声明≠现实"）。
+        # ⚠️ 将来若补上生产者（样本路径入队），**必须把对应引擎移出本集合并改为真实调度**。
+        # 强制力：本集合不声明 ⇒ tests/test_engines_core.py::TestEngineSchedulingReachability
+        # 直接红；「requires_artifact=True ⇒ 必须在 _known_unscheduled 里」这条耦合由
+        # tests/test_re_static_guard.py::test_every_artifact_engine_is_declared_unscheduled 钉住。
+        _known_unscheduled = {
+            "graphql_introspection", "symbolic_logic",   # ⓐ 由其它引擎内部承接
+            "re_static", "mobile_static",                # ⓑ 样本型：无 URL 语义且当前无生产者
+        }
         _unreached = [n for n in _loaded_names
                       if n not in _param_set and n not in _global_set
                       and n not in _known_unscheduled]
@@ -2086,6 +2103,41 @@ _MEMORY_ENGINE_KEYWORDS = {
 
 # ---- 先验校准（数据飞轮接线，2026-09-14）----
 _LEDGER_BOOSTED_CACHE: Optional[set] = None
+
+
+def _coverage_fallback_pool(engine_priority, registry) -> set:
+    """算出「覆盖率兜底」这一轮要补跑的引擎名集合。
+
+    池 = `engine_priority`（参数级调度池）∪ 全量已注册引擎。
+    后者是关键：idor_dual_session / metamorphic / sequence_chain / exposure_fingerprint
+    等引擎不进参数级轮换，却照样被 coverage 计进 never_ran（实测 8090 目标 66 个
+    never_ran 主要来自这批池外引擎），只补 engine_priority 压根降不下来。
+
+    2026-10-09：**排除 `requires_artifact` 引擎**。兜底任务拿扫描 target（一个 URL）
+    当参数喂给引擎；样本型引擎（re_static：吃本地 PE/ELF/APK/DEX 路径）对 URL 只会
+    逐条告警 + 零产出，既污染日志，又会在覆盖率统计里**伪装成"该能力已覆盖"**
+    ——即本项目反复出现的「注册 ≠ 接线」。样本型引擎的调用只能由**显式生产者**入队。
+
+    提成独立函数是为了**可被行为测试直接调用**（此前是内联推导式，
+    只能靠文本匹配断言，那是本项目明令禁止的守卫姿势）。
+    """
+    pool = set(engine_priority)
+    try:
+        reg = registry or {}
+        if isinstance(reg, dict):
+            items = list(reg.items())
+        else:
+            items = [(str(getattr(e, "name", "") or ""), e) for e in reg]
+        pool |= {
+            str(getattr(e, "name", "") or k)
+            for k, e in items
+            if not getattr(e, "requires_artifact", False)
+        }
+    except Exception:  # noqa: BLE001
+        # 兜底不可用 ⇒ 退化为"只跑参数级池"，与改动前同语义（绝不因新机制而少跑核心引擎）
+        return set(engine_priority)
+    pool.discard("")
+    return pool
 
 
 def _ledger_boosted_engines(engines) -> set:

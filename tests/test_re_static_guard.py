@@ -276,3 +276,172 @@ def test_no_backslash_bytes_literals_in_source_tree():
                     offenders.append(f"{path.relative_to(SRC_ROOT.parent.parent)}:{node.lineno}: {ast.unparse(node)}")
     assert scanned > 200, f"扫描文件数异常偏少（{scanned}），守卫可能失明"
     assert offenders == [], "bytes 字面量含真实反斜杠（永不匹配真实文件头）：\n" + "\n".join(offenders)
+
+
+# ======================================================================================
+# 第六组：接线现状（2026-10-09 追加）
+#
+# 起因：把 re_static 注册进 ENGINE_REGISTRY 之后才发现，`phases_taskgen` 的覆盖率兜底
+# 会**把每个注册引擎都塞进调度池**并用扫描 target（一个 URL）当参数 —— 于是样本型引擎
+# 每轮扫描都被拿 URL 调一次：逐条 WARNING + 零产出，且**在覆盖率统计里伪装成
+# "RE 能力已覆盖"**。这正是本项目反复出现的「注册 ≠ 接线」。
+#
+# 修法：`BaseEngine.requires_artifact` 标记 + 兜底池排除。
+# 本组守卫**直接调用真函数** `_coverage_fallback_pool`，不做任何文本匹配。
+# ======================================================================================
+
+
+def test_engine_is_marked_requires_artifact():
+    """样本型引擎必须自报家门，否则兜底池会拿 URL 去调它。"""
+    assert REStaticEngine.requires_artifact is True, (
+        "re_static 吃的是本地样本路径，必须声明 requires_artifact = True；"
+        "否则覆盖率兜底会每轮拿 URL 调它（告警刷屏 + 覆盖率统计失真）"
+    )
+
+
+def test_base_engine_defaults_to_target_driven():
+    """反向对照：默认必须是 False（目标型），不能因为新机制让所有 HTTP 引擎被踢出兜底池。"""
+    from vulnclaw.engines.base import BaseEngine
+
+    assert BaseEngine.requires_artifact is False
+
+
+def test_coverage_fallback_pool_excludes_artifact_engines():
+    """行为断言：样本型引擎不得进兜底池；同时证明**其余引擎照旧全在**（没有误伤）。"""
+    from vulnclaw.ai.v100.phases.phases_taskgen import _coverage_fallback_pool
+
+    class _UrlEngine:
+        name = "url_engine"
+        requires_artifact = False
+
+    class _SampleEngine:
+        name = "sample_engine"
+        requires_artifact = True
+
+    class _LegacyEngine:
+        """没有该属性的历史引擎 —— 必须按"目标型"对待（默认不排除）。"""
+
+        name = "legacy_engine"
+
+    registry = {
+        "url_engine": _UrlEngine(),
+        "sample_engine": _SampleEngine(),
+        "legacy_engine": _LegacyEngine(),
+    }
+    pool = _coverage_fallback_pool({"url_engine": 5}, registry)
+
+    assert "sample_engine" not in pool, "样本型引擎进了兜底池 ⇒ 会被 URL 调用"
+    assert "url_engine" in pool, "参数级池里的引擎被误伤排除了"
+    assert "legacy_engine" in pool, "没有 requires_artifact 属性的历史引擎被误伤（默认必须按目标型）"
+
+
+def test_re_static_is_not_in_a_real_coverage_pool():
+    """端到端：用**真注册表**算一次池，re_static 必须不在里面。"""
+    from vulnclaw.ai.v100.phases.phases_taskgen import _coverage_fallback_pool
+    from vulnclaw.engines import ENGINE_REGISTRY
+
+    assert "re_static" in ENGINE_REGISTRY, "前置条件失效：re_static 没注册，本断言就没意义了"
+    pool = _coverage_fallback_pool({}, ENGINE_REGISTRY)
+    assert pool, "池为空说明推导逻辑坏了（不是本测试要证明的事）"
+    assert "re_static" not in pool, (
+        f"re_static 出现在真实兜底池里 ⇒ 每轮扫描都会拿 URL 调它。当前池大小={len(pool)}"
+    )
+
+
+def test_coverage_fallback_pool_degrades_safely_on_bad_registry():
+    """注册表形态异常时**退化**为"只跑参数级池"，绝不因新机制少跑核心引擎。"""
+    from vulnclaw.ai.v100.phases.phases_taskgen import _coverage_fallback_pool
+
+    class _Boom:
+        @property
+        def name(self):
+            raise RuntimeError("模拟取 name 就炸")
+
+    pool = _coverage_fallback_pool({"keep_me": 7}, {"boom": _Boom()})
+    assert pool == {"keep_me"}, f"异常路径必须安全退化，实际 {pool}"
+
+
+def _static_pools():
+    """AST 读出 `phases_taskgen` 的三个静态池（与常驻守卫 `TestEngineSchedulingReachability`
+    同口径 —— 它们读的是**同一个文件**，此处不重复实现语义，只做本组要用的耦合断言）。"""
+    import ast
+    import pathlib
+
+    p = (pathlib.Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
+         / "ai" / "v100" / "phases" / "phases_taskgen.py")
+    tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
+    prio, glob, known = set(), set(), set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        nm = getattr(node.targets[0], "id", None)
+        if nm == "engine_priority" and isinstance(node.value, ast.Dict):
+            prio = {k.value for k in node.value.keys if isinstance(k, ast.Constant)}
+        elif nm == "global_engines" and isinstance(node.value, (ast.List, ast.Tuple)):
+            glob = {e.value for e in node.value.elts if isinstance(e, ast.Constant)}
+        elif nm == "_known_unscheduled" and isinstance(node.value, (ast.Set, ast.List, ast.Tuple)):
+            known = {e.value for e in node.value.elts if isinstance(e, ast.Constant)}
+    return prio, glob, known
+
+
+def test_artifact_engines_are_never_put_in_url_scheduling_pools():
+    """`requires_artifact=True` 的引擎**绝不允许**进任何"发 URL"的静态调度池。
+
+    这是 `BaseEngine.requires_artifact` 的**唯一意义所在**：上一个测试只保证了
+    **运行时兜底池**排除样本型引擎；而 `global_engines` / `engine_priority` 是
+    **静态池**（`global_engines` 在 `phases_taskgen` 里被逐名变成
+    `{"type":"global_scan","engine":name,"target": self.target}` —— target 是 URL）。
+    手滑把样本型引擎写进静态池，调度器就会拿 URL 调它：逐条告警 + 零产出，
+    **却在覆盖率统计里伪装成"该能力已覆盖"** —— 正是本项目反复出现的「注册 ≠ 接线」。
+
+    ⇒ 本断言对**全量注册表**生效（不只 RE），新增样本型引擎自动纳入。
+    """
+    from vulnclaw.engines import ENGINE_REGISTRY
+
+    prio, glob, known = _static_pools()
+    assert glob, "前置条件失效：没能从 phases_taskgen 读出 global_engines（AST 口径变了？）"
+
+    artifact_engines = sorted(
+        n for n, e in ENGINE_REGISTRY.items() if getattr(e, "requires_artifact", False)
+    )
+    assert artifact_engines, (
+        "前置条件失效：注册表里一个 requires_artifact 引擎都没有 ⇒ 本断言沦为同义反复。"
+        "若样本型引擎被移除或改名，请同步维护本测试"
+    )
+    assert "re_static" in artifact_engines, (
+        f"re_static 丢了 requires_artifact 标记（现有样本型引擎={artifact_engines}）"
+    )
+
+    in_url_pool = sorted(set(artifact_engines) & (prio | glob))
+    assert not in_url_pool, (
+        f"样本型引擎出现在**发 URL 的**调度池里：{in_url_pool} ⇒ 每轮扫描都会拿 URL 调它"
+        "（告警刷屏 + 覆盖率统计失真）。它们只能由显式生产者入队"
+    )
+
+
+def test_sample_engines_are_declared_unscheduled_not_silently_dropped():
+    """当前**没有生产者**这件事必须被**显式声明**，不能只活在注释里。
+
+    `requires_artifact=True` 同时意味着：兜底池不要它、静态池不能要它
+    ⇒ 若不声明，它就既不调度也不留痕（= 造好但跑不到）。
+    故必须在 `_known_unscheduled` 里显式写明「有意不独立调度」。
+
+    ⚠️ 这条钉的是**当前接线现状**，不是永恒真理：将来若补上生产者
+    （把本地样本路径入队），应把对应引擎移出 `_known_unscheduled` 并改为真实调度，
+    **同时更新本测试与 `base.py` 的说明** —— 这正是本测试存在的目的：
+    逼接线状态变化时有人**显式改口**，而不是让声明与实现悄悄相反。
+    """
+    from vulnclaw.engines import ENGINE_REGISTRY
+
+    _prio, _glob, known = _static_pools()
+    assert known, "前置条件失效：没能读出 _known_unscheduled"
+
+    artifact_engines = sorted(
+        n for n, e in ENGINE_REGISTRY.items() if getattr(e, "requires_artifact", False)
+    )
+    undeclared = sorted(set(artifact_engines) - known)
+    assert not undeclared, (
+        f"这些样本型引擎既不在调度池、也没在 _known_unscheduled 里声明 ⇒ "
+        f"「造好但跑不到」且无痕迹：{undeclared}。"
+        "请显式声明并写明理由（能力由其它引擎承接 / 样本型无生产者）"
+    )
