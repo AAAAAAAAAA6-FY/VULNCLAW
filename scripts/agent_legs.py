@@ -36,6 +36,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -45,6 +46,19 @@ ROOT = Path(__file__).resolve().parent.parent
 HANDOFFS = ROOT / "_runtime_cache" / "handoffs"
 SKIP_LOG = HANDOFFS / "LEG_SKIPS.log"
 TODO = HANDOFFS / "TODO_TO_100_20261006.md"
+
+# 已完成条目（**显式登记**，因为 TODO 文件本身没有状态标记）。
+# 维护规则：完成一项就把编号加进来，并在下面写清**验收依据**（可回溯，不许凭记忆）。
+_DONE_ITEMS = frozenset({
+    "P0-1",  # 授权 = 上界 ∧ 显式目标；事故档案 docs/records/incidents/2026-10-07-allowed-scope-treated-as-authorization.md
+    # 2026-10-08 修引用：原 junitxml `_runtime_cache/regression_confirm_20261007.xml`
+    # **已被过程文件归档 zip 走**（`_runtime_cache/misc_archive.zip`，
+    # 见 docs/records/incidents/2026-10-07-regression-evidence-recycled.md）。
+    # 该文件仍在 zip 内、可解开救回；但**现行验收一律以入 git 的凭证摘要为准**
+    # （docs/reports/REGRESSION_CREDENTIAL_*.md，含 sha256，永久可复核）。
+    "P0-2",  # 全量回归 7 → 0（tests=3751 failures=0；原 junitxml 已归档，见上）
+    "P0-3",  # 非 DAG 路径三段埋点 + phase_breakdown 台账（core/phase_timer.py）
+})
 
 # Windows 系统代理（GreenHub 每次启动**端口随机**，必须动态读）
 _IES = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
@@ -94,24 +108,69 @@ def probe_legs() -> dict:
             _skip("proxy", f"经 {proxy} 访问 api.openai.com 返回 {code}（期望 401）")
 
     # ---- Codex CLI ----
-    codex = Path(os.environ.get("APPDATA", "")) / "npm" / "codex.cmd"
-    if not codex.exists():
-        result["codex"] = {"ok": False, "detail": "CLI 未安装"}
-        _skip("codex", "codex.cmd 不存在")
+    # ⚠️ 2026-10-07 修两处缺陷（本探测曾报**假阴性**：说"未登录"，实际可用）：
+    #  ① **路径**：原先只找 `%APPDATA%\npm\codex.cmd`。实测的可用入口是
+    #     `C:\npm\node_modules\@openai\codex\bin\codex.js`
+    #     （为绕开 Windows 长路径导致的 `os error 206`，用
+    #      `npm install --prefix C:\npm @openai/codex` 装的，**不在 APPDATA**）。
+    #  ② **判据**：原先查 `codex login status` 的 **状态字段**（logged_in）。
+    #     本机走的是**自定义 provider + bearer token**
+    #     （`~/.codex/config.toml`: requires_openai_auth=false）⇒ 该字段**恒为 False**，
+    #     但 CLI **实际能跑**（实测读文件 + 独立核对 13 个 sources，80,041 tokens）。
+    #     ⇒ 改为**行为验证**：实跑一次最小调用，看它是否真能产出。
+    # 这条与 `docs/records/incidents/2026-10-07-guards-text-matching-two-failure-modes.md`
+    # 同族 —— **"状态字段"冒充"行为验证"** 与 "文本匹配"冒充"语义分析" 是一回事。
+    #  ③ **选择判据**（2026-10-07 二次修复）：上一版用
+    #     `next(c for c in candidates if c.exists())` —— **又是"存在性"冒充"可用性"**。
+    #     实测 `%APPDATA%\npm\codex.cmd` **确实存在但挂死**（180s 超时），
+    #     于是它被选中、真正的可用入口 `C:\npm\...\codex.js` 根本没被试。
+    #     ⇒ 现改为**逐个候选真跑行为探测，取第一个通过的**；坏的跳过、不放弃整条腿。
+    codex_candidates = [
+        Path("C:/npm/node_modules/@openai/codex/bin/codex.js"),
+        Path(os.environ.get("APPDATA", "")) / "npm" / "codex.cmd",
+        Path(os.environ.get("APPDATA", "")) / "npm" / "node_modules" / "@openai" / "codex" / "bin" / "codex.js",
+    ]
+    probe_dir = Path(tempfile.gettempdir())
+    probe_file = probe_dir / "_dsh_leg_probe.txt"
+    probe_file.write_text("LEG-PROBE-OK\n", encoding="utf-8")
+    tried: list[str] = []
+    codex, version = None, ""
+    try:
+        for cand in codex_candidates:
+            if not cand.exists():
+                continue
+            base = ["node", str(cand)] if cand.suffix.lower() == ".js" else [str(cand)]
+            try:
+                ver = subprocess.run(base + ["--version"], capture_output=True,
+                                     text=True, timeout=60).stdout.strip()
+                # **行为验证**：从非仓库目录（仓库内无文件读取工具面）实跑一次最小读取。
+                r = subprocess.run(
+                    base + ["exec", "--skip-git-repo-check",
+                            f"Read {probe_file} and reply with its exact contents only."],
+                    capture_output=True, text=True, timeout=180, cwd=str(probe_dir))
+                if "LEG-PROBE-OK" in (r.stdout or ""):
+                    codex, version = cand, ver
+                    break
+                tried.append(f"{cand.name}:探测未产出")
+            except subprocess.TimeoutExpired:
+                tried.append(f"{cand.name}:超时")
+            except Exception as exc:  # noqa: BLE001
+                tried.append(f"{cand.name}:{type(exc).__name__}")
+    finally:
+        probe_file.unlink(missing_ok=True)
+
+    if codex is None:
+        result["codex"] = {
+            "ok": False,
+            "detail": "无可用入口（逐个行为探测均失败：" + ("; ".join(tried) or "候选都不存在") + "）",
+        }
+        _skip("codex", f"无可用入口（{'/'.join(tried) or '候选都不存在'}）")
     else:
-        try:
-            out = subprocess.run([str(codex), "--version"], capture_output=True,
-                                 text=True, timeout=30).stdout.strip()
-            logged = "Not logged in" not in subprocess.run(
-                [str(codex), "login", "status"], capture_output=True,
-                text=True, timeout=30).stderr
-            result["codex"] = {"ok": bool(out) and logged,
-                               "detail": f"{out} · logged_in={logged}"}
-            if not logged:
-                _skip("codex", "未登录（CLI 正常，缺凭据）")
-        except Exception as exc:  # noqa: BLE001
-            result["codex"] = {"ok": False, "detail": f"{type(exc).__name__}: {exc}"}
-            _skip("codex", f"探测异常 {type(exc).__name__}")
+        result["codex"] = {
+            "ok": True,
+            "detail": f"{version} · 入口={codex} · 行为探测=OK"
+                      + (f" · 已跳过={tried}" if tried else ""),
+        }
 
     # ---- VS Code（MarsCode 扩展）----
     ext = Path(os.environ.get("USERPROFILE", "")) / ".vscode" / "extensions"
@@ -121,11 +180,60 @@ def probe_legs() -> dict:
     if not found:
         _skip("vscode", "未发现 MarsCode 扩展")
 
-    # ---- Trae（新号到位前恒 SKIP）----
-    result["trae"] = {"ok": False, "detail": "⛔ 暂不可用（2026-10-06 标记，待新号）"}
-    _skip("trae", "积分不足，待新号（明日）")
+    # ---- WorkBuddy（GUI 腿；本仓库这一轮实际在用的外部智能体）----
+    # ⚠️ 2026-10-07 补：原先 probe 根本没有这条腿，而它才是实际在跑全量回归、
+    #    改 scope 语义、写 SAST 的那条。GUI 腿无法 CLI 驱动，探测口径 = **进程在跑** +
+    #    安装存在（与 vscode 的"扩展存在"同口径，都是**存在性/运行性**，不代表能力）。
+    #    ⇒ 任务书由 `brief workbuddy` 生成，经用户转交（脚本不能自动派发）。
+    wb_exe = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "WorkBuddy" / "WorkBuddy.exe"
+    wb_running = False
+    try:
+        wb_running = "WorkBuddy" in subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq WorkBuddy.exe", "/NH"],
+            capture_output=True, text=True, timeout=30).stdout
+    except Exception:  # noqa: BLE001
+        pass
+    if wb_exe.exists() or wb_running:
+        result["workbuddy"] = {
+            "ok": True,
+            "detail": f"{'运行中' if wb_running else '已安装未运行'} · GUI 腿（须人工转交任务书）",
+        }
+        if not wb_running:
+            _skip("workbuddy", "已安装但未运行（GUI 腿需人工打开）")
+    else:
+        result["workbuddy"] = {"ok": False, "detail": "未安装 WorkBuddy.exe"}
+        _skip("workbuddy", "未安装")
+
+    # ---- Trae ----
+    # ⚠️ 2026-10-08 修：原先是**硬编码常量**（`ok=False` + "⛔ 待新号"），
+    #    与环境无关 —— 状态板显示的信息不反映任何事实，且"待新号（明日）"
+    #    **永远不会自己变**（10-06 写的，10-08 了还是"明日"）。
+    #    这与本文件已在 codex 腿修掉的两个缺陷同族：
+    #      「存在性冒充可用性」（:48）与「状态字段冒充行为验证」（:42）。
+    #    ⇒ 改为**存在性探测**，并如实标注口径：**只验证存在，不代表能力**
+    #    （与 workbuddy 腿同口径，见 :180-181）。
+    #    本机实测（2026-10-08）：下列入口**全部不存在** ⇒ 当前确实无 Trae CLI。
+    trae_candidates = [
+        Path(os.environ.get("APPDATA", "")) / "npm" / "trae.cmd",
+        Path("C:/npm/node_modules/@trae/cli/bin/trae.js"),
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Trae" / "Trae.exe",
+    ]
+    trae_found = [str(c) for c in trae_candidates if c.exists()]
+    if trae_found:
+        result["trae"] = {
+            "ok": True,
+            "detail": f"发现入口 {trae_found[0]} · **存在性探测（未做行为验证）**",
+        }
+        _skip("trae", "仅验证存在性，未做行为验证")
+    else:
+        result["trae"] = {
+            "ok": False,
+            "detail": "未发现 Trae CLI 入口（已查 npm 全局 / C:/npm / %LOCALAPPDATA%/Programs）",
+        }
+        _skip("trae", "未发现 CLI 入口")
 
     return result
+
 
 
 def _probe_http(url: str, proxy: str | None = None, method: str = "GET",
@@ -212,16 +320,26 @@ def verify_relay(base_url: str, key: str) -> int:
 
 
 def brief(leg: str) -> None:
-    """为某条腿生成任务书（从 TODO 唯一真源派生）。"""
+    """为某条腿生成任务书（从 TODO 唯一真源派生）。
+
+    ⚠️ 2026-10-07 两处修正：
+    ① 补 **workbuddy** 腿（原 `role` 字典只有 vscode/trae/codex，而本仓库这一轮
+       实际在用的外部智能体**就是 WorkBuddy**；item 4 明写要给它生成任务书）。
+    ② **剔除已完成条目**。`TODO_TO_100_20261006.md` **只有 `### Px-y 标题`、没有状态标记**，
+       原先会把 P0 已完成项照样派发出去 ⇒ 对方做已完成的工作。
+       完成状态改为在脚本里**显式登记**（见 `_DONE_ITEMS`），带验收依据可回溯。
+    """
     if not TODO.is_file():
         print(f"⛔ 任务清单不存在: {TODO}")
         return
     todo = TODO.read_text(encoding="utf-8", errors="replace")
     items = re.findall(r"^### (P\d-\d+.*)$", todo, re.M)
+    pending = [it for it in items if it.split()[0] not in _DONE_ITEMS]
     role = {
         "vscode": "只读 · IDE 内代码审查（**禁止改文件**）",
         "trae": "只读 · 批量存活审计（**禁止改文件**）",
         "codex": "只读 · 终局独立检测（**禁止改文件**）",
+        "workbuddy": "只读 · 长跑验证与实测定性（**禁止改文件**）",
     }.get(leg, "只读")
     print(f"# 任务书 · {leg}\n\n**角色**：{role}\n")
     print("**唯一真源**：`_runtime_cache/handoffs/TODO_TO_100_20261006.md`\n")
@@ -231,10 +349,13 @@ def brief(leg: str) -> None:
     print("```")
     print("**禁止**：只写「建议改进」这类无定位意见；**禁止改任何文件**")
     print("**硬约束**：同一时刻只有一个写入者 —— 你只产出发现，写入由 DSH 做\n")
-    print("**清单条目（挑不依赖源码编辑的）**：")
-    for it in items:
+    if _DONE_ITEMS:
+        print(f"**已完成、不要再做**（{len(_DONE_ITEMS)} 项）：{'、'.join(sorted(_DONE_ITEMS))}\n")
+    print(f"**待办清单（{len(pending)} 条，挑不依赖源码编辑的）**：")
+    for it in pending:
         print(f"  - {it}")
     print("\n**验收**：产出直接交给 DSH，逐条真机复现；只有复现成功的才入档。")
+
 
 
 def main() -> int:
@@ -245,7 +366,7 @@ def main() -> int:
     v.add_argument("base_url")
     v.add_argument("key")
     b = sub.add_parser("brief", help="生成某腿的任务书")
-    b.add_argument("leg", choices=["vscode", "trae", "codex"])
+    b.add_argument("leg", choices=["vscode", "trae", "codex", "workbuddy"])
     args = ap.parse_args()
 
     if args.cmd == "probe":
