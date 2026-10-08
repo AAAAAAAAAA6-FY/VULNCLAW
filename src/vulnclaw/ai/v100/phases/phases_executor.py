@@ -317,7 +317,7 @@ async def _run_business_logic_scan(self):
         engine = BusinessLogicEngine()
         results = await engine.scan(self.target, self.session)
         for r in results:
-            if (str(r.get('url', '')), str(r.get('type', ''))) not in self._seen_ut:
+            if self._dedup_key(r) not in self._seen_ut:
                 self._add_finding(r)
                 self._business_findings += 1
                 logger.info(f"   📌 业务逻辑: {r.get('type')}")
@@ -329,7 +329,7 @@ async def _run_api_version_scan(self):
         engine = APIVersionDiffEngine()
         results = await engine.scan(self.target, self.session)
         for r in results:
-            if (str(r.get('url', '')), str(r.get('type', ''))) not in self._seen_ut:
+            if self._dedup_key(r) not in self._seen_ut:
                 self._add_finding(r)
                 self._api_version_findings += 1
                 logger.info(f"   📌 API版本: {r.get('type')}")
@@ -341,7 +341,7 @@ async def _run_smuggling_scan(self):
         engine = RequestSmugglingEngine()
         results = await engine.scan(self.target, self.session)
         for r in results:
-            if (str(r.get('url', '')), str(r.get('type', ''))) not in self._seen_ut:
+            if self._dedup_key(r) not in self._seen_ut:
                 self._add_finding(r)
                 self._smuggling_findings += 1
                 logger.info(f"   🩹 请求走私: {r.get('type')}")
@@ -353,7 +353,7 @@ async def _run_http2_ws_scan(self):
         engine = HTTP2WebSocketEngine()
         results = await engine.scan(self.target, self.session)
         for r in results:
-            if (str(r.get('url', '')), str(r.get('type', ''))) not in self._seen_ut:
+            if self._dedup_key(r) not in self._seen_ut:
                 self._add_finding(r)
                 self._http2_ws_findings += 1
                 logger.info(f"   🔌 HTTP2/WS: {r.get('type')}")
@@ -365,7 +365,7 @@ async def _run_cache_poison_scan(self):
         engine = CachePoisonEngine()
         results = await engine.scan(self.target, self.session)
         for r in results:
-            if (str(r.get('url', '')), str(r.get('type', ''))) not in self._seen_ut:
+            if self._dedup_key(r) not in self._seen_ut:
                 self._add_finding(r)
                 self._cache_poison_findings += 1
                 logger.info(f"   🔗 缓存投毒: {r.get('type')}")
@@ -1312,7 +1312,7 @@ async def _execute_batch(self, task: Dict) -> Optional[List[Dict]]:
                 "bundle_engine": sub.get("engine", "batch"),
             })
     for f in confirmed:
-        if (str(f.get('url', '')), str(f.get('type', ''))) not in self._seen_ut:
+        if self._dedup_key(f) not in self._seen_ut:
             self._add_finding(f)
             logger.info(f"   📦 [Batch] 确认: {f.get('type')} @ {f.get('parameter')}")
     return confirmed or None
@@ -2008,7 +2008,7 @@ async def _execute_cve_scan(self, task: Dict) -> Optional[Dict]:
             if item.get("ai_verdict") != "真实漏洞":
                 continue
             ftype = f"CVE: {item.get('template') or item.get('info') or '未知'}"
-            if (str(item.get('url', target)), str(ftype)) in self._seen_ut:
+            if self._dedup_key({"url": item.get('url', target), "type": ftype}) in self._seen_ut:
                 continue
             finding = {
                 "type": ftype,
@@ -2091,20 +2091,29 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                     pass
             return None
         self._incremental_scanned.add(_gkey)
-        if getattr(self, "_checkpoint", None) is not None:
-            try:
-                self._checkpoint.mark_task_done(engine_name, target, "")
-            except Exception:  # noqa: BLE001
-                audit_suppressed()
+        # ⚠️ 2026-10-08 修缺陷 A（High）：`mark_task_done` 原在此处（**await 之前**）调用
+        #   ⇒ 引擎抛异常/ 超时也会被写进 checkpoint 的「已完成」表
+        #   ⇒ 下次 `load_done_tasks()` 读回它⇒ `_incremental_scanned.update(done)`
+        #   ⇒ **这次失败的活永远不会被重试，且没有任何日志说它被跳过了**。
+        #   改法：**防重复（`_incremental_scanned`，本轮语义）留在执行前**，
+        #   **记完成（`mark_task_done`，跨轮次持久化）移到执行成功之后**。
+        #   ⚠️ 两者语义不同，勿混改（混改会引入新缺陷）。
+        _cp = getattr(self, "_checkpoint", None)
     try:
         if engine_name == "info_leak":
             max_paths = task.get("max_paths", settings.max_paths)  # 2026-10-03：兜底 150 → settings，与 taskgen 同一口径
             results = await engine.scan(target, self.session, max_paths=max_paths, endpoints=_global_scan_endpoints(self))
         else:
             results = await engine.scan(target, self.session, endpoints=_global_scan_endpoints(self))
+        # 引擎**成功返回**后才记完成（失败会走下面的 except，不写 checkpoint ⇒ 下轮可重试）
+        if _cp is not None:
+            try:
+                _cp.mark_task_done(engine_name, target, "")
+            except Exception:  # noqa: BLE001 - 标记失败绝不能影响扫描
+                audit_suppressed()
         if results:
             for r in results:
-                if (str(r.get('url', '')), str(r.get('type', ''))) not in self._seen_ut:
+                if self._dedup_key(r) not in self._seen_ut:
                     # S2.1: 全局扫描路径同样标注链信息（端到端实测：多数 finding 来自该路径）
                     if isinstance(r, dict):
                         try:
@@ -2380,11 +2389,13 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             kwargs["endpoints"] = _global_scan_endpoints(self)
         if settings.incremental_scan or getattr(self, "_resume_skip_done", False):
             self._incremental_scanned.add((engine_name, target, param))
-            if getattr(self, "_checkpoint", None) is not None:
-                try:
-                    self._checkpoint.mark_task_done(engine_name, target, param)
-                except Exception:  # noqa: BLE001
-                    audit_suppressed()
+            # ⚠️ 2026-10-08 修缺陷 A（High）：`mark_task_done` 原在此处（**await 之前**）调用。
+            #   本路径外面套着 `asyncio.wait_for(..., timeout=120)` ⇒ **超时是必然场景**，
+            #   不是异常场景 ⇒ 超时抛 TimeoutError 时任务**已被标为完成** ⇒ 永不重试。
+            #   ⇒ 只保留本轮去重（`_incremental_scanned`），记完成移到 await 成功之后。
+            _cp2 = getattr(self, "_checkpoint", None)
+        else:
+            _cp2 = None
         result = await asyncio.wait_for(
             engine.check(
                 url=target,
@@ -2396,6 +2407,12 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             ),
             timeout=120
         )
+        # 引擎**成功返回**后才记完成（超时/异常走下面 except，不写 checkpoint ⇒ 下轮可重试）
+        if _cp2 is not None:
+            try:
+                _cp2.mark_task_done(engine_name, target, param)
+            except Exception:  # noqa: BLE001 - 标记失败绝不能影响扫描
+                audit_suppressed()
         self._total_engine_calls += 1
         self._record_engine_metric(engine_name, time.monotonic() - _t0, hit=bool(result))
         if _ledger is not None:

@@ -1324,7 +1324,10 @@ async def _run_verify_block(self) -> None:
             self.findings = await llm_judge_dedup(self, self.findings)
             self.findings = hallucination_suppress(self, self.findings)
             # 后处理可能重排/裁剪 findings，重建去重索引保持一致
-            self._seen_ut = {(str(f.get("url", "")), str(f.get("type", ""))) for f in self.findings}
+            # ⚠️ 2026-10-08 修缺陷 B：键口径必须与正规去重一致（四元组），
+            #   统一走 `finding_dedup_key` 唯一真源，勿在此另写 (url,type)。
+            from vulnclaw.ai.v100.orchestrator import finding_dedup_key
+            self._seen_ut = {finding_dedup_key(f) for f in self.findings}
     except Exception as _ce:  # noqa: BLE001
         logger.warning(f"⚠️ C9/C10 后处理异常，保留原始 findings: {_ce}")
     self._phase_timings['verify'] = _time.monotonic() - _pt

@@ -59,6 +59,29 @@ def _norm_evidence(ev: str) -> str:
     s = re.sub(r":\d{2,5}", ":<port>", s)
     s = re.sub(r"[a-z0-9]{10,}\.(oast|oob|burpcollaborator|interactsh)", "<oob>", s)
     return s.strip()
+
+
+def finding_dedup_key(finding: Dict) -> Tuple[str, str, str, str]:
+    """去重键 **(url, parameter, type, method)** —— 全项目**唯一真源**。
+
+    2026-10-08 修缺陷 B（High）时新增。此前同一套去重存在**两套口径**：
+      · 正规去重（`_add_finding`）：四元组，且「证据归一后相同才合并」
+      · 8 处前置预过滤（`phases_executor`）：二元组 (url, type)，**无证据判定**
+    ⇒ 预过滤比正规策略更粗 ⇒ 同一 url 上「不同 parameter、证据不同」的同类漏洞
+      在预过滤就被整条丢弃，永远到不了证据合并 / `_enrich_finding`。
+
+    ⚠️ 所有填充点（`_seen_ut.add`）与所有消费点（预过滤 `in self._seen_ut`）
+       **必须**都走这个函数 —— 任何一处另写键字面量都会让缺陷 B 复活。
+       `tests/test_defect_b_dedup_key_guard.py` 用 AST 强制这一点。
+    """
+    return (
+        str(finding.get("url", "") or ""),
+        str(finding.get("parameter", "") or ""),
+        str(finding.get("type", "") or ""),
+        str(finding.get("method", "unknown") or "unknown"),
+    )
+
+
 from vulnclaw.engines.auxiliary_engines import APIVersionDiffEngine, RequestSmugglingEngine, HTTP2WebSocketEngine  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 from vulnclaw.engines.http_engines import CachePoisonEngine  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 from .phases import bind_phase_methods  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
@@ -1449,6 +1472,18 @@ class V100Orchestrator(FindingEvidenceMixin):
             audit_suppressed()
         return out
 
+    def _dedup_key(self, finding: Dict) -> Tuple[str, str, str, str]:
+        """`_seen_ut` 去重键的**绑定方法**入口（供 phases/* 里的 `self.` 调用）。
+
+        ⚠️ 存在理由：`phases_executor` 被本模块导入，若在 phases 侧写
+        `from vulnclaw.ai.v100.orchestrator import finding_dedup_key`
+        会形成**模块加载期循环 import**（实测直接 SyntaxError/ImportError）。
+        而 phases 的方法都由 `bind_phase_methods` 绑成实例方法
+        ⇒ 走 `self._dedup_key(...)` 既零 import 成本，
+        又让「唯一真源」仍是模块级的 `finding_dedup_key`。
+        """
+        return finding_dedup_key(finding)
+
     def _add_finding(self, finding: Dict, source: str = ""):
         # 见 docs/records/incidents/2026-09-19-global-scan-batch-swallowed.md —— `_execute_global_scan` 以 `_add_finding(r, engine_name)` 两参调用而原签名只有 finding ⇒ TypeError 被外层 `except Exception` 吞成"全局扫描 xxx 失败"，并中止该引擎**本批全部**结果入库（生产日志实证：cors / open_redirect / dns_security）。现改为可选 source 形参并按调用方原意回填 finding["source"]，单参调用方行为不变。
         if source and isinstance(finding, dict):
@@ -1495,12 +1530,8 @@ class V100Orchestrator(FindingEvidenceMixin):
                     except Exception:  # noqa: BLE001
                         pass
                     return
-        key = (
-            finding.get('url', ''),
-            finding.get('parameter', ''),
-            finding.get('type', ''),
-            finding.get('method', 'unknown')
-        )
+        # 键口径统一走 `finding_dedup_key`（唯一真源，2026-10-08 修缺陷 B）
+        key = finding_dedup_key(finding)
         if key not in self._finding_keys:
             self._finding_keys.add(key)
             # 轨道2 2.1/2.2: 统一后处理（复现信息 + 双源确认标记），避免逐引擎改造
@@ -1510,7 +1541,13 @@ class V100Orchestrator(FindingEvidenceMixin):
                 logger.debug(f"finding 后处理跳过: {exc}")
             self.findings.append(finding)
             self._funnel_bump("published")  # 命中漏斗：入库计数
-            self._seen_ut.add((str(finding.get("url", "")), str(finding.get("type", ""))))
+            # ⚠️ 2026-10-08 修缺陷 B（High）：此处原本只回填**二元组** (url,type)，
+            #   而消费侧（phases_executor 的 8 处预过滤）也按二元组比对⇒
+            #   同一个 url 上「不同 parameter」的同类漏洞在**预过滤**就被整条丢弃，
+            #   永远到不了上面的证据合并（L1481）与四元组判重（L1498），
+            #   也永远拿不到 `_enrich_finding`（复现信息 + 双源确认）。
+            #   ⇒ 键口径必须与正规去重**一致**（四元组），否则前置过滤比正规策略更粗。
+            self._seen_ut.add(finding_dedup_key(finding))
             # SP16.1 回注：产出 finding → bandit 正样本（默认关，无代价）
             # K2: _bandit 在 run() 内第1669行才初始化，此前 _add_finding 可能已被全局
             # 扫描调用 → getattr 守卫，避免 AttributeError 击穿整条全局扫描线。
@@ -2085,7 +2122,8 @@ class V100Orchestrator(FindingEvidenceMixin):
                 if key not in self._finding_keys:
                     self._finding_keys.add(key)
                     self.findings.append(f)
-                    self._seen_ut.add((str(f.get("url", "")), str(f.get("type", ""))))
+                    # 键口径统一走唯一真源（2026-10-08 修缺陷 B）
+                    self._seen_ut.add(finding_dedup_key(f))
             if loaded:
                 logger.info(f"♻️ [P5-1] 已恢复 {len(loaded)} 条历史发现并入 findings")
         except Exception as _e:  # noqa: BLE001

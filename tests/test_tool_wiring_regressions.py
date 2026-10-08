@@ -612,6 +612,8 @@ _DEVTOOL_ALLOWLIST = {
     # ---- 变异验证脚本：必须以子进程跑 pytest，直连是机制本体 ----
     "_mut_verify_batch1.py": "批次1 变异验证",
     "_mut_verify_batch2.py": "批次2 变异验证",
+    "_mut_verify_defect_a.py": "缺陷 A（mark_task_done 时机）变异验证",
+    "_mut_verify_defect_b.py": "缺陷 B（去重键口径）变异验证",
     "_mut_verify_env_selfcheck.py": "环境自检变异验证",
     "_mut_verify_evidence.py": "凭证守卫变异验证",
     "_mut_verify_jwt_scan.py": "JWT 扫描变异验证",
