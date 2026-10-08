@@ -129,6 +129,79 @@ class TestTruncationWarningPreserved:
         )
 
 
+class TestRuntimeLogReportsActual:
+    """**运行时**断言：真调入队方法、捕获 logger 输出（D.5 的正解）。
+
+    ⚠️ 这条是项 2 的存在理由：原有守卫全是 AST 断言，只证明
+    「增量表达式被写出来了」，**不证明「日志用了它」**
+    ⇒ DSH 变异 M-D*（保留 `_actual` 赋值、只把日志换成 `{_planned}`）SURVIVED。
+    ⇒ 这里**真跑**并检查日志文本里出现的是哪个数。
+    """
+
+    @staticmethod
+    def _call(sub_targets, sub_engines, total_cap, tasks_added=0):
+        """用最小替身驱动 `_enqueue_subdomain_tasks`（不构造完整 orchestrator）。"""
+        import asyncio
+        from vulnclaw.ai.v100.phases import phases_taskgen as tg
+
+        added = []
+
+        class _Q:
+            async def add_task(self, task, priority=None):
+                added.append(task)
+
+        class _Self:
+            task_queue = _Q()
+
+        fn = tg._enqueue_subdomain_tasks
+        got = asyncio.run(fn(_Self(), sub_targets, sub_engines, "https",
+                             tasks_added, total_cap))
+        return got, added
+
+    def test_log_contains_actual_not_planned(self, caplog):
+        """构造 `计划 ≠ 实际`（触发截断）⇒ 日志里的入队数必须等于**实际增量**。"""
+        import logging
+        sub_targets = ["a.com", "b.com", "c.com"]      # 3 个
+        sub_engines = ["sqli", "xss", "cmdi", "ssrf"]  # ×4 ⇒ 计划 12
+        cap = 5                                        # ⇒ 实际只入队 5
+
+        planned = len(sub_targets) * len(sub_engines)
+        assert planned != cap, "测试前提不成立：计划数必须与实际不同，否则测不出区别"
+
+        with caplog.at_level(logging.INFO):
+            actual, added = self._call(sub_targets, sub_engines, cap)
+
+        # 前提守卫：场景确实发生了截断，否则本测试会静默退化成假绿
+        assert actual == cap, f"实际入队应为 {cap}，实际 {actual}"
+        assert actual < planned, "前提失效：实际 == 计划 ⇒ 本测试测不出口径差异"
+        assert len(added) == actual, "返回的增量与真正入队数不一致"
+
+        text = "\n".join(r.getMessage() for r in caplog.records)
+        assert "实际入队" in text, f"日志里没有「实际入队」字样：\n{text}"
+        assert f"实际入队 {actual} 个" in text, (
+            f"日志未报实际入队数 {actual}：\n{text}"
+        )
+        # 计划数可以出现在日志里（用于对比），但**入队数**必须是实际值
+        assert f"计划 {planned} 个" in text, (
+            f"日志未给计划数（无法与实际对比）：\n{text}"
+        )
+
+    def test_increment_not_cumulative(self, caplog):
+        """`tasks_added` 传非 0 时，返回的必须是**增量**而非累计值。
+
+        防"修法改成 `return tasks_added`"——那会把前面所有任务算成子域任务。
+        """
+        import logging
+        with caplog.at_level(logging.INFO):
+            actual, added = self._call(["x.com"], ["a", "b"], total_cap=100,
+                                       tasks_added=37)
+        assert actual == 2, (
+            f"传入 tasks_added=37 时应返回增量 2，实际 {actual} "
+            f"⇒ 被前面的累计值污染了"
+        )
+        assert len(added) == 2
+
+
 class TestAnchorD:
     def test_file_exists(self):
         assert TASKGEN.exists()

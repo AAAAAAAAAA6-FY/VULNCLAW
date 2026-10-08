@@ -876,6 +876,60 @@ async def _check_default_creds(self):
         logger.info(f"   Found {len(creds)} default credentials")
     except Exception as e:  # noqa: BLE001
         logger.warning(f"⚠️ 默认凭证检查失败: {e}")
+async def _enqueue_subdomain_tasks(
+    self, _sub_targets, _sub_engines, _scheme: str,
+    tasks_added: int, _total_cap: int,
+) -> int:
+    """把「子域 × 全局引擎」的任务入队，**返回本段实际入队数**。
+
+    2026-10-09 修缺陷 D 时**从 `_generate_tasks` 里提取出来**，原因：
+    原先那段循环 + 日志埋在 `_generate_tasks`（跨 :879-:1813 共 **934 行**）内部，
+    单测**无法直接调用** ⇒ 守卫只能做 AST 断言 ⇒ 而 AST 断言只证明
+    「增量表达式被写出来了」，**不证明「日志用了它」**
+    （DSH 变异 M-D*：保留 `_actual` 赋值、只把日志换回 `{_planned}` ⇒ SURVIVED）。
+    ⇒ 提取成独立方法后，守卫可以**真调它并捕获 logger 输出**（`tests/test_defect_d_subdomain_task_log.py`）。
+
+    ⚠️ `tasks_added` 是**全程累加**的（`_generate_tasks:1083` 初始化，
+       参数级派生任务等都在加它）⇒ 本方法返回**增量**，绝不能返回累计值。
+    """
+    _sub_before = tasks_added
+    for _st in _sub_targets:
+        _sub_url = f"{_scheme}://{_st}/"
+        for _eng in _sub_engines:
+            if _total_cap and tasks_added >= _total_cap:
+                logger.warning(f"   [任务上限] 已达 max_total_tasks={_total_cap}，子域任务截断")
+                break
+            _sd_task = {
+                "type": "global_scan",
+                "engine": _eng,
+                "target": _sub_url,
+                "priority": 5,
+                "source": "subdomain",
+            }
+            if _eng == "info_leak":
+                _sd_task["max_paths"] = 40  # 子域目录爆破预算收敛（主目标 150）
+            await self.task_queue.add_task(_sd_task, priority=5)
+            tasks_added += 1
+        if _total_cap and tasks_added >= _total_cap:
+            break
+    if _sub_targets:
+        # ⚠️ 2026-10-09 修缺陷 D：原先这里报的是**计划积**
+        #   `len(_sub_targets) * len(_sub_engines)`，而上面已经 warning
+        #   "子域任务截断" ⇒ **两条日志口径打架**（warning 说截了 / info 仍报满分积）
+        #   ⇒ 读者只看总结 info（滚屏时 warning 早滚过去了）⇒ 被误导。
+        #   （Codex 说"静默截断"不准确 —— 截断**有** warning，DSH 因此降一档；
+        #     但"计数与事实不符"仍要修。）
+        _planned = len(_sub_targets) * len(_sub_engines)
+        _actual = tasks_added - _sub_before
+        _trunc = "（截断）" if _actual < _planned else ""
+        logger.info(
+            f"   🌐 [子域任务] {len(_sub_targets)} 个子域 × {len(_sub_engines)} 个全局引擎"
+            f" → 计划 {_planned} 个，实际入队 {_actual} 个{_trunc}"
+            + (f"（上限 max_total_tasks={_total_cap}）" if _trunc and _total_cap else "")
+        )
+    return tasks_added - _sub_before
+
+
 async def _generate_tasks(self):
     logger.info("🔎 [总指挥] 生成任务...")
     # 任务膨胀控制（2026-09-06 第1点）：生成侧总上限，超出截断端点级/参数挖掘尾部，
@@ -1779,42 +1833,8 @@ async def _generate_tasks(self):
             # ⚠️ 2026-10-09 修缺陷 D：`tasks_added` 是**全程累加**（:1083 初始化，
             # 前面参数级派生任务等都在加它）⇒ 直接拿它当"子域任务数"会把前面的
             # 任务一起算进来 ⇒ **引入新缺陷**。故先记快照、循环后取**增量**。
-            _sub_before = tasks_added
-            for _st in _sub_targets:
-                _sub_url = f"{_scheme}://{_st}/"
-                for _eng in _sub_engines:
-                    if _total_cap and tasks_added >= _total_cap:
-                        logger.warning(f"   [任务上限] 已达 max_total_tasks={_total_cap}，子域任务截断")
-                        break
-                    _sd_task = {
-                        "type": "global_scan",
-                        "engine": _eng,
-                        "target": _sub_url,
-                        "priority": 5,
-                        "source": "subdomain",
-                    }
-                    if _eng == "info_leak":
-                        _sd_task["max_paths"] = 40  # 子域目录爆破预算收敛（主目标 150）
-                    await self.task_queue.add_task(_sd_task, priority=5)
-                    tasks_added += 1
-                if _total_cap and tasks_added >= _total_cap:
-                    break
-            if _sub_targets:
-                # ⚠️ 2026-10-09 修缺陷 D：原先这里报的是 **计划积**
-                #   `len(_sub_targets) * len(_sub_engines)`，而上面 `:1783` 明明
-                #   已经 warning"子域任务截断" ⇒ **两条日志口径打架**：
-                #     warning 说截了 / info 仍报满分积
-                #   ⇒ 读者只看总结 info（滚屏时 warning 早滚过去了）⇒ 被误导。
-                #   （Codex 说"静默截断"不准确 —— 截断**有** warning，DSH 因此降一档。
-                #    但"计数与事实不符"仍要修。）
-                _planned = len(_sub_targets) * len(_sub_engines)
-                _actual = tasks_added - _sub_before
-                _trunc = "（截断）" if _actual < _planned else ""
-                logger.info(
-                    f"   🌐 [子域任务] {len(_sub_targets)} 个子域 × {len(_sub_engines)} 个全局引擎"
-                    f" → 计划 {_planned} 个，实际入队 {_actual} 个{_trunc}"
-                    + (f"（上限 max_total_tasks={_total_cap}）" if _trunc and _total_cap else "")
-                )
+            tasks_added += await self._enqueue_subdomain_tasks(
+                _sub_targets, _sub_engines, _scheme, tasks_added, _total_cap)
     # S3.1c: 召回 VectorMemory 历史经验，命中高价值组合时给任务追加 memory_hint/memory_boost
     _mem_injector = getattr(self, "_inject_task_memory_hints", None)
     if _mem_injector is not None:
@@ -2277,7 +2297,7 @@ async def _inject_three_layer_plan(self):
         logger.debug(f"[ThreeLayer] 战略层注入失败（不影响任务生成）: {exc}")
 
 
-__all__ = ['_check_default_creds', '_ai_tactical_assessment', '_gen_cve_task', '_generate_tasks', '_collect_idor_candidates', '_inject_task_memory_hints', '_run_idor_dual_session_line', '_run_invariant_diff_line', '_run_nuclei_community_line', '_run_sequence_chain_line', '_run_veteran_digest_line', '_collect_write_candidates',
+__all__ = ['_check_default_creds', '_ai_tactical_assessment', '_gen_cve_task', '_generate_tasks', '_enqueue_subdomain_tasks', '_collect_idor_candidates', '_inject_task_memory_hints', '_run_idor_dual_session_line', '_run_invariant_diff_line', '_run_nuclei_community_line', '_run_sequence_chain_line', '_run_veteran_digest_line', '_collect_write_candidates',
                  '_run_vulnspec_line', '_run_metamorphic_line', '_collect_probe_endpoints',
                  '_run_playbook_line', '_run_symbolic_line', '_run_chain_planner_line', '_scan_idor']
 
