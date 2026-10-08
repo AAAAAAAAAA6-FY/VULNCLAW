@@ -631,6 +631,9 @@ _DEVTOOL_ALLOWLIST = {
     #    **带着一条红的测试提交了**（`test_direct_subprocess_calls_do_not_grow`）。
     #    ⇒ 纪律补充：新脚本 ⇒ **先登记，再跑测试，最后提交**（三步顺序不能颠倒）。
     "_mut_verify_defect_d2.py": "缺陷 D 运行时守卫（M-D1/D2/D3）变异验证",
+    # 项 3 收口时新建。⇒ 按「1.新脚本 2.登记 3.跑测试→绿→提交」的顺序，
+    #    **这一次先登记再跑测试**（前两次都是反过来，结果都带着红测试提交了）。
+    "_mut_verify_defect_i2.py": "缺陷 I 第二处假绿守卫（M-I1/I2/I3）变异验证",
     "_mut_verify_env_selfcheck.py": "环境自检变异验证",
     "_mut_verify_evidence.py": "凭证守卫变异验证",
     "_mut_verify_jwt_scan.py": "JWT 扫描变异验证",

@@ -154,20 +154,109 @@ class TestIntegerCapStillTruncates:
 class TestSecondFalseGreen:
     """守住第二处假绿：覆盖测试必须**同时**锁两条分支，不能只锁 priority。"""
 
-    def test_coverage_test_mentions_non_priority_path(self):
-        """AST：`test_ssrf_payload_coverage.py` 不得**只**遍历 priority params。
+    def test_coverage_test_calls_get_payloads_with_non_priority_arg(self):
+        """**真 AST 判定**：从 AST 上证明 else 分支被覆盖。
 
-        原实现 `:79` 只对 `priority_params` 参数化 ⇒ else 分支结构上不可见
-        ⇒ 它声称的"端口段全量可达"其实只锁了一半。
+        ⚠️ 第一版是**永远不会红的子串匹配**（DSH 变异 M-I* SURVIVED）：
+            `assert "non_priority" in src or "name" in src`
+          而 `"name"` 在该文件里出现在 `:68 ssrf_engine.name` 与
+          `:229 type(exc).__name__` ⇒ 与被守护的东西毫无关系却足以让断言恒真。
+          且它的 docstring 第一行写着「AST：」、函数体也 `import ast` 了，
+          **但从头到尾没用 ast** —— 声称 ≠ 实现
+          （同族事故：`docs/records/incidents/2026-10-07-guards-text-matching-two-failure-modes.md`）。
+
+        **现在判定的两件事**（缺一不可）：
+          ① 存在一个**测试函数**，其函数体里真的调用了 `get_payloads`
+          ② 该调用传入的实参**不是** priority_params 里的值
+             （即：能从 AST 上证明走的是 else 分支）
+
+        失败信息会区分两种情况：「锚点失效（文件/函数没了）」vs「覆盖消失」。
         """
         import ast
+
         p = _ROOT / "tests" / "test_ssrf_payload_coverage.py"
-        assert p.exists(), "test_ssrf_payload_coverage.py 不存在 ⇒ 锚点失效"
-        src = p.read_text(encoding="utf-8")
-        assert "non_priority" in src or "name" in src, (
-            "`test_ssrf_payload_coverage.py` 仍然**只**测 priority 参数 ⇒ "
-            "else 分支（非 priority / 无参）结构上不可见 ⇒ 假绿风险未消除"
+        assert p.exists(), "锚点失效：test_ssrf_payload_coverage.py 不存在"
+        tree = ast.parse(p.read_text(encoding="utf-8"))
+
+        # priority_params 的已知取值（用于判定"这个实参是不是 priority 参数"）
+        prio = {"url", "path", "redirect", "file"}
+
+        def _calls_get_payloads(node):
+            return any(isinstance(sub, ast.Call)
+                       and isinstance(sub.func, ast.Attribute)
+                       and sub.func.attr == "get_payloads"
+                       for sub in ast.walk(node))
+
+        def _str_consts(node):
+            """该函数体内的**字符串常量**集合，**排除 docstring**。
+
+            ⚠️ 不能只看 `get_payloads("name")` 这种**直接字面量**传参 ——
+            本项目真实的覆盖写法是
+            `non_priority = next((c for c in ("name","q","id",...) if ...))`
+            ⇒ 传进 `get_payloads` 的是**变量**。
+            只认字面量会把真覆盖误判成"覆盖消失"（第一版就栽在这）。
+
+            ⚠️⚠️ **必须排除 docstring 与装饰器**：
+            · AST 里 docstring 也是 `ast.Constant`；
+            · `ast.walk(fn)` 还会遍历到 `@pytest.mark.parametrize("param", ...)`
+              里的 `"param"`。
+            不排除的话 `test_port_payloads_reachable_for_priority_params`
+            会贡献 `extra={'param'}` ⇒ **删掉真正的 else 覆盖它照样绿**
+            （M-I1 SURVIVED 的直接原因）。
+            这与「文本冒充行为」同族：docstring / 装饰器是**说明**，不是**行为**。
+            """
+            consts = set()
+            for stmt in getattr(node, "body", []) or []:
+                # 跳过 docstring（本函数的第一条表达式语句）
+                if (isinstance(stmt, ast.Expr)
+                        and isinstance(stmt.value, ast.Constant)
+                        and isinstance(stmt.value.value, str)):
+                    continue
+                for n in ast.walk(stmt):      # ← 只扫函数体，**不含 decorator_list**
+                    if isinstance(n, ast.Constant) and isinstance(n.value, str):
+                        consts.add(n.value)
+            return consts
+
+        tests = [n for n in tree.body
+                 if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]
+        assert tests, "锚点失效：该文件里没有任何 test_ 开头的测试函数"
+
+        offenders = []      # 调用了 get_payloads，且函数内出现非 priority 的候选参数
+        for fn in tests:
+            if not _calls_get_payloads(fn):
+                continue
+            extra = {s for s in _str_consts(fn) if s.lower() not in prio}
+            # 只认"看起来像参数名"的短标识符，避免把说明性文案当成参数
+            extra = {s for s in extra if s.isidentifier() and s.islower()}
+            if extra:
+                offenders.append((fn.name, sorted(extra)))
+
+        assert offenders, (
+            "**覆盖消失**：`test_ssrf_payload_coverage.py` 里没有任何测试用"
+            "**非 priority 参数**（如 name/q/id）调用 `get_payloads` ⇒ "
+            "else 分支重新变成结构上不可见 ⇒ 假绿风险回归。\n"
+            f"（已扫 {len(tests)} 个测试函数；判据：函数体内出现不在 "
+            f"{sorted(prio)} 里的标识符字符串，且该函数调用了 get_payloads）"
         )
+
+    def test_coverage_test_has_no_param_loop_only(self):
+        """反向：仍须保留 priority 参数的覆盖（防"为了修 else 把 priority 删了"）。"""
+        import ast
+
+        p = _ROOT / "tests" / "test_ssrf_payload_coverage.py"
+        tree = ast.parse(p.read_text(encoding="utf-8"))
+        prio = {"url", "path", "redirect", "file"}
+        found = False
+        for fn in [n for n in tree.body
+                   if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]:
+            for sub in ast.walk(fn):
+                if (isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "get_payloads"
+                        and sub.args and isinstance(sub.args[0], ast.Constant)
+                        and str(sub.args[0].value).lower() in prio):
+                    found = True
+        assert found, "priority 参数的覆盖也没了 ⇒ 修 else 时误伤了原覆盖"
 
 
 if __name__ == "__main__":  # pragma: no cover
