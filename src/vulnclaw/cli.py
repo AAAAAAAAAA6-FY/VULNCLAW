@@ -328,6 +328,15 @@ def main(argv: list[str] | None = None) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     scan_parser.add_argument("-t", "--target", required=True, help="目标 URL（必填）")
+    # 2026-10-09：样本型引擎（re_static / mobile_static）的输入。可重复指定。
+    # 离线静态分析（PE/ELF/APK/DEX），不发网络请求；在本轮扫描内执行，故仍要求 -t。
+    scan_parser.add_argument(
+        "--artifact",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="本地样本文件路径（PE/ELF/APK/DEX），可重复；交给离线静态逆向引擎分析",
+    )
     scan_parser.add_argument(
         "--initial-qps",
         type=int,
@@ -787,6 +796,8 @@ def main(argv: list[str] | None = None) -> None:
         fwd = ["-t", args.target,
                "--initial-qps", str(args.initial_qps),
                "--max-tasks", str(args.max_tasks)]
+        for _art in (getattr(args, "artifact", None) or []):
+            fwd += ["--artifact", _art]
         if getattr(args, "profile", ""):
             fwd += ["--profile", args.profile]
         if getattr(args, "adaptive", False):

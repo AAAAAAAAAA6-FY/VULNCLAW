@@ -507,6 +507,17 @@ class Settings(BaseSettings):
     # 默认关：同目标重复扫描默认全量（防静默漏扫参数级任务）；--diff 显式开启时才走增量
     incremental_scan: bool = Field(False, alias="INCREMENTAL_SCAN")
     incremental_state_file: str = Field("", alias="INCREMENTAL_STATE_FILE")
+    # 2026-10-09：样本型引擎的输入 —— 本地样本文件路径列表（--artifact 可重复）。
+    # 为什么需要它：re_static / mobile_static 标了 requires_artifact=True（只吃本地样本，
+    # 对 URL 无意义），此前**没有任何调度路径把样本路径入队** ⇒ 两个引擎"造好但跑不到"。
+    # 本字段就是那个生产者链路的配置源：scan_main 收到 --artifact 后写入这里，
+    # phases_taskgen 读它发 artifact_scan 任务，phases_executor 的 _execute_artifact_scan 消费。
+    # 用 NoDecode 的理由与 proxy_list / common_dirs 相同：pydantic-settings 默认会对复杂类型
+    # 做 JSON 解码，而这里要的是"原样收下列表"（CLI 直接赋值 + 环境变量 ARTIFACT_PATHS 两种入口）。
+    # 空列表 = 不发任何样本任务（默认行为不变，零回归面）。
+    artifact_paths: Annotated[List[str], NoDecode] = Field(
+        default_factory=list, alias="ARTIFACT_PATHS"
+    )
     # A3.2: 目标画像 TTL（小时）——画像超龄视为过期，全量重扫（防陈旧指纹掩盖真实变化）
     asset_profile_ttl_hours: float = Field(168.0, alias="ASSET_PROFILE_TTL_HOURS")
     # E4: 请求复用（core/utils.get_shared_session）开关

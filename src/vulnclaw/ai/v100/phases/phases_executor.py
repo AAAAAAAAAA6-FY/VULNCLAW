@@ -1121,6 +1121,17 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
     3. 超时/异常一律判败出队，不再 requeue（240s x 3 重试 = 960s 是耗时失控主因）。
     """
     # D2: 引擎目标域硬约束（fail-closed）——外域任务在被消费前剔除，不发任何请求。
+    # 2026-10-09 核实（**曾据猜测加过豁免，已撤销**）：样本型任务（artifact_scan）的
+    # target 是本地文件路径，本以为会被 D2 剔除，实测**不会** —— `_engine_task_target_allowed`
+    # 在 `host = _host_of(target)` 为空时于 `:278` 直接 `return True, "目标无 host
+    # （相对路径，交由请求层判定）"`。所以：
+    #   ① 这里**不需要**任何 artifact 豁免（加了就是死代码 + 注释里的假声明）；
+    #   ② 保留豁免反而**有害**：万一哪天样本任务的 target 被误填成 http(s) URL，
+    #      豁免会让它整个绕过 D2（而该引擎是离线的，URL 对它毫无意义）——
+    #      不豁免时 D2 才会把它逮住。
+    # 该行为由 tests/test_re_static_guard.py 两条测试双向钉住：
+    #   · test_artifact_tasks_pass_the_url_scope_gate_via_the_no_host_branch（路径放行）
+    #   · test_d2_still_rejects_a_url_target_on_an_artifact_task（URL 仍被拒 ⇒ 没开洞）
     if settings.engine_target_scope_enforce:
         allowed, reason = _engine_task_target_allowed(self, task)
         if not allowed:
@@ -1239,6 +1250,11 @@ async def _execute_task(self, task: Dict) -> Optional[Dict]:
     task_type = task.get("type", "engine_check")
     if task_type == "global_scan":
         return await self._execute_global_scan(task)
+    elif task_type == "artifact_scan":
+        # 2026-10-09：样本型引擎（requires_artifact=True：re_static / mobile_static）的生产者
+        # 入口。此前这两个引擎**没有生产者**，只能靠 `_known_unscheduled` 显式声明为
+        # "有意不调度"——即"造好但跑不到"。本分支 + taskgen 的发射点把它们接上。
+        return await self._execute_artifact_scan(task)
     elif task_type == "engine_bundle":
         return await self._execute_engine_bundle(task)
     elif task_type == "batch":
@@ -2062,6 +2078,43 @@ def _global_scan_endpoints(orch) -> List[str]:
     return list(dict.fromkeys(out)) or [base]
 
 
+async def _execute_artifact_scan(self, task: Dict) -> Optional[Dict]:
+    """样本型引擎（`requires_artifact=True`）的生产者执行入口：把本地样本喂给离线静态引擎。
+
+    与 `_execute_global_scan` 的关系是**委托**，不是复制：两者唯一的差别是
+    "target 从哪来、是不是 URL"，而记账/去重/账本/指标/checkpoint 的语义**完全一致**。
+    `re_static` / `mobile_static` 的签名是 `scan(self, target, session, **kwargs)`
+    ⇒ 委托时多收 `authorities=` / `endpoints=` 无副作用（契约断言见
+    tests/test_re_static_guard.py）。复制一份记账尾巴出来只会造出"两处必须同步改"
+    的新缺陷面——本仓库已有 2026-09-19 那类双调用点不同步、被外层 except 吞成
+    "全局扫描 xxx 失败"的事故（见 orchestrator.py 里那条事故备注）。
+
+    ⚠️ 与目标型引擎的语义差别（写在这里，免得读者以为本函数也吃 URL）：
+      ① `task["artifact"]` 是操作者在本机命令行 `--artifact` 给出的**本地文件路径**；
+      ② 本函数**刻意不预检文件是否存在**——预检会让"路径不存在"绕过
+         `_execute_global_scan` 的账本/指标记账，变成一次无声的空跑；交给引擎自己
+         报 warning（re_static / mobile_static 都会）后走正常失败路径记账，才是可见的；
+      ③ 全程不发任何网络请求。D2 目标域闸门（`_run_one_task`）对本任务**本来就会放行**
+         ——实测 `_engine_task_target_allowed` 在 host 为空时直接放行（"目标无 host
+         （相对路径，交由请求层判定）"），所以这里**不需要也不应该**加任何豁免
+         （加豁免会让"样本任务误带 URL"绕过 D2）。双向行为由
+         tests/test_re_static_guard.py 的两条 D2 测试钉住。
+      ④ 硬保证 `task["target"]` 就是样本路径：否则 `_execute_global_scan` 的
+         `task.get("target", self.target)` 会回落到**扫描 URL**，等于拿离线引擎去解析一个
+         URL。这一条是本函数存在的唯一理由。
+    """
+    artifact = str(task.get("artifact") or task.get("target") or "").strip()
+    if not artifact:
+        # 生产者漏填路径 = taskgen 缺陷，必须可见（不静默 return）
+        logger.warning(
+            "样本扫描任务缺少 artifact 路径（artifact/target 均为空），已跳过: engine=%s",
+            task.get("engine", "?"),
+        )
+        return None
+    task["target"] = artifact
+    return await _execute_global_scan(self, task)
+
+
 async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
     engine_name = task.get("engine")
     target = task.get("target", self.target)
@@ -2592,4 +2645,4 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             except Exception:  # noqa: BLE001
                 pass
         return None
-__all__ = ['_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_run_burp_scan', '_ingest_burp_bridge', '_merge_burp_findings', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_merge_react_findings', '_run_chain_router', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed']
+__all__ = ['_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_run_burp_scan', '_ingest_burp_bridge', '_merge_burp_findings', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_artifact_scan', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_merge_react_findings', '_run_chain_router', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed']

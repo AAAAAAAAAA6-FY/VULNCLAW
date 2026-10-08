@@ -1737,20 +1737,27 @@ async def _generate_tasks(self):
         # 2026-10-09：本集合现有**两种**「有意不独立调度」的理由，逐条写在下面：
         #   ⓐ 能力由其它引擎内部承接（原义）
         #   ⓑ **样本型引擎**：调用需要本地样本路径（`requires_artifact = True`），
-        #      而本文件/`_execute_global_scan` 的调度一律发扫描 target（一个 URL）
-        #      ⇒ 拿 URL 调它们只会逐条告警 + 零产出，且在覆盖率统计里伪装成
-        #      "该能力已覆盖"。同时全仓 grep（`requires_artifact|artifact://|
-        #      artifact_path|sample_path`）确认 `src/` 里**不存在**把本地样本路径
-        #      入队的调度路径 ⇒ 现状如实声明为「无生产者、不参与目标级调度」。
-        # ⚠️ 两种理由**必须都写清**：本集合的语义已从 ⓐ 扩展为「ⓐ ∨ ⓑ」，
-        #    不能靠"放进这个集合"就隐去真实原因（那正是本项目反对的"声明≠现实"）。
-        # ⚠️ 将来若补上生产者（样本路径入队），**必须把对应引擎移出本集合并改为真实调度**。
+        #      而本文件的目标级调度一律发扫描 target（一个 URL）⇒ 拿 URL 调它们只会
+        #      逐条告警 + 零产出，且在覆盖率统计里伪装成"该能力已覆盖"。
+        #      ⚠️ 2026-10-09 更新（旧注释已过时）：这类引擎**现在有生产者了** ——
+        #      操作者用 `--artifact` 给出本地样本路径 → `settings.artifact_paths` →
+        #      本文件后面那段发射 `artifact_scan` 任务 → phases_executor 的
+        #      `_execute_artifact_scan` 消费。所以它们**不是**"造好但跑不到"：
+        #      它们跑得到，只是不走 URL 池而走样本池。ⓑ 的理由因此从"无生产者"
+        #      改写为"生产者在样本池"——本项目要求声明与现实一致，注释过时就是假保证。
+        # ⚠️ 两种理由**必须都写清**：本集合的语义是「ⓐ ∨ ⓑ」，不能靠"放进这个集合"
+        #    就隐去真实原因（那正是本项目反对的"声明≠现实"）。
+        # ⚠️ 移出本集合的条件是**该引擎改吃 URL**，而不是"有了生产者" ——
+        #    样本型引擎永远不该进 URL 池，即使它的生产者已经存在。
         # 强制力：本集合不声明 ⇒ tests/test_engines_core.py::TestEngineSchedulingReachability
-        # 直接红；「requires_artifact=True ⇒ 必须在 _known_unscheduled 里」这条耦合由
-        # tests/test_re_static_guard.py::test_every_artifact_engine_is_declared_unscheduled 钉住。
+        # 直接红；「requires_artifact=True ⇒ 必须已在 _known_unscheduled」这条耦合由
+        # tests/test_re_static_guard.py::test_sample_engines_are_declared_unscheduled_not_silently_dropped 钉住。
+        # ⚠️ 2026-10-09 更正：本文件旧注释与 engines/base.py 旧注释都引用了
+        #    `test_every_artifact_engine_is_declared_unscheduled` —— **该测试在仓库里
+        #    不存在**（真名见上一行）。"注释引用不存在的守卫"本身就是假保证，已一并更正。
         _known_unscheduled = {
             "graphql_introspection", "symbolic_logic",   # ⓐ 由其它引擎内部承接
-            "re_static", "mobile_static",                # ⓑ 样本型：无 URL 语义且当前无生产者
+            "re_static", "mobile_static",                # ⓑ 样本型：无 URL 语义，由 artifact_scan 生产者入队
         }
         _unreached = [n for n in _loaded_names
                       if n not in _param_set and n not in _global_set
@@ -1793,6 +1800,25 @@ async def _generate_tasks(self):
                 "priority": 6
             }, priority=6)
         tasks_added += 1
+    # 2026-10-09：**样本型引擎的生产者** —— 把 `--artifact` 给出的本地样本路径入队，
+    # 接上此前"造好但跑不到"的 re_static / mobile_static。
+    # 为什么与目标级池分开（而不是塞进 global_engines）：样本任务**不能**发 URL
+    # ——这两个引擎做的是离线静态分析（PE/ELF/APK/DEX），给它一个 URL 只会逐条告警 +
+    # 零产出，还让覆盖率统计误以为"该能力已覆盖"。所以发**独立的任务类型**
+    # `artifact_scan`，由 phases_executor._execute_artifact_scan 消费（它委托
+    # _execute_global_scan 完成记账/去重/账本，见那里的说明）。
+    # 空列表 ⇒ 零任务、零日志噪音 ⇒ 默认行为完全不变（零回归面）。
+    # ⚠️ 这里**刻意裸调模块级函数**（`_emit_artifact_tasks(self)`），不写
+    # `await self._emit_artifact_tasks()` —— 理由是一条实测教训：
+    # `tests/` 里有 4 个文件（test_coverage_fallback / test_param_mining_taskgen /
+    # test_sp15_param_mining_e2e / test_core_imports）各自用 `_FakeSelf` 桩**直接**
+    # 驱动本函数，桩上没有 `_emit_artifact_tasks` ⇒ 走绑定就 `AttributeError`。
+    # 而这些桩之所以存在，正是因为 `test_core_imports.py` 记着的那起事故：
+    # 「5 个测试文件都给 `_FakeSelf` 写了同名桩 ⇒ 桩永远命中，真实绑定缺失被完全遮蔽」。
+    # ⇒ 结论：凡是**能裸调**的模块级函数就裸调 —— 既不为难桩（不用去补 4 处，补了
+    #   还会继续遮蔽），也根本不存在"漏登记 `__all__` ⇒ AttributeError 被外层 except
+    #   吞掉 ⇒ 整个任务生成静默失败"这一类风险。本函数因此**不进** `__all__`。
+    tasks_added += await _emit_artifact_tasks(self)
     logger.info(f"   📋 总任务数: {tasks_added}")
     # 子域资产级任务（2026-09-07）：recon 发现的子域进入引擎任务池，弥合大站"子域零消费"漏洞。
     # 每个子域派发轻量全局引擎子集（scan 型、根路径探测）；数量按 max_subdomain_targets 分摊预算，
@@ -2138,6 +2164,128 @@ def _coverage_fallback_pool(engine_priority, registry) -> set:
         return set(engine_priority)
     pool.discard("")
     return pool
+
+
+def _artifact_engines_from_registry(registry) -> list:
+    """注册表里所有 `requires_artifact=True` 的引擎名（去重 + 排序）。
+
+    与 `_coverage_fallback_pool` 同口径：`registry` 既可能是 dict
+    （`ENGINE_REGISTRY` / `scanner._ENGINE_MAP`），也可能是引擎实例的可迭代集合。
+    取不到（属性访问抛异常 / 注册表为 None）就返回 `[]`，**绝不抛**——调用方据此
+    打可见告警。`registry=None` 由调用方用于表达"引擎集不可用"。
+
+    为什么按注册表筛而不是硬编码引擎名：本仓库的头号缺陷族就是"注册 ≠ 接线"
+    ——硬编码会让"新增样本型引擎"必须改两处（引擎文件 + 这里），必然漏一处，
+    而漏的那处表现为**静默不调度**。
+    """
+    try:
+        reg = registry or {}
+        if isinstance(reg, dict):
+            items = list(reg.items())
+        else:
+            items = [(str(getattr(e, "name", "") or ""), e) for e in reg]
+        names = {
+            str(getattr(e, "name", "") or k)
+            for k, e in items
+            if getattr(e, "requires_artifact", False)
+        }
+    except Exception:  # noqa: BLE001 - 注册表形态异常 ⇒ 当作"没有样本型引擎"
+        return []
+    names.discard("")
+    return sorted(names)
+
+
+def _artifact_scan_tasks(artifact_paths, engines) -> list:
+    """算出这一轮要发的**样本任务**列表（纯函数：无 I/O、无 settings 依赖）。
+
+    `artifact_paths` × `engines` 的笛卡尔积，每项一个 `artifact_scan` 任务。
+    空路径 / 空引擎集 ⇒ `[]`，都是**正常**结果（调用方负责在"给了路径却没有引擎"
+    时打可见告警）。
+
+    2026-10-09：拆成独立纯函数是刻意的——理由与 `_coverage_fallback_pool` 完全一样：
+    内联在任务生成器里就只能靠文本匹配断言，而那是本项目明令禁止的守卫姿势。
+    现在 `tests/test_re_static_guard.py` 可以直接**行为驱动**这个函数。
+
+    ⚠️ `target` 与 `artifact` 同值（不是笔误）：执行器侧 `_execute_artifact_scan`
+    还会再硬保证一次。原因见那里的 docstring —— `_execute_global_scan` 取的是
+    `task.get("target", self.target)`，一旦 target 缺失就会**回落到扫描 URL**，
+    等于拿离线静态引擎去解析一个 URL。
+    """
+    tasks: list = []
+    for raw in artifact_paths or []:
+        art = str(raw or "").strip()
+        if not art:
+            continue
+        for eng in engines or []:
+            eng_name = str(eng or "").strip()
+            if not eng_name:
+                continue
+            tasks.append({
+                "type": "artifact_scan",
+                "engine": eng_name,
+                "artifact": art,
+                "target": art,
+                "priority": 6,
+            })
+    return tasks
+
+
+async def _emit_artifact_tasks(self) -> int:
+    """把 `--artifact` 给出的本地样本路径入队给样本型引擎，返回新增任务数。
+
+    2026-10-09：拆成独立函数（而不是继续内联在 `_generate_tasks` 里）的理由是
+    **可被行为驱动**——`_generate_tasks` 是个近千行的巨型方法，内联在里面的代码
+    只能靠 AST/文本断言，而那是本项目明令禁止的守卫姿势。这与
+    `_coverage_fallback_pool` 的拆分理由同源（该函数 docstring 有同样的说明）。
+
+    ⚠️ 签名首参是 `self`，但**刻意不进 `__all__`、刻意被裸调**
+    （`_generate_tasks` 里写的是 `await _emit_artifact_tasks(self)`，不是
+    `await self._emit_artifact_tasks()`）：
+      · `phases/__init__.py::bind_phase_methods` 只绑定 `__all__` 里的名字，
+        漏登记就是 `AttributeError`，被 `_generate_tasks` 的外层 except 吞掉
+        ⇒ **整个任务生成静默失败**（本仓库"注册 ≠ 接线"缺陷族在 `__all__` 上的形态）；
+      · `tests/` 里有 4 个文件用 `_FakeSelf` 桩**直接**驱动 `_generate_tasks`，
+        桩上没有这个方法 ⇒ 走绑定就 `AttributeError`。而这些桩的存在本身就是
+        `test_core_imports.py` 记录的事故：「5 个测试文件都给 `_FakeSelf` 写了同名桩
+        ⇒ 桩永远命中，真实绑定缺失被完全遮蔽」。
+      · 同类可裸调的模块级函数在本文件已有先例：`_coverage_fallback_pool`、
+        `_ledger_boosted_engines` 都是裸调。
+      裸调同时消掉上面两条风险，且对真实 orchestrator 与任何桩的行为完全一致。
+
+    返回 0 的三种情形都是**正常**的（默认行为完全不变，零回归面）：
+      ① `settings.artifact_paths` 为空（没写 `--artifact`）；
+      ② 引擎集不可用（打可见 warning，不抛）；
+      ③ 注册表里没有 `requires_artifact=True` 的引擎（打可见 warning）。
+    """
+    # ⚠️ 刻意**不用** `getattr(settings, "artifact_paths", ...)` 兜底：该字段已在
+    # config/settings.py 显式声明（`Annotated[List[str], NoDecode]`，alias=ARTIFACT_PATHS），
+    # 走显式属性才能让"字段被误删/改名"当场炸出来。getattr 兜底正好会把这个真实缺陷
+    # 变成"用户配了 ARTIFACT_PATHS 却静默无效"——tests/test_core_imports.py 里的
+    # TestNoNewGetattrSettingsFallback 就在钉这条（第一版写成 getattr，当场被它拦下）。
+    art_paths = [str(p).strip() for p in (settings.artifact_paths or []) if str(p or "").strip()]
+    if not art_paths:
+        return 0
+    try:
+        from vulnclaw.core.scanner import get_all_engines
+        registry = get_all_engines()
+    except Exception as exc:  # noqa: BLE001 - 引擎集不可用时不发任务，但要可见
+        registry = None
+        logger.warning("[engines] 样本任务生成跳过（引擎集不可用）：%s", exc)
+    engines = _artifact_engines_from_registry(registry)
+    tasks = _artifact_scan_tasks(art_paths, engines)
+    if not tasks:
+        # 操作者明确给了 --artifact 却没有任何样本型引擎可用 ⇒ **必须可见**：
+        # 否则就是"我明明指定了样本，却什么都没发生"（本项目的静默失败族）。
+        logger.warning(
+            "   [engines] 已指定 %d 个样本路径，但注册表中没有 requires_artifact=True "
+            "的可用引擎 ⇒ 未生成任何样本任务",
+            len(art_paths),
+        )
+        return 0
+    for task in tasks:
+        await self.task_queue.add_task(task, priority=6)
+    logger.info(f"   🧬 样本任务 {len(tasks)} 个: {art_paths} × 样本型引擎 {engines}")
+    return len(tasks)
 
 
 def _ledger_boosted_engines(engines) -> set:

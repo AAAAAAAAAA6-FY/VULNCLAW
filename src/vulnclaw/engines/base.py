@@ -253,17 +253,29 @@ class BaseEngine(ABC):
     # target（一个 URL）当参数。样本型引擎被这样调起来只会：逐条 WARNING + 零产出，
     # 且**在覆盖率统计里伪装成"该能力已覆盖"**——即本项目反复出现的「注册 ≠ 接线」。
     #   ⇒ 兜底池**必须**排除 requires_artifact 引擎；它们的调用只能由显式生产者入队。
-    #   ⇒ 反过来：置 True 的引擎**必须有生产者**，否则它就是"造好但跑不到"，
-    #      当前 re_static / mobile_static **确实没有生产者**：全仓 grep
-    #      (`requires_artifact|artifact://|artifact_path|sample_path`) 确认 `src/` 里
-    #      不存在"把本地样本路径入队"的调度路径。该现状**不靠注释保证**，而是被两处钉住：
+    #   ⇒ 反过来：置 True 的引擎**必须有生产者**，否则它就是"造好但跑不到"。
+    #      2026-10-09 **生产者已落地**（旧注释说"确实没有生产者"已过时）：
+    #        ① 操作者命令行 `--artifact <path>`（可重复）→ `settings.artifact_paths`
+    #           （`src/vulnclaw/config/settings.py`，alias `ARTIFACT_PATHS`）；
+    #        ② `phases_taskgen` 按**注册表里 requires_artifact=True 的实际引擎集**发
+    #           `{"type": "artifact_scan", "engine": …, "artifact": …, "target": …}`
+    #           任务（不硬编码引擎名，新增样本型引擎无需改两处）；
+    #        ③ `phases_executor._execute_artifact_scan` 消费并**委托**
+    #           `_execute_global_scan` 完成去重/记账/账本（不复制记账尾巴）。
+    #      ⚠️ 但"有生产者"**不等于**"该移出 `_known_unscheduled`"：移出的条件是
+    #         **该引擎改吃 URL**。样本型引擎永远不该进 URL 池，所以它同时满足
+    #         "有生产者"和"在 _known_unscheduled 里"，两者不矛盾（旧注释把二者
+    #         写成了互斥，是错的）。该集合的 ⓑ 理由已从"无生产者"改写为
+    #         "生产者在样本池"。
+    #      该现状**不靠注释保证**，而是被两处钉住：
     #        ① `phases_taskgen._known_unscheduled` 里显式声明「有意不参与目标级调度」
     #           —— 未声明则 tests/test_engines_core.py::TestEngineSchedulingReachability 直接红；
-    #        ② tests/test_re_static_guard.py::test_every_artifact_engine_is_declared_unscheduled
+    #        ② tests/test_re_static_guard.py::test_sample_engines_are_declared_unscheduled_not_silently_dropped
     #           把耦合「requires_artifact=True ⇒ 必须已在 _known_unscheduled」钉死
     #           ⇒ 新增样本型引擎却忘了声明，会在两处同时红。
-    #      ⚠️ 若将来补上生产者（把样本路径入队），**必须同步把该引擎移出
-    #         `_known_unscheduled` 并改为真实调度**，否则就是"声明与实现相反"。
+    #      ⚠️ 2026-10-09 更正：本注释旧版引用的测试名
+    #         `test_every_artifact_engine_is_declared_unscheduled` **在仓库里不存在**
+    #         （真名见上一行）——"注释引用不存在的守卫"本身就是假保证。
     requires_artifact: bool = False
 
     NORMAL_RESP_CACHE_TTL: int = 60

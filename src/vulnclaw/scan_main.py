@@ -756,6 +756,15 @@ def main():
 
     parser.add_argument('-t', '--target', help='目标URL')
 
+    # 2026-10-09：样本型引擎（re_static / mobile_static）的输入 —— 本地样本文件路径。
+    # 可重复指定；离线静态分析（PE/ELF/APK/DEX），**不发任何网络请求**，因此可以与
+    # `-t` 无关地单独使用。解析后写入 `settings.artifact_paths`，由 taskgen 发
+    # artifact_scan 任务、phases_executor._execute_artifact_scan 消费。
+    parser.add_argument(
+        '--artifact', action='append', default=[], metavar='PATH',
+        help='本地样本文件路径（PE/ELF/APK/DEX），可重复；交给离线静态逆向引擎分析',
+    )
+
 
 
     parser.add_argument('--health', action='store_true', help='健康检查（工具/AI配置/模板/缓存目录）并退出')
@@ -1192,6 +1201,33 @@ def main():
             parser.error(f"-t/--target 无法解析为合法目标: {_exc}")
     if getattr(args, 'target_list', None):
         args.target_list = str(args.target_list).strip()
+
+    # 2026-10-09：**样本型引擎的输入接线** —— `--artifact` → `settings.artifact_paths`。
+    # 这是那条"生产者"链路的第 ①环（② taskgen 发 artifact_scan 任务，③
+    # phases_executor._execute_artifact_scan 消费并委托 _execute_global_scan 记账）。
+    # 为什么在这里赋值：CLI 是唯一入口，args 与 settings 之间在本文件没有自动桥接
+    # （--target 等同样是走 args 传递）；settings 的 alias `ARTIFACT_PATHS` 是给
+    # .env / 环境变量留的第二入口。`vulnclaw.core.settings` 与 taskgen 用的是
+    # **同一个单例**（见 core/settings.py 的兼容包装说明）。
+    # ⚠️ 只在**显式给出** `--artifact` 时赋值：不给就保留 settings 原值，否则"没写
+    #    --artifact"会把 .env 里的 ARTIFACT_PATHS 清空 —— "默认值覆盖配置"的经典坑。
+    # ⚠️ 已知边界（如实写在这里，不假装支持）：本轮**仍要求同时给 `-t/--target`**。
+    #    样本分析在扫描轮次内执行（复用调度/去重/账本/凭证）。做"纯离线、无目标"
+    #    的独立子命令需要改 recon/scope 等一整条假设 target 必存在的链路，不在本次范围。
+    _art_args = [
+        str(p).strip() for p in (getattr(args, 'artifact', None) or []) if str(p or '').strip()
+    ]
+    if _art_args:
+        try:
+            from vulnclaw.core.logger import logger as _art_logger
+            from vulnclaw.core.settings import settings as _art_settings
+            _art_settings.artifact_paths = _art_args
+            _art_logger.info(f"🧬 样本静态分析目标 {len(_art_args)} 个: {_art_args}")
+        except Exception as _art_exc:  # noqa: BLE001 - 接线失败不能让整轮扫描崩，但必须可见
+            from vulnclaw.core.logger import logger as _art_logger
+            _art_logger.warning(
+                f"样本路径写入 settings 失败，--artifact 将被忽略: {_art_exc}"
+            )
 
     # P1-3: resume 重放死信队列（不要求 -t，执行完直接退出）
     if getattr(args, 'resume', False):
