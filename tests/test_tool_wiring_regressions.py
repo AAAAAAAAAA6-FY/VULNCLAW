@@ -642,6 +642,11 @@ _DEVTOOL_ALLOWLIST = {
     "_mut_verify_p03_timings.py": "P0-3 计时变异验证",
     "_mut_verify_phase_breakdown.py": "阶段耗时变异验证",
     "_mut_verify_profile_recon.py": "档位/recon 变异验证",
+    # 逆向静态引擎（`engines/re_static_engine.py`，M1..M9）变异验证。**第三次**踩同一个坑：
+    # 新脚本落地后先跑了本守卫、看到它红（36→37），才回来登记。
+    # ⇒ 顺序仍然是「1.新脚本 → 2.登记 → 3.跑测试 → 4.提交」；本次是**先跑了一次**才发现，
+    #    结果一样（没带着红测试提交），但浪费一轮。守卫本身工作正常，没有放宽。
+    "_mut_verify_re_static.py": "逆向静态引擎（PE/ELF/APK/DEX）变异验证",
     "_mut_verify_sast_gitignore.py": "SAST gitignore 变异验证",
     "_mut_verify_scope_enforcement.py": "scope 强制变异验证",
     "_mut_verify_subproc_class.py": "subprocess 分类守卫变异验证",

@@ -159,6 +159,7 @@ __all__ = [
     "StoredPayloadTrackerEngine",
     "DeepChimeraEngine",
     "DualSessionOracleEngine",
+    "REStaticEngine",
 ]
 
 # ⚠️ 本段 import 是**注册必需**，不是"未使用"：下方 ENGINE_REGISTRY 由 globals() 汇总，
@@ -171,6 +172,10 @@ from vulnclaw.engines.llm_security_engines import LLMInjectionEngine, LLMAgentIn
 from vulnclaw.engines.exposure_fingerprint_engine import ExposureFingerprintEngine  # noqa: F401
 from vulnclaw.engines.metamorphic_engines import MetamorphicEngine  # noqa: F401
 from vulnclaw.engines.sequence_engines import SequenceChainEngine  # noqa: F401
+# 2026-10-09：离线静态逆向引擎（PE/ELF/APK/DEX）。scan-only（无 HTTP check），
+# 样本身份编成 artifact://sha256/<digest>/<name> 以通过 findings_fingerprint 去重键。
+# 与上面同理：不在此 import 就不会进 ENGINE_REGISTRY。
+from vulnclaw.engines.re_static_engine import REStaticEngine  # noqa: F401
 
 
 # ============ P0-3：统一引擎注册表（自动汇总 + 可达性自检辅助） ============
