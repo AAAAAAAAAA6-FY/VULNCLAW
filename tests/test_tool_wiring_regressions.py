@@ -627,6 +627,7 @@ _DEVTOOL_ALLOWLIST = {
     "_probe_env_selfcheck.py": "环境自检探针",
     "_probe_sast_silent_loss.py": "SAST 静默丢失探针",
     "_nondeterminism_probe.py": "非确定性量化探针",
+    "recon_lane_ab.py": "P1-4 侦察车道单车道 A/B 探针（子进程隔离 settings 单例）",
     # ---- 验收凭证生成器（要跑 pytest 拿 junitxml）----
     "regression_credential.py": "回归验收凭证生成器",
 }
