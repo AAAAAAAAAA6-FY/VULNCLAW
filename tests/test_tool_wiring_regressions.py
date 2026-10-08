@@ -634,6 +634,8 @@ _DEVTOOL_ALLOWLIST = {
     # 项 3 收口时新建。⇒ 按「1.新脚本 2.登记 3.跑测试→绿→提交」的顺序，
     #    **这一次先登记再跑测试**（前两次都是反过来，结果都带着红测试提交了）。
     "_mut_verify_defect_i2.py": "缺陷 I 第二处假绿守卫（M-I1/I2/I3）变异验证",
+    # 同上三步顺序：新建 → **先登记** → 跑测试 → 提交（前两次都栽在"忘了登记"）
+    "_mut_verify_swallow_signal.py": "异常可见性守卫（M-SW1..M-SW5）变异验证",
     "_mut_verify_env_selfcheck.py": "环境自检变异验证",
     "_mut_verify_evidence.py": "凭证守卫变异验证",
     "_mut_verify_jwt_scan.py": "JWT 扫描变异验证",

@@ -678,7 +678,15 @@ class DnsSecurityEngine(BaseEngine):
                 dns.resolver.resolve, domain, "NS", lifetime=self.DNS_TIMEOUT
             )
             nameservers = [str(rdata.target).rstrip(".") for rdata in ns_answer]
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            # ⚠️ 2026-10-09 补（审计 `docs/records/SWALLOW_AUDIT_20261009.md`）：
+            #   原为 `except Exception: return []` —— **零日志**。
+            #   而调用方（`:603findings.extend(await self._check_zone_transfer(...))`）
+            #   **零兜底、零统计** ⇒ DNS 解析一失败，这个检查**静默消失**，
+            #   报告上「没跑」与「跑了没发现」不可区分 ⇒ 假绿。
+            #   与已归档事故 `failure_rootcause_audit.py:33,38` 同型。
+            logger.warning(f"⚠️ [DNS] {domain} NS 解析失败，区域传送检查跳过: "
+                           f"{type(e).__name__}: {e}")
             return []
 
         for ns in nameservers[: self.MAX_NS]:
@@ -715,7 +723,16 @@ class DnsSecurityEngine(BaseEngine):
                 f"{domain} 无 DS 记录（DNSSEC 未启用）",
                 "在域名注册商与 DNS 服务商处启用 DNSSEC 并发布 DS 记录。",
             )]
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            # ⚠️ 2026-10-09 补（审计 `docs/records/SWALLOW_AUDIT_20261009.md`）：
+            #   原为**零日志**。调用方（`:604findings.extend(await self._check_dnssec(...))`）
+            #   零兜底 ⇒ DS 查询一失败，**整个 DNSSEC 检查静默消失**，
+            #   报告上无法区分「没跑」与「跑了没发现」⇒ 假绿。
+            #   注意与上面 `except dns.resolver.NoAnswer` 的区别：那个是
+            #   **有意义的业务结论**（无 DS 记录 ⇒ 真的没启用 DNSSEC），
+            #   这个是**查询本身失败** ⇒ 必须分开、且必须可见。
+            logger.warning(f"⚠️ [DNS] {domain} DS 查询失败，DNSSEC 检查跳过（不等于已启用）: "
+                           f"{type(e).__name__}: {e}")
             return []
 
     # ---------- 子域名接管 ----------

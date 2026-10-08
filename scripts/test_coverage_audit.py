@@ -79,7 +79,21 @@ def _resolve_imported_str_const(module_name: str, attr: str) -> str | None:
         return None
     try:
         tree = ast.parse(candidate.read_text(encoding="utf-8", errors="replace"))
-    except Exception:  # noqa: BLE001 - 解析失败按无常量处理
+    except Exception as exc:  # noqa: BLE001
+        # ⚠️ 2026-10-09 修（审计 `docs/records/SWALLOW_AUDIT_20261009.md`）：
+        #   原为 `except Exception: return None`（注释「解析失败按无常量处理」）
+        #   ⇒ **「解析不了」与「该模块确实没有这个常量」不可区分**
+        #   ⇒ 调用方 `:176 if resolved:` 会把这个常量**静默跳过不计**
+        #   ⇒ **盘点报告系统性低估测试覆盖**（本脚本 :46 docstring 自陈的正是这个问题）。
+        #   ⚠️ 与本文件 `:54 _test_funcs` 是**同一类缺陷的第二处** ——
+        #   那一处已改成「stderr 可见 + 返回空」，**这一处当时漏了**。
+        #   ⇒ 教训：「修好一处」不等于「这类都修好了」，同型要在同文件内全查。
+        #
+        #   修法与 :54 保持一致：**stderr 可见**（`--quiet` 的 redirect_stdout 吞不到），
+        #   并把「解析失败」显式记成"解析失败"而不是"无常量"。
+        print(f"[warn] 解析失败（该常量无法解析，不计入）: "
+              f"{candidate.name}: {type(exc).__name__}: {exc}",
+              file=sys.stderr)
         return None
     for st in tree.body:
         if (

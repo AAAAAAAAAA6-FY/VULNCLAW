@@ -114,7 +114,11 @@ async def run_arjun(url: str, timeout: int = 30) -> List[str]:
             logger.debug(f"Arjun 执行失败: {err[:200]}")
         return params
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        logger.debug(f"Arjun 运行异常: {e}")
+        # ⚠️ 2026-10-09 修（审计 `docs/records/SWALLOW_AUDIT_20261009.md`）：
+        #   原为 `logger.debug` ⇒ 失败只在 debug 级可见，而本函数是**产出型**
+        #   （返回 findings 喂给上层）⇒ Arjun 没跑/崩了，报告上完全看不出来。
+        #   ⚠️ **同文件 `:791 run_nuclei_async` 用的是 `logger.warning`** ⇒ 原本不一致。
+        logger.warning(f"Arjun 运行异常（fail-closed，未产出任何发现）: {e}")
         return []
     finally:
         try:
@@ -887,7 +891,10 @@ async def run_nikto(target: str, timeout: int = 180) -> List[Dict]:
                 f"[Nikto] 执行失败: {str(result.get('stderr') or result.get('error'))[:200]}")
         return findings
     except Exception as e:  # noqa: BLE001 - 补充扫描异常 fail-closed，不影响主流程
-        logger.debug(f"[Nikto] 运行异常（fail-closed）: {e}")
+        # ⚠️ 2026-10-09 修（审计 `docs/records/SWALLOW_AUDIT_20261009.md`）：
+        #   原为 `logger.debug` ⇒ 失败只在 debug 级可见（Nikto 是**补充扫描源**，
+        #   崩了之后报告上完全看不出来）。同文件 `:791` 用的是 `logger.warning`。
+        logger.warning(f"[Nikto] 运行异常（fail-closed，未产出任何发现）: {e}")
         return []
     finally:
         try:
