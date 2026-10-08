@@ -564,7 +564,16 @@ class BaseEngine(ABC):
             result = payloads[:max_count]
         else:
             half = max(3, len(payloads) // 2)
-            result = payloads[:min(half, max_count)]
+            # ⚠️ 2026-10-09 修缺陷 I：`max_payloads = None` 是**合法的哨兵值**
+            #   （= 不截断、取全量；`net_ssrf_engines.py:59` 就是这么设的，
+            #    注释写明"勿再改小，会切掉端口扫描段"）。
+            #   但两条分支对它的**容忍度不一致**：
+            #     上一行 `payloads[:None]` 合法（= 全部）
+            #     本行 `min(half, None)` 在 Python 3 ⇒ **TypeError**
+            #   ⇒ 任何**不在 priority_params 里**的参数（乃至不传参数）都会直接崩。
+            #   而缺陷 E（异常被吞成 `[]`）把它捂住 ⇒ negative case 判"健康" ⇒ 假绿。
+            #   修法：None 视为"无上限" —— 与上一行口径统一。
+            result = payloads[:half] if max_count is None else payloads[:min(half, max_count)]
             if param and self.priority_params:
                 for item in payloads:
                     desc = item[-1]

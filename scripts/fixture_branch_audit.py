@@ -128,7 +128,10 @@ def main() -> int:
             if isinstance(node, ast.ClassDef):
                 class_files[node.name] = f
 
-    rows: List[Tuple[str, int, int, bool, str, List[str]]] = []
+    # ⚠️ 2026-10-09 修缺陷 G：元组**增加第 7 位 dynamic**。
+    #   原先算出了 `dynamic` 却没存进 rows ⇒ 下面 `:163` 根本拿不到它
+    #   （所以 `if False` 不只是"算了不用"，是"算了就丢了"）。
+    rows: List[Tuple[str, int, int, bool, str, List[str], bool]] = []
     for engine, meta in sorted(fixtures.items()):
         cls = meta["class"]
         src = class_files.get(cls)
@@ -138,7 +141,7 @@ def main() -> int:
             types, dynamic = _type_literals(src, cls)
         rows.append((
             engine, meta["positives"], meta["negatives"], meta["oracle_covered"],
-            meta["file"], sorted(types),
+            meta["file"], sorted(types), dynamic,
         ))
 
     # 只报"可能缺分支"：types > positives，且非 oracle_covered（后者已由单测覆盖）
@@ -159,8 +162,14 @@ def main() -> int:
         "| 引擎 | 正例 | 反例 | type 分支数 | fixture | 分支列表 |",
         "|---|---|---|---|---|---|",
     ]
-    for engine, pos, neg, oc, fname, types in gap_rows:
-        mark = "（含动态 type，未计全）" if False else ""
+    for engine, pos, neg, oc, fname, types, dynamic in gap_rows:
+        # ⚠️ 2026-10-09 修缺陷 G：原为 `if False` ⇒ mark **恒为空串**。
+        #   而本文件 docstring（:20）明确承诺
+        #   "f-string 动态拼出的 type 不计（**会在备注中标出**）"
+        #   ⇒ 这是**文档写了一个不存在的行为**，方向是**假绿**：
+        #   读报告的人看到没有标记，会以为"这些引擎没有动态 type"，实际是漏报。
+        #   审计工具的漏报比不报更坏 ⇒ 改为兑现文档承诺。
+        mark = "（含动态 type，未计全）" if dynamic else ""
         lines.append(
             f"| `{engine}` | {pos} | {neg} | {len(types)} | {fname} | "
             f"{', '.join(f'`{t}`' for t in types[:6])}{mark} |"
@@ -170,7 +179,7 @@ def main() -> int:
     lines.append("")
     lines.append("| 引擎 | 正例 | type 分支数 | 判定 |")
     lines.append("|---|---|---|---|")
-    for engine, pos, neg, oc, fname, types in rows:
+    for engine, pos, neg, oc, fname, types, _dynamic in rows:
         verdict = "ORACLE(单测覆盖)" if oc else ("疑似缺分支" if len(types) > pos else "OK")
         lines.append(f"| `{engine}` | {pos} | {len(types)} | {verdict} |")
 
@@ -179,8 +188,9 @@ def main() -> int:
 
     print(f"REPORT={OUT}")
     print(f"ENGINES={len(rows)} GAP_SUSPECT={len(gap_rows)}")
-    for engine, pos, neg, oc, fname, types in gap_rows:
-        print(f"  GAP? {engine}: positives={pos} types={len(types)} -> {types[:6]}")
+    for engine, pos, neg, oc, fname, types, dynamic in gap_rows:
+        _dm = " [含动态type]" if dynamic else ""
+        print(f"  GAP? {engine}: positives={pos} types={len(types)} -> {types[:6]}{_dm}")
     return 0
 
 

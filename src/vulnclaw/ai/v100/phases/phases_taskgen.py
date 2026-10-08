@@ -1776,6 +1776,10 @@ async def _generate_tasks(self):
                 )
                 _sub_targets = _sub_targets[:_cap_subs]
             _scheme = "https" if str(self.target).lower().startswith("https") else "http"
+            # ⚠️ 2026-10-09 修缺陷 D：`tasks_added` 是**全程累加**（:1083 初始化，
+            # 前面参数级派生任务等都在加它）⇒ 直接拿它当"子域任务数"会把前面的
+            # 任务一起算进来 ⇒ **引入新缺陷**。故先记快照、循环后取**增量**。
+            _sub_before = tasks_added
             for _st in _sub_targets:
                 _sub_url = f"{_scheme}://{_st}/"
                 for _eng in _sub_engines:
@@ -1796,9 +1800,20 @@ async def _generate_tasks(self):
                 if _total_cap and tasks_added >= _total_cap:
                     break
             if _sub_targets:
+                # ⚠️ 2026-10-09 修缺陷 D：原先这里报的是 **计划积**
+                #   `len(_sub_targets) * len(_sub_engines)`，而上面 `:1783` 明明
+                #   已经 warning"子域任务截断" ⇒ **两条日志口径打架**：
+                #     warning 说截了 / info 仍报满分积
+                #   ⇒ 读者只看总结 info（滚屏时 warning 早滚过去了）⇒ 被误导。
+                #   （Codex 说"静默截断"不准确 —— 截断**有** warning，DSH 因此降一档。
+                #    但"计数与事实不符"仍要修。）
+                _planned = len(_sub_targets) * len(_sub_engines)
+                _actual = tasks_added - _sub_before
+                _trunc = "（截断）" if _actual < _planned else ""
                 logger.info(
                     f"   🌐 [子域任务] {len(_sub_targets)} 个子域 × {len(_sub_engines)} 个全局引擎"
-                    f" → {len(_sub_targets) * len(_sub_engines)} 个任务入队"
+                    f" → 计划 {_planned} 个，实际入队 {_actual} 个{_trunc}"
+                    + (f"（上限 max_total_tasks={_total_cap}）" if _trunc and _total_cap else "")
                 )
     # S3.1c: 召回 VectorMemory 历史经验，命中高价值组合时给任务追加 memory_hint/memory_boost
     _mem_injector = getattr(self, "_inject_task_memory_hints", None)

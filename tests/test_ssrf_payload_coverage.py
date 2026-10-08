@@ -92,6 +92,31 @@ def test_port_payloads_reachable_for_priority_params(ssrf_engine, param):
     )
 
 
+def test_non_priority_param_does_not_crash(ssrf_engine):
+    """非 priority 参数 / 无参 走的是 **else 分支** —— 必须同样可用。
+
+    ⚠️ 2026-10-09 补（缺陷 I）：上面那条
+    `test_port_payloads_reachable_for_priority_params` 的参数化列表
+    `["url", "path", "redirect", "file"]` **全是** priority_params
+    ⇒ else 分支**结构上看不见**。
+    而 `base.py:567` 的 `min(half, max_count)` 遇到 `max_payloads = None`
+    直接 `TypeError` ⇒ 该分支一直在崩，被缺陷 E（异常吞成 `[]`）捂成"健康"。
+
+    ⇒ 本条把 else 分支纳入覆盖，消掉这处假绿。
+    """
+    lowered = {str(p).lower() for p in ssrf_engine.priority_params}
+    non_priority = next(
+        (c for c in ("name", "q", "id", "zzz_non_priority") if c.lower() not in lowered),
+        None)
+    assert non_priority, "找不到非 priority 参数（priority_params 覆盖过广）"
+
+    got = ssrf_engine.get_payloads(non_priority)   # 不得抛 TypeError
+    assert got, f"get_payloads({non_priority!r}) 返回空 ⇒ else 分支被整段切掉"
+
+    # 无参也走 else 分支
+    assert ssrf_engine.get_payloads(), "get_payloads() 无参返回空"
+
+
 def test_no_payload_is_silently_truncated(ssrf_engine):
     """防"截断回归"：有 priority param 时不应丢弃任何 payload。
 
