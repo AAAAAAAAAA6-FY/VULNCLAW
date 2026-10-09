@@ -130,3 +130,181 @@ class TestExtrasBlockDependencies:
         """事故回归红线：_run_invariant_diff_line 曾漏出 __all__ 导致 extras 崩块。"""
         dummy = _bound()
         assert callable(getattr(dummy, "_run_invariant_diff_line", None))
+
+
+# ---------------------------------------------------------------------------
+# 机制级守卫：从源码**自动枚举**每一个 `self.X(...)`，逐个验证绑定后能否解析。
+#
+# 为什么要有这一组：上面 `TestExtrasBlockDependencies` 用的是**手工维护的 11 个
+# 名字**，只覆盖 extras 那一条链路 —— 那正是本项目反复吃亏的"守卫只钉住一半"：
+# 新写一个 `self._new_thing()`，只要没人记得手工加进 REQUIRED 就完全无人管。
+# 本组改为不依赖任何手工清单。
+#
+# 缺陷形态（机制级，本文件 docstring 记的那起事故就是这个）：
+#   `bind_phase_methods` **只遍历各 phase 模块的 `__all__`**。模块级 `def _xxx`
+#   漏登记 `__all__` ⇒ 不会被绑 ⇒ `self._xxx(...)` 抛 AttributeError；而 phase 模块
+#   的调用点几乎都在 `_generate_tasks` / `_run_one_task` 这类巨型函数里，外层普遍
+#   有 `except Exception` ⇒ **整段能力静默不跑**，日志只留一句含糊的失败。
+#
+# 判据（**窄口径**）：`self.X(...)` 的 X 必须属于
+#   ① 五个 phase 模块 `__all__` 的并集  —— 即 `bind_phase_methods` 会绑的
+#   ② `V100Orchestrator` 及其 MRO 上的属性 —— 即类自己提供的
+#   ③ dunder（`__init__` / `__aenter__` 之类由 Python 自己解析）
+# ⚠️ **刻意不用**"src/vulnclaw 下所有类的方法名"这种宽减集：只要包内任意一个无关类
+#    恰好有同名方法，真实缺口就会被吃掉（`_probe_all_binding.py` 的 v1 就是那么写的，
+#    它报了 D1=0，但那个 0 是不可信的）。
+#
+# 已知边界（如实记录）：`__init__` 里赋的**可调用实例属性**（如 `self._hook = fn`）
+# 静态看不到，会被误报。当前 0 命中。真出现时**不许**靠放宽减集掩盖 ——
+# 要么把它登记进 `__all__`（若它本就该被绑），要么加进下面的
+# `_KNOWN_CALLABLE_INSTANCE_ATTRS` 并写明赋值行。
+# ---------------------------------------------------------------------------
+
+_PHASE_MODULES = (
+    "phases_recon",
+    "phases_taskgen",
+    "phases_executor",
+    "phases_verify",
+    "phases_report",
+)
+
+# ⚠️ 逃生口：仅用于"由 `V100Orchestrator.__init__` 赋值的**可调用实例属性**"。
+# 每条都必须写明赋值位置，且会被 test_allowlist_entries_are_real 反查真实性。
+# 当前为空 —— 空是正确状态，不是"忘了填"。
+_KNOWN_CALLABLE_INSTANCE_ATTRS: frozenset = frozenset()
+
+
+def _phases_dir():
+    import pathlib
+
+    from vulnclaw.ai.v100 import phases as _phases_pkg
+
+    return pathlib.Path(_phases_pkg.__file__).resolve().parent
+
+
+def _self_call_sites(source: str) -> dict:
+    """{属性名: {所在函数名, ...}} —— 只收 `self.X(...)` 这种**一层**调用。
+
+    刻意不收 `self.a.b(...)`：那取的是实例属性上的方法（如 `self.task_queue.add_task`），
+    是否可解析取决于运行期对象，不是本守卫的判据范围。
+    """
+    import ast
+
+    out: dict = {}
+
+    class _V(ast.NodeVisitor):
+        def __init__(self):
+            self.stack: list = []
+
+        def visit_FunctionDef(self, node):  # noqa: N802
+            self.stack.append(node.name)
+            self.generic_visit(node)
+            self.stack.pop()
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Call(self, node):  # noqa: N802
+            f = node.func
+            if (isinstance(f, ast.Attribute)
+                    and isinstance(f.value, ast.Name)
+                    and f.value.id == "self"):
+                out.setdefault(f.attr, set()).add(
+                    self.stack[-1] if self.stack else "<module>"
+                )
+            self.generic_visit(node)
+
+    _V().visit(ast.parse(source))
+    return out
+
+
+def _all_self_call_sites() -> dict:
+    base = _phases_dir()
+    merged: dict = {}
+    for mod in _PHASE_MODULES:
+        src = (base / f"{mod}.py").read_text(encoding="utf-8")
+        for attr, owners in _self_call_sites(src).items():
+            merged.setdefault(attr, set()).update(f"{mod}.{o}" for o in owners)
+    return merged
+
+
+def _bound_universe() -> set:
+    names: set = set()
+    for mod in (phases_recon, phases_taskgen, phases_executor, phases_verify, phases_report):
+        names |= set(mod.__all__)
+    return names
+
+
+def _class_surface() -> set:
+    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+
+    out: set = set()
+    for klass in V100Orchestrator.__mro__:
+        out |= set(dir(klass))
+    return out
+
+
+class TestEverySelfCallResolvesAfterBinding:
+    """源码里每个 `self.X(...)` 都必须在 `bind_phase_methods` 之后真的能解析。"""
+
+    def test_detector_has_teeth(self):
+        """**守卫自身的反向对照**：喂一个已知坏样本，检测器必须命中。
+
+        没有这条，检测器哪天改成恒返回 `{}`，"未解析 = 0" 就会永远为真。
+        """
+        bad = (
+            "__all__ = []\n"
+            "async def _run(self):\n"
+            "    await self._never_bound_anywhere(1)\n"
+            "    self._also_missing()\n"
+        )
+        hits = _self_call_sites(bad)
+        assert set(hits) == {"_never_bound_anywhere", "_also_missing"}, (
+            f"检测器对已知坏样本失明，实收 {sorted(hits)}"
+        )
+        assert hits["_never_bound_anywhere"] == {"_run"}, (
+            f"归属函数名没被记下来，实收 {hits['_never_bound_anywhere']}"
+        )
+        # 反向：`self.a.b()` 不该被当成一层调用（否则会大量误报）
+        assert _self_call_sites("def f(self):\n    self.q.add(1)\n") == {}
+
+    def test_anchor_still_finds_enough_call_sites(self):
+        """**锚点自检**：必须真枚举到足够多的调用点。
+
+        本项目反复踩过"锚点命中 0 却当成守卫有洞/守卫很绿"的坑 ⇒ 单独立一条，
+        防止下面那条"未解析 = 0"只是因为根本没扫到东西而恒真。
+        """
+        sites = _all_self_call_sites()
+        assert len(sites) >= 50, (
+            f"只枚举到 {len(sites)} 个 self.X() 调用点，锚点很可能已失效 —— "
+            f"此时'未解析 = 0'是假绿"
+        )
+        universe = _bound_universe()
+        assert len(universe) >= 50, f"__all__ 并集只有 {len(universe)} 个名字，锚点可疑"
+        assert len(_class_surface()) >= 50, "orchestrator 类表面疑似取不到"
+
+    def test_every_self_call_resolves_after_binding(self):
+        resolved = _bound_universe() | _class_surface() | set(_KNOWN_CALLABLE_INSTANCE_ATTRS)
+        unresolved = {
+            attr: sorted(owners)
+            for attr, owners in _all_self_call_sites().items()
+            if not attr.startswith("__") and attr not in resolved
+        }
+        assert unresolved == {}, (
+            "以下 `self.X(...)` 在 bind_phase_methods 之后解析不了 —— "
+            "要么 X 漏登记进了所在 phase 模块的 `__all__`（⇒ AttributeError 被外层 "
+            "except 吞掉 ⇒ 整段能力静默不跑），要么它是实例属性上的可调用对象"
+            "（那种情况请加进 _KNOWN_CALLABLE_INSTANCE_ATTRS 并写明赋值行）：\n"
+            + "\n".join(f"  {k}  调用点: {v}" for k, v in sorted(unresolved.items()))
+        )
+
+    def test_allowlist_entries_are_real(self):
+        """逃生口自我核验：登记进 `_KNOWN_CALLABLE_INSTANCE_ATTRS` 的必须真是调用点。
+
+        仿 `test_known_unscheduled_is_declared_and_real` 的 `assert known <= reg`：
+        防止名单靠"过期条目"留在那里掩盖新缺口。
+        """
+        stale = set(_KNOWN_CALLABLE_INSTANCE_ATTRS) - set(_all_self_call_sites())
+        assert stale == set(), (
+            f"_KNOWN_CALLABLE_INSTANCE_ATTRS 里有已经不是调用点的过期条目: {sorted(stale)}"
+            " —— 过期条目会让守卫对同名新缺口失明"
+        )
