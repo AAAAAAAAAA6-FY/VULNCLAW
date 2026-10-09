@@ -4,17 +4,18 @@
 > 三方：A 引擎类定义（`engines/*.py`）｜ B 导出（`engines/__init__.py`）｜ C 任务池（`phases_taskgen.py`）。
 > 注意：这里是静态注册矩阵；继承得到的名称、模块常量名称或动态注册可能不在 静态表中。运行时实际发现/实例化数量以扫描报告的 `engine_inventory` 为准。
 
-引擎总数：**86**
+引擎总数：**89**
 
 | 状态 | 数量 | 含义 |
 |---|---|---|
-| OK（已接入注册/调度链路） | 86 | 已出现在 __init__ 导出或 taskgen 任务池（引擎实际为 glob 自动发现，未显式导出属正常） |
+| OK（已接入注册/调度链路） | 89 | 已出现在 __init__ 导出或 taskgen 任务池（引擎实际为 glob 自动发现，未显式导出属正常） |
 | 两处均缺（需确认是否跑得到） | 0 | 既未导出也未入池，需确认是遗漏注册还是已废弃 |
 
 ## 明细
 
 | 引擎名 | 文件 | 类 | 在 __init__ | 在 __all__ | 在任务池 | 状态 |
 |---|---|---|---|---|---|---|
+| `ad_enum` | ad_enum_engine.py | ADEnumEngine | 是 | 否 | 是 | OK（已接入注册/调度链路） |
 | `admin_console_exposure` | framework_zero_day_engines_2.py | AdminConsoleExposureEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `api_security` | api_security_engines.py | APISecurityEngine | 是 | 否 | 是 | OK（已接入注册/调度链路） |
 | `api_version` | api_version.py | APIVersionEngine | 是 | 否 | 是 | OK（已接入注册/调度链路） |
@@ -62,6 +63,7 @@
 | `mass_assignment` | api_security_engines.py | MassAssignmentEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `metamorphic` | metamorphic_engines.py | MetamorphicEngine | 是 | 否 | 是 | OK（已接入注册/调度链路） |
 | `mobile_api` | mobile_engines.py | MobileAPIEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
+| `mobile_static` | mobile_static_engine.py | MobileStaticEngine | 是 | 否 | 是 | OK（已接入注册/调度链路） |
 | `nacos_exposure` | middleware_exposure_engines.py | NacosExposureEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `nosql` | web_injection_engines.py | NoSQLEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `oauth` | auth_token_engines.py | OAuthEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
@@ -72,6 +74,7 @@
 | `prototype_pollution` | web_advanced_engines.py | PrototypePollutionEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `race_condition` | http_engines.py | RaceConditionEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `rate_limit` | logic_leak_engines_2.py | RateLimitEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
+| `re_static` | re_static_engine.py | REStaticEngine | 是 | 否 | 是 | OK（已接入注册/调度链路） |
 | `request_smuggling` | auxiliary_engines.py | RequestSmugglingEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `rfi` | web_injection_engines.py | RFIEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |
 | `security_headers` | http_engines.py | SecurityHeadersEngine | 否 | 否 | 是 | OK（已接入注册/调度链路） |

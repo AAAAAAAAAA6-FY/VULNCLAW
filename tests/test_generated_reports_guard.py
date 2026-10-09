@@ -1,0 +1,351 @@
+# -*- coding: utf-8 -*-
+r"""docs/reports/ 生成物新鲜度守卫（候选缺陷 J，2026-10-09）。
+
+## 缺陷 J 是什么
+
+`docs/reports/` 有 **26 份已入库文件，其中 19 份是生成物**（11 份回归凭证 +
+`engine_registry_matrix.md` / `TEST_GAP.md` / `FIXTURE_BRANCH_GAP.md` /
+`FIXTURE_HEALTH.md` / `engine_disposition_report.md` / `TOOL_GOVERNANCE.md` /
+`CAPABILITY_LIVENESS.md`）。
+
+其中 11 份凭证早就有常驻守卫（`tests/test_regression_evidence_guard.py`），
+**其余 7 份没有**。实测（真跑各自生成器、逐行比对）结果是：
+**5 份已过期**，而**唯一"新鲜"的那份只是被测试反复重写的副产物**：
+
+| 报告 | 入库自称 | 生成器现在 | 行数 | 结论 |
+|---|---|---|---|---|
+| `engine_registry_matrix.md` | 引擎总数 **86** | **89** | 109 → 112 | ❌ 过期 |
+| `TEST_GAP.md` | 测试文件 **223** / 测试函数 **3334** / 引擎 **87** | **243 / 3649 / 90** | 270 → 290 | ❌ 过期 |
+| `engine_disposition_report.md` | 引擎 **87** ｜未覆盖 58 ｜存疑 19 ｜保留 10 | **90 / 67 / 22 / 1** | 122 → 125 | ❌ 过期（且含 wall-clock） |
+| `TOOL_GOVERNANCE.md` | `PROBE_UNEXECUTABLE=1 ['sqlmap']` | **`=3 ['cdncheck','httpx','rad']`** | 58 → 58 | ❌ 过期（机器状态变了） |
+| `CAPABILITY_LIVENESS.md` | `port_scan \| OFF` 等 63 行（含控制台日志残留） | 干净 `--md` 输出 **36 行**、`port_scan \| ON` | 63 → 36 | ❌ 过期 |
+| `FIXTURE_BRANCH_GAP.md` | — | — | 103 → 103 | ✅ 一致（**但因为测试在重写它**） |
+| `FIXTURE_HEALTH.md` | — | — | 33 → 33 | ✅ 一致 |
+
+**两份入库文档互相矛盾**：`engine_registry_matrix.md` 说 86 个引擎、
+`engine_disposition_report.md` 说 87 个，**真实是 90 个**（`ENGINE_REGISTRY` 实测）。
+
+历史佐证这不是第一次：`git log -- docs/reports/FIXTURE_BRANCH_GAP.md` 里有一笔
+`0e120885 chore(reports): 重新生成 FIXTURE_BRANCH_GAP.md —— 86/13 是旧数字，真实值是 87/1`
+—— **靠人肉发现才修的**。
+
+## 本守卫的口径（分三类，每份入库文件必须落进恰好一类）
+
+- **A 类 可再生**：输出**只依赖仓库内容**且**无时间戳/无绝对路径**
+  ⇒ 真跑生成器重定向到临时目录，与入库文件**逐字节比对**。
+  实测确认无时间戳（唯一命中的日期是 `TEST_GAP.md` 正文里的"2026-10-05 修正"这句
+  静态说明，不是运行时时间）。
+- **B 类 不可字节钉住**：凡含 wall-clock、或编码**本机状态**的，一律拒绝做字节比对
+  —— 对它做新鲜度守卫只会制造**flaky 测试**，而 flaky 测试比没有测试更坏
+  （会训练人忽略红色）。每条必须写明理由，理由由测试强制非空且足够长。
+- **C 类 人工撰写**：不比对。
+
+**为什么必须"每份都要分类"**：缺陷 J 的成因就是"新增生成物时没有任何人要求登记"。
+只把当前 4 份写死进比对，下一个人新加一份生成物照样无人管 ⇒
+`test_every_tracked_report_is_classified` 强制**双向**相等
+（入库文件集合 == 分类集合），漏一份就红。
+
+## 为什么只跑一遍而不是"跑两遍验确定性"
+
+同一会话内连跑两次**共享同一环境**，抓不到"环境依赖导致的输出漂移"；
+它只能抓时间依赖，而时间/路径依赖已被"无时间戳、无绝对路径"这一**静态核实**排除了。
+⇒ 正常路径只跑一遍（省 ~20s），**失配时再跑一次**以区分
+「生成物已过期」与「生成器本身不稳定，不该进 A 类」—— 让失败信息直接给出结论。
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib
+import io
+import logging
+import pathlib
+import subprocess
+import sys
+
+import pytest
+
+_ROOT = pathlib.Path(__file__).resolve().parents[1]
+_REPORTS = _ROOT / "docs" / "reports"
+_TMP = _ROOT / "_runtime_cache" / "verify" / "_gen_reports_guard"
+
+if str(_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "scripts"))
+if str(_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "src"))
+
+_CRED_PREFIX = "REGRESSION_CREDENTIAL_"
+
+# --- A 类：可再生 —— 输出只依赖仓库内容，无时间戳、无绝对路径 -----------------
+_REPRODUCIBLE = (
+    {
+        "name": "engine_registry_matrix.md",
+        "module": "engine_registry_check",
+        "out_global": "OUT",
+        "argv": [],
+        "regen": "python scripts/engine_registry_check.py",
+    },
+    {
+        "name": "TEST_GAP.md",
+        "module": "test_coverage_audit",
+        "out_global": "OUT",
+        "argv": [],
+        "regen": "python scripts/test_coverage_audit.py",
+    },
+    {
+        "name": "FIXTURE_BRANCH_GAP.md",
+        "module": "fixture_branch_audit",
+        "out_global": "OUT",
+        "argv": [],
+        "regen": "python scripts/fixture_branch_audit.py",
+    },
+    {
+        "name": "FIXTURE_HEALTH.md",
+        "module": "fixture_health_check",
+        "out_global": None,                 # 该脚本无模块级 OUT，靠 --report
+        "argv": ["--report", "{tmp}"],
+        "regen": "python scripts/fixture_health_check.py",
+    },
+)
+
+# --- B 类：不可字节钉住（理由必须非空且 >= 40 字符，由测试强制） --------------
+_NOT_REPRODUCIBLE = {
+    "engine_disposition_report.md": (
+        "非确定性：L3 写 wall-clock（`生成时间：2026-10-06 01:10:38`，实测两次运行差 17s）"
+        "；且 load_recent_hits() 读 _runtime_cache/reports/report_*.json 与滚动归档"
+        "⇒ 输出依赖**本机扫描历史**，不是仓库事实。对它做字节比对必然 flaky。"
+    ),
+    "TOOL_GOVERNANCE.md": (
+        "编码**本机状态**：--probe 逐个执行外部二进制，报告哪些可执行、哪些缺失。"
+        "实测入库写 `PROBE_UNEXECUTABLE=1 ['sqlmap']`，现在同一命令给 "
+        "`PROBE_UNEXECUTABLE=3 ['cdncheck','httpx','rad']`（sqlmap 反而恢复可执行）"
+        "⇒ 内容是某台机器某一刻的快照，与仓库内容无关，无法用仓库守卫钉住。"
+    ),
+    "CAPABILITY_LIVENESS.md": (
+        "编码**本机状态**：L1 配置 + L2 工具存在性。实测入库 `port_scan | OFF`，"
+        "现在同一命令给 `port_scan | ON`。且入库 63 行里混有控制台日志残留"
+        "（`[13:51:50] [INFO] 💡 工具 'commix' 未在系统 PATH…`），"
+        "而干净的 `--md` 输出只有 36 行 ⇒ 入库那份连生成方式都不统一。"
+    ),
+}
+
+# --- C 类：人工撰写 -----------------------------------------------------------
+_HANDWRITTEN = frozenset({
+    "DEPTH_MUTATION_M1.md",
+    "DEPTH_MUTATION_M2.md",
+    "EVIDENCE_MISS.md",
+    "FIXTURE_HEALTH_1.md",
+    "FIXTURE_HEALTH_2.md",
+    "FIXTURE_HEALTH_3.md",
+    "FIXTURE_HEALTH_TPL.md",
+})
+# 注：`FIXTURE_HEALTH_[123T]*.md` 全仓（*.py）零引用，且与 fixture_health_check.py
+# 的输出形态不同（后者是汇总表）⇒ 判定为人工整理的样本，不是该脚本的产物。
+
+
+def _tracked_reports() -> list:
+    """`git ls-files docs/reports/` —— 已入库的那一份才是"对外声明"。"""
+    out = subprocess.run(
+        ["git", "ls-files", "docs/reports/"],
+        cwd=str(_ROOT), capture_output=True, text=True, encoding="utf-8",
+    )
+    assert out.returncode == 0, f"git ls-files 失败：{out.stderr[-300:]}"
+    return sorted(
+        pathlib.Path(p.strip()).name for p in out.stdout.splitlines() if p.strip()
+    )
+
+
+def _first_diff(want: str, got: str, limit: int = 6) -> str:
+    """逐行比对，返回人类可读的差异描述；一致时返回空串。
+
+    ⇒ 抽成纯函数是为了能被**独立喂坏样本**测出牙齿（见 test_guard_detects_...）。
+    """
+    a, b = want.splitlines(), got.splitlines()
+    if a == b:
+        return ""
+    lines = [f"行数：入库 {len(a)} vs 重新生成 {len(b)}"]
+    shown = 0
+    for i in range(max(len(a), len(b))):
+        xa = a[i] if i < len(a) else "<无此行>"
+        xb = b[i] if i < len(b) else "<无此行>"
+        if xa != xb:
+            lines.append(f"  L{i + 1} 入库: {xa[:110]}")
+            lines.append(f"  L{i + 1} 现生: {xb[:110]}")
+            shown += 1
+            if shown >= limit:
+                lines.append("  …（只显示前 %d 处）" % limit)
+                break
+    return "\n".join(lines)
+
+
+def _run_generator(spec: dict, dst: pathlib.Path) -> None:
+    """在进程内驱动生成器，把输出重定向到 `dst`（不碰仓库）。"""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+
+    mod = importlib.import_module(spec["module"])
+    argv = [f"{spec['module']}.py"] + [
+        str(a).replace("{tmp}", str(dst)) for a in spec["argv"]
+    ]
+    saved_argv = sys.argv
+    saved_disable = logging.root.manager.disable      # fixture_health_check 会
+    orig = None                                       # logging.disable(CRITICAL)
+    try:                                              # ⇒ 必须还原，否则污染
+        sys.argv = argv                               # 同会话其它用 caplog 的测试
+        if spec["out_global"]:
+            orig = getattr(mod, spec["out_global"])
+            setattr(mod, spec["out_global"], dst)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            try:
+                mod.main()
+            except SystemExit:
+                pass
+    finally:
+        sys.argv = saved_argv
+        logging.disable(saved_disable)
+        if spec["out_global"] and orig is not None:
+            setattr(mod, spec["out_global"], orig)
+
+    assert dst.exists(), (
+        f"{spec['module']}.main() 跑完却没有产出 {dst} ⇒ "
+        f"生成器的输出定位方式变了（本守卫的输出重定向失效）"
+    )
+
+
+class TestClassificationIsComplete:
+    """① 完备性：每份入库文件必须落进恰好一类。这是本守卫**最重要**的一条。"""
+
+    def test_every_tracked_report_is_classified(self):
+        tracked = set(_tracked_reports())
+        assert len(tracked) >= 20, (
+            f"只发现 {len(tracked)} 份入库报告 ⇒ 锚点失效（git ls-files 没读到东西？）"
+        )
+
+        reproduc = {s["name"] for s in _REPRODUCIBLE}
+        unguardable = set(_NOT_REPRODUCIBLE)
+        handwritten = set(_HANDWRITTEN)
+        creds = {n for n in tracked if n.startswith(_CRED_PREFIX)}
+
+        # 类之间不许重叠
+        groups = {"A": reproduc, "B": unguardable, "C": handwritten, "凭证": creds}
+        names = list(groups)
+        for i, x in enumerate(names):
+            for y in names[i + 1:]:
+                both = groups[x] & groups[y]
+                assert not both, f"{x} 类与 {y} 类重叠：{sorted(both)}"
+
+        classified = set().union(*groups.values())
+        missing = tracked - classified
+        assert not missing, (
+            "这些 docs/reports/ 下的**已入库**文件没有被分类 ⇒ "
+            "新增生成物时没有任何人要求登记（这正是缺陷 J 的成因）。\n"
+            f"  未分类：{sorted(missing)}\n"
+            "  若是生成物：加进 _REPRODUCIBLE（可再生）或 _NOT_REPRODUCIBLE（写明为什么不可）；\n"
+            "  若是人工写的：加进 _HANDWRITTEN。"
+        )
+        stale_entries = classified - tracked
+        assert not stale_entries, (
+            f"分类里有**并不存在/未入库**的条目 ⇒ 过期条目会掩盖真缺口："
+            f"{sorted(stale_entries)}"
+        )
+
+    def test_classification_entries_point_at_real_files(self):
+        for name in list(_NOT_REPRODUCIBLE) + sorted(_HANDWRITTEN):
+            p = _REPORTS / name
+            assert p.is_file(), f"分类里登记了 {name}，但 {p} 不存在"
+
+    def test_anchor_expected_reports_are_present(self):
+        """防假绿：4 份可再生的必须都在（否则 A 类被清空，守卫会静默变空转）。"""
+        names = {s["name"] for s in _REPRODUCIBLE}
+        for expected in ("engine_registry_matrix.md", "TEST_GAP.md",
+                         "FIXTURE_BRANCH_GAP.md", "FIXTURE_HEALTH.md"):
+            assert expected in names, f"A 类里缺 {expected} ⇒ 守卫被削弱（假绿）"
+        assert len(_NOT_REPRODUCIBLE) >= 3, "B 类条目被删空 ⇒ 不可字节钉住的报告失去理由记录"
+
+
+class TestReproducibleReportsAreFresh:
+    """② 载重断言：真跑生成器 → 与入库文件逐字节比对。"""
+
+    def test_reproducible_reports_match_their_generator(self):
+        _TMP.mkdir(parents=True, exist_ok=True)
+        mismatches = []
+        for spec in _REPRODUCIBLE:
+            tmp = _TMP / spec["name"]
+            _run_generator(spec, tmp)
+            got = tmp.read_text(encoding="utf-8", errors="replace")
+            committed = (_REPORTS / spec["name"]).read_text(
+                encoding="utf-8", errors="replace")
+            diff = _first_diff(committed, got)
+            if not diff:
+                continue
+
+            # 失配 ⇒ 再跑一次，区分"过期"与"生成器本身不稳"
+            tmp2 = _TMP / ("rerun_" + spec["name"])
+            _run_generator(spec, tmp2)
+            again = tmp2.read_text(encoding="utf-8", errors="replace")
+            if again != got:
+                mismatches.append(
+                    f"⚠️ {spec['name']}：生成器**自己两次运行就不一致** ⇒ "
+                    f"它不该被列进 A 类（本守卫会 flaky）。请移进 _NOT_REPRODUCIBLE "
+                    f"并写明是哪一处不稳定。"
+                )
+            else:
+                mismatches.append(
+                    f"❌ {spec['name']} 已过期。\n{diff}\n"
+                    f"  修复：{spec['regen']}  然后连同本报告一起提交。"
+                )
+
+        assert not mismatches, (
+            "docs/reports/ 下有生成物与源码**脱钩**了 —— 过期文档比没有文档更坏：\n"
+            "读的人会把它当事实（本项目已出现两份入库文档互相矛盾："
+            "engine_registry_matrix.md 说 86 个引擎、engine_disposition_report.md 说 87，"
+            "真实是 90）。\n\n" + "\n\n".join(mismatches)
+        )
+
+
+class TestGuardHasTeeth:
+    """③ 守卫自身的反向对照 —— 证明上面的比对**能失败**，不是恒真。"""
+
+    def test_detects_a_tampered_report(self):
+        base = (_REPORTS / "engine_registry_matrix.md").read_text(
+            encoding="utf-8", errors="replace")
+        assert _first_diff(base, base) == "", "同一内容被判成有差异 ⇒ 比对恒真"
+        # 改一个数字
+        tampered = base.replace("86", "999", 1) if "86" in base else base + "\n伪造行\n"
+        assert _first_diff(base, tampered) != "", "内容被篡改却报一致 ⇒ 守卫没有牙齿"
+        # 追加一行
+        assert _first_diff(base, base + "\n注入行\n") != "", "多出一行却报一致"
+        # 删一行
+        assert _first_diff(base, "\n".join(base.splitlines()[1:])) != "", "少一行却报一致"
+
+    def test_detects_a_tampered_generated_output_end_to_end(self):
+        """端到端：真跑一个生成器 → 把入库文件与它比对时**篡改已生效**。
+
+        直接对真实生成结果做一次"入库被改坏"的模拟，证明差异能被报出来。
+        """
+        # 用最便宜的生成器（1.2s）而不是 fixture_health_check —— 本测试只需要
+        # "一次真实的生成结果"，没必要为它再跑一遍最慢的那个。
+        spec = next(s for s in _REPRODUCIBLE
+                    if s["name"] == "engine_registry_matrix.md")
+        _TMP.mkdir(parents=True, exist_ok=True)
+        tmp = _TMP / "teeth.md"
+        _run_generator(spec, tmp)
+        real = tmp.read_text(encoding="utf-8", errors="replace")
+        assert _first_diff(real, real) == ""
+        assert _first_diff(real, real + "\n| 伪造 | 行 |\n") != ""
+
+
+class TestUnguardableEntriesAreDocumented:
+    """④ B 类不许变成"因为写不出守卫所以塞个理由糊过去"的垃圾桶。"""
+
+    @pytest.mark.parametrize("name", sorted(_NOT_REPRODUCIBLE))
+    def test_reason_is_substantive(self, name):
+        reason = _NOT_REPRODUCIBLE[name]
+        assert isinstance(reason, str) and len(reason) >= 40, (
+            f"{name} 的理由太短（{len(reason)} 字符）⇒ 无法区分"
+            f"「真的不可字节钉住」与「懒得写守卫」"
+        )
+        assert "实测" in reason, (
+            f"{name} 的理由里应当有**实测证据**（否则就是断言，不是论据）"
+        )
