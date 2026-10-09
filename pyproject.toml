@@ -95,20 +95,28 @@ full = [
 stealth = [
     "scrapling[fetchers]>=0.4.0",
 ]
-# 离线静态样本分析（逆向 PE/ELF + 移动端 APK/DEX），engines/re_static_engine.py。
-# 四者都是 try/except ImportError 可选导入：未装时引擎**仍然注册、仍然产出**，但只留下
-# 一条 logger.warning 的「可见声明」路径，绝不静默返回空
-# （见 tests/test_re_static_guard.py 的「不可见失败」组断言）。
+# 离线静态样本分析（逆向 PE/ELF/Mach-O + 移动端 APK/DEX + 二进制加固检查 + YARA 签名），
+# engines/re_static_engine.py。全部是 try/except ImportError 可选导入：未装时引擎**仍然
+# 注册、仍然产出**，但只留下一条 logger.warning 的「可见声明」路径，绝不静默返回空
+# （见 tests/test_re_static_guard.py 的「新依赖缺失时的可见降级」组断言）。
 #
-# 2026-10-09 实测（Python 3.14.6 / Windows）：四者在本机全部真 import + 真调用通过。
+# 2026-10-09 实测（Python 3.14.6 / Windows）：以下全部真 import + 真调用通过。
 #   pefile / pyelftools / pyaxmlparser 为纯 Python。
-# ⚠️ 本引擎**不使用** lief / capstone / yara-x —— 故不在此声明，
-#    避免反过来制造"声明了但没人 import"的空声明（与 PyJWT 事故镜像）。
+#
+# 2026-10-09 补入 lief 与 yara-x（P2-3 逆向设计里的两项 python-lib 选型）：
+#   lief    -> Mach-O 元数据（此前所有 Apple 二进制静静落进兜底 re_artifact_metadata）
+#              + 跨 PE/ELF/Mach-O 统一的 is_pie/has_nx 加固检查
+#   yara-x  -> 与格式无关的签名匹配（规则包由用户自备，见引擎内 DEFAULT_YARA_RULES_DIR）
+#   ⚠️ 此前这里写着"本引擎不使用 lief / capstone / yara-x" —— 那句在接入后已经不成立，
+#      留着就是与 PyJWT 事故镜像的空声明（声明与现实相反）。故删掉并改为实际声明。
+#   ⚠️ 仍然**不声明** capstone：引擎确实没有 import 它，声明了才是空声明。
 re = [
     "pefile>=2024.8.26",
     "pyelftools>=0.33",
     "pyaxmlparser>=0.3.31",
     "androguard>=4.1.4",
+    "lief>=1.0.0",
+    "yara-x>=1.0.0",
 ]
 # 内网 / Active Directory 只读枚举，engines/ad_enum_engine.py。
 #   ldap3     -> LDAP 查询（匿名 bind + users/groups/computers/trusts + machineAccountQuota）

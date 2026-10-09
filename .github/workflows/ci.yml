@@ -38,7 +38,15 @@ jobs:
           # （docs/reports/EVIDENCE_MISS.md 曾记录 4 条静默归因缺口）。
           # 另：pytest-asyncio 必装 —— 全量测试大量使用（pyproject asyncio_mode="strict"），
           # 缺失会导致 collection error 而非失败用例。
-          pip install -e ".[full]"
+          #
+          # 2026-10-09 追加 `[re]`：re_static 引擎接入了 LIEF（Mach-O + 加固检查）与
+          # YARA-X（签名匹配），而 tests/test_re_static_guard.py 对这两者刻意
+          # **fail 而非 skip**（照抄 test_jwt_weak_secret.py:105 的教训）。
+          # 所以 CI 必须真装，否则测试作业直接红 —— 这是有意的：依赖没装就应当红，
+          # 而不是把能力静默关掉还报绿。
+          # lief 1.0.0 与 yara-x 1.21.0 在 cp311/cp312 上都有 manylinux_2_28 轮子
+          # （已实测查过 PyPI，非猜测）。
+          pip install -e ".[full,re]"
           pip install ruff pytest pytest-cov pytest-asyncio
 
       - name: Lint with ruff

@@ -6,7 +6,7 @@
 > 注意：这里统计静态引擎定义；继承名称、模块常量名称或动态注册可能不在 静态表中。运行时实例化/启用数量以扫描报告的 `engine_inventory` 为准。
 
 - 测试文件：**244** 个
-- 测试函数：**3656** 个
+- 测试函数：**3677** 个
 - 引擎总数：**90** ｜ 有测试提及：**90** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**87** 个引擎的**类名出现**在「名含 `_deep_` 且正文含evidence/payload 字样」的**测试函数**源码里 —— ⚠️ **这是存在性/文本口径，不等于断言有效**：类名出现在 import 或任意一行即可计入，「断言是否真的校验了该引擎」**本脚本不检查**。2026-10-05 修正：只认 `test*` 函数（helper 不再算深度测试）、判定改用 AST 反解文本（注释不再计入）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 
@@ -38,6 +38,7 @@
 | test_core_imports.py | 92 |
 | test_mcp_server.py | 79 |
 | test_platform_security.py | 61 |
+| test_re_static_guard.py | 61 |
 | test_eval_prf.py | 56 |
 | test_p3_batch2.py | 54 |
 | test_sp20_redis_backend.py | 53 |
@@ -45,7 +46,6 @@
 | test_verification_gateway.py | 51 |
 | test_engine_adversarial.py | 44 |
 | test_unit_recon.py | 44 |
-| test_re_static_guard.py | 43 |
 | test_optimization_c1_c2_c3.py | 42 |
 | test_tool_wiring_regressions.py | 41 |
 | test_sp20_master.py | 36 |
@@ -165,6 +165,7 @@
 | test_alerting.py | 10 |
 | test_attack_surface.py | 10 |
 | test_egress_ssrf_guard.py | 10 |
+| test_generated_reports_guard.py | 10 |
 | test_mutation_fuzzing.py | 10 |
 | test_plan_d.py | 10 |
 | test_regression_evidence_guard.py | 10 |
@@ -212,7 +213,6 @@
 | test_txt_report_integrity.py | 8 |
 | test_autofix.py | 7 |
 | test_encoding_guard.py | 7 |
-| test_generated_reports_guard.py | 7 |
 | test_phase_timeboxed.py | 7 |
 | test_playbook_ir.py | 7 |
 | test_probe_lines.py | 7 |

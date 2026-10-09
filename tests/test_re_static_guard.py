@@ -19,6 +19,9 @@ import ast
 import asyncio
 import hashlib
 import logging
+import os
+import struct
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -30,6 +33,8 @@ from vulnclaw.core.settings import settings
 from vulnclaw.engines.re_static_engine import MAGIC_DEX, MAGIC_ELF, MAGIC_PE, REStaticEngine
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
+TESTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 # --------------------------------------------------------------------------
@@ -212,8 +217,12 @@ def test_digest_qualified_identity_and_real_dedupe(tmp_path):
     assert fa[0]["url"].startswith("artifact://sha256/")
     assert hashlib.sha256(a.read_bytes()).hexdigest() in fa[0]["url"]
     assert findings_fingerprint(fa[0]) != findings_fingerprint(fb[0]), "不同样本被去重合并"
-    assert len(deterministic_dedupe(fa + fb)[0]) == 2
-    assert len(deterministic_dedupe(fa + fa)[0]) == 1, "同一样本两次应合并为一条"
+    # 不写死"每个样本几条"：那会把实现细节钉进守卫，一加新 finding 就假红。
+    # 要钉的性质是"身份不互相吞"与"同一样本可逐条合并"。
+    deduped_both = deterministic_dedupe(fa + fb)[0]
+    assert len({f["url"] for f in deduped_both}) == 2, "两个样本应保持为两个身份"
+    assert len(deduped_both) == len(fa) + len(fb), "不同样本的产出被去重互相吞掉了"
+    assert len(deterministic_dedupe(fa + fa)[0]) == len(fa), "同一样本两次应逐条合并回原样"
 
 
 def test_digest_is_per_sample_not_per_name(tmp_path):
@@ -1025,4 +1034,436 @@ def test_emit_artifact_tasks_degrades_visibly_when_registry_unavailable(monkeypa
     assert any("引擎集不可用" in str(r.message) for r in caplog.records), (
         f"必须留下可见告警。实收: {[r.message for r in caplog.records]}"
     )
+
+
+# --------------------------------------------------------------------------
+# 6. Mach-O（LIEF 通路）—— 接入前所有 Apple 二进制都静静落进兜底，无人发现
+# --------------------------------------------------------------------------
+def _require(module: str, capability: str) -> None:
+    """本机必须真的能 import；缺失时 **fail 而不是 skip**。
+
+    照抄 `tests/test_jwt_weak_secret.py:105` 的教训（2026-10-06）：那里原实现用
+    `pytest.importorskip` ⇒ 缺 PyJWT 时整组"跳过" ⇒ **CI 全绿而能力是关的**，
+    正是"依赖缺失 ⇒ 静默失能 ⇒ 回归看不见"的事故形态。守卫绝不能重蹈覆辙。
+
+    依赖已声明在 `pyproject.toml` 的 `[project.optional-dependencies].re`，
+    CI 的测试作业装 `.[full,re]`（`lief` / `yara-x` 在 cp311/cp312 上都有
+    manylinux 轮子，实测查过 PyPI）。
+
+    修复：`pip install -e ".[re]"`
+    """
+    try:
+        __import__(module)
+    except ImportError as exc:
+        pytest.fail(
+            f"{module} 不可 import —— {capability} 能力在本环境已关闭。\n"
+            f'  修复：pip install -e ".[re]"\n'
+            f"  原始错误：{exc}\n"
+            "  注意：本条刻意 fail 而非 skip —— 依赖缺失是能力静默失能，"
+            "绝不能以'跳过'形式伪装成通过。"
+        )
+
+
+_MH_MAGIC_64 = 0xFEEDFACF
+_MH_MAGIC_32 = 0xFEEDFACE
+_CPU_TYPE_ARM64 = 0x0100000C
+_MH_EXECUTE = 2
+_MH_PIE = 0x00200000
+
+
+def _macho_bytes(flags: int = 0, magic: int = _MH_MAGIC_64, cpu: int = _CPU_TYPE_ARM64) -> bytes:
+    """手造一个 32 字节的 Mach-O 头。
+
+    这不是"近似值"：实测 LIEF 能把它当成真 Mach-O 解析（format=FORMATS.MACHO、
+    header.cpu_type=CPU_TYPE.ARM64），所以不需要真 iOS 样本来证明接线是活的。
+    """
+    return struct.pack("<IiiIIIII", magic, cpu, 0, _MH_EXECUTE, 0, 0, flags, 0)
+
+
+def _write_macho(path: Path, flags: int = 0, magic: int = _MH_MAGIC_64) -> None:
+    path.write_bytes(_macho_bytes(flags=flags, magic=magic))
+
+
+def test_real_macho_reaches_macho_branch(tmp_path):
+    """真 Mach-O 必须走到 `re_macho_metadata`（接入前它只会得到兜底 finding）。"""
+    _require("lief", "Mach-O 元数据与跨格式加固检查")
+    artifact = tmp_path / "sample.macho"
+    _write_macho(artifact)
+
+    findings = asyncio.run(REStaticEngine().scan(str(artifact), None))
+
+    types = _types(findings)
+    assert "re_macho_metadata" in types, f"Mach-O 分支不可达，实收 types={types}"
+    macho = next(f for f in findings if f["type"] == "re_macho_metadata")
+    evidence = macho["evidence"]
+    # 字段名是实测的：Mach-O 用 cpu_type / file_type，**没有** machine_type。
+    assert "cpu_type=CPU_TYPE.ARM64" in evidence, evidence
+    assert "file_type=FILE_TYPE.EXECUTE" in evidence, evidence
+    assert "bits=64" in evidence, evidence
+    assert macho["method"] == "STATIC"
+
+
+def test_macho_is_not_served_by_the_generic_fallback(tmp_path):
+    """**反向对照**：接入 LIEF 之前，真 Mach-O 只会得到 `re_artifact_metadata`。"""
+    _require("lief", "Mach-O 元数据与跨格式加固检查")
+    artifact = tmp_path / "sample.macho"
+    _write_macho(artifact)
+
+    types = _types(asyncio.run(REStaticEngine().scan(str(artifact), None)))
+
+    assert "re_artifact_metadata" not in types, (
+        "Mach-O 又掉回兜底路径了 —— 说明 LIEF 通路断了（这正是接入前的旧行为）"
+    )
+
+
+def test_java_class_magic_does_not_claim_macho(tmp_path, caplog):
+    """**反向对照**：`cafebabe` 同时是 Java class 文件魔数。
+
+    实测 LIEF 对 Java class 形状的输入返回 None，所以绝不许冒充 Mach-O 结论。
+    """
+    _require("lief", "Mach-O 元数据与跨格式加固检查")
+    artifact = tmp_path / "Something.class"
+    artifact.write_bytes(bytes.fromhex("cafebabe") + bytes(60))
+
+    with caplog.at_level(logging.WARNING):
+        findings = asyncio.run(REStaticEngine().scan(str(artifact), None))
+
+    types = _types(findings)
+    assert "re_macho_metadata" not in types, "Java class 文件被冒充成了 Mach-O"
+    assert "re_artifact_metadata" in types, "既没认出格式，就必须给兜底身份 finding"
+
+
+def test_macho_magic_lief_cannot_parse_is_visible(tmp_path, caplog):
+    """魔数像 Mach-O 但 LIEF 拿不到 binary 时，必须留下**可见**告警。
+
+    这条覆盖的是"魔数认出来了、解析却失败"的静默路径：LIEF 实测对无法识别的输入
+    **返回 None 而不抛异常**，所以这个分支只能靠返回值判断 —— 一旦有人把这条 warning
+    删掉（变异验证里的 M13），能力照样"看起来在工作"，实际什么都没解析。
+    """
+    _require("lief", "Mach-O 元数据与跨格式加固检查")
+    artifact = tmp_path / "truncated.macho"
+    # 实测：FAT_MAGIC + 垃圾，LIEF 一律返回 None（三种形状都验过）
+    artifact.write_bytes(bytes.fromhex("cafebabe") + bytes(60))
+
+    with caplog.at_level(logging.WARNING):
+        findings = asyncio.run(REStaticEngine().scan(str(artifact), None))
+
+    assert any("could not parse" in str(r.message) for r in caplog.records), (
+        f"Mach-O 魔数解析失败必须可见。实收: {[r.message for r in caplog.records]}"
+    )
+    assert findings, "解析失败也必须仍有声明式产出，不许零产出"
+
+
+def test_macho_format_second_check_rejects_non_macho(monkeypatch, tmp_path, caplog):
+    """机制级：魔数像 Mach-O 但 LIEF 报的格式不是 MACHO ⇒ 不许下 Mach-O 结论。
+
+    这条分支防的是"魔数相同就冒充" —— 本仓库的头号缺陷族。用一个假的 binary
+    对象直接驱动它（真 cafebabe 输入在 LIEF 侧就返回 None 了，走不到这里）。
+    """
+
+    class _FakeBinary:
+        format = "FORMATS.ELF"  # str() 短名是 ELF，不是 MACHO
+
+    monkeypatch.setattr(
+        REStaticEngine, "_lief_binary", lambda self, path: (object(), _FakeBinary())
+    )
+    artifact = tmp_path / "fake.macho"
+    _write_macho(artifact)
+
+    with caplog.at_level(logging.WARNING):
+        findings = asyncio.run(REStaticEngine().scan(str(artifact), None))
+
+    assert "re_macho_metadata" not in _types(findings), "LIEF 说不是 Mach-O 却仍报了 Mach-O"
+    assert any("LIEF reports" in str(r.message) for r in caplog.records), (
+        f"二次确认失败必须可见。实收: {[r.message for r in caplog.records]}"
+    )
+
+
+def test_macho_magics_are_real_on_disk_bytes():
+    """四个魔数必须是磁盘上真实出现的字节，且不含反斜杠转义。"""
+    from vulnclaw.engines.re_static_engine import MAGIC_MACHO, MAGIC_MACHO_FAT
+
+    assert [m.hex() for m in MAGIC_MACHO] == [
+        "cffaedfe",  # MH_MAGIC_64   小端 64 位（现代 macOS/iOS 实际开头）
+        "cefaedfe",  # MH_MAGIC      小端 32 位
+        "feedfacf",  # MH_CIGAM_64   大端 64 位
+        "feedface",  # MH_CIGAM      大端 32 位
+    ], "魔数列表变了，先确认是不是笔误（这些字节是文件里真实出现的顺序）"
+    assert MAGIC_MACHO_FAT.hex() == "cafebabe"
+    for magic in (*MAGIC_MACHO, MAGIC_MACHO_FAT):
+        assert b"\\" not in magic, "魔数里出现真实反斜杠 —— 正是本文件开头记的那个死代码 bug"
+
+
+# --------------------------------------------------------------------------
+# 7. 加固检查（LIEF 跨格式统一 is_pie / has_nx）—— 正反两向都用真样本
+# --------------------------------------------------------------------------
+def test_non_pie_macho_reports_missing_aslr(tmp_path):
+    """**正例**：flags 里没有 MH_PIE ⇒ 必须报缺 ASLR。"""
+    _require("lief", "Mach-O 元数据与跨格式加固检查")
+    artifact = tmp_path / "no_pie.macho"
+    _write_macho(artifact, flags=0)
+
+    hardening = [
+        f for f in asyncio.run(REStaticEngine().scan(str(artifact), None))
+        if f["type"] == "re_binary_hardening"
+    ]
+
+    assert len(hardening) == 1, "缺 ASLR 是真安全信号，不许静默"
+    assert "ASLR/PIE" in hardening[0]["evidence"], hardening[0]["evidence"]
+    assert hardening[0]["parameter"] == "MACHO", hardening[0]
+    assert hardening[0]["severity"] == "Low", "加固缺失不是 Info（元数据才是 Info）"
+
+
+def test_hardened_macho_reports_no_hardening_gap(tmp_path):
+    """**反例**：flags 带 MH_PIE ⇒ 不许报。没有这条，上一条可能只是恒真。"""
+    _require("lief", "Mach-O 元数据与跨格式加固检查")
+    artifact = tmp_path / "pie.macho"
+    _write_macho(artifact, flags=_MH_PIE)
+
+    findings = asyncio.run(REStaticEngine().scan(str(artifact), None))
+
+    assert "re_macho_metadata" in _types(findings), "正例样本本身必须被解析（否则反例是假绿）"
+    assert "re_binary_hardening" not in _types(findings), (
+        f"已开 PIE 的样本仍被报缺加固: {[f['evidence'] for f in findings]}"
+    )
+
+
+def test_minimal_elf_reports_both_missing(tmp_path):
+    """ELF 也走同一份加固检查（跨格式复用，不是只给 Mach-O 做的特例）。"""
+    _require("lief", "Mach-O 元数据与跨格式加固检查")
+    artifact = tmp_path / "plain.elf"
+    _write_elf(artifact)
+
+    hardening = [
+        f for f in asyncio.run(REStaticEngine().scan(str(artifact), None))
+        if f["type"] == "re_binary_hardening"
+    ]
+
+    assert len(hardening) == 1, "裸 ELF 头既无 PIE 也无 NX，应报一条"
+    assert "ASLR/PIE" in hardening[0]["evidence"] and "DEP/NX" in hardening[0]["evidence"], (
+        hardening[0]["evidence"]
+    )
+    assert hardening[0]["parameter"] == "ELF", hardening[0]
+
+
+# --------------------------------------------------------------------------
+# 8. YARA-X 签名匹配
+# --------------------------------------------------------------------------
+_GOOD_RULE = 'rule re_static_guard_hit { strings: $m = "RESIGMA" condition: $m }'
+_GOOD_RULE_2 = 'rule re_static_guard_hit_two { strings: $m = "RESIGMA" condition: $m }'
+_BAD_RULE = "rule re_static_guard_broken { condition: $never_declared }"
+
+
+def _rules_dir(tmp_path: Path, *files: tuple[str, str]) -> Path:
+    directory = tmp_path / "yararules"
+    directory.mkdir(exist_ok=True)
+    for name, text in files:
+        (directory / name).write_text(text, encoding="utf-8")
+    return directory
+
+
+def _empty_dir(tmp_path: Path) -> Path:
+    directory = tmp_path / "no_rules_here"
+    directory.mkdir(exist_ok=True)
+    return directory
+
+
+def test_yara_rule_match_is_reported_with_offsets(tmp_path):
+    _require("yara_x", "YARA 签名匹配")
+    artifact = tmp_path / "sample.bin"
+    artifact.write_bytes(b"\x00" * 7 + b"RESIGMA" + b"\x00" * 5)
+    rules = _rules_dir(tmp_path, ("hit.yar", _GOOD_RULE))
+
+    findings = asyncio.run(
+        REStaticEngine().scan(str(artifact), None, yara_rules_dir=str(rules))
+    )
+
+    hits = [f for f in findings if f["type"] == "re_yara_match"]
+    assert len(hits) == 1, f"规则命中未上报，实收 {[f['type'] for f in findings]}"
+    assert hits[0]["parameter"] == "re_static_guard_hit", hits[0]
+    assert "$m@7+7" in hits[0]["evidence"], f"命中偏移应是 7、长度 7: {hits[0]['evidence']}"
+    assert hits[0]["severity"] == "Medium", "签名命中不是 Info"
+
+
+def test_yara_no_match_produces_no_yara_finding(tmp_path):
+    """**反向对照**：文件里没有签名 ⇒ 不许产出 `re_yara_match`。"""
+    _require("yara_x", "YARA 签名匹配")
+    artifact = tmp_path / "clean.bin"
+    artifact.write_bytes(b"nothing interesting at all")
+    rules = _rules_dir(tmp_path, ("hit.yar", _GOOD_RULE))
+
+    findings = asyncio.run(
+        REStaticEngine().scan(str(artifact), None, yara_rules_dir=str(rules))
+    )
+
+    assert "re_yara_match" not in _types(findings), "没命中却报了命中"
+
+
+def test_yara_broken_rule_is_visible_and_good_rules_survive(tmp_path, caplog):
+    """**静默失败防线**：一个坏规则文件不许把整包规则连坐，也不许悄悄吞掉。
+
+    实测依据：`Compiler.add_source(坏规则)` 会立刻抛 `CompileError`，但已加入的好规则
+    仍然保留、`build()` 照常成功 —— 所以逐文件 try/except 既能丢坏保好，又能逐条告警。
+    """
+    _require("yara_x", "YARA 签名匹配")
+    artifact = tmp_path / "sample.bin"
+    artifact.write_bytes(b"xxRESIGMAxx")
+    rules = _rules_dir(tmp_path, ("good.yar", _GOOD_RULE), ("broken.yar", _BAD_RULE))
+
+    with caplog.at_level(logging.WARNING):
+        findings = asyncio.run(
+            REStaticEngine().scan(str(artifact), None, yara_rules_dir=str(rules))
+        )
+
+    assert "re_yara_match" in _types(findings), (
+        "一条坏规则把整包规则连坐掉了 —— 用户下载的社区规则包几乎必然含坏规则，"
+        "整包丢弃等于这项能力静默归零"
+    )
+    messages = [str(r.message) for r in caplog.records]
+    # ⚠️ 这里必须断言**逐条**那一行，不能只断言"某条日志里出现了 broken.yar"：
+    # 汇总行 `%d/%d ... rejected and skipped: broken.yar` 也含文件名，
+    # 于是"逐条点名"被删掉后断言依然通过 —— 变异验证里的 M15 就是这样存活的。
+    # `rule file rejected` 只出现在逐条那一行。
+    per_file = [m for m in messages if "rule file rejected" in m]
+    assert per_file, f"坏规则文件未被逐条点名告警（只剩汇总行也算失败）: {messages}"
+    assert any("broken.yar" in m for m in per_file), f"逐条告警没点名具体文件: {per_file}"
+    assert any("1/2" in m for m in messages), f"缺少汇总行（被拒/总数）: {messages}"
+
+
+def test_yara_absent_rules_dir_is_not_a_defect(tmp_path, caplog):
+    """规则目录不存在 ⇒ **不是缺陷**（与 nuclei-templates 同待遇：用户自备）。
+
+    所以：不打 warning（否则每次扫描都刷屏），但仍必须留下 info 说明能力当前关闭，
+    且扫描本身照常产出 finding。
+    """
+    _require("yara_x", "YARA 签名匹配")
+    artifact = tmp_path / "sample.bin"
+    artifact.write_bytes(b"xxRESIGMAxx")
+
+    with caplog.at_level(logging.INFO):
+        findings = asyncio.run(
+            REStaticEngine().scan(str(artifact), None, yara_rules_dir=str(_empty_dir(tmp_path)))
+        )
+
+    assert findings, "规则缺失不该让扫描零产出"
+    assert "re_yara_match" not in _types(findings)
+    warnings = [str(r.message) for r in caplog.records if r.levelno >= logging.WARNING]
+    assert not any("YARA" in m for m in warnings), f"规则缺失被当成了缺陷: {warnings}"
+    assert any("signature matching skipped" in str(r.message) for r in caplog.records), (
+        "能力被关闭必须留下可见说明（info 级），不能完全无声"
+    )
+
+
+def test_yara_rules_dir_override_is_actually_used(tmp_path):
+    """证明 `yara_rules_dir` 真的被读：同一份样本，换个目录就从"不命中"变"命中"。"""
+    _require("yara_x", "YARA 签名匹配")
+    artifact = tmp_path / "sample.bin"
+    artifact.write_bytes(b"xxRESIGMAxx")
+    silent = _rules_dir(tmp_path, ("other.yar", 'rule unrelated { strings: $x = "ZZZNOPE" condition: $x }'))
+    loud = tmp_path / "loud_rules"
+    loud.mkdir()
+    (loud / "hit.yar").write_text(_GOOD_RULE, encoding="utf-8")
+
+    engine = REStaticEngine()
+    quiet = asyncio.run(engine.scan(str(artifact), None, yara_rules_dir=str(silent)))
+    noisy = asyncio.run(engine.scan(str(artifact), None, yara_rules_dir=str(loud)))
+
+    assert "re_yara_match" not in _types(quiet)
+    assert "re_yara_match" in _types(noisy), "换了规则目录却没有任何变化 —— 参数根本没被用上"
+
+
+def test_yara_matches_are_per_rule_identity(tmp_path):
+    """两条规则命中同一样本 ⇒ 两条 finding，不许塌成一条。"""
+    _require("yara_x", "YARA 签名匹配")
+    artifact = tmp_path / "sample.bin"
+    artifact.write_bytes(b"xxRESIGMAxx")
+    rules = _rules_dir(tmp_path, ("a.yar", _GOOD_RULE), ("b.yar", _GOOD_RULE_2))
+
+    hits = [
+        f for f in asyncio.run(
+            REStaticEngine().scan(str(artifact), None, yara_rules_dir=str(rules))
+        )
+        if f["type"] == "re_yara_match"
+    ]
+
+    assert {h["parameter"] for h in hits} == {"re_static_guard_hit", "re_static_guard_hit_two"}, (
+        f"多规则命中被合并了: {hits}"
+    )
+
+
+# --------------------------------------------------------------------------
+# 9. 新依赖缺失时的可见降级（沿用既有的"缺依赖必须留 warning"模式）
+# --------------------------------------------------------------------------
+def test_missing_lief_is_visible_not_silent(monkeypatch, tmp_path, caplog):
+    _require("lief", "Mach-O 元数据与跨格式加固检查")
+    monkeypatch.setitem(sys.modules, "lief", None)  # 让 import lief 真的抛 ImportError
+    artifact = tmp_path / "sample.macho"
+    _write_macho(artifact)
+
+    with caplog.at_level(logging.WARNING):
+        findings = asyncio.run(REStaticEngine().scan(str(artifact), None))
+
+    assert findings, "缺 LIEF 也必须仍有声明式产出，不许零产出"
+    assert any("lief" in str(r.message) for r in caplog.records), (
+        f"缺 LIEF 必须可见。实收: {[r.message for r in caplog.records]}"
+    )
+
+
+def test_missing_yara_x_is_visible_not_silent(monkeypatch, tmp_path, caplog):
+    _require("yara_x", "YARA 签名匹配")
+    monkeypatch.setitem(sys.modules, "yara_x", None)
+    artifact = tmp_path / "sample.bin"
+    artifact.write_bytes(b"xxRESIGMAxx")
+
+    with caplog.at_level(logging.WARNING):
+        findings = asyncio.run(REStaticEngine().scan(str(artifact), None))
+
+    assert findings, "缺 YARA-X 也必须仍有声明式产出"
+    assert any("yara-x" in str(r.message) for r in caplog.records), (
+        f"缺 YARA-X 必须可见。实收: {[r.message for r in caplog.records]}"
+    )
+
+
+def test_require_helper_fails_and_never_skips(tmp_path):
+    """机制级守卫：`_require()` 必须 **fail**，永远不许退化成 **skip**。
+
+    这是本组唯一一条不测引擎、只测守卫自身的断言，但它是必须的：
+    `pytest.importorskip` 与 `pytest.skip` 都会让"依赖没装"表现为**通过**，
+    于是 CI 全绿而能力是关的 —— 正是 `tests/test_jwt_weak_secret.py:105`
+    记录的那次事故。把 `pytest.fail` 改成 `pytest.skip` 只需一个字符，
+    没有任何别的测试会发现，所以这里跑一个真子进程看 pytest 的**实际结局**。
+
+    判据是结构性事实（pytest 自己报的结局），不是对源码做关键字匹配。
+    """
+    probe = tmp_path / "test_require_probe.py"
+    probe.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(TESTS_DIR)!r})\n"
+        "from test_re_static_guard import _require\n"
+        "\n"
+        "\n"
+        "def test_probe():\n"
+        "    _require('definitely_not_installed_module_xyz', '探针能力')\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", str(probe), "-q", "--no-header", "-p", "no:randomly", "-rsx"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    out = (proc.stdout or "") + (proc.stderr or "")
+    assert proc.returncode != 0, f"_require 对缺失依赖竟然没让测试失败：\n{out[-1500:]}"
+    assert "1 skipped" not in out, (
+        "_require 退化成了 skip —— 依赖缺失被伪装成通过，这正是 PyJWT 事故的形态：\n"
+        f"{out[-1500:]}"
+    )
+    assert "1 failed" in out, f"期望 1 failed，实收：\n{out[-1500:]}"
+    assert "definitely_not_installed_module_xyz" in out, "失败信息必须点名缺失的模块"
+    assert 'pip install -e ".[re]"' in out, "失败信息必须给出可执行的修复命令"
 

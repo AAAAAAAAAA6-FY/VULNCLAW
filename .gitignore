@@ -177,3 +177,23 @@ vulnclaw-backup-*.bundle
 
 # visualize 插件的卡片副本目录（工具产物，2026-10-08；与 .archify 同类）
 viz/
+
+# ============ 机器状态快照：不入库（2026-10-09，缺陷 J 的收尾决定） ============
+# 这三份是"某台机器某一刻"的快照，**与仓库内容无关**，因此无法用仓库守卫钉住：
+#   • engine_disposition_report.md —— L3 写 wall-clock（实测两次运行差 17s），
+#     且 load_recent_hits() 读 _runtime_cache/reports/report_*.json（本机扫描历史）
+#   • TOOL_GOVERNANCE.md     —— --probe 逐个执行外部二进制，报告哪些可执行
+#     （实测入库写 PROBE_UNEXECUTABLE=1 ['sqlmap']，后来同一命令给 3 个）
+#   • CAPABILITY_LIVENESS.md —— L1 配置 + L2 工具存在性（实测 port_scan 从 OFF 变 ON）
+#
+# 决定性证据：`.github/workflows/ci.yml:119-120` 每次 CI 都跑
+# `tool_governance_audit.py --probe | tee docs/reports/TOOL_GOVERNANCE.md`
+# ——CI 在 Linux runner 上重写一份**必然**与 Windows 上提交的那份不同。
+# 也就是说入库与否并不影响它被覆盖；入库只会让 git 长期携带一份"读到时已经是错的"的数字，
+# 正是本仓库反复打击的「声明≠现实」。
+# ⇒ 政策：**时间/机器相关的快照不入库**；入库的必须是能从当前树确定性再生的东西。
+# 本地仍会照常生成（不删文件，只是不跟踪）；由
+# tests/test_generated_reports_guard.py::TestMachineSnapshotsAreNotTracked 强制这条政策。
+docs/reports/engine_disposition_report.md
+docs/reports/TOOL_GOVERNANCE.md
+docs/reports/CAPABILITY_LIVENESS.md

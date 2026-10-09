@@ -3,10 +3,11 @@ r"""docs/reports/ 生成物新鲜度守卫（候选缺陷 J，2026-10-09）。
 
 ## 缺陷 J 是什么
 
-`docs/reports/` 有 **26 份已入库文件，其中 19 份是生成物**（11 份回归凭证 +
+`docs/reports/` 当时有 **27 份已入库文件，其中 19 份是生成物**（11 份回归凭证 +
 `engine_registry_matrix.md` / `TEST_GAP.md` / `FIXTURE_BRANCH_GAP.md` /
 `FIXTURE_HEALTH.md` / `engine_disposition_report.md` / `TOOL_GOVERNANCE.md` /
-`CAPABILITY_LIVENESS.md`）。
+`CAPABILITY_LIVENESS.md`）。收尾时 3 份机器状态快照已**移出跟踪**（见下），
+故现在入库的是 **24 份**。
 
 其中 11 份凭证早就有常驻守卫（`tests/test_regression_evidence_guard.py`），
 **其余 7 份没有**。实测（真跑各自生成器、逐行比对）结果是：
@@ -29,7 +30,7 @@ r"""docs/reports/ 生成物新鲜度守卫（候选缺陷 J，2026-10-09）。
 `0e120885 chore(reports): 重新生成 FIXTURE_BRANCH_GAP.md —— 86/13 是旧数字，真实值是 87/1`
 —— **靠人肉发现才修的**。
 
-## 本守卫的口径（分三类，每份入库文件必须落进恰好一类）
+## 本守卫的口径（分四类，每份入库文件必须落进恰好一类）
 
 - **A 类 可再生**：输出**只依赖仓库内容**且**无时间戳/无绝对路径**
   ⇒ 真跑生成器重定向到临时目录，与入库文件**逐行比对**。
@@ -39,15 +40,29 @@ r"""docs/reports/ 生成物新鲜度守卫（候选缺陷 J，2026-10-09）。
   不会被判成不一致 —— 仓库开着 `core.autocrlf`，同一份文件在不同检出的盘上换行
   风格本就不同，按字节比对只会在别人的机器上变成 flaky
   （而 flaky 测试比没有测试更坏：它会训练人忽略红色）。
-- **B 类 不可字节钉住**：凡含 wall-clock、或编码**本机状态**的，一律拒绝做新鲜度比对
-  —— 对它做新鲜度守卫只会制造**flaky 测试**，而 flaky 测试比没有测试更坏
-  （会训练人忽略红色）。每条必须写明理由，理由由测试强制非空且足够长。
+- **B 类 机器状态快照 ⇒ 不入库**（收尾决定，2026-10-09）：凡含 wall-clock、或编码
+  **本机状态**的，**既不能做新鲜度比对、也不该进 git**。对它做新鲜度守卫只会制造
+  **flaky 测试**（比没有测试更坏：会训练人忽略红色）；而留在 git 里则让仓库长期
+  携带一份"读到时已经是错的"数字 —— 正是本仓库反复打击的「声明≠现实」。
+  ⇒ 这三份已 `git rm --cached` + 写进 `.gitignore`，理由逐条记在
+  `_MACHINE_SNAPSHOTS` 里，并由 `TestMachineSnapshotsAreNotTracked` **强制这条政策**
+  （不是只写个注释了事：谁把它们 `git add` 回来，守卫就红）。
 - **C 类 人工撰写**：不比对。
+- **凭证**：`REGRESSION_CREDENTIAL_*.md`，由 `tests/test_regression_evidence_guard.py`
+  单独守卫（内容含时间戳，但那份守卫钉的是结构而非新鲜度）。
 
 **为什么必须"每份都要分类"**：缺陷 J 的成因就是"新增生成物时没有任何人要求登记"。
 只把当前 4 份写死进比对，下一个人新加一份生成物照样无人管 ⇒
 `test_every_tracked_report_is_classified` 强制**双向**相等
 （入库文件集合 == 分类集合），漏一份就红。
+
+## 为什么"机器状态快照不入库"是对的（决定性证据）
+
+`.github/workflows/ci.yml:119-120` 每次 CI 都跑
+`python scripts/tool_governance_audit.py --probe | tee docs/reports/TOOL_GOVERNANCE.md`
+—— CI 在 Linux runner 上重写一份**必然**与 Windows 上提交的那份不同。
+也就是说**入库与否并不影响它被覆盖**；入库只会让 git 携带一份错的数字。
+⇒ 政策：**时间/机器相关的快照不入库；入库的必须能从当前树确定性再生。**
 
 ## 为什么只跑一遍而不是"跑两遍验确定性"
 
@@ -111,24 +126,31 @@ _REPRODUCIBLE = (
     },
 )
 
-# --- B 类：不可字节钉住（理由必须非空且 >= 40 字符，由测试强制） --------------
-_NOT_REPRODUCIBLE = {
+# --- B 类：机器状态快照 —— 不入库（理由必须非空且 >= 40 字符，由测试强制） ----
+# 这三份**曾经入库**，2026-10-09 收尾时 `git rm --cached` 移出跟踪。
+# 理由不只是"不可字节钉住"，而是更硬的：**它们的内容与仓库无关**，
+# 所以入库 = 让 git 长期携带一份错的数字。谁把它们加回来，守卫就红。
+_MACHINE_SNAPSHOTS = {
     "engine_disposition_report.md": (
         "非确定性：L3 写 wall-clock（`生成时间：2026-10-06 01:10:38`，实测两次运行差 17s）"
         "；且 load_recent_hits() 读 _runtime_cache/reports/report_*.json 与滚动归档"
-        "⇒ 输出依赖**本机扫描历史**，不是仓库事实。对它做字节比对必然 flaky。"
+        "⇒ 输出依赖**本机扫描历史**，不是仓库事实。对它做字节比对必然 flaky "
+        "⇒ 移出 git 跟踪，改由 scripts/engine_audit.py 按需本地生成。"
     ),
     "TOOL_GOVERNANCE.md": (
         "编码**本机状态**：--probe 逐个执行外部二进制，报告哪些可执行、哪些缺失。"
         "实测入库写 `PROBE_UNEXECUTABLE=1 ['sqlmap']`，现在同一命令给 "
         "`PROBE_UNEXECUTABLE=3 ['cdncheck','httpx','rad']`（sqlmap 反而恢复可执行）"
-        "⇒ 内容是某台机器某一刻的快照，与仓库内容无关，无法用仓库守卫钉住。"
+        "⇒ 内容是某台机器某一刻的快照，与仓库内容无关。"
+        "决定性证据：.github/workflows/ci.yml:119-120 每次 CI 都用 `tee` 重写这个路径，"
+        "在 Linux runner 上必然与 Windows 提交的那份不同 ⇒ 入库本就守不住。"
     ),
     "CAPABILITY_LIVENESS.md": (
         "编码**本机状态**：L1 配置 + L2 工具存在性。实测入库 `port_scan | OFF`，"
         "现在同一命令给 `port_scan | ON`。且入库 63 行里混有控制台日志残留"
         "（`[13:51:50] [INFO] 💡 工具 'commix' 未在系统 PATH…`），"
-        "而干净的 `--md` 输出只有 36 行 ⇒ 入库那份连生成方式都不统一。"
+        "而干净的 `--md` 输出只有 36 行 ⇒ 入库那份连生成方式都不统一 "
+        "⇒ 移出 git 跟踪，改由 scripts/capability_liveness_sweep.py --md 按需生成。"
     ),
 }
 
@@ -227,17 +249,20 @@ class TestClassificationIsComplete:
         )
 
         reproduc = {s["name"] for s in _REPRODUCIBLE}
-        unguardable = set(_NOT_REPRODUCIBLE)
         handwritten = set(_HANDWRITTEN)
         creds = {n for n in tracked if n.startswith(_CRED_PREFIX)}
 
-        # 类之间不许重叠
-        groups = {"A": reproduc, "B": unguardable, "C": handwritten, "凭证": creds}
+        # 类之间不许重叠（B 类机器快照**不入库**，故不参与入库集合的等式，
+        #  但它仍必须与其它类互斥 —— 见 TestMachineSnapshotsAreNotTracked）
+        groups = {"A": reproduc, "C": handwritten, "凭证": creds}
         names = list(groups)
         for i, x in enumerate(names):
             for y in names[i + 1:]:
                 both = groups[x] & groups[y]
                 assert not both, f"{x} 类与 {y} 类重叠：{sorted(both)}"
+        for x, g in groups.items():
+            both = g & set(_MACHINE_SNAPSHOTS)
+            assert not both, f"{x} 类与 B 类（机器快照）重叠：{sorted(both)}"
 
         classified = set().union(*groups.values())
         missing = tracked - classified
@@ -245,7 +270,7 @@ class TestClassificationIsComplete:
             "这些 docs/reports/ 下的**已入库**文件没有被分类 ⇒ "
             "新增生成物时没有任何人要求登记（这正是缺陷 J 的成因）。\n"
             f"  未分类：{sorted(missing)}\n"
-            "  若是生成物：加进 _REPRODUCIBLE（可再生）或 _NOT_REPRODUCIBLE（写明为什么不可）；\n"
+            "  若是生成物：加进 _REPRODUCIBLE（可再生）或 _MACHINE_SNAPSHOTS（机器快照，须移出跟踪）；\n"
             "  若是人工写的：加进 _HANDWRITTEN。"
         )
         stale_entries = classified - tracked
@@ -255,7 +280,8 @@ class TestClassificationIsComplete:
         )
 
     def test_classification_entries_point_at_real_files(self):
-        for name in list(_NOT_REPRODUCIBLE) + sorted(_HANDWRITTEN):
+        # 只查人工撰写的：机器快照已不入库，新克隆的仓里本来就不会有它们。
+        for name in sorted(_HANDWRITTEN):
             p = _REPORTS / name
             assert p.is_file(), f"分类里登记了 {name}，但 {p} 不存在"
 
@@ -265,7 +291,9 @@ class TestClassificationIsComplete:
         for expected in ("engine_registry_matrix.md", "TEST_GAP.md",
                          "FIXTURE_BRANCH_GAP.md", "FIXTURE_HEALTH.md"):
             assert expected in names, f"A 类里缺 {expected} ⇒ 守卫被削弱（假绿）"
-        assert len(_NOT_REPRODUCIBLE) >= 3, "B 类条目被删空 ⇒ 不可字节钉住的报告失去理由记录"
+        assert len(_MACHINE_SNAPSHOTS) >= 3, (
+            "B 类条目被删空 ⇒ 机器快照失去理由记录（且政策不再被强制）"
+        )
 
 
 class TestReproducibleReportsAreFresh:
@@ -291,7 +319,8 @@ class TestReproducibleReportsAreFresh:
             if again != got:
                 mismatches.append(
                     f"⚠️ {spec['name']}：生成器**自己两次运行就不一致** ⇒ "
-                    f"它不该被列进 A 类（本守卫会 flaky）。请移进 _NOT_REPRODUCIBLE "
+                    f"它不该被列进 A 类（本守卫会 flaky）。"
+                    f"请移进 _MACHINE_SNAPSHOTS 并 git rm --cached "
                     f"并写明是哪一处不稳定。"
                 )
             else:
@@ -340,15 +369,60 @@ class TestGuardHasTeeth:
         assert _first_diff(real, real + "\n| 伪造 | 行 |\n") != ""
 
 
-class TestUnguardableEntriesAreDocumented:
-    """④ B 类不许变成"因为写不出守卫所以塞个理由糊过去"的垃圾桶。"""
+class TestMachineSnapshotsAreNotTracked:
+    """④ B 类机器快照的**政策强制**：必须在 .gitignore 里、且不得入库。
 
-    @pytest.mark.parametrize("name", sorted(_NOT_REPRODUCIBLE))
+    这条把"我们决定不入库"从一句注释变成会红的断言 ——
+    否则下一个人 `git add docs/reports/` 就悄悄把政策推翻了，
+    而缺陷 J 的成因正是"没有任何人要求登记"。
+    """
+
+    def test_machine_snapshots_are_not_tracked(self):
+        tracked = set(_tracked_reports())
+        offenders = sorted(set(_MACHINE_SNAPSHOTS) & tracked)
+        assert not offenders, (
+            f"这些机器状态快照又被入库了：{offenders}\n"
+            "它们的内容取决于**本机状态与当前时刻**（见 _MACHINE_SNAPSHOTS 里的实测理由），"
+            "入库等于让 git 长期携带一份读到时已经是错的数字（「声明≠现实」）。\n"
+            "  修复：git rm --cached "
+            + " ".join(f"docs/reports/{n}" for n in offenders)
+        )
+
+    @pytest.mark.parametrize("name", sorted(_MACHINE_SNAPSHOTS))
+    def test_machine_snapshots_are_gitignored(self, name):
+        rel = f"docs/reports/{name}"
+        out = subprocess.run(
+            ["git", "check-ignore", "-v", rel],
+            cwd=str(_ROOT), capture_output=True, text=True, encoding="utf-8",
+        )
+        assert out.returncode == 0, (
+            f"{name} 没有被 .gitignore 覆盖 ⇒ 「已移出跟踪」只做了一半："
+            f"下次 `git add -A` 会把它加回来。\n"
+            f"  git check-ignore 退出码={out.returncode}"
+        )
+        assert ".gitignore" in out.stdout, (
+            f"check-ignore 命中的不是 .gitignore：{out.stdout.strip()}"
+        )
+
+    def test_policy_is_written_into_gitignore(self):
+        """`.gitignore` 里必须**写明理由**，不能只丢三行裸路径。"""
+        text = (_ROOT / ".gitignore").read_text(encoding="utf-8", errors="replace")
+        for name in _MACHINE_SNAPSHOTS:
+            assert f"docs/reports/{name}" in text, f".gitignore 缺规则：{name}"
+        assert "机器状态快照" in text, (
+            ".gitignore 里的政策段没有标题 ⇒ 后来人只看到三行裸路径，不知道这是政策"
+        )
+
+
+class TestMachineSnapshotReasonsAreDocumented:
+    """⑤ B 类不许变成"因为写不出守卫所以塞个理由糊过去"的垃圾桶。"""
+
+    @pytest.mark.parametrize("name", sorted(_MACHINE_SNAPSHOTS))
     def test_reason_is_substantive(self, name):
-        reason = _NOT_REPRODUCIBLE[name]
+        reason = _MACHINE_SNAPSHOTS[name]
         assert isinstance(reason, str) and len(reason) >= 40, (
             f"{name} 的理由太短（{len(reason)} 字符）⇒ 无法区分"
-            f"「真的不可字节钉住」与「懒得写守卫」"
+            f"「真的是机器状态」与「懒得写守卫」"
         )
         assert "实测" in reason, (
             f"{name} 的理由里应当有**实测证据**（否则就是断言，不是论据）"
