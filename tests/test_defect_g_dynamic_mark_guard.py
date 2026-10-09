@@ -182,9 +182,20 @@ class TestMarkActuallyAppearsInOutput:
         import subprocess
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
-        p = subprocess.run([sys.executable, "scripts/fixture_branch_audit.py"],
-                           cwd=str(_ROOT), capture_output=True, text=True,
-                           encoding="utf-8", errors="replace", env=env, timeout=600)
+        # ⚠️ 2026-10-09 修 J-2：必须用 `--out` 把报告重定向到 `_runtime_cache/`。
+        #   原先不给 `--out` ⇒ 被调脚本**无条件写盘**，每跑一次 pytest 就把
+        #   **已入库的** `docs/reports/FIXTURE_BRANCH_GAP.md` 重写一遍
+        #   （实测该文件 mtime 落在全量回归运行期间）。后果有两条：
+        #     ① 测试**改了工作区** ⇒ `git status` 干净不再可信；
+        #     ② 该报告看起来"新鲜"只因被测试反复重写，不代表有人在维护它
+        #        ⇒ 掩盖了它本来也会静默过期。
+        #   本测试只断言 stdout，**不需要任何写盘副作用**。
+        _out = _ROOT / "_runtime_cache" / "verify" / "_g_real_run_out.md"
+        p = subprocess.run(
+            [sys.executable, "scripts/fixture_branch_audit.py", "--out", str(_out)],
+            cwd=str(_ROOT), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", env=env, timeout=600,
+        )
         assert p.returncode == 0, f"审计脚本跑失败：{p.stderr[-300:]}"
 
         # 解析 `GAP? <engine>: ...` 行，看是否带 [含动态type]

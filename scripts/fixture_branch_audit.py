@@ -23,9 +23,10 @@
 """
 from __future__ import annotations
 
+import argparse
 import ast
 from pathlib import Path
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 import yaml
 
@@ -113,7 +114,32 @@ def case_iter(cases):
             yield c
 
 
-def main() -> int:
+def main(argv: Optional[List[str]] = None) -> int:
+    """argv=None ⇒ 解析命令行；显式传 [] ⇒ 全部用默认值。
+
+    ⚠️ 2026-10-09 新增 `--out`（修 J-2：测试越界改工作区）
+    -----------------------------------------------------
+    `tests/test_defect_g_dynamic_mark_guard.py::test_real_run_marks_only_true_dynamic`
+    原先以 `cwd=_ROOT` 直接 subprocess 跑本脚本、**不给任何输出重定向**，而本函数
+    **无条件写盘** ⇒ 每跑一次 pytest 就把**已入库的**
+    `docs/reports/FIXTURE_BRANCH_GAP.md` 重写一遍
+    （实测：全量回归跑完后该文件 mtime 落在回归运行期间）。
+
+    两个后果：
+      ① 测试**改了工作区** ⇒ `git status` 干净不再可信、回归凭证的"工作区干净"存疑；
+      ② 该报告看起来"新鲜"，**只是因为被测试反复重写**，不是因为有人在维护它
+         ⇒ 反而掩盖了"它本来也会像其它报告一样静默过期"这一事实。
+    加 `--out` 后，测试与新鲜度守卫都能把输出重定向到 `_runtime_cache/`。
+    """
+    ap = argparse.ArgumentParser(description="fixture 判定分支覆盖审计")
+    ap.add_argument(
+        "--out",
+        default=None,
+        help=f"报告输出路径（默认 {OUT.relative_to(ROOT).as_posix()}）",
+    )
+    args = ap.parse_args(argv)
+    out: Path = Path(args.out) if args.out else OUT
+
     fixtures = _fixture_index()
     # 引擎类 → 源码文件（AST 扫描 engines/*.py）
     class_files: Dict[str, Path] = {}
@@ -183,10 +209,10 @@ def main() -> int:
         verdict = "ORACLE(单测覆盖)" if oc else ("疑似缺分支" if len(types) > pos else "OK")
         lines.append(f"| `{engine}` | {pos} | {len(types)} | {verdict} |")
 
-    OUT.parent.mkdir(parents=True, exist_ok=True)
-    OUT.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-    print(f"REPORT={OUT}")
+    print(f"REPORT={out}")
     print(f"ENGINES={len(rows)} GAP_SUSPECT={len(gap_rows)}")
     for engine, pos, neg, oc, fname, types, dynamic in gap_rows:
         _dm = " [含动态type]" if dynamic else ""
