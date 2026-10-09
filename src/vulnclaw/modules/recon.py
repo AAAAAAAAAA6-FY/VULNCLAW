@@ -912,6 +912,10 @@ class PortScanner:
         self.tool = settings.port_scan_tool
         self.ports = settings.port_scan_ports
         self.rate = settings.port_scan_rate
+        # fscan 的服务识别产物（`service`/`product`/`os`/`server`/`title`/`banner`）。
+        # 端口扫描的对外契约仍是 `Set[int]`；这份富信息由 `scan_services()` 单独提供，
+        # 避免为了带上服务名而改动 `scan()` 的既有返回类型（会波及 dag/executor.py 等调用方）。
+        self.fscan_services: List[Dict[str, Any]] = []
 
     async def _scan_with_rustscan(self, hosts: List[str]) -> Set[int]:
         """rustscan: 快速端口扫描（Rust 实现，通常显著快于 nmap）。
@@ -1011,6 +1015,175 @@ class PortScanner:
                 except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     audit_suppressed()
 
+    @staticmethod
+    def _fscan_records(stdout: str, out_file: str) -> List[Dict[str, Any]]:
+        """归一 fscan 的两种输出为同一种记录列表（每条含 `type` 键）。
+
+        实测 fscan 的 `-f json` 会**同时**给出两路输出，形状不同，故两路都读：
+          ① stdout = JSONL 流，每行一个 `{"type":"PORT"|"SERVICE", …}`；
+          ② `-o <file>` = 结构化 JSON：
+             `{"scan_time":…, "summary":{…}, "ports":[…], "services":[…]}`，
+             其中 ports/services 的每项是
+             `{"time":…, "type":…, "target":…, "status":…, "details":{…}}`
+             —— 真正有用的字段（service/product/os/banner/plugin）在 `details` 里，
+             必须**摊平**才能和 stdout 那路统一处理。
+
+        两路可能重复（内容一致），去重交给调用方按语义键处理。
+        """
+        records: List[Dict[str, Any]] = []
+        for line in (stdout or "").splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单行坏数据不得中断解析
+                continue
+            if isinstance(obj, dict) and obj.get("type"):
+                records.append(obj)
+
+        if out_file and os.path.exists(out_file):
+            blob: Any = None
+            try:
+                with open(out_file, "rb") as fh:
+                    blob = json.loads(fh.read().decode("utf-8", "replace") or "{}")
+            except Exception:  # noqa: BLE001 - T15: 容错路径，落盘文件损坏不得中断解析
+                audit_suppressed()
+            if isinstance(blob, dict):
+                for key in ("ports", "services"):
+                    for item in (blob.get(key) or []):
+                        if not isinstance(item, dict):
+                            continue
+                        flat: Dict[str, Any] = dict(item.get("details") or {})
+                        flat.setdefault("type", item.get("type") or key[:-1].upper())
+                        for k in ("target", "status", "host", "port", "time"):
+                            if k in item and flat.get(k) is None:
+                                flat[k] = item[k]
+                        records.append(flat)
+        return records
+
+    async def _scan_with_fscan(self, hosts: List[str]) -> Set[int]:
+        """fscan：端口扫描 + 服务/版本识别（集成 2026-10-09，thirdparty/fscan.exe）。
+
+        ## 为什么复用 fscan 而不是继续自研
+        既有 `banner_grab()`（本模块 L1190 附近）是**手写的 13 个硬编码端口**握手，
+        只能给出 "HTTP/SSH/MySQL" 这类粗分类，且版本提取只有 SSH/MySQL 两条正则。
+        fscan 实测能在同一轮扫描里直接给出 `service` / `product` / `os` / `server` /
+        `title` / `banner` / `plugin`，例如
+        `{"service":"smb","banner":"SMBv2 Windows 11 (Build 26100) LYK"}`（能出 OS 版本），
+        并自带 smb / findnet / webtitle 等识别插件。这是"直接复用 git 里的开源成品"
+        而非自研的典型场景（用户 2026-10-09 明确要求：全部自己写太浪费 token）。
+
+        ## 安全姿势（**本方法最重要的部分，改动前务必读**）
+        fscan 同时是一个内网**利用**工具：Redis 写文件/写计划任务、反弹 shell、
+        pass-the-hash、口令爆破、POC 利用、载荷投放、键盘记录、持久化。
+        本平台只取它的**只读发现**能力，故在调用点显式关闭全部影响性面
+        （与 `core/danger_guard.py` 的 `params` 黑名单构成双保险）：
+          -nobr    关口令爆破（SSH/SMB/WinRM/MSSQL/Redis/PostgreSQL）
+          -nopoc   关 POC 扫描（含 MS17-010 等利用探测）
+          -noredis 关 Redis 利用（写文件/写计划任务/反弹 shell）
+          -np      关 ICMP 前置存活探测（存活判定由既有 `_ping_host` 负责，避免重复发包）
+        ⇒ 剩余行为只有：TCP 连接 + 协议握手 + 读取 banner。**不含任何写操作。**
+
+        绝不允许在本方法的 args 里出现下列旗标（danger_guard 会拦，但这里是第一道）：
+          -rwf -rwc -rwp -rs -rf -rsh -sc -win-pe -persistence-file
+          -keylog-output -local -hash -hashf -full -pocname -pocpath -dns
+          -user -usera -userf -pwd -pwda -pwdf -upf -sshkey -download-url -download-path
+          -fsh-port -start-socks5
+        `tests/test_fscan_integration.py` 会 AST 断言本方法不含这些旗标。
+
+        ## 输出形状（实测，`-f json`）
+          {"type":"PORT","target":"127.0.0.1","status":"open","host":"127.0.0.1","port":445}
+          {"type":"SERVICE","target":"127.0.0.1:445","status":"identified","host":"127.0.0.1",
+           "port":445,"service":"microsoft-ds","product":"Microsoft Windows SMB2",
+           "os":"Windows","banner":"…","plugin":"smb"}
+        只采信 `type == "PORT"` 且 `status == "open"` 的项（**不看 status 就会把
+        closed 端口当开放端口** —— 与 nmap 解析那次的
+        `docs/records/incidents/2026-09-17-tool-flag-semantics-mismatch.md` 是同一类坑）；
+        SERVICE 项收进 `self.fscan_services`，端口集合的对外契约不变。
+        """
+        if not tool_available("fscan"):
+            return set()
+
+        self.fscan_services = []
+        tmp_hosts = ""
+        tmp_out = os.path.join(TMP_DIR, f"fscan_{uuid.uuid4().hex[:8]}.json")
+        records: List[Dict[str, Any]] = []
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w+", delete=False, suffix=".txt", encoding="utf-8"
+            ) as f:
+                for h in hosts:
+                    f.write(str(h) + "\n")
+                tmp_hosts = f.name
+
+            result = await run_tool(
+                "fscan",
+                args=[
+                    "-hf", tmp_hosts,
+                    "-p", str(self.ports),
+                    "-nobr", "-nopoc", "-noredis", "-np",
+                    "-nocolor", "-nopg", "-silent",
+                    "-f", "json",
+                    "-o", tmp_out,
+                ],
+                timeout=600,
+            )
+            code = result.get("returncode", -1)
+            if code not in (0, None):
+                # fscan 在"扫到东西"时也可能给非 0 退出码，输出仍有效 ⇒ 记 debug 不丢弃
+                logger.debug(f"  [~] fscan 退出码 {code}，继续解析已产出的输出")
+            records = self._fscan_records(result.get("stdout") or "", tmp_out)
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            logger.warning(f"fscan 扫描异常: {e}")
+            return set()
+        finally:
+            for _p in (tmp_hosts, tmp_out):
+                if _p and os.path.exists(_p):
+                    try:
+                        os.unlink(_p)
+                    except Exception:  # noqa: BLE001 - T15: 容错路径
+                        audit_suppressed()
+
+        ports: Set[int] = set()
+        seen_svc: Set[tuple] = set()
+        for rec in records:
+            rtype = str(rec.get("type") or "").upper()
+            if rtype == "PORT":
+                if str(rec.get("status") or "").lower() != "open":
+                    continue
+                try:
+                    ports.add(int(rec.get("port")))
+                except (TypeError, ValueError):
+                    continue
+            elif rtype == "SERVICE":
+                try:
+                    pno = int(rec.get("port"))
+                except (TypeError, ValueError):
+                    pno = 0
+                key = (str(rec.get("host") or rec.get("target") or ""), pno,
+                       str(rec.get("service") or ""))
+                if key in seen_svc:
+                    continue
+                seen_svc.add(key)
+                self.fscan_services.append(rec)
+
+        if ports:
+            logger.info(
+                f"  [+] fscan 发现 {len(ports)} 个开放端口、"
+                f"{len(self.fscan_services)} 条服务指纹"
+            )
+        return ports
+
+    async def scan_services(self, hosts: List[str]) -> List[Dict[str, Any]]:
+        """返回 fscan 的服务指纹（`service`/`product`/`os`/`server`/`title`/`banner`）。
+
+        与 `scan()` 分开是为了不动端口扫描的既有契约；调用方拿到端口后若还要
+        服务信息，直接消费本方法的返回。工具不可用时返回空列表（**不编造**）。
+        """
+        await self._scan_with_fscan(hosts)
+        return list(self.fscan_services)
+
     async def _scan_socket(self, host: str, port: int, timeout: float = 1.0) -> bool:
         """异步 socket 连接测试"""
         try:
@@ -1025,7 +1198,10 @@ class PortScanner:
             return False
 
     #: 具备解析器的端口扫描后端 —— 治理能力链上的候选须在此列才允许真正调度
-    _PORT_BACKENDS = ("rustscan", "nmap")
+    #: 2026-10-09 加入 fscan（thirdparty/fscan.exe）：它此前全项目零引用，
+    #: 但实测能一轮同时给出开放端口 + service/product/os/server/title 指纹，
+    #: 覆盖面远超手写的 banner_grab。安全剖面见 `_scan_with_fscan` docstring。
+    _PORT_BACKENDS = ("rustscan", "nmap", "fscan")
 
     def _port_scan_order(self) -> List[str]:
         """端口扫描候选顺序：用户显式指定优先，其后接治理能力链（跳过无解析器者）。
@@ -1064,6 +1240,8 @@ class PortScanner:
             return await self._scan_with_rustscan(hosts)
         if name == "nmap":
             return await self._scan_with_nmap(hosts)
+        if name == "fscan":
+            return await self._scan_with_fscan(hosts)
         return set()
 
     async def scan(self, hosts: List[str]) -> Set[int]:

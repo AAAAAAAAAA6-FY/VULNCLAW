@@ -141,6 +141,23 @@ tools:
     ver: "2.4.1"          # 实测 `rustscan --version` -> rustscan 2.4.1
     # 实测路径 thirdparty/rustscan.exe。Rust 实现，全端口扫描显著快于 naabu，
     # 服务识别需外部 nmap 配合（本机 nmap 已装在 C:\Program Files (x86)\Nmap）。
+  # ---- 2026-10-09 补录：fscan（此前"有实无名"的零引用开源成品）----
+  # 判定依据：`thirdparty/fscan.exe`（8,540,160 B）实测可执行、
+  #   `tool_available("fscan")` == True，但本治理目录此前**未声明**（`thirdparty/tools.yaml`
+  #   里也没有它）⇒ 能力链永远看不见它，一份躺在 git 里的成品被白白闲置。
+  #   ⚠️ 这属于"未声明"而非"未集成"——与第三批补录同一形状。
+  fscan:
+    capability: port_scan
+    danger: guarded
+    ver: "2.2.0"          # 实测 `fscan.exe -help` -> `Fscan 2.2.0 (bf036fd 2026-07-10T05:57:56Z)`
+    # 实测路径 thirdparty/fscan.exe。**双用途**：既能做只读发现（开放端口 +
+    #   service/product/os/server/title/banner 指纹，实测 SMB 能出 `SMBv2 Windows 11
+    #   (Build 26100)`），也能做内网利用（Redis 写文件/计划任务、反弹 shell、
+    #   pass-the-hash、口令爆破、POC 利用、载荷投放、键盘记录、持久化）。
+    #   本平台**只接线只读剖面**：`modules/recon.py::PortScanner._scan_with_fscan`
+    #   固定传 `-nobr -nopoc -noredis -np`，且 `core/danger_guard.py` 对其攻击旗标
+    #   设 `params` 黑名单（两道闸，缺一不可）。
+    #   生产接线：`modules/recon.py` 的 `_PORT_BACKENDS` / `_scan_with` / `scan_services()`。
   rad:
     capability: endpoint_discovery
     danger: safe
@@ -229,11 +246,16 @@ capabilities:
     # 注意——`core/mcp_server.SCANNER_UA_PATTERNS` 里的 "gobuster"/"dirbuster"
     # 是**识别他人扫描**用的 UA 特征串，与工具集成无关，保持不变。
   port_scan:
-    candidates: [naabu, rustscan, nmap]
+    candidates: [naabu, rustscan, fscan, nmap]
     builtin_fallback: builtin_socket_scan    # recon 内置 python-socket 扫描
     # 2026-09-17 实测（tool_available）：naabu ✓ thirdparty/naabu.exe
     #   nmap ✓ C:\Program Files (x86)\Nmap\nmap.EXE（经 get_tool_path 走系统 PATH 命中）
     #   rustscan ✓ thirdparty/rustscan.exe
+    # 2026-10-09 加入 fscan ✓ thirdparty/fscan.exe（ver 2.2.0）。
+    #   位置说明：排在 rustscan 之后、nmap 之前 —— rustscan 纯端口更快故优先，
+    #   但 `PortScanner.scan()` 一旦拿到端口就返回，所以**要服务指纹的调用方应显式用
+    #   `PortScanner.scan_services()`**（或把 PORT_SCAN_TOOL 设为 fscan），
+    #   否则 fscan 通常不会被触及。这里是能力链的降级顺序，不是"每轮都跑"。
     # 已移除 masscan：**masscan 官方不发布 Windows 二进制**（GitHub release assets 实测为空），
     #   其实现依赖 libpcap raw socket，Windows 支持长期依赖第三方移植。本平台主力环境是
     #   Windows，留在候选链里只会永远 MISS（虽无害但污染治理视图）。Linux 部署可自行

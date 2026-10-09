@@ -110,6 +110,45 @@ TOOL_DANGER_PROFILES: Dict[str, Dict[str, Any]] = {
     # nmap：--script/-sC 走 NSE（可直接执行利用脚本），纯 -sV 端口/版本探测属正常侦察
     "nmap": {"op": "exploit_verify", "level": "read", "dual_use": True,
              "params": ("--script", "-sC")},
+    # fscan（2026-10-09 补登记，thirdparty/fscan.exe ver 2.2.0）：
+    #   与 nmap **完全同型** —— 纯只读发现（TCP 连接 + 协议握手 + 读 banner）属正常侦察，
+    #   但它同时是一个内网**利用**工具（Redis 写文件/计划任务、反弹 shell、pass-the-hash、
+    #   口令爆破、POC 利用、载荷投放、键盘记录、持久化）⇒ 按 `dual_use` + 参数黑名单登记，
+    #   而不是整工具拦死（整工具拦死会让"复用 git 里现成的开源成品做端口/服务识别"
+    #   这件事在默认档直接不可用，属于误伤正常侦察）。
+    #
+    #   ⚠️ 为什么用 `level: "read"` 而不是 `"write"`：`tool_registry.py:923-931` 的判据是
+    #     「read 级工具**仅当参数命中黑名单**时才去查本表」。定成 write/destructive 会让
+    #     `is_danger_allowed()` 在 deny 档直接拦掉整个工具 ⇒ fscan 永远跑不起来（假集成）。
+    #     read + params 才是"正常用能跑、越界用必拦"的正解，与 nmap 一字不差。
+    #
+    #   ⚠️ 子串语义（本闸门按**子串**命中，不是按 token）：`-pwd` 同时覆盖 `-pwda`/`-pwdf`，
+    #     `-user` 同时覆盖 `-usera`/`-userf`，`-hash` 同时覆盖 `-hashf` —— 这是**有意**的，
+    #     正是 docstring L68 说的"含子串变体"。新增旗标前必须复跑
+    #     `tests/test_fscan_integration.py::test_fscan_safe_profile_not_blocked`，
+    #     确认安全剖面（`-nobr -nopoc -noredis -np -nocolor -nopg -silent -f json`）
+    #     零误命中：实测参数文本里含 TMP_DIR 绝对路径
+    #     （`C:\Users\39624\AppData\Local\Temp\...`）也**不会**撞上 `-user`/`-local`
+    #     （子串要求连字符紧邻，路径里是 `\Users`/`\Local`）。
+    #   ⚠️ `-nobr`/`-nopoc`/`-noredis` 是**关闭**开关，不含任何黑名单子串，故安全剖面放行。
+    #     特别确认过 `-noredis` **不**包含 `-rs`（解析为 `-`+`n`+`o`+`redis`）。
+    "fscan": {
+        "op": "exploit_verify", "level": "read", "dual_use": True,
+        "params": (
+            # Redis 利用：写文件 / 写内容 / 写路径 / 执行命令
+            "-rwf", "-rwc", "-rwp", "-rs", "-rf",
+            "-rsh",                    # 反弹 shell
+            "-sc",                     # shellcode 加载
+            "-win-pe", "-persistence-file",   # 写入 PE / 持久化
+            "-keylog-output", "-local",       # 键盘记录（-local 启用本地插件）
+            "-fsh-port", "-start-socks5",     # 正向 shell / SOCKS5 服务
+            "-download-url", "-download-path",  # 载荷投放
+            "-hash",                   # pass-the-hash（含 -hashf）
+            "-user", "-pwd", "-upf", "-sshkey",  # 口令爆破输入（含 -usera/-userf/-pwda/-pwdf）
+            "-full", "-pocname", "-pocpath",     # POC 利用
+            "-dns",                    # DNS 外带日志
+        ),
+    },
     # Burp Intruder：对标记位逐 payload 主动发包（模糊测试即攻击流量）
     "burp_intruder": {"op": "exploit_verify", "level": "write", "dual_use": True},
     # commix（CMDi 二次对照，2026-10-05 补登记）：
