@@ -163,3 +163,26 @@ tools:
     timeout: 30
     output_format: text
     output_file: false
+
+  # ⚠️ 2026-10-09 新增：fscan 2.2.0（`thirdparty/fscan.exe`，8,540,160 B）。
+  # 用途：内网存活 / 端口 / **服务指纹**（`service`/`product`/`os`/`server`/`title`），
+  # 这正是手写 `modules/recon.py::banner_grab`（硬编码 13 个端口）做不到的部分。
+  #
+  # ⚠️ `default_args` 预置的是**只读安全剖面**，它是第二层保险：即使有调用方漏传，
+  #    fscan 也不会带影响性能力启动。三层防护缺一不可：
+  #      1) `modules/recon.py::PortScanner._scan_with_fscan` 显式传安全旗标；
+  #      2) 本文件的 `default_args`（`tool_registry.py:1038` 会把它们**前置**到调用方参数）；
+  #      3) `core/danger_guard.py` 的 24 项攻击旗标黑名单（`-rsh`/`-rwf`/`-sc`/`-pwd`/…）。
+  #    其中 `-nobr`(关口令爆破) `-nopoc`(关 POC 利用) `-noredis`(关 Redis 利用) `-np`(关 ping 前置)
+  #    是**去掉影响性能力**的开关，删掉任何一个都会让 fscan 重新具备攻击面。
+  #
+  # ⚠️ `output_format: json`：fscan 的 stdout 是 **JSONL**（每行一个对象），
+  #    `tool_registry.py:1084-1086` 已支持逐行解析；但**本平台自己的解析器读的是
+  #    `result["stdout"]` 原文**（`recon.py::PortScanner._fscan_records`），
+  #    不依赖 `result["output"]` —— 故此处取值不影响端口/服务解析结果。
+  fscan:
+    executable: fscan.exe
+    default_args: "-nobr -nopoc -noredis -np -nocolor -nopg -silent -f json"
+    timeout: 600
+    output_format: json
+    output_file: true
