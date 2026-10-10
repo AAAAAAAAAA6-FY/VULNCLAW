@@ -506,6 +506,72 @@ async def enrich_findings_with_intel(findings: List[Dict]) -> Dict:
     return stats
 
 
+async def collect_host_forensics_for_report(orch) -> Dict:
+    """P0-2 接线：报告相位**只读**采集本机主机侧时间线（Windows 事件日志 / Linux 认证日志）。
+
+    为什么接在这一层：与上面的 KEV/EPSS 回填**同一时点** —— 报告生成前是唯一的全局收口，
+    这里拿到的时间线随 report.json 一起落盘（键 `host_forensics`），复核方才能把
+    "目标侧结果"与"扫描期间主机侧发生了什么（登录/提权/建用户）"对上。
+    此前该采集器**包外零生产调用方**（孤岛：能力写好了但生产永远不跑），本条即为接线。
+
+    只读纪律（与 `modules/forensics/host_collector.py` 的红线一致，两处都有守卫）：
+      * 一律经 `run_tool('wevtutil')` 的 `qe` 只读查询采集，**不直连 subprocess**；
+      * 权限不足 / 工具缺失 / 日志不存在 ⇒ 采集器返回 **SKIPPED + 人话原因**，
+        本函数把 status/reason **照实**带进报告并显式记 warning —— 绝不静默消失、
+        绝不伪造事件（伪造的时间线比没有时间线更危险）；
+      * 任何异常都返回 SKIPPED 结构，**绝不影响出报告**（其余段落照常生成）。
+    """
+    skipped: Dict = {
+        "version": "host-timeline-1",
+        "scan_session_id": "",
+        "platform": "",
+        "status": "SKIPPED",
+        "reason": "",
+        "counts": {"events": 0},
+        "events": [],
+    }
+    try:
+        # 函数内导入：便于测试替换，也避免取证模块影响 report 相位的导入期。
+        from vulnclaw.modules.forensics.host_collector import collect_host_timeline
+    except Exception as exc:  # noqa: BLE001 - 采集模块不可导入绝不打断出报告
+        logger.warning(f"[取证] 主机时间线模块导入失败，本段按 SKIPPED 记录: {exc}")
+        skipped["reason"] = f"采集模块导入失败: {exc}"
+        return skipped
+
+    # v100 目前没有独立的 scan session id：用 "target@扫描开始时间戳" 作为会话标识，
+    # 同一目标多次扫描的时间线因此不会互相混淆（条目字段 `scan_session_id`）。
+    _target = str(getattr(orch, "target", "") or "unknown")
+    _since = int(float(getattr(orch, "_start_time", 0) or 0))
+    session_id = str(getattr(orch, "session_id", "") or "") or f"{_target}@{_since}"
+    skipped["scan_session_id"] = session_id
+
+    try:
+        timeline = await collect_host_timeline(session_id)
+    except Exception as exc:  # noqa: BLE001 - 采集异常绝不打断出报告
+        logger.warning(f"[取证] 主机时间线采集异常，本段按 SKIPPED 记录: {exc}")
+        skipped["reason"] = f"采集异常: {exc}"
+        return skipped
+
+    if not isinstance(timeline, dict):
+        logger.warning("[取证] 主机时间线返回非 dict，本段按 SKIPPED 记录")
+        skipped["reason"] = "采集器返回类型异常"
+        return skipped
+
+    if str(timeline.get("status") or "") == "OK":
+        logger.info(
+            f"🧾 [取证] 主机时间线已并入报告："
+            f"{int((timeline.get('counts') or {}).get('events') or 0)} 条事件"
+            f"（platform={timeline.get('platform')}）"
+        )
+    else:
+        # ⚠️ 不可用/无权限/无日志都必须**说出来**（不可用能力不得静默返空），
+        # 且 reason 原样进报告：复核方要能看出"这轮没采到、为什么"。
+        logger.warning(
+            f"🧾 [取证] 主机时间线 SKIPPED（照实并入报告）: {timeline.get('reason')}"
+        )
+    return timeline
+
+
 async def _generate_report(self) -> Dict:
     from vulnclaw.core.scanner import get_engine_inventory
 
@@ -576,6 +642,12 @@ async def _generate_report(self) -> Dict:
             f"🌐 [KEV] {intel_stats['kev_hits']} 条 finding 命中 CISA 已知被利用漏洞，"
             "已在报告内置顶"
         )
+
+    # ===== P0-2 主机侧取证（只读）时间线：与上面的情报回填同一时点收口 =====
+    # 采集器模块原本**包外零生产调用方**（孤岛）⇒ 这条调用是它唯一的生产入口；
+    # 只读 + 可降级（无权限/无日志 ⇒ SKIPPED + 原因），异常绝不影响出报告。
+    # 守卫：tests/test_forensics_collector.py::test_report_phase_is_a_real_production_call_site
+    host_forensics = await collect_host_forensics_for_report(self)
 
     # 轨道2 2.2: 双引擎交叉确认优先展示（严重度 → 交叉确认 → 置信度 → 原始顺序）
     # 轨道2 2.2 + D3: 实锤证据最高优先 → 严重度 → 交叉确认 → sigma → 置信度 → 原始顺序
@@ -770,6 +842,11 @@ async def _generate_report(self) -> Dict:
         # 2026-09-29：未覆盖面登记——"识别到但打不通/进不去"的业务面（含 401/403 缺会话、
         # 429 限流、5xx、无响应），避免复核方把"没测到"误读成"没问题"。
         "unreachable_business_surfaces": unreachable_surfaces,
+        # 2026-10-10（P0-2 接线）：主机侧取证**只读**时间线（本机 = 扫描器所在主机）。
+        # 采集走 `run_tool('wevtutil')` 的只读查询，绝不写盘/清日志；无权限/无日志时
+        # status=SKIPPED 且 reason 是人话原因（不伪造事件）。见
+        # `ai/v100/phases/phases_report.py::collect_host_forensics_for_report`。
+        "host_forensics": host_forensics,
         "sigma_stats": sigma_stats,
         # 2026-10-06（P0-3）：把编排层逐阶段耗时**写进报告**。
         # 之前它只落在 metrics_*.json（另一个文件）⇒ scan_runner 的阶段台账

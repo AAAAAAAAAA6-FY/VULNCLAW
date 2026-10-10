@@ -389,9 +389,11 @@ async def _collect_windows(*, session_id: str, limit: int) -> Dict[str, Any]:
     from vulnclaw.core.tool_registry import run_tool, tool_available
 
     if not tool_available("wevtutil"):
+        reason = "wevtutil 不可用（仅在 Windows 上存在）"
+        logger.warning(f"[取证] Windows 事件采集 SKIPPED: {reason}")
         return _timeline(
             session_id=session_id, platform="windows", status="SKIPPED", events=[],
-            reason="wevtutil 不可用（仅在 Windows 上存在）",
+            reason=reason,
         )
 
     args = build_wevtutil_args()
@@ -558,10 +560,18 @@ def timeline_to_playbooks(timeline: Dict[str, Any]) -> List[_TimelinePlaybook]:
 
 
 def ir_from_timeline(timeline: Dict[str, Any], target: str = "") -> Dict[str, Any]:
-    """**接线点**：时间线 → business IR（交给 `engines.playbook_ir`）。
+    """时间线 → business IR（交给 `engines.playbook_ir`）。
 
-    唯一调用 `playbooks_to_ir` 的地方；删掉这一行，`test_kev_epss` 之外的
+    **本模块内**的 `playbooks_to_ir` 调用点；`playbooks_to_ir` 在生产中另有真实
+    调用点（剧本线兜底 IR：`ai/v100/phases/phases_taskgen.py:300-303`），
+    故这里**不是**全仓唯一调用点（2026-10-10 更正）。
+
+    删掉本函数里那行 `return playbooks_to_ir(...)`，
     `tests/test_forensics_collector.py::test_timeline_reaches_playbook_ir` 必红。
+
+    诚实边界：本函数目前**只有测试消费**（生产链路由
+    `collect_host_timeline` → 报告相位 `phases_report.collect_host_forensics_for_report`
+    承担，见 `tests/test_forensics_collector.py::test_report_phase_is_a_real_production_call_site`）。
     任何异常都退回最小合法 IR（fail-closed，不阻断流水线）。
     """
     try:

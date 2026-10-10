@@ -10,7 +10,9 @@
 3. **无权限 / 文件缺失 ⇒ SKIPPED + 明确原因**，不抛；
 4. **坏数据容错**：空输出 / 非 XML / 半截 XML ⇒ 不抛；
 5. **接线**：时间线真的能被 ``playbook_ir`` 消费（删掉接线必红）；
-6. 模块内**不得直连 subprocess**（治理约定：直连会撞棘轮守卫，src 档 40 无余量）。
+6. 模块内**不得直连 subprocess**（治理约定：直连会撞棘轮守卫，src 档 40 无余量）；
+7. **生产接线**（2026-10-10 新增）：报告相位真的调用采集器（防"孤岛"回归），
+   且不可用/无权限的原因被**照实带出**、不被接线层吞掉。
 
 ⚠️ 诚实边界：本机是 Windows，``parse_wtmp`` 按 x86_64 glibc 的 384 字节布局解析，
 **没有真实 wtmp 可供验证**，这里只用合成记录覆盖（见该用例 docstring）。
@@ -347,3 +349,102 @@ def test_module_uses_run_tool_not_subprocess():
 
     assert not offenders, f"取证采集必须走 run_tool，不许直连 subprocess：{offenders}"
     assert "run_tool(" in src, "采集必须经 run_tool（治理网只挂在它上面）"
+
+
+# ============================================================
+# 8. 生产调用点（防"孤岛"回归）—— 2026-10-10 新增
+# ============================================================
+def test_report_phase_is_a_real_production_call_site():
+    """**生产接线守卫**：报告相位必须真的调用主机取证采集器。
+
+    事故（2026-10-10 复核）：该模块此前**包外零生产调用方** ——
+    `collect_host_timeline` / `ir_from_timeline` 的命中全部落在自身包内
+    （`forensics/__init__.py` 的转发 + 自身定义/文档 + **本测试文件**）⇒
+    采集器是"孤岛"：能力写好了，但生产链路上永远不跑（测试全绿也没用）。
+    本用例把"报告相位必须调用它"钉死，防止再退回孤岛。
+
+    口径（AST，不看文本）：只认**真的调用**，注释/docstring 里提到不算 ——
+    本文件已有一条"把文档当代码"的翻车记录（见上面那条用例的 docstring）。
+    """
+    import ast
+    from pathlib import Path
+
+    from vulnclaw.ai.v100.phases import phases_report as pr
+
+    src = Path(pr.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    calls = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        name = fn.id if isinstance(fn, ast.Name) else (
+            fn.attr if isinstance(fn, ast.Attribute) else "")
+        if name in ("collect_host_timeline", "collect_host_forensics_for_report"):
+            calls.append(f"{name}@{node.lineno}")
+
+    assert calls, (
+        "报告相位没有真的调用主机取证采集器 ⇒ 模块又变回孤岛"
+        "（包外零生产调用方，能力永远不生效）"
+    )
+    assert any(c.startswith("collect_host_timeline") for c in calls), (
+        f"报告相位没有直接引用 collect_host_timeline，命中={calls}"
+    )
+
+    # 必须挂在报告相位主入口 `_generate_report` 的**可达路径**上：
+    # 只挂在某个从不被调用的辅助函数里，等于没接线。
+    report_fn = next(
+        (n for n in tree.body
+         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+         and n.name == "_generate_report"),
+        None,
+    )
+    assert report_fn is not None, "报告相位主入口 `_generate_report` 不见了"
+    called_inside = {
+        (n.func.id if isinstance(n.func, ast.Name) else getattr(n.func, "attr", ""))
+        for n in ast.walk(report_fn) if isinstance(n, ast.Call)
+    }
+    assert "collect_host_forensics_for_report" in called_inside, (
+        "接线函数没有被 `_generate_report` 调用 ⇒ 报告相位不会采集主机时间线"
+    )
+
+
+def test_report_wiring_surfaces_timeline_and_never_swallows(monkeypatch):
+    """运行时：报告相位取时间线 —— OK 原样带上，**SKIPPED 也照实带上原因**。
+
+    不可用/无权限时必须"说出来"而不是静默返空（口径与
+    `tests/test_env_selfcheck.py::test_unavailable_capability_never_returns_silently`
+    一致；这里把"报告相位这一层会不会吞掉原因"也钉死）。
+    """
+    import asyncio
+    from types import SimpleNamespace
+
+    from vulnclaw.ai.v100.phases import phases_report as pr
+    from vulnclaw.modules.forensics import host_collector as hc
+
+    seen_sessions: list = []
+
+    async def _skip(session_id, **_kw):
+        seen_sessions.append(session_id)
+        return {
+            "version": hc.TIMELINE_VERSION, "scan_session_id": session_id,
+            "platform": "windows", "status": "SKIPPED",
+            "reason": "需要管理员权限读取 Security 日志（当前权限不足）",
+            "counts": {"events": 0}, "events": [],
+        }
+
+    # 打桩打在 host_collector 模块属性上：接线函数是**调用期** from-import，
+    # 因此替换能生效（若改成模块顶层 import，这条会红 —— 那正是我们要的灵敏度）。
+    monkeypatch.setattr(hc, "collect_host_timeline", _skip)
+
+    orch = SimpleNamespace(target="http://t.example.com", _start_time=1750000000.0)
+    timeline = asyncio.run(pr.collect_host_forensics_for_report(orch))
+
+    assert seen_sessions == ["http://t.example.com@1750000000"], (
+        f"报告相位没有用扫描会话标识调用采集器，实际={seen_sessions}"
+    )
+    assert timeline.get("status") == "SKIPPED", timeline
+    assert "权限" in str(timeline.get("reason") or ""), (
+        f"不可用原因被接线层吞掉了（复核方看不出为什么没采到）: {timeline}"
+    )
+    assert timeline.get("events") == [], "无权限时不得产出任何（伪造的）事件"

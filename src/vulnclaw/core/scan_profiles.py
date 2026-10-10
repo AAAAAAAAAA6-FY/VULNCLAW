@@ -55,6 +55,15 @@ PRIORITY_P1: Tuple[str, ...] = (
     "cors", "open_redirect", "info_leak", "api_security",
     "mass_assignment", "auth_enumeration", "idor_dual_session",
     "security_headers", "backup_file_leak", "source_code_leak",
+    # 2026-10-10：钓鱼域名仿冒判定（`engines/phishing_domain_engine.py`）。
+    # 登记进 P1 是**接线必需**，不是"顺手加一项"：
+    #   ① `phases_taskgen` 的**目标级**池同样受模式白名单约束
+    #      （`engine_allowlist_for(self)` 会裁掉 `profile.engines` 之外的全局引擎）；
+    #   ② `apply_budget` 的裁减顺序是「低优先级 → 高成本 → 名称字典序」——
+    #      未登记 = `engine_priority()==0` ⇒ **第一个被预算裁掉**。
+    # 反过来说：本行删掉 ⇒ 引擎在启用档位时零调度（测试会红，见
+    # tests/test_phishing_domain.py 的档位可见性用例）。
+    "phishing_domain",
 )
 
 _P0_SET = frozenset(PRIORITY_P0)

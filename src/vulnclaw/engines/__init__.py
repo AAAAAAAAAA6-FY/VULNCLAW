@@ -73,6 +73,12 @@ from .state_chain import StateChainEngine
 from .stored_tracker import StoredPayloadTrackerEngine
 from .parsing_shadow import ParsingShadowEngine
 from .symbolic_engine import SymbolicLogicEngine
+# 2026-10-10：钓鱼域名仿冒判定（同形字 / punycode / 打字错误）的**生产接线**。
+# 该能力此前是"模块是孤岛"：`core/phishing_domain.py` + `core/data/phishing_brands.yaml`
+# 判定逻辑与数据都齐全，却**全仓零 import**。本引擎是它唯一的调用点（纯离线 Unicode
+# 运算、零网络），静态登记在 `phases_taskgen.global_engines`（目标级调度）。
+# 与上面同理：不在此 import 就不会进 ENGINE_REGISTRY ⇒ 调度层按 name 取不到类。
+from .phishing_domain_engine import PhishingDomainEngine  # noqa: F401
 
 __all__ = [
     "BaseEngine",
@@ -162,6 +168,7 @@ __all__ = [
     "REStaticEngine",
     "MobileStaticEngine",
     "ADEnumEngine",
+    "PhishingDomainEngine",
 ]
 
 # ⚠️ 本段 import 是**注册必需**，不是"未使用"：下方 ENGINE_REGISTRY 由 globals() 汇总，

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ast
 import socket
 import sys
@@ -35,6 +36,8 @@ from vulnclaw.core.phishing_domain import (
     normalize_domain,
     to_ace,
 )
+from vulnclaw.engines import ENGINE_REGISTRY
+from vulnclaw.engines import phishing_domain_engine as pde
 
 MODULE_PATH = Path(pd.__file__)
 DATA_PATH = MODULE_PATH.parent / "data" / "phishing_brands.yaml"
@@ -600,3 +603,207 @@ def test_custom_brands_parameter():
     assert detect_impersonation("amazom.com", brands=["google"]) == []
     assert detect_impersonation("amazom.com", brands=[]) == []
     assert detect_impersonation("amazom.com", brands=None)
+
+
+# =============================================================================
+# 闸门 7：生产接线 —— "模块是孤岛" 的回归钉（2026-10-10）
+#
+# 背景：`core/phishing_domain.py` 判定逻辑齐全、数据文件齐全，但**全仓零 import**
+# （AST 实测）—— 单元级的 6 组闸门全绿，生产上一行都不会跑。修法是给它接上
+# **一条真实调度链**：
+#
+#   phases_taskgen `global_engines`（静态池）
+#     -> 发 {"type": "global_scan", "engine": "phishing_domain"}
+#     -> phases_executor `_execute_global_scan`
+#     -> `engine.scan(target, session, **kwargs)`   <- engines/phishing_domain_engine.py
+#
+# 下面把接线上的**四个独立必须条件**分别钉住（缺任何一个都变红，且不是靠
+# 文本子串匹配 —— 池成员一律用 AST 读，不做字符串搜）：
+#   ① 类进 `ENGINE_REGISTRY`（`engines/__init__.py` 不 import = 不存在）；
+#   ② 静态落进 `global_engines`（否则只靠运行时兜底，兜底被 except 吞掉即静默不调度）；
+#   ③ 登记进 `scan_profiles`（否则档位白名单裁掉它 / 预算第一个裁掉它）；
+#   ④ 真跑一次 `scan()` 必须产出**带码点证据**的 finding，且**一次都不碰 session**。
+#
+# ⛔ 反面教材（本仓库反复出现、这里刻意避开）：只塞 `__all__`（转发不是调用）、
+#    `if False:`、造一个"只有测试会调"的函数。本文件从不直接依赖 `__all__`，
+#    而是断言注册表 + 静态池 + 档位三者都对得上。
+# =============================================================================
+
+ENGINE_NAME = "phishing_domain"
+FINDING_PREFIX = "钓鱼域名仿冒"
+_TASKGEN_PATH = (
+    Path(__file__).resolve().parents[1] / "src" / "vulnclaw" / "ai" / "v100"
+    / "phases" / "phases_taskgen.py"
+)
+
+
+def _taskgen_static_pool(name):
+    """用 AST 读出 `phases_taskgen` 里某个静态调度池的字符串成员。"""
+    tree = ast.parse(_TASKGEN_PATH.read_text(encoding="utf-8", errors="replace"))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        if getattr(node.targets[0], "id", None) != name:
+            continue
+        if isinstance(node.value, (ast.List, ast.Tuple, ast.Set)):
+            return {e.value for e in node.value.elts if isinstance(e, ast.Constant)}
+    return set()
+
+
+def _engine_scan(target, session=None):
+    return asyncio.run(pde.PhishingDomainEngine().scan(target, session))
+
+
+# ---- ① 注册表 ----
+def test_engine_is_registered_in_registry():
+    assert ENGINE_NAME in ENGINE_REGISTRY, (
+        "phishing_domain 不在 ENGINE_REGISTRY 里 —— `engines/__init__.py` 不 import "
+        "就等于不存在（注册表由 globals() 汇总本文件 import 过的类）"
+    )
+    assert ENGINE_REGISTRY[ENGINE_NAME] is pde.PhishingDomainEngine
+    assert pde.PhishingDomainEngine.name == ENGINE_NAME
+    assert pde.PhishingDomainEngine.requires_artifact is False, (
+        "本引擎吃扫描 target（主机名），是**目标型**引擎；误置 True 会把它踢出兜底池"
+    )
+
+
+# ---- ② 目标级静态池 ----
+def test_engine_is_statically_scheduled_and_not_orphaned():
+    glob = _taskgen_static_pool("global_engines")
+    known = _taskgen_static_pool("_known_unscheduled")
+    assert glob, "前置条件失效：AST 读不出 global_engines（口径变了？）"
+    assert ENGINE_NAME in glob, (
+        "phishing_domain 未静态进入目标级池 ⇒ 只靠运行时兜底（兜底被 except 吞掉"
+        "即静默不调度）—— 这正是「注册 ≠ 接线」的复发形态"
+    )
+    assert ENGINE_NAME not in known, "本引擎有真实调用点，不属于「有意不独立调度」"
+
+
+# ---- ③ 档位可见性 ----
+def test_engine_is_registered_in_a_scan_profile():
+    from vulnclaw.core.scan_profiles import PROFILES, engine_priority
+
+    assert engine_priority(ENGINE_NAME) == 1, (
+        "未登记优先级的引擎 = 0，`apply_budget` 会按「低优先级优先」**第一个裁掉它**"
+    )
+    # 反向对照：未登记的名字确实是 0（证明上面的 1 来自真实登记而不是函数恒真）
+    assert engine_priority("__definitely_not_a_registered_engine__") == 0
+
+    visible = sorted(p.name for p in PROFILES.values() if ENGINE_NAME in p.engines)
+    assert visible, (
+        "没有任何档位的 engines 清单包含 phishing_domain ⇒ 一旦启用档位，"
+        "`engine_allowlist_for` 就会把它从目标级池里裁掉（= 零调度）"
+    )
+    assert "standard" in visible
+
+
+# ---- ④ 真跑一次 scan ----
+def test_engine_scan_reports_impersonation_with_codepoint_evidence():
+    target = "https://" + HOMOGLYPH_PAYPAL + "/login?next=/home"
+    findings = _engine_scan(target)
+    assert findings, "引擎对已知同形字域名零产出（接线没生效 或 引擎判错了）"
+
+    hit = next((f for f in findings if f["match_kind"] == "homoglyph"), None)
+    assert hit is not None, [f["type"] for f in findings]
+    assert hit["type"] == "%s-homoglyph-paypal" % FINDING_PREFIX
+    assert hit["parameter"] == "paypal"
+    assert hit["url"] == target
+    assert hit["severity"] == "High"
+    assert hit["confidence"] == "high"
+    # 闸门 2 在引擎出口处同样成立：evidence 必须写清"哪个码点换成哪个码点"
+    assert "U+0440" in hit["evidence"] and "U+0070" in hit["evidence"]
+    assert "-> U+0070 LATIN SMALL LETTER P" in hit["evidence"]
+    assert hit["substitutions"], "结构化替换明细被引擎丢了"
+
+
+@pytest.mark.parametrize("domain,kind,brand,label,distance", ALL_POSITIVE_CASES)
+def test_engine_findings_always_carry_codepoint_evidence(domain, kind, brand, label, distance):
+    """复用本文件既有的三大类正样例：**经引擎出口**仍必须带 U+ 码点证据。"""
+    findings = _engine_scan("https://" + domain + "/")
+    assert findings, "引擎对已知仿冒域名零产出: %s" % domain
+    matched = [f for f in findings if f["match_kind"] == kind and f["parameter"] == brand]
+    assert matched, "引擎产出里没有 %s/%s：%r" % (kind, brand, [f["type"] for f in findings])
+    for f in matched:
+        assert f["type"] == "%s-%s-%s" % (FINDING_PREFIX, kind, brand)
+        assert "U+" in str(f["evidence"]), "evidence 里没有码点级证据: %r" % f["evidence"]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://paypal.com/",
+        "https://www.google.com/search?q=x",
+        "http://example.com/",
+        "https://127.0.0.1:8443/admin",   # IP 不是域名
+        "",
+        None,
+    ],
+)
+def test_engine_scan_no_finding_on_genuine_or_bad_target(target):
+    assert _engine_scan(target) == []
+
+
+def test_engine_check_is_an_inert_stub():
+    """scan 型引擎的契约：`check()` 必须是协程且恒返回 None（不产出、不发请求）。"""
+    assert asyncio.iscoroutinefunction(pde.PhishingDomainEngine.check)
+    assert asyncio.run(
+        pde.PhishingDomainEngine().check("https://x.test/", "q", (200, "", {}), "", None)
+    ) is None
+
+
+def test_engine_scan_never_uses_session_or_network(monkeypatch):
+    """运行期闸门：`session` 一次都不许碰，socket / DNS 一次都不许调。
+
+    这是本能力最硬的一条：判定**只做字符串/Unicode 运算**。
+    """
+    def _blocked(*_args, **_kwargs):
+        raise AssertionError("守卫：判定期间不得发起任何网络/解析调用")
+
+    class _ExplodingSession:
+        def __getattr__(self, name):
+            raise AssertionError(
+                "守卫：引擎触碰了 session.%s —— 本引擎零请求，session 只是契约形参" % name
+            )
+
+    # ⚠️ 事件循环**必须先于封网建立**。踩过的坑（两次实测）：
+    #   CPython 在 Windows 上建 ProactorEventLoop 时自己会用 `socket.socketpair()`
+    #   造 self-pipe，而其回退实现内部就要调 `socket()` 与 `connect()`；
+    #   先封网再 `asyncio.run()`，炸的是守卫自己（报"判定期间不得发起网络调用"），
+    #   与引擎毫无关系 —— 那是**假阳性**，不是证据。
+    loop = asyncio.new_event_loop()
+    try:
+        # 封的是**真正出网 / 域名解析**的入口（构造与 close 留给事件循环自用）
+        monkeypatch.setattr(socket.socket, "connect", _blocked)
+        monkeypatch.setattr(socket.socket, "connect_ex", _blocked)
+        monkeypatch.setattr(socket, "create_connection", _blocked)
+        monkeypatch.setattr(socket, "getaddrinfo", _blocked)
+        monkeypatch.setattr(socket, "gethostbyname", _blocked)
+        monkeypatch.setattr(socket, "gethostbyname_ex", _blocked)
+        monkeypatch.setattr(
+            sys, "meta_path",
+            [_NetworkImportGuard(FORBIDDEN_NETWORK_IMPORTS)] + list(sys.meta_path),
+        )
+        findings = loop.run_until_complete(
+            pde.PhishingDomainEngine().scan(
+                "https://" + HOMOGLYPH_PAYPAL + "/login", _ExplodingSession()
+            )
+        )
+    finally:
+        loop.close()
+
+    assert findings, "前置条件失效：该域名本应命中（否则这条守卫什么都没测）"
+
+
+def test_engine_module_has_no_network_imports():
+    """源码闸门：引擎模块的 import 清单里不得出现任何网络库（AST 口径）。"""
+    engine_path = Path(pde.__file__)
+    assert engine_path.is_file(), "引擎模块路径取不到: %s" % engine_path
+    imported = _collect_imports(engine_path)
+    offenders = sorted(FORBIDDEN_NETWORK_IMPORTS & imported)
+    assert offenders == [], "引擎模块 import 了网络库: %s" % offenders
+    # 反向自检：采集器与模块本身都真的被读到了
+    assert {"unicodedata"} <= imported
+    assert "vulnclaw.core.phishing_domain" in imported, (
+        "引擎必须真的 import 判定模块（否则就是又一个孤岛）"
+    )
+

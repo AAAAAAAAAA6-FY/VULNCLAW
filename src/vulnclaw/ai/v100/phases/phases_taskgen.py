@@ -1722,6 +1722,13 @@ async def _generate_tasks(self):
         # `authorities=_scan_authorized_hosts(self)`（实测 40/40 全局引擎 scan 均有
         # `**kwargs`，补传零风险）。⇒ 到此它才**真能被调度且真有授权输入**。
         "ad_enum",
+        # 2026-10-10 新增：钓鱼域名仿冒判定（同形字 / punycode / 打字错误）。
+        # **目标型**引擎（吃扫描 target 的主机名，`requires_artifact` 保持默认 False）
+        # ⇒ 目标级调度正确。它是对 `core/phishing_domain.py` 的生产接线 ——
+        # 该模块判定逻辑与数据齐全却**全仓零 import**（"模块是孤岛"），本行是它的
+        # 第一条、也是唯一一条调度入口（`_execute_global_scan` → `engine.scan`）。
+        # ⛔ 纯离线 Unicode 运算：不发 DNS/HTTP、不使用传入的 session。
+        "phishing_domain",
     ]
     # P0-3：可达性自检——以 scanner 实际加载的引擎集（_ENGINE_MAP，按 name 索引）为权威，
     # 未进入任一调度池（engine_priority 参数级 / global_engines 目标级）者自动兜底入
