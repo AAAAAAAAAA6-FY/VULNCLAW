@@ -463,6 +463,11 @@ class Settings(BaseSettings):
     censys_api_id: str = Field("", alias="CENSYS_API_ID")
     censys_api_secret: str = Field("", alias="CENSYS_API_SECRET")
     intel_timeout: int = Field(15, alias="INTEL_TIMEOUT")
+    # P0-4 FOFA 资产测绘（本项目无账号时**干净跳过**，不抛异常）。
+    # 消费点：src/vulnclaw/modules/intelligence/fofa_client.py（FofaClient.__init__ 读这两个）
+    # —— 声明与消费必须同时在位，否则 tests/test_core_imports.py:467 的死配置守卫报红。
+    fofa_email: str = Field("", alias="FOFA_EMAIL")
+    fofa_key: str = Field("", alias="FOFA_KEY")
     # P4-2 Metasploit RPC
     msf_rpc_host: str = Field("127.0.0.1", alias="MSF_RPC_HOST")
     msf_rpc_port: int = Field(55552, alias="MSF_RPC_PORT")
