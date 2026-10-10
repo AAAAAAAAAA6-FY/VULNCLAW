@@ -389,6 +389,9 @@ _GOVERNED_NOT_IN_RUNTIME_MANIFESTS = {
     "amass": "已声明且二进制可执行（--probe 实测 EXECUTABLE），但尚无调用点（待接线）",
     "commix": "交叉验证层（cross_verify.py::_run_commix）经 run_tool('commix') 直调；"
               "二进制未安装（Python 脚本型），fail-open 跳过",
+    "wevtutil": "P0-2 主机取证：Windows 系统自带（System32，不在 thirdparty/），"
+                "由 modules/forensics/host_collector.py 经 run_tool('wevtutil') 直调；"
+                "参数（qe/.../f:xml）在 build_wevtutil_args 内完整构造，故无需 tools.yaml 配置",
 }
 
 # AI 可调用（ai/tools.py specs）但参数不在 tools.yaml/tools_auto 的 —— 参数自足构造。

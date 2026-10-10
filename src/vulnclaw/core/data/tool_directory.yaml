@@ -204,6 +204,13 @@ tools:
     ver: "1.0.1"          # 与 core/utils.py::_TOOLS 下载条目一致（本例为下载安装）
     # 实测可用（thirdparty/waybackrobots.exe）。用途：Wayback 历史 robots.txt 路径提取
     # （recon._fetch_robots_paths）。⚠️ 依赖 web.archive.org，本机不可达时会静默返回空。
+  wevtutil:
+    capability: host_forensics
+    danger: safe
+    # P0-2 主机侧取证：Windows 系统自带（System32），**不做版本钉定**（系统组件随 OS 升级）。
+    # 调用点：modules/forensics/host_collector.py（只读 `qe` 查询；变更类子命令被
+    # guard_readonly_args 直接拒绝，见该模块红线 1）。
+    # ⚠️ Security 日志需要管理员权限：普通权限下采集器降级为 SKIPPED 并说明原因。
 
 # 能力级降级链：candidates 按序尝试（缺失/不健康自动跳过）；
 # 全部不可用时落 builtin_fallback（纯内置实现，永远在线）。
@@ -214,6 +221,12 @@ tools:
 #   ② 调用旗标与该工具 `-h` 实际输出一致 ③ 结果解析对得上该工具真实输出结构。
 #   回归测试见 tests/test_tool_wiring_regressions.py。
 capabilities:
+  # 主机侧取证（P0-2）：**单一系统工具、无降级链** —— wevtutil 是 Windows 自带的
+  # 事件日志查询器，不存在替代品；拿不到（非 Windows / 无 wevtutil）时采集器
+  # 直接 SKIPPED 并写明原因，而不是悄悄给个空时间线。
+  host_forensics:
+    candidates: [wevtutil]
+    builtin_fallback: none
   # 交叉验证层（cross_verify.py 的 CMDi 开源二次对照）；commix 未安装时
   # raise 不了降级——该层本身 fail-open（工具缺失/失败一律保留引擎原判定）。
   cross_check:
