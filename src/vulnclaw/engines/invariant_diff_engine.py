@@ -23,6 +23,7 @@ import re
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from typing import Dict, List, Optional
 
+from vulnclaw.core.cvss import cvss_v31_base
 from vulnclaw.core.logger import logger
 
 # 动作语义 hint 词（路径命中即视为可疑业务端点；中英双语，与 _collect_write_candidates 风格一致）
@@ -199,6 +200,10 @@ class InvariantDiffEngine:
         top = max(results, key=lambda r: _SEV.get(r["severity"], 1))
         kinds = ",".join(r["kind"] for r in results)
         desc = "；".join(r["evidence"] for r in results)
+        # CVSS 向量 → 基础分：**向量与分数同源**（同一个局部变量），不会各算各的。
+        # 字段名用 `cvss_score`：`cvss` 键在本仓已被重载为**向量串**
+        # （deep_chimera 等引擎又把它当 float 用）⇒ 不能改名、也不能覆盖。
+        cvss_vector = self._cvss(top["severity"], kinds)
         return {
             "url": url,
             "type": "业务逻辑不变量违反（差分证实）",
@@ -212,7 +217,8 @@ class InvariantDiffEngine:
             "ai_verdict": "待验证",
             "confidence": "medium",
             "method": "invariant_diff",
-            "cvss": self._cvss(top["severity"], kinds),
+            "cvss": cvss_vector,
+            "cvss_score": cvss_v31_base(cvss_vector)[0],
             "remediation": "服务端对关键业务动作强制校验不变量（凭据属主绑定/金额非负/幂等键/状态机前置条件）",
             "recommendation": "按资源属主与流程前置条件做强校验；关键动作加幂等键；资金类动作拒绝负数",
         }

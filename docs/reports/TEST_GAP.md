@@ -5,8 +5,8 @@
 > 引擎覆盖 = 引擎注册名是否在任何测试文件中被提到（粗略但足以定位 gap）。
 > 注意：这里统计静态引擎定义；继承名称、模块常量名称或动态注册可能不在 静态表中。运行时实例化/启用数量以扫描报告的 `engine_inventory` 为准。
 
-- 测试文件：**246** 个
-- 测试函数：**3733** 个
+- 测试文件：**250** 个
+- 测试函数：**3815** 个
 - 引擎总数：**90** ｜ 有测试提及：**90** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**87** 个引擎的**类名出现**在「名含 `_deep_` 且正文含evidence/payload 字样」的**测试函数**源码里 —— ⚠️ **这是存在性/文本口径，不等于断言有效**：类名出现在 import 或任意一行即可计入，「断言是否真的校验了该引擎」**本脚本不检查**。2026-10-05 修正：只认 `test*` 函数（helper 不再算深度测试）、判定改用 AST 反解文本（注释不再计入）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 
@@ -47,6 +47,7 @@
 | test_engine_adversarial.py | 44 |
 | test_unit_recon.py | 44 |
 | test_optimization_c1_c2_c3.py | 42 |
+| test_kev_epss.py | 41 |
 | test_tool_wiring_regressions.py | 41 |
 | test_sp20_master.py | 36 |
 | test_ad_enum_guard.py | 35 |
@@ -118,6 +119,7 @@
 | test_asset_profile_incremental.py | 15 |
 | test_batch1_disclosure_guards.py | 15 |
 | test_danger_guard.py | 15 |
+| test_forensics_collector.py | 15 |
 | test_metamorphic_engines.py | 15 |
 | test_oob_multiprotocol.py | 15 |
 | test_sequence_engines.py | 15 |
@@ -126,6 +128,7 @@
 | test_tool_integration_gaps.py | 15 |
 | test_biz_oracle.py | 14 |
 | test_component_osv_ingest.py | 14 |
+| test_cvss.py | 14 |
 | test_dataset_metrics.py | 14 |
 | test_oob_interactsh_offline.py | 14 |
 | test_p3_gaps.py | 14 |
@@ -145,6 +148,7 @@
 | test_ssrf_metadata_endpoints.py | 13 |
 | test_stored_tracker.py | 13 |
 | test_unit_rate_limiter.py | 13 |
+| test_fofa_client.py | 12 |
 | test_oob_evidence.py | 12 |
 | test_phase_binding.py | 12 |
 | test_plugin_market.py | 12 |

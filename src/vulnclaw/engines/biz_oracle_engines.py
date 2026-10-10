@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from vulnclaw.core.biz_oracle.diff_oracle import dual_session_probe, oracle_verdict
 from vulnclaw.core.biz_oracle.identity_matrix import IdentityMatrix
+from vulnclaw.core.cvss import cvss_v31_base
 from vulnclaw.core.logger import logger  # noqa: F401
 from vulnclaw.core.settings import settings
 from vulnclaw.engines.auth_engines import IDOREngine
@@ -105,6 +106,11 @@ class DualSessionOracleEngine(BaseEngine):
         diff = dict(proof_sig)
         diff["anon"] = anon
 
+        # CVSS 向量 → 基础分：向量与分数**同源**（同一个局部变量），不会各算各的。
+        # 字段名用 `cvss_score`：`cvss` 键在本仓已被重载为**向量串**，不能改名/覆盖。
+        cvss_vector = ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N" if anon
+                       else "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N")
+
         finding = {
             "url": leak_url,
             "parameter": param,
@@ -129,8 +135,8 @@ class DualSessionOracleEngine(BaseEngine):
             "recommendation": "对 id 类参数做属主校验；改用不可预测对象引用（UUId/带签名的引用）；记录两次身份的访问审计",
             "ai_verdict": "待验证",
             "confidence": "high" if b_private else "medium",
-            "cvss": ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N" if anon
-                     else "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"),
+            "cvss": cvss_vector,
+            "cvss_score": cvss_v31_base(cvss_vector)[0],
             "method": "idor_dual_session",
             "anonymity": "anonymous" if anon else "second_account",
             "oracle_diff": diff,

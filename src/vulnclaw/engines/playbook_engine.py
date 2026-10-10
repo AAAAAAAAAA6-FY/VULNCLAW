@@ -28,6 +28,7 @@ import uuid
 from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
+from vulnclaw.core.cvss import cvss_v31_base
 from vulnclaw.core.logger import logger
 from vulnclaw.engines.invariant_diff_engine import InvariantDiffEngine
 
@@ -529,6 +530,9 @@ class PlaybookEngine:
             {"family": "playbook", "kind": r.get("kind", book.invariant),
              "marker": r.get("marker", "")} for r in results
         ]
+        # CVSS 向量 → 基础分：向量与分数**同源**（同一个局部变量）。
+        # 字段名用 `cvss_score`：`cvss` 键在本仓已被重载为**向量串**，不能改名/覆盖。
+        cvss_vector = self._cvss(top.get("severity", "Medium"), kinds)
         return {
             "url": results[0].get("url", ""),
             "type": "业务逻辑不变量违反（剧本差分证实）",
@@ -552,7 +556,8 @@ class PlaybookEngine:
                 "n_actions": len(book.actions),
                 "n_violations": len(results),
             },
-            "cvss": self._cvss(top.get("severity", "Medium"), kinds),
+            "cvss": cvss_vector,
+            "cvss_score": cvss_v31_base(cvss_vector)[0],
             "remediation": "服务端对关键业务动作强制校验不变量（凭据属主绑定/金额非负/幂等键/状态机前置条件）",
             "recommendation": "按资源属主与流程前置条件做强校验；关键动作加幂等键；资金类动作拒绝非正值",
         }
