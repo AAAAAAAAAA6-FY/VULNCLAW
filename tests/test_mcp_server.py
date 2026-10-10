@@ -757,8 +757,31 @@ class _FakeStdio:
 
 
 def _handler_class_ast() -> ast.Module:
-    """MCPJsonRpcHandler 的语法树（含 _register_tools / _handle_tools_call / 各 _tool_*）。"""
-    return ast.parse(inspect.getsource(MCPJsonRpcHandler))
+    """MCPJsonRpcHandler 的语法树（含 _register_tools / _handle_tools_call / 各 _tool_*）。
+
+    ⚠️ 为什么要校验身份（2026-10-10 实测）：`inspect.getsource` 是按行号从
+    **当前磁盘文件**（linecache）切片、**不是** import 时的模块快照 ⇒ 源码正在
+    被编辑时可能切出错位片段。那次错位恰好语法非法（`IndentationError`，响亮地
+    失败），但同一次错位完全可能切出一段**语法合法却属于别的类**的代码 ——
+    那样 `_dispatch_map` 会**安静地对着错误对象断言 ⇒ 假绿**。这次只是运气好。
+    """
+    src = inspect.getsource(MCPJsonRpcHandler)
+    # ① 切片首行必须就是类定义行（排除"切到半截 / 切到别处"）
+    first = (src.splitlines() or [""])[0]
+    if not first.startswith("class MCPJsonRpcHandler"):
+        raise AssertionError(
+            f"inspect.getsource 切出的首行不是类定义（源码在 import 后被改过？）：{first!r}"
+        )
+    # ② 语法树里必须真的有这个类（排除"语法合法但是别的类"）
+    tree = ast.parse(src)
+    if not any(
+        isinstance(node, ast.ClassDef) and node.name == "MCPJsonRpcHandler"
+        for node in tree.body
+    ):
+        raise AssertionError(
+            "语法树里没有 MCPJsonRpcHandler —— 守卫会对着错误对象断言（假绿），已拦下"
+        )
+    return tree
 
 
 def _dispatch_map(tree: ast.Module) -> dict:
