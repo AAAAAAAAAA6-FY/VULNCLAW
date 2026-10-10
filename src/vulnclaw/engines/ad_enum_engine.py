@@ -262,7 +262,7 @@ class ADEnumEngine(BaseEngine):
         if kind == "users":
             reasons = []
             uac = self._uac_of(data)
-            if uac & 2:
+            if uac & _UAC_ACCOUNTDISABLE:
                 reasons.append("account disabled")
             if uac & _UAC_DONT_REQ_PREAUTH:
                 reasons.append("DONT_REQ_PREAUTH / AS-REP roastable")
