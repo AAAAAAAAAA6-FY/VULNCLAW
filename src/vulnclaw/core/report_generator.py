@@ -576,12 +576,69 @@ def normalize_severity(value) -> str:
     key = str(value or "").strip().lower()
     return SEVERITY_CANON.get(key, "Info")
 
+def _numeric_cvss(v: Dict) -> float:
+    """取 finding 的**数值型** CVSS 分数（口径见下）。
+
+    为什么不能只看 `cvss`：本仓库的 `cvss` 键**已被重载为向量字符串**
+    （多个引擎往里写 `"CVSS:3.1/AV:N/..."`），而 `float("CVSS:3.1/...")` 会抛
+    ValueError 并被静默吞掉 ⇒ 次级排序恒为 0、分数对顺序**完全没有影响**。
+    2026-10-10 复核实测：两条同为 High、cvss 分别 9.8 与 5.4，过 `normalize_vulns` 顺序不变。
+
+    取值优先级（**不静默**：认不出来的情况会记 debug 日志）：
+      1) `cvss_score`（2026-10-10 新增的**数值**字段，三个引擎已接线）
+      2) `cvss` 本身能直接转 float（历史数据里有这种）
+      3) `cvss` 是 `CVSS:` 向量串 ⇒ 交给 `core.cvss` 解析
+      4) 都没有 / 都认不出 ⇒ 0.0
+    """
+    for key in ("cvss_score", "cvss_base_score"):
+        raw = v.get(key)
+        if raw is None or raw == "":
+            continue
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            logger.debug(f"[报告] {key} 不是数值（{raw!r}），继续看下一个字段")
+    raw = v.get("cvss")
+    if raw is None or raw == "":
+        return 0.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        pass
+    text = str(raw).strip()
+    if text.upper().startswith("CVSS:"):
+        try:
+            from vulnclaw.core.cvss import cvss_v31_base
+            return float(cvss_v31_base(text)[0] or 0.0)
+        except Exception as exc:  # noqa: BLE001 - 算不出分数不该影响渲染
+            logger.debug(f"[报告] cvss 向量串解析失败（{text!r}）: {exc}")
+    else:
+        logger.debug(f"[报告] cvss 既不是数值也不是向量串：{text!r}")
+    return 0.0
+
+
+def _kev_rank(v: Dict) -> int:
+    """KEV 命中返回 0（排最前），否则 1。
+
+    CISA KEV 的含义是"该漏洞**已被真实攻击者利用过**"，这比"严重度高"更能决定
+    处置顺序，因此作为排序的**第一优先级**。
+    （字段由 `ai/v100/phases/phases_report.enrich_findings_with_intel` 回填。）
+    """
+    raw = v.get("kev_known_exploited")
+    if isinstance(raw, str):
+        return 0 if raw.strip().lower() in ("1", "true", "yes", "y") else 1
+    return 0 if raw else 1
+
+
 def normalize_vulns(vulns):
     """渲染前统一处理漏洞列表。
 
     1) 去重：按 (url, type, parameter) 去重，避免多引擎对同一点位重复刷屏；
-    2) 排序：按严重度（Critical > High > Medium > Low > Info）升序 + CVSS 降序，
-       保证高危问题排在报告最前面，便于优先处置。
+    2) 排序：**KEV 命中优先** → 严重度（Critical > High > Medium > Low > Info）升序
+       → CVSS 降序，保证最该先处理的问题排在报告最前面。
+
+    ⚠️ KEV 必须在本函数里参与排序：2026-10-10 实测，只在
+    `phases_report` 里排序的话，过一遍本函数就被重排掉了（HTML/Markdown 看不到置顶）。
     """
     seen = set()
     unique = []
@@ -627,16 +684,16 @@ def normalize_vulns(vulns):
     def rank(v):
         # 2026-10-04：`normalize_vulns` 现在会**原样保留**脏数据（见上方注释），
         # 所以排序键也必须能处理非 dict，否则 `unique.sort(key=rank)` 会崩。
-        # 用 (1, 0) 让坏条目**排到最后**——既不崩，也不会抢占正常漏洞的位置
-        # （真实排序键是 (档位, -cvss)，档位从 0 起，故1 一定更靠后）。
+        # 坏条目排最后用 (1, 99, 0.0)：正常键是 (kev, 档位, -cvss)，
+        # 其中 kev ∈ {0,1}、档位 ∈ [0,5] ⇒ 第一分量与"未命中 KEV"并列，
+        # 但第二分量 99 大于任何真实档位 ⇒ 必排最后（保持 2026-10-04 的既有行为）。
         if not isinstance(v, dict):
-            return (1, 0.0)
+            return (1, 99, 0.0)
         severity = str(v.get('severity', '')).strip().lower()
-        try:
-            cvss = float(v.get('cvss') or 0)
-        except (TypeError, ValueError):
-            cvss = 0.0
-        return (SEVERITY_RANK.get(severity, 5), -cvss)
+        # 2026-10-10：`cvss` 可能是**向量串**（历史重载）⇒ 统一走 _numeric_cvss：
+        # 优先数值字段 cvss_score，其次直接转 float，再次按向量串解析，认不出记 debug。
+        cvss = _numeric_cvss(v)
+        return (_kev_rank(v), SEVERITY_RANK.get(severity, 5), -cvss)
 
     unique.sort(key=rank)
     return unique

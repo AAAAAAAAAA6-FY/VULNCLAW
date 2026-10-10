@@ -122,3 +122,61 @@ class TestReportSeverityConsistency:
             {"type": "c", "url": "https://e.com/3", "severity": "high"},
         ]}
         assert _cards(render_html(rep, detail="full")) == [2, 1, 0, 0, 0]
+
+
+class TestSortOrderHonoursKevAndCvssScore:
+    """R3：排序键必须真的用上 `cvss_score`，且 KEV 命中要**穿过渲染层**。
+
+    ⚠️ 两条都是 2026-10-10 复核实测出来的失效（不是我推断的）：
+    ① `cvss` 键在本仓被**重载为向量串**（`"CVSS:3.1/..."`），`float()` 抛 ValueError
+       被静默吞掉 ⇒ 次级排序恒为 0，同为 High 的 9.8 与 5.4 顺序完全不变；
+    ② KEV 置顶只在 `phases_report` 里排过，过一遍本函数按严重度重排掉 ⇒
+       HTML / Markdown / SARIF 里看不到置顶。
+    """
+
+    @staticmethod
+    def _sorted(vulns):
+        from vulnclaw.core.report_generator import normalize_vulns
+        return normalize_vulns([dict(v) if isinstance(v, dict) else v for v in vulns])
+
+    def test_higher_cvss_score_ranks_first_within_same_severity(self):
+        weak = {"type": "a", "url": "https://e.com/weak", "severity": "High", "cvss_score": 5.4}
+        strong = {"type": "b", "url": "https://e.com/strong", "severity": "High", "cvss_score": 9.8}
+        out = self._sorted([weak, strong])
+        assert [v["cvss_score"] for v in out] == [9.8, 5.4], "同档位内必须按 CVSS 分数降序"
+
+    def test_vector_string_cvss_is_parsed_not_silently_zero(self):
+        """`cvss` 是**向量串**时必须解析出分数，不能静默当 0。"""
+        weak = {"type": "a", "url": "https://e.com/weak", "severity": "High",
+                "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N"}      # 6.5
+        strong = {"type": "b", "url": "https://e.com/strong", "severity": "High",
+                  "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}    # 9.8
+        out = self._sorted([weak, strong])
+        assert out[0]["url"].endswith("/strong"), (
+            f"向量串没有被解析成分数（次级排序恒为 0）：{[v.get('cvss') for v in out]}"
+        )
+
+    @pytest.mark.parametrize("bad", ["CVSS:3.1/垃圾", "not-a-vector", {}, [], None, 0])
+    def test_unparseable_cvss_does_not_crash(self, bad):
+        """认不出的 `cvss` 一律不崩（且不得影响条目本身）。"""
+        out = self._sorted([{"type": "a", "url": "https://e.com/x", "severity": "High", "cvss": bad}])
+        assert len(out) == 1
+
+    def test_kev_hit_outranks_higher_severity(self):
+        """KEV 命中（已被真实攻击者利用）必须排在 Critical 之前，**穿过渲染层**仍然成立。"""
+        kev_low = {"type": "a", "url": "https://e.com/kev", "severity": "Low",
+                   "kev_known_exploited": True}
+        plain_critical = {"type": "b", "url": "https://e.com/crit", "severity": "Critical"}
+        out = self._sorted([plain_critical, kev_low])
+        assert out[0]["url"].endswith("/kev"), (
+            f"KEV 置顶没有穿过渲染层：{[v.get('severity') for v in out]}"
+        )
+
+    def test_dirty_entries_still_kept_and_last(self):
+        """回归保护：脏数据**原样保留**且排最后（2026-10-04 的既有契约，不许改）。"""
+        out = self._sorted([
+            {"type": "a", "url": "https://e.com/x", "severity": "Low", "cvss_score": 1.0},
+            "not-a-dict",
+        ])
+        assert len(out) == 2, "脏数据被静默删除了 ⇒ 下游按下标取值会错位"
+        assert out[-1] == "not-a-dict", "脏数据必须排在最后"
