@@ -6,7 +6,7 @@
 > 注意：这里统计静态引擎定义；继承名称、模块常量名称或动态注册可能不在 静态表中。运行时实例化/启用数量以扫描报告的 `engine_inventory` 为准。
 
 - 测试文件：**251** 个
-- 测试函数：**3887** 个
+- 测试函数：**3890** 个
 - 引擎总数：**91** ｜ 有测试提及：**91** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**87** 个引擎的**类名出现**在「名含 `_deep_` 且正文含evidence/payload 字样」的**测试函数**源码里 —— ⚠️ **这是存在性/文本口径，不等于断言有效**：类名出现在 import 或任意一行即可计入，「断言是否真的校验了该引擎」**本脚本不检查**。2026-10-05 修正：只认 `test*` 函数（helper 不再算深度测试）、判定改用 AST 反解文本（注释不再计入）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 
@@ -109,6 +109,7 @@
 | test_incremental_scan.py | 17 |
 | test_live_intake.py | 17 |
 | test_markdown_injection.py | 17 |
+| test_report_severity_consistency.py | 17 |
 | test_sp16_bandit.py | 17 |
 | test_sp29_verify_signal_ldap.py | 17 |
 | test_symbolic_objectives.py | 17 |
@@ -133,7 +134,6 @@
 | test_dataset_metrics.py | 14 |
 | test_oob_interactsh_offline.py | 14 |
 | test_p3_gaps.py | 14 |
-| test_report_severity_consistency.py | 14 |
 | test_sandbox_runner.py | 14 |
 | test_tool_governance.py | 14 |
 | test_batch_proc.py | 13 |

@@ -173,10 +173,65 @@ class TestSortOrderHonoursKevAndCvssScore:
         )
 
     def test_dirty_entries_still_kept_and_last(self):
-        """回归保护：脏数据**原样保留**且排最后（2026-10-04 的既有契约，不许改）。"""
+        """回归保护：脏数据**原样保留**且排最后。
+
+        ⚠️ "排最后"是 **2026-10-10 起**的行为（此前排序键是 `(1, 0.0)`，实际会把
+        脏数据插在 Critical 与档位 ≥1 的条目之间）。本条**不是**在保护某个历史
+        契约 —— 它固定的是 2026-10-10 之后的有意行为；自始以来的约定只有
+        "坏条目原样保留、不静默丢弃"这一条。
+        """
         out = self._sorted([
             {"type": "a", "url": "https://e.com/x", "severity": "Low", "cvss_score": 1.0},
             "not-a-dict",
         ])
         assert len(out) == 2, "脏数据被静默删除了 ⇒ 下游按下标取值会错位"
         assert out[-1] == "not-a-dict", "脏数据必须排在最后"
+
+    # ---- R3-2：区分"无法解析"与"真实 0 分" ----------------------------------
+    #: Base 合法但带 Temporal 组（本仓只算 Base ⇒ 解析不了；这是"未知"，不是 0 分）
+    TEMPORAL_VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H/E:F/RL:O/RC:C"
+    #: C/I/A 全 N ⇒ **真实 0 分**（与上面的"未知"必须可区分）
+    ZERO_IMPACT_VECTOR = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N"
+
+    def test_temporal_vector_is_unknown_not_zero(self):
+        """R3-2：带 Temporal 组的合法 Base 向量 ⇒ **未知**，绝不能被当成 0 分。
+
+        反向证明：把 `vulnclaw.core.cvss.parse_cvss_v31_base` 里
+        "无法解析 ⇒ return None" 改成 `return (0.0, "None")` ⇒ 首条断言立刻变红。
+        """
+        from vulnclaw.core.report_generator import _numeric_cvss
+
+        assert _numeric_cvss({"cvss": self.TEMPORAL_VECTOR}) is None, (
+            "带 Temporal 组的向量被当成可算分（或当成 0 分）—— 高危会被排到末尾"
+        )
+
+        # 排序层面可观测：真 0 分属"可算分"（排前），未知排其后
+        unknown = {"type": "u", "url": "https://e.com/unknown", "severity": "High",
+                   "cvss": self.TEMPORAL_VECTOR}
+        zero = {"type": "z", "url": "https://e.com/zero", "severity": "High",
+                "cvss": self.ZERO_IMPACT_VECTOR}
+        out = self._sorted([unknown, zero])
+        assert [v["url"].rsplit("/", 1)[-1] for v in out] == ["zero", "unknown"], (
+            f"未知分没有排在可算分的真 0 分之后：{[v['url'] for v in out]}"
+        )
+
+    def test_zero_impact_is_real_zero_and_differs_from_unknown(self):
+        """R3-2：C/I/A 全 N 是**真实 0 分**，两条路径的结果必须**不同**（关键判据）。"""
+        from vulnclaw.core.report_generator import _numeric_cvss
+
+        zero = _numeric_cvss({"cvss": self.ZERO_IMPACT_VECTOR})
+        unknown = _numeric_cvss({"cvss": self.TEMPORAL_VECTOR})
+        assert zero == 0.0, "真实 0 分被当成了未知"
+        assert unknown is None, "无法解析被当成了 0 分"
+        assert zero != unknown, "两条语义不同的路径仍返回同一个值 ⇒ 区分没建立"
+
+    def test_garbage_vector_is_unknown_and_does_not_crash(self):
+        """R3-2：垃圾串 ⇒ 未知、不崩，且不得落进 0 分档。"""
+        from vulnclaw.core.report_generator import _numeric_cvss
+
+        for bad in ("garbage", "CVSS:3.1/垃圾", "", None):
+            assert _numeric_cvss({"cvss": bad}) is None, f"{bad!r} 应判为未知"
+        out = self._sorted([
+            {"type": "g", "url": "https://e.com/g", "severity": "Low", "cvss": "garbage"},
+        ])
+        assert len(out) == 1

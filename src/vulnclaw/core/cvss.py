@@ -22,7 +22,13 @@ from __future__ import annotations
 import math
 from typing import Dict, Optional, Tuple
 
-__all__ = ["cvss_v31_base", "roundup", "severity_from_score", "INVALID"]
+__all__ = [
+    "cvss_v31_base",
+    "parse_cvss_v31_base",
+    "roundup",
+    "severity_from_score",
+    "INVALID",
+]
 
 # 无法解析 / 无影响时的统一返回值（报告链对它的期望：不抛异常、字段可用）
 INVALID: Tuple[float, str] = (0.0, "None")
@@ -110,17 +116,12 @@ def _parse_base_vector(vector: str) -> Optional[Dict[str, str]]:
     return metrics
 
 
-def cvss_v31_base(vector: str) -> Tuple[float, str]:
-    """把 CVSS v3.1 向量串算成 (基础分, 严重级别)。
+def _base_score_from_metrics(metrics: Dict[str, str]) -> Tuple[float, str]:
+    """由已解析的 Base 度量算 (基础分, 严重级别)。
 
-    只处理基础度量组（Base）：AV/AC/PR/UI/S/C/I/A。
-    时间/环境度量组（Temporal/Environmental）不在本次范围。
-    无法解析时返回 (0.0, "None")，**不抛异常**（报告链不能因为一行脏数据就崩）。
+    C/I/A 全为 N 时返回 ``(0.0, "None")`` —— 这是**真实的 0 分**（零影响），
+    与"无法解析"是两回事（区分口径见 `parse_cvss_v31_base`）。
     """
-    metrics = _parse_base_vector(vector)
-    if metrics is None:
-        return INVALID
-
     scope_changed = metrics["S"] == "C"
     pr_weight = (_PR_WEIGHT_CHANGED if scope_changed else _PR_WEIGHT_UNCHANGED)[metrics["PR"]]
 
@@ -142,3 +143,38 @@ def cvss_v31_base(vector: str) -> Tuple[float, str]:
 
     score = roundup(raw)
     return (score, severity_from_score(score))
+
+
+def parse_cvss_v31_base(vector: str) -> Optional[Tuple[float, str]]:
+    """三态解析（2026-10-10 R3-2）：把"我读不懂"与"真实 0 分"分开。
+
+    返回：
+      - ``(score, severity)``：解析成功。**C/I/A 全为 N 时是 ``(0.0, "None")``**
+        —— 这是真实 0 分（漏洞零影响），不是失败；
+      - ``None``：**无法解析**（缺 Base 度量 / 非法取值 / 不是字符串 /
+        含 Temporal（如 ``/E:F/RL:O/RC:C``）或 Environmental 度量组）。
+
+    为什么要有它：``cvss_v31_base`` 把上面两种情形**折成逐字节相同的返回值**
+    （都是 ``(0.0, "None")``）⇒ 调用方物理上无法区分"读不懂这个向量"和
+    "这个漏洞零影响"。R3-2 实测的后果：NVD 上大量自带 Temporal 组的向量
+    被当成 0 分 ⇒ **高危漏洞排到报告末尾**（方向最坏）。
+
+    冻结约束：``cvss_v31_base`` 的签名与行为保持不变（3 个引擎调用方只取 ``[0]``）。
+    """
+    metrics = _parse_base_vector(vector)
+    if metrics is None:
+        return None
+    return _base_score_from_metrics(metrics)
+
+
+def cvss_v31_base(vector: str) -> Tuple[float, str]:
+    """把 CVSS v3.1 向量串算成 (基础分, 严重级别)。
+
+    只处理基础度量组（Base）：AV/AC/PR/UI/S/C/I/A。
+    时间/环境度量组（Temporal/Environmental）不在本次范围。
+    无法解析时返回 (0.0, "None")，**不抛异常**（报告链不能因为一行脏数据就崩）。
+
+    ⚠️ 它**不区分**"无法解析"与"真实 0 分"（两者都返回 ``INVALID``）——
+    需要区分的新调用方一律用 ``parse_cvss_v31_base``。
+    """
+    return parse_cvss_v31_base(vector) or INVALID

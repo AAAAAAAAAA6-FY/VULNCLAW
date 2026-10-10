@@ -576,19 +576,24 @@ def normalize_severity(value) -> str:
     key = str(value or "").strip().lower()
     return SEVERITY_CANON.get(key, "Info")
 
-def _numeric_cvss(v: Dict) -> float:
-    """取 finding 的**数值型** CVSS 分数（口径见下）。
+def _numeric_cvss(v: Dict) -> Optional[float]:
+    """取 finding 的**数值型** CVSS 分数；**未知时返回 None**（不是 0.0）。
 
     为什么不能只看 `cvss`：本仓库的 `cvss` 键**已被重载为向量字符串**
     （多个引擎往里写 `"CVSS:3.1/AV:N/..."`），而 `float("CVSS:3.1/...")` 会抛
     ValueError 并被静默吞掉 ⇒ 次级排序恒为 0、分数对顺序**完全没有影响**。
     2026-10-10 复核实测：两条同为 High、cvss 分别 9.8 与 5.4，过 `normalize_vulns` 顺序不变。
 
-    取值优先级（**不静默**：认不出来的情况会记 debug 日志）：
+    取值优先级：
       1) `cvss_score`（2026-10-10 新增的**数值**字段，三个引擎已接线）
       2) `cvss` 本身能直接转 float（历史数据里有这种）
-      3) `cvss` 是 `CVSS:` 向量串 ⇒ 交给 `core.cvss` 解析
-      4) 都没有 / 都认不出 ⇒ 0.0
+      3) `cvss` 是 `CVSS:` 向量串 ⇒ 交给 `parse_cvss_v31_base`（三态解析）
+      4) **未知**（字段缺失 / 认不出 / 向量不可解析）⇒ **None**
+
+    ⚠️ 2026-10-10 R3-2：第 4 类此前返回 `0.0` —— 那正是"静默当 0"（提交信息里
+    却写着"不静默当 0"）。它把**未知**混进"零风险"档，最常见的实例是
+    NVD 向量自带 Temporal 组（`/E:F/RL:O/RC:C`）而本仓只算 Base 组 ⇒ 解析不了
+    ⇒ **高危漏洞被排到报告末尾**。现在返回 None，由 `rank()` 放进明确的"未知"档。
     """
     for key in ("cvss_score", "cvss_base_score"):
         raw = v.get(key)
@@ -600,21 +605,24 @@ def _numeric_cvss(v: Dict) -> float:
             logger.debug(f"[报告] {key} 不是数值（{raw!r}），继续看下一个字段")
     raw = v.get("cvss")
     if raw is None or raw == "":
-        return 0.0
+        return None
     try:
         return float(raw)
     except (TypeError, ValueError):
         pass
     text = str(raw).strip()
     if text.upper().startswith("CVSS:"):
-        try:
-            from vulnclaw.core.cvss import cvss_v31_base
-            return float(cvss_v31_base(text)[0] or 0.0)
-        except Exception as exc:  # noqa: BLE001 - 算不出分数不该影响渲染
-            logger.debug(f"[报告] cvss 向量串解析失败（{text!r}）: {exc}")
-    else:
-        logger.debug(f"[报告] cvss 既不是数值也不是向量串：{text!r}")
-    return 0.0
+        from vulnclaw.core.cvss import parse_cvss_v31_base
+        parsed = parse_cvss_v31_base(text)
+        if parsed is None:
+            # 用 warning 而非 debug：这会**改变报告顺序**，属可见影响
+            logger.warning(
+                f"[报告] cvss 向量串无法解析，分数按**未知**处理（不当作 0 分）：{text!r}"
+            )
+            return None
+        return float(parsed[0])
+    logger.debug(f"[报告] cvss 既不是数值也不是向量串：{text!r}")
+    return None
 
 
 def _kev_rank(v: Dict) -> int:
@@ -630,22 +638,19 @@ def _kev_rank(v: Dict) -> int:
     return 0 if raw else 1
 
 
-def normalize_vulns(vulns, *, sort: bool = True):
+def normalize_vulns(vulns):
     """渲染前统一处理漏洞列表。
 
     1) 去重：按 (url, type, parameter) 去重，避免多引擎对同一点位重复刷屏；
     2) 排序：**KEV 命中优先** → 严重度（Critical > High > Medium > Low > Info）升序
-       → CVSS 降序，保证最该先处理的问题排在报告最前面。
+       → CVSS 降序；**分数未知**的条目排在所有可算分条目之后、坏条目之前；
+       脏数据（非 dict）**原样保留**且**恒排最后**。
 
     ⚠️ KEV 必须在本函数里参与排序：2026-10-10 实测，只在
     `phases_report` 里排序的话，过一遍本函数就被重排掉了（HTML/Markdown 看不到置顶）。
 
-    3) `sort=False`：只去重 + enrich，**保持原索引顺序**。`enrich_report` 往
-       `report_data["vulnerabilities"]` **回写**时必须用它：那份 dict 的既有契约是
-       "脏数据原样保留且**不因排序移动**"（下游按下标取值，移位即错位）——
-       2026-10-04 的注释与 `test_finding_schema.py::test_enrich_report_survives_bad_findings`
-       共同固定了这一点。**渲染层（HTML/Markdown/SARIF/CSV）仍走默认排序**，
-       所以 KEV 置顶不受影响（它穿过的是渲染层，不是持久化的 report dict）。
+    ⚠️ 本函数**会移动下标**（这正是排序的定义）⇒ 下游请**按内容定位**条目，
+    不要按下标取值；脏数据被保留只为"不静默吞掉"，不保证任何下标。
     """
     seen = set()
     unique = []
@@ -656,11 +661,10 @@ def normalize_vulns(vulns, *, sort: bool = True):
         # 一旦把它提到 enrichment **入口**（统一口径，见下方回写），
         # 脏数据就会直接撞上 `v.get(...)` ⇒ AttributeError，报告渲染整块崩掉。
         #
-        # ⚠️ 这里是**原样保留**而不是丢弃：`enrich_report` 的既有契约是
-        # "跳过 enrich，但保留条目"（`test_finding_schema.py::
-        # test_enrich_report_survives_bad_findings` 断言 `vulnerabilities[2]`
-        # 仍是原索引位置的那个有效 dict）。**静默删除脏数据会让下游按下标取值
-        # 的代码错位**，比带着一个可见的坏条目更危险。
+        # ⚠️ 这里是**原样保留**而不是丢弃：`enrich_report` 的契约是"跳过 enrich，
+        # 但保留条目"。**保留**是为了不把坏数据**静默吞掉**（至少在报告里看得见
+        # 有一条脏数据），**不是**为了保住下标 —— 排序本来就会移动下标，
+        # 见下方 rank()：脏数据自 2026-10-10 起恒排最后。
         if not isinstance(v, dict):
             unique.append(v)
             continue
@@ -689,21 +693,29 @@ def normalize_vulns(vulns, *, sort: bool = True):
         unique.append(v)
 
     def rank(v):
-        # 2026-10-04：`normalize_vulns` 现在会**原样保留**脏数据（见上方注释），
-        # 所以排序键也必须能处理非 dict，否则 `unique.sort(key=rank)` 会崩。
-        # 坏条目排最后用 (1, 99, 0.0)：正常键是 (kev, 档位, -cvss)，
-        # 其中 kev ∈ {0,1}、档位 ∈ [0,5] ⇒ 第一分量与"未命中 KEV"并列，
-        # 但第二分量 99 大于任何真实档位 ⇒ 必排最后（保持 2026-10-04 的既有行为）。
+        # `normalize_vulns` 会**原样保留**脏数据（见上方注释），所以排序键必须能
+        # 处理非 dict，否则 `unique.sort(key=rank)` 会崩。
+        #
+        # 键形态 (分组, 档位, -cvss)，分组语义：
+        #   0 = KEV 命中（"已被真实攻击者用过"比严重度更能决定处置顺序）
+        #   1 = 普通**可算分**条目（第二分量 = severity 档位 ∈ [0,5]）
+        #   2 = **坏条目**（非 dict）—— 恒排最后
+        # ⚠️ "坏条目恒排最后"是 **2026-10-10 起**的行为。此前键是 `(1, 0.0)`，
+        # 而 `(1, 0.0) < (5, 0.0)` ⇒ 它实际**插在 Critical 与档位≥1 的条目之间**
+        # （旧注释写的是"排到最后"，与旧行为不符 ⇒ 旧注释同样不可信，以实测为准）。
         if not isinstance(v, dict):
-            return (1, 99, 0.0)
+            return (2, 99, 0.0)
         severity = str(v.get('severity', '')).strip().lower()
-        # 2026-10-10：`cvss` 可能是**向量串**（历史重载）⇒ 统一走 _numeric_cvss：
-        # 优先数值字段 cvss_score，其次直接转 float，再次按向量串解析，认不出记 debug。
         cvss = _numeric_cvss(v)
+        if cvss is None:
+            # 分数**未知**（字段缺失 / 认不出 / 向量含 Temporal·Environmental 组）：
+            # 恒排在**可算分条目之后**（第二分量 99 > 任何档位 [0,5]），
+            # 但仍在**坏条目之前**（第一分量沿用 KEV 分组 {0,1} < 2）。
+            # 绝不能折成 0.0 —— 那等于把"未知"当成"零风险"混进 0 分档。
+            return (_kev_rank(v), 99, 0.0)
         return (_kev_rank(v), SEVERITY_RANK.get(severity, 5), -cvss)
 
-    if sort:
-        unique.sort(key=rank)
+    unique.sort(key=rank)
     return unique
 
 def _truncate_text(value, max_chars: int) -> str:
@@ -860,9 +872,7 @@ def enrich_report(report_data):
     B1：同时就地补写 finding schema v1 附加键（apply_schema_inplace，纯新增，
     非 dict 条目跳过，保证坏 finding 不阻断报告链路）。
     """
-    # sort=False：回写必须**保序**（脏数据不因排序移动 ⇒ 下游按下标取值不错位）。
-    # 渲染层各自调 normalize_vulns()（默认排序）⇒ KEV 置顶照旧生效。
-    vulns = normalize_vulns(report_data.get("vulnerabilities") or [], sort=False)
+    vulns = normalize_vulns(report_data.get("vulnerabilities") or [])
     # 2026-10-04：`build_distribution` 的入参改为**去重后**的 vulns。
     # 它产出的 `distribution.by_severity` 被 HTML 分布图/严重级卡片与 PDF 表格**共用**；
     # 原先用原始列表 ⇒ 分布图按"含重复"统计，而同一份报告的漏洞明细已按去重后展示，

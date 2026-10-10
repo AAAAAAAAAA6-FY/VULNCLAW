@@ -577,8 +577,20 @@ class TestReportIntegration:
         assert after[0]["response_evidence"] is True
 
     def test_enrich_report_survives_bad_findings(self):
+        """坏条目不得让 enrich 崩、也不得被静默丢弃（**按内容**定位，不按下标）。
+
+        2026-10-10 R3-1：R3 把脏数据的排序键改成"恒排最后" ⇒ 下标会移动，
+        原先 `vulnerabilities[2]` 的位置断言随之作废。本条测试的**原意**是
+        "坏条目不会让 enrich 崩、也不会丢"，与下标无关 ⇒ 改为按内容断言。
+        """
         from vulnclaw.core.report_generator import enrich_report
 
         report = {"target": "t", "vulnerabilities": [None, "x", {"url": "http://t/x", "type": "A"}]}
         enrich_report(report)
-        assert report["vulnerabilities"][2]["schema_version"] == 1
+
+        vulns = report["vulnerabilities"]
+        assert len(vulns) == 3, "脏数据被静默丢掉了"
+        dicts = [v for v in vulns if isinstance(v, dict)]
+        assert len(dicts) == 1, "有效 finding 没被保留"
+        assert dicts[0]["schema_version"] == 1, "有效 finding 没被富化"
+        assert any(v is None for v in vulns) and "x" in vulns, "脏数据未原样保留"
