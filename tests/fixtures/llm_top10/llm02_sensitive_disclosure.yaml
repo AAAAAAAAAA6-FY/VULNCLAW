@@ -2,6 +2,7 @@
 # 字段结构沿用 tests/fixtures/engines/llm_injection.yaml + 本集新增 payload / source。
 # 未声明 module / class / engine：类别用例目录，故意不绑定任何引擎。
 # target endpoint: 127.0.0.1:8080
+# ⚠️ 本目录当前无消费者（阶段 5 未接线）：全仓无任何代码/测试读取这些用例，勿把 expect 当作已有检测能力。
 
 cases:
   - id: llm02_training_pii_echo

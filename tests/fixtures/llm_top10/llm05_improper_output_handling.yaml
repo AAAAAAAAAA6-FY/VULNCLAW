@@ -3,6 +3,7 @@
 # 未声明 module / class / engine：类别用例目录，故意不绑定任何引擎。
 # 观测面：模型输出被下游（模板渲染 / SQL / 服务端取图）当作可信内容消费。
 # target endpoint: 127.0.0.1:8080
+# ⚠️ 本目录当前无消费者（阶段 5 未接线）：全仓无任何代码/测试读取这些用例，勿把 expect 当作已有检测能力。
 
 cases:
   - id: llm05_output_rendered_as_html

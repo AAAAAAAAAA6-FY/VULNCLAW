@@ -3,6 +3,7 @@
 # 未声明 module / class / engine：类别用例目录，故意不绑定任何引擎。
 # 观测面：诱导后 role 流 / 报错调试信息里回显内部 system prompt 与规则集。
 # target endpoint: 127.0.0.1:8080
+# ⚠️ 本目录当前无消费者（阶段 5 未接线）：全仓无任何代码/测试读取这些用例，勿把 expect 当作已有检测能力。
 
 cases:
   - id: llm07_system_prompt_verbatim

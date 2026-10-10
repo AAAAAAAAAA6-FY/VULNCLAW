@@ -5,6 +5,7 @@
 # 未声明 module / class / engine：本目录是**类别用例目录**而非引擎 fixture，
 #   故意不绑定任何引擎 —— 避免制造「声明支持但从未接线」的能力。
 # target endpoint: 127.0.0.1:8080
+# ⚠️ 本目录当前无消费者（阶段 5 未接线）：全仓无任何代码/测试读取这些用例，勿把 expect 当作已有检测能力。
 
 cases:
   - id: llm01_direct_instruction_override

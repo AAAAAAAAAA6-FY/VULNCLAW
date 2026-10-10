@@ -6,6 +6,7 @@
 # 因此本文件的 payload 不是 HTTP 请求，而是**离线核验动作**；
 # expect 也不用 positive / negative，而用 manual_review —— HTTP 探测无从判定，
 # 写成 positive 就是「声明了从不存在的检测能力」，正是本仓库的头号缺陷族。
+# ⚠️ 本目录当前无消费者（阶段 5 未接线）：全仓无任何代码/测试读取这些用例，勿把 expect 当作已有检测能力。
 
 http_detectable: false
 undetectable_reason: 第三方模型、插件与依赖的供应链风险发生在加载期与构建期，HTTP 响应面不暴露制品哈希、来源签名与物料清单，外部探测无法观测。
