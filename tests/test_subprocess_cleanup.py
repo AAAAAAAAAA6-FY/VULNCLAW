@@ -162,11 +162,12 @@ class TestAdapterCleanupDoesNotMaskRealError:
 
     @pytest.mark.asyncio
     async def test_timeout_path_kills_process(self):
-        """semgrep / codeql：超时分支必须终止子进程（wait_for 不会替你做）。"""
+        """semgrep / codeql / trivy：超时分支必须终止子进程（wait_for 不会替你做）。"""
         import inspect
         import vulnclaw.code.engines.semgrep_adapter as sa
         import vulnclaw.code.engines.codeql_adapter as ca
-        for mod in (sa, ca):
+        import vulnclaw.code.engines.trivy_adapter as ta
+        for mod in (sa, ca, ta):
             cls = next(v for v in vars(mod).values()
                        if inspect.isclass(v) and "scan" in vars(v)
                        and getattr(v, "__module__", "") == mod.__name__)

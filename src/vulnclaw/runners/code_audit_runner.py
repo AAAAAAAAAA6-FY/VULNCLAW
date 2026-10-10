@@ -381,6 +381,113 @@ async def run_code_audit(args):
 
 
 
+    # Step 2.6: Trivy 配置 / IaC 扫描（第四个「声明了但没接上线」的能力）
+
+
+
+    # ⚠️ 同型铁律（照 Semgrep Step 2 的 P0 闭环）：**「没扫」必须进 errors**。
+    # 否则摘要上只显示「Trivy 发现: 0」，读起来像"扫过了、没发现问题"，
+    # 实际是**根本没扫**——这正是 tests/test_sast_clone_workspace_scan.py
+    # 记录的那类事故（"返回空"必须与"扫过但没发现"可区分）。
+
+
+
+    if repo_path:
+
+
+
+        try:
+
+
+
+            from vulnclaw.core.utils import get_tool_path
+
+
+
+            from vulnclaw.config.settings import settings as _trivy_settings
+
+
+
+            trivy_bin = get_tool_path("trivy")
+
+
+
+            if trivy_bin is None:
+
+
+
+                _trivy_msg = "Trivy 未安装（未找到 trivy 二进制），已跳过配置/IaC 扫描"
+
+
+
+                errors.append(_trivy_msg)
+
+
+
+                print(f"⚠️ {_trivy_msg}")
+
+
+
+            elif not _trivy_settings.enable_sast:
+
+
+
+                _trivy_msg = "Trivy 未执行（ENABLE_SAST=0，配置审计能力已关闭）"
+
+
+
+                errors.append(_trivy_msg)
+
+
+
+                print(f"⚠️ {_trivy_msg}")
+
+
+
+            else:
+
+
+
+                from vulnclaw.code.engines.trivy_adapter import TrivyAdapter
+
+
+
+                trivy = TrivyAdapter(timeout=300)
+
+
+
+                trivy_results = await trivy.scan(repo_path)
+
+
+
+                findings.extend(trivy_results)
+
+
+
+                print(f"Trivy 配置扫描完成: {len(trivy_results)} 个发现（累计 {len(findings)} 个）")
+
+
+
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+
+
+
+            errors.append(f"Trivy 配置扫描失败: {e}")
+
+
+
+            print(f"⚠️ Trivy 配置扫描失败: {e}")
+
+
+
+            import traceback
+
+
+
+            traceback.print_exc()
+
+
+
             import traceback
 
 

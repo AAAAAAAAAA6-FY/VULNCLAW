@@ -340,6 +340,175 @@ class TestCodeQLAdapter:
 
 
 # ============================================================
+# TrivyAdapter 测试（2026-10-10 接线：第四个「声明了但没接上线」的能力）
+# ============================================================
+
+class TestTrivyAdapter:
+    """Trivy 配置/IaC 适配器测试（**全离线**，不依赖 trivy 二进制）。
+
+    样本结构取自 2026-10-10 **实测导出**（thirdparty/trivy.exe v0.74.0
+    `config --skip-check-update -q -f json --exit-code 0`），不是凭记忆手搓 ——
+    手搓样本一旦与真实 schema 漂移，本测试就变成"测空气"的假绿。
+    """
+
+    _RAW = {
+        "SchemaVersion": 2,
+        "ArtifactName": "fixtures",
+        "ArtifactType": "filesystem",
+        "Results": [
+            {
+                "Target": "Dockerfile",
+                "Class": "config",
+                "Type": "dockerfile",
+                "MisconfSummary": {"Successes": 25, "Failures": 1},
+                "Misconfigurations": [
+                    {
+                        "Type": "Dockerfile Security Check",
+                        "ID": "DS-0002",
+                        "Title": "Image user should not be 'root'",
+                        "Message": "Last USER command in Dockerfile should not be 'root'",
+                        "Severity": "HIGH",
+                        "References": [
+                            "https://docs.docker.com/develop/develop-images/dockerfile_best-practices/",
+                            "https://cwe.mitre.org/data/definitions/250.html",
+                        ],
+                        "CauseMetadata": {
+                            "StartLine": 2,
+                            "EndLine": 2,
+                            "Code": {"Lines": [
+                                {"Number": 2, "Content": "USER root", "IsCause": True},
+                            ]},
+                        },
+                    }
+                ],
+                "Secrets": [
+                    {
+                        "RuleID": "aws-access-token",
+                        "Category": "AWS",
+                        "Severity": "CRITICAL",
+                        "Title": "AWS Access Key ID",
+                        "StartLine": 7,
+                        "EndLine": 7,
+                        "Match": "AKIA-redacted",
+                        "Code": {"Lines": [
+                            {"Number": 7, "Content": "KEY = 'AKIA-redacted'", "IsCause": True},
+                        ]},
+                    }
+                ],
+            }
+        ],
+    }
+
+    def test_normalize_trivy_results(self):
+        """TC-TV-01: 标准化 trivy JSON（Misconfigurations + Secrets 两类条目）。"""
+        from vulnclaw.code.engines.trivy_adapter import TrivyAdapter
+
+        findings = TrivyAdapter()._normalize(self._RAW)
+        assert len(findings) == 2, f"应同时归一化 misconfig 与 secret：{findings}"
+
+        m = findings[0]
+        assert m["engine"] == "trivy"
+        assert m["id"] == "trivy:DS-0002"
+        assert m["rule_id"] == "DS-0002"
+        assert m["severity"] == "ERROR"
+        assert m["confidence"] == "HIGH"
+        assert m["file"] == "Dockerfile"
+        assert m["line"] == 2
+        assert m["end_line"] == 2
+        assert m["code_snippet"] == "USER root"
+        # trivy 的 misconfig 不自带 CWE 字段，只在 References 出现 cwe.mitre.org 时提取
+        assert m["cwe"] == "CWE-250"
+
+        s = findings[1]
+        assert s["id"] == "trivy:aws-access-token"
+        assert s["engine"] == "trivy"
+        assert s["severity"] == "ERROR"
+        assert s["line"] == 7
+        assert s["message"] == "AWS Access Key ID"
+
+    def test_normalized_fields_match_sibling_adapters(self):
+        """TC-TV-02: 13 个字段必须与 semgrep 适配器**完全一致**。
+
+        少一个键 / 改一个键名 ⇒ 上层报告与 AI 审计用 `.get()` 取到 None 且
+        **不报错** —— 这是本仓库"静默失能"的标准形态，必须钉住。
+        """
+        from vulnclaw.code.engines.semgrep_adapter import SemgrepAdapter
+        from vulnclaw.code.engines.trivy_adapter import TrivyAdapter
+
+        expected = sorted(["id", "engine", "rule_id", "severity", "confidence",
+                           "file", "line", "column", "end_line", "message",
+                           "code_snippet", "cwe", "owasp"])
+
+        trivy_keys = sorted(TrivyAdapter()._normalize(self._RAW)[0].keys())
+        semgrep_keys = sorted(SemgrepAdapter()._normalize({
+            "results": [{
+                "check_id": "x.rule", "path": "a.py",
+                "start": {"line": 1, "col": 0}, "end": {"line": 1},
+                "extra": {"severity": "WARNING", "message": "",
+                          "lines": "", "metadata": {}},
+            }]
+        })[0].keys())
+
+        assert trivy_keys == expected, f"Trivy 归一化字段与契约不符：{trivy_keys}"
+        assert semgrep_keys == expected, f"Semgrep 归一化字段已漂移：{semgrep_keys}"
+        assert len(expected) == 13
+
+    def test_map_severity_and_confidence(self):
+        """TC-TV-03: trivy severity → 标准化 severity / confidence。"""
+        from vulnclaw.code.engines.trivy_adapter import TrivyAdapter
+
+        adapter = TrivyAdapter()
+        assert adapter._map_severity("CRITICAL") == "ERROR"
+        assert adapter._map_severity("HIGH") == "ERROR"
+        assert adapter._map_severity("MEDIUM") == "WARNING"
+        assert adapter._map_severity("LOW") == "INFO"
+        assert adapter._map_severity("UNKNOWN") == "INFO"
+        assert adapter._map_severity("不知所谓") == "INFO"   # 未知一律退 INFO，不抛
+
+        assert adapter._map_confidence("CRITICAL") == "HIGH"
+        assert adapter._map_confidence("HIGH") == "HIGH"
+        assert adapter._map_confidence("MEDIUM") == "MEDIUM"
+        assert adapter._map_confidence("LOW") == "LOW"
+
+    def test_empty_report_yields_no_findings(self):
+        """TC-TV-04: 无 Results（什么都没分析）时 `_normalize` 返回空、不抛。"""
+        from vulnclaw.code.engines.trivy_adapter import TrivyAdapter
+
+        assert TrivyAdapter()._normalize({"SchemaVersion": 2}) == []
+        assert TrivyAdapter()._normalize({}) == []
+
+    def test_vuln_scanner_is_rejected(self):
+        """TC-TV-05: `vuln` scanner 必须被拒绝（会下拉数百 MB 漏洞库）。
+
+        这是**给回归测试本身**买的保险：一旦有人放宽，"离线可跑"的断言
+        就会变成"下载失败才跑不了"，网络的抖动会被误报成代码的缺陷。
+        """
+        from vulnclaw.code.engines.trivy_adapter import TrivyAdapter
+
+        with pytest.raises(ValueError):
+            TrivyAdapter._validate_scanners("misconfig,vuln")
+        with pytest.raises(ValueError):
+            TrivyAdapter._validate_scanners("vuln")
+        # 正常组合不得误杀
+        TrivyAdapter._validate_scanners("misconfig,secret")
+
+    def test_missing_binary_raises_instead_of_returning_empty(self, monkeypatch):
+        """TC-TV-06: 二进制缺失必须 raise，**不许**返回 [] 冒充"扫过但没发现"。
+
+        「返回空」与「没扫」不可区分 —— 这是本仓库的 P0 事故教训
+        （见 test_sast_clone_workspace_scan.py），列出的 capabilities 里
+        trivy 若静默早退，能力再次沦为"声明了没接上线"。
+        """
+        import vulnclaw.code.engines.trivy_adapter as ta
+
+        monkeypatch.setattr(ta, "get_tool_path", lambda _name: None)
+        monkeypatch.setattr(ta.settings, "enable_sast", True)
+
+        with pytest.raises(RuntimeError, match="trivy"):
+            asyncio.run(ta.TrivyAdapter().scan("some/path"))
+
+
+# ============================================================
 # AIAuditor 测试
 # ============================================================
 

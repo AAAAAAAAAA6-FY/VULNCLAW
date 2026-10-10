@@ -714,9 +714,11 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
     else:
         repo_path = target  # 假设 target 已是本地路径
 
-    # 2. 并行执行 Semgrep + CodeQL
+    # 2. 并行执行 Semgrep + CodeQL + Trivy
     from vulnclaw.code.engines.semgrep_adapter import SemgrepAdapter
     from vulnclaw.code.engines.codeql_adapter import CodeQLAdapter
+    from vulnclaw.code.engines.trivy_adapter import TrivyAdapter
+    from vulnclaw.core.utils import get_tool_path
 
     semgrep = SemgrepAdapter()
     codeql = CodeQLAdapter(language=language)
@@ -724,9 +726,25 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
     semgrep_task = asyncio.create_task(semgrep.scan(repo_path, rules=semgrep_rules))
     codeql_task = asyncio.create_task(codeql.scan(repo_path))
 
-    semgrep_results, codeql_results = await asyncio.gather(
-        semgrep_task, codeql_task, return_exceptions=True
-    )
+    # Trivy（第四个"声明了但没接上线"的能力）：二进制缺失**不是沉默的理由** ——
+    # "没扫"必须与"扫了没发现"可区分（2026-10-10 事故教训同型），故缺失时显式告警。
+    trivy_bin = get_tool_path("trivy")
+    trivy_task = None
+    if trivy_bin is None:
+        logger.warning(
+            "⚠️ [CODE_SCAN] Trivy 未安装（未找到 trivy 二进制），"
+            "已跳过配置/IaC 扫描（不是「无风险」）"
+        )
+    else:
+        trivy_task = asyncio.create_task(TrivyAdapter().scan(repo_path))
+
+    _tasks = [t for t in (semgrep_task, codeql_task, trivy_task) if t is not None]
+    _results = await asyncio.gather(*_tasks, return_exceptions=True)
+
+    # gather 顺序 ⇒ 与 _tasks 建表时的顺序一致（Semgrep, CodeQL[, Trivy]）
+    semgrep_results = _results[0]
+    codeql_results = _results[1]
+    trivy_results = _results[2] if trivy_task is not None else None
 
     # 处理异常结果
     all_findings = []
@@ -738,8 +756,12 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
         all_findings.extend(codeql_results)
     elif isinstance(codeql_results, Exception):
         logger.warning(f"⚠️ [CODE_SCAN] CodeQL 异常: {codeql_results}")
+    if isinstance(trivy_results, list):
+        all_findings.extend(trivy_results)
+    elif isinstance(trivy_results, Exception):
+        logger.warning(f"⚠️ [CODE_SCAN] Trivy 异常: {trivy_results}")
 
-    logger.info(f"📊 [CODE_SCAN] 原始发现: {len(all_findings)} (Semgrep + CodeQL)")
+    logger.info(f"📊 [CODE_SCAN] 原始发现: {len(all_findings)} (Semgrep + CodeQL + Trivy)")
 
     # 3. AI 审计（过滤误报 + 生成修复建议）
     diffs = []
