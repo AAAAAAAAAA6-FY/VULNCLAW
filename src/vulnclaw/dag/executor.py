@@ -714,10 +714,11 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
     else:
         repo_path = target  # 假设 target 已是本地路径
 
-    # 2. 并行执行 Semgrep + CodeQL + Trivy
+    # 2. 并行执行 Semgrep + CodeQL + Trivy + Slither
     from vulnclaw.code.engines.semgrep_adapter import SemgrepAdapter
     from vulnclaw.code.engines.codeql_adapter import CodeQLAdapter
     from vulnclaw.code.engines.trivy_adapter import TrivyAdapter
+    from vulnclaw.code.engines.slither_adapter import SlitherAdapter
     from vulnclaw.core.utils import get_tool_path
 
     semgrep = SemgrepAdapter()
@@ -726,42 +727,62 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
     semgrep_task = asyncio.create_task(semgrep.scan(repo_path, rules=semgrep_rules))
     codeql_task = asyncio.create_task(codeql.scan(repo_path))
 
-    # Trivy（第四个"声明了但没接上线"的能力）：二进制缺失**不是沉默的理由** ——
-    # "没扫"必须与"扫了没发现"可区分（2026-10-10 事故教训同型），故缺失时显式告警。
+    # Trivy / Slither：工具缺失**不是沉默的理由** —— "没扫"必须与
+    # "扫了没发现"可区分，故缺失时显式告警。Slither 自身还会对 0 个 .sol 文件、
+    # 本地无匹配 pragma 的 solc 版本抛带 SKIPPED 原因的异常，由 gather 保留下来。
+    optional_tasks = []
     trivy_bin = get_tool_path("trivy")
-    trivy_task = None
     if trivy_bin is None:
         logger.warning(
             "⚠️ [CODE_SCAN] Trivy 未安装（未找到 trivy 二进制），"
             "已跳过配置/IaC 扫描（不是「无风险」）"
         )
     else:
-        trivy_task = asyncio.create_task(TrivyAdapter().scan(repo_path))
+        optional_tasks.append((
+            "trivy", asyncio.create_task(TrivyAdapter().scan(repo_path))))
 
-    _tasks = [t for t in (semgrep_task, codeql_task, trivy_task) if t is not None]
-    _results = await asyncio.gather(*_tasks, return_exceptions=True)
+    slither_entry = get_tool_path("slither")
+    if slither_entry is None:
+        logger.warning(
+            "⚠️ [CODE_SCAN] Slither 未安装（项目 venv 中未找到 slither 入口），"
+            "已跳过 Solidity 静态分析（不是「无风险」）"
+        )
+    else:
+        optional_tasks.append((
+            "slither", asyncio.create_task(SlitherAdapter().scan(repo_path))))
 
-    # gather 顺序 ⇒ 与 _tasks 建表时的顺序一致（Semgrep, CodeQL[, Trivy]）
-    semgrep_results = _results[0]
-    codeql_results = _results[1]
-    trivy_results = _results[2] if trivy_task is not None else None
+    named_tasks = [
+        ("semgrep", semgrep_task),
+        ("codeql", codeql_task),
+        *optional_tasks,
+    ]
+    gathered = await asyncio.gather(
+        *(task for _name, task in named_tasks), return_exceptions=True)
+    result_map = {
+        name: result for (name, _task), result in zip(named_tasks, gathered)
+    }
+    semgrep_results = result_map["semgrep"]
+    codeql_results = result_map["codeql"]
+    trivy_results = result_map.get("trivy")
+    slither_results = result_map.get("slither")
 
     # 处理异常结果
     all_findings = []
-    if isinstance(semgrep_results, list):
-        all_findings.extend(semgrep_results)
-    elif isinstance(semgrep_results, Exception):
-        logger.warning(f"⚠️ [CODE_SCAN] Semgrep 异常: {semgrep_results}")
-    if isinstance(codeql_results, list):
-        all_findings.extend(codeql_results)
-    elif isinstance(codeql_results, Exception):
-        logger.warning(f"⚠️ [CODE_SCAN] CodeQL 异常: {codeql_results}")
-    if isinstance(trivy_results, list):
-        all_findings.extend(trivy_results)
-    elif isinstance(trivy_results, Exception):
-        logger.warning(f"⚠️ [CODE_SCAN] Trivy 异常: {trivy_results}")
+    for engine_name, engine_results in (
+        ("Semgrep", semgrep_results),
+        ("CodeQL", codeql_results),
+        ("Trivy", trivy_results),
+        ("Slither", slither_results),
+    ):
+        if isinstance(engine_results, list):
+            all_findings.extend(engine_results)
+        elif isinstance(engine_results, Exception):
+            logger.warning(f"⚠️ [CODE_SCAN] {engine_name} 异常: {engine_results}")
 
-    logger.info(f"📊 [CODE_SCAN] 原始发现: {len(all_findings)} (Semgrep + CodeQL + Trivy)")
+    logger.info(
+        f"📊 [CODE_SCAN] 原始发现: {len(all_findings)} "
+        "(Semgrep + CodeQL + Trivy + Slither)"
+    )
 
     # 3. AI 审计（过滤误报 + 生成修复建议）
     diffs = []
@@ -790,6 +811,8 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
         "stats": {
             "semgrep_count": len(semgrep_results) if isinstance(semgrep_results, list) else 0,
             "codeql_count": len(codeql_results) if isinstance(codeql_results, list) else 0,
+            "trivy_count": len(trivy_results) if isinstance(trivy_results, list) else 0,
+            "slither_count": len(slither_results) if isinstance(slither_results, list) else 0,
             "dep_count": len(dep_findings),
             "ai_filtered": len(all_findings),
             "total": len(total_findings),

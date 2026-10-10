@@ -509,6 +509,189 @@ class TestTrivyAdapter:
 
 
 # ============================================================
+# SlitherAdapter 测试（Solidity 静态分析；全离线）
+# ============================================================
+
+class TestSlitherAdapter:
+    """Slither 适配器测试，不安装/下载 solc、不依赖真实子进程。"""
+
+    _RAW = {
+        "success": True,
+        "error": None,
+        "results": {
+            "detectors": [
+                {
+                    "check": "reentrancy-eth",
+                    "impact": "High",
+                    "confidence": "Medium",
+                    "description": "External call before state update",
+                    "id": "0",
+                    "elements": [
+                        {
+                            "source_mapping": {
+                                "filename_relative": "lib/Dep.sol",
+                                "filename_absolute": "C:/repo/lib/Dep.sol",
+                                "lines": [2],
+                                "is_dependency": True,
+                            }
+                        },
+                        {
+                            "source_mapping": {
+                                "filename_relative": "contracts/Vault.sol",
+                                "filename_absolute": "C:/repo/contracts/Vault.sol",
+                                "lines": [12, 13],
+                                "starting_column": 5,
+                                "is_dependency": False,
+                                "content": "recipient.call{value: amount}(\"\");",
+                            }
+                        },
+                    ],
+                },
+                {
+                    "check": "dependency-only",
+                    "impact": "Low",
+                    "confidence": "High",
+                    "description": "Must not report vendored code",
+                    "elements": [{
+                        "source_mapping": {
+                            "filename_relative": "lib/OnlyDependency.sol",
+                            "lines": [8],
+                            "is_dependency": True,
+                        }
+                    }],
+                },
+            ]
+        },
+    }
+
+    def test_normalize_slither_results_and_drop_dependencies(self):
+        """TC-SL-01: 取非依赖 source_mapping，纯依赖 detector 不上报。"""
+        from vulnclaw.code.engines.slither_adapter import SlitherAdapter
+
+        findings = SlitherAdapter()._normalize(self._RAW)
+        assert len(findings) == 1
+        finding = findings[0]
+        assert finding["id"] == "slither:reentrancy-eth"
+        assert finding["engine"] == "slither"
+        assert finding["file"] == "contracts/Vault.sol"
+        assert finding["line"] == 12
+        assert finding["column"] == 5
+        assert finding["end_line"] == 13
+        assert finding["code_snippet"] == 'recipient.call{value: amount}("");'
+
+    def test_normalized_fields_match_13_field_contract_in_order(self):
+        """TC-SL-02: 字段名与插入顺序都必须和 Semgrep 13 字段契约一致。"""
+        from vulnclaw.code.engines.slither_adapter import SlitherAdapter
+
+        expected = [
+            "id", "engine", "rule_id", "severity", "confidence", "file", "line",
+            "column", "end_line", "message", "code_snippet", "cwe", "owasp",
+        ]
+        finding = SlitherAdapter()._normalize(self._RAW)[0]
+        assert list(finding.keys()) == expected
+        assert len(finding) == 13
+
+    def test_map_severity_and_confidence(self):
+        """TC-SL-03: impact/confidence 映射遵循项目统一口径。"""
+        from vulnclaw.code.engines.slither_adapter import SlitherAdapter
+
+        adapter = SlitherAdapter()
+        assert adapter._map_severity("High") == "ERROR"
+        assert adapter._map_severity("Medium") == "WARNING"
+        assert adapter._map_severity("Low") == "WARNING"
+        assert adapter._map_severity("Informational") == "INFO"
+        assert adapter._map_confidence("High") == "HIGH"
+        assert adapter._map_confidence("Medium") == "MEDIUM"
+        assert adapter._map_confidence("unknown") == "LOW"
+
+    def test_empty_results_yield_no_findings(self):
+        """TC-SL-04: 空/畸形 results 返回空，不抛解析异常。"""
+        from vulnclaw.code.engines.slither_adapter import SlitherAdapter
+
+        adapter = SlitherAdapter()
+        assert adapter._normalize({}) == []
+        assert adapter._normalize({"results": {}}) == []
+        assert adapter._normalize({"results": None}) == []
+
+    def test_pragma_without_local_solc_is_skipped_loudly(self, tmp_path, monkeypatch):
+        """TC-SL-05: pragma 不匹配本地 solc ⇒ SKIPPED 异常，绝不联网下载/静默空转。"""
+        import vulnclaw.code.engines.slither_adapter as sla
+
+        contract = tmp_path / "Legacy.sol"
+        contract.write_text("pragma solidity ^0.4.24; contract Legacy {}", encoding="utf-8")
+        monkeypatch.setattr(sla.settings, "enable_sast", True)
+        monkeypatch.setattr(
+            sla, "get_tool_path",
+            lambda name: sys.executable if name == "python" else "installed-entry",
+        )
+        monkeypatch.setattr(
+            sla.SlitherAdapter, "_installed_solc_versions",
+            staticmethod(lambda: ["0.8.20"]),
+        )
+
+        with pytest.raises(RuntimeError, match="SKIPPED.*pragma"):
+            asyncio.run(sla.SlitherAdapter().scan(str(contract)))
+
+    def test_missing_entry_raises_instead_of_returning_empty(self, tmp_path, monkeypatch):
+        """TC-SL-06: slither 入口缺失必须报错，不许 [] 冒充零发现。"""
+        import vulnclaw.code.engines.slither_adapter as sla
+
+        contract = tmp_path / "Vault.sol"
+        contract.write_text("pragma solidity ^0.8.20; contract Vault {}", encoding="utf-8")
+        monkeypatch.setattr(sla.settings, "enable_sast", True)
+        monkeypatch.setattr(sla, "get_tool_path", lambda _name: None)
+
+        with pytest.raises(RuntimeError, match="slither 入口不可用"):
+            asyncio.run(sla.SlitherAdapter().scan(str(contract)))
+
+    def test_zero_solidity_files_is_skipped_not_reported_clean(self, tmp_path, monkeypatch):
+        """TC-SL-07: 0 个 .sol 文件与“扫过但零发现”必须可区分。"""
+        import vulnclaw.code.engines.slither_adapter as sla
+
+        (tmp_path / "app.py").write_text("print('not solidity')", encoding="utf-8")
+        monkeypatch.setattr(sla.settings, "enable_sast", True)
+        with pytest.raises(RuntimeError, match="SKIPPED.*0 个 Solidity 文件"):
+            asyncio.run(sla.SlitherAdapter().scan(str(tmp_path)))
+
+    def test_rc_minus_one_with_json_success_is_success(self, tmp_path, monkeypatch):
+        """TC-SL-08: rc=-1 不是失败；唯一成功判据是 JSON success=true。"""
+        import vulnclaw.code.engines.slither_adapter as sla
+
+        contract = tmp_path / "Vault.sol"
+        contract.write_text("pragma solidity ^0.8.20; contract Vault {}", encoding="utf-8")
+        captured = {}
+
+        class _Proc:
+            returncode = -1
+
+            async def communicate(self):
+                return json.dumps(self_raw).encode("utf-8"), b"detectors finished"
+
+        self_raw = self._RAW
+
+        async def _spawn(*args, **kwargs):
+            captured["args"] = args
+            captured["env"] = kwargs.get("env") or {}
+            return _Proc()
+
+        monkeypatch.setattr(sla.settings, "enable_sast", True)
+        monkeypatch.setattr(
+            sla, "get_tool_path",
+            lambda name: sys.executable if name == "python" else "installed-entry",
+        )
+        monkeypatch.setattr(sla.asyncio, "create_subprocess_exec", _spawn)
+        monkeypatch.setattr(
+            sla.SlitherAdapter, "_installed_solc_versions",
+            staticmethod(lambda: ["0.8.20"]),
+        )
+
+        findings = asyncio.run(sla.SlitherAdapter().scan(str(contract)))
+        assert len(findings) == 1
+        assert captured["args"][:3] == (sys.executable, "-m", "slither")
+        assert captured["env"]["SOLC_VERSION"] == "0.8.20"
+
+
+# ============================================================
 # AIAuditor 测试
 # ============================================================
 

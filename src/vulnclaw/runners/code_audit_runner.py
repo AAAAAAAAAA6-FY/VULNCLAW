@@ -143,6 +143,10 @@ async def run_code_audit(args):
 
 
 
+    slither_findings = []
+
+
+
     dep_findings = []
 
 
@@ -500,6 +504,110 @@ async def run_code_audit(args):
 
 
 
+    # Step 2.7: Slither Solidity 静态分析（仅使用本地已有 solc，绝不自动下载）
+
+
+
+    if repo_path:
+
+
+
+        try:
+
+
+
+            from vulnclaw.core.utils import get_tool_path
+
+
+
+            from vulnclaw.config.settings import settings as _slither_settings
+
+
+
+            slither_entry = get_tool_path("slither")
+
+
+
+            if slither_entry is None:
+
+
+
+                _slither_msg = (
+                    "Slither 未安装（项目 venv 中未找到 slither 入口），"
+                    "已跳过 Solidity 静态分析"
+                )
+
+
+
+                errors.append(_slither_msg)
+
+
+
+                print(f"⚠️ {_slither_msg}")
+
+
+
+            elif not _slither_settings.enable_sast:
+
+
+
+                _slither_msg = "Slither 未执行（ENABLE_SAST=0，Solidity 审计能力已关闭）"
+
+
+
+                errors.append(_slither_msg)
+
+
+
+                print(f"⚠️ {_slither_msg}")
+
+
+
+            else:
+
+
+
+                from vulnclaw.code.engines.slither_adapter import SlitherAdapter
+
+
+
+                slither = SlitherAdapter(timeout=300)
+
+
+
+                slither_results = await slither.scan(repo_path)
+
+
+
+                findings.extend(slither_results)
+
+
+
+                slither_findings = slither_results
+
+
+
+                print(
+                    f"Slither 扫描完成: {len(slither_results)} 个发现"
+                    f"（累计 {len(findings)} 个）"
+                )
+
+
+
+        except Exception as e:  # noqa: BLE001 - 单点异常不得中断主流程；SKIPPED 原因必须进 errors
+
+
+
+            errors.append(f"Slither 扫描跳过/失败: {e}")
+
+
+
+            print(f"⚠️ Slither 扫描跳过/失败: {e}")
+
+
+
+
+
     # Step 3: 依赖扫描
 
 
@@ -765,6 +873,10 @@ async def run_code_audit(args):
 
 
         "codeql_findings_count": len(codeql_findings),
+
+
+
+        "slither_findings_count": len(slither_findings),
 
 
 

@@ -384,6 +384,10 @@ _SRC = _ROOT / "src"
 _GOVERNED_NOT_IN_RUNTIME_MANIFESTS = {
     "semgrep": "SAST：由 code/engines/semgrep_adapter.py 直调，不经 run_tool/tools.yaml",
     "codeql": "SAST：由 code/engines/codeql_adapter.py 直调，不经 run_tool/tools.yaml",
+    "slither": "Solidity SAST：runners/code_audit_runner.py:507-576（Step 2.7）与 "
+               "dag/executor.py:744-752（code_scan gather）经 "
+               "code/engines/slither_adapter.py 使用 venv Python -m slither 直调；"
+               "pip 型入口不经 run_tool/tools.yaml",
     # 2026-10-10 修正：原理由「code audit 路径直调」**当时是假的** —— 全仓并没有
     # trivy 调用点，属"已声明未接线"（与 amass 条目同型的空头理由）。现已真正接线：
     # ① runners/code_audit_runner.py Step 2.6（二进制缺失时 errors.append，不静默）

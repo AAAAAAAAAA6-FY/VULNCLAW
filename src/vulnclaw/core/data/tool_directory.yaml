@@ -127,6 +127,13 @@ tools:
     # GitHub CodeQL CLI（database create → analyze → SARIF 解析），
     # 由 code/engines/codeql_adapter.py 直接调用，**不经 run_tool**。
     # danger=guarded：会落盘构建数据库，属重操作。
+  slither:
+    capability: sast
+    danger: safe
+    # pip 安装 slither-analyzer；由 code/engines/slither_adapter.py 使用项目 venv 的
+    # `python -m slither` 直调，**不经 run_tool**。编译器仅选择 solc-select 本地已有
+    # 版本，扫描时绝不自动下载 solc；真实接线见 code_audit_runner.py Step 2.7 与
+    # dag/executor.py 的 code_scan gather 分支。
   # ---- 2026-09-17 补录（第二批）：实测「二进制存在且可用、但治理目录缺声明」的 4 个 ----
   # 判定依据：用 core/tool_registry.tool_available() 实测为 True（与 run_tool 解析口径一致），
   # 但既不在此目录、也不在 ai/tools.py 的 AI 工具表里 —— 属"可调用但无人调用"的孤儿。
@@ -289,11 +296,10 @@ capabilities:
     candidates: [curl, nikto]
     builtin_fallback: none
   sast:
-    candidates: [trivy, semgrep, codeql]
+    candidates: [trivy, semgrep, codeql, slither]
     builtin_fallback: none
-    # 2026-09-17：原为 [trivy]。补入 semgrep / codeql —— 二者是 code/engines 下的
-    # SAST 适配器（各自直调 CLI，不经 run_tool），此前处于"在跑但未声明"状态。
-    # 本候选链对它们主要承担"治理可见性"；实际调度由 code/engines 负责。
+    # semgrep / codeql / slither 是 code/engines 下的 SAST 适配器（各自直调 CLI，
+    # 不经 run_tool）；本候选链主要承担治理可见性，实际调度由 code/engines 负责。
   xss_deep:
     candidates: [dalfox]
     builtin_fallback: builtin_xss_engine
