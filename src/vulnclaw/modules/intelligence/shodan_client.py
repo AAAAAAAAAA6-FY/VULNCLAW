@@ -301,61 +301,81 @@ async def enrich_brief_with_intel(
     domain: Optional[str] = None,
     ips: Optional[List[str]] = None,
 ) -> Dict:
-    """P4-1: 拉取情报并注入 recon_brief["intel"]。
+    """P4-1 / P0-4: 拉取情报并注入 recon_brief["intel"]。
 
     Args:
         brief: 侦察简报（原地修改）。
-        domain: 目标域名（未提供 ips 时解析为 IP）。
+        domain: 目标域名（未提供 ips 时解析为 IP；同时也是 FOFA 资产测绘的输入）。
         ips: 已知 IP 列表（可选）。
 
     Returns:
-        注入 intel 后的 brief（未配置 Key 时原样返回）。
+        注入 intel 后的 brief（未配置任何 Key 时原样返回）。
+
+    数据源分工：Shodan/Censys 走 **IP 反查**；FOFA 走 **域名资产测绘**
+    （``domain_query`` 生成 ``domain="..."``，IP 套进去是错误语法 ⇒ 只吃 domain）。
     """
     if not settings.intel_enabled:
         return brief
 
-    target_ips: List[str] = [i for i in (ips or []) if i]
-    if not target_ips and domain:
-        ip = await resolve_ip(domain)
-        if ip:
-            target_ips.append(ip)
+    from vulnclaw.modules.intelligence.fofa_client import FofaClient, domain_query
 
-    if not target_ips:
-        logger.info("🌐 [情报] 未解析到目标 IP，跳过情报补全")
-        return brief
-
-    if not ShodanClient().enabled and not CensysClient().enabled:
-        logger.info("🌐 [情报] 未配置 SHODAN_API_KEY / CENSYS 凭据，跳过情报补全")
+    shodan_on = ShodanClient().enabled
+    censys_on = CensysClient().enabled
+    fofa_on = FofaClient().enabled
+    if not (shodan_on or censys_on or fofa_on):
+        logger.info(
+            "🌐 [情报] 未配置 SHODAN_API_KEY / CENSYS / FOFA 凭据，跳过情报补全"
+        )
         return brief
 
     collected: Dict[str, Dict] = {}
-    for ip in target_ips[:MAX_INTEL_IPS]:
-        try:
-            info = await lookup_ip(ip)
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"🌐 [情报] {ip} 查询异常: {exc}")
-            continue
-        if not info:
-            continue
-        collected[ip] = info
-        ports = info.get("ports") or []
-        if ports:
-            shown = ", ".join(str(p) for p in ports[:12])
-            more = " ..." if len(ports) > 12 else ""
-            logger.info(
-                f"🌐 [Shodan] 发现 {len(ports)} 个开放端口: {shown}{more}"
-            )
-        if info.get("vulns"):
-            logger.info(
-                f"🌐 [Shodan] {ip} 历史漏洞 {len(info['vulns'])} 个: "
-                f"{', '.join(info['vulns'][:5])}"
-            )
-        if info.get("products"):
-            logger.info(
-                f"🌐 [Shodan] {ip} 服务指纹: {', '.join(info['products'][:5])}"
-            )
+    if shodan_on or censys_on:
+        target_ips: List[str] = [i for i in (ips or []) if i]
+        if not target_ips and domain:
+            ip = await resolve_ip(domain)
+            if ip:
+                target_ips.append(ip)
+        if not target_ips:
+            logger.info("🌐 [情报] 未解析到目标 IP，跳过 IP 反查（FOFA 域名测绘不受影响）")
+        for ip in target_ips[:MAX_INTEL_IPS]:
+            try:
+                info = await lookup_ip(ip)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"🌐 [情报] {ip} 查询异常: {exc}")
+                continue
+            if not info:
+                continue
+            collected[ip] = info
+            ports = info.get("ports") or []
+            if ports:
+                shown = ", ".join(str(p) for p in ports[:12])
+                more = " ..." if len(ports) > 12 else ""
+                logger.info(
+                    f"🌐 [Shodan] 发现 {len(ports)} 个开放端口: {shown}{more}"
+                )
+            if info.get("vulns"):
+                logger.info(
+                    f"🌐 [Shodan] {ip} 历史漏洞 {len(info['vulns'])} 个: "
+                    f"{', '.join(info['vulns'][:5])}"
+                )
+            if info.get("products"):
+                logger.info(
+                    f"🌐 [Shodan] {ip} 服务指纹: {', '.join(info['products'][:5])}"
+                )
+    else:
+        logger.info("🌐 [情报] 未配置 SHODAN/CENSYS 凭据，跳过 IP 反查；FOFA 域名测绘继续")
 
-    if not collected:
+    # --- FOFA：域名资产测绘（与 IP 反查并列的独立情报源）---
+    fofa_assets: List[Dict] = []
+    if fofa_on and domain:
+        try:
+            fofa_assets = await FofaClient().search(domain_query(domain))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"🌐 [FOFA] 资产测绘异常，降级跳过: {exc}")
+        if fofa_assets:
+            logger.info(f"🌐 [FOFA] {domain} 测绘到 {len(fofa_assets)} 条资产")
+
+    if not collected and not fofa_assets:
         brief.setdefault("intel", {})
         return brief
 
@@ -370,6 +390,19 @@ async def enrich_brief_with_intel(
             {h for i in collected.values() for h in (i.get("service_hints") or [])}
         ),
     }
+    if fofa_assets:
+        fofa_ports = sorted(
+            {int(a["port"]) for a in fofa_assets if str(a.get("port", "")).isdigit()}
+        )
+        merged["fofa"] = {
+            "query": domain_query(domain or ""),
+            "count": len(fofa_assets),
+            "hosts": sorted({a["host"] for a in fofa_assets if a.get("host")}),
+            "ports": fofa_ports,
+            "assets": fofa_assets,
+        }
+        if fofa_ports:
+            merged["ports"] = sorted(set(merged["ports"]) | set(fofa_ports))
     brief["intel"] = merged
 
     # 情报服务类型并入 tech_stack，供引擎与 Nuclei tags 复用

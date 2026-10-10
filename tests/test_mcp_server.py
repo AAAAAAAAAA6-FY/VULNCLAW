@@ -296,11 +296,14 @@ class TestMCPJsonRpcHandler:
 
     @pytest.mark.asyncio
     async def test_tool_intel_lookup_no_credentials(self, handler, monkeypatch):
-        """未配置情报 API Key 时应优雅降级，不抛异常。"""
+        """未配置任何情报凭据时应优雅降级，不抛异常（三态之一：no_provider_configured）。"""
         import vulnclaw.modules.intelligence.shodan_client as intel
+        from vulnclaw.modules.intelligence.fofa_client import FofaClient
 
         monkeypatch.setattr(intel.ShodanClient, "enabled", property(lambda self: False))
         monkeypatch.setattr(intel.CensysClient, "enabled", property(lambda self: False))
+        # 本机/CI 若配了 FOFA 凭据也必须走同一条降级路径（否则用例随环境漂移）
+        monkeypatch.setattr(FofaClient, "enabled", property(lambda self: False))
 
         req = self._make_request("tools/call", {
             "name": "intel.lookup",
@@ -309,7 +312,117 @@ class TestMCPJsonRpcHandler:
         resp = await handler.handle_request(req)
         data = json.loads(resp["result"]["content"][0]["text"])
         assert data["available"] is False
+        assert data["query_status"] == "no_provider_configured"
         assert "SHODAN_API_KEY" in data["reason"]
+
+    @pytest.mark.asyncio
+    async def test_tool_intel_lookup_fofa_only_domain_search_hits_intel(
+        self, handler, monkeypatch
+    ):
+        """接线守卫（正向）：只配 FOFA + 域名 target ⇒ 真的调 `fofa.search(domain_query(host))`，
+        且资产必须出现在返回体 `intel` 里。
+
+        反向证明：把 `_tool_intel_lookup` 里 `fofa.search(domain_query(host))` 那行删掉或改坏
+        ⇒ 本用例变红（`fofa.found` 为 0 / `intel` 里拿不到 `fofa_assets`）。
+        """
+        import vulnclaw.modules.intelligence.shodan_client as intel_mod
+        from vulnclaw.modules.intelligence.fofa_client import FofaClient
+
+        seen = {}
+
+        async def _fake_search(self, query, size=None):
+            seen["query"] = query
+            return [{
+                "host": "https://a.example.com", "ip": "1.1.1.1",
+                "port": "443", "title": "A 站", "domain": "a.example.com",
+            }]
+
+        async def _fake_resolve(host):
+            return "1.1.1.1"
+
+        monkeypatch.setattr(intel_mod.ShodanClient, "enabled", property(lambda self: False))
+        monkeypatch.setattr(intel_mod.CensysClient, "enabled", property(lambda self: False))
+        monkeypatch.setattr(FofaClient, "enabled", property(lambda self: True))
+        monkeypatch.setattr(FofaClient, "search", _fake_search)
+        # 函数内 `from ... import resolve_ip` ⇒ 桩模块属性即生效，不触发真实 DNS
+        monkeypatch.setattr(intel_mod, "resolve_ip", _fake_resolve)
+
+        req = self._make_request("tools/call", {
+            "name": "intel.lookup",
+            "arguments": {"target": "example.com"},
+        })
+        resp = await handler.handle_request(req)
+        data = json.loads(resp["result"]["content"][0]["text"])
+
+        assert seen.get("query") == 'domain="example.com"', "FOFA 查询语法必须是 domain=..."
+        assert data["query_status"] == "queried_with_results"
+        assert data["providers"]["fofa"] == {"configured": True, "queried": True, "found": 1}
+        assert data["available"] is True
+        assert data["intel"]["fofa_assets"][0]["ip"] == "1.1.1.1"
+
+    @pytest.mark.asyncio
+    async def test_tool_intel_lookup_fofa_only_ip_target_is_honest(
+        self, handler, monkeypatch
+    ):
+        """诚实性守卫：只配 FOFA + IP target ⇒ 不得盲查（IP 套 `domain_query` 是错误语法），
+        返回体必须明说"未发起任何查询"，且**不许**出现"未查到情报"这种假结论。
+        """
+        import vulnclaw.modules.intelligence.shodan_client as intel_mod
+        from vulnclaw.modules.intelligence.fofa_client import FofaClient
+
+        async def _must_not_be_called(self, query, size=None):
+            raise AssertionError("IP target 不得触发 FOFA 域名查询")
+
+        monkeypatch.setattr(intel_mod.ShodanClient, "enabled", property(lambda self: False))
+        monkeypatch.setattr(intel_mod.CensysClient, "enabled", property(lambda self: False))
+        monkeypatch.setattr(FofaClient, "enabled", property(lambda self: True))
+        monkeypatch.setattr(FofaClient, "search", _must_not_be_called)
+
+        req = self._make_request("tools/call", {
+            "name": "intel.lookup",
+            "arguments": {"target": "127.0.0.1"},
+        })
+        resp = await handler.handle_request(req)
+        data = json.loads(resp["result"]["content"][0]["text"])
+
+        assert data["query_status"] == "configured_but_not_queried"
+        assert data["providers"]["fofa"] == {"configured": True, "queried": False, "found": 0}
+        assert data["available"] is False
+        assert "未发起任何查询" in data["intel"]
+        assert "未查到情报" not in data["intel"]
+
+    @pytest.mark.asyncio
+    async def test_tool_intel_lookup_fofa_queried_but_empty_is_honest(
+        self, handler, monkeypatch
+    ):
+        """诚实性守卫：FOFA 查了但没资产 ⇒ 文案必须是"查了没收录"，不能说成"没查"。"""
+        import vulnclaw.modules.intelligence.shodan_client as intel_mod
+        from vulnclaw.modules.intelligence.fofa_client import FofaClient
+
+        async def _empty_search(self, query, size=None):
+            return []
+
+        async def _fake_resolve(host):
+            return "1.1.1.1"
+
+        monkeypatch.setattr(intel_mod.ShodanClient, "enabled", property(lambda self: False))
+        monkeypatch.setattr(intel_mod.CensysClient, "enabled", property(lambda self: False))
+        monkeypatch.setattr(FofaClient, "enabled", property(lambda self: True))
+        monkeypatch.setattr(FofaClient, "search", _empty_search)
+        monkeypatch.setattr(intel_mod, "resolve_ip", _fake_resolve)
+
+        req = self._make_request("tools/call", {
+            "name": "intel.lookup",
+            "arguments": {"target": "example.com"},
+        })
+        resp = await handler.handle_request(req)
+        data = json.loads(resp["result"]["content"][0]["text"])
+
+        assert data["query_status"] == "queried_but_empty"
+        assert data["providers"]["fofa"]["queried"] is True
+        assert data["available"] is False
+        assert "已查询 fofa" in data["intel"]
+        assert "未发起任何查询" not in data["intel"]
 
     @pytest.mark.asyncio
     async def test_tool_browser_explore_without_playwright(self, handler, monkeypatch):

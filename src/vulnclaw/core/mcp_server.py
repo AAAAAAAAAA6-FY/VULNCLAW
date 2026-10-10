@@ -51,6 +51,29 @@ async def _run_quietly(coro):
         return await coro
 
 
+def _intel_host_of(target: str) -> str:
+    """取 target 的主机部分（剥掉 ``host:port`` 的端口；IPv6 字面量不动）。"""
+    host = (target or "").strip()
+    if host.count(":") == 1 and not host.startswith("["):
+        host = host.split(":", 1)[0]
+    return host
+
+
+def _is_ip_literal(host: str) -> bool:
+    """host 是否已是 IP 字面量（``resolve_ip`` 判定逻辑的同步版）。
+
+    只有域名型 target 才该走 FOFA：``domain_query`` 生成的是 ``domain="..."``，
+    把 IP 塞进去是错误查询语法，只会得到空结果（那不是"查了没收录"）。
+    """
+    if not host:
+        return False
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
 class MCPInvalidParams(ValueError):
     """入参校验失败（JSON-RPC -32602）。
 
@@ -666,13 +689,13 @@ class MCPJsonRpcHandler:
             },
             "intel.lookup": {
                 "name": "intel.lookup",
-                "description": "威胁情报查询（Shodan 优先、Censys 兜底）：开放端口、已知 CVE、产品指纹。未配置 API Key 时返回降级说明。",
+                "description": "威胁情报查询：Shodan/Censys 对 IP 反查（开放端口、已知 CVE、产品指纹），FOFA 对域名做资产测绘。返回体逐源标注 configured/queried/found，未配置 API Key 时返回降级说明。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "target": {
                             "type": "string",
-                            "description": "域名或 IP（域名会自动解析为 IP）",
+                            "description": "域名或 IP（Shodan/Censys 会解析为 IP 反查；FOFA 只对域名做资产测绘）",
                         },
                     },
                     "required": ["target"],
@@ -1454,48 +1477,127 @@ class MCPJsonRpcHandler:
         }
 
     async def _tool_intel_lookup(self, args: dict) -> dict:
-        """威胁情报查询（Shodan 优先、Censys 兜底）。"""
+        """威胁情报查询。
+
+        - Shodan / Censys：IP 反查（Shodan 优先、Censys 兜底）；
+        - FOFA：**域名型 target** 的资产测绘（``domain_query`` 生成 ``domain="..."``，
+          拿 IP 去套是错误查询语法，故 IP target 不会触发 FOFA 查询）；
+        - ``providers`` 逐源上报本次**是否真的发起了查询**（configured/queried/found），
+          不再拿"凭据已配置"冒充"参与过"——否则只配 FOFA 的用户会收到
+          "未查到情报"，把"根本没查"说成"查了没收录"（假阴性 + 假保证）。
+        """
         target = (args.get("target") or "").strip()
         if not target:
             raise ValueError("target 参数不能为空（域名或 IP）")
 
+        from vulnclaw.modules.intelligence.fofa_client import FofaClient, domain_query
         from vulnclaw.modules.intelligence.shodan_client import (
             CensysClient,
             ShodanClient,
-            lookup_ip,
             resolve_ip,
         )
 
-        shodan, censys = ShodanClient(), CensysClient()
-        if not (shodan.enabled or censys.enabled):
+        shodan, censys, fofa = ShodanClient(), CensysClient(), FofaClient()
+        host = _intel_host_of(target)
+        ip_literal = _is_ip_literal(host)
+        providers: dict[str, dict] = {
+            "shodan": {"configured": shodan.enabled, "queried": False, "found": 0},
+            "censys": {"configured": censys.enabled, "queried": False, "found": 0},
+            "fofa": {"configured": fofa.enabled, "queried": False, "found": 0},
+        }
+        if not any(p["configured"] for p in providers.values()):
             return {
                 "content": [{
                     "type": "text",
                     "text": json.dumps({
                         "target": target,
                         "available": False,
-                        "reason": "未配置 SHODAN_API_KEY 或 CENSYS_API_ID/SECRET，情报查询不可用",
+                        "query_status": "no_provider_configured",
+                        "providers": providers,
+                        "reason": (
+                            "未配置 SHODAN_API_KEY / CENSYS_API_ID/SECRET / "
+                            "FOFA_EMAIL / FOFA_KEY，情报查询不可用"
+                        ),
                     }, ensure_ascii=False, indent=2),
                 }],
             }
 
+        # --- FOFA 资产测绘：只吃域名（IP 套 domain_query 是错误查询语法）---
+        fofa_assets: list = []
+        if fofa.enabled and not ip_literal:
+            providers["fofa"]["queried"] = True
+            try:
+                fofa_assets = await _run_quietly(fofa.search(domain_query(host)))
+            except Exception as exc:  # noqa: BLE001 — 情报非关键路径，只能降级
+                logger.debug(f"🌐 [FOFA] 资产测绘异常，降级跳过: {exc}")
+            providers["fofa"]["found"] = len(fofa_assets)
+
+        # --- IP 反查：逐源记录是否真的发起（Shodan 命中则不再兜底 Censys）---
         ip = await resolve_ip(target)
-        if not ip:
+        info: Optional[dict] = None
+        if ip:
+            if shodan.enabled:
+                providers["shodan"]["queried"] = True
+                try:
+                    info = await _run_quietly(shodan.host_info(ip))
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"🌐 [Shodan] 查询异常，降级跳过: {exc}")
+                providers["shodan"]["found"] = 1 if info else 0
+            if not info and censys.enabled:
+                providers["censys"]["queried"] = True
+                try:
+                    info = await _run_quietly(censys.host_info(ip))
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"🌐 [Censys] 查询异常，降级跳过: {exc}")
+                providers["censys"]["found"] = 1 if info else 0
+
+        queried = [name for name, p in providers.items() if p["queried"]]
+        if not ip and not ip_literal and not queried:
+            # 域名解析失败且没有任何数据源发起过查询：保持原语义（明确报错）
             raise ValueError(f"无法解析目标 IP: {target}")
 
-        info = await _run_quietly(lookup_ip(ip))
+        intel: Any = info if isinstance(info, dict) else None
+        if fofa_assets:
+            intel = dict(intel or {})
+            intel["fofa_assets"] = fofa_assets
+
+        available = bool(info) or bool(fofa_assets)
+        if available:
+            query_status = "queried_with_results"
+        elif queried:
+            query_status = "queried_but_empty"
+        else:
+            query_status = "configured_but_not_queried"
+
+        if not available:
+            if query_status == "queried_but_empty":
+                intel = (
+                    f"已查询 {'/'.join(queried)}，均未收录该目标"
+                    "（这是「查了没收录」，不是「没查询」）"
+                )
+            else:
+                idle = [
+                    name for name, p in providers.items()
+                    if p["configured"] and not p["queried"]
+                ]
+                why = (
+                    "FOFA 只做域名/资产测绘（domain=\"...\" 语法），IP 目标需配置 "
+                    "SHODAN/CENSYS 才能反查"
+                    if ip_literal
+                    else "域名未解析出 IP，且可用数据源均未发起查询"
+                )
+                intel = f"未发起任何查询（已配置未查询: {'/'.join(idle)}）；原因: {why}"
+
         return {
             "content": [{
                 "type": "text",
                 "text": json.dumps({
                     "target": target,
-                    "ip": ip,
-                    "available": info is not None,
-                    "providers": {
-                        "shodan": shodan.enabled,
-                        "censys": censys.enabled,
-                    },
-                    "intel": info or "未查到情报（目标可能未被收录）",
+                    "ip": ip or "",
+                    "available": available,
+                    "query_status": query_status,
+                    "providers": providers,
+                    "intel": intel,
                 }, ensure_ascii=False, indent=2, default=str),
             }],
         }

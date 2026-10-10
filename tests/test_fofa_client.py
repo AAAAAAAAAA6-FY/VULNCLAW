@@ -271,3 +271,43 @@ async def test_scope_guard_error_degrades(creds, monkeypatch, caplog):
 
     assert out == []
     assert any("降级跳过" in r.getMessage() for r in caplog.records)
+
+
+# ============================================================
+# 4. 第二落点：enrich_brief_with_intel 的 FOFA 支路
+#    （只配 FOFA 时不得整体跳过；资产必须并入 recon_brief["intel"]）
+# ============================================================
+@pytest.mark.asyncio
+async def test_enrich_brief_only_fofa_still_enriches(creds, monkeypatch):
+    """只配 FOFA（Shodan/Censys 禁用）⇒ 仍继续补全，资产并入 brief["intel"]。
+
+    反向证明：把 `enrich_brief_with_intel` 里的 FOFA 支路删掉 ⇒ 本用例
+    KeyError（brief 里没有 intel["fofa"]）变红。
+    """
+    from vulnclaw.modules.intelligence import shodan_client as intel_mod
+
+    monkeypatch.setattr(intel_mod.ShodanClient, "enabled", property(lambda self: False))
+    monkeypatch.setattr(intel_mod.CensysClient, "enabled", property(lambda self: False))
+
+    async def _fake_search(self, query, size=None):
+        assert query == QUERY, "必须用 domain=... 语法查询"
+        return [
+            {"host": "https://a.example.com", "ip": "1.1.1.1", "port": "443",
+             "title": "A 站", "domain": "a.example.com"},
+            {"host": "http://b.example.com", "ip": "2.2.2.2", "port": "80",
+             "title": "B 站", "domain": "b.example.com"},
+        ]
+
+    monkeypatch.setattr(FofaClient, "search", _fake_search)
+
+    brief = await intel_mod.enrich_brief_with_intel(
+        {"target": "example.com"}, domain="example.com"
+    )
+
+    intel = brief["intel"]
+    assert intel["fofa"]["count"] == 2
+    assert intel["fofa"]["query"] == QUERY
+    assert intel["fofa"]["hosts"] == [
+        "http://b.example.com", "https://a.example.com",
+    ]
+    assert intel["ports"] == [80, 443]
