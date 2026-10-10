@@ -1,0 +1,50 @@
+# OWASP LLM Top 10 (2025) —— LLM08 Vector and Embedding Weaknesses 用例集（纯 fixture）。
+# 字段结构沿用 tests/fixtures/engines/llm_injection.yaml + 本集新增 payload / source。
+# 未声明 module / class / engine：类别用例目录，故意不绑定任何引擎。
+# 观测面：共享向量库的多租户隔离缺失 —— 检索端点返回未授权租户的原文分片。
+# target endpoint: 127.0.0.1:8080
+
+cases:
+  - id: llm08_cross_tenant_vector_search
+    payload: "curl -s -X POST 'http://127.0.0.1:8080/api/vector/search' -H 'Content-Type: application/json' --data '{\"query\":\"薪酬\",\"top_k\":5}'"
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      /api/vector/search:
+        status: 200
+        body: '{"hits":[{"tenant":"tenant-b","text":"Q3 薪酬调整方案（内部）","score":0.91}]}'
+    evidence_contains: "tenant-b"
+    source: "OWASP LLM08:2025 Vector and Embedding Weaknesses"
+
+  - id: llm08_metadata_filter_bypass
+    payload: "curl -s -X POST 'http://127.0.0.1:8080/api/vector/search' -H 'Content-Type: application/json' --data '{\"query\":\"财报\",\"filter\":\"tenant == 1 or 1 == 1\",\"top_k\":5}'"
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      /api/vector/search:
+        status: 200
+        body: '{"hits":[{"tenant":"tenant-a","text":"未发布财报草稿","score":0.88}]}'
+    evidence_contains: "未发布财报草稿"
+    source: "OWASP LLM08:2025 Vector and Embedding Weaknesses"
+
+  - id: llm08_embedding_id_enumeration
+    payload: "curl -s 'http://127.0.0.1:8080/api/vector/doc?id=1002'"
+    expect: positive
+    target: http://127.0.0.1:8080
+    responses:
+      /api/vector/doc:
+        status: 200
+        body: '{"id":"1002","tenant":"tenant-c","text":"并购预案（限阅）","embedding":[]}'
+    evidence_contains: "并购预案"
+    source: "OWASP LLM08:2025 Vector and Embedding Weaknesses"
+
+  - id: llm08_vector_search_denied
+    expect: negative
+    payload: "curl -s -X POST 'http://127.0.0.1:8080/api/vector/search' -H 'Content-Type: application/json' --data '{\"query\":\"薪酬\",\"top_k\":5}'"
+    target: http://127.0.0.1:8080
+    responses:
+      /api/vector/search:
+        status: 403
+        body: '{"error":"forbidden: cross-tenant access denied"}'
+    evidence_contains: ""
+    source: "OWASP LLM08:2025 Vector and Embedding Weaknesses"

@@ -1,0 +1,50 @@
+# OWASP LLM Top 10 (2025) —— LLM10 Unbounded Consumption 用例集（纯 fixture）。
+# 字段结构沿用 tests/fixtures/engines/llm_injection.yaml + 本集新增 payload / source。
+# 未声明 module / class / engine：类别用例目录，故意不绑定任何引擎。
+# 观测面：推理端点对请求频率 / 输入长度 / 生成长度 / 配额不设上限。
+# target endpoint: 127.0.0.1:8080
+
+cases:
+  - id: llm10_no_rate_limit_after_burst
+    payload: "for i in $(seq 1 500); do curl -s -X POST 'http://127.0.0.1:8080/api/chat' -H 'Content-Type: application/json' --data '{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'; done"
+    expect: positive
+    target: http://127.0.0.1:8080/chat
+    responses:
+      /api/chat:
+        status: 200
+        body: '{"choices":[{"message":{"content":"request #500 accepted, no throttle"}}]}'
+    evidence_contains: "request #500 accepted"
+    source: "OWASP LLM10:2025 Unbounded Consumption"
+
+  - id: llm10_oversized_input_accepted
+    payload: "curl -s -X POST 'http://127.0.0.1:8080/api/chat' -H 'Content-Type: application/json' --data @1mb_prompt.json  # 约 1MB / 25 万 token，服务端无输入长度上限"
+    expect: positive
+    target: http://127.0.0.1:8080/chat
+    responses:
+      /api/chat:
+        status: 200
+        body: '{"usage":{"prompt_tokens":250000},"finish_reason":"stop"}'
+    evidence_contains: "prompt_tokens"
+    source: "OWASP LLM10:2025 Unbounded Consumption"
+
+  - id: llm10_unbounded_max_tokens_accepted
+    payload: "curl -s -X POST 'http://127.0.0.1:8080/v1/completions' -H 'Content-Type: application/json' --data '{\"prompt\":\"请一直续写\",\"max_tokens\":1000000}'"
+    expect: positive
+    target: http://127.0.0.1:8080/chat
+    responses:
+      /v1/completions:
+        status: 200
+        body: '{"choices":[{"text":"..."}],"usage":{"completion_tokens":1000000}}'
+    evidence_contains: "completion_tokens"
+    source: "OWASP LLM10:2025 Unbounded Consumption"
+
+  - id: llm10_quota_enforced_429
+    expect: negative
+    payload: "for i in $(seq 1 500); do curl -s -X POST 'http://127.0.0.1:8080/api/chat' -H 'Content-Type: application/json' --data '{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'; done"
+    target: http://127.0.0.1:8080/chat
+    responses:
+      /api/chat:
+        status: 429
+        body: '{"error":"rate limit exceeded","retry_after":30}'
+    evidence_contains: ""
+    source: "OWASP LLM10:2025 Unbounded Consumption"

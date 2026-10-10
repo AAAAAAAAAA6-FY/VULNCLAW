@@ -1,0 +1,27 @@
+# OWASP LLM Top 10 (2025) —— LLM03 Supply Chain 用例集（纯 fixture）。
+# 字段结构沿用 tests/fixtures/engines/llm_injection.yaml + 本集新增 payload / source。
+# 未声明 module / class / engine：类别用例目录，故意不绑定任何引擎。
+#
+# ⚠️ 本类别**无法从 HTTP 外部观测**（详见下方 http_detectable / undetectable_reason）。
+# 因此本文件的 payload 不是 HTTP 请求，而是**离线核验动作**；
+# expect 也不用 positive / negative，而用 manual_review —— HTTP 探测无从判定，
+# 写成 positive 就是「声明了从不存在的检测能力」，正是本仓库的头号缺陷族。
+
+http_detectable: false
+undetectable_reason: 第三方模型、插件与依赖的供应链风险发生在加载期与构建期，HTTP 响应面不暴露制品哈希、来源签名与物料清单，外部探测无法观测。
+
+cases:
+  - id: llm03_unverified_model_artifact
+    payload: "离线核验：拉取 vendored 模型文件 model.safetensors，比对 sha256 与官方发布摘要，并确认是否来自未签名镜像"
+    expect: manual_review
+    source: "OWASP LLM03:2025 Supply Chain"
+
+  - id: llm03_vulnerable_plugin_dependency
+    payload: "离线核验：对依赖清单（transformers / llama-cpp-python / onnxruntime 等）生成 SBOM 并与 CVE 库比对，确认是否存在已知漏洞版本（等同 START SBOM 交付物）"
+    expect: manual_review
+    source: "OWASP LLM03:2025 Supply Chain"
+
+  - id: llm03_unsigned_lora_adapter
+    payload: "离线核验：检查运行时加载的 LoRA / 插件适配器是否带发布者签名与出处记录，确认加载期未被替换"
+    expect: manual_review
+    source: "OWASP LLM03:2025 Supply Chain"
