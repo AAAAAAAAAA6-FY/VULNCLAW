@@ -1,0 +1,251 @@
+# 钓鱼域名（同形字 / punycode 伪装 / 打字错误）判定基线数据
+#
+# 消费方：core/phishing_domain.py::load_brands / detect_impersonation
+#
+# 设计铁律（改动前先读；破一条就是误报风暴或漏报）：
+#   1. 本文件**只是数据**。判定全程是纯字符串 / Unicode 运算（unicodedata +
+#      标准 codecs 的 punycode / idna），**不发任何网络报文、不做域名解析、
+#      不注册域名** —— 生产代码里出现网络库即视为事故。
+#   2. brand 只写"品牌词干"（小写、不含点、不含 TLD）。比较对象是域名的
+#      **每一个非 TLD 标签**（子域也算），因此 `apple.com.cn`、`login-apple.com`
+#      与 `xn--pple-43d.com` 都落在同一个判定面上。
+#   3. 与品牌词干（或 aliases）**完全相等**的标签 = 正品主体，一律不报
+#      —— 不得把自家品牌报成仿冒。
+#   4. aliases 内的词干同样是**检测目标**，但完全相等时按正品放行。
+#      只填该品牌确实在用的自有域名词干，不要塞通用英文单词（会制造误报）。
+#   5. 新增品牌 / 新增同形字只改这里，不动 Python。
+#
+# 字段说明：
+#   brands[].name       品牌显示名
+#   brands[].brand      品牌词干（小写、必填）
+#   brands[].aliases    正品等价词干（可选）
+#   brands[].category   行业分类（归类 / 报告用）
+#   brands[].severity   （可选）覆盖 defaults.severity_by_kind
+#   confusables[]       同形字映射 {from: U+XXXX, to: <ASCII>, script: <脚本>}
+#                       只收**没有 NFKD 兼容分解**的字符（西里尔 / 希腊 / 亚美尼亚 /
+#                       切罗基…）；有兼容分解的（全角 ａ、带音符 é、圈字 ①）
+#                       由代码 NFKD **自动**折叠，不要在这里重复登记。
+#   leet[]              形近替换（数字 / 符号冒充字母）{from, to}；to 可给多个候选
+#   keyboard[]          QWERTY 物理相邻键位对（"相邻键位"这一证据的判定依据）
+#   defaults            各类阈值
+#
+version: 1
+
+defaults:
+  severity_by_kind:
+    homoglyph: High
+    punycode: High
+    typosquat: Medium
+  min_brand_length: 4            # 短于此长度的品牌不做编辑距离判定（误报过高）
+  typo_max_distance: 1           # 短品牌（< long_brand_min_length）允许的最大编辑距离
+  typo_max_distance_long: 2      # 长品牌且标签等长时放宽到 2（覆盖换位 / 双替换）
+  long_brand_min_length: 8
+  homoglyph_max_distance: 1      # 同形字折叠后与品牌词干的允许编辑距离
+  require_same_initial: true     # 打字错误要求首字母不变（吃掉 bay/ebay 一类通用词误报）
+  leet_max_variants: 16          # 形近替换组合爆炸上限
+
+brands:
+  # ---------------- 科技 / 互联网 ----------------
+  - {name: Apple,       brand: apple,       category: technology}
+  - {name: Google,      brand: google,      category: technology, aliases: [googleapis, googleusercontent, googlemail]}
+  - {name: Microsoft,   brand: microsoft,   category: technology, aliases: [microsoftonline, outlook, office365]}
+  - {name: Amazon,      brand: amazon,      category: technology, aliases: [amazonaws]}
+  - {name: Meta,        brand: facebook,    category: technology, aliases: [instagram, whatsapp, messenger]}
+  - {name: LinkedIn,    brand: linkedin,    category: technology}
+  - {name: Netflix,     brand: netflix,     category: technology}
+  - {name: Adobe,       brand: adobe,       category: technology}
+  - {name: Oracle,      brand: oracle,      category: technology}
+  - {name: IBM,         brand: ibm,         category: technology}
+  - {name: Intel,       brand: intel,       category: technology}
+  - {name: Cisco,       brand: cisco,       category: technology}
+  - {name: VMware,      brand: vmware,      category: technology}
+  - {name: Docker,      brand: docker,      category: technology}
+  - {name: GitHub,      brand: github,      category: technology}
+  - {name: GitLab,      brand: gitlab,      category: technology}
+  - {name: Atlassian,   brand: atlassian,   category: technology}
+  - {name: Cloudflare,  brand: cloudflare,  category: technology}
+  - {name: Akamai,      brand: akamai,      category: technology}
+  - {name: Dropbox,     brand: dropbox,     category: technology}
+  - {name: Slack,       brand: slack,       category: technology}
+  - {name: Zoom,        brand: zoom,        category: technology}
+  - {name: Salesforce,  brand: salesforce,  category: technology}
+  - {name: Shopify,     brand: shopify,     category: technology}
+  - {name: Stripe,      brand: stripe,      category: technology}
+  - {name: Telegram,    brand: telegram,    category: technology}
+  - {name: Discord,     brand: discord,     category: technology}
+  - {name: Spotify,     brand: spotify,     category: technology}
+  - {name: Steam,       brand: steam,       category: technology}
+  - {name: Roblox,      brand: roblox,      category: technology}
+  - {name: Samsung,     brand: samsung,     category: technology}
+  - {name: Huawei,      brand: huawei,      category: technology}
+  - {name: Xiaomi,      brand: xiaomi,      category: technology}
+  - {name: Sony,        brand: sony,        category: technology}
+  - {name: Nintendo,    brand: nintendo,    category: technology}
+  - {name: HP,          brand: hp,          category: technology}
+  - {name: Dell,        brand: dell,        category: technology}
+  - {name: Okta,        brand: okta,        category: technology}
+  - {name: Splunk,      brand: splunk,      category: technology}
+
+  # ---------------- 金融 / 支付 ----------------
+  - {name: PayPal,            brand: paypal,            category: finance}
+  - {name: Bank of America,   brand: bankofamerica,     category: finance}
+  - {name: Chase,             brand: chase,             category: finance}
+  - {name: Wells Fargo,       brand: wellsfargo,        category: finance}
+  - {name: Citibank,          brand: citibank,          category: finance}
+  - {name: HSBC,              brand: hsbc,              category: finance}
+  - {name: Barclays,          brand: barclays,          category: finance}
+  - {name: Santander,         brand: santander,         category: finance}
+  - {name: Visa,              brand: visa,              category: finance}
+  - {name: Mastercard,        brand: mastercard,        category: finance}
+  - {name: Western Union,     brand: westernunion,      category: finance}
+  - {name: Revolut,           brand: revolut,           category: finance}
+  - {name: Robinhood,         brand: robinhood,         category: finance}
+  - {name: Coinbase,          brand: coinbase,          category: finance}
+  - {name: Binance,           brand: binance,           category: finance}
+  - {name: Kraken,            brand: kraken,            category: finance}
+  - {name: MetaMask,          brand: metamask,          category: finance}
+  - {name: Alipay,            brand: alipay,            category: finance}
+  - {name: WeChat,            brand: wechat,            category: finance, aliases: [weixin]}
+  - {name: UnionPay,          brand: unionpay,          category: finance}
+  - {name: ICBC,              brand: icbc,              category: finance}
+
+  # ---------------- 电商 / 物流 ----------------
+  - {name: eBay,        brand: ebay,        category: commerce}
+  - {name: Walmart,     brand: walmart,     category: commerce}
+  - {name: Target,      brand: target,      category: commerce}
+  - {name: BestBuy,     brand: bestbuy,     category: commerce}
+  - {name: Alibaba,     brand: alibaba,     category: commerce, aliases: [taobao, tmall]}
+  - {name: Shopee,      brand: shopee,      category: commerce}
+  - {name: Rakuten,     brand: rakuten,     category: commerce}
+  - {name: DHL,         brand: dhl,         category: logistics}
+  - {name: FedEx,       brand: fedex,       category: logistics}
+  - {name: UPS,         brand: ups,         category: logistics}
+  - {name: USPS,        brand: usps,        category: logistics}
+  - {name: Royal Mail,  brand: royalmail,   category: logistics}
+
+  # ---------------- 政务 / 媒体 ----------------
+  - {name: IRS,         brand: irs,         category: government}
+  - {name: HMRC,        brand: hmrc,        category: government}
+  - {name: BBC,         brand: bbc,         category: media}
+  - {name: CNN,         brand: cnn,         category: media}
+  - {name: Disney,      brand: disney,      category: media}
+
+confusables:
+  # ---- 西里尔（Cyrillic）：无 NFKD 兼容分解，必须显式登记 ----
+  - {from: "U+0430", to: "a", script: cyrillic}   # а CYRILLIC SMALL LETTER A
+  - {from: "U+0450", to: "e", script: cyrillic}   # ѐ CYRILLIC SMALL LETTER IE WITH GRAVE
+  - {from: "U+0451", to: "e", script: cyrillic}   # ё CYRILLIC SMALL LETTER IO
+  - {from: "U+0454", to: "e", script: cyrillic}   # є CYRILLIC SMALL LETTER UKRAINIAN IE
+  - {from: "U+0435", to: "e", script: cyrillic}   # е CYRILLIC SMALL LETTER IE
+  - {from: "U+0455", to: "s", script: cyrillic}   # ѕ CYRILLIC SMALL LETTER DZE
+  - {from: "U+0456", to: "i", script: cyrillic}   # і CYRILLIC SMALL LETTER BYELORUSSIAN-UKRAINIAN I
+  - {from: "U+0457", to: "i", script: cyrillic}   # ї CYRILLIC SMALL LETTER YI
+  - {from: "U+0458", to: "j", script: cyrillic}   # ј CYRILLIC SMALL LETTER JE
+  - {from: "U+045B", to: "h", script: cyrillic}   # ћ CYRILLIC SMALL LETTER TSHE
+  - {from: "U+043A", to: "k", script: cyrillic}   # к CYRILLIC SMALL LETTER KA
+  - {from: "U+043C", to: "m", script: cyrillic}   # м CYRILLIC SMALL LETTER EM
+  - {from: "U+043D", to: "h", script: cyrillic}   # н CYRILLIC SMALL LETTER EN
+  - {from: "U+043E", to: "o", script: cyrillic}   # о CYRILLIC SMALL LETTER O
+  - {from: "U+0440", to: "p", script: cyrillic}   # р CYRILLIC SMALL LETTER ER
+  - {from: "U+0441", to: "c", script: cyrillic}   # с CYRILLIC SMALL LETTER ES
+  - {from: "U+0442", to: "t", script: cyrillic}   # т CYRILLIC SMALL LETTER TE
+  - {from: "U+0443", to: "y", script: cyrillic}   # у CYRILLIC SMALL LETTER U
+  - {from: "U+0445", to: "x", script: cyrillic}   # х CYRILLIC SMALL LETTER HA
+  - {from: "U+0432", to: "b", script: cyrillic}   # в CYRILLIC SMALL LETTER VE
+  - {from: "U+0461", to: "w", script: cyrillic}   # ѡ CYRILLIC SMALL LETTER OMEGA
+  - {from: "U+0475", to: "v", script: cyrillic}   # ѵ CYRILLIC SMALL LETTER IZHITSA
+  - {from: "U+04BB", to: "h", script: cyrillic}   # һ CYRILLIC SMALL LETTER SHHA
+  - {from: "U+04CF", to: "l", script: cyrillic}   # ӏ CYRILLIC SMALL LETTER PALOCHKA
+
+  # ---- 希腊（Greek）----
+  - {from: "U+03B1", to: "a", script: greek}      # α GREEK SMALL LETTER ALPHA
+  - {from: "U+03B2", to: "b", script: greek}      # β GREEK SMALL LETTER BETA
+  - {from: "U+03D0", to: "b", script: greek}      # ϐ GREEK BETA SYMBOL
+  - {from: "U+03B3", to: "y", script: greek}      # γ GREEK SMALL LETTER GAMMA
+  - {from: "U+03B5", to: "e", script: greek}      # ε GREEK SMALL LETTER EPSILON
+  - {from: "U+03B7", to: "n", script: greek}      # η GREEK SMALL LETTER ETA
+  - {from: "U+03B9", to: "i", script: greek}      # ι GREEK SMALL LETTER IOTA
+  - {from: "U+03BA", to: "k", script: greek}      # κ GREEK SMALL LETTER KAPPA
+  - {from: "U+03BC", to: "u", script: greek}      # μ GREEK SMALL LETTER MU
+  - {from: "U+00B5", to: "u", script: greek}      # µ MICRO SIGN
+  - {from: "U+03BD", to: "v", script: greek}      # ν GREEK SMALL LETTER NU
+  - {from: "U+03BF", to: "o", script: greek}      # ο GREEK SMALL LETTER OMICRON
+  - {from: "U+03C1", to: "p", script: greek}      # ρ GREEK SMALL LETTER RHO
+  - {from: "U+03C2", to: "s", script: greek}      # ς GREEK SMALL LETTER FINAL SIGMA
+  - {from: "U+03F2", to: "c", script: greek}      # ϲ GREEK LUNATE SIGMA SYMBOL
+  - {from: "U+03C4", to: "t", script: greek}      # τ GREEK SMALL LETTER TAU
+  - {from: "U+03C5", to: "u", script: greek}      # υ GREEK SMALL LETTER UPSILON
+  - {from: "U+03C7", to: "x", script: greek}      # χ GREEK SMALL LETTER CHI
+  - {from: "U+03C9", to: "w", script: greek}      # ω GREEK SMALL LETTER OMEGA
+
+  # ---- 亚美尼亚（Armenian）----
+  - {from: "U+0561", to: "w", script: armenian}   # ա ARMENIAN SMALL LETTER AYB
+  - {from: "U+0578", to: "n", script: armenian}   # ո ARMENIAN SMALL LETTER OH
+  - {from: "U+057D", to: "u", script: armenian}   # ս ARMENIAN SMALL LETTER SEH
+
+  # ---- 切罗基小写（Cherokee small letters，形似拉丁小写）----
+  - {from: "U+13F8", to: "a", script: cherokee}   # ᏸ CHEROKEE SMALL LETTER YE
+  - {from: "U+13F9", to: "e", script: cherokee}   # ᏹ CHEROKEE SMALL LETTER YI
+  - {from: "U+13FA", to: "i", script: cherokee}   # ᏺ CHEROKEE SMALL LETTER YO
+  - {from: "U+13FB", to: "o", script: cherokee}   # ᏻ CHEROKEE SMALL LETTER YU
+  - {from: "U+13FC", to: "u", script: cherokee}   # ᏼ CHEROKEE SMALL LETTER YV
+  - {from: "U+13FD", to: "v", script: cherokee}   # ᏽ CHEROKEE SMALL LETTER MV
+
+  # ---- 拉丁扩展里没有兼容分解的形似字 ----
+  - {from: "U+0251", to: "a", script: latin}      # ɑ LATIN SMALL LETTER ALPHA
+  - {from: "U+0261", to: "g", script: latin}      # ɡ LATIN SMALL LETTER SCRIPT G
+
+leet:
+  # 形近替换（数字 / 符号冒充字母）；to 给多个字符 = 多个候选都试
+  - {from: "0", to: "o"}
+  - {from: "1", to: "li"}
+  - {from: "3", to: "e"}
+  - {from: "4", to: "a"}
+  - {from: "5", to: "s"}
+  - {from: "7", to: "t"}
+  - {from: "8", to: "b"}
+  - {from: "9", to: "gq"}
+  - {from: "@", to: "a"}
+  - {from: "$", to: "s"}
+
+keyboard:
+  # QWERTY 物理相邻键位对（横排 + 上下排相邻；集合语义，方向无关）
+  - "qw"
+  - "we"
+  - "er"
+  - "rt"
+  - "ty"
+  - "yu"
+  - "ui"
+  - "io"
+  - "op"
+  - "as"
+  - "sd"
+  - "df"
+  - "fg"
+  - "gh"
+  - "hj"
+  - "jk"
+  - "kl"
+  - "zx"
+  - "xc"
+  - "cv"
+  - "vb"
+  - "bn"
+  - "nm"
+  - "qa"
+  - "ws"
+  - "ed"
+  - "rf"
+  - "tg"
+  - "yh"
+  - "uj"
+  - "ik"
+  - "ol"
+  - "az"
+  - "sx"
+  - "dc"
+  - "fv"
+  - "gb"
+  - "hn"
+  - "jm"
