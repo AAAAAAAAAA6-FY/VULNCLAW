@@ -27,6 +27,16 @@ __all__ = ["ADEnumEngine"]
 
 _LDAP_PORT = 389
 _SMB_PORT = 445
+# `userAccountControl` 位标志（`_DEFAULT_QUERIES` 里已经在查这个属性 ⇒ 判定这些位**零额外流量**）。
+# 只读取目录里已有的属性值并按位判定，不请求票据、不做任何认证尝试。
+_UAC_ACCOUNTDISABLE = 0x00000002
+_UAC_PASSWD_NOTREQD = 0x00000020
+_UAC_PASSWD_CANT_CHANGE = 0x00000040
+_UAC_ENCRYPTED_TEXT_PWD_ALLOWED = 0x00000080
+_UAC_DONT_EXPIRE_PASSWORD = 0x00010000
+_UAC_TRUSTED_FOR_DELEGATION = 0x00080000
+# 备查（未判定）：NOT_DELEGATED=0x00100000、USE_DES_KEY_ONLY=0x00200000、PASSWORD_EXPIRED=0x00800000
+_UAC_DONT_REQ_PREAUTH = 0x00400000
 _DEFAULT_QUERIES: Tuple[Tuple[str, str, List[str]], ...] = (
     (
         "users",
@@ -254,8 +264,18 @@ class ADEnumEngine(BaseEngine):
             uac = self._uac_of(data)
             if uac & 2:
                 reasons.append("account disabled")
-            if uac & 0x400000:
+            if uac & _UAC_DONT_REQ_PREAUTH:
                 reasons.append("DONT_REQ_PREAUTH / AS-REP roastable")
+            if uac & _UAC_PASSWD_NOTREQD:
+                reasons.append("PASSWD_NOTREQD / 密码可为空")
+            if uac & _UAC_DONT_EXPIRE_PASSWORD:
+                reasons.append("DONT_EXPIRE_PASSWORD / 密码永不过期")
+            if uac & _UAC_ENCRYPTED_TEXT_PWD_ALLOWED:
+                reasons.append("ENCRYPTED_TEXT_PWD_ALLOWED / 允许可逆加密存储密码")
+            if uac & _UAC_TRUSTED_FOR_DELEGATION:
+                reasons.append("TRUSTED_FOR_DELEGATION / 可被委派（可被用于提权）")
+            if uac & _UAC_PASSWD_CANT_CHANGE:
+                reasons.append("PASSWD_CANT_CHANGE / 用户不能改密码")
             if data.get("servicePrincipalName"):
                 reasons.append("service principal present / Kerberoastable")
             if data.get("adminCount"):

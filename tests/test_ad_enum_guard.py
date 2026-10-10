@@ -713,3 +713,104 @@ def test_ad_enum_is_statically_scheduled():
     assert "re_static" not in glob and "mobile_static" not in glob, (
         "样本型引擎混进了**发 URL 的**目标级池：调度器会拿扫描 target（URL）调它"
     )
+
+
+# ======================================================================================
+# 第九组：`userAccountControl` 危险位判定（只读，零额外流量）
+#
+# ⚠️ 这些位**全部**来自 `_DEFAULT_QUERIES` 本来就在查的 `userAccountControl` 属性，
+# 判定发生在 `_entry_finding` 里 —— **没有新增任何 LDAP 查询、没有新增任何网络动作**，
+# 更不会在目标上产生认证失败日志或票据请求。
+# ======================================================================================
+
+# 常量名 → (模块常量, 位值, 期望出现在 description 里的标志名, 期望的语义文本)
+# ⚠️ ACCOUNTDISABLE 的文案是**既有**的 "account disabled"（既有断言依赖它，不许改），
+#    所以它那两列都是原文；其余位是本次新增，标志名与中文语义同时写进 description。
+UAC_DANGEROUS_BITS = [
+    ("_UAC_ACCOUNTDISABLE", 0x00000002, "account disabled", "account disabled"),
+    ("_UAC_PASSWD_NOTREQD", 0x00000020, "PASSWD_NOTREQD", "密码可为空"),
+    ("_UAC_PASSWD_CANT_CHANGE", 0x00000040, "PASSWD_CANT_CHANGE", "用户不能改密码"),
+    ("_UAC_ENCRYPTED_TEXT_PWD_ALLOWED", 0x00000080, "ENCRYPTED_TEXT_PWD_ALLOWED", "允许可逆加密存储密码"),
+    ("_UAC_DONT_EXPIRE_PASSWORD", 0x00010000, "DONT_EXPIRE_PASSWORD", "密码永不过期"),
+    ("_UAC_TRUSTED_FOR_DELEGATION", 0x00080000, "TRUSTED_FOR_DELEGATION", "可被委派"),
+    ("_UAC_DONT_REQ_PREAUTH", 0x00400000, "DONT_REQ_PREAUTH", "AS-REP roastable"),
+]
+
+
+def _users_findings_for_uac(uac_value):
+    """真的跑一次 `scan()`，把 users 查询的结果喂进去，取回 users finding。"""
+    users_filter = _DEFAULT_QUERIES[0][1]
+    entry = _entry(
+        distinguishedName="CN=Alice,DC=corp,DC=local", userAccountControl=[str(uac_value)]
+    )
+    conn = _FakeConn(entries_by_needle={users_filter: [entry]})
+    findings = asyncio.run(
+        ADEnumEngine(ldap_factory=lambda *a: conn).scan(
+            LOOPBACK_TARGET, None, authorities=LOOPBACK_AUTH
+        )
+    )
+    return [f for f in findings if f["method"] == "LDAP-USERS"]
+
+
+def test_uac_bit_constants_match_the_well_known_values():
+    """去魔数守卫：常量表的值必须等于 AD 规范里的位值（改错一位 = 判定全错）。"""
+    for name, expected, _flag, _zh in UAC_DANGEROUS_BITS:
+        actual = getattr(ad_mod, name, None)
+        assert actual == expected, f"{name} 应为 {hex(expected)}，实际 {actual!r}"
+
+
+@pytest.mark.parametrize("name,bit,flag,_zh", UAC_DANGEROUS_BITS)
+def test_each_dangerous_uac_bit_is_reported(name, bit, flag, _zh):
+    """每个危险位单独置位都必须产出一条 users finding（缺一个 = 该位没判）。"""
+    hits = _users_findings_for_uac(bit)
+    assert len(hits) == 1, f"{flag} 置位后应恰好一条 users finding，实际 {hits}"
+    assert flag in hits[0]["description"], (
+        f"{flag} 置位但 description 里没有该标志：{hits[0]['description']!r}"
+    )
+
+
+@pytest.mark.parametrize("name,bit,flag,zh", UAC_DANGEROUS_BITS)
+def test_each_dangerous_uac_bit_carries_its_chinese_meaning(name, bit, flag, zh):
+    """标志名之外还要带上中文语义 —— 只给魔数/英文缩写等于没解释风险。"""
+    hits = _users_findings_for_uac(bit)
+    assert zh in hits[0]["description"], (
+        f"{flag} 的 description 缺中文语义 {zh!r}：{hits[0]['description']!r}"
+    )
+
+
+def test_clean_account_produces_no_finding():
+    """反向对照：普通账号（NORMAL_ACCOUNT=0x200，无危险位）不得产出 finding。
+
+    没有这条，把判定写成 `if True: reasons.append(...)` 也会全绿 —— 那等于
+    对**每一个账号**都报风险。
+    """
+    hits = _users_findings_for_uac(0x0200)
+    assert hits == [], f"UAC 干净的账号不该产出 finding，实际 {hits}"
+
+
+def test_uac_zero_produces_no_finding():
+    """UAC 完全为空（属性缺失/为 0）时也不得产出 finding。"""
+    hits = _users_findings_for_uac(0)
+    assert hits == [], f"UAC=0 的账号不该产出 finding，实际 {hits}"
+
+
+def test_multiple_dangerous_bits_are_all_reported():
+    """多个位同时置位 ⇒ 全部进 description（不是短路只报第一个）。"""
+    combined = 0x00000020 | 0x00010000 | 0x00080000
+    hits = _users_findings_for_uac(combined)
+    desc = hits[0]["description"]
+    for flag in ("PASSWD_NOTREQD", "DONT_EXPIRE_PASSWORD", "TRUSTED_FOR_DELEGATION"):
+        assert flag in desc, f"{flag} 未出现在合并命中的 description 里：{desc!r}"
+
+
+def test_uac_non_numeric_value_is_treated_as_zero():
+    """坏值不得崩、也不得编造 finding（`_uac_of` 返回 0）。"""
+    users_filter = _DEFAULT_QUERIES[0][1]
+    entry = _entry(distinguishedName="CN=Alice,DC=corp,DC=local", userAccountControl=["not-a-number"])
+    conn = _FakeConn(entries_by_needle={users_filter: [entry]})
+    findings = asyncio.run(
+        ADEnumEngine(ldap_factory=lambda *a: conn).scan(
+            LOOPBACK_TARGET, None, authorities=LOOPBACK_AUTH
+        )
+    )
+    assert [f for f in findings if f["method"] == "LDAP-USERS"] == []
