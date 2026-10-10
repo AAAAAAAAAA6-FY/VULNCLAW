@@ -136,24 +136,45 @@ thirdparty/**/*.pem
 thirdparty/**/*.crt
 thirdparty/**/*.jks
 thirdparty/**/*.keystore
-thirdparty/rad_ca.*                        # rad（爬虫）自带根 CA 公私钥一对，绝不入库
+# rad（爬虫）自带根 CA 公私钥一对，绝不入库
+# ⚠️ 2026-10-11 修正：本行原先写成行尾注释（"thirdparty/rad_ca.*   # rad…绝不入库"）
+#    ⇒ **整条规则失效** —— gitignore 只把"整行 # 开头"当注释，行尾的 # 是**模式的一部分**。
+#    实测证据：`git check-ignore -v thirdparty/rad_ca.cert` 无输出（未匹配）。
+#    后果：rad_ca.cert 被 git 跟踪入库、rad_ca.key 处于"未跟踪且未忽略"的裸奔状态。
+#    注释必须单独占一行。
+thirdparty/rad_ca.*
 
 # ---------- 第三方整包代码仓库（避免再分发许可冲突 + 爆仓） ----------
-thirdparty/nuclei-templates/              # 官方 MIT 但不打整包 818MB
-thirdparty/PentestGPT/                    # 他人项目 + 本地改过 (modified content)
-thirdparty/OneForAll/                     # 他人项目
-thirdparty/nyxstrike/                     # 他人项目 + password_cracking 敏感
-thirdparty/sqlmap/                        # sqlmap 让用户自己下官方
-thirdparty/dirsearch/                     # 让用户自己下 dirsearch
-thirdparty/testssl.sh/                    # testssl.sh 官方整包
-thirdparty/Ehole/                         # Ehole 解压目录
-thirdparty/gitleaks_*/                    # gitleaks 各版本解压目录（已包含 release 的 .exe 在上段）
-thirdparty/iox_*/                         # iox 解压目录
-thirdparty/trivy_*/                       # trivy 各版本解压目录
-thirdparty/rad/                           # rad 爬虫配置（含 CA key / config）
+# ⚠️ 2026-10-11 修正：以下 12 行原先都带**行尾注释** ⇒ 全部失效（同上）。
+# 官方 MIT 但不打整包 818MB
+thirdparty/nuclei-templates/
+# 他人项目 + 本地改过 (modified content)
+thirdparty/PentestGPT/
+# 他人项目
+thirdparty/OneForAll/
+# 他人项目 + password_cracking 敏感
+thirdparty/nyxstrike/
+# sqlmap 让用户自己下官方
+thirdparty/sqlmap/
+# 让用户自己下 dirsearch
+thirdparty/dirsearch/
+# testssl.sh 官方整包
+thirdparty/testssl.sh/
+# Ehole 解压目录
+thirdparty/Ehole/
+# gitleaks 各版本解压目录（已包含 release 的 .exe 在上段）
+thirdparty/gitleaks_*/
+# iox 解压目录
+thirdparty/iox_*/
+# trivy 各版本解压目录
+thirdparty/trivy_*/
+# rad 爬虫配置（含 CA key / config）
+thirdparty/rad/
 
 # ---------- 第三/单方大字典 ----------
-thirdparty/routes-large.kite              # 大字典 kite routes（用户可自己从 kite 官方下载，避免 200MB 入仓）
+# 大字典 kite routes（用户可自己从 kite 官方下载，避免 200MB 入仓）
+# ⚠️ 2026-10-11 修正：原为行尾注释 ⇒ 整条规则失效
+thirdparty/routes-large.kite
 
 # ---------- 第三方工具说明性文件（不入库的项目的多语 README 等） ----------
 # （保持 thirdparty/VERSIONS.md / LICENSE.md / LICENSE.txt / tools.yaml 入库，
@@ -163,8 +184,11 @@ thirdparty/README_*.md
 thirdparty/extensions/BurpExtender_Full.py
 
 # ---------- 遗留过期的 Bridge 扩展文件（已被 VulnclawBridge.java 正式版替代） ----------
-thirdparty/BurpExtender.py                # 老版单文件 Python extender，已淘汰
-thirdparty/extensions/                    # 整个 extensions 旧目录（只有一个 BurpExtender_Full.py，上面已 ignore）
+# 老版单文件 Python extender，已淘汰
+thirdparty/BurpExtender.py
+# 整个 extensions 旧目录（只有一个 BurpExtender_Full.py，上面已 ignore）
+# ⚠️ 2026-10-11 修正：上面两行原为行尾注释 ⇒ 两条规则全部失效
+thirdparty/extensions/
 
 
 
