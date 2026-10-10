@@ -630,7 +630,7 @@ def _kev_rank(v: Dict) -> int:
     return 0 if raw else 1
 
 
-def normalize_vulns(vulns):
+def normalize_vulns(vulns, *, sort: bool = True):
     """渲染前统一处理漏洞列表。
 
     1) 去重：按 (url, type, parameter) 去重，避免多引擎对同一点位重复刷屏；
@@ -639,6 +639,13 @@ def normalize_vulns(vulns):
 
     ⚠️ KEV 必须在本函数里参与排序：2026-10-10 实测，只在
     `phases_report` 里排序的话，过一遍本函数就被重排掉了（HTML/Markdown 看不到置顶）。
+
+    3) `sort=False`：只去重 + enrich，**保持原索引顺序**。`enrich_report` 往
+       `report_data["vulnerabilities"]` **回写**时必须用它：那份 dict 的既有契约是
+       "脏数据原样保留且**不因排序移动**"（下游按下标取值，移位即错位）——
+       2026-10-04 的注释与 `test_finding_schema.py::test_enrich_report_survives_bad_findings`
+       共同固定了这一点。**渲染层（HTML/Markdown/SARIF/CSV）仍走默认排序**，
+       所以 KEV 置顶不受影响（它穿过的是渲染层，不是持久化的 report dict）。
     """
     seen = set()
     unique = []
@@ -695,7 +702,8 @@ def normalize_vulns(vulns):
         cvss = _numeric_cvss(v)
         return (_kev_rank(v), SEVERITY_RANK.get(severity, 5), -cvss)
 
-    unique.sort(key=rank)
+    if sort:
+        unique.sort(key=rank)
     return unique
 
 def _truncate_text(value, max_chars: int) -> str:
@@ -852,7 +860,9 @@ def enrich_report(report_data):
     B1：同时就地补写 finding schema v1 附加键（apply_schema_inplace，纯新增，
     非 dict 条目跳过，保证坏 finding 不阻断报告链路）。
     """
-    vulns = normalize_vulns(report_data.get("vulnerabilities") or [])
+    # sort=False：回写必须**保序**（脏数据不因排序移动 ⇒ 下游按下标取值不错位）。
+    # 渲染层各自调 normalize_vulns()（默认排序）⇒ KEV 置顶照旧生效。
+    vulns = normalize_vulns(report_data.get("vulnerabilities") or [], sort=False)
     # 2026-10-04：`build_distribution` 的入参改为**去重后**的 vulns。
     # 它产出的 `distribution.by_severity` 被 HTML 分布图/严重级卡片与 PDF 表格**共用**；
     # 原先用原始列表 ⇒ 分布图按"含重复"统计，而同一份报告的漏洞明细已按去重后展示，
