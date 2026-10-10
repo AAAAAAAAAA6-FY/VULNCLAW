@@ -230,6 +230,11 @@ _MULTI_PARAM_RE = re.compile(r"[&,;]+")
 SCHEMA_ADDITIVE_KEYS: Tuple[str, ...] = (
     "finding_id", "schema_version", DETECTION_KEY, "status",
     "verification", "reproduction", "oob", "evidence_items",
+    # P0-1 在野利用情报（CISA KEV / FIRST EPSS）。**外部源派生 = 不是原生漏洞信号**：
+    # 既不参与 detection 分级，也不参与 verified/status 推导 —— 原生信号是闭集
+    # （见 `_has_native_verification_signal`），KEV/EPSS 刻意不在其中。
+    # 缺数据时恒定给 False / 0.0，与其它附加键同一契约。
+    "kev_known_exploited", "epss_score",
 )
 
 
@@ -716,6 +721,14 @@ def to_schema_v1(finding: Any) -> Dict[str, Any]:
     out["verification"] = build_verification(out)
     out["reproduction"] = build_reproduction(out)
     out["oob"] = build_oob(out)
+    # P0-1：在野利用情报**恒定给出**（缺数据 = False / 0.0），与其它附加键同一契约
+    # （`test_finding_schema` 对 SCHEMA_ADDITIVE_KEYS 有完备性断言：每个键都必须存在）。
+    # ⚠️ 只做展示与排序，**不参与** detection/status/confidence 推导。
+    out["kev_known_exploited"] = bool(_truthy(out.get("kev_known_exploited")))
+    try:
+        out["epss_score"] = float(out.get("epss_score") or 0.0)
+    except (TypeError, ValueError):
+        out["epss_score"] = 0.0
     return out
 
 

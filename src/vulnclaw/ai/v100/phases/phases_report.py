@@ -451,6 +451,61 @@ def _build_review_manifest_safe(orch) -> Dict:
         return empty
 
 
+async def enrich_findings_with_intel(findings: List[Dict]) -> Dict:
+    """P0-1：按 finding 里的 CVE 号回填 `kev_known_exploited` / `epss_score`。
+
+    **为什么接在这一层**：`_generate_report` 是报告前唯一持有**完整** findings 的时点，
+    而既有的 CWE/OWASP 回填就在同一函数内、且发生在排序**之前** ⇒ 回填结果能影响
+    展示顺序（KEV 命中置顶）。接在各引擎里则要改三个引擎，且覆盖不到导入/历史源。
+
+    **口径复用**：CVE 号一律用 `core.report_generator._extract_cve_ids` 抽 ——
+    那是全仓唯一的 CVE 抽取口径（扫 type/url/evidence/ai_reason/reproduce_cmd 文本
+    加 `cve_poc.cve_id`）。**不另发明第二套**，否则两处口径必然漂移。
+
+    **失败处理**：整段包在 try/except 里。情报源不可达时 `fetch_*` 自己返回 `{}`
+    并记 SKIPPED；这里只兜"连导入都失败"这类意外 —— **情报缺失绝不能让报告生不出来**。
+    """
+    stats = {"findings_with_cve": 0, "kev_hits": 0, "epss_hits": 0, "skipped": False}
+    try:
+        from vulnclaw.core.report_generator import _extract_cve_ids
+        from vulnclaw.modules.intelligence import kev_epss
+
+        # 一次拉取、批量比对（不是每条 finding 拉一次）；不可达时返回 {}，不抛
+        await kev_epss.fetch_kev()
+        await kev_epss.fetch_epss()
+
+        for v in findings or []:
+            if not isinstance(v, dict):
+                continue
+            cves = _extract_cve_ids(v)
+            if not cves:
+                continue
+            stats["findings_with_cve"] += 1
+            known = False
+            best_epss = 0.0
+            for cve in cves:
+                info = kev_epss.lookup(cve)
+                if info.get("kev_known_exploited"):
+                    known = True
+                best_epss = max(best_epss, float(info.get("epss_score") or 0.0))
+            v["kev_known_exploited"] = bool(known)
+            v["epss_score"] = round(best_epss, 6)
+            if known:
+                stats["kev_hits"] += 1
+            if v["epss_score"] > 0:
+                stats["epss_hits"] += 1
+    except Exception as exc:  # noqa: BLE001 - 情报回填绝不影响出报告
+        stats["skipped"] = True
+        logger.warning(f"🌐 [KEV/EPSS] 回填跳过（报告其余部分不受影响）: {exc}")
+
+    if stats["findings_with_cve"]:
+        logger.info(
+            f"🌐 [KEV/EPSS] 回填 {stats['findings_with_cve']} 条带 CVE 的 finding："
+            f"KEV 命中 {stats['kev_hits']} 条，EPSS 有分 {stats['epss_hits']} 条"
+        )
+    return stats
+
+
 async def _generate_report(self) -> Dict:
     from vulnclaw.core.scanner import get_engine_inventory
 
@@ -512,11 +567,24 @@ async def _generate_report(self) -> Dict:
         if vtype and vtype not in entry["vuln_types"]:
             entry["vuln_types"].append(vtype)
 
+    # ===== P0-1: KEV / EPSS 在野利用情报回填 =====
+    # 必须在下面排序**之前**调用：KEV 命中要参与排序键（置顶），
+    # 且与既有的 CWE/OWASP 回填保持同一时点（理由见函数 docstring）。
+    intel_stats = await enrich_findings_with_intel(self.findings)
+    if intel_stats.get("kev_hits"):
+        logger.warning(
+            f"🌐 [KEV] {intel_stats['kev_hits']} 条 finding 命中 CISA 已知被利用漏洞，"
+            "已在报告内置顶"
+        )
+
     # 轨道2 2.2: 双引擎交叉确认优先展示（严重度 → 交叉确认 → 置信度 → 原始顺序）
     # 轨道2 2.2 + D3: 实锤证据最高优先 → 严重度 → 交叉确认 → sigma → 置信度 → 原始顺序
+    # P0-1: KEV 命中**最优先** —— "已被真实攻击者用过"比"本地已证实可利用"更强，
+    #       故排在 exploited 之前。该字段由上面的回填写入。
     ordered = sorted(
         enumerate(self.findings),
         key=lambda pair: (
+            0 if pair[1].get("kev_known_exploited") else 1,
             0 if (pair[1].get("exploited") or pair[1].get("exploit_verified")) else 1,
             -_SEVERITY_RANK.get(str(pair[1].get("severity", "Low")).strip().capitalize(), 0),
             0 if pair[1].get("cross_confirmed") else 1,
