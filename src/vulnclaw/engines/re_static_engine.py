@@ -83,16 +83,26 @@ _DISASM_RULES = {
 }
 
 # 键是**整数**（32 位），不是字符串 —— 理由见 _disasm_slice 里的匹配逻辑。
-# 每个常量给出**两种印法**：编译器/Capstone 既可能把立即数印成无符号正数，
-# 也可能印成带符号负数（`-0x61c88647`）。只收一种就会漏掉另一种。
+#
+# ⚠️ 2026-10-10 实测更正：**原注释陈述的机制是假的**。Capstone 对 imm32 立即数
+#   **一律印无符号正数十六进制**，从不印负数 ——
+#   实测 `B8 FF FF FF FF` 印成 `mov eax, 0xffffffff`（**不是** `mov eax, -1`）；
+#   `b9 b9 79 37 9e` 印成 `mov ecx, 0x9e3779b9`（32 位与 64 位结果完全一致）。
+#   负号印法**只出现在符号扩展的 imm8**（`83 /0 ib`，取值 −128…127），
+#   **装不下 32 位常量**。
+#   ⇒ 原来那两条 "negative rendering" 条目（0x61C88647 / 0x12477CE0）
+#     **既永远抓不到真实输入，又是唯一的假阳性来源**：任何含正数 `0x61c88647`
+#     （字节 `47 86 C8 61`，**不是** delta 的 `B9 79 37 9E`）的样本都会被误报。
+#   ⇒ **两条都已删除**，本表只收真值一种印法（删掉不损失任何能力）
 _CRYPTO_CONSTANTS = {
     0xEDB88320: ("Crypto", "CRC32 reflected polynomial", "Info"),
-    0x12477CE0: ("Crypto", "CRC32 reflected polynomial (negative rendering)", "Info"),
     0x9E3779B9: ("Crypto", "TEA/XTEA magic constant (golden ratio)", "Info"),
-    0x61C88647: ("Crypto", "TEA/XTEA magic constant (negative rendering)", "Info"),
 }
 # 从指令操作数里扒十六进制立即数（解析成整数再比较，**不做子串匹配**）。
-_HEX_IMMEDIATE = re.compile(r"0x[0-9a-fA-F]+")
+# `-?` 是**纯防御**：将来若 Capstone 真产出负号印法，`int('-0x61c88647', 16) & 0xFFFFFFFF`
+# 会归一到真值 `0x9E3779B9` ⇒ 仍然命中。
+# ⛔ **绝不许**因此把上面删掉的"负印法"条目加回表里 —— 那会把假阳性带回来。
+_HEX_IMMEDIATE = re.compile(r"-?0x[0-9a-fA-F]+")
 
 # 这里原本还有一条 `"0x63636363": ("Crypto", "AES S-box characteristic")` —— **已删除**。
 # 它是**假证据**：AES 的 S-box 是一张 256 字节的置换表（首字节 0x63，后接
@@ -228,6 +238,18 @@ class REStaticEngine(BaseEngine):
         sections = self._extract_exec_sections(fmt, parsed_obj)
         findings = []
 
+        # R5-2（2026-10-10 补）：节数上限此前是**静默**的 —— 一个带 9 个可执行节的样本
+        # 只有 5 个被分析，而 summary 里 `truncated=False`，调用者**无法区分**
+        # "这个样本本来就只有 5 个可执行节"和"有 9 个但我只看了 5 个"
+        # （返回值不是可观测量）。这里如实报出总数/已分析数/丢弃数。
+        # ⚠️ 上限本身**保留** —— 有界工作是设计的一部分，不是要拆掉的限制。
+        if len(sections) > MAX_DISASM_SECTIONS:
+            findings.append(self._finding(
+                artifact_url, "re_disasm_summary", "(sections)",
+                f"sections_total={len(sections)}; sections_analyzed={MAX_DISASM_SECTIONS}; "
+                f"truncated=True; dropped={len(sections) - MAX_DISASM_SECTIONS}"
+            ))
+
         for sec_name, va, data in sections[:MAX_DISASM_SECTIONS]:
             if not data:
                 continue
@@ -260,13 +282,12 @@ class REStaticEngine(BaseEngine):
                     rule_hits[(cat, i.mnemonic, desc, sev)].append(f"0x{i.address:x}: {i.mnemonic} {i.op_str}")
 
                 # 2. 匹配密码学常量。
-                #    ⚠️ 不能用 `const in i.op_str` 这种子串匹配：
-                #      · **漏报** —— Capstone 在 64 位模式下会把带符号立即数印成
-                #        负数（`-0x61c88647`），32 位常量的字面子串直接失效；
-                #      · **误报** —— 任何恰好**含**该子串的偏移量/地址都会被
-                #        当成密码学常量命中。
-                #    改为把操作数里的十六进制立即数**解析成整数**、按 32 位掩码
-                #    归一后查表：两种印法都能命中，且不再有子串误报。
+                #    ⚠️ 不能用 `const in i.op_str` 这种子串匹配 —— 理由**只有误报一条**：
+                #      任何恰好**含**该子串的偏移量/地址都会被当成密码学常量命中。
+                #      （2026-10-10 更正：**漏报不是理由** —— Capstone 对 imm32 一律印
+                #        正数十六进制，不存在"负号印法"；原注释那条理由陈述的是假机制，
+                #        见 _CRYPTO_CONSTANTS 上方的实测记录。）
+                #    改为把操作数里的十六进制立即数**解析成整数**、按 32 位掩码归一后查表。
                 for raw in _HEX_IMMEDIATE.findall(i.op_str or ""):
                     try:
                         value = int(raw, 16) & 0xFFFFFFFF

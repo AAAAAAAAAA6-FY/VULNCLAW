@@ -93,24 +93,35 @@ def test_fake_aes_constant_is_gone():
         assert "AES" not in desc, f"不得再出现未经验证的 AES 断言：{desc!r}"
 
 
-def test_crypto_constants_are_integers_with_both_renderings():
-    """常量键必须是**整数**，且同一常量要给出正/负两种印法。
+def test_crypto_constants_are_integers_with_true_values_only():
+    """常量键必须是**整数**，且表里**只收真值一种印法**。
 
-    编译器/Capstone 既可能把立即数印成无符号正数（`0x9e3779b9`），
-    也可能印成带符号负数（`-0x61c88647`）；只收一种就会漏掉另一种。
-    这两个值在 32 位下是同一个数：`0x100000000 - 0x61c88647 == 0x9E3779B9`。
+    ⚠️ 2026-10-10 实测更正（原测试把假机制写成了事实）：
+    Capstone 对 imm32 立即数一律印**无符号正数十六进制**（`B8 FF FF FF FF` →
+    `mov eax, 0xffffffff`，不是 `mov eax, -1`）；负号印法只出现在符号扩展的
+    **imm8**（`83 /0 ib`，−128…127），**装不下 32 位常量**。
+    ⇒ 原来的 `0x61C88647` / `0x12477CE0` 两条"负印法"键**不可达**，
+      而且会让含正数 `0x61c88647` 的样本被误报 ⇒ 已删除，**不许加回来**。
     """
     assert all(isinstance(k, int) for k in _CRYPTO_CONSTANTS), "键必须是 int，不能是字符串"
-    assert 0x9E3779B9 in _CRYPTO_CONSTANTS
-    assert 0x61C88647 in _CRYPTO_CONSTANTS
-    assert (0x100000000 - 0x61C88647) & 0xFFFFFFFF == 0x9E3779B9, "两种印法必须指向同一个数"
+    assert 0x9E3779B9 in _CRYPTO_CONSTANTS, "真 delta（正数印法）必须保留"
+    assert 0xEDB88320 in _CRYPTO_CONSTANTS, "CRC32 多项式（正数印法）必须保留"
+    # 负印法键复活 ⇒ 假阳性回来（两条都要钉住）
+    assert 0x61C88647 not in _CRYPTO_CONSTANTS, "负印法条目复活 ⇒ 假阳性回来了"
+    assert 0x12477CE0 not in _CRYPTO_CONSTANTS, "负印法条目复活 ⇒ 假阳性回来了"
+    # 被删掉的两个值在 32 位下等价于上面的真值 —— 说明它们确实只是"另一种印法"
+    assert (0x100000000 - 0x61C88647) & 0xFFFFFFFF == 0x9E3779B9
+    assert (0x100000000 - 0x12477CE0) & 0xFFFFFFFF == 0xEDB88320
 
 
 def test_hex_immediate_regex_is_anchored_on_0x():
-    """扒立即数只认 `0x…` 形式，避免把十进制/uuid 之类当成常量。"""
+    """扒立即数只认 `0x…` 形式（可带前导负号），避免把十进制/uuid 之类当成常量。"""
     assert _HEX_IMMEDIATE.findall("eax, 0x9e3779b9") == ["0x9e3779b9"]
     assert _HEX_IMMEDIATE.findall("eax, 2654435769") == []
     assert _HEX_IMMEDIATE.findall("xmm0, 0xedb88320") == ["0xedb88320"]
+    # `-?` 是纯防御（R5-1，2026-10-10）：真出现负号印法时也能归一到**真值**
+    assert _HEX_IMMEDIATE.findall("eax, -0x61c88647") == ["-0x61c88647"]
+    assert int("-0x61c88647", 16) & 0xFFFFFFFF == 0x9E3779B9, "负号印法必须归一到真 delta"
 
 
 # =====================================================================
@@ -261,10 +272,22 @@ def test_section_work_is_bounded(engine, monkeypatch):
     _sections(engine, monkeypatch, blobs)
 
     findings = engine._disasm_slice("PE", object(), 0x14C, "artifact://t")
-    summaries = [f for f in findings if f["type"] == "re_disasm_summary"]
-    assert len(summaries) == MAX_DISASM_SECTIONS, (
-        f"最多只该扫 {MAX_DISASM_SECTIONS} 个节，实际 {len(summaries)}"
+    per_section = [
+        f for f in findings
+        if f["type"] == "re_disasm_summary" and f["parameter"] != "(sections)"
+    ]
+    assert len(per_section) == MAX_DISASM_SECTIONS, (
+        f"最多只该扫 {MAX_DISASM_SECTIONS} 个节，实际 {len(per_section)}"
     )
+
+    # R5-2（2026-10-10）：节数被截断必须**如实上报** —— 否则调用者无法区分
+    # "这个样本本来就只有 5 个可执行节"和"有 9 个但我只看了 5 个"。
+    trunc = next((f for f in findings if f["parameter"] == "(sections)"), None)
+    assert trunc is not None, "节数被截断却没有任何标注（返回值不是可观测量）"
+    assert f"sections_total={MAX_DISASM_SECTIONS + 4}" in trunc["evidence"], trunc["evidence"]
+    assert f"sections_analyzed={MAX_DISASM_SECTIONS}" in trunc["evidence"], trunc["evidence"]
+    assert "truncated=True" in trunc["evidence"], trunc["evidence"]
+    assert "dropped=4" in trunc["evidence"], trunc["evidence"]
 
 
 # =====================================================================
@@ -283,33 +306,73 @@ def test_crypto_matches_positive_rendering(engine, monkeypatch):
     )
 
 
-def test_crypto_matches_negative_rendering(engine, monkeypatch):
-    """**负数印法必须也能命中** —— 这是子串匹配漏报的主因。
+def test_crypto_matches_real_capstone_bytes(engine, monkeypatch):
+    """**真实 imm32 字节**必须命中 —— 用 Capstone 真会产出的那一种印法。
 
-    Capstone 在 64 位模式下会把带符号立即数印成 `-0x61c88647`，
-    原实现用 `"0x9e3779b9" in op_str` 做子串匹配 ⇒ 直接漏掉。
+    ⚠️ 这条**先断言前提本身**：被替换掉的旧用例喂的是**手写的** `-0x61c88647`，
+    而 Capstone 对 `mov`+imm32 **不可能**产出那种字符串 ⇒ 那条测试证明的是
+    "引擎能处理我们编出来的输入"，不对应任何真实产物（空转测试），
+    也正是它把 R5-1 的假缺陷锁了一年。
+    现在若 Capstone 改了印法，**这条会先红**，而不是静静失效。
     """
-    _fake_capstone(monkeypatch, [_FakeInstr(0x1000, "mov", "eax, -0x61c88647")])
+    import capstone
+
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    md.skipdata = True
+    decoded = [
+        "%s %s" % (i.mnemonic, i.op_str)
+        for i in md.disasm(bytes.fromhex("b9b979379e"), 0x1000)   # mov ecx, 0x9e3779b9
+    ]
+    assert decoded == ["mov ecx, 0x9e3779b9"], (
+        f"前提变了：Capstone 对 imm32 的印法不再是正数十六进制 —— {decoded}"
+    )
+
+    _fake_capstone(monkeypatch, [_FakeInstr(0x1000, "mov", decoded[0].split(" ", 1)[1])])
     _sections(engine, monkeypatch, [(".text", 0x1000, b"\x00" * 4)])
 
     findings = engine._disasm_slice("PE", object(), 0x14C, "artifact://t")
     assert any("Crypto" in f["parameter"] for f in findings), (
-        "负数印法（-0x61c88647）必须命中 TEA 常量；子串匹配会漏掉它"
+        f"真实字节的 TEA 常量没被识别（op_str={decoded[0].split(' ', 1)[1]!r}）"
     )
 
 
-def test_crypto_is_not_substring_matched(engine, monkeypatch):
-    """**超串不得误命中** —— 这是子串匹配的误报面。
+def test_positive_hex_of_negative_rendering_is_not_a_hit(engine, monkeypatch):
+    """R5-1 假阳性回归守卫：`0x61c88647`（负印法的**正数字面**）不得再命中。
 
-    `0x61c886470` 在 32 位掩码下是 `0x1c886470`，**不是**任何常量。
-    但如果实现用 `const in op_str`，`"0x61c88647"` 会命中这个超串 ⇒ 假阳性。
+    字节 `47 86 C8 61` 与真 delta 的 `B9 79 37 9E` **完全不同**；
+    旧表里那条 "negative rendering" 会让任何这种样本被输出成 TEA 常量（僵尸证据）。
     """
-    _fake_capstone(monkeypatch, [_FakeInstr(0x1000, "mov", "eax, 0x61c886470")])
+    _fake_capstone(monkeypatch, [_FakeInstr(0x1000, "mov", "eax, 0x61c88647")])
+    _sections(engine, monkeypatch, [(".text", 0x1000, b"\x00" * 4)])
+
+    findings = engine._disasm_slice("PE", object(), 0x14C, "artifact://t")
+    assert not any("Crypto" in f.get("parameter", "") for f in findings), (
+        "0x61c88647 不是 TEA delta（它是负印法的正数字面），不得报 Crypto 命中"
+    )
+
+
+@pytest.mark.parametrize("op_str,true_value", [
+    ("eax, 0x9e3779b90", "0x9E3779B9"),   # TEA delta 的超串
+    ("eax, 0xedb883200", "0xEDB88320"),   # CRC32 多项式的超串
+])
+def test_crypto_is_not_substring_matched(engine, monkeypatch, op_str, true_value):
+    """**超串不得误命中** —— 这是子串匹配的误报面（也是唯一的误报理由）。
+
+    `0x9e3779b90` 在 32 位掩码下是 `0xE3779B90`，**不是**任何常量。
+    但如果实现退回 `const in op_str` 的子串匹配，`"0x9e3779b9"` 会命中这个超串 ⇒ 假阳性。
+
+    ⚠️ 2026-10-10：样本改用**表里真实存在**的常量做超串（原来是 `0x61c886470`，
+    而 `0x61c88647` 那条"负印法"条目已因假阳性被删除 ⇒ 旧样本失去区分力，
+    变异 M13 会变成 SURVIVED —— 那意味着这条守卫空了）。
+    """
+    _fake_capstone(monkeypatch, [_FakeInstr(0x1000, "mov", op_str)])
     _sections(engine, monkeypatch, [(".text", 0x1000, b"\x00" * 4)])
 
     findings = engine._disasm_slice("PE", object(), 0x14C, "artifact://t")
     crypto = [f for f in findings if "Crypto" in f["parameter"]]
-    assert crypto == [], f"超串被误判成密码学常量（子串匹配的典型误报）：{crypto}"
+    assert crypto == [], (
+        f"{op_str} 是 {true_value} 的超串（掩码后不是任何常量），被误判成密码学常量：{crypto}"
+    )
 
 
 def test_crypto_hit_parameter_names_the_constant(engine, monkeypatch):
@@ -360,12 +423,21 @@ def test_macho_cpu_enum_is_normalised(engine):
 
         __hash__ = None
 
+    import capstone
+
     engine._get_cs_arch_mode("PE", 0x14C)  # 预热 import
-    for raw, expect_arch in ((7, "X86"), (16777223, "X86"), (12, "ARM"), (16777228, "ARM64")):
-        arch, mode = engine._get_cs_arch_mode("MACHO", _PlainEnum(raw))
-        assert arch is not None, (
-            f"cpu_type={raw} 是纯枚举形状时判不出架构 —— 归一逻辑没生效"
-            f"（期望 {expect_arch}）"
+    # R5-3（2026-10-10）：**断言完整元组**，把 mode 也钉住。
+    # 原版把 `mode` 解包出来却一次都没断言 ⇒ 若把 64 位的 cpu_type(16777223)
+    # 错判成 CS_MODE_32，反汇编 64 位代码会大面积解码错位，而本测试照样全绿。
+    # （同一个套件里 `test_pe_machine_type_is_int_not_enum` 是断言完整元组的，口径原本不一致。）
+    for raw, want in (
+        (7, (capstone.CS_ARCH_X86, capstone.CS_MODE_32)),            # CPU_TYPE_X86
+        (16777223, (capstone.CS_ARCH_X86, capstone.CS_MODE_64)),     # CPU_TYPE_X86_64
+        (12, (capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM)),          # CPU_TYPE_ARM
+        (16777228, (capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)),  # CPU_TYPE_ARM64
+    ):
+        assert engine._get_cs_arch_mode("MACHO", _PlainEnum(raw)) == want, (
+            f"cpu_type={raw} 的 (arch, mode) 与期望不符（64 位 cpu_type 尤其不能判成 32 位模式）"
         )
 
 
