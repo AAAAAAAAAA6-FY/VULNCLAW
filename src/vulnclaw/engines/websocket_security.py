@@ -200,7 +200,7 @@ class WebSocketSecurityEngine(BaseEngine):
                             "type": "websocket_message_echo",
                             "title": "WebSocket 消息层回显泄漏",
                             "severity": "Medium",
-                            "ai_verdict": "高",
+                            "engine_confidence": "高",
                             "confidence": "medium",
                             "evidence": f"向 {ws_url} 发送含标记 {marker} 的消息被原样回显",
                             "remediation": "对 WebSocket 消息做服务端过滤/校验，禁止反射回显用户输入",

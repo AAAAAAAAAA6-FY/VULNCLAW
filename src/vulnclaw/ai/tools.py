@@ -18,9 +18,10 @@ import os
 import re
 import shlex
 import tempfile
+import uuid
 
 from vulnclaw.core.logger import logger
-from vulnclaw.core.settings import settings
+from vulnclaw.core.settings import TMP_DIR, settings
 from vulnclaw.core.utils import async_get, get_shared_session
 from typing import Dict, List, Optional
 from vulnclaw.dashboard.server import ScanEvent, emit_event
@@ -318,8 +319,9 @@ def _register_cli_tools() -> int:
          lambda url, extra: ["url", url] + _split_extra(extra), "safe", 120, ()),
         ("gau", "从公开数据集（Wayback/CommonCrawl）拉取已知 URL",
          lambda url, extra: [_host_of(url)] + _split_extra(extra), "safe", 90, ()),
-        ("waybackurls", "Wayback Machine 历史 URL 收集",
-         lambda url, extra: [_host_of(url)] + _split_extra(extra), "safe", 90, ()),
+        # 2026-10-15：`("waybackurls", "Wayback Machine 历史 URL 收集", …)` 已移除 ——
+        # 该工具与 gau 同能力/同候选链/同解析函数，实测 12.4s 返回 0 行而 gau 返回 7434 行
+        # ⇒ 已从治目、thirdparty 各清单与下载清单退役（见 TOOLS_10_GAP.md §4）。
         ("subfinder", "子域名被动枚举",
          lambda url, extra: ["-d", _host_of(url)] + _split_extra(extra), "safe", 120, ()),
         ("naabu", "端口快速扫描",
@@ -345,7 +347,136 @@ def _register_cli_tools() -> int:
     return registered
 
 
-_cli_registered = _register_cli_tools()
+#: AI 层的危险级词表（`dispatcher.py` 只识别 dangerous 一种，其余不阻断）；
+#: 与其平行的是 `core/danger_guard.py` 的 read/write/destructive 真实分级。
+_AI_LEVEL_FROM_DANGER = {"read": "safe", "write": "guarded", "destructive": "dangerous"}
+
+
+#: 已知的"输出到文件"旗标（用于判断调用方是否**已经**自己给了输出路径）。
+_OUTPUT_FLAG_TOKENS = frozenset({"-o", "--output", "-output", "-out", "--out"})
+
+
+def _build_ai_args(argv: list, output_file: bool = False, output_flag: str = "-o"):
+    """把 `ai_args` 模板（argv 数组）编成 CLITool 要的 builder。
+
+    只认两个占位符（见 thirdparty/tools.yaml 头部约定）：
+      `{url}`  → 目标完整 URL      `{host}` → 仅主机（去 scheme/端口/path）
+    其余 token 原样透传；`extra_args` 追加在末尾（与既有 12 项 specs 同形）。
+
+    2026-10-15 修复（`tests/test_layout_guard.py::test_root_is_clean` 变红）：
+    `output_file: true` 的工具**默认把结果写进子进程当前目录**。fscan 的 `-o` 默认
+    是 `result.txt`，配合 `-f json` 就成了 `result.json` —— 实测在仓库根生成该文件。
+    原先本函数只做占位符替换、从不给输出路径，于是走 AI 层的 fscan 调用必然漏 `-o`
+    （生产路径 `modules/recon.py:1110` 一直是对的：`tmp_out` 显式指向 `TMP_DIR`）。
+    现在：`output_file` 为真时**按调用现场生成**一个 `TMP_DIR` 下的绝对路径追加为
+    `-o <tmp>`（每次调用一个新文件，避免并发调用互相覆盖）。
+    不注入的两种情况：① `output_file` 为假/未声明；② 模板里**已经**有输出旗标
+    （尊重用户自带的 `ai_args`，不重复添加）。
+    """
+    _has_output_flag = any(str(t) in _OUTPUT_FLAG_TOKENS for t in argv)
+
+    def _builder(url: str, extra: str = None) -> list:
+        out = []
+        for _tok in argv:
+            if _tok == "{url}":
+                out.append(url)
+            elif _tok == "{host}":
+                out.append(_host_of(url))
+            else:
+                out.append(_tok)
+        if output_file and not _has_output_flag:
+            out.extend([output_flag, os.path.join(TMP_DIR, f"aitool_{uuid.uuid4().hex[:8]}.out")])
+        return out + _split_extra(extra)
+
+    return _builder
+
+
+def _register_data_driven_tools() -> int:
+    """2026-10-14 平台化改造（扩展性）：按 `thirdparty/tools.yaml` 的 `ai_args` 注册。
+
+    动机（用户目标"工具不应固定名称"）：上面 `specs` 那 12 项是**硬编码**的，
+    结果是治目已声明 + 本机已安装的 19 个工具对 AI **完全不可达** —— 不编辑那段
+    Python 就永远不能被 LLM 调用（实测：治目 33 个工具、磁盘可用 31 个、
+    却只有 12 个 AI 可调用）。这既是扩展性缺陷，也是平台的反面。
+
+    现在：**加一个工具 = 拷二进制 + 治目声明 + tools.yaml 写 `ai_args`（零 Python 编辑）**。
+    上面那 12 项字面量 `specs` **保留不动**：
+      1) 它们的参数模板含 ffuf 字典生成、sqlmap 危险参数黑名单等无法用数据表达的
+         逻辑（`_ffuf_args` 现场生成 563 条字典，纯 YAML 写不出来）；
+      2) `tests/test_tool_wiring_regressions.py::_load_ai_specs` 用 AST **按名**
+         提取 `specs` 这个 List 字面量，删掉它守卫直接红。
+    本函数只做**追加**：已注册的名字一律跳过，故 12 项行为逐字不变。
+
+    稳定性约定（本函数任何异常都不得影响 AI 层可用性）：
+      · 整体 try/except 包住 —— 配置文件损坏/缺字段只会少注册几个工具，
+        绝不让 `import vulnclaw.ai.tools` 失败（该模块是 dispatcher 的硬依赖）；
+      · 单工具粒度隔离：某一条目模板非法只跳过它自己；
+      · 危险级**从 `core/danger_guard.tool_danger_level()` 现查**，不由本 YAML 声明
+        （治目的 `danger:` 字段只用于报告展示，闸门不读它 —— `danger_guard.py:64-69`
+        明令禁止拿它当门禁依据）；
+      · 只注册**本机可解析**的工具，避免 Agent 选到必然失败的工具。
+        ⚠️ 判定必须走 `core.tool_registry.tool_available`，**不能用 `utils.get_tool_path`**：
+        后者不查 `TOOL_DENYLIST`（`is_tool_denied` 的单一收口点在
+        `tool_registry.resolve_tool_path` / `load_tool_config`），于是
+        `interactsh-client` 这类**被显式关闭**的工具
+        会被注册进 AI 清单 —— LLM 选中后 `run_tool` 在解析阶段就失败成
+        「未找到工具」，正是 `is_tool_denied` 文档串要避免的"每轮白等"。
+        治目的 `:222-229` 纪律注释亦明令：「可用性判定走 `core.tool_registry.tool_available`，
+        **禁止 `shutil.which`**」—— `get_tool_path` 同属绕过收口点的一类。
+    """
+    registered = 0
+    try:
+        import yaml
+
+        from vulnclaw.core.danger_guard import tool_danger_level as _danger_level
+        from vulnclaw.core.tool_registry import TOOLS_CONFIG_PATH, tool_available
+
+        raw = yaml.safe_load(TOOLS_CONFIG_PATH.read_text(encoding="utf-8")) or {}
+        declared = raw.get("tools") or {}
+        if not isinstance(declared, dict):
+            return 0
+    except Exception as exc:  # noqa: BLE001 - 配置层异常绝不影响 AI 层可用性
+        logger.warning(f"⚠️ AI 工具数据驱动注册失败（沿用内置清单）: {exc}")
+        return 0
+
+    for _name, _entry in declared.items():
+        try:
+            if not isinstance(_entry, dict):
+                continue
+            argv = _entry.get("ai_args")
+            # 无 ai_args = 该工具不适配 URL 模板（stdin 型/子命令型/长驻型），
+            # 见 tools.yaml 头部约定第 4/5 条 —— 如实跳过，不假装支持。
+            if not isinstance(argv, list) or not argv:
+                continue
+            if not all(isinstance(t, str) for t in argv):
+                continue
+            if _name in TOOL_REGISTRY:
+                continue  # 内置 specs 优先，数据不得覆盖
+            if not tool_available(_name):
+                continue
+            _level = _AI_LEVEL_FROM_DANGER.get(_danger_level(_name), "safe")
+            _timeout = int(_entry.get("timeout") or 120)
+            # `output_file: true` ⇒ builder 必须补 `-o <TMP_DIR 下的绝对路径>`，
+            # 否则工具把产物写进子进程当前目录（实测 fscan 在仓库根生成 result.json）。
+            # 旗标可用 `output_flag` 覆盖（默认 `-o`，本清单内 7 个 output_file 工具都吃 `-o`）。
+            TOOL_REGISTRY[_name] = CLITool(
+                _name,
+                f"外部 CLI 工具 {_name}（参数模板来自 thirdparty/tools.yaml::ai_args）",
+                _build_ai_args(
+                    argv,
+                    output_file=bool(_entry.get("output_file")),
+                    output_flag=str(_entry.get("output_flag") or "-o"),
+                ),
+                _level,
+                _timeout,
+            )
+            registered += 1
+        except Exception as exc:  # noqa: BLE001 - 单条目隔离
+            logger.debug(f"AI 工具 '{_name}' 数据驱动注册跳过: {exc}")
+    return registered
+
+
+_cli_registered = _register_cli_tools() + _register_data_driven_tools()
 
 
 # ==================================================================

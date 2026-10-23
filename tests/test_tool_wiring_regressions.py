@@ -18,11 +18,29 @@
 """
 import json
 import os
+import re  # 2026-10-15：`.env` / 白名单的配置层断言需要（见 test_intentionally_denied_*）
 
 import pytest
 
 from vulnclaw.core import tool_registry
 from vulnclaw.modules.vuln_scanner import cve_nuclei
+
+#: 已知「有意禁用」的工具 → 理由。**必须与 `.env` 的 `TOOL_DENYLIST` 精确同集**，
+#: 由 `test_intentionally_denied_matches_env_exactly` 机械锁死。
+#: 本表是 `tests/test_env_selfcheck.py::INTENTIONALLY_DENIED` 的镜像（那里是权威，
+#: 负责校验 `.env.example` 写了「为什么」）；此处复制一份是为了让**工具接线**守卫
+#: 也能独立发现"集合悄悄变了"（两个文件各自跑时都能拦）。
+#: 2026-10-16 复核：2 项 → 1 项。interactsh-client **移出本表**（与 `.env` 精确同集），
+#: 理由链与处置见权威表 tests/test_env_selfcheck.py::INTENTIONALLY_DENIED 上方注释，
+#: 摘要：原理由（「服务端不可达」）被实测推翻 → 真根因是本仓 oob_channel.py 的两个 bug
+#: （`-ps` 缺布尔旗标 / 回调 kebab-case 未解析）→ 两个 bug 均已修 → 2026-10-16 复测公共
+#: oast 服务器确实全部不可达（NXDOMAIN / ConnectionResetError / rc=1 / request_domain()→None）
+#: ⇒ 处置为「可执行但当前环境不可达」，**不进** denylist（永久禁用 = 把能跑的工具当不存在）；
+#: 空耗有界且自愈（oob_channel.py:531-548 连续失败 2 次 ⇒ 熔断 300s），
+#: nuclei 那条事故路径由 NUCLEI_NO_INTERACTSH=1 独立封住。
+INTENTIONALLY_DENIED = {
+    "semgrep": "装得上但每次调用硬崩（CertOpenSystemStore returned NULL, rc=2）⇒ 假可用",
+}
 
 
 # ============================================================
@@ -212,16 +230,207 @@ def test_auto_discovery_excludes_burp_launchers(_allow_all_executables):
 
 
 # ============================================================
-# 5) thirdparty-only 工具的门禁必须用 tool_available（gospider 实测事故）
+# 5) thirdparty-only 工具的门禁必须用 tool_available（原 gospider 实测事故）
 # ============================================================
-def test_gospider_resolvable_via_registry_not_which():
-    """gospider 在 thirdparty/gospider/ 下、不在系统 PATH。旧门禁用 shutil.which
-    会判 False，使端点发现静默跳过（与 arjun 同类的 dead-tool bug）。tool_available
-    必须能解析它。"""
+def test_ehole_resolvable_via_registry_not_which():
+    """thirdparty-only 工具的门禁必须走 tool_available，**不能**依赖 shutil.which。
+
+    与 arjun 同类的 dead-tool bug：`run_ehole_finger_async`（recon.py:119）原本的
+    门禁是 `shutil.which("EHole")`，而 EHole 在 `thirdparty/EHole/` **子目录**下、
+    不在系统 PATH ⇒ 判定恒 False ⇒ 函数第一行返回空 ⇒ 指纹增强静默跳过。
+    它是 `fingerprint` 能力链的**唯一**候选。
+
+    ⚠️ 2026-10-15 二次修正（原 `test_gospider_resolvable_via_registry_not_which`，
+       主体先改 EHole）：
+       gospider 已按 TOOLS_10_GAP.md §6 退役并从治目/各清单删除 ⇒ 原断言
+       （`tool_available("gospider") is True`）已不可能成立。**教训保留、主体改指 EHole**。
+
+    ⚠️ 2026-10-15 第三次修正（环境失真）：
+       原断言 `assert shutil.which("EHole") is None`（"确认它确实不在 PATH"）
+       **在本机为假** —— 用户自建的渗透工具目录 `C:\\Users\\39624\\bin\\EHole.EXE`
+       真在 PATH 上（与 `thirdparty/Ehole/EHole.exe` sha256 相同，是同一份二进制）。
+       该断言测的是**宿主机属性**（PATH 恰好没有它），不是**平台属性**
+       （解析不依赖 PATH）⇒ 环境一变守卫就失真，正是本项目反复踩的坑。
+       ⛔ 不得为了让守卫变绿而删断言或改 skip。
+       ⇒ 改为**因果式**断言：把 `shutil.which` 打桩成恒 None（模拟 PATH 上没有它），
+         在此前提下仍断言 `tool_available("EHole") is True` —— 这才是本守卫
+         真正要保护的不变量（门禁退回 which 会让 thirdparty 子目录型工具被静默跳过）。
+         另保留一条**正向**断言：which 找得到时 tool_available 同样为真（不制造假阴性）。
+
+    实测（_runtime_cache/verify/acc/）：`resolve_tool_path("EHole")` 命中 PATH 上的
+    `C:\\Users\\39624\\bin\\EHole.EXE`；which 置 None 后仍能解析到 thirdparty 目录型分发。
+    """
     import shutil
 
-    assert shutil.which("gospider") is None  # 确认它确实不在 PATH（否则此断言失真）
-    assert tool_registry.tool_available("gospider") is True
+    from vulnclaw.core import utils as _utils
+
+    assert tool_registry.tool_available("EHole") is True
+
+    # 因果式：PATH 上没有它时，平台仍必须解析得到（目录型分发分支）。
+    # ⚠️ 必须先清两层缓存：`utils._TOOL_CACHE` 与 `tool_registry._PATH_CACHE`
+    #    都记住了上一次的解析结果，不清就打桩无效（会命中缓存的 PATH 结果）。
+    orig_which = shutil.which
+    shutil.which = lambda *a, **k: None  # type: ignore[assignment]
+    try:
+        _utils._TOOL_CACHE.clear()
+        _utils._TOOL_CACHE_STAMP = None
+        _utils._TOLD_MISSING.clear()
+        tool_registry._PATH_CACHE.clear()
+        tool_registry._PATH_CACHE_STAMP = None
+        assert tool_registry.tool_available("EHole") is True
+        _no_path = tool_registry.resolve_tool_path("EHole")
+        assert _no_path and os.path.isfile(_no_path), _no_path
+    finally:
+        shutil.which = orig_which  # type: ignore[assignment]
+        _utils._TOOL_CACHE.clear()
+        _utils._TOOL_CACHE_STAMP = None
+        tool_registry._PATH_CACHE.clear()
+        tool_registry._PATH_CACHE_STAMP = None
+
+    # 正向：which 找得到时同样为真（不得因打桩残留把门禁变成假阴性）
+    assert tool_registry.tool_available("EHole") is True
+
+
+# ============================================================
+# 5b) 工具成功判据可配置：ok_returncodes + fail_output_markers
+#     （2026-10-15 EHole 事故：返回码恒 1 ⇒ 成功被判失败 ⇒ 健康治理隔离 600s）
+# ============================================================
+class TestJudgeToolSuccess:
+    """`_judge_tool_success` 的行为守卫。
+
+    病灶（实测矩阵 `_runtime_cache/verify/acc/ehole_rc_matrix.py`）：
+    EHole 的返回码**恒为 1**，成功 / 无命中 / 列表文件不存在 / 指纹库缺失
+    四种情形全是 1 ⇒ `success = (returncode == 0)` 对它零区分度：
+      · 只认 rc==0 ⇒ 真成功也被记失败，健康治理连记 3 次后隔离 600s，
+        指纹能力再次变成静默零产出（"✅ 型静默失能"）；
+      · 简单把 1 加进成功码 ⇒ 列表文件写错、指纹库丢失这两类**真失败**
+        会被判成成功，即 trivy 同型缺陷（把"命令没跑成"与"跑了但没结果"
+        混为一谈）。
+    ⇒ 双条件：返回码在**显式声明**的集合内 **且** 输出不含**显式声明**的失败标记。
+
+    设计红线（守卫逐条钉住）：
+      1. 未声明任何键 ⇒ 行为与历史**逐字节一致**（rc==0），全仓既有工具零变化；
+      2. 失败标记**优先于**返回码（rc==0 但有 [error] 仍算失败）；
+      3. 配置写坏（ok_returncodes 非整数）⇒ fail-closed 回退默认判据，
+         绝不因为 YAML 错误放宽成功语义；
+      4. EHole 的两个键必须在 `thirdparty/tools.yaml`（tracked）里**显式存在**
+         —— 不能只依赖 untracked 的 tools_auto.yaml（二进制指纹一变就被重写掉）。
+    """
+
+    @staticmethod
+    def _judge(rc, stdout="", stderr="", config=None):
+        return tool_registry._judge_tool_success(
+            "t", rc, stdout, stderr, config or {})
+
+    # ---- 1) 默认路径与历史一致（未声明任何键）----
+    def test_default_path_unchanged_rc_zero(self):
+        assert self._judge(0) == (True, "")
+
+    def test_default_path_unchanged_rc_nonzero(self):
+        assert self._judge(1) == (False, "")
+        assert self._judge(2, "[error] boom") == (False, "")
+
+    # ---- 2) 显式声明 ok_returncodes 才放宽 ----
+    def test_ok_returncodes_widens_acceptance(self):
+        cfg = {"ok_returncodes": [0, 1]}
+        assert self._judge(1, "", "", cfg) == (True, "")
+        assert self._judge(0, "", "", cfg) == (True, "")
+        assert self._judge(2, "", "", cfg)[0] is False
+
+    # ---- 3) 失败标记优先于返回码 ----
+    def test_fail_marker_beats_returncode_zero(self):
+        """rc==0 但输出含 [error] ⇒ 仍算失败（真失败不许因返回码漂亮而洗白）。"""
+        cfg = {"ok_returncodes": [0, 1], "fail_output_markers": ["[error]"]}
+        ok, reason = self._judge(0, "2026/10/15 [error] fingerprint file error!!!",
+                                 "", cfg)
+        assert ok is False
+        assert "[error]" in reason
+
+    def test_fail_marker_matches_in_stderr(self):
+        cfg = {"ok_returncodes": [0, 1], "fail_output_markers": ["[error]"]}
+        ok, _ = self._judge(1, "", "[error] the input file is wrong!!!", cfg)
+        assert ok is False
+
+    def test_fail_marker_is_case_insensitive(self):
+        cfg = {"fail_output_markers": ["[ERROR]"]}
+        ok, _ = self._judge(1, "x [error] y", "", cfg)
+        assert ok is False
+
+    def test_ehole_shape_success_with_rc_one(self):
+        """EHole 成功形态：rc=1、无 [error]、-o 文件非空 ⇒ 必须判成功。"""
+        cfg = {"ok_returncodes": [0, 1], "fail_output_markers": ["[error]"]}
+        ok, reason = self._judge(1, "banner... 致远OA nginx 200", "", cfg)
+        assert ok is True and reason == ""
+
+    # ---- 4) 配置写坏时 fail-closed ----
+    def test_malformed_ok_returncodes_falls_back_to_default(self):
+        cfg = {"ok_returncodes": "not-a-list-of-ints"}
+        assert self._judge(1, "", "", cfg) == (False, "")
+
+    def test_malformed_marker_entries_ignored(self):
+        cfg = {"fail_output_markers": ["", None, "  "]}
+        assert self._judge(0, "clean", "", cfg) == (True, "")
+
+    # ---- 5) 真实配置必须显式声明这两个键（tracked，非 auto 派生）----
+    def test_ehole_config_declares_judgement_keys(self):
+        """EHole 的判据键必须在 tracked 的 tools.yaml 里显式存在。
+
+        只写在 untracked 的 tools_auto.yaml 是不够的：`discover_auto_tools()`
+        在二进制 size/mtime 变化时会**整条重写**该条目，把新字段连带抹掉。
+        """
+        cfg = tool_registry.load_tool_config("EHole")
+        assert cfg is not None, "EHole 未在 tools.yaml 声明（应从 tools_auto 提升）"
+        assert cfg.get("ok_returncodes") == [0, 1], cfg
+        assert cfg.get("fail_output_markers") == ["[error]"], cfg
+
+    def test_ehole_still_declared_in_governance_directory(self):
+        """治目是唯一权威：EHole 必须仍在 tool_directory.yaml 里声明。"""
+        import re as _re
+        from pathlib import Path as _P
+        text = (_P(tool_registry.TOOLS_CONFIG_PATH).parent.parent
+                / "src" / "vulnclaw" / "core" / "data" / "tool_directory.yaml"
+                ).read_text(encoding="utf-8")
+        assert _re.search(r"^\s{2}EHole:", text, re.M), "治目丢失 EHole 声明"
+
+    # ---- 6) 治理层必须真的消费这个判据（防"函数加了但没人用"）----
+    def test_run_tool_impl_uses_judge_helper(self):
+        """AST 机械守卫：`_run_tool_impl` 必须经 `_judge_tool_success` 判成功。
+
+        防的是"加了可配置判据、但执行路径仍在用旧裸表达式"的假接线。
+        两条断言：
+          1. 函数体内出现对 `_judge_tool_success` 的调用；
+          2. 不得出现裸 `returncode == 0` / `returncode != 0` 判定（默认分支
+             只允许存在于 `_judge_tool_success` 自身）。
+
+        ⚠️ 2026-10-15 修正：`_run_tool_impl` 是 **AsyncFunctionDef**，只查
+        `FunctionDef` 会一个节点都找不到 ⇒ 守卫变成永不执行的空转（M1 因此
+        SURVIVED）。async/sync 两种都要查。
+        """
+        import ast as _ast
+        from pathlib import Path as _P
+        tree = _ast.parse(_P(tool_registry.__file__).read_text(encoding="utf-8"))
+        impl = [n for n in _ast.walk(tree)
+                if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))
+                and n.name == "_run_tool_impl"]
+        assert len(impl) == 1, f"_run_tool_impl 应有且仅有一个定义，实际 {len(impl)}"
+        impl = impl[0]
+
+        calls_judge = any(
+            isinstance(sub, _ast.Call)
+            and isinstance(sub.func, _ast.Name)
+            and sub.func.id == "_judge_tool_success"
+            for sub in _ast.walk(impl))
+        assert calls_judge, "_run_tool_impl 未调用 _judge_tool_success（成功判据假接线）"
+
+        bare = []
+        for sub in _ast.walk(impl):
+            if not (isinstance(sub, _ast.Compare) and isinstance(sub.left, _ast.Name)
+                    and sub.left.id == "returncode"):
+                continue
+            for _op in sub.ops:
+                if isinstance(_op, (_ast.Eq, _ast.NotEq)):
+                    bare.append(sub.lineno)
+        assert not bare, f"_run_tool_impl 仍裸用 returncode 判定: 行 {bare}"
 
 
 # ============================================================
@@ -372,9 +581,12 @@ async def test_run_nikto_missing_is_silent(monkeypatch):
 #   · arjun  —— 门禁/参数/解析 5 处错，代码在跑但永远返回空；
 #   · commix —— cross_verify.py 在 `run_tool("commix")`，却不在任何清单里
 #                → tool_available 恒 False → CMDi 开源二次对照从未执行过。
+#                （2026-10-15：该工具**已退役**，见下方白名单说明与 TOOLS_10_GAP.md §9
+#                 —— 它同样不在 `core/utils.py::THIRDPARTY_TOOLS` 里，
+#                 `--download-thirdparty` 永远取不到，属"结构性不可得"。）
 # 本组断言把差异收敛为**显式白名单**（每条必须写理由）：新增差异会让测试失败，
 # 逼作者三选一：真接线 / 如实声明 / 写进白名单并说明为什么可以不同步。
-import re  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+# ⚠️ `re` 已在文件顶部 import（见 :21）—— 此处**不得**重复 import（ruff F811）。
 from pathlib import Path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 _ROOT = Path(__file__).resolve().parents[1]
@@ -397,12 +609,33 @@ _GOVERNED_NOT_IN_RUNTIME_MANIFESTS = {
              "不经 run_tool/tools.yaml）；二进制实测可用（thirdparty/trivy.exe，"
              "trivy config 实测 rc=0）",
     "nikto": "由 cve_nuclei.run_nikto 经 run_tool('nikto') 直调，参数硬编码故无需 tools.yaml 配置",
-    "amass": "已声明且二进制可执行（--probe 实测 EXECUTABLE），但尚无调用点（待接线）",
-    "commix": "交叉验证层（cross_verify.py::_run_commix）经 run_tool('commix') 直调；"
-              "二进制未安装（Python 脚本型），fail-open 跳过",
+    "amass": "已声明且二进制可执行（--probe 实测 EXECUTABLE），但尚无调用点。"
+             "2026-10-14 实测三处更正：`amass enum` 默认即被动（-passive 已废弃，"
+             "主动需显式 -active/-brute）；`-timeout` 单位是**分钟**；且本机跑不出"
+             "可解析结果（%APPDATA%\\amass 不可写，重定向后仍 90s 超时 + -o 文件"
+             "0 主机名）⇒ 接线会制造「执行成功但解析为空」的假阴性，故**有意不接线**。"
+             "详见 tool_directory.yaml 的 amass 条目。",
+    # 2026-10-15 移除 "commix" 条目：该工具已删除（治目声明 + cross_check 候选 +
+    #   cross_verify.py 的 _run_commix 调用点全部移除）。理由见 TOOLS_10_GAP.md §9：
+    #   它**不在** `core/utils.py::THIRDPARTY_TOOLS`（2706-2865，15 项）里 ⇒
+    #   `python scan.py setup --download-thirdparty` 永远取不到 ⇒ 结构性不可得。
+    #   ⚠️ 本白名单的语义是"治目已声明但运行清单里没有"——治目不再声明它，
+    #   故这里也必须移除（否则会因"白名单里的名字已不在治目"而被守卫判定为口径漂移）。
     "wevtutil": "P0-2 主机取证：Windows 系统自带（System32，不在 thirdparty/），"
                 "由 modules/forensics/host_collector.py 经 run_tool('wevtutil') 直调；"
                 "参数（qe/.../f:xml）在 build_wevtutil_args 内完整构造，故无需 tools.yaml 配置",
+    # 2026-10-18 补录：本地直通名（scripts/ctf_benchmark.py 基准框架专用，非外置二进制）。
+    # run_tool 对这两个名走 _run_passthrough 直通分支（tool_registry.py:1313），
+    # argv 由脚本完整构造（venv python + fixture.py / scan.py CLI），无需 tools.yaml
+    # 运行参数；治理三件事（pre_run/post_run/审计）照常生效。
+    "__ctf_fixture__": "CTF 基准本地 fixture：run_tool('__ctf_fixture__') 直通执行 "
+                       "_runtime_cache/ctf_bench/<id>/fixture.py（标准库 HTTP 服务，"
+                       "127.0.0.1 单题端口），仅 scripts/ctf_benchmark.py 调用，"
+                       "无需 tools.yaml 配置",
+    "__ctf_scanner__": "CTF 基准扫描器自测：run_tool('__ctf_scanner__') 直通执行本仓 "
+                       "scan.py（scan -t URL --profile X --no-proxy --no-passive "
+                       "--initial-qps 1），仅 scripts/ctf_benchmark.py 调用，"
+                       "无需 tools.yaml 配置",
 }
 
 # AI 可调用（ai/tools.py specs）但参数不在 tools.yaml/tools_auto 的 —— 参数自足构造。
@@ -557,6 +790,22 @@ def test_directory_is_single_source_of_truth():
 # 悄悄放松对 `src/` 的约束。拆开两边各自设上限，**src/ 的约束分毫未松**
 # （src 仍是 40，本次改动前后完全一致）。
 _SRC_SUBPROCESS_BASELINE = 40
+# 2026-10-18：基线 40 保持；_run_passthrough（tool_registry 内，scripts/ctf_benchmark.py
+# 治理收口用）+2 个治理内直连，实测 36->38，余量 4->2（见 _ALLOWED_SRC_MARGIN）。
+# ⚠️ 2026-10-11 补（扫描器全量审计发现）：`src/` 侧实测 **36**，基线 40 ⇒ **余量 4**，
+#   而断言是**单向** `<=` ⇒ 抬基线完全不报警，36→40 区间的增长不可见。
+#   `scripts/` 侧的同型缺口已在 GUARD_REPAIR R3 用 `==` 补锁（那边余量本就是 0）。
+#
+#   ⚠️ 这里**不能**照抄 `==`：src 侧余量 4 是**有意保留**的（上面 :556-558 记录了
+#   拆分额度的理由），直接 `== 36` 会把 src 侧变成零余量、挡住合理直连。
+#   ⇒ 改为：**余量必须被显式声明**，且只能取 `_ALLOWED_SRC_MARGIN` 里的值。
+#     - 偷偷抬基线（40→44）⇒ 余量变 8 ∉ {4} ⇒ 红
+#     - 新增直连（36→37）    ⇒ 余量变 3 ∉ {4} ⇒ 红（余量被吃掉也能发现）
+#     - 确实需要更大余量      ⇒ 必须改 `_ALLOWED_SRC_MARGIN` 并在 :560 写明理由
+_ALLOWED_SRC_MARGIN = frozenset({2})
+# 2026-10-18：{4} -> {2} —— ctf_benchmark 直连收编 run_tool 后，原余量 4 中的
+# 2 个额度被 _run_passthrough 的治理内直连真实占用（36+2=38），余量剩 2。
+# 这是"额度被治理内用途吃掉"的如实记账，不是放宽：src 侧上限语义不变。
 # 2026-10-07：30 → 48。**理由（按守卫要求显式说明）**：
 #   当天新增 6 个变异验证脚本（`scripts/_mut_verify_env_selfcheck.py` /
 #   `_mut_verify_scope_enforcement.py` / `_mut_verify_sast_gitignore.py` /
@@ -599,7 +848,11 @@ _DEVTOOL_PREFIXES = (
 )
 
 #分类后的实测值（2026-10-08，`git show` + AST 重算，不是总数、不是口头点数）：
-#   开发工具类 = 25   真实工具脚本 = 36（含 DSH 未提交的 agent_legs.py 3 条）
+#   开发工具类 = 25   真实工具脚本 = 35
+#   ⚠️ 2026-10-16 收紧（36 → 35）：`scripts/agent_legs.py` 的 workbuddy 腿被删除
+#      （用户明确不再使用 WorkBuddy/Trae），其唯一的直连 subprocess.run(["tasklist", ...])
+#      随之移除 ⇒ scripts/ 侧实测 3 → 2 条。基线必须跟着实测走，余量维持 0。
+#      AST 复核：改前 [(144,run),(147,run),(191,run)] / 改后 [(144,run),(147,run)]。
 # ⚠️ 我第一版把两个值都设成"总数 60"—— **那是错的**，等于给真实工具脚本放行
 #    24 条余量、约束形同虚设；变异验证 M1/M2 两条 SURVIVED 正是这么来的。
 #    教训：**分类计数必须按类分别实测**，不能用总数冒充任一类的上限。
@@ -640,6 +893,8 @@ _DEVTOOL_ALLOWLIST = {
     #    写下这条时它刚把自己顶爆：基线 36→37 ⇒ 守卫立刻红。
     #    ⇒ 教训：`scripts/` 下新建任何 `_mut_verify_*.py`，**同一个动作里**必须登记。
     "_mut_verify_subproc_baseline.py": "subprocess 豁免登记守卫的变异验证",
+    "_mut_verify_tier_router.py": "T2-5 档位路由「真会切走」断言的变异验证（M-TR1/M-TR2/M-TR3）",
+    "_mut_verify_ai_routing_r3.py": "AI 路由 R3：T1-3 候选状态真传出去的守卫变异验证（M3-a/b/c）",
     # ⚠️⚠️ 这是**同一个人在同一天第二次**犯同一个错：项 2 收口时新建了
     #    `_mut_verify_defect_d2.py`（也要 subprocess 跑 pytest）却忘了登记，
     #    **带着一条红的测试提交了**（`test_direct_subprocess_calls_do_not_grow`）。
@@ -679,7 +934,7 @@ _DEVTOOL_ALLOWLIST = {
     # ---- 验收凭证生成器（要跑 pytest 拿 junitxml）----
     "regression_credential.py": "回归验收凭证生成器",
 }
-_SCRIPTS_SUBPROCESS_BASELINE = 36   # 真实工具脚本（实测 36，余量 0）
+_SCRIPTS_SUBPROCESS_BASELINE = 35   # 真实工具脚本（实测 35，余量 0；2026-10-16 由 36 收紧）
 
 
 def test_direct_subprocess_calls_do_not_grow():
@@ -752,6 +1007,25 @@ def test_direct_subprocess_calls_do_not_grow():
         "直连即绕过 run_tool 的完整性校验/危险参数门禁/降级链/调用审计。\n"
         "请优先改走 core.tool_registry.run_tool；确需直连则在测试里显式抬升基线并说明理由。\n"
         f"当前分布 Top10: {sorted(per_file.items(), key=lambda x: -x[1])[:10]}")
+    # ⚠️ 2026-10-11 补（扫描器全量审计发现）：`src/` 侧的**余量必须被显式声明**。
+    #   背景：基线 40 / 实测 36 ⇒ 余量 4，而上面的 `<=` 是单向的
+    #   ⇒ 抬基线不报警、36→40 区间的增长不可见（`scripts/` 侧同型缺口已由 R3 补锁）。
+    #   这里**不照抄 `==`**：src 侧余量 4 是有意保留的（见 `_ALLOWED_SRC_MARGIN` 上方注释），
+    #   直接 `== 36` 会让 src 侧零余量、挡住合理直连。
+    #   ⇒ 改为锁「余量本身」：只能取 `_ALLOWED_SRC_MARGIN` 里显式声明过的值。
+    _margin = _SRC_SUBPROCESS_BASELINE - src_total
+    assert _margin in _ALLOWED_SRC_MARGIN, (
+        f"src/ 直连 subprocess 的余量被改动：基线={_SRC_SUBPROCESS_BASELINE} "
+        f"实测={src_total} 余量={_margin}，允许值={sorted(_ALLOWED_SRC_MARGIN)}\n"
+        + (
+            "  ⇒ 余量**变大**：有人抬了基线给自己放宽额度。"
+            "确有理由就改 `_ALLOWED_SRC_MARGIN` 并在基线定义处写明为什么。\n"
+            if _margin > max(_ALLOWED_SRC_MARGIN)
+            else
+            "  ⇒ 余量**变小**：已有新增直连（额度被吃掉）。"
+            "要么改走 `core.tool_registry.run_tool`，要么把新增项登记清楚。\n"
+        )
+    )
     # scripts/：上限 = 实测值，余量 0（**阻止增量**是本守卫的本体口径）。
     assert scripts_total <= _SCRIPTS_SUBPROCESS_BASELINE, (
         f"scripts/ 下（豁免清单外）直连 subprocess 由 {_SCRIPTS_SUBPROCESS_BASELINE} "
@@ -771,6 +1045,25 @@ def test_direct_subprocess_calls_do_not_grow():
     # 清单必须带理由（空理由 = 说不清为什么豁免 ⇒ 不许豁免）
     no_reason = [n for n, why in _DEVTOOL_ALLOWLIST.items() if not (why or "").strip()]
     assert not no_reason, f"_DEVTOOL_ALLOWLIST 里这些条目没写理由：{no_reason}"
+    # ⚠️ 2026-10-11 补锁（GUARD_REPAIR R3）：`<=` 是**单向**的 ⇒ 抬基线本身不会红。
+    #   只看上面那条，任何人把基线从 36 抬到 39/40，本守卫立刻**静默变绿**，
+    #   而 36→40 区间的增长从此完全失去分辨力（那正是"悄悄多加了几个
+    #   subprocess"最可能发生的区间）。
+    #   本仓纪律是「分类/豁免余量设 0」（见 WORKBUDDY_PROTOCOL_20261008.md:65-71）
+    #   ⇒ 基线必须**恰好等于**实测值；要放宽额度必须同时改这一行并写明理由。
+    assert scripts_total == _SCRIPTS_SUBPROCESS_BASELINE, (
+        f"额度线与实测值不一致：基线={_SCRIPTS_SUBPROCESS_BASELINE} 实测={scripts_total}\n"
+        + (
+            f"  ⇒ 实测**低于**基线 {_SCRIPTS_SUBPROCESS_BASELINE - scripts_total} 个："
+            "额度被放宽了（余量不再是 0）。\n"
+            "     要么把基线收紧到实测值，要么把新增脚本登记进 `_DEVTOOL_ALLOWLIST`"
+            "（逐条写理由）并同时改这一行。"
+            if scripts_total < _SCRIPTS_SUBPROCESS_BASELINE
+            else f"  ⇒ 实测**高于**基线 {scripts_total - _SCRIPTS_SUBPROCESS_BASELINE} 个："
+            "真回归（新脚本未登记）。\n"
+            "     要么登记进 `_DEVTOOL_ALLOWLIST`（逐条写理由），要么按纪律压回额度内。"
+        )
+    )
 
 
 def test_sandbox_status_reports_effective_backend():
@@ -883,45 +1176,60 @@ async def test_cdncheck_contract_returns_tech_line(monkeypatch):
 def test_log_tool_state_distinguishes_empty_from_error():
     """三态语义契约：`empty`（成功但零输出）必须与 `error` 分开记录。
 
-    背景：waybackurls/gau 依赖的公网归档服务不可达时是 **rc=0 + 空 stdout**，
+    背景：gau 依赖的公网归档服务不可达时是 **rc=0 + 空 stdout**，
     与"目标没有历史 URL"在调用方看来完全一样 → 曾把"没拿到"误当"目标干净"。
+    ⚠️ 2026-10-15：原用例以 waybackurls 与 fff 作对照标本，两者均已退役
+    （TOOLS_10_GAP.md §4/§7）⇒ 改用**仍在服役**的 gau（empty）与 cdncheck（ok）作标本，
+    三态语义断言本身不变（这正是本用例要锁的契约，与被删工具无关）。
     """
     from vulnclaw.modules import recon as R
 
     c = R.EndpointCollector()
-    c._log_tool_state("waybackurls", "empty")
-    c._log_tool_state("gau", "error", "rc=1")
-    c._log_tool_state("fff", "ok")
+    c._log_tool_state("gau", "empty")
+    c._log_tool_state("cdncheck", "error", "rc=1")
+    c._log_tool_state("unfurl", "ok")
     c._log_tool_state("nope", "missing")
 
     st = c._tool_stats
-    assert st["waybackurls"]["state"] == "empty"
-    assert st["gau"]["state"] == "error" and st["gau"]["detail"] == "rc=1"
-    assert st["fff"]["state"] == "ok"
+    assert st["gau"]["state"] == "empty"
+    assert st["cdncheck"]["state"] == "error" and st["cdncheck"]["detail"] == "rc=1"
+    assert st["unfurl"]["state"] == "ok"
     assert st["nope"]["state"] == "missing"
     # empty 与 error 必须是两个不同状态（合并会掩盖"数据源不可达"）
-    assert st["waybackurls"]["state"] != st["gau"]["state"]
+    assert st["gau"]["state"] != st["cdncheck"]["state"]
 
 
 # ---------------- 工具禁用清单（2026-09-19） ----------------
 def test_tool_denylist_makes_tool_unavailable(monkeypatch):
     """`TOOL_DENYLIST` 命中的工具必须按"不可用/未配置"处理（大小写不敏感）。
 
-    为什么：需要一个统一入口关掉"本环境不可达/零收益"的外置工具（interactsh-client
-    每次白等 8s、ehole/fff 缺二进制、gospider/waybackurls 恒零结果）。收口点在
-    `resolve_tool_path`，因此 `tool_available` 与 `run_tool` 口径必须一致。
+    为什么：需要一个统一入口关掉"本环境不可达/零收益"的外置工具。收口点在
+    `resolve_tool_path` / `load_tool_config`，因此 `tool_available` 与 `run_tool`
+    口径必须一致。
+
+    ⚠️ 2026-10-15：标本从已退役的 fff/gospider 换成**仍在治目里的**
+    `cdncheck`（实测 thirdparty/cdncheck.exe，`tool_available` 为真）。
+    这样"禁用 ⇒ 不可用"的对照才有意义：先证明它可用，再证明禁用后不可用。
+    大小写不敏感改以**真实清单成员** `semgrep` 为标本（`SemGrep` 亦须命中）；
+    未声明的名字（gospider）照样命中——该判定是纯字符串匹配，与声明无关。
     """
     from vulnclaw.core import tool_registry as _tr
 
-    monkeypatch.setattr(_tr.settings, "tool_denylist", "fff, EHole ,gospider", raising=False)
-    assert _tr.is_tool_denied("fff") is True
-    assert _tr.is_tool_denied("EHOLE") is True       # 大小写不敏感
-    assert _tr.is_tool_denied("gospider") is True
+    # 口径核对：cdncheck 未被禁用时确实是可用的（否则下面的 False 断言会假通过）
+    monkeypatch.setattr(_tr.settings, "tool_denylist", "", raising=False)
+    assert _tr.tool_available("cdncheck") is True
+    assert _tr.load_tool_config("cdncheck") is not None
+
+    monkeypatch.setattr(_tr.settings, "tool_denylist", "cdncheck, SemGrep ,gospider", raising=False)
+    assert _tr.is_tool_denied("cdncheck") is True
+    assert _tr.is_tool_denied("SemGrep") is True     # 大小写不敏感
+    assert _tr.is_tool_denied("SEMGREP") is True     # 大小写不敏感
+    assert _tr.is_tool_denied("gospider") is True    # 未声明的名字照样命中（纯字符串匹配）
     assert _tr.is_tool_denied("nuclei") is False
     # 收口点生效：解析不到路径 → tool_available 为 False、load_tool_config 为 None
-    assert _tr.resolve_tool_path("fff") is None
-    assert _tr.tool_available("fff") is False
-    assert _tr.load_tool_config("fff") is None
+    assert _tr.resolve_tool_path("cdncheck") is None
+    assert _tr.tool_available("cdncheck") is False
+    assert _tr.load_tool_config("cdncheck") is None
 
 
 def test_tool_denylist_empty_keeps_old_behavior(monkeypatch):
@@ -930,6 +1238,72 @@ def test_tool_denylist_empty_keeps_old_behavior(monkeypatch):
 
     monkeypatch.setattr(_tr.settings, "tool_denylist", "", raising=False)
     assert _tr.is_tool_denied("anything") is False
+
+
+def test_intentionally_denied_matches_env_exactly():
+    """⛔ `.env` 的 `TOOL_DENYLIST` 必须与 `INTENTIONALLY_DENIED` **精确同集**（2026-10-15）。
+
+    为什么新增：`tests/test_env_selfcheck.py::test_each_denied_tool_has_stated_reason`
+    只断言「表里的每个工具都在 `.env.example` 写了原因」（方向 A），
+    **没有**断言反方向 —— 于是 `.env` 里新增一个禁用项、却漏写理由时，
+    守卫仍是绿的（禁令悄悄生效、无人知道为什么，正是"禁止 ≠ 缺口"那条铁律要防的）。
+    本次 TOOLS_10 重排（6 项 → 2 项）正是这种"集合变更"的典型场景，故把两个方向都锁死。
+
+    本用例只做**配置层事实断言**（读 `.env` 原文 + 读表），不依赖 settings 单例的
+    构造时机 —— 与 `test_nuclei_interactsh_registration_is_disabled` 的口径一致（那里记录了
+    "运行期口径在 pytest 里稳定假红"的实测踩坑）。
+    """
+    env_text = (_ROOT / ".env").read_text(encoding="utf-8")
+    m = re.search(r"^TOOL_DENYLIST=(.*)$", env_text, re.MULTILINE)
+    assert m, "`.env` 里没有 TOOL_DENYLIST 这一行"
+    env_denied = {x.strip().lower() for x in m.group(1).split(",") if x.strip()}
+    documented = {k.lower() for k in INTENTIONALLY_DENIED}
+    assert env_denied == documented, (
+        "`.env` 的 TOOL_DENYLIST 与 INTENTIONALLY_DENIED 不同集：\n"
+        f"  仅在 .env 里（漏写理由/漏登记）：{sorted(env_denied - documented)}\n"
+        f"  仅在表里（已恢复启用却没删理由）：{sorted(documented - env_denied)}\n"
+        "  ⇒ 两处必须同步改：禁用项要么写明「为什么」与「何时可恢复」，要么从清单移除。"
+    )
+
+
+def test_nuclei_interactsh_registration_is_disabled_in_real_env():
+    """⛔ 真实 `.env` 里 nuclei 的 interactsh 注册必须关掉，且不许把客户端塞回 denylist。
+
+    与 `tests/test_env_selfcheck.py::test_nuclei_interactsh_registration_is_disabled`
+    同源同口径（那里的版本是权威，本用例是同一事实在**工具接线**守卫侧的冗余钉死）。
+
+    2026-10-16 换判据：旧断言是「`interactsh-client` 必须在 TOOL_DENYLIST 里」，
+    其前提已被推翻（2026-10-15 实测服务端可达；真根因是本仓 `core/oob_channel.py`
+    的两个 bug，且**两个 bug 均已修复**）。
+    真正的不变量是：
+      (i) `.env` 有 `NUCLEI_NO_INTERACTSH=1` —— 2026-09-29 事故的**真实防线**
+          （接线点 `modules/vuln_scanner/cve_nuclei.py` ⇒ `-no-interactsh`）；
+      (ii) `TOOL_DENYLIST` **不含** `interactsh-client` —— 防有人无新证据地加回去
+           （2026-10-16 复测公共 oast 服务器确实全部不可达，但那是「可执行但当前
+            环境不可达」，空耗有界且自愈，见 `oob_channel.py:531-548` 熔断）。
+
+    事故档案 docs/records/incidents/2026-09-29-nuclei-interactsh-hang.md。
+    """
+    env_text = (_ROOT / ".env").read_text(encoding="utf-8")
+    m_sw = re.search(r"^NUCLEI_NO_INTERACTSH\s*=\s*(\S+)\s*$", env_text, re.MULTILINE)
+    assert m_sw, (
+        "`.env` 缺少 NUCLEI_NO_INTERACTSH=1！\n"
+        "  ⛔ 2026-09-29 事故：nuclei 启动即向境外 interactsh 注册，本环境不可达\n"
+        "     ⇒ 卡死、**一个目标请求都不发**\n"
+        "     （docs/records/incidents/2026-09-29-nuclei-interactsh-hang.md）。"
+    )
+    assert m_sw.group(1).strip().lower() in {"1", "true", "yes", "on"}, (
+        f"NUCLEI_NO_INTERACTSH={m_sw.group(1)!r} 不是开启值（应为 1/true/yes/on）"
+    )
+    m = re.search(r"^TOOL_DENYLIST=(.*)$", env_text, re.MULTILINE)
+    assert m, "`.env` 里没有 TOOL_DENYLIST 这一行"
+    denied = {x.strip().lower() for x in m.group(1).split(",") if x.strip()}
+    assert "interactsh-client" not in denied, (
+        f"interactsh-client 又出现在 TOOL_DENYLIST 里（当前：{sorted(denied)}）！\n"
+        "  ⛔ 不该在这里：二进制可执行、两个真 bug 已修（`-ps` / kebab-case raw-request /\n"
+        "     full-id 提取 token）、`OOB_INTERACTSH_SERVER` 支持自建服务器。\n"
+        "     要重新禁用必须给出**新的实测证据**，不得沿用已被推翻的旧前提。"
+    )
 
 
 # ---------------- 基线响应契约（2026-09-19 生产实测修复） ----------------
@@ -1120,3 +1494,613 @@ def test_sqlmap_data_extraction_blocked_in_compliance():
     # 未登记的动作名一律拒绝进闸门（防止新增入口"忘了登记"反而绕开）
     with pytest.raises(ValueError):
         _gate_data_extraction("check_waf", "http://127.0.0.1:8080/x")
+
+
+# ============================================================
+# 7) 平台化改造守卫（2026-10-14）
+# ============================================================
+# 背景：用户目标「把扫描器做成平台 —— 工具不应固定名称，扩展性 + 稳定性两条
+# 标准必须保证」。本轮把四处硬编码名表改成数据/约定驱动，本组守卫钉住
+# **「扩展性真的成立」与「稳定性没有被牺牲」** 这两件事，而不是只钉实现细节。
+#
+# 全部为实测结论（不是假设）：
+#   · 引擎：`engines/__init__.py` 曾用手写 import 汇总 `ENGINE_REGISTRY`，
+#     与 `core/scanner.py::_do_load_engines` 的真·目录发现**双轨并行**，
+#     靠人工同步维持等价（2026-09-16 因此出现「运行时 86 vs 注册表 83」）；
+#   · 工具：`get_tool_path` / `resolve_tool_path` 永久缓存**负结果**，
+#     运行期拷入新工具在进程内永不生效（必须重启），与"拷个二进制就能扩展"冲突；
+#   · AI 层：`ai/tools.py` 的 12 项 `specs` 字面量是第四个硬编码名表，
+#     治目声明 33 / 磁盘可用 31，**只有 12 个 AI 可调用**（19 个不可达）；
+#   · 能力链 `resolve_capability` 只解析不派发，`builtin_fallback` 从不解析成函数。
+
+
+def test_engine_registry_is_directory_discovered_not_handwired():
+    """`ENGINE_REGISTRY` 必须是**目录发现**的产物（扩展性：加文件即注册）。
+
+    这是本轮平台化改造的核心断言。反例（改造前）：注册表由
+    `engines/__init__.py` 末尾 `globals()` 汇总手写 import 而来 ⇒
+    **往 engines/ 丢一个 .py 不会注册**，必须同时手改 `__init__.py`。
+
+    钉三件事：
+      1. 发现模块的模块清单与"目录里真实存在的引擎模块"一致；
+      2. `discover_engine_classes` 的结果与 `ENGINE_REGISTRY` **同源等价**
+         （防止注册表偷偷退回手写清单）；
+      3. 发现过程**不依赖 `engines/__init__.py` 的 import 行** ——
+         用一个不在该文件 import 名单里的真实引擎做**反例探针**判定。
+    """
+    import vulnclaw.engines as engines_pkg
+    from vulnclaw.engines import _discovery
+    from vulnclaw.engines.base import BaseEngine
+
+    # 1) 模块清单：包自身与基类不得被当作引擎模块，本模块自身也排除
+    stems = _discovery.engine_module_names()
+    assert stems, "引擎模块发现结果为空（扫描扩展性已失效）"
+    assert stems == sorted(stems), "发现顺序必须稳定（sorted），否则注册表跨机不一致"
+    for forbidden in ("__init__", "base", "_discovery"):
+        assert forbidden not in stems, f"'{forbidden}' 不该被当作引擎模块加载"
+
+    # 2) 与真身同源等价
+    rediscovered, report = _discovery.discover_engine_classes(BaseEngine)
+    assert set(rediscovered) == set(engines_pkg.ENGINE_REGISTRY), (
+        "目录发现与 ENGINE_REGISTRY 不一致 —— 注册表不再由目录发现驱动")
+    for name, cls in rediscovered.items():
+        assert engines_pkg.ENGINE_REGISTRY[name] is cls, f"{name} 的类对象不同源"
+
+    # 3) 反例探针：手写 import 名单**不再是注册的必要条件**。
+    #    `engines/__init__.py` 的 `from . import _discovery` 是刻意保留的**门面**，
+    #    但它与"某个类能否注册"无关 —— 用 report 口径证明：
+    #    发现结果覆盖全部模块（discovered ≥ 注册数），且没有任何模块 failed。
+    assert isinstance(report.get("discovered"), list) and report["discovered"], (
+        "发现报告的 discovered 为空")
+    assert report.get("failed") == [], (
+        f"存在加载失败的引擎模块（注册表会静默少引擎）: {report.get('failed')}")
+    assert len(report["discovered"]) >= len(rediscovered), (
+        "discovered 数（含抽象类）不应少于注册数")
+
+
+def test_engines_package_all_has_no_ghost_exports():
+    """`vulnclaw.engines.__all__` 里每个名字都必须真的能取到（防幽灵导出）。
+
+    事故背景：本轮为平台化把 `discover_engine_classes` / `engine_module_names`
+    登记进 `__all__`，但最初**只登记、没有再导出** ⇒
+    `from vulnclaw.engines import *` 后这两个名字取不到（幽灵导出）。
+    本守卫按库的既有反模式（"声明了但取不到"）机械拦截。
+    """
+    import vulnclaw.engines as engines_pkg
+
+    all_names = list(getattr(engines_pkg, "__all__", []) or [])
+    assert all_names, "engines 包的 __all__ 解析为空"
+    missing = sorted(n for n in all_names if not hasattr(engines_pkg, n))
+    assert not missing, f"engines.__all__ 含取不到的名字（幽灵导出）: {missing}"
+
+    # 通配导入必须能把注册表与平台 API 带出来（第三方扩展只依赖这一层契约）
+    ns: dict = {}
+    exec("from vulnclaw.engines import *", ns)  # noqa: S102 - 守卫用途，来源固定
+    for required in ("ENGINE_REGISTRY", "get_engine_class", "engine_names",
+                     "discover_engine_classes", "engine_module_names"):
+        assert required in ns, f"通配导入后 '{required}' 不可达（平台 API 契约破了）"
+
+
+def test_tool_path_caches_are_invalidated_by_directory_change(monkeypatch):
+    """工具路径缓存必须按**目录指纹**失效 —— 否则运行期新增工具进程内永不生效。
+
+    真实缺陷（本轮修）：`_TOOL_CACHE`（`core/utils.py`）与 `_PATH_CACHE`
+    （`core/tool_registry.py`）都是**永久缓存且记住 None** ⇒ 往 `thirdparty/`
+    拷入二进制后，同一进程内 `get_tool_path`/`tool_available` 仍返回假，
+    必须重启才可见。这与"拷一个二进制 + 一条 YAML 就能扩展"的平台目标直接冲突，
+    也让 `tool_available` 的门禁在长跑进程里系统性说谎。
+
+    判定方式：**把指纹伪造成过期值**，再调一次解析 —— 缓存必须被清空。
+    这比断言"存在某个常量"更结实：它钉的是**行为**。
+    """
+    from vulnclaw.core import utils as _u
+    from vulnclaw.core import tool_registry as _tr
+
+    # 前提：两处都持有普通 dict 缓存（结构断言，防被换成不可清除的对象）
+    assert isinstance(_u._TOOL_CACHE, dict)
+    assert isinstance(_tr._PATH_CACHE, dict)
+
+    # 指纹函数必须存在且确定性（同一状态两次调用结果相同）
+    fp1 = _u.tool_env_fingerprint()
+    fp2 = _u.tool_env_fingerprint()
+    assert fp1 == fp2, "tool_env_fingerprint 不确定（会导致缓存每调用一次就清空）"
+
+    # ---- utils 侧：伪造过期指纹 ⇒ 缓存被清 ----
+    monkeypatch.setattr(_u, "_TOOL_CACHE_STAMP", ("stale", "stale"), raising=False)
+    _u._TOOL_CACHE["__platform_probe__"] = "sentinel"
+    _u.get_tool_path("definitely-not-a-real-tool-zzz")
+    assert "__platform_probe__" not in _u._TOOL_CACHE, (
+        "工具目录指纹变化后 _TOOL_CACHE 未被清空（运行期新增工具不可见）")
+    assert _u._TOOL_CACHE_STAMP == fp1, "指纹未在失效后被更新为当前值"
+
+    # ---- tool_registry 侧：同上（utils 侧失效不够，None 会被钉进 _PATH_CACHE）----
+    monkeypatch.setattr(_tr, "_PATH_CACHE_STAMP", ("stale", "stale"), raising=False)
+    _tr._PATH_CACHE["__platform_probe__"] = None
+    _tr.resolve_tool_path("definitely-not-a-real-tool-zzz")
+    assert "__platform_probe__" not in _tr._PATH_CACHE, (
+        "工具目录指纹变化后 _PATH_CACHE 未被清空"
+        "（get_tool_path 已能解析，这里仍命中旧的 None ⇒ tool_available 恒假）")
+    assert _tr._PATH_CACHE_STAMP == fp1, "指纹未在失效后被更新为当前值"
+
+
+def test_port_backend_reflection_extension_point():
+    """端口扫描后端必须能靠**命名约定**扩展（不写死任何第三方工具名）。
+
+    改造前 `_scan_with` 是 `if name == "rustscan" / "nmap" / "fscan"` 的硬编码
+    分支链 + `return set()` 兜底 ⇒ 新增后端只加声明不出现效果，静默返回空集
+    （"执行成功但解析为空"的假结果，比不降级更糟）。
+
+    钉三件事：
+      1. 既有三个后端仍可解析（行为兼容，守卫 `test_fscan_integration` 的锚点）；
+      2. 某名字**无解析器**时返回 None（调用方据此跳过，不让假结果产生）；
+      3. 子类只要加一个 `_scan_with_<名字>` 方法即**自动**进入调度（扩展性）；
+         且名字做字符白名单校验（`__init__` / `__class__` 之类进不来）。
+    """
+    from vulnclaw.modules.recon import PortScanner
+
+    scanner = PortScanner.__new__(PortScanner)   # 不起网络/不跑 __init__
+
+    # 1) 既有后端行为兼容
+    for name, expected in (("rustscan", "_scan_with_rustscan"),
+                           ("nmap", "_scan_with_nmap"),
+                           ("fscan", "_scan_with_fscan")):
+        assert scanner._port_parser_for(name) == expected, f"{name} 解析器丢失"
+    assert set(PortScanner._PORT_BACKENDS) == {"rustscan", "nmap", "fscan"}, (
+        "_PORT_BACKENDS 是既有守卫与文档的锚点，必须保留且含三个后端")
+    assert set(PortScanner._PORT_BACKENDS) <= set(PortScanner._PORT_BACKEND_METHODS), (
+        "_PORT_BACKENDS 必须由 _PORT_BACKEND_METHODS 派生（单一真相源）")
+
+    # 2) 无解析器 / 恶意名字一律 None（fail-closed，不产生假结果）
+    for bad in ("naabu", "", "__init__", "__class__", "1bad", "has space", None):
+        assert scanner._port_parser_for(bad) is None, f"{bad!r} 不该解析出解析器"
+
+    # 3) 决定性：反射扩展点
+    class _ExtendedScanner(PortScanner):
+        async def _scan_with_masscan(self, hosts):   # 新后端，未登记任何清单
+            return {4444}
+
+    ext = _ExtendedScanner.__new__(_ExtendedScanner)
+    assert ext._port_parser_for("masscan") == "_scan_with_masscan", (
+        "反射扩展点失效：加一个 _scan_with_<名字> 方法不能自动进入调度")
+    assert PortScanner._PORT_BACKENDS == ("rustscan", "nmap", "fscan"), (
+        "基类的后端清单被子类污染了（应只由显式表派生）")
+
+
+def test_capability_dispatch_skips_candidates_without_handler(monkeypatch):
+    """能力链派发：**无处理函数的候选不得被调度**，且跳过理由是显式的。
+
+    设计依据（`danger_guard`/治目两处注释同一结论）：调度无解析器的能力候选
+    会得到"执行成功但解析为空"的假结果 ⇒ 静默漏报，比不降级更糟。
+    故派发层默认 `require_handler=True`，并必须把**为什么跳过**返回给调用方
+    （改造前 `resolve_capability` 只解析不派发，跳过理由完全不可见）。
+
+    ⚠️ 候选来源只有 `explicit` 与治理能力链两个 —— **注册处理函数本身不会让
+    某个名字变成候选**（这是本守卫第一次写错的地方：以为注册即入候选，
+    结果 order 恒为空）。故此处把治理链打桩成可控候选。
+    """
+    import asyncio
+
+    from vulnclaw.core import capability_dispatch as cd
+
+    # 注册表语义：注册/查询/注销
+    def _dummy(hosts):          # noqa: ANN001 - 探针
+        return {80}
+
+    cd.register_handler("port_scan", "__guard_probe__", _dummy)
+    try:
+        assert "__guard_probe__" in cd.registered_handlers("port_scan")
+        assert cd.handler_for("port_scan", "__guard_probe__") is _dummy
+        # 参数校验 fail-fast（配置错误要立刻暴露，不静默）
+        with pytest.raises(ValueError):
+            cd.register_handler("", "x", _dummy)
+        with pytest.raises(TypeError):
+            cd.register_handler("port_scan", "x", "not-callable")
+    finally:
+        cd.unregister_handler("port_scan", "__guard_probe__")
+    assert "__guard_probe__" not in cd.registered_handlers("port_scan")
+
+    # 候选来源只有两个：`explicit` 与治理能力链 —— **注册处理函数本身不会
+    # 让名字变成候选**。故这里把治理链打桩成可控候选，才能测准顺序与降级。
+    class _FakeGov:
+        def __init__(self, tools):
+            self._tools = tools
+
+        def resolve_capability(self, _cap):
+            return [{"tool": t, "usable": True, "available": True, "healthy": True}
+                    for t in self._tools]
+
+    def _patch_chain(monkeypatch, tools):
+        from vulnclaw.core import tool_governance as tg
+        monkeypatch.setattr(tg, "get_governance", lambda *_a, **_k: _FakeGov(tools))
+
+    # 未注册处理函数的候选：一律不进调度，且带显式理由
+    _patch_chain(monkeypatch, ["nmap", "rustscan"])
+    order, skipped = cd.ordered_candidates("port_scan", handler_probe=lambda _n: False)
+    assert order == [], f"无解析器的候选被调度了（会产生假结果）: {order}"
+    assert {s["reason"] for s in skipped} == {"no_handler"}, skipped
+    assert {s["tool"] for s in skipped} == {"nmap", "rustscan"}, (
+        "跳过候选必须逐个列出（否则静默消失，无法诊断）")
+
+    # 谓词/取值器两种形态都必须被 bool() 归一
+    # （历史 bug：`probe(key) is not None` 使谓词返回 False 时也放行 ⇒ 4/4 全通过）
+    order2, _ = cd.ordered_candidates("port_scan", handler_probe=lambda n: n == "nmap")
+    assert order2 == ["nmap"], f"handler_probe 谓词语义失效（应只放行 nmap）: {order2}"
+
+    # 全空必须 fail-soft：不抛异常，返回假值
+    outcome = asyncio.run(cd.dispatch("port_scan", handler_probe=lambda _n: False))
+    assert not outcome, "无候选可派发时应返回假值而不是抛异常"
+    assert outcome.tool == "" and outcome.value is None
+
+    # 单候选崩溃必须降级下一候选，绝不冒泡
+    def _boom(**_kw):
+        raise RuntimeError("模拟后端崩溃")
+
+    def _ok(**_kw):
+        return {80}
+
+    cd.register_handler("port_scan", "__guard_boom__", _boom)
+    cd.register_handler("port_scan", "__guard_ok__", _ok)
+    _patch_chain(monkeypatch, ["__guard_boom__", "__guard_ok__"])
+    try:
+        order3, _ = cd.ordered_candidates("port_scan")
+        assert sorted(order3) == ["__guard_boom__", "__guard_ok__"], order3
+        got = asyncio.run(cd.dispatch("port_scan"))
+        assert bool(got) and got.value == {80}, "崩溃候选未降级到下一候选"
+        reasons = {t[0]: (t[1], t[2]) for t in got.trace}
+        assert reasons["__guard_boom__"][0] is False, "崩溃候选必须记为失败"
+        assert got.tool == "__guard_ok__", f"胜出者应为 ok，实际 {got.tool}"
+    finally:
+        cd.unregister_handler("port_scan", "__guard_boom__")
+        cd.unregister_handler("port_scan", "__guard_ok__")
+
+    # 治理层整体不可用：不抛异常，退化到"只有显式候选"（调用方走内置兜底）
+    from vulnclaw.core import tool_governance as tg2
+
+    def _explode(*_a, **_k):
+        raise RuntimeError("治理目录损坏")
+
+    monkeypatch.setattr(tg2, "get_governance", _explode)
+    assert cd.ordered_candidates("port_scan") == ([], []), (
+        "治理层异常时抛了异常（应 fail-soft 返回空，让调用方走内置兜底）")
+
+    # 未知能力名：空结果而非异常
+    monkeypatch.undo()
+    assert cd.ordered_candidates("__no_such_capability__") == ([], [])
+
+
+def test_data_driven_ai_registry_respects_denylist(tmp_path, monkeypatch):
+    """AI 层数据驱动注册：**必须走 deny-list 收口点**，且不得覆盖内置清单。
+
+    真实缺陷（本轮引入并已修）：最初用 `utils.get_tool_path` 做可用性判定，
+    而它**不查 `TOOL_DENYLIST`**（单一收口点在 `tool_registry.resolve_tool_path`
+    / `load_tool_config`）⇒ `interactsh-client` 这类被显式关闭的工具被注册进 AI
+    清单，LLM 选中后 `run_tool` 在解析阶段
+    就失败成"未找到工具"（`is_tool_denied` 文档串要避免的"每轮白等"）。
+    （2026-10-15：原文另举 gospider/waybackrobots 两例，二者已退役删除
+     —— TOOLS_10_GAP.md §5/§6；`interactsh-client` 仍在清单里，例子保留。）
+
+    本守卫用一个**临时 YAML** 造两个假工具做真判定，不依赖本机装了什么。
+    """
+    yaml = pytest.importorskip("yaml")
+    import vulnclaw.ai.tools as aitools
+    from vulnclaw.core import tool_registry
+
+    fake_yaml = tmp_path / "tools.yaml"
+    fake_yaml.write_text(yaml.safe_dump({
+        "tools": {
+            "__guard_allowed__": {"ai_args": ["-u", "{url}"], "timeout": 30},
+            "__guard_denied__": {"ai_args": ["-u", "{url}"], "timeout": 30},
+            "__guard_no_aiargs__": {"timeout": 30},   # 无 ai_args ⇒ 不注册
+            "__guard_bad_aiargs__": {"ai_args": "not-a-list"},  # 非法 ⇒ 跳过
+        }
+    }, allow_unicode=True), encoding="utf-8")
+
+    monkeypatch.setattr(tool_registry, "TOOLS_CONFIG_PATH", fake_yaml)
+    # denied 那个模拟被 TOOL_DENYLIST 命中（收口点返回不可用）
+    monkeypatch.setattr(
+        tool_registry, "tool_available",
+        lambda n: n != "__guard_denied__")
+
+    snapshot = dict(aitools.TOOL_REGISTRY)
+    try:
+        added = aitools._register_data_driven_tools()
+        assert added == 1, f"应只注册 1 个合法工具（其余被各自理由跳过），实际 {added}"
+        assert "__guard_allowed__" in aitools.TOOL_REGISTRY, "合法工具未被注册"
+        assert "__guard_denied__" not in aitools.TOOL_REGISTRY, (
+            "deny-list 里的工具被注册进 AI 清单（可用性判定绕过了 is_tool_denied 收口点）")
+        assert "__guard_no_aiargs__" not in aitools.TOOL_REGISTRY, "无 ai_args 不该注册"
+        assert "__guard_bad_aiargs__" not in aitools.TOOL_REGISTRY, "非法 ai_args 不该注册"
+    finally:
+        aitools.TOOL_REGISTRY.clear()
+        aitools.TOOL_REGISTRY.update(snapshot)
+
+    # 稳定性契约：内置 12 项 specs 必须保留（AST 守卫按名提取它），
+    # 且数据驱动层是**追加**语义 —— 不得覆盖已注册名字。
+    from vulnclaw.ai import tools as _at
+    src = (__import__("pathlib").Path(_at.__file__)).read_text(encoding="utf-8")
+    assert "_register_data_driven_tools" in src
+    assert "_register_cli_tools() + _register_data_driven_tools()" in src, (
+        "数据驱动注册未接线到 import 期（新工具必须零 Python 编辑即可用）")
+    # 可用性判定必须走 tool_available，不得退回 get_tool_path（绕过 deny-list）
+    body = src.split("def _register_data_driven_tools()")[1].split("\ndef ")[0]
+    assert "tool_available(" in body, "数据驱动注册未使用 tool_available 做门禁"
+    assert "get_tool_path(" not in body, (
+        "数据驱动注册退回 get_tool_path（不查 TOOL_DENYLIST ⇒ 被关闭的工具会被注册）")
+
+
+# ============================================================
+# 2) 工具子进程不得污染仓库根（2026-10-15）
+# ============================================================
+# 实测缺陷：外部工具子进程把产物写进仓库根，`tests/test_layout_guard.py::test_root_is_clean`
+# 变红。三条独立通路，缺一条守卫就会静默回归：
+#   A. fscan 的 `-o` 默认是 `result.txt`，配合 `-f json` 变成 `result.json`；AI 层
+#      `_build_ai_args` 只替换 `{url}`/`{host}`、从不给输出路径 ⇒ 仓库根生成 result.json
+#      （生产路径 `modules/recon.py::_scan_with_fscan` 一直显式传 `-o`，故只有 AI 层漏）。
+#   B. `asyncio.create_subprocess_exec` 不带 `cwd=` ⇒ 子进程继承父进程当前目录（= 仓库根），
+#      任何"按相对路径写产物"的工具都把文件丢进仓库根。
+#   C. 只有 `bootstrap.py` / `scan_main.py` 两个入口钉 `HOME`，经 MCP/测试/脚本调用时
+#      `HOME` 缺失（本机实测 None）⇒ Go 工具把空 HOME 拼成相对路径 `.config/<tool>`。
+# 另加根因守卫：`tempfile.gettempdir()` 本机对 Python 子进程不可写（%TEMP% 权限），
+# tempfile 逐个候选探测失败后**回退到 CWD**（= 仓库根）⇒ 全仓 tempfile 调用点
+# （nikto 输出 / oob_hits / ffuf 字典 …）都把仓库根当临时目录。`settings.py` 已显式
+# 把 `tempfile.tempdir` 与 `TMP_DIR` 钉到 `_runtime_cache/tmp`，此处锁住它。
+
+
+def test_tempfile_never_falls_back_to_repo_root():
+    """根因守卫：临时目录必须是 `_runtime_cache` 内，绝不能是仓库根。
+
+    为什么：`tempfile.gettempdir()` 在本机对 Python 子进程不可写时**静默回退到 CWD**
+    （实测 `tempfile._candidate_tempdir_list()` 的最后一个候选就是仓库根），
+    于是 `mkdtemp`/`mkstemp`/`NamedTemporaryFile` 全部把仓库根当临时目录，
+    生成的路径又常被当作工具子进程的 `-o` 目标 ⇒ 工具产物直接落进仓库根。
+
+    ⚠️ 判定必须包含**静态源码断言 + 独立子进程**两层，缺一不可：
+    `tests/conftest.py` 也在顶部钉了 `tempfile.tempdir`（pytest 自身全局捕获会在
+    conftest 之后、项目 import 之前建临时文件）。若只断言"当前进程的 gettempdir()"，
+    那么把 `config/settings.py` 里的钉扎删掉，本用例**照样绿**（实测踩到）——
+    守卫被 conftest 掩盖成橡皮章。子进程 `-c` 不加载 conftest，故只有真正写在
+    `settings.py` 里的钉扎才能让它通过。
+    """
+    import subprocess
+    import sys
+    import tempfile
+    from pathlib import Path
+
+    from vulnclaw.config.settings import PROJECT_CACHE_DIR, TMP_DIR
+
+    root = Path(__file__).resolve().parents[1]
+    cache = Path(PROJECT_CACHE_DIR)
+
+    assert Path(tempfile.gettempdir()) != root, (
+        f"tempfile.gettempdir() 回退到仓库根（{root}）—— 临时文件会污染仓库根")
+    assert Path(tempfile.gettempdir()).is_relative_to(cache), (
+        f"tempfile.gettempdir() 不在 _runtime_cache 内: {tempfile.gettempdir()}")
+    assert Path(TMP_DIR).is_relative_to(cache), (
+        f"TMP_DIR 不在 _runtime_cache 内: {TMP_DIR}")
+
+    # 动态确认：真建一个临时目录，必须落在 _runtime_cache 内
+    probe = Path(tempfile.mkdtemp(prefix="__guard_tmpfallback__"))
+    try:
+        assert probe.is_relative_to(cache), f"mkdtemp 落在仓库根: {probe}"
+    finally:
+        import shutil
+        shutil.rmtree(probe, ignore_errors=True)
+
+    # ① 静态：钉扎必须写在 config/settings.py 里（不能被 conftest 代劳）
+    settings_src = (root / "src" / "vulnclaw" / "config" / "settings.py").read_text(
+        encoding="utf-8")
+    assert "tempfile.tempdir = " in settings_src, (
+        "config/settings.py 未把 tempfile.tempdir 钉到 _runtime_cache/tmp ⇒ "
+        "本机 %TEMP% 不可写时全仓 tempfile 调用点会把仓库根当临时目录")
+
+    # ② 独立子进程（**不加载 conftest**）：只有 settings.py 里真的钉了才会通过
+    code = (
+        "import tempfile;"
+        "import vulnclaw.config.settings;"  # 触发 settings.py 的钉扎
+        "print(tempfile.gettempdir())"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        cwd=str(root), capture_output=True, text=True, timeout=180,
+        encoding="utf-8", errors="replace",
+    )
+    assert proc.returncode == 0, f"子进程导入失败: {proc.stderr[:500]}"
+    child_dir = Path(proc.stdout.strip().splitlines()[-1])
+    assert child_dir.is_relative_to(cache), (
+        f"独立子进程的 tempfile.gettempdir() 不在 _runtime_cache 内: {child_dir}\n"
+        "（说明钉扎只在 conftest.py 里、没写进 config/settings.py ⇒ 生产路径仍会污染仓库根）")
+
+
+def test_tool_subprocesses_get_scratch_cwd_and_pinned_home(monkeypatch):
+    """Vector B 动态守卫：子进程必须拿到 `_runtime_cache` 下的 cwd，且 HOME/USERPROFILE 被钉。
+
+    判定方式是**真的拦下 create_subprocess_exec 的 kwargs**（不是静态扫源码），
+    并且刻意把父进程的 HOME/USERPROFILE 删掉 —— 复现"经非入口路径调用"的真实场景。
+    去掉 `cwd=`/env 钉扎后本用例必红。
+    """
+    import asyncio
+    import sys
+    from pathlib import Path
+
+    from vulnclaw.core import tool_registry as _tr
+
+    root = Path(__file__).resolve().parents[1]
+    captured = {}
+
+    class _FakeProc:
+        returncode = 0
+        pid = 999999
+
+        async def communicate(self, *a, **k):
+            return b"", b""
+
+        def kill(self):  # pragma: no cover
+            pass
+
+        async def wait(self):
+            return 0
+
+    async def _fake_exec(*a, **k):
+        captured["argv"] = list(a)
+        captured.update(k)
+        return _FakeProc()
+
+    # 复现真实缺陷场景：HOME/USERPROFILE 在父环境里缺失
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.delenv("USERPROFILE", raising=False)
+    monkeypatch.setattr(_tr.asyncio, "create_subprocess_exec", _fake_exec)
+
+    asyncio.new_event_loop().run_until_complete(
+        _tr._sandbox_local([sys.executable, "-c", "pass"], 30, None)
+    )
+
+    assert "cwd" in captured, (
+        "_sandbox_local 未传 cwd= ⇒ 子进程继承仓库根为工作目录，工具相对路径产物会污染仓库根")
+    cwd = captured["cwd"]
+    assert cwd, "cwd= 为空"
+    assert Path(cwd).is_dir(), f"cwd= 指向的目录不存在: {cwd}"
+    assert Path(cwd).resolve() != root.resolve(), f"cwd= 仍是仓库根: {cwd}"
+    assert Path(cwd).resolve().is_relative_to(root / "_runtime_cache"), (
+        f"cwd= 不在 _runtime_cache 下: {cwd}")
+
+    child_env = captured.get("env")
+    assert isinstance(child_env, dict), (
+        "_sandbox_local 未传 env= ⇒ HOME 缺失时 Go 工具把 .config/<tool> 建进仓库根")
+    assert child_env.get("HOME"), f"子进程 HOME 未钉扎: {child_env.get('HOME')!r}"
+    assert child_env.get("USERPROFILE"), "子进程 USERPROFILE 未钉扎"
+    for _key in ("HOME", "USERPROFILE", "NUCLEI_CONFIG_DIR", "UNCOVER_CONFIG_DIR",
+                 "TEMP", "TMP", "TMPDIR"):
+        assert child_env.get(_key), f"子进程 {_key} 未钉扎"
+        assert Path(child_env[_key]).is_absolute(), f"{_key} 不是绝对路径: {child_env[_key]}"
+
+
+def test_sandbox_local_pins_cwd_in_source():
+    """静态守卫：`_sandbox_local` 的启动调用必须带 `cwd=`（防被"简化"掉）。"""
+    from pathlib import Path
+
+    src = (Path(tool_registry.__file__)).read_text(encoding="utf-8")
+    body = src.split("async def _sandbox_local(")[1].split("\nasync def ")[0]
+    assert "cwd=" in body, "_sandbox_local 的 create_subprocess_exec 未传 cwd="
+    assert "_tool_scratch_cwd()" in body, "_sandbox_local 未使用统一的 scratch cwd 助手"
+    assert "_tool_child_env(" in body, "_sandbox_local 未使用统一的子进程环境助手"
+
+
+def test_ai_tool_builder_supplies_output_path_when_output_file_declared(tmp_path, monkeypatch):
+    """Vector A 守卫：`output_file: true` 的工具，AI 层 builder 必须补 `-o <TMP_DIR 绝对路径>`。
+
+    实测缺陷：fscan 的 `-o` 默认 `result.txt`，配 `-f json` 就是 `result.json`；
+    AI 层从不给输出路径 ⇒ 仓库根生成 result.json。生产路径（recon）一直显式传 `-o`，
+    所以守卫必须覆盖**数据驱动注册**这条通路。
+    """
+    yaml = pytest.importorskip("yaml")
+    from pathlib import Path
+
+    import vulnclaw.ai.tools as aitools
+    from vulnclaw.core.settings import TMP_DIR
+
+    fake_yaml = tmp_path / "tools.yaml"
+    fake_yaml.write_text(yaml.safe_dump({
+        "tools": {
+            # 有 output_file ⇒ 必须补 -o
+            "__guard_outfile__": {
+                "ai_args": ["-h", "{host}"], "timeout": 30, "output_file": True},
+            # 无 output_file ⇒ 不得补 -o
+            "__guard_nooutfile__": {"ai_args": ["-u", "{url}"], "timeout": 30},
+            # 调用方自带 -o ⇒ 不得重复补
+            "__guard_useroutfile__": {
+                "ai_args": ["-h", "{host}", "-o", "mine.json"],
+                "timeout": 30, "output_file": True},
+        }
+    }, allow_unicode=True), encoding="utf-8")
+
+    monkeypatch.setattr(tool_registry, "TOOLS_CONFIG_PATH", fake_yaml)
+    monkeypatch.setattr(tool_registry, "tool_available", lambda n: True)
+
+    snapshot = dict(aitools.TOOL_REGISTRY)
+    try:
+        aitools._register_data_driven_tools()
+
+        with_out = aitools.TOOL_REGISTRY["__guard_outfile__"]._arg_builder(
+            "http://example.com", None)
+        assert "-o" in with_out, (
+            f"output_file: true 的工具未补 -o ⇒ 产物写进子进程当前目录: {with_out}")
+        _path = with_out[with_out.index("-o") + 1]
+        assert os.path.isabs(_path), f"-o 目标不是绝对路径: {_path}"
+        assert _path.startswith(str(TMP_DIR)), f"-o 目标不在 TMP_DIR 下: {_path}"
+        assert Path(_path).parent != Path(__file__).resolve().parents[1], (
+            "-o 目标落在仓库根")
+
+        without_out = aitools.TOOL_REGISTRY["__guard_nooutfile__"]._arg_builder(
+            "http://example.com", None)
+        assert "-o" not in without_out, (
+            f"未声明 output_file 却注入了 -o（破坏既有工具参数）: {without_out}")
+
+        user_out = aitools.TOOL_REGISTRY["__guard_useroutfile__"]._arg_builder(
+            "http://example.com", None)
+        assert user_out.count("-o") == 1, (
+            f"调用方自带的 -o 被重复注入: {user_out}")
+    finally:
+        aitools.TOOL_REGISTRY.clear()
+        aitools.TOOL_REGISTRY.update(snapshot)
+
+# ---------------- 基线缓存时间戳契约（D1/D2 修复守卫） ----------------
+def test_normal_responses_writes_always_carry_ts():
+    """写入 orchestrator._normal_responses 的每一处都必须同时打上时间戳。
+
+    背景（D1/D2 生产实测）：`_normal_responses` 与 `_normal_responses_ts` 是两个独立 dict，
+    声明只有一处，写入点却有 4 处（phases_executor / phases_recon ×2 / dag.executor），
+    而只有 `_fetch_normal_response` 同时写了 ts ⇒ 其余写入的条目 ts 恒缺省 0.0 ⇒
+    读侧 `age = now - 0.0 ≈ 1.79e9` 恒 > ttl(300s) ⇒ 每轮都判「♻️ 基线过期」并重新
+    拉取同一 URL（生产日志 1086 条 stale / 466 条正常，age=1792445435s）。
+
+    本守卫钉死「写入必须带 ts」，形式为二者之一：
+      ① 紧邻写 `_normal_responses_ts[...] = ...`；
+      ② 走统一写入口 `_cache_normal_response(...)`（由它保证 ts）。
+
+    同时覆盖 dag/executor 的别名写法（`normal_cache[...]`，同一 dict 的局部变量）。
+    """
+    import re as _re
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1] / "src" / "vulnclaw"
+    write_re = _re.compile(r"(_normal_responses|normal_cache)\[[^\]\n]+\]\s*=\s*(?!\{)")
+    offenders = []
+    for _f in root.rglob("*.py"):
+        _txt = _f.read_text(encoding="utf-8", errors="ignore")
+        for _m in write_re.finditer(_txt):
+            _ln = _txt[: _m.start()].count("\n") + 1
+            _window = _txt[_m.start(): _m.start() + 400]
+            # 接受三种写法：直写 ts dict、getattr 别名写同一个 dict、以及统一写入口。
+            if (
+                "_normal_responses_ts" not in _window
+                and "ts_map[" not in _window
+                and "_cache_normal_response(" not in _window
+            ):
+                offenders.append(f"{_f.name}:{_ln}")
+    assert not offenders, (
+        f"写入基线缓存但没打时间戳（⇒ 永久 stale，每轮重复拉取）: {offenders}"
+    )
+
+
+def test_unusable_baseline_cache_never_stores_body():
+    """D1/D2 负缓存只允许存「时间标记」，不得把非 200 响应体塞进基线容器。
+
+    硬约束：`engines/base.py::has_response_diff` 对非 200 基线没有分支（空基线返回
+    (False, 0.0)），一旦负缓存把 404 响应体当基线喂进去，就会按长度差算出巨大
+    `length_diff` ⇒ 全站误判「疑似」。所以负缓存只能记「多久之前试过」。
+    """
+    import re as _re
+    from pathlib import Path as _P
+
+    root = _P(__file__).resolve().parents[1] / "src" / "vulnclaw"
+    bad = []
+    for _f in root.rglob("*.py"):
+        _txt = _f.read_text(encoding="utf-8", errors="ignore")
+        for _m in _re.finditer(r"_normal_responses_unusable\[[^\]\n]+\]\s*=\s*(?!\{)", _txt):
+            _ln = _txt[: _m.start()].count("\n") + 1
+            _eol = _txt.find("\n", _m.end())
+            _rhs = _txt[_m.end(): _eol if _eol > 0 else len(_txt)]
+            if not _re.search(r"time\(\)|_ts", _rhs):
+                bad.append(f"{_f.name}:{_ln}: {_rhs.strip()[:60]}")
+    assert not bad, f"基线负缓存只能记时间标记，不得记响应体: {bad}"
+

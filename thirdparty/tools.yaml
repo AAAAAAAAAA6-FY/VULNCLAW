@@ -1,5 +1,36 @@
 # thirdparty/tools.yaml
 # 工具注册表 - 所有外部工具配置
+#
+# ── 2026-10-14 平台化改造（扩展性）──────────────────────────────────────────
+# 新增可选字段 `ai_args`：**AI 层工具登记模板**（argv 数组，非命令行字符串）。
+#
+# 背景：AI 层（src/vulnclaw/ai/tools.py）的 CLI 工具清单此前是硬编码的 12 项
+# 字面量 specs，导致治目已声明 + 本机已安装的工具里有 19 个对 AI **完全不可达**
+# —— 不编辑那段 Python 就永远不能被 LLM 调用。这与平台目标（"工具不应固定名称"）
+# 直接冲突。
+#
+# 现在：`ai_args` = 数据声明，Python 侧由 `_register_data_driven_tools()` 读取。
+#   **加一个工具 = 拷二进制 + 治目声明 + 本文件写 ai_args（零 Python 编辑）。**
+#
+# 占位符（仅这两个，运行时替换）：
+#   {url}  → 目标完整 URL（含 scheme/path）
+#   {host} → 仅主机（去 scheme、去端口、去 path），用于只吃域名的工具
+#
+# 语义约定（重要）：
+#   1) 这里**只放"目标 + AI 专属旗标"**。恒定剖面（如 fscan 的只读安全旗标、
+#      arjun 的线程数）一律放 `default_args` —— `_run_tool_impl` 会把
+#      `default_args` **前置**拼接到每次调用，重复写会得到重复参数。
+#   2) 模板必须是**真实 `-h` 输出里存在的旗标**。本仓已有两次因猜测旗标而
+#      "每次调用必失败"的事故（katana 的 `-json`、cdncheck 的 `-json`），
+#      见下方各自注释 —— 新增模板前请实跑 `<tool> -h`。
+#   3) 危险级**不在这里声明**。真正的门是 `core/danger_guard.py` 的
+#      `TOOL_DANGER_PROFILES`；本文件的 `ai_args` 不参与门禁判定。
+#   4) 目标必须走 stdin 的工具（anew / unfurl）**不能**用 ai_args 表达
+#      —— `CLITool.execute(url, extra_args)` 只能传 argv，无法喂 stdin。
+#      这类工具需要专用 builder，故此处**故意不声明**（如实标注，不假装支持）。
+#   5) 只吃本地路径 / 子命令式的工具（gitleaks / trivy / wevtutil / EHole 的
+#      `-l <file>`）同样不适用 URL 模板，同样故意不声明。
+# ───────────────────────────────────────────────────────────────────────────
 
 tools:
   nuclei:
@@ -30,6 +61,8 @@ tools:
     timeout: 15
     output_format: json
     output_file: false
+    # 无 ai_args：interactsh-client 是 OOB **监听器**，不是以 URL 为目标的一次性
+    # 扫描器（需长驻 + poll）。语义不匹配，故意不声明。
 
   httpx:
     executable: httpx.exe
@@ -42,13 +75,6 @@ tools:
     executable: nmap.exe
     default_args: ""
     timeout: 180
-    output_format: text
-    output_file: false
-
-  waybackurls:
-    executable: waybackurls.exe
-    default_args: ""
-    timeout: 120
     output_format: text
     output_file: false
 
@@ -88,6 +114,9 @@ tools:
     timeout: 30
     output_format: text
     output_file: false
+    # `-u URL` 与 `-q`（quiet）均经实测 `arjun -h` 确认存在；
+    # 与生产调用点 modules/vuln_scanner/cve_nuclei.py::run_arjun 同形。
+    ai_args: ["-u", "{url}", "-q"]
 
   naabu:
     executable: naabu.exe
@@ -103,25 +132,10 @@ tools:
     output_format: json
     output_file: true
 
-  # Phase 1: 新增工具（2026-08-30）
-  waybackrobots:
-    executable: waybackrobots.exe
-    default_args: ""
-    timeout: 60
-    output_format: text
-    output_file: false
-
-  gospider:
-    executable: gospider.exe
-    # ⚠️ 2026-09-17 修正：原为 "-q -s"。实测 gospider 的 `-s, --site` 是**目标站点**（需要值），
-    # 把它留在 default_args 里会与调用点 recon._gospider_crawl 传入的 `-s <url>` 重复，
-    # 参数解析取决于顺序（实测恰好仍能工作，但属侥幸）。只保留静默 -q，
-    # 目标一律由调用方给出。
-    default_args: "-q"
-    timeout: 120
-    output_format: text
-    output_file: false
-
+  # 2026-10-15 移除 waybackrobots / gospider / fff（治目与下载清单同步删除）：
+  #   waybackrobots 实测 0.1–0.2s 恒空（未发网络请求）、gospider 与 katana/rad 冗余、
+  #   fff 与 ffuf 重叠且本身不是目录爆破工具。
+  #   见 _runtime_cache/verify/acc/TOOLS_10_GAP.md §5/§6/§7。
   cdncheck:
     executable: cdncheck.exe
     # ⚠️ 2026-09-17 修正（实测 `cdncheck -h`）：
@@ -138,6 +152,9 @@ tools:
     timeout: 60
     output_format: json
     output_file: false
+    # `-i, -input string[]` 经实测 `cdncheck -h` 确认；与生产调用点
+    # recon.py:2146 `args=["-i", domain]` 同形。
+    ai_args: ["-i", "{host}"]
 
   unfurl:
     executable: unfurl.exe
@@ -145,17 +162,8 @@ tools:
     timeout: 30
     output_format: text
     output_file: false
-
-  fff:
-    executable: fff.exe
-    # ⚠️ 2026-09-17 修正：原为 "-o output.fff"。该选项会在**进程 CWD**（项目根）
-    # 创建 output.fff 目录并落盘响应体，而 recon._file_ffuzz 已显式传
-    # `-o <TMP_DIR>`；两个 -o 并存时以后者为准，但前者仍会创建目录 → 污染工作目录。
-    # 现改为空：输出目录一律由调用方指定，不在此处硬编码。
-    default_args: ""
-    timeout: 120
-    output_format: text
-    output_file: false
+    # 无 ai_args：unfurl **从 stdin 读 URL**（实测 `-h` 只有 -u/--unique、-v/--verbose，
+    # 没有 URL 位置参数）。CLITool 的 argv 通道喂不了 stdin ⇒ 故意不声明。
 
   anew:
     executable: anew.exe
@@ -163,6 +171,8 @@ tools:
     timeout: 30
     output_format: text
     output_file: false
+    # 无 ai_args：anew **从 stdin 读行**（纯 stdin/stdout 过滤器，实测 `-h`
+    # 只有 -d/-q/-t）。它不是"以 URL 为目标"的扫描器 ⇒ 故意不声明。
 
   # ⚠️ 2026-10-09 新增：fscan 2.2.0（`thirdparty/fscan.exe`，8,540,160 B）。
   # 用途：内网存活 / 端口 / **服务指纹**（`service`/`product`/`os`/`server`/`title`），
@@ -186,3 +196,61 @@ tools:
     timeout: 600
     output_format: json
     output_file: true
+    # `-h string`（目标主机，逗号分隔）经实测 `fscan -h`（rc=2 但打印完整 usage）确认。
+    # 只读剖面由 default_args 兜底（见上方"三层防护"）；影响性旗标由
+    # core/danger_guard.py 的 TOOL_DANGER_PROFILES["fscan"]["params"] 拦截。
+    ai_args: ["-h", "{host}"]
+
+  # ── 2026-10-14 补录：治目已声明 + 本机已安装 + 原来只存在于自动清单
+  # （tools_auto.yaml 由 discover_auto_tools() 扫盘生成，**不可手改** ——
+  #  每次自动发现都会重写它。故 AI 参数一律声明在本手写清单里；
+  #  本文件优先于 tools_auto.yaml 被 load_tool_config 读取。）
+  rad:
+    executable: rad.exe
+    # ⚠️ `default_args` 保持空：生产调用点 modules/recon.py:2277 已**自己**传
+    #   `--no-banner`，此处再置一次会在该路径上拼出重复旗标。
+    #   `default_args` 是"每次调用都前置"的基线，AI 专属的显示选项必须放 `ai_args`
+    #   —— 那才是只作用于 AI 层的那一份（AI 层读 stdout[:500] 做 summary，
+    #   banner 会挤占摘要，故 AI 侧需要它）。
+    default_args: ""
+    # timeout 由调用点按次传入（recon.py:2281 `timeout=60`），配置值仅在调用方
+    # 不传时生效（tool_registry.py:1103 `timeout or config.get(...)`）。
+    timeout: 120
+    output_format: text
+    output_file: false
+    # `--target`（等价 `-t`）/ `--no-banner` 经实测 `rad -h` 确认存在
+    # （证据 _runtime_cache/verify/acc/ai_args_flag_evidence.txt:236,246）。
+    ai_args: ["--no-banner", "--target", "{url}"]
+
+  rustscan:
+    executable: rustscan.exe
+    default_args: ""
+    timeout: 300
+    output_format: text
+    output_file: false
+    # `-a, --addresses` 与 `-g, --greppable` 经实测 `rustscan -h` 确认；
+    # -g 输出形如 `Open 1.2.3.4:80`，可正则解析（与
+    # modules/recon.py::PortScanner._scan_with_rustscan 的 `->\s*\[...\]` 不同，
+    # 因为此处**不加 -p**，走 rustscan 默认全端口）。
+    ai_args: ["-a", "{host}", "-g"]
+
+  EHole:
+    # 2026-10-15 从 tools_auto.yaml 提升到手写清单（tracked）：EHole 是
+    # `fingerprint` 能力链的唯一候选，此前只在自动派生条目里 ⇒ 一旦二进制
+    # 指纹变动，`discover_auto_tools()` 会把下面这两个**新字段**连带重写掉，
+    # 缺陷就会复发。判据设计见 core/tool_registry.py::_judge_tool_success。
+    executable: EHole.exe
+    default_args: ""
+    timeout: 120
+    output_format: text
+    output_file: false
+    # 🔴 成功判据：EHole 的返回码**恒为 1**，无区分度（实测矩阵
+    #   _runtime_cache/verify/acc/ehole_rc_matrix.py）：
+    #   · 目标可达 + 指纹库在（有命中） → rc=1，无 [error]，-o 文件 138 B
+    #   · 目标不可达 / 空列表           → rc=1，无 [error]，-o 文件 2 B（[]）
+    #   · 列表文件不存在                 → rc=1，**有 [error] the input file is wrong!!!**，不写文件
+    #   · 指纹库缺失                     → rc=1，**有 [error] fingerprint file error!!!**，不写文件
+    # 只放开返回码会把后两种**真失败**判成成功（trivy 同型缺陷：把"命令没跑成"
+    # 与"跑了但没结果"混为一谈），故必须配套 fail_output_markers 双条件判定。
+    ok_returncodes: [0, 1]
+    fail_output_markers: ["[error]"]

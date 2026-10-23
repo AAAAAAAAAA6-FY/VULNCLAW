@@ -54,7 +54,8 @@ class ProviderBalancer:
             },
             "aliyun": {
                 "name": "阿里云",
-                "model": "qwen-plus-2025-07-28",
+                # 2026-10-21：旧值 qwen-plus-2025-07-28 已下架（404 Model not exist）
+                "model": "qwen-plus",
                 "weight": 8,
                 "qps_limit": 5,
                 "available": True,
@@ -70,7 +71,9 @@ class ProviderBalancer:
             # 让 4-AI 投票拥有一票非国产厂商的独立意见。
             "openrouter": {
                 "name": "OpenRouter",
-                "model": "nvidia/nemotron-3-super-120b-a12b:free",
+                # 2026-10-21：旧值 nvidia/nemotron-3-super-120b-a12b:free 已无法调用；
+                # 实测 z-ai/glm-5.3-flash 连连 3/3 成功（约 1.5s），作为独立第三方一票。
+                "model": "z-ai/glm-5.3-flash",
                 "weight": 6,
                 "qps_limit": 2,
                 "available": True,
@@ -100,9 +103,15 @@ class ProviderBalancer:
         logger.info("🔄 负载均衡器初始化: %d 个供应商 (含故障恢复)" % len(self.providers))
 
     # 模型名前缀 → provider key 的归属提示（仅在精确匹配失败时使用）
+    # 2026-10-18：AI_MODELS 切到 claude-sonnet-5（经与 REMOTE_AGENTS 同源的
+    # OpenAI 兼容网关提供，AI_API_BASE/KEY 与该 agent 同值）后，claude* 在下方
+    # hints 里归属不了 => _expand_enabled_models 直接跳过它，档位码 4/5（经别名
+    # =claude-sonnet-5）匹配不到任何条目 => expensive 档语义丢失
+    #（tests/test_cost_router.py 两个守卫抓的就是它）。补 claude => gateway 条目。
     _PROVIDER_HINTS = (
         ("glm", "zhipu"), ("charglm", "zhipu"), ("cogview", "zhipu"),
         ("qwen", "aliyun"), ("qwq", "aliyun"),
+        ("claude", "gateway"),
     )
 
     def _provider_key_for_model(self, model: str) -> Optional[str]:
@@ -158,15 +167,64 @@ class ProviderBalancer:
             if any(str(c.get("model", "")).strip() == model
                    for c in self.providers.values()):
                 continue  # 已存在同模型条目，不重复
+            # 2026-10-18：claude 前缀归属的 "gateway" 是本类自建的**兜底基条目**，
+            # 基池里原本没有同名条目 => _provider_key_for_model 的
+            # "pkey in self.providers" 检查会失败。故在解析归属**之前**预创建基条目
+            # （endpoint/key 取当前运行配置 AI_API_BASE/AI_API_KEY，与 REMOTE_AGENTS
+            # 的 claude 网关同源），client 交由 init_clients() 的
+            # get_llm_client(models=[model]) 统一构造（自带按模型名解析厂商 endpoint）。
+            _low = str(model).strip().lower()
+            for _prefix, _hint_key in self._PROVIDER_HINTS:
+                if _low.startswith(_prefix) and _hint_key not in self.providers:
+                    self.providers[_hint_key] = {
+                        "name": _hint_key,
+                        "model": model,
+                        "weight": 6,
+                        "qps_limit": 2,
+                        "available": True,
+                        "fail_count": 0,
+                        "success_count": 0,
+                        "last_fail": 0,
+                        "client": None,
+                        "current_qps": 0,
+                        "cooldown_until": 0,
+                        "consecutive_failures": 0,
+                        "endpoint": str(_st.ai_api_base or ""),
+                        "api_key": str(_st.ai_api_key or ""),
+                    }
+                    break
             pkey = self._provider_key_for_model(model)
+            if pkey and str(self.providers[pkey].get("model", "")).strip() == model:
+                continue  # 兜底基条目本身就服务该模型，无需再造 ::model 兄弟条目
             if not pkey:
                 logger.warning(
                     "⚠️ 已启用模型 %s 找不到归属 provider ⇒ 档位路由会忽略它"
                     "（配置缺失，不是静默跳过）", model)
                 continue
-            entry = dict(self.providers[pkey])
+            if pkey not in self.providers:
+                base_entry = {
+                    "name": pkey,
+                    "model": model,
+                    "weight": 6,
+                    "qps_limit": 2,
+                    "available": True,
+                    "fail_count": 0,
+                    "success_count": 0,
+                    "last_fail": 0,
+                    "client": None,
+                    "current_qps": 0,
+                    "cooldown_until": 0,
+                    "consecutive_failures": 0,
+                    "endpoint": str(_st.ai_api_base or ""),
+                    "api_key": str(_st.ai_api_key or ""),
+                }
+                self.providers[pkey] = base_entry
+                pkey_src = base_entry
+            else:
+                pkey_src = self.providers[pkey]
+            entry = dict(pkey_src)
             entry.update({
-                "name": f"{self.providers[pkey].get('name', pkey)}:{model}",
+                "name": f"{pkey_src.get('name', pkey)}:{model}",
                 "model": model,
                 "client": None,
                 "available": True,

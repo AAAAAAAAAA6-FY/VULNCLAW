@@ -396,6 +396,9 @@ def _monitor_agent(**over):
     agent._repeat_block_limit = 3
     agent._monitor_same_tool_limit = 5
     agent._monitor_total_tool_limit = 100
+    agent._monitor_total_tool_limit_limited = 20
+    agent._monitor_intervene_total = 10
+    agent._is_limited_agent = False
     agent._reflection_calls = []
 
     async def _fake_reflect(*_a, **_k):
@@ -554,3 +557,38 @@ async def test_emit_event_noop_without_bus(monkeypatch):
     monkeypatch.setattr(srv, "_bus", None)
     await srv.emit_event(srv.ScanEvent.AGENT_LOG, {"tool": "sqli"})   # 不抛即过
     assert srv._bus is None
+
+# ---------------------------------------------------------------------------
+# 2026-10-18 PentAGI 分级硬上限 + 介入阈值两级分开（补齐 dispatcher 三缺口之一/二）
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_monitor_intervene_threshold_logs_before_hardlimit(caplog):
+    """介入阈值（默认 10）必须早于硬上限（100）出现，且不终止。"""
+    caplog.set_level(logging.DEBUG, logger="pentest_agent")
+    agent = _monitor_agent()
+    terminated = False
+    for _ in range(10):
+        terminated = await agent._monitor_tool_usage(
+            "sqli", thought="t", action={"tool": "sqli"}, result={}, observation={}, is_valid=True,
+        )
+    assert terminated is False, "介入阈值不是终止线：10 次不得优雅终止"
+    assert agent._total_tool_calls == 10
+    assert "介入阈值" in caplog.text, "必须记录介入提示"
+
+
+@pytest.mark.asyncio
+async def test_monitor_limited_agent_uses_lower_hard_limit():
+    """受限 agent 硬上限取 20 档，通用 agent 仍取 100 档。"""
+    limited = _monitor_agent(_is_limited_agent=True)
+    general = _monitor_agent()
+    assert limited._hard_limit_for_current_agent() == 20
+    assert general._hard_limit_for_current_agent() == 100
+    for _ in range(19):
+        assert await limited._monitor_tool_usage(
+            "sqli", thought="t", action={"tool": "sqli"}, result={}, observation={}, is_valid=True,
+        ) is False
+    terminated = await limited._monitor_tool_usage(
+        "sqli", thought="t", action={"tool": "sqli"}, result={}, observation={}, is_valid=True,
+    )
+    assert terminated is True, "受限 agent 第 20 次必须优雅终止"
+    assert limited._total_tool_calls == 20

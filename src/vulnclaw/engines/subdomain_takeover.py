@@ -164,7 +164,7 @@ class SubdomainTakeoverEngine(BaseEngine):
                 "url": url,
                 "type": f"子域接管-{svc}未绑定",
                 "severity": "High",
-                "ai_verdict": "高",
+                "engine_confidence": "高",
                 "confidence": "high",
                 "evidence": (
                     f"子域接管-{svc}未绑定 — 主机 {host} 响应命中 {svc} 的"

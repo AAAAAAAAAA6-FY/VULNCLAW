@@ -243,11 +243,25 @@ class DeserializationEngine(BaseEngine):
                 'url': target,
                 'type': f'反序列化特征-{hit["desc"]}',
                 'severity': 'Medium',
-                'ai_verdict': '中',
+                'engine_confidence': '中',
                 'evidence': f'在{hit["source"]}中发现反序列化特征: {hit["desc"]}',
                 'method': 'deserialization',
             })
             logger.info(f"[Deserialization] 被动命中: {hit['desc']} ({hit['source']})")
+
+        # 2026-10-21（capgap）：被动特征表只含 gadget/序列化标记，不含错误签名，
+        # 静态错误页只能靠基线判定
+        _base_echo = self._match_baseline_error_echo(blob)
+        if _base_echo is not None:
+            _tech, _desc = _base_echo
+            findings.append({
+                'url': target,
+                'type': f'反序列化特征-基线错误回显({_tech})',
+                'severity': 'Medium',
+                'engine_confidence': '中',
+                'evidence': f'在响应/头中发现 {_tech} 反序列化错误回显（{_desc}）',
+                'method': 'deserialization',
+            })
 
         # ---- 2. 识别技术栈，用于主动 Payload 选择 ----
         stacks = self._detect_stack(blob)
@@ -278,7 +292,7 @@ class DeserializationEngine(BaseEngine):
                                 'payload': payload,
                                 'type': f'反序列化注入-{desc}',
                                 'severity': 'High',
-                                'ai_verdict': '高',
+                                'engine_confidence': '高',
                                 'evidence': f'参数 {param} 注入 {desc} 后出现 {tech} 反序列化错误回显',
                                 'method': 'deserialization',
                             }
@@ -313,6 +327,23 @@ class DeserializationEngine(BaseEngine):
             stacks = ['java', 'php', 'python']
         timeout = settings.timeout
 
+        # 2026-10-21（capgap）：基线响应即反序列化错误页时，主动注入对比法必然落空
+        # （错误页与注入无关），只能对基线本身判定。
+        _base_echo = self._match_baseline_error_echo(normal_resp[1] if normal_resp else '')
+        if _base_echo is not None:
+            _tech, _desc = _base_echo
+            return {
+                'url': url,
+                'parameter': param,
+                'payload': '(baseline)',
+                'type': '反序列化注入-基线错误回显',
+                'severity': 'High',
+                'engine_confidence': '中',
+                'confidence': 'medium',
+                'evidence': f'参数 {param} 的基线响应即出现 {_tech} 反序列化错误回显（{_desc}）；'
+                            f'该接口错误页与注入无关（注入前后响应一致），判定依据为基线错误回显',
+                'method': 'deserialization',
+            }
         from vulnclaw.core.scanner import safe_request
         for payload, desc, tech in self._select_payloads(stacks):
             try:
@@ -330,7 +361,7 @@ class DeserializationEngine(BaseEngine):
                         'payload': payload,
                         'type': f'反序列化注入-{desc}',
                         'severity': 'High',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'confidence': 'high',
                         'evidence': f'参数 {param} 注入 {desc} 后出现 {tech} 反序列化错误回显',
                         'method': 'deserialization',
@@ -415,6 +446,44 @@ class DeserializationEngine(BaseEngine):
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 return ""
         return ""
+
+    # 2026-10-21（capgap）：基线错误回显规则。
+    # 场景：接口对任意输入都直接吐反序列化异常页（错误页静态，注入前后响应一致），
+    # 主动注入对比法拿不到任何差分，只能对**基线响应本身**判定。
+    # 每条规则 = (技术栈标签, 必须同时命中的签名组, 描述) —— 组内 AND，避免把普通
+    # 页面里零散关键词当实锤；fail-closed：宁可漏报不误报。
+    BASELINE_ERROR_RULES = [
+        ('python', [r'UnpicklingError|pickle\.(?:Un)?PicklingError|_pickle|cPickle'
+                     r'|unsupported pickle protocol|bad marshal data',
+                     r'Exception|Error|Traceback|not implemented for this type'],
+         'pickle/cPickle 反序列化异常回显'),
+        ('dotnet', [r'System\.Runtime\.Serialization|SerializationException|BinaryFormatter'
+                     r'|LosFormatter|ObjectDataProvider|ObjectStateFormatter|DataContractSerializer',
+                     r'Exception|TypeLoadException|MissingMethodException|could not load type|error'],
+         '.NET 序列化(BinaryFormatter 等)异常回显'),
+        ('java', [r'java\.io\.(?:ObjectInputStream|NotSerializableException|InvalidClassException'
+                  r'|StreamCorruptedException|OptionalDataException)|NotSerializableException'
+                  r'|InvalidClassException|ObjectStreamException',
+                  r'Exception|Error'],
+         'Java 反序列化异常回显'),
+        ('php', [r'unserialize\s*\(|__PHP_Incomplete_Class|O:\d+:"',
+                 r'Error|Notice|Fatal|Warning'],
+         'PHP 对象注入(unserialize)异常回显'),
+        ('ruby', [r'Marshal\.load|Marshal\.dump', r'Error|Exception|TypeError'],
+         'Ruby Marshal 反序列化异常回显'),
+        ('node', [r'node-serialize|_\$\$ND_FUNC|SerializationError', r'Error|Exception'],
+         'Node 反序列化异常回显'),
+    ]
+
+    def _match_baseline_error_echo(self, resp_text: str):
+        """基线响应本身是否就是反序列化错误页；返回 (技术栈, 描述) 或 None。"""
+        text = str(resp_text or '')
+        if not text:
+            return None
+        for tech, sigs, desc in self.BASELINE_ERROR_RULES:
+            if all(re.search(sig, text, flags=re.IGNORECASE) for sig in sigs):
+                return tech, desc
+        return None
 
     def _match_error_sig(self, resp_text: str, tech: str) -> bool:
         if tech == 'java':

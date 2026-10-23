@@ -9,6 +9,7 @@ import pytest
 
 from vulnclaw.engines.symbolic import EnumDomain, IntInterval, LinCmp, LinExpr, SetIn, Sym
 from vulnclaw.engines.symbolic.objectives import (
+    PARAM_SYNONYMS,
     amount_objective,
     authz_objective,
     classify_param,
@@ -40,6 +41,27 @@ def test_classify_param_hits(name, kind):
 def test_classify_param_conservative(name):
     """不认识的参数一律 None（宁缺毋滥）；"valid" 不得被 "id" 误吞。"""
     assert classify_param(name) is None
+
+
+@pytest.mark.parametrize("name", ["identity", "identity_id", "identityid", "IDENTITY"])
+def test_classify_param_identity_literal(name):
+    """字面名为 identity 的参数必须能归类。
+
+    历史缺陷：identity 未自含于自己的词表 ⇒ 精确阶段 `low in words` 不成立，
+    包含阶段又受 `len(w) >= 4` 阈值限制（该阈值是为了不让短词 "id" 吞掉 "valid"）
+    ⇒ classify_param("identity") 静默返回 None，authz 推导对该参数完全不可见。
+    """
+    assert classify_param(name) == "identity"
+
+
+def test_param_synonyms_self_containing():
+    """表级不变式：每个 key 必须是自己 value 元组的成员（自含性）。
+
+    不自含的 key 会两头落空（精确匹配不上、包含匹配被词长阈值挡掉），
+    形成"静默能力缺口"——与 adjudication._FIELD_ALIASES 漏 payload_or_poc 同型。
+    """
+    missing = sorted(k for k, words in PARAM_SYNONYMS.items() if k not in words)
+    assert missing == [], f"PARAM_SYNONYMS 缺自含项: {missing}"
 
 
 # ============================================================

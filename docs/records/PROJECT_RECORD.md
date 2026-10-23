@@ -201,7 +201,7 @@ scan.py
   - 平台级 SSRF/DNS-rebinding：`core/http_client.py` `check_ssrf()`（SSRF_GUARD=1 启用、首次解析 IP 重解析一致性、`ssrf_allow_private` 白名单网段）。
   - 压缩炸弹防护：`http_client.py` 解压后最终字节数上限校验（gzip/deflate/br）。
   - 出站白名单：`settings.egress_allowlist` 解析 + 校验。
-  - 插件签名：`core/plugin_market.py` SHA256 fail-closed（`plugin_signatures.json`）。
+  - 插件签名：`core/plugin_market.py` 提供 SHA256 校验（`plugin_signatures.json`）；**仅 1/5 路径 fail-closed**（清单存在 + 含该插件 + 签名非空时的哈希不匹配），其余 4 条路径（清单缺失 / JSON 解析失败 / 插件不在清单 / 签名为空）为 warning 放行——见 `core/plugin_market.py:_check_local_plugin_signature` 与 `docs/SUPPLY_CHAIN.md` 的"插件哈希可缺省"登记。**2026-10-15 更正**：本条原写"SHA256 fail-closed"属过度声明；另下载路径在上游 release 无 digest 时亦为**显式 opt-out**（放行但记 warning，并经 `install_plugin` 返回值的 `verified=False` 向上暴露）。
   - 日志凭据脱敏：`core/logger.py` redact_secrets（fail-open）+ `core/utils.py`。
   - 结构化日志：`logger.py` JSON formatter（STRUCTURED_LOG=1，{ts,level,name,trace_id,message}）+ thread-local trace 上下文。
   - P50/P95/P99 扫描器指标：`core_modules/metrics.py` Summary quantiles=(0.5,0.9,0.95,0.99,0.999) 带降级 + Histogram(engine 耗时) + 成功率/OOB/队列/worker/死信计数。

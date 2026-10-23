@@ -31,8 +31,18 @@ _DETECT_TYPES = (DETECT_REGEX, DETECT_REFLECT, DETECT_TIME, DETECT_DIFF, DETECT_
 
 
 def _version_nums(s: str) -> Tuple[int, ...]:
-    """版本号 → 整数元组（逐段取前导数字段，非数字段处停止）。"""
-    parts = re.split(r"[.\-_]", str(s))
+    """版本号 → 整数元组（逐段取前导数字段，非数字段处停止）。
+
+    2026-10-17：剥掉 Go 的 v 前缀。Go module 版本规范是语义化版本带 v
+    （v0.7.0 / v1.2.3），而 OSV 影响区间的 introduced/fixed 是不带 v 的裸版本
+    （0 / 0.13.0）。不剥前缀时 re.split 首段是 v0（非纯数字）⇒ 立即 break ⇒
+    返回空元组 ⇒ 与任何阈值比较都失真，整个 Go 生态静默永不命中。
+    Maven/PyPI/npm 版本不带 v，故本改动对它们零影响。
+    """
+    _s = str(s or '').strip()
+    if len(_s) >= 2 and _s[0] in ('v', 'V') and _s[1].isdigit():
+        _s = _s[1:]
+    parts = re.split(r"[.\-_]", _s)
     out: List[int] = []
     for p in parts:
         if str(p).isdigit():
@@ -187,22 +197,26 @@ class DetectRule:
                 rx = re.compile(pat, re.IGNORECASE)
             except re.error:
                 continue
-            m = rx.search(low)
-            if not m:
-                continue
-            # KB（OSV 影响区间）型：取"包名 + 版本"两个捕获组 → 查表。
-            # 与手写阈值的区别：宽度 = KB 覆盖的包数量（当前 Maven 三千余），且可随数据重生成而保鲜。
-            kb_eco = str(sig.get("kb") or "")
-            if kb_eco:
-                pg = int(sig.get("kb_pkg_group") or 0)
-                vg = int(sig.get("kb_ver_group") or 0)
-                gg = int(sig.get("kb_groupid_group") or 0)
-                # 注意：m.groups() 是**元组**（不是数量），别拿它和整数比较
-                if len(m.groups()) >= max(pg, vg, gg or 0):
+            # 2026-10-17（Go 依赖表）：search -> finditer。
+            # 旧实现只取**第一个**匹配，Go buildinfo 的模块表是多行 dep<TAB>...
+            # 记录，只查第一条等于把其余依赖当不存在（静默漏报）。
+            # finditer 遍历全部匹配；手写阈值/单值签名（HTML 里唯一出现）语义不变，
+            # 因为它们本来就只有一处命中，遍历结果与 search 相同。
+            for m in rx.finditer(low):
+                # KB（OSV 影响区间）型：取"包名 + 版本"两个捕获组 -> 查表。
+                # 与手写阈值的区别：宽度 = KB 覆盖的包数量，且可随数据重生成而保鲜。
+                kb_eco = str(sig.get("kb") or "")
+                if kb_eco:
+                    pg = int(sig.get("kb_pkg_group") or 0)
+                    vg = int(sig.get("kb_ver_group") or 0)
+                    gg = int(sig.get("kb_groupid_group") or 0)
+                    # 注意：m.groups() 是**元组**（不是数量），别拿它和整数比较
+                    if len(m.groups()) < max(pg, vg, gg or 0):
+                        continue
                     pkg, ver = m.group(pg), m.group(vg)
                     gid = m.group(gg) if gg else ""
-                    # Maven 在 OSV 里的包名是 **groupId:artifactId**；
-                    # 只取 artifactId 会查不到（实测：jackson-databind → 必须带 groupId）。
+                    # Maven 在 OSV 里的包名是 groupId:artifactId；
+                    # 只取 artifactId 会查不到（实测：jackson-databind 必须带 groupId）。
                     # 因此两个候选名都试：先精确带 groupId，再退化为裸 artifactId。
                     names = [f"{gid}:{pkg}", pkg] if gid else [pkg]
                     for nm in names:
@@ -223,19 +237,19 @@ class DetectRule:
                                 f"{lib} {ver} 落在 KB 影响区间 [ {intro or '0'} , {fixed or '未修复'} )"
                                 + (f" [{aid}]" if aid else "")))
                             break
-                continue
-            ver = m.group(1) if m.groups() else ""
-            below = str(sig.get("vulnerable_below") or "")
-            if below and ver and not _version_lt(ver, below):
-                continue  # 版本 >= 阈值视为已修复，不报
-            lib = str(sig.get("lib") or "component")
-            cve = str(sig.get("cve") or "")
-            snippet = low[max(0, m.start() - 20): m.end() + 20].replace("\n", " ")
-            ev = f"{lib} {ver} 落在脆弱区间(<{below})"
-            if cve:
-                ev += f" [{cve}]"
-            ev += f": ...{snippet}..."
-            out.append((lib, cve, ev))
+                    continue
+                ver = m.group(1) if m.groups() else ""
+                below = str(sig.get("vulnerable_below") or "")
+                if below and ver and not _version_lt(ver, below):
+                    continue  # 版本 >= 阈值视为已修复，不报
+                lib = str(sig.get("lib") or "component")
+                cve = str(sig.get("cve") or "")
+                snippet = low[max(0, m.start() - 20): m.end() + 20].replace("\n", " ")
+                ev = f"{lib} {ver} 落在脆弱区间(<{below})"
+                if cve:
+                    ev += f" [{cve}]"
+                ev += f": ...{snippet}..."
+                out.append((lib, cve, ev))
         return out
 
 

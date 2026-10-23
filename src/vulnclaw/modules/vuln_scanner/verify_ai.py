@@ -745,7 +745,7 @@ async def test_post_json(url: str, json_params: List[str], session, compliant: b
                             'parameter': param,
                             'payload': payload,
                             'type': f'POST-JSON-{vuln_type}',
-                            'ai_verdict': ai_result.get('confidence', '低'),
+                            'engine_confidence': ai_result.get('confidence', '低'),
                             'evidence': ai_result.get('evidence', ''),
                             'raw': ai_result,
                             'diff_ratio': 0.5

@@ -198,6 +198,9 @@ class TestMCPJsonRpcHandler:
             "engine.run",
             "burp.scan",
             "burp.intruder",
+            # 2026-10-16（第三轮 K）：新增 agent 驱动原语，主代理裁决补钉
+            "http.probe",
+            "hypothesis.create",
         }
         # scan.start 为主动攻击工具，须携带 MCP annotations 危险标注
         start_tool = next(t for t in tools if t["name"] == "scan.start")

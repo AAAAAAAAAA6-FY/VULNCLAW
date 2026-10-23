@@ -15,7 +15,7 @@ import re
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get, build_attack_url
-from vulnclaw.engines.base import BaseEngine
+from vulnclaw.engines.base import BaseEngine, is_server_output
 from typing import Dict, List, Optional, Tuple
 
 
@@ -198,30 +198,47 @@ class ELInjectionEngine(BaseEngine):
                         return bypass_result
                     continue
 
+                # 2026-10-18：**框架控制面哨兵不是服务端输出**。
+                # core/utils.py:_http_request 在去重 / 熔断 / 预算 / 护栏拦截时返回
+                # status=0 + 自述串（实测 2026-10-18 standard 轮：
+                # "[REQUEST-BUDGET] 127.0.0.1 已达单目标请求预算上限 0，跳过"）。
+                # 该串同时含 EL 的 expected（'0'/'1'/'49'…）与 SSRF 的 127.0.0.1，
+                # 历史上被当"响应体"读回 ⇒ 在不回显的端点（/ldap /cors /upload）凭空
+                # 产出 EL 注入。**只收紧"本次无可用证据"，不放宽任何判定口径**。
+                if not is_server_output(status, text):
+                    self.log_debug(f"非服务端响应 (status={status})，跳过 payload: {payload[:30]}")
+                    continue
+
                 # ===== 检测 EL 执行结果 =====
                 # 2026-09-21 定点修复：结果串必须**基线里没有**才算"新出现"。原实现只判
                 # `expected in text` —— '49' 这种两位数字在 3.5KB 页面里天然存在（JS 版本号/
                 # 尺寸/随机数），仅"响应里搜到 49"就报 EL 注入=必误报（与 CRLF 的纯 diff
                 # 误报同源：都是"页面里有这个字符"当证据）。
-                if expected in text and expected not in normal_text and len(text) < 10000:
+                # 2026-10-18 再收紧一层：判据从裸子串改为**算术/字符串运算结果的确认**——
+                # 剥掉 payload 自身反射（回显不算求值），且短词型 expected 必须整词出现
+                # （'te' 不再命中 "filter"、"id" 不再命中 "video"）。
+                el_hit = self._el_result_confirmed(text, expected, payload, normal_text)
+                if el_hit:
                     return {
                         'url': url,
                         'parameter': param,
                         'payload': payload,
                         'type': f'EL表达式注入({desc})',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'evidence': f"响应中新出现 '{expected}'（{payload} 的计算结果，基线中不存在）",
-                        'diff_ratio': 0.5
+                        'diff_ratio': 0.5,
+                        'el_confirmed_by': 'response_body' if el_hit == 'arithmetic'
+                        else 'response_body_word_boundary'
                     }
 
                 # ===== 检测 EL 错误 =====
-                if self._has_el_error(text):
+                if self._has_el_error(self.strip_payload_reflection(text, payload)):
                     return {
                         'url': url,
                         'parameter': param,
                         'payload': payload,
                         'type': f'EL表达式注入-错误信息({desc})',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'evidence': f"检测到 EL 错误: {self._extract_el_error(text)}",
                         'diff_ratio': 0.5
                     }
@@ -270,6 +287,56 @@ class ELInjectionEngine(BaseEngine):
                     return True
 
         return True
+
+    # 判别力下限：expected 短于该长度时必须走整词匹配（'te'/'id'/'no' 这类词天然
+    # 出现在 filter / video / notfound 等正常文本里，裸 `in` 必误报）。
+    _EL_EXPECTED_MIN_WORD_LEN = 3
+
+    def _el_result_confirmed(
+        self,
+        text: str,
+        expected: str,
+        payload: str,
+        normal_text: str = "",
+    ) -> str:
+        """EL 求值结果的响应体确认。
+
+        返回 False/'' = 未确认（不得出 finding）；否则返回本次确认依据的标签，
+        供 finding 的结构化字段 `el_confirmed_by` 留痕（可审计：证据取自响应体）。
+
+        三道判据（按强度递进，只收紧不放宽）：
+        1. **剥离反射**：先去掉 payload 在正文里的各种编码形态（`strip_payload_reflection`）——
+           服务端把 `${7 - 7}` 原样回显不构成"已求值"。
+        2. **基线对比**：结果串必须不在基线里（沿用 2026-09-21 的口径）。
+        3. **判别力**：expected 长于 `_EL_EXPECTED_MIN_WORD_LEN` 走子串；否则必须整词出现
+           （正则 `(?<![A-Za-z0-9])expected(?![A-Za-z0-9])`），杜绝 'te' 命中 "filter"。
+        """
+        expected = str(expected or "")
+        if not expected:
+            return False
+
+        body = self.strip_payload_reflection(text, payload)
+
+        if expected not in body:
+            return False
+        if normal_text and expected in normal_text:
+            return False
+
+        # 数字结果：单字符数字不足以充当求值证据 —— 任何页面都天然有 "HTTP/1.1"、
+        # "port 8090"、"version 2" 这类独立数字（实测 2026-10-18 standard 轮里 12 条
+        # EL 误报全部来自 expected='0'/'1' 的 payload ${7-7} / ${7/7}）。
+        # 判据只认 **>= 2 位**的数字结果。这不削减检测能力：同一循环里还有
+        # ${7*7}->49 / ${7*'7'}->7777777 / ${7 + 7}->14 等多位结果 payload，
+        # 真正会求值的端点必然同时满足它们（2026-10-18 实测 fixture 3/3 通过）。
+        if expected.isdigit():
+            return 'arithmetic' if len(expected) >= 2 else False
+
+        if len(expected) >= self._EL_EXPECTED_MIN_WORD_LEN:
+            return 'arithmetic'
+
+        if re.search(r"(?<![A-Za-z0-9])%s(?![A-Za-z0-9])" % re.escape(expected), body):
+            return 'word_boundary'
+        return False
 
     def _has_el_error(self, text: str) -> bool:
         """检测 EL 错误特征"""
@@ -327,7 +394,7 @@ class ELInjectionEngine(BaseEngine):
                         'parameter': param,
                         'payload': payload,
                         'type': f'OGNL表达式注入({desc})',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'evidence': f"响应中出现 '{expected}'（{payload} 的执行结果）",
                         'diff_ratio': 0.5
                     }
@@ -515,7 +582,7 @@ class LDAPEngine(BaseEngine):
                         'payload': payload,
                         'type': f'LDAP注入({desc})',
                         'severity': 'High',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'evidence': evidence,
                         'recommendation': '对用户输入进行 LDAP 过滤，使用安全查询函数'
                     }
@@ -535,7 +602,7 @@ class LDAPEngine(BaseEngine):
                             'payload': payload,
                             'type': f'LDAP注入-疑似({desc})',
                             'severity': 'Medium',
-                            'ai_verdict': '中',
+                            'engine_confidence': '中',
                             'evidence': f"响应长度异常变化 {diff_ratio:.1%}，可能返回额外数据",
                             'diff_ratio': diff_ratio,
                             'recommendation': '手动验证是否存在 LDAP 注入'

@@ -103,7 +103,7 @@ class CSRFEngine(BaseEngine):
                         'payload': '',
                         'type': 'CSRF防护缺失(表单无Token)',
                         'severity': 'Medium',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'confidence': 'medium',
                         'evidence': f'{method.upper()} 表单 action="{action}" 未发现 CSRF Token（字段: {", ".join(input_names[:8])}）',
                         'recommendation': '状态变更表单加入随机 CSRF Token（同步器令牌模式）并服务端校验',
@@ -178,7 +178,7 @@ class WebCacheDeceptionEngine(BaseEngine):
                     'payload': f'{marker}.css',
                     'type': 'Web缓存欺骗(路径混淆+缓存命中)',
                     'severity': 'High',
-                    'ai_verdict': '高',
+                    'engine_confidence': '高',
                     'confidence': 'high',
                     'evidence': (
                         f'动态内容经 {conf_url} 可被 .css 伪装路径访问（长度比 {len_ratio:.0%}），'
@@ -194,7 +194,7 @@ class WebCacheDeceptionEngine(BaseEngine):
                     'payload': f'{marker}.css',
                     'type': 'Web缓存欺骗-疑似(路径混淆,无缓存头)',
                     'severity': 'Low',
-                    'ai_verdict': '中',
+                    'engine_confidence': '中',
                     'confidence': 'low',
                     'evidence': f'动态内容可通过 .css 伪装路径访问（长度比 {len_ratio:.0%}），但未检出缓存命中证据头，请人工确认 CDN/代理缓存行为',
                     'recommendation': '人工确认前端缓存/代理是否缓存此类带扩展名路径',

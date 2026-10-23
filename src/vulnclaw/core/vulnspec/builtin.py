@@ -517,7 +517,8 @@ _BUILTIN: List[Dict] = [
             {"lib": "Bootstrap", "pattern": r"(?i)bootstrap[ /.\-_]*v?(4\.\d+(?:\.\d+)?)",
              "vulnerable_below": "4.3.1", "cve": "CVE-2018-14041"},
             {"lib": "lodash", "pattern": r"(?i)lodash[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "4.17.21", "cve": "CVE-2020-8203"},
-            {"lib": "moment", "pattern": r"(?i)moment[.\-]?js[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "2.29.4", "cve": "CVE-2022-24785"},
+            # 2026-10-21: CVE-2022-24785 修复版=2.29.1（原 2.29.4 是 CVE-2022-31129 边界，误判 2.29.2+）
+            {"lib": "moment", "pattern": r"(?i)moment[.\-]?js[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "2.29.1", "cve": "CVE-2022-24785"},
             {"lib": "jQuery UI", "pattern": r"(?i)jquery[ .\-]?ui[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "1.13.2", "cve": "CVE-2022-31160"},
             {"lib": "axios", "pattern": r"(?i)axios[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "0.21.2", "cve": "CVE-2021-3749"},
             {"lib": "Handlebars", "pattern": r"(?i)handlebars[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "4.7.7", "cve": "CVE-2021-23369"},
@@ -719,6 +720,14 @@ _BUILTIN: List[Dict] = [
             # npm（package.json 风格）："pkg": "1.2.3"
             {"lib": "npm(KB)", "kb": "npm", "kb_pkg_group": 1, "kb_ver_group": 2,
              "pattern": r'"([a-z0-9][\w\.\-@/]*)"\s*:\s*"[\^~]?(\d+\.\d+\.\d+)"'},
+            # ★ Go buildinfo（2026-10-17 新增）：Go 二进制内嵌的模块表，格式为
+            #   dep\t<module path>\t<version>\t<h1:hash>
+            # 覆盖的是**编译产物**而非 Web 响应体 —— 与上面三条"抓 HTTP 文本"的签名不同，
+            # 本签名的输入是二进制字节流里抽出的 module text（见 re_static_engine 的
+            # go buildinfo 提取通路）。KB 生态 "Go" 的包名正是同一 module path 形态。
+            # 只认 dep 行：go 行（主模块）不是第三方依赖，查它只会引入噪声。
+            {"lib": "go(KB)", "kb": "Go", "kb_pkg_group": 1, "kb_ver_group": 2,
+             "pattern": r"(?m)^dep\t([^\t\s]+)\t(v[^\t\s]+)"},
         ]},
         "severity": "medium",
         "cvss": 6.1,

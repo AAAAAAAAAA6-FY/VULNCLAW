@@ -61,6 +61,10 @@ class TestGlobalScanFindingArity:
         # 否则 AttributeError 吞掉整批断言。
         stub._restore_finding_url = lambda f: None
         stub._funnel_bump = lambda stage: None
+        # 2026-10-18（第 3 阶段）：`_add_finding` 新增分支还会触发事件驱动能力图
+        # （`_trigger_capabilities_for_finding`）。本组只关心两参调用与 source 回填，
+        # 补 no-op 占位（同上面两个钩子），否则 AttributeError 会吞掉整批断言。
+        stub._trigger_capabilities_for_finding = lambda f: None
         return V100Orchestrator, stub
 
     def test_two_arg_call_records_finding_and_source(self):

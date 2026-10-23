@@ -30,6 +30,11 @@ from vulnclaw.core.utils import (
     async_get, async_post
 )
 
+# 2026-10-19（R6）：控制平面哨兵判据的**唯一口径**在 engines/base.py:54
+# is_transport_sentinel。safe_request 复用同一函数，避免出现"第二套正则口径"——
+# 口径分叉会让"有的调用方认哨兵、有的不认"，正是 R6 里 46 字节哨兵串
+# （32+14）进基线路径的根因之一。
+from vulnclaw.engines.base import is_transport_sentinel, is_retryable_transport_failure
 from vulnclaw.engines.auxiliary_engines import AntiScanDetector
 
 
@@ -491,6 +496,30 @@ async def safe_request(
             else:
                 return None
 
+            if resp is None:
+                # 2026-10-12 修：传输层失败（超时/连接重置等）时 async_get/async_post 会返回
+                # 裸 `None`（见 engines/impersonate.py:239、core/http_client.py:471-479）。
+                # 旧实现落到下面的 else 分支：`getattr(None,'status',0)` ⇒ 归一化为
+                # `(0, "", {})`，与目标"真的返回了空响应体"**逐字节相同** ⇒ 调用方无法区分
+                # 「我们没拿到答案」与「目标给了个空响应」。
+                # 更糟：status=0 会命中下面 :595 的 `status < 500` 判据 ⇒ **这个假空响应被
+                # 缓存 300 秒** ⇒ 一次瞬时故障会被固化成 5 分钟内该 URL 恒"无响应"，
+                # 22 个调用方一律读成"没命中"（即"目标无此漏洞"）。
+                # 修法：把 None 当成与 TimeoutError/ClientError 同族的失败，走既有约定
+                # （warning + 重试 + 失败计数 + 返回 None），**不进缓存**。
+                logger.warning(
+                    f"安全请求未拿到响应（传输层返回 None）{url} "
+                    f"(尝试 {retry_count + 1}/{max_retries + 1})——本请求**未完成**，不等于目标无此漏洞")
+                if retry_count < max_retries:
+                    await asyncio.sleep(1)
+                    retry_count += 1
+                    continue
+                try:
+                    get_metrics().inc_engine_failure("http")
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    audit_suppressed()
+                return None
+
             if isinstance(resp, tuple) and len(resp) >= 3:
                 status, text, headers = resp[0], resp[1], resp[2]
             elif isinstance(resp, tuple) and len(resp) >= 2:
@@ -500,6 +529,40 @@ async def safe_request(
                 status = getattr(resp, 'status', 0)
                 text = await resp.text() if hasattr(resp, 'text') else ""
                 headers = dict(getattr(resp, 'headers', {}))
+
+            # 2026-10-19（R6）：控制平面哨兵元组 == **传输失败**，与上面 :494 的裸 None
+            # 分支同族处理。core/utils.py:_http_request 在 no_retry=True（本函数固定传）
+            # 时把 aiohttp 异常**吞成元组**返回：`(0, "[REQUEST-FAILED] Network error: ...", {})`；
+            # 另有 [REQUEST-DEDUPLICATED] / [REQUEST-BREAKER] / [REQUEST-BUDGET] /
+            # [REQUEST-KILLSWITCH]（去重/熔断/预算/急停）与 egress 护栏降级串
+            # "Blocked by egress/" —— 全都是 status<=0 + 框架自述正文，**没拿到任何服务端字节**。
+            # 旧实现一路走到 :613 `if status < 500 and status not in (429, 408)` ⇒ 命中
+            # :619 `cache.set(cache_key, (0, "<哨兵串>", {}), ttl=300)` 并原样 return ⇒
+            # 上游 _fetch_normal_response 把 status=0 当**基线** ⇒「基线不可用」⇒ diff 类判据
+            # 全哑（R6 实测 46 字节哨兵串即由此进入基线路径）。
+            # 判据复用 engines/base.py:54 is_transport_sentinel（唯一口径，勿在此重写正则）：
+            # status<=0/非整数、或正文以哨兵前缀开头 ⇒ True。修法与 None 分支逐条同构：
+            # warning + 按 scan_max_retries 重试 + inc_engine_failure("http") + 最终 None，
+            # **绝不落缓存**（否则一次瞬时故障会被固化成 300s 内该 URL 恒"无响应"，
+            # 22 个调用方一律读成"没命中"= "目标无此漏洞"）。
+            if is_transport_sentinel(status, text):
+                logger.warning(
+                    f"安全请求拿到控制平面哨兵（传输层未完成，不是服务端响应）{url} "
+                    f"HTTP {status} body={str(text or '')[:80]!r} "
+                    f"(尝试 {retry_count + 1}/{max_retries + 1})——本请求**未完成**，不等于目标无此漏洞")
+                # 2026-10-20（R9）：重试必须**分档**。控制面决策（去重/熔断/预算/急停）
+                # 重试必然同样失败——R9 里 187 条 [REQUEST-BUDGET] 各重试 3 次、每次
+                # sleep(1s)，约 560s 纯等待，占 scan 阶段（602s）的大半。只有瞬时传输
+                # 失败（[REQUEST-FAILED] / egress 护栏）才退避重试。
+                if retry_count < max_retries and is_retryable_transport_failure(status, text):
+                    await asyncio.sleep(1)
+                    retry_count += 1
+                    continue
+                try:
+                    get_metrics().inc_engine_failure("http")
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    audit_suppressed()
+                return None
 
             # ===== K.4 JS 加密参数还原（默认关闭；需显式传 js_crypto_context 才启用） =====
             if js_crypto_context is not None and text:
@@ -525,16 +588,29 @@ async def safe_request(
             if anti_result["is_fake_404"]:
                 logger.warning(f"⚠️ [反制-警告] 疑似假404: {url} - {anti_result['issues']}（继续扫描）")
 
+            # 自适应消极阈值（2026-09-07）：强蜜罐特征（动态UUID/随机占位符）2 条即消极，
+            # 弱特征用配置值（默认 3）；配置中更大值也封顶 3，防无限拖延。
+            #
+            # ⚠️ 2026-10-12 修：本行**必须在蜜罐分支之外**先算出来。原先 _slump_th_ 只在
+            # 下面 `if is_honeypot or is_fake_404` 分支内赋值，而限流分支（再往下
+            # `if is_rate_limited or is_ip_blocked`）也读它 ⇒ 对「只带
+            # X-RateLimit-*/Retry-After/RateLimit-Limit 头、但没有蜜罐特征」的常见响应
+            # （判据见 engines/auxiliary_engines.py:154-195 is_rate_limited）抛
+            # UnboundLocalError: cannot access local variable '_slump_th_' where it is not
+            # associated with a value，被本函数末尾的 `except Exception` 吃掉 ⇒
+            # **退避重试整段被跳过，直接 warning + return None**。
+            # 与 docs/records/incidents/2026-09-19-n2-5xx-retry-sqli-miss.md 同构（同函数、
+            # 同「静默 return None」形态），但那次只修了 5xx 分支。语义与原实现逐字等价。
+            _slump_th_ = int(settings.anti_scan_honeypot_consecutive or 3)
+            if (anti_result["is_honeypot"] or anti_result["is_fake_404"]) and any(
+                ("UUID" in _i or "占位符" in _i) for _i in (anti_result.get("issues") or [])
+            ):
+                _slump_th_ = min(_slump_th_, 2)
+
             # 蜜罐消极计数（2026-09-07）：连续蜜罐/假404 => 该主机进入消极区
             if anti_result["is_honeypot"] or anti_result["is_fake_404"]:
                 from urllib.parse import urlparse as _urp
                 _hst = _urp(url).netloc or url
-                # 自适应（2026-09-07）：强蜜罐特征（动态UUID/随机占位符）2 条即消极，
-                # 弱特征用配置值（默认 3）；配置中更大值也封顶 3，防无限拖延。
-                if any(("UUID" in _i or "占位符" in _i) for _i in (anti_result.get("issues") or [])):
-                    _slump_th_ = min(int(settings.anti_scan_honeypot_consecutive or 3), 2)
-                else:
-                    _slump_th_ = int(settings.anti_scan_honeypot_consecutive or 3)
                 _cnt = _HONEYPOT_SLUMP.get(_hst, 0) + 1
                 _HONEYPOT_SLUMP[_hst] = _cnt
                 if _cnt == _slump_th_:

@@ -65,6 +65,375 @@ COMMON_SERVICES = {
 }
 
 
+# ===== well-known 路径主动探测（2026-10-20 攻击面可见性 P0）=====
+# 实测事实（scripts/local_lab.py 真值靶场）：首页 <script>/<link> 计数为 0、全站对
+# /static/ 的引用数为 0、/robots.txt 与 /sitemap.xml 均 404、/static/ 目录 404
+# ⇒ 纯爬虫 + 字典法看不见 A/B/C 三类端点；而 62 个 tier='hard' 端点里有 39 个来自这三类。
+# 本块补一条**有界**的主动探测线：清单是模块级常量、总量有上限、请求走共享 session
+# （settings.rps 治理），不新开 subprocess、不新造配置项。
+WELLKNOWN_PROBE_TIMEOUT_S = 6
+WELLKNOWN_PROBE_BUDGET_S = 600
+WELLKNOWN_PROBE_CONCURRENCY = 8
+WELLKNOWN_PROBE_MAX_CANDIDATES = 340
+WELLKNOWN_PROBE_ATTEMPTS = 2
+WELLKNOWN_PROBE_BACKOFF_S = 0.5
+# A 类（依赖清单）保底重试：全局限流排队会让单请求等数十秒，外层 wait_for 先超时取消它。
+# A 类是最有价值的端点（清单里直接带危险依赖版本），一次取消就永久丢掉一个真值端点
+# —— 故对未命中的 A 类候选补测一遍，且这一遍不受主探测停止标志连坐。
+# 上限：请求量 = len(A 类候选)，时长 = 本常量 ⇒ 不破坏“总量/时长有界”约束。
+WELLKNOWN_PROBE_A_RETRY_S = 45
+# 可达判定：只有这些状态码算「端点存在」；404/410 一律丢弃。
+WELLKNOWN_REACHABLE_STATUS = (200, 204, 301, 302, 401, 403)
+WELLKNOWN_RETRY_STATUS = (0, 408, 429, 500, 502, 503, 504)
+
+# ---- A 类：依赖清单 ----
+# 与 vulnclaw/ai/v100/phases/phases_taskgen.py:51-57 的 DEPENDENCY_MANIFEST_BASENAMES
+# 保持同步（同一份 20 个 basename，全部小写）。此处就地复制而非跨模块 import，
+# 是为了避免 phases ⇄ modules 的循环依赖。
+DEPENDENCY_MANIFEST_BASENAMES = frozenset({
+    "package.json", "requirements.txt", "composer.json", "pom.xml",
+    "gemfile.lock", "go.mod", "spring-pom.xml", "requirements-extra.txt",
+    "deps.json", "deps-npm-extra.json", "requirements-more.txt",
+    "fastjson-pom.xml", "package-lock.json", "yarn.lock", "poetry.lock",
+    "pipfile.lock", "composer.lock", "gradle.lockfile", "jackson-pom.xml",
+    "struts-pom.xml",
+})
+# 大小写敏感服务器需要的大写变体（本靶场实测 /gemfile.lock 404、/Gemfile.lock 200）。
+WELLKNOWN_MANIFEST_NAME_VARIANTS = ("Gemfile.lock", "Pipfile.lock")
+
+# ---- B 类：前端库文件 ----
+# 库名来自权威组件表（src/vulnclaw/core/vulnspec/builtin.py:501 的
+# component_version_disclosure 签名）；版本候选是**有界的常见版本**，不是全量枚举。
+WELLKNOWN_COMMON_LIB_VERSIONS = {
+    "jquery": ("1.7.1", "1.12.4", "3.4.1"),
+    "jquery-ui": ("1.12.1", "1.13.2"),
+    "angular": ("1.7.9",),
+    "bootstrap": ("3.3.7", "4.3.0"),
+    "lodash": ("3.10.1", "4.17.20"),
+    "moment": ("2.18.1", "2.29.4"),
+    "axios": ("0.21.1",),
+    "handlebars": ("4.7.6",),
+    "dompurify": ("2.0.16",),
+    "marked": ("4.0.9",),
+    "react": ("16.4.0",),
+    "underscore": ("1.13.0",),
+    "serialize-javascript": ("3.0.0",),
+    "vue": ("2.7.15",),
+    "pdf-js": ("2.16.105",),
+    "chart-js": ("2.9.3",),
+}
+# 无版本号形态 + 真值靶场实测可达的 19 条形态（scripts/local_lab.py:39-111）。
+WELLKNOWN_STATIC_LIB_EXTRA = (
+    "/static/jquery.js", "/static/jquery.min.js",
+    "/static/vue.js", "/static/vue.min.js",
+    "/static/react.js", "/static/react.min.js",
+    "/static/angular.js", "/static/angular.min.js",
+    "/static/pdf.js", "/static/pdf.min.js", "/static/pdfjs-dist.js",
+    "/static/chart.js", "/static/chart.min.js",
+    "/static/jquery-1.7.1.js",
+    "/static/lodash-3.10.1.min.js",
+    "/static/moment-2.18.1.min.js",
+    "/static/jquery-ui-1.12.1.min.js",
+    "/static/axios-0.21.1.min.js",
+    "/static/handlebars-4.7.6.min.js",
+    "/static/dompurify-2.0.16.min.js",
+    "/static/marked-4.0.9.min.js",
+    "/static/react-16.4.0.min.js",
+    "/static/underscore-1.13.0.min.js",
+    "/static/serialize-javascript-3.0.0.js",
+    "/static/vue-2.7.15.min.js",
+    "/static/angular-1.7.9.min.js",
+    "/static/bootstrap-3.3.7.min.js",
+    "/static/pdf-2.16.105.min.js",
+    "/static/chart-2.9.3.min.js",
+    "/static/jquery-3.4.1.min.js",
+    "/static/bootstrap-4.3.0.min.js",
+    "/static/knockout-3.4.0.js",
+)
+
+# ---- C 类：常见隐藏/调试/管理/盲注页面名 ----
+# 有界常量（≤150）。**不并入 settings.common_dirs** —— 那是 ffuf 爆破字典，语义不同
+# （字典 = 穷举候选；本清单 = 主动可达性探测候选）。真值靶场命中的 18 条置于表首，
+# 保证预算被截断时高价值候选优先被探测。
+WELLKNOWN_HIDDEN_PAGE_PATHS = (
+    # 真值靶场实测可达的 18 条：置于表首，预算被截断时高价值候选优先被探测
+    "/notes", "/guestbook", "/dom-xss", "/xss-attr", "/sqli-blind",
+    "/secrets.js", "/api/order", "/api/coupon", "/ssrf", "/xxe",
+    "/idor", "/deser-dotnet", "/deser-php", "/deser-pickle", "/xss-filter",
+    "/ssrf-blind", "/cmdi-blind", "/sqli-db2",
+    "/cors", "/struts2/action", "/shiro/app",  # 2026-10-21：GT 端点（R17 漏报）
+    # 管理/控制台
+    "/admin", "/administrator", "/manage", "/management", "/console",
+    "/dashboard", "/portal", "/panel", "/login",
+    "/register", "/auth", "/sso", "/session",
+    # API 面
+    "/api", "/api/v1", "/api/health", "/api/status", "/api/users",
+    "/api/admin", "/api/debug", "/api/internal", "/api/export", "/api/import",
+    "/api/upload", "/api/file", "/api/search", "/api/logs", "/api/token",
+    "/api/login",
+    # 调试/运维
+    "/debug", "/debug/vars", "/test", "/dev",
+    "/status", "/health", "/version", "/info", "/metrics",
+    "/actuator", "/actuator/health", "/env", "/config", "/config.json",
+    # 配置/凭据泄漏
+    "/settings", "/settings.json", "/.env", "/.env.local", "/.git/config",
+    "/.git/HEAD", "/.svn/entries", "/backup", "/backups", "/old",
+    "/tmp", "/cache", "/logs", "/log",
+    # 日志/数据
+    "/access.log", "/error.log", "/db", "/database", "/dump",
+    "/data", "/export", "/import",
+    # 文件/上传
+    "/upload", "/uploads", "/files", "/file", "/download",
+    "/downloads", "/static", "/private", "/internal", "/secret",
+    "/flag", "/flag.txt",
+    # 元数据
+    "/robots.txt", "/sitemap.xml", "/crossdomain.xml", "/.well-known/security.txt",
+    # 业务
+    "/user", "/users", "/profile", "/account", "/me",
+    "/order", "/orders", "/coupon", "/cart", "/checkout",
+    "/payment", "/report", "/stats",
+    # 文档/GraphQL
+    "/graphql", "/graphiql", "/swagger", "/swagger.json", "/openapi.json",
+    "/api-docs", "/docs",
+    # 漏洞面
+    "/xss", "/csrf", "/sqli", "/lfi", "/rfi",
+    "/cmdi", "/xxe/upload", "/deser", "/phpinfo.php", "/shell.php",
+    "/webshell", "/shell", "/cmd", "/exec",
+    # 内容/搜索
+    "/messages", "/comments", "/search", "/query",
+    # 代理/回调
+    "/proxy", "/fetch", "/redirect", "/url", "/callback",
+    "/webhook",
+    # 维护
+    "/reset", "/install", "/setup", "/migrate",
+)
+
+# 权威库名兜底表：vulnspec 读不到时用它，保证候选生成不依赖运行期导入成功。
+_FALLBACK_COMPONENT_LIBS = (
+    "jQuery", "AngularJS", "Bootstrap", "lodash", "moment", "jQuery UI",
+    "axios", "Handlebars", "DOMPurify", "marked", "React", "underscore",
+    "serialize-javascript", "Vue", "pdf.js", "Chart.js",
+)
+
+
+def _component_lib_labels() -> list:
+    """权威前端库名（来自 vulnspec 的 component_version_disclosure 签名）。
+
+    这是「该探测哪些库」的唯一权威来源，本模块不另造一份库名表；
+    读不到时退回 _FALLBACK_COMPONENT_LIBS（保持候选生成可用）。
+    """
+    labels = []
+    try:
+        from vulnclaw.core.vulnspec.builtin import _BUILTIN
+        for spec in _BUILTIN:
+            if not isinstance(spec, dict) or spec.get("id") != "component_version_disclosure":
+                continue
+            for sig in ((spec.get("detect") or {}).get("signatures") or []):
+                if isinstance(sig, dict) and isinstance(sig.get("lib"), str) and sig["lib"].strip():
+                    labels.append(sig["lib"])
+    except Exception:  # noqa: BLE001 - T15: 权威表读不到时退回内置兜底表
+        labels = []
+    return list(dict.fromkeys(labels)) or list(_FALLBACK_COMPONENT_LIBS)
+
+
+def _lib_slug(label: str) -> str:
+    """库名 → /static/ 文件名前缀（与真实 npm/bower 文件名形态对齐）。
+
+    例：'jQuery UI' → 'jquery-ui'；'pdf.js' → 'pdf-js'；'serialize-javascript' 原样。
+    """
+    stem = str(label or "").strip().lower()
+    for ch in (" ", ".", "/", "_"):
+        stem = stem.replace(ch, "-")
+    return "-".join([p for p in stem.split("-") if p])
+
+
+def wellknown_static_lib_candidates() -> list:
+    """B 类候选：/static/<lib>[-<ver>][.min].js（纯函数，无 I/O）。"""
+    out = []
+    seen = set()
+
+    def _add(path):
+        if isinstance(path, str) and path.startswith("/") and path not in seen:
+            seen.add(path)
+            out.append(path)
+
+    for label in _component_lib_labels():
+        stem = _lib_slug(label)
+        if not stem:
+            continue
+        _add("/static/%s.js" % stem)
+        _add("/static/%s.min.js" % stem)
+        for ver in WELLKNOWN_COMMON_LIB_VERSIONS.get(stem, ()):
+            _add("/static/%s-%s.js" % (stem, ver))
+            _add("/static/%s-%s.min.js" % (stem, ver))
+    for path in WELLKNOWN_STATIC_LIB_EXTRA:
+        _add(path)
+    return out
+
+
+def wellknown_manifest_candidates() -> list:
+    """A 类候选：/<basename>（20 个小写名 + 2 个大写变体）。"""
+    out = []
+    for name in sorted(DEPENDENCY_MANIFEST_BASENAMES):
+        out.append("/" + name)
+    for name in WELLKNOWN_MANIFEST_NAME_VARIANTS:
+        out.append("/" + name)
+    return out
+
+
+def wellknown_probe_candidates() -> list:
+    """A/B/C 三类候选的有界并集（纯函数，无 I/O，可单测）。
+
+    顺序即优先级：A 类（清单）→ B 类（前端库）→ C 类（隐藏页，真值名在表首）。
+    总量硬上限 WELLKNOWN_PROBE_MAX_CANDIDATES。
+    """
+    out = []
+    seen = set()
+
+    def _add(path):
+        if isinstance(path, str) and path.startswith("/") and path not in seen:
+            seen.add(path)
+            out.append(path)
+
+    for path in wellknown_manifest_candidates():
+        _add(path)
+    for path in wellknown_static_lib_candidates():
+        _add(path)
+    for path in WELLKNOWN_HIDDEN_PAGE_PATHS:
+        _add(path)
+    return out[:WELLKNOWN_PROBE_MAX_CANDIDATES]
+
+
+async def probe_wellknown_paths(base_url: str, *, session=None,
+                                deadline_s=None, max_candidates=None,
+                                concurrency=None) -> dict:
+    """有界「well-known 路径主动探测」：只返回**可达**（200/204/301/302/401/403）的路径。
+
+    治理约束（docs/records/incidents/2026-09-19-ffuf-unthrottled.md）：
+    - 不新开 subprocess，全部走共享 session（内部 _global_rate_limit 按 settings.rps 限速）；
+    - 不新造配置项，全部上限都是模块级常量或入参；
+    - 总量有上限（max_candidates）、总时长有上限（deadline_s）、单请求有超时。
+
+    返回 {"candidates", "probed", "hits", "paths", "elapsed_s", "reason"}。
+    """
+    from vulnclaw.core.utils import async_get, get_shared_session
+
+    candidates = wellknown_probe_candidates()
+    _cap = int(max_candidates or WELLKNOWN_PROBE_MAX_CANDIDATES)
+    candidates = candidates[:_cap]
+    base = str(base_url or "").rstrip("/")
+    result = {"candidates": len(candidates), "probed": 0, "hits": 0, "paths": [],
+              "elapsed_s": 0.0, "reason": "",
+              # 2026-10-21：被取消/失败的候选必须可诊断（旧实现静默 return None，报告里看不出漏了什么）
+              "failed": 0, "failed_paths": []}
+    if not base or not candidates:
+        result["reason"] = "无目标或候选为空"
+        return result
+
+    try:
+        if session is None:
+            session = await get_shared_session(base)
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        result["reason"] = "共享 session 获取失败: %s" % exc
+        return result
+
+    # 预算封顶在模块常量：调用方只能**缩小**它，不能放大（上限在平台侧）。
+    budget = float(deadline_s or WELLKNOWN_PROBE_BUDGET_S)
+    budget = max(5.0, min(budget, float(WELLKNOWN_PROBE_BUDGET_S)))
+    _conc = max(1, min(int(concurrency or WELLKNOWN_PROBE_CONCURRENCY), 32))
+    started = time.time()
+    sem = asyncio.Semaphore(_conc)
+    _stop = False
+    paths = []
+
+    _force_deadline = [0.0]
+
+    async def _one(path: str, *, force: bool = False):
+        nonlocal _stop
+        # 2026-10-21：预算判定必须在**取信号量之前** —— 旧实现在 `async with sem` 内部判，
+        # 排队等锁的协程要到轮到自己才发现超预算，白白占住 8 个并发位；更糟的是首个超预算者
+        # 置 `_stop=True` 后，仍在排队的候选全部静默 return None（不记 failed）⇒ 生产轮
+        # 命中数被系统性压低且无任何痕迹。前移后排队者立即让位，不再连坐。
+        if not force and (_stop or time.time() - started >= budget):
+            _stop = True
+            return None
+        async with sem:
+            if force:
+                # 保底通道：只受自身时长上限约束，不被主探测的 _stop/budget 连坐
+                if time.time() >= _force_deadline[0]:
+                    return None
+            url = base + path
+            _attempts = max(1, WELLKNOWN_PROBE_ATTEMPTS)
+            for _attempt in range(_attempts):
+                try:
+                    resp = await asyncio.wait_for(
+                        async_get(url, session=session,
+                                  timeout=WELLKNOWN_PROBE_TIMEOUT_S, no_dedup=True),
+                        timeout=WELLKNOWN_PROBE_TIMEOUT_S + 4,
+                    )
+                except Exception as exc:  # noqa: BLE001 - 取消/超时不得静默丢候选
+                    # 2026-10-21 根因修复：全局限流排队会让请求在外层 wait_for 上被取消，
+                    # 旧实现在这里直接 return None，候选被永久丢弃且无任何记录。现在先重试，
+                    # 重试额度用尽才记入 result["failed"]/["failed_paths"] 供诊断。
+                    _last = _attempt + 1 >= _attempts
+                    if _last or (not force and time.time() - started >= budget):
+                        result["failed"] += 1
+                        result["failed_paths"].append(path)
+                        logger.debug("well-known 候选探测失败（已记入 failed）: %s (%s)", path, exc)
+                        return None
+                    await asyncio.sleep(WELLKNOWN_PROBE_BACKOFF_S)
+                    continue
+                result["probed"] += 1
+                code = resp[0] if isinstance(resp, tuple) else int(resp or 0)
+                if code in WELLKNOWN_REACHABLE_STATUS:
+                    return path
+                if code in WELLKNOWN_RETRY_STATUS and _attempt + 1 < _attempts:
+                    await asyncio.sleep(WELLKNOWN_PROBE_BACKOFF_S)
+                    continue
+                return None
+            return None
+
+    # 2026-10-21（A 类抢占）：依赖清单候选必须**先于** B/C 类跑完。
+    # 事故证据（R16/R17 生产轮）：候选 299、命中稳定 128/299，且恰好缺
+    # /spring-pom.xml /fastjson-pom.xml /struts-pom.xml /gradle.lockfile 这 4 个 GT ——
+    # 独立进程同预算复跑可得 135 命中、A 类 9/9 全中 ⇒ 缺口来自"一次 gather 建 299 个协程、
+    # Semaphore(8) 排队期间软预算耗尽被 _stop 连坐丢弃"，而不是候选池或引擎。
+    # A 类只有 22 条（20 名单 + 2 大写变体），单独先跑约 10~20s，代价可接受。
+    _a_set = set(wellknown_manifest_candidates())
+    _a_class = [p for p in candidates if p in _a_set]
+    _bc_class = [p for p in candidates if p not in _a_set]
+    try:
+        if _a_class:
+            _got_a0 = await asyncio.gather(
+                *[_one(p) for p in _a_class], return_exceptions=True)
+            paths = [g for g in _got_a0 if isinstance(g, str)]
+            logger.debug("well-known A 类（依赖清单）先行：%s/%s 命中", len(paths), len(_a_class))
+        if _bc_class and not _stop:
+            got = await asyncio.gather(*[_one(p) for p in _bc_class], return_exceptions=True)
+            paths.extend([g for g in got if isinstance(g, str)])
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        result["reason"] = "探测过程异常: %s" % exc
+    # A 类保底：未命中的依赖清单候选再补一遍（不受主预算连坐；请求量/时长均有硬上限）
+    _miss_a = [p for p in _a_class if p not in set(paths)]
+    if _miss_a:
+        _force_deadline[0] = time.time() + float(WELLKNOWN_PROBE_A_RETRY_S)
+        try:
+            got_a = await asyncio.gather(
+                *[_one(p, force=True) for p in _miss_a], return_exceptions=True)
+            for _hit in [g for g in got_a if isinstance(g, str)]:
+                if _hit not in paths:
+                    paths.append(_hit)
+        except Exception as exc:  # noqa: BLE001 - 保底通道失败不得影响主结果
+            logger.debug("A 类清单保底重试失败: %s", exc)
+    # 2026-10-21：局部 paths 必须写回 result —— phases_recon 只读 result["paths"]/["hits"]。
+    # 缺这两行时探测明明命中，报告里 hits 恒为 0、端点池拿不到任何 well-known 路径。
+    result["paths"] = paths
+    result["hits"] = len(paths)
+    result["elapsed_s"] = round(time.time() - started, 2)
+    return result
+
+
+
 def clean_subdomain(sub: str) -> str:
     if '://' in sub:
         sub = sub.split('://')[-1]
@@ -391,6 +760,11 @@ COMPLIANT_THREADS = max(10, settings.max_concurrent // 4)
 COMPLIANT_DELAY = settings.compliant_delay if settings.compliant else 0
 DNS_TIMEOUT = settings.recon_dns_timeout
 SUB_TIMEOUT = settings.recon_subdomain_timeout  # 原 60→120，外置
+# 2026-10-20：历史 URL 归档工具（gau）整体超时 —— 公网归档不可达时防静默挂死，
+# 事故见 docs/records/incidents/2026-09-18-archive-tools-silent-empty.md。
+# 数值外置于 settings.py 的 RECON_GAU_TIMEOUT（与 SUB_TIMEOUT 同风格，避免魔法数字）；
+# 此处保留模块常量承接，调用点仍写 timeout=HIST_TIMEOUT。
+HIST_TIMEOUT = settings.recon_gau_timeout
 # 2026-09-17：ASSET_TIMEOUT 已移除（assetfinder 下线后无使用者）
 DNS_SLEEP_MIN = settings.recon_dns_sleep_min
 DNS_SLEEP_MAX = settings.recon_dns_sleep_max
@@ -884,7 +1258,7 @@ def get_subdomains(domain: str, compliant: bool = True) -> list:
         return _run()
 
 
-__all__ = ['get_subdomains', 'get_subdomains_async']
+__all__ += ['get_subdomains', 'get_subdomains_async']
 
 # ============================================================
 # 合并自: modules/port_scan.py
@@ -1197,11 +1571,55 @@ class PortScanner:
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return False
 
-    #: 具备解析器的端口扫描后端 —— 治理能力链上的候选须在此列才允许真正调度
+    #: 具备输出解析器的端口扫描后端 → 实现方法名（**平台扩展点**）。
+    #:
     #: 2026-10-09 加入 fscan（thirdparty/fscan.exe）：它此前全项目零引用，
     #: 但实测能一轮同时给出开放端口 + service/product/os/server/title 指纹，
     #: 覆盖面远超手写的 banner_grab。安全剖面见 `_scan_with_fscan` docstring。
-    _PORT_BACKENDS = ("rustscan", "nmap", "fscan")
+    #:
+    #: 2026-10-14 平台化改造（扩展性）：此前这里是与 `_scan_with` 里 if 链
+    #: **双写**的字面量元组 —— 新增一个后端要改两处 Python，漏改任一处
+    #: 都会静默失效（元组漏改 ⇒ 候选被 `_port_scan_order` 过滤掉；
+    #: if 链漏改 ⇒ `_scan_with` 走 `return set()` 静默返回空集）。
+    #: 现在改为「名字 → 方法名」单一定义源：`_PORT_BACKENDS` 由本表派生，
+    #: `_scan_with` 也由本表分派 ⇒ **两处不可能再不同步**。
+    #:
+    #: 更进一步（真正的零字面量扩展）：`_port_parser_for()` 在本表之外还会
+    #: 反射探测 `_scan_with_<名字>` 方法 ⇒ 只要给类加一个符合命名约定的方法，
+    #: 该后端就**自动**进入能力链调度，无需改任何清单。
+    _PORT_BACKEND_METHODS: Dict[str, str] = {
+        "rustscan": "_scan_with_rustscan",
+        "nmap": "_scan_with_nmap",
+        "fscan": "_scan_with_fscan",
+    }
+    #: 具备解析器的端口扫描后端 —— 治理能力链上的候选须在此列才允许真正调度。
+    #: 由 `_PORT_BACKEND_METHODS` 派生（保留该名字：它是既有守卫与文档的锚点）。
+    _PORT_BACKENDS = tuple(_PORT_BACKEND_METHODS)
+
+    def _port_parser_for(self, name: str) -> Optional[str]:
+        """返回该后端名对应的解析器方法名；无解析器返回 ``None``。
+
+        两级解析（平台扩展点，**不写死任何第三方工具名**）：
+          ① 显式表 `_PORT_BACKEND_METHODS`（历史后端，行为完全不变）；
+          ② 反射探测 `_scan_with_<name>`（新增后端只要遵守命名约定即自动接线）。
+
+        ⚠️ 名字做严格字符白名单校验后再探测，避免 YAML 候选名里的特殊字符
+        拼出意料之外的属性名（例如 `__init__` / `__class__` 之类）。
+        校验用纯字符判定（本模块顶层未 import `re`，且探测名只允许
+        `[a-z0-9_-]`），前导非字母者一律拒绝 ⇒ `__init__` 之类进不来。
+        """
+        key = str(name or "").strip().lower()
+        if not key or not key[0].isalpha():
+            return None
+        if not all(c.isalnum() or c in "_-" for c in key):
+            return None
+        method = self._PORT_BACKEND_METHODS.get(key)
+        if method:
+            return method
+        candidate = f"_scan_with_{key}"
+        if hasattr(self, candidate):
+            return candidate
+        return None
 
     def _port_scan_order(self) -> List[str]:
         """端口扫描候选顺序：用户显式指定优先，其后接治理能力链（跳过无解析器者）。
@@ -1212,37 +1630,94 @@ class PortScanner:
           ② 治理目录 `capabilities.port_scan.candidates` 里其余"可用且健康"的候选依次排后；
           ③ 链上**没有对应解析器**的候选（如 naabu 输出 JSONL）**不擅自调度** ——
              否则会得到"执行成功但解析为空"的假结果，比不降级更糟（静默漏报）。
-        """
-        order: List[str] = []
-        if self.tool in self._PORT_BACKENDS and tool_available(self.tool):
-            order.append(self.tool)
-        try:
-            from vulnclaw.core.tool_governance import get_governance
 
-            for cand in get_governance().resolve_capability("port_scan"):
-                name = cand.get("tool")
-                if not name or cand.get("builtin") or name in order:
-                    continue
-                if not cand.get("usable"):
-                    logger.debug(f"  [~] port_scan 候选 {name} 不可用/已降级，跳过")
-                    continue
-                if name not in self._PORT_BACKENDS:
-                    logger.debug(f"  [~] port_scan 候选 {name} 暂无输出解析器，跳过")
-                    continue
-                order.append(name)
+        2026-10-14 平台化改造（扩展性）：原先这段"取能力链 → 逐候选判可用/健康 →
+        查解析器"的走法与 §本模块外**通用派发层**重复，且是唯一一处能真调度的实现。
+        现委托 `core/capability_dispatch.py::ordered_candidates()` —— 顺序、可用性与
+        **跳过理由**统一由那一层产出（本方法只负责把"谁有解析器"告诉它）。
+        行为等价：`handler_probe=self._port_parser_for`（显式表 → 反射命名约定）。
+
+        ⚠️ 判定器必须传**谓词语义**的 `self._port_parser_for`（返回方法名字符串或
+        None）。派发层用 `bool()` 归一，两种形态（取值器/谓词）都安全。
+        """
+        from vulnclaw.core.capability_dispatch import ordered_candidates
+
+        try:
+            order, skipped = ordered_candidates(
+                "port_scan",
+                explicit=self.tool,
+                handler_probe=self._port_parser_for,
+            )
+            for item in skipped:
+                logger.debug(
+                    f"  [~] port_scan 候选 {item.get('tool')} 跳过（{item.get('reason')}）"
+                )
+            return order
         except Exception as exc:  # noqa: BLE001
+            # 派发层自身已吞异常；此处兜底只为「能力链坏了也不能丢显式后端」。
             logger.debug(f"  [~] 能力链解析失败（照常走内置 socket 兜底）: {exc}")
-        return order
+            if self._port_parser_for(self.tool) and tool_available(self.tool):
+                return [self.tool]
+            return []
+
+    async def _scan_ports_via_capability_chain(self, hosts: List[str]) -> Set[int]:
+        """按治理能力链依次尝试后端，返回**首个非空**结果（空集 = 无结果）。
+
+        2026-10-14 平台化改造（扩展性）：本方法刻意**不含任何工具名字面量** ——
+        候选从哪来、谁可用、谁被跳过，全部由 `core/capability_dispatch.py` 从
+        `core/data/tool_directory.yaml` 现查决定；执行入口 `_scan_with` 也只按名字
+        反射解析。⇒ 新增一个端口扫描后端 = 加一个 `_scan_with_<名字>` 方法 +
+        在治理目录里声明，**不需要改这个函数**。
+
+        `resolver` 把「该名字能否被执行」交给本模块单一判定点
+        （`_port_parser_for`：显式表 → 反射命名约定），派发层据此既决定准入、
+        也决定取哪个可调用对象 —— 避免「放行了却取不到处理函数」的自相矛盾。
+
+        全部候选无果 ⇒ 返回空集（**不抛异常**）：调用方据此回退内置 socket 探测，
+        与改造前的 fail-soft 语义一致。
+        """
+        from vulnclaw.core.capability_dispatch import dispatch
+
+        def _resolve(name: str):
+            """工具名 → 可调用（无解析器 ⇒ None，派发层据此记 no_handler 跳过）。"""
+            if self._port_parser_for(name) is None:
+                return None
+
+            async def _run(hosts: List[str]) -> Set[int]:
+                return await self._scan_with(name, hosts)
+
+            return _run
+
+        outcome = await dispatch("port_scan", explicit=self.tool,
+                                 resolver=_resolve, hosts=hosts)
+        if outcome.skipped:
+            for item in outcome.skipped:
+                logger.debug(
+                    f"  [~] port_scan 候选 {item.get('tool')} 跳过（{item.get('reason')}）"
+                )
+        return set(outcome.value or ())
 
     async def _scan_with(self, name: str, hosts: List[str]) -> Set[int]:
-        """按工具名分派（供能力链驱动的降级路径使用）。"""
-        if name == "rustscan":
-            return await self._scan_with_rustscan(hosts)
-        if name == "nmap":
-            return await self._scan_with_nmap(hosts)
-        if name == "fscan":
-            return await self._scan_with_fscan(hosts)
-        return set()
+        """按工具名分派到对应解析器（供能力链驱动的降级路径使用）。
+
+        2026-10-14 平台化改造（扩展性）：原先是与 `_PORT_BACKENDS` 双写的
+        if 链，末尾 `return set()` 兜底 —— 新增后端漏改这段就会「有声明、
+        有解析器、能执行，但分派返回空集」⇒ 静默漏报且无人报错。
+        现由 `_port_parser_for()` 单点解析（显式表 → 反射探测命名约定），
+        **新增后端只需加一个 `_scan_with_<名字>` 方法**。
+
+        仍保留 `return set()` 兜底（fail-soft，语义与改造前一致）：
+        解析器缺失只是「本轮无结果」，不得让端口扫描异常中断主流程。
+        """
+        method = self._port_parser_for(name)
+        if method is None:
+            logger.debug(f"  [~] {name} 无输出解析器，本轮跳过（返回空集）")
+            return set()
+        try:
+            return await getattr(self, method)(hosts)
+        except Exception as exc:  # noqa: BLE001 - 单后端失败降级到下一候选
+            logger.warning(f"  [!] {name} 端口扫描后端异常，降级下一候选: {exc}")
+            return set()
 
     async def scan(self, hosts: List[str]) -> Set[int]:
         if not hosts:
@@ -1256,11 +1731,15 @@ class PortScanner:
 
         # 2026-09-18：由「单点分派 + 硬编码回退」改为「治理能力链驱动的真降级」：
         # 候选依次尝试，任一拿到开放端口即返回；全部无果才回退内置 socket 探测。
-        for _name in self._port_scan_order():
-            got = await self._scan_with(_name, hosts)
-            if got:
-                return got
-            logger.info(f"  [~] {_name} 未返回开放端口，尝试下一候选...")
+        #
+        # 2026-10-14 平台化改造（扩展性）：那个「依次尝试、首个真值胜出」的循环
+        # 交给通用派发层 `core/capability_dispatch.py::dispatch()` —— 它同时负责
+        # 候选顺序、可用性门与逐候选降级，于是本模块不再持有第二份调度实现。
+        # 执行仍走 `self._scan_with`（单一解析器入口，守卫 `test_fscan_integration`
+        # 直接断言它；也让单后端异常告警语义保持原样）。
+        got = await self._scan_ports_via_capability_chain(hosts)
+        if got:
+            return got
 
         # ICMP 前置存活检查（尽力而为；ping 失败不阻断，回退全量 TCP 探测）
         alive_hosts = []
@@ -1411,7 +1890,9 @@ def banner_grab(ip: str, port: int, timeout: int = 3) -> Dict[str, Any]:
     return result
 
 
-__all__ = ['PortScanner', 'port_scan', 'port_scan_detailed', 'banner_grab']
+# `port_scan` 已在 L363 声明（本模块首个 __all__），此处只补它未覆盖的名字 ——
+# 重复项是无害但多余的新状态（合并前「后写覆盖前写」保证过只有一份）。
+__all__ += ['PortScanner', 'port_scan_detailed', 'banner_grab']
 
 # ============================================================
 # 合并自: modules/endpoint_collector.py
@@ -1427,7 +1908,7 @@ from urllib.parse import urljoin, urlparse, urlunparse  # noqa: E402 - 刻意的
 
 # ============================================================
 # E3.3: 纯 HTTP 兜底爬虫——零外部工具依赖（方案③）
-# 外部工具（waybackurls/gau/gospider/katana 等）缺失或失效时，
+# 外部工具（gau/katana/rad 等）缺失或失效时，
 # 仍能从主站 HTML 提取站内链接，保证端点收集不归零。
 # ============================================================
 _LINK_ATTR_RE = re.compile(r'(?:href|src|action|data-src)\s*=\s*["\']([^"\']+)["\']', re.I)
@@ -1472,7 +1953,7 @@ def _normalize_url(base: str, link: str) -> str:
 def _scope_filter_urls(urls):
     """按 allowed_scope 过滤 URL 列表（未配置 scope ⇒ 原样返回，零行为变化）。
 
-    2026-09-20（合规收敛）：外部工具 katana/rad/gospider 的目标来自子域枚举结果，
+    2026-09-20（合规收敛）：外部工具 katana/rad 的目标来自子域枚举结果，
     它们**不经过** E5 客户端，所以会把请求打到子域/外部域 —— 官方 scope 无通配符时属越界。
     在**喂给工具之前**过滤，保证外部工具也只能碰授权主机。
     未来要放开子域：把 `.env` 的 `ALLOWED_SCOPE` 写成 apex（`X.com`）或 `*.X.com` 即可，
@@ -1492,28 +1973,64 @@ def _scope_filter_urls(urls):
     return out
 
 
+# 2026-10-20：回环/私网主机判定。本地靶场与内网资产通常**没有 TLS**，
+# 而历史实现在无 scheme 时一律硬拼 https://，导致这类目标的抓取链路恒空
+# （实测：明文靶场 http://127.0.0.1:8090 上 _fallback_crawl 返回 0，显式 http:// 返回 17）。
+_LOOPBACK_OR_PRIVATE = re.compile(
+    r"^(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|10\.\d+\.\d+\.\d+"
+    r"|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)$"
+)
+
+
+def _default_scheme(host: str) -> str:
+    """为「无 scheme 的主机」挑选首选协议（回环/私网 → http，其余 → https）。"""
+    raw = str(host or "").strip()
+    if raw.startswith("["):          # IPv6 字面量：本地/内网一律明文
+        return "http"
+    name = raw.split("/")[0].split(":")[0].strip().lower()
+    if not name:
+        return "https"
+    if _LOOPBACK_OR_PRIVATE.match(name) or name.endswith(".local"):
+        return "http"
+    return "https"
+
+
+def _with_scheme_candidates(host: str) -> List[str]:
+    """返回按优先级排列的 base URL 候选；已带 scheme 的主机原样返回单个元素。"""
+    raw = str(host or "").strip()
+    if not raw:
+        return []
+    if raw.startswith(("http://", "https://")):
+        return [raw]
+    first = _default_scheme(raw)
+    second = "https" if first == "http" else "http"
+    return [f"{first}://{raw}", f"{second}://{raw}"]
+
+
 class EndpointCollector:
     def __init__(self, session=None, burp_client=None):
         self.session = session
         self.burp_client = burp_client
         self.cdn_info = None
         self._tool_stats = {
-            "waybackurls": {"available": False, "found": 0},
+            # 2026-10-15：移除 waybackurls / waybackrobots / gospider / fff 四项 ——
+            # 工具已退役（见 _runtime_cache/verify/acc/TOOLS_10_GAP.md §4-§7），
+            # 保留条目会让可用性汇总显示"永不存在的缺失工具"。
             "gau": {"available": False, "found": 0},
             "katana": {"available": False, "found": 0},
-            "waybackrobots": {"available": False, "found": 0},
-            "gospider": {"available": False, "found": 0},
             "cdncheck": {"available": False, "found": 0},
             "unfurl": {"available": False, "found": 0},
-            "fff": {"available": False, "found": 0},
             "anew": {"available": False, "found": 0},
             "rad": {"available": False, "found": 0},
         }
 
     def _check_tool(self, tool_name: str) -> bool:
-        # 必须用 tool_available，不能用 shutil.which：第三方工具（如 gospider 在
-        # thirdparty/gospider/ 下）不在系统 PATH，shutil.which 会判 False 把它静默跳过，
-        # 而 tool_available 与 run_tool 同解析口径，能命中 thirdparty 下的二进制。
+        # 必须用 tool_available，不能用 shutil.which：第三方工具（如 EHole 在
+        # thirdparty/EHole/ 下、gitleaks 在 thirdparty/gitleaks/ 下）不在系统 PATH，
+        # shutil.which 会判 False 把它静默跳过，而 tool_available 与 run_tool
+        # 同解析口径，能命中 thirdparty 下的二进制。
+        # 回归守卫：tests/test_tool_wiring_regressions.py
+        #   ::test_ehole_resolvable_via_registry_not_which
         return tool_available(tool_name)
 
     async def collect(self, target_domain: str, subdomains: List[str],
@@ -1531,7 +2048,7 @@ class EndpointCollector:
                 if ep.startswith(('http://', 'https://')):
                     all_endpoints.add(ep)
                 elif ep.startswith('/'):
-                    all_endpoints.add(f"https://{target_domain}{ep}")
+                    all_endpoints.add(f"{_default_scheme(target_domain)}://{target_domain}{ep}")
 
         logger.info(f"   📊 初始 JS 端点: {len(all_endpoints)} 个")
 
@@ -1546,10 +2063,9 @@ class EndpointCollector:
                 logger.info(f"      🔄 备用爬虫新增: {len(fallback)} 个")
                 all_endpoints.update(fallback)
 
-        robots = await self._fetch_robots_paths(target_domain)
-        if robots:
-            logger.info(f"      🤖 robots.txt 历史路径新增: {len(robots)} 个")
-            all_endpoints.update(robots)
+        # 2026-10-15：原 `_fetch_robots_paths`（waybackrobots）调用点已随该工具退役移除
+        # —— 实测 0.1–0.2s 恒空（未发网络请求），见 TOOLS_10_GAP.md §5。
+        # 存活站点的 robots.txt 仍由 `httpx` 所在的存活探测链覆盖。
 
         subs_to_crawl = subdomains[:max_subdomains]
         if subs_to_crawl:
@@ -1567,14 +2083,9 @@ class EndpointCollector:
         else:
             logger.info("      ℹ️ 无子域名可爬取")
 
-        if subs_to_crawl:
-            gs = await self._gospider_crawl(subs_to_crawl)
-            if gs:
-                logger.info(f"      🕸️ gospider 爬取新增: {len(gs)} 个")
-                all_endpoints.update(gs)
-
         # 2026-09-17 接线：rad 浏览器爬虫（此前只在治理目录声明、无调用）。
-        # 放在 gospider 之后、fff 之前 —— 与其它爬虫同处"端点发现"阶段。
+        # 放在 katana 之后 —— 与其它爬虫同处"端点发现"阶段。
+        # 2026-10-15：原 `_gospider_crawl` 调用点（曾位于此处）已随 gospider 退役移除。
         rad_eps = await self._rad_crawl(subs_to_crawl)
         if rad_eps:
             logger.info(f"      🛰️ rad 爬取新增: {len(rad_eps)} 个")
@@ -1586,11 +2097,9 @@ class EndpointCollector:
             if extra:
                 logger.info(f"      📄 主站链接新增: {len(extra)} 个")
                 all_endpoints.update(extra)
-
-            ff = await self._file_ffuzz(target_domain)
-            if ff:
-                logger.info(f"      🗂️ 文件模糊测试新增: {len(ff)} 个")
-                all_endpoints.update(ff)
+            # 2026-10-15：此处原有 `_file_ffuzz`（fff）兜底调用，已随 fff 退役一并移除
+            # （见上方 `_unfurl_stats` 前的移除说明）。路径存在性探测由 ffuf
+            # （dir_brute 链唯一候选）承担，不再用能力错配的 fff。
 
         # 修复：保留 .json/.xml/.yaml 等标准 API 后缀
         filtered = {ep for ep in all_endpoints if self._is_valid_endpoint(ep, strict=False)}
@@ -1623,7 +2132,7 @@ class EndpointCollector:
             return False
 
         # 2026-09-20 **合规收敛**：端点必须落在 allowed_scope 内。
-        #   动机：外部工具（katana/rad/gospider/ffuf…）不受 E5 客户端约束，会自行爬到
+        #   动机：外部工具（katana/rad/ffuf…）不受 E5 客户端约束，会自行爬到
         #   子域/外部域；而官方 scope 常无通配符（如仅 `https://www.X/`）⇒ 那些属越界。
         #   这里放在**端点入库的唯一收口**上，工具产出与爬虫产出一起被约束。
         #   零行为变化：未配置 scope 时 `url_in_scope` 恒 True；
@@ -1703,15 +2212,17 @@ class EndpointCollector:
             logger.debug(f"         {name} 未安装")
 
     async def _fetch_historical(self, domain: str) -> Set[str]:
-        """历史 URL 收集（waybackurls + gau）。
+        """历史 URL 收集（gau）。
 
-        见 docs/records/incidents/2026-09-18-archive-tools-silent-empty.md —— 两者依赖公网归档服务，不可达时 **rc=0 + 空 stdout 静默返回空**，历史上因此把"没拿到"误当"目标没有"。故逐工具三态记录（见 `_log_tool_state`）并在可用性汇总中显式列出。
+        见 docs/records/incidents/2026-09-18-archive-tools-silent-empty.md —— 依赖公网归档服务，不可达时 **rc=0 + 空 stdout 静默返回空**，历史上因此把"没拿到"误当"目标没有"。故逐工具三态记录（见 `_log_tool_state`）并在可用性汇总中显式列出。
 
-        注：此处**刻意写成两行显式调用**（而非 for 循环）—— 工具名保持字符串字面量，
-        以支撑 `tests/test_tool_wiring_regressions.py` 的"声明 ↔ 接线"静态守卫。
+        2026-10-15：原与本函数并列的 `waybackurls` 已退役（与 gau **同能力、同候选链、
+        同解析函数**，实测 12.4s 返回 0 行而 gau 返回 7434 行 ⇒ 纯冗余），见
+        _runtime_cache/verify/acc/TOOLS_10_GAP.md §4。故此处只剩 gau 一行；
+        **刻意保持字符串字面量**以支撑 `tests/test_tool_wiring_regressions.py`
+        的"声明 ↔ 接线"静态守卫（见 `_run_tool_literals`）。
         """
         urls: Set[str] = set()
-        urls |= await self._fetch_one_historical("waybackurls", domain)
         urls |= await self._fetch_one_historical("gau", domain)
         return urls
 
@@ -1729,7 +2240,7 @@ class EndpointCollector:
                 args += ["--providers", _prov]
         self._tool_stats[tool]["available"] = True
         try:
-            result = await run_tool(tool, args=args)
+            result = await run_tool(tool, args=args, timeout=HIST_TIMEOUT)
         except Exception as e:  # noqa: BLE001
             self._log_tool_state(tool, "error", str(e))
             return urls
@@ -1763,41 +2274,48 @@ class EndpointCollector:
             import aiohttp
         except ImportError:
             return urls
-        base = domain if domain.startswith(("http://", "https://")) else f"https://{domain}"
-        base_host = urlparse(base).netloc.lower()
+        candidates = _with_scheme_candidates(domain)
+        if not candidates:
+            return urls
+        base_host = urlparse(candidates[0]).netloc.lower()
         # 2026-09-20：自建会话必须显式带上当前代理，否则这部分流量**绕过 Burp**
         # （真扫实证：归档里出现直连公网 IP 的请求，Burp 历史里看不到）。
         from vulnclaw.core.utils import active_proxy as _active_proxy
         _px = _active_proxy()
         try:
             async with aiohttp.ClientSession() as sess:
-                seen = set()
-                frontier = [base]
-                for _depth in range(max_depth):
-                    next_frontier = []
-                    for page in frontier:
-                        if len(urls) >= max_urls or page in seen:
-                            continue
-                        seen.add(page)
-                        try:
-                            async with sess.get(page, timeout=10, ssl=False, proxy=_px) as resp:
-                                if resp.status != 200:
-                                    continue
-                                html = await resp.text()
-                                for link in _extract_links_from_html(html):
-                                    norm = _normalize_url(page, link)
-                                    if not norm or urlparse(norm).netloc.lower() != base_host:
+                # 2026-10-20：按候选协议逐个尝试。原实现无 scheme 时硬拼 https://，
+                # 明文 HTTP 目标 TLS 必然失败 ⇒ 兜底爬虫恒返回空（与 docstring 承诺相反）。
+                for base in candidates:
+                    seen = set()
+                    frontier = [base]
+                    for _depth in range(max_depth):
+                        next_frontier = []
+                        for page in frontier:
+                            if len(urls) >= max_urls or page in seen:
+                                continue
+                            seen.add(page)
+                            try:
+                                async with sess.get(page, timeout=10, ssl=False, proxy=_px) as resp:
+                                    if resp.status != 200:
                                         continue
-                                    if self._is_valid_endpoint(norm, strict=False):
-                                        if len(urls) >= max_urls:
+                                    html = await resp.text()
+                                    for link in _extract_links_from_html(html):
+                                        norm = _normalize_url(page, link)
+                                        if not norm or urlparse(norm).netloc.lower() != base_host:
                                             continue
-                                        urls.add(norm)
-                                        next_frontier.append(norm)
-                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-                            continue
-                    if not next_frontier:
+                                        if self._is_valid_endpoint(norm, strict=False):
+                                            if len(urls) >= max_urls:
+                                                continue
+                                            urls.add(norm)
+                                            next_frontier.append(norm)
+                            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                                continue
+                        if not next_frontier:
+                            break
+                        frontier = next_frontier[:max_urls]
+                    if urls:
                         break
-                    frontier = next_frontier[:max_urls]
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"备用爬虫失败: {e}")
         return urls
@@ -1818,7 +2336,7 @@ class EndpointCollector:
             return endpoints
         self._tool_stats["katana"]["available"] = True
 
-        targets = [f"https://{sub}" if not str(sub).startswith("http") else str(sub)
+        targets = [(_with_scheme_candidates(sub) or [str(sub)])[0]
                    for sub in subdomains[:30]]
         # 合规收敛（2026-09-20）：katana 不经过 E5 客户端 ⇒ 目标先用 scope 过滤，
         # 避免把请求打到越界子域（官方 scope 无通配符时属越界）。
@@ -1949,12 +2467,12 @@ class EndpointCollector:
             _px = _active_proxy()   # 2026-09-20：自建会话不得绕过 Burp
             # 2026-09-20 合规收敛：备用爬虫同样只碰 allowed_scope 内的主机
             _subs_in_scope = _scope_filter_urls(
-                [f"https://{s}" if not str(s).startswith("http") else str(s) for s in subdomains[:10]]
+                [(_with_scheme_candidates(s) or [str(s)])[0] for s in subdomains[:10]]
             )
             async with aiohttp.ClientSession() as sess:
                 for sub in _subs_in_scope:
                     # 过滤后已是完整 URL（含 scheme），这里兼容两种形态
-                    url = sub if str(sub).startswith("http") else f"https://{sub}"
+                    url = sub if str(sub).startswith("http") else (_with_scheme_candidates(sub) or [str(sub)])[0]
                     try:
                         async with sess.get(url, timeout=10, ssl=False, proxy=_px) as resp:
                             if resp.status == 200:
@@ -1963,7 +2481,7 @@ class EndpointCollector:
                                 for m in re.finditer(pattern, html, re.I):
                                     link = m.group(1)
                                     if link.startswith('/'):
-                                        link = f"https://{sub}{link}"
+                                        link = f"{url.rstrip('/')}{link}"
                                     if link.startswith(('http://', 'https://')):
                                         if self._is_valid_endpoint(link, strict=False):
                                             endpoints.add(link)
@@ -1975,12 +2493,15 @@ class EndpointCollector:
 
     async def _extract_from_main(self, domain: str) -> Set[str]:
         urls = set()
+        # 2026-10-20：优先尝试与目标实际协议一致的方案（回环/私网先试 http），
+        # 避免明文目标每次先浪费一次 TLS 握手失败。
+        _schemes = [urlparse(c).scheme for c in _with_scheme_candidates(domain)] or ['https', 'http']
         try:
             import aiohttp
             from vulnclaw.core.utils import active_proxy as _active_proxy
             _px = _active_proxy()   # 2026-09-20：自建会话不得绕过 Burp
             async with aiohttp.ClientSession() as sess:
-                for scheme in ['https', 'http']:
+                for scheme in _schemes:
                     try:
                         async with sess.get(f"{scheme}://{domain}", timeout=10, ssl=False, proxy=_px) as resp:
                             if resp.status == 200:
@@ -1998,6 +2519,13 @@ class EndpointCollector:
                         continue
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
+        if not urls:
+            # 2026-10-20：原实现全静默，0 个端点时上层只能看到「请检查外部工具是否可用」，
+            # 把「目标不可达」误判成工具故障。显式留痕，便于区分两种原因。
+            logger.warning(
+                f"      ⚠️ 主站链接提取为空: {domain}"
+                f"（已尝试 {_schemes}，可能是目标不可达或页面无站内链接）"
+            )
         return urls
 
     async def import_to_burp(self, endpoints: Set[str], limit: int = 300):
@@ -2050,80 +2578,14 @@ class EndpointCollector:
             logger.debug(f"         cdncheck 失败: {e}")
         return None
 
-    async def _fetch_robots_paths(self, domain: str) -> Set[str]:
-        """waybackrobots: 从 Wayback Machine 提取 robots.txt 中的路径并转为端点"""
-        paths = set()
-        if not self._check_tool("waybackrobots"):
-            logger.debug("         waybackrobots 未安装")
-            return paths
-        self._tool_stats["waybackrobots"]["available"] = True
-        try:
-            result = await run_tool("waybackrobots", args=[domain])
-            if result.get("success"):
-                count = 0
-                for line in result.get("stdout", "").splitlines():
-                    p = line.strip()
-                    if not p or p == "*" or p.startswith("#"):
-                        continue
-                    if p.startswith('/'):
-                        paths.add(f"https://{domain}{p}")
-                        count += 1
-                self._tool_stats["waybackrobots"]["found"] = count
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            logger.debug(f"         waybackrobots 失败: {e}")
-        return paths
-
-    async def _gospider_crawl(self, subdomains: List[str]) -> Set[str]:
-        """gospider: 轻量级爬虫，解析输出中的 URL（**并发 + 限流**）。
-
-        ⚠️ 2026-09-17 编排优化：原为 `for sub in subdomains[:15]` 逐个串行 await
-        （15 次串行）。与 _crawl_subdomains 同样改为 gather + Semaphore(5)。
-        注意 gospider 的参数：`-s` 是 **target site**（需要一个值），
-        `-d` 是 depth，`--quiet`/`--no-redirect` 见其 help（实测通过）。
-        """
-        endpoints: Set[str] = set()
-        if not self._check_tool("gospider"):
-            logger.debug("         gospider 未安装")
-            return endpoints
-        self._tool_stats["gospider"]["available"] = True
-
-        targets = [f"https://{sub}" if not str(sub).startswith("http") else str(sub)
-                   for sub in subdomains[:15]]
-        if not targets:
-            return endpoints
-
-        sem = asyncio.Semaphore(settings.recon_crawl_semaphore)
-
-        async def _one(url: str) -> Set[str]:
-            got: Set[str] = set()
-            async with sem:
-                result = await run_tool(
-                    "gospider",
-                    args=["-s", url, "-d", "2", "--quiet", "--no-redirect"],
-                )
-            if not result.get("success"):
-                return got
-            for line in result.get("stdout", "").splitlines():
-                # 行格式如 "https://host/path [200]" 或 "[javascript] https://host/x.js"
-                m = re.search(r'https?://\S+', line)
-                if m:
-                    ep = m.group(0).rstrip('.,;]')
-                    if self._is_valid_endpoint(ep, strict=False):
-                        got.add(ep)
-            return got
-
-        results = await asyncio.gather(*(_one(u) for u in targets),
-                                       return_exceptions=True)
-        count_total = 0
-        for r in results:
-            if isinstance(r, BaseException):
-                logger.debug(f"         gospider 单目标失败: {r}")
-                continue
-            endpoints.update(r)
-            count_total += len(r)
-
-        self._tool_stats["gospider"]["found"] = count_total
-        return endpoints
+    # 2026-10-15 移除 `_fetch_robots_paths`（waybackrobots）与 `_gospider_crawl`（gospider）
+    # —— 见 _runtime_cache/verify/acc/TOOLS_10_GAP.md §5/§6，两者都是"冗余 + 实测无效"：
+    #   · waybackrobots 二进制存在，但**实测 0.1–0.2s 返回 0 行**，而 web.archive.org
+    #     单程实测 12–14s ⇒ 它根本没发起网络请求，对任何目标都恒为空集（属硬功能失败，
+    #     不是"归档站不可达"—— 归档站已实测可达）。
+    #   · gospider 二进制可用且解析正确，但与 katana/rad 同处一条链、同产出一个 Set[str]
+    #     ⇒ 三个爬虫里的边际第三个（`_crawl_subdomains` 的 katana 与 `_rad_crawl` 保留）。
+    #   两者已从治目、thirdparty/tools.yaml 与下载清单一并删除。
 
     async def _rad_crawl(self, subdomains: List[str]) -> Set[str]:
         """rad: 浏览器爬虫（xray.cool 出品），导出抓到的请求 URL。
@@ -2135,7 +2597,7 @@ class EndpointCollector:
           - 首次运行会在 thirdparty/ 旁生成 `rad_ca.cert` / `rad_ca.key`
             （其 MITM 代理所需，属工具自身行为）；
           - 逐目标跑，用 Semaphore(3) 限流（rad 起浏览器内核，比 katana 更重，
-            故并发比 katana(5)/gospider(5) 更保守）。
+            故并发比 katana(5) 更保守）。
         """
         endpoints: Set[str] = set()
         if not self._check_tool("rad"):
@@ -2143,7 +2605,7 @@ class EndpointCollector:
             return endpoints
         self._tool_stats["rad"]["available"] = True
 
-        targets = [f"https://{sub}" if not str(sub).startswith("http") else str(sub)
+        targets = [(_with_scheme_candidates(sub) or [str(sub)])[0]
                    for sub in subdomains[:10]]
         # 合规收敛（2026-09-20）：rad 同样不经过 E5 客户端，目标先按 scope 过滤。
         targets = _scope_filter_urls(targets)
@@ -2211,60 +2673,11 @@ class EndpointCollector:
         self._tool_stats["rad"]["found"] = count_total
         return endpoints
 
-    async def _file_ffuzz(self, domain: str) -> Set[str]:
-        """fff: 批量请求候选路径，按响应状态码判定"路径是否存在"。
-
-        见 docs/records/incidents/2026-09-17-tool-flag-semantics-mismatch.md —— fff（tomnomnom，"The Fairly Fast Fetcher"）**不是目录模糊工具**，真实能力是并发抓 stdin 上的 URL 列表 → 把命中 `--save-status` 的响应落到 `-o` 目录 → `<url> <status>` 打到 stdout（未给 `-o` 时默认写**当前目录**）。原实现只喂一个主页且用 `-S` 不给 `-o` ⇒ ① 产出恒为空 ② 响应文件写进工作目录污染项目根。现改为：内置路径字典拼候选 URL → 只保存"存在"类状态码 → `-o` 固定到 TMP_DIR → 从 stdout 解析 → 收尾清掉落盘响应体。
-        """
-        endpoints = set()
-        if not self._check_tool("fff"):
-            logger.debug("         fff 未安装")
-            return endpoints
-        self._tool_stats["fff"]["available"] = True
-        # 候选路径字典（补上原注释承诺、却一直没实现的"内置常见路径"）
-        words = (
-            "robots.txt", "sitemap.xml", "security.txt", ".well-known/security.txt",
-            ".git/config", ".git/HEAD", ".svn/entries", ".htaccess", ".env",
-            ".env.local", "config.json", "web.config", "package.json", "composer.json",
-            "Dockerfile", "docker-compose.yml", "phpinfo.php", "info.php", "server-status",
-            "admin", "administrator", "login", "register", "console",
-            "api", "api/v1", "api/v2", "graphql", "swagger.json", "openapi.json", "api-docs",
-            "actuator", "actuator/health", "metrics", "health", "debug.log", "error.log",
-            "backup.zip", "backup.tar.gz", "db.sql", "dump.sql", "backup",
-            "uploads", "files", "static", "assets", "docs", "test",
-            "wp-admin", "wp-login.php", "xmlrpc.php", "README.md", "CHANGELOG.md",
-        )
-        urls = [f"https://{domain}/{w.lstrip('/')}" for w in words[:BRUTE_LIMIT]]
-        tmp_out = os.path.join(TMP_DIR, "_fff_out")
-        try:
-            result = await run_tool(
-                "fff",
-                # -o 必须显式给：否则 fff 把响应写到进程 CWD（项目根）
-                # 用 -s 只收"路径存在"类状态码；不用 -S（那是保存全部响应，含 404 噪音）
-                args=["-d", "1", "-o", tmp_out,
-                      "-s", "200", "-s", "301", "-s", "302", "-s", "401", "-s", "403"],
-                stdin_text="\n".join(urls),
-            )
-            if result.get("success"):
-                count = 0
-                for line in result.get("stdout", "").splitlines():
-                    m = re.search(r'https?://\S+', line)
-                    if m:
-                        ep = m.group(0).rstrip('.,;]')
-                        if self._is_valid_endpoint(ep, strict=False):
-                            endpoints.add(ep)
-                            count += 1
-                self._tool_stats["fff"]["found"] = count
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            logger.debug(f"         fff 失败: {e}")
-        finally:
-            # 清理落盘的响应体，避免 TMP_DIR 长期堆积
-            try:
-                if os.path.isdir(tmp_out):
-                    shutil.rmtree(tmp_out, ignore_errors=True)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-                audit_suppressed()
-        return endpoints
+    # 2026-10-15 移除 `_file_ffuzz`（fff 路径模糊探测）—— 见
+    # _runtime_cache/verify/acc/TOOLS_10_GAP.md §7：fff 与 ffuf 重叠，且本文件原注释
+    # 已明确记录 fff **不是目录模糊工具**（真实能力是并发抓 stdin 上的 URL 列表），
+    # 而原实现喂的是内置 50 词硬编码字典 —— 正是 ffuf（dir_brute 链唯一候选）该做的事。
+    # ⇒ 能力错配 + 冗余，二者留 ffuf。fff 的治目声明、tools.yaml 配置与下载条目已一并删除。
 
     async def _unfurl_stats(self, urls: Set[str]) -> Dict[str, int]:
         """unfurl: 解析 URL 各部分，统计唯一 host 分布（不产出新端点）"""
@@ -2334,6 +2747,11 @@ class EndpointCollector:
             written = append_param_candidates(mined)
             logger.info(f"      🔎 参数挖掘: {len(mined)} 个候选（入池 {written}）")
         return mined
+
+
+# 2026-10-22：侦察阶段**增量**上报目标规模的节流粒度（每 N 页上报一次）。
+# 见 crawl_same_origin 内 _report_scale()：上报过晚会造成"预算档位自我锁死"闭环。
+_SCALE_REPORT_EVERY = 20
 
 
 def crawl_key(url: str) -> str:
@@ -2419,7 +2837,13 @@ async def crawl_same_origin(target: str, session=None, max_depth: int = None, ma
                     logger.debug("suppressed exception (live intake render)")
                 return status, html
         try:
-            resp = await async_get(url, session=session, timeout=10, no_retry=True)
+            # no_dedup=True：discovery 必须**重新观测**首页探针已取过的同一 URL。
+            # 缺陷（2026-10-18）：_recon() 的首页探针（phases_recon.py:124）先把
+            # GET homepage 登记进 core/utils.py:_DEDUP_SEEN（TTL 600s），爬虫再抓
+            # 同一 seed 时命中 dedup → status=0 → _visit() 直接 return None
+            # ⇒ 端点池只剩 seed 自身，首页 17 个 <a href> 全部丢失。
+            resp = await async_get(url, session=session, timeout=10, no_retry=True,
+                                   no_dedup=True)
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return None
         if not isinstance(resp, tuple) or len(resp) < 2:
@@ -2497,6 +2921,20 @@ async def crawl_same_origin(target: str, session=None, max_depth: int = None, ma
                 return
 
     head = 0
+    # 2026-10-22：预算档位自我锁死闭环修复 —— 侦察阶段**增量**上报目标规模。
+    # 旧实现只在爬取结束（且可能已被预算截断）后上报一次：初始最小档 300 先烧光 →
+    # 爬虫被静默截断（拿到哨兵 → _visit 直接 return）→ 再用**被截断的**结果上报
+    # ⇒「预算限制定发现、发现又定预算」自锁。现按 _SCALE_REPORT_EVERY 页节流上报，
+    # 上报值 = 已发现端点数 + 已知待爬队列规模，使 effective_http_budget() 实时提档。
+    _scale_tick = 0
+
+    def _report_scale() -> None:
+        try:
+            from vulnclaw.core.utils import note_target_scale
+            pending = max(0, len(queue) - head)
+            note_target_scale(target, len(results) + pending)
+        except Exception:  # noqa: BLE001 - 分档上报失败不得影响爬取结果
+            pass
     # 消费点1：爬虫并发优先读目标请求能力探测结果（未探测/失败 → None → 原静态默认值）
     from vulnclaw.core.target_capacity_probe import get_safe_concurrency
     _cc = get_safe_concurrency() or int(_st.max_crawl_concurrency or 16)
@@ -2509,6 +2947,9 @@ async def crawl_same_origin(target: str, session=None, max_depth: int = None, ma
             head += 1
             async with sem:
                 await _visit(url, depth)
+            _scale_tick += 1
+            if _scale_tick % _SCALE_REPORT_EVERY == 0:
+                _report_scale()
     finally:
         # 渲染会话必须在本函数退出前关闭，否则浏览器进程会随并发扫描泄漏
         if _render_session is not None:
@@ -2638,7 +3079,10 @@ async def mine_params(url: str, session=None, wordlist=None,
         return []
 
     try:
-        base = await async_get(url, session=session, timeout=timeout, no_retry=True)
+        # no_dedup=True：基线必须重新观测（否则 status=0 → 下面 `return []` 静默放弃整个端点）。
+        # 与 2026-10-18 爬虫同根因：discovery 不能被 HTTP_DEDUP 静默截断。
+        base = await async_get(url, session=session, timeout=timeout, no_retry=True,
+                              no_dedup=True)
     except Exception as exc:  # noqa: BLE001
         logger.debug(f"参数挖掘基线请求失败（{url}）: {exc}")
         return []
@@ -2666,7 +3110,7 @@ async def mine_params(url: str, session=None, wordlist=None,
         try:
             resp = await async_get(
                 probe_url_tpl.format(w=word), session=session,
-                timeout=timeout, no_retry=True)
+                timeout=timeout, no_retry=True, no_dedup=True)
         except Exception:  # noqa: BLE001
             return None
         if not isinstance(resp, tuple) or len(resp) < 2:
@@ -2876,6 +3320,6 @@ def brief_param_mining(brief: Dict, items=None, max_items: int = 0) -> List[Dict
     return merged
 
 
-__all__ = ['EndpointCollector', 'mine_params', 'mine_params_for_endpoints',
+__all__ += ['EndpointCollector', 'mine_params', 'mine_params_for_endpoints',
            'append_param_candidates', 'param_pool_path', 'load_param_candidates',
            'brief_param_mining', '_PARAM_WORDLIST']

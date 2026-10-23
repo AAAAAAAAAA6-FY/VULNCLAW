@@ -15,6 +15,7 @@
     2. 扫描结束后  maybe_absorb_scan()    -> 方向2 经验回灌
   供给端 adaptive_payloads() 供 exploit_chain/taskgen 复用历史有效载荷。
 """
+import re
 from typing import Any, Dict, List, Optional
 
 from vulnclaw.core.logger import logger
@@ -184,6 +185,22 @@ def shadow_stats() -> Dict[str, Any]:
     sc = s.get("suppress_calls", 0)
     s["recommend_hit_rate"] = round(s["recommend_hits"] / rc, 4) if rc else 0.0
     s["suppress_hit_rate"] = round(s["suppress_hits"] / sc, 4) if sc else 0.0
+    lc = s.get("lesson_query_calls", 0)
+    s["lesson_hit_rate"] = (
+        round(s.get("lesson_query_hits", 0) / lc, 4) if lc else 0.0
+    )
+    fc = s.get("lesson_fp_calls", 0)
+    s["lesson_fp_hit_rate"] = (
+        round(s.get("lesson_fp_hits", 0) / fc, 4) if fc else 0.0
+    )
+    for _k in (
+        "lesson_query_calls",
+        "lesson_query_hits",
+        "lesson_payloads",
+        "lesson_fp_calls",
+        "lesson_fp_hits",
+    ):
+        s.setdefault(_k, 0)
     return s
 
 
@@ -381,3 +398,189 @@ def absorb_reports_dir(
         stats["error"] = str(exc)
         logger.debug(f"growth: 存量报告回灌失败: {exc}")
     return stats
+# ============================================================================
+# 教训库读取端（2026-10-18）：让 ai/memory/lessons/lesson_store.py 变成活的
+# ============================================================================
+# 背景：lesson_store.record_lesson / query_lessons / has_false_positive
+#   全仓零生产调用点（只在 lessons/__init__.py 被 re-export）= 死代码。
+# 本段把「查询」接到三处读取点，只作**提示/加权**，绝不改 verdict/severity/
+#   confidence —— 否则就是「AI 凭记忆改判」。
+#
+# 设计约束（与本文件既有范式一致）：
+# - 默认关：复用 GROWTH_FEEDBACK_KEY（settings.enable_growth_feedback，默认 False）；
+#   未开时走影子期只统计不注入（与 adaptive_payloads / suppress_findings 同口径）。
+# - 失败静默：任何异常 → 返回空结果 + 计数器照常，扫描主流程零影响。
+# - 永不写 verdict/severity/confidence：本段只有 query/has_false_positive 读。
+
+# 历史教训的 payload 抽取：从 lesson.context / lesson.reason 里捞「看起来像
+# payload」的片段。三级策略（高精度优先，命中即入，去重保序）：
+#   1) 引号包裹整段：' ... ' / " ... " —— 人工写教训时最常见的显式 payload；
+#   2) 跨 token 的 SQL 注入骨架：<前缀> UNION [ALL] SELECT ...（空格分隔，必须整段）；
+#   3) 单词级候选：含 '=' / '%3d' / 'union select' / '<script' 语义标记，且不像 URL。
+# 反例教训：URL 尾巴（/admin?id=）、中文描述词（布尔注入）、说明前缀（payload:）
+#   都不该被当成 payload —— 否则验证阶段会拿着垃圾载荷去探针。
+_QUOTED_HINT_RE = re.compile(r"['\"]([^'\"\n]{2,200})['\"]")
+_UNION_HINT_RE = re.compile(
+    r"(?:[^\s;'\"\n]{1,40}\s+)?\bunion\s+(?:all\s+)?select\b[^'\"\n;]{0,180}",
+    re.IGNORECASE,
+)
+_TOKEN_MARK_RE = re.compile(r"(?:=|%3d|\bunion\s+select\b|<\s*script)", re.IGNORECASE)
+_URL_LIKE_RE = re.compile(
+    r"(?:^[a-z][a-z0-9+.-]*://)|(?:\?[^\s]*=)|(?:^[a-z0-9._-]+/[^\s?]*[?=:])",
+    re.IGNORECASE,
+)
+
+
+_LABEL_PREFIX_RE = re.compile(
+    r"^(?:payload|param|parameter|input|value|query|request|body|data|example|test)"
+    r"\s*[:=]\s*",
+    re.IGNORECASE,
+)
+
+
+def _lesson_payload_from_text(text: str) -> List[str]:
+    """从一段自由文本里抽取候选 payload（纯函数，无 IO，异常返回已收集项）。"""
+    out: List[str] = []
+
+    def _add(payload: Any) -> None:
+        p = str(payload or "").strip()
+        p = _LABEL_PREFIX_RE.sub("", p).strip()
+        if len(p) >= 3 and p not in out:
+            out.append(p)
+
+    try:
+        rest = str(text or "")
+        for _m in _QUOTED_HINT_RE.finditer(rest):
+            _add(_m.group(1))
+        for _m in _UNION_HINT_RE.finditer(rest):
+            _add(_m.group(0))
+            rest = rest[: _m.start()] + " " * (_m.end() - _m.start()) + rest[_m.end():]
+        for _tok in rest.replace(";", " ").split():
+            _tok = _tok.strip()
+            if len(_tok) < 3 or _URL_LIKE_RE.search(_tok):
+                continue
+            if not _TOKEN_MARK_RE.search(_tok):
+                continue
+            _add(_tok)
+    except Exception:  # noqa: BLE001
+        return out
+    return out
+
+
+def lesson_target_hash(target: Any) -> str:
+    """教训库 target_hash 口径：**全仓统一** sha256(target)[:16]。
+
+    与 core/adjudication.py:506/1172、modules/vuln_scanner/directory_ffuf.py:122
+    同口径（否则教训与裁决层永远对不上）。
+    空目标返回 ""（查询端拿空 hash 必然无命中，天然短路）。
+    """
+    try:
+        t = str(target or "").strip()
+        if not t:
+            return ""
+        import hashlib
+        return hashlib.sha256(t.encode("utf-8")).hexdigest()[:16]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def lesson_payload_hints(target: Any, vuln_type: Any, k: int = 3) -> Dict[str, Any]:
+    """读取点1：历史教训里的 payload 变体（**只补验证用 payload，不改任何结论**）。
+
+    返回 {"calls":1,"hits":n,"payloads":[...]}；
+      - 存储故障 / 命中为空 -> hits=0, payloads=[]（静默回退原行为）；
+      - 影子期（开关未开但 growth_shadow_mode=True）-> 照常统计 hits，
+        但 payloads 返回 []（只统计不注入，与 adaptive_payloads 同口径）。
+    """
+    out: Dict[str, Any] = {"calls": 1, "hits": 0, "payloads": []}
+    live = _flag(GROWTH_FEEDBACK_KEY)
+    if not live and not _shadow_enabled():
+        return out
+    try:
+        th = lesson_target_hash(target)
+        vt = str(vuln_type or "").strip()
+        if not th or not vt:
+            return out
+        from vulnclaw.ai.memory.lessons.lesson_store import query_lessons
+        lessons = query_lessons(th, vt) or []
+        pays: List[str] = []
+        limit = max(1, int(k))
+        for ls in lessons:
+            for p in (_lesson_payload_from_text(getattr(ls, "context", ""))
+                      + _lesson_payload_from_text(getattr(ls, "reason", ""))):
+                if p not in pays:
+                    pays.append(p)
+                    if len(pays) >= limit:
+                        break
+            if len(pays) >= limit:
+                break
+        out["hits"] = len(lessons)
+        out["payloads"] = pays
+        _SHADOW_STATS["lesson_query_calls"] = _SHADOW_STATS.get("lesson_query_calls", 0) + 1
+        if out["hits"]:
+            _SHADOW_STATS["lesson_query_hits"] = _SHADOW_STATS.get("lesson_query_hits", 0) + 1
+        if pays:
+            _SHADOW_STATS["lesson_payloads"] = _SHADOW_STATS.get("lesson_payloads", 0) + len(pays)
+        if not live:
+            out["payloads"] = []      # 影子期：只统计不注入
+        return out
+    except Exception:  # noqa: BLE001
+        return out
+
+
+def lesson_fp_hint(target: Any, vuln_type: Any) -> Dict[str, Any]:
+    """读取点2：历史误报提示（**只作人工复核提示，不降权、不改判**）。
+
+    返回 {"fp_hint": bool, "count": int, "reasons": [str, ...]}。
+    命中只写日志 + pending_review hint 字段，**绝不**改 verdict / severity /
+    confidence / verified_count —— 「AI 凭记忆改判」是本模块明令禁止的。
+    """
+    out: Dict[str, Any] = {"fp_hint": False, "count": 0, "reasons": []}
+    live = _flag(GROWTH_FEEDBACK_KEY)
+    if not live and not _shadow_enabled():
+        return out
+    try:
+        th = lesson_target_hash(target)
+        vt = str(vuln_type or "").strip()
+        if not th or not vt:
+            return out
+        from vulnclaw.ai.memory.lessons.lesson_store import has_false_positive
+        hit = bool(has_false_positive(th, vt))
+        out["fp_hint"] = hit
+        out["count"] = 1 if hit else 0
+        _SHADOW_STATS["lesson_query_calls"] = _SHADOW_STATS.get("lesson_query_calls", 0) + 1
+        _SHADOW_STATS["lesson_fp_calls"] = _SHADOW_STATS.get("lesson_fp_calls", 0) + 1
+        if hit:
+            _SHADOW_STATS["lesson_fp_hits"] = _SHADOW_STATS.get("lesson_fp_hits", 0) + 1
+        return out
+    except Exception:  # noqa: BLE001
+        return out
+
+# ---------------------------------------------------------------------------
+# 写端（2026-10-18）：把 verify 阶段的 confirmed / FP 终态经验写回 lesson_store，
+# 使读取端 lesson_payload_hints / lesson_fp_hint 真正有数据可读。
+# 门控与读取端一致（GROWTH_FEEDBACK_KEY + 影子模式统计）；失败静默，绝不影响主流程。
+# 硬约束：这里只记经验，不改 verdict / severity / confidence（与读取端同一红线）。
+def lesson_record(target: Any, vuln_type: Any, reason: str, context: str = "") -> bool:
+    """写端入口：confirmed 经验 reason 用 'local_rule_confirmed'，FP 经验用 'prescreen_fp_candidate'。
+
+    返回 True 表示已写入（或影子期已计数）。失败静默返回 False。
+    """
+    live = _flag(GROWTH_FEEDBACK_KEY)
+    if not live:
+        if _shadow_enabled():
+            _SHADOW_STATS["lesson_record_calls"] = _SHADOW_STATS.get("lesson_record_calls", 0) + 1
+        return False
+    try:
+        th = lesson_target_hash(target)
+        vt = str(vuln_type or "").strip()
+        rs = str(reason or "").strip()
+        if not th or not vt or not rs:
+            return False
+        from vulnclaw.ai.memory.lessons.lesson_store import record_lesson
+        record_lesson(th, vt, rs, context=str(context or "")[:200])
+        _SHADOW_STATS["lesson_record_writes"] = _SHADOW_STATS.get("lesson_record_writes", 0) + 1
+        return True
+    except Exception:  # noqa: BLE001 - 记经验失败绝不允许影响扫描主流程
+        return False
+

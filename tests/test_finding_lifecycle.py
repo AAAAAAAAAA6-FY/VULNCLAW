@@ -92,6 +92,37 @@ class TestMigrate:
         assert res["summary"]["fixed_count"] == 0
         assert all(v["lifecycle"] == fl.LIFECYCLE_RECONFIRMED for v in res["current"])
 
+    def test_fixed_degrades_to_unverified_without_coverage_evidence(self):
+        """SP10-D2 的反面：账本自陈「覆盖不足」时，「基线独有」必须降级为 unverified。
+
+        2026-10-13 补。上面三条用例只覆盖了「本进程无账本 ⇒ 判 fixed」这一侧，
+        而 SP10-D2 新增的**收敛分支**（证据不足 ⇒ unverified + disappeared_count）
+        当时**没有任何用例保护** ⇒ 将来有人把闸门改回「无条件 fixed」，全量测试
+        仍会全绿（本仓头号缺陷族：改了但没被守卫覆盖）。
+
+        这里在**用例内**造一本自陈 `blocked` 的账本；进程级单例由
+        `tests/conftest.py:_restore_coverage_ledger` 在用例结束后还原，不污染他例。
+        """
+        from vulnclaw.core import coverage as cov
+
+        ledger = cov.reset_coverage_ledger(target="http://t.example.com")
+        ledger.record_blocked("http://t.example.com", "ad_enum", "未授权，引擎被拦下")
+
+        a, b = _finding(), _finding(url="http://t.example.com/b")
+        c = _finding(url="http://t.example.com/c")
+        res = fl.migrate(_report(findings=[a, b]), _report(findings=[a, c]))
+
+        # b 在基线里有、本轮没有 ⇒ 原本判 fixed；但账本里 ad_enum 被 blocked
+        # ⇒ `available ∧ complete ∧ clean_claim_allowed` 不成立 ⇒ 只敢说「未确认」。
+        assert res["summary"]["fixed_count"] == 0
+        assert res["summary"]["unverified_count"] == 1
+        assert res["summary"]["disappeared_count"] == 1
+        assert res["fixed"][0]["url"] == "http://t.example.com/b"
+        assert res["fixed"][0]["lifecycle"] == fl.LIFECYCLE_UNVERIFIED
+        assert "覆盖不足" in res["fixed"][0]["unverified_reason"]
+        # 证据仍要留存（与 fixed 路径同构），否则复核者无从判断为何未确认。
+        assert res["fixed"][0]["evidence"] == "boom"
+
 
 class TestLedger:
     def test_mark_fixed(self, tmp_path):

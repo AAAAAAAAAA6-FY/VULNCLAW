@@ -78,8 +78,22 @@ class TestReviewManifestRendering:
         }, detail="full")
         assert "无可疑线索" not in html
 
-    def test_html_empty_claim_when_absent(self):
+    def test_html_absent_manifest_does_not_claim_clean(self):
+        """⚠️ 2026-10-12 语义反转：manifest 缺席时**不得**输出"无可疑线索"。
+
+        本条此前叫 `test_html_empty_claim_when_absent`，断言
+        `"无可疑线索" in html` —— 那是在**把缺陷焊死**：manifest 缺席有两种来路
+        ⓐ 真查过且无线索  ⓑ 导出失败/context 缺失被 `_build_review_manifest_safe`
+        降级为空清单（`phases_report.py:425-451` 全段 fail-safe）。原断言让 ⓑ
+        也输出"✅ 无可疑线索，无需人工审核" ⇒ 虚假安全感。
+
+        新判据 = 无覆盖证据时不得断言安全。测试进程内账本通常未创建
+        （`coverage_verdict()` 返回 None）⇒ 必须走"未获证据"分支。
+        """
         from vulnclaw.core.report_generator import render_html
         html = render_html({"target": "https://e.com", "vulnerabilities": []},
                            detail="full")
-        assert "无可疑线索" in html
+        assert "无可疑线索" not in html, (
+            "manifest 缺席时不得断言「无可疑线索」——缺席≠查过且干净")
+        assert "未经证实" in html or "未获" in html, (
+            "必须显式说明覆盖面未经证实，而不是沉默")

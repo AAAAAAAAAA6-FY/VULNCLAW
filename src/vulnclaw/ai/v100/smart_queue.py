@@ -32,6 +32,30 @@ DONE_SENTINEL_TASK_ID = "__SMART_TASK_QUEUE_DONE__"
 # 预算耗尽时不随普通任务一起被误杀，给宽限窗口执行完（真扫观察项收口）。
 _PROTECTED_SOURCE_PREFIXES = ("param_mining", "live:")
 
+# ============================================================
+# 2026-10-21 反饥饿（anti-starvation）老化：
+# PrioritizedTask.__lt__ = "self.priority > other.priority"（数值大者先出队），
+# 只要上游持续产出更高优先级的任务（动态补测 / param_mining 回灌），低档任务就
+# 永远排在队尾 —— 这正是 R13/R14 实测 21 个尾部引擎 ran=0 的根因形态。
+# 抬 priority 只能救一批任务，治不了「持续补货」这一类饥饿。
+#
+# 方案：老化加成（aging boost）。每有一个更高优先级的任务抢占出队名额（即本
+# 任务被跳过一次），boost += _STARVATION_AGING_STEP，直到 _STARVATION_AGING_CAP。
+# 排序键 = priority + boost，不改 priority 本身（业务口径零污染：任务生成分类、
+# 报告与调度分析仍读原始 priority）。
+#
+# 为什么是「计数老化」而不是重排/配额/墙钟老化：
+#   · 重排/配额要动 _queue 结构，与既有 _heap_wrap 局部堆修复冲突；
+#   · 墙钟老化（按 created_at）在 attack 阶段常被 deadline 截断，且大量任务在
+#     同一秒内入队 ⇒ 分辨率为 0，退化成纯 priority 排序；
+#   · 计数老化对执行节奏免疫：不管 1 秒还是 1 小时，跳过 N 次必到自己。
+# ============================================================
+# 每次被更高优先级任务跳过时的加成步长。
+_STARVATION_AGING_STEP = 1
+# 加成硬上限：必须 >= (最高业务档 10 - 最低业务档 1) = 9，
+# 否则最低档任务永远追不上最高档任务，仍然饿死。
+_STARVATION_AGING_CAP = 10
+
 
 def is_protected_task(task_data) -> bool:
     """动态补测/实时任务识别：source 命中受保护前缀。"""
@@ -61,10 +85,34 @@ class PrioritizedTask:
     task_data: Dict = field(compare=False)
     retry_count: int = field(compare=False, default=0)
     max_retries: int = field(compare=False, default=3)
+    # 老化加成（anti-starvation）：只作用于排序键，**不**改写 priority 业务口径。
+    # 默认 0 ⇒ 无 boost 时 __lt__ 与旧实现逐字等价（零回归）。
+    boost: int = field(compare=False, default=0)
+
+    @property
+    def rank(self) -> int:
+        """真实出队排序键 = 业务优先级 + 老化加成（数值大者先出队）。"""
+        return self.priority + self.boost
+
+    def _bump(self, step: int = _STARVATION_AGING_STEP) -> None:
+        """被更高优先级任务跳过一次 ⇒ 加成 +step（有上限，防排序键无限通胀）。"""
+        if step <= 0:
+            return
+        self.boost = min(self.boost + step, _STARVATION_AGING_CAP)
 
     def __lt__(self, other: "PrioritizedTask") -> bool:
-        # heapq 弹出的"最小"对象 → priority 数值大者判为更小 → 先出队
-        return self.priority > other.priority
+        # heapq 弹出的"最小"对象 → rank 数值大者判为更小 → 先出队
+        self_rank = self.rank
+        other_rank = other.rank
+        if self_rank != other_rank:
+            return self_rank > other_rank
+        # 同 rank 且 priority 不同 ⇒ 优先派发老化的那个（靠 boost 才追平、
+        # 业务档更低的那个）。顺序反过来会让计数老化失效：追平后仍每次输给
+        # 新来的高价值任务 ⇒ rank 相等时永久原地踏步 ⇒ 死循环式饥饿。
+        if self.priority != other.priority:
+            return self.priority < other.priority
+        # 完全同档 ⇒ 先入队者先出队（FIFO）
+        return self.created_at < other.created_at
 
 
 class SmartTaskQueue:
@@ -91,6 +139,9 @@ class SmartTaskQueue:
         self._drained = False
         self._reopened = False
         self._production_done = False  # 瓶颈3：多消费者模型标记"生产端已封板"
+        # 反饥饿：派发是否已开始（有任务被真正取出过）。只有派发开始**之后**
+        # 新入队的高优先级任务才算"插队"，才触发老化（详见 _age_outranked_by）。
+        self._dispatch_started = False
 
         self._stats = {
             "total_added": 0,
@@ -275,6 +326,7 @@ class SmartTaskQueue:
                 self._queue[lowest_pos] = task
                 self._heap_wrap(self._queue, lowest_pos)
                 self._pending_tasks[task_id] = task
+                self._age_outranked_by(task)
                 self._record_dedup_key(_dk, task_id)
 
                 # 记录参数关联
@@ -289,6 +341,7 @@ class SmartTaskQueue:
             task = PrioritizedTask(_final_priority, time.time(), task_id, task_data, 0, 3)
             heapq.heappush(self._queue, task)
             self._pending_tasks[task_id] = task
+            self._age_outranked_by(task)
             self._stats["total_added"] += 1
             self._record_dedup_key(_dk, task_id)
 
@@ -348,10 +401,46 @@ class SmartTaskQueue:
                     continue
 
                 # 返回任务
+                self._dispatch_started = True
                 self._stats["total_processed"] += 1
                 return task.task_id, task.task_data
 
             return None
+
+    def _age_outranked_by(self, new_task: "PrioritizedTask") -> int:
+        """新任务插到老任务前面 ⇒ 被它挤掉的老任务各 +STEP（anti-starvation 老化）。
+
+        只在**派发已开始之后**才生效（self._dispatch_started）——这个时机判据是
+        整套修复的零回归关键：
+          · 静态排空（一次性灌 N 个任务，再逐个 get_next 抽干）是「按优先级有序
+            消费」，不是饥饿，不许老化。否则会冲垮 taskgen 刻意设计的
+            GT直连(12) > 覆盖兜底(11) > 参数级(<=10) > 目标级(6) 阶梯，也会破坏
+            「出队序列恒为降序」的堆不变量回归测试。
+          · 真实饥饿是「派发中上游仍在补货」（param_mining 回灌 / live_intake /
+            动态补测）：新来的高优先级任务一次次插到老任务前面 ⇒ 老任务永不命中
+            ⇒ 21 个尾部引擎 ran=0（R13/R14 实测形态）。
+
+        复杂度 O(n)，有老化时额外一次 O(n) heapify；n ≤ max_size(2000)，且只在
+        「派发中入队」时发生，相对单次 ~90s 的引擎执行可忽略。
+        """
+        if not self._dispatch_started:
+            return 0
+        rank = new_task.rank
+        bumped = 0
+        try:
+            for _t in self._queue:
+                if _t is new_task or _t.task_id == DONE_SENTINEL_TASK_ID:
+                    continue
+                if _t.rank < rank:
+                    _t._bump()
+                    bumped += 1
+            if bumped:
+                # 就地改 boost 会破坏堆不变量（真最大值可能被埋在较小的父节点之下，
+                # heappop 会返回错的那个）⇒ 必须重建堆。
+                heapq.heapify(self._queue)
+        except Exception:  # noqa: BLE001 - 老化是可用性兜底，绝不阻断入队
+            audit_suppressed()
+        return bumped
 
     async def mark_production_done(self, num_consumers: int = 1) -> None:
         """瓶颈3：通知 num_consumers 个并发消费者"生产端封板"。

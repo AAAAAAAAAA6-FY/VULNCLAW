@@ -4,7 +4,7 @@
 
 """P0-2 工具输出信任边界（Tool Output Trust Envelope）。
 
-外部工具（nuclei/ffuf/sqlmap/gospider……）与远程数据源的原始输出是不可信数据：
+外部工具（nuclei/ffuf/sqlmap/katana……）与远程数据源的原始输出是不可信数据：
 内容可能被目标站点的网页/响应诱导（prompt injection / 指令隐藏），
 直接拼进 LLM 上下文可能让 Agent 偏离任务或被外部数据"篡改意图"。
 

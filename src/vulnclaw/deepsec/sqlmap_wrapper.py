@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional
 import aiohttp
 
 from vulnclaw.core.logger import audit_suppressed, logger
-from vulnclaw.core.settings import settings
+from vulnclaw.core.settings import PROJECT_CACHE_DIR, settings
 from vulnclaw.core.utils import get_tool_path, kill_subprocess_on_timeout
 from urllib.parse import urlparse
 
@@ -626,11 +626,27 @@ class SQLMapWrapper:
 
         logger.info(f"💉 [SQLMap] CLI 模式开始提取: {url} param={parameter}")
 
+        # 2026-10-18：sqlmap 的 home 目录在 Windows 上解析为 %LOCALAPPDATA%\\sqlmap
+        # （thirdparty/sqlmap/lib/core/common.py:1612-1622），而 pytest 的 conftest 会把
+        # HOME/USERPROFILE 钉到 _runtime_cache/tools ⇒ home 不可建 ⇒ _createHomeDirectories
+        # （thirdparty/sqlmap/lib/core/option.py:1727）回退 tempfile.mkdtemp(prefix=
+        # "sqlmaphistory"/"sqlmapoutput") 落在 cwd ⇒ 仓库根被撒上百个随机空目录。
+        # 修法：显式给子进程一份 env，把 home 指到 _runtime_cache 下可写目录。
+        _sub_env = None
+        try:
+            _home_abs = os.path.abspath(os.path.join(PROJECT_CACHE_DIR, "tmp", "sqlmap_home"))
+            os.makedirs(_home_abs, exist_ok=True)
+            _sub_env = dict(os.environ)
+            for _k in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
+                _sub_env[_k] = _home_abs
+        except Exception:  # noqa: BLE001 - home 准备失败不阻断提取
+            _sub_env = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **({"env": _sub_env} if _sub_env else {}),
             )
             stdout, stderr = await asyncio.wait_for(
                 process.communicate(), timeout=self.timeout

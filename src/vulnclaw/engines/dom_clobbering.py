@@ -103,7 +103,7 @@ class DOMClobberingEngine(BaseEngine):
                     "url": target,
                     "type": "DOM Clobbering(危险名覆盖)",
                     "severity": "Medium",
-                    "ai_verdict": "中",
+                    "engine_confidence": "中",
                     "confidence": "medium",
                     "evidence": (
                         f"DOM Clobbering(危险名覆盖) — 检测到 {len(dangerous_hits)} 个元素 id/name 与 JS 全局变量同名，"
@@ -122,7 +122,7 @@ class DOMClobberingEngine(BaseEngine):
                     "url": target,
                     "type": "DOM Clobbering(javascript: URL 注入)",
                     "severity": "High",
-                    "ai_verdict": "高",
+                    "engine_confidence": "高",
                     "confidence": "high",
                     "evidence": (
                         f"检测到 {len(href_hits)} 个元素 href/action 含 javascript: URL；"

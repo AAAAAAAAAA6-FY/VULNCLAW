@@ -259,7 +259,21 @@ def collect_candidates(repo_path: str, config: Optional[StaticAuditConfig] = Non
         for frag in (_git_run(repo_path, "ls-files", "--others", "--exclude-standard") or "").splitlines():
             src.add(frag)
         if src:
-            names = sorted(v for v in src)
+            # 2026-10-18：git 结果必须先过「该 repo 下真实存在」校验再采用。
+            # 为什么（实测红）：repo_path 常常只是 git **外层仓库**里的一个子目录
+            # （如 pytest tmp 落在仓库内 _runtime_cache/tmp/...，或被审计的子项目目录）。
+            # `git diff --name-only` 没有显式 repo 根时会命中外层仓库，返回的相对路径
+            # （src/...、tests/...）指向**外层**仓库的文件——在 repo_path 下 isfile 全 False。
+            # 原实现只判 src 非空就采用，候选全被过滤成空集，walk fallback 永不触发；
+            # 下游预算估算 tokens=0，永不截断（test_walk_fallback_filters /
+            # test_budget_truncation_drops_low_priority 两条因此红）。
+            # 语义：git 输出对**这个** repo 无效 = git 不可用，回退全量 walk
+            # （与「无 git/无变更」同一 fallback 语义，不放宽任何守卫）。
+            valid = sorted(
+                v for v in src
+                if os.path.isfile(os.path.join(repo_path, v)) and _is_source_file(v)
+            )
+            names = valid if valid else sorted(_walk_source_files(repo_path, cfg))
         else:
             names = sorted(_walk_source_files(repo_path, cfg))  # 无 git/无变更 -> 全量
     else:

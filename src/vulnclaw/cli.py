@@ -202,13 +202,54 @@ def _run_mcp(args) -> int:
 
 
 def _run_tools(args) -> int:
-    """tools 子命令分发：status / verify / audit"""
+    """tools 子命令分发：status / verify / audit / evidence"""
     import json
 
     from vulnclaw.core.tool_governance import get_governance
 
     gov = get_governance()
     action = getattr(args, "tools_command", "status")
+    if action == "evidence":
+        # P3-④ 证据 Merkle 的**独立核验入口**（2026-10-15 接线）：
+        # 此前 `verify_evidence_chain` 零生产调用方，报告顶层的 evidence_root
+        # 只能生成、无人能独立核验 ⇒ 一个可随便改却没人验的完整性字段审计价值≈0。
+        #
+        # ⚠️ 判据**只认报告顶层 `evidence_root`**：finding 级同名键
+        # `evidence_chain`（phases_report.py:268 产出的字符串列表）是同名不同物，
+        # 绝不能当判据 —— verify_evidence_chain 内部已按此实现（evidence_merkle.py:119）。
+        from pathlib import Path
+
+        from vulnclaw.core.evidence_merkle import verify_evidence_chain
+
+        _p = Path(str(getattr(args, "report", "") or ""))
+        if not _p.is_file():
+            print(json.dumps({"ok": False, "reason": f"报告文件不存在: {_p}"},
+                             ensure_ascii=False, indent=2))
+            return 2
+        try:
+            _loaded = json.loads(_p.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001 - 坏输入必须干净 rc=2，不容忍裸 traceback
+            print(json.dumps({"ok": False, "reason": f"报告解析失败: {exc}"},
+                             ensure_ascii=False, indent=2))
+            return 2
+        # 非 dict 顶层（数组/标量）不得让 (report or {}).get(...) 抛 AttributeError
+        _rep = _loaded if isinstance(_loaded, dict) else {}
+        _chain = _rep.get("evidence_chain")
+        _chain = _chain if isinstance(_chain, dict) else {}
+        try:
+            _count = int(_chain.get("count") or 0)
+        except (TypeError, ValueError):
+            _count = 0
+        _ok, _reason = verify_evidence_chain(_rep)
+        print(json.dumps({
+            "ok": _ok,
+            "reason": _reason,
+            "report": str(_p),
+            "evidence_root": str(_rep.get("evidence_root") or ""),
+            "algo": str(_chain.get("algo") or ""),
+            "count": _count,
+        }, ensure_ascii=False, indent=2))
+        return 0 if _ok else 2
     if action == "verify":
         results = gov.verify_all()
         print(json.dumps(results, ensure_ascii=False, indent=2))
@@ -220,6 +261,159 @@ def _run_tools(args) -> int:
         return 0
     print(json.dumps(gov.status_snapshot(), ensure_ascii=False, indent=2))
     return 0
+
+
+
+# ============================================================
+# 签名授权书（外部评审缺口 ④，2026-10-16）
+#   `授权` 此前只有**提示词层声明**（ai/core.py:726 / ai/prompt_registry.py:1785
+#   的「已获得目标属主书面授权」）—— 那是给模型看的文案，不是可校验的凭据。
+#   本节把它接到**真实执行点**：`vulnclaw authz verify|sign` 与扫描前置闸门。
+#   验签实现全在 core/authz_doc.py（HMAC-SHA256，密钥 env AUTHZ_HMAC_KEY）。
+# ============================================================
+
+
+def _looks_like_scan(argv: list) -> bool:
+    """旧风格 argv 是否是一次**扫描**调用（用于决定要不要过授权闸门）。
+
+    只在"看起来会真发请求"时过闸：含 `-t/--target` 或 `-l/--target-list`，
+    且不含只读/离线动作（`--health` / `--code` / `--install` /
+    `--list-plugins` / `--update-plugins`）。
+    判错方向**安全**：判成"不是扫描" ⇒ 不过闸（等价旧行为）；判成"是扫描" ⇒
+    过闸，而闸门在 AUTHZ_REQUIRE 为假时立即放行，故不会误伤。
+    """
+    args = [str(a) for a in (argv or [])]
+    if not any(a in ("-t", "--target", "-l", "--target-list") for a in args):
+        return False
+    return not any(a in ("--health", "--code", "--install", "--list-plugins",
+                         "--update-plugins", "--help", "-h") for a in args)
+
+
+def _extract_target(argv: list) -> str:
+    """从旧风格 argv 里取第一个 `-t/--target` 的值（取不到返回空串）。"""
+    args = [str(a) for a in (argv or [])]
+    for i, a in enumerate(args):
+        if a in ("-t", "--target") and i + 1 < len(args):
+            return args[i + 1]
+        if a.startswith("--target="):
+            return a.split("=", 1)[1]
+    return ""
+
+
+def _authz_scan_gate(target: str) -> None:
+    """**扫描开始前**的授权闸门（fail-closed）。`settings.authz_require` 为假 ⇒ 立即返回。
+
+    真值判定沿用全仓既有口径：`authz_require` 是 pydantic bool（env `AUTHZ_REQUIRE`
+    经 pydantic 解析，`1/true/yes/on` 均为真），故这里直接按布尔用，不再自造真值解析。
+
+    通过时：把授权书的 targets 作为**该次扫描的范围来源**并打一条 INFO；
+    `settings.allowed_scope` 为空时同步写入（授权书即范围声明），
+    非空时**不覆盖**用户的显式配置，只报告并检查目标是否落在授权范围内。
+    失败时：明确报错并 `sys.exit(2)`（拒绝执行），绝不静默放行。
+    """
+    try:
+        from vulnclaw.config.settings import settings as _st
+    except Exception as exc:  # noqa: BLE001 - 读不到配置 ⇒ fail-closed（不能假设"不需要授权"）
+        print("❌ [授权闸门] 无法读取配置（AUTHZ_REQUIRE 状态未知）⇒ 拒绝执行: %s" % exc,
+              file=sys.stderr)
+        sys.exit(2)
+    if not bool(_st.authz_require):
+        return  # 默认关：零行为变化
+    from vulnclaw.core import authz_doc as _ad
+
+    doc_file = str(_st.authz_doc_file or "").strip()
+    if not doc_file:
+        print("❌ [授权闸门] AUTHZ_REQUIRE 已开启但未配置 AUTHZ_DOC_FILE"
+              "（无授权书 ⇒ 拒绝执行；fail-closed）", file=sys.stderr)
+        sys.exit(2)
+    ok, reason, doc = _ad.load_and_verify(doc_file)
+    if not ok:
+        print("❌ [授权闸门] 授权书校验失败 ⇒ 拒绝执行扫描：%s\n    文件: %s"
+              % (reason, doc_file), file=sys.stderr)
+        sys.exit(2)
+    entries = _ad.authorization_targets(doc)
+    if not entries:
+        print("❌ [授权闸门] 授权书 targets 为空 ⇒ 不构成任何授权（拒绝执行；fail-closed）",
+              file=sys.stderr)
+        sys.exit(2)
+    tgt = str(target or "").strip()
+    if tgt and not _ad.target_in_authorization(tgt, entries=entries):
+        print("❌ [授权闸门] 目标不在授权书白名单内 ⇒ 拒绝执行\n"
+              "    目标    : %s\n    授权范围: %s" % (tgt, ", ".join(entries)),
+              file=sys.stderr)
+        sys.exit(2)
+    cur_scope = str(_st.allowed_scope or "").strip()
+    if not cur_scope:
+        # 授权书即本次扫描的范围来源：写入 allowed_scope，让既有的 E5 出站白名单
+        # （http_client.url_in_scope / _scope_guard）按**同一份**范围执法。
+        _st.allowed_scope = ",".join(entries)
+        print("ℹ️  [授权闸门] 本次扫描范围来自授权书（ALLOWED_SCOPE 未配置，已按授权书 targets 生效）: "
+              "%s" % ", ".join(entries))
+    else:
+        print("ℹ️  [授权闸门] 本次扫描范围来自授权书校验（ALLOWED_SCOPE 已显式配置，不覆盖）: "
+              "目标 %s 命中授权范围 %s" % (tgt or "-", ", ".join(entries)))
+
+
+def _run_authz(args) -> int:
+    """authz 子命令分发：verify / sign。
+
+    契约：stdout 只承载 JSON（供管道消费），人读信息走 stderr；
+    `(ok, reason)` 二元语义与既有 verify 子命令一致（rc=0 通过 / rc=2 失败）。
+    """
+    import json
+
+    from vulnclaw.core import authz_doc as _ad
+
+    action = getattr(args, "authz_command", "")
+    if action == "verify":
+        path = str(getattr(args, "file", "") or "").strip()
+        if not path:
+            from vulnclaw.config.settings import settings as _st
+
+            path = str(_st.authz_doc_file or "").strip()
+        if path:
+            ok, reason, doc = _ad.load_and_verify(path)
+        else:
+            ok, reason, doc = False, "未提供授权书路径（--file 或 AUTHZ_DOC_FILE）", None
+        payload = {"ok": bool(ok), "reason": reason, "file": path}
+        if doc is not None:
+            payload.update(_ad.summary(doc))
+            payload["targets_normalized"] = _ad.authorization_targets(doc)
+            vok, vreason = _ad.check_validity(doc)
+            payload["validity_ok"] = bool(vok)
+            payload["validity_reason"] = vreason
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if ok else 2
+    if action == "sign":
+        key = _ad.key_from_env()
+        if not key:
+            print("❌ 未配置 HMAC 密钥（环境变量 %s）⇒ 无法签发（fail-closed）" % _ad.KEY_ENV,
+                  file=sys.stderr)
+            return 2
+        targets = str(getattr(args, "targets", "") or "").strip()
+        if not targets:
+            print("❌ 缺少 --targets（逗号分隔的域名 / CIDR 列表）", file=sys.stderr)
+            return 2
+        doc = _ad.build_document(
+            issuer=str(getattr(args, "issuer", "") or ""),
+            subject=str(getattr(args, "subject", "") or ""),
+            targets=targets,
+            days=int(getattr(args, "days", 30) or 30),
+            not_before=str(getattr(args, "not_before", "") or ""),
+        )
+        signed = _ad.sign_document(doc, key)
+        out_path = str(getattr(args, "out", "") or "").strip()
+        text = json.dumps(signed, ensure_ascii=False, indent=2, sort_keys=True)
+        if out_path:
+            from pathlib import Path
+
+            Path(out_path).write_text(text + "\n", encoding="utf-8", newline="\n")
+            print("ℹ️  已签发授权书: %s" % out_path, file=sys.stderr)
+        print(text)
+        return 0
+    print("用法: vulnclaw authz verify --file <path> | vulnclaw authz sign --targets <list>",
+          file=sys.stderr)
+    return 2
 
 
 def _run_interop(args) -> int:
@@ -297,6 +491,208 @@ def _run_interop(args) -> int:
     return 2
 
 
+
+
+def _run_disclosure(args) -> int:
+    """disclosure 子命令分发：models / retention / sovereignty / feed-qa。
+
+    这四个动作对应的规范文档在 docs/ 下（MODEL_DISCLOSURE.md / DATA_RETENTION.md /
+    DATA_SOVEREIGNTY.md），但文档里的表格不是手抄的：本命令打印的 JSON 就是同一份
+    代码实时读 settings 与运行时目录得到的结构 —— 改配置后重跑即可自证文档是否过期。
+
+    契约沿用 interop：stdout 只承载 JSON（供管道 / 评审归档消费），人读摘要走 stderr；
+    参数错误 rc=2 + 单行中文 stderr，**绝不容忍裸 traceback**。
+    """
+    import json
+
+    action = getattr(args, "disclosure_command", "")
+
+    def _emit(obj) -> None:
+        print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
+
+    def _read_json(path: str):
+        if not os.path.isfile(path):
+            print("输入文件不存在: {}".format(path), file=sys.stderr)
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as _fh:
+                return json.load(_fh)
+        except (OSError, ValueError) as exc:
+            print("输入文件不是合法 JSON: {}".format(exc), file=sys.stderr)
+            return None
+
+    def _write_json(path: str, obj) -> None:
+        # 先写 .tmp 再 os.replace：凭证文件被读到半截会让人误判成「篡改」
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as _fh:
+                _fh.write(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
+            os.replace(tmp, path)
+        except OSError as exc:
+            print("凭证写入失败: {}".format(exc), file=sys.stderr)
+            return False
+        return True
+
+    if action == "models":
+        from vulnclaw.core.model_disclosure import (
+            build_attestation_receipt,
+            foundation_model_disclosure,
+            re_attestation,
+        )
+
+        current = foundation_model_disclosure()
+        if not args.attest:
+            _emit(current)
+            return 0
+        previous = _read_json(args.attest)
+        if previous is None:
+            return 2
+        att = re_attestation(previous, current)
+        _emit(att)
+        if args.receipt:
+            receipt = build_attestation_receipt(
+                previous, current, att, secret=args.secret or "")
+            if not _write_json(args.receipt, receipt):
+                return 2
+            print("已写出再证明凭证: {}".format(args.receipt), file=sys.stderr)
+        if att["material"] and args.fail_on_material:
+            print("基座模型发生实质变更，需人工重新评审", file=sys.stderr)
+            return 1
+        return 0
+
+    if action == "retention":
+        from vulnclaw.core.data_retention import (
+            compact_with_receipt,
+            retention_policy,
+            runtime_inventory,
+        )
+
+        if args.compact:
+            result = compact_with_receipt(
+                receipt_path=args.receipt,
+                dry_run=args.dry_run,
+                secret=args.secret or "",
+            )
+            _emit(result)
+            print("待清理文件 {} 个（dry_run={}）".format(
+                result["doomed_file_count"], result["dry_run"]), file=sys.stderr)
+            return 0
+        policy = retention_policy()
+        if args.inventory:
+            # stdout 只承载**一份**机器可读载荷（管道消费约定），所以盘点结果
+            # 合并进同一份 JSON，而不是连续打两个 JSON 文档。
+            policy["inventory"] = runtime_inventory()
+        _emit(policy)
+        return 0
+
+    if action == "sovereignty":
+        from vulnclaw.core.data_sovereignty import residency_posture
+
+        _emit(residency_posture())
+        return 0
+
+    if action == "feed-qa":
+        from vulnclaw.core.data.cve_index_builder import feed_qa_report
+
+        report = feed_qa_report(index_dir=args.index_dir or None)
+        _emit(report)
+        if report["ok"]:
+            print("情报索引质量通过".format(), file=sys.stderr)
+            return 0
+        print("情报索引质量不通过: {}".format("; ".join(report["reasons"])),
+              file=sys.stderr)
+        return 1 if args.strict else 0
+
+    return 2
+
+
+def _run_ledger(args) -> int:
+    """ledger 子命令分发：verify / show / stats。
+
+    2026-10-20：把 `core/policy_ledger.py` 的**验**面接到 CLI —— 此前 4 个生产写口
+    （danger_guard / http_client ×3 / mcp_server）只往台账里写，而 verify_ledger /
+    read_decisions / ledger_stats 仅被测试调用，即「写了但没人能独立验」，hash 链的
+    审计价值≈0。本命令就是那个独立验收入口（与 tools evidence 同一思路）。
+
+    退出码（fail-closed 门禁语义，CI/脚本可据此分支）：
+      0 = 通过（含「从未出账」的真空一致，见下）
+      1 = 台账存在且校验失败（被改 / 断链 / 非法 JSON / 验不了）—— 唯一的真失败
+      2 = 参数错误或动作未知
+
+    「台账不存在」（当前段与全部前代都没有 ⇒ 本机从未做出过任何被记录的判定）判定为
+    **rc=0**，理由：它不是「被篡改」，而是「无内容可篡改」；若因此 rc=1，任何把
+    `scan && ledger verify` 串起来的普通脚本都会在全新部署上平白失败。stderr 仍显式
+    打印「未出账」提示，JSON 里的 exists/never_written 才是事实来源；需要「必须存在」
+    的严格门禁加 `--require-existing`，此时缺失即 rc=1。
+    """
+    import json
+
+    action = getattr(args, "ledger_command", "") or "verify"
+    path = getattr(args, "path", "") or None
+
+    def _emit(obj) -> None:
+        print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
+
+    if action == "verify":
+        from vulnclaw.core.policy_ledger import ledger_stats, verify_ledger
+
+        ok, reason = verify_ledger(path)
+        st = ledger_stats(path)
+        # exists 只看当前段；「当前段缺失但前代还在」是刚轮转或被删的异常，
+        # 交给 verify_ledger 的链锚判定（首行 prev 对不上锚）去解释，这里不重复。
+        never_written = (not st.get("exists")) and not st.get("generations")
+        payload = {
+            "ok": bool(ok),
+            "reason": str(reason),
+            "path": str(st.get("path") or ""),
+            "exists": bool(st.get("exists")),
+            "rows": st.get("rows"),
+            "bytes": st.get("bytes"),
+            "generations": st.get("generations"),
+            "anchor": str(st.get("anchor") or ""),
+            "rotated": bool(st.get("rotated")),
+            "never_written": bool(never_written),
+        }
+        _emit(payload)
+        if ok:
+            print("策略台账校验通过：{}（{} 条判定 / {} 代）".format(
+                payload["path"], payload["rows"], payload["generations"]), file=sys.stderr)
+            return 0
+        if never_written and not getattr(args, "require_existing", False):
+            print("台账尚未出账（从未记录过判定）：{}；按真空一致通过，"
+                  "需要「必须存在」的门禁请加 --require-existing".format(payload["path"]),
+                  file=sys.stderr)
+            return 0
+        print("策略台账校验失败: {}".format(reason), file=sys.stderr)
+        return 1
+
+    if action == "show":
+        from vulnclaw.core.policy_ledger import read_decisions
+
+        raw_limit = getattr(args, "limit", 50)
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            print("--limit 必须是整数: {}".format(raw_limit), file=sys.stderr)
+            return 2
+        if limit <= 0:
+            print("--limit 必须为正整数: {}".format(limit), file=sys.stderr)
+            return 2
+        rows = read_decisions(limit=limit, path=path)
+        _emit({"path": str(path or ""), "limit": limit,
+               "count": len(rows), "decisions": rows})
+        return 0
+
+    if action == "stats":
+        from vulnclaw.core.policy_ledger import ledger_stats
+
+        _emit(ledger_stats(path))
+        return 0
+
+    print("未知的 ledger 动作: {}".format(action), file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -307,8 +703,14 @@ def main(argv: list[str] | None = None) -> None:
         # P1-3: python scan.py resume --scan-id xxx -> 转发为 --resume --scan-id xxx
         _run_scan_main(["--resume", *argv[1:]])
         return
-    elif argv[0] not in ("scan", "code", "health", "mcp", "setup", "verify", "tools", "bandit-report", "bandit-train", "archive", "flywheel", "baseline", "interop", "autofix"):
+    elif argv[0] not in ("scan", "code", "health", "mcp", "setup", "verify", "tools", "bandit-report", "bandit-train", "archive", "flywheel", "baseline", "interop", "autofix", "authz", "disclosure", "ledger"):
         # 兼容模式：非子命令 -> 旧 scan.py 风格直接转发（保留全量旧参数行为）
+        # 2026-10-16（外部评审缺口 ④）：旧风格同样是**发起扫描**的入口，授权闸门
+        # 不能只在子命令路径上生效（否则一条 python scan.py -t X 就绕过去了）。
+        # 仅在 argv 看起来是扫描时才过闸；AUTHZ_REQUIRE 默认关 ⇒ 闸门立即返回，
+        # 不读文件、不 import ⇒ 零行为变化。
+        if _looks_like_scan(argv):
+            _authz_scan_gate(_extract_target(argv))
         _run_scan_main(argv)
         return
 
@@ -677,7 +1079,8 @@ def main(argv: list[str] | None = None) -> None:
         help="工具治理：目录/健康/完整性/调用审计",
         description="平台第六层能力：受管工具目录（版本钉定）+ 供应链完整性（SHA256 抽检/隔离）"
                     "+ 健康降级（坏工具自动绕过）+ 全量调用审计（tool_usage.jsonl + 治理事件哈希链）。",
-        epilog="示例:\n  vulnclaw tools status\n  vulnclaw tools verify\n  vulnclaw tools audit",
+        epilog="示例:\n  vulnclaw tools status\n  vulnclaw tools verify\n  vulnclaw tools audit\n"
+               "  vulnclaw tools evidence --report report_x.json",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     tools_sub = tools_parser.add_subparsers(dest="tools_command", required=True)
@@ -692,6 +1095,17 @@ def main(argv: list[str] | None = None) -> None:
     tools_sub.add_parser(
         "audit",
         help="查看调用审计尾部 + 健康状态 + 治理事件链根",
+    )
+    _evidence_parser = tools_sub.add_parser(
+        "evidence",
+        help="核验扫描报告的证据 Merkle 根（报告被改动即失败，rc=0 一致 / rc=2 不一致）",
+        description="独立核验 report_*.json 顶层的 evidence_root 是否与当前内容一致。\n"
+                    "只读报告顶层 evidence_root；不依赖本平台的审计收据链（另一条链）。",
+        epilog="示例:\n  vulnclaw tools evidence --report _runtime_cache/report_x.json",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    _evidence_parser.add_argument(
+        "--report", required=True, help="report_*.json 路径（扫描产出的 JSON 报告）",
     )
 
     bandit_report_parser = subparsers.add_parser(
@@ -790,9 +1204,177 @@ def main(argv: list[str] | None = None) -> None:
     iop_export.add_argument("fmt", help="输出格式（jsonl/vulnclaw_json/csv/sarif/nuclei_jsonl/burp_xml/markdown）")
     iop_export.add_argument("file", help="输入统一 JSONL 文件路径（- 表 stdin）")
 
+    authz_parser = subparsers.add_parser(
+        "authz",
+        help="签名授权书：验签 / 自签（把「授权」从提示词文案升级为可验证凭据）",
+        description="Signed Authorization：对授权书（JSON + HMAC-SHA256 签名）做验签与自签。\n"
+                    "授权书声明 issuer / subject / targets（域名 / CIDR 白名单）/ 有效期。\n"
+                    "AUTHZ_REQUIRE=1 时，扫描开始前必须校验通过才放行（fail-closed）。",
+        epilog="示例:\n"
+               "  vulnclaw authz verify --file authz.json\n"
+               "  vulnclaw authz sign --targets example.com,10.0.0.0/8 --out authz.json\n"
+               "  AUTHZ_REQUIRE=1 AUTHZ_DOC_FILE=authz.json vulnclaw scan -t https://example.com",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    authz_sub = authz_parser.add_subparsers(dest="authz_command", required=True)
+    _authz_verify = authz_sub.add_parser(
+        "verify", help="验签 + 有效期检查 + 打印 targets 摘要（rc=0 通过 / rc=2 失败）",
+    )
+    _authz_verify.add_argument(
+        "--file", default="", help="授权书 JSON 路径（缺省读 AUTHZ_DOC_FILE）",
+    )
+    _authz_sign = authz_sub.add_parser(
+        "sign", help="用环境变量 AUTHZ_HMAC_KEY 签发一份授权书（运维 / 测试自签）",
+    )
+    _authz_sign.add_argument(
+        "--targets", required=True,
+        help="目标白名单（逗号分隔：域名 / *.通配域 / CIDR / 精确 IP）",
+    )
+    _authz_sign.add_argument("--issuer", default="", help="签发方（授权方 / 客户 / 项目属主）")
+    _authz_sign.add_argument("--subject", default="", help="被授权方（执行扫描的主体）")
+    _authz_sign.add_argument("--days", type=int, default=30, help="有效期天数（默认 30）")
+    _authz_sign.add_argument(
+        "--not-before", dest="not_before", default="", help="生效时刻（ISO8601，缺省=现在）",
+    )
+    _authz_sign.add_argument("--out", default="", help="把授权书写入该路径（缺省只打印到 stdout）")
+
+
+    # 2026-10-18（APTS TP 域落地）：disclosure —— 披露/保留/主权/情报质量四类自证入口。
+    # 每个动作只读配置与运行时目录，输出 JSON 供评审归档；变更类动作（--attest /
+    # --compact）另给凭证落盘入口，使「披露过」本身可核验，而不只停留在文档声明。
+    disclosure_parser = subparsers.add_parser(
+        "disclosure",
+        help="披露与保留自证：基座模型披露 / 数据保留策略 / 出网与主权 / 情报质量",
+        description="Disclosure & retention self-evidence（APTS TP 域）。" + "\n"
+                    + "models: 打印当前基座模型披露记录（provider / 模型池 / 任务路由 / 降级阶梯 / 能力基线），" + "\n"
+                    + "        可与上一版记录做再证明（--attest），差异属实质变更时 rc=1。" + "\n"
+                    + "retention: 打印 _runtime_cache 各类产物的保留期与清理入口；--compact 真正执行无损合并归档。" + "\n"
+                    + "sovereignty: 盘点所有出网面（模型推理 / 情报同步 / OOB / 告警 / 指标）与法域归类，如实报告数据驻留现状。" + "\n"
+                    + "feed-qa: 情报索引质量门（条数 / 重复率 / 组件可抽率 / 严重度分布 / 索引新鲜度）。",
+        epilog="示例:" + "\n"
+               "  vulnclaw disclosure models" + "\n"
+               "  vulnclaw disclosure models --attest prev.json --receipt att.json --fail-on-material" + "\n"
+               "  vulnclaw disclosure retention" + "\n"
+               "  vulnclaw disclosure retention --compact --dry-run" + "\n"
+               "  vulnclaw disclosure sovereignty" + "\n"
+               "  vulnclaw disclosure feed-qa --strict",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    disclosure_sub = disclosure_parser.add_subparsers(dest="disclosure_command", required=True)
+
+    _disc_models = disclosure_sub.add_parser(
+        "models", help="基座模型披露记录；--attest 与上一版对比并可落再证明凭证",
+    )
+    _disc_models.add_argument(
+        "--attest", default="",
+        help="上一版披露 JSON 路径（先存档再改配置，用它对比出改了什么）",
+    )
+    _disc_models.add_argument(
+        "--receipt", default="",
+        help="再证明凭证输出路径（hash chain，可选 HMAC 签名）",
+    )
+    _disc_models.add_argument(
+        "--secret", default="", help="凭证 HMAC 密钥（默认不签名）",
+    )
+    _disc_models.add_argument(
+        "--fail-on-material", dest="fail_on_material", action="store_true",
+        help="检测到实质变更时 rc=1（供 CI 卡门禁）",
+    )
+
+    _disc_ret = disclosure_sub.add_parser(
+        "retention",
+        help="数据保留策略与清理入口；--compact 执行无损合并归档（可先建销毁凭证）",
+    )
+    _disc_ret.add_argument(
+        "--compact", action="store_true",
+        help="真正执行 compact_runtime_artifacts（缺省只打印策略，不动文件）",
+    )
+    _disc_ret.add_argument(
+        "--dry-run", dest="dry_run", action="store_true",
+        help="与 --compact 连用：只报待清理清单，不删任何文件",
+    )
+    _disc_ret.add_argument(
+        "--inventory", dest="inventory", action="store_true",
+        help="附带 _runtime_cache 现状盘点（按目录统计冷/热文件）",
+    )
+    _disc_ret.add_argument(
+        "--receipt", default="", help="销毁凭证输出路径（--compact 时先建链再删）",
+    )
+    _disc_ret.add_argument(
+        "--secret", default="", help="凭证 HMAC 密钥（默认不签名）",
+    )
+
+    disclosure_sub.add_parser(
+        "sovereignty", help="出网面与数据驻留现状盘点（不给合规结论，只给事实与收口手段）",
+    )
+
+    _disc_feed = disclosure_sub.add_parser(
+        "feed-qa", help="情报索引质量门（--strict 时不合格 rc=1）",
+    )
+    _disc_feed.add_argument(
+        "--index-dir", dest="index_dir", default="", help="索引目录（缺省用内置路径）",
+    )
+    _disc_feed.add_argument(
+        "--strict", action="store_true", help="不合格时 rc=1（缺省只报告不阻断）",
+    )
+
+    # 2026-10-20：ledger —— 策略判定台账的「验」入口。写口已有 4 处（danger_guard /
+    # http_client ×3 / mcp_server），验口此前只出现在测试里 ⇒ 台账只写不验，
+    # 一个可随便改却没人验的 hash 链审计价值≈0。默认动作即 verify。
+    ledger_parser = subparsers.add_parser(
+        "ledger",
+        help="策略判定台账：verify（默认，验 hash 链）/ show（读最近判定）/ stats（概况）",
+        description="Policy ledger self-verification（写→验闭环）。"
+                    "台账记录每一次 allow/deny 判定（scope / egress / ssrf / danger / "
+                    "compliance / budget / kill），append-only 且逐行 hash 串链；"
+                    "本命令提供独立核验入口。\n"
+                    "verify: 重算每行哈希并沿 prev 链 + seq 连续性校验（覆盖全部前代）。"
+                    "一致 rc=0；被改 / 断链 rc=1；从不出账按真空一致 rc=0"
+                    "（--require-existing 可改为 rc=1）。\n"
+                    "show:   打印最近 N 条判定（默认 50，跨代、老→新）。\n"
+                    "stats:  打印路径 / 行数 / 字节 / 前代数 / 链锚概况。",
+        epilog="示例:\n"
+               "  vulnclaw ledger verify\n"
+               "  vulnclaw ledger verify --require-existing   # CI 门禁：没台账也算失败\n"
+               "  vulnclaw ledger show --limit 20\n"
+               "  vulnclaw ledger stats\n"
+               "  vulnclaw ledger verify --path ./_runtime_cache/audit/policy_ledger.jsonl",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    # 不设 required=True：裸 `scan.py ledger` 等价于 verify，与 getattr 默认动作一致。
+    ledger_sub = ledger_parser.add_subparsers(dest="ledger_command")
+
+    _led_verify = ledger_sub.add_parser(
+        "verify", help="核验台账 hash 链（默认动作）",
+    )
+    _led_verify.add_argument(
+        "--path", default="",
+        help="台账路径覆盖（缺省 _runtime_cache/audit/policy_ledger.jsonl）",
+    )
+    _led_verify.add_argument(
+        "--require-existing", dest="require_existing", action="store_true",
+        help="台账不存在时也判失败（rc=1）；缺省按真空一致 rc=0",
+    )
+
+    _led_show = ledger_sub.add_parser("show", help="打印最近 N 条判定")
+    _led_show.add_argument("--limit", type=int, default=50, help="显示条数，默认 50")
+    _led_show.add_argument(
+        "--path", default="", help="台账路径覆盖（缺省内置路径）",
+    )
+
+    _led_stats = ledger_sub.add_parser("stats", help="台账概况（路径/行数/前代数/链锚）")
+    _led_stats.add_argument(
+        "--path", default="", help="台账路径覆盖（缺省内置路径）",
+    )
+
     args = parser.parse_args(argv)
 
+
     if args.command == "scan":
+        # 2026-10-16（外部评审缺口 ④）：**扫描开始前**的授权闸门。
+        # AUTHZ_REQUIRE 为假（默认）⇒ 立即返回，不读文件、不 import ⇒ 零行为变化；
+        # 为真 ⇒ 缺授权书 / 验签失败 / 目标越界一律 sys.exit(2)（fail-closed）。
+        _authz_scan_gate(str(getattr(args, "target", "") or ""))
         fwd = ["-t", args.target,
                "--initial-qps", str(args.initial_qps),
                "--max-tasks", str(args.max_tasks)]
@@ -960,5 +1542,11 @@ def main(argv: list[str] | None = None) -> None:
         else:
             print(_bl.diff_summary_text(_diff))
         sys.exit(1 if _bl.diff_has_changes(_diff) else 0)
+    elif args.command == "authz":
+        sys.exit(_run_authz(args))
     elif args.command == "interop":
         sys.exit(_run_interop(args))
+    elif args.command == "disclosure":
+        sys.exit(_run_disclosure(args))
+    elif args.command == "ledger":
+        sys.exit(_run_ledger(args))

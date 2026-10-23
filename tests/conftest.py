@@ -6,6 +6,52 @@ os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 os.environ.setdefault("PYTHONPYCACHEPREFIX", "")
 # 2. Nuclei/uncover HOME 垃圾重定向
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 2b. tempfile 落点钉死（2026-10-15）：本机 `%TEMP%` 对 Python 子进程不可写
+#     （实测 `PermissionError [Errno 13]`；同一目录从 pwsh 可写 ⇒ 是该子进程令牌的
+#     属性，不是目录 ACL）⇒ `tempfile` 逐候选目录探测全部失败后**回退到 CWD**，而
+#     CWD 就是仓库根。项目代码侧已在 `config/settings.py` 钉死 `tempfile.tempdir`，
+#     但 **pytest 自身的全局捕获**（`_pytest/capture.py:493` 的 `NamedTemporaryFile`）
+#     在 conftest 之后、任何项目 import 之前就可能建文件 ⇒ 根目录残留 `tmp*`
+#     （实测 `stray = ['tmp4h0mhmt4', 'tmpalha8g54']`）。必须在**本文件最顶部**再钉一次。
+_TMP_FALLBACK = os.path.join(PROJECT_ROOT, "_runtime_cache", "tmp")
+try:
+    os.makedirs(_TMP_FALLBACK, exist_ok=True)
+    import tempfile as _tempfile  # noqa: E402 - 必须尽早生效，不能等到文件末尾
+    _tempfile.tempdir = _TMP_FALLBACK
+except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    pass
+# 2c. 同一落点也要过继给**子进程**（2026-10-18）
+#     为什么 2b 不够：`tempfile.tempdir` 是**本进程的 Python 属性**，`subprocess` /
+#     `os.exec*` 起的子进程**只继承环境变量**、不继承 Python 属性 ⇒ 子进程里
+#     `tempfile` 又回到「逐候选探测 ⇒ 全失败 ⇒ 回退 CWD」，而 CWD 就是仓库根。
+#     凭什么这么判断（本机实证，仓库根执行）：
+#       $ ./venv/Scripts/python.exe -c "import tempfile; print(tempfile.gettempdir())"
+#       C:\Users\39624\Desktop\pentest_platform        # 回退到 CWD，不是临时目录
+#       子进程内实测：TEMP=C:\Users\39624\AppData\Local\Temp  TMP=同上  TMPDIR=None
+#                     gettempdir()            = C:\Users\39624\Desktop\pentest_platform
+#                     NamedTemporaryFile().name = C:\Users\39624\Desktop\pentest_platform\tmpe4vuvyul
+#       （`TEMP`/`TMP` 指向 Python 子进程打不开的目录 ⇒ 候选全废 ⇒ 回退 CWD。全仓
+#        grep `environ["TEMP"]` / `environ["TMPDIR"]` / `setdefault("TMP"...)` 命中 0。）
+#     后果：凡测试 spawn 的子进程（`tests/test_re_static_guard.py` 里以 `cwd=REPO_ROOT`
+#     起的子 pytest、任何 `sys.executable -c ...`）都在**仓库根**留 0 字节 `tmpXXXX`，
+#     同一次会话里就把兄弟用例 `tests/test_layout_guard.py::test_root_is_clean`
+#     （`{p.name for p in ROOT.iterdir()} - ALLOWED_ROOT_ITEMS`）判红。本仓库立场是
+#     「flaky 测试比没有测试更坏，它会训练人忽略红色」⇒ 在**生产者**侧修，不放宽守卫。
+#     同源处理（都是「子进程必须拿到可写 TEMP/TMP/TMPDIR」这一件事）：
+#       `src/vulnclaw/config/settings.py:1789-1813` —— 把 `tempfile.tempdir` 与 `TMP_DIR`
+#         双钉到 `_runtime_cache/tmp`（覆盖本进程的 ~25 个 tempfile 调用点）；
+#       `src/vulnclaw/code/engines/trivy_adapter.py:40` —— 显式用 `settings.TMP_DIR`
+#         覆盖三个变量给 trivy 子进程，否则 trivy 建临时目录失败 ⇒ rc=1 ⇒ 伪装成「0 个发现」。
+#     幂等且顺序安全：这里是**覆盖式赋值**（不能用 `setdefault` —— 既有 `TEMP`/`TMP` 正是
+#     坏值，setdefault 会把它留下），重复 import / 重复运行结果一致；位置紧随 2b、在任何
+#     spawn 之前生效，且**不动**下面 3~6 节既有的 env 设定顺序。
+try:
+    os.makedirs(_TMP_FALLBACK, exist_ok=True)
+except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    pass
+os.environ["TEMP"] = _TMP_FALLBACK
+os.environ["TMP"] = _TMP_FALLBACK
+os.environ["TMPDIR"] = _TMP_FALLBACK
 _RT = os.path.join(PROJECT_ROOT, "_runtime_cache", "tools")
 for _sub in ("", "nuclei", "uncover"):
     try:
@@ -100,3 +146,49 @@ def _reset_global_http_gates():
 
     reset_http_breaker()
     reset_http_budget()
+
+
+# 8. 每个用例前后**保存并还原** core/coverage 的进程级账本单例（2026-10-13）。
+#    `coverage._LEDGER` 是模块级单例（core/coverage.py:290）。任何用例一旦创建账本
+#    （`reset_coverage_ledger()` / `get_coverage_ledger()`），本进程内**所有后续用例**
+#    都会看到它 ⇒ `coverage_verdict()` 从 `None` 变成「账本存在，但可能自陈覆盖不足」。
+#
+#    受害方是 `core/finding_lifecycle.py:_coverage_gate()`（SP10-D2）：它把
+#    `available ∧ complete ∧ clean_claim_allowed` 当作「有资格做否定性断言」的证据，
+#    账本里只要留有一条 `blocked` 行就判 False ⇒ 基线独有项被如实降级成「未确认」，
+#    于是 `tests/test_finding_lifecycle.py` 的三条断言在**全量跑**时红、**单跑**必绿。
+#    实测：`pytest tests/test_ad_enum_guard.py::test_unauthorized_scan_records_blocked
+#    tests/test_finding_lifecycle.py` ⇒ 3 failed；反序 ⇒ 12 passed。
+#
+#    ⚠️ 必须**保存并还原 `_LEDGER` 引用本身**，不能改成调 `reset_coverage_ledger()`：
+#    后者建一本**空**账本（`available=False`），与「账本从未创建」（`None`）不是同一
+#    语义，受害方依旧拿不到证据 ⇒ 三条红照旧。
+#    ⚠️ 也不能只还原一次就以为够：污染源是**一类**（`tests/test_ad_enum_guard.py:1124`、
+#    `tests/test_p3_batch2.py:634/:699` 都只 reset 不还原）⇒ 必须在**每个用例**边界收口。
+@pytest.fixture(autouse=True)
+def _restore_coverage_ledger():
+    from vulnclaw.core import coverage as _cov
+
+    saved = _cov._LEDGER
+    try:
+        yield
+    finally:
+        _cov._LEDGER = saved
+
+# 9. 每个用例把 finding_funnel 账本重定向到临时目录（2026-10-17）。
+#    为什么：orchestrator._funnel_summary 用**相对路径**落盘
+#    (_runtime_cache/metrics/finding_funnel.jsonl)，pytest 一跑就写进生产账本。
+#    实测 1778 行里 1766 行是测试产物（target="" / engine_hits=0）⇒ 生产指标被
+#    淹没，任何"这次优化有没有效"的对比都失去意义。
+#    在此统一重定向，任何会触达 _funnel_summary 的用例都不必各自处理。
+@pytest.fixture(autouse=True)
+def _isolate_funnel_ledger(tmp_path):
+    from vulnclaw.ai.v100 import orchestrator as _orch
+
+    saved = _orch.FUNNEL_LEDGER_PATH
+    _orch.FUNNEL_LEDGER_PATH = str(tmp_path / "finding_funnel.jsonl")
+    try:
+        yield
+    finally:
+        _orch.FUNNEL_LEDGER_PATH = saved
+

@@ -16,7 +16,7 @@ A/B 同构且无私有数据 → 公开资源/SPA 壳排除。机器无法裁决
 from typing import Dict, List, Optional
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
-from vulnclaw.core.biz_oracle.diff_oracle import dual_session_probe, oracle_verdict
+from vulnclaw.core.biz_oracle.diff_oracle import dual_session_probe, oracle_verdict, single_side_probe
 from vulnclaw.core.biz_oracle.identity_matrix import IdentityMatrix
 from vulnclaw.core.cvss import cvss_v31_base
 from vulnclaw.core.logger import logger  # noqa: F401
@@ -49,6 +49,78 @@ class DualSessionOracleEngine(BaseEngine):
         return urlunparse((parsed.scheme, parsed.netloc, parsed.path,
                            parsed.params, urlencode(qs, doseq=True), parsed.fragment))
 
+    # ---------------------------------------------------- 单侧未授权证明
+    async def _single_side_unauthorized(
+        self,
+        endpoint: str,
+        param: str,
+        id_b: str,
+        identities: IdentityMatrix,
+        id_a: Optional[str] = None,
+    ) -> Optional[Dict]:
+        """身份 B（匿名或第二账号）存在但无主登录态时，对候选端点做单侧未授权证明。
+
+        判据（fail-closed，与双身份差分同一标记表 diff_oracle._private_markers）：
+          1) endpoint 是绝对 URL 且参数是 ID 候选；
+          2) B 侧请求成功且正文命中私有标记（email/uuid/ak/…）；
+          3) 公开壳（无任何私有标记）一律返回 None——绝不把公开资源算成漏洞。
+        """
+        # 身份门（2026-10-19 修正）：双身份模式要求 id_b；单侧模式（id_a 缺失 +
+        # can_single_side_probe，ensure_second_identity 返回 None 不设 _role_b）
+        # 改由 can_single_side_probe 担保匿名会话可用——否则单侧候选会被 id_b=None 全拦。
+        _single_side_ok = (not id_a) and bool(getattr(identities, "can_single_side_probe", False))
+        if not (id_b or _single_side_ok) or not str(endpoint or "").startswith(("http://", "https://")):
+            return None
+        if not self.is_id_candidate(param, ""):
+            return None
+        # 复用单侧探针 single_side_probe（同一套 _private_markers 标记表，不造第二套判据）：
+        # 匿名命中私有标记 ⇒ 未授权访问直接证据；未命中/被拦/网络失败 ⇒ fail-closed None。
+        sig = await single_side_probe(endpoint, identities, timeout=10)
+        if not sig.get("ok"):
+            return None
+        marks = sig.get("b_private")
+        if not marks:
+            return None
+        anon = bool(getattr(identities, "anon", False))
+        b_status = sig.get("status")
+        mark_names = ", ".join(sorted(marks))
+        finding = {
+            "url": endpoint,
+            "parameter": param,
+            "value": None,
+            "mutated_value": None,
+            "type": "IDOR/BOLA-未授权访问（匿名可读，单侧证明）",
+            "severity": "High",
+            "title": "未授权访问：无需登录即可读取含私有标记的资源",
+            "description": (
+                f"匿名（未登录）请求 {endpoint} 返回 {b_status}，正文命中私有标记 {mark_names}；"
+                f"未授权访问型 IDOR——匿名可读敏感资源本身即完整证据。"
+                f"无双身份差分（无主登录态），此结论为单侧直接证据，非差分推断。"
+            ),
+            "evidence": (
+                f"单侧证明：匿名会话（oracle_anon，无 Cookie/Authorization）对 {param or '该端点'} 的请求"
+                f"（状态 {b_status}）命中私有标记 {mark_names}；标记表=diff_oracle._private_markers"
+                f"（与双身份差分同一套判据）；无双身份差分（无主登录态）。"
+            ),
+            "remediation": "服务端对该端点强制鉴权与资源属主校验，禁止匿名可见",
+            "recommendation": "关闭匿名读敏感资源路径；如需公开，确保响应不含私有数据",
+            "verification_method": "single_side_unauthorized_probe",
+            "single_side_probe": {
+                "mode": "unauthorized_anonymous",
+                "status": b_status,
+                "markers": marks,
+                "blocked": bool(sig.get("blocked")),
+            },
+        }
+        _cvss_vec = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"
+        finding["cvss"] = _cvss_vec
+        try:
+            finding["cvss_score"] = cvss_v31_base(_cvss_vec)[0]  # 与双身份口径一致
+        except Exception:  # noqa: BLE001 - 评分失败不阻断 finding
+            pass
+        logger.info(f"🔓 [单侧证明] {endpoint} 私有标记 {mark_names}（匿名={anon}）→ 未授权访问")
+        return finding
+
     # ---------------------------------------------------- 差分诊断
     async def check(self, url, param, normal_resp=None, parsed_query="", session=None, **kwargs):
         """通用参数级管线入口：本引擎只跑差分线（diagnose），此处一律 fail-closed 不产出。"""
@@ -66,8 +138,15 @@ class DualSessionOracleEngine(BaseEngine):
         """对单个候选端点做完整差分诊断。返回 finding 或 None（fail-closed）。"""
         id_a = identities.identity_a
         id_b = identities.identity_b
+
         if not id_a or not id_b:
-            return None
+            # 单侧未授权证明路径（2026-10-19）：无主登录态（role_a=None）但拿到身份 B
+            # （含匿名兜底 oracle_anon）时，双身份差分的 A 侧确实不存在；然而**匿名即可读到
+            # 私有标记资源**本身就是直接证据（未授权访问），不需要受害登录态。沿用既有
+            # b_private 标记表（diff_oracle._private_markers，与双身份差分同一套判据），
+            # 命中才产出、否则 fail-closed 返回 None——不猜测、不把公开资源算漏洞。
+            return await self._single_side_unauthorized(endpoint, param, id_b, identities, id_a=id_a)
+
         if not self.is_id_candidate(param, own_value):
             return None
         if not str(endpoint or "").startswith(("http://", "https://")):
@@ -133,7 +212,7 @@ class DualSessionOracleEngine(BaseEngine):
             ),
             "remediation": "服务端按资源属主对每个对象做 ACL/属主断言，禁止仅依赖前端隐藏或不可枚举性",
             "recommendation": "对 id 类参数做属主校验；改用不可预测对象引用（UUId/带签名的引用）；记录两次身份的访问审计",
-            "ai_verdict": "待验证",
+            "engine_confidence": "待验证",
             "confidence": "high" if b_private else "medium",
             "cvss": cvss_vector,
             "cvss_score": cvss_v31_base(cvss_vector)[0],

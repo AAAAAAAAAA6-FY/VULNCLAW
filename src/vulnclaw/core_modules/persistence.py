@@ -104,6 +104,26 @@ class ScanState:
         self._flush_lock = asyncio.Lock()
         # 状态/脏计数/定时器 轻量锁：保护 self._state 更新 & 自增
         self._state_lock = asyncio.Lock()
+        # 文件级写锁：保护"一次落盘事务"（写 tmp → fsync → 原子 replace）。
+        # 2026-10-12 修：save_checkpoint(:282) 的 :299 `async with self._write_lock:`
+        # 一直在用它，但本 __init__ 从未定义 ⇒ AttributeError。
+        #   * 机制（实测缩进）：`async with self._write_lock:` 缩进 8、其体内 `try:` 缩进 12
+        #     ⇒ 属性在**求值 async with 目标时**就抛，`try` 根本没进入，异常**直抛调用方**，
+        #       不是被 :335/:367 吞掉（那两处 except 在 async with 之外，够不着）。
+        #      —— 初版注释写"被吞掉"是错的，已订正。
+        #   * 影响：A4.6 断点续扫的 JSON 版路径从未真正生效。但**功能本身没丢**：
+        #     save_checkpoint / load_latest_checkpoint / has_pending_tasks /
+        #     get_pending_urls / get_pending_stages 在 src 内除自身定义外零调用方，
+        #     断点续扫实际由 SqliteCheckpointStore(core_modules/sqlite_persistence.py:45,
+        #     唯一实例化 ai/v100/orchestrator.py:258-261) 承载，其 docstring 明写
+        #     "替代原 JSON 版 ScanState"。故严重度是 P2（隐形），不是 P0。
+        #   * 之所以值得修：无调用方 + 无测试 = 双重隐形，任谁第一次调它都会炸。
+        # 实测证据：_runtime_cache/verify/persist/ckpt_probe.py
+        #   AttributeError: 'ScanState' object has no attribute '_write_lock'.
+        #   Did you mean: '_state_lock'?
+        # 与 _flush_lock 的区别：_flush_lock 管"要不要发起落盘"，_write_lock 管
+        # "落盘事务本身"（tmp/replace 需要独占，否则并发会互相覆盖 tmp 文件）。
+        self._write_lock = asyncio.Lock()
         self._dirty_count = 0
         self._last_flush_ts = 0.0
         self._flush_timer_task: Optional[asyncio.Task] = None
@@ -430,6 +450,29 @@ class IncrementalSaver:
         self._loaded = False
         self._state_lock = asyncio.Lock()
         self._flush_lock = asyncio.Lock()
+        # 文件级写锁：保护 clear(:585) 的"删索引文件"事务。2026-10-12 修——与 ScanState 同型缺陷：
+        # clear 的 `async with self._write_lock:`(:585) 一直用它，本 __init__ 从未定义。
+        #   * 机制同 ScanState：`try:` 缩进 12、嵌在 `async with`(缩进 8) 体内
+        #     ⇒ 属性求值时就抛，try 没进 ⇒ 异常**直抛调用方**，不是被 :586-587 的
+        #     audit_suppressed() 吞掉。初版注释写"被吞掉"是错的，已订正。
+        #   * 影响：clear() 一调就炸 ⇒ incremental_index.json 永不删除。
+        #     但本类其余路径是活的（core_modules/asset_profile.py:45 `_SAVER = IncrementalSaver()`，
+        #     消费口 asset_profile.py:154-158/161-162，全仓调用方 3 处：
+        #     scan_main.py:1087-1089 / ai/v100/orchestrator.py:1751-1754 /
+        #     ai/v100/phases/phases_taskgen.py:1001-1005），而 clear() 本身**零调用方**
+        #     ⇒ 这处修复是**预防性**的，不是救火。
+        # 实测证据：_runtime_cache/verify/persist/ckpt_probe.py
+        #   AttributeError: 'IncrementalSaver' object has no attribute '_write_lock'.
+        #
+        # ⚠️ 已知未修的竞态（2026-10-12 对抗性复核实测，因 clear() 零调用方故当前不可达）：
+        #   真正写盘的 `_run_io_save_sync` 在 `_do_flush`(:504) 里**只用 _flush_lock**，
+        #   与 clear() 用的 _write_lock **不是同一把锁** ⇒ 两者互不串行。
+        #   实测：clear() 返回后文件确实被删，但一个并发 flush 随后把旧内容写了回去，
+        #   **全程无任何日志**（"静默覆盖必须可见"的反例）。
+        #   注：HEAD 上连 clear() 都抛 AttributeError（响亮地坏），所以这个竞态是
+        #   **补上 _write_lock 之后才具备跑起来的前提、从而新暴露的**，不是本次修复引入的。
+        #   真要修：让落盘也受 _write_lock 保护（或让两处复用同一把锁），并补 logger.warning。
+        self._write_lock = asyncio.Lock()
         self._dirty = False
         self._dirty_count = 0
         self._last_flush_ts = 0.0

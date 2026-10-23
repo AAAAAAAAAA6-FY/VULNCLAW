@@ -21,7 +21,8 @@ import sys
 import time
 import traceback
 from pathlib import Path
-from typing import Optional
+import threading
+from typing import List, Optional
 from urllib.parse import urlparse
 
 from vulnclaw.ai.core import close_llm_client
@@ -683,6 +684,57 @@ async def _try_burp_cookies(domain: str) -> bool:
 
         return False
 
+def _stdin_is_usable() -> bool:
+    """判定 stdin 是否可安全用于交互式提问。
+
+    2026-10-23（r27-stdin）根因：上一轮 R27 用 `pwsh run_in_background` 起扫描，
+    ConPTY 让 `sys.stdin.isatty()` 返回 **True**，但没有任何人在写 stdin，
+    于是 `input("Cookie: ")` 死锁 **3 小时 45 分**（日志 02:32:08 → 06:15:44 全空白），
+    直接吃掉 recon 阶段 1500s 预算，ffuf / nuclei 被取消，整轮 recon 不完整。
+    `isatty()` 在 ConPTY / 伪终端下不可信。
+
+    判据（任一成立即视为不可用）：
+      * PYTHONUNBUFFERED/CI/VULNCLAW_NONINTERACTIVE 等非交互环境变量
+      * stdin 已被重定向为普通文件或 /dev/null
+    """
+    import os as _os
+    for _k in ("VULNCLAW_NONINTERACTIVE", "CI", "GITHUB_ACTIONS", "TF_BUILD"):
+        if str(_os.environ.get(_k, "")).strip().lower() in ("1", "true", "yes"):
+            return False
+    try:
+        if sys.stdin is None or sys.stdin.closed:
+            return False
+        if not sys.stdin.isatty():
+            return False
+    except (ValueError, OSError):
+        return False
+    return True
+
+
+def _prompt_line(prompt: str, timeout_s: float = 20.0) -> str:
+    """带超时的单行输入。读取在规定时间内没有结果时抛 EOFError。
+
+    用守护线程而不是 signal.alarm：Windows 上后者不可用，且信号会打断主线程的
+    异步事件循环。守护线程在超时后自行退出，不会阻止进程结束。
+    """
+    if not _stdin_is_usable():
+        raise EOFError("stdin 不可用于交互")
+    _box: List[str] = []
+
+    def _reader() -> None:
+        try:
+            _box.append(sys.stdin.readline())
+        except Exception:  # noqa: BLE001 - 读取线程不得把异常抛给调用方
+            _box.append("")
+
+    _t = threading.Thread(target=_reader, name="stdin-prompt", daemon=True)
+    _t.start()
+    _t.join(timeout_s)
+    if not _box:
+        raise EOFError(f"等待输入超过 {timeout_s:.0f}s")
+    return _box[0].rstrip("\r\n")
+
+
 async def _manual_cookie_input(domain: str) -> bool:
 
 
@@ -745,7 +797,7 @@ async def _manual_cookie_input(domain: str) -> bool:
 
     # 双重保护：即使 isatty() 为真，后台/无输入流环境仍可能 EOF
     try:
-        cookie_str = input("Cookie: ").strip()
+        cookie_str = _prompt_line("Cookie: ").strip()
     except (EOFError, OSError):
         print("ℹ️ 无可用输入流，跳过手动 Cookie 输入")
         return False
@@ -1253,6 +1305,85 @@ def scope_preflight(target: str, scope_entries: Optional[list] = None) -> Option
         )
     except Exception:  # noqa: BLE001 - 自检本身绝不影响扫描
         return None
+
+
+# ---------- 2026-10-20（子代理 C）：预算耗尽 ⇒ 报告里如实标注 coverage gaps ----------
+# 事故（第六轮 8090 实测）：per-host HTTP 预算 16:41:13 耗尽后，剩余 (engine,url,param)
+# 任务被跑成 ran/findings=0（实为 (0,哨兵) 基线），而报告里
+# confirmation_funnel_summary.failure_reasons.budget_exhausted 恒为 0
+# ⇒ 「预算耗尽没测」被渲染成「测过了、没漏洞」。
+# 这里把账本里的 budget 型 skipped 汇总成显式未覆盖块，并如实累加进漏斗原因计数。
+# 只统计 skipped 且 reason 含 token 的行：breaker/killswitch/egress 等瞬时拦截不算未覆盖。
+_BUDGET_SKIP_TOKEN = "budget"
+
+
+def _coverage_gaps_from_rows(rows, skipped_reason_token: str = _BUDGET_SKIP_TOKEN) -> dict:
+    """从覆盖账本行里汇总**预算耗尽型**未覆盖（零副作用，可对垃圾输入空转）。
+
+    返回键（下游可直接消费，缺失即视为无未覆盖）：
+      exhausted         : bool —— 是否存在预算型 skipped
+      skipped_task_count: int  —— 条数
+      reason_counts     : dict —— reason 原文 → 条数
+      engines           : list —— 受影响引擎（排序去重）
+      targets           : list —— 受影响目标（排序去重；账本缺 target 时为空）
+      source / token    : 溯源（账本来源、判定 token）
+    """
+    token = str(skipped_reason_token or "").lower()
+    reason_counts: dict = {}
+    engines = set()
+    targets = set()
+    count = 0
+    try:
+        _rows = list(rows or [])
+    except Exception:  # noqa: BLE001 - 垃圾入参不得让报告侧炸
+        _rows = []
+    for row in _rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("status") or "") != "skipped":
+            continue
+        reason = str(row.get("reason") or "")
+        if token and token not in reason.lower():
+            continue
+        count += 1
+        reason_counts[reason] = reason_counts.get(reason, 0) + 1
+        _eng = str(row.get("engine") or "").strip()
+        if _eng:
+            engines.add(_eng)
+        _tgt = str(row.get("target") or "").strip()
+        if _tgt:
+            targets.add(_tgt)
+    return {
+        "exhausted": count > 0,
+        "skipped_task_count": count,
+        "reason_counts": reason_counts,
+        "engines": sorted(engines),
+        "targets": sorted(targets),
+        "source": "coverage_ledger",
+        "token": token,
+    }
+
+
+def _apply_coverage_gaps(report: dict, rows=None) -> dict:
+    """把 coverage_gaps 写进报告，并**如实累加**漏斗的 budget_exhausted 计数。
+
+    向后兼容：report 无 `confirmation_funnel_summary`（老报告/子流程）时只加
+    `coverage_gaps`，**不新建**漏斗键；既有原因计数（dedup 等）只读不改。
+    """
+    gaps = _coverage_gaps_from_rows(rows)
+    if not isinstance(report, dict):
+        return gaps
+    report["coverage_gaps"] = gaps
+    _n = int(gaps.get("skipped_task_count") or 0)
+    _funnel = report.get("confirmation_funnel_summary")
+    if isinstance(_funnel, dict):
+        _fr = _funnel.get("failure_reasons")
+        if isinstance(_fr, dict):
+            try:
+                _fr["budget_exhausted"] = int(_fr.get("budget_exhausted") or 0) + _n
+            except Exception:  # noqa: BLE001
+                _fr["budget_exhausted"] = _n
+    return gaps
 
 
 async def main_async(args):
@@ -2844,6 +2975,20 @@ async def main_async(args):
     except Exception as _pr_e:  # noqa: BLE001 - 台账产物绝不影响报告落盘
         logger.debug(f"待复核台账落盘失败（忽略）: {_pr_e}")
 
+    # 2026-10-20（子代理 C）：把「预算耗尽导致没测」落成报告里的显式未覆盖。
+    # 原实现该信息只进账本、不进报告 ⇒ 整族静默 MISS（funnel.budget_exhausted 恒 0）。
+    # 失败静默：覆盖标注绝不影响主报告落盘。
+    try:
+        from vulnclaw.core.coverage import get_coverage_ledger as _gcl_cg
+        _cg_rows = (_gcl_cg(target=str(report.get("target", ""))).snapshot() or {}).get("rows") or []
+        _cg = _apply_coverage_gaps(report, _cg_rows)
+        if _cg.get("exhausted"):
+            logger.warning(
+                f"   🧯 [覆盖缺口] 预算耗尽导致 {_cg.get('skipped_task_count')} 个任务未执行"
+                f"（引擎: {', '.join(_cg.get('engines') or []) or '-'}）"
+            )
+    except Exception as _cg_e:  # noqa: BLE001 - 覆盖标注失败不得中断出报告
+        logger.debug(f"coverage_gaps 汇总失败（忽略）: {_cg_e}")
     # 2026-10-04：主报告改**原子写**。原实现 `open(json_path,'w')` 会**立即截断**
     # 目标文件、再增量 `json.dump`，且无 tmp+os.replace、整段不在任何 try 内
     # ⇒ 中断/磁盘满会在盘上留**半截 JSON**。而同函数上游的待复核台账落盘
@@ -2865,6 +3010,18 @@ async def main_async(args):
 
 
     # 生成 HTML 报告
+
+    # 2026-10-12：**先把覆盖账本标记为「扫描完整结束」再出报告**。
+    # 原因：`report_generator` 的三处断言现在会读账本判定（`coverage_verdict`），
+    # 而完整性标记此前只在下方 :2952 的 `_ledger.write(complete=True)` 里被设置，
+    # 即**渲染时恒为 False** ⇒ 每份干净报告都会被误判成"未完整结束"。
+    # 误报必然导致整类警告被忽略（教训见 `tests/test_sp20_worker.py:298-313`）。
+    # 此处已在报告落盘阶段 ⇒ 扫描闸门确实已结束，标记是事实而非乐观假设。
+    try:
+        from vulnclaw.core.coverage import get_coverage_ledger as _gcl
+        _gcl(target=str(report.get("target", ""))).mark_scan_complete()
+    except Exception as _mc_e:  # noqa: BLE001 - 标记失败不得中断出报告
+        logger.debug(f"覆盖账本完整性标记失败（报告将按「未获覆盖证据」处理）: {_mc_e}")
 
 
 
@@ -3009,8 +3166,13 @@ async def main_async(args):
         summary = report.get('summary', {})
 
 
-
-        report.get('performance', {})
+        # 2026-10-12：原为 `report.get('performance', {})` —— 取到**整个** performance
+        # 字典后**直接丢弃**（表达式语句）。其中 `performance.scope_enforcement`
+        # 带着"因越界剔除 N 个任务（未发任何请求）"的说明，生产点在
+        # `ai/v100/phases/phases_report.py:865`。既然这里已经改用进程级
+        # `coverage_verdict()` 取权威覆盖判定，这行死取值就删掉，不再留
+        # 「看起来取过数据」的痕迹。scope_enforcement 仍然落进 report.json，
+        # 需要它的下游照旧从 report 里读。
 
 
 
@@ -3034,6 +3196,43 @@ async def main_async(args):
 
 
         print(f"   🔴 漏洞: {vuln_count} ")
+
+
+        # 2026-10-12：把覆盖证据接进 CLI 收尾。此前本文件 :3025 有一行
+        # `report.get('performance', {})` —— 取到了**整个** performance 字典
+        # （其中 `performance.scope_enforcement` 就带着"越界剔除 N 个任务"的说明，
+        # 生产点 ai/v100/phases/phases_report.py:865）**然后直接丢弃**，
+        # 而终端只印「🔴 漏洞: 0」+「完成」。用户看到的就是"扫完了、0 个漏洞"，
+        # 而实际可能是 0 个引擎跑成功（合规模式拦下 / 预算砍掉 / 超时）。
+        # 证据同进程可取（coverage_verdict 是只读零副作用的）。
+        _cov_note = ""
+        try:
+            from vulnclaw.core.coverage import coverage_verdict as _cv
+            _cov = _cv()
+            if _cov is None:
+                _cov_note = "⚠️ 本次未产生覆盖账本 ⇒ 漏洞数为 0 **不构成「目标无漏洞」的结论**"
+            elif not _cov.get("clean_claim_allowed"):
+                _bits = []
+                if not _cov.get("available"):
+                    _bits.append("覆盖账本为空（无任何引擎执行记录）")
+                elif not _cov.get("complete"):
+                    _bits.append("扫描被标记为未完整结束")
+                else:
+                    if _cov.get("failed"):
+                        _bits.append(f"失败引擎 {len(_cov['failed'])} 个")
+                    if _cov.get("blocked"):
+                        _bits.append(f"被拦下引擎 {len(_cov['blocked'])} 个")
+                    if not _bits:
+                        _bits.append("覆盖账本存在缺口")
+                _cov_note = ("⚠️ 覆盖面未经证实（" + "、".join(_bits)
+                             + "）⇒ 漏洞数为 0 **不构成「目标无漏洞」的结论**"
+                             + "（明细见 coverage.json 的 gaps 段）")
+        except Exception as _cov_e:  # noqa: BLE001 - 取证据失败不得阻断 CLI 收尾
+            logger.debug(f"覆盖账本判定不可用（按「未获覆盖证据」提示）: {_cov_e}")
+            _cov_note = "⚠️ 覆盖证据不可用 ⇒ 漏洞数为 0 **不构成「目标无漏洞」的结论**"
+        if _cov_note:
+            print("")
+            print(f"   {_cov_note}")
 
 
 
@@ -3078,7 +3277,7 @@ async def main_async(args):
 
 
 
-            print("   漏洞列表 (0:")
+            print("   漏洞列表（前 10 条）:")
 
 
 

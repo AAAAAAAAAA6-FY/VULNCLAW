@@ -180,57 +180,10 @@ def probe_legs() -> dict:
     if not found:
         _skip("vscode", "未发现 MarsCode 扩展")
 
-    # ---- WorkBuddy（GUI 腿；本仓库这一轮实际在用的外部智能体）----
-    # ⚠️ 2026-10-07 补：原先 probe 根本没有这条腿，而它才是实际在跑全量回归、
-    #    改 scope 语义、写 SAST 的那条。GUI 腿无法 CLI 驱动，探测口径 = **进程在跑** +
-    #    安装存在（与 vscode 的"扩展存在"同口径，都是**存在性/运行性**，不代表能力）。
-    #    ⇒ 任务书由 `brief workbuddy` 生成，经用户转交（脚本不能自动派发）。
-    wb_exe = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "WorkBuddy" / "WorkBuddy.exe"
-    wb_running = False
-    try:
-        wb_running = "WorkBuddy" in subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq WorkBuddy.exe", "/NH"],
-            capture_output=True, text=True, timeout=30).stdout
-    except Exception:  # noqa: BLE001
-        pass
-    if wb_exe.exists() or wb_running:
-        result["workbuddy"] = {
-            "ok": True,
-            "detail": f"{'运行中' if wb_running else '已安装未运行'} · GUI 腿（须人工转交任务书）",
-        }
-        if not wb_running:
-            _skip("workbuddy", "已安装但未运行（GUI 腿需人工打开）")
-    else:
-        result["workbuddy"] = {"ok": False, "detail": "未安装 WorkBuddy.exe"}
-        _skip("workbuddy", "未安装")
-
-    # ---- Trae ----
-    # ⚠️ 2026-10-08 修：原先是**硬编码常量**（`ok=False` + "⛔ 待新号"），
-    #    与环境无关 —— 状态板显示的信息不反映任何事实，且"待新号（明日）"
-    #    **永远不会自己变**（10-06 写的，10-08 了还是"明日"）。
-    #    这与本文件已在 codex 腿修掉的两个缺陷同族：
-    #      「存在性冒充可用性」（:48）与「状态字段冒充行为验证」（:42）。
-    #    ⇒ 改为**存在性探测**，并如实标注口径：**只验证存在，不代表能力**
-    #    （与 workbuddy 腿同口径，见 :180-181）。
-    #    本机实测（2026-10-08）：下列入口**全部不存在** ⇒ 当前确实无 Trae CLI。
-    trae_candidates = [
-        Path(os.environ.get("APPDATA", "")) / "npm" / "trae.cmd",
-        Path("C:/npm/node_modules/@trae/cli/bin/trae.js"),
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Trae" / "Trae.exe",
-    ]
-    trae_found = [str(c) for c in trae_candidates if c.exists()]
-    if trae_found:
-        result["trae"] = {
-            "ok": True,
-            "detail": f"发现入口 {trae_found[0]} · **存在性探测（未做行为验证）**",
-        }
-        _skip("trae", "仅验证存在性，未做行为验证")
-    else:
-        result["trae"] = {
-            "ok": False,
-            "detail": "未发现 Trae CLI 入口（已查 npm 全局 / C:/npm / %LOCALAPPDATA%/Programs）",
-        }
-        _skip("trae", "未发现 CLI 入口")
+    # 2026-10-16：WorkBuddy 与 Trae 两条腿已按用户要求删除（用户明确不再使用这两个
+    # 外部智能体）。删除范围：探测代码、结果字典键、brief() 的角色项、--leg 可选值。
+    # 其余腿（dsh / proxy / codex / vscode）行为未改。历史留痕见 docs/records/ 与
+    # .codebuddy/memory/（不回填进本脚本）。
 
     return result
 
@@ -322,12 +275,13 @@ def verify_relay(base_url: str, key: str) -> int:
 def brief(leg: str) -> None:
     """为某条腿生成任务书（从 TODO 唯一真源派生）。
 
-    ⚠️ 2026-10-07 两处修正：
-    ① 补 **workbuddy** 腿（原 `role` 字典只有 vscode/trae/codex，而本仓库这一轮
-       实际在用的外部智能体**就是 WorkBuddy**；item 4 明写要给它生成任务书）。
-    ② **剔除已完成条目**。`TODO_TO_100_20261006.md` **只有 `### Px-y 标题`、没有状态标记**，
+    ⚠️ 2026-10-16：workbuddy / trae 两条腿已删除（用户明确不再使用这两个外部智能体）
+    ⇒ role 字典与 --leg 可选值同步收窄为 vscode / codex。
+
+    ⚠️ 2026-10-07 修正（保留）：**剔除已完成条目**。
+       TODO_TO_100_20261006.md **只有 ### Px-y 标题、没有状态标记**，
        原先会把 P0 已完成项照样派发出去 ⇒ 对方做已完成的工作。
-       完成状态改为在脚本里**显式登记**（见 `_DONE_ITEMS`），带验收依据可回溯。
+       完成状态改为在脚本里**显式登记**（见 _DONE_ITEMS），带验收依据可回溯。
     """
     if not TODO.is_file():
         print(f"⛔ 任务清单不存在: {TODO}")
@@ -337,9 +291,7 @@ def brief(leg: str) -> None:
     pending = [it for it in items if it.split()[0] not in _DONE_ITEMS]
     role = {
         "vscode": "只读 · IDE 内代码审查（**禁止改文件**）",
-        "trae": "只读 · 批量存活审计（**禁止改文件**）",
         "codex": "只读 · 终局独立检测（**禁止改文件**）",
-        "workbuddy": "只读 · 长跑验证与实测定性（**禁止改文件**）",
     }.get(leg, "只读")
     print(f"# 任务书 · {leg}\n\n**角色**：{role}\n")
     print("**唯一真源**：`_runtime_cache/handoffs/TODO_TO_100_20261006.md`\n")
@@ -366,7 +318,7 @@ def main() -> int:
     v.add_argument("base_url")
     v.add_argument("key")
     b = sub.add_parser("brief", help="生成某腿的任务书")
-    b.add_argument("leg", choices=["vscode", "trae", "codex", "workbuddy"])
+    b.add_argument("leg", choices=["vscode", "codex"])
     args = ap.parse_args()
 
     if args.cmd == "probe":

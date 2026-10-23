@@ -51,6 +51,11 @@ class ToolGovernance:
 
     def __init__(self, base_dir: Optional[str] = None):
         self._dir_cache: Optional[Dict] = None
+        #: 目录缓存的新鲜度 = `tool_directory.yaml` 的 (mtime_ns, size)
+        #: （2026-10-14 平台化改造）。此前 `directory()` 是**进程级永久缓存**：
+        #: 运行期编辑治理目录（加一条工具/能力声明）要到重启才可见，与
+        #: 「拷二进制 + 加一条 YAML 即可扩展」的平台目标冲突。
+        self._dir_stamp: Any = None
         self._integrity_memo: Dict[str, Dict] = {}   # name -> {path,mtime,size,verdict}
         self._health_state: Dict[str, Dict] = {}     # name -> {consecutive_failures, degraded_until, last_error}
         self._health_loaded = False
@@ -72,20 +77,44 @@ class ToolGovernance:
             self._thirdparty_dir = None              # 延迟解析 PROJECT_ROOT/thirdparty
 
     # ---------------- 目录 ----------------
-    def directory(self, force: bool = False) -> Dict:
-        if self._dir_cache is None or force:
-            try:
-                import yaml
+    @staticmethod
+    def _dir_fingerprint() -> Any:
+        """治理目录文件的 (mtime_ns, size)；读不到 → None（含文件不存在）。
 
-                data = yaml.safe_load(_DIR_YAML.read_text(encoding="utf-8")) or {}
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(f"⚠️ [ToolGov] 目录加载失败，降级为空目录: {exc}")
-                data = {"version": 0, "tools": {}, "capabilities": {},
-                        "defaults": {"verify_on_use": False}}
-            data.setdefault("tools", {})
-            data.setdefault("capabilities", {})
-            data.setdefault("defaults", {})
-            self._dir_cache = data
+        只 stat 不解析（解析成本在 `directory()` 里，且只在指纹变化时发生）。
+        """
+        try:
+            st = _DIR_YAML.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def directory(self, force: bool = False) -> Dict:
+        """加载治理目录（带指纹缓存）。
+
+        2026-10-14 平台化改造（扩展性）：缓存按 `tool_directory.yaml` 的
+        (mtime_ns, size) 失效。此前是**进程级永久缓存**，运行期编辑治理目录
+        （新增工具/能力声明）必须重启进程才可见 —— 与平台扩展目标冲突。
+        指纹只做两次 `os.stat`，相对解析 313 行 YAML + 建对象可忽略。
+        读不到文件时指纹为 None 且**不缓存降级结果**（下次调用重试），
+        避免一次瞬时 IO 错误把空目录钉死整个进程生命周期。
+        """
+        stamp = self._dir_fingerprint()
+        if self._dir_cache is not None and not force and stamp is not None and stamp == self._dir_stamp:
+            return self._dir_cache
+        try:
+            import yaml
+
+            data = yaml.safe_load(_DIR_YAML.read_text(encoding="utf-8")) or {}
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"⚠️ [ToolGov] 目录加载失败，降级为空目录: {exc}")
+            data = {"version": 0, "tools": {}, "capabilities": {},
+                    "defaults": {"verify_on_use": False}}
+        data.setdefault("tools", {})
+        data.setdefault("capabilities", {})
+        data.setdefault("defaults", {})
+        self._dir_cache = data
+        self._dir_stamp = stamp
         return self._dir_cache
 
     def get_tool(self, name: str) -> Optional[Dict]:

@@ -98,7 +98,7 @@ class XPathInjectionEngine(BaseEngine):
                         'payload': payload,
                         'type': f'XPath注入-报错回显({desc})',
                         'severity': 'High',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'confidence': 'high',
                         'evidence': f'攻击响应出现 XPath 引擎错误特征: {sig}（基线响应无此特征）',
                         'status_code': status,
@@ -120,7 +120,7 @@ class XPathInjectionEngine(BaseEngine):
                         'payload': "' and '1'='1 / ' and '1'='2",
                         'type': 'XPath注入-布尔盲注(A/B差异)',
                         'severity': 'Medium',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'confidence': 'medium',
                         'evidence': ab.get("evidence", "A/B 响应差异"),
                         'recommendation': '使用参数化 XPath 查询，黑白名单校验输入',
@@ -193,7 +193,7 @@ class SSIInjectionEngine(BaseEngine):
                         'payload': token_payload,
                         'type': 'SSI注入-Token报错回显',
                         'severity': 'High',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'confidence': 'high',
                         'evidence': f'注入的 errmsg Token `{token}` 被服务器解析并回显（唯一Token三段式验证）',
                         'status_code': status,
@@ -222,7 +222,7 @@ class SSIInjectionEngine(BaseEngine):
                 finding = {
                     'url': attack_url, 'parameter': param, 'payload': payload,
                     'type': f'SSI注入-任意文件读取({desc})', 'severity': 'High',
-                    'ai_verdict': '高', 'confidence': 'high',
+                    'engine_confidence': '高', 'confidence': 'high',
                     'evidence': '攻击响应出现 Unix passwd 文件特征(root:x:0:0:)，基线响应无此特征',
                     'status_code': status,
                     'recommendation': '禁用 SSI 解析或严格过滤 SSI 指令语法',
@@ -233,7 +233,7 @@ class SSIInjectionEngine(BaseEngine):
                 finding = {
                     'url': attack_url, 'parameter': param, 'payload': payload,
                     'type': f'SSI注入-Date回显({desc})', 'severity': 'High',
-                    'ai_verdict': '高', 'confidence': 'high',
+                    'engine_confidence': '高', 'confidence': 'high',
                     'evidence': '响应出现 SSI DATE_LOCAL 格式回显，且基线响应无此特征',
                     'status_code': status,
                     'recommendation': '禁止将用户输入拼接进 SSI 模板',
@@ -244,7 +244,7 @@ class SSIInjectionEngine(BaseEngine):
                 finding = {
                     'url': attack_url, 'parameter': param, 'payload': payload,
                     'type': f'SSI注入-指令解析报错({desc})', 'severity': 'Medium',
-                    'ai_verdict': '中', 'confidence': 'medium',
+                    'engine_confidence': '中', 'confidence': 'medium',
                     'evidence': '响应出现 SSI 解析错误特征 "[an error occurred while processing this directive]"',
                     'status_code': status,
                     'recommendation': '禁用 SSI 解析或过滤 SSI 指令',
@@ -370,7 +370,7 @@ class PrototypePollutionEngine(BaseEngine):
             'payload': payload,
             'type': f'原型链污染-疑似({desc})',
             'severity': severity,
-            'ai_verdict': '中' if severity in ('Low', 'Medium') else '高',
+            'engine_confidence': '中' if severity in ('Low', 'Medium') else '高',
             'confidence': confidence,
             'evidence': f'注入键值 `{payload}` 触发原型链污染特征（黑盒局限，需人工/白盒复核）',
             'status_code': status,
@@ -379,7 +379,7 @@ class PrototypePollutionEngine(BaseEngine):
 
     def _upgrade(self, finding: Dict, verified_url: str) -> Dict:
         finding['severity'] = 'Medium'
-        finding['ai_verdict'] = '高'
+        finding['engine_confidence'] = '高'
         finding['confidence'] = 'medium'
         finding['type'] = finding['type'].replace('疑似', '已验证')
         finding['evidence'] = (finding.get('evidence', '') +
@@ -451,7 +451,7 @@ class PrototypePollutionEngine(BaseEngine):
 
     def _upgrade_gadget(self, finding: Dict, fingerprint: str) -> Dict:
         finding['severity'] = 'High'
-        finding['ai_verdict'] = '高'
+        finding['engine_confidence'] = '高'
         finding['type'] = finding['type'].replace('已验证', '已验证(gadget链路)')
         finding['evidence'] = (finding.get('evidence', '') +
             f'；服务端指纹命中已知 PP-vulnerable 框架/库 `{fingerprint}`，存在可利用 gadget 链路（Node.js express/lodash<4.17.21/jQuery merge），建议立即升级依赖')
@@ -545,7 +545,7 @@ class JSONPHijackingEngine(BaseEngine):
                             'payload': callback,
                             'type': 'JSONP数据劫持(无跨域校验/已确证)',
                             'severity': 'High',
-                            'ai_verdict': '高',
+                            'engine_confidence': '高',
                             'confidence': 'high',
                             'evidence': (evidence + '；且带恶意跨域 Referer/Origin 请求仍返回含敏感字段的真实 JSONP，'
                                         '说明服务端未做跨域出处校验，可被任意第三方页面跨域读取'),
@@ -558,7 +558,7 @@ class JSONPHijackingEngine(BaseEngine):
                             'payload': callback,
                             'type': 'JSONP数据劫持风险(敏感数据,有出处校验)',
                             'severity': 'Medium',
-                            'ai_verdict': '中',
+                            'engine_confidence': '中',
                             'confidence': 'medium',
                             'evidence': evidence + '，且返回敏感字段；但带跨域出处请求已校验，请人工复核不受限面',
                             'recommendation': '确认 Referer/Origin 校验规则强度，如可被伪造则升级处置',
@@ -570,7 +570,7 @@ class JSONPHijackingEngine(BaseEngine):
                         'payload': callback,
                         'type': 'JSONP端点存在(信息)',
                         'severity': 'Low',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'confidence': 'high',
                         'evidence': evidence + '，未检出敏感字段，请人工确认返回内容敏感性与 Referer 校验',
                         'recommendation': '确认 JSONP 返回内容是否敏感，如敏感则禁用 JSONP 或做 Referer 校验',
@@ -709,7 +709,7 @@ class CssExfiltrationEngine(BaseEngine):
             'payload': payload,
             'type': 'CSS外泄-CSS值上下文反射',
             'severity': 'Medium',
-            'ai_verdict': '中',
+            'engine_confidence': '中',
             'confidence': 'high',
             'evidence': (
                 f'用户可控参数 `{param}` 注入的 12 位 Token `{token}` 回显进 CSS 值上下文'

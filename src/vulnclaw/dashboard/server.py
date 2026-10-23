@@ -549,6 +549,69 @@ class DashboardServer:
         """报告目录。"""
         return Path(PROJECT_CACHE_DIR) / "reports"
 
+    @staticmethod
+    def _coverage_outlook(reports_dir: Path) -> Dict:
+        """读同目录 coverage.json，产出扫描完整性的四态判定（只读，绝不建账本）。
+
+        为什么存在（task-22，2026-10-13）：status 曾硬编码 "completed" —— 在
+        0 findings 时等于向用户断言「目标扫完且没问题」，而实际可能是
+        0 个引擎跑成功（与 2026-10-03 P0-2 同型缺陷，见
+        core/mcp_server.py:1417-1419）。四态 unknown/error/partial/success + hint
+        让「没跑完/没跑成」无法被读成「干净」。
+
+        判定（只读 core/coverage.py 落盘的 snapshot，绝不经
+        get_coverage_ledger() 触碰惰性创建 —— 查询路径不得篡改证据）：
+          - coverage.json 缺失/解析失败/缺 complete 字段 → unknown；
+          - complete=False 或 gaps 里存在 failed_or_blocked → partial；
+          - 全绿 → success。error 态留给上游单点异常兜底路径（本函数自身
+            全兜住，不让 dashboard 因账本不可读而崩）。
+
+        已知归属缺陷（如实记录，修它需账本按 scan_id 归档，超出本卡）：
+        coverage.json 与报告 JSON **同目录共享一份**
+        （scan_runner.py:2963-2964 `json_path.parent / "coverage.json"`），
+        下一次扫描会覆写 ⇒ 它只对「最近一次扫描」精确，历史 scan_id
+        读到的是最新账本。SARIF 侧无此问题（report_generator.py:2063
+        invocations 内嵌了按次判定的 executionSuccessful）。
+        """
+        out: Dict = {"status": "unknown", "coverage_complete": None,
+                     "gaps": [], "hint": ""}
+        cov_path = reports_dir / "coverage.json"
+        try:
+            with open(cov_path, "r", encoding="utf-8") as f:
+                cov = json.load(f)
+        except FileNotFoundError:
+            out["hint"] = ("覆盖账本不可读（coverage.json 不存在）：无法判断本次"
+                           "实际执行了哪些引擎，不能当作干净结论")
+            return out
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            out["hint"] = (f"覆盖账本不可读（coverage.json 解析失败：{exc}）："
+                           "不能当作干净结论")
+            return out
+        if not isinstance(cov, dict) or "complete" not in cov:
+            out["hint"] = ("覆盖账本缺 complete 字段（旧版本产物）：无法判定"
+                           "扫描完整性")
+            return out
+        gaps = cov.get("gaps") or []
+        out["coverage_complete"] = bool(cov.get("complete"))
+        out["gaps"] = gaps if isinstance(gaps, list) else []
+        failed_or_blocked = [g for g in out["gaps"]
+                             if isinstance(g, dict)
+                             and g.get("issue") == "failed_or_blocked"]
+        if not out["coverage_complete"] or failed_or_blocked:
+            out["status"] = "partial"
+            if not out["coverage_complete"]:
+                why = "扫描被标记为未完整结束"
+            else:
+                why = ("存在失败/被策略阻断的引擎："
+                       + "、".join(str(g.get("engine"))
+                                   for g in failed_or_blocked[:10]))
+            out["hint"] = (f"覆盖账本存在缺口（{why}）—— findings 为空"
+                           "**不代表目标安全**")
+            return out
+        out["status"] = "success"
+        out["hint"] = "覆盖账本完整：全部应跑引擎均成功执行"
+        return out
+
     def _load_report(self, scan_id: str) -> Optional[Dict]:
         """按 scan_id 加载报告 JSON。兼容带/不带 .json 后缀及 report_ 前缀。
 
@@ -644,6 +707,9 @@ class DashboardServer:
         files += list(reports_dir.glob("web_*.json"))
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
+        # task-22（2026-10-13）：四态判定只算一次 —— coverage.json 是目录级
+        # 共享账本，对列表里所有报告是同一份（归属缺陷见 _coverage_outlook 注释）。
+        outlook = self._coverage_outlook(reports_dir)
         live_names = set()
         for path in files[:100]:
             report = self._load_report(path.stem)
@@ -655,7 +721,7 @@ class DashboardServer:
                 "scan_id": path.stem,
                 "target": report.get("target", ""),
                 "scan_time": report.get("scan_time", ""),
-                "status": "completed",
+                **outlook,
                 "elapsed_seconds": report.get("elapsed_seconds"),
                 "total_tasks": report.get("total_tasks"),
                 "processed_tasks": report.get("processed_tasks"),
@@ -690,7 +756,7 @@ class DashboardServer:
                 "scan_id": base[:-5] if base.endswith(".json") else base,
                 "target": report.get("target", ""),
                 "scan_time": report.get("scan_time", ""),
-                "status": "completed",
+                **outlook,
                 "elapsed_seconds": report.get("elapsed_seconds"),
                 "total_tasks": report.get("total_tasks"),
                 "processed_tasks": report.get("processed_tasks"),
@@ -709,10 +775,12 @@ class DashboardServer:
         if report is None:
             return {"scan_id": scan_id, "status": "not_found",
                     "error": "报告不存在，扫描可能尚未完成"}
+        # task-22：详情端点同样走四态判定（不再硬编码 completed）。
+        outlook = self._coverage_outlook(self._reports_dir())
         return {
             "scan_id": scan_id,
             "target": report.get("target", ""),
-            "status": "completed",
+            **outlook,
             "scan_time": report.get("scan_time", ""),
             "elapsed_seconds": report.get("elapsed_seconds"),
             "total_tasks": report.get("total_tasks"),

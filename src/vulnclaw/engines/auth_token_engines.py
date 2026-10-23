@@ -105,7 +105,7 @@ class JWTEngine(BaseEngine):
                     'token': token[:20] + '...',
                     'vulnerabilities': analysis.get('vulnerabilities'),
                     'severity': analysis.get('severity', 'Medium'),
-                    'ai_verdict': '高' if analysis.get('severity') in ['Critical', 'High'] else '中',
+                    'engine_confidence': '高' if analysis.get('severity') in ['Critical', 'High'] else '中',
                     'confidence': 'high' if analysis.get('severity') in ['Critical', 'High'] else 'medium',
                     'evidence': analysis.get('evidence', ''),
                     'header': analysis.get('header', {}),
@@ -652,7 +652,7 @@ class JWTEngine(BaseEngine):
                     if _acc is True:
                         findings.append({
                             'url': ep, 'type': 'JWT-alg=none伪造', 'severity': 'High',
-                            'ai_verdict': '疑似真实漏洞', 'confidence': 'medium',
+                            'engine_confidence': '疑似真实漏洞', 'confidence': 'medium',
                             'evidence': f'端点 {ep} 接受 alg=none 伪造 Token（垃圾/畸形 Token 被拒）',
                             'recommendation': '禁止 alg=none；严格校验签名算法白名单（仅允许预期算法）',
                             'method': 'jwt_none_forgery',
@@ -663,7 +663,7 @@ class JWTEngine(BaseEngine):
                         # 保留为 Medium 疑似，交由 verify 层复核，避免整条漏检。
                         findings.append({
                             'url': ep, 'type': 'JWT-alg=none疑似(服务端泛接受)', 'severity': 'Medium',
-                            'ai_verdict': '疑似', 'confidence': 'low',
+                            'engine_confidence': '疑似', 'confidence': 'low',
                             'evidence': f'端点 {ep} 接受 alg=none 伪造 Token 且对照 Token 均未拒绝，'
                                         '服务端可能完全不做 JWT 校验',
                             'recommendation': '核对服务端是否校验 JWT 签名；禁止 alg=none；'
@@ -678,7 +678,7 @@ class JWTEngine(BaseEngine):
                     if forged_admin and await self._jwt_accepted(ep, forged_admin, session) is True:
                         findings.append({
                             'url': ep, 'type': 'JWT-弱密钥伪造', 'severity': 'Critical',
-                            'ai_verdict': '疑似真实漏洞', 'confidence': 'high',
+                            'engine_confidence': '疑似真实漏洞', 'confidence': 'high',
                             'evidence': f'Token 使用弱密钥 "{secret}" 签名，可重签提权 Token 且被 {ep} 接受',
                             'recommendation': f'更换强随机密钥（当前 "{secret}" 过弱）；优先使用非对称算法(RS256)',
                             'method': 'jwt_weak_key_forgery',
@@ -771,7 +771,7 @@ class OAuthEngine(BaseEngine):
             return {
                 'url': url,
                 'type': 'OAuth 端点发现',
-                'ai_verdict': '信息',
+                'engine_confidence': '信息',
                 'confidence': 'medium',
                 'evidence': f'发现 OAuth 端点: {url}',
                 'diff_ratio': 0.0,

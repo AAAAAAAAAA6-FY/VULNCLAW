@@ -100,5 +100,11 @@ class TestEvalIsolation:
         )
         if _SCRIPTS not in sys.path:
             sys.path.insert(0, _SCRIPTS)
+        # 2026-10-20（F1）：原用例只把 scripts/ 塞进 sys.path 却**从未 import eval_prf**，
+        # 而 VULNCLAW_FFUF_CACHE=0 是 eval_prf 模块级的 os.environ.setdefault 副作用 ⇒
+        # 该断言此前只有在同一次 pytest 会话里 tests/test_eval_prf.py 先 import 过
+        # eval_prf 时才成立（用例顺序依赖），单独跑这两个文件必红。
+        # 这里补上 import，让断言真正校验 eval_prf 的契约。
+        import eval_prf  # noqa: F401,E402 - 仅为触发模块级 setdefault
         logging.disable(logging.NOTSET)  # 撤销 eval_prf 的全局日志抑制副作用
         assert os.environ.get("VULNCLAW_FFUF_CACHE") == "0"

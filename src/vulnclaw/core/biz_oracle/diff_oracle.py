@@ -120,4 +120,57 @@ def oracle_verdict(sig: Dict, shell_sim: float = 0.85) -> str:
     return "error"
 
 
-__all__ = ["dual_session_probe", "oracle_verdict", "_private_markers", "_norm_body"]
+async def _single_side_fetch(identities, url: str, timeout: int = 10) -> tuple:
+    """单发请求：匿名身份 oracle_anon（无 Cookie/Authorization 的探针）。"""
+    return await identities.request("oracle_anon", "GET", url, timeout=timeout)
+
+
+async def single_side_probe(url: str, identities, timeout: int = 10) -> Dict:
+    """未授权型 IDOR 单侧证明探针（2026-10-19）。
+
+    场景：无主身份（role_a=None）⇒ 双会话差分不可得（差分照旧 fail-closed），
+    但「匿名可读」本身就是未授权访问的**直接证据** —— 匿名会话单发一次，
+    命中既有 _private_markers 私有标记表（复用 SENSITIVE_PATTERNS，不造第二套）
+    ⇒ 产出 b_private 事实；未命中 / 被拦（401/403/登录跳转）⇒ b_private=None
+    （调用方 fail-closed return None，公开资源绝不产出）。
+
+    返回 {ok,url,status,blocked,b_private,markers,reason}；
+    ok=False 仅在身份/网络不可用时。
+    """
+    out: Dict = {"ok": False, "url": url, "status": 0, "blocked": False,
+                 "b_private": None, "markers": None, "reason": ""}
+    if identities is None or not str(url or "").startswith(("http://", "https://")):
+        out["reason"] = "missing_identity"
+        return out
+    try:
+        status, text, headers = await _single_side_fetch(identities, url, timeout)
+    except Exception:  # noqa: BLE001 - 网络失败 fail-closed
+        out["reason"] = "net_failure"
+        return out
+    out["status"] = int(status or 0)
+    if out["status"] <= 0:
+        out["reason"] = "net_failure"
+        return out
+    blocked = out["status"] in (401, 403)
+    if not blocked and out["status"] in (301, 302, 303, 307, 308):
+        loc = str((headers or {}).get("Location", "") or "").lower()
+        if any(_h in loc for _h in _LOGIN_PATH_HINTS):
+            blocked = True
+    out["blocked"] = bool(blocked)
+    if blocked:
+        out["reason"] = "auth_enforced"
+        return out
+    try:
+        body = _norm_body(text)
+    except Exception:  # noqa: BLE001
+        body = str(text or "")
+    markers = _private_markers(body)
+    out["markers"] = markers or None
+    out["b_private"] = markers or None
+    out["ok"] = True
+    out["reason"] = "private_hit" if markers else "no_private_marker"
+    return out
+
+
+__all__ = ["dual_session_probe", "oracle_verdict", "_private_markers", "_norm_body",
+           "single_side_probe"]

@@ -152,3 +152,136 @@ def test_init_multi_role_single_session_semantics_unchanged():
     assert n == 1
     assert sm.get_roles() == ["alice"]
     asyncio.run(sm.close_all())
+
+
+# ============================================================================
+# P0-② 守卫（2026-10-15）：`_init_multi_role` 必须真的消费 @role Cookie 文件
+# ============================================================================
+def test_init_multi_role_loads_role_cookie_files(tmp_path, monkeypatch):
+    """把 cookies 目录指向 tmp，放 2 个 @role 文件，断言真被装载成独立会话。
+
+    病灶：`instruction_auth._save_cookie` 会把第 2..N 个账号落盘成
+    `{domain}@<role>.json`，但**全仓没有读取方** ⇒ 只写不读；用户按文档手工放
+    文件也完全不生效。本守卫钉住这条链路真的通了。
+    """
+    import json
+
+    import vulnclaw.core.auth.instruction_auth as ia
+
+    monkeypatch.setattr(ia, "COOKIE_DIR", tmp_path)
+    domain = "idor-guard.local"
+    (tmp_path / f"{domain}@admin.json").write_text(
+        json.dumps({domain: {"sid": "admin-sid"}}), encoding="utf-8")
+    (tmp_path / f"{domain}@auditor.json").write_text(
+        json.dumps({domain: {"sid": "auditor-sid"}}), encoding="utf-8")
+    # 主账号文件（无 @）必须被跳过
+    (tmp_path / f"{domain}.json").write_text(
+        json.dumps({domain: {"sid": "main-sid"}}), encoding="utf-8")
+
+    from vulnclaw.core.auth.session_manager import SessionManager
+    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+
+    class _Orch:
+        target = f"http://{domain}/"
+        _load_role_cookie_files = V100Orchestrator._load_role_cookie_files
+
+    sm = SessionManager()
+    sm.set_auto_refresh(False)
+    try:
+        n = _Orch()._load_role_cookie_files(sm)
+        assert n == 2, f"应装载 2 个角色，实际 {n}"
+        roles = sm.get_roles()
+        assert set(roles) == {"admin", "auditor"}, roles
+        # 主账号文件不得被当角色
+        assert domain not in roles
+        # Cookie 必须真进会话（否则多角色扫描会因未认证而失效）
+        assert sm.cookies["admin"]["sid"] == "admin-sid"
+        assert sm.cookies["auditor"]["sid"] == "auditor-sid"
+    finally:
+        asyncio.run(sm.close_all())
+
+
+def test_init_multi_role_no_role_files_is_noop(tmp_path, monkeypatch):
+    """目录里没有 @role 文件 ⇒ 返回 0，单会话默认语义不变（纯增量）。"""
+    import vulnclaw.core.auth.instruction_auth as ia
+
+    monkeypatch.setattr(ia, "COOKIE_DIR", tmp_path)
+    from vulnclaw.core.auth.session_manager import SessionManager
+    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+
+    class _Orch:
+        target = "http://idor-empty.local/"
+        _load_role_cookie_files = V100Orchestrator._load_role_cookie_files
+
+    sm = SessionManager()
+    sm.set_auto_refresh(False)
+    try:
+        assert _Orch()._load_role_cookie_files(sm) == 0
+        assert sm.get_roles() == []
+    finally:
+        asyncio.run(sm.close_all())
+
+
+def test_init_multi_role_tolerates_broken_cookie_file(tmp_path, monkeypatch):
+    """坏 JSON 文件必须被跳过且不抛异常（多角色是增强项，不得中断扫描）。"""
+    import vulnclaw.core.auth.instruction_auth as ia
+
+    monkeypatch.setattr(ia, "COOKIE_DIR", tmp_path)
+    domain = "idor-broken.local"
+    (tmp_path / f"{domain}@good.json").write_text(
+        '{"idor-broken.local": {"sid": "ok"}}', encoding="utf-8")
+    (tmp_path / f"{domain}@bad.json").write_text("{ not json", encoding="utf-8")
+
+    from vulnclaw.core.auth.session_manager import SessionManager
+    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+
+    class _Orch:
+        target = f"http://{domain}/"
+        _load_role_cookie_files = V100Orchestrator._load_role_cookie_files
+
+    sm = SessionManager()
+    sm.set_auto_refresh(False)
+    try:
+        n = _Orch()._load_role_cookie_files(sm)
+        assert n == 1, f"坏文件应被跳过、好文件仍装载，实际 {n}"
+        assert sm.get_roles() == ["good"]
+    finally:
+        asyncio.run(sm.close_all())
+
+
+def test_init_multi_role_calls_role_loader_before_burp_branch():
+    """AST 守卫：`_load_role_cookie_files` 调用必须在 burp/浏览器分支**之前**。
+
+    为什么承重：那两个分支命中即 `return`，若把角色装载放在其后，
+    「有浏览器 Cookie 的环境」会让角色文件被整段跳过 —— 静默失效。
+    """
+    import inspect
+    import ast as _ast
+    import textwrap
+
+    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+
+    # inspect.getsource 返回的是**带方法体缩进**的源码，直接 parse 会
+    # IndentationError；必须先 dedent。
+    src = textwrap.dedent(inspect.getsource(V100Orchestrator._init_multi_role))
+    tree = _ast.parse(src)
+    lines: dict[str, int] = {}
+    _want = ("_load_role_cookie_files", "load_from_burp_plugin", "get_browser_cookies")
+    for node in _ast.walk(tree):
+        if not isinstance(node, _ast.Call):
+            continue
+        # 必须同时接受两种调用形态：`self.f()` 是 Attribute，
+        # 而 `get_browser_cookies()` 是 from-import 后的裸名调用（Name）。
+        _f = node.func
+        nm = getattr(_f, "attr", None) or getattr(_f, "id", None)
+        if nm in _want:
+            lines.setdefault(nm, node.lineno)
+    assert "_load_role_cookie_files" in lines, "角色装载调用缺失（接线被移除？）"
+    assert "load_from_burp_plugin" in lines, "burp 分支不见了（测试前提失效）"
+    assert "get_browser_cookies" in lines, "浏览器分支不见了（测试前提失效）"
+    assert lines["_load_role_cookie_files"] < lines["load_from_burp_plugin"], (
+        "角色装载必须在 burp 分支之前（否则有 Burp 时角色文件被整段跳过）"
+    )
+    assert lines["_load_role_cookie_files"] < lines["get_browser_cookies"], (
+        "角色装载必须在浏览器 Cookie 分支之前"
+    )

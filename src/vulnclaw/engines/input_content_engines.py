@@ -13,18 +13,30 @@
 import asyncio
 import random
 import re
+import time
 import aiohttp
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get, async_post
 from vulnclaw.engines.base import BaseEngine
 from typing import Dict, List, Optional, Tuple
+from urllib.parse import urlparse as _urlparse_url
 
 # 敏感信息扫描的输入长度上限（ReDoS 护栏，2026-10-03）。
 # 背景：下游 15+ 条正则对全文逐条 `re.findall`，而 text 上游只受 MAX_RESPONSE_SIZE
 # （默认 50MB）约束 ⇒ 目标方返回一段长 base64/字典文本即可让 `email` 模式退化成
 # Θ(n²) 回溯。2MB 足以覆盖真实页面里全部有意义的敏感信息。
 _SENSITIVE_SCAN_LIMIT = 2 * 1024 * 1024
+
+
+def _url_origin(url: str) -> str:
+    """取 URL 的 origin（scheme://host[:port]），解析不出就退化为去尾斜杠。
+
+    2026-10-21 新增：路径候选必须相对 origin 探测，不能相对 target 本身
+    （target 可能本身就是某个已发现的上传页，见 FileUploadEngine.discover_endpoints）。
+    """
+    m = re.match(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://[^/?#]+', str(url or ''))
+    return m.group(0) if m else str(url or '').rstrip('/')
 
 
 class FileUploadEngine(BaseEngine):
@@ -40,6 +52,16 @@ class FileUploadEngine(BaseEngine):
         "media", "content", "asset", "import", "files",
         "photo", "logo", "banner", "icon", "thumbnail"
     ]
+    # ===== 扫描预算护栏（2026-10-21，R17 /upload 漏报修复）=====
+    # 外层对单个引擎任务的硬上限是 settings.engine_task_timeout_s（默认 90s），
+    # phases_executor 用 asyncio.wait_for 超时即"判失败出队(不重试)"。
+    # 本引擎此前无论端点多少都逐端点跑满 15 个测试文件 × 3 个参数名 + 4 套绕过 +
+    # 竞争条件（rps=2 时最坏 45 次 POST/端点），实测 3~5 分钟 ⇒ 稳定被超时杀掉、
+    # 零 finding。下面三个常量把它改成"预算内扫"，与具体站点无关。
+    _MAX_UPLOAD_TARGETS = 12    # 单轮最多实测多少个上传端点
+    _BUDGET_SAFETY = 0.7        # 用掉单任务上限的多少比例后停止发请求
+    _TIMEOUT_BUDGET_S = 90.0    # settings 取不到时的兜底上限
+
 
     # ===== 测试文件类型 =====
     TEST_FILES = [
@@ -103,7 +125,7 @@ class FileUploadEngine(BaseEngine):
             return {
                 'url': url,
                 'type': '文件上传端点发现',
-                'ai_verdict': '信息',
+                'engine_confidence': '信息',
                 'evidence': f'发现文件上传端点: {url}',
                 'diff_ratio': 0.0,
                 'is_upload_endpoint': True
@@ -117,17 +139,48 @@ class FileUploadEngine(BaseEngine):
     async def discover_endpoints(
         self,
         base_url: str,
-        session
+        session,
+        extra: Optional[List[str]] = None
     ) -> List[str]:
         """
         发现文件上传端点
 
         参数:
-            base_url: 基础 URL
+            base_url: 基础 URL（**可能带路径**：全局调度按已发现 URL 逐个派发）
             session: aiohttp ClientSession
+            extra:   调用方已发现的候选端点（可选，来自 kwargs["endpoints"]）；
+                     只做同 origin 收窄，最终仍以"页面上真有文件上传表单"为准。
         """
-        endpoints = []
-        base = base_url.rstrip('/')
+        base = str(base_url or '').split('?')[0].rstrip('/')
+        if not base:
+            return []
+
+        # 2026-10-21 修复（R17 /upload 漏报根因之一）：此前直接拿 base_url 拼候选路径，
+        # 而全局调度传入的 target 常常**带路径**（http://h:8090/upload），于是候选变成
+        # /upload/upload、/upload/file 这类不存在的 URL，30 次探测全部空转
+        #（实测 target=/upload ⇒ 33 个 /upload/... 怪路径、0 命中）。
+        # 修法：路径候选一律相对 **origin** 探测，同时把 base 自身也当候选
+        #（它本身可能正是那个上传页）。
+        origin = _url_origin(base)
+
+        candidates: List[str] = []
+        seen = set()
+
+        def _add(url: str) -> None:
+            if url and url not in seen:
+                seen.add(url)
+                candidates.append(url)
+
+        for raw in (extra or []):
+            if isinstance(raw, dict):
+                raw = raw.get('url') or ''
+            if not isinstance(raw, str) or not raw:
+                continue
+            clean = raw.split('?')[0].rstrip('/')
+            # 同 origin 收窄：绝不把上传请求发到站外
+            if clean and _url_origin(clean) == origin:
+                _add(clean)
+        _add(base)
 
         # 检查常见上传路径
         upload_paths = [
@@ -141,9 +194,11 @@ class FileUploadEngine(BaseEngine):
             "/admin/upload", "/admin/uploads", "/admin/file",
             "/cms/upload", "/cms/uploads",
         ]
-
         for path in upload_paths:
-            test_url = base + path
+            _add(origin + path)
+
+        endpoints: List[str] = []
+        for test_url in candidates:
             try:
                 resp = await async_get(test_url, session=session, timeout=5)
                 if isinstance(resp, tuple):
@@ -152,19 +207,75 @@ class FileUploadEngine(BaseEngine):
                 else:
                     status = resp.status
                     text = await resp.text()
-
-                # 检查是否为上传页面（包含文件上传表单）
-                if status == 200:
-                    if 'enctype="multipart/form-data"' in text.lower():
-                        endpoints.append(test_url)
-                        logger.info(f"📎 发现文件上传端点: {test_url}")
-                    elif 'type="file"' in text.lower():
-                        endpoints.append(test_url)
-                        logger.info(f"📎 发现文件上传端点: {test_url}")
             except Exception:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
+                continue
+
+            # fail-closed：仅 200 且页面确实带文件上传表单才算上传端点
+            if status == 200 and self._looks_like_upload_page(text):
+                endpoints.append(test_url)
+                logger.info(f"📎 发现文件上传端点: {test_url}")
 
         return endpoints
+
+    @staticmethod
+    def _looks_like_upload_page(text: str) -> bool:
+        """fail-closed 判据：响应体里确实有 multipart 表单或 file 输入框。"""
+        low = str(text or '').lower()
+        return (
+            'enctype="multipart/form-data"' in low
+            or "enctype='multipart/form-data'" in low
+            or 'type="file"' in low
+            or "type='file'" in low
+        )
+
+    def _budget_seconds(self) -> float:
+        """本轮可用秒数：单任务硬上限（engine_task_timeout_s）× 安全系数。
+
+        超时任务会被外层判失败出队，引擎必须自己在预算内收手。
+        """
+        try:
+            limit = float(settings.engine_task_timeout_s or self._TIMEOUT_BUDGET_S)
+        except (TypeError, ValueError):
+            limit = self._TIMEOUT_BUDGET_S
+        return max(20.0, limit * self._BUDGET_SAFETY)
+
+    @staticmethod
+    def _expired(deadline: float) -> bool:
+        """本轮预算是否已耗尽（发请求前检查，fail-closed 收手）。"""
+        return time.monotonic() >= deadline
+
+    def _pool_upload_candidates(self, endpoints) -> List[str]:
+        """从调用方给的端点池里按 URL 关键字预筛上传类端点。
+
+        2026-10-21：全局扫描把 recon 已发现的端点以 endpoints= 传进来
+        （phases_executor._execute_global_scan → engine.scan(..., endpoints=...)），
+        本引擎此前完全忽略它，只能靠 30 条硬编码路径猜。这里只按 **URL 关键字**
+        预筛（口径与 check() 一致，绝不猜参数名），"能不能真的上传"仍由
+        discover_endpoints 的表单 marker 判定 ⇒ fail-closed 不变。
+        """
+        keywords = ('upload', 'file', 'import', 'avatar', 'profile',
+                    'picture', 'photo', 'image', 'media', 'attach',
+                    'document', 'asset')
+        out: List[str] = []
+        seen = set()
+        for raw in (endpoints or []):
+            if isinstance(raw, dict):
+                raw = raw.get('url') or ''
+            if not isinstance(raw, str) or not raw:
+                continue
+            clean = raw.split('?')[0].rstrip('/')
+            if not clean or clean in seen:
+                continue
+            tail = clean.split('://', 1)[-1].split('/', 1)
+            ep_path = ('/' + tail[1]) if len(tail) > 1 else '/'
+            if not any(kw in ep_path.lower() for kw in keywords):
+                continue
+            seen.add(clean)
+            out.append(clean)
+            if len(out) >= self._MAX_UPLOAD_TARGETS * 2:
+                break
+        return out
 
     # ============================================================
     # 核心上传检测
@@ -224,7 +335,7 @@ class FileUploadEngine(BaseEngine):
                         'file_type': description,
                         'type': f'文件上传漏洞({description})',
                         'severity': 'High',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'evidence': f'文件 {filename} 被接受，响应包含成功标志',
                         'filepath': filepath,
                         'status': status,
@@ -260,7 +371,7 @@ class FileUploadEngine(BaseEngine):
                         'file_type': description,
                         'type': f'文件上传-路径泄露({description})',
                         'severity': 'Medium',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'evidence': f'响应泄露文件路径: {path}',
                         'filepath': path,
                         'status': status,
@@ -278,7 +389,7 @@ class FileUploadEngine(BaseEngine):
                             'file_type': description,
                             'type': f'文件上传-异常响应({description})',
                             'severity': 'Medium',
-                            'ai_verdict': '中',
+                            'engine_confidence': '中',
                             'evidence': f'服务器返回错误: {text[:200]}',
                             'status': status,
                             'recommendation': '检查服务器错误日志'
@@ -574,29 +685,50 @@ class FileUploadEngine(BaseEngine):
         """
         完整的文件上传扫描
 
-        参数:
-            target: 目标 URL
-            session: aiohttp ClientSession
+        2026-10-21 修复（R17 /upload 漏报）：
+          1) 消费调用方给的端点池（kwargs["endpoints"]，全局扫描经
+             phases_executor._execute_global_scan 传入）—— 本引擎此前**完全忽略**它，
+             只靠 30 条硬编码路径猜，recon 已知的 /upload 因而被无视；
+          2) 单任务预算内收手（_budget_seconds），避免被 asyncio.wait_for 超时
+             判失败出队 —— 此前 13~33 端点 × 45 POST 在 rps=2 下要 3~5 分钟，
+             稳定超过 engine_task_timeout_s（默认 90s）⇒ 零 finding。
         """
         findings = []
+        deadline = time.monotonic() + self._budget_seconds()
 
-        # 1. 发现上传端点
-        endpoints = await self.discover_endpoints(target, session)
+        # 1. 发现上传端点：先用调用方给的池（同 origin），再用常见路径兜底。
+        endpoints = await self.discover_endpoints(
+            target, session,
+            extra=self._pool_upload_candidates(kwargs.get('endpoints')),
+        )
 
         if not endpoints:
             logger.info("ℹ️ 未发现文件上传端点，跳过检测")
             return findings
 
+        # 预算护栏：端点太多时按"发现顺序"截断（fail-closed：宁少扫不超时不误报）
+        if len(endpoints) > self._MAX_UPLOAD_TARGETS:
+            logger.info(
+                f"⏱️ 文件上传端点 {len(endpoints)} 个，"
+                f"受任务时间预算限制仅实测前 {self._MAX_UPLOAD_TARGETS} 个"
+            )
+            endpoints = endpoints[:self._MAX_UPLOAD_TARGETS]
+
         logger.info(f"📎 发现 {len(endpoints)} 个文件上传端点")
 
         for endpoint in endpoints:
+            if self._expired(deadline):
+                logger.info("⏱️ 文件上传：任务时间预算耗尽，停止后续端点")
+                break
             logger.info(f"📤 测试文件上传端点: {endpoint}")
 
-            # 探测参数名
-            param_name = "file"
+            # 探测参数名：沿用优先参数名，口径不变（不猜站点特定名字）
+            param_name = self.priority_params[0] if self.priority_params else "file"
 
-            # 2. 测试各种文件类型
+            # 2. 测试各种文件类型（预算内逐个，High 命中即停该端点的类型轮换）
             for test_file in self.TEST_FILES[:15]:
+                if self._expired(deadline):
+                    break
                 result = await self.test_upload(endpoint, param_name, test_file, session)
                 if result:
                     findings.append(result)
@@ -606,28 +738,33 @@ class FileUploadEngine(BaseEngine):
 
             # 3. MIME 类型绕过
             if not any(f.get('severity') == 'High' for f in findings):
-                results = await self.test_mime_bypass(endpoint, param_name, session)
-                findings.extend(results)
+                if not self._expired(deadline):
+                    results = await self.test_mime_bypass(endpoint, param_name, session)
+                    findings.extend(results)
 
             # 4. 双扩展名绕过
             if not any(f.get('severity') == 'High' for f in findings):
-                results = await self.test_double_extension(endpoint, param_name, session)
-                findings.extend(results)
+                if not self._expired(deadline):
+                    results = await self.test_double_extension(endpoint, param_name, session)
+                    findings.extend(results)
 
             # 5. 大小写绕过
             if not any(f.get('severity') == 'High' for f in findings):
-                results = await self.test_case_bypass(endpoint, param_name, session)
-                findings.extend(results)
+                if not self._expired(deadline):
+                    results = await self.test_case_bypass(endpoint, param_name, session)
+                    findings.extend(results)
 
             # 6. 空字节绕过
             if not any(f.get('severity') == 'High' for f in findings):
-                results = await self.test_null_byte_bypass(endpoint, param_name, session)
-                findings.extend(results)
+                if not self._expired(deadline):
+                    results = await self.test_null_byte_bypass(endpoint, param_name, session)
+                    findings.extend(results)
 
-            # 7. 竞争条件
-            result = await self.test_race_condition(endpoint, param_name, session)
-            if result:
-                findings.append(result)
+            # 7. 竞争条件（最贵：10 并发 POST，故放最后且先看预算）
+            if not self._expired(deadline):
+                result = await self.test_race_condition(endpoint, param_name, session)
+                if result:
+                    findings.append(result)
 
         findings = self._collapse_access_findings(findings)
         logger.info(f"✅ 文件上传扫描完成，发现 {len(findings)} 个问题")
@@ -698,6 +835,8 @@ class InfoLeakEngine(BaseEngine):
         "/dump.sql", "/old.zip", "/old.tar.gz",
         "/composer.json", "/composer.lock", "/package.json",
         "/package-lock.json", "/requirements.txt", "/pom.xml",
+        "/gradle.lockfile",  # 2026-10-21：Gradle 构建清单泄露（R16 漏报端点之一）
+        "/secrets.js",  # 2026-10-21：前端硬编码密钥文件（GT /secrets.js?q= 漏报端点）
         "/Dockerfile", "/docker-compose.yml", "/Makefile",
         "/error.log", "/access.log", "/debug.log", "/logs/error.log",
         "/logs/access.log", "/var/log/error.log",
@@ -775,10 +914,47 @@ class InfoLeakEngine(BaseEngine):
 
         logger.info(f"🔍 开始信息泄露检测: {target} (扫描 {max_paths}/{len(self.SENSITIVE_PATHS)} 个路径)")
 
-        paths_to_scan = self.SENSITIVE_PATHS[:max_paths]
+        paths_to_scan = list(self.SENSITIVE_PATHS[:max_paths])
+
+        # 2026-10-21（结构性修复，非单点补洞）：端点池会把 /secrets.js、/gradle.lockfile、
+        # /.env 这类**敏感文件本身**当独立端点派给 info_leak（taskgen 无参分支
+        # `_noparam_hint_matches` → type=global_scan，target=该文件路径）。而本引擎的语义是
+        # 「以 target 为 base 逐个拼接 SENSITIVE_PATHS」，于是拼出 `/secrets.js/.git/HEAD`、
+        # `/.env/.env` 这类永 404 的路径 ⇒ 该端点恒 0 finding（R18 的 /secrets.js FN 即此因）。
+        # 修法：**仅当 target 本身就是一条待检敏感路径时**改语义 —— 直检 target 自身，
+        # 其余清单路径改挂到 origin 根；target 不是敏感文件时保持旧口径（base+path），
+        # 免得给普通业务端点的 info_leak 任务凭空多打上百个根路径请求。
+        # _self_url：直检用的完整 URL；_self_path：其相对路径（下游 '.git'/'.env' 等语义判据用它）。
+        _self_url = ""
+        _self_path = ""
+        try:
+            _tp = _urlparse_url(base_url)
+            _tpath = (_tp.path or "")
+            if _tp.scheme and _tp.netloc and _tpath.strip("/"):
+                _norm_tpath = _tpath if _tpath.startswith("/") else f"/{_tpath}"
+                _cand = {_norm_tpath, _norm_tpath.rstrip("/")}
+                if _cand & (set(self.SENSITIVE_PATHS) | set(self.HIGH_RISK_PATHS)):
+                    _self_path = _norm_tpath
+                    _self_origin = f"{_tp.scheme}://{_tp.netloc}"
+                    _self_url = _self_origin + _norm_tpath
+                    paths_to_scan = [_self_url] + [
+                        p for p in self.SENSITIVE_PATHS[:max_paths]
+                        if p not in _cand
+                    ]
+                    logger.info(f"   🎯 target 本身即待检敏感文件，优先直检: {_self_url}")
+        except Exception:  # noqa: BLE001 - fail-open：解析不了就退回旧的 base+path 口径
+            audit_suppressed()
 
         for path in paths_to_scan:
-            test_url = base_url + path
+            if _self_url and path is _self_url:
+                test_url = _self_url
+            elif _self_url:
+                # 必须挂到 **origin 根**，不是父目录 —— 否则 /.aws/credentials 会拼成
+                # http://host/.aws/.git/HEAD（父目录拼接的经典错，R19 首版补丁即栽在这）。
+                test_url = _self_origin + path
+            else:
+                test_url = base_url + path
+            _sp = _self_path if (_self_url and path == _self_url) else path
             try:
                 resp = await async_get(test_url, session=session, timeout=5)
                 if isinstance(resp, tuple):
@@ -804,10 +980,10 @@ class InfoLeakEngine(BaseEngine):
                 if await asyncio.to_thread(self._is_directory_listing, text):
                     findings.append({
                         'url': test_url,
-                        'type': f'目录列表: {path}',
+                        'type': f'目录列表: {_sp}',
                         'severity': 'Medium',
                         'evidence': '目录列表已开启，可浏览目录内容',
-                        'path': path,
+                        'path': _sp,
                         'status': status,
                         'recommendation': '关闭目录列表功能'
                     })
@@ -847,7 +1023,7 @@ class InfoLeakEngine(BaseEngine):
                             'type': f'敏感信息泄露: {label}',
                             'severity': severity,
                             'evidence': f'发现 {len(matches)} 个 {label}: {", ".join(matches[:3])}',
-                            'path': path,
+                            'path': _sp,
                             'status': status,
                             'matches': matches[:5],
                             'recommendation': '移除响应中的敏感信息'
@@ -855,37 +1031,37 @@ class InfoLeakEngine(BaseEngine):
                     continue
 
                 if status == 200 and len(text) > 10:
-                    if '.git' in path:
+                    if '.git' in _sp:
                         if 'ref:' in text or 'commit' in text:
                             findings.append({
                                 'url': test_url,
-                                'type': f'Git 仓库泄露: {path}',
+                                'type': f'Git 仓库泄露: {_sp}',
                                 'severity': 'Critical',
                                 'evidence': 'Git 文件可访问，可能泄露源代码',
-                                'path': path,
+                                'path': _sp,
                                 'status': status,
                                 'recommendation': '移除 .git 目录或设置访问控制'
                             })
                             continue
 
-                    if '.env' in path:
+                    if '.env' in _sp:
                         if any(kw in text for kw in ['DB_', 'API_', 'SECRET', 'KEY', 'PASSWORD']):
                             findings.append({
                                 'url': test_url,
-                                'type': f'环境变量泄露: {path}',
+                                'type': f'环境变量泄露: {_sp}',
                                 'severity': 'Critical',
                                 'evidence': '环境配置文件可访问，包含敏感信息',
-                                'path': path,
+                                'path': _sp,
                                 'status': status,
                                 'recommendation': '禁止访问 .env 文件'
                             })
                             continue
 
                     # 见 docs/records/incidents/2026-09-30-backup-file-unreachable-condition.md —— 原判据恒不可达：要求"备份后缀 AND 路径含 .php/.ini/.conf"，而备份归档（/backup.zip 等）都不含这些子串 ⇒ 候选恒为空、这个 High 分支从未产出过 finding。现分两类判定：源码/配置副本沿用原判据；备份归档额外要求响应体具备**备份内容特征**（避免 SPA catch-all 的 200 HTML 壳误报）。
-                    _src_backup = path.endswith(('.bak', '.old', '.backup', '.swp', '~')) and (
-                        '.php' in path or '.ini' in path or '.conf' in path)
+                    _src_backup = _sp.endswith(('.bak', '.old', '.backup', '.swp', '~')) and (
+                        '.php' in _sp or '.ini' in _sp or '.conf' in _sp)
                     _upper_text = text[:4096].upper()
-                    _archive_backup = path.endswith(('.zip', '.tar.gz', '.tgz', '.sql')) and (
+                    _archive_backup = _sp.endswith(('.zip', '.tar.gz', '.tgz', '.sql')) and (
                         text[:2] == 'PK'                      # zip 本地文件头魔数
                         or 'INSERT INTO' in _upper_text       # SQL dump 特征
                         or 'CREATE TABLE' in _upper_text
@@ -894,16 +1070,16 @@ class InfoLeakEngine(BaseEngine):
                     if _src_backup or _archive_backup:
                         findings.append({
                             'url': test_url,
-                            'type': f'备份文件泄露: {path}',
+                            'type': f'备份文件泄露: {_sp}',
                             'severity': 'High',
                             'evidence': '备份文件可访问，可能包含源代码',
-                            'path': path,
+                            'path': _sp,
                             'status': status,
                             'recommendation': '删除备份文件'
                         })
                         continue
 
-                    if 'log' in path.lower():
+                    if 'log' in _sp.lower():
                         # 2026-09-21：在原关键词判据之外加**日志语义门**。
                         # 原判据（正文含 error/exception/warning/fatal）在 SPA 站上必中 ——
                         # 兜底页 JS 里就有 `browserPinError`/`cookieError` 这类标识符，
@@ -920,10 +1096,10 @@ class InfoLeakEngine(BaseEngine):
                                 for kw in ['error', 'exception', 'warning', 'fatal']):
                             findings.append({
                                 'url': test_url,
-                                'type': f'日志文件泄露: {path}',
+                                'type': f'日志文件泄露: {_sp}',
                                 'severity': 'Medium',
                                 'evidence': '日志文件可访问，包含错误信息',
-                                'path': path,
+                                'path': _sp,
                                 'status': status,
                                 'recommendation': '限制日志文件访问'
                             })
@@ -931,20 +1107,20 @@ class InfoLeakEngine(BaseEngine):
                         logger.debug(
                             f"      ⏭️ 跳过疑似误报（无日志行证据，疑 SPA 兜底页）: {test_url}")
 
-                    if any(kw in path.lower() for kw in ['swagger', 'openapi', 'api-docs', 'graphql']):
+                    if any(kw in _sp.lower() for kw in ['swagger', 'openapi', 'api-docs', 'graphql']):
                         if '{"' in text or '{"openapi"' in text or '{"swagger"' in text:
                             findings.append({
                                 'url': test_url,
-                                'type': f'API 文档泄露: {path}',
+                                'type': f'API 文档泄露: {_sp}',
                                 'severity': 'Low',
                                 'evidence': 'API 文档可访问，可能泄露 API 结构',
-                                'path': path,
+                                'path': _sp,
                                 'status': status,
                                 'recommendation': '限制 API 文档访问或移除'
                             })
                             continue
 
-                    if path in ['/robots.txt', '/sitemap.xml']:
+                    if _sp in ['/robots.txt', '/sitemap.xml']:
                         # 2026-09-21：加**语义门** —— 真 robots.txt/sitemap.xml 必是纯文本/XML 形态；
                         # 返回 HTML（含 SPA 兜底页）一律不算。原判据只有"路径在清单里 + 200"，
                         # 兜底页必然命中（本次 2 条误报：/robots.txt、/sitemap.xml 与随机
@@ -966,10 +1142,10 @@ class InfoLeakEngine(BaseEngine):
                         if _looks_like and 'text/html' not in _hdr_ct:
                             findings.append({
                                 'url': test_url,
-                                'type': f'信息文件: {path}',
+                                'type': f'信息文件: {_sp}',
                                 'severity': 'Info',
-                                'evidence': f'{path} 可访问，可能泄露目录结构',
-                                'path': path,
+                                'evidence': f'{_sp} 可访问，可能泄露目录结构',
+                                'path': _sp,
                                 'status': status,
                                 'recommendation': '检查是否包含敏感路径'
                             })

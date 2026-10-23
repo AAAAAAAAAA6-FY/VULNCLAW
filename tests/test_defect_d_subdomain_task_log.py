@@ -94,10 +94,36 @@ class TestLogReportsActualNotPlanned:
         )
 
     def test_log_mentions_both_planned_and_actual(self, tree):
-        """日志应同时给「计划 / 实际」两个数（DSH 要求）。"""
-        seg_all = TASKGEN.read_text(encoding="utf-8")
-        assert "实际入队" in seg_all, (
-            "日志里没有「实际入队」字样 ⇒ 读者仍无法知道真实入队了多少"
+        """AST：日志 f-string 里必须同时出现 `_planned` 与 `_actual` 两个变量。
+
+        ⚠️ 2026-10-11（GUARD_REPAIR R1）：原实现是**子串判据**
+        （`assert "实际入队" in seg_all`）—— 违反铁律 1，且它守的是
+        「日志里有这两个词」，**不能**取代运行时断言，还会给后来者
+        「子串也行」的错误示范。改为 AST：判**变量**是否被引用。
+        """
+        tree_self = ast.parse(TASKGEN.read_text(encoding="utf-8"))
+        log_calls = []
+        for node in ast.walk(tree_self):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            if (isinstance(fn, ast.Attribute) and fn.attr == "info"
+                    and isinstance(fn.value, ast.Name)
+                    and fn.value.id == "logger"):
+                log_calls.append(node)
+        assert log_calls, (
+            "锚点失效：`_enqueue_subdomain_tasks` 里找不到 `logger.info` 调用"
+        )
+        names_in_logs = set()
+        for call in log_calls:
+            for arg in call.args:
+                for sub in ast.walk(arg):
+                    if isinstance(sub, ast.Name):
+                        names_in_logs.add(sub.id)
+        missing = {"_planned", "_actual"} - names_in_logs
+        assert not missing, (
+            f"覆盖消失：子域任务日志里缺少变量 {sorted(missing)}"
+            f"（日志必须同时报'计划'与'实际'两个口径）"
         )
 
 
@@ -199,7 +225,82 @@ class TestRuntimeLogReportsActual:
             f"传入 tasks_added=37 时应返回增量 2，实际 {actual} "
             f"⇒ 被前面的累计值污染了"
         )
-        assert len(added) == 2
+    def test_log_marks_truncation_iff_really_truncated(self, caplog):
+        """补漏：截断标记只在**真**被截断时出现。
+
+        为什么需要它（实测缺口）：`phases_taskgen.py:924` 的
+        `_trunc = "（截断）" if _actual < _planned else ""` 若被改成 `<=`，
+        在「额度充足、真没截断」的场景下日志会凭空多出"（截断）"与
+        "（上限 max_total_tasks=…）"，而 `test_log_contains_actual_not_planned`
+        的三条日志断言（:180/:181/:185）**都不查 `_trunc`** ⇒ 无人报警（M-D5）。
+
+        ⚠️ 不要试图用"空目标"场景抓它：`phases_taskgen.py:915 if _sub_targets:`
+        会让空目标**完全不打日志** ⇒ 那条断言没有可观测对象、永远绿。
+        （"真截断时必须标（截断）"由 `test_log_contains_actual_not_planned`
+          的截断场景覆盖；本测试只管**反方向**：没截断时不许标。）
+        """
+        import logging
+        sub_targets = ["a.com", "b.com", "c.com"]
+        sub_engines = ["sqli", "xss", "cmdi", "ssrf"]
+        planned = len(sub_targets) * len(sub_engines)   # 12
+        cap = planned                                     # 额度充足 ⇒ 不该截断
+        with caplog.at_level(logging.INFO):
+            got, added = self._call(sub_targets, sub_engines, cap)
+        text = "\n".join(r.getMessage() for r in caplog.records)
+
+        # 前提守卫：场景必须"真没截断"，否则本测试测的是另一件事
+        assert got == planned, (
+            f"前提失效：额度充足却没全入队 got={got} planned={planned}"
+        )
+        assert got == len(added), (
+            f"返回值与队列入队数不一致 got={got} added={len(added)}"
+        )
+        assert "实际入队" in text, f"锚点失效：没抓到子域任务汇总日志：{text!r}"
+
+        assert f"计划 {planned} 个，实际入队 {got} 个" in text, (
+            f"日志口径不对（应为'计划 {planned} 个，实际入队 {got} 个'）：{text!r}"
+        )
+        assert "（截断）" not in text, (
+            f"未截断却标了'（截断）'（_trunc 判据退化成 <= 了？）：{text!r}"
+        )
+        assert "上限 max_total_tasks" not in text, (
+            f"未截断却报了上限（_trunc 判据退化成 <= 了？）：{text!r}"
+        )
+
+    def test_returned_increment_matches_queue_not_cumulative(self):
+        """补漏：**返回值**必须等于本段真实增量，且等于 queue 的入队次数。
+
+        为什么需要它：`test_log_contains_actual_not_planned` 只查日志文本，
+        返回值虚高（例如 `return` 前多一个 `tasks_added += 1`）在那边**抓不到**
+        —— 日志与队列会同时变大，只有恒等式 `返回值 == len(added)` 会破（M-D4）。
+        `test_increment_not_cumulative` 覆盖的是"返回值不是传入的累计值"，
+        本测试补的是"返回值 == 队列**真实**入队次数"。
+        """
+        sub_targets = ["a.com", "b.com"]
+        sub_engines = ["sqli", "xss", "cmdi"]
+        planned = len(sub_targets) * len(sub_engines)   # 6
+        got, added = self._call(sub_targets, sub_engines, total_cap=planned)
+
+        assert got == planned, f"额度充足时应当全入队 got={got} planned={planned}"
+        assert got == len(added), (
+            f"返回值与 task_queue 实际入队数分叉：got={got} added={len(added)}"
+            " ⇒ 计数器虚高（日志与队列会一起变大，只查日志的守卫抓不到）"
+        )
+        assert got <= planned, f"实际入队数不得大于计划数 got={got} planned={planned}"
+
+        # 截断场景（⚠️ tasks_added 必须落在额度内，否则 `_total_cap` 会立刻 break、
+        # 一个都不入队 —— 这是第一版写错的地方）：
+        # 传入累计值 37、额度 38 ⇒ 只能再入队 1 个；返回值必须是**本段增量 1**，
+        # 既不是累计值 38，也不得虚高成 2。
+        got2, added2 = self._call(["x.com"], ["sqli", "xss"],
+                                  total_cap=38, tasks_added=37)
+        assert len(added2) == 1, (
+            f"前提失效：额度 38、已用 37，应恰好再入队 1 个，实际 {len(added2)}"
+        )
+        assert got2 == len(added2), (
+            f"截断场景返回值应为**本段增量** {len(added2)}，得到 {got2}"
+            " ⇒ 返回了累计值（38 = 37+1）或计数器虚高"
+        )
 
 
 class TestAnchorD:

@@ -16,6 +16,12 @@ __pycache__/
 .eggs/
 *.egg
 
+# ============ 工具产物目录（非项目数据） ============
+# DSH AgentTeams 插件的运行时状态（archive/ + retired-members.json）。
+# 与 .archify / viz 同类：工具自建、非项目数据，且已在 tests/test_layout_guard.py 白名单登记。
+# 2026-10-18 加：该目录在仓库根，不忽略会污染 `git status`。
+.agent-teams/
+
 # ============ pytest / mypy ============
 .pytest_cache/
 .mypy_cache/

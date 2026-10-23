@@ -8,7 +8,6 @@
 from .recon import alive_scan, port_scan, get_subdomains, get_subdomains_async, EndpointCollector
 from .collectors import (
     JSDeepAnalyzer, analyze_js_deep,
-    run_all_burp_plugins_checks,
     BrowserAIAgent, create_browser_agent, HAS_PLAYWRIGHT,
     APISpecParser,
     scan_session_security,
@@ -28,7 +27,7 @@ from .vuln_scanner import (
 
 __all__ = [
     "alive_scan", "port_scan", "get_subdomains", "get_subdomains_async", "EndpointCollector",
-    "JSDeepAnalyzer", "analyze_js_deep", "run_all_burp_plugins_checks",
+    "JSDeepAnalyzer", "analyze_js_deep",
     "BrowserAIAgent", "create_browser_agent", "HAS_PLAYWRIGHT",
     "APISpecParser", "scan_session_security",
     "verify_with_ai", "batch_verify_with_ai", "verify_nuclei_with_ai_async",

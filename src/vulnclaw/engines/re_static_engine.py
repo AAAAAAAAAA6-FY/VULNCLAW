@@ -421,6 +421,74 @@ class REStaticEngine(BaseEngine):
         findings.extend(self._safe_disasm("MACHO", binary, cpu, artifact_url))
         return findings
 
+    def _parse_go_buildinfo(self, data: bytes, artifact_url: str) -> List[Dict]:
+        """Go buildinfo module table -> dependency list -> KB verdict (2026-10-17).
+
+        WHY: Go embeds its dependency tree INTO the binary (buildinfo section,
+        format: dep<TAB><module><TAB><version><TAB><h1:hash>). That is not an HTTP
+        response body, so the three existing KB signatures (Maven/PyPI/npm) can
+        never see it => supply-chain vulns in Go build artifacts were COMPLETELY
+        invisible before this. We extract the module table into text and hand it
+        to the existing component_hits signature (builtin.py go(KB)), reusing the
+        whole KB pipeline.
+
+        Read-only, never executes the sample. No buildinfo => empty (no noise).
+        """
+        out: List[Dict] = []
+        try:
+            _rx = re.compile(rb"(?:^|\n)(dep|mod)\t([^\t\n\r]+)\t(v[0-9][^\t\n\r]*)")
+            rows = _rx.findall(data)
+            if not rows:
+                return out
+            lines = []
+            for _kind, _mod, _ver in rows:
+                try:
+                    lines.append(
+                        _kind.decode("utf-8", "replace") + "\t"
+                        + _mod.decode("utf-8", "replace") + "\t"
+                        + _ver.decode("utf-8", "replace")
+                    )
+                except Exception:
+                    continue
+            text = "\n".join(lines)
+            if not text:
+                return out
+            try:
+                from vulnclaw.core.vulnspec.builtin import BUILTIN_SPECS
+            except Exception:
+                return out
+            _seen = set()
+            for _spec in BUILTIN_SPECS:
+                if getattr(_spec, "category", "") != "component":
+                    continue
+                _dr = getattr(_spec, "detect", None)
+                _hits = _dr.component_hits(text) if _dr is not None else []
+                for _lib, _cve, _evidence in _hits:
+                    _key = (_lib, _cve)
+                    if _key in _seen:
+                        continue
+                    _seen.add(_key)
+                    out.append(self._finding(
+                        artifact_url,
+                        "re_go_vulnerable_dependency",
+                        _lib,
+                        "artifact; " + str(_evidence),
+                        severity="High",
+                        cve=_cve,
+                    ))
+            if not out and rows:
+                out.append(self._finding(
+                    artifact_url,
+                    "re_go_dependencies",
+                    "go-modules",
+                    "go modules=%d; no KB match" % len(rows),
+                    severity="Info",
+                ))
+        except Exception as _exc:
+            logging.getLogger(__name__).debug("re_static: go buildinfo parse failed: %s", _exc)
+        return out
+
+
     def _hardening_findings(self, path: Path, artifact_url: str) -> List[Dict]:
         lief, binary = self._lief_binary(path)
         if lief is None or binary is None:
@@ -577,6 +645,7 @@ class REStaticEngine(BaseEngine):
             logger.warning("re_static: unrecognized artifact format: %s", path)
             
         findings.extend(self._hardening_findings(path, artifact_url))
+        findings.extend(self._parse_go_buildinfo(data, artifact_url))
         findings.extend(self._parse_yara(data, artifact_url, kwargs.get("yara_rules_dir")))
         
         if not findings:

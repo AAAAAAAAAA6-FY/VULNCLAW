@@ -16,11 +16,14 @@ from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.scan_profiles import engine_allowlist_for
 from vulnclaw.core.scanner import safe_request, get_engine_by_name
 from vulnclaw.core.settings import settings
-from vulnclaw.core.utils import cap, get_tool_path, vuln_category
+from vulnclaw.core.utils import (
+    cap, get_tool_path, vuln_category,
+    http_budget_exhausted, http_breaker_tripped,
+)
 from vulnclaw.engines.input_engines import BusinessLogicEngine
 from vulnclaw.engines.auxiliary_engines import APIVersionDiffEngine, RequestSmugglingEngine, HTTP2WebSocketEngine
 from vulnclaw.engines.http_engines import CachePoisonEngine
-from vulnclaw.engines.base import annotate_chain_info
+from vulnclaw.engines.base import annotate_chain_info, BaseEngine, is_transport_sentinel
 from vulnclaw.deepsec.sqlmap_wrapper import SQLMapWrapper
 from vulnclaw.ai.v100.smart_queue import is_protected_task
 from vulnclaw.core.http_client import url_in_scope, parse_scope
@@ -315,7 +318,8 @@ async def _run_business_logic_scan(self):
     try:
         logger.info("🧬 [BusinessLogic] 全局扫描...")
         engine = BusinessLogicEngine()
-        results = await engine.scan(self.target, self.session)
+        results = await engine.scan(
+            self.target, self.session, endpoints=_global_scan_endpoints(self))
         for r in results:
             if self._dedup_key(r) not in self._seen_ut:
                 self._add_finding(r)
@@ -791,6 +795,16 @@ async def _execute_with_limiting(self):
         while True:
             if queue_ended.is_set():
                 return
+            # 2026-10-20（子代理 C）：全局 per-host 预算耗尽 ⇒ 提前收尾。
+            # 原实现只退单任务，派发循环继续把剩余任务跑成 ran/0（整族静默 MISS）。
+            # sweep 幂等：多 worker 同时命中只扫一次。
+            if getattr(self, "_budget_exhausted_global", False):
+                try:
+                    await self._sweep_budget_exhausted_tasks()
+                except Exception:  # noqa: BLE001 - 收尾失败不得让 worker 崩溃
+                    logger.debug("suppressed exception (budget sweep)")
+                queue_ended.set()
+                return  # 派发循环就此退出：不再领任务、不再发起引擎调用
             # P3-9 背压：verify 待处理堆积超阈值时暂停取新任务（默认关：
             # settings.backpressure_enabled=False 恒放行，行为不变）
             try:
@@ -1200,13 +1214,24 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
             # bundle 内已跑出的结果一并丢弃 = 系统性漏检。仍受阶段剩余预算封顶。
             if task.get("type") == "engine_bundle":
                 _bn = max(1, len(task.get("engines") or []) or 1)
-                timeout = max(10.0, min(_task_cap * _bn, budget))
+                # 2026-10-21 修（exec-budget）：按引擎数放大后的墙钟**再封顶**到
+                # engine_task_timeout_max_s(240)。此前 59 引擎的 bundle 可吃满整个
+                # attack 阶段剩余预算（实测 2633s），单包就把整轮时间预算吸干。
+                # 2026-10-22（R22）：bundle 内慢引擎已按倍率放大 _per_engine（见
+                # _SLOW_ENGINE_BUDGET_MULT）⇒ 外层任务级 timeout 必须同步放大，否则
+                # 单引擎 bundle（_bn=1）外层只有 90s，慢引擎的 180s 子预算永不可达。
+                _slow_engines = [str(_e) for _e in (task.get("engines") or [])]
+                _slow_mult_task = max(
+                    [_SLOW_ENGINE_BUDGET_MULT.get(_e, 1.0) for _e in _slow_engines] or [1.0]
+                )
+                timeout = max(10.0, min(_task_cap * _bn * _slow_mult_task, budget, _task_cap_max))
         else:
             # SP21.2: 动态补测任务在预算耗尽后仍给宽限窗口（可配，默认 45s）
             grace = float(settings.attack_dynamic_grace_s)
             timeout = max(10.0, min(60.0, grace))
             if task.get("type") == "engine_bundle":
-                timeout = min(timeout * max(1, len(task.get("engines") or []) or 1), 300.0)
+                # 同上：grace 分支的 bundle 放大同样封顶到 engine_task_timeout_max_s。
+                timeout = min(timeout * max(1, len(task.get("engines") or []) or 1), 300.0, _task_cap_max)
     else:
         timeout = float(settings.engine_task_timeout_max_s or 240)
 
@@ -1405,6 +1430,24 @@ def _safe_parse_bundle_json(raw_response: str) -> List[Dict[str, Any]]:
             "evidence": "",
         })
     return results
+# 2026-10-22（R22 实测 bundle 子超时 140 次：sqli 37 / cmdi 13 / deserialization 11 /
+#   ssti 10 / nosql 10）：统一 _per_engine=90s 对慢引擎不够 —— 它们从『整包被外层砍掉』
+#   变成『自己被 wait_for 砍掉』，同样零 finding。倍率来自 R20 metrics 各引擎实测耗时
+#   （sqli 71s avg、ssti 44s、cmdi 21s、deser 18s）与 R22 子超时分布，取整档倍率。
+#   上限仍受外层任务级 timeout（_task_cap_max=240s）约束 ⇒ 不会拖垮整轮。
+_SLOW_ENGINE_BUDGET_MULT: Dict[str, float] = {
+    "sqli": 3.0,               # R20 71s avg / R22 37 次 / R23 等锁后 3 轮 ⇒ 需 3×90=270s
+    "ssti": 3.0,               # R20 44s avg / R22 10 次 / R23 ssti 子超时 1 次
+    "cmdi": 1.5,               # R20 21s avg / R22 13 次
+    "deserialization": 1.5,     # 基线错误回显需多轮变体
+    "dotnet_deserialization": 1.5,
+    "fastjson_deserialization": 1.5,
+    "nosql": 1.5,               # R22 10 次
+    "struts2_ognl": 1.5,        # 数学回显多探针
+    "ssrf": 1.5,                # OOB 等待回调
+    "lfi": 1.5,                 # 多路径变体
+    "xxe": 1.5,
+}
 async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
     """Run bundled engine checks concurrently, then request one batch AI verdict.
 
@@ -1439,7 +1482,7 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
             logger.warning("   [bundle] 白名单裁剪后引擎为空，任务未执行: %s", task.get("type"))
         return None
 
-    # 见 docs/records/incidents/2026-09-19-bundle-semaphore-global-limit.md —— 原实现硬编码 2 **且缓存到实例** ⇒ 从"每 bundle 限 2"变成"全扫描限 2"，实测 526 个子协程卡在下方 `async with bundle_sem` 一行、队列推进仅约 3 任务/分钟。现改为可配置（`BUNDLE_ENGINE_CONCURRENCY`，默认 4），保持"全局闸门"语义；HTTP 仍受 RPS 全局限流二次约束。
+    # 见 docs/records/incidents/2026-09-19-bundle-semaphore-global-limit.md —— 原实现硬编码 2 **且缓存到实例** ⇒ 从"每 bundle 限 2"变成"全扫描限 2"，实测 526 个子协程卡在下方信号量获取处一行、队列推进仅约 3 任务/分钟。现改为可配置（`BUNDLE_ENGINE_CONCURRENCY`，默认 4），保持"全局闸门"语义；HTTP 仍受 RPS 全局限流二次约束。
     bundle_sem = getattr(self, "_bundle_engine_semaphore", None)
     if bundle_sem is None:
         _sem_limit = max(1, int(settings.bundle_engine_concurrency or 4))
@@ -1450,39 +1493,51 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
     # 整个 bundle（外层判败后 bundle 内其它引擎已跑出的结果一并丢弃）。给每个引擎独立
     # wait_for：慢引擎只废自己，其余引擎结果保留（部分结果语义，与函数既有"单引擎异常
     # 不影响整个 bundle"一致）。
-    _per_engine = float(settings.engine_task_timeout_s or 90)
+    _per_engine_base = float(settings.engine_task_timeout_s or 90)
+    # 慢引擎按倍率放大（见上方 _SLOW_ENGINE_BUDGET_MULT）；外层任务级 timeout 仍封顶。
+    _slow_mult = max(
+        [_SLOW_ENGINE_BUDGET_MULT.get(str(_e), 1.0) for _e in engines] or [1.0]
+    )
+    _per_engine = _per_engine_base * _slow_mult
 
     async def _run_one(engine_name: str):
-        async with bundle_sem:
-            try:
-                return await asyncio.wait_for(
-                    self._execute_engine_check({
-                        **task,
-                        "type": "engine_check",
-                        "engine": engine_name,
-                    }),
-                    timeout=_per_engine,
-                )
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "   ⏱ [Bundle] 引擎 %s 子超时（%.0fs），跳过该引擎（其余引擎结果保留）",
-                    engine_name,
-                    _per_engine,
-                )
-                return None
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "   ⚠️ Bundle 引擎 %s 异常（已跳过，不影响其它引擎）: %s",
-                    engine_name,
-                    exc,
-                )
-                return None
+        # 2026-10-22（bundle_sem 等锁计时外漏点）：wait_for 必须包住信号量获取。
+        # 旧写法等锁阻塞发生在 wait_for 计时之外 —— bundle 内 N 个引擎争抢全局
+        # Semaphore(4)，排在后队的协程一直挂在取锁行上，90s 子超时**永不启动**；
+        # 拿到锁的引擎反而在 84.5s 内正常返回 ⇒ 0 条「[Bundle] 子超时」warning，整份 gather
+        # 只能被外层 wait_for(_lifecycle) 砍掉，全部 finding 蒸发（R21 /ssrf、/cmdi-blind）。
+        # 现在等锁也计入同一 _per_engine 预算：锁拿不到就判该引擎子超时，其余引擎结果保留。
+        try:
+            return await asyncio.wait_for(_one_locked(engine_name), timeout=_per_engine)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "   ⏱ [Bundle] 引擎 %s 子超时（%.0fs），跳过该引擎（其余引擎结果保留）",
+                engine_name,
+                _per_engine,
+            )
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "   ⚠️ Bundle 引擎 %s 异常（已跳过，不影响其它引擎）: %s",
+                engine_name,
+                exc,
+            )
+            return None
 
     # 整改清单 item 3：外层取消（整扫中止/超时）时显式回收所有 _run_one 子协程，
     # 杜绝子任务以 "cancelling" 态堆积成孤儿协程。仅做取消回收、不加硬超时，
     # 避免误杀合法慢引擎导致漏检（fail-closed 优先于速度）。
+
+    async def _one_locked(engine_name: str) -> Optional[Dict]:
+        async with bundle_sem:
+            return await self._execute_engine_check({
+                **task,
+                "type": "engine_check",
+                "engine": engine_name,
+            })
+
     gather_task = asyncio.gather(*(_run_one(name) for name in engines), return_exceptions=False)
     try:
         results = await gather_task
@@ -1519,11 +1574,25 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
         "检测结果\n{results}",
         results=json.dumps(evidence, ensure_ascii=False, default=str),
     )
+    # 2026-10-22 R20：LLM 降级期（熔断/连续失败/rate limiter 高负载）不给 bundle
+    # 预检下"非漏洞"判决 —— R20 实测 LLM 全程熔断（glm-5.3-flash finish_reason=length
+    # 返空、zhipu/阿里云交替冷却 60s）时 4 条反序列化 + 8 条上传/LFI 被一票否决丢
+    # 掉。降级期直接跳过预检，全部 finding 走 rules-only 语义（与"AI 判定失败"
+    # 同口径），由 verify 阶段的 bundle 兜底分支按证据决定保留。
+    _bundle_llm_ok = True
     try:
-        parsed = _safe_parse_bundle_json(await self._ask_ai(prompt, compress=True, task_type="verify"))
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"   ⚠️ Bundle AI 判定失败，保留规则结果: {exc}")
-        parsed = []
+        _bundle_llm_ok = not bool(self._llm_degraded())
+    except Exception:  # noqa: BLE001
+        _bundle_llm_ok = True
+    if not _bundle_llm_ok:
+        logger.warning("   ⚠️ LLM 降级期，Bundle 预检跳过（保留全部引擎结果，按规则语义出报告）")
+    parsed = []
+    if _bundle_llm_ok:
+        try:
+            parsed = _safe_parse_bundle_json(await self._ask_ai(prompt, compress=True, task_type="verify"))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"   ⚠️ Bundle AI 判定失败，保留规则结果: {exc}")
+            parsed = []
     by_index = {item.get("index"): item for item in parsed if isinstance(item.get("index"), int)}
     for index, item in enumerate(local_results):
         verdict = by_index.get(index)
@@ -1578,6 +1647,21 @@ async def _run_react_deep_dive(self):
     if not getattr(self, "_ai_enabled", True):
         logger.info("ℹ️ [ReActDive] 纯引擎模式（AI 未配置），跳过深挖")
         return
+    # 2026-10-22 R24 实证：全部模型额度耗尽（402/429）后，ReAct 深挖仍会照常启动，
+    # 每个参数各自跑满 react_dive_budget，再叠加 Backoff/CircuitBreaker 重试，
+    # 而阶段预算被 completeness 下限抬到 900s —— 结果是纯空转（R23 卡死 3h57m）。
+    # 口径：LLM 全灭时**跳过**深挖并记账，而不是跑满预算什么都不产出。
+    try:
+        from vulnclaw.ai.core import LLMClient as _ReactLLMClient
+        from vulnclaw.ai.core import get_configured_ai_models as _ReactGetModels
+        _r_models = [m for m in _ReactGetModels() if m not in _ReactLLMClient._blocked_models]
+        if not _r_models:
+            logger.warning(
+                "ℹ️ [ReActDive] LLM 全部不可用（黑名单=%s），跳过深挖（不做无效重试）"
+                % (sorted(_ReactLLMClient._blocked_models),))
+            return
+    except Exception as _r_err:  # noqa: BLE001 - 门卫自身失败不得中断主链路
+        logger.debug(f"[ReActDive] LLM 可用性探测失败（继续深挖）: {_r_err}")
     if not settings.enable_react_dive:
         logger.info("ℹ️ [ReActDive] 未开启（ENABLE_REACT_DIVE=false / 未传 --deep），跳过深挖")
         return
@@ -1630,10 +1714,22 @@ async def _run_react_deep_dive(self):
 
 
 def _collect_react_candidates(self) -> List[str]:
-    """S1.2: 收集"本地判定模糊"的参数。
+    """S1.2: 收集需要单点深挖的参数（新口径默认开启，见下）。
 
-    判定规则：该参数无高/中危 finding，且 bundle 首次执行结果为空或全部 low/info
-    （= 规则引擎与 AI 批量判定都无法形成有效结论，交给 ReAct 单点深挖）。
+    ⚠️ 行为变更（**有意为之**，`settings.react_dive_on_candidates=True` 默认生效）：
+    旧口径 = "该参数无高/中危 finding，且 bundle 首次执行结果为空或全部 low/info 才深挖"，
+    实际效果是**有可疑信号反而不深挖**。opus 原话：
+        "Currently ReAct deep-dive activates when there are no high/medium findings
+         — exactly backwards."
+    即把最该被解释的信号排除在解释机制之外（反向激励）。因此新口径在旧口径之上补收
+    **候选级信号**参数：该参数有 finding，且其 severity 命中
+    `settings.react_dive_candidate_severities`（逗号分隔，大小写不敏感），
+    或其 type 含 候选/待确认/candidate/pending/suspected/疑似 标记。
+    两类合并去重后按预期信息增益评分降序返回：
+        score = consequence × evidence_quality × uncertainty_reduction / cost
+    `settings.react_dive_on_candidates=False` 时逐字节保持旧行为（不收集候选、不排序，
+    顺序即 bundle_results 插入序）。高/中危参数仍不深挖：旧语义保留，深挖面向"结论尚未
+    形成"的对象，而不是重复解释已有结论。
     """
     bundle_results = getattr(self, "_bundle_results", None) or {}
     if not bundle_results:
@@ -1647,26 +1743,135 @@ def _collect_react_candidates(self) -> List[str]:
             f"强制深挖 {len(forced)} 个参数（会产生真实 LLM 调用与审计记录）"
         )
         return forced
-    param_has_strong = set()
+    if not settings.react_dive_on_candidates:
+        # ---- 旧口径（逐字节保留）：不收集候选级信号，也不排序 ----
+        param_has_strong = set()
+        for f in getattr(self, "findings", []) or []:
+            p = f.get("parameter") or f.get("param") or ""
+            sev = str(f.get("severity", "")).lower()
+            if p and sev in ("high", "critical", "严重", "高"):
+                param_has_strong.add(p)
+        candidates = []
+        for param, results in bundle_results.items():
+            if param in param_has_strong:
+                continue
+            if not results:
+                candidates.append(param)
+                continue
+            all_low = all(
+                str(r.get("severity", "low")).lower() in ("low", "info", "低", "信息", "")
+                for r in results
+            )
+            if all_low:
+                candidates.append(param)
+        return candidates
+
+    # ============ 新口径：旧收集 + 候选级信号，合并去重后按增益/成本排序 ============
+    # 先把 findings 按参数归拢：同一参数可能有多条 finding，评分按"最强的一条"取档，
+    # 而不是多条累加 —— 累加会让"同一结论被重复记录"的参数虚高，与信息增益无关。
+    param_findings: Dict[str, List[Dict]] = {}
     for f in getattr(self, "findings", []) or []:
+        if not isinstance(f, dict):
+            continue
         p = f.get("parameter") or f.get("param") or ""
-        sev = str(f.get("severity", "")).lower()
-        if p and sev in ("high", "critical", "严重", "高"):
-            param_has_strong.add(p)
-    candidates = []
+        if p:
+            param_findings.setdefault(p, []).append(f)
+    # 高/中危参数集合：深挖对它们没有边际信息增益（结论已形成），旧口径已排除，
+    # 新口径继续排除，避免把预算花在重复确认上。
+    param_has_strong = {
+        p
+        for p, fs in param_findings.items()
+        if any(str(f.get("severity", "")).lower() in ("high", "critical", "严重", "高") for f in fs)
+    }
+
+    # severity → consequence（后果权重）：深挖的价值与"漏判代价"成正比。用 4/3/2/1/0.5
+    # 的不等比档位（而非线性 5/4/3/2/1）是有意的：critical 候选一旦证实需要立即阻断，
+    # info 即便证实也只是信息补全，两者不该在同一量级上竞争排序。
+    consequence_weight = {
+        "critical": 4.0, "严重": 4.0,
+        "high": 3.0, "高": 3.0,
+        "medium": 2.0, "中": 2.0,
+        "low": 1.0, "低": 1.0,
+        "info": 0.5, "信息": 0.5,
+    }
+    # 无 finding 的纯探索性参数落在这一档：没有任何已知后果，按最低已知档（low=1.0）给分，
+    # 保证它们不会因为"bundle 结果为空"就排到有候选信号的参数前面。
+    default_consequence = 1.0
+    # "候选级"类型标记：本地判定停在这里 = "像是漏洞但没拿到证据"，正是深挖的目标。
+    candidate_markers = ("候选", "待确认", "candidate", "pending", "suspected", "疑似")
+    candidate_severities = {
+        s.strip().lower()
+        for s in str(settings.react_dive_candidate_severities or "").split(",")
+        if s.strip()
+    }
+
+    def _is_candidate_signal(fs: List[Dict]) -> bool:
+        for f in fs:
+            if str(f.get("severity", "")).lower() in candidate_severities:
+                return True
+            if any(m in str(f.get("type", "")).lower() for m in candidate_markers):
+                return True
+        return False
+
+    def _score(param: str) -> float:
+        fs = param_findings.get(param, [])
+        # consequence：该参数 finding 里的最高 severity 档（无 finding = 纯探索性参数）。
+        # 为什么取最高而不是平均：一条 critical 候选的存在就足以让它排到前面，
+        # 平均值会被同一参数里的噪声 finding 稀释掉真正的风险。
+        if fs:
+            consequence = max(
+                consequence_weight.get(str(f.get("severity", "")).lower(), default_consequence)
+                for f in fs
+            )
+        else:
+            consequence = default_consequence
+        # evidence_quality：已有 payload / evidence 素材 ⇒ 2.0。为什么翻倍：深挖入口成本
+        # 里最贵的一段是"复现素材"（请求原文、响应片段、payload），已有素材说明深挖只需解释
+        # 而非重新构造，单位预算的结论可信度更高。
+        evidence_quality = 1.0
+        for f in fs:
+            if any(
+                isinstance(f.get(k), str) and f.get(k).strip()
+                for k in ("payload", "evidence")
+            ):
+                evidence_quality = 2.0
+                break
+        # uncertainty_reduction：带候选标记 ⇒ 2.0。为什么翻倍：标记本身说明本地判定已给出
+        # 一个悬而未决的假设，深挖的产出直接消解这条不确定性（确认/证伪）；普通弱信号参数
+        # 只是泛泛再看一遍，期望信息增益低得多。
+        uncertainty_reduction = 2.0 if _is_candidate_signal(fs) else 1.0
+        # cost：该参数在 bundle_results 里的结果条数（最少 1，避免除零）。为什么用执行条数
+        # 当成本代理：条数越多意味着前面已花掉越多引擎调用/请求预算，继续深挖的边际成本越高；
+        # 放分母使"已经很贵的参数"排后，把预算留给更便宜即高增益的参数。
+        cost = max(1, len(bundle_results.get(param) or []))
+        return consequence * evidence_quality * uncertainty_reduction / cost
+
+    # 两类候选合并去重：键即参数名，纯探索性参数与候选级参数不会重复出现在返回列表里。
+    scored: Dict[str, float] = {}
+    # 1) 旧口径的探索性候选（无强 finding，且 bundle 结果为空或全 low/info）
     for param, results in bundle_results.items():
-        if param in param_has_strong:
+        if not param or param in param_has_strong:
             continue
-        if not results:
-            candidates.append(param)
-            continue
-        all_low = all(
+        all_low = (not results) or all(
             str(r.get("severity", "low")).lower() in ("low", "info", "低", "信息", "")
             for r in results
         )
         if all_low:
-            candidates.append(param)
-    return candidates
+            scored[param] = _score(param)
+    # 2) 候选级信号参数（新口径补收）：不在 bundle_results 里也收 —— 本地规则已产出
+    #    finding 就说明该参数值得解释，cost 按 0 条结果计为 1。
+    for param, fs in param_findings.items():
+        if not param or param in param_has_strong:
+            continue
+        if _is_candidate_signal(fs):
+            scored[param] = _score(param)
+    # 按 score 降序返回；同分时保持 bundle_results 插入序（sorted 稳定），
+    # 使相同增益下优先解释"先被执行到"的参数，结果可复现。
+    ordered = sorted(scored, key=lambda p: -scored[p])
+    logger.debug(
+        "🤖 [ReActDive] 候选评分：" + ", ".join(f"{p}={scored[p]:.2f}" for p in ordered)
+    )
+    return ordered
 
 
 def _merge_react_findings(self, report: Dict, param: str) -> int:
@@ -1693,27 +1898,111 @@ def _merge_react_findings(self, report: Dict, param: str) -> int:
 # ------------------------------------------------------------------
 # S2: 跨引擎攻击链路由（chain_router）
 # ------------------------------------------------------------------
-async def _run_chain_router(self):
-    """S2.2: 跨引擎攻击链路由——基于 S2.1 链信息把已确认发现串成后续动作。
+#: 链能力 → 具体执行器方法名（**唯一派发表**）。
+#: 加一条新链只需两处登记：① planning/capabilities.CHAIN_CAPABILITIES 里加一条依赖路径
+#: （requires → produces，且末步产出**影响事实** access:/written:/finding:）；② 这里加一条
+#: capability_id → 执行器方法名。**派发逻辑本身不改**（见 _run_chain_router）。
+#: 为什么按路径**末步**派发：前置步骤是链的"依赖证据"，末步才是真正要执行的动作。
+_CHAIN_EXECUTORS: Dict[str, str] = {
+    # SSRF 依赖路径末步：内网服务可达性 / Redis 未授权判定（影响：access:internal_service）
+    "chain:ssrf_internal_access": "_chain_ssrf",
+    # 上传依赖路径末步：产物被服务端解析执行（影响：access:webshell）
+    "chain:upload_exec_impact": "_chain_upload",
+}
 
-    确定性规则链（LLM 决策链后续叠加）：
-      - SSRF -> 对 evidence 中的内网地址做二次探测；命中 6379/Redis 特征 -> Redis 未授权链
-      - 文件上传 / LFI -> 验证上传产物是否可被服务端解析执行（-> RCE 链）
-    所有链式 finding 标记 source=chain_router。
+
+def _describe_chain_path(path: Dict) -> str:
+    """把依赖路径渲染成"需要什么 ⇒ 确立什么"的人话串（**纯日志**，绝不影响控制流）。"""
+    try:
+        parts = []
+        for s in (path or {}).get("steps") or []:
+            req = "/".join(getattr(s, "requires", None) or ())
+            est = "/".join(getattr(s, "establishes", None) or ())
+            parts.append(f"{getattr(s, 'capability_id', '?')}[需:{req} ⇒ 立:{est}]")
+        return " -> ".join(parts)
+    except Exception:  # noqa: BLE001 - 渲染失败不得影响派发
+        return ""
+
+
+def _chain_paths_for(findings) -> List[Dict]:
+    """求「证据支撑的依赖路径」（能力层故障一律 fail-open 成空表 ⇒ 调用方走兼容兜底）。"""
+    try:
+        from vulnclaw.ai.v100.planning.capabilities import (
+            build_capabilities,
+            parse_chain_paths,
+        )
+
+        return list(parse_chain_paths(
+            capabilities=build_capabilities(None, findings),
+            findings=findings,
+        ) or [])
+    except Exception as exc:  # noqa: BLE001 - 路径解析失败绝不阻断扫描（退回字符串匹配）
+        logger.debug(f"[ChainRouter] 依赖路径解析失败，退回字符串匹配: {exc}")
+        return []
+
+
+async def _run_chain_router(self):
+    """S2.2: 跨引擎攻击链路由——按「证据支撑的依赖路径」把已确认发现串成后续动作。
+
+    astra 路线图第 ⑥ 步（泛化链）：派发**不再**按 f["type"] 字符串匹配，而是先用通用
+    能力图求依赖路径（planning/capabilities.parse_chain_paths），再按路径**末步**的
+    capability 取具体执行器（_CHAIN_EXECUTORS）。因此：
+      - 每步都声明"需要什么（requires）/确立什么（establishes）"，且**无证据来源的步
+        不进路径**；
+      - **无证据支撑的路径不派发**（path_is_evidence_backed 为假 ⇒ 跳过并记 debug），
+        对应 astra 的"拒绝只涨严重性、不涨已演示影响的链"；
+      - 加新链 = 登记一条 Capability + 一条映射，**不改本函数**。
+    兼容：能力图解析不出任何路径时，退回**既有字符串匹配**派发（零回归）。
+    所有链式 finding 仍标记 source=chain_router。
     """
     if not settings.enable_chain_router:
         logger.debug("[ChainRouter] 未开启（ENABLE_CHAIN_ROUTER=false），跳过")
         return
     findings = getattr(self, "findings", None) or []
     chained = 0
-    for f in list(findings):
-        if not isinstance(f, dict):
-            continue
-        ftype = str(f.get("type", "")).lower()
-        if "ssrf" in ftype or "ssr" in ftype:
-            chained += await self._chain_ssrf(f)
-        elif any(k in ftype for k in ("upload", "上传", "lfi", "文件包含")):
-            chained += await self._chain_upload(f)
+    paths = _chain_paths_for(findings)
+    if paths:
+        from vulnclaw.ai.v100.planning.capabilities import path_is_evidence_backed
+
+        dispatched = set()
+        for path in paths:
+            # astra 硬闸：无证据支撑（有步缺证据 / 未演示影响）⇒ 整条不产出、不派发
+            if not path_is_evidence_backed(path):
+                logger.debug(f"[ChainRouter] 跳过无证据支撑的依赖路径: {_describe_chain_path(path)}")
+                continue
+            goal = str(path.get("goal") or "")
+            method_name = _CHAIN_EXECUTORS.get(goal)
+            if not method_name:
+                logger.debug(f"[ChainRouter] 依赖路径末步 {goal} 未登记执行器，跳过")
+                continue
+            finding_index = path.get("finding_index")
+            if not isinstance(finding_index, int) or not 0 <= finding_index < len(findings):
+                logger.debug(f"[ChainRouter] 依赖路径 {goal} 无归属 finding，跳过")
+                continue
+            key = (method_name, finding_index)
+            if key in dispatched:
+                continue
+            executor = getattr(self, method_name, None)
+            if executor is None:
+                logger.debug(f"[ChainRouter] 执行器 {method_name} 未绑定，跳过")
+                continue
+            dispatched.add(key)
+            logger.debug(
+                f"[ChainRouter] 依赖路径派发 {goal} -> {method_name}"
+                f"（已演示影响: {'/'.join(path.get('demonstrated_impact') or []) or '无'}）:"
+                f" {_describe_chain_path(path)}"
+            )
+            chained += await executor(findings[finding_index])
+    else:
+        logger.debug("[ChainRouter] 能力图未解析出依赖路径，退回既有字符串匹配派发")
+        for f in list(findings):
+            if not isinstance(f, dict):
+                continue
+            ftype = str(f.get("type", "")).lower()
+            if "ssrf" in ftype or "ssr" in ftype:
+                chained += await self._chain_ssrf(f)
+            elif any(k in ftype for k in ("upload", "上传", "lfi", "文件包含")):
+                chained += await self._chain_upload(f)
     if chained:
         logger.info(f"🔗 [ChainRouter] 攻击链合入 {chained} 个链式 finding（source=chain_router）")
 
@@ -1749,7 +2038,7 @@ async def _chain_ssrf(self, finding: Dict) -> int:
             status, text = resp[0], str(resp[1] or "")
             text_head = text[:200]
             is_redis = bool(
-                re.match(r"^[+-$*:]", text_head)
+                re.match(r"^[+\-$*:]", text_head)
                 or "redis_version" in text_head
                 or "redis" in text_head.lower()
             )
@@ -1759,7 +2048,7 @@ async def _chain_ssrf(self, finding: Dict) -> int:
                 "payload": addr,
                 "type": "SSRF-Redis未授权" if is_redis else "SSRF-内网探测",
                 "severity": "Critical" if is_redis else "High",
-                "ai_verdict": "高（SSRF链复测命中）",
+                "engine_confidence": "高（SSRF链复测命中）",
                 "confidence": "high",
                 "evidence": f"SSRF 通过 {param} 访问内网 {addr}，状态 {status}"
                             f"{'，Redis 未授权特征' if is_redis else ''}",
@@ -1796,7 +2085,7 @@ async def _chain_upload(self, finding: Dict) -> int:
                     "url": u,
                     "type": "文件上传-可执行文件",
                     "severity": "High",
-                    "ai_verdict": "高（上传产物可被解析执行，疑似 RCE 链）",
+                    "engine_confidence": "高（上传产物可被解析执行，疑似 RCE 链）",
                     "confidence": "medium",
                     "evidence": f"上传产物 {u} 可被访问且内容为 {ctype or '未知类型'}（状态 {status}），"
                                 f"存在被服务端解析执行的可能（-> RCE 链）",
@@ -2055,12 +2344,39 @@ async def _execute_cve_scan(self, task: Dict) -> Optional[Dict]:
     return None
 
 
-def _global_scan_endpoints(orch) -> List[str]:
+# 2026-10-20（工单 H）：这些目标级引擎的**判定判据就长在 query 里**，把 query 剥掉
+# 等于把判据一起剥掉 —— IDOR 的 _extract_id_params 靠 parse_qs 取 id 参数（auth_idor_engines.py:406），
+# 业务不变量的 derive_facts 靠 query 里的金额/券码等数值与字面量识别适用不变量（core/business_invariants.py:1185）。
+# 判定依据是**引擎名**，不是 URL 路径：靶场/业务路径不写死进生产代码。
+_QUERY_SENSITIVE_ENGINES = frozenset({"idor", "business_probe"})
+
+# 2026-10-22 R23：IDOR 全局扫描的**默认探针参数名**。与 IDOREngine.ID_PARAMS 首选项、
+# phases_taskgen._ID_PARAM_HINTS 的兜底值三者同源（都取 "id"），改一处不会漂移。
+_IDOR_PROBE_PARAM = "id"
+
+
+def _needs_endpoint_query(engine_name: str) -> bool:
+    """该目标级引擎是否需要**带 query** 的端点池（依据见 _QUERY_SENSITIVE_ENGINES 注释）。"""
+    return str(engine_name or "").strip().lower() in _QUERY_SENSITIVE_ENGINES
+
+
+def _global_scan_endpoints(orch, *, keep_query: bool = False, id_param: str = "") -> List[str]:
     """收集 recon 阶段发现的所有端点 URL，供全局（目标级）引擎精准探测。
 
     框架升级：此前全局引擎只拿到根 target，导致路径级漏洞（/redirect、/cors、
     /.env 等）对全局引擎不可见。现在把已发现端点（js_endpoints/apis/found_dirs）
     归一化后一并传入，新增/改造的全局引擎可据此逐端点探测。
+
+    :param keep_query: False（默认，保持历史行为）⇒ 剥掉 query 只留 path，按路径去噪；
+        True ⇒ 保留 query，只对**判定判据在 query 里**的引擎开放（见 _QUERY_SENSITIVE_ENGINES）。
+        保留时仍按整串去重，故同一 path 上的两种 query 只会活一条（上游 core.utils.endpoint_key
+        不含 query，同一 (scheme, host, path) 只能留一个代表 URL —— 这是上游天花板，本层不修）。
+
+    :param id_param: 仅 keep_query=True 且调用方显式给出时生效 —— 对池内**无 query** 的端点补一个
+        `?<id_param>=1` 探针形（判据见 _QUERY_SENSITIVE_ENGINES 注释与 phases_taskgen.py:2349
+        的 crawl_noparam_idor 补派：IDOREngine.scan() 的 _extract_id_params 只从 query/路径数字
+        提取参数，池内 /idor 这类端点 params 恒为空 ⇒ 不补 query 则参数级 IDOR 检测整体丢失）。
+        默认空串 ⇒ 行为与历史逐字一致（test_detection_line1.py 的默认调用不受影响）。
     """
     base = str(getattr(orch, "target", "")).rstrip("/")
     brief = getattr(orch, "_recon_brief", None) or {}
@@ -2072,10 +2388,83 @@ def _global_scan_endpoints(orch) -> List[str]:
             if not isinstance(u, str) or not u:
                 continue
             if u.startswith("http") or u.startswith("ws"):
-                out.append(u.split("?")[0].rstrip("/"))
+                # keep_query 时只去尾斜杠：query 是判据的一部分，不能碰。
+                _u = u
+                if keep_query and id_param and "?" not in _u:
+                    _u = _u + "?" + id_param + "=1"
+                out.append(_u.rstrip("/") if keep_query else _u.split("?")[0].rstrip("/"))
             elif u.startswith("/"):
-                out.append((base + u).split("?")[0].rstrip("/"))
+                _abs = base + u
+                if keep_query and id_param and "?" not in _abs:
+                    _abs = _abs + "?" + id_param + "=1"
+                out.append(_abs.rstrip("/") if keep_query else _abs.split("?")[0].rstrip("/"))
     return list(dict.fromkeys(out)) or [base]
+
+
+def _check_only_global_pairs(orch) -> List[Tuple[str, str]]:
+    """check()-only 引擎的全局兜底探测对：[(完整URL含query, 参数名), ...]。
+
+    2026-10-19：SSTI/SQLi/CMDI/NoSQL/RFI 等注入族引擎只实现了 `check()`（参数级范式），
+    未覆写 `scan` ⇒ 全局路径调 `engine.scan` 命中 `BaseEngine.scan` 的 `return []`，
+    **恒零产出**。兜底：从 recon 端点（与 `_global_scan_endpoints` 同源，但**保留 query**）
+    解析 query 参数，逐 (url, param) 交给 `engine.check`。铁律：无 query 参数的端点
+    直接跳过 —— **绝不猜参数**（猜参数是 check 范式任务生成器的职责，不是兜底的）。
+    上限：端点数 ≤ settings.global_check_max_endpoints，
+    每端点参数数 ≤ settings.global_check_max_params_per_endpoint（防风暴）。
+    """
+    base = str(getattr(orch, "target", "")).rstrip("/")
+    brief = getattr(orch, "_recon_brief", None) or {}
+    from urllib.parse import urlsplit, parse_qsl
+    max_eps = max(0, int(settings.global_check_max_endpoints))
+    max_params = max(0, int(settings.global_check_max_params_per_endpoint))
+    pairs: List[Tuple[str, str]] = []
+    if max_eps == 0 or max_params == 0:
+        return pairs
+    seen_urls: set = set()
+    for key in ("js_endpoints", "apis", "found_dirs", "crawled_endpoints", "ws_endpoints"):
+        for u in brief.get(key, []) or []:
+            # 2026-10-20：端点池的**权威形态**是 merge_endpoints() 产出的
+            # {"url": ..., "params": [...]}（core/utils.py:4712），且 merge_endpoints
+            # 明确允许"URL 不带 query 但 params 有值"（url 常已 split('?')）。
+            # 原实现只读 u["url"] 再要求 URL 自带 query ⇒ dict 的 params 被整列丢弃，
+            # 这类端点**一个 (url,param) 对都不产生** ⇒ 兜底分支"进了但一次 check 都没调"
+            # ⇒ 仍 record_run(findings=0)，账本读作「查过、无漏洞」。
+            # 铁律不动：只接受池里**显式声明**的 params，绝不由路径猜参数名。
+            _dp: List[str] = []
+            if isinstance(u, dict):
+                _raw_dp = u.get("params")
+                if isinstance(_raw_dp, (list, tuple, set)):
+                    _dp = [str(_x) for _x in _raw_dp if isinstance(_x, str) and _x]
+                u = u.get("url") or ""
+            if not isinstance(u, str) or not u:
+                continue
+            if u.startswith("http") or u.startswith("ws"):
+                full = u
+            elif u.startswith("/"):
+                full = base + u
+            else:
+                continue
+            if full in seen_urls:
+                continue
+            seen_urls.add(full)
+            try:
+                _sp = urlsplit(full)
+                if not _sp.query and not _dp:
+                    continue  # 无 query 且池内无显式 params：跳过，不猜参数
+                params = [k for k, _ in parse_qsl(_sp.query, keep_blank_values=True)]
+                # query 在前（保 URL 出现顺序），池内显式 params 追加，统一去重。
+                params = list(dict.fromkeys(params + _dp))
+            except Exception:  # noqa: BLE001 - 坏 URL 直接跳过
+                continue
+            # 去重参数名后截到上限（按 URL 出现顺序）
+            uniq_params = list(dict.fromkeys(params))[:max_params]
+            for param in uniq_params:
+                pairs.append((full, param))
+            if len(seen_urls) >= max_eps:
+                break
+        if len(seen_urls) >= max_eps:
+            break
+    return pairs
 
 
 async def _execute_artifact_scan(self, task: Dict) -> Optional[Dict]:
@@ -2180,6 +2569,7 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
         #     已补 `tests/test_defect_a_mark_done_timing.py::TestGlobalScanKeepsEngineOutput`，
         #     并实测「撤掉本修复 ⇒ 该测试变红、恢复 ⇒ 变绿」。
         _cp = None
+    _fallback_used = False
     try:
         # 2026-10-09：目标级引擎同样补传 `authorities`（本轮**显式授权**目标集，
         # 与 `_engine_task_target_allowed` 的 ② 同源，见 `_scan_authorized_hosts`）。
@@ -2191,7 +2581,64 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
         # ⚠️ 安全性：实测静态登记的 40/40 个全局引擎 `scan` 签名均含 `**kwargs`
         #   （探针 `_runtime_cache/verify/_probe_scan_signatures.py`：会因该 kwarg
         #   TypeError 的引擎数 = 0）⇒ 对既有引擎**零行为影响**，它们只是多收一个不用的 kwarg。
-        if engine_name == "info_leak":
+        # 2026-10-19：check()-only 引擎兜底 —— 注入族引擎（sqli/cmdi/ssti/nosql/rfi）
+        # 只实现 `check()`（参数级范式），未覆写 `scan` ⇒ 走上面的 `engine.scan` 只会命中
+        # `BaseEngine.scan` 的 `return []`（engines/base.py:660），**恒零产出**。判据沿 MRO：
+        # 仅当除 BaseEngine 外没有任何类在 `__dict__` 里定义 `scan`、且引擎有 `check` 时
+        # 才走兜底 —— 有覆写的引擎行为完全不变。
+        _scan_overridden = any(
+            "scan" in getattr(_cls, "__dict__", {})
+            for _cls in type(engine).__mro__
+            if _cls is not BaseEngine
+        )
+        if not _scan_overridden and hasattr(engine, "check"):
+            # 兜底：遍历 recon 端点的 query 参数，逐 (url, param) 调 engine.check，
+            # 记账口径与 _execute_engine_check 对齐（_total_engine_calls /
+            # _record_engine_metric / coverage ledger）。无 query 的端点跳过（不猜参数），
+            # 上限见 settings.global_check_max_endpoints / global_check_max_params_per_endpoint。
+            results = []
+            _fallback_used = True
+            _pairs = _check_only_global_pairs(self)
+            for _url, _param in _pairs:
+                _t0 = time.monotonic()
+                try:
+                    _normal = await _fetch_normal_response(self, _url)
+                    if _normal is None or _baseline_unusable(_normal):
+                        _normal = (0, "", {})
+                    _pq = _url.split("?", 1)[1] if "?" in _url else ""
+                    _res = await asyncio.wait_for(
+                        engine.check(
+                            url=_url,
+                            param=_param,
+                            normal_resp=_normal,
+                            parsed_query=_pq,
+                            session=self.session,
+                        ),
+                        timeout=120,
+                    )
+                    self._total_engine_calls += 1
+                    self._record_engine_metric(
+                        engine_name, time.monotonic() - _t0, hit=bool(_res)
+                    )
+                    if _res:
+                        _res.setdefault("engine", engine_name)
+                        _res.setdefault("parameter", _param)
+                        _res.setdefault("url", _url)
+                        results.append(_res)
+                except asyncio.TimeoutError:
+                    self._record_engine_metric(
+                        engine_name, time.monotonic() - _t0, hit=False, timeout=True
+                    )
+                except Exception as _e:  # noqa: BLE001 - 单参数失败不拖垮整批
+                    self._record_engine_metric(
+                        engine_name, time.monotonic() - _t0, hit=False, error=True
+                    )
+                    logger.debug(f"   ⚠️ check 兜底 {engine_name} {_param}@{_url} 失败: {_e}")
+            if _pairs:
+                logger.info(
+                    f"   🔎 check()-only 兜底 {engine_name}: {len(_pairs)} 个 (url,param) 对"
+                )
+        elif engine_name == "info_leak":
             max_paths = task.get("max_paths", settings.max_paths)  # 2026-10-03：兜底 150 → settings，与 taskgen 同一口径
             results = await engine.scan(target, self.session, max_paths=max_paths,
                                         authorities=_scan_authorized_hosts(self),
@@ -2199,13 +2646,24 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
         else:
             results = await engine.scan(target, self.session,
                                         authorities=_scan_authorized_hosts(self),
-                                        endpoints=_global_scan_endpoints(self))
+                                        endpoints=_global_scan_endpoints(
+                                            self, keep_query=_needs_endpoint_query(engine_name),
+                                            id_param=(_IDOR_PROBE_PARAM
+                                                       if str(engine_name).strip().lower() == "idor"
+                                                       else "")))
         # 引擎**成功返回**后才记完成（失败会走下面的 except，不写 checkpoint ⇒ 下轮可重试）
         if _cp is not None:
             try:
                 _cp.mark_task_done(engine_name, target, "")
             except Exception:  # noqa: BLE001 - 标记失败绝不能影响扫描
                 audit_suppressed()
+        # P0-1（2026-10）：饥饿判据提前到入队前算一次，入队门与下方账本共用同一结果。
+        # 判据本体是纯函数、无副作用（:2649），调用次数仍为 1 次（账本块复用）。
+        _g_starve = ""
+        try:
+            _g_starve = _evidence_starve_reason(target)
+        except Exception:  # noqa: BLE001 - 判据异常绝不影响扫描
+            audit_suppressed()
         if results:
             for r in results:
                 if self._dedup_key(r) not in self._seen_ut:
@@ -2216,6 +2674,19 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                         except Exception:  # noqa: BLE001
                             audit_suppressed()
                     self._add_finding(r, engine_name)
+                    # P0-1：全局扫描路径的 finding 同样必须进验证队列。
+                    # 原实现只 _add_finding 入库就结束 ⇒ 这些 finding 永远没有 ai_verdict
+                    # ⇒ 终稿门（phases_verify.py:2700-2701）必判存疑 → pending_review。
+                    # 与 _execute_engine_check 的正常路径（:3017-3023）同形。
+                    # 饥饿路径不排队：基线是控制面哨兵正文，证据无效力；账本已 record_skipped ⇒ 下轮重扫。
+                    if isinstance(r, dict) and not _g_starve:
+                        try:
+                            self._pending_verify.append(r)
+                            self._funnel_bump("queued_for_verify")
+                            await self._stream_notify_pending(1)
+                            logger.debug(f"   ✅ {engine_name} finding 已入验证队列: {r.get('type')}")
+                        except Exception as _qe:  # noqa: BLE001 - 入队失败绝不影响扫描
+                            logger.debug("   [StreamVerify] 全局 finding 入队失败（不影响 finding）: %s", _qe)
                     logger.info(f"   🌐 {engine_name} 发现: {r.get('type')}")
                     if engine_name == "business_logic":
                         self._business_findings += 1
@@ -2234,12 +2705,26 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                     # 现在显式记账 + INFO 可见（下一轮就能一眼定位漏斗在哪一段漏水）。
                     self._funnel_bump("dropped", 1, "dedup_seen_ut")
                     logger.info(f"   ♻️ {engine_name} 命中被 (url,type) 去重挡下: {r.get('type')}")
-        self._record_engine_metric(engine_name, time.monotonic() - start, hit=bool(results))
+        if not _fallback_used:
+            # check 兜底路径已在逐 (url,param) 粒度记过 metric，这里只补 ledger 汇总，避免 calls 双计
+            self._record_engine_metric(engine_name, time.monotonic() - start, hit=bool(results))
         if _gc_ledger is not None:
             try:
-                _gc_ledger.record_run(str(target), engine_name,
-                                      findings=len(results or []),
-                                      duration=round(time.monotonic() - start, 3))
+                # _g_starve 已在入队前算过（P0-1），此处复用，避免重复调用饥饿判据
+                if _g_starve and not _fallback_used:
+                    # 逐 (url,param) 的 check 兜底路径已在 _execute_engine_check 内按对记账，
+                    # 这里只在整批全局扫描时替换 ran ⇒ 避免重复行。
+                    _gc_ledger.record_skipped(str(target), engine_name, _g_starve)
+                    _mark_be = getattr(self, "_mark_budget_exhausted", None)
+                    if _mark_be is not None:
+                        try:
+                            _mark_be(_g_starve)
+                        except Exception:  # noqa: BLE001 - 收尾标志绝不影响扫描
+                            pass
+                elif not _g_starve:
+                    _gc_ledger.record_run(str(target), engine_name,
+                                          findings=len(results or []),
+                                          duration=round(time.monotonic() - start, 3))
             except Exception:  # noqa: BLE001 - 记账失败绝不影响扫描
                 pass
     except Exception as e:  # noqa: BLE001
@@ -2263,6 +2748,168 @@ def _baseline_unusable(resp) -> bool:
     except Exception:  # noqa: BLE001 - 形态不对一律视为不可用
         return True
     return status != 200 or not text.strip()
+def _cache_normal_response(self, target: str, resp) -> None:
+    """写入基线响应并**同步打时间戳**（2026-10-20 D1/D2 统一写入口）。
+
+    事故：`_normal_responses` 有 4 个写点，只有 `_fetch_normal_response` 会顺手写
+    `_normal_responses_ts`；phases_recon 两处与 dag/executor 一处写完就收工，TTL 侧读到
+    ts=0 ⇒ age≈1.79e9s ⇒ 恒 stale ⇒ 每个任务都重拉同一份基线（R12 日志 1086 条 ♻️ vs 466 条
+    正常基线，日志文本「♻️ 基线过期（age=1792445435s, ttl=300s）」）。统一到本函数后，
+    任何写点都必然带 ts。
+
+    兼容只带 `_normal_responses` 的轻量桩（tests/test_memory_feedback.py::_ReconSelf 等）：
+    ts 字典缺失时按需创建，不抛 AttributeError。
+    """
+    ts_map = getattr(self, "_normal_responses_ts", None)
+    if not isinstance(ts_map, dict):
+        ts_map = {}
+        self._normal_responses_ts = ts_map
+    self._normal_responses[target] = resp
+    self._normal_responses_ts[target] = time.time()
+    # 好基线覆盖了「不可用」结论 ⇒ 撤掉负缓存标记（否则 TTL 内还会跳过重取）。
+    unusable_map = getattr(self, "_normal_responses_unusable", None)
+    if isinstance(unusable_map, dict):
+        unusable_map.pop(target, None)
+
+
+# ============================================================
+# D 类『证据饥饿』：控制平面拦下的执行不是 ran（2026-10-19）
+# ============================================================
+# 事故背景（第六轮 8090 实测）：per-host HTTP 预算 2500 于 16:41:13 耗尽，之后每次
+# safe_request 都被 core/utils.py:_http_request 短路成 status=0 + 哨兵正文，而
+# _fetch_normal_response 原样把 (0, 哨兵) 当基线交给引擎；引擎的 payload 请求同样被拦，
+# 最终仍 record_run(..., findings=0) 落 ran ⇒ coverage 读作『查了、无漏洞』，报告整族
+# MISS（/cmdi、/nosql、/ldap 各 26 次 ran/0）。判据只回答『本轮有没有拿到服务端字节』，
+# 不参与任何漏洞判定，也不放宽任何检测阈值。
+_STARVE_BUDGET = "evidence_starved:budget"
+_STARVE_BREAKER = "evidence_starved:breaker"
+_STARVE_KILLSWITCH = "evidence_starved:killswitch"
+_STARVE_EGRESS = "evidence_starved:egress"
+# 只认**主机级/URL 级确定性拦截**——它们对同一 target 的每一次请求都成立。
+# 故意不收 [REQUEST-DEDUPLICATED]：去重是『相同请求』的 TTL 跳过，攻击载荷本身互不相同，
+# 盲注/时间盲注仍可能命中；把它当饥饿会误杀真实检测（收益抵不上风险）。
+_STARVE_PREFIX_REASON = (
+    ("[REQUEST-BUDGET]", _STARVE_BUDGET),
+    ("[REQUEST-BREAKER]", _STARVE_BREAKER),
+    ("[REQUEST-KILLSWITCH]", _STARVE_KILLSWITCH),
+    ("Blocked by egress/", _STARVE_EGRESS),
+)
+
+
+def _evidence_starve_reason(target: str, normal_resp=None) -> str:
+    """本轮该 target 是否**拿不到服务端字节**；返回原因键，健康返回 ""。
+
+    判定顺序即信息量优先级（预算计数只增不减 ⇒ 一旦耗尽整轮不可恢复，是最强解释）。
+    normal_resp 只取其正文前缀，用于识别『基线本身就是控制面自述文本』这一形态。
+    """
+    try:
+        if http_budget_exhausted(str(target)):
+            return _STARVE_BUDGET
+    except Exception:  # noqa: BLE001 - 记账判据绝不影响扫描
+        pass
+    try:
+        body = ""
+        if normal_resp is not None:
+            if isinstance(normal_resp, dict):
+                body = str(normal_resp.get("text") or "")
+            else:
+                body = str((normal_resp[1] if len(normal_resp) > 1 else "") or "")
+        body = body.lstrip()
+        for _prefix, _reason in _STARVE_PREFIX_REASON:
+            if body.startswith(_prefix):
+                return _reason
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if http_breaker_tripped(str(target)):
+            return _STARVE_BREAKER
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
+
+
+# 2026-10-20（子代理 C）：预算耗尽即收尾 —— 把静默 MISS 变成显式未覆盖。
+#
+# 事故（第六轮 8090 实测）：per-host HTTP 预算 16:41:13 耗尽后，原实现只在**单任务**层面
+# record_skipped + return None，调用方照常继续派发 ⇒ 剩余 (engine,url,param) 每个都拿
+# (0,哨兵) 基线、照常 record_run(findings=0) ⇒ 整族读作『查了、无漏洞』，而报告里
+# confirmation_funnel_summary.failure_reasons.budget_exhausted 恒为 0（完全不可见）。
+#
+# 判据：全局 per-host 预算耗尽 = 本轮**不可恢复**（预算计数只增不减）⇒ 收尾；
+# breaker / killswitch / egress / dedup 都是**瞬时**拦截，下一批请求可能就通了 ⇒ 一律不收尾。
+_BUDGET_EXHAUSTED_REASON = "budget_exhausted:per_host_http_budget"
+
+
+def _mark_budget_exhausted(self, starve_reason: str) -> bool:
+    """命中**全局 per-host 预算耗尽** ⇒ 置实例收尾标志；返回是否首次置位。
+
+    只认 `_STARVE_BUDGET`：预算计数只增不减 ⇒ 对同一 target 的后续请求必然同样被拦，
+    继续派发只会产出『基线=哨兵正文』的假 ran/0。
+    其余哨兵（breaker/killswitch/egress）与 dedup 是瞬时/请求级拦截，**不得**当收尾条件。
+    """
+    try:
+        if str(starve_reason or "") != _STARVE_BUDGET:
+            return False
+        if getattr(self, "_budget_exhausted_global", False):
+            return False
+        self._budget_exhausted_global = True
+        logger.warning(
+            "   🧯 [预算耗尽] 全局 per-host HTTP 预算已耗尽 ⇒ 本轮提前收尾；"
+            "剩余任务记 coverage=skipped(budget_exhausted)，不再以 (0,哨兵) 基线伪造 ran/0"
+        )
+        return True
+    except Exception:  # noqa: BLE001 - 收尾标志绝不影响扫描
+        return False
+
+
+async def _sweep_budget_exhausted_tasks(self) -> int:
+    """把队列里**尚未执行**的任务全部记 skipped(budget_exhausted) 并出队。
+
+    幂等：`_budget_swept` 在第一个 await 之前同步置位 ⇒ 多 worker 同时命中只扫一次。
+    返回本轮处理条数。
+    """
+    if getattr(self, "_budget_swept", False):
+        return 0
+    self._budget_swept = True
+    swept = 0
+    q = getattr(self, "task_queue", None)
+    if q is None:
+        return 0
+    while True:
+        try:
+            full = await q.get_next_full()
+        except Exception:  # noqa: BLE001 - 队列异常 ⇒ 停止扫描（已记的保留）
+            break
+        if full is None:
+            break
+        try:
+            task_id, task = full
+        except Exception:  # noqa: BLE001
+            break
+        if isinstance(task, dict) and task.get("__done_sentinel__") is True:
+            break
+        if not isinstance(task, dict):
+            task = {}
+        target = str(task.get("target") or "")
+        engine = str(task.get("engine") or "unknown")
+        try:
+            from vulnclaw.core.coverage import get_coverage_ledger as _gcl
+            _lg = _gcl(target=target)
+            if _lg is not None:
+                _lg.record_skipped(target, engine, _BUDGET_EXHAUSTED_REASON)
+        except Exception:  # noqa: BLE001 - 记账失败绝不影响收尾
+            pass
+        try:
+            await q.complete_task(task_id, success=False)
+        except Exception:  # noqa: BLE001
+            pass
+        swept += 1
+    self._budget_skipped_tasks = int(getattr(self, "_budget_skipped_tasks", 0) or 0) + swept
+    if swept:
+        logger.warning(
+            f"   🧯 [预算耗尽] 剩余 {swept} 个任务已记 skipped(budget_exhausted)"
+        )
+    return swept
 
 
 async def _fetch_normal_response(self, target: str, force: bool = False):
@@ -2282,7 +2929,15 @@ async def _fetch_normal_response(self, target: str, force: bool = False):
     if not hasattr(self, "_normal_responses_ts"):
         self._normal_responses_ts = {}
     try:
-        resp = await safe_request(target, self.session, method="GET", timeout=15)
+        # 2026-10-18：基线是**证据观测**，必须绕过进程级去重。
+        # 原实现不传 no_dedup ⇒ 之前任意一次相同 (method,url,body) 的请求进过
+        # http_dedup_should_skip 的 TTL 窗口（HTTP_DEDUP_TTL_S=600）时，本次基线拿到
+        # status=0 + "[REQUEST-DEDUPLICATED] 与近期请求完全相同，已跳过"（36 字节）。
+        # 该哨兵随后被原样当作 normal_resp 传给所有 diff 类引擎，
+        # 造成"响应长度异常变化 100%"的满地误报（实测 standard 轮 53 条里 11 条 cmdi、
+        # 6 条 lfi、5 条 ssrf 疑似全部由此而来）。注意 no_dedup 进入
+        # scanner._build_cache_key ⇒ 基线请求自动切到独立缓存槽，不会复用被污染的条目。
+        resp = await safe_request(target, self.session, method="GET", timeout=15, no_dedup=True)
         normal_resp = ((resp[0], resp[1], resp[2] if len(resp) > 2 else {})
                        if resp is not None else (0, "", {}))
     except Exception:  # noqa: BLE001
@@ -2292,6 +2947,12 @@ async def _fetch_normal_response(self, target: str, force: bool = False):
             f"   ⚠️ 基线不可用（status={normal_resp[0]}, len={len(str(normal_resp[1] or ''))}）: {target}"
             f" —— 不落缓存（后续任务会重试），该轮 diff 类判据按无基线处理"
         )
+        # 2026-10-20（D2 负缓存）：不可用结论**只留时间戳、绝不存响应体**。同一 target 连续
+        # 404 时不再每轮重拉；engines/base.py::has_response_diff 没有非 200 分支，把 404 正文
+        # 写进 _normal_responses 会凭空算出 length_diff 制造误报，故此处只写 _unusable[target]。
+        _unusable_map = getattr(self, "_normal_responses_unusable", None)
+        if isinstance(_unusable_map, dict):
+            _unusable_map[target] = time.time()
         return normal_resp
     async with self._normal_responses_lock:
         if force or target not in self._normal_responses:
@@ -2299,8 +2960,10 @@ async def _fetch_normal_response(self, target: str, force: bool = False):
                 oldest_key = next(iter(self._normal_responses))
                 del self._normal_responses[oldest_key]
                 self._normal_responses_ts.pop(oldest_key, None)
-            self._normal_responses[target] = normal_resp
-            self._normal_responses_ts[target] = time.time()
+                _evicted_unusable = getattr(self, "_normal_responses_unusable", None)
+                if isinstance(_evicted_unusable, dict):
+                    _evicted_unusable.pop(oldest_key, None)
+            self._cache_normal_response(target, normal_resp)
     return normal_resp
 
 
@@ -2398,7 +3061,12 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
     if settings.engine_early_stop_on_confirmed and (target, param) in self._confirmed_params:
         _confirmed_cats = self._confirmed_categories.get((target, param), set())
         _eng_cat = vuln_category(engine_name)
-        if _eng_cat in _confirmed_cats:
+        # 2026-10-22 R20 补：'misc' 是"未归类"而不是"一类"。未归类的引擎
+        # （R20 实证 idor/jwt/file_upload/struts2_ognl/... 全落 misc）不参与早停，
+        # 否则同参数上任意 High/Critical 确认就把所有正交专项一网打尽。
+        if _eng_cat == 'misc':
+            _eng_cat = None
+        if _eng_cat and _eng_cat in _confirmed_cats:
             logger.info(f"   ⏭️ [早停] 同参数已确认同类漏洞({_eng_cat})，跳过 {engine_name} on {param}")
             return None
     # E1: 增量扫描——跳过上次已扫端点/参数
@@ -2433,7 +3101,14 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
         _ts = float(getattr(self, "_normal_responses_ts", {}).get(target) or 0.0)
         _stale = bool(normal_resp is not None and (time.time() - _ts) > _ttl)
         _bad = bool(normal_resp is not None and _baseline_unusable(normal_resp))
-        _need_refresh = normal_resp is None or _stale or _bad
+        # 2026-10-20（D2 负缓存）：坏基线原本「只警告、不落任何东西」⇒ 同一个 404 目标被每个
+        # 任务重拉一遍（R12：同一 target 366 次 ⚠️ 基线不可用）。这里给「不可用」结论一个短 TTL 标记，
+        # 标记**只存时间戳**（见 _fetch_normal_response 内注释），绝不把响应体写进 _normal_responses。
+        _unusable_ttl = float(settings.normal_baseline_unusable_ttl_s or 120)
+        _u_ts = float(getattr(self, "_normal_responses_unusable", {}).get(target) or 0.0)
+        # 只有「压根没有基线」才吃负缓存；已有基线但 stale/坏基线仍要重取。
+        _u_fresh = bool(normal_resp is None and (time.time() - _u_ts) < _unusable_ttl)
+        _need_refresh = (normal_resp is None or _stale or _bad) and not _u_fresh
         if _need_refresh:
             inflight = self._normal_resp_inflight.get(target)
             if inflight is None:
@@ -2469,17 +3144,69 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             normal_resp.get("text", "") or "",
             normal_resp.get("headers", {}) or {},
         )
+    # D 类收口（2026-10-19）：上一步若判定本轮拿不到服务端字节，跑引擎只会得到 None，
+    # 却会被下面记成 ran/0 —— 读起来是『查过、没漏洞』。改为 skipped + 原因（可重试），
+    # 不动 _total_engine_calls、不写 checkpoint ⇒ 下一轮预算恢复后照常重跑。
+    _starve = _evidence_starve_reason(target, normal_resp)
+    if _starve:
+        self._starved_engine_skips = int(getattr(self, "_starved_engine_skips", 0) or 0) + 1
+        _logged = getattr(self, "_starved_logged", None)
+        if _logged is None:
+            _logged = set()
+            self._starved_logged = _logged
+        _key = (str(target).split("//")[-1].split("/")[0].lower(), _starve)
+        if _key not in _logged:
+            _logged.add(_key)
+            logger.warning(
+                f"   🚫 [证据饥饿] {engine_name} 跳过 {target}：{_starve}"
+                "（该目标本轮请求被控制平面拦下 ⇒ 未观测到服务端字节，不等于无漏洞；"
+                "已记 coverage=skipped 供下轮重试）"
+            )
+        if _ledger is not None:
+            try:
+                _ledger.record_skipped(str(target), engine_name, _starve)
+            except Exception:  # noqa: BLE001
+                pass
+        # 2026-10-20（子代理 C）：预算耗尽不再只退单任务 ⇒ 置全局收尾标志，
+        # 由派发循环在下一轮 break 并 sweep 剩余任务（其它哨兵瞬时，不收尾）。
+        _mark_be = getattr(self, "_mark_budget_exhausted", None)
+        if _mark_be is not None:
+            try:
+                _mark_be(_starve)
+            except Exception:  # noqa: BLE001 - 收尾标志绝不影响扫描
+                pass
+        return None
     parsed_query = target.split('?')[1] if '?' in target else ''
     current_model = await self._get_next_model()
     provider_key = self._model_to_provider.get(current_model)
     _t0 = time.monotonic()
+    # 2026-10-20 修（SQLi 召回损失）：外层 bundle 对每个引擎套 engine_task_timeout_s
+    # （默认 90s）的 asyncio.wait_for（见 _run_one），超时即 return None ⇒ 该引擎本轮
+    # **已确认的 finding 全部丢弃**，且不写 coverage。此前这里又硬编码 timeout=120，
+    # 而 120 > 90 ⇒ 这层永不触发、纯属死代码，引擎拿不到任何预算信息，只能被整轮砍掉。
+    # 改法：把墙钟 deadline 灌进 kwargs，让引擎自己按阶段提前收口并返回已确认结果；
+    # 这里的 wait_for 退化为**兜底**（引擎完全无视 deadline 卡死时才生效），留 5s 余量。
+    _engine_budget = float(settings.engine_task_timeout_s or 90)
+    # 2026-10-21 修（R19 实测 bundle 子超时 9 次 ⇒ 已确认 finding 整份丢失）：
+    # 内层引擎 deadline 必须显著小于外层 wait_for，否则外层先到点取消协程。
+    # 旧实现：内层 deadline = 预算-3s(87s)，内层 wait_for = 剩余+5s(92s)，而外层
+    # _run_one 的 wait_for = _per_engine(90s) ⇒ 内层上限(92s) > 外层(90s) ⇒
+    # 引擎永远没有收口余量；注释写的『留 5s 余量』与代码方向相反。
+    # 现：内层 deadline = 预算-15%(76.5s)，引擎按 deadline 自行收口并返回部分结果；
+    #     内层 wait_for = 剩余+8s(84.5s) 仍 < 外层(90s) ⇒ 结果先于取消返回。
+    _kill_margin = max(4.0, min(20.0, _engine_budget * 0.15))
+    # 共享单例 engine：max_payloads 被本调用改写 ⇒ 必须在 finally 恢复原值，否则同一
+    # 引擎被多参数/多目标并发调度时会互相串改 payload 上限（并发串改风险）。
+    _orig_max_payloads = None
     try:
         if hasattr(engine, 'max_payloads'):
+            _orig_max_payloads = engine.max_payloads
             engine.max_payloads = payload_limit
-        kwargs = {}
+        # deadline 统一口径：编排器墙钟预算 - 3s 收口余量，留给返回后的记账/后处理
+        kwargs = {"deadline": time.monotonic() + max(1.0, _engine_budget - _kill_margin)}
         if engine_name in ("cmdi", "ssrf") and self._collaborator_domain:
             kwargs["interactsh_domain"] = self._collaborator_domain
-        if engine_name == "state_chain":
+        if engine_name in ("state_chain", "stored_tracker"):  # R18: stored_tracker 同样消费端点清单
             # 二次/存储型触发需要已知消费端点列表；recon 未发现端点时引擎自行跳过该分支
             kwargs["endpoints"] = _global_scan_endpoints(self)
         if settings.incremental_scan or getattr(self, "_resume_skip_done", False):
@@ -2500,7 +3227,8 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 session=self.session,
                 **kwargs
             ),
-            timeout=120
+            # 兜底上限 = 剩余预算 + 5s；正常路径由引擎自己在 deadline 前收口
+            timeout=max(1.0, kwargs["deadline"] - time.monotonic()) + 8.0
         )
         # 引擎**成功返回**后才记完成（超时/异常走下面 except，不写 checkpoint ⇒ 下轮可重试）
         if _cp2 is not None:
@@ -2567,6 +3295,10 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 direct_finding['url'] = target
                 direct_finding['source'] = 'local_filter'
                 self._pending_verify.append(direct_finding)
+                # 2026-10-20（子代理 C）：漏账修复——原先只有下面 engine result 那处 bump，
+                # 本处直接入队不 bump ⇒ orchestrator._gap = hits - published - queued 恒为
+                # 负数，「有命中没进验证」的告警永不触发。
+                self._funnel_bump("queued_for_verify")
                 try:
                     await self._stream_notify_pending(1)
                 except Exception as _se:  # noqa: BLE001
@@ -2604,16 +3336,17 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
         await self.rate_limiter.record_failure(current_model, 408, "Timeout")
         if provider_key:
             await self.balancer.record_result(provider_key, success=False, status_code=408)
-        # 2026-09-21：文案原写 60s，但上面 `asyncio.wait_for(..., timeout=120)` 实际是 120s
-        # （误导排查，实测 security_headers/info_leak 各 ~120s 即止）；同时计入命中漏斗——
+        # 2026-09-21：文案原写 60s，但当时上面 `asyncio.wait_for(..., timeout=120)` 实际是
+        # 120s（误导排查，实测 security_headers/info_leak 各 ~120s 即止）；同时计入命中漏斗——
         # 超时是"引擎命中被丢"的主要来源之一。
+        # 2026-10-20：内层硬编码 120 已改成「引擎预算 + 5s 兜底」，这里按实际预算上报。
         self._funnel_bump("dropped", 1, "engine_timeout")
-        logger.warning(f"   ⏭️ 引擎检查超时(120s): {engine_name} {param}")
+        logger.warning(f"   ⏭️ 引擎检查超时({_engine_budget + 5.0:.0f}s): {engine_name} {param}")
         # 统一台账：超时=**没测完**，不是"没问题"。复核 AI 可据此单独重跑该引擎+参数。
         self._pending_review_add(
             kind="gap", reason="engine_timeout",
             extra={"engine": engine_name, "param": param, "target": str(target),
-                   "timeout_s": 120})
+                   "timeout_s": round(_engine_budget + 5.0)})
         self._record_engine_metric(engine_name, time.monotonic() - _t0, hit=False, timeout=True)
         if _ledger is not None:
             try:
@@ -2645,4 +3378,11 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             except Exception:  # noqa: BLE001
                 pass
         return None
-__all__ = ['_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_run_burp_scan', '_ingest_burp_bridge', '_merge_burp_findings', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_artifact_scan', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_merge_react_findings', '_run_chain_router', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed']
+    finally:
+        # 恢复共享单例 engine.max_payloads（并发串改风险的修复点，见 try 内注释）
+        if _orig_max_payloads is not None:
+            try:
+                engine.max_payloads = _orig_max_payloads
+            except Exception:  # noqa: BLE001
+                pass
+__all__ = ['_cache_normal_response', '_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_run_burp_scan', '_ingest_burp_bridge', '_merge_burp_findings', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_artifact_scan', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_merge_react_findings', '_run_chain_router', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed', '_mark_budget_exhausted', '_sweep_budget_exhausted_tasks']

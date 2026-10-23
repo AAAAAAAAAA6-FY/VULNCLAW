@@ -60,14 +60,19 @@ __all__ = [
 ]
 
 # 参数名 → 语义类（业务参数命名千变万化，这里只做保守归类）
+#: 表级不变式：每个 key 必须**自含**（出现在自己的 value 元组里）。
+#: 否则该字面名两头落空：精确阶段 low in words 不成立，包含阶段受 len(w)>=4 阈值
+#: 限制（该阈值是为了不让短词 id 吞掉 valid），于是 classify_param('identity') 静默
+#: 返回 None，authz 推导对该参数完全不可见。由表级守卫测试守着。
 PARAM_SYNONYMS: Dict[str, Tuple[str, ...]] = {
     "amount": ("amount", "total", "price", "fee", "cost", "money", "balance",
                "pay", "payment", "subtotal", "sum", "discount", "coupon_value"),
     "quantity": ("qty", "quantity", "count", "num", "quantity_num", "cart_num"),
     "role": ("role", "is_admin", "isadmin", "admin", "level", "privilege",
              "permission", "group", "kind", "user_type", "usertype"),
-    "identity": ("id", "uid", "user_id", "userid", "account", "account_id", "owner",
-                 "owner_id", "uuid", "pid", "order_id", "orderid", "item_id"),
+    "identity": ("identity", "id", "uid", "user_id", "userid", "account",
+                 "account_id", "owner", "owner_id", "uuid", "pid", "order_id",
+                 "orderid", "item_id"),
     "step": ("step", "stage", "phase", "progress", "confirm", "verify", "checkout",
              "state", "status"),
     "flag": ("flag", "enabled", "active", "verified", "approved", "paid", "locked",

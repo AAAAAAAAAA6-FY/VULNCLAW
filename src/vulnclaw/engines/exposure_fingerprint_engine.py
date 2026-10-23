@@ -177,7 +177,7 @@ class ExposureFingerprintEngine(BaseEngine):
             "severity": severity,
             "cvss": str(spec.get("cvss") or ""),
             "confidence": "high",
-            "ai_verdict": "高" if severity in ("Critical", "High") else "中",
+            "engine_confidence": "高" if severity in ("Critical", "High") else "中",
             "evidence": (
                 f"请求 {url} 返回 200，产品 JSON 特征命中"
                 f"（{str(evidence_snip)[:120]}...）"

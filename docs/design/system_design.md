@@ -147,7 +147,7 @@ recon → taskgen → [live_intake 动态喂料] → scan（同时启动 StreamV
 | --- | --- |
 | `core/mcp_server.py` | MCP Server（15 个工具）：`scan.start` / `scan.status` / `scan.findings` / `scan.api_audit` / `scan.danger_guard_status` / `browser.explore` / `exploit.verify` / `code.audit` / `scan.deep` / `scan.deep_remote` / `intel.lookup` / `engine.list` / `engine.run` / `burp.scan` / `burp.intruder`；支持 stdio 与 HTTP（Token + IP 白名单 + BanList） |
 | `dashboard/server.py` | FastAPI：状态/扫描/发现/Worker 查询 + `/ws` 实时推送 + `/metrics` |
-| `core/plugin_market.py` / `plugin_integration.py` | 插件市场（安装/列出/更新）与插件接线 |
+| `core/plugin_market.py` | 插件市场（安装/列出/更新/卸载）已接线；插件钩子注册已实现，**事件派发入口**（`dispatch_plugin_event` / `dispatch_plugin_event_sync`，载荷契约 v1 见模块 docstring）已实现并有契约守卫，但扫描链路 3 个调用锚点**待插入**（`ai/v100/orchestrator.py`，三处各一行）⇒ 锚点插入前扫描过程中不会真的产生事件 |
 | `growth/bridges.py` | 自动成长：CVE 情报摄入 → 规则草稿；实战经验回灌（默认关闭） |
 
 ---
@@ -235,7 +235,7 @@ worker 取任务 → `core/scanner.run_engine()` → 原始 findings → `local_
 | 新 MCP 工具 | 在 `core/mcp_server.py` 的 tools 列表中追加 `{name, description, inputSchema}` 并实现分发分支 |
 | 换 LLM | `.env` 配 `AI_MODEL_CONFIGS` / `AI_MODELS`（OpenAI-compatible 即可，含 Ollama 本地）；多 Provider 自动 failover |
 | 接外部 Agent | 内置 `ReActAgent` / `AgentCoordinator` 走 MCP 与外部 Agent 平权 |
-| 插件 | `core/plugin_market.py` 安装到插件目录，由 `plugin_integration.py` 接线 |
+| 插件 | `core/plugin_market.py` 安装到插件目录并注册钩子；钩子事件（on_scan_start / on_vuln_found / on_scan_end）的**派发入口已实现并有契约守卫**（`dispatch_plugin_event` / `dispatch_plugin_event_sync`，载荷契约 v1）；扫描链路上的 3 个调用锚点在 `ai/v100/orchestrator.py`，属另一 agent 的文件范围，**待插入**（三处各一行，补丁文本见 `_runtime_cache/verify/acc/WIRING_DONE.md`） |
 
 ---
 

@@ -27,7 +27,7 @@ def _crawl_registry(orch) -> set:
 
     刻意只登记**我们自己抓取过的** URL（同源 BFS / 迭代探索器）：这些页面的参数
     已随 `results` 进入 crawled_endpoints，跳过重复抓取不丢信息。
-    **不登记**外部工具（katana/gospider/gau…）的输出——它们只产 URL 不产参数，
+    **不登记**外部工具（katana/rad/gau…）的输出——它们只产 URL 不产参数，
     若登记会让迭代探索器跳过这些页面、参数提取丢失（得不偿失）。
     按目标存放（挂在 orchestrator 上），多目标扫描互不串味。
     """
@@ -116,6 +116,8 @@ async def _recon(self):
         "burp_cookies": {}, "burp_tokens": {}, "subdomains": [],
         "alive_assets": [], "nuclei_results": [], "js_endpoints": [],
         "crawled_endpoints": [], "open_ports": [], "found_dirs": [],
+        # 2026-10-18 P0：「没测完」与「没有」必须可区分（缺口如实记账）
+        "recon_gaps": [], "alive_assets_measured": None,
     }
     # 2026-09-08: brief 提前挂载——recon 阶段超时（_run_phase_timeboxed 取消协程）时，
     # 已收集的子域/存活资产/端口等仍被 taskgen 读取，避免大站"只扫主域自己"。
@@ -145,7 +147,7 @@ async def _recon(self):
         # —— dict 是无人兜的第三态：9 个引擎直接 TypeError（coverage.json 实测 ran=0/failed=n，
         # 如 xxe×4、nosql、ssti、el_injection、ssrf、jwt、container_security、crlf、deserialization），
         # 另有十余个经 `get_normal_text/status` 拿到**空基线**（守卫恒真/分支静默关闭）。
-        self._normal_responses[self.target] = (status, text, headers)
+        self._cache_normal_response(self.target, (status, text, headers))
         logger.info(f"   🔎 状态码: {status}, 技术栈: {brief['tech_stack']}")
         logger.info(f"   📋 参数: {len(brief['url_params'])} URL, {len(brief['forms'])} 表单")
         logger.info(f"   API endpoints: {len(brief['apis'])}")
@@ -160,7 +162,7 @@ async def _recon(self):
                 brief["status"] = status2
                 brief["tech_stack"] = self._detect_tech(headers2, text2)
                 # 同上：直连重试路径同样写 tuple（契约统一，见上方注释）
-                self._normal_responses[self.target] = (status2, text2, headers2)
+                self._cache_normal_response(self.target, (status2, text2, headers2))
                 logger.info(f"   🔎 直连重试成功 状态码: {status2}, 技术栈: {brief['tech_stack']}")
         except Exception as e2:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"侦察直连重试失败: {e2}")
@@ -309,7 +311,11 @@ async def _recon(self):
     logger.info("=" * 60)
     logger.info("📊 侦察汇总")
     logger.info(f"   Subdomains: {len(brief.get('subdomains', []))}")
-    logger.info(f"   Alive assets: {len(brief.get('alive_assets', []))}")
+    _alive_m = brief.get("alive_assets_measured")
+    if _alive_m is False:
+        logger.warning("   ⚠️ Alive assets: 本轮**未测完**（缺口已记入 recon_gaps；此处的 0 表示未测，不是没有）")
+    else:
+        logger.info(f"   Alive assets: {len(brief.get('alive_assets', []))}")
     logger.info(f"   Nuclei findings: {len(brief.get('nuclei_results', []))}")
     logger.info(f"   JS endpoints: {len(brief.get('js_endpoints', []))}")
     logger.info(f"   🕷️ Crawled endpoints: {len(brief.get('crawled_endpoints', []))}")
@@ -321,6 +327,12 @@ async def _recon(self):
             f"服务提示 {', '.join(brief['intel'].get('service_hints', [])[:8])}"
         )
     logger.info(f"   Found directories: {len(brief.get('found_dirs', []))}")
+    if brief.get("recon_gaps"):
+        _gap_txt = ", ".join(
+            f"{g.get('step')}:{str(g.get('reason'))[:36]}"
+            for g in brief["recon_gaps"][:8]
+        )
+        logger.warning(f"   ⚠️ 侦察缺口 {len(brief['recon_gaps'])} 项: {_gap_txt}")
     logger.info(f"   Parameters: {len(brief.get('url_params', [])) + len(brief.get('forms', [])) + len(brief.get('burp_params', []))}")
     if self._collaborator_domain:
         logger.info(f"   📡 Collaborator: {self._collaborator_domain}")
@@ -356,24 +368,134 @@ async def _deep_recon(self, brief: dict):
             f"**未完成** {_left}（这些素材缺失会直接降低本轮检出）。已采集部分保留并继续扫描；"
             f"重跑可调大 DEEP_RECON_TIMEOUT_S 或调小 NUCLEI_RUN_TIMEOUT。"
         )
+        _record_recon_gap(brief, "deep_recon_budget", f"预算 {_budget:.0f}s 到点，未完成 {_left}")
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"   ⚠️ [深度侦察] 异常: {e}")
+        _record_recon_gap(brief, "deep_recon", f"异常: {e}")
 
-async def _track_deep_step(self, name: str, coro):
-    """包装一个深度侦察步骤：无论成功/失败/超时都在 `_deep_recon_done` 记账。
+_GAP_SRC = "deep_recon"
 
-    用途：超时告警能如实点名"哪些步骤没跑完"（此前只有一句"跳过剩余阶段"，无法定位）。
+
+def _record_recon_gap(brief, step, reason, source: str = _GAP_SRC) -> None:
+    """在 brief["recon_gaps"] 里如实记一条「本步没测完」的缺口（异常零传播）。
+
+    刻意**只记事实**（哪个步骤、为什么没测完），不据此推断该步骤的结论：
+    例如 alive 超时只意味着「存活资产本轮没测完」，不等于「目标没有存活资产」。
+    与既有 WARNING 文案并存：日志给人看，本字段给机器/报告看。
     """
     try:
+        gaps = brief.setdefault("recon_gaps", [])
+        entry = {"source": source, "step": step, "reason": str(reason)[:300]}
+        if entry not in gaps:
+            gaps.append(entry)
+    except Exception:  # noqa: BLE001 - 缺口记账失败绝不影响侦察主流程
+        pass
+
+def _budget_slice(deadline, ratio: float, floor: float = 5.0):
+    """从「深度侦察剩余预算」切一个子时间片；返回 None 表示本段不额外限速。
+
+    为什么必须有它（2026-10-18 P0 实测事故）：外层 `_deep_recon` 的 `asyncio.wait_for`
+    到点发的是 `asyncio.CancelledError`（Python 3.8+ 起继承 BaseException，**穿透
+    `except Exception`**）。任何串行 await 的单步（alive 就是串行的，不在并发组1 的
+    gather 保护内）被取消都会冒泡出 `run_group1()`，于是之后的并发组2（静态端点收割 +
+    爬虫 `recon_iterative`）整段不可达 —— 靶场首页 17 个链接一次都没进过端点池，
+    standard 档 RECALL 仅 1/72=1.4%，95 个检测引擎全部盲打。
+
+    修法**不是**调大 DEEP_RECON_TIMEOUT_S（那只是把同一个断点往后挪），而是让每组自己
+    先切片：组内到点 → 本地 TimeoutError → 就地兜底、如实记缺口、绝不冒泡；外层预算只当
+    最后一道保险。`ratio` 是本组可占的剩余预算份额，后续阶段因此一定还留得下额度。
+    """
+    if not deadline:
+        return None
+    remaining = float(deadline) - time.time()
+    if remaining <= floor:
+        # 预算几乎耗尽时仍给一个**极小切片**，而不是 None（= 不限速）：
+        # 不限速的话本段会一路跑满，外层 wait_for 到点发 CancelledError 穿透
+        # except Exception，后面那个并发组又不可达 —— 正是 2026-10-18 P0 的机制。
+        return max(remaining, 0.5)
+    slice_s = remaining * float(ratio)
+    return slice_s if slice_s >= floor else max(remaining, floor)
+
+
+async def _track_deep_step(self, name: str, coro):
+    """包装一个深度侦察步骤：成功/失败/超时都在 `_deep_recon_done` 记账。
+
+    用途：超时告警能如实点名"哪些步骤没跑完"（此前只有一句"跳过剩余阶段"，无法定位）。
+    **唯一例外**：被取消（外层预算到点的 `CancelledError`）时**不**记账 —— 该步骤根本没
+    跑完，记成「已完成」会让超时告警谎报覆盖度、把真实缺口掩盖掉（2026-10-18 P0）。
+    注意：只有 CancelledError 免记账；普通异常（RuntimeError 等）**仍要记账**，因为该步骤
+    确实尝试跑过了，契约守卫 tests/test_core_imports.py::test_deep_recon_tracks_completed_steps
+    依赖这一点。
+    """
+    cancelled = False
+    try:
         return await coro
+    except asyncio.CancelledError:
+        cancelled = True
+        logger.warning(
+            f"      ⚠️ [深度侦察] 步骤 {name} 因预算到点被取消（本步缺口如实保留，不记为已完成）"
+        )
+        _record_recon_gap(getattr(self, "_recon_brief", None) or {}, name, "预算到点被取消")
+        raise
     finally:
-        try:
-            self._deep_recon_done.append(name)
-        except Exception:  # noqa: BLE001 - 记账失败绝不影响步骤结果
-            pass
+        if not cancelled:
+            try:
+                self._deep_recon_done.append(name)
+            except Exception:  # noqa: BLE001 - 记账失败绝不影响步骤结果
+                pass
+
+
+_LIVENESS_PROBE_TIMEOUT_S = 8.0
+
+
+async def _probe_target_liveness(target, session=None,
+                                 timeout: float = _LIVENESS_PROBE_TIMEOUT_S):
+    """对**单个目标 URL** 做一次轻量存活探测 → (reachable, detail, status)。
+
+    为什么必须有它（2026-10-19 实测事故，_runtime_cache/tmp/r7_standard.log）：
+    目标 http://127.0.0.1:8090 的靶场已死，但 recon 里没有任何一步测过"目标还活着吗" ——
+    recon_alive 被 `if not subs: return []` 门控（单目标没有子域名 ⇒ 永不探测），
+    recon_nuclei 又没有前置检查 ⇒ 盲跑模板跑满 599s，整轮 20 分钟扫描被 recon 独吞。
+
+    刻意**不走 alive_scan**：它内部的 clean_subdomain 会剥掉 scheme/端口/路径
+    （http://127.0.0.1:8090 → 127.0.0.1），探的就不是同一个服务了。这里直接用
+    async_get 打**原样 URL**；async_get 失败不抛异常而是返回 status=0，
+    所以一次探测最多花 timeout 秒，绝不冒泡出本函数。
+    """
+    _t = str(target or "").strip()
+    if not _t:
+        return False, "无目标 URL", 0
+    try:
+        status, body, _headers = await async_get(
+            _t, session=session, timeout=float(timeout),
+            no_retry=True, no_dedup=True)
+    except Exception as e:  # noqa: BLE001 - 探测失败一律按不可达处理，绝不冒泡
+        return False, f"{type(e).__name__}: {e}", 0
+    try:
+        _code = int(status or 0)
+    except (TypeError, ValueError):
+        _code = 0
+    if _code > 0:
+        return True, f"HTTP {_code}", _code
+    _why = str(body or "").strip().replace("\n", " ")[:120]
+    return False, _why or "无响应", 0
+
+
 async def _deep_recon_internal(self, brief: dict, domain: str):
     subs = []
     alive = []
+    # 主目标本段侦察内只探一次：nuclei 在并发组1 里先跑、alive 在其后串行跑，
+    # 两者共用同一次探测结果（目标已死时省掉第二次等待）。
+    _liveness_cache: list = []
+
+    async def _main_liveness(timeout: float = _LIVENESS_PROBE_TIMEOUT_S):
+        if _liveness_cache:
+            return _liveness_cache[0]
+        _res = await _probe_target_liveness(
+            self.target, session=getattr(self, "session", None), timeout=timeout)
+        _liveness_cache.append(_res)
+        return _res
+
     async def recon_subdomains():
         try:
             from vulnclaw.modules.recon import get_subdomains_async
@@ -394,8 +516,23 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
         try:
             from vulnclaw.modules.recon import alive_scan
             if not subs:
-                logger.info("      📡 [2/10] 跳过存活探测（无子域名）")
-                return []
+                # "没有子域名" ≠ "没有目标"（2026-10-19 实测事故）：单目标 / IP 靶机的
+                # 子域名枚举本来就返回 []，旧代码在此直接 return [] ⇒ 存活探测 0.00s
+                # 被跳过、目标死没死无人知晓，nuclei 于是盲跑满 599s。
+                # 现在改为**对主目标本身**做一次轻量探测；命中就合成一条 alive 条目
+                # （与 alive_scan 返回的 dict 形状一致，cve_nuclei / taskgen 都认这个形状）。
+                logger.info(f"      💚 [2/10] 无子域名 ⇒ 直接探测主目标存活: {self.target} "
+                            f"start_ts={time.time():.3f}")
+                _ok, _detail, _code = await _main_liveness()
+                if not _ok:
+                    logger.info(f"         ⚠️ 主目标不可达（{_detail}）⇒ 存活资产 0 个")
+                    return []
+                logger.info(f"         ✅ 主目标存活（{_detail}）")
+                return [{
+                    "url": self.target, "status": _code, "title": "",
+                    "technologies": [], "server": "", "content_type": "",
+                    "content_length": 0,
+                }]
             logger.info(f"      💚 [2/10] 存活探测 (全部 {len(subs)} 个子域名)...")
             loop = asyncio.get_running_loop()
             alive_list = await asyncio.wait_for(
@@ -421,25 +558,83 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
         nonlocal subs, alive
         group1_start = time.time()
         logger.info(f"      🚀 [并发组1] 启动 1-7 步骤 start_ts={group1_start:.3f}")
-        group1_results = await asyncio.gather(
-            self._track_deep_step("subdomains", recon_subdomains()),
-            self._track_deep_step("nuclei", recon_nuclei()),
-            self._track_deep_step("js", recon_js()),
-            self._track_deep_step("ports", recon_ports()),
-            self._track_deep_step("ffuf", recon_ffuf()),
-            self._track_deep_step("collaborator", recon_collaborator()),
-            return_exceptions=True,
-        )
-        group1_elapsed = time.time() - group1_start
-        logger.info(f"      ✅ [并发组1] 完成，耗时 {group1_elapsed:.2f}s")
-        subs_result = group1_results[0]
+        # 组1 自带时间片：它只允许吃掉「剩余预算」的一部分，剩下的一定留给组2。
+        # 到点由本 wait_for 转成**本地** TimeoutError（不是 CancelledError），
+        # 于是被下面已有的 except Exception 兜住、就地如实记缺口，绝不冒泡饿死组2。
+        _g1_slice = _budget_slice(getattr(self, "_deep_recon_deadline", None), 0.6, floor=20.0)
+        try:
+            if _g1_slice:
+                group1_results = await asyncio.wait_for(
+                    asyncio.gather(
+                        self._track_deep_step("subdomains", recon_subdomains()),
+                        self._track_deep_step("nuclei", recon_nuclei()),
+                        self._track_deep_step("js", recon_js()),
+                        self._track_deep_step("ports", recon_ports()),
+                        self._track_deep_step("ffuf", recon_ffuf()),
+                        self._track_deep_step("collaborator", recon_collaborator()),
+                        return_exceptions=True,
+                    ),
+                    timeout=_g1_slice,
+                )
+            else:
+                group1_results = await asyncio.gather(
+                    self._track_deep_step("subdomains", recon_subdomains()),
+                    self._track_deep_step("nuclei", recon_nuclei()),
+                    self._track_deep_step("js", recon_js()),
+                    self._track_deep_step("ports", recon_ports()),
+                    self._track_deep_step("ffuf", recon_ffuf()),
+                    self._track_deep_step("collaborator", recon_collaborator()),
+                    return_exceptions=True,
+                )
+            group1_elapsed = time.time() - group1_start
+            logger.info(f"      ✅ [并发组1] 完成，耗时 {group1_elapsed:.2f}s")
+        except TimeoutError:
+            group1_elapsed = time.time() - group1_start
+            _done1 = getattr(self, "_deep_recon_done", None) or "无"
+            logger.warning(
+                f"      ⚠️ [并发组1] 达到本组时间片 {_g1_slice:.0f}s 仍未结束（收口让位给组2）。"
+                f"已完成 {_done1 or '无'}，"
+                f"未完成步骤缺口如实保留（不记为已完成）。"
+            )
+            _g1_all = ("subdomains", "nuclei", "js", "ports", "ffuf", "collaborator")
+            for _g1s in _g1_all:
+                if _g1s not in (getattr(self, "_deep_recon_done", None) or []):
+                    _record_recon_gap(brief, _g1s, f"并发组1 时间片 {_g1_slice:.0f}s 到点未跑完")
+            group1_results = []
+        subs_result = group1_results[0] if group1_results else None
         subs = subs_result if isinstance(subs_result, list) else []
         brief["subdomains"] = subs
         logger.info(f"         ✅发现 {len(subs)} 个子域名")
         alive_start = time.time()
-        alive_result = await self._track_deep_step("alive", recon_alive())
+        # alive 是**串行 await**（不在 :424 的 gather 保护内）：此前它超时会让 TimeoutError
+        # 穿透 run_group1() 冒泡出去，导致 :573 之后的并发组2（含爬虫 recon_iterative）整段不可达
+        # ⇒ 17 个首页链接一次都没进端点池，95 个检测引擎全部盲打。
+        # 单步超时只表示「本步没测完」，如实记缺口（_track_deep_step 的 finally 已负责记账），
+        # 绝不允许它冒泡打断整段侦察，也绝不当作「无存活资产」。
+        # alive 单步也自带时间片：它内部是 run_in_executor + wait_for(recon_enum_timeout_s=180s)，
+        # 外层取消打不断线程里的阻塞调用，只能等它自己到点。这里再切一刀且切片可中断，
+        # 到点转成**本地** TimeoutError 被下面已有的 except 兜住，预算立刻让给组2。
+        _alive_slice = _budget_slice(getattr(self, "_deep_recon_deadline", None), 0.15, floor=1.0)
+        try:
+            if _alive_slice:
+                alive_result = await asyncio.wait_for(
+                    self._track_deep_step("alive", recon_alive()), timeout=_alive_slice)
+            else:
+                alive_result = await self._track_deep_step("alive", recon_alive())
+        except asyncio.TimeoutError:
+            alive_result = None
+            logger.warning("      ⚠️ [深度侦察] alive 单步超时：存活资产本轮未测完（缺口如实保留），继续后续阶段")
+            _record_recon_gap(brief, "alive", "alive 单步时间片到点：存活资产本轮未测完")
+            brief["alive_assets_measured"] = False
+        except Exception as _alive_e:  # noqa: BLE001 - 单步异常不得中断整段侦察
+            alive_result = None
+            logger.warning(f"      ⚠️ [深度侦察] alive 异常（不影响主流程）: {_alive_e}")
+            _record_recon_gap(brief, "alive", f"alive 异常：{_alive_e}")
+            brief["alive_assets_measured"] = False
         alive = alive_result if isinstance(alive_result, list) else []
         brief["alive_assets"] = alive
+        if brief.get("alive_assets_measured") is None:
+            brief["alive_assets_measured"] = True
         logger.info(f"         ✅发现 {len(alive)} 个存活资产，耗时 {time.time() - alive_start:.2f}s")
         for index, result in enumerate(group1_results[1:], start=3):
             if isinstance(result, Exception):
@@ -455,6 +650,23 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             # 见 docs/records/incidents/2026-09-21-nuclei-deep-recon-throughput.md —— 根因是**吞吐**不是模板（RATE_LIMIT=2 × 27k 模板 ⇒ 600s 覆盖率约 4%）⇒ nuclei 只在"定向"时跑（severity 收窄 critical,high）；240s 连 13,742 模板的元数据加载都不够故上调 600，安全性由下方 min(剩余×0.5, 本值) 保证，只是天花板。
             _drn = float(settings.deep_recon_nuclei_timeout_s or 600)
             _nuc_to = float(min(int(settings.nuclei_run_timeout or 600), _rem, _drn))
+            # 可达性闸门（2026-10-19 实测事故）：nuclei 与 subdomains 同在并发组1，
+            # 拿不到 alive 的结论，此前对**已死**目标照样按 _nuc_to≈599s 盲跑模板，
+            # 独吞整段深度侦察预算（r7_standard.log：[并发组1] 599.83s，期间零网络活动）。
+            # 先花 ≤8s 探一次主目标：不可达就地收口（如实记缺口 + 写明原因与耗时），
+            # 可达则完全维持原逻辑（severity / 预算口径一律不变）。
+            _probe_t0 = time.time()
+            _probe_to = float(min(_LIVENESS_PROBE_TIMEOUT_S, max(3.0, _rem)))
+            _reachable, _probe_detail, _probe_code = await _main_liveness(_probe_to)
+            _probe_cost = time.time() - _probe_t0
+            if not _reachable:
+                logger.info(f"      ⏭️ [3/10] 跳过 Nuclei：主目标不可达（{_probe_detail}），"
+                            f"可达性探测耗时 {_probe_cost:.2f}s"
+                            f"（省下原预算 {_nuc_to:.0f}s，不再盲跑模板）")
+                _record_recon_gap(brief, "nuclei",
+                                  f"主目标不可达（{_probe_detail}）：nuclei 未跑，"
+                                  f"探测耗时 {_probe_cost:.2f}s")
+                return
             logger.info(f"      🔬 [3/10] Nuclei CVE 扫描... 预算 {_nuc_to:.0f}s "
                         f"（定向 critical,high；全量扫描在本环境覆盖率≈4%，已限时）start_ts={time.time():.3f}")
             results = await asyncio.wait_for(run_nuclei_async(
@@ -548,7 +760,21 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
         try:
             from vulnclaw.modules.vuln_scanner import run_ffuf_async
             logger.info(f"      📂 [6/10] 目录爆破... start_ts={time.time():.3f}")
-            dirs = await asyncio.wait_for(run_ffuf_async(self.target, concurrency=settings.recon_ffuf_concurrency), timeout=120)
+            # 2026-10-20（F1）：必须把进程预算显式传下去。此前只传 concurrency ⇒
+            # run_ffuf_async 内部取自身默认 timeout=120s，外层 wait_for 的 600s
+            # 完全管不到**进程** ⇒ 563 条字典 @2rps≈282s 必被 120s 杀掉、
+            # `-o json` 0B ⇒ 端点池只剩前几条（检出率塌陷的真因之一）。
+            # 这里留 30s 余量：进程预算 = recon_ffuf_timeout_s - 30 < 外层 wait_for，
+            # 保证**进程先自然结束/被 run_tool 收掉**，而不是外层 wait_for 抢跑杀掉。
+            _ffuf_budget = max(60, int(settings.recon_ffuf_timeout_s) - 30)
+            dirs = await asyncio.wait_for(
+                run_ffuf_async(
+                    self.target,
+                    concurrency=settings.recon_ffuf_concurrency,
+                    timeout=_ffuf_budget,
+                ),
+                timeout=settings.recon_ffuf_timeout_s,
+            )
             brief["found_dirs"] = cap(dirs, settings.max_found_dirs)
             for item in cap(dirs, settings.max_found_dirs):
                 path = item.get("path") or item.get("url") or item.get("endpoint") if isinstance(item, dict) else item
@@ -561,7 +787,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                     })
             logger.info(f"         Directories found: {len(dirs)}")
         except TimeoutError:
-            logger.warning("      Directory brute-force timeout (120s), skipping")
+            logger.warning(f"      Directory brute-force timeout ({settings.recon_ffuf_timeout_s}s), skipping")
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"      ⚠️ 目录爆破失败: {e}")
     async def recon_collaborator():
@@ -570,7 +796,14 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             self._collaborator_domain = await self._get_collaborator_domain()
             if self._collaborator_domain:
                 logger.info(f"         ✅{self._collaborator_domain}")
-    await run_group1()
+    # 并发组1 失败/超时**绝不允许**饿死并发组2：组2 含静态端点收割与爬虫（recon_iterative），
+    # 是端点池的主要来源。此前组1 内 alive 单步串行 await 的 TimeoutError 冒泡即可让整段组2 不可达，
+    # 实测三次真实扫描里首页 17 个链接一次都没进过端点池。组1 的缺口已在组内如实 WARNING，此处只兜底不掩盖。
+    try:
+        await run_group1()
+    except Exception as _g1_e:  # noqa: BLE001 - 组1 失败不得跳过组2
+        logger.warning(f"      ⚠️ [并发组1] 未完整结束（不影响组2 继续）: {_g1_e}")
+        _record_recon_gap(brief, "group1", f"并发组1 未完整结束：{_g1_e}")
     async def recon_static_endpoints():
         logger.info("      🛰️[8/10] 静态端点收割...")
         try:
@@ -580,8 +813,8 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                 burp_client=self.burp_client if self.burp_available else None
             )
             # ⚠️ 2026-09-17 编排加固：collect() 内部串联了 10+ 次外部工具调用
-            #   （cdncheck → waybackurls/gau → waybackrobots → katana×N → gospider×N
-            #    → fff → anew → unfurl），单次耗时累加可观。此前这里**没有外层超时**，
+            #   （cdncheck → gau → katana×N → rad×N → anew → unfurl），单次耗时累加可观。
+            #   此前这里**没有外层超时**，
             #   任一环节卡住都会把 [8/10] 步骤乃至整个并发组拖住。
             #   现与本文件其它步骤（如子域收集处的 asyncio.wait_for(..., 120)）保持
             #   一致的硬超时纪律；超时按"静态收割失败、不影响主流程"处理。
@@ -591,7 +824,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             #        本步骤只是 recon 的 [8/10] 一步，**内层必须 < 外层**（该文件既有纪律）；
             #     ② 内部耗时主项是 katana：30 目标 ÷ 5 并发，配合我们在
             #        `_crawl_subdomains` 里给 run_tool 显式设的 45s 上限 ⇒ 约 6 波 × 45s
-            #        ≈ 270s，其余步骤（cdncheck/gau/waybackurls/robots/fff/anew/unfurl）
+            #        ≈ 270s，其余步骤（cdncheck/gau/anew/unfurl）
             #        合计约数十秒。
             #     故 300s 既能容纳正常收完，也能在真正卡死时把本步骤干净切断
             #     （外层 recon 预算仍有 ~180s 余量给后续步骤）。
@@ -610,7 +843,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                 existing = brief.get("js_endpoints", [])
                 brief["js_endpoints"] = cap(list(set(existing + unique_endpoints)), settings.max_js_endpoints)
                 logger.info(f"      📤 导入 {len(unique_endpoints[:1000])} 个静态端点注入迭代子池")
-                # 合流（2026-09-07 大站修复）：静态收割的多源端点（历史/备用/备选/gospider/robots/JS）
+                # 合流（2026-09-07 大站修复）：静态收割的多源端点（历史/备用/备选/爬虫/JS）
                 # 过去只入迭代子池、从不进引擎任务池——大站爬出的数百端点被丢。现并入 crawled_endpoints，
                 # TaskGen 端点级任务直接消费；总量护栏防任务爆炸。
                 _MAX_CRAWLED = 2000
@@ -623,7 +856,10 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                     _new.append({"url": _u, "params": []})
                     _seen.add(_u)
                 if _new:
-                    brief["crawled_endpoints"] = _M + _new
+                    # 2026-10-19：改走 merge_endpoints（不再裸拼接）——params=[] 的裸条目
+                    # 会按 URL query 派生参数名、与已有同名条目取并集；此前 _M+_new 绕过
+                    # 派生，端点条目长期 params=[]（端点级任务断链根因之一）。
+                    brief["crawled_endpoints"] = merge_endpoints(_M, _new)
                     logger.info(f"      🔗 合流 {len(_new)} 个静态端点 → crawled_endpoints（累计 {len(_M)} + {len(_new)}）")
             auto_import = os.getenv("ENABLE_BURP_IMPORT", "false").lower() == "true"
             if self.burp_available and self.burp_client and auto_import:
@@ -674,20 +910,122 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                     _new2.append({"url": _u2, "params": []})
                     _seen2.add(_u2)
                 if _new2:
-                    brief["crawled_endpoints"] = _M2 + _new2
+                    # 2026-10-19：改走 merge_endpoints（同静态收割点，params 派生+并集）。
+                    brief["crawled_endpoints"] = merge_endpoints(_M2, _new2)
                     logger.info(f"      🔗 合流 {len(_new2)} 个迭代端点 → crawled_endpoints")
             else:
                 logger.info("         ⛔ 迭代未发现新端点")
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"      ⚠️ 多轮迭代异常（不影响主流程）: {e}")
+
+    async def recon_wellknown():
+        """有界 well-known 路径主动探测（2026-10-20 攻击面可见性 P0）。
+
+        真值靶场实测：首页 <script>/<link> 计数为 0、全站对 /static/ 的引用数为 0、
+        /robots.txt 与 /sitemap.xml 均 404 ⇒ 纯爬虫 + 字典法**结构性**看不见 A/B/C 三类端点。
+        本步骤按 modules/recon.py 的模块级有界常量清单主动探测可达性，只把
+        200/204/301/302/401/403 的路径并入 crawled_endpoints（TaskGen / JsLibraryCveEngine /
+        DependencyManifestEngine 共用的端点池）。限速走共享 session（settings.rps），
+        不新开 subprocess、不新造配置项。
+        """
+        _added5 = 0
+        try:
+            from vulnclaw.modules.recon import probe_wellknown_paths
+            # 预算只允许**缩小**：模块常量 600 是上限，这里再按组2 时间片收口。
+            _probe_budget = max(20, min(int(_static_slice or 0) or 300, 600))
+            _wk = await probe_wellknown_paths(
+                self.target, deadline_s=_probe_budget,
+                max_candidates=None, concurrency=None,
+            )
+            _paths = [p for p in (_wk.get("paths") or [])
+                      if isinstance(p, str) and p.startswith("/")]
+            _M5 = brief.get("crawled_endpoints") or []
+            _seen5 = {e.get("url") for e in _M5 if isinstance(e, dict) and e.get("url")}
+            _new5 = []
+            for _u5 in _paths:
+                if _u5 in _seen5 or len(_new5) >= 400:
+                    continue
+                _new5.append({"url": _u5, "params": []})
+                _seen5.add(_u5)
+            if _new5:
+                _merged5 = merge_endpoints(_M5, _new5)
+                brief["crawled_endpoints"] = _merged5
+                _added5 = max(0, len(_merged5) - len(_M5))
+            logger.info(
+                f"      🔎 well-known 探测：候选 {_wk.get('candidates', 0)}，"
+                f"命中 {_wk.get('hits', 0)}，新增端点 {_added5}"
+                f"（耗时 {_wk.get('elapsed_s', 0)}s）"
+            )
+            if _wk.get("reason"):
+                _record_recon_gap(brief, "well-known 探测", _wk.get("reason"))
+        except Exception as _wk_e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            logger.warning(f"      ⚠️ well-known 探测失败（不影响主流程）: {_wk_e}")
+            _record_recon_gap(brief, "well-known 探测", f"异常: {_wk_e}")
+        return _added5
+
     group2_start = time.time()
     logger.info(f"      🚀 [并发组2] 启动 8-9 步骤 start_ts={group2_start:.3f}")
-    group2_results = await asyncio.gather(
-        recon_static_endpoints(), recon_iterative(), return_exceptions=True
-    )
-    for index, result in enumerate(group2_results, start=8):
-        if isinstance(result, Exception):
-            logger.warning(f"      ⚠️ 步骤 {index} 异常（不影响主流程）: {result}")
+    # 组1 只吃 60% 剩余预算，剩下一份明确留给组2 —— 这份预留就是「首页 17 个链接能进端点池」
+    # 的保证。组2 自己也包 wait_for：到点是**本地** TimeoutError，就地如实记缺口，绝不冒泡。
+    _dl = getattr(self, "_deep_recon_deadline", None)
+    _iter_slice = _budget_slice(_dl, 1.0, floor=1.0)
+    _static_slice = _budget_slice(_dl, 0.6, floor=1.0)
+
+    async def _sliced(coro, sec, label):
+        """给并发组2 的单个步骤套时间片：到点转成**本地** TimeoutError（不是 CancelledError），
+        由 gather(return_exceptions=True) 收进结果并如实告警，绝不冒泡打断另一个步骤。"""
+        if sec:
+            try:
+                return await asyncio.wait_for(coro, timeout=sec)
+            except TimeoutError:
+                logger.warning(
+                    f"      ⚠️ [并发组2] 步骤 {label} 达到时间片 {sec:.0f}s 仍未结束（收口）。"
+                    "已采集的端点/目录保留并继续；未跑完部分缺口如实记录。"
+                )
+                _record_recon_gap(getattr(self, "_recon_brief", None) or {}, label, f"组2 时间片 {sec:.0f}s 到点未跑完")
+                return None
+        return await coro
+
+    # 2026-10-20 P0（实测事故 R12 06-08→06-14）：这三条子任务的**名字**必须跟着结果走，
+    # 否则取消/超时只有序号，事后无法定位是哪一步没跑完。顺序与下面 gather 的实参一一对应。
+    _group2_labels = ("静态端点收割", "迭代爬虫", "well-known 探测")
+    try:
+        group2_results = await asyncio.gather(
+            _sliced(recon_static_endpoints(), _static_slice, _group2_labels[0]),
+            _sliced(recon_iterative(), _iter_slice, _group2_labels[1]),
+            _sliced(recon_wellknown(), _static_slice, _group2_labels[2]),
+            return_exceptions=True,
+        )
+        for index, result in enumerate(group2_results, start=8):
+            _slot = index - 8
+            _label = _group2_labels[_slot] if 0 <= _slot < len(_group2_labels) else f"步骤 {index}"
+            if isinstance(result, asyncio.CancelledError):
+                # CancelledError 自 Py3.8 起继承 **BaseException**、不是 Exception
+                # ⇒ 下面 isinstance(result, Exception) 与 except Exception 都看不见它
+                # ⇒ 探测被取消时**日志与 recon_gaps 全无痕迹**（实测：那轮连「命中 0」都没打，
+                # 事后无法区分「跑了但零命中」与「根本没跑完」）。此处只**留痕**、不改语义：
+                # 结果仍是 CancelledError 实例，下游不会把它当成成功的产出。
+                logger.warning(
+                    f"      ⚠️ [并发组2] 步骤 {_label} 被取消（CancelledError，不影响主流程）:"
+                    "本步缺口如实记录；该步产出**不得**当作「跑完但零命中」。"
+                )
+                _record_recon_gap(brief, _label, "CancelledError: 探测子任务被取消")
+            elif isinstance(result, BaseException):
+                # 其它 BaseException（KeyboardInterrupt / SystemExit）**必须继续向上抛**：
+                # 救 CancelledError 不得顺手把 Ctrl+C 与进程退出一起吞掉（fail-fast 契约）。
+                raise result
+            elif isinstance(result, Exception):
+                logger.warning(f"      ⚠️ 步骤 {index} 异常（不影响主流程）: {result}")
+    except asyncio.CancelledError as _g2_c:
+        # 整个 gather 的 await 被取消（外层预算回收）⇒ 记缺口并**原样重抛**：
+        # _deep_recon 的 wait_for 要靠这个 CancelledError 收成 TimeoutError，吞掉它
+        # 反而会让超时告警谎报覆盖度（与 _track_deep_step 同一立场）。
+        logger.warning(f"      ⚠️ [并发组2] 未跑完即被取消（CancelledError）: {_g2_c}")
+        _record_recon_gap(brief, "group2", "CancelledError: 并发组2 整段被取消")
+        raise
+    except Exception as _g2_e:  # noqa: BLE001 - 组2 失败不得中断主流程
+        logger.warning(f"      ⚠️ [并发组2] 未完整结束（不影响主流程）: {_g2_e}")
+        group2_results = []
     logger.info(f"      ✅ [并发组2] 完成，耗时 {time.time() - group2_start:.2f}s")
 
     ## ===== B4 资产面枚举端（道3）：6 面并发 + 授权合并进目标池（2026-09-11） =====
@@ -712,7 +1050,8 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                         _new4.append({"url": _u4, "params": []})
                         _seen4.add(_u4)
                     if _new4:
-                        brief["crawled_endpoints"] = _M4 + _new4
+                        # 2026-10-19：改走 merge_endpoints（同静态收割点，params 派生+并集）。
+                        brief["crawled_endpoints"] = merge_endpoints(_M4, _new4)
                         logger.info(f"      \U0001F517 [B4] 合流 {len(_new4)} 个资产面端点 → crawled_endpoints")
                 # 移动端/新子域候选并入 subdomains（活存部分已被 B4 内部校验）
                 _sd = list(dict.fromkeys(_surface.get("subdomains_candidates") or []))
@@ -753,7 +1092,11 @@ async def _iterative_api_explorer(self, seed_urls: list[str], max_rounds: int = 
                     _skipped += 1
                     return
                 try:
-                    resp = await async_get(_url, session=self.session, timeout=10)
+                    # no_dedup=True（同源爬虫同根因）：首页探针/同源 BFS 已登记过的 URL，
+                    # 这里若命中 HTTP 去重会拿到 status=0 → `status != 200` 直接 return
+                    # ⇒ 多轮迭代探索永远 0 新增。discovery 必须自己重新观测。
+                    resp = await async_get(_url, session=self.session, timeout=10,
+                                           no_dedup=True)
                     status, text = resp[0], resp[1]
                     if status != 200:
                         return
@@ -807,6 +1150,15 @@ async def _iterative_api_explorer(self, seed_urls: list[str], max_rounds: int = 
         queue = cap(list(set(rest + next_queue)), settings.max_iterative_urls)
         logger.info(f"      ✅第{round_num} 轮完成！发现 {len(queue)} 个新URL"
                     + (f"（跳过 {_skipped} 个已抓取 URL，未重复请求）" if _skipped else ""))
+        # 2026-10-22：预算档位自我锁死闭环修复 —— 每轮结束即**增量**上报目标规模。
+        # 上报值 = 已发现唯一 URL + 已知待爬队列规模；不用最终 len(discovered)：
+        # 被预算截断后的终态值偏小 ⇒ 后续阶段仍取最小档 300 ⇒ 自锁。
+        # 每轮一次即天然节流（一轮最多 max_crawl_batch 页）。
+        try:
+            from vulnclaw.core.utils import note_target_scale as _nts_round
+            _nts_round(self.target, len(discovered) + len(queue))
+        except Exception:  # noqa: BLE001 - 上报失败绝不影响抓取结果
+            pass
     if queue:
         logger.warning(
             f"   ⚠️ [多轮迭代] 轮数用尽（MAX_CRAWL_ROUNDS={max_rounds}），仍有 "
@@ -814,6 +1166,15 @@ async def _iterative_api_explorer(self, seed_urls: list[str], max_rounds: int = 
         )
     logger.info(f"   ✅ [多轮迭代] 完成，共发现 {len(discovered)} 个唯一URL"
                 + (f"，跳过 {_skipped} 个已抓取 URL" if _skipped else ""))
+    # 2026-10-22：上报本轮爬到的 URL 数，供"按目标规模自动分档请求预算"使用。
+    # 此前 V100 侦察链从未上报（modules/recon.py:2515 是旧链的唯一上报点）
+    # ⇒ _TARGET_SCALE 恒 0 ⇒ effective budget 恒取最小档 300 ⇒ 72 端点扫到一半即
+    # "已达单目标请求预算上限"被大面积跳过 —— 这就是 RECALL 1.4% 的第二个根因。
+    try:
+        from vulnclaw.core.utils import note_target_scale as _nts
+        _nts(self.target, len(discovered))
+    except Exception:  # noqa: BLE001 - 上报失败绝不影响抓取结果
+        pass
     return list(discovered)
 def _extract_strings_from_json(self, obj, depth=0) -> list[str]:
     if depth > 5:

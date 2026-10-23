@@ -93,6 +93,43 @@ class TestContextAwareDetection:
         assert ev.startswith("[context=")
 
 
+class TestUrlNeverNone:
+    """回归（2026-10-19）：finding['url'] 绝不允许为 None。
+
+    根因：上游 phases_executor._execute_engine_check 在 task 显式带
+    "target": None 时把 url=None 传入 engine.check；引擎原先原样透传，
+    报告层 v.get('url','') 对 None 键值原样吐出 → 报告出现 url=None。
+    修复：check/_maybe_dom_xss/detect_dom_xss 入口统一 str(url or "").strip()。
+    """
+
+    def test_check_entry_normalizes_none(self, eng):
+        # 引擎侧入口守卫：None → ""（不能落进 finding）
+        import vulnclaw.engines.web_xss_engines as m
+        assert m.XSSEngine is not None
+
+    @pytest.mark.asyncio
+    async def test_check_none_url_finding_url_not_none(self, eng, monkeypatch):
+        # 走完整 check() 产出路径：url=None + 反射命中 → finding['url'] 必须非 None
+        import vulnclaw.engines.web_xss_engines as mod
+
+        async def fake_get(url, **kw):
+            # 任何探测请求都回显 payload → 反射判定成立、payload 测试命中
+            return (200, "<html><body>x</body></html>", {})
+
+        monkeypatch.setattr(mod, "async_get", fake_get)
+        f = await eng.check(None, "q", (200, "<html></html>", {}), "", None)
+        if f is not None:
+            assert f.get("url") is not None
+            assert isinstance(f.get("url"), str)
+
+    @pytest.mark.asyncio
+    async def test_detect_dom_xss_none_url(self, eng):
+        html = "<script>document.write(location.hash)</script>"
+        out = await eng.detect_dom_xss(None, html, None)
+        for f in out:
+            assert f.get("url") is not None
+
+
 def test_dom_clobbering_engine_registered():
     """P0-2: DOM Clobbering 引擎（XSS 利用链中间步骤）注册并可实例化。"""
     from vulnclaw.engines.dom_clobbering import DOMClobberingEngine

@@ -523,6 +523,11 @@ class LLMClient:
         本方法，改用 `_breaker_group`。
         """
         mn = model_name.lower()
+        # 2026-10-21：先认「带斜杠的 vendor/model」。旧实现只看子串，
+        # 而 z-ai/glm-5.3-flash 含 "glm" ⇒ 被错路由到智谱 base_url（实测 404/429）。
+        # 只有已配置 openrouter 才归它；否则继续走下面的知名厂商规则。
+        if "/" in mn and (self.model_configs or {}).get("openrouter"):
+            return "openrouter"
         if "glm" in mn or "zhipu" in mn:
             return "zhipu"
         if "qwen" in mn or "tongyi" in mn:
@@ -881,6 +886,13 @@ class LLMClient:
                           or "unauthorized" in error_str.lower() or "invalid api key" in error_str.lower()):
                         logger.warning(f"🔑 模型 {model} 认证失败（401/403），本轮剔除不重试")
                         dead_models.add(model)
+                    elif ("quota exhausted" in error_str.lower()
+                          or "余额不足" in error_str):
+                        # 2026-10-21：余额/额度耗尽是**永久性**错误，退避重试只会
+                        # 把整轮时间耗完；直接跳过该模型。
+                        logger.warning(
+                            f"🚫 模型 {model} 余额/额度耗尽，本轮跳过不退避")
+                        LLMClient._blocked_models.add(model)
                     elif "RateLimit" in error_str or "429" in error_str:
                         # P5-2: 限流交给轮间指数退避统一等待（不再逐模型固定 sleep(5)）
                         logger.warning(f"⚠️ 模型 {model} 触发限流，记入瞬时错误待退避重试")
@@ -1014,6 +1026,24 @@ class LLMClient:
                         # 信号）；其值还直喂 asyncio.sleep，外部端点可用超大值挂死扫描 ⇒ 回落默认 + 上界钳制。
                         _ra = str(resp.headers.get('Retry-After') or 30).strip()
                         retry_after = min(int(_ra), 300) if (_ra.isascii() and _ra.isdigit()) else 30
+                        # 2026-10-21：429 有**两种语义**，旧实现一律当限流 ⇒ 实测事故：
+                        # 智谱 glm-4.7 余额耗尽返回 429 + code=1113，被记成全局限流
+                        # ⇒ 接下来 60s 内**所有健康模型**都被冷却门冻住（R16 全程刷
+                        # 「全局限流冷却中」的真因）。
+                        # ⇒ 先读响应体分辨：账户/模型级**永久不可用** 进黑名单
+                        # （跳过本模型、不设全局冷却）；真限流才冷却 + 退避。
+                        _body_429 = ""
+                        try:
+                            _body_429 = (await resp.text() or "")[:500]
+                        except Exception:  # noqa: BLE001 - 读不到体就按真限流处理
+                            audit_suppressed()
+                        _perm_429 = _is_quota_error_body(_body_429)
+                        if _perm_429:
+                            logger.warning(
+                                f"🚫 模型 {model} 余额/额度不可用（429 永久错误），"
+                                f"加入黑名单且**不**触发全局冷却: {_body_429[:120]}")
+                            LLMClient._blocked_models.add(model)
+                            raise RuntimeError(f"quota exhausted: {_body_429[:150]}")
                         logger.warning(f"⚠️ 触发限流，等待 {retry_after}s...")
                         LLMClient._last_rate_limit_time = time.time()
                         await asyncio.sleep(retry_after)
@@ -1022,7 +1052,21 @@ class LLMClient:
                     if resp.status != 200:
                         error_text = await resp.text()
                         logger.error(f"❌ API 返回错误 {resp.status}: {error_text[:200]}")
-                        raise RuntimeError(f"API error {resp.status}: {error_text[:100]}")
+                        raise RuntimeError(f"API error {resp.status}: {error_text[:100]}")                        # 2026-10-22 R24 实证：余额不足返回 HTTP 402（如 z-ai/glm-5.3-flash
+                        # "This request requires more credits, or fewer max_tokens"）。旧实现把
+                        # 402 当普通失败 => 不进 _blocked_models、不触发全局冷却 => 同一个死
+                        # 模型被反复重试，配合退避与 CircuitBreaker 把 react_deep_dive 拖满
+                        # 预算空转（R23 卡死 3h57m 的其中一层）。
+                        # 口径与 429 分支对齐：额度/余额类永久错误直接进黑名单，
+                        # **不**设全局冷却（否则一个死模型冻住整个模型池）。
+                        _perm_quota = (resp.status == 402) or _is_quota_error_body(error_text)
+                        if _perm_quota:
+                            LLMClient._blocked_models.add(model)
+                            logger.warning(
+                                f"🚫 模型 {model} 额度/余额不可用（HTTP {resp.status}），"
+                                f"加入黑名单且**不**触发全局冷却: {error_text[:120]}")
+                            raise RuntimeError(f"quota exhausted (HTTP {resp.status}): {error_text[:150]}")
+
 
                     data = await resp.json()
                     if 'choices' not in data or not data['choices']:
@@ -1116,6 +1160,31 @@ _llm_client: Optional[LLMClient] = None
 
 
 # 模型名 → provider 归属提示（用于按模型解析正确的厂商接口）
+def _is_quota_error_body(body: str) -> bool:
+    """判定 429 响应体是否属「余额/额度耗尽」（永久错误）。
+
+    2026-10-21：智谱 glm-4.7 余额耗尽实测返回 HTTP 429 + 体内 code=1113、
+    message = 「余额不足或无可用资源包,请充值」。旧实现把它当
+    真限流：设全局冷却 60s ⇒ **一个死模型把整个模型池冻住**（R16 全程
+    刷「全局限流冷却中」的真因）。
+
+    只认“确实能说明余额不可用”的信号，不把空体 / 普通限流体归入此类。
+    """
+    body = (body or "").strip()
+    if not body:
+        return False
+    low = body.lower()
+    if "1113" in body:
+        return True
+    if "余额不足" in body or "额度不足" in body or "请充值" in body:
+        return True
+    if "insufficient" in low and ("quota" in low or "balance" in low or "credit" in low):
+        return True
+    if "quota" in low and ("exceed" in low or "exhaust" in low):
+        return True
+    return False
+
+
 _MODEL_PROVIDER_HINTS = (
     ("glm", "zhipu"),
     ("qwen", "aliyun"),
@@ -1126,11 +1195,15 @@ _MODEL_PROVIDER_HINTS = (
 def _resolve_provider_for_models(models) -> tuple:
     """按请求的模型名判定应使用 AI_MODEL_CONFIGS 里的哪个 provider。
 
-    见 docs/records/incidents/2026-09-27-model-provider-routing.md —— 旧实现只取配置里第一个 provider ⇒ 多厂商模型全被送到同一接口、必然失败。判定顺序：OpenRouter（含 / 或 :free）→ 名称前缀（glm/qwen/deepseek）；只按主模型判定，防混合列表误送。
+    见 docs/records/incidents/2026-09-27-model-provider-routing.md —— 旧实现只取配置里第一个 provider ⇒ 多厂商模型全被送到同一接口、必然失败。判定顺序：OpenRouter（含 / 或 :free）→ 名称前缀（glm/qwen/deepseek/claude→自有网关）；只按主模型判定，防混合列表误送。
+
+    2026-10-18 补 claude 分支：AI_MODELS 启用 claude-sonnet-5 时（.env 的
+    AI_API_BASE/KEY 即该模型网关，与 REMOTE_AGENTS 的 claude agent 同源），
+    旧行为 return (None, "", "") 会让客户端**静默落回智谱 endpoint** ⇒ 每次调用
+    404 model not found。现按"无专属配置 ⇒ 当前主配置就是它的网关"返回主配置，
+    与 get_llm_client 的 api_base/api_key 缺省路径语义一致，消除静默错配。
     """
     configs = settings.ai_model_configs or {}
-    if not configs:
-        return None, "", ""
     names = [str(m).lower() for m in (models or []) if m]
     if not names:
         return None, "", ""
@@ -1144,9 +1217,13 @@ def _resolve_provider_for_models(models) -> tuple:
             return "openrouter", c.get("base_url", ""), c.get("api_key", "")
     for hint, prov in _MODEL_PROVIDER_HINTS:
         if primary.startswith(hint):
-            c = configs.get(prov)
-            if c:
-                return prov, c.get("base_url", ""), c.get("api_key", "")
+            if configs:
+                c = configs.get(prov)
+                if c:
+                    return prov, c.get("base_url", ""), c.get("api_key", "")
+            # claude（及任何无专属 AI_MODEL_CONFIGS 段的提示前缀）⇒ 当前主配置
+            # 就是它的网关（.env 的 AI_API_BASE/AI_API_KEY 指向同一服务）。
+            return prov, settings.ai_api_base, settings.ai_api_key
     return None, "", ""
 
 
@@ -1504,7 +1581,7 @@ def get_adaptive_ml():
     return _adaptive_ml
 
 
-__all__ = ['get_adaptive_ml']
+__all__ += ['get_adaptive_ml']
 
 # ============================================================
 # 合并自: ai/local_llm.py
@@ -1608,7 +1685,7 @@ def get_local_llm():
     return _local_llm
 
 
-__all__ = ['get_local_llm']
+__all__ += ['get_local_llm']
 
 # ============================================================
 # 合并自: ai/model_router.py
@@ -1627,26 +1704,30 @@ from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path �
 # ============================================================
 
 def _get_task_model_mapping() -> Dict[str, Dict]:
+    # 2026-10-21：本表原含 glm-4.7（429/1113 余额不足）、qwen-plus-2025-07-28（404）、
+    # qwen3.7-flash / qwen3.6-flash（未配置且无 provider 能服务）三类死名；
+    # 实测可用池只有 glm-4-flash / qwen-plus（以及 openrouter 的 vendor/model）。
+    # 死名留在表里会让每一档路由都先撞一次硬错误，再靠 fallback 兵灵。
     default_mapping = {
-        "verify": {"recommended": ["glm-4-flash", "glm-4.7"], "fallback": ["qwen-plus-2025-07-28"], "description": "漏洞验证"},
+        "verify": {"recommended": ["glm-4-flash", "qwen-plus"], "fallback": ["qwen-plus"], "description": "漏洞验证"},
         # 2026-09-27：硅基流动余额耗尽(402)已下线。其原占位置改为「多模型轮流顶位」——
         # 单个免费/低价模型额度有限，故排成有序链：前一个失败/额度耗尽 ⇒ 自动取下一个。
-        "nuclei_verify": {"recommended": ["glm-4-flash", "glm-4.7"], "fallback": ["qwen3.7-flash", "qwen3.6-flash"], "description": "Nuclei结果验证"},
-        "idor_detect": {"recommended": ["glm-4-flash", "glm-4.7"], "fallback": ["qwen-plus-2025-07-28"], "description": "IDOR越权检测"},
-        "strategy_decision": {"recommended": ["glm-4.7", "glm-4-flash"], "fallback": ["qwen3.7-flash", "qwen3.6-flash"], "description": "策略决策"},
-        "agent_summary": {"recommended": ["glm-4-flash"], "fallback": ["glm-4.7"], "description": "Agent总结"},
-        "red_blue_judge": {"recommended": ["glm-4.7", "glm-4-flash"], "fallback": ["qwen-plus-2025-07-28"], "description": "红蓝对抗评判"},
-        "multi_ai_negotiate": {"recommended": ["glm-4.7", "glm-4-flash", "qwen3.7-flash"], "fallback": ["qwen3.6-flash", "qwen-plus-2025-07-28"], "description": "多AI协商"},
-        "model_scoring": {"recommended": ["glm-4-flash"], "fallback": ["glm-4.7"], "description": "模型打分"},
+        "nuclei_verify": {"recommended": ["glm-4-flash", "qwen-plus"], "fallback": ["qwen-plus", "glm-4-flash"], "description": "Nuclei结果验证"},
+        "idor_detect": {"recommended": ["glm-4-flash", "qwen-plus"], "fallback": ["qwen-plus"], "description": "IDOR越权检测"},
+        "strategy_decision": {"recommended": ["qwen-plus", "glm-4-flash"], "fallback": ["qwen-plus", "glm-4-flash"], "description": "策略决策"},
+        "agent_summary": {"recommended": ["glm-4-flash"], "fallback": ["qwen-plus"], "description": "Agent总结"},
+        "red_blue_judge": {"recommended": ["qwen-plus", "glm-4-flash"], "fallback": ["qwen-plus"], "description": "红蓝对抗评判"},
+        "multi_ai_negotiate": {"recommended": ["qwen-plus", "glm-4-flash"], "fallback": ["glm-4-flash", "qwen-plus"], "description": "多AI协商"},
+        "model_scoring": {"recommended": ["glm-4-flash"], "fallback": ["qwen-plus"], "description": "模型打分"},
         # 4-AI 投票池：2 主 + 有序备用链。原第 4 席是硅基流动(已下线)，现由多个
         # qwen 模型**轮流顶这同一个位置**（单模型额度有限，耗尽即顺位取下一个）。
-        "vote_participant": {"recommended": ["glm-4-flash", "glm-4.7"], "fallback": ["qwen-plus-2025-07-28", "qwen3.7-flash", "qwen3.6-flash"], "description": "投票参与"},
-        "clue_analysis": {"recommended": ["glm-4-flash"], "fallback": ["glm-4.7"], "description": "线索分析"},
-        "default": {"recommended": ["glm-4-flash", "glm-4.7"], "fallback": ["qwen-plus-2025-07-28"], "description": "默认任务"},
+        "vote_participant": {"recommended": ["glm-4-flash", "qwen-plus"], "fallback": ["qwen-plus", "glm-4-flash"], "description": "投票参与"},
+        "clue_analysis": {"recommended": ["glm-4-flash"], "fallback": ["qwen-plus"], "description": "线索分析"},
+        "default": {"recommended": ["glm-4-flash", "qwen-plus"], "fallback": ["qwen-plus"], "description": "默认任务"},
         # A4.4 任务分层模型路由档位
-        "filter": {"recommended": ["glm-4-flash"], "fallback": ["glm-4.7"], "description": "粗筛/分类（便宜快模型）"},
-        "classify": {"recommended": ["glm-4-flash"], "fallback": ["glm-4.7"], "description": "分类"},
-        "plan": {"recommended": ["glm-4.7", "glm-4-flash"], "fallback": ["qwen-plus-2025-07-28"], "description": "计划/策略生成（贵模型）"}
+        "filter": {"recommended": ["glm-4-flash"], "fallback": ["qwen-plus"], "description": "粗筛/分类（便宜快模型）"},
+        "classify": {"recommended": ["glm-4-flash"], "fallback": ["qwen-plus"], "description": "分类"},
+        "plan": {"recommended": ["qwen-plus", "glm-4-flash"], "fallback": ["qwen-plus"], "description": "计划/策略生成（贵模型）"}
     }
     custom = settings.ai_task_allocation
     if custom:
@@ -1706,7 +1787,7 @@ class ModelRouter:
         try:
             return get_configured_ai_models()
         except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
-            return ["glm-4-flash", "glm-4.7"]
+            return ["glm-4-flash", "qwen-plus"]
 
     def _get_blocked_models(self) -> set:
         try:
@@ -1744,7 +1825,7 @@ def get_model_router() -> ModelRouter:
     return _model_router
 
 
-__all__ = [
+__all__ += [
     'ModelRouter',
     'get_model_router',
     'TASK_MODEL_MAPPING'
@@ -1789,20 +1870,25 @@ class AgentRuleEngine:
         self._consecutive_no_find: int = 0
         self._executed_tools: set = set()
 
-        # 规则配置（可覆盖）
+        # 规则配置（唯一来源 = settings，2026-10-18 修正）
+        #
+        # 原实现在读完 settings 之后**无条件**用 os.getenv("MAX_CALLS_PER_TOOL", "3") 等
+        # 四个环境变量再覆盖一遍，等于：
+        #   1) 让上面 settings.rule_* 四个字段变成**死配置**（声明了、读进来了、立刻被丢）——
+        #      与 tests/test_core_imports.py 的「不得新增死配置」纪律直接冲突；
+        #   2) 绕过 pydantic 配置层直读 os.environ，而这几个 env 名在
+        #      src/vulnclaw/config/settings.py 里**从未声明**，是配置层的幽灵通道；
+        #   3) 因为 getenv 带硬编码默认值，任何一次改 settings 都会被静默还原成 3/3/3/120。
+        # 实测本机 .env / tests / docs / scripts 对这四个 env 名**零引用**，删除无副作用。
+        # 覆盖需求由 settings 的 alias 承担：RULE_MAX_CALLS_PER_TOOL /
+        # RULE_MAX_CONSECUTIVE_NO_FIND / RULE_THINK_TIME_SECONDS / RULE_TOOL_TIMEOUT_SECONDS
+        # （src/vulnclaw/config/settings.py:1566-1569），pydantic 本身就会读环境变量。
         self.rules = {
             "max_calls_per_tool": settings.rule_max_calls_per_tool,
             "max_consecutive_no_find": settings.rule_max_consecutive_no_find,
             "think_time_seconds": settings.rule_think_time_seconds,
             "tool_timeout_seconds": settings.rule_tool_timeout_seconds,
         }
-
-        # 从 .env 读取规则配置
-        import os
-        self.rules["max_calls_per_tool"] = int(os.getenv("MAX_CALLS_PER_TOOL", "3"))
-        self.rules["max_consecutive_no_find"] = int(os.getenv("MAX_CONSECUTIVE_NO_FIND", "3"))
-        self.rules["think_time_seconds"] = float(os.getenv("THINK_TIME_SECONDS", "3"))
-        self.rules["tool_timeout_seconds"] = int(os.getenv("TOOL_TIMEOUT_SECONDS", "120"))
 
     # ============================================================
     # 优先级规则
@@ -2020,7 +2106,7 @@ def get_rule_engine() -> AgentRuleEngine:
 # ============================================================
 # 导出
 # ============================================================
-__all__ = ['AgentRuleEngine', 'get_rule_engine']
+__all__ += ['AgentRuleEngine', 'get_rule_engine']
 
 # ============================================================
 # 合并自: ai/memory.py
@@ -2514,7 +2600,7 @@ def get_memory() -> VectorMemory:
     return _memory
 
 
-__all__ = ['get_memory']
+__all__ += ['get_memory']
 
 # ============================================================
 # 合并自: ai/clue_engine.py
@@ -2960,7 +3046,7 @@ def get_clue_engine(session=None, target: str = None) -> ClueEngine:
 
 _clue_engine = None
 
-__all__ = ['ClueEngine', 'process_url_for_clues', 'get_clue_engine']
+__all__ += ['ClueEngine', 'process_url_for_clues', 'get_clue_engine']
 
 # ============================================================
 # 合并自: ai/context_manager.py
@@ -3116,4 +3202,4 @@ class ContextManager:
 # ============================================================
 # 导出
 # ============================================================
-__all__ = ['ScanBrief', 'ContextManager']
+__all__ += ['ScanBrief', 'ContextManager']

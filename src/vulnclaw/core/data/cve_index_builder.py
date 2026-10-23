@@ -676,5 +676,133 @@ async def sync_intel_sources(days: int = 7) -> int:
 
 __all__ = [
     "CVEEntry", "CVEIndex", "build_index", "sync_cve_index", "parse_cve_template",
-    "sync_intel_sources",
+    "sync_intel_sources", "feed_qa_report", "assert_feed_quality",
 ]
+
+# ============================================================
+# Feed QA：情报源质量门（TP-011）
+# ============================================================
+# 为什么情报源需要「质量门」而不是「能拉就拉」：
+#   情报索引直接驱动 phases_taskgen._gen_cve_task，把 CVE 候选变成 nuclei
+#   专项任务。索引一旦静默劣化（重复条目、组件抽取全空、severity 全塌成
+#   medium、源文件陈旧），产出的是「看起来有结果但不可信」的任务列表 ——
+#   比没有情报更危险，因为它制造了虚假覆盖的错觉。
+#   所以这里把质量做成可测量的检查项 + 可 fail-closed 的门，而不是注释里的期望。
+#
+# 与「拉取失败」的区别（本项目刻意区分的两类事件）：
+#   拉取失败 -> logger.warning + 跳过（不联网/无凭据时的正常路径）
+#   质量劣化 -> logger.error（数据能用但不可信，必须让人知道）
+
+# 质量门阈值。任一项不达标即判定「索引不可用于驱动任务生成」。
+# 取值依据：nuclei 官方 cves.json 为千级条量；低于 500 条基本等于解析失败。
+_QA_MIN_RECORDS = 500
+_QA_MAX_DUP_RATIO = 0.01             # 重复 cve_id 占比上限 1%
+_QA_MIN_COMPONENT_COVERAGE = 0.30   # 至少 30% 记录能抽出组件（否则倒排索引无意义）
+_QA_MIN_CRITICAL_HIGH_RATIO = 0.05  # critical+high 占比下限，防止严重度整体塌陷
+_QA_MAX_AGE_DAYS = 180               # 索引超过 180 天未重建即判陈旧
+
+
+def feed_qa_report(index_dir: Optional[str] = None) -> Dict:
+    """对已落盘的 CVE 索引跑一遍质量检查，返回可序列化的报告。
+
+    只读：不改索引、不联网、不抛异常（不合格时返回 ok=False + reasons 列表）。
+    这样它可以被 CI、CLI、交付评审三处复用而不必各自写 try/except。
+    """
+    reasons: List[str] = []
+    idx = CVEIndex(index_dir=index_dir)
+    report: Dict = {
+        "index_dir": idx.index_dir,
+        "source_path": idx.source_path,
+        "total": 0,
+        "duplicates": 0,
+        "duplicate_ratio": 0.0,
+        "components": 0,
+        "component_coverage": 0.0,
+        "by_severity": {},
+        "critical_high_ratio": 0.0,
+        "index_age_days": None,
+        "built_at": "",
+        "ok": False,
+        "reasons": reasons,
+        "thresholds": {
+            "min_records": _QA_MIN_RECORDS,
+            "max_dup_ratio": _QA_MAX_DUP_RATIO,
+            "min_component_coverage": _QA_MIN_COMPONENT_COVERAGE,
+            "min_critical_high_ratio": _QA_MIN_CRITICAL_HIGH_RATIO,
+            "max_age_days": _QA_MAX_AGE_DAYS,
+        },
+    }
+
+    if not idx.load():
+        reasons.append("索引文件不存在或为空（先跑 build_index / sync_cve_index）")
+        return report
+
+    report["total"] = len(idx.records)
+    by_sev: Dict[str, int] = {}
+    seen: Set[str] = set()
+    dups = 0
+    with_components = 0
+    for rec in idx.records:
+        by_sev[rec.severity] = by_sev.get(rec.severity, 0) + 1
+        if rec.cve_id in seen:
+            dups += 1
+        seen.add(rec.cve_id)
+        if rec.components:
+            with_components += 1
+    total = max(1, report["total"])
+    report["by_severity"] = by_sev
+    report["components"] = len(idx._by_component)
+    report["duplicates"] = dups
+    report["duplicate_ratio"] = round(dups / total, 4)
+    report["component_coverage"] = round(with_components / total, 4)
+    report["critical_high_ratio"] = round(
+        (by_sev.get("critical", 0) + by_sev.get("high", 0)) / total, 4
+    )
+
+    meta_path = idx._meta_path(idx.index_dir)
+    try:
+        if os.path.exists(meta_path):
+            report["built_at"] = time.strftime(
+                "%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(meta_path)))
+            report["index_age_days"] = round(
+                (time.time() - os.path.getmtime(meta_path)) / 86400.0, 1)
+    except OSError as exc:
+        logger.warning("[feed_qa] 读取索引元信息失败 %s: %s", meta_path, exc)
+
+    if report["total"] < _QA_MIN_RECORDS:
+        reasons.append("条数 %d 低于下限 %d（疑似解析失败或源文件残缺）" % (
+            report["total"], _QA_MIN_RECORDS))
+    if report["duplicate_ratio"] > _QA_MAX_DUP_RATIO:
+        reasons.append("重复 cve_id 占比 %.2f%% 超过 %.2f%%" % (
+            report["duplicate_ratio"] * 100, _QA_MAX_DUP_RATIO * 100))
+    if report["component_coverage"] < _QA_MIN_COMPONENT_COVERAGE:
+        reasons.append("可抽组件记录占比 %.2f%% 低于 %.0f%%（倒排索引将失效）" % (
+            report["component_coverage"] * 100, _QA_MIN_COMPONENT_COVERAGE * 100))
+    if report["critical_high_ratio"] < _QA_MIN_CRITICAL_HIGH_RATIO:
+        reasons.append("critical+high 占比 %.2f%% 低于 %.0f%%（严重度疑似塌陷）" % (
+            report["critical_high_ratio"] * 100, _QA_MIN_CRITICAL_HIGH_RATIO * 100))
+    age = report["index_age_days"]
+    if age is not None and age > _QA_MAX_AGE_DAYS:
+        reasons.append("索引已陈旧 %.0f 天（超过 %d 天未重建）" % (age, _QA_MAX_AGE_DAYS))
+
+    report["ok"] = not reasons
+    return report
+
+
+def assert_feed_quality(index_dir: Optional[str] = None, strict: bool = False) -> bool:
+    """质量门：不合格即 logger.error；strict=True 时返回 False 供调用方中止。
+
+    为什么默认不中止（strict=False）：情报缺失不该让整次扫描失败 —— 没有 CVE
+    情报时引擎侧扫描照跑，那是「降级」不是「事故」。但降级必须可见：
+    本函数在不合格时一定打 error 级日志，绝不允许出现「索引是坏的、任务照生成、
+    日志里什么都没有」的静默失能（本项目历史上多次栽在这类地方）。
+    """
+    report = feed_qa_report(index_dir=index_dir)
+    if report["ok"]:
+        logger.info("[feed_qa] 情报索引质量通过: %d 条 / %d 组件 / 重复 %.2f%%",
+                    report["total"], report["components"],
+                    report["duplicate_ratio"] * 100)
+        return True
+    logger.error("[feed_qa] 情报索引质量不通过（%d 条），原因: %s",
+                 report["total"], "; ".join(report["reasons"]))
+    return not strict

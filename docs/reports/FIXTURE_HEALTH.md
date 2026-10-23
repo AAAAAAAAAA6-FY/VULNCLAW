@@ -1,10 +1,24 @@
 # fixture 健康检查报告
 
 实跑 `tests/fixtures/engines/*.yaml` 全部 case，对比 `expect` 声明。
-BAD = 正例实跑 False（假正例）或负例实跑 True（假负例）。
+
+三档判定：
+- `BAD` = 判定失败（正例实跑 False = 假正例 / 负例实跑 True = 假负例）
+- `KNOWN(oracle)` = 原理上无法实跑，但**已由单元测试覆盖**
+  （fixture 顶层 `oracle_covered: true`）
+- `GATED(danger)` = **因安全闸门关闭而故意没跑**（case 声明了
+  `requires_danger_level`，当前危险动作策略未开启）
+  ⇒ 未检出是**正确行为**，既不算坏、也不算已覆盖，单列一类以保持可见。
 
 ```
-FIXTURE_CASES=583 POSITIVE=394 NEGATIVE=189 BAD=0 ORACLE_COVERED=25
+FIXTURE_CASES=583 POSITIVE=394 NEGATIVE=189 BAD=7 ORACLE_COVERED=25 GATED=1
+  BAD  idor::numeric_object_identifier  -> 假正例（positive 但未检出）
+  BAD  idor::user_id_param  -> 假正例（positive 但未检出）
+  BAD  idor::account_id_param  -> 假正例（positive 但未检出）
+  BAD  idor::order_id_param  -> 假正例（positive 但未检出）
+  BAD  idor::uuid_object_value  -> 假正例（positive 但未检出）
+  BAD  idor::invoice_id_param  -> 假正例（positive 但未检出）
+  BAD  idor::customer_id_param  -> 假正例（positive 但未检出）
   KNOWN(oracle)  dns_rebinding::ttl_toctou_ip_flip  -> 假正例（positive 但未检出）
   KNOWN(oracle)  dns_rebinding::mixed_network_a_records  -> 假正例（positive 但未检出）
   KNOWN(oracle)  dns_security::missing_spf_and_dmarc_none  -> 假正例（positive 但未检出）
@@ -30,4 +44,5 @@ FIXTURE_CASES=583 POSITIVE=394 NEGATIVE=189 BAD=0 ORACLE_COVERED=25
   KNOWN(oracle)  tls_security::legacy_protocol_and_rc4  -> 假正例（positive 但未检出）
   KNOWN(oracle)  tls_security::weak_cipher_3des_only  -> 假正例（positive 但未检出）
   KNOWN(oracle)  xpath_injection::xpath_or_true_derived  -> 假正例（positive 但未检出）
+  GATED(danger)  llm_agent_injection::kb_unauth_write_accepted  -> 需危险动作授权 `write`，当前策略未开启 ⇒ 未跑（不判好坏）
 ```

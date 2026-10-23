@@ -444,7 +444,13 @@ def extract_code(output_file=None):
         "node_modules", "legacy", "scripts", "tests", DEBUG_DIR,
         ".vectordb", ".nuclei_cache", ".venv",
         "pentestgpt_agent", "OneForAll", "Zero-SecurityAgent",
-        "_runtime_cache"
+        "_runtime_cache",
+        # 2026-10-24 防膨胀补丁：根目录曾出现名为 undefined/ 的目录（51MB，190 个历史
+        # 报告 JSON/HTML/SARIF），因不在本名单内被整个扫进产物，导致 8.1MB 的代码清单
+        # 膨胀到 43.0MB（876,856 行）。教训：名单硬编码挡不住意外出现的目录，
+        # 故补三条通用模式 + 下面再加体积闸双保险。
+        "undefined", "*rep*", "reports", "output", "outputs",
+        ".archify", ".agent-teams", ".dsh-ops", ".codebuddy",
     ]
     IGNORE_FILES = [
         "*.pyc", "*.pyo", "*.so", "*.dll", "*.exe", "*.log", "*.db",
@@ -457,6 +463,10 @@ def extract_code(output_file=None):
         "cookies.txt", "burp_cookies.json"
     ]
     INCLUDE_EXTS = [".py", ".yml", ".yaml", ".json", ".sh", ".bat"]
+    # 2026-10-24 体积闸：单文件超过此值一律不收，且在结尾打印被跳过的清单。
+    # 依据：报告类 JSON 动辄 1~1.7MB，69 个就能把 8MB 的代码清单撑到 43MB。
+    # 源码里最大的 utils.py 也才 246KB，故 256KB 上限不会误伤任何源码。
+    MAX_FILE_BYTES = 256 * 1024
 
     def should_ignore_dir(dirname):
         for pat in IGNORE_DIRS:
@@ -472,6 +482,7 @@ def extract_code(output_file=None):
 
     root = PROJECT_ROOT
     files = []
+    skipped_big = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if not should_ignore_dir(d)]
         for f in filenames:
@@ -480,11 +491,25 @@ def extract_code(output_file=None):
             ext = os.path.splitext(f)[1]
             if ext in INCLUDE_EXTS:
                 full = os.path.join(dirpath, f)
+                try:
+                    _sz = os.path.getsize(full)
+                except OSError:
+                    _sz = 0
+                if _sz > MAX_FILE_BYTES:
+                    skipped_big.append((full, _sz))
+                    continue
                 files.append(full)
 
     files.sort()
     total = len(files)
     print(f"找到 {total} 个文件")
+    if skipped_big:
+        skipped_big.sort(key=lambda x: -x[1])
+        print(f"⚠️ 体积闸跳过 {len(skipped_big)} 个 >{MAX_FILE_BYTES // 1024}KB 的文件：")
+        for _p, _s in skipped_big[:15]:
+            print(f"    {_s:>10,} B  {os.path.relpath(_p, root)}")
+        if len(skipped_big) > 15:
+            print(f"    ... 另 {len(skipped_big) - 15} 个")
 
     with open(output_file, 'w', encoding='utf-8') as out:
         out.write("# ==========================================\n")

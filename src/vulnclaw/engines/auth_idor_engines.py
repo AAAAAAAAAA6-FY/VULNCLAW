@@ -16,7 +16,7 @@ import uuid
 import base64
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from vulnclaw.core.logger import logger
-from vulnclaw.core.utils import clean_ai_json
+from vulnclaw.core.utils import clean_ai_json, cap
 from vulnclaw.engines.base import BaseEngine
 from typing import Dict, List, Optional, Tuple
 
@@ -102,25 +102,107 @@ class IDOREngine(BaseEngine):
         original_value = self._get_param_value(url, param, parsed_query)
         is_id_value = original_value and self._is_id_value(original_value)
 
-        if is_id_param or is_id_value:
-            value = original_value or ""
+        marks = self._identity_markers(normal_resp)
+        value = original_value or ""
+        # 2026-10-21：空值 + 无基线（marks is None）⇒ 候选只剩参数名、零可复核证据。
+        # 实测 26 份 local_lab 报告：152/152 条 IDOR候选参数 的 value 全为空
+        # （id 115 / file 20 / user 11 / product 6，扫描器自注入参数），其中 143 条
+        # 走「基线取不到 ⇒ 维持原行为」分支；这批在负样本 /safe 上产出 12 条误报，
+        # 占 R10 严格口径 FP 的 12/22=55% ⇒ 不产出。仍保留有值（真参数）或
+        # 有私有标记（基线可判定）的候选。
+        if (is_id_param or is_id_value) and (value or marks):
 
-            # ===== 修复：返回候选线索 =====
-            return {
+            # ===== 准入必须带证据（2026-10-20）=====
+            # 契约（core/exploit_verify.verify_cross_identity）确认 cross_identity 的必要
+            # 条件是「身份 B 的响应里出现仅属主可见的受保护标记、且属主侧没有」——即
+            # 响应体里必须存在可比的私有标记。参数名叫 id 只是"值得看一眼"，不是
+            # "该族判据可达"：实测 8090 上 25/25 幻影候选匿名读零标记，175/182 attempt
+            # 全落 blocked(missing_prerequisite)，把确认漏斗分母灌成噪声。
+            # 因此：基线响应能取到时，按 diff_oracle._private_markers 同一张标记表
+            # （IDOREngine.SENSITIVE_PATTERNS，不造第二套判据）判定该候选是否声明；
+            # 零标记 ⇒ 登记为**已观测线索**（is_candidate=False，仍保留 value/evidence
+            # 供复核），不占候选分母。基线取不到（会话/网络不可用）⇒ 维持原行为
+            # （声明候选），绝不因为"没看见"就否认可能性。
+            cand = {
                 'url': url,
                 'parameter': param,
                 'value': value,
                 'type': 'IDOR候选参数',
                 'severity': 'Info',
-                'ai_verdict': '信息',
+                'engine_confidence': '信息',
                 'confidence': 'medium',
                 'evidence': f'发现 ID 参数 {param}={value}，建议进行越权测试',
                 'suggestion': f'使用多个角色测试 {param} 参数的不同值',
                 'is_candidate': True,
                 'method': 'idor_candidate'
             }
+            if marks is not None:
+                cand['identity_markers'] = sorted(marks)
+                if not marks:
+                    cand['is_candidate'] = False
+                    cand['method'] = 'idor_param_observed'
+                    cand['confidence'] = 'low'
+                    cand['evidence'] = (
+                        f'发现 ID 参数 {param}={value}，但基线响应未命中任何身份/隐私标记'
+                        f'（{"/".join(sorted(self.SENSITIVE_PATTERNS))}）：'
+                        f'该端点在本族判据下不可确认，仅记为观测线索')
+            # ===== 2026-10-20（GT 负样本误报收口）：**缺判定依据时不产噪音** =====
+            # 原行为：基线零标记时把 is_candidate 降为 False，但**仍然 return cand**
+            # ⇒ 报告里照样出现一条 type=IDOR候选参数 / severity=Info 的 finding，
+            # GT 负样本 /safe（EXPECTED_FINDINGS['negatives']：正常端点，不应出现任何
+            # finding）因此被 detect_regression 计成误报（它只看 url 是否命中负样本
+            # 路径，不看 severity）。
+            # 判据边界（为什么不能凭参数名产 finding）：『参数名叫 id』只是**可测试性**，
+            # 不是**漏洞证据**。本引擎能确认 IDOR 的依据只有两类：
+            #   a) 基线响应里存在仅属主可见的受保护标记（SENSITIVE_PATTERNS 命中）
+            #      —— 有可比对象，候选成立（is_candidate=True）；
+            #   b) scan() 的相邻 ID 差分证明（_idor_other_user 判定他人资源可达）
+            #      —— 独立路径，产 type=IDOR/BOLA-顺序ID越权 / High，不受本处影响。
+            # 两者都不成立 ⇒ 没有判定依据 ⇒ 不产出 finding（只留 debug 日志）。
+            if marks is not None and not marks:
+                self.log_debug(
+                    f'IDOR: 参数 {param}={value} 基线响应零身份/隐私标记，'
+                    '无判定依据 ⇒ 不产出 finding（避免 GT 负样本误报）')
+                return None
+            return cand
 
         return None
+
+    @staticmethod
+    def _identity_markers(normal_resp) -> Optional[Dict]:
+        """从基线响应里提取"身份/隐私标记"，返回 {name: hit}；**取不到基线 ⇒ None**。
+
+        标记表直接复用本类的 SENSITIVE_PATTERNS —— 与 core/biz_oracle/diff_oracle.
+        _private_markers 是同一张表（后者 import 的就是它），所以"候选准入看到的标记"
+        与"契约判 confirmed 看到的标记"是同一个东西，不产生第二套判据。
+
+        三态语义：
+          · dict（可为空）  ⇒ 基线可用，已按表判定（空 = 零标记）；
+          · None           ⇒ 基线不可用（status<=0 / 非 tuple / 正文空且无状态），
+                             调用方据此维持既有行为（不因"没看见"否认可能性）。
+        """
+        try:
+            status = 0
+            body = ""
+            if isinstance(normal_resp, (tuple, list)):
+                status = int(normal_resp[0] or 0) if normal_resp else 0
+                body = normal_resp[1] if len(normal_resp) > 1 else ""
+            elif isinstance(normal_resp, dict):
+                status = int(normal_resp.get("status") or 0)
+                body = normal_resp.get("text") or ""
+            else:
+                return None
+            if status <= 0:
+                return None
+            text = str(body or "")
+            if not text.strip():
+                return None
+            return {name: (re.search(pat, text).group(0)[:64]
+                           if re.search(pat, text) else "")
+                    for name, pat in IDOREngine.SENSITIVE_PATTERNS.items()
+                    if re.search(pat, text)}
+        except Exception:  # noqa: BLE001 - 判定失败按"取不到基线"处理，绝不误降候选
+            return None
 
     def _get_param_value(self, url: str, param: str,
                          parsed_query: str) -> Optional[str]:
@@ -179,7 +261,7 @@ class IDOREngine(BaseEngine):
                             'mutated_value': mv,
                             'type': 'IDOR/BOLA-顺序ID越权',
                             'severity': 'High',
-                            'ai_verdict': '疑似真实漏洞',
+                            'engine_confidence': '疑似真实漏洞',
                             'confidence': 'medium',
                             'evidence': (
                                 f'同一会话访问 {param}={mv} 返回与 {param}={original} '
@@ -309,7 +391,7 @@ class IDOREngine(BaseEngine):
                                 'mutated_value': mutated_value,
                                 'type': 'IDOR-越权访问',
                                 'severity': ai_result.get('severity', 'High'),
-                                'ai_verdict': ai_result.get('confidence', '高'),
+                                'engine_confidence': ai_result.get('confidence', '高'),
                                 'confidence': 'high' if ai_result.get('confidence') == '高' else 'medium',
                                 'evidence': ai_result.get('evidence', ''),
                                 'diff_score': diff_score,
@@ -447,11 +529,25 @@ class IDOREngine(BaseEngine):
         if len(responses) < 2:
             return 0.0
 
+        # 2026-10-12 修复：status == 0 是「无响应」哨兵（SessionManager 请求失败的
+        # 返回值；全仓约定见 core/utils.py:1058、ai/v100/phases/phases_executor.py:1747）。
+        # 这类角色**没有观察到任何东西**，把它的 status/长度/内容计入差异等于把我们
+        # 自己的失败当成目标的权限差异 —— 实测（_runtime_cache/verify/acc/
+        # idor_forge_probe.py）一个失败角色 + 一个正常 200 会算出 0.85，远超 :298 的
+        # 0.2 触发阈值，从而产出假 IDOR 候选。这里显式剔除，并在不足两个有效响应时
+        # 返回 0.0（= 「没得比」，而不是「比出了差异」）。
+        measured = {r: v for r, v in responses.items() if v[0] != 0}
+        if len(measured) < 2:
+            logger.debug(
+                f"IDOR diff 跳过：{len(responses)} 个角色中仅 {len(measured)} 个拿到响应"
+                f"（status==0 为无响应哨兵），不足以比较")
+            return 0.0
+
         texts = []
         statuses = []
         lengths = []
 
-        for role, (status, text, headers) in responses.items():
+        for role, (status, text, headers) in measured.items():
             texts.append(text[:500])
             statuses.append(status)
             lengths.append(len(text))
@@ -623,7 +719,19 @@ class IDOREngine(BaseEngine):
             "/internal", "/internal/", "/internal/admin",
         ]
 
-        for path in admin_paths[:15]:
+        # C2-3（2026-10-15）：管理路径探测条数改由 MAX_ADMIN_PATHS 约束（0 = 不限）。
+        # 改动前是硬切片 `admin_paths[:15]` —— 列表共 27 条，只测前 15 条；
+        # 默认 0 ⇒ 全量 27 条。**探测面扩大 ⇒ 请求量随之增加**
+        # （每路径 × 角色数 次 compare_requests，见下方循环体）。
+        # 配置/治理层读取异常一律回落全量，不得中断扫描主流程（项目红线）。
+        _max_paths = 0
+        try:
+            from vulnclaw.core.settings import settings as _st
+            _max_paths = int(_st.max_admin_paths)
+        except Exception:  # noqa: BLE001 - 配置不可用 ⇒ 回落全量
+            _max_paths = 0
+
+        for path in cap(admin_paths, _max_paths):
             test_url = base_url.rstrip('/') + path
             try:
                 responses = await session_manager.compare_requests(test_url, "GET", roles)
@@ -648,7 +756,7 @@ class IDOREngine(BaseEngine):
                             'url': test_url,
                             'type': '垂直越权-低权限访问管理路径',
                             'severity': 'High',
-                            'ai_verdict': '高',
+                            'engine_confidence': '高',
                             'confidence': 'high',
                             'evidence': f"低权限角色可访问管理路径 {path}: {', '.join(low_accessible)}",
                             'accessible_roles': accessible,

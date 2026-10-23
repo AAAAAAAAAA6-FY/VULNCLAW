@@ -54,41 +54,66 @@ class AdaptiveRateLimiter:
             self._cooldown_until[model] = 0.0
 
     async def acquire(self, model: str = "glm-4-flash") -> float:
+        """获取一次请求的发送许可，返回本次实际等待的秒数。
+
+        ⚠️ 2026-10-22 改造：**锁内预约槽位 + 锁外睡眠**（消除全局串行化）。
+
+        旧实现把 `await asyncio.sleep(...)` 放在 `async with self._lock:` **内部**，
+        限流器因此被完全串行化：任意一个桶的等待都占着全局锁不放，其它桶
+        （HTTP 目标桶 / 各 LLM 模型桶）只能排队等锁；等锁期间各自又要凑满
+        1/qps 间隔 ⇒ 并发越多，等待被重复叠加。实测 10 路并发时每路 elapsed
+        76.8~81.4s、累计 wait 790.68s，与引擎 deadline 76.5s 直接撞车。
+
+        新实现：
+          1) **锁内**只做计算：把本调用者的**计划发送时刻** slot 定为
+             max(now, last_slot + 1/qps)（last_slot = history[-1]，history 记录的
+             就是计划发送时刻），冷却剩余时间与槽位取较大者（真正的约束是
+             "既不早于冷却结束、也不早于自己的槽位"），写 history 后立刻放锁；
+          2) **锁外**真正 `await asyncio.sleep(max(0, slot - now))`，返回本次
+             实际睡掉的秒数（受 _max_wait_time 封顶，避免 worker 被长冷却卡死）。
+
+        严格 1/qps 间隔语义保持不变（间隔由计划槽位链保证），
+        但等待期间不再占用全局锁 ⇒ 不同桶的等待可以并行，不再全局串行。
+        """
         async with self._lock:
             self._total_requests += 1
             self._ensure_model(model)
 
-            wait = 0.0
-            # 冷却优先：仍在冷却期内则等待到结束（含 0.5s 缓冲）
-            if model in self._cooldown_until:
-                cooldown_end = self._cooldown_until[model]
-                remaining = cooldown_end - time.time()
-                if remaining > 0:
-                    wait = max(wait, remaining + 0.5)
-
+            now = time.time()
             current_qps = self._model_qps.get(model, self.current_qps)
             history = self._request_history[model]
-            now = time.time()
-            # 2026-09-24 严格间隔语义：距上一请求不足 1/qps 时补足等待。
+
+            # 冷却优先：仍在冷却期内则至少等到冷却结束（含 0.5s 缓冲）
+            cooldown_wait = 0.0
+            if model in self._cooldown_until:
+                cooldown_end = self._cooldown_until[model]
+                remaining = cooldown_end - now
+                if remaining > 0:
+                    cooldown_wait = remaining + 0.5
+
+            # 2026-09-24 严格间隔语义：距上一**计划发送时刻**不足 1/qps 时，
+            # 把本次计划发送时刻后移到 last_slot + 1/qps。
             # 旧窗口语义（"近 1s 计数 ≥ qps 才等 1/qps"）在空转后首个 1s 窗口
             # 会放行 ~2×qps 个请求（实测 Burp 里 RPS=3 出现 ~5/s 突发），持续性
             # 速率不变、仅削平突发；对 LLM 桶同样更保守（防供应商 429）。
+            slot = now
             if current_qps > 0 and history:
                 need = 1.0 / float(current_qps)
-                elapsed = now - history[-1]
-                if elapsed < need:
-                    wait = max(wait, need - elapsed)
+                slot = max(now, history[-1] + need)
 
-            if wait > 0:
-                # ★ 关键修复：在 acquire 内部真正 sleep，调用方无需再处理返回值。
-                # 此前 acquire 只返回 wait、所有调用方（HTTP 全局限流 / verify AI / 模型选择）
-                # 都丢弃该返回值，导致限流完全不生效。封顶在 _max_wait_time，避免 worker
-                # 因长冷却被永久卡死；返回值仍是真实 wait（供统计/上层按需使用）。
-                await asyncio.sleep(min(wait, self._max_wait_time))
-                now = time.time()
+            # 冷却与槽位取较大者：发包必须同时满足"不早于冷却结束"与"不早于槽位"
+            if cooldown_wait > 0:
+                slot = max(slot, now + cooldown_wait)
 
-            history.append(now)
-            return wait
+            # ★ history 记录的是**计划发送时刻**（不是被 sleep 推迟后的实际时刻）
+            history.append(slot)
+            wait = max(0.0, slot - now)
+
+        # ★ 锁外睡眠：sleep 期间全局锁是空闲的，N 路并发不再互相排队
+        slept = min(wait, self._max_wait_time)
+        if slept > 0:
+            await asyncio.sleep(slept)
+        return slept
 
     async def set_qps(self, qps: float, model: str = "glm-4-flash") -> None:
         """运行时动态调整限流 QPS（目标请求能力探测结果应用）。

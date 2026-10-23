@@ -20,6 +20,7 @@ import asyncio
 import hashlib
 import logging
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -246,16 +247,367 @@ def test_negative_control_requires_digest():
 
 
 # --------------------------------------------------------------------------
-# 5. 机制级 AST 守卫：bytes 字面量不得含真实反斜杠
+# 5. 机制级 AST 守卫：bytes 字面量不得含「真实反斜杠」——**正则模式除外**
+#
+# 2026-10-18 收窄。旧判据是「bytes 的值里出现 b'\\' 就判 offender」，它背后的
+# 前提是「bytes 字面量里的反斜杠永远匹配不到真实文件字节」——这对**魔数/固定
+# 字节模式**成立（作者本意是 `b"\x7fELF"` 这种真字节，却写成 `b"\\x7fELF"`，
+# 值里于是多出一个反斜杠，必然匹配不到任何真实文件头），但对「用正则解析文本
+# 表格」的场景**不成立**：`rb"...\t..."` 里的反斜杠是 `re` 的转义元字符，
+# 正确且必需。旧判据把正确的正则当成写错的魔数，误报（实证见下面 docstring）。
 # --------------------------------------------------------------------------
-def _backslash_bytes_constants(source: str) -> list[tuple[int, str]]:
-    """返回 (行号, 源码) —— 值里含真实反斜杠字节的 bytes 常量。"""
+
+# `re` 模块中「第 1 个位置参数（或 `pattern=`）就是模式」的函数。
+_RE_PATTERN_FUNCS = frozenset({
+    "compile", "search", "match", "fullmatch", "findall", "finditer",
+    "split", "sub", "subn",
+})
+
+# 只可能属于正则、不会出现在固定字节串里的标记（次要证据，见 _is_regex_shaped）。
+#
+# ⚠️ 2026-10-18 二次收紧（本轮）：上一版把 `[ ] | ^ $ * + {` 也算"正则专有"，是个洞。
+# 实测 `X = b"\\x7fE[LF"`（值 = `\` + `x7fE[LF`）只因含一个 `[` 就被豁免、判成 clean
+# —— 而它恰恰就是本守卫要抓的"误转义固定字节串"。`[` `]` 在手写表头里很常见
+# （`b"\\x7fE[LF"` 就是），`^ $ * + { |` 在非正则文本里也不稀奇：
+# **它们不能当作"这是正则"的证据**。
+# 收紧后只留真正 regex-only 的构造：
+#   · 分组构造 `(?:` 家族（`(?`）—— 固定字节串里出现 `(?` 只可能是正则；
+#   · 字符类/边界/锚点/组引用转义 `\d \D \w \W \s \S \b \B \A \Z \g`
+#     —— 这些在"反斜杠 + 字母"的字面量语义下没有意义，只有 `re` 会给它们语义。
+# 代价（如实记，不隐藏）：`X = b"C:\\data\\"` 这种值里恰好出现 `\d` 的固定字节串仍会被
+# 误豁免 —— 纯值判据无法区分"正则的 `\d`"与"字面反斜杠 + 字母 d"。这类残留由主证据
+# 兜住精确路径：凡走了 `re.*` 调用点的模式一律先由主证据判定，与本次收紧无关。
+_RE_ONLY_MARKS: tuple[bytes, ...] = (
+    b"(?",
+    b"\\d", b"\\D", b"\\w", b"\\W", b"\\s", b"\\S",
+    b"\\b", b"\\B", b"\\A", b"\\Z", b"\\g",
+)
+
+
+# 名字绑定 / 容器元素追踪的最大递归深度（防 `A = [A]` 这类自引用绑定打转）。
+_TRACK_DEPTH = 4
+
+
+def _bind_assignment(target: ast.AST, value: ast.AST, bound: dict[str, list[ast.AST]]) -> None:
+    """记录 `target = value`；元组目标按位置解包（字面量元组才解，其余不猜）。"""
+    if isinstance(target, ast.Name):
+        bound.setdefault(target.id, []).append(value)
+    elif isinstance(target, (ast.Tuple, ast.List)) and target.elts:
+        if isinstance(value, (ast.Tuple, ast.List)) and len(value.elts) == len(target.elts):
+            for sub, part in zip(target.elts, value.elts):
+                _bind_assignment(sub, part, bound)
+
+
+def _literal_elements(
+    node: ast.AST, bound: dict[str, list[ast.AST]], depth: int = 0
+) -> list[ast.AST]:
+    """`for x in <node>` 里 x 可能取到的表达式；解析不出就返回 []（宁可判红，不猜）。
+
+    支持：字面量容器（list/tuple/set，含 `*` 展开）、dict 迭代取键、名字绑定（含别名
+    链）、`D.keys()` / `D.values()`。刻意**不做**任何"看起来像正则"的推测 ——
+    这条路径是"精确证据"，宁可漏豁免也不许乱豁免。
+    """
+    if depth > _TRACK_DEPTH:
+        return []
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        out: list[ast.AST] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Starred):
+                out.extend(_literal_elements(elt.value, bound, depth + 1))
+            else:
+                out.append(elt)
+        return out
+    if isinstance(node, ast.Dict):
+        return [k for k in node.keys if k is not None]
+    if isinstance(node, ast.Name):
+        out = []
+        for value in bound.get(node.id, ()):
+            out.extend(_literal_elements(value, bound, depth + 1))
+        return out
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        views = _mapping_views(node.func.value, bound, depth + 1)
+        if views is not None:
+            keys, values = views
+            if node.func.attr == "values":
+                return list(values)
+            if node.func.attr == "keys":
+                return list(keys)
+    return []
+
+
+def _mapping_views(
+    node: ast.AST, bound: dict[str, list[ast.AST]], depth: int = 0
+) -> tuple[list[ast.AST], list[ast.AST]] | None:
+    """dict 视图：字面量 dict / 绑定到它的名字 / `.keys()` `.values()` `.items()`。
+
+    返回 (keys, values)；不是 dict 形态就返回 None。只认字面量与名字传播，
+    不认函数返回值 —— 那属于"猜"。
+    """
+    if depth > _TRACK_DEPTH:
+        return None
+    if isinstance(node, ast.Dict):
+        keys = [k for k in node.keys if k is not None]
+        values = [v for k, v in zip(node.keys, node.values) if k is not None]
+        return keys, values
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in {"keys", "values", "items"}
+    ):
+        return _mapping_views(node.func.value, bound, depth + 1)
+    if isinstance(node, ast.Name):
+        keys: list[ast.AST] = []
+        values: list[ast.AST] = []
+        found = False
+        for value in bound.get(node.id, ()):
+            views = _mapping_views(value, bound, depth + 1)
+            if views is not None:
+                found = True
+                keys.extend(views[0])
+                values.extend(views[1])
+        return (keys, values) if found else None
+    return None
+
+
+def _iterated_pairs(
+    node: ast.AST, bound: dict[str, list[ast.AST]], depth: int = 0
+) -> list[list[ast.AST]] | None:
+    """元组目标（`for k, v in ...`）的逐分量展开；解析不出返回 None。
+
+    支持 `.items()`、元组字面量列表（`PAIRS = [(a, b), ...]`）、`enumerate(X)`
+    （索引位置用调用节点本身占位，它不是常量，不会污染判定）。
+    """
+    if depth > _TRACK_DEPTH:
+        return None
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "items"
+    ):
+        views = _mapping_views(node.func.value, bound, depth + 1)
+        if views is None:
+            return None
+        keys, values = views
+        return [[k, v] for k, v in zip(keys, values)]
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "enumerate"
+        and len(node.args) == 1
+    ):
+        elts = _literal_elements(node.args[0], bound, depth + 1)
+        return [[node, elt] for elt in elts] if elts else None
+    if isinstance(node, (ast.List, ast.Tuple)):
+        out: list[list[ast.AST]] = []
+        for elt in node.elts:
+            if isinstance(elt, (ast.Tuple, ast.List)):
+                out.append(list(elt.elts))
+            else:
+                return None
+        return out
+    if isinstance(node, ast.Name):
+        for value in bound.get(node.id, ()):
+            got = _iterated_pairs(value, bound, depth + 1)
+            if got is not None:
+                return got
+    return None
+
+
+def _bind_iteration_target(
+    target: ast.AST, iterable: ast.AST, bound: dict[str, list[ast.AST]], depth: int = 0
+) -> None:
+    """把 `for <target> in <iterable>` 的目标名字接到它可能取到的表达式上。"""
+    if depth > _TRACK_DEPTH:
+        return
+    if isinstance(target, ast.Name):
+        for elt in _literal_elements(iterable, bound, depth + 1):
+            bound.setdefault(target.id, []).append(elt)
+        return
+    if isinstance(target, (ast.Tuple, ast.List)) and target.elts:
+        pairs = _iterated_pairs(iterable, bound, depth + 1)
+        if pairs is None:
+            return
+        for sub, parts in zip(target.elts, pairs):
+            if isinstance(sub, ast.Name):
+                for part in parts:
+                    bound.setdefault(sub.id, []).append(part)
+            elif isinstance(sub, (ast.Tuple, ast.List)):
+                for sub_sub, part in zip(sub.elts, parts):
+                    _bind_assignment(sub_sub, part, bound)
+
+
+def _regex_pattern_constant_ids(tree: ast.AST) -> set[int]:
+    r"""``id()`` 集合：被当作正则模式使用的常量表达式（含名字绑定传播）。
+
+    主证据，三条都可机械判定、不依赖任何命名习惯：
+      1. 使用点：``re.<func>(X)``，或 ``from re import <func>`` 之后的
+         ``<func>(X)`` —— X 位于第 1 个位置参数或 ``pattern=X`` ⇒ X 是模式；
+      2. 传播：``NAME = X`` 且 NAME 出现在上面的模式位 ⇒ X 也是模式（跟随
+         别名链 ``NAME1 = NAME2``，用工作表闭包收敛）；
+      3. **容器元素**（2026-10-18 二次收紧时补强）：模式攒在 list/tuple/set/dict
+         里再经迭代/解包取出编译时，把容器元素接到迭代变量上 —— 支持
+         ``for p in PATTERNS:``、``for k, v in D.items():``、``for _i, p in
+         enumerate(PATTERNS):``、``for p in D.values():``，以及 ``re.compile(P[0])``
+         / ``re.compile(*PATTERNS)`` 这两种"取出即模式"的用法。
+
+    为什么必须有 2：模式写成模块常量再 ``re.compile(_RX)`` 是更常见的重构形态，
+    只认内联会把这种写法误判成 offender。
+
+    为什么必须有 3（本轮新增，并**替换**掉原先靠 ``_is_regex_shaped()`` 兜底的
+    那部分职责）：旧版让 ``_is_regex_shaped()`` 用"含 ``[`` 就算正则"来兜容器形态，
+    这条启发式被证明会豁免 ``b"\\x7fE[LF"``（因为它也含 ``[``）—— 即**用一个洞
+    去堵另一个洞**。现在改成精确追踪容器元素；``_is_regex_shaped()`` 只保留给
+    "模式交给非 ``re`` 的消费者"这种无调用点可跟的形态。
+
+    已知边界（不隐藏）：容器来自函数返回值（``PATTERNS = load_patterns()``）、
+    ``zip``/条件表达式/``*args`` 转发、类属性容器等仍不经过调用点，本函数看不到；
+    这类形态由 ``_is_regex_shaped()`` 兜底 —— 兜不住就判红（要求作者显式表态），
+    **不再用"含 ``[`` 即豁免"这种会放过真实误转义的宽判据**。
+    """
+    bound: dict[str, list[ast.AST]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                _bind_assignment(target, node.value, bound)
+        elif isinstance(node, ast.AnnAssign) and node.value is not None:
+            _bind_assignment(node.target, node.value, bound)
+        elif isinstance(node, ast.NamedExpr):
+            _bind_assignment(node.target, node.value, bound)
+        elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+            # `withitem` 的两个字段是 context_expr / optional_vars（没有 `.value`）。
+            _bind_assignment(node.optional_vars, node.context_expr, bound)
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            _bind_iteration_target(node.target, node.iter, bound)
+        elif isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            for gen in node.generators:
+                _bind_iteration_target(gen.target, gen.iter, bound)
+
+    re_imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "re":
+            for alias in node.names:
+                re_imported.add(alias.asname or alias.name)
+
+    ids: set[int] = set()
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+            is_pattern_call = func.value.id == "re" and func.attr in _RE_PATTERN_FUNCS
+        elif isinstance(func, ast.Name):
+            is_pattern_call = func.id in re_imported and func.id in _RE_PATTERN_FUNCS
+        else:
+            is_pattern_call = False
+        if not is_pattern_call:
+            continue
+        arg: ast.AST | None = node.args[0] if node.args else None
+        if arg is None:
+            arg = next((kw.value for kw in node.keywords if kw.arg == "pattern"), None)
+        if arg is None:
+            continue
+        if isinstance(arg, ast.Name):
+            ids.add(id(arg))
+            names.add(arg.id)
+        elif isinstance(arg, ast.Starred) and isinstance(arg.value, ast.Name):
+            # `re.compile(*PATTERNS)` ⇒ 容器的元素是模式
+            ids.add(id(arg.value))
+            for value in bound.get(arg.value.id, ()):
+                for elt in _literal_elements(value, bound):
+                    ids.add(id(elt))
+        elif isinstance(arg, ast.Subscript) and isinstance(arg.value, ast.Name):
+            # `re.compile(PATTERNS[0])` ⇒ 容器的元素是模式
+            ids.add(id(arg.value))
+            for value in bound.get(arg.value.id, ()):
+                for elt in _literal_elements(value, bound):
+                    ids.add(id(elt))
+        else:
+            ids.add(id(arg))
+
+    pending = list(names)
+    seen: set[str] = set()
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        for value in bound.get(name, ()):
+            ids.add(id(value))
+            if isinstance(value, ast.Name):
+                pending.append(value.id)
+    return ids
+
+
+def _is_regex_shaped(value: bytes) -> bool:
+    r"""次要证据：值里含**只可能属于正则**的标记 ⇒ 视为模式（不是 offender）。
+
+    用途：模式交给**非 ``re`` 的消费者**（第三方库自己 compile、或攒在容器里
+    从未经过 ``re.*`` 调用点）时，主证据跟不到，这里兜一层。
+
+    ⚠️ 2026-10-18 二次收紧：上一版把 ``[ ] | ^ $ * + {`` 也算正则标记，于是
+    ``b"\\x7fE[LF"`` 只因含 ``[`` 就被判 clean —— **它正是本守卫要抓的误转义
+    魔数**。现在只认 ``(?`` 与 ``\d \D \w \W \s \S \b \B \A \Z \g``；这些标记
+    在"字面反斜杠 + 字母"的语义下没有意义，只有 ``re`` 会给它们语义。
+    """
+    return any(mark in value for mark in _RE_ONLY_MARKS)
+
+
+def _backslash_bytes_constants_in(tree: ast.AST) -> list[tuple[int, str]]:
+    r"""返回 (行号, 源码) —— 值里含真实反斜杠字节、且**不是正则模式**的 bytes 常量。
+
+    判据（2026-10-18）::
+
+        offender = 值里含 b"\\"
+                   且 id(node) 不在 _regex_pattern_constant_ids(tree)
+                   且 不满足 _is_regex_shaped(node.value)
+
+    ---- 为什么必须给正则留口子：实测，不是推断 ----
+    `src/vulnclaw/engines/re_static_engine.py:439`（`_parse_go_buildinfo`）有::
+
+        _rx = re.compile(rb"(?:^|\n)(dep|mod)\t([^\t\n\r]+)\t(v[0-9][^\t\n\r]*)")
+
+    它解析 Go 二进制里内嵌的 buildinfo 文本表（`dep<TAB>module<TAB>version<TAB>h1:hash`）。
+    把该字面量的值**原样从 AST 取出**（不改一个字节），在真实样本
+    `b"dep\tgithub.com/gin-gonic/gin\tv1.9.1\th1:abcd=\nmod\tgolang.org/x/text\tv0.14.0\th1:xyz=\n"`
+    上实测（2026-10-18，pytest 9.1.1，本仓 venv）：
+      * 当前写法（`\t` = 反斜杠 + t 两个字节）⇒ **匹配 2 行**，两组
+        `(dep|mod, module, version)` 全部正确取出；
+      * 把每个反斜杠翻倍（即旧守卫要求的 `rb"...\\t..."` 语义：匹配「反斜杠 +
+        字面 t」两个字符）⇒ **匹配 0 行**。
+    两个模式里**都不含真实 TAB 字节**（hex 分别以 `5c74` / `5c5c74` 表示 tab 位）
+    ——`\t` 就是 `re` 的制表符转义，这是**唯一正确**的写法。旧判据把它判红，
+    等于要求作者把它改成**功能失效**的写法。
+
+    已知边界（不隐藏）：若某处**故意**要匹配一个真实反斜杠字节（例如
+    `SEP = b"\\"`、或 `b"\\\\"`）且没走正则路径，本守卫仍会报出来 —— 它无法从
+    字节值本身区分「误转义」与「故意字面反斜杠」。当前 src/ 下没有这种形态
+    （302 文件命中 0）；真出现时应当带着理由显式放行，而不是把守卫放宽回
+    一刀切（那会连真实误转义一起放过）。
+
+    已知边界二（2026-10-18 二次收紧的代价，如实记）：次要证据收窄到只认 `(?` 与
+    `\d \D \w \W \s \S \b \B \A \Z \g` 之后，攒在容器里、**又从未经过任何 `re.*`
+    调用点**（或经过主证据追踪不到的形态）的正则，若它只含 `[ ] ^ $ * + { |`
+    而没有任何 regex-only 转义，会被判红。这是**有意**的取舍：判红时作者只需把它
+    接到调用点（主证据即精确覆盖）或显式表态；而放宽回「含 `[` 即豁免」会重新
+    放过 `b"\\x7fE[LF"` —— 那正是本轮补的洞。宁可要求显式表态。
+    """
+    regex_ids = _regex_pattern_constant_ids(tree)
     hits: list[tuple[int, str]] = []
-    for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Constant) and isinstance(node.value, bytes):
-            if b"\\" in node.value:
-                hits.append((node.lineno, ast.unparse(node)))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Constant) or not isinstance(node.value, bytes):
+            continue
+        if b"\\" not in node.value:
+            continue
+        if id(node) in regex_ids or _is_regex_shaped(node.value):
+            continue
+        hits.append((node.lineno, ast.unparse(node)))
     return hits
+
+
+def _backslash_bytes_constants(source: str) -> list[tuple[int, str]]:
+    """单段源码入口（保留原签名；反向对照与牙齿实验都走这里，保证同一条判据）。"""
+    return _backslash_bytes_constants_in(ast.parse(source))
 
 
 def test_guard_detector_has_teeth():
@@ -267,9 +619,15 @@ def test_guard_detector_has_teeth():
 
 
 def test_no_backslash_bytes_literals_in_source_tree():
-    """全仓零容忍：`b"\\x.."` 形式的魔数/字节串一个都不许有。
+    r"""全仓：`b"\\x.."` 形式的**固定字节串误转义**一个都不许有（正则模式不算）。
 
-    基线是 0（2026-10-09 实测 277 文件 0 命中）。任何新增都会红。
+    收窄依据与实证见 `_backslash_bytes_constants_in()` 的 docstring：2026-10-18
+    发现旧判据把 `re_static_engine.py:439` 那个**功能正确**的 Go buildinfo
+    正则判红，而旧判据要求的写法在同一真实样本上匹配 0 行。
+
+    基线是 0：2026-10-09 实测 277 文件 0 命中；2026-10-18 收窄后 302 文件仍 0 命中。
+    `scanned > 200` 是**防假绿锚点**：守卫被削弱成空转（SRC_ROOT 写错、rglob 变形、
+    收窄条件写成恒真…）时扫描数会塌下来，这里必须红。
     """
     offenders: list[str] = []
     scanned = 0
@@ -280,12 +638,239 @@ def test_no_backslash_bytes_literals_in_source_tree():
             tree = ast.parse(source, filename=str(path))
         except SyntaxError as exc:
             pytest.fail(f"源码语法错误导致守卫无法判定（不许静默跳过）: {path}: {exc}")
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Constant) and isinstance(node.value, bytes):
-                if b"\\" in node.value:
-                    offenders.append(f"{path.relative_to(SRC_ROOT.parent.parent)}:{node.lineno}: {ast.unparse(node)}")
+        for lineno, snippet in _backslash_bytes_constants_in(tree):
+            offenders.append(
+                f"{path.relative_to(SRC_ROOT.parent.parent)}:{lineno}: {snippet}"
+            )
     assert scanned > 200, f"扫描文件数异常偏少（{scanned}），守卫可能失明"
-    assert offenders == [], "bytes 字面量含真实反斜杠（永不匹配真实文件头）：\n" + "\n".join(offenders)
+    assert offenders == [], (
+        "bytes 字面量含真实反斜杠、且不是正则模式"
+        "（固定字节串里这必然是误转义，永远匹配不到真实文件头）：\n"
+        + "\n".join(offenders)
+    )
+
+
+class TestBackslashBytesGuardHasTeeth:
+    """反向对照 —— 证明收窄后的判据**两个方向都会响**，不是恒绿也不是恒红。
+
+    全部样本都走真守卫用的同一个函数 `_backslash_bytes_constants()`，
+    所以这不是「另一段没人用的代码在自证」。
+    """
+
+    def test_reports_a_wrongly_escaped_magic(self):
+        """正对照（必须红）：魔数里把真字节写成了字面反斜杠。"""
+        bad = r'''
+MAGIC_ELF = b"\\x7fELF"
+MAGIC_PNG = b"\\x89PNG\\r\\n\\x1a\\n"
+'''
+        hits = _backslash_bytes_constants(bad)
+        assert len(hits) == 2, f"真实的误转义被漏掉 ⇒ 守卫没有牙齿: {hits}"
+
+    def test_reports_a_backslash_bytes_literal_that_is_not_a_regex(self):
+        """正对照：同一个值，不做正则用时必须报出来（隔离出「使用点」这一判据）。"""
+        bad = r'''
+GO_TAB = rb"a\tb"
+'''
+        assert _backslash_bytes_constants(bad), (
+            "非正则用途的 bytes 字面量含真实反斜杠却没被报 ⇒ 收窄过头了"
+        )
+
+    def test_a_plain_real_magic_is_not_reported(self):
+        """负对照（必须绿）：正确写法里根本没有反斜杠字节，不该报。"""
+        good = r'''
+MAGIC_ELF = b"\x7fELF"
+SEP = b"\t"
+'''
+        assert _backslash_bytes_constants(good) == []
+
+    def test_an_inline_regex_pattern_is_not_reported(self):
+        """负对照（必须绿）：恰恰是 2026-10-18 误报的那个真实形态。"""
+        good = r'''
+import re
+_rx = re.compile(rb"(?:^|\n)(dep|mod)\t([^\t\n\r]+)\t(v[0-9][^\t\n\r]*)")
+'''
+        assert _backslash_bytes_constants(good) == [], (
+            "Go buildinfo 正则又被误报 ⇒ 收窄没生效"
+        )
+
+    def test_a_named_regex_pattern_is_not_reported(self):
+        """负对照（必须绿）：模式先绑名字再 compile（一跳传播）。"""
+        good = r'''
+import re
+_GO_RX = rb"(?:^|\n)(dep|mod)\t([^\t\n\r]+)"
+_rx = re.compile(_GO_RX, re.MULTILINE)
+_rx2 = re.compile(pattern=rb"a\tb")
+'''
+        assert _backslash_bytes_constants(good) == []
+
+    def test_a_regex_shaped_literal_in_a_container_is_not_reported(self):
+        """负对照（必须绿）：模式攒在容器里**再迭代编译**（主证据跟到容器元素）。
+
+        ⚠️ 2026-10-18 二次收紧：本条原先只有 `PATTERNS = [rb"^dep\t", ...]` 一行、
+        没有任何消费点 —— 那时它绿的**唯一**原因是次要证据里"含 `[` 即豁免"。
+        而那条宽判据同时豁免了 `b"\\x7fE[LF"`（本轮补的洞）。既然洞必须堵，
+        这条就改成它 docstring 一直在说的真实形态：**迭代后 compile**。此时靠
+        主证据（容器元素追踪）判绿，不再依赖任何宽启发式 —— 换句话，这条测试
+        从"钉住豁免"变成"钉住精确追踪"。
+        """
+        good = r'''
+import re
+PATTERNS = [rb"^dep\t", rb"mod\t[^\t]+"]
+for _p in PATTERNS:
+    re.compile(_p)
+'''
+        assert _backslash_bytes_constants(good) == []
+
+    def test_the_regex_exemption_does_not_swallow_a_magic(self):
+        """交叉对照：正则放行不能顺手放过真实误转义（两条判据互不越界）。"""
+        mixed = r'''
+import re
+_rx = re.compile(rb"(?:^|\n)dep\t")
+MAGIC = b"\\x7fELF"
+'''
+        hits = _backslash_bytes_constants(mixed)
+        assert len(hits) == 1, f"正则放行连魔数一起放过了 ⇒ 收窄过头: {hits}"
+        assert "x7f" in hits[0][1]
+
+
+# --------------------------------------------------------------------------
+# 5b. 2026-10-18 二次收紧的验收 —— 补次要证据 `_is_regex_shaped` 的洞
+#
+# 上一轮把守卫收窄成「主证据（精确）+ 次要证据（启发式兜底）」两级，方向对，但次要
+# 证据的标记集定宽了：`[ ] | ^ $ * + {` 也被当成"正则专有"。于是
+#
+#     X = b"\\x7fE[LF"        # 值 = 0x5c 78 37 66 45 5b 4c 46
+#
+# 只因值里含一个 `[` 就被判 clean —— 而它恰恰就是本守卫存在的理由：**误转义的固定
+# 字节串**（作者本意是 `\x7f` 开头，写成非 raw 字面量后多出一个反斜杠字节，永远匹配
+# 不到真实文件头）。本组四条断言 = 那个洞 + 它的三面边界；另外把"容器元素"改由
+# **主证据精确追踪**（原先靠宽启发式兜），并显式钉住收窄本身。
+#
+# 命名刻意**不含** teeth/Teeth：好让 `-k "teeth or Teeth"` 仍然精确选到既有的 12 条，
+# 新增断言不改变那条命令的口径（既有 12 条的口径要能独立复现）。
+# --------------------------------------------------------------------------
+
+
+class TestRegexExemptionIsNotOverBroad:
+    """次要证据收窄的四个方向 —— 每个方向都要会响，不许恒绿也不许恒红。"""
+
+    def test_a_mis_escaped_magic_hiding_behind_a_bracket_is_reported(self):
+        r"""**洞的正面**：`X = b"\\x7fE[LF"` 必须判 OFFENDER。
+
+        值 = `0x5c 78 37 66 45 5b 4c 46`（反斜杠 + `x7fE[LF`）。旧判据判 clean 的
+        **唯一**原因是值里含 `[`；这就是本轮要补的洞。
+        """
+        src = 'X = b"\\\\x7fE[LF"\n'  # Python 源码：X = b"\\x7fE[LF"
+        value = ast.parse(src).body[0].value.value  # type: ignore[attr-defined]
+        assert value == b"\\x7fE[LF", f"用例自身的字节值写错了: {value!r}"
+        assert b"[" in value, "用例前提失效：这个洞里 `[` 是关键（旧判据正是靠它豁免）"
+        assert _backslash_bytes_constants(src), (
+            "含 `[` 的误转义魔数又被判 clean ⇒ 次要证据仍然过宽（洞没堵上）。"
+            "值里的 `[` 不是'这是正则'的证据 —— 手写表头里 `[` 很常见"
+        )
+
+    def test_a_literal_backslash_path_is_still_reported(self):
+        r"""边界二：非 raw 字面量里真想要字面反斜杠（`X = b"C:\\temp\\"`）必须**仍**判红。
+
+        它同时含真实反斜杠字节与 `\\`，是旧判据的正当命中面；收窄次要证据不能顺手
+        把它放过（否则守卫从"误报"直接翻成"失明"）。
+        """
+        src = 'X = b"C:\\\\temp\\\\"\n'  # Python 源码：X = b"C:\\temp\\"
+        value = ast.parse(src).body[0].value.value  # type: ignore[attr-defined]
+        assert value == b"C:\\temp\\", f"用例自身的字节值写错了: {value!r}"
+        assert value.count(b"\\") == 2, "用例前提失效：应含 2 个真实反斜杠字节"
+        assert _backslash_bytes_constants(src), (
+            "值为 `C:\\temp\\` 的字面量被判 clean ⇒ 收紧过头，守卫失明了"
+        )
+
+    def test_the_plain_mis_escaped_magic_is_still_reported(self):
+        r"""边界三：收窄后 `X = b"\\x7fELF"` **不得**被放过（这是初版 bug 的形态）。"""
+        src = 'X = b"\\\\x7fELF"\n'  # Python 源码：X = b"\\x7fELF"
+        value = ast.parse(src).body[0].value.value  # type: ignore[attr-defined]
+        assert value == b"\\x7fELF", f"用例自身的字节值写错了: {value!r}"
+        assert _backslash_bytes_constants(src), (
+            "最经典的误转义魔数被判 clean ⇒ 收窄把真正的命中面一起削掉了"
+        )
+
+    def test_a_compiled_named_pattern_is_still_clean(self):
+        r"""边界四：主证据覆盖的真实正则形态（先绑名字再 compile）必须**仍**判 clean。"""
+        src = 'import re\nP = rb"\\d+"\nX = re.compile(P)\n'  # 源码：P = rb"\d+"
+        tree = ast.parse(src)
+        const = next(
+            n for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, bytes)
+        )
+        assert const.value == b"\\d+", f"用例自身的字节值写错了: {const.value!r}"
+        assert id(const) in _regex_pattern_constant_ids(tree), (
+            "主证据没跟到 `P = rb\"...\"` + `re.compile(P)` ⇒ 精确路径退化了"
+        )
+        assert _backslash_bytes_constants(src) == [], (
+            "收窄后把主证据覆盖的真实正则形态重新判红 ⇒ 误报回来了"
+        )
+
+    def test_the_second_evidence_only_marks_regex_only_constructs(self):
+        r"""直接钉住收紧本身：非 regex-only 的字符不再是"这是正则"的证据。
+
+        这条是上一条洞的**机制级**镜像 —— 它不测某个具体用例，测标记集语义：
+        `[ ] | ^ $ * + {` 必须已经**不在**标记集里，而 `(?` 与 `\d \w \b \A \Z`
+        这些必须**还**在（否则次要证据被砍成空转，等于换个方向失明）。
+        """
+        # 必须不再构成豁免理由（旧口径的四个典型）
+        assert not _is_regex_shaped(b"\\x7fE[LF"), "`[` 又成了豁免理由 ⇒ 洞没堵上"
+        assert not _is_regex_shaped(b"^dep\\t"), "`^` 又成了豁免理由 ⇒ 洞没堵上"
+        assert not _is_regex_shaped(b"mod\\t[^\\t]+"), "`[ ] ^ +` 又成了豁免理由 ⇒ 洞没堵上"
+        assert not _is_regex_shaped(b"a|b*{2}$"), "`| * { $` 又成了豁免理由 ⇒ 洞没堵上"
+        # 反向对照：真正的 regex-only 构造仍必须被认出来（不能砍成空转）
+        assert _is_regex_shaped(rb"(?:^|\n)dep\t"), r"`(?` 不再算正则证据 ⇒ 次要证据空转"
+        assert _is_regex_shaped(rb"\d+"), r"`\d` 不再算正则证据 ⇒ 次要证据空转"
+        assert _is_regex_shaped(rb"\bword\b"), r"`\b` 不再算正则证据 ⇒ 次要证据空转"
+        assert _is_regex_shaped(rb"\Aabc\Z"), r"`\A \Z` 不再算正则证据 ⇒ 次要证据空转"
+
+    def test_container_elements_are_tracked_by_the_primary_evidence(self):
+        r"""收紧后，容器内正则改由**主证据**精确覆盖（不再靠宽启发式）。
+
+        下面这些字面量只含 `[ ] ^ +` 这类**非** regex-only 字符，所以它们能判绿
+        **只可能**是因为主证据跟到了容器元素。覆盖四条真实取出路径：
+        `for p in LIST` / `for v in D.values()` / `for k, v in D.items()` /
+        `for i, v in enumerate(LIST)` / `re.compile(*LIST)` / `re.compile(LIST[0])`。
+        """
+        good = r'''
+import re
+VALUES = [rb"^dep\t", rb"mod\t[^\t]+"]
+BY_NAME = {"a": rb"^dep\t", "b": rb"mod\t[^\t]+"}
+for _v in VALUES:
+    re.compile(_v)
+for _v in BY_NAME.values():
+    re.compile(_v)
+for _k, _v in BY_NAME.items():
+    re.compile(_v)
+for _i, _v in enumerate(VALUES):
+    re.compile(_v)
+re.compile(*VALUES)
+re.compile(VALUES[0])
+'''
+        assert _backslash_bytes_constants(good) == [], (
+            "容器内正则被重新判红 ⇒ 主证据没跟到容器元素（不许改用放宽启发式来兜）"
+        )
+
+    def test_an_unconsumed_container_of_bracket_only_patterns_is_reported_on_purpose(self):
+        r"""有意留下的代价，写下来 —— 免得下一个人当回归"修"掉它。
+
+        只含 `[ ] ^ $ * + { |`、且**没有任何消费点**的容器字面量现在会判红。这不是
+        回归：判红的出路是把它接到 `re.*` 调用点（主证据随即精确覆盖，见上一个测试），
+        而放宽回「含 `[` 即豁免」会重新放过 `b"\\x7fE[LF"`。两害相权，要求显式表态。
+        """
+        unconsumed = r'''
+PATTERNS = [rb"^dep\t", rb"mod\t[^\t]+"]
+'''
+        assert _backslash_bytes_constants(unconsumed) != [], (
+            "无消费点的容器又被豁免了 ⇒ 次要证据被放宽回宽口径，`b\"\\\\x7fE[LF\"` 那个洞会重启"
+        )
+        # 出路：接上调用点 ⇒ 立刻精确判绿
+        consumed = unconsumed + 'import re\nfor _p in PATTERNS:\n    re.compile(_p)\n'
+        assert _backslash_bytes_constants(consumed) == [], (
+            "接上调用点后仍判红 ⇒ 主证据的容器追踪没生效（这条出路必须是通的）"
+        )
 
 
 # ======================================================================================
@@ -769,7 +1354,8 @@ def _wire_artifact_scan(monkeypatch, engine):
 
     ledger = _Ledger()
     monkeypatch.setattr(ex, "get_engine_by_name", lambda name: engine, raising=False)
-    monkeypatch.setattr(ex, "_global_scan_endpoints", lambda orch: ["https://scan.example.com/"],
+    # 2026-10-21：同 _global_scan_endpoints 的 keep_query 关键字参数，桩必须吃得下 **_kw。
+    monkeypatch.setattr(ex, "_global_scan_endpoints", lambda orch, **_kw: ["https://scan.example.com/"],
                         raising=False)
     monkeypatch.setattr(_settings, "incremental_scan", False, raising=False)
     # ⚠️ 签名是 `get_coverage_ledger(target=str(target))` —— 必须吃得下关键字参数，
@@ -1424,6 +2010,97 @@ def test_missing_yara_x_is_visible_not_silent(monkeypatch, tmp_path, caplog):
     )
 
 
+# --------------------------------------------------------------------------
+# 9b. `_require` 探针的判定：绑**契约层**事实，不绑 pytest 的输出文案（2026-10-18）
+#
+# 为什么不能绑输出文案：本仓 `pyproject.toml` 有 `addopts = "-q"`，旧守卫又在
+# 命令行多传一个 `-q` ⇒ 实际冗余度 `-qq`。pytest **9.1.1** 在 `-qq` 下**不印**
+# `N failed in ...` 计数行。实测（同一条纯失败测试，同一命令只差冗余度）：
+#     `-o addopts= -q`  → 末行 `1 failed in 2.21s`   （有计数行）
+#     `-o addopts= -qq` → 末行只有 `FAILED ...::test_x - AssertionErr...`（无计数行）
+# 于是旧的 `assert "1 failed" in out` 恒为假 —— 一个绑在**表现层**的断言把守卫
+# 变成了永久红。计数行的存在性与措辞会随 pytest 版本、`-q` 层数、插件漂移，
+# 而退出码与 short-summary 属于**契约层**，才是可以长期绑的事实。所以改判：
+#   ① returncode == pytest.ExitCode.TESTS_FAILED（真的失败；不是 collect error、
+#      不是 interrupted、更不是 0）
+#   ② short-summary 里有 `FAILED` 行（失败面真的被报出来，不是静默吞掉）
+#   ③ 失败详情点名缺失模块，并给出可执行修复命令
+#   ④ 输出里不得出现 skipped 计数 / `SKIPPED` 行（依赖缺失必须 fail，绝不许退化
+#      成 skip —— `tests/test_jwt_weak_secret.py:105` 的 PyJWT 事故形态）
+#   ⑤ probe 确实跑起来了（有 test_probe 的结局行，不是 0 收集）
+# 这五条判定被真守卫与下面的牙齿对照**共用同一份代码**，所以对照实验证明的是
+# 真在跑的判定会红，而不是另一段没人用的代码。
+# --------------------------------------------------------------------------
+_PROBE_MODULE = "definitely_not_installed_module_xyz"
+_PROBE_FIX = 'pip install -e ".[re]"'
+_REQUIRE_PROBE_SOURCE = (
+    "import sys\n"
+    f"sys.path.insert(0, {str(TESTS_DIR)!r})\n"
+    "from test_re_static_guard import _require\n"
+    "\n"
+    "\n"
+    "def test_probe():\n"
+    f"    _require({_PROBE_MODULE!r}, '探针能力')\n"
+)
+
+
+def _run_require_probe(probe: Path) -> tuple[str, int]:
+    """跑一次探针子进程，返回 (stdout + stderr, returncode)。
+
+    `-o addopts=` 显式清掉 `pyproject.toml` 的 `addopts`：本探针的冗余度只由本
+    函数的参数决定，不再随项目配置漂移（2026-10-18 那次永久红正是项目的 `-q`
+    与本处的 `-q` 叠成 `-qq` 造成的）。
+    `--tb=short` 保证失败详情里带出 `_require` 的修复指引；
+    `-rfEs` 显式要求 short-summary 印出 FAILED / ERROR / SKIPPED 行。
+    """
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", str(probe),
+            "-o", "addopts=",
+            "-q", "--no-header",
+            "-p", "no:randomly",
+            "--tb=short",
+            "-rfEs",
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+    )
+    return (proc.stdout or "") + (proc.stderr or ""), proc.returncode
+
+
+def _require_probe_violations(out: str, returncode: int, module: str = _PROBE_MODULE) -> list[str]:
+    """对一次探针的 pytest 结局做结构性判定；返回违规清单（空 = 合格）。
+
+    判定依据与"为什么不绑输出文案"见本节顶部注释（2026-10-18 实证）。
+    """
+    violations: list[str] = []
+    if returncode != pytest.ExitCode.TESTS_FAILED:
+        violations.append(
+            f"探针没有以 TESTS_FAILED({int(pytest.ExitCode.TESTS_FAILED)}) 收场，"
+            f"实际 returncode={returncode}（0=通过了、2=收集/中断，都不能算"
+            "『依赖缺失可见』）"
+        )
+    if "SKIPPED" in out or " skipped in " in out:
+        violations.append(
+            "探针退化成 skip —— 依赖缺失被伪装成通过，这正是 PyJWT 事故的形态"
+        )
+    if "FAILED" not in out:
+        violations.append("short-summary 里没有 FAILED 行（失败面没有被报出来）")
+    if module not in out:
+        violations.append(f"失败信息没有点名缺失的模块 {module}")
+    if _PROBE_FIX not in out:
+        violations.append(f"失败信息没有给出可执行修复命令 {_PROBE_FIX}")
+    if "test_probe" not in out:
+        violations.append("输出里没有 test_probe 的结局行（探针可能根本没被收集/执行）")
+    return violations
+
+
 def test_require_helper_fails_and_never_skips(tmp_path):
     """机制级守卫：`_require()` 必须 **fail**，永远不许退化成 **skip**。
 
@@ -1434,36 +2111,78 @@ def test_require_helper_fails_and_never_skips(tmp_path):
     没有任何别的测试会发现，所以这里跑一个真子进程看 pytest 的**实际结局**。
 
     判据是结构性事实（pytest 自己报的结局），不是对源码做关键字匹配。
+
+    2026-10-18 修：旧实现额外断言 `"1 failed" in out`。因为本仓
+    `pyproject.toml` 的 `addopts = "-q"` 与本处限定的 `-q` 叠成了 `-qq`，
+    而 pytest 9.1.1 在 `-qq` 下不印计数行 ⇒ 该断言恒为假、守卫**永久红**。
+    现在改判「退出码 == TESTS_FAILED + short-summary 有 FAILED 行 + 失败详情
+    点名模块并给出修复命令 + 无 skipped」，依据与实测见本节顶部注释 9b。
+    探针源码抽成 `_REQUIRE_PROBE_SOURCE`，正向对照与牙齿对照因此跑的是**同一段**
+    探针，不是两份长得像的样本。
     """
     probe = tmp_path / "test_require_probe.py"
-    probe.write_text(
-        "import sys\n"
-        f"sys.path.insert(0, {str(TESTS_DIR)!r})\n"
-        "from test_re_static_guard import _require\n"
-        "\n"
-        "\n"
-        "def test_probe():\n"
-        "    _require('definitely_not_installed_module_xyz', '探针能力')\n",
-        encoding="utf-8",
+    probe.write_text(_REQUIRE_PROBE_SOURCE, encoding="utf-8")
+    out, returncode = _run_require_probe(probe)
+    violations = _require_probe_violations(out, returncode)
+    assert violations == [], (
+        "`_require` 探针的结局不合格：\n  - "
+        + "\n  - ".join(violations)
+        + f"\n实收输出尾部：\n{out[-1500:]}"
     )
-    env = dict(os.environ)
-    env["PYTHONIOENCODING"] = "utf-8"
-    proc = subprocess.run(
-        [sys.executable, "-m", "pytest", str(probe), "-q", "--no-header", "-p", "no:randomly", "-rsx"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-    )
-    out = (proc.stdout or "") + (proc.stderr or "")
-    assert proc.returncode != 0, f"_require 对缺失依赖竟然没让测试失败：\n{out[-1500:]}"
-    assert "1 skipped" not in out, (
-        "_require 退化成了 skip —— 依赖缺失被伪装成通过，这正是 PyJWT 事故的形态：\n"
-        f"{out[-1500:]}"
-    )
-    assert "1 failed" in out, f"期望 1 failed，实收：\n{out[-1500:]}"
-    assert "definitely_not_installed_module_xyz" in out, "失败信息必须点名缺失的模块"
-    assert 'pip install -e ".[re]"' in out, "失败信息必须给出可执行的修复命令"
+
+
+class TestRequireProbeGuardHasTeeth:
+    """反向对照 —— 证明上面的判定**两个方向都会响**，既不是恒绿也不是恒红。
+
+    合成探针覆盖 `_require_probe_violations` 的每条判据；判定函数与真守卫
+    **共用同一份代码**，所以这不是"另一段没人用的代码在自证"。
+    """
+
+    @staticmethod
+    def _run(tmp_path: Path, body: str) -> tuple[str, int]:
+        probe = tmp_path / "test_synth_probe.py"
+        probe.write_text(body, encoding="utf-8")
+        return _run_require_probe(probe)
+
+    def test_a_skipping_probe_is_flagged(self, tmp_path):
+        """坏结局 A：`_require` 被改成 `pytest.skip` ⇒ 必须判红。"""
+        out, code = self._run(
+            tmp_path,
+            "import pytest\n"
+            "\n"
+            "\n"
+            "def test_probe():\n"
+            "    pytest.skip('synthetic: dependency missing')\n",
+        )
+        violations = _require_probe_violations(out, code)
+        assert violations, f"会 skip 的探针被判绿 ⇒ 守卫没有牙齿\n{out[-800:]}"
+        assert any("skip" in item for item in violations), violations
+
+    def test_a_passing_probe_is_flagged(self, tmp_path):
+        """坏结局 B：探针直接通过 ⇒ 必须判红（这是"静默失能"的最终形态）。"""
+        out, code = self._run(tmp_path, "def test_probe():\n    assert True\n")
+        violations = _require_probe_violations(out, code)
+        assert violations, f"会通过的探针被判绿 ⇒ 守卫没有牙齿\n{out[-800:]}"
+        assert any("TESTS_FAILED" in item for item in violations), violations
+
+    def test_a_failure_without_the_module_name_is_flagged(self, tmp_path):
+        """坏结局 C：失败了但没点名模块、也没给修复命令 ⇒ 必须判红（可诊断性也是判据）。"""
+        out, code = self._run(
+            tmp_path,
+            "import pytest\n"
+            "\n"
+            "\n"
+            "def test_probe():\n"
+            "    pytest.fail('generic boom')\n",
+        )
+        violations = _require_probe_violations(out, code)
+        assert any(_PROBE_MODULE in item for item in violations), violations
+        assert any(_PROBE_FIX in item for item in violations), violations
+
+    def test_the_real_probe_shape_is_green(self, tmp_path):
+        """正对照：真 `_require` 探针（与真守卫同一段源码）必须判绿。"""
+        probe = tmp_path / "test_require_probe.py"
+        probe.write_text(_REQUIRE_PROBE_SOURCE, encoding="utf-8")
+        out, code = _run_require_probe(probe)
+        assert _require_probe_violations(out, code) == [], out[-1500:]
 

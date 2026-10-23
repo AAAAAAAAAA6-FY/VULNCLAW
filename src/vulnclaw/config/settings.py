@@ -161,7 +161,7 @@ class Settings(BaseSettings):
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
         alias="USER_AGENT"
     )
-    extra_headers: Dict[str, str] = Field(default_factory=dict, alias="EXTRA_HEADERS")
+    extra_headers: Annotated[Dict[str, str], NoDecode] = Field(default_factory=dict, alias="EXTRA_HEADERS")
     # 单目标 Nuclei 运行超时（秒）：SPA 大站 120s 跑不完 CVE 模板，默认放宽到 240s
     # 见 docs/records/incidents/2026-09-27-nuclei-run-timeout-20000.md —— 此处曾为 20000（≈5.5 小时）⇒ nuclei 单次即吃满整个深度侦察预算，实测"API 端点 0 / 目录 0 / 只剩首页素材"。改回 240s 与注释/测试对齐。
     nuclei_run_timeout: int = Field(240, alias="NUCLEI_RUN_TIMEOUT")
@@ -260,17 +260,23 @@ class Settings(BaseSettings):
     #   未设置 = 使用 AI_MODELS 全部（默认 4 个，保持原行为）
     ai_mode: Optional[int] = Field(None, alias="AI_MODE")
     ai_provider: str = Field("zhipu", alias="AI_PROVIDER")
-    ai_models: List[str] = Field(
+    # NoDecode 理由同 proxy_list：pydantic-settings 对 List/Dict 等复杂类型会在
+    # field_validator **之前**先用 json.loads 预解码（EnvSettingsSource.prepare_field_value），
+    # 于是 AI_MODELS="a,b"（逗号串）/ "a"（单值）会在 parse_ai_models 见到它之前就抛
+    # SettingsError，让整个扫描器在导入期直接起不来。加 NoDecode 跳过预解码，
+    # 把原始字符串交给 parse_ai_models 统一收口。
+    ai_models: Annotated[List[str], NoDecode] = Field(
         default_factory=lambda: ["1", "2", "4", "5"],
         alias="AI_MODELS"
     )
-    ai_model_configs: Dict[str, Dict[str, str]] = Field(default_factory=dict, alias="AI_MODEL_CONFIGS")
-    ai_model_aliases: Dict[str, str] = Field(
+    ai_model_configs: Annotated[Dict[str, Dict[str, str]], NoDecode] = Field(default_factory=dict, alias="AI_MODEL_CONFIGS")
+    ai_model_aliases: Annotated[Dict[str, str], NoDecode] = Field(
         default_factory=lambda: {
             "1": "glm-4-flash",
-            "2": "qwen-plus-2025-07-28",
+            # 2026-10-21：qwen-plus-2025-07-28 已下架（404 Model not exist），glm-4.7 余额耗尽（429/1113）
+            "2": "qwen-plus",
             "4": "deepseek-ai/DeepSeek-V3.1-Terminus",
-            "5": "glm-4.7"
+            "5": "qwen-plus"
         },
         alias="AI_MODEL_ALIASES"
     )
@@ -281,23 +287,27 @@ class Settings(BaseSettings):
     #   type=cli  → 外部 Agent CLI 子进程（command 含 {prompt} 占位符，或 stdin 传入）
     # 安全默认：非本机地址(非 127.0.0.1/localhost)必须带 token，否则该 Agent 被忽略；
     #            HTTPS 证书校验默认开启；每次委派有超时+熔断，失败自动回退本地逻辑。
-    remote_agents: List[Dict[str, Any]] = Field(default_factory=list, alias="REMOTE_AGENTS")
+    remote_agents: Annotated[List[Dict[str, Any]], NoDecode] = Field(default_factory=list, alias="REMOTE_AGENTS")
     # 远程 Agent 委派超时（秒，单次调用上限 600）
     remote_agent_timeout: int = Field(60, alias="REMOTE_AGENT_TIMEOUT")
     # 任务委派路由：{"本地工具名": "远程 Agent 名"}，未指定 agent 时走首个可用 Agent
-    remote_task_routing: Dict[str, str] = Field(default_factory=dict, alias="REMOTE_TASK_ROUTING")
+    remote_task_routing: Annotated[Dict[str, str], NoDecode] = Field(default_factory=dict, alias="REMOTE_TASK_ROUTING")
     # 是否启用远程深度渗透（scan.deep_remote 工具）
     remote_deep_enabled: bool = Field(True, alias="REMOTE_DEEP_ENABLED")
-    ai_task_allocation: Dict[str, Any] = Field(
+    ai_task_allocation: Annotated[Dict[str, Any], NoDecode] = Field(
         default_factory=lambda: {
+            # 2026-10-21：下列名单原含两个**已死模型**，实测：
+            #   glm-4.7→ HTTP 429 code=1113「余额不足或无可用资源包」（永久失败且会冻全池）；
+            #   qwen-plus-2025-07-28→ 404 Model not exist。
+            # 改为两个实测可用的活模型（verify/filter 均可路由到）。
             "verify": {
-                "recommended": ["glm-4.7"],
-                "fallback": ["glm-4-flash", "qwen-plus-2025-07-28"],
+                "recommended": ["glm-4-flash", "qwen-plus"],
+                "fallback": ["qwen-plus", "glm-4-flash"],
                 "description": "漏洞验证（复杂推理，用大模型）",
             },
             "filter": {
                 "recommended": ["glm-4-flash"],
-                "fallback": ["qwen-plus-2025-07-28", "glm-4.7"],
+                "fallback": ["qwen-plus", "glm-4-flash"],
                 "description": "快速过滤（低延迟，用小模型）",
             },
         },
@@ -308,8 +318,8 @@ class Settings(BaseSettings):
     # ========== A4.4: 任务分层模型路由（便宜粗筛 / 贵验证，复用 AI_MODE 档位 + provider_failover） ==========
     # 见 docs/records/incidents/2026-09-30-settings-comment-vs-default.md —— 本行注释原写「默认关=零行为变更」，与 Field 默认值 True **相反**。现值 True ＝默认开启（粗筛/分类走 cheap，验证/计划走 expensive）；真正关闭需显式设 MODEL_TIER_ROUTING=false（.env 当前未覆盖本项）。
     model_tier_routing: bool = Field(True, alias="MODEL_TIER_ROUTING")
-    tier_cheap_codes: List[str] = Field(default_factory=lambda: ["1", "2"], alias="TIER_CHEAP_CODES")  # 便宜快模型码（粗筛/分类）
-    tier_expensive_codes: List[str] = Field(default_factory=lambda: ["4", "5"], alias="TIER_EXPENSIVE_CODES")  # 贵模型码（验证/计划）
+    tier_cheap_codes: Annotated[List[str], NoDecode] = Field(default_factory=lambda: ["1", "2"], alias="TIER_CHEAP_CODES")  # 便宜快模型码（粗筛/分类）
+    tier_expensive_codes: Annotated[List[str], NoDecode] = Field(default_factory=lambda: ["4", "5"], alias="TIER_EXPENSIVE_CODES")  # 贵模型码（验证/计划）
     ai_api_base: str = Field("https://open.bigmodel.cn/api/paas/v4/", alias="AI_API_BASE")
     ai_api_key: str = Field("", alias="AI_API_KEY")
 
@@ -395,6 +405,26 @@ class Settings(BaseSettings):
     sandbox_require_for_browser: bool = Field(True, alias="SANDBOX_REQUIRE_FOR_BROWSER")  # 浏览器 JS 确认必须隔离
     # ========== S2: 跨引擎攻击链路由（chain_router） ==========
     enable_chain_router: bool = Field(True, alias="ENABLE_CHAIN_ROUTER")  # SSRF->内网/Redis、上传->RCE
+    # ========== S2b: 事件驱动能力图（finding 落地 -> 唤醒关联能力，2026-10-18） ==========
+    # 第 3 阶段核心：finding 落地的**当刻**唤醒关联能力并投递后续任务（复用 SmartTaskQueue），
+    # 与 S2 的 enable_chain_router（阶段末一次性串链）互补，二者互不替代。
+    # 默认 **True**（有依据，不是拍脑袋）：
+    #   ① 三条硬约束都在代码里闭合 —— 去重键（能力+finding 四元组）、每轮任务预算
+    #      capability_trigger_max_tasks、scope 复用 http_client.url_in_scope（越界直接拒）、
+    #      队列封板检测（封板后不再投递幽灵任务）；
+    #   ② 预算默认 12 条/轮，相对既有 attack 阶段任务量（实测百级）是**有界增量**，
+    #      且投递的都是既有引擎（engine_bundle / global_scan），不引入新执行路径；
+    #   ③ 同类能力默认开（enable_chain_router / live_intake / rl_bandit 皆默认 True），
+    #      关掉它才是"刻意的能力降级"，需要显式 CAPABILITY_TRIGGER_ENABLED=false。
+    capability_trigger_enabled: bool = Field(True, alias="CAPABILITY_TRIGGER_ENABLED")
+    # 每轮扫描的**触发预算**（防风暴硬上限）。0 = 不投递任何唤醒任务（等价关闭，但保留记账）。
+    capability_trigger_max_tasks: int = Field(12, alias="CAPABILITY_TRIGGER_MAX_TASKS")
+    # 单条 finding 最多投递几个任务（同一条 finding 命中多条规则 / 能力展开多引擎时防止一次投递过多）
+    capability_trigger_max_per_finding: int = Field(3, alias="CAPABILITY_TRIGGER_MAX_PER_FINDING")
+    # 投放优先级（既有队列 priority 1-10；触发任务是"由已确认发现派生的后续深挖"，
+    # 与 crawl 端点任务同级偏低，避免把静态计划任务挤掉）
+    capability_trigger_priority: int = Field(8, alias="CAPABILITY_TRIGGER_PRIORITY")
+
     # ========== S3: 唤醒闲置资产（VectorMemory/ClueEngine/上下文压缩） ==========
     enable_clue_engine: bool = Field(True, alias="ENABLE_CLUE_ENGINE")  # ReAct 深挖前预生成线索
     # ========== A2: 多 Agent 协作（角色化子 Agent + 共享黑板 + 竞争协作） ==========
@@ -444,9 +474,20 @@ class Settings(BaseSettings):
     thirdparty_dir: str = Field(str(_PKG_ROOT_DIR / "thirdparty"), alias="THIRDPARTY_DIR")
     nuclei_template_dir: str = Field(os.path.expanduser("~/nuclei-templates"), alias="NUCLEI_TEMPLATE_DIR")
     # 工具禁用清单（逗号分隔工具名，大小写不敏感）：命中的工具一律按"不可用/未配置"处理。
-    # 2026-09-19 新增：用于关掉**在本环境不可达或零收益**的外置工具，避免每轮白等与无谓子进程——
-    # 例：interactsh-client（oast 服务端不通，OOB 已降级 dnslog/selfhost）、ehole/fff（缺二进制）、
-    # gospider/waybackurls/waybackrobots（实测恒零结果，历史 URL 已由 gau 覆盖）。
+    # 2026-09-19 新增：用于关掉**在本环境不可达或零收益**的外置工具，避免每轮白等与无谓子进程。
+    # 2026-10-15 重排（TOOLS_10_GAP 裁决）；2026-10-16 复测更正 —— 当前清单**只剩 semgrep**
+    #   （`.env:298 TOOL_DENYLIST=semgrep`）：
+    #   · semgrep —— 二进制装得上也看得见，但每次调用都在启动阶段硬崩
+    #     （`ca_certs_iter_on_anchors: CertOpenSystemStore returned NULL`，rc=2，恒零 JSON），
+    #     属"假可用"：不禁的话 sast 链会把 trivy 的降级目标指向一个必然零信号的候选。
+    #   · interactsh-client —— **2026-10-15 已按实测移出本清单**（旧注释仍写它在清单里，
+    #     属注释漂移，2026-10-16 更正）：2026-10-16 复测，oast 公共服务器 TCP/TLS 被重置，
+    #     auto 链实际落到 webhook；工具本身仍保留（`core/oob_channel.py` 走
+    #     webhook/dnslog/selfhost 降级），故不再禁用。
+    # ⚠️ 原文（2026-09-19）曾写 `ehole/fff（缺二进制）`——**该理由对两者都不成立**：
+    #   ehole 与 fff 二进制实测都在且都能执行。ehole 已因此**恢复启用**（唯一 fingerprint
+    #   候选）；fff 连同 gospider/waybackurls/waybackrobots 已**从治目删除**（冗余/恒零产出），
+    #   因此不再出现在本清单。详见 _runtime_cache/verify/acc/TOOLS_10_GAP.md §1-§9。
     # 生效点单一收口在 core/tool_registry.resolve_tool_path（tool_available/run_tool 口径一致）。
     tool_denylist: str = Field("", alias="TOOL_DENYLIST")
     # 方案②：工具体检——缺失第三方工具启动时尽力而为自动安装（默认开，GitHub 不通静默跳过）
@@ -533,6 +574,15 @@ class Settings(BaseSettings):
     #   刻意不读 env，避免"两个真相"互相覆盖。
     distributed_scan: bool = Field(False, alias="DISTRIBUTED_SCAN")
 
+    # 2026-10-19：check()-only 引擎在全局路径的兜底风暴防护 ——
+    # _execute_global_scan 的 check 兜底会遍历 recon 端点 × query 参数逐个调 engine.check，
+    # 没有上限 ⇒ 端点多的目标会打爆目标/拖垮扫描。两个上限都在
+    # phases_executor._execute_global_scan 的兜底分支被读取（守卫：声明了必须被读）。
+    # GLOBAL_CHECK_MAX_ENDPOINTS：兜底最多探测的端点数（按 _global_scan_endpoints 顺序取前 N）。
+    global_check_max_endpoints: int = Field(50, alias="GLOBAL_CHECK_MAX_ENDPOINTS")
+    # GLOBAL_CHECK_MAX_PARAMS_PER_ENDPOINT：每端点最多探测的 query 参数个数（按 URL 出现顺序）。
+    global_check_max_params_per_endpoint: int = Field(4, alias="GLOBAL_CHECK_MAX_PARAMS_PER_ENDPOINT")
+
     # ========== C组 AI 架构 ==========
     # C3: 成本预算熔断（美元），超预算后自动降级为纯引擎模式（ai_mode=0）
     ai_cost_budget_usd: float = Field(0.5, alias="AI_COST_BUDGET_USD")
@@ -592,7 +642,7 @@ class Settings(BaseSettings):
     # 见 docs/records/incidents/2026-09-27-hardcoded-caps-env-ized.md —— 原实现把 max_depth=2 / max_urls=80 硬编码在函数签名里（recon.crawl_same_origin）⇒ 对 SPA 大站（5 万+ 场景页）覆盖率极低、大量端点从未被发现。改为可配置并放大默认值，追求"尽量爬全"。
     crawl_max_depth: int = Field(4, alias="CRAWL_MAX_DEPTH")
     crawl_max_urls: int = Field(1500, alias="CRAWL_MAX_URLS")
-    # 纯 HTTP 兜底爬虫（无 katana/gospider 等外部工具时）
+    # 纯 HTTP 兜底爬虫（无 katana/rad 等外部工具时）
     crawl_fallback_max_depth: int = Field(3, alias="CRAWL_FALLBACK_MAX_DEPTH")
     crawl_fallback_max_urls: int = Field(300, alias="CRAWL_FALLBACK_MAX_URLS")
     crawl_fallback_subdomains: int = Field(50, alias="CRAWL_FALLBACK_SUBDOMAINS")
@@ -645,6 +695,12 @@ class Settings(BaseSettings):
     # 以下上限 0 = 不限制（最强模式）；如需保守可设具体数字（safe 档）。
     max_url_params: int = Field(0, alias="MAX_URL_PARAMS")                 # 参数级引擎测试的总参数数
     max_idor_params: int = Field(0, alias="MAX_IDOR_PARAMS")               # IDOR 测试参数数
+    # 2026-10-15（C2-3）：垂直越权探测的 admin 路径条数上限。
+    #   病灶：`auth_privilege.py:627` 硬切 `admin_paths[:12]`、`auth_idor_engines.py:640`
+    #   硬切 `[:15]`，而 `admin_paths` 共 24 条 ⇒ 垂直越权只覆盖一半且不可配。
+    #   0 = 不限（与 max_url_params / max_idor_params 的既有语义一致）。
+    #   消费点：`modules/vuln_scanner/auth_privilege.py` 与 `engines/auth_idor_engines.py`。
+    max_admin_paths: int = Field(0, alias="MAX_ADMIN_PATHS")
     # ===== B 方案: 双会话差分业务逻辑 oracle（2026-09-08）=====
     # 总开关。关闭则 _scan_idor 回退旧行为（>= 2 角色才跑，无匿名兜底）。
     idor_dual_session: bool = Field(True, alias="IDOR_DUAL_SESSION")
@@ -659,10 +715,35 @@ class Settings(BaseSettings):
     # （还会做 victim 突变），必须设上限，否则多账号场景既会打爆目标、也会烧光预算。
     # 0 = 不限（不推荐）。仅在 >2 个真实角色时才会真正触发截断。
     idor_max_identity_pairs: int = Field(6, alias="IDOR_MAX_IDENTITY_PAIRS")
+    # 2026-10-15（C2-4）：**每个身份对**的探测配额（0 = 沿用旧的"所有对共享总数"语义）。
+    #   病灶：`phases_taskgen.py` 里 `idor_max_probes=40` 是所有身份对**共享**的总数
+    #   （原注释自陈），6 对 ⇒ 每对平均 6.7 次探测，真正的越权点可能在预算耗尽前
+    #   都没被访问到。设为 >0 时，每对至少分到该数量的探测（仍受全局上限约束）。
+    #   消费点：`ai/v100/phases/phases_taskgen.py` 的 IDOR 双会话产线。
+    idor_probes_per_pair: int = Field(0, alias="IDOR_PROBES_PER_PAIR")
     # 公开资源/SPA 壳排除阈值：A/B 均为 200 且 body_sim>=阈值 且无私有标记 → 丢弃
     idor_shell_sim_threshold: float = Field(0.85, alias="IDOR_SHELL_SIM_THRESHOLD")
     # 本阶段探测预算（每个候选端点的最大请求对数量）
     idor_max_probes: int = Field(40, alias="IDOR_MAX_PROBES")
+
+    # ===== 第二身份自动获取阶梯 L1-L5（2026-10-18）=====
+    # 背景：19/19 个 cross_identity 候选全因"拿不到第二身份"而 missing_prerequisite，
+    #   conversion_rate_candidate_to_confirmed=0%。本组开关给 core/biz_oracle/identity_matrix.py
+    #   里的 _discover_second_identity 阶梯（L1 注册 / L2 受限字典登录 / L3 响应线索 /
+    #   L4 会话复用 / L5 配置文档）授权与预算。**阶梯失败不改 fail-closed 语义**：
+    #   拿不到可信第二身份仍然返回 None，由调用方如实记 missing_prerequisite。
+    idor_ladder_enabled: bool = Field(True, alias="IDOR_LADDER_ENABLED")
+    # 每级单独开关（关闭即整级跳过，便于在敏感目标上只允许 L1/L4 这类无副作用的级别）
+    idor_ladder_register: bool = Field(True, alias="IDOR_LADDER_REGISTER")      # L1 自动注册
+    idor_ladder_login: bool = Field(True, alias="IDOR_LADDER_LOGIN")            # L2 受限字典登录
+    idor_ladder_hints: bool = Field(True, alias="IDOR_LADDER_HINTS")            # L3 响应/JS 线索
+    idor_ladder_reuse: bool = Field(True, alias="IDOR_LADDER_REUSE")            # L4 既有会话 token 复用
+    idor_ladder_docs: bool = Field(True, alias="IDOR_LADDER_DOCS")              # L5 .env/README/swagger
+    # 阶梯总探测上限（所有级别共享一个计数器，0 = 不限）。
+    idor_ladder_max_probes: int = Field(48, alias="IDOR_LADDER_MAX_PROBES")
+    # 登录类尝试硬上限（任务书要求：单账号 <= 3 次、每分钟 <= 10 次；越限立即停手并记 blocked）。
+    idor_ladder_max_login_tries: int = Field(3, alias="IDOR_LADDER_MAX_LOGIN_TRIES")
+    idor_ladder_login_per_min: int = Field(10, alias="IDOR_LADDER_LOGIN_PER_MIN")
     # ===== 多步序列 / 并发竞态（2026-09-10）=====
     # ⚠️ 竞态探测会真实重复提交业务动作（重复下单/领券/扣减），存在业务副作用；
     #    默认关闭，仅在明确授权且接受副作用时开启。
@@ -760,6 +841,14 @@ class Settings(BaseSettings):
     deep_recon_nuclei_timeout_s: int = Field(600, alias="DEEP_RECON_NUCLEI_TIMEOUT_S")
     # 见 docs/records/incidents/2026-09-21-baseline-ttl-stale.md —— `_normal_responses` 原为"一次缓存整个扫描周期" ⇒ 早期限流/WAF 页被永久复用，之后所有 diff 类引擎都在跟错基线比、批量产误报（实测真基线 3496B 且逐字节稳定，引擎却报 diff 0.9857）。超过本 TTL 即重新拉取。
     normal_baseline_ttl_s: int = Field(300, alias="NORMAL_BASELINE_TTL_S")
+    # 2026-10-20（D2）：**坏基线负缓存**的存活期。原来「基线不可用（非 200 / 空正文）」只打一条
+    # ⚠️ 然后什么都不写 ⇒ 下一轮同 target 判定仍是"没有基线"⇒ 又重拉一次；R12 standard 实测同一
+    # target http://127.0.0.1:8090/lfi 打出 366 次「⚠️ 基线不可用（status=404…）」，每次都真的
+    # 发了一个请求。本项让"这个 target 刚给过非 200"这个结论短暂有效（只存时间戳，不存响应体，
+    # 因为 engines/base.py::has_response_diff 没有非 200 分支，存正文会凭空造出 length_diff 误报）。
+    normal_baseline_unusable_ttl_s: int = Field(120, alias="NORMAL_BASELINE_UNUSABLE_TTL_S")
+    # 见 docs/records/incidents/2026-10-20-stream-verify-recheck-loop.md —— Fix-3a 让「AI 未表态/降级」的 finding 不写 `_stream_touched_keys`（本意：别让它永远不再被重验）。但 LLM 长时间不可用时 `_ai_degraded` **恒**为真（无回显证据），touched 永不回写 ⇒ 同一批 finding 被下一轮 flush 反复捞出重验：2026-10-20 R12 standard 实测 verify 空转 36 分钟，95 个增量批次里 #93/#94/#95 连续三批都是同样 64 条（间隔 10s），去重后仅 5 个唯一 finding 却被验证 817 次，同期 LLM 连续失败 781 次。本项给「重验」加**硬上界**：同一去重 key 重验达到本次次数仍未确证即强制写回 touched 并打 WARNING（明说放弃哪些 key、重验几次），不再静默空转。
+    stream_verify_max_recheck: int = Field(3, alias="STREAM_VERIFY_MAX_RECHECK")
     # 见 docs/records/incidents/2026-09-21-engine-task-timeout-hardcoded.md —— 原**硬编码 240s**：实测被限流时 13 个任务各卡满 240s，队列积压到 109 个直接跑不完。收紧到 90s 先保"整轮跑完"，需要更久可设 ENGINE_TASK_TIMEOUT_S。
     engine_task_timeout_s: int = Field(90, alias="ENGINE_TASK_TIMEOUT_S")
     # 见 docs/records/incidents/2026-09-21-engine-task-timeout-hardcoded.md —— 完整性优先模式下实际值＝min(本值, 剩余预算÷剩余任务×3)：队列长时收敛保跑完、队列短时放宽保做透（用户"不想再扫不完整"）。
@@ -816,7 +905,7 @@ class Settings(BaseSettings):
     #     --concurrency 显式指定 > --adaptive 探测推荐 > 容量探测 get_safe_concurrency() > 本默认值
     orchestrator_max_concurrent: int = Field(10, alias="ORCHESTRATOR_MAX_CONCURRENT")
     phase_timeout_scan_s: int = Field(600, alias="PHASE_TIMEOUT_SCAN_S")
-    phase_timeout_chain_router_s: int = Field(90, alias="PHASE_TIMEOUT_CHAIN_ROUTER_S")
+    phase_timeout_chain_router_s: int = Field(900, alias="PHASE_TIMEOUT_CHAIN_ROUTER_S")
     phase_timeout_react_deep_dive_s: int = Field(180, alias="PHASE_TIMEOUT_REACT_DEEP_DIVE_S")
     # ---- attack 阶段内部预算（P0 预算口径统一：原 getattr 兜底 130s 硬编码收口为正式字段）----
     # attack_node_budget 必须小于 phase_timeout_scan_s（外层 wait_for 兜底），
@@ -827,9 +916,9 @@ class Settings(BaseSettings):
     # SP21.2 动态补测任务（param_mining / live:*）宽限窗口（原 getattr 兜底 45s 收口为正式字段）
     attack_dynamic_grace_s: float = Field(120.0, alias="ATTACK_DYNAMIC_GRACE_S")  # 2026-09-21: 45→120
     phase_timeout_agent_coordinator_s: int = Field(900, alias="PHASE_TIMEOUT_AGENT_COORDINATOR_S")  # 120→900
-    phase_timeout_extras_s: int = Field(480, alias="PHASE_TIMEOUT_EXTRAS_S")
-    phase_timeout_verify_s: int = Field(120, alias="PHASE_TIMEOUT_VERIFY_S")
-    phase_timeout_report_s: int = Field(60, alias="PHASE_TIMEOUT_REPORT_S")
+    phase_timeout_extras_s: int = Field(900, alias="PHASE_TIMEOUT_EXTRAS_S")
+    phase_timeout_verify_s: int = Field(900, alias="PHASE_TIMEOUT_VERIFY_S")
+    phase_timeout_report_s: int = Field(900, alias="PHASE_TIMEOUT_REPORT_S")
     # 2026-10-04：**未接线**（勿以为配了生效）。阶段预算在
     # `orchestrator.py:270` 用 `getattr(settings, f"phase_timeout_{name}_s")` 动态读取，
     # 遍历的是 `orchestrator._STAGES = [recon, taskgen, scan, chain_router,
@@ -861,9 +950,23 @@ class Settings(BaseSettings):
     max_engines_per_param: int = Field(0, alias="MAX_ENGINES_PER_PARAM")   # 单参数选用的引擎数
     max_total_tasks: int = Field(300, alias="MAX_TOTAL_TASKS")              # 任务生成总上限（控制膨胀：关增量后端点级bundle爆炸；0=不限制）
     # 覆盖兜底：为参数循环未覆盖到的引擎补任务，避免尾部引擎长期 never_ran（8766 实测 67/81）。
-    # 默认只补 20 个——小目标上无条件补满会让请求量翻倍，宁可少补、逐轮摊薄。
-    coverage_fallback_max: int = Field(20, alias="COVERAGE_FALLBACK_MAX")     # 最多补多少引擎（0=不限）
+    # 2026-10-21：默认 20 → 40。实测 1 轮流产 85~114 个任务、攻击预算只够 ~27 次 pick，
+    # 而兜底任务原先排全队尾 ⇒ 21 个引擎 ran=0。按 sorted() 字典序裁剪时，恰好把
+    # p-w 段的 9 个引擎（password_reset/phishing_domain/request_smuggling/sequence_chain/
+    # solr_exposure/stored_tracker/subdomain_takeover/tls_security/weak_credential）整段丢掉，
+    # 它们只剩目标级 priority=6 这一条被预算挤掉的路径。候选池约 29 个 ⇒ 40 实际等于不裁剪；
+    # 想保守可设 0（不限，等于全补齐）或显式调小。safe 档仍单独收紧为 8（见 _apply_profile）。
+    coverage_fallback_max: int = Field(40, alias="COVERAGE_FALLBACK_MAX")     # 最多补多少引擎（0=不限）
     coverage_fallback_chunk: int = Field(4, alias="COVERAGE_FALLBACK_CHUNK")  # 每个兜底 bundle 的引擎数
+    # 2026-10-21 R20：端点级（source='crawl'）engine_bundle 的引擎数上限，默认 6。
+    # 背景：max_engines_per_param=0 的语义是"不限"，而 cap(seq,limit) 对 limit<=0 也不限
+    # ⇒ 端点级 bundle 实际装了全部 59 个引擎。executor 侧 bundle 墙钟已封顶 240s
+    # （phases_executor.py:1215-1220）+ 并发 4 个一批 ⇒ 只跑得完前 8-12 个，
+    # 排在 20-25 位的 ldap / struts2_ognl 从未启动（R19 实证 /ldap 零条引擎执行日志）。
+    # 取 6 而非 3：tests/test_engine_allowlist_empty_guard.py:171-180 只约束**参数级**
+    # bundle（>=3 且含 xss/sqli）；端点级 6 个可覆盖 hint 专项 + top3 + 1 轮换 + 1 余量。
+    # 0=沿用 max_engines_per_param 的旧口径（不限）。safe 档在 _apply_profile 收紧为 4。
+    crawl_bundle_max_engines: int = Field(6, alias="CRAWL_BUNDLE_MAX_ENGINES")    # 端点级 bundle 引擎数上限（0=沿用 max_engines_per_param）
     queue_dedup_enable: int = Field(1, alias="QUEUE_DEDUP_ENABLE")            # 入队去重：同 (target,param,engine) 已在队/待执行则不再入队（1=开，0=关）
     # 2026-09-22：运行时归档**轮转上限**（根治"扫一次涨几十 GB"）。compact_runtime_artifacts
     # 会把每轮的 metrics/http_archive jsonl **无上限追加**进 all.jsonl（目标 429/失败响应全归档，
@@ -932,6 +1035,8 @@ class Settings(BaseSettings):
     # 对生产授权目标是唯一可能被厂商判定为「大流量/暴力破解」的动作（也只有它不受 E5 之外的限流管）。
     ffuf_concurrency: int = Field(10, alias="FFUF_CONCURRENCY")   # -c 硬上限（调用方传值再取 min）
     ffuf_rate: int = Field(0, alias="FFUF_RATE")                  # -rate；0 = 继承全局 RPS
+    ffuf_cache_ttl_s: int = Field(600, alias="FFUF_CACHE_TTL_S") # ffuf 结果缓存 TTL（2026-10-19：原硬编码 86400 钉死旧结果；先降 3600 再降 600——目录爆破 563 条 @2rps≈280s，24h 内换字典/换目标必拿旧结果，600s 覆盖单轮扫描窗口又不至于每步全跑）
+    ffuf_cache_key_include_params: bool = Field(True, alias="FFUF_CACHE_KEY_INCLUDE_PARAMS") # True: 缓存 key 含 concurrency/rate/扩展名/target-aware 补充路径；False: 仅 target+字典内容哈希（兼容旧 key 生成口径）
 
     @model_validator(mode="after")
     def _apply_profile(self):
@@ -961,6 +1066,7 @@ class Settings(BaseSettings):
             self.max_upload_urls = 3
             self.max_url_pool = 3
             self.max_engines_per_param = 3
+            self.crawl_bundle_max_engines = 4
             self.max_test_params_per_endpoint = 5
             self.max_burp_history = 50
             self.max_total_tasks = 200  # safe 模式更保守（控制任务膨胀）
@@ -1279,7 +1385,7 @@ class Settings(BaseSettings):
     directory_dict_path: Optional[str] = Field(None, alias="DIRECTORY_DICT_PATH")
 
     # ========== Sprint 1: Provider 故障转移 ==========
-    provider_priority: List[str] = Field(
+    provider_priority: Annotated[List[str], NoDecode] = Field(
         default_factory=lambda: ["zhipu", "aliyun"],
         alias="PROVIDER_PRIORITY"
     )
@@ -1298,7 +1404,7 @@ class Settings(BaseSettings):
     #   （3 / 60），与原兜底值逐一相同 ⇒ 声明后运行时行为零变化。
     # ⚠️ 该动态 f-string 读取形态**逃过了 `TestSettingsNoGhost` 守卫**（守卫只匹配
     #   字面量 `getattr(settings, "xxx", ...)`，拼名匹配不到）—— 属守卫已知盲区。
-    provider_circuit_breaker: Dict[str, Dict[str, int]] = Field(
+    provider_circuit_breaker: Annotated[Dict[str, Dict[str, int]], NoDecode] = Field(
         default_factory=dict, alias="PROVIDER_CIRCUIT_BREAKER"
     )
 
@@ -1400,6 +1506,23 @@ class Settings(BaseSettings):
     @field_validator("ai_models", mode="before")
     @classmethod
     def parse_ai_models(cls, v):
+        """统一收口 AI_MODELS 的三种写法（字段已 NoDecode，此处才真正收到原始串）。
+
+        原生行为（2026-10-18 修复前）：字段是 List[str] ⇒ pydantic-settings 在
+        source 层先 json.loads 预解码，非 JSON 值直接 SettingsError，**本函数永远跑不到**，
+        扫描器在仓库根目录导入即崩（`.env` 恰好写成合法 JSON 才掩盖了症状）。
+
+        接受的输入与结果（全部不抛异常）：
+          - '["a","b"]'（JSON 数组）      → ["a", "b"]
+          - 'a,b'（逗号分隔）             → ["a", "b"]
+          - 'a'（单值）                   → ["a"]
+          - 'a, b ,c'（带空格）           → ["a", "b", "c"]   （逐项 strip，空项丢弃）
+          - ''（空串）                    → []
+            空串**不**在此注入默认池，理由：模型池的兜底是**单一收口点**
+            `ai/core.py:378-379`（`if not raw: raw = list(settings.DEFAULT_AI_MODEL_CODES)`，
+            即 ["1","2","4","5"]），其 docstring 明确要求「所有读 AI 模型池的地方都应
+            统一走这里，避免兜底默认值不一致」。validator 再兜一次会造出第二个默认值来源。
+        """
         if isinstance(v, str):
             try:
                 v_clean = re.sub(r',\s*\]', ']', v)
@@ -1426,7 +1549,7 @@ class Settings(BaseSettings):
             return []
         return v
 
-    @field_validator("ai_model_configs", "ai_model_aliases", "ai_task_allocation", "remote_task_routing", mode="before")
+    @field_validator("ai_model_configs", "ai_model_aliases", "ai_task_allocation", "remote_task_routing", "provider_circuit_breaker", mode="before")
     @classmethod
     def parse_json_dict(cls, v):
         if isinstance(v, str):
@@ -1455,12 +1578,16 @@ class Settings(BaseSettings):
                 return {}
         return v
 
-    @field_validator("proxy_list", "common_dirs", "dangerous_allow_list", "http_impersonate_pool", mode="before")
+    @field_validator("proxy_list", "common_dirs", "dangerous_allow_list", "http_impersonate_pool",
+                     "tier_cheap_codes", "tier_expensive_codes", "provider_priority", mode="before")
     @classmethod
     def parse_list(cls, v):
         # 兼容两种写法：JSON 数组 '["a","b"]'（旧 .env 格式）与 逗号串 'a,b'
         # （danger_guard 文档即逗号串）。NoDecode 已禁止 source 层 JSON 预解析，
         # 此处统一收口，避免两种写法任取其一导致另一种崩溃。
+        # 空串 → []（不回落字段默认值）。对 http_impersonate_pool / common_dirs /
+        # tier_*_codes / provider_priority 这些默认非空的成员，语义是"显式置空"，
+        # 与它们加入本组之前 parse_list 既有成员的既有语义一致（非本次改动引入）。
         if isinstance(v, str):
             s = v.strip()
             if not s:
@@ -1492,6 +1619,12 @@ class Settings(BaseSettings):
     agent_monitor_same_tool_limit: int = Field(5, alias="AGENT_MONITOR_SAME_TOOL_LIMIT")
     agent_monitor_total_tool_limit: int = Field(100, alias="AGENT_MONITOR_TOTAL_TOOL_LIMIT")
     agent_repeat_block_limit: int = Field(3, alias="AGENT_REPEAT_BLOCK_LIMIT")
+    # 2026-10-18 补 PentAGI 分级硬上限：受限 agent（Searcher/Enricher/Reporter/Adviser/
+    # Reflector/Planner）总调用上限更低，避免辅助角色也烧满通用档预算。
+    agent_monitor_total_tool_limit_limited: int = Field(20, alias="AGENT_MONITOR_TOTAL_TOOL_LIMIT_LIMITED")
+    # PentAGI 的「10 次」是导师介入阈值而非硬上限；本项目原先只有 100 一个梯度，
+    # 打转要烧到 100 次才被发现。两级分开：介入阈值早提示，硬上限才终止。
+    agent_monitor_intervene_total: int = Field(10, alias="AGENT_MONITOR_INTERVENE_TOTAL")
     agent_race_max_targets: int = Field(2, alias="AGENT_RACE_MAX_TARGETS")
     # ---- Agent 规则预算（ai/core.py 规则引擎四件套）----
     rule_max_calls_per_tool: int = Field(3, alias="RULE_MAX_CALLS_PER_TOOL")
@@ -1504,6 +1637,9 @@ class Settings(BaseSettings):
     scan_memory_enabled: bool = Field(True, alias="SCAN_MEMORY_ENABLED")
     memory_recall_topk: int = Field(8, alias="MEMORY_RECALL_TOPK")
     max_extra_engines_per_param: int = Field(3, alias="MAX_EXTRA_ENGINES_PER_PARAM")
+    # 2026-10-19：参数级 hint 定向补派（P0-RECALL 修复；phases_taskgen 参数循环消费）
+    hint_directed_dispatch: bool = Field(True, alias="HINT_DIRECTED_DISPATCH")  # 路径/参数名命中 hint ⇒ 专项引擎强制并入该参数引擎集（绕过 top-3）
+    hint_extra_engines_per_param: int = Field(2, alias="HINT_EXTRA_ENGINES_PER_PARAM")  # 每参数最多补派几个定向引擎（防风暴预算）
     browser_headless: bool = Field(True, alias="BROWSER_HEADLESS")
     business_ir_enabled: bool = Field(True, alias="BUSINESS_IR_ENABLED")
     # ---- 利用链规划（ai/v100/planning/line.py::run_chain_planner_line，消费 business_ir）----
@@ -1515,7 +1651,24 @@ class Settings(BaseSettings):
     chain_planner_allow_side_effect: bool = Field(False, alias="CHAIN_PLANNER_ALLOW_SIDE_EFFECT")  # 允许规划含副作用的链（默认严守）
     chain_planner_max_chains: int = Field(5, alias="CHAIN_PLANNER_MAX_CHAINS")           # 单轮最多规划多少条链
     chain_planner_max_depth: int = Field(8, alias="CHAIN_PLANNER_MAX_DEPTH")            # 单条链最大步数
-    chain_planner_auto_report: bool = Field(False, alias="CHAIN_PLANNER_AUTO_REPORT")   # 干跑闭合后是否直接入账（默认只记日志）
+    # 2026-10-16（P0-③ 回滚）：默认**改回 False** —— 旧注释「改默认值即让链真正入报告」
+    #   是**错的**：它让链**绕过**验证层，而不是**接通**验证层。
+    #   为什么默认不入报告：`planning/line.py` 的 auto 分支只经过
+    #   `chain_verifier.dry_run()`，而 dry_run 自述「只做谓词回放（**不发任何请求**）」
+    #   ⇒ "闭合"只证明按 IR 谓词推演这条链理论可达，**不是漏洞证据**；
+    #   `chains_to_findings()` 产出的候选恒带 `needs_verification=True`，而全仓
+    #   **没有任何 `needs_verification` 消费者**（`core/report_generator.py` /
+    #   `core/finding_lifecycle.py` / `runners/scan_runner.py` 都不读它）
+    #   ⇒ 一条从未被真实执行、纯谓词回放出来的"利用链"会以普通 finding 直接进报告，
+    #   且没有任何下游把它当"待验证"。这是"测试全绿但功能语义错了"的典型。
+    #   正确通道：auto=False 时链不再静默消失，改走统一待复核台账
+    #   （`orchestrator._pending_review_add(reason="chain_dry_run_only")`，只记录、
+    #   **绝不** `_add_finding`），由验证层/人工确认后再升级为 finding。
+    #   旋钮仍在：env `CHAIN_PLANNER_AUTO_REPORT=1` 可显式打开（等于自担"未验证即入报告"）。
+    #   守卫：`tests/test_chain_planner.py::test_default_config_does_not_report_chains`
+    #   钉住默认为 False；`...::test_auto_off_chains_go_to_pending_review_not_findings`
+    #   钉住 auto=False 时链**必须**出现在 `_pending_review` 台账。
+    chain_planner_auto_report: bool = Field(False, alias="CHAIN_PLANNER_AUTO_REPORT")   # 干跑闭合后是否直接入账（默认 False：干跑是谓词回放，不是证据）
     # ---- Playwright 自动登录选择器（core/auth/auto_login.py；env 可覆盖，默认硬编码兜底）----
     # 三级优先级：函数显式参数 > 此处 env 配置 > 硬编码默认值（见 auto_login.py）。
     # 此前这 4 个名字仅在 auto_login.py 被 getattr(_st, ...) 读取却无 Field 声明，
@@ -1527,6 +1680,15 @@ class Settings(BaseSettings):
     # ---- 验证/收敛层 ----
     final_review_gate: bool = Field(True, alias="FINAL_REVIEW_GATE")
     verify_fallback_qps_threshold: float = Field(2.5, alias="VERIFY_FALLBACK_QPS_THRESHOLD")
+    # 2026-10-20（P0，R12 复盘）：「AI 不可用」显式降级出口阈值。
+    # verify 侧连续 N 次**真实** LLM 调用失败（网络异常 / 总超时 / 零有效票）之后，
+    # 后续 finding 直接转静态降级判定（HTTP 技术验证 + OOB + 本地规则），不再逐条等满模型超时。
+    # WHY（真实事故读数）：AI_API_BASE 端点死透（curl 000 / Recv failure）时，
+    # _verify_cross 每次都真发出去、真失败，但调用侧没有任何计数器把
+    # "AI 已经不可用"这件事说出来 ⇒ 5 个 finding 被验 817 次、空转 36 分钟。
+    # 读点见 phases_verify._ai_fail_streak_limit()；静态路径（零网络往返）
+    # 不计失败，单次抖动也不计 —— 必须出现连续 N 次真实失败才降级。
+    verify_ai_fail_streak_limit: int = Field(3, alias="VERIFY_AI_FAIL_STREAK_LIMIT")
     # XSS 独立复检（core/exploit_verify.py）：默认 False，需显式打开且已装 playwright
     verify_xss_browser: bool = Field(False, alias="VERIFY_XSS_BROWSER")
     filter_min_interval: int = Field(10, alias="FILTER_MIN_INTERVAL")
@@ -1541,6 +1703,55 @@ class Settings(BaseSettings):
     # 2026-09-27：单目标 HTTP 请求总预算（0/负 = 不限）。多目标扫描时防止请求数
     # 随目标数线性爆炸；超预算后该目标的请求直接短路，把时间让给下一个目标。
     http_max_requests_per_target: int = Field(0, alias="HTTP_MAX_REQUESTS_PER_TARGET")
+    #: 全局急停开关：该文件存在即中止所有进行中的扫描/工具调用（kill switch）。
+    #: 空 = 不启用。设计为"文件哨兵"而非 env，因为急停必须在**运行中**生效，
+    #: 而 env 只在进程启动时读一次。
+    kill_switch_file: str = Field("", alias="KILL_SWITCH_FILE")
+    #: 签名授权书路径（JSON）。非空时由 core/authz_doc.py 加载验签。
+    #: 2026-10-16（外部评审缺口 ④）：此前全仓**没有**任何可验证的授权凭据，
+    #: 只有提示词层文案（ai/core.py:726 / ai/prompt_registry.py:1785 的
+    #: 「已获得目标属主书面授权」）—— 那是给模型看的声明，不是可校验的凭据。
+    #: 本字段把"授权"接到真实执行点（cli.py 的 authz 子命令与 scan 前置闸门）。
+    authz_doc_file: str = Field("", alias="AUTHZ_DOC_FILE")
+    #: 是否**强制**要求有效授权书才能发起扫描（fail-closed）。
+    #: 默认 False = 不改变现有行为（零行为变化）；置 1 时缺授权书/验签失败 ⇒ 拒绝启动扫描。
+    #: 验签密钥走环境变量 AUTHZ_HMAC_KEY（**不入库**；见 core/authz_doc.py 的信任根声明）。
+    authz_require: bool = Field(False, alias="AUTHZ_REQUIRE")
+
+    # ---- 执行控制平面（2026-10-16 第三轮：把“写好但没人用”的能力接进生产链路）----
+    #: RCE 确认后是否自动跑提权面枚举（deepsec/priv_esc_planner.py，此前零生产调用点）。
+    #: 枚举命令只读（sudo -l / find SUID / docker group / world-writable），每步仍过
+    #: danger_guard.require_approval("privilege_escalation") ⇒ 合规模式下默认只出计划不执行。
+    priv_esc_on_rce: bool = Field(True, alias="PRIV_ESC_ON_RCE")
+    #: AI 成本熔断的**降档**模型池（JSON 数组，元素同 AI_MODEL_CONFIGS 顶级 key）。
+    #: 空 = 旧行为（超预算 ⇒ ai_mode=0，AI 全层消失）；非空 = 降档到该池继续跑。
+    #: 推荐 ["1"]（glm-4-flash，最便宜）—— 验证层退到便宜模型，而不是退到“没有 AI”。
+    ai_cost_degrade_models: Annotated[List[str], NoDecode] = Field(default_factory=list, alias="AI_COST_DEGRADE_MODELS")
+    #: MCP http.probe 工具开关：允许外部 agent 发**任意** HTTP 请求（经全部出站闸门）。
+    #: 默认关 —— 这是原始请求原语，必须显式打开；打开后仍受 kill switch / egress /
+    #: ssrf / scope / budget 五道闸约束，且只允许 http/https。
+    http_probe_enabled: bool = Field(False, alias="HTTP_PROBE_ENABLED")
+    #: MCP hypothesis.create 工具开关：允许外部 agent 提交漏洞假设（进待复核台账，
+    #: 走与本地 finding 相同的验证层，绝不直接进报告）。
+    mcp_hypothesis_enabled: bool = Field(True, alias="MCP_HYPOTHESIS_ENABLED")
+
+    # ---- 第四轮（2026-10-16）：把"候选 → 验证"闭环补上（gpt-6-astra + claude-opus-5-5 共识）----
+    #: 深挖推理的**触发口径**：False = 旧行为（仅当该参数无高/中危 finding 时才深挖）；
+    #: True = 新口径（**候选级信号也触发深挖**）。两模型一致指出旧口径是"反向激励"：
+    #: 有可疑信号反而不深挖，等于把最该解释的信号排除在解释机制之外。
+    react_dive_on_candidates: bool = Field(True, alias="REACT_DIVE_ON_CANDIDATES")
+    #: 新口径下"候选级"的判定：severity 落在这一档且带 candidate/待确认标记的 finding 也纳入深挖。
+    #: 逗号分隔，大小写不敏感。
+    react_dive_candidate_severities: str = Field("medium,low,中,低", alias="REACT_DIVE_CANDIDATE_SEVERITIES")
+    #: 三个"卡住的候选族"的专门验证开关（SSRF-OOB / IDOR / 竞争条件）。
+    #: 每族有独立证据契约（见 core/exploit_verify.py 的 *_EVIDENCE_CONTRACT 常量）。
+    candidate_family_verification: bool = Field(True, alias="CANDIDATE_FAMILY_VERIFICATION")
+    #: OOB 回调的**持久监听窗口**（秒）：确认窗口太短是 36 条 SSRF 盲打全部未确认的头号嫌疑。
+    #: 旧的 oob_confirm_wait_s=60 是"扫描内的等待"，这个是"跨任务的延迟投递容忍"。
+    oob_persistent_window_s: int = Field(900, alias="OOB_PERSISTENT_WINDOW_S")
+    #: 确认转化路径的插桩开关：记录 candidate → eligible → attempted → evidence_sufficient → confirmed
+    #: 每一次状态迁移与失败原因（astra：先插桩再谈优化，否则分不清"推理不行"与"管道没跑完"）。
+    confirmation_funnel: bool = Field(True, alias="CONFIRMATION_FUNNEL")
     # 2026-09-27：按**目标规模自动分档**给请求预算。tiers 为 JSON 数组，按 max_assets
     # 升序；取第一个满足 assets <= max_assets 的档；max_assets=-1 表示"之上全部"兜底档。
     # 解析失败/未配置 ⇒ 回落 http_max_requests_per_target（绝不因配置问题中断扫描）。
@@ -1605,6 +1816,12 @@ class Settings(BaseSettings):
     recon_httpx_timeout: int = Field(15, alias="RECON_HTTPX_TIMEOUT")
     recon_dns_timeout: int = Field(5, alias="RECON_DNS_TIMEOUT")
     recon_subdomain_timeout: int = Field(120, alias="RECON_SUBDOMAIN_TIMEOUT")
+    # 历史 URL 归档工具（gau）整体墙钟（秒）。背景：gau 不带统一超时时，单个归档源
+    # （commoncrawl/otx/urlscan）不可达会让整次查询挂死，而空返回看起来像"目标没有历史
+    # URL"（静默失败）—— 事故见
+    # docs/records/incidents/2026-09-18-archive-tools-silent-empty.md。
+    # 对齐 RECON_SUBDOMAIN_TIMEOUT 的 120：归档源慢且偶发不可达，宁慢勿误判空。
+    recon_gau_timeout: int = Field(120, alias="RECON_GAU_TIMEOUT")
     recon_dns_sleep_min: float = Field(0.3, alias="RECON_DNS_SLEEP_MIN")
     recon_dns_sleep_max: float = Field(0.8, alias="RECON_DNS_SLEEP_MAX")
     recon_brute_limit: int = Field(500, alias="RECON_BRUTE_LIMIT")
@@ -1644,6 +1861,7 @@ class Settings(BaseSettings):
     recon_template_timeout_s: int = Field(120, alias="RECON_TEMPLATE_TIMEOUT_S")
     recon_enum_timeout_s: int = Field(180, alias="RECON_ENUM_TIMEOUT_S")
     recon_ffuf_concurrency: int = Field(20, alias="RECON_FFUF_CONCURRENCY")
+    recon_ffuf_timeout_s: int = Field(600, alias="RECON_FFUF_TIMEOUT_S")   # 2026-10-19：目录爆破 532 条字典 @2/s 需 ~280s，原硬编码 120s wait_for 必然截断
     taskgen_max_attempts: int = Field(20, alias="TASKGEN_MAX_ATTEMPTS")
     scan_concurrency: int = Field(7, alias="SCAN_CONCURRENCY")
     narrate_max_type_clusters: int = Field(12, alias="NARRATE_MAX_TYPE_CLUSTERS")
@@ -1692,13 +1910,29 @@ except Exception:  # noqa: BLE001
 # ===== 运行时临时目录管理 =====
 # ============================================================
 
-_RUNTIME_TEMP = tempfile.mkdtemp(prefix="pentest_scan_")
-TMP_DIR = _RUNTIME_TEMP
-
 from vulnclaw.paths import PROJECT_ROOT as _PKG_PROJECT_ROOT  # noqa: E402
 PROJECT_ROOT = str(_PKG_PROJECT_ROOT)
 PROJECT_CACHE_DIR = os.path.join(PROJECT_ROOT, "_runtime_cache")
 os.makedirs(PROJECT_CACHE_DIR, exist_ok=True)
+
+# 2026-10-15 修复（工具子进程污染仓库根 ⇒ test_layout_guard::test_root_is_clean 变红）：
+# 原先 `tempfile.mkdtemp(prefix="pentest_scan_")` **不带 `dir=`**，跟随 `tempfile.gettempdir()`。
+# 本机 `%TEMP%` 对 Python 子进程**不可写**（实测 `PermissionError [Errno 13] Permission denied`；
+# 同一目录从 pwsh 可写 ⇒ 是该子进程令牌的属性，不是目录 ACL）⇒ tempfile 逐个候选目录探测
+# 失败后**回退到 CWD**，而 CWD 就是仓库根 ⇒ 每次 `import vulnclaw.config.settings` 都在根目录
+# 新建 `pentest_scan_*`。同一机制让全仓 `tempfile.mkstemp/NamedTemporaryFile`（nikto 输出、
+# oob_hits、ffuf 字典、sqlmap 工作目录…）都把仓库根当临时目录，而这些路径又常被当作
+# 工具子进程的 `-o` 目标 ⇒ **工具子进程把产物直接写进仓库根**（实测 `result.json`）。
+# 这里两处一起钉死，而不是逐个改 ~25 个调用点：
+#   ① `TMP_DIR` 显式落在 `_runtime_cache/tmp/`；
+#   ② 进程级 `tempfile.tempdir` 指向同一目录（一个赋值覆盖所有 `tempfile.*` 调用点）。
+# 同源问题与既有处理见 `code/engines/trivy_adapter.py:40`（子进程必须拿到可写 TEMP/TMP/TMPDIR）。
+_RUNTIME_TMP_ROOT = os.path.join(PROJECT_CACHE_DIR, "tmp")
+os.makedirs(_RUNTIME_TMP_ROOT, exist_ok=True)
+tempfile.tempdir = _RUNTIME_TMP_ROOT
+
+_RUNTIME_TEMP = tempfile.mkdtemp(prefix="pentest_scan_")
+TMP_DIR = _RUNTIME_TEMP
 
 
 def _cleanup_runtime():

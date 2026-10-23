@@ -273,6 +273,7 @@ def _build_evidence_chain(vuln: Dict, cap_len: int = 4000) -> List[str]:
         ("nuclei_result", "Nuclei 原始输出"),
         ("cross_tool_evidence", "开源对照"),
         ("sqlmap_extracted", "sqlmap"),
+        ("engine_confidence", "引擎置信度"),
         ("ai_verdict", "AI 裁决"),
         ("burp_evidence", "Burp"),
         ("oob_evidence", "OOB 回调"),
@@ -451,6 +452,85 @@ def _build_review_manifest_safe(orch) -> Dict:
         return empty
 
 
+def _wire_handoff_into_report(orch, report: Dict) -> None:
+    """把移交包（handoff）接进报告落盘（2026-10-16 接线）。
+
+    背景：`ai/v100/handoff.py::write_handoff` 写好后**全仓零生产调用点**，唯一读
+    `settings.handoff_enabled`（settings.py:245，默认 True）的只有它自己 => 死配置。
+    本函数是其**唯一**生产接线点：`_pending_review` 非空且开关为真时，在
+    `_runtime_cache/reports/`（与 needs_review_* 同目录，口径对齐
+    `runners/scan_runner.py:2833` 的 REPORT_DIR）落一份移交包，并把文件路径挂进
+    `report["handoff_file"]`（handoff.py 内部已 INFO 落盘路径）。
+
+    防重名口径：移交包文件名里的 `handoff_id` 含 `secrets.token_hex(2)`
+    （handoff.py:193），同 target 同秒重复生成也不重名，与 scan_runner._uniq
+    的"同秒不覆盖"目标一致。
+    纪律：**handoff 绝不影响报告落盘** —— 全程 try/except，失败只 debug
+    （与 `_build_review_manifest_safe` 同一降级纪律）。
+    """
+    try:
+        if not settings.handoff_enabled:
+            return
+        if not list(getattr(orch, "_pending_review", None) or []):
+            return  # 无待复核项：不打空包（write_handoff 内部同口径二次把关）
+        import os
+
+        from vulnclaw.ai.v100.handoff import write_handoff
+        from vulnclaw.config import PROJECT_CACHE_DIR
+
+        out_dir = os.path.join(PROJECT_CACHE_DIR, "reports")
+        p = write_handoff(orch, out_dir=out_dir)
+        if p:
+            report["handoff_file"] = p
+            logger.info(f"   [handoff] 移交包已随报告落盘: {p}")
+    except Exception as exc:  # noqa: BLE001 - handoff 绝不影响报告落盘
+        logger.debug(f"[report] handoff 接线跳过: {exc}")
+
+
+def _register_review_manifest_file(orch, report: Dict) -> None:
+    """给 `review_manifest` 补上**导出文件路径**：`report["review_manifest_file"]`。
+
+    背景（2026-10-16 核实）：`core/review_exporter.export_review_manifest` **已有**
+    生产调用点（本模块 `_build_review_manifest_safe` -> report dict 的
+    `review_manifest` 键，2026-10-03 接线），但只把**清单内容**进报告，写出的
+    `manual_review_*.json` 文件路径从未回填 => 复核方拿不到文件位置。
+    本函数**不新增导出**（避免双写），只回填本轮导出的文件路径：以 "mtime 距今
+    <=120s" 判定是本轮产物（报告 dict 组装与登记间隔为毫秒级；陈旧文件必超窗）。
+    前置 `review_clues` 非空校验与 `export_review_manifest` 的跳过口径一致
+    （无线索 => 它根本不导出 => 不能拿上一轮的陈旧文件充数）。
+    开关与 handoff 同一个 `settings.handoff_enabled`（两者都是"给复核方的导出物"）。
+    失败只 debug：路径登记绝不影响报告落盘。
+    """
+    try:
+        if not settings.handoff_enabled:
+            return
+        import os
+        import time as _t
+
+        _ctx = getattr(orch, "context", None)
+        _clues = list(getattr(_ctx, "review_clues", None) or []) if _ctx else []
+        if not _clues:
+            return  # 与 export_review_manifest 的空线索跳出口径一致
+        from vulnclaw.config import PROJECT_CACHE_DIR
+
+        _dir = os.path.join(PROJECT_CACHE_DIR, "reports", "review_clues")
+        _target = str(getattr(orch, "target", "") or "")
+        _safe = _target.replace("https://", "").replace("http://", "").replace("/", "_")
+        _now = _t.time()
+        _fresh = [
+            os.path.join(_dir, n)
+            for n in os.listdir(_dir)
+            if n.startswith(f"manual_review_{_safe}_") and n.endswith(".json")
+            and (_now - os.path.getmtime(os.path.join(_dir, n))) <= 120
+        ]
+        if _fresh:
+            _latest = max(_fresh, key=os.path.getmtime)
+            report["review_manifest_file"] = _latest
+            logger.info(f"   [review] 人工审核清单文件已登记: {_latest}")
+    except Exception as exc:  # noqa: BLE001 - 路径登记绝不影响报告落盘
+        logger.debug(f"[report] review_manifest 文件登记跳过: {exc}")
+
+
 async def enrich_findings_with_intel(findings: List[Dict]) -> Dict:
     """P0-1：按 finding 里的 CVE 号回填 `kev_known_exploited` / `epss_score`。
 
@@ -572,6 +652,106 @@ async def collect_host_forensics_for_report(orch) -> Dict:
     return timeline
 
 
+# ==========================================================================
+# 2026-10-17（T2 接线）：**独立裁决工作台**（core/adjudication.py）接入报告相位。
+#
+# 该工作台此前**全仓零调用点** ⇒ 报告里既没有“哪些 case 需要独立裁决”，也没有
+# “证据够不够重建 case”的信号（Astra：commission independent adjudication of all
+# high-consequence cases、对余量分层抽样、并度量可重建性）。两个顶级模型的独立判断
+# 一致要求把它接上。本块只做**消费侧接线**：待裁决队列 + 可重建性 + 聚合视图。
+# **绝不**调用 `record_adjudication` —— 裁决只能由独立复核者给，扫描器不得自填。
+# 失败契约：全程 fail-open，任何异常只 debug，**绝不影响报告落盘**。
+# ==========================================================================
+
+#: `adjudication_queue["items"]` 的条数上限（避免报告膨胀）。
+#: 真实总数始终保留在 `adjudication_queue["total"]`。
+_ADJUDICATION_QUEUE_CAP = 100
+
+
+def _attach_adjudication_queue(orch, report: Dict) -> None:
+    """接线：把独立裁决工作台的结果挂到报告 dict 上（就地修改，不回传）。
+
+    - case 来源：`report["vulnerabilities"]`，为空时退回 `orch.findings`。
+      **必须**在 dedupe 之后调用，否则同一漏洞会被算成多个 case。
+    - `adjudication_queue` = {items, returned, total, truncated, reconstructable,
+      reconstructability_rate}；items 取自 `cases_needing_adjudication`，即
+      **≥Medium 全量 + 分层抽样**（低危 / 信息级**必须**作为独立层入样），
+      每条附 `reconstructable` / `missing`（来自 `build_evidence_package`）。
+    - `adjudication_summary` = `adjudication_report()` 聚合视图，另挂 `queue`
+      子键记录本次队列侧口径（不覆盖上游契约键）。
+    - fail-open：异常只 debug；**且不留半截键**（两个键都算完再一起落）。
+    """
+    try:
+        from vulnclaw.core.adjudication import (
+            adjudication_report,
+            build_evidence_package,
+            cases_needing_adjudication,
+        )
+
+        cases = report.get("vulnerabilities") or getattr(orch, "findings", None) or []
+        cases = [c for c in cases if isinstance(c, dict)]
+
+        # case_id -> 原始 finding：队列行是**派生行**（不含 finding 本体），
+        # 要复算可重建性必须对回原 finding。
+        # 这里**刻意不逐条 try**：`build_evidence_package` 自身已是 fail-open
+        # （异常时返回 reconstructable=False 的“未知包”）；它**整块**抛异常说明工作台
+        # 不可用，此时整体放弃接线（报告不留半截键），而不是假装“队列为空”。
+        case_by_id: Dict[str, Dict] = {}
+        for _case in cases:
+            _pkg = build_evidence_package(_case)
+            case_by_id.setdefault(_pkg.get("case_id") or "", _case)
+
+        items: List[Dict] = []
+        for _row in cases_needing_adjudication(cases):
+            if not isinstance(_row, dict):
+                continue
+            _item = dict(_row)
+            _src = case_by_id.get(_item.get("case_id") or "")
+            if _src is not None:
+                _pkg = build_evidence_package(_src)
+                _item["reconstructable"] = bool(_pkg.get("reconstructable"))
+                _item["missing"] = list(_pkg.get("missing") or [])
+            else:
+                _item.setdefault("reconstructable", False)
+                _item.setdefault("missing", [])
+            items.append(_item)
+
+        total = len(items)
+        reconstructable = sum(1 for _r in items if _r.get("reconstructable"))
+        rate = round(reconstructable / total, 4) if total else None
+        returned = min(total, _ADJUDICATION_QUEUE_CAP)
+        _truncated = total > _ADJUDICATION_QUEUE_CAP
+
+        queue_payload = {
+            "items": items[:returned],
+            "returned": returned,
+            "total": total,
+            "truncated": _truncated,
+            "reconstructable": reconstructable,
+            "reconstructability_rate": rate,
+        }
+        queue_view = {
+            "cases_considered": len(cases),
+            "total": total,
+            "returned": returned,
+            "truncated": _truncated,
+            "reconstructable": reconstructable,
+            "reconstructability_rate": rate,
+        }
+        summary_payload = adjudication_report()
+        if isinstance(summary_payload, dict):
+            summary_payload["queue"] = queue_view
+        else:
+            summary_payload = {"ok": False, "queue": queue_view}
+        report["adjudication_queue"] = queue_payload
+        report["adjudication_summary"] = summary_payload
+        _rate_txt = "N/A" if rate is None else f"{rate:.1%}"
+        logger.info(
+            f"⚖️ [裁决] 待裁决 {total} 条 / 可重建 {reconstructable} 条 / 覆盖率 {_rate_txt}"
+        )
+    except Exception as _exc:  # noqa: BLE001 - 裁决接线失败绝不影响报告落盘
+        logger.debug(f"[裁决] 队列接线跳过: {_exc}")
+
 async def _generate_report(self) -> Dict:
     from vulnclaw.core.scanner import get_engine_inventory
 
@@ -606,10 +786,21 @@ async def _generate_report(self) -> Dict:
         logger.debug(f"[合规模式] 过滤跳过: {_exc}")
 
     elapsed = int(time.time() - self._start_time)
-    severity_count = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Info": 0}
+    # 2026-10-17 主代理修复（S1 账目核对发现）：**缺 severity 键不再默认 Low**。
+    # 原实现 str(v.get("severity", "Low")) 只在键缺失时回落 Low；而实测归档里
+    # 28 条 finding 没有 severity 键，其中 **2 条是 verified=True、evidence 写着
+    # 命令执行成功的 SSTI RCE** ⇒ 已确认的 RCE 被统计成 Low，在严重级排序/抽样/
+    # 优先级机制里系统性沉底。现在缺键进独立的 Unknown 桶（可计数、可告警）。
+    severity_count = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Info": 0, "Unknown": 0}
+    _severity_missing = 0
     for v in self.findings:
-        # 归一化：各引擎可能输出 "high"/"HIGH" 等大小写不一致的值
-        sev = str(v.get("severity", "Low")).strip().capitalize()
+        _sev_raw = v.get("severity")
+        if _sev_raw is None or not str(_sev_raw).strip():
+            sev = "Unknown"
+            _severity_missing += 1
+        else:
+            # 归一化：各引擎可能输出 high/HIGH 等大小写不一致的值
+            sev = str(_sev_raw).strip().capitalize()
         if sev in severity_count:
             severity_count[sev] += 1
 
@@ -683,6 +874,62 @@ async def _generate_report(self) -> Dict:
         _pending_review_summary = _pr_summarize(list(getattr(self, "_pending_review", []) or []))
     except Exception:  # noqa: BLE001 - 总览失败绝不影响出报告
         _pending_review_summary = {}
+
+    # 2026-10-16（第三轮 K 消费侧，主代理接线）：把 MCP hypothesis.create 落盘的
+    # agent 假设台账并入待复核台账 —— 否则外部 agent 提的假设永远没人看（写好≠接线）。
+    # 字段口径与 pending_review.build_entry 对齐；只读、fail-open，绝不影响报告落盘。
+    _agent_hyp_rows = []
+    try:
+        from pathlib import Path as _P
+        import json as _json
+        from vulnclaw.core.pending_review import build_entry as _build_entry
+        _hyp_path = _P("_runtime_cache/audit/agent_hypotheses.jsonl")
+        if _hyp_path.is_file():
+            for _ln in _hyp_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                _ln = _ln.strip()
+                if not _ln:
+                    continue
+                try:
+                    _h = _json.loads(_ln)
+                except Exception:  # noqa: BLE001 - 单行解析失败直接跳过
+                    continue
+                _agent_hyp_rows.append(_build_entry(
+                    kind="finding", reason="agent_hypothesis",
+                    finding={"type": _h.get("vuln_type"), "url": _h.get("url"),
+                             "parameter": _h.get("param"), "payload": _h.get("payload"),
+                             "confidence": _h.get("confidence")},
+                    extra={"source": _h.get("extra", {}).get("source", "mcp_agent"),
+                           "hypothesis_id": _h.get("hypothesis_id"),
+                           "rationale": _h.get("rationale")},
+                ))
+        if _agent_hyp_rows:
+            self._pending_review.extend(_agent_hyp_rows)
+            logger.info("agent 假设收敛进待复核台账: %d 条" % len(_agent_hyp_rows))
+    except Exception as _hyp_exc:  # noqa: BLE001 - 台账并入失败不影响报告落盘
+        logger.debug("agent 假设台账并入失败（不影响报告）: %s" % _hyp_exc)
+
+    # 2026-10-16（第三轮 M 消费侧）：把 agent 假设从"只进台账"升级为
+    # "有生命周期 + 真的触发验证"（状态机 / 双字段 / 去重 / 真实调用 / append-only 台账）。
+    # 放在台账并入点**紧邻**：两者读同一份 agent_hypotheses.jsonl，口径必须挨着看。
+    # 此刻报告 dict 尚未组装 ⇒ report 传 None，返回值稍后写进报告字面量。
+    try:
+        _confirmation_funnel_summary = await _consume_agent_hypotheses(self, None)
+    except Exception as _cf_exc:  # noqa: BLE001 - 漏斗消费绝不影响报告落盘
+        logger.debug("[agent假设] 漏斗消费调用失败（不影响报告）: %s" % _cf_exc)
+        _confirmation_funnel_summary = {}
+    # 2026-10-17（闭环消费端打通）：verify 侧 record_confirmation_transition 直写的
+    # 真实漏斗（orchestrator.py 存进 self._confirmation_funnel）此前**从未进报告**——
+    # 报告键只来自 agent 假设链，agent_hypotheses.jsonl 缺席时恒为空 dict ⇒
+    # "漏斗有数据但报告恒 0"（2026-10-17 首次真实扫描实测：metrics 20 行 vs 报告 total=0）。
+    # agent 假设侧有产出时保持其结果（identity 契约由 test_hypothesis_consumption.py:229 钉住，
+    # 该断言只覆盖直调路径，不受本兜底影响）；为空/缺键时并入 verify 侧真值。
+    try:
+        _verify_funnel = getattr(self, "_confirmation_funnel", None)
+        if isinstance(_verify_funnel, dict) and int(_verify_funnel.get("total_events") or 0) > 0:
+            if not _confirmation_funnel_summary or not int(_confirmation_funnel_summary.get("total_events") or 0):
+                _confirmation_funnel_summary = _verify_funnel
+    except Exception:  # noqa: BLE001 - 兜底失败维持原值，绝不影响报告落盘
+        pass
 
     rate_stats = await self.get_rate_stats_cached()
     filter_stats = self.local_filter.get_stats()
@@ -782,15 +1029,18 @@ async def _generate_report(self) -> Dict:
         "prompt_versions": prompt_versions,
         "vulnerabilities": findings_ordered,
         "severity_stats": severity_count,
+        # 2026-10-17 新增：severity 键缺失条数（原先被静默算进 Low，见上方 Fix 1）
+        "severity_missing_count": _severity_missing,
         "pending_review": list(getattr(self, "_pending_review", []) or []),
         # 2026-09-21 用户需求："难以判定或存疑的统一记录在报告里，方便 AI agent 再次验证"。
         # `pending_review` = 规范化台账明细（原因枚举 + hint + 最小复现上下文）；
         # 这里再给一个**总览**，复核方先看分布再决定读哪条（明细结构见 core/pending_review.py）。
         "pending_review_summary": _pending_review_summary,
-        # 2026-09-29：合规过滤台账进报告（此前只落在 `self._compliance_filtered` 未落盘
-        # ⇒ 被过滤项在报告里完全无痕，用户侧表现为"看平台说没洞、看 Burp 一堆"）。
-        # 该过滤器默认关（REPORT_INELIGIBLE_FILTER=0），开启时才非空；明细瘦身到前 200 条。
-        "compliance_filtered_count": len(getattr(self, "_compliance_filtered", []) or []),
+        "agent_hypotheses_count": len(_agent_hyp_rows),
+        # agent 假设生命周期漏斗总览（消费数 / 重复 / 阻塞原因 / verdict 分布 / verifier 可用性）。
+        # 明细为 append-only 台账 _runtime_cache/audit/hypothesis_cases.jsonl。
+        "confirmation_funnel_summary": _confirmation_funnel_summary,
+"compliance_filtered_count": len(getattr(self, "_compliance_filtered", []) or []),
         "compliance_filtered": [
             {
                 "type": str(_cf.get("type") or ""),
@@ -817,6 +1067,9 @@ async def _generate_report(self) -> Dict:
         "alive_assets": self._recon_brief.get("alive_assets", []),
         "nuclei_results": self._recon_brief.get("nuclei_results", []),
         "js_endpoints": self._recon_brief.get("js_endpoints", []),
+        # 2026-10-18：此前**未导出** crawled_endpoints ⇒ 端点池无论多大都不进报告，
+        # 报告侧"js_endpoints=0 / found_dirs=0"读数会误导为"爬虫没发现端点"。
+        "crawled_endpoints": self._recon_brief.get("crawled_endpoints", []),
         "open_ports": self._recon_brief.get("open_ports", []),
         "found_dirs": self._recon_brief.get("found_dirs", []),
         "burp_params": self._recon_brief.get("burp_params", []),
@@ -941,6 +1194,31 @@ async def _generate_report(self) -> Dict:
         _raw = list(report.get("vulnerabilities") or [])
         _kept, _ambiguous = deterministic_dedupe(_raw)
         report["vulnerabilities"] = _kept
+        # 2026-10-17 主代理修复（S1 复核）：**去重后重算派生计数**。
+        # 原先 severity_stats / verified_findings / summary / attack_graph 都在本段之前
+        # 由去重前的 self.findings 算出，而 vulnerabilities 在这里被去重结果覆盖
+        # ⇒ 一份报告两套口径（实测归档 437 vs 436 即此：/ws/ 与 /ws 被 _norm_url 的
+        # rstrip(/) 合并成 1 条，vulnerabilities=28 而 severity_stats=29）。
+        try:
+            _post = list(_kept)
+            report["pre_dedupe_total"] = len(_raw)
+            report["dedupe_merged_count"] = max(0, len(_raw) - len(_post))
+            _sc = {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Info": 0, "Unknown": 0}
+            for _v in _post:
+                _r = _v.get("severity") if isinstance(_v, dict) else None
+                _s = "Unknown" if (_r is None or not str(_r).strip()) else str(_r).strip().capitalize()
+                if _s in _sc:
+                    _sc[_s] += 1
+            report["severity_stats"] = _sc
+            report["verified_findings"] = len(_post)
+            if isinstance(report.get("summary"), dict):
+                report["summary"]["total_findings"] = len(_post)
+                for _k, _kk in (("critical", "Critical"), ("high", "High"), ("medium", "Medium"),
+                                ("low", "Low"), ("info", "Info")):
+                    report["summary"][_k] = _sc.get(_kk, 0)
+            logger.info("   [口径] 去重后重算派生计数: vulnerabilities=%d (pre=%d, merged=%d)" % (len(_post), len(_raw), int(report.get("dedupe_merged_count", 0))))
+        except Exception as _recalc_exc:  # noqa: BLE001 - 重算失败不得影响报告落盘
+            logger.debug(f"去重后口径重算失败（忽略）: {_recalc_exc}")
         if _ambiguous:
             report["dedupe_ambiguous"] = _ambiguous
             for _ag in _ambiguous:
@@ -958,6 +1236,441 @@ async def _generate_report(self) -> Dict:
     from vulnclaw.core.finding_lifecycle import apply_lifecycle
 
     report = apply_lifecycle(report)
+
+    # 2026-10-16 T1/T2 接线：handoff 移交包 + 人工审核清单文件路径登记。
+    # 放在报告 dict 组装完、return 前 —— 纯增强项，任何失败只降级，绝不影响报告落盘。
+    _wire_handoff_into_report(self, report)
+    _register_review_manifest_file(self, report)
+    # 2026-10-17 T2 接线：独立裁决工作台（core/adjudication.py）。
+    # **必须在去重之后**（见上方“P1-6 去重收口”块）：否则同一漏洞会被算成多个 case。
+    # 只生成“待裁决队列 + 可重建性 + 聚合视图”，**不写任何裁决**（裁决只能由人给）。
+    _attach_adjudication_queue(self, report)
     return report
+
+# ==========================================================================
+# 2026-10-16（第三轮 M，消费侧）：MCP agent 假设的**生命周期 + 真触发验证**。
+#
+# 上一轮只把 agent 假设"并进待复核台账"（见 `_generate_report` 内的 `_agent_hyp_rows` 块）
+# ⇒ 外部 agent 提的假设**没人推进验证**。两个顶级模型的独立判断一致：
+#   Opus : "nothing consumes a submitted hypothesis and drives it through
+#           targeted confirmation."
+#   Astra: "Lifecycle: submitted → triaged → confirmation_planned → executing
+#           → adjudicated。Preserve execution state separately from verdict."
+# 本块补 4 件事：
+#   1) 五态状态机真实推进；
+#   2) **execution_state / verdict 双字段独立** —— `blocked` 是**执行事实**，
+#      不是判定结论 ⇒ 绝不允许把它写成 `inconclusive`；
+#   3) 真触发 `core.exploit_verify.verify_candidate_family`（间接调用 + 优雅降级；
+#      该函数由并行开发落地，缺失时记 `blocked: verifier_unavailable`）；
+#   4) append-only 事件台账 + `confirmation_funnel` 漏斗插桩。
+# 失败契约：全程 fail-open，任何异常只 debug，**绝不影响报告落盘**。
+# ==========================================================================
+
+# 路径用**字符串**常量（测试可 monkeypatch 指向 tmp_path）；就地定义以避免在文件
+# 非顶部位置新增 import（那样会触发 ruff E402）。
+_AGENT_HYP_SOURCE = "_runtime_cache/audit/agent_hypotheses.jsonl"
+_AGENT_HYP_CASES = "_runtime_cache/audit/hypothesis_cases.jsonl"
+_CONFIRMATION_FUNNEL_METRICS = "_runtime_cache/metrics/confirmation_funnel.jsonl"
+
+_HYP_STATE_ORDER = ("submitted", "triaged", "confirmation_planned", "executing", "adjudicated")
+_HYP_BUDGET_SECONDS = 120.0
+_HYP_BUDGET_REQUESTS = 20
+# 多角色前置条件的漏洞族（IDOR/越权）：拿不到 ≥2 个角色 ⇒ **blocked**（执行前提缺失），
+# **不是 inconclusive**（那是"验过了但判不了"）。两者混同会让复核方误以为"已验证"。
+_HYP_MULTIROLE_TOKENS = ("idor", "bola", "越权", "authz", "access_control", "unauthorized")
+
+# vuln_type ⇒ exploit_verify 的候选族（CANDIDATE_FAMILIES = oob_blind / cross_identity / timing）。
+# **映射不上 ⇒ ""**（不猜族）：verify_candidate_family 会如实返回"未知候选族 ⇒ inconclusive"。
+_HYP_FAMILY_MAP = (
+    (("idor", "bola", "越权", "authz", "access_control", "unauthorized"), "cross_identity"),
+    (("oob", "blind", "ssrf", "xxe", "rce", "log4j"), "oob_blind"),
+    (("timing", "race", "竞争", "time_based"), "timing"),
+)
+
+
+def _hyp_family(vuln_type):
+    """漏洞类型 ⇒ verifier 候选族；无映射返回 ""（**不猜**）。"""
+    _vt = str(vuln_type or "").lower()
+    for _toks, _fam in _HYP_FAMILY_MAP:
+        if any(_t in _vt for _t in _toks):
+            return _fam
+    return ""
+
+
+def _hyp_state_rank(state):
+    """状态在状态机中的序号；非状态机成员（如 duplicate）返回 -1。"""
+    try:
+        return _HYP_STATE_ORDER.index(str(state))
+    except ValueError:
+        return -1
+
+
+def _normalize_hyp_verdict(res):
+    """verifier 返回值 ⇒ confirmed / refuted / inconclusive（**恒不为空串**）。"""
+    _v = ""
+    if isinstance(res, dict):
+        _v = str(res.get("verdict") or res.get("status") or res.get("result") or "").strip().lower()
+        if not _v and isinstance(res.get("confirmed"), bool):
+            _v = "confirmed" if res["confirmed"] else "refuted"
+    elif isinstance(res, bool):
+        _v = "confirmed" if res else "refuted"
+    elif isinstance(res, str):
+        _v = res.strip().lower()
+    return {"confirmed": "confirmed", "true": "confirmed", "pass": "confirmed",
+            "vuln": "confirmed", "refuted": "refuted", "false": "refuted",
+            "fail": "refuted", "safe": "refuted"}.get(_v, "inconclusive")
+
+
+def _resolve_agent_verifier(orch=None):
+    """间接取验证器：优先编排器钩子，其次 `core.exploit_verify.verify_candidate_family`。
+
+    **为什么间接 + 降级**：验证器由另一路并行开发（仓内当前可能尚未落地）⇒ 取不到时
+    记 `blocked: verifier_unavailable`，**不抛异常、不伪造结论**。
+    """
+    _hook = getattr(orch, "_verify_agent_hypothesis", None)
+    if callable(_hook):
+        return _hook
+    try:
+        from vulnclaw.core import exploit_verify as _ev
+
+        _vfn = getattr(_ev, "verify_candidate_family", None)
+    except Exception:  # noqa: BLE001 - 验证器缺失/导入失败一律降级，不拦主流程
+        _vfn = None
+    return _vfn if callable(_vfn) else None
+
+
+async def _invoke_agent_verifier(vfn, orch, probe):
+    """按目标签名**适配调用** verifier，async / sync 皆可（awaitable 会被 await）。
+
+    兼容两族形态：
+      · **真实契约** `exploit_verify.verify_candidate_family(family, *, url, param, session, context=None)`
+        ⇒ 按参数名装配关键字参数；`session` 取编排器自己的 HTTP session
+        （`V100Orchestrator.session` 与 verifier 内部 `async_get(session=...)` 是同一类对象），
+        无 session 时传 None —— 其契约把"无可用 session"明确表达为
+        `execution_state="unavailable"`，属**合法输入**而非伪造。
+      · 轻量实现：单参 `(probe)` / 双参 `(orch, probe)` / 零参。
+    **真实实现是 async** ⇒ 本函数必须 async，否则只会拿到未 await 的协程（假接线）。
+    """
+    import inspect as _inspect
+
+    try:
+        _sig = _inspect.signature(vfn)
+    except Exception:  # noqa: BLE001 - 签名不可得 ⇒ 按单参调用
+        _sig = None
+
+    if _sig is not None and "family" in _sig.parameters:
+        _names = _sig.parameters
+        _kwargs = {}
+        if "url" in _names:
+            _kwargs["url"] = probe.get("url")
+        if "param" in _names:
+            _kwargs["param"] = probe.get("param")
+        if "session" in _names:
+            _kwargs["session"] = probe.get("session")
+        if "context" in _names:
+            _kwargs["context"] = {"case_id": probe.get("case_id"),
+                                  "target": probe.get("target"),
+                                  "source": probe.get("source")}
+        _out = vfn(probe.get("family"), **_kwargs)
+    elif _sig is None:
+        _out = vfn(probe)
+    else:
+        _n = len([p for p in _sig.parameters.values()
+                  if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
+                  and p.default is p.empty])
+        if _n >= 2:
+            _out = vfn(orch, probe)
+        elif _n == 1:
+            _out = vfn(probe)
+        else:
+            _out = vfn()
+    if _inspect.isawaitable(_out):
+        _out = await _out
+    return _out
+
+
+def _agent_role_count():
+    """已登录角色数（多角色前置条件用）。取不到 ⇒ None ⇒ 记 blocked，**不猜**。"""
+    try:
+        from vulnclaw.core.auth.session_manager import get_session_manager
+
+        return len(list(get_session_manager().get_roles() or []))
+    except Exception:  # noqa: BLE001 - 角色源不可用 ⇒ 前置条件判定为"不可满足"
+        return None
+
+
+def _append_jsonl(path_like, rows):
+    """append-only 追加：每行一条事件，**历史行永不重写**（不是覆盖写）。"""
+    import json as _json
+    from pathlib import Path as _P
+
+    _p = _P(path_like)
+    _p.parent.mkdir(parents=True, exist_ok=True)
+    with _p.open("a", encoding="utf-8") as _fh:
+        for _row in rows:
+            _fh.write(_json.dumps(_row, ensure_ascii=False) + "\n")
+    return len(rows)
+
+
+def _read_consumed_keys(path_like):
+    """从既有事件台账读回**已消耗**的 (target,url,param,vuln_type) ⇒ case_id。
+
+    跨轮去重靠它：报告每轮都要重读同一份 `agent_hypotheses.jsonl`，没有这一层
+    就会**每轮重复验证**同一个假设（去重必须落在台账上，而不是只靠单次进程内集合）。
+    口径：只认 `to == "submitted"` 的**建档事件**行（duplicate 行本身不算已消耗）。
+    """
+    import json as _json
+    from pathlib import Path as _P
+
+    _out = {}
+    _p = _P(path_like)
+    if not _p.is_file():
+        return _out
+    for _raw in _p.read_text(encoding="utf-8", errors="replace").splitlines():
+        _raw = _raw.strip()
+        if not _raw:
+            continue
+        try:
+            _row = _json.loads(_raw)
+        except Exception:  # noqa: BLE001 - 坏行跳过（台账是 append-only 的旁路物）
+            continue
+        if not isinstance(_row, dict) or _row.get("to") != "submitted":
+            continue
+        _k = (str(_row.get("target") or ""), str(_row.get("url") or ""),
+              str(_row.get("param") or ""), str(_row.get("vuln_type") or ""))
+        _out.setdefault(_k, str(_row.get("case_id") or ""))
+    return _out
+
+
+async def _consume_agent_hypotheses(orch, report=None):
+    """消费 MCP agent 假设台账：状态机推进 + 真触发验证 + append-only 事件持久化。
+
+    **异步**：真实 verifier（`exploit_verify.verify_candidate_family`）是 `async def`
+    ⇒ 本函数必须 async 才能真的 await 它（sync 实现只会拿到未 await 的协程 = 假接线）。
+
+    返回 `confirmation_funnel_summary`（计数分布 / 阻塞原因 / verifier 可用性）；
+    `report` 为 dict 时同时写入 `report["confirmation_funnel_summary"]`。
+    调用点若在报告 dict 组装**之前**，传 `None` 并在报告字面量里用返回值。
+
+    **任何异常只 debug**：本函数绝不影响报告落盘（返回值恒为 dict）。
+    """
+    import json as _json
+    import time as _t
+    from hashlib import sha1 as _sha1
+    from pathlib import Path as _P
+
+    _summary = {
+        "total": 0, "advanced": 0, "duplicate": 0, "cases": 0,
+        "by_state": {}, "by_execution_state": {}, "by_verdict": {},
+        "blocked_reason": {}, "verifier_available": False,
+        "funnel_enabled": False, "funnel_events": 0,
+        "prior_known": 0, "cases_file": _AGENT_HYP_CASES,
+    }
+    _cases = []
+    _events = []
+
+    def _bump(_bucket, _key):
+        _summary[_bucket][_key] = _summary[_bucket].get(_key, 0) + 1
+
+    def _emit(_case, _frm, _to, _reason, _dur):
+        """一次状态迁移 ⇒ 一条事件（append-only 的最小单位）。"""
+        _ev = {"ts": round(_t.time(), 6), "case_id": _case["case_id"],
+               "hypothesis_id": _case["hypothesis_id"], "target": _case["target"],
+               "url": _case["url"], "param": _case["param"],
+               "vuln_type": _case["vuln_type"], "from": _frm, "to": _to,
+               "reason": _reason, "execution_state": _case["execution_state"],
+               "verdict": _case["verdict"], "duration_s": round(float(_dur or 0.0), 6)}
+        _case["transitions"].append(_ev)
+        _events.append(_ev)
+        _case["state"] = _to
+
+    try:
+        try:
+            _funnel_on = bool(settings.confirmation_funnel)
+        except Exception:  # noqa: BLE001 - 配置读取失败 ⇒ 视为关，不拦主流程
+            _funnel_on = False
+        _summary["funnel_enabled"] = _funnel_on
+
+        _src = _P(_AGENT_HYP_SOURCE)
+        _seen = dict(_read_consumed_keys(_AGENT_HYP_CASES))
+        _summary["prior_known"] = len(_seen)
+        if _src.is_file():
+            try:
+                _vfn = _resolve_agent_verifier(orch)
+            except Exception:  # noqa: BLE001 - 取验证器失败 ⇒ 等同不可用
+                _vfn = None
+            _summary["verifier_available"] = _vfn is not None
+
+            for _raw in _src.read_text(encoding="utf-8", errors="replace").splitlines():
+                _raw = _raw.strip()
+                if not _raw:
+                    continue
+                try:
+                    _h = _json.loads(_raw)
+                except Exception:  # noqa: BLE001 - 单行坏数据跳过（与台账并入同口径）
+                    continue
+                if not isinstance(_h, dict):
+                    continue
+                _summary["total"] += 1
+                _vtype = str(_h.get("vuln_type") or _h.get("type") or "").strip()
+                _url = str(_h.get("url") or "").strip()
+                _param = str(_h.get("param") or _h.get("parameter") or "").strip()
+                _extra = _h.get("extra") if isinstance(_h.get("extra"), dict) else {}
+                _target = str(_h.get("target") or _extra.get("target")
+                              or _extra.get("host") or "").strip()
+                _hid = str(_h.get("hypothesis_id") or "").strip()
+                _key = (_target, _url, _param, _vtype)
+                _case_id = _hid or ("hyp_" + _sha1("|".join(_key).encode("utf-8")).hexdigest()[:16])
+                _case = {
+                    "case_id": _case_id, "hypothesis_id": _hid, "target": _target,
+                    "url": _url, "param": _param, "vuln_type": _vtype,
+                    "payload": _h.get("payload"), "confidence": _h.get("confidence"),
+                    "source": str(_extra.get("source") or "mcp_agent"),
+                    "rationale": _h.get("rationale"),
+                    "state": "submitted", "execution_state": "", "verdict": "",
+                    "blocked_reason": "", "role_count": None,
+                    "budget": {"requests": 0, "elapsed_s": 0.0,
+                               "max_requests": _HYP_BUDGET_REQUESTS,
+                               "max_seconds": _HYP_BUDGET_SECONDS, "exhausted": False},
+                    "transitions": [],
+                }
+                _cases.append(_case)
+
+                # ---- 去重：同 (target,url,param,vuln_type) ⇒ duplicate，不重复消耗
+                _dup_of = _seen.get(_key)
+                if _dup_of is not None:
+                    _case["duplicate_of"] = _dup_of
+                    _emit(_case, "submitted", "duplicate", "duplicate_of:" + _dup_of, 0.0)
+                    _summary["duplicate"] += 1
+                    _bump("by_state", "duplicate")
+                    continue
+                _seen[_key] = _case_id
+
+                _t0 = _t.time()
+                _emit(_case, "", "submitted", "hypothesis_received", 0.0)
+                _emit(_case, "submitted", "triaged",
+                      "classified:" + (_vtype or "unknown"), _t.time() - _t0)
+                _summary["advanced"] += 1
+
+                # ---- 前置条件（triage 结论）：IDOR/越权族需 ≥2 个角色
+                _multi = any(_tok in _vtype.lower() for _tok in _HYP_MULTIROLE_TOKENS)
+                if _multi:
+                    _case["role_count"] = _agent_role_count()
+                _blocked_reason = ""
+                if _multi and (_case["role_count"] is None or _case["role_count"] < 2):
+                    _blocked_reason = "insufficient_roles"
+
+                _emit(_case, "triaged", "confirmation_planned",
+                      "plan:" + ("multi_role_probe" if _multi else "single_role_probe"),
+                      _t.time() - _t0)
+
+                # ---- 执行前置闸：进入 executing 之前就能确定不可执行的（缺角色/缺验证器）
+                _precheck = _blocked_reason or ("" if _vfn is not None else "verifier_unavailable")
+                if _precheck:
+                    # 前置条件不满足 ⇒ **blocked**（执行事实）。没产出判定 ⇒ **不发 adjudicated**，
+                    # 终态停在 executing；阻塞原因写在最后一条事件的 reason 上。
+                    _case["execution_state"] = "blocked"
+                    _case["blocked_reason"] = _precheck
+                    _emit(_case, "confirmation_planned", "executing",
+                          "blocked:" + _precheck, _t.time() - _t0)
+                else:
+                    _case["execution_state"] = "attempted"
+                    _emit(_case, "confirmation_planned", "executing", "execution_started",
+                          _t.time() - _t0)
+                    _probe = {
+                        "case_id": _case_id, "hypothesis_id": _hid, "target": _target,
+                        "url": _url, "param": _param, "vuln_type": _vtype,
+                        "payload": _h.get("payload"), "method": _h.get("method"),
+                        "confidence": _h.get("confidence"),
+                        "role_count": _case.get("role_count"), "source": _case["source"],
+                        "family": _hyp_family(_vtype),
+                        # verifier 的 session 与编排器自身 `async_get(session=self.session)` 同类
+                        "session": getattr(orch, "session", None),
+                    }
+                    _t1 = _t.time()
+                    _res = None
+                    try:
+                        _res = await _invoke_agent_verifier(_vfn, orch, _probe)
+                    except Exception as _vex:  # noqa: BLE001 - 验证器异常 ⇒ 记 blocked，不抛
+                        _case["execution_state"] = "blocked"
+                        _case["blocked_reason"] = "verifier_error"
+                        logger.debug("[agent假设] 验证器异常 %s: %s" % (_case_id, _vex))
+                    _dur = _t.time() - _t1
+                    _req = 0
+                    if isinstance(_res, dict):
+                        _req = int(_res.get("attempts") or _res.get("requests")
+                                   or _res.get("request_count") or _res.get("probes") or 0)
+                        _dur = float(_res.get("duration_s") or _dur)
+                        _vstate = str(_res.get("execution_state") or "").strip().lower()
+                        _case["verifier_result"] = {
+                            "family": _res.get("family") or _probe.get("family"),
+                            "verdict": _res.get("verdict") or _res.get("status") or "",
+                            "execution_state": _vstate, "attempts": _req,
+                            "reason": str(_res.get("reason") or "")[:300],
+                            "duration_s": round(_dur, 6)}
+                        if _vstate in ("blocked", "unavailable"):
+                            # 验证器**自报**"执行没做成"（通道熔断 / 拿不到第二身份 / 无可用
+                            # session）⇒ 记 blocked（**执行事实**），verdict 留空：不写成
+                            # inconclusive —— 那会把"没验成"误读成"验不出"。
+                            _case["execution_state"] = "blocked"
+                            _case["blocked_reason"] = "verifier_reported_" + _vstate
+                    _case["budget"]["requests"] = _req
+                    _case["budget"]["elapsed_s"] = round(_dur, 6)
+                    _case["budget"]["exhausted"] = bool(
+                        _req >= _HYP_BUDGET_REQUESTS or _dur >= _HYP_BUDGET_SECONDS)
+                    if _case["budget"]["exhausted"] and _case["execution_state"] == "attempted":
+                        # 预算耗尽 ⇒ 记预算事实并**不再重试**（同 case 不再投币）；结论不伪造
+                        _case["execution_state"] = "blocked"
+                        _case["blocked_reason"] = "budget_exhausted"
+                    if _case["execution_state"] == "blocked":
+                        _case["verdict"] = ""
+                        _emit(_case, "executing", "executing",
+                              "blocked:" + _case["blocked_reason"], _t.time() - _t0)
+                    else:
+                        _case["verdict"] = _normalize_hyp_verdict(_res)
+                        _emit(_case, "executing", "adjudicated",
+                              "verdict:" + _case["verdict"], _t.time() - _t0)
+                _bump("by_state", _case["state"])
+                _bump("by_execution_state", _case["execution_state"] or "none")
+                # "none" = 未作出判定（阻塞/未验）——**与 inconclusive 明确区分**
+                _bump("by_verdict", _case["verdict"] or "none")
+                if _case["blocked_reason"]:
+                    _bump("blocked_reason", _case["blocked_reason"])
+
+        _summary["cases"] = len(_cases)
+        _summary["funnel_events"] = len(_events)
+        if _events:
+            try:
+                _append_jsonl(_AGENT_HYP_CASES, _events)
+            except Exception as _pex:  # noqa: BLE001 - 台账写失败不影响报告
+                logger.debug("[agent假设] 事件台账写入失败: %s" % _pex)
+            if _funnel_on:
+                try:
+                    _append_jsonl(_CONFIRMATION_FUNNEL_METRICS, [
+                        {"ts": _e["ts"], "case_id": _e["case_id"], "from": _e["from"],
+                         "to": _e["to"], "reason": _e["reason"],
+                         "duration_s": _e["duration_s"]} for _e in _events])
+                except Exception as _mex:  # noqa: BLE001 - 插桩失败不影响报告
+                    logger.debug("[agent假设] 漏斗插桩写入失败: %s" % _mex)
+        try:
+            orch._hypothesis_cases = _cases
+        except Exception:  # noqa: BLE001 - 编排器不接受外挂属性 ⇒ 忽略（仅便于进程内自查）
+            pass
+        if _cases:
+            logger.info("agent 假设消费: %d 条（重复 %d / 阻塞 %d），状态分布 %s"
+                        % (len(_cases), _summary["duplicate"],
+                           _summary["by_execution_state"].get("blocked", 0),
+                           _summary["by_state"]))
+    except Exception as _exc:  # noqa: BLE001 - 消费失败绝不影响报告落盘
+        logger.debug("[agent假设] 生命周期消费失败（不影响报告）: %s" % _exc)
+
+    if isinstance(report, dict):
+        try:
+            report["confirmation_funnel_summary"] = _summary
+        except Exception:  # noqa: BLE001 - 注入失败不影响报告落盘
+            pass
+    return _summary
+
+
 __all__ = ['_generate_report']
 from typing import Dict  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import

@@ -1,13 +1,17 @@
 engine: crlf
 module: vulnclaw.engines.input_header_engines
 class: CRLFEngine
-name: CRLF 注入（响应特征匹配）
+name: CRLF 注入（响应头注入判定）
 description: |
-  CRLFEngine.check 对每个优先级参数遍历 payload（%0d%0a 系列），把攻击 URL 发回探测；
-  当响应头或响应体中包含注入特征字符串（X-Test: injected / Set-Cookie: session=evil /
-  HTTP/1.1 200 OK 等）即判定 CRLF 注入（High）或响应拆分（Critical）。
+  CRLFEngine.check 对每个优先级参数遍历 payload（%0d%0a 系列），把攻击 URL 发回探测。
+  判据（2026-10-20 收口）：**只有响应头被注入**才算漏洞 —— payload 里的头名
+  （X-Test / Set-Cookie / Location …）真的出现在响应头集合里（且基线没有、非内建头），
+  或某个头/值里出现 CR-LF、HTTP 状态行、'Name:' 形态。
+  响应体里回显注入串**不是** CRLF 响应拆分（那只是输出编码/回显问题），只给 severity=Info 的弱提示，
+  绝不单凭 body 定 Critical/High —— 这是 GT 负样本 /safe 上误报的根因。
+  该「body 回显 ≠ 漏洞」的口径由单元测试 tests/test_safe_negatives_no_fp.py 守护；
+  fixture 只放双档（positive/negative）能表达的 case，见下方说明。
   _is_crlf_target 快速判断（参数名含 url/redirect 等）兜底恒 True。
-  本 fixture 验证：响应体含注入特征串 → 正例；响应与基线零差异且无任何特征 → 反例（低误报铁律）。
 
 cases:
   - id: crlf_response_split_cookie
@@ -15,39 +19,41 @@ cases:
     expect: positive
     url: http://127.0.0.1:8080/page?url=ORIG
     param: url
-    normal_resp: [200, "<html>normal</html>", {}]
+    normal_resp: [200, "<html>normal</html>", {Content-Type: "text/html"}]
     responses:
       "127.0.0.1:8080/page":
         status: 200
         headers:
           Content-Type: "text/html"
+          Set-Cookie: "session=evil"
         body: |
-          <html><body>Set-Cookie: session=evil</body></html>
-    evidence_contains: "Set-Cookie: session=evil"
-    reproduction: "curl -sS --get 'http://127.0.0.1:8080/page' --data-urlencode 'url=%0d%0aSet-Cookie: session=evil'  # 响应拆分注入 Cookie"
+          <html><body>ok</body></html>
+    evidence_contains: "Set-Cookie"
+    reproduction: "curl -sS -D - --get 'http://127.0.0.1:8080/page' --data-urlencode 'url=%0d%0aSet-Cookie: session=evil'  # 看响应头是否多出 Set-Cookie（响应拆分）"
 
-  - id: crlf_body_injection_feature
+  - id: crlf_header_injection_feature
     method: check
     expect: positive
     url: http://127.0.0.1:8080/page?url=ORIG
     param: url
-    normal_resp: [200, "<html>normal</html>", {}]
+    normal_resp: [200, "<html>normal</html>", {Content-Type: "text/html"}]
     responses:
       "127.0.0.1:8080/page":
         status: 200
         headers:
           Content-Type: "text/html"
+          X-Test: "injected"
         body: |
-          <html><body>X-Test: injected</body></html>
-    evidence_contains: "X-Test: injected"
-    reproduction: "curl -sS -m 8 --get 'http://127.0.0.1:8080/page' --data-urlencode 'url=x%0d%0aX-Test:%20injected%0d%0aHost:%20evil'  # CRLF 注入改响应体，命中「CRLF注入」"
+          <html><body>ok</body></html>
+    evidence_contains: "X-Test"
+    reproduction: "curl -sS -m 8 -D - --get 'http://127.0.0.1:8080/page' --data-urlencode 'url=x%0d%0aX-Test:%20injected'  # 看响应头是否多出 X-Test"
 
   - id: crlf_clean_no_injection
     method: check
     expect: negative
     url: http://127.0.0.1:8080/page?url=ORIG
     param: url
-    normal_resp: [200, "ok", {}]
+    normal_resp: [200, "ok", {Content-Type: "text/html"}]
     responses:
       "127.0.0.1:8080/page":
         status: 200
@@ -55,4 +61,11 @@ cases:
           Content-Type: "text/html"
         body: "ok"
     evidence_contains: ""
-    reproduction: "fixture 复现（离线 mock）：正常响应无 CRLF 特征且与基线零差异 → 期望无任何 finding"
+    reproduction: "fixture 复现（离线 mock）：正常响应、响应头与基线一致 → 期望零 finding"
+
+  # ⚠️ 曾经的 crlf_body_echo_only_no_finding（body 回显 Set-Cookie、响应头干净 → 只允许 Info）
+  #   已从这里移出：本检查器是**双档**模型（positive=必须检出 / negative=必须零检出），
+  #   表达不了"允许 Info 但禁止 Critical/High"这一档 —— 把它标成 negative 会被误判
+  #   「假负例（negative 但检出）」，标成 positive 又等于重新把 body 回显当漏洞（正是本次要消灭的
+  #   错误口径）。该档位由 tests/test_safe_negatives_no_fp.py::test_crlf_body_echo_only_is_not_critical
+  #   断言「severity 不在 Critical/High」，口径守护落在单元测试而非 fixture。

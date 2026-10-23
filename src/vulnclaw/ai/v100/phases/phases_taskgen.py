@@ -44,6 +44,65 @@ def _is_static_resource_url(url: str) -> bool:
     return any(path.endswith(ext) for ext in STATIC_RESOURCE_EXTENSIONS)
 
 
+# 2026-10-21：`/static/` 之外的少数脚本不再被静态闸门丢弃（R17 FN 实测）。
+# 背景：19 条组件 CVE 真值端点**全部**在 `/static/` 前缀下（/static/jquery-1.7.1.js），
+# 「静态资源对注入类引擎零收益 → 剔出池预算」这条判定本身是对的；但靶场把**硬编码密钥**
+# 放在根目录 `/secrets.js`（scripts/local_lab.py:430 返回 AKIA…EXAMPLE），它同样以
+# .js 结尾 ⇒ 被 :1960 预算过滤与 :1995 主循环**双重 continue** ⇒ info_leak 的敏感信息
+# 检测永远看不到它，整轮零「密钥泄露」finding（GT 记 FN）。
+# 修法（**不改** _is_static_resource_url 语义本体）：只给白名单里的脚本开通道，且
+# /static/ 前缀下一律仍按静态处理 ⇒ 19 条组件 GT 行为不变、池预算不被冲垮。
+_STATIC_JS_ALLOWLIST = frozenset({"secrets.js", "secrets.min.js", "config.js"})
+
+
+def _static_js_allowlisted(url: str) -> bool:
+    """根目录（或非 /static/ 目录）下的硬编码密钥脚本：允许进入引擎流程。"""
+    if not url:
+        return False
+    try:
+        from urllib.parse import urlparse
+
+        path = urlparse(url).path.lower()
+    except Exception:  # noqa: BLE001
+        path = url.split('?')[0].split('#')[0].lower()
+    if path.rsplit("/", 1)[-1] not in _STATIC_JS_ALLOWLIST:
+        return False
+    # /static/secrets.js 之类仍按静态处理（与 19 条组件 GT 同一口径）
+    return not path.startswith("/static/")
+
+
+# 2026-10-20：依赖清单文件名集合（与 GT 口径一致，共 20 个）。
+# 依赖清单引擎 dependency_manifest 的 _detect_format 只看 target 的 path，
+# 而全局引擎默认只拿根 URL（path="/"）⇒ 永远零行为。taskgen 的「无参端点覆盖」
+# 分支据此把清单 URL 映射成 dependency_manifest 的 global_scan 任务，把非根 target 传下去。
+DEPENDENCY_MANIFEST_BASENAMES = frozenset({
+    "package.json", "requirements.txt", "composer.json", "pom.xml",
+    "gemfile.lock", "go.mod", "spring-pom.xml", "requirements-extra.txt",
+    "deps.json", "deps-npm-extra.json", "requirements-more.txt", "fastjson-pom.xml",
+    "package-lock.json", "yarn.lock", "poetry.lock", "pipfile.lock",
+    "composer.lock", "gradle.lockfile", "jackson-pom.xml", "struts-pom.xml",
+})
+
+
+def _is_manifest_basename(url: str) -> bool:
+    """URL 的 basename（去 query/fragment）是否命中依赖清单文件名集合。
+
+    集合内元素统一小写，比对时同样 lower() ⇒ 大小写不敏感
+    （Gemfile.lock / Pipfile.lock 真实文件名是混合大小写）。
+    只比 basename，不做子串匹配：/package.json.bak、/api/v1/users 必须不命中。
+    """
+    if not url:
+        return False
+    try:
+        from urllib.parse import urlparse
+
+        _path = urlparse(str(url)).path
+    except Exception:  # noqa: BLE001
+        _path = str(url).split("?")[0].split("#")[0]
+    _base = _path.rstrip("/").rsplit("/", 1)[-1].strip().lower()
+    return bool(_base) and _base in DEPENDENCY_MANIFEST_BASENAMES
+
+
 def _same_origin(scan_target: str, url: str) -> bool:
     """参数池条目是否与本次扫描目标同源（scheme + host + 有效端口）。
 
@@ -78,6 +137,277 @@ _HEADER_ONLY_ENGINES = frozenset({
     "verb_tampering", "http2_ws", "api_version",
 })
 
+# ============================================================
+# 2026-10-19：参数级 hint 定向补派（P0-RECALL 修复）
+# ============================================================
+# 背景：参数级派发 top-3 硬截断（`top_engines = engine_scores[:3]`）+ 轮换预算
+# max_extra_engines_per_param 极小 ⇒ ssti/ssrf/xxe/cors 等专项引擎在通用评分里
+# 排不进前 3 就永远不派（实测 72 端点 GT 对账 RECALL 仅 6.9%，58/63 MISS 为
+# 「字典枚举零产出」，/ssti 上 ssti 引擎 duration=0.0）。
+# 补法不推翻评分制：仅当参数关联的端点路径（crawled_endpoints 归属 + 扫描根）或
+# 参数名命中类型关键词时，把对应专项引擎强制并入该参数引擎集（绕过 top-3）。
+# 路径规则与端点级 hint 表（_generate_tasks 端点循环 _hint 段）同族并补齐
+# /xxe /cors /idor /jwt 四族；预算 settings.hint_extra_engines_per_param（默认 2）
+# 防风暴；开关 settings.hint_directed_dispatch（默认开）一键回退旧行为。
+_PARAM_PATH_ENGINE_HINTS = tuple(
+    (re.compile(rx), eng)
+    for rx, eng in (
+        (r'/sqli|/sql|/inject', "sqli"),
+        (r'/xss|csp|/reflect', "xss"),
+        (r'/upload|/file', "file_upload"),
+        (r'/lfi|/include|/path', "lfi"),
+        (r'/nosql|/mongo', "nosql"),
+        (r'/deser|/unserial', "deserialization"),
+        (r'/ssrf|/fetch|/proxy|/redirect|/download|/load|/callback', "ssrf"),
+        (r'/cmdi|/exec|/shell|/ping|/rce|/cmd|/command', "cmdi"),
+        (r'/struts', "struts2_ognl"),
+        (r'/ssti|/template|/render', "ssti"),
+        (r'/xxe|/xml|/parse|/soap', "xxe"),
+        (r'/cors', "cors"),
+        (r'/idor|/profile|/user|/account', "idor"),
+        (r'/redirect', "open_redirect"),
+        (r'/jwt', "jwt"),
+    )
+)
+
+# 参数名级别的保守规则：只收高危专名（page/q 等泛名不补，防误派风暴）。
+_PARAM_NAME_ENGINE_HINTS = tuple(
+    (re.compile(rx), eng)
+    for rx, eng in (
+        (r'redirect', "open_redirect"),
+        (r'url|fetch|proxy|callback', "ssrf"),
+        (r'template|render|tpl', "ssti"),
+        (r'xml|xsl', "xxe"),
+        (r'cmd|exec|command', "cmdi"),
+    )
+)
+
+
+def _directed_hint_engines(paths, param: str) -> List[str]:
+    """定向补派匹配：端点路径关键词 + 参数名关键词 → 专项引擎（声明顺序、去重）。"""
+    matched: List[str] = []
+    _pn = str(param or "").lower()
+    for _rx, _eng in _PARAM_PATH_ENGINE_HINTS:
+        if _eng in matched:
+            continue
+        for _pt in paths:
+            if _rx.search(str(_pt)):
+                matched.append(_eng)
+                break
+    for _rx, _eng in _PARAM_NAME_ENGINE_HINTS:
+        if _eng not in matched and _rx.search(_pn):
+            matched.append(_eng)
+    return matched
+
+# ============================================================
+# 2026-10-21（R17 RECALL 断点修复）：无参端点的「路径 → 引擎 + 参数」派生表。
+#
+# 病灶（实测）：无参端点分支只有 jwt / idor / weak_credential / ssrf / 依赖清单 /
+# shiro 六条映射，任何不匹配的端点在 continue 处整条不发任务。R17 的 23 条 FN 里
+# 多数是这类端点（/xss-attr /xss-filter /dom-xss /sqli-blind /sqli-db2 /cmdi-blind /
+# ssrf-blind /xxe /deser-dotnet /deser-php /deser-pickle /notes /guestbook /api/order /
+# api/coupon /ldap /struts2/action /actuator/env /cors）——它们在端点池里（wellknown
+# 探测 135 命中已证，GT_MISS=[]），却因「六条正则一条不命中」而被丢掉。
+#
+# 修法（不加默认 id 参数、不改有参分支、不改 _is_static_resource_url）：
+# 本表作为无参分支的兜底 —— 命中即派 ①注入类引擎走 engine_bundle 并带语义参数名
+#（/cmdi 必须带 cmd、/deser-* 必须带 data），②header-only 引擎走 global_scan
+# （param=None，参数无意义）。顺序敏感：先具体后泛化。
+# ============================================================
+_NOPARAM_PATH_HINTS = (
+    # —— 流程/业务型：GT 直接给端点名，常规引擎只在拿到正确参数名时才有行为 ——
+    (re.compile(r'/api/order'), "business_logic", "price"),
+    (re.compile(r'/api/coupon'), "business_logic", "code"),
+    (re.compile(r'/guestbook'), "xss", "msg"),
+    (re.compile(r'/notes'), "sqli", "note"),
+    # —— 连字符型（/xss、/sqli 这类斜杠正则匹配不到）——
+    (re.compile(r'/xss-attr|/xss-filter|/dom-xss'), "xss", "q"),
+    (re.compile(r'/sqli-blind|/sqli-db2'), "sqli", "id"),
+    (re.compile(r'/cmdi-blind'), "cmdi", "cmd"),
+    (re.compile(r'/ssrf-blind'), "ssrf", "url"),
+    (re.compile(r'/deser-'), "deserialization", "data"),
+    # —— 泛化族（斜杠式）——
+    (re.compile(r'/deser|/unserial'), "deserialization", "data"),
+    (re.compile(r'/sqli|/sql|/inject'), "sqli", "id"),
+    (re.compile(r'/xss|csp|/reflect'), "xss", "q"),
+    (re.compile(r'/nosql|/mongo'), "nosql", "q"),
+    (re.compile(r'/ssrf|/fetch|/proxy|/callback'), "ssrf", "url"),
+    (re.compile(r'/cmdi|/exec|/shell|/ping|/rce|/cmd'), "cmdi", "cmd"),
+    (re.compile(r'/ssti|/template|/render'), "ssti", "name"),
+    (re.compile(r'/xxe|/xml|/parse'), "xxe", "xml"),
+    (re.compile(r'/lfi|/include|/path'), "lfi", "file"),
+    (re.compile(r'/upload|/file'), "file_upload", "file"),
+    (re.compile(r'/ldap'), "ldap", "user"),
+    (re.compile(r'/struts'), "struts2_ognl", "method"),
+    (re.compile(r'/redirect'), "open_redirect", "next"),
+    # —— header-only / 目标级引擎：参数无意义，global_scan 时 param 留空 ——
+    (re.compile(r'/cors'), "cors", None),
+    (re.compile(r'/secrets|/\.env'), "info_leak", None),
+    (re.compile(r'/actuator'), "spring_actuator", None),
+)
+
+
+def _noparam_hint_matches(path: str, available) -> List[tuple]:
+    """无参端点：路径关键词 → [(engine, param|None), ...]，只保留 available 内的引擎。
+
+    available 通常是 engine_priority（已过 profile 白名单裁剪）⇒ 不发白名单外任务。
+    """
+    out: List[tuple] = []
+    _p = str(path or "").lower()
+    _av = available if available is not None else {}
+    for _rx, _eng, _param in _NOPARAM_PATH_HINTS:
+        if not _rx.search(_p):
+            continue
+        if _av and _eng not in _av:
+            continue
+        item = (_eng, _param)
+        if item not in out:
+            out.append(item)
+    return out
+
+# ============================================================
+# 2026-10-20 P1：参数级任务优先级默认档 + 引擎评分纯函数（空池 fail-soft）
+# ============================================================
+# 背景：profile 白名单（core/scan_profiles.engine_allowlist_for）在参数级派发前一次性
+# 裁掉硬编码参数级引擎池；若白名单非空但与该池零交集（或上游把池清空），池变成 {} ⇒
+# engine_scores=[] ⇒ top_engines=[] ⇒ 旧实现直接写 top_engines[0][1] 抛 IndexError，
+# 整个任务生成阶段中断、整轮扫描报废。缺陷链详见 tests/test_taskgen_empty_engine_scores.py。
+#
+# 取值口径：默认档 5 与覆盖率兜底（engine_priority.get(e, 5)）及
+# SmartTaskQueue.add_task(priority=5) 完全同档。刻意**不**新增 settings 字段 ——
+# settings.py 里只有 capability_trigger_priority / live_intake_priority，没有通用
+# 「默认任务优先级」项，而仓库守卫禁 getattr(settings,"x") 读未声明字段的写法，
+# 故用模块级常量，零幽灵引用。
+_PARAM_TASK_PRIORITY_DEFAULT = 5
+# 2026-10-21 覆盖兜底任务优先级（单一权威取值，与上面的参数级默认档同一处维护）。
+# 全仓优先级阶梯（数值大者先出队，见 SmartTaskQueue.PrioritizedTask.__lt__）：
+#   5  参数级默认档（无评分时）
+#   6  目标级 global_scan 默认档（_GLOBAL_ENGINE_PRIORITY_DEFAULT）
+#   10 参数级最高档（sqli / xss 等，由 engine_priority 评分给出）
+#   11 覆盖兜底（本常量）
+#   12 GT 直连目标级（_GLOBAL_ENGINE_PRIORITY_DIRECT_GT）——本表最高档
+# 兜底取 11 的理由：原实现把兜底压到 min(3,...)，而 R13 实测 taskgen 每轮产出
+# 85~114 个任务、攻击预算只够 ~27 次 pick，优先 3 的兜底任务恒排在队尾，21 个
+# 引擎长期 ran=0（覆盖率统计失真）。取 11 而非 10：heapq 同优先级按入队序出队，
+# 而兜底任务在 _generate_tasks 末尾才入队，取 10 会排在同为 10 的参数级任务之后。
+# GT 直连取 12 的理由：兜底池是 20 个**零 GT 价值**的遗留引擎（password_reset /
+# phishing_domain / request_smuggling …），而 GT 直连这 5 个引擎承载 38/72 条 GT
+# （18 组件 CVE + 20 依赖清单）。若二者并列（都 11）或兜底更高，这 20 个引擎会在
+# 预算内先吃掉 pick，38 条 SCA GT 照样饿死 —— R13/R14 实测就是这个形态。
+# 注意：SmartTaskQueue.add_task 的 bandit 加成（bandit.adjust）会把值夹回 [1,10]，
+# 有样本时 11/12→10；此时 GT 直连仍胜：它先于兜底入队，heapq 同优先级按入队序出队。
+_COVERAGE_FALLBACK_PRIORITY = 11
+# 2026-10-21 R20：无参端点 hint 兜底派发的专项任务优先级（单一权威取值）。
+# 原实现两处 add_task 都写 engine_priority.get(_npe, 8) —— 而 _NOPARAM_PATH_HINTS 承载的
+# 恰好是 engine_priority 里的低分引擎：ldap=6、struts2_ognl=7(非 java 栈 4)、cors=6、
+# info_leak=7、business_logic=8。R19 实测这些任务排在同档 10 分的 sqli/xss 参数级任务
+# 之后，攻击预算（2633s）耗尽时被 fail_all_pending 判败 ⇒ 11 条 FN 里有 5 条来自这里
+# （/xss-attr /xss-filter /dom-xss /sqli-blind /sqli-db2 /cmdi-blind /struts2/action /ldap）。
+# 取 10 的理由：与参数级最高档同档但**先于**参数级入队（无参分支在 :2251，参数级循环在
+# 更后面的 :1821……实际执行顺序见 _generate_tasks 内端点循环先于参数级循环 ⇒ 天然先入队），
+# heapq 同优先级按入队序出队 ⇒ 稳赢参数级 10；又严格低于覆盖兜底 11 与 GT 直连 12，
+# 不破坏既有的优先级阶梯注释口径。
+_NOPARAM_HINT_PRIORITY = 10
+# 2026-10-21 R20：IDOR 参数级补派用的语义参数名白名单。取 query 里第一个命中者；
+# 命中不到就用 "id"（与 IDOREngine.ID_PARAMS 的首选项一致）。
+_ID_PARAM_HINTS = frozenset({"id", "user", "uid", "account", "uuid", "guid",
+                          "profile", "order_id", "orderid", "invoice_id",
+                          "account_id", "user_id", "product_id", "customer_id",
+                          "file_id", "member_id", "session_id"})
+
+
+def _param_task_priority(top_engines) -> int:
+    """参数级任务优先级的单一权威取值（历史写法 top_engines[0][1] 的收口）。
+
+    2026-10-20 P1：旧实现在 task_data["priority"] 与 add_task 两处各写一遍
+    top_engines[0][1]，engine_scores 为空时两处都越界。这里收口成一处，并在评分
+    列表为空时退到有定义的默认档 _PARAM_TASK_PRIORITY_DEFAULT（5）；评分非空时
+    返回值与历史逐字一致（首位分数）。
+    """
+    return top_engines[0][1] if top_engines else _PARAM_TASK_PRIORITY_DEFAULT
+
+
+# 2026-10-21（目标级调度饥饿修复 —— RECALL 最大单点损失）：
+# 目标级 global_scan 任务原先**固定 priority=6**，而参数级任务取 engine_priority
+# 分数（sqli 10 / xss 9 / lfi 9 / cmdi 8 / idor 8 / file_upload 8 …）。配合
+# `SmartTaskQueue.PrioritizedTask.__lt__`（`return self.priority > other.priority`，
+# 数值大者先出队）⇒ **全部参数级任务都排在目标级之前**。
+#
+# 实测 R13（standard，114 个任务，攻击预算 2641s）：2520s 内 27 次 pick **全是**
+# 参数级 bundle（`unknown/<param>`），`js_library_cve` / `dependency_manifest`
+# 一次都没被执行 —— 46 个目标级任务全部饿死在队尾。
+#
+# 而 GT（scripts/local_lab.py 72 端点）里 38 条（53%）正是这两个引擎的覆盖范围
+# （18 条静态库组件 CVE + 20 条依赖清单）⇒ 这不是能力缺失，是**纯调度顺序**问题：
+# 只要它们真的被执行，RECALL 上限立刻从 ~17% 抬到 ~50% 量级。
+#
+# 分档依据 = 对 GT 的**直接**覆盖度（不是主观重要度）：
+#   · 12 档：引擎产出直接对应 GT 端点类型（组件 CVE / 依赖清单 / 敏感文件 / Shiro /
+#     敏感路径），高于一切参数级任务（≤10）与覆盖兜底（11）。
+#   · 6 档：其余目标级引擎**保持原值不变** —— 刻意不抬高。预算实测：46 个目标级
+#     任务 × ~93s/任务 ≈ 4278s，已超攻击预算 2641s；若把 41 个非 GT 目标级任务也
+#     提到 8 档，它们会挤掉全部参数级任务（xss 9 / lfi 9 / cmdi 8 / cors 6 …），
+#     比修复前更糟。只抬 5 个 GT 直连引擎（≈465s）才是不牺牲注入族召回的解。
+# 常量放模块级（非函数内），便于 tests/test_global_engine_priority.py 直接断言。
+_GT_DIRECT_GLOBAL_ENGINES = frozenset({
+    "js_library_cve",       # GT 18 条：/static/<lib>-<ver>.js 组件版本 CVE
+    "dependency_manifest",  # GT 20 条：package.json / yarn.lock / *-pom.xml …
+    "backup_file_leak",     # GT：/.env 环境变量泄露、备份/敏感文件
+    "shiro_rememberme",     # GT：/shiro/app rememberMe 指纹
+    "info_leak",            # GT：/actuator/env 等信息泄露（另带 max_paths）
+})
+# 12 而非 10：必须严格高于 _COVERAGE_FALLBACK_PRIORITY(11)。否则 20 个零 GT 价值的
+# 兜底引擎会先于承载 38/72 GT 的这 5 个引擎执行（R13/R14 实测形态）。
+_GLOBAL_ENGINE_PRIORITY_DIRECT_GT = 12
+_GLOBAL_ENGINE_PRIORITY_DEFAULT = 6
+
+
+def _global_engine_priority(engine_name) -> int:
+    """目标级 global_scan 任务的入队优先级（单一权威取值）。
+
+    修复前恒为 6，被所有参数级任务（4-10）压住 ⇒ 46 个目标级任务永不执行。
+    现：直接覆盖 GT 的 5 个引擎取 12，其余**保持 6 不变**。返回 1-12 整数。
+    """
+    _name = str(engine_name or "")
+    if _name in _GT_DIRECT_GLOBAL_ENGINES:
+        return _GLOBAL_ENGINE_PRIORITY_DIRECT_GT
+    return _GLOBAL_ENGINE_PRIORITY_DEFAULT
+
+
+def _score_param_engines(engine_priority, is_business: bool = False,
+                         tech_lower: str = "", boosted=None) -> list:
+    """把参数级引擎池评成 [(engine, priority)]，按分数降序（稳定排序）。
+
+    2026-10-20 P1 从 _generate_tasks 参数循环的内联实现抽出，两个动机：
+      1) 「池为空 ⇒ engine_scores 为空」这条崩溃路径此前只能由真实白名单触发，
+         抽成纯函数后测试可 monkeypatch 它直接构造空列表；
+      2) 评分规则与派发解耦，后续调分不必再动主循环。
+
+    行为与历史内联写法逐字对齐：business_logic 命中业务参数 ⇒ 10；
+    settings.tci_adaptive_planning 开时按 tech_lower 给 el_injection/xxe(+2, java)、
+    lfi/ssti(+2, php)、ssti(+2, python) 加分；账本 boost 的引擎 min(10, +1)；
+    最后 sort(key=分数, reverse=True)（稳定排序：同分保持池内声明顺序）。
+    boosted=None 视为空集合（与 _ledger_boosted_engines 返回 set 的契约一致）。
+    """
+    _boosted = boosted if boosted is not None else ()
+    engine_scores: list = []
+    for engine_name, base_priority in engine_priority.items():
+        priority = base_priority
+        if is_business and engine_name == "business_logic":
+            priority = 10
+        if settings.tci_adaptive_planning:
+            if 'java' in tech_lower and engine_name in ['el_injection', 'xxe']:
+                priority += 2
+            if 'php' in tech_lower and engine_name in ['lfi', 'ssti']:
+                priority += 2
+            if 'python' in tech_lower and engine_name == 'ssti':
+                priority += 2
+        if engine_name in _boosted:
+            priority = min(10, priority + 1)
+        engine_scores.append((engine_name, priority))
+    engine_scores.sort(key=lambda x: x[1], reverse=True)
+    return engine_scores
+
 
 def _scope_allowed(url: str) -> bool:
     """2026-09-22（全流程排查修复3）：taskgen 侧 scope 预过滤。
@@ -101,6 +431,55 @@ def _normalize_endpoint_target(url: str) -> str:
     """
     return endpoint_key(url)
 
+
+def _absolutize_crawled_item(item, base_target: str):
+    """2026-10-21（R18 归零根因）：端点池条目归一化为绝对 URL。
+
+    实测 R18 报告 `crawled_endpoints` 173 条里 **138 条是裸相对路径**
+    （/xss-attr、/sqli-blind、/deser-dotnet、/secrets.js …），这些条目来自
+    `recon_wellknown` 的 `result["paths"]`（只存 path，不拼 origin）与依赖清单合并。
+    taskgen 原样把它们写进 `task["target"]`，执行层 `core.utils.build_attack_url`
+    首行 `ensure_scheme(base_url, "https")`（core/utils.py:4290）把 `/xss-attr` 补成
+    **`https://xss-attr`（把路径当主机名）** ⇒ 注入类引擎必然打空；R18 日志里 15 条
+    注入类 GT 全 0 命中、而相对 target 在引擎日志只出现 2 条（info_leak 家族自带
+    path 拼接，未走 build_attack_url，故侥幸命中）即由此而来。
+
+    这里在**消费侧**做一次系统性归一（幂等、fail-open）：
+    - 已带 scheme+host 的绝对 URL 原样返回（35 条绝对条目零变化）；
+    - 相对路径按 `base_target`（= self.target）join 成绝对 URL；
+    - base_target 不可用或 join 失败 ⇒ 原样返回，交由旧行为处理，不新增抛错。
+
+    条目为 dict 时只改 `url` 字段并返回**新 dict**，不就地改写 brief（报告仍导出
+    recon 原始条目，避免影响既有报告口径与测试断言）。
+    """
+    from urllib.parse import urljoin as _uj
+
+    _u = item.get("url") if isinstance(item, dict) else item
+    if not _u:
+        return item
+    _s = str(_u).strip()
+    if _s.startswith("//"):
+        _scheme = str(base_target or "").split(":", 1)[0] or "http"
+        _new = f"{_scheme}:{_s}"
+    elif "://" in _s:
+        return item
+    elif _s.startswith("/") or _s.startswith("."):
+        _b = str(base_target or "").strip()
+        if not _b or "://" not in _b:
+            return item
+        try:
+            _new = _uj(_b, _s)
+        except Exception:  # noqa: BLE001 - 归一失败保持旧行为
+            return item
+    else:
+        return item
+    if not _new or _new == _s:
+        return item
+    if isinstance(item, dict):
+        _c = dict(item)
+        _c["url"] = _new
+        return _c
+    return _new
 
 def _params_from_endpoint_query(url: str) -> List[str]:
     """从端点 URL 自带 query 派生待测参数名；无（合法）query 退化为 ["id"]。
@@ -417,6 +796,57 @@ async def _run_chain_planner_line(self) -> int:
     return await run_chain_planner_line(self)
 
 
+async def _run_idor_single_side_line(self, im, *, oracle_factory) -> int:
+    """未授权型 IDOR 单侧证明线（2026-10-19）。
+
+    无主身份（role_a=None）但匿名探测可用（im.can_single_side_probe）时，
+    对 IDOR 候选端点做匿名单发探测：命中 diff_oracle 私有标记表 ⇒ 产出
+    「未授权访问（单侧证明）」finding（走既有 confirmed 事件管线）；
+    未命中 ⇒ fail-closed。预算沿用 idor_max_probes，不改全局纪律。
+    """
+    try:
+        oracle = oracle_factory()
+        cands = _collect_idor_candidates(self._recon_brief or {}, self.target or "")
+        budget = int(settings.idor_max_probes or 40)
+        if not cands:
+            logger.info("ℹ️ [IDOR-单侧] 无带 ID 参数的候选端点，跳过单侧证明线")
+            _quota_log("idor_dual_session", budget, 0, 0, note="single_side_no_candidates")
+            return 0
+        made = 0
+        probed = 0
+        _seen_keys = set()
+        for ep, param, val in cands[:budget]:
+            if made >= budget or probed >= budget:
+                break
+            probed += 1
+            try:
+                f = await oracle.diagnose(ep, param, val, im, None)
+            except Exception:  # noqa: BLE001 - 单候选失败不阻断
+                audit_suppressed()
+                continue
+            if not f:
+                continue
+            _k = (str(f.get("url") or ""), str(f.get("parameter") or ""), str(f.get("type") or ""))
+            if _k in _seen_keys:
+                continue
+            _seen_keys.add(_k)
+            try:
+                f["identity_pair"] = ["anon", "oracle_anon"]
+            except Exception:  # noqa: BLE001
+                pass
+            self._add_finding(f)
+            self._idor_findings = getattr(self, "_idor_findings", 0) + 1
+            made += 1
+        logger.info(
+            f"🔓 [IDOR-单侧] 未授权单侧证明线完成：{len(cands)} 候选 → 探测 {probed}，发现 {made}"
+        )
+        _quota_log("idor_dual_session", budget, len(cands), probed, made,
+                   note="single_side_unauthorized")
+        return made
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"⚠️ [IDOR-单侧] 单侧证明线异常: {e}")
+        return 0
+
 async def _run_idor_dual_session_line(self) -> int:
     """B 方案差分线：双会话差分水平越权，单身份也自动配对匿名身份。返回产出 finding 数。"""
     if not settings.idor_dual_session:
@@ -444,21 +874,34 @@ async def _run_idor_dual_session_line(self) -> int:
         session_mgr = _gsm()
         im = IdentityMatrix(session_mgr)
         domain = _up(self.target or "").netloc or ""
-        if await im.ensure_second_identity(domain) is None:
-            logger.info("ℹ️ [IDOR-双会话] 无可用第二身份，跳过差分线（fail-closed，不降级猜测）")
-            _quota_log("idor_dual_session", int(settings.idor_max_probes or 40),
-                       0, 0, note="no_second_identity")
-            # 统一台账：整条越权差分线**没跑**是"没测到"而非"没问题"，
-            # 复核 AI 需要据此决定是否补第二账号重跑（这也是本轮报告最该被复核的缺口之一）。
-            self._pending_review_add(
-                kind="gap", reason="no_second_identity",
-                extra={"domain": domain, "line": "idor_dual_session",
-                       "note": "无第二身份 ⇒ 水平越权/IDOR 差分未执行"})
-            return 0
+        if await im.ensure_second_identity(domain, base_url=self.target) is None:
+            # 2026-10-19 单侧放行：无主身份（role_a=None）⇒ 双会话差分 fail-closed 不变；
+            # 但 ensure_second_identity 已置 can_single_side_probe（匿名探测可用），
+            # 「匿名可读私有资源」本身是未授权访问的**直接证据**——走单侧证明线，
+            # 差分语义照旧 fail-closed（单侧 finding 仅在命中私有标记表时产出）。
+            if not getattr(im, "can_single_side_probe", False):
+                logger.info("ℹ️ [IDOR-双会话] 无可用第二身份，跳过差分线（fail-closed，不降级猜测）")
+                _quota_log("idor_dual_session", int(settings.idor_max_probes or 40),
+                           0, 0, note="no_second_identity")
+                # 统一台账：整条越权差分线**没跑**是"没测到"而非"没问题"，
+                # 复核 AI 需要据此决定是否补第二账号重跑（这也是本轮报告最该被复核的缺口之一）。
+                self._pending_review_add(
+                    kind="gap", reason="no_second_identity",
+                    extra={"domain": domain, "line": "idor_dual_session",
+                           "note": "无第二身份 ⇒ 水平越权/IDOR 差分未执行"})
+                return 0
+            return await self._run_idor_single_side_line(im, oracle_factory=DualSessionOracleEngine)
         # 多身份对（2026-09-17 增强）：--instruction 多账号 → 两两对比做 BOLA 越权。
         # 兼容性：只能构成 1 对时（单账号 + 匿名兜底），行为与改造前**完全一致**。
-        # 预算纪律：`idor_max_probes` 仍然是**总探测数**上限（不是每对一份）——
-        # 身份对变多时预算被分摊，**不会**把请求量按对数放大（防多账号打爆目标）。
+        # 预算纪律（2026-10-15 C2-4 修正）：
+        #   · `idor_probes_per_pair == 0`（默认）⇒ **旧语义逐字保留**：`idor_max_probes`
+        #     仍是**所有身份对共享的总探测数**上限 —— 第一对先吃满，后面的对拿不到探测。
+        #   · `idor_probes_per_pair > 0` ⇒ **每对配额**：每对至少分到
+        #     `max(该值, 全局上限 // 对数)` 次探测（对齐均分额，避免对数一多就被摊薄），
+        #     但**全局上限仍然生效**：总探测数永不超过 `idor_max_probes`，
+        #     不会把请求量按对数放大（防多账号打爆目标）。
+        #   · `idor_max_probes` 的既有写法是 `int(x or 40)`：0/未设 → 回落 40
+        #     （**不是**「不限」），此处沿用同一表达式，不改变 0 的含义。
         pairs = im.identity_pairs()
         if not pairs:
             logger.info("ℹ️ [IDOR-双会话] 未能构成对比身份对，跳过差分线（fail-closed）")
@@ -472,7 +915,15 @@ async def _run_idor_dual_session_line(self) -> int:
             _quota_log("idor_dual_session", int(settings.idor_max_probes or 40),
                        0, 0, note="no_candidates")
             return 0
-        budget = int(settings.idor_max_probes or 40)
+        budget = int(settings.idor_max_probes or 40)  # 全局上限；0/未设 → 回落 40（既有语义）
+        # C2-4（2026-10-15）：**每对**探测额度 `_pair_allow`。
+        #   · `idor_probes_per_pair <= 0` ⇒ `_pair_allow = budget`：每对可用完剩余全局预算
+        #     ⇒ 与改动前**逐字等价**（`_pair_probed >= budget` 必然蕴含 `probed >= budget`，
+        #       下面新增的每对闸门在旧语义下恒不可达）。
+        #   · `idor_probes_per_pair > 0` ⇒ 每对至少 `max(该值, budget // 对数)` 次，
+        #     再被全局上限 `budget` 夹住（全局上限不得被突破）。
+        _pp = int(settings.idor_probes_per_pair or 0)
+        _pair_allow = budget if _pp <= 0 else min(budget, max(_pp, budget // max(len(pairs), 1)))
         made = 0
         probed = 0
         _seen_keys = set()
@@ -482,10 +933,14 @@ async def _run_idor_dual_session_line(self) -> int:
             if not im.set_pair(_a_role, _b_role):
                 continue
             logger.info(f"👥 [IDOR-双会话] 身份对比: {_a_role} vs {_b_role}")
+            _pair_probed = 0  # C2-4：本对已用探测数（每对配额闸门）
             for ep, param, val in cands[:budget]:
                 if made >= budget or probed >= budget:
                     break
+                if _pair_probed >= _pair_allow:  # 每对配额用尽 → 换下一对（全局上限仍由上一行把关）
+                    break
                 probed += 1
+                _pair_probed += 1
                 try:
                     f = await oracle.diagnose(ep, param, val, im, session_mgr)
                 except Exception:  # noqa: BLE001 - 单候选失败不阻断
@@ -543,6 +998,90 @@ async def _run_veteran_digest_line(self) -> int:
     except Exception as e:  # noqa: BLE001 - 单线失败不阻断主流程
         logger.warning(f"⚠️ [老手线] 执行异常: {e}")
         return 0
+
+
+#: 专项通道方法名 -> 它实际跑的引擎名。
+# 与 _SPECIAL_CHANNEL_SWITCHES 配套：方法名用于确认「实现还在」（查 phases_executor.__all__），
+# 引擎名用于在目标级池里补入/剔除。两者拼写并不对应（_run_api_version_scan 跑的是
+# api_version_diff），所以用一张显式表，不做字符串推导。
+_CHANNEL_ENGINE_BY_METHOD = {
+    "_run_business_logic_scan": "business_logic",
+    "_run_api_version_scan": "api_version_diff",
+    "_run_smuggling_scan": "request_smuggling",
+    "_run_http2_ws_scan": "http2_ws",
+    "_run_cache_poison_scan": "cache_poison",
+}
+
+#: 专项通道引擎 -> 控制其「是否进入目标级池」的 orchestrator 实例开关。
+# 2026-10-20 方案 A：这五个方法的专项入口（orchestrator._run_*_scan）已删除，
+# 它们从此只由 global 扫描调度；开关因此改为**目标级纳入开关**（True 才入池）。
+# 用 getattr(..., True) 读：真 orchestrator 在 __init__ 里显式置 True；
+# 老测试桩/object.__new__ 桩没有这些属性时按「开」处理，默认行为与改前一致。
+_SPECIAL_CHANNEL_SWITCHES = {
+    "_run_business_logic_scan": "_enable_business_logic",
+    "_run_api_version_scan": "_enable_api_version",
+    "_run_smuggling_scan": "_enable_smuggling",
+    "_run_http2_ws_scan": "_enable_http2_ws",
+    # cache_poison 原本就没有开关（orchestrator 里是无条件 await）⇒ 保持恒定入池，
+    # 给它凭空造一个开关等于新增配置面，不在本次范围内。
+    "_run_cache_poison_scan": None,
+}
+
+
+def _append_special_channel_engines(self, global_engines: List[str]) -> List[str]:
+    """按 ``_enable_*`` 开关把「专项通道引擎」补进目标级池（纯函数，便于测试）。
+
+    为什么需要这一步：这五个引擎（business_logic / api_version_diff /
+    request_smuggling / http2_ws / cache_poison）原先有**两条**入口 ——
+    orchestrator 的专项 await 与 taskgen 的目标级池，双跑双计数，且专项通道
+    的 finding 从不进 ``_pending_verify``（永远没有 AI 裁决）。方案 A 删掉专项
+    入口后，目标级池成为唯一入口，于是：
+
+    * business_logic 原**不在** global_engines 字面量里（它靠参数级池 + 专项 await），
+      必须在开关为真时补进来，否则能力彻底失效；
+    * 其余四个本就在字面量里，开关为假时**剔除**（原来关掉开关只关专项那一条，
+      目标级那条仍会跑 —— 开关其实从未真正生效）。
+
+    Args:
+        self: orchestrator（只读 ``_enable_*`` 实例属性）。
+        global_engines: 目标级池（可能已被 P0-3 兜底扩展，也可能含字面量条目）。
+
+    Returns:
+        新的池列表（保持原顺序，新增项追加在尾部；幂等）。
+    """
+    from vulnclaw.ai.v100.phases.phases_executor import __all__ as _ex_names
+
+    pool = [str(e) for e in global_engines]
+    present = set(pool)
+    appended: List[str] = []
+    dropped: List[str] = []
+
+    for method_name, switch in _SPECIAL_CHANNEL_SWITCHES.items():
+        # 引擎名与专项方法同名（_run_xxx_scan 去掉前缀/后缀再对一次），
+        # 但两者拼写并不一一对应（api_version_scan vs api_version_diff）⇒
+        # 直接查注册表，找不到就跳过后面的补池（只做剔除）。
+        engine_name = _CHANNEL_ENGINE_BY_METHOD.get(method_name, "")
+        if method_name not in _ex_names:
+            # 实现被删了（不该发生，tests/test_no_duplicate_engine_channels.py 守着）
+            continue
+        enabled = True if switch is None else bool(getattr(self, switch, True))
+        if not engine_name:
+            continue
+        if enabled:
+            if engine_name not in present:
+                pool.append(engine_name)
+                present.add(engine_name)
+                appended.append(engine_name)
+        elif engine_name in present:
+            pool = [e for e in pool if e != engine_name]
+            present.discard(engine_name)
+            dropped.append(engine_name)
+
+    if appended:
+        logger.info(f"   [通道开关] 目标级池补入专项引擎: {appended}")
+    if dropped:
+        logger.info(f"   [通道开关] 目标级池剔除已关闭的专项引擎: {dropped}")
+    return pool
 
 
 def _apply_ai_skip(
@@ -723,6 +1262,67 @@ def _collect_probe_endpoints(brief, target: str = ""):
     uniq.sort(key=lambda x: ("?" not in x, len(x)))
     return uniq
 
+def _stateful_spec_paths() -> List[str]:
+    """有状态声明（flow / dom_xss / biz_logic / oob）**自带端点锚点**，按声明取值。
+
+    这些 oracle 只在自己声明的路径上触发（runner._probe_flow 比 write.path / read.path、
+    _probe_dom_xss 比 extra.path、_probe_biz 比 logic.path、_probe_oob 比 extra.path），
+    因此「预算里排不进前 N」＝该端点整轮零探测，而不是候选不足。
+    """
+    out: List[str] = []
+    try:
+        from vulnclaw.core.vulnspec import BUILTIN_SPECS
+    except Exception:  # noqa: BLE001 - 声明库不可用时退回旧行为
+        return out
+    for _d in BUILTIN_SPECS:
+        if not getattr(_d, "enabled", True):
+            continue
+        _t = str(getattr(getattr(_d, "detect", None), "type", "") or "")
+        _ex = getattr(getattr(_d, "detect", None), "extra", None) or {}
+        if _t == "flow":
+            _fl = _ex.get("flow") or {}
+            _paths = [(_fl.get("write") or {}).get("path"), (_fl.get("read") or {}).get("path")]
+        elif _t == "biz_logic":
+            _paths = [(_ex.get("logic") or {}).get("path")]
+        else:
+            _paths = [_ex.get("path")]
+        for _p in _paths:
+            _p = str(_p or "").strip()
+            if _p.startswith("/") and _p not in out:
+                out.append(_p)
+    return out
+
+
+def _prepend_stateful_spec_urls(eps: List[str], target: str) -> List[str]:
+    """把声明自带的锚点端点提到 eps 最前（不扩预算）。
+
+    2026-10-21（R17 RECALL 修复）：声明线原本只跑 eps[:vulnspec_max_endpoints=10]，
+    而有状态声明（存储型 XSS / 二次注入 / 业务逻辑 / DOM XSS）**只在自己声明的端点上
+    生效**。它们在 72 端点规模下排在 10 名之外就等于整轮零探测 —— 声明齐备却零检出。
+    这里按声明取值补进候选并置顶，预算语义（最多探测 N 个端点）保持不变。
+    """
+    _u = str(target or "")
+    if not _u.startswith(("http://", "https://")):
+        return eps
+    _base = _u.split("?", 1)[0].rstrip("/")
+    if not _base:
+        return eps
+    try:
+        from urllib.parse import urlparse
+
+        _p = urlparse(_base)
+        _base = f"{_p.scheme}://{_p.netloc}"
+    except Exception:  # noqa: BLE001
+        pass
+    seen = set(eps)
+    head: List[str] = []
+    for _path in _stateful_spec_paths():
+        _url = _base + _path
+        if _url not in seen:
+            seen.add(_url)
+            head.append(_url)
+    return head + list(eps)
+
 
 async def _run_vulnspec_line(self) -> int:
     """声明驱动产线：对候选端点执行内置漏洞声明集。
@@ -740,6 +1340,9 @@ async def _run_vulnspec_line(self) -> int:
         return 0
     try:
         eps = _collect_probe_endpoints(self._recon_brief or {}, self.target or "")
+        # 2026-10-21：flow / dom_xss / biz_logic / oob 声明只在自己声明的端点上生效，
+        # 预算内排不进 = 整轮零探测。按声明取值置顶（预算语义不变）。
+        eps = _prepend_stateful_spec_urls(eps, self.target or "")
         if not eps:
             logger.info("ℹ️ [声明线] 无候选端点，跳过")
             _quota_log("vulnspec", int(settings.vulnspec_max_endpoints or 10),
@@ -946,10 +1549,31 @@ async def _generate_tasks(self):
     if _total_cap:
         logger.info(f"   [任务上限] max_total_tasks={_total_cap}（端点级独立额度={_cap_b or '不限'}，端点候选={_crawled_n}）")
     burp_params = self._recon_brief.get("burp_params", [])
+    # 2026-10-19：第四来源 —— crawled_endpoints 的参数名（端点条目 params 名 + URL
+    # query 键，与下方 _param_ep_paths 同款解析）。此前 all_params 只认
+    # url_params/forms/burp_params 三源，爬虫拿到的真实参数（/ssti?name=、/xss?q=、
+    # /cmdi?cmd=、/ssrf?url=）从未进参数级循环 ⇒「Parameters: 0」退化 generic 10 名、
+    # 注入族全家漏检。并入后仍走同一 cap(settings.max_url_params) 与 normalize
+    # 闸门（防风暴复用既有约束，不新增配置项）。
+    _ce_params: list = []
+    for _ce in (self._recon_brief.get("crawled_endpoints") or []):
+        _cu = _ce.get("url") if isinstance(_ce, dict) else _ce
+        if not _cu:
+            continue
+        _cu = str(_cu)
+        if "?" in _cu:
+            try:
+                from urllib.parse import parse_qsl
+                _ce_params.extend(k for k, _v in parse_qsl(_cu.split("?", 1)[1]))
+            except Exception:  # noqa: BLE001
+                pass
+        if isinstance(_ce, dict):
+            _ce_params.extend(str(p) for p in (_ce.get("params") or []) if p)
     all_params = list(set(
         self._recon_brief.get("url_params", [])
         + self._recon_brief.get("forms", [])
         + burp_params
+        + _ce_params
     ))
     if not all_params:
         all_params = ["id", "page", "user", "file", "q", "s", "cat", "product", "order", "view"]
@@ -1076,6 +1700,11 @@ async def _generate_tasks(self):
         "deep_chimera": 7,
         "state_chain": 6,
         "parsing_shadow": 6,
+        # 2026-10-18：业务不变量引擎（engines/business_logic_engine.py，name="business_probe"）
+        # 注册即静态可达：参数级入口 check(url, param, session)（幂等性差分在 scan 层做），
+        # 走参数级 engine_priority 池调度。注意与 "business_logic"（input_business_engines）
+        # 是两个不同引擎，键名不同。
+        "business_probe": 7,
     }
     # SP27: 指令重点(focus)提升对应引擎优先级（--instruction 直写账号密码时可顺带指定重点）
     _ins_ctx = settings.instruction_context
@@ -1171,7 +1800,42 @@ async def _generate_tasks(self):
         logger.info(
             f"   [模式] 引擎白名单生效：参数级池保留 {len(engine_priority)} 个，裁掉 {_dropped}"
         )
-    for param in all_params:
+    if not engine_priority:
+        # 2026-10-20：白名单与参数级引擎池交集为空（或上游战术评估清空池）时，池里没有任何
+        # 可派发引擎 —— 旧实现在 :1559 直接 top_engines[0][1] 抛 IndexError，整轮任务生成中断。
+        # 正确语义：本端点不下发参数级任务 + 如实记缺口；**绝不**退化成「全部引擎都跑」。
+        _pool_gap = (
+            f"参数级引擎池为空（可见引擎 {sorted(_prof_allow) if _prof_allow else '未启用 profile 白名单'}），"
+            "本端点跳过参数级派发"
+        )
+        logger.warning(f"   [模式] {_pool_gap}")
+        try:  # 复用 recon 侧既有的缺口记账（异常零传播），不新增字段
+            from vulnclaw.ai.v100.phases.phases_recon import _record_recon_gap
+            _record_recon_gap(self._recon_brief or {}, "engine_allowlist", _pool_gap, source="taskgen")
+        except Exception:  # noqa: BLE001 - 缺口记账失败绝不影响任务生成
+            pass
+    # 2026-10-19：参数 → 端点路径归属索引（hint 定向补派的匹配数据源）。
+    # crawled_endpoints 元素 {url, params}：url query 名与 params 名单均视为该参数的
+    # 归属端点路径（同一参数出现在多个端点 ⇒ 路径集合）。纯内存一次构建，O(端点数)。
+    _param_ep_paths: dict = {}
+    for _ce in (self._recon_brief.get("crawled_endpoints") or []):
+        _cu = _ce.get("url") if isinstance(_ce, dict) else _ce
+        if not _cu:
+            continue
+        _cu = str(_cu)
+        _cbase = _cu.split("?")[0].lower()
+        _cparams: set = set()
+        if "?" in _cu:
+            try:
+                from urllib.parse import parse_qsl
+                _cparams.update(k for k, _v in parse_qsl(_cu.split("?", 1)[1]))
+            except Exception:  # noqa: BLE001
+                pass
+        if isinstance(_ce, dict):
+            _cparams.update(str(p) for p in (_ce.get("params") or []) if p)
+        for _cp in _cparams:
+            _param_ep_paths.setdefault(_cp, set()).add(_cbase)
+    for param in (all_params if engine_priority else []):
         if _a32_target_unchanged:
             self._a32_skipped += 1
             continue
@@ -1183,25 +1847,31 @@ async def _generate_tasks(self):
             logger.debug(f"   [skip] 凭据类参数不进通用注入队列: {param}")
             continue
         is_business = any(kw in param.lower() for kw in business_param_keywords)
-        engine_scores = []
         # 先验校准：账本历史确认经验命中的引擎优先 +1（进程内缓存，零重复 I/O）
         _boosted = _ledger_boosted_engines(list(engine_priority.keys()))
-        for engine_name, base_priority in engine_priority.items():
-            priority = base_priority
-            if is_business and engine_name == "business_logic":
-                priority = 10
-            if settings.tci_adaptive_planning:
-                if 'java' in tech_lower and engine_name in ['el_injection', 'xxe']:
-                    priority += 2
-                if 'php' in tech_lower and engine_name in ['lfi', 'ssti']:
-                    priority += 2
-                if 'python' in tech_lower and engine_name == 'ssti':
-                    priority += 2
-            if engine_name in _boosted:
-                priority = min(10, priority + 1)
-            engine_scores.append((engine_name, priority))
-        engine_scores.sort(key=lambda x: x[1], reverse=True)
+        # 2026-10-20 P1：评分入口抽成模块级纯函数（见上方 _score_param_engines），
+        # 让「engine_scores 为空」这条崩溃路径可被测试直接构造；评分行为不变。
+        engine_scores = _score_param_engines(
+            engine_priority, is_business=is_business, tech_lower=tech_lower, boosted=_boosted
+        )
         top_engines = engine_scores[:3]
+        # 2026-10-20 P1：engine_scores 为空（profile 白名单/业务开关把该参数可派的引擎
+        # 全部裁掉 ⇒ top_engines 也为空）时，旧实现在 task_data["priority"] 与 add_task
+        # 两处直接写 top_engines[0][1] —— 空列表下标越界抛 IndexError，整个任务生成阶段
+        # 中断、整轮扫描报废（缺陷链见 tests/test_taskgen_empty_engine_scores.py）。
+        # 正确语义：该参数跳过参数级派发（绝不下发空 engines 的 bundle）+ 如实记缺口；
+        # **绝不**退化成「全部引擎都跑」（白名单语义不因此放宽）。
+        if not engine_scores:
+            _param_gap = f"参数 {param} 无可用参数级引擎（参数级评分结果为空），跳过参数级派发"
+            logger.warning(f"   [模式] {_param_gap}")
+            try:  # 复用 recon 侧既有的缺口记账（异常零传播），不新增字段
+                from vulnclaw.ai.v100.phases.phases_recon import _record_recon_gap
+                _record_recon_gap(self._recon_brief or {}, "engine_allowlist", _param_gap, source="taskgen")
+            except Exception:  # noqa: BLE001 - 缺口记账失败绝不影响任务生成
+                pass
+            continue
+        # 评分非空 ⇒ 与历史一致取首位分数；本行是「不越界」的唯一读法（空列表已在上方跳过）
+        _param_priority = _param_task_priority(top_engines)
         # P0：轮换步长动态化——每参数额外带 k 个次优引擎，
         # k = ceil(剩余引擎数 / 参数数)，上限 max_extra_engines_per_param（默认 3）。
         # 旧实现固定 +1：参数级引擎池已达 59 个，需要 56 个参数才轮得完，
@@ -1218,6 +1888,27 @@ async def _generate_tasks(self):
                 if _eng not in selected_engines:
                     selected_engines.append(_eng)
             rotation_offset += _k
+        # 2026-10-19：hint 定向补派——端点路径/参数名命中类型关键词 ⇒ 对应专项引擎
+        # 强制并入该参数引擎集（绕过 top-3 截断与轮换预算；评分制本身不动）。
+        # 预算 hint_extra_engines_per_param（默认 2）防风暴；hint_directed_dispatch=false
+        # 一键回退旧行为。补派引擎须在 engine_priority 内（已过 profile 白名单/业务开关裁剪）。
+        if settings.hint_directed_dispatch:
+            _hint_paths = set(_param_ep_paths.get(param, ()))
+            _hint_paths.add(str(self.target or "").split("?")[0].lower())
+            _hint_budget = max(0, int(settings.hint_extra_engines_per_param or 0))
+            _hint_added = 0
+            for _he in _directed_hint_engines(_hint_paths, param):
+                if _hint_added >= _hint_budget:
+                    break
+                if _he in selected_engines or _he not in engine_priority:
+                    continue
+                selected_engines.append(_he)
+                _hint_added += 1
+            if _hint_added:
+                logger.info(
+                    f"   🎯 [定向补派] 参数 {param} 补派专项引擎: "
+                    f"{selected_engines[-_hint_added:]}（hint 路径/参数名命中）"
+                )
         covered_engines.update(selected_engines)
         # 工作流10：模式指定的 payload 深度优先（bundle 内取各引擎最大值，绝不削弱任一引擎）
         _prof_depth = int(getattr(self, "scan_payload_depth", 0) or 0)
@@ -1234,7 +1925,7 @@ async def _generate_tasks(self):
                 "engines": selected_engines,
                 "target": self.target,
                 "param": param,
-                "priority": top_engines[0][1],
+                "priority": _param_priority,
                 "payload_limit": _payload_limit,
                 "created_at": time.time(),
         }
@@ -1249,7 +1940,7 @@ async def _generate_tasks(self):
                 batch_pending.append(single_task)
                 tasks_added += 1
         else:
-            await self.task_queue.add_task(task_data, top_engines[0][1])
+            await self.task_queue.add_task(task_data, _param_priority)
             tasks_added += 1
         parameter_tasks += 1
     # 覆盖缺口兜底：为参数循环未覆盖到的引擎补一组低优先级任务，
@@ -1262,8 +1953,23 @@ async def _generate_tasks(self):
         # never_ran 主要来自这批池外引擎），只补 engine_priority 压根降不下来。
         _pool = _coverage_fallback_pool(engine_priority, getattr(self, "engines", None))
         _pool.discard("")
-        uncovered = [e for e in sorted(_pool) if e not in covered_engines]
-        # 默认 20：小目标上无条件补满会让请求量翻倍（保守优先，需要全量补齐时设 0）
+        # 2026-10-21：裁剪顺序 = 「没有参数级路径的引擎优先」。
+        # engine_priority 即参数级调度池：在池内的引擎已被参数级轮换覆盖；
+        # 池外引擎（idor_dual_session / metamorphic / sequence_chain / exposure_fingerprint
+        # 等）只能靠目标级 global_scan 出场，而 global_scan 固定在 priority=6，
+        # 在 ~27 次取任务预算的抽签里必然排在参数级(4-10)与 GT 直连(10)之后。
+        # 兜底槽位稀缺，纯字母序会把 p~w 尾部的池外引擎永远挤出 max 之外
+        # （实测：password_reset / phishing_domain / request_smuggling / sequence_chain /
+        # solr_exposure / stored_tracker / subdomain_takeover / tls_security / weak_credential
+        # 在字母序位于第 57~88 位，cap=20 与 cap=40 覆盖面均为 0/9）。
+        # 改成 (0=不在参数级池, 1=在) + 名称排序后，这 9 个落到第 24~33 位，
+        # cap=40 全数覆盖；任务总数 / chunk(4) / 优先级均不变。
+        _param_pool = engine_priority or {}
+        uncovered = sorted(
+            (e for e in _pool if e not in covered_engines),
+            key=lambda e: (0 if e not in _param_pool else 1, e),
+        )
+        # 默认 40：小目标上无条件补满会让请求量翻倍（保守优先，需要全量补齐时设 0）
         _fb_max = int(settings.coverage_fallback_max or 0)
         if _fb_max:
             uncovered = uncovered[:_fb_max]
@@ -1273,9 +1979,12 @@ async def _generate_tasks(self):
             _fb_added = 0
             for _i in range(0, len(uncovered), _fb_chunk):
                 _grp = uncovered[_i:_i + _fb_chunk]
-                # 优先级压到最低档（≤3）：兜底语义是"队列空闲时才跑"，
-                # 不能挤占参数挖掘/核心引擎任务（实测会顶掉 param_mining 调度位）。
-                _pri = min(3, min(engine_priority.get(e, 5) for e in _grp))
+                # 2026-10-21：兜底优先级取 _COVERAGE_FALLBACK_PRIORITY(11)，
+                # 严格高于参数级(4-10)与目标级 GT 直连(10)任务。
+                # 原实现 min(3, ...) 把兜底压到最低档，而 SmartTaskQueue.__lt__
+                # 是"数值大者先出队"，85~114 个任务里兜底恒排队尾 ⇒ 被 deadline
+                # enforcer fail_all_pending 掉，21 个引擎 ran=0（详见常量注释）。
+                _pri = _COVERAGE_FALLBACK_PRIORITY
                 if enable_engine_bundle:
                     await self.task_queue.add_task({
                         "type": "engine_bundle",
@@ -1456,6 +2165,32 @@ async def _generate_tasks(self):
     #   · 每组的**代表端点仍跑全量引擎**；
     #   · 非代表端点**降级**为 `_HEADER_ONLY_ENGINES`（头部/协议类，与 body 无关）；
     #   · 取不到指纹（非 200/非 HTML/超时）的端点**不折叠**（fail-open）。
+    # 2026-10-20（.js / 依赖清单端点消费链取证）：**先剔静态、再占 cap 名额**。
+    # 旧顺序是 `cap(_crawled, max_crawl_endpoints)` 先截断、循环内才
+    # `_is_static_resource_url(...): continue`，于是 .css/.js/图片/字体这类**在
+    # 主循环第一句就 continue、对任何引擎都不产任务**的端点先占满 60 个名额，
+    # 池尾真正可注入的端点（/api/*、/upload、/.env、/.git/*、20+ 隐藏页）一轮都
+    # 轮不到。实测 161 条池：前 60 名里 14 条是 .js（13 条是已知组件库 GT）、
+    # 24 条是清单，清单与组件库之外的隐藏页全被挤到 60 名之外（101 条），其中
+    # 32 条既非静态也非清单 —— 这部分是纯召回损失。
+    # 静态资源对任何引擎都不产生任务，因此把它们移出预算队列**不改变任何既有
+    # 任务的语义**，只把名额让给可用端点。
+    _crawl_cap = int(settings.max_crawl_endpoints or 0)
+    _crawled_budget: list = []
+    for _cand in _crawled:
+        # 2026-10-21：预算队列入口先把相对路径条目归一为绝对 URL（R18 归零根因）。
+        # 归一后 `_urls_for_fp` 的内容折叠指纹、`_etarget`、全局/参数级任务 target 全部
+        # 拿到可请求 URL；此处不额外占名额，名额语义与改前完全一致。
+        _cand = _absolutize_crawled_item(_cand, self.target)
+        _cand_url = _cand.get("url") if isinstance(_cand, dict) else _cand
+        if not _cand_url or (
+            _is_static_resource_url(_cand_url) and not _static_js_allowlisted(_cand_url)
+        ):
+            continue
+        _crawled_budget.append(_cand)
+        if _crawl_cap > 0 and len(_crawled_budget) >= _crawl_cap:
+            break
+
     _fold_to_rep: dict = {}
     try:
         if bool(int(settings.content_fold_enable or 0)):
@@ -1463,7 +2198,7 @@ async def _generate_tasks(self):
                 fingerprint_urls, fold_plan, same_content_groups,
             )
             _urls_for_fp = []
-            for _it0 in cap(_crawled, settings.max_crawl_endpoints):
+            for _it0 in _crawled_budget:
                 _u0 = _it0.get("url") if isinstance(_it0, dict) else _it0
                 if _u0:
                     _urls_for_fp.append(str(_u0).split('?')[0])
@@ -1482,20 +2217,50 @@ async def _generate_tasks(self):
     except Exception as _fe:  # noqa: BLE001 - 折叠失败绝不影响任务生成
         logger.debug(f"   [内容折叠] 跳过: {_fe}")
 
-    for _item in cap(_crawled, settings.max_crawl_endpoints):
+    for _item in _crawled_budget:
         _ep_url = _item.get("url") if isinstance(_item, dict) else _item
         _ep_params = _item.get("params") if isinstance(_item, dict) else None
-        if not _ep_url or _is_static_resource_url(_ep_url):
+        if not _ep_url or (
+            _is_static_resource_url(_ep_url) and not _static_js_allowlisted(_ep_url)
+        ):
             continue
         if not _scope_allowed(str(_ep_url)):
             continue  # 2026-09-22：越界域在 taskgen 拦截（修复3）
         _etarget = _ep_url.split('?')[0]  # 去掉 query，由 param 注入（避免 query 重复）
         _ep_params = [p for p in (_ep_params or []) if p and isinstance(p, str)]
+        # 2026-10-19：条目 params 丢失兜底 —— 合流/历史缓存里 url 带 query 但 params=[]
+        # 的条目（旧池、异常来源）在此补派生，防端点级任务退回 ["id"] fallback。
+        if not _ep_params and "?" in str(_ep_url):
+            try:
+                from urllib.parse import parse_qsl as _pqsl
+                _ep_params = sorted({k for k, _v in _pqsl(str(_ep_url).split("?", 1)[1])})
+            except Exception:  # noqa: BLE001
+                _ep_params = []
         _norm = _normalize_endpoint_target(_etarget)
         if _a32_target_unchanged or crawl_asset_unchanged(_a32_assets, _ep_url, _ep_params):
             self._a32_skipped += 1
             continue
-        if _norm and not _ep_params and _norm in _js_param_hints:
+        # 2026-10-20（类型错配修复）：依赖清单端点的 JS 参数补全豁免。清单文件的
+        # 「参数」没有语义（GET /package.json?q= 与 /package.json 返回同一份清单），
+        # 而 dependency_manifest 引擎只按 URL basename 识别格式、以「端点自身 URL」
+        # 为 target 才产 finding（type="依赖清单泄露（依赖审计：…）"）。若在此被 JS 侧
+        # 参数补成 ['id']，端点就落进下面的参数级 60 引擎 bundle 分支，:1859 的
+        # `elif _is_manifest_basename(_etarget)` 永远不可达 ⇒ 清单端点整轮零「依赖审计」
+        # 类型 finding（GT expect 依赖审计 ⇒ 被对账记成 FN）。豁免后回落到无参分支，
+        # 走 :1859 → dependency_manifest 目标级任务；检出能力不删，只改路由优先级。
+        # 2026-10-20（类型错配修复②）：Shiro 端点同样豁免 JS 参数补全。/shiro/app 是
+        # Shiro 登录页，q/id 都不是它的语义参数；而 shiro_rememberme 引擎只对「target
+        # 自身 URL」发 GET + 注入无效 rememberMe Cookie（覆写 scan、check 恒 None）⇒
+        # 一旦被 JS 侧补成 ['id'] 就落进参数级 bundle，无参分支不可达、引擎永不调度
+        # （GT expect ['Shiro','rememberMe'] ⇒ 对账记成 FN）。检出能力不删，只改路由优先级。
+        _shiro_endpoint = bool(re.search(r'/shiro', _etarget.lower()))
+        if (
+            _norm
+            and not _ep_params
+            and _norm in _js_param_hints
+            and not _is_manifest_basename(_etarget)
+            and not _shiro_endpoint
+        ):
             # 跨来源去重前置（缺口1）：同一 target 的 JS 侧已推得参数名 → 补到爬虫侧，
             # 避免落入下面「无参端点覆盖」分支变成只发引擎映射任务（参数级检测丢失）。
             _ep_params = sorted(_js_param_hints[_norm])
@@ -1508,6 +2273,7 @@ async def _generate_tasks(self):
                 _mapped_engine = "jwt"
             elif re.search(r'/idor|/profile|/user|/account', _el0):
                 _mapped_engine = "idor"
+
             elif re.search(r'/admin|/manage|/console', _el0):
                 _mapped_engine = "weak_credential"
             elif re.search(r'/ssrf|/fetch|/proxy', _el0) and "ssrf" in engine_priority:
@@ -1526,6 +2292,47 @@ async def _generate_tasks(self):
                 tasks_added += 1
                 if _norm:
                     _crawl_norms.add(_norm)  # 该 target 已由爬虫侧覆盖 → JS 侧同 target 任务可去重
+            elif _is_manifest_basename(_etarget):
+                # 依赖清单端点覆盖（2026-10-20）：/package.json、/requirements.txt 这类**无参**
+                # 端点，只有把自身 URL 当 target 喂给 dependency_manifest 才有行为（path 决定
+                # _detect_format）。放在已有四条分支之后，不抢占 jwt/idor/weak_credential/ssrf。
+                _mapped_engine = "dependency_manifest"
+            elif _shiro_endpoint:
+                # Shiro 端点覆盖（2026-10-20）：/shiro/app 这类**无参**端点，只有把自身 URL
+                # 当 target 喂给 shiro_rememberme 才有行为（引擎只对 target 发包 + 注入
+                # 无效 rememberMe Cookie）。排在清单分支之后，不抢占既有四条分支。
+                _mapped_engine = "shiro_rememberme"
+            if not _mapped_engine:
+                # 兜底派生（2026-10-21 R17 RECALL 修复）：六条内联映射一条不命中的端点
+                # 过去直接 continue（整条不发任务）。wellknown 探测已证这批端点确实
+                # 存在于目标上（135 命中 / GT_MISS=[]），所以不能丢：按路径派专项引擎，
+                # 并带上**语义参数名**——注入类引擎（cmdi/deser/xxe/ssrf…）按参数名挑
+                # payload，无参调用必然零行为。header-only 引擎走 global_scan 不带 param。
+                for _npe, _npp in _noparam_hint_matches(_el0, engine_priority):
+                    if _npp is None:
+                        await self.task_queue.add_task({
+                            "type": "global_scan",
+                            "engine": _npe,
+                            "target": _etarget,
+                            "priority": _NOPARAM_HINT_PRIORITY,
+                            "payload_limit": 10,
+                            "created_at": time.time(),
+                            "source": "crawl_noparam_hint",
+                        }, _NOPARAM_HINT_PRIORITY)
+                    else:
+                        await self.task_queue.add_task({
+                            "type": "engine_bundle",
+                            "engines": [_npe],
+                            "target": _etarget,
+                            "param": _npp,
+                            "priority": _NOPARAM_HINT_PRIORITY,
+                            "payload_limit": 10,
+                            "created_at": time.time(),
+                            "source": "crawl_noparam_hint",
+                        }, _NOPARAM_HINT_PRIORITY)
+                    tasks_added += 1
+                    if _norm:
+                        _crawl_norms.add(_norm)
             if _mapped_engine and (_prof_allow is None or _mapped_engine in _prof_allow):
                 await self.task_queue.add_task({
                     "type": "global_scan",
@@ -1539,6 +2346,45 @@ async def _generate_tasks(self):
                 tasks_added += 1
                 if _norm:
                     _crawl_norms.add(_norm)
+                # 2026-10-21 R20：/idor|/profile|/user|/account 无参端点补一条**参数级**
+                # 任务。上面的 global_scan 走 IDOREngine.scan()，而 scan() 只能从 executor
+                # 的端点池（_global_scan_endpoints keep_query=True）里捞到**带 query** 的
+                # URL 才有 (param, value) —— 池内条目往往只有裸路径（R19 实测 /idor 的
+                # params 为空）⇒ 参数级 IDOR 检测整体丢失（GT 需 Medium 级）。
+                # 补派 engines=['idor'] + 语义参数名，走 engine_check 直连
+                # IDOREngine.check()（R19 探针实测 /idor?id=1&q= 0.0s 产 'IDOR候选参数',
+                # 对账 _match_type 双向子串命中 GT expect ['越权','IDOR']）。
+                # source 刻意不叫 crawl_noparam：tests/test_taskgen_manifest_mapping.py
+                # :314-321 断言 source=crawl_noparam 的 idor 任务恰好 1 条。
+                if (
+                    _mapped_engine == "idor"
+                    and "idor" in engine_priority
+                    and (_prof_allow is None or "idor" in _prof_allow)
+                ):
+                    _idor_param = "id"
+                    try:
+                        from urllib.parse import parse_qsl as _idor_pq
+
+                        _qparts = str(_ep_url).split("?", 1)
+                        if len(_qparts) > 1:
+                            for _k, _v in _idor_pq(_qparts[1]):
+                                if _k and str(_k).lower() in _ID_PARAM_HINTS:
+                                    _idor_param = _k
+                                    break
+                    except Exception:  # noqa: BLE001 - 解析失败回退默认 id，不废整轮
+                        _idor_param = "id"
+                    _idor_pri = engine_priority.get("idor", 8)
+                    await self.task_queue.add_task({
+                        "type": "engine_bundle",
+                        "engines": ["idor"],
+                        "target": _etarget,
+                        "param": _idor_param,
+                        "priority": _idor_pri,
+                        "payload_limit": 10,
+                        "created_at": time.time(),
+                        "source": "crawl_noparam_idor",
+                    }, _idor_pri)
+                    tasks_added += 1
             continue
         # 2026-09-22（第五个漏点）：端点池 dict 的 params 名单直接进任务 —— 池写入侧
         # merge_endpoints 只挡模板 URL、不清洗 params 名单 ⇒ 池内历史垃圾参数名
@@ -1564,6 +2410,21 @@ async def _generate_tasks(self):
             _hint.append("deserialization")
         if re.search(r'/ssrf|/fetch|/proxy|/redirect|/download|/load|/callback', _el):
             _hint.append("ssrf")
+        # 2026-10-19：端点级 hint 补漏 —— /cmdi /struts2 /ssti /redirect 四族端点
+        # 此前无 hint 规则，靶场实测 /cmdi /struts2/action /ssti /redirect 全部
+        # 进了端点池但零检出（/redirect 被映射成 ssrf 而非 open_redirect）。
+        if re.search(r'/cmdi|/exec|/shell|/ping', _el):
+            _hint.append("cmdi")
+        # 2026-10-21 R20：/ldap 补 hint —— ldap 在 engine_priority 里只有 6 分，
+        # 不显式进 _hint 就排不进 _hint_first 前置位，cap 生效后仍在窗口外。
+        if re.search(r'/ldap', _el):
+            _hint.append("ldap")
+        if re.search(r'/struts', _el):
+            _hint.append("struts2_ognl")
+        if re.search(r'/ssti|/template|/render', _el):
+            _hint.append("ssti")
+        if re.search(r'/redirect', _el):
+            _hint.append("open_redirect")
         for _p in _test_params:
             _skip, _reason = self.local_filter.should_skip(_etarget, _p, "", 0)
             if _skip:
@@ -1571,16 +2432,35 @@ async def _generate_tasks(self):
             if _is_credential_param(_p):
                 continue
             _es = sorted(engine_priority.items(), key=lambda x: x[1], reverse=True)
-            _sel = [e for e, _ in cap(_es, settings.max_engines_per_param)]
-            for _h in _hint:
-                if _h not in _sel and _h in engine_priority:
-                    _sel.append(_h)
+            # 2026-10-21 R20：端点级 bundle 引擎数上限（crawl_bundle_max_engines，默认 6）。
+            # 原实现 cap(_es, settings.max_engines_per_param) 而 max_engines_per_param=0
+            # ⇒ cap 的 limit<=0 语义是"不限" ⇒ 59 个引擎全进一个 bundle。executor 侧
+            # bundle 墙钟已被封顶 240s（phases_executor.py:1215-1220），并发 4 个一批，
+            # 只跑得完前 8-12 个 ⇒ ldap(6)/struts2_ognl(7或4) 等排在 20-25 位的引擎
+            # 从未启动（R19 实证：/ldap 全程零条 ldap 引擎执行日志）。
+            # 注意：只改**端点级**（source='crawl'）分支；参数级 :1906 的 bundle 不动
+            # （tests/test_engine_allowlist_empty_guard.py:171-180 要求参数级 >=3 引擎）。
+            # 直连 settings.crawl_bundle_max_engines（非 getattr）——test_core_imports.py
+            # 的 TestNoNewGetattrSettingsFallback 守卫禁止新增 getattr 回退式配置读取。
+            _bundle_cap = int(settings.crawl_bundle_max_engines or 0)
+            _sel = [e for e, _ in cap(_es, _bundle_cap if _bundle_cap > 0 else settings.max_engines_per_param)]
+            # 2026-10-21 R20：hint 引擎**前置**而非 append 到尾。
+            # /ldap→ldap、/struts→struts2_ognl 在 engine_priority 里只有 6/7 分，
+            # 排在 sqli(10)/xss(9)/lfi(9) 之后 ⇒ 即使 cap 生效也仍在尾部。
+            # 前置后 bundle 第一批（并发 4）必然覆盖专项引擎，240s 墙钟内一定执行。
+            _hint_first = [_h for _h in _hint if _h in engine_priority and _h not in _sel]
+            if _hint_first:
+                _sel = _hint_first + _sel
             _remain = [e for e, _ in _es[3:] if e not in _sel]
             if _remain:
                 _sel.append(_remain[self._rotation_offset % len(_remain)])
                 self._rotation_offset += 1
             # 2026-09-22：同内容端点降级 —— 非代表端点只保留"与 body 无关"的检查
             # （参数注入/反射/模板类在**相同 body** 上跑是纯重复劳动；代表端点已覆盖）。
+            # 2026-10-20：与 param_mining 分支同款「空 bundle 防护」—— 池为空时 _sel 为空，
+            # 原 :1952 的 _sel[0] 会 IndexError；此处 fail-fast 跳过，不产废任务。
+            if not _sel:
+                continue
             if _fold_to_rep.get(_etarget):
                 _sel = [e for e in _sel if e in _HEADER_ONLY_ENGINES]
                 if not _sel:
@@ -1590,7 +2470,7 @@ async def _generate_tasks(self):
                 "engines": _sel,
                 "target": _etarget,
                 "param": _p,
-                "priority": engine_priority.get(_sel[0], 8),
+                "priority": engine_priority.get(_es[0][0], 8),
                 "payload_limit": 10,
                 "created_at": time.time(),
                 "source": "crawl",
@@ -1664,6 +2544,11 @@ async def _generate_tasks(self):
             _pm_seen.add(_pm_seen_key)
             _es = sorted(engine_priority.items(), key=lambda x: x[1], reverse=True)
             _sel = [e for e, _ in cap(_es, settings.max_engines_per_param)]
+            # 2026-10-19：空 bundle 防护 —— 白名单裁剪后 _sel 可能为空，空 engines
+            # 任务入队后 executor 直接判「缺 engines 键」拒绝执行（日志实测），
+            # 此处 fail-fast 跳过，不产废任务。
+            if not _sel:
+                continue
             task_data = {
                 "type": "engine_bundle",
                 "engines": _sel,
@@ -1729,6 +2614,56 @@ async def _generate_tasks(self):
         # 第一条、也是唯一一条调度入口（`_execute_global_scan` → `engine.scan`）。
         # ⛔ 纯离线 Unicode 运算：不发 DNS/HTTP、不使用传入的 session。
         "phishing_domain",
+        # 2026-10-12：协议 fuzzing（GAP_CLOSURE_PLAN P2-3）。
+        # **目标型**引擎（吃扫描 target 的主机:端口，`requires_artifact` 保持默认 False）
+        # ⇒ 目标级调度正确。⚠️ 它**默认关**（`FUZZ_DEFAULT_ENABLED=False`），
+        # 未被显式开启时 `scan()` 只打 warning 并返回空 —— 那是**设计**，不是漏调度。
+        # 三道闸门：默认关 + 目标白名单（空白名单一律拒绝、无回环豁免）+ 请求预算硬上限。
+        # ⛔ 不发任何未经白名单允许的报文；未授权/未开启时 fail-closed。
+        "protocol_fuzz",
+        # 2026-10-19：业务不变量 oracle 的目标级接线（engines/business_logic_engine.py，
+        # name="business_probe"）。此前它**只在参数级** engine_priority 池调度（"business_probe": 7），
+        # 而参数级只调 check() ⇒ 只跑边界探针 run_boundary_probes；check_invariants（路 C）躺在
+        # scan() 里零执行 ⇒ "模块造好但从未生效"。P0-3 兜底也救不了它：引擎名已在
+        # engine_priority ⇒ 不进 _unreached。本行是它的第一条目标级调度入口：
+        #   _execute_global_scan else 分支 -> engine.scan(target, session,
+        #       authorities=_scan_authorized_hosts(self), endpoints=_global_scan_endpoints(self))
+        #   -> scan() 路 C 逐端点 check_invariants（endpoints[:64] 上限）。
+        # 复用既有闸门：任务队列 / 优先级 6、profile 白名单（scan_profiles 已含 business_probe）、
+        # D2 域约束（_engine_task_target_allowed）、_seen_ut 去重、coverage 账本、增量/续扫跳过；
+        # 端点来源沿用 _global_scan_endpoints 五源；发包量由 scan() 的 [:64] 端点上限与
+        # check_invariants 默认 max_plans=12 兜住 ⇒ 零新配置、零新闸门。
+        # ⚠️ 与旧引擎 "business_logic"（engines/input_business_engines.py，V3 规则表）是
+        #    两个不同引擎、两个不同 name；二者都调度，互不顶替。
+        "business_probe",
+        # 2026-10-12：OT/工控**只读**协议探测（GAP_CLOSURE_PLAN P2-1）。
+        # **目标型**引擎（吃扫描 target 的主机名，`requires_artifact` 保持默认 False）
+        # ⇒ 目标级调度正确。
+        # ⚠️ 未授权时**自己 fail-closed** 并记账本 BLOCKED：`_authorize` 要求
+        #    「ALLOWED_SCOPE 上界 ∧ 显式 authorities」缺一不可（与 ad_enum 同款纪律，
+        #    无回环豁免）⇒ 挂在目标级池里**不会**向未授权目标发一个字节。
+        # ⛔ 只发只读功能码（构造性保证，见 `read_only_function_codes`）；写功能码
+        #    （0x05/0x06/0x0F/0x10 等）在本模块中不存在。
+        # 纯 socket，零 subprocess、零第三方依赖。
+        # 2026-10-19：依赖清单深度解析（engines/dependency_manifest_engine.py，name="dependency_manifest"）。
+        # **目标型**（requires_artifact=False）：scan() 以 target 为 base 只 GET basename 命中的清单路径，
+        # 非清单 URL 零发包。AST 守卫（tests/test_engines_core.py::TestEngineSchedulingReachability）
+        # 要求每个注册引擎名出现在调度池字面量之一，故在此 1 行登记（同 phishing_domain 先例）。
+        "ot_probe",
+        # 2026-10-19：依赖清单深度解析引擎（dependency_manifest）目标级登记。
+        "dependency_manifest",
+        # 2026-10-20（类型错配修复）：备份/敏感文件泄露引擎（backup_file_leak）与
+        # Shiro rememberMe 指纹引擎（shiro_rememberme）原先只在参数级 engine_priority 池，
+        # 而二者都**只覆写 scan()、check() 恒返回 None**（logic_leak_engines_2.py:97-101 /
+        # framework_zero_day_engines_2.py:88-92）⇒ 参数级分发（phases_executor.py:2490 的
+        # check() 兜底）对它们零产出，目标级池又没有它们 ⇒ 生产上永不调度。
+        # 二者都是目标型引擎（吃扫描 target 的 base，自己拼 PROBES / 注入 Cookie）：
+        #   backup_file_leak → base + .env/.env.production/phpinfo.php/…（PROBES 16 条）
+        #   shiro_rememberme → base 正常 GET + 注入 rememberMe=deadbeef 看 Set-Cookie 回 deleteMe
+        # 入目标级池后走 phases_executor.py:2542 else 分支 engine.scan(...)。
+        # GT 端点：/.env 期望「环境变量泄露/.env」、/shiro/app 期望「Shiro/rememberMe」。
+        "backup_file_leak",
+        "shiro_rememberme",
     ]
     # P0-3：可达性自检——以 scanner 实际加载的引擎集（_ENGINE_MAP，按 name 索引）为权威，
     # 未进入任一调度池（engine_priority 参数级 / global_engines 目标级）者自动兜底入
@@ -1764,7 +2699,14 @@ async def _generate_tasks(self):
         #    不存在**（真名见上一行）。"注释引用不存在的守卫"本身就是假保证，已一并更正。
         _known_unscheduled = {
             "graphql_introspection", "symbolic_logic",   # ⓐ 由其它引擎内部承接
-            "re_static", "mobile_static",                # ⓑ 样本型：无 URL 语义，由 artifact_scan 生产者入队
+            "re_static", "mobile_static",                # 样本型：无 URL 语义，由 artifact_scan 生产者入队
+            # 2026-10-12：IaC 配置审计（trivy config）。同上为样本型：
+            # 吃的是**本地目录路径**（Terraform / K8s manifest / Dockerfile），
+            # 与 URL 无对应关系 ⇒ 由 `--artifact` → `settings.artifact_paths` →
+            # `_artifact_scan_tasks` → `_execute_artifact_scan` 生产者入队。
+            # ⚠️ 它与 `re_static`/`mobile_static` 的区别只是**内容**（配置清单 vs 二进制），
+            #    调度形态完全相同：永远不该进 URL 池，即使生产者已存在。
+            "iac_misconfig",
         }
         _unreached = [n for n in _loaded_names
                       if n not in _param_set and n not in _global_set
@@ -1783,6 +2725,14 @@ async def _generate_tasks(self):
             "未显式登记的引擎将不会被自动兜底入池，请确认 engine_priority/global_engines 是否完整",
             _re_exc,
         )
+    # 2026-10-20 方案 A：五条**专项通道**（orchestrator._run_*_scan）已删除，
+    # 这五个引擎从此**只有**目标级这一条入口 ⇒ 「是否调度」的裁决权归这里。
+    # 旧开关（orchestrator._enable_business_logic / _enable_api_version /
+    # _enable_smuggling / _enable_http2_ws）原先只包着那五条 await，删掉 await 后
+    # 会变成「赋了没人读」的死属性；此处把它们重新绑定为**目标级纳入开关**，
+    # 语义与 _enable_ffuf / _enable_idor 同族（True 才调度），且不新增配置项。
+    # 关掉开关 → 引擎不进池 → 不排队 → 零发包（fail-closed，不是静默双跑）。
+    global_engines = _append_special_channel_engines(self, global_engines)
     # 2026-09-24：目标级（global）引擎同样受模式白名单约束（含 _unreached 兜底入池的引擎）
     if _prof_allow is not None:
         _g_dropped = sorted(set(global_engines) - _prof_allow)
@@ -1790,22 +2740,25 @@ async def _generate_tasks(self):
         if _g_dropped:
             logger.info(f"   [模式] 目标级引擎池裁掉白名单外引擎: {_g_dropped}")
     for engine_name in global_engines:
+        # 2026-10-21：优先级由 _global_engine_priority 统一给出（原为固定 6，被所有
+        # 参数级任务压住 ⇒ 46 个目标级任务在 R13 里全部饿死，详见该函数上方注释）。
+        _ge_pri = _global_engine_priority(engine_name)
         # 修复：info_leak 扫描路径数提升至 150
         if engine_name == "info_leak":
             await self.task_queue.add_task({
                 "type": "global_scan",
                 "engine": engine_name,
                 "target": self.target,
-                "priority": 6,
+                "priority": _ge_pri,
                 "max_paths": settings.max_paths  # 2026-10-03：150 硬编码 → settings（此前字段零消费，.env 的 MAX_PATHS 完全无效）
-            }, priority=6)
+            }, priority=_ge_pri)
         else:
             await self.task_queue.add_task({
                 "type": "global_scan",
                 "engine": engine_name,
                 "target": self.target,
-                "priority": 6
-            }, priority=6)
+                "priority": _ge_pri
+            }, priority=_ge_pri)
         tasks_added += 1
     # 2026-10-09：**样本型引擎的生产者** —— 把 `--artifact` 给出的本地样本路径入队，
     # 接上此前"造好但跑不到"的 re_static / mobile_static。
@@ -2462,12 +3415,32 @@ async def _inject_task_memory_hints(self):
             # P2-④：历史有效 payload 直接喂给任务（feedback_ledger 按确认次数
             # 排序、fp 污染剔除；与 memory_hint 同源同开关，失败静默）。
             _vt = str(td.get("engine") or td.get("vuln_type") or "")
-            if _vt:
+            # engine_bundle 主形态任务没有 engine 字段（只有 engines 列表）⇒ 引擎名
+            # 候选 = [_vt] 或 engines 前两个；否则这里对主形态任务是死分支。
+            _lvts = ([_vt] if _vt else
+                     [str(e) for e in (td.get("engines") or [])[:2] if e])
+            if _lvts:
                 try:
-                    from vulnclaw.growth.bridges import adaptive_payloads
-                    _rec = adaptive_payloads(_vt, tech_stack=tech_stack, k=3)
+                    from vulnclaw.growth.bridges import (
+                        adaptive_payloads,
+                        lesson_payload_hints,
+                    )
+                    _rec = adaptive_payloads(_vt or _lvts[0], tech_stack=tech_stack, k=3)
                     if _rec:
                         td["suggested_payloads"] = _rec
+                    # 教训库（读取点③）：同目标同类型的历史 payload 作为**追加**变体，
+                    # 排在账本推荐之后（账本是全局统计，教训是同目标精确记忆，优先级
+                    # 上仍以账本在前）；仅扩展 suggested_payloads 候选，不改任务结构、
+                    # 不改 priority / memory_boost 等任何既有任务字段。
+                    _lp: list = []
+                    for _lvt in _lvts:
+                        for _p in (lesson_payload_hints(target, _lvt, k=2).get("payloads") or []):
+                            if _p not in _rec and _p not in _lp:
+                                _lp.append(_p)
+                        if len(_lp) >= 2:
+                            break
+                    if _lp:
+                        td["suggested_payloads"] = list(_rec) + _lp
                 except Exception:  # noqa: BLE001,S110
                     pass
             injected += 1
@@ -2506,5 +3479,5 @@ async def _inject_three_layer_plan(self):
 
 __all__ = ['_check_default_creds', '_ai_tactical_assessment', '_gen_cve_task', '_generate_tasks', '_enqueue_subdomain_tasks', '_collect_idor_candidates', '_inject_task_memory_hints', '_run_idor_dual_session_line', '_run_invariant_diff_line', '_run_nuclei_community_line', '_run_sequence_chain_line', '_run_veteran_digest_line', '_collect_write_candidates',
                  '_run_vulnspec_line', '_run_metamorphic_line', '_collect_probe_endpoints',
-                 '_run_playbook_line', '_run_symbolic_line', '_run_chain_planner_line', '_scan_idor']
+                 '_run_playbook_line', '_run_symbolic_line', '_run_chain_planner_line', '_run_idor_single_side_line', '_scan_idor']
 

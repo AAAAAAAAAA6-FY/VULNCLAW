@@ -136,6 +136,94 @@ class TestScopeGuardHook:
         asyncio.run(_scope_guard(self._req("https://anything.example/x")))
 
 
+class _ScopeRaisingClient:
+    """假 httpx 会话：request() 抛 ScopeGuardError，模拟 event_hooks 在发送前拦截。"""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+    async def request(self, method, url, **kwargs):
+        raise self.exc
+
+
+class _ScopeFakeManager:
+    def __init__(self, client):
+        self._client = client
+
+    async def get_client(self, url=None):
+        return self._client
+
+
+class TestHttp2ScopeInterceptIsObservable:
+    """2026-10-13 补：HTTP/2 路径的越界拦截**必须与「请求真的失败」可区分**。
+
+    背景：`_scope_guard`（:148-156）作为 `event_hooks.request` 挂在 httpx 客户端上
+    （`_SessionManager.get_client` :372 接线），越界时抛 `ScopeGuardError`。而
+    `_http2_request` 原先只有 `(EgressBlockError, SSRFGuardError)` 与 catch-all 两个
+    except ⇒ `ScopeGuardError` 落进 catch-all 的 `logger.debug`，**debug 默认不输出**
+    ⇒ 越界拦截在日志里等于不存在（本仓头号缺陷族「静默降级无痕迹」）。
+
+    触发面主要是**重定向落点**：起始 URL 已过 `core.utils.async_get` 的越界检查，
+    但 302 之后的新 URL 只由本路径的钩子拦 —— 那正是最该留痕的一次拦截。
+
+    本条用**运行口径**（真跑 `_http2_request`）而不是源码口径：源码口径无法发现
+    「改了分支但异常仍被前一个 except 先接住」这类失效。
+    """
+
+    def test_scope_guard_error_logs_warning_and_returns_none(self, monkeypatch, caplog):
+        import logging
+
+        monkeypatch.setattr(http_client, "HTTPX_AVAILABLE", True)
+        monkeypatch.setattr(http_client, "_HTTPX_MISSING_WARNED", False)
+        monkeypatch.setattr(
+            http_client, "_session_manager",
+            _ScopeFakeManager(_ScopeRaisingClient(ScopeGuardError("E5 越界: https://evil.net/x"))),
+        )
+
+        with caplog.at_level(logging.DEBUG):
+            out = asyncio.run(http_client._http2_request("GET", "https://evil.net/x"))
+
+        assert out is None, "越界必须降级返回 None（由调用方回退 aiohttp），不得抛出"
+        warn = [r for r in caplog.records
+                if r.levelno >= logging.WARNING and "越界" in r.getMessage()]
+        assert warn, (
+            "ScopeGuardError 被 catch-all 的 logger.debug 吞掉 ⇒ 越界拦截在日志里不可见"
+            "（✅ 型静默失能）。\n"
+            f"  实际记录：{[(r.levelname, r.getMessage()) for r in caplog.records]}\n"
+            "  修法：在 catch-all 之前加 `except ScopeGuardError` 并 logger.warning。\n"
+            "  注意：logger.debug 不算 —— 用户默认看不到。"
+        )
+
+    def test_scope_guard_hook_blocks_before_transport(self, monkeypatch):
+        """真 httpx 客户端 + 真钩子 + MockTransport：拦截必须发生在**出网之前**。
+
+        这条才是「传输层发送次数 = 0」的有效证据：用 `MockTransport` 当唯一的
+        出网口并记录调用，若钩子没挂上或没抛，handler 就会被调用 ⇒ 断言失败。
+        """
+        httpx = pytest.importorskip("httpx", reason="httpx 未装，本路径不可用")
+
+        hits: list = []
+
+        def _handler(request):  # pragma: no cover - 钩子生效时永不执行
+            hits.append(str(request.url))
+            return httpx.Response(200, text="leaked")
+
+        async def _run():
+            client = httpx.AsyncClient(
+                transport=httpx.MockTransport(_handler),
+                event_hooks={"request": [_scope_guard]},
+            )
+            try:
+                return await client.get("https://evil.net/x")
+            finally:
+                await client.aclose()
+
+        monkeypatch.setattr(http_client.settings, "allowed_scope", "example.com")
+        with pytest.raises(ScopeGuardError):
+            asyncio.run(_run())
+        assert hits == [], "越界请求竟然到达了传输层 ⇒ 钩子未拦截（E5 防线失效）"
+
+
 class TestDefaultPathWiring:
     """E5.1 必须覆盖默认 aiohttp 出口（core.utils.async_get），而非仅 HTTP/2 路径。"""
 

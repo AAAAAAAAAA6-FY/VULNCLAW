@@ -344,3 +344,101 @@ async def test_iterative_explorer_keeps_discovered_beyond_batch(monkeypatch):
     got = {u for u in calls if u.rstrip("/") != "https://t.example"}
     assert got == {f"https://t.example/p{i}" for i in range(1, 6)}, (
         f"已发现的 URL 被丢弃（原实现把队尾/下一轮队列 cap 掉）: 只抓到 {sorted(got)}")
+
+
+# ---------------- 侦察阶段「并发组2 饿死」守卫（2026-10-18，P0） ----------------
+# 实测事故：靶场首页 17 个链接**一次都没进过端点池**，standard 档 RECALL 仅 1/72=1.4%、High 0/28；
+# 日志里 [并发组1] 完成 与 [并发组2] 启动 各出现 0 次，只有 [深度侦察] 超时 (60s) ... 未完成 ['alive']。
+# 机制：phases_recon.py 的 alive 是**串行 await**（不在并发组1 的 gather 保护内），
+# 其 TimeoutError 穿透 run_group1() 冒泡出去 => 之后整段并发组2（含爬虫 recon_iterative）不可达。
+# 本守卫机械化锁死两条不变量，防止将来任何改动把它打回去：
+#   1) alive 单步的超时/异常必须被就地 containment，不得冒泡打断整段侦察；
+#   2) await run_group1() 必须在 try 里，组1 失败不得饿死组2（组2 是端点池主要来源）。
+# 用 AST 而非文本匹配：避免注释里出现同名字符串造成假绿/假红。
+
+import ast as _ast
+import pathlib as _pl
+
+from vulnclaw.ai.v100.phases import phases_recon as _pr_mod
+
+_PR_SRC = _pl.Path(_pr_mod.__file__)
+
+
+def _pr_tree():
+    return _ast.parse(_PR_SRC.read_text(encoding="utf-8"))
+
+
+def _awaits_inside_try(tree, dotted_name):
+    """返回 [(stmt, caught_names), ...]：所有位于 try 体内、且调用了 dotted_name 的语句。
+
+    caught_names 是该 try 的全部 handler 能捕获的异常名（含 asyncio.TimeoutError / Exception）。
+    """
+    hits = []
+    for node in _ast.walk(tree):
+        if not isinstance(node, _ast.Try):
+            continue
+        caught = set()
+        for h in node.handlers:
+            caught.add("*" if h.type is None else _ast.unparse(h.type))
+        for stmt in node.body:
+            for sub in _ast.walk(stmt):
+                if isinstance(sub, _ast.Call) and _ast.unparse(sub.func) == dotted_name:
+                    hits.append((stmt, frozenset(caught)))
+                    break
+    return hits
+
+
+def _all_awaits(tree, dotted_name):
+    """全部 await <dotted_name>(...) 语句节点（无论是否被 try 包裹）。"""
+    out = []
+    for node in _ast.walk(tree):
+        if not isinstance(node, _ast.Await):
+            continue
+        v = node.value
+        if isinstance(v, _ast.Call) and _ast.unparse(v.func) == dotted_name:
+            out.append(node)
+    return out
+
+
+def test_recon_alive_single_step_timeout_is_contained():
+    """alive 单步必须就地 containment：捕获 asyncio.TimeoutError（且兜住一般异常）。
+
+    为什么：它是串行 await，单步超时冒泡会让整段并发组2（含爬虫）不可达，
+    实测导致 17 个端点全丢、RECALL 1.4%。缺口要如实记 WARNING，但不得冒泡。
+    """
+    tree = _pr_tree()
+    hits = _awaits_inside_try(tree, "self._track_deep_step")
+    assert hits, "未找到 try 包裹的 _track_deep_step 调用（alive 保护丢失？）"
+    timeout_ok = [c for _s, c in hits if "asyncio.TimeoutError" in c]
+    assert timeout_ok, ("alive/_track_deep_step 未被 try/except asyncio.TimeoutError 包裹：" +
+                       str([(ast.dump(_s)[:40], sorted(c)) for _s, c in hits]) +
+                       "。单步超时会冒泡打断并发组2（端点池饥饿）。")
+    # 捕获 TimeoutError 的**那个** try 自身还必须兜住一般异常。
+    # 只判「是否存在某个捕获 Exception 的 try」会被别的 try 蒙混过关：把这个 try 的
+    # except 收窄成特定异常，单点失败照样冒泡、并发组2 照样饿死，而守卫仍然绿。
+    timeout_caught = [c for c in timeout_ok if "Exception" in c or "*" in c]
+    assert timeout_caught, (
+        "捕获 asyncio.TimeoutError 的 try 未兜住一般异常（收窄该 except 即让单步失败"
+        "冒泡、并发组2 重新不可达）：" + str([sorted(c) for c in timeout_ok]))
+
+
+def test_recon_group1_failure_does_not_starve_group2():
+    """await run_group1() 必须被 try 包裹：组1 失败不得跳过并发组2。
+
+    为什么：并发组2 含 recon_static_endpoints 与爬虫 recon_iterative，是端点池主要来源；
+    组1 内任一异常冒泡即可让整段不可达，且日志不留「组1 完成 / 组2 启动」痕迹，只能靠人工比对发现。
+    """
+    tree = _pr_tree()
+    total = _all_awaits(tree, "run_group1")
+    assert total, "未找到 await run_group1()（侦察结构被改动？本守卫需同步更新）"
+    guarded = _awaits_inside_try(tree, "run_group1")
+    assert guarded, ("await run_group1() 没有任何 try/except 保护：组1 失败将饿死并发组2，" +
+                    "爬虫与静态端点收割整段不可达（实测端点池零产出）。")
+    assert len(guarded) == len(total), (
+        "存在未保护的 await run_group1()：共 %d 处，仅 %d 处被 try 包裹。" % (len(total), len(guarded)))
+    # 有 try 还不够：这个 try 必须真的兜住失败。except 若被收窄成特定异常，
+    # 组1 的异常照样冒泡、组2 照样饿死 —— 那正是本次 P0 的原始形态。
+    wide_enough = [c for _s, c in guarded if "Exception" in c or "*" in c]
+    assert wide_enough, (
+        "run_group1() 的 try 未捕获一般异常（收窄 except 即恢复饿死缺陷）："
+        + str([sorted(c) for _s, c in guarded]))

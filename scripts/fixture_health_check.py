@@ -41,6 +41,23 @@ from vulnclaw.core.logger import logger  # noqa: E402
 FIXTURE_DIR = ROOT / "tests" / "fixtures" / "engines"
 
 
+def _danger_allowed(level: str) -> bool:
+    """某个危险动作档位当前是否被允许（**fail-closed**）。
+
+    ⚠️ 必须复用 `core/tool_registry.is_danger_allowed()` —— 那是本仓唯一的
+    分级判定入口。**不要自己读 settings 拼条件**，否则会出现第二套口径，
+    判"闸门开着"而引擎实际跑不了（这正是头号缺陷族「声明了但没接线」）。
+
+    判定本身抛错 ⇒ 视为**不允许**（fail-closed），与引擎内闸门口径一致。
+    """
+    try:
+        from vulnclaw.core.tool_registry import is_danger_allowed
+        return bool(is_danger_allowed(level))
+    except Exception as exc:  # noqa: BLE001
+        logger.error(f"[fixture] 危险动作判定不可用（fail-closed）: {exc}")
+        return False
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="fixture 健康检查（实跑每个 case 对比 expect）")
     ap.add_argument(
@@ -57,6 +74,14 @@ def main() -> int:
     loop = asyncio.new_event_loop()
     bad: List[Tuple[str, str, str]] = []
     known: List[Tuple[str, str, str]] = []
+    # ⚠️ 2026-10-11 新增第三类：`gated` ——「**因安全闸门关闭而故意没跑**」。
+    #   它既不是 BAD（引擎没坏）也不是 KNOWN（不是「已由单测覆盖」），
+    #   而是「这个 case 依赖一个当前关闭的危险动作授权」。
+    #   典型：`llm_agent_injection::kb_unauth_write_accepted` 是 `expect: positive`，
+    #   依赖知识库写入探测；而该探测由 P0 闸门 fail-closed 保护（默认关）
+    #   ⇒ 未检出是**正确行为**，判成「假正例」会造成全绿基线永久为红。
+    #   单列一类是刻意的：**可见，但不污染 BAD**（隐藏它才是假绿）。
+    gated: List[Tuple[str, str, str]] = []
     total = pos = neg = 0
     paths = sorted(FIXTURE_DIR.glob("*.yaml"))
     if args.only:
@@ -80,6 +105,23 @@ def main() -> int:
                 continue
             total += 1
             expect = str(case.get("expect") or "positive").lower()
+
+            # ⚠️ 2026-10-11：case 可声明「依赖某个危险动作授权」
+            #   （`requires_danger_level: write`）。该授权被闸门拒绝时，
+            #   本 case **不参与健康判定**，改记入 `gated`。
+            #   与 `oracle_covered` 的区别：那个是「原理上跑不了但单测覆盖了」，
+            #   这个是「跑得动，但当前策略不允许跑」。
+            req_level = str(case.get("requires_danger_level") or "").strip()
+            if req_level and not _danger_allowed(req_level):
+                gated.append((
+                    path.stem, str(case.get("id")),
+                    f"需危险动作授权 `{req_level}`，当前策略未开启 ⇒ 未跑（不判好坏）",
+                ))
+                if expect == "positive":
+                    pos += 1
+                else:
+                    neg += 1
+                continue
             try:
                 # ⚠️ 2026-10-09 修缺陷 E：`--quiet` **只静默正常输出**，错误必须可见。
                 #   原先 `redirect_stdout` 把 `benchmark.py` 那句 `print(异常)` 一起吞了
@@ -110,9 +152,11 @@ def main() -> int:
                     entry = (path.stem, str(case.get("id")), "假负例（negative 但检出）")
                     (known if oracle_covered else bad).append(entry)
 
-    lines = [f"FIXTURE_CASES={total} POSITIVE={pos} NEGATIVE={neg} BAD={len(bad)} ORACLE_COVERED={len(known)}"]
+    lines = [f"FIXTURE_CASES={total} POSITIVE={pos} NEGATIVE={neg} "
+             f"BAD={len(bad)} ORACLE_COVERED={len(known)} GATED={len(gated)}"]
     lines += [f"  BAD  {name}::{cid}  -> {why}" for name, cid, why in bad]
     lines += [f"  KNOWN(oracle)  {name}::{cid}  -> {why}" for name, cid, why in known]
+    lines += [f"  GATED(danger)  {name}::{cid}  -> {why}" for name, cid, why in gated]
     report = "\n".join(lines)
     print(report)
     # 落盘报告：即使调用方把退出码 1 当失败，报告文件仍可读
@@ -120,8 +164,14 @@ def main() -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
         "# fixture 健康检查报告\n\n"
-        "实跑 `tests/fixtures/engines/*.yaml` 全部 case，对比 `expect` 声明。\n"
-        "BAD = 正例实跑 False（假正例）或负例实跑 True（假负例）。\n\n"
+        "实跑 `tests/fixtures/engines/*.yaml` 全部 case，对比 `expect` 声明。\n\n"
+        "三档判定：\n"
+        "- `BAD` = 判定失败（正例实跑 False = 假正例 / 负例实跑 True = 假负例）\n"
+        "- `KNOWN(oracle)` = 原理上无法实跑，但**已由单元测试覆盖**\n"
+        "  （fixture 顶层 `oracle_covered: true`）\n"
+        "- `GATED(danger)` = **因安全闸门关闭而故意没跑**（case 声明了\n"
+        "  `requires_danger_level`，当前危险动作策略未开启）\n"
+        "  ⇒ 未检出是**正确行为**，既不算坏、也不算已覆盖，单列一类以保持可见。\n\n"
         "```\n" + report + "\n```\n",
         encoding="utf-8",
     )

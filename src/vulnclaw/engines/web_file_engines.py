@@ -17,7 +17,7 @@ from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import (
     build_attack_url, async_get,
 )
-from vulnclaw.engines.base import BaseEngine
+from vulnclaw.engines.base import BaseEngine, is_server_output
 from typing import Dict, List, Optional, Tuple
 
 
@@ -120,6 +120,29 @@ class LFIEngine(BaseEngine):
         '[Unit]', '[Service]', '[Install]', '127.0.0.1',
         'localhost', '::1', '# /etc/', '#!/bin/',
     ]
+
+    # 2026-10-20（类型错配修复③）：敏感配置文件端点的类型命名。
+    # /.env、/.env.production 这类端点被本引擎命中时，命中的**不是**文件包含（这些 URL
+    # 没有 include/path 参数语义，body 就是 .env 正文）而是「已知敏感文件被直接访问」；
+    # evidence 恰是 DB_PASSWORD=…/API_KEY=…。原 type `文件包含-LFI(Windows win.ini)` 与
+    # 真值 expect ['环境变量泄露','.env'] 双向子串不匹配 ⇒ 对账记成 FN（检出能力其实在）。
+    # 修法：仅当**被测 URL 自身路径 basename** 属于敏感配置家族时改写 type 措辞，如实反映
+    # 证据语义；severity、证据判据、检出能力一律不变，非该家族路径（/download?file=… 等）
+    # 行为完全不变。
+    _ENV_CONFIG_BASENAMES = frozenset({
+        '.env', '.env.local', '.env.production', '.env.development', '.env.staging',
+        '.env.backup', '.env.bak', '.env.old', '.env.save', '.env.example', '.env.sample',
+        '.env.dist', '.env.test', '.env.dev', '.env.prod', '.env.uat',
+    })
+
+    def _env_config_basename(self, url: str) -> str:
+        """URL 自身路径的 basename，若属敏感配置家族则返回，否则返回空串。"""
+        try:
+            _p = str(url or '').split('?')[0].split('#')[0].rstrip('/')
+            _b = _p.rsplit('/', 1)[-1].strip().lower()
+        except Exception:  # noqa: BLE001
+            return ''
+        return _b if _b in self._ENV_CONFIG_BASENAMES else ''
 
     # 准确率修复：
     # 1. 去掉 r'<pre>'（过于泛化，任何含代码示例的页面都会命中，httpbin 主页即误报）；
@@ -232,6 +255,13 @@ class LFIEngine(BaseEngine):
                     self.log_debug(f"攻击响应不稳定 (状态码 {attack_status})，跳过 payload: {payload[:30]}")
                     continue
 
+                # 2026-10-18：status>0 但正文是**框架控制面哨兵**（egress 护栏降级串等，
+                # 见 base._TRANSPORT_SENTINEL_PREFIXES）——不是服务端输出，不能当文件内容
+                # 特征、也不能进 diff 比对。**只收紧不放宽**。
+                if not is_server_output(attack_status, attack_text):
+                    self.log_debug(f"非服务端响应 (status={attack_status})，跳过 payload: {payload[:30]}")
+                    continue
+
                 if attack_status in (403, 406) and len(attack_text) < 100:
                     self.log_debug(f"检测到 WAF 阻断 (状态码 {attack_status})，尝试绕过...")
                     bypass_result = await self.try_waf_bypass(
@@ -263,13 +293,17 @@ class LFIEngine(BaseEngine):
                 if self._is_file_included(attack_text):
                     evidence = self._extract_file_evidence(attack_text, payload)
                     verified = self._is_strong_system_evidence(attack_text)
+                    _env_base = self._env_config_basename(url)
                     return {
                         'url': url,
                         'parameter': param,
                         'payload': payload,
-                        'type': f'文件包含-LFI({desc})',
+                        # 敏感配置端点（.env 家族）如实命名为「环境变量泄露」，
+                        # 其余路径保持既有 `文件包含-LFI(…)` 措辞（见类常量注释）。
+                        'type': (f'环境变量泄露: {_env_base}（敏感文件内容泄露）'
+                                 if _env_base else f'文件包含-LFI({desc})'),
                         'severity': 'Critical' if verified else 'High',
-                        'ai_verdict': '极高' if verified else '高',
+                        'engine_confidence': '极高' if verified else '高',
                         'confidence': 'high',
                         'evidence': evidence,
                         'diff_ratio': 0.5,
@@ -284,7 +318,7 @@ class LFIEngine(BaseEngine):
                         'payload': payload,
                         'type': f'路径遍历-报错泄露({desc})',
                         'severity': 'Medium',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'confidence': 'medium',
                         'evidence': f"检测到错误信息泄露（非文件内容回显）: {attack_text[:120]}",
                         'diff_ratio': 0.5,
@@ -297,7 +331,7 @@ class LFIEngine(BaseEngine):
                         'payload': payload,
                         'type': f'文件包含-LFI(Base64编码)({desc})',
                         'severity': 'High',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'confidence': 'high',
                         'evidence': f"检测到 Base64 编码内容: {attack_text[:100]}...",
                         'diff_ratio': 0.5,
@@ -314,7 +348,7 @@ class LFIEngine(BaseEngine):
                         'payload': payload,
                         'type': '路径遍历-目录列表',
                         'severity': 'High',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'confidence': 'high',
                         'evidence': self._extract_dir_listing(attack_text),
                         'diff_ratio': 0.5,
@@ -333,7 +367,7 @@ class LFIEngine(BaseEngine):
                         'payload': payload,
                         'type': f'文件包含-疑似({desc})',
                         'severity': 'Medium',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'confidence': 'medium',
                         'evidence': f"响应长度异常变化 {diff_ratio:.1%}",
                         'diff_ratio': diff_ratio,

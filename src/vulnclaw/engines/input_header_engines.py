@@ -13,6 +13,7 @@
 import asyncio
 import re
 import secrets
+import time
 from urllib.parse import urlparse, urlunparse
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
@@ -70,7 +71,7 @@ class CORSEngine(BaseEngine):
             return {
                 'url': url,
                 'type': 'CORS 端点发现',
-                'ai_verdict': '信息',
+                'engine_confidence': '信息',
                 'evidence': f'发现 CORS 端点: {url}',
                 'diff_ratio': 0.0,
                 'is_cors_endpoint': True
@@ -267,6 +268,98 @@ class CORSEngine(BaseEngine):
             return []
         return [h.strip() for h in header_value.split(",") if h.strip()]
 
+    # ------------------------------------------------------------------
+    # 2026-10-21 R17 漏报修复（/cors 引擎 90s 超时 → 整份结果被外层丢弃）
+    #
+    # 病灶：scan() 对每个端点串行发 7 个请求（test_cors_config 1 次 +
+    # test_origin_reflection 内部再串行遍历 ATTACKER_ORIGINS[:5] 共 5 次 +
+    # test_preflight 1 次），而 utils._global_rate_limit 对每个出网请求强制
+    # settings.rps（默认 2）的间隔限速 ⇒ 墙钟 ≈ N * 7 / rps。端点池 80+ 时 ≥280s，
+    # 必然撞穿 engine_task_timeout_s(90s)，外层 asyncio.wait_for 在
+    # phases_executor.py:1235-1255 直接 complete_task(success=False) 并丢光产出，
+    # /cors 端点上的通配符配置因此整轮漏报（R17 FN）。
+    #
+    # 修复口径（与 JsLibraryCveEngine 同族，不动任何全局旋钮）：
+    #   ① 内层有界并发（Semaphore，仍逐请求过 utils._global_rate_limit，rps 口径不变）；
+    #   ② 软预算：优先用调用方灌进来的绝对 deadline（time.monotonic 语义），否则
+    #      engine_task_timeout_s * 0.7；预算耗尽只 warning + 返回已收集结果，
+    #      绝不整体丢弃；
+    #   ③ 两层请求模型：全量端点只花 1 个请求做 CORS 配置判定（wildcard /
+    #      credentials 即 /cors 的期望命中项），只对「已确认带 CORS 头」或
+    #      「路径疑似 CORS」的端点做 Origin 反射 + 预检深挖；
+    #   ④ 端点数与深挖端点数按「预算 × rps」的请求容量做确定性截断并 warning 明示
+    #      未扫完（fail-closed，不静默）。
+    # finding 的 type / severity / evidence / recommendation 文案，以及
+    # 「同端点内 config → 反射 → 预检」的产出顺序语义与修复前保持一致。
+    # ------------------------------------------------------------------
+    @classmethod
+    def _scan_concurrency(cls) -> int:
+        """内层并发度：复用 settings.scan_concurrency 并 clamp（不新增配置项）。"""
+        try:
+            base = int(settings.scan_concurrency or 7)
+        except Exception:  # noqa: BLE001
+            base = 7
+        return max(1, min(8, base))
+
+    @classmethod
+    def _scan_budget_s(cls, deadline=None) -> float:
+        """软预算秒数：调用方给了绝对 deadline 就用剩余时间，否则按引擎任务上限的 70%。"""
+        budget = None
+        if deadline is not None:
+            try:
+                budget = float(deadline) - time.monotonic() - 1.0
+            except Exception:  # noqa: BLE001
+                budget = None
+        if budget is None:
+            try:
+                cap = float(settings.engine_task_timeout_s or 90)
+            except Exception:  # noqa: BLE001
+                cap = 90.0
+            budget = cap * 0.7
+        return max(1.0, budget)
+
+    @classmethod
+    def _scan_rps(cls) -> float:
+        """请求容量估算用的全局 rps 口径（真实限流仍在 utils._global_rate_limit）。"""
+        try:
+            return max(0.1, float(settings.rps or 2.0))
+        except Exception:  # noqa: BLE001
+            return 2.0
+
+    @classmethod
+    def _looks_like_cors_path(cls, url: str) -> bool:
+        try:
+            return bool(re.search(r"(cors|cross[-_]?origin|access[-_]?control)", url or "", re.IGNORECASE))
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _scan_phase(self, coros: List, timeout_s: float, label: str) -> int:
+        """有界并发跑一批任务，超时部分取消并回收；返回未完成任务数（不抛、不丢已收集结果）。"""
+        if not coros:
+            return 0
+        tasks = {asyncio.ensure_future(c): i for i, c in enumerate(coros)}
+        pending = set()
+        try:
+            done, pending = await asyncio.wait(set(tasks.keys()), timeout=max(0.1, float(timeout_s)))
+        except asyncio.CancelledError:
+            for _t in tasks:
+                _t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        if pending:
+            for _t in pending:
+                _t.cancel()
+        results = await asyncio.gather(*list(tasks.keys()), return_exceptions=True)
+        for _item in results:
+            if isinstance(_item, BaseException) and not isinstance(_item, asyncio.CancelledError):
+                logger.debug(f"CORS {label} 子任务异常（已跳过该端点）: {_item}")
+        if pending:
+            logger.warning(
+                f"⚠️ CORS {label} 软预算 {float(timeout_s):.0f}s 用尽，{len(pending)}/{len(tasks)} 个请求未完成"
+                "（保留已收集结果，不再整体丢弃）"
+            )
+        return len(pending)
+
     async def scan(
         self,
         target: str,
@@ -276,22 +369,58 @@ class CORSEngine(BaseEngine):
         # 升级：全局引擎现接收 recon 发现的 endpoints（含 /cors 等路径级端点），
         # 逐端点检测 CORS 配置错误，而非仅检测根 target（此前漏报路径级 CORS）。
         endpoints = kwargs.get("endpoints") or [target]
-        findings: List[Dict] = []
-        seen = set()
+        deadline = kwargs.get("deadline")
+
+        # ① 端点归一化（保持原顺序：顺序决定优先级与产出顺序）
+        candidates: List[str] = []
+        seen_ep = set()
         for ep in endpoints:
             if not ep or ep.lower().startswith(("javascript:", "data:", "file:")):
                 continue
-            logger.info(f"🔐 开始 CORS 配置检测: {ep}")
+            if ep in seen_ep:
+                continue
+            seen_ep.add(ep)
+            candidates.append(ep)
 
-            config = await self.test_cors_config(ep, session)
+        # ② 软预算 + 请求容量（容量 = 预算 × rps × 0.85 的请求数）
+        budget = float(self._scan_budget_s(deadline))
+        rps = float(self._scan_rps())
+        capacity = max(1, int(budget * rps * 0.85))
+        # ②.1 深挖预留：先给「路径疑似 CORS」的端点留出反射 + 预检的 6 个请求额度，
+        #     否则大端点池下 capacity 会被第一层吃光，疑似端点（如 /cors）的深挖永远轮不到
+        deep_reserve = min(8, max(1, sum(1 for _u in candidates if self._looks_like_cors_path(_u))))
+        probe_capacity = max(1, capacity - 6 * deep_reserve)
+        if len(candidates) > probe_capacity:
+            dropped = len(candidates) - probe_capacity
+            candidates = candidates[:probe_capacity]
+            logger.warning(
+                f"⚠️ CORS 软预算 {budget:.0f}s（{rps:.1f} rps）最多承载 {capacity} 个请求，"
+                f"端点 {len(candidates)} 个优先、{dropped} 个未扫（CORS 覆盖不完整，非静默截断）"
+            )
+        # ②.2 探测顺序：路径疑似 CORS 的端点先探（预算耗尽时先丢普通端点）；
+        #     产出顺序仍按 candidates 原序回填（步骤⑤），语义与修复前一致
+        probe_order = sorted(candidates, key=lambda _u: 0 if self._looks_like_cors_path(_u) else 1)
 
-            if config.get("vulnerabilities"):
-                for vuln in config["vulnerabilities"]:
+        findings: List[Dict] = []
+        seen = set()
+        sem = asyncio.Semaphore(int(self._scan_concurrency()))
+        started = time.monotonic()
+        configs: Dict[str, Dict] = {}
+        parts: Dict[str, List[Dict]] = {}
+
+        # ③ 第一层：每个端点只做 1 次 CORS 配置判定（wildcard / credentials 命中项）
+        async def _config_probe(ep: str) -> None:
+            async with sem:
+                logger.info(f"🔐 开始 CORS 配置检测: {ep}")
+                config = await self.test_cors_config(ep, session)
+                configs[ep] = config
+                slot = parts.setdefault(ep, [])
+                for vuln in config.get("vulnerabilities") or []:
                     key = (ep, vuln["type"])
                     if key in seen:
                         continue
                     seen.add(key)
-                    findings.append({
+                    slot.append({
                         'url': ep,
                         'type': vuln["type"],
                         'severity': vuln["severity"],
@@ -301,43 +430,76 @@ class CORSEngine(BaseEngine):
                         'acac': config["acac"],
                     })
 
-            reflection_results = await self.test_origin_reflection(ep, session)
-            findings.extend(reflection_results)
+        await self._scan_phase(
+            [_config_probe(ep) for ep in probe_order],
+            max(1.0, budget - min(budget * 0.35, (6 * deep_reserve) / rps + 2.0)),
+            "配置探测",
+        )
 
-            preflight = await self.test_preflight(ep, session)
+        # ④ 第二层：只对「已确认带 CORS 头」或「路径疑似 CORS」的端点做深挖
+        #    （Origin 反射 ATTACKER_ORIGINS[:5] + 预检，各 6 个请求）
+        deep_pool: List[Tuple[int, int, str]] = []
+        for idx, ep in enumerate(candidates):
+            cfg = configs.get(ep) or {}
+            if cfg.get("has_cors"):
+                deep_pool.append((0, idx, ep))
+            elif self._looks_like_cors_path(ep):
+                deep_pool.append((1, idx, ep))
+        deep_pool.sort(key=lambda t: (t[0], t[1]))
+        deep_cap = max(0, min(deep_reserve, (capacity - len(candidates)) // 6))
+        if len(deep_pool) > deep_cap:
+            logger.warning(
+                f"⚠️ CORS 深挖（Origin 反射 + 预检）预算只够 {deep_cap} 个端点，"
+                f"{len(deep_pool) - deep_cap} 个疑似端点未做深挖（CORS 覆盖不完整，非静默截断）"
+            )
+        deep_list = [ep for _p, _i, ep in deep_pool[:deep_cap]]
 
-            if preflight.get("supports_preflight"):
-                if preflight.get("allow_all_methods"):
-                    findings.append({
-                        'url': ep,
-                        'type': 'CORS 允许所有方法',
-                        'severity': 'Medium',
-                        'evidence': 'Access-Control-Allow-Methods: * 允许任意 HTTP 方法',
-                        'recommendation': '只允许必要的 HTTP 方法'
-                    })
+        async def _deep_probe(ep: str) -> None:
+            async with sem:
+                slot = parts.setdefault(ep, [])
+                slot.extend(await self.test_origin_reflection(ep, session))
+                preflight = await self.test_preflight(ep, session)
+                if preflight.get("supports_preflight"):
+                    if preflight.get("allow_all_methods"):
+                        slot.append({
+                            'url': ep,
+                            'type': 'CORS 允许所有方法',
+                            'severity': 'Medium',
+                            'evidence': 'Access-Control-Allow-Methods: * 允许任意 HTTP 方法',
+                            'recommendation': '只允许必要的 HTTP 方法'
+                        })
+                    if preflight.get("allow_all_headers"):
+                        slot.append({
+                            'url': ep,
+                            'type': 'CORS 允许所有头',
+                            'severity': 'Low',
+                            'evidence': 'Access-Control-Allow-Headers: * 允许任意请求头',
+                            'recommendation': '只允许必要的请求头'
+                        })
+                    if preflight.get("max_age"):
+                        try:
+                            max_age = int(preflight["max_age"])
+                            if max_age > 86400:
+                                slot.append({
+                                    'url': ep,
+                                    'type': 'CORS Max-Age 过长',
+                                    'severity': 'Low',
+                                    'evidence': f'Access-Control-Max-Age: {max_age} 秒（超过24小时）',
+                                    'recommendation': '设置合理的 Max-Age（如 3600 秒）'
+                                })
+                        except Exception:  # noqa: BLE001
+                            logger.debug("suppressed exception (engine audit)")
 
-                if preflight.get("allow_all_headers"):
-                    findings.append({
-                        'url': ep,
-                        'type': 'CORS 允许所有头',
-                        'severity': 'Low',
-                        'evidence': 'Access-Control-Allow-Headers: * 允许任意请求头',
-                        'recommendation': '只允许必要的请求头'
-                    })
+        if deep_list:
+            await self._scan_phase(
+                [_deep_probe(ep) for ep in deep_list],
+                max(0.5, budget - (time.monotonic() - started)),
+                "深挖",
+            )
 
-                if preflight.get("max_age"):
-                    try:
-                        max_age = int(preflight["max_age"])
-                        if max_age > 86400:
-                            findings.append({
-                                'url': ep,
-                                'type': 'CORS Max-Age 过长',
-                                'severity': 'Low',
-                                'evidence': f'Access-Control-Max-Age: {max_age} 秒（超过24小时）',
-                                'recommendation': '设置合理的 Max-Age（如 3600 秒）'
-                            })
-                    except Exception:  # noqa: BLE001
-                        logger.debug("suppressed exception (engine audit)")
+        # ⑤ 按原端点顺序回填（保持"同端点内 config → 反射 → 预检"的产出顺序）
+        for ep in candidates:
+            findings.extend(parts.get(ep) or [])
 
         logger.info(f"✅ CORS 扫描完成，发现 {len(findings)} 个问题")
         return findings
@@ -546,32 +708,59 @@ class CRLFEngine(BaseEngine):
                         return bypass_result
                     continue
 
-                # ===== 检测 CRLF 注入 =====
-                if self._has_crlf_injection(headers, text, payload):
-                    evidence = self._extract_crlf_evidence(headers, text)
-                    return {
-                        'url': url,
-                        'parameter': param,
-                        'payload': _sent_payload,
-                        'type': f'CRLF注入({desc})',
-                        'severity': 'High',
-                        'ai_verdict': '高',
-                        'evidence': evidence,
-                        'injected_headers': self._find_injected_headers(headers),
-                        'recommendation': '对用户输入进行严格过滤和编码'
-                    }
-
-                # ===== 检测响应拆分 =====
-                if self._has_response_splitting(text):
+                # ===== 检测 CRLF 注入 / 响应拆分（2026-10-20 判据重做：只看**响应头**）=====
+                # 旧判据 = "_has_crlf_injection(headers, text, payload)" 一旦 headers 不命中
+                # 就回退到 `indicator in text` / `'\\r\\n' in text`，即「响应体里出现注入串」
+                # 也算注入；再加上 "_has_response_splitting(text)" 纯 body 判定（'<html><body>'、
+                # 'Content-Type: text/html' 这些**每个正常页面都有**的串）⇒ GT 负样本 /safe 把
+                # 参数值回显进 <pre> 就被判成 Critical 响应拆分（R10 实证误报）。
+                # 真正的 CRLF 响应拆分在语义上只有一个证据：**攻击者控制的头字段落到了响应头集合里**。
+                # 故改为二分：
+                #   header_hit（头里出现注入头名/值、或 Location/Set-Cookie 值含 payload 片段）
+                #       ⇒ Critical（头被注入 = 响应拆分成立）
+                #   body hit 且头干净 ⇒ 只是**弱证据**（服务端回显/转义失效），降为 Info 且
+                #       confirmed=False / is_candidate=False，绝不单独定 Critical/High。
+                _base_headers = (normal_resp[2] if isinstance(normal_resp, tuple) and len(normal_resp) > 2 else {})
+                header_hit = self._header_injection_hit(headers, _sent_payload, _base_headers)
+                if header_hit:
                     return {
                         'url': url,
                         'parameter': param,
                         'payload': _sent_payload,
                         'type': f'CRLF注入-响应拆分({desc})',
                         'severity': 'Critical',
-                        'ai_verdict': '高',
-                        'evidence': f'检测到响应拆分特征: {text[:200]}',
-                        'recommendation': '禁止用户输入中的 CRLF 字符'
+                        'engine_confidence': '高',
+                        'confidence': 'high',
+                        'confirmed': True,
+                        'is_candidate': True,
+                        'evidence': self._extract_crlf_evidence(headers, text),
+                        'injected_headers': header_hit,
+                        'recommendation': '禁止用户输入中的 CRLF 字符；对写入响应头的参数做严格校验/编码'
+                    }
+
+                # ===== 弱证据：响应体里的回显/拆分特征串（不得单独定高危）=====
+                # 判据边界（为什么只给 Info）：body 里出现 'X-Test: injected' 只能说明
+                # 「输入未经转义进入了 HTML 文本节点」，这是回显/输出编码问题，不是头注入；
+                # 头干净 ⇒ 无法证明攻击者控制了头字段。旧实现把它定 Critical 是口径错误。
+                _body_weak = self._body_echo_weak_evidence(text)
+                if _body_weak:
+                    return {
+                        'url': url,
+                        'parameter': param,
+                        'payload': _sent_payload,
+                        'type': f'CRLF输入回显({desc})',
+                        'severity': 'Info',
+                        'engine_confidence': '信息',
+                        'confidence': 'low',
+                        'confirmed': False,
+                        'is_candidate': False,
+                        'evidence': _body_weak,
+                        'injected_headers': [],
+                        'recommendation': (
+                            '响应头未被注入，暂不构成响应拆分；建议核对输出编码 '
+                            '（HTML 转义），并在写入响应头的参数上做 CRLF 过滤'
+                        ),
+                        'method': 'crlf_body_echo_weak',
                     }
 
                 # ===== 检测日志伪造 =====
@@ -582,7 +771,7 @@ class CRLFEngine(BaseEngine):
                         'payload': _sent_payload,
                         'type': f'CRLF注入-日志伪造({desc})',
                         'severity': 'Medium',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'evidence': f'检测到日志伪造特征: {text[:200]}',
                         'recommendation': '对日志输入进行过滤'
                     }
@@ -628,78 +817,287 @@ class CRLFEngine(BaseEngine):
 
         return True
 
-    def _has_crlf_injection(self, headers: Dict, text: str, payload: str) -> bool:
-        """检测是否有 CRLF 注入"""
-        # 检查响应头
-        for indicator in self.CRLF_INDICATORS:
-            # 检查头
-            for key, value in headers.items():
-                if indicator in key or indicator in value:
-                    return True
+    # ===== 2026-10-20 CRLF 判据重做：以响应头为唯一强证据 =====
+    # 头名黑名单：这些头出现在响应头集合里，说明 payload 真的穿过了头部拼接
+    CRLF_INJECTABLE_HEADERS = (
+        'set-cookie', 'location', 'content-length', 'x-test', 'x-test2', 'x-header',
+        'x-forwarded-for', 'x-real-ip', 'x-host', 'x-original-url', 'x-rewrite-url',
+        'x-forwarded-host', 'x-forwarded-scheme', 'x-forwarded-proto',
+        'cache-control', 'expires', 'pragma', 'refresh', 'link',
+    )
+    _HDR_CRLF_RE = re.compile(r"\r|\n|%0d|%0a", re.IGNORECASE)
+    _HDR_STATUSLINE_RE = re.compile(r"HTTP/\d\.\d\s+\d{3}", re.IGNORECASE)
+    _HDR_NAMEISH_RE = re.compile(
+        r"(?i)\b(?:set-cookie|location|content-length|content-type|x-test2?|x-header|"
+        r"x-forwarded-[a-z]+|x-original-url|x-rewrite-url|cache-control|pragma|expires)\s*:"
+    )
+    # 展示用窄名单：避免把 Content-Type: text/html 这类正常头列为注入头
+    CRLF_INJECTED_HEADER_NAMES = (
+        'set-cookie', 'location', 'x-test', 'x-test2', 'x-header', 'content-length',
+        'x-forwarded-for', 'x-real-ip', 'x-host', 'x-original-url', 'x-rewrite-url',
+        'x-forwarded-host', 'refresh',
+    )
 
-            # 检查响应体
-            if indicator in text:
-                return True
+    @staticmethod
+    def _iter_header_items(headers) -> List[Tuple[str, str]]:
+        """把 httpx.Headers / dict / [(k, v)] 统一成 [(k, v), ...]。"""
+        items: List[Tuple[str, str]] = []
+        if not headers:
+            return items
+        try:
+            if hasattr(headers, "multi_items"):
+                for k, v in headers.multi_items():
+                    items.append((str(k), str(v)))
+                return items
+            if hasattr(headers, "items"):
+                for k, v in headers.items():
+                    items.append((str(k), str(v)))
+                return items
+            if isinstance(headers, (list, tuple)):
+                for pair in headers:
+                    items.append((str(pair[0]), str(pair[1])))
+        except Exception:  # noqa: BLE001
+            return items
+        return items
 
-        # 检查 payload 中的 CRLF 序列是否在响应中
-        crlf_sequences = ['\r', '\n', '\r\n']
-        for seq in crlf_sequences:
-            if seq in payload and seq in text:
-                return True
+    # payload 携带的头名里，**只有这些**在响应头中出现才构成"头被注入"的证据：
+    # 客户端可观测/可影响请求语义的头（Cookie / 重定向 / 缓存 / 长度）。
+    # 为什么排除 Content-Type（2026-10-20 回归实证）：正常 HTML 响应**本来就带**
+    # Content-Type，一旦基线没声明该头（fixture/极简响应），'payload 里带的头名出现了'
+    # 就会把干净响应误判成 Critical 响应拆分。Content-Type 本身不可观测、不改变
+    # 请求语义，不构成 CRLF 危害 ⇒ 不作为强证据（头值里含换行仍会命中性判据 2）。
+    # 内建头白名单：任何**正常**响应都可能自带，绝不因为「payload 提到了它」就当成注入。
+    # 它们既不承载攻击者可控语义（Content-Type/Server/Date…），也不构成响应拆分。
+    CRLF_BUILTIN_HEADERS = (
+        'content-type', 'content-encoding', 'content-language', 'content-location',
+        'server', 'date', 'age', 'connection', 'keep-alive', 'transfer-encoding',
+        'x-powered-by', 'x-aspnet-version', 'x-aspnetmvc-version', 'x-runtime',
+        'etag', 'last-modified', 'accept-ranges', 'strict-transport-security',
+        'x-content-type-options', 'x-xss-protection', 'alt-svc',
+    )
+    CRLF_OBSERVABLE_HEADERS = (
+        'set-cookie', 'set-cookie2', 'location', 'content-length', 'refresh',
+        'access-control-allow-origin', 'access-control-allow-credentials',
+        'cache-control', 'pragma', 'expires', 'vary', 'link', 'x-frame-options',
+    )
 
-        return False
+    @classmethod
+    def _baseline_header_names(cls, headers) -> set:
+        """基线响应里本来就有的头名（小写）—— 命中它们不算注入。"""
+        return {k.strip().lower() for k, _v in cls._iter_header_items(headers)}
 
-    def _extract_crlf_evidence(self, headers: Dict, text: str) -> str:
-        """提取 CRLF 注入证据"""
-        # 检查头中的注入
-        for key, value in headers.items():
-            for indicator in self.CRLF_INDICATORS:
-                if indicator in key or indicator in value:
-                    return f'响应头包含注入内容: {key}: {value[:100]}'
+    @staticmethod
+    def _norm_header_name(name: str) -> str:
+        """把头名归一化后再比对：去空白、小写、下划线当连字符。
 
-        # 检查响应体
-        for indicator in self.CRLF_INDICATORS:
-            if indicator in text:
-                idx = text.find(indicator)
-                start = max(0, idx - 30)
-                end = min(len(text), idx + len(indicator) + 30)
-                return f'响应体包含注入内容: {text[start:end]}'
+        为什么需要：payload 与真实响应头名的写法可能不一致（X_Test vs X-Test、
+        Set_Cookie vs Set-Cookie，HTTP/2 还会强制小写），逐字符比对会漏判。
+        """
+        return str(name or "").strip().lower().replace("_", "-")
 
-        return text[:200]
+    @staticmethod
+    def _value_carries_payload(value: str, payload: str, tokens: List[str]) -> bool:
+        """该响应头的值里是否承载了 payload 的语义片段（而不是服务端自己发的空值）。
 
-    def _find_injected_headers(self, headers: Dict) -> List[str]:
-        """查找被注入的响应头"""
-        injected = []
-        for key, value in headers.items():
-            for indicator in self.CRLF_INDICATORS:
-                if indicator in key or indicator in value:
-                    injected.append(f'{key}: {value[:50]}')
-                    break
+        用途：可观测头（Set-Cookie/Location/…）光"出现"不算数 —— 服务端本来就可能发。
+        必须能看出值来自 payload：含 CR/LF 残留、含状态行、含 'Name:' 形态，
+        或含 payload 里 >=4 字符的 token。空值 / 纯 '/' 这类空转不算。
+        """
+        v = str(value or "")
+        if not v.strip():
+            return False
+        if CRLFEngine._HDR_CRLF_RE.search(v) or CRLFEngine._HDR_STATUSLINE_RE.search(v):
+            return True
+        if CRLFEngine._HDR_NAMEISH_RE.search(v):
+            return True
+        v_low = v.lower()
+        return any(tok in v_low for tok in tokens if len(tok) >= 4)
+
+    def _header_injection_hit(self, headers, payload: str,
+                              baseline_headers=None) -> List[str]:
+        """CRLF 响应拆分的唯一强判据：攻击者控制的头字段出现在响应头里。
+
+        只看响应头，完全不看响应体。三条任一命中即返回注入头清单：
+          1. payload 携带的头名（X-Test / Set-Cookie / Location …）出现在响应头里，
+             且该头名在基线响应里本来不存在（排除服务端自己就发 Set-Cookie 的情况）；
+             **基线未声明任何头时不适用** —— 此时无从证明「本来不存在」；
+          2. 任意响应头的值里出现 CR/LF（字面或 %0d%0a 残留）、或出现 HTTP/x.y NNN
+             状态行、或出现 Header-Name: 形态 => 头值被拼进了新头/新响应；
+          3. 关键头（Location / Set-Cookie / Content-Length / Refresh / Link）的值里
+             含 payload 的可辨识片段（>=4 字符 token），即攻击者的值到了这些头里。
+
+        比对方式：头名不区分大小写做集合比对（payload 头名 vs 响应头名 vs 基线头名），
+        头值做子串比对；payload 同时取实际发送形态与还原真 CRLF 的语义形态，
+        所以编码残留与真换行两种落点都能命中。
+        """
+        try:
+            raw_payload = str(payload or "")
+            semantic = raw_payload
+            for enc, dec in (("%0d%0a", "\r\n"), ("%0D%0A", "\r\n"),
+                             ("%0a%0d", "\n\r"), ("%0d", "\r"), ("%0a", "\n")):
+                semantic = semantic.replace(enc, dec)
+
+            # 只取**注入进来的**头名：CR/LF 之后跟 'Name:' 的那个。
+            # 不能把 payload 开头的 'Content-Type: text/html' 当注入头名 ——
+            # 那是攻击者想写入的头，只有它真出现在响应头（且基线没有）才算证据。
+            payload_header_names_norm = {
+                self._norm_header_name(m.group(1))
+                for m in re.finditer(r"(?i)[\r\n]+\s*([A-Za-z][A-Za-z0-9_-]{1,40})\s*:", semantic)
+            }
+            # 头名归一化到原形（content-type），便于与响应头名/基线头名同口径比对
+            payload_header_names_flat = {
+                n.replace("-", "") for n in payload_header_names_norm
+            }
+            value_tokens = [
+                t.lower() for t in re.findall(r"[A-Za-z0-9]{4,}", semantic)
+                if t.lower() not in ("http", "html", "body", "true", "evil", "hacked")
+            ]
+            base_names = self._baseline_header_names(baseline_headers)
+            # 基线是否声明了任何响应头。基线 headers 为空/缺失时，「该头本来不存在」
+            # 这件事**无法证明** —— 正常页面本来就带 Content-Length/Content-Type，
+            # 空基线会把它们统统当成 payload 造出来的新头 ⇒ 产 Critical 抢类型。
+            # 2026-10-20 实测：normal_resp 传 {} 时 /shiro/app、/safe、/package.json、
+            # /.env 四个端点全部产 'CRLF注入-响应拆分(响应拆分-空响应)'，
+            # injected_headers 全是响应自带的 'Content-Length: NN'，与实际是否
+            # 发生头注入无关。判据 2（头值含 CR/LF/状态行/Name: 形态）不依赖基线，
+            # 仍然生效 ⇒ 真注入不会被漏掉。
+            _base_has_headers = bool(base_names)
+            hits: List[str] = []
+
+            for key, value in self._iter_header_items(headers):
+                k_low = key.strip().lower()
+                v_str = str(value)
+                v_low = v_str.lower()
+
+                k_norm = self._norm_header_name(key)
+                # 归一化（去连字符）后再比对：Set-Cookie / set_cookie / SetCookie 同口径
+                k_flat = k_norm.replace("-", "")
+                named_by_payload = k_norm in payload_header_names_norm or k_flat in payload_header_names_flat
+                # ⚠️ 只有「非内建头」（X-* 自定义头、Set-Cookie 这类攻击者才会主动塞的头）
+                # 才适用「payload 点名 + 基线没有 ⇒ 该头是 payload 造出来的」。
+                # 内建头（Content-Type / Server / X-Powered-By / Date …）正常响应本来就有，
+                # 基线没声明它们（minimal fixture、HEAD 响应）时绝不能据此定 Critical ——
+                # 这正是 2026-10-20 在 GT 负样本 /safe 上把 <pre> 回显判成响应拆分的同型错误。
+                if (_base_has_headers
+                        and named_by_payload
+                        and k_low not in base_names
+                        and k_norm not in self.CRLF_BUILTIN_HEADERS):
+                    hits.append(key + ": " + v_str[:60])
+                    continue
+                # 只认**可观测头**（Set-Cookie / Location / Content-Length / 缓存头）
+                # 被 payload 点名后新出现；Content-Type 这类正常页面天生就带的头不算
+                # （否则基线未声明它的极简响应会被误判成 Critical —— 2026-10-20 回归）。
+                if (k_norm in self.CRLF_OBSERVABLE_HEADERS
+                        and _base_has_headers
+                        and named_by_payload
+                        and k_low not in base_names
+                        and self._value_carries_payload(v_str, payload, value_tokens)):
+                    hits.append(key + ": " + v_str[:60])
+                    continue
+                # 内建头名（Content-Type / X-Powered-By 这类）不可观测、不改变语义：
+                # payload 点名它、响应里也有它，**不构成注入证据**（正常页面本来就会发它）。
+                # 2026-10-20 回归实证：minimal 响应（基线 headers={}）+ payload
+                # '\r\nContent-Type: text/html' ⇒ 旧逻辑把干净的 'ok' 判成 Critical。
+                if self._HDR_CRLF_RE.search(v_str) or self._HDR_STATUSLINE_RE.search(v_str):
+                    hits.append(key + ": " + v_str[:60])
+                    continue
+                if self._HDR_NAMEISH_RE.search(v_str):
+                    hits.append(key + ": " + v_str[:60])
+                    continue
+                if k_low in ("location", "set-cookie", "content-length", "refresh", "link"):
+                    if any(tok in v_low for tok in value_tokens if len(tok) >= 4):
+                        hits.append(key + ": " + v_str[:60])
+                        continue
+
+            seen = set()
+            uniq: List[str] = []
+            for h in hits:
+                hk = h.split(":", 1)[0].strip().lower()
+                if hk in seen:
+                    continue
+                seen.add(hk)
+                uniq.append(h)
+            return uniq[:5]
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _has_crlf_injection(self, headers, text: str, payload: str,
+                            baseline_headers=None) -> bool:
+        """CRLF 注入判定（2026-10-20 收口）= 只看响应头。
+
+        历史缺陷：旧实现在 headers 不命中后回退到 indicator in text（响应体里出现
+        X-Test: injected 等串就算注入）以及换行 in text（请求里的换行出现在响应体
+        里也算），于是服务端把参数值回显进 HTML 就被判成 CRLF 注入 —— GT 负样本
+        /safe 上的 Critical/High 误报即由此而来。响应体不是头：body 里的回显只能
+        证明输出编码问题，降级为 _body_echo_weak_evidence() 的 Info 弱证据。
+        """
+        return bool(self._header_injection_hit(headers, payload, baseline_headers))
+
+    def _body_echo_weak_evidence(self, text: str) -> str:
+        """弱证据：响应体里回显了注入特征串，但响应头干净。
+
+        返回非空字符串 = 有一个不该定高危的观察，调用方据此产 Info（不是 Critical）。
+        """
+        if not text:
+            return ""
+        body = str(text)
+        for indicator in ("X-Test: injected", "X-Test2: injected2",
+                          "Set-Cookie: session=evil", "Location: http://evil.com",
+                          "Hacked</body>", "HTTP/1.1 200 OK"):
+            if indicator in body:
+                idx = body.find(indicator)
+                seg = body[max(0, idx - 30): min(len(body), idx + len(indicator) + 30)]
+                return "响应体回显注入特征（响应头干净，非头注入）: " + seg
+        if len(re.findall(r"HTTP/\d\.\d \d{3}", body)) >= 2:
+            return "响应体出现多个 HTTP 状态行（响应头干净，疑似回显）: " + body[:160]
+        return ""
+
+    def _extract_crlf_evidence(self, headers, text: str) -> str:
+        """从响应头提取注入证据（body 不再参与强证据）。"""
+        injected = self._find_injected_headers(headers)
+        if injected:
+            return "响应头包含注入内容: " + "; ".join(injected[:3])
+        for key, value in self._iter_header_items(headers):
+            v_str = str(value)
+            if self._HDR_CRLF_RE.search(v_str) or self._HDR_STATUSLINE_RE.search(v_str):
+                return "响应头包含注入内容: " + key + ": " + v_str[:100]
+        return "响应头未见注入头（证据不足）"
+
+    def _find_injected_headers(self, headers) -> List[str]:
+        """列出响应头里的注入痕迹（头名窄名单 / 头值含换行 / 头值含头名形态）。"""
+        injected: List[str] = []
+        for key, value in self._iter_header_items(headers):
+            k_low = key.strip().lower()
+            v_str = str(value)
+            if k_low in self.CRLF_INJECTED_HEADER_NAMES:
+                injected.append(key + ": " + v_str[:50])
+                continue
+            if self._HDR_CRLF_RE.search(v_str) or self._HDR_STATUSLINE_RE.search(v_str):
+                injected.append(key + ": " + v_str[:50])
+                continue
+            if self._HDR_NAMEISH_RE.search(v_str):
+                injected.append(key + ": " + v_str[:50])
         return injected[:5]
 
     def _has_response_splitting(self, text: str) -> bool:
-        """检测响应拆分"""
-        splitting_indicators = [
-            'HTTP/1.1 200 OK',
-            'HTTP/1.0 200 OK',
-            'HTTP/1.1 302 Found',
-            'HTTP/1.0 302 Found',
-            'Content-Length: 0',
-            'Content-Type: text/html',
-            '<html><body>',
-        ]
+        """响应拆分特征串（仅弱证据/诊断用，禁止据此产高危）。
 
-        # 检查是否包含多个 HTTP 响应
-        http_matches = re.findall(r'HTTP/\d\.\d \d{3}', text)
-        if len(http_matches) >= 2:
+        历史缺陷：本方法只看 body，且 Content-Type: text/html、<html><body>
+        这类串每个正常 HTML 页面都有 => 拿它的 True 去产 Critical 必然全站误报
+        （GT 负样本 /safe 的 Critical 响应拆分就是这样来的）。
+        强判据见 _header_injection_hit()。
+        """
+        if not text:
+            return False
+        if len(re.findall(r"HTTP/\d\.\d \d{3}", text)) >= 2:
             return True
-
-        # 检查是否包含完整的响应头
-        for indicator in splitting_indicators:
+        for indicator in ("HTTP/1.1 200 OK", "HTTP/1.0 200 OK", "Content-Length: 0"):
             if indicator in text:
                 return True
-
         return False
+
+
+
 
     def _has_log_forgery(self, text: str) -> bool:
         """检测日志伪造"""
@@ -772,7 +1170,7 @@ class CRLFEngine(BaseEngine):
                         'payload': test_payload,
                         'type': f'CRLF注入-编码绕过({desc})',
                         'severity': 'High',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'evidence': f'使用 {desc} 成功注入',
                         'recommendation': '对输入进行深度解码后过滤'
                     }
@@ -901,7 +1299,7 @@ class HPPEngine(BaseEngine):
             'type': 'HPP（HTTP参数污染）',
             # 见 docs/records/incidents/2026-09-16-hpp-missing-severity.md —— 原实现漏了 severity ⇒ 报告里为空，且被验证分档判进最低档（Low/Info）从而静默跳过 HTTP 验证/exploit。
             'severity': 'Medium',
-            'ai_verdict': '高（后端接受同名多值）' if confidence == 'high' else '中（响应异常）',
+            'engine_confidence': '高（后端接受同名多值）' if confidence == 'high' else '中（响应异常）',
             'confidence': confidence,
             'evidence': evidence,
             'semantic': semantic,

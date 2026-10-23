@@ -18,6 +18,8 @@
 """
 from __future__ import annotations
 
+import logging
+
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -31,6 +33,7 @@ __all__ = [
     "ScanProfile",
     "BudgetResult",
     "PROFILES",
+    "FAST_COVERAGE_ENGINES",
     "PRIORITY_P0",
     "PRIORITY_P1",
     "engine_priority",
@@ -40,6 +43,8 @@ __all__ = [
     "apply_budget",
 ]
 
+logger = logging.getLogger(__name__)
+
 # ---------------------------------------------------------------
 # 引擎优先级（预算裁减时"先丢谁"的唯一事实源）
 # ---------------------------------------------------------------
@@ -47,12 +52,24 @@ __all__ = [
 PRIORITY_P0: Tuple[str, ...] = (
     "sqli", "xss", "cmdi", "lfi", "ssrf", "ssti",
     "deserialization", "idor", "jwt", "file_upload",
+    # 2026-10-19：注入族核心引擎提级 —— nosql/open_redirect/struts2_ognl 原在 P1，
+    # fast 档（engines=P0）下被 engine_allowlist_for 白名单裁掉，hint 也救不了
+    # （hint 追加条件 _h in engine_priority 同样受白名单约束）⇒ 靶场实测
+    # /nosql /redirect /struts2/action 三端点 fast 档结构性零检出。三者均为
+    # 强证据型注入/重定向族，提入 P0。
+    "nosql", "open_redirect", "struts2_ognl",
 )
 #: P1：高价值但不属于 P0 的引擎
 PRIORITY_P1: Tuple[str, ...] = (
     "xxe", "fastjson_deserialization", "log4shell", "shiro_rememberme",
-    "struts2_ognl", "spring4shell", "nosql", "ldap", "graphql",
-    "cors", "open_redirect", "info_leak", "api_security",
+    # 2026-10-20 修（既有 bug）：这三项已在上方 PRIORITY_P0 提级登记，P1 里的旧行
+    # 是 10-19 提级时漏删的残留 ⇒ PRIORITY_P0 ∩ PRIORITY_P1 ≠ ∅，
+    # tests/test_engine_priority_registration.py::TestNoDuplicateRegistration::
+    # test_priority_lists_are_disjoint 一直红；连带 _GENERIC_ENGINES 出现 3 个重复项
+    # （91 项 / 88 唯一）⇒ standard/deep/budget 三档的实际引擎集被重复计入。
+    # 删 P1 残留、保留 P0 登记：优先级语义不变（三者仍是 P0=2），档位集合去重。
+    "spring4shell", "ldap", "graphql",
+    "cors", "info_leak", "api_security",
     "mass_assignment", "auth_enumeration", "idor_dual_session",
     "security_headers", "backup_file_leak", "source_code_leak",
     # 2026-10-10：钓鱼域名仿冒判定（`engines/phishing_domain_engine.py`）。
@@ -64,10 +81,125 @@ PRIORITY_P1: Tuple[str, ...] = (
     # 反过来说：本行删掉 ⇒ 引擎在启用档位时零调度（测试会红，见
     # tests/test_phishing_domain.py 的档位可见性用例）。
     "phishing_domain",
+    # 2026-10-11：AD 只读枚举 + 攻击路径分析。
+    #   补登记原因与上面 `phishing_domain` **完全同型**：`engine_priority()`
+    #   未登记 = 0，而 `apply_budget` 的裁减顺序是「低优先级 → 高成本 → 名称字典序」
+    #   ⇒ 优先级 0 = **第一个被裁**。
+    #   实测当前影响为零（`ad_enum` 只被 `ad-assessment` 一个档位引用，且
+    #   `apply_budget(ad-assessment)` 得 `dropped=()` —— 只剩 1 个引擎触发
+    #   「最小可用集」保护；`estimate.requests=3` 也远低于 `budget_requests=50`）。
+    #   但它是**隐患**：档位一旦加入第二个引擎、或预算调到 < 3，
+    #   `ad_enum` 会**第一个**被裁掉 ⇒ 档位静默失去 AD 能力（形态与
+    #   「声明了但没接线」同族）。
+    "ad_enum",
+    # 2026-10-11：`api` 档位里的 5 个引擎（全局体检时与 `ad_enum` **同型**漏项）。
+    #   实测 `apply_budget(api)` 当前 `dropped=0`（estimate.requests=116 远低于
+    #   budget_requests=4000）⇒ **当下不影响裁减**，但它们与 `ad_enum` 一样处于
+    #   「优先级 0 = 预算裁减的第一个目标」的位置：预算一旦收紧或档位加入
+    #   更多引擎，这 5 个会**先**被裁掉。
+    #   登记为 P1（API 安全属高价值、非通用 Web P0 范畴）。
+    "api_version",
+    "api_version_diff",
+    "mobile_api",
+    "oauth",
+    "rate_limit",
+    # 2026-10-12：OT 只读探测与协议 fuzzing（GAP_CLOSURE_PLAN P2-1 / P2-3）。
+    #   补登记原因与 `ad_enum` **完全同型**：`engine_priority()` 未登记 = 0，
+    #   而 `apply_budget` 的裁减顺序是「低优先级 → 高成本 → 名称字典序」
+    #   ⇒ 优先级 0 = **第一个被裁**。
+    #   这两个引擎都只被各自的**专用单引擎档位**引用
+    #   （`ot-readonly` / `fuzz-optin`），实测 `apply_budget` 得
+    #   `dropped=()` —— 只剩 1 个引擎触发「最小可用集」保护。
+    #   但它们是**隐患**：档位一旦加入第二个引擎、或预算调到 < 1，
+    #   引擎会**第一个**被裁掉 ⇒ 档位静默失去该能力（与「声明了但没接线」同族）。
+    #   登记为 P1（既非通用 Web P0，也不是"顺手加一项"）。
+    #   ⚠️ 另注：两引擎均为**目标型**（`requires_artifact=False`），
+    #      但 `protocol_fuzz` 默认关（`FUZZ_DEFAULT_ENABLED=False`）、
+    #      `ot_probe` 要求显式 authorities ⇒ 未授权时 fail-closed 拒绝，
+    #      与 `ad_enum` 同形态。
+    # 2026-10-15：平台化补登记（50 个「零档位可见」引擎）。
+    #   病灶：登记前 registered=94 而 P0(10)+P1(28)=38 ⇒ 56 个引擎
+    #   `engine_priority()==0`，而 `_GENERIC_ENGINES`（standard/deep/budget
+    #   三档的引擎集）只有 36 个 ⇒ 这 56 个既被 `engine_allowlist_for` 从启用档位
+    #   整段裁掉，又是 `apply_budget` 裁减的第一目标 ⇒ **档位静默失去能力**。
+    #   补登记依据：探针 `_runtime_cache/verify/acc/prio_plan_probe.py` 逐个证明
+    #   这 50 个在 `phases_taskgen` 里**有真实的参数级或目标级调度路径**
+    #   （param_level 池 / global_level 池），不是「顺手加一项」。
+    #   有意不登记的 6 个：`deep_chimera`（tests/test_cost_model.py:182 钉 0）、
+    #   `graphql_introspection`/`iac_misconfig`/`mobile_static`/`re_static`/
+    #   `symbolic_logic`（全在 `_known_unscheduled`；样本型 3 个
+    #   `requires_artifact=True` 必须保持 0 且不出现在任何档位的 engines 里）。
+    "admin_console_exposure", "backend_component_cve", "business_logic", "business_probe", "cache_poison",
+    "cloud_container_exposure", "confluence_exposure", "container_platform_exposure", "container_security",
+    "crlf", "csrf", "css_exfiltration", "dns_rebinding",
+    "dns_security", "dom_clobbering", "dotnet_deserialization", "el_injection",
+    "exposure_fingerprint", "host_header", "hpp", "http2_ws",
+    "js_library_cve", "jsonp_hijacking", "llm_agent_injection", "llm_injection",
+    "metamorphic", "nacos_exposure", "parsing_shadow", "password_reset",
+    "prometheus_metrics", "prototype_pollution", "race_condition", "request_smuggling",
+    "rfi", "sequence_chain", "session", "solr_exposure",
+    "spring_actuator", "spring_cloud_gateway", "ssi_injection", "state_chain",
+    "stored_tracker", "subdomain_takeover", "swagger_api_doc", "tls_security",
+    "verb_tampering", "view_state", "weak_credential", "web_cache_deception",
+    "websocket_security", "xpath_injection",
+    # 2026-10-19：依赖清单深度解析（`engines/dependency_manifest_engine.py`）。
+    #   接线必需，与 `phishing_domain` 同型：未登记 = engine_priority()==0 = 预算裁减第一目标，
+    #   且 `engine_allowlist_for` 会把未进档位引擎集的全局引擎整段裁掉。
+    "dependency_manifest",
+    "ot_probe",
+    "protocol_fuzz",
+)
+
+#: fast 档的「检出覆盖补全集」（2026-10-20 新增，**不是把 P1 提成 P0**）。
+#:
+#: 定因依据（实测，非猜测）：把 scripts/local_lab.py 的 72 个 GT 端点按
+#: 「期望类型 → 应有引擎」映射后，对照 fast 档原本的引擎集（= PRIORITY_P0 的 13 个），
+#: **44/72（61%）个 GT 端点没有任何对应引擎 ⇒ 结构性不可能检出**，
+#: fast 档理论天花板 ≈ 28/72 = 38.9%，而 R4/R5/R6 实测只有 4.2% / 6.9% / 6.9%。
+#: 被裁掉的是整族而非零星：xxe(1) ldap(1) cors(1)
+#: js_library_cve(19 个 /static/* 组件) dependency_manifest(20 个清单文件)
+#: business_logic(2) business_probe(2)。
+#:
+#: 为什么**不动 PRIORITY_P0**（曾考虑过，否决）：
+#:   ① engine_priority() 同时被 apply_budget 的裁减顺序消费（P0=2 / P1=1 / 未登记=0），
+#:      把 P1 提成 P0 等于同时改掉预算裁减语义，影响 standard/deep/budget 三个档位；
+#:   ② tests/test_cost_model.py::test_priority_mapping 钉着 engine_priority('xxe') == 1，
+#:      那是既有契约，不该为一个档位的覆盖缺口去改。
+#: 因此只用「档位引擎集 = P0 + 补全集」这个**更窄**的开关：优先级语义一字不动。
+#:
+#: 契约：本元组的每一项都必须已登记进 PRIORITY_P1（否则 engine_priority()==0 ⇒
+#: 既是预算裁减第一目标，又会被 tests/test_engine_priority_registration.py 判红）。
+FAST_COVERAGE_ENGINES: Tuple[str, ...] = (
+    "xxe",
+    "ldap",
+    "cors",
+    "js_library_cve",
+    "dependency_manifest",
+    "business_logic",
+    "business_probe",
 )
 
 _P0_SET = frozenset(PRIORITY_P0)
 _P1_SET = frozenset(PRIORITY_P1)
+
+# 通用档位（standard / deep / budget）的引擎集 = P0 + P1，但**排除"须显式开启"的引擎**。
+#
+# 2026-10-12：`ot_probe` / `protocol_fuzz` 登记进 PRIORITY_P1 后，被
+# `PRIORITY_P0 + PRIORITY_P1` 自动吸收进三个通用档位 ⇒ **语义错位**：
+#   * `protocol_fuzz` 默认关（`FUZZ_DEFAULT_ENABLED=False`）⇒ 每次 standard 扫描
+#     都会走一遍闸一并留下 warning + 覆盖率账本里一条 BLOCKED ⇒ 「默认关」变成
+#     「默认吵」，而能力本身一次都没跑。**默认关的能力不该被通用档位调度。**
+#   * `ot_probe` 要求显式 authorities，且探测的是 Modbus/S7/ENIP 等**工业协议端口**
+#     ⇒ 挂在通用 Web 档位上会对普通 Web 目标发起工业协议连接（额外端口 + 额外噪声）。
+# 两者都只应由各自的**专用单引擎档位**（`ot-readonly` / `fuzz-optin`）触达。
+#
+# ⚠️ 不能改为「把两者移出 PRIORITY_P1」：那样 `engine_priority()==0`，
+#    `test_engine_priority_registration.py:26-39` 会红（专用档位里确实引用了它们），
+#    且预算收紧时它们会被**第一个**裁掉。
+_OPT_IN_ENGINES = frozenset({"ot_probe", "protocol_fuzz"})
+_GENERIC_ENGINES: Tuple[str, ...] = tuple(
+    e for e in (PRIORITY_P0 + PRIORITY_P1) if e not in _OPT_IN_ENGINES
+)
 
 
 def engine_priority(engine_name: str) -> int:
@@ -151,8 +283,11 @@ class ScanProfile:
 PROFILES: Dict[str, ScanProfile] = {
     "fast": ScanProfile(
         name="fast",
-        description="快速：仅 P0 引擎、浅 payload，先判断是否存在明显问题",
-        engines=PRIORITY_P0,
+        description=(
+            "快速：P0 引擎 + 检出覆盖补全集（xxe/ldap/cors/组件CVE/依赖清单/业务逻辑）、"
+            "浅 payload，先判断是否存在明显问题"
+        ),
+        engines=PRIORITY_P0 + FAST_COVERAGE_ENGINES,
         default_payload_depth=4,
         concurrency=10,
         scan_timeout_s=300,
@@ -162,7 +297,7 @@ PROFILES: Dict[str, ScanProfile] = {
     "standard": ScanProfile(
         name="standard",
         description="标准：P0+P1、常规 payload 深度（默认推荐）",
-        engines=PRIORITY_P0 + PRIORITY_P1,
+        engines=_GENERIC_ENGINES,
         default_payload_depth=8,
         concurrency=5,
         scan_timeout_s=1_800,
@@ -172,7 +307,7 @@ PROFILES: Dict[str, ScanProfile] = {
     "deep": ScanProfile(
         name="deep",
         description="深度：P0+P1、加深 payload（含预算内全量），耗时长",
-        engines=PRIORITY_P0 + PRIORITY_P1,
+        engines=_GENERIC_ENGINES,
         default_payload_depth=16,
         concurrency=3,
         scan_timeout_s=7_200,
@@ -219,12 +354,59 @@ PROFILES: Dict[str, ScanProfile] = {
     "budget": ScanProfile(
         name="budget",
         description="预算模式：标准集 + 低请求上限，超限由 apply_budget 显式裁减",
-        engines=PRIORITY_P0 + PRIORITY_P1,
+        engines=_GENERIC_ENGINES,
         default_payload_depth=4,
         concurrency=5,
         scan_timeout_s=1_200,
         report_detail="summary",
         budget_requests=1_000,
+    ),
+    "ad-assessment": ScanProfile(
+        name="ad-assessment",
+        description=(
+            "AD 内网评估：仅 AD 只读枚举与攻击路径分析（LDAP 明文 + 可选 SMB 空会话）。"
+            "⚠️ 需要调用方显式传入 authorities；未授权目标会在覆盖率账本里记为 blocked。"
+            "⚠️ 本档位**不含任何利用动作** —— 不请求票据、不做口令尝试、不跑 kerbrute/nxc。"
+        ),
+        engines=("ad_enum",),
+        default_payload_depth=1,
+        concurrency=1,
+        scan_timeout_s=900,
+        report_detail="full",
+        budget_requests=50,
+    ),
+    "ot-readonly": ScanProfile(
+        name="ot-readonly",
+        description=(
+            "OT/工控**只读**协议探测：Modbus TCP / S7comm / EtherNet/IP 等设备识别与功能码扫描。"
+            "⚠️ 需要调用方显式传入 authorities；未授权目标会 fail-closed 拒绝并在覆盖率账本记为 blocked。"
+            "⚠️ 本档位**只发只读功能码**（Modbus 0x01/0x02/0x03/0x04），"
+            "写功能码（0x05/0x06/0x0F/0x10）**在数据结构上不可能出现**——"
+            "不是「过滤掉」，而是根本不在 READ_ONLY_FUNCTION_CODES 里。"
+            "⚠️ 写操作在任何授权下都可能造成生产事故，本项目**不实现**。"
+        ),
+        engines=("ot_probe",),
+        default_payload_depth=1,
+        concurrency=1,
+        scan_timeout_s=900,
+        report_detail="full",
+        budget_requests=50,
+    ),
+    "fuzz-optin": ScanProfile(
+        name="fuzz-optin",
+        description=(
+            "协议 fuzzing（**需显式开启**）：boofuzz 构造畸形报文探测解析健壮性。"
+            "⚠️ 三道闸门缺一不可：① 默认关（FUZZ_DEFAULT_ENABLED=False）；"
+            "② 目标白名单（空白名单一律拒绝，无回环豁免）；③ 请求预算硬上限（到限即停并报告）。"
+            "⚠️ fuzzing 本质是发畸形数据，与 `nmap --script` 同级危险；"
+            "**未开启不等于无风险**——本档位只说明「允许跑」，不构成对任何目标的授权。"
+        ),
+        engines=("protocol_fuzz",),
+        default_payload_depth=1,
+        concurrency=1,
+        scan_timeout_s=900,
+        report_detail="full",
+        budget_requests=50,
     ),
     "burp-led": ScanProfile(
         name="burp-led",
@@ -242,6 +424,27 @@ PROFILES: Dict[str, ScanProfile] = {
         report_detail="full",
         budget_requests=0,  # 不限（重叠车道已摘，无需靠预算裁减）
     ),
+    "full": ScanProfile(
+        name="full",
+        description=(
+            "全量档：所有已注册引擎 + 不限预算。"
+            "用于 agent 驱动的定向深挖（agent 自己负责范围与安全控制），"
+            "或人工全量审计。不是默认档。"
+            "⚠️ engines=()（空元组）= 调度侧展开全部已加载引擎"
+            "（orchestrator._apply_scan_profile 的 if prof.engines: 分支对空元组"
+            "不裁剪 ⇒ ENGINE_REGISTRY 全集随引擎新增自动跟随，无需手动补清单）。"
+            "⚠️ scan_timeout_s=0 / budget_requests=0 = 均不限。"
+            "⚠️ get_profile('full') 会打 WARNING：仅限授权范围内使用。"
+        ),
+        engines=(),  # 空元组 = 调度侧展开全部已加载引擎（勿改为显式清单）
+        default_payload_depth=8,
+        concurrency=5,  # 与 standard 一致（保守并发；"不限"的是预算与墙钟，不是并发）
+        per_request_latency_ms=DEFAULT_REQUEST_LATENCY_MS,
+        scan_timeout_s=0,  # 不限
+        report_detail="full",
+        budget_requests=0,  # 不限
+        recon_budget_ceiling_s=None,  # 不设上界
+    ),
 }
 
 #: 报告详细度合法值（与 report_generator.compact_report 对齐）
@@ -249,12 +452,19 @@ _VALID_DETAILS = frozenset({"full", "summary", "compact"})
 
 
 def get_profile(name: str) -> ScanProfile:
-    """按名取模式；未登记 → ``ValueError``（fail-closed，不静默回退）。"""
+    """按名取模式；未登记 → ``ValueError``（fail-closed，不静默回退）。
+
+    档位选择守卫（2026-10-16）：``full`` 档 = 全量引擎 + 不限预算，
+    属于显式高风险选择，取用时打 WARNING 留痕（不阻断 —— 选档位本身就是
+    显式意图，守卫只负责让"用了 full"这件事出现在日志里）。
+    """
     key = str(name or "").strip().lower()
     if key not in PROFILES:
         raise ValueError(
             f"未登记的扫描模式 {name!r}；可用: {', '.join(sorted(PROFILES))}"
         )
+    if key == "full":
+        logger.warning("full 档 = 全量引擎 + 不限预算，仅限授权范围内使用")
     return PROFILES[key]
 
 

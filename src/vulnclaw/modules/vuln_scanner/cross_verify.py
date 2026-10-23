@@ -12,9 +12,11 @@
   - cross_tool_checked    本次已尝试对照（成败皆记，供审计）
 
 fail-open 原则：工具缺失 / 超时 / 异常一律保留引擎原判定，绝不影响主流程。
-对照覆盖：CMDi→Commix；SSTI/走私/Cache Poison/配置类→Nuclei 定向模板；
+对照覆盖：SSTI/走私/Cache Poison/配置类→Nuclei 定向模板；
 SSRF/XXE/LFI-RFI/反序列化/JWT/已知CVE→Nuclei 大类 tag；
 业务逻辑（IDOR/竞态/越权）无开源替代 → 规则化（强制差分/双源证据）。
+⚠️ 2026-10-15：CMDi→Commix 的对照已移除（commix 结构性不可得，见 _CROSS_SPEC 注释）；
+CMDi 的独立 OOB 确认由 engines/web_injection_engines.py 的 cmdi 引擎自身承担。
 原则：大类级判据 + 硬证据 + 审核门兜底，不逐类枚举。
 """
 from __future__ import annotations
@@ -36,12 +38,18 @@ from vulnclaw.core.utils import vuln_category
 
 # ============================================================
 # 对照规格表：(匹配关键字, 规格)
-#   kind=commix → Commix 命令注入确认；kind=nuclei → Nuclei 定向 tags/severity
+#   kind=nuclei → Nuclei 定向 tags/severity
 # ============================================================
 _CROSS_SPEC = [
     # 大类级判据（非逐类枚举）：命中即交开源工具对照；未命中走硬证据/审核门兜底。
-    (("cmdi", "command", "rce", "命令"),
-     {"kind": "commix", "timeout": 90}),
+    # 2026-10-15：原 `(("cmdi", "command", "rce", "命令"), {"kind": "commix", ...})`
+    #   条目已删除 —— commix 二进制**结构性不可得**（不在
+    #   `core/utils.py::THIRDPARTY_TOOLS` 2706-2865 的 15 项里 ⇒
+    #   `python scan.py setup --download-thirdparty` 永远取不到它），
+    #   见 _runtime_cache/verify/acc/TOOLS_10_GAP.md §9。
+    #   能力未丢：cmdi 引擎本身已做独立 OOB 确认
+    #   （`engines/web_injection_engines.py:1009`「支持 interactsh 外带确认」），
+    #   且本层 fail-open 语义不变（未命中规格 → 走硬证据/审核门兜底）。
     (("ssti", "el_injection", "模板"),
      {"kind": "nuclei", "nuclei_tags": "ssti,template-injection,el-injection", "severity": "critical,high"}),
     (("smuggl", "走私", "te-cl", "transfer-encoding"),
@@ -90,7 +98,7 @@ def _is_biz(vuln: Dict) -> bool:
 def _apply_biz_rule(vuln: Dict) -> None:
     """E3：业务逻辑候选必须有差分/双源证据，否则标记 cross_tool_pending（审核门降档）。"""
     ev = str(vuln.get("evidence", ""))
-    ev_l = (ev + " " + str(vuln.get("ai_verdict", ""))).lower()
+    ev_l = (ev + " " + str(vuln.get("engine_confidence", ""))).lower()
     has_diff = (
         ("差分" in ev) or ("双会话" in ev) or ("oracle" in ev_l)
         or vuln.get("oracle_observation") or vuln.get("differential")
@@ -109,33 +117,6 @@ def _mark_confirmed(vuln: Dict, tool: str, out: str) -> None:
     snippet = "；".join(lines[:3])[:400]
     vuln["cross_tool_evidence"] = f"[{tool} 独立判定命中] {snippet}"
     logger.info(f"🧬 [交叉验证层] 双杀: {vuln.get('type', '')} → {tool}")
-
-
-async def _run_commix(vuln: Dict, spec: Dict) -> Optional[bool]:
-    """Commix 独立确认命令注入。工具缺失/失败 → None（保留引擎判定）。"""
-    from vulnclaw.core.tool_registry import run_tool, tool_available
-    if not tool_available("commix"):
-        logger.debug("[交叉验证层] commix 未安装，跳过 CMDi 对照")
-        return None
-    url = str(vuln.get("url", vuln.get("target", "")) or "")
-    param = str(vuln.get("parameter", vuln.get("param", "")) or "")
-    if not url or not param:
-        return None
-    timeout = int(spec.get("timeout", 90))
-    with tempfile.TemporaryDirectory(prefix="cross_commix_") as td:
-        result = await run_tool(
-            "commix",
-            args=["--url", url, "-p", param, "--batch", "--level", "1",
-                  "--output-dir", td],
-            timeout=timeout,
-        )
-    if not result.get("success"):
-        return None
-    out = (result.get("stdout") or "") + "\n" + (result.get("stderr") or "")
-    if any(m in out for m in ("is vulnerable", "identified the following", "Injection Point", "Vulnerable")):
-        _mark_confirmed(vuln, "Commix", out)
-        return True
-    return False
 
 
 def _collect_nuclei_hits(out_file: Optional[Path], result: Dict) -> List[dict]:
@@ -197,8 +178,6 @@ async def _run_nuclei(vuln: Dict, spec: Dict) -> Optional[bool]:
 
 async def _run_spec(vuln: Dict, spec: Dict) -> Optional[bool]:
     kind = spec.get("kind")
-    if kind == "commix":
-        return await _run_commix(vuln, spec)
     if kind == "nuclei":
         return await _run_nuclei(vuln, spec)
     return None

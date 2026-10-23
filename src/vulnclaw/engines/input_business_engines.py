@@ -294,7 +294,7 @@ class BusinessLogicEngine(BaseEngine):
                                 return {
                                     'url': url, 'parameter': param, 'payload': payload,
                                     'type': f'业务逻辑-支付金额篡改({desc})',
-                                    'severity': 'Critical', 'ai_verdict': '高',
+                                    'severity': 'Critical', 'engine_confidence': '高',
                                     'evidence': f'金额参数 {param} 篡改为 {payload}，响应含金额信息',
                                     'method': 'amount_tamper'
                                 }
@@ -328,7 +328,7 @@ class BusinessLogicEngine(BaseEngine):
                         return {
                             'url': url, 'parameter': param, 'payload': payload,
                             'type': f'业务逻辑-权限提升({desc})',
-                            'severity': 'Critical', 'ai_verdict': '高',
+                            'severity': 'Critical', 'engine_confidence': '高',
                             'evidence': f'角色参数改为 {payload}，出现 {admin_score} 个管理特征',
                             'method': 'role_bypass'
                         }
@@ -336,7 +336,7 @@ class BusinessLogicEngine(BaseEngine):
                         return {
                             'url': url, 'parameter': param, 'payload': payload,
                             'type': f'业务逻辑-权限提升(JSON){desc}',
-                            'severity': 'Critical', 'ai_verdict': '高',
+                            'severity': 'Critical', 'engine_confidence': '高',
                             'evidence': f'响应返回管理员权限字段: {text[:200]}',
                             'method': 'role_bypass_json'
                         }
@@ -365,7 +365,7 @@ class BusinessLogicEngine(BaseEngine):
                             return {
                                 'url': url, 'parameter': param, 'payload': payload,
                                 'type': f'业务逻辑-状态篡改({desc})',
-                                'severity': 'High', 'ai_verdict': '高',
+                                'severity': 'High', 'engine_confidence': '高',
                                 'evidence': f'状态参数 {param} 从 {original_value} 改为 {payload}',
                                 'method': 'status_manipulation'
                             }
@@ -411,7 +411,7 @@ class BusinessLogicEngine(BaseEngine):
                             return {
                                 'url': url, 'parameter': param, 'payload': mutated,
                                 'type': '业务逻辑-订单枚举(IDOR)',
-                                'severity': 'High', 'ai_verdict': '高',
+                                'severity': 'High', 'engine_confidence': '高',
                                 'evidence': f'订单ID {param} 从 {original_value} 改为 {mutated}，返回不同订单信息',
                                 'method': 'order_enumeration'
                             }
@@ -440,7 +440,7 @@ class BusinessLogicEngine(BaseEngine):
                             return {
                                 'url': url, 'parameter': param, 'payload': payload,
                                 'type': f'业务逻辑-优惠券滥用({desc})',
-                                'severity': 'High', 'ai_verdict': '高',
+                                'severity': 'High', 'engine_confidence': '高',
                                 'evidence': f'优惠券 {param}={payload} 被接受，响应含折扣信息',
                                 'method': 'coupon_abuse'
                             }
@@ -468,7 +468,7 @@ class BusinessLogicEngine(BaseEngine):
                             return {
                                 'url': url, 'parameter': param, 'payload': payload,
                                 'type': f'业务逻辑-批量操作越权({desc})',
-                                'severity': 'High', 'ai_verdict': '高',
+                                'severity': 'High', 'engine_confidence': '高',
                                 'evidence': f'批量操作参数 {param}={payload} 被接受',
                                 'method': 'batch_bypass'
                             }
@@ -492,7 +492,7 @@ class BusinessLogicEngine(BaseEngine):
                         return {
                             'url': url, 'parameter': param, 'payload': payload,
                             'type': f'业务逻辑-数量溢出({desc})',
-                            'severity': 'High', 'ai_verdict': '高',
+                            'severity': 'High', 'engine_confidence': '高',
                             'evidence': f'数量参数 {param} 改为 {payload}，服务器接受',
                             'method': 'qty_overflow'
                         }
@@ -517,7 +517,7 @@ class BusinessLogicEngine(BaseEngine):
                 return {
                     'url': url, 'parameter': param,
                     'type': '业务逻辑-参数污染',
-                    'severity': 'Medium', 'ai_verdict': '中',
+                    'severity': 'Medium', 'engine_confidence': '中',
                     'evidence': f'参数 {param} 被重复添加，两个值都被处理',
                     'method': 'param_pollution'
                 }
@@ -543,7 +543,7 @@ class BusinessLogicEngine(BaseEngine):
                                 'url': test_url,
                                 'type': '业务逻辑-流程绕过(成功页)',
                                 'severity': 'Critical',
-                                'ai_verdict': '高',
+                                'engine_confidence': '高',
                                 'evidence': f'无需前置流程即可访问 {path}，包含成功标志',
                                 'method': 'flow_bypass'
                             })
@@ -591,7 +591,7 @@ class BusinessLogicEngine(BaseEngine):
                             'url': test_url,
                             'type': '业务逻辑-2FA绕过',
                             'severity': 'Medium',  # 降级为Medium，需人工复核
-                            'ai_verdict': '中',
+                            'engine_confidence': '中',
                             'evidence': f'检测到2FA迹象，匿名访问{pp}页面包含敏感信息，需人工复核',
                             'method': '2fa_bypass',
                             'recommendation': '确认该页面是否需要2FA验证，检查用户权限控制'
@@ -620,7 +620,7 @@ class BusinessLogicEngine(BaseEngine):
                     'url': target,
                     'type': '业务逻辑-竞态条件(库存超卖)',
                     'severity': 'Critical',
-                    'ai_verdict': '高',
+                    'engine_confidence': '高',
                     'evidence': f'并发 {concurrency} 次下单，成功 {success} 次，可能超卖',
                     'method': 'stock_race'
                 })
@@ -635,7 +635,7 @@ class BusinessLogicEngine(BaseEngine):
                     'url': target,
                     'type': '业务逻辑-竞态条件(优惠券重复使用)',
                     'severity': 'High',
-                    'ai_verdict': '高',
+                    'engine_confidence': '高',
                     'evidence': f'并发 {concurrency} 次使用同一优惠券，成功 {success} 次',
                     'method': 'coupon_race'
                 })
@@ -664,7 +664,7 @@ class BusinessLogicEngine(BaseEngine):
                                         'payload': endpoint,
                                         'type': f'云元数据泄露-{cloud}',
                                         'severity': 'Critical',
-                                        'ai_verdict': '高',
+                                        'engine_confidence': '高',
                                         'evidence': f'通过 SSRF 访问 {cloud} 元数据，返回 {len(text)} 字节',
                                         'method': 'cloud_metadata'
                                     })
@@ -688,7 +688,7 @@ class BusinessLogicEngine(BaseEngine):
                             'url': list_url,
                             'type': 'S3存储桶公开',
                             'severity': 'Critical',
-                            'ai_verdict': '高',
+                            'engine_confidence': '高',
                             'evidence': f'S3 存储桶 {bucket} 可公开列出',
                             'method': 's3_public'
                         })
@@ -721,7 +721,7 @@ class BusinessLogicEngine(BaseEngine):
                                 'payload': state,
                                 'type': f'状态机绕过-{state}',
                                 'severity': 'Critical',
-                                'ai_verdict': '高',
+                                'engine_confidence': '高',
                                 'evidence': f'从 {original_value} 直接跳转到 {state}，成功修改',
                                 'method': 'state_bypass'
                             })
@@ -757,7 +757,7 @@ class BusinessLogicEngine(BaseEngine):
                     'url': target,
                     'type': '参数探索发现',
                     'severity': 'Info',
-                    'ai_verdict': '信息',
+                    'engine_confidence': '信息',
                     'evidence': f'发现隐藏参数: {", ".join(list(discovered)[:10])}',
                     'method': 'param_explorer'
                 })
@@ -1064,7 +1064,7 @@ class BusinessLogicEngine(BaseEngine):
             'url': base_url,
             'type': f'业务逻辑-AI流程异常({ai_result.get("anomaly_type", "未知")})',
             'severity': ai_result.get('severity', 'Medium'),
-            'ai_verdict': ai_result.get('confidence', '中'),
+            'engine_confidence': ai_result.get('confidence', '中'),
             'evidence': ai_result.get('evidence', 'AI 分析未提供依据'),
             'method': 'ai_flow_analysis',
             'ai_report': {

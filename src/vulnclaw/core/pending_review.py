@@ -120,6 +120,7 @@ def build_entry(kind: str, reason: str, finding: Optional[Dict] = None,
                      ("engine", "engine"), ("severity", "severity_claimed"),
                      ("confidence", "confidence"), ("evidence", "evidence"),
                      ("curl_command", "reproduce_cmd"), ("ai_verdict", "ai_verdict"),
+                     ("engine_confidence", "engine_confidence"),
                      ("verdict", "verdict"), ("original_severity", "original_severity")):
         v = f.get(src)
         if v not in (None, "", [], {}):
@@ -174,7 +175,8 @@ def to_markdown(entries: List[Dict], target: str = "", meta: Optional[Dict] = No
             title = e.get("type") or e.get("extra", {}).get("phase") or e.get("kind") or "?"
             L.append(f"### [{e.get('review_id', '')}] {title}")
             for k in ("url", "parameter", "payload", "method", "source", "engine",
-                      "severity_claimed", "confidence", "ai_verdict", "verdict", "evidence"):
+                      "severity_claimed", "confidence", "engine_confidence", "ai_verdict",
+                      "verdict", "evidence"):
                 if e.get(k):
                     L.append(f"- **{k}**：`{str(e[k])[:300]}`")
             if e.get("reproduce_cmd"):

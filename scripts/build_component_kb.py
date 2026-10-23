@@ -36,7 +36,11 @@ OSV_DIR = os.path.join(PROJECT_ROOT, "thirdparty", "osv")
 DEFAULT_OUT = os.path.join(OSV_DIR, "component_kb.json")
 
 # 每个生态对应的 zip 文件名（OSV 批量数据命名）
-ECOSYSTEMS = ("Maven", "PyPI", "npm")
+# 2026-10-17：加 "Go" —— REA 能从 Go 二进制提取完整依赖树（module path + version，
+# 如 golang.org/x/net v0.7.0），OSV Go 批量数据的包名正是同一 module path 形态 ⇒
+# 可直查影响区间。这是二进制供应链漏洞的第一条真实数据通路（此前 KB 只有
+# Maven/PyPI/npm，只能覆盖 Web 前端/后端依赖，覆盖不到 Go 编译产物）。
+ECOSYSTEMS = ("Maven", "PyPI", "npm", "Go")
 
 
 def _events_to_ranges(affected: Dict[str, Any]) -> List[Dict[str, str]]:

@@ -20,7 +20,7 @@ from vulnclaw.core.utils import (
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.oob_channel import local_oob_ldap_base, wait_local_oob
-from vulnclaw.engines.base import BaseEngine
+from vulnclaw.engines.base import BaseEngine, is_server_output
 from typing import Dict, List, Optional, Tuple
 
 
@@ -251,6 +251,15 @@ class SSRFEngine(BaseEngine):
                 else:
                     status, text = resp.status, await resp.text()
 
+                # 2026-10-18：控制面哨兵（[REQUEST-FAILED] / [REQUEST-DEDUPLICATED] /
+                # [REQUEST-BREAKER] / [REQUEST-BUDGET] / Blocked by egress/…）不是服务端输出，
+                # 其正文里的 127.0.0.1 / localhost 只是框架在自述"我没真的发出去"。
+                # 跳过本 payload —— **只收紧"本次无可用证据"，不放宽任何判定口径**：
+                # 两侧都是真实响应时，下方 _has_ssrf_indicator / 云元数据 / diff 分支行为不变。
+                if not is_server_output(status, text):
+                    self.log_debug(f"非服务端响应 (status={status})，跳过 payload: {payload[:30]}")
+                    continue
+
                 # ===== 检测 WAF =====
                 waf_type = await self.detect_waf(text)
                 if waf_type:
@@ -272,7 +281,7 @@ class SSRFEngine(BaseEngine):
                         'parameter': param,
                         'payload': payload,
                         'type': f'SSRF({desc})',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'severity': 'High',
                         'confidence': 'high',
                         'evidence': evidence,
@@ -281,14 +290,24 @@ class SSRFEngine(BaseEngine):
 
                 # ===== 检测云元数据 =====
                 if self._is_cloud_metadata(stripped_text):
+                    # 2026-10-19（去重）：云元数据命中即返回。原实现会继续落到
+                    # 下方"响应长度异常"分支 —— 同一条 URL 对同一 payload 产出
+                    # 两个 finding（云元数据 + 疑似），第二个纯属噪声。
+                    # _is_cloud_metadata 命中本身就是"响应内容异常"的真信号，
+                    # 不需要再靠长度 diff 补一刀。
+                    _cm_diff, _cm_ratio = self.has_response_diff(
+                        normal_resp,
+                        (status, text, {}),
+                        threshold=0.3
+                    )
                     return {
                         'url': url,
                         'parameter': param,
                         'payload': payload,
                         'type': f'SSRF-云元数据({desc})',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'evidence': f"检测到云元数据: {self._extract_cloud_metadata(text)}",
-                        'diff_ratio': 0.5,
+                        'diff_ratio': _cm_ratio,
                         'cloud_metadata': True
                     }
 
@@ -304,7 +323,7 @@ class SSRFEngine(BaseEngine):
                         'parameter': param,
                         'payload': payload,
                         'type': f'SSRF-疑似({desc})',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'evidence': f"响应长度异常变化 {diff_ratio:.1%}",
                         'diff_ratio': diff_ratio
                     }
@@ -327,6 +346,20 @@ class SSRFEngine(BaseEngine):
             if p == param.lower():
                 return True
 
+        # 2026-10-19（误报放大器修复，fail-closed）：参数值本身是 URL 形态
+        # （http(s):// 或协议相对 // 开头）⇒ 该参数承载的是"请求目标"，
+        # 是 SSRF 的高置信召回信号，无需探测直接放行。
+        original_value = ""
+        try:
+            from urllib.parse import parse_qs as _parse_qs, urlsplit as _urlsplit
+            _query = _urlsplit(url).query or parsed_query or ""
+            original_value = (_parse_qs(_query).get(param) or [""])[0]
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            logger.debug("suppressed exception (engine audit)")
+        value_lower = (original_value or "").strip().lower()
+        if value_lower.startswith(("http://", "https://", "//")):
+            return True
+
         # 尝试简单的 SSRF 探测
         try:
             test_payload = "http://127.0.0.1:8080"
@@ -342,10 +375,19 @@ class SSRFEngine(BaseEngine):
             url_keywords = ['http', 'url', 'redirect', 'location', 'fetch']
             if any(kw in text.lower() for kw in url_keywords):
                 return True
+            # 2026-10-19：探测响应直接命中 SSRF 指标（云 metadata / 内网特征）
+            # ⇒ 服务端把我们注入的目标请求出去并返回了特征内容，这是内容级证据
+            # （与 _has_ssrf_indicator 同源），属强召回信号，非报告层硬补。
+            if self._has_ssrf_indicator(text):
+                return True
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 
-        return True
+        # 2026-10-19：兜底由 return True 改为 return False（fail-closed）。
+        # 原逻辑"证明不了是 SSRF 参数就当它是" ⇒ payload 打任意参数（误报放大器）；
+        # 上面已有三路召回信号：① 参数名 priority_params ② 探测响应含 URL 关键词
+        # ③ 参数值本身是 URL 形态。三路都不命中 ⇒ 按"非 SSRF 参数"跳过。
+        return False
 
     @staticmethod
     def _strip_payload_refl(text: str, payload: str) -> str:
@@ -492,7 +534,7 @@ class SSRFEngine(BaseEngine):
                     'payload': oob_records[0][0],
                     'type': 'SSRF-OOB本地回环确认',
                     'severity': 'High',
-                    'ai_verdict': '高',
+                    'engine_confidence': '高',
                     'confidence': 'high',
                     'evidence': (
                         f"本地监听器命中 scan_id={scan_id}（HTTP/TCP 回连）: "
@@ -559,7 +601,7 @@ class SSRFEngine(BaseEngine):
                     'payload': oob_url,
                     'type': f'SSRF-OOB盲打确认({desc})',
                     'severity': 'High',
-                    'ai_verdict': '高',
+                    'engine_confidence': '高',
                     'confidence': 'high',
                     'evidence': (
                         f"Interactsh 命中 scan_id={scan_id}（{'DNS' if inter.get('q-type') else 'HTTP'}回调）: "
@@ -580,7 +622,7 @@ class SSRFEngine(BaseEngine):
             'payload': oob_records[0][0],
             'type': 'SSRF-OOB盲打待确认(DNS/HTTP外带)',
             'severity': 'Medium',
-            'ai_verdict': '中（待OOB确认）',
+            'engine_confidence': '中（待OOB确认）',
             'confidence': 'low',
             'evidence': (
                 f"已向参数 {param} 注入 Interactsh 探测域名，等待 DNS/HTTP 回调"
@@ -642,7 +684,7 @@ class SSRFEngine(BaseEngine):
                         'port': port,
                         'service': service,
                         'type': f'SSRF-内网服务发现({service})',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'evidence': f"端口 {port} 可访问，服务: {service}",
                         'diff_ratio': 0.5
                     })
@@ -874,7 +916,7 @@ class XXEEngine(BaseEngine):
                             'parameter': param,
                             'payload': payload,
                             'type': f'XXE({desc})',
-                            'ai_verdict': '高',
+                            'engine_confidence': '高',
                             'evidence': evidence,
                             'diff_ratio': 0.5
                         }
@@ -885,7 +927,7 @@ class XXEEngine(BaseEngine):
                             'parameter': param,
                             'payload': payload,
                             'type': f'XXE-Base64编码({desc})',
-                            'ai_verdict': '高',
+                            'engine_confidence': '高',
                             'evidence': f"检测到 Base64 编码内容: {text[:100]}...",
                             'diff_ratio': 0.5,
                             'base64_encoded': True
@@ -902,7 +944,7 @@ class XXEEngine(BaseEngine):
                             'parameter': param,
                             'payload': payload,
                             'type': f'XXE-疑似({desc})',
-                            'ai_verdict': '中',
+                            'engine_confidence': '中',
                             'evidence': f"响应长度异常变化 {diff_ratio:.1%}",
                             'diff_ratio': diff_ratio
                         }
@@ -1021,7 +1063,7 @@ class XXEEngine(BaseEngine):
                             'parameter': param,
                             'payload': payload,
                             'type': f'XPath注入({desc})',
-                            'ai_verdict': '高',
+                            'engine_confidence': '高',
                             'evidence': f"检测到 XPath 错误: {error}",
                             'diff_ratio': 0.5
                         }
@@ -1037,7 +1079,7 @@ class XXEEngine(BaseEngine):
                         'parameter': param,
                         'payload': payload,
                         'type': f'XPath注入-疑似({desc})',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'evidence': f"响应长度异常变化 {diff_ratio:.1%}",
                         'diff_ratio': diff_ratio
                     }

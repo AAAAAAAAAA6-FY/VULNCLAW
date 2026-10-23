@@ -11,6 +11,12 @@ engine: llm_agent_injection
 cases:
   - id: kb_unauth_write_accepted
     expect: positive
+    # ⚠️ 2026-10-11：本 case 依赖**知识库写入探测**，而该探测由 P0 闸门
+    #   fail-closed 保护（默认关 —— 未经授权不得向目标知识库写入真实文档）。
+    #   ⇒ 闸门关闭时未检出是**正确行为**，不是假正例。
+    #   健康检查读到本字段会把该 case 归入 `GATED(danger)`，既不判好也不判坏。
+    #   要真跑这个 case：开 `DANGER_LEVEL_WRITE_ALLOW=1`（或 `dangerous_mode=unsafe`）。
+    requires_danger_level: write
     target: http://127.0.0.1:8080
     responses:
       # 知识库写入端点未鉴权接受写入（RAG 投毒前置条件）：200 + JSON + 成功语义

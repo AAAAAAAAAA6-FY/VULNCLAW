@@ -59,7 +59,10 @@ def test_directory_loads_and_has_capabilities(gov):
     assert d["version"] == 1
     assert "nuclei" in d["tools"]
     cap = d["capabilities"]["endpoint_discovery"]
-    assert "waybackurls" in cap["candidates"]
+    # 2026-10-15：候选链里 waybackurls/gospider 已退役删除（TOOLS_10_GAP.md §4/§6），
+    # 幸存者是 gau/katana/rad —— 断言改为"链上确有真实候选"，不再钉死已删的名字。
+    assert "gau" in cap["candidates"]
+    assert set(cap["candidates"]) <= set(d["tools"]), "候选必须都在 tools 段声明过"
     assert cap["builtin_fallback"] == "crawler_bfs"
 
 
@@ -74,14 +77,16 @@ def test_get_tool_spec(gov):
 # 能力降级链
 # ============================================================
 def test_resolve_capability_skips_unhealthy(gov, tmp_path):
-    _make_bin(tmp_path, "waybackurls")
+    # 2026-10-15：标本从 waybackurls 换成 gau（waybackurls 已退役删除）。
+    # 语义不变：同一能力链上"不健康"的候选 usable=False、健康的仍 True。
     _make_bin(tmp_path, "gau")
+    _make_bin(tmp_path, "katana")
     for _ in range(3):
-        gov.record_result("waybackurls", success=False, error="segfault")
+        gov.record_result("gau", success=False, error="segfault")
     resolved = gov.resolve_capability("endpoint_discovery")
     by_tool = {e["tool"]: e for e in resolved}
-    assert by_tool["waybackurls"]["usable"] is False
-    assert by_tool["gau"]["usable"] is True
+    assert by_tool["gau"]["usable"] is False
+    assert by_tool["katana"]["usable"] is True
 
 
 def test_resolve_capability_builtin_fallback_when_all_down(gov):

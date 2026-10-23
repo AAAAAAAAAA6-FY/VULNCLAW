@@ -74,6 +74,113 @@ def _is_ip_literal(host: str) -> bool:
         return False
 
 
+def _coverage_block(target: str = "") -> dict:
+    """取本次进程的覆盖证据，作为 MCP 工具返回里的"这次到底跑没跑"小节。
+
+    2026-10-12 补 P1：MCP 侧 `scan.findings` / `scan.api_audit` /
+    `scan.deep_remote` 三个通道的 `status` 恒为 `success`（或压根没有缺口概念），
+    而 `total_findings` / `findings_count` 为 0 时，下游 agent 无法区分
+    「扫过了、没发现问题」与「引擎根本没跑 / 被 danger_guard 拦下 / 失败了」。
+    外部 agent 最容易被这个骗到——它会把"根本没扫成"读成"扫过了、目标没问题"，
+    然后据此给用户一份**假保证**。这与 `core/report_generator.py` 三处无条件
+    「✅ 未发现安全漏洞」是同一族缺陷在 MCP 侧的形态。
+
+    为什么用 `coverage_verdict()` 而不是自己数：
+    - 它是**只读零副作用**的（`core/coverage.py:193` 明确说明与 `snapshot()`
+      的差别：后者会**改写** `scan_complete`，出报告这个动作绝不能篡改扫描完整性标记）；
+    - 账本尚未创建时返回 `None`，语义是"本次进程从未记账 = 没有证据"——
+      而不是"查过了、干净"（`get_coverage_ledger()` 会惰性创建账本，
+      若 MCP 工具为了取证据而创建它，本工具就凭空造出了"证据"）。
+
+    **绝不因为取覆盖证据而让工具失败**：任何异常都落到 `unknown` + hint，
+    保持工具原有行为（该报错仍报错、该返回仍返回），只多带一个缺口小节。
+
+    `target` 只用于让 hint 能点名"这些账本属于哪个目标"，
+    **不做按目标过滤**：账本本身是**进程级单例**且 `target` 只在创建时记一次
+    （`core/coverage.py:293` 的 `get_coverage_ledger` 注释说明"第一次带 target
+    之后传什么都忽略"），所以跨目标的账本合并是 API 现状而非本工具的错。
+    为免误导，hint 里会明写账本是否只有一个 target、是否就是本次 target。
+    """
+    out: dict = {
+        "available": False,
+        "complete": False,
+        "rows": 0,
+        "engines_ran": [],
+        "failed": [],
+        "blocked": [],
+        "clean_claim_allowed": False,
+        "status": "unknown",
+        "hint": "",
+        "ledger_target": None,
+        "targets": [],
+        "target_matches_request": None,
+    }
+    try:
+        from vulnclaw.core.coverage import _LEDGER as _existing_ledger
+        from vulnclaw.core.coverage import coverage_verdict
+
+        verdict = coverage_verdict()
+        # ⚠️ 这里**只能**读模块级 `_LEDGER`，绝不能调 `get_coverage_ledger()`：
+        # 后者在账本不存在时会**惰性新建**一个空账本（`core/coverage.py:296-297`），
+        # 于是"本次进程从未记账（None = 无证据）"被悄悄改写成
+        # "账本存在但 0 行（available=False）"——查询动作本身篡改了证据状态，
+        # 正是本函数要防的那类缺陷。（实测：首版就是在这里翻了车。）
+        out["ledger_target"] = (
+            (getattr(_existing_ledger, "target", "") or None)
+            if _existing_ledger is not None else None
+        )
+    except Exception as exc:  # noqa: BLE001 - 取证据失败绝不能让工具失败
+        out["hint"] = f"覆盖账本不可用（{type(exc).__name__}: {exc}）；无法判定本次是否真的跑过"
+        return out
+
+    if verdict is None:
+        out["hint"] = (
+            "未获得覆盖证据（本次进程没有任何引擎记账）；"
+            "findings=0 不能当作「目标没问题」"
+        )
+        return out
+
+    out["available"] = bool(verdict.get("available"))
+    out["complete"] = bool(verdict.get("complete"))
+    out["rows"] = int(verdict.get("rows") or 0)
+    out["engines_ran"] = list(verdict.get("engines_ran") or [])
+    out["failed"] = list(verdict.get("failed") or [])
+    out["blocked"] = list(verdict.get("blocked") or [])
+    out["clean_claim_allowed"] = bool(verdict.get("clean_claim_allowed"))
+    out["targets"] = list(verdict.get("assets") or [])
+
+    t = (target or "").strip()
+    if t and out["ledger_target"]:
+        out["target_matches_request"] = (out["ledger_target"] == t)
+    elif t:
+        out["target_matches_request"] = None  # 账本未标 target ⇒ 无法比对，不猜
+
+    gaps = []
+    if out["failed"]:
+        gaps.append(f"失败引擎 {out['failed']}")
+    if out["blocked"]:
+        gaps.append(f"被授权/门禁拦下的引擎 {out['blocked']}")
+    if not out["complete"]:
+        gaps.append("扫描未标记为完整（仍有引擎未跑完或闸门未置位）")
+    if not out["available"]:
+        gaps.append("账本无任何记录")
+
+    if not out["available"] or not out["complete"] or out["failed"] or out["blocked"]:
+        out["status"] = "partial"
+        out["hint"] = "本次存在未完成/失败/被拦下的部分，结果不完整：" + "；".join(gaps) + \
+            "。findings=0 不能读作「目标没问题」"
+    else:
+        out["status"] = "success"
+        out["hint"] = f"覆盖账本完整：已跑 {out['rows']} 行、引擎 {out['engines_ran']}"
+
+    if out["target_matches_request"] is False:
+        out["hint"] += (
+            f"；⚠️ 账本记录的 target 是 {out['ledger_target']!r}，与本次请求的 {t!r} 不一致"
+            "⇒ 下述缺口未必属于本次扫描，仅供参考"
+        )
+    return out
+
+
 class MCPInvalidParams(ValueError):
     """入参校验失败（JSON-RPC -32602）。
 
@@ -143,6 +250,52 @@ def _assert_target_in_scope(url: str, param: str = "target") -> None:
             f"{param}={url} 不在授权域（ALLOWED_SCOPE={entries}）；"
             f"越界目标一律拒绝，不会发出任何请求"
         )
+
+
+# ============================================================
+# 2026-10-16：http.probe / hypothesis.create（外部 agent 原语）
+#   默认配置下行为：http.probe 关闭（HTTP_PROBE_ENABLED 默认 False，未启用时只回
+#   结构化说明）、hypothesis.create 开启（MCP_HYPOTHESIS_ENABLED 默认 True）。
+#   既有 19 个工具零改动。
+# ============================================================
+
+#: http.probe 响应体截断上限（防止把超大响应塞进 agent 上下文）
+_HTTP_PROBE_BODY_LIMIT = 16 * 1024
+#: http.probe 允许的 HTTP 方法
+_HTTP_PROBE_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+#: agent 漏洞假设台账文件名（与 policy_ledger.jsonl 同目录）
+AGENT_HYPOTHESES_NAME = "agent_hypotheses.jsonl"
+#: hypothesis payload / rationale 截断上限（截断不拒绝）
+_HYPOTHESIS_TEXT_LIMIT = 2000
+
+
+def _probe_ledger(url: str, verdict: str, reason: str) -> None:
+    """http.probe 每次调用落 policy_ledger（kind="danger"，mode="http_probe"）。
+
+    kind 选型说明：KINDS 里 scope/egress/ssrf/budget/kill 各闸门已自行落账（各有专属
+    语义），http.probe 是"原语放行/拦截"判定，语义与 danger_guard 的 danger 最贴；
+    **不新增 kind**（KINDS 清单不在本改动范围）。
+    契约与既有 _ledger_* 一致：惰性 import + 吞掉一切异常（记录失败绝不影响判定）。
+    """
+    try:
+        from vulnclaw.core.policy_ledger import record_decision
+
+        record_decision(
+            kind="danger",
+            subject=str(url)[:200],
+            verdict=str(verdict),
+            reason=str(reason)[:200],
+            mode="http_probe",
+        )
+    except Exception:  # noqa: BLE001 - 记录失败绝不影响判定（治理层红线）
+        pass
+
+
+def _agent_hypotheses_path():
+    """agent 漏洞假设台账路径（与 policy_ledger.jsonl 同目录 `<RUNTIME_DIR>/audit/`）。"""
+    from vulnclaw.core.policy_ledger import LEDGER_DIR
+
+    return LEDGER_DIR / AGENT_HYPOTHESES_NAME
 
 
 class ScanStatus(str, Enum):
@@ -867,6 +1020,91 @@ class MCPJsonRpcHandler:
                     "openWorldHint": True,
                 },
             },
+
+            "http.probe": {
+                "name": "http.probe",
+                "description": "原始请求原语：agent 自主构造请求用（method/url/headers/body 任填）。"
+                               "受五道出站闸 + scope 白名单约束；默认关闭（HTTP_PROBE_ENABLED=1 开启）。"
+                               "响应体截断（16KB）防撑爆 agent 上下文；请求头脱敏入台账。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "目标 URL（仅 http/https）",
+                        },
+                        "method": {
+                            "type": "string",
+                            "description": "HTTP 方法（默认 GET；支持 GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS）",
+                        },
+                        "headers": {
+                            "type": "object",
+                            "description": "附加请求头（键值对；落台账前经 redact_secrets 脱敏）",
+                        },
+                        "body": {
+                            "type": "string",
+                            "description": "请求体（可选）",
+                        },
+                        "timeout": {
+                            "type": "number",
+                            "description": "超时秒数（可选）",
+                        },
+                    },
+                    "required": ["url"],
+                },
+                "annotations": {
+                    "readOnlyHint": False,
+                    "destructiveHint": True,
+                    "idempotentHint": False,
+                    "openWorldHint": True,
+                },
+            },
+            "hypothesis.create": {
+                "name": "hypothesis.create",
+                "description": "提交漏洞假设（url/vuln_type/param/payload/rationale/confidence）。"
+                               "假设进待复核队列（agent_hypotheses.jsonl），由下一次扫描的报告阶段消费；"
+                               "本工具不做验证、绝不直接进 findings/报告。MCP_HYPOTHESIS_ENABLED=0 可关闭。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": "假设针对的 URL（http/https）",
+                        },
+                        "vuln_type": {
+                            "type": "string",
+                            "description": "漏洞类型（必填，如 sqli / xss / ssrf）",
+                        },
+                        "param": {
+                            "type": "string",
+                            "description": "参数名（可选）",
+                        },
+                        "payload": {
+                            "type": "string",
+                            "description": "建议 payload（超长自动截断，不拒绝）",
+                        },
+                        "rationale": {
+                            "type": "string",
+                            "description": "假设理由（超长自动截断）",
+                        },
+                        "confidence": {
+                            "type": "number",
+                            "description": "置信度 0~1（可选）",
+                        },
+                        "scan_id": {
+                            "type": "string",
+                            "description": "关联扫描 ID（可选，必须是安全文件名片段）",
+                        },
+                    },
+                    "required": ["url", "vuln_type"],
+                },
+                "annotations": {
+                    "readOnlyHint": False,
+                    "destructiveHint": False,
+                    "idempotentHint": False,
+                    "openWorldHint": False,
+                },
+            },
         }
 
     async def handle_request(self, request: dict) -> dict:
@@ -968,6 +1206,10 @@ class MCPJsonRpcHandler:
             return await self._tool_burp_intruder(arguments)
         elif tool_name == "report.get":
             return await self._tool_report_get(arguments)
+        elif tool_name == "http.probe":
+            return await self._tool_http_probe(arguments)
+        elif tool_name == "hypothesis.create":
+            return await self._tool_hypothesis_create(arguments)
         elif tool_name == "finding.review":
             return await self._tool_finding_review(arguments)
         else:
@@ -1109,13 +1351,31 @@ class MCPJsonRpcHandler:
         if job is None:
             raise ValueError(f"扫描任务不存在: {scan_id}")
 
+        # 2026-10-12 补覆盖缺口：`status` 原样透传 job.status，而 job.status 只
+        # 表示**任务生命周期**（COMPLETED 只说明 scan_worker 没抛异常），
+        # 不表示**引擎真的跑了**。scan_worker 把所有引擎失败都吞进 report
+        # （`core/scanner.py` 的引擎调度对单引擎异常容错），因此外部 agent
+        # 拿到 "completed + total_findings=0" 时无法区分
+        # 「所有引擎跑完、确实没发现问题」与「引擎全部失败/被拦下、一个都没跑成」。
+        # 这里补 coverage 小节 + coverage_status，让 agent 自己能判。
+        cov = _coverage_block(target=job.target)
         findings_data = {
             "scan_id": job.scan_id,
             "target": job.target,
             "status": job.status.value,
             "total_findings": len(job.findings),
             "findings": job.findings,
+            "job_error": job.error or None,
+            "coverage": cov,
+            "coverage_status": cov["status"],
+            "coverage_hint": cov["hint"],
         }
+        if cov["status"] != "success" and not job.findings:
+            # 0 findings + 覆盖有缺口 = 最容易被误读成"干净"的情形，显式点名
+            findings_data["coverage_warning"] = (
+                f"本次返回 0 个漏洞，但覆盖状态为 {cov['status']}：{cov['hint']}。"
+                "**不得**据此断言目标不存在漏洞。"
+            )
 
         return {
             "content": [{
@@ -1144,15 +1404,32 @@ class MCPJsonRpcHandler:
             raise RuntimeError(f"API 审计失败: {exc}")
 
         logger.info(f"MCP API 审计完成: {target}，发现 {len(findings)} 个问题")
+        # 2026-10-12 补覆盖缺口：原 `status` 硬编码 "success"，而
+        # `APISecurityEngine.scan` 内部 `_is_graphql_endpoint` 等探测对异常一律
+        # `return False`（`engines/api_security_engines.py:152-153`）⇒
+        # 目标不可达 / 全部探测抛错时 `findings=[]`，agent 拿到
+        # "success + 0 findings"，会把「一个探测都没成功」读成「这个 API 没问题」。
+        # 另注：`engine.scan` 内部若因白名单/fail-closed 直接 `return []`，
+        # 同样无法从返回值区分。故必须外挂覆盖证据。
+        cov = _coverage_block(target=target)
+        payload = {
+            "status": "success",
+            "target": target,
+            "findings_count": len(findings),
+            "findings": findings,
+            "coverage": cov,
+            "coverage_status": cov["status"],
+            "coverage_hint": cov["hint"],
+        }
+        if cov["status"] != "success" and not findings:
+            payload["coverage_warning"] = (
+                f"findings_count=0 但覆盖状态为 {cov['status']}：{cov['hint']}。"
+                "**不得**据此断言该 API 不存在 GraphQL DoS / 速率限制绕过 / JWT 重放问题。"
+            )
         return {
             "content": [{
                 "type": "text",
-                "text": json.dumps({
-                    "status": "success",
-                    "target": target,
-                    "findings_count": len(findings),
-                    "findings": findings,
-                }, ensure_ascii=False, default=str),
+                "text": json.dumps(payload, ensure_ascii=False, default=str),
             }],
         }
 
@@ -1342,16 +1619,39 @@ class MCPJsonRpcHandler:
         if not vulnerabilities and isinstance(report, list):
             vulnerabilities = report
 
+        # 2026-10-12 补覆盖缺口：原 `status` 硬编码 "success"，而
+        # `delegate_deep` 侧的发现完全来自**远程 Agent 自述**（无本地引擎、无本地账本），
+        # 既无法核对"远程 agent 到底做了什么"，也无法在 `findings_count=0` 时区分
+        # 「远程 agent 跑完了、确实没发现」与「远程 agent 早退 / 上下文截断 / 只做了几步」。
+        # 外部 agent 最容易被这个骗到 ⇒ 补覆盖证据 + 显式声明"本地账本不覆盖远程执行"。
+        cov = _coverage_block(target=target)
+        cov["scope"] = "local_process_only"
+        cov["covers_remote_run"] = False
+        cov["remote_report_present"] = report is not None
+        cov["hint"] = (
+            "本次执行由**远程 Agent** 完成，本地覆盖账本不描述远程执行过程"
+            "（无法据此判断远程 agent 是否跑完）；findings_count=0 只代表"
+            "远程 agent 自述无发现，不等于目标无漏洞。" + (" " + cov["hint"] if cov["hint"] else "")
+        )
+        payload = {
+            "status": "success",
+            "mode": "remote_deep",
+            "target": target,
+            "findings_count": len(vulnerabilities),
+            "report": report,
+            "coverage": cov,
+            "coverage_status": cov["status"],
+            "coverage_hint": cov["hint"],
+        }
+        if not vulnerabilities:
+            payload["coverage_warning"] = (
+                "findings_count=0：这是远程 agent 自述的结果，无本地证据可交叉核对；"
+                "**不得**据此断言目标不存在漏洞。"
+            )
         return {
             "content": [{
                 "type": "text",
-                "text": json.dumps({
-                    "status": "success",
-                    "mode": "remote_deep",
-                    "target": target,
-                    "findings_count": len(vulnerabilities),
-                    "report": report,
-                }, ensure_ascii=False, indent=2, default=str),
+                "text": json.dumps(payload, ensure_ascii=False, indent=2, default=str),
             }],
         }
 
@@ -1874,6 +2174,248 @@ class MCPJsonRpcHandler:
                 }, ensure_ascii=False, indent=2, default=str),
             }],
         }
+
+    async def _tool_http_probe(self, args: dict) -> dict:
+        """http.probe：外部 agent 的原始请求原语（默认关闭）。
+
+        安全边界（缺一不可）：
+        (a) settings.http_probe_enabled 为假 ⇒ 结构化"未启用"，不抛错不崩；
+        (b) scheme 只允许 http/https（_normalize_target_url fail-closed）；
+        (c) 复用既有出站收口五道闸（与 http_client._http2_request 同序同口径）：
+            check_kill_switch → check_egress → check_ssrf →
+            check_request_budget → verify_ssrf_resolution_pin；外加 ALLOWED_SCOPE
+            白名单（_assert_target_in_scope，与 engine.run 同口径；httpx
+            event_hooks 的 _scope_guard 继续兜住重定向落点）；
+        (d) 响应体截断到 _HTTP_PROBE_BODY_LIMIT（16KB），超出标 truncated: true；
+        (e) 请求头经 redact_secrets 脱敏后才进日志/返回/台账；
+        (f) 每次调用落 policy_ledger（kind="danger"，reason 前缀 http_probe）。
+        """
+        def _reply(payload: dict) -> dict:
+            return {"content": [{"type": "text",
+                                 "text": json.dumps(payload, ensure_ascii=False)}]}
+
+        url_raw = str(args.get("url") or "").strip()
+        method = str(args.get("method") or "GET").strip().upper()
+        headers_in = args.get("headers") if isinstance(args.get("headers"), dict) else {}
+        body = args.get("body")
+        body = None if body in (None, "") else str(body)
+        try:
+            timeout = float(args.get("timeout")) if args.get("timeout") is not None else None
+        except (TypeError, ValueError):
+            timeout = None
+
+        # (a) 总开关：默认关。结构化说明怎么开，不抛错。
+        if not bool(settings.http_probe_enabled):
+            _probe_ledger(url_raw or "-", "denied",
+                          "http_probe disabled（HTTP_PROBE_ENABLED 未开启）")
+            return _reply({
+                "enabled": False,
+                "sent": False,
+                "error": "http_probe_disabled",
+                "message": "http.probe 默认关闭：这是原始请求原语，必须显式打开。",
+                "how_to_enable": "设置环境变量 HTTP_PROBE_ENABLED=1（或 .env 同名项）后重启 "
+                                 "MCP server；开启后仍受五道出站闸 + ALLOWED_SCOPE 白名单约束。",
+            })
+
+        if method not in _HTTP_PROBE_METHODS:
+            raise MCPInvalidParams(
+                f"method 只支持 {','.join(_HTTP_PROBE_METHODS)}，收到 {method}")
+        # (b) scheme 白名单（不猜测也不拼接；非 http/https 一律拒绝）
+        url = _normalize_target_url(url_raw, "url")
+        # (c-前) ALLOWED_SCOPE 域约束：fail-closed，与 engine.run 同口径
+        _assert_target_in_scope(url, "url")
+
+        from vulnclaw.core.utils import REDACT_MASK, redact_secrets
+
+        #: 值级凭据键（大小写不敏感）：redact_secrets 是内容级（匹配
+        #: "authorization: bearer ..." 拼接形态），而 MCP 入参里键值分离，
+        #: 纯内容级匹配对 {"Authorization": "Bearer x"} 漏检 ⇒ 键级白名单兜底。
+        _CRED_HEADER_KEYS = ("authorization", "cookie", "set-cookie", "proxy-authorization",
+                             "x-api-key", "api-key")
+        redacted_headers = {}
+        for k, v in (headers_in or {}).items():
+            v_s = redact_secrets(str(v))
+            if str(k).strip().lower() in _CRED_HEADER_KEYS:
+                v_s = REDACT_MASK if v_s.strip() else v_s
+            redacted_headers[str(k)] = v_s
+
+        # (c) 五道出站闸：与 http_client._http2_request 的调用顺序逐字一致
+        #     （http_client.py:789-793）——kill switch → egress → ssrf → budget → 解析钉。
+        from vulnclaw.core.http_client import (
+            EgressBlockError,
+            HTTPX_AVAILABLE,
+            KillSwitchError,
+            SSRFGuardError,
+            _http2_request,
+            check_egress,
+            check_kill_switch,
+            check_request_budget,
+            check_ssrf,
+            verify_ssrf_resolution_pin,
+        )
+        gates = (
+            ("kill_switch", check_kill_switch),
+            ("egress", check_egress),
+            ("ssrf", check_ssrf),
+            ("budget", check_request_budget),
+            ("ssrf_pin", verify_ssrf_resolution_pin),
+        )
+        for gate_name, gate_fn in gates:
+            try:
+                gate_fn(url)
+            except (KillSwitchError, EgressBlockError, SSRFGuardError) as exc:
+                _probe_ledger(url, "denied", f"http_probe blocked by {gate_name}: {exc}")
+                logger.warning(f"MCP http.probe 被 {gate_name} 拦截（未发出请求）: {url} — {exc}")
+                return _reply({
+                    "enabled": True,
+                    "sent": False,
+                    "blocked_by": gate_name,
+                    "error": str(exc),
+                    "url": url,
+                    "method": method,
+                })
+
+        t0 = time.perf_counter()
+        result = None
+        if HTTPX_AVAILABLE:
+            result = await _http2_request(
+                method, url, headers=headers_in or None, data=body, timeout=timeout)
+        if result is None and not HTTPX_AVAILABLE:
+            # httpx 缺失 ⇒ 回退 aiohttp 主链路（utils._http_request 自带 kill switch /
+            # scope / egress/ssrf / dedup / breaker / budget 前置闸，同口径）。
+            from vulnclaw.core.utils import _http_request
+
+            result = await _http_request(method, url, None, headers_in or None,
+                                         timeout, no_retry=True, data=body)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+        if result is None:
+            # HTTP/2 路径对"失败"统一返回 None（网络错 / 重定向落点被 event hook 拦等）。
+            _probe_ledger(url, "denied", "http_probe request_failed（传输层无响应）")
+            return _reply({
+                "enabled": True,
+                "sent": True,
+                "status": 0,
+                "error": "request_failed_or_blocked",
+                "message": "请求未获得响应（网络错误，或重定向落点被 scope 钩子拦截）。",
+                "url": url,
+                "method": method,
+                "elapsed_ms": elapsed_ms,
+            })
+
+        status, text, raw_headers = result
+        text = text if isinstance(text, str) else ("" if text is None else str(text))
+        resp_headers: dict = {}
+        if isinstance(raw_headers, dict):
+            for i, (k, v) in enumerate(raw_headers.items()):
+                if i >= 60:
+                    resp_headers["__truncated__"] = f"...共 {len(raw_headers)} 个响应头"
+                    break
+                resp_headers[str(k)] = redact_secrets(str(v))
+        limit = _HTTP_PROBE_BODY_LIMIT
+        truncated = len(text) > limit
+        # (f) 放行也留痕（每次调用落台账）
+        _probe_ledger(url, "allowed",
+                      f"http_probe {method} → status={status} body={len(text)}B truncated={truncated}")
+        logger.info(f"MCP http.probe: {method} {url} → {status} ({len(text)}B, "
+                    f"truncated={truncated}) req_headers={redacted_headers}")
+        return _reply({
+            "enabled": True,
+            "sent": True,
+            "url": url,
+            "method": method,
+            "request_headers_redacted": redacted_headers,
+            "status": int(status or 0),
+            "response_headers": resp_headers,
+            "body": text[:limit],
+            "body_bytes": len(text),
+            "truncated": truncated,
+            "elapsed_ms": elapsed_ms,
+        })
+
+    async def _tool_hypothesis_create(self, args: dict) -> dict:
+        """hypothesis.create：外部 agent 提交漏洞假设 → 待复核台账（JSONL 文件接力）。
+
+        MCP 是独立进程拿不到 orchestrator 实例 ⇒ 不能直接调 `_pending_review_add`；
+        改为追加一行到 `agent_hypotheses.jsonl`（与 policy_ledger.jsonl 同目录），
+        字段口径与 pending_review/build_entry 对齐（kind="finding"、
+        reason="agent_hypothesis"、extra.source="mcp_agent"）。
+        **落台账前不验证**：假设由既有验证层/人工复核定真伪，绝不直接进 findings/报告。
+        消费侧（扫描报告阶段读取该文件）由主流程接线——本工具只做接收+校验+落盘。
+        """
+        def _reply(payload: dict) -> dict:
+            return {"content": [{"type": "text",
+                                 "text": json.dumps(payload, ensure_ascii=False)}]}
+
+        if not bool(settings.mcp_hypothesis_enabled):
+            return _reply({
+                "enabled": False,
+                "accepted": False,
+                "error": "hypothesis_disabled",
+                "message": "hypothesis.create 已关闭（MCP_HYPOTHESIS_ENABLED=0）。",
+                "how_to_enable": "设置环境变量 MCP_HYPOTHESIS_ENABLED=1（默认即开）。",
+            })
+
+        url_raw = str(args.get("url") or "").strip()
+        if not url_raw:
+            raise MCPInvalidParams("url 参数不能为空")
+        url = _normalize_target_url(url_raw, "url")
+        vuln_type = str(args.get("vuln_type") or "").strip()
+        if not vuln_type:
+            raise MCPInvalidParams("vuln_type 参数不能为空")
+        scan_id = str(args.get("scan_id") or "").strip()
+        if scan_id:
+            # 与 finding.review（P0-4）同款修法：scan_id 参与路径语义前必须过
+            # 安全文件名片段校验；`../../pwned` 一类路径穿越 fail-closed 拒绝。
+            from vulnclaw.core.utils import validate_safe_filename_fragment
+
+            validate_safe_filename_fragment(scan_id, field="scan_id")
+        payload = str(args.get("payload") or "")[:_HYPOTHESIS_TEXT_LIMIT]
+        rationale = str(args.get("rationale") or "")[:_HYPOTHESIS_TEXT_LIMIT]
+        param = str(args.get("param") or "")[:200]
+        try:
+            confidence = (float(args.get("confidence"))
+                          if args.get("confidence") is not None else None)
+        except (TypeError, ValueError):
+            confidence = None
+        if confidence is not None and not 0.0 <= confidence <= 1.0:
+            raise MCPInvalidParams("confidence 必须在 0~1 之间")
+
+        entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "hypothesis_id": uuid.uuid4().hex[:12],
+            "kind": "finding",
+            "reason": "agent_hypothesis",
+            "scan_id": scan_id,
+            "url": url,
+            "param": param,
+            "vuln_type": vuln_type,
+            "payload": payload,
+            "rationale": rationale,
+            "confidence": confidence,
+            "extra": {
+                "source": "mcp_agent",
+                "payload": payload,
+                "rationale": rationale,
+            },
+            "note": "假设进待复核队列，由下一次扫描的报告阶段消费；落台账前不验证。",
+        }
+        path = _agent_hypotheses_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            raise RuntimeError(f"假设台账写入失败: {exc}")
+        logger.info(f"MCP hypothesis.create: {vuln_type} @ {url} → {entry['hypothesis_id']}")
+        return _reply({
+            "ok": True,
+            "accepted": True,
+            "hypothesis_id": entry["hypothesis_id"],
+            "ledger": str(path),
+            "note": "假设进待复核队列，由下一次扫描的报告阶段消费；本工具不做验证、绝不直接进 findings/报告。",
+            "entry": entry,
+        })
 
     @staticmethod
     def _success_response(req_id: Any, result: Any) -> dict:

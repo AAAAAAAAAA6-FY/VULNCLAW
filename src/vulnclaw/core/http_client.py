@@ -23,6 +23,7 @@ import ipaddress
 import os
 import socket
 import threading
+import time
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -174,9 +175,30 @@ class SSRFGuardError(Exception):
     """平台级 SSRF / DNS-rebinding 防护拦截。"""
 
 
-# DNS-rebinding 记录：host -> 首次解析的 IP 元组
+# DNS-rebinding 钉住表：host -> **判定放行时**解析到的 IP 元组。
+#   写：`check_ssrf`（判定放行之前钉住）；读：`verify_ssrf_resolution_pin`（发送前复解析比对）。
 _resolve_lock = threading.Lock()
 _first_resolved: Dict[str, Tuple[str, ...]] = {}
+#: 与 `_first_resolved` 同键的**钉住时刻**（`time.monotonic()`），TTL 上界用。
+#: 拆成两个 dict 而不是把值改成 `(时刻, IP)` 元组，是为了让既有夹具
+#: `tests/test_egress_ssrf_guard.py:33` 的 `monkeypatch.setattr(http_client,
+#: "_first_resolved", {})` 语义**一字不变**（它重置的是"钉住内容"，与时刻无关）。
+_first_resolved_ts: Dict[str, float] = {}
+
+#: 钉住结果的 TTL（秒）—— **上界闸之一**。选 30s 的理由：
+#:   · 钉住的用途只有一个：覆盖 `check_ssrf` 判定放行 → 内核真正 connect 之间的
+#:     TOCTOU 窗口。该窗口在本平台的量级是**亚秒级**（同一协程内 check_ssrf 之后
+#:     立刻 await 发送）⇒ 30s 覆盖它绰绰有余。
+#:   · 不能取长：钉住项永不过期就是"表无界增长"的一半（另一半是条目数）。大范围扫描
+#:     会见过上万 host，过期即出清才能让上界真正生效。
+#:   · 不能取短到"每请求必过期"：那样跨请求的解析变更再也判不出来（`check_ssrf`
+#:     既有的 rebinding 语义会失效）。
+_SSRF_PIN_TTL_S = 30.0
+
+#: 钉住表的条目数上界 —— **上界闸之二**。1024 与 `_SessionManager` 连接池
+#: （`HTTP_POOL_LIMIT`）同量级；单条 = host 字符串 + 短 IP 元组（几十字节）
+#: ⇒ 上限约几十 KB。超限按**插入顺序**淘汰最旧条目（dict 保序，无额外结构）。
+_SSRF_PIN_MAX = 1024
 
 
 def _parse_host(url: str) -> str:
@@ -242,11 +264,74 @@ def _truthy(value) -> bool:
     return str(value if value is not None else "").strip().lower() in _TRUTHY_VALUES
 
 
+def _resolve_ips(host: str) -> Optional[Tuple[str, ...]]:
+    """解析 host 的**全部唯一 IP**（保留解析顺序）；解析失败返回 None。
+
+    唯一实现点：`check_ssrf`（判定放行时钉住）与 `verify_ssrf_resolution_pin`
+    （发送前复解析比对）都走这里 —— 本仓不允许出现第二套解析/判定实现。
+    """
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except socket.gaierror:
+        return None  # 解析失败放行，交由连接层处理（与既有口径一致）
+    ips: list = []
+    for res in infos:
+        addr = str(res[4][0])
+        if addr not in ips:
+            ips.append(addr)
+    return tuple(ips)
+
+
+def _evict_stale_pins(now: float) -> None:
+    """清掉过期钉住项（调用方必须已持 `_resolve_lock`）。"""
+    stale = [h for h, ts in _first_resolved_ts.items() if (now - ts) > _SSRF_PIN_TTL_S]
+    for host in stale:
+        _first_resolved.pop(host, None)
+        _first_resolved_ts.pop(host, None)
+
+
+def _pin_resolution(host: str, ips: Tuple[str, ...]) -> None:
+    """钉住 host 本次解析结果（TTL + 条目数双上界；自己加锁，勿在锁内调用）。"""
+    now = time.monotonic()
+    with _resolve_lock:
+        _evict_stale_pins(now)
+        _first_resolved.pop(host, None)  # 重插 ⇒ 挪到"最新"位置（保序淘汰才准确）
+        _first_resolved[host] = ips
+        _first_resolved_ts[host] = now
+        while len(_first_resolved) > _SSRF_PIN_MAX:
+            oldest = next(iter(_first_resolved))
+            _first_resolved.pop(oldest, None)
+            _first_resolved_ts.pop(oldest, None)
+
+
+def _pinned_ips(host: str) -> Optional[Tuple[str, ...]]:
+    """取回 host 的有效钉住结果；无钉住或已过期 ⇒ None（顺手清掉过期项）。"""
+    now = time.monotonic()
+    with _resolve_lock:
+        ips = _first_resolved.get(host)
+        ts = _first_resolved_ts.get(host)
+        if ips is None or ts is None or (now - ts) > _SSRF_PIN_TTL_S:
+            _first_resolved.pop(host, None)
+            _first_resolved_ts.pop(host, None)
+            return None
+        return ips
+
+
+def reset_ssrf_pin_cache() -> None:
+    """清空钉住表（测试隔离 / 操作员手动失效；**就地 clear**，不换对象）。"""
+    with _resolve_lock:
+        _first_resolved.clear()
+        _first_resolved_ts.clear()
+
+
 def check_ssrf(url: str) -> None:
     """平台级 SSRF/DNS-rebinding 防护：SSRF_GUARD 为真值时启用。
 
     - 解析 host → 对每个解析 IP 判定 loopback/private/link-local，不在 SSRF_ALLOW_PRIVATE 内即拒绝。
-    - DNS-rebinding：记录首次解析 IP，重解析不一致 → 拒绝。
+    - DNS-rebinding：**判定放行之前把本次解析结果钉住**（`_first_resolved`，受
+      `_SSRF_PIN_TTL_S`=30s 与 `_SSRF_PIN_MAX`=1024 条双上界约束），同 host 再次判定
+      时解析不一致 → 拒绝；发送前另有 `verify_ssrf_resolution_pin` 复解析比对，把
+      TOCTOU 窗口收窄到"钉住 → 复解析"这一段。
     默认关闭（见 settings.py 注释：**本工具主用途含内网/本地靶场，默认拦私网会废掉主链路**），
     开启用 SSRF_GUARD=1（或 true/yes/on）配合 SSRF_ALLOW_PRIVATE 放行授权网段。
     """
@@ -258,31 +343,277 @@ def check_ssrf(url: str) -> None:
     if not host:
         return
     allow_nets = _parse_allow_networks(str(settings.ssrf_allow_private or ""))
-    try:
-        infos = socket.getaddrinfo(host, None)
-    except socket.gaierror:
+    cur = _resolve_ips(host)
+    if cur is None:
         return  # 解析失败放行，交由连接层处理
-    ips: list = []
-    for res in infos:
-        addr = str(res[4][0])
-        if addr not in ips:
-            ips.append(addr)
-    # DNS-rebinding 一致性
-    cur = tuple(ips)
-    with _resolve_lock:
-        prev = _first_resolved.get(host)
-        if prev is None:
-            _first_resolved[host] = cur
-        elif cur != prev:
-            logger.warning(f"🛡️ DNS-rebinding 检测（{host} 解析结果变化），已拒绝: {url}")
-            raise SSRFGuardError(f"DNS-rebinding: {host} 解析结果不一致")
+    # DNS-rebinding 一致性：与**钉住结果**比对，并把本次结果钉住。
+    # ⚠️ 钉住必须发生在"判定放行"**之前**（发送前的复解析比对读的就是这一个钉住项）。
+    prev = _pinned_ips(host)
+    if prev is None:
+        _pin_resolution(host, cur)
+    elif cur != prev:
+        logger.warning(f"🛡️ DNS-rebinding 检测（{host} 解析结果变化），已拒绝: {url}")
+        raise SSRFGuardError(f"DNS-rebinding: {host} 解析结果不一致")
     # 私网判定
-    for ip in ips:
+    for ip in cur:
         if _is_restricted_ip(ip) and not any(
             ipaddress.ip_address(ip) in n for n in allow_nets
         ):
             logger.warning(f"🛡️ SSRF 防护拦截私网地址 {ip}（不在 SSRF_ALLOW_PRIVATE 内）: {url}")
             raise SSRFGuardError(f"SSRF: {host} 解析到受保护地址 {ip}")
+
+
+# ============================================================
+# SSRF TOCTOU 收窄：判定时钉住 + 发送前复解析（工作流8 缺口 ③）
+#   `check_ssrf` 在判定放行**之前**把该 host 的解析结果钉住（`_first_resolved`，
+#   受 `_SSRF_PIN_TTL_S`=30s / `_SSRF_PIN_MAX`=1024 条双上界约束）；
+#   `verify_ssrf_resolution_pin` 在**真正发出请求之前**复解析一次并与钉住结果比对，
+#   不一致 ⇒ 按 SSRF 拦截（先落台账 kind="ssrf"、再抛 `SSRFGuardError`，与既有
+#   出站收口 `except (EgressBlockError, SSRFGuardError)` 同型）。
+#   默认（`SSRF_GUARD` 非真值）= 第一行直接 return ⇒ 零 DNS、零台账、零行为变化。
+# ============================================================
+
+
+def _ledger_ssrf(url: str, reason: str) -> None:
+    """把"发送前复解析不一致"落进持久化台账（core/policy_ledger.py，kind="ssrf"）。
+
+    契约与 `_ledger_kill` / `_ledger_budget` 逐字同款：**惰性 import** + 吞掉一切异常
+    （治理层红线：记录失败绝不影响判定）。调用点在本函数**之后**才抛异常 ⇒ 记录一定先落。
+    """
+    try:
+        from vulnclaw.core.policy_ledger import record_decision
+
+        record_decision(
+            kind="ssrf",
+            subject=str(url),
+            verdict="denied",
+            reason=str(reason),
+            mode="ssrf",
+        )
+    except Exception:  # noqa: BLE001 - 记录失败绝不影响判定（治理层红线）
+        pass
+
+
+def verify_ssrf_resolution_pin(url: str) -> None:
+    """发送前复解析校验：与判定放行时**钉住**的解析结果不一致 ⇒ 按 SSRF 拦截。
+
+    为什么需要（外部评审缺口 ③ 的 TOCTOU 面）：`check_ssrf` 的判定点离真正 connect
+    还有一段距离，而 DNS 是**连接时**才被内核/客户端库重新解析的 ⇒"判定时解析到
+    公网、连接时解析到私网"这一经典 rebinding 窗口，原实现（只比同 host 两次判定
+    的解析结果）不覆盖。本函数把窗口收窄到"钉住 → 复解析"这一段：同一次请求内
+    最多只多解析 **1** 次（判定 1 次 + 复解析 1 次）。
+
+    约束（逐条显式声明，便于复核）：
+      · **与 `check_ssrf` 同一开关**（`SSRF_GUARD` 真值解析）。默认关闭 ⇒ 本函数第一行
+        就返回：零 DNS、零台账、零行为变化（默认配置下与改动前逐字节一致）。
+      · 复用 `_resolve_ips` / `_pinned_ips` / `SSRFGuardError`，**不引入第二套判定实现**；
+        钉住表受 `_SSRF_PIN_TTL_S`（30s）与 `_SSRF_PIN_MAX`（1024 条）双上界约束。
+      · 拦下时**先落台账（kind="ssrf"）再抛** `SSRFGuardError`（httpx 出站收口既有
+        `except (EgressBlockError, SSRFGuardError)` 直接接住 ⇒ 返回 None、未发出请求）。
+      · 无钉住项（判定阶段未启用 / 钉住已过期）或复解析失败 ⇒ 放行，交由连接层
+        （与 `check_ssrf` 的"解析失败放行"同口径）。
+
+    调用点：出站收口 `_http2_request`，排在 kill → egress → ssrf → budget 四道闸
+    **之后**、真正发出请求**之前**。
+    """
+    if not _truthy(settings.ssrf_guard):
+        return  # 默认关闭（零行为变化；连 DNS 都不做）
+    if not url.lower().startswith(("http://", "https://")):
+        return
+    host = _parse_host(url)
+    if not host:
+        return
+    pinned = _pinned_ips(host)
+    if pinned is None:
+        return  # 没有钉住项可比对（判定阶段未启用或钉住已过期）
+    cur = _resolve_ips(host)
+    if cur is None:
+        return  # 复解析失败放行（与判定阶段同口径）
+    if cur != pinned:
+        reason = ("SSRF: " + host + " 发送前复解析与判定时不一致"
+                  "（钉住 " + ",".join(pinned) + " → 复解析 " + ",".join(cur) + "）")
+        _ledger_ssrf(url, reason)
+        logger.warning(f"🛡️ 发送前复解析不一致（DNS-rebinding TOCTOU），已拒绝: {url} — {reason}")
+        raise SSRFGuardError(reason)
+
+
+# ============================================================
+# 操作员全局急停（kill switch）—— 出站收口的第一道闸
+#   语义：`settings.kill_switch_file` 非空且该文件存在 ⇒ **立即**中止进行中的工作。
+#   为什么是文件哨兵而不是 env：env 只在进程启动时读一次，而急停必须在**运行中**生效
+#   （操作员敲一条 touch 就该停，不该重启进程）。
+#   默认（配置为空串）= 不启用 ⇒ 零 stat、零 import、零行为变化。
+# ============================================================
+
+#: 急停哨兵的检查缓存有效期（秒）。**缓存策略与依据**：
+#:   · 每次请求都 stat 磁盘是不可接受的（高 QPS 下每请求一次 syscall，且网络盘上
+#:     `os.path.exists` 可能是毫秒级 ⇒ 直接拖慢出站收口）。
+#:   · 这里用 **TTL 记忆化**：无论请求多密集，最多每 `_KILL_SWITCH_TTL_S` 秒 stat 一次
+#:     （开销上界 = 1 次/秒，与 QPS 无关）。
+#:   · 代价是急停生效有**上界延迟 = TTL = 1.0s**。选 1s 的理由：操作员急停是"秒级"
+#:     响应需求，1s 的确定性上界足够；再小则退化成"接近每请求 stat"，失去缓存意义。
+#:   · 测试可把它设为 0（= 每次真 stat）以去掉等待；`reset_kill_switch_cache()` 可显式失效。
+_KILL_SWITCH_TTL_S = 1.0
+
+_kill_lock = threading.Lock()
+_kill_cache: Dict[str, Any] = {"path": None, "exists": False, "checked_at": 0.0}
+
+
+class KillSwitchError(EgressBlockError):
+    """操作员全局急停生效（KILL_SWITCH_FILE 指向的哨兵文件存在），出站被中止。
+
+    与 `EgressBlockError` **同型（继承）**：既有 `except EgressBlockError` 的调用方
+    无需改动即可拦住；异常名与文案都点明是**操作员急停**，不是目标侧错误。
+    """
+
+
+def reset_kill_switch_cache() -> None:
+    """清空急停哨兵的检查缓存（测试与"操作员刚 touch 完"的即时生效场景）。"""
+    with _kill_lock:
+        _kill_cache.update({"path": None, "exists": False, "checked_at": 0.0})
+
+
+def kill_switch_active() -> bool:
+    """当前是否处于急停态（`kill_switch_file` 非空且文件存在）。
+
+    未配置 ⇒ 恒 False（**不碰磁盘**）。已配置 ⇒ 走 TTL 缓存，最多每秒 stat 一次。
+    """
+    path = str(settings.kill_switch_file or "").strip()
+    if not path:
+        return False  # 默认：不启用（零行为变化，连 stat 都不做）
+    now = time.monotonic()
+    with _kill_lock:
+        if (_kill_cache["path"] == path
+                and (now - float(_kill_cache["checked_at"])) < _KILL_SWITCH_TTL_S):
+            return bool(_kill_cache["exists"])
+    try:
+        exists = os.path.exists(path)
+    except OSError:
+        exists = False  # 路径不可读按"未触发"处理，绝不因哨兵读取失败中断扫描
+    with _kill_lock:
+        _kill_cache.update({"path": path, "exists": exists, "checked_at": time.monotonic()})
+    return exists
+
+
+def check_kill_switch(url: str = "") -> None:
+    """出站收口的第一道闸：急停生效则**先落台账、再抛** KillSwitchError。
+
+    调用点排在 check_egress / check_ssrf / check_request_budget **之前** —— 急停是
+    操作员级中止，必须优先于一切策略判定，且**不得**消耗请求预算（被急停拦下的请求
+    不计数，见 check_request_budget 的计数口径）。
+    """
+    if not kill_switch_active():
+        return
+    _ledger_kill(url)
+    logger.warning(f"🛑 操作员急停生效（kill switch），已中止出站请求: {url}")
+    raise KillSwitchError(
+        f"操作员急停生效（KILL_SWITCH_FILE={settings.kill_switch_file}）: {url}"
+    )
+
+
+def _ledger_kill(url: str) -> None:
+    """把"急停命中"落进持久化台账（kind="kill"）。
+
+    契约同 `_ledger_budget` / `danger_guard._ledger_record`：惰性 import + 吞掉一切
+    异常（记录失败绝不影响判定）。调用点在本函数**之后**才抛异常，故记录一定先落。
+    """
+    try:
+        from vulnclaw.core.policy_ledger import record_decision
+
+        record_decision(
+            kind="kill",
+            subject=str(url),
+            verdict="denied",
+            reason=f"操作员急停生效（KILL_SWITCH_FILE={settings.kill_switch_file}）",
+            mode="kill",
+        )
+    except Exception:  # noqa: BLE001 - 记录失败绝不影响判定（治理层红线）
+        pass
+
+
+# ============================================================
+# 单目标请求预算的**执行点**（httpx/HTTP-2 出站收口）
+#   **硬禁用**（静态值 <= 0 且 HTTP_BUDGET_AUTO_ENABLED 关闭）= 不限 ⇒ 计数与判定都跳过；
+#   静态值 <= 0 但分档开启 ⇒ 生效预算来自分档（300~80000），**照常计数**。
+#   缺口来源（外部评审 ②）：该配置此前只在 aiohttp 主链路
+#   （core/utils.py:2221 http_budget_exhausted / :2224 _count_http_request）有执行点，
+#   httpx/HTTP-2 通道**完全没有** ⇒ 两条通道预算口径不一致，HTTP-2 路径可无上限地发。
+# ============================================================
+
+
+class BudgetExceededError(EgressBlockError):
+    """单目标请求预算耗尽：该目标已达 http_max_requests_per_target，出站被拒。
+
+    与 EgressBlockError **同型（继承）**：既有 except EgressBlockError 的调用方与
+    _http2_request 的 except (EgressBlockError, SSRFGuardError) 无需改动即可拦住，
+    同时异常名能一眼看出是"预算耗尽"，不是目标侧错误。
+    """
+
+
+def check_request_budget(url: str) -> None:
+    """单目标请求预算执行点（httpx/HTTP-2 通道；与 aiohttp 链路**共用同一计数器**）。
+
+    计数口径（**写死在此，别再改第二套**）：
+      · **键 = host（仅 hostname，不含 scheme 与端口）**。理由：直接复用
+        core/utils.py::_target_host 与既有 _HTTP_REQ_COUNT / http_budget_exhausted /
+        effective_http_budget ⇒ 全平台只有**一份**预算状态，两条通道不各记各的；
+        _target_host 只取 hostname，改成 scheme+host+port 会让既有生产计数与
+        tests/conftest.py 的 reset_http_budget() 口径一起漂移。
+      · **跨重定向不重复计数**：本函数在每次**逻辑请求**调用一次；httpx 内部跟随的 30x
+        跳转不额外计数（与 aiohttp 链路 follow_redirects 记一次同口径）。
+      · **不含被拦请求**：调用点排在 check_egress / check_ssrf **之后**，被那些闸门
+        拦下的请求走不到这里；本函数内也是"先查预算、后计数" ⇒ 计数只代表"真正要发出去的请求"。
+      · **自动分档模式下照常计数**（2026-10-20）：静态值 <= 0 只是"交给分档"，不是
+        "不限"；生效预算 <= 0（分档关闭 + 静态值 <= 0）才是硬禁用，此时不计数。
+      · **进程内**：与既有 _HTTP_REQ_COUNT 一样是模块级进程内字典，不跨进程；多进程/
+        多机并发扫描时每个进程各计一份（既有设计的已知边界，本次未改动）。
+
+    超预算 ⇒ **先落台账**（kind="budget"）**再抛** BudgetExceededError；台账自身异常
+    由 record_decision 吞掉，绝不阻断判定（沿用既有契约）。
+    """
+    # 复用既有计数器与判定，绝不新建第二套预算状态（本仓"唯一真源"纪律）。
+    from vulnclaw.core.utils import (
+        _count_http_request,
+        effective_http_budget,
+        http_budget_exhausted,
+    )
+
+    # 口径统一（2026-10-20）：**先看生效预算，再看静态值**。
+    # 旧写法在 http_max_requests_per_target <= 0 时直接 return，可该值 <= 0 在
+    # HTTP_BUDGET_AUTO_ENABLED=true 时并不表示"不限"，而是"交给自动分档"
+    # （effective_http_budget 会给出 300~80000 的真实上限）⇒ httpx 通道零计数，
+    # 自动分档看到的用量偏小 ⇒ 预算判定滞后、饥饿判定失真。
+    # 故：生效预算 <= 0 才是**明确硬禁用**（静态值 <= 0 且分档关闭）⇒ 不限且不计数；
+    # 否则照常记账（与 aiohttp 主链路 utils.py::_count_http_request 同一本账）。
+    limit = effective_http_budget(url)
+    if limit <= 0:
+        return  # 硬禁用：不限（零行为变化）
+    if not http_budget_exhausted(url):
+        _count_http_request(url)
+        return
+    _ledger_budget(url, limit)
+    logger.warning(f"🛡️ 单目标请求预算耗尽（{limit}），已拒绝: {url}")
+    raise BudgetExceededError(f"单目标请求预算耗尽（上限 {limit}）: {url}")
+
+
+def _ledger_budget(url: str, budget: int) -> None:
+    """把"预算耗尽"落进持久化台账（core/policy_ledger.py，kind="budget"）。
+
+    与 core/danger_guard.py::_ledger_record 同款契约：**惰性 import** + 吞掉一切异常
+    （治理层红线：记录失败绝不影响判定）。调用点在本函数**之后**才抛异常，故记录一定先落。
+    """
+    try:
+        from vulnclaw.core.policy_ledger import record_decision
+
+        record_decision(
+            kind="budget",
+            subject=str(url),
+            verdict="denied",
+            reason=f"单目标请求预算耗尽（上限 {budget}）",
+            mode="budget",
+        )
+    except Exception:  # noqa: BLE001 - 记录失败绝不影响判定（治理层红线）
+        pass
 
 
 def _read_response_body(resp) -> bytes:
@@ -463,13 +794,33 @@ async def _http2_request(
     if "auth" in kwargs:
         req_kwargs["auth"] = kwargs.pop("auth")
     try:
+        check_kill_switch(url)  # 操作员全局急停（KILL_SWITCH_FILE 非空且文件存在才启用）
         check_egress(url)  # 出站白名单（EGRESS_ALLOWLIST 非空才启用）
         check_ssrf(url)  # 平台级 SSRF/DNS-rebinding（SSRF_GUARD=1 才启用）
+        check_request_budget(url)  # 单目标请求预算（HTTP_MAX_REQUESTS_PER_TARGET>0 才启用）
+        verify_ssrf_resolution_pin(url)  # 发送前复解析：与判定时钉住结果不一致 ⇒ TOCTOU 拦截（SSRF_GUARD=1 才启用）
         resp = await client.request(method, url, follow_redirects=redirect, **req_kwargs)
         raw_body = _read_response_body(resp)  # 压缩炸弹/超大响应防护
         return resp.status_code, _decode_body(raw_body), dict(resp.headers)
+    except KillSwitchError as exc:
+        # 急停单独留痕（与预算/出站拦截区分）：操作员必须能在日志里一眼看出
+        # "是我按的急停"，而不是"目标把我拦了"。传输层发送次数仍为 0（异常在发送前抛出）。
+        logger.warning(f"🛑 操作员急停生效，请求已中止（未发出）: {url} — {exc}")
+        return None
     except (EgressBlockError, SSRFGuardError) as exc:
         logger.warning(f"出站安全防护拦截请求 {url}: {exc}")
+        return None
+    except ScopeGuardError as exc:
+        # E5 越界（`allowed_scope` 非空且 URL 不在白名单）**必须与「请求真的失败」可区分**。
+        # 2026-10-13 修：此前这条异常落进下面 catch-all 的 `logger.debug`，
+        # 而 debug 默认不输出 ⇒ 越界拦截在日志里**等于不存在**（本仓头号缺陷族
+        # 「静默降级无痕迹」）。触发路径主要是**重定向落点**：起始 URL 已过
+        # `utils.async_get` 的越界检查，但 302 后的落点只由本路径的
+        # `event_hooks={"request": [_scope_guard]}` 拦（`_SessionManager.get_client`
+        # :372 接线）⇒ 那正是最该留痕的一次拦截。
+        # 口径与 `except (EgressBlockError, SSRFGuardError)` 对齐：返回 None 让调用方
+        # 回退 aiohttp；**传输层发送次数仍为 0**（钩子在发送前抛出）。
+        logger.warning(f"E5 越界请求在 HTTP/2 路径被拦截（未发出请求）: {url} — {exc}")
         return None
     except (httpx.TimeoutException, httpx.HTTPError) as exc:
         logger.debug(f"HTTP/2 {method} 请求错误 {url}: {exc}")
@@ -487,6 +838,14 @@ __all__ = [
     "get_http2_manager",
     "check_egress",
     "check_ssrf",
+    "verify_ssrf_resolution_pin",
+    "reset_ssrf_pin_cache",
+    "check_request_budget",
+    "check_kill_switch",
+    "kill_switch_active",
+    "reset_kill_switch_cache",
+    "BudgetExceededError",
+    "KillSwitchError",
     "EgressBlockError",
     "SSRFGuardError",
     "MAX_RESPONSE_BYTES",

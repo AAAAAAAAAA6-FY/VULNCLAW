@@ -135,10 +135,21 @@ class FindingEvidenceMixin:
         except Exception:  # noqa: BLE001 - 规范层缺席不阻断 finding 落库
             audit_suppressed()
 
-        # 轨道2 2.2: 双源确认（引擎命中 + Burp 独立确认）
-        burp_ok = bool(finding.get("burp_confirmed") or finding.get("burp_verified"))
+        # 轨道2 2.2: 双源确认（引擎命中 + 独立第二源确认）
+        # 各来源互异，避免单源被算两次：只有其中一个键为真才置 True，命中键名记入
+        # cross_confirm_source 便于审计。dual_session_confirmed 目前无产出方（预留）。
+        _cross_sources = (
+            "burp_confirmed",
+            "burp_verified",
+            "oob_confirmed",
+            "collaborator_callback",
+            "dual_session_confirmed",
+        )
+        cross_hit = next((k for k in _cross_sources if bool(finding.get(k))), "")
+        burp_ok = bool(cross_hit)
         if burp_ok:
             finding["cross_confirmed"] = True
+            finding["cross_confirm_source"] = cross_hit
             sources = [str(s) for s in (finding.get("confirmation_sources") or [])]
             if "burp" not in sources:
                 sources.append("burp")

@@ -428,7 +428,7 @@ def run_health_check() -> int:
 
 
 
-        print("健康检查通过（关键项全部正常")
+        print("健康检查通过（关键项全部正常）")
 
 
 

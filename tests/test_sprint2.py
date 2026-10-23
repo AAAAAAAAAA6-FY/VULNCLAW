@@ -11,6 +11,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -160,8 +161,9 @@ class TestRepoManagerSecurityBoundaries:
                 made = False
         if not made and os.name == "nt":
             # 回退：mklink /J 造目录联接（免管理员）
+            # stdin=DEVNULL：不继承 pytest 捕获的无效句柄（否则随机 WinError 6/50）
             r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)],
-                               capture_output=True)
+                               capture_output=True, stdin=subprocess.DEVNULL)
             made = r.returncode == 0 and link.exists()
         if not made:  # pragma: no cover - 环境不支持真链接
             return
@@ -921,8 +923,9 @@ def test_is_link_like_detects_junction_on_windows(tmp_path):
         except (OSError, NotImplementedError):
             made = False
     if not made and os.name == "nt":
+        # stdin=DEVNULL：不继承 pytest 捕获的无效句柄（否则随机 WinError 6/50）
         r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)],
-                           capture_output=True)
+                           capture_output=True, stdin=subprocess.DEVNULL)
         made = r.returncode == 0 and link.exists()
     if not made:  # pragma: no cover - 环境不支持
         pytest.skip("本平台无法创建 junction/符号链接")
@@ -931,6 +934,393 @@ def test_is_link_like_detects_junction_on_windows(tmp_path):
         "_is_link_like 未识别 junction —— clone_repo 的源链接边界检查会重新失效")
     assert not _is_link_like(str(real)), (
         "_is_link_like 把普通目录误判成链接 ⇒ 正常代码审计会被无端拒绝")
+
+
+# ============================================================
+# 2026-10-18 P1/P2：dest 不得落在 source 内 + 本地复制必须排除依赖/产物并限体积
+# ============================================================
+
+class TestDestMustBeOutsideSource:
+    """P1：dest 的 realpath 必须在 source realpath **之外**。
+
+    缺陷（实测）：默认 workspace 是 `<项目根>/_runtime_cache/code_workspace`，
+    而 `--repo .` 的 source 就是项目根 ⇒ dest 恒在 source 内 ⇒ `shutil.copytree`
+    一边复制一边把 dest 当成源继续扫 ⇒ 指数自复制（不终止，不是「慢」）：
+
+        case p1a: 1 文件源   →  4.2s 内膨胀到 166 文件 → RecursionError
+        case p1b: 562 文件源 →  20s 仍未收敛（上次 `--repo .` EXIT=124 的真因）
+
+    修法：`clone_repo` 里在 dest 确定后加硬校验（`_reject_dest_inside_source`），
+    违反即抛 RuntimeError，且必须发生在 `os.makedirs(workspace)` **之前**。
+    """
+
+    @staticmethod
+    def _run(coro):
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            loop.close()
+
+    def test_default_workspace_now_outside_project_succeeds(self, tmp_path, monkeypatch):
+        """默认 workspace 已挪到系统 TEMP（2026-10-18 拍板）⇒ --repo . 应放行。
+
+        演进：本用例前身断言「默认 workspace 形态必被拒」——那在默认落点还在
+        项目内时是对的（P1 会拦住自复制）。拍板把默认落点挪到 TEMP 后，
+        dest 恒在 source 之外，P1 校验自然通过，本地目录通道在默认配置下
+        恢复可用。本用例改为验证：默认配置下 clone_repo('.') 真的能跑通，
+        且 P2 排除清单生效（只拷真实源码，不带依赖/产物）。
+        """
+        import vulnclaw.code.repo_manager as rm
+
+        proj = tmp_path / "proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "src" / "main.py").write_text("x=1\n", encoding="utf-8")
+        (proj / "venv").mkdir()
+        (proj / "venv" / "noise.txt").write_text("n", encoding="utf-8")
+        monkeypatch.chdir(proj)
+        mgr = rm.RepoManager()  # 不传 workspace ⇒ 走默认（TEMP）
+
+        dest = self._run(mgr.clone_repo("."))
+        dest_path = Path(dest)
+        # 放行且拷对内容：源码在，依赖不在
+        assert (dest_path / "src" / "main.py").exists(), "默认 workspace 放行后源码必须被拷贝"
+        assert not (dest_path / "venv").exists(), "P2：依赖目录不得被拷进 workspace"
+        # source 不被写脏
+        assert [p.name for p in proj.iterdir()] == ["src", "venv"], "source 目录被写脏了"
+
+    @pytest.mark.parametrize("ws_rel", [".", "src", "nested/ws"])
+    def test_workspace_inside_source_is_refused(self, tmp_path, ws_rel):
+        """显式把 workspace 指到 source 内部（自身 / 子目录 / 深层子目录）必须被拒。"""
+        import vulnclaw.code.repo_manager as rm
+
+        proj = tmp_path / "proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "src" / "main.py").write_text("x=1\n", encoding="utf-8")
+
+        mgr = rm.RepoManager(workspace=str(proj / ws_rel))
+        with pytest.raises(RuntimeError, match="自复制|源目录内"):
+            self._run(mgr.clone_repo(str(proj)))
+
+    def test_workspace_outside_source_still_works(self, tmp_path):
+        """负面控制：workspace 在 source 之外时必须照常复制（不得一刀切拒绝）。"""
+        import vulnclaw.code.repo_manager as rm
+
+        proj = tmp_path / "proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "src" / "main.py").write_text("x=1\n", encoding="utf-8")
+        mgr = rm.RepoManager(workspace=str(tmp_path / "outside_ws"))
+        try:
+            dest = self._run(mgr.clone_repo(str(proj)))
+            assert (Path(dest) / "src" / "main.py").read_text(encoding="utf-8") == "x=1\n"
+        finally:
+            mgr.cleanup()
+
+    def test_cwd_inside_scanned_dir_is_still_ok(self, tmp_path, monkeypatch):
+        """正向：cwd 就在被扫目录里、但 workspace 在别处时，`.` 仍然可用。
+
+        这条钉住「P1 修复**不得**误杀 `--repo .` 这条刚修通的通道」：
+        P1 拒的是「dest 落在 source 内」，不是「cwd 与 source 相同」。
+        """
+        import vulnclaw.code.repo_manager as rm
+
+        proj = tmp_path / "proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "src" / "main.py").write_text("print('hi')\n", encoding="utf-8")
+        monkeypatch.chdir(proj)
+        mgr = rm.RepoManager(workspace=str(tmp_path / "ws_cwd"))
+        try:
+            dest = self._run(mgr.clone_repo("."))
+            assert Path(dest).name == "proj"
+            assert (Path(dest) / "src" / "main.py").read_text(encoding="utf-8") == "print('hi')\n"
+        finally:
+            mgr.cleanup()
+
+    def test_tinysrc_subdir_is_still_ok(self, tmp_path, monkeypatch):
+        """正向：`--repo` 指向源码子目录（`src`）时不受 P1 影响。"""
+        import vulnclaw.code.repo_manager as rm
+
+        proj = tmp_path / "proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "src" / "main.py").write_text("print('hi')\n", encoding="utf-8")
+        monkeypatch.chdir(proj)
+        mgr = rm.RepoManager(workspace=str(tmp_path / "ws_tinysrc"))
+        try:
+            dest = self._run(mgr.clone_repo("src"))
+            assert Path(dest).name == "src"
+            assert (Path(dest) / "main.py").read_text(encoding="utf-8") == "print('hi')\n"
+        finally:
+            mgr.cleanup()
+
+    def test_git_url_is_not_affected_by_p1_guard(self, tmp_path, monkeypatch):
+        """P1 校验只作用于本地目录分支，Git URL 分支不得被误伤。"""
+        import vulnclaw.code.repo_manager as rm
+
+        mgr = rm.RepoManager(workspace=str(tmp_path / "ws"))
+        seen = {}
+
+        async def _fake_git(url, branch, dest):
+            seen["dest"] = dest
+            os.makedirs(dest, exist_ok=True)
+
+        monkeypatch.setattr(mgr, "_git_clone", _fake_git)
+        self._run(mgr.clone_repo("https://github.com/org/repo"))
+        assert seen["dest"] == os.path.join(str(tmp_path / "ws"), "repo"), seen
+
+
+class TestLocalCopyExcludesDependenciesAndArtifacts:
+    """P2：本地目录复制必须排除依赖/产物目录，并受限（体积 / 文件数）。
+
+    缺陷（实测）：`--code --repo .` 从项目根复制会把 venv(25791 文件) /
+    thirdparty(2280) / .git(340) 一起卷进来 ≈ 29599 文件 5.6GB，而真实源码
+    src/ 只有 324 文件 7.9M ⇒ 审计等于在扫第三方依赖。
+    """
+
+    @staticmethod
+    def _run(coro):
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            loop.close()
+
+    @pytest.fixture
+    def fat_repo(self, tmp_path):
+        """源目录：src/ 是真源码，其余全是噪音（依赖 / 产物 / 缓存）。"""
+        proj = tmp_path / "proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "src" / "main.py").write_text("print('real source')\n", encoding="utf-8")
+        for d in ("venv/Lib/site-packages", ".git/objects", "thirdparty/tool",
+                  "_runtime_cache/reports", "node_modules/pkg", "__pycache__",
+                  "htmlcov", "reports"):
+            os.makedirs(proj / d, exist_ok=True)
+            (proj / d / "noise.dat").write_bytes(b"x" * 4096)
+            (proj / d / "noise.py").write_text("# vendored noise\n", encoding="utf-8")
+        return proj
+
+    @pytest.mark.parametrize("noise", [
+        "venv", ".git", "thirdparty", "_runtime_cache", "node_modules", "__pycache__",
+        "htmlcov", "reports",
+    ])
+    def test_noise_dirs_are_excluded(self, fat_repo, tmp_path, noise):
+        """依赖 / VCS / 运行时产物 / 构建与扫描产物目录一律不得进 dest。"""
+        import vulnclaw.code.repo_manager as rm
+
+        mgr = rm.RepoManager(workspace=str(tmp_path / ("ws_" + noise.strip("._"))))
+        try:
+            dest = self._run(mgr.clone_repo(str(fat_repo)))
+            assert not (Path(dest) / noise).exists(), f"{noise} 未被排除 ⇒ 会扫第三方依赖"
+        finally:
+            mgr.cleanup()
+
+    def test_real_source_is_kept(self, fat_repo, tmp_path):
+        """排除清单不得误杀真实源码（src/ 必须原样复制进来）。"""
+        import vulnclaw.code.repo_manager as rm
+
+        mgr = rm.RepoManager(workspace=str(tmp_path / "ws_keep"))
+        try:
+            dest = self._run(mgr.clone_repo(str(fat_repo)))
+            assert (Path(dest) / "src" / "main.py").read_text(encoding="utf-8") == \
+                "print('real source')\n"
+            # 顶层噪音全部被剪掉 ⇒ dest 下只剩 src/
+            assert sorted(p.name for p in Path(dest).iterdir()) == ["src"], \
+                sorted(p.name for p in Path(dest).iterdir())
+        finally:
+            mgr.cleanup()
+
+    def test_nested_build_dir_is_pruned_but_source_survives(self, tmp_path):
+        """排除按**目录名**生效：`lib/build/` 被剪，但 `lib/core/` 照常复制。"""
+        import vulnclaw.code.repo_manager as rm
+
+        proj = tmp_path / "proj2"
+        (proj / "lib" / "core").mkdir(parents=True)
+        (proj / "lib" / "core" / "a.py").write_text("a=1\n", encoding="utf-8")
+        (proj / "lib" / "build").mkdir(parents=True)
+        (proj / "lib" / "build" / "b.py").write_text("b=1\n", encoding="utf-8")
+        mgr = rm.RepoManager(workspace=str(tmp_path / "ws_nested"))
+        try:
+            dest = self._run(mgr.clone_repo(str(proj)))
+            assert (Path(dest) / "lib" / "core" / "a.py").exists(), "真实源码被误剪"
+            assert not (Path(dest) / "lib" / "build").exists(), "构建产物未被剪"
+        finally:
+            mgr.cleanup()
+
+    def test_file_count_budget_is_enforced_before_copying(self, tmp_path, monkeypatch):
+        """文件数超限：复制**之前**就拒绝，dest 不得产生（不许先复制再后悔）。"""
+        import vulnclaw.code.repo_manager as rm
+
+        monkeypatch.setattr(rm, "_LOCAL_COPY_MAX_FILES", 10)
+        proj = tmp_path / "big"
+        proj.mkdir()
+        for i in range(20):
+            (proj / ("f%d.py" % i)).write_text("x=1\n", encoding="utf-8")
+        ws = tmp_path / "ws_budget"
+        mgr = rm.RepoManager(workspace=str(ws))
+        with pytest.raises(RuntimeError, match="文件数超上限"):
+            self._run(mgr.clone_repo(str(proj)))
+        assert not (ws / "big").exists(), "超限后仍完成了复制 ⇒ 预算没在复制前生效"
+
+    def test_byte_budget_is_enforced_before_copying(self, tmp_path, monkeypatch):
+        """体积超限同样在复制前拒绝，并给出明确原因。"""
+        import vulnclaw.code.repo_manager as rm
+
+        monkeypatch.setattr(rm, "_LOCAL_COPY_MAX_BYTES", 1024)
+        proj = tmp_path / "fat"
+        proj.mkdir()
+        (proj / "big.dat").write_bytes(b"x" * 4096)
+        ws = tmp_path / "ws_budget_bytes"
+        mgr = rm.RepoManager(workspace=str(ws))
+        with pytest.raises(RuntimeError, match="体积超上限"):
+            self._run(mgr.clone_repo(str(proj)))
+        assert not (ws / "fat").exists(), "超限后仍完成了复制"
+
+    def test_budget_counts_only_what_is_actually_copied(self, tmp_path, monkeypatch):
+        """预算口径必须与真实复制一致：被排除的噪音**不**计入预算。
+
+        若预算按「排除前」的裸目录统计，正常仓库会动辄误拒（假阳性）；
+        这里把上限压到刚好夹在两者之间（5 < 10 < 55），证明预算只数**排除后**的量。
+        """
+        import vulnclaw.code.repo_manager as rm
+
+        proj = tmp_path / "proj3"
+        (proj / "src").mkdir(parents=True)
+        for i in range(5):
+            (proj / "src" / ("m%d.py" % i)).write_text("x=1\n", encoding="utf-8")
+        (proj / "venv").mkdir()
+        for i in range(50):
+            (proj / "venv" / ("v%d.py" % i)).write_text("x=1\n", encoding="utf-8")
+        monkeypatch.setattr(rm, "_LOCAL_COPY_MAX_FILES", 10)
+        mgr = rm.RepoManager(workspace=str(tmp_path / "ws_aligned"))
+        try:
+            dest = self._run(mgr.clone_repo(str(proj)))
+            assert len(list((Path(dest) / "src").iterdir())) == 5
+            assert not (Path(dest) / "venv").exists()
+        finally:
+            mgr.cleanup()
+
+    def test_link_dir_inside_source_is_pruned(self, tmp_path):
+        """源内部的链接类子目录必须被剪掉（`copytree(symlinks=False)` 剪不了它）。
+
+        `symlinks=False` 只保证**不新建**链接，遇到链接目录仍会跟着 `scandir` 走进去
+        （Windows 上 `islink()` 对 junction 恒 False）⇒ 必须在 walk 层剪掉。
+        """
+        import subprocess
+
+        import vulnclaw.code.repo_manager as rm
+
+        proj = tmp_path / "proj4"
+        (proj / "src").mkdir(parents=True)
+        (proj / "src" / "main.py").write_text("x=1\n", encoding="utf-8")
+        real = tmp_path / "outside_secret"
+        real.mkdir()
+        (real / "secret.txt").write_text("SECRET", encoding="utf-8")
+        link = proj / "linked"
+
+        made = False
+        isjunction = getattr(os.path, "isjunction", None)
+        if hasattr(os, "symlink") and callable(isjunction):
+            try:
+                os.symlink(str(real), str(link), target_is_directory=True)
+                made = isjunction(str(link))
+            except (OSError, NotImplementedError):
+                made = False          # 本机实测：无特权 ⇒ WinError 1314，走 mklink /J
+        if not made and os.name == "nt":
+            try:
+                # stdin=DEVNULL：不继承 pytest 捕获的无效句柄（否则 WinError 6/50）
+                r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)],
+                                   capture_output=True, stdin=subprocess.DEVNULL)
+                made = r.returncode == 0 and link.exists()
+            except OSError:          # pragma: no cover - 句柄环境不允许起子进程
+                made = False
+        if not made:  # pragma: no cover - 环境不支持真链接
+            pytest.skip("本平台无法创建 junction/符号链接")
+
+        assert rm._is_link_like(str(link)), "fixture 未造出链接 ⇒ 用例失去意义"
+        mgr = rm.RepoManager(workspace=str(tmp_path / "ws_link"))
+        try:
+            dest = self._run(mgr.clone_repo(str(proj)))
+            assert not (Path(dest) / "linked").exists(), \
+                "源内链接目录未被剪 ⇒ 边界被外扩"
+            assert (Path(dest) / "src" / "main.py").exists()
+        finally:
+            mgr.cleanup()
+
+
+class TestP1P2NegativeControlsAreNotVacuous:
+    """反向对照：把新校验打瘸 / 把排除清单清空，对应的红线用例必须变红。
+
+    ⚠️ 这些用例断言的是「变异后的行为」；而变异本身证明上面的正向 / 负向断言
+    不是空写的（不是 DID NOT RAISE 型的假绿）。红一次的原始输出见
+    `.codebuddy/memory/2026-10-18.md`。
+    """
+
+    @staticmethod
+    def _run(coro):
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(coro)
+        finally:
+            loop.close()
+
+    def test_p1_guard_is_load_bearing(self, tmp_path, monkeypatch):
+        """对照①：把 P1 校验整体桩成空实现后，dest-in-source **不再**被拒
+        ⇒ 说明 P1 红线用例的通过确实依赖这道校验。
+
+        为避免真的触发无界自复制（会打爆磁盘），这里同时桩掉 `copytree` 与
+        `_enforce_local_copy_budget`，只观察「是否被判据拦住」。
+        """
+        import vulnclaw.code.repo_manager as rm
+
+        proj = tmp_path / "proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "src" / "main.py").write_text("x=1\n", encoding="utf-8")
+        calls = []
+
+        def _fake_copytree(src, dst, **kw):
+            calls.append((src, dst))
+            os.makedirs(dst, exist_ok=True)
+            return dst
+
+        monkeypatch.setattr(rm.shutil, "copytree", _fake_copytree)
+        monkeypatch.setattr(rm, "_enforce_local_copy_budget", lambda src: (0, 0))
+        _real_guard = rm._reject_dest_inside_source
+        monkeypatch.setattr(rm, "_reject_dest_inside_source", lambda src, dest: None)
+
+        ws = str(proj / "_runtime_cache" / "code_workspace")
+        mgr = rm.RepoManager(workspace=ws)
+        try:
+            dest = self._run(mgr.clone_repo(str(proj)))   # 变异后：不再被拒
+        finally:
+            mgr.cleanup()
+        assert calls, "变异后仍未进入本地目录分支 ⇒ 本对照无效"
+        assert os.path.realpath(dest).startswith(os.path.realpath(str(proj)) + os.sep), (
+            f"变异后 dest 仍不在 source 内 ⇒ 对照口径与实现不一致：{dest}")
+        # 复原后同一输入必须重新被拒（证明差异**只**来自那道校验）
+        monkeypatch.setattr(rm, "_reject_dest_inside_source", _real_guard)
+        with pytest.raises(RuntimeError, match="自复制|源目录内"):
+            self._run(rm.RepoManager(workspace=ws).clone_repo(str(proj)))
+
+    def test_p2_exclude_list_is_load_bearing(self, tmp_path, monkeypatch):
+        """对照②：把排除清单清空后，噪音目录**重新**出现在 dest
+        ⇒ 说明 P2 排除用例的通过确实依赖这份清单（不是「本来就没有」）。"""
+        import vulnclaw.code.repo_manager as rm
+
+        proj = tmp_path / "proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "src" / "main.py").write_text("x=1\n", encoding="utf-8")
+        for noise in ("venv", ".git", "thirdparty"):
+            (proj / noise).mkdir()
+            (proj / noise / "n.py").write_text("# noise\n", encoding="utf-8")
+
+        monkeypatch.setattr(rm, "_LOCAL_COPY_EXCLUDE_DIRS", frozenset())
+        mgr = rm.RepoManager(workspace=str(tmp_path / "ws_mut2"))
+        try:
+            dest = self._run(mgr.clone_repo(str(proj)))
+            for noise in ("venv", ".git", "thirdparty"):
+                assert (Path(dest) / noise).exists(), (
+                    f"清空排除清单后 {noise} 仍未出现 ⇒ P2 排除用例可能是空断言")
+        finally:
+            mgr.cleanup()
 
 
 if __name__ == "__main__":

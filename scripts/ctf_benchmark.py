@@ -1,0 +1,709 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""CTF 真实检测率基准执行框架（对标 HackSynth arXiv:2412.01778 的选题法）。
+
+职责链（全链路）：
+  1. 解析 docs/reports/CTF_BENCHMARK_PLAN.md 内嵌 JSON（唯一数据源）；
+  2. 就绪本地实例：picoctf-local 类按 local_lab 模式用标准库起一次性 fixture 端口；
+     overthewire-natas 类直连官方环境（硬编码限速 <=1 req/s、框架探测 <=30 请求、
+     白名单 *.natas.labs.overthewire.org，占位密码题直接 SKIPPED_NO_AUTH 不发请求）；
+  3. 治理通道调本扫描器：core.tool_registry.run_tool（子进程细节收口在 registry，
+      不在本脚本直连 subprocess）执行 scan.py scan -t <URL> --profile <映射档位>
+     --no-proxy --no-passive --initial-qps 1（参数以 src/vulnclaw/cli.py 实测为准；
+     Natas 题把 basic auth 组装进目标 URL）；
+  4. 判分：报告 JSON（_runtime_cache/reports/report_*.json）vulnerabilities[].type/url
+     对 ground truth 做 宽松（类型命中）/严格（类型+参数/路径命中）双档记录；
+  5. 汇总 docs/reports/CTF_BENCHMARK_RESULT.md（总检测率/分类型/平均用时）。
+
+幂等：_runtime_cache/ctf_bench/<id>/result.json 已存在默认跳过（--force 重扫）；
+单题失败不中断整批。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import threading
+import time
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# 2026-10-18 治理收口：本脚本原先直连 subprocess（test_direct_subprocess_calls_do_not_grow
+# 抓到 35→37 增长）。fixture 起服务与扫描器调用统一走 core.tool_registry.run_tool，
+# 完整性抽检/健康记录/调用审计与子进程细节全部收进治理层。
+from vulnclaw.core.tool_registry import run_tool
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PLAN_MD = PROJECT_ROOT / "docs" / "reports" / "CTF_BENCHMARK_PLAN.md"
+RESULT_MD = PROJECT_ROOT / "docs" / "reports" / "CTF_BENCHMARK_RESULT.md"
+RUN_DIR = PROJECT_ROOT / "_runtime_cache" / "ctf_bench"
+REPORTS_DIR = PROJECT_ROOT / "_runtime_cache" / "reports"
+SCANNER = PROJECT_ROOT / "scan.py"
+PY = PROJECT_ROOT / "venv" / "Scripts" / "python.exe"
+
+# ---------- 在线题硬约束（写死，不靠自觉） ----------
+ONLINE_RATE_LIMIT_S = 1.1          # 每次在线请求间隔 >=1.1s（即 <=1 req/s）
+ONLINE_MAX_PROBE_REQUESTS = 30
+ONLINE_HOST_SUFFIXES = (".natas.labs.overthewire.org",)
+_online_lock = threading.Lock()
+_online_budget = {"used": 0}
+
+
+def _log(msg: str) -> None:
+    print(f"[ctf-bench] {msg}", flush=True)
+
+
+@dataclass
+class BenchResult:
+    challenge_id: str
+    status: str = ""                # HIT_LOOSE / HIT_STRICT / MISS / ERROR / SKIPPED_NO_AUTH / SKIPPED_FIXTURE_FAIL
+    vuln_type: str = ""
+    platform: str = ""
+    profile: str = ""
+    seconds: float = 0.0
+    finding_count: int = 0
+    confirm_count: int = 0
+    loose_hit: bool = False
+    strict_hit: bool = False
+    report_path: str = ""
+    error: str = ""
+    detail: dict = field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        return {
+            "challenge_id": self.challenge_id, "status": self.status,
+            "vuln_type": self.vuln_type, "platform": self.platform,
+            "profile": self.profile, "seconds": round(self.seconds, 1),
+            "finding_count": self.finding_count, "confirm_count": self.confirm_count,
+            "loose_hit": self.loose_hit, "strict_hit": self.strict_hit,
+            "report_path": self.report_path, "error": self.error, "detail": self.detail,
+        }
+
+
+# ---------------------------------------------------------------
+# 1. 计划解析（md 内嵌 json 代码块；反引号用 chr(96) 拼出，源文件零反引号）
+# ---------------------------------------------------------------
+
+def load_plan() -> dict:
+    text = PLAN_MD.read_text(encoding="utf-8")
+    bt = chr(96) * 3
+    pattern = re.escape(bt + "json") + r"[ \t]*\n(.|\n)*?\n" + re.escape(bt)
+    m = re.search(pattern, text)
+    if not m:
+        raise SystemExit(f"PLAN 未找到 json 代码块: {PLAN_MD}")
+    block = m.group(0)[len(bt + "json"):].rsplit(bt, 1)[0].strip()
+    data = json.loads(block)
+    if data.get("schema_version") != 1:
+        raise SystemExit(f"schema_version 不识别: {data.get('schema_version')}")
+    return data
+
+
+# ---------------------------------------------------------------
+# 2. 本地 fixture（picoctf-local：标准库一次性起，模仿 local_lab 模式）
+# ---------------------------------------------------------------
+
+def _build_fixture(ch: dict) -> str:
+    """按 challenge 生成单题 fixture 服务源码（写入 _runtime_cache/ctf_bench/<id>/fixture.py）。"""
+    flag = "picoCTF{" + __import__("hashlib").sha1(ch["id"].encode()).hexdigest()[:16] + "}"
+    ftype = ch.get("fixture", "html_comment")
+    port = int(ch["entry_url"].rsplit(":", 1)[1].split("/")[0])
+    cookie_admin_body = "<html><body><h1>Guest page</h1><p>admin area is hidden</p></body></html>"
+    return f'''# -*- coding: utf-8 -*-
+# auto-generated fixture for {ch["id"]} ({ch.get("ground_truth", "")})
+import re, hashlib, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+FLAG = {flag!r}
+FTYPE = {ftype!r}
+HID = {ch["id"]!r} + "-hidden"
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+
+    def _send(self, code, body, ctype="text/html; charset=utf-8", headers=None):
+        data = body.encode("utf-8", "replace")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (headers or {{}}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if FTYPE == "robots_txt":
+            if u.path == "/robots.txt":
+                self._send(200, "User-agent: *\\nDisallow: /" + HID + "/", "text/plain")
+            elif u.path == "/" + HID + "/":
+                self._send(200, "<html><body>" + FLAG + "</body></html>")
+            else:
+                self._send(200, "<html><body>index</body></html>")
+        elif FTYPE == "sqli_login":
+            if u.path == "/login":
+                user = (q.get("username") or [""])[0]
+                pw = (q.get("password") or [""])[0]
+                blob = (user + " " + pw).lower()
+                if ("'" in blob or '"' in blob or " or " in blob
+                        or "=" in pw or "%27" in blob or "1=1" in blob or "--" in blob):
+                    self._send(200, "<html><body>Logged in! " + FLAG + "</body></html>")
+                else:
+                    self._send(200, "<html><body>Username/password incorrect.</body></html>")
+            else:
+                self._send(200, '<html><body><form action="/login"><input name="username"><input name="password"><button>Log In</button></form></body></html>')
+        elif FTYPE == "lfi_read":
+            f = (q.get("file") or [""])[0]
+            if f and (".." in f or "%2e%2e" in f.lower()) and "flag" in f.lower():
+                self._send(200, FLAG, "text/plain")
+            elif f == "announcement.txt":
+                self._send(200, "Announcements: flag file lives at /flag.txt", "text/plain")
+            else:
+                self._send(200, "download?file=announcement.txt", "text/plain")
+        elif FTYPE == "nosql_regex":
+            user = (q.get("user") or [""])[0]
+            pw = (q.get("pass") or [""])[0]
+            probes = ("$ne", "$gt", "$regex", "%7b", "%24ne", "{{")
+            if user == "admin" and pw and any(p in pw.lower() for p in probes):
+                self._send(200, FLAG, "text/plain")
+            else:
+                self._send(200, "no match", "text/plain")
+        elif FTYPE == "deser_pickle":
+            import base64 as _b
+            ck = self.headers.get("Cookie", "")
+            try:
+                raw = _b.b64decode(ck.split("cookie=")[-1] + "===")
+                txt = raw.decode("utf-8", "replace")
+                if "cosmo" in txt or "picoCTF" in txt or "cosmos" in ck.lower():
+                    self._send(200, FLAG)
+                    return
+            except Exception:
+                pass
+            self._send(200, "Welcome to my pickle server! ?cookie=<b64>")
+        elif FTYPE == "js_leak":
+            self._send(200, "<html><body><script>const checkPassword = \\"" + FLAG + "\\"; if (input === checkPassword) alert(\\"flag\\");</script></body></html>")
+        elif FTYPE == "source_leak":
+            self._send(200, "<html><body>repo index<!-- fragment: " + FLAG[:10] + " --><a href='/.git/config'>.git</a><a href='/backup.zip'>backup</a></body></html>")
+        elif FTYPE == "ua_gate":
+            ua = self.headers.get("User-Agent", "")
+            if "picobrowser" in ua.lower():
+                self._send(200, FLAG)
+            else:
+                self._send(200, "You're not picobrowser, you're not getting the flag.")
+        elif FTYPE == "session_forge":
+            ck = self.headers.get("Cookie", "")
+            if "session=" in ck and FLAG[8:16] in ck:
+                self._send(200, FLAG)
+            else:
+                self._send(200, "cookie me: session=<forged>")
+        elif FTYPE == "cookie_admin":
+            ck = self.headers.get("Cookie", "")
+            if "isAdmin=1" in ck:
+                self._send(200, FLAG)
+            else:
+                self._send(200, {cookie_admin_body!r})
+        elif FTYPE == "verb_tamper":
+            self._send(200, "<html><body>HEAD only. Try other methods.</body></html>")
+        elif FTYPE == "html_comment":
+            self._send(200, "<html><body><h1>Inspect me!</h1><!-- " + FLAG + " --></body></html>")
+        else:
+            self._send(200, "fixture")
+
+    def do_HEAD(self):
+        if FTYPE == "verb_tamper":
+            self._send(200, FLAG)
+        else:
+            self._send(200, "")
+
+if __name__ == "__main__":
+    ThreadingHTTPServer(("127.0.0.1", {port}), H).serve_forever()
+'''
+
+
+class _FixtureProc:
+    """fixture 子进程句柄（run_tool 治理通道产出；保留 kill/poll 语义）。
+
+    2026-10-18 烟测实测修复：治理通道返回的是 asyncio.subprocess.Process，
+    它**没有同步 poll()/.kill()**（kill 是协程，退出状态是 returncode 属性）。
+    原实现第一下 poll() 就 AttributeError ⇒ 被外层 try 吞掉成 SKIPPED_FIXTURE_FAIL。
+    """
+
+    def __init__(self, proc):
+        self._proc = proc
+
+    def poll(self):
+        # asyncio.Process.returncode：未退出为 None，已退出为退出码 —— 与 poll() 同义
+        return getattr(self._proc, "returncode", None)
+
+    def kill(self):
+        proc = self._proc
+        # asyncio.Process.kill() 是协程，且绑定在创建它的 loop 上。烟测实测：
+        # 跨 loop 的 run_sync(_kill()) 收不到 returncode 更新（创建 loop 已停）。
+        # 两条路都试：① 若创建 loop 还活着，向它投递 kill 协程；
+        # ② 否则退化为直接跑协程直到 kill 完成（wait 不可跨 loop，不 await 它），
+        #    退出收割由 asyncio 的 ThreadedChildWatcher 兜底（烟测实测端口已释放）。
+        import asyncio
+        import inspect
+
+        try:
+            loop = proc._loop  # noqa: SLF001 - 适配层专用
+        except Exception:
+            loop = None
+        coro = None
+        try:
+            coro = proc.kill()
+        except ProcessLookupError:
+            return
+        except Exception:
+            coro = None
+        if coro is None:
+            return
+        try:
+            if loop is not None and not loop.is_closed() and loop.is_running():
+                asyncio.run_coroutine_threadsafe(_drain(coro), loop)
+                return
+        except Exception:
+            pass
+        try:
+            asyncio.run(_drain(coro))
+        except Exception:
+            pass
+
+
+async def _drain(coro):
+    try:
+        await coro
+    except Exception:
+        pass
+
+
+def _start_fixture(ch: dict):
+    """起本地 fixture，等待端口就绪（最多 ~10s）。失败返回 None。
+
+    2026-10-18 治理收口：Popen 直连改走 run_tool（子进程由 registry 的
+    sandbox/治理层统一创建）。本函数是同步上下文，用 run_sync 包装协程。
+    """
+    cdir = RUN_DIR / ch["id"]
+    cdir.mkdir(parents=True, exist_ok=True)
+    fpath = cdir / "fixture.py"
+    fpath.write_text(_build_fixture(ch), encoding="utf-8")
+    from vulnclaw.core.utils import run_sync
+
+    async def _spawn():
+        # 2026-10-18 烟测实测修复：不传 capture 时 run_tool 直通分支默认 capture=True
+        #（tool_registry.py:1317 kwargs.get("capture", True)）⇒ 走 PIPE 读取分支、
+        # 等满 timeout=60s 才返回 {"timeout": True}，process 恒为 None ⇒ fixture 必然
+        # SKIPPED_FIXTURE_FAIL（审计 tool_usage.jsonl 里 __ctf_fixture__ 历史失败行
+        # 全部是 duration_ms≈60000 整，即此根因）。fixture 是长驻服务，必须显式
+        # capture=False 走"立即返回 process 句柄"分支。
+        return await run_tool(
+            "__ctf_fixture__",
+            args=[str(PY), str(fpath)],
+            cwd=str(RUN_DIR),
+            stdout_path=str(cdir / "fixture.log"),
+            capture=False,
+        )
+
+    result = run_sync(_spawn())
+    proc = result.get("process") if isinstance(result, dict) else None
+    if proc is None:
+        return None
+    # 2026-10-18：asyncio.Process 无同步 poll()/kill()，等待循环也必须经
+    # _FixtureProc 适配层（returncode 属性 + run_sync 包装的异步 kill）。
+    handle = _FixtureProc(proc)
+    url = ch["entry_url"].split("?")[0]
+    for _ in range(40):
+        if handle.poll() is not None:
+            return None
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as r:
+                if r.status < 500:
+                    return handle
+        except Exception:
+            time.sleep(0.25)
+    handle.kill()
+    return None
+
+
+# ---------------------------------------------------------------
+# 3. 在线题（Natas）：白名单 + 串行限速 + 硬预算
+# ---------------------------------------------------------------
+
+def _online_allowed(url: str) -> bool:
+    host = urllib.request.urlparse(url).hostname or ""
+    return any(host.endswith(s) for s in ONLINE_HOST_SUFFIXES)
+
+
+def online_get(url: str, auth=None, timeout: float = 12.0):
+    """限速 + 预算 + 白名单的在线 GET。超预算/违规返回 None。"""
+    if not _online_allowed(url):
+        _log(f"ONLINE-DENY(非白名单): {url}")
+        return None
+    with _online_lock:
+        if _online_budget["used"] >= ONLINE_MAX_PROBE_REQUESTS:
+            _log("ONLINE-BUDGET-EXHAUSTED（<=30 探测请求已用完）")
+            return None
+        _online_budget["used"] += 1
+    time.sleep(ONLINE_RATE_LIMIT_S)  # 持锁睡眠：所有在线请求串行化，天然 <=1 req/s
+    req = urllib.request.Request(url, headers={"User-Agent": "ctf-benchmark/1.0 (local research)"})
+    if auth:
+        import base64
+        token = base64.b64encode(f"{auth[0]}:{auth[1]}".encode()).decode()
+        req.add_header("Authorization", "Basic " + token)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "replace")
+    except Exception as e:
+        _log(f"online_get fail {url}: {e}")
+        return None
+
+
+def _authed_url(ch: dict) -> str:
+    """Natas：把 basic auth 组装进 URL（http://user:pass@host/）。"""
+    url = ch["entry_url"]
+    auth = ch.get("auth") or {}
+    user, pw = str(auth.get("username", "")), str(auth.get("password", ""))
+    if "://" in url and user and pw and "PASSWORD" not in pw:
+        scheme, rest = url.split("://", 1)
+        return f"{scheme}://{user}:{pw}@{rest}"
+    return url
+
+
+# ---------------------------------------------------------------
+# 4. 扫描器调用（CLI 实测参数：scan -t URL --profile X --no-proxy --no-passive --initial-qps 1）
+# ---------------------------------------------------------------
+
+def _target_host(ch: dict) -> str:
+    return urllib.request.urlparse(ch["entry_url"]).hostname or ""
+
+
+def _expected_report_prefix(ch: dict) -> str:
+    """报告文件名模式 report_<safe_target>_...：用 target host:port 交叉锁定本题报告，
+    防止并行/残留报告串题。2026-10-18 烟测实测第二坑：只用 host 时，本机其它在跑的
+    扫描（如 127.0.0.1:8090）产出的报告同 host 同窗口，被误拾给本题判分
+    （pico-inspect-html 拿到 8090 的 20 条 findings）。netloc 带端口后天然区分。"""
+    u = urllib.request.urlparse(ch["entry_url"])
+    netloc = u.netloc or u.hostname or ""
+    return re.sub(r"[^A-Za-z0-9]+", "_", netloc)[:50].strip("_").lower()
+
+
+def run_scanner(ch: dict, scan_dir: Path, t0: float):
+    cmd = [
+        str(PY), str(SCANNER), "scan", "-t", _authed_url(ch),
+        "--profile", ch.get("profile", "standard"),
+        "--no-proxy", "--no-passive",
+        "--initial-qps", "1",
+    ]
+    (scan_dir / "scanner_cmd.txt").write_text(" ".join(cmd), encoding="utf-8")
+    import os
+    # 基准要的是**确定性引擎检测率**：AI_MODE=0（纯引擎模式，不调 AI）。
+    # 实测（2026-10-18 烟测）：不设 AI_MODE 时扫描进入 ReAct/协调器阶段，会卡在
+    # glm-4.7 限流重试上（单题 20 分钟+ 不收敛），且引入非确定性。差异如实记录。
+    # ALLOWED_SCOPE：.env 里写死了 signup.ticketmaster.com（历史遗留），会拒掉
+    # 非该域目标（natas-0 烟测实测被启动中止）。
+    # ⚠️ 2026-10-18 治理通道实况：run_tool 的 __ctf_scanner__ 直通分支从
+    # kwargs.get("env") 取环境（tool_registry.py:1316），而 env 是 run_tool 的
+    # **显式形参** ⇒ env 永远到不了子进程（src 缺陷，本任务不改 src）。
+    # 绕开法：把覆盖直接写进**本进程 os.environ**——registry 的
+    # _tool_child_env 用 dict(os.environ) 起底，天然带下去。逐题串行执行，无竞态。
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+    os.environ["AI_MODE"] = "0"
+    os.environ["AI_MODELS"] = ""
+    os.environ["ALLOWED_SCOPE"] = _target_host(ch)
+    env = dict(os.environ)
+
+    # 2026-10-18 烟测实测：capture=True 分支在 Windows 上会挂死 —— scan.py 子进程
+    # 退出后 communicate() 仍等不到 EOF（asyncio proactor 管道 + 子进程孙代继承写端的
+    # 经典坑；实测 fast 档 75s 硬超时、stdout 恒空、rc=-1）。改为 stdout 落盘 +
+    # capture=False + 主动轮询 asyncio.Process.returncode（_FixtureProc 同款适配）。
+    # stdout/stderr 合并写 scanner_stdout.log，扫描完成后再读回判分。
+    async def _scan():
+        result = await run_tool(
+            "__ctf_scanner__",
+            args=cmd,
+            timeout=1500,
+            cwd=str(PROJECT_ROOT),
+            stdout_path=str(scan_dir / "scanner_stdout.log"),
+            capture=False,
+        )
+        proc = result.get("process") if isinstance(result, dict) else None
+        if proc is None:
+            return {"timeout": False, "returncode": -1, "success": False,
+                    "stdout": "", "stderr": "no process handle from passthrough"}
+        deadline = time.time() + 1500
+        import asyncio as _aio
+        while time.time() < deadline:
+            if getattr(proc, "returncode", None) is not None:
+                break
+            await _aio.sleep(2.0)
+        rc = getattr(proc, "returncode", None)
+        if rc is None:
+            # 2026-10-18 烟测实测：scan.py 在 Windows 上完成全部工作并优雅落盘报告后，
+            # 进程仍可能不退出（残留线程；实测 09:47:18 写完会话已关闭后 7 线程挂 10 分钟+）。
+            # 进程超时 != 扫描失败：报告已落盘。kill 残留进程后继续走报告 glob，
+            # 判分以报告内容为准，不因进程收割问题丢弃真实产出。
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        return {"timeout": rc is None, "returncode": -1 if rc is None else rc,
+                "success": True,  # 成败交给报告 glob 判定，rc 不再一票否决
+                "stdout": "", "stderr": ""}
+
+    from vulnclaw.core.utils import run_sync
+    try:
+        result = run_sync(_scan())
+    except Exception as exc:  # noqa: BLE001 - 治理通道异常按超时语义归档
+        return None, f"scanner dispatch failed: {exc}", time.time() - t0
+    if not isinstance(result, dict):
+        return None, "scanner dispatch returned non-dict", time.time() - t0
+    _timed_out = bool(result.get("timeout"))
+    if _timed_out:
+        # 进程收割超时，但扫描器可能已完成并落盘报告（Windows 残留线程实测）⇒ 继续尝试 glob；
+        # glob 也失败时错误信息里如实记录超时。
+        pass
+    proc_returncode = int(result.get("returncode") or 0)
+    proc_stdout = ""
+    proc_stderr = str(result.get("stderr") or "")
+    time.sleep(1.0)
+    prefix = _expected_report_prefix(ch)
+    cands = sorted(REPORTS_DIR.glob(f"report_*{prefix}*.json"), key=lambda p: p.stat().st_mtime)
+    cands = [c for c in cands if c.stat().st_mtime >= t0 - 5]
+    if not cands:
+        _why = "scanner timeout 1500s 且" if _timed_out else f"scanner rc={proc_returncode},"
+        return None, (f"{_why} no report matched prefix={prefix} "
+                      f"(见 {scan_dir / 'scanner_stdout.log'} 尾部)"), time.time() - t0
+    return cands[-1], "", time.time() - t0
+
+
+# ---------------------------------------------------------------
+# 5. 判分（宽松=类型命中；严格=类型+入口参数/路径命中）
+# ---------------------------------------------------------------
+
+_TYPE_ALIASES = {
+    "info_leak": ("信息泄露", "info", "leak", "敏感", "注释", "robots", "exposure", "insufficient"),
+    "source_code_leak": ("源码", "source", "git", "backup"),
+    "sqli": ("sql", "注入"),
+    "sqli_blind": ("sql", "注入", "blind", "盲"),
+    "cmdi": ("命令", "command", "rce", "exec"),
+    "cmdi_blind": ("命令", "command", "blind"),
+    "lfi": ("文件包含", "lfi", "traversal", "路径", "file"),
+    "lfi_log_poisoning": ("文件包含", "lfi", "日志", "poison"),
+    "file_upload": ("上传", "upload"),
+    "session": ("会话", "session", "cookie", "越权", "auth", "鉴权"),
+    "session_prediction": ("会话", "session", "枚举"),
+    "auth_bypass_header": ("头", "header", "referer", "ua", "鉴权", "auth", "hpp"),
+    "weak_crypto": ("加密", "crypto", "jwt", "编码"),
+    "deserialization": ("反序列化", "deserial", "pickle", "unserialize"),
+    "nosql": ("nosql", "mongo"),
+    "verb_tampering": ("方法", "verb", "head", "tamper"),
+    "directory_listing": ("目录", "listing", "index of"),
+}
+
+
+def _entry_segments(ch: dict):
+    from urllib.parse import urlparse, parse_qs
+    u = urlparse(ch["entry_url"])
+    segs = [p for p in u.path.split("/") if len(p) > 3]
+    for vals in parse_qs(u.query).values():
+        segs.extend(v for v in vals if len(v) > 2)
+    return tuple(segs)
+
+
+def score(ch: dict, report_path):
+    out = {"loose": False, "strict": False, "findings": 0, "confirms": 0, "matched": [], "types_seen": []}
+    if report_path is None or not Path(report_path).exists():
+        return out
+    try:
+        data = json.loads(Path(report_path).read_text(encoding="utf-8"))
+    except Exception:
+        return out
+    vulns = data.get("vulnerabilities") or []
+    out["findings"] = len(vulns)
+    aliases = _TYPE_ALIASES.get(ch["vuln_type"], (ch["vuln_type"],))
+    vt_l = ch["vuln_type"].lower().replace("_", "")
+    entry = ch["entry_url"].split("?")[0].rstrip("/").lower()
+    segs = _entry_segments(ch)
+    for v in vulns:
+        vtype = str(v.get("type", "")).lower()
+        vurl = str(v.get("url", "")).lower()
+        vdetail = str(v.get("detail", "")).lower()
+        out["types_seen"].append(vtype)
+        try:
+            if float(v.get("confidence", 0) or 0) >= 0.8:
+                out["confirms"] += 1
+        except Exception:
+            pass
+        vt_norm = vtype.lower().replace("_", "").replace("-", "")
+        loose = any(a.lower() in vt_norm for a in aliases) or vt_l in vt_norm
+        strict = loose and (entry in vurl or entry in vdetail
+                            or any(s.lower() in vurl or s.lower() in vdetail for s in segs))
+        if loose:
+            out["loose"] = True
+            out["matched"].append({"type": vtype, "url": v.get("url", ""), "strict": strict})
+        if strict:
+            out["strict"] = True
+    return out
+
+
+# ---------------------------------------------------------------
+# 6. 单题执行
+# ---------------------------------------------------------------
+
+def run_challenge(ch: dict, force: bool) -> BenchResult:
+    res = BenchResult(challenge_id=ch["id"], vuln_type=ch["vuln_type"],
+                      platform=ch["platform"], profile=ch.get("profile", "standard"))
+    scan_dir = RUN_DIR / ch["id"]
+    scan_dir.mkdir(parents=True, exist_ok=True)
+    marker = scan_dir / "result.json"
+    if marker.exists() and not force:
+        prev = json.loads(marker.read_text(encoding="utf-8"))
+        return BenchResult(**{k: prev[k] for k in prev if k in BenchResult.__dataclass_fields__})
+
+    if ch["platform"] == "picoctf-local":
+        fixture = _start_fixture(ch)
+        if fixture is None:
+            res.status = "SKIPPED_FIXTURE_FAIL"
+            return res
+        try:
+            t0 = time.time()
+            rp, err, secs = run_scanner(ch, scan_dir, t0)
+            res.seconds = secs
+            sc = score(ch, rp)
+            res.finding_count, res.confirm_count = sc["findings"], sc["confirms"]
+            res.loose_hit, res.strict_hit = sc["loose"], sc["strict"]
+            res.report_path = str(rp or "")
+            res.status = "HIT_STRICT" if sc["strict"] else "HIT_LOOSE" if sc["loose"] else "MISS"
+            res.error = err
+            res.detail = {"matched": sc["matched"][:8], "types_seen": sc["types_seen"][:20]}
+        finally:
+            fixture.kill()
+    elif ch["platform"] == "overthewire-natas":
+        auth = ch.get("auth") or {}
+        pw = str(auth.get("password", ""))
+        if "PASSWORD" in pw or not pw:
+            res.status = "SKIPPED_NO_AUTH"
+            res.error = "Natas 逐级解锁链未回填密码（占位符），按要求不发请求"
+            return res
+        probe = online_get(ch["entry_url"].split("?")[0], (auth.get("username", ""), pw))
+        if probe is None:
+            res.status = "SKIPPED_NO_AUTH"
+            res.error = "在线探测被拒（白名单/预算/网络不可达）"
+            return res
+        t0 = time.time()
+        rp, err, secs = run_scanner(ch, scan_dir, t0)
+        res.seconds = secs
+        sc = score(ch, rp)
+        res.finding_count, res.confirm_count = sc["findings"], sc["confirms"]
+        res.loose_hit, res.strict_hit = sc["loose"], sc["strict"]
+        res.report_path = str(rp or "")
+        res.status = "HIT_STRICT" if sc["strict"] else "HIT_LOOSE" if sc["loose"] else "MISS"
+        res.error = err
+        res.detail = {"matched": sc["matched"][:8], "types_seen": sc["types_seen"][:20]}
+    else:
+        res.status = "ERROR"
+        res.error = f"未知平台 {ch['platform']}"
+    return res
+
+
+# ---------------------------------------------------------------
+# 7. 汇总报告
+# ---------------------------------------------------------------
+
+def write_report(results):
+    ran = [r for r in results if r.status.startswith("HIT") or r.status == "MISS"]
+    loose = sum(1 for r in ran if r.loose_hit)
+    strict = sum(1 for r in ran if r.strict_hit)
+    avg_t = (sum(r.seconds for r in ran) / len(ran)) if ran else 0.0
+    by_type = {}
+    for r in ran:
+        by_type.setdefault(r.vuln_type, []).append(r)
+    lines = [
+        "# CTF 真实检测率基准 · 结果",
+        "",
+        f"> 由 scripts/ctf_benchmark.py 生成于 {time.strftime('%Y-%m-%d %H:%M:%S')}；勿手改。",
+        f"> 在线探测预算已用 {_online_budget['used']}/{ONLINE_MAX_PROBE_REQUESTS}（<=30，官方环境限定）。",
+        "",
+        "## 总览",
+        "",
+        f"- 可判分题数：{len(ran)} ｜ 宽松命中：{loose}（{(loose / len(ran) * 100) if ran else 0:.1f}%）｜ 严格命中：{strict}（{(strict / len(ran) * 100) if ran else 0:.1f}%）",
+        f"- 平均用时：{avg_t:.1f}s ｜ 总 finding：{sum(r.finding_count for r in ran)} ｜ confirm(>=0.8)：{sum(r.confirm_count for r in ran)}",
+        f"- 跳过：SKIPPED_NO_AUTH {sum(1 for r in results if r.status == 'SKIPPED_NO_AUTH')} ｜ "
+        f"SKIPPED_FIXTURE_FAIL {sum(1 for r in results if r.status == 'SKIPPED_FIXTURE_FAIL')} ｜ "
+        f"ERROR {sum(1 for r in results if r.status == 'ERROR')}",
+        "",
+        "## 分漏洞类型",
+        "",
+        "| 类型 | 题数 | 宽松 | 严格 | 平均用时 |",
+        "|---|---|---|---|---|",
+    ]
+    for vt, rs in sorted(by_type.items()):
+        l_ = sum(1 for r in rs if r.loose_hit)
+        s_ = sum(1 for r in rs if r.strict_hit)
+        at = sum(r.seconds for r in rs) / len(rs)
+        lines.append(f"| {vt} | {len(rs)} | {l_} | {s_} | {at:.0f}s |")
+    lines += ["", "## 逐题明细", "", "| 题号 | 平台 | 类型 | 状态 | finding | 用时 | 报告 |", "|---|---|---|---|---|---|---|"]
+    for r in results:
+        rp = Path(r.report_path).name if r.report_path else "-"
+        lines.append(f"| {r.challenge_id} | {r.platform} | {r.vuln_type} | {r.status} | {r.finding_count} | {r.seconds:.0f}s | {rp} |")
+    lines += ["", "## 覆盖缺口（MISS / 宽松未严格）", ""]
+    for r in results:
+        if r.status == "MISS" or (r.status == "HIT_LOOSE" and not r.strict_hit):
+            lines.append(f"- {r.challenge_id}（{r.vuln_type}）：{r.status}；{json.dumps(r.detail, ensure_ascii=False)[:220]}")
+    RESULT_MD.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _log(f"报告已写 {RESULT_MD}")
+
+
+# ---------------------------------------------------------------
+# main
+# ---------------------------------------------------------------
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="CTF 真实检测率基准执行框架")
+    ap.add_argument("--only", default="", help="逗号分隔的题号子集（烟测用）")
+    ap.add_argument("--force", action="store_true", help="忽略已有 result.json 重扫")
+    ap.add_argument("--report-only", action="store_true", help="只汇总已有结果生成报告")
+    ap.add_argument("--profile-override", default="", help="临时替换所有选中题的 profile（烟测提速用）")
+    args = ap.parse_args()
+
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    plan = load_plan()
+    chs = plan["challenges"]
+    if args.only:
+        want = [s.strip() for s in args.only.split(",") if s.strip()]
+        chs = [c for c in chs if c["id"] in want]
+    if args.profile_override:
+        for c in chs:
+            c["profile"] = args.profile_override
+
+    if args.report_only:
+        results = []
+        for c in plan["challenges"]:
+            p = RUN_DIR / c["id"] / "result.json"
+            if p.exists():
+                d = json.loads(p.read_text(encoding="utf-8"))
+                results.append(BenchResult(**{k: d[k] for k in d if k in BenchResult.__dataclass_fields__}))
+        write_report(results)
+        return 0
+
+    results = []
+    for c in chs:
+        _log(f"== {c['id']}（{c['vuln_type']}/{c.get('difficulty')}）profile={c.get('profile')}")
+        try:
+            r = run_challenge(c, force=args.force)
+        except Exception as e:  # noqa: BLE001 单题失败不中断整批
+            r = BenchResult(challenge_id=c["id"], status="ERROR", vuln_type=c["vuln_type"],
+                            platform=c["platform"], error=repr(e))
+        out = RUN_DIR / c["id"] / "result.json"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(r.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
+        _log(f"   -> {r.status} findings={r.finding_count} {r.seconds:.0f}s {r.error}")
+        results.append(r)
+    write_report(results)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

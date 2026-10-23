@@ -240,23 +240,80 @@ class TestSecondFalseGreen:
         )
 
     def test_coverage_test_has_no_param_loop_only(self):
-        """反向：仍须保留 priority 参数的覆盖（防"为了修 else 把 priority 删了"）。"""
+        """反向：仍须保留 **priority 参数的覆盖**（防"为了修 else 把 priority 删了"）。
+
+        ⚠️⚠️ 2026-10-11（GUARD_REPAIR R2 实测发现本条**一直是假绿**）：
+        原判据是「任意测试函数里出现 `get_payloads("<priority字面量>")` 就算命中」。
+        但真正的 priority 覆盖是**参数化**写法：
+
+        ```python
+        @pytest.mark.parametrize("param", ["url", "path", "redirect", "file"])
+        def test_port_payloads_reachable_for_priority_params(ssrf_engine, param):
+            ... ssrf_engine.get_payloads(param) ...
+        ```
+
+        ⇒ 调用实参是**变量** `param`，不是字面量 ⇒ 旧判据**认不出它**；
+        真正让它为真的是**另一处不相干**的字面量调用
+        （`test_no_payload_is_silently_truncated` 里的 `get_payloads('url')`）
+        ⇒ **把整个 priority 覆盖段删掉，本条依然全绿**（M-I4 实测 SURVIVED）。
+
+        现判据按**结构**匹配：必须有「`parametrize` 装饰器 + 参数列表含 priority 值
+        + 函数体用该参数名调用 `get_payloads`」三者同时成立。
+        """
         import ast
 
         p = _ROOT / "tests" / "test_ssrf_payload_coverage.py"
         tree = ast.parse(p.read_text(encoding="utf-8"))
         prio = {"url", "path", "redirect", "file"}
         found = False
+
         for fn in [n for n in tree.body
                    if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")]:
+            # ① 找 parametrize 装饰器，提取「参数名 → 字面量列表」
+            param_names: dict[str, set] = {}
+            for dec in fn.decorator_list:
+                if not (isinstance(dec, ast.Call)
+                        and isinstance(dec.func, ast.Attribute)
+                        and dec.func.attr == "parametrize"):
+                    continue
+                if len(dec.args) < 2:
+                    continue
+                # 形如 parametrize("param", ["url", ...])
+                first = dec.args[0]
+                if not (isinstance(first, ast.Constant)
+                        and isinstance(first.value, str)):
+                    continue
+                values = {
+                    str(e.value).lower()
+                    for e in ast.walk(dec.args[1])
+                    if isinstance(e, ast.Constant) and isinstance(e.value, str)
+                }
+                if values & prio:
+                    param_names[first.value] = values
+
+            if not param_names:
+                continue
+
+            # ② 函数体里必须用该参数名调用 get_payloads（变量实参也算）
+            body_names = {
+                sub.id for sub in ast.walk(fn)
+                if isinstance(sub, ast.Name)
+            }
             for sub in ast.walk(fn):
                 if (isinstance(sub, ast.Call)
                         and isinstance(sub.func, ast.Attribute)
                         and sub.func.attr == "get_payloads"
-                        and sub.args and isinstance(sub.args[0], ast.Constant)
-                        and str(sub.args[0].value).lower() in prio):
+                        and sub.args and isinstance(sub.args[0], ast.Name)
+                        and sub.args[0].id in param_names):
                     found = True
-        assert found, "priority 参数的覆盖也没了 ⇒ 修 else 时误伤了原覆盖"
+
+        assert found, (
+            "priority 参数的**参数化覆盖**没了 ⇒ 修 else 时误伤了原覆盖。\n"
+            f"要求同时存在：① @pytest.mark.parametrize 且参数列表含 {sorted(prio)} 之一\n"
+            "                    ② 函数体用该参数名（变量）调用 get_payloads(...)\n"
+            "⚠️ 不要再退回「任意位置出现 priority 字面量就算数」—— 那种判据认不出"
+            "参数化写法，会被别处不相干的字面量调用喂饱（这正是它一直是假绿的原因）。"
+        )
 
 
 if __name__ == "__main__":  # pragma: no cover

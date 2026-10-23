@@ -41,7 +41,7 @@ import secrets
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Tuple
 
 from vulnclaw.core.logger import audit_suppressed, logger
@@ -72,6 +72,14 @@ _OOB_INTERACTSH_SERVER = (os.environ.get("OOB_INTERACTSH_SERVER") or "").strip()
 # 安全语义：不设置 = 只信本机回环，杜绝公网任意源打到监听器写假命中。
 _OOB_SELFHOST_HOST = (os.environ.get("OOB_SELFHOST_HOST") or "").strip()
 
+# 部署期绑定地址（与「回连基址」解耦）：真实部署里监听器常常必须绑到某个
+# **具体可达网卡**（如内网演练机的 192.168.1.100），而回连基址另由
+# OOB_SELFHOST_HOST 指定（域名 / 公网 IP）。未设置时沿用既有的安全默认
+# 127.0.0.1 —— 即"不配置 = 只绑回环"，行为与本次改动前逐字节一致。
+_OOB_BIND_HOST = (os.environ.get("OOB_BIND_HOST") or "").strip()
+# 通配符地址能"绑"但不能"回连"：回连基址必须落到具体地址上。
+_OOB_WILDCARD_HOSTS = ("0.0.0.0", "::", "*")
+
 # P6-6（2026-09-21）：webhook.site 公网回连通道（provider="webhook"）。
 # 为什么加（本环境实测）：dnslog.cn **TCP 超时**、interactsh 公共 API **DNS 不可解析**、
 # Burp Collaborator（oastify.com / oast.pro）**TCP 通但 TLS 被重置** ⇒ 原 auto 链
@@ -90,10 +98,14 @@ def _selfhost_callback_base() -> Tuple[str, str]:
 
     显式配置 OOB_SELFHOST_HOST → 监听所有接口 + 回调基址用配置 host；
     未配置 → 仅绑 127.0.0.1（安全默认，外部目标回连不到）。
+
+    OOB_BIND_HOST 只覆盖**绑定**地址（部署期决定监听哪张网卡），不覆盖回连
+    基址：回连地址必须是对目标真实可达的地址，二者不是一回事。未配置时
+    绑定地址保持 127.0.0.1（安全默认不变）。
     """
     if _OOB_SELFHOST_HOST:
-        return "0.0.0.0", _OOB_SELFHOST_HOST
-    return "127.0.0.1", "127.0.0.1"
+        return _OOB_BIND_HOST or "0.0.0.0", _OOB_SELFHOST_HOST
+    return _OOB_BIND_HOST or "127.0.0.1", "127.0.0.1"
 
 
 def validate_interactsh_server(server: Optional[str] = None) -> Dict[str, object]:
@@ -143,6 +155,11 @@ def get_oob_diagnostics() -> Dict[str, object]:
         # 不代表目标真的能回连（那必须靠真实回调验证）。
         "selfhost_enabled": is_selfhost_active(),
         "selfhost_authorities": selfhost_authorities(),
+        # 部署期绑定地址诊断：bind_host 是监听器实际绑定的接口（默认回环），
+        # callback_host 是注入 payload 里给目标回连的地址——两者可以不相等。
+        "bind_host": _selfhost_callback_base()[0],
+        "callback_host": _selfhost_callback_base()[1],
+        "bind_host_configured": bool(_OOB_BIND_HOST),
     }
 
 # A1.3：支持的带外回调协议（LDAP/RMI/SMB/SMTP + 既有 DNS/HTTP）
@@ -279,6 +296,26 @@ _LOCAL_LDAP_BASE: str = ""
 _SELFHOST_HIT_KEYS: set = set()
 
 
+def _oob_tmp_dir() -> str:
+    """OOB 运行时临时目录（_runtime_cache/tmp），并确保其存在。
+
+    必须显式传给 tempfile.mkstemp(dir=...)：不传 dir 时 tempfile 走
+    tempfile.gettempdir()，而本机 %TEMP% 对 Python 子进程不可写，tempfile 会
+    **回退到 CWD**（= 仓库根），于是每次启动本地监听都在仓库根留下一个
+    oob_hits_*.txt —— 这正是 tests/test_layout_guard.py:71 的仓库整洁守卫所
+    拦截的残留。此处不依赖 vulnclaw.config.settings 的进程级 tempfile.tempdir
+    副作用（导入顺序不保证），显式定位仓库根下的运行时目录。
+    """
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))))
+    path = os.path.join(root, "_runtime_cache", "tmp")
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError:
+        return ""
+    return path
+
+
 def enable_local_oob() -> Optional[str]:
     """启动本地 OOB 监听并写入 settings.oob_base_url / oob_hits_file。
 
@@ -292,7 +329,10 @@ def enable_local_oob() -> Optional[str]:
         from vulnclaw.config import settings as _st
         _bind, _cb = _selfhost_callback_base()
         if _LOCAL_LISTENER is None:
-            fd, hits = tempfile.mkstemp(prefix="oob_hits_", suffix=".txt")
+            # dir= 显式指向运行时目录：绝不落到仓库根（见 _oob_tmp_dir 说明）。
+            fd, hits = tempfile.mkstemp(
+                prefix="oob_hits_", suffix=".txt", dir=_oob_tmp_dir() or None,
+            )
             os.close(fd)
             _LOCAL_LISTENER = LocalOOBListener(hits, host=_bind)
             _LOCAL_LISTENER.start()
@@ -658,6 +698,241 @@ def _new_token() -> str:
     return secrets.token_hex(7)
 
 
+# ----------------------------------------------------------
+# 确定性 token 关联：一次注入 ↔ 一条回调（精确匹配，绝不含糊）
+# ----------------------------------------------------------
+# 为什么需要：盲打类漏洞（盲 SSRF / 盲 XXE / DNS 重绑定 / 盲 RCE / 盲 SQLi）
+# 唯一可采信的证据就是"目标真的回连了带外通道"。要让这条证据站得住，必须能把
+# 一条回调**确定性地**还原回产生它的那次注入，否则：
+#   (a) 串台——历史回调/其他扫描的回调会被算到本次 finding 头上（假阳性来源）；
+#   (b) 伪造——攻击者可控的目标只要把 token 回显在 **HTTP 响应体**里，
+#       任何基于"响应里出现 token"的判定都会变成实锤（假阳性来源）。
+# 因此两条铁律：
+#   1) token 必须不可猜（≥12 位、由 secrets 生成），且一次注入一个；
+#   2) 判定必须**精确相等**（大小写归一后 ==），绝不做子串/前缀匹配；且只有
+#      通道真实返回的回调对象（OOBInteraction）能参与判定——响应体文本永不参与。
+_OOB_INJECTIONS_MAX = 10000
+_OOB_TOKEN_MIN_LEN = 12
+_OOB_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{12,64}$")
+# token → OOBInjection（dict 保序，超出上限时按登记顺序淘汰最旧的一批）
+_OOB_INJECTIONS: Dict[str, "OOBInjection"] = {}
+_OOB_INJECTIONS_LOCK = threading.Lock()
+
+
+def _is_unguessable_token(token: str) -> bool:
+    """token 强度底线：够长 + 字符集合规（拒绝 "test" / "123" 这类可猜值）。"""
+    tok = str(token or "").strip()
+    return len(tok) >= _OOB_TOKEN_MIN_LEN and bool(_OOB_TOKEN_RE.match(tok))
+
+
+def _same_provenance(a: "OOBInjection", b: "OOBInjection") -> bool:
+    """两次登记是否指向同一次注入（幂等判据）。"""
+    return (
+        a.finding_id, a.endpoint, a.parameter, a.payload, a.vuln_type,
+    ) == (
+        b.finding_id, b.endpoint, b.parameter, b.payload, b.vuln_type,
+    )
+
+
+@dataclass
+class OOBInjection:
+    """一次带外注入的档案：token → (finding, endpoint, parameter, payload)。
+
+    这是"回调 → 注入点"关联的事实来源。只有不可猜的 token 才能登记；登记后
+    该 token 与这次注入一一对应，回调命中即可把对应 finding 判为带外实锤。
+    """
+    token: str
+    finding_id: str = ""
+    endpoint: str = ""
+    parameter: str = ""
+    payload: str = ""
+    vuln_type: str = ""
+    channel: str = ""
+    created_at: float = 0.0
+
+    def __post_init__(self):
+        self.token = str(self.token or "").strip().lower()
+        if not self.created_at:
+            self.created_at = time.time()
+
+    def to_dict(self) -> Dict:
+        return asdict(self)
+
+
+def register_injection(
+    token: str = "",
+    *,
+    finding_id: str = "",
+    endpoint: str = "",
+    parameter: str = "",
+    payload: str = "",
+    vuln_type: str = "",
+    channel: str = "",
+) -> Optional["OOBInjection"]:
+    """登记一次注入的 token 及其出处；token 为空时自动生成不可猜 token。
+
+    返回档案对象（`rec.token` 是实际使用的 token，调用方据此拼 payload）；
+    不合规或冲突时返回 None（fail-closed：未登记的 token 永远不会被判成实锤）。
+    幂等：同 token 重复登记同一次注入返回既有档案；同 token 指向**不同**注入点
+    属于关联完整性事故，拒绝登记并告警（宁可漏判，不可错判）。
+    """
+    tok = str(token or "").strip().lower()
+    if not tok:
+        tok = _new_token()
+    if not _is_unguessable_token(tok):
+        logger.debug(f"[OOB] 拒绝登记强度不足的 token（长度/字符集不合规）: {tok[:8]!r}")
+        return None
+    rec = OOBInjection(
+        token=tok,
+        finding_id=str(finding_id or ""),
+        endpoint=str(endpoint or ""),
+        parameter=str(parameter or ""),
+        payload=str(payload or ""),
+        vuln_type=str(vuln_type or ""),
+        channel=str(channel or ""),
+    )
+    with _OOB_INJECTIONS_LOCK:
+        prev = _OOB_INJECTIONS.get(tok)
+        if prev is not None:
+            if _same_provenance(prev, rec):
+                return prev
+            logger.warning(f"[OOB] 拒绝 token 复用（同一 token 指向不同注入点）: {tok}")
+            return None
+        _OOB_INJECTIONS[tok] = rec
+        if len(_OOB_INJECTIONS) > _OOB_INJECTIONS_MAX:
+            for stale in list(_OOB_INJECTIONS)[: _OOB_INJECTIONS_MAX // 10 or 1]:
+                _OOB_INJECTIONS.pop(stale, None)
+    return rec
+
+
+def get_injection(token: str) -> Optional["OOBInjection"]:
+    """按 token 精确取回注入档案（大小写归一；未登记返回 None）。"""
+    tok = str(token or "").strip().lower()
+    if not tok:
+        return None
+    with _OOB_INJECTIONS_LOCK:
+        return _OOB_INJECTIONS.get(tok)
+
+
+def injections_for_finding(finding_id: str) -> List["OOBInjection"]:
+    """取某个 finding 名下的全部注入档案（按登记顺序）。"""
+    fid = str(finding_id or "").strip()
+    if not fid:
+        return []
+    with _OOB_INJECTIONS_LOCK:
+        return [r for r in _OOB_INJECTIONS.values() if r.finding_id == fid]
+
+
+def correlate_interaction(it: "OOBInteraction") -> Optional["OOBInjection"]:
+    """把一条回调精确关联回它的注入档案；不精确相等一律 None。
+
+    刻意只接受 OOBInteraction（通道回调对象）——HTTP 响应体里的 token 文本不在
+    此列，因此"目标把 token 回显在响应里"无法伪造实锤。
+    """
+    if not isinstance(it, OOBInteraction):
+        return None
+    return get_injection(str(getattr(it, "token", "") or ""))
+
+
+def correlate_hits(hits) -> List[Tuple["OOBInteraction", "OOBInjection"]]:
+    """批量关联：只保留能精确匹配到已登记注入的回调。"""
+    matched: List[Tuple["OOBInteraction", "OOBInjection"]] = []
+    for it in hits or []:
+        rec = correlate_interaction(it)
+        if rec is not None:
+            matched.append((it, rec))
+    return matched
+
+
+def reset_injections() -> None:
+    """清空注入档案（测试隔离用；回调审计链 _OOB_AUDIT 不受影响）。"""
+    with _OOB_INJECTIONS_LOCK:
+        _OOB_INJECTIONS.clear()
+
+
+def injection_count() -> int:
+    """当前登记的注入档案数量。"""
+    with _OOB_INJECTIONS_LOCK:
+        return len(_OOB_INJECTIONS)
+
+
+def oob_confirm_finding(
+    finding: Dict,
+    *,
+    interactions: Optional[List["OOBInteraction"]] = None,
+    token: str = "",
+) -> Dict:
+    """带外回调实锤：把 finding 标为 OOB 已确认，并附上原始回调证据。
+
+    这是盲打类漏洞的一等确认态写入点——与"启发式命中"的区别在于：必须同时满足
+      1) 存在通道真实返回的回调对象（OOBInteraction），**不是**响应体里的文本；
+      2) 该回调 token 与已登记的注入档案**精确相等**（exact，非子串/前缀）。
+    两者缺一 ⇒ 原样返回 finding 的浅拷贝，**不写任何确认字段**（fail-closed）。
+    特别地：`oob_pending` 保持不动——"已注入未回调"必须维持待确认（见
+    docs/records/incidents/2026-09-20-oob-pending-not-verified.md）。
+
+    确认时写入的字段（均为下游既有词汇，无新 schema）：
+      oob_confirmed=True / oob_success=True / oob_pending=False
+      verification_method="oob_engine_confirmed"（core.models 与 finding_schema
+        的 OOB 实锤白名单里已有的精确匹配项，无需改 schema）
+      oob_evidence={ts,channel,token,detail,...原始回调...}（兼容
+        engines.base.attach_oob_evidence 的四键契约，并额外保留原始回调字段）
+      oob_injection={token,finding_id,endpoint,parameter,payload,...}（关联证明）
+
+    调用方须已 poll 过通道（或显式传入 `interactions=`）；本函数不发起网络请求。
+    """
+    f = dict(finding) if isinstance(finding, dict) else {}
+    hits: List["OOBInteraction"] = list(interactions or [])
+    if not hits:
+        want = str(token or f.get("oob_token") or "").strip().lower()
+        if want:
+            hits = list(get_oob_audit(want) or [])
+        else:
+            fid = str(f.get("finding_id") or "").strip()
+            for rec in injections_for_finding(fid):
+                hits.extend(get_oob_audit(rec.token) or [])
+    matched = correlate_hits(hits)
+    if not matched:
+        return f
+    it, rec = matched[0]
+    chan = str(it.channel or "").strip()
+    raw_extra = it.extra if isinstance(it.extra, dict) else {}
+    f["oob_confirmed"] = True
+    f["oob_pending"] = False
+    f["oob_waiting"] = False
+    f["oob_success"] = True
+    f["oob_token"] = it.token
+    f["oob_match"] = "exact_token"
+    f["oob_injection"] = rec.to_dict()
+    f["blind_repro"] = "confirmed"
+    f["verification_method"] = "oob_engine_confirmed"
+    f["oob_evidence"] = {
+        # engines.base.attach_oob_evidence 的四键契约（ts/channel/token/detail）
+        "ts": it.time,
+        "channel": f"{chan}:{it.protocol}" if chan else it.protocol,
+        "token": it.token,
+        "detail": it._detail_text(),
+        # 原始回调证据（通道原样字段，未加工）
+        "protocol": it.protocol,
+        "from_addr": it.from_addr,
+        "raw_protocol": it.raw_protocol,
+        "callback_time": it.time,
+        "callback_count": len(matched),
+        "raw": dict(raw_extra),
+        # 关联证明：精确 token 匹配（非子串），注入点即 rec
+        "match": "exact_token",
+        "injection": rec.to_dict(),
+    }
+    conf = str(f.get("confidence") or "").strip().lower()
+    if conf in ("", "info", "unknown", "low", "medium"):
+        f["confidence"] = "high"
+    if str(f.get("severity") or "").strip().lower() == "medium":
+        f["severity"] = "High"
+    f["verdict"] = "confirm"
+    f["ai_verdict"] = "真实漏洞（OOB 回调已确认）"
+    return f
+
+
 class OOBChannel:
     """统一带外通道。
 
@@ -690,7 +965,8 @@ class OOBChannel:
         # 永久关闭 OOB 检测（真扫实证：interactsh 参数不匹配 → 全部走 dnslog →
         # 连续 6 次零回调 → 误判封禁）。
         self._last_poll_error: Optional[str] = None
-        # 审计O：interactsh 常驻订阅进程（该 client 无 -sf，无法"重启续会话"）
+        # 审计O：interactsh 常驻订阅进程（2026-10-15 更正：本机 client **支持** -sf；
+        # 此处只是不走"重启进程续会话"路线，改用常驻订阅）
         self._itsh_proc = None
         self._itsh_buffer: List[OOBInteraction] = []
         self._itsh_reader_task = None
@@ -778,11 +1054,15 @@ class OOBChannel:
         return []
 
     async def _request_interactsh_domain(self) -> Optional[str]:
-        """interactsh-client v1.3.x 注册带外域名（会话文件跨调用复用）。
+        """interactsh-client v1.3.x 注册带外域名。
+        （2026-10-15 更正：原写「会话文件跨调用复用」，但调用点从不传 `-sf`，
+          会话文件实际未被工具使用 —— 该机制未实现，故不作此声明。）
 
-        该版本无 print-and-exit / -poll/-domain 子命令：以「-json -sf <session> -psf
-        <payload_store>」短超时启动，注册结果写入会话文件与 payload 文件；随后同一会话
-        文件可再次启动以轮询回调。注册完成即返回 oast 域名。
+        该版本无 print-and-exit / -poll/-domain 子命令：以「-json -ps -psf
+        <payload_store>」短超时启动，注册域名写入 payload 文件（缺布尔旗标 -ps 时
+        -psf 只命名文件而不写出，这正是 2026-10-15 修掉的 bug）。
+        2026-10-15 更正：本函数**并未**传 `-sf`（会话文件续期未实现，原 `sf` 死代码已删）；
+        回调不靠"重启进程续会话"，而由常驻订阅进程累积（见 `_start_itsh_stream`）。
         """
         # 审计Q：熔断期内不再尝试（避免每次注册白等 8s）
         if time.monotonic() < _ITSH_DOWN_UNTIL:
@@ -797,18 +1077,24 @@ class OOBChannel:
             return None
         try:
             tag = secrets.token_hex(4)
-            sf = os.path.join(tempfile.gettempdir(), f"itsh_{tag}.yaml")  # noqa: F841 - 赋值用于触发副作用或保留调试线索
+            # 2026-10-15：此处原创建 `sf = .../itsh_{tag}.yaml`，只用一条 noqa
+            # 抑制注释把它标成"未使用"，从不传给 `-sf`（调用点固定传 session_file=""）
+            # ⇒ 创建后即丢弃的纯死代码。且它基于 `tempfile.gettempdir()`（父进程视角），
+            # 而 run_tool 会把子进程的 TEMP/TMP/TMPDIR 无条件改钉到 `_runtime_cache/tool_cwd`
+            # （tool_registry.py `_tool_child_env`）⇒ 父进程算出的路径与实际写出目录不一致。
+            # 会话文件续期不在本次修复范围，故直接删除该创建与 noqa。
             ps = os.path.join(tempfile.gettempdir(), f"itsh_{tag}_payload.txt")
             server_note = f" (server={_OOB_INTERACTSH_SERVER})" if _OOB_INTERACTSH_SERVER else ""
             logger.info(f"[OOB] 注册 interactsh 域名{server_note}")
             # 短超时注册：即便 8s 后被 kill，注册与会话在服务端持续有效
-            # 审计O：去掉本机 client 不支持的 -sf / -nf（实测其 -h 只有
-            # -server/-pi/-json/-psf；传 -sf/-nf 会打印 usage 并 exit 1，
-            # 导致注册永远失败、OOB 被迫降级明文 dnslog）。
+            # 2026-10-15 更正（原注释为**假**）：本机 client 的 -h 里 -sf / -nf / -ps
+            # 都在，传 -sf 既不打印 usage 也不 exit。该假前提正是当年丢弃 -sf 路线的原因。
+            # 本次只补真正缺失的布尔旗标 -ps：缺它时 -psf 仅"命名"目标文件而**不激活**
+            # payload store ⇒ 文件永不写出 ⇒ 注册域名永远取不到（注册白等 8s 后降级 dnslog）。
             result = await run_tool(
                 "interactsh-client",
                 args=self._interactsh_server_args()
-                + ["-json", "-psf", ps, "-pi", "3"],
+                + ["-json", "-ps", "-psf", ps, "-pi", "3"],
                 timeout=8,
             )
             domain = self._extract_itsh_domain("", ps, result.get("stdout", ""))
@@ -818,7 +1104,8 @@ class OOBChannel:
                 self._itsh_payload_file = ps
                 _DOMAIN_CACHE["interactsh"] = domain
                 logger.info(f"[OOB] 已注册 interactsh 域名: {domain}")
-                # 该 client 无 -sf，回调只能靠常驻子进程订阅（见 _start_itsh_stream）
+                # 2026-10-15 更正：本机 client **支持** -sf；此处仍走常驻子进程订阅
+                # （见 _start_itsh_stream）—— 会话文件续期不在本次修复范围。
                 await self._start_itsh_stream(ps)
                 return domain
             err = result.get("stderr") or result.get("error") or ""
@@ -1135,8 +1422,9 @@ class OOBChannel:
             return []
         if not self._itsh_session_file:
             self._itsh_session_file = _INTERACTSH_SESSION.get("interactsh")
-        # 审计O：本机 interactsh-client 不支持 -sf（传它只会打印 usage 并 exit 1），
-        # 旧"重启进程续会话"轮询彻底失效 → 改为消费常驻子进程累积的回调缓冲。
+        # 2026-10-15 更正（原注释为**假**）：本机 interactsh-client **支持** -sf。
+        # 这里仍用常驻子进程累积的回调缓冲（进程级缓冲 + atexit 兜底 terminate），
+        # 不走"重启进程续会话"；会话文件续期不在本次修复范围。
         if self._itsh_proc is None and not self._itsh_buffer:
             await self._start_itsh_stream(self._itsh_payload_file)
         if self._itsh_proc is None and not self._itsh_buffer:
@@ -1150,12 +1438,12 @@ class OOBChannel:
         return out
 
     # ----------------------------------------------------------
-    # 审计O：interactsh 常驻订阅（替代不支持的 -sf 续会话机制）
+    # 审计O：interactsh 常驻订阅（不走 -sf 续会话，改用常驻进程订阅回调）
     # ----------------------------------------------------------
     async def _start_itsh_stream(self, payload_file: str) -> None:
         """以常驻子进程订阅回调。
 
-        该 client 没有 -sf，无法"短超时注册 → 重启续轮询"，只能常驻并持续把
+        本实现不走 -sf"短超时注册 → 重启续轮询"，而是常驻并持续把
         交互以 JSONL 打到 stdout；这里起后台读取协程累积到缓冲，poll 时取走。
         进程退出由 atexit 兜底 terminate，绝不泄漏。
         """
@@ -1167,7 +1455,7 @@ class OOBChannel:
         try:
             self._itsh_payload_file = payload_file or self._itsh_payload_file
             args = [exe] + self._interactsh_server_args() + [
-                "-json", "-psf", self._itsh_payload_file, "-pi", "3"]
+                "-json", "-ps", "-psf", self._itsh_payload_file, "-pi", "3"]
             self._itsh_proc = await asyncio.create_subprocess_exec(
                 *args,
                 stdout=asyncio.subprocess.PIPE,
@@ -1200,7 +1488,9 @@ class OOBChannel:
                 token = self._extract_itsh_token(data)
                 if not token:
                     continue
-                raw_req = str(data.get("raw_request") or "")
+                # 2026-10-15：真实 wire 是 kebab-case `raw-request`（旧实现只读
+                # snake_case `raw_request` ⇒ raw_protocol 恒为空）；两者都读。
+                raw_req = str(data.get("raw-request") or data.get("raw_request") or "")
                 self._itsh_buffer.append(OOBInteraction(
                     token=token, protocol=proto,
                     tag=str(data.get("type") or proto),
@@ -1216,19 +1506,51 @@ class OOBChannel:
 
 
     def _extract_itsh_token(self, data: Dict) -> str:
-        """从一条 interactsh 交互里解析「触发回调的 token」（子域首标签）。
+        """从一条 interactsh 交互里解析「触发回调的 token」。
 
-        低误报铁律（A1.4 串台防护的落地）：模块头声明「只认注册过的真实带外
-        域名发来的回调」，但旧实现直接取 fullId/subdomain 首标签，不校验该域名
-        是否落在本次注册域名之下——任何 FQDN 形态的候选值都会被当成"我们的 token"
-        绑定到 finding（自部署/异常服务端、或被篡改的交互记录即可制造误关联）。
-        现要求 FQDN 候选值必须收口于本次注册域名，且不得就是根域名本身；
-        裸标签（无点，如某些版本的 shorthost）无法判定归属，沿用旧行为。
-        候选字段逐个尝试，命中即返回；全部不可信返回 ""（该条交互丢弃）。
+        2026-10-15 修复（真 wire）：interactsh-client 1.3.x 的 JSON 是 **kebab-case**
+        （`full-id` / `unique-id` / `raw-request` / `q-type`），旧实现只认
+        camelCase/snake_case（`fullId` / `subdomain` / …）⇒ **每条真回调都被静默丢弃**。
+
+        ⚠️ 只加别名**不够**：`full-id` 形如 `<scan-token>.<unique-id>`，**不带**注册域名
+        后缀，会被下面「必须以 .<domain> 结尾」的守卫拒掉，再回落到 `unique-id`
+        （关联 id，**不是**注入的 scan token）⇒ 绑定到错误的 token。
+
+        规则 A（真实 wire，kebab 优先）：
+            token = full-id 去掉尾随 ".<unique-id>"；
+            full-id == unique-id ⇒ 裸域回调（无前缀）⇒ 丢弃（返回 ""）；
+            无点的 full-id 即关联 id 本身 ⇒ 丢弃。
+            实测 10 条真回调可 recover 出注入的 scan token
+            （_runtime_cache/verify/acc/tools10_itsh_rule.py），且该 token 出现在
+            `raw-request` 里，满足 oob_interactsh.py:79-81 的 `scan_id in raw` 匹配。
+
+        规则 B（旧 camelCase / 自部署服务端，保留原防串台守卫）：
+            FQDN 候选值必须收口于本次注册域名，且不得就是根域名本身；
+            裸标签（无点，如某些版本的 shorthost）无法判定归属，沿用旧行为。
+
+        两规则都不可信时返回 ""（该条交互丢弃）。
         """
         domain = str(self._domain or _DOMAIN_CACHE.get("interactsh") or "")
         domain = domain.strip(".").lower()
-        for key in ("fullId", "subdomain", "token", "dns_name", "shorthost"):
+        # ---- 规则 A：真实 wire（kebab-case，优先）----------------------
+        full_id = str(data.get("full-id") or data.get("fullId") or "").strip().strip(".")
+        unique_id = str(data.get("unique-id") or data.get("uniqueId") or "").strip().strip(".")
+        if full_id:
+            if unique_id and full_id == unique_id:
+                return ""       # 裸域回调：无注入 token，丢弃
+            if unique_id and full_id.endswith("." + unique_id):
+                head = full_id[: -(len(unique_id) + 1)]
+                if head:
+                    return head
+            low = full_id.lower()
+            if domain and low.endswith("." + domain):
+                head = full_id[: -(len(domain) + 1)]
+                if head and head != domain:
+                    return head
+            if "." not in full_id:
+                return ""       # 无点的 full-id = 关联 id 本身，不是注入 token
+        # ---- 规则 B：旧 camelCase / 自部署服务端（保留原防串台守卫）------
+        for key in ("fullId", "full-id", "subdomain", "token", "dns_name", "shorthost"):
             val = str(data.get(key) or "").strip().strip(".")
             if not val:
                 continue
@@ -1415,6 +1737,67 @@ class OOBChannel:
         }
 
     # ----------------------------------------------------------
+    # 盲打闭环：一次调用完成「申请 → 登记 → 注入地址 → 等待 → 实锤判定」
+    # ----------------------------------------------------------
+    async def make_blind_probe(
+        self,
+        *,
+        finding_id: str = "",
+        endpoint: str = "",
+        parameter: str = "",
+        vuln_type: str = "",
+        scheme: str = "https",
+    ) -> Optional[Dict]:
+        """申请带外通道并登记本次注入；返回可直接用于 payload 的探测信息。
+
+        与 make_probe 的区别：token 与 (finding, endpoint, parameter, payload)
+        绑定登记进注入档案，回调回来时才能**确定性**还原到这次注入。返回字典在
+        make_probe 五键之外多一个 `injection`（OOBInjection.to_dict()）。
+        通道不可用或 token 登记失败 → None（fail-closed，绝不发无据 payload）。
+        """
+        probe = await self.make_probe(scheme)
+        if not probe:
+            return None
+        rec = register_injection(
+            probe.get("token", ""),
+            finding_id=finding_id,
+            endpoint=endpoint,
+            parameter=parameter,
+            payload=str(probe.get("url") or ""),
+            vuln_type=vuln_type,
+            channel=str(probe.get("provider") or ""),
+        )
+        if rec is None:
+            return None
+        probe["token"] = rec.token
+        probe["injection"] = rec.to_dict()
+        return probe
+
+    async def confirm_blind_finding(
+        self,
+        finding: Dict,
+        *,
+        timeout: int = 15,
+        target: str = "",
+    ) -> Dict:
+        """长轮询带外通道，收到**精确匹配**的回调就把 finding 判为带外实锤。
+
+        只做两件事：await self.wait_for_interaction(token) + oob_confirm_finding。
+        未收到回调 / 收到的是未登记 token 的回调 → 原样返回（不写确认字段），
+        调用方据此维持 pending_review。返回的是新 dict，调用方入参不被修改。
+        """
+        f = dict(finding) if isinstance(finding, dict) else {}
+        tok = str(f.get("oob_token") or "").strip().lower()
+        if not tok:
+            fid = str(f.get("finding_id") or "").strip()
+            recs = injections_for_finding(fid) if fid else []
+            if not recs:
+                return f
+            tok = recs[0].token
+        hits = await self.wait_for_interaction(tok, timeout=timeout, target=target)
+        return oob_confirm_finding(f, interactions=list(hits or []), token=tok)
+
+    # ----------------------------------------------------------
     # A1.4：回调证据链审计 / 去重 / 复核
     # ----------------------------------------------------------
     def _record_interaction(self, it: "OOBInteraction") -> None:
@@ -1436,10 +1819,20 @@ class OOBChannel:
             it.evidence_view(channel=self._resolved_provider or ""))
 
     def record_interactions(self, items: List["OOBInteraction"]) -> None:
-        """批量入库（忽略非 OOBInteraction）。"""
+        """批量入库（忽略非 OOBInteraction）。
+
+        T2：所有回调都经这里入库（poll 落审计链的同一点），顺带把它喂给
+        持久 case 索引，于是任何通道（含 webhook.site 这类隐式通道）的回调都能兜上
+        已登记的 case，调用方零改动。索引写失败绝不影响回调
+        入库（fail-open）。
+        """
         for it in (items or []):
             if isinstance(it, OOBInteraction):
                 self._record_interaction(it)
+        try:
+            ingest_interactions(items, channel=self._resolved_provider or "")
+        except Exception as exc:  # noqa: BLE001 - 索引是增强项，绝不影响主流程
+            logger.debug(f"[OOB] 持久索引入库失败（忽略）: {exc}")
 
     def get_audit(self, token: Optional[str] = None) -> List["OOBInteraction"]:
         """查询审计链：不传 token 返回全部；传 token 仅返回该 token 的回调。"""
@@ -1503,6 +1896,737 @@ def get_oob_evidence(token: Optional[str] = None) -> List[Dict]:
     return [it.evidence_view() for it in get_oob_audit(token)]
 
 
+# ----------------------------------------------------------
+# T1–T4：持久化 case↔callback 索引（跨任务存活 / 重启不丢 / 延迟投递容忍）
+# ----------------------------------------------------------
+# 背景（2026-10-16 双模型复核 36 条 SSRF 盲打「零确认」的头号嫌疑）：
+#   扫描内的等待窗口（settings.oob_confirm_wait_s=60）对真实带外回调**太短** —— 真实
+#   网络里 DNS/HTTP 回连可能几分钟才到；wait_for_interaction 的窗口一关，这条 finding
+#   就永久停在 oob_pending，之后再没有任何东西去把回调接上。缺的不是推理，而是基础设施：
+#   一个跨任务存活、落盘、重启不丢的 callback_token → case 索引，把「回调晚到」闭环。
+#
+# 本层只做「索引 + 匹配」，**不引入第二套 OOB 实现**：
+#   · 回调来源仍是既有 OOBChannel.poll() / 审计链 _OOB_AUDIT / 命中文件；
+#   · OOBChannel.record_interactions()（poll 落审计链的同一点）**自动**把新回调喂进本
+#     索引 ⇒ 任何通道（含 webhook.site 这类隐式通道）都不会漏，调用方零改动；
+#   · 判定层不做 IO：轮询要么由调用方的 poll 做，要么由 T4 的后台监听做。
+#
+# ── 三终态判定条件（写死在此防漂移；**任何路径都不会返回 refuted**）──────────────
+#   1) 该 case 名下存在**精确匹配**的通道回调对象 ⇒ confirmed
+#      （判定依据必须是 OOBInteraction 这类通道真实返回的回调对象；HTTP 响应体里出现
+#        token 文本永不参与判定 —— 与 correlate_interaction 同一条铁律。）
+#   2) 无匹配回调 **且** 窗口未过 **且** 通道健康 ⇒ inconclusive
+#      （健康 = 非熔断 not is_channel_down() 且该 case 已成功注册到域名/token。
+#        「窗口还没到、通道也在，只是回调还没来」——盲打类的沉默不是证据。）
+#   3) 无匹配回调 **且** 窗口未过 **且** 通道不健康 ⇒ blocked: channel_unavailable
+#      （不健康 = 通道级熔断中，或注册时根本没拿到域名/token。
+#        **「没测」 ≠ 「测了没有」**：通道没起来，这次盲打等于没执行。）
+#   4) 窗口已过（now > deadline）⇒ inconclusive: window_expired
+#      （**过期标 expired，不标「未确认/已排除」**：DNS 回连可能被目标 egress 封，
+#        「没收到回调」永远不能证伪盲打漏洞。）
+#   5) 查不到 case_id ⇒ inconclusive（没有记录更不是证据）。
+#
+# ── 区分「目标发起」 vs 「扫描器/中继自身产物」（Astra 要求，判据写死）──────────────
+#   a) 结构性判据：webhook.site 的 token uuid 是**我们自己申请的**，我们查询它记录的
+#      接口（GET /token/<uuid>/requests）在服务端同样留痕。因此只有**路径里带注入的
+#      unique token 段**的请求才算回调 —— 这正是既有 _poll_webhook 的口径
+#      （token = uuid 之后的第一段）。裸查询记录的「第一段」是 requests，不在索引里
+#      ⇒ 自动落空，不产生任何证据（见 _token_from_url_path）。
+#   b) 来源留痕：回调的来源 IP / UA 一律原样保留（OBPCallback.from_addr /
+#      .user_agent / .extra）——实测 webhook 回调含来源 IP/UA，这是区分「目标发起」
+#      与「本机/中继自身访问」的依据。本层只留痕、不做判定，判定权交给上层。
+#   c) 多来源：同 token 多次回调 ⇒ 计数 +1（callback_count）但仍只保留一条 case；
+#      distinct_sources > 1 是**更强的证据**（不是判定条件）。
+_OOB_INDEX_RELPATH = ("_runtime_cache", "oob", "index.jsonl")
+OOB_INDEX_LOCK = threading.RLock()
+_OOB_INDEX: Dict[str, "OOBCaseRecord"] = {}
+_OOB_INDEX_LOADED = False
+_OOB_WATCH_TASK: Optional[asyncio.Task] = None
+_OOB_WATCH_STOP_EVENT: Optional[asyncio.Event] = None
+_OOB_WATCH_STATS: Dict[str, int] = {"rounds": 0}
+# 持有后台监听 task 的强引用（防 GC；完成即由 done_callback 移除）
+_oob_watch_tasks: set = set()
+# 可被后台监听复用的通道 provider（未知 provider 一律退化 auto，不猜）
+_OOB_PROVIDERS = ("interactsh", "webhook", "dnslog", "selfhost")
+
+
+class OOBCaseOutcome:
+    """三终态常量表：**没有 refuted**（盲打类无法靠「没回调」证伪）。"""
+
+    CONFIRMED = "confirmed"
+    INCONCLUSIVE = "inconclusive"
+    BLOCKED_CHANNEL_UNAVAILABLE = "blocked: channel_unavailable"
+    INCONCLUSIVE_EXPIRED = "inconclusive: window_expired"
+
+
+@dataclass
+class OBPCallback:
+    """一条被索引记录下来的回调（来源 IP/UA 原样保留，供区分目标发起 vs 中继产物）。"""
+
+    token: str
+    case_id: str = ""
+    finding_id: str = ""
+    protocol: str = ""
+    time: str = ""
+    from_addr: str = ""
+    user_agent: str = ""
+    raw_protocol: str = ""
+    channel: str = ""
+    at: float = 0.0
+    extra: Dict = None
+
+    def __post_init__(self):
+        self.token = str(self.token or "").strip().lower()
+        if self.extra is None:
+            self.extra = {}
+        if not self.at:
+            self.at = time.time()
+
+    @property
+    def source_key(self) -> str:
+        """来源身份（多来源判据）：IP 优先，退化到 UA，再退化到原始首行。"""
+        return (self.from_addr or self.user_agent
+                or (self.raw_protocol or "")[:64] or "unknown")
+
+    def to_dict(self) -> Dict:
+        d = asdict(self)
+        d.pop("extra", None)  # extra 可能是整条原始记录（含服务端字段），不落索引
+        return d
+
+
+@dataclass
+class OOBCaseRecord:
+    """一个 case 的持久档案：token → {case_id, finding_id, emitted_at, deadline, ...}。"""
+
+    token: str
+    case_id: str = ""
+    finding_id: str = ""
+    emitted_at: float = 0.0        # 登记（= finding 产出）时刻，墙钟
+    deadline: float = 0.0          # emitted_at + 窗口
+    case_state: str = "pending"    # pending → confirmed / expired
+    registered: bool = False       # 通道注册成功（拿到域名/token）= 健康判据之一
+    channel: str = ""              # provider（interactsh/webhook/dnslog/selfhost）
+    channel_ref: str = ""          # 持久化的通道引用（域名或 webhook uuid），重启后复用
+    callbacks: List["OBPCallback"] = field(default_factory=list)
+    callback_count: int = 0
+    source_keys: List[str] = field(default_factory=list)
+    first_callback_at: float = 0.0
+
+    @property
+    def distinct_sources(self) -> int:
+        """去重后的来源个数（>1 = 多来源，更强的证据；不是判定依据）。"""
+        return len({s for s in (self.source_keys or []) if s})
+
+    def is_expired(self, now: Optional[float] = None) -> bool:
+        return (now if now is not None else time.time()) > float(self.deadline or 0.0)
+
+    def to_dict(self) -> Dict:
+        return {
+            "token": self.token, "case_id": self.case_id,
+            "finding_id": self.finding_id, "emitted_at": self.emitted_at,
+            "deadline": self.deadline, "case_state": self.case_state,
+            "registered": bool(self.registered), "channel": self.channel,
+            "channel_ref": self.channel_ref,
+            "callback_count": self.callback_count,
+            "distinct_sources": self.distinct_sources,
+            "first_callback_at": self.first_callback_at,
+            "callbacks": [c.to_dict() for c in (self.callbacks or [])],
+        }
+
+
+def _oob_index_path() -> str:
+    """索引落盘路径：<repo>/_runtime_cache/oob/index.jsonl（append-only）。"""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))))
+    return os.path.join(root, *_OOB_INDEX_RELPATH)
+
+
+def _oob_persistent_window_s() -> float:
+    """持久窗口秒数（settings.oob_persistent_window_s，默认 900）。
+
+    显式属性读取（不走 getattr 兜底：漏声明时应当报错而不是静默取默认值，
+    见 tests/test_core_imports.py 的棘轮守卫）；配置异常时才退化为 900。
+    """
+    try:
+        from vulnclaw.config import settings as _st
+        win = float(_st.oob_persistent_window_s)
+    except Exception:  # noqa: BLE001 - 配置层异常时退化为安全默认（不改变既有行为）
+        return 900.0
+    return win if win > 0 else 900.0
+
+
+def _append_oob_index_jsonl(rec: Dict, *, event: str = "register",
+                            applied: bool = True) -> None:
+    """append-only 追加一行（只 add，绝不重写/截断已有行）。写失败静默。
+
+    两行范式：先 applied=False（半写行，进程崩溃即被重建逻辑忽略）→ 再 applied=True
+    （真源）。重建只认「最后一段连续的 applied=True 行」，见 _rebuild_oob_index。
+    """
+    try:
+        path = _oob_index_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        row = {"event": event, "applied": bool(applied), "at": time.time()}
+        row.update(rec)          # rec 里不含 applied/event/at ⇒ 不会覆盖上面两个键
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        logger.debug(f"OOB 索引落盘失败（忽略）: {exc}")
+
+
+def _merge_callback(rec: "OOBCaseRecord", cb: Dict) -> bool:
+    """把一条回调并进 case。**同 token 多次回调 ⇒ 计数 +1，但仍只有一条 case**。
+
+    去重键 = (token, protocol, time, from_addr, raw_protocol)（与 A1.4 审计链同一口径，
+    防同一回调被多轮 poll 重复计入）。返回 True = 新回调（计数 +1），False = 重复。
+    """
+    key = (str(cb.get("token") or rec.token).strip().lower(),
+           str(cb.get("protocol") or ""), str(cb.get("time") or ""),
+           str(cb.get("from_addr") or ""), str(cb.get("raw_protocol") or "")[:200])
+    for prior in (rec.callbacks or []):
+        if (prior.token, prior.protocol, prior.time, prior.from_addr,
+                (prior.raw_protocol or "")[:200]) == key:
+            return False
+    one = OBPCallback(
+        token=key[0], case_id=str(cb.get("case_id") or rec.case_id or ""),
+        finding_id=str(cb.get("finding_id") or rec.finding_id or ""),
+        protocol=key[1], time=key[2], from_addr=key[3],
+        user_agent=str(cb.get("user_agent") or ""), raw_protocol=key[4],
+        channel=str(cb.get("channel") or rec.channel or ""),
+        at=float(cb.get("at") or 0.0),
+    )
+    rec.callbacks = list(rec.callbacks or []) + [one]
+    rec.callback_count = len(rec.callbacks)
+    src = one.source_key
+    if src not in (rec.source_keys or []):
+        rec.source_keys = list(rec.source_keys or []) + [src]
+    if not rec.first_callback_at:
+        rec.first_callback_at = float(one.at or time.time())
+    rec.case_state = OOBCaseOutcome.CONFIRMED
+    return True
+
+
+def _apply_index_row(idx: Dict[str, "OOBCaseRecord"], row: Dict) -> None:
+    """把一行索引记录合并进内存索引（register 行建/更新 case，callback 行累加去重）。"""
+    token = str(row.get("token") or "").strip().lower()
+    if not token:
+        return
+    rec = idx.get(token)
+    if rec is None:
+        rec = OOBCaseRecord(token=token)
+        idx[token] = rec
+    if str(row.get("event") or "register") == "callback":
+        cb = row.get("callback")
+        if isinstance(cb, dict):
+            _merge_callback(rec, cb)
+        return
+    rec.case_id = str(row.get("case_id") or rec.case_id or "")
+    rec.finding_id = str(row.get("finding_id") or rec.finding_id or "")
+    rec.emitted_at = float(row.get("emitted_at") or rec.emitted_at or 0.0)
+    rec.deadline = float(row.get("deadline") or rec.deadline or 0.0)
+    rec.case_state = str(row.get("case_state") or rec.case_state or "pending")
+    rec.registered = bool(row.get("registered", rec.registered))
+    rec.channel = str(row.get("channel") or rec.channel or "")
+    rec.channel_ref = str(row.get("channel_ref") or rec.channel_ref or "")
+    extra = row.get("callbacks")
+    if isinstance(extra, list):
+        for cb in extra:
+            if isinstance(cb, dict):
+                _merge_callback(rec, cb)
+
+
+def _rebuild_oob_index() -> int:
+    """启动时从索引文件重建内存索引（重启不丢）。返回重建出的 case 条数。
+
+    **只认最后一段连续的 applied=True 行**：寄存器每轮先写 applied=False 再写
+    applied=True，崩溃会留下半写行；若把整文件按行回放，同一 token 先后两次 emit
+    会把较早的 A 重新应用回来（P2 前缀被还原成 P1），让已确认的 case 退化。
+    """
+    global _OOB_INDEX_LOADED
+    idx: Dict[str, "OOBCaseRecord"] = {}
+    rows: List[Dict] = []
+    try:
+        with open(_oob_index_path(), "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except OSError:
+        rows = []
+    # 只有最后一条可能是半写对：若文件**末尾**行还是 applied=False，说明这对记录
+    # 没写完（崩溃）⇒ 该次登记/回调**未提交**，整行忽略。
+    # 换言之：半写行不得把较早的已提交状态拉回来
+    # （比如把已 confirmed 的 case 拉回 pending）。中间位置的
+    # applied=False 行是完整快照（含完整快照），按文件顺序回放即可
+    # ——回放的最终状态由**最后一条已提交的行**决定。
+    if rows and not rows[-1].get("applied"):
+        rows = rows[:-1]
+    for row in rows:
+        _apply_index_row(idx, row)
+    with OOB_INDEX_LOCK:
+        _OOB_INDEX.clear()
+        _OOB_INDEX.update(idx)
+        _OOB_INDEX_LOADED = True
+        return len(_OOB_INDEX)
+
+
+def _ensure_oob_index_loaded() -> None:
+    """首次访问时从磁盘重建内存索引（只做一次；调用方须持 OOB_INDEX_LOCK）。"""
+    global _OOB_INDEX_LOADED
+    if _OOB_INDEX_LOADED:
+        return
+    _OOB_INDEX_LOADED = True     # 先置位：重建过程本身不得递归
+    _rebuild_oob_index()
+
+
+def reload_oob_index() -> int:
+    """丢弃内存索引并重读磁盘（等价于「进程重启后重建」），返回索引条数。
+
+    真实重启时不需要调用它：新进程首次访问会自动加载。这里给测试/诊断用。
+    """
+    global _OOB_INDEX_LOADED
+    with OOB_INDEX_LOCK:
+        _OOB_INDEX.clear()
+        _OOB_INDEX_LOADED = False
+    return _rebuild_oob_index()
+
+
+def reset_oob_persistent_index(*, remove_file: bool = False) -> None:
+    """清空内存索引（remove_file=True 时同时删掉索引文件）。**测试隔离用**。
+
+    刻意**不**挂在 reset_oob_breaker()（扫描开场）上：持久索引是「跨任务/跨重启」的
+    真源，扫描开场清空它就等于把延迟投递的回调全部丢掉 —— 正是本层要修的问题。
+    """
+    global _OOB_INDEX_LOADED
+    with OOB_INDEX_LOCK:
+        _OOB_INDEX.clear()
+        _OOB_INDEX_LOADED = True     # 视为「已加载」：不自动从磁盘回灌
+    if remove_file:
+        try:
+            os.remove(_oob_index_path())
+        except OSError:
+            pass
+
+
+def register_case(token: str, case_id: str = "", finding_id: str = "",
+                  *, window_s: Optional[float] = None, channel: str = "",
+                  channel_ref: str = "", registered: bool = True) -> Optional["OOBCaseRecord"]:
+    """T1：登记 callback_token → {case_id, finding_id, emitted_at, deadline}。
+
+    幂等：同 token 重复登记复用既有记录并补齐 case_id/finding_id，窗口按「至少从现在起
+    window_s」延长（不缩短）。空 token 返回 None（fail-closed：没有 token 就没有索引键）。
+
+    channel_ref：通道引用（域名 或 webhook.site 的 uuid），落盘后**重启仍能继续查同一条
+    通道** —— 这是「延迟回调跨重启」的另一半（只有 token 没有通道，重启后就无处可查）。
+    落盘两行（applied=False/True），append-only。
+    """
+    tok = str(token or "").strip().lower()
+    if not tok:
+        return None
+    now = time.time()
+    win = float(window_s) if (window_s and float(window_s) > 0) else _oob_persistent_window_s()
+    with OOB_INDEX_LOCK:
+        _ensure_oob_index_loaded()
+        rec = _OOB_INDEX.get(tok)
+        if rec is None:
+            rec = OOBCaseRecord(token=tok)
+            _OOB_INDEX[tok] = rec
+        elif rec.case_id and case_id and rec.case_id != str(case_id):
+            # 同一 token 指向不同 case ⇒ 关联完整性事故（历史回调会被错绑到新 case）。
+            # 与 register_injection 的「同 token 不同注入点」同一条铁律：宁可漏判，不可错判。
+            logger.warning(f"[OOB] 拒绝 token 复用（同一 token 指向不同 case）: {tok}")
+            return None
+        if case_id:
+            rec.case_id = str(case_id)
+        if finding_id:
+            rec.finding_id = str(finding_id)
+        if channel:
+            rec.channel = str(channel)
+        if channel_ref:
+            rec.channel_ref = str(channel_ref)
+        rec.registered = bool(registered)
+        if not rec.emitted_at:
+            rec.emitted_at = now
+        rec.deadline = max(float(rec.deadline or 0.0), now + win)
+        payload = rec.to_dict()
+        _append_oob_index_jsonl(payload, event="register", applied=False)
+        _append_oob_index_jsonl(payload, event="register", applied=True)
+        return rec
+
+
+def lookup(token: str) -> Optional["OOBCaseRecord"]:
+    """T1：按 token 取回 case 记录（未登记返回 None，**不猜**）。"""
+    tok = str(token or "").strip().lower()
+    if not tok:
+        return None
+    with OOB_INDEX_LOCK:
+        _ensure_oob_index_loaded()
+        return _OOB_INDEX.get(tok)
+
+
+def expire_stale() -> List[str]:
+    """T1：把已过窗口且未确认的 case 标 expired；返回本次新过期的 token 列表。
+
+    **只标状态、不改判定**：过期在 T3 里是 inconclusive: window_expired，
+    绝不是「没漏洞」；已 confirmed 的 case 永不被过期覆盖（判据 1 优先）。
+    """
+    now = time.time()
+    flipped: List[str] = []
+    with OOB_INDEX_LOCK:
+        _ensure_oob_index_loaded()
+        for tok, rec in _OOB_INDEX.items():
+            if rec.case_state in (OOBCaseOutcome.CONFIRMED, "expired"):
+                continue
+            if rec.is_expired(now):
+                rec.case_state = "expired"
+                flipped.append(tok)
+                payload = rec.to_dict()
+                _append_oob_index_jsonl(payload, event="expire", applied=False)
+                _append_oob_index_jsonl(payload, event="expire", applied=True)
+    return flipped
+
+
+def pending_cases(*, include_expired: bool = True,
+                  include_confirmed: bool = False) -> List["OOBCaseRecord"]:
+    """T1：尚未闭环的 case 列表（默认排除 confirmed，可含已过期）。
+
+    只读查询，**不**调用 expire_stale()（不产生副作用）；是否过期由 is_expired() 现算。
+    """
+    now = time.time()
+    with OOB_INDEX_LOCK:
+        _ensure_oob_index_loaded()
+        out = []
+        for rec in _OOB_INDEX.values():
+            if rec.case_state == OOBCaseOutcome.CONFIRMED and not include_confirmed:
+                continue
+            if not include_expired and rec.is_expired(now):
+                continue
+            out.append(rec)
+        return out
+
+
+def oob_index_size() -> int:
+    """索引里当前登记的 case 条数。"""
+    with OOB_INDEX_LOCK:
+        _ensure_oob_index_loaded()
+        return len(_OOB_INDEX)
+
+
+def _token_from_url_path(url: str) -> str:
+    """URL → token：**uuid 之后的第一段**为权威判定（与 OOBChannel._poll_webhook 同口径）。
+
+    这条口径本身就是「区分目标发起 vs 中继自身产物」的判据：webhook.site 的 uuid 是我们
+    自己申请的，我们查询它记录的接口（/token/<uuid>/requests）在服务端同样留痕，但
+    「uuid 之后的第一段」是 requests，不是任何注入 token ⇒ 匹配不到任何 case。
+    无 uuid 结构时退化为「路径第一段」，仍是精确匹配、不做子串猜测。
+    """
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    path = text.split("?", 1)[0].split("#", 1)[0]
+    if "://" in path:
+        segs = [s for s in path.split("://", 1)[1].split("/") if s]
+        tail = segs[1:] if segs else []
+    else:
+        segs = [s for s in path.split("/") if s]
+        tail = segs[1:] if (segs and ("." in segs[0] or ":" in segs[0])) else segs
+    uuid_like = next((s for s in tail
+                      if re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-", s)), "")
+    if uuid_like:
+        after = tail[tail.index(uuid_like) + 1:]
+        return str(after[0]).strip().lower() if after else ""
+    return str(tail[0]).strip().lower() if tail else ""
+
+
+def _token_from_callback_event(event) -> str:
+    """从回调对象/字典/URL 里取出 token（**只当索引键用**，不产生任何证据语义）。"""
+    if isinstance(event, (OOBInteraction, OBPCallback)):
+        return str(getattr(event, "token", "") or "").strip().lower()
+    if isinstance(event, str):
+        text = event.strip()
+        if "://" in text or text.startswith("/"):
+            return _token_from_url_path(text)
+        return text.lower() if re.match(r"^[A-Za-z0-9_-]{8,64}$", text) else ""
+    if isinstance(event, dict):
+        raw = str(event.get("token") or "").strip().lower()
+        if raw:
+            return raw
+        return _token_from_url_path(str(event.get("url") or event.get("path") or ""))
+    return ""
+
+
+def _extract_user_agent(it: "OOBInteraction") -> str:
+    """从回调原始记录里取 UA（webhook.site 记录带 headers；取不到返回空串）。"""
+    extra = getattr(it, "extra", None) or {}
+    if not isinstance(extra, dict):
+        return ""
+    headers = extra.get("headers")
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() in ("user-agent", "user_agent"):
+                return str(v or "")[:300]
+    ua = extra.get("user_agent")
+    return str(ua)[:300] if ua else ""
+
+
+def match_callback(event) -> Optional[str]:
+    """T2：把一条回调匹配到 case_id；**找不到匹配返回 None（绝不猜）**。
+
+    接受的形态：OOBInteraction / OBPCallback / 含 url|token 的 dict / URL 字符串。
+    · OOBInteraction 是通道真实返回的回调对象 ⇒ 匹配成功时**同时**喂进索引（等价于
+      「这条回调到了」），因此调用方只调 match_callback 也能闭环；
+    · dict / 字符串**只做查找**，不写任何证据（响应体文本或人工构造的数据永远不构成证据）；
+    · 精确相等是唯一判据（大小写归一），绝无子串/前缀匹配。
+    """
+    tok = _token_from_callback_event(event)
+    if not tok:
+        return None
+    with OOB_INDEX_LOCK:
+        _ensure_oob_index_loaded()
+        rec = _OOB_INDEX.get(tok)
+    if rec is None:
+        return None
+    if isinstance(event, OOBInteraction):
+        ingest_interactions([event])
+    return rec.case_id
+
+
+def ingest_interactions(items, *, channel: str = "") -> int:
+    """T2：把回调对象批量喂进索引，返回**新**回调条数（重复回调返回 0）。
+
+    只在 OOBChannel.record_interactions（poll 落审计链的同一点）自动被调用，调用方
+    无需改任何代码；未登记的 token 一律跳过（fail-closed：不替任何 case 猜回调）。
+    """
+    n = 0
+    for it in (items or []):
+        if not isinstance(it, OOBInteraction):
+            continue
+        tok = str(it.token or "").strip().lower()
+        if not tok:
+            continue
+        cb = {"token": tok, "protocol": str(it.protocol or ""),
+              "time": str(it.time or ""), "from_addr": str(it.from_addr or ""),
+              "user_agent": _extract_user_agent(it),
+              "raw_protocol": str(it.raw_protocol or "")[:200],
+              "channel": str(channel or it.channel or "")}
+        with OOB_INDEX_LOCK:
+            _ensure_oob_index_loaded()
+            rec = _OOB_INDEX.get(tok)
+            if rec is None:
+                continue
+            if not _merge_callback(rec, cb):
+                continue
+            n += 1
+            _append_oob_index_jsonl({"token": tok, "case_id": rec.case_id,
+                                     "callback": cb}, event="callback", applied=False)
+            _append_oob_index_jsonl({"token": tok, "case_id": rec.case_id,
+                                     "callback": cb}, event="callback", applied=True)
+    return n
+
+
+def observed_interactions(case_id: str) -> List["OOBInteraction"]:
+    """T3 判据 1 的回调真源：该 case 名下 token 的回调对象列表（空 = 没有匹配回调）。
+
+    来源优先级：① 进程内审计链 get_oob_audit(token)（poll 每次都会落链）；
+    ② 索引里记下的回调对象（重启后内存链为空时，用它作证 —— 它本身就是回调对象的
+    序列化形态，不是猜）。刻意**不**发起网络轮询：判定层不做 IO。
+    """
+    cid = str(case_id or "")
+    if not cid:
+        return []
+    with OOB_INDEX_LOCK:
+        _ensure_oob_index_loaded()
+        rec = next((r for r in _OOB_INDEX.values() if r.case_id == cid), None)
+    if rec is None:
+        return []
+    hits = [it for it in get_oob_audit(rec.token)
+            if it.token and it.token.lower() == rec.token]
+    if hits:
+        return hits
+    return [OOBInteraction(token=c.token, protocol=c.protocol or "http",
+                           tag=c.protocol or "http", time=c.time,
+                           from_addr=c.from_addr, raw_protocol=c.raw_protocol,
+                           extra={"source": "persistent_index"},
+                           channel=c.channel or rec.channel)
+            for c in (rec.callbacks or [])]
+
+
+def channel_health(rec: "OOBCaseRecord") -> str:
+    """通道健康度（T3 判据 2/3）：健康 ⇒ inconclusive；不健康 ⇒ blocked: channel_unavailable。
+
+    不健康 = 通道级熔断中（连续申请失败触发）**或**该 case 注册时没拿到域名/token。
+    这两种情况下「窗口内没有回调」是「我们没测」，**不是**「目标没回连」——
+    绝不能写成未确认之外的任何结论（连 inconclusive 都不够，必须显式标 blocked）。
+    """
+    try:
+        down = bool(is_channel_down())
+    except Exception:  # noqa: BLE001 - 熔断器异常按「未知」，退化为不健康（宁可说没测到）
+        down = True
+    if down or not bool(getattr(rec, "registered", False)):
+        return OOBCaseOutcome.BLOCKED_CHANNEL_UNAVAILABLE
+    return OOBCaseOutcome.INCONCLUSIVE
+
+
+def case_outcome(case_id: str) -> str:
+    """T3：三终态判定（**绝不返回 refuted**），判定条件见本段顶部注释块。"""
+    cid = str(case_id or "")
+    if not cid:
+        return OOBCaseOutcome.INCONCLUSIVE
+    if observed_interactions(cid):        # 判据 1：真回调 ⇒ confirmed
+        return OOBCaseOutcome.CONFIRMED
+    with OOB_INDEX_LOCK:
+        _ensure_oob_index_loaded()
+        rec = next((r for r in _OOB_INDEX.values() if r.case_id == cid), None)
+    if rec is None:                       # 判据 5：没有记录 ⇒ inconclusive（不是证据）
+        return OOBCaseOutcome.INCONCLUSIVE
+    if rec.is_expired():                  # 判据 4：窗口已过 ⇒ 过期（不是「没漏洞」）
+        return OOBCaseOutcome.INCONCLUSIVE_EXPIRED
+    return channel_health(rec)            # 判据 2 / 3
+
+
+# ----------------------------------------------------------
+# T4：持久后台监听（窗口内定期 poll；可取消；**默认不自动启动**）
+# ----------------------------------------------------------
+async def _oob_watch_poll_once(channel=None) -> int:
+    """一轮轮询：**复用既有 OOBChannel.poll**（绝不新造第二套 OOB 实现）。
+
+    通道状态按以下顺序恢复，**不发起任何新申请**（后台监听不改变通道选择）：
+      ① 调用方传入的 channel（推荐：N 把已获域的通道实例传进来，避免重复申请/重复起
+         常驻子进程）；② 进程内 _DOMAIN_CACHE；③ case 索引里持久化的 channel_ref
+         （重启后仍能继续查同一个通道，例如 webhook.site 的 uuid）。
+    三者都没有 ⇒ 本轮空转返回 0，绝不偷偷去申请新通道。
+    """
+    pending = pending_cases(include_expired=False)
+    if not pending:
+        return 0
+    provider = str(getattr(pending[0], "channel", "") or "")
+    if not provider and len(_DOMAIN_CACHE) == 1:
+        provider = next(iter(_DOMAIN_CACHE))
+    if channel is not None:
+        ch = channel
+    else:
+        ch = OOBChannel(provider=provider if provider in _OOB_PROVIDERS else "auto")
+        ref = (str(getattr(pending[0], "channel_ref", "") or "")
+               or str(_DOMAIN_CACHE.get(provider) or ""))
+        if ref:
+            ch._domain = ref
+            ch._resolved_provider = provider or None
+            if provider == "webhook":
+                ch._wh_uuid = ref.split("/")[-1] or None
+        elif provider == "interactsh":
+            # 无注册 payload 文件 ⇒ 不空转、更不另起一个常驻订阅进程
+            return 0
+    return len(await ch.poll(timeout=10))
+
+
+async def _oob_watch_loop(stop_event, poll_interval_s: float, max_rounds: int) -> None:
+    """后台轮询主体：窗口内每 poll_interval_s 轮一次，命中即更新 case；可被 cancel。
+
+    退出路径（全部落盘）：没有 pending case / 达到 max_rounds / stop_event 置位 /
+    被 task.cancel()。**不阻止进程退出**：它只是一个 asyncio.Task，事件循环结束
+    （asyncio.run 收尾或进程退出）时随之消失，不注册任何 atexit、不开非守护线程。
+    """
+    global _OOB_WATCH_TASK, _OOB_WATCH_STATS
+    rounds = 0
+    try:
+        while not stop_event.is_set():
+            if not pending_cases(include_expired=False):
+                break
+            try:
+                await _oob_watch_poll_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 后台轮询任何失败都不影响扫描
+                logger.debug(f"[OOB] 持久监听轮询异常（忽略）: {exc}")
+            rounds += 1
+            _OOB_WATCH_STATS = {"rounds": rounds}
+            if max_rounds and rounds >= max_rounds:
+                break
+            if not pending_cases(include_expired=False):
+                break               # 命中即闭环 ⇒ 立刻收敛，不空转、不占事件循环
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=poll_interval_s)
+            except asyncio.TimeoutError:
+                continue
+    finally:
+        try:
+            expire_stale()          # 退出前落盘最终状态（过期标记）
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[OOB] 持久监听收尾异常（忽略）: {exc}")
+        if _OOB_WATCH_TASK is asyncio.current_task():
+            _OOB_WATCH_TASK = None
+        logger.debug(f"[OOB] 持久监听退出（rounds={rounds}）")
+
+
+def start_persistent_watch(*, channel=None, poll_interval_s: float = 20.0,
+                           timeout_s: Optional[float] = None,
+                           max_rounds: int = 0) -> Optional[asyncio.Task]:
+    """T4：启动后台持久监听；返回可取消的 asyncio.Task（幂等：已在跑则返回同一 task）。
+
+    · 窗口内定期 poll（15–30s，默认 20s），命中即更新 case（回调 → confirmed）；
+    · **默认不自动启动**：模块内没有任何自动调用点，只能被 oob_blind 契约显式调用；
+    · **不阻止进程退出**（daemon 语义）：纯 asyncio.Task，事件循环结束即消失，
+      退出前由 _oob_watch_loop 的 finally 落盘；
+    · poll 间隔与轮次上限都从 settings.oob_persistent_window_s 推导，不新增配置项。
+    """
+    global _OOB_WATCH_TASK, _OOB_WATCH_STOP_EVENT
+    if _OOB_WATCH_TASK is not None and not _OOB_WATCH_TASK.done():
+        return _OOB_WATCH_TASK
+    interval = min(30.0, max(15.0, float(poll_interval_s or 20.0)))
+    stop_event = asyncio.Event()            # 绑定当前 loop（绝不缓存跨 loop 的 Event）
+    _OOB_WATCH_STOP_EVENT = stop_event
+    rounds = int(max_rounds or 0)
+    if not rounds:
+        span = float(timeout_s) if timeout_s else _oob_persistent_window_s()
+        rounds = int(max(1, span / interval))
+    task = asyncio.create_task(_oob_watch_loop(stop_event, interval, rounds))
+    _OOB_WATCH_TASK = task
+    _oob_watch_tasks.add(task)
+    task.add_done_callback(_oob_watch_tasks.discard)
+    logger.info(f"[OOB] 持久监听已启动（interval={interval:.0f}s rounds≈{rounds}，"
+                f"pending={len(pending_cases(include_expired=False))}）")
+    return task
+
+
+async def stop_persistent_watch() -> bool:
+    """T4：停止后台监听（置位停止事件 + cancel task + 等它收尾落盘）。幂等。
+
+    返回 True = 本次真的停掉了一个在跑的监听；False = 本来就没在跑。
+    """
+    global _OOB_WATCH_TASK, _OOB_WATCH_STOP_EVENT
+    task = _OOB_WATCH_TASK
+    if task is None:
+        return False
+    if _OOB_WATCH_STOP_EVENT is not None:
+        _OOB_WATCH_STOP_EVENT.set()
+    if not task.done():
+        task.cancel()
+        try:
+            await asyncio.wait({task})      # 等它跑完 finally；不 await task 以免吞掉自身取消
+        except asyncio.CancelledError:
+            raise
+    _OOB_WATCH_TASK = None
+    _OOB_WATCH_STOP_EVENT = None
+    expire_stale()
+    return True
+
+
+def oob_watch_status() -> Dict:
+    """持久监听状态（诊断用）：运行中 / 已跑轮次 / 待闭环 case 数 / 索引大小。"""
+    task = _OOB_WATCH_TASK
+    return {
+        "running": bool(task is not None and not task.done()),
+        "rounds": int(_OOB_WATCH_STATS.get("rounds", 0)),
+        "pending": len(pending_cases(include_expired=False)),
+        "index_size": oob_index_size(),
+    }
+
+
 __all__ = [
     "OOBChannel", "OOBInteraction", "make_oob_probe", "get_oob_audit",
     "get_oob_evidence", "validate_interactsh_server", "get_oob_diagnostics",
@@ -1511,4 +2635,15 @@ __all__ = [
     "wait_local_oob", "local_oob_channel", "maybe_enable_local_oob_for_target",
     "record_oob_result", "is_oob_blocked", "reset_oob_breaker",
     "oob_state_snapshot", "target_key_from_url",
+    # 确定性 token 关联 + 带外实锤确认态（每次注入一个不可猜 token，回调精确匹配）
+    "OOBInjection", "register_injection", "get_injection",
+    "injections_for_finding", "correlate_interaction", "correlate_hits",
+    "reset_injections", "injection_count", "oob_confirm_finding",
+    # T1-T4: persistent case<->callback index (cross-task, restart-safe)
+    "OOBCaseOutcome", "OBPCallback", "OOBCaseRecord",
+    "register_case", "lookup", "expire_stale", "pending_cases",
+    "match_callback", "ingest_interactions", "observed_interactions",
+    "case_outcome", "channel_health",
+    "start_persistent_watch", "stop_persistent_watch", "oob_watch_status",
+    "reload_oob_index", "reset_oob_persistent_index", "oob_index_size",
 ]

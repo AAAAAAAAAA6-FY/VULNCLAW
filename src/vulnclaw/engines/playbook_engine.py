@@ -17,7 +17,7 @@ LLM 功能语义标注：从网站首页/robots/JS 端点文本提取业务功�
 Safety（红线，与 B2 一致）：
 - 只读 GET 探测，不重复提交真实业务副作用
 - 所有异常 fail-closed 返回 None / 空表，绝不阻断主扫描
-- 产出一律 ai_verdict="待验证"，走 verify/AI 复核与终稿收敛门，防误报
+- 产出一律 engine_confidence="待验证"（ai_verdict 是 AI 独占字段，引擎不写），走 verify/AI 复核与终稿收敛门，防误报
 - 每目标最多 1 次 cheap 档 LLM 标注调用，成本护栏
 """
 from __future__ import annotations
@@ -542,7 +542,7 @@ class PlaybookEngine:
             "evidence": desc,
             "evidence_chain": ctx,
             "evidence_trace": trace,
-            "ai_verdict": "待验证",
+            "engine_confidence": "待验证",
             "confidence": "medium",
             "method": "playbook_engine",
             "playbook": {

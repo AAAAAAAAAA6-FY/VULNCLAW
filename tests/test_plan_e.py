@@ -33,9 +33,16 @@ def _v(typ, **kw):
 
 # ---------- 规格匹配 ----------
 
-def test_spec_cmdi_commix():
-    s = _find_spec(_v("命令注入"))
-    assert s and s["kind"] == "commix"
+def test_spec_cmdi_no_longer_mapped():
+    """2026-10-15：CMDi 不再映射到任何外部对照工具。
+
+    commix 已整体退役（见 _runtime_cache/verify/acc/TOOLS_10_GAP.md §9）——
+    它不在 `core/utils.py::THIRDPARTY_TOOLS` 里 ⇒ `--download-thirdparty`
+    永远取不到 ⇒ 结构性不可得。故 CMDi 类 finding 现在**必须**落到
+    "无外部对照 → 走硬证据/审核门兜底"这条既有路径（fail-open，语义不变）。
+    """
+    assert _find_spec(_v("命令注入")) is None
+    assert _find_spec(_v("RCE 命令执行")) is None
 
 
 def test_spec_ssti_nuclei():
@@ -131,10 +138,15 @@ def test_cross_disabled(monkeypatch):
     monkeypatch.setattr(settings, "cross_check_enabled", True)
 
 
-def test_cross_commix_missing(monkeypatch):
-    import types
-    fake_sh = types.SimpleNamespace(which=lambda _n: None)
-    monkeypatch.setattr("vulnclaw.modules.vuln_scanner.cross_verify.shutil", fake_sh)
+def test_cross_commix_retired_fail_open(monkeypatch):
+    """commix 退役后，CMDi 类 finding 仍须 fail-open（不误报、不抛异常）。
+
+    2026-10-15 改写（原 `test_cross_commix_missing`）：原用例断言"commix 不在
+    则对照数为 0"，但 CMDi 现在**根本没有规格条目** ⇒ 该断言被更强的性质取代：
+      · 对照数 0（没有可执行的对照）；
+      · `cross_tool_checked` 仍被无条件置 True（审计可见，`, :219` 的既有语义）；
+      · 绝不写 cross_tool_confirmed（fail-open：保留引擎原判定）。
+    """
     findings = [_v("命令注入")]
     assert run(cross_check_findings(findings)) == 0
     assert findings[0]["cross_tool_checked"] is True

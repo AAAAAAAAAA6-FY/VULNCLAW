@@ -290,6 +290,15 @@ if sys.platform.startswith("win"):
 
 
     os.environ.setdefault("FORCE_COLOR", "0")
+    # ⚠️ 2026-10-12 修复：_name / _stream 只在本 win32 分支内绑定（上面 for/_stream），
+    #   而文件末尾那句是**模块级** del ⇒ 非 Windows 上 import vulnclaw.scan_main
+    #   会抛 NameError: name '_name' is not defined（模块级，非某条分支）。
+    #   故这两个名字就地在这里释放：win32 最终状态与原先逐字相同；非 win32 上它们
+    #   本就不存在，无需释放，且不再被触碰。
+    #   实证 A/B（真实模块正文，仅把平台守卫条件改为 False）：
+    #     A 未改守卫 -> IMPORT_OK；B 守卫=False -> NameError: name '_name' is not defined
+    #   探针：_runtime_cache/verify/acc/del_nameerror_probe.py（可复跑）
+    del _name, _stream
 
 
 
@@ -301,7 +310,11 @@ if sys.platform.startswith("win"):
 
 
 
-del _RUNTIME_TOOLS, _d, _name, _stream
+# 释放临时变量（注意：绝不del os/sys，scan.py 后面大量 os.xxx
+# ⚠️ 2026-10-12 修复勘误：这里原先还 del 了 _name / _stream，但这两个名字只在上面
+#   if sys.platform.startswith("win"): 分支内绑定 ⇒ 非 Windows 上本行必然 NameError。
+#   已把它们移到该 win 分支内释放（见上），此处只释放**无条件绑定**的临时变量。
+del _RUNTIME_TOOLS, _d
 
 
 
@@ -744,6 +757,67 @@ async def _run_scan_with_exit_cleanup(args) -> None:
             compact_runtime_artifacts(junk_max_age_h=0.5, live_grace_s=60)
         except Exception:  # noqa: BLE001
             pass
+
+
+def _bounded_asyncio_run(coro, executor_shutdown_timeout: float = 10.0) -> None:
+    """**Windows 退出收口**：asyncio.run 的有界退出版（2026-10-19）。
+
+    背景：Windows 上 scan.py --profile fast 扫完打印"完成"后进程不退出。
+    卡点：loop.shutdown_default_executor() 内 ThreadPoolExecutor.shutdown(wait=True)
+    无限 join——主流程里 run_in_executor(None, ...) 提交的同步调用若被外层 wait_for
+    超时放弃（orchestrator.py ChromaDB 初始化、ai/core.py 本地 LLM 打分等），
+    底层线程仍在卡死执行，join 无期限。
+
+    修法（非 os._exit 掩盖，给卡住资源明确关闭点）：
+      1. 主协程正常跑完（报告/退出码/stdout 在此之前已产出）；
+      2. 显式取消残留任务并 await gather；
+      3. 默认 executor shutdown(wait=False, cancel_futures=True)——不再 join 卡死线程；
+      4. 对仍存活的 executor 工作线程标记 daemon（_threads 为 CPython 稳定内部属性），
+         避免 concurrent.futures atexit 钩子 / threading._shutdown 再次 join 阻塞退出；
+      5. asyncgens 有界关闭后 loop.close()。
+    """
+    loop = asyncio.new_event_loop()
+    try:
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(coro)
+    finally:
+        try:
+            asyncio.set_event_loop(None)
+            # 1) 取消本 loop 上所有残留任务（含心跳等），给它们一个收尾机会
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                loop.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True)
+                )
+            # 2) 默认 executor：明确关闭点——不再等待卡死的工作线程
+            executor = getattr(loop, "_default_executor", None)
+            if executor is not None:
+                try:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    # Python<3.9 无 cancel_futures
+                    executor.shutdown(wait=False)
+                # 3) 存活工作线程标记 daemon：卡死线程不再阻塞解释器退出
+                for _t in getattr(executor, "_threads", ()):
+                    try:
+                        _t.daemon = True
+                    except Exception:  # noqa: BLE001
+                        pass
+            # 4) asyncgens 有界关闭
+            try:
+                loop.run_until_complete(asyncio.wait_for(
+                    loop.shutdown_asyncgens(), timeout=executor_shutdown_timeout
+                ))
+            except Exception:  # noqa: BLE001 - 收口绝不抛
+                pass
+        finally:
+            try:
+                loop.close()
+            except Exception:  # noqa: BLE001
+                pass
+
 
 
 def main():
@@ -1619,7 +1693,9 @@ def main():
 
 
         # 进程边界收口：主流程 + 会话管理器当前角色会话（见 _run_scan_with_exit_cleanup）。
-        asyncio.run(_run_scan_with_exit_cleanup(args))
+        # 2026-10-19：Windows 进程不退出取证修——用有界退出版替代 asyncio.run
+        # （卡点：shutdown_default_executor 对卡死 run_in_executor 线程无限 join）
+        _bounded_asyncio_run(_run_scan_with_exit_cleanup(args))
 
 
 

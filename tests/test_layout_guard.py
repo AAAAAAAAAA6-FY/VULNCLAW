@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -25,7 +28,7 @@ ALLOWED_ROOT_ITEMS = {
     "HANDOFF.md",  # 跨 Agent 交接文档（有意放根目录；此前漏登记导致 root_is_clean 误红）
     "AGENTS.md",  # 跨 AI 接入口/文档存放约定（2026-09-18 定为权威文件，有意放根目录；漏登记曾致 root_is_clean 变红）
     "LICENSE", ".gitignore", ".pre-commit-config.yaml",
-    "_runtime_cache", "venv", ".vscode", ".idea", ".trae", ".codebuddy",
+    "_runtime_cache", "venv", ".vscode", ".idea", ".codebuddy",
     # archify 技能的图表产物目录（**工具产物**，与 .ruff_cache/.pytest_cache/htmlcov 同类）。
     # 2026-10-07 登记：archify 按 `<type>-<slug>-<时间戳>` 建子目录，未登记曾致 root_is_clean 变红。
     # 已加入 .gitignore；要留档的图请把最终 HTML 复制到 docs/ 或 _runtime_cache/。
@@ -35,9 +38,16 @@ ALLOWED_ROOT_ITEMS = {
     # 未登记曾致 root_is_clean 变红（实证失败信息 `根目录出现未登记条目: ['viz']`）。
     # 已加入 .gitignore；要留档的卡片请复制到 docs/ 或 _runtime_cache/。
     "viz",
-    # 已废弃的 WorkBuddy 记忆目录：记忆已统一到 `.codebuddy/memory/`（见提交 7618a46），
-    # 目录保留仅作历史留痕（内含指向 canonical 的重定向说明）。已 gitignore。
-    ".workbuddy",
+    # DSH AgentTeams 插件的运行时状态目录（**工具产物**，与上面的 .archify / viz 同类）。
+    # 2026-10-18 登记：内容为 archive/ 与 retired-members.json（成员/任务归档），
+    # 未登记曾致 root_is_clean 变红（实证失败信息 `根目录出现未登记条目: ['.agent-teams', ...]`）。
+    # 已加入 .gitignore；它不是项目数据，不要往里提交。
+    ".agent-teams",
+    # ⛔ 2026-10-16：用户明确不再使用 Trae / WorkBuddy，登记项一并移除
+    #    （.trae 已从上方 IDE 组移除，.workbuddy 整目录已删除）。
+    #    若这两个目录再次出现，应当变红（test_root_is_clean 报「根目录出现未登记条目」），
+    #    而不是被静默放行 —— 白名单不再为它们开口子。
+    #    历史留痕见 docs/records/ 与 .codebuddy/memory/（记忆只写 canonical 那份）。
     # 薄壳入口与启动/环境文件
     "scan.py", ".env", ".env.example",
     "start_vulnclaw.sh", "start_vulnclaw.ps1",
@@ -56,6 +66,53 @@ ALLOWED_ROOT_ITEMS = {
     "deploy",
 }
 
+# --- pytest 自带捕获层在仓库根留下的 0 字节 tmp 文件（2026-10-18 登记）----------
+# 实测（本机，仓库根）：
+#   $ ./venv/Scripts/python.exe -m pytest tests/test_layout_guard.py::test_thin_shell_scan_py -q
+#   $ ls tmp*            => tmpXXXXXXX tmpXXXXXXX   （两个 **0 字节普通文件**）
+#   $ 同一命令加 -s      => 一个都不生成
+# 成因**不在本项目代码**：_pytest/capture.py:156 的 pytest_load_initial_conftests 是
+# hookimpl(wrapper=True)，它在**加载 conftest 之前**就先 capman.start_global_capturing()，
+# 两个 TemporaryFile(buffering=0) 就是那时建的（capture.py:493）。而本机
+# TEMP=C:/Users/39624/AppData/Local/Temp 对 Python 子进程不可写（实测
+# PermissionError [Errno 13]），tempfile 逐候选探测全失败后**回退 CWD**（= 仓库根）
+# => conftest.py:16-54 的钉死**根本来不及生效**（它只钉得住 conftest 之后的 tempfile
+# 调用与子进程环境变量，钉不住更早的捕获层）：
+#   $ ./venv/Scripts/python.exe -c "import tempfile;print(tempfile.gettempdir())"
+#   C:/Users/39624/Desktop/pentest_platform          # 回退到 CWD，不是临时目录
+#
+# => 这类文件**每次默认模式跑 pytest 必然再生两个**，属「生产者不可控」（生产者在
+#   pytest 插件钩子里；钉它要么改 pyproject 的 addopts，要么全局改 -s，两者都会削弱
+#   捕获或改变全体调用方行为）。按既有先例（下方
+#   _purge_src_pycache_before_layout_checks：只清「pytest 导入期的一次性残留」，断言
+#   仍盯「未来会不会再生成」），在此登记并做**判据收紧的确定性清理**：
+#     · 必须是**普通文件**（目录一律不管 => mkdtemp 型泄漏照旧判红）
+#     · 必须 size == 0（有内容的 tmp 文件照旧判红）
+#     · 名字必须匹配 ^tmp[0-9a-z_]{8}$（tempfile._RandomNameSequence 的固定形状；
+#       真实工具泄漏常带前缀，如 vulnclaw_* / sqlmap_* / oob_hits_*）
+#     · mtime 必须在一小时内（陈旧残留不清，让守卫照旧报出来）
+#   四条同时成立才算捕获层残留；任一不成立 => 保持未登记 => root_is_clean 变红。
+#   **不得**把 tmp* 整段写进上面的 ALLOWED_ROOT_ITEMS：那会把真实泄漏一起放行
+#   （本仓库立场：橡皮章守卫比没有守卫更坏）。
+_PYTEST_CAPTURE_TMP_RE = re.compile(r"^tmp[0-9a-z_]{8}$")
+_PYTEST_CAPTURE_TMP_MAX_AGE_S = 3600.0
+
+
+def _is_pytest_capture_tmpfile(p: Path) -> bool:
+    """是不是 pytest 捕获层在仓库根留下的 0 字节临时文件（判据见上）。"""
+    try:
+        if p.is_symlink() or not p.is_file():
+            return False
+        if not _PYTEST_CAPTURE_TMP_RE.match(p.name):
+            return False
+        st = p.stat()
+    except OSError:
+        return False
+    if st.st_size != 0:
+        return False
+    return (time.time() - st.st_mtime) <= _PYTEST_CAPTURE_TMP_MAX_AGE_S
+
+
 # 旧顶层包：必须全部已迁入 src/vulnclaw/
 OLD_TOP_PACKAGES = ["ai", "core", "engines", "modules", "dag", "deepsec",
                     "dashboard", "distributed", "code",
@@ -66,8 +123,18 @@ BANNED_ANYWHERE = ["pocs_test", "extracted_scripts", "_merge_backup"]
 
 
 def test_root_is_clean():
+    """根目录只许出现白名单条目（+ 被判据钉死的 pytest 捕获层 0 字节 tmp 文件）。
+
+    ⚠️ 不要把 tmp 文件整类放行：只看「是否白名单」会漏掉一个事实 —— pytest 的
+    捕获层在 conftest 之前就建了两个 0 字节 TemporaryFile，本机 TEMP 不可写导致
+    它们回退到仓库根。那是**生产者不可控**的部分（见 _is_pytest_capture_tmpfile
+    上方的实测记录），其余任何 tmp*（目录 / 有内容 / 带工具前缀）都必须照旧判红。
+    """
     actual = {p.name for p in ROOT.iterdir()}
-    stray = actual - ALLOWED_ROOT_ITEMS
+    stray = {
+        n for n in (actual - ALLOWED_ROOT_ITEMS)
+        if not _is_pytest_capture_tmpfile(ROOT / n)
+    }
     assert not stray, f"根目录出现未登记条目: {sorted(stray)}"
 
 
@@ -141,6 +208,137 @@ def _purge_src_pycache_before_layout_checks():
             shutil.rmtree(pycache, ignore_errors=True)
         except (Exception, SystemExit):  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             pass
+
+
+# ==================== runtime 守卫（2026-10-19 补回 4 条丢失用例）====================
+# 此前 4 条 runtime 相关守卫因文件快照过期/交付丢失，本节按原规格重写：
+#   1) 根目录不得出现 Windows 保留名文件（NUL 曾实证复活）；
+#   2) 根目录不得堆积 sqlmaphistory*/sqlmapoutput* 残留（曾实证 124 个）；
+#   3) pytest 会话前后 git 未跟踪文件数不得增长（垃圾测试不得污染仓库）；
+#   4) _runtime_cache/tmp 必须存在且可写（conftest.py:16-54 钉死了 tempfile 落点，
+#      防清理脚本把它删掉后全体测试搬家回仓库根）。
+
+# Windows 保留设备名（含带扩展名变体，如 NUL.txt 一样是保留名）。
+# COM1-COM9 / LPT1-LPT9 逐个展开而不是拼前缀 —— 让白名单意图显式可审计。
+_WINDOWS_RESERVED_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + [f"COM{i}" for i in range(1, 10)]
+    + [f"LPT{i}" for i in range(1, 10)]
+)
+
+
+def _is_windows_reserved(name: str) -> bool:
+    """name（含扩展名与否均可）是否命中 Windows 保留设备名。"""
+    stem = name.split(".", 1)[0].upper().rstrip(" :")
+    # Windows 还会把 "NUL. " / "NUL  " 尾随空格/点变体映射到设备；这里守主干。
+    return stem in _WINDOWS_RESERVED_NAMES
+
+
+def test_no_windows_reserved_names_in_root():
+    """根目录不得出现 NUL/CON/PRN/AUX/COM1-9/LPT1-9 等保留名文件。
+
+    背景：本仓库根目录曾实证出现魔法文件 NUL（Windows 上该名字由 Win32 子系统
+    特殊解析，资源管理器/部分工具删不掉（需用设备命名空间路径 del 才能除）。这类文件一旦
+    出现必须立刻判红，防止「魔法文件复活」。
+    """
+    hits = sorted(p.name for p in ROOT.iterdir() if _is_windows_reserved(p.name))
+    assert not hits, f"根目录出现 Windows 保留名文件: {hits}"
+
+
+# sqlmap 运行残留目录名前缀（曾实证根目录堆积 124 个 sqlmaphistory*/sqlmapoutput*）。
+_SQLMAP_LEFTOVER_GLOBS = ("sqlmaphistory*", "sqlmapoutput*")
+# 豁免清单：如未来确需在根目录登记此类目录，把目录名加进来并注明原因与日期。
+_SQLMAP_LEFTOVER_EXEMPT: frozenset[str] = frozenset()
+
+
+def test_no_sqlmap_leftover_dirs_in_root():
+    """根目录不得堆积 sqlmaphistory*/sqlmapoutput* 残留目录。
+
+    背景：sqlmap 会话/输出目录若被指到仓库根，曾一次堆积 124 个
+    sqlmaphistory*/sqlmapoutput* 目录。此类运行时产物只允许出现在
+    _runtime_cache/ 下，根目录出现即判红（豁免清单显式登记才放行）。
+    """
+    leftovers = {
+        p.name
+        for pattern in _SQLMAP_LEFTOVER_GLOBS
+        for p in ROOT.glob(pattern)
+    }
+    bad = sorted(leftovers - _SQLMAP_LEFTOVER_EXEMPT)
+    assert not bad, (
+        f"根目录堆积 sqlmap 残留目录 {len(bad)} 个: {bad[:10]}"
+        f"{' ...' if len(bad) > 10 else ''}；运行时产物应落 _runtime_cache/"
+    )
+
+
+def test_runtime_cache_tmp_exists_and_writable():
+    """_runtime_cache/tmp 必须存在且可写。
+
+    背景：tests/conftest.py:16-54 把 tempfile.tempdir 与 TEMP/TMP/TMPDIR 双钉到
+    <root>/_runtime_cache/tmp（本机 %TEMP% 对 Python 子进程不可写，不钉就回退
+    到仓库根）。若清理脚本把该目录删掉，conftest 虽会 makedirs 兜底，但更早的
+    pytest 捕获层（conftest 之前）与任何绕过 conftest 的入口仍会搬家回仓库根。
+    此守卫钉住「目录必须在、必须真可写」，防止被静默清理。
+    """
+    tmp_dir = ROOT / "_runtime_cache" / "tmp"
+    assert tmp_dir.is_dir(), f"_runtime_cache/tmp 不存在（被清理脚本删了？）: {tmp_dir}"
+    # 真写一个探针文件验证可写（存在但只读也要红），用完即删。
+    probe = tmp_dir / ".probe_writability_tmp_guard"
+    try:
+        probe.write_text("probe", encoding="utf-8")
+    except OSError as exc:
+        pytest.fail(f"_runtime_cache/tmp 不可写: {exc}")
+    try:
+        assert probe.read_text(encoding="utf-8") == "probe", "探针文件内容校验失败"
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass  # 探针删除失败不翻红；下次运行 write_text 会覆盖
+    assert not probe.exists(), "探针文件未清理干净"
+
+
+def test_pytest_session_leaves_no_new_untracked_files():
+    """跑完本文件 pytest 后，git 未跟踪文件数量不得增长（测试卫生守卫）。
+
+    背景：既有用例只守 __pycache__；这里补「git status 干净」维度 —— 用
+    git status --porcelain 对 ?? 行做前后**集合**快照对比（仅比数量会被
+    「删 A 建 B」的净值伪装骗过）。子 pytest / 夹具若往仓库拉新未跟踪文件
+    （临时脚本忘了删、日志落错位置），在此立即暴露。
+    pytest 捕获层在本机 %TEMP% 不可写时会在仓库根留下 0 字节 tmpXXXXXXXX
+    文件（conftest 回退行为）。与 test_root_is_clean 同一豁免口径：
+    正则 ^tmp[0-9a-z_]{8}$ 且 1 小时内的新鲜文件豁免（复用
+    _is_pytest_capture_tmpfile）；超龄或非该模式的 ?? 新条目一律翻红。
+    git-ignored 文件（_runtime_cache/ 等）不进 porcelain，天然不参与计数。
+    """
+    def _untracked() -> set[str]:
+        out = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60, check=True,
+        ).stdout
+        return {line for line in out.splitlines() if line.startswith("??")}
+
+    before = _untracked()
+    # 用当前解释器子进程重跑本文件（排除本用例防递归），与生产者同构。
+    r = subprocess.run(
+        [sys.executable, "-m", "pytest", str(Path(__file__).resolve()),
+         "-q", "-k", "not pytest_session_leaves_no_new"],
+        cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=600, env={**os.environ},
+    )
+    assert r.returncode == 0, (
+        f"子 pytest 自身失败（rc={r.returncode}），计数前提不成立："
+        f"{r.stdout[-2000:]}{r.stderr[-500:]}"
+    )
+    after = _untracked()
+    new_entries = {
+        e for e in (after - before)
+        if not _is_pytest_capture_tmpfile(ROOT / e.removeprefix("?? "))
+    }
+    assert not new_entries, (
+        f"pytest 会话新产生了 {len(new_entries)} 个未跟踪文件，测试卫生违规: "
+        f"{sorted(new_entries)[:10]}"
+    )
 
 
 def test_no_runtime_cache_or_pycache_in_src():

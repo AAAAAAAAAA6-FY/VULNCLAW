@@ -396,3 +396,52 @@ class TestBriefParamMining:
             kept.append((url.split("?")[0], param, item.get("signal", ""),
                          item.get("base_len", 0)))
         assert kept == [("http://t/search", "debug", "reflected", 9)]
+
+
+class TestScaleReportDuringCrawl:
+    """2026-10-22：预算档位自我锁死闭环修复的红测。
+
+    缺陷：crawl_same_origin 只在**循环结束后**上报 note_target_scale
+    （原 recon.py:2567），而 crawl_max_urls 默认 1500 远大于初始最小档 300
+    ⇒ 真站在侦察阶段就烧光 300 请求、爬虫被静默截断，再用**被截断的**结果
+    上报 ⇒「预算限制定发现、发现又定预算」自锁。
+    本用例断言：爬取**进行中**至少上报过一次，且上报值随发现数增长。
+    """
+
+    @pytest.mark.asyncio
+    async def test_reports_scale_while_crawl_in_progress(self, monkeypatch):
+        pages = 80
+        fetches = {"n": 0}
+        reports = []          # [(上报值, 上报时已抓页数)]
+        during = []           # 仅"最后一次抓取之前"的上报 = 爬取进行中的增量上报
+
+        def fake_note(host, assets):
+            reports.append((int(assets), fetches["n"]))
+
+        monkeypatch.setattr(core_utils, "note_target_scale", fake_note)
+
+        def _html(i):
+            links = "".join(f'<a href="/p{j}">x</a>'
+                            for j in range(i + 1, min(i + 4, pages)))
+            return f"<html><body>{links}</body></html>"
+
+        async def fake_get(url, **kw):
+            fetches["n"] += 1
+            path = _urlparse(url).path.strip("/") or "p0"
+            try:
+                i = int(path[1:])
+            except Exception:  # noqa: BLE001 - 非分页路径按首页处理
+                i = 0
+            return (200, _html(i), {})
+
+        monkeypatch.setattr(core_utils, "async_get", fake_get)
+        out = await recon_mod.crawl_same_origin(
+            "http://t.example.com/p0", max_depth=40, max_urls=200)
+
+        # 终态上报发生在最后一次抓取之后 ⇒ 严格早于它的才是"爬取进行中"的上报
+        during = [a for a, f in reports if f < fetches["n"]]
+        assert len(out) > 1
+        assert during, ("爬取进行中从未调用 note_target_scale（增量上报缺失）"
+                        f"；全部上报记录={reports}，总抓取={fetches['n']}")
+        assert max(a for a, _ in reports) > during[0], (
+            f"上报值未随发现数增长：{reports}")

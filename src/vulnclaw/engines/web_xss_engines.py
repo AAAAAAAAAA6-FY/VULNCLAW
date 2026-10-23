@@ -18,8 +18,23 @@ from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import (
     build_attack_url, async_get, obfuscate_payload,
 )
-from vulnclaw.engines.base import BaseEngine, _parse_response
+from vulnclaw.engines.base import BaseEngine, _parse_response, is_server_output
 from typing import Dict, List, Optional, Tuple
+
+
+# 完整 HTML 文档的结构指纹 —— 见 `_maybe_dom_xss` 的长度门槛说明。
+_HTML_DOC_RE = re.compile(r"<!doctype\s+html|<html[\s>]", re.I)
+
+
+def _looks_like_html_document(html: str) -> bool:
+    """正文是否带完整 HTML 文档骨架（doctype/html）。
+
+    用途：DOM 静态分析的长度门槛。真实的 DOM 注入页往往只有一两百字节
+    （`<html><body><script>...location.hash...</script></body></html>`），
+    仅凭长度判「不可能含有效 JS」会整片漏判；而孤立片段
+    （一段 `<script>` 文本、纯注释）信息量确实不足，仍应跳过。
+    """
+    return bool(_HTML_DOC_RE.search(str(html or "")))
 
 
 # ============================================================
@@ -125,6 +140,10 @@ class XSSEngine(BaseEngine):
         session,
         **kwargs
     ) -> Optional[Dict]:
+        # url 兜底（2026-10-19）：上游（如 phases_executor._execute_engine_check 在
+        # task 显式带 "target": None 时）可能把 url=None 传进来；finding['url']
+        # 绝不允许为 None，否则报告层 v.get('url','') 会原样吐出 None。
+        url = str(url or "").strip()
         if normal_resp is None or not isinstance(normal_resp, tuple) or len(normal_resp) < 2:
             try:
                 resp = await async_get(url, session=session, timeout=5, no_retry=True)
@@ -265,6 +284,13 @@ class XSSEngine(BaseEngine):
             else:
                 attack_status, attack_text = attack_resp.status, await attack_resp.text()
 
+            # 2026-10-18：框架控制面哨兵（[REQUEST-*] / Blocked by egress/…）不是服务端
+            # 输出——回显型判定必须建立在真实字节上，否则会"自证"出幻影 XSS。
+            # **只收紧不放宽**：真实响应时下方 _is_xss_reflected / diff 分支行为不变。
+            if not is_server_output(attack_status, attack_text):
+                self.log_debug(f"非服务端响应 (status={attack_status})，跳过 payload: {payload[:30]}")
+                return None
+
             if attack_status in (403, 406) and len(attack_text) < 100:
                 self.log_debug(f"检测到 WAF 阻断 (状态码 {attack_status})，尝试绕过...")
                 waf_type = "unknown"
@@ -295,7 +321,7 @@ class XSSEngine(BaseEngine):
                     'payload': payload,
                     'type': f'XSS-反射型({desc})',
                     'severity': 'High',
-                    'ai_verdict': '高',
+                    'engine_confidence': '高',
                     'confidence': 'high',
                     'evidence': evidence,
                     'diff_ratio': 0.5,
@@ -304,7 +330,7 @@ class XSSEngine(BaseEngine):
                     result['browser_verified'] = True
                     result['severity'] = 'Critical'
                     result['evidence'] += "；浏览器执行验证命中（弹窗/事件触发），已确认可执行"
-                    result['ai_verdict'] = '极高'
+                    result['engine_confidence'] = '极高'
                 return result
 
             if self._has_js_execution(attack_text):
@@ -314,7 +340,7 @@ class XSSEngine(BaseEngine):
                     'payload': payload,
                     'type': f'XSS-JS执行({desc})',
                     'severity': 'Medium',
-                    'ai_verdict': '中',
+                    'engine_confidence': '中',
                     'confidence': 'medium',
                     'evidence': f"检测到JS执行特征: {self._extract_js_evidence(attack_text)}",
                 }
@@ -331,7 +357,7 @@ class XSSEngine(BaseEngine):
                     'payload': payload,
                     'type': f'XSS-疑似({desc})',
                     'severity': 'Low',
-                    'ai_verdict': '低（仅长度异常）',
+                    'engine_confidence': '低（仅长度异常）',
                     'confidence': 'low',
                     'evidence': f"响应长度异常变化 {diff_ratio:.1%}",
                     'diff_ratio': diff_ratio
@@ -552,6 +578,7 @@ class XSSEngine(BaseEngine):
         return "检测到JS执行特征"
 
     async def _maybe_dom_xss(self, url: str, param: str, normal_resp) -> Optional[Dict]:
+        url = str(url or "").strip()
         """DOM 型 XSS 的**静态特征**探测（接线，2026-09-17）。
 
         背景：`detect_dom_xss` 早已实现（静态提取 `<script>`/事件处理器/`javascript:`
@@ -586,8 +613,11 @@ class XSSEngine(BaseEngine):
             _html = str(normal_resp[1] or "")
             if _ct and "html" not in _ct.lower():
                 return None          # 非 HTML 响应不做 DOM 分析
-            if len(_html) < 200:
-                return None          # 太短，不可能含有效 JS
+            # 2026-10-21：不再用「绝对长度」一刀切 —— DOM 注入页可以短到百来字节
+            # （典型 `<html><body><script>...location.hash...</script></body></html>`）。
+            # 仅当正文既短、又不像完整 HTML 文档（无 doctype/<html> 骨架）时才跳过。
+            if len(_html) < 200 and not _looks_like_html_document(_html):
+                return None          # 太短且非完整 HTML 文档，不做 DOM 分析
             hits = await self.detect_dom_xss(url, _html, None)
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"suppressed exception (engine audit): {exc}")
@@ -652,6 +682,7 @@ class XSSEngine(BaseEngine):
         html_content: str,
         session
     ) -> List[Dict]:
+        url = str(url or "").strip()
         findings = []
         if not html_content:
             return findings
@@ -665,8 +696,12 @@ class XSSEngine(BaseEngine):
             if matches:
                 findings.append({
                     'url': url,
-                    'type': 'XSS-DOM型',
-                    'ai_verdict': '中',
+                    # 2026-10-21：type 追加 `dom_xss` 机器可读标记 —— 对账脚本
+                    # scripts/detect_regression.py:137-143 的 domxss 同义表只认 dom_xss，
+                    # 原「XSS-DOM型」双向子串零交集 ⇒ 正确检出仍被记 FN（与
+                    # tests/test_finding_type_alignment.py 记录的 2026-10-20 同类错配）。
+                    'type': 'XSS-DOM型(dom_xss)',
+                    'engine_confidence': '中',
                     'evidence': f"检测到 DOM XSS 特征: {pattern}",
                     'matches': matches[:3],
                     'severity': 'High',
@@ -677,8 +712,8 @@ class XSSEngine(BaseEngine):
         if self._has_unsafe_postmessage(js_code):
             findings.append({
                 'url': url,
-                'type': 'XSS-DOM型(postMessage未校验origin)',
-                'ai_verdict': '中',
+                'type': 'XSS-DOM型(postMessage未校验origin|dom_xss)',
+                'engine_confidence': '中',
                 'evidence': (
                     "存在 message 事件监听，且未见 event.origin 校验，"
                     "事件数据可流入 innerHTML/document.write/eval 等危险 sink"
@@ -701,8 +736,8 @@ class XSSEngine(BaseEngine):
                 if self._has_user_input_flow(js_code, func):
                     findings.append({
                         'url': url,
-                        'type': f'XSS-DOM型({func})',
-                        'ai_verdict': '高',
+                        'type': f'XSS-DOM型({func})/dom_xss',
+                        'engine_confidence': '高',
                         'evidence': f"危险函数 {func}() 可能接收用户输入",
                         'severity': 'High'
                     })

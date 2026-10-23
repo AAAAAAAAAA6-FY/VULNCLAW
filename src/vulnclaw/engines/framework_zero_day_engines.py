@@ -39,6 +39,14 @@ def _origin_of(url: str) -> str:
     return host
 
 
+def _run_oob_scan_key(engine_name: str, url: str) -> str:
+    # 带外盲打的去重键（端点级，见 _run_oob_scan 内注释）。
+    # 单独抽出，守卫测试可直接断言粒度而不必真的发起盲打请求。
+    _u = str(url or '').split('?', 1)[0].rstrip('/')
+    if not _u:
+        _u = _origin_of(url)
+    return f'{engine_name}:{_u}'
+
 async def _run_oob_scan(
     engine_name: str,
     url: str,
@@ -59,7 +67,13 @@ async def _run_oob_scan(
     若 async_get 跟随重定向，目标一旦把该地址反射进 Location，扫描器自己就会去请求它，
     自产 DNS/HTTP 回调并被 token 命中，误判为 Critical 实锤。故全程 allow_redirects=False。
     """
-    key = f"{engine_name}:{_origin_of(url)}"
+    # 2026-10-23（oobdedup）：去重粒度必须落到**端点**而非 origin。
+    # 原键 f"{engine_name}:{origin}" 让同一主机上**第一个**跑带外的端点独占实锤：
+    # 例 R26 中 cmdi 引擎先在 /redirect（或 /nosql）上拿到本地回环回调，
+    # key=cmdi:127.0.0.1:8090 即被占用，后续 /cmdi-blind 的带外被直接去重返回 None
+    # （coverage 记账 ran/f=0/0.02s），而离线单端点探针 0.95s 即出 Critical。
+    # 带外回调是**端点级**证据，不是主机级证据，故按去 query 后的 URL 去重。
+    key = _run_oob_scan_key(engine_name, url)
     dedup = _OOB_ATTEMPTED.setdefault(engine_name, set())
     if key in dedup:
         return None
@@ -115,7 +129,7 @@ async def _run_oob_scan(
             'payload': f'OOB 本地回环 {type_label} -> {obs_http}',
             'type': f'{type_label}(本地回环实锤)',
             'severity': 'Critical',
-            'ai_verdict': '高',
+            'engine_confidence': '高',
             'confidence': 'high',
             'evidence': (
                 f'{evidence_note}。本地目标注入后本机监听器收到回连（token={token}，'
@@ -187,7 +201,7 @@ async def _run_oob_scan(
         'payload': f'OOB {type_label} -> {obs_dns}',
         'type': f'{type_label}(带外实锤)',
         'severity': 'Critical',
-        'ai_verdict': '高',
+        'engine_confidence': '高',
         'confidence': 'high',
         'evidence': (
             f'{evidence_note}。注入后收到带外回调（{proto}）host={obs_dns}，'
@@ -279,7 +293,7 @@ class Log4ShellEngine(BaseEngine):
                         'payload': payload,
                         'type': f'Log4j2 Lookup注入({desc})',
                         'severity': 'Critical',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'confidence': 'high',
                         'evidence': f'注入 `{payload}` 后响应中该字面量消失且出现解析值（命中 `{rxo.pattern}`），基线无 —— 日志框架解析 Lookup，可能可 JNDI 外带 RCE',
                         'status_code': status,
@@ -372,7 +386,7 @@ class FastjsonDeserializationEngine(BaseEngine):
                         'payload': payload[:40],
                         'type': f'Fastjson反序列化({desc})',
                         'severity': 'Critical',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'confidence': 'high',
                         'evidence': f'注入 JSON 后响应出现 Fastjson 错误特征 `{sig}`,基线无 —— autoType 解析在处理，可能可触发 JNDI 链',
                         'status_code': status,
@@ -452,7 +466,7 @@ class Struts2OGNLEngine(BaseEngine):
                     'payload': payload,
                     'type': 'Struts2 OGNL注入(数学回显)',
                     'severity': 'Critical',
-                    'ai_verdict': '高',
+                    'engine_confidence': '高',
                     'confidence': 'high',
                     'evidence': f'注入 OGNL `{payload}` 后响应回显运算结果 `{expected}`（字面量消失、基线无）—— OGNL 被服务端求值，可能可 RCE',
                     'status_code': status,
@@ -481,7 +495,7 @@ class Struts2OGNLEngine(BaseEngine):
                         'payload': payload,
                         'type': 'Struts2 OGNL注入-疑似(报错)',
                         'severity': 'High',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'confidence': 'medium',
                         'evidence': f'注入 OGNL `{payload}` 后响应出现 `{sig}` 错误特征（基线无）',
                         'recommendation': '升级 Struts2 至最新安全版本',
@@ -555,7 +569,7 @@ class Spring4ShellEngine(BaseEngine):
                         'payload': payload[:60],
                         'type': 'Spring4Shell-疑似(参数解析特征)',
                         'severity': 'High',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'confidence': 'medium',
                         'evidence': f'注入 `class.module.*` 命名参数后响应出现 `{sig}` 特征（基线无）：疑似进入 Spring 参数绑定，建议人工验证是否可写 JSP 实现 RCE',
                         'status_code': status,
@@ -630,7 +644,7 @@ class ViewStateEngine(BaseEngine):
                         'payload': f'base64 翻转(长度{len(tampered_bytes)})',
                         'type': 'ViewState未启用MAC校验',
                         'severity': 'High',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'confidence': 'high',
                         'evidence': f'篡改 __VIEWSTATE（翻转中间字节）后回显 `{sig}` —— 服务端直接解析未签名 ViewState，可构造恶意反序列化(YSOSerial.Net)',
                         'recommendation': '启用 ViewState MAC(enableViewStateMac=true + machineKey),或升级 .NET 4.5.2+ 并保留兼容开关',

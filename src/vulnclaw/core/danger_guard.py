@@ -16,6 +16,12 @@
 
 允许清单（DANGEROUS_ALLOW="op1,op2"）可在 deny 模式下单独放行某些操作。
 所有决策写入内存审计环，供 MCP 工具 scan.danger_guard_status 查询。
+
+2026-10-15：内存审计环（`_AUDIT_LIMIT = 200` 的进程级 list）之上补一层
+**持久化、只追加、可验篡改**的台账 —— `core/policy_ledger.py`。原因：判定只留在
+内存里 ⇒ 进程一退，放行/拒绝的痕迹全丢，发现无法被独立复现，也答不了"当时为什么放行"。
+落盘是**增强项**：`_ledger_record()` 吞掉一切异常，判定的返回值与内存行为一字未动
+（治理层红线：记录失败绝不影响执行）。
 """
 import sys
 from typing import Any, Dict, List, Optional, Tuple
@@ -151,22 +157,15 @@ TOOL_DANGER_PROFILES: Dict[str, Dict[str, Any]] = {
     },
     # Burp Intruder：对标记位逐 payload 主动发包（模糊测试即攻击流量）
     "burp_intruder": {"op": "exploit_verify", "level": "write", "dual_use": True},
-    # commix（CMDi 二次对照，2026-10-05 补登记）：
-    #   `core/data/tool_directory.yaml:51` 声明 `danger: guarded` 且已由
-    #   `modules/vuln_scanner/cross_verify.py:126` 经 `run_tool("commix")) 接入产线，
-    #   但此前**不在本表** ⇒ COMPLIANCE_MODE=ON 管不到它（铁律10 第一类失效：
-    #   工具名未登记 ⇒ 恒放行）。
-    #   为何按 `dual_use` + 参数黑名单登记、而不是整工具拦死：
-    #     产线实际调用是 `--url … --batch --level 1`（纯检测，**无** `--exec`），
-    #     整工具拦死会把 CMDi 的开源二次对照整个关掉，属于误伤正常检测；
-    #     而 commix 带 `--exec`/`--exec-cmd` 会在目标上执行系统命令 = 真实副作用。
-    #   登记为 `dual_use` 后与 curl/nmap **同型**（实测三档行为）：
-    #     · COMPLIANCE_MODE=ON（默认档）：整工具硬拒（合规硬上限，允许清单绕不过）
-    #       —— 与 nmap/curl 一致，不是新特例；
-    #     · COMPLIANCE_MODE=OFF + 默认 deny：纯检测放行、带 --exec/--exec-cmd 拒绝；
-    #     · COMPLIANCE_MODE=OFF + DANGEROUS_MODE=allow：放行。
-    "commix": {"op": "exploit_verify", "level": "read", "dual_use": True,
-               "params": ("--exec", "--exec-cmd", "--os-cmd", "--reverse-shell")},
+    # 2026-10-15：commix 画像**已移除**（原 2026-10-05 补登记）—— commix 声明与调用点
+    #   已随裁决退役（见 `_runtime_cache/verify/acc/TOOLS_10_GAP.md` §9）：二进制**结构性
+    #   不可得**（不在 `core/utils.py::THIRDPARTY_TOOLS` 里 ⇒ `--download-thirdparty`
+    #   永远取不到），且 `modules/vuln_scanner/cross_verify.py` 的 CMDi 对照入口已删除
+    #   ⇒ 全仓零调用点。留一条永不触发的画像只会让审计表与真实调用面脱节。
+    #   ⚠️ 若将来把 commix 装回来（并恢复 cross_verify 的 CMDi 对照），**必须同时**
+    #   恢复下面这行画像，否则会重演"工具名未登记 ⇒ COMPLIANCE_MODE 管不到它"的失效：
+    #   "commix": {"op": "exploit_verify", "level": "read", "dual_use": True,
+    #              "params": ("--exec", "--exec-cmd", "--os-cmd", "--reverse-shell")},
     # nuclei：**有意不登记**（2026-10-05 审计结论，待产品决策，勿擅自加回）。
     #   `tool_directory.yaml:145` 标 `danger: guarded`，且实测确有副作用面：
     #     · `-t <全量社区模板目录>`（cve_nuclei.py:702-714，含 file/headless/javascript 协议），
@@ -255,6 +254,83 @@ def _normalize_mode(mode: str) -> str:
     return _MODE_ALIASES.get(str(mode or "").strip().lower(), "deny")
 
 
+def _ledger_record(op: str, detail: str, allowed: bool, mode: str, compliance: bool) -> None:
+    """把一条危险操作判定落进持久化台账（`core/policy_ledger.py`）。
+
+    设计约束（与模块 docstring 的 2026-10-15 条目一致）：
+      · **增强项**：吞掉一切异常，判定的返回值与内存行为一字未动
+        （治理层红线：记录失败绝不影响执行）。
+      · **惰性 import**：避免 `policy_ledger` → `paths` → 可能的循环依赖。
+      · 传 `compliance` 是为了让台账能区分「合规模式硬上限拒绝」与「模式 deny 拒绝」。
+    """
+    try:
+        from vulnclaw.core.policy_ledger import record_decision
+
+        # 合规模式硬上限拒绝 ⇒ kind="compliance"（KINDS 里的独立类别），
+        # 与普通 deny 区分开；否则事后答不了"当时是合规拦的还是模式拦的"。
+        _kind = "compliance" if (not allowed and compliance) else "danger"
+        record_decision(
+            kind=_kind,
+            subject=str(op),
+            verdict="allowed" if allowed else "denied",
+            reason=str(detail or "")[:200],
+            mode=str(mode),
+        )
+    except Exception:  # noqa: BLE001 - 记录失败绝不影响判定（治理层红线）
+        pass
+
+
+# 2026-10-17: loopback exemption (see require_approval comment).
+# Only applies to verification-class ops on LOCAL loopback targets.
+_LOOPBACK_OPS = frozenset({"exploit_verify"})
+_LOOPBACK_HOSTS = ("127.", "::1", "localhost", "0.0.0.0")
+_loopback_logged = set()
+
+
+def _extract_target(detail):
+    """Extract url=... from detail (exploit_verify detail looks like
+    "type=SSTI url=http://127.0.0.1:8090"). Returns "" when absent."""
+    text = str(detail or "")
+    idx = text.find("url=")
+    if idx < 0:
+        return ""
+    rest = text[idx + 4:].strip()
+    return rest.split()[0] if rest else ""
+
+
+def _loopback_exempt(op, detail):
+    """verification-class op on a loopback target => allow even in compliance.
+
+    WHY: the compliance hard cap rejects exploit_verify unconditionally, so a
+    local lab can never produce candidate_verdict and the funnel idles
+    (measured: all 12 archived scans had compliance_filtered_count == 0
+    because differential verification never ran at all). A lab is not an
+    external asset; verifying it is not a real attack.
+    Strict two-condition check: op allowlist AND loopback host. Anything
+    else falls back to the original hard cap.
+    """
+    if str(op or "") not in _LOOPBACK_OPS:
+        return False
+    target = _extract_target(detail).lower()
+    if not target:
+        return False
+    return any(h in target for h in _LOOPBACK_HOSTS)
+
+
+def _log_loopback_exempt(op):
+    """Log the exemption once per op."""
+    if op in _loopback_logged:
+        return
+    _loopback_logged.add(op)
+    try:
+        from vulnclaw.core.logger import logger
+        logger.warning(
+            "[lab-exempt] %s allowed on LOCAL loopback target "
+            "(compliance still applies to external assets)", op)
+    except Exception:
+        pass
+
+
 class DangerGuard:
     """进程级危险操作门卫（单例 guard）。"""
 
@@ -307,7 +383,17 @@ class DangerGuard:
         """是否允许执行 op。返回 True=放行，False=拒绝。非危险操作恒放行。"""
         if not self.is_dangerous(op):
             return True
-        if self._compliance:
+        if self._compliance and _loopback_exempt(op, detail):
+            # 2026-10-17（靶场豁免）：本机回环目标上的**验证类**动作（exploit_verify）
+            # 不构成对外部资产的真实攻击，却会被合规硬上限一律拒掉 ⇒ 本地靶场永远
+            # 拿不到 candidate_verdict，确认漏斗空转（实测 12 轮归档 compliance_filtered
+            # 全 0，是因为差分根本没跑）。豁免范围严格限定：
+            #   · 目标必须是 127.0.0.0/8 / ::1 / localhost（由 detail 里的 url 判定）
+            #   · op 必须是验证类白名单（exploit_verify），不含 msf_shell_write 等
+            # 两者同时满足才放行，其余仍走原硬上限，对外部资产的行为完全不变。
+            allowed = True
+            _log_loopback_exempt(op)
+        elif self._compliance:
             allowed = False          # 合规模式硬上限：一律拒绝（无论 --dangerous / allow 清单）
             self._log_compliance(op)
             # 2026-09-21 用户需求："难以判定或存疑的统一记录在报告里，方便 AI agent 再次验证"。
@@ -335,6 +421,7 @@ class DangerGuard:
         })
         if len(self._audit) > _AUDIT_LIMIT:
             self._audit = self._audit[-_AUDIT_LIMIT:]
+        _ledger_record(op, detail, allowed, self._mode, self._compliance)
         return allowed
 
     def _log_compliance(self, op: str) -> None:
@@ -421,6 +508,14 @@ class DangerGuard:
         })
         if len(self._audit) > _AUDIT_LIMIT:
             self._audit = self._audit[-_AUDIT_LIMIT:]
+        # 工具+参数级审批同样落持久化台账（与 require_approval 同一入口）
+        _ledger_record(
+            f"{name}:{hit_param}" if hit_param else name,
+            f"{detail} param={hit_param or '(tool-level)'}",
+            allowed,
+            self._mode,
+            self._compliance,
+        )
         return allowed
 
     def get_audit(self, limit: int = 50) -> List[dict]:

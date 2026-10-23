@@ -1,5 +1,11 @@
 # -*- coding: utf-8 -*-
-"""项 2 变异验证：缺陷 D 的**运行时**守卫（M-D1 / M-D2 / M-D3）。
+"""项 2 变异验证：缺陷 D 的**运行时**守卫（M-D1 ~ M-D5，2026-10-11 扩到 5 条）。
+
+  · M-D4 / M-D5 由 GUARD_REPAIR R1 新增的两条运行时断言负责：
+      M-D4 `return` 前多 `tasks_added += 1`（计数器虚高）
+      M-D5 `_trunc` 判据 `<` → `<=`（未截断却标「（截断）」）
+
+  原始三条：
 
   · M-D1 保留 `_actual` 赋值、**只把日志换回 `{_planned}`** ⇒ 必须 KILLED
           （这是 DSH 的 M-D*，原先 SURVIVED —— 本守卫的存在理由）
@@ -30,6 +36,22 @@ TESTFILE = ROOT / "tests" / "test_defect_d_subdomain_task_log.py"
 SCENE = "        cap = 5                                        # ⇒ 实际只入队 5\n"
 SCENE_NOTRUNC = "        cap = 999                                      # 变异体：不触发截断\n"
 
+SCENE_NOTRUNC = "        cap = 999                                      # 变异体：不触发截断\n"
+
+# ---- 2026-10-11 GUARD_REPAIR R1 新增两条 --------------------------------------
+# M-D4：`return` 前多一个 `tasks_added += 1` ⇒ **队列没多入队但计数器虚高**。
+#   日志与队列会**同时**变大 ⇒ 只查日志文本的守卫抓不到，
+#   只有恒等式「返回值 == len(added)」会破（= R1 新断言的职责）。
+RETURN_STMT = "    return tasks_added - _sub_before\n"
+RETURN_BUMPED = ("        tasks_added += 1  # 变异体：计数器虚高（队列并未多入队）\n"
+                 "    return tasks_added - _sub_before\n")
+
+# M-D5：`_trunc` 判据 `<` 退化成 `<=` ⇒ 在「额度充足、真没截断」的场景下
+#   日志会凭空多出「（截断）」与「（上限 max_total_tasks=…）」。
+#   既有三条日志断言（实际/计划数）**都不查 _trunc** ⇒ 无人报警。
+TRUNC_LT = '        _trunc = "（截断）" if _actual < _planned else ""\n'
+TRUNC_LE = '        _trunc = "（截断）" if _actual <= _planned else ""\n'
+
 MUT = [
     {"id": "M-D1", "name": "只把日志换回 {_planned}（保留 _actual 赋值）",
      "old": LOG_ACTUAL, "new": LOG_PLANNED, "expect": "RED"},
@@ -38,6 +60,10 @@ MUT = [
     {"id": "M-D3", "name": "场景退化：cap 足够大（不截断）⇒ 必须因场景断言失败而红",
      "old": SCENE, "new": SCENE_NOTRUNC, "expect": "RED",
      "file": "test"},
+    {"id": "M-D4", "name": "return 前 tasks_added += 1（计数器虚高，队列没多入队）",
+     "old": RETURN_STMT, "new": RETURN_BUMPED, "expect": "RED"},
+    {"id": "M-D5", "name": "_trunc 判据 < 退化成 <= （未截断却标截断）",
+     "old": TRUNC_LT, "new": TRUNC_LE, "expect": "RED"},
 ]
 
 

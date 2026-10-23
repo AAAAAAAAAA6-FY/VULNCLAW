@@ -104,12 +104,61 @@ def test_gate_unendorsed_without_proof_downgraded():
 
 
 def test_gate_staged_suspicious_blank_verdict_downgraded():
-    # 引擎裸模板：先被 _classify 拗成 suspicious 且非"真实漏洞" -> 收敛降级
+    # 引擎裸模板：先被 _classify 拗成 suspicious 且非"真实漏洞" -> 收敛进复核桶。
+    # 2026-10-18 口径调整：AI **缺席**（ai_verdict 为空）不等于"有理由怀疑"，
+    # 因此进 pending_review 桶但**保留原 severity**（不再把 Critical 压成 Info）；
+    # 落 verification_state="unbacked" 表明未被背书。明确存疑（ai_verdict 非空且含
+    # 存疑标记）的降级路径见 test_gate_unendorsed_without_proof_downgraded。
     f = _mk(ai_verdict="", verdict="suspicious", severity="Medium")
     o = _gate_apply([f])
     _apply_final_review_gate(o)
     assert o.findings[0]["verdict"] == "pending_review"
+    assert o.findings[0]["severity"] == "Medium"          # 影响面信息不被销毁
+    assert o.findings[0]["verification_state"] == "unbacked"
+    assert "original_severity" not in o.findings[0]        # 未发生改写
+
+
+def test_gate_ai_infra_failure_is_not_opinion():
+    """AI 基础设施故障（Bundle 解析失败/降级）不是"AI 表态存疑"，不得降级。
+
+    实测事故（standard 档 62 条）：49 条 ai_verdict 全是
+    "Bundle解析失败，采用规则结果"，按"非空即表态"处理会把原判 Critical 的
+    Struts2 OGNL 注入压成 Info —— 严重度第二次被抹平。
+    """
+    for marker in ("Bundle解析失败，采用规则结果", "LLM 降级，未背书",
+                   "模型不可用", "AI 调用超时", "解析失败"):
+        f = _mk(ai_verdict=marker, verdict="suspicious", severity="Critical",
+                type="Struts2 OGNL注入(数学回显)")
+        o = _gate_apply([f])
+        _apply_final_review_gate(o)
+        assert o.findings[0]["severity"] == "Critical", f"基础设施故障 {marker} 不得篡改严重度"
+        assert o.findings[0]["verdict"] == "pending_review", "仍须人工复核"
+        assert o.findings[0]["verification_state"] == "unbacked"
+
+
+def test_gate_ai_real_doubt_still_downgrades():
+    """反证：AI 真的说了存疑（不含故障标记）时，降级路径必须仍然有效。"""
+    f = _mk(ai_verdict="待人工复核：响应差异不显著", verdict="suspicious",
+            severity="High")
+    o = _gate_apply([f])
+    _apply_final_review_gate(o)
     assert o.findings[0]["severity"] == "Info"
+    assert o.findings[0]["verification_state"] == "downgraded_unbacked"
+
+
+def test_gate_ai_absent_keeps_critical_severity():
+    """真实扫描实证回归：.env 泄露原判 Critical，AI 缺席时不得被压成 Info。
+
+    事故链：AI_MODE=0 ⇒ ai_verdict 空 ⇒ 旧门把一切 suspicious 降 Info ⇒
+    报告 summary 出 critical=0/high=0，整份报告严重度分布失真。
+    """
+    f = _mk(ai_verdict="", verdict="suspicious", severity="Critical",
+            type="环境变量泄露: /.env")
+    o = _gate_apply([f])
+    _apply_final_review_gate(o)
+    assert o.findings[0]["severity"] == "Critical", "AI 缺席不得篡改严重度"
+    assert o.findings[0]["verdict"] == "pending_review", "但仍须人工复核"
+    assert o.findings[0]["verification_state"] == "unbacked"
 
 
 def test_gate_llm_degraded_verdict_downgraded():
@@ -140,6 +189,98 @@ def test_gate_empty_findings_noop():
     o = _gate_apply([])
     _apply_final_review_gate(o)
     assert o._pending_review == []
+
+
+# ------------------------------------- 生产者侧契约：背书标记谁负责写（2026-10-19）
+# 闸门只认 finding 上 ai_verdict 里的 "真实漏洞" 字面量（phases_verify.py:2605 的
+# `"真实漏洞" not in av`）与 _classify_finding_verdict（orchestrator.py:1300）。
+# 所以**任何**把 finding 判成 confirmed 的本地规则路径都必须把它写上去；只写
+# ai_result["verification_method"] 而漏写 finding 的背书 ⇒ 终稿闸门把它压回
+# pending_review（真扫实证 R4/R6：全量 pending、cross_confirmed=0、CP 0%）。
+_PHASES_VERIFY_PY = (
+    Path(__file__).resolve().parent.parent
+    / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_verify.py"
+)
+
+
+def _local_rule_confirm_sites():
+    """AST 找所有「local_rule 判定即确认」的赋值点 → (行号, 最近的 if 块)。"""
+    import ast
+
+    tree = ast.parse(_PHASES_VERIFY_PY.read_text(encoding="utf-8"))
+    parents = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parents[child] = node
+    sites = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+            continue
+        tgt = node.targets[0]
+        if not (
+            isinstance(tgt, ast.Subscript)
+            and isinstance(tgt.slice, ast.Constant)
+            and tgt.slice.value == "verification_method"
+            and "local_rule" in ast.unparse(node.value)
+        ):
+            continue
+        scope = parents.get(node)
+        while scope is not None and not isinstance(scope, ast.If):
+            scope = parents.get(scope)
+        sites.append((node.lineno, scope if scope is not None else node))
+    return sites
+
+
+def test_local_rule_confirm_records_finding_backing_marker():
+    """本地规则判 confirmed 的每条路径都必须把「真实漏洞」背书落到 finding 上。
+
+    反例（本测试钉的就是它）：主验证链 phases_verify.py:1673-1677 只写
+    ai_result["verification_method"]，不写 vuln["ai_verdict"] ⇒ 同一份「引擎证据
+    自洽」的判定在 A4.4 粗筛路径（:1958-1964）算背书、在主链不算。两条路径对同一
+    事实给两种记账，而判据侧（闸门 + orchestrator 分级）只看那一个字面量。
+    """
+    import ast
+
+    sites = _local_rule_confirm_sites()
+    assert len(sites) >= 2, f"local_rule 确认路径应 >=2（主链 + A4.4 粗筛），实得 {len(sites)}"
+    missing = []
+    for lineno, scope in sites:
+        wrote = False
+        for sub in ast.walk(scope):
+            if isinstance(sub, ast.Assign) and len(sub.targets) == 1:
+                tg = sub.targets[0]
+                if (
+                    isinstance(tg, ast.Subscript)
+                    and isinstance(tg.slice, ast.Constant)
+                    and tg.slice.value == "ai_verdict"
+                    and "真实漏洞" in ast.unparse(sub.value)
+                ):
+                    wrote = True
+                    break
+        if not wrote:
+            missing.append(lineno)
+    assert not missing, (
+        f"这些 local_rule 确认路径没给 finding 写「真实漏洞」背书 (行号 {missing})："
+        "终稿闸门 phases_verify.py:2605 与 _classify_finding_verdict"
+        "(orchestrator.py:1300) 只认该字面量 ⇒ 该 finding 被压回 pending_review"
+    )
+
+
+def test_engine_backed_local_rule_finding_survives_final_gate():
+    """端到端契约：主链本地规则确认后的 finding 形态必须过闸、且不被降级。"""
+    f = _mk(
+        ai_verdict="真实漏洞（本地规则确认：engine_hard_flag）",
+        verdict="suspicious",
+        severity="High",
+        confidence="高",
+        cmd_exec=True,
+        type="命令注入（引擎结构化标志）",
+    )
+    o = _gate_apply([f])
+    _apply_final_review_gate(o)
+    assert o.findings[0]["verdict"] != "pending_review", "引擎证据自洽的 High 不得被压回复核桶"
+    assert o._pending_review == []
+    assert o.findings[0]["severity"] == "High", "背书 finding 不得被降 Info"
 
 
 # ---------------------------------------------------- 交叉验证：弃权 vs 反对票

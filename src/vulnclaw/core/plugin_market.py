@@ -10,6 +10,52 @@
 动态导入 entry 模块 → 注册钩子到 PluginManager。
 
 配置项：core/settings.py 增加 PLUGIN_MARKET_REPO（默认 vulnclaw/plugins）。
+
+------------------------------------------------------------------
+插件事件载荷契约 v1（CONTRACT_VERSION = 1，2026-10-15 冻结）
+------------------------------------------------------------------
+在此之前 `**payload` 的字段/类型全仓没有任何约定（`PluginManager` 旧 docstring
+自陈「载荷契约未定义」）。本节是**唯一权威定义**；扫描链路的三个锚点（插入后）
+与所有守卫都以此为准。
+
+三个事件（事件名即 `plugin_manifest.yaml` 的 `hooks:` 键名）：
+
+``on_scan_start`` —— 扫描开始（recon 之前）::
+
+    target:          str    # 原样 self.target，未规范化
+    profile:         str    # 扫描档位名，空串 = 未选档
+    engine_count:    int    # len(self.engines)
+    scan_started_at: str    # "%Y-%m-%d %H:%M:%S"，与 report["scan_time"] 同格式
+
+``on_vuln_found`` —— 命中并**已入库**一条 finding（同步上下文，见下方桥接）::
+
+    target:          str
+    finding:         dict   # **浅拷贝**（dict(finding)），插件不得改动主链路对象
+
+``on_scan_end`` —— 收尾（report 生成之后、return 之前）::
+
+    target:          str
+    findings_count:  int
+    elapsed_seconds: float
+    complete:        bool   # coverage verdict 的 complete，取不到则 False
+
+契约纪律（改动前先读）：
+  1. **只允许上述键**。新增键 = 破坏性变更，必须同批把 ``CONTRACT_VERSION`` +1
+     并同步 ``tests/test_plugin_market.py`` 里的契约守卫。
+  2. 载荷值必须**可 JSON 序列化**（插件常要落盘/转发）。
+  3. 插件**不得**改动 ``finding``：主链路传浅拷贝。
+  4. 事件是**通知**，不是拦截点：钩子返回值一律忽略，插件无法否决 finding，
+     也无法改变扫描流程。
+  5. 派发**永远 fail-open**：任何插件异常只 warning，绝不影响扫描
+     （见 ``PluginManager.dispatch_hook``）。
+
+派发入口（模块级两个函数，按上下文选；二者都是唯一出口，不要直接建
+``PluginManager`` 实例去调 ``dispatch_hook``）：
+  · 已处于 async 上下文 → ``await dispatch_plugin_event(event, **payload)``
+  · 处于同步上下文（如 ``orchestrator._add_finding``） →
+    ``dispatch_plugin_event_sync(event, **payload)``
+    该桥接只在**已有运行中的事件循环**时 ``create_task``，否则记一条 debug 并跳过
+    —— 绝不 ``asyncio.run()``（会炸在运行中的循环上），也绝不为插件阻塞扫描。
 """
 import hashlib
 import json
@@ -27,6 +73,37 @@ from vulnclaw.core.settings import settings
 
 # --- 常量 ---
 GITHUB_API = "https://api.github.com/repos/{repo}/releases"
+
+# 插件事件载荷契约版本（见模块 docstring「插件事件载荷契约 v1」）。
+# 新增/删除载荷键 = 破坏性变更 ⇒ 必须 +1。
+CONTRACT_VERSION = 1
+
+# 三个已定义的事件名（顺序即扫描链路上的调用顺序：起扫 → 命中 → 收尾）。
+PLUGIN_EVENTS = ("on_scan_start", "on_vuln_found", "on_scan_end")
+
+# 契约 v1 的**可执行副本**（模块 docstring 是权威描述，这里是同一份契约的机器可读形式）。
+# 守卫测试直接对它断言；派发路径在有插件时也用它做 warning-only 自检。
+EVENT_PAYLOAD_V1: Dict[str, Dict[str, type]] = {
+    "on_scan_start": {
+        "target": str,
+        "profile": str,
+        "engine_count": int,
+        "scan_started_at": str,
+    },
+    "on_vuln_found": {
+        "target": str,
+        "finding": dict,
+    },
+    "on_scan_end": {
+        "target": str,
+        "findings_count": int,
+        "elapsed_seconds": float,
+        "complete": bool,
+    },
+}
+
+# 契约违规事件只 warning 一次的标记（避免每条 finding 都刷屏）
+_CONTRACT_WARNED: list = []
 
 
 # --- 异常类 ---
@@ -83,8 +160,23 @@ _SIGNATURE_WARNED: list = []
 class PluginManager:
     """已安装插件的钩子注册中心。
 
-    钩子事件：on_scan_start / on_vuln_found / on_scan_end。
-    引擎在对应时机调用 dispatch_hook(event_name, **payload)。
+    ⚠️ 2026-10-14 状态更正（原文写「引擎在对应时机调用 dispatch_hook(...)」——
+    这句**当时是假的**，属「文档承诺 > 实现」）；2026-10-15 接线后更新如下：
+
+      · **注册侧已接线**：`_register_plugin_hooks()` 在 install 时被调用（本文件
+        `install_plugin` 的第 7 步），插件钩子确实会进 `self._hooks`。
+      · **派发侧（本文件部分）已接线**：三事件由 `plugin_market.dispatch_plugin_event()`
+        / `dispatch_plugin_event_sync()` 统一出口派发，载荷契约 v1 与派发行为均由
+        `tests/test_plugin_market.py` 的守卫钉住（注册假插件 → 真派发三事件）。
+        模块级函数是**唯一**派发入口 ⇒ 新增锚点请复用它，不要直接调
+        `dispatch_hook`，否则 `has_hooks()` 的零成本短路会被绕过。
+      · **扫描链路上的 3 个调用锚点尚未插入**（如实登记，勿再写成已接线）：
+        锚点位于 `ai/v100/orchestrator.py`（起扫 / `_add_finding` / 收尾 return 前），
+        该文件 2026-10-15 属另一 agent 的编辑范围，本次未改动。补丁文本见
+        `_runtime_cache/verify/acc/WIRING_DONE.md`。⇒ **当前状态：能力可用、锚点待插**，
+        在锚点插入前扫描过程中不会真的产生事件（`has_hooks()` 为假，派发为零成本空操作）。
+      · **载荷契约已冻结为 v1**：见模块 docstring「插件事件载荷契约 v1」
+        （`CONTRACT_VERSION = 1`）。此前该契约全仓不存在，是本次接线时定义的。
     """
 
     def __init__(self):
@@ -127,6 +219,14 @@ class PluginManager:
     def list_registered(self) -> List[str]:
         return list(self._installed.keys())
 
+    def has_hooks(self, event_name: str) -> bool:
+        """该事件是否已有插件注册。
+
+        派发侧用它做**零成本短路**（`on_vuln_found` 在热路径上，每条 finding 都会调），
+        同时避免读 `_hooks` 私有属性 —— 插件生态未启用时派发退化为一次 dict 查询。
+        """
+        return bool(self._hooks.get(event_name))
+
 
 # --- 全局单例 ---
 _plugin_manager: Optional[PluginManager] = None
@@ -137,6 +237,78 @@ def get_plugin_manager() -> PluginManager:
     if _plugin_manager is None:
         _plugin_manager = PluginManager()
     return _plugin_manager
+
+
+# --- 事件派发（唯一入口；契约见模块 docstring「插件事件载荷契约 v1」） ---
+
+def _warn_contract_once(event_name: str, payload: Dict[str, Any]) -> None:
+    """契约自检：缺键/类型不符只 warning 一次，**绝不**拦派发。
+
+    这是给「锚点写错字段名」这类接线事故留的线索：静默传错键会让插件永远收到
+    空值，正是本项目「不静默失能」纪律要防的形态。
+    """
+    expected = EVENT_PAYLOAD_V1.get(event_name)
+    if not expected:
+        return
+    problems = [k for k in expected if k not in payload]
+    problems += [
+        f"{k}={type(payload[k]).__name__}（期望 {t.__name__}）"
+        for k, t in expected.items()
+        if k in payload and not isinstance(payload[k], t)
+    ]
+    if problems and not _CONTRACT_WARNED:
+        _CONTRACT_WARNED.append(True)
+        logger.warning(
+            f"   [plugin_market] ⚠️ 事件 {event_name} 载荷偏离契约 v{CONTRACT_VERSION}（仅告警，"
+            f"不影响派发）: {problems}"
+        )
+
+
+async def dispatch_plugin_event(event_name: str, **payload: Any) -> None:
+    """**async 上下文**的派发入口（fail-open）。
+
+    与 `PluginManager.dispatch_hook` 的区别：多了 `has_hooks()` 零成本短路与契约告警。
+    无插件注册时是一次 dict 查询后立即返回。
+    """
+    try:
+        pm = get_plugin_manager()
+        if not pm.has_hooks(event_name):
+            return
+        _warn_contract_once(event_name, payload)
+        await pm.dispatch_hook(event_name, **payload)
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        logger.debug(f"   [plugin_market] 事件 {event_name} 派发失败（忽略）: {exc}")
+
+
+def dispatch_plugin_event_sync(event_name: str, **payload: Any) -> None:
+    """**同步上下文**的派发入口（fail-open，不阻塞、不抛错）。
+
+    用于扫描链路上的同步函数（典型：`orchestrator._add_finding`）。语义：
+      · 无插件注册 → 立即返回（零成本）；
+      · 有运行中的事件循环 → `loop.create_task(...)` 异步派发，**不等待**；
+      · **没有**运行中的事件循环 → 记一条 debug 并跳过。
+
+    为什么不 `asyncio.run()`：`asyncio.run()` 在已有运行循环的线程里会抛
+    `RuntimeError`，把它塞进扫描热路径等于给自己埋雷。插件是增强项，
+    「没有循环就拿不到事件」是明确且可接受的降级——绝不为了插件阻塞或改写主流程。
+    """
+    import asyncio
+
+    try:
+        pm = get_plugin_manager()
+        if not pm.has_hooks(event_name):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            logger.debug(
+                f"   [plugin_market] 事件 {event_name} 无运行中的事件循环，跳过派发（不影响扫描）"
+            )
+            return
+        _warn_contract_once(event_name, payload)
+        loop.create_task(pm.dispatch_hook(event_name, **payload))
+    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        logger.debug(f"   [plugin_market] 事件 {event_name} 派发失败（忽略）: {exc}")
 
 
 # --- manifest 读写（测试可 patch 的函数名） ---
@@ -209,9 +381,24 @@ def _verify_sha256(zip_path: str, expected_sha256: str) -> bool:
 
     Returns:
         True 表示校验通过，False 表示不匹配。
+
+    ⚠️ 2026-10-15 安全姿态（**显式 opt-out，不是 fail-closed**）：
+    期望值为空时本函数**仍然放行**（返回 True），因为期望值与被校验文件来自
+    **同一个 API 响应**（`list_available_plugins` 的 `digest` 字段，`:385`
+    `"sha256": asset.get("digest", "")`），GitHub 老 release 上该字段确为空 ⇒
+    收紧为 False 会让所有无 digest 的 release 装不上（`tests/test_sprint1.py:464`
+    已把「空期望值 → True」钉为既有语义）。
+
+    ⇒ 因此本仓库的立场是：**无 digest = 未做完整性校验，属于调用方显式接受的风险**，
+    但绝不静默——日志级别已从 `debug`（默认不可见）升为 `warning`，且该事实会经
+    `install_plugin` 的返回值 `"verified"` 键向上透露，使运维可审计。
+    真正的收紧（要求 digest）需要新配置键，属产品决策，见 `docs/SUPPLY_CHAIN.md:136`。
     """
     if not expected_sha256:
-        logger.debug("   [plugin_market] 无 SHA256 期望值，跳过校验")
+        logger.warning(
+            "   [plugin_market] ⚠️ 上游未提供 SHA256 digest，本次安装**未做完整性校验**"
+            "（显式 opt-out，非 fail-closed）"
+        )
         return True
     h = hashlib.sha256()
     with open(zip_path, "rb") as f:
@@ -227,13 +414,20 @@ def _verify_sha256(zip_path: str, expected_sha256: str) -> bool:
 
 
 def _check_local_plugin_signature(plugin_name: str, entry_path: Path) -> bool:
-    """本地加载型插件的签名清单校验（fail-closed）。
+    """本地加载型插件的签名清单校验（**仅 1/5 路径 fail-closed**）。
 
     清单 ``<plugins_dir>/plugin_signatures.json`` 形如 {"<name>": "<sha256>"}：
       - 存在且含该插件 → 哈希不匹配直接拒绝加载（记 error）；匹配则放行。
       - 存在但不含该插件 → warning 并继续（兼容旧插件）。
       - 缺失 → 一次性 warning（提示可生成清单）并继续。
     返回 True 表示放行；fail-closed 时抛出 PluginLoadError。
+
+    ⚠️ 2026-10-15 措辞更正：本函数旧 docstring 首行写「（fail-closed）」，
+    但实测 **5 条路径里只有 1 条真 fail-closed**（`plugin_signatures.json` 存在、
+    含该插件、且签名非空时的哈希不匹配）；其余 4 条（清单缺失 / JSON 解析失败 /
+    插件不在清单 / 签名为空）都是 warning 后**放行**。此前
+    `docs/records/PROJECT_RECORD.md:204` 的「SHA256 fail-closed」属过度声明，
+    已按实现更正。真正的签名信任根设计见 `docs/SUPPLY_CHAIN.md:108-114`（草案）。
     """
     sig_path = _get_signature_manifest_path()
     if not sig_path.exists():
@@ -385,7 +579,12 @@ def install_plugin(name: str, version: str = "latest") -> Dict:
     流程：检查已安装 → 拉取列表 → 下载 zip → 校验 SHA256 → 解压 → 读取 manifest → 注册钩子。
 
     Returns:
-        {"success": bool, "path": str|None, "error": str|None}
+        {"success": bool, "path": str|None, "error": str|None, "verified": bool|None}
+
+        ``verified``（2026-10-15 新增键，向后兼容）是该插件包是否**真的**做过
+        SHA256 完整性校验：上游未提供 digest 时为 False（见 `_verify_sha256`
+        的显式 opt-out 说明）；已安装早退时无从得知，为 None。
+        新增此键的目的：让「装了个没校验的插件」对调用方**可见**，而不是只留在日志里。
 
     Raises:
         PluginNotFoundError: 插件在远程列表中不存在。
@@ -402,6 +601,8 @@ def install_plugin(name: str, version: str = "latest") -> Dict:
             "success": True,
             "path": plugins_dict[name]["path"],
             "error": "already_installed",
+            # 已安装早退：未重新下载 ⇒ 无从得知本次是否校验过，如实给 None
+            "verified": None,
         }
 
     # 2. 拉取列表找到下载地址
@@ -423,13 +624,19 @@ def install_plugin(name: str, version: str = "latest") -> Dict:
     _download_plugin_zip(target["download_url"], zip_path)
 
     # 4. 校验 SHA256
-    if not _verify_sha256(zip_path, target.get("sha256", "")):
+    # 2026-10-15：`verified` 直接取自上游响应里 digest 是否存在，**不从
+    # `_verify_sha256` 的返回值推断** —— 后者在“无 digest”时也返回 True（显式
+    # opt-out），不能用来表达“已校验”。这样即使测试 patch 了 `_verify_sha256`
+    # 也不影响该键的语义。
+    expected_sha256 = str(target.get("sha256") or "")
+    if not _verify_sha256(zip_path, expected_sha256):
         if os.path.exists(zip_path):
             os.unlink(zip_path)
         shutil.rmtree(plugin_dir, ignore_errors=True)
         raise ChecksumMismatchError(
             f"SHA256 校验失败: 插件={name} 期望={target.get('sha256', '')}"
         )
+    verified = bool(expected_sha256)
 
     # 5. 解压
     _extract_plugin(zip_path, plugin_dir)
@@ -456,7 +663,7 @@ def install_plugin(name: str, version: str = "latest") -> Dict:
     }
     _save_installed_manifest(manifest)
     logger.info(f"📦 插件 {name} 安装成功: {plugin_dir}")
-    return {"success": True, "path": str(plugin_dir), "error": None}
+    return {"success": True, "path": str(plugin_dir), "error": None, "verified": verified}
 
 
 def list_installed_plugins() -> List[Dict]:

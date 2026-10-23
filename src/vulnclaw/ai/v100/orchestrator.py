@@ -14,9 +14,12 @@ from urllib.parse import urlparse
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.context import get_scan_context
 from vulnclaw.core.settings import settings
-from vulnclaw.core.utils import async_get, vuln_category, restore_original_url
+from vulnclaw.core.utils import (
+    async_get, vuln_category, restore_original_url, attach_post_exploit_playbook,
+)
 from vulnclaw.core.scanner import _load_engines
 from vulnclaw.core.oob_channel import reset_oob_breaker
+from vulnclaw.core.plugin_market import dispatch_plugin_event, dispatch_plugin_event_sync
 from vulnclaw.core.auth.session_manager import get_session_manager
 from vulnclaw.ai.core import get_llm_client, get_memory
 from vulnclaw.ai.burp import get_burp_controller, get_burp_client
@@ -59,6 +62,60 @@ def _norm_evidence(ev: str) -> str:
     s = re.sub(r":\d{2,5}", ":<port>", s)
     s = re.sub(r"[a-z0-9]{10,}\.(oast|oob|burpcollaborator|interactsh)", "<oob>", s)
     return s.strip()
+
+
+def _negative_endpoint_hit(url: str, neg_entries: list) -> bool:
+    """判断 finding 的 url 是否**真正命中**负样本端点清单（2026-10-20 修缺陷 1）。
+
+    为什么不用子串匹配：旧实现是 ``any(n in _url for n in _neg)`` —— **子串**判定，
+    负样本 ``/safe`` 会把 ``/safety``、``/safe-mode``、``/unsafe``，以及参数值里含
+    ``/safe``（如 ``/api?next=/safe``）的**真漏洞**一并吞掉：误伤面远大于收益，
+    且被吞的恰恰是"看起来像 safe"的路径 —— 正是审计人员最该看的那些。
+
+    口径（与 scripts/local_lab.py 的 GT 对齐：``/safe``、``/safe-escaped?q=``、``/safe-param?id=1``）：
+      · path **完全相等**（去末尾 ``/`` 归一），绝不做子串；
+      · 条目不含 ``?`` ⇒ 只比 path；
+      · 条目含 ``?``（如 ``/safe-escaped?q=``）⇒ path 相等 **且** 条目 query 里的
+        每个 ``k=v`` 都在被测 url 的 query 里；``v`` 为空串表示"该参数存在即可，值任意"。
+    解析异常返回 False —— 解析失败绝不能变成"把 finding 丢掉"的理由（宁可留噪声，不可吞真漏洞）。
+    """
+    try:
+        from urllib.parse import parse_qsl, urlsplit
+
+        def _norm_path(u: str) -> str:
+            _p = urlsplit(u).path or "/"
+            if len(_p) > 1:
+                _p = _p.rstrip("/") or "/"
+            return _p
+
+        _path = _norm_path(url)
+        _qs = {}
+        for _k, _v in parse_qsl(urlsplit(url).query, keep_blank_values=True):
+            _qs.setdefault(_k, set()).add(_v)
+
+        for _e in (neg_entries or []):
+            _entry = str(_e or "").strip()
+            if not _entry:
+                continue
+            if "?" in _entry:
+                _ep, _eq = _entry.split("?", 1)
+                if _norm_path(_ep) != _path:
+                    continue
+                _hit = True
+                for _k, _v in parse_qsl(_eq, keep_blank_values=True):
+                    if _k not in _qs:
+                        _hit = False
+                        break
+                    if _v and _v not in _qs[_k]:
+                        _hit = False
+                        break
+                if _hit:
+                    return True
+            elif _norm_path(_entry) == _path:
+                return True
+        return False
+    except Exception:  # noqa: BLE001 - 解析失败不得导致 finding 被丢
+        return False
 
 
 def finding_dedup_key(finding: Dict) -> Tuple[str, str, str, str]:
@@ -132,6 +189,12 @@ def build_multi_role_sessions(session_mgr, role_tokens: Dict[str, Dict], domain:
     return count
 
 
+# 2026-10-17: funnel ledger path override. Production keeps the historical
+# relative path; tests point it at a temp dir so pytest runs stop polluting
+# the real metrics ledger (measured: 1766 of 1778 lines were pytest artifacts,
+# which made every did-my-change-help question unanswerable).
+FUNNEL_LEDGER_PATH = ""
+
 class V100Orchestrator(FindingEvidenceMixin):
     """v100 facade coordinating the scan phases."""
     _safe_params = {
@@ -151,9 +214,13 @@ class V100Orchestrator(FindingEvidenceMixin):
         self.context = get_scan_context()
         self.shared_knowledge = self._ensure_shared_knowledge()
         self._normal_responses_lock = asyncio.Lock()
-        self._normal_responses: Dict[str, Dict] = {}
+        # 2026-10-20：真实值是 `(status, text, headers)` 三元组（2026-09-19 契约归一），
+        # 原注解 Dict[str, Dict] 从没对上过，误导所有读代码的人。
+        self._normal_responses: Dict[str, Tuple[int, str, Any]] = {}
         # 2026-09-21：基线时间戳（供 TTL 老化 + 坏基线自愈）。见 NORMAL_BASELINE_TTL_S。
         self._normal_responses_ts: Dict[str, float] = {}
+        # 2026-10-20（D2）：坏基线**负缓存**，只存时间戳不存响应体。见 NORMAL_BASELINE_UNUSABLE_TTL_S。
+        self._normal_responses_unusable: Dict[str, float] = {}
         self._max_normal_responses = 500
         # 优化5: 基线响应 single-flight（同一 URL 的并发任务只发一次 baseline GET）
         self._normal_resp_inflight: Dict[str, Any] = {}
@@ -198,6 +265,8 @@ class V100Orchestrator(FindingEvidenceMixin):
         self._model_pool = self._get_model_pool()
         self._ai_enabled = bool(self._model_pool)
         self._model_index = 0
+        # C3 降档幂等标志（2026-10-16）：成本熔断降档只允许发生一次，防反复改池。
+        self._cost_degrade_applied = False
         self._model_lock = asyncio.Lock()
         self._model_stats = {m: 0 for m in self._model_pool}
         self._model_failures = {m: 0 for m in self._model_pool}
@@ -222,6 +291,10 @@ class V100Orchestrator(FindingEvidenceMixin):
         self._stream_stopped = False
         # 已流过增量 verify 或被放入批量队列的条目指纹（去重 key）。
         # 去重 key 与 _verify_all_findings 中最终入 findings 的保持一致。
+        # 有界重验计数（Fix-3b）：Fix-3a 让「AI 未表态/降级」的条目不写 touched 以便重验，
+        # 但 LLM 长期不可用时降级恒真 ⇒ 同一批被反复捞出（2026-10-20 R12：5 个唯一 finding 验了 817 次、空转 36 分钟）。
+        # 这里按去重 key 累计重验次数，达到 settings.stream_verify_max_recheck 即强制写回 touched 并打 WARNING。
+        self._stream_recheck_counts: Dict[tuple, int] = {}
         self._stream_touched_keys: Set[tuple] = set()
         self._stream_processed_count = 0
         self._stream_batches = 0
@@ -960,6 +1033,22 @@ class V100Orchestrator(FindingEvidenceMixin):
     def _init_multi_role(self):
         try:
             session_mgr = get_session_manager()
+            # 2026-10-15（P0-②）：先装载「角色 Cookie 文件」多账号。
+            #   病灶：`instruction_auth._save_cookie` 把第 2..N 个账号落盘成
+            #   `cookies/{domain}@{role}.json`（其 docstring 明写「供多角色越权测试引用」），
+            #   但**全仓没有任何读取方** ⇒ 这些文件只写不读；用户按文档手工放
+            #   `{domain}@admin.json` 也完全不生效。同时 `build_multi_role_sessions`
+            #   （本模块 :91）零生产调用点，而它正是为补本方法"只建单会话"的缺口而写。
+            #   必须放在 burp/浏览器分支**之前**：那两个分支命中即 `return`，
+            #   放后面会让"有浏览器 Cookie 时角色文件被整段跳过"。
+            #   `--instruction` 场景不受影响（`_register_role_sessions` 已写 `ins:*` 角色，
+            #   实测与这里共用同一个 session_manager 单例）。
+            try:
+                _roles_loaded = self._load_role_cookie_files(session_mgr)
+                if _roles_loaded:
+                    logger.info(f"👥 多角色会话已装载 {_roles_loaded} 个（cookies 目录 @role 文件）")
+            except Exception:  # noqa: BLE001 - 多角色装载失败不得阻断既有单会话流程
+                audit_suppressed()
             if self.burp_available:
                 target_domain = urlparse(self.target).netloc
                 count = session_mgr.load_from_burp_plugin(target_domain=target_domain)
@@ -977,6 +1066,52 @@ class V100Orchestrator(FindingEvidenceMixin):
             logger.info("ℹ️ 未检测到多角色会话，IDOR检测将跳过")
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
+
+    def _load_role_cookie_files(self, session_mgr) -> int:
+        """从 `cookies/{domain}@{role}.json` 装载多角色会话（P0-②）。
+
+        与 `core/auth/instruction_auth.py::_save_cookie` 的落盘布局严格对齐：
+          `{domain}.json`         → 主账号（由既有浏览器/Burp 分支处理，本方法**跳过**）
+          `{domain}@{role}.json`  → 第 2..N 个角色（本方法装载）
+
+        返回新装载的角色数（目录里没有匹配文件 ⇒ 0，调用方据此保持既有单会话语义）。
+        设计要点：
+          * 只读、无副作用：找不到/解析失败的文件逐个跳过，绝不抛给调用方；
+          * 复用 `build_multi_role_sessions`（它已解决 aiohttp 头快照问题，
+            用 `extra_headers` 确保 Authorization 真的进会话默认头）；
+          * 文件名里的 role 片段直接作为角色名（与 `_role_suffix` 的 `@<role>` 一致）。
+        """
+        import json
+
+        from vulnclaw.core.auth.instruction_auth import COOKIE_DIR
+
+        domain = (urlparse(self.target).netloc or "").split("@")[-1].split(":")[0]
+        if domain.startswith("www."):
+            domain = domain[4:]
+        if not domain:
+            return 0
+        role_tokens: Dict[str, Dict] = {}
+        for path in sorted(COOKIE_DIR.glob(f"{domain}@*.json")):
+            role = path.stem.split("@", 1)[1] if "@" in path.stem else ""
+            if not role:
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001 - 单个坏文件跳过，不影响其余角色
+                logger.debug(f"[多角色] Cookie 文件解析失败，跳过: {path.name}")
+                continue
+            if not isinstance(data, dict):
+                continue
+            cookies = data.get(domain)
+            if not isinstance(cookies, dict):
+                # 兼容 `{domain: {...}}` 之外的平铺形态：取第一个 dict 值
+                cookies = next((v for v in data.values() if isinstance(v, dict)), None)
+            if not isinstance(cookies, dict) or not cookies:
+                continue
+            role_tokens[role] = {"cookie": cookies}
+        if not role_tokens:
+            return 0
+        return build_multi_role_sessions(session_mgr, role_tokens, domain=domain)
 
     def _finding_verify_key(self, finding: Dict) -> tuple:
         """去重 key：与 _verify_all_findings / _add_finding 口径一致。"""
@@ -1176,8 +1311,20 @@ class V100Orchestrator(FindingEvidenceMixin):
             raise
         finally:
             async with self._pending_verify_lock:
-                if _batch_ok:
+                # Fix-3a：AI 未表态/降级（_ai_degraded）或验证异常的批次不算「已验证过」，
+                # 不写 touched —— 否则收尾阶段会被 touched 过滤掉 ⇒ 永远不再重验（静默空转）。
+                _recheck_needed = any(
+                    bool(v.get("_ai_degraded")) or bool(v.get("_verify_failed"))
+                    for v in batch
+                )
+                if _batch_ok and not _recheck_needed:
                     self._stream_touched_keys |= batch_keys
+                    # 本批已正常走完（无降级/无异常）⇒ 清掉重验计数，后续若再降级从 0 重新计。
+                    self._stream_reset_recheck_counts(batch_keys)
+                elif _batch_ok and _recheck_needed:
+                    # Fix-3b：降级批次**有界**重验 —— 达到上界即强制写回 touched，
+                    # 否则 LLM 长期不可用时同一批会被反复捞出（2026-10-20 R12：空转 36 分钟 / 817 次重验）。
+                    self._stream_apply_recheck_bound(batch_keys)
                 # 合并回：保留原始 pending 的顺序（因为我们不会从中删 touched，只是为了未来 debug 完整）。
                 # 注意：_verify_all_findings 内部不会清空 _pending_verify，因此这里简单 restore 即可。
                 # 关键修复（漏检根因）：验证期间 phases_executor 会无锁 append 新 finding 到
@@ -1195,6 +1342,56 @@ class V100Orchestrator(FindingEvidenceMixin):
                 # 验证批次处理完毕，摘取补偿清零（进度行恢复正常口径）
                 self._verify_inflight = 0
 
+
+    # -------------------------------------------------------------------------
+    # 有界重验（Fix-3b）—— 见 docs/records/incidents/2026-10-20-stream-verify-recheck-loop.md
+    # -------------------------------------------------------------------------
+    @staticmethod
+    def _stream_max_recheck() -> int:
+        """单条 finding 允许的重验次数上限（默认 3，<=0 时回落到 3，避免配置写 0 变成"一次都不重验"）。"""
+        try:
+            _n = int(settings.stream_verify_max_recheck)
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            _n = 3
+        return _n if _n > 0 else 3
+
+    def _stream_reset_recheck_counts(self, keys: Set[tuple]) -> None:
+        """批次正常完成（无降级）后清零重验计数。"""
+        counts = getattr(self, "_stream_recheck_counts", None)
+        if not counts:
+            return
+        for k in keys:
+            counts.pop(k, None)
+
+    def _stream_apply_recheck_bound(self, keys: Set[tuple]) -> None:
+        """降级批次的**有界**重验：达到上界的 key 强制写回 touched 并打 WARNING。
+
+        Fix-3a（不写 touched 以便重验）修的是真缺陷，但 LLM 长时间不可用时 `_ai_degraded` 恒真，
+        touched 永不回写 ⇒ 同一批 finding 被每一轮 flush 反复捞出：2026-10-20 R12 standard 实测
+        verify 空转 36 分钟，去重后仅 5 个唯一 finding 却被验证 817 次。本方法给重验加硬上界，
+        并把"放弃重验"**明写日志**（不静默）。
+        """
+        counts = getattr(self, "_stream_recheck_counts", None)
+        if counts is None:
+            counts = {}
+            self._stream_recheck_counts = counts
+        _max = self._stream_max_recheck()
+        exhausted: List[tuple] = []
+        for k in keys:
+            counts[k] = int(counts.get(k, 0)) + 1
+            if counts[k] >= _max:
+                exhausted.append(k)
+        if not exhausted:
+            return
+        self._stream_touched_keys |= set(exhausted)
+        for k in exhausted:
+            counts.pop(k, None)
+        logger.warning(
+            "⚠️ [StreamVerify] 重验达上限 %s 次，放弃继续重验 %s 个 finding（AI 持续降级/异常，如 AI 恢复需重新扫描）：%s",
+            _max,
+            len(exhausted),
+            sorted(str(k) for k in exhausted)[:5],
+        )
 
     @staticmethod
     def _classify_finding_verdict(finding: Dict) -> str:
@@ -1366,7 +1563,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             f["target"] = str(getattr(self, "target", "") or "")
             f["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
             try:
-                _p = _os.path.join("_runtime_cache", "metrics", "finding_funnel.jsonl")
+                _p = FUNNEL_LEDGER_PATH or _os.path.join("_runtime_cache", "metrics", "finding_funnel.jsonl")
                 _os.makedirs(_os.path.dirname(_p), exist_ok=True)
                 with open(_p, "a", encoding="utf-8") as _w:
                     _w.write(_json.dumps(f, ensure_ascii=False) + "\n")
@@ -1386,6 +1583,13 @@ class V100Orchestrator(FindingEvidenceMixin):
                     "账本: _runtime_cache/metrics/finding_funnel.jsonl）", _gap,
                 )
         except Exception:  # noqa: BLE001 - 账本绝不阻断出报告
+            pass
+
+        try:
+            from vulnclaw.core.coverage import confirmation_efficiency, confirmation_funnel_summary
+            self._confirmation_funnel = confirmation_funnel_summary()
+            self._confirmation_efficiency = confirmation_efficiency()
+        except Exception:  # noqa: BLE001 - 插桩绝不影响出报告
             pass
 
     async def _confirm_oob_pending(self, wait_s: Optional[float] = None) -> Dict[str, int]:
@@ -1492,11 +1696,25 @@ class V100Orchestrator(FindingEvidenceMixin):
         self._restore_finding_url(finding)
         # 第2点：已知负样本端点拦截（2026-09-06）。命中 negative_endpoints 的 url
         # 在落库前判误报丢弃，避免 /safe 类已知安全端点污染报告（验证层补拦截）。
+        # 2026-10-20 修两个缺陷：①旧判定是**子串**（/safe 误伤 /safety、/safe-mode、/unsafe、
+        #   参数值含 /safe 的真漏洞）⇒ 改为 _negative_endpoint_hit 的 path 精确比对；
+        #   ②旧逻辑**无条件丢弃**，连 Critical 都只留一行 INFO ⇒ 强证据改为保留并打
+        #   negative_endpoint_anomaly 标记 + WARNING（静默吞 Critical 才是最危险的自欺）。
         _neg = [x.strip() for x in (settings.negative_endpoints or "").split(",") if x.strip()]
-        if _neg:
-            _url = str(finding.get("url", ""))
-            if any(n in _url for n in _neg):
-                logger.info(f"   [负样本] {finding.get('type')} @ {_url} 命中负样本清单，判误报丢弃")
+        if _neg and _negative_endpoint_hit(str(finding.get("url", "")), _neg):
+            _sev = str(finding.get("severity") or "").strip().lower()
+            _strong = bool(finding.get("confirmed")) or _sev in ("critical", "high", "medium")
+            if _strong:
+                # 强证据落在负样本端点上：这要么是真漏洞（负样本清单过期），要么是误报，
+                # 但无论哪种都必须**让人看见**，不能静默吞掉。
+                finding["negative_endpoint_anomaly"] = True
+                logger.warning(f"   ⚠️ [负样本异常] 强证据命中负样本端点：{finding.get('type')} sev={finding.get('severity')} @ {finding.get('url')} ⇒ 保留并标记待复核")
+            else:
+                logger.info(f"   [负样本] {finding.get('type')} @ {finding.get('url')} 命中负样本端点（弱证据），丢弃")
+                try:
+                    self._funnel_bump("dropped", 1, "negative_endpoint")
+                except Exception:  # noqa: BLE001 - 记账绝不阻断扫描
+                    pass
                 return
         try:
             finding["verdict"] = self._classify_finding_verdict(finding)
@@ -1579,6 +1797,119 @@ class V100Orchestrator(FindingEvidenceMixin):
                 )
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
+            # 插件事件 #2（契约 v1，锚点②）：finding 入库后通知插件。
+            # 只在真正新增（未命中判重）时派发，避免重复事件；传浅拷贝，插件不得改动主链路对象。
+            dispatch_plugin_event_sync(
+                "on_vuln_found",
+                target=str(getattr(self, "target", "") or ""),
+                finding=dict(finding),
+            )
+            # ============================================================
+            # 2026-10-18（第 3 阶段）：finding 落地 -> 唤醒关联能力（事件驱动能力图）
+            # ------------------------------------------------------------
+            # 位置说明：**只在真正新增**（未命中判重）的分支里触发 —— 与上面
+            # on_vuln_found 插件事件同一口径。重复落地的 finding 由外层
+            # 证据合并 / 四元组判重先行拦下，故不会二次唤醒（"同一 finding 触发两次
+            # 只投递一次"首先在**这一层**成立；触发器内部还有第二道双键去重）。
+            # 关掉方式：CAPABILITY_TRIGGER_ENABLED=false（默认开，依据见 settings 注释）；
+            # 本方法内部另有异常守卫，任何失败都不影响 finding 入库。
+            # ============================================================
+            self._trigger_capabilities_for_finding(finding)
+
+            # ============================================================
+            # 2026-10-19（第 4 阶段）：finding 落地 -> 附加后渗透行动卡
+            # ------------------------------------------------------------
+            # 超级安全员路线后渗透阶段最小闭环：确认（verdict=confirm/likely）
+            # 的 finding 自动产出"后续动作清单"（**纯计划，不执行**），挂在
+            # finding["post_exploit"] 上随报告出仓。纯内存 dict 附加、无副作用；
+            # try/except fail-open —— AI 缺席/任何异常都不影响 finding 入库主流程。
+            # ============================================================
+            try:
+                attach_post_exploit_playbook(finding)
+            except Exception as exc:  # noqa: BLE001 - 行动卡失败绝不影响入库
+                logger.debug("   [后渗透行动卡] 生成跳过（异常已忽略）: %s", exc)
+
+    # 事件驱动能力图：finding 落地 -> 唤醒关联能力（第 3 阶段）
+    # ------------------------------------------------------------------
+    # 与 phases_executor._run_chain_router 的分工：
+    #   · chain_router 在**阶段末**对 self.findings 做一次性串链（兜底，覆盖所有已入库发现）；
+    #   · 本方法在**finding 落地当刻**唤醒（事件驱动，边扫边跟），使"链式推理"发生在
+    #     调度里而不只是报告里。
+    #   · 两者互补、互不替代：chain_router 仍会跑（其派发按 finding 下标去重），
+    #     本方法投递的是**引擎任务**（engine_bundle / global_scan），不是链执行器。
+    #
+    # 三条硬约束的落点（全部在 core.capability_dispatch.trigger_finding 内实现）：
+    #   ① 防风暴：状态对象按 (能力 id, finding 四元组) 去重 + 每轮/单条双层预算；
+    #   ② scope：复用 core.http_client.url_in_scope（与 E5 / taskgen 同一口径）；
+    #   ③ 可关闭：settings.capability_trigger_enabled（此处第一行短路）。
+    def _trigger_capabilities_for_finding(self, finding: Dict) -> None:
+        """把一条已入库 finding 交给触发器；投递进**既有** task_queue（幂等、fail-open）。"""
+        try:
+            if not settings.capability_trigger_enabled:
+                return
+            if not isinstance(finding, dict):
+                return
+            queue = getattr(self, "task_queue", None)
+            if queue is None or not hasattr(queue, "add_task"):
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                # 无运行中事件循环（同步调用 / 单测）：不投递。**不**在这里新建 loop —
+                # 在别的线程里造 loop 只会把任务丢进一个永不运行的循环（幽灵任务）。
+                return
+            from vulnclaw.core.capability_dispatch import (
+                FindingTriggerState,
+                trigger_finding,
+            )
+
+            state = getattr(self, "_cap_trigger_state", None)
+            if state is None:
+                state = FindingTriggerState(
+                    max_tasks=int(settings.capability_trigger_max_tasks or 0),
+                    max_per_finding=int(settings.capability_trigger_max_per_finding or 1),
+                )
+                self._cap_trigger_state = state
+            if state.budget_left <= 0:
+                # 预算耗尽后不再进入触发器（连规则匹配都省掉），但每轮记一次，
+                # 让"本轮还有 finding 想唤醒能力、但预算已满"在日志里可见。
+                if not getattr(self, "_cap_trigger_budget_logged", False):
+                    self._cap_trigger_budget_logged = True
+                    logger.info(
+                        "   [能力触发] 本轮预算已用尽（%s 条），后续 finding 不再唤醒能力"
+                        "（CAPABILITY_TRIGGER_MAX_TASKS 可调）", state.max_tasks,
+                    )
+                return
+
+            _prio_floor = int(settings.capability_trigger_priority or 8)
+            _inflight = getattr(self, "_cap_trigger_tasks", None)
+            if _inflight is None:
+                _inflight = set()
+                self._cap_trigger_tasks = _inflight
+
+            def _enqueue(task_data: Dict, priority: int) -> None:
+                # 优先级取 settings 与能力自身优先级的**较小值**：能力表里的高优先级
+                # （如 sqli_data_extraction=10）不应把静态计划任务挤掉；但预算收紧时
+                # 也不该被压到队尾永不执行。
+                _p = max(1, min(int(priority or _prio_floor), _prio_floor))
+                fut = loop.create_task(queue.add_task(task_data, _p))
+                _inflight.add(fut)
+                fut.add_done_callback(_inflight.discard)
+
+            outcome = trigger_finding(
+                finding,
+                state=state,
+                enqueue=_enqueue,
+                is_sealed=lambda: bool(getattr(queue, "_production_done", False)),
+            )
+            if outcome.suppressed:
+                _reasons: Dict[str, int] = {}
+                for item in outcome.suppressed:
+                    _k = str(item.get("reason") or "?")
+                    _reasons[_k] = int(_reasons.get(_k, 0)) + 1
+                logger.debug("   [能力触发] 未投递原因: %s", _reasons)
+        except Exception as exc:  # noqa: BLE001 - 触发失败绝不影响 finding 入库 / 出报告
+            logger.debug("   [能力触发] 跳过（异常已忽略）: %s", exc)
 
     # ------------------------------------------------------------------
     # 轨道2 2.1: PoC 复现信息（reproduction_steps + curl_command）
@@ -1639,15 +1970,16 @@ class V100Orchestrator(FindingEvidenceMixin):
             except Exception:  # noqa: BLE001
                 audit_suppressed()
 
-        if self._enable_business_logic:
-            await self._run_business_logic_scan()
-        if self._enable_api_version:
-            await self._run_api_version_scan()
-        if self._enable_smuggling:
-            await self._run_smuggling_scan()
-        if self._enable_http2_ws:
-            await self._run_http2_ws_scan()
-        await self._run_cache_poison_scan()
+        # 2026-10-20 方案 A：这里原有五条**专项通道**直调（_run_business_logic_scan /
+        # _run_api_version_scan / _run_smuggling_scan / _run_http2_ws_scan /
+        # _run_cache_poison_scan）。它们是同一批引擎的第二条入口 —— 这五个引擎已在
+        # taskgen 的 global_engines 目标级池里 ⇒ 同一轮双跑双计数；更严重的是专项通道
+        # 只走 _add_finding、**从不进** _pending_verify ⇒ 这些 finding 永远没有 AI 裁决，
+        # 永远停在 pending_review。
+        # 现统一由 _execute_global_scan 承接（同时做 _add_finding + _pending_verify.append
+        # + _funnel_bump + _stream_notify_pending，并按 engine_name 维护五个计数器）。
+        # 原 _enable_* 开关改为**目标级纳入开关**：由 phases_taskgen 读取，决定是否把这些
+        # 引擎排进 global 池（见 phases_taskgen._append_special_channel_engines）。
 
         # 步骤3：等待并行 Burp 扫描完成并合并其结果
         if self._burp_scan_task is not None:
@@ -1707,7 +2039,13 @@ class V100Orchestrator(FindingEvidenceMixin):
             return 0.0
 
     def _maybe_trip_cost_breaker(self) -> None:
-        """C3: AI 成本预算熔断。扫描阶段累计成本超预算则降级为纯引擎模式（ai_mode=0），防失控。"""
+        """C3: AI 成本预算熔断。扫描阶段累计成本超预算则降级为纯引擎模式（ai_mode=0），防失控。
+
+        2026-10-16 降档扩展：AI_COST_DEGRADE_MODELS 非空时，超预算**先降档**——把模型池
+        换成降档池并给便宜模型 3 倍新预算，AI 层继续工作（验证层退便宜模型而非消失）；
+        只有降档池为空、或已在降档池上再次超预算时，才走原 ai_mode=0 全关路径。
+        降档幂等（只发生一次）；降档池为空 ⇒ 行为与旧版逐字节一致（默认零行为变化）。
+        """
         if not settings.ai_cost_circuit_breaker:
             return
         try:
@@ -1715,11 +2053,164 @@ class V100Orchestrator(FindingEvidenceMixin):
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             return
         if cost > settings.ai_cost_budget_usd:
+            degrade_pool = list(settings.ai_cost_degrade_models or [])
+            current_pool = self._get_model_pool()
+            already_degraded = bool(degrade_pool) and current_pool == [
+                m for m in degrade_pool if m in current_pool
+            ] and bool(current_pool)
+            if degrade_pool and not already_degraded and not self._cost_degrade_applied:
+                # 降档：换池 + 预算放大 3 倍，AI 层继续跑（不是全关）
+                self._cost_degrade_applied = True
+                settings.ai_models = list(degrade_pool)
+                settings.ai_cost_budget_usd = settings.ai_cost_budget_usd * 3
+                logger.info(
+                    f"🔻 [C3 降档] AI 累计成本 ${cost:.4f} 超预算 "
+                    f"${settings.ai_cost_budget_usd / 3:.4f}，降档到模型池 "
+                    f"{degrade_pool} 继续（新预算 ${settings.ai_cost_budget_usd:.4f}）"
+                )
+                return
             logger.warning(
                 f"💸 [C3 熔断] AI 累计成本 ${cost:.4f} 超预算 "
                 f"${settings.ai_cost_budget_usd:.4f}，降级为纯引擎模式（ai_mode=0）"
             )
             settings.ai_mode = 0
+
+    def _maybe_trip_ai_unavailable_breaker(self) -> bool:
+        """AI 整体不可用 => verify 阶段整体确定性降级（2026-10-20 P0，R12 空转 36 分钟）。
+
+        R12 事故复盘：LLM 全程不可用（供应商连续失败进入冷却）时，verify 仍对每条
+        finding 逐条发起 AI 请求，每次都要等满超时再回落，单轮空转 36 分钟，而且
+        日志里看不到「本轮 AI 整体缺席」这个事实，只能看到每条 finding 各自降级。
+
+        本方法在 verify 阶段入口做**一次性**判定：
+          - 全部供应商都处于冷却（available=False 且 cooldown_remaining > 0），
+            且模型级熔断器里没有任何 CLOSED 项
+          => 判定「本轮 AI 整体不可用」，把 verify 的 AI 能力整体降级为确定性链路
+             （HTTP 技术验证 / OOB 回调 / 本地规则 / probe），并 logger.warning +
+             待复核台账记账；**不丢任何 finding、不改任何 severity / verdict**。
+
+        判据源都是只读快照（不会触发冷却恢复、强制恢复或 HALF_OPEN 转换）：
+          - ProviderBalancer.get_stats()（src 内原本零消费点）
+          - provider_failover.get_provider_failover().get_status()（同样零消费点）
+        阈值沿用 provider_failover 既有常量，不新增 settings 配置项。
+
+        fail-safe：任何异常都被吞掉并退化为「保持原行为」，绝不阻断 verify 阶段。
+        """
+        if getattr(self, "_ai_unavailable_degraded", False):
+            return False
+        try:
+            from vulnclaw.ai.provider_failover import (
+                DEFAULT_FAILURE_THRESHOLD,
+                DEFAULT_TIMEOUT_SECONDS,
+                get_provider_failover,
+            )
+
+            balancer = getattr(self, "balancer", None)
+            stats = {}
+            if balancer is not None:
+                try:
+                    stats = dict(balancer.get_stats() or {})
+                except Exception:
+                    stats = {}
+            if not stats:
+                # 拿不到健康快照 => 不做任何判定，保持原行为（fail-safe）
+                return False
+
+            down = {k: v for k, v in stats.items() if not v.get("available", True)}
+            if len(down) < len(stats):
+                # 还有可用供应商 => 不是整体不可用
+                return False
+            try:
+                cooldown_remaining = max(
+                    float(v.get("cooldown_remaining") or 0.0) for v in down.values()
+                )
+            except Exception:
+                cooldown_remaining = 0.0
+            if cooldown_remaining <= 0.0:
+                # 全挂但都不在冷却窗口（异常态）=> 不判定
+                return False
+
+            # 模型级熔断：只要还有 CLOSED 熔断器，就认为仍有模型可用
+            try:
+                breakers = dict(get_provider_failover().get_status() or {})
+            except Exception:
+                breakers = {}
+            if breakers and any(str(b.get("state")) == "CLOSED" for b in breakers.values()):
+                return False
+
+            # ---------- 判定：本轮 AI 整体不可用 ----------
+            affected = len(getattr(self, "findings", []) or [])
+            degraded_caps = [
+                "verify LLM 交叉投票(_verify_cross)",
+                "verify 批量粗判(_verify_cross_batch)",
+                "C9 去重判定",
+                "verify 阶段一切 LLM 调用",
+            ]
+            self._ai_unavailable_degraded = True
+            self._ai_unavailable_since = time.monotonic()
+            logger.warning(
+                f"🚨 [AI 熔断] 本轮 AI 整体不可用（{len(down)}/{len(stats)} 个供应商"
+                f"全部处于冷却，模型级熔断器无一 CLOSED）=> verify 整体降级为确定性链路。"
+                f"降级能力：{'、'.join(degraded_caps)}；"
+                f"剩余冷却：{cooldown_remaining:.0f}s"
+                f"（单供应商冷却阈值 {DEFAULT_TIMEOUT_SECONDS}s，"
+                f"熔断失败阈值 {DEFAULT_FAILURE_THRESHOLD} 次）；"
+                f"受影响 finding：{affected} 条（改走 HTTP 技术验证/OOB/本地规则，"
+                f"不丢 finding、不改等级）。"
+            )
+            try:
+                self._pending_review_add(
+                    kind="gap",
+                    reason="ai_unavailable_for_round",
+                    hint=(
+                        f"本轮全部 AI 供应商处于冷却（连续失败达熔断阈值 "
+                        f"{DEFAULT_FAILURE_THRESHOLD} 次），verify 已整体降级为"
+                        f"确定性链路（HTTP 技术验证/OOB/本地规则），涉及 "
+                        f"{affected} 条 finding；LLM 交叉投票缺席不等于误报。"
+                    ),
+                    extra={
+                        "degraded_capabilities": degraded_caps,
+                        "providers_total": len(stats),
+                        "providers_down": len(down),
+                        "cooldown_remaining_s": int(cooldown_remaining),
+                        "failure_threshold": int(DEFAULT_FAILURE_THRESHOLD),
+                        "cooldown_seconds": int(DEFAULT_TIMEOUT_SECONDS),
+                        "affected_findings": int(affected),
+                    },
+                )
+            except Exception:
+                pass
+
+            # 让 verify 内部走既有确定性降级链：_llm_degraded=True 会命中
+            # phases_verify 的「本地兜底」分支（HTTP 技术验证/OOB/本地规则），
+            # 批量粗判返回 None（不 consume 预算），_ask_ai 快速失败避免
+            # 其它 verify/report 阶段的 AI 调用再各自等满超时。
+            if getattr(self, "rate_limiter", None) is None:
+                # phases_verify 的降级日志会读 self.rate_limiter.current_qps
+                try:
+                    self.rate_limiter = get_rate_limiter(
+                        getattr(self, "initial_qps", None) or 3
+                    )
+                except Exception:
+                    pass
+            self._llm_degraded = lambda: True
+
+            async def _ai_unavailable_batch_stub(*args, **kwargs):
+                logger.debug("   [AI 熔断] 批量 AI 粗判已跳过（本轮 AI 整体不可用）")
+                return None
+
+            async def _ai_unavailable_ask_stub(*args, **kwargs):
+                raise RuntimeError(
+                    "本轮 AI 整体不可用（全部供应商冷却中），已跳过该次 LLM 调用"
+                    "（不静默降级：见日志 [AI 熔断] 与待复核台账 ai_unavailable_for_round）"
+                )
+
+            self._verify_cross_batch = _ai_unavailable_batch_stub
+            self._ask_ai = _ai_unavailable_ask_stub
+            return True
+        except Exception as exc:
+            logger.debug(f"[AI 熔断] 可用性判定异常，保持原行为: {exc}")
+            return False
 
     def _save_incremental_state(self) -> None:
         """E1: 增量扫描——把本次已扫 (engine, target, param) 落盘，供下次运行跳过。"""
@@ -2022,6 +2513,13 @@ class V100Orchestrator(FindingEvidenceMixin):
             # PHASE_TIMEOUT_MIN_S（默认 900s），上限仍是"全局剩余时间"。
             _phase_min = float(settings.phase_timeout_min_s or 900)
             _budget = max(_budget, min(_remaining, _phase_min))
+        # 阶段自有配置（phase_timeout_<name>_s）是该阶段的硬上限：显式配置优先于全局
+        # 完整性下限（phase_timeout_min_s）。否则 react_deep_dive(180s) 恒被抬到 ≥900s，
+        # 单阶段可独吞整轮扫描（R23 实测 3h57m 僵死）。
+        _phase_min_cap = float(settings.phase_timeout_min_s or 900)
+        _own_cap = float(_floor or 0.0)
+        if 0 < _own_cap < _phase_min_cap:
+            _budget = min(_budget, _own_cap)
         return _budget
 
     def _coord_enabled(self, name: str) -> bool:
@@ -2141,12 +2639,27 @@ class V100Orchestrator(FindingEvidenceMixin):
             logger.debug(f"[P5-1] 恢复 agent 记忆失败: {_e}")
 
     async def run(self) -> Dict:
+        # 插件事件（契约 v1）全程计时基准：供 on_scan_end 的 elapsed_seconds 使用。
+        # 不借用 report 阶段的局部量 `_pt`（那会把 report 段耗时误当成全扫描耗时）。
+        self._plugin_scan_t0 = time.monotonic()
         # P0 修复：每次扫描开场重置 OOB 进程级状态（熔断计数/通道/域名与 session 缓存），
         # 避免上一扫描的 miss_streak 残留导致本目标带外验证永久跳过。
         try:
             reset_oob_breaker()
         except Exception:  # noqa: BLE001
             logger.debug("reset_oob_breaker 调用失败（不影响扫描）")
+        # 插件事件 #1（契约 v1，锚点①）：起扫时通知已注册插件。
+        # 纪律：载荷键不得越过 EVENT_PAYLOAD_V1；异常一律吞掉（插件是增强项，绝不中断扫描）。
+        try:
+            await dispatch_plugin_event(
+                "on_scan_start",
+                target=str(getattr(self, "target", "") or ""),
+                profile=str(getattr(self, "scan_profile_name", "") or ""),
+                engine_count=len(getattr(self, "engines", []) or []),
+                scan_started_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+            )
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            audit_suppressed()
         # G5/AI 横幅：起扫时明示 AI 验证可用性（模型池为空 = 纯引擎模式，强告警）
         try:
             _pool_now = list(getattr(self, "_model_pool", []) or [])
@@ -2341,6 +2854,10 @@ class V100Orchestrator(FindingEvidenceMixin):
                 #   （对比 recon/scan/report 都有）⇒ 阶段台账里 verify 恒为 0
                 #   ⇒ 端到端实测报告显示 `unmeasured_phases` 含 verify。
                 # 只加观测，不改判定/控制流（含异常路径）。
+                # 2026-10-20（P0）：AI 整体不可用 => verify 整体确定性降级。
+                # 只改「要不要发 LLM 请求」，不改任何 finding 等级/存废；
+                # 判定失败时静默保持原行为（fail-safe）。
+                self._maybe_trip_ai_unavailable_breaker()
                 _verify_t0 = time.monotonic()
                 try:
                     await self._run_phase_timeboxed("verify", self._run_verify_block())
@@ -2394,6 +2911,28 @@ class V100Orchestrator(FindingEvidenceMixin):
                     self._checkpoint.mark_finished()
                 except Exception:  # noqa: BLE001
                     audit_suppressed()
+            # 插件事件 #3（契约 v1，锚点③）：扫描收尾时通知插件。
+            # `complete` 取覆盖账本真值（账本不存在 ⇒ False），不发明 report 新键。
+            # `elapsed_seconds` 用 run() 开场的全程基准（缺失时兜底为 0，不伪造耗时）。
+            _cov = None
+            try:
+                from vulnclaw.core.coverage import get_coverage_ledger as _get_cov
+
+                _cov = _get_cov().coverage_verdict()
+            except Exception:  # noqa: BLE001 - 账本不可用时按未完成计，绝不因观测失败中断
+                _cov = None
+            try:
+                await dispatch_plugin_event(
+                    "on_scan_end",
+                    target=str(getattr(self, "target", "") or ""),
+                    findings_count=len(getattr(self, "findings", []) or []),
+                    elapsed_seconds=float(
+                        time.monotonic() - getattr(self, "_plugin_scan_t0", time.monotonic())
+                    ),
+                    complete=bool(_cov.get("complete")) if isinstance(_cov, dict) else False,
+                )
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
             return report
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.error(f"扫描过程中发生错误: {e}")

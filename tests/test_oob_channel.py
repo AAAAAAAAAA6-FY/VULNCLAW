@@ -127,6 +127,14 @@ async def _clean_cache(monkeypatch):
 async def test_auto_falls_back_to_dnslog(monkeypatch):
     """interactsh 不可用 → auto 自动降级到 dnslog.cn。"""
     monkeypatch.setattr(oob_mod, "load_tool_config", lambda *a, **k: False)
+    # 2026-10-18 补全替身：通道存在性由 resolve_tool_path 判定（此前只 mock 了
+    # load_tool_config）。本机装了真实 interactsh-client 时，未 mock 的
+    # resolve_tool_path 会放行 → run_tool 真跑 8s 并注册到公网 oast 服务器，
+    # auto 链在 dnslog 之前就拿到真域名 ⇒ 两条"降级/全断"用例失真（实测红）。
+    # 测试意图是纯离线 ⇒ interactsh 缺失语义 = resolve_tool_path 返回 None。
+    monkeypatch.setattr(oob_mod, "resolve_tool_path", lambda *a, **k: None)
+    monkeypatch.setattr(oob_mod, "run_tool",
+                        _fake_run_tool("", returncode=1))  # 双保险：任何工具调用都不真跑
     monkeypatch.setattr("vulnclaw.core.utils.get_shared_session",
                         _fake_get_shared_session("abc123.dnslog.cn"))
     ch = OOBChannel(provider="auto")
@@ -139,6 +147,9 @@ async def test_auto_falls_back_to_dnslog(monkeypatch):
 async def test_all_channels_unavailable_returns_none(monkeypatch):
     """interactsh 缺失且 dnslog 取不到域名 → 返回 None，不抛异常。"""
     monkeypatch.setattr(oob_mod, "load_tool_config", lambda *a, **k: False)
+    monkeypatch.setattr(oob_mod, "resolve_tool_path", lambda *a, **k: None)
+    monkeypatch.setattr(oob_mod, "run_tool",
+                        _fake_run_tool("", returncode=1))  # 双保险：任何工具调用都不真跑
     monkeypatch.setattr("vulnclaw.core.utils.get_shared_session",
                         _fake_get_shared_session(""))
     ch = OOBChannel(provider="auto")

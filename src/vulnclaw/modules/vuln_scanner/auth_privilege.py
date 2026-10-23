@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Set, Tuple
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 
 from vulnclaw.core.logger import audit_suppressed, logger
-from vulnclaw.core.utils import clean_ai_json
+from vulnclaw.core.utils import clean_ai_json, cap
 from vulnclaw.ai.core import get_llm_client
 
 
@@ -254,12 +254,24 @@ class IDORScanner:
         if len(responses) < 2:
             return 0.0, False
 
+        # 2026-10-12 修复：与 engines/auth_idor_engines.py:_compute_diff_score 同款。
+        # status == 0 是「无响应」哨兵（SessionManager 请求失败时的返回值），不是目标的
+        # 真实状态码。旧实现把它当真实 404 计入 status_score 与长度/内容差异，实测一个失败
+        # 角色 + 一个正常 200 得 0.925，远超本文件 :552 的 0.05 触发阈值 ⇒ 我方请求失败
+        # 反而产出 IDOR 候选。这里只统计**真的拿到响应**的角色。
+        measured = {r: v for r, v in responses.items() if v[0] != 0}
+        if len(measured) < 2:
+            logger.debug(
+                f"结构化 diff 跳过：{len(responses)} 个角色中仅 {len(measured)} 个拿到响应"
+                f"（status==0 为无响应哨兵），不足以比较")
+            return 0.0, False
+
         texts = []
         statuses = []
         parsed_jsons = []
         is_json = False
 
-        for role, (status, text, headers) in responses.items():
+        for role, (status, text, headers) in measured.items():
             texts.append(text[:500])
             statuses.append(status)
             try:
@@ -562,7 +574,7 @@ class IDORScanner:
                                 'mutated_value': mutated_value,
                                 'type': 'IDOR-越权访问',
                                 'severity': ai_result.get('severity', 'High'),
-                                'ai_verdict': ai_result.get('confidence', '高'),
+                                'ai_verdict': f"IDOR-未证实（AI 置信度 {ai_result.get('confidence', '中')}）",
                                 'confidence': 'high' if ai_result.get('confidence') == '高' else 'medium',
                                 'evidence': ai_result.get('evidence', ''),
                                 'diff_score': diff_score,
@@ -611,8 +623,20 @@ class IDORScanner:
             "/v1/admin", "/v2/admin",
         ]
 
+        # C2-3（2026-10-15）：管理路径探测条数改由 MAX_ADMIN_PATHS 约束（0 = 不限）。
+        # 改动前是硬切片 `admin_paths[:12]` —— 列表共 23 条，只测前 12 条；
+        # 默认 0 ⇒ 全量 23 条。**探测面扩大 ⇒ 请求量随之增加**
+        # （每路径 × 角色数 次 compare_requests，见下方循环体）。
+        # 配置/治理层读取异常一律回落全量，不得中断扫描主流程（项目红线）。
+        _max_paths = 0
+        try:
+            from vulnclaw.core.settings import settings as _st
+            _max_paths = int(_st.max_admin_paths)
+        except Exception:  # noqa: BLE001 - 配置不可用 ⇒ 回落全量
+            _max_paths = 0
+
         base = base_url.rstrip('/')
-        for path in admin_paths[:12]:
+        for path in cap(admin_paths, _max_paths):
             test_url = base + path
 
             try:
@@ -634,7 +658,7 @@ class IDORScanner:
                         'url': test_url,
                         'type': '垂直越权-管理路径访问',
                         'severity': 'High',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'confidence': 'high',
                         'evidence': f"低权限角色可访问管理路径: {', '.join([r for r in roles if r not in admin_roles])}",
                         'accessible_roles': admin_roles,
@@ -1284,9 +1308,8 @@ async def check_default_credentials(
     return findings
 
 
-__all__ = [
-    'IDORScanner',
-    'scan_idor',
-    'scan_vertical_privilege',
+# 此处原本是整体重写（`__all__ = [...]`），会把 L685 的 IDOR 三件套整段顶掉；
+# 改为增量后与 L685 取并集，故三个名字在此不再重复（首个站点已声明）。
+__all__ += [
     'check_default_credentials',
 ]

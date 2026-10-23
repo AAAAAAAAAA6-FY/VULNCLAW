@@ -48,6 +48,8 @@ FN_BLOCK = '''def test_non_priority_param_does_not_crash(ssrf_engine):
 
 '''
 
+PRI_BLOCK = '@pytest.mark.parametrize("param", ["url", "path", "redirect", "file"])\ndef test_port_payloads_reachable_for_priority_params(ssrf_engine, param):\n    """端口段必须对每个 priority_param 都可达。\n\n    `get_payloads()` 走 `base.py:553`：param 命中 priority_params 时取\n    `payloads[:max_count]`，否则只取**前一半**（更狠）。\n    ⇒ max_count 小于端口段起始索引时，这条重活最容易被悄悄砍掉。\n    """\n    reachable = {str(item[-1]) for item in ssrf_engine.get_payloads(param)}\n    missing = [d for d in REQUIRED_PORT_PAYLOADS if d not in reachable]\n    assert not missing, (\n        f"param={param!r} 时端口扫描段不可达，缺：{missing}。"\n        f"当前 max_payloads={ssrf_engine.max_payloads!r}"\n        f"（total={len(ssrf_engine.payloads)}）"\n    )\n\n\n'
+
 MUT = [
     {"id": "M-I1", "name": "删掉真正覆盖 else 分支的测试函数",
      "old": FN_BLOCK, "new": "", "expect": "RED"},
@@ -65,6 +67,8 @@ MUT = [
      #   改名**不影响**本守卫的有效性，因为它守的是行为、不是名字。
      "expect": "GREEN",
      "why": "判据不依赖函数名 ⇒ 改名不影响守卫有效性（守行为而非守名字）"},
+    {"id": "M-I4", "name": "删掉 **priority** 覆盖段（反向守卫必须红）",
+     "old": PRI_BLOCK, "new": "", "expect": "RED"},
 ]
 
 

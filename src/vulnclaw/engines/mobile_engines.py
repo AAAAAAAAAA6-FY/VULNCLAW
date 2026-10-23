@@ -148,7 +148,7 @@ class MobileAPIEngine(BaseEngine):
                         "url": url,
                         "type": rule.get("name", "API 匿名可达"),
                         "severity": str(rule.get("severity", "high")).capitalize(),
-                        "ai_verdict": "高",
+                        "engine_confidence": "高",
                         "evidence": f"API 端点匿名可达且返回 JSON 数据: {url} (HTTP {status})",
                         "method": "mobile_anonymous_access",
                     })
@@ -171,7 +171,7 @@ class MobileAPIEngine(BaseEngine):
                 "url": base,
                 "type": rule.get("name", "移动端明文传输"),
                 "severity": str(rule.get("severity", "high")).capitalize(),
-                "ai_verdict": "高",
+                "engine_confidence": "高",
                 "evidence": f"API 使用 http 明文传输: {base}，移动端流量可被中间人窃听/篡改",
                 "method": "mobile_cleartext_http",
             })
@@ -191,7 +191,7 @@ class MobileAPIEngine(BaseEngine):
                             "url": base,
                             "type": rule.get("name", "移动端 API 缺少 HSTS"),
                             "severity": str(rule.get("severity", "low")).capitalize(),
-                            "ai_verdict": "低",
+                            "engine_confidence": "低",
                             "evidence": f"HTTPS API 未启用 Strict-Transport-Security: {base}",
                             "method": "mobile_missing_hsts",
                         })
@@ -241,11 +241,17 @@ class MobileAPIEngine(BaseEngine):
                         "url": url,
                         "type": rule.get("name", "对象级越权"),
                         "severity": str(rule.get("severity", "high")).capitalize(),
-                        "ai_verdict": "高",
+                        "engine_confidence": "高",
                         "evidence": (f"相邻对象 ID 返回相同 JSON 资源，存在对象级越权(BOLA)风险: "
                                      f"{url} vs {alt_url}"),
                         "method": "mobile_bola_idor",
                         "pair": [url, alt_url],
+                        # 2026-10-18：越权重放必读"改哪个对象 ID"。对象 ID 在 REST 路径上
+                        # （/users/1 vs /users/2），旧实现没记录 ⇒ adjudication 侧
+                        # parameter 适用却恒缺（实测归档 8 条）。路径段本身就是参数语义。
+                        "parameter": _bump_object_id(url) and
+                                     (_ID_PATH_RE.search(url).group(1) + "/" +
+                                      _ID_PATH_RE.search(url).group(2)) or "",
                     })
                     break
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程

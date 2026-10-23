@@ -52,13 +52,13 @@ def _build_version_lab():
 
     async def _jq_vuln(request):
         return web.Response(
-            text='<html><body><script src="/static/jquery-3.5.0.min.js"></script></body></html>',
+            text='<html><body><script src="/static/jquery-3.4.1.min.js"></script></body></html>',
             content_type="text/html",
         )
 
     async def _jq_boundary(request):
         return web.Response(
-            text='<html><body><script src="/static/jquery-3.4.1.min.js"></script></body></html>',
+            text='<html><body><script src="/static/jquery-3.5.0.min.js"></script></body></html>',
             content_type="text/html",
         )
 
@@ -292,20 +292,22 @@ async def test_jetty_vulnerable_vs_patched(lab, session):
 
 
 # ============================================================
-# C. 前端组件（js_library_cve / jQuery CVE-2020-11022/23, <=3.5.0）
+# C. 前端组件（js_library_cve / jQuery CVE-2020-11022/23, <3.5.0）
+# 权威阈值：src/vulnclaw/core/vulnspec/builtin.py:509 jQuery vulnerable_below="3.5.0"
+# 为排他上界 ⇒ 3.5.0 本身即修复首版，不得检出；3.4.1 才是受影响区内的脆弱版本。
 # ============================================================
 @pytest.mark.asyncio
-async def test_jquery_3_5_0_vulnerable_tp(lab, session):
-    """jQuery 3.5.0（受影响区上端点）必须检出。"""
+async def test_jquery_3_4_1_vulnerable_tp(lab, session):
+    """jQuery 3.4.1（低于修复阈值 3.5.0）必须检出。"""
     findings = await _scan_jslib(f"{lab}/jq/vuln", session)
-    assert _has_version(findings, "jQuery 3.5.0"), f"jQuery 3.5.0 未检出: {findings}"
+    assert _has_version(findings, "jQuery 3.4.1"), f"jQuery 3.4.1 未检出: {findings}"
 
 
 @pytest.mark.asyncio
-async def test_jquery_3_4_1_boundary_tp(lab, session):
-    """jQuery 3.4.1（区间下界一侧）仍 ≤3.5.0 必须检出。"""
+async def test_jquery_3_5_0_fixed_boundary_fp(lab, session):
+    """jQuery 3.5.0（CVE-2020-11022/23 修复首版）不得检出（边界 FP 门禁）。"""
     findings = await _scan_jslib(f"{lab}/jq/boundary", session)
-    assert _has_version(findings, "jQuery 3.4.1"), f"jQuery 3.4.1 未检出: {findings}"
+    assert not _any_component(findings), f"jQuery 3.5.0 修复版误报: {findings}"
 
 
 @pytest.mark.asyncio

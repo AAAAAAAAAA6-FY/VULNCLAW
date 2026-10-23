@@ -1,7 +1,15 @@
 # -*- coding: utf-8 -*-
 """SP29: 验证兜底信号补全——LDAP/反序列化/命令注入时间盲注的引擎证据
-不再被 LLM 一票否决后静默丢弃（根因修复回归测试）。"""
-from vulnclaw.ai.v100.phases.phases_verify import _local_rule_verify, _technical_signal_present
+不再被 LLM 一票否决后静默丢弃（根因修复回归测试）。
+
+另含 P0-④（2026-10-15）：验证档位判据不得只看自评严重度，
+带客观技术证据的 finding 必须拿到完整验证深度。
+"""
+from vulnclaw.ai.v100.phases.phases_verify import (
+    _local_rule_verify,
+    _severity_verify_plan,
+    _technical_signal_present,
+)
 
 
 class TestTechnicalSignal:
@@ -101,3 +109,129 @@ class TestTechnicalSignal:
         """D2①：'没有/未发现' 类否定语境不得命中任何关键词标记。"""
         v = {"type": "SQL注入", "evidence": "没有发现 sql 注入，响应正常"}
         assert _local_rule_verify(None, v) == ""
+
+
+class TestVerifyDepthFromTechnicalSignal:
+    """P0-④（2026-10-15）：验证档位不得只看自评严重度。
+
+    病灶：`_severity_verify_plan` 原来只按 severity 给档位，Medium 的
+    `do_exploit`/`do_oob_poll` 恒为 False。而 severity 是引擎自评，保守评级会把
+    已经拿到实锤证据的 finding 压到 Medium，于是它们被排除在 OOB 长轮询与
+    利用对比之外 ⇒「已确认比例偏低」。修法是把判据放宽为
+    「严重度 ∈ (Critical, High) 或 客观技术信号」。
+
+    本守卫钉住四条不变量：
+      1. 不传 vuln 时逐档行为与历史完全一致（无回归）；
+      2. 传了 vuln 但无技术信号时同样不变（不做无根据的加码）；
+      3. 有技术信号时三档**同时**为真——尤其 `do_http_verify`，
+         因为 `do_oob_poll` 的消费点在 `if plan["do_http_verify"] or ...` 内部，
+         只放开 oob 而 http 为假会让该分支永不执行（假接线）；
+      4. 判据放宽不等于放行利用：`SafeExploit.auto_exploit` 的 danger_guard
+         门卫仍在（默认 deny），本函数只决定「是否多花请求做对比验证」。
+    """
+
+    LEGACY = {
+        "Critical": {"n_models": 3, "do_http_verify": True, "do_exploit": True, "do_oob_poll": True},
+        "High": {"n_models": 3, "do_http_verify": True, "do_exploit": True, "do_oob_poll": True},
+        "Medium": {"n_models": 2, "do_http_verify": True, "do_exploit": False, "do_oob_poll": False},
+        "Low": {"n_models": 1, "model": "glm-4-flash", "do_http_verify": False,
+                "do_exploit": False, "do_oob_poll": False},
+        "Info": {"n_models": 1, "do_http_verify": False, "do_exploit": False, "do_oob_poll": False},
+    }
+
+    def test_legacy_call_shape_unchanged(self):
+        """不传 vuln ⇒ 逐档与历史字面量完全一致（老调用方零影响）。"""
+        for sev, want in self.LEGACY.items():
+            assert _severity_verify_plan(sev) == want, sev
+        assert _severity_verify_plan("NotASeverity") == self.LEGACY["Low"]
+
+    def test_vuln_without_signal_is_noop(self):
+        """传了 vuln 但没有客观证据 ⇒ 档位不变（不得凭空加码）。"""
+        bare = {"type": "some_engine_hit", "severity": "Medium", "evidence": ""}
+        assert _technical_signal_present(bare) is False
+        assert _severity_verify_plan("Medium", bare) == self.LEGACY["Medium"]
+
+    def test_vuln_none_takes_legacy_path(self):
+        assert _severity_verify_plan("Medium", None) == self.LEGACY["Medium"]
+
+    def test_medium_with_signal_gets_full_depth(self):
+        """任一独立证据形态都应补足三档（含 do_http_verify）。"""
+        signals = (
+            {"file_read": True}, {"dir_listing": True}, {"base64_encoded": True},
+            {"has_response_diff": True}, {"echo_feature": True},
+            {"technical_confirmed": True}, {"oob_confirmed": True},
+            {"cmd_exec": True}, {"time_verified": True}, {"deser_confirmed": True},
+        )
+        for flags in signals:
+            v = {"type": "x", "severity": "Medium"}
+            v.update(flags)
+            assert _technical_signal_present(v) is True, flags
+            plan = _severity_verify_plan("Medium", v)
+            assert plan["do_http_verify"] is True, flags
+            assert plan["do_exploit"] is True, flags
+            assert plan["do_oob_poll"] is True, flags
+            assert plan["n_models"] == 2, flags  # 模型票数不跟着放大
+
+    def test_medium_with_text_evidence_gets_full_depth(self):
+        """纯文本实锤（无布尔标志）同样补足——引擎常只写 evidence。"""
+        v = {"type": "命令注入-时间盲注(ping)", "severity": "Medium",
+             "evidence": "延时 payload 两次平均 5.2s，sleep 0 对照 0.3s，A/B 复核通过"}
+        assert _technical_signal_present(v) is True
+        plan = _severity_verify_plan("Medium", v)
+        assert (plan["do_http_verify"], plan["do_exploit"], plan["do_oob_poll"]) == (True,) * 3
+
+    def test_low_with_signal_also_upgraded(self):
+        """Low 档同理：有实锤证据时不得被自评严重度锁死。"""
+        v = {"type": "x", "severity": "Low", "cmd_exec": True}
+        plan = _severity_verify_plan("Low", v)
+        assert (plan["do_http_verify"], plan["do_exploit"], plan["do_oob_poll"]) == (True,) * 3
+
+    def test_critical_high_unaffected(self):
+        """Critical/High 本就全真，传入 vuln 不得改变其档位。"""
+        bare = {"type": "x", "severity": "Medium", "evidence": ""}
+        for sev in ("Critical", "High"):
+            assert _severity_verify_plan(sev, bare) == self.LEGACY[sev], sev
+
+    def test_tolerates_hostile_vuln_object(self):
+        """容错：vuln 的 get() 抛异常不得冒泡（T15 单点异常不中断主流程）。"""
+        class Boom(dict):
+            def get(self, *a, **k):
+                raise RuntimeError("boom")
+
+        plan = _severity_verify_plan("Medium", Boom())
+        assert isinstance(plan, dict) and "do_exploit" in plan
+
+    def test_call_sites_pass_the_finding(self):
+        """机械守卫：两处调用点都必须把 finding 传进去。
+
+        只改判据不传参 = 假接线（本项目历史上多个「测试全绿但功能从未生效」）。
+        用 AST 而不是文本 grep，避免把注释/字符串里的提及当成调用。
+        """
+        import ast
+        import pathlib
+
+        src = pathlib.Path(__file__).resolve().parents[1] / "src" / "vulnclaw" / "ai" / \
+            "v100" / "phases" / "phases_verify.py"
+        tree = ast.parse(src.read_text(encoding="utf-8"))
+        calls = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "_severity_verify_plan"
+        ]
+        assert len(calls) == 2, f"期望 2 处调用点，实得 {len(calls)}"
+        for call in calls:
+            assert len(call.args) >= 2, (
+                f"第 {call.lineno} 行的 _severity_verify_plan 漏传 finding "
+                f"⇒ 判据放宽不会生效"
+            )
+
+    def test_danger_guard_still_gates_exploit(self):
+        """放宽判据**不是**放宽权限：利用门卫必须仍在。"""
+        import pathlib
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        ev = root / "src" / "vulnclaw" / "core" / "exploit_verify.py"
+        text = ev.read_text(encoding="utf-8")
+        assert "from vulnclaw.core.danger_guard import guard" in text, \
+            "exploit_verify 的危险操作门卫被移除了"

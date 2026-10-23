@@ -11,7 +11,7 @@
 import random
 import re
 import urllib.parse
-from typing import List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from vulnclaw.core.logger import logger
 
@@ -49,6 +49,40 @@ class PayloadMutator:
     def __init__(self, seed: Optional[int] = None):
         if seed is not None:
             random.seed(seed)
+
+    # 2026-10-18 价值感知变异（借 vigolium 的 value-aware mutation 设计）：
+    # WHY：统一字典对语义化参数（UUID / JWT / 整型 ID / 金额）命中率很低——
+    # 越权类对「值是否存在/可枚举」敏感，SQLi 对整型边界敏感，JWT 对 alg/claim 敏感。
+    # 按 ParamMeta 的语义分类选算子组，语义不确定（UNKNOWN / 低置信）一律回退全量，
+    # 绝不因猜错语义而收窄覆盖面（漏测比误报更贵）。
+    _SEMANTIC_OPERATORS: Dict[str, Tuple[str, ...]] = {
+        "ID": ("existence_probe", "neighbor_id", "uuid_swap", "zero_negative"),
+        "AMOUNT": ("boundary", "negative", "overflow", "zero"),
+        "QUANTITY": ("boundary", "negative", "overflow", "huge"),
+        "DISCOUNT": ("stack", "over_max", "negative"),
+        "TOKEN": ("alg_confusion", "claim_strip", "empty", "expired"),
+        "TIMESTAMP": ("boundary", "expire_shift", "epoch_zero"),
+        "FLAG": ("bool_flip", "truthy", "empty"),
+    }
+
+    def operators_for(self, param_meta: Any) -> Tuple[str, ...]:
+        """按参数语义返回适用算子组；语义不确定时回退全字典。
+
+        返回**算子名**（不是 payload 本身），由调用方按算子生成具体变异。
+        保证永不返回空元组 —— 空集等于静默漏测。
+        """
+        _all = ("case", "encoding", "comment", "whitespace", "keyword", "combine")
+        try:
+            _t = str(getattr(param_meta, "inferred_type", "") or "").upper()
+            _conf = str(getattr(param_meta, "confidence", "") or "").lower()
+            if not _t or _t == "UNKNOWN" or _conf == "low":
+                return _all                    # 语义不确定 ⇒ 全字典
+            _sem = self._SEMANTIC_OPERATORS.get(_t)
+            if not _sem:
+                return _all
+            return tuple(_sem) + _all          # 语义专用 + 通用变异，叠加不减面
+        except Exception:  # noqa: BLE001 - 语义层异常绝不影响变异主流程
+            return _all
 
     def mutate_case(self, payload: str) -> List[str]:
         """大小写混淆：全大写/全小写/随机大小写。"""

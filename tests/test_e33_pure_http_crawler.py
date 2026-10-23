@@ -177,3 +177,56 @@ class TestFallbackCrawl:
         _install_fake_aiohttp(monkeypatch, pages)
         out = await _collector()._fallback_crawl("http://t.com")
         assert "http://t.com/a" in out
+
+
+# ---------- 2026-10-20：协议推断（回归：明文目标上兜底爬虫恒空） ----------
+class TestSchemeInference:
+    """历史缺陷：`_fallback_crawl` 对无 scheme 的 domain 一律硬拼 `https://`。
+
+    `collect()` 传入的正是 `urlparse(target).netloc`（无 scheme），所以对明文
+    HTTP 目标（本地靶场/内网资产）TLS 必然失败 ⇒ 兜底爬虫恒返回空集，
+    而它的 docstring 自称"保证任何环境下端点收集不归零"。
+    实测：`_fallback_crawl("127.0.0.1:8090")` → 0；`("http://127.0.0.1:8090")` → 17。
+    """
+
+    def test_default_scheme_prefers_http_for_loopback_and_private(self):
+        from vulnclaw.modules.recon import _default_scheme
+
+        for host in ("127.0.0.1:8090", "localhost:8080", "192.168.1.5",
+                     "10.0.0.7:443", "172.16.0.9"):
+            assert _default_scheme(host) == "http", host
+        for host in ("example.com", "app.example.com:8443"):
+            assert _default_scheme(host) == "https", host
+
+    def test_scheme_candidates_keep_explicit_scheme(self):
+        from vulnclaw.modules.recon import _with_scheme_candidates
+
+        assert _with_scheme_candidates("http://t.com") == ["http://t.com"]
+        assert _with_scheme_candidates("https://t.com") == ["https://t.com"]
+        assert _with_scheme_candidates("127.0.0.1:8090") == [
+            "http://127.0.0.1:8090",
+            "https://127.0.0.1:8090",
+        ]
+        assert _with_scheme_candidates("") == []
+
+    @pytest.mark.asyncio
+    async def test_no_scheme_plain_http_target_still_crawls(self, monkeypatch):
+        """回归主用例：无 scheme + 明文目标必须能爬出端点（修复前恒为空集）。"""
+        pages = {
+            "http://127.0.0.1:8090": (
+                200,
+                '<a href="/xss?s=1">x</a><a href="/sqli?id=1">y</a>',
+            )
+        }
+        _install_fake_aiohttp(monkeypatch, pages)
+        out = await _collector()._fallback_crawl("127.0.0.1:8090")
+        assert "http://127.0.0.1:8090/xss?s=1" in out
+        assert "http://127.0.0.1:8090/sqli?id=1" in out
+
+    @pytest.mark.asyncio
+    async def test_falls_back_to_second_candidate_when_first_fails(self, monkeypatch):
+        """首选协议不通时要自动换备选协议，而不是直接返回空集。"""
+        pages = {"https://127.0.0.1:8090": (200, '<a href="/a">A</a>')}
+        _install_fake_aiohttp(monkeypatch, pages)
+        out = await _collector()._fallback_crawl("127.0.0.1:8090")
+        assert "https://127.0.0.1:8090/a" in out

@@ -814,3 +814,337 @@ def test_uac_non_numeric_value_is_treated_as_zero():
         )
     )
     assert [f for f in findings if f["method"] == "LDAP-USERS"] == []
+
+
+# --------------------------------------------------------------------------- #
+# P1-4：AD 攻击路径（纯计算，零网络）
+# --------------------------------------------------------------------------- #
+import ast as _ast
+
+from vulnclaw.engines import ad_attack_path as _path_mod
+from vulnclaw.engines.ad_attack_path import (
+    PATH_METHODS,
+    PRIVILEGED_GROUPS,
+    analyze_ad_attack_paths,
+)
+
+# 各查询的 filter（`_DEFAULT_QUERIES` 的 (kind, filter, attrs) 三元组）
+# ⚠️ 顺序是 users / groups / computers / trusts —— 不要按字面猜下标
+_USERS_FLT = _DEFAULT_QUERIES[0][1]
+_GROUPS_FLT = _DEFAULT_QUERIES[1][1]
+_COMPUTERS_FLT = _DEFAULT_QUERIES[2][1]
+
+
+def test_path_uac_bits_match_engine():
+    """两处 UAC 位值必须逐位相等 —— 漂移会让判定**静默失效**。
+
+    `ad_attack_path` 故意**重列**位值（不能 import `ad_enum_engine`，否则成环），
+    所以这个"重列"必须由机器校验。没有这条，改错一位 = 判定全错而测试全绿。
+    """
+    pairs = [
+        ("UAC_ACCOUNTDISABLE", "_UAC_ACCOUNTDISABLE"),
+        ("UAC_TRUSTED_FOR_DELEGATION", "_UAC_TRUSTED_FOR_DELEGATION"),
+        ("UAC_NOT_DELEGATED", "_UAC_NOT_DELEGATED"),
+        ("UAC_DONT_REQ_PREAUTH", "_UAC_DONT_REQ_PREAUTH"),
+        ("UAC_TRUSTED_TO_AUTH_FOR_DELEGATION", "_UAC_TRUSTED_TO_AUTH_FOR_DELEGATION"),
+    ]
+    for path_name, engine_name in pairs:
+        assert hasattr(_path_mod, path_name), f"ad_attack_path 缺 {path_name}"
+        assert hasattr(ad_mod, engine_name), f"ad_enum_engine 缺 {engine_name}"
+        assert getattr(_path_mod, path_name) == getattr(ad_mod, engine_name), (
+            f"UAC 位值漂移：{path_name}={hex(getattr(_path_mod, path_name))} vs "
+            f"{engine_name}={hex(getattr(ad_mod, engine_name))} ⇒ 判定静默失效"
+        )
+
+
+def test_path_module_imports_only_typing():
+    """AST：`ad_attack_path.py` 只允许 import `typing` / `__future__`。
+
+    有人加了 `requests`/`socket`/`ldap3` ⇒ "纯计算、零网络"的承诺当场变假。
+    """
+    tree = _ast.parse((ENGINES_DIR / "ad_attack_path.py").read_text(encoding="utf-8"))
+    imports = []
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Import):
+            imports += [a.name for a in node.names]
+        elif isinstance(node, _ast.ImportFrom):
+            imports.append(node.module or "")
+    allowed = {"typing", "__future__"}
+    bad = [i for i in imports if i.split(".")[0] not in allowed]
+    assert not bad, (
+        f"ad_attack_path.py 引入了 {bad} ⇒ 不再是纯计算模块"
+        f"（本单铁律：禁止 socket/requests/httpx/ldap3/impacket/subprocess）"
+    )
+
+
+def test_computers_query_requests_uac():
+    """R1：`computers` 查询必须请求 `userAccountControl`。
+
+    没有这个属性 ⇒ 计算机账户的委派位**永远取不回来**，
+    而真实域里无约束委派主要配在计算机上 ⇒ "无约束委派识别"是声明有、实际零。
+    """
+    attrs = dict((q[0], q[2]) for q in _DEFAULT_QUERIES)["computers"]
+    assert "userAccountControl" in attrs, (
+        f"computers 查询仍不取 userAccountControl；实际 attributes={attrs}"
+    )
+
+
+def _run_paths(entries_by_needle):
+    """跑一次真实 scan，返回全部 findings（走引擎，不是直接调模块）。"""
+    conn = _FakeConn(entries_by_needle=entries_by_needle)
+    return asyncio.run(
+        ADEnumEngine(ldap_factory=lambda *a: conn).scan(
+            LOOPBACK_TARGET, None, authorities=LOOPBACK_AUTH
+        )
+    )
+
+
+def _methods(findings):
+    return {f["method"] for f in findings}
+
+
+def test_asrep_path_requires_enabled_account():
+    """DONT_REQ_PREAUTH 且**未**禁用 ⇒ 产出 AD-PATH-ASREP。"""
+    dn = "CN=svc_roast,DC=corp,DC=local"
+    entry = _entry(
+        distinguishedName=dn, sAMAccountName="svc_roast",
+        userAccountControl=[0x00400000],          # DONT_REQ_PREAUTH，未禁用
+    )
+    found = _run_paths({_USERS_FLT: [entry]})
+    assert "AD-PATH-ASREP" in _methods(found), (
+        f"未启用预认证且未禁用的账户未产出 AS-REP 路径；methods={_methods(found)}"
+    )
+
+
+def test_asrep_path_suppressed_when_account_disabled():
+    """反向：DONT_REQ_PREAUTH **且** ACCOUNTDISABLE ⇒ **不产出**该路径。
+
+    没有这条 ⇒ 禁用的旧账户被报成可利用（误报）。
+    """
+    dn = "CN=old_disabled,DC=corp,DC=local"
+    entry = _entry(
+        distinguishedName=dn, sAMAccountName="old_disabled",
+        userAccountControl=[0x00400000 | 0x00000002],   # 预认证关 **且** 账户禁用
+    )
+    found = _run_paths({_USERS_FLT: [entry]})
+    assert "AD-PATH-ASREP" not in _methods(found), (
+        "禁用的旧账户被报成 AS-REP Roastable ⇒ 误报"
+    )
+
+
+def test_kerberoast_path_requires_spn():
+    """有 SPN ⇒ AD-PATH-KERBEROAST；无 SPN ⇒ 不产出。"""
+    with_spn = _entry(
+        distinguishedName="CN=svc_sql,DC=corp,DC=local", sAMAccountName="svc_sql",
+        userAccountControl=[0x00000200], servicePrincipalName=["MSSQLSvc/db.corp.local"],
+    )
+    assert "AD-PATH-KERBEROAST" in _methods(_run_paths({_USERS_FLT: [with_spn]}))
+
+    no_spn = _entry(
+        distinguishedName="CN=plain,DC=corp,DC=local", sAMAccountName="plain",
+        userAccountControl=[0x00000200],
+    )
+    assert "AD-PATH-KERBEROAST" not in _methods(_run_paths({_USERS_FLT: [no_spn]}))
+
+
+def test_unconstrained_delegation_on_computer():
+    """R1+R3.2 的目的：**计算机**账户置 TRUSTED_FOR_DELEGATION ⇒ 产出路径。"""
+    entry = _entry(
+        distinguishedName="CN=WEB01,DC=corp,DC=local", sAMAccountName="WEB01$",
+        operatingSystem="Windows Server 2019",
+        userAccountControl=[0x00080000],       # TRUSTED_FOR_DELEGATION
+    )
+    found = _run_paths({_COMPUTERS_FLT: [entry]})
+    assert "AD-PATH-UNCONSTRAINED-DELEG" in _methods(found), (
+        f"计算机账户的无约束委派未被识别；methods={_methods(found)}"
+    )
+
+
+def test_not_delegated_suppresses_delegation_path():
+    """反向：TRUSTED_FOR_DELEGATION **与** NOT_DELEGATED 同置 ⇒ **不产出**。
+
+    NOT_DELEGATED 是常见加固手段 —— 不判它就会把加固过的主机报成无约束委派（误报）。
+    """
+    entry = _entry(
+        distinguishedName="CN=HARDENED,DC=corp,DC=local", sAMAccountName="HARDENED$",
+        operatingSystem="Windows Server 2022",
+        userAccountControl=[0x00080000 | 0x00100000],   # 委派位 + NOT_DELEGATED
+    )
+    found = _run_paths({_COMPUTERS_FLT: [entry]})
+    assert "AD-PATH-UNCONSTRAINED-DELEG" not in _methods(found), (
+        "置了 NOT_DELEGATED（已加固）仍被报成无约束委派 ⇒ 误报"
+    )
+
+
+def test_protocol_transition_requires_both_bits():
+    """两个位同现 ⇒ AD-PATH-PROTOCOL-TRANSITION 且 Critical。"""
+    entry = _entry(
+        distinguishedName="CN=TRANS,DC=corp,DC=local", sAMAccountName="TRANS$",
+        userAccountControl=[0x01000000 | 0x00080000],   # 协议转换 + 委派
+    )
+    found = _run_paths({_COMPUTERS_FLT: [entry]})
+    paths = [f for f in found if f["method"] == "AD-PATH-PROTOCOL-TRANSITION"]
+    assert paths, f"协议转换+委派未被识别；methods={_methods(found)}"
+    assert paths[0]["severity"] == "Critical"
+
+
+def test_protocol_transition_alone_is_not_reported():
+    """反向：**只**置 TRUSTED_TO_AUTH_FOR_DELEGATION（正常约束委派）⇒ 不产出。
+
+    没有这条 ⇒ 把正常配置报成高危（误报）。
+    """
+    entry = _entry(
+        distinguishedName="CN=CONSTRAINED,DC=corp,DC=local", sAMAccountName="CONSTRAINED$",
+        userAccountControl=[0x01000000],       # 仅协议转换（正常约束委派）
+    )
+    found = _run_paths({_COMPUTERS_FLT: [entry]})
+    assert "AD-PATH-PROTOCOL-TRANSITION" not in _methods(found), (
+        "仅协议转换（正常约束委派配置）被报成可冒充任意用户 ⇒ 误报"
+    )
+
+
+def test_privileged_member_upgrades_severity():
+    """跨查询关联：同一属性组合，落在 `Domain Admins` 成员上应为 Critical。"""
+    dn = "CN=svc_roast,DC=corp,DC=local"
+    user = _entry(
+        distinguishedName=dn, sAMAccountName="svc_roast",
+        userAccountControl=[0x00400000],
+    )
+    group = _entry(
+        cn="Domain Admins", member=[dn],
+        distinguishedName="CN=Domain Admins,DC=corp,DC=local",
+    )
+    found = _run_paths({_USERS_FLT: [user], _GROUPS_FLT: [group]})
+    paths = [f for f in found if f["method"] == "AD-PATH-ASREP"]
+    assert paths, "特权组成员的 AS-REP 路径未产出"
+    assert paths[0]["severity"] == "Critical", (
+        f"域管成员的 AS-REP 应为 Critical，实际 {paths[0]['severity']} ⇒ 跨查询关联没生效"
+    )
+
+
+def test_admincount_orphan_requires_not_privileged():
+    """adminCount=1 且**不在**特权组 ⇒ 产出；在特权组 ⇒ 不产出。"""
+    orphan = _entry(
+        distinguishedName="CN=orphan,DC=corp,DC=local", sAMAccountName="orphan",
+        userAccountControl=[0x00000200], adminCount=["1"],
+    )
+    assert "AD-PATH-ADMINCOUNT-ORPHAN" in _methods(
+        _run_paths({_USERS_FLT: [orphan]}))
+
+    dn = "CN=still_admin,DC=corp,DC=local"
+    still = _entry(
+        distinguishedName=dn, sAMAccountName="still_admin",
+        userAccountControl=[0x00000200], adminCount=["1"],
+    )
+    group = _entry(
+        cn="Domain Admins", member=[dn],
+        distinguishedName="CN=Domain Admins,DC=corp,DC=local",
+    )
+    assert "AD-PATH-ADMINCOUNT-ORPHAN" not in _methods(
+        _run_paths({_USERS_FLT: [still], _GROUPS_FLT: [group]}))
+
+
+def test_clean_principal_produces_no_path():
+    """干净主体 ⇒ `analyze_ad_attack_paths` 返回 `[]`（照抄既有 :781 口径）。
+
+    没有这条 ⇒ 把判定写成 `if True:` 也会全绿。
+    """
+    out = analyze_ad_attack_paths(
+        [{"dn": "CN=clean,DC=corp,DC=local", "sam": "clean", "kind": "user",
+          "uac": 0x00000200, "spn": False, "admin_count": 0}],
+        {},
+    )
+    assert out == [], f"干净主体不该产出路径，实际 {out}"
+
+
+def test_path_methods_are_exactly_five():
+    """实测产出的 method 集合 == PATH_METHODS（防有人悄悄加第 6 种而不加反向对照）。
+
+    构造一个"五毒俱全"的主体，让五种路径全部触发。
+    """
+    full = _entry(
+        distinguishedName="CN=full,DC=corp,DC=local", sAMAccountName="full",
+        userAccountControl=[0x00400000 | 0x00080000 | 0x01000000],
+        servicePrincipalName=["HTTP/web.corp.local"],
+    )
+    orphan = _entry(
+        distinguishedName="CN=orphan,DC=corp,DC=local", sAMAccountName="orphan",
+        userAccountControl=[0x00000200], adminCount=["1"],
+    )
+    found = _run_paths({_USERS_FLT: [full, orphan]})
+    got = {f["method"] for f in found if str(f["method"]).startswith("AD-PATH-")}
+    assert got == set(PATH_METHODS), (
+        f"产出的路径 method 集合与 PATH_METHODS 不符：\n"
+        f"  多出={got - set(PATH_METHODS)}\n  缺少={set(PATH_METHODS) - got}"
+    )
+
+
+def test_evidence_carries_honesty_disclaimer():
+    """每条路径的 evidence 必须含"未做任何认证尝试" —— 不许暗示已验证可利用。"""
+    entry = _entry(
+        distinguishedName="CN=svc,DC=corp,DC=local", sAMAccountName="svc",
+        userAccountControl=[0x00400000],
+    )
+    found = _run_paths({_USERS_FLT: [entry]})
+    paths = [f for f in found if str(f["method"]).startswith("AD-PATH-")]
+    assert paths, "没有产出任何路径，本条无法验证"
+    for f in paths:
+        assert "未做任何认证尝试" in f["evidence"], (
+            f"{f['method']} 的 evidence 缺少诚实声明 ⇒ 读者会误以为已验证可利用"
+        )
+
+
+def test_search_call_count_unchanged():
+    """零新增流量：一次 scan 的 `search()` 次数必须与改动前一致。
+
+    ⚠️ 这是 R1 的**反向证明** —— 补属性**不许**新增查询。
+    """
+    conn = _FakeConn(entries_by_needle={})
+    asyncio.run(
+        ADEnumEngine(ldap_factory=lambda *a: conn).scan(
+            LOOPBACK_TARGET, None, authorities=LOOPBACK_AUTH
+        )
+    )
+    # 4 条 _DEFAULT_QUERIES + 1 次 machine-account-quota
+    assert len(conn.searches) == 5, (
+        f"search() 次数变了（实际 {len(conn.searches)}）⇒ 本单违反了零新增流量铁律"
+    )
+
+
+def test_unauthorized_scan_records_blocked(monkeypatch):
+    """R3.5：未授权 ⇒ 账本里记 **blocked**（不是静默 `return []`）。"""
+    from vulnclaw.core.coverage import (
+        STATUS_BLOCKED,
+        get_coverage_ledger,
+        reset_coverage_ledger,
+    )
+
+    # 授权失败的前提：parse_scope 给不出上界（走真的 _authorize，不绕过）
+    monkeypatch.setattr(ad_mod, "parse_scope", lambda *a, **k: None)
+    ledger = reset_coverage_ledger()          # 账本是进程级单例，必须重置
+    conn = _FakeConn(entries_by_needle={})
+    asyncio.run(
+        ADEnumEngine(ldap_factory=lambda *a: conn).scan(LOOPBACK_TARGET, None)
+    )
+    rows = [r for r in get_coverage_ledger()._rows if r.get("engine") == "ad_enum"]
+    assert rows, (
+        "未授权的 scan 在账本里**零留痕** ⇒ '没扫'与'没授权'在账本中长得一模一样"
+        "（本单 R3.5 要修的正是这件事）"
+    )
+    assert rows[-1]["status"] == STATUS_BLOCKED, (
+        f"未授权应记 blocked，实际 status={rows[-1]['status']}"
+    )
+
+
+def test_profile_ad_assessment_exists():
+    """R6：新增专用档位 `ad-assessment`，只跑 ad_enum。"""
+    from vulnclaw.core.scan_profiles import PROFILES
+
+    assert "ad-assessment" in PROFILES, f"缺少 ad-assessment；实际={sorted(PROFILES)}"
+    assert PROFILES["ad-assessment"].engines == ("ad_enum",)
+
+
+def test_privileged_groups_constant_is_stable():
+    """特权组集合不得悄悄扩大 —— 扩了就等于放宽判据。"""
+    assert PRIVILEGED_GROUPS == frozenset(
+        {"domain admins", "enterprise admins", "administrators"})

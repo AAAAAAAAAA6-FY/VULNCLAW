@@ -78,6 +78,54 @@ DETECTION_LEVELS: Tuple[str, ...] = (
 DETECTION_KEY = "detection"
 
 # ============================================================
+# 执行深度（execution_depth）—— 证据硬度，不是"证据齐不齐"
+# ============================================================
+#: 单条证据是"在哪一层跑出来的"。裁决层此前只看 url/type/
+#: observed_evidence 在不在（"证据齐"），于是把齐手当硬；本枚举补上
+#: "证据硬"这一维。
+EXECUTION_DEPTH_KEY = "execution_depth"
+
+#: 纯静态：模板匹配 / 源码规则 / 无任何执行痕迹
+EXECUTION_DEPTH_STATIC = "static"
+#: 替身：离线推演、mock 服务、伪造回包
+EXECUTION_DEPTH_MOCK = "mock"
+#: 沙箱内真跑：隔离环境（docker 等）里实际执行过 payload/脚本
+EXECUTION_DEPTH_CONTAINER = "container"
+#: 对真实目标真跑：直接打真实目标并收到真实响应
+EXECUTION_DEPTH_LIVE = "live"
+
+#: 从弱到硬（顺序即"证据硬度"顺序）
+EXECUTION_DEPTHS: Tuple[str, ...] = (
+    EXECUTION_DEPTH_STATIC,
+    EXECUTION_DEPTH_MOCK,
+    EXECUTION_DEPTH_CONTAINER,
+    EXECUTION_DEPTH_LIVE,
+)
+
+#: 缺省按最弱处理（fail-safe）：没记录 depth ⇒ 当 static。
+#: 绝不因为"没打标"就默认 live/container 去抬高结论。
+EXECUTION_DEPTH_DEFAULT = EXECUTION_DEPTH_STATIC
+
+
+def normalize_execution_depth(value: Any) -> str:
+    """把任意值规整成合法 execution_depth（未记录/非法 ⇒ static）。
+
+    fail-safe：只有明确记录了 static/mock/container/live 之一才认账，
+    其余（None、缺键、大小写/空格噪声、未知串）一律落 static。
+    """
+    if not isinstance(value, str):
+        return EXECUTION_DEPTH_DEFAULT
+    token = value.strip().lower()
+    return token if token in EXECUTION_DEPTHS else EXECUTION_DEPTH_DEFAULT
+
+
+def execution_depth_rank(value: Any) -> int:
+    """硬度排序（0=static … 3=live），未知值按 0 计。"""
+    token = normalize_execution_depth(value)
+    return EXECUTION_DEPTHS.index(token)
+
+
+# ============================================================
 # 10 态状态机
 # ============================================================
 STATUS_CANDIDATE = "candidate"
@@ -796,6 +844,11 @@ __all__ = [
     "DETECTION_LEVELS", "DETECTION_KEY", "DETECTION_STATUS",
     "DET_RULE_MATCH", "DET_RESPONSE_EVIDENCE", "DET_VERIFICATION",
     "DET_REPRODUCTION", "DET_OOB_CONFIRMED",
+    # 执行深度（证据硬度；刻意**不在** SCHEMA_ADDITIVE_KEYS —— 不进渲染附加键）
+    "EXECUTION_DEPTH_KEY", "EXECUTION_DEPTHS", "EXECUTION_DEPTH_DEFAULT",
+    "EXECUTION_DEPTH_STATIC", "EXECUTION_DEPTH_MOCK",
+    "EXECUTION_DEPTH_CONTAINER", "EXECUTION_DEPTH_LIVE",
+    "normalize_execution_depth", "execution_depth_rank",
     "STATUS_ORDER", "VALID_STATUSES", "STATUS_TRANSITIONS", "TERMINAL_STATUSES",
     "GOVERNANCE_STATUSES", "DETECTION_DERIVED_STATUSES",
     "STATUS_CANDIDATE", "STATUS_SUSPECTED", "STATUS_VERIFIED", "STATUS_REPRODUCED",

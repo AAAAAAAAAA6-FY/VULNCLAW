@@ -54,7 +54,7 @@ class ShiroRememberMeEngine(BaseEngine):
                         'url': base, 'parameter': 'rememberMe',
                         'payload': '(正常请求观察 Cookie)',
                         'type': 'Shiro框架-rememberMe指纹(正常响应)',
-                        'severity': 'Medium', 'ai_verdict': '中', 'confidence': 'high',
+                        'severity': 'Medium', 'engine_confidence': '中', 'confidence': 'high',
                         'evidence': f'正常请求 {base} 的响应 Set-Cookie 含 rememberMe —— Apache Shiro 框架暴露，'
                                     '若使用默认密钥/弱密钥且存在可反序列化组件，可构造 rememberMe 链触发 RCE (CVE-2016-4437)',
                         'status_code': status,
@@ -75,7 +75,7 @@ class ShiroRememberMeEngine(BaseEngine):
                         'url': base, 'parameter': 'rememberMe',
                         'payload': 'rememberMe=deadbeef',
                         'type': 'Shiro框架-rememberMe指纹(deleteMe)',
-                        'severity': 'Medium', 'ai_verdict': '中', 'confidence': 'high',
+                        'severity': 'Medium', 'engine_confidence': '中', 'confidence': 'high',
                         'evidence': '注入无效 rememberMe Cookie 后，响应 Set-Cookie 回 `rememberMe=deleteMe` '
                                     '—— Apache Shiro 框架暴露，存在 CVE-2016-4437 反序列化风险面',
                         'status_code': status2,
@@ -130,7 +130,7 @@ class SpringCloudGatewayEngine(BaseEngine):
                     'url': probe_url, 'parameter': '',
                     'payload': path,
                     'type': 'Spring Cloud Gateway 路由端点暴露',
-                    'severity': 'High', 'ai_verdict': '高', 'confidence': 'high',
+                    'severity': 'High', 'engine_confidence': '高', 'confidence': 'high',
                     'evidence': f'未授权访问 {probe_url} 返回网关路由/过滤器 JSON（{text[:80]}...）—— '
                                 'CVE-2022-22947 可在 route filter 注入 SpEL 实现 RCE',
                     'recommendation': '未使用网关 Actuator 则禁用 management 暴露；升级 Spring Cloud Gateway 并限制 actuator/gateway 端点',
@@ -180,7 +180,7 @@ class ContainerPlatformExposureEngine(BaseEngine):
                         'url': api_base + "/v2/", 'parameter': '',
                         'payload': "/v2/",
                         'type': 'Docker Registry v2 未授权暴露',
-                        'severity': 'High', 'ai_verdict': '高', 'confidence': 'high',
+                        'severity': 'High', 'engine_confidence': '高', 'confidence': 'high',
                         'evidence': f'请求 {api_base}/v2/ 返回 200 且头 Docker-Distribution-Api-Version={drv} —— '
                                     'Docker 私有仓库未授权，可尝试 /v2/_catalog 枚举镜像',
                         'recommendation': '对 Registry 启用认证与 TLS，限制 Docker-Distribution-Api-Version 暴露',
@@ -199,7 +199,7 @@ class ContainerPlatformExposureEngine(BaseEngine):
                         'url': api_base + "/version", 'parameter': '',
                         'payload': "/version",
                         'type': 'Kubernetes API Server 未授权暴露',
-                        'severity': 'High', 'ai_verdict': '高', 'confidence': 'high',
+                        'severity': 'High', 'engine_confidence': '高', 'confidence': 'high',
                         'evidence': f'请求 {api_base}/version 返回 k8s 版本 JSON（{(text or "")[:80]}...）—— '
                                     '若未启用 RBAC 可进一步未授权读取集群数据',
                         'recommendation': '对 kube-apiserver 启用认证 + RBAC，并仅内网/受信网络访问',
@@ -256,7 +256,7 @@ class AdminConsoleExposureEngine(BaseEngine):
                     'url': probe_url, 'parameter': '',
                     'payload': path,
                     'type': f'{title} 暴露',
-                    'severity': severity, 'ai_verdict': '中', 'confidence': 'high',
+                    'severity': severity, 'engine_confidence': '中', 'confidence': 'high',
                     'evidence': f'访问 {probe_url}（状态 {status}）命中 `{title}` 指纹 —— 管理面暴露，尝试默认口令/已知 CVE',
                     'status_code': status,
                     'recommendation': f'限制 {title} 访问（IP 白名单/内网），禁用默认口令，及时修补已知 CVE',
@@ -389,7 +389,7 @@ class CloudAndContainerExposureEngine(BaseEngine):
         return {
             "url": url, "parameter": "", "payload": url,
             "type": title, "severity": severity,
-            "ai_verdict": {"High": "高", "Medium": "中", "Info": "信息"}.get(severity, "中"),
+            "engine_confidence": {"High": "高", "Medium": "中", "Info": "信息"}.get(severity, "中"),
             "confidence": "medium",
             "evidence": f"探测 {url} 返回可用响应/特征，暴露面需确认",
             "recommendation": "对管理面启用认证+RBAC/网络隔离；云元数据服务建议升级并强制 IMDSv2",

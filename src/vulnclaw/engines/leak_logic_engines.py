@@ -81,7 +81,7 @@ class SpringActuatorEngine(_ProbeEngine):
                 'url': probe_url, 'parameter': '',
                 'payload': path,
                 'type': 'Spring Actuator heapdump批量泄露',
-                'severity': 'High', 'ai_verdict': '高', 'confidence': 'high',
+                'severity': 'High', 'engine_confidence': '高', 'confidence': 'high',
                 'evidence': f'未授权访问 {probe_url} 返回堆转储二进制（content-type={ctype}，约 {len(text)}B）',
                 'recommendation': '生产禁用 Actuator 或仅内网+鉴权暴露 management.endpoints.web.exposure',
             })
@@ -92,7 +92,7 @@ class SpringActuatorEngine(_ProbeEngine):
                 'url': probe_url, 'parameter': '',
                 'payload': path,
                 'type': 'Spring Actuator 环境配置泄露',
-                'severity': 'High', 'ai_verdict': '高', 'confidence': 'high',
+                'severity': 'High', 'engine_confidence': '高', 'confidence': 'high',
                 'evidence': f'未授权访问 {probe_url} 泄露环境配置（命中环境键特征）',
                 'recommendation': '生产禁用 Actuator 或限制 env/configprops 端点',
             })
@@ -105,7 +105,7 @@ class SpringActuatorEngine(_ProbeEngine):
                 'url': probe_url, 'parameter': '',
                 'payload': path,
                 'type': 'Spring Actuator health端点暴露',
-                'severity': 'Medium', 'ai_verdict': '高', 'confidence': 'high',
+                'severity': 'Medium', 'engine_confidence': '高', 'confidence': 'high',
                 'evidence': f'未授权访问 {probe_url} 返回健康状态 JSON（{text[:60]}...）',
                 'recommendation': '生产限定 Actuator 端点访问',
             })
@@ -116,7 +116,7 @@ class SpringActuatorEngine(_ProbeEngine):
                 'url': probe_url, 'parameter': '',
                 'payload': path,
                 'type': 'Spring Actuator 端点暴露',
-                'severity': 'Medium', 'ai_verdict': '中', 'confidence': 'medium',
+                'severity': 'Medium', 'engine_confidence': '中', 'confidence': 'medium',
                 'evidence': f'未授权访问 {probe_url} 返回 JSON（content-type={ctype}）',
                 'recommendation': '生产禁用 Actuator 或做访问控制',
             })
@@ -215,7 +215,7 @@ class SourceCodeLeakEngine(_ProbeEngine):
                     'url': probe_url, 'parameter': '',
                     'payload': path,
                     'type': f'源码/版本控制泄露({path})',
-                    'severity': severity, 'ai_verdict': '高', 'confidence': 'high',
+                    'severity': severity, 'engine_confidence': '高', 'confidence': 'high',
                     'evidence': f'{probe_url} 可未授权访问：{evidence}',
                     'recommendation': '生产移除 .git/.svn/.DS_Store/.idea 等元数据目录，或在 Web 服务器/WAF 拦截点(.)开头路径',
                 })
@@ -305,7 +305,7 @@ class AuthEnumerationEngine(BaseEngine):
                 'url': login_url, 'parameter': 'username',
                 'payload': f'{existing_user} vs {ghost_user}',
                 'type': '用户枚举(响应差异)',
-                'severity': 'Medium', 'ai_verdict': '中', 'confidence': 'low',
+                'severity': 'Medium', 'engine_confidence': '中', 'confidence': 'low',
                 'evidence': f"对 {login_url} 比对存在用户 `{existing_user}` 与随机用户 `{ghost_user}`：{'；'.join(bits)}。黑盒判定，建议人工复核",
                 'recommendation': '统一登录失败提示（不区分用户是否存在），并加入速率限制/账户锁定',
             }

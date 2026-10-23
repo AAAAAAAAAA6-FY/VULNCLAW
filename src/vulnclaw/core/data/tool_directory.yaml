@@ -48,27 +48,25 @@ tools:
     # `trivy --version` 实测 RC=0 / Version 0.74.0。
     ver: "0.74.0"
     danger: safe
-  commix:
-    capability: cross_check
-    danger: guarded
-    # 2026-09-18 补录（"声明 ≠ 接线"清单扫描发现，见
-    # docs/records/incidents/2026-09-11-declared-not-wired.md）：由
-    # modules/vuln_scanner/cross_verify.py::_run_commix 经 run_tool("commix") 直调 ——
-    # CMDi 类 finding 的开源二次对照（cross_check_enabled 默认 True）。
-    # 此前它**不在任何清单**（治目/tools.yaml/tools_auto/AI specs 全无）⇒
-    # tool_available("commix") 恒 False ⇒ 该对照从未真正执行过（与 arjun 同型）。
-    # 现状：二进制未安装（Python 脚本型工具，Windows 需 pip/git 安装），
-    # 属"已接线但二进制缺失"，fail-open 跳过，不影响主流程。
   gitleaks:
     capability: secret_scan
     danger: safe
-  waybackurls:
-    capability: endpoint_discovery
-    danger: safe
+  # 2026-10-15 移除 waybackurls / waybackrobots / gospider / fff / commix —— 见
+  # _runtime_cache/verify/acc/TOOLS_10_GAP.md §4-§7、§9 的逐项实测裁决：
+  #   · waybackurls   —— 与 gau 同能力同候选链同解析函数（recon.py:1848-1852）；
+  #                      实测 12.4s 返回 **0 行**，gau 同链返回 7434 行 ⇒ 冗余。
+  #   · waybackrobots —— 实测 0.1–0.2s 返回 0 行（web.archive.org 单程 12–14s）
+  #                      ⇒ **根本没发起网络请求**，任何目标都恒空。
+  #   · gospider      —— 与 katana/rad 同链同产出类型（一个 Set[str] 三个爬虫）；
+  #                      二进制可用但属边际第三个 ⇒ 冗余。
+  #   · fff           —— 与 ffuf（dir_brute 链唯一候选）重叠；且 recon.py:2324 已
+  #                      明确记录 fff **不是目录模糊工具**，真实能力是并发抓 stdin
+  #                      URL 列表 ⇒ 能力错配。
+  #   · commix        —— 二进制**根本装不上**：不在 utils.py::THIRDPARTY_TOOLS
+  #                      （2706-2865，15 项）里 ⇒ `--download-thirdparty` 永远取不到；
+  #                      且 cmdi 引擎（engines/web_injection_engines.py:1009）本身
+  #                      已做独立 OOB 确认 ⇒ 该 cross_check 属结构性不可得。
   gau:
-    capability: endpoint_discovery
-    danger: safe
-  gospider:
     capability: endpoint_discovery
     danger: safe
   katana:
@@ -175,7 +173,20 @@ tools:
     danger: guarded
     ver: "4.2.0"          # 实测 `amass -version` -> v4.2.0
     # 实测路径 go/bin/amass.EXE（Go 全局安装，不在 thirdparty）。
-    # 与 subfinder 互补：subfinder 偏被动 API 聚合，amass 偏主动枚举 + DNS 区域传输。
+    # 🔴 2026-10-14 三处更正（全部来自实测，见 _runtime_cache/verify/acc/amass_*_probe.py）：
+    #   ① 原文写「amass 偏主动枚举 + DNS 区域传输」**不准确**：
+    #      `amass enum` 默认就是**被动**模式（`-h` 明写 `-passive` "Deprecated since
+    #      passive is the default setting"）；主动行为要显式加 `-active`（区域传输/
+    #      证书名抓取）或 `-brute`。⇒ 不能按"它自己会主动打"来评估其 danger 画像。
+    #   ② `-timeout` 单位是**分钟**不是秒（`-h`: "Number of minutes to let
+    #      enumeration run before quitting"）—— 照 subfinder 的秒数写法会超时 60 倍。
+    #   ③ 本机**跑不出可解析结果**：默认要写 `%APPDATA%\amass`（日志/DB），而沙箱
+    #      仓库外不可写 ⇒ `Failed to open the log file ... Access is denied` +
+    #      `attempt to write a readonly database (8)`；把 APPDATA/HOME/-dir 重定向到
+    #      可写目录后仍为 90s 超时、`-o` 文件 849 B 且**主机名行 0 条**。
+    # ⇒ 因此**不接线**是有据的决定，不是遗漏：`tool_available()` 返回 True 但执行
+    #   产出为空，正是 recon.py 明确禁止的「执行成功但解析为空」假阴性
+    #   （比不降级更糟）。接线前必须先在本机拿到可解析的真实输出样本。
   # ---- 2026-09-17 补录（第三批）：又一组"有实无名" ----
   # 判定依据：`thirdparty/tools.yaml` 里已有完整配置、`modules/recon.py` 里**真的在调用**、
   # 且 `tool_available()` 实测为 True，但本治理目录此前漏声明。
@@ -192,25 +203,22 @@ tools:
     danger: safe
     ver: "1.3.1"          # 与 core/utils.py::_TOOLS 下载条目一致（本例为下载安装）
     # 实测可用（thirdparty/cdncheck.exe）。用途：CDN/WAF 识别（recon._detect_cdn）。
-  fff:
-    capability: dir_brute
-    danger: safe
-    ver: "0.0.0-20210805215830-544f7e5983ec"   # 实测 `go version -m fff.exe` 的模块版本
-    # 上游不发 release 二进制，只能 `go install github.com/tomnomnom/fff@latest` 安装 →
-    # 版本随拉取时间漂移。此处记录的是**首次安装时的实际版本**，便于审计追溯；
-    # 若后续重装导致版本变化，应更新本字段（这正是"版本钉定"承诺要求的动作）。
-    # 实测可用（Go bin，故不在 thirdparty 顶层）。用途：批量路径存在性探测（recon._file_ffuzz）。
+  # 2026-10-15 移除 fff —— 见 _runtime_cache/verify/acc/TOOLS_10_GAP.md §7：
+  #   与 ffuf 重叠（`dir_brute` 链唯一候选本就是 ffuf，fff 从来不在该链里），且
+  #   modules/recon.py:2324 已明确记录 fff（tomnomnom，"The Fairly Fast Fetcher"）
+  #   **不是目录模糊工具** —— 真实能力是并发抓 stdin 上的 URL 列表。原调用点
+  #   `_file_ffuzz` 喂的是**内置 50 词硬编码字典**，正是 ffuf 用真实字典/递归/匹配器
+  #   该做的事 ⇒ 能力错配 + 冗余，二者留一取 ffuf（实测可用）。
   unfurl:
     capability: endpoint_discovery
     danger: safe
     ver: "0.4.3"          # 与 core/utils.py::_TOOLS 下载条目一致（本例为下载安装）
     # 实测可用（thirdparty/unfurl.exe）。用途：URL 各部位解析统计（recon._unfurl_stats）。
-  waybackrobots:
-    capability: endpoint_discovery
-    danger: safe
-    ver: "1.0.1"          # 与 core/utils.py::_TOOLS 下载条目一致（本例为下载安装）
-    # 实测可用（thirdparty/waybackrobots.exe）。用途：Wayback 历史 robots.txt 路径提取
-    # （recon._fetch_robots_paths）。⚠️ 依赖 web.archive.org，本机不可达时会静默返回空。
+  # 2026-10-15 移除 waybackrobots —— 见 _runtime_cache/verify/acc/TOOLS_10_GAP.md §5：
+  #   二进制存在（thirdparty/waybackrobots.exe）但**实测 0.1–0.2s 返回 0 行**，
+  #   而 web.archive.org 单程实测 12–14s ⇒ 它**根本没发起网络请求**，对任何目标
+  #   （含强归档站点）都恒为空集。原条目把原因写成"依赖 web.archive.org，本机不可达
+  #   时静默返回空"—— 但归档站已实测**可达**，该解释不再成立，空结果属硬功能失败。
   wevtutil:
     capability: host_forensics
     danger: safe
@@ -218,6 +226,24 @@ tools:
     # 调用点：modules/forensics/host_collector.py（只读 `qe` 查询；变更类子命令被
     # guard_readonly_args 直接拒绝，见该模块红线 1）。
     # ⚠️ Security 日志需要管理员权限：普通权限下采集器降级为 SKIPPED 并说明原因。
+  # ---- 2026-10-18 补录：本地直通名（脚本基准框架专用）----
+  # scripts/ctf_benchmark.py 起本地 fixture / 调本仓扫描器走 run_tool("__ctf_fixture__" /
+  # "__ctf_scanner__")（tool_registry.py:1313 直通分支）。它们不是外置二进制，而是
+  # 本仓自身的执行面：
+  #   · __ctf_fixture__  —— venv python 执行 _runtime_cache/ctf_bench/<id>/fixture.py
+  #     （标准库 ThreadingHTTPServer，模仿 local_lab 模式起 127.0.0.1:18101+ 单题端口）。
+  #   · __ctf_scanner__  —— venv python 执行本仓 scan.py（scan -t <URL> --profile <档>
+  #     --no-proxy --no-passive --initial-qps 1），即"扫描器自测"。
+  # 声明形态：capability 只作治理可见性标签（不进任何 capabilities.candidates 候选链，
+  # 与 dalfox 下方"辅助件不进候选链"同一纪律）；路径解析由 run_tool 直通分支直接执行
+  # argv，不经 resolve_tool_path（故无需 executable/ver/sha256 字段——执行的是
+  # 仓库内源码而非二进制分发）。
+  __ctf_fixture__:
+    capability: local_fixture
+    danger: safe
+  __ctf_scanner__:
+    capability: ctf_scan_wrapper
+    danger: safe
 
 # 能力级降级链：candidates 按序尝试（缺失/不健康自动跳过）；
 # 全部不可用时落 builtin_fallback（纯内置实现，永远在线）。
@@ -234,13 +260,25 @@ capabilities:
   host_forensics:
     candidates: [wevtutil]
     builtin_fallback: none
-  # 交叉验证层（cross_verify.py 的 CMDi 开源二次对照）；commix 未安装时
-  # raise 不了降级——该层本身 fail-open（工具缺失/失败一律保留引擎原判定）。
+  # 交叉验证层（cross_verify.py 的 CMDi 开源二次对照）。
+  # 2026-10-15：**移除 commix 候选**（原 `candidates: [commix]`）——
+  #   见 _runtime_cache/verify/acc/TOOLS_10_GAP.md §9：commix 二进制**根本装不上**
+  #   （不在 `core/utils.py::THIRDPARTY_TOOLS` 2706-2865 的 15 项之列 ⇒
+  #   `python scan.py setup --download-thirdparty` 永远取不到它），属"结构性不可得"，
+  #   留着只会让治理视图里出现一条永远 MISS 的候选。
+  #   能力不丢：cmdi 引擎本身已做独立 OOB 确认（`engines/web_injection_engines.py:1009`
+  #   「支持 interactsh 外带确认」+ `:1084-1086` nslookup/dig 外带 payload），
+  #   该层 fail-open 语义不变（工具缺失/失败一律保留引擎原判定）。
+  #   ⚠️ 故本能力现为「无外部候选」；`candidates: []` 是**有意的空链**，不是漏写。
+  #   恢复条件：commix 以 release 资产形式进入 THIRDPARTY_TOOLS，或改为 pip 安装路径。
   cross_check:
-    candidates: [commix]
+    candidates: []
     builtin_fallback: none
   endpoint_discovery:
-    candidates: [waybackurls, gau, gospider, katana, rad]
+    # 2026-10-15：移除 waybackurls / gospider（见本文件 tools 段的移除说明）。
+    # 剩余 gau / katana / rad 三者产出**不同类型**（历史 URL / HTML 爬取 / 浏览器爬取），
+    # 非相互替代 —— 原 5 项里被删的两项恰是与 gau、katana 同型的冗余项。
+    candidates: [gau, katana, rad]
     builtin_fallback: crawler_bfs            # modules/recon 同源 BFS 爬虫
     # 2026-09-17：补 rad（实测可用）。⚠️ candidates 只承担"治理可见性"——真正调度在
     # modules/recon 的 _collect_* 等硬编码调用处，见本文件顶部"声明 ≠ 接线"纪律。
@@ -263,6 +301,7 @@ capabilities:
     builtin_fallback: none
     # 2026-09-18：dirsearch 已移除（实测 thirdparty/dirsearch/ 不存在）→ 候选链收敛为 ffuf。
     # 2026-09-17：原为 [ffuf, gobuster, dirbuster] → 移除零调用的后两者。
+    # 2026-10-15：fff 声明已删除（它**从来不在本链里**）；ffuf 仍是唯一目录爆破候选。
     # 注意——`core/mcp_server.SCANNER_UA_PATTERNS` 里的 "gobuster"/"dirbuster"
     # 是**识别他人扫描**用的 UA 特征串，与工具集成无关，保持不变。
   port_scan:

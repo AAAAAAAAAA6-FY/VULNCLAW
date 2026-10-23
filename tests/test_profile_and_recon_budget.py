@@ -102,12 +102,34 @@ class TestProfileRegistry:
             "若你真要加，请先想清楚它与 SCAN_PROFILE 的歧义。")
 
         ln = PROFILES[LIGHT_PROFILE]
-        budgeted = {k: v.budget_requests for k, v in PROFILES.items() if v.budget_requests}
+        # ⚠️ 2026-10-11：比较集合排除**专用单引擎档位**。
+        #    `ad-assessment`（新增，见 P1-4 工作单 R6）的 engines=("ad_enum",) 且
+        #    budget_requests=50 —— 它是"只跑 AD 只读枚举"的**专用**档位，
+        #    与"通用扫描档位里谁最轻"不是同一条比较轴（它只发 LDAP 查询，
+        #    跟跑全量引擎的档位比请求预算没有意义）。
+        #    ⇒ 这里只改**比较集合**，不改测试语义：
+        #      「low-noise 必须是**通用**档位里请求预算/并发最低的」仍然成立且仍被断言。
+        #      （若将来有第二个专用档位，一并加进 _SPECIALIZED 并在报告里说明。）
+        # 2026-10-12：按上一条指示补登记两个新的专用单引擎档位：
+        #   `ot-readonly`（engines=("ot_probe",)）与 `fuzz-optin`（engines=("protocol_fuzz",)）
+        #   —— 与 `ad-assessment` 完全同型：都是"只跑一个引擎"的**专用**档位，
+        #   与"通用扫描档位里谁最轻"不是同一条比较轴。
+        #   ⚠️ 不登记就会红：两者 budget_requests=50（真值 ⇒ 进 budgeted），
+        #      且 concurrency=1（〈low-noise 的 2）⇒ 并发比较也会翻。
+        _SPECIALIZED = {"ad-assessment", "ot-readonly", "fuzz-optin"}
+        budgeted = {
+            k: v.budget_requests
+            for k, v in PROFILES.items()
+            if v.budget_requests and k not in _SPECIALIZED
+        }
         assert ln.budget_requests == min(budgeted.values()), (
             f"{LIGHT_PROFILE} 不再是最省的预算档："
             f"{ln.budget_requests} vs 各档 {budgeted}")
-        assert ln.concurrency == min(p.concurrency for p in PROFILES.values()), (
-            f"{LIGHT_PROFILE} 不再是最低并发档（并发={ln.concurrency}）")
+        # 同上：并发比较也排除专用单引擎档位（`ad-assessment` concurrency=1，
+        # 但那是因为它只有一个引擎，不是"通用档位里最保守"的意思）。
+        assert ln.concurrency == min(
+            p.concurrency for k, p in PROFILES.items() if k not in _SPECIALIZED
+        ), f"{LIGHT_PROFILE} 不再是最低并发档（并发={ln.concurrency}）"
 
     def test_safe_is_only_valid_on_scan_profile_axis(self):
         """⛔ `safe` 合法的地方是 `SCAN_PROFILE`（settings），不是 `--profile`。

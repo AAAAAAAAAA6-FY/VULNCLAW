@@ -66,6 +66,21 @@ def verify_cookie_sync(domain: str, cookies: Dict[str, str]) -> bool:
     return False
 
 
+def _stdin_is_usable() -> bool:
+    """stdin 是否可安全交互（2026-10-23 r27-stdin：isatty 在 ConPTY 下不可信）。
+
+    与 `runners/scan_runner._stdin_is_usable` 同源判据；此处内联避免 core → runners 反向依赖。
+    """
+    for _k in ("VULNCLAW_NONINTERACTIVE", "CI", "GITHUB_ACTIONS", "TF_BUILD"):
+        if str(os.environ.get(_k, "")).strip().lower() in ("1", "true", "yes"):
+            return False
+    try:
+        if sys.stdin is None or sys.stdin.closed:
+            return False
+        return bool(sys.stdin.isatty())
+    except (ValueError, OSError):
+        return False
+
 def get_accounts_interactive(default_domain: str) -> List[Dict]:
     print("\n" + "=" * 60)
     print("🍪 请输入两个账户的 Cookie 信息（用于越权测试）")
@@ -75,6 +90,9 @@ def get_accounts_interactive(default_domain: str) -> List[Dict]:
     print("每个账户只需粘贴 Cookie 字符串即可。\n")
     sys.stdout.flush()
 
+    if not _stdin_is_usable():
+        print("ℹ️ 非交互环境（stdin 不是可用终端），跳过双账户 Cookie 输入，改走单会话模式")
+        return []
     accounts = []
     role_names = ["用户A", "用户B"]
 

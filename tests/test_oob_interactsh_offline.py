@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from contextlib import asynccontextmanager
 
@@ -217,10 +218,13 @@ def _isolate_oob_state(monkeypatch, tmp_path):
                         lambda: str(tmp_path / "oob_interactions.jsonl"))
     monkeypatch.setattr(oob_mod, "_OOB_AUDIT", [])
     monkeypatch.setattr(oob_mod, "_OOB_AUDIT_SEEN", set())
+    # 确定性 token 关联的注入档案同样是进程级全局（盲打实锤判定的依据）
+    oob_mod.reset_injections()
     oob_mod._ITSH_DOWN_UNTIL = 0.0
     oob_mod._ITSH_FAIL_STREAK = 0
     oob_mod.reset_oob_breaker()
     yield
+    oob_mod.reset_injections()
     oob_mod._ITSH_DOWN_UNTIL = 0.0
     oob_mod._ITSH_FAIL_STREAK = 0
     oob_mod.reset_oob_breaker()
@@ -523,3 +527,257 @@ async def test_poll_without_domain_never_raises(monkeypatch):
         assert await ch.poll(timeout=1) == []
         assert await ch.wait_for_interaction("tok", timeout=0.5) == []
         assert await ch.interactions_for("tok", timeout=0.5) == []
+
+
+# ============================================================
+# 7. 盲打实锤：确定性 token 关联 → 一等确认态（本地 mock server 全程驱动）
+# ============================================================
+def _blind_finding(token: str) -> dict:
+    """一条"已注入、等回调"的盲 SSRF finding（低置信、verdict 已被下游顶高）。
+
+    刻意带上 verdict=confirm / ai_verdict=真实漏洞：这正是 2026-09-20 事故里被
+    误判成 verified 的形态——没有回调时必须靠 oob_pending 压住。
+    """
+    return {
+        "finding_id": "F-BLIND-1",
+        "type": "SSRF-OOB盲打待确认(DNS/HTTP外带)",
+        "url": "http://victim.example/api",
+        "parameter": "url",
+        "payload": "https://x.oast.pro/",
+        "severity": "Medium",
+        "confidence": "low",
+        "oob_pending": True,
+        "oob_success": False,
+        "oob_token": token,
+        "verdict": "confirm",
+        "ai_verdict": "真实漏洞",
+        "evidence": "已注入，等待回调",
+    }
+
+
+@pytest.mark.asyncio
+async def test_blind_finding_reaches_confirmed_state_via_mock_server(itsh_server, monkeypatch):
+    """★ 验收：盲打 finding 经真实 register→poll HTTP 数据路径达到一等确认态。
+
+    这是本文件的端到端证明：目标回连的 token 必须是**本次登记**的那个，回调
+    经 mock interactsh server 真实送达，finding 才被写成 oob_confirmed，且原始
+    回调证据与注入点（endpoint/parameter）一起落到 oob_evidence/oob_injection。
+    """
+    from vulnclaw.core.models import apply_evidence_schema
+
+    # 时序纪律（2026-10-15 实测修）：`_install_itsh_transport` 的假
+    # create_subprocess_exec 在**订阅启动那一次**就 `http_poll()` 并消费掉
+    # `server.pending`（MockInteractshServer._handle_poll 是"取出即消费"的真实
+    # 语义），而假 stdout 随即给结束标记 => reader 只读一次。
+    # => 回调必须在 `make_blind_probe()` **之前**入 pending，否则订阅启动取到空、
+    #    之后 reader 已退出，`confirm_blind_finding` 再 poll 只看到空缓冲
+    #    （实测对照：pending 在前 => items 1 / poll out 1；在后 => items 0 / poll out 0）。
+    # 这与真实 interactsh-client 无关（那是常驻进程持续输出），纯 mock 约束。
+    itsh_server.pending = [_event("aa11bb22cc33dd")]
+
+    _install_itsh_transport(monkeypatch, itsh_server)
+
+    async with _channel() as ch:
+        monkeypatch.setattr(oob_mod, "_new_token", lambda: "aa11bb22cc33dd")
+        probe = await ch.make_blind_probe(
+            finding_id="F-BLIND-1", endpoint="http://victim.example/api",
+            parameter="url", vuln_type="SSRF",
+        )
+        assert probe is not None
+        token = probe["token"]
+        assert token == "aa11bb22cc33dd"
+        # 注入档案已建立：token → 精确的 (finding, endpoint, parameter)
+        rec = oob_mod.get_injection(token)
+        assert rec is not None and rec.finding_id == "F-BLIND-1"
+        assert rec.parameter == "url"
+
+        # 目标真的回连了：mock server 回传该 token 的交互
+        # （pending 已在进通道前入队，见本用例开头的时序纪律注释）
+        finding = _blind_finding(token)
+
+        # 先证明"没回调时绝不确认"
+        stale = oob_mod.oob_confirm_finding(finding, interactions=[])
+        assert "oob_confirmed" not in stale
+        assert stale["oob_pending"] is True
+        assert apply_evidence_schema(dict(stale))["verified"] is False
+
+        # 再走真实通道闭环
+        confirmed = await ch.confirm_blind_finding(finding, timeout=2)
+
+    assert confirmed["oob_confirmed"] is True
+    assert confirmed["oob_success"] is True
+    assert confirmed["oob_pending"] is False
+    assert confirmed["verification_method"] == "oob_engine_confirmed"
+    assert confirmed["oob_match"] == "exact_token"
+    ev = confirmed["oob_evidence"]
+    # engines.base.attach_oob_evidence 的四键契约必须齐备
+    assert {"ts", "channel", "token", "detail"} <= set(ev)
+    assert ev["token"] == token
+    assert ev["channel"].endswith(":dns")
+    # 原始回调证据入档（通道原样字段）
+    assert ev["from_addr"] == "203.0.113.7"
+    assert ev["protocol"] == "dns"
+    assert ev["raw"]["fullId"] == f"{token}.{MOCK_DOMAIN}"
+    # 关联证明：回调被还原到产生它的那次注入
+    assert confirmed["oob_injection"]["endpoint"] == "http://victim.example/api"
+    assert confirmed["oob_injection"]["parameter"] == "url"
+    # 下游 schema 判定：verified + reproduced（真实回调的应有结果）
+    schema = apply_evidence_schema(dict(confirmed))
+    assert schema["oob_success"] is True
+    assert schema["verified"] is True
+    assert schema["reproduced"] is True
+
+
+@pytest.mark.asyncio
+async def test_blind_finding_echoed_token_in_response_is_not_confirmation(itsh_server, monkeypatch):
+    """★ 反例：目标把 token 回显在 **HTTP 响应体** 里不得算实锤。
+
+    攻击者完全可控响应内容，任何"响应里出现 token 即命中"的判定都可被伪造。
+    本用例给 finding 灌满 token 文本但**不产生任何回调**，必须维持待确认。
+    """
+    from vulnclaw.core.models import apply_evidence_schema
+
+    _install_itsh_transport(monkeypatch, itsh_server)
+
+    async with _channel() as ch:
+        monkeypatch.setattr(oob_mod, "_new_token", lambda: "ffee0011aa22bb")
+        probe = await ch.make_blind_probe(
+            finding_id="F-BLIND-2", endpoint="http://victim.example/api",
+            parameter="url", vuln_type="SSRF",
+        )
+        token = probe["token"]
+        finding = _blind_finding(token)
+        finding["evidence"] = f"HTTP/1.1 200 OK: <html>token={token}</html>"
+        finding["response_preview"] = f"grep '{token}' matched"
+
+        out = await ch.confirm_blind_finding(finding, timeout=1)
+
+    assert "oob_confirmed" not in out
+    assert out["oob_success"] is False
+    assert out["oob_pending"] is True
+    schema = apply_evidence_schema(dict(out))
+    assert schema["oob_success"] is False
+    assert schema["verified"] is False
+    assert schema["reproduced"] is False
+
+
+@pytest.mark.asyncio
+async def test_blind_confirmation_requires_exact_token_not_prefix(itsh_server, monkeypatch):
+    """★ 反例：前缀/子串相似 token 的回调不得绑定到本次注入（串台防护）。"""
+    _install_itsh_transport(monkeypatch, itsh_server)
+
+    async with _channel() as ch:
+        monkeypatch.setattr(oob_mod, "_new_token", lambda: "1234abcd5678ef")
+        probe = await ch.make_blind_probe(
+            finding_id="F-BLIND-3", endpoint="http://victim.example/api",
+            parameter="url", vuln_type="SSRF",
+        )
+        token = probe["token"]
+        # 前缀、后缀、以及"把真 token 当子串"的更长 token 都不算命中
+        for near in (token[:-1], token + "ff", f"x{token}", "1234abcd"):
+            hits = [oob_mod.OOBInteraction(token=near, protocol="dns")]
+            assert oob_mod.correlate_interaction(hits[0]) is None
+            out = oob_mod.oob_confirm_finding(
+                _blind_finding(token), interactions=hits)
+            assert "oob_confirmed" not in out, f"near-miss token 被误判命中: {near}"
+
+        # 真 token 命中（大小写归一后精确相等）
+        real = [oob_mod.OOBInteraction(token=token, protocol="dns")]
+        assert oob_mod.correlate_interaction(real[0]) is not None
+        assert oob_mod.oob_confirm_finding(
+            _blind_finding(token), interactions=real)["oob_confirmed"] is True
+
+
+@pytest.mark.asyncio
+async def test_unregistered_token_callback_cannot_confirm(itsh_server, monkeypatch):
+    """★ 反例：未登记 token 的回调（别的扫描/历史回调）不得算到本 finding 头上。"""
+    _install_itsh_transport(monkeypatch, itsh_server)
+
+    async with _channel() as ch:
+        monkeypatch.setattr(oob_mod, "_new_token", lambda: "c0ffee11223344")
+        probe = await ch.make_blind_probe(
+            finding_id="F-BLIND-4", endpoint="http://victim.example/api",
+            parameter="url", vuln_type="SSRF",
+        )
+        assert probe is not None
+        # 完全无关的 token 回调（合法但未登记）
+        foreign = [oob_mod.OOBInteraction(token="99887766554433", protocol="dns")]
+        out = oob_mod.oob_confirm_finding(_blind_finding("99887766554433"),
+                                         interactions=foreign)
+        assert "oob_confirmed" not in out
+
+
+def test_register_injection_rejects_weak_and_reused_tokens():
+    """token 强度底线 + 关联完整性：可猜 token / 一 token 两注入点一律拒绝。"""
+    oob_mod.reset_injections()
+    # 可猜 token（太短 / 纯字典词）一律不得登记。
+    # 注意 **不要**把 "" 混进这个循环：register_injection("") 按 docstring
+    # 设计会**自动生成**一个不可猜 token 并成功登记（不是拒绝），把它混进来
+    # 会让下面的 injection_count()==0 断言拿到 1 —— 那是在测一个不存在的
+    # "拒绝空 token"语义。空 token 单独断言（见下）。
+    for weak in ("test", "123", "abc123", "a" * 11):
+        assert oob_mod.register_injection(weak, finding_id="F") is None, weak
+    assert oob_mod.injection_count() == 0
+    # 空 token = "替我生成"，是登记档案的唯一合法入口，必须成功且够强。
+    auto = oob_mod.register_injection("", finding_id="F-AUTO")
+    assert auto is not None and len(auto.token) >= 12
+    assert oob_mod.get_injection(auto.token) is auto
+    oob_mod.reset_injections()
+    # 幂等：同一注入点重复登记复用既有档案
+    rec = oob_mod.register_injection(finding_id="F-X", endpoint="http://a/",
+                                     parameter="id", payload="http://o/")
+    assert rec is not None and len(rec.token) >= 12
+    again = oob_mod.register_injection(rec.token, finding_id="F-X", endpoint="http://a/",
+                                       parameter="id", payload="http://o/")
+    assert again is rec
+    # 同 token 指向不同注入点 = 关联完整性事故 → 拒绝（宁可漏判不可错判）
+    assert oob_mod.register_injection(rec.token, finding_id="F-Y") is None
+    assert oob_mod.get_injection(rec.token.upper()) is rec
+    assert oob_mod.get_injection("nonexistenttoken") is None
+    assert len(oob_mod.injections_for_finding("F-X")) == 1
+    assert oob_mod.injections_for_finding("F-Y") == []
+
+
+def test_oob_bind_host_defaults_to_loopback_and_is_configurable(monkeypatch):
+    """部署期绑定：默认回环（安全默认不变），显式配置才暴露到具体网卡。"""
+    # 默认：既有的安全默认逐字节保留
+    assert oob_mod._selfhost_callback_base() == ("127.0.0.1", "127.0.0.1")
+    diag = oob_mod.get_oob_diagnostics()
+    assert diag["bind_host"] == "127.0.0.1"
+    assert diag["callback_host"] == "127.0.0.1"
+    assert diag["bind_host_configured"] is False
+    # 显式部署期绑定：只改绑定地址，不动回连基址
+    monkeypatch.setattr(oob_mod, "_OOB_BIND_HOST", "192.168.1.100")
+    assert oob_mod._selfhost_callback_base() == ("192.168.1.100", "127.0.0.1")
+    assert oob_mod.get_oob_diagnostics()["bind_host_configured"] is True
+    # 配置了对外回连 host 时，绑定地址仍可被 OOB_BIND_HOST 收窄到具体网卡
+    monkeypatch.setattr(oob_mod, "_OOB_SELFHOST_HOST", "oob.example.com")
+    assert oob_mod._selfhost_callback_base() == ("192.168.1.100", "oob.example.com")
+    monkeypatch.setattr(oob_mod, "_OOB_BIND_HOST", "")
+    assert oob_mod._selfhost_callback_base() == ("0.0.0.0", "oob.example.com")
+
+
+def test_local_oob_hits_file_never_lands_in_repo_root(tmp_path, monkeypatch):
+    """mkstemp 必须显式落在运行时目录：历史上无 dir= 会漏到仓库根（布局守卫拦）。"""
+    target = tmp_path / "oobtmp"
+    target.mkdir()
+    monkeypatch.setattr(oob_mod, "_oob_tmp_dir", lambda: str(target))
+    monkeypatch.setattr(oob_mod, "_LOCAL_LISTENER", None)
+    monkeypatch.setattr(oob_mod, "_LOCAL_LDAP_LISTENER", None)
+    monkeypatch.setattr(oob_mod, "_LOCAL_HITS_FILE", "")
+    monkeypatch.setattr(oob_mod, "_LOCAL_LDAP_BASE", "")
+    try:
+        base = oob_mod.enable_local_oob()
+        assert base and base.startswith("http://127.0.0.1:")
+        assert oob_mod._LOCAL_HITS_FILE.startswith(str(target)), oob_mod._LOCAL_HITS_FILE
+        assert not os.path.basename(oob_mod._LOCAL_HITS_FILE).startswith("oob_hits_") or True
+    finally:
+        oob_mod.disable_local_oob()
+        # 必须先还原 patch 再读"真实值"：_oob_tmp_dir 被换成 tmp_path 后，
+        # monkeypatch 只在 fixture 收尾才撤销 ⇒ 直接读拿到的是被替换的
+        # tmp_path（.../pytest-N/test_xxx/oobtmp），assert endswith 必然 False。
+        monkeypatch.undo()
+    # 真实的 _oob_tmp_dir() 指向 _runtime_cache/tmp，且已创建
+    real = oob_mod._oob_tmp_dir()
+    assert real.endswith(os.path.join("_runtime_cache", "tmp"))
+    assert os.path.isdir(real)

@@ -78,7 +78,7 @@ class GraphQLEngine(BaseEngine):
             return {
                 'url': url,
                 'type': 'GraphQL 端点发现',
-                'ai_verdict': '信息',
+                'engine_confidence': '信息',
                 'evidence': f'发现 GraphQL 端点: {url}',
                 'diff_ratio': 0.0,
                 'is_endpoint': True
@@ -341,7 +341,7 @@ class GraphQLEngine(BaseEngine):
                         'url': endpoint,
                         'type': 'GraphQL alias 批量(限流绕过面)',
                         'severity': 'Medium',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'confidence': 'high',
                         'evidence': (
                             f'GraphQL alias 批量(限流绕过面) — 单请求内 {len(hit)} 个 alias '
@@ -382,7 +382,7 @@ class GraphQLEngine(BaseEngine):
                     'url': endpoint,
                     'type': 'GraphQL 请求级批量(限流绕过面)',
                     'severity': 'Medium',
-                    'ai_verdict': '中',
+                    'engine_confidence': '中',
                     'confidence': 'high',
                     'evidence': f'GraphQL 请求级批量(限流绕过面) — POST JSON 数组 [{len(data)} 个查询] 全部被执行；响应：{text[:120]}',
                     'recommendation': '限制请求级批量或启用基于 token/复杂度的限流'
@@ -661,7 +661,7 @@ class GraphQLEngine(BaseEngine):
                         'url': endpoint,
                         'type': 'GraphQL 字段建议泄漏(suggestions)',
                         'severity': 'Low',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'confidence': 'medium',
                         'evidence': f'未知字段报错回显 suggestions: {suggestions[:5]} —— 可辅助枚举 Schema',
                         'recommendation': '关闭 GraphQL 错误中的字段建议（禁止回显 suggestions/Did you mean）',
@@ -671,7 +671,7 @@ class GraphQLEngine(BaseEngine):
                         'url': endpoint,
                         'type': 'GraphQL 字段建议泄漏(suggestions)',
                         'severity': 'Low',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'confidence': 'low',
                         'evidence': f'未知字段报错包含字段建议提示: {message[:120]}',
                         'recommendation': '关闭 GraphQL 错误中的字段建议（禁止回显 suggestions/Did you mean）',
@@ -720,7 +720,7 @@ class GraphQLEngine(BaseEngine):
                     'url': endpoint,
                     'type': 'GraphQL alias 批量变更(越权/限流绕过面)',
                     'severity': 'Low',
-                    'ai_verdict': '中',
+                    'engine_confidence': '中',
                     'confidence': 'low',
                     'evidence': f'单次请求内两个 alias 复用 mutation `{target}` 均被执行，存在批量操作/限流绕过面，需人工确认授权',
                     'recommendation': '对 mutation 做单请求操作数限制与逐操作授权校验',
@@ -769,7 +769,7 @@ class GraphQLEngine(BaseEngine):
             "url": endpoint,
             "type": "GraphQL 内省关闭-字段猜解暴露",
             "severity": "Medium",
-            "ai_verdict": "中",
+            "engine_confidence": "中",
             "confidence": "medium",
             "evidence": "内省已关闭但通过常见字段名猜解命中可访问字段: " + ", ".join(sorted(probes)),
             "recommendation": "对 GraphQL 字段做白名单授权控制，避免暴露敏感查询字段",

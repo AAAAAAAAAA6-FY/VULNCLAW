@@ -13,6 +13,8 @@ import pytest
 
 from vulnclaw.ai.cost_router import PRESCREEN_SITE, pre_screen_candidates
 from vulnclaw.ai.v100.provider_balancer import ProviderBalancer, get_tier_client
+from collections import deque
+
 from vulnclaw.core.settings import settings
 
 
@@ -43,9 +45,51 @@ def _canonical_aliases(b):
     }
 
 
+def _add_sibling(b: ProviderBalancer, base_key: str, model: str) -> str:
+    """为 `base_key` 造一条 `<base_key>::<model>` 兄弟条目（路由语义自备 fixture）。
+
+    2026-10-20（本机 .env 换模后暴露）：本守卫原先**依赖运行环境恰好展开出兄弟条目**。
+    而 `_expand_enabled_models`（src/vulnclaw/ai/v100/provider_balancer.py:135）
+    在 `ProviderBalancer.__init__` 内读 `settings.ai_models` / `ai_model_aliases`，
+    **发生在任何 monkeypatch 之前** ⇒ 测试无法事后注入，
+    只有 `pytest.skip` 那条假保险兜着 ⇒ `.env` 的 AI_MODELS 一换模型
+    （claude-sonnet-5 → glm-4-flash/qwen-plus），`next(...)` 直接 StopIteration，
+    守卫从"查 vendor 连坐"退化成"查本机配置"（声明 ≠ 接线的老毛病）。
+    ⇒ 兄弟条目由测试自己造，路由语义与本机配置彻底解耦。
+    """
+    sib_key = f"{base_key}::{model}"
+    base = b.providers[base_key]
+    b.providers[sib_key] = {
+        "name": sib_key,
+        "model": model,
+        "weight": base.get("weight", 6),
+        "qps_limit": base.get("qps_limit", 5),
+        "available": True,
+        "fail_count": 0,
+        "success_count": 0,
+        "last_fail": 0,
+        "client": _FakeClient(model),
+        "current_qps": 0,
+        "cooldown_until": 0,
+        "consecutive_failures": 0,
+        "endpoint": base.get("endpoint", ""),
+        "api_key": base.get("api_key", ""),
+        "_base_provider": base_key,
+    }
+    b._history.setdefault(sib_key, deque(maxlen=60))
+    return sib_key
+
+
 def _enable_tier(monkeypatch, b):
     monkeypatch.setattr(settings, "model_tier_routing", True)
     monkeypatch.setattr(settings, "ai_model_aliases", _canonical_aliases(b))
+    # 2026-10-18：本测试的隔离前提是"档位码表也自备"——原先只 patch 别名表，
+    #   _tier_codes 走 settings 默认 ["4","5"]；.env 引入 TIER_EXPENSIVE_CODES
+    #   （随 AI_MODELS 换模型而配）后，默认值被本机配置覆盖 ⇒ expensive 子集
+    #   落到本机网关条目而非 aliyun（前提泄漏，不是路由坏了）。
+    #   与 _canonical_aliases 同理：码表也是"测试与运行环境解耦"的一部分。
+    monkeypatch.setattr(settings, "tier_cheap_codes", ["1", "2"])
+    monkeypatch.setattr(settings, "tier_expensive_codes", ["4", "5"])
     return b
 
 
@@ -68,7 +112,9 @@ async def test_on_switch_lands_on_model_code_subsets(monkeypatch):
     b = _enable_tier(monkeypatch, _make_balancer())
     _c, p1, m1 = await b.get_client_for_tier("cheap")
     assert p1 in ("zhipu", "aliyun")
-    assert m1 in ("glm-4-flash", "qwen-plus-2025-07-28")
+    # 2026-10-20：原先硬编码 `m1 in ("glm-4-flash", "qwen-plus-2025-07-28")`，
+    # 一旦基条目模型名或 .env 变动就漂；改为自指断言（档位码子集必须落在所选供应商的模型上）
+    assert m1 == b.providers[p1]["model"]
     _c, p2, m2 = await b.get_client_for_tier("expensive")
     assert p2 == "aliyun"
     assert m2 == b.providers["aliyun"]["model"]
@@ -100,11 +146,8 @@ async def test_vendor_health_shared_across_expanded_entries(monkeypatch):
     本守卫固化"vendor 级连坐"，**两个方向都查**（基 → 兄弟、兄弟 → 基）。
     """
     b = _enable_tier(monkeypatch, _make_balancer())
-    sibs = {k: c["_base_provider"] for k, c in b.providers.items()
-            if c.get("_base_provider")}
-    if not sibs:
-        pytest.skip("当前配置没有扩展出的兄弟条目（AI_MODELS 的模型都已有基条目）")
-    sib = next(k for k, base in sibs.items() if base == "zhipu")
+    sib = _add_sibling(b, "zhipu", "glm-4.7-sibling-fixture")
+    assert b.providers[sib]["_base_provider"] == "zhipu"
 
     # 方向一：基条目失败 → 兄弟条目一起冷却
     for _ in range(3):
@@ -115,8 +158,10 @@ async def test_vendor_health_shared_across_expanded_entries(monkeypatch):
 
     # 方向二：兄弟条目失败 → 基条目（及同 vendor 其他条目）一起冷却
     b2 = _enable_tier(monkeypatch, _make_balancer())
+    sib2 = _add_sibling(b2, "zhipu", "glm-4.7-sibling-fixture")
+    assert sib2 == sib, "兄弟条目键必须可复现（同一 base+model）"
     for _ in range(3):
-        await b2.record_result(sib, False)
+        await b2.record_result(sib2, False)
     assert b2.providers[sib]["available"] is False
     assert b2.providers["zhipu"]["available"] is False, "兄弟条目失败未连坐到基条目"
 

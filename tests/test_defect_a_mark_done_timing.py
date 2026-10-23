@@ -417,7 +417,10 @@ def _drive_global_scan(monkeypatch, scan_impl, *, incremental=False, resume=Fals
             return await scan_impl()
 
     monkeypatch.setattr(ex, "get_engine_by_name", lambda name: _Engine())
-    monkeypatch.setattr(ex, "_global_scan_endpoints", lambda _orch: [])
+    # 2026-10-21：_global_scan_endpoints 新增关键字参数 keep_query（idor/business_probe 需保留 query），
+    # 桩必须吞下任意关键字参数，否则 lambda TypeError 会被 _execute_global_scan 的 except 静默吞成
+    # "全局扫描 <engine> 失败" ⇒ 引擎输出不入库、任务不记完成，本文件五个守卫全部假红。
+    monkeypatch.setattr(ex, "_global_scan_endpoints", lambda _orch, **_kw: [])
     # `get_coverage_ledger` 是**函数内惰性导入**（phases_executor.py:2076）⇒ 必须打到源模块。
     monkeypatch.setattr("vulnclaw.core.coverage.get_coverage_ledger",
                         lambda target=None: ledger)

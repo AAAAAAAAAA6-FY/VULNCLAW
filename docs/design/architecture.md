@@ -54,7 +54,7 @@ flowchart TB
         direction LR
         F1["mcp_server<br/>15 个工具 · stdio/HTTP + Token"]
         F2["dashboard/server.py<br/>FastAPI + WebSocket /ws"]
-        F3["plugin_market · plugin_integration"]
+        F3["plugin_market（市场面已接线；钩子 dispatch 待接线）"]
         F4["growth/*<br/>CVE 摄入 · 实战回灌"]
     end
 

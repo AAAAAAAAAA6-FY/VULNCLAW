@@ -708,14 +708,39 @@ def test_safe_profile_disables_request_footprint_lanes():
     )
 
 #: 已知「有意禁用」的工具 —— 见 .env 的 TOOL_DENYLIST 与事故档案
-#: docs/records/2026-09-29-nuclei-interactsh-hang.md
+#: docs/records/incidents/2026-09-29-nuclei-interactsh-hang.md
+#:
+#: ⚠️ 2026-10-15 重排（依据 `_runtime_cache/verify/acc/TOOLS_10_GAP.md` 的逐项实测裁决）：
+#:   原 6 项里 ehole / fff / gospider / waybackurls / waybackrobots 已**移出本清单**，
+#:   且**不是因为恢复启用** —— 只有 `ehole` 是真的恢复启用（实测二进制在、rc=0，
+#:   原「缺二进制」的理由不成立；它是 `fingerprint` 能力链的**唯一**候选）。
+#:   其余 4 个已从 `tool_directory.yaml`、`thirdparty/*.yaml` 与下载清单一并**删除**
+#:   （冗余对或恒零产出）⇒ 已无条目可禁，故不再出现在本表。
+#:   本表必须与 `.env` 的 `TOOL_DENYLIST` **精确同集**，由
+#:   `test_intentionally_denied_matches_env_exactly` 机械锁死。
+#: ⚠️ 2026-10-16 复核（interactsh-client 的处置链 —— 别只删条目了事，也别无证据地加回来）：
+#:   原条目理由（「服务端不可达 ⇒ 核会卡死」）已被**实测推翻**：2026-10-15 实测服务端可达，
+#:   真正根因是本仓 `core/oob_channel.py` 的两个 bug，且**两个 bug 均已修复** ——
+#:     (1) 传了 `-psf <file>` 却漏了布尔旗标 `-ps` ⇒ payload store 不激活 ⇒ 文件永不写出；
+#:     (2) 回调 JSON 是 kebab-case（`raw-request` / `full-id`），旧解析只认 camelCase。
+#:   2026-10-16 复测：公共 oast 服务器**全部不可达**（api.interactsh.com → NXDOMAIN；
+#:   oast.pro → 178.128.212.209 但 80/443 连测 3 次全部 ConnectionResetError；生产参数实跑
+#:   `-json -ps -psf <file> -pi 3` ⇒ rc=1、payload 文件未写出；
+#:   `OOBChannel(provider="interactsh").request_domain()` ⇒ None）。
+#:   ⇒ 处置定为「**可执行但当前环境不可达**」：**不进** denylist。
+#:     理由：它是可执行二进制、两个 bug 已修、`OOB_INTERACTSH_SERVER` 支持自建服务器；
+#:     按「当前不可达」永久禁用 = 把**能跑的工具当不存在**（「假可用」的反向错误）。
+#:     空耗有界且自愈：`oob_channel.py:531-548` 连续失败 2 次 ⇒ 熔断 300s。
+#:   2026-09-29 事故路径另由 `NUCLEI_NO_INTERACTSH=1` 独立封住，与 denylist 无关
+#:   ⇒ 见 `test_nuclei_interactsh_registration_is_disabled`。
 INTENTIONALLY_DENIED = {
-    "interactsh-client": "启动即向境外注册，本环境不可达 ⇒ 核会卡死；项目自建 OOB 通道",
-    "ehole": "2026-09-24 burp-led 实测零结果",
-    "fff": "同上，零结果",
-    "gospider": "同上，零结果",
-    "waybackurls": "web.archive.org 不可达；gau 已改用 commoncrawl/otx/urlscan",
-    "waybackrobots": "同上",
+    "semgrep": (
+        "二进制装得上也看得见（venv\\Scripts\\semgrep.exe），但每次调用都在启动阶段硬崩"
+        "（`ca_certs_iter_on_anchors: CertOpenSystemStore returned NULL`，rc=2，恒零 JSON）"
+        "⇒ tool_available 报 True 属**假可用**；4 组环境变量（SSL_CERT_FILE / "
+        "SEMGREP_ENABLE_VERSION_CHECK=0 / SEMGREP_SEND_METRICS=off）实测全部同样 rc=2，"
+        "无法用配置绕过。不禁会让 sast 链在 trivy 不健康时落到必然零信号的候选上"
+    ),
 }
 
 
@@ -725,7 +750,7 @@ def test_tool_denylist_documented_in_env_example():
     事故背景：本文件长期没有这一项 ⇒ 新环境无从知道它的存在。
     更严重的是「禁用」与「缺口」被混淆 —— 2026-09-29 有人提议
     补 `interactsh-client`，而项目自建 OOB 通道根本不依赖它
-    （docs/records/2026-09-29-nuclei-interactsh-hang.md），
+    （docs/records/incidents/2026-09-29-nuclei-interactsh-hang.md），
     补上反而会让 nuclei 启动即向境外注册 → 卡死。
     """
     text = (ROOT / ".env.example").read_text(encoding="utf-8")
@@ -762,44 +787,99 @@ def test_each_denied_tool_has_stated_reason():
     )
 
 
-def test_interactsh_must_stay_denied():
-    """⛔ `interactsh-client` 必须**保持禁用**（除非明确改走自建通道）。
+def test_nuclei_interactsh_registration_is_disabled():
+    """⛔ 钉住**真正的不变量**：nuclei 的内置 interactsh 注册必须关掉，且不许把
+    `interactsh-client` 无新证据地塞回 `TOOL_DENYLIST`。
 
-    事故档案 `docs/records/2026-09-29-nuclei-interactsh-hang.md`：
-    nuclei 启动即向境外 interactsh 注册，本环境不可达
-    ⇒ 卡死、**一个目标请求都不发**。
-    项目有自建 OOB 通道（core/oob_channel.py + webhook），不依赖它。
+    事故档案 `docs/records/incidents/2026-09-29-nuclei-interactsh-hang.md`：
+    nuclei 启动即向境外 interactsh 注册，本环境不可达 ⇒ 卡死、**一个目标请求都不发**。
+    该路径的**真实防线**是 `NUCLEI_NO_INTERACTSH=1`（接线点
+    `modules/vuln_scanner/cve_nuclei.py`，命中即传 `-no-interactsh`），
+    **不是**把客户端关进 `TOOL_DENYLIST`。
 
-    本条锁住 MEMORY 里的既有铁律：
-    **严禁补 interactsh-client**。
+    ⚠️ 2026-10-16 换判据：旧守卫断言「`interactsh-client` 必须在 TOOL_DENYLIST 里」。
+    该判据的两个前提都已被推翻 —— (a)「服务端不可达」（2026-10-15 实测可达）；
+    (b) 真根因是本仓 `core/oob_channel.py` 的两个 bug，且**两个 bug 均已修复**
+    （`-ps` 布尔旗标已补、回调读 kebab-case `raw-request`、token 用 `full-id` 提取）。
+    2026-10-16 复测：公共 oast 服务器确实全部不可达（NXDOMAIN / ConnectionResetError /
+    rc=1 注册失败 / `request_domain()` 返回 None），但处置是「可执行但当前环境不可达」
+    ⇒ **不进** denylist（详见 `INTENTIONALLY_DENIED` 上方的处置链注释）。
+
+    ⚠️ 2026-10-06 实测踩坑（原样保留）：这条最初写成运行期口径
+      （`from vulnclaw.core.settings import settings` 读 tool_denylist，
+        或调 `is_tool_denied`）⇒ **在 pytest 里稳定假红**，而同代码
+     在 `python -c` 下稳定为 True。根因是 settings 单例的构造时机
+     受模块导入顺序影响（`core/settings.py` 只是转发到
+     `config/settings.py`，单例在首次 import 时固化 `.env` 解析结果）。
+     ⇒ 本条一律做**配置层事实断言**：直接读 `.env` 原文，不碰 settings 单例。
     """
-    # ⚠️ 2026-10-06 实测踩坑：这条最初写成运行期口径
-    #   （`from vulnclaw.core.settings import settings` 读 tool_denylist，
-    #     或调 `is_tool_denied`）⇒ **在 pytest 里稳定假红**，而同代码
-    #   在 `python -c` 下稳定为 True。根因是 settings 单例的构造时机
-    #   受模块导入顺序影响（`core/settings.py` 只是转发到
-    #   `config/settings.py`，单例在首次 import 时固化 `.env` 解析结果）。
-    #   ⇒ 本条改为**配置层事实断言**：直接读 `.env` 原文。
-    #      理由：本守卫要锁的是「配置里写没写这一项」，
-    #      而非「某个进程里单例解析成什么」。
     env_text = (ROOT / ".env").read_text(encoding="utf-8")
+
+    # ---- (i) 真实防线：nuclei 不得启动即向境外 interactsh 注册 ----
+    m_sw = re.search(r"^NUCLEI_NO_INTERACTSH\s*=\s*(\S+)\s*$", env_text, re.MULTILINE)
+    assert m_sw, (
+        "`.env` 里没有 NUCLEI_NO_INTERACTSH=1！\n"
+        "  ⛔ 这才是 2026-09-29 事故的真实防线（docs/records/incidents/"
+        "2026-09-29-nuclei-interactsh-hang.md）：\n"
+        "     nuclei 启动即向境外 interactsh 注册，本环境不可达 ⇒ 卡死、\n"
+        "     **一个目标请求都不发**。接线点 modules/vuln_scanner/cve_nuclei.py。"
+    )
+    assert m_sw.group(1).strip().lower() in {"1", "true", "yes", "on"}, (
+        f"NUCLEI_NO_INTERACTSH={m_sw.group(1)!r} 不是开启值（应为 1/true/yes/on）\n"
+        "  ⇒ nuclei 会再次在启动时向境外 interactsh 注册 ⇒ 卡死、零目标请求。"
+    )
+
+    # ---- (ii) 反向：不许无新证据地把 interactsh-client 塞回 denylist ----
     m = re.search(r"^TOOL_DENYLIST=(.*)$", env_text, re.MULTILINE)
     assert m, (
         "`.env` 里没有 TOOL_DENYLIST 这一行！\n"
-        "  ⛔ interactsh-client 会被当成可用 ⇒ nuclei 启动即向境外 interactsh\n"
-        "     注册，本环境不可达 ⇒ 卡死、一个目标请求都不发（2026-09-29 事故）。"
+        "  ⇒ 禁用清单无从核对（有意禁用 ≠ 可补齐的缺口）。"
     )
     denied = {x.strip().lower() for x in m.group(1).split(",") if x.strip()}
-    assert "interactsh-client" in denied, (
-        f"interactsh-client 不在 TOOL_DENYLIST 里（当前：{sorted(denied)}）！\n"
-        "  ⛔ 严禁补装：nuclei 启动即向境外 interactsh 注册，本环境不可达\n"
-        "     ⇒ 卡死、一个目标请求都不发（2026-09-29 事故）。\n"
-        "  项目自建 OOB 通道 core/oob_channel.py + webhook，不依赖它。"
+    assert "interactsh-client" not in denied, (
+        f"interactsh-client 又出现在 TOOL_DENYLIST 里（当前：{sorted(denied)}）！\n"
+        "  ⛔ 它**不该**在这里：二进制可执行、`core/oob_channel.py` 的两个真 bug 已修\n"
+        "     （`-ps` 已补 / kebab-case `raw-request` / `full-id` 提取 token）、\n"
+        "     `OOB_INTERACTSH_SERVER` 支持自建服务器。\n"
+        "     2026-10-16 复测公共服务器不可达，处置是「可执行但当前环境不可达」\n"
+        "     ⇒ 空耗有界且自愈（oob_channel.py:531-548 连续失败 2 次 ⇒ 熔断 300s），\n"
+        "       而 nuclei 那条路径已由 NUCLEI_NO_INTERACTSH=1 独立封住。\n"
+        "     **要重新禁用，必须给出新的实测证据，不得沿用已被推翻的旧前提。**"
     )
 
 
+def test_nuclei_no_interactsh_switch_present_in_env():
+    """⛔ `.env` 必须显式写 `NUCLEI_NO_INTERACTSH=1`（2026-09-29 事故的真实防线）。
+
+    为什么新增（2026-10-16）：全仓**没有任何测试**钉住这个开关 ——
+    事故档案 docs/records/incidents/2026-09-29-nuclei-interactsh-hang.md 的
+    唯一生效防线因此处于「改坏了没人知道」的状态。
+
+    ⚠️ 必须是**配置层事实断言**（直接读 `.env` 原文），不走 settings 单例 ——
+    同 `test_nuclei_interactsh_registration_is_disabled` 的 docstring 记录的实测踩坑：
+    运行期口径在 pytest 里会**稳定假红**（settings 单例在首次 import 时固化 .env 解析）。
+
+    接线点：modules/vuln_scanner/cve_nuclei.py 命中即向 nuclei 追加 `-no-interactsh`。
+    没它 ⇒ nuclei 启动即向境外 interactsh 注册 ⇒ 卡死、**一个目标请求都不发**。
+    """
+    env_text = (ROOT / ".env").read_text(encoding="utf-8")
+    m = re.search(r"^NUCLEI_NO_INTERACTSH\s*=\s*(\S+)\s*$", env_text, re.MULTILINE)
+    assert m, (
+        "`.env` 缺少 NUCLEI_NO_INTERACTSH=1（注释掉 / 删掉都算缺）！\n"
+        "  ⛔ 2026-09-29 事故：nuclei 启动即向境外 interactsh 注册，本环境不可达\n"
+        "     ⇒ 卡在 178.128.212.209:443 握手：进程活着、CPU 不涨、\n"
+        "       **一个目标请求都不发**（平台侧即「扫描卡死」）。\n"
+        "     档案：docs/records/incidents/2026-09-29-nuclei-interactsh-hang.md。\n"
+        "     修法：在 `.env` 恢复 NUCLEI_NO_INTERACTSH=1（详见 .env.example 同项说明）。"
+    )
+    assert m.group(1).strip().lower() in {"1", "true", "yes", "on"}, (
+        f"NUCLEI_NO_INTERACTSH={m.group(1)!r} 不是开启值（应为 1/true/yes/on）\n"
+        "  ⇒ 等于没开：nuclei 仍会启动即注册 interactsh ⇒ 卡死、零目标请求。"
+    )
 # ============================================================
 # 契约 7：「工具/能力不可用」不得静默返回（2026-10-06 家族固化）
+
+
 # ============================================================
 #: 「不可用」的判定锚点。⚠️ 必须**收紧**：
 #:   早先用 (exist|path|enabled|...) 会命中 243 处，其中 242 处是
@@ -997,7 +1077,6 @@ def test_pyproject_export_fallback_exists():
         " ⇒ 「只有 pyproject、无 lock」的项目恒为 0 条依赖 CVE"
     )
     # 真跑一次导出，确认能用（本项目自己的 pyproject）
-    import tempfile
     from pathlib import Path
 
     out = DependencyScanner()._export_pyproject_requirements(str(ROOT))
@@ -1255,8 +1334,6 @@ def test_probe_is_wired_into_ci():
     2026-10-06 实测：`grep tool_governance_audit .github/workflows/` = **0 命中**。
     ⇒ 本地跑出 `PROBE_UNEXECUTABLE=1 ['sqlmap']`，CI 却完全不知情。
     """
-    import re as _re
-
     wf = ROOT / ".github" / "workflows"
     assert wf.is_dir(), ".github/workflows 不存在 ⇒ 无法校验 CI 接线"
     hits = [

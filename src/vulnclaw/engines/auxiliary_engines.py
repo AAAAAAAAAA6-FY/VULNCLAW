@@ -298,7 +298,7 @@ class APIVersionDiffEngine(BaseEngine):
                             'url': test_url,
                             'type': f'API版本差异-v{v}可访问',
                             'severity': 'High',
-                            'ai_verdict': '高',
+                            'engine_confidence': '高',
                             'evidence': f'API v{v} 可访问，可能包含未修复漏洞',
                             'method': 'api_version_diff'
                         })
@@ -347,7 +347,7 @@ class HTTP2WebSocketEngine(BaseEngine):
                             'url': target,
                             'type': 'HTTP/2 支持',
                             'severity': 'Info',
-                            'ai_verdict': '信息',
+                            'engine_confidence': '信息',
                             'evidence': '服务器支持 HTTP/2，可能存在 HTTP/2 请求走私风险',
                             'method': 'http2_support'
                         })
@@ -399,7 +399,7 @@ class HTTP2WebSocketEngine(BaseEngine):
                         'url': ws_url,
                         'type': 'WebSocket 端点发现',
                         'severity': 'Medium',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'evidence': f'WebSocket 端点可访问: {ws_url}',
                         'method': 'websocket_discovery',
                     })
@@ -409,7 +409,7 @@ class HTTP2WebSocketEngine(BaseEngine):
                         'url': ws_url,
                         'type': 'WebSocket 握手校验缺陷',
                         'severity': 'High',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'evidence': (f'Sec-WebSocket-Accept 与 RFC6455 计算结果不一致: '
                                      f'期望 {expected_accept[:16]}…，实际 {accept[:16]}…'),
                         'method': 'websocket_accept_mismatch',
@@ -422,7 +422,7 @@ class HTTP2WebSocketEngine(BaseEngine):
                             'url': ws_url,
                             'type': 'WebSocket 未授权访问',
                             'severity': 'High',
-                            'ai_verdict': '高',
+                            'engine_confidence': '高',
                             'evidence': 'WebSocket 端点无需认证即可访问',
                             'method': 'websocket_unauth',
                         })
@@ -441,7 +441,7 @@ class HTTP2WebSocketEngine(BaseEngine):
                     'url': ws_url,
                     'type': 'CSWSH 跨站 WebSocket 劫持',
                     'severity': 'High',
-                    'ai_verdict': '高',
+                    'engine_confidence': '高',
                     'evidence': '恶意 Origin 成功建立 WebSocket 连接，若端点依赖 Cookie 认证则存在跨站劫持风险',
                     'method': 'websocket_cswsh',
                 })
@@ -455,7 +455,7 @@ class HTTP2WebSocketEngine(BaseEngine):
                             'url': ws_url,
                             'type': 'WebSocket 消息回显注入',
                             'severity': 'High',
-                            'ai_verdict': '高',
+                            'engine_confidence': '高',
                             'evidence': '发送的 XSS 帧被原样回显，客户端渲染时可能造成持久 XSS',
                             'payload': payload,
                             'method': 'websocket_message_injection',
@@ -511,7 +511,7 @@ class RequestSmugglingEngine(BaseEngine):
                     'url': target,
                     'type': 'HTTP请求走私-CL.TE确认',
                     'severity': 'Critical',
-                    'ai_verdict': '高',
+                    'engine_confidence': '高',
                     'confidence': 'high',
                     'evidence': f'走私前缀 GET /{marker} 被后端直接处理并回显',
                     'method': 'request_smuggling_confirmed'
@@ -527,7 +527,7 @@ class RequestSmugglingEngine(BaseEngine):
                             'url': target,
                             'type': 'HTTP请求走私-CL.TE确认',
                             'severity': 'Critical',
-                            'ai_verdict': '高',
+                            'engine_confidence': '高',
                             'confidence': 'high',
                             'evidence': f'后续请求收到了走私前缀 GET /{marker} 的响应（连接被污染）',
                             'method': 'request_smuggling_confirmed'
@@ -537,7 +537,7 @@ class RequestSmugglingEngine(BaseEngine):
                             'url': target,
                             'type': 'HTTP请求走私-疑似',
                             'severity': 'Medium',
-                            'ai_verdict': '中',
+                            'engine_confidence': '中',
                             'confidence': 'medium',
                             'evidence': '走私探测后后续请求超时，连接疑似被污染（需手工复核）',
                             'method': 'request_smuggling_suspected'
@@ -579,7 +579,7 @@ class RequestSmugglingEngine(BaseEngine):
                     'url': target,
                     'type': 'HTTP请求走私-h2c升级暴露面',
                     'severity': 'High',
-                    'ai_verdict': '中',
+                    'engine_confidence': '中',
                     'confidence': 'medium',
                     'evidence': (
                         '服务端对 `Upgrade: h2c + HTTP2-Settings` 返回 101 Switching Protocols；'

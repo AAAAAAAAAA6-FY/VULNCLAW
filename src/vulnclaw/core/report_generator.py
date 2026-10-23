@@ -516,6 +516,23 @@ def generate_html_report(report_data, html_file="report.html", detail: str = 'fu
             _lines = [f"扫描报告 - {report_data.get('target', 'Unknown')}\n",
                       f"生成时间: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n",
                       f"漏洞总数: {len(_txt_vulns)}\n\n", "漏洞明细:\n"]
+            # 2026-10-12：**降级 TXT 也必须区分「查了没有」与「查了没发现」**。
+            # 此前本路径只印「漏洞总数: 0」，读这份 TXT 的人会得出「扫过了、0 个漏洞」——
+            # 而实际可能是 0 个引擎跑成功。注意这份 TXT 恰恰是**客户端在 HTML 渲染崩溃时
+            # 唯一拿到的产物**（本段位于 `except Exception` 内），信息缺失的代价最高。
+            # 判据与同文件 HTML/Markdown/SARIF 三处一致（`_coverage_evidence()` 门控）。
+            _txt_cov = _coverage_evidence()
+            if _txt_cov is not None and _txt_cov.get("clean_claim_allowed"):
+                _lines.append("结论: ✅ 未发现安全漏洞（本次扫描完整结束且无覆盖缺口）\n")
+            else:
+                _lines.append(
+                    "结论: ⚠️ 本次未发现漏洞，但覆盖面未经证实"
+                    f"（{_unproven_clean_reason(_txt_cov)}）\n"
+                    "  ⇒ 本条**不构成「目标无安全问题」的结论**：没有发现可能源于"
+                    "检查未执行，而不是目标没有问题。\n"
+                    "  完整缺口清单见同目录 coverage.json 的 gaps 段。\n"
+                )
+            _lines.append("\n")
             for v in _txt_vulns:
                 # 2026-10-04：①**内容完整性**——type/url/evidence 来自扫描结果（部分源自
                 # 被扫描服务器的响应 ⇒可控），原先直接内插，任一字段含换行就能伪造出新的
@@ -767,7 +784,7 @@ def compact_report(report_data, detail: str = "summary", max_findings: int = 25,
             safe_keys = [
                 "type", "severity", "url", "parameter", "method", "source", "confidence",
                 "remediation_tier", "remediation", "evidence", "summary", "title",
-                "payload", "oob_evidence", "ai_verdict", "verdict", "cwe", "owasp",
+                "payload", "oob_evidence", "ai_verdict", "engine_confidence", "verdict", "cwe", "owasp",
             ]
             if detail == "compact":
                 # compact 在 summary 基础上再收窄：去掉扩展描述/修复字段与判定字段，
@@ -898,24 +915,112 @@ def enrich_report(report_data):
     report_data["vulnerabilities"] = vulns
     return report_data
 
+def _pending_md_verdict(v: Dict) -> str:
+    """P0-2：待复核条目的判词展示——AI 裁决优先，AI 缺席时显示引擎置信度并标注来源。
+
+    ai_verdict 是 AI 独占字段（引擎不再写），不能拿 engine_confidence 冒充。
+    """
+    _av = str(v.get("ai_verdict", "") or "").strip()
+    if _av:
+        return _av
+    _ec = str(v.get("engine_confidence", "") or "").strip()
+    if _ec:
+        return f"{_ec}（引擎置信度，AI 未表态）"
+    return str(v.get("confidence", ""))
+
+
 def _is_pending_review(vuln: Dict) -> bool:
     """判定 finding 是否处于“待人工复核”状态（验证层未能 AI 确认但保留）。"""
     text = " ".join(str(vuln.get(k, "")) for k in
                     ("ai_verdict", "confidence", "verification_method"))
     return any(k in text for k in ("待人工复核", "待复核", "已跳过验证", "预算已满"))
 
+
+def _coverage_evidence() -> Optional[Dict]:
+    """取本次进程的覆盖账本判定；**渲染路径专用，零副作用**。
+
+    2026-10-12 新增。报告层此前有三处无条件断言（本文件 :911 / :1335 / :1488），
+    它们在「没有覆盖证据」与「真查过且干净」时走**同一分支** ⇒ 把"我们没测"
+    渲染成"目标没问题"。本函数是这三处共用的**唯一**证据来源。
+
+    返回 None 的语义 = **本次进程从未记账**（账本未创建）⇒ 同样属于"没有证据"，
+    调用方必须按"不可断言干净"处理，不得把 None 当作"干净"。
+
+    为什么不在渲染里捕获异常后放行：渲染必须 fail-safe（不能因取不到证据就
+    崩掉出报告），但 fail-safe 的**方向**必须是"少说肯定"而不是"默认干净"。
+    """
+    try:
+        from vulnclaw.core.coverage import coverage_verdict
+        return coverage_verdict()
+    except Exception as exc:  # noqa: BLE001 - 渲染路径绝不因取证据而中断
+        logger.warning(f"[report] 覆盖账本判定不可用（报告按「未获覆盖证据」处理）: {exc}")
+        return None
+
+
+def _unproven_clean_reason(cov: Optional[Dict]) -> str:
+    """把覆盖判定压成一句**人话原因**（单点措辞收口）。
+
+    2026-10-12：本文件此前在 HTML / Markdown / 降级 TXT / reportlab PDF **四处**
+    各自内联了一套「为什么不能断言干净」的解释，措辞互不相同；本函数是**唯一**收口。
+    存在它的意义是：日后改措辞只改这一处，不会出现「某个格式忘了更新」。
+
+    ⚠️ 2026-10-12 曾经的教训：本文件里还留过一个 `_unproven_clean_note_html()`，
+    它被设计出来做统一收口、却**零调用点**（grep 全仓只有定义处）—— 正是本仓库
+    头号缺陷族「声明 ≠ 接线」在修复代码自身上的复刻，由审计组员发现。
+    它已连同「四处各自内联措辞」的旧写法一起删除（措辞由本函数单点收口），
+    而不是留着当「看起来像有防线」的摆设。
+    ⇒ 本函数必须真的被调用；任何新增的输出格式都走它。
+    """
+    if cov is None:
+        return "本次进程未产生覆盖账本"
+    if not cov.get("available"):
+        return "覆盖账本为空（没有任何引擎执行记录）"
+    if not cov.get("complete"):
+        return "扫描被标记为未完整结束"
+    return "覆盖账本存在缺口（未执行/失败/被拦下的引擎，详见 coverage.json 的 gaps 段）"
+
+
 def render_pending_review_section(vulns: List[Dict]) -> str:
-    """渲染“待人工复核”分组：把验证层保留但未 AI 确认的漏洞集中列出，便于人工判别。"""
+    """渲染“待人工复核”分组：把验证层保留但未 AI 确认的漏洞集中列出，便于人工判别。
+
+    2026-10-12：空分支不再无条件断言「所有保留漏洞均已确认或已排除」。
+    此前只判 `if not pending`，而 `pending` 为空有两种完全不同的来路：
+      ⓐ `vulns` 非空且全部已确认/已排除 ⇒ 该断言**成立**（我们确实拿到过发现，
+         并逐条处理过），保持原文；
+      ⓑ `vulns` **为空** ⇒ 既可能是"扫了且干净"，也可能是"压根没跑起来"，
+         原断言对后者是**虚假安全感**。此时改按覆盖证据分流。
+    """
     pending = [v for v in vulns if _is_pending_review(v)]
     if not pending:
-        return "<p>✅ 无待人工复核项（所有保留漏洞均已确认或已排除）。</p>"
+        # ⓐ 有发现且都已处理 ⇒ 断言成立，保持原措辞（不制造噪音）。
+        if vulns:
+            return "<p>✅ 无待人工复核项（所有保留漏洞均已确认或已排除）。</p>"
+        # ⓑ 一条发现都没有 ⇒ 必须先证明"确实跑过"，才能说"没有待复核项"。
+        cov = _coverage_evidence()
+        if cov is not None and cov.get("clean_claim_allowed"):
+            return "<p>✅ 无待人工复核项（所有保留漏洞均已确认或已排除）。</p>"
+        why = _unproven_clean_reason(cov)
+        return (
+            f"<p>⚠️ <strong>本报告没有任何发现，且无法确认覆盖完整</strong>（{why}）"
+            "⇒ <strong>「无待人工复核项」在此不成立</strong>：没有发现可能源于"
+            "检查未执行，而不是目标没有问题。</p>"
+        )
     import html as html_escape
     parts = [f"<p>共 <strong>{len(pending)}</strong> 条待人工复核（验证层保留但 AI/技术验证未能 100% 确认，需人工判别是否真实漏洞）：</p>", "<ul>"]
     for v in pending:
         vt = html_escape.escape(str(v.get("type", "未知")))
         vu = html_escape.escape(str(v.get("url", "")))
         vp = html_escape.escape(str(v.get("parameter", "") or ""))
-        verdict = html_escape.escape(str(v.get("ai_verdict", "") or v.get("confidence", "")))
+        # P0-2：AI 缺席（ai_verdict 空）时显示引擎置信度，并明确标注来源，
+        # 不让引擎置信度冒充 AI 结论。
+        _av = str(v.get("ai_verdict", "") or "").strip()
+        _ec = str(v.get("engine_confidence", "") or "").strip()
+        if _av:
+            verdict = html_escape.escape(_av)
+        elif _ec:
+            verdict = html_escape.escape(f"{_ec}（引擎置信度，AI 未表态）")
+        else:
+            verdict = html_escape.escape(str(v.get("confidence", "")))
         ev = str(v.get("evidence", ""))
         if len(ev) > 600:
             ev = ev[:600] + "\n... [证据过长，请查看 JSON 报告]"
@@ -980,6 +1085,13 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
     high_value_display = (
         str(high_value_count) if _hv_defined
         else '<span title="本项目未定义「高价值资产」的判定口径，暂不统计">未启用</span>')
+
+    # 2026-10-18：新增「端点池」计数。此前报告**完全没有**端点池读数，
+    # 而 crawled_endpoints / js_endpoints / found_dirs 都没被消费 → 端点发现链
+    # 零产出时用户在报告里看不出任何异常（只看到"漏洞总数 1"）。
+    _ep_pool = (enhanced_report.get("crawled_endpoints")
+                or enhanced_report.get("js_endpoints") or [])
+    endpoint_count = len(_ep_pool) if isinstance(_ep_pool, (list, tuple, set)) else int(_ep_pool or 0)
 
     # 漏洞类型分布（Chart.js 饼图数据，Top 8）
     import json
@@ -1146,6 +1258,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
 
         <div class="summary">
             <div class="summary-card"><div class="number">{alive_count}</div>存活资产</div>
+            <div class="summary-card"><div class="number">{endpoint_count}</div>端点池</div>
             <div class="summary-card"><div class="number" style="font-size:20px">{high_value_display}</div>高价值资产</div>
             <div class="summary-card"><div class="number">{vuln_count}</div>漏洞总数</div>
             <div class="summary-card"><div class="number" style="color:red">{critical}</div>严重</div>
@@ -1329,10 +1442,39 @@ def render_owasp_summary(vulns):
     return "".join(parts)
 
 def render_review_section(report_data):
-    """渲染人工审核清单部分 - 修复：证据截断"""
+    """渲染人工审核清单部分 - 修复：证据截断
+
+    2026-10-12：空分支不再无条件说「无可疑线索」。
+    此前 `if not manifest or not manifest.get('clues')` 把两种情况混为一谈：
+      ⓐ 真查过、确实没有线索  ⓑ manifest 缺失（含 `_build_review_manifest_safe`
+      异常降级为空清单，见 `phases_report.py:425-451`）⇒ 输出同一句
+      "✅ 无可疑线索，无需人工审核"，对 ⓑ 是**虚假安全感**。
+    现在按覆盖证据分流：只有拿到证据才允许说干净。
+    """
     manifest = report_data.get('review_manifest')
     if not manifest or not manifest.get('clues'):
-        return "<p>✅ 无可疑线索，无需人工审核。</p>"
+        cov = _coverage_evidence()
+        if cov is not None and cov.get("clean_claim_allowed"):
+            return "<p>✅ 无可疑线索，无需人工审核。</p>"
+        # 无线索但**也没有覆盖证据**（或证据显示有缺口）⇒ 不得断言安全。
+        # 措辞收口到 `_unproven_clean_reason()`，避免同一含义在四处漂移。
+        why = _unproven_clean_reason(cov)
+        if cov is not None and cov.get("available") and cov.get("complete"):
+            # 证据充分但仍有缺口 ⇒ 把缺口具体点出来（计数来自真实账本，不编造名字）
+            gaps = []
+            if cov.get("never_ran"):
+                gaps.append(f"未执行 {len(cov['never_ran'])} 个引擎")
+            if cov.get("failed"):
+                gaps.append(f"失败 {len(cov['failed'])} 个引擎")
+            if cov.get("blocked"):
+                gaps.append(f"被拦下 {len(cov['blocked'])} 个引擎")
+            if gaps:
+                why = f"{why}：{'、'.join(gaps)}"
+        return (
+            f"<p>⚠️ <strong>未发现可疑线索，但覆盖面未经证实</strong>（{why}）"
+            "⇒ 本条<strong>不构成「无需人工审核」的结论</strong>。"
+            "详见同目录 <code>coverage.json</code> 的 <code>gaps</code> 段。</p>"
+        )
 
     clues = manifest['clues']
     priority_labels = {'high': '🔴 高', 'medium': '🟡 中', 'low': '🟢 低'}
@@ -1423,6 +1565,10 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
     _alive_n = (len(_alive_md) if isinstance(_alive_md, (list, tuple, set))
                 else int(_alive_md) if isinstance(_alive_md, (int, float)) else 0)
     lines.append(f"- **存活资产**: {_alive_n}")   # 2026-10-03：同上，改读真实字段 `alive_assets`
+    _ep_md = report_data.get("crawled_endpoints") or report_data.get("js_endpoints") or []
+    _ep_n = (len(_ep_md) if isinstance(_ep_md, (list, tuple, set))
+             else int(_ep_md) if isinstance(_ep_md, (int, float)) else 0)
+    lines.append(f"- **端点池**: {_ep_n}")   # 2026-10-18：端点池此前完全不在报告里
     lines.append(f"- **漏洞总数**: {len(normalize_vulns(report_data.get('vulnerabilities', [])))}")
     lines.append("")
 
@@ -1485,7 +1631,34 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
         if len(vulns) > _md_limit:
             lines.append(f"\n... 共 {len(vulns)} 个漏洞，仅显示前 {_md_limit} 个。请查看 JSON 报告获取完整列表。")
     else:
-        lines.append("✅ 未发现安全漏洞。")
+        # 2026-10-12：`vulns` 为空**不再**直接断言「未发现安全漏洞」。
+        # 空 findings 有两种来路：扫了且干净 / 压根没跑起来。前者可以说，
+        # 后者说就是虚假安全感。判据 = 覆盖账本（`core/coverage.py`）。
+        _cov = _coverage_evidence()
+        if _cov is not None and _cov.get("clean_claim_allowed"):
+            lines.append("✅ 未发现安全漏洞。")
+        else:
+            _why = _unproven_clean_reason(_cov)
+            if _cov is not None and _cov.get("available") and _cov.get("complete"):
+                # 证据充分但仍有缺口 ⇒ 把缺口具体点出来（计数来自真实账本，不编造名字）
+                _parts = []
+                if _cov.get("never_ran"):
+                    _parts.append(f"未执行引擎 {len(_cov['never_ran'])} 个："
+                                  + "、".join(_cov["never_ran"][:10])
+                                  + ("…" if len(_cov["never_ran"]) > 10 else ""))
+                if _cov.get("failed"):
+                    _parts.append(f"失败引擎 {len(_cov['failed'])} 个："
+                                  + "、".join(_cov["failed"][:10]))
+                if _cov.get("blocked"):
+                    _parts.append(f"被拦下引擎 {len(_cov['blocked'])} 个："
+                                  + "、".join(_cov["blocked"][:10]))
+                if _parts:
+                    _why = f"{_why}；" + "；".join(_parts)
+            lines.append(f"⚠️ **本次未发现漏洞，但覆盖面未经证实**（{_why}）。")
+            lines.append("")
+            lines.append("⇒ 本条**不构成「目标无安全问题」的结论**：没有发现可能源于检查"
+                         "未执行，而不是目标没有问题。完整缺口清单见同目录 "
+                         "`coverage.json` 的 `gaps` 段。")
 
     pending = [v for v in vulns if _is_pending_review(v)]
     if pending:
@@ -1496,7 +1669,7 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
         for v in pending[:30]:
             lines.append(f"- **{md_escape_inline(v.get('type', '未知'))}** @ `{md_escape_inline(v.get('url', ''))}` "
                          f"(参数: {md_escape_inline(v.get('parameter', '') or '-')}) — "
-                         f"{md_escape_inline(v.get('ai_verdict', v.get('confidence', '')))}")
+                         f"{md_escape_inline(_pending_md_verdict(v))}")
 
     # R2-A S2: 溯源来源分布段
     _src_counter = {}
@@ -1872,10 +2045,104 @@ def generate_sarif(report_data: Dict, out_path: str = "") -> Dict:
         sarif["runs"][0]["graphs"] = _ag_sarif["graphs"]
         if _ag_sarif.get("traversals"):
             sarif["runs"][0]["graphTraversals"] = _ag_sarif["traversals"]
+    # ------------------------------------------------------------------
+    # run.invocations —— SARIF 2.1.0 里「这次到底跑没跑」的**官方**字段。
+    # 2026-10-12 新增（审计报告 AUDIT_clean_claims.md §1.4 列为残留最高危项）。
+    # 为什么最高危：SARIF 是本产品**唯一被下游自动化直接消费**的产物
+    # （GitHub Code Scanning 等）。此前 run 只有 tool+results，`results` 为空时
+    # 下游客观上**没有任何字段**能区分「扫描其实没跑完」与「扫过了没漏洞」
+    # ⇒ 空 results 被读成「干净」。`runs[].invocations[].executionSuccessful`
+    # 正是规范里表达这件事的位置。
+    #
+    # 判据与本文件已修好的三处（render_pending_review_section /
+    # render_review_section / generate_markdown_report 空分支）**同源**：
+    # 统一走 `_coverage_evidence()` → `coverage_verdict()`，
+    # 只有 `clean_claim_allowed` 为真才允许 True。拿不到证据一律 False ——
+    # fail-safe 的方向是「少说肯定」而不是「默认干净」。
+    # （`never_ran` 刻意不进该判据，理由见 core/coverage.py::verdict docstring。）
+    _cov = _coverage_evidence()
+    _notif: List[Dict] = []
+    if _cov is None:
+        _cov_ok = False
+        _cov_why = "本次进程未产生覆盖账本（core/coverage.py 全程未记账）"
+    else:
+        _cov_ok = bool(_cov.get("clean_claim_allowed"))
+        if _cov_ok:
+            _cov_why = ""
+        elif not _cov.get("available"):
+            _cov_why = "覆盖账本为空（没有任何引擎执行记录）"
+        elif not _cov.get("complete"):
+            _cov_why = "扫描被标记为未完整结束"
+        else:
+            _cov_why = "覆盖账本存在缺口（存在失败或被策略拦下的引擎）"
+        # failed / blocked 的引擎**逐个点名**（真实账本数据，不编造、不聚合糊弄）
+        for _kind, _label in (("failed", "执行失败"), ("blocked", "被策略阻断")):
+            for _eng in list(_cov.get(_kind) or []):
+                _notif.append({
+                    "descriptor": {"id": "VULNCLAW-COVERAGE-" + _kind.upper()},
+                    "level": "warning",
+                    "message": {"text": "引擎「%s」%s：本次未产出有效结果，"
+                                        "该检查项在本次扫描中**未被覆盖**"
+                                        "（详见 coverage.json 的 gaps 段）" % (_eng, _label)},
+                    "properties": {"kind": _kind, "engine": str(_eng)},
+                })
+    if not _cov_ok and not _notif:
+        _notif.append({
+            "descriptor": {"id": "VULNCLAW-COVERAGE-INCOMPLETE"},
+            "level": "warning",
+            "message": {"text": "本次扫描未能证明完整执行（%s）："
+                                "results 为空或偏少**不代表目标安全**，"
+                                "请以 coverage.json 账本为准" % _cov_why},
+            "properties": {"kind": "incomplete"},
+        })
+    _invocation: Dict = {"executionSuccessful": bool(_cov_ok)}
+    if not _cov_ok:
+        _invocation["toolExecutionNotifications"] = _notif
+    # 证据规模随判定一起外带，让下游不必再去猜这份 False 有多可信
+    _invocation["properties"] = {
+        "coverage_available": bool(_cov.get("available")) if _cov else False,
+        "coverage_complete": bool(_cov.get("complete")) if _cov else False,
+        "coverage_engines_ran": sorted(_cov.get("engines_ran") or []) if _cov else [],
+        "coverage_failed": sorted(_cov.get("failed") or []) if _cov else [],
+        "coverage_blocked": sorted(_cov.get("blocked") or []) if _cov else [],
+        "unproven_reason": _cov_why,
+    }
+    # 时间戳**刻意不填** startTimeUtc/endTimeUtc：本进程能拿到的只有
+    # `report_data["scan_time"]`（本地时间 "%Y-%m-%d %H:%M:%S"，见
+    # ai/v100/phases/phases_report.py:765），把它当 UTC 写进 startTimeUtc
+    # 是**编造时区**；而账本里的 epoch 时间戳在 core/coverage.py 内部私有，
+    # 且 coverage_verdict() 刻意不返回时间（渲染路径只读判定）⇒ 无 UTC 真值。
+    # 真实墙钟时间照实放在 properties（键名带 _local，不冒充 UTC）。
+    _scan_time_local = str(report_data.get("scan_time") or "")
+    if _scan_time_local:
+        _invocation["properties"]["scan_time_local"] = _scan_time_local
+    sarif["runs"][0]["invocations"] = [_invocation]
+    # SARIF 2.1.0 §3.47 notification.descriptor.id 是对 reportingDescriptor 的引用：
+    # 带到的 id 才在 driver 上声明，不留空壳。
+    #
+    # ⚠️ 2026-10-13 修缺陷 N-03：**键名与挂载层级原本都是错的**。
+    # `run` 对象（§3.27）`additionalProperties: false`，其属性集合里既没有
+    # `notificationDescriptors` 也没有 `notifications`；正确的声明位置与键名是
+    # `runs[0].tool.driver.notifications`（§3.66 toolComponent.notifications，
+    # 数组元素为 reportingDescriptor）。原写法让本函数产物过不了官方 schema 校验：
+    #   runs/0 :: Additional properties are not allowed
+    #             ('notificationDescriptors' was unexpected)
+    # 后果不是"格式不优雅"：严格校验链（含 GitHub Code Scanning 上传）会拒收
+    # **整份 SARIF**，覆盖告警随之全丢，比"不写"更糟（不写只是 id 悬空）。
+    # 证据：`_runtime_cache/verify/n03_placement_ruling.py` 用官方 errata01 schema
+    # 实测四个变体（A 原写法 / B 挪到 driver.notificationDescriptors /
+    # C driver.notifications / D 不声明）⇒ 只有 C 与 D 为 0 error。
+    if _notif:
+        sarif["runs"][0]["tool"]["driver"]["notifications"] = [{
+            "id": nid,
+            "name": nid,
+            "shortDescription": {"text": "覆盖缺口通知（VULNCLAW 自有非规范 descriptor）"},
+        } for nid in dict.fromkeys(n["descriptor"]["id"] for n in _notif)]
     if out_path:
         with open(out_path, "w", encoding="utf-8") as f:
             _json.dump(sarif, f, ensure_ascii=False, indent=2)
-        logger.info("[SARIF] 已输出至 %s", out_path)
+        logger.info("[SARIF] 已输出至 %s（executionSuccessful=%s%s）", out_path,
+                    bool(_cov_ok), ("：" + _cov_why) if _cov_why else "")
     return sarif
 
 def _sarif_level(severity: str) -> str:
@@ -1892,6 +2159,13 @@ def _sarif_graphs(report_data: dict) -> dict:
     - run.graphs[]：攻击图（nodes:id/label；edges:id/sourceNodeId/targetNodeId/label）
     - run.graphTraversals[]：TOP 攻击路径的 edgeTraversals（graphIndex 引用 graphs[0]）
     离线可用（JSON 数据，不依赖 D3 CDN）；无攻击图数据时返回空结构。
+
+    ⚠️ 2026-10-13 修缺陷 N-04：node/edge 的 `label` 原本写成裸字符串，而 SARIF
+    2.1.0 §3.34 node / §3.35 edge 的 label 都是 `$ref: #/definitions/message`，
+    必须写成 `{"text": "..."}`。原产物过不了官方 schema 校验：
+        runs/0/graphs/0/nodes/0/label :: 'SQL注入' is not of type 'object'
+    与 N-03 同理：图表一挂就可能让严格校验链（GitHub Code Scanning 等）拒收整份
+    SARIF。实测依据 `_runtime_cache/verify/n03_final_check.py`。
     """
     ag = report_data.get("attack_graph") or {}
     nodes = ag.get("nodes") or []
@@ -1900,7 +2174,7 @@ def _sarif_graphs(report_data: dict) -> dict:
         return {"graphs": [], "traversals": []}
     sarif_nodes = [
         {"id": str(n.get("id")),
-         "label": str(n.get("label") or n.get("type") or n.get("id"))}
+         "label": {"text": str(n.get("label") or n.get("type") or n.get("id"))}}
         for n in nodes
     ]
     edge_id_by_pair = {}
@@ -1913,7 +2187,7 @@ def _sarif_graphs(report_data: dict) -> dict:
         edge_id_by_pair[(src, tgt)] = eid
         sarif_edges.append({
             "id": eid, "sourceNodeId": src, "targetNodeId": tgt,
-            "label": str(e.get("label") or ""),
+            "label": {"text": str(e.get("label") or "")},
         })
     graphs = [{"description": {"text": "E1 资产-漏洞-利用链攻击图"},
                "nodes": sarif_nodes, "edges": sarif_edges}]
@@ -2086,6 +2360,9 @@ def _export_pdf_reportlab(report_data, path):
     vulns = normalize_vulns(report_data.get("vulnerabilities", []) or [])
     by_severity = (report_data.get("distribution") or {}).get("by_severity") or {}
     styles = getSampleStyleSheet()
+    # 2026-10-12：只取一次覆盖判定（两次调用理论上可返回不同结果，且账本可能被并发改写）
+    _pdf_cov = _coverage_evidence()
+    _pdf_clean = _pdf_cov is not None and _pdf_cov.get("clean_claim_allowed")
     doc = SimpleDocTemplate(path, pagesize=landscape(A4))
     story = [
         Paragraph("渗透测试报告 - %s" % str(report_data.get("target", "")), styles["Title"]),
@@ -2097,6 +2374,21 @@ def _export_pdf_reportlab(report_data, path):
                 by_severity.get("medium", 0), by_severity.get("low", 0),
                 by_severity.get("info", 0),
             ),
+            styles["Normal"],
+        ),
+        Spacer(1, 6),
+        # reportlab 兜底后端此前只印「漏洞总数: N」，findings 为 0 时 PDF 上没有任何
+        # 信息能区分「扫过了没发现」与「压根没跑起来」。对照 `_export_pdf_weasyprint`
+        # （:2216-2221）走 `render_html(report_data)`，**自动继承** HTML 的证据门控；
+        # 只有本条兜底路径是裸的。判据与其余格式一致（`_coverage_evidence()`）。
+        Paragraph(
+            ("结论: ✅ 未发现安全漏洞（本次扫描完整结束且无覆盖缺口）"
+             if _pdf_clean else
+             "结论: ⚠️ 本次未发现漏洞，但覆盖面未经证实（"
+             + _unproven_clean_reason(_pdf_cov)
+             + "）—— 本条不构成「目标无安全问题」的结论：没有发现可能源于"
+               "检查未执行，而不是目标没有问题。"
+               "完整缺口清单见同目录 coverage.json 的 gaps 段。"),
             styles["Normal"],
         ),
         Spacer(1, 10),

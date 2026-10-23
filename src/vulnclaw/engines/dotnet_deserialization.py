@@ -182,7 +182,7 @@ class DotNetDeserializationEngine(BaseEngine):
                 'url': target,
                 'type': f'.NET 反序列化特征-{hit["desc"]}',
                 'severity': 'Medium',
-                'ai_verdict': '中',
+                'engine_confidence': '中',
                 'evidence': f'在{hit["source"]}中发现 .NET 反序列化特征: {hit["desc"]}',
                 'method': 'dotnet_deserialization',
             })
@@ -213,7 +213,7 @@ class DotNetDeserializationEngine(BaseEngine):
                                 'payload': payload[:100],
                                 'type': f'.NET 反序列化注入-{desc}',
                                 'severity': 'High',
-                                'ai_verdict': '高',
+                                'engine_confidence': '高',
                                 'evidence': f'参数 {param} 注入 {desc} 后出现 .NET 反序列化错误回显',
                                 'method': 'dotnet_deserialization',
                             })
@@ -255,7 +255,7 @@ class DotNetDeserializationEngine(BaseEngine):
                         'payload': payload[:100],
                         'type': f'.NET 反序列化注入-{desc}',
                         'severity': 'High',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'confidence': 'high',
                         'evidence': f'参数 {param} 注入 {desc} 后出现 .NET 反序列化错误回显',
                         'method': 'dotnet_deserialization',

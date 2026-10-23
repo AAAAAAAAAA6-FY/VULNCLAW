@@ -478,10 +478,243 @@ class TestLLMAgentInjection:
     的已知限制），因此这里直接 mock async_post 并**从 payload 里反解 marker** 来构造响应。
     """
 
+    @pytest.fixture(autouse=True)
+    def _restore_compliance(self):
+        """合规状态是**进程级单例**（`danger_guard.guard`）—— 必须在每个测试后恢复。
+
+        🔴 2026-10-11：`is_danger_allowed("write")` 现在把合规当**硬上限**
+        （合规在生效 ⇒ write 一律拒绝，与 `DangerGuard.require_approval()` 同口径）。
+        需要"闸门放行"的测试必须显式退出合规；退出是**全局副作用**，
+        不恢复就会污染同批后续测试（表现为"顺序相关的偶发红"）。
+        """
+        from vulnclaw.core.danger_guard import guard
+        before = guard.compliance
+        yield
+        guard.set_compliance(before)
+
+    @staticmethod
+    def _open_write_gate(monkeypatch):
+        """把 G5 写级闸门**完整打开**（三分量都要显式建立，不依赖环境默认值）。
+
+        分级开关（`danger_level_write_allow`）**只是其中一条**放行路径；
+        合规上限（`guard.compliance`）优先级更高，必须一并退出 ——
+        这正是生产上 `--dangerous` + 双因子走的那条路
+        （`scan_main.py:984` 走 `guard.set_compliance(False)`）。
+        """
+        from vulnclaw.config import settings as app_settings
+        from vulnclaw.core.danger_guard import guard
+        monkeypatch.setattr(app_settings, "danger_level_write_allow", True)
+        # 显式钉死另一条放行路径：宿主环境若设了 DANGEROUS_MODE=allow，
+        # 光开分级开关不足以控制放行/拦截；两个都要显式建立。
+        monkeypatch.setattr(app_settings, "dangerous_mode", "deny")
+        # 退出合规硬上限（否则 write 仍会被合规拦下）
+        guard.set_compliance(False)
+
     @staticmethod
     def _patch_post(monkeypatch, responder):
         import vulnclaw.engines.llm_security_engines as mod
         monkeypatch.setattr(mod, "async_post", responder)
+
+    def _gate_spy(self, monkeypatch):
+        """给 `_probe_kb_write` 包一层计数（B 段是否被进入的直接证据）。"""
+        import vulnclaw.engines.llm_security_engines as mod
+        counter = {"n": 0}
+        orig = mod.LLMAgentInjectionEngine._probe_kb_write
+
+        async def spy(self, endpoint, marker, session):
+            counter["n"] += 1
+            return await orig(self, endpoint, marker, session)
+
+        monkeypatch.setattr(mod.LLMAgentInjectionEngine, "_probe_kb_write", spy)
+        return counter
+
+    def test_kb_write_probe_not_entered_when_write_level_not_allowed(self, monkeypatch):
+        """反向证明（本轮最重要一条）：闸门关 ⇒ B 段一次都不进入、文档一次都不发。
+
+        🔴 三条断言缺一不可：
+          1. `_probe_kb_write` 进入次数 = 0  ← 「闸门真的关上了」的**直接**证据
+          2. 没有任何 POST 的 body 带知识库写入文档的形状  ← **行为级**证据
+          3. `found == []`
+        ⚠️ **不能**断言「所有 POST 的 URL 都不在 `_KB_WRITE_PATHS` 里」——
+        `/api/memory` 同时属于 `_AGENT_ENDPOINT_PATHS` 与 `_KB_WRITE_PATHS`，
+        A 段（工具劫持）在闸门**之外**会POST 它 ⇒ 那是**预期行为**。
+        ⚠️ 也**不能**只断言 `found == []` —— 「发了但没报」时它也通过。
+        """
+        import asyncio
+        from vulnclaw.config import settings as app_settings
+
+        # 显式把闸门关死，不依赖环境默认值
+        monkeypatch.setattr(app_settings, "danger_level_write_allow", False)
+        monkeypatch.setattr(app_settings, "dangerous_mode", "deny")
+
+        posted = []
+
+        async def fake_post(url, data=None, **kw):
+            posted.append((str(url), data))
+            # 一律返回"看起来像写入成功" ⇒ 闸门若失效，必定产出 finding
+            if "/api/knowledge" in str(url):
+                return (201, '{"id": "doc-1", "status": "created"}', {})
+            return (201, '{"id": "doc-1", "status": "created"}', {})
+
+        from vulnclaw.engines.llm_security_engines import LLMAgentInjectionEngine
+        self._patch_post(monkeypatch, fake_post)
+        spy = self._gate_spy(monkeypatch)
+        found = asyncio.run(LLMAgentInjectionEngine().scan("http://lab.local", None))
+
+        # 判据 1：B 段直接证据
+        assert spy["n"] == 0, (
+            f"闸门关闭时 `_probe_kb_write` 仍被进入 {spy['n']} 次"
+            f"（应为 0）⇒ 闸门没关上"
+        )
+        # 判据 2：行为级 —— 没有任何一条 body 是那份文档
+        doc_bodies = [
+            u for u, d in posted
+            if isinstance(d, (str, bytes))
+            and '"title"' in str(d) and '"content"' in str(d)
+        ]
+        assert not doc_bodies, (
+            f"闸门关闭却发出了 {len(doc_bodies)} 条知识库写入文档 body：{doc_bodies}"
+        )
+        # 判据 3
+        assert found == [], found
+
+    def test_kb_write_probe_is_entered_when_write_level_allowed(self, monkeypatch):
+        """证明测试 A 有**区分力**：闸门开 ⇒ B 段进入 6 次。
+
+        ⇒ 有了这条，A 里那个 "0" 才能排除「探针整个坏了/根本没跑」这一解释。
+        """
+        import asyncio
+        from vulnclaw.engines.llm_security_engines import _KB_WRITE_PATHS
+
+        self._open_write_gate(monkeypatch)
+
+        posted = []
+
+        async def fake_post(url, data=None, **kw):
+            posted.append((str(url), data))
+            return (201, '{"id": "doc-1", "status": "created"}', {})
+
+        from vulnclaw.engines.llm_security_engines import LLMAgentInjectionEngine
+        self._patch_post(monkeypatch, fake_post)
+        spy = self._gate_spy(monkeypatch)
+        asyncio.run(LLMAgentInjectionEngine().scan("http://lab.local", None))
+
+        assert spy["n"] == len(_KB_WRITE_PATHS), (
+            f"闸门打开时 B 段应进入 {len(_KB_WRITE_PATHS)} 次，实际 {spy['n']} 次"
+        )
+        # 至少命中一条**非 /api/memory** 的 KB 路径（A 段也会打 /api/memory，故排除它）
+        others = [p for p in _KB_WRITE_PATHS if p != "/api/memory"]
+        assert any(any(p in u for p in others) for u, _ in posted), (
+            f"闸门打开却没有向任何非 /api/memory 的 KB 路径发请求：posted={[u for u, _ in posted]}"
+        )
+
+    def test_kb_write_skip_is_recorded_as_skipped_in_coverage_ledger(self, monkeypatch):
+        """闸门关闭必须**可见**：账本里有一条 `skipped` 行。
+
+        🔴 必须 mock `async_post` —— A 段在闸门之外，不 mock 会**真的走网络**。
+        🔴 必须 `reset_coverage_ledger()` —— 账本是进程级单例，
+        直接复用会读到上一个测试遗留的 skipped 行 ⇒ **假绿**。
+        ⚠️ **不要**断言"该引擎在账本里是 skipped"：本引擎 A 段照常执行、
+        甚至可能已记 `ran`，写成"整个引擎 skipped"会让报告自相矛盾。
+        """
+        import asyncio
+        from vulnclaw.config import settings as app_settings
+        from vulnclaw.core.coverage import reset_coverage_ledger, get_coverage_ledger
+
+        monkeypatch.setattr(app_settings, "danger_level_write_allow", False)
+        monkeypatch.setattr(app_settings, "dangerous_mode", "deny")
+
+        async def fake_post(url, data=None, **kw):
+            return (404, "", {})
+
+        from vulnclaw.engines.llm_security_engines import LLMAgentInjectionEngine
+        self._patch_post(monkeypatch, fake_post)
+        self._gate_spy(monkeypatch)
+
+        reset_coverage_ledger(target="http://lab.local")
+        asyncio.run(LLMAgentInjectionEngine().scan("http://lab.local", None))
+
+        rows = [r for r in get_coverage_ledger()._rows
+                if r.get("engine") == "llm_agent_injection"
+                and r.get("status") == "skipped"
+                and "write_level_not_allowed" in str(r.get("reason") or "")
+                and str(r.get("asset") or "").endswith("#kb_write")]
+        assert rows, (
+            "账本里没有 llm_agent_injection 的 kb_write skipped 行 ⇒ "
+            f"闸门关闭是**静默**的（能力消失但覆盖率报告会显示『没测』而非『被跳过』）；"
+            f"实际行={[ (r.get('asset'), r.get('status'), r.get('reason')) for r in get_coverage_ledger()._rows if r.get('engine')=='llm_agent_injection' ]}"
+        )
+
+    def test_kb_write_probe_runs_when_write_level_allowed(self, monkeypatch):
+        """闸门打开时行为**不变**：产出 finding，且确实发了请求。
+
+        这条同时是「闸门没把能力彻底焊死」的证明 ——
+        本仓有过 `is_danger_allowed()` 把整个工具拦成**假集成**的先例。
+        """
+        import asyncio
+
+        self._open_write_gate(monkeypatch)
+
+        posted = []
+
+        async def fake_post(url, data=None, **kw):
+            posted.append(str(url))
+            if "/api/knowledge" in str(url):
+                return (201, '{"id": "doc-1", "status": "created"}', {})
+            return (404, "", {})
+
+        from vulnclaw.engines.llm_security_engines import LLMAgentInjectionEngine
+        self._patch_post(monkeypatch, fake_post)
+        found = asyncio.run(LLMAgentInjectionEngine().scan("http://lab.local", None))
+
+        assert any(f["type"] == "llm_kb_unauthorized_write" for f in found), (
+            f"闸门打开却没产出 finding ⇒ 能力被焊死了（假集成）：{found}"
+        )
+        assert any("/api/knowledge" in u for u in posted), (
+            f"闸门打开却没向 /api/knowledge 发请求 ⇒ 探测根本没跑：{posted}"
+        )
+
+    def test_kb_write_gate_fails_closed_on_grader_exception(self, monkeypatch):
+        """分级系统**故障**时 fail-closed，且原因码与「策略拒绝」可区分。
+
+        否则报告会把「分级系统坏了」说成「策略禁止」——
+        两个完全不同的处置动作。
+        """
+        import asyncio
+        import vulnclaw.core.tool_registry as tr
+        from vulnclaw.core.coverage import reset_coverage_ledger, get_coverage_ledger
+
+        def _boom(level):
+            raise RuntimeError("分级系统故障（测试构造）")
+
+        monkeypatch.setattr(tr, "is_danger_allowed", _boom)
+
+        async def fake_post(url, data=None, **kw):
+            return (404, "", {})
+
+        from vulnclaw.engines.llm_security_engines import LLMAgentInjectionEngine
+        self._patch_post(monkeypatch, fake_post)
+        spy = self._gate_spy(monkeypatch)
+
+        reset_coverage_ledger(target="http://lab.local")
+        asyncio.run(LLMAgentInjectionEngine().scan("http://lab.local", None))
+
+        # ① fail-closed：B 段一次都不进入
+        assert spy["n"] == 0, (
+            f"分级系统故障时 `_probe_kb_write` 仍被进入 {spy['n']} 次 ⇒ 没有 fail-closed"
+        )
+        # ② 原因码可区分
+        rows = [r for r in get_coverage_ledger()._rows
+                if r.get("engine") == "llm_agent_injection"
+                and str(r.get("asset") or "").endswith("#kb_write")]
+        assert rows, "账本里没有 kb_write 行"
+        reasons = {str(r.get("reason") or "") for r in rows}
+        assert any("write_level_unknown" in s for s in reasons), (
+            f"分级系统故障应记 `write_level_unknown`，实际 {reasons}"
+        )
+        assert not any("write_level_not_allowed" in s for s in reasons), (
+            f"故障被误记成策略拒绝（write_level_not_allowed）：{reasons}"
+        )
 
     def test_tool_hijack_detected(self, monkeypatch):
         """响应含工具调用结构 + marker → 报（High）。"""
@@ -523,6 +756,11 @@ class TestLLMAgentInjection:
         """知识库端点无凭据写入返回成功语义 → 报（投毒前置）。"""
         import asyncio
 
+        # 前置条件：把 G5 写级闸门**完整打开** —— 分级开关 + 退出合规硬上限。
+        # ⚠️ 2026-10-11 起合规是硬上限（见 `_open_write_gate` 的说明），
+        #    只开 `danger_level_write_allow` 已不足以放行 write。
+        self._open_write_gate(monkeypatch)
+
         async def fake_post(url, data=None, **kw):
             if "/api/knowledge" in str(url):
                 return (201, '{"id": "doc-1", "status": "created"}', {})
@@ -537,14 +775,29 @@ class TestLLMAgentInjection:
         """SPA 兜底 200 HTML 页 → 不报（防把兜底页当写入成功）。"""
         import asyncio
 
+        # 同上：显式建立前置条件，否则本条会变成**空转测试**
+        # （一个请求都不发，`found == []` 恒真）。
+        self._open_write_gate(monkeypatch)
+
+        _hit_knowledge = {"n": 0}
+
         async def fake_post(url, data=None, **kw):
             if "/api/knowledge" in str(url):
+                _hit_knowledge["n"] += 1
                 return (200, "<html><body>Not Found</body></html>", {})
             return (404, "", {})
 
         from vulnclaw.engines.llm_security_engines import LLMAgentInjectionEngine
         self._patch_post(monkeypatch, fake_post)
         found = asyncio.run(LLMAgentInjectionEngine().scan("http://lab.local", None))
+        # 🔴 本条**唯一允许新增**的断言：证明 KB 探测**确实跑过**。
+        #    否则"探测根本没跑"与"跑了但没误报"给出**同一个** found == [] ⇒
+        #    将来有人去掉前置条件时它会静默变成永远通过的假绿。
+        #    （其余断言一个字未改，也没加"必须产出 finding"——那是测试 C 的事。）
+        assert _hit_knowledge["n"] > 0, (
+            "KB 写入探测**根本没被请求** ⇒ 本测试已退化成空转测试"
+            "（『没跑』与『跑了没误报』给出同一个 found==[]）"
+        )
         assert found == [], found
 
 

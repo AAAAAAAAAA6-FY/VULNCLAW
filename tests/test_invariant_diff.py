@@ -140,10 +140,10 @@ def test_finding_shape_aligns_verify_layer():
     with _Srv() as s:
         r = asyncio.run(_diag(f"{s.url}/vuln_charge?amt=-1"))
         assert r is not None
-        for k in ("url", "type", "severity", "title", "description", "evidence", "ai_verdict",
+        for k in ("url", "type", "severity", "title", "description", "evidence", "engine_confidence",
                   "confidence", "method", "cvss", "remediation", "recommendation"):
             assert k in r
-        assert r["ai_verdict"] == "待验证"
+        assert r["engine_confidence"] == "待验证"
         assert any(t["family"] == "invariant_diff" for t in r["evidence_trace"])
 
 

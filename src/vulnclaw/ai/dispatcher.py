@@ -81,7 +81,7 @@ AGENT_ROLES: Dict[str, Dict[str, object]] = {
             "info_leak", "security_headers", "api_version_diff", "cors",
             "host_header", "crlf", "graphql", "session",
             # A5.2: CLI 侦察工具（本机已注册才可见）
-            "httpx", "katana", "subfinder", "gau", "waybackurls", "nmap",
+            "httpx", "katana", "subfinder", "gau", "nmap",
         ],
     },
     "analysis": {
@@ -318,6 +318,12 @@ class ReActAgent:
         self._monitor_same_tool_limit: int = int(settings.agent_monitor_same_tool_limit)
         self._monitor_total_tool_limit: int = int(settings.agent_monitor_total_tool_limit)
         self._repeat_block_limit: int = int(settings.agent_repeat_block_limit)
+        # 2026-10-18 PentAGI 分级硬上限 + 介入阈值两级分开：
+        # _monitor_total_tool_limit_limited 供受限 agent 选档；_monitor_intervene_total
+        # 是导师介入阈值（早提示），_monitor_total_tool_limit 仍是唯一终止线。
+        self._monitor_total_tool_limit_limited: int = int(settings.agent_monitor_total_tool_limit_limited)
+        self._monitor_intervene_total: int = int(settings.agent_monitor_intervene_total)
+        self._is_limited_agent: bool = False
 
     def _ensure_shared_knowledge(self) -> Dict:
         shared = getattr(self.context, self._shared_knowledge_key, None)
@@ -628,13 +634,34 @@ class ReActAgent:
                 "total_calls": self._total_tool_calls,
                 "phase": "supervisor_trigger",
             })
+        # 介入阈值（PentAGI 的「10 次」是导师介入，不是硬上限）：早提示，不终止。
+        # 与原实现的差别：原先只有 100 一个梯度，打转要烧到 100 次才被发现。
+        if (
+            self._monitor_intervene_total > 0
+            and self._total_tool_calls >= self._monitor_intervene_total
+            and self._total_tool_calls < self._hard_limit_for_current_agent()
+        ):
+            logger.info(
+                "[Monitor] 工具调用已达介入阈值 %d（硬上限 %d），建议导师介入/收敛策略",
+                self._monitor_intervene_total, self._hard_limit_for_current_agent(),
+            )
         # HardLimit：总工具调用达硬上限 → 优雅终止（避免 runaway）
-        if self._total_tool_calls >= self._monitor_total_tool_limit:
+        if self._total_tool_calls >= self._hard_limit_for_current_agent():
             logger.warning(
-                "[Monitor] 工具调用达硬上限 %d，优雅终止 Agent", self._total_tool_calls
+                "[Monitor] 工具调用达硬上限 %d，优雅终止 Agent", self._hard_limit_for_current_agent()
             )
             return True
         return False
+
+    def _hard_limit_for_current_agent(self) -> int:
+        """按 agent 角色选硬上限档位（2026-10-18 补 PentAGI 分级）。
+
+        受限 agent（Searcher/Enricher/Reporter/Adviser/Reflector/Planner 这类辅助角色）
+        用更低的档；其余走通用档。未标记时保持既有通用档不变（向后兼容）。
+        """
+        if self._is_limited_agent and self._monitor_total_tool_limit_limited > 0:
+            return self._monitor_total_tool_limit_limited
+        return self._monitor_total_tool_limit
 
     async def run(self) -> Dict:
         logger.info(f"🤖 ReAct Agent 启动，目标: {self.target}")
@@ -1402,7 +1429,7 @@ class ReActAgent:
             "payload": payload,
             "type": f"ReAct-OOB盲打实锤({payload_tpl[:40]})",
             "severity": "Critical",
-            "ai_verdict": "高",
+            "engine_confidence": "高",
             "confidence": "high",
             "evidence": (
                 f"Agent 对无回显参数 `{param or 'URL'}` 注入带外载荷后，捕获 token 精确匹配的 "
@@ -1559,8 +1586,19 @@ class ReActAgent:
                 return {"type": "error", "message": result["error"], "data": result}
 
             if "type" in result and ("漏洞" in result.get("type", "") or "注入" in result.get("type", "")):
-                self.findings.append(self._clean_finding_urls(result)[0])
-                self._publish_blackboard({"vulns": [result]})
+                # 2026-10-18：DynamicTool 返回的是**信封** {"type":"漏洞","subtype":…,"data":<真 finding>}。
+                # 旧实现把信封原样 append，导致下游 finding 缺 type 语义（type="漏洞"）且
+                # observed_evidence 取不到 data.evidence —— 归档实测 2 条 observed_evidence
+                # 缺失即此根因。此处把 data 展平后再入库（data 缺失时退回信封本体，不丢数据）。
+                payload = result.get("data")
+                if isinstance(payload, list):
+                    flat = [d for d in payload if isinstance(d, dict)]
+                elif isinstance(payload, dict):
+                    flat = [payload]
+                else:
+                    flat = [result]
+                self.findings.extend(self._clean_finding_urls(flat))
+                self._publish_blackboard({"vulns": flat})
                 return {"type": "finding", "message": f"发现 {result.get('type')}", "data": result}
 
             if "vulnerabilities" in result:

@@ -24,6 +24,24 @@ Misconfiguration / Secret 检查包随二进制自带，加 `--skip-check-update
   · `-f json`：结果走 **stdout**（不用 `--output`，直接吃 stdout，省一次落盘 + unlink）；
   · `--exit-code 0`：否则「有发现即非零退出」会污染 returncode 判定。
 
+⚠️ 2026-10-14 实测订正（三条，均真机复现，不是推测）
+------------------------------------------------------
+① `--scanners` 是 **`fs` 子命令**的旗标，`config` **不认识**：
+     `trivy config --scanners misconfig <dir>` ⇒ `FATAL unknown flag: --scanners`
+     （rc=1，stderr 打整篇 usage，stdout 为空）⇒ 判「非 JSON」⇒ 返回 `[]`。
+   ⇒ 旧代码只要**显式**传了 scanners 就 100% 返回空，与「扫了但没发现」不可区分。
+   现按 scanner 组合选子命令：只 misconfig 走 `config`（保持钦定命令形状），
+   含 secret 走 `fs --scanners <set>`；`fs` **必须**显式带 `--scanners`
+   （不带会去拉数百 MB 漏洞库 ⇒ `FATAL DB error`，正是本文件要禁的网络依赖）。
+② `config` **不跑 secret**：含真 secret 的目录实测 `Secrets` 恒 0 条
+   （同目录 `fs --scanners misconfig,secret` 能扫出 3 条）。
+   旧 docstring 写的「`trivy config` 默认也会跑 secret scanner」**不成立**，已订正；
+   `auto` 的真实语义 = **只做 misconfig**。
+③ 子进程必须拿到**可写**的 TEMP/TMP/TMPDIR：本机 `%TEMP%` 不可写时 trivy 建临时目录
+   失败 ⇒ `FATAL ... unable to create temporary directory: ... Access is denied`
+   ⇒ rc=1 ⇒ 返回 `[]`（同样伪装成「0 个发现」）。
+   现用 `settings.TMP_DIR`（项目自建、退出自动清理）覆盖这三个变量。
+
 ⚠️ 「扫了 0 个文件」判据：**一个文件都没被分析 ⇒ 结果不可信**。
  trivy 目录扫描时，每个被真正分析的文件对应 `Results[]` 里的一条
  （`Target` 为相对路径，子目录也会各自成条）。⇒ `len(Results) == 0` 即等价于
@@ -38,7 +56,7 @@ import re
 from typing import List, Dict
 
 from vulnclaw.core.logger import logger
-from vulnclaw.core.settings import settings
+from vulnclaw.core.settings import settings, TMP_DIR
 from vulnclaw.core.utils import get_tool_path, kill_subprocess_on_timeout
 
 
@@ -87,8 +105,9 @@ class TrivyAdapter:
         """初始化 Trivy 适配器。
 
         Args:
-            config: scanners 串，auto 表示用 trivy 默认（misconfig + secret）。
-                    可指定 "misconfig" / "secret" / "misconfig,secret"。
+            config: scanners 串。可指定 "misconfig" / "secret" / "misconfig,secret"。
+                    "auto"（默认）实测语义 = **只做 misconfig**（走 `trivy config`
+                    子命令；`config` 不跑 secret scanner，见模块 docstring 订正②）。
                     含 "vuln" 一律拒绝（会下拉数百 MB 漏洞库，见模块 docstring）。
             timeout: 扫描超时时间（秒）。
         """
@@ -151,20 +170,52 @@ class TrivyAdapter:
 
         trivy = self._get_trivy_path()
 
-        cmd = [trivy, "config", "--skip-check-update", "-q", "-f", "json",
-               "--exit-code", "0"]
-        if scanner_set and scanner_set != "auto":
-            cmd.extend(["--scanners", scanner_set])
+        # 2026-10-14 实测订正①：`--scanners` 只属 `fs`，`config` 不认识它。
+        #   `trivy config --scanners X` ⇒ `FATAL unknown flag: --scanners`（rc=1）
+        #   ⇒ stdout 空 ⇒ 判「非 JSON」⇒ 返回 []，与「扫了但没发现」不可区分。
+        # 订正②：`config` 不跑 secret scanner ⇒ 含 secret 的组合必须换到
+        #   `fs --scanners <set>`；`fs` 不带 `--scanners` 会去拉漏洞库
+        #   （`FATAL DB error: failed to download`），故该分支**必带** --scanners。
+        _parts = [s.strip().lower() for s in str(scanner_set or "").split(",") if s.strip()]
+        if "secret" in _parts:
+            cmd = [trivy, "fs", "--skip-check-update", "-q", "-f", "json",
+                   "--exit-code", "0", "--scanners", ",".join(_parts)]
+            subcommand = "fs"
+        else:
+            # 钦定命令形状（与 dag/executor.py、runners/code_audit_runner.py、
+            # engines/iac_misconfig_engine.py 三处调用点一致）：config 本身就是
+            # misconfig 扫描器，不需要也不接受 --scanners。
+            cmd = [trivy, "config", "--skip-check-update", "-q", "-f", "json",
+                   "--exit-code", "0"]
+            subcommand = "config"
         cmd.append(path)
 
-        logger.info(f"🔍 [Trivy] 开始配置/IaC 扫描: {path} (scanners={scanner_set})")
+        logger.info(
+            f"🔍 [Trivy] 开始配置/IaC 扫描: {path} "
+            f"(subcommand={subcommand}, scanners={scanner_set})"
+        )
 
         process = None
         try:
+            # 2026-10-14 实测订正③：trivy 在做 post-analysis 时要建自己的临时目录，
+            # 走 **系统 TEMP/TMP**。本机 `%TEMP%`（`C:\Users\...\AppData\Local\Temp`）
+            # 不可写时直接 FATAL：
+            #   `unable to create temporary directory: failed to create temp dir:
+            #    mkdir C:\Users\...\trivy-123456: Access is denied` ⇒ rc=1 ⇒ 返回 []
+            # （又一次把「没跑成」伪装成「0 个发现」）。
+            # 改用 `settings.TMP_DIR`（`config/settings.py:1695` 自建、atexit 清理）：
+            # 它是项目自己保证可写的目录，实测同一命令 rc=0 且有 Results。
+            _env = os.environ.copy()
+            _tmp = str(TMP_DIR)
+            _env["TEMP"] = _env["TMP"] = _env["TMPDIR"] = _tmp
+            # 避免 trivy 每次启动去查新版本（离线/弱网会挂住，与 --skip-check-update 同族）
+            _env["TRIVY_SKIP_VERSION_CHECK"] = "true"
+
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=_env,
             )
             stdout, stderr = await asyncio.wait_for(
                 process.communicate(), timeout=self.timeout
@@ -263,7 +314,9 @@ class TrivyAdapter:
         """将 Trivy 原始 JSON 转为标准化漏洞格式。
 
         兼容两类结果条目：`Misconfigurations`（配置/IaC 检查）与
-        `Secrets`（`trivy config` 默认也会跑 secret scanner）。
+        `Secrets`（仅当走 `fs --scanners ...,secret` 分支时才会出现；
+        2026-10-14 实测：`trivy config` 子命令**不跑** secret scanner，
+        原注释「config 默认也会跑 secret」已被证伪并订正）。
         """
         findings: List[Dict] = []
         for result in (raw.get("Results") or []):

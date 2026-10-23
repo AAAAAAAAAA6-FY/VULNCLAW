@@ -233,16 +233,51 @@ def test_tier_all_unavailable_uses_warning_not_debug():
 
 
 def test_tier_unavailable_warning_reports_candidate_state():
-    """⛔⛔ 该warning 必须带出**各候选的 available / 冷却剩余**。
+    """T1-3：档位全冷却时，warning 必须真的把**候选状态**传出去。
 
-    只说"不可用"而不说"谁不可用、还剩多久"⇒ 复核方无法行动
-    （与:313-318 已修那处的格式要求一致）。
+    ⚠️ 2026-10-11（AI-ROUTING-20261011 §R3）把原判据
+    （`assert "cooldown_remaining" in src` / `assert "available" in src`）
+    换成 **AST 结构判据**。原因：原判据读的是**整份源码**，而
+      · `"cooldown_remaining"` 在文件里**另有其处**（`get_stats` 的 `:503`）
+      · `"available"` 出现 **34 次**
+    ⇒ 实测把 warning 的实参改成 `keys`、或把字段改名成 `cooldown`，
+      **原判据照样全绿** —— 灯是假的。
+
+    变异做法：warning 实参改 `keys`、或 `_cand_state` 字段改名 ⇒ 本守卫必须红。
     """
-    src = BALANCER.read_text(encoding="utf-8")
-    assert "cooldown_remaining" in src, (
-        "档位不可用日志未带cooldown_remaining ⇒ 读者不知道谁在冷却、还剩多久"
+    tree = ast.parse(BALANCER.read_text(encoding="utf-8"))
+    fn = next(n for n in ast.walk(tree)
+              if isinstance(n, ast.AsyncFunctionDef) and n.name == "get_client_for_tier")
+    branch = None
+    for n in ast.walk(fn):
+        if isinstance(n, ast.If) and "not usable" in ast.unparse(n.test):
+            branch = n
+            break
+    assert branch is not None, "找不到 `if not usable:` 分支（结构变了？）"
+    strings = {c.value for c in ast.walk(branch)
+               if isinstance(c, ast.Constant) and isinstance(c.value, str)}
+    assert "available" in strings, f"候选状态里没有 available 字段：{sorted(strings)}"
+    assert "cooldown_remaining" in strings, (
+        f"候选状态里没有 cooldown_remaining 字段：{sorted(strings)}"
+        " ⇒ 读者不知道谁在冷却、还剩多久"
     )
-    assert "available" in src, "档位不可用日志未带 available 状态"
+    warns = [n for n in ast.walk(branch)
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and n.func.attr == "warning" and "tier-router" in ast.unparse(n)]
+    assert warns, "分支里没有 tier-router 的 warning 调用"
+    passed = {a.id for a in warns[0].args if isinstance(a, ast.Name)}
+    assigned = set()
+    for st in ast.walk(branch):
+        if isinstance(st, ast.Assign):
+            for t in st.targets:
+                if isinstance(t, ast.Name):
+                    assigned.add(t.id)
+                elif isinstance(t, ast.Subscript) and isinstance(t.value, ast.Name):
+                    assigned.add(t.value.id)
+    assert passed & assigned, (
+        f"warning 没有把候选状态传出去：传的是 {sorted(passed)}，"
+        f"分支内构造的是 {sorted(assigned)}"
+    )
 
 
 def test_tier_unavailable_log_is_actionable_at_runtime():
@@ -305,6 +340,13 @@ def test_tier_unavailable_log_is_actionable_at_runtime():
     assert "cooldown_remaining" in msg, (
         f"warning 里没有 cooldown_remaining，实际：{msg[:160]}"
         " ⇒ 读者不知道谁在冷却、还剩多久（无法行动）"
+    )
+    # ⚠️ 2026-10-11（AI-ROUTING-20261011 §R3）追加：前一条只查**字段名出现过**，
+    #   证明不了「**每个**候选都被报出来」—— 只报第一个也满足它。
+    missing = [k for k in keys if k not in msg]
+    assert not missing, (
+        f"warning 里缺少候选 key：{missing}（实际：{msg[:200]}）"
+        " ⇒ 读者不知道是哪个厂商在冷却"
     )
 
 

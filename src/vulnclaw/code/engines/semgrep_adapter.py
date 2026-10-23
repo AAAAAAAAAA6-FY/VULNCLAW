@@ -12,11 +12,79 @@
 import asyncio
 import json
 import os
-from typing import List, Dict
+from typing import Dict, List, Optional
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import get_tool_path, kill_subprocess_on_timeout
+
+
+# ============================================================
+# 2026-10-18 —— **带类型的降级状态**
+# ============================================================
+# 为什么需要：本机实测（2026-10-18）semgrep **装得上、可被调用**，但每次调用都在
+# **启动期**崩溃（参数解析之前，见 OSS/src/osemgrep/cli/CLI.ml:312 的
+# `Proxy.configure_proxy`），退出码 2 且**根本不产出 --output 指定的结果文件**：
+#
+#   Fatal error: exception Failure: ca_certs_iter_on_anchors:
+#   CertOpenSystemStore returned NULL
+#
+# 根因（实测分离变量，2026-10-18）：
+#   semgrep-core 的 OCaml/conduit 栈用**读写意图**调用 Windows 遗留 API
+#   `CertOpenSystemStore`（= `CertOpenStore(CERT_STORE_PROV_SYSTEM, ROOT)`）。
+#   当进程处于**低完整性级别（Low IL / S-1-16-4096）**时该调用返回
+#   ACCESS_DENIED（err=5）⇒ conduit 的 `default_ctx` 惰性初始化 failwith。
+#   对照证据（同一台机、同一时刻、同一父 shell）：
+#     · venv python（在 workspace 内）→ `whoami /groups` 显示 **Low** Mandatory
+#       Level（S-1-16-4096）；同 API 调用 → handle=NULL, err=5；
+#     · 系统 python（在 workspace 外）→ **Medium** Level（S-1-16-8192）；
+#       同一份 ctypes 调用 → 成功返回句柄。
+#   把 venv 的 semgrep-core.exe **原样复制到 workspace 之外**再跑 → 不再崩，
+#   一路走到 `Core_scan.scan`；而在 workspace 内跑同一个二进制 → 必崩。
+#   ⇒ 差别是**可执行文件所在位置带来的完整性级别**，不是机器证书库坏了
+#     （只读的 `CertOpenStore(..., CERT_STORE_READONLY_FLAG)` 与 .NET
+#     `X509Store` 都能正常打开，78 张证书可读）。
+#
+# 这类失败与「扫了 0 个文件、确实没发现」在语义上**完全不同**：
+# 前者是**降级/不可用（结果不可信）**，后者是**可信的空结果**。
+# 适配器必须把二者区分开，绝不能让降级伪装成「0 个发现 = 成功」——
+# 原实现正是如此（`⚠️ 结果文件不存在` 之后直接 `return []`，与正常空结果不可分）。
+DEGRADATION_CERT_STORE = "cert_store_unavailable"
+DEGRADATION_TOOL_CRASHED = "tool_crashed"
+DEGRADATION_NO_OUTPUT = "no_output_file"
+DEGRADATION_TOOL_MISSING = "tool_missing"
+
+#: semgrep-core 拿不到证书库时的**原始错误特征串**（OCaml + conduit 栈）。
+#: 只用于**分类**，判据取自带 ::OCaml:: 的原始 stderr，不靠猜测。
+CERT_STORE_SIGNATURES = (
+    "CertOpenSystemStore returned NULL",
+    "ca_certs_iter_on_anchors",
+)
+
+#: 各降级类型的可读原因（供日志/调用方/测试直接引用，避免各处复述走样）。
+_DEGRADATION_REASONS: Dict[str, str] = {
+    DEGRADATION_CERT_STORE: (
+        "semgrep 运行时的 OCaml/conduit 栈在启动期以读写意图打开系统证书库被拒"
+        "（Windows 遗留 API CertOpenSystemStore → ACCESS_DENIED），"
+        "进程在参数解析前即崩溃 ⇒ 扫描**从未执行**，结果不可信"
+    ),
+    DEGRADATION_TOOL_CRASHED: "semgrep 非零退出 ⇒ 扫描未正常完成，结果不可信",
+    DEGRADATION_NO_OUTPUT: (
+        "semgrep 未生成 --output 结果文件 ⇒ 无从判断扫描是否覆盖目标，结果不可信"
+    ),
+    DEGRADATION_TOOL_MISSING: "semgrep 可执行文件不存在",
+}
+
+
+def classify_semgrep_failure(returncode: int, err: str) -> str:
+    """把 semgrep 非零退出的 stderr 归类成**可区分**的降级类型。
+
+    只有命中证书库特征串才归为 `cert_store_unavailable`，其余一律
+    `tool_crashed`。**分类只看原始 stderr**，不做"看起来像"的推断。
+    """
+    if any(sig in (err or "") for sig in CERT_STORE_SIGNATURES):
+        return DEGRADATION_CERT_STORE
+    return DEGRADATION_TOOL_CRASHED
 
 
 # --- 标准化漏洞数据模型 ---
@@ -50,6 +118,24 @@ class SemgrepAdapter:
         self.config = config
         self.timeout = timeout
         self._semgrep_path = None
+        #: 最近一次 `scan()` 的**降级状态**（None = 无降级）。
+        #: 与「成功但 0 findings」严格区分：非 None ⇒ 结果不可信，
+        #: 调用方**不得**当成「无漏洞」。结构见 `_mark_degradation`。
+        self.last_degradation: Optional[Dict] = None
+
+    def _mark_degradation(
+        self, kind: str, error: str = "", returncode: Optional[int] = None
+    ) -> Dict:
+        """记录一次**带类型**的降级，返回该记录（日志/调用方/测试复用）。"""
+        self.last_degradation = {
+            "kind": kind,
+            "engine": "semgrep",
+            "returncode": returncode,
+            "error": (error or "").strip()[:500],
+            "raw_error": (error or "").strip(),
+            "reason": _DEGRADATION_REASONS.get(kind, ""),
+        }
+        return self.last_degradation
 
     def _get_semgrep_path(self) -> str:
         """获取 semgrep 可执行文件路径。"""
@@ -76,6 +162,9 @@ class SemgrepAdapter:
         if not settings.enable_sast:
             logger.info("  [~] SAST 已关闭（ENABLE_SAST=0），跳过 Semgrep 扫描")
             return []
+        # 每次扫描重置降级状态：不继承上一次的判定（否则读者会把历史降级
+        # 误当成本次结果不可信，或反之把本次降级漏掉）。
+        self.last_degradation = None
         semgrep = self._get_semgrep_path()
         rule_set = rules or self.config
         output_file = os.path.join(path, ".semgrep_results.json")
@@ -117,8 +206,21 @@ class SemgrepAdapter:
 
             if process.returncode != 0:
                 err = stderr.decode().strip()
-                logger.warning(f"⚠️ [Semgrep] 扫描退出码={process.returncode}: {err[:200]}")
-                # semgrep 非零退出码也可能有结果
+                # 2026-10-18：非零退出**必须**留下带类型的降级状态。
+                # 「退出码 2 + 没有结果文件」= 扫描从未执行（典型：证书库被拒），
+                # 与「扫了 N 个文件、确实没发现问题」是两回事，不能都表现为
+                # 「0 个发现」。kind 由**原始 stderr** 分类，见 classify_semgrep_failure。
+                deg = self._mark_degradation(
+                    classify_semgrep_failure(process.returncode, err),
+                    err,
+                    process.returncode,
+                )
+                logger.warning(
+                    f"⚠️ [Semgrep] 降级({deg['kind']}) 扫描退出码="
+                    f"{process.returncode}: {err[:200]}"
+                )
+                # semgrep 非零退出码也可能有结果 —— 有结果就照常归一化返回，
+                # 但 `last_degradation` 保持非 None：调用方仍能知道本次有降级。
 
             # 读取 JSON 结果
             if os.path.exists(output_file):
@@ -156,7 +258,19 @@ class SemgrepAdapter:
                     )
                 return findings
             else:
-                logger.warning("⚠️ [Semgrep] 结果文件不存在")
+                # 2026-10-18：**降级语义必须诚实且带类型**。
+                # 原实现只打一句「结果文件不存在」然后 `return []`，
+                # 与「正常扫完、确实没发现问题」在返回值上**完全不可分** ——
+                # 这正是"0 findings 看起来像成功"的漏洞来源。
+                if self.last_degradation is None:
+                    self._mark_degradation(
+                        DEGRADATION_NO_OUTPUT, stderr.decode().strip()
+                    )
+                deg = self.last_degradation
+                logger.warning(
+                    f"⚠️ [Semgrep] 结果文件不存在 ⇒ 降级({deg['kind']})，"
+                    f"结果不可信（**不是**「无漏洞」）：{deg['reason']}"
+                )
                 return []
 
         except asyncio.TimeoutError:
@@ -174,6 +288,9 @@ class SemgrepAdapter:
             await kill_subprocess_on_timeout(process)
             raise
         except FileNotFoundError:
+            self._mark_degradation(
+                DEGRADATION_TOOL_MISSING, f"semgrep={semgrep}", None
+            )
             raise RuntimeError("semgrep 未安装，请运行 pip install semgrep")
         finally:
             # 清理临时文件。**清理失败只告警、不上抛**：否则会覆盖掉真正的异常类型。

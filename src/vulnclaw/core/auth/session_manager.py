@@ -11,7 +11,9 @@
 1. 阻止纯 TLD（如 com、co.uk）作为 Cookie 域名键被添加
 2. 增加域名有效性检查，防止通配符 TLD 注入
 3. 多角色 Cookie 独立隔离
-4. 角色请求失败时重试或返回占位响应
+4. 角色请求失败时重试，仍失败则返回无响应哨兵 `(0, 原因, {})`
+   （2026-10-12：原为「返回占位响应 `404, "", {}`」，因与目标真实 404 无法区分，
+   会把我方请求失败当成状态差异，导致 IDOR 链路假阳性，已改为哨兵值）
 5. Cookie 文件损坏时自动修复（备份恢复）
 6. 🔧 修复 load_from_burp_plugin 中异步锁使用错误（改用 threading.Lock）
 """
@@ -814,10 +816,20 @@ class SessionManager:
                 if attempt < max_retries - 1:
                     await asyncio.sleep(0.5)
                     continue
-                logger.warning(f"⚠️ 角色 {role} 请求失败 ({max_retries} 次后): {e}，使用占位响应")
-                return 404, "", {}
+                logger.warning(f"⚠️ 角色 {role} 请求失败 ({max_retries} 次后): {e}，返回无响应哨兵")
+                # 2026-10-12 修复：此处原为 `return 404, "", {}`（伪造占位响应）。
+                # 伪造的 404 与「目标真的返回 404」返回**逐字节相同**的三元组，下游无法区分，
+                # 于是「我们自己没拿到答案」被当成「观察到了状态差异」：
+                #   * engines/auth_idor_engines.py:460 status_score 抬升 ⇒ 实测总分 0.85 > 阈值 0.2
+                #   * modules/vuln_scanner/auth_privilege.py:273 同理 ⇒ 实测 0.925 > 阈值 0.05
+                # 结果是我方请求失败反而产出「IDOR 候选」送进 AI 复核（假阳性来源）。
+                # 改用本类既有的无响应哨兵（同文件 :725 Timeout、:733 异常 都是 0）：
+                # 全仓约定 status == 0 = 无响应（core/utils.py:1058、ai/v100/phases/
+                # phases_executor.py:1747、engines/input_header_engines.py:847 …），
+                # 两个 diff 函数也已同步跳过 status == 0 的角色。
+                return 0, f"请求失败: {e}", {}
 
-        return 404, "", {}
+        return 0, f"请求失败: {role} 重试 {max_retries} 次均无响应", {}
 
     # ============================================================
     # 原有方法

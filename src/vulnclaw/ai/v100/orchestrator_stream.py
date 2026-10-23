@@ -222,7 +222,12 @@ class StreamVerifyMixin:
             raise
         finally:
             async with self._pending_verify_lock:
-                if _batch_ok:
+                # Fix-3a：AI 未表态/降级的批次不算「已验证过」，不写 touched，
+                # 否则收尾阶段会被 touched 过滤掉 ⇒ 永远不再重验（静默空转）。
+                if _batch_ok and not any(
+                    bool(v.get("_ai_degraded")) or bool(v.get("_verify_failed"))
+                    for v in batch
+                ):
                     self._stream_touched_keys |= batch_keys
                 # 合并回：保留原始 pending 的顺序（因为我们不会从中删 touched，只是为了未来 debug 完整）。
                 # 注意：_verify_all_findings 内部不会清空 _pending_verify，因此这里简单 restore 即可。

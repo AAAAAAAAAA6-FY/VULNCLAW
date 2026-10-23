@@ -940,7 +940,7 @@ class OpenRedirectEngine(BaseEngine):
                             'payload': payload,
                             'type': f'开放重定向({desc})',
                             'severity': 'Medium',
-                            'ai_verdict': '高',
+                            'engine_confidence': '高',
                             'evidence': f'Location 头包含恶意地址: {location}',
                             'status_code': status,
                             'location': location,
@@ -955,7 +955,7 @@ class OpenRedirectEngine(BaseEngine):
                         'payload': payload,
                         'type': f'开放重定向-Meta({desc})',
                         'severity': 'Medium',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'evidence': f'Meta 重定向指向恶意地址: {meta_url}',
                         'meta_url': meta_url,
                         'recommendation': '校验重定向地址白名单'
@@ -969,7 +969,7 @@ class OpenRedirectEngine(BaseEngine):
                         'payload': payload,
                         'type': f'开放重定向-JS({desc})',
                         'severity': 'Medium',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'evidence': f'JavaScript 重定向指向恶意地址: {js_url}',
                         'js_url': js_url,
                         'recommendation': '校验重定向地址白名单'
@@ -982,7 +982,7 @@ class OpenRedirectEngine(BaseEngine):
                         'payload': payload,
                         'type': f'开放重定向-疑似({desc})',
                         'severity': 'Low',
-                        'ai_verdict': '中',
+                        'engine_confidence': '中',
                         'evidence': f'响应状态码 {status}，但 Location 头为空',
                         'status_code': status,
                         'recommendation': '手动验证是否存在重定向'
@@ -1110,7 +1110,7 @@ class OpenRedirectEngine(BaseEngine):
                         'payload': payload,
                         'type': f'开放重定向(全局-{payload})',
                         'severity': 'Medium',
-                        'ai_verdict': '高',
+                        'engine_confidence': '高',
                         'evidence': f'Location 头包含恶意地址: {location}',
                         'status_code': status,
                         'location': location,
@@ -1201,7 +1201,7 @@ class RaceConditionEngine(BaseEngine):
             return {
                 'url': url,
                 'type': '竞争条件候选端点',
-                'ai_verdict': '信息',
+                'engine_confidence': '信息',
                 'evidence': f'发现可能存在竞争条件的端点: {url}',
                 'diff_ratio': 0.0,
                 'is_candidate': True

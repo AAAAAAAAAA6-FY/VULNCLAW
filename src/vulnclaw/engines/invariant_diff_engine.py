@@ -13,7 +13,7 @@
 Safety（红线）：
 - 只读 GET 探测，不重复提交真实业务副作用（状态检查用 ok=1 幂等变体，无退款/扣减）
 - 所有异常 fail-closed 返回 None，绝不影响主扫描
-- 产出一律 ai_verdict="待验证"，走 verify/AI 复核与终稿收敛门，防误报
+- 产出一律 engine_confidence="待验证"（ai_verdict 是 AI 独占字段，引擎不写），走 verify/AI 复核与终稿收敛门，防误报
 """
 from __future__ import annotations
 
@@ -214,7 +214,7 @@ class InvariantDiffEngine:
             "evidence_trace": [
                 {"family": "invariant_diff", "kind": r["kind"], "marker": r["marker"]} for r in results
             ],
-            "ai_verdict": "待验证",
+            "engine_confidence": "待验证",
             "confidence": "medium",
             "method": "invariant_diff",
             "cvss": cvss_vector,

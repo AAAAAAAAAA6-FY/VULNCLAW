@@ -24,7 +24,18 @@ from pathlib import Path
 from typing import Any
 
 from vulnclaw.core.audit_receipt import build_receipt_chain, verify_receipt_chain
-from vulnclaw.core.finding_schema import _has_native_verification_signal, oob_signals
+from vulnclaw.core.finding_schema import (
+    EXECUTION_DEPTH_CONTAINER,
+    EXECUTION_DEPTH_DEFAULT,
+    EXECUTION_DEPTH_KEY,
+    EXECUTION_DEPTH_LIVE,
+    EXECUTION_DEPTH_MOCK,
+    EXECUTION_DEPTH_STATIC,
+    _has_native_verification_signal,
+    execution_depth_rank,
+    normalize_execution_depth,
+    oob_signals,
+)
 from vulnclaw.core.logger import logger
 
 GATEWAY_VERSION = "1.0.0"
@@ -362,6 +373,39 @@ async def multi_agent_verify_batch(batch: list[dict], votes_required: int = 2) -
         return None
 
 
+# ============================================================
+# 执行深度（execution_depth）打标 —— 记录「这条证据是在哪一层跑出来的」
+# ============================================================
+def _depth_from_sandbox(sandbox: Any) -> str:
+    """由 SafeExploit.run_in_sandbox 回传的 sandbox 状态字典定档。
+
+    - isolated=True  -> container：docker 等隔离环境内真跑
+    - degraded=True  -> mock：要 docker 未拿到，退化成同机进程隔离（替身执行）
+    - enabled=False  -> static：沙箱压根没开，没有任何执行痕迹
+    - 其余（开了但未隔离）-> mock：按最弱可信处理
+    """
+    state = sandbox if isinstance(sandbox, dict) else {}
+    if bool(state.get("isolated")):
+        return EXECUTION_DEPTH_CONTAINER
+    if not bool(state.get("enabled")):
+        return EXECUTION_DEPTH_STATIC
+    return EXECUTION_DEPTH_MOCK
+
+
+def _mark_execution_depth(f: dict, depth: Any) -> dict:
+    """就地写入 execution_depth；只升不降（更硬的证据出现时不回退）。
+
+    未打标 / 非法值一律按 static（fail-safe：没记录不等于硬证据）。
+    """
+    if not isinstance(f, dict):
+        return f
+    new = normalize_execution_depth(depth)
+    cur = f.get(EXECUTION_DEPTH_KEY)
+    if cur is None or execution_depth_rank(new) > execution_depth_rank(cur):
+        f[EXECUTION_DEPTH_KEY] = new
+    return f
+
+
 async def _probe_one(f: dict, session) -> dict:
     """可选 HTTP 重放探测：基线 vs 载荷（复用砖 1 的 Repeater 判定语义）。"""
     try:
@@ -375,6 +419,8 @@ async def _probe_one(f: dict, session) -> dict:
         b_status, b_text, _h = await async_get(
             url, session=session, timeout=15, no_retry=True)
         f["probe_base_status"] = b_status
+        # 基线请求已真实发出并收到响应 ⇒ 证据取得层 = live（对真实目标真跑）
+        _mark_execution_depth(f, EXECUTION_DEPTH_LIVE)
         confirmed = False
         if param and payload:
             attack_url = build_attack_url(url, param, payload)
@@ -538,6 +584,9 @@ async def _blind_repro_one(
                 continue
             if isinstance(res, dict) and res.get("exploitable"):
                 f["blind_repro"] = "confirmed"
+                # 验证器真跑出 exploitable ⇒ 按其实际执行层（沙箱隔离/降级/直连）打标
+                _mark_execution_depth(
+                    f, res.get("_execution_depth") or EXECUTION_DEPTH_DEFAULT)
                 f["blind_method"] = str(res.get("method") or method)
                 f["blind_evidence"] = str(res.get("evidence") or "")[:500]
                 f.setdefault("signals", []).append(f"blind_confirmed:{res.get('method') or method}")
@@ -562,7 +611,11 @@ async def _run_verifier(method: str, view: dict, session, sandbox: bool) -> dict
     if verifier is None:
         return {"exploitable": False, "reason": f"no_verifier:{method}"}
     # session 传 None：每次独立会话，不复用主流程连接池/cookie（干净上下文）
-    return await verifier(view["url"], view["parameter"], None)
+    res = await verifier(view["url"], view["parameter"], None)
+    if isinstance(res, dict):
+        # 非沙箱分支 = 直接打真实目标 ⇒ 证据取得层 = live
+        res.setdefault("_execution_depth", EXECUTION_DEPTH_LIVE)
+    return res
 
 
 async def _run_verifier_sandboxed(method: str, view: dict) -> dict:
@@ -585,11 +638,15 @@ async def _run_verifier_sandboxed(method: str, view: dict) -> dict:
             parsed = _json.loads(out.splitlines()[-1])
         except Exception:  # noqa: BLE001
             parsed = {}
+    sandbox_state = res.get("sandbox", {})
     if isinstance(parsed, dict) and parsed:
-        parsed["sandbox"] = res.get("sandbox", {})
+        parsed["sandbox"] = sandbox_state
+        parsed["_execution_depth"] = _depth_from_sandbox(sandbox_state)
         return parsed
     return {"exploitable": False, "reason": "sandbox_no_output",
-            "sandbox": res.get("sandbox", {}), "stderr": str(res.get("stderr") or "")[:200]}
+            "sandbox": sandbox_state,
+            "_execution_depth": _depth_from_sandbox(sandbox_state),
+            "stderr": str(res.get("stderr") or "")[:200]}
 
 
 async def run_blind_repro_gate(
@@ -951,4 +1008,6 @@ __all__ = [
     "build_verified_sarif", "dedup_and_corroborate", "normalize_input",
     "normalize_severity", "run_blind_repro_gate", "run_gateway",
     "score_confidence", "static_triage", "status_of", "verify_gateway_output",
+    # 执行深度打标
+    "_mark_execution_depth", "_depth_from_sandbox",
 ]

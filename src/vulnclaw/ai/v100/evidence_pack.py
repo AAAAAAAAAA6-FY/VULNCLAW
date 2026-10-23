@@ -116,10 +116,17 @@ def build_evidence_pack(vuln: dict, probe: dict | None = None) -> str:
         sec.append(f"  payload={str(vuln.get('payload', ''))[:200]}")
 
     sec.append("【引擎判定】")
+    _av = str(vuln.get("ai_verdict", "") or "").strip()
+    _ec = str(vuln.get("engine_confidence", "") or "").strip()
     sec.append(
-        f"  ai_verdict={vuln.get('ai_verdict', '（无）')} | "
+        f"  engine_confidence={_ec or '（无）'} | "
         f"confidence={vuln.get('confidence', '（无）')} | "
         f"verification_method={vuln.get('verification_method', '（无）')}"
+    )
+    # ai_verdict 是 AI 独占字段：AI 缺席时明确显示"AI 未表态"，
+    # 绝不用引擎置信度冒充 AI 结论（P0-2：治本拆分引擎/AI 判词）。
+    sec.append(
+        f"  ai_verdict={_av or 'AI 未表态'}（AI 裁决，引擎不可写）"
     )
 
     flags = {}

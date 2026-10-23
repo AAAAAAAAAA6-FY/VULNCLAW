@@ -57,6 +57,7 @@ def test_exception_hierarchy():
 # ==================================================================
 # A4.5: LLM 语义缓存验收（OPTIMIZATION_ROADMAP P1-2）
 # ==================================================================
+import asyncio
 import pytest  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
@@ -1711,10 +1712,15 @@ class TestSessionManagerExitCleanup:
                / "src" / "vulnclaw" / "scan_main.py").read_text(encoding="utf-8")
         code = "\n".join(ln for ln in src.splitlines()
                          if not ln.strip().startswith("#"))
-        assert "asyncio.run(_run_scan_with_exit_cleanup(args))" in code, (
+        # 2026-10-19：进程边界收口改走 _bounded_asyncio_run（Windows loop.shutdown_default_executor
+        # 无限 join 修复，见 scan_main._bounded_asyncio_run docstring）；收口包装本体不变，
+        # 本守卫放宽为「必须经 _run_scan_with_exit_cleanup，且不是裸 asyncio.run(main_async)」。
+        assert "_run_scan_with_exit_cleanup(args)" in code, (
             "扫描主流程未走退出收口包装（会话管理器当前角色会话会泄漏）")
         assert "asyncio.run(main_async(args))" not in code, (
             "扫描主流程仍裸调 main_async ⇒ 退出收口被绕过")
+        assert "_bounded_asyncio_run(_run_scan_with_exit_cleanup(args))" in code, (
+            "进程边界收口必须走有界退出版（Windows executor join 卡死修复）")
         # 反向钉子：收口**不得**挂在每站收尾（否则同进程后续扫描拿到已关闭会话）。
         runner_src = (pathlib.Path(__file__).resolve().parents[1]
                       / "src" / "vulnclaw" / "runners" / "scan_runner.py").read_text(
@@ -1776,6 +1782,58 @@ class TestBundleEngineConcurrency:
         first = orch._bundle_engine_semaphore
         await pe._execute_engine_bundle(orch, {"engines": ["b"]})
         assert orch._bundle_engine_semaphore is first, "闸门未复用（每 bundle 各建一个=放开全局限制）"
+
+    # 2026-10-22（bundle_sem 等锁计时外漏点）：_run_one 的 wait_for 必须包住
+    # `async with bundle_sem`。旧写法等锁阻塞发生在 wait_for 计时之外 —— 5 个 worker
+    # 各跑 bundle，每 bundle 4 引擎 ⇒ 20 个 _run_one 争抢全局 Semaphore(4)，排在后队的
+    # 协程一直挂在 `async with` 上，90s 子超时永不启动；拿到锁的引擎反而在 84.5s 内
+    # 正常返回 ⇒ 0 条「[Bundle] 子超时」warning，整份 gather 只能被外层
+    # wait_for(_lifecycle) 砍掉 ⇒ /ssrf、/cmdi-blind 全部 finding 蒸发（R21 FN 3 条中 2 条）。
+    @pytest.mark.asyncio
+    async def test_wait_for_wraps_semaphore_acquisition(self, monkeypatch):
+        """wait_for 的 awaitable 必须是『含等锁』的 _run_one，而不是锁内的裸 check。"""
+        from types import SimpleNamespace
+
+        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.config.settings import settings
+
+        monkeypatch.setattr(settings, "bundle_engine_concurrency", 1, raising=False)
+        seen = []
+
+        async def _fake_check(task):
+            seen.append(task["engine"])
+            return None
+
+        class _Orch:
+            _execute_engine_check = staticmethod(_fake_check)
+
+        orch = _Orch()
+        # 用一个永不可得的信号量强制 _run_one 在 `async with` 上排队等锁
+        orch._bundle_engine_semaphore = asyncio.Semaphore(0)
+        waits = []
+
+        async def _fake_wait_for(aw, timeout=None):
+            waits.append(timeout)
+            return await aw
+
+        monkeypatch.setattr(pe.asyncio, "wait_for", _fake_wait_for)
+
+        # 直接调用 _execute_engine_bundle：锁永不可得 ⇒ _run_one 只能靠 wait_for 超时收场，
+        # 而等锁本身必须计入该预算（这正是本次回归点）。
+        task = asyncio.create_task(
+            pe._execute_engine_bundle(orch, {"engines": ["a", "b"]}))
+        await asyncio.sleep(0.05)
+        assert waits, "bundle 内每个引擎都必须被 wait_for 包裹（含等锁）"
+        assert all(w is not None and w > 0 for w in waits), "wait_for 必须有正超时预算"
+        # 语义断言：wait_for 出现在 `async with bundle_sem` 之前（即包住等锁）
+        import inspect as _inspect
+
+        src = _inspect.getsource(pe._execute_engine_bundle)
+        _pos_wait = src.index("await asyncio.wait_for(")
+        _pos_ctx = src.index("async with bundle_sem")
+        assert _pos_wait < _pos_ctx, ("wait_for 必须位于 `async with bundle_sem` 之外（包住等锁），"
+                                      "否则等锁阻塞不计入子预算，整包被外层墙钟砍掉")
+        task.cancel()
 
 
 # ==================================================================
@@ -2460,6 +2518,10 @@ class TestFindingUrlContract:
             # 2026-09-21：`_add_finding` 现在会打一次命中漏斗计数（`_funnel_bump("published")`），
             # 替身必须满足该契约，否则报 AttributeError（存量红测，与端点池修复无关）。
             _funnel_bump=lambda *a, **k: None,
+            # 2026-10-18（第 3 阶段）：`_add_finding` 在**新增分支**里还会触发事件驱动能力图
+            # （`_trigger_capabilities_for_finding`）。本组用例只关心 URL 清洗 / 证据判重，
+            # 不关心唤醒，故按上面的同款契约用 no-op 占位（否则 AttributeError 掩盖真实断言）。
+            _trigger_capabilities_for_finding=lambda f: None,
         )
         # 用真实的清洗实现（只替身掉无关的副作用）
         fake._restore_finding_url = lambda f: Orchestrator._restore_finding_url(fake, f)
@@ -2486,6 +2548,8 @@ class TestFindingUrlContract:
             _classify_finding_verdict=lambda f: "suspicious",
             _enrich_finding=lambda f: None,
             _funnel_bump=lambda *a, **k: None,
+            # 2026-10-18（第 3 阶段）：同上，事件驱动能力图的唤醒钩子用 no-op 占位。
+            _trigger_capabilities_for_finding=lambda f: None,
         )
         fake._restore_finding_url = lambda f: Orchestrator._restore_finding_url(fake, f)
         base = {"url": "https://t.example/page", "type": "XSS-DOM型",
@@ -2727,4 +2791,709 @@ class TestNoBareAsyncioTaskCreation:
             + "\n  ".join(hits)
             + "\n修法：先赋给局部变量，再存进 self./模块级集合，"
               "并 add_done_callback(collection.discard) 保证完成即移除、并发多轮也不互相覆盖。"
+        )
+
+# ==================================================================
+# 2026-10-16：full 档（全量引擎 + 保守预算）守卫 —— agent 代号 J
+# 语义：engines=() 空元组 = 调度侧展开全部已加载引擎
+#      （orchestrator._apply_scan_profile 的 if prof.engines: 分支对空元组不裁剪）。
+# 刻意不用显式清单：6 个零档位引擎（deep_chimera 等）engine_priority()==0，
+# 显式列出会打红 test_engine_priority_registration 的「档位引擎必须 >0 优先级」守卫，
+# 且样本型引擎按既有约定不得出现在任何档位 engines 里。
+# ==================================================================
+import logging  # noqa: E402 - 文件内既有风格：中部 import 带 noqa
+
+
+def _full_profile_guard_registry():
+    from vulnclaw.engines import ENGINE_REGISTRY
+
+    return ENGINE_REGISTRY
+
+
+class TestFullProfileGuard:
+    """full 档存在性 / 全量展开语义 / 非默认 / 既有档位逐字不变。"""
+
+    def test_full_profile_exists_and_expands_to_all_engines(self):
+        """(a) PROFILES["full"] 存在，且空元组语义下引擎全集 == ENGINE_REGISTRY。"""
+        from vulnclaw.core.scan_profiles import PROFILES
+
+        assert "full" in PROFILES, f"full 档不存在；实际={sorted(PROFILES)}"
+        prof = PROFILES["full"]
+        assert prof.engines == (), (
+            f"full 档 engines 必须是空元组（= 调度侧展开全部），实际={prof.engines!r}"
+        )
+        registry = _full_profile_guard_registry()
+        # 模拟调度侧展开：orchestrator 按 name∈want 过滤 self.engines，
+        # 空元组 ⇒ 不进入该分支 ⇒ 保留全部。等价断言：registry 全集 == 按空集过滤后全集。
+        want = set(prof.engines)
+        keep = [n for n in registry if (not want or n in want)]
+        assert set(keep) == set(registry), "空元组展开语义被破坏"
+        assert len(registry) == 96, (
+            f"ENGINE_REGISTRY 应为 96 个（2026-10-19 快照，新增 business_probe + dependency_manifest），实际 {len(registry)}；"
+            "若引擎新增，请同步更新本断言与 full 档 description"
+        )
+
+    def test_formerly_unprofiled_engines_now_covered_by_full(self):
+        """(b) 6 个此前零档位引擎经 full 档（空元组=全量）全部可达。"""
+        from vulnclaw.engines import ENGINE_REGISTRY
+
+        missing = [
+            n for n in (
+                "deep_chimera", "graphql_introspection", "iac_misconfig",
+                "mobile_static", "re_static", "symbolic_logic",
+            )
+            if n not in ENGINE_REGISTRY
+        ]
+        assert not missing, f"这些引擎不在 ENGINE_REGISTRY：{missing}"
+        # full 档 engines=() ⇒ 调度侧不裁剪 ⇒ registry 全集可达（含这 6 个）。
+
+    def test_full_is_not_default_profile_anywhere(self):
+        """(c) full 不是任何**档位**默认值（AST 扫 profile 相关键字/赋值点）。
+
+        判据收窄：只盯名字含 profile 的赋值目标 / keyword，
+        排除 --report-detail 轴（report_detail 的 default="full" 是合法值，
+        与档位轴同名不同物——与 SCAN_PROFILE 轴混淆同族的既有教训）。
+        """
+        import ast as _ast
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[1]
+        offenders = []
+        for rel in (
+            "src/vulnclaw/config/settings.py",
+            "src/vulnclaw/cli.py",
+            "src/vulnclaw/scan_main.py",
+            "src/vulnclaw/runners/scan_runner.py",
+        ):
+            src = (root / rel).read_text(encoding="utf-8")
+            tree = _ast.parse(src)
+            for node in _ast.walk(tree):
+                if isinstance(node, _ast.Assign):
+                    is_profile_target = any(
+                        isinstance(t, _ast.Name) and "profile" in t.id.lower()
+                        for t in node.targets
+                    ) or any(
+                        isinstance(t, _ast.Attribute) and "profile" in t.attr.lower()
+                        for t in node.targets
+                    )
+                    if is_profile_target and any(
+                        isinstance(c, _ast.Constant) and c.value == "full"
+                        for c in _ast.walk(node.value)
+                    ):
+                        offenders.append(f"{rel}:{node.lineno}")
+                elif isinstance(node, _ast.keyword):
+                    if ("profile" in (node.arg or "").lower()
+                            and isinstance(node.value, _ast.Constant)
+                            and node.value.value == "full"):
+                        offenders.append(f"{rel}:{node.lineno} (keyword {node.arg})")
+        assert not offenders, (
+            f"这些赋值点把 full 当**档位**默认值：{offenders}"
+        )
+
+    def test_existing_profiles_engines_unchanged(self):
+        """(d) 既有 11 个档位的 .engines 与改动前逐字相同。
+
+        * standard/deep/budget 三档**共享同一常量** _GENERIC_ENGINES：
+          断言三者引用同一 tuple 对象（identity）⇒ 任何一档被改都破坏同源性。
+        * 显式档位用 2026-10-16 改动前快照（集合相等）钉住。
+        * 档位总数钉在 12（11 既有 + full），防"顺手删档"。
+        """
+        from vulnclaw.core import scan_profiles as _sp
+
+        PROFILES = _sp.PROFILES
+        assert len(PROFILES) == 12, (
+            f"档位总数应为 12（11 既有 + full），实际 {len(PROFILES)}：{sorted(PROFILES)}"
+        )
+        # 三档共享同一常量对象（identity，不是值相等）
+        assert PROFILES["standard"].engines is _sp._GENERIC_ENGINES, (
+            "standard.engines 不再引用 _GENERIC_ENGINES 常量"
+        )
+        assert PROFILES["deep"].engines is _sp._GENERIC_ENGINES, (
+            "deep.engines 不再引用 _GENERIC_ENGINES 常量"
+        )
+        assert PROFILES["budget"].engines is _sp._GENERIC_ENGINES, (
+            "budget.engines 不再引用 _GENERIC_ENGINES 常量"
+        )
+        # len 钉在 88（2026-10-20 快照）。此前是 91：P0/P1 曾同时登记 nosql /
+        # open_redirect / struts2_ognl（10-19 提级时 P1 旧行未删），_GENERIC_ENGINES
+        # 里因此有 3 条重复项，91 项只有 88 个唯一引擎。删掉 P1 残留后
+        # len == 唯一数 == 88，test_engine_priority_registration 的 disjoint 守卫同步转绿。
+        assert len(_sp._GENERIC_ENGINES) == 88, (
+            f"_GENERIC_ENGINES 应为 88（2026-10-20 去重后快照），实际 {len(_sp._GENERIC_ENGINES)}"
+        )
+        _SNAPSHOT = {
+            # fast 档 2026-10-20 扩表：P0 13 项 + FAST_COVERAGE_ENGINES 7 项 = 20 项。
+            # 定因：GT 72 端点里 44 个（61%）在 fast 档无任何 P0 引擎覆盖 ⇒ 结构性
+            # 不可能检出（上限 28/72=38.9%）。补齐 dependency_manifest / js_library_cve /
+            # business_logic / business_probe / xxe / ldap / cors 七个 P1 引擎，
+            # 不动 PRIORITY_P0（engine_priority 被 apply_budget 按序消费，且
+            # tests/test_cost_model.py::test_priority_mapping 钉死 xxe==1）。
+            # 预算/墙钟/并发一字未改，见 tests/test_fast_profile_coverage.py。
+            "fast": {"sqli", "xss", "cmdi", "lfi", "ssrf", "ssti",
+                     "deserialization", "idor", "jwt", "file_upload",
+                     "nosql", "open_redirect", "struts2_ognl",
+                     "xxe", "ldap", "cors", "js_library_cve",
+                     "dependency_manifest", "business_logic", "business_probe"},
+            "low-noise": {"sqli", "cmdi", "lfi", "ssrf", "deserialization",
+                          "jwt", "xxe", "log4shell"},
+            "oob": {"ssrf", "xxe", "log4shell", "fastjson_deserialization"},
+            "api": {"api_security", "api_version", "api_version_diff", "graphql",
+                    "mass_assignment", "mobile_api", "idor", "idor_dual_session",
+                    "jwt", "oauth", "rate_limit", "cors"},
+            "ad-assessment": {"ad_enum"},
+            "ot-readonly": {"ot_probe"},
+            "fuzz-optin": {"protocol_fuzz"},
+            "burp-led": {"deserialization", "idor", "jwt", "file_upload",
+                         "api_security", "idor_dual_session"},
+        }
+        for name, expected in _SNAPSHOT.items():
+            assert set(PROFILES[name].engines) == expected, (
+                f"档位 {name} 的 engines 集合与 2026-10-16 前快照不一致："
+                f"实际={sorted(PROFILES[name].engines)}"
+            )
+    def test_full_budget_semantics(self):
+        """full 档预算语义：timeout=0 / budget=0 / concurrency=standard / detail=full / ceiling None。"""
+        from vulnclaw.core.scan_profiles import PROFILES
+
+        full, std = PROFILES["full"], PROFILES["standard"]
+        assert full.scan_timeout_s == 0
+        assert full.budget_requests == 0
+        assert full.concurrency == std.concurrency
+        assert full.report_detail == "full"
+        assert full.recon_budget_ceiling_s is None
+        assert full.effective_recon_ceiling_s() is None
+
+    def test_get_profile_full_emits_warning_and_never_raises(self):
+        """档位选择守卫：get_profile('full') 打 WARNING 且异常路径不因新档位而坏。"""
+        from vulnclaw.core.scan_profiles import get_profile
+
+        logger_name = "vulnclaw.core.scan_profiles"
+        records = []
+        handler = logging.Handler()
+        handler.emit = lambda rec: records.append(rec)
+        lg = logging.getLogger(logger_name)
+        old_level, old_prop = lg.level, lg.propagate
+        lg.setLevel(logging.DEBUG)
+        lg.addHandler(handler)
+        try:
+            p = get_profile("full")
+            assert p.name == "full"
+            assert any(r.levelno == logging.WARNING and "full" in r.getMessage()
+                       for r in records), f"未打 WARNING：{[r.getMessage() for r in records]}"
+            # 异常路径：未登记名仍 fail-closed
+            import pytest
+            with pytest.raises(ValueError):
+                get_profile("no_such_profile_xyz")
+            # 其它档位不受守卫影响
+            assert get_profile("standard").name == "standard"
+        finally:
+            lg.removeHandler(handler)
+            lg.setLevel(old_level)
+            lg.propagate = old_prop
+
+
+# ==================================================================
+# C2.2 接线守卫（2026-10-16）：PrivEscPlanner 接进 _exploit_rce RCE 确认链路
+# ==================================================================
+class TestPrivEscOnRceWiring:
+    """RCE 确认后自动提权面枚举（只枚举不 execute）的三条守卫。
+
+    全部离线：ShellChannel.execute_command 打桩，不发任何真实请求。
+    变异验证：删掉 exploit_chain.py 接线块 ⇒ (a)(c) 变红 ⇒ 改回。
+    """
+
+    FINDING = {
+        "url": "http://lab/cmd.jsp",
+        "parameter": "cmd",
+        "type": "command_injection",
+        "severity": "High",  # 非 Critical：跳过 Metasploit 分支
+    }
+
+    @staticmethod
+    def _fake_shell():
+        """execute_command 打桩：任何命令都回显 docker 组特征（命中提权向量）。"""
+        from unittest.mock import AsyncMock
+
+        from vulnclaw.deepsec.shell_channel import ShellChannel
+
+        mock = AsyncMock(
+            side_effect=lambda cmd, ctx=None: "uid=1000(www) groups=docker"
+        )
+        return ShellChannel, mock
+
+    @pytest.mark.asyncio
+    async def test_rce_confirmed_includes_priv_esc_plan(self, monkeypatch):
+        """(a) dangerous + RCE 确认 + priv_esc_on_rce=True ⇒ 返回 dict 含 priv_esc_plan。"""
+        from vulnclaw.config.settings import settings
+        from unittest.mock import patch
+
+        from vulnclaw.deepsec.exploit_chain import ExploitChain
+
+        ShellChannel, mock = self._fake_shell()
+        monkeypatch.setattr(settings, "priv_esc_on_rce", True, raising=False)
+        chain = ExploitChain(target="http://lab/", session=None, dangerous=True)
+        with patch.object(ShellChannel, "execute_command", new=mock):
+            result = await chain._exploit_rce(self.FINDING)
+        assert result["rce_confirmed"] is True
+        assert "priv_esc_plan" in result, "RCE 确认后必须产出提权面计划（接线缺失?）"
+        plan = result["priv_esc_plan"]
+        assert isinstance(plan, list) and plan, "plan() 返回的 step 序列不能为空"
+        # 只枚举不 execute：attempt 步必须停在 pending_approval，绝不能出现 done
+        attempts = [s for s in plan if s.get("kind") == "attempt"]
+        assert attempts, "枚举输出未命中任何提权向量（打桩回显应命中 docker 组）"
+        assert all(s.get("status") == "pending_approval" for s in attempts), \
+            "接线只允许枚举：attempt 步不得被 execute()"
+
+    @pytest.mark.asyncio
+    async def test_priv_esc_disabled_omits_plan(self, monkeypatch):
+        """(b) priv_esc_on_rce=False ⇒ 返回 dict 不含 priv_esc_plan（开关生效）。"""
+        from unittest.mock import patch
+
+        from vulnclaw.config.settings import settings
+        from vulnclaw.deepsec.exploit_chain import ExploitChain
+
+        ShellChannel, mock = self._fake_shell()
+        monkeypatch.setattr(settings, "priv_esc_on_rce", False, raising=False)
+        chain = ExploitChain(target="http://lab/", session=None, dangerous=True)
+        with patch.object(ShellChannel, "execute_command", new=mock):
+            result = await chain._exploit_rce(self.FINDING)
+        assert result["rce_confirmed"] is True
+        assert "priv_esc_plan" not in result
+
+    @pytest.mark.asyncio
+    async def test_priv_esc_exception_never_breaks_rce_result(self, monkeypatch):
+        """(c) PrivEscPlanner.enumerate 抛异常 ⇒ 主结果不受影响、无 priv_esc_plan。"""
+        from vulnclaw.config.settings import settings
+        from unittest.mock import patch
+
+        from vulnclaw.deepsec import priv_esc_planner as pep
+        from vulnclaw.deepsec.exploit_chain import ExploitChain
+
+        class _BoomPlanner:
+            def __init__(self, **kwargs):
+                pass
+
+            async def enumerate(self, *a, **k):
+                raise RuntimeError("planner boom")
+
+            def plan(self):
+                return []
+
+        ShellChannel, mock = self._fake_shell()
+        monkeypatch.setattr(settings, "priv_esc_on_rce", True, raising=False)
+        monkeypatch.setattr(pep, "PrivEscPlanner", _BoomPlanner)
+        chain = ExploitChain(target="http://lab/", session=None, dangerous=True)
+        with patch.object(ShellChannel, "execute_command", new=mock):
+            result = await chain._exploit_rce(self.FINDING)
+        assert result["rce_confirmed"] is True, "提权枚举异常不得影响 RCE 确认主结果"
+        assert result["commands_confirmed"] == 4
+        assert "priv_esc_plan" not in result
+
+
+# ==================================================================
+# C3 降档守卫（2026-10-16）：AI 成本熔断从"全关"改"降档"的三条守卫
+# ==================================================================
+class TestAiCostBreakerDegrade:
+    """成本熔断降档路径（AI_COST_DEGRADE_MODELS）。
+
+    用 SimpleNamespace 桩 orchestrator（_maybe_trip_cost_breaker 只读
+    _ai_cost_usd / _get_model_pool / _cost_degrade_applied 三个属性），
+    真调 V100Orchestrator 的未绑定方法，零请求零引擎加载。
+    变异验证：删掉 orchestrator.py 降档分支 ⇒ (2) 变红 ⇒ 改回。
+    """
+
+    @staticmethod
+    def _fake_orch(cost, pool, degraded=False):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(
+            _ai_cost_usd=lambda: cost,
+            _get_model_pool=lambda: list(pool),
+            _cost_degrade_applied=degraded,
+        )
+
+    def test_no_degrade_pool_keeps_legacy_behavior(self, monkeypatch):
+        """(1) 未配置降档池（默认）⇒ 走旧路径：ai_mode=0 全关，池与预算不动。"""
+        from vulnclaw.config.settings import settings
+        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+
+        monkeypatch.setattr(settings, "ai_cost_circuit_breaker", True, raising=False)
+        monkeypatch.setattr(settings, "ai_cost_degrade_models", [], raising=False)
+        monkeypatch.setattr(settings, "ai_cost_budget_usd", 0.5, raising=False)
+        monkeypatch.setattr(settings, "ai_models", ["glm-x", "glm-y"], raising=False)
+        monkeypatch.setattr(settings, "ai_mode", None, raising=False)
+        fake = self._fake_orch(cost=1.0, pool=["glm-x", "glm-y"])
+        V100Orchestrator._maybe_trip_cost_breaker(fake)
+        assert settings.ai_mode == 0, "降档池为空必须走旧 ai_mode=0 全关路径"
+        assert settings.ai_models == ["glm-x", "glm-y"], "旧路径不得改模型池"
+        assert settings.ai_cost_budget_usd == 0.5, "旧路径不得放大预算"
+        assert fake._cost_degrade_applied is False
+
+    def test_degrade_pool_swaps_models_and_keeps_ai_alive(self, monkeypatch):
+        """(2) 配置了降档池且当前模型不在池内 ⇒ 降档：换池+预算×3，ai_mode 不动。"""
+        from vulnclaw.config.settings import settings
+        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+
+        monkeypatch.setattr(settings, "ai_cost_circuit_breaker", True, raising=False)
+        monkeypatch.setattr(settings, "ai_cost_degrade_models", ["1"], raising=False)
+        monkeypatch.setattr(settings, "ai_cost_budget_usd", 0.5, raising=False)
+        monkeypatch.setattr(settings, "ai_models", ["glm-x", "glm-y"], raising=False)
+        monkeypatch.setattr(settings, "ai_mode", None, raising=False)
+        fake = self._fake_orch(cost=1.0, pool=["glm-x", "glm-y"])
+        V100Orchestrator._maybe_trip_cost_breaker(fake)
+        assert settings.ai_mode is None, "降档后 AI 层必须继续工作（ai_mode 不得置 0）"
+        assert settings.ai_models == ["1"], "降档必须把模型池换成降档池"
+        assert settings.ai_cost_budget_usd == 1.5, "降档后预算必须放大 3 倍"
+        assert fake._cost_degrade_applied is True, "降档必须打幂等标志"
+
+    def test_second_overshoot_after_degrade_shuts_ai_off(self, monkeypatch):
+        """(3) 已在降档池上再次超预算 ⇒ 走旧 ai_mode=0 全关。"""
+        from vulnclaw.config.settings import settings
+        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+
+        monkeypatch.setattr(settings, "ai_cost_circuit_breaker", True, raising=False)
+        monkeypatch.setattr(settings, "ai_cost_degrade_models", ["1"], raising=False)
+        monkeypatch.setattr(settings, "ai_cost_budget_usd", 1.5, raising=False)
+        monkeypatch.setattr(settings, "ai_models", ["1"], raising=False)
+        monkeypatch.setattr(settings, "ai_mode", None, raising=False)
+        fake = self._fake_orch(cost=2.0, pool=["glm-4-flash"], degraded=True)
+        V100Orchestrator._maybe_trip_cost_breaker(fake)
+        assert settings.ai_mode == 0, "降档后再超预算必须全关（ai_mode=0）"
+        assert settings.ai_models == ["1"], "全关路径不得再改池"
+
+# ==================================================================
+# 2026-10-16：handoff / review_manifest 文件路径接线守卫 —— agent 代号 I
+# 接线点：phases_report._wire_handoff_into_report / _register_review_manifest_file
+# （在 _generate_report 尾部、apply_lifecycle 之后、return 之前各一行调用）。
+# 纪律：handoff 与清单路径登记都是纯增强项，任何失败只降级，绝不影响报告落盘。
+# ==================================================================
+
+
+class TestHandoffWiring:
+    """handoff 接线行为守卫：(a) 开+非空⇒产出并挂键 (b) 开关关⇒不产出
+    (c) _pending_review 空⇒不打空包 (d) write_handoff 异常⇒报告不受影响、无键。"""
+
+    @staticmethod
+    def _orch(pending, findings=None, clues=None, target="https://guard.example.com"):
+        class _Ctx:
+            review_clues = list(clues or [])
+
+        class _Orch:
+            pass
+
+        o = _Orch()
+        o.target = target
+        o._pending_review = list(pending)
+        o.findings = list(findings or [])
+        o.context = _Ctx()
+        return o
+
+    @staticmethod
+    def _pr_entry():
+        from vulnclaw.core.pending_review import build_entry
+
+        return build_entry(
+            kind="finding", reason="low_confidence",
+            finding={"type": "sqli", "url": "https://guard.example.com/a?x=1",
+                     "severity": "High", "confidence": 0.4},
+        )
+
+    def _run(self, monkeypatch, tmp_path, orch, enabled=True):
+        import pathlib
+
+        from vulnclaw.ai.v100.phases import phases_report
+
+        monkeypatch.setattr(
+            "vulnclaw.ai.v100.phases.phases_report.settings",
+            type("S", (), {"handoff_enabled": enabled})(),
+        )
+        monkeypatch.setattr(
+            "vulnclaw.ai.v100.handoff.settings",
+            type("S", (), {"handoff_enabled": enabled, "handoff_max_clues": 30})(),
+        )
+        # 锁定落盘目录到 tmp_path/reports（守住真实 reports 目录的干净）
+        monkeypatch.setattr(
+            "vulnclaw.config.PROJECT_CACHE_DIR", str(tmp_path), raising=False
+        )
+        report = {}
+        phases_report._wire_handoff_into_report(orch, report)
+        return report, pathlib.Path(str(tmp_path)) / "reports"
+
+    def test_a_enabled_and_pending_produces_handoff_file(self, monkeypatch, tmp_path):
+        """(a) 开关开 + _pending_review 非空 ⇒ report 含 handoff_file 且文件存在。"""
+        import json as _json
+        import pathlib
+
+        # 注：write_handoff 的真实数据源是 findings(verdict) + context.review_clues
+        # （handoff.py collect_handoff_items），_pending_review 只是接线触发条件；
+        # 故这里给一条 verdict=suspicious 的 finding 保证包非空。
+        orch = self._orch(pending=[self._pr_entry()],
+                          findings=[{"type": "sqli", "url": "https://guard.example.com/a?x=1",
+                                    "severity": "High", "verdict": "suspicious"}])
+        report, rdir = self._run(monkeypatch, tmp_path, orch)
+        assert report.get("handoff_file"), "handoff_file 键缺失（接线失效）"
+        p = pathlib.Path(report["handoff_file"])
+        assert p.is_file(), f"移交包文件不存在: {p}"
+        assert p.parent == rdir, f"移交包必须落在 reports 目录（与 needs_review_* 同目录）: {p.parent}"
+        doc = _json.loads(p.read_text(encoding="utf-8"))
+        assert doc.get("items"), "移交包内容为空（与 _pending_review 非空矛盾）"
+        assert doc.get("target") == "https://guard.example.com"
+
+    def test_b_disabled_no_handoff(self, monkeypatch, tmp_path):
+        """(b) 开关关 ⇒ 不产出（文件目录为空、无 handoff_file 键）。"""
+        orch = self._orch(pending=[self._pr_entry()],
+                          findings=[{"type": "sqli", "url": "https://guard.example.com/a?x=1",
+                                    "severity": "High", "verdict": "suspicious"}])
+        report, rdir = self._run(monkeypatch, tmp_path, orch, enabled=False)
+        assert "handoff_file" not in report
+        assert not rdir.exists() or not any(rdir.iterdir())
+
+    def test_c_empty_pending_no_empty_pack(self, monkeypatch, tmp_path):
+        """(c) _pending_review 为空 ⇒ 不打无意义的空包。"""
+        # findings 里即便有 likely/suspicious（collect_handoff_items 的另一来源），
+        # 触发条件也只看 _pending_review 非空 —— 与报告 pending_review 口径一致。
+        orch = self._orch(pending=[], findings=[{"verdict": "likely", "severity": "High"}])
+        report, rdir = self._run(monkeypatch, tmp_path, orch)
+        assert "handoff_file" not in report
+        assert not rdir.exists() or not any(rdir.iterdir())
+
+    def test_d_write_handoff_failure_does_not_break_report(self, monkeypatch, tmp_path):
+        """(d) write_handoff 抛异常 ⇒ 函数吞掉、报告 dict 无键（fail-open 纪律）。"""
+        import vulnclaw.ai.v100.handoff as handoff_mod
+        from vulnclaw.ai.v100.phases import phases_report
+
+        orch = self._orch(pending=[self._pr_entry()],
+                          findings=[{"type": "sqli", "url": "https://guard.example.com/a?x=1",
+                                    "severity": "High", "verdict": "suspicious"}])
+
+        def _boom(orch_, out_dir=""):
+            raise RuntimeError("guard: simulated handoff failure")
+
+        monkeypatch.setattr(handoff_mod, "write_handoff", _boom)
+        monkeypatch.setattr(
+            "vulnclaw.ai.v100.phases.phases_report.settings",
+            type("S", (), {"handoff_enabled": True})(),
+        )
+        monkeypatch.setattr(
+            "vulnclaw.config.PROJECT_CACHE_DIR", str(tmp_path), raising=False
+        )
+        report = {}
+        # 绝不抛 —— handoff 绝不影响报告落盘
+        phases_report._wire_handoff_into_report(orch, report)
+        assert "handoff_file" not in report
+
+    def test_wiring_is_reachable_from_generate_report(self):
+        """静态守卫：两个接线函数必须在 _generate_report 可达路径上被调用
+        （防"接了但永远走不到"——本仓 head 缺陷族）。"""
+        import ast
+        import inspect
+
+        from vulnclaw.ai.v100.phases import phases_report
+
+        src = inspect.getsource(phases_report._generate_report)
+        tree = ast.parse(src)
+        names = {
+            n.func.id
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+        }
+        assert "_wire_handoff_into_report" in names, (
+            "_generate_report 不再调用 _wire_handoff_into_report ⇒ handoff 接线失效"
+        )
+        assert "_register_review_manifest_file" in names, (
+            "_generate_report 不再调用 _register_review_manifest_file ⇒ 清单路径登记失效"
+        )
+
+
+class TestReviewManifestFileWiring:
+    """review_manifest 文件路径登记守卫（T2）：不新增导出，只回填本轮文件路径。"""
+
+    @staticmethod
+    def _mk_clue():
+        return {
+            "type": "waf_block", "url": "https://guard.example.com/x",
+            "priority": "high", "evidence": "403 on payload",
+            "suggestion": "try alternate encoding", "params": {}, "raw": {},
+            "timestamp": 0,
+        }
+
+    def test_registers_fresh_manifest_file(self, monkeypatch, tmp_path):
+        """本轮 120s 内刚写出的 manual_review_*.json ⇒ 路径进 report。"""
+        import time
+        from vulnclaw.ai.v100.phases import phases_report
+
+        d = tmp_path / "reports" / "review_clues"
+        d.mkdir(parents=True)
+        f = d / ("manual_review_guard.example.com_%d.json" % int(time.time()))
+        f.write_text('{"total_clues": 1}', encoding="utf-8")
+
+        class _Ctx:
+            review_clues = [self._mk_clue()]
+
+        class _Orch:
+            target = "https://guard.example.com"
+            context = _Ctx()
+
+        monkeypatch.setattr(
+            "vulnclaw.ai.v100.phases.phases_report.settings",
+            type("S", (), {"handoff_enabled": True})(),
+        )
+        monkeypatch.setattr(
+            "vulnclaw.config.PROJECT_CACHE_DIR", str(tmp_path), raising=False
+        )
+        report = {}
+        phases_report._register_review_manifest_file(_Orch(), report)
+        assert report.get("review_manifest_file") == str(f)
+
+    def test_no_clues_no_registration(self, monkeypatch, tmp_path):
+        """无线索 ⇒ 不登记（与 export_review_manifest 的空跳出口径一致，
+        防止把上一轮的陈旧文件当本轮产物）。"""
+        from vulnclaw.ai.v100.phases import phases_report
+
+        class _Ctx:
+            review_clues = []
+
+        class _Orch:
+            target = "https://guard.example.com"
+            context = _Ctx()
+
+        monkeypatch.setattr(
+            "vulnclaw.ai.v100.phases.phases_report.settings",
+            type("S", (), {"handoff_enabled": True})(),
+        )
+        report = {}
+        phases_report._register_review_manifest_file(_Orch(), report)
+        assert "review_manifest_file" not in report
+
+    def test_stale_files_never_registered(self, monkeypatch, tmp_path):
+        """陈旧文件（mtime 超 120s 窗口）⇒ 不登记。"""
+        import os
+        import time
+        from vulnclaw.ai.v100.phases import phases_report
+
+        d = tmp_path / "reports" / "review_clues"
+        d.mkdir(parents=True)
+        f = d / "manual_review_guard.example.com_1.json"
+        f.write_text("{}", encoding="utf-8")
+        old = time.time() - 3600
+        os.utime(f, (old, old))
+
+        class _Ctx:
+            review_clues = [self._mk_clue()]
+
+        class _Orch:
+            target = "https://guard.example.com"
+            context = _Ctx()
+
+        monkeypatch.setattr(
+            "vulnclaw.ai.v100.phases.phases_report.settings",
+            type("S", (), {"handoff_enabled": True})(),
+        )
+        monkeypatch.setattr(
+            "vulnclaw.config.PROJECT_CACHE_DIR", str(tmp_path), raising=False
+        )
+        report = {}
+        phases_report._register_review_manifest_file(_Orch(), report)
+        assert "review_manifest_file" not in report
+
+    def test_export_review_manifest_has_production_caller(self):
+        """T2 前提核实：export_review_manifest 必须有生产调用点
+        （phases_report._build_review_manifest_safe）——防接线再次脱扣。"""
+        import ast
+        import inspect
+
+        from vulnclaw.ai.v100.phases import phases_report
+
+        src = inspect.getsource(phases_report._build_review_manifest_safe)
+        assert "export_review_manifest" in src
+        tree = ast.parse(src)
+        calls = [
+            n.func.id
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+        ]
+        assert "export_review_manifest" in calls
+
+
+class TestAiModelsEnvNotJsonMustNotCrash:
+    """P0 回归守卫：AI_MODELS 写非 JSON 不能让整个扫描器起不来。
+
+    为什么必须锁死：settings 是**模块级单例**（settings.py 末尾
+    `settings = Settings()`），抛错发生在**导入期**，不是"AI 配置不生效"这种局部
+    降级 —— `import vulnclaw.core.scanner` 直接崩，扫描器在仓库根目录根本起不来。
+
+    根因（2026-10-18 实测确认）：`ai_models: List[str]` 是复杂类型，
+    pydantic-settings 会在 `field_validator(mode="before")` **之前**先对值做
+    `json.loads` 预解码（EnvSettingsSource.prepare_field_value），非 JSON 值直接
+    json.JSONDecodeError → SettingsError；因此 settings.py 里那个兜底的
+    parse_ai_models **永远跑不到**。当时 `.env:14` 恰好写成了合法 JSON
+    `AI_MODELS=["claude-sonnet-5"]`，症状被掩盖 —— 离再次崩机只差一个逗号。
+    修法：字段改 `Annotated[List[str], NoDecode]`，把原始字符串交给 parse_ai_models。
+
+    为什么必须用**子进程**：settings 是模块级单例，同进程内改 os.environ 对已构造
+    的单例无效（重复 import 也不会重跑构造），只有全新进程才能真实复现
+    "导入期是否崩" 这一现象。
+    """
+
+    _PROBE = (
+        "import json, sys\n"
+        "sys.path.insert(0, 'src')\n"
+        "from vulnclaw.core.scanner import _load_engines  # noqa: F401\n"
+        "from vulnclaw.config.settings import settings\n"
+        "print('AI_MODELS_JSON=' + json.dumps(settings.ai_models))\n"
+    )
+
+    @staticmethod
+    def _run(raw_value):
+        """仓库根目录起子进程，以 AI_MODELS=raw_value 导入 scanner。
+
+        返回 (returncode, 解析出的 ai_models 或 None, 合并输出)。
+        """
+        import json
+        import os
+        import pathlib
+        import subprocess
+        import sys
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        env = dict(os.environ)
+        env["AI_MODELS"] = raw_value
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        proc = subprocess.run(
+            [sys.executable, "-c", TestAiModelsEnvNotJsonMustNotCrash._PROBE],
+            cwd=str(root),
+            env=env,
+            capture_output=True,
+            timeout=300,
+        )
+        # 刻意不用 text=True：本机 locale 是 GBK，而子进程会输出 UTF-8
+        # （导入链里的 chromadb 中文 INFO 日志），用 text=True 会在读取线程里
+        # 抛 UnicodeDecodeError('gbk')，让 stdout 变 None 而掩盖真正的判定。
+        out = (proc.stdout or b"").decode("utf-8", errors="replace")
+        err = (proc.stderr or b"").decode("utf-8", errors="replace")
+        blob = out + err
+        parsed = None
+        for line in out.splitlines():
+            if line.startswith("AI_MODELS_JSON="):
+                parsed = json.loads(line.split("=", 1)[1])
+        return proc.returncode, parsed, blob
+
+    @pytest.mark.parametrize(
+        "raw_value,expected",
+        [
+            ("a,b", ["a", "b"]),           # 逗号分隔：.env 里最自然的写法，历史崩机点
+            ('["x","y"]', ["x", "y"]),     # JSON 数组：旧 .env 格式，必须仍然可用
+            ("a", ["a"]),                  # 单值
+            ("a, b ,c", ["a", "b", "c"]),  # 带空格：逐项 strip
+            ("", []),                      # 空串 → []，兜底见 ai/core.py:378-379
+        ],
+    )
+    def test_ai_models_env_values_import_cleanly(self, raw_value, expected):
+        rc, models, blob = self._run(raw_value)
+        assert rc == 0, (
+            f"AI_MODELS={raw_value!r} 让导入崩了（rc={rc}）—— "
+            f"导入期 SettingsError 会让整个扫描器起不来。输出：\n{blob[-2000:]}"
+        )
+        assert models == expected, (
+            f"AI_MODELS={raw_value!r} 解析为 {models!r}，期望 {expected!r}"
         )

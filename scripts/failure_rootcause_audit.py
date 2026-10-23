@@ -6,7 +6,7 @@
 扫描报告（兼容 list 或 {"findings":[...]} 两种形态），输出：
   1. finding 总量与按 severity 分布；
   2. 按 type 的 Top 分布（定位重复/集中面）；
-  3. 低置信度 finding（confidence != high 或 ai_verdict 为「中」）——稳定性风险点；
+  3. 低置信度 finding（confidence != high 或 engine_confidence 非「高」）——稳定性风险点；
   4. 疑似重复（type+url 相同）数量——去重是否生效的探针。
 
 同时输出一行 `STABILITY` 指标便于趋势对比（JSONL 追加到 _runtime_cache 供后续画图）。
@@ -94,10 +94,10 @@ def main() -> int:
         t = str(f.get("type", f.get("title", "Unknown")))
         by_type[t] = by_type.get(t, 0) + 1
         conf = str(f.get("confidence", "")).lower()
-        verdict = str(f.get("ai_verdict", ""))
+        eng_conf = str(f.get("engine_confidence", "")).strip()
         if conf and conf != "high":
             low_conf += 1
-        elif verdict == "中":
+        elif eng_conf and eng_conf not in ("高", "high"):
             low_conf += 1
         key = (t, str(f.get("url", "")))
         if key in seen:

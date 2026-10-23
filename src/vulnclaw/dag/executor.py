@@ -219,7 +219,10 @@ async def execute_recon_nuclei_node(node: DAGNode, context: DAGContext) -> Dict:
     logger.info(f"🔍 [RECON-NUCLEI] Nuclei 扫描: {node.target}")
 
     try:
-        results = await run_nuclei_async(node.target, timeout=120)
+        # 2026-10-20: 原硬编码 timeout=120（= run_nuclei_async 自己的默认值），
+        # 调 settings.nuclei_run_timeout 完全无效（配置项死配置，违反 AGENTS.md 第四节）。
+        # 与 phases_recon.recon_nuclei:652 / cve_nuclei.run_nuclei_async:353 同一口径。
+        results = await run_nuclei_async(node.target, timeout=int(settings.nuclei_run_timeout))
         prefix = node.params.get('prefix', '')
         await context.update(_ctx_key(prefix, 'recon_nuclei'), results)
         logger.info(f"✅ [RECON-NUCLEI] 完成: {len(results)} 个结果")
@@ -308,7 +311,10 @@ async def execute_recon_ffuf_node(node: DAGNode, context: DAGContext) -> Dict:
     logger.info(f"🔍 [RECON-FFUF] 目录爆破: {node.target}")
 
     try:
-        dirs = await run_ffuf_async(node.target, timeout=120)
+        # 2026-10-20: 原硬编码 timeout=120（= run_ffuf_async 自己的默认值），
+        # 调 settings.recon_ffuf_timeout_s 完全无效（配置项死配置）。
+        # 与 phases_recon.recon_ffuf:763 同一口径（那里还有 asyncio.wait_for 外层保护）。
+        dirs = await run_ffuf_async(node.target, timeout=int(settings.recon_ffuf_timeout_s))
         prefix = node.params.get('prefix', '')
         await context.update(_ctx_key(prefix, 'recon_dirs'), dirs)
         logger.info(f"✅ [RECON-FFUF] 完成: {len(dirs)} 个目录")
@@ -591,7 +597,20 @@ async def _probe_static_recon(target: str, orchestrator, session):
         if isinstance(normal_cache, dict):
             # 2026-09-19 契约修复：与 phases_recon 同因——`_normal_responses` 必须统一为
             # `(status, text, headers)` 三元组，否则引擎侧 dict 属性访问 TypeError / 空基线。
-            normal_cache[target] = (status, text, headers)
+            _cache = getattr(orchestrator, '_cache_normal_response', None)
+            if callable(_cache):
+                # 2026-10-20（D1）：统一写入口 —— 原来只写响应体不写时间戳，TTL 侧读到 ts=0
+                # ⇒ age≈1.79e9s ⇒ 恒 stale ⇒ 每个任务都重拉同一份基线（R12：1086 条 ♻️ vs 466 条
+                # 正常基线，见 docs/records/incidents/2026-09-21-baseline-ttl-stale.md）。
+                # 由它保证 ts 落库，并清掉该 target 的坏基线负缓存标记。
+                _cache(target, (status, text, headers))
+            else:
+                normal_cache[target] = (status, text, headers)
+                # 兜底：测试桩 / 未 bind_phase_methods 的 orchestrator 没有该入口，
+                # 此时至少补上时间戳，避免落进"恒 stale"的老坑。
+                ts_map = getattr(orchestrator, '_normal_responses_ts', None)
+                if isinstance(ts_map, dict):
+                    ts_map[target] = _time_module.time()
     except Exception as _e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"[ATTACK] 写入 normal_responses 缓存失败（忽略）: {_e}")
 

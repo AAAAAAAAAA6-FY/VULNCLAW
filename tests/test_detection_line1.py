@@ -225,3 +225,84 @@ def test_global_scan_endpoints_dict_items():
     out = _global_scan_endpoints(_FakeOrch())
     assert "http://127.0.0.1:8091/jwt" in out, f"dict 型端点被跳过: {out}"
     assert "http://127.0.0.1:8091/xss" in out
+
+# ============================================================
+# 线1.3 _global_scan_endpoints 的 idor query 补探针（R23 /idor FN 修复）
+# ============================================================
+def test_global_scan_endpoints_idor_probes_missing_query():
+    """R23：crawled_endpoints 里 /idor 恒为裸相对 + 空 params，IDOREngine.scan() 的
+    _extract_id_params 只从 query/路径数字提取参数 => 不补 query 则参数级 IDOR 整体丢失。
+    补丁只对 keep_query=True 且调用方显式给出 id_param 时生效，默认行为逐字不变。"""
+    from vulnclaw.ai.v100.phases.phases_executor import _global_scan_endpoints
+
+    class _FakeOrch:
+        target = "http://127.0.0.1:8090/"
+        _recon_brief = {"crawled_endpoints": [{"url": "/idor", "params": []}]}
+
+    out = _global_scan_endpoints(_FakeOrch(), keep_query=True, id_param="id")
+    assert out == ["http://127.0.0.1:8090/idor?id=1"], f"未补 idor query: {out}"
+
+    # 默认（不传 id_param）行为与历史逐字一致
+    plain = _global_scan_endpoints(_FakeOrch(), keep_query=True)
+    assert plain == ["http://127.0.0.1:8090/idor"], f"默认行为被改变: {plain}"
+
+    # 已带 query 的端点不得被二次追加
+    class _Orch2:
+        target = "http://127.0.0.1:8090/"
+        _recon_brief = {"crawled_endpoints": ["/idor?id=2&q=1"]}
+
+    out2 = _global_scan_endpoints(_Orch2(), keep_query=True, id_param="id")
+    assert out2 == ["http://127.0.0.1:8090/idor?id=2&q=1"], f"query 被重复追加: {out2}"
+
+    # 绝对 URL 分支同款（靶场 recon 也可能给绝对形态）
+    class _Orch3:
+        target = "http://127.0.0.1:8090/"
+        _recon_brief = {"crawled_endpoints": ["http://127.0.0.1:8090/idor"]}
+
+    out3 = _global_scan_endpoints(_Orch3(), keep_query=True, id_param="id")
+    assert out3 == ["http://127.0.0.1:8090/idor?id=1"], f"绝对 URL 未补 query: {out3}"
+
+    # keep_query=False 时任何形态都不补（历史口径）
+    out4 = _global_scan_endpoints(_FakeOrch(), keep_query=False, id_param="id")
+    assert out4 == ["http://127.0.0.1:8090/idor"], f"keep_query=False 被改变: {out4}"
+def test_idor_global_scan_passes_id_param():
+    """R23：调用处必须给 idor 传 id_param，否则 _global_scan_endpoints 的补探针永远不触发。"""
+    import asyncio
+    import vulnclaw.ai.v100.phases.phases_executor as _px
+
+    captured = {}
+
+    def _spy(orch, **kw):
+        captured.update(kw)
+        return ["http://127.0.0.1:8090/idor?id=1"]
+
+    class _Eng:
+        async def scan(self, target, session, endpoints=None):
+            return []
+
+    class _Orch:
+        target = "http://127.0.0.1:8090/"
+        _recon_brief = {"crawled_endpoints": [{"url": "/idor", "params": []}]}
+        session = None
+
+        def _record_engine_metric(self, *a, **kw):
+            return None
+
+        def _add_finding(self, *a, **kw):
+            return None
+
+        def _pending_verify_append(self, *a, **kw):
+            return None
+
+    orig = _px._global_scan_endpoints
+    orig_eng = _px.get_engine_by_name
+    _px._global_scan_endpoints = _spy
+    _px.get_engine_by_name = lambda n: _Eng()
+    try:
+        _px._IDOR_PROBE_PARAM  # noqa: B018 - 存在性断言
+        asyncio.run(_px._execute_global_scan(_Orch(), {"type": "global_scan", "engine": "idor"}))
+        assert captured.get("id_param") == "id", f"idor 未传 id_param: {captured}"
+        assert captured.get("keep_query") is True
+    finally:
+        _px._global_scan_endpoints = orig
+        _px.get_engine_by_name = orig_eng

@@ -28,6 +28,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CANONICAL = ROOT / ".codebuddy" / "memory" / "MEMORY.md"
+#: 2026-10-16 目录已按用户要求删除；本守卫保留，用于防止它被重建后内容又被当事实读。
 DEPRECATED = ROOT / ".workbuddy" / "memory"
 
 #: canonical MEMORY.md 的规模上限。

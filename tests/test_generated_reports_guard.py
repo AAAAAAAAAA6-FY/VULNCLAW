@@ -159,13 +159,17 @@ _HANDWRITTEN = frozenset({
     "DEPTH_MUTATION_M1.md",
     "DEPTH_MUTATION_M2.md",
     "EVIDENCE_MISS.md",
-    "FIXTURE_HEALTH_1.md",
-    "FIXTURE_HEALTH_2.md",
-    "FIXTURE_HEALTH_3.md",
-    "FIXTURE_HEALTH_TPL.md",
 })
-# 注：`FIXTURE_HEALTH_[123T]*.md` 全仓（*.py）零引用，且与 fixture_health_check.py
-# 的输出形态不同（后者是汇总表）⇒ 判定为人工整理的样本，不是该脚本的产物。
+# ⚠️ 2026-10-11 文档整理：原在此处的 4 个条目
+#   FIXTURE_HEALTH_1.md / _2.md / _3.md / FIXTURE_HEALTH_TPL.md 已删除。
+#   前 3 份是历史快照（144/145/168 cases，BAD=7/16/19），已**合并**为
+#   `docs/records/FIXTURE_HEALTH_HISTORY.md`（保留趋势曲线 + BAD 明细）；
+#   `_TPL.md` 是 cases=7 的探针产物，无诊断价值。
+#   ⇒ 必须同步移除：本守卫是**双向断言**（已入库的必须被分类 +
+#     分类里的必须真实存在），只删文件不改这里会因 stale_entries 而红。
+#
+# 注：`FIXTURE_HEALTH.md`（无数字后缀）是 `scripts/fixture_health_check.py`
+#   的**生成物**，属 A 类（_REPRODUCIBLE），不受本次整理影响。
 
 
 def _tracked_reports() -> list:

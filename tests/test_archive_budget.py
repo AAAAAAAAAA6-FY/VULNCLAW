@@ -273,3 +273,17 @@ def test_oversize_is_reported_as_warning_not_silent():
         )
     finally:
         shutil.rmtree(base, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# 归档套娃守卫（2026-10-18）：compact_runtime_artifacts 收 persistence/* 冷文件时
+# 必须排除 archive*.zip（主档 + 轮转包），否则归档滚雪球到数十 GB（实测 22G+15G）。
+class TestArchiveNestingGuard:
+    def test_persistence_collection_excludes_archives(self):
+        import inspect as _inspect
+        from vulnclaw.core import utils as _u
+        src = _inspect.getsource(_u.compact_runtime_artifacts)
+        assert 'archive*.zip' in src, (
+            "persistence 收集未排除 archive*.zip ⇒ 归档套娃滚雪球（2026-10-18 实测 22G）")
+        assert 'exclude=tuple(_persistence_archives)' in src, (
+            "exclude 参数未接 archive 排除集")

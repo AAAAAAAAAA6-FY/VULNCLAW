@@ -1140,8 +1140,26 @@ def _cell(uf: UnifiedFinding, column: str) -> str:
 
 
 def export_sarif(findings: Any) -> str:
-    """SARIF 2.1.0 JSON 文本（结构与 ``report_generator.generate_sarif`` 同形，
-    便于 CI/DevSecOps 消费者直接复用；额外写 ``properties.vulnclaw`` 无损扩展位）。"""
+    """SARIF 2.1.0 JSON 文本（finding 级互导；额外写 ``properties.vulnclaw`` 无损扩展位）。
+
+    ⚠️ 2026-10-13 修正两处**说谎的文档**（缺陷 N-02），代码结构未改：
+
+    1. 本 docstring 原写「结构与 ``report_generator.generate_sarif`` 同形」——
+       **不成立**，本函数刻意**不输出** ``runs[].invocations``。理由不是漏写，
+       而是本模块铁律 1（离线 + 确定性：同一输入必产出同一输出、可字节级比对）：
+       ``report_generator`` 的 invocations 依赖**进程级覆盖账本**
+       （``core/coverage.py`` 的 ``_LEDGER``），委托它或读取账本都会让导出结果
+       随进程状态漂移，破坏确定性铁律。
+    2. 本函数**不携带任何执行结论**（无 ``executionSuccessful``、无
+       ``toolExecutionNotifications``）。这是刻意的：它是纯格式转换器，既不知道
+       这些 findings 来自一次完整扫描、一次中断的扫描、还是第三方工具的导入结果。
+       写 ``True``（声称扫成功）或 ``False``（声称没扫完）**都是编造**，因此两者
+       都不写。需要"本次执行是否覆盖完整"的消费者请用
+       ``report_generator.generate_sarif``，它的覆盖结论来自真实账本。
+
+    ⇒ 因此**本函数产物的 ``results`` 为空，不代表目标安全**，只代表"这次转换的
+    输入里没有 finding"。覆盖率语义一律以 ``coverage.json`` 账本为准。
+    """
     rules: List[Dict[str, Any]] = []
     rule_ids: Dict[str, str] = {}
     results: List[Dict[str, Any]] = []

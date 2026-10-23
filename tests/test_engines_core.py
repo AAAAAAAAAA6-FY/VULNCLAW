@@ -1927,3 +1927,47 @@ class TestEngineSchedulingReachability:
         reg, _prio, _glob, known = self._pools()
         assert known, "_known_unscheduled 为空：请确认「有意不独立调度」的引擎是否被漏声明"
         assert known <= reg, f"_known_unscheduled 含未注册引擎名: {sorted(known - reg)}"
+
+
+class TestMergeEndpointsCalibrationGate:
+    """校准端点闸门：/__baseline__ 这类 ground-truth 校准路由不得混入端点池（2026-10-19）。
+
+    背景：local_lab.py 把 /__baseline__ 挂在首页 <a> 上被爬虫收进 crawled_endpoints，
+    引擎对校准端点正常产出攻击 finding ⇒ 3 条 High 假阳性（lfi/deser/ssrf）。
+    闸门收敛在 merge_endpoints（写池单一收口），覆盖全部入池路径。
+    """
+
+    def test_calibration_endpoint_is_excluded(self):
+        from vulnclaw.core.utils import merge_endpoints
+
+        out = merge_endpoints([], [{"url": "http://127.0.0.1:8090/__baseline__", "params": []}])
+        assert out == [], f"校准端点混入端点池: {out}"
+
+    def test_calibration_endpoint_with_query_is_excluded(self):
+        from vulnclaw.core.utils import merge_endpoints
+
+        out = merge_endpoints([], [{"url": "http://127.0.0.1:8090/__baseline__?q=1", "params": ["q"]}])
+        assert out == [], f"带 query 的校准端点混入端点池: {out}"
+
+    def test_calibration_endpoint_in_existing_pool_is_dropped(self):
+        from vulnclaw.core.utils import merge_endpoints
+
+        out = merge_endpoints(
+            [{"url": "http://127.0.0.1:8090/", "params": []}],
+            [{"url": "http://127.0.0.1:8090/__baseline__", "params": []}],
+        )
+        urls = [e.get("url") or "" for e in out]
+        assert not any("__baseline__" in u for u in urls), f"存量池里的校准端点未被剔除: {urls}"
+
+    def test_normal_endpoints_still_enter(self):
+        from vulnclaw.core.utils import merge_endpoints
+
+        out = merge_endpoints(
+            [],
+            [
+                {"url": "http://127.0.0.1:8090/ssti?name=x", "params": ["name"]},
+                {"url": "http://127.0.0.1:8090/__init__/detail", "params": []},
+            ],
+        )
+        assert len(out) == 2, f"正常端点被误杀: {out}"
+        assert all("__baseline__" not in (e.get("url") or "") for e in out)

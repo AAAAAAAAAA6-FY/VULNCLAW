@@ -97,6 +97,62 @@ class ReflectiveValidator:
                 return True
         return token in text if "<script" not in text.lower() else False
 
+    @staticmethod
+    def classify_reflection_context(text: str, token: str) -> str:
+        """Locate where the reflected token actually lands (2026-10-17).
+
+        WHY this matters: "payload appears in the response" is NOT enough to
+        claim XSS. The same token can land in five materially different places,
+        and only some are executable contexts. Without this field a reviewer
+        cannot distinguish a real finding from harmless echo -- exactly why
+        reflection findings were unverifiable before.
+
+        Returns: html_body / html_attribute / script_string / script_raw /
+                 json_value / comment / unknown.
+        """
+        try:
+            t = str(text or '')
+            tok = str(token or '')
+            if not tok or tok not in t:
+                return "unknown"
+            idx = t.find(tok)
+            before = t[:idx]
+            low_before = before.lower()
+            # 1) HTML comment: inside if the last '<!--' is after the last '-->'.
+            _c_open = low_before.rfind('<!--')
+            _c_close = low_before.rfind('-->')
+            if _c_open >= 0 and _c_open > _c_close:
+                return "comment"
+            # 2) Inside <script>: string literal vs raw code
+            last_open = low_before.rfind('<script')
+            last_close = low_before.rfind('</script')
+            if last_open > last_close and last_open >= 0:
+                seg = before[last_open:]
+                dq = seg.count(chr(34)) - seg.count(chr(92) + chr(34))
+                sq = seg.count(chr(39)) - seg.count(chr(92) + chr(39))
+                return "script_string" if (dq % 2 or sq % 2) else "script_raw"
+            # 3) Inside an HTML tag -> attribute context.
+            #    Guard: '<!--' also contains '<' but is not a tag start.
+            last_lt = before.rfind('<')
+            last_gt = before.rfind('>')
+            if last_lt > last_gt and last_lt >= 0:
+                _tail = before[last_lt:last_lt + 4]
+                if not _tail.startswith('<!'):
+                    return "html_attribute"
+            # 4) JSON-ish: token sits in a quoted value right after a colon.
+            #    Covers {"k": "TOK"} and {"k":"TOK"}; the token may itself
+            #    be preceded by an opening quote, so strip trailing quotes first.
+            window = t[max(0, idx - 80):idx].rstrip()
+            _q = chr(34)
+            while window.endswith(_q) or window.endswith(chr(39)):
+                window = window[:-1].rstrip()
+            if window.endswith(':'):
+                return "json_value"
+            # 5) Plain body
+            return "html_body"
+        except Exception:
+            return "unknown"
+
     async def validate_reflection(
         self,
         url: str,
@@ -146,9 +202,10 @@ class ReflectiveValidator:
 
         # 反射判定：token 在攻击响应中"新出现"，且不在基线中
         if self._token_in_body(token, attack_text) and not self._token_in_body(token, baseline_text):
-            where = "响应体"
+            _ctx = self.classify_reflection_context(attack_text, token)
+            where = f"响应体[{_ctx}]"
             if self._token_in_js(token, attack_text):
-                where = "JS上下文"
+                where = f"JS上下文[{_ctx}]"
             return True, f"反射确认（{where}）: 注入 token `{token}` 在攻击响应中唯一出现"
 
         if self._token_in_headers(token, attack_headers) and not self._token_in_headers(token, baseline_headers):

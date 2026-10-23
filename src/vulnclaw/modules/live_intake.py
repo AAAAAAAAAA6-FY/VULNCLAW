@@ -21,12 +21,18 @@ from vulnclaw.modules.request_feed import RequestFeed, acq_score
 
 
 def _pick_engines(priority: int = 8) -> list[str]:
-    """默认高优引擎集（与 taskgen 消费侧口径一致，取 max_engines_per_param 个）。"""
-    try:
-        from vulnclaw.ai.v100.phases import phases_taskgen as _ptg
+    """默认高优引擎集（与 taskgen 消费侧口径一致，取 max_engines_per_param 个）。
 
-        es = sorted(_ptg.engine_priority.items(), key=lambda x: x[1], reverse=True)
-        # 2026-10-03 修**能力静默失效**（默认档实测）：此处原为裸切片 `es[:N]`，
+    2026-10-19 修复：此前引用 ``phases_taskgen.engine_priority``，但该名字只是
+    ``_generate_tasks`` 内的**局部变量**（模块级不存在）→ 取属性即 AttributeError
+    → except 兜底返回 [] → live_intake 造出 ``engines=[]`` 空 bundle 被执行侧
+    判"任务缺 engines 键，判定未执行"。改为直接引用 ``core.scan_profiles`` 的
+    PRIORITY_P0（与 taskgen 白名单同源），保证 live 补测任务真的带引擎。
+    """
+    try:
+        from vulnclaw.core.scan_profiles import PRIORITY_P0
+
+        es = [(e, 10 - i) for i, e in enumerate(PRIORITY_P0)]
         # 而 `max_engines_per_param` 的声明默认是 **0**；`0` 在 `core.utils.cap()` 的
         # 语义里是"不限制"（taskgen 两处消费点都走 cap），但裸切片 `es[:0]` 得到**空列表**
         # ⇒ 本函数造出 `"engines": []` 的 bundle 任务，执行侧 `if not engines: return None`
@@ -42,7 +48,8 @@ def _pick_engines(priority: int = 8) -> list[str]:
                 "[live_intake] 引擎集为空（engine_priority 无可选项?）——不再产出空 bundle 任务"
             )
         return picked
-    except Exception:  # noqa: BLE001 - 引擎选择兜底（缺依赖时返回空集由调用方容错）
+    except Exception as _exc:  # noqa: BLE001 - 引擎选择兜底（缺依赖时返回空集由调用方容错）
+        logger.warning(f"[live_intake] _pick_engines 兜底返回空集: {_exc}")
         return []
 
 
@@ -79,6 +86,9 @@ class LiveIntake:
             self._emitted.add(key)
             self._emitted_count += 1
             prio = settings.live_intake_priority
+            _engines = _pick_engines(prio)
+            if not _engines:
+                continue  # 引擎集为空 → 不产出空 bundle（执行侧会静默吞掉）
             td = {
                 "type": "engine_bundle",
                 "engines": _pick_engines(prio),

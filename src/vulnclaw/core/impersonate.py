@@ -247,17 +247,37 @@ async def impersonate_request(
     # egress/ssrf 记 warning 并返回 None（与 httpx 通道一致）。闸门不可用 ⇒ fail-closed。
     try:
         from vulnclaw.core.http_client import (
-            EgressBlockError, ScopeGuardError, SSRFGuardError,
-            check_egress, check_ssrf, url_in_scope,
+            BudgetExceededError, EgressBlockError, KillSwitchError, ScopeGuardError,
+            SSRFGuardError, check_egress, check_kill_switch, check_request_budget,
+            check_ssrf, url_in_scope,
         )
         from vulnclaw.core.settings import settings as _settings
 
+        # 执行控制平面两道闸（2026-10-16 补）：本通道此前只接了 egress/ssrf，而
+        # `scanner.safe_request` 的通道排序是 impersonate > http2 > aiohttp
+        # ⇒ 急停与请求预算在这条**实际承载全部非本地引擎流量**的通道上等于不存在。
+        # 顺序与 httpx 出站收口（http_client.py:638-641）**同序**：
+        #   kill -> scope -> egress/ssrf -> budget。
+        # 判定/缓存/落账**全部复用** http_client 的唯一实现，绝不新建第二套。
+        check_kill_switch(url)
         if _settings.allowed_scope and not url_in_scope(url):
             raise ScopeGuardError(
                 "E5 越界请求被 HTTP 客户端层拦截（超出 allowed_scope）: %s" % url
             )
         check_egress(url)
         check_ssrf(url)
+        # 预算与 aiohttp / httpx 两条通道**共用同一计数器**：
+        # check_request_budget -> core.utils.http_budget_exhausted / _count_http_request
+        # （模块级 _HTTP_REQ_COUNT），全平台只有一份预算状态。
+        check_request_budget(url)
+    except KillSwitchError as _exc:
+        # 与 httpx 路径（http_client.py:645-649）同款：急停单独留痕，
+        # 操作员必须能在日志里一眼看出"是我按的急停"，而不是"目标把我拦了"。
+        logger.warning("🛑 操作员急停生效，请求已中止（未发出）: %s — %s", url, _exc)
+        return None
+    except BudgetExceededError as _exc:
+        logger.warning("🛡️ 单目标请求预算耗尽，请求已中止（未发出）: %s — %s", url, _exc)
+        return None
     except (EgressBlockError, SSRFGuardError) as _exc:
         logger.warning("出站安全防护拦截请求 %s: %s", url, _exc)
         return None

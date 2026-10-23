@@ -1,0 +1,1555 @@
+{
+  "manifest_version": 1,
+  "generated_by": "scripts/export_mcp_manifest.py",
+  "source_of_truth": "src/vulnclaw/core/mcp_server.py（注册表）+ 各处理函数源码（行为）",
+  "purpose": "供外部 agent（PentAGI 类）判断每把工具是否可调、是否真实发包、是否被 danger_guard 限制",
+  "honesty_rules": [
+    "分类只从源码事实推导（AST + 字面核对），不读任何人工维护的危险度清单",
+    "间接闸门逐条到目标文件核对 sentinel；核对不到标 danger_guard_unverified，绝不写成已受控",
+    "scope_enforcement 分四档（白名单 / 仅 scheme / HTTP层兜底 / 不校验），不说「已校验」就完事",
+    "本清单不含时间戳、不含绝对路径 => 同一棵树必得同一份清单（可入库、可被新鲜度守卫比对）"
+  ],
+  "summary": {
+    "tools_total": 21,
+    "by_category": {
+      "read_only_local": 8,
+      "third_party_lookup": 2,
+      "sends_real_traffic": 11
+    },
+    "danger_guard_gated": 5,
+    "danger_guard_unproven_gates": 3,
+    "egress_unverified_sites": 0,
+    "scope_allowlist_enforced": 2,
+    "scope_scheme_only": 9,
+    "scope_transport_layer": 5,
+    "scope_none": 10,
+    "dispatch_unmapped": [],
+    "config_gated_tools": [
+      "http.probe",
+      "hypothesis.create",
+      "scan.deep_remote"
+    ],
+    "disabled_by_default": [
+      "http.probe"
+    ]
+  },
+  "danger_catalog": {
+    "modes": [
+      "deny",
+      "prompt",
+      "allow"
+    ],
+    "default_mode": "deny",
+    "ops": {
+      "blind_repro": "盲复现验证：不看发现者推理/载荷，独立重打目标以压误报（探测级，不提数不提权）",
+      "db_data_extraction": "对已确认的注入点做数据库结构/数据导出（sqlmap --dbs/--columns/--dump 等拖库动作）",
+      "exploit_chain": "执行深度利用链（POC 生成 + 自动利用 + 回连确认）",
+      "exploit_verify": "对已确认漏洞执行利用验证（发送真实攻击载荷）",
+      "msf_exploit": "通过 Metasploit RPC 实际执行漏洞利用模块",
+      "msf_shell_write": "向已建立的 MSF 会话 shell 写入命令",
+      "privilege_escalation": "尝试权限提升（对已获低权 shell 的目标执行提权验证命令）",
+      "remote_deep_penetrate": "由远程 AI Agent 自主执行单点深度渗透（远程 Agent 实际攻击目标）",
+      "remote_task_execution": "将本地工具调用委派给远程 AI Agent 执行（远程 Agent 实际发送载荷）",
+      "shell_command_exec": "执行 shell/终端命令（受控沙箱与终端类工具；白名单含 curl/wget 等出网命令）"
+    },
+    "tool_profiles": {
+      "bash": {
+        "op": "shell_command_exec",
+        "level": "write"
+      },
+      "burp_intruder": {
+        "op": "exploit_verify",
+        "level": "write",
+        "dual_use": true
+      },
+      "cmd": {
+        "op": "shell_command_exec",
+        "level": "write"
+      },
+      "curl": {
+        "op": "exploit_verify",
+        "level": "write",
+        "dual_use": true,
+        "params": [
+          "--upload-file",
+          "--data-binary"
+        ]
+      },
+      "exploit": {
+        "op": "msf_exploit",
+        "level": "destructive"
+      },
+      "fscan": {
+        "op": "exploit_verify",
+        "level": "read",
+        "dual_use": true,
+        "params": [
+          "-rwf",
+          "-rwc",
+          "-rwp",
+          "-rs",
+          "-rf",
+          "-rsh",
+          "-sc",
+          "-win-pe",
+          "-persistence-file",
+          "-keylog-output",
+          "-local",
+          "-fsh-port",
+          "-start-socks5",
+          "-download-url",
+          "-download-path",
+          "-hash",
+          "-user",
+          "-pwd",
+          "-upf",
+          "-sshkey",
+          "-full",
+          "-pocname",
+          "-pocpath",
+          "-dns"
+        ]
+      },
+      "metasploit": {
+        "op": "msf_exploit",
+        "level": "destructive"
+      },
+      "meterpreter": {
+        "op": "msf_shell_write",
+        "level": "destructive"
+      },
+      "msf": {
+        "op": "msf_exploit",
+        "level": "destructive"
+      },
+      "msf_payload": {
+        "op": "msf_exploit",
+        "level": "destructive"
+      },
+      "msf_shell": {
+        "op": "msf_shell_write",
+        "level": "destructive"
+      },
+      "msfconsole": {
+        "op": "msf_exploit",
+        "level": "destructive",
+        "params": [
+          "-x",
+          "--execute-command"
+        ]
+      },
+      "nmap": {
+        "op": "exploit_verify",
+        "level": "read",
+        "dual_use": true,
+        "params": [
+          "--script",
+          "-sC"
+        ]
+      },
+      "powershell": {
+        "op": "shell_command_exec",
+        "level": "write"
+      },
+      "sandbox": {
+        "op": "shell_command_exec",
+        "level": "write"
+      },
+      "shell": {
+        "op": "shell_command_exec",
+        "level": "write"
+      },
+      "sqlmap": {
+        "op": "db_data_extraction",
+        "level": "write",
+        "dual_use": true,
+        "params": [
+          "--os-shell",
+          "--os-cmd",
+          "--os-pwn",
+          "--priv-esc",
+          "--file-write",
+          "--file-dest",
+          "--file-read",
+          "--sql-query",
+          "--dump"
+        ]
+      }
+    },
+    "how_to_allow": "DANGEROUS_MODE=allow 或 DANGEROUS_ALLOW=op1,op2（CLI: --dangerous）"
+  },
+  "tools": [
+    {
+      "name": "browser.explore",
+      "description": "启动 AI 浏览器代理自主探索目标站点，自动点击/填表/翻页，返回发现的 API 端点与操作轨迹（需已安装 playwright 与 chromium）",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "起始 URL（如 https://example.com）"
+          },
+          "headless": {
+            "type": "boolean",
+            "description": "是否无头模式（默认 true）"
+          },
+          "max_actions": {
+            "type": "integer",
+            "description": "最大交互步数（可选，默认取环境配置）"
+          }
+        },
+        "required": [
+          "url"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "handler": "_tool_browser_explore",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "scheme_only",
+        "detail": "只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "sends_real_traffic",
+        "category_why": {
+          "egress_tokens_in_handler": [
+            "BrowserAIAgent"
+          ],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": true,
+          "declared_destructiveHint": true,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": true,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "burp.intruder",
+      "description": "Burp Intruder 模糊测试：对 URL 标记位（默认 FUZZ）逐 payload 发送，收集 status/length/耗时差异表（需要 Burp 运行且已加载 vulnclaw-bridge.jar 1.1.0+；不可用时返回可用性说明）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "目标 URL，含标记位（如 http://x/?q=FUZZ）"
+          },
+          "payloads": {
+            "type": "string",
+            "description": "逗号分隔的 payload 列表"
+          },
+          "marker": {
+            "type": "string",
+            "description": "标记占位符（默认 FUZZ）"
+          },
+          "concurrency": {
+            "type": "number",
+            "description": "并发数（默认 4，上限 16）"
+          }
+        },
+        "required": [
+          "url",
+          "payloads"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "handler": "_tool_burp_intruder",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "scheme_only",
+        "detail": "只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "sends_real_traffic",
+        "category_why": {
+          "egress_tokens_in_handler": [
+            "execute_tool"
+          ],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": true,
+          "declared_destructiveHint": true,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": true,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [
+          {
+            "gate_op": "tool-level(DANGER profiles)",
+            "site": "vulnclaw/ai/tools.py",
+            "anchor": "class BurpIntruderTool",
+            "sentinel": "require_tool_approval(",
+            "entry_symbol": "execute_tool",
+            "anchor_body_found": true,
+            "gate_in_anchor_body": true,
+            "path_reached": true,
+            "verified_how": "闸门出现在执行路径锚点体内"
+          }
+        ],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": true
+      }
+    },
+    {
+      "name": "burp.scan",
+      "description": "把 URL 提交给本机 Burp Pro Scanner 深度扫描并收割 issues（需要 Burp 运行且 REST API 已开启；未运行时返回可用性说明，不报错崩溃）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "目标 URL"
+          },
+          "wait_timeout": {
+            "type": "number",
+            "description": "等待扫描终态的秒数（默认 120）"
+          }
+        },
+        "required": [
+          "url"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "handler": "_tool_burp_scan",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "scheme_only",
+        "detail": "只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "sends_real_traffic",
+        "category_why": {
+          "egress_tokens_in_handler": [
+            "execute_tool"
+          ],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": true,
+          "declared_destructiveHint": true,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": true,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [
+          {
+            "gate_op": "tool-level(DANGER profiles)",
+            "site": "vulnclaw/ai/tools.py",
+            "anchor": "class BurpIssuesTool",
+            "sentinel": "require_tool_approval(",
+            "entry_symbol": "execute_tool",
+            "anchor_body_found": true,
+            "gate_in_anchor_body": false,
+            "path_reached": true,
+            "verified_how": "闸门不在本工具的静态执行路径上，或路径未证实"
+          }
+        ],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "code.audit",
+      "description": "代码安全审计：Semgrep + CodeQL + 依赖 CVE 扫描 + AI 复核，输出修复 diff 与 HTML 报告",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "repo": {
+            "type": "string",
+            "description": "本地仓库路径或 Git URL（如 https://github.com/org/repo.git）"
+          },
+          "lang": {
+            "type": "string",
+            "description": "主语言：python / javascript / java / go（默认 python）"
+          }
+        },
+        "required": [
+          "repo"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "handler": "_tool_code_audit",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "none",
+        "detail": "处理函数不校验入参目标域（目标来自本地上传物/参数组合）",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "third_party_lookup",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": false,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": false,
+        "egress_verified": [
+          {
+            "mode": "conditional",
+            "site": "vulnclaw/runners/code_audit_runner.py",
+            "sentinel": "clone",
+            "why": "repo 传 Git URL 时会 clone（出网到代码托管方，**不是**攻击目标）",
+            "touches_target": false,
+            "verified_present": true
+          }
+        ],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [
+          {
+            "gate_op": "tool-level(DANGER profiles)",
+            "site": "vulnclaw/runners/code_audit_runner.py",
+            "anchor": "async def run_code_audit",
+            "sentinel": "require_tool_approval(",
+            "entry_symbol": "run_code_audit",
+            "anchor_body_found": true,
+            "gate_in_anchor_body": false,
+            "path_reached": true,
+            "verified_how": "闸门不在本工具的静态执行路径上，或路径未证实"
+          }
+        ],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "engine.list",
+      "description": "列出所有已注册的确定性检测引擎（vulnclaw 的规则/签名引擎），含名称、描述与能力入口（scan=目标级 / check=参数级）。供 agent 选定要调用的引擎。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "handler": "_tool_engine_list",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "none",
+        "detail": "处理函数不校验入参目标域（目标来自本地上传物/参数组合）",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "read_only_local",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": false,
+          "declared_readOnlyHint": true
+        },
+        "touches_target": false,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "engine.run",
+      "description": "运行指定确定性检测引擎（融合 strix 的 agent 可调工具思路）。engine 为引擎名（见 engine.list）；scan 型引擎传 target，check 型引擎传 url+param。返回 findings 列表。【安全边界】目标必须为 http/https（其它 scheme 一律拒绝）；配置了 ALLOWED_SCOPE 时目标必须落在白名单内，否则 fail-closed 拒绝、不发请求。【门卫说明】本工具不在 DANGEROUS_OPS 名单内，默认 COMPLIANCE_MODE=ON 下不会被整体拒绝（旧描述称'受危险操作门卫约束'与实现不符，已更正）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "engine": {
+            "type": "string",
+            "description": "引擎名称（如 sqli / xss / ssrf / tls_security / api_security），见 engine.list"
+          },
+          "target": {
+            "type": "string",
+            "description": "目标 URL（scan 型引擎使用）"
+          },
+          "url": {
+            "type": "string",
+            "description": "带参数的完整 URL（check 型引擎使用，如 https://x/id=1）"
+          },
+          "param": {
+            "type": "string",
+            "description": "待检测参数名（check 型引擎使用）"
+          },
+          "jwt_token": {
+            "type": "string",
+            "description": "可选，传给支持 JWT 审计的引擎（如 api_security）"
+          }
+        },
+        "required": [
+          "engine"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "handler": "_tool_engine_run",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "allowlist_enforced",
+        "detail": "调用 _assert_target_in_scope（ALLOWED_SCOPE 白名单，fail-closed）",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "sends_real_traffic",
+        "category_why": {
+          "egress_tokens_in_handler": [
+            "run_engine"
+          ],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": true,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": true,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [
+          {
+            "gate_op": "tool-level(DANGER profiles)",
+            "site": "vulnclaw/core/scanner.py",
+            "anchor": "async def run_engine",
+            "sentinel": "require_tool_approval(",
+            "entry_symbol": "run_engine",
+            "anchor_body_found": true,
+            "gate_in_anchor_body": false,
+            "path_reached": true,
+            "verified_how": "闸门不在本工具的静态执行路径上，或路径未证实"
+          }
+        ],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "exploit.verify",
+      "description": "对单个漏洞做安全验证/利用确认（HTTP 重放 + OOB 回调 + SafeExploit 自动验证）。受危险操作门卫控制，默认拒绝——需 DANGEROUS_MODE=allow 或 DANGEROUS_ALLOW=exploit_verify。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "漏洞所在 URL（含参数）"
+          },
+          "parameter": {
+            "type": "string",
+            "description": "存在漏洞的参数名"
+          },
+          "type": {
+            "type": "string",
+            "description": "漏洞类型：sqli / xss / cmdi / ssrf / lfi 等"
+          },
+          "payload": {
+            "type": "string",
+            "description": "触发 payload（可选）"
+          },
+          "interactsh_domain": {
+            "type": "string",
+            "description": "外部 OOB 回调域名（可选）"
+          }
+        },
+        "required": [
+          "url",
+          "parameter",
+          "type"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "handler": "_tool_exploit_verify",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "scheme_only",
+        "detail": "只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单",
+        "transport_layer_scope": true,
+        "transport_layer_detail": "请求经 http_client 发出 ⇒ 受该层 _scope_guard 事件钩子约束"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "sends_real_traffic",
+        "category_why": {
+          "egress_tokens_in_handler": [
+            "shared_session_lease"
+          ],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": true,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": true,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [
+          {
+            "gate_op": "exploit_verify",
+            "site": "vulnclaw/core/exploit_verify.py",
+            "anchor": "async def _auto_exploit",
+            "sentinel": "guard.require_approval(\"exploit_verify\"",
+            "entry_symbol": "safe_verify_vulnerability",
+            "anchor_body_found": true,
+            "gate_in_anchor_body": true,
+            "path_reached": true,
+            "verified_how": "闸门出现在执行路径锚点体内"
+          }
+        ],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": true
+      }
+    },
+    {
+      "name": "finding.review",
+      "description": "对某个漏洞发现（finding）做人工复核回写，形成机检→人判→回流闭环。verdict 为 confirmed / false_positive / pending；结果追加写入 {scan_id}_reviews.jsonl。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scan_id": {
+            "type": "string",
+            "description": "扫描任务 ID"
+          },
+          "finding_id": {
+            "type": "string",
+            "description": "finding 标识（来自报告的 id / title / type）"
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "confirmed",
+              "false_positive",
+              "pending"
+            ],
+            "description": "复核结论"
+          },
+          "note": {
+            "type": "string",
+            "description": "复核备注（可选）"
+          }
+        },
+        "required": [
+          "scan_id",
+          "finding_id",
+          "verdict"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "handler": "_tool_finding_review",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "none",
+        "detail": "处理函数不校验入参目标域（目标来自本地上传物/参数组合）",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "read_only_local",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": false,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": false,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "http.probe",
+      "description": "原始请求原语：agent 自主构造请求用（method/url/headers/body 任填）。受五道出站闸 + scope 白名单约束；默认关闭（HTTP_PROBE_ENABLED=1 开启）。响应体截断（16KB）防撑爆 agent 上下文；请求头脱敏入台账。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "目标 URL（仅 http/https）"
+          },
+          "method": {
+            "type": "string",
+            "description": "HTTP 方法（默认 GET；支持 GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS）"
+          },
+          "headers": {
+            "type": "object",
+            "description": "附加请求头（键值对；落台账前经 redact_secrets 脱敏）"
+          },
+          "body": {
+            "type": "string",
+            "description": "请求体（可选）"
+          },
+          "timeout": {
+            "type": "number",
+            "description": "超时秒数（可选）"
+          }
+        },
+        "required": [
+          "url"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      },
+      "handler": "_tool_http_probe",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "allowlist_enforced",
+        "detail": "调用 _assert_target_in_scope（ALLOWED_SCOPE 白名单，fail-closed）",
+        "transport_layer_scope": true,
+        "transport_layer_detail": "请求经 http_client 发出 ⇒ 受该层 _scope_guard 事件钩子约束"
+      },
+      "settings_gates": [
+        {
+          "setting": "http_probe_enabled",
+          "default": false,
+          "enabled_by_default": false
+        }
+      ],
+      "classification": {
+        "category": "sends_real_traffic",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": true,
+          "declared_destructiveHint": true,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": true,
+        "egress_verified": [
+          {
+            "mode": "indirect",
+            "site": "vulnclaw/core/http_client.py",
+            "sentinel": "def _http2_request",
+            "why": "http.probe 走 http_client._http2_request 真发请求（默认 HTTP_PROBE_ENABLED=0 关闭）",
+            "touches_target": true,
+            "verified_present": true
+          }
+        ],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "hypothesis.create",
+      "description": "提交漏洞假设（url/vuln_type/param/payload/rationale/confidence）。假设进待复核队列（agent_hypotheses.jsonl），由下一次扫描的报告阶段消费；本工具不做验证、绝不直接进 findings/报告。MCP_HYPOTHESIS_ENABLED=0 可关闭。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "假设针对的 URL（http/https）"
+          },
+          "vuln_type": {
+            "type": "string",
+            "description": "漏洞类型（必填，如 sqli / xss / ssrf）"
+          },
+          "param": {
+            "type": "string",
+            "description": "参数名（可选）"
+          },
+          "payload": {
+            "type": "string",
+            "description": "建议 payload（超长自动截断，不拒绝）"
+          },
+          "rationale": {
+            "type": "string",
+            "description": "假设理由（超长自动截断）"
+          },
+          "confidence": {
+            "type": "number",
+            "description": "置信度 0~1（可选）"
+          },
+          "scan_id": {
+            "type": "string",
+            "description": "关联扫描 ID（可选，必须是安全文件名片段）"
+          }
+        },
+        "required": [
+          "url",
+          "vuln_type"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "handler": "_tool_hypothesis_create",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "scheme_only",
+        "detail": "只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [
+        {
+          "setting": "mcp_hypothesis_enabled",
+          "default": true,
+          "enabled_by_default": true
+        }
+      ],
+      "classification": {
+        "category": "read_only_local",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": false,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": false,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "intel.lookup",
+      "description": "威胁情报查询：Shodan/Censys 对 IP 反查（开放端口、已知 CVE、产品指纹），FOFA 对域名做资产测绘。返回体逐源标注 configured/queried/found，未配置 API Key 时返回降级说明。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "域名或 IP（Shodan/Censys 会解析为 IP 反查；FOFA 只对域名做资产测绘）"
+          }
+        },
+        "required": [
+          "target"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": true
+      },
+      "handler": "_tool_intel_lookup",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "none",
+        "detail": "处理函数不校验入参目标域（目标来自本地上传物/参数组合）",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "third_party_lookup",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [
+            "_intel_host_of",
+            "censys",
+            "fofa",
+            "intel",
+            "shodan"
+          ],
+          "declared_openWorldHint": true,
+          "declared_destructiveHint": false,
+          "declared_readOnlyHint": true
+        },
+        "touches_target": false,
+        "egress_verified": [
+          {
+            "mode": "conditional",
+            "site": "vulnclaw/modules/intelligence/shodan_client.py",
+            "sentinel": "class ShodanClient",
+            "why": "查第三方情报源（Shodan/Censys/FOFA）：出网但**不碰授权目标**",
+            "touches_target": false,
+            "verified_present": true
+          }
+        ],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "report.get",
+      "description": "获取扫描报告原文（JSON）。可按 scan_id 精确匹配，缺省返回最近一次扫描的报告。外部 Agent 据此消费结构化漏洞结论，无需再轮询 findings 列表。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scan_id": {
+            "type": "string",
+            "description": "扫描任务 ID（可选，缺省返回最新报告）"
+          }
+        },
+        "required": []
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "handler": "_tool_report_get",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "none",
+        "detail": "处理函数不校验入参目标域（目标来自本地上传物/参数组合）",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "read_only_local",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": false,
+          "declared_readOnlyHint": true
+        },
+        "touches_target": false,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "scan.api_audit",
+      "description": "执行 API 深度安全审计（GraphQL DoS、速率限制绕过、JWT 重放）",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "目标 URL"
+          },
+          "jwt_token": {
+            "type": "string",
+            "description": "可选的 JWT Token"
+          }
+        },
+        "required": [
+          "target"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "handler": "_tool_scan_api_audit",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "scheme_only",
+        "detail": "只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单",
+        "transport_layer_scope": true,
+        "transport_layer_detail": "请求经 http_client 发出 ⇒ 受该层 _scope_guard 事件钩子约束"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "sends_real_traffic",
+        "category_why": {
+          "egress_tokens_in_handler": [
+            "shared_session_lease"
+          ],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": true,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": true,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "scan.danger_guard_status",
+      "description": "查询危险操作权限门卫的当前模式、注册的危险操作清单与最近审批记录",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "handler": "_tool_danger_guard_status",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "none",
+        "detail": "处理函数不校验入参目标域（目标来自本地上传物/参数组合）",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "read_only_local",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": false,
+          "declared_readOnlyHint": true
+        },
+        "touches_target": false,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "scan.deep",
+      "description": "单点深度渗透：ReAct 推理 Agent 对单个 URL 自主执行「侦察→思考→决策→执行→观察」循环，动态调用 30 个检测工具，并带工具成功率学习与跨目标经验复用。比 scan.start 更聚焦（只挖一个点）但更慢；适合对已知可疑接口深挖。注意：① 慢——每轮约 20~35 秒（含 LLM 推理），默认 15 轮约 5~8 分钟，建议先用 max_iterations=3 试探；② 返回的是 Agent 原始 finding，severity/type 可能缺失（见返回值的 missing_severity_count）；若需要完整的 CWE 映射、curl 复现命令与修复建议，请改用 scan.start（V100 全量扫描）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "目标 URL（精确到单页/单接口，如 https://example.com/search?id=1）"
+          },
+          "max_iterations": {
+            "type": "integer",
+            "description": "最大推理轮数（默认 15；越大越深但越慢，建议先用 3~5 试探）"
+          }
+        },
+        "required": [
+          "target"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "handler": "_tool_scan_deep",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "scheme_only",
+        "detail": "只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单",
+        "transport_layer_scope": true,
+        "transport_layer_detail": "请求经 http_client 发出 ⇒ 受该层 _scope_guard 事件钩子约束"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "sends_real_traffic",
+        "category_why": {
+          "egress_tokens_in_handler": [
+            "ReActAgent",
+            "shared_session_lease"
+          ],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": true,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": true,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [
+          {
+            "gate_op": "tool-level(DANGER profiles)",
+            "site": "vulnclaw/ai/dispatcher.py",
+            "anchor": "async def _execute",
+            "sentinel": "guard.require_approval(_op",
+            "entry_symbol": "ReActAgent",
+            "anchor_body_found": true,
+            "gate_in_anchor_body": true,
+            "path_reached": true,
+            "verified_how": "闸门出现在执行路径锚点体内"
+          }
+        ],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": true
+      }
+    },
+    {
+      "name": "scan.deep_remote",
+      "description": "单点深度渗透（远程 Agent 模式）：把目标交给已配置的远程 AI Agent 自主执行深度渗透，本地只转发请求与接收结果。默认关闭，需在 .env 中设置 REMOTE_DEEP_ENABLED=true；危险操作 remote_deep_penetrate 默认 deny，需 DANGEROUS_MODE=allow 或 DANGEROUS_ALLOW=remote_deep_penetrate。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "目标 URL（精确到单页/单接口，如 https://example.com/search?id=1）"
+          },
+          "max_iterations": {
+            "type": "integer",
+            "description": "最大推理轮数（默认 10；由远程 Agent 决定实际轮数）"
+          }
+        },
+        "required": [
+          "target"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "handler": "_tool_scan_deep_remote",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "scheme_only",
+        "detail": "只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [
+        {
+          "setting": "remote_deep_enabled",
+          "default": true,
+          "enabled_by_default": true
+        }
+      ],
+      "classification": {
+        "category": "sends_real_traffic",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": true,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": true,
+        "egress_verified": [
+          {
+            "mode": "indirect",
+            "site": "vulnclaw/ai/remote_agents.py",
+            "sentinel": "async def delegate_deep",
+            "why": "把目标交给远程 AI Agent 执行，发包发生在远端",
+            "touches_target": true,
+            "verified_present": true
+          }
+        ],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [
+          "remote_deep_penetrate"
+        ],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": true
+      }
+    },
+    {
+      "name": "scan.findings",
+      "description": "获取指定扫描任务已发现的漏洞列表",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scan_id": {
+            "type": "string",
+            "description": "扫描任务 ID"
+          }
+        },
+        "required": [
+          "scan_id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "handler": "_tool_scan_findings",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "none",
+        "detail": "处理函数不校验入参目标域（目标来自本地上传物/参数组合）",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "read_only_local",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": false,
+          "declared_readOnlyHint": true
+        },
+        "touches_target": false,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "scan.start",
+      "description": "启动一个新的安全扫描任务，对目标 URL 进行全面的漏洞检测",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "description": "目标 URL（如 https://example.com）"
+          },
+          "max_tasks": {
+            "type": "integer",
+            "description": "最大并发任务数（可选，默认自动探测）"
+          },
+          "initial_qps": {
+            "type": "integer",
+            "description": "初始 QPS 限制（可选，默认自动探测）"
+          }
+        },
+        "required": [
+          "target"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "handler": "_tool_scan_start",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "scheme_only",
+        "detail": "只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "sends_real_traffic",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": true,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": true,
+        "egress_verified": [
+          {
+            "mode": "indirect",
+            "site": "vulnclaw/core/mcp_server.py",
+            "sentinel": "async def scan_worker",
+            "why": "scan.start 只发布事件；后台 scan_worker 消费后跑 run_v100_scan（真实扫描目标）",
+            "touches_target": true,
+            "verified_present": true
+          },
+          {
+            "mode": "indirect",
+            "site": "vulnclaw/core/mcp_server.py",
+            "sentinel": "run_v100_scan(",
+            "why": "scan_worker 里确实调用 run_v100_scan",
+            "touches_target": true,
+            "verified_present": true
+          }
+        ],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "scan.status",
+      "description": "查询指定扫描任务的进度和状态",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scan_id": {
+            "type": "string",
+            "description": "扫描任务 ID"
+          }
+        },
+        "required": [
+          "scan_id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "handler": "_tool_scan_status",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "none",
+        "detail": "处理函数不校验入参目标域（目标来自本地上传物/参数组合）",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "read_only_local",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": false,
+          "declared_readOnlyHint": true
+        },
+        "touches_target": false,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "scan.stop",
+      "description": "停止/取消一个正在运行的扫描任务。已结束的扫描任务将被忽略",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "scan_id": {
+            "type": "string",
+            "description": "要停止的扫描任务 ID"
+          }
+        },
+        "required": [
+          "scan_id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "handler": "_tool_scan_stop",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "none",
+        "detail": "处理函数不校验入参目标域（目标来自本地上传物/参数组合）",
+        "transport_layer_scope": false,
+        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "read_only_local",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": true,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": false,
+        "egress_verified": [],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": false
+      }
+    },
+    {
+      "name": "verify.gateway",
+      "description": "验证网关：对扫描报告（JSON/SARIF）做规则校验/互证/盲复现，并生成审计回执签名",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "input_path": {
+            "type": "string",
+            "description": "输入报告文件路径（JSON/SARIF，必填）"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "run",
+              "verify"
+            ],
+            "description": "run=完整验证网关（默认）；verify=只校验已有审计回执"
+          },
+          "output_path": {
+            "type": "string",
+            "description": "输出校验后报告路径（可选）"
+          },
+          "receipt_path": {
+            "type": "string",
+            "description": "审计回执路径（可选，默认与报告同目录）"
+          },
+          "receipt_key": {
+            "type": "string",
+            "description": "审计回执签名密钥（可选）"
+          },
+          "use_llm": {
+            "type": "boolean",
+            "description": "是否启用 LLM 预筛（默认 false）"
+          },
+          "probe": {
+            "type": "boolean",
+            "description": "是否做存活探测（默认 false）"
+          },
+          "blind_repro": {
+            "type": "boolean",
+            "description": "盲复现：主动请求验证漏洞（危险操作，默认 false）"
+          },
+          "blind_sandbox": {
+            "type": "boolean",
+            "description": "盲复现在隔离沙箱内执行（默认 false）"
+          },
+          "blind_max": {
+            "type": "integer",
+            "description": "单轮盲复现目标上限（默认 40）"
+          },
+          "source": {
+            "type": "string",
+            "description": "标注输入来源（strix/burp/nuclei/...）；SARIF 会自动读取 tool 名（可选，与 CLI --source 同义）"
+          }
+        },
+        "required": [
+          "input_path"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "handler": "_tool_verify_gateway",
+      "dispatch_mapped": true,
+      "scope_enforcement": {
+        "level": "none",
+        "detail": "处理函数不校验入参目标域（目标来自本地上传物/参数组合）",
+        "transport_layer_scope": true,
+        "transport_layer_detail": "请求经 http_client 发出 ⇒ 受该层 _scope_guard 事件钩子约束"
+      },
+      "settings_gates": [],
+      "classification": {
+        "category": "sends_real_traffic",
+        "category_why": {
+          "egress_tokens_in_handler": [],
+          "intel_tokens_in_handler": [],
+          "declared_openWorldHint": false,
+          "declared_destructiveHint": true,
+          "declared_readOnlyHint": false
+        },
+        "touches_target": true,
+        "egress_verified": [
+          {
+            "mode": "conditional",
+            "site": "vulnclaw/core/verification_gateway.py",
+            "sentinel": "async def _probe_one",
+            "why": "probe=True 时对目标重放请求（探测级）",
+            "touches_target": true,
+            "verified_present": true
+          },
+          {
+            "mode": "conditional",
+            "site": "vulnclaw/core/verification_gateway.py",
+            "sentinel": "async def _blind_repro_one",
+            "why": "blind_repro=True 时独立重打目标（探测级）",
+            "touches_target": true,
+            "verified_present": true
+          }
+        ],
+        "egress_unverified": [],
+        "danger_guard_ops_in_handler": [],
+        "danger_guard_ops_indirect": [
+          {
+            "gate_op": "blind_repro",
+            "site": "vulnclaw/core/verification_gateway.py",
+            "anchor": "async def _blind_repro_one",
+            "sentinel": "guard.require_approval(\"blind_repro\"",
+            "entry_symbol": "run_gateway",
+            "anchor_body_found": true,
+            "gate_in_anchor_body": true,
+            "path_reached": true,
+            "verified_how": "闸门出现在执行路径锚点体内"
+          }
+        ],
+        "danger_guard_unproven": [],
+        "danger_guard_gated": true
+      }
+    }
+  ]
+}

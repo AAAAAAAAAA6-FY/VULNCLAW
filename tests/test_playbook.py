@@ -169,10 +169,10 @@ def test_execute_produces_findings_with_shape():
         kinds = set()
         for f in findings:
             for k in ("url", "type", "severity", "title", "description", "evidence",
-                      "ai_verdict", "confidence", "method", "cvss", "remediation",
+                      "engine_confidence", "confidence", "method", "cvss", "remediation",
                       "recommendation"):
                 assert k in f
-            assert f["ai_verdict"] == "待验证"
+            assert f["engine_confidence"] == "待验证"
             assert any(t["family"] == "playbook" for t in f["evidence_trace"])
             assert f["playbook"]["source"] == "local"
             kinds.update(t["kind"] for t in f["evidence_trace"])

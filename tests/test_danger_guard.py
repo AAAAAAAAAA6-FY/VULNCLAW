@@ -127,10 +127,15 @@ def test_danger_tool_name_alias_table(compliance_guard, tool):
 
 @pytest.mark.parametrize("tool", [
     "nuclei", "EHole", "katana", "httpx", "subfinder", "nikto", "ffuf",
-    "some_detection_engine", "waybackurls",
+    "some_detection_engine", "gau",
 ])
 def test_danger_tool_alias_table_negative_control(compliance_guard, tool):
-    """负控：只读扫描/引擎名**不得**被别名表误伤（否则默认档扫描能力被打死）。"""
+    """负控：只读扫描/引擎名**不得**被别名表误伤（否则默认档扫描能力被打死）。
+
+    ⚠️ 2026-10-15：标本 `waybackurls` 已退役删除（TOOLS_10_GAP.md §4），
+    改用**仍在服役**的 `gau`（同能力链的幸存者）—— 负控语义不变：
+    只读侦察工具必须恒 `read` 级、不被工具级门禁拦。
+    """
     assert compliance_guard.require_tool_approval(tool, "-u http://127.0.0.1:1/") is True, (
         f"{tool} 是只读扫描工具，不该被工具级门禁拦（它的越界参数由 params 黑名单逐条管）"
     )
@@ -192,15 +197,19 @@ def test_guarded_declared_tools_are_registered_or_explained():
     背景（铁律10 第一类失效）：`core/data/tool_directory.yaml` 里标了
     ``danger: guarded`` 只影响治理清单展示，**真正生效**的是
     ``TOOL_DANGER_PROFILES``；工具名不在该表 ⇒ ``tool_danger_op`` 返回 None ⇒
-    COMPLIANCE_MODE=ON 也管不到它（恒放行）。`commix` 就是这样静默失守的
-    （:51 声明 guarded，已由 modules/vuln_scanner/cross_verify.py:126 接入产线，
-    但此前不在画像表内）。
+    COMPLIANCE_MODE=ON 也管不到它（恒放行）。`commix` 当年就是这样静默失守的
+    （声明 guarded、已接入产线，但不在画像表内 ⇒ 2026-10-05 补登记）。
+    ⚠️ 2026-10-15：`commix` 已**整体退役**（治目声明 + cross_verify 调用点均删除，
+    见 _runtime_cache/verify/acc/TOOLS_10_GAP.md §9 —— 它不在
+    `core/utils.py::THIRDPARTY_TOOLS` 里，`--download-thirdparty` 永远取不到），
+    因此它既不在 guarded 列表、也不在本豁免表 —— 本用例的**反向断言**（stale）
+    会确保"豁免表里的名字已消失"被发现，这正是那次静默失守留下的机械防线。
 
     本守卫不要求"全部登记"——**纯只读工具登记即默认被拒**（登记反而误伤正常扫描），
     因此改为要求"要么登记、要么在 `_GUARDED_NOT_REGISTERED` 里写明为什么"。
 
     审计结论（2026-10-05，逐个查生产调用点参数后得出，勿凭印象改）：
-      · commix —— 有 `--exec/--exec-cmd` ⇒ **已登记**（本轮）
+      · commix —— 有 `--exec/--exec-cmd` ⇒ 当年已登记（本轮退役，画像同步移除）
       · nuclei —— 有 `-w` 攻击链 / `-code`，但项目负控把它定为只读工具，
         登记会在默认档打死主力扫描器 ⇒ **有意不登记**，待产品决策
         （证据与最小改法见 danger_guard.py 中该注释）
@@ -220,7 +229,12 @@ def test_guarded_declared_tools_are_registered_or_explained():
         "naabu": "ai/tools.py:325 仅注册、recon.py:1029 调度侧显式排除；纯端口探测",
         "rustscan": "recon.py:920-929 仅 -a/-p/-b/-g（-g 是 grepable，非 --scripts）；纯端口探测",
         "codeql": "codeql_adapter.py 走 create_subprocess_exec 纯本地静态分析，不经 run_tool",
-        "amass": "全仓零生产调用点（仅治理声明），subdomain_enum 链实际用 subfinder",
+        "amass": "全仓零生产调用点（仅治理声明），subdomain_enum 链实际用 subfinder。"
+                 "注（2026-10-14 实测）：`amass enum` **默认即被动**（-h 明写 -passive "
+                 "\"Deprecated since passive is the default setting\"），主动行为需显式 "
+                 "-active/-brute；故其 guarded 画像来自「具备主动能力」而非「默认会主动打」。"
+                 "接线前还须解决本机不可跑（%APPDATA%\\amass 不可写 ⇒ 输出 0 主机名），"
+                 "详见 tool_directory.yaml 的 amass 条目。",
     }
 
     d = yaml.safe_load(
@@ -231,6 +245,8 @@ def test_guarded_declared_tools_are_registered_or_explained():
                if isinstance(v, dict) and v.get("danger") == "guarded"}
 
     # 防退化：yaml 解析口径变了就静默通过
+    # ⚠️ 2026-10-15：`guarded` 集合当前为 {nuclei, ffuf, sqlmap, nmap, naabu, rustscan,
+    #   fscan, amass, codeql} —— commix 退役后仍 ≥ 5（删除它不影响本防退化下限）。
     assert len(guarded) >= 5, f"guarded 工具数异常偏少（{len(guarded)}），yaml 口径可能变了: {sorted(guarded)}"
 
     unregistered = sorted(guarded - set(TOOL_DANGER_PROFILES))

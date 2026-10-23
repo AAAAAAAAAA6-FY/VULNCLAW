@@ -37,6 +37,95 @@ _DIFFLIB_MAX_CHARS = 20000
 # P1-15c：响应归一化（`_normalize_response`）的体积上限——超过直接跳过归一化
 _NORMALIZE_MAX_CHARS = 100_000
 
+# 2026-10-18（反射型自证误报修复）：传输层哨兵 / 护栏降级文本的前缀。
+# core/utils.py:_http_request 在失败、去重、熔断、预算、护栏拦截时一律
+# **返回 status=0 且正文是下面这些字符串**（从不抛异常）。这些字符串里常常
+# 含 127.0.0.1 / localhost / egress / 端口号 等 token，注入类引擎若把它当
+# "服务端响应体"，就会把"我自己发出去的 payload"读成漏洞证据
+# （实测 /ldap 响应是 <pre>welcome</pre>，SSRF finding 的 evidence 却写
+#  "响应中包含目标地址: 127.0.0.1"）。
+_TRANSPORT_SENTINEL_PREFIXES = (
+    "[REQUEST-",            # [REQUEST-FAILED] / [REQUEST-DEDUPLICATED] / [REQUEST-BREAKER] /
+                            # [REQUEST-BUDGET] / [REQUEST-KILLSWITCH] …
+    "Blocked by egress/",   # egress/SSRF guard 降级提示（无 [REQUEST-] 前缀）
+)
+
+
+def is_transport_sentinel(status, text) -> bool:
+    """判定 `(status, text)` 是否是**框架控制面自述文本**（压根没拿到服务端字节）。
+
+    True = 本次响应没有服务端输出可用：传输层失败（status<=0 / 非整数），
+    或正文是去重/熔断/预算/急停哨兵串、egress 护栏降级串
+    （见 _TRANSPORT_SENTINEL_PREFIXES）。这类文本**绝不可**当漏洞证据，
+    也不可参与任何 diff 比对——它与真实响应天然长度/词集合悬殊。
+    与 is_server_output 的差别：这里**不要求正文非空**（空正文同样不可比对）。
+    """
+    try:
+        if status is None:
+            return True
+        if int(status) <= 0:
+            return True
+    except (TypeError, ValueError):
+        return True
+    body = str(text or "").lstrip()
+    for prefix in _TRANSPORT_SENTINEL_PREFIXES:
+        if body.startswith(prefix):
+            return True
+    return False
+
+
+# 2026-10-20（R9 实测）：重试策略必须**分档**，不能对哨兵一律退避重试。
+# R9 证据：per-host 预算耗尽后日志出现 187 条 [REQUEST-BUDGET] 哨兵，每条按
+# scan_max_retries=3 各重试 3 次、每次 sleep(1s) ⇒ 约 560s 纯等待，占 scan 阶段
+# 总耗时（602s）的大半，且第 2-4 次必然同样失败（预算/熔断/急停/去重都是**控制面
+# 决策**，重试不会改变结论）。只有**瞬时传输失败**才值得重试。
+_RETRYABLE_SENTINEL_PREFIXES = (
+    "[REQUEST-FAILED]",     # 连接被重置 / 超时 / DNS 抖动 —— 瞬时，值得重试
+    "Blocked by egress/",   # 护栏判定依赖运行时状态，重试可能放行
+)
+
+
+def is_retryable_transport_failure(status, text) -> bool:
+    """判定一次**传输层失败**是否值得退避重试（与 is_transport_sentinel 配套）。
+
+    只在 is_transport_sentinel(...) 为 True 时有意义。判据：
+      1. status > 0（拿到了服务端字节）⇒ False，不该走到这里；
+      2. 命中 _RETRYABLE_SENTINEL_PREFIXES ⇒ True（瞬时故障）；
+      3. 命中其它 "[REQUEST-" 前缀（DEDUPLICATED / BREAKER / BUDGET / KILLSWITCH）
+         ⇒ False —— 控制面决策，重试必然同样失败；
+      4. 其余（status<=0 但正文空/非哨兵）⇒ True，保守重试。
+    """
+    try:
+        if int(status) > 0:
+            return False
+    except (TypeError, ValueError):
+        pass
+    body = str(text or "").lstrip()
+    for prefix in _RETRYABLE_SENTINEL_PREFIXES:
+        if body.startswith(prefix):
+            return True
+    for prefix in _TRANSPORT_SENTINEL_PREFIXES:
+        if body.startswith(prefix):
+            # 非白名单的哨兵 = 控制面决策（去重/熔断/预算/急停），立即放弃
+            return False
+    return True
+
+
+def is_server_output(status, text) -> bool:
+    """判定 `(status, text)` 是否为**服务端真实响应**（可作为漏洞证据的来源）。
+
+    判据（纵深防御的第一层，只认"服务端自己吐出来的字节"）：
+      1. status 必须是可解析的正整数（传输层失败一律是 0）；
+      2. 正文非空；
+      3. 正文不是传输层哨兵 / 护栏降级串（见 _TRANSPORT_SENTINEL_PREFIXES）。
+
+    返回 False **不代表**目标不可打——只代表本次没有可用的服务端输出证据，
+    引擎应跳过该 payload 或转走 OOB / 时间盲注等其它证据通道。
+    """
+    if is_transport_sentinel(status, text):
+        return False
+    return bool(str(text or "").lstrip())
+
 
 def build_curl_command(url: str, method: str = "GET", data=None, headers: Optional[Dict] = None) -> str:
     """P2-5: 生成可执行的 curl 复现命令（供各引擎 findings 使用）。"""
@@ -181,6 +270,88 @@ def attach_oob_evidence(finding: Dict) -> Dict:
     return f
 
 
+#: chain_info.http_status 的取值键序：与 core/baseline.py::_STATUS_KEYS 同口径
+#: （status 优先，兼容 http_status / status_code），并补 http_code —— 导入型
+#: finding 可能带该键（全仓目前只有 ai/burp.py 的日志串用它）；不凭空造键名。
+_CHAIN_STATUS_KEYS = ("status", "http_status", "status_code", "http_code")
+
+#: evidence 里的「响应片段」形态：引擎把服务端字节贴进证据时才会出现。
+#: R16 实证："[context=body] <pre>1 row: id=<script>alert(1)</script></pre>"
+_RESPONSE_FRAGMENT_RE = re.compile(
+    r"context\s*=\s*[A-Za-z_-]+|<pre\b|<script\b|</script>|<\?php|\{\{.*?\}\}", re.I
+)
+
+#: 引擎自证类布尔字段（键名均真实存在于引擎产出：web_injection_engines.py:899-944、
+#: web_file_engines.py:311）。为 True 即代表引擎已用差分/反射/时间盲注自证过。
+_ECHO_VERIFIED_FLAGS = (
+    "ab_verified",
+    "reflection_verified",
+    "time_based",
+    "digit_skeleton_verified",
+    "lfi_verified",
+)
+
+#: 旧判据（向后兼容，不许删）：中文/英文关键词分支
+_ECHO_KEYWORD_RE = re.compile(r"反射|回显|reflect|echo|状态码|差异", re.I)
+
+
+def _chain_http_status(finding: Dict) -> Optional[int]:
+    """多键取 HTTP 状态码：按 `_CHAIN_STATUS_KEYS` 顺序取首个**非空**值。
+
+    与旧实现 `f.get("status") or f.get("http_status")` 语义一致（`0` 是有效状态，
+    不能被 `or` 链吞成 None），只是把键面扩到 `status_code` / `http_code`。
+    """
+    f = finding if isinstance(finding, dict) else {}
+    for key in _CHAIN_STATUS_KEYS:
+        value = f.get(key)
+        if value is None or value == "":
+            continue
+        return value
+    return None
+
+
+def _evidence_echo_signal(finding: Dict) -> bool:
+    """正向判定 finding 是否**真的**带回了回显/差分证据（纯函数，只读入参）。
+
+    三支判据，任一成立即为 True：
+
+      1. 结构化技术字段（引擎自证，最可信）：`diff_ratio` 为数值且 != 0、
+         `ab_verified` / `reflection_verified` / `time_based` /
+         `digit_skeleton_verified` / `lfi_verified` 为 True、`sql_error_phrases` 非空；
+      2. evidence 里出现响应片段形态（`context=body` / `<pre>` / `<script>` …）——
+         引擎把服务端字节贴进证据，本身就是回显凭据；
+      3. evidence 含旧的文本关键词（反射/回显/reflect/echo/状态码/差异）——
+         向后兼容分支，不得删除。
+
+    只有「什么技术凭据都没有、evidence 又是普通叙述」时才返回 False：下游
+    `phases_verify._downgrade_unconfirmed_verdict` 依赖 False 来降级，因此本函数
+    **不许**退化成恒 True。
+    """
+    f = finding if isinstance(finding, dict) else {}
+    evidence = str(f.get("evidence", "") or "")
+    if _ECHO_KEYWORD_RE.search(evidence):
+        return True
+    if _RESPONSE_FRAGMENT_RE.search(evidence):
+        return True
+    ratio = f.get("diff_ratio")
+    if ratio is not None and not isinstance(ratio, bool):
+        try:
+            if float(ratio) != 0.0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    for flag in _ECHO_VERIFIED_FLAGS:
+        if f.get(flag) is True:
+            return True
+    phrases = f.get("sql_error_phrases")
+    if isinstance(phrases, str):
+        if phrases.strip():
+            return True
+    elif isinstance(phrases, (list, tuple, set, frozenset)) and len(phrases) > 0:
+        return True
+    return False
+
+
 def annotate_chain_info(finding: Dict, url: str, param: str) -> Dict:
     """S2.1: 为 finding 附加结构化链信息（HTTP 状态/可控点/回显特征/可链性）。
 
@@ -188,16 +359,30 @@ def annotate_chain_info(finding: Dict, url: str, param: str) -> Dict:
       - SSRF -> 内网探测 / Redis 未授权
       - 文件上传 / LFI -> 可执行文件 -> RCE 链
     统一在 V100 orchestrator 的引擎结果后处理阶段调用，各引擎无需各自实现。
+    `echo_feature` 由 `_evidence_echo_signal` 正向判定（结构化技术凭据优先，旧的
+    文本关键词分支保留）；`http_status` 由 `_chain_http_status` 多键取值。
     """
     f = dict(finding or {})
     ftype = str(f.get("type", "")).lower()
-    evidence = str(f.get("evidence", "") or "")
-    status = f.get("status") or f.get("http_status")
+    status = _chain_http_status(f)
     chainable = any(
         k in ftype
         for k in ("ssrf", "ssr", "upload", "上传", "lfi", "文件包含", "cmdi", "rce", "命令执行")
     )
-    echo_feature = bool(re.search(r"反射|回显|reflect|echo|状态码|差异", evidence, re.I))
+    echo_feature = _evidence_echo_signal(f)
+    # 2026-10-21 R19 修复：phases_verify._technical_signal_present 读的是**顶层**
+    # echo_feature / has_response_diff，而本函数此前只把判定写进 chain_info ⇒
+    # 键位错配使带真实回显证据的 finding（如 Struts2 OGNL 数学回显）在 verify 阶段
+    # 被判「无技术信号」，落到未确认分支后蒸发。chain_info 结构保持不变。
+    f["echo_feature"] = bool(echo_feature)
+    ratio = f.get("diff_ratio")
+    if ratio is not None and not isinstance(ratio, bool):
+        try:
+            f["has_response_diff"] = float(ratio) != 0.0
+        except (TypeError, ValueError):
+            f["has_response_diff"] = False
+    else:
+        f["has_response_diff"] = bool(echo_feature)
     f["chain_info"] = {
         "http_status": status,
         "controllable_point": "param" if param else "unknown",
@@ -328,6 +513,18 @@ class BaseEngine(ABC):
         text = re.sub(r'\brandom=\d{10,}', '', text)
         return text
 
+    def is_server_output(self, status, text) -> bool:
+        """本次 `(status, text)` 是否为服务端真实输出（可作漏洞证据来源）。
+
+        2026-10-18：注入类引擎的 evidence **必须**来自本次请求的响应体，
+        且该响应体必须是服务端真实吐出的字节——仅凭"请求发出去了 / 目标可连 /
+        返回 200"不得判定注入成立。传输层失败、去重、熔断、预算与护栏拦截
+        都返回 status=0 + 哨兵串，那些串里含 127.0.0.1 / localhost 等 token，
+        历史上被直接当成"响应内容"写进了 finding 的 evidence（反射型自证误报）。
+        委托到模块级 is_server_output，各引擎统一口径。
+        """
+        return is_server_output(status, text)
+
     def strip_payload_reflection(self, text: str, *payloads: str) -> str:
         """移除响应中被回显的 payload 本身（原文/URL编码形态）。
 
@@ -383,6 +580,18 @@ class BaseEngine(ABC):
 
         normal_status, normal_text = normal_resp[0], normal_resp[1]
         attack_status, attack_text = attack_resp[0], attack_resp[1]
+
+        # 2026-10-18（纵深防御第二层）：**任一侧是框架控制面哨兵 ⇒ 判无差异**。
+        # 上游引擎只做了 `status in (0,429)` 之类的单侧过滤，而哨兵正文
+        # （"[REQUEST-DEDUPLICATED] 与近期请求完全相同，已跳过" 等 36~44 字节）
+        # 与真实响应天然长度/词集合悬殊 ⇒ 一旦任一侧落到这里，比对只会得出
+        # "响应长度异常变化 100%"，把**传输层失败**包装成"疑似注入"。
+        # 这里只判定"没有可比的真实服务端输出"，不触碰任何阈值/判定口径，
+        # 因此不会放宽任何真实漏洞的判定（两侧都是真实响应时行为完全不变）。
+        if is_transport_sentinel(normal_status, normal_text):
+            return False, 0.0
+        if is_transport_sentinel(attack_status, attack_text):
+            return False, 0.0
 
         # 2026-09-21（坏基线修复，纵深防御）：**基线为空/缺失时绝不产出 diff**。
         # 原实现只在 normal_status==200 时兜底，非 200 的空基线会算出
@@ -972,7 +1181,7 @@ class BaseEngine(ABC):
                         'parameter': param,
                         'payload': bypass_payload,
                         'type': f'{self.name.upper()}-WAF绕过({waf_type})',
-                        'ai_verdict': '高（WAF绕过）',
+                        'engine_confidence': '高（WAF绕过）',
                         'confidence': 'high',
                         'evidence': f'WAF ({waf_type}) 被绕过',
                         'waf_bypass': True
@@ -1029,7 +1238,7 @@ class BaseEngine(ABC):
                             'parameter': param,
                             'payload': local_payload,
                             'type': f'{self.name.upper()}-WAF绕过({waf_type})',
-                            'ai_verdict': '中（本地规则变异）',
+                            'engine_confidence': '中（本地规则变异）',
                             'confidence': 'medium',
                             'evidence': f'WAF ({waf_type}) 被本地规则变异绕过',
                             'waf_bypass': True,
@@ -1094,7 +1303,7 @@ class BaseEngine(ABC):
                         'parameter': param,
                         'payload': ai_payload,
                         'type': f'{self.name.upper()}-AI WAF绕过({waf_type})',
-                        'ai_verdict': '高（AI动态绕过）',
+                        'engine_confidence': '高（AI动态绕过）',
                         'confidence': 'high',
                         'evidence': f'WAF ({waf_type}) 被 AI 生成 Payload 绕过',
                         'waf_bypass': True,
@@ -1350,8 +1559,40 @@ class BaseEngine(ABC):
         parsed_query: str,
         session
     ) -> bool:
+        """参数级预探测。**本函数是刻意 fail-open 的，不是门禁。**
+
+        返回值语义：True ⇒ 继续全量检测。**当前实现无论如何都返回 True。**
+
+        ⚠️ 2026-10-12 结论 —— 「恒真」是**故意的**，不要把它改成会跳过：
+
+        调用方 `web_injection_engines.py:514` 写的是
+            `if not await self.probe_param(...): return None`
+        看上去像一道「无响应特征就跳过」的快门禁，而本函数（自 v0.1.0 首提交
+        `040ef8e` 起，见 `git log -L 1346,1367:src/vulnclaw/engines/base.py`）
+        无条件 `return True` ⇒ 该快门禁从未生效。
+
+        但**让它生效才是引入缺陷**：唯一的判据是 `len(text) > 100`（响应体大小），
+        它与「参数是否可注入」没有因果关系 —— 任何返回短响应体的接口
+        （`{"id":1}` / `OK` / 空数组）都可能完全可注入。基于它返回 False 会凭空
+        制造漏报，且是最恶性的一种：**「我们自己决定不测」被记成「目标没有漏洞」**。
+        本项目的 SQLi 漏报事故正是这一族的原形，见
+        `docs/records/incidents/2026-09-19-n2-5xx-retry-sqli-miss.md`。
+        恒 True 是**检测最彻底**的一侧：全量 payload 一律照跑。
+
+        ⇒ 定性：**坏掉的是判据，不是门。** 真正的快失败门禁在同一调用点下方
+        `web_injection_engines.py:528-543` 的 `sqli_fast_fail`：它用 error-based /
+        boolean-based / time-based 三类信号判定，且不稳定响应（0/429/5xx）既不当作
+        信号也不当作否定依据。本函数不参与过滤。
+
+        保留本函数与这 3 次探针请求，是为了不动冻结的引擎壳 API 与既有调用点
+        （只读调用点、不新增过滤）。若将来要省掉这 3 次请求，正确做法是**删掉调用点
+        的 `if` 分支**让恒真显式化，而不是让它开始返回 False。
+
+        顺带清理（纯整形，不改行为）：原实现有一行孤立表达式 `settings.timeout`
+        （取值即丢弃、无副作用），以及 `except` 分支里那句误导性的
+        `"suppressed exception (engine audit)"` 文案（它让人以为异常被审计，其实没有）。
+        """
         test_payloads = ["'", '"', "1'", '1"', "test"]
-        settings.timeout
 
         for probe in test_payloads[:3]:
             try:
@@ -1359,11 +1600,12 @@ class BaseEngine(ABC):
                 resp = await async_get(test_url, session=session, timeout=5, no_retry=True)
                 if resp is None:
                     continue
-                text = resp[1]
-                if len(text) > 100:
+                # 提前退出只为省掉剩余探针请求；返回值与走完整个循环完全相同（都是 True）。
+                # 保留它以免改变对目标的请求次数（原实现就是 1~3 次可变）。
+                if len(resp[1]) > 100:
                     return True
-            except Exception:  # noqa: BLE001
-                logger.debug("suppressed exception (engine audit)")
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"probe_param 探针异常（忽略，判定仍为 fail-open）: {e}")
         return True
 
     def obfuscate_payloads(
