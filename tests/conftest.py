@@ -245,3 +245,29 @@ def _reset_oob_globals():
         yield
     finally:
         _reset()
+
+
+
+# 11. 每个用例清理 HTTP 去重缓存（2026-10-25）。
+#     为什么：core/utils.py:1538 的 _DEDUP_SEEN 是**模块级全局字典**，
+#     记录 TTL 内已发过的 (method,url,body,cookie)。它按设计是进程级缓存，
+#     但测试之间共享它会制造跨用例污染：前一个用例发过某个 URL，
+#     后一个用例断言「这个 URL 应该没被去重过」就会红。
+#     实证：test_endpoint_discovery_dedup 单跑 4 passed，全量跑 1 failed。
+#     与 _reset_oob_globals 同一类修法（模块级可变状态必须在用例间复位）。
+#     只清这一个字典，不动 http_dedup_enabled 等配置项（那是 monkeypatch 的职责）。
+@pytest.fixture(autouse=True)
+def _reset_http_dedup_cache():
+    def _clr():
+        try:
+            from vulnclaw.core import utils as _u
+            _seen = getattr(_u, "_DEDUP_SEEN", None)
+            if isinstance(_seen, dict):
+                _seen.clear()
+        except Exception:  # noqa: BLE001 - 复位失败不得阻断用例
+            pass
+    _clr()
+    try:
+        yield
+    finally:
+        _clr()
