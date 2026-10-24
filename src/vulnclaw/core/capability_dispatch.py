@@ -255,6 +255,46 @@ class DispatchOutcome:
                 f"trace={self.trace!r}, skipped={self.skipped!r})")
 
 
+def _shadow_record_candidates(capability: str, order: List[str],
+                              skipped: Dict[str, str], explicit: Optional[str]) -> None:
+    """ToolSelector 影子模式（2026-10-25）：**只记录，不决策**。
+
+    背景（双模型讨论结论，见 docs/design/TOOLCHAIN_SELECTION_AND_REA_BORROW.md）：
+    某能力下有多个工具时，"该选哪个/选几个"目前完全由 ordered_candidates 的静态
+    优先级决定，没有任何数据能回答"这个选择对不对"。
+
+    影子模式的作用：把**每次实际发生的候选排序**落进任务账本（task_events.jsonl），
+    带 detail.selector="static_v1" + 候选顺序 + 被跳过原因。
+    这样跑若干轮后可以离线对比：
+      - 若某工具从没被选中过 → 它是死配置（或优先级配错了）
+      - 若每次都只用到第一个 → 说明后面的工具是纯冗余
+      - 若 skipped 里出现大量 no_handler → 声明与接线脱节
+
+    **绝对不改变 dispatch 的行为**：不拦截、不重排、不影响返回值。
+    任何异常一律吞掉（账本永不阻断主流程）。
+
+    升级路径：等有了选择判据（目标特征/耗时/证据互补），把这里换成真正的
+    ToolSelector 决策，并让 detail.selector 带上版本号便于 A/B 对比。
+    """
+    try:
+        from vulnclaw.core.task_ledger import ledger_emit
+        ledger_emit(
+            "tool_candidates",
+            task_id=None,
+            source="capability_dispatch",
+            detail={
+                "capability": str(capability),
+                "selector": "static_v1",
+                "explicit": explicit or "",
+                "order": list(order)[:8],
+                "n_candidates": len(order),
+                "skipped": dict(list((skipped or {}).items())[:8]),
+            },
+        )
+    except Exception:  # noqa: BLE001 - 账本不得影响派发
+        pass
+
+
 async def dispatch(
     capability: str,
     *,
@@ -286,6 +326,7 @@ async def dispatch(
     order, skipped = ordered_candidates(
         capability, explicit=explicit, require_handler=require_handler,
         handler_probe=handler_probe)
+    _shadow_record_candidates(capability, order, skipped, explicit)
     trace: List[Tuple[str, bool, str]] = []
 
     for name in order:

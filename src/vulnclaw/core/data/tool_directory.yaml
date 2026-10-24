@@ -21,26 +21,50 @@ defaults:
 tools:
   nuclei:
     capability: template_scan
+    evidence_shape: "template_hits[]"
+    when_to_use: "需要已知 CVE/配置类模板匹配"
+    limitations: "模板未跑完 != 无漏洞"
+    side_effect: read
     ver: "3.3.8"
     danger: guarded
   subfinder:
     capability: subdomain_enum
+    evidence_shape: "subdomains[]"
+    when_to_use: "目标是域名而非已知 IP"
+    limitations: "泛解析会产生大量假子域"
+    side_effect: read
     ver: "2.6.6"
     danger: safe
   httpx:
     capability: liveness
+    evidence_shape: "alive_hosts[]"
+    when_to_use: "需要快速判定目标是否可达"
+    limitations: "只判存活不判业务"
+    side_effect: read
     ver: "1.6.9"
     danger: safe
   interactsh-client:
     capability: oob
+    evidence_shape: "callback_events[]"
+    when_to_use: "需要带外确认盲注/SSRF/RCE"
+    limitations: "出站被封时恒无回调（!= 无漏洞）"
+    side_effect: read
     ver: "1.1.10"
     danger: safe
   ffuf:
     capability: dir_brute
+    evidence_shape: "paths[]"
+    when_to_use: "需要发现隐藏路径"
+    limitations: "泛命中站点会产生大量 200 噪声"
+    side_effect: read
     ver: "2.1.0"
     danger: guarded
   trivy:
     capability: sast
+    evidence_shape: "code_findings[]"
+    when_to_use: "有源码且允许静态分析"
+    limitations: "无源码或语言不支持时不可用"
+    side_effect: read
     # 见 docs/records/incidents/2026-09-18-trivy-version-no-binary.md —— 下载条目原写
     # ver=0.59.1：该 tag **只发布源码包、无二进制资产**（实测 releases/expanded_assets/
     # v0.59.1 仅返回 archive/refs/tags/*）⇒ 下载恒定 404、二进制长期缺失（--probe 报
@@ -50,6 +74,10 @@ tools:
     danger: safe
   gitleaks:
     capability: secret_scan
+    evidence_shape: "secrets[]"
+    when_to_use: "仓库/备份文件里可能有硬编码凭证"
+    limitations: "高熵字符串误报多"
+    side_effect: read
     danger: safe
   # 2026-10-15 移除 waybackurls / waybackrobots / gospider / fff / commix —— 见
   # _runtime_cache/verify/acc/TOOLS_10_GAP.md §4-§7、§9 的逐项实测裁决：
@@ -68,15 +96,27 @@ tools:
   #                      已做独立 OOB 确认 ⇒ 该 cross_check 属结构性不可得。
   gau:
     capability: endpoint_discovery
+    evidence_shape: "urls[]"
+    when_to_use: "需要扩充 URL 池供后续探测"
+    limitations: "JS 渲染站需 katana 才拿得到"
+    side_effect: read
     danger: safe
   katana:
     capability: endpoint_discovery
+    evidence_shape: "urls[]"
+    when_to_use: "需要扩充 URL 池供后续探测"
+    limitations: "JS 渲染站需 katana 才拿得到"
+    side_effect: read
     danger: safe
   sqlmap:
     capability: sqli_deep
     danger: guarded
   nmap:
     capability: port_scan
+    evidence_shape: "open_ports[]"
+    when_to_use: "需要端口清单时；有明确 host 且允许主动连接"
+    limitations: "被防火墙过滤时无结果 != 无端口"
+    side_effect: read
     danger: guarded
   # ---- 描述性条目（允许缺失；缺失只影响对应增强，能力解析自动跳过）----
   # 2026-09-17 移除 assetfinder：subfinder 覆盖度是它的 3-5 倍（同一 tomnomnom 生态，
@@ -91,9 +131,17 @@ tools:
   # 用的 UA 特征串，与"本平台使用哪些工具"无关，保持不变（同 gobuster/dirbuster 处置）。
   naabu:
     capability: port_scan
+    evidence_shape: "open_ports[]"
+    when_to_use: "需要端口清单时；有明确 host 且允许主动连接"
+    limitations: "被防火墙过滤时无结果 != 无端口"
+    side_effect: read
     danger: guarded
   nikto:
     capability: web_probe
+    evidence_shape: "http_meta{status,server,title}"
+    when_to_use: "需要基础指纹与存活判定"
+    limitations: "只反映单次响应，不含渲染后 DOM"
+    side_effect: read
     danger: safe
   # 2026-09-17 移除 gobuster / dirbuster：二者在本项目**零调用**（仅声明），
   # 且 ffuf 更快、结果可直接 JSON 化（gobuster 需解析文本；dirbuster 是 Java GUI，
@@ -102,9 +150,17 @@ tools:
   # 与"本平台使用哪些工具"无关，故不随本次移除而删。
   curl:
     capability: web_probe
+    evidence_shape: "http_meta{status,server,title}"
+    when_to_use: "需要基础指纹与存活判定"
+    limitations: "只反映单次响应，不含渲染后 DOM"
+    side_effect: read
     danger: safe
   EHole:
     capability: fingerprint
+    evidence_shape: "tech_stack[]"
+    when_to_use: "需要判断语言/框架以选后续策略"
+    limitations: "同名组件不同版本可能误判"
+    side_effect: read
     danger: safe
   # ---- 2026-09-17 补录：以下三个此前"有实无名"（确实在跑，但不在本治理目录里）----
   dalfox:
@@ -116,17 +172,29 @@ tools:
     # 此前唯独缺本目录的声明 —— 本次补齐，让"在跑的工具"与"受管清单"一致。
   semgrep:
     capability: sast
+    evidence_shape: "code_findings[]"
+    when_to_use: "有源码且允许静态分析"
+    limitations: "无源码或语言不支持时不可用"
+    side_effect: read
     danger: safe
     # pip 安装（非 thirdparty 二进制）：get_tool_path 找不到时回退裸名 "semgrep" 走 PATH。
     # 由 code/engines/semgrep_adapter.py 直接 create_subprocess_exec 调用，**不经 run_tool**。
   codeql:
     capability: sast
+    evidence_shape: "code_findings[]"
+    when_to_use: "有源码且允许静态分析"
+    limitations: "无源码或语言不支持时不可用"
+    side_effect: read
     danger: guarded
     # GitHub CodeQL CLI（database create → analyze → SARIF 解析），
     # 由 code/engines/codeql_adapter.py 直接调用，**不经 run_tool**。
     # danger=guarded：会落盘构建数据库，属重操作。
   slither:
     capability: sast
+    evidence_shape: "code_findings[]"
+    when_to_use: "有源码且允许静态分析"
+    limitations: "无源码或语言不支持时不可用"
+    side_effect: read
     danger: safe
     # pip 安装 slither-analyzer；由 code/engines/slither_adapter.py 使用项目 venv 的
     # `python -m slither` 直调，**不经 run_tool**。编译器仅选择 solc-select 本地已有
@@ -142,6 +210,10 @@ tools:
   # 现状：既无二进制/脚本、也无调用点，属"纸面声明"→ 按治理纪律移除（而非留空壳）。
   rustscan:
     capability: port_scan
+    evidence_shape: "open_ports[]"
+    when_to_use: "需要端口清单时；有明确 host 且允许主动连接"
+    limitations: "被防火墙过滤时无结果 != 无端口"
+    side_effect: read
     danger: guarded
     ver: "2.4.1"          # 实测 `rustscan --version` -> rustscan 2.4.1
     # 实测路径 thirdparty/rustscan.exe。Rust 实现，全端口扫描显著快于 naabu，
@@ -153,6 +225,10 @@ tools:
   #   ⚠️ 这属于"未声明"而非"未集成"——与第三批补录同一形状。
   fscan:
     capability: port_scan
+    evidence_shape: "open_ports[]"
+    when_to_use: "需要端口清单时；有明确 host 且允许主动连接"
+    limitations: "被防火墙过滤时无结果 != 无端口"
+    side_effect: read
     danger: guarded
     ver: "2.2.0"          # 实测 `fscan.exe -help` -> `Fscan 2.2.0 (bf036fd 2026-07-10T05:57:56Z)`
     # 实测路径 thirdparty/fscan.exe。**双用途**：既能做只读发现（开放端口 +
@@ -165,11 +241,19 @@ tools:
     #   生产接线：`modules/recon.py` 的 `_PORT_BACKENDS` / `_scan_with` / `scan_services()`。
   rad:
     capability: endpoint_discovery
+    evidence_shape: "urls[]"
+    when_to_use: "需要扩充 URL 池供后续探测"
+    limitations: "JS 渲染站需 katana 才拿得到"
+    side_effect: read
     danger: safe
     ver: "1.0"            # 启动 banner 自报 `[Rad 1.0/25e1cc18] Build: [2022-11-04]`
     # 实测路径 thirdparty/rad.exe。爬虫，与 katana 互补（rad 对 SPA/JS 路由更强）。
   amass:
     capability: subdomain_enum
+    evidence_shape: "subdomains[]"
+    when_to_use: "目标是域名而非已知 IP"
+    limitations: "泛解析会产生大量假子域"
+    side_effect: read
     danger: guarded
     ver: "4.2.0"          # 实测 `amass -version` -> v4.2.0
     # 实测路径 go/bin/amass.EXE（Go 全局安装，不在 thirdparty）。
@@ -195,11 +279,19 @@ tools:
   #    robots 历史提取），不是可相互替代的能力实现，塞进候选链会污染能力语义。
   anew:
     capability: endpoint_discovery
+    evidence_shape: "urls[]"
+    when_to_use: "需要扩充 URL 池供后续探测"
+    limitations: "JS 渲染站需 katana 才拿得到"
+    side_effect: read
     danger: safe
     ver: "0.1.1"          # 与 core/utils.py::_TOOLS 下载条目一致（本例为下载安装）
     # 实测可用（thirdparty/anew.exe）。用途：URL 追加去重（recon._dedup_with_anew）。
   cdncheck:
     capability: fingerprint
+    evidence_shape: "tech_stack[]"
+    when_to_use: "需要判断语言/框架以选后续策略"
+    limitations: "同名组件不同版本可能误判"
+    side_effect: read
     danger: safe
     ver: "1.3.1"          # 与 core/utils.py::_TOOLS 下载条目一致（本例为下载安装）
     # 实测可用（thirdparty/cdncheck.exe）。用途：CDN/WAF 识别（recon._detect_cdn）。
@@ -211,6 +303,10 @@ tools:
   #   该做的事 ⇒ 能力错配 + 冗余，二者留一取 ffuf（实测可用）。
   unfurl:
     capability: endpoint_discovery
+    evidence_shape: "urls[]"
+    when_to_use: "需要扩充 URL 池供后续探测"
+    limitations: "JS 渲染站需 katana 才拿得到"
+    side_effect: read
     danger: safe
     ver: "0.4.3"          # 与 core/utils.py::_TOOLS 下载条目一致（本例为下载安装）
     # 实测可用（thirdparty/unfurl.exe）。用途：URL 各部位解析统计（recon._unfurl_stats）。
