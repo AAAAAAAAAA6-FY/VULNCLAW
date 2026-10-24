@@ -28,6 +28,18 @@ from vulnclaw.deepsec.sqlmap_wrapper import SQLMapWrapper
 from vulnclaw.ai.v100.smart_queue import is_protected_task
 from vulnclaw.core.http_client import url_in_scope, parse_scope
 
+# 2026-10-24 阶段1建账本：执行边界打点。唯一入口 ledger_emit（emit 永不 raise，
+# 账本故障不影响扫描主流程），事件落盘 _runtime_cache/ledger/task_events.jsonl。
+from vulnclaw.core.task_ledger import ledger_emit
+
+
+def _tid(task: Any):
+    """从任务 dict 提取 task_id；缺失时显式返回 None（账本记 NO_TASK_ID，不编造 id）。"""
+    try:
+        return task.get("task_id") or None
+    except Exception:  # noqa: BLE001 - 取 id 失败不得影响执行主流程
+        return None
+
 # ============================================================
 # 异常归因：引擎自身 bug 不得记到 LLM 供应商头上
 # ============================================================
@@ -1256,6 +1268,11 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
         raise
     except asyncio.TimeoutError:
         self._sticky_mark_failed(task)
+        # 2026-10-24 账本：任务级超时 = 任务没跑完（此处持有真实 task_id 形参）。
+        ledger_emit("failed", task_id=task_id, engine=task.get("engine") or task.get("type"),
+                    target=task.get("url") or task.get("target"), param=task.get("param"),
+                    source="phases_executor",
+                    detail={"kind": "task_timeout", "timeout_s": round(timeout, 1)})
         logger.warning(
             f"   [timeout] 任务执行超时 ({timeout:.0f}s), 判失败出队(不重试): "
             f"{task.get('engine', 'unknown')}/{task.get('param', '')}"
@@ -1266,6 +1283,11 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
         return None
     except Exception as e:  # noqa: BLE001
         self._sticky_mark_failed(task)
+        # 2026-10-24 账本：任务级异常（原实现只打 warning，账本查无此事）。
+        ledger_emit("failed", task_id=task_id, engine=task.get("engine") or task.get("type"),
+                    target=task.get("url") or task.get("target"), param=task.get("param"),
+                    source="phases_executor",
+                    detail={"kind": "task_error", "error": str(e)[:200]})
         logger.warning(f"   [error] 任务异常: {task.get('engine', 'unknown')}/{task.get('param', '')} - {e}")
         if hasattr(self.task_queue, 'complete_task'):
             await self.task_queue.complete_task(task_id, success=False)
@@ -1298,6 +1320,11 @@ async def _execute_task(self, task: Dict) -> Optional[Dict]:
         return None
     else:
         logger.warning("Unknown task type: %s", task_type)
+        # 2026-10-24 账本：任务类型不识别，任务从未执行。
+        ledger_emit("skipped", task_id=_tid(task), engine=task_type,
+                    target=task.get("url") or task.get("target"), param=task.get("param"),
+                    source="phases_executor",
+                    detail={"reason": "unknown_task_type", "kind": "dispatch"})
         return None
 
 
@@ -1478,8 +1505,17 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
             logger.error(
                 "   [bundle] 任务缺 engines 键，判定未执行（不是'无漏洞'）: %s", str(task)[:200],
             )
+            # 2026-10-24 账本：失败被降级为空的直接现场（原实现只打 logger.error）。
+            ledger_emit("skipped", task_id=_tid(task), engine="bundle",
+                        target=task.get("url") or task.get("target"), param=task.get("param"),
+                        source="phases_executor",
+                        detail={"reason": "missing_engines", "kind": "bundle"})
         else:
             logger.warning("   [bundle] 白名单裁剪后引擎为空，任务未执行: %s", task.get("type"))
+            ledger_emit("skipped", task_id=_tid(task), engine="bundle",
+                        target=task.get("url") or task.get("target"), param=task.get("param"),
+                        source="phases_executor",
+                        detail={"reason": "whitelist_emptied", "kind": "bundle"})
         return None
 
     # 见 docs/records/incidents/2026-09-19-bundle-semaphore-global-limit.md —— 原实现硬编码 2 **且缓存到实例** ⇒ 从"每 bundle 限 2"变成"全扫描限 2"，实测 526 个子协程卡在下方信号量获取处一行、队列推进仅约 3 任务/分钟。现改为可配置（`BUNDLE_ENGINE_CONCURRENCY`，默认 4），保持"全局闸门"语义；HTTP 仍受 RPS 全局限流二次约束。
@@ -1515,6 +1551,12 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
                 engine_name,
                 _per_engine,
             )
+            # 2026-10-24 账本：单引擎子超时此前只留 warning，账本里查无此事。
+            ledger_emit("skipped", task_id=_tid(task), engine=engine_name,
+                        target=task.get("url") or task.get("target"), param=task.get("param"),
+                        source="phases_executor",
+                        detail={"reason": "engine_timeout", "kind": "bundle",
+                                "per_engine_s": round(_per_engine, 1)})
             return None
         except asyncio.CancelledError:
             raise
@@ -1524,6 +1566,11 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
                 engine_name,
                 exc,
             )
+            ledger_emit("skipped", task_id=_tid(task), engine=engine_name,
+                        target=task.get("url") or task.get("target"), param=task.get("param"),
+                        source="phases_executor",
+                        detail={"reason": "engine_error", "kind": "bundle",
+                                "error": str(exc)[:200]})
             return None
 
     # 整改清单 item 3：外层取消（整扫中止/超时）时显式回收所有 _run_one 子协程，
@@ -1552,6 +1599,12 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
         if isinstance(result, dict)
     ]
     if not local_results:
+        # 2026-10-24 账本：所有引擎子结果都被超时/异常吞掉 ⇒ 该 bundle 判定从未发生。
+        ledger_emit("skipped", task_id=_tid(task), engine="bundle",
+                    target=task.get("url") or task.get("target"), param=task.get("param"),
+                    source="phases_executor",
+                    detail={"reason": "all_engines_failed", "kind": "bundle",
+                            "engines": [str(_e) for _e in engines]})
         return None
     # A4.3: 工具输出裁剪——每条 evidence 超阈值截断，防止 nuclei/ffuf 千行输出撑爆 LLM token
     _clip_max = int(settings.context_clip_max_chars)
@@ -1626,6 +1679,12 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
             bucket.setdefault(param_key, []).extend(bundle_results)
     except Exception as _be:  # noqa: BLE001
         logger.debug(f"   [ReActDive] 记录 bundle 结果失败（不影响扫描）: {_be}")
+    # 2026-10-24 账本：bundle 成功出结果（finished；engine 记首个，全列表在 detail.engines）。
+    ledger_emit("finished", task_id=_tid(task), engine=str(engines[0]) if engines else "bundle",
+                target=task.get("url") or task.get("target"), param=task.get("param"),
+                source="phases_executor",
+                detail={"kind": "bundle", "engines": [str(_e) for _e in engines],
+                        "results": len(bundle_results)})
     return {
         "type": "engine_bundle",
         "engine": engines,
@@ -1706,10 +1765,19 @@ async def _run_react_deep_dive(self):
             total_merged += self._merge_react_findings(report, param)
         except asyncio.TimeoutError:
             logger.warning(f"⏰ [ReActDive] 参数 {param} 深挖超时（{per_budget:.0f}s），跳过")
+            # 2026-10-24 账本：深挖超时（ReActDive 不属于任何任务，task_id=None 如实入账）。
+            ledger_emit("skipped", task_id=None, engine="react_dive",
+                        target=self.target, param=param, source="phases_executor",
+                        detail={"reason": "react_timeout", "kind": "react_dive",
+                                "budget_s": round(float(per_budget), 1)})
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"⚠️ [ReActDive] 参数 {param} 深挖异常: {exc}")
+            ledger_emit("skipped", task_id=None, engine="react_dive",
+                        target=self.target, param=param, source="phases_executor",
+                        detail={"reason": "react_error", "kind": "react_dive",
+                                "error": str(exc)[:200]})
     logger.info(f"🤖 [ReActDive] 深挖阶段完成：共合入 {total_merged} 个 finding")
 
 
@@ -2599,6 +2667,13 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
             results = []
             _fallback_used = True
             _pairs = _check_only_global_pairs(self)
+            if not _pairs:
+                # 2026-10-24 账本：check-only 引擎拿到 0 个可测 (url,param) ⇒ 全组被跳过
+                # （饥饿判据/无 query 端点等），该引擎本轮零产出但日志层只见 info 汇总。
+                ledger_emit("skipped", task_id=_tid(task), engine=engine_name,
+                            target=str(task.get("target", "")), param=None,
+                            source="phases_executor",
+                            detail={"kind": "check_only", "reason": "starved_no_pairs"})
             for _url, _param in _pairs:
                 _t0 = time.monotonic()
                 try:
@@ -2629,11 +2704,21 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                     self._record_engine_metric(
                         engine_name, time.monotonic() - _t0, hit=False, timeout=True
                     )
+                    # 2026-10-24 账本：check-only 兜底单参数超时（check() 只实现参数级范式，
+                    # 该参数未被测完 = 失败，不是"没问题"）。
+                    ledger_emit("failed", task_id=_tid(task), engine=engine_name,
+                                target=_url, param=_param, source="phases_executor",
+                                detail={"kind": "check_only", "reason": "check_timeout"})
                 except Exception as _e:  # noqa: BLE001 - 单参数失败不拖垮整批
                     self._record_engine_metric(
                         engine_name, time.monotonic() - _t0, hit=False, error=True
                     )
                     logger.debug(f"   ⚠️ check 兜底 {engine_name} {_param}@{_url} 失败: {_e}")
+                    # 2026-10-24 账本：check-only 兜底单参数异常。
+                    ledger_emit("failed", task_id=_tid(task), engine=engine_name,
+                                target=_url, param=_param, source="phases_executor",
+                                detail={"kind": "check_only", "reason": "check_error",
+                                        "error": str(_e)[:200]})
             if _pairs:
                 logger.info(
                     f"   🔎 check()-only 兜底 {engine_name}: {len(_pairs)} 个 (url,param) 对"
@@ -2729,6 +2814,10 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                 pass
     except Exception as e:  # noqa: BLE001
         self._record_engine_metric(engine_name, time.monotonic() - start, hit=False, error=True)
+        # 2026-10-24 账本：整批全局扫描异常（本路径该引擎本轮零产出）。
+        ledger_emit("failed", task_id=_tid(task), engine=engine_name,
+                    target=str(target), param=task.get("param"), source="phases_executor",
+                    detail={"kind": "global_scan", "error": str(e)[:200]})
         logger.warning(f"全局扫描 {engine_name} 失败: {e}")
         if _gc_ledger is not None:
             try:

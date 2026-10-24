@@ -1,0 +1,109 @@
+"""任务账本对账器守卫测试（阶段1 建账本）。
+
+被测：scripts/ledger_reconcile.py
+原则：全部用 tmp_path 合成事件序列，不碰真实账本。
+"""
+import json
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+
+from ledger_reconcile import reconcile  # noqa: E402
+
+
+def _write(tmp_path, events):
+    p = tmp_path / "task_events.jsonl"
+    with open(p, "w", encoding="utf-8") as f:
+        for e in events:
+            f.write(json.dumps(e, ensure_ascii=False) + "\n")
+    return str(p)
+
+
+def _ev(name, tid="t1", **kw):
+    d = {"ts": 1.0, "event": name, "task_id": tid}
+    d.update(kw)
+    return d
+
+
+def test_full_chain_passes(tmp_path):
+    """全链闭合：enqueued->dispatched->started->finished，且 landed 有下落。"""
+    p = _write(tmp_path, [
+        _ev("enqueued"),
+        _ev("dispatched"),
+        _ev("started"),
+        _ev("finished"),
+        _ev("landed"),
+        _ev("report_included"),
+    ])
+    ok, out = reconcile(p)
+    assert ok is True, out
+    assert "[PASS] I1" in out
+    assert "[PASS] I3" in out
+    assert "[PASS] I4" in out
+
+
+def test_missing_finished_fails_i3(tmp_path):
+    """started 有 2 条但 finished+failed 只 1 条 => I3 必须 FAIL。"""
+    p = _write(tmp_path, [
+        _ev("enqueued", "a"), _ev("enqueued", "b"),
+        _ev("dispatched", "a"), _ev("dispatched", "b"),
+        _ev("started", "a"), _ev("started", "b"),
+        _ev("finished", "a"),
+    ])
+    ok, out = reconcile(p)
+    assert ok is False
+    assert "[FAIL] I3" in out
+
+
+def test_dropped_mismatch_fails_i1(tmp_path):
+    """enqueued 3 条但只 dispatched 1 条且无 dropped/skipped => I1 FAIL。"""
+    p = _write(tmp_path, [
+        _ev("enqueued", "a"), _ev("enqueued", "b"), _ev("enqueued", "c"),
+        _ev("dispatched", "a"),
+    ])
+    ok, out = reconcile(p)
+    assert ok is False
+    assert "[FAIL] I1" in out
+
+
+def test_no_task_id_fails_i5(tmp_path):
+    """有事件没带 task_id => I5 报警。"""
+    p = _write(tmp_path, [
+        _ev("enqueued", "a"),
+        _ev("enqueued", None),
+    ])
+    ok, out = reconcile(p)
+    assert ok is False
+    assert "[FAIL] I5" in out
+
+
+def test_unknown_event_fails_i6(tmp_path):
+    """打错字的事件名 => I6 报警（否则事件静默丢失）。"""
+    p = _write(tmp_path, [
+        _ev("enqueued", "a"),
+        _ev("enqued_typo", "a"),
+    ])
+    ok, out = reconcile(p)
+    assert ok is False
+    assert "[FAIL] I6" in out
+
+
+def test_unwired_events_skip_not_fail(tmp_path):
+    """没接入 started 时 I2/I3 应 SKIP 而不是 FAIL（打点分批接入的现实）。"""
+    p = _write(tmp_path, [
+        _ev("enqueued", "a"), _ev("dispatched", "a"), _ev("finished", "a"),
+    ])
+    ok, out = reconcile(p)
+    assert "[SKIP] I3" in out
+    assert "[FAIL] I3" not in out
+
+
+def test_empty_ledger_passes(tmp_path):
+    """空账本不报错（扫描刚开始时）。"""
+    p = str(tmp_path / "nonexistent.jsonl")
+    ok, out = reconcile(p)
+    assert ok is True
+    assert "事件总数: 0" in out

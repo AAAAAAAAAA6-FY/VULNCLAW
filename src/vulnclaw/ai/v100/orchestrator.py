@@ -21,6 +21,8 @@ from vulnclaw.core.scanner import _load_engines
 from vulnclaw.core.oob_channel import reset_oob_breaker
 from vulnclaw.core.plugin_market import dispatch_plugin_event, dispatch_plugin_event_sync
 from vulnclaw.core.auth.session_manager import get_session_manager
+# 2026-10-24 阶段1建账本：落地/报告边界打点（ledger_emit 永不 raise，零控制流影响）
+from vulnclaw.core.task_ledger import ledger_emit
 from vulnclaw.ai.core import get_llm_client, get_memory
 from vulnclaw.ai.burp import get_burp_controller, get_burp_client
 from .rate_limiter import get_rate_limiter
@@ -1694,6 +1696,17 @@ class V100Orchestrator(FindingEvidenceMixin):
             finding.setdefault("source", source)
         # 2026-09-20：入库前统一还原"注入后的 URL"（收口点，详见 _restore_finding_url）
         self._restore_finding_url(finding)
+        try:
+            ledger_emit("landed", task_id=None, kind="finding",
+                        engine=finding.get("engine") or finding.get("source"),
+                        target=str(finding.get("url") or ""),
+                        param=str(finding.get("parameter") or ""),
+                        source=str(finding.get("source") or ""),
+                        detail={"severity": finding.get("severity"),
+                                "original_severity": finding.get("original_severity"),
+                                "type": str(finding.get("type") or "")[:80]})
+        except Exception:  # noqa: BLE001 - 账本不得拖垮主流程
+            pass
         # 第2点：已知负样本端点拦截（2026-09-06）。命中 negative_endpoints 的 url
         # 在落库前判误报丢弃，避免 /safe 类已知安全端点污染报告（验证层补拦截）。
         # 2026-10-20 修两个缺陷：①旧判定是**子串**（/safe 误伤 /safety、/safe-mode、/unsafe、
@@ -1711,6 +1724,15 @@ class V100Orchestrator(FindingEvidenceMixin):
                 logger.warning(f"   ⚠️ [负样本异常] 强证据命中负样本端点：{finding.get('type')} sev={finding.get('severity')} @ {finding.get('url')} ⇒ 保留并标记待复核")
             else:
                 logger.info(f"   [负样本] {finding.get('type')} @ {finding.get('url')} 命中负样本端点（弱证据），丢弃")
+                try:
+                    ledger_emit("dropped", task_id=None, kind="finding",
+                                engine=finding.get("engine") or finding.get("source"),
+                                target=str(finding.get("url") or ""),
+                                param=str(finding.get("parameter") or ""),
+                                detail={"reason": "negative_endpoint",
+                                        "type": str(finding.get("type") or "")[:80]})
+                except Exception:  # noqa: BLE001
+                    pass
                 try:
                     self._funnel_bump("dropped", 1, "negative_endpoint")
                 except Exception:  # noqa: BLE001 - 记账绝不阻断扫描
@@ -1744,12 +1766,31 @@ class V100Orchestrator(FindingEvidenceMixin):
                     except Exception:  # noqa: BLE001
                         pass
                     try:
+                        ledger_emit("dropped", task_id=None, kind="finding",
+                                    engine=finding.get("engine") or finding.get("source"),
+                                    target=str(finding.get("url") or ""),
+                                    param=str(finding.get("parameter") or ""),
+                                    detail={"reason": "dedup_evidence_identical",
+                                            "type": str(finding.get("type") or "")[:80]})
+                    except Exception:  # noqa: BLE001
+                        pass
+                    try:
                         self._funnel_bump("dedup_dropped", 1, "evidence_identical")
                     except Exception:  # noqa: BLE001
                         pass
                     return
         # 键口径统一走 `finding_dedup_key`（唯一真源，2026-10-08 修缺陷 B）
         key = finding_dedup_key(finding)
+        if key in self._finding_keys:
+            try:
+                ledger_emit("dropped", task_id=None, kind="finding",
+                            engine=finding.get("engine") or finding.get("source"),
+                            target=str(finding.get("url") or ""),
+                            param=str(finding.get("parameter") or ""),
+                            detail={"reason": "dedup_key",
+                                    "type": str(finding.get("type") or "")[:80]})
+            except Exception:  # noqa: BLE001
+                pass
         if key not in self._finding_keys:
             self._finding_keys.add(key)
             # 轨道2 2.1/2.2: 统一后处理（复现信息 + 双源确认标记），避免逐引擎改造

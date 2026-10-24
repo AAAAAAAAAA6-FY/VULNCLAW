@@ -15,6 +15,28 @@ from vulnclaw.modules.vuln_scanner import get_interactsh_poll
 from vulnclaw.core.exploit_verify import SafeExploit, safe_verify_vulnerability
 from vulnclaw.ai.v100.evidence_pack import build_evidence_pack, _probe_summary
 import time as _time
+from vulnclaw.core.task_ledger import ledger_emit  # L3 账本：verify/落地边界逐事件对账（emit 永不 raise）
+
+# ============================================================
+# L3 账本辅助：finding 维度公共字段（对齐 smart_queue._ledger_task_fields 口径）
+# ============================================================
+def _verify_ledger_fields(vuln: Any) -> Dict[str, Any]:
+    """L3 账本：finding 维度事件的公共字段（只读取值、绝不抛异常、缺失记 None）。
+
+    对齐 smart_queue._ledger_task_fields 的字段口径（engine/target/param/source），
+    但数据源是 finding dict：engine <- vuln['engine']，target <- url/target，
+    param <- parameter/param。task_id 在 finding 上不存在（orchestrator 未 stash
+    当前任务）=> 调用点一律显式传 task_id=None（账本记 NO_TASK_ID，绝不编造 id）。
+    ledger_emit 自身永不 raise => 调用点零控制流影响。
+    """
+    if not isinstance(vuln, dict):
+        return {"engine": None, "target": None, "param": None, "source": None}
+    return {
+        "engine": vuln.get("engine"),
+        "target": vuln.get("url") or vuln.get("target"),
+        "param": vuln.get("parameter") or vuln.get("param"),
+        "source": vuln.get("source") or "verify",
+    }
 def _severity_verify_plan(severity: str, vuln: Optional[Dict] = None) -> Dict[str, Any]:
     """按严重度给出验证档位；**带客观技术证据的 finding 补足验证深度**。
 
@@ -2121,6 +2143,10 @@ async def _verify_all_findings(self):
                     # 出口返回 True ⇒ 点亮下方技术验证块与本地规则兜底（静态降级判定）；
                     # 后续 finding 也逐条在此出口退出，不再等满模型超时空转。
                     llm_degraded = _ai_degrade_exit(self, vuln)
+                    ledger_emit("verify_pending", task_id=None,
+                                detail={"reason": "ai_unavailable",
+                                        "degrade_exit": True},
+                                **_verify_ledger_fields(vuln))
                 else:
                     vuln["_ai_call_failed"] = bool(_ai_failed)
 
@@ -2335,6 +2361,8 @@ async def _verify_all_findings(self):
             vuln['llm_backed'] = False
             vuln['verification_method'] = 'component_version_marker'
             self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+            ledger_emit("landed", task_id=None, kind="verify",
+                        verdict="component_version", **_verify_ledger_fields(vuln))
             verified_count += 1
             logger.info(f"   ✅ 组件版本确认： {vuln_type} @ {vuln.get('url')}")
             continue
@@ -2342,6 +2370,8 @@ async def _verify_all_findings(self):
             vuln['ai_verdict'] = '低优先级，已跳过验证'
             vuln['confidence'] = 'low'
             self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+            ledger_emit("landed", task_id=None, kind="verify",
+                        verdict="skip_low", **_verify_ledger_fields(vuln))
             logger.info(f"   ⏭️ 跳过低优先级验证： {vuln_type} (参数： {vuln_param})")
             continue
         if action == "bundle":
@@ -2362,6 +2392,8 @@ async def _verify_all_findings(self):
                     vuln["ai_verdict"] = "待人工复核（Bundle 预检非漏洞，但引擎证据充分）"
                     vuln["confidence"] = "中（引擎证据，待人工复核）"
                     self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                    ledger_emit("landed", task_id=None, kind="verify",
+                                verdict="bundle_evidence_retain", **_verify_ledger_fields(vuln))
                     verified_count += 1
                     try:
                         self._pending_review_add(
@@ -2396,6 +2428,8 @@ async def _verify_all_findings(self):
                 continue
             vuln["confidence"] = "high" if vuln.get("ai_verdict") == "真实漏洞" else "medium (rule fallback)"
             self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+            ledger_emit("landed", task_id=None, kind="verify",
+                        verdict="bundle_keep", **_verify_ledger_fields(vuln))
             verified_count += 1
             logger.info(f"   ✅ Bundle 保留结果： {vuln_type} (参数： {vuln_param})")
             continue
@@ -2403,6 +2437,8 @@ async def _verify_all_findings(self):
             vuln['ai_verdict'] = '待人工复核（AI验证预算已满）'
             vuln['confidence'] = '中'
             self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+            ledger_emit("landed", task_id=None, kind="verify",
+                        verdict="skip_budget", **_verify_ledger_fields(vuln))
             logger.info(f"   ⏭️ 跳过验证（预算已满）： {vuln_type} (参数： {vuln_param})")
             continue
         # 修复（批次失败: 0 / SQLi 漏检根因）：A4.4 粗筛拦截后 verify_items 被删减，
@@ -2463,6 +2499,8 @@ async def _verify_all_findings(self):
                             vuln["votes"] = ai_result.get("votes", [])
                             vuln["burp_verified"] = burp_verified
                             self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                            ledger_emit("landed", task_id=None, kind="verify",
+                                        verdict="differential_demoted", **_verify_ledger_fields(vuln))
                             # 承重墙：**必须 continue**。此前缺这段控制流 ⇒ 落库后继续落到下方通用
                             # 「已确认」块（self._add_finding + verified_count += 1 + 「✅ 确认漏洞」日志）：
                             # 同一条降级 finding 二次走 _add_finding、计数 +2，实测总结日志出现不可能值
@@ -2505,6 +2543,8 @@ async def _verify_all_findings(self):
                 vuln["votes"] = ai_result.get("votes", [])
                 vuln["burp_verified"] = burp_verified
                 self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                ledger_emit("landed", task_id=None, kind="verify",
+                            verdict="ai_confirmed", **_verify_ledger_fields(vuln))
                 verified_count += 1
                 logger.info(f"   ✅ 确认漏洞： {vuln_type} (参数： {vuln_param})")
             else:
@@ -2512,6 +2552,8 @@ async def _verify_all_findings(self):
                 if 'SQL' in vuln_type and ('error' in evidence.lower() or 'syntax' in evidence.lower()):
                     vuln['confidence'] = 'medium (rule fallback)'
                     self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                    ledger_emit("landed", task_id=None, kind="verify",
+                                verdict="sql_rule_fallback", **_verify_ledger_fields(vuln))
                     verified_count += 1
                     logger.warning(f"   ⚠️ AI判定非漏洞，但存在SQL错误特征，保留： {vuln_type}")
                 elif _technical_signal_present(vuln):
@@ -2539,6 +2581,8 @@ async def _verify_all_findings(self):
                     except Exception:  # noqa: BLE001,S110
                         pass
                     self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                    ledger_emit("landed", task_id=None, kind="verify",
+                                verdict="tech_signal_retain", **_verify_ledger_fields(vuln))
                     verified_count += 1
                     logger.warning(f"   ⚠️ LLM未确认但引擎证据充分，保守保留待复核: {vuln_type}")
                 else:
@@ -2557,6 +2601,13 @@ async def _verify_all_findings(self):
                         vuln["confidence"] = "中（本地兜底保留）"
                         vuln["verify_insufficient_evidence"] = True
                         self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                        ledger_emit("verify_pending", task_id=None,
+                                    detail={"reason": "insufficient_evidence",
+                                            "ai_reason": _why},
+                                    **_verify_ledger_fields(vuln))
+                        ledger_emit("landed", task_id=None, kind="verify",
+                                    verdict="insufficient_evidence",
+                                    **_verify_ledger_fields(vuln))
                         verified_count += 1
                         # 台账留痕（reason 取 pending_review.REASONS 既有枚举），
                         # 替身缺该方法时静默 —— finding 已落 findings，不受影响。
@@ -2608,6 +2659,8 @@ async def _verify_all_findings(self):
             if vuln.get('engine_confidence') in ['高', '高（WAF绕过）']:
                 vuln['confidence'] = '中（验证异常兜底）'
                 self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                ledger_emit("landed", task_id=None, kind="verify",
+                            verdict="verify_exception_fallback", **_verify_ledger_fields(vuln))
                 verified_count += 1
                 logger.warning(f"   ⚠️ AI验证失败，但置信度高，保留： {vuln_type}")
     # A4.4: 粗筛否决候选 → 本地规则复核（与 LLM 降级路径同语义：命中即确认，未命中保守保留）
@@ -2629,6 +2682,8 @@ async def _verify_all_findings(self):
                 except Exception:  # noqa: BLE001
                     pass
                 self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                ledger_emit("landed", task_id=None, kind="verify",
+                            verdict="prescreen_rule_hit", **_verify_ledger_fields(vuln))
                 verified_count += 1
                 logger.info(
                     f"   ✅ [A4.4] 粗筛候选本地规则命中 ({rule_hit}): {vuln.get('type', '未知')}"
@@ -2643,6 +2698,9 @@ async def _verify_all_findings(self):
                 except Exception:  # noqa: BLE001
                     pass
                 self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                ledger_emit("landed", task_id=None, kind="verify",
+                            verdict="prescreen_rule_miss",
+                            **_verify_ledger_fields(vuln))
         except Exception as _ps_exc:  # noqa: BLE001
             # 单项处理异常不得中断其余候选；失败候选取回 _pending_verify，
             # 交收尾/后续批次重试，避免静默丢失（SSTI-L1 / SSRF-OOB 教训）。
@@ -3280,6 +3338,13 @@ def _apply_final_review_gate(self) -> None:
                 f["_ai_degraded"] = True
             f["verdict"] = "pending_review"
             f["pending_review_reason"] = av or "验证未背书（engine 模板）"
+            ledger_emit("verify_pending", task_id=None,
+                        detail={"reason": "final_review_gate",
+                                "severity_from": sev,
+                                "severity_to": str(f.get("severity", "") or ""),
+                                "ai_spoke": _ai_spoke,
+                                "ai_verdict": av[:200]},
+                        **_verify_ledger_fields(f))
             # 统一台账（用户："统一记录在报告里方便 AI 再次验证"）：把"降级为待复核"的原因、
             # 原判严重性与 AI 裁决一起留给复核 AI（原实现只留 6 个裸字段，看不出为什么降级）。
             self._pending_review_add(
