@@ -225,6 +225,19 @@ def _reset_oob_globals():
                 _f = getattr(_oc, _fn, None)
                 if callable(_f):
                     _f()
+            # 2026-10-25 决定性修复（本轮定位到真污染源）：
+            # _run_oob_scan 在 settings.oob_base_url 与 local_oob_ldap_base() 都非空时
+            # 走「本地回环」分支、完全不碰 OOBChannel => 测试 mock 的 OOBChannel 失效，
+            # 断言必然红。而 enable_local_oob() 会把 _LOCAL_LDAP_BASE 设为
+            # ldap://127.0.0.1:<port>，且**只在 disable_local_oob() 里清空**，
+            # 任一用例启过本地监听就永久污染后续所有 OOB 测试。
+            # 这解释了「单跑全绿、全量全红」与「-n 2 单文件不复现」两个现象。
+            _dis = getattr(_oc, "disable_local_oob", None)
+            if callable(_dis):
+                _dis()
+            from vulnclaw.config import settings as _st
+            _st.oob_base_url = ""
+            _st.oob_hits_file = ""
         except Exception:  # noqa: BLE001 - 复位失败不得阻断用例
             pass
     _reset()
