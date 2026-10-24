@@ -280,8 +280,24 @@ def reconcile(path, no_summary=False):
     # I2/I3 需要 started；当前打点未接入 → SKIP
     identity("I2", ["dispatched", "started"], t_dispatched, t_started + dropped_after,
              "  (任务级: dispatched vs started+dropped/skipped(派发后))")
-    identity("I3", ["started"], t_started, t_finished + t_failed,
-             "  (任务级: started vs finished+failed)")
+    # 2026-10-24 R33 实测修正：同一 task 可能产生**多条终态事件**（例：phases_executor 的
+    # 超时分支显式打 failed，随后 complete_task(success=False) 又打一条 failed ⇒ 1 任务 2 条）。
+    # I3 应问"每个任务是否都有"终态，而不是"终态事件共有几条" ⇒ 按 task_id 去重计。
+    _term_tasks = set()
+    for _r in recs:
+        if "_bad_line" in _r:
+            continue
+        if str(_r.get("event") or "") not in ("finished", "failed"):
+            continue
+        _t = _r.get("task_id")
+        if _t in (None, "", "NO_TASK_ID"):
+            continue
+        _k = _kind(_r)
+        if _k in FINDING_KINDS or _k in VERIFY_KINDS or _k in SUMMARY_KINDS:
+            continue
+        _term_tasks.add(_t)
+    identity("I3", ["started"], t_started, len(_term_tasks),
+             "  (任务级去重: started vs 有终态的任务数; 差值为负=重复终态, 正=无终态)")
 
     # I4：finding 轨落地的去向（只统计 finding 轨事件；verify 轨单列信息行）。
     # negative_endpoint 是设计内第四去向（docstring）；dedup 系按 reason 前缀归桶；
