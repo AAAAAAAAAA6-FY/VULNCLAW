@@ -1303,7 +1303,17 @@ async def _execute_task(self, task: Dict) -> Optional[Dict]:
         # "有意不调度"——即"造好但跑不到"。本分支 + taskgen 的发射点把它们接上。
         return await self._execute_artifact_scan(task)
     elif task_type == "engine_bundle":
-        return await self._execute_engine_bundle(task)
+        # 2026-10-24 账本：bundle 真正执行的异常此前被 _safe_execute_task 兜底吞掉
+        # （只剩 warning，账本查无"bundle 失败"事件）。此处打点后**原样回抛**，
+        # 控制流零变更（CancelledError 不继承 Exception，天然穿透）。
+        try:
+            return await self._execute_engine_bundle(task)
+        except Exception as _be_exc:  # noqa: BLE001
+            ledger_emit("failed", task_id=_tid(task), engine="bundle",
+                        target=task.get("url") or task.get("target"), param=task.get("param"),
+                        source="phases_executor",
+                        detail={"kind": "bundle", "error": str(_be_exc)[:200]})
+            raise
     elif task_type == "batch":
         # P1-4: BatchProcessor 批量任务（一次 AI 调用判定多个子任务）
         return await self._execute_batch(task)
@@ -3442,6 +3452,11 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 _ledger.record_failed(str(target), engine_name, "timeout")
             except Exception:  # noqa: BLE001
                 pass
+        # 2026-10-24 账本：单引擎超时此前只留 warning/指标，账本查无此事（被吞的"没测完"）。
+        ledger_emit("skipped", task_id=_tid(task), engine=engine_name,
+                    target=str(target), param=param, source="phases_executor",
+                    detail={"reason": "engine_timeout", "kind": "engine_check",
+                            "budget_s": round(_engine_budget + 5.0, 1)})
         return None
     except Exception as e:  # noqa: BLE001
         error_str = str(e)
@@ -3466,6 +3481,10 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 _ledger.record_failed(str(target), engine_name, error_str[:200])
             except Exception:  # noqa: BLE001
                 pass
+        # 2026-10-24 账本：引擎自身异常在此被吞成 None（上层只见"任务无结果"），账本补记。
+        ledger_emit("failed", task_id=_tid(task), engine=engine_name,
+                    target=str(target), param=param, source="phases_executor",
+                    detail={"kind": "engine_check", "error": error_str[:200]})
         return None
     finally:
         # 恢复共享单例 engine.max_payloads（并发串改风险的修复点，见 try 内注释）
