@@ -77,7 +77,12 @@ SCOPE_EXTERNAL = "external"
 
 def default_rule_dir() -> str:
     """规则库落盘目录（运行时产物，已被 .gitignore 覆盖）。"""
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    # 2026-10-24 修缺陷：原实现只做 3 层 dirname，从 src/vulnclaw/core/evidence_rules.py
+    # 出发得到的是 src/，不是仓库根 ⇒ 规则库落在 src/_runtime_cache/rules（不存在）
+    # ⇒ load_rules() 恒空，规则沉淀层空转（接线看起来生效但永远走不到规则）。
+    # 必须 4 层：core -> vulnclaw -> src -> 仓库根。
+    root = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.dirname(os.path.abspath(__file__)))))
     return os.path.join(root, "_runtime_cache", "rules")
 
 

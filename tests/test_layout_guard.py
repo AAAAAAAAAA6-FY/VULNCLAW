@@ -43,6 +43,11 @@ ALLOWED_ROOT_ITEMS = {
     # 未登记曾致 root_is_clean 变红（实证失败信息 `根目录出现未登记条目: ['.agent-teams', ...]`）。
     # 已加入 .gitignore；它不是项目数据，不要往里提交。
     ".agent-teams",
+    # DSH 框架运行时工作目录（工具产物，与 .archify / viz / .agent-teams 同类）。
+    # 2026-10-24 登记：内容为 dsh 的 ops 更新锁与 job 元数据，由 DSH 自身创建；
+    # 未登记曾致 root_is_clean 变红（实证：根目录出现未登记条目 .dsh-ops）。
+    # 它不是项目数据，不要往里提交。
+    ".dsh-ops",
     # ⛔ 2026-10-16：用户明确不再使用 Trae / WorkBuddy，登记项一并移除
     #    （.trae 已从上方 IDE 组移除，.workbuddy 整目录已删除）。
     #    若这两个目录再次出现，应当变红（test_root_is_clean 报「根目录出现未登记条目」），
