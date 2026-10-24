@@ -295,6 +295,42 @@ def _shadow_record_candidates(capability: str, order: List[str],
         pass
 
 
+def _shadow_record_outcome(capability: str, tool: str, ok: bool,
+                             trace: List[Tuple[str, bool, str]],
+                             skipped: List[Dict[str, str]]) -> None:
+    """ToolSelector 影子模式第二段：记录**最终决策**（2026-10-25）。
+
+    与 _shadow_record_candidates（记录候选排序）互补，这一段回答：
+      - 最终用了哪个工具（tool="" 表示全败）
+      - 试了几个候选才成功（trace 长度）
+      - 每个候选为什么失败（trace 的 detail）
+
+    两段合起来才能算「工具价值密度」：
+      某工具成功率 = 它作为 tool 的次数 / 它在 order 里出现的次数
+      某候选纯冗余 = 它在 order 里出现但从不是 tool，且失败原因恒为 no_handler
+
+    **不改变 dispatch 行为**：只落账本，任何异常吞掉。
+    """
+    try:
+        from vulnclaw.core.task_ledger import ledger_emit
+        ledger_emit(
+            "tool_selected",
+            task_id=None,
+            source="capability_dispatch",
+            detail={
+                "capability": str(capability),
+                "selector": "static_v1",
+                "tool": str(tool),
+                "ok": bool(ok),
+                "tried": len(trace),
+                "trace": [[str(n), bool(o), str(d)[:80]] for n, o, d in trace[:8]],
+                "n_skipped": len(skipped),
+            },
+        )
+    except Exception:  # noqa: BLE001 - 账本不得影响派发
+        pass
+
+
 async def dispatch(
     capability: str,
     *,
@@ -365,10 +401,12 @@ async def dispatch(
             continue
         if result:
             trace.append((name, True, "ok"))
+            _shadow_record_outcome(capability, name, True, trace, skipped)
             return DispatchOutcome(value=result, tool=name, trace=trace, skipped=skipped)
         trace.append((name, False, "empty_result"))
         logger.info(f"  [~] 能力 {capability} 候选 {name} 无结果，尝试下一候选...")
 
+    _shadow_record_outcome(capability, "", False, trace, skipped)
     return DispatchOutcome(trace=trace, skipped=skipped)
 
 # ============================================================
