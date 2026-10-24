@@ -1453,7 +1453,15 @@ class CMDIEngine(BaseEngine):
 
             try:
                 start_time = time.time()
-                attack_resp = await async_get(attack_url, session=session, timeout=req_timeout, no_retry=is_time_based)
+                # 2026-10-25：注入请求**一律不重试**（原为 no_retry=is_time_based）。
+                # 同 SQLi :812 的既有结论（docs/records/incidents/2026-09-19-n2-5xx-retry-sqli-miss.md）：
+                # 重试只会把同一条判定请求放大 4 倍（1 + http_max_retries=3），且每次重试
+                # 之间还有 2**attempt + U(0,2) 的指数退避 ⇒ 单 payload 在慢目标上耗时
+                # ~11s（实测 0.2s 超时 ×4 次 + 退避 ≈ 10.9s），2 个 payload 即 22s+，
+                # 直接撞穿 tests/test_engine_adversarial.py 的 30s 墙钟上限（实测 37.9s）。
+                # 与「无回显/无外带时命令注入本就判不出」的能力边界一致：重试不增加证据，
+                # 只增加出站请求数与耗时（fail-closed 场景下收益为 0）。
+                attack_resp = await async_get(attack_url, session=session, timeout=req_timeout, no_retry=True)
                 elapsed = time.time() - start_time
 
                 if isinstance(attack_resp, tuple):

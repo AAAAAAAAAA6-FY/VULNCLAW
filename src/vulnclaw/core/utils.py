@@ -2660,9 +2660,26 @@ def compact_runtime_artifacts(junk_max_age_h: float = 2.0,
                       os.path.join(base, "baseline", "archive.zip"))
     _keep_newest_cold(os.path.join(base, "ir", "*.json"), 1, "ir_merged",
                       os.path.join(base, "ir", "archive.zip"))
+    # 归档套娃守卫（2026-10-18）：`persistence/*` 是**宽 glob**，`_cold()` 会把归档自身
+    # （archive.zip）与轮转包（archive.<ts>.zip）一起当成"待归档的冷文件"收进来。
+    # 危害有两层，都不只是"多压一份"：
+    #   ① 它们在 `_cold()` 的升序列表里**占切片名额** —— `_keep_newest_cold` 的
+    #      `cold[:len(cold) - keep]` 是在**未过滤**列表上算的 ⇒ 真正的旧数据文件被
+    #      误留（归档包越多，越新的数据文件被当成"最新 keep 个"留下来）；
+    #   ② 若不在收集口排除，套娃只能靠 `_zip_into` 内部的"同目录同 stem"过滤兜底，
+    #      而那条兜底是**守卫**不是**口径** —— 一旦 target 改名/多归档共存就失效
+    #      （实测 2026-10-18：persistence 归档 3.6GB、单次 pytest 滚到 17.7GB，
+    #      扫描日志全绿、进程永不退出，见 scan_main.py:757）。
+    # 这里按 `_cold(exclude=...)` 的既有约定（exclude 比对 **basename**）排除，
+    # 让"待归档集合"与"归档写入"从同一份口径出发。
+    _persistence_archives = [
+        os.path.basename(_p)
+        for _p in _glob.glob(os.path.join(base, "persistence", "archive*.zip"))
+    ]
     _keep_newest_cold(os.path.join(base, "persistence", "*"), max(0, int(keep_persistence)),
                       "persistence_merged",
-                      os.path.join(base, "persistence", "archive.zip"))
+                      os.path.join(base, "persistence", "archive.zip"),
+                      exclude=tuple(_persistence_archives))
     # 见 docs/records/incidents/2026-09-22-auth-material-archived.md —— `cookies/*.json` 是
     # **认证素材**（平台按域名读回后决定本轮是否认证态）。原实现把它 zip 进
     # `cookies/archive.zip` + 删源 ⇒ 归档包不是读取路径 ⇒ 下一轮退化为**壳上扫描**（只剩
@@ -4274,6 +4291,11 @@ def get_tool_path(tool_name: str) -> Optional[str]:
     # 真实入口为 thirdparty/sqlmap/sqlmapapi.py；别名命中后 _invoke 会自动前置 python。
     _tool_aliases = {
         "sqlmapapi": os.path.join("sqlmap", "sqlmapapi.py"),
+        # 2026-10-24 新增（Burp 替代链）：两者都是 .bat 包装脚本，
+        # 而下方 thirdparty 分支只试 <name>.exe（third_exe），不试 .bat
+        # ⇒ 必须走别名表，否则 tool_available 恒 False、调用静默空转。
+        "ysoserial": "ysoserial.bat",   # 内部固定用 Burp 自带 JRE 跑 ysoserial-all.jar
+        "zap": "zap-cli.bat",           # 转发到 thirdparty/ZAP_2.17.0/zap.bat
     }
     _alias_path = _tool_aliases.get(tool_name)
     if _alias_path:

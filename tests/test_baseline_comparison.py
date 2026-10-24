@@ -211,9 +211,16 @@ def _guard_deny(monkeypatch):
 
 def test_specs_for_new_types_cover_cmdi_ssti_lfi():
     '''方案 B 规格：cmdi/ssti/lfi 不再 return []，且复用既有 spec 四键结构。'''
+    # 2026-10-25：cmdi 期望值补上 cmdi_id（`;id`）。
+    # 2026-10-19「命令注入检不出根因3收尾」在 cmdi 分支前置了 cmdi_id 规格：
+    # echo/calc 两条对"原样回显参数值"的目标天然失效（marker/49 被照抄回显，
+    # B 归一化后与 A/C 等长 ⇒ no_divergence ⇒ 已验证 finding 被误降级），
+    # 故补 ;id 输出规格（信号 `uid=`，纯回显给不出来）。本用例未同步该变更，
+    # 连续报 "At index 0 diff: ';id' != ';echo vulnclawB'" —— 是**期望值滞后**，
+    # 不是 cmdi 分支回退。断言仍逐条锁定实际派发顺序（id → echo → calc）。
     for vt, want_payloads in (
-            ("cmdi", (";echo vulnclawB", ";echo $((7*7))")),
-            ("命令执行", (";echo vulnclawB", ";echo $((7*7))")),
+            ("cmdi", (";id", ";echo vulnclawB", ";echo $((7*7))")),
+            ("命令执行", (";id", ";echo vulnclawB", ";echo $((7*7))")),
             ("ssti", ("{{7*7}}",)), ("模板渲染", ("{{7*7}}",)),
             ("lfi", ("../../../../etc/hostname",)), ("文件包含", ("../../../../etc/hostname",))):
         specs = ev._differential_specs_for(vt)

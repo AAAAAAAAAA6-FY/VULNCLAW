@@ -260,13 +260,25 @@ def test_idor_param_without_identity_evidence_is_not_a_candidate():
     from vulnclaw.engines.auth_idor_engines import IDOREngine
 
     eng = IDOREngine()
-    # ① 纯参数名命中 + 响应零私有标记 ⇒ 登记为线索，但不声明候选
+    # ① 纯参数名命中 + 响应零私有标记 ⇒ **连线索都不产出**（返回 None）。
+    #
+    # 2026-10-25 定点同步（本用例原锁定 2026-10-20 口径：返回 is_candidate=False 的
+    # "idor_param_observed 线索"）。该口径已被 **2026-10-21** 的收紧取代，两个口径
+    # 对同一输入互斥，只能留一个：
+    #   · 引擎侧依据（engines/auth_idor_engines.py:149-166，日期 2026-10-21）：
+    #     零标记时即使 is_candidate=False，报告里照样出现一条
+    #     type=IDOR候选参数 / severity=Info 的 finding，而 detect_regression
+    #     **只看 url 是否命中负样本路径、不看 severity** ⇒ GT 负样本 /safe 被计误报
+    #     （实测 12 条，占 R10 严格口径 FP 的 12/22 = 55%，最大单一 FP 来源）。
+    #   · 同日守卫（tests/test_safe_negatives_no_fp.py 用例 3 + 用例 5）直接断言
+    #     `engine.check(...) is None`，与本用例①对同一分支的要求相反。
+    #   ⇒ 本用例的真实契约是「**无证据不得声明候选**」，2026-10-21 口径比旧口径
+    #     **更严格**（旧：产一条非候选 finding；新：零 finding）。故这里改锁新口径，
+    #     ②（有 email 标记 ⇒ 必须是候选）保持不动，作为"功能没被废掉"的反向钉。
     plain = '{"status":"ok","items":[]}'
     r1 = asyncio.run(eng.check("http://fixture.local/sqli?id=1", "id",
                                (200, plain, {}), "id=1", None))
-    assert r1 and r1["type"] == IDOR_TYPE
-    assert r1.get("is_candidate") is False
-    assert r1.get("method") == "idor_param_observed"
+    assert r1 is None, f"零标记不得产出任何 IDOR finding（含非候选线索）: {r1}"
     # ② 响应含身份/隐私标记 ⇒ 该族判据可达，仍必须声明候选（回归钉：8090 /idor?id=1）
     owner = '{"email":"alice@fixture.local","id":1}'
     r2 = asyncio.run(eng.check("http://fixture.local/idor?id=1", "id",
