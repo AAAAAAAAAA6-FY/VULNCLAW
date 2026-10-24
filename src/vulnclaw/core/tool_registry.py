@@ -1114,6 +1114,7 @@ async def _run_passthrough(
     fh = None
     if stdout_path:
         fh = open(stdout_path, "w", encoding="utf-8")
+    proc = None
     try:
         if capture:
             proc = await asyncio.create_subprocess_exec(
@@ -1139,6 +1140,19 @@ async def _run_passthrough(
                 stderr=_sp.STDOUT if fh is not None else asyncio.subprocess.DEVNULL,
                 creationflags=creationflags, **proc_kwargs)
             return {"success": True, "returncode": None, "process": proc, "cmd": name}
+    except BaseException:
+        # 2026-10-25：取消/其它异常路径必须清理 —— asyncio.CancelledError 自 Py3.8
+        # 起继承 **BaseException**，现场惯用的 except Exception: 捕不到它
+        # ⇒ 阶段 timebox / Ctrl+C 时子进程继续在后台跑并占住管道与输出文件句柄。
+        # 与同文件 _sandbox_local（:802）同口径：先杀进程树，再原样抛出保持取消语义。
+        # capture=False 分支的 proc 是**故意返回给调用方持有**的（持久会话），
+        # 只有这里真的抛异常时它才无人接管，故同样清理。
+        if proc is not None:
+            try:
+                await _kill_process_tree(proc)
+            except Exception:  # noqa: BLE001 - 清理失败不得掩盖原始异常
+                pass
+        raise
     finally:
         if fh is not None:
             try:
