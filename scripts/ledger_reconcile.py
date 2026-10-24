@@ -127,6 +127,9 @@ def reconcile(path, no_summary=False):
     _seen_dispatch = set()
     _attempt_dispatch = {}  # task_id -> 已见 dispatched 次数（第 k 次 = 第 k 个 attempt）
     dropped_before = 0   # 派发前就丢弃/跳过（计入 I1 的 enqueued 去向）
+    # 2026-10-24 R33 修正：任务级恒等式只能用**有真实 task_id** 的事件。
+    # NO_TASK_ID 的 finished/failed 来自 verify 轨等非任务来源，混进来会让 I3 虚高。
+    t_dispatched = t_started = t_finished = t_failed = t_enqueued = 0
     dropped_after = 0    # 派发后丢弃/跳过（计入 I2 的 dispatched 去向）
     # ---- finding/verify 轨计数（I4 与信息行）----
     f_landed = 0
@@ -174,6 +177,14 @@ def reconcile(path, no_summary=False):
                 v_landed += 1
             continue
         is_finding_track = kind in FINDING_KINDS
+        # 任务级计数（排除 NO_TASK_ID 与 finding/verify 轨）
+        if not unowned and not is_finding_track and kind not in VERIFY_KINDS and name in (
+                "enqueued", "dispatched", "started", "finished", "failed"):
+            if name == "enqueued": t_enqueued += 1
+            elif name == "dispatched": t_dispatched += 1
+            elif name == "started": t_started += 1
+            elif name == "finished": t_finished += 1
+            elif name == "failed": t_failed += 1
         if name == "dispatched" and not unowned:
             _seen_dispatch.add(tid)
             # retry 语义：同一 task_id 第 k 次 dispatched = 第 k 个 attempt；
@@ -244,10 +255,10 @@ def reconcile(path, no_summary=False):
              "  (enqueued vs dispatched+dropped(派发前)+skipped(派发前))")
 
     # I2/I3 需要 started；当前打点未接入 → SKIP
-    identity("I2", ["dispatched", "started"], d, ev.get("started", 0) + dropped_after,
-             "  (dispatched vs started+dropped(派发后)+skipped(派发后))")
-    identity("I3", ["started"], ev.get("started", 0), ev.get("finished", 0) + ev.get("failed", 0),
-             "  (started vs finished+failed)")
+    identity("I2", ["dispatched", "started"], t_dispatched, t_started + dropped_after,
+             "  (任务级: dispatched vs started+dropped/skipped(派发后))")
+    identity("I3", ["started"], t_started, t_finished + t_failed,
+             "  (任务级: started vs finished+failed)")
 
     # I4：finding 轨落地的去向（只统计 finding 轨事件；verify 轨单列信息行）。
     # negative_endpoint 是设计内第四去向（docstring）；dedup 系按 reason 前缀归桶；
