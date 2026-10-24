@@ -208,6 +208,12 @@ def reconcile(path, no_summary=False, only_process=None):
             # 其后的 dropped/skipped 归属该 attempt（按事件流顺序，见模块 docstring）。
             _attempt_dispatch[tid] = _attempt_dispatch.get(tid, 0) + 1
         elif name in ("dropped", "skipped") and not is_finding_track:
+            # 2026-10-24 R34 修正：bundle 内部的 skipped（all_engines_failed / engine_timeout）
+            # 不是"任务级跳过"——bundle 任务本身已 dispatched 且会有自己的終态事件，
+            # 内部 skipped 只是子步骤结果。算进 I2 右端会让 dispatched < started+skipped。
+            _dk = str((r.get("detail") or {}).get("kind") or "")
+            if name == "skipped" and _dk in ("bundle", "engine_check"):
+                continue
             if unowned:
                 continue  # 无主事件（未入队子步骤）不进任务级恒等式，由 I5 报警兜底
             if _attempt_dispatch.get(tid, 0) > 0:
