@@ -275,6 +275,14 @@ class V100Orchestrator(FindingEvidenceMixin):
         self._timeout_streaks: Dict[str, int] = {}  # P2-1: 任务类型连续超时计数
         self.findings: List[Dict] = []
         self._pending_review: List[Dict] = []  # 终稿收敛：AI/技术均未实锤的存疑发现
+        # 2026-10-24 R33 账本修：**入库时刻快照**（key=(url,type,param) → 落库时状态）。
+        # 只被 _add_finding 的新增分支写入、只被 _funnel_summary 读取（报告前做差）。
+        # 存在理由（R33 实测蒸发 +4 的根因之一）：verify 尾部的 C9/C10 是**整表替换**式
+        # 过滤（phases_verify.py:3337-3338），被它摘掉的条目既不 emit dropped、也不进
+        # pending_review ⇒ 账本上只剩 landed，"落地后去哪了"无法回答。有此快照才能在
+        # 报告边界把「入库过但报告里没有」的条目逐条补成 dropped（见 _funnel_summary）。
+        self._ledger_appended: Dict[tuple, Dict] = {}
+        self._ledger_removed_emitted: Set[tuple] = set()
         self._finding_keys: Set[tuple] = set()
         # 修复"越扫越卡"：url+type 级 O(1) 去重索引，替代 executor 各全局扫描线
         # 对 self.findings 的全量 any(...) 遍历（findings 越多每次判定越慢 = O(n^2)）。
@@ -1608,6 +1616,68 @@ class V100Orchestrator(FindingEvidenceMixin):
                                         "type": str(_rp.get("type") or "")[:80]})
             except Exception:  # noqa: BLE001 - 账本不得拖垮出报告
                 pass
+            # 2026-10-24 R33 账本修：补记「落地后蒸发」的第三去向 dropped。
+            # 为什么需要（R33 实测 I4 残差恒为 +4）：入库后到出报告之间有三处会把条目
+            # 从 self.findings 摘掉，且**都不打点**：
+            #   ① phases_verify.py:3337 llm_judge_dedup —— 整表替换式过滤，同 (url,type)
+            #      不同 parameter 的条目合并后置 None 丢弃（证据并进保留项）；
+            #   ② phases_verify.py:3338 hallucination_suppress —— 整表替换式过滤，
+            #      ai_verdict 精确命中 非漏洞/误报/幻觉 且非 Critical/High 的条目直接
+            #      continue（不 emit、不进 pending_review）；
+            #   ③ phases_report.py:783 self.findings = _kept（split_core_ineligible）
+            #      —— 核心不可评分类在**报告阶段**被摘除。
+            #   三者共同点：条目已 landed，但报告侧既无 report_included、又无
+            #   report_pending、更无 dropped ⇒ 对账器只能报「蒸发」。此处以**入库时刻
+            #   快照**为基准做差，把「入库过、但此刻既不在 findings 也不在
+            #   pending_review」的条目补成 dropped(reason=removed_from_findings)。
+            # 零控制流影响：纯观测，不增删 findings / 不改判定；已由 report_included /
+            # report_pending 覆盖的条目自动排除（_inc_keys），不与对账器集合语义双计。
+            try:
+                _appended = getattr(self, "_ledger_appended", None)
+                if isinstance(_appended, dict) and _appended:
+                    _inc_keys = set()
+                    for _raf in (getattr(self, "findings", []) or []):
+                        if isinstance(_raf, dict):
+                            _inc_keys.add((str(_raf.get("url") or ""),
+                                           str(_raf.get("type") or ""),
+                                           str(_raf.get("parameter") or "")))
+                    for _rpe in (getattr(self, "_pending_review", []) or []):
+                        if isinstance(_rpe, dict) and str(_rpe.get("kind") or "finding") == "finding":
+                            _inc_keys.add((str(_rpe.get("url") or ""),
+                                           str(_rpe.get("type") or ""),
+                                           str(_rpe.get("parameter") or "")))
+                    # 去重：本方法在正常/异常两条收尾路径都可能被调（orchestrator.py
+                    # run() 的 try 与 except 各一次），已补记过的 key 不重复 emit。
+                    _emitted = getattr(self, "_ledger_removed_emitted", None)
+                    if not isinstance(_emitted, set):
+                        _emitted = set()
+                        self._ledger_removed_emitted = _emitted
+                    _gone = [(k, v) for k, v in _appended.items()
+                             if k not in _inc_keys and k not in _emitted]
+                    if _gone:
+                        for _gk, _gv in _gone:
+                            _emitted.add(_gk)
+                            ledger_emit("dropped", task_id=_scan_task_id, kind="finding",
+                                        engine=(_gv or {}).get("engine"),
+                                        target=_gk[0], param=_gk[2],
+                                        detail={"kind": "finding",  # 对账器 I4 finding 级识别口径
+                                                "reason": "removed_from_findings",
+                                                "type": (_gv or {}).get("type") or _gk[1],
+                                                "severity_at_landing": (_gv or {}).get("severity"),
+                                                "why": "入库后被 verify 后处理/终稿门/C10 幻觉抑制"
+                                                       "或报告阶段核心不可评分类摘除，既未进报告"
+                                                       "也未进 pending_review（无对应打点）"})
+                        logger.warning(
+                            "🧾 [账本] %d 条入库项在报告前消失（既不在 vulnerabilities 也不在 "
+                            "pending_review）⇒ 已逐条补 dropped(removed_from_findings): %s",
+                            len(_gone), [f"{k[0]} | {k[1]} | {k[2]}" for k, _ in _gone][:5],
+                        )
+                        try:
+                            self._funnel_bump("dropped", len(_gone), "removed_from_findings")
+                        except Exception:  # noqa: BLE001 - 记账绝不阻断扫描
+                            pass
+            except Exception:  # noqa: BLE001 - 账本不得拖垮出报告
+                pass
             f["target"] = str(getattr(self, "target", "") or "")
             f["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
             try:
@@ -1848,6 +1918,22 @@ class V100Orchestrator(FindingEvidenceMixin):
             except Exception as exc:  # noqa: BLE001
                 logger.debug(f"finding 后处理跳过: {exc}")
             self.findings.append(finding)
+            # 2026-10-24 R33 账本修：入库时刻快照（键口径与对账器 _fkey 一致的粗粒度
+            # (url,type,param)）。**只记录、不改判定**；异常静默（账本绝不阻断扫描）。
+            # 用途见 _funnel_summary：报告前与 self.findings 做差 ⇒ 入库过但报告里
+            # 没有的条目逐条补 dropped，使「落地后蒸发」可机械对账。
+            try:
+                _lk = (str(finding.get("url") or ""),
+                       str(finding.get("type") or ""),
+                       str(finding.get("parameter") or ""))
+                self._ledger_appended[_lk] = {
+                    "engine": finding.get("engine") or finding.get("source"),
+                    "severity": finding.get("severity"),
+                    "original_severity": finding.get("original_severity"),
+                    "type": str(finding.get("type") or "")[:80],
+                }
+            except Exception:  # noqa: BLE001 - 账本不得拖垮主流程
+                pass
             self._funnel_bump("published")  # 命中漏斗：入库计数
             # 2026-10-24 阶段1建账本（L4）：本分支**不在入库时逐条打** report_included ——
             # 唯一计数点在 _funnel_summary（终稿门尾部）对 self.findings 做**报告前快照**：

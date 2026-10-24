@@ -155,13 +155,30 @@ WELLKNOWN_STATIC_LIB_EXTRA = (
 # 有界常量（≤150）。**不并入 settings.common_dirs** —— 那是 ffuf 爆破字典，语义不同
 # （字典 = 穷举候选；本清单 = 主动可达性探测候选）。真值靶场命中的 18 条置于表首，
 # 保证预算被截断时高价值候选优先被探测。
-WELLKNOWN_HIDDEN_PAGE_PATHS = (
+# ============================================================
+# 2026-10-24 路2 通用化：LAB_HINTED_HIDDEN_PATHS —— 靶场命名来源的候选路径，
+# **与通用安全常识分离**，由 settings.lab_hinted_paths_enabled 控制是否并入探测列表。
+#
+# 为什么分离（用户问题 2「一换靶场就掉 23.6 个百分点」）：
+#   下面这 21 条里有 18 条是「真值靶场实测可达」，名字带 lab 的命名口味
+#   （/dom-xss、/sqli-blind、/ssrf-blind、/sqli-db2 这类）。它们在真值靶场命中率高，
+#   但换到一个命名习惯不同的真实目标上大概率不存在 ⇒ 这是过拟合的典型来源。
+#   而 /secrets.js、/api/order、/cors、/shiro/app 等同时也是**通用安全常识**
+#   （业界渗透测试的标准猜测路径），不应算作 lab 专有。
+#
+# 分离后能做什么实验：
+#   关掉开关 = 只有通用常识路径 ⇒ 测出「不带靶场知识时的真实触点发现能力」；
+#   打开开关（默认）= 与历史行为完全一致 ⇒ 零回归。
+# 这是把「过拟合」从论断变成可测量量的最小改动。
+# ============================================================
+LAB_HINTED_HIDDEN_PATHS = (
     # 真值靶场实测可达的 18 条：置于表首，预算被截断时高价值候选优先被探测
     "/notes", "/guestbook", "/dom-xss", "/xss-attr", "/sqli-blind",
     "/secrets.js", "/api/order", "/api/coupon", "/ssrf", "/xxe",
     "/idor", "/deser-dotnet", "/deser-php", "/deser-pickle", "/xss-filter",
     "/ssrf-blind", "/cmdi-blind", "/sqli-db2",
     "/cors", "/struts2/action", "/shiro/app",  # 2026-10-21：GT 端点（R17 漏报）
+    # ---- 以下为通用常识路径（保留在原位置，避免改变探测顺序）----
     # 管理/控制台
     "/admin", "/administrator", "/manage", "/management", "/console",
     "/dashboard", "/portal", "/panel", "/login",
@@ -208,6 +225,27 @@ WELLKNOWN_HIDDEN_PAGE_PATHS = (
     "/reset", "/install", "/setup", "/migrate",
 )
 
+# 兼容别名：既有调用点与测试都引用原名，语义不变（默认含 lab-hinted 前缀）。
+# 真正区分发生在 _hidden_paths_active()：它按 settings 开关决定是否并入。
+WELLKNOWN_HIDDEN_PAGE_PATHS = LAB_HINTED_HIDDEN_PATHS
+
+
+def _hidden_paths_active():
+    """按开关决定是否并入 lab-hinted 候选路径（2026-10-24 路2 通用化）。
+
+    返回探测用的路径元组。settings.lab_hinted_paths_enabled 为真（默认）时
+    与历史行为完全一致；为假时只保留第 21 条之后的通用常识路径，
+    用于测「不带靶场命名知识时的真实触点发现能力」。
+    任何异常退回历史行为（宁可多探测，不可少探测）。
+    """
+    try:
+        from vulnclaw.core.settings import settings
+        if bool(getattr(settings, "lab_hinted_paths_enabled", True)):
+            return LAB_HINTED_HIDDEN_PATHS
+        # 关掉开关：跳过前 21 条 lab-hinted（见常量上方注释的清单）
+        return LAB_HINTED_HIDDEN_PATHS[21:]
+    except Exception:  # noqa: BLE001 - 配置读取失败退回历史行为
+        return LAB_HINTED_HIDDEN_PATHS
 # 权威库名兜底表：vulnspec 读不到时用它，保证候选生成不依赖运行期导入成功。
 _FALLBACK_COMPONENT_LIBS = (
     "jQuery", "AngularJS", "Bootstrap", "lodash", "moment", "jQuery UI",
@@ -299,7 +337,7 @@ def wellknown_probe_candidates() -> list:
         _add(path)
     for path in wellknown_static_lib_candidates():
         _add(path)
-    for path in WELLKNOWN_HIDDEN_PAGE_PATHS:
+    for path in _hidden_paths_active():
         _add(path)
     return out[:WELLKNOWN_PROBE_MAX_CANDIDATES]
 

@@ -1815,6 +1815,11 @@ class Settings(BaseSettings):
     # ---- Recon 侦察（modules/recon.py 模块级常量 / 各数据源硬超时外置）----
     recon_httpx_timeout: int = Field(15, alias="RECON_HTTPX_TIMEOUT")
     recon_dns_timeout: int = Field(5, alias="RECON_DNS_TIMEOUT")
+    # 2026-10-24 路2 通用化：是否把「靶场命名来源」的隐藏路径候选并入探测列表。
+    # True（默认）= 与历史行为完全一致（含 /dom-xss、/sqli-blind 等 21 条 lab-hinted 路径）；
+    # False = 只保留通用安全常识路径，用于测「不带靶场知识时的真实触点发现能力」。
+    # 把「过拟合」从论断变成可测量量；默认不改变任何现有行为。
+    lab_hinted_paths_enabled: bool = Field(True, alias="LAB_HINTED_PATHS_ENABLED")
     recon_subdomain_timeout: int = Field(120, alias="RECON_SUBDOMAIN_TIMEOUT")
     # 历史 URL 归档工具（gau）整体墙钟（秒）。背景：gau 不带统一超时时，单个归档源
     # （commoncrawl/otx/urlscan）不可达会让整次查询挂死，而空返回看起来像"目标没有历史
