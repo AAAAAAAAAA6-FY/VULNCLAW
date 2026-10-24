@@ -350,7 +350,15 @@ class SmartTaskQueue:
         返回: task_id
         """
         self._task_counter += 1
-        task_id = f"task_{self._task_counter}_{int(time.time())}"
+        # 2026-10-24 账本修缺陷（跨实例 task_id 碰撞，P1 实测）：
+        # 原格式 task_{counter}_{ts} 的 counter 是**实例内独立计数** ⇒ 两个队列在同一秒
+        # 各入队第一条时 task_id 逐字相同。实测真账本里 task_1_1792822561 一个 id 挂了
+        # 6 个不同 target（36 个 id 有多个 target）。只按 task_id 聚合时，
+        # 「A 队列入队 + B 队列派发」与「任务凭空消失」在账本里逐字相同 ——
+        # 这正是 R33 那 310 条「只有 enqueued」的成因（它们是 pytest 夹具的队列）。
+        # 修法：task_id 带队列实例标识。仍以 task_ 开头（既有 startswith 断言不变），
+        # 但中段插入 queue_uid，保证跨实例唯一。
+        task_id = f"task_{self._queue_uid}_{self._task_counter}_{int(time.time())}"
 
         async with self._lock:
             _final_priority = priority
@@ -597,6 +605,18 @@ class SmartTaskQueue:
                     # 「enqueue 到 A、消费走 B」的分裂（R33 的成因）。
                     detail=self._ledger_queue_detail(),
                 )
+                # 2026-10-24 账本修缺陷：把 task_id 注入 task_data。
+                # 背景：task_id 此前**只是队列键**，task dict 里没有它 ⇒ phases_executor
+                # 里所有 _tid(task) 取不到 id，skipped/finished 事件全记成 NO_TASK_ID
+                # （实测 R33：52 条 skipped + 36 条 finished 丢 id），I5 只能靠
+                # 「带 kind 标签」豁免才没报警，等于掩盖了接线缺陷。
+                # 注入后：账本可按 task_id 把执行期事件与派发期事件连起来，
+                # 也让 I1/I2/I3 的任务级口径真正生效。
+                try:
+                    if isinstance(task.task_data, dict):
+                        task.task_data.setdefault("task_id", task.task_id)
+                except Exception:  # noqa: BLE001 - 注入失败不得影响派发
+                    pass
                 return task.task_id, task.task_data
 
             return None
