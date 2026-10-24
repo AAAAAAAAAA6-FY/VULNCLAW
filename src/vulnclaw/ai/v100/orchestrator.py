@@ -1575,9 +1575,22 @@ class V100Orchestrator(FindingEvidenceMixin):
             # 中间丢在哪"。emit 永不 raise，零控制流影响；task_id 显式 None（不编造）。
             try:
                 _scan_task_id = getattr(self, "task_id", None)
+                # 2026-10-24 R32 实测修正（I4 差 -223 根因）：终稿门把存疑 finding **复制**进
+                # _pending_review 但不从 findings 摘除 ⇒ 同一条既算 report_included 又算
+                # report_pending，报告侧去向(531) > 落地(308)。此处排除已在台账里的条目
+                # （按 (url,type,parameter) 三元组比对，与 finding_dedup_key 粗粒度一致）。
+                _pend_keys = set()
+                for _pk in (getattr(self, "_pending_review", []) or []):
+                    if isinstance(_pk, dict) and str(_pk.get("kind") or "finding") == "finding":
+                        _pend_keys.add((str(_pk.get("url") or ""),
+                                        str(_pk.get("type") or ""),
+                                        str(_pk.get("parameter") or "")))
                 for _rf in (getattr(self, "findings", []) or []):
                     if not isinstance(_rf, dict):
                         continue
+                    if (str(_rf.get("url") or ""), str(_rf.get("type") or ""),
+                            str(_rf.get("parameter") or "")) in _pend_keys:
+                        continue  # 已计入 report_pending，此处不重复计数
                     ledger_emit("report_included", task_id=_scan_task_id,
                                 kind="finding",
                                 engine=_rf.get("engine") or _rf.get("source"),
