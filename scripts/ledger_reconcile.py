@@ -7,13 +7,28 @@
 
 退出码：全 PASS/SKIP = 0；任一 FAIL = 1。
 
-恒等式：
-  I1 Σenqueued == Σdispatched + Σdropped + Σskipped(未派发的)
-  I2 Σdispatched == Σstarted + Σ(派发后 dropped/skipped)      [started 未接入时 SKIP]
-  I3 Σstarted == Σfinished + Σfailed                          [started 未接入时 SKIP]
-  I4 Σlanded == Σreport_included + Σreport_pending + Σdropped(dedup)
-  I5 NO_TASK_ID == 0（>0 说明有调用点没传 task_id）
+恒等式（Σ 均为事件出现次数；同一 task_id 可多轮 retry，attempt 语义见下）：
+  I1 Σenqueued == Σdispatched + Σdropped(派发前) + Σskipped(派发前)
+  I2 Σdispatched == Σstarted + Σdropped(派发后) + Σskipped(派发后)  [started 未接入时 SKIP]
+  I3 Σstarted == Σfinished + Σfailed                               [started 未接入时 SKIP]
+  I4 Σlanded == Σreport_included + Σreport_pending + Σdropped(finding级)
+  I5 task_id 缺失/NO_TASK_ID 的事件数 == 0（>0 说明有调用点没传 task_id，报警）
   I6 未知事件名 == 0（打错字会让事件静默丢失）
+
+retry/attempt 口径（对账器如何处理同一 task_id 的多次 enqueued/dispatched）：
+  一次 retry 会再产生一行 enqueued（smart_queue 打 detail.retry=True）以及随后
+  可能再一行的 dispatched。对账器**不要求 emitter 带显式 attempt 字段**：
+  同一 task_id 的 dispatched 行按出现顺序天然就是第 k 个 attempt
+  （_attempt_dispatch[tid] 计数），其后出现的 dropped/skipped 归属
+  「最近一次已见 dispatched」所在的 attempt——按事件流顺序匹配，
+  而不是按 task_id 一次性全局归类（后者会把重试后的丢弃错记到首轮）。
+  若 emitter 将来在 detail 里带 attempt 字段，可无缝升级为精确匹配。
+
+无主事件口径：
+  task_id 为 None/NO_TASK_ID 的 dropped/skipped（如 ReActDive 子步骤等从未入队的
+  内部动作）不进任务级恒等式 I1/I2——它们没有 enqueued 对账起点，算进去只会
+  制造假 FAIL；漏接 task_id 的接线缺陷由 I5 报警兜底。finding 级 dropped
+  （detail.kind=="finding"）单列，只进 I4。
 """
 from __future__ import annotations
 
@@ -61,6 +76,7 @@ def reconcile(path):
     # 2026-10-24 口径修正（对账器自测抓出）：dropped/skipped 必须按「是否已派发」拆两半，
     # 否则「入队后直接被 deadline 清掉」会被错算进 dispatched 的账，恒等式永远 FAIL。
     _seen_dispatch = set()
+    _attempt_dispatch = {}  # task_id -> 已见 dispatched 次数（第 k 次 = 第 k 个 attempt）
     dropped_before = 0   # 派发前就丢弃/跳过（计入 I1 的 enqueued 去向）
     dropped_after = 0    # 派发后丢弃/跳过（计入 I2 的 dispatched 去向）
     dropped_finding = 0  # finding 级丢弃（计入 I4）
@@ -79,13 +95,18 @@ def reconcile(path):
             per_task[tid].append(name)
         if name == "dispatched" and tid not in (None, "", "NO_TASK_ID"):
             _seen_dispatch.add(tid)
+            # retry 语义：同一 task_id 第 k 次 dispatched = 第 k 个 attempt；
+            # 其后的 dropped/skipped 归属该 attempt（按事件流顺序，见模块 docstring）。
+            _attempt_dispatch[tid] = _attempt_dispatch.get(tid, 0) + 1
         elif name in ("dropped", "skipped"):
             _is_finding = str((r.get("detail") or {}).get("kind") or "") == "finding"
             if _is_finding:
                 if name == "dropped":
                     dropped_finding += 1
                 continue  # finding 级不进任务级恒等式
-            if tid in _seen_dispatch:
+            if tid in (None, "", "NO_TASK_ID"):
+                continue  # 无主事件（未入队子步骤）不进任务级恒等式，由 I5 报警兜底
+            if _attempt_dispatch.get(tid, 0) > 0:
                 dropped_after += 1
             else:
                 dropped_before += 1

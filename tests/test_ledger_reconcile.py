@@ -101,6 +101,42 @@ def test_unwired_events_skip_not_fail(tmp_path):
     assert "[FAIL] I3" not in out
 
 
+def test_retry_attempt_not_double_counted(tmp_path):
+    """同 task 两轮 retry：enqueued×2 / dispatched×2 / started×1 + 第二轮派发后 dropped。
+
+    attempt 语义：第 2 次 dispatched 是新 attempt，其后的 dropped 归第二轮；
+    I1/I2 仍闭合，不得因「同一 task_id 见过一次 dispatched」而全局归类。
+    """
+    p = _write(tmp_path, [
+        _ev("enqueued", "r"), _ev("dispatched", "r"), _ev("started", "r"),
+        # 第一轮失败回队重试（smart_queue 形态：再入队 + 再派发）
+        _ev("enqueued", "r", detail={"retry": True}),
+        _ev("dispatched", "r"),
+        # 第二轮派发后直接被预算清场
+        _ev("dropped", "r"),
+    ])
+    ok, out = reconcile(p)
+    assert "[PASS] I1" in out, out   # 2 enq == 2 disp
+    assert "[PASS] I2" in out, out   # 2 disp == 1 started + 1 dropped(派发后)
+    assert "[FAIL] I3" in out, out   # started 1 但无 finished/failed => 必须红
+
+
+def test_unowned_skipped_not_in_i1(tmp_path):
+    """无主 skipped（task_id=None，如 ReActDive 子步骤）不得算进 I1 的去向。
+
+    它从未入队；算进去会让 I1 假 FAIL（真实账本里 phases_executor 的
+    react_timeout 事件就是这种形态）。
+    """
+    p = _write(tmp_path, [
+        _ev("enqueued", "a"), _ev("dispatched", "a"),
+        _ev("started", "a"), _ev("finished", "a"),
+        _ev("skipped", None, detail={"reason": "react_timeout", "kind": "react_dive"}),
+    ])
+    ok, out = reconcile(p)
+    assert "[PASS] I1" in out, out
+    assert "[FAIL] I1" not in out, out
+
+
 def test_empty_ledger_passes(tmp_path):
     """空账本不报错（扫描刚开始时）。"""
     p = str(tmp_path / "nonexistent.jsonl")
