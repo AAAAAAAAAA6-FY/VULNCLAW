@@ -56,6 +56,7 @@ import collections
 import json
 import os
 import sys
+import time
 
 KNOWN_EVENTS = {
     "enqueued", "dispatched", "started", "finished", "failed", "skipped", "dropped",
@@ -253,6 +254,28 @@ def reconcile(path, no_summary=False):
     d = ev.get("dispatched", 0)
     identity("I1", ["enqueued"], e, d + dropped_before,
              "  (enqueued vs dispatched+dropped(派发前)+skipped(派发前))")
+    # 2026-10-24 根因诊断（R33 实测）：I1 差值为正时，把"入队但从未派发"的任务按**入队时刻**
+    # 分组打印。真实成因是「生产者没停、消费者已走」（动态补测任务在 sentinel 后仍持续
+    # add_task），分批涌入的特征是每批几十条、时间戳集中在同一秒——与优先级无关。
+    if e > (d + dropped_before):
+        _never = [t for t, names in per_task.items()
+                  if "enqueued" in names and "dispatched" not in names]
+        if _never:
+            _by_ts = collections.Counter()
+            for _t in _never:
+                _parts = str(_t).rsplit("_", 1)
+                _ts = _parts[-1] if len(_parts) == 2 and _parts[-1].isdigit() else "?"
+                _by_ts[_ts] += 1
+            _lead = "       未派发 %d 条，按入队时刻分组：" % len(_never)
+            lines.append(_lead)
+            for _ts, _n in _by_ts.most_common(8):
+                try:
+                    _hms = time.strftime("%H:%M:%S", time.localtime(int(_ts)))
+                except Exception:
+                    _hms = "?"
+                lines.append("         %s  %d 条" % (_hms, _n))
+            if time.localtime().tm_year and _by_ts:
+                lines.append("       判读：分批且集中在少数几秒 = 生成侧仍在灌、消费侧已退出")
 
     # I2/I3 需要 started；当前打点未接入 → SKIP
     identity("I2", ["dispatched", "started"], t_dispatched, t_started + dropped_after,
