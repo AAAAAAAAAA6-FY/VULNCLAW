@@ -124,6 +124,37 @@ _REPRODUCIBLE = (
         "argv": ["--report", "{tmp}"],
         "regen": "python scripts/fixture_health_check.py",
     },
+    # 2026-10-25 补登记：以下 4 份都是**脚本产物**（头部自述「勿手改/重跑即刷新」），
+    # 2026-10-18 那轮工作留下但未登记，导致 TestClassificationIsComplete 红。
+    # out_global=None 表示脚本没有模块级 OUT 常量（产物路径由脚本内部决定）。
+    {
+        "name": "APTS_AUDIT.md",
+        "module": "apts_audit",
+        "out_global": None,
+        "argv": [],
+        "regen": "python scripts/apts_audit.py",
+    },
+    {
+        "name": "CTF_BENCHMARK_RESULT.md",
+        "module": "ctf_benchmark",
+        "out_global": None,
+        "argv": [],
+        "regen": "python scripts/ctf_benchmark.py",
+    },
+    {
+        "name": "MCP_TOOL_EXPORT.md",
+        "module": "export_mcp_manifest",
+        "out_global": None,
+        "argv": [],
+        "regen": "python scripts/export_mcp_manifest.py",
+    },
+    {
+        "name": "MCP_TOOL_EXPORT.json",
+        "module": "export_mcp_manifest",
+        "out_global": None,
+        "argv": [],
+        "regen": "python scripts/export_mcp_manifest.py",
+    },
 )
 
 # --- B 类：机器状态快照 —— 不入库（理由必须非空且 >= 40 字符，由测试强制） ----
@@ -159,6 +190,12 @@ _HANDWRITTEN = frozenset({
     "DEPTH_MUTATION_M1.md",
     "DEPTH_MUTATION_M2.md",
     "EVIDENCE_MISS.md",
+    # 2026-10-25 补登记：以下 4 份是**人写**的过程/调研/方案类报告（无生成脚本），
+    # 2026-10-18 那轮工作留下但未登记，导致 TestClassificationIsComplete 红。
+    "CTF_BENCHMARK_PLAN.md",              # CTF 基准的选题与执行计划
+    "EXTERNAL_TOOLS_SURVEY.md",           # 外部网安工具/项目调研
+    "PURGE_INTEGRATION.md",               # vulnclaw ↔ dsh-purge 接线记录
+    "SUPERANALYST_ROADMAP_20261018.md",   # 四阶段路线收口报告
 })
 # ⚠️ 2026-10-11 文档整理：原在此处的 4 个条目
 #   FIXTURE_HEALTH_1.md / _2.md / _3.md / FIXTURE_HEALTH_TPL.md 已删除。

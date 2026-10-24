@@ -857,10 +857,12 @@ Burp Intruder 模糊测试：对 URL 标记位（默认 FUZZ）逐 payload 发�
 
 | op | 说明 |
 |---|---|
+| `active_scan` | 对目标发起主动扫描（ZAP/nuclei 类；主动发包但不落地数据） |
 | `blind_repro` | 盲复现验证：不看发现者推理/载荷，独立重打目标以压误报（探测级，不提数不提权） |
 | `db_data_extraction` | 对已确认的注入点做数据库结构/数据导出（sqlmap --dbs/--columns/--dump 等拖库动作） |
 | `exploit_chain` | 执行深度利用链（POC 生成 + 自动利用 + 回连确认） |
 | `exploit_verify` | 对已确认漏洞执行利用验证（发送真实攻击载荷） |
+| `gadget_payload_gen` | 生成可直接用于 RCE 的反序列化/内存马载荷（ysoserial 类工具） |
 | `msf_exploit` | 通过 Metasploit RPC 实际执行漏洞利用模块 |
 | `msf_shell_write` | 向已建立的 MSF 会话 shell 写入命令 |
 | `privilege_escalation` | 尝试权限提升（对已获低权 shell 的目标执行提权验证命令） |
