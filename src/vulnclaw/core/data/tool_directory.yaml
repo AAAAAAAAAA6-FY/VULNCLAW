@@ -47,6 +47,29 @@ tools:
     side_effect: write
     ver: "2.17.0"
     danger: guarded
+  # ---- 2026-10-25 补录：mitmdump（修既有红 test_directory_is_single_source_of_truth）----
+  # 诊断（实测，非推断）：thirdparty/tools.yaml:56 早已登记 mitmdump 的 executable/
+  #   default_args/timeout，且**二进制真的在**（venv/Scripts/mitmdump.exe，mitmproxy
+  #   12.3.0，pip 装进 venv）—— 但治目从未声明它，git 历史里**一次都没有过**
+  #   （git log -S mitmdump -- tool_directory.yaml 为空；对照 -S ysoserial 能命中
+  #   4f97d9c）。⇒ 这是**真·漏声明**，不是两清单"口径分歧"，所以修法是**补声明**，
+  #   而不是把差异塞进白名单（塞白名单等于把漏声明洗成"可解释"）。
+  # ⚠️ 可用性依赖解释器：_interpreter_bin_dir() 只在 **venv 解释器**下返回
+  #   venv/Scripts；用系统 python 时返回 None ⇒ tool_available("mitmdump")=False。
+  #   实测：系统 python3.14 → False；venv/Scripts/python.exe → True。这不是缺陷
+  #   （_interpreter_bin_dir 明写"非 venv 返回 None，避免把系统全局工具误判成项目
+  #   已就绪"），而是**部署前提**：本仓 pip 型工具必须在 venv 下运行才可见。
+  # 能力标签 http_capture **不进 capabilities 段**：它没有可替代候选、也没有降级链
+  #   （代理抓包是单件设施），与 java_deser_payload / web_scan 同形（治目中已有 4 个
+  #   "仅标签"能力）。故不写进 candidates，避免制造一条永远只有 1 项的假降级链。
+  mitmdump:
+    capability: http_capture
+    evidence_shape: "flows[]"
+    when_to_use: "需要对目标做全量流量捕获/改包（Burp 替代）"
+    limitations: "需在 venv 解释器下才可见；仅登记 CLI 形态，未接线调用点"
+    side_effect: read
+    ver: "12.3.0"
+    danger: safe
   subfinder:
     capability: subdomain_enum
     evidence_shape: "subdomains[]"
@@ -97,6 +120,33 @@ tools:
     evidence_shape: "secrets[]"
     when_to_use: "仓库/备份文件里可能有硬编码凭证"
     limitations: "高熵字符串误报多"
+    side_effect: read
+    danger: safe
+  # ---- 2026-10-25："第二工具"占位声明（P0，**本机未安装，未下载**）----
+  # 为什么现在就写进治目而不是"等装好再写"：
+  #   ① 候选链必须引用**已声明**的工具（守卫 test_capability_chains_reference_
+  #      declared_tools 机械拦截 "candidates 里有、tools 段没有"）；
+  #   ② 声明体自带 when_to_use/limitations/evidence_shape，工具一落地即被
+  #      能力链与治理视图识别，**零 Python 改动**；
+  #   ③ 未安装 ⇒ resolve_tool_path() 返回 None ⇒ available=False ⇒
+  #      capability_dispatch 以 reason="unusable" 显式跳过（不是静默跳过）。
+  # ⚠️ 不填 ver / sha256：**没有二进制就没有可信的版本钉定值与哈希**，
+  #   填一个猜的值会污染供应链校验口径（治目顶部约定：ver 是"期望版本"）。
+  #   安装后请补 ver + sha256，并在 thirdparty/tools.yaml 补运行参数。
+  # ⚠️ 不在 core/utils.py::THIRDPARTY_TOOLS 里 ⇒ --download-thirdparty 取不到它，
+  #   与 commix 的"结构性不可得"不同：这里是**已知的待接线**，装好后本链自动生效。
+  trufflehog:
+    capability: secret_scan
+    evidence_shape: "secrets[]"
+    when_to_use: "需要与 gitleaks 不同的正则引擎做第二意见（互补 secret 模式）"
+    limitations: "本机未安装；未验证旗标与输出结构（声明≠接线，见上方纪律）"
+    side_effect: read
+    danger: safe
+  feroxbuster:
+    capability: dir_brute
+    evidence_shape: "paths[]"
+    when_to_use: "需要递归 + 自适应过滤的层级目录爆破（与 ffuf 扁平模式互补）"
+    limitations: "本机未安装；未验证旗标与输出结构（声明≠接线，见上方纪律）"
     side_effect: read
     danger: safe
   # 2026-10-15 移除 waybackurls / waybackrobots / gospider / fff / commix —— 见
@@ -413,9 +463,15 @@ capabilities:
     candidates: [nuclei]
     builtin_fallback: none
   dir_brute:
-    candidates: [ffuf]
+    # 2026-10-25：补第二引擎 feroxbuster（P0，见 docs/design/
+    #   TOOLCHAIN_SELECTION_AND_REA_BORROW.md §二 "dir_brute: ffuf → 建议补
+    #   feroxbuster"，理由：ferox 自带递归 + 自适应过滤，ffuf 扁平快速，组合覆盖层级目录）。
+    #   ⚠️ **本机未安装**（thirdparty/ 无此二进制，PATH 亦无）—— 与 trufflehog 同为
+    #   有意的占位：available=False ⇒ 派发层跳过，**装好即生效，不装零影响**。
+    candidates: [ffuf, feroxbuster]
     builtin_fallback: none
-    # 2026-09-18：dirsearch 已移除（实测 thirdparty/dirsearch/ 不存在）→ 候选链收敛为 ffuf。
+    # 顺序语义：primary = ffuf（实测可用，thirdparty/ffuf.exe）；feroxbuster 次之（未安装）。
+    # 2026-09-18：dirsearch 已移除（实测 thirdparty/dirsearch/ 不存在）→ 候选链曾收敛为 ffuf。
     # 2026-09-17：原为 [ffuf, gobuster, dirbuster] → 移除零调用的后两者。
     # 2026-10-15：fff 声明已删除（它**从来不在本链里**）；ffuf 仍是唯一目录爆破候选。
     # 注意——`core/mcp_server.SCANNER_UA_PATTERNS` 里的 "gobuster"/"dirbuster"
@@ -442,8 +498,17 @@ capabilities:
     candidates: [interactsh-client]
     builtin_fallback: builtin_dnslog         # dnslog.cn 通道（已实证可用）
   secret_scan:
-    candidates: [gitleaks, trivy]
+    # 2026-10-25：补第二引擎 trufflehog（P0，见 docs/design/
+    #   TOOLCHAIN_SELECTION_AND_REA_BORROW.md §二 "secret_scan: gitleaks → 建议补
+    #   trufflehog"，理由：正则引擎不同、secret 模式互补）。
+    #   ⚠️ **本机未安装**（thirdparty/ 无此二进制，PATH 亦无）—— 这是**有意的占位**：
+    #   resolve_capability() 用 resolve_tool_path() 判定 available，缺失即
+    #   available=False / usable=False ⇒ 派发层（capability_dispatch）明确跳过并记
+    #   reason=unusable。**装好即生效，不装零影响**，故无需先下载再声明。
+    candidates: [gitleaks, trivy, trufflehog]
     builtin_fallback: none
+    # 顺序语义：primary = gitleaks（实测可用，thirdparty/gitleaks/gitleaks.exe）；
+    #   trivy 第二（实测可用，thirdparty/trivy.exe）；trufflehog 第三（未安装）。
   param_discovery:
     candidates: [arjun]
     builtin_fallback: none

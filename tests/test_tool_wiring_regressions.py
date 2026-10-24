@@ -636,6 +636,18 @@ _GOVERNED_NOT_IN_RUNTIME_MANIFESTS = {
                        "scan.py（scan -t URL --profile X --no-proxy --no-passive "
                        "--initial-qps 1），仅 scripts/ctf_benchmark.py 调用，"
                        "无需 tools.yaml 配置",
+    # 2026-10-25 补录：P0「第二工具」占位声明（**本机未安装，未下载**）。
+    # 为什么**不**往 thirdparty/tools.yaml 写运行参数（否则本白名单不该需要）：
+    #   tools.yaml 头部约定第 2 条明写"模板必须是真实 -h 输出里存在的旗标"，
+    #   本仓已有两次因猜测旗标而"每次调用必失败"的事故（katana -json / cdncheck -json）。
+    #   二进制都没装 ⇒ 拿不到 -h ⇒ 写任何 default_args 都是猜。故此处**如实留白**，
+    #   等安装后补 ver/sha256 + tools.yaml 参数，那时白名单必须同步删除（见下方反向断言）。
+    "trufflehog": "P0 secret_scan 第二引擎（治目已声明 candidates，available=False ⇒ "
+                  "capability_dispatch 以 reason=unusable 显式跳过）。本机未安装，"
+                  "未验证旗标/输出结构 ⇒ 不写 tools.yaml（禁止猜旗标）；安装后补参数并删除本条",
+    "feroxbuster": "P0 dir_brute 第二引擎（治目已声明 candidates，available=False ⇒ "
+                   "capability_dispatch 以 reason=unusable 显式跳过）。本机未安装，"
+                   "未验证旗标/输出结构 ⇒ 不写 tools.yaml（禁止猜旗标）；安装后补参数并删除本条",
 }
 
 # AI 可调用（ai/tools.py specs）但参数不在 tools.yaml/tools_auto 的 —— 参数自足构造。
@@ -681,6 +693,63 @@ def _load_ai_specs() -> set:
                 if isinstance(el, ast.Tuple) and el.elts and isinstance(el.elts[0], ast.Constant):
                     out.add(el.elts[0].value)
     return out
+
+
+# 2026-10-25：白名单的**反向断言**。
+# 为什么需要它：原白名单只有单向语义（"治目声明了但运行清单没有" ⇒ 豁免），
+# 于是**工具装好并补齐 tools.yaml 参数后，白名单条目会永远留着**，把真实差异
+# 悄悄豁免掉 —— 这正是本项目反复出现的"守卫变橡皮章"形态。
+# 判定口径（2026-10-25 实测校正）：只看**人为维护**的两处 ——
+#   `thirdparty/tools.yaml`（手写运行参数）与 `ai/tools.py` 的 specs。
+#   ⚠️ **不能**把 `tools_auto.yaml` 算进来：它是 `discover_auto_tools()` 扫盘
+#   自动派生的，**跑测试本身就会重写它**（实测：先探测得到交集 {trivy}，
+#   跑完一轮 pytest 后同一份代码得到 {trivy, nikto} —— nikto 是被自动扫进去的）。
+#   拿一个会被测试改写的文件当判据 = 守卫自身不确定。
+#   semgrep/codeql/slither/trivy/nikto 的豁免理由是"参数不经 tools.yaml"
+#   （硬编码或适配器直调），与"工具根本不在清单里"是两类，故它们不该被判 stale。
+# ⚠️ 不联网；纯静态读文件。
+def test_manifest_whitelist_entries_are_not_stale():
+    """白名单里的名字若已写进手写参数清单，豁免必须删除（否则守卫变橡皮章）。"""
+    handwritten = _load_yaml_tool_names("thirdparty/tools.yaml") | _load_ai_specs()
+    assert len(handwritten) >= 5, f"手写清单解析异常: {len(handwritten)}"
+    stale = sorted(set(_GOVERNED_NOT_IN_RUNTIME_MANIFESTS) & handwritten)
+    assert not stale, (
+        "以下白名单条目已进入运行清单（tools.yaml/tools_auto.yaml/ai specs），"
+        "豁免已失效，请从 _GOVERNED_NOT_IN_RUNTIME_MANIFESTS 删除: " + str(stale))
+
+
+# 2026-10-25：「未安装占位」的一致性断言。
+# 占位声明的**全部价值**在于"装好即生效，不装零影响"。它的两个失效方式都是静默的：
+#   ① 占位工具悄悄变成 primary（顺序写错）⇒ 产线主路径指向不存在的工具；
+#   ② 占位工具被写成 available=True 的样子（有人给未安装的工具编 ver/sha256）
+#      ⇒ 供应链校验口径被污染。
+# 本用例把这两条都钉死。
+def test_uninstalled_placeholder_candidates_stay_last_and_unpinned():
+    """未安装的占位候选必须：① 排在链尾 ② 不编造 ver。"""
+    import yaml
+    d = yaml.safe_load(
+        (_SRC / "vulnclaw" / "core" / "data" / "tool_directory.yaml")
+        .read_text(encoding="utf-8")) or {}
+    tools = d.get("tools") or {}
+    caps = d.get("capabilities") or {}
+    placeholders = {"trufflehog", "feroxbuster"}
+    assert placeholders <= set(tools), (
+        f"占位工具未在治目 tools 段声明: {sorted(placeholders - set(tools))}")
+    for name in sorted(placeholders):
+        spec = tools.get(name) or {}
+        declared_ver = spec.get("ver")
+        assert not declared_ver, (
+            f"{name} 未安装却声明了 ver={declared_ver!r}；"
+            "没有二进制就没有可信版本，禁止编造")
+        # 必须在至少一条能力链里（否则占位无意义）
+        chains = [c for c, s in caps.items()
+                  if name in ((s or {}).get("candidates") or [])]
+        assert chains, f"{name} 不在任何 capabilities.candidates 里，占位无意义"
+        for c in chains:
+            cands = (caps.get(c) or {}).get("candidates") or []
+            assert cands[-1] == name, (
+                f"{c} 链里 {name} 不是最后一位（实际 {cands}）——"
+                "未安装的占位只能作 fallback，不能抢占 primary")
 
 
 def _run_tool_literals() -> set:
