@@ -6,6 +6,17 @@ os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
 os.environ.setdefault("PYTHONPYCACHEPREFIX", "")
 # 2. Nuclei/uncover HOME 垃圾重定向
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 2026-10-24 ledger isolation (R33 lesson, must take effect early):
+# task_ledger.py writes a PROCESS-SHARED append-only file by default at
+# _runtime_cache/ledger/task_events.jsonl. pytest has 10+ SmartTaskQueue fixtures
+# and thousands of add_task calls => one regression run pollutes real scan ledger
+# (measured 1757 -> 5871 events, 5 processes mixed, I1 diff +310 -> +3516).
+# setdefault: do not override an explicit caller value; env var (not module const)
+# so subprocess children inherit the same isolated dir.
+os.environ.setdefault(
+    "VULNCLAW_LEDGER_DIR",
+    os.path.join(PROJECT_ROOT, "_runtime_cache", "tmp", "pytest_ledger"),
+)
 # 2b. tempfile 落点钉死（2026-10-15）：本机 `%TEMP%` 对 Python 子进程不可写
 #     （实测 `PermissionError [Errno 13]`；同一目录从 pwsh 可写 ⇒ 是该子进程令牌的
 #     属性，不是目录 ACL）⇒ `tempfile` 逐候选目录探测全部失败后**回退到 CWD**，而

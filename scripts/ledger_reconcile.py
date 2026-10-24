@@ -116,10 +116,25 @@ def _fkey(r):
             str(r.get("param") or ""))
 
 
-def reconcile(path, no_summary=False):
+def reconcile(path, no_summary=False, only_process=None):
     recs, _ = _load(path)
+    # 2026-10-24 进程/队列隔离（R33 教训）：账本是进程级共享追加文件，而 SmartTaskQueue
+    # 有多个实例（orchestrator 主队列 / dag_executor 装配队列 / pytest 夹具各一个）。
+    # 不隔离时，「A 队列 enqueued、B 队列 dispatched」与「任务凭空消失」在账本里逐字相同。
+    if only_process:
+        _pfx = str(only_process)
+        _kept = []
+        for _r in recs:
+            if "_bad_line" in _r:
+                _kept.append(_r)
+                continue
+            _q = str((_r.get("detail") or {}).get("queue_id") or "")
+            if _q.startswith(_pfx):
+                _kept.append(_r)
+        recs = _kept
     ev = collections.Counter()
     per_task = collections.defaultdict(list)
+    per_task_rows = collections.defaultdict(list)  # task_id -> [完整事件记录]（queue_id 分组诊断用）
     unknown = collections.Counter()
     no_task = 0
     bad = 0
@@ -170,6 +185,7 @@ def reconcile(path, no_summary=False):
                 _alarm_break[(name, str(r.get("engine") or ""))] += 1
         else:
             per_task[tid].append(name)
+            per_task_rows[tid].append(r)
         # ---- 轨分流（2026-10-24 实测：kind 在事件顶层）----
         if kind in SUMMARY_KINDS:
             continue  # 汇总行（报告前快照计数）不进任何恒等式，防与逐条行双计
@@ -229,6 +245,8 @@ def reconcile(path, no_summary=False):
         lines.append("[%s] %-3s %s" % (status, name, detail))
 
     lines.append("账本: %s" % path)
+    if only_process:
+        lines.append("进程过滤: queue_id 前缀 %s（无 queue_id 的历史数据已排除）" % only_process)
     lines.append("事件总数: %d   task_id 数: %d   坏行: %d" % (len(recs), len(per_task), bad))
     if bad:
         emit("FAIL", "I0", "存在 %d 行非法 JSON" % bad)
@@ -261,6 +279,23 @@ def reconcile(path, no_summary=False):
         _never = [t for t, names in per_task.items()
                   if "enqueued" in names and "dispatched" not in names]
         if _never:
+            # 2026-10-24 队列实例分组（P1 实现 detail.queue_id）：
+            # 同一 queue_id 内「有 enqueued 无 dispatched」才是真丢失；
+            # 跨 queue_id 则是「入队到 A、消费走 B」的分裂，不是丢失。
+            _by_q = collections.Counter()
+            for _t in _never:
+                for _r2 in per_task_rows.get(_t, []):
+                    if str(_r2.get("event") or "") == "enqueued":
+                        _by_q[str((_r2.get("detail") or {}).get("queue_id") or "(no-queue-id)")] += 1
+                        break
+            _q_rows = [x for x in _by_q.items() if x[0] != "(no-queue-id)"]
+            if _q_rows:
+                lines.append("       按队列实例分组（同实例内未派发才是真丢失）：")
+                for _q, _n in sorted(_q_rows, key=lambda x: -x[1])[:6]:
+                    lines.append("         %-14s %d 条" % (_q, _n))
+            _noq = _by_q.get("(no-queue-id)", 0)
+            if _noq:
+                lines.append("         %-14s %d 条（未带 queue_id：P1 打点前的历史数据或绕过 add_task）" % ("(no-queue-id)", _noq))
             _by_ts = collections.Counter()
             for _t in _never:
                 _parts = str(_t).rsplit("_", 1)
@@ -368,8 +403,10 @@ def main():
     ap = argparse.ArgumentParser(description="任务账本对账器")
     ap.add_argument("--ledger", default=os.path.join("_runtime_cache", "ledger", "task_events.jsonl"))
     ap.add_argument("--no-summary", action="store_true", help="省略每 task_id 事件序列段")
+    ap.add_argument("--process", default=None,
+                    help="只对某进程的队列对账（queue_id 前缀 p<pid>）；账本跨进程共享时必用")
     a = ap.parse_args()
-    ok, report = reconcile(a.ledger, no_summary=a.no_summary)
+    ok, report = reconcile(a.ledger, no_summary=a.no_summary, only_process=a.process)
     print(report)
     return 0 if ok else 1
 

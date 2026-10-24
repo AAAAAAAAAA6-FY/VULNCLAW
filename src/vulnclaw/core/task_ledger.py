@@ -29,7 +29,12 @@ from typing import Any, Dict, Optional
 
 __all__ = ["ledger_emit", "ledger_path", "LEDGER_DIR", "LEDGER_PATH"]
 
-LEDGER_DIR = os.path.join("_runtime_cache", "ledger")
+# 2026-10-24 账本隔离（R33 教训）：账本是**进程级共享追加文件**，而同一台机器上
+# 会同时跑真实扫描与 pytest（后者有 10+ 个 SmartTaskQueue 夹具、数千次 add_task）。
+# 不隔离时测试数据会把真实扫描的恒等式彻底污染 —— 实测跑完回归后账本从 1757 涨到
+# 5871 条、混入 5 个进程，I1 差值从 +310 变成 +3516，完全没有信号。
+# 约定：`VULNCLAW_LEDGER_DIR` 可覆盖目录（测试/临时验证用临时目录隔离）。
+LEDGER_DIR = os.environ.get("VULNCLAW_LEDGER_DIR") or os.path.join("_runtime_cache", "ledger")
 LEDGER_PATH = os.path.join(LEDGER_DIR, "task_events.jsonl")
 
 _lock = threading.Lock()

@@ -12,6 +12,7 @@
 
 import asyncio
 import heapq
+import os
 import time
 from dataclasses import dataclass, field
 
@@ -91,6 +92,39 @@ def _ledger_task_fields(task_data, priority_tier):
         "source": task_data.get("source") or "taskgen",
         "priority_tier": priority_tier,
     }
+
+
+# ============================================================
+# L1 账本：队列实例身份（R33「入队后从未派发」诊断修法）。
+#
+# 账本是**进程级共享的追加文件**（task_ledger.LEDGER_DIR 相对 CWD），而本仓
+# SmartTaskQueue 有多个实例：orchestrator.run 一个（orchestrator.py:2808）、
+# DAG attack 装配一个（dag/executor.py:412）、pytest 夹具各一个（tests 里 11 处
+# SmartTaskQueue() 真跑 taskgen）。没有实例标识时，「A 队列 enqueued、B 队列
+# dispatched」在账本里与「任务凭空消失」**逐字相同** —— R33 的 186 条正是这种形态。
+#
+# 序号保证跨实例唯一（id() 会被 GC 复用：pytest 夹具反复建/毁队列，单用 id 会把
+# 两个不同实例读成同一个）；十六进制 id 保留「同实例可肉眼关联」的能力。
+# 只进 detail，不改任何业务字段与本文件既有控制流。
+# ============================================================
+_QUEUE_INSTANCE_SEQ = 0
+
+
+def _next_queue_uid(owner) -> str:
+    """生成跨进程唯一的队列实例标识（形如 p39724_q3_1f4a2b0）。
+
+    **必须带 pid**：账本文件路径是相对 CWD 的固定路径，同一仓库下并发的
+    pytest 进程、DAG 子进程、真实扫描进程会**写同一个 jsonl**。少了 pid，
+    「另一个进程的队列」与「本进程的队列」在账本里就无法区分 —— 而这正是
+    R33「入队后从未派发」的成因本体。
+    """
+    global _QUEUE_INSTANCE_SEQ
+    _QUEUE_INSTANCE_SEQ += 1
+    try:
+        _pid = os.getpid()
+    except Exception:  # noqa: BLE001 - 极端环境取不到 pid 时退化为纯序号
+        _pid = 0
+    return "p%d_q%d_%x" % (_pid, _QUEUE_INSTANCE_SEQ, id(owner))
 
 
 @dataclass
@@ -198,7 +232,17 @@ class SmartTaskQueue:
         # 参数名（实证：5 处源头闸门后仍有 99 个 `<%- month.getName() %>` 任务入队）。
         self._stats["total_param_rejected"] = 0
 
+        # L1 账本：本实例身份。所有 enqueued/dispatched/dropped 的 detail.queue_id
+        # 都带它 ⇒ 对账器能区分「同一队列内丢失」与「enqueue 到 A、消费走 B」。
+        # 纯只读附加字段，不参与任何调度判定。
+        self._queue_uid = _next_queue_uid(self)
+
         logger.info("📋 智能任务队列已创建")
+
+    @property
+    def queue_uid(self) -> str:
+        """队列实例标识（进程内唯一，只用于账本关联与诊断）。"""
+        return self._queue_uid
 
     @staticmethod
     def _heap_wrap(queue, pos: int) -> None:
@@ -253,6 +297,52 @@ class SmartTaskQueue:
         if len(self._enqueued_keys) > self._dedup_keys_cap:
             self._enqueued_keys.clear()
 
+    def _ledger_queue_detail(self, **extra) -> Dict:
+        """L1 账本：队列侧公共 detail。
+
+        每一项都只读本实例状态、绝不抛异常（ledger_emit 自身吞异常 ⇒ 零控制流影响）：
+          queue_id      —— 实例身份，对账器据此判定「enqueue 到 A / 消费走 B」的分裂；
+          queue_depth   —— 堆内条数（含 sentinel）；
+          queue_pending —— pending 表条数（含执行中，比堆深更能反映真实在办量）；
+          sealed        —— 生产端是否已封板。封板后入队 = 消费者已收到 sentinel 退出，
+                           该任务只有 enqueued 没有 dispatched，是本文件唯一无法自救的
+                           「幽灵入队」形态（投递方是 taskgen/live_intake，不在本文件），
+                           打上标记让对账器一眼区分「幽灵」与「真丢失」。
+        """
+        d: Dict = {}
+        try:
+            d["queue_id"] = self._queue_uid
+            d["queue_depth"] = len(self._queue)
+            d["queue_pending"] = len(self._pending_tasks)
+            d["sealed"] = bool(self._production_done)
+        except Exception:  # noqa: BLE001 - 诊断字段缺失不得影响入队/派发
+            audit_suppressed()
+        d.update(extra)
+        return d
+
+    def _ledger_queue_reject(self, task_id: str, reason: str, **extra) -> None:
+        """L1 账本：add_task 在**入队之前**拒收时留痕（否则该 task_id 在账本里完全不存在）。
+
+        为什么 task_id 传 None（而不是刚生成的 task_id）：该任务从未进入 _queue，
+        对账恒等式 I1 的起点是 enqueued，给它一条无 enqueued 的 dropped 会把
+        dropped(派发前) 记到不存在的入队上 ⇒ I1 变负数。按铁律3 的「缺 id 显式传
+        None + kind 标签」协议（对账器 I5 把带 kind 的 NO_TASK_ID 视为设计协议），
+        真实 task_id 放在 detail 里保留可追溯性：既让拒收可见，又不污染 I1。
+        """
+        try:
+            ledger_emit(
+                "dropped",
+                task_id=None,
+                kind="queue_reject",
+                engine=extra.pop("engine", None),
+                target=extra.pop("target", None),
+                detail=self._ledger_queue_detail(
+                    reason=reason, task_id_issued=task_id, **extra
+                ),
+            )
+        except Exception:  # noqa: BLE001 - 账本故障不得影响入队
+            audit_suppressed()
+
     async def add_task(self, task_data: Dict, priority: int = 5) -> str:
         """
         添加任务
@@ -285,6 +375,14 @@ class SmartTaskQueue:
                     if not _p_clean:
                         self._stats["total_param_rejected"] += 1
                         logger.debug("[queue] 拒收垃圾参数任务: %s/%s", task_data.get("engine"), _p_raw)
+                        # L1 账本：拒收也是去向（原先完全静默 ⇒ 对账器只看到 task_id 凭空少一个）
+                        self._ledger_queue_reject(
+                            task_id, "param_rejected",
+                            engine=task_data.get("engine"),
+                            target=task_data.get("url") or task_data.get("target"),
+                            source="taskgen",
+                            param=str(_p_raw)[:120],
+                        )
                         return task_id
                     if _p_clean != str(_p_raw):
                         task_data = dict(task_data)
@@ -309,6 +407,15 @@ class SmartTaskQueue:
                         logger.debug(
                             "[queue] 去重丢弃重复任务 %s（已在队: %s）", _dk, _prev
                         )
+                        # L1 账本：去重丢弃留痕（detail 带被撞的 key 与持有者，便于复核）
+                        self._ledger_queue_reject(
+                            task_id, "dedup_key",
+                            engine=task_data.get("engine"),
+                            target=task_data.get("url") or task_data.get("target"),
+                            param=task_data.get("param"),
+                            source=task_data.get("source") or "taskgen",
+                            dedup_key=_dk, held_by=_prev,
+                        )
                         return task_id
 
             # 检查队列大小
@@ -324,6 +431,17 @@ class SmartTaskQueue:
                         "⚠️ [queue] 队列已满(%s)，新任务优先级 %s <= 最低 %s，丢弃: %s",
                         len(self._queue), _final_priority, lowest.priority,
                         task_data.get("param") or task_data.get("engine") or task_data.get("type"),
+                    )
+                    # L1 账本：队列满拒收留痕（新旧优先级一并记录，便于判断是容量问题还是排序问题）
+                    self._ledger_queue_reject(
+                        task_id, "queue_full",
+                        engine=task_data.get("engine"),
+                        target=task_data.get("url") or task_data.get("target"),
+                        param=task_data.get("param"),
+                        source=task_data.get("source") or "taskgen",
+                        new_priority=_final_priority,
+                        lowest_priority=lowest.priority,
+                        max_size=self._max_size,
                     )
                     return task_id
                 # 审计F: 覆盖最低优先级槽位 + 局部堆修复（O(log n)），
@@ -361,7 +479,14 @@ class SmartTaskQueue:
                     self._param_task_map[param].append(task_id)
 
                 # L1 账本：入队边界（队列满时抢占最低优先级槽位，同样算成功入队）
-                ledger_emit("enqueued", task_id=task_id, **_ledger_task_fields(task_data, _final_priority))
+                # 顺序核对（R33 任务书第 3 条）：本行**本来就在** `self._queue[lowest_pos] = task`
+                # + `_heap_wrap` + `_pending_tasks[...] = task` 之后 ⇒ 打点即事实，无需搬移。
+                ledger_emit(
+                    "enqueued",
+                    task_id=task_id,
+                    **_ledger_task_fields(task_data, _final_priority),
+                    detail=self._ledger_queue_detail(evicted=lowest.task_id),
+                )
 
                 return task_id
 
@@ -380,7 +505,14 @@ class SmartTaskQueue:
                 self._param_task_map[param].append(task_id)
 
             # L1 账本：入队边界（常规 heappush 入队成功）
-            ledger_emit("enqueued", task_id=task_id, **_ledger_task_fields(task_data, _final_priority))
+            # 顺序核对（R33 任务书第 3 条）：本行在 heapq.heappush / _pending_tasks /
+            # _record_dedup_key **之后** ⇒ 不存在「先打点、后 heappush 失败」的假入队。
+            ledger_emit(
+                "enqueued",
+                task_id=task_id,
+                **_ledger_task_fields(task_data, _final_priority),
+                detail=self._ledger_queue_detail(),
+            )
 
             return task_id
 
@@ -418,6 +550,17 @@ class SmartTaskQueue:
 
                 # 检查是否已被完成
                 if task.task_id in self._completed_tasks:
+                    # L1 账本（R33 修法）：原实现在这里**静默 continue** ——
+                    # 任务的 enqueued 已在账本里，却既没有 dispatched 也没有
+                    # dropped/skipped ⇒ 对账器看到的是「凭空消失」，与 R33
+                    # 的「186 条只有 enqueued」形态逐字相同。补一条 dropped，
+                    # 让真实去向可对账（控制流不变：仍然 continue）。
+                    ledger_emit(
+                        "dropped",
+                        task_id=task.task_id,
+                        **_ledger_task_fields(task.task_data, task.priority),
+                        detail=self._ledger_queue_detail(reason="already_completed"),
+                    )
                     continue
 
                 # 检查是否达到最大重试次数
@@ -428,6 +571,17 @@ class SmartTaskQueue:
                     # is_drained() 永远为 False → sentinel 永不广播 →
                     # worker 空转轮询 → attack 节点无限挂起
                     self._pending_tasks.pop(task.task_id, None)
+                    # L1 账本（R33 修法）：重试耗尽也是「入队后未派发」的真实去向，
+                    # 原实现只加统计不落事件 ⇒ 账本上同样表现为凭空消失。
+                    ledger_emit(
+                        "dropped",
+                        task_id=task.task_id,
+                        **_ledger_task_fields(task.task_data, task.priority),
+                        detail=self._ledger_queue_detail(
+                            reason="retry_exhausted",
+                            retry_count=task.retry_count,
+                        ),
+                    )
                     continue
 
                 # 返回任务
@@ -438,7 +592,10 @@ class SmartTaskQueue:
                     "dispatched",
                     task_id=task.task_id,
                     **_ledger_task_fields(task.task_data, task.priority),
-                    detail={"queue_depth": len(self._queue)},
+                    # detail.queue_id ⇒ 对账器可按实例分组：同一 queue_id 内
+                    # 「有 enqueued 无 dispatched」才是真丢失；跨 queue_id 则是
+                    # 「enqueue 到 A、消费走 B」的分裂（R33 的成因）。
+                    detail=self._ledger_queue_detail(),
                 )
                 return task.task_id, task.task_data
 
@@ -555,6 +712,7 @@ class SmartTaskQueue:
                 "finished" if success else "failed",
                 task_id=task_id,
                 **_ledger_task_fields(_ltask, _lprio),
+                detail=self._ledger_queue_detail(success=bool(success)),
             )
             # SP16.1 回注：执行失败 → bandit 负样本
             # 保守策略：成功但无产出不降权（避免误伤慢热组合），仅失败落地
@@ -579,6 +737,13 @@ class SmartTaskQueue:
         async with self._lock:
             n = 0
             kept: List[PrioritizedTask] = []
+            # L1 账本：清场前的真孤儿快照（堆里有、pending 里没有 ⇒ 永远不会被
+            # get_next_full 之外的路径回收，重建时会静默消失）。
+            _orphan_before_clear = [
+                t for t in self._queue
+                if t.task_id != DONE_SENTINEL_TASK_ID
+                and t.task_id not in self._pending_tasks
+            ]
             for tid in list(self._pending_tasks.keys()):
                 if tid == DONE_SENTINEL_TASK_ID:
                     continue
@@ -595,7 +760,25 @@ class SmartTaskQueue:
                     "dropped",
                     task_id=tid,
                     **_ledger_task_fields(task.task_data, task.priority),
-                    detail={"reason": reason},
+                    detail=self._ledger_queue_detail(reason=reason),
+                )
+            # L1 账本（R33 修法）：重建 _queue 时，凡是「还在堆里但已不在
+            # _pending_tasks」的条目会被**无声丢弃**（原实现只留 sentinel 与 kept）。
+            # 这类条目在账本上表现为「有 enqueued、无 dispatched、无 dropped」，
+            # 与 R33 的 186 条同形。补一条 dropped 让去向可见；**不改重建逻辑本身**
+            #（返回计数 n 的口径也不变，仍是 _pending_tasks 的条数）。
+            #
+            # ⚠️ 孤儿必须在**清场前**取样（_orphan_before_clear）：上面第一循环刚判
+            # 失败的任务此刻仍在堆里，若在清场后按「不在 pending」判定，会把它们
+            # 二次计为 dropped ⇒ I1 变负。取差集得到的是「入队即与 pending 失联」的真孤儿。
+            for _t in _orphan_before_clear:
+                ledger_emit(
+                    "dropped",
+                    task_id=_t.task_id,
+                    **_ledger_task_fields(_t.task_data, _t.priority),
+                    detail=self._ledger_queue_detail(
+                        reason="queue_rebuild_orphan", clear_reason=reason
+                    ),
                 )
             self._queue = [t for t in self._queue if t.task_id == DONE_SENTINEL_TASK_ID]
             self._queue.extend(kept)
@@ -635,7 +818,9 @@ class SmartTaskQueue:
                 "enqueued",
                 task_id=task_id,
                 **_ledger_task_fields(task.task_data, task.priority),
-                detail={"retry": True, "retry_count": task.retry_count},
+                detail=self._ledger_queue_detail(
+                    retry=True, retry_count=task.retry_count
+                ),
             )
             return True
 

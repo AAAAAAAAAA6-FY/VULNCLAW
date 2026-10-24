@@ -40,6 +40,62 @@ def _tid(task: Any):
     except Exception:  # noqa: BLE001 - 取 id 失败不得影响执行主流程
         return None
 
+
+# ============================================================
+# 提前 return 的语义纠正：**未执行** ≠ finished/failed
+# ============================================================
+# 2026-10-24 阶段2 账本（R33 对账暴露）：_run_one_task 有多处提前 return（D2 越界剔除 /
+# AI 引擎黑名单 / SP27 指令排除 / deadline 耗尽 / 预算清扫 / 未知任务类型）——它们
+# **都进不了 _lifecycle**，因此账本里没有 started。但原实现只调
+# complete_task(task_id, success=...)，而 complete_task 会打 finished/failed。
+# 语义上"已执行完"与"根本没执行"是两回事：前者计入 I3（started == finished+failed）
+# 的右端，后者应计入 skipped（I1/I2 的去向）。
+#
+# 处理口径（任务书要求，**不改对账器、不改 smart_queue**）：
+#   · 先打 skipped（detail.reason 给出枚举化原因）；
+#   · **保留** complete_task（双事件）；
+#   · skipped 的 detail 里标 also_completed=True，把"这条 skipped 与紧随的
+#     finished/failed 是同一任务的同一件事"这一事实写进账本，供父代理/对账器
+#     决定是否改口径（去重右端），而不是靠猜。
+_SKIP_REASONS = frozenset({
+    "d2_out_of_scope",       # D2：目标域越界，发包前剔除（engine_target_scope_enforce）
+    "ai_engine_blacklist",   # P6-4：AI 判定为无效引擎，动态黑名单
+    "sp27_excluded",         # SP27：--instruction 的 Out of scope 命中
+    "deadline_exhausted",    # attack 阶段墙钟预算耗尽（含预算清扫）
+    "unknown_task_type",     # _execute_task 分派到不认识的 type
+})
+
+
+def _ledger_skipped(task_id: Any, task: Any, reason: str, kind: str, **extra: Any) -> None:
+    """打一条 skipped 事件：任务**从未执行**（无 started）。
+
+    - reason 必须在 _SKIP_REASONS 内（枚举化，便于对账归类；写错仍会落盘并带
+      reason_known=False，避免因枚举拼错而静默丢事件）；
+    - detail.also_completed=True 标明调用点随后仍会调 complete_task（双事件口径）；
+    - 任何异常都被吞掉（ledger_emit 自身永不 raise；这里再兜一层，绝不影响扫描）。
+    """
+    try:
+        detail: Dict[str, Any] = {
+            "reason": str(reason),
+            "kind": str(kind),
+            "also_completed": True,
+        }
+        if reason not in _SKIP_REASONS:
+            detail["reason_known"] = False
+        for _k, _v in extra.items():
+            detail[_k] = _v
+        ledger_emit(
+            "skipped",
+            task_id=task_id,
+            engine=(task.get("engine") or task.get("type")) if isinstance(task, dict) else None,
+            target=(task.get("url") or task.get("target")) if isinstance(task, dict) else None,
+            param=task.get("param") if isinstance(task, dict) else None,
+            source="phases_executor",
+            detail=detail,
+        )
+    except Exception:  # noqa: BLE001 - 打点故障不得影响扫描
+        audit_suppressed()
+
 # ============================================================
 # 异常归因：引擎自身 bug 不得记到 LLM 供应商头上
 # ============================================================
@@ -1176,12 +1232,20 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
                 f"{task.get('engine', '?')}/"
                 f"{task.get('param', '')} target={str(task.get('target', ''))[:120]} ({reason})"
             )
+            # 2026-10-24 账本：D2 剔除是**发包前**的越界剔除——任务从未 started，
+            # 语义是 skipped(d2_out_of_scope)，不是 failed（原实现 success=False ⇒ failed）。
+            _ledger_skipped(task_id, task, "d2_out_of_scope", "dispatch",
+                            scope_reason=str(reason)[:300])
             if hasattr(self.task_queue, 'complete_task'):
                 await self.task_queue.complete_task(task_id, success=False)
             return None
     # P6-4/AI 层3：动态引擎黑名单 —— 被 AI 判定为无效的引擎直接跳过（函数体顶层）
     _ai_bl = getattr(self, "_ai_engine_blacklist", set())
     if task.get("engine", "") in _ai_bl:
+        # 2026-10-24 账本：AI 动态黑名单 = 判定"该引擎无价值"⇒ 任务从未执行（skipped），
+        # 不是 finished（原实现 complete_task(success=True) 会打 finished，语义错）。
+        _ledger_skipped(task_id, task, "ai_engine_blacklist", "dispatch",
+                        engine_blacklisted=str(task.get("engine") or ""))
         if hasattr(self.task_queue, 'complete_task'):
             await self.task_queue.complete_task(task_id, success=True)
         return None
@@ -1191,6 +1255,12 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
         _tgt = str(task.get("target", ""))
         if _ins_ctx.exclude and any(_k in _tgt for _k in _ins_ctx.exclude):
             logger.info(f"   ⏭️ [SP27] 指令排除命中，跳过任务: {_tgt}")
+            # 2026-10-24 账本：指令排除 = 用户明确要求不扫 ⇒ 未执行（skipped），
+            # 不是"执行完成(无发现)"。complete_task 保留（双事件口径）。
+            # 命中键显式再算一次（生成器表达式是独立作用域，_k 不会外泄）。
+            _hit_key = next((_x for _x in _ins_ctx.exclude if _x in _tgt), "")
+            _ledger_skipped(task_id, task, "sp27_excluded", "instruction",
+                            matched_key=str(_hit_key), target=_tgt[:200])
             if hasattr(self.task_queue, 'complete_task'):
                 await self.task_queue.complete_task(task_id, success=True)
             return None
@@ -1202,6 +1272,10 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
         budget = deadline_ts - time.time()
         if budget <= 0 and not _is_dynamic:
             logger.warning(f"   [deadline] 预算已耗尽，任务直接判败出队: {task_id}")
+            # 2026-10-24 账本：未执行 ≠ 失败。此任务从未进 _lifecycle（无 started），
+            # 语义是 skipped(deadline_exhausted)；complete_task 仍保留（双事件口径）。
+            _ledger_skipped(task_id, task, "deadline_exhausted", "deadline",
+                            budget_s=round(float(budget), 1))
             if hasattr(self.task_queue, 'complete_task'):
                 await self.task_queue.complete_task(task_id, success=False)
             return None
@@ -1341,10 +1415,17 @@ async def _execute_task(self, task: Dict) -> Optional[Dict]:
     else:
         logger.warning("Unknown task type: %s", task_type)
         # 2026-10-24 账本：任务类型不识别，任务从未执行。
-        ledger_emit("skipped", task_id=_tid(task), engine=task_type,
+        # 口径已知风险（已报父代理）：此处 _execute_task 是由 _lifecycle 调用的 ⇒ 该任务
+        # **有 started**，若 task dict 带 task_id，再记 skipped 会让 I2
+        # （dispatched == started + dropped/skipped(派发后)）多算 1；当前任务 dict 无
+        # "task_id" 键（task_id 只是队列键）⇒ _tid(task)=None ⇒ 归无主事件，不进 I1/I2。
+        # also_completed=True 标明调用点随后仍会 complete_task(success=True)。
+        ledger_emit("skipped", task_id=_tid(task),
+                    engine=task_type,
                     target=task.get("url") or task.get("target"), param=task.get("param"),
                     source="phases_executor",
-                    detail={"reason": "unknown_task_type", "kind": "dispatch"})
+                    detail={"reason": "unknown_task_type", "kind": "dispatch",
+                            "also_completed": True})
         return None
 
 
@@ -3008,6 +3089,13 @@ async def _sweep_budget_exhausted_tasks(self) -> int:
                 _lg.record_skipped(target, engine, _BUDGET_EXHAUSTED_REASON)
         except Exception:  # noqa: BLE001 - 记账失败绝不影响收尾
             pass
+        # 2026-10-24 阶段2 账本（提前 return 语义修正）：这些任务由 get_next_full 打出过
+        # dispatched，却**从未 started**（没进 _lifecycle）；它们是被预算清扫掉的"未执行"，
+        # 语义是 skipped，不是 finished/failed。原实现只调 complete_task(success=False)
+        # ⇒ 每扫一个就多一条"无 started 的 failed"，I3（started == finished+failed）直接 -1。
+        # 保留 complete_task（双事件，任务书口径），用 detail.also_completed 标明配对关系。
+        _ledger_skipped(task_id, task, "deadline_exhausted", "budget_sweep",
+                        sweep_reason=_BUDGET_EXHAUSTED_REASON)
         try:
             await q.complete_task(task_id, success=False)
         except Exception:  # noqa: BLE001
