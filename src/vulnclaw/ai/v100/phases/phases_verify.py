@@ -1270,6 +1270,37 @@ _ADAPTIVE_PREREQ_BY_FAMILY: Dict[str, str] = {
 _ADAPTIVE_HARD_GATES = ("side_effects", "cost")
 
 
+def _tool_side_effect_level(family: str, tool: str = "") -> str:
+    """从治理目录读某工具/能力的 side_effect（read/write/destructive）。
+
+    2026-10-25：原先 _aa.validate_proposal(...) 的 side_effect_level 被**写死为 read**，
+    而 tool_directory.yaml 里已有 side_effect 字段却没人读 ⇒ 声明了不生效。
+    本函数把它接进第三道闸：非 read 的动作会被 _ADAPTIVE_HARD_GATES 硬拦。
+
+    查不到 / 任何异常 ⇒ 退回 "read"（**保守**：不因为没有元数据就把能力全禁掉；
+    代价是漏拦，但漏拦的兜底在 danger_guard 的 destroy/write 分级上）。
+    """
+    try:
+        from vulnclaw.core.tool_governance import get_governance
+        d = get_governance().directory()
+        tools = d.get("tools") or {}
+        if tool and isinstance(tools.get(tool), dict):
+            lv = str(tools[tool].get("side_effect") or "").strip()
+            if lv:
+                return lv
+        # 回退：按能力找第一个声明了 side_effect 的工具
+        for _name, _meta in tools.items():
+            if not isinstance(_meta, dict):
+                continue
+            if str(_meta.get("capability") or "") == str(family):
+                lv = str(_meta.get("side_effect") or "").strip()
+                if lv:
+                    return lv
+    except Exception:  # noqa: BLE001 - 读不到就退回保守值
+        pass
+    return "read"
+
+
 def _cf_case_id(finding: Any, fam: str) -> str:
     """候选的 case 标识（与既有调用点**同一公式**：oob_scan_id 优先）。"""
     _f = finding if isinstance(finding, dict) else {}
@@ -1764,7 +1795,8 @@ async def _adaptive_candidate_run(orch, findings, *, family_by_type,
             prerequisites_met=_adaptive_prereq_met(orch, _fam, _f,
                                                    role_sessions=role_sessions),
             # 候选族验证恒为只读动作：**不允许破坏性**（第三道闸的输入写死 read）
-            side_effect_level="read",
+            # 2026-10-25：从治理目录读（原写死 read ⇒ side_effect 字段成死配置）。
+            side_effect_level=_tool_side_effect_level(_fam),
             budget_remaining=_budget)
         _ok = bool(isinstance(_gate, dict) and _gate.get("ok"))
         if not _ok:

@@ -27,6 +27,26 @@ tools:
     side_effect: read
     ver: "3.3.8"
     danger: guarded
+  # 2026-10-25 恢复：Burp 能力替代链的两块拼图。
+  # ⚠️ 这两条曾在对话1 的未提交改动里，我一次 git checkout 回退把它们丢了（本文件在 git
+  # 历史中从未包含过它们 ⇒ 无版本可回滚）。现按 danger_guard.py 的登记 + utils.py 的
+  # 别名表重建：工具本体 thirdparty/ysoserial.bat 与 thirdparty/ZAP_2.17.0/ 均存在。
+  ysoserial:
+    capability: java_deser_payload
+    evidence_shape: "payload_bytes"
+    when_to_use: "确认目标为 Java 且存在 gadget 链时"
+    limitations: "只生成不发；误发会被 danger_guard 拦"
+    side_effect: destructive
+    ver: "0.0.6"
+    danger: guarded
+  zap:
+    capability: web_scan
+    evidence_shape: "scan_issues[]"
+    when_to_use: "需要主动扫描器做广度覆盖"
+    limitations: "慢；且黑盒不给推理过程"
+    side_effect: write
+    ver: "2.17.0"
+    danger: guarded
   subfinder:
     capability: subdomain_enum
     evidence_shape: "subdomains[]"
