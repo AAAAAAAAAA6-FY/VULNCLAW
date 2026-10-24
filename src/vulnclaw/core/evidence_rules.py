@@ -354,8 +354,16 @@ def match_rules(
     for r in rs:
         if only_verified and r.status != STATUS_VERIFIED:
             continue
-        if type_key and r.vuln_type_key and r.vuln_type_key != type_key:
-            continue
+        # 2026-10-24 修缺陷（接线时实测发现）：原条件是
+        #   if type_key and r.vuln_type_key and r.vuln_type_key != type_key: continue
+        # 当 finding 类型无法归一（type_key == ""）时**整段跳过类型过滤** ⇒ 所有带类型
+        # 限定的规则都参与匹配。实测 xss.dom_sink_static.v1 会误命中 type=missing_security_
+        # headers 的 finding（因其 evidence 恰好含 innerHTML=），违反既有守卫。
+        # 正确语义：规则声明了 vuln_type_key 就必须与 finding 类型一致；
+        # finding 类型不可识别时，只允许无类型限定的通用规则参与。
+        if r.vuln_type_key:
+            if not type_key or r.vuln_type_key != type_key:
+                continue
         ok = r.matches(finding)
         if ok:
             hits.append(
