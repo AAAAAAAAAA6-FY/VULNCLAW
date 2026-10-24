@@ -143,3 +143,80 @@ def test_empty_ledger_passes(tmp_path):
     ok, out = reconcile(p)
     assert ok is True
     assert "事件总数: 0" in out
+
+
+# ---- 2026-10-24 轨口径回归（真实账本实测抓出的三类缺口）----
+
+def test_finding_track_protocol_none_passes_i5(tmp_path):
+    """finding/verify 轨刻意 task_id=None（带 kind 标签 / verify 族）是设计协议，
+    I5 不得报警（铁律3：缺 id 显式传 None，不编造）。"""
+    p = _write(tmp_path, [
+        _ev("enqueued", "a"), _ev("dispatched", "a"),
+        _ev("started", "a"), _ev("finished", "a"),
+        _ev("landed", None, kind="finding"),
+        _ev("report_included", None, kind="finding"),
+        _ev("verify_pending", None, engine="sqli"),  # verify 族无 kind 也算协议
+        _ev("landed", None, kind="verify"),
+    ])
+    ok, out = reconcile(p)
+    assert "[PASS] I5" in out, out
+    assert "[FAIL] I5" not in out, out
+
+
+def test_unowned_task_event_without_kind_fails_i5(tmp_path):
+    """任务级事件既无 task_id 又无 kind 标签 => I5 FAIL（疑似调用点漏传）。"""
+    p = _write(tmp_path, [
+        _ev("skipped", None, engine="react_dive", detail={"reason": "react_timeout"}),
+    ])
+    ok, out = reconcile(p)
+    assert ok is False
+    assert "[FAIL] I5" in out, out
+    assert "skipped" in out  # 分布里点名 event
+
+
+def test_i4_four_destinations_pass_and_residual_fails(tmp_path):
+    """I4 四去向闭合（含 negative_endpoint 设计内去向）；
+    mystery reason 记残差 => FAIL 且点名残差数；汇总行不得与逐条行双计。"""
+    p = _write(tmp_path, [
+        _ev("landed", None, kind="finding"),
+        _ev("landed", None, kind="finding"),
+        _ev("landed", None, kind="finding"),
+        _ev("landed", None, kind="finding"),
+        _ev("report_included", None, kind="finding"),                # 去向1
+        _ev("report_pending", None, kind="finding"),                 # 去向2
+        _ev("dropped", None, kind="finding", detail={"reason": "dedup_key"}),      # 去向3
+        _ev("dropped", None, kind="finding",
+            detail={"reason": "negative_endpoint"}),                  # 去向4（设计内）
+        _ev("dropped", None, kind="finding", detail={"reason": "mystery"}),        # 残差
+        _ev("report_included", None, kind="finding_summary",
+            detail={"count": 1}),                                     # 汇总行不进 I4
+    ])
+    ok, out = reconcile(p)
+    assert "[FAIL] I4" in out, out
+    assert "其他reason落地后丢失 1" in out, out
+    assert "[PASS] I5" in out, out  # 全部 None 都带 kind：不报警
+
+
+def test_i4_full_chain_passes(tmp_path):
+    """finding 轨 landed 全部落到报告/去重 => I4 PASS。"""
+    p = _write(tmp_path, [
+        _ev("landed", None, kind="finding"),
+        _ev("landed", None, kind="finding"),
+        _ev("report_included", None, kind="finding"),
+        _ev("dropped", None, kind="finding",
+            detail={"reason": "dedup_evidence_identical"}),
+    ])
+    ok, out = reconcile(p)
+    assert "[PASS] I4" in out, out
+    assert "[FAIL] I4" not in out, out
+
+
+def test_per_task_sequence_summary_present(tmp_path):
+    """任务书要求：输出每个 task_id 的事件序列摘要。"""
+    p = _write(tmp_path, [
+        _ev("enqueued", "a"), _ev("dispatched", "a"),
+        _ev("enqueued", "b"), _ev("dropped", "b"),
+    ])
+    ok, out = reconcile(p)
+    assert "a: enqueued -> dispatched" in out, out
+    assert "b: enqueued -> dropped" in out, out

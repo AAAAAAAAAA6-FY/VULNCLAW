@@ -13,8 +13,9 @@
   I3 Σstarted == Σfinished + Σfailed                               [started 未接入时 SKIP]
   I4 Σlanded(finding轨) == Σreport_included(finding轨) + Σreport_pending(finding轨)
        + Σdropped(reason=dedup*) + Σdropped(reason=negative_endpoint)
-  I5 task_id 缺失/NO_TASK_ID 的事件数 == 0（>0 说明有调用点没传 task_id，报警；
-     finding/verify/summary 轨的刻意 task_id=None 除外，见下方轨口径）
+  I5 无 kind 标签且非 verify 族的 NO_TASK_ID 事件 == 0（>0 = 有调用点没传
+     task_id，报警并按 (event,engine) 给分布；带 kind 标签或 verify 族的
+     task_id=None 是设计协议——铁律3：缺 id 显式传 None，不编造）
   I6 未知事件名 == 0（打错字会让事件静默丢失）
 
 retry/attempt 口径（对账器如何处理同一 task_id 的多次 enqueued/dispatched）：
@@ -36,9 +37,10 @@ finding/verify 轨口径（2026-10-24 实测修正）：
   （kind="finding"，detail.kind 仅兜底——真实账本 orchestrator.py L1777/L1805/
   L1846/L1863/L1885 全部是顶层）与 verify 轨 landed(kind="verify") 属 finding 轨
   事件，**刻意 task_id=None**（设计协议），不进任务级恒等式 I1-I3，只进 I4
-  （verify 轨单列信息行）。NO_TASK_ID 报警（I5）只对**无 kind 标签**的事件：
-  kind∈{finding,verify,finding_summary,pending_review_summary} 的 None 是设计
-  协议；无标签的 None 说明调用点真丢了 task_id。
+  （verify 轨单列信息行）。I5 报警口径：**带 kind 标签（任意值）或属于 verify_*
+  事件族**的 NO_TASK_ID 是设计协议（铁律3：缺 id 显式传 None，不编造）；
+  既无 id 又无标签的任务级事件（enqueued/dispatched/started/finished/failed/
+  skipped/dropped 无 kind）视为疑似漏传，FAIL 并按 (event,engine) 给分布。
   汇总行口径：kind∈{finding_summary, pending_review_summary} 是报告前快照计数
   （orchestrator._funnel_summary），不进任何恒等式——否则与逐条行双计必 FAIL。
 I4 口径偏离说明（相对任务书字面"Σdropped(reason=dedup 之后)"）：
@@ -127,6 +129,7 @@ def reconcile(path, no_summary=False):
     v_landed = 0          # verify 轨 landed（信息行，不进 I4）
     f_no_task_id = 0      # finding/verify/summary 轨刻意 NO_TASK_ID（设计协议）
     no_task_alarm = 0     # 无 kind 标签的 NO_TASK_ID（疑似漏传，报警）
+    _alarm_break = collections.Counter()  # 漏传按 (event, engine) 分布
     for r in recs:
         if "_bad_line" in r:
             bad += 1
@@ -140,10 +143,11 @@ def reconcile(path, no_summary=False):
         unowned = tid in (None, "", "NO_TASK_ID")
         if unowned:
             no_task += 1
-            if kind in FINDING_KINDS or kind in VERIFY_KINDS or kind in SUMMARY_KINDS:
-                f_no_task_id += 1   # finding/verify 轨刻意不传 task_id（设计协议）
+            if kind or name.startswith("verify_"):
+                f_no_task_id += 1   # 带 kind 标签 / verify 族：刻意 task_id=None（设计协议）
             else:
-                no_task_alarm += 1  # 无 kind 标签：疑似调用点漏传，I5 报警
+                no_task_alarm += 1  # 既无 id 又无标签：疑似调用点漏传，I5 报警
+                _alarm_break[(name, str(r.get("engine") or ""))] += 1
         else:
             per_task[tid].append(name)
         # ---- 轨分流（2026-10-24 实测：kind 在事件顶层）----
@@ -242,15 +246,15 @@ def reconcile(path, no_summary=False):
     if v_landed:
         lines.append("[INFO] verify 轨 landed %d 条（不进 I4，报告侧由 finding 轨对账）" % v_landed)
 
-    # I5：NO_TASK_ID 报警——finding/verify/summary 轨的 None 是设计协议（不报警），
-    # 无 kind 标签的 NO_TASK_ID 才是疑似漏传（调用点丢了 task_id）。
+    # I5：NO_TASK_ID 报警——带 kind 标签 / verify 族是设计协议（铁律3：缺 id
+    # 显式传 None）；两者皆无的任务级事件才算疑似漏传，并给 (event,engine) 分布。
     if no_task == 0:
         emit("PASS", "I5", "所有事件都带 task_id")
     elif no_task_alarm == 0:
-        emit("PASS", "I5", "NO_TASK_ID %d 条全部为 finding/verify 轨设计协议（刻意 task_id=None）" % no_task)
+        emit("PASS", "I5", "NO_TASK_ID %d 条均为设计协议事件（带 kind 标签或 verify 族，刻意 task_id=None）" % no_task)
     else:
-        emit("FAIL", "I5", "NO_TASK_ID 共 %d 条：疑似漏传 task_id %d 条，finding/verify 轨设计协议 %d 条"
-             % (no_task, no_task_alarm, f_no_task_id))
+        emit("FAIL", "I5", "NO_TASK_ID 共 %d 条：疑似漏传 %d 条，设计协议 %d 条；漏传分布 %s"
+             % (no_task, no_task_alarm, f_no_task_id, dict(_alarm_break)))
     if not unknown:
         emit("PASS", "I6", "无未知事件名")
     else:
