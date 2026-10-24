@@ -562,6 +562,11 @@ class TestDocsNoPhantomProfile:
         "docs/records/PHASE_BREAKDOWN_20261006.md": "订正",
         ".codebuddy/memory/2026-10-06.md": "订正",
         ".codebuddy/memory/MEMORY.md": "订正",
+        # 2026-10-25：归档目录（逐字历史）不参与"活文件"判定，但**必须**带订正标注 ——
+        # 这两条登记就是它的守卫（撤销订正 ⇒ marker 用例立刻红）。
+        ".codebuddy/memory/archive/2026-10-early.md": "订正",
+        ".codebuddy/memory/archive/MEMORY_DEEP_DIVE.md": "订正",
+        ".codebuddy/memory/archive/2026-09.md": "订正",
     }
 
     #: 本守卫自身 + 变异验证脚本：它们**必须**引用错档位才能测试/守住它
@@ -604,6 +609,14 @@ class TestDocsNoPhantomProfile:
                 rel = str(p.relative_to(ROOT)).replace("\\", "/")
                 if rel in self._ANNOTATED or rel.startswith("docs/records/"):
                     continue          # 历史记录：由 marker 用例治理
+                if rel.startswith(".codebuddy/memory/archive/"):
+                    # 2026-10-25：归档目录与 docs/records/ **同性质** —— 它是历史日志的
+                    # 逐字拼接（archive/README.md：「内容原样保留，未改写、未删段」），
+                    # 改写归档等于篡改事故留痕。此前漏了这一类，2026-10-01~17 归档里
+                    # 四处原文（含「我用 --profile safe」的现场记录）被判成"活文件在教错档位"。
+                    # 与 docs/records/ 同口径：整体豁免"活文件"判定，改由
+                    # `test_historical_records_keep_correction_marker` 强制必须带订正标注。
+                    continue
                 if rel in self._SELF:
                     continue          # 守卫/变异脚本自身必须引用它才能守住它
                 try:

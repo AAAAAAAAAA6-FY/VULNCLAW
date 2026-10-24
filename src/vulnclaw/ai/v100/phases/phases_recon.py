@@ -487,6 +487,11 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
     # 主目标本段侦察内只探一次：nuclei 在并发组1 里先跑、alive 在其后串行跑，
     # 两者共用同一次探测结果（目标已死时省掉第二次等待）。
     _liveness_cache: list = []
+    # 单目标形态下「主目标已被判定不可达」的**证据**（一旦写入即代表真的测过）。
+    # 见文件末尾并发组2 前的闸门：目标已死时不再对同一死目标做静态收割 / 爬虫 /
+    # well-known 主动探测（2026-10-25 实测：死目标上 well-known 探测按 340 候选 ×
+    # 6s 超时 + A 类保底重试白烧 36s，与 nuclei 599s 同型的「盲打已死目标」缺陷）。
+    _main_dead: list = []
 
     async def _main_liveness(timeout: float = _LIVENESS_PROBE_TIMEOUT_S):
         if _liveness_cache:
@@ -526,6 +531,11 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                 _ok, _detail, _code = await _main_liveness()
                 if not _ok:
                     logger.info(f"         ⚠️ 主目标不可达（{_detail}）⇒ 存活资产 0 个")
+                    # 2026-10-25：把「真的测过、且确实不可达」留成证据，供并发组2 收口。
+                    # ⚠️ 只记**测过**的结论：`_main_liveness()` 有缓存，nuclei 闸门也调它，
+                    # 一次探测结论两处复用（此处绝不新增第二次请求）。
+                    if not _main_dead:
+                        _main_dead.append(str(_detail or "不可达"))
                     return []
                 logger.info(f"         ✅ 主目标存活（{_detail}）")
                 return [{
@@ -963,6 +973,31 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             _record_recon_gap(brief, "well-known 探测", f"异常: {_wk_e}")
         return _added5
 
+    # 2026-10-25 P0（与 nuclei 599s 同型）：目标**已被证死**时不得再盲打组2。
+    # 事故形态（tests/test_recon_liveness_gate.py::test_dead_target_skips_nuclei 实测）：
+    # 127.0.0.1:8090 靶场已死，nuclei 闸门已在组1 里正确收口（0.00s），但组2 仍照跑
+    # 静态收割 / 爬虫 / well-known 主动探测 ⇒ 其中 well-known 按本轮剩余预算拿到 36s
+    # 切片，对着**同一个死目标**把 340 个候选（每个 6s 超时 + A 类保底重试）跑满 36.00s。
+    # 结论：闸门只堵在组1 ⇒ 整段侦察仍不是「秒级返回」，缺陷只是换了个地方发生。
+    #
+    # 判据刻意收得很窄，只在**证据齐全**时收口（宁漏不误伤）：
+    #   ① `_main_dead` 非空 —— recon_alive 真的对主目标探测过且明确不可达（不是"没测"）；
+    #   ② `alive` 为空 —— 本轮没有任何存活资产可打（多目标形态下有活资产就照常跑）。
+    # 满足两条才跳过组2，且**必须**逐步骤如实记缺口 + 写 WARNING，绝不静默。
+    if _main_dead and not alive:
+        _g2_t0 = time.time()  # group2_start 在其后赋值；收口分支自己取时间戳，避免未定义引用
+        _dead_why = str(_main_dead[0])[:120]
+        logger.warning(
+            f"      ⚠️ [并发组2] 跳过：主目标已证实不可达（{_dead_why}），"
+            f"且本轮无存活资产 ⇒ 静态收割/爬虫/well-known 不再盲打死目标"
+            "（缺口如实记录，不记为已完成）"
+        )
+        for _g2s in ("静态端点收割", "迭代爬虫", "well-known 探测"):
+            _record_recon_gap(brief, _g2s, f"主目标不可达（{_dead_why}）：本步未跑（避免盲打死目标）")
+        logger.info(f"      ✅ [并发组2] 完成，耗时 {time.time() - _g2_t0:.2f}s（已跳过）")
+        # 组2 与 B4 是整段侦察的最后两步；两者都已因「目标已证死」收口，
+        # 直接结束 —— 死目标不再产生任何网络活动，这是本闸门的全部目的。
+        return
     group2_start = time.time()
     logger.info(f"      🚀 [并发组2] 启动 8-9 步骤 start_ts={group2_start:.3f}")
     # 组1 只吃 60% 剩余预算，剩下一份明确留给组2 —— 这份预留就是「首页 17 个链接能进端点池」

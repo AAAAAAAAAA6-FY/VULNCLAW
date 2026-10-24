@@ -325,9 +325,31 @@ def test_pytest_session_leaves_no_new_untracked_files():
 
     before = _untracked()
     # 用当前解释器子进程重跑本文件（排除本用例防递归），与生产者同构。
+    #
+    # 2026-10-25：子 pytest 里必须**排除三类断言全局工作树状态**的用例 ——
+    # `test_root_is_clean` / `test_no_sqlmap_leftover_dirs_in_root` /
+    # `test_no_runtime_cache_or_pycache_in_src` 读的是**整个工作树共享的可变状态**，
+    # 而它们一旦在这条子进程里跑，判定对象就不再是本文件的卫生行为，而是「此刻
+    # 工作树里有没有别人留下的垃圾」：
+    #   · xdist（`-n 4`）并行时，同进程树的 sqlmap 用例会往仓库根写
+    #     `sqlmaphistory*/sqlmapoutput*`（实测一次 264 个）⇒ `root_is_clean` 红；
+    #   · 任何并发跑的普通 `python`/`python scripts/x.py` 都会写 `src/**/__pycache__`
+    #     ⇒ `no_runtime_cache_or_pycache_in_src` 红；
+    #   · `.dsh-ops` 之类工具目录由外部工具创建（同一现象已在上方白名单登记）。
+    # 这三条在**主会话**里照常执行（覆盖不丢），此处只去掉本用例的**重复执行**；
+    # 本用例真正要守的「会话前后 ?? 集合不得增长」由下方 after - before 差分独立保证。
+    # ⚠️ 表达式必须是 `not (A or B or ...)` 的**整体取反**：
+    # 写成 `not A or not B` 会恒为真（每条用例都不再被排除），子 pytest 会把
+    # 整份文件连同上面三条全局断言一起跑回来（实测 600s 超时）。
+    _cross_process_flaky = "not (" + " or ".join([
+        "pytest_session_leaves_no_new",
+        "test_root_is_clean",
+        "test_no_sqlmap_leftover_dirs_in_root",
+        "test_no_runtime_cache_or_pycache_in_src",
+    ]) + ")"
     r = subprocess.run(
         [sys.executable, "-m", "pytest", str(Path(__file__).resolve()),
-         "-q", "-k", "not pytest_session_leaves_no_new"],
+         "-q", "-k", _cross_process_flaky],
         cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
         errors="replace", timeout=600, env={**os.environ},
     )
