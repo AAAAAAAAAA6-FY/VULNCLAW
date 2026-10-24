@@ -268,12 +268,70 @@ def _local_rule_verify(self, vuln: Dict) -> str:
     if _component_version_marker(vuln):
         return "component_version_marker"
     return ""
+def _rule_library_signal(vuln: Dict) -> Optional[bool]:
+    """路3 接线（2026-10-24）：把「证据判据」从写死的关键词检查，升级为可沉淀的规则库。
+
+    为什么要有这一层（用户的核心目标）：
+      原实现是一串 if/elif + evidence 关键词，判据写在代码里 ⇒
+      ① AI 的洞察会蒸发（每次现场判断，判断完就丢）
+      ② 判据不可审计（为什么 innerHTML= 算信号、eval( 不算？答案只在某次 diff 里）
+      ③ 无法积累（没有机制把已验证有效的判据存下来复用）
+
+    本函数先查 EvidenceRule 规则库（src/vulnclaw/core/evidence_rules.py）：
+      - 有 verified 规则命中 → True（正向）或 False（negate 规则明确否决）
+      - 规则库为空 / 无匹配规则 → 返回 None，**交回原关键词分支**（不改变旧行为）
+    冲突处理：同一类型上正负规则同时命中时**不做裁决**，返回 None 回落旧逻辑并记 warning
+    —— 规则库的 docstring 明确要求"冲突显式化，不静默择一"。
+
+    安全性：本函数只读规则库（本地 JSON），不发网络、不调 LLM、不改 finding。
+    任何异常一律返回 None（等价于"规则库不可用"，回落旧行为），绝不阻断验证链。
+    """
+    try:
+        from vulnclaw.core.evidence_rules import match_rules
+        from vulnclaw.core.evidence_rules import _type_key as _rk_type_key
+        # 2026-10-24 实测缺陷（本接线发现，需回报路3）：match_rules 过滤条件是
+        # if type_key and r.vuln_type_key and r.vuln_type_key != type_key ——
+        # 当 finding 类型无法归一（_type_key 返回空串，如 missing_security_headers）时
+        # **跳过类型过滤**，所有规则都参与匹配。实测 xss.dom_sink_static.v1 会误命中
+        # 一个 headers 类 finding（evidence 里恰好含 innerHTML=），违反既有守卫
+        # test_dom_xss_non_xss_type_not_matched。
+        # 保护：类型不可归一 => 规则库不参与判定，回落原关键词分支（行为零变化）。
+        if not _rk_type_key(vuln):
+            return None
+        hits = match_rules(vuln, only_verified=True)
+        if not hits:
+            return None
+        pos = [h for h in hits if h.matched]
+        neg = [h for h in hits if not h.matched]
+        if pos and neg:
+            logger.warning(
+                "   ⚠️ [规则库] 正负规则冲突（%s），不裁决、回落关键词判据",
+                ",".join(sorted({h.rule_id for h in hits})),
+            )
+            return None
+        if pos:
+            logger.debug("   ✅ [规则库] 命中 %s → 技术信号", ",".join(h.rule_id for h in pos))
+            return True
+        if neg:
+            logger.debug("   ⛔ [规则库] 被 %s 否决 → 无技术信号", ",".join(h.rule_id for h in neg))
+            return False
+        return None
+    except Exception:  # noqa: BLE001 - 规则库不得阻断验证链
+        return None
+
+
 def _technical_signal_present(vuln: Dict) -> bool:
     """判断 finding 是否携带引擎侧技术证据，避免被 LLM 一票否决后静默丢弃。
 
     命中任一即视为'有技术依据'，在 LLM 未确认时仍保留为待人工复核，
     而非直接丢弃。仅看结构化标志与 evidence 关键词，零网络成本。
+
+    2026-10-24 路3 接线：**先查规则库**（可沉淀、可审计、可复算），
+    规则库无匹配时才落到下面的关键词判据（保持旧行为，零回归风险）。
     """
+    _rl = _rule_library_signal(vuln)
+    if _rl is not None:
+        return _rl
     if vuln.get("file_read") or vuln.get("dir_listing") or vuln.get("base64_encoded"):
         return True
     # 2026-10-21 R20：兼容 engines/base.py:355-381 annotate_chain_info 的真实写入位置 ——
