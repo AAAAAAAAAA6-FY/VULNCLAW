@@ -35,6 +35,25 @@ from vulnclaw.engines.input_engines import CORSEngine, LDAPEngine
 _ADV_HITS: dict = {}
 
 
+@pytest.fixture(autouse=True)
+def _reset_adv_hits():
+    """2026-10-25：每个用例前清空请求计数，消除跨用例累加。
+
+    为什么：_ADV_HITS 是模块级字典，由 HTTP 中间件累加；adv_base / p1_base
+    两个 fixture 各自 clear 一次，但它们只在用到时才执行 —— 若某用例复用同一
+    TestServer 却没有重新进 fixture，或 xdist 下同 worker 的用例顺序变化，
+    计数就会带上别人的请求。实证：test_ldap_no_fp_on_1mb_padding
+    （断言 /p1/blob <= 60 次）单跑 1 passed、全量跑 1 failed，而 -n 4 单文件
+    又 41 passed ⇒ 判定为跨用例/跨文件污染，不是产品缺陷。
+
+    只清计数，不动 fixture 的服务器生命周期（那是 aiohttp TestServer 的职责）。
+    """
+    _ADV_HITS.clear()
+    try:
+        yield
+    finally:
+        _ADV_HITS.clear()
+
 @web.middleware
 async def _adv_hit_counter(request, handler):
     _ADV_HITS[request.path] = _ADV_HITS.get(request.path, 0) + 1
