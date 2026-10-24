@@ -11,8 +11,10 @@
   I1 Σenqueued == Σdispatched + Σdropped(派发前) + Σskipped(派发前)
   I2 Σdispatched == Σstarted + Σdropped(派发后) + Σskipped(派发后)  [started 未接入时 SKIP]
   I3 Σstarted == Σfinished + Σfailed                               [started 未接入时 SKIP]
-  I4 Σlanded == Σreport_included + Σreport_pending + Σdropped(finding级)
-  I5 task_id 缺失/NO_TASK_ID 的事件数 == 0（>0 说明有调用点没传 task_id，报警）
+  I4 Σlanded(finding轨) == Σreport_included(finding轨) + Σreport_pending(finding轨)
+       + Σdropped(reason=dedup*) + Σdropped(reason=negative_endpoint)
+  I5 task_id 缺失/NO_TASK_ID 的事件数 == 0（>0 说明有调用点没传 task_id，报警；
+     finding/verify/summary 轨的刻意 task_id=None 除外，见下方轨口径）
   I6 未知事件名 == 0（打错字会让事件静默丢失）
 
 retry/attempt 口径（对账器如何处理同一 task_id 的多次 enqueued/dispatched）：
@@ -27,8 +29,23 @@ retry/attempt 口径（对账器如何处理同一 task_id 的多次 enqueued/di
 无主事件口径：
   task_id 为 None/NO_TASK_ID 的 dropped/skipped（如 ReActDive 子步骤等从未入队的
   内部动作）不进任务级恒等式 I1/I2——它们没有 enqueued 对账起点，算进去只会
-  制造假 FAIL；漏接 task_id 的接线缺陷由 I5 报警兜底。finding 级 dropped
-  （detail.kind=="finding"）单列，只进 I4。
+  制造假 FAIL；漏接 task_id 的接线缺陷由 I5 报警兜底。
+
+finding/verify 轨口径（2026-10-24 实测修正）：
+  finding 级 landed/dropped/report_included/report_pending 的 kind 在**事件顶层**
+  （kind="finding"，detail.kind 仅兜底——真实账本 orchestrator.py L1777/L1805/
+  L1846/L1863/L1885 全部是顶层）与 verify 轨 landed(kind="verify") 属 finding 轨
+  事件，**刻意 task_id=None**（设计协议），不进任务级恒等式 I1-I3，只进 I4
+  （verify 轨单列信息行）。NO_TASK_ID 报警（I5）只对**无 kind 标签**的事件：
+  kind∈{finding,verify,finding_summary,pending_review_summary} 的 None 是设计
+  协议；无标签的 None 说明调用点真丢了 task_id。
+  汇总行口径：kind∈{finding_summary, pending_review_summary} 是报告前快照计数
+  （orchestrator._funnel_summary），不进任何恒等式——否则与逐条行双计必 FAIL。
+I4 口径偏离说明（相对任务书字面"Σdropped(reason=dedup 之后)"）：
+  negative_endpoint 丢弃是设计内第四去向（弱证据丢弃且逐条留痕
+  orchestrator.py L1805），与 dedup 同级计入右端，否则真实账本 I4 永远红、
+  淹没真丢失；reason 不属于 dedup*/negative_endpoint 的 finding 级 dropped
+  记残差（终局对账残差须为 0，扫描进行中属在途）。
 """
 from __future__ import annotations
 
@@ -44,6 +61,27 @@ KNOWN_EVENTS = {
     "report_included", "report_pending",
 }
 TERMINAL = {"finished", "failed"}
+# finding/verify 轨与汇总行的 kind 标签（见模块 docstring 轨口径）
+FINDING_KINDS = {"finding"}
+VERIFY_KINDS = {"verify"}
+SUMMARY_KINDS = {"finding_summary", "pending_review_summary"}
+
+
+def _kind(r):
+    """取事件 kind：顶层优先，detail.kind 兜底（真实账本全部是顶层）。"""
+    k = r.get("kind")
+    if k is None:
+        d = r.get("detail")
+        if isinstance(d, dict):
+            k = d.get("kind")
+    return "" if k is None else str(k)
+
+
+def _drop_reason(r):
+    d = r.get("detail")
+    if isinstance(d, dict) and d.get("reason") is not None:
+        return str(d["reason"])
+    return "" if r.get("reason") is None else str(r.get("reason"))
 
 
 def _load(path):
@@ -66,7 +104,7 @@ def _ratio(n, d):
     return 0.0 if d == 0 else n * 100.0 / d
 
 
-def reconcile(path):
+def reconcile(path, no_summary=False):
     recs, _ = _load(path)
     ev = collections.Counter()
     per_task = collections.defaultdict(list)
@@ -79,7 +117,16 @@ def reconcile(path):
     _attempt_dispatch = {}  # task_id -> 已见 dispatched 次数（第 k 次 = 第 k 个 attempt）
     dropped_before = 0   # 派发前就丢弃/跳过（计入 I1 的 enqueued 去向）
     dropped_after = 0    # 派发后丢弃/跳过（计入 I2 的 dispatched 去向）
-    dropped_finding = 0  # finding 级丢弃（计入 I4）
+    # ---- finding/verify 轨计数（I4 与信息行）----
+    f_landed = 0
+    f_report_included = 0
+    f_report_pending = 0
+    f_dropped_dedup = 0   # reason 以 dedup 开头（dedup_key / dedup_evidence_identical）
+    f_dropped_neg = 0     # reason=negative_endpoint（设计内第四去向）
+    f_dropped_other = 0   # 其他 reason：落地后蒸发（I4 残差，终局对账应为 0）
+    v_landed = 0          # verify 轨 landed（信息行，不进 I4）
+    f_no_task_id = 0      # finding/verify/summary 轨刻意 NO_TASK_ID（设计协议）
+    no_task_alarm = 0     # 无 kind 标签的 NO_TASK_ID（疑似漏传，报警）
     for r in recs:
         if "_bad_line" in r:
             bad += 1
@@ -88,28 +135,53 @@ def reconcile(path):
         ev[name] += 1
         if name not in KNOWN_EVENTS:
             unknown[name] += 1
+        kind = _kind(r)
         tid = r.get("task_id")
-        if tid in (None, "", "NO_TASK_ID"):
+        unowned = tid in (None, "", "NO_TASK_ID")
+        if unowned:
             no_task += 1
+            if kind in FINDING_KINDS or kind in VERIFY_KINDS or kind in SUMMARY_KINDS:
+                f_no_task_id += 1   # finding/verify 轨刻意不传 task_id（设计协议）
+            else:
+                no_task_alarm += 1  # 无 kind 标签：疑似调用点漏传，I5 报警
         else:
             per_task[tid].append(name)
-        if name == "dispatched" and tid not in (None, "", "NO_TASK_ID"):
+        # ---- 轨分流（2026-10-24 实测：kind 在事件顶层）----
+        if kind in SUMMARY_KINDS:
+            continue  # 汇总行（报告前快照计数）不进任何恒等式，防与逐条行双计
+        if kind in VERIFY_KINDS:
+            if name == "landed":
+                v_landed += 1
+            continue
+        is_finding_track = kind in FINDING_KINDS
+        if name == "dispatched" and not unowned:
             _seen_dispatch.add(tid)
             # retry 语义：同一 task_id 第 k 次 dispatched = 第 k 个 attempt；
             # 其后的 dropped/skipped 归属该 attempt（按事件流顺序，见模块 docstring）。
             _attempt_dispatch[tid] = _attempt_dispatch.get(tid, 0) + 1
-        elif name in ("dropped", "skipped"):
-            _is_finding = str((r.get("detail") or {}).get("kind") or "") == "finding"
-            if _is_finding:
-                if name == "dropped":
-                    dropped_finding += 1
-                continue  # finding 级不进任务级恒等式
-            if tid in (None, "", "NO_TASK_ID"):
+        elif name in ("dropped", "skipped") and not is_finding_track:
+            if unowned:
                 continue  # 无主事件（未入队子步骤）不进任务级恒等式，由 I5 报警兜底
             if _attempt_dispatch.get(tid, 0) > 0:
                 dropped_after += 1
             else:
                 dropped_before += 1
+        elif name == "landed":
+            f_landed += 1  # kind=finding 或无 kind 的 landed 都算 finding 轨（verify 已分流）
+        elif name in ("report_included", "report_pending"):
+            if kind in FINDING_KINDS or kind == "":
+                if name == "report_included":
+                    f_report_included += 1
+                else:
+                    f_report_pending += 1
+        elif name == "dropped" and is_finding_track:
+            reason = _drop_reason(r).lower()
+            if reason.startswith("dedup"):
+                f_dropped_dedup += 1
+            elif reason == "negative_endpoint":
+                f_dropped_neg += 1
+            else:
+                f_dropped_other += 1  # 落地后蒸发：I4 残差
 
     lines = []
     ok = True
@@ -153,17 +225,32 @@ def reconcile(path):
     identity("I3", ["started"], ev.get("started", 0), ev.get("finished", 0) + ev.get("failed", 0),
              "  (started vs finished+failed)")
 
-    # I4：落地 finding 的三条去向（只统计 finding 级 dropped）
-    landed = ev.get("landed", 0)
-    identity("I4", ["landed"], landed,
-             ev.get("report_included", 0) + ev.get("report_pending", 0) + dropped_finding,
-             "  (landed vs report_included+report_pending+dropped(finding级))")
+    # I4：finding 轨落地的去向（只统计 finding 轨事件；verify 轨单列信息行）。
+    # negative_endpoint 是设计内第四去向（docstring）；dedup 系按 reason 前缀归桶；
+    # 其余 reason 记残差（终局对账应为 0，扫描进行中属在途）。
+    if f_landed == 0 and f_report_included == 0 and f_report_pending == 0 \
+            and f_dropped_dedup == 0 and f_dropped_neg == 0 and f_dropped_other == 0:
+        emit("SKIP", "I4", "落地/报告活动未接入（finding 轨 landed/report/dropped 均为 0）")
+    else:
+        rhs4 = f_report_included + f_report_pending + f_dropped_dedup + f_dropped_neg
+        note4 = "  (finding轨: landed vs report_inc+report_pend+dropped(dedup*)+dropped(neg))"
+        if f_landed == rhs4 and f_dropped_other == 0:
+            emit("PASS", "I4", "%d == %d%s" % (f_landed, rhs4, note4))
+        else:
+            emit("FAIL", "I4", "%d != %d  (差 %+d, 其他reason落地后丢失 %d)%s"
+                 % (f_landed, rhs4, f_landed - rhs4, f_dropped_other, note4))
+    if v_landed:
+        lines.append("[INFO] verify 轨 landed %d 条（不进 I4，报告侧由 finding 轨对账）" % v_landed)
 
-    # I5 / I6
+    # I5：NO_TASK_ID 报警——finding/verify/summary 轨的 None 是设计协议（不报警），
+    # 无 kind 标签的 NO_TASK_ID 才是疑似漏传（调用点丢了 task_id）。
     if no_task == 0:
         emit("PASS", "I5", "所有事件都带 task_id")
+    elif no_task_alarm == 0:
+        emit("PASS", "I5", "NO_TASK_ID %d 条全部为 finding/verify 轨设计协议（刻意 task_id=None）" % no_task)
     else:
-        emit("FAIL", "I5", "%d 条事件 task_id 缺失或为 NO_TASK_ID" % no_task)
+        emit("FAIL", "I5", "NO_TASK_ID 共 %d 条：疑似漏传 task_id %d 条，finding/verify 轨设计协议 %d 条"
+             % (no_task, no_task_alarm, f_no_task_id))
     if not unknown:
         emit("PASS", "I6", "无未知事件名")
     else:
@@ -176,6 +263,16 @@ def reconcile(path):
     else:
         emit("PASS", "I7", "无孤儿 landed")
 
+    if not no_summary:
+        lines.append("")
+        lines.append("--- 每 task_id 事件序列（任务级事件，按账本出现顺序）---")
+        if not per_task:
+            lines.append("  (无任务级事件)")
+        for tid, seq in per_task.items():
+            att = seq.count("enqueued")
+            att_s = " attempts=%d" % att if att > 1 else ""
+            lines.append("  %s%s: %s" % (tid, att_s, " -> ".join(seq)))
+
     lines.append("")
     lines.append("结果: %s" % ("ALL PASS" if ok else "FAIL"))
     return ok, "\n".join(lines)
@@ -184,8 +281,9 @@ def reconcile(path):
 def main():
     ap = argparse.ArgumentParser(description="任务账本对账器")
     ap.add_argument("--ledger", default=os.path.join("_runtime_cache", "ledger", "task_events.jsonl"))
+    ap.add_argument("--no-summary", action="store_true", help="省略每 task_id 事件序列段")
     a = ap.parse_args()
-    ok, report = reconcile(a.ledger)
+    ok, report = reconcile(a.ledger, no_summary=a.no_summary)
     print(report)
     return 0 if ok else 1
 

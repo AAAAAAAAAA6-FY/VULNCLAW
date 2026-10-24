@@ -1505,24 +1505,11 @@ class V100Orchestrator(FindingEvidenceMixin):
             e = build_entry(kind=kind, reason=reason, finding=finding, hint=hint,
                             extra=extra, review_id=_rid)
             entries.append(e)
-            # 2026-10-24 阶段1建账本（L4）：报告边界 —— 台账条目随报告落盘
-            # report["pending_review"]（phases_report.py:1034），不进 vulnerabilities
-            # ⇒ report_pending。findings 未入库走本入口的条目（kind="finding"）记
-            # report_pending；kind="gap"/"suppressed_summary" 无对应 finding，不记，
-            # 保持与对账恒等式 finding 级口径一致。task_id 缺失记 NO_TASK_ID。
-            if str(kind) == "finding":
-                try:
-                    ledger_emit("report_pending", task_id=None, kind="finding",
-                                engine=(finding or {}).get("engine") if isinstance(finding, dict) else None,
-                                target=str((finding or {}).get("url") or "") if isinstance(finding, dict) else "",
-                                param=str((finding or {}).get("parameter") or "") if isinstance(finding, dict) else "",
-                                source=str((finding or {}).get("source") or "") if isinstance(finding, dict) else "",
-                                detail={"reason": str(reason or ""),
-                                        "severity": (finding or {}).get("severity") if isinstance(finding, dict) else None,
-                                        "original_severity": (finding or {}).get("original_severity") if isinstance(finding, dict) else None,
-                                        "type": str((finding or {}).get("type") or "")[:80] if isinstance(finding, dict) else ""})
-                except Exception:  # noqa: BLE001 - 账本不得拖垮主流程
-                    pass
+            # 2026-10-24 阶段1建账本（L4）：本入口**不在入库时逐条打** report_pending ——
+            # 唯一计数点在 _funnel_summary（终稿门尾部）对 _pending_review 做**报告前快照**：
+            # 原因①对账口径（同一时刻对全列表数一遍，条目不会重复计）；②catch-all/gap 类
+            # 汇总条目在扫描后段才补进（_collect_runtime_review_gaps），add-time 打点会漏。
+            # 详见 _funnel_summary 内 report_pending 打点块。零控制流影响。
             return e
         except Exception:  # noqa: BLE001
             audit_suppressed()
@@ -1607,8 +1594,12 @@ class V100Orchestrator(FindingEvidenceMixin):
                 for _rp in (getattr(self, "_pending_review", []) or []):
                     if not isinstance(_rp, dict):
                         continue
+                    # finding 级对账口径：kind="gap"/"suppressed_summary" 是汇总留痕，
+                    # 无对应 finding、不计入"落地→报告"恒等式（与 add-time 口径注释一致）。
+                    if str(_rp.get("kind") or "finding") != "finding":
+                        continue
                     ledger_emit("report_pending", task_id=_scan_task_id,
-                                kind=str(_rp.get("kind") or "finding"),
+                                kind="finding",
                                 target=str(_rp.get("url") or ""),
                                 param=str(_rp.get("parameter") or ""),
                                 detail={"reason": str(_rp.get("reason") or "")[:60],
@@ -1639,28 +1630,6 @@ class V100Orchestrator(FindingEvidenceMixin):
                     "⚠️ [命中漏斗] %d 条引擎命中**既未入库也未进验证队列**（原因见上方 dropped 分布；"
                     "账本: _runtime_cache/metrics/finding_funnel.jsonl）", _gap,
                 )
-            # 2026-10-24 阶段1建账本（L4）：报告边界**对账计数**（报告前快照，findings 列表
-            # 是 report["vulnerabilities"] 的组装源、_pending_review 随报告落盘）。
-            # 只 emit、不写回 _funnel / 不改任何判定 ⇒ 零控制流影响；
-            # FUNNEL_LEDGER_PATH 原写入逻辑（L1568 上方）保持原样不动。
-            try:
-                _pr = getattr(self, "_pending_review", None) or []
-                _pr_f = sum(1 for _e in _pr
-                            if isinstance(_e, dict) and str(_e.get("kind") or "") == "finding")
-                ledger_emit(
-                    "report_included", task_id=None, kind="finding_summary",
-                    target=str(getattr(self, "target", "") or ""),
-                    detail={"count": len(getattr(self, "findings", []) or []),
-                            "published": int(f.get("published", 0) or 0)},
-                )
-                ledger_emit(
-                    "report_pending", task_id=None, kind="pending_review_summary",
-                    target=str(getattr(self, "target", "") or ""),
-                    detail={"count": len(_pr),
-                            "finding_kind_count": _pr_f},
-                )
-            except Exception:  # noqa: BLE001 - 账本绝不阻断出报告
-                pass
         except Exception:  # noqa: BLE001 - 账本绝不阻断出报告
             pass
 
@@ -1806,7 +1775,8 @@ class V100Orchestrator(FindingEvidenceMixin):
                                 engine=finding.get("engine") or finding.get("source"),
                                 target=str(finding.get("url") or ""),
                                 param=str(finding.get("parameter") or ""),
-                                detail={"reason": "negative_endpoint",
+                                detail={"kind": "finding",  # 对账器 I4 finding 级识别口径（scripts/ledger_reconcile.py）
+                                        "reason": "negative_endpoint",
                                         "type": str(finding.get("type") or "")[:80]})
                 except Exception:  # noqa: BLE001
                     pass
@@ -1847,7 +1817,8 @@ class V100Orchestrator(FindingEvidenceMixin):
                                     engine=finding.get("engine") or finding.get("source"),
                                     target=str(finding.get("url") or ""),
                                     param=str(finding.get("parameter") or ""),
-                                    detail={"reason": "dedup_evidence_identical",
+                                    detail={"kind": "finding",  # 对账器 I4 finding 级识别口径
+                                            "reason": "dedup_evidence_identical",
                                             "type": str(finding.get("type") or "")[:80]})
                     except Exception:  # noqa: BLE001
                         pass
@@ -1864,7 +1835,8 @@ class V100Orchestrator(FindingEvidenceMixin):
                             engine=finding.get("engine") or finding.get("source"),
                             target=str(finding.get("url") or ""),
                             param=str(finding.get("parameter") or ""),
-                            detail={"reason": "dedup_key",
+                            detail={"kind": "finding",  # 对账器 I4 finding 级识别口径
+                                    "reason": "dedup_key",
                                     "type": str(finding.get("type") or "")[:80]})
             except Exception:  # noqa: BLE001
                 pass
@@ -1877,21 +1849,12 @@ class V100Orchestrator(FindingEvidenceMixin):
                 logger.debug(f"finding 后处理跳过: {exc}")
             self.findings.append(finding)
             self._funnel_bump("published")  # 命中漏斗：入库计数
-            # 2026-10-24 阶段1建账本（L4）：报告边界 —— findings 列表是最终报告
-            # "vulnerabilities" 的组装源（phases_report._generate_report 只排序不改成员），
-            # 入库成功 ⇒ report_included。ledger_emit 永不 raise ⇒ 零控制流影响；
-            # task_id 缺失记 NO_TASK_ID（不编造）。
-            try:
-                ledger_emit("report_included", task_id=None, kind="finding",
-                            engine=finding.get("engine") or finding.get("source"),
-                            target=str(finding.get("url") or ""),
-                            param=str(finding.get("parameter") or ""),
-                            source=str(finding.get("source") or ""),
-                            detail={"severity": finding.get("severity"),
-                                    "original_severity": finding.get("original_severity"),
-                                    "type": str(finding.get("type") or "")[:80]})
-            except Exception:  # noqa: BLE001 - 账本不得拖垮主流程
-                pass
+            # 2026-10-24 阶段1建账本（L4）：本分支**不在入库时逐条打** report_included ——
+            # 唯一计数点在 _funnel_summary（终稿门尾部）对 self.findings 做**报告前快照**：
+            # ①对账口径（报告时刻"最终进 vulnerabilities"的集合数一遍，恒等式才闭合）；
+            # ②续扫回填（_seed_resume_state 直接 findings.append 不走本方法）add-time 会漏。
+            # 详见 _funnel_summary 内 report_included 打点块。零控制流影响。
+
             # ⚠️ 2026-10-08 修缺陷 B（High）：此处原本只回填**二元组** (url,type)，
             #   而消费侧（phases_executor 的 8 处预过滤）也按二元组比对⇒
             #   同一个 url 上「不同 parameter」的同类漏洞在**预过滤**就被整条丢弃，
