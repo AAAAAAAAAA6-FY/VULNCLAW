@@ -240,7 +240,7 @@ def _hidden_paths_active():
     """
     try:
         from vulnclaw.core.settings import settings
-        if bool(getattr(settings, "lab_hinted_paths_enabled", True)):
+        if bool(settings.lab_hinted_paths_enabled):
             return LAB_HINTED_HIDDEN_PATHS
         # 关掉开关：跳过前 21 条 lab-hinted（见常量上方注释的清单）
         return LAB_HINTED_HIDDEN_PATHS[21:]
