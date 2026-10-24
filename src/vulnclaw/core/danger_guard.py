@@ -44,6 +44,9 @@ DANGEROUS_OPS: Dict[str, str] = {
     # 也有明确身份（此前它们只能靠参数黑名单间接拦，主路径无身份 ⇒ 拼错即放行）。
     "shell_command_exec": "执行 shell/终端命令（受控沙箱与终端类工具；白名单含 curl/wget 等出网命令）",
     "db_data_extraction": "对已确认的注入点做数据库结构/数据导出（sqlmap --dbs/--columns/--dump 等拖库动作）",
+    # ---- 2026-10-24：Burp 替代链接入后新增的两个动作类 ----
+    "gadget_payload_gen": "生成可直接用于 RCE 的反序列化/内存马载荷（ysoserial 类工具）",
+    "active_scan": "对目标发起主动扫描（ZAP/nuclei 类；主动发包但不落地数据）",
 }
 
 # ============================================================================
@@ -79,6 +82,15 @@ TOOL_DANGER_PROFILES: Dict[str, Dict[str, Any]] = {
     "metasploit": {"op": "msf_exploit", "level": "destructive"},
     "msf_payload": {"op": "msf_exploit", "level": "destructive"},
     "exploit": {"op": "msf_exploit", "level": "destructive"},
+    # 2026-10-24 登记（Burp 替代链接入后 test_guarded_declared_tools_are_registered_or_explained 变红）：
+    #   ysoserial = Java 反序列化 payload 生成器，产出即可用于 RCE 的序列化载荷，
+    #     与 msf_payload 同级（生成即制作攻击载荷）⇒ destructive。
+    #   zap / zap-cli = 主动扫描器（Burp Scanner 替代），主动发包但不落地数据
+    #     ⇒ write（与 nuclei 同类）。
+    "ysoserial": {"op": "gadget_payload_gen", "level": "destructive",
+                  "dual_use": True},
+    "zap": {"op": "active_scan", "level": "write", "dual_use": True},
+    "zap-cli": {"op": "active_scan", "level": "write", "dual_use": True},
     # -x/--execute-command = 交互式执行任意 MSF 模块（含利用与后渗透）
     "msfconsole": {"op": "msf_exploit", "level": "destructive",
                    "params": ("-x", "--execute-command")},

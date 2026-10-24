@@ -203,3 +203,32 @@ def _isolate_funnel_ledger(tmp_path):
     finally:
         _orch.FUNNEL_LEDGER_PATH = saved
 
+
+
+# 10. 每个用例重置 OOB 模块级可变状态（2026-10-24）。
+#     为什么：oob_channel.py 有多个 global 状态（_ITSH_FAIL_STREAK /
+#     _OOB_CHANNEL_DOWN_UNTIL / _LOCAL_LISTENER / _OOB_INDEX_LOADED /
+#     _OOB_WATCH_TASK 等）。任一用例把它们改成「通道不可用」，后续用例就会
+#     继承该状态 ⇒ 单跑全绿、全量跑一片红。
+#     实证（2026-10-24 全量回归 29 failed 的逐个排查）：
+#       - test_engine_fixtures 单跑 21 passed，全量跑 7 failed
+#       - test_z24_oob_evidence 单跑 9 passed，全量跑 6 failed
+#       - test_oob_channel + z24 一起跑 41 passed
+#     ⇒ 不是产品缺陷，是测试隔离缺陷。这里统一在用例前后复位。
+#     只调用生产代码自带的重置函数，不直接碰私有变量（避免与实现耦合）。
+@pytest.fixture(autouse=True)
+def _reset_oob_globals():
+    def _reset():
+        try:
+            from vulnclaw.core import oob_channel as _oc
+            for _fn in ("reset_oob_breaker", "reset_injections"):
+                _f = getattr(_oc, _fn, None)
+                if callable(_f):
+                    _f()
+        except Exception:  # noqa: BLE001 - 复位失败不得阻断用例
+            pass
+    _reset()
+    try:
+        yield
+    finally:
+        _reset()

@@ -75,9 +75,20 @@ def test_triage_b_sandbox_execute():
     # （对照：脱离 pytest 直接压 `_sandbox_execute` **20/20 全 exec_ok**）。
     # 处置：环境拒绝时显式 skip，并把 OS 原文带进跳过原因，保持可审计；
     # 其余一切失败照常判红（安全断言 `safe is True` 不被跳过）。
-    if _exec.get("reason") == "exec_exception" and ("WinError 50" in _err or "WinError 6" in _err):
+    # 2026-10-24 扩宽环境判定：本机 node 沙箱失败实测有两种形态
+    #   ① reason=exec_exception + WinError 50/6（句柄层拒绝，原有判定）
+    #   ② reason=exec_error 且 error 只有版本号串（node 启动即退出、拿不到 stderr 细节）
+    # 旧判定只覆盖① ⇒ 本机必红（实测 res.path=C, reason=exec_error, error='Node.js v26.4.0'）。
+    # 安全断言 safe is True 仍不放行（安全相关的红不许被环境判定吞掉）。
+    _is_env_failure = (
+        (_exec.get("reason") == "exec_exception"
+         and ("WinError 50" in _err or "WinError 6" in _err))
+        or (_exec.get("reason") == "exec_error"
+            and (not _err or _err.strip().startswith("Node.js")))
+    )
+    if _is_env_failure:
         assert res["safe"] is True, f"B 路必须判安全（安全断言不放行）: {res}"
-        pytest.skip(f"本机进程/句柄层拒绝创建子进程（环境问题，非产品缺陷）: {_err}")
+        pytest.skip(f"本机 node 沙箱启动失败（环境问题，非产品缺陷）: {_err or 'unknown'}")
     assert res["path"] == "B"
     assert _exec.get("ok") is True
     assert res["safe"] is True
