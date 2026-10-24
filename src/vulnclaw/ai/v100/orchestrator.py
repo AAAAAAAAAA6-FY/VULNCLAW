@@ -1505,6 +1505,24 @@ class V100Orchestrator(FindingEvidenceMixin):
             e = build_entry(kind=kind, reason=reason, finding=finding, hint=hint,
                             extra=extra, review_id=_rid)
             entries.append(e)
+            # 2026-10-24 阶段1建账本（L4）：报告边界 —— 台账条目随报告落盘
+            # report["pending_review"]（phases_report.py:1034），不进 vulnerabilities
+            # ⇒ report_pending。findings 未入库走本入口的条目（kind="finding"）记
+            # report_pending；kind="gap"/"suppressed_summary" 无对应 finding，不记，
+            # 保持与对账恒等式 finding 级口径一致。task_id 缺失记 NO_TASK_ID。
+            if str(kind) == "finding":
+                try:
+                    ledger_emit("report_pending", task_id=None, kind="finding",
+                                engine=(finding or {}).get("engine") if isinstance(finding, dict) else None,
+                                target=str((finding or {}).get("url") or "") if isinstance(finding, dict) else "",
+                                param=str((finding or {}).get("parameter") or "") if isinstance(finding, dict) else "",
+                                source=str((finding or {}).get("source") or "") if isinstance(finding, dict) else "",
+                                detail={"reason": str(reason or ""),
+                                        "severity": (finding or {}).get("severity") if isinstance(finding, dict) else None,
+                                        "original_severity": (finding or {}).get("original_severity") if isinstance(finding, dict) else None,
+                                        "type": str((finding or {}).get("type") or "")[:80] if isinstance(finding, dict) else ""})
+                except Exception:  # noqa: BLE001 - 账本不得拖垮主流程
+                    pass
             return e
         except Exception:  # noqa: BLE001
             audit_suppressed()
@@ -1562,6 +1580,43 @@ class V100Orchestrator(FindingEvidenceMixin):
             except Exception:  # noqa: BLE001
                 f.setdefault("engine_hits", 0)
             f["report_findings"] = len(getattr(self, "findings", []) or [])
+            # 2026-10-24 阶段1建账本：报告边界逐条打点 —— 本方法由终稿门尾部调用
+            # （phases_verify._apply_final_review_gate -> _funnel_summary），此刻
+            # self.findings 已是"最终待出报告集合"：最终进 vulnerabilities 的逐条打
+            # report_included、进 pending_review 台账的逐条打 report_pending；
+            # 与 _add_finding 的 landed / dropped 对账即可回答"入库多少、报告见多少、
+            # 中间丢在哪"。emit 永不 raise，零控制流影响；task_id 显式 None（不编造）。
+            try:
+                _scan_task_id = getattr(self, "task_id", None)
+                for _rf in (getattr(self, "findings", []) or []):
+                    if not isinstance(_rf, dict):
+                        continue
+                    ledger_emit("report_included", task_id=_scan_task_id,
+                                kind="finding",
+                                engine=_rf.get("engine") or _rf.get("source"),
+                                target=str(_rf.get("url") or ""),
+                                param=str(_rf.get("parameter") or ""),
+                                detail={"severity": _rf.get("severity"),
+                                        "original_severity": _rf.get("original_severity"),
+                                        "type": str(_rf.get("type") or "")[:80],
+                                        "verdict": str(_rf.get("verdict") or "")[:40]})
+            except Exception:  # noqa: BLE001 - 账本不得拖垮出报告
+                pass
+            try:
+                _scan_task_id = getattr(self, "task_id", None)
+                for _rp in (getattr(self, "_pending_review", []) or []):
+                    if not isinstance(_rp, dict):
+                        continue
+                    ledger_emit("report_pending", task_id=_scan_task_id,
+                                kind=str(_rp.get("kind") or "finding"),
+                                target=str(_rp.get("url") or ""),
+                                param=str(_rp.get("parameter") or ""),
+                                detail={"reason": str(_rp.get("reason") or "")[:60],
+                                        "severity_claimed": _rp.get("severity_claimed"),
+                                        "original_severity": _rp.get("original_severity"),
+                                        "type": str(_rp.get("type") or "")[:80]})
+            except Exception:  # noqa: BLE001 - 账本不得拖垮出报告
+                pass
             f["target"] = str(getattr(self, "target", "") or "")
             f["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
             try:
@@ -1584,6 +1639,28 @@ class V100Orchestrator(FindingEvidenceMixin):
                     "⚠️ [命中漏斗] %d 条引擎命中**既未入库也未进验证队列**（原因见上方 dropped 分布；"
                     "账本: _runtime_cache/metrics/finding_funnel.jsonl）", _gap,
                 )
+            # 2026-10-24 阶段1建账本（L4）：报告边界**对账计数**（报告前快照，findings 列表
+            # 是 report["vulnerabilities"] 的组装源、_pending_review 随报告落盘）。
+            # 只 emit、不写回 _funnel / 不改任何判定 ⇒ 零控制流影响；
+            # FUNNEL_LEDGER_PATH 原写入逻辑（L1568 上方）保持原样不动。
+            try:
+                _pr = getattr(self, "_pending_review", None) or []
+                _pr_f = sum(1 for _e in _pr
+                            if isinstance(_e, dict) and str(_e.get("kind") or "") == "finding")
+                ledger_emit(
+                    "report_included", task_id=None, kind="finding_summary",
+                    target=str(getattr(self, "target", "") or ""),
+                    detail={"count": len(getattr(self, "findings", []) or []),
+                            "published": int(f.get("published", 0) or 0)},
+                )
+                ledger_emit(
+                    "report_pending", task_id=None, kind="pending_review_summary",
+                    target=str(getattr(self, "target", "") or ""),
+                    detail={"count": len(_pr),
+                            "finding_kind_count": _pr_f},
+                )
+            except Exception:  # noqa: BLE001 - 账本绝不阻断出报告
+                pass
         except Exception:  # noqa: BLE001 - 账本绝不阻断出报告
             pass
 
@@ -1800,6 +1877,21 @@ class V100Orchestrator(FindingEvidenceMixin):
                 logger.debug(f"finding 后处理跳过: {exc}")
             self.findings.append(finding)
             self._funnel_bump("published")  # 命中漏斗：入库计数
+            # 2026-10-24 阶段1建账本（L4）：报告边界 —— findings 列表是最终报告
+            # "vulnerabilities" 的组装源（phases_report._generate_report 只排序不改成员），
+            # 入库成功 ⇒ report_included。ledger_emit 永不 raise ⇒ 零控制流影响；
+            # task_id 缺失记 NO_TASK_ID（不编造）。
+            try:
+                ledger_emit("report_included", task_id=None, kind="finding",
+                            engine=finding.get("engine") or finding.get("source"),
+                            target=str(finding.get("url") or ""),
+                            param=str(finding.get("parameter") or ""),
+                            source=str(finding.get("source") or ""),
+                            detail={"severity": finding.get("severity"),
+                                    "original_severity": finding.get("original_severity"),
+                                    "type": str(finding.get("type") or "")[:80]})
+            except Exception:  # noqa: BLE001 - 账本不得拖垮主流程
+                pass
             # ⚠️ 2026-10-08 修缺陷 B（High）：此处原本只回填**二元组** (url,type)，
             #   而消费侧（phases_executor 的 8 处预过滤）也按二元组比对⇒
             #   同一个 url 上「不同 parameter」的同类漏洞在**预过滤**就被整条丢弃，

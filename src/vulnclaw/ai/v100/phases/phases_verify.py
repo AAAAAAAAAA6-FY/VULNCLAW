@@ -2110,6 +2110,11 @@ async def _verify_all_findings(self):
                     "votes": [],
                     "verification_method": "local_fallback",
                 }
+                # L3 账本：QPS 静态降级 ⇒ 模型投票未执行，验证未完成（emit 永不 raise，零控制流影响）
+                ledger_emit("verify_pending", task_id=None,
+                            detail={"reason": "ai_unavailable",
+                                    "degrade_exit": False},
+                            **_verify_ledger_fields(vuln))
             elif gate is not None and not gate.consume():
                 # A4.4: verify 档调用次数超预算 → 本地规则/技术验证兜底（0 LLM 成本）
                 budget_exhausted = True
@@ -2361,6 +2366,10 @@ async def _verify_all_findings(self):
             vuln['llm_backed'] = False
             vuln['verification_method'] = 'component_version_marker'
             self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+            # L3 账本：组件版本 = 确定性事实验证通过（emit 永不 raise，零控制流影响）
+            ledger_emit("verify_passed", task_id=None,
+                        detail={"method": "component_version_marker"},
+                        **_verify_ledger_fields(vuln))
             ledger_emit("landed", task_id=None, kind="verify",
                         verdict="component_version", **_verify_ledger_fields(vuln))
             verified_count += 1
@@ -2543,6 +2552,12 @@ async def _verify_all_findings(self):
                 vuln["votes"] = ai_result.get("votes", [])
                 vuln["burp_verified"] = burp_verified
                 self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                # L3 账本：模型投票/技术验证/Burp 重放任一背书 ⇒ 验证通过
+                # （emit 永不 raise，零控制流影响）
+                ledger_emit("verify_passed", task_id=None,
+                            detail={"confirmed": bool(ai_confirmed),
+                                    "burp_verified": bool(burp_verified)},
+                            **_verify_ledger_fields(vuln))
                 ledger_emit("landed", task_id=None, kind="verify",
                             verdict="ai_confirmed", **_verify_ledger_fields(vuln))
                 verified_count += 1
@@ -2682,6 +2697,10 @@ async def _verify_all_findings(self):
                 except Exception:  # noqa: BLE001
                     pass
                 self._add_finding(_downgrade_unconfirmed_verdict(vuln))
+                # L3 账本：本地规则命中 = 验证通过（emit 永不 raise，零控制流影响）
+                ledger_emit("verify_passed", task_id=None,
+                            detail={"method": f"local_rule:{rule_hit}"},
+                            **_verify_ledger_fields(vuln))
                 ledger_emit("landed", task_id=None, kind="verify",
                             verdict="prescreen_rule_hit", **_verify_ledger_fields(vuln))
                 verified_count += 1
