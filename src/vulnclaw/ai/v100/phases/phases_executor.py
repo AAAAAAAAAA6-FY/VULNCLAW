@@ -1248,6 +1248,16 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
         timeout = float(settings.engine_task_timeout_max_s or 240)
 
     async def _lifecycle():
+        # 2026-10-24 阶段2 账本：started 事件 —— 真正进入执行（模型选择/限流/引擎调用）的起点。
+        # 放在 _lifecycle 内首行：此前所有提前 return 分支（D2 剔除/AI 黑名单/SP27 排除/
+        # deadline 耗尽）都不是"开始执行"，它们由 dropped/skipped 覆盖，不应算 started。
+        ledger_emit("started", task_id=task_id,
+                    engine=task.get("engine") or task.get("type"),
+                    target=str(task.get("target") or task.get("url") or ""),
+                    param=str(task.get("param") or ""),
+                    source="phases_executor",
+                    detail={"kind": str(task.get("type") or "task"),
+                            "timeout_s": round(float(timeout), 1)})
         model = await asyncio.wait_for(self._get_next_model(), timeout=settings.subprocess_timeout)
         # acquire() 内部已按冷却/QPS 自行 sleep（封顶 _max_wait_time），无需调用方再 sleep
         await self.rate_limiter.acquire(model)
