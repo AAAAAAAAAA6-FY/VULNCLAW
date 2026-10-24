@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 
 from vulnclaw.ai.v100.bandit import ContextualBandit, key_from_task  # SP16.1
 from vulnclaw.core.logger import audit_suppressed, logger
+from vulnclaw.core.task_ledger import ledger_emit  # L1 账本：六边界逐事件对账（emit 永不 raise）
 from typing import Dict, List, Optional, Tuple
 
 
@@ -67,6 +68,29 @@ def is_protected_task(task_data) -> bool:
 
 def _is_sentinel(task_data) -> bool:
     return isinstance(task_data, dict) and task_data.get("__done_sentinel__") is True
+
+
+def _ledger_task_fields(task_data, priority_tier):
+    """L1 账本：各边界事件公共字段构造（缺失记 None，绝不编造）。
+
+    只做只读取值、不抛异常（task_data 非 dict 时字段全 None）；
+    ledger_emit 自身永不 raise ⇒ 调用点零控制流影响。
+    """
+    if not isinstance(task_data, dict):
+        return {
+            "engine": None,
+            "target": None,
+            "param": None,
+            "source": None,
+            "priority_tier": priority_tier,
+        }
+    return {
+        "engine": task_data.get("engine"),
+        "target": task_data.get("url") or task_data.get("target"),
+        "param": task_data.get("param"),
+        "source": task_data.get("source") or "taskgen",
+        "priority_tier": priority_tier,
+    }
 
 
 @dataclass
@@ -336,6 +360,9 @@ class SmartTaskQueue:
                         self._param_task_map[param] = []
                     self._param_task_map[param].append(task_id)
 
+                # L1 账本：入队边界（队列满时抢占最低优先级槽位，同样算成功入队）
+                ledger_emit("enqueued", task_id=task_id, **_ledger_task_fields(task_data, _final_priority))
+
                 return task_id
 
             task = PrioritizedTask(_final_priority, time.time(), task_id, task_data, 0, 3)
@@ -351,6 +378,9 @@ class SmartTaskQueue:
                 if param not in self._param_task_map:
                     self._param_task_map[param] = []
                 self._param_task_map[param].append(task_id)
+
+            # L1 账本：入队边界（常规 heappush 入队成功）
+            ledger_emit("enqueued", task_id=task_id, **_ledger_task_fields(task_data, _final_priority))
 
             return task_id
 
@@ -403,6 +433,13 @@ class SmartTaskQueue:
                 # 返回任务
                 self._dispatch_started = True
                 self._stats["total_processed"] += 1
+                # L1 账本：派发边界（真正被消费者取走；queue_depth 为取走后堆内剩余）
+                ledger_emit(
+                    "dispatched",
+                    task_id=task.task_id,
+                    **_ledger_task_fields(task.task_data, task.priority),
+                    detail={"queue_depth": len(self._queue)},
+                )
                 return task.task_id, task.task_data
 
             return None
@@ -511,6 +548,14 @@ class SmartTaskQueue:
                 self._stats["total_success"] += 1
             else:
                 self._stats["total_failed"] += 1
+            # L1 账本：执行边界收口（finished=成功 / failed=失败；任务未知时字段记 None）
+            _ltask = task.task_data if task is not None else None
+            _lprio = task.priority if task is not None else None
+            ledger_emit(
+                "finished" if success else "failed",
+                task_id=task_id,
+                **_ledger_task_fields(_ltask, _lprio),
+            )
             # SP16.1 回注：执行失败 → bandit 负样本
             # 保守策略：成功但无产出不降权（避免误伤慢热组合），仅失败落地
             # 审计J1: 回注失败不得阻塞 complete_task（否则 worker 收尾路径中断）
@@ -545,6 +590,13 @@ class SmartTaskQueue:
                 self._pending_tasks.pop(tid, None)
                 self._stats["total_failed"] += 1
                 n += 1
+                # L1 账本：清场边界（每个被 deadline/预算清掉的任务各一行）
+                ledger_emit(
+                    "dropped",
+                    task_id=tid,
+                    **_ledger_task_fields(task.task_data, task.priority),
+                    detail={"reason": reason},
+                )
             self._queue = [t for t in self._queue if t.task_id == DONE_SENTINEL_TASK_ID]
             self._queue.extend(kept)
             heapq.heapify(self._queue)
@@ -578,6 +630,13 @@ class SmartTaskQueue:
 
             # 重新入队
             heapq.heappush(self._queue, task)
+            # L1 账本：重试回队也是一次入队（detail.retry=True 供对账器区分首入/重试）
+            ledger_emit(
+                "enqueued",
+                task_id=task_id,
+                **_ledger_task_fields(task.task_data, task.priority),
+                detail={"retry": True, "retry_count": task.retry_count},
+            )
             return True
 
     async def update_priority(self, param: str, new_priority: int):
