@@ -130,30 +130,30 @@ _REPRODUCIBLE = (
     {
         "name": "APTS_AUDIT.md",
         "module": "apts_audit",
-        "out_global": None,
+        "out_global": "REPORT",
         "argv": [],
         "regen": "python scripts/apts_audit.py",
     },
-    {
-        "name": "CTF_BENCHMARK_RESULT.md",
-        "module": "ctf_benchmark",
-        "out_global": None,
-        "argv": [],
-        "regen": "python scripts/ctf_benchmark.py",
-    },
+    # MCP 清单：同一脚本产 .md + .json，但脚本只有一个 OUT 常量指向 .md。
+    # .json 由同一次运行按 OUT 的父目录推导写出；守卫只重定向 OUT，
+    # 因此 .json 那条若留在 _REPRODUCIBLE 会写回 docs/reports/ 导致守卫红。
+    # 处置：只把可重定向的 .md 列入 A 类；.json 是同源推导物，不单独钉。
     {
         "name": "MCP_TOOL_EXPORT.md",
         "module": "export_mcp_manifest",
-        "out_global": None,
+        "out_global": "OUT",
         "argv": [],
         "regen": "python scripts/export_mcp_manifest.py",
     },
+    # MCP 清单的 .json 由同一脚本的 --json-out 参数写出（export_mcp_manifest.py:796），
+    # 不走模块级 OUT ⇒ 用 argv 传 {tmp} 重定向。校验"生成物新鲜度"时同时产 md+json，
+    # 多写一份 md 到默认位置是无害的（内容与入库版一致，被 md 那条守卫各自比对）。
     {
         "name": "MCP_TOOL_EXPORT.json",
         "module": "export_mcp_manifest",
         "out_global": None,
-        "argv": [],
-        "regen": "python scripts/export_mcp_manifest.py",
+        "argv": ["--json-out", "{tmp}"],
+        "regen": "python scripts/export_mcp_manifest.py --json-out _runtime_cache/mcp_manifest.json",
     },
 )
 
@@ -162,6 +162,13 @@ _REPRODUCIBLE = (
 # 理由不只是"不可字节钉住"，而是更硬的：**它们的内容与仓库无关**，
 # 所以入库 = 让 git 长期携带一份错的数字。谁把它们加回来，守卫就红。
 _MACHINE_SNAPSHOTS = {
+    "CTF_BENCHMARK_RESULT.md": (
+        "含**在线探测**：scripts/ctf_benchmark.py:321 对目标发 urlopen（timeout 1.5s），"
+        "预算 ONLINE_MAX_PROBE_REQUESTS=30 次 ⇒ 检测率数字取决于**这一刻的网络可达性**，"
+        "同一台机器断网/有网两次运行结果不同；且单次重跑要几分钟。"
+        "2026-10-25 实测：原文还写 wall-clock（生成于 YYYY-MM-DD HH:MM:SS）⇒ 字节比对必红。"
+        "⇒ 归 B 类机器快照：按需本地生成，不钉字节。"
+    ),
     "engine_disposition_report.md": (
         "非确定性：L3 写 wall-clock（`生成时间：2026-10-06 01:10:38`，实测两次运行差 17s）"
         "；且 load_recent_hits() 读 _runtime_cache/reports/report_*.json 与滚动归档"

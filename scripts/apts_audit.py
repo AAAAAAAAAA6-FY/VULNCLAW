@@ -705,7 +705,12 @@ def main():
     lines = []
     lines.append("# OWASP APTS 静态合规自评报告")
     lines.append("")
-    lines.append("- 生成时间: " + now + "（由 scripts/apts_audit.py 生成；重跑即刷新，幂等，不缓存结论）")
+    # 2026-10-25：**不再把 wall-clock 写进报告正文**。
+    # 该文件被 tests/test_generated_reports_guard.py 列入 _REPRODUCIBLE，
+    # 守卫会重跑生成器两次做**字节比对**；正文含时间戳 ⇒ 两次必然不同 ⇒ 永远红。
+    # 实测：仅「生成时间」这一行不同，其余 1000+ 行完全一致。
+    # 时间戳仍有价值（人工判断新鲜度），改为打到 **stdout**（不进文件）。
+    lines.append("- 由 scripts/apts_audit.py 生成（重跑即刷新，幂等，不缓存结论；时间见控制台）")
     lines.append("- 被审计对象: src/vulnclaw/（95 引擎 / 12 档位 / 21 MCP 工具，入口 scan.py）")
     lines.append("- 标准来源: OWASP/APTS https://github.com/OWASP/APTS — " + req_source)
     lines.append("- 标准原文缓存: _runtime_cache/apts/（8 域 README + Implementation_Guide 共 16 份 + requirements JSON；.gitignore 已含 _runtime_cache/，不入库）")

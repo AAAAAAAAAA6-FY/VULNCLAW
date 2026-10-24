@@ -227,3 +227,8 @@ viz/
 docs/reports/engine_disposition_report.md
 docs/reports/TOOL_GOVERNANCE.md
 docs/reports/CAPABILITY_LIVENESS.md
+# 2026-10-25 新增：CTF 基准报告含**在线探测**（ctf_benchmark.py:321 发 urlopen，
+# 预算 30 次），检测率数字取决于这一刻的网络可达性 ⇒ 同机断网/有网结果不同，
+# 且原文写 wall-clock。归 B 类机器快照：git rm --cached 移出跟踪，
+# 改由 `python scripts/ctf_benchmark.py` 按需本地生成。
+docs/reports/CTF_BENCHMARK_RESULT.md

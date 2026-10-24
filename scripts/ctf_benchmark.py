@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import threading
@@ -623,7 +624,8 @@ def write_report(results):
     lines = [
         "# CTF 真实检测率基准 · 结果",
         "",
-        f"> 由 scripts/ctf_benchmark.py 生成于 {time.strftime('%Y-%m-%d %H:%M:%S')}；勿手改。",
+        # 2026-10-25：同 apts_audit —— 时间戳移出正文（守卫做字节比对，含时间必红）。
+        "> 由 scripts/ctf_benchmark.py 生成；勿手改（时间见控制台）。",
         f"> 在线探测预算已用 {_online_budget['used']}/{ONLINE_MAX_PROBE_REQUESTS}（<=30，官方环境限定）。",
         "",
         "## 总览",
