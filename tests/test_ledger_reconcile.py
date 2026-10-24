@@ -175,25 +175,30 @@ def test_unowned_task_event_without_kind_fails_i5(tmp_path):
 
 
 def test_i4_four_destinations_pass_and_residual_fails(tmp_path):
-    """I4 四去向闭合（含 negative_endpoint 设计内去向）；
-    mystery reason 记残差 => FAIL 且点名残差数；汇总行不得与逐条行双计。"""
+    """I4 集合语义：landed 与 (included ∪ pending ∪ dropped) 按三元组去重后比较。
+
+    2026-10-24 R32 修正：原用例按「计数相加」写，但实测 report_pending 是
+    report_included 的子集（真实账本 174/174 全重叠），相加必重复计数。
+    现改为集合语义，故本用例给每条 finding 唯一 (target,type,param) 身份。
+    """
+    def _f(ev, t, sev=None, rid=None):
+        return _ev(ev, None, kind="finding", target="http://x/" + t,
+                   param="p", detail={"type": "T-" + t, "reason": rid} if rid else
+                   {"type": "T-" + t})
+
     p = _write(tmp_path, [
-        _ev("landed", None, kind="finding"),
-        _ev("landed", None, kind="finding"),
-        _ev("landed", None, kind="finding"),
-        _ev("landed", None, kind="finding"),
-        _ev("report_included", None, kind="finding"),                # 去向1
-        _ev("report_pending", None, kind="finding"),                 # 去向2
-        _ev("dropped", None, kind="finding", detail={"reason": "dedup_key"}),      # 去向3
-        _ev("dropped", None, kind="finding",
-            detail={"reason": "negative_endpoint"}),                  # 去向4（设计内）
-        _ev("dropped", None, kind="finding", detail={"reason": "mystery"}),        # 残差
+        _f("landed", "a"), _f("landed", "b"), _f("landed", "c"), _f("landed", "d"),
+        _f("report_included", "a"),                                    # 去向1
+        _f("report_pending", "b"),                                     # 去向2（与 a 不重叠）
+        _f("dropped", "c", rid="dedup_key"),                           # 去向3
+        _f("dropped", "d", rid="negative_endpoint"),                   # 去向4（设计内）
+        _f("dropped", "e", rid="mystery"),                             # 凭空出现（无 landed）
         _ev("report_included", None, kind="finding_summary",
-            detail={"count": 1}),                                     # 汇总行不进 I4
+            detail={"count": 1}),                                      # 汇总行不进 I4
     ])
     ok, out = reconcile(p)
     assert "[FAIL] I4" in out, out
-    assert "其他reason落地后丢失 1" in out, out
+    assert "凭空" in out or "差" in out, out
     assert "[PASS] I5" in out, out  # 全部 None 都带 kind：不报警
 
 

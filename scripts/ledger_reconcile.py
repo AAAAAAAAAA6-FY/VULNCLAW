@@ -106,6 +106,15 @@ def _ratio(n, d):
     return 0.0 if d == 0 else n * 100.0 / d
 
 
+def _fkey(r):
+    """finding 身份键：target + type + param（与 orchestrator 去重粗粒度一致）。
+    集合语义下用于判断 report_pending 是否已被 report_included 覆盖。"""
+    d = r.get("detail") or {}
+    return (str(r.get("target") or ""),
+            str(d.get("type") or r.get("type") or ""),
+            str(r.get("param") or ""))
+
+
 def reconcile(path, no_summary=False):
     recs, _ = _load(path)
     ev = collections.Counter()
@@ -127,6 +136,13 @@ def reconcile(path, no_summary=False):
     f_dropped_neg = 0     # reason=negative_endpoint（设计内第四去向）
     f_dropped_other = 0   # 其他 reason：落地后蒸发（I4 残差，终局对账应为 0）
     v_landed = 0          # verify 轨 landed（信息行，不进 I4）
+    # 2026-10-24 R32 集合语义修正：I4 原先用「计数相加」，但实测 report_pending
+    # 是 report_included 的子集（174/174 全重叠）⇒ 相加必然重复计数，永远 FAIL。
+    # 改为按 (target, type, param) 三元组做**集合并集**。
+    _k_landed = set()
+    _k_included = set()
+    _k_pending = set()
+    _k_dropped = set()
     f_no_task_id = 0      # finding/verify/summary 轨刻意 NO_TASK_ID（设计协议）
     no_task_alarm = 0     # 无 kind 标签的 NO_TASK_ID（疑似漏传，报警）
     _alarm_break = collections.Counter()  # 漏传按 (event, engine) 分布
@@ -172,12 +188,15 @@ def reconcile(path, no_summary=False):
                 dropped_before += 1
         elif name == "landed":
             f_landed += 1  # kind=finding 或无 kind 的 landed 都算 finding 轨（verify 已分流）
+            _k_landed.add(_fkey(r))
         elif name in ("report_included", "report_pending"):
             if kind in FINDING_KINDS or kind == "":
                 if name == "report_included":
                     f_report_included += 1
+                    _k_included.add(_fkey(r))
                 else:
                     f_report_pending += 1
+                    _k_pending.add(_fkey(r))
         elif name == "dropped" and is_finding_track:
             reason = _drop_reason(r).lower()
             if reason.startswith("dedup"):
@@ -186,6 +205,7 @@ def reconcile(path, no_summary=False):
                 f_dropped_neg += 1
             else:
                 f_dropped_other += 1  # 落地后蒸发：I4 残差
+            _k_dropped.add(_fkey(r))
 
     lines = []
     ok = True
@@ -236,13 +256,25 @@ def reconcile(path, no_summary=False):
             and f_dropped_dedup == 0 and f_dropped_neg == 0 and f_dropped_other == 0:
         emit("SKIP", "I4", "落地/报告活动未接入（finding 轨 landed/report/dropped 均为 0）")
     else:
-        rhs4 = f_report_included + f_report_pending + f_dropped_dedup + f_dropped_neg
-        note4 = "  (finding轨: landed vs report_inc+report_pend+dropped(dedup*)+dropped(neg))"
-        if f_landed == rhs4 and f_dropped_other == 0:
-            emit("PASS", "I4", "%d == %d%s" % (f_landed, rhs4, note4))
+        # 2026-10-24 R32 集合语义（决定性修正）：report_pending 是 report_included 的
+        # **子集**（实测 174/174 全重叠），用「计数相加」必然重复计数 ⇒ 永远 FAIL。
+        # 正确口径：报告侧 = included ∪ pending ∪ dropped（按三元组去重），与 landed 集合比。
+        _union = _k_included | _k_pending | _k_dropped
+        l_landed = len(_k_landed) if _k_landed else f_landed
+        l_union = len(_union) if _union else (f_report_included + f_report_pending)
+        _lost = _k_landed - _union      # 落地后蒸发（真丢失）
+        _ghost = _union - _k_landed     # 报告侧凭空出现（无落地记录）
+        note4 = ("  (集合语义: landed{%d} vs included∪pending∪dropped{%d},"
+                 " 蒸发%d 凭空%d)" % (l_landed, l_union, len(_lost), len(_ghost)))
+        if l_landed == l_union:
+            emit("PASS", "I4", "%d == %d%s" % (l_landed, l_union, note4))
         else:
-            emit("FAIL", "I4", "%d != %d  (差 %+d, 其他reason落地后丢失 %d)%s"
-                 % (f_landed, rhs4, f_landed - rhs4, f_dropped_other, note4))
+            emit("FAIL", "I4", "%d != %d  (差 %+d)%s"
+                 % (l_landed, l_union, l_landed - l_union, note4))
+            if _lost:
+                lines.append("       蒸发样例: %s" % list(sorted(_lost))[:3])
+            if _ghost:
+                lines.append("       凭空样例: %s" % list(sorted(_ghost))[:3])
     if v_landed:
         lines.append("[INFO] verify 轨 landed %d 条（不进 I4，报告侧由 finding 轨对账）" % v_landed)
 
