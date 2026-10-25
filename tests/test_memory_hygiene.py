@@ -148,6 +148,20 @@ def test_canonical_memory_size_is_bounded():
     """
     size = CANONICAL.stat().st_size
     lines = len(CANONICAL.read_text(encoding="utf-8").splitlines())
+    # 2026-10-24 新增余量预警：用到 85% 就发 warning（不判红），给的是提前量。
+    # 为什么加：原本只有「超上限才红」一道闸，实测一天可写 22KB ⇒
+    # 余量 14% 时毫无提示，下一次追加就爆。预警让人在爆之前就搬。
+    _warn_at = int(MEMORY_MAX_BYTES * 0.85)
+    if size > _warn_at:
+        import warnings as _w
+        _w.warn(
+            f"MEMORY.md 已用 {size / 1024:.0f}KB / {MEMORY_MAX_BYTES / 1024:.0f}KB"
+            f"（{size * 100.0 / MEMORY_MAX_BYTES:.1f}%），余量仅 "
+            f"{(MEMORY_MAX_BYTES - size) / 1024:.1f}KB。请把过程性内容下沉到当日日志、"
+            "历史深度复盘搬到 archive/，MEMORY 只留结论 + 判据。",
+            UserWarning,
+            stacklevel=2,
+        )
     assert size <= MEMORY_MAX_BYTES, (
         f"canonical MEMORY.md 已达 {size / 1024:.0f} KB"
         f"（上限 {MEMORY_MAX_BYTES / 1024:.0f} KB），{lines} 行。\n"

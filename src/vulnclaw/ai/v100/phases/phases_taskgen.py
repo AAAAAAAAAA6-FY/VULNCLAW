@@ -1084,6 +1084,30 @@ def _append_special_channel_engines(self, global_engines: List[str]) -> List[str
     return pool
 
 
+
+#: 已登记「不参与 URL 池调度」的引擎（样本型 / 由其它引擎内部承接）。
+#: 2026-10-25 从 _generate_tasks 内联块提取为模块常量（拆 1317 行巨型方法的第一步）。
+_KNOWN_UNSCHEDULED_ENGINES = frozenset({
+    "graphql_introspection", "symbolic_logic",   # 由其它引擎内部承接
+    "re_static", "mobile_static",                # 样本型：无 URL 语义，由 artifact_scan 生产者入队
+    "iac_misconfig",                              # IaC 配置审计（trivy config）：吃本地目录路径
+})
+
+
+def _ensure_all_engines_reachable(loaded_names, param_set, global_set):
+    """把「已注册但未入任何调度池」的引擎兜底进目标级池（返回需追加的引擎名）。
+
+    2026-10-25 从 _generate_tasks 提取。原来的自检散在 1317 行方法尾部，
+    只靠一条 AST 断言守卫（test_sample_engines_are_declared_unscheduled_...）——
+    那是**静态检查**，测不出「兜底逻辑本身有没有跑」。提取成纯函数后可直接行为测试。
+
+    返回 unreached 列表（调用方负责追加 + 记日志，保持原日志文案不变）。
+    """
+    return [n for n in loaded_names
+            if n not in param_set and n not in global_set
+            and n not in _KNOWN_UNSCHEDULED_ENGINES]
+
+
 def _apply_ai_skip(
     engine_priority: dict,
     skip,

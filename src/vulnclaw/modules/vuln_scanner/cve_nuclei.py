@@ -5,6 +5,7 @@
 # Licensed under GNU Affero General Public License v3.0 or later.
 
 from vulnclaw.core.tool_registry import run_tool, load_tool_config, tool_available
+from vulnclaw.core.task_ledger import ledger_tool_degraded
 from vulnclaw.core.settings import settings
 from typing import Dict, List, Optional
 
@@ -603,6 +604,62 @@ def _parse_nuclei_output(output_file: str) -> List[Dict]:
     return results
 
 
+
+
+# ==== 2026-10-25（清单4：单点依赖显式降级）====
+# 事实（实测）：template_scan 能力在 tool_directory.yaml 里 candidates 只有
+# [nuclei]，builtin_fallback: none。run_nuclei_async 在三种情况下 return []：
+#   ① nuclei 不可执行（:630 load_tool_config 为空）→ 只打 warning；
+#   ② 模板目录缺失/不可用（:663 fail-closed）→ 只打 warning；
+#   ③ run_tool 抛异常 / 进程通信超时且 -o 无产出 → warning；
+# 三者返回的 [] 与「nuclei 真跑了、目标确实干净」**完全同形**，上层
+# （phases_recon.recon_nuclei / dag.executor）无法区分 ⇒ 静默漏报。
+#
+# 降级目的地刻意**不是**另一个外部工具（没有第二候选），而是**已在跑的**
+# 本地检测引擎池（engines/ 下 100 个 Engine 类，经 phases_executor 的
+# engine_allowlist 调度，零二进制依赖）+ cross_verify 的规则化对照。
+_NUCLEI_CAPABILITY = "template_scan"
+_NUCLEI_FALLBACK_PATH = (
+    "local_engines: vulnclaw.engines 的本地检测引擎池（engine_allowlist_for 调度，"
+     "零外部二进制）+ CVE 索引直连（core/data/cve_index_builder）；"
+    "nuclei 覆盖的 2.7 万模板面本轮为 0"
+)
+
+
+def _nuclei_degrade(reason: str, *, target: str = "", call_site: str = "") -> None:
+    """nuclei 不可用/失败时的显式降级记账（永不 raise，绝不中断主流程）。
+
+    与目录爆破侧同构：账本落 skipped + detail.kind=tool_degraded（不进任务级
+    恒等式），并写清降级到哪条**可执行**路径。日志保持 warning 级。
+    """
+    _NUCLEI_DEGRADED.append({"reason": str(reason)[:200],
+                             "target": str(target)[:200],
+                             "fallback": _NUCLEI_FALLBACK_PATH})
+    logger.warning(
+        f"🧬 [Nuclei] 降级：{reason}"
+        f"（能力 {_NUCLEI_CAPABILITY} 无第二候选 ⇒ 本轮模板扫描产出为 0，"
+        f"改由本地引擎池 + CVE 索引承担；报告不得据此断言「无 CVE/无模板命中」）"
+        + (f" call_site={call_site}" if call_site else "")
+    )
+    try:
+        ledger_tool_degraded(
+            "nuclei", _NUCLEI_CAPABILITY, _NUCLEI_FALLBACK_PATH,
+            reason=str(reason)[:300], engine="nuclei",
+            target=str(target or ""), source="cve_nuclei",
+            call_site=str(call_site or ""),
+        )
+    except Exception:  # noqa: BLE001 - 账本故障不得影响扫描
+        audit_suppressed()
+
+
+# 进程内降级记录（诊断/单测用；不参与任何控制流判定）
+_NUCLEI_DEGRADED: List[dict] = []
+
+
+def nuclei_degraded_events() -> List[dict]:
+    """返回本进程内 nuclei 的降级记录（只读副本；供诊断与单测断言）。"""
+    return [dict(x) for x in _NUCLEI_DEGRADED]
+
 async def run_nuclei_async(
     target: str,
     severity: str = "critical,high,medium,low",
@@ -628,7 +685,10 @@ async def run_nuclei_async(
     指定 workflow 时不再叠加 tags（避免两套模板选择逻辑互相干扰）。
     """
     if not load_tool_config("nuclei"):
-        logger.warning(f"⚠️ [Nuclei] 未找到 nuclei 可执行文件 (PATH={os.environ.get('PATH','')[:200]}...)，跳过 CVE 扫描")
+        _nuclei_degrade(
+            f"未找到 nuclei 可执行文件（PATH={os.environ.get('PATH','')[:120]}...）",
+            target=target, call_site="cve_nuclei.run_nuclei_async",
+        )
         return []
 
     # P4-3: 按技术栈构建 tags（显式传入 tags 优先级最高）
@@ -661,9 +721,10 @@ async def run_nuclei_async(
         except Exception:  # noqa: BLE001 - 解析失败按未配置处理（fail-closed）
             _tdir_abs = ""
     if not _tdir_abs or not os.path.isdir(_tdir_abs):
-        logger.warning(
-            f"⚠️ [Nuclei] 模板目录缺失/不可用，跳过本次扫描（fail-closed，绝不空跑）: "
-            f"{_tdir_abs or '(未配置 NUCLEI_TEMPLATE_DIR)'}"
+        _nuclei_degrade(
+            f"模板目录缺失/不可用（fail-closed，绝不空跑）: "
+            f"{_tdir_abs or '(未配置 NUCLEI_TEMPLATE_DIR)'}",
+            target=target, call_site="cve_nuclei.run_nuclei_async",
         )
         return []
 
@@ -754,6 +815,15 @@ async def run_nuclei_async(
                 + (f"（跳过 {exclude_severity} 级模板）" if exclude_severity else "")
             )
         tool_result = await run_tool("nuclei", args=args, timeout=timeout)
+        # 2026-10-25（清单4）：run_tool 判失败且 -o 一个字节都没有 ⇒ 工具根本没跑成。
+        # 判据用 file_size==0 而不是 exists()：output_file 已被 NamedTemporaryFile
+        # 预创建，路径恒存在；也不能用 code!=0（nuclei 发现漏洞时本就非 0 退出）。
+        if not tool_result.get("success") \
+                and not (os.path.exists(output_file) and os.path.getsize(output_file) > 0):
+            _nuclei_degrade(
+                f"run_tool 判定失败且无输出：{str(tool_result.get('error') or tool_result.get('stderr') or 'rc!=0')[:200]}",
+                target=target, call_site="cve_nuclei.run_nuclei_async",
+            )
         code = tool_result.get("returncode", -1)
         out = tool_result.get("stdout", "")
         err = tool_result.get("stderr", "")
@@ -795,6 +865,12 @@ async def run_nuclei_async(
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(
             f"🧬 [Nuclei] 运行异常: {e} (exit={code})；stderr[:300]={(err or '')[:300]}"
+        )
+        # 2026-10-25（清单4）：异常返回的 [] 与「真跑且干净」同形 —— 必须落降级事件，
+        # 否则模板扫描整段失效在账本/报告里查无此事。
+        _nuclei_degrade(
+            f"运行异常 {type(e).__name__}: {e}；stderr[:200]={(err or '')[:200]}",
+            target=target, call_site="cve_nuclei.run_nuclei_async",
         )
         return []
     finally:

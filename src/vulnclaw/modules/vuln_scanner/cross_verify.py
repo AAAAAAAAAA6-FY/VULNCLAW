@@ -34,6 +34,7 @@ from typing import Dict, List, Optional
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
+from vulnclaw.core.task_ledger import ledger_tool_degraded
 from vulnclaw.core.utils import vuln_category
 
 # ============================================================
@@ -143,6 +144,38 @@ def _collect_nuclei_hits(out_file: Optional[Path], result: Dict) -> List[dict]:
     return hits
 
 
+
+
+# ==== 2026-10-25（清单4：单点依赖显式降级）====
+# cross_verify 是 nuclei 的**第 3 个** run_tool 调用点（另两个在 cve_nuclei）。
+# 本层 fail-open：工具缺失/失败一率返回 None 保留引擎原判定。设计如此，但它
+# 同时意味着「交叉验证层整层失效」是完全静默的 —— 报告里看不出哪些 finding
+# 本该被二次确认而没有。故补一条结构化降级事件（不影响任何控制流）。
+_CROSS_NUCLEI_CAPABILITY = "cross_check"
+_CROSS_NUCLEI_FALLBACK_PATH = (
+    "rule_based_triage: cross_verify._apply_biz_rule / 硬证据判据（差分·双会话·"
+    "OOB）——保留引擎原判定，不写 cross_tool_confirmed（fail-open 不变）"
+)
+
+
+def _cross_nuclei_degrade(url: str, result: Dict) -> None:
+    """记录「交叉验证层的 nuclei 对照未执行」（永不 raise）。"""
+    reason = str(result.get("error") or result.get("stderr") or "rc!=0 且无输出")[:200]
+    try:
+        ledger_tool_degraded(
+            "nuclei", _CROSS_NUCLEI_CAPABILITY, _CROSS_NUCLEI_FALLBACK_PATH,
+            reason=reason, engine="nuclei", target=str(url or ""),
+            source="cross_verify", call_site="cross_verify._run_nuclei",
+        )
+    except Exception:  # noqa: BLE001 - 账本故障不得影响判定
+        pass
+    try:
+        logger.debug(
+            f"🧬 [交叉验证层] nuclei 对照未执行（{reason}）⇒ 降级为规则化对照"
+        )
+    except Exception:  # noqa: BLE001
+        pass
+
 async def _run_nuclei(vuln: Dict, spec: Dict) -> Optional[bool]:
     """Nuclei 定向 tags 独立确认。无命中/失败 → False/None（保留引擎判定）。"""
     url = str(vuln.get("url", vuln.get("target", "")) or "")
@@ -161,9 +194,21 @@ async def _run_nuclei(vuln: Dict, spec: Dict) -> Optional[bool]:
             "-timeout", str(min(timeout, 40)),
             "-tags", spec["nuclei_tags"],
         ]
-        result = await run_tool("nuclei", args=args, timeout=timeout)
+        # 2026-10-25（清单4）：run_tool **抛异常**时此前一路冒泡到 cross_check_findings
+        # 的 except Exception: logger.debug —— debug 级在默认日志级别下不可见，
+        # 等于整层静默失效。这里就地收口为与"返回失败"同一条降级路径。
+        try:
+            result = await run_tool("nuclei", args=args, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001 - 对照层 fail-open，绝不向上冒泡
+            _cross_nuclei_degrade(url, {"error": f"{type(exc).__name__}: {exc}"})
+            return None
         in_file = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else ""
         if not result.get("success") and not in_file:
+            # 2026-10-25（清单4）：本层是 fail-open（返回 None ⇒ 保留引擎原判定），
+            # 所以「nuclei 不可用」**不会**让扫描失败——正因如此，静默返回 None
+            # 会让整层交叉验证悄悄消失：报告里既无 cross_tool_confirmed 也无
+            # 任何解释。这里落一条结构化降级事件，写明降级到规则化对照。
+            _cross_nuclei_degrade(url, result)
             return None
         hits = _collect_nuclei_hits(out_file, result)
         if hits:

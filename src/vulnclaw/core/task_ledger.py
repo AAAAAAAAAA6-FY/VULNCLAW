@@ -27,7 +27,8 @@ import threading
 import time
 from typing import Any, Dict, Optional
 
-__all__ = ["ledger_emit", "ledger_path", "LEDGER_DIR", "LEDGER_PATH"]
+__all__ = ["ledger_emit", "ledger_path", "ledger_tool_degraded",
+           "LEDGER_DIR", "LEDGER_PATH"]
 
 # 2026-10-24 账本隔离（R33 教训）：账本是**进程级共享追加文件**，而同一台机器上
 # 会同时跑真实扫描与 pytest（后者有 10+ 个 SmartTaskQueue 夹具、数千次 add_task）。
@@ -71,3 +72,42 @@ def ledger_emit(event: str, task_id: Any, **fields: Any) -> None:
     except Exception:
         # 一次失败后禁用本轮剩余 emit（目录只读/磁盘满等场景），并吞掉异常
         _disabled = True
+
+
+def ledger_tool_degraded(tool: str, capability: str, fallback: str,
+                         reason: str = "", **fields: Any) -> None:
+    """记录「外部工具不可用 → 本能力显式降级」的结构化事件（2026-10-25 清单4）。
+
+    为什么必须是一个独立入口而不是各调用点各写一遍：
+    "skipped" 是任务级恒等式（I1/I2）的基元，**裸 ledger_emit("skipped", ...)
+    会让对账器把一次工具降级算成「一个任务被跳过」**（scripts/ledger_reconcile.py
+    的 I2 右端 = started + dropped(派发后)），从而凭空造出 FAIL。这里固定三件事：
+
+    1. 事件名 "skipped" + detail.kind="tool_degraded"：
+       与既有 kind="bundle"（引擎子步骤）同族的**子步骤**语义，不进任务级
+       恒等式；
+    2. 顶层带 capability / tool / fallback：报告与治理视图可直接读出
+       「哪个能力降级到了哪条路径」，而不是只剩一句 warning 日志；
+    3. 永不 raise（内部只调 ledger_emit，本身已吞异常）。
+
+    参数：
+        tool       缺失/失败的外部工具名（如 "ffuf" / "nuclei"）
+        capability 工具所属能力（与 tool_directory.yaml 的 capabilities 键一致）
+        fallback   实际降级到的**可执行**路径（写清"降到了什么"，不是"降级了"）
+        reason     触发降级的原因（工具缺失 / 返回失败 / 抛异常 ...）
+        其余 kwargs 原样并入事件顶层（target / engine / 调用点等）。
+    """
+    try:
+        detail: Dict[str, Any] = {
+            "kind": "tool_degraded",
+            "tool": str(tool or ""),
+            "capability": str(capability or ""),
+            "fallback": str(fallback or ""),
+            "reason": str(reason or ""),
+        }
+        ledger_emit("skipped", task_id=fields.pop("task_id", None),
+                    tool=str(tool or ""), capability=str(capability or ""),
+                    fallback=str(fallback or ""), **fields,
+                    detail=detail)
+    except Exception:
+        pass

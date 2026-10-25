@@ -5,6 +5,7 @@
 # Licensed under GNU Affero General Public License v3.0 or later.
 
 from vulnclaw.core.tool_registry import run_tool, load_tool_config
+from vulnclaw.core.task_ledger import ledger_tool_degraded
 import asyncio
 import hashlib
 import json
@@ -71,6 +72,65 @@ _FFUF_STDOUT_ROW = re.compile(r'^\s*(\S+)\s+\[Status:\s*(\d+),')
 # 这里补齐第二种形态的解析；命中项的状态码由调用方按 ffuf 默认匹配器语义认定为 200
 # （只把 **命中（matched）** 行输出是该形态的前提，未命中的 404 不会出现在 stdout 里）。
 _FFUF_SILENT_PATH_ROW = re.compile(r'^\s*(\S+)\s*$')
+
+
+# ==== 2026-10-25（清单4：单点依赖显式降级）====
+# 事实（实测，非推断）：dir_brute 能力在 tool_directory.yaml 里 candidates 只有
+# [ffuf]，builtin_fallback: none；run_ffuf_async 在工具缺失时只打一条 warning
+# 就 return []。该返回值与「ffuf 真跑了但 0 命中」**完全同形**，上层
+# （phases_recon.recon_ffuf → brief["found_dirs"]）无法区分
+# 「目标没有隐藏目录」和「根本没有做目录枚举」⇒ 静默漏报。
+#
+# 本段把「不可用」变成**可对账的结构化事件 + 明确的降级路径说明**。
+# 刻意**不新增外部工具**：降级目的地是**已在跑的**纯 HTTP 探测
+# （recon.probe_wellknown_paths，不新开 subprocess、受 settings.rps 限速）。
+_FFUF_CAPABILITY = "dir_brute"
+
+# 降级路径的**可执行**描述（写清降到了什么，而不是一句"已降级"）。
+# 若调用方给了 call_site，还会把它拼进去，便于从账本直接回溯到调用点。
+_FFUF_FALLBACK_PATH = (
+    "wellknown_probe: recon.probe_wellknown_paths 的有界 well-known 路径探测"
+    "（200/204/301/302/401/403 才算命中；不新开 subprocess，按 settings.rps 限速）"
+)
+
+
+def _ffuf_degrade(reason: str, *, target: str = "", call_site: str = "") -> None:
+    """ffuf 不可用/失败时的显式降级记账（永不 raise，绝不中断主流程）。
+
+    落两条：
+      1. 账本事件（skipped + detail.kind=tool_degraded）——给机器对账；
+      2. 进程内降级记录 _FFUF_DEGRADED（只增，供单测/诊断读取，不做控制流）。
+    日志一律 warning 级：此前缺失分支是 warning、异常分支也是 warning，
+    这里保持同一可见度（docs/records/SWALLOW_AUDIT_20261009.md 的口径）。
+    """
+    fb = _FFUF_FALLBACK_PATH + (f"；调用点 {call_site}" if call_site else "")
+    _FFUF_DEGRADED.append({"reason": str(reason)[:200], "target": str(target)[:200],
+                           "fallback": fb})
+    logger.warning(
+        f"📂 [FFUF] 降级：{reason}"
+        f"（能力 {_FFUF_CAPABILITY} 无第二候选 ⇒ 本轮的目录枚举改由 well-known "
+        f"路径探测承担；ffuf 覆盖的字典爆破面本轮为 0，报告不得据此断言"
+        f"「无隐藏目录」）"
+        + (f" call_site={call_site}" if call_site else "")
+    )
+    try:
+        ledger_tool_degraded(
+            "ffuf", _FFUF_CAPABILITY, fb, reason=str(reason)[:300],
+            engine="ffuf", target=str(target or ""), source="directory_ffuf",
+            call_site=str(call_site or ""),
+        )
+    except Exception:  # noqa: BLE001 - 账本故障不得影响扫描（与 ledger_emit 同口径）
+        audit_suppressed()
+
+
+# 进程内降级记录（诊断/单测用；不参与任何控制流判定）
+_FFUF_DEGRADED: List[dict] = []
+
+
+def ffuf_degraded_events() -> List[dict]:
+    """返回本进程内 ffuf 的降级记录（只读副本；供诊断与单测断言）。"""
+    return [dict(x) for x in _FFUF_DEGRADED]
+
 
 
 def _parse_ffuf_stdout_rows(stdout: str) -> List[Tuple[str, int]]:
@@ -265,14 +325,26 @@ def _plan_process_timeout(rate: int, dict_len: int, budget: int) -> Tuple[int, f
     return b, est
 
 
-async def run_ffuf_async(target: str, concurrency: int = 20, timeout: int = 120) -> List[str]:
+async def run_ffuf_async(target: str, concurrency: int = 20, timeout: int = 120,
+                      call_site: str = "") -> List[str]:
     """
     使用 ffuf 进行目录爆破，返回发现的路径。
     本修复：详细日志（PATH、字典路径、输出大小、ffuf JSON schema），
     所有错误升级 warning，避免 0 结果但无日志。
+
+    2026-10-25（清单4）：ffuf **不可用/运行失败**时不再是"静默空列表"——
+    统一走 _ffuf_degrade() 落一条结构化降级事件（账本 skipped +
+    detail.kind=tool_degraded），并显式写明本能力的降级路径。
+    返回值语义不变（仍为 List[str]，调用方零改动），但「0 命中」与
+    「没跑成」从此可由账本区分。
+    call_site：可选的调用点标注（例如 "phases_recon.recon_ffuf"），
+    只用于日志/账本定位，不影响任何行为。
     """
     if not load_tool_config("ffuf"):
-        logger.warning(f"⚠️ [FFUF] 未找到 ffuf 可执行文件 (PATH={os.environ.get('PATH','')[:200]}...)，跳过目录爆破")
+        _ffuf_degrade(
+            f"未找到 ffuf 可执行文件（PATH={os.environ.get('PATH','')[:120]}...）",
+            target=target, call_site=call_site,
+        )
         return []
 
     # 见 docs/records/incidents/2026-09-19-ffuf-unthrottled.md —— FFUF 此前是**唯一**不受平台 RPS/并发约束的外部工具（调用方硬编码 `-c 20`），对生产授权目标即为"大流量/爆破"嫌疑动作。故在执行入口按 settings 收敛：-c 取 min(调用方值, FFUF_CONCURRENCY 上限)；-rate 取 FFUF_RATE（0 = 继承全局 RPS），显式把 ffuf 并入平台速率口径。
@@ -429,6 +501,18 @@ async def run_ffuf_async(target: str, concurrency: int = 20, timeout: int = 120)
         if _rate > 0:
             args += ["-rate", str(_rate)]
         tool_result = await run_tool("ffuf", args=args, timeout=_process_timeout)
+        # 2026-10-25（清单4）：run_tool 明确判失败（成功判据见 tool_registry
+        # _judge_tool_success）**且 -o 无一字节产出**时，这才是"工具根本没跑成"。
+        # 判据必须是 size==0 而不是 os.path.exists()：output_file 由上面的
+        # NamedTemporaryFile 预先创建，路径**恒存在**（exists() 判断恒假，等于没判）。
+        # 也不能用 returncode!=0：ffuf 被 timeout 杀掉时 rc 非 0 但 -o json 可能
+        # 已写好可信中间结果（见下方 stdout_fallback 注释），那是**有结果**的失败。
+        _pre_size = os.path.getsize(output_file) if os.path.exists(output_file) else 0
+        if not tool_result.get("success") and _pre_size == 0:
+            _ffuf_degrade(
+                f"run_tool 判定失败且无输出：{str(tool_result.get('error') or tool_result.get('stderr') or 'rc!=0')[:200]}",
+                target=target, call_site=call_site,
+            )
         code = tool_result.get("returncode", -1)
         out = tool_result.get("stdout", "")
         err = tool_result.get("stderr", "")
@@ -558,10 +642,18 @@ async def run_ffuf_async(target: str, concurrency: int = 20, timeout: int = 120)
         logger.warning(
             f"📂 [FFUF] 进程通信超时 (> {_process_timeout}s)；cmd={cmd or '-'}"
         )
+        _ffuf_degrade(
+            f"进程通信超时 (> {_process_timeout}s)，本轮零产出",
+            target=target, call_site=call_site,
+        )
         return []
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(
             f"📂 [FFUF] 运行异常: {e} (exit={code})；stderr[:300]={(err or '')[:300]}"
+        )
+        _ffuf_degrade(
+            f"运行异常 {type(e).__name__}: {e}；stderr[:200]={(err or '')[:200]}",
+            target=target, call_site=call_site,
         )
         return []
     finally:

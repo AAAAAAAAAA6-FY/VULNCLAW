@@ -4,11 +4,11 @@
 > 三方：A 引擎类定义（`engines/*.py`）｜ B 导出（`engines/__init__.py`）｜ C 任务池（`phases_taskgen.py`）。
 > 注意：这里是静态注册矩阵；继承得到的名称、模块常量名称或动态注册可能不在 静态表中。运行时实际发现/实例化数量以扫描报告的 `engine_inventory` 为准。
 
-引擎总数：**95**
+引擎总数：**96**
 
 | 状态 | 数量 | 含义 |
 |---|---|---|
-| OK（已接入注册/调度链路） | 95 | 已出现在 __init__ 导入/导出、taskgen 调度池，或已声明为「故意不调度」（`_known_unscheduled`）；引擎实际为 glob 自动发现，未显式导出属正常 |
+| OK（已接入注册/调度链路） | 96 | 已出现在 __init__ 导入/导出、taskgen 调度池，或已声明为「故意不调度」（`_known_unscheduled`）；引擎实际为 glob 自动发现，未显式导出属正常 |
 | 两处均缺（需确认是否跑得到） | 0 | 既未导出也未入任何池（连 `_known_unscheduled` 都没声明）→**扫描时根本跑不到** |
 
 ## 明细
@@ -36,6 +36,7 @@
 | `csrf` | http_advanced_engines.py | CSRFEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `css_exfiltration` | web_advanced_engines.py | CssExfiltrationEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `deep_chimera` | deep_chimera.py | DeepChimeraEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
+| `dependency_manifest` | dependency_manifest_engine.py | DependencyManifestEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `deserialization` | deserialization.py | DeserializationEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `dns_rebinding` | net_tls_dns_engines.py | DnsRebindingEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `dns_security` | net_tls_dns_engines.py | DnsSecurityEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |

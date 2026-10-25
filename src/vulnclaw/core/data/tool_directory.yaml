@@ -516,7 +516,13 @@ capabilities:
     candidates: [curl, nikto]
     builtin_fallback: none
   sast:
-    candidates: [trivy, semgrep, codeql, slither]
+    # 2026-10-25 顺序修正：原 [trivy, semgrep, codeql, slither] 把**可用的 slither 排在
+    # 两个不可用项（semgrep 无 3.14 wheel / codeql 无 release 资产）之后**。
+    # 本链目前只承担治理可见性（实际调度由 code/engines 各自直调 CLI，见下方注释），
+    # 所以这个顺序不会真的让调度白等；但它是**声明与事实不符**：
+    # 谁若按此链做降级（或未来把它接进 dispatch），就会先撞两次不可用再成功。
+    # 修法：可用的排前（trivy, slither），不可用的排后（semgrep, codeql），组内保原序。
+    candidates: [trivy, slither, semgrep, codeql]
     builtin_fallback: none
     # semgrep / codeql / slither 是 code/engines 下的 SAST 适配器（各自直调 CLI，
     # 不经 run_tool）；本候选链主要承担治理可见性，实际调度由 code/engines 负责。

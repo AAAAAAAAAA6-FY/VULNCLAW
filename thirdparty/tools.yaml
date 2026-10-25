@@ -33,10 +33,48 @@
 # ───────────────────────────────────────────────────────────────────────────
 
 tools:
+  # 2026-10-24 新增（Burp 替代链）：治目已声明，此处补运行参数，
+  # 否则 tests/test_tool_wiring_regressions.py::test_governed_tools_exist_in_some_runtime_manifest
+  # 会报「治理目录声明但不在任何运行清单」——这是"声明≠接线"的机械拦截。
+  ysoserial:
+    executable: ysoserial.bat
+    # 用 Burp 自带 JRE（避免依赖系统 java）：thirdparty/BurpSuite V2026.7.3/jre/bin/java.exe
+    # 调用形态：java -jar thirdparty/ysoserial/ysoserial-all.jar <payload> <cmd>
+    default_args: "-jar ../ysoserial/ysoserial-all.jar"
+    timeout: 60
+    output_format: text
+    output_file: false
+  zap:
+    executable: zap-cli.bat
+    # thirdparty/ZAP_2.17.0/zap.bat（ZAP 2.17.0）。headless 扫描：
+    #   zap.bat -cmd -quickurl <url> -quickout <file> -quickprogress
+    # 需先 zap.bat -daemon 起后台，再调 REST API；此处登记 CLI 形态。
+    default_args: "-cmd"
+    timeout: 900
+    output_format: text
+    output_file: false
+  mitmdump:
+    executable: mitmdump.exe
+    # venv/Scripts/mitmdump.exe（mitmproxy 12.3.0）。全量流量捕获，供 AI 推理层消费。
+    default_args: "-q --set console_eventlog_verbosity=error"
+    timeout: 300
+    output_format: text
+    output_file: false
   nuclei:
     executable: nuclei.exe
-    default_args: "-silent -jsonl"
-    timeout: 120
+    # 2026-10-24 修（决定性）：原 args 无 -duc ⇒ nuclei 启动时做**在线更新检查**，
+    # 本机出站受限时该检查会挂起，实测单模板扫描跑满 120s 仍未开始（-version 只需 0.22s）。
+    # 加 -duc（disable update check）+ -nc（no color）后同一命令 **0.3s 完成**。
+    # 这正是「R24 窗口 12 次调用 11 次超时、仅 1 次 success 且输出 0B」的真正原因：
+    # 不是模板多、不是网络慢、不是超时值太小，是**联网检查挂死**。
+    # 教训：给所有外置工具默认加离线旗标（-duc / --no-update / -ni），
+    # 否则"出站受限"会被误诊为"工具能力不足"。
+    default_args: "-silent -jsonl -duc -nc"
+    # ⚠️ 2026-10-24 重要更正：此前记录的「nuclei p90=240.2s / max=602.1s」**全部作废**。
+    # 那些数据是在"联网更新检查挂死"状态下测的，测的不是扫描耗时，是挂起耗时。
+    # 加 -duc 后实测：单模板 0.3~0.4s、整类 technologies 模板 9.5~11.7s。
+    # timeout 仍取 600s，但理由变了：不是"实测需要 600s"，而是"给大模板集留余量"。
+    timeout: 600
     output_format: json
     output_file: true
     severity_filter: true

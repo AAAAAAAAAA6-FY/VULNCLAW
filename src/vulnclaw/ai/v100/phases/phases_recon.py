@@ -782,6 +782,9 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                     self.target,
                     concurrency=settings.recon_ffuf_concurrency,
                     timeout=_ffuf_budget,
+                    # 2026-10-25（清单4）：传调用点标注 ⇒ ffuf 不可用时账本里的
+                    # 降级事件能直接指回这里（dir_brute 无第二候选，必须可定位）。
+                    call_site="phases_recon.recon_ffuf",
                 ),
                 timeout=settings.recon_ffuf_timeout_s,
             )

@@ -212,7 +212,11 @@ def reconcile(path, no_summary=False, only_process=None):
             # 不是"任务级跳过"——bundle 任务本身已 dispatched 且会有自己的終态事件，
             # 内部 skipped 只是子步骤结果。算进 I2 右端会让 dispatched < started+skipped。
             _dk = str((r.get("detail") or {}).get("kind") or "")
-            if name == "skipped" and _dk in ("bundle", "engine_check"):
+            # 2026-10-25（清单4）：tool_degraded = 「外部工具不可用 → 能力显式降级」
+            # 的子步骤事件（core/task_ledger.py::ledger_tool_degraded）。它**不是**
+            # 任务被跳过：任务仍会跑，只是该能力换了一条路径。若调用方顺手传了
+            # task_id，不豁免就会让 I2 右端凭空多一项 ⇒ 假 FAIL。
+            if name == "skipped" and _dk in ("bundle", "engine_check", "tool_degraded"):
                 continue
             if unowned:
                 continue  # 无主事件（未入队子步骤）不进任务级恒等式，由 I5 报警兜底

@@ -232,3 +232,11 @@ docs/reports/CAPABILITY_LIVENESS.md
 # 且原文写 wall-clock。归 B 类机器快照：git rm --cached 移出跟踪，
 # 改由 `python scripts/ctf_benchmark.py` 按需本地生成。
 docs/reports/CTF_BENCHMARK_RESULT.md
+
+# 2026-10-25 第三方二进制目录（体积大且可从上游重下，不入库）
+thirdparty/ZAP_*/
+thirdparty/zap-*/
+thirdparty/ysoserial/
+thirdparty/nikto/
+thirdparty/*.bak-*
+tmp????????

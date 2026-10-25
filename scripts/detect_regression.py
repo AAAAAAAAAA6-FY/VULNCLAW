@@ -84,11 +84,43 @@ def _run_scan(target):
 
 
 def _latest_report():
+    """取最新报告 JSON。
+
+    2026-10-25 归档坑修复：扫描结束时报告会被搬进 reports_archive.zip，
+    REPORT_DIR 下 report_*.json 数量变 0 ⇒ 本函数抛 FileNotFoundError，
+    而调用方若已有一份旧报告在手就会**静默拿旧报告对账**（实测踩过：
+    差点把 R35 的 81.9% 误判成检出率退化，实际那是 lab-hinted 关闭的对照轮）。
+    现在：目录为空时自动从 archive 取最新一份，且**显式打印来源**，不许静默。
+    """
     files = list(glob.glob(os.path.join(REPORT_DIR, "report_*.json")))
-    if not files:
-        raise FileNotFoundError(f'未找到报告 JSON（{REPORT_DIR}）')
-    files.sort(key=os.path.getmtime, reverse=True)
-    return files[0]
+    if files:
+        files.sort(key=os.path.getmtime, reverse=True)
+        return files[0]
+
+    # 兜底：从归档里取最新
+    arch = os.path.join(REPORT_DIR, "reports_archive.zip")
+    if os.path.isfile(arch):
+        import zipfile
+        try:
+            with zipfile.ZipFile(arch) as zf:
+                cands = [i for i in zf.infolist()
+                         if os.path.basename(i.filename).startswith("report_")
+                         and i.filename.endswith(".json")]
+                if cands:
+                    newest = max(cands, key=lambda i: i.date_time)
+                    out_dir = os.path.join(REPORT_DIR)
+                    os.makedirs(out_dir, exist_ok=True)
+                    tgt = os.path.join(out_dir, os.path.basename(newest.filename))
+                    if not os.path.exists(tgt):
+                        with zf.open(newest) as src, open(tgt, "wb") as dst:
+                            dst.write(src.read())
+                    _log(f'⚠️ REPORT_DIR 内无 report_*.json，已从归档取最新：'
+                         f'{os.path.basename(newest.filename)}'
+                         f'（归档时间 {newest.date_time}）—— 请确认这是你想对账的那一轮')
+                    return tgt
+        except Exception as exc:  # noqa: BLE001 - 兜底失败仍走原报错
+            _log(f'⚠️ 归档兜底失败：{exc}')
+    raise FileNotFoundError(f'未找到报告 JSON（{REPORT_DIR}，归档亦无）')
 
 
 # 期望类型列表 → 承接引擎集合；token 双向子串匹配（与 _match_type 同口径）
