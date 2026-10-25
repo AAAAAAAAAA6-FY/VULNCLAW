@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """本地轻量漏洞靶场（方案 C, 无 Docker）：XSS / SQLi(报错+布尔) / 文件上传 / SSTI / NoSQL / LDAP / 开放重定向 / CORS / 反序列化 / .env 泄露 端点。"""
+import os
 import re
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -561,21 +562,26 @@ class H(BaseHTTPRequestHandler):
             return
         if p.startswith('/static/jquery-1.7.1.js'):
             # 组件漏洞线索：老版本库（当前无匹配器 → 预期 NA，暴露覆盖缺口）
-            self._send(200, '/*! jQuery v1.7.1 jquery.com | jquery.org/license */\n'
-                            '!function(a,b){/* legacy jquery... */}(window,document);\n',
-                       ctype='application/javascript')
+            # 2026-10-25 P1-1：VPHR 版本扰动（只换响应里的版本串，路径/真值表不动）
+            _v = _vphr_rewrite('/*! jQuery v1.7.1 jquery.com | jquery.org/license */\n'
+                               '!function(a,b){/* legacy jquery... */}(window,document);\n',
+                               'jquery', _vphr_versions())
+            self._send(200, _v, ctype='application/javascript')
             return
         if p.startswith('/static/lodash'):
-            self._send(200, '/*! lodash v3.10.1 (c) Jeremy Ashkenas */\n'
-                            'function _(o){return o;}\n', ctype='application/javascript')
+            self._send(200, _vphr_rewrite('/*! lodash v3.10.1 (c) Jeremy Ashkenas */\n'
+                                          'function _(o){return o;}\n', 'lodash', _vphr_versions()),
+                       ctype='application/javascript')
             return
         if p.startswith('/static/moment'):
-            self._send(200, '//! moment.js v2.18.1 (c) JS Foundation\n'
-                            'function moment(){return 0;}\n', ctype='application/javascript')
+            self._send(200, _vphr_rewrite('//! moment.js v2.18.1 (c) JS Foundation\n'
+                                          'function moment(){return 0;}\n', 'moment', _vphr_versions()),
+                       ctype='application/javascript')
             return
         if p.startswith('/static/jquery-ui'):
-            self._send(200, '/*! jQuery UI - v1.12.1 - 2016-09-14 */\n'
-                            '(function(factory){})(function($){});\n', ctype='application/javascript')
+            self._send(200, _vphr_rewrite('/*! jQuery UI - v1.12.1 - 2016-09-14 */\n'
+                                          '(function(factory){})(function($){});\n', 'jquery ui', _vphr_versions()),
+                       ctype='application/javascript')
             return
         if p.startswith('/static/axios'):
             self._send(200, '/*! axios v0.21.1 (c) 2020 Matt Zabriskie */\n'
@@ -679,6 +685,57 @@ class H(BaseHTTPRequestHandler):
             return
         self._send(200, 'ok')
 
+
+
+# ===== VPHR 版本扰动（P1-1 / ARM1，2026-10-25） =====
+# 目的：量化「检出率里有多少来自**版本号知识**」vs「来自**行为探测**」。
+#
+# 原理（VPHR = Version Perturbation Hit Rate）：
+#   保持目标与真值表**完全不变**，只把响应体里的**组件版本字符串**换成一个
+#   远超修复阈值的版本（例：jQuery 1.7.1 → 9.99.99）。
+#   ⇒ 依赖「这个版本有 CVE」的知识库判定应当**全部失效**（A 类塌陷）；
+#   ⇒ 依赖「这个响应有注入行为」的主动探测判定**应当不受影响**（B 类维持）。
+#   VPHR = 扰动后仍能命中的端点数 / 扰动前命中数
+#        ≈ 1.0  ⇒ 能力来自真实行为探测；
+#        ≈ 0.0  ⇒ 能力来自版本号知识。
+#
+# ⚠️ 纪律：**只改响应体的版本字符串**，绝不改 URL 路径、绝不改真值表。
+#   改路径就是「改答案」，那不是实验。
+#
+# 用法：环境变量 VULNCLAW_VPHR_VERSIONS 传 JSON，例如
+#   VULNCLAW_VPHR_VERSIONS='{"jquery":"9.99.99","lodash":"4.99.99"}'
+
+
+def _vphr_versions() -> dict:
+    """读环境变量里的版本扰动表（lib 小写 → 新版本号）。未设置 ⇒ 空表。"""
+    import json as _json
+    raw = str(os.environ.get("VULNCLAW_VPHR_VERSIONS") or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = _json.loads(raw)
+    except Exception:  # noqa: BLE001 - 解析失败退回不扰动（不中断靶场）
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for k, v in data.items():
+        if v:
+            out[str(k).strip().lower()] = str(v)
+    return out
+
+
+def _vphr_rewrite(body: str, lib: str, versions: dict) -> str:
+    """把响应体里 <lib> 的版本号替换掉（只动版本串，不动其余内容）。"""
+    if not body or not lib:
+        return body
+    ver = str(versions.get(str(lib).strip().lower()) or "")
+    if not ver:
+        return body
+    import re as _re
+    # 形如 "jQuery v1.7.1" / "lodash v3.10.1" / "jQuery UI - v1.12.1"
+    pat = _re.compile(r"(" + _re.escape(lib) + r"[^\n\r]{0,24}?v)(\d+\.\d+(?:\.\d+)?)", _re.IGNORECASE)
+    return pat.sub(lambda m: m.group(1) + ver, body, count=1)
 if __name__ == '__main__':
     print('LOCAL_LAB on 127.0.0.1:8090', flush=True)
     ThreadingHTTPServer(('127.0.0.1', 8090), H).serve_forever()

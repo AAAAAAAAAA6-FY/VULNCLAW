@@ -744,8 +744,8 @@ def aggregate_tool(tool: str, samples: Sequence[Sample],
         br90 = res.bracket.get("p90", {})
         br95 = res.bracket.get("p95", {})
         lo90 = br90.get("lo")
-        hi95 = br95.get("hi")
-        base = lo90 if lo90 is not None else base
+        lo95 = res.bracket.get("p95", {}).get("lo")
+        base = lo95 if lo95 is not None else (lo90 if lo90 is not None else base)
         p90 = base
         p99 = base
         note_extra = ("（单一对数正态外推超出平台硬顶一个数量级 ⇒ 已改用删失结构夹逼下界）")
@@ -753,7 +753,7 @@ def aggregate_tool(tool: str, samples: Sequence[Sample],
     upper = p99 * UPPER_FACTOR
     if degenerate:
         # 退化路径：区间取夹逼的 [p90 下界, p95 上界]（无上界时用平台硬顶）
-        br_lo = res.bracket.get("p90", {}).get("lo")
+        br_lo = res.bracket.get("p95", {}).get("lo")
         br_hi = res.bracket.get("p95", {}).get("hi")
         lower = br_lo if br_lo is not None else PLATFORM_FLOOR_S
         upper = br_hi if br_hi is not None else PLATFORM_HARD_CAP_S

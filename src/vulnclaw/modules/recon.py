@@ -1930,6 +1930,38 @@ class PortScanner:
             return True
 
 
+# 2026-10-25（P2-6）：把 port_scan 的三个后端登记进派发层注册表。
+#
+# ⚠️ 为什么**已经真被调度**的能力还要登记：改造前 port_scan 走的是
+#   `dispatch(..., resolver=...)` 的**实例级解析器**（见
+#   `PortScanner._scan_ports_via_capability_chain`），那条路**绕过了全局注册表**
+#   ⇒ 注册表永远为空 ⇒ 「哪些能力真被派发」这件事**没有任何机制能证明**。
+#   登记之后，`capability_wiring()` 能把「声明」与「接线」两侧摊开比对。
+#
+# ⚠️ 登记**不改变**执行路径：`_scan_ports_via_capability_chain` 仍用自己的
+#   resolver（它支持「显式表 + 反射探测 _scan_with_<名字>」这条更强的约定，
+#   换掉会退化扩展点）。本段登记只是让**可见性**与事实一致。
+#   ⇒ 因此注册表里的 handler 是「事实声明」，不是「执行入口」。
+def _port_scan_registry_handler_factory(tool_name: str):
+    """为 port_scan 某个后端造一个「能力链语义」的处理函数（仅用于注册表可见性）。
+
+    它**不会**被 port_scan 的真实调度路径调用（那条路走实例级 resolver）。
+    但它必须**真能跑**：注册表里的 handler 会被派发层的 ordered_candidates 用作
+    「该工具名有无可用解析器」的判据 —— 一个跑不通的 handler 会让候选被误判为
+    「无处理函数」而跳过。
+    """
+    async def _handler(*, hosts: List[str]) -> Set[int]:
+        scanner = PortScanner()
+        return await scanner._scan_with(tool_name, list(hosts or []))
+
+    _handler.__name__ = f"_port_scan_handler_{tool_name}"
+    return _handler
+
+
+for _port_tool in ("rustscan", "nmap", "fscan"):
+    register_handler("port_scan", _port_tool, _port_scan_registry_handler_factory(_port_tool))
+
+
 # ===== 对外接口（同步包装，保持兼容） =====
 def port_scan(ip: str, compliant: bool = True) -> List[int]:
     """
