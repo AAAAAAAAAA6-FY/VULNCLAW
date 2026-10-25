@@ -27,6 +27,7 @@
      （source='crawl_noparam' 的 idor 任务仍恰好 1 条）；
   F. 靶场形态 /idor?id=1&q= 的 query 里取到 id；无 query 时回退 'id'。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 from types import SimpleNamespace
 
@@ -37,7 +38,7 @@ from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
 from vulnclaw.config import settings as _settings
 
 
-SCAN_TARGET = "http://127.0.0.1:8090/"
+SCAN_TARGET = LAB_BASE + "/"
 _ORIGIN = SCAN_TARGET.rstrip("/")
 
 

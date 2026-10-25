@@ -15,6 +15,7 @@ R16 的 5 个被丢候选恰好是 A 类依赖清单（含 4 个 GT：/spring-po
   1) 一次瞬时取消不得永久丢掉 A 类候选（必须有重试）；
   2) 真丢弃时必须可诊断（result['failed'] / result['failed_paths']）。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 
 import pytest
@@ -22,7 +23,7 @@ import pytest
 from vulnclaw.core import utils as U
 from vulnclaw.modules import recon as R
 
-BASE = "http://127.0.0.1:8090"
+BASE = LAB_BASE + ""
 # R16 报告中漏掉的 4 个 GT 依赖清单端点（A 类）
 GT_A_CLASS_LOST = [
     "/spring-pom.xml", "/fastjson-pom.xml", "/struts-pom.xml", "/gradle.lockfile",

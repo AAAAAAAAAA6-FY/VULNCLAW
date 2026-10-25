@@ -29,6 +29,7 @@ payload 明明白白回显在响应片段里，`echo_feature` 却是 False ⇒ �
 测试全部离线纯函数，不触网。
 """
 from __future__ import annotations
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 
 import pytest
 
@@ -44,7 +45,7 @@ R16_SQLI_EVIDENCE = "SQL错误特征(新出现): : SELECT * FROM users WHERE id=
 #: 两条都不含旧关键词（反射/回显/reflect/echo/状态码/差异）—— 这才是缺陷成因
 _LEGACY_KEYWORDS = ("反射", "回显", "reflect", "echo", "状态码", "差异")
 
-_URL = "http://127.0.0.1:8090/x?q=1"
+_URL = LAB_BASE + "/x?q=1"
 
 
 def _ci(finding):

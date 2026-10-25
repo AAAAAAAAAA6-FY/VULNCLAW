@@ -693,6 +693,8 @@ def _raw_command(name: str, args: List[str], timeout: int) -> Dict[str, Any]:
             "success": proc.returncode == 0,
             # 2026-10-25 P1-1：三态结果（不改 success 语义，只增字段）
             "outcome": _outcome,
+            # 2026-10-25 P0-5：证据来源分类（不改 success 语义，只增字段）
+            "evidence_source": classify_evidence_source(name),
             "returncode": proc.returncode,
             "stdout": proc.stdout or "",
             "stderr": proc.stderr or "",
@@ -1197,6 +1199,8 @@ async def _run_passthrough(
             return {
                 "success": proc.returncode == 0,
                 "outcome": _outcome,
+                # 2026-10-25 P0-5：证据来源分类（不改 success 语义，只增字段）
+                "evidence_source": classify_evidence_source(name),
                 "returncode": proc.returncode,
                 "stdout": _out_s,
                 "stderr": _err_s,
@@ -1552,3 +1556,89 @@ def _ensure_auto_discovery() -> None:
         discover_auto_tools()
     except Exception:  # noqa: BLE001 - 发现是增强项，任何异常都不得影响主流程
         logger.warning("⚠️ [Tool] 自动发现执行失败（已忽略，不影响工具执行）")
+
+
+# ===== 证据来源分类（P0-5，2026-10-25） =====
+# 为什么必须有这个字段：CAP 文档的核心分歧「95.83% 与 7/72 哪个是真实能力」
+# 之所以无法收敛，是因为「这条 finding 是靠知识库查出来的，还是靠主动探测出来的」
+# **没有字段可区分**。有了它，能力隔离才是可计算而不是可争论。
+#
+# 四类（封闭集合，不允许自由文本 —— 自由文本会让口径无法统计）：
+#   kb_lookup     知识库/签名匹配：nuclei 模板、CVE 索引、组件版本比对
+#   http_probe    主动 HTTP 探测：差分/回显/时间盲注，直接对目标发请求
+#   tool_output   外部工具输出：nmap/ffuf/sqlmap 跑完的结果
+#   ai_inference  AI 推断：agent 提议、LLM 判定
+#
+# 分类依据是 **capability**（治目 tool_directory.yaml 的声明），不是工具名硬编码表：
+# 能力是稳定语义，换个二进制名分类不变；硬编码工具名会在新增工具时立刻漂移。
+_EVIDENCE_SOURCE_BY_CAPABILITY = {
+    # —— 知识库 / 签名匹配 ——
+    "template_scan": "kb_lookup",
+    "dependency_manifest": "kb_lookup",
+    "component_cve": "kb_lookup",
+    "sast": "kb_lookup",
+    "secret_scan": "kb_lookup",
+    # —— 主动 HTTP 探测 ——
+    "sqli": "http_probe",
+    "sqli_deep": "http_probe",
+    "xss": "http_probe",
+    "xss_deep": "http_probe",
+    "ssrf": "http_probe",
+    "xxe": "http_probe",
+    "rfi": "http_probe",
+    "nosql": "http_probe",
+    "cmdi": "http_probe",
+    "ssti": "http_probe",
+    "lfi": "http_probe",
+    "csrf": "http_probe",
+    "open_redirect": "http_probe",
+    "idor": "http_probe",
+    "file_upload": "http_probe",
+    # —— 外部工具输出 ——
+    "port_scan": "tool_output",
+    "dir_brute": "tool_output",
+    "endpoint_discovery": "tool_output",
+    "subdomain_enum": "tool_output",
+    "liveness": "tool_output",
+    "web_probe": "tool_output",
+    "web_scan": "tool_output",
+    "http_capture": "tool_output",
+    "oob": "tool_output",
+    "param_discovery": "tool_output",
+    "fingerprint": "tool_output",
+    "java_deser_payload": "tool_output",
+    "host_forensics": "tool_output",
+    "local_fixture": "tool_output",
+    "ctf_scan_wrapper": "tool_output",
+    # —— AI 推断 ——
+    "ai_orchestrator": "ai_inference",
+    "llm_verify": "ai_inference",
+    "agent_dive": "ai_inference",
+}
+
+#: 未知能力的兜底：显式标注为 tool_output（外部工具默认口径），
+#: **不许静默返回空串** —— 空串会让统计口径出现无法解释的缺口。
+_EVIDENCE_SOURCE_FALLBACK = "tool_output"
+
+
+def classify_evidence_source(tool_name: str, capability: str = "") -> str:
+    """判定一个工具产出的证据属于哪一类（纯函数，可单测）。
+
+    参数 capability 来自治目 tool_directory.yaml 的声明；
+    查不到能力时按工具名反查一次（治目未登记的退化路径），仍查不到走 fallback。
+    """
+    cap = str(capability or "").strip()
+    if not cap:
+        # 权威是 **治目** core/data/tool_directory.yaml（不是 thirdparty/tools.yaml
+        # —— 那是运行配置，没有 capability 字段，用它会全部落到 fallback）。
+        try:
+            from vulnclaw.core.tool_governance import ToolGovernance
+            ent = ToolGovernance().get_tool(str(tool_name or "")) or {}
+            cap = str(ent.get("capability") or "")
+        except Exception:  # noqa: BLE001 - 分类失败不得影响工具调用
+            cap = ""
+    if cap:
+        src = _EVIDENCE_SOURCE_BY_CAPABILITY.get(cap)
+        if src:
+            return src
+    return _EVIDENCE_SOURCE_FALLBACK

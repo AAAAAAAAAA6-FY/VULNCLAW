@@ -9,6 +9,7 @@
      总开关关闭不发任务；上限 cap；凭据类参数跳过；静态资源 URL 跳过；
      参数名卫生闸门（模板片段 / HTML 实体残留）。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import logging
 
 import pytest
@@ -285,7 +286,7 @@ def test_param_candidates_for_host_filters_other_targets():
     pool = [
         {"url": "https://www.pornbox.com/a?id=1", "param": "id", "signal": "reflected"},
         {"url": "https://www.pornbox.com/b?id=2", "param": "uid", "signal": "reflected"},
-        {"url": "http://127.0.0.1:8090/xss?s=hello", "param": "q", "signal": "reflected"},
+        {"url": LAB_BASE + "/xss?s=hello", "param": "q", "signal": "reflected"},
         {"url": "https://www.acunetix.com/x?q=1", "param": "q", "signal": "reflected"},
         {"url": "https://rest.vulnweb.com:80/y?q=1", "param": "31d", "signal": "reflected"},
     ]
@@ -294,7 +295,7 @@ def test_param_candidates_for_host_filters_other_targets():
     assert all("pornbox.com" in str(c.get("url")) for c in kept), kept
 
     # 本地靶场自身扫描时仍能拿到自己的候选（不过度过滤）
-    lab = param_candidates_for_host(pool, "http://127.0.0.1:8090/xss?s=hello")
+    lab = param_candidates_for_host(pool, LAB_BASE + "/xss?s=hello")
     assert len(lab) == 1 and "127.0.0.1" in str(lab[0]["url"]), lab
 
     # 取不到目标域名时 fail-open（保持旧行为）

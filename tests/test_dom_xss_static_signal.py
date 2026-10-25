@@ -5,6 +5,7 @@
 ⇒ phases_verify._local_rule_verify / _technical_signal_present 的 xss 分支恒不命中，
 bundle 预检把 finding 压成 pending_review（ai_nonvuln）⇒ 对账记 FN。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import pytest
 
 from vulnclaw.ai.v100.phases.phases_verify import _local_rule_verify
@@ -14,7 +15,7 @@ from vulnclaw.ai.v100.phases.phases_verify import _technical_signal_present
 def _dom_finding(evidence):
     return {
         "type": "XSS-DOM型(dom_xss)",
-        "url": "http://127.0.0.1:8090/dom-xss",
+        "url": LAB_BASE + "/dom-xss",
         "parameter": "q",
         "severity": "Medium",
         "confidence": "low",

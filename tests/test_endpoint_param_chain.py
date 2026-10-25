@@ -11,6 +11,7 @@ finding ⇒ 引擎能力完好，是任务 param 断链：
 
 本文件锁定三条修复行为（各条先红后绿）。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 from urllib.parse import urlsplit, parse_qsl
 
 import pytest
@@ -58,7 +59,7 @@ def test_merge_endpoints_keeps_crawler_full_url_and_params():
     """crawl_same_origin 形态（url 含 query、params 为参数名集合）原样保留。"""
     merged = merge_endpoints(
         [_entry("http://t/api")],
-        [_entry("http://127.0.0.1:8090/ssti?name=hello", ["name"])],
+        [_entry(LAB_BASE + "/ssti?name=hello", ["name"])],
     )
     ssti = [e for e in merged if "/ssti" in e["url"]][0]
     assert ssti["params"] == ["name"]
@@ -69,7 +70,7 @@ def test_merge_endpoints_keeps_crawler_full_url_and_params():
 
 @pytest.fixture()
 def orch_target(monkeypatch):
-    return "http://127.0.0.1:8090"
+    return LAB_BASE + ""
 
 
 def _make_recon_orch(target):
@@ -126,10 +127,10 @@ def test_all_params_include_crawled_endpoint_names():
     """crawled_endpoints 的 params 名 + URL query 名并入 all_params（红→绿主断言）。"""
     brief = {
         "crawled_endpoints": [
-            _entry("http://127.0.0.1:8090/ssti?name=hello", ["name"]),
-            _entry("http://127.0.0.1:8090/xss?q=1", ["q"]),
-            _entry("http://127.0.0.1:8090/cmdi?cmd=whoami", ["cmd"]),
-            _entry("http://127.0.0.1:8090/ssrf?url=x", ["url"]),
+            _entry(LAB_BASE + "/ssti?name=hello", ["name"]),
+            _entry(LAB_BASE + "/xss?q=1", ["q"]),
+            _entry(LAB_BASE + "/cmdi?cmd=whoami", ["cmd"]),
+            _entry(LAB_BASE + "/ssrf?url=x", ["url"]),
         ]
     }
     got = _extract_all_params_sim(brief)

@@ -21,6 +21,7 @@
 - 用例 1/2 锁 CRLF 判据的两侧：body 回显不得定 Critical；头真被注入必须仍能检出。
 - 用例 3/4 锁 IDOR 判据的两侧：普通 /safe 响应零 finding；真候选场景仍可产出。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 
 import pytest
@@ -74,7 +75,7 @@ def test_crlf_body_echo_only_is_not_critical(monkeypatch):
          _echo_body(payload_echo) + "<pre>Set-Cookie: session=evil</pre>",
          dict(LAB_SAFE_HEADERS)),  # ← 响应头干净：没有任何注入头
     )
-    finding = _run_crlf(mod, "http://127.0.0.1:8090/safe", "id")
+    finding = _run_crlf(mod, LAB_BASE + "/safe", "id")
 
     if finding is None:
         return
@@ -105,7 +106,7 @@ def test_crlf_real_header_injection_still_detected(monkeypatch):
             "X-Test": "injected",
         }),
     )
-    finding = _run_crlf(mod, "http://127.0.0.1:8090/safe", "id")
+    finding = _run_crlf(mod, LAB_BASE + "/safe", "id")
 
     assert finding is not None, "响应头被注入却未检出（判据被废掉）"
     assert str(finding.get("severity") or "") in ("Critical", "High"), (
@@ -133,11 +134,11 @@ def test_idor_no_finding_on_plain_safe_parameter(monkeypatch):
         raise AssertionError("不应发起相邻 ID 探测：该端点无任何候选依据")
 
     monkeypatch.setattr("vulnclaw.core.utils.async_get", _boom)
-    res = asyncio.run(engine.scan("http://127.0.0.1:8090/safe?id=1", None))
+    res = asyncio.run(engine.scan(LAB_BASE + "/safe?id=1", None))
     assert not res, f"/safe 是 GT 负样本，IDOR 不得产出 finding: {res}"
 
     cand = asyncio.run(engine.check(
-        "http://127.0.0.1:8090/safe?id=1", "id",
+        LAB_BASE + "/safe?id=1", "id",
         (200, LAB_SAFE_BODY, dict(LAB_SAFE_HEADERS)), "id=1", None,
     ))
     assert cand is None, f"仅凭参数名 id 不得产 finding: {cand}"
@@ -153,7 +154,7 @@ def test_idor_still_reports_real_candidate(monkeypatch):
     engine = IDOREngine()
     body = '{"order_id": 1001, "owner_email": "alice@example.com"}'
     cand = asyncio.run(engine.check(
-        "http://127.0.0.1:8090/orders?id=1001", "id",
+        LAB_BASE + "/orders?id=1001", "id",
         (200, body, {"Content-Type": "application/json"}), "id=1001", None,
     ))
     assert cand is not None, "响应含私有标记的真候选被屏蔽了"
@@ -181,13 +182,13 @@ def test_idor_empty_value_without_baseline_is_silent(monkeypatch):
     engine = IDOREngine()
     # 无查询串 ⇒ original_value=None ⇒ value=''；normal_resp=None ⇒ 基线不可用
     cand = asyncio.run(engine.check(
-        "http://127.0.0.1:8090/safe", "id", None, None, None,
+        LAB_BASE + "/safe", "id", None, None, None,
     ))
     assert cand is None, f"空值 + 无基线不得产出候选（自注入参数噪音）: {cand}"
 
     # 反向锁 1：带真实参数值的候选仍可产出（功能没被废掉）
     cand2 = asyncio.run(engine.check(
-        "http://127.0.0.1:8090/orders?id=1001", "id", None, None, None,
+        LAB_BASE + "/orders?id=1001", "id", None, None, None,
     ))
     assert cand2 is not None, "带值候选（id=1001）被误屏蔽"
     assert cand2.get("is_candidate") is True
@@ -195,7 +196,7 @@ def test_idor_empty_value_without_baseline_is_silent(monkeypatch):
     # 反向锁 2：基线含私有标记时，空值参数仍可产出（有证据背书）
     body = '{"order_id": 1001, "owner_email": "alice@example.com"}'
     cand3 = asyncio.run(engine.check(
-        "http://127.0.0.1:8090/orders", "file",
+        LAB_BASE + "/orders", "file",
         (200, body, {"Content-Type": "application/json"}), None, None,
     ))
     assert cand3 is not None, "基线有私有标记时空值候选被误屏蔽"
@@ -214,6 +215,6 @@ def test_idor_adjacency_scan_still_works(monkeypatch):
         return (200, '{"user": "bob", "email": "bob@example.com"}', {})
 
     monkeypatch.setattr("vulnclaw.core.utils.async_get", _fake_async_get)
-    res = asyncio.run(engine.scan("http://127.0.0.1:8090/orders?id=1", None))
+    res = asyncio.run(engine.scan(LAB_BASE + "/orders?id=1", None))
     assert res, "相邻 ID 越权路径被屏蔽了（真漏洞必须仍能产出）"
     assert any("IDOR" in str(f.get("type") or "") for f in res), res

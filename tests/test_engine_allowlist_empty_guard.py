@@ -20,6 +20,7 @@
   3) 按 shape 兜底时**只**用白名单内引擎（不得退化成全部引擎都跑）；
   4) 白名单命中 / 未启用白名单两条既有路径行为一字不变。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 from types import SimpleNamespace
 
@@ -28,7 +29,7 @@ import pytest
 from vulnclaw.ai.v100.phases import phases_taskgen as m
 from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
 
-SCAN_TARGET = "http://127.0.0.1:8090/"
+SCAN_TARGET = LAB_BASE + "/"
 _PARAMS = ["id", "name"]
 
 # 只含「端点级」引擎的 profile 白名单：不进参数级轮换 ⇒ 与池交集为空（缺陷触发点）

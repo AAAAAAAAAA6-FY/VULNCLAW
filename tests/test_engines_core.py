@@ -10,6 +10,7 @@
 
 运行：python -m pytest tests/test_engines_core.py -v
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import re
 import time
 
@@ -1940,21 +1941,21 @@ class TestMergeEndpointsCalibrationGate:
     def test_calibration_endpoint_is_excluded(self):
         from vulnclaw.core.utils import merge_endpoints
 
-        out = merge_endpoints([], [{"url": "http://127.0.0.1:8090/__baseline__", "params": []}])
+        out = merge_endpoints([], [{"url": LAB_BASE + "/__baseline__", "params": []}])
         assert out == [], f"校准端点混入端点池: {out}"
 
     def test_calibration_endpoint_with_query_is_excluded(self):
         from vulnclaw.core.utils import merge_endpoints
 
-        out = merge_endpoints([], [{"url": "http://127.0.0.1:8090/__baseline__?q=1", "params": ["q"]}])
+        out = merge_endpoints([], [{"url": LAB_BASE + "/__baseline__?q=1", "params": ["q"]}])
         assert out == [], f"带 query 的校准端点混入端点池: {out}"
 
     def test_calibration_endpoint_in_existing_pool_is_dropped(self):
         from vulnclaw.core.utils import merge_endpoints
 
         out = merge_endpoints(
-            [{"url": "http://127.0.0.1:8090/", "params": []}],
-            [{"url": "http://127.0.0.1:8090/__baseline__", "params": []}],
+            [{"url": LAB_BASE + "/", "params": []}],
+            [{"url": LAB_BASE + "/__baseline__", "params": []}],
         )
         urls = [e.get("url") or "" for e in out]
         assert not any("__baseline__" in u for u in urls), f"存量池里的校准端点未被剔除: {urls}"
@@ -1965,8 +1966,8 @@ class TestMergeEndpointsCalibrationGate:
         out = merge_endpoints(
             [],
             [
-                {"url": "http://127.0.0.1:8090/ssti?name=x", "params": ["name"]},
-                {"url": "http://127.0.0.1:8090/__init__/detail", "params": []},
+                {"url": LAB_BASE + "/ssti?name=x", "params": ["name"]},
+                {"url": LAB_BASE + "/__init__/detail", "params": []},
             ],
         )
         assert len(out) == 2, f"正常端点被误杀: {out}"

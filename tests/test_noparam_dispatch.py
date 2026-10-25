@@ -14,12 +14,16 @@
       修法：_stateful_spec_paths + _prepend_stateful_spec_urls 按声明取值置顶，
       **不扩预算**。
 """
+import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_taskgen as m
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from tests.lab import LAB_BASE, lab_url  # noqa: E402
+
+from vulnclaw.ai.v100.phases import phases_taskgen as m  # noqa: E402
 
 
 def _all_engines():
@@ -111,8 +115,8 @@ def test_prepend_keeps_stateful_anchors_within_budget():
     断点1 的表现是「声明齐备却零检出」——因为锚点端点排在预算外。
     """
     budget = 10
-    eps = [f"http://127.0.0.1:8090/ep{i}" for i in range(40)]
-    out = m._prepend_stateful_spec_urls(eps, "http://127.0.0.1:8090/")
+    eps = [lab_url(f"/ep{i}") for i in range(40)]
+    out = m._prepend_stateful_spec_urls(eps, lab_url("/"))
     want = set(m._stateful_spec_paths())
     anchors = {urlparse(u).path for u in out[:budget]} & want
     assert len(anchors) == len(m._stateful_spec_paths()), (
@@ -124,24 +128,26 @@ def test_prepend_keeps_stateful_anchors_within_budget():
 
 def test_prepend_does_not_duplicate_existing_candidates():
     """候选池里已有的端点不得重复补一份。"""
-    eps = ["http://127.0.0.1:8090/guestbook", "http://127.0.0.1:8090/xss?q=1"]
-    out = m._prepend_stateful_spec_urls(eps, "http://127.0.0.1:8090/")
+    eps = [lab_url("/guestbook"), lab_url("/xss?q=1")]
+    out = m._prepend_stateful_spec_urls(eps, lab_url("/"))
     assert len(out) == len(set(out)), out
-    assert out.count("http://127.0.0.1:8090/guestbook") == 1
+    assert out.count(lab_url("/guestbook")) == 1
 
 
 def test_prepend_is_noop_without_http_target():
     """非 http(s) target 时原样返回（fail-soft，不炸 _run_vulnspec_line）。"""
-    eps = ["http://127.0.0.1:8090/xss?q=1"]
+    eps = [lab_url("/xss?q=1")]
     assert m._prepend_stateful_spec_urls(eps, "") == eps
     assert m._prepend_stateful_spec_urls(eps, "not-a-url") == eps
 
 
 def test_prepend_strips_query_and_trailing_slash_from_target():
     """target 带 query 或结尾斜杠时不能拼出畸形 URL。"""
-    out = m._prepend_stateful_spec_urls([], "http://127.0.0.1:8090/sub/?a=1")
+    out = m._prepend_stateful_spec_urls([], lab_url("/sub/?a=1"))
     assert out, "应至少补出锚点"
-    assert all(u.startswith("http://127.0.0.1:8090/") for u in out), out
+    # 尾斜杠必须保留：写成 startswith(LAB_BASE) 会放过 "基址+额外数字"（如端口前缀
+    # 相同的 <基址>1/...）这类畸形 URL（方案 R2）。
+    assert all(u.startswith(LAB_BASE + "/") for u in out), out
     assert not any("?a=1" in u for u in out), out
 
 

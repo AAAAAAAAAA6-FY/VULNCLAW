@@ -17,6 +17,10 @@ from vulnclaw.modules.recon import (  # noqa: E402
     _normalize_url,
 )
 
+# 协议推断与兜底爬虫，属于 loopback 语义 ⇒ 用 LOOPBACK_*（刻意不随
+# VULNCLAW_TEST_LAB_BASE 漂移，否则换基址后测的就不是 loopback 推断了）。
+from tests.lab import LOOPBACK_BASE, LOOPBACK_BASE_HTTPS, LOOPBACK_HOSTPORT  # noqa: E402
+
 
 # ---------- fake aiohttp（纯内存，零网络） ----------
 # 注意：aiohttp 的 session.get() 返回 _RequestContextManager（async context manager），
@@ -186,13 +190,13 @@ class TestSchemeInference:
     `collect()` 传入的正是 `urlparse(target).netloc`（无 scheme），所以对明文
     HTTP 目标（本地靶场/内网资产）TLS 必然失败 ⇒ 兜底爬虫恒返回空集，
     而它的 docstring 自称"保证任何环境下端点收集不归零"。
-    实测：`_fallback_crawl("127.0.0.1:8090")` → 0；`("http://127.0.0.1:8090")` → 17。
+    实测：裸 host:port 形态 → 0；带 http:// 的同主机形态 → 17。
     """
 
     def test_default_scheme_prefers_http_for_loopback_and_private(self):
         from vulnclaw.modules.recon import _default_scheme
 
-        for host in ("127.0.0.1:8090", "localhost:8080", "192.168.1.5",
+        for host in (LOOPBACK_HOSTPORT, "localhost:8080", "192.168.1.5",
                      "10.0.0.7:443", "172.16.0.9"):
             assert _default_scheme(host) == "http", host
         for host in ("example.com", "app.example.com:8443"):
@@ -203,9 +207,9 @@ class TestSchemeInference:
 
         assert _with_scheme_candidates("http://t.com") == ["http://t.com"]
         assert _with_scheme_candidates("https://t.com") == ["https://t.com"]
-        assert _with_scheme_candidates("127.0.0.1:8090") == [
-            "http://127.0.0.1:8090",
-            "https://127.0.0.1:8090",
+        assert _with_scheme_candidates(LOOPBACK_HOSTPORT) == [
+            LOOPBACK_BASE,
+            LOOPBACK_BASE_HTTPS,
         ]
         assert _with_scheme_candidates("") == []
 
@@ -213,20 +217,20 @@ class TestSchemeInference:
     async def test_no_scheme_plain_http_target_still_crawls(self, monkeypatch):
         """回归主用例：无 scheme + 明文目标必须能爬出端点（修复前恒为空集）。"""
         pages = {
-            "http://127.0.0.1:8090": (
+            LOOPBACK_BASE: (
                 200,
                 '<a href="/xss?s=1">x</a><a href="/sqli?id=1">y</a>',
             )
         }
         _install_fake_aiohttp(monkeypatch, pages)
-        out = await _collector()._fallback_crawl("127.0.0.1:8090")
-        assert "http://127.0.0.1:8090/xss?s=1" in out
-        assert "http://127.0.0.1:8090/sqli?id=1" in out
+        out = await _collector()._fallback_crawl(LOOPBACK_HOSTPORT)
+        assert LOOPBACK_BASE + "/xss?s=1" in out
+        assert LOOPBACK_BASE + "/sqli?id=1" in out
 
     @pytest.mark.asyncio
     async def test_falls_back_to_second_candidate_when_first_fails(self, monkeypatch):
         """首选协议不通时要自动换备选协议，而不是直接返回空集。"""
-        pages = {"https://127.0.0.1:8090": (200, '<a href="/a">A</a>')}
+        pages = {LOOPBACK_BASE_HTTPS: (200, '<a href="/a">A</a>')}
         _install_fake_aiohttp(monkeypatch, pages)
-        out = await _collector()._fallback_crawl("127.0.0.1:8090")
-        assert "https://127.0.0.1:8090/a" in out
+        out = await _collector()._fallback_crawl(LOOPBACK_HOSTPORT)
+        assert LOOPBACK_BASE_HTTPS + "/a" in out

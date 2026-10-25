@@ -20,12 +20,13 @@
 本文件守的正是这条：**没有 endpoints 时必须零行为，有 endpoints 时必须逐个命中**。
 测试全部用 monkeypatch 掉的 `async_get`（零网络、零端口），只验证路由契约。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import pytest
 
 from vulnclaw.engines import dependency_manifest_engine as dme
 from vulnclaw.engines.dependency_manifest_engine import DependencyManifestEngine
 
-ROOT = "http://127.0.0.1:8090"
+ROOT = LAB_BASE + ""
 
 #: 与 GT 一致的 20 个依赖清单端点（basename）
 MANIFEST_NAMES = [

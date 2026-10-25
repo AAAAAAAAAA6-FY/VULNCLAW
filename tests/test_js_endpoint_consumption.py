@@ -23,6 +23,7 @@
 两条修复都只动"谁进预算/谁进上限"，不动任何任务类型或 finding 语义，
 因此是抬 recall 而不是让测试变绿。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import pytest
 
 from vulnclaw.ai.v100.orchestrator import V100Orchestrator
@@ -33,7 +34,7 @@ from vulnclaw.engines.logic_leak_engines_2 import JsLibraryCveEngine
 
 import vulnclaw.engines.logic_leak_engines_2 as mod
 
-_BASE = "http://127.0.0.1:8090"
+_BASE = LAB_BASE + ""
 
 
 class _StubFilter:

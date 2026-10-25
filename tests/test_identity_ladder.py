@@ -7,6 +7,7 @@ missing_prerequisite —— 19/19 候选均为「IDOR候选参数」→ family=c
 本文件锁死的核心不变量是「不误判」：宁可 0 confirmed，也不得拿半个凭据 / 匿名兜底 /
 同一主体去凑双会话差分。每条成功判据都必须是「拿到认证材料」，不是「看到端点」。
 """
+from tests.lab import LOOPBACK_BASE, LOOPBACK_HOSTPORT  # noqa: E402  靶场基址单一事实源（P2-1）
 # -*- coding: utf-8 -*-
 import base64
 import json
@@ -203,7 +204,7 @@ def _rec_mgr(roles=("ins_user",), tokens=None, cookies=None):
         add_session=_add,
         tokens=dict(tokens or {}),
         cookies=dict(cookies or {}),
-        stats={r: {"domain": "127.0.0.1:8090"} for r in roles},
+        stats={r: {"domain": LOOPBACK_HOSTPORT + ""} for r in roles},
         get_roles=lambda: list(roles),
     ), rec
 
@@ -230,7 +231,7 @@ def _dead_probe():
 
 def _mx(mgr):
     m = IM.IdentityMatrix(mgr)
-    m._discovery = {"domain": "127.0.0.1:8090", "levels": [], "obtained": None,
+    m._discovery = {"domain": LOOPBACK_HOSTPORT + "", "levels": [], "obtained": None,
                     "level": None, "blocked": None, "probes": 0,
                     "login_attempts": 0}
     return m
@@ -248,8 +249,8 @@ LOGIN_FORM = ("<html><form action=\"/login\" method=\"post\">"
               "<input name=\"user\"><input name=\"pwd\" type=\"password\">"
               "</form></html>")
 OK_SESSION = (200, "welcome", {"Set-Cookie": "session=ladder1; theme=dark"})
-LAB = "http://127.0.0.1:8090"
-CLEAN = "127.0.0.1:8090"
+LAB = LOOPBACK_BASE + ""
+CLEAN = LOOPBACK_HOSTPORT + ""
 
 
 class TestL1Register:

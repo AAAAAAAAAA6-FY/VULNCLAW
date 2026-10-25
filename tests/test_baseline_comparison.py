@@ -16,6 +16,7 @@ WHY（实测口径）：归档 12 次扫描 / 436 条 finding 里 baseline_compa
 
 全部用例**不发任何网络请求**：ev.async_get 换成鸭子类型替身（按变体值返回预置响应）。
 '''
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 from urllib.parse import parse_qsl, urlsplit
 
@@ -252,7 +253,7 @@ def test_attach_differential_cmdi_positive_confirms_via_signal(monkeypatch):
     monkeypatch.setattr(ev, 'async_get', fake)
     result = {'exploitable': True, 'method': 'calc_proof', 'evidence': '49 printed'}
     asyncio.run(ev._attach_differential(
-        result, 'http://127.0.0.1:8090/x?q=vulnclawAA', 'q', object(), 'cmdi'))
+        result, LAB_BASE + "/x?q=vulnclawAA", 'q', object(), 'cmdi'))
     assert result['differential_confirmed'] is True
     assert result['differential']['method'] == 'three_variant_signal'
     assert result['differential']['signals_hit'] == ['49']
@@ -277,7 +278,7 @@ def test_attach_differential_ssti_positive_confirms_via_signal(monkeypatch):
     monkeypatch.setattr(ev, 'async_get', fake)
     result = {'exploitable': True, 'method': 'calc_proof', 'evidence': 'SSTI 49'}
     asyncio.run(ev._attach_differential(
-        result, 'http://127.0.0.1:8090/x?q=vulnclawAA', 'q', object(), 'ssti'))
+        result, LAB_BASE + "/x?q=vulnclawAA", 'q', object(), 'ssti'))
     assert result['differential_confirmed'] is True
     assert result['differential']['signals_hit'] == ['49']
     assert set(ev.BASELINE_COMPARISON_FIELDS) == set(result['baseline_comparison'])
@@ -295,7 +296,7 @@ def test_attach_differential_lfi_positive_confirms_via_length(monkeypatch):
     monkeypatch.setattr(ev, 'async_get', fake)
     result = {'exploitable': True, 'method': 'length_diff', 'evidence': 'len +80'}
     asyncio.run(ev._attach_differential(
-        result, 'http://127.0.0.1:8090/x?q=vulnclawAA', 'q', object(), 'lfi'))
+        result, LAB_BASE + "/x?q=vulnclawAA", 'q', object(), 'lfi'))
     assert result['differential_confirmed'] is True
     assert result['differential']['method'] == 'three_variant_length'
     assert result['differential']['diverges_from_baseline'] is True
@@ -314,7 +315,7 @@ def test_no_divergence_mounted_honestly_with_method(monkeypatch):
     monkeypatch.setattr(ev, 'async_get', fake)
     result = {'exploitable': False, 'method': 'none', 'evidence': ''}
     asyncio.run(ev._attach_differential(
-        result, 'http://127.0.0.1:8090/x?q=vulnclawAA', 'q', object(), 'ssti'))
+        result, LAB_BASE + "/x?q=vulnclawAA", 'q', object(), 'ssti'))
     assert result['differential']['method'] == 'no_divergence'
     assert result['differential']['confirmed'] is False
     assert result['differential_confirmed'] is False
@@ -332,7 +333,7 @@ def test_auto_exploit_unified_epilogue_mounts_for_all_types(monkeypatch):
     mapping = {'vulnclawAA': (200, same), '{{7*7}}': (200, same), '{{7*8}}': (200, same)}
     fake, _ = _canned_get(mapping)
     monkeypatch.setattr(ev, 'async_get', fake)
-    vuln = {'type': 'ssti', 'url': 'http://127.0.0.1:8090/x?q=vulnclawAA', 'parameter': 'q'}
+    vuln = {'type': 'ssti', 'url': LAB_BASE + "/x?q=vulnclawAA", 'parameter': 'q'}
     res = asyncio.run(ev.SafeExploit.auto_exploit(vuln, object()))
     assert res['exploitable'] is False                     # 验证器判定语义未变
     assert res['differential']['method'] == 'no_divergence'
@@ -352,7 +353,7 @@ def test_auto_exploit_empty_shell_records_method_honestly(monkeypatch):
         return (0, 'connection reset by peer')
 
     monkeypatch.setattr(ev, 'async_get', _fail_get)
-    vuln = {'type': 'ssti', 'url': 'http://127.0.0.1:8090/x?q=vulnclawAA', 'parameter': 'q'}
+    vuln = {'type': 'ssti', 'url': LAB_BASE + "/x?q=vulnclawAA", 'parameter': 'q'}
     res = asyncio.run(ev.SafeExploit.auto_exploit(vuln, object()))
     assert res['exploitable'] is False
     assert res['differential']['method'] == 'fetch_failed'
@@ -390,7 +391,7 @@ def test_unified_epilogue_reuses_differential_cache(monkeypatch):
     mapping = {'vulnclawAA': (200, same), '{{7*7}}': (200, same), '{{7*8}}': (200, same)}
     fake, calls = _canned_get(mapping)
     monkeypatch.setattr(ev, 'async_get', fake)
-    vuln = {'type': 'ssti', 'url': 'http://127.0.0.1:8090/x?q=vulnclawAA', 'parameter': 'q'}
+    vuln = {'type': 'ssti', 'url': LAB_BASE + "/x?q=vulnclawAA", 'parameter': 'q'}
     first = asyncio.run(ev.SafeExploit.auto_exploit(vuln, object()))
     n_first = len(calls)
     assert len(ev._DIFFERENTIAL_CACHE) == 3                # 单规格三变体各缓存一条
@@ -619,7 +620,7 @@ def test_auto_exploit_epilogue_mounts_cross_identity(monkeypatch):
     '''统一收尾：idor 经 auto_exploit 全链路 ⇒ result 带双身份证据。'''
     ev.reset_differential_cache()
     _guard_allow(monkeypatch)
-    url = "http://127.0.0.1:8090/api/orders/7?id=7"
+    url = LAB_BASE + "/api/orders/7?id=7"
     owner = _identity("owner", {url: (200, '{"email":"%s"}' % _OWNER_EMAIL, {})})
     other = _identity("other", {url: (200, '{"email":"%s"}' % _OWNER_EMAIL, {})})
     _stub_identities(monkeypatch, [owner, other])

@@ -15,6 +15,7 @@ F3 由 tests/test_js_library_cve_concurrency.py 锁死；本文件锁死 F4/F5�
 不需要 LLM 投票），因此既不该花 LLM 预算，也不该被"未确认"降级。
 """
 from __future__ import annotations
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 
 import asyncio
 
@@ -34,7 +35,7 @@ _LIB = "jQuery"
 _VER = "1.7.1"
 _SAFE = "3.5.0"
 _CVE = "CVE-2020-11022"
-_JS_URL = "http://127.0.0.1:8090/static/jquery-1.7.1.js"
+_JS_URL = LAB_BASE + "/static/jquery-1.7.1.js"
 
 
 def _component_vuln(fid: int = 1, severity: str = "Medium", **extra) -> dict:
@@ -84,7 +85,7 @@ class _VerifyPhase:
         self._collaborator_domain = None
         self.burp_available = False
         self.session = object()
-        self.target = "http://127.0.0.1:8090"
+        self.target = LAB_BASE + ""
 
     def _severity_verify_plan(self, severity, vuln=None):
         return pv._severity_verify_plan(severity, vuln)

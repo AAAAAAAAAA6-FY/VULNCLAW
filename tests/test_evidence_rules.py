@@ -8,6 +8,7 @@
 本模块把判据变成数据，但也因此引入新风险：**规则库可能被塞进一条错规则**。
 下面每一条都在赌"如果这件事错了，测试会不会红"。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import json
 
 import pytest
@@ -18,7 +19,7 @@ from vulnclaw.core import evidence_rules as ER
 # ---------- 样本 ----------
 DOM_FINDING = {
     "type": "XSS-DOM型(dom_xss)",
-    "url": "http://127.0.0.1:8090/dom-xss",
+    "url": LAB_BASE + "/dom-xss",
     "evidence": "检测到 DOM XSS 特征: innerHTML\\s*=（静态特征）",
     "severity": "Medium",
 }

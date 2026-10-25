@@ -7,6 +7,7 @@
 ④ 确认漏斗：单侧 confirmed 契约真实计数（record_confirmation_transition）
 ⑤ 红测：摘掉单侧分支（模拟 _single_side_ok 恒 False）⇒ ① 红
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 import importlib
 import json
@@ -96,7 +97,7 @@ def test_single_side_hit_produces_finding():
     im = _IMSingle(_AnonHit())
     f = asyncio.run(
         DualSessionOracleEngine().diagnose(
-            "http://127.0.0.1:8090/idor?id=1", "id", "1", im, None))
+            LAB_BASE + "/idor?id=1", "id", "1", im, None))
     assert f is not None, "命中私有标记必须产出 finding"
     assert f["type"] == SINGLE_TYPE
     assert f["severity"] == "High"
@@ -112,7 +113,7 @@ def test_single_side_no_marker_fail_closed():
     im = _IMSingle(_AnonClean())
     f = asyncio.run(
         DualSessionOracleEngine().diagnose(
-            "http://127.0.0.1:8090/home?id=1", "id", "1", im, None))
+            LAB_BASE + "/home?id=1", "id", "1", im, None))
     assert f is None, "公开资源绝不转正（fail-closed）"
 
 
@@ -121,7 +122,7 @@ def test_dual_identity_path_unchanged():
     im = _IMDual(_dual_router)
     f = asyncio.run(
         DualSessionOracleEngine().diagnose(
-            "http://127.0.0.1:8090/idor?id=1", "id", "1", im, None))
+            LAB_BASE + "/idor?id=1", "id", "1", im, None))
     # role_b 被 401 拦截 ⇒ auth_enforced ⇒ 非 horizontal_leak ⇒ 诊断返回 None
     assert f is None, "双身份下 auth_enforced 应保持原差分路径行为（None）"
 
@@ -134,7 +135,7 @@ def test_dual_identity_path_unchanged():
     im2 = _IMDual(leak_router)
     f2 = asyncio.run(
         DualSessionOracleEngine().diagnose(
-            "http://127.0.0.1:8090/idor?id=1", "id", "1", im2, None))
+            LAB_BASE + "/idor?id=1", "id", "1", im2, None))
     assert f2 is not None
     assert f2["type"] != SINGLE_TYPE, "双身份命中必须走既有差分 finding 类型"
     assert f2["type"] == "IDOR/BOLA-水平越权（双会话差分证实）"
@@ -152,7 +153,7 @@ def test_funnel_confirmed_counts(tmp_path, monkeypatch):
 
     # exploit_verify 单侧 confirmed 契约（ctx 携带 taskgen 单侧观测）
     contract = asyncio.run(exploit_verify.verify_cross_identity(
-        "http://127.0.0.1:8090/idor", "id", None,
+        LAB_BASE + "/idor", "id", None,
         context={"role_sessions": [],
                  "single_side_probe": {"mode": "unauthorized_anonymous",
                                        "status": 200,
@@ -163,11 +164,11 @@ def test_funnel_confirmed_counts(tmp_path, monkeypatch):
     # 走既有 confirmed 事件管线记漏斗
     assert coverage.record_confirmation_transition(
         "case-single-1", "candidate", "attempted", reason="",
-        family="cross_identity", target="http://127.0.0.1:8090/idor",
+        family="cross_identity", target=LAB_BASE + "/idor",
         exchange_cost=1)
     assert coverage.record_confirmation_transition(
         "case-single-1", "attempted", "confirmed", reason="",
-        family="cross_identity", target="http://127.0.0.1:8090/idor",
+        family="cross_identity", target=LAB_BASE + "/idor",
         exchange_cost=1)
 
     summary = coverage.confirmation_funnel_summary()
@@ -187,5 +188,5 @@ def test_red_without_single_side_branch():
 
     f = asyncio.run(
         _NoSingle().diagnose(
-            "http://127.0.0.1:8090/idor?id=1", "id", "1", im, None))
+            LAB_BASE + "/idor?id=1", "id", "1", im, None))
     assert f is None, "摘掉单侧分支后，无主身份场景应回到 fail-closed None（① 红）"

@@ -28,6 +28,7 @@ scripts/detect_regression.py 的权威判据校验（测试内不另写匹配逻
 * scripts/detect_regression.py:366 if __name__ == "__main__": ；
 * scripts/local_lab.py:682 if __name__ == '__main__': 。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 
 import asyncio
 import importlib.util
@@ -78,7 +79,7 @@ EXPECTED_BY_ENDPOINT = {
     "/shiro/app": ["Shiro", "rememberMe"],
 }
 
-BASE = "http://127.0.0.1:8090"
+BASE = LAB_BASE + ""
 
 
 def _path_of(url):

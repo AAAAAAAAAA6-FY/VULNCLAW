@@ -6,6 +6,7 @@ fast 扫描实测态：url_params/forms/burp_params 全空），断言：
 1. 参数级任务 param 集含爬虫端点真实参数名（name/q/cmd/url），不再退化 generic；
 2. 端点级任务（source=crawl）对 /ssti?name=hello 生成 param="name"。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import pytest
 
 from vulnclaw.ai.v100.phases import phases_taskgen as m
@@ -20,7 +21,7 @@ class _StubFilter:
 class _FakeSelf:
     def __init__(self, brief):
         self._recon_brief = brief
-        self.target = "http://127.0.0.1:8090/"
+        self.target = LAB_BASE + "/"
         self.task_queue = SmartTaskQueue()
         self.local_filter = _StubFilter()
         self.batch_processor = None
@@ -43,10 +44,10 @@ def _brief():
         "apis": [],
         "js_endpoints": [],
         "crawled_endpoints": [
-            {"url": "http://127.0.0.1:8090/ssti?name=hello", "params": ["name"]},
-            {"url": "http://127.0.0.1:8090/xss?q=1", "params": ["q"]},
-            {"url": "http://127.0.0.1:8090/cmdi?cmd=whoami", "params": ["cmd"]},
-            {"url": "http://127.0.0.1:8090/ssrf?url=x", "params": ["url"]},
+            {"url": LAB_BASE + "/ssti?name=hello", "params": ["name"]},
+            {"url": LAB_BASE + "/xss?q=1", "params": ["q"]},
+            {"url": LAB_BASE + "/cmdi?cmd=whoami", "params": ["cmd"]},
+            {"url": LAB_BASE + "/ssrf?url=x", "params": ["url"]},
         ],
         "intel": {},
         "param_mining": [],
@@ -60,7 +61,7 @@ async def test_param_level_tasks_use_crawled_param_names():
     await m._generate_tasks(s)
     tasks = list(s.task_queue._pending_tasks.values())
     param_level = [t for t in tasks if t.task_data.get("type") == "engine_bundle"
-                   and t.task_data.get("target") == "http://127.0.0.1:8090/"]
+                   and t.task_data.get("target") == LAB_BASE + "/"]
     params = {t.task_data.get("param") for t in param_level}
     assert {"name", "q", "cmd", "url"} <= params, f"爬虫参数名未进参数级循环: {params}"
 
@@ -83,7 +84,7 @@ async def test_endpoint_entry_with_query_but_empty_params_still_gets_param():
     """B段兜底：条目 params 丢失（url 带 query、params=[]）⇒ 仍按 query 键派生 param。"""
     brief = _brief()
     brief["crawled_endpoints"] = [
-        {"url": "http://127.0.0.1:8090/ssti?name=hello", "params": []},
+        {"url": LAB_BASE + "/ssti?name=hello", "params": []},
     ]
     s = _FakeSelf(brief)
     await m._generate_tasks(s)

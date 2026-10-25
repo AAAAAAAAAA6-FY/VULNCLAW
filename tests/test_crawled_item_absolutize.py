@@ -9,20 +9,21 @@ https://xss-attr —— 把路径当主机名，注入类引擎必然打空。
 
 修法：phases_taskgen._absolutize_crawled_item 在预算队列入口做消费侧归一。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import pytest
 
 from vulnclaw.ai.v100.phases.phases_taskgen import _absolutize_crawled_item
 
-BASE = "http://127.0.0.1:8090/"
+BASE = LAB_BASE + "/"
 
 
 @pytest.mark.parametrize(
     "raw, expected",
     [
-        ("/xss-attr", "http://127.0.0.1:8090/xss-attr"),
-        ("/sqli-blind", "http://127.0.0.1:8090/sqli-blind"),
-        ("/static/jquery-1.7.1.js", "http://127.0.0.1:8090/static/jquery-1.7.1.js"),
-        ("/api/order", "http://127.0.0.1:8090/api/order"),
+        ("/xss-attr", LAB_BASE + "/xss-attr"),
+        ("/sqli-blind", LAB_BASE + "/sqli-blind"),
+        ("/static/jquery-1.7.1.js", LAB_BASE + "/static/jquery-1.7.1.js"),
+        ("/api/order", LAB_BASE + "/api/order"),
     ],
 )
 def test_relative_path_becomes_absolute(raw, expected):
@@ -30,7 +31,7 @@ def test_relative_path_becomes_absolute(raw, expected):
 
 
 def test_absolute_url_unchanged():
-    u = "http://127.0.0.1:8090/cors"
+    u = LAB_BASE + "/cors"
     assert _absolutize_crawled_item(u, BASE) == u
 
 
@@ -41,14 +42,14 @@ def test_protocol_relative_gets_scheme_from_base():
 def test_dict_entry_returns_new_dict_with_absolutized_url():
     item = {"url": "/deser-php?data=1", "params": ["data"]}
     out = _absolutize_crawled_item(item, BASE)
-    assert out["url"] == "http://127.0.0.1:8090/deser-php?data=1"
+    assert out["url"] == LAB_BASE + "/deser-php?data=1"
     assert out["params"] == ["data"]
     # 不就地改写原条目（报告仍导出 recon 原始形态）
     assert item["url"] == "/deser-php?data=1"
 
 
 def test_dict_absolute_entry_not_copied():
-    item = {"url": "http://127.0.0.1:8090/sqli?id=1", "params": ["id"]}
+    item = {"url": LAB_BASE + "/sqli?id=1", "params": ["id"]}
     assert _absolutize_crawled_item(item, BASE) is item
 
 
@@ -74,4 +75,4 @@ def test_build_attack_url_host_no_longer_broken():
 
     target = _absolutize_crawled_item("/xss-attr", BASE)
     url = build_attack_url(target, "q", "<script>x</script>")
-    assert url.startswith("http://127.0.0.1:8090/xss-attr?")
+    assert url.startswith(LAB_BASE + "/xss-attr?")

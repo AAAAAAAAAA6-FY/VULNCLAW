@@ -12,6 +12,7 @@ scan() 从未执行到 return ⇒ 27 条已识别的组件 CVE 全部丢弃，
   2. 软时长预算用尽时必须**返回已收集结果**，绝不能返回 []；
   3. 并发不得放宽 50 条上限，也不得改变 _prioritize_js_candidates 的排序语义。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 import time
 
@@ -20,7 +21,7 @@ import pytest
 import vulnclaw.engines.logic_leak_engines_2 as mod
 from vulnclaw.engines.logic_leak_engines_2 import JsLibraryCveEngine
 
-_BASE = "http://127.0.0.1:8090"
+_BASE = LAB_BASE + ""
 
 
 def _slow_get(body: str, delay: float):

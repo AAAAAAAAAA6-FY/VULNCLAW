@@ -5,6 +5,7 @@
 二次编码成 %257c —— 靶机收到字面量 '%7c' 而非 '|'，注入失效且白占配额。
 修复后 obfuscate_payload 只输出原始字符，编码统一由 build_attack_url 单次完成。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import urllib.parse
 
 from vulnclaw.core.utils import obfuscate_payload, build_attack_url
@@ -32,7 +33,7 @@ def test_obfuscate_roundtrip_via_build_attack_url():
     旧 bug 下 urlencode 会把 %7c 二次编码为 %257c，parse_qs 解出后 != obf，
     此处断言会在回归时立刻变红。
     """
-    base_url = "http://127.0.0.1:8090/xss"
+    base_url = LAB_BASE + "/xss"
     for _ in range(50):
         for base in PAYLOADS:
             obf = obfuscate_payload(base, 1)

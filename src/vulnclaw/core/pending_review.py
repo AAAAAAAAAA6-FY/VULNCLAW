@@ -24,13 +24,39 @@ AI agent 来再次验证**"。
   - `reproduce_cmd` / `payload` / `evidence`（可直接复现的最小上下文）
 
 设计红线：**只记录，不改判**。本模块绝不上调/下调任何 finding 的结论，也不抛异常。
+
+生命周期（2026-10-25 · P1-8 残差未知台账）
+--------------------------------------------------------------------
+本模块原本**只能追加、不可关闭**（全文无 close/resolve/status）⇒ 降级 finding 进了台账
+就出不来：R35 实测 206 条堆积（low_confidence 164 / verify_unconfirmed 26 / ai_nonvuln 24 /
+suspicious_type 7 / engine_timeout 2 / ai_unavailable_static 1），复核结论无处回写。
+现在补**三态生命周期**（open → resolved / wontfix），对照 REA 的
+`record_unknown` → `list_unknowns` → `verify_unknown_resolution` 四件套：
+
+  - `status` 字段（新增，默认 `open`）；**老数据没有该字段 ⇒ 一律视为 open**；
+  - `close_review(...)` 原子写回台账（`core/utils.atomic_write_text` + 进程内锁）；
+  - `list_open / open_by_reason` 供报告只列"还没查完的"。
+
+向后兼容：`build_entry` / `summarize` / `to_markdown` **签名逐参数不变**，
+返回值只做**加性**扩展（`summarize` 新增 `by_status` / `open_total`，既有键不动）。
 """
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import threading
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
-__all__ = ["REASONS", "build_entry", "reason_cn", "to_markdown", "summarize"]
+__all__ = [
+    # —— 既有（签名不变）——
+    "REASONS", "build_entry", "reason_cn", "to_markdown", "summarize",
+    # —— 生命周期三态（P1-8）——
+    "STATUSES", "STATUS_CN", "STATUS_OPEN", "STATUS_RESOLVED", "STATUS_WONTFIX",
+    "status_cn", "entry_status", "list_open", "open_by_reason", "residual_unknowns",
+    "close_review", "load_ledger", "save_ledger", "ledger_path",
+]
 
 # 原因枚举 → (中文描述, 给复核 AI 的建议动作)
 REASONS: Dict[str, tuple] = {
@@ -106,7 +132,12 @@ def _hint_for(reason: str, custom: str = "") -> str:
 def build_entry(kind: str, reason: str, finding: Optional[Dict] = None,
                 hint: str = "", extra: Optional[Dict] = None,
                 review_id: str = "") -> Dict[str, Any]:
-    """构造一条规范化台账条目（`kind` = finding / gap / suppressed_summary）。"""
+    """构造一条规范化台账条目（`kind` = finding / gap / suppressed_summary）。
+
+    2026-10-25（P1-8）：新增 `status` 字段，**默认 open**。签名与既有字段全部不变，
+    只是多一个键 ⇒ 老调用方（orchestrator / phases_* / chain_planner / mcp_server）
+    零改动；老台账文件里没有该键的条目由 `entry_status()` 统一兜成 open。
+    """
     f = finding if isinstance(finding, dict) else {}
     entry: Dict[str, Any] = {
         "review_id": review_id or "",
@@ -114,6 +145,7 @@ def build_entry(kind: str, reason: str, finding: Optional[Dict] = None,
         "reason": str(reason or ""),
         "reason_cn": reason_cn(reason),
         "hint": _hint_for(reason, hint),
+        "status": STATUS_OPEN,
     }
     for src, dst in (("url", "url"), ("parameter", "parameter"), ("payload", "payload"),
                      ("method", "method"), ("type", "type"), ("source", "source"),
@@ -135,15 +167,31 @@ def build_entry(kind: str, reason: str, finding: Optional[Dict] = None,
 
 
 def summarize(entries: List[Dict]) -> Dict[str, Any]:
-    """按 kind / reason 汇总（给报告顶层一个总览，AI 先看这个再决定读哪条）。"""
+    """按 kind / reason / status 汇总（给报告顶层一个总览，AI 先看这个再决定读哪条）。
+
+    向后兼容（P1-8）：`total` / `by_kind` / `by_reason` 三个键的**含义与算法一律不变**
+    （老调用方 phases_report.py:874 与 scan_runner.py:2968 直接吃这三个键）。
+    新增两个**纯加性**键：
+      - `by_status`：open / resolved / wontfix 分布（老数据无 status ⇒ 计入 open）；
+      - `open_total`：open 条数 == `by_status["open"]`，供"残差未知台账"直接显示。
+    """
     by_reason: Dict[str, int] = {}
     by_kind: Dict[str, int] = {}
+    by_status: Dict[str, int] = {STATUS_OPEN: 0, STATUS_RESOLVED: 0, STATUS_WONTFIX: 0}
     for e in entries or []:
         if not isinstance(e, dict):
             continue
         by_reason[str(e.get("reason") or "?")] = by_reason.get(str(e.get("reason") or "?"), 0) + 1
         by_kind[str(e.get("kind") or "?")] = by_kind.get(str(e.get("kind") or "?"), 0) + 1
-    return {"total": len(entries or []), "by_kind": by_kind, "by_reason": by_reason}
+        _st = entry_status(e)
+        by_status[_st] = by_status.get(_st, 0) + 1
+    return {
+        "total": len(entries or []),
+        "by_kind": by_kind,
+        "by_reason": by_reason,
+        "by_status": by_status,
+        "open_total": by_status.get(STATUS_OPEN, 0),
+    }
 
 
 def to_markdown(entries: List[Dict], target: str = "", meta: Optional[Dict] = None) -> str:
@@ -188,3 +236,170 @@ def to_markdown(entries: List[Dict], target: str = "", meta: Optional[Dict] = No
         L.append("_本轮没有任何存疑条目（要么全部实锤、要么没有产出）。_")
         L.append("")
     return "\n".join(L)
+
+
+# ===== 生命周期三态（P1-8，2026-10-25） =====
+# 2026-10-25 P1-8：台账原本只能追加、不可关闭（全文无 close/resolve/status）
+# => 降级 finding 进了台账就出不来，下游不闭环（外部评审 P0-2 的直接形态）。
+# 老数据没有 status 字段 => 一律视为 open（entry_status 统一兜底），不追改历史文件。
+STATUS_OPEN = "open"
+STATUS_RESOLVED = "resolved"
+STATUS_WONTFIX = "wontfix"
+STATUSES = (STATUS_OPEN, STATUS_RESOLVED, STATUS_WONTFIX)
+STATUS_CN = {
+    STATUS_OPEN: "待复核",
+    STATUS_RESOLVED: "已复核（已确认/已排除）",
+    STATUS_WONTFIX: "不再跟进",
+}
+
+
+def status_cn(status: str) -> str:
+    try:
+        return STATUS_CN.get(str(status or STATUS_OPEN), str(status))
+    except Exception:  # noqa: BLE001
+        return str(status)
+
+
+def entry_status(entry: Any) -> str:
+    """取条目状态；老数据（无 status 键）一律 open。"""
+    if not isinstance(entry, dict):
+        return STATUS_OPEN
+    st = str(entry.get("status") or "").strip()
+    return st if st in STATUSES else STATUS_OPEN
+
+
+def list_open(entries: List[Dict]) -> List[Dict]:
+    """只返回 open 的条目（残差未知台账的主视图）。"""
+    return [e for e in (entries or []) if isinstance(e, dict) and entry_status(e) == STATUS_OPEN]
+
+
+def open_by_reason(entries: List[Dict]) -> Dict[str, int]:
+    """按 reason 统计 open 条数（按量降序）。"""
+    out: Dict[str, int] = {}
+    for e in list_open(entries):
+        r = str(e.get("reason") or "?")
+        out[r] = out.get(r, 0) + 1
+    return dict(sorted(out.items(), key=lambda kv: -kv[1]))
+
+
+def residual_unknowns(entries: List[Dict]) -> Dict[str, Any]:
+    """残差未知台账总览（REA 的 record_unknown / verify_unknown_resolution 范式）。
+
+    回答一个问题：扫描器自己知道哪些地方没测到 / 没确认。
+    这是 CT-4「失败被降级为空」的对立面 —— 失败不再消失，而是留在台账里可被追问。
+    """
+    s = summarize(entries)
+    return {
+        "total": s.get("total", 0),
+        "open_total": s.get("open_total", 0),
+        "by_status": s.get("by_status", {}),
+        "open_by_reason": open_by_reason(entries),
+    }
+
+
+def ledger_path(target: str = "") -> str:
+    """台账文件默认位置（运行时产物，不入库）。"""
+    base = os.environ.get("VULNCLAW_PENDING_LEDGER_DIR") or os.path.join(
+        "_runtime_cache", "pending_review")
+    try:
+        os.makedirs(base, exist_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
+    name = "pending_review_ledger.jsonl"
+    if target:
+        safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in str(target))
+        name = "pending_review_" + safe[:60] + ".jsonl"
+    return os.path.join(base, name)
+
+
+_ledger_lock = threading.Lock()
+
+
+def load_ledger(path: str) -> List[Dict]:
+    """读台账文件（JSONL）。文件不存在 => 空列表（不是错误）。"""
+    out: List[Dict] = []
+    try:
+        if not path or not os.path.isfile(path):
+            return out
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except Exception:  # noqa: BLE001
+                    continue
+                if isinstance(o, dict):
+                    out.append(o)
+    except Exception:  # noqa: BLE001
+        return out
+    return out
+
+
+def save_ledger(entries: List[Dict], path: str) -> str:
+    """原子写台账文件（临时文件 + os.replace），避免半份快照。"""
+    if not path:
+        raise ValueError("path 不能为空")
+    d = os.path.dirname(os.path.abspath(path))
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = path + ".tmp." + str(os.getpid()) + "." + str(threading.get_ident())
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            for e in (entries or []):
+                if isinstance(e, dict):
+                    f.write(json.dumps(e, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        with contextlib.suppress(Exception):
+            os.remove(tmp)
+        raise
+    return path
+
+
+def close_review(review_id: str, status: str = STATUS_RESOLVED,
+                 resolution: str = "", by: str = "", path: str = "",
+                 entries: Optional[List[Dict]] = None) -> Dict[str, Any]:
+    """把一条台账条目置为 resolved / wontfix（只能关，不能删）。
+
+    语义要点：
+    - 只关不删：条目仍留在文件里（可审计「曾经没测到过」）；
+    - 老数据无 status => 视为 open，可被关；
+    - 写回用原子替换，失败时原文件不动。
+    """
+    st = str(status or STATUS_RESOLVED)
+    if st not in STATUSES:
+        st = STATUS_RESOLVED
+    if entries is None:
+        if not path:
+            return {"ok": False, "error": "既未给 entries 也未给 path"}
+        with _ledger_lock:
+            cur = load_ledger(path)
+    else:
+        cur = list(entries)
+    changed = False
+    for e in cur:
+        if not isinstance(e, dict):
+            continue
+        if str(e.get("review_id") or "") == str(review_id or ""):
+            if entry_status(e) != st:
+                e["status"] = st
+                changed = True
+            e["status_cn"] = status_cn(st)
+            e["resolution"] = str(resolution or "")
+            e["closed_by"] = str(by or "")
+            e["closed_at"] = datetime.now(timezone.utc).isoformat()
+            break
+    if path and entries is None:
+        with _ledger_lock:
+            save_ledger(cur, path)
+    return {
+        "ok": True,
+        "review_id": str(review_id or ""),
+        "status": st,
+        "changed": changed,
+        "total_open": len(list_open(cur)),
+    }

@@ -22,6 +22,7 @@
      绝不让「本轮没测」被读成「目标没漏洞」；
   4) 评分非空时优先级取首位分数（与历史逐字一致），常量默认档只在空列表时生效。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 
 import pytest
@@ -67,7 +68,7 @@ class _StubFilter:
 class _FakeSelf:
     """最小 self 桩：只提供 _generate_tasks 真实路径上被读到的属性/方法。"""
 
-    def __init__(self, brief, target="http://127.0.0.1:8090/"):
+    def __init__(self, brief, target=LAB_BASE + "/"):
         self._recon_brief = brief
         self.target = target
         self.task_queue = SmartTaskQueue()
@@ -107,7 +108,7 @@ def _run(monkeypatch, params=("id", "name")):
     return fake, [t.task_data for t in fake.task_queue._pending_tasks.values()]
 
 
-SCAN_TARGET = "http://127.0.0.1:8090/"
+SCAN_TARGET = LAB_BASE + "/"
 
 
 def _param_level_tasks(tasks):

@@ -30,6 +30,7 @@
    （自造样本是"拿 fixture 冒充端到端"的同型错误）。
 """
 from __future__ import annotations
+from tests.lab import LOOPBACK_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 
 import ast
 import importlib.util
@@ -128,7 +129,7 @@ def test_scope_alone_never_grants_authorization(monkeypatch):
         ("http://127.0.0.1:18997/", True, "主域根"),
         ("http://127.0.0.1/x", True, "主域默认端口（原实现放行，不得回归）"),
         ("http://127.0.0.1:18997/deep/path?q=1#f", True, "主域深路径"),
-        ("http://127.0.0.1:8090/x", False, "同主机异端口（本地多靶场串扫）"),
+        (LOOPBACK_BASE + "/x", False, "同主机异端口（本地多靶场串扫）"),
         ("https://evil.example.com/x", False, "完全在外域"),
         ("/robots.txt", True, "相对路径（交由请求层判定）"),
     ],

@@ -21,6 +21,7 @@
   6. 真实链路不抢占：jwt/idor/weak_credential/ssrf 路径真跑后仍走原分支；
   7. 真实链路 profile 白名单裁剪：白名单不含 dependency_manifest 时不发任务。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 import re
 from pathlib import Path
@@ -143,7 +144,7 @@ def test_branch_order_not_preempting():
 # 局限：桩是"最小属性集"，PhaseTaskGen 后续新增属性读取会以 AttributeError 暴露（好事），
 #       但它不覆盖真实 __init__ 的完整初始化路径；队列侧也只读 _pending_tasks。
 # ---------------------------------------------------------------------------
-SCAN_TARGET = "http://127.0.0.1:8090/"
+SCAN_TARGET = LAB_BASE + "/"
 _ORIGIN = SCAN_TARGET.rstrip("/")
 
 

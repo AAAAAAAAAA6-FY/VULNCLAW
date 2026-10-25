@@ -3,6 +3,7 @@
 覆盖：类型别名归一化（剧本自然语言名 ↔ 引擎规范类名）、召回率/精确率计算、
 红线门禁语义、剧本文件加载。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import os
 import shutil
 import sys
@@ -61,7 +62,7 @@ class TestNormalize:
 class TestEvaluate:
     def _scenario(self):
         return [TargetScenario(
-            name="lab", target="http://127.0.0.1:8090",
+            name="lab", target=LAB_BASE + "",
             expected_vulns=["XSS", "SQL Injection", "File Upload"],
         )]
 
@@ -297,7 +298,7 @@ class TestPlatformReportInput:
     """scan_runner 真实 JSON 产物形态：vulnerabilities 主字段 + *_findings 分桶兜底。"""
 
     def _platform_report(self):
-        return {"target": "http://127.0.0.1:8090", "vulnerabilities": [
+        return {"target": LAB_BASE + "", "vulnerabilities": [
             {"type": "XSS-反射型(基础script标签(混淆))", "url": "http://t/xss", "parameter": "q"},
             {"type": "文件上传-可访问/可执行(PHP文件)", "url": "http://t/upload", "parameter": "file"},
         ]}

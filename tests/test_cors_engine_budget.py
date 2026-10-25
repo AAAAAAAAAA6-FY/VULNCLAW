@@ -19,6 +19,7 @@
   3. 「路径疑似 CORS」的端点（如 /cors）必须仍被探测到，且产出顺序稳定；
   4. 外层取消（等价于 wait_for 90s 超时）不得遗留未收尾任务。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 import time
 
@@ -27,7 +28,7 @@ import pytest
 import vulnclaw.engines.input_header_engines as mod
 from vulnclaw.engines.input_header_engines import CORSEngine
 
-_BASE = "http://127.0.0.1:8090"
+_BASE = LAB_BASE + ""
 _ACAO_STAR = {"Access-Control-Allow-Origin": "*"}
 
 

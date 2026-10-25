@@ -4,9 +4,19 @@
 The 16,300-byte working source was accidentally overwritten on 2026-10-21;
 this reconstruction was recovered from the retained bytecode and verified
 against the pyc module on the R17 report (tier/reachable/covered included).
+
+2026-10-25 P0-6「评测口径可配置化」：
+  在此之前，「关闭 A 类能力后的检出率」只能靠**离线集合差**估上界（拿两轮报告的
+  TP 集合手工相减），不是在同一份产物上重算 ⇒ 无法证明差值真是该能力贡献的。
+  现在补三个**纯评测侧**开关，扫描链路一行不动：
+    --engine-denylist ENGINE1,ENGINE2  事后过滤 finding（读 engine / bundle_engine 两处）
+    --config-hash                       真值表+denylist+报告路径 → sha256 前 16 位，打在结果末尾
+    --compare BASELINE_JSON             本次 vs 基线的端点级差异（TP→FN / FN→TP）
 """
+
 import argparse
 import glob
+import hashlib
 import json
 import re
 import os
@@ -21,6 +31,11 @@ ROOT = os.path.dirname(HERE)
 REPORT_DIR = os.path.join(ROOT, "_runtime_cache", "reports")
 SCAN_PY = os.path.join(ROOT, "scan.py")
 DEFAULT_TARGET = "http://127.0.0.1:8090"
+
+# finding 的引擎归属字段：两条生产链路各写各的（phases_executor 批量分支写
+# bundle_engine，单引擎分支写 engine），所以 denylist 必须**两处都看**，
+# 只看一处会把另一条链路的产物判成「无归属」而静默漏放。
+ENGINE_FIELDS = ("engine", "bundle_engine")
 
 
 def _log(msg):
@@ -243,11 +258,174 @@ def _component_slug_match(ep_path: str, url: str) -> bool:
     return True
 
 
-def _evaluate(report_path, expected):
+def _parse_denylist(raw):
+    """`ENGINE1,ENGINE2` → 有序去重元组；空/None → 空元组（= 不过滤）。
+
+    大小写与首尾空白都归一：引擎名是自由字符串，同一条 finding 上
+    可能出现 `XSS` / `xss` / ` xss `，按字面比会把"禁了但没禁掉"伪装成
+    "该引擎本来就没产出"。
+    """
+    out, seen = [], set()
+    for part in str(raw or "").split(","):
+        name = part.strip().lower()
+        if name and name not in seen:
+            seen.add(name)
+            out.append(name)
+    return tuple(out)
+
+
+def _finding_engines(v):
+    """一条 finding 声明的引擎归属（engine 与 bundle_engine 两处合并）。
+
+    返回**原始大小写**的有序去重列表；都没有则空列表（= 无归属，denylist 放行）。
+    """
+    out = []
+    for field in ENGINE_FIELDS:
+        raw = str(v.get(field) or "").strip()
+        if raw and raw not in out:
+            out.append(raw)
+    return out
+
+
+def _is_denied(v, denylist):
+    """该 finding 是否被 denylist 命中。
+
+    口径：**任一**归属字段命中即排除（并集语义）。理由是与"关闭某类能力"等价——
+    只要这条结论的归属里带了被关掉的引擎，它就不再是「关掉该类能力后还能拿到」的证据。
+    无归属字段的 finding 一律放行：denylist 只否决"明确归给该引擎"的结论，
+    不把"没写归属"当成"归属可疑"。
+    """
+    if not denylist:
+        return False
+    return any(e.lower() in denylist for e in _finding_engines(v))
+
+
+def _filter_by_denylist(vulns, denylist):
+    """事后过滤：只用报告里已有的 finding，**绝不**参与扫描/重跑。
+
+    返回 (保留列表, 被排除列表)。denylist 为空时原样返回同一列表对象，
+    保证「空 denylist ≡ 不加参数」在对象层面也成立（见 tests/test_denylist_eval.py）。
+    """
+    if not denylist:
+        return vulns, []
+    kept, dropped = [], []
+    for v in vulns:
+        (dropped if _is_denied(v, denylist) else kept).append(v)
+    return kept, dropped
+
+
+def _config_hash(expected, denylist, report_path):
+    """本次评测的配置指纹（前 16 位 hex）。
+
+    覆盖三样东西：
+      · 真值表（target + endpoints + negatives）——分母口径
+      · denylist——分子口径
+      · 报告路径（basename）——被评的产物
+    不含时间戳/绝对路径：同一输入两次跑必须同值，换 denylist 必须变值。
+    json.dumps(sort_keys=True) 保证键序无关；真值表内部若有不可 JSON 化的对象
+    会走 repr 兜底，不让指纹生成把整个评测打断。
+    """
+    truth = {}
+    if expected:
+        truth = {
+            "target": expected.get("target"),
+            "endpoints": expected.get("endpoints") or {},
+            "negatives": sorted((expected.get("negatives") or {}).keys()),
+        }
+    try:
+        truth_blob = json.dumps(truth, ensure_ascii=False, sort_keys=True, default=repr)
+    except Exception:  # noqa: BLE001 - 指纹不可用不该拖垮评测
+        truth_blob = repr(truth)
+    payload = {
+        "truth": hashlib.sha256(truth_blob.encode("utf-8")).hexdigest(),
+        "denylist": list(denylist or ()),
+        "report": os.path.basename(str(report_path or "")),
+    }
+    blob = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _norm_path(value):
+    """端点 → 归一化路径：去 query、去尾斜杠；根路径保留为 "/"。
+
+    真值表里的键是 `/xss?q=` 这种**带参**形式，报告里的 url 是完整 URL；
+    两边都过这个函数才能对上，否则 `/xss` 与 `/xss/` 会被算成一退一进。
+    """
+    p = _urlparse(str(value or "")).path if "://" in str(value or "") else str(value or "")
+    p = p.split("?")[0].rstrip("/")
+    return p or "/"
+
+
+def _tp_paths_of(result):
+    """评测结果 → {端点路径: 命中类型}；路径口径与 _evaluate 内部一致（去 query）。"""
+    out = {}
+    for ep, _ptype in (result or {}).get("tp") or []:
+        out[_norm_path(ep)] = _ptype
+    return out
+
+
+def _compare_runs(cur, base):
+    """本次 vs 基线：端点级差异（TP→FN 回归 / FN→TP 修复）。
+
+    basline 既可以是本脚本的结果 JSON（含 tp/fn），也可以是**扫描报告原文**
+    （含 vulnerabilities）——后者更常用：手边往往只有上一轮的 report.json，
+    没有那轮的评测结果。两种输入都解析成 {路径: 类型} 再比。
+    """
+    def _norm(obj):
+        if isinstance(obj, dict) and ("tp" in obj or "fn" in obj):
+            tp = _tp_paths_of(obj)
+            fn = [_norm_path(e) for e in (obj.get("fn") or [])]
+            return tp, fn
+        vulns = []
+        if isinstance(obj, dict):
+            vulns = obj.get("vulnerabilities") or obj.get("findings") or []
+        tp = {}
+        for v in vulns:
+            p = _norm_path(v.get("url"))
+            tp.setdefault(p, v.get("type"))
+        return tp, []
+
+    cur_tp, cur_fn = _norm(cur)
+    base_tp, base_fn = _norm(base)
+    # FN 只在基线自带 fn 列表时可信；报告态基线没有分母信息 ⇒ 只用 TP 集合做差
+    base_hit = set(base_tp)
+    cur_hit = set(cur_tp)
+    regressed = sorted(base_hit - cur_hit)          # 基线拿到、本次丢失 → TP 变 FN
+    repaired = sorted(cur_hit - base_hit)           # 基线没有、本次拿到 → FN 变 TP
+    return {
+        "base_tp": len(base_hit),
+        "cur_tp": len(cur_hit),
+        "regressed": regressed,
+        "repaired": repaired,
+        "base_fn": len(base_fn),
+        "cur_fn": len(cur_fn),
+    }
+
+
+def _print_compare(cmp, base_label):
+    print(f'  ── 对比基线：{base_label} ──')
+    print(f'  TP: 基线 {cmp["base_tp"]} → 本次 {cmp["cur_tp"]}  '
+          f'(净 {cmp["cur_tp"] - cmp["base_tp"]:+d})')
+    print(f'  ↓ 回归 (TP→FN): {len(cmp["regressed"])}'
+          + (("  " + ", ".join(cmp["regressed"][:20])) if cmp["regressed"] else ""))
+    print(f'  ↑ 修复 (FN→TP): {len(cmp["repaired"])}'
+          + (("  " + ", ".join(cmp["repaired"][:20])) if cmp["repaired"] else ""))
+
+
+def _evaluate(report_path, expected, denylist=()):
     with open(report_path, "r", encoding="utf-8") as f:
         report = json.load(f)
-    vulns = report.get("vulnerabilities") or report.get("findings") or []
-    _log(f'报告 {os.path.basename(report_path)}: {len(vulns)} 条 vulnerabilities')
+    vulns_all = report.get("vulnerabilities") or report.get("findings") or []
+    _log(f'报告 {os.path.basename(report_path)}: {len(vulns_all)} 条 vulnerabilities')
+
+    # ★ P0-6 关键：denylist 在这里**事后过滤**报告里已有的 finding。
+    # 过滤发生在 _run_scan 之后、纯内存列表上：不改请求、不改引擎开关、不重扫，
+    # 所以「关闭 A 类能力」的差值只可能来自 A 类自己的产出，不会被调度/去重/
+    # 互相抑制这些副作用污染（那正是离线集合差算不准的原因）。
+    vulns, denied = _filter_by_denylist(vulns_all, denylist)
+    if denylist:
+        _log(f'denylist={",".join(denylist)}：排除 {len(denied)} 条 finding'
+             f'（{len(vulns_all)} → {len(vulns)}），未触发任何重扫')
 
     negatives = (expected or {}).get("negatives") or {}
     neg_paths = list(negatives.keys())
@@ -309,9 +487,16 @@ def _evaluate(report_path, expected):
     total_flagged = len(tp) + fp_count
     fp_rate = (fp_count / total_flagged) if total_flagged else 0.0
 
+    denied_paths = sorted({_urlparse(str(v.get("url") or "")).path.rstrip("/")
+                           for v in denied if v.get("url")})
+
     return {
         "report": os.path.basename(report_path),
         "total_vulns": len(vulns),
+        "total_vulns_raw": len(vulns_all),
+        "denylist": list(denylist or ()),
+        "denied_count": len(denied),
+        "denied_paths": denied_paths,
         "tp": tp,
         "fn": fn,
         "fp": fp_list,
@@ -331,6 +516,10 @@ def _print_result(r):
     print("  检出率 / 误报率回归结果")
     print("============================================================")
     print(f'  报告: {r["report"]}  漏洞总数: {r["total_vulns"]}')
+    if r.get("denylist"):
+        print(f'  引擎排除(denylist): {",".join(r["denylist"])}  '
+              f'排除 finding: {r.get("denied_count", 0)} 条'
+              f'（原 {r.get("total_vulns_raw", r["total_vulns"])} → {r["total_vulns"]}）')
     if r["total_ep"]:
         print(f'  期望端点: {r["total_ep"]}  命中(TP): {len(r["tp"])}  漏报(FN): {len(r["fn"])}')
         print(f'  ★ 检出率(全量分母): {r["detect_rate"]*100:.1f}%  (历史口径，目标 ≥80%)')
@@ -354,6 +543,9 @@ def _print_result(r):
     print(f'  ★ 误报(FP): {len(r["fp"])}  误报率: {r["fp_rate"]*100:.1f}%  (目标 ≤5%)')
     for v in r["fp"]:
         print(f'    - FP: {v.get("type")} @ {v.get("url")}')
+    if r.get("config_hash"):
+        print(f'  配置指纹(config-hash): {r["config_hash"]}  '
+              f'(真值表+denylist+报告路径, sha256 前16位)')
     print("============================================================")
 
 
@@ -364,7 +556,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", default=DEFAULT_TARGET)
     ap.add_argument("--no-scan", action="store_true")
+    ap.add_argument(
+        "--engine-denylist", default="",
+        help="按引擎名排除 finding 后再算检出率，逗号分隔（如 xss,sqli）。"
+             "只在 --no-scan 的评测侧生效：事后过滤报告里的 finding，不影响扫描。",
+    )
+    ap.add_argument(
+        "--config-hash", action="store_true",
+        help="输出本次评测的配置指纹（真值表+denylist+报告路径 的 sha256 前 16 位）。",
+    )
+    ap.add_argument(
+        "--compare", default="",
+        help="基线 JSON（本脚本结果或扫描报告原文），给出端点级差异：TP→FN / FN→TP。",
+    )
     args = ap.parse_args()
+    denylist = _parse_denylist(args.engine_denylist)
 
     expected = _import_expected(args.target)
     if expected:
@@ -390,8 +596,25 @@ def main():
         return 2
     _log(f'使用报告: {report}')
 
-    r = _evaluate(report, expected)
+    r = _evaluate(report, expected, denylist)
+    if args.config_hash:
+        r["config_hash"] = _config_hash(expected, denylist, report)
     _print_result(r)
+
+    if args.compare:
+        _base_path = args.compare
+        if not os.path.isfile(_base_path):
+            _log(f'✗ 基线不存在: {_base_path}')
+            return 2
+        try:
+            with open(_base_path, "r", encoding="utf-8") as f:
+                _base_obj = json.load(f)
+        except Exception as e:  # noqa: BLE001 - 基线坏了要显式失败，不许静默当"无差异"
+            _log(f'✗ 基线 JSON 解析失败: {e}')
+            return 2
+        cmp = _compare_runs(r, _base_obj)
+        r["compare"] = cmp
+        _print_compare(cmp, os.path.basename(_base_path))
 
     ok = True
     if expected and r["detect_rate"] < 0.8:

@@ -9,6 +9,7 @@
   - 坏行 → unknown，绝不当 TN。
 """
 from __future__ import annotations
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 
 import importlib.util
 import json
@@ -30,7 +31,7 @@ TS = "2026-09-13T00:00:00Z"
 def _rec(cid, category, evidence="", **extra):
     rec = {
         "id": cid,
-        "target": "http://127.0.0.1:8090/a",
+        "target": LAB_BASE + "/a",
         "vulnerability": "xss",
         "category": category,
         "expected": "detect" if category == "true_positive_verified" else "no_detect",

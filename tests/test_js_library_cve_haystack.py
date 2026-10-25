@@ -12,6 +12,7 @@
   2. 版本只在响应体 "Lib vX.Y.Z" 里也必须命中；
   3. 不脆弱的高版本不得误报；endpoints 只扫 .js 且去重。
 """
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import pytest
 
 import vulnclaw.engines.logic_leak_engines_2 as mod
@@ -50,7 +51,7 @@ async def test_version_in_url_path_is_detected(patch_get):
     """核心回归：版本只出现在 URL 路径里（响应体无版本）也必须命中。"""
     patch_get("/*! minified bundle, version stripped */")
     findings = await JsLibraryCveEngine().scan(
-        "http://127.0.0.1:8090/static/jquery-1.7.1.js", session=None
+        LAB_BASE + "/static/jquery-1.7.1.js", session=None
     )
     assert len(findings) == 1, findings
     f = findings[0]
@@ -62,7 +63,7 @@ async def test_version_in_url_path_is_detected(patch_get):
 async def test_version_in_body_with_v_prefix_is_detected(patch_get):
     """文件头 "/*! jQuery v1.7.1 */"（空格 + v）形态也必须命中。"""
     patch_get("/*! jQuery v1.7.1 - jquery.org/license */")
-    findings = await JsLibraryCveEngine().scan("http://127.0.0.1:8090/app.js", session=None)
+    findings = await JsLibraryCveEngine().scan(LAB_BASE + "/app.js", session=None)
     assert len(findings) == 1, findings
     assert "组件" in findings[0]["type"] and "CVE" in findings[0]["type"]
 
@@ -72,7 +73,7 @@ async def test_safe_version_not_reported(patch_get):
     """高版本（>= vulnerable_below）不得误报。"""
     patch_get("/*! jQuery v9.9.9 */")
     findings = await JsLibraryCveEngine().scan(
-        "http://127.0.0.1:8090/static/jquery-9.9.9.min.js", session=None
+        LAB_BASE + "/static/jquery-9.9.9.min.js", session=None
     )
     assert findings == []
 
@@ -82,20 +83,20 @@ async def test_endpoints_only_js_and_dedup(patch_get):
     """endpoints 分支：只扫 .js、去重、忽略非 .js。"""
     patch_get("/*! jQuery v1.7.1 */")
     eps = [
-        "http://127.0.0.1:8090/static/jquery-1.7.1.js",
-        "http://127.0.0.1:8090/static/jquery-1.7.1.js",
-        "http://127.0.0.1:8090/index.html",
-        "http://127.0.0.1:8090/static/jquery-1.7.1.js?v=1",
+        LAB_BASE + "/static/jquery-1.7.1.js",
+        LAB_BASE + "/static/jquery-1.7.1.js",
+        LAB_BASE + "/index.html",
+        LAB_BASE + "/static/jquery-1.7.1.js?v=1",
     ]
     findings = await JsLibraryCveEngine().scan(
-        "http://127.0.0.1:8090/", session=None, endpoints=eps
+        LAB_BASE + "/", session=None, endpoints=eps
     )
     urls = {f["url"] for f in findings}
     # index.html 被过滤；重复的 jquery 只扫一次；带 query 的 .js 路径仍是 .js ⇒ 保留
-    assert "http://127.0.0.1:8090/index.html" not in urls
+    assert LAB_BASE + "/index.html" not in urls
     assert urls == {
-        "http://127.0.0.1:8090/static/jquery-1.7.1.js",
-        "http://127.0.0.1:8090/static/jquery-1.7.1.js?v=1",
+        LAB_BASE + "/static/jquery-1.7.1.js",
+        LAB_BASE + "/static/jquery-1.7.1.js?v=1",
     }
     assert len(findings) == len(urls)  # 每个 URL 至多 1 条（同组件去重）
 

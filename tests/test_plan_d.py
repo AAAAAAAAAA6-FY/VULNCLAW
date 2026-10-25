@@ -8,6 +8,7 @@
   - D3 证据链多源合并 + 截断
   - D3 sigma 分档（实锤高优先 / pending_review 降档）
 """
+from tests.lab import LOOPBACK_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 
 
@@ -81,7 +82,7 @@ def test_engine_target_port_isolation(monkeypatch):
     monkeypatch.setattr(settings, "allowed_scope", "")
     s = _FakeSelf("http://127.0.0.1:8791/")
     assert pe._engine_task_target_allowed(s, {"target": "http://127.0.0.1:8791/x"})[0]
-    ok, reason = pe._engine_task_target_allowed(s, {"target": "http://127.0.0.1:8090/xss"})
+    ok, reason = pe._engine_task_target_allowed(s, {"target": LOOPBACK_BASE + "/xss"})
     assert not ok
     assert "未获授权" in reason or "端口" in reason
     # 主目标无显式端口（默认 80/443）时不启用端口隔离（兼容普通域名扫描）
@@ -99,7 +100,7 @@ def test_authority_allows_port_semantics():
     """
     A = pe._authority_allows
     # 两侧都显式给端口且不同 → 拒绝（防本地多靶场串扫）
-    assert not A("http://127.0.0.1:8090/x", ["http://127.0.0.1:8791/"])
+    assert not A(LOOPBACK_BASE + "/x", ["http://127.0.0.1:8791/"])
     # 端口一致 → 放行
     assert A("http://127.0.0.1:8791/x", ["http://127.0.0.1:8791/"])
     # 任一侧是默认端口（由 scheme 推出）→ 不因此拒绝
