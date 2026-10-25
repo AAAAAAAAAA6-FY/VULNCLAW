@@ -159,9 +159,27 @@ def _attach_fallback(name: str, result: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _finalize_failure(name: str, error: str, returncode: int = -1, cmd: str = "") -> Dict[str, Any]:
-    """A5.5: 统一构造失败结果：记录统计 + 附降级说明。"""
+    """A5.5: 统一构造失败结果：记录统计 + 附降级说明。
+
+    2026-10-26（体检报告 P1 收口）：这里同时挂上 **outcome 三态** 与
+    **evidence_source 归属**。此前这两个字段只接在 `_raw_command` /
+    `_run_passthrough` 兜底分支上，生产主路径（sandbox_run ⇒ _finalize_failure /
+    成功构造点）从不产出 ⇒ P0-3「失败即失败」与 P0-5「证据来源」在真实工具调用上
+    **从不生效**（体检报告实测 run_tool keys 无此二字段）。
+    """
     record_tool_result(name, False)
     result = {"success": False, "error": error, "returncode": returncode, "cmd": cmd}
+    # 三态：失败路径必是 failed（超时/异常都没有产出，不是"跑了但干净"）。
+    try:
+        result["outcome"] = classify_tool_outcome(returncode, "", "", name)
+    except Exception:  # noqa: BLE001 - 分类失败不得影响失败语义本身
+        result["outcome"] = _TOOL_OUTCOME_FAILED
+    # 证据来源：失败的工具调用对目标**没有产出新证据**，但它仍是工具输出通道
+    # （区分 kb_lookup/http_probe/tool_output/ai_inference 四类口径时不可缺）。
+    try:
+        result["evidence_source"] = classify_evidence_source(name)
+    except Exception:  # noqa: BLE001
+        result["evidence_source"] = _EVIDENCE_SOURCE_FALLBACK
     return _attach_fallback(name, result)
 
 
@@ -2013,6 +2031,21 @@ async def _run_tool_impl(
             "output": None,
             "output_file": None
         }
+        # 2026-10-26（体检报告 P1 收口）：生产主路径的**成功/跑完**返回也必须带
+        # outcome 三态与 evidence_source 归属 —— 此前只接在 _raw_command /
+        # _run_passthrough 兜底分支 ⇒ P0-3「失败即失败」（rc==0 且空 ⇒ failed）
+        # 与 P0-5「证据来源」在真实工具调用上从不生效（实测 keys 无此二字段）。
+        # 注意顺序：用**截断前**的 stdout_text/stderr_text 判 empty（截断标记
+        # 本身会写进 stdout，会让"空输出"误判成 ok）。
+        try:
+            result["outcome"] = classify_tool_outcome(
+                returncode, stdout_text, stderr_text, name)
+        except Exception:  # noqa: BLE001 - 分类失败不得影响主返回
+            result["outcome"] = classify_tool_outcome(returncode, "", "", name)
+        try:
+            result["evidence_source"] = classify_evidence_source(name)
+        except Exception:  # noqa: BLE001
+            result["evidence_source"] = _EVIDENCE_SOURCE_FALLBACK
         if _success_reason:
             result["success_reason"] = _success_reason
         # 截断 + 标记（抽成独立函数以便**行为测试**直接调用 ——
