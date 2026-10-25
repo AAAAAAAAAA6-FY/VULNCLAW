@@ -619,6 +619,65 @@ async def _discover_tool(name: str) -> Optional[Dict[str, Any]]:
     return config
 
 
+#: 2026-10-25 P1-1「失败即失败」：工具执行的三态。
+#: 病灶：全局判据是 success = (returncode == 0)，于是「rc=0 但一行输出都没有」
+#: 与「真的跑出结果」被记成同一件事 ⇒ 下游把「工具没跑出东西」当「扫过且没漏洞」。
+#: 这正是 CT-4「失败被降级为『空』」的最底层形态。
+#: 现在三态显式区分，且**不改 success 字段语义**（既有 32 个调用点零变化）：
+#:   ok      : rc == 0 且确有输出
+#:   empty   : rc == 0 但零输出（可疑：可能是静默失败 / 参数不适用 / 真的无结果）
+#:   failed  : rc != 0，或超时/OSError
+_TOOL_OUTCOME_OK = "ok"
+_TOOL_OUTCOME_EMPTY = "empty"
+_TOOL_OUTCOME_FAILED = "failed"
+
+#: 允许「rc=0 且空输出」算正常的工具（stdin 型 / 副作用型：正常时本来就不打印）。
+#: 依据：MEMORY 已记「stdin 型工具 opt-out」，此处落地成显式白名单，不靠猜。
+_EMPTY_OUTPUT_OK_TOOLS = frozenset({
+    "interactsh-client",   # 常驻监听，正常时无 stdout
+    "mitmdump",            # 常驻代理
+    "burp",                # REST 控制，结果走报告
+})
+
+
+def _emit_outcome_degraded(tool_name: str, outcome: str) -> None:
+    """把非 ok 的三态结果落进账本（2026-10-25 P1-1）。
+
+    为什么必须落账本：三态只在返回值里，调用方不读就等于没判。
+    落成 tool_degraded 子步骤事件（不占任务级恒等式），报告与治理视图可直接读出
+    「哪个工具没产出 / 失败了」。
+
+    永不 raise —— 账本故障不得影响工具调用本身。
+    """
+    if outcome == _TOOL_OUTCOME_OK:
+        return
+    try:
+        from vulnclaw.core.task_ledger import ledger_tool_degraded
+        ledger_tool_degraded(
+            tool=tool_name or "unknown",
+            capability="",
+            fallback="",  # 本层不知道降级到哪，留空好过编造
+            reason=("empty_output" if outcome == _TOOL_OUTCOME_EMPTY else "nonzero_rc"),
+            outcome=outcome,
+        )
+    except Exception:  # noqa: BLE001 - 账本不得阻断工具调用
+        pass
+
+
+def classify_tool_outcome(returncode, stdout, stderr, tool_name: str = "") -> str:
+    """把一次工具执行归到 ok / empty / failed 三态之一（纯函数，可单测）。
+
+    只做判定，不改任何既有返回值字段——调用方按需消费。
+    """
+    if returncode != 0:
+        return _TOOL_OUTCOME_FAILED
+    if (stdout or "").strip() or (stderr or "").strip():
+        return _TOOL_OUTCOME_OK
+    if tool_name and tool_name in _EMPTY_OUTPUT_OK_TOOLS:
+        return _TOOL_OUTCOME_OK
+    return _TOOL_OUTCOME_EMPTY
+
+
 def _raw_command(name: str, args: List[str], timeout: int) -> Dict[str, Any]:
     tool_path = resolve_tool_path(name) or shutil.which(name)
     cmd = _build_command(tool_path or name, args)
@@ -628,8 +687,12 @@ def _raw_command(name: str, args: List[str], timeout: int) -> Dict[str, Any]:
             cmd, capture_output=True, text=True, timeout=timeout,
             encoding="utf-8", errors="ignore",
         )
+        _outcome = classify_tool_outcome(proc.returncode, proc.stdout, proc.stderr, name)
+        _emit_outcome_degraded(name, _outcome)
         return {
             "success": proc.returncode == 0,
+            # 2026-10-25 P1-1：三态结果（不改 success 语义，只增字段）
+            "outcome": _outcome,
             "returncode": proc.returncode,
             "stdout": proc.stdout or "",
             "stderr": proc.stderr or "",
@@ -1126,11 +1189,17 @@ async def _run_passthrough(
                 proc.kill()
                 return {"success": False, "timeout": True, "returncode": -1,
                         "stdout": "", "stderr": "", "cmd": name}
+            _out_s = (out or b"").decode("utf-8", "replace")
+            _err_s = (err or b"").decode("utf-8", "replace")
+            # 2026-10-25 P1-1：异步路径同样给三态（success 语义不变）
+            _outcome = classify_tool_outcome(proc.returncode, _out_s, _err_s, name)
+            _emit_outcome_degraded(name, _outcome)
             return {
                 "success": proc.returncode == 0,
+                "outcome": _outcome,
                 "returncode": proc.returncode,
-                "stdout": (out or b"").decode("utf-8", "replace"),
-                "stderr": (err or b"").decode("utf-8", "replace"),
+                "stdout": _out_s,
+                "stderr": _err_s,
                 "cmd": name,
             }
         else:
