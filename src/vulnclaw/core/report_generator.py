@@ -934,8 +934,12 @@ def _baseline_report_path() -> str:
     # 自动基线由 core/report_diff.py 单独管理，与本处口径不同，
     # 混用会把「上次扫描的自动基线」和「显式指定的基线」搅在一起）。
     try:
+        # 2026-10-25：getattr 兜底改为显式属性 ——
+        # 项目守卫（test_core_imports::TestNoNewGetattrSettingsFallback）禁止
+        # getattr(settings, "<name>", ...) 兜底读取：字段漏声明时用户配置会**静默失效**。
+        # scan_diff_baseline 已在 settings.py:629 显式声明。
         from vulnclaw.core.settings import settings as _st
-        return str(getattr(_st, "scan_diff_baseline", "") or "").strip()
+        return str(_st.scan_diff_baseline or "").strip()
     except Exception:  # noqa: BLE001 - 配置不可用 ⇒ 无基线（显式说明，不静默）
         return ""
 

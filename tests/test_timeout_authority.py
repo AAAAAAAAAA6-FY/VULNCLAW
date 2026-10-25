@@ -1,0 +1,108 @@
+"""P1-2 timeout 收进治目 + 调用点收敛 —— 守卫（2026-10-25）。
+
+病灶
+----
+治目 core/data/tool_directory.yaml 是受管工具的唯一权威声明，但它原本**没有 timeout 字段**；
+而 timeout 散落在三处且互相矛盾：
+
+| 位置 | 值 | 实际生效吗 |
+|---|---|---|
+| thirdparty/tools.yaml 的 timeout | 各工具不同 | 多数不生效（调用点自己传值或传 None）|
+| settings.nuclei_community_timeout_cap | 120 | 生效（压过 yaml 的 600s）|
+| cve_nuclei.py arjun 地板 max(180,...) | 180 | 生效（yaml 写 30s）|
+
+=> 实测「只改 yaml 大概率不生效」。
+
+本守卫钉住
+----------
+1. 治目里有 timeout_s 的工具，解析器必须返回**治目值**（不是 tools.yaml 的值）；
+2. 调用点里**不得再有**与治目矛盾的硬编码地板/封顶；
+3. 解析器行为：治目 > tools.yaml > 默认；调用点可调低、放大要带标注；
+4. RED 对照。
+"""
+import inspect
+import os
+import re
+
+import pytest
+
+from vulnclaw.core.timeout_resolver import (
+    resolve_timeout, timeout_for,
+    TIMEOUT_SOURCE_AUTHORITY, TIMEOUT_SOURCE_TOOLS_YAML, TIMEOUT_SOURCE_DEFAULT,
+    DEFAULT_TIMEOUT_S,
+)
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+AUTHORITY = os.path.join(ROOT, "src", "vulnclaw", "core", "data", "tool_directory.yaml")
+
+
+def _authority_text():
+    with open(AUTHORITY, encoding="utf-8") as f:
+        return f.read()
+
+
+def test_authority_has_timeout_fields():
+    """治目里必须有 timeout_s 字段（唯一权威）。"""
+    txt = _authority_text()
+    assert "timeout_s:" in txt, "治目里没有 timeout_s 字段"
+    # 至少覆盖本轮实测的关键工具
+    for tool in ("nuclei", "httpx", "arjun", "ffuf"):
+        m = re.search(r"^  %s:\n((?:    .*\n)+)" % re.escape(tool), txt, re.M)
+        assert m, ("治目里没有 %s 条目" % tool)
+        assert "timeout_s:" in m.group(1), ("%s 缺 timeout_s" % tool)
+
+
+def test_resolver_prefers_authority_over_tools_yaml():
+    """治目值优先于 tools.yaml。"""
+    txt = _authority_text()
+    m = re.search(r"^  nuclei:\n((?:    .*\n)+)", txt, re.M)
+    auth = int(re.search(r"timeout_s:\s*(\d+)", m.group(1)).group(1))
+    got, src = resolve_timeout("nuclei", None)
+    assert src == TIMEOUT_SOURCE_AUTHORITY, src
+    assert got == auth, (got, auth)
+
+
+def test_resolver_falls_back_to_tools_yaml_then_default():
+    """治目无声明 => 退 tools.yaml => 退默认值，且来源可区分。"""
+    got, src = resolve_timeout("a_tool_that_does_not_exist_xyz", None)
+    assert src in (TIMEOUT_SOURCE_TOOLS_YAML, TIMEOUT_SOURCE_DEFAULT), src
+    assert got > 0
+    # 显式请求更短的值 => 采纳并标注来自调用点
+    got2, src2 = resolve_timeout("nuclei", 5)
+    assert got2 == 5 and src2 == "caller", (got2, src2)
+
+
+def test_resolver_marks_amplification():
+    """放大必须可见（不能悄悄改大）。"""
+    got, src = resolve_timeout("nuclei", 5990)
+    assert got == 5990
+    assert "amplified" in src, src
+
+
+def test_no_hardcoded_nuclei_floor():
+    """nuclei 调用点不得再有与治目矛盾的硬编码封顶。"""
+    p = os.path.join(ROOT, "src", "vulnclaw", "modules", "vuln_scanner", "cve_nuclei.py")
+    src = open(p, encoding="utf-8").read()
+    # 治目 nuclei=599s；调用点若再用 120 硬封顶就等于 yaml 失效
+    assert "timeout = _cap" not in src, "nuclei 仍用 _cap 硬封顶"
+    assert "resolve_timeout(\"nuclei\"" in src, "nuclei 调用点未走治目解析器"
+    # arjun 的 180 硬地板必须已去掉
+    assert "max(180, " not in src, "arjun 仍写死 180s 地板（治目声明会失效）"
+
+
+def test_no_hardcoded_httpx_none():
+    """httpx 不得再传 timeout=None（那会走 tools.yaml 的 default_args）。"""
+    p = os.path.join(ROOT, "src", "vulnclaw", "modules", "recon.py")
+    src = open(p, encoding="utf-8").read()
+    assert 'run_tool("httpx", args=["-l", temp_subs], timeout=None)' not in src, (
+        "httpx 仍传 timeout=None => 口径来自 tools.yaml 而非治目")
+    assert 'resolve_timeout("httpx"' in src, "httpx 调用点未走治目解析器"
+
+
+def test_red_resolver_is_new():
+    """RED comparison: the resolver module did not exist before this round."""
+    assert os.path.isfile(os.path.join(ROOT, "src", "vulnclaw", "core", "timeout_resolver.py"))
+    import vulnclaw.core.timeout_resolver as tr
+    src = inspect.getsource(tr)
+    assert "TIMEOUT_SOURCE_AUTHORITY" in src
+    assert "resolve_timeout" in src

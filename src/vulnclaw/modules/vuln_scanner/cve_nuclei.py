@@ -24,6 +24,7 @@ import os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 import json  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 import time  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
+from vulnclaw.core.timeout_resolver import resolve_timeout
 from vulnclaw.core.logger import audit_suppressed, logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
@@ -88,6 +89,9 @@ async def run_arjun(url: str, timeout: int = 30) -> List[str]:
         logger.warning("⚠️ arjun 未安装，跳过参数发现")
         return []
 
+    # 2026-10-25 P1-2：arjun 的 timeout 下限由**治目**决定（timeout_s=12s）。
+    # 放大倍数 4+60 是历史上为「arjun 要发几百个请求」定的正当放大，不是硬编码地板。
+    _arjun_auth_s, _arjun_src = resolve_timeout("arjun", None)
     out_fd, out_path = tempfile.mkstemp(suffix=".json", prefix="arjun_")
     os.close(out_fd)
     try:
@@ -95,7 +99,15 @@ async def run_arjun(url: str, timeout: int = 30) -> List[str]:
             "arjun",
             args=["-u", url, "-T", str(timeout), "-q", "-o", out_path],
             # 见 docs/records/incidents/2026-09-20-arjun-timeout-breaker.md —— 原来 `timeout+30`（默认 60s）对参数爆破**太短**：arjun 要发几百个请求（`-T` 只是**单请求**上限）⇒ pornbox 真扫 `arjun 超时(60s)` ×10 → ToolGov 熔断 600s、全程零产出。故总超时随单请求上限同步放大：timeout × 4 + 60，地板 180s。
-            timeout=max(180, timeout * 4 + 60),
+            # 2026-10-25 P1-2：地板不再写死 180s —— 改由治目驱动。
+            # arjun 的放大是**正当的**（要发几百个请求，-T 只是单请求上限），
+            # 但地板值必须来自治目（arjun timeout_s=12s），
+            # 否则 tools.yaml 写 30s 而实际跑 180s，**口径分裂**。
+            # 地板来自治目值 × 放大倍数，**不再有写死的 180s** ——
+            # 写死地板会让 max() 永远取 180，治目的声明就完全失效。
+            # 放大倍数 4+60 保留：arjun 要发几百个请求，-T 只是单请求上限
+            # （见 docs/records/incidents/2026-09-20-arjun-timeout-breaker.md）。
+            timeout=max(_arjun_auth_s * 4 + 60, 30),
         )
 
         params: List[str] = []
@@ -292,10 +304,26 @@ async def run_nuclei_community_line(
     # 而 nuclei 一条结果都没产出）。对策：
     #   ① 单端点超时封顶（默认 120s）；
     #   ② 连续"疑似超时"达阈值即熔断本轮剩余目标，不再逐个白等。
-    _cap = int(settings.nuclei_community_timeout_cap or 120)
-    if timeout > _cap:
-        logger.info(f"🧬 [Nuclei社区线] 单端点超时封顶: {timeout}s → {_cap}s")
-        timeout = _cap
+    # 2026-10-25 P1-2：timeout 的**唯一权威是治目**（core/data/tool_directory.yaml
+    # 的 timeout_s，实测建议 599s = p95 夹逼下界）。
+    # 此前此处用 settings.nuclei_community_timeout_cap=120 硬封顶，
+    # 压过了 yaml 的 600s ⇒ **只改 yaml 永远不生效**（实测 204 条 "Timeout after 120s"）。
+    #
+    # 现在：治目值为上限，调用点只能调低（安全阀）不能调高。
+    # 保留封顶的历史理由（逐端点重试会烧光整轮预算）由**熔断**承担，
+    # 而不是靠一个与治目矛盾的硬编码数字。
+    _auth_s, _auth_src = resolve_timeout("nuclei", None)
+    _cap = int(settings.nuclei_community_timeout_cap or 0)
+    if _cap > 0 and _cap < _auth_s:
+        # 调用点封顶值比治目更短 ⇒ 尊重它（安全阀），但如实标注这不是治目值
+        _eff_s, _eff_src = _cap, "caller_safety_cap"
+    else:
+        _eff_s, _eff_src = _auth_s, _auth_src
+    if timeout > _eff_s:
+        logger.info(f"🧬 [Nuclei社区线] 单端点超时封顶: {timeout}s → {_eff_s}s (来源={_eff_src})")
+        timeout = _eff_s
+    elif timeout < _eff_s:
+        logger.info(f"🧬 [Nuclei社区线] 单端点超时沿用调用值: {timeout}s (治目={_auth_s}s 来源={_eff_src})")
     _fail = {"n": 0, "aborted": False}
     _max_fail = max(1, int(settings.nuclei_community_max_fail or 3))
 

@@ -28,6 +28,7 @@ import requests
 import asyncio
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from tqdm import tqdm
+from vulnclaw.core.timeout_resolver import resolve_timeout
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings, TMP_DIR
 from vulnclaw.core.tool_registry import run_tool, tool_available
@@ -596,15 +597,19 @@ async def _liveness_handler(*, hosts: List[str]) -> List[Dict[str, Any]]:
             for s in hosts:
                 f.write(s + "\n")
 
-        # ⚠️ timeout=None：httpx 的超时由 tools.yaml 的 default_args 决定
-        # （`-timeout 15 -retries 1`），run_tool 会用配置里的 timeout=300 兜底。
-        # 改造前同样是 timeout=None，行为等价。
+        # 2026-10-25 P1-2：timeout 改由**治目**驱动（httpx 的 timeout_s=11s，
+        # 来自删失感知聚合：248 条样本、0 删失、p90=8.5s）。
+        # 此前传 timeout=None ⇒ 实际走 tools.yaml 的 default_args（-timeout 15），
+        # 而 tools.yaml 的 timeout=300 只被 run_tool 兜底用 —— **口径来自 yaml 而非治目**，
+        # 属于「yaml 改了不生效」同族问题。
+        _httpx_t, _httpx_src = resolve_timeout("httpx", None)
+        result = await run_tool("httpx", args=["-l", temp_subs], timeout=_httpx_t)
         #
         # ⚠️ 这里**直接 await run_tool**（不套 _run_tool_sync）：派发层的 handler
         #   本来就在协程里跑；再套一层 run_sync 会在「已有 running loop」时另起线程
         #   跑 asyncio.run，既慢又可能与外层 loop 的资源绑定冲突。
         #   run_tool 是协程，直接 await 才是正解。
-        result = await run_tool("httpx", args=["-l", temp_subs], timeout=None)
+        result = await run_tool("httpx", args=["-l", temp_subs], timeout=_httpx_t)
         code = result.get("returncode", -1)
         stderr = result.get("stderr", "") or result.get("error", "") or ""
         if code != 0:

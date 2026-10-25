@@ -21,6 +21,9 @@ defaults:
 tools:
   nuclei:
     capability: template_scan
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 599
     evidence_shape: "template_hits[]"
     when_to_use: "需要已知 CVE/配置类模板匹配"
     limitations: "模板未跑完 != 无漏洞"
@@ -72,6 +75,9 @@ tools:
     danger: safe
   subfinder:
     capability: subdomain_enum
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 120
     evidence_shape: "subdomains[]"
     when_to_use: "目标是域名而非已知 IP"
     limitations: "泛解析会产生大量假子域"
@@ -80,6 +86,10 @@ tools:
     danger: safe
   httpx:
     capability: liveness
+    # 2026-10-25 P1-2: timeout 收进治目 (此前散落在调用点与 tools.yaml 互相矛盾,
+    # 实测「只改 yaml 不生效」)。
+    # 值来源: docs/reports/TIMEOUT_SUGGESTIONS.md (2967 条真实样本的删失感知聚合)。
+    timeout_s: 11
     evidence_shape: "alive_hosts[]"
     when_to_use: "需要快速判定目标是否可达"
     limitations: "只判存活不判业务"
@@ -88,6 +98,9 @@ tools:
     danger: safe
   interactsh-client:
     capability: oob
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 15
     evidence_shape: "callback_events[]"
     when_to_use: "需要带外确认盲注/SSRF/RCE"
     limitations: "出站被封时恒无回调（!= 无漏洞）"
@@ -96,6 +109,10 @@ tools:
     danger: safe
   ffuf:
     capability: dir_brute
+    # 2026-10-25 P1-2: timeout 收进治目 (此前散落在调用点与 tools.yaml 互相矛盾,
+    # 实测「只改 yaml 不生效」)。
+    # 值来源: docs/reports/TIMEOUT_SUGGESTIONS.md (2967 条真实样本的删失感知聚合)。
+    timeout_s: 564
     evidence_shape: "paths[]"
     when_to_use: "需要发现隐藏路径"
     limitations: "泛命中站点会产生大量 200 噪声"
@@ -104,6 +121,9 @@ tools:
     danger: guarded
   trivy:
     capability: sast
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 600
     evidence_shape: "code_findings[]"
     when_to_use: "有源码且允许静态分析"
     limitations: "无源码或语言不支持时不可用"
@@ -117,6 +137,9 @@ tools:
     danger: safe
   gitleaks:
     capability: secret_scan
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 600
     evidence_shape: "secrets[]"
     when_to_use: "仓库/备份文件里可能有硬编码凭证"
     limitations: "高熵字符串误报多"
@@ -166,6 +189,9 @@ tools:
   #                      已做独立 OOB 确认 ⇒ 该 cross_check 属结构性不可得。
   gau:
     capability: endpoint_discovery
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 34
     evidence_shape: "urls[]"
     when_to_use: "需要扩充 URL 池供后续探测"
     limitations: "JS 渲染站需 katana 才拿得到"
@@ -183,6 +209,9 @@ tools:
     danger: guarded
   nmap:
     capability: port_scan
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 10
     evidence_shape: "open_ports[]"
     when_to_use: "需要端口清单时；有明确 host 且允许主动连接"
     limitations: "被防火墙过滤时无结果 != 无端口"
@@ -193,6 +222,9 @@ tools:
   # subfinder 聚合数十个被动源），保留双实现只增加维护面与下载体积。
   arjun:
     capability: param_discovery
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 12
     danger: safe
   # 2026-09-17 移除 masscan 条目：官方不发布 Windows 二进制（GitHub release assets
   # 实测为空），本平台主力环境为 Windows ⇒ `tool_available("masscan")` 实测 False，
@@ -208,6 +240,9 @@ tools:
     danger: guarded
   nikto:
     capability: web_probe
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 30
     evidence_shape: "http_meta{status,server,title}"
     when_to_use: "需要基础指纹与存活判定"
     limitations: "只反映单次响应，不含渲染后 DOM"
@@ -280,6 +315,9 @@ tools:
   # 现状：既无二进制/脚本、也无调用点，属"纸面声明"→ 按治理纪律移除（而非留空壳）。
   rustscan:
     capability: port_scan
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 10
     evidence_shape: "open_ports[]"
     when_to_use: "需要端口清单时；有明确 host 且允许主动连接"
     limitations: "被防火墙过滤时无结果 != 无端口"
@@ -295,6 +333,9 @@ tools:
   #   ⚠️ 这属于"未声明"而非"未集成"——与第三批补录同一形状。
   fscan:
     capability: port_scan
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 10
     evidence_shape: "open_ports[]"
     when_to_use: "需要端口清单时；有明确 host 且允许主动连接"
     limitations: "被防火墙过滤时无结果 != 无端口"
@@ -349,6 +390,9 @@ tools:
   #    robots 历史提取），不是可相互替代的能力实现，塞进候选链会污染能力语义。
   anew:
     capability: endpoint_discovery
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 10
     evidence_shape: "urls[]"
     when_to_use: "需要扩充 URL 池供后续探测"
     limitations: "JS 渲染站需 katana 才拿得到"
@@ -373,6 +417,9 @@ tools:
   #   该做的事 ⇒ 能力错配 + 冗余，二者留一取 ffuf（实测可用）。
   unfurl:
     capability: endpoint_discovery
+    # 2026-10-25 P1-2：timeout 收进治目（此前散落在调用点与 tools.yaml 互相矛盾，实测「只改 yaml 不生效」）。
+    # 值来源：docs/reports/TIMEOUT_SUGGESTIONS.md（2967 条真实样本的删失感知聚合）。
+    timeout_s: 10
     evidence_shape: "urls[]"
     when_to_use: "需要扩充 URL 池供后续探测"
     limitations: "JS 渲染站需 katana 才拿得到"
