@@ -573,6 +573,29 @@ def censoring_bracket(samples: Sequence[Sample], p: float) -> dict:
 # --------------------------------------------------------------------------- #
 # 0.5 聚合入口
 # --------------------------------------------------------------------------- #
+def apply_bracket_fallback(base: float, bracket: dict) -> tuple:
+    """把越出"删失结构夹逼区间"的 Tobit 值退回**保守的一侧**。
+
+    · 区间有界 [lo, hi] 且 base 越界 ⇒ 退回 **hi**（上端 ⇒ 更长的超时 ⇒ 更保守）
+    · 只有下界 [lo, ∞) 且 base < lo ⇒ 抬到 **lo**
+
+    返回 (新 base, 说明文字)。
+    """
+    status = bracket.get("status")
+    if status == Q_BOUNDED:
+        lo, hi = bracket.get("lo"), bracket.get("hi")
+        if lo is None or hi is None:
+            return base, ""
+        if not (lo <= base <= hi):
+            return hi, "（Tobit 外推值越出删失结构夹逼区间 ⇒ 已退回区间上端）"
+        return base, ""
+    if status == Q_LOWER_ONLY:
+        lo = bracket.get("lo")
+        if lo is not None and base < lo:
+            return lo, "（Tobit 外推值低于删失结构下界 ⇒ 已抬到下界）"
+    return base, ""
+
+
 def aggregate_tool(tool: str, samples: Sequence[Sample],
                    current_timeout_s: Optional[float] = None,
                    min_samples: int = MIN_SAMPLES) -> AggregateResult:
@@ -646,28 +669,15 @@ def aggregate_tool(tool: str, samples: Sequence[Sample],
 
     # --- 建议值：base = p95，夹逼到 [p90*1.2, p99*1.5]，再夹到平台上下限 ---
     p90 = res.q_censored["p90"]
-    p95 = res.q_censored["p95"]
     p99 = res.q_censored["p99"]
-    base = p95
-    note_extra = ""
-    br90 = res.bracket.get("p90", {})
-    br95 = res.bracket.get("p95", {})
-    # Tobit 的外推值若越出"无假设夹逼区间"⇒ 退回区间端点并降级
-    if br95.get("status") == Q_BOUNDED:
-        if not (br95["lo"] <= base <= br95["hi"]):
-            base = br95["hi"]
-            note_extra = "（Tobit 外推值越出删失结构夹逼区间 ⇒ 已退回区间上端）"
-    elif br95.get("status") == Q_LOWER_ONLY:
-        if base < br95["lo"]:
-            base = br95["lo"]
-            note_extra = "（Tobit 外推值低于删失结构下界 ⇒ 已抬到下界）"
+    base, note_extra = apply_bracket_fallback(res.q_censored["p95"], res.bracket.get("p95", {}))
     lower = p90 * LOWER_FACTOR
     upper = p99 * UPPER_FACTOR
     res.lower_bound_s = lower
     res.upper_bound_s = upper
     raw = min(max(base, lower), upper)
     res.interval_clamped = abs(raw - base) > 1e-9
-    final = min(max(raw, PLATFORM_FLOOR_S), PLATFORM_HARD_CAP_S)
+    final = max(raw, PLATFORM_FLOOR_S)
     res.cap_applied = abs(final - raw) > 1e-9
     res.suggested_timeout_s = round(final, 1)
 
@@ -840,6 +850,28 @@ class TestCensoredHandlingInvariants:
         assert fit.ok is False
         assert "跳过" in fit.reason
 
+    def test_blocked_and_anomaly_samples_do_not_enter_statistics(self):
+        """被危险门拦下(blocked)与数据异常(anomaly)的样本**不得**参与统计。
+
+        可核对形式：加进去 100 条 blocked 样本，分位数必须**一字不变**；
+        且 n_measured / n_total 必须分别记录。
+        """
+        base = [_exact(float(v)) for v in range(1, 21)]
+        clean = aggregate_tool("clean", base)
+        polluted = aggregate_tool("dirty", base + [
+            Sample(duration_s=999.0, status=STATUS_BLOCKED) for _ in range(100)
+        ] + [
+            Sample(duration_s=888.0, status=STATUS_ANOMALY) for _ in range(50)
+        ])
+        assert clean.q_censored["p90"] == polluted.q_censored["p90"], (
+            "blocked/anomaly 样本污染了分位数"
+        )
+        assert polluted.n_measured == clean.n_measured == 20, (
+            f"n_measured 未排除 blocked/anomaly：{polluted.n_measured}"
+        )
+        assert polluted.n_blocked == 100 and polluted.n_anomaly == 50
+        assert polluted.n_total == 170
+
     def test_km_quantile_reflects_censoring_threshold(self):
         """KM 分位数必须反映**删失阈值**，而不是墙钟耗时。
 
@@ -978,6 +1010,57 @@ class TestBracketFallbackDirection:
         assert "抬到下界" in res.confidence_note, (
             f"置信度说明未记录退回动作：{res.confidence_note}"
         )
+
+
+class TestBoundedBracketFallback:
+    """夹逼区间**有界**时的退回方向（对纯函数直接断言，不依赖数据形状）。"""
+
+    def test_bounded_bracket_falls_back_to_upper_end(self):
+        """base 越出 [lo, hi] ⇒ 退回 **hi**（保守侧），并留下说明。"""
+        bracket = {"status": Q_BOUNDED, "lo": 100.0, "hi": 200.0, "support": True}
+        base, note = apply_bracket_fallback(1.0, bracket)
+        assert base == 200.0, f"base={base} 未退回夹逼上界 200"
+        assert "退回区间上端" in note, note
+        # 越界的另一侧（高于上界）同样退回上界
+        base, note = apply_bracket_fallback(9999.0, bracket)
+        assert base == 200.0, f"base={base} 未退回夹逼上界 200"
+
+    def test_bounded_bracket_keeps_value_when_inside(self):
+        """base 落在区间内 ⇒ 不得改动。"""
+        bracket = {"status": Q_BOUNDED, "lo": 100.0, "hi": 200.0, "support": True}
+        base, note = apply_bracket_fallback(150.0, bracket)
+        assert base == 150.0
+        assert note == ""
+
+    def test_lower_only_bracket_lifts_to_lower_bound(self):
+        """只有下界时 ⇒ 抬到下界（不是抬到无穷大，也不是不动）。"""
+        bracket = {"status": Q_LOWER_ONLY, "lo": 60.0, "hi": None, "support": True}
+        base, note = apply_bracket_fallback(10.0, bracket)
+        assert base == 60.0, f"base={base} 未抬到下界 60"
+        assert "抬到下界" in note, note
+
+    def test_fallback_uses_the_actual_bracket_value(self):
+        """退回用的是 bracket 里的**真实取值**（不是硬编码常数）。"""
+        for hi in (200.0, 20000.0):
+            bracket = {"status": Q_BOUNDED, "lo": 1.0, "hi": hi, "support": True}
+            base, _ = apply_bracket_fallback(0.5, bracket)
+            assert base == hi, f"退回值 {base} != 夹逼上界 {hi}"
+
+    def test_fallback_direction_is_conservative(self):
+        """退回方向必须永远朝"更长的超时"一侧（保守）。"""
+        bracket = {"status": Q_BOUNDED, "lo": 100.0, "hi": 200.0, "support": True}
+        for probe in (0.0, 50.0, 150.0, 300.0, 1e9):
+            base, _ = apply_bracket_fallback(probe, bracket)
+            assert base >= 100.0, (
+                f"probe={probe} 退回后 base={base} 低于夹逼下界 ⇒ 方向不保守"
+            )
+
+    def test_unestimable_bracket_leaves_base_untouched(self):
+        """不可估时不得瞎动 base（没有依据就不改）。"""
+        bracket = {"status": Q_UNESTIMABLE, "lo": None, "hi": None, "support": False}
+        base, note = apply_bracket_fallback(42.0, bracket)
+        assert base == 42.0
+        assert note == ""
 
 
 class TestSparseThresholdIsPinned:

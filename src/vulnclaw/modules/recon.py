@@ -31,6 +31,9 @@ from tqdm import tqdm
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings, TMP_DIR
 from vulnclaw.core.tool_registry import run_tool, tool_available
+# 2026-10-25（P2-6）：能力派发层 —— 让「治目声明的能力链」真能调度工具。
+# 无循环依赖风险：本模块只 import core.logger，治理层（tool_governance）在函数内延迟导入。
+from vulnclaw.core.capability_dispatch import dispatch, register_handler
 # 合并文件顶部需先导入 typing：本文件 104/838/867 行的模块级函数签名在加载时求值，
 # 而原 typing 导入位于第 956 行（port scanner 段），顺序错位 → Py3.11 上 import 即 NameError。
 from typing import Any, Dict, List, Optional, Set
@@ -788,7 +791,7 @@ import concurrent.futures  # noqa: E402 - 刻意的 env/sys.path 前置之后再
 import random  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 import aiohttp  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 import uuid  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-from vulnclaw.core.utils import get_tool_path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.utils import get_tool_path, run_sync  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 from vulnclaw.core.settings import settings  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
