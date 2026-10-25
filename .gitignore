@@ -239,4 +239,4 @@ thirdparty/zap-*/
 thirdparty/ysoserial/
 thirdparty/nikto/
 thirdparty/*.bak-*
-tmp????????
+tmp*
