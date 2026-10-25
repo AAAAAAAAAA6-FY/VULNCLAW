@@ -171,3 +171,35 @@
 （轮次 3 是下界；关 bandit 的对照实验正在跑，结论待补。）
 
 
+
+---
+
+## 六、外部体检报告复核（2026-10-26 06:36，commit `5d86673`…`a5c47f4`）
+
+用户提供 `C:\迅雷云盘\体检`（基线 `885ab6e`，10 提交前）。**逐条实测复核**后
+处置如下（"已过期"的条目不修）：
+
+| 体检条目 | 复核结论 | 处置 |
+|---|---|---|
+| P0 `re_static_engine.py:488` logging 未导入 | **成立** | ✅ 改用模块已有 logger（原缺陷：except 处理器抛 NameError ⇒ 已收集 finding 全清零） |
+| P0 `test_recon_tools_fixes.py:414` `ast.dump` | **成立** | ✅ 改 `_ast`（守卫失败瞬间 NameError 顶替 AssertionError） |
+| P0 `smart_queue.py` F821 `Any` | **成立**（行号漂到 510） | ✅ 补 import |
+| P1 `run_tool` 不产出 outcome/evidence_source | **成立**（实测 keys 无此二字段） | ⚠️ **结构性，未修**（需改 sandbox_run 返回构造），登记待办 |
+| P1 `classify_evidence_source` 23.9ms/次 | **成立** | ✅ 改 `get_governance()` 单例 ⇒ **1.56ms（15.3x）** |
+| P1 nuclei 超时分支不落降级 | **成立**（且死代码 `_nuclei_degrade(` 挂在 return 后） | ✅ 补上（空结果时落，与异常分支语义一致） |
+| P1 detect_regression 归档兜底不校验 target | **成立**（会拿 18108 对 8090 算检出率） | ✅ 按 target 匹配过滤，匹配不到就抛错 |
+| P1 mixin 死代码 594 行 | **成立但方向要改**：实测 16/19 逐字相同、**3 份陈旧**（mixin 缺 Fix-3a/3b）、0 份独有 ⇒ 体检建议的"补继承"会把有界重验退回死循环（试过，回归红） | ✅ **删除两 mixin 文件**，orchestrator.py 为唯一实现 |
+| P1 分类守卫 3 份未登记 | 已过期（此前轮次已登记 2 份） | ✅ 补登记本轮新增的 RUN_TO_RUN_VARIANCE.md ⇒ 3 passed |
+| P1 lint 门禁 `--no-config` 失效 | **成立** | ✅ 改 `--isolated`；2 处非法 noqa（全角括号）修复；`ruff --fix` 清 106 处；**F821 全仓清零** |
+| P1 全量 3 失败 + 2 分钟挂起 | **已过期**（3 个失败已在此前轮次修掉；挂起属 test_generated_reports_guard，仍用 --ignore） | — |
+| P1 fixture_health_check oracle_covered 白等 37s | 成立（未修，1h 工程量） | ⚠️ 待办 |
+| P2 巨型函数/48 个可变全局/48% 文本守卫/finding 形状漂移 | 成立（结构性债务，数天工程量） | ⚠️ 未动 |
+| P2 `127.0.0.1:8090` 173 处 | **已过期**（本轮已降到 41 行/19 文件，且守卫已立） | — |
+| P3 git 对象损坏（14 broken links） | 成立 | ⚠️ **不要跑 `git gc`**（会把缺失对象当垃圾清掉） |
+
+**体检报告价值很高**：P0-1 是真实的"静默丢结果"缺陷（一次解析失败清零整引擎产出），
+lint 门禁三道防线全失效也是实锤。已修复项合计消掉 1 个 P0 数据丢失缺陷、
+1 个错误检出率来源、15.3x 性能热点、594 行死代码、F821 全仓清零。
+
+**未修清单（按 ROI）**：① run_tool 三态接线（结构性，建议下轮做）；
+② fixture_health_check 超时保护；③ main_async 拆分（数天）。
