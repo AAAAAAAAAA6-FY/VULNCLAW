@@ -515,6 +515,126 @@ def _run_tool_sync(name: str, args: list, timeout: int = None) -> tuple:
     )
 
 
+# ============================================================
+# liveness 能力链的处理函数（2026-10-25，P2-6）
+# ------------------------------------------------------------
+# 为什么选它做第一条真接线的未接线能力（三条判据都满足）：
+#   ① **纯只读、无副作用**：httpx 只发 HTTP GET 探存活，不写文件、不改状态、
+#      不投递任何利用载荷；
+#   ② **不吃预算**：它是「目标是否可达」的前置判定，产出越少越好；
+#   ③ **治目里已有候选且本机实测可用**（tool_available("httpx")=True），
+#      且 builtin_fallback=builtin_probe 明确写着降级方向。
+# 对比被排除的能力：template_scan(nuclei 跑模板吃预算) / sast(要源码、要模型 key)
+# / dir_brute(ffuf 大量请求、guarded 危险级) —— 都不适合当第一条接线样例。
+# ============================================================
+def _parse_httpx_alive(stdout: str) -> List[Dict[str, Any]]:
+    """httpx JSONL 输出 → 存活资产条目列表。
+
+    httpx 的 `-json -silent` 输出是**每行一个 JSON 对象**（tools.yaml 里 httpx 的
+    default_args 已含 `-json -silent`）。本函数只做**解析**，不做任何判定 ——
+    「什么算存活」的口径（200<=status<400 且排除 308）保持与改造前逐字一致。
+
+    ⚠️ 单行解析失败**不丢弃整轮结果**：httpx 偶尔会打出非 JSON 的告警行，
+    改造前是 `except: continue`，此处保持同一语义。
+    """
+    out: List[Dict[str, Any]] = []
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            data = json.loads(line)
+        except Exception:  # noqa: BLE001 - 非 JSON 行（如告警）跳过，不影响其余
+            continue
+        if not isinstance(data, dict):
+            continue
+        url = data.get("url", "")
+        status = data.get("status_code", 0)
+        try:
+            status = int(status or 0)
+        except (TypeError, ValueError):
+            status = 0
+
+        # 存活口径：2xx/3xx，排除 308（永久重定向不是「服务在提供服务」）
+        if not (200 <= status < 400 and status != 308):
+            continue
+
+        tech = data.get("tech")
+        if tech is None:
+            tech = []
+        elif not isinstance(tech, list):
+            tech = [str(tech)] if tech else []
+
+        out.append({
+            "url": url,
+            "status": status,
+            "title": data.get("title", "N/A") or "N/A",
+            "technologies": tech,
+            "server": data.get("webserver", "") or data.get("server", ""),
+            "content_type": data.get("content_type", "") or "",
+            "content_length": data.get("content_length", 0) or 0,
+        })
+    return out
+
+
+async def _liveness_handler(*, hosts: List[str]) -> List[Dict[str, Any]]:
+    """liveness 能力链的处理函数（httpx）→ 存活资产列表。
+
+    签名遵守派发层约定：`handler(**kwargs)`，kwargs 由调用方传入。
+    本处理函数**只认 hosts**（列表 of 主机名）—— 与改造前 httpx 分支的输入完全一致。
+
+    返回空列表 = 本候选「无结果」（派发层会继续试下一个候选；链上只有 httpx 一个
+    候选，最终由调用方回退内置探测）。**不抛异常**：派发层会兜，但本函数自己
+    兜住更早，日志里能直接看到 httpx 出了什么问题。
+    """
+    hosts = [str(h).strip() for h in (hosts or []) if str(h).strip()]
+    if not hosts:
+        return []
+    temp_subs = os.path.join(TMP_DIR, f"_temp_subs_{uuid.uuid4().hex[:8]}.txt")
+    try:
+        with open(temp_subs, "w", encoding="utf-8") as f:
+            for s in hosts:
+                f.write(s + "\n")
+
+        # ⚠️ timeout=None：httpx 的超时由 tools.yaml 的 default_args 决定
+        # （`-timeout 15 -retries 1`），run_tool 会用配置里的 timeout=300 兜底。
+        # 改造前同样是 timeout=None，行为等价。
+        #
+        # ⚠️ 这里**直接 await run_tool**（不套 _run_tool_sync）：派发层的 handler
+        #   本来就在协程里跑；再套一层 run_sync 会在「已有 running loop」时另起线程
+        #   跑 asyncio.run，既慢又可能与外层 loop 的资源绑定冲突。
+        #   run_tool 是协程，直接 await 才是正解。
+        result = await run_tool("httpx", args=["-l", temp_subs], timeout=None)
+        code = result.get("returncode", -1)
+        stderr = result.get("stderr", "") or result.get("error", "") or ""
+        if code != 0:
+            logger.warning(f"  ⚠️ httpx 探测失败（returncode={code}）: {str(stderr)[:200]}")
+            return []
+        return _parse_httpx_alive(result.get("stdout") or "")
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        logger.warning(f"  ⚠️ httpx 探测异常: {e}")
+        return []
+    finally:
+        if os.path.exists(temp_subs):
+            try:
+                os.remove(temp_subs)
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                audit_suppressed()
+
+
+# 2026-10-25（P2-6）：把 liveness 的处理函数登记进派发层注册表。
+#
+# ⚠️ 为什么登记在这里（而不是只用 resolver 参数）：注册表是「哪个能力真的
+# 有输出解析器」的**唯一可见真相** —— 改造前它是空的，于是「治目声明了 16 条
+# 能力链、真被派发的只有 1 条」这件事**没有任何机制能证明**。登记之后，
+# `core/capability_dispatch.py::capability_wiring()` 能把声明与接线摊开比对，
+# tests/test_capability_chains_dispatchable.py 就能机械断言「不许再退化」。
+#
+# 登记用「幂等覆盖」语义（register_handler 对同名同函数不告警），因此模块
+# 被重复 import 也不会产生噪声。
+register_handler("liveness", "httpx", _liveness_handler)
+
+
 async def run_ehole_finger_async(targets: List[str], timeout: int = 120) -> Dict[str, list]:
     """EHole 指纹识别（可选外部工具）→ {url: [指纹名]}。
 
@@ -625,7 +745,7 @@ def alive_scan(subdomains: list, compliant: bool = False) -> list:
     delay = COMPLIANT_DELAY if compliant else 0
     alive = []  # 确保 alive 始终定义
 
-    # 1. httpx
+    # 1. liveness 能力链（候选：httpx）
     # 2026-10-07（T1-1）：`shutil.which("httpx")` → `tool_available("httpx")`。
     #缺陷：门禁与执行用**两套口径** —— `shutil.which` 只看系统 PATH，
     # 而受治理的第三方工具在 `thirdparty/` 下（如 arjun / rad / ffuf）
@@ -634,63 +754,36 @@ def alive_scan(subdomains: list, compliant: bool = False) -> list:
     # 本机两者恰好一致（httpx 在 PATH）⇒ **缺陷潜伏**。
     # 同形态既成事故见 tests/test_tool_wiring_regressions.py:7-8（arjun 永久空转）。
     # 本文件 `_check_tool`（:1328-1330）已有明文注释警告过这个坑，此处是漏改。
+    #
+    # 2026-10-25（P2-6）：本段由「硬编码 httpx 分支」改为**治理能力链驱动**。
+    # 改造前：治目（tool_directory.yaml）的 liveness 能力链 —— 候选顺序、可用性门、
+    # 跳过理由 —— **全被绕过**（治目声明 ≠ 实际接线，正是本项目反复出现的那类事故）。
+    # 改造后：`dispatch("liveness", …)` 统一从治目取候选、从治理层判可用性、
+    # 由注册的处理函数负责输出解析。**行为等价**（同工具、同参数、同解析口径、
+    # 无果仍回退内置探测），但「为什么没跑」现在有日志可查（skipped 逐条带理由）。
+    # 派发层自身 fail-soft（不抛异常），此处再兜一层，保证侦察主流程不被中断。
+    #
+    # ⚠️ 门禁保留 `tool_available("httpx")`（**不是** shutil.which）：
+    #   ① 历史事故 T1-1：门禁与执行用两套口径 ⇒ thirdparty-only 工具被静默跳过
+    #      （守卫 tests/test_batch1_disclosure_guards.py::test_httpx_gate_uses_
+    #      tool_available_not_which 机械盯着这一行）；
+    #   ② 派发层内部**也**做可用性判定（ordered_candidates 的 `_admit`）—— 但那一条
+    #      只覆盖「显式候选」，能力链候选走的是 `resolve_capability` 的 usable 判定。
+    #      保留这里的门禁是**行为等价**（改造前就是这个条件），且让「httpx 不可用」
+    #      时**一条日志都不打**这一既有行为不变（直接落内置探测）。
     if tool_available("httpx"):
-        logger.info("  [~] 使用 httpx 探测...")
-        temp_subs = os.path.join(TMP_DIR, "_temp_subs.txt")
+        logger.info("  [~] 使用 liveness 能力链探测...")
         try:
-            with open(temp_subs, "w", encoding="utf-8") as f:
-                for s in cleaned_subs:
-                    f.write(s + "\n")
-
-            stdout, stderr, code = _run_tool_sync(
-                "httpx",
-                ["-l", temp_subs],
-                timeout=None,
-            )
-
-            if code == 0 and stdout:
-                for line in stdout.splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        data = json.loads(line)
-                        url = data.get("url", "")
-                        status = data.get("status_code", 0)
-
-                        if 200 <= status < 400 and status != 308:
-                            tech = data.get("tech")
-                            if tech is None:
-                                tech = []
-                            elif not isinstance(tech, list):
-                                tech = [str(tech)] if tech else []
-
-                            server = data.get("webserver", "") or data.get("server", "")
-                            content_type = data.get("content_type", "") or ""
-
-                            alive.append({
-                                "url": url,
-                                "status": status,
-                                "title": data.get("title", "N/A") or "N/A",
-                                "technologies": tech,
-                                "server": server,
-                                "content_type": content_type,
-                                "content_length": data.get("content_length", 0) or 0
-                            })
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-                        continue
-
-                if alive:
-                    logger.info(f"  [+] httpx 发现 {len(alive)}/{total_count} 个存活")
-                    return alive
+            outcome = run_sync(dispatch("liveness", hosts=cleaned_subs))
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            logger.warning(f"  ⚠️ httpx 探测异常: {e}")
-        finally:
-            if os.path.exists(temp_subs):
-                try:
-                    os.remove(temp_subs)
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-                    audit_suppressed()
+            logger.warning(f"  ⚠️ liveness 能力链异常: {e}")
+            outcome = None
+        for item in (getattr(outcome, "skipped", None) or []):
+            logger.debug(f"  [~] liveness 候选 {item.get('tool')} 跳过（{item.get('reason')}）")
+        if outcome is not None and outcome.value:
+            alive.extend(outcome.value)
+            logger.info(f"  [+] httpx 发现 {len(alive)}/{total_count} 个存活")
+            return alive
 
     # 2. httprobe —— **已移除（2026-09-17）**
     # 移除理由（三条，都有据可查）：

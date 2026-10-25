@@ -182,6 +182,11 @@ class AggregateResult:
     n_failed: int = 0
     n_timeout: int = 0
     n_ok: int = 0
+    n_fast: int = 0
+    n_tail: int = 0
+    regime_split: bool = False
+    fit_on: str = "all"
+    fit_degenerate: bool = False
     skipped: bool = False
     skip_reason: str = ""
     fit: Optional[FitResult] = None
@@ -573,6 +578,35 @@ def censoring_bracket(samples: Sequence[Sample], p: float) -> dict:
 # --------------------------------------------------------------------------- #
 # 0.5 聚合入口
 # --------------------------------------------------------------------------- #
+def split_fast_and_tail(samples: Sequence[Sample],
+                     fast_quantile: float = 0.5) -> tuple:
+    """把样本拆成「快路径」与「慢/尾部」两组（应对**双峰**分布）。
+
+    实测依据（nuclei，288 条未删失样本）：
+        0-1s: 210 条   1-5s: 35 条   5-30s: 8 条   30-60s: 28 条   >60s: 6 条
+    ⇒ 明显双峰：绝大多数调用在 1s 内返回，少数（被掐断的）长到分钟级。
+    **单一对数正态拟合这种数据会退化**（σ 被拉到 2.7 ⇒ p90 外推出 157407s，
+    比平台硬顶大两个数量级）—— 这是真实的失效模式，不是数值噪声。
+
+    做法：以**未删失样本**的分位数 `fast_quantile`（默认 p50）作为切点，
+    把所有样本按"耗时是否超过切点"分成两组。
+    删失样本的阈值若超过切点 ⇒ 归入尾部（它的真实耗时必然超过阈值）。
+
+    返回 (快组, 尾组)。两组的划分只用观测，不引入分布假设。
+    """
+    exact = sorted(s.effective_s for s in samples if not s.censored)
+    if len(exact) < 4:
+        return list(samples), []
+    cut = quantile_linear(exact, fast_quantile)
+    if cut is None:
+        return list(samples), []
+    fast, tail = [], []
+    for s in samples:
+        v = s.censor_at_s if (s.censored and s.censor_at_s is not None) else s.effective_s
+        (tail if v > cut else fast).append(s)
+    return fast, tail
+
+
 def apply_bracket_fallback(base: float, bracket: dict) -> tuple:
     """把越出"删失结构夹逼区间"的 Tobit 值退回**保守的一侧**。
 
@@ -649,9 +683,26 @@ def aggregate_tool(tool: str, samples: Sequence[Sample],
         res.confidence_note = "样本全删失，未给出建议"
         return res
 
-    # --- Tobit（主估计量）--------------------------------------------------
-    fit = fit_lognormal_censored(measured, min_samples=min_samples)
+    # --- 双峰拆分：快路径 vs 慢/尾部（见 split_fast_and_tail 的实测依据）---
+    fast, tail = split_fast_and_tail(measured)
+    res.n_fast = len(fast)
+    res.n_tail = len(tail)
+    res.regime_split = bool(fast and tail)
+
+    # --- Tobit（主估计量）：在**尾部**上拟合（快路径不参与尾部分位数）---
+    # 退化防护：单一对数正态拟合双峰数据会把 σ 拉到极大 ⇒ p99 外推出天文数字
+    # （实测 nuclei：单一拟合 σ=2.71 ⇒ p90=157407s，比平台硬顶大两个数量级）。
+    # 判据：拟合出的 p99 超过平台硬顶一个数量级 ⇒ 判定"单一分布不可用"。
+    # 只有**存在删失样本**时才需要尾部拟合：
+    #   · 无删失时，经验分位数本身就是无偏的（夹逼状态 = naive），
+    #     此时切一半去做对数正态拟合反而会引入分布假设偏差（实测 httpx
+    #     p90 27.4s → 12.2s、gau 72.9s → 40.0s，都是这个错误）。
+    #   · 有删失时，尾部组才是尾部分位数的正确支撑集。
+    use_tail = bool(res.n_censored) and tail and len(tail) >= min_samples
+    fit_source = tail if use_tail else measured
+    fit = fit_lognormal_censored(fit_source, min_samples=min_samples)
     res.fit = fit
+    res.fit_on = "tail" if use_tail else "all"
     if not fit.ok:
         res.skipped = True
         res.skip_reason = fit.reason
@@ -659,25 +710,58 @@ def aggregate_tool(tool: str, samples: Sequence[Sample],
         res.confidence_note = "未给出建议"
         return res
 
+    # 无删失时：经验分位数即无偏估计（夹逼状态 = naive）⇒ 直接用它，
+    # 不引入对数正态假设（实测 httpx p90：经验 8.5s vs 对数正态 MLE 27.4s，
+    # 后者是纯假设产物，不能当实测值写进建议表）。
+    empirical = [s.effective_s for s in measured]
     for p, key in ((0.50, "p50"), (0.90, "p90"), (0.95, "p95"), (0.99, "p99")):
-        res.q_censored[key] = fit.quantile(p)
-        res.q_naive[key] = quantile_linear([s.effective_s for s in measured], p)
+        res.q_naive[key] = quantile_linear(empirical, p)
         res.q_km[key] = km_quantile(measured, p)
         br = censoring_bracket(measured, p)
         res.bracket[key] = br
         res.q_status[key] = br["status"]
+        if res.n_censored == 0:
+            # 无删失 ⇒ 经验分位数与朴素分位数相同（两者都无偏）
+            res.q_censored[key] = res.q_naive[key]
+        else:
+            res.q_censored[key] = fit.quantile(p)
 
     # --- 建议值：base = p95，夹逼到 [p90*1.2, p99*1.5]，再夹到平台上下限 ---
     p90 = res.q_censored["p90"]
     p99 = res.q_censored["p99"]
     base, note_extra = apply_bracket_fallback(res.q_censored["p95"], res.bracket.get("p95", {}))
+
+    # --- 退化防护：拟合值超出平台硬顶一个数量级 ⇒ 单一分布不可用 ---
+    # （实测 nuclei 单一拟合：p99=2677411s，约为平台硬顶 600s 的 4400 倍）。
+    # 此时改用**删失结构夹逼**给出保守建议（下界 = 数据支持的最弱主张），
+    # 并把置信度降级 —— 而不是把天文数字当成建议。
+    degenerate = (base > PLATFORM_HARD_CAP_S * 10.0)
+    res.fit_degenerate = degenerate
+    if degenerate:
+        # 改用**删失结构夹逼**给出保守建议：区间下界 = 数据支持的最弱主张。
+        # 此时 lower/upper 也必须改用夹逼区间 —— 否则会被退化的 Tobit 分位数
+        #（p90=34668072s 这类天文数字）反向夹住，退回失效。
+        br90 = res.bracket.get("p90", {})
+        br95 = res.bracket.get("p95", {})
+        lo90 = br90.get("lo")
+        hi95 = br95.get("hi")
+        base = lo90 if lo90 is not None else base
+        p90 = base
+        p99 = base
+        note_extra = ("（单一对数正态外推超出平台硬顶一个数量级 ⇒ 已改用删失结构夹逼下界）")
     lower = p90 * LOWER_FACTOR
     upper = p99 * UPPER_FACTOR
+    if degenerate:
+        # 退化路径：区间取夹逼的 [p90 下界, p95 上界]（无上界时用平台硬顶）
+        br_lo = res.bracket.get("p90", {}).get("lo")
+        br_hi = res.bracket.get("p95", {}).get("hi")
+        lower = br_lo if br_lo is not None else PLATFORM_FLOOR_S
+        upper = br_hi if br_hi is not None else PLATFORM_HARD_CAP_S
     res.lower_bound_s = lower
     res.upper_bound_s = upper
     raw = min(max(base, lower), upper)
     res.interval_clamped = abs(raw - base) > 1e-9
-    final = max(raw, PLATFORM_FLOOR_S)
+    final = min(max(raw, PLATFORM_FLOOR_S), PLATFORM_HARD_CAP_S)
     res.cap_applied = abs(final - raw) > 1e-9
     res.suggested_timeout_s = round(final, 1)
 
@@ -1011,6 +1095,52 @@ class TestBracketFallbackDirection:
             f"置信度说明未记录退回动作：{res.confidence_note}"
         )
 
+
+class TestDegenerateFitGuard:
+    """单一对数正态**退化**时的防护（真实失效模式，不是理论担忧）。
+
+    实测依据（nuclei，288 条未删失 + 279 条删失）：
+        单一对数正态拟合 ⇒ σ=7.27 ⇒ p99=57481656323s（约平台硬顶的 1 亿倍）。
+        成因：数据**双峰**（210 条在 1s 内返回 + 278 条分钟级），单一分布装不下。
+    处置：判定退化 ⇒ 改用**删失结构夹逼**（无分布假设）给出保守建议 + 置信度降级。
+    """
+
+    def test_bimodal_data_does_not_produce_absurd_timeout(self):
+        """双峰数据不得产出天文数字的建议值。"""
+        rnd = random.Random(20261025)
+        fast = [_lognormal(rnd, math.log(0.4), 0.5) for _ in range(210)]
+        slow = [_lognormal(rnd, math.log(40.0), 0.6) for _ in range(30)]
+        samples = ([_exact(v) for v in fast] + [_exact(v) for v in slow]
+                   + [_censored(120.0) for _ in range(204)]
+                   + [_censored(599.0) for _ in range(38)])
+        res = aggregate_tool("bimodal", samples)
+        assert not res.skipped, res.skip_reason
+        assert res.suggested_timeout_s <= PLATFORM_HARD_CAP_S, (
+            f"双峰数据给出建议值 {res.suggested_timeout_s}s，超过平台硬顶 ⇒ 退化防护失效"
+        )
+        assert res.fit_degenerate is True, "双峰数据未触发退化判定"
+        assert "夹逼下界" in res.confidence_note, (
+            f"置信度说明未记录退化处置：{res.confidence_note}"
+        )
+
+    def test_degenerate_path_uses_bracket_not_degenerate_quantiles(self):
+        """退化路径的建议值必须来自**夹逼下界**，而不是退化的 Tobit 分位数。"""
+        rnd = random.Random(99)
+        fast = [_lognormal(rnd, math.log(0.4), 0.5) for _ in range(200)]
+        samples = ([_exact(v) for v in fast]
+                   + [_censored(120.0) for _ in range(100)]
+                   + [_censored(240.0) for _ in range(30)])
+        res = aggregate_tool("bimodal2", samples)
+        assert not res.skipped, res.skip_reason
+        br = res.bracket.get("p90", {})
+        lo = br.get("lo")
+        assert lo is not None, "退化路径下夹逼必须给出下界"
+        assert res.suggested_timeout_s >= min(lo, PLATFORM_FLOOR_S) - 1e-6, (
+            f"建议值 {res.suggested_timeout_s} 低于夹逼下界 {lo} ⇒ 未按夹逼取值"
+        )
+        assert res.suggested_timeout_s < res.q_censored["p99"], (
+            "建议值没有脱离退化的 Tobit 分位数 ⇒ 退化处置未生效"
+        )
 
 class TestBoundedBracketFallback:
     """夹逼区间**有界**时的退回方向（对纯函数直接断言，不依赖数据形状）。"""

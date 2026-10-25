@@ -864,7 +864,14 @@ def _inject_external_sigs() -> None:
             det["patterns"] = [s.get("pattern") for s in ext["secrets"]
                                if s.get("pattern")]
         elif sid == "component_version_disclosure" and ext.get("components"):
-            det["signatures"] = list(det.get("signatures") or []) + list(ext["components"])
+            # 2026-10-25 P1-3（ARM1.5 KB 投毒实验）：默认**追加**语义不变，
+            # 行为零变化。仅当环境变量 VULNCLAW_KB_REPLACE_COMPONENTS=1 时改为**替换** ——
+            # 替换是投毒实验必需的（追加无法抑制原有签名 ⇒ 投毒无效）。
+            # 该开关**只影响本进程**，不改 builtin.py 文件本身（验收要求生产文件 sha256 前后一致）。
+            if str(os.environ.get("VULNCLAW_KB_REPLACE_COMPONENTS") or "") in ("1", "true", "True"):
+                det["signatures"] = list(ext["components"])
+            else:
+                det["signatures"] = list(det.get("signatures") or []) + list(ext["components"])
 
 
 def _inject_promoted_component_sigs() -> int:
