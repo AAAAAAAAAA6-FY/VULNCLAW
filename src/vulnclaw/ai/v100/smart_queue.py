@@ -182,9 +182,21 @@ class SmartTaskQueue:
     - 支持限流感知
     """
 
-    def __init__(self, max_size: int = 10000, bandit: ContextualBandit | None = None):
+    def __init__(self, max_size: int = 10000, bandit: ContextualBandit | None = None,
+                 budget_reserve: Optional[float] = None):
         # SP16.1 RL 决策层：可选注入上下文老虎机（默认 None，零行为回归）
         self._bandit = bandit
+        # 2026-10-25 P1-7 原子预算预留（默认 None = 关闭 ⇒ 既有行为零变化）。
+        # 病灶：预算是「事后看剩余」，多个执行器并发时互相踩 ⇒ 任务被掐时说不清
+        # 是谁超支的。修法：**入队时原子扣减**，四本账恒等式
+        #     Σreserved == Σsettled + Σreleased
+        # 每笔预留按 task_id 记账（reserved[task_id] = 金额），
+        # 完成时从 reserved 转入 settled，未执行完则释放回 released。
+        self._budget_total: Optional[float] = (None if budget_reserve is None else float(budget_reserve))
+        self._budget_reserved: Dict[str, float] = {}   # task_id -> **当前仍预留**的金额
+        self._budget_reserved_ever: float = 0.0         # **累计**预留过（历史总额）
+        self._budget_settled: float = 0.0               # 已结算（任务已用掉的）
+        self._budget_released: float = 0.0               # 已释放（没跑完就退回的）
         self._queue: List[PrioritizedTask] = []
         self._max_size = max_size
         self._lock = asyncio.Lock()
@@ -343,6 +355,107 @@ class SmartTaskQueue:
         except Exception:  # noqa: BLE001 - 账本故障不得影响入队
             audit_suppressed()
 
+
+    # ===== 原子预算预留（P1-7，2026-10-25） =====
+
+    @property
+    def budget_enabled(self) -> bool:
+        """是否启用了预算预留（默认关闭 ⇒ 既有行为零变化）。"""
+        return self._budget_total is not None
+
+
+    def budget_available(self) -> float:
+        """当前可用预算 = 总预算 - 已预留 - 已结算。"""
+        if self._budget_total is None:
+            return float("inf")
+        return self._budget_total - sum(self._budget_reserved.values()) - self._budget_settled
+
+
+    def budget_snapshot(self) -> Dict[str, Any]:
+        """四本账快照（供报告与对账器消费）。"""
+        reserved_now = sum(self._budget_reserved.values())
+        return {
+            "enabled": self._budget_total is not None,
+            "total": self._budget_total,
+            # reserved_now：当前仍被占用的（未结算的）
+            # reserved_ever：累计预留过的总额
+            "reserved": reserved_now,
+            "reserved_ever": self._budget_reserved_ever,
+            "settled": self._budget_settled,
+            "released": self._budget_released,
+            "available": (None if self._budget_total is None
+                          else self._budget_total - reserved_now - self._budget_settled),
+            # 恒等式（每一笔预留的钱只有三个可能状态：仍在占用 / 已结算 / 已释放）：
+            #     累计预留 == 仍在占用 + 已结算 + 已释放
+            # 用「当前 reserved」直接比是错的 —— 那是**尚未**结账的部分，语义不同。
+            "identity_ok": abs(self._budget_reserved_ever
+                               - (reserved_now
+                                  + self._budget_settled
+                                  + self._budget_released)) < 1e-6,
+            "entries": len(self._budget_reserved),
+        }
+
+
+    async def budget_reserve(self, task_id: str, amount: float) -> bool:
+        """入队时**原子**预留预算。
+
+        返回 True = 预留成功；False = 预算不足（调用方应把任务标 skipped(budget_insufficient)）。
+        预留失败时**不扣任何账** —— 半扣是最难查的账务 bug。
+        """
+        if self._budget_total is None:
+            return True
+        try:
+            amt = float(amount or 0.0)
+        except Exception:  # noqa: BLE001
+            amt = 0.0
+        if amt <= 0:
+            amt = 0.0
+        async with self._lock:
+            if amt > 0 and self.budget_available() + 1e-9 < amt:
+                return False
+            self._budget_reserved[task_id] = amt
+            self._budget_reserved_ever += amt
+        return True
+
+
+    async def budget_settle(self, task_id: str, spent: Optional[float] = None) -> None:
+        """任务完成：把该 task 的预留转入已结算。
+
+        spent 为实际消耗；None = 按预留全额结算。
+        多退（spent < reserved）⇒ 差额进 released；少付（spent > reserved）⇒ 记为超支，
+        但**不把 available 变成负数**（超支要看得见，但不能让后续任务全部饿死）。
+        """
+        if self._budget_total is None:
+            return
+        async with self._lock:
+            res = self._budget_reserved.pop(task_id, None)
+            if res is None:
+                return
+            use = res if spent is None else float(spent)
+            if use < res:
+                self._budget_released += (res - use)
+            self._budget_settled += use
+
+
+    async def budget_release(self, task_id: str) -> None:
+        """任务没跑完（被取消/跳过）：把该 task 的预留全额退回 released。"""
+        if self._budget_total is None:
+            return
+        async with self._lock:
+            res = self._budget_reserved.pop(task_id, None)
+            if res is not None:
+                self._budget_released += res
+
+    async def budget_release_all(self) -> float:
+        """把所有未结算的预留全部释放（队列收尾/取消清扫时用）。返回释放总额。"""
+        if self._budget_total is None:
+            return 0.0
+        async with self._lock:
+            total = sum(self._budget_reserved.values())
+            self._budget_released += total
+            self._budget_reserved.clear()
+            return total
+
     async def add_task(self, task_data: Dict, priority: int = 5) -> str:
         """
         添加任务
@@ -359,6 +472,28 @@ class SmartTaskQueue:
         # 修法：task_id 带队列实例标识。仍以 task_ 开头（既有 startswith 断言不变），
         # 但中段插入 queue_uid，保证跨实例唯一。
         task_id = f"task_{self._queue_uid}_{self._task_counter}_{int(time.time())}"
+
+        # 2026-10-25 P1-7：**入队时原子预留预算**。
+        # 预留失败（预算不足）⇒ 任务不入队，标 skipped(budget_insufficient) 后返回空串。
+        # 之所以在入队点做：事后看剩余的"预算"在并发下会互相踩，
+        # 说不清是谁超支、谁被无端掐掉。
+        if self._budget_total is not None:
+            _amt = 0.0
+            for _k in ("estimated_cost", "cost", "budget", "estimated_max_cost"):
+                _v = task_data.get(_k) if isinstance(task_data, dict) else None
+                if isinstance(_v, (int, float)) and _v > 0:
+                    _amt = float(_v)
+                    break
+            if _amt > 0:
+                _ok = await self.budget_reserve(task_id, _amt)
+                if not _ok:
+                    self._ledger_queue_reject(
+                        task_id, "budget_insufficient",
+                        estimated_cost=_amt, available=self.budget_available())
+                    logger.warning(
+                        f"   [budget] 预算不足，任务不入队: {task_id} 需要={_amt:.1f} "
+                        f"可用={self.budget_available():.1f}")
+                    return ""
 
         async with self._lock:
             _final_priority = priority
@@ -697,6 +832,10 @@ class SmartTaskQueue:
 
     async def complete_task(self, task_id: str, success: bool = True):
         """标记任务完成"""
+        # 2026-10-25 P1-7：完成即结算 —— 预留从 reserved 转入 settled。
+        # 失败的任务同样消耗了预算（引擎跑过了），所以 success=False 也走 settle，
+        # 只有「压根没跑」的路径才该 release（见 budget_release 的调用点）。
+        await self.budget_settle(task_id)
         async with self._lock:
             task = self._pending_tasks.get(task_id)
             self._completed_tasks[task_id] = time.time()

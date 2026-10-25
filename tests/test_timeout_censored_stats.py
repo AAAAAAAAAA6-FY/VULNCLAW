@@ -75,6 +75,8 @@ from __future__ import annotations
 import math
 import random
 import statistics
+
+import pytest
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
@@ -744,6 +746,21 @@ class TestCensoredAwareAggregation:
             f"删失感知 p90={censored_p90:.1f}s 误差未小于朴素 p90={naive_p90:.1f}s 的误差"
         )
 
+    def test_sample_effective_value_uses_censoring_threshold(self):
+        """删失样本在分位数里必须代表"阈值"，不能代表墙钟耗时。
+
+        这条直接锁住 `Sample.effective_s`：它是"删失被正确处理"的唯一入口，
+        一旦被改成返回 duration_s，全部删失感知都退化成朴素口径。
+        """
+        s = Sample(duration_s=61.8, censored=True, censor_at_s=60.0, status=STATUS_TIMEOUT)
+        assert s.effective_s == 60.0
+        # 未删失样本：effective_s == duration_s
+        e = Sample(duration_s=12.5, censored=False, status=STATUS_OK)
+        assert e.effective_s == 12.5
+        # 删失但没有阈值时退化为墙钟（不得抛异常）
+        c = Sample(duration_s=9.0, censored=True, censor_at_s=None, status=STATUS_TIMEOUT)
+        assert c.effective_s == 9.0
+
     def test_censored_samples_are_not_treated_as_exact(self):
         """删失阈值与实测墙钟不同（实测含掐断开销）⇒ 聚合必须用阈值，不能用 duration。"""
         s = Sample(duration_s=61.8, censored=True, censor_at_s=60.0, status=STATUS_TIMEOUT)
@@ -832,6 +849,27 @@ class TestCensoringBracket:
         assert br["status"] == Q_NAIVE
 
 
+class TestSparseThresholdIsPinned:
+    """稀疏阈值本身也必须被锁死（防止有人把 MIN_SAMPLES 调小来"消掉"跳过分支）。"""
+
+    def test_min_samples_constant_is_ten(self):
+        assert MIN_SAMPLES == 10, (
+            f"MIN_SAMPLES 被改成 {MIN_SAMPLES} ⇒ 稀疏样本不再被跳过"
+        )
+
+    def test_nine_samples_skips_and_ten_samples_computes(self):
+        """9 条跳过、10 条计算 —— 边界两侧都要锁死。"""
+        nine = [_exact(float(v)) for v in range(1, 10)]
+        res9 = aggregate_tool("nine", nine)
+        assert res9.skipped is True, "9 条样本必须跳过"
+        assert res9.suggested_timeout_s is None
+
+        ten = [_exact(float(v)) for v in range(1, 11)]
+        res10 = aggregate_tool("ten", ten)
+        assert res10.skipped is False, "10 条样本必须照常计算"
+        assert res10.suggested_timeout_s is not None
+
+
 class TestSparseSamplesAreSkipped:
     """③ n < 10 ⇒ 返回"跳过"，绝不硬算。"""
 
@@ -918,6 +956,25 @@ class TestSuggestionClampingAndConfidence:
                 f"建议值 {res.suggested_timeout_s} 越出夹逼区间 "
                 f"[{res.lower_bound_s:.1f}, {res.upper_bound_s:.1f}]"
             )
+
+    def test_suggestion_rule_is_mechanically_checked(self):
+        """建议值必须满足：max(下限, min(base, 上限)) 再夹到平台上下限。
+
+        用一组**已知**的输入把公式写死，避免"夹逼被悄悄去掉"还能过。
+        """
+        samples = [_exact(float(v)) for v in range(1, 31)] + [_censored(300.0) for _ in range(10)]
+        res = aggregate_tool("rule", samples)
+        assert not res.skipped, res.skip_reason
+        expected_lower = res.q_censored["p90"] * LOWER_FACTOR
+        expected_upper = res.q_censored["p99"] * UPPER_FACTOR
+        base = res.q_censored["p95"]
+        expected_raw = min(max(base, expected_lower), expected_upper)
+        expected = round(min(max(expected_raw, PLATFORM_FLOOR_S), PLATFORM_HARD_CAP_S), 1)
+        assert res.lower_bound_s == pytest.approx(expected_lower)
+        assert res.upper_bound_s == pytest.approx(expected_upper)
+        assert res.suggested_timeout_s == pytest.approx(expected), (
+            f"建议值 {res.suggested_timeout_s} 与公式算出的 {expected} 不一致 ⇒ 夹逼规则被改动了"
+        )
 
     def test_suggestion_respects_platform_cap(self):
         samples = [_exact(float(v)) for v in range(1, 30)] + [_censored(5000.0) for _ in range(10)]
