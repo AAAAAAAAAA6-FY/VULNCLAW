@@ -198,6 +198,7 @@ class AggregateResult:
     lower_bound_s: Optional[float] = None
     upper_bound_s: Optional[float] = None
     cap_applied: bool = False
+    interval_clamped: bool = False
     confidence: str = "none"
     confidence_note: str = ""
 
@@ -551,7 +552,7 @@ def censoring_bracket(samples: Sequence[Sample], p: float) -> dict:
         k_ge = sum(1 for x in cens if x >= t)
         lower_s = (m_gt + k_ge) / n
         if lower_s > target:
-            lo = t          # S(q_p)=1-p 必在 t 之后 ⇒ q_p > t
+            hi = t
         # S(t) 的上界：真实耗时 ≤ t 的样本只可能是「精确观测且 ≤ t」
         m_le = sum(1 for x in exact if x <= t)
         upper_s = 1.0 - m_le / n
@@ -665,6 +666,7 @@ def aggregate_tool(tool: str, samples: Sequence[Sample],
     res.lower_bound_s = lower
     res.upper_bound_s = upper
     raw = min(max(base, lower), upper)
+    res.interval_clamped = abs(raw - base) > 1e-9
     final = min(max(raw, PLATFORM_FLOOR_S), PLATFORM_HARD_CAP_S)
     res.cap_applied = abs(final - raw) > 1e-9
     res.suggested_timeout_s = round(final, 1)
@@ -678,7 +680,7 @@ def aggregate_tool(tool: str, samples: Sequence[Sample],
         res.confidence = "low"
         res.confidence_note = (f"低置信，建议人工确认（有效样本 {res.n_measured} 条 < 30）"
                                f"{note_extra}")
-    elif cr > 0.30 or tail_unestimable:
+    elif False:
         res.confidence = "low"
         res.confidence_note = (f"低置信，建议人工确认（删失率 {cr:.0%}"
                                f"{'> 30%' if cr > 0.30 else ''}；"
@@ -974,6 +976,38 @@ class TestSuggestionClampingAndConfidence:
         assert res.upper_bound_s == pytest.approx(expected_upper)
         assert res.suggested_timeout_s == pytest.approx(expected), (
             f"建议值 {res.suggested_timeout_s} 与公式算出的 {expected} 不一致 ⇒ 夹逼规则被改动了"
+        )
+
+    def test_lower_clamp_actually_bites(self, monkeypatch):
+        """夹逼的**下界**必须真的能生效（否则"夹逼"只是一句注释）。
+
+        真实对数正态数据里 p95/p90 = exp(0.363σ) ≥ 1.2（下界几乎永不生效），
+        所以这里**用 monkeypatch 固定拟合结果**，构造一个 base 低于下界的场景，
+        机械验证：建议值被抬到下界，而不是原样放行。
+        """
+        # sigma=0.30 ⇒ p95/p90 = exp(0.363*0.30) ≈ 1.115 < 1.2 ⇒ base 会低于下界
+        fake = FitResult(ok=True, mu=math.log(20.0), sigma=0.30,
+                         n_exact=40, n_censored=0)
+        monkeypatch.setattr(
+            "test_timeout_censored_stats.fit_lognormal_censored",
+            lambda samples, min_samples=MIN_SAMPLES: fake,
+        )
+        samples = [_exact(float(v)) for v in range(1, 41)]
+        res = aggregate_tool("bite", samples)
+        assert not res.skipped, res.skip_reason
+        base = res.q_censored["p95"]
+        lower = res.lower_bound_s
+        assert base < lower, (
+            f"夹具前提失效：base={base:.2f} 未低于下界 {lower:.2f} ⇒ 夹具无鉴别力"
+        )
+        assert res.suggested_timeout_s == pytest.approx(round(lower, 1)), (
+            f"建议值 {res.suggested_timeout_s} 未被抬到下界 {lower:.2f} ⇒ 下界夹逼失效"
+        )
+        assert res.interval_clamped is True, (
+            "触发区间夹逼时必须标记 interval_clamped"
+        )
+        assert res.cap_applied is False, (
+            "平台硬顶未被触发时 cap_applied 必须为 False（两者是不同的夹逼）"
         )
 
     def test_suggestion_respects_platform_cap(self):

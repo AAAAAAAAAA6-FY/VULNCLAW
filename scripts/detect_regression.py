@@ -98,6 +98,26 @@ def _run_scan(target):
     _log(f'扫描进程退出码: {code}')
 
 
+def _is_degraded_scan(report_path: str) -> bool:
+    """判断一份报告是否来自**降级扫描**（LLM 全熔断等）。
+
+    2026-10-25 P1-9 / AGT §6.2 第 8 条：降级扫描会污染 FP / 检出率基线
+    （未执行的引擎不产出 finding ⇒ 端点被记成 FN；误报/漏报口径全歪）。
+    判据：读同轮的 coverage.json，看 degradation.ai_degraded。
+    """
+    try:
+        d = os.path.dirname(os.path.abspath(report_path))
+        cov = os.path.join(d, "coverage.json")
+        if not os.path.isfile(cov):
+            return False
+        with open(cov, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        deg = data.get("degradation") or {}
+        return bool(deg.get("ai_degraded"))
+    except Exception:  # noqa: BLE001 - 判不出来就当没降级（不阻断对账）
+        return False
+
+
 def _latest_report():
     """取最新报告 JSON。
 
@@ -556,6 +576,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", default=DEFAULT_TARGET)
     ap.add_argument("--no-scan", action="store_true")
+    # 2026-10-25 P1-9 / AGT §6.2 第 8 条：回归基线保护。
+    # 降级扫描（LLM 全熔断）会让未执行的引擎不产出 finding ⇒ 端点被误记成 FN，
+    # 污染 FP / 检出率基线。默认**排除**降级扫描并显式说明排除了哪一份。
+    ap.add_argument("--exclude-degraded", dest="exclude_degraded",
+                    action="store_true", default=True,
+                    help="排除降级扫描（默认开）。降级扫描会污染 FP/检出率基线")
+    ap.add_argument("--include-degraded", dest="exclude_degraded",
+                    action="store_false",
+                    help="不排除降级扫描（仅用于诊断降级本身的影响）")
     ap.add_argument(
         "--engine-denylist", default="",
         help="按引擎名排除 finding 后再算检出率，逗号分隔（如 xss,sqli）。"
@@ -594,6 +623,12 @@ def main():
     except FileNotFoundError as e:
         _log(str(e))
         return 2
+    # 2026-10-25 P1-9：回归基线保护 —— 降级扫描不参与基线（会污染 FP/检出率口径）
+    if args.exclude_degraded and _is_degraded_scan(report):
+        _log(f'⚠️ ���报告是**降级扫描**（LLM 全熔断等）⇒ 其 FP/检出率不可作基线。')
+        _log(f'   降级扫描会因未执行的引擎不产出 finding 而把端点误记成 FN。')
+        _log(f'   如需诊断降级影响，请显式加 --include-degraded。')
+        return 3
     _log(f'使用报告: {report}')
 
     r = _evaluate(report, expected, denylist)

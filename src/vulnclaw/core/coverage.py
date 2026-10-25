@@ -46,6 +46,11 @@ class CoverageLedger:
         self.completed_at: Optional[float] = None
         self.scan_complete: bool = False
         self._rows: List[Dict[str, Any]] = []
+        # 2026-10-25 P1-9 / AGT §6.2 第 6、7 条：降级状态（进 coverage.json）
+        self.ai_degraded: bool = False
+        self.degraded_phases: List[str] = []
+        self.not_executed_by_reason: Dict[str, int] = {}
+        self._degrade_reasons: set = set()
         self._quotas: List[Dict[str, Any]] = []
 
     # ---------- 记录 ----------
@@ -75,6 +80,48 @@ class CoverageLedger:
 
     def record_skipped(self, asset: str, engine: str, reason: str) -> None:
         self.record(asset, engine, STATUS_SKIPPED, reason=reason)
+
+    # ===== 降级状态（P1-9 / AGT §6.2 第 6、7 条，2026-10-25）=====
+    # 病灶：LLM 全熔断时「哪些阶段被降级、哪些机会因 AI 不可用而没执行」只活在
+    # orchestrator 的**内存**里 ⇒ 报告出不来、coverage.json 里查不到、
+    # 回归工具还会拿降级扫描当正常基线（污染 FP / 检出率口径）。
+    #
+    # 这里落三样东西：
+    #   1. ai_degraded：bool —— 本轮是否发生过 AI 降级
+    #   2. degraded_phases：list[str] —— 哪些阶段降级了
+    #   3. not_executed_by_reason：dict —— **按原因分桶**的未执行计数
+    #      （「因 AI 不可用」与「门卫拒绝」必须分开 —— 两者原因完全不同，
+    #        混在一起会让"覆盖率缺口"既看不出是环境问题还是策略问题）
+
+    #: 未执行原因的分类（决定进哪个桶）
+    NOT_EXECUTED_AI_REASONS = frozenset({
+        "ai_unavailable", "ai_degraded", "ai_circuit_open",
+        "lm_unavailable", "breaker_open", "no_model_available",
+    })
+    NOT_EXECUTED_GUARD_REASONS = frozenset({
+        "guard_rejected", "danger_blocked", "compliance_blocked",
+        "out_of_scope", "d2_out_of_scope",
+    })
+
+    def mark_ai_degraded(self, phase: str, reason: str = "") -> None:
+        """标记某阶段因 AI 不可用而降级（幂等）。"""
+        self.ai_degraded = True
+        ph = str(phase or "")
+        if ph and ph not in self.degraded_phases:
+            self.degraded_phases.append(ph)
+        if reason:
+            self._degrade_reasons.add(str(reason))
+
+    def record_not_executed(self, asset: str, engine: str, reason: str) -> None:
+        """记录一次「未执行」，并按原因分桶（AI 不可用 / 门卫拒绝 / 其他）。"""
+        rs = str(reason or "")
+        bucket = "other"
+        if rs in self.NOT_EXECUTED_AI_REASONS:
+            bucket = "ai_unavailable"
+        elif rs in self.NOT_EXECUTED_GUARD_REASONS:
+            bucket = "guard_rejected"
+        self.not_executed_by_reason[bucket] = self.not_executed_by_reason.get(bucket, 0) + 1
+        self.record(asset, engine, STATUS_SKIPPED, reason=rs)
 
     def record_failed(self, asset: str, engine: str, reason: str) -> None:
         self.record(asset, engine, STATUS_FAILED, reason=reason)
@@ -252,6 +299,13 @@ class CoverageLedger:
         """
         if complete is not None:
             self.scan_complete = bool(complete)
+        # 2026-10-25 P1-9：降级状态随快照一起落盘（否则报告与回归都看不到）
+        self._degraded_snapshot = {
+            "ai_degraded": bool(self.ai_degraded),
+            "degraded_phases": list(self.degraded_phases),
+            "degrade_reasons": sorted(self._degrade_reasons),
+            "not_executed_by_reason": dict(self.not_executed_by_reason),
+        }
         rollup = self._rollup(self._rows)
         total_ok = sum(m["ran"] for m in rollup["by_engine"].values())
         return {
@@ -261,6 +315,13 @@ class CoverageLedger:
             "completed_at": (datetime.fromtimestamp(self.completed_at or time.time())
                              .strftime("%Y-%m-%d %H:%M:%S")),
             "complete": self.scan_complete,
+            # 2026-10-25 P1-9：降级状态随快照落盘（AGT §6.2 第 6、7 条）
+            "degradation": {
+                "ai_degraded": bool(self.ai_degraded),
+                "degraded_phases": list(self.degraded_phases),
+                "degrade_reasons": sorted(self._degrade_reasons),
+                "not_executed_by_reason": dict(self.not_executed_by_reason),
+            },
             "source": "machine_observed",
             "rows": self._rows,
             "rollup": rollup,
