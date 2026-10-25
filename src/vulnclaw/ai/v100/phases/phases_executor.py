@@ -63,6 +63,10 @@ _SKIP_REASONS = frozenset({
     "sp27_excluded",         # SP27：--instruction 的 Out of scope 命中
     "deadline_exhausted",    # attack 阶段墙钟预算耗尽（含预算清扫）
     "unknown_task_type",     # _execute_task 分派到不认识的 type
+    # 2026-10-25 P0-2：任务被外部取消（阶段 timebox / Ctrl+C / 上层 cancel）。
+    # 此前取消**只进 logger.debug**，账本里查不到 ⇒ 属于 CT-4「失败被降级为『空』」
+    # 的又一形态：被取消的任务在账本里是隐形的。
+    "cancelled",
 })
 
 
@@ -1345,6 +1349,19 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
         self._task_pick_ts.pop(task_id, None)
         return result
     except asyncio.CancelledError:
+        # 2026-10-25 P0-2：取消必须**显式落账本**，否则「被取消的任务」在账本里隐形。
+        # 语义用 skipped(cancelled)：任务已开始（已有 started），但被外部中止。
+        # 注意不能与 deadline_exhausted 混用 —— 那是"从未执行"（无 started）。
+        try:
+            ledger_emit("skipped", task_id=task_id,
+                        engine=task.get("engine") or task.get("type"),
+                        target=task.get("url") or task.get("target"),
+                        param=task.get("param"),
+                        source="phases_executor",
+                        detail={"kind": "task_cancelled", "reason": "cancelled",
+                                "also_completed": True})
+        except Exception:  # noqa: BLE001 - 账本故障不得影响取消语义
+            pass
         logger.debug(f"   [cancel] 任务被取消: {task_id}")
         if hasattr(self.task_queue, 'complete_task'):
             await self.task_queue.complete_task(task_id, success=False)

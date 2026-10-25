@@ -178,6 +178,7 @@ class AggregateResult:
     n_blocked: int = 0
     n_anomaly: int = 0
     n_failed: int = 0
+    n_timeout: int = 0
     n_ok: int = 0
     skipped: bool = False
     skip_reason: str = ""
@@ -353,6 +354,23 @@ def _nelder_mead_2d(func, start: tuple, scale: float = 0.5,
     return pts[best][0], pts[best][1], vals[best]
 
 
+def _mle_mu(sigma: float, y_exact: Sequence[float],
+            y_cens: Sequence[float]) -> float:
+    """给定 σ，对 μ 做一维网格搜索（profile likelihood 的内层优化）。"""
+    if not y_exact:
+        return 0.0
+    mu0 = statistics.fmean(y_exact)
+    lo, hi = mu0 - 6.0 * sigma - 0.5, mu0 + 6.0 * sigma + 0.5
+    steps = 200
+    best_mu, best_ll = mu0, float("-inf")
+    for i in range(steps + 1):
+        mu = lo + (hi - lo) * i / steps
+        v = _tobit_loglik(mu, sigma, y_exact, y_cens)
+        if v > best_ll:
+            best_ll, best_mu = v, mu
+    return best_mu
+
+
 def _profile_sigma_ci(y_exact: Sequence[float], y_cens: Sequence[float],
                       sigma_hat: float) -> tuple:
     """σ 的 95% 置信区间（profile likelihood，χ²₁ 的 1.92 阈值）。
@@ -368,20 +386,13 @@ def _profile_sigma_ci(y_exact: Sequence[float], y_cens: Sequence[float],
         s *= 1.18
     if len(grids) < 3:
         return ()
-    ll_max = _tobit_loglik(0.0, sigma_hat, y_exact, y_cens)
+    mu_hat = _mle_mu(sigma_hat, y_exact, y_cens)
+    ll_max = _tobit_loglik(mu_hat, sigma_hat, y_exact, y_cens)
     # 在每个 σ 上对 μ 做一维网格搜索（profile）
     best_ll = float("-inf")
     lls = []
     for sg in grids:
-        mu0 = statistics.fmean(y_exact) if y_exact else 0.0
-        lo, hi = mu0 - 6.0 * sg - 0.5, mu0 + 6.0 * sg + 0.5
-        best = float("-inf")
-        steps = 160
-        for i in range(steps + 1):
-            mu = lo + (hi - lo) * i / steps
-            v = _tobit_loglik(mu, sg, y_exact, y_cens)
-            if v > best:
-                best = v
+        best = _tobit_loglik(_mle_mu(sg, y_exact, y_cens), sg, y_exact, y_cens)
         lls.append((sg, best))
         if best > ll_max:
             ll_max = best
@@ -503,13 +514,17 @@ def km_quantile(samples: Sequence[Sample], p: float) -> Optional[float]:
 def censoring_bracket(samples: Sequence[Sample], p: float) -> dict:
     """只用删失事实，给出 p 分位数的严格区间（**不做任何分布假设**）。
 
-    推导：
-      设 S(t) = P(T > t)，n = 有效样本数。
-      · 下界：凡删失阈值 ≥ t 的样本，其真实耗时 ≥ 阈值 ≥ t ⇒ S(t) ≥ k(t)/n
-              （k(t) = #删失且阈值 ≥ t）
-      · 上界：真实耗时 > t 的样本只可能是「精确观测且耗时 > t」或「删失且阈值 > t」
-              ⇒ S(t) ≤ (m(t) + k_strict(t)) / n
-      S 单调不增 ⇒ 用 S(·) 与 1-p 的交点把 q_p 夹在两个阈值之间。
+    推导（S(t) = P(T > t)，n = 有效样本数，target = 1-p）：
+      · 下界：凡真实耗时 ≥ t 的样本，要么是「精确观测且耗时 ≥ t」，
+              要么是「删失且阈值 ≥ t」（它的真实耗时必 ≥ 阈值 ≥ t）
+              ⇒ S(t) ≥ (m_ge(t) + k_ge(t)) / n
+      · 上界：真实耗时 < t 的样本，只可能是「精确观测且耗时 < t」
+              ⇒ S(t) ≤ 1 - m_lt(t) / n
+      S 单调不增，而 q_p 满足 S(q_p) = 1-p：
+        - 若某 t 的**下界** > 1-p ⇒ S(q_p) 必在 t 之前掉到 1-p ⇒ q_p < t（上界）
+        - 若某 t 的**上界** < 1-p ⇒ S 到 t 时还高于 1-p ⇒ q_p > t（下界）
+
+    ⇒ 区间端点只可能落在观测到的阈值或精确观测值上。
 
     返回 dict：
       status: bounded / lower_only / upper_only / naive / unestimable
@@ -524,39 +539,29 @@ def censoring_bracket(samples: Sequence[Sample], p: float) -> dict:
     if not cens:
         return {"status": Q_NAIVE, "lo": None, "hi": None, "support": True}
     target = 1.0 - p
-    thresholds = sorted(set(cens))
-    # S(t) 的下界/上界（取阈值上的取值即可，S 在阈值间是常数）
-    lower = {}
-    upper = {}
-    for t in thresholds:
-        k_ge = sum(1 for x in cens if x >= t)
-        k_gt = sum(1 for x in cens if x > t)
-        m = sum(1 for x in exact if x > t)
-        lower[t] = k_ge / n
-        upper[t] = (m + k_ge) / n
-    # q_p 满足 S(q_p) = 1-p。
-    #   若 S(t) 的下界 > 1-p ⇒ q_p < t（取这样的最大 t 作为上界）
-    #   若 S(t) 的上界 < 1-p ⇒ q_p > t（取这样的最小 t 作为下界）
-    hi = None
+    # 候选分位点：所有被观测到的时刻（精确观测值 + 删失阈值）
+    cands = sorted(set([round(x, 6) for x in exact] + [round(x, 6) for x in cens]))
     lo = None
-    for t in thresholds:
-        if lower[t] > target:
-            hi = t
-    for t in thresholds:
-        if upper[t] < target:
-            lo = t
-            break
+    hi = None
+    for t in cands:
+        m_ge = sum(1 for x in exact if x >= t)
+        k_ge = sum(1 for x in cens if x >= t)
+        lower_s = (m_ge + k_ge) / n
+        if lower_s > target:
+            hi = t          # q_p < t
+        m_lt = sum(1 for x in exact if x < t)
+        upper_s = 1.0 - m_lt / n
+        if upper_s < target and lo is None:
+            lo = t          # q_p > t
     if lo is not None and hi is not None:
-        if lo == hi:
-            return {"status": Q_BOUNDED, "lo": float(lo), "hi": float(hi), "support": True}
-        return {"status": Q_BOUNDED, "lo": float(min(lo, hi)), "hi": float(max(lo, hi)),
-                "support": True}
+        a, b = (lo, hi) if lo <= hi else (hi, lo)
+        return {"status": Q_BOUNDED, "lo": float(a), "hi": float(b), "support": True}
     if lo is not None:
         return {"status": Q_LOWER_ONLY, "lo": float(lo), "hi": None, "support": True}
     if hi is not None:
         return {"status": Q_UPPER_ONLY, "lo": None, "hi": float(hi), "support": True}
-    # 所有阈值的 S 都跨越 1-p ⇒ 分位数夹在最大阈值之上，无界
-    return {"status": Q_UNESTIMABLE, "lo": float(max(thresholds)), "hi": None,
+    # 所有时刻的 S 都跨越 1-p ⇒ q_p 高于最大观测时刻，无界
+    return {"status": Q_UNESTIMABLE, "lo": float(max(cands)), "hi": None,
             "support": False}
 
 
@@ -750,12 +755,19 @@ class TestCensoredAwareAggregation:
         assert km_quantile(samples, 0.90) is None, "删失过半时 KM 的 p90 必须不可估"
         assert km_quantile(samples, 0.50) is not None, "p50 在该数据集上应当可估"
 
-    def test_km_never_undercuts_the_censoring_threshold(self):
-        """KM 是保守估计：可估的尾部分位数不得低于删失阈值。"""
+    def test_km_is_conservative_relative_to_naive(self):
+        """KM 把删失样本移出风险集 ⇒ 它的分位数**不低于**朴素经验分位数。
+
+        这是"KM 不低估尾部"的可核对形式（KM 不保证 ≥ 删失阈值：
+        删失阈值以下的精确观测仍会把 p50 拉到阈值以下，这是正确的）。
+        """
         samples = [_exact(v) for v in (10.0, 12.0, 15.0, 20.0)] + [_censored(30.0) for _ in range(4)]
         q = km_quantile(samples, 0.50)
+        naive = quantile_linear([s.effective_s for s in samples], 0.50)
         assert q is not None
-        assert q >= 30.0, f"KM p50={q} 低于删失阈值 30 ⇒ KM 反而低估了尾部"
+        assert q >= naive - 1e-9, (
+            f"KM p50={q} 低于朴素 p50={naive} ⇒ KM 反而低估了尾部"
+        )
 
 
 class TestCensoringBracket:
@@ -768,14 +780,17 @@ class TestCensoringBracket:
         cens = [_lognormal(rnd, math.log(300.0), 0.5) for _ in range(40)]
         samples = [_exact(v) for v in exact] + [_censored(60.0) for _ in cens]
         br = censoring_bracket(samples, 0.90)
-        assert br["status"] in (Q_BOUNDED, Q_LOWER_ONLY), br
         truth = quantile_linear(exact + cens, 0.90)
-        if br["status"] == Q_BOUNDED:
-            assert br["lo"] <= truth <= br["hi"], (
-                f"真值 {truth:.1f}s 不在夹逼区间 [{br['lo']:.1f}, {br['hi']:.1f}] 内"
+        # 无论给出哪一侧，端点都必须与真值相容（夹逼不能排除真值）
+        if br["lo"] is not None:
+            assert br["lo"] <= truth + 1e-9, (
+                f"夹逼下界 {br['lo']:.1f}s 高于真值 {truth:.1f}s ⇒ 下界不是保守的"
             )
-        else:
-            assert truth >= br["lo"], f"真值 {truth:.1f}s 低于夹逼下界 {br['lo']:.1f}s"
+        if br["hi"] is not None:
+            assert br["hi"] >= truth - 1e-9, (
+                f"夹逼上界 {br['hi']:.1f}s 低于真值 {truth:.1f}s ⇒ 上界不是保守的"
+            )
+        assert br["status"] != Q_NAIVE, "有 50% 删失样本时不得退化成无删失口径"
 
     def test_bracket_lower_bound_is_never_optimistic(self):
         """下界必须是"至少这么久"⇒ 绝不能高于真值（否则会给出偏小的超时建议）。"""
