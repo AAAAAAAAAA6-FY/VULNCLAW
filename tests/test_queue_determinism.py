@@ -230,17 +230,23 @@ class TestQueueDeterminism:
             "bandit.py 里找不到 betavariate ⇒ P2-9『非确定性来自 Thompson 采样』结论失效")
 
     def test_nondeterminism_comes_from_bandit_thompson(self):
-        """非确定性的真实来源：bandit 的 `random.betavariate`（固定 seed 确定性证明）。
+        """非确定性的真实来源：bandit 的 Beta 采样（用**显式 seed** 做确定性证明）。
 
-        不写"跑两次看是否不同"（那会 flaky）；用两个**固定 seed**，
-        断言两者给出**不同**的出队序 —— 既证明随机源确实能改变结果，
-        又保证用例本身 100% 可复现。
+        2026-10-26 更新：原用例靠 `random.seed(seed)` 影响全局 random 来制造差异。
+        但本轮修复后 bandit **不再使用全局 random**（那是实测出来的最大单一抖动源，
+        见 docs/reports/RUN_TO_RUN_VARIANCE.md：vulns 极差 15 / 波动 17.4%）——
+        改为按 (key, hits, fails) 派生确定性子种子，同命中史必然同决策。
+
+        本用例的**意图不变**（证明"随机源确实能改变出队序"且"同 seed 可复现"），
+        改法换成构造函数的 `seed=` 注入点：
+          · 同 seed ⇒ 同 p ⇒ 同出队序（可复现）
+          · 不同 seed ⇒ 不同 p ⇒ 不同出队序（证明它真的在影响调度）
+        不写"跑两次看是否不同"（那会 flaky）。
         """
         from vulnclaw.ai.v100.bandit import ContextualBandit, key_from_task
 
         async def order_with_seed(seed):
-            random.seed(seed)
-            b = ContextualBandit(influence=2)
+            b = ContextualBandit(influence=2, seed=seed)
             for t in self._tasks():
                 b.record(key_from_task(t), hit=False)   # hits=0,fails>=1 ⇒ 走 Thompson
             _, order = await self._drain(b)
@@ -253,6 +259,26 @@ class TestQueueDeterminism:
         assert o1 != o2, (
             "不同 seed 应给出不同出队序 —— 若相等，说明测试数据没触发 Thompson 采样，"
             "该断言失去证明力")
+
+    def test_bandit_is_deterministic_without_explicit_seed(self):
+        """**本轮修复的核心**：不传 seed 时，同命中史必须给出同决策。
+
+        这正是 RUN_TO_RUN_VARIANCE 实验定位的病灶：bandit 原先吃**全局** random，
+        导致同目标三轮扫出三个候选优先级集合（vulns 极差 15、发现集波动 17.4%）。
+        现在改为按 (key, hits, fails) 派生确定性子种子 ⇒ 生产扫描默认可复现。
+        """
+        from vulnclaw.ai.v100.bandit import ContextualBandit, key_from_task
+
+        def _fresh():
+            b = ContextualBandit(influence=2)   # 不传 seed
+            for t in self._tasks():
+                b.record(key_from_task(t), hit=False)
+            return b
+
+        a, c = _fresh(), _fresh()
+        va = [a.adjust(5, key_from_task(t)) for t in self._tasks()]
+        vc = [c.adjust(5, key_from_task(t)) for t in self._tasks()]
+        assert va == vc, "未传 seed 时同命中史竟给出不同决策（可复现性回归）"
 
     def test_bandit_strategy_snapshot_recorded(self):
         """有 bandit 时策略快照必须带 state 指纹（回放要判断"策略是否同一份"）。"""

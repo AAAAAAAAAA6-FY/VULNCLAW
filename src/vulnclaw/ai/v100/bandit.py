@@ -30,6 +30,7 @@ import os
 import random
 import threading
 import time
+import hashlib
 from pathlib import Path
 
 from vulnclaw.core.logger import logger
@@ -88,7 +89,7 @@ class ContextualBandit:
     """上下文多臂老虎机：按组合命中史调整任务优先级（线程安全）。"""
 
     def __init__(self, influence: int = 2, feed_dir: str = "", enabled: bool = True,
-                 state_path: str = ""):
+                 state_path: str = "", seed: int | None = None):
         self._influence = max(1, int(influence))
         self._feed_dir = str(feed_dir or "")
         self.enabled = enabled
@@ -97,6 +98,23 @@ class ContextualBandit:
         self._policy_combos: dict[str, str] = {}  # key -> boost|penalty|hold
         self._policy_influence: int = self._influence
         self._lock = threading.Lock()
+        # 2026-10-26 可复现性修复（RUN_TO_RUN_VARIANCE 实验定位的最大抖动源）：
+        # 原实现用 **stdlib 全局 random**（`random.betavariate`，无独立实例、无 seed）。
+        # 实测后果：同一目标、同一 profile、同一 commit 连扫三轮，候选优先级每轮不同
+        # （20/17 项优先级不同）⇒ 出队序不同 ⇒ 预算收紧时保留的候选不同 ⇒
+        # **vulns 极差 15、pending 极差 89、发现集波动 17.4%**。
+        #
+        # 修法：改为**实例私有**的 `random.Random`。
+        #   · `seed=None`（默认）⇒ 用**确定性派生 seed**：由 (influence, 排序后的 stats) 哈希得到。
+        #     ⇒ 同一份命中史必然采到同一个 p ⇒ **同输入同输出**（可复现）。
+        #   · `seed=<int>` ⇒ 显式 seed（实验/回放用）。
+        #   · 全局 random 不再被本模块污染（也避免与其它模块的随机需求互相干扰）。
+        self._seed = seed
+        self._rng = random.Random(seed if seed is not None else 0)
+        self._reseed_counter = 0
+        #: Beta 采样注入点（默认 None ⇒ 走确定性派生）。测试用它精确控制 p，
+        #: 不必 monkeypatch 全局 random。签名：`(a: float, b: float) -> float`。
+        self._sampler = None
         if self._state_path:
             self.load_state()
 
@@ -153,9 +171,40 @@ class ContextualBandit:
         with self._lock:
             st = self._stats[key]
             hits, fails = int(st.get("hits", 0)), int(st.get("fails", 0))
-        p = random.betavariate(hits + 1, fails + 1)
+        # 2026-10-26 可复现性：用**实例私有 RNG**，且每次按 (key, hits, fails)
+        # 重新派生一个确定性子种子 ⇒ 同一个 (key, 命中史) 永远采到同一个 p。
+        # 这与"每轮不同"的旧行为是**有意的行为变更**：可复现性优先于探索随机性
+        # （探索随机性应由显式 seed 的 A/B 实验提供，而不是默认污染生产扫描）。
+        #
+        # `self._sampler` 是**注入点**（默认 None ⇒ 走确定性派生）：测试可以替换它
+        # 来精确控制 p，而不必去 monkeypatch 全局 random（那既污染其它模块，
+        # 也无法验证"不碰全局"这条纪律）。
+        if self._sampler is not None:
+            p = self._sampler(hits + 1, fails + 1)
+        else:
+            p = self._deterministic_beta(key, hits, fails)
         offset = round((p - 0.5) * 2.0 * self._influence)
         return max(1, min(10, int(base) + offset))
+
+    def _deterministic_beta(self, key: str, hits: int, fails: int) -> float:
+        """按 (key, hits, fails) 派生确定性 Beta 样本。
+
+        做法：把三元组序列化后取 sha256 前 8 字节作 seed，喂给实例私有的
+        `random.Random`。同一个输入永远得到同一个输出；不同 key / 不同命中史
+        得到不同样本（保留 Thompson 采样的"按证据分化"语义）。
+
+        **显式 `seed=` 的作用域**：构造时传了 `seed` 时，它作为**全局前缀**混入
+        派生材料（`seed|key|hits|fails`）⇒ 同 seed 仍可复现、不同 seed 给出不同
+        决策（实验/回放用）；`seed=None`（生产默认）时材料里没有这一项，
+        行为与"按命中史确定性派生"完全一致。
+        """
+        material = "%s|%d|%d" % (str(key), int(hits), int(fails))
+        if self._seed is not None:
+            material = "%d|%s" % (int(self._seed), material)
+        digest = hashlib.sha256(material.encode("utf-8", "replace")).digest()
+        sub_seed = int.from_bytes(digest[:8], "big")
+        rng = random.Random(sub_seed)
+        return rng.betavariate(hits + 1, fails + 1)
 
     # ---------- 回注 ----------
     def record(self, key: str, hit: bool) -> None:

@@ -139,12 +139,12 @@ def test_load_policy_returns_true_and_missing_key_falls_back(monkeypatch, tmp_pa
     # 命中组合走了策略，不调用 betavariate
     def boom(*a):
         raise AssertionError("策略命中时不应调用 betavariate")
-    monkeypatch.setattr(random, "betavariate", boom)
+    b._sampler = boom   # 注入点：策略命中时不得被调用
     assert b.adjust(6, "t|p|sqli") == 8
     # 未命中组合回退 Thompson，调用 betavariate
     b.record("t|p|xss", hit=True)
     calls = []
-    monkeypatch.setattr(random, "betavariate", lambda a, s: (calls.append(1) or 0.9))
+    b._sampler = lambda a, s: (calls.append(1) or 0.9)
     assert b.adjust(5, "t|p|xss") == 7
     assert calls
 
@@ -155,7 +155,7 @@ def test_no_policy_zero_behavior_regression(monkeypatch):
     k = bandit_key("t", "p", "sqli")
     b.record(k, hit=True)
     calls = []
-    monkeypatch.setattr(random, "betavariate", lambda a, s: (calls.append((a, s)) or 0.9))
+    b._sampler = lambda a, s: (calls.append((a, s)) or 0.9)
     assert b.adjust(5, k) == 7  # (0.9-0.5)*2*2=1.6 -> round 2
     assert calls
 

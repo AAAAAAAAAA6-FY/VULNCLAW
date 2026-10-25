@@ -76,7 +76,7 @@ def test_positive_hits_raise_priority(monkeypatch):
     k = bandit_key("t", "p", _E)
     for _ in range(3):
         b.record(k, hit=True)
-    monkeypatch.setattr(random, "betavariate", lambda a, s: 0.9)
+    b._sampler = lambda a, s: 0.9   # 注入点（2026-10-26：不再 monkeypatch 全局 random）
     assert b.adjust(6, k) == 8  # (0.9-0.5)*2*2=1.6 -> round 2
 
 
@@ -85,7 +85,7 @@ def test_fails_lower_priority(monkeypatch):
     k = bandit_key("t", "p", _E)
     for _ in range(5):
         b.record(k, hit=False)
-    monkeypatch.setattr(random, "betavariate", lambda a, s: 0.1)
+    b._sampler = lambda a, s: 0.1   # 注入点
     assert b.adjust(6, k) == 4  # (0.1-0.5)*2*2=-1.6 -> round -2
 
 
@@ -93,7 +93,7 @@ def test_clamp_upper(monkeypatch):
     b = _b(influence=4)
     k = bandit_key("t", "p", _E)
     b.record(k, hit=True)
-    monkeypatch.setattr(random, "betavariate", lambda a, s: 0.95)
+    b._sampler = lambda a, s: 0.95  # 注入点
     assert b.adjust(9, k) == 10  # clamp 到 10
 
 
@@ -140,7 +140,7 @@ async def test_queue_with_bandit_adjusts_on_add(monkeypatch):
     k = bandit_key("http://t/x", "id", "xss")
     for _ in range(3):
         b.record(k, hit=True)
-    monkeypatch.setattr(random, "betavariate", lambda a, s: 0.9)
+    b._sampler = lambda a, s: 0.9   # 注入点（2026-10-26：不再 monkeypatch 全局 random）
     q = SmartTaskQueue(max_size=100, bandit=b)
     low_tid = await q.add_task({"target": "http://t/y", "param": "q"}, 7)   # 无样本 key
     high_tid = await q.add_task({"target": "http://t/x", "param": "id", "engines": ["xss"]}, 6)
