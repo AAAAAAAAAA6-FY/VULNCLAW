@@ -1812,6 +1812,16 @@ class V100Orchestrator(FindingEvidenceMixin):
             finding.setdefault("source", source)
         # 2026-09-20：入库前统一还原"注入后的 URL"（收口点，详见 _restore_finding_url）
         self._restore_finding_url(finding)
+        # 2026-10-25 P0-4：给 finding 加 **Evidence 执行锚**（可复算锚）。
+        # 目的：让「这条结论由哪一版引擎代码、在哪一次请求、得到什么响应产出」可被第三方重放校验。
+        # 打在 _add_finding 这一个收口点 ⇒ 14 个 _add_finding 分支全部覆盖。
+        # 纯计算、零网络、零副作用；任一段缺失如实留空不编造。
+        try:
+            from vulnclaw.core.evidence_ref import build_evidence_ref
+            finding["evidence_ref"] = build_evidence_ref(
+                finding, observed_at=time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()))
+        except Exception:  # noqa: BLE001 - 锚算不出来不得影响入库
+            pass
         try:
             ledger_emit("landed", task_id=None, kind="finding",
                         engine=finding.get("engine") or finding.get("source"),
@@ -1820,7 +1830,9 @@ class V100Orchestrator(FindingEvidenceMixin):
                         source=str(finding.get("source") or ""),
                         detail={"severity": finding.get("severity"),
                                 "original_severity": finding.get("original_severity"),
-                                "type": str(finding.get("type") or "")[:80]})
+                                "type": str(finding.get("type") or "")[:80],
+                                # P0-4：证据锚进账本，报告丢了也能从账本重放校验
+                                "evidence_ref": finding.get("evidence_ref")})
         except Exception:  # noqa: BLE001 - 账本不得拖垮主流程
             pass
         # 第2点：已知负样本端点拦截（2026-09-06）。命中 negative_endpoints 的 url

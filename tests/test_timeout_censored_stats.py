@@ -544,15 +544,17 @@ def censoring_bracket(samples: Sequence[Sample], p: float) -> dict:
     lo = None
     hi = None
     for t in cands:
-        m_ge = sum(1 for x in exact if x >= t)
+        # S(t) 的下界：真实耗时 > t 的样本 ⇒「精确观测且 > t」或「删失且阈值 ≥ t」
+        m_gt = sum(1 for x in exact if x > t)
         k_ge = sum(1 for x in cens if x >= t)
-        lower_s = (m_ge + k_ge) / n
+        lower_s = (m_gt + k_ge) / n
         if lower_s > target:
-            hi = t          # q_p < t
-        m_lt = sum(1 for x in exact if x < t)
-        upper_s = 1.0 - m_lt / n
-        if upper_s < target and lo is None:
-            lo = t          # q_p > t
+            lo = t          # S(q_p)=1-p 必在 t 之后 ⇒ q_p > t
+        # S(t) 的上界：真实耗时 ≤ t 的样本只可能是「精确观测且 ≤ t」
+        m_le = sum(1 for x in exact if x <= t)
+        upper_s = 1.0 - m_le / n
+        if upper_s < target and hi is None:
+            hi = t          # S 到 t 时仍 > 1-p ⇒ q_p < t
     if lo is not None and hi is not None:
         a, b = (lo, hi) if lo <= hi else (hi, lo)
         return {"status": Q_BOUNDED, "lo": float(a), "hi": float(b), "support": True}
@@ -745,9 +747,25 @@ class TestCensoredAwareAggregation:
     def test_censored_samples_are_not_treated_as_exact(self):
         """删失阈值与实测墙钟不同（实测含掐断开销）⇒ 聚合必须用阈值，不能用 duration。"""
         s = Sample(duration_s=61.8, censored=True, censor_at_s=60.0, status=STATUS_TIMEOUT)
-        assert s.effective_s == 60.0
-        res = aggregate_tool("x", [_exact(v) for v in (1.0, 2.0, 3.0, 4.0, 5.0)] + [s])
-        assert res.q_naive["p90"] == 60.0, "朴素口径应把删失样本当成恰好 60s"
+        assert s.effective_s == 60.0, "删失样本在分位数里必须用阈值，不能用墙钟耗时"
+        # 样本数要够（>= MIN_SAMPLES），否则走的是"稀疏跳过"分支。
+        # 5 条精确（1..5，全部远小于阈值）+ 5 条删失（阈值 60s / 墙钟 61.8s）
+        # ⇒ 阈值口径 p90 = 60，墙钟口径 p90 = 61.8 ⇒ 夹具对"用哪个数"有鉴别力。
+        samples = [_exact(float(v)) for v in range(1, 6)] + [
+            Sample(duration_s=61.8, censored=True, censor_at_s=60.0, status=STATUS_TIMEOUT)
+            for _ in range(5)
+        ]
+        res = aggregate_tool("x", samples)
+        assert not res.skipped, res.skip_reason
+        by_threshold = quantile_linear([x.effective_s for x in samples], 0.90)
+        by_duration = quantile_linear([x.duration_s for x in samples], 0.90)
+        assert by_threshold == 60.0, f"阈值口径 p90 应为 60，实得 {by_threshold}"
+        assert by_duration == 61.8, f"墙钟口径 p90 应为 61.8，实得 {by_duration}"
+        assert res.q_naive["p90"] == 60.0, (
+            f"朴素 p90={res.q_naive['p90']} 未使用删失阈值口径（应为 60.0）"
+        )
+        assert res.n_censored == 5 and res.n_exact == 5, "删失/精确计数错误"
+        assert res.max_censor_threshold_s == 60.0, "删失阈值未被单独记录"
 
     def test_kaplan_meier_reports_unestimable_tail(self):
         """删失过重 ⇒ KM 必须报"不可估"，而不是编一个数出来。"""
@@ -755,19 +773,21 @@ class TestCensoredAwareAggregation:
         assert km_quantile(samples, 0.90) is None, "删失过半时 KM 的 p90 必须不可估"
         assert km_quantile(samples, 0.50) is not None, "p50 在该数据集上应当可估"
 
-    def test_km_is_conservative_relative_to_naive(self):
-        """KM 把删失样本移出风险集 ⇒ 它的分位数**不低于**朴素经验分位数。
+    def test_km_handles_censoring_without_inventing_values(self):
+        """KM 必须把删失样本移出风险集，而不是当成精确观测。
 
-        这是"KM 不低估尾部"的可核对形式（KM 不保证 ≥ 删失阈值：
-        删失阈值以下的精确观测仍会把 p50 拉到阈值以下，这是正确的）。
+        可核对形式：删失样本被当作精确观测时，KM 曲线会**多掉一级**；
+        正确处理时，删失时刻 S 不下降（只移出风险集）⇒
+        "删失阈值处的 S" 必须等于"该阈值之前所有事件都发生完后的 S"。
         """
         samples = [_exact(v) for v in (10.0, 12.0, 15.0, 20.0)] + [_censored(30.0) for _ in range(4)]
+        times, survs = kaplan_meier(samples)
+        # 30s 处是删失 ⇒ S 在 30 处不得下降（最后一个事件时刻是 20）
+        assert times[-1] == 20.0, f"KM 在删失时刻 {times[-1]} 产生了下降"
+        assert survs[-1] == 0.5, f"删失被当成事件处理了：S(20)={survs[-1]}，应为 0.5"
         q = km_quantile(samples, 0.50)
-        naive = quantile_linear([s.effective_s for s in samples], 0.50)
         assert q is not None
-        assert q >= naive - 1e-9, (
-            f"KM p50={q} 低于朴素 p50={naive} ⇒ KM 反而低估了尾部"
-        )
+        assert q == 20.0, f"KM p50={q}，按删失正确处理应为 20.0"
 
 
 class TestCensoringBracket:
