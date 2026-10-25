@@ -240,3 +240,8 @@ thirdparty/ysoserial/
 thirdparty/nikto/
 thirdparty/*.bak-*
 tmp*
+
+# 2026-10-25：sqlmap 运行残留目录（扫描时产生，可再生产）
+sqlmapoutput*/
+sqlmaphistory*/
+sqlmapbl*/
