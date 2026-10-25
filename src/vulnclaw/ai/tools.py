@@ -304,7 +304,10 @@ def _register_cli_tools() -> int:
 
     危险级：nmap/naabu=guarded（主动网络扫描）；sqlmap=guarded（注入利用，危险参数黑名单）。
     """
-    from vulnclaw.core.utils import get_tool_path
+    # 2026-10-25 P2-5：本函数的可用性判定统一走治理层公开入口 tool_available。
+    # 见本文件 :418-425 的既有纪律注释：「可用性判定必须走 core.tool_registry.tool_available，
+    # 不能用 utils.get_tool_path」——此前 :341 那一处未执行该纪律，属声明与执行不一致。
+    from vulnclaw.core.tool_registry import tool_available
 
     specs = [
         ("nuclei", "Nuclei 模板漏洞扫描（thirdparty/nuclei-templates 模板库）",
@@ -337,8 +340,13 @@ def _register_cli_tools() -> int:
     ]
     registered = 0
     for name, desc, builder, level, timeout, blocked in specs:
+        # 2026-10-25 P2-5：改用 tool_available 而非 get_tool_path。
+        # 二者底层都是 resolve_tool_path（行为等价），但 tool_available 是**治理层
+        # 唯一公开的可用性判定**（内部 try/except 兜底、docstring 明确禁止 shutil.which）。
+        # AI 层直接调底层函数会让「治理层口径」与「AI 看到的工具状态」产生分歧，
+        # 也是 TOOL 文档所说「声明≠接线」的一处细形态。
         try:
-            if not get_tool_path(name):
+            if not tool_available(name):
                 continue
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             continue
