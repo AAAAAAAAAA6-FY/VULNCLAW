@@ -1227,6 +1227,38 @@ async def _run_symbolic_line(self) -> int:
 
 
 
+def _endpoint_norm_key(url) -> str:
+    """端点的**形态归一键**：小写 host + 去尾斜杠的 path（query 原样保留）。
+
+    为什么需要它（2026-10-26，RUN_TO_RUN_VARIANCE 追因）：
+    爬虫对同一资源会产出 `/upload` 与 `/upload/` 两种拼写（实测靶场上两者
+    返回逐字节相同的正文），而 `core/utils.endpoint_url` 对 str 原样返回、
+    下游 `seen` 按 (url, param) 精确去重 ⇒ 两种拼写被当成两个候选。
+    轮间爬虫发现顺序不同 ⇒ 入选拼写不同 ⇒ 任务集与最终 finding 集抖动。
+
+    只归一**确实等价**的部分：
+      · host 大小写（DNS 语义上等价）；
+      · path 尾斜杠（`/a` 与 `/a/` 在同一 host 下通常同资源；本靶场实测同内容）。
+    **不归一** query（`?id=1` 与 `?id=2` 是不同资源，绝不能合并）。
+    取不到 URL 时返回 ""（调用方据此跳过归一，不丢弃该候选）。
+    """
+    s = str(url or "").strip()
+    if not s:
+        return ""
+    try:
+        from urllib.parse import urlsplit
+        parts = urlsplit(s)
+        host = (parts.netloc or "").lower()
+        path = parts.path or ""
+        if len(path) > 1 and path.endswith("/"):
+            path = path.rstrip("/") or "/"
+        if not host and not path:
+            return ""
+        return "%s|%s|%s" % (host, path, parts.query or "")
+    except Exception:  # noqa: BLE001 - 解析失败按"不归一"处理（宁可不合并，不可错合并）
+        return ""
+
+
 def _collect_idor_candidates(brief, target: str = ""):
     """收集带 ID 类参数的候选端点 (url, param, value)。只使用真实观测端点（证据优先，宁缺毋滥）。"""
     from vulnclaw.engines.auth_engines import IDOREngine
@@ -1249,6 +1281,24 @@ def _collect_idor_candidates(brief, target: str = ""):
     cands = cap(cands, 400)
     if target and str(target).startswith(("http://", "https://")):
         cands.insert(0, str(target))
+    # 2026-10-26 端点形态归一（RUN_TO_RUN_VARIANCE 追因定位的剩余抖动源之一）：
+    # 实测靶场上 `/upload` 与 `/upload/` 返回**逐字节相同**的 158 字节正文 ——
+    # 同一资源被爬虫以两种拼写各发现一次。而 `core/utils.endpoint_url` 对 str
+    # **原样返回**（不归一）⇒ 下游 `seen` 按 (url, param) 去重时把它们当两个候选
+    # ⇒ 轮间因爬虫发现顺序不同，入选的拼写形态就不同（实测 3 轮差异：
+    # `/upload/` `/uploads/` 时有时无、`/files|id` 的 engine 归属在 空/xss 间漂）。
+    # 修法：按「去尾斜杠 + 小写 host」归一后**首次出现的形态**保留，
+    # 后续同归一键的拼写变体丢弃（保序，不影响既有顺序语义）。
+    _norm_seen: set = set()
+    _normed: list = []
+    for u in cands:
+        _k = _endpoint_norm_key(u)
+        if _k and _k in _norm_seen:
+            continue
+        if _k:
+            _norm_seen.add(_k)
+        _normed.append(u)
+    cands = _normed
     for u in cands:
         for param, value in _id._extract_id_params(u):
             key = (u, param)
