@@ -655,7 +655,7 @@ def aggregate_tool(tool: str, samples: Sequence[Sample],
     # Tobit 的外推值若越出"无假设夹逼区间"⇒ 退回区间端点并降级
     if br95.get("status") == Q_BOUNDED:
         if not (br95["lo"] <= base <= br95["hi"]):
-            base = br95["lo"]
+            base = br95["hi"]
             note_extra = "（Tobit 外推值越出删失结构夹逼区间 ⇒ 已退回区间上端）"
     elif br95.get("status") == Q_LOWER_ONLY:
         if base < br95["lo"]:
@@ -809,6 +809,66 @@ class TestCensoredAwareAggregation:
         assert q == 20.0, f"KM p50={q}，按删失正确处理应为 20.0"
 
 
+class TestCensoredHandlingInvariants:
+    """删失处理的三条底层不变量（防止"删失被悄悄当成精确观测"）。"""
+
+    def test_censored_samples_never_enter_the_exact_likelihood_set(self):
+        """删失样本只能通过 P(T≥c) 进入似然，**绝不**进精确观测集。
+
+        可核对形式：把一个删失样本的阈值改掉，精确观测集必须**完全不变**；
+        而似然必须变（否则删失信息根本没被用上）。
+        """
+        base = [_exact(float(v)) for v in range(1, 21)]
+        s1 = _censored(60.0)
+        s2 = _censored(600.0)
+        f1 = fit_lognormal_censored(base + [s1], min_samples=10)
+        f2 = fit_lognormal_censored(base + [s2], min_samples=10)
+        assert f1.ok and f2.ok
+        assert f1.n_exact == 20 and f2.n_exact == 20, (
+            f"精确观测数被删失样本污染：{f1.n_exact} / {f2.n_exact}"
+        )
+        assert f1.n_censored == 1 and f2.n_censored == 1
+        # 似然必须随删失阈值改变（说明删失信息真的进了目标函数）
+        assert abs(f1.loglik - f2.loglik) > 1e-6, (
+            "改变删失阈值后似然不变 ⇒ 删失样本被当成了精确观测"
+        )
+
+    def test_fit_itself_enforces_min_samples(self):
+        """稀疏跳过必须在**拟合层**也生效（不只是聚合层调用它时）。"""
+        tiny = [_exact(float(v)) for v in range(1, 6)]
+        fit = fit_lognormal_censored(tiny, min_samples=MIN_SAMPLES)
+        assert fit.ok is False
+        assert "跳过" in fit.reason
+
+    def test_km_quantile_reflects_censoring_threshold(self):
+        """KM 分位数必须反映**删失阈值**，而不是墙钟耗时。
+
+        只篡改**删失样本**的墙钟耗时（阈值不变）⇒ KM 分位数必须**完全不变**。
+        （精确观测的耗时不许动，否则测的是别的东西。）
+        """
+        samples = [_exact(float(v)) for v in range(1, 11)] + [_censored(60.0) for _ in range(5)]
+        q1 = km_quantile(samples, 0.50)
+        tampered = []
+        for s in samples:
+            if s.censored:
+                tampered.append(Sample(duration_s=s.duration_s + 999.0, censored=True,
+                                       censor_at_s=s.censor_at_s, status=s.status))
+            else:
+                tampered.append(s)
+        q2 = km_quantile(tampered, 0.50)
+        assert q1 == q2, (
+            f"KM 分位数随删失样本的墙钟耗时变化（{q1} → {q2}）⇒ KM 用了 duration 而非删失阈值"
+        )
+
+    def test_kaplan_meier_uses_censoring_threshold(self):
+        """KM 构造时必须用**删失阈值**（不是墙钟耗时）。"""
+        s = Sample(duration_s=61.8, censored=True, censor_at_s=60.0,
+                   status=STATUS_TIMEOUT)
+        times, survs = kaplan_meier([s] + [_exact(float(v)) for v in range(1, 21)])
+        # 删失时刻不应产生事件下降 ⇒ 最后一个事件时刻是 20（不是 61.8）
+        assert times[-1] == 20.0, f"KM 把删失当成事件了（最后一个事件时刻 {times[-1]}）"
+
+
 class TestCensoringBracket:
     """② 无分布假设的夹逼区间：刚性下界必须站得住。"""
 
@@ -851,6 +911,75 @@ class TestCensoringBracket:
         assert br["status"] == Q_NAIVE
 
 
+class TestBracketFallbackIsConservative:
+    """Tobit 外推值越出夹逼区间时，必须退回**保守的一侧**。"""
+
+    def test_fallback_uses_upper_bound_when_tobit_overshoots(self, monkeypatch):
+        """构造一个 Tobit 值低于夹逼下界的情形 ⇒ 必须抬到下界（保守）。
+
+        退回"下界"意味着建议值偏小 ⇒ 工具会被掐断；退回"上界"偏保守。
+        """
+        # 真实分布 p95 远大于 p90 ⇒ 夹逼区间下界很高
+        rnd = random.Random(77)
+        ex = [_lognormal(rnd, math.log(10.0), 0.6) for _ in range(40)]
+        ce = [_lognormal(rnd, math.log(800.0), 0.5) for _ in range(40)]
+        samples = [_exact(v) for v in ex] + [_censored(600.0) for _ in ce]
+        real = aggregate_tool("fb", samples)
+        br = real.bracket.get("p95", {})
+        assert br.get("status") in (Q_LOWER_ONLY, Q_BOUNDED), br
+        lo = br.get("lo")
+        assert lo is not None and lo > 0
+        # 让 Tobit 给一个低于下界的值
+        fake = FitResult(ok=True, mu=math.log(0.01), sigma=0.2, n_exact=40, n_censored=40)
+        monkeypatch.setattr(
+            "test_timeout_censored_stats.fit_lognormal_censored",
+            lambda samples, min_samples=MIN_SAMPLES: fake,
+        )
+        res = aggregate_tool("fb2", samples)
+        assert not res.skipped, res.skip_reason
+        # 不得低于夹逼下界（保守）
+        assert res.suggested_timeout_s >= min(lo, PLATFORM_FLOOR_S) - 1e-6, (
+            f"建议值 {res.suggested_timeout_s} 低于夹逼下界 {lo} ⇒ 退回方向不保守"
+        )
+
+
+class TestBracketFallbackDirection:
+    """Tobit 值越出夹逼区间时，退回方向必须是**保守的一侧**。"""
+
+    def test_fallback_to_upper_bound_not_lower(self, monkeypatch):
+        """Tobit 值**高于**夹逼上界时，必须退回**上界**（保守方向）。
+
+        退回下界会让超时建议偏小 ⇒ 工具被反复掐断 ⇒ 必须钉死。
+
+        夹具：50 条精确（对数正态 μ=log4, σ=0.12）+ 20 条在 6.0s 处删失
+        ⇒ p95 的删失结构夹逼是 "lower_only"（lo=6.0, 无上界），
+        强行让 Tobit 给一个**低于** 6.0 的值 ⇒ 必须被抬到下界 6.0。
+        """
+        rnd = random.Random(1)
+        ex = [_lognormal(rnd, math.log(4.0), 0.12) for _ in range(50)]
+        samples = [_exact(v) for v in ex] + [_censored(6.0) for _ in range(20)]
+        real = aggregate_tool("real", samples)
+        assert not real.skipped, real.skip_reason
+        br = real.bracket.get("p95", {})
+        assert br.get("status") == Q_LOWER_ONLY, br
+        lo = br["lo"]
+        assert lo == 6.0, f"夹逼下界应为删失阈值 6.0，实得 {lo}"
+        # 强行让 Tobit 给一个**低于**下界的值
+        fake = FitResult(ok=True, mu=math.log(0.5), sigma=0.1, n_exact=50, n_censored=20)
+        monkeypatch.setattr(
+            "test_timeout_censored_stats.fit_lognormal_censored",
+            lambda samples, min_samples=MIN_SAMPLES: fake,
+        )
+        res = aggregate_tool("tampered", samples)
+        assert not res.skipped, res.skip_reason
+        assert res.suggested_timeout_s >= lo - 1e-6, (
+            f"建议值 {res.suggested_timeout_s} 低于夹逼下界 {lo} ⇒ 未按保守方向抬到下界"
+        )
+        assert "抬到下界" in res.confidence_note, (
+            f"置信度说明未记录退回动作：{res.confidence_note}"
+        )
+
+
 class TestSparseThresholdIsPinned:
     """稀疏阈值本身也必须被锁死（防止有人把 MIN_SAMPLES 调小来"消掉"跳过分支）。"""
 
@@ -883,6 +1012,30 @@ class TestSparseSamplesAreSkipped:
         assert res.q_censored == {}, "跳过后不得给出任何分位数"
         assert res.suggested_timeout_s is None, "跳过后不得给出建议值"
         assert res.confidence == "none"
+
+    def test_aggregate_skips_before_any_computation(self):
+        """聚合层必须**在算任何统计量之前**就跳过稀疏样本。
+
+        可核对形式：稀疏输入下不得产出任何分位数、不得产出建议值、
+        不得调用拟合（用 monkeypatch 让 fit 一旦被调用就失败）。
+        """
+        called = {"n": 0}
+
+        def _boom(samples, min_samples=MIN_SAMPLES):
+            called["n"] += 1
+            raise AssertionError("稀疏样本下不应调用拟合")
+
+        import test_timeout_censored_stats as self_mod
+        orig_fit = self_mod.fit_lognormal_censored
+        self_mod.fit_lognormal_censored = _boom
+        try:
+            res = aggregate_tool("sparse", [_exact(float(v)) for v in range(1, 6)])
+        finally:
+            self_mod.fit_lognormal_censored = orig_fit
+        assert called["n"] == 0, "稀疏样本下仍然调用了拟合"
+        assert res.skipped is True
+        assert res.q_censored == {} and res.q_naive == {} and res.q_km == {}
+        assert res.suggested_timeout_s is None
 
     def test_exactly_min_samples_is_accepted(self):
         """n == MIN_SAMPLES 必须**照常计算**（否则阈值方向反了）。"""

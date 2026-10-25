@@ -220,18 +220,93 @@ def _blob_hash(path: str) -> str:
         return "missing"
 
 
+
+
+class GitCommandError(RuntimeError):
+    """git 命令失败的显式异常（P2-8，2026-10-25）。
+
+    为什么要有这个：`_git_run` 原来对「git 非零退出」返回 None，
+    而调用方一律 `or ""` ⇒ **git 失败与「git 成功但没变更」逐字相同**。
+    失败静默消失、无人知道 —— CT-4「失败被降级为『空』」家族。
+    """
+
+    def __init__(self, message: str, cmd=None, returncode=None,
+                 stderr: str = "", repo_path: str = ""):
+        super().__init__(message)
+        self.cmd = list(cmd or [])
+        self.returncode = returncode
+        self.stderr = str(stderr or "")
+        self.repo_path = str(repo_path or "")
+
+
+#: 本进程内发生的 git 失败（P2-8）—— 显式留痕，供报告/账本消费。
+#: 用模块级列表而不是全局单例账本：静态审计的账本是局部实例，
+#: 而 git 失败可能发生在 collect_candidates 阶段（账本建立之前）。
+_GIT_FAILURES = []
+
+
+def _note_git_failure(exc, repo_path: str, phase: str = "") -> None:
+    """把一次 git 失败**显式留痕**（P2-8）—— 失败不许隐形。
+
+    落点：模块级 _GIT_FAILURES（报告/账本可消费）+ logger 警告。
+    这样「git 失败」在最终产物里与「审计没发现问题」**分得开**。
+    """
+    rec = {
+        "phase": str(phase or "unknown"),
+        "repo_path": str(repo_path or ""),
+        "cmd": list(getattr(exc, "cmd", []) or []),
+        "returncode": getattr(exc, "returncode", None),
+        "stderr": str(getattr(exc, "stderr", "") or "")[:300],
+        "error": str(exc),
+    }
+    try:
+        _GIT_FAILURES.append(rec)
+    except Exception:  # noqa: BLE001 - 留痕失败也不能吞掉异常本体
+        pass
+    logger.warning("[static_audit] git 失败（%s）: %s", rec["phase"], rec["error"])
+
+
+def git_failures():
+    """本进程内记录的全部 git 失败（P2-8，供报告/账本消费）。"""
+    return list(_GIT_FAILURES)
+
 def _git_run(repo_path: str, *args: str) -> Optional[str]:
     try:
         p = subprocess.run(["git"] + list(args), cwd=repo_path, capture_output=True,
                            text=True, timeout=20)
-        return p.stdout if p.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GitCommandError(
+            "git " + " ".join(args) + " 执行异常: " + str(exc),
+            cmd=["git"] + list(args), returncode=None, stderr=str(exc),
+            repo_path=repo_path) from exc
+    if p.returncode != 0:
+        _exc = GitCommandError(
+            "git " + " ".join(args) + " 失败（rc=" + str(p.returncode) + "）: "
+            + (p.stderr or "").strip()[:300],
+            cmd=["git"] + list(args), returncode=p.returncode,
+            stderr=(p.stderr or ""), repo_path=repo_path)
+        # 2026-10-25 P2-8：留痕放在 _git_run **内部** ——
+        # 放在调用方的话，任何新增调用点漏了处理就会再次静默（声明≠接线的老问题）。
+        try:
+            _note_git_failure(_exc, repo_path, phase="git_run")
+        except Exception:  # noqa: BLE001 - 留痕失败不得掩盖原始失败
+            pass
+        raise _exc
+    return p.stdout
 
 
 def _changed_line_ranges(repo_path: str, rel_path: str) -> List[tuple]:
-    """解析 git diff -U0 的 @@ 头，返回变更行区间（用于符号裁剪）。"""
-    out = _git_run(repo_path, "diff", "-U0", "--", rel_path)
+    """解析 git diff -U0 的 @@ 头，返回变更行区间（用于符号裁剪）。
+
+    2026-10-25 P2-8：git 失败**显式化** —— 不再静默当成「无变更」。
+    失败时记 ledger 事件并返回空（符号裁剪退化为不裁剪 = 保守安全），
+    但**失败这件事本身留痕**，不会被当成「diff 为空」。
+    """
+    try:
+        out = _git_run(repo_path, "diff", "-U0", "--", rel_path)
+    except GitCommandError as exc:
+        _note_git_failure(exc, repo_path, phase="changed_line_ranges")
+        return []
     if not out:
         return []
     ranges = []
@@ -252,12 +327,18 @@ def collect_candidates(repo_path: str, config: Optional[StaticAuditConfig] = Non
         names = list(changed_only_files)
     elif cfg.diff_only:
         src = set()
-        for frag in (_git_run(repo_path, "diff", "--name-only") or "").splitlines():
-            src.add(frag)
-        for frag in (_git_run(repo_path, "diff", "--cached", "--name-only") or "").splitlines():
-            src.add(frag)
-        for frag in (_git_run(repo_path, "ls-files", "--others", "--exclude-standard") or "").splitlines():
-            src.add(frag)
+        # 2026-10-25 P2-8：每条 git 查询单独处理失败 —— 失败记事件、不静默。
+        for _args in (("diff", "--name-only"),
+                      ("diff", "--cached", "--name-only"),
+                      ("ls-files", "--others", "--exclude-standard")):
+            try:
+                out = _git_run(repo_path, *_args)
+            except GitCommandError as exc:
+                _note_git_failure(exc, repo_path, phase="collect_candidates")
+                continue
+            for frag in (out or "").splitlines():
+                if frag:
+                    src.add(frag)
         if src:
             # 2026-10-18：git 结果必须先过「该 repo 下真实存在」校验再采用。
             # 为什么（实测红）：repo_path 常常只是 git **外层仓库**里的一个子目录

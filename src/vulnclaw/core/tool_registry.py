@@ -15,8 +15,10 @@ import subprocess
 import os
 import shutil
 import sys
+import threading
 import time
 import yaml
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -405,6 +407,239 @@ def reap_orphan_tools() -> int:
 _JOB_HANDLE = None  # 保持句柄存活到进程结束（句柄关闭 = 触发 kill-on-close）
 
 
+class _ChildJobHandle:
+    """一个子进程 Job Object 的句柄包装（Windows 专用）。
+
+    职责边界（刻意做窄）：
+      * `assign(pid)`：把指定 pid 放进本组。**必须在子进程存活期间调用**。
+      * `close()`：关闭句柄 ⇒ 组内成员（含 reparent 后的孙进程）全部被杀。
+      * `detach()`：放弃该组但**不杀组内进程**（工具正常结束时用 —— 工具自己
+        spawn 的常驻孙进程不该被连带杀掉）。
+    """
+
+    def __init__(self, handle: Any, k32: Any):
+        self._handle = handle
+        self._k32 = k32
+        self._closed = False
+
+    def assign(self, pid: int) -> bool:
+        """把 pid 加入本组；失败返回 False（调用方静默降级）。"""
+        if self._closed or not pid:
+            return False
+        try:
+            import ctypes
+
+            k32 = self._k32
+            k32.OpenProcess.restype = ctypes.c_void_p
+            k32.OpenProcess.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint]
+            k32.AssignProcessToJobObject.restype = ctypes.c_int
+            k32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            h = k32.OpenProcess(0x1F0FFF, False, int(pid))  # PROCESS_ALL_ACCESS
+            if not h:
+                return False
+            try:
+                return bool(k32.AssignProcessToJobObject(self._handle, h))
+            finally:
+                k32.CloseHandle(h)
+        except Exception as exc:  # noqa: BLE001 - 入组失败不影响工具执行
+            logger.debug(f"[JobObject] 子进程入组失败（退回进程树清理）: {exc}")
+            return False
+
+    def close(self) -> None:
+        """关闭句柄 ⇒ **杀掉整组**（含 reparent 后的孤儿孙进程）。"""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._k32.CloseHandle(self._handle)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def detach(self) -> None:
+        """放弃该组但**不杀组内进程**（正常收尾路径）。
+
+        ⚠️ 必须**先清掉 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 再关句柄** ——
+        该标志的语义是「最后一个句柄关闭时杀掉组内全部成员」。
+        直接关句柄会把工具自己 spawn 的**该继续活着**的常驻进程一起杀掉。
+        """
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._clear_kill_on_close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self._k32.CloseHandle(self._handle)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _clear_kill_on_close(self) -> None:
+        """清掉 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 标志（组内进程得以存活）。"""
+        import ctypes
+        from ctypes import wintypes
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [("ReadOperationCount", ctypes.c_ulonglong),
+                        ("WriteOperationCount", ctypes.c_ulonglong),
+                        ("OtherOperationCount", ctypes.c_ulonglong),
+                        ("ReadTransferCount", ctypes.c_ulonglong),
+                        ("WriteTransferCount", ctypes.c_ulonglong),
+                        ("OtherTransferCount", ctypes.c_ulonglong)]
+
+        class _BASIC_LIMIT(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+                        ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+                        ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class _EXT_LIMIT(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", _BASIC_LIMIT),
+                        ("IoInfo", _IO_COUNTERS),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        info = _EXT_LIMIT()
+        info.BasicLimitInformation.LimitFlags = 0  # 清标志
+        self._k32.SetInformationJobObject(
+            self._handle, 9, ctypes.byref(info), ctypes.sizeof(info)
+        )
+
+
+def _close_child_job(job: Optional["_ChildJobHandle"], kill: bool) -> None:
+    """收尾子进程进程组。
+
+    kill=True  → 关句柄（KILL_ON_CLOSE 生效）⇒ **整组被杀**（含 reparent 孤儿）；
+    kill=False → 先清标志再关句柄 ⇒ 组内进程**存活**（正常结束路径）。
+
+    永不 raise（收尾失败不得掩盖原始异常）。
+    """
+    if job is None:
+        return
+    try:
+        if kill:
+            job.close()
+        else:
+            job.detach()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _child_job_object() -> Optional["_ChildJobHandle"]:
+    """为一个**子进程**创建独立的 kill-on-close Job Object（Windows 进程组边界）。
+
+    2026-10-25 P0-2「取消传播 + 进程组回收」新增。为什么要"每个子进程一个 Job"：
+
+    现状（`install_kill_on_exit_job`）只把**本进程**放进一个 Job。它能兜住
+    "扫描进程被强杀"这一类整树消失的场景，但**兜不住单次工具取消**：
+
+      * 取消只发生在某个工具子进程上，而那个子进程**早已退出**、
+        它自己 spawn 的孙进程被**重新挂载**（reparent）到别的父进程
+        ⇒ 那个孙进程**不在本进程的 Job 里**（Windows 的 Job 成员关系
+        在创建时确定，不会因为父进程退出而转移）⇒ 取消后它继续在后台跑。
+      * 实测（PROBE G）：假工具 spawn 一个 `sleep(3600)` 孙进程后立刻退出，
+        取消 `_sandbox_local` 后该孙进程**仍然存活** ⇒ 孤儿泄漏。
+
+    Windows 的 Job Object 是唯一能表达"进程组"语义的原语：
+    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`（0x2000）保证**句柄一关，组内全部成员被杀**，
+    且成员关系**由创建时的父子关系继承**（子进程自动进组），reparent 无关。
+
+    实测（PROBE H / PROBE I）：句柄关闭后 reparent 出来的孙进程**确实被杀干净**；
+    且在"父进程已在别的 Job 里"的情况下嵌套入组**依然成功**（Windows 8+ 允许嵌套）。
+
+    返回 Job 句柄（调用方负责 close/detach）；任何失败返回 None
+    （绝不影响工具执行本身 —— 退回既有的 psutil 进程树清理）。
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [("ReadOperationCount", ctypes.c_ulonglong),
+                        ("WriteOperationCount", ctypes.c_ulonglong),
+                        ("OtherOperationCount", ctypes.c_ulonglong),
+                        ("ReadTransferCount", ctypes.c_ulonglong),
+                        ("WriteTransferCount", ctypes.c_ulonglong),
+                        ("OtherTransferCount", ctypes.c_ulonglong)]
+
+        class _BASIC_LIMIT(ctypes.Structure):
+            _fields_ = [("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+                        ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+                        ("LimitFlags", wintypes.DWORD),
+                        ("MinimumWorkingSetSize", ctypes.c_size_t),
+                        ("MaximumWorkingSetSize", ctypes.c_size_t),
+                        ("ActiveProcessLimit", wintypes.DWORD),
+                        ("Affinity", ctypes.c_size_t),
+                        ("PriorityClass", wintypes.DWORD),
+                        ("SchedulingClass", wintypes.DWORD)]
+
+        class _EXT_LIMIT(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", _BASIC_LIMIT),
+                        ("IoInfo", _IO_COUNTERS),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.restype = ctypes.c_void_p
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.SetInformationJobObject.restype = ctypes.c_int
+        k32.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint,
+        ]
+        k32.CloseHandle.restype = ctypes.c_int
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        h_job = k32.CreateJobObjectW(None, None)
+        if not h_job:
+            return None
+        info = _EXT_LIMIT()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not k32.SetInformationJobObject(
+            h_job, 9, ctypes.byref(info), ctypes.sizeof(info)  # 9 = ExtendedLimitInformation
+        ):
+            k32.CloseHandle(h_job)
+            return None
+        return _ChildJobHandle(h_job, k32)
+    except Exception as exc:  # noqa: BLE001 - 建组失败绝不影响工具执行
+        logger.debug(f"[JobObject] 为子进程建组失败（退回进程树清理）: {exc}")
+        return None
+
+
+def _child_creation_flags() -> int:
+    """子进程创建标志：Windows 上把工具放进**自己的进程组**。
+
+    2026-10-25 P0-2 新增。为什么需要：
+
+    既有 spawn 路径（`_sandbox_local` / `_run_passthrough`）在 Windows 上只传了
+    `CREATE_NO_WINDOW`（只管"不弹黑框"），**没有**任何"进程组"边界。后果：
+
+      * Ctrl+C（CTRL_C_EVENT）会被**广播给同一控制台的所有进程** —— 工具进程
+        连同 Python 主进程一起收到，无法区分"是谁被取消"；
+      * 想按组批量收尾（发 CTRL_BREAK / 杀整组）时**没有组可杀**。
+
+    `CREATE_NEW_PROCESS_GROUP`（0x200）让子进程成为**新进程组的首进程**：
+      * 它不再收到控制台的 Ctrl+C 广播（只收到显式发给该组的信号）；
+      * 组内进程可被整体 terminate（配合 Job Object 一起构成进程组回收）。
+
+    非 Windows 返回 0（POSIX 侧用 `start_new_session` 表达同义语义）。
+    """
+    if os.name != "nt":
+        return 0
+    try:
+        return int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200))
+    except Exception:  # noqa: BLE001
+        return 0
 def install_kill_on_exit_job() -> bool:
     """把当前进程放入"退出即杀光子进程"的 Windows Job Object（kill-on-close）。
 
@@ -664,6 +899,55 @@ def _emit_outcome_degraded(tool_name: str, outcome: str) -> None:
         pass
 
 
+#: 2026-10-25 P0-2：当前正在执行的工具名（contextvar）。
+#: 为什么用 contextvar 而不给每个函数加参数：底层执行层（`_sandbox_local`）需要知道
+#: 「是哪个工具被取消了」，但 `sandbox_run` 的签名是既有公共接口（`exploit_verify.py`
+#: 在用，且 `tests/test_tool_wiring_regressions.py` 用替身函数替换了它）
+#: ⇒ 改签名会打破既有调用点/替身。contextvar 零签名变更，且随 task 上下文自动隔离。
+_CURRENT_TOOL: ContextVar[Optional[str]] = ContextVar("vulnclaw_current_tool", default=None)
+
+
+def _current_tool_name() -> str:
+    """当前工具名（取不到就返回空串 —— 缺失比编造好）。"""
+    try:
+        return str(_CURRENT_TOOL.get() or "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _emit_tool_cancelled(tool_name: str, cmd: str = "", exc: Optional[BaseException] = None) -> None:
+    """把「工具调用被取消」落进账本（2026-10-25 P0-2「取消传播 + 进程组回收」）。
+
+    为什么必须落账（这是 P0-2 症状「扫描整轮作废」的可见性缺口）：
+    取消路径原先**只杀进程、零结构化记录** —— 实测取消一次后账本**新增 0 行**
+    ⇒ 从账本看这次工具调用像是「从没发生过」；报告与对账器都无法区分
+    「工具没跑」与「跑了但被取消」。P1-1 那份「失败即失败」管的是「怎么记失败」，
+    本条管的是「**被取消**这个终态也要出现在账本里」。
+
+    口径（刻意对齐 `scripts/ledger_reconcile.py` 的轨分流，不制造新恒等式）：
+      * `event="failed"` —— 终态事件且在 `KNOWN_EVENTS` 内 ⇒ 不触发 I6「未知事件名」报警；
+      * `task_id=None` —— 工具层拿不到任务上下文，**刻意**不给（铁律3：缺 id 就别编）。
+        对账器的 I5 口径「带 kind 标签 ⇒ 设计协议」正好覆盖这种情形（不报警）；
+      * `detail.kind="tool_cancelled"` —— 与既有的 tool_degraded / bundle 等**子步骤 kind**
+        同族，不进任务级恒等式 I1/I2/I3（工具层事件本就不对应某个任务）。
+    """
+    try:
+        from vulnclaw.core.task_ledger import ledger_emit
+        reason = "cancelled" if isinstance(exc, asyncio.CancelledError) else "exception"
+        ledger_emit(
+            "failed",
+            task_id=None,
+            tool=str(tool_name or "unknown"),
+            detail={
+                "kind": "tool_cancelled",
+                "reason": reason,
+                "cmd": str(cmd or "")[:500],
+            },
+        )
+    except Exception:  # noqa: BLE001 - 账本不得阻断工具执行
+        pass
+
+
 def classify_tool_outcome(returncode, stdout, stderr, tool_name: str = "") -> str:
     """把一次工具执行归到 ok / empty / failed 三态之一（纯函数，可单测）。
 
@@ -678,16 +962,217 @@ def classify_tool_outcome(returncode, stdout, stderr, tool_name: str = "") -> st
     return _TOOL_OUTCOME_EMPTY
 
 
-def _raw_command(name: str, args: List[str], timeout: int) -> Dict[str, Any]:
+#: 2026-10-25 P0-2：正在跑的**同步**（线程内）工具子进程注册表。
+#: 为什么需要：`_raw_command` 走 `asyncio.to_thread` ⇒ 取消协程只是让 await 立刻
+#: 返回 CancelledError，**线程里的子进程继续跑到底**（实测 PROBE F：取消 0.000s 返回，
+#: 而 sleep(3600) 的子进程 2 秒后仍存活 ⇒ 取消一次泄漏一批进程）。
+#: 把 Popen 对象登记到这里，取消线程就能真正 kill 掉它。
+_RAW_PROCS: "Dict[int, Any]" = {}
+_RAW_PROCS_LOCK = threading.Lock()
+
+
+def _register_raw_process(proc: Any) -> None:
+    """登记一个同步子进程（供取消路径回收）。"""
+    pid = getattr(proc, "pid", None)
+    if not pid:
+        return
+    try:
+        with _RAW_PROCS_LOCK:
+            _RAW_PROCS[int(pid)] = proc
+    except Exception:  # noqa: BLE001 - 登记失败不影响工具执行
+        pass
+
+
+def _unregister_raw_process(proc: Any) -> None:
+    """注销一个同步子进程（正常收尾时调用）。"""
+    pid = getattr(proc, "pid", None)
+    if not pid:
+        return
+    try:
+        with _RAW_PROCS_LOCK:
+            _RAW_PROCS.pop(int(pid), None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _kill_sync_process_tree(proc: Any) -> None:
+    """杀掉一个**同步**子进程（及其后代）—— `_raw_command` 超时/取消路径用。
+
+    与异步的 `_kill_process_tree` 同语义（先杀子孙再杀本体），但走同步 API，
+    因为调用方在线程里。清理失败**不影响异常语义**。
+    """
+    pid = getattr(proc, "pid", None)
+    if pid:
+        try:
+            import psutil
+
+            try:
+                _parent = psutil.Process(pid)
+                _kids = _parent.children(recursive=True)
+            except Exception:  # noqa: BLE001 - 进程可能已自行退出
+                _parent, _kids = None, []
+            for _k in _kids:
+                try:
+                    _k.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+            if _parent is not None:
+                try:
+                    _parent.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    psutil.wait_procs(_kids + [_parent], timeout=5)
+                except Exception:  # noqa: BLE001
+                    pass
+        except ImportError:
+            pass
+        except Exception:  # noqa: BLE001 - 清理失败不影响异常语义
+            pass
+    try:
+        proc.kill()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _cancel_active_raw_processes() -> int:
+    """杀掉所有**在跑的同步**工具子进程（取消路径调用）。返回杀掉的数量。
+
+    为什么必须有（2026-10-25 P0-2）：线程不可取消 ⇒ 取消协程时必须由**取消方**
+    主动去杀那些还活着的线程内子进程，否则它们会跑到底（PROBE F 实测残留）。
+    """
+    killed = 0
+    try:
+        with _RAW_PROCS_LOCK:
+            victims = list(_RAW_PROCS.items())
+            _RAW_PROCS.clear()
+    except Exception:  # noqa: BLE001
+        return 0
+    for _pid, _proc in victims:
+        try:
+            _kill_sync_process_tree(_proc)
+            killed += 1
+        except Exception:  # noqa: BLE001
+            continue
+    return killed
+
+
+async def _raw_command_async(name: str, args: List[str], timeout: int) -> Dict[str, Any]:
+    """`_raw_command` 的**可取消**异步封装（2026-10-25 P0-2）。
+
+    为什么需要这一层（实测 PROBE F）：`_raw_command` 是**同步**函数，原先的调用方式是
+    `await asyncio.to_thread(_raw_command, ...)`。而**线程不可取消**：
+    取消协程只会让 `await` 立刻抛 CancelledError，**线程里的子进程继续跑到底**
+    ⇒ 取消一次泄漏一批进程（PROBE F 实测：取消 0.000s 返回，sleep(3600) 的子进程
+    2 秒后仍存活）。这正是 P0-2「扫描整轮作废」的一条真实泄漏路径。
+
+    本封装用 `asyncio.shield` + 显式取消来补：
+      * 正常执行：shield 保护子任务不被外层取消打断（避免半途丢结果）；
+      * 收到取消：**先主动杀掉所有在跑的同步子进程**（`_cancel_active_raw_processes`）
+        ⇒ 线程里的 `communicate()` 立刻返回，子进程真的死了；
+      * 然后原样抛出 CancelledError（保持取消语义）。
+
+    与异步路径（`_sandbox_local`）口径一致：取消 ⇒ 杀进程树 + 落账本。
+    """
+    slot: Dict[str, Any] = {"cancelled": False, "pids": set()}
+    task = asyncio.ensure_future(asyncio.to_thread(_raw_command, name, args, timeout, slot))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # 取消：线程不可取消 ⇒ 必须由**取消方**主动杀线程里的子进程。
+        # 两道保险：
+        #   ① slot 置位 ⇒ 线程内若尚未 spawn 就别 spawn；spawn 后自查也会自杀；
+        #   ② 立即杀掉注册表里在跑的同步子进程（覆盖"已 spawn 且正在跑"的情形）。
+        slot["cancelled"] = True
+        killed = _cancel_active_raw_processes()
+        # 让线程里的任务收尾（communicate 会因进程被杀而返回）
+        with contextlib_suppress_cancel():
+            await asyncio.wait_for(asyncio.shield(task), timeout=10)
+        if killed:
+            logger.warning(
+                f"⛔ [Tool] {name} 被取消：已强制杀掉 {killed} 个在跑的同步子进程"
+            )
+        # 取消必须**在账本里可见**（原先零结构化记录 ⇒ 报告/对账器无法区分
+        # 「工具没跑」与「跑了但被取消」）
+        _emit_tool_cancelled(name, "", asyncio.CancelledError())
+        raise
+
+
+class contextlib_suppress_cancel:
+    """`contextlib.suppress(asyncio.CancelledError)` 的**本地**等价物。
+
+    为什么不用 contextlib：本文件顶部刻意不 import contextlib（减少模块依赖面），
+    且这里只需要抑制一个异常类型 ⇒ 直接写一个上下文管理器更直白。
+    """
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        return bool(exc_type is not None and issubclass(exc_type, asyncio.CancelledError))
+
+
+def _raw_command(name: str, args: List[str], timeout: int,
+                _slot: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """同步执行一次工具命令（**线程内**调用）。
+
+    `_slot`（可选）：取消协作槽。由 `_raw_command_async` 创建，形如
+    `{"cancelled": bool, "pids": set}`。作用是让**取消信号能抵达线程内的子进程**
+    （线程本身不可取消，见 `_raw_command_async` 的说明）：
+      * 启动前看 `cancelled` ⇒ 已被取消就别再 spawn（避免"取消后还生出一个进程"）；
+      * spawn 后把自己登记进 `pids` 并再看一次 `cancelled` ⇒ 若取消发生在
+        spawn 与登记之间，**由本线程自己**把进程杀掉（关掉竞态窗口）。
+    """
     tool_path = resolve_tool_path(name) or shutil.which(name)
     cmd = _build_command(tool_path or name, args)
     cmd_str = " ".join(cmd)
+    # 2026-10-25 P0-2：取消已到达 ⇒ 根本不 spawn（否则"取消后凭空多一个进程"）
+    if _slot is not None and _slot.get("cancelled"):
+        raise asyncio.CancelledError()
+    # 2026-10-25 P0-2：本函数原先用 subprocess.run（同步）⇒ 调用方只能
+    # asyncio.to_thread 兜（:1412 / :1427）。而**线程无法被取消**：取消协程只是
+    # 让 await 立刻返回 CancelledError，底层线程里的 subprocess.run 继续跑到底
+    # ⇒ 子进程在取消后**继续占用 CPU/句柄**（实测 PROBE F：取消返回 0.000s，
+    # 而 sleep(3600) 的子进程 2 秒后仍存活）。这正是 P0-2「扫描整轮作废」的
+    # 一条真实泄漏路径。
+    #
+    # 改法：用 Popen + 自己管超时与清理，让**取消信号能真正抵达子进程**。
+    # Popen 对象跨线程可见 ⇒ 取消线程可以在 CancelledError 里 kill 掉它。
+    proc = None
     try:
-        proc = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout,
-            encoding="utf-8", errors="ignore",
+        _spawn_kwargs: Dict[str, Any] = {}
+        _flags = _child_creation_flags()
+        if _flags:
+            _spawn_kwargs["creationflags"] = _flags
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            **_spawn_kwargs,
         )
-        _outcome = classify_tool_outcome(proc.returncode, proc.stdout, proc.stderr, name)
+        # 取消信号要能抵达子进程 ⇒ Popen 对象登记到**线程局部**注册表，
+        # 取消线程（见 _cancel_active_raw_processes）据此 kill 掉它。
+        _register_raw_process(proc)
+        if _slot is not None:
+            try:
+                _slot.setdefault("pids", set()).add(int(proc.pid))
+            except Exception:  # noqa: BLE001
+                pass
+            # 竞态窗口关闭：取消可能发生在 spawn 与上面登记之间 ⇒ 本线程自查一次，
+            # 已被取消就**自己**把刚生出来的进程杀掉（不留"取消后的孤儿"）。
+            if _slot.get("cancelled"):
+                _kill_sync_process_tree(proc)
+                raise asyncio.CancelledError()
+        try:
+            out_b, err_b = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_sync_process_tree(proc)
+            raise
+        out_s = (out_b or b"").decode("utf-8", "replace")
+        err_s = (err_b or b"").decode("utf-8", "replace")
+        _outcome = classify_tool_outcome(proc.returncode, out_s, err_s, name)
         _emit_outcome_degraded(name, _outcome)
         return {
             "success": proc.returncode == 0,
@@ -696,16 +1181,19 @@ def _raw_command(name: str, args: List[str], timeout: int) -> Dict[str, Any]:
             # 2026-10-25 P0-5：证据来源分类（不改 success 语义，只增字段）
             "evidence_source": classify_evidence_source(name),
             "returncode": proc.returncode,
-            "stdout": proc.stdout or "",
-            "stderr": proc.stderr or "",
+            "stdout": out_s,
+            "stderr": err_s,
             "cmd": cmd_str,
-            "output": proc.stdout or "",
+            "output": out_s,
             "output_file": None,
         }
     except subprocess.TimeoutExpired:
         return {"success": False, "error": f"Timeout after {timeout}s", "returncode": -1, "cmd": cmd_str}
     except OSError as exc:
         return {"success": False, "error": str(exc), "returncode": -1, "cmd": cmd_str}
+    finally:
+        if proc is not None:
+            _unregister_raw_process(proc)
 
 
 # ============================================================
@@ -845,6 +1333,12 @@ async def _sandbox_local(cmd: List[str], timeout: int, stdin_text: Optional[str]
     等导致工具自身依赖（如 perl）解析失败。仅用于规避特定工具的运行时环境问题
     （如 Nikto/perl 在中文 locale 下数值比较崩溃，需注入 LC_ALL=C）。
     """
+    # 2026-10-25 P0-2：Windows 上把工具放进**自己的进程组**（CREATE_NEW_PROCESS_GROUP）
+    # —— 既有 spawn 只传 CREATE_NO_WINDOW（只管不弹黑框），没有任何组边界。
+    _creationflags = _child_creation_flags()
+    _spawn_kwargs: Dict[str, Any] = {}
+    if _creationflags:
+        _spawn_kwargs["creationflags"] = _creationflags
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdin=asyncio.subprocess.PIPE if stdin_text is not None else None,
@@ -852,7 +1346,19 @@ async def _sandbox_local(cmd: List[str], timeout: int, stdin_text: Optional[str]
         stderr=asyncio.subprocess.PIPE,
         env=_tool_child_env(env),
         cwd=_tool_scratch_cwd(),
+        **_spawn_kwargs,
     )
+    # 2026-10-25 P0-2：给子进程建一个**独立进程组**（Windows Job Object，kill-on-close）。
+    # 为什么必须做（实测 PROBE G）：_kill_process_tree 走 psutil.children(recursive=True)，
+    # 它只能杀掉**当下还是本子进程后代**的进程。若工具自己 spawn 的孙进程在工具退出后
+    # 被 reparent 到别处，它就不再是后代 ⇒ psutil 够不着 ⇒ 取消后继续在后台跑（孤儿）。
+    # Job Object 的成员关系由**创建时的父子关系**确定，reparent 不影响 ⇒ 组内成员必被杀。
+    _job = _child_job_object()
+    if _job is not None:
+        try:
+            _job.assign(getattr(proc, "pid", 0) or 0)
+        except Exception:  # noqa: BLE001 - 入组失败不影响工具执行
+            pass
     try:
         if stdin_text is not None:
             stdout, stderr = await asyncio.wait_for(
@@ -863,11 +1369,21 @@ async def _sandbox_local(cmd: List[str], timeout: int, stdin_text: Optional[str]
     except asyncio.TimeoutError:
         # 修复：超时必须先杀掉进程树再抛出（否则工具在后台继续跑 = 孤儿进程）
         await _kill_process_tree(proc)
+        _close_child_job(_job, kill=True)
         raise
     except BaseException:
         # 取消/其它异常路径同样要清理，否则取消一次就泄漏一批工具进程（重新抛出保持语义）
         await _kill_process_tree(proc)
+        # 2026-10-25 P0-2：先杀进程树，再**杀掉整个进程组** —— 树外孤儿（reparent）
+        # 只有 Job Object 能收。顺序不能反：关 Job 会连带杀掉已在树内的成员。
+        _close_child_job(_job, kill=True)
+        # 2026-10-25 P0-2：取消必须**在账本里可见**（原先零结构化记录 ⇒
+        # 报告/对账器无法区分「工具没跑」与「跑了但被取消」）。
+        _emit_tool_cancelled(_current_tool_name(), " ".join(cmd), sys.exc_info()[1])
         raise
+    # 正常结束：工具可能自己 spawn 了**该继续活着的**常驻进程 ⇒ 只放弃进程组，
+    # **不杀组内进程**（detach 会先清 KILL_ON_CLOSE 再关句柄）。
+    _close_child_job(_job, kill=False)
     return proc.returncode, stdout.decode("utf-8", errors="ignore"), stderr.decode("utf-8", errors="ignore")
 
 
@@ -1176,6 +1692,10 @@ async def _run_passthrough(
     creationflags = 0
     if _os.name == "nt":
         creationflags = getattr(_sp, "CREATE_NO_WINDOW", 0)
+    # 2026-10-25 P0-2：Windows 上补 CREATE_NEW_PROCESS_GROUP —— 原先这里**只有**
+    # CREATE_NO_WINDOW（只管"不弹黑框"），没有任何进程组边界 ⇒ 工具无法按组收尾，
+    # 且 Ctrl+C 广播会同时打到工具与主进程。
+    creationflags |= _child_creation_flags()
     fh = None
     if stdout_path:
         fh = open(stdout_path, "w", encoding="utf-8")
@@ -1225,6 +1745,9 @@ async def _run_passthrough(
                 await _kill_process_tree(proc)
             except Exception:  # noqa: BLE001 - 清理失败不得掩盖原始异常
                 pass
+        # 2026-10-25 P0-2：取消必须**在账本里可见**（原先零结构化记录 ⇒
+        # 报告/对账器无法区分「工具没跑」与「跑了但被取消」）。
+        _emit_tool_cancelled(name, " ".join(argv), sys.exc_info()[1])
         raise
     finally:
         if fh is not None:
@@ -1409,7 +1932,8 @@ async def _run_tool_impl(
         config = await _discover_tool(name)
     if not config:
         # A5.5: 无配置（工具未安装）→ 附降级说明
-        return _attach_fallback(name, await asyncio.to_thread(_raw_command, name, args or [], timeout or 60))
+        # 2026-10-25 P0-2：改走**可取消**封装（原 to_thread 版取消后子进程继续跑 ⇒ 泄漏）
+        return _attach_fallback(name, await _raw_command_async(name, args or [], timeout or 60))
 
     # 解析工具路径（「配置 executable → 注册名」两段回退，见 resolve_configured_tool）
     tool_path = resolve_configured_tool(name, config)
@@ -1423,8 +1947,9 @@ async def _run_tool_impl(
         if capabilities is None:
             return _attach_fallback(
                 name,
-                await asyncio.to_thread(
-                    _raw_command, name, (args or []) + (extra_args or []), timeout or 60
+                # 2026-10-25 P0-2：改走**可取消**封装（见 _raw_command_async）
+                await _raw_command_async(
+                    name, (args or []) + (extra_args or []), timeout or 60
                 ),
             )
         config["capabilities"] = capabilities
@@ -1454,6 +1979,11 @@ async def _run_tool_impl(
     cmd_str = " ".join(cmd)
 
     logger.debug(f"🔧 [Tool] {name}: {cmd_str}")
+
+    # 2026-10-25 P0-2：登记「当前工具名」到 contextvar —— 底层执行层（_sandbox_local）
+    # 需要知道是哪个工具被取消了，但 sandbox_run 是既有公共接口（exploit_verify 在用）
+    # ⇒ 改签名会打破既有调用点 ⇒ 用 contextvar 零签名变更。
+    _tool_token = _CURRENT_TOOL.set(name)
 
     try:
         try:
@@ -1517,6 +2047,12 @@ async def _run_tool_impl(
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.error(f"❌ [Tool] {name} 执行失败: {e}")
         return _finalize_failure(name, str(e), cmd=cmd_str)
+    finally:
+        # 2026-10-25 P0-2：复位 contextvar（否则下一个工具会读到上一个的名字）
+        try:
+            _CURRENT_TOOL.reset(_tool_token)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def list_tools() -> List[str]:

@@ -55,6 +55,11 @@ __all__ = [
     "unregister_handler",
     "handler_for",
     "registered_handlers",
+    # ---- 接线可见性（声明 ↔ 实际可派发，P2-6）----
+    "declared_capabilities",
+    "capability_wiring",
+    "wired_capabilities",
+    "unwired_capabilities",
     "ordered_candidates",
     "dispatch",
     "DispatchOutcome",
@@ -115,6 +120,97 @@ def handler_for(capability: str, tool: str) -> Optional[Callable[..., Any]]:
 def registered_handlers(capability: str) -> List[str]:
     """该能力下已登记处理函数的工具名（字典序，便于断言与展示）。"""
     return sorted((_HANDLERS.get(str(capability)) or {}).keys())
+
+
+# ============================================================
+# 接线可见性（2026-10-25，P2-6）
+# ------------------------------------------------------------
+# 为什么需要这一段：治目（core/data/tool_directory.yaml 的 capabilities 段）
+# 是「声明了什么」的**唯一权威**；本模块的注册表（_HANDLERS）是「谁真的能被执行、
+# 谁有输出解析器」的**唯一权威**。两侧脱钩就是本项目反复出现的那类事故 ——
+# 「声明 ≠ 接线」（docs/records/incidents/2026-09-11-declared-not-wired.md）。
+#
+# 改造前这两侧**无法同时观测**：治目里 16 条能力链里只有 1 条（port_scan）真被
+# 派发，其余全是 YAML 里的死数据，而**没有任何机制能证明这件事**（守卫缺失）。
+# 本段把两侧摊开成可比对的结构，供守卫机械断言：
+#   · declared_capabilities() —— 治目声明了什么（含候选清单）；
+#   · capability_wiring()   —— 每条声明能力的接线状态；
+#   · wired/unwired_capabilities() —— 已接线 / 未接线能力名清单。
+#
+# 口径说明（重要）：「已接线」= **本模块注册表里该能力至少有一个工具名登记了
+# 处理函数**。这是「能否真被派发」的唯一判据 —— 注册表为空 ⇒ 无论治目写多少
+# 候选，dispatch() 都会因 require_handler 把整条链排空（见 ordered_candidates）。
+# 治理层不可用时一律返回空（不抛），由守卫自己的「非空下限」断言兜住退化。
+# ============================================================
+def declared_capabilities() -> Dict[str, List[str]]:
+    """治目声明的能力 → 候选工具名列表（**原样**，不做可用性过滤）。
+
+    只取 capabilities.<name>.candidates，**不含** builtin_fallback
+    （后者是展示标签、不是可执行候选，见 ordered_candidates 第 ④ 条）。
+    """
+    try:
+        from vulnclaw.core.tool_governance import get_governance
+
+        caps = get_governance().directory().get("capabilities") or {}
+    except Exception:  # noqa: BLE001 - 治理层不可用时返回空（绝不抛）
+        caps = {}
+    out: Dict[str, List[str]] = {}
+    for cap, spec in (caps or {}).items():
+        out[str(cap)] = [str(c) for c in ((spec or {}).get("candidates") or [])]
+    return out
+
+
+def capability_wiring() -> Dict[str, Dict[str, Any]]:
+    """每个**已声明**能力的接线状态（声明 ↔ 实际可派发）。
+
+    返回形如：
+
+        {"port_scan": {"candidates": ["naabu", ...], "wired_tools": ["fscan", ...],
+                       "wired": True, "has_candidates": True,
+                       "builtin_fallback": "builtin_socket_scan"}, ...}
+
+    · wired_tools  —— 该能力在注册表里**真正登记了处理函数**的工具名；
+    · wired       —— wired_tools 非空（= 能被 dispatch 真派发）；
+    · has_candidates —— 治目里这条能力有没有候选（candidates: [] 是有意的空链，
+      不算「未接线」，也不算「已接线」）。
+    """
+    try:
+        from vulnclaw.core.tool_governance import get_governance
+
+        caps = get_governance().directory().get("capabilities") or {}
+    except Exception:  # noqa: BLE001
+        caps = {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for cap, names in declared_capabilities().items():
+        wired_tools = registered_handlers(cap)
+        try:
+            fb = str(((caps.get(cap) or {}).get("builtin_fallback")) or "")
+        except Exception:  # noqa: BLE001
+            fb = ""
+        out[cap] = {
+            "candidates": names,
+            "wired_tools": wired_tools,
+            "wired": bool(wired_tools),
+            "has_candidates": bool(names),
+            "builtin_fallback": fb,
+        }
+    return out
+
+
+def wired_capabilities() -> List[str]:
+    """已接线（注册表里有处理函数）的能力名列表（字典序）。"""
+    return sorted(cap for cap, st in capability_wiring().items() if st["wired"])
+
+
+def unwired_capabilities() -> List[str]:
+    """声明了候选、却**没有任何处理函数**的能力名列表（字典序）。
+
+    ⚠️ 这就是「声明 ≠ 接线」的机器可读形态：这些能力在治目里有候选，
+    但派发层拿不到任何能解析输出的执行者 ⇒ dispatch() 对它们必然返回空结果
+    （静默漏报）。**它不是错误，是待接线清单** —— 谁要接线，先在这里看见它。
+    """
+    return sorted(cap for cap, st in capability_wiring().items()
+                  if st["has_candidates"] and not st["wired"])
 
 
 # ============================================================
