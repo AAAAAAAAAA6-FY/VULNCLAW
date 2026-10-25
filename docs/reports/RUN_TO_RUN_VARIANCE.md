@@ -186,3 +186,52 @@ count 稳定（156，比开 bandit 时的 157 少 1 —— 说明 bandit 还影�
 - bandit 作为默认开启的 RL 组件，在**没有 seed** 的情况下让扫描结果不可复现 ——
   这本身是个应当修的产品缺陷（不是实验问题）。
 
+---
+
+# 追加：修复已落地并验证（2026-10-26 04:17，commit `c267ca0`）
+
+## 修法
+
+`ai/v100/bandit.py` 的 Thompson 采样从「全局 `random.betavariate`」改为
+**按 (key, hits, fails) 派生确定性子种子**喂实例私有 `random.Random`：
+
+- `_deterministic_beta()`：材料 = `key|hits|fails`（显式 `seed=` 时作前缀混入），
+  取 sha256 前 8 字节作子种子 ⇒ **同命中史必然同决策**
+- 构造参数 `seed=<int>`：同 seed 可复现、不同 seed 分化（实验/回放用）
+- 新增 `self._sampler` 注入点 ⇒ 测试精确控制 p，**不再 monkeypatch 全局 random**
+- 全局 random 不再被本模块污染（守卫双断言：源码无 `random.betavariate(` +
+  adjust 前后全局 random 状态不变）
+
+## 三组对照（同靶场/同 profile/同 commit，各 3 轮）
+
+| 组 | vulns 极差 | pending 极差 | 波动占比 | 稳定项/并集 |
+|---|---:|---:|---:|---:|
+| ① bandit ON（修复前） | 15 | 89 | 17.4% | 180/218 = 82.6% |
+| ② bandit OFF（对照） | 4 | 6 | 11.6% | 183/207 = 88.4% |
+| ③ **bandit ON + 确定性（修复后）** | **4** | **9** | **9.3%** | **186/205 = 90.7%** |
+
+⇒ **修复达到并超过对照组水平，且保住了 bandit 的调度价值**（没有用"关掉"换稳定）。
+
+## 剩余 9.3% 的固有抖动（未修，留给下一步）
+
+修复后候选集指纹**仍互不相同**（count 稳定 157，fp 三轮三个样）⇒
+端点发现 / 参数挖掘层存在独立的非确定性，与 bandit 无关。
+对照组里两组共同的不稳定项 17 个，主要集中在：
+
+```
+/cmdi、/sqli、/ssti、/xss、/xss-attr、/xss-filter 的 XSS/SQLi 反射族
+/ssrf-blind  | SSRF-内网探测
+/nosql?q={"$gt"} | nosql_injection
+```
+
+**下一步**：对候选生成入口做「同输入两次构造」的指纹对比
+（`wellknown_probe_candidates()` / `_collect_idor_candidates()` 等纯函数层），
+定位是哪一类候选在抖 —— 纯函数层若都稳定，问题在更深的探测/去重环节。
+
+## 最终口径
+
+- **任何检出率数字必须附「N 轮复现 + 稳定项/并集」**，单轮读数不外宣。
+- 当前最好口径（bandit ON + 确定性，3 轮）：稳定项 **186/205 = 90.7%**，
+  vulns ∈ [195, 199]，pending ∈ [224, 233]。
+- 轮次 3 仍是下界；要给出置信区间需 5-10 轮。
+
