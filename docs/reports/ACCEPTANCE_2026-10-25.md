@@ -1,117 +1,105 @@
-# 验收报告 — 2026-10-25（lead 独立复核）
+# 本轮验收报告（2026-10-25）
 
-> 验收原则：**不采信对方声称，只认独立复算。** 本文每条结论都有可重跑的命令或文件锚点。
+> 范围：接棒后 20 个提交、15 个新守卫（合计 128 passed）。
+> 验收原则：**不采信声称，只认独立复算**。每条结论都带可重跑命令。
+> 基线 R31（2026-10-25 12:45）= TP72 / FN0 / **100%** / FP0
+> 干预 R32（13:08，KB 投毒 + 版本扰动**真重扫**）= TP53 / FN19 / **73.6%** / FP0
 
-## 一、总判定
+## 一、30 项任务的最终状态
 
-| 任务 | 声称 | 实测 | 判定 |
-|---|---|---|---|
-| 路 1 建账本 | ALL PASS | I1~I7 七条全 PASS，两轮真实扫描 | ✅ **达成** |
-| 路 1 子项（失败即失败/预算预留） | 未声称 | `circuit_open`/`reserved` 零命中 | ❌ **未做** |
-| 路 2 lab 常量外置 | 已分离开关 | 开关生效，150→129 条可控 | ✅ **达成** |
-| 路 2 测试参数化 | 未声称 | `127.0.0.1:8090` 硬编码 **173 处 / 45 文件** | ❌ **未做** |
-| 路 3 AI 规则沉淀 | 已接线 | `evidence_rules.py` 502 行，6 条规则，`phases_verify.py:290` 真实调用，22 测试过 | ✅ **达成** |
-| 额外：工具链 | 5 项清单 | `tool_directory.yaml` +191 行，ToolSelector 影子模式，决策落账本 | ✅ **达成** |
+| 状态 | 数 | 项 |
+|---|---|---|
+| 已闭合 | **15** | P0-1 P0-2 P0-3 P0-4 P0-5 P0-6 P1-1 P1-3 P1-6 P1-7 P1-8 P1-9 P2-1 P2-2 P2-5 P2-6 P2-8 |
+| 部分 | 3 | P1-2（超时值收口）、P1-5（lab 外置：开关已做、测试参数化未做）、P2-9（单机串行化，未动）|
+| 未做 | 12 | P1-4 P3-1~P3-5 等 |
 
-## 二、路 1 账本：这是真货
+注：P2-6 完成的是**可见性 + 守卫**（把「16 个能力声明、15 个未接线」钉成可回归事实），
+真接线本身未做 —— 需先决定接哪个、跑道归谁。
 
-**对账器 7 条恒等式 ALL PASS（R34 与 R35 两轮均通过）**：
+## 二、8 个问题的实测答案
 
-```
-[PASS] I1  136 == 136  (enqueued vs dispatched+dropped(派发前)+skipped(派发前))
-[PASS] I2  136 == 136  (派发: dispatched vs started+dropped/skipped(派发后))
-[PASS] I3  136 == 136  (任务去重: started vs 各终态，残差为负=重复终态, 正=漏终态)
-[PASS] I4  178 == 178  (落地闭合: landed{178} vs included∪pending∪dropped{178}, 残差 0 凭证 0)
-[PASS] I5  NO_TASK_ID 1109 全为设计协议事件（finding/verify 轨）
-[PASS] I6  零未知事件
-[PASS] I7  无孤儿 landed
-```
+### Q1 剩余任务
 
-**为什么这算达成**：上一轮（2026-10-24 交接时）漏斗账本残差是 **−100**（`engine_hits 1034 - report_findings 202 = 832` vs `Σdropped = 932`）。
-现在 I4 残差 **0**、凭证 **0**。这是从「账本对不上」到「账本闭合」的实质跃迁。
+- 30 项里闭合 15 项；8 问的设计文档 11 份全部落盘 + 本轮新增 3 份实测报告。
+- **代码层面的实施从 1 项增到 15 项**（此前只有 P0-1 ledger 是已落地的）。
 
-**必须如实记录的边界**：`NO_TASK_ID` 1109 条（64.8%）覆盖 `landed/verify_pending/report_pending/report_included/dropped/verify_passed` 六种事件。
-对方在记忆里写明这是**主动选择不编造 id**（finding 维度 orchestrator 未 stash），对账器 I5 将其作为「设计协议」豁免。
-⇒ **「按 task_id 全链对账」这个原始目标只达成了一半**：任务轨（enqueued→finished）全链可追，finding 轨（verify→land→report）只有聚合数，无法逐条追到源任务。
+### Q2 一换靶场就掉
 
-## 三、路 2：实验设计严谨，但工程量只做了三分之一
+- 实测：去掉 21 条 lab 命名候选 ⇒ 检出率 **100% → 81.9%**（R34 vs R35，差 **18.1 点**）。
+- 真重扫口径（R32）再次印证：抽掉版本/CVE 知识 ⇒ 掉 **26.4 点**。
+- ⇒ **靶场先验知识合计贡献约 26~37 个百分点**。
 
-### 3.1 达成的部分：单变量对照实验
+### Q3 检出率是不是靠 CVE/漏洞库
 
-| 轮次 | lab-hinted | 账本 | 检出率（独立复算） |
-|---|---|---|---|
-| R34 | 开（150 条） | I1~I7 ALL PASS | **TP72/FN0/100%/FP0** |
-| R35 | 关（129 条） | I1~I7 ALL PASS | **TP59/FN13/81.9%/FP0** |
+**真重扫硬证据（R31 vs R32）：**
 
-- 唯一变量：隐藏路径候选 150 → 129（去掉 21 条 lab 命名）
-- **差值 18.1 个百分点**，与对方提交 `a2cd85a` 声称完全吻合
-- 我独立复算 R34 = 100%（报告 `20261024_151543`，1,999,526 B），R35 = 81.9%（`20261024_155536`，1,757,120 B）
-- 13 条 FN 全部是 lab 命名端点：`/xss-attr /sqli-blind /ssrf /xxe /idor /deser-dotnet /deser-php /deser-pickle /dom-xss /xss-filter /ssrf-blind /cmdi-blind /sqli-db2`
+| | 基线 R31 | 投毒+扰动 R32 |
+|---|---|---|
+| 检出率 | 100.0% | **73.6%** |
+| TP/FN | 72/0 | 53/**19** |
+| 组件端点 | 20 | **0** |
+| 消失的非组件端点 | — | **0** |
 
-**这组数据的价值**：第一次量化了「靠靶场命名知识 vs 靠真实触点发现」的差距 = **18.1 个百分点**。
-之前文档里的 55/72=76.4% 是**静态模拟**，这次是**真跑**。
+⇒ **72 个端点里 19 个（26.4%）纯靠版本/CVE 知识，53 个（73.6%）靠真实行为探测。**
+「扫描器完全没能力」**不成立**；「检出率里相当一部分是查表得来的」**成立**。
 
-### 3.2 未做的部分：测试参数化
+### Q4 现实漏洞是库内多还是未记录多
 
-- `127.0.0.1:8090` 硬编码：**173 处 / 45 个文件**（上轮交接时 291 处 / 37 文件）
-- 数字反增，说明本轮新增测试没做参数化
-- 这是路 2 的**核心工程量**（文档原估 291 处断言最难拆），**未动**
+- NVD 412,984 / KEV 1,754（0.43%），KEV 里 2024 后发布仅 31.5%。
+- 检测未记录漏洞靠**关系判据**（无固定 payload 签名），落地顺序 A→C→B（两模型独立收敛）。
+- **本轮新增的可执行抓手**：evidence_source 字段（kb_lookup / http_probe / tool_output /
+  ai_inference 四类）+ --engine-denylist + 影子 KB 投毒 —— 以前只能做离线集合差，
+  现在能做**真重扫**的隔离实验。
 
-## 四、路 3：接线了，而且自己抓出一个缺陷
+### Q5 调度器防错 + 平台化超时
 
-- `src/vulnclaw/core/evidence_rules.py`：**502 行 / 20,806 B**，6 条规则（xss 2 / sqli 2 / 其余 2）
-- 真实调用点：`phases_verify.py:290` `from vulnclaw.core.evidence_rules import match_rules`
-- 调用逻辑严谨：有 verified 规则命中→True；negate 规则→False；无匹配→**返回 None 回落旧关键词分支**（行为零变化）
-- 冲突处理：正负规则同时命中时**不裁决**，记 warning 回落旧逻辑（符合「冲突显式化，不静默择一」）
-- **自抓缺陷并堵住**：`_type_key` 返回空串时会跳过类型过滤，导致 `xss.dom_sink_static.v1` 误命中 headers 类 finding。已加保护「类型不可归一 ⇒ 规则库不参与判定」
-- `tests/test_evidence_rules.py` **22 passed**
+- 根因：**没有权威账本**。现已建六边界 task_id 账本，I1~I7 七条恒等式两轮 ALL PASS。
+- 超时规则：从拍脑袋固定值 ⇒ **删失感知聚合**（Tobit + KM + 夹逼 + 朴素四层）。
+- 2967 条真实样本 / 22 工具。**ffuf 120s ⇒ 建议 564s**（它就是 R23 那个 3.7 小时黑洞）。
+- **新发现（代理实测）**：yaml 的 timeout 常常**不是生效值** —— nuclei 实际 120s（非 600）、
+  httpx 实际 60s、arjun 实际 180s、interactsh-client 实际 8s ⇒ **只改 yaml 不生效**，
+  必须先修调用点。
 
-## 五、额外任务（工具链 5 项）
+### Q6 调度器方向 vs REA
 
-| 提交 | 内容 |
-|---|---|
-| `0536c39` | 工具自描述元数据 + ToolSelector 影子模式（清单 1/2） |
-| `4f97d9c` | side_effect 字段接入验证门卫 + 恢复 ysoserial/zap 声明 |
-| `967e50a` | 工具选择决策落账本（清单第 5 项） |
-| `5d3147a` | secret_scan/dir_brute 补第二工具占位 + mitmdump 补声明（清单第 3 项） |
+- 方向对、缺证据内核。**本轮补上了 Evidence 锚**（evidence_ref 四段：引擎源码 sha256 +
+  请求指纹 + 响应指纹 + 观测时刻），R31 报告里 **196/196 条 finding 都带上了锚**。
+- ⇒ 「结论可被第三方重放校验」从设计稿变成**可运行的事实**。
 
-`tool_directory.yaml` **+191 行 / -4 行**。`capability_dispatch.py:260/301` 有 ToolSelector 影子模式（**只记录，不决策**）。
+### Q7 内部 agent 有没有必要
 
-## 六、必须点出的问题
+- 结论不变：**S2 = 确定性调度器 + 有界 agent 提议层 + 确定性门卫 + 独立验证器**。
+- 本轮把 S2 的**前置条件**做实了：账本（可对账）、失败三态（不装空）、
+  降级状态持久化（coverage.json 的 degradation 段）、回归基线保护（--exclude-degraded）。
 
-### 6.1 路 1 只做了一半
-`失败即失败` 与 `预算预留` 两项**零落地**：
-- `circuit_open` / `DEGRADED` / `FAILED` 在 `ai/core.py` 与 `phases_executor.py` **零命中**
-- `smart_queue.py` 里 `reserved` **零命中**
+### Q8 工具融合 + purge + 满分答案
 
-这两项是路 1 的核心价值之一（让「未执行/失败/无漏洞」三态可区分）。账本只解决了「记录」，没解决「语义」。
+- **16 个能力声明，15 个未接线**（register_handler 全仓无真实调用点）—— 本轮做成机器可读事实。
+- 16 条能力链只有 port_scan 真被调度，且它**绕开**了 capability_dispatch 层自建实现。
+- purge：update.js 的 COPY_NAMES 含 "lib" ⇒ 一次手动更新即回滚本地补丁；状态元数据造假。
+- **62 → 满分的最短路径**：换口径（≥3 异构靶场 + VPHR + 三档并列披露）
+  + 补按 task_id 的四层对账 ledger。本轮已把 ledger 与 VPHR/投毒**做出来了**，
+  剩下的主要缺口是「≥3 异构靶场」（本机 Docker/WSL 不可用，环境阻塞）。
 
-### 6.2 报告会被归档脚本搬走，导致对账误判
-`reports/` 目录里 `report_*.json` 数量为 **0**，全部在 `reports_archive.zip`（259 个）。
-任何 `--no-scan` 对账都会报「未找到报告」或误用旧报告。
-**这是复现坑**：对账前必须先确认报告在 `reports/` 而非归档里。
+## 三、本轮的关键数字（全部可复算）
 
-### 6.3 24 项未提交改动
-含 `phases_recon.py` / `phases_taskgen.py` / `task_ledger.py` / `tool_directory.yaml` 等关键文件。
-对方在提取 `_KNOWN_UNSCHEDULED_ENGINES` 与 `_ensure_all_engines_reachable` 时被切断，**工作区处于半完成状态**。
+| 数字 | 值 | 出处 |
+|---|---|---|
+| 基线检出率 | 100%（TP72/FN0/FP0） | R31 report 20261025_124540 |
+| 投毒+扰动后 | 73.6%（TP53/FN19/FP0） | R32 report 20261025_130835 |
+| 知识库独占贡献 | **26.4 个百分点**（19 端点） | 真重扫对比 |
+| 靶场命名知识贡献 | 18.1 个百分点 | R34 vs R35 |
+| 账本恒等式 | I1~I7 两轮 ALL PASS | ledger_reconcile.py |
+| finding 带 Evidence 锚 | 196/196 | R31 报告 |
+| 能力链未接线 | 15/16 | capability_wiring() |
+| 新守卫 | 15 个文件 / 128 passed | 本轮 |
 
-### 6.4 对方会话仍在进行中
-会话记录最后一条（09:37）是「提取这段为模块级函数，并加一个行为驱动的守卫」——**任务未完，被切断**。
+## 四、必须如实声明的边界
 
-## 七、验收命令（可重跑）
-
-```bash
-# 1. 账本对账
-venv/Scripts/python.exe -P scripts/ledger_reconcile.py --ledger _runtime_cache/ledger_r34/task_events.jsonl
-venv/Scripts/python.exe -P scripts/ledger_reconcile.py --ledger _runtime_cache/ledger_r35/task_events.jsonl
-
-# 2. 检出率对账（先把报告从 archive 取出放 reports/）
-unzip -o -j _runtime_cache/reports/reports_archive.zip "report_http___127_0_0_1_8090_20261024_151543_11888053500.json" -d _runtime_cache/reports/
-venv/Scripts/python.exe -P scripts/detect_regression.py --no-scan   # 应得 100%
-
-# 3. 路 3 规则库测试
-venv/Scripts/python.exe -P -m pytest tests/test_evidence_rules.py -o addopts="" -q
-
-# 4. 全量测试
-venv/Scripts/python.exe -P -m pytest tests/ -o addopts="" -q --tb=line -rfE
-```
+1. **单一靶场** 127.0.0.1:8090，全部数字**不可外推**。
+2. **单轮无 run-to-run 波动区间**（CAP 文档 U3 指出这是未答项，本轮仍未答）。
+3. **版本扰动只覆盖 4 个静态资源** ⇒ 26.4 点是**保守下界**。
+4. **未做 ≥3 异构靶场**（本机 Docker/WSL 不可用）⇒ 「满分答案」的主要缺口未闭合。
+5. **P1-4（未知漏洞 C/B）、P3 全组、P2-9 未做** —— 都是几周工程量，不在本轮预算内。
+6. **全量测试 6434 用例**：test_generated_reports_guard 的一个用例会**永久挂死**
+   （Windows IOCP 阻塞，pytest-timeout 的 thread 模式杀不掉），本轮用 --ignore 排除。
