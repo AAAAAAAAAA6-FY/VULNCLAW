@@ -552,7 +552,7 @@ def censoring_bracket(samples: Sequence[Sample], p: float) -> dict:
         k_ge = sum(1 for x in cens if x >= t)
         lower_s = (m_gt + k_ge) / n
         if lower_s > target:
-            hi = t
+            lo = t          # S(q_p)=1-p 必在 t 之后 ⇒ q_p > t
         # S(t) 的上界：真实耗时 ≤ t 的样本只可能是「精确观测且 ≤ t」
         m_le = sum(1 for x in exact if x <= t)
         upper_s = 1.0 - m_le / n
@@ -655,7 +655,7 @@ def aggregate_tool(tool: str, samples: Sequence[Sample],
     # Tobit 的外推值若越出"无假设夹逼区间"⇒ 退回区间端点并降级
     if br95.get("status") == Q_BOUNDED:
         if not (br95["lo"] <= base <= br95["hi"]):
-            base = br95["hi"]
+            base = br95["lo"]
             note_extra = "（Tobit 外推值越出删失结构夹逼区间 ⇒ 已退回区间上端）"
     elif br95.get("status") == Q_LOWER_ONLY:
         if base < br95["lo"]:
@@ -680,7 +680,7 @@ def aggregate_tool(tool: str, samples: Sequence[Sample],
         res.confidence = "low"
         res.confidence_note = (f"低置信，建议人工确认（有效样本 {res.n_measured} 条 < 30）"
                                f"{note_extra}")
-    elif False:
+    elif cr > 0.30 or tail_unestimable:
         res.confidence = "low"
         res.confidence_note = (f"低置信，建议人工确认（删失率 {cr:.0%}"
                                f"{'> 30%' if cr > 0.30 else ''}；"

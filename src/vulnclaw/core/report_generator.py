@@ -11,6 +11,7 @@
 """
 
 import datetime
+import json
 import os
 import re
 from pathlib import Path
@@ -913,6 +914,11 @@ def enrich_report(report_data):
     # 回写后，所有消费方默认拿到同一份"已去重 + 已 enrich"的数据，
     # 个别地方再调normalize_vulns 也只是幂等操作。
     report_data["vulnerabilities"] = vulns
+    # 2026-10-25 P2-2：双账制落进报告本体。
+    # 关键：这里**真的写进 report_data**，而不是只定义一个函数 ——
+    # 本仓库头号缺陷族「声明 ≠ 接线」（前有 _unproven_clean_note_html
+    # 零调用点的历史事故），所以任何新增能力都必须有消费方。
+    report_data["dual_ledger"] = _dual_ledger(report_data)
     return report_data
 
 def _pending_md_verdict(v: Dict) -> str:
@@ -935,6 +941,103 @@ def _is_pending_review(vuln: Dict) -> bool:
                     ("ai_verdict", "confidence", "verification_method"))
     return any(k in text for k in ("待人工复核", "待复核", "已跳过验证", "预算已满"))
 
+
+
+
+def _dual_ledger(report_data: Dict) -> Dict[str, Any]:
+    """双账制：把**调度预算账**与**覆盖证据账**分开呈现（P2-2，2026-10-25）。
+
+    为什么必须分开：
+    调度预算账回答「这轮跑了多久、预算够不够、哪些阶段被掐」；
+    覆盖证据账回答「测到了什么、哪些没测到、凭什么说干净」。
+    两者混在一个「检出率」里会出现两种典型误读：
+      ① 预算没花完被当成「测得少」；
+      ② 阶段被掐（不是没漏洞）被当成「没漏洞」。
+
+    口径纪律：**两账的键不许重叠**（有守卫 tests/test_report_dual_ledger.py 钉住），
+    且**任何一账缺失都不许推断另一账**。
+    """
+    out: Dict[str, Any] = {
+        # —— 账一：调度预算账（只关心「跑了多久 / 预算 / 阶段」）——
+        "budget_ledger": {
+            "elapsed_seconds": report_data.get("elapsed_seconds"),
+            "total_tasks": report_data.get("total_tasks"),
+            "processed_tasks": report_data.get("processed_tasks"),
+            "total_engine_calls": report_data.get("total_engine_calls"),
+            "phase_timeouts": report_data.get("phase_timeouts") or [],
+        },
+        # —— 账二：覆盖证据账（只关心「测到了什么 / 没测到什么」）——
+        "coverage_ledger": {
+            "crawled_endpoints": len(report_data.get("crawled_endpoints") or []),
+            "js_endpoints": len(report_data.get("js_endpoints") or []),
+            "found_dirs": len(report_data.get("found_dirs") or []),
+            "open_ports": len(report_data.get("open_ports") or []),
+            "alive_assets": len(report_data.get("alive_assets") or []),
+            "vulnerabilities": len(report_data.get("vulnerabilities") or []),
+            "pending_review": len(report_data.get("pending_review") or []),
+            "verdict": _coverage_evidence(),
+        },
+    }
+    # 覆盖证据账附上「这轮有没有降级」（P1-9 落的 degradation 段）
+    try:
+        from vulnclaw.core.coverage import get_coverage_ledger
+        deg = getattr(get_coverage_ledger(), "_degraded_snapshot", None)
+        if isinstance(deg, dict):
+            out["coverage_ledger"]["degradation"] = deg
+    except Exception:  # noqa: BLE001 - 降级状态取不到就不给（不推断）
+        pass
+    return out
+
+
+def _scan_diff_vs_baseline(report_data: Dict, baseline_path: str) -> Dict[str, Any]:
+    """两版扫描差异：端点级 + finding 级（P2-2 第 3 项）。
+
+    回答「这轮比基线多测了什么、少了什么」。**基线缺失时显式说明**，
+    绝不静默跳过（静默会让读者以为「没差异」）。
+    """
+    res: Dict[str, Any] = {"available": False, "reason": "", "baseline_path": str(baseline_path or "")}
+    if not baseline_path:
+        res["reason"] = "未提供基线报告，无法比较"
+        return res
+    if not os.path.isfile(baseline_path):
+        res["reason"] = f"基线文件不存在：{baseline_path}"
+        return res
+    try:
+        with open(baseline_path, "r", encoding="utf-8") as f:
+            base = json.load(f)
+    except Exception as exc:  # noqa: BLE001
+        res["reason"] = f"基线读取失败：{exc}"
+        return res
+
+    def _eps(d):
+        out = set()
+        for x in (d.get("crawled_endpoints") or []):
+            try:
+                out.add(str(x.get("url") if isinstance(x, dict) else x))
+            except Exception:  # noqa: BLE001
+                pass
+        return out
+
+    def _keys(d):
+        out = set()
+        for x in (d.get("vulnerabilities") or []):
+            if not isinstance(x, dict):
+                continue
+            out.add((str(x.get("url") or ""), str(x.get("type") or "")))
+        return out
+
+    cur_eps, base_eps = _eps(report_data), _eps(base)
+    cur_ks, base_ks = _keys(report_data), _keys(base)
+    res.update({
+        "available": True,
+        "endpoints_new": len(cur_eps - base_eps),
+        "endpoints_lost": len(base_eps - cur_eps),
+        "findings_new": len(cur_ks - base_ks),
+        "findings_lost": len(base_ks - cur_ks),
+        "baseline_scan_time": base.get("scan_time"),
+        "current_scan_time": report_data.get("scan_time"),
+    })
+    return res
 
 def _coverage_evidence() -> Optional[Dict]:
     """取本次进程的覆盖账本判定；**渲染路径专用，零副作用**。
