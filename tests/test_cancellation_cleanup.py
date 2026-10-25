@@ -152,9 +152,17 @@ def test_red_cancellation_was_invisible():
 #     从账本看这次工具调用像是「从没发生过」。
 
 
-#: 用于在进程表里认出「本测试拉起来的假工具」的独特标记。
-#: 刻意独特 —— 避免误伤机器上其它 python 进程。
-MARKER = "time.sleep(3600)"
+#: 用于在进程表里认出「本测试拉起来的假工具」的标记。
+#:
+#: ⚠️ 为什么必须是**每次运行都不同**的 token（而不是 "time.sleep(3600)" 这种固定串）：
+#:   固定串会**误伤同机器上的其它进程** —— 实测本机就有 bash / python / DeepSeek Harness
+#:   的命令行里含 "time.sleep(3600)"（别人的探针脚本、我的诊断命令），
+#:   于是 `_marked_pids()` 把它们算成"残留" ⇒ 守卫**随机变红**（实测首跑红、后两跑绿）。
+#:   这种"看运气"的守卫比没有守卫更糟 —— 它会训练团队忽略红灯。
+#: ⇒ 改成 per-run 唯一 token，且用**环境变量**传给子进程（命令行里必现 ⇒ 可被进程表认出）。
+#:   token 由本模块在 import 时生成 ⇒ 同一 pytest 进程内所有用例共用一个（可跨用例比对）
+#:   但**跨进程/跨运行绝不重复** ⇒ 绝不误伤。
+MARKER = "VULNCLAW_P0_2_FAKE_TOOL_%s" % os.getpid()
 
 #: 取消必须在**有界时间**内返回（硬期限 30s + 30s 容差）。
 CANCEL_BOUND_S = 60.0
@@ -193,7 +201,7 @@ def _ledger_rows(path):
 
 
 def _marked_pids():
-    """进程表里所有「像本测试的假工具」的 pid。"""
+    """进程表里所有「带本测试标记」的 pid（唯一 token ⇒ 绝不误伤别的进程）。"""
     _out = []
     try:
         import psutil
@@ -250,15 +258,23 @@ async def _cancel_and_measure(coro_factory, settle_s: float = 2.0):
 # ------------------------------------------------------------
 
 #: 假工具：一个永不返回的子进程（**不依赖任何真实外部工具** ⇒ CI 稳定）。
-FAKE_HANG = [sys.executable, "-c", "import time; time.sleep(3600)"]
+#:
+#: ⚠️ MARKER 必须出现在**命令行参数**里（不是环境变量）—— psutil 的 cmdline 只含 argv，
+#:   环境变量看不见 ⇒ 用 argv 元素才能在进程表里唯一认出它。
+FAKE_HANG = [
+    sys.executable, "-c",
+    "import time; time.sleep(3600)",
+    MARKER,
+]
 
 #: 假工具（带孙进程）：本体 spawn 一个永不返回的孙进程后**立刻退出**。
 #: ⇒ 孙进程被 reparent 到别处 ⇒ psutil.children() 够不着 ⇒ 只有进程组能收。
 FAKE_REPARENT = [
     sys.executable, "-c",
     "import subprocess,sys;"
-    "subprocess.Popen([sys.executable,'-c','import time;time.sleep(3600)']);"
+    "subprocess.Popen([sys.executable,'-c','import time;time.sleep(3600)',sys.argv[1]]);"
     "sys.exit(0)",
+    MARKER,
 ]
 
 
@@ -351,7 +367,9 @@ async def test_raw_command_thread_path_cancel_leaves_no_residual(isolated_ledger
     try:
         _elapsed, _raised = await _cancel_and_measure(
             lambda: TR._raw_command_async(
-                "__p0_2_probe__", ["-c", "import time; time.sleep(3600)"], 120)
+                "__p0_2_probe__",
+                ["-c", "import time; time.sleep(3600)", MARKER],
+                120)
         )
         assert isinstance(_raised, asyncio.CancelledError), (
             f"取消必须抛 CancelledError，实为 {_raised!r}")

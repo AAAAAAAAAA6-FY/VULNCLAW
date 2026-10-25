@@ -203,6 +203,11 @@ _HANDWRITTEN = frozenset({
     "EXTERNAL_TOOLS_SURVEY.md",           # 外部网安工具/项目调研
     "PURGE_INTEGRATION.md",               # vulnclaw ↔ dsh-purge 接线记录
     "SUPERANALYST_ROADMAP_20261018.md",   # 四阶段路线收口报告
+    # 2026-10-25 补登记：本轮 lead 产出的 3 份**人写**报告（无生成脚本）——
+    # 未登记会让 TestClassificationIsComplete 变红（分类不完备）。
+    "ACCEPTANCE_2026-10-25.md",             # 本轮验收报告（30 项任务盘点 + 证据链）
+    "CAPABILITY_ISOLATION_MEASURED.md",     # 能力隔离实测阶梯（denylist 口径修正版）
+    "TIMEOUT_SUGGESTIONS.md",               # 超时建议表（删失感知聚合，未自动生效）
 })
 # ⚠️ 2026-10-11 文档整理：原在此处的 4 个条目
 #   FIXTURE_HEALTH_1.md / _2.md / _3.md / FIXTURE_HEALTH_TPL.md 已删除。

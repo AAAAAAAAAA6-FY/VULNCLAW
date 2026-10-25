@@ -919,7 +919,25 @@ def enrich_report(report_data):
     # 本仓库头号缺陷族「声明 ≠ 接线」（前有 _unproven_clean_note_html
     # 零调用点的历史事故），所以任何新增能力都必须有消费方。
     report_data["dual_ledger"] = _dual_ledger(report_data)
+    # 2026-10-25 P2-2：两版扫描差异**接线**（此前 _scan_diff_vs_baseline
+    # 全仓零消费方 ⇒ 声明了但没人看得到，正是本仓头号缺陷族）。
+    # 基线路径取 settings.scan_diff_baseline（显式指定）；取不到 ⇒ 记
+    # 「无基线可比」，**显式**写进报告，绝不静默跳过（静默 = 读者以为「没差异」）。
+    report_data["scan_version_diff"] = _scan_diff_vs_baseline(
+        report_data, _baseline_report_path())
     return report_data
+
+
+def _baseline_report_path() -> str:
+    # 两版比较用的基线报告路径（settings.scan_diff_baseline）。
+    # 取不到配置 ⇒ 空串（调用方据此判「无基线」，**不臆造**默认路径：
+    # 自动基线由 core/report_diff.py 单独管理，与本处口径不同，
+    # 混用会把「上次扫描的自动基线」和「显式指定的基线」搅在一起）。
+    try:
+        from vulnclaw.core.settings import settings as _st
+        return str(getattr(_st, "scan_diff_baseline", "") or "").strip()
+    except Exception:  # noqa: BLE001 - 配置不可用 ⇒ 无基线（显式说明，不静默）
+        return ""
 
 def _pending_md_verdict(v: Dict) -> str:
     """P0-2：待复核条目的判词展示——AI 裁决优先，AI 缺席时显示引擎置信度并标注来源。
@@ -1261,24 +1279,196 @@ def _dual_ledger(report_data: Dict) -> Dict[str, Any]:
     return {"budget_ledger": budget_ledger, "coverage_ledger": coverage_ledger}
 
 
+def _render_dual_ledger_block(report_data) -> str:
+    '''P2-2 双账渲染块：**调度预算账**与**覆盖证据账**分两张卡呈现。
+
+    为什么必须分两张卡（而不是一张表塞两栏）：
+    两账一旦挤在同一张表里，读的人会自然地把两边的数字相乘/相除
+    （「扫了 300 个请求、报了 2 个洞 ⇒ 检出率 0.7%」），
+    那正是本项要消灭的「检出率」式混合读数。分卡 = 物理上不给人相乘的机会。
+    '''
+    import html as html_escape
+
+    dl = (report_data or {}).get('dual_ledger') or {}
+    if not isinstance(dl, dict) or not dl:
+        return ''
+    budget = dl.get('budget_ledger') or {}
+    coverage = dl.get('coverage_ledger') or {}
+    if not isinstance(budget, dict) or not isinstance(coverage, dict):
+        return ''
+
+    def _cell(label, value):
+        return ('<tr><td style="padding:6px 10px;border-bottom:1px solid #eee;color:#666;">'
+                + html_escape.escape(str(label))
+                + '</td><td style="padding:6px 10px;border-bottom:1px solid #eee;font-weight:bold;">'
+                + html_escape.escape(str(value)) + '</td></tr>')
+
+    out = ['<div style="background:#f8f9fa;border:1px solid #e2e6ea;border-radius:8px;padding:12px;margin:16px 0;">',
+           '<h3 style="margin:0 0 4px;">📒 双账制（P2-2）：调度预算账 / 覆盖证据账</h3>',
+           '<p style="margin:0 0 10px;color:#666;font-size:13px;">'
+           '两账互不相通：左账回答「跑了多久、预算烧在哪、哪些没跑成」，'
+           '右账回答「测到了什么、哪些没测到」。不提供任何跨账比率。',
+           '</p>',
+           '<div style="display:flex;gap:16px;flex-wrap:wrap;">']
+
+    # ---- 左卡：调度预算账 ----
+    outcomes = budget.get('schedule_task_outcomes') or {}
+    not_exec = budget.get('schedule_not_executed') or {}
+    budget_rows = [
+        _cell('任务账本事件数', budget.get('schedule_event_count', 0)),
+        _cell('任务数（去重 task_id）', budget.get('schedule_task_count', 0)),
+        _cell('入队 / 开始 / 完成', '%s / %s / %s' % (
+            outcomes.get('schedule_enqueued', 0), outcomes.get('schedule_started', 0),
+            outcomes.get('schedule_finished', 0))),
+        _cell('失败 / 跳过 / 丢弃', '%s / %s / %s' % (
+            outcomes.get('schedule_failed', 0), outcomes.get('schedule_skipped', 0),
+            outcomes.get('schedule_dropped', 0))),
+        _cell('被取消', not_exec.get('schedule_cancelled', 0)),
+        _cell('超时', not_exec.get('schedule_timeout', 0)),
+        _cell('预算耗尽未执行', not_exec.get('schedule_deadline_exhausted', 0)),
+        _cell('总耗时（秒）', budget.get('schedule_total_elapsed_s', 0)),
+    ]
+    _ph = budget.get('schedule_phase_seconds') or {}
+    for phase, spent in list(_ph.items())[:12]:
+        budget_rows.append(_cell('阶段耗时 %s（秒）' % phase, spent))
+    _to = budget.get('schedule_phases_timed_out') or []
+    if _to:
+        budget_rows.append(_cell('被掐断的阶段', '、'.join(str(x) for x in _to)))
+    if not budget.get('schedule_ledger_available', False):
+        budget_rows.append(_cell('任务账本', '本轮无账本数据（预算账不据此推断覆盖）'))
+
+    # ---- 右卡：覆盖证据账 ----
+    coverage_rows = [
+        _cell('覆盖账本可用', '是' if coverage.get('evidence_coverage_available') else '否'),
+        _cell('触达资产数', coverage.get('evidence_asset_count', 0)),
+        _cell('触达引擎数', coverage.get('evidence_engine_count', 0)),
+        _cell('触达端点数', coverage.get('evidence_endpoints_touched', 0)),
+        _cell('触达参数数', coverage.get('evidence_params_touched', 0)),
+        _cell('finding（去重前 / 去重后）', '%s / %s' % (
+            coverage.get('evidence_findings_raw', 0),
+            coverage.get('evidence_findings_deduped', 0))),
+        _cell('覆盖缺口数', coverage.get('evidence_gap_count', 0)),
+    ]
+
+    for label, rows in (('调度预算账', budget_rows), ('覆盖证据账', coverage_rows)):
+        out.append('<div style="flex:1;min-width:340px;background:#fff;border:1px solid #dee2e6;border-radius:6px;padding:10px;">')
+        out.append('<h4 style="margin:0 0 6px;">%s</h4>' % label)
+        out.append('<table style="width:100%;border-collapse:collapse;font-size:13px;">')
+        out.append(''.join(rows))
+        out.append('</table></div>')
+
+    out.append('</div></div>')
+    return ''.join(out)
+
+
+def _render_version_diff_block(report_data) -> str:
+    '''P2-2 两版扫描差异段：新增/少了哪些端点与 finding。
+
+    缺基线时**显式印出「无基线可比」** —— 静默跳过会让读者以为「没差异」，
+    而「没基线」与「没差异」是两件完全不同的事。
+    '''
+    import html as html_escape
+
+    d = (report_data or {}).get('scan_version_diff') or {}
+    if not isinstance(d, dict) or not d:
+        return ''
+
+    if not d.get('available', False):
+        reason = str(d.get('reason') or '未提供基线报告')
+        return ('<div style="background:#fff8e1;border:1px solid #ffe082;border-radius:8px;padding:12px;margin:16px 0;">'
+                '<h3 style="margin:0 0 6px;">🔀 两版扫描差异（P2-2）</h3>'
+                '<p style="margin:0;color:#b26a00;"><strong>无基线可比</strong>：'
+                + html_escape.escape(reason)
+                + ' ⇒ 本次**无法**回答「这轮比上轮多测了什么」；'
+                '这不是「没有差异」，而是「没有可比对象」。</p></div>')
+
+    rows = ['<div style="background:#f8f9fa;border:1px solid #e2e6ea;border-radius:8px;padding:12px;margin:16px 0;">',
+            '<h3 style="margin:0 0 6px;">🔀 两版扫描差异（P2-2）</h3>',
+            '<table style="width:100%;border-collapse:collapse;font-size:13px;">']
+
+    def _r(label, value):
+        return ('<tr><td style="padding:5px 10px;border-bottom:1px solid #eee;color:#666;">'
+                + html_escape.escape(str(label))
+                + '</td><td style="padding:5px 10px;border-bottom:1px solid #eee;font-weight:bold;">'
+                + html_escape.escape(str(value)) + '</td></tr>')
+
+    rows.append(_r('新增端点', d.get('endpoints_new', 0)))
+    rows.append(_r('减少端点', d.get('endpoints_lost', 0)))
+    rows.append(_r('新增 finding', d.get('findings_new', 0)))
+    rows.append(_r('减少 finding', d.get('findings_lost', 0)))
+    if d.get('baseline_scan_time'):
+        rows.append(_r('基线扫描时间', d.get('baseline_scan_time')))
+    rows.append('</table>')
+
+    for key, title in (('endpoints_new_list', '新增端点'),
+                        ('endpoints_lost_list', '减少端点'),
+                        ('findings_new_list', '新增 finding'),
+                        ('findings_lost_list', '减少 finding')):
+        items = d.get(key) or []
+        if not items:
+            continue
+        rows.append('<h4 style="margin:8px 0 4px;">%s（%d）</h4><ul style="margin:0;padding-left:20px;">'
+                    % (title, len(items)))
+        for it in items[:30]:
+            if isinstance(it, dict):
+                label = '%s %s %s' % (it.get('type') or '', it.get('severity') or '', it.get('url') or '')
+            else:
+                label = str(it)
+            rows.append('<li><code>%s</code></li>' % html_escape.escape(label.strip()))
+        if len(items) > 30:
+            rows.append('<li style="color:#666;">... 其余 %d 条见 JSON 报告</li>' % (len(items) - 30))
+        rows.append('</ul>')
+
+    rows.append('</div>')
+    return ''.join(rows)
+
+
+
 def _scan_diff_vs_baseline(report_data: Dict, baseline_path: str) -> Dict[str, Any]:
     """两版扫描差异：端点级 + finding 级（P2-2 第 3 项）。
 
     回答「这轮比基线多测了什么、少了什么」。**基线缺失时显式说明**，
     绝不静默跳过（静默会让读者以为「没差异」）。
+
+    口径：
+      · 端点差异同时给**清单**（endpoints_new_list / endpoints_lost_list），
+        不能只给计数 —— 「多测了什么」要能**点名**。
+      · finding 差异按 (url, type) 配对，清单给到 (url, type, severity)。
+      · 缺基线时 available=False 且 no_baseline=True，
+        报告渲染层据此**显式印出「无基线可比」**，不许静默跳过。
     """
-    res: Dict[str, Any] = {"available": False, "reason": "", "baseline_path": str(baseline_path or "")}
+    res: Dict[str, Any] = {
+        "available": False,
+        "no_baseline": False,
+        "reason": "",
+        "baseline_path": str(baseline_path or ""),
+        "endpoints_new": 0,
+        "endpoints_lost": 0,
+        "findings_new": 0,
+        "findings_lost": 0,
+        "endpoints_new_list": [],
+        "endpoints_lost_list": [],
+        "findings_new_list": [],
+        "findings_lost_list": [],
+    }
     if not baseline_path:
-        res["reason"] = "未提供基线报告，无法比较"
+        res["no_baseline"] = True
+        res["reason"] = "未提供基线报告，无法比较（无基线可比）"
         return res
     if not os.path.isfile(baseline_path):
-        res["reason"] = f"基线文件不存在：{baseline_path}"
+        res["no_baseline"] = True
+        res["reason"] = "基线文件不存在：%s（无基线可比）" % baseline_path
         return res
     try:
         with open(baseline_path, "r", encoding="utf-8") as f:
             base = json.load(f)
     except Exception as exc:  # noqa: BLE001
-        res["reason"] = f"基线读取失败：{exc}"
+        res["no_baseline"] = True
+        res["reason"] = "基线读取失败：%s（无基线可比）" % exc
+        return res
+    if not isinstance(base, dict):
+        res["no_baseline"] = True
+        res["reason"] = "基线内容不是报告结构，无法比较（无基线可比）"
         return res
 
     def _eps(d):
@@ -1288,28 +1478,47 @@ def _scan_diff_vs_baseline(report_data: Dict, baseline_path: str) -> Dict[str, A
                 out.add(str(x.get("url") if isinstance(x, dict) else x))
             except Exception:  # noqa: BLE001
                 pass
+        for x in (d.get("js_endpoints") or []):
+            if isinstance(x, str) and x:
+                out.add(x)
         return out
 
-    def _keys(d):
-        out = set()
+    def _findings(d):
+        out = {}
         for x in (d.get("vulnerabilities") or []):
             if not isinstance(x, dict):
                 continue
-            out.add((str(x.get("url") or ""), str(x.get("type") or "")))
+            key = (str(x.get("url") or ""), str(x.get("type") or ""))
+            out[key] = x
         return out
 
     cur_eps, base_eps = _eps(report_data), _eps(base)
-    cur_ks, base_ks = _keys(report_data), _keys(base)
+    cur_fs, base_fs = _findings(report_data), _findings(base)
+    cur_ks, base_ks = set(cur_fs), set(base_fs)
+
+    def _row(v):
+        return {
+            "url": str(v.get("url") or ""),
+            "type": str(v.get("type") or ""),
+            "severity": str(v.get("severity") or ""),
+        }
+
     res.update({
         "available": True,
+        "no_baseline": False,
         "endpoints_new": len(cur_eps - base_eps),
         "endpoints_lost": len(base_eps - cur_eps),
         "findings_new": len(cur_ks - base_ks),
         "findings_lost": len(base_ks - cur_ks),
+        "endpoints_new_list": sorted(cur_eps - base_eps)[:200],
+        "endpoints_lost_list": sorted(base_eps - cur_eps)[:200],
+        "findings_new_list": [_row(cur_fs[k]) for k in sorted(cur_ks - base_ks)][:200],
+        "findings_lost_list": [_row(base_fs[k]) for k in sorted(base_ks - cur_ks)][:200],
         "baseline_scan_time": base.get("scan_time"),
         "current_scan_time": report_data.get("scan_time"),
     })
     return res
+
 
 def _coverage_evidence() -> Optional[Dict]:
     """取本次进程的覆盖账本判定；**渲染路径专用，零副作用**。
@@ -1590,6 +1799,10 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
     poc_artifacts_html = _render_poc_artifacts_section(enhanced_report)
     # R2-A S2: 溯源来源分布段
     source_attribution_html = _render_source_attribution_section(vulns)
+    # 2026-10-25 P2-2：双账块 + 两版差异块真正**接进渲染层**。
+    # 此前这两块只有定义没有消费方（= 本仓头号缺陷族「声明 ≠ 接线」）。
+    dual_ledger_html = _render_dual_ledger_block(enhanced_report)
+    version_diff_html = _render_version_diff_block(enhanced_report)
 
     html_content = f"""
 <!DOCTYPE html>
@@ -1645,6 +1858,8 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
         </div>
 
         {lifecycle_block}
+        {dual_ledger_html}
+        {version_diff_html}
 
         <h2>📊 可视化统计</h2>
         <div class="charts">

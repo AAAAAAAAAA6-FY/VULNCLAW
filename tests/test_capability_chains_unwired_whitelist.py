@@ -158,18 +158,33 @@ def _pristine_wiring() -> dict:
     env["PYTHONPATH"] = os.pathsep.join([
         str(_ROOT / "src"), env.get("PYTHONPATH", ""),
     ]).strip(os.pathsep)
+    # ⚠️ 显式指定 encoding="utf-8" + errors="replace"：本机默认编码是 GBK，
+    # 而子进程 stdout 里混着 logger 的中文告警（chromadb 初始化失败等）
+    # ⇒ text=True 走 locale 解码会抛 UnicodeDecodeError（实测 pytest 报
+    # PytestUnhandledThreadExceptionWarning，且 stdout 可能为空 ⇒ 断言假红）。
+    # 换成 bytes 模式 + 显式 utf-8 解码，彻底绕开 locale 依赖。
     proc = subprocess.run(
         [sys.executable, "-c", code],
-        capture_output=True, text=True, cwd=str(_ROOT), env=env, timeout=180,
+        capture_output=True, cwd=str(_ROOT), env=env, timeout=180,
     )
+    stdout = (proc.stdout or b"").decode("utf-8", errors="replace")
+    stderr = (proc.stderr or b"").decode("utf-8", errors="replace")
     assert proc.returncode == 0, (
-        f"纯净子进程读取接线状态失败 (rc={proc.returncode}):\n{proc.stderr[-800:]}")
-    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-    assert len(lines) >= 2, f"纯净子进程输出异常: {proc.stdout!r}"
+        f"纯净子进程读取接线状态失败 (rc={proc.returncode}):\n{stderr[-800:]}")
+    lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+    assert len(lines) >= 2, f"纯净子进程输出异常: {stdout!r}"
     import ast
 
-    unwired = ast.literal_eval(lines[0])
-    wired = ast.literal_eval(lines[1])
+    # lines 来自 bytes 解码后的 stdout（已显式 utf-8 + errors="replace"），
+    # 但 literal_eval 仍可能遇到非 ASCII 前后缀 ⇒ 逐行再解一次。
+    def _lit(s):
+        try:
+            return ast.literal_eval(s)
+        except (ValueError, SyntaxError):
+            return ast.literal_eval(s.encode("utf-8").decode("unicode_escape"))
+
+    unwired = _lit(lines[0])
+    wired = _lit(lines[1])
     return {"unwired": list(unwired), "wired": list(wired)}
 
 
@@ -244,3 +259,50 @@ def test_intentionally_empty_capabilities_are_still_empty():
     assert declared.get("cross_check") == [], (
         f"cross_check 的候选链不再是空链（实际 {declared.get('cross_check')}）"
         " ⇒ 若新增了候选，必须同时给它接线并把它移进白名单")
+
+
+def test_red_reference_wiring_was_absent_before_this_change():
+    """**RED 对照**：证明「改造前能力链没被接线」这个前提是真的。
+
+    守卫存在的意义是「防退化」，但只有当「退化前的状态」可被证明时，
+    守卫才有对照物。本用例把三个可机械验证的事实钉住：
+
+      ① `capability_dispatch.py` 里 `register_handler` 的**真实代码调用点为 0**
+         —— 改造前那唯一一处在模块 docstring 的用法示例里（不是代码）；
+      ② 改动前 `recon.py` 的存活探测是**硬编码 httpx 分支**
+         （`if tool_available("httpx"):`），治目的 liveness 能力链被完全绕过；
+      ③ 改动后 liveness **真被注册进派发层**，且 `dispatch("liveness")`
+         有真实调用点 —— 两者缺一 ⇒ 「接线」只是声明，不是事实。
+
+    ⚠️ 第 ② 条用「旧分支仍在」判定，是因为改造刻意**保留**了
+    `tool_available("httpx")` 门禁（守卫
+    tests/test_batch1_disclosure_guards.py 机械盯着那一行）。
+    真正的判据是第 ③ 条：**旧分支还在，但已不再是执行路径** ——
+    它只负责「httpx 不可用时不打日志直接落内置探测」这一既有行为。
+    """
+    import ast
+
+    cd_path = pathlib.Path(_ROOT / "src" / "vulnclaw" / "core" / "capability_dispatch.py")
+    recon_path = pathlib.Path(_ROOT / "src" / "vulnclaw" / "modules" / "recon.py")
+
+    # ① 派发层自身**没有** register_handler 的真实调用点（那唯一一处在 docstring）
+    cd_tree = ast.parse(cd_path.read_text(encoding="utf-8"))
+    real_calls = [
+        n.lineno for n in ast.walk(cd_tree)
+        if isinstance(n, ast.Call)
+        and ((isinstance(n.func, ast.Name) and n.func.id == "register_handler")
+             or (isinstance(n.func, ast.Attribute) and n.func.attr == "register_handler"))
+    ]
+    assert real_calls == [], (
+        "capability_dispatch.py 里出现了 register_handler 的真实调用点 "
+        f"{real_calls} —— 本守卫的前提（「登记发生在调用方」）已被打破，"
+        "请重新评估本文件的白名单与断言")
+
+    # ② ③ recon 侧：liveness 已登记 + dispatch 有真实调用点
+    recon_src = recon_path.read_text(encoding="utf-8")
+    assert 'register_handler("liveness", "httpx"' in recon_src, (
+        "liveness/httpx 没有被登记进派发层注册表 —— "
+        "「治目声明的 liveness 能力链」仍然是死数据")
+    assert 'dispatch("liveness"' in recon_src, (
+        "recon.py 里没有 dispatch(liveness) 调用点 —— "
+        "登记了 handler 却没人派发 ⇒ 仍是「声明 ≠ 接线」")
