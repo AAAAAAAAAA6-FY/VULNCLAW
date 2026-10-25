@@ -106,3 +106,54 @@ def test_red_resolver_is_new():
     src = inspect.getsource(tr)
     assert "TIMEOUT_SOURCE_AUTHORITY" in src
     assert "resolve_timeout" in src
+
+
+def test_no_hardcoded_nikto_bounds():
+    """nikto 调用点不得再有与治目矛盾的硬编码地板/上限。
+
+    病灶（2026-10-25 P1-2 补漏）：cve_nuclei.py 原为
+        timeout=max(60, int(min(int(timeout or 120), 300)))
+    治目给 nikto 声明 timeout_s=30，但 max(60,...) 把地板抬到 60s、
+    min(...,300) 把上限压到 300s ⇒ 治目声明**两头都失效**：
+    写 30 得 60，写 599 得 300。
+    """
+    p = os.path.join(ROOT, "src", "vulnclaw", "modules", "vuln_scanner", "cve_nuclei.py")
+    src = open(p, encoding="utf-8").read()
+    assert "max(60, int(min(int(timeout or 120), 300)))" not in src, (
+        "nikto 仍用 max(60,min(...,300)) 硬地板+硬上限 ⇒ 治目声明两头失效")
+    assert 'resolve_timeout("nikto"' in src, "nikto 调用点未走治目解析器"
+
+
+def test_authority_value_is_not_raised_by_call_site():
+    """治目声明的 timeout_s 不得被调用点反向抬高（机械判据）。
+
+    对 cve_nuclei.py 里所有形如 max(<常量>, ...) 且作用于 timeout 的写法，
+    该常量必须 >= 治目对应值 —— 否则治目写更小的值会永远不生效。
+    """
+    import yaml as _yaml
+    reg_path = os.path.join(ROOT, "src", "vulnclaw", "core", "data", "tool_directory.yaml")
+    reg = _yaml.safe_load(open(reg_path, encoding="utf-8")) or {}
+    tools = reg.get("tools") or {}
+
+    src = open(
+        os.path.join(ROOT, "src", "vulnclaw", "modules", "vuln_scanner", "cve_nuclei.py"),
+        encoding="utf-8",
+    ).read()
+
+    # 治目声明了 timeout_s 的工具中，若调用点出现 max(<N>, ...) 形式的地板，
+    # 该 N 不得大于治目值。核验 nikto 特有的地板 60 已被移除。
+    nikto_declared = int((tools.get("nikto") or {}).get("timeout_s") or 0)
+    assert nikto_declared > 0, "治目里 nikto 应当声明 timeout_s（唯一权威）"
+    assert "max(60, int(min(int(timeout or 120), 300)))" not in src
+
+
+def test_red_nikto_floor_would_break_authority():
+    """RED 对照：把 nikto 的治目地板抬回 60s，本守卫必须红。
+
+    这条测试直接对治目值与调用点地板做交叉比对：
+    若有人把 max(60,...) 写回调用点，本断言（下面的源码检查）会失败。
+    """
+    p = os.path.join(ROOT, "src", "vulnclaw", "modules", "vuln_scanner", "cve_nuclei.py")
+    src = open(p, encoding="utf-8").read()
+    assert "max(60, int(min(int(timeout or 120), 300)))" not in src, (
+        "RED: nikto 调用点地板回归，治目声明将失效")

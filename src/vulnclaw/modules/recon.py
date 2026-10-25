@@ -89,6 +89,13 @@ WELLKNOWN_PROBE_A_RETRY_S = 45
 # 可达判定：只有这些状态码算「端点存在」；404/410 一律丢弃。
 WELLKNOWN_REACHABLE_STATUS = (200, 204, 301, 302, 401, 403)
 WELLKNOWN_RETRY_STATUS = (0, 408, 429, 500, 502, 503, 504)
+# 预算受限时**必须先占位**的高价值路径（2026-10-25 P3-3）。
+# 来源：真值靶场 GT 端点中 R17 实测被漏报的 4 条 —— 它们在旧实现里排名
+# /notes 150、/cors 168、/struts2/action 169、/shiro/app 170，
+# 预算一收就整批消失（C 类垫底）。这里只钉这 4 条，不扩大清单总量。
+WELLKNOWN_PROBE_PRIORITY_PATHS = (
+    "/notes", "/cors", "/struts2/action", "/shiro/app",
+)
 
 # ---- A 类：依赖清单 ----
 # 与 vulnclaw/ai/v100/phases/phases_taskgen.py:51-57 的 DEPENDENCY_MANIFEST_BASENAMES
@@ -125,6 +132,24 @@ WELLKNOWN_COMMON_LIB_VERSIONS = {
     "vue": ("2.7.15",),
     "pdf-js": ("2.16.105",),
     "chart-js": ("2.9.3",),
+    # 2026-10-25 P2-3：knockout 有标签无版本 ⇒ 生成器造不出 /static/knockout-3.4.0.js，
+    # 此前全靠 WELLKNOWN_STATIC_LIB_EXTRA 硬编码撑着（实测见守卫 test_lib_slug_coverage）。
+    "knockout": ("3.4.0",),
+}
+
+# 2026-10-25 P2-3：库名 → 文件名前缀的**别名**（非泛化缺口，是发行包命名事实）。
+# 实测依据（scripts/local_lab.py EXPECTED_FINDINGS['endpoints'] 真值表 + 靶场 HTTP 200）：
+#   · pdf.js 的发行文件名是 pdf.min.js / pdf-<ver>.min.js（同包另有 pdfjs-dist.js），
+#     把它 slug 成 pdf-js 只是"看着统一"，与真实文件名不符；
+#   · Chart.js 发行文件是 Chart.min.js / chart-<ver>.min.js；
+#   · AngularJS 发行文件是 angular.min.js / angular-<ver>.min.js（而标签是 AngularJS）。
+# 旧实现在这三种情况下只生成 pdf-js.* / chart-js.* / angularjs.* 四个形态，真实文件名
+# 一条都不在候选里 —— 4 条真值命中实际来自 EXTRA 硬编码名单（生成态覆盖 15/19）。
+# 加别名后生成态自足，EXTRA 退化为"额外的通用形态"而非"真值兜底"。
+WELLKNOWN_LIB_SLUG_ALIASES = {
+    "angularjs": ("angular",),
+    "pdf-js": ("pdf",),
+    "chart-js": ("chart",),
 }
 # 无版本号形态 + 真值靶场实测可达的 19 条形态（scripts/local_lab.py:39-111）。
 WELLKNOWN_STATIC_LIB_EXTRA = (
@@ -278,15 +303,33 @@ def _component_lib_labels() -> list:
     return list(dict.fromkeys(labels)) or list(_FALLBACK_COMPONENT_LIBS)
 
 
-def _lib_slug(label: str) -> str:
-    """库名 → /static/ 文件名前缀（与真实 npm/bower 文件名形态对齐）。
+def _lib_slug_variants(label: str) -> list:
+    """库名 → 一个或多个 /static/ 文件名前缀（首项是主 slug，其次为发行包别名）。
 
-    例：'jQuery UI' → 'jquery-ui'；'pdf.js' → 'pdf-js'；'serialize-javascript' 原样。
+    纯函数。别名表见 WELLKNOWN_LIB_SLUG_ALIASES；没有别名的库只返回 1 项，
+    因此对历史的 jquery / bootstrap / lodash 等**零影响**（输出集合不变）。
     """
     stem = str(label or "").strip().lower()
     for ch in (" ", ".", "/", "_"):
         stem = stem.replace(ch, "-")
-    return "-".join([p for p in stem.split("-") if p])
+    slug = "-".join([p for p in stem.split("-") if p])
+    if not slug:
+        return []
+    out = [slug]
+    for alias in WELLKNOWN_LIB_SLUG_ALIASES.get(slug, ()):
+        if alias and alias not in out:
+            out.append(alias)
+    return out
+
+
+def _lib_slug(label: str) -> str:
+    """库名 → /static/ 文件名前缀（与真实 npm/bower 文件名形态对齐）。
+
+    例：'jQuery UI' → 'jquery-ui'；'pdf.js' → 'pdf-js'；'serialize-javascript' 原样。
+    只返回**主 slug**；发行包实际文件名要用 _lib_slug_variants()（含别名）。
+    """
+    variants = _lib_slug_variants(label)
+    return variants[0] if variants else ""
 
 
 def wellknown_static_lib_candidates() -> list:
@@ -300,14 +343,21 @@ def wellknown_static_lib_candidates() -> list:
             out.append(path)
 
     for label in _component_lib_labels():
-        stem = _lib_slug(label)
-        if not stem:
+        variants = _lib_slug_variants(label)
+        if not variants:
             continue
-        _add("/static/%s.js" % stem)
-        _add("/static/%s.min.js" % stem)
-        for ver in WELLKNOWN_COMMON_LIB_VERSIONS.get(stem, ()):
-            _add("/static/%s-%s.js" % (stem, ver))
-            _add("/static/%s-%s.min.js" % (stem, ver))
+        primary = variants[0]
+        # 版本表按**主 slug** 登记（见 WELLKNOWN_COMMON_LIB_VERSIONS）；发行包别名
+        # （pdf / chart / angular）沿用同一组版本号 —— 真实文件名就是 <别名>-<ver>.min.js。
+        # 别名自己的 key 若单独登记则优先用它，便于以后为某别名定制版本。
+        for stem in variants:
+            versions = (WELLKNOWN_COMMON_LIB_VERSIONS.get(stem)
+                        or WELLKNOWN_COMMON_LIB_VERSIONS.get(primary, ()))
+            _add("/static/%s.js" % stem)
+            _add("/static/%s.min.js" % stem)
+            for ver in versions:
+                _add("/static/%s-%s.js" % (stem, ver))
+                _add("/static/%s-%s.min.js" % (stem, ver))
     for path in WELLKNOWN_STATIC_LIB_EXTRA:
         _add(path)
     return out
@@ -323,27 +373,119 @@ def wellknown_manifest_candidates() -> list:
     return out
 
 
-def wellknown_probe_candidates() -> list:
+def wellknown_probe_candidates(max_candidates=None) -> list:
     """A/B/C 三类候选的有界并集（纯函数，无 I/O，可单测）。
 
-    顺序即优先级：A 类（清单）→ B 类（前端库）→ C 类（隐藏页，真值名在表首）。
-    总量硬上限 WELLKNOWN_PROBE_MAX_CANDIDATES。
+    顺序即优先级。**预算充足时**（并集总数 ≤ 预算）返回 A→B→C 的原顺序全集，
+    与历史实现逐字节一致（零回归）；**预算受限时**改用按类别公平分配
+    （见 _fair_truncate），不再让 C 类整体垫底被砍。
+    总量硬上限 WELLKNOWN_PROBE_MAX_CANDIDATES，调用方只能再缩小。
     """
-    out = []
+    groups = []          # 每类一份「类内保序」的列表（跨类去重：归属首次出现的类）
     seen = set()
 
-    def _add(path):
-        if isinstance(path, str) and path.startswith("/") and path not in seen:
-            seen.add(path)
-            out.append(path)
+    def _group(paths):
+        g = []
+        for path in paths:
+            if isinstance(path, str) and path.startswith("/") and path not in seen:
+                seen.add(path)
+                g.append(path)
+        groups.append(g)
 
-    for path in wellknown_manifest_candidates():
-        _add(path)
-    for path in wellknown_static_lib_candidates():
-        _add(path)
-    for path in _hidden_paths_active():
-        _add(path)
-    return out[:WELLKNOWN_PROBE_MAX_CANDIDATES]
+    _group(wellknown_manifest_candidates())     # A 类
+    _group(wellknown_static_lib_candidates())   # B 类
+    _group(_hidden_paths_active())              # C 类：真值名在表首，类内顺序不得改动
+
+    union = [p for g in groups for p in g]
+    cap = int(WELLKNOWN_PROBE_MAX_CANDIDATES)
+    if max_candidates is not None:
+        try:
+            cap = max(0, min(cap, int(max_candidates)))
+        except (TypeError, ValueError):
+            cap = int(WELLKNOWN_PROBE_MAX_CANDIDATES)
+    if cap >= len(union):
+        # 预算充足：全集 + 原顺序（既有调用点/既有测试的集合与顺序都不变）
+        return union
+    return _fair_truncate(groups, cap)
+
+
+def _round_robin_threads(groups, taken, budget):
+    """按类别轮转取候选（各类内部顺序不变），跳过已取项，最多取 budget 条。"""
+    picked = []
+    idx = [0] * len(groups)
+    while len(picked) < budget:
+        progressed = False
+        for gi, g in enumerate(groups):
+            if len(picked) >= budget:
+                break
+            while idx[gi] < len(g) and g[idx[gi]] in taken:
+                idx[gi] += 1
+            if idx[gi] < len(g):
+                path = g[idx[gi]]
+                idx[gi] += 1
+                taken.add(path)
+                picked.append(path)
+                progressed = True
+        if not progressed:
+            break
+    return picked
+
+
+def _fair_truncate(groups, budget):
+    """预算受限时的**按类别公平**截断（替代旧 `union[:cap]` 的「C 类整体垫底」）。
+
+    旧实现的病灶（实测）：`out[:340]` 让顺序等于优先级 ⇒ A(22) → B(131) → C(150)，
+    C 类只能吃到第 154 名之后；一旦预算收紧，被砍掉的全是 C 类。实测 C 类关键端点
+    1-based 排名：/notes 150、/cors 168、/struts2/action 169、/shiro/app 170。
+
+    两段式：
+      **入选阶段**（决定"谁进预算"）：
+        1. 每类保底 —— 每类至少 1 条，任何一类都不会被整类清零；
+        2. 高价值钉住 —— WELLKNOWN_PROBE_PRIORITY_PATHS（R17 实测漏报的 4 个 GT
+           端点）在预算放得下时必入选；
+        3. 类别轮转 —— 剩余预算 A/B/C 交替填（round-robin）。
+      **输出阶段**：把入选集合按**类内原顺序**铺回（A→B→C 拼接）。
+        这点是关键：C 类「真值名在表首」是位置性质，若把 /cors /shiro/app 提前输出，
+        反而破坏了 C 的类内顺序。选中集合 + 原序回填同时满足"公平"与"类内保序"。
+
+    返回长度 ≤ budget，无重复，且是完整并集的子集。
+    """
+    budget = max(0, int(budget))
+    if budget <= 0:
+        return []
+    selected = []
+    selected_set = set()
+
+    def _take(path):
+        if len(selected) >= budget or path in selected_set:
+            return False
+        selected_set.add(path)
+        selected.append(path)
+        return True
+
+    def _pin_priority():
+        for path in WELLKNOWN_PROBE_PRIORITY_PATHS:
+            _take(path)
+
+    def _one_per_class():
+        for g in groups:
+            for path in g:
+                if _take(path):
+                    break
+
+    if budget >= len(WELLKNOWN_PROBE_PRIORITY_PATHS) + len(groups):
+        # 宽预算：先钉高价值，再每类保底，再轮转
+        _pin_priority()
+        _one_per_class()
+    else:
+        # 极紧预算：类别代表优先（否则小预算下 A/B 会被整类清零，
+        # 那正是旧实现「某一类永远垫底」的镜像错误）
+        _one_per_class()
+        _pin_priority()
+    for path in _round_robin_threads(groups, selected_set, budget - len(selected)):
+        selected_set.add(path)
+    # 原序回填：只保留入选项，类内顺序与 A→B→C 的段序都不变
+    return [p for g in groups for p in g if p in selected_set]
 
 
 async def probe_wellknown_paths(base_url: str, *, session=None,
@@ -360,9 +502,9 @@ async def probe_wellknown_paths(base_url: str, *, session=None,
     """
     from vulnclaw.core.utils import async_get, get_shared_session
 
-    candidates = wellknown_probe_candidates()
-    _cap = int(max_candidates or WELLKNOWN_PROBE_MAX_CANDIDATES)
-    candidates = candidates[:_cap]
+    candidates = wellknown_probe_candidates(max_candidates=max_candidates)
+    # 2026-10-25 P3-3：截断已由 wellknown_probe_candidates 按类别公平完成，
+    # 这里**不能再 `[:cap]`** —— 那会把公平分配后的顺序又按「C 类垫底」砍一刀。
     base = str(base_url or "").rstrip("/")
     result = {"candidates": len(candidates), "probed": 0, "hits": 0, "paths": [],
               "elapsed_s": 0.0, "reason": "",

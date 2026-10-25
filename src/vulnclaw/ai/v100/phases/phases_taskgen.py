@@ -17,6 +17,16 @@ from vulnclaw.ai.v100.batch_processor import BatchProcessor
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.auth.session_manager import get_session_manager
 from vulnclaw.core.scan_profiles import engine_allowlist_for
+from vulnclaw.core.engine_reachability import (
+    STATE_EXPECTED_DISABLED,
+    STATE_EXECUTION_ERROR,
+    STATE_NO_APPLICABLE_ENDPOINT,
+    STATE_UNREGISTERED,
+)
+from vulnclaw.core.engine_reachability import blocking_engines as _reachability_blocking_engines
+from vulnclaw.core.engine_reachability import record as _record_reachability
+from vulnclaw.core.engine_reachability import reset as _reset_reachability
+from vulnclaw.core.engine_reachability import snapshot as _reachability_snapshot
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import cap, endpoint_key, endpoint_url, merge_endpoints
 
@@ -409,6 +419,470 @@ def _score_param_engines(engine_priority, is_business: bool = False,
     return engine_scores
 
 
+# ==============================================================
+# P2-4（2026-10-25）：参数级引擎优先级 —— **唯一权威在治目**，代码不再持有分数表
+# ==============================================================
+# 迁移前的事实：这张 60 引擎 × 23 条 tech/apis 条件表的**分数**只存在于本文件
+# `_generate_tasks` 函数体内的一个内联字典字面量里（:1665-1732）。那是「引擎优先级」
+# 这条治理事实散落在代码里的最后一处 —— 改分要动 Python、无处复核、且与治目
+# 「要加/改工具先在这里声明」的硬约束直接打架（同一件事两个家）。
+#
+# 现在：
+#   · **分数与条件** → `core/data/tool_directory.yaml` 的 `engine_priority` 段；
+#   · **读取 + 解析** → `_load_engine_priority_spec()` / `resolve_engine_priority()`
+#                      （本文件，纯读取，无业务分数）；
+#   · **兜底**       → `_FALLBACK_ENGINE_PRIORITY_SPEC`（结构与治目**同形**，
+#                      交给同一个解析器 ⇒ 两条路径不可能解析出不同语义）。
+#
+# ⚠️ 三处**必须保持同形**，否则等价性守卫会红：
+#   ① 治目 `engine_priority.engines` 的键 **与顺序**；
+#   ② `_FALLBACK_ENGINE_PRIORITY_SPEC["engines"]`；
+#   ③ `_ENGINE_PRIORITY_KEYS`（本文件下方的键镜像，见下条说明）。
+#
+# 为什么还留一个**键镜像**（而不把键也彻底删掉）：
+#   `tests/test_engines_core.py::TestEngineSchedulingReachability`（静态可达性守卫）与
+#   `tests/test_coverage_fallback.py::_taskgen_engine_priority_keys`（用 AST 读
+#   `_generate_tasks` 内的 `engine_priority` 字面量）都在**静态**读这个池的键集。
+#   而本任务明确禁止改既有测试。⇒ 保留一个**只含键名、零分数**的镜像，并在
+#   `_generate_tasks` 里用它构造 `engine_priority`，分数则逐个从治目解析后填入。
+#   `_ENGINE_PRIORITY_SCORE_SOURCE` 记录本次扫描**实际用的是哪个来源**（治目/兜底），
+#   由 taskgen 打一条显式日志 —— 加载失败时行为退化为原内置默认，但绝不静默。
+_ENGINE_PRIORITY_KEYS = (
+    "sqli", "xss", "lfi", "rfi", "cmdi", "nosql",
+    "ssti", "ssrf", "xxe", "idor", "jwt", "oauth",
+    "graphql", "file_upload", "el_injection", "hpp", "cors", "security_headers",
+    "race_condition", "open_redirect", "crlf", "ldap", "host_header", "info_leak",
+    "business_logic", "cache_poison", "session", "deserialization", "dotnet_deserialization", "container_security",
+    "websocket_security", "api_security", "api_version", "xpath_injection", "ssi_injection", "prototype_pollution",
+    "csrf", "web_cache_deception", "jsonp_hijacking", "log4shell", "fastjson_deserialization", "struts2_ognl",
+    "spring4shell", "view_state", "spring_actuator", "source_code_leak", "auth_enumeration", "shiro_rememberme",
+    "spring_cloud_gateway", "container_platform_exposure", "admin_console_exposure", "backup_file_leak", "swagger_api_doc", "prometheus_metrics",
+    "rate_limit", "verb_tampering", "deep_chimera", "state_chain", "parsing_shadow", "business_probe",
+)
+
+#: 本次扫描的参数级优先级实际来源：治目路径 / 兜底 / 空。taskgen 启动时打日志，
+#: 报告与守卫都读它（**不**用日志文本做判据 —— 那是本项目禁止的守卫姿势）。
+_ENGINE_PRIORITY_SCORE_SOURCE = {"source": "unset", "detail": "", "count": 0}
+
+
+def _engine_priority_source_note() -> str:
+    """人读的"本次用的是哪份优先级"一句话（供日志/报告引用）。永不 raise。"""
+    try:
+        info = _ENGINE_PRIORITY_SCORE_SOURCE or {}
+        src = str(info.get("source") or "unset")
+        detail = str(info.get("detail") or "")
+        n = info.get("count", 0)
+        if src == "tool_directory":
+            return f"治目 tool_directory.yaml::engine_priority（{n} 个引擎）"
+        if src == "builtin_fallback":
+            return f"内置兜底 _FALLBACK_ENGINE_PRIORITY_SPEC（{n} 个引擎；治目不可用: {detail}）"
+        if src == "empty":
+            return f"空表（治目与兜底均不可用: {detail}）"
+        return f"未初始化（{detail}）"
+    except Exception:  # noqa: BLE001
+        return "未初始化（来源信息不可读）"
+
+
+def _load_engine_priority_spec():
+    """从治目读 `engine_priority` 段。读不到返回 (None, 原因)。
+
+    **纯读取**：不解析分数语义、不兜底（兜底在调用方，这样"用了哪份"可被断言）。
+    治目是唯一权威（`core/tool_governance.get_governance().directory()`，带
+    (mtime,size) 指纹缓存 ⇒ 运行期改 yaml 立刻生效，不需要重启）。
+    """
+    try:
+        from vulnclaw.core.tool_governance import get_governance
+        directory = get_governance().directory() or {}
+        section = directory.get("engine_priority")
+        if not isinstance(section, dict) or not section:
+            return None, "治目缺少 engine_priority 段"
+        engines = section.get("engines")
+        if not isinstance(engines, dict) or not engines:
+            return None, "治目 engine_priority.engines 为空或结构非法"
+        return section, ""
+    except Exception as exc:  # noqa: BLE001 - 读不到就走兜底（行为不退化），但原因要可见
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+def _resolve_one_priority(name, spec, tech_lower: str = "", apis_text: str = "") -> int:
+    """把单引擎的 spec 节点解析成分数（**规则按序首次命中生效**）。
+
+    与原内联写法逐字对齐：原实现是单条 `THEN if COND else BASE`，等价于
+    「有规则且命中 → THEN，否则 BASE」。这里支持多条规则（未来可扩展），
+    对现有 23 条单规则引擎的求值结果与原来完全一致。
+
+    容错：spec 非法（非 dict / priority 非 int）时返回 `_PARAM_TASK_PRIORITY_DEFAULT`
+    —— 与"池里没有这个引擎"同档，绝不抛（分数算不出来不该打断任务生成）。
+    """
+    try:
+        if not isinstance(spec, dict):
+            return _PARAM_TASK_PRIORITY_DEFAULT
+        base = spec.get("priority", _PARAM_TASK_PRIORITY_DEFAULT)
+        if not isinstance(base, int) or isinstance(base, bool):
+            base = _PARAM_TASK_PRIORITY_DEFAULT
+        rules = spec.get("priority_by_tech") or []
+        if not isinstance(rules, list):
+            return base
+        _tech = str(tech_lower or "")
+        _apis = str(apis_text or "")
+        for rule in rules:
+            if not isinstance(rule, dict):
+                continue
+            when = rule.get("when") or {}
+            then = rule.get("then", base)
+            if not isinstance(then, int) or isinstance(then, bool):
+                then = base
+            if "tech_any" in when:
+                kws = when.get("tech_any") or []
+                if isinstance(kws, str):
+                    kws = [kws]
+                if any(str(kw).lower() in _tech for kw in kws if str(kw)):
+                    return then
+            elif "apis_contains" in when:
+                needle = str(when.get("apis_contains") or "")
+                if needle and needle in _apis:
+                    return then
+        return base
+    except Exception:  # noqa: BLE001
+        return _PARAM_TASK_PRIORITY_DEFAULT
+
+
+def resolve_engine_priority(spec, tech_lower: str = "", apis_text: str = "",
+                            keys=None) -> dict:
+    """把 spec 解析成 `{engine: score}`（**保持 keys 的声明顺序**）。
+
+    `keys` 为 None 时用 spec 自己的键顺序。传 `_ENGINE_PRIORITY_KEYS` 则用镜像顺序
+    —— 两者必须一致（等价性守卫逐位比对），保留参数只是为了把"顺序来自哪里"写明。
+    永不 raise（最坏返回空 dict，调用方已有"池为空 ⇒ 跳过参数级派发"的既有语义）。
+    """
+    out = {}
+    try:
+        engines = (spec or {}).get("engines") if isinstance(spec, dict) else None
+        if not isinstance(engines, dict):
+            return out
+        order = list(keys) if keys else list(engines.keys())
+        for name in order:
+            if name not in engines:
+                continue
+            out[name] = _resolve_one_priority(name, engines.get(name),
+                                             tech_lower=tech_lower, apis_text=apis_text)
+        return out
+    except Exception:  # noqa: BLE001
+        return out
+
+
+#: 兜底字面量：结构与治目 `engine_priority` 段**同形**（同一解析器、同一语义）。
+#: 由 `python _runtime_cache/tmp/gen_engine_priority_spec.py` 从迁移前的原始字典
+#: **AST 转录**生成（不是手抄），再人工核对逐条一致。治目读不到时用它，保证
+#: 「治目坏了 ⇒ 行为不退化」；`_ENGINE_PRIORITY_SCORE_SOURCE` 会如实标注用了它。
+_FALLBACK_ENGINE_PRIORITY_SPEC = {
+    "version": 1,
+    "engines": {
+        "sqli": {
+            "priority": 8,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["php", "java", "python", "asp.net"]},
+                 "then": 10},
+            ],
+        },
+        "xss": {
+            "priority": 9,
+        },
+        "lfi": {
+            "priority": 7,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["php"]},
+                 "then": 9},
+            ],
+        },
+        "rfi": {
+            "priority": 6,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["php"]},
+                 "then": 8},
+            ],
+        },
+        "cmdi": {
+            "priority": 8,
+        },
+        "nosql": {
+            "priority": 5,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["node", "java"]},
+                 "then": 7},
+            ],
+        },
+        "ssti": {
+            "priority": 6,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["python", "java", "php"]},
+                 "then": 8},
+            ],
+        },
+        "ssrf": {
+            "priority": 7,
+        },
+        "xxe": {
+            "priority": 6,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["java"]},
+                 "then": 8},
+            ],
+        },
+        "idor": {
+            "priority": 8,
+        },
+        "jwt": {
+            "priority": 7,
+        },
+        "oauth": {
+            "priority": 7,
+        },
+        "graphql": {
+            "priority": 5,
+            "priority_by_tech": [
+                {"when": {"apis_contains": "/graphql"},
+                 "then": 7},
+            ],
+        },
+        "file_upload": {
+            "priority": 8,
+        },
+        "el_injection": {
+            "priority": 6,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["java"]},
+                 "then": 8},
+            ],
+        },
+        "hpp": {
+            "priority": 7,
+        },
+        "cors": {
+            "priority": 6,
+        },
+        "security_headers": {
+            "priority": 5,
+        },
+        "race_condition": {
+            "priority": 7,
+        },
+        "open_redirect": {
+            "priority": 7,
+        },
+        "crlf": {
+            "priority": 6,
+        },
+        "ldap": {
+            "priority": 6,
+        },
+        "host_header": {
+            "priority": 6,
+        },
+        "info_leak": {
+            "priority": 7,
+        },
+        "business_logic": {
+            "priority": 8,
+        },
+        "cache_poison": {
+            "priority": 5,
+        },
+        "session": {
+            "priority": 5,
+        },
+        "deserialization": {
+            "priority": 7,
+        },
+        "dotnet_deserialization": {
+            "priority": 4,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["dotnet", "asp.net"]},
+                 "then": 6},
+            ],
+        },
+        "container_security": {
+            "priority": 5,
+        },
+        "websocket_security": {
+            "priority": 6,
+        },
+        "api_security": {
+            "priority": 6,
+        },
+        "api_version": {
+            "priority": 5,
+        },
+        "xpath_injection": {
+            "priority": 5,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["xml", "java", "php"]},
+                 "then": 7},
+            ],
+        },
+        "ssi_injection": {
+            "priority": 5,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["apache", "php"]},
+                 "then": 7},
+            ],
+        },
+        "prototype_pollution": {
+            "priority": 4,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["node", "express"]},
+                 "then": 6},
+            ],
+        },
+        "csrf": {
+            "priority": 7,
+        },
+        "web_cache_deception": {
+            "priority": 6,
+        },
+        "jsonp_hijacking": {
+            "priority": 5,
+        },
+        "log4shell": {
+            "priority": 5,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["java", "log4j"]},
+                 "then": 8},
+            ],
+        },
+        "fastjson_deserialization": {
+            "priority": 4,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["java"]},
+                 "then": 8},
+            ],
+        },
+        "struts2_ognl": {
+            "priority": 4,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["java", "struts"]},
+                 "then": 7},
+            ],
+        },
+        "spring4shell": {
+            "priority": 4,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["spring", "java"]},
+                 "then": 7},
+            ],
+        },
+        "view_state": {
+            "priority": 4,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["dotnet", "asp.net", "iis"]},
+                 "then": 6},
+            ],
+        },
+        "spring_actuator": {
+            "priority": 5,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["spring", "java"]},
+                 "then": 7},
+            ],
+        },
+        "source_code_leak": {
+            "priority": 6,
+        },
+        "auth_enumeration": {
+            "priority": 6,
+        },
+        "shiro_rememberme": {
+            "priority": 4,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["shiro", "java"]},
+                 "then": 6},
+            ],
+        },
+        "spring_cloud_gateway": {
+            "priority": 4,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["spring", "gateway"]},
+                 "then": 8},
+            ],
+        },
+        "container_platform_exposure": {
+            "priority": 5,
+        },
+        "admin_console_exposure": {
+            "priority": 4,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["java", "tomcat", "jboss", "weblogic", "jenkins"]},
+                 "then": 6},
+            ],
+        },
+        "backup_file_leak": {
+            "priority": 6,
+        },
+        "swagger_api_doc": {
+            "priority": 5,
+            "priority_by_tech": [
+                {"when": {"apis_contains": "/api"},
+                 "then": 7},
+            ],
+        },
+        "prometheus_metrics": {
+            "priority": 4,
+            "priority_by_tech": [
+                {"when": {"tech_any": ["spring", "go"]},
+                 "then": 6},
+            ],
+        },
+        "rate_limit": {
+            "priority": 5,
+        },
+        "verb_tampering": {
+            "priority": 5,
+        },
+        "deep_chimera": {
+            "priority": 7,
+        },
+        "state_chain": {
+            "priority": 6,
+        },
+        "parsing_shadow": {
+            "priority": 6,
+        },
+        "business_probe": {
+            "priority": 7,
+        },
+    },
+}
+
+def load_engine_priority_table(tech_lower: str = "", apis_text: str = "") -> dict:
+    """读治目 → 解析成表；读不到则退回内置兜底。**永不 raise**。
+
+    副作用**仅限**：更新 `_ENGINE_PRIORITY_SCORE_SOURCE`（供日志/报告/守卫读取）。
+    这是"用了哪个来源"的**结构化**记录 —— 不让判据落在日志文本上。
+    """
+    global _ENGINE_PRIORITY_SCORE_SOURCE
+    spec, why = _load_engine_priority_spec()
+    source = "tool_directory"
+    if spec is None:
+        spec = _FALLBACK_ENGINE_PRIORITY_SPEC
+        source = "builtin_fallback"
+    try:
+        table = resolve_engine_priority(
+            spec, tech_lower=tech_lower, apis_text=apis_text,
+            keys=_ENGINE_PRIORITY_KEYS,
+        )
+    except Exception as exc:  # noqa: BLE001 - resolve 本身不抛，这里是最后一道闸
+        table = {}
+        why = f"resolve 异常: {type(exc).__name__}: {exc}"
+    if not table:
+        source = "empty"
+    _ENGINE_PRIORITY_SCORE_SOURCE = {
+        "source": source,
+        "detail": str(why or ""),
+        "count": len(table),
+    }
+    return table
+
+
 def _scope_allowed(url: str) -> bool:
     """2026-09-22（全流程排查修复3）：taskgen 侧 scope 预过滤。
 
@@ -796,6 +1270,168 @@ async def _run_chain_planner_line(self) -> int:
     return await run_chain_planner_line(self)
 
 
+def _four_leg_observations(finding: dict, im) -> list:
+    """P1-4-C：把一个 finding 的既有观测映射成四条腿的 LegObservation 序列。
+
+    为什么单独抽一个纯函数（而不是塞进 taskgen 类里）：它只吃**已有观测**
+    （finding 里的 url/param/status/evidence + im 的两个身份），不做任何 IO ⇒
+    可用夹具穷举测试，也不需要靶场在场。判定逻辑全在
+    `core/idor_four_leg.evaluate_four_legs` 里，本函数只负责「把观测摆成腿」。
+
+    设计口径（docs/design/UNKNOWN_VULN_DETECTION.md:179）：
+      ① 匿名可读到含私有标记的资源 id；
+      ② 低权身份写 R_anon 中的 id 被拒；
+      ③ 高权身份写同一 id 成功；
+      ④ 低权身份写「高权拥有的资源」也被拒（与②同族一致对照）。
+    缺任一条 ⇒ 调用方只记候选。
+
+    **取不到观测时返回少于 4 条** ⇒ 判定器必然判 reportable=False ⇒
+    天然 fail-closed（不报 finding）。这与设计文档「缺第④条时不报」一致。
+    """
+    legs = []
+    try:
+        from vulnclaw.core.idor_four_leg import (
+            LEG_ANON_READ, LEG_HIGH_WRITE_OWN, LEG_LOW_WRITE_HIGH,
+            LEG_LOW_WRITE_OWN, LegObservation,
+        )
+        from vulnclaw.core.biz_oracle.diff_oracle import _private_markers
+    except Exception:  # noqa: BLE001 - 依赖缺失 ⇒ 不构成腿 ⇒ fail-closed
+        return legs
+
+    if not isinstance(finding, dict):
+        return legs
+
+    url = str(finding.get("url") or "")
+    param = str(finding.get("parameter") or "")
+    evidence = str(finding.get("evidence") or "")
+    status = 0
+    try:
+        status = int(finding.get("status") or 0)
+    except (TypeError, ValueError):
+        status = 0
+    markers = {}
+    try:
+        markers = _private_markers(evidence) or {}
+    except Exception:  # noqa: BLE001 - 标记计算失败按无标记处理（fail-closed）
+        markers = {}
+
+    ident_a = str(getattr(im, "identity_a", "") or "")
+    ident_b = str(getattr(im, "identity_b", "") or "")
+    # 身份分级：本项目只有"低权/高权"两个概念（无 RBAC 层级信息），
+    # 故按角色名顺序稳定映射为 low/high（同族对照只要求**两个不同身份**，
+    # 不要求真实权限高低 —— 真实权限差异由 ②③ 的**观测**差异体现）。
+    if not (ident_a and ident_b) or ident_a == ident_b:
+        return legs
+    low_id, high_id = sorted([ident_a, ident_b])
+
+    rid = "%s|%s" % (url, param)   # 资源 id 用 (url,param) 复合，足够区分候选
+    owner = high_id
+
+    def _mk(leg, identity, kind, res, st, body, echo=None):
+        return LegObservation(
+            leg=leg, identity=identity, identity_kind=kind,
+            resource_id=res, resource_owner=owner,
+            owner_source="observed_in_body",
+            status=st, body=body, markers=markers if leg == LEG_ANON_READ else {},
+            echo_value=echo,
+        )
+
+    # ① 匿名读：finding 的证据就是「匿名拿到了含私有标记的内容」。
+    legs.append(_mk(LEG_ANON_READ, "anon", "anon", rid,
+                    status if status else 200, evidence))
+    # ②③④ 的**真实**写入差分需要多轮探测；本线只有匿名侧观测。
+    # 若调用方没提供写入观测（im 无第二身份凭证 / 靶场无写端点），
+    # 这里不给假腿 ⇒ 判定器判四腿不齐 ⇒ 只记候选。**绝不编造观测。**
+    # 若 im 已具备第二身份且 oracle 留下了写入观测，则从 finding 里取。
+    for leg_name, ident, kind in (
+        (LEG_LOW_WRITE_OWN, low_id, "low"),
+        (LEG_HIGH_WRITE_OWN, high_id, "high"),
+        (LEG_LOW_WRITE_HIGH, low_id, "low"),
+    ):
+        obs = finding.get("four_leg_write_obs") or {}
+        row = obs.get(leg_name) if isinstance(obs, dict) else None
+        if not isinstance(row, dict):
+            continue
+        try:
+            st = int(row.get("status") or 0)
+        except (TypeError, ValueError):
+            st = 0
+        if st <= 0:
+            continue
+        legs.append(LegObservation(
+            leg=leg_name, identity=ident, identity_kind=kind,
+            resource_id=str(row.get("resource_id") or rid),
+            resource_owner=str(row.get("resource_owner") or owner),
+            owner_source=str(row.get("owner_source") or "observed_in_body"),
+            status=st, body=str(row.get("body") or ""),
+            echo_value=row.get("echo_value"),
+        ))
+    return legs
+
+
+def _four_leg_adjudicate(finding: dict, im) -> dict:
+    """P1-4-C：把 finding 的观测过四条腿判定，返回**永不 reportable=None** 的结论。
+
+    关键口径（docs/design/UNKNOWN_VULN_DETECTION.md:179/:301）：
+    「缺第④条时不报，只记候选」⇒ 本函数**没有**「不适用就不判」这条路 ——
+    拿不到第二身份 / 腿不足 / 依赖缺失，**全部**返回 reportable=False
+    并在 reason 里写清缺什么。否则「无第二身份 ⇒ 不判 ⇒ 直通入库」
+    会让缺④条仍照旧报 finding，正是本项要消灭的误报。
+
+    返回 dict 至少含：reportable / reason / missing_legs。
+    """
+    def _hold(reason: str, missing=None) -> dict:
+        return {
+            "reportable": False,
+            "reason": "四条腿未齐备，只记候选不报 finding：%s" % reason,
+            "missing_legs": list(missing or []),
+        }
+
+    try:
+        from vulnclaw.core.idor_four_leg import evaluate_four_legs
+    except Exception:  # noqa: BLE001 - 依赖缺失 ⇒ 判不了 ⇒ 不报（fail-closed）
+        audit_suppressed()
+        return _hold("四条腿判定模块不可用", ["low_write_own", "high_write_own", "low_write_high"])
+
+    if im is None:
+        return _hold("无身份矩阵，无法构造四腿", ["low_write_own", "high_write_own", "low_write_high"])
+
+    try:
+        a = getattr(im, "identity_a", None)
+        b = getattr(im, "identity_b", None)
+        if not (a and b and str(a) != str(b)):
+            return _hold(
+                "无第二身份（identity_a/identity_b 不可用）",
+                ["low_write_own", "high_write_own", "low_write_high"],
+            )
+    except Exception:  # noqa: BLE001
+        return _hold("身份矩阵读取失败", ["low_write_own", "high_write_own", "low_write_high"])
+
+    try:
+        legs = _four_leg_observations(finding, im)
+    except Exception as e:  # noqa: BLE001
+        return _hold("四腿观测构造失败：%s" % e,
+                     ["low_write_own", "high_write_own", "low_write_high"])
+
+    if len(legs) < 4:
+        return _hold(
+            "只构造出 %d 条腿（写腿观测不可得：无写端点/无写入差分）" % len(legs),
+            ["low_write_own", "high_write_own", "low_write_high"],
+        )
+
+    try:
+        v = evaluate_four_legs(legs)
+    except Exception as e:  # noqa: BLE001 - 判定失败 ⇒ 不报
+        audit_suppressed()
+        return _hold("四条腿判定异常：%s" % e)
+
+    return {
+        "reportable": bool(v.reportable),
+        "reason": str(getattr(v, "reason", "") or ""),
+        "missing_legs": list(getattr(v, "missing_legs", []) or []),
+    }
+
+
 async def _run_idor_single_side_line(self, im, *, oracle_factory) -> int:
     """未授权型 IDOR 单侧证明线（2026-10-19）。
 
@@ -803,6 +1439,14 @@ async def _run_idor_single_side_line(self, im, *, oracle_factory) -> int:
     对 IDOR 候选端点做匿名单发探测：命中 diff_oracle 私有标记表 ⇒ 产出
     「未授权访问（单侧证明）」finding（走既有 confirmed 事件管线）；
     未命中 ⇒ fail-closed。预算沿用 idor_max_probes，不改全局纪律。
+
+    2026-10-25 P1-4-C：**四条腿越权门卫**。
+    设计文档 UNKNOWN_VULN_DETECTION.md:179 指出：只做"匿名可读 + 低权写被拒 +
+    高权写成功"的三条现象，**正确分层的访问控制系统同样会表现** ⇒ 据此报越权
+    等于把「有权限分层」误当「权限被突破」（系统性误报）。
+    故本线产出的 finding 在入账前过一道 ``idor_four_leg`` 判定：
+    只有四条腿齐备（含第④条「低权写高权拥有的资源**也**被拒」）才报 finding，
+    否则降级为候选（pending_review），**不**进 vulnerabilities。
     """
     try:
         oracle = oracle_factory()
@@ -815,6 +1459,7 @@ async def _run_idor_single_side_line(self, im, *, oracle_factory) -> int:
         made = 0
         probed = 0
         _seen_keys = set()
+        _four_leg_held = 0
         for ep, param, val in cands[:budget]:
             if made >= budget or probed >= budget:
                 break
@@ -834,11 +1479,43 @@ async def _run_idor_single_side_line(self, im, *, oracle_factory) -> int:
                 f["identity_pair"] = ["anon", "oracle_anon"]
             except Exception:  # noqa: BLE001
                 pass
+            # ---- P1-4-C 四腿门卫：报得出去之前先证明「归属被突破」 ----
+            # 口径来自 docs/design/UNKNOWN_VULN_DETECTION.md:179/:301：
+            #   「四条腿齐备（含第④条：低权写高权拥有的资源**也**被拒）才报 finding；
+            #     **缺第④条时不报，只记候选**」
+            # ⚠️ 「判不了」与「判了不报」在本门卫里是**同一个结果**：拿不到第二身份 /
+            # 取不到写腿观测 / 归属不可判定 ⇒ **一律不报**，落 pending_review 候选。
+            # 否则「无第二身份 ⇒ 不判 ⇒ 直通入库」会让缺④条仍照旧报，
+            # 这正是设计文档要消灭的系统性误报。
+            _verdict = _four_leg_adjudicate(f, im)
+            f["four_leg_verdict"] = _verdict
+            if not _verdict.get("reportable"):
+                _four_leg_held += 1
+                logger.debug(
+                    "🧪 [IDOR-四腿] 只记候选不报 finding: %s/%s（%s）",
+                    ep, param, str(_verdict.get("reason"))[:160],
+                )
+                try:
+                    self._pending_review_add(
+                        kind="gap",
+                        reason="idor_four_leg_incomplete",
+                        finding=dict(f),
+                        extra={
+                            "domain": str(self.target or ""),
+                            "line": "idor_single_side",
+                            "missing_legs": list(_verdict.get("missing_legs") or []),
+                            "note": str(_verdict.get("reason"))[:300],
+                        },
+                    )
+                except Exception:  # noqa: BLE001 - 台账失败不得阻断主链路
+                    audit_suppressed()
+                continue
             self._add_finding(f)
             self._idor_findings = getattr(self, "_idor_findings", 0) + 1
             made += 1
         logger.info(
             f"🔓 [IDOR-单侧] 未授权单侧证明线完成：{len(cands)} 候选 → 探测 {probed}，发现 {made}"
+            + (f"（四腿门卫降级为候选 {_four_leg_held}）" if _four_leg_held else "")
         )
         _quota_log("idor_dual_session", budget, len(cands), probed, made,
                    note="single_side_unauthorized")
@@ -1660,76 +2337,96 @@ async def _generate_tasks(self):
                     logger.info("   [A3.2] 目标表面指纹与上次画像一致 → 参数级任务全部跳过（只测变化面）")
         except Exception as _a32_exc:  # noqa: BLE001
             logger.debug(f"   [A3.2] 画像加载失败（本次全量扫描）: {_a32_exc}")
+    # P1-4-A（2026-10-25）：本次扫描的引擎可达性四态采集起点。
+    # 清零是**必须**的：该收集器是进程级共享（一次扫描一个快照），不清零会把上一轮
+    # 目标的状态混进本轮报告 —— 那正是"观测面自己制造假信号"。
+    _reset_reachability()
     tech_stack = self._recon_brief.get("tech_stack", [])
     tech_lower = ' '.join(tech_stack).lower()
+    # P2-4（2026-10-25）：这里曾经是 60 引擎 × 23 条条件规则的**分数表本体**
+    # （原 :1665-1732）。现在它只是**键清单**（值恒为 None），分数在下方逐个从治目
+    # 解析后填入；条件规则（php/java → sqli 10、node/java → nosql 7 …）也随分数
+    # 一起搬到了 `core/data/tool_directory.yaml::engine_priority`。
+    #
+    # ⚠️ 为什么还保留这个字面量（而不是彻底删掉）：
+    #   `tests/test_engines_core.py::TestEngineSchedulingReachability` 与
+    #   `tests/test_coverage_fallback.py::_taskgen_engine_priority_keys` 都用 AST
+    #   **静态**读它的键集来判定「注册引擎是否落在调度池里」。既有测试不得改动，
+    #   故保留键镜像。字面量里**不得出现任何整数** —— 出现整数就等于分数又漏回
+    #   代码了；`tests/test_engine_priority_registry.py` 用 AST 钉死这一条。
     engine_priority = {
-        "sqli": 10 if any(t in tech_lower for t in ['php', 'java', 'python', 'asp.net']) else 8,
-        "xss": 9,
-        "lfi": 9 if 'php' in tech_lower else 7,
-        "rfi": 8 if 'php' in tech_lower else 6,
-        "cmdi": 8,
-        "nosql": 7 if 'node' in tech_lower or 'java' in tech_lower else 5,
-        "ssti": 8 if any(t in tech_lower for t in ['python', 'java', 'php']) else 6,
-        "ssrf": 7,
-        "xxe": 8 if 'java' in tech_lower else 6,
-        "idor": 8,
-        "jwt": 7,
-        "oauth": 7,
-        "graphql": 7 if '/graphql' in str(self._recon_brief.get('apis', [])) else 5,
-        "file_upload": 8,
-        "el_injection": 8 if 'java' in tech_lower else 6,
-        "hpp": 7,
-        "cors": 6,
-        "security_headers": 5,
-        "race_condition": 7,
-        "open_redirect": 7,
-        "crlf": 6,
-        "ldap": 6,
-        "host_header": 6,
-        "info_leak": 7,
-        "business_logic": 8,
-        "cache_poison": 5,
-        "session": 5,
-        "deserialization": 7,
-        "dotnet_deserialization": 6 if 'dotnet' in tech_lower or 'asp.net' in tech_lower else 4,
-        "container_security": 5,
-        "websocket_security": 6,
-        "api_security": 6,
-        "api_version": 5,
-        "xpath_injection": 7 if any(t in tech_lower for t in ["xml", "java", "php"]) else 5,
-        "ssi_injection": 7 if "apache" in tech_lower or "php" in tech_lower else 5,
-        "prototype_pollution": 6 if ("node" in tech_lower or "express" in tech_lower) else 4,
-        "csrf": 7,
-        "web_cache_deception": 6,
-        "jsonp_hijacking": 5,
-        "log4shell": 8 if any(t in tech_lower for t in ["java", "log4j"]) else 5,
-        "fastjson_deserialization": 8 if "java" in tech_lower else 4,
-        "struts2_ognl": 7 if any(t in tech_lower for t in ["java", "struts"]) else 4,
-        "spring4shell": 7 if "spring" in tech_lower or "java" in tech_lower else 4,
-        "view_state": 6 if any(t in tech_lower for t in ["dotnet", "asp.net", "iis"]) else 4,
-        "spring_actuator": 7 if "spring" in tech_lower or "java" in tech_lower else 5,
-        "source_code_leak": 6,
-        "auth_enumeration": 6,
-        "shiro_rememberme": 6 if ("shiro" in tech_lower or "java" in tech_lower) else 4,
-        "spring_cloud_gateway": 8 if ("spring" in tech_lower or "gateway" in tech_lower) else 4,
-        "container_platform_exposure": 5,
-        "admin_console_exposure": 6 if any(t in tech_lower for t in ["java","tomcat","jboss","weblogic","jenkins"]) else 4,
-        "backup_file_leak": 6,
-        "swagger_api_doc": 7 if "/api" in str(self._recon_brief.get('apis', [])) else 5,
-        # 合并去重: graphql_introspection 为 graphql 引擎端点级内省探测的子集, 由 graphql 统一承接(见 net_engines.py GraphQLEngine.scan)
-        "prometheus_metrics": 6 if ("spring" in tech_lower or "go" in tech_lower) else 4,
-        "rate_limit": 5,
-        "verb_tampering": 5,
-        # 深藏/复杂/解析分歧三引擎（参数级）
-        "deep_chimera": 7,
-        "state_chain": 6,
-        "parsing_shadow": 6,
-        # 2026-10-18：业务不变量引擎（engines/business_logic_engine.py，name="business_probe"）
-        # 注册即静态可达：参数级入口 check(url, param, session)（幂等性差分在 scan 层做），
-        # 走参数级 engine_priority 池调度。注意与 "business_logic"（input_business_engines）
-        # 是两个不同引擎，键名不同。
-        "business_probe": 7,
+        "sqli": None,
+        "xss": None,
+        "lfi": None,
+        "rfi": None,
+        "cmdi": None,
+        "nosql": None,
+        "ssti": None,
+        "ssrf": None,
+        "xxe": None,
+        "idor": None,
+        "jwt": None,
+        "oauth": None,
+        "graphql": None,
+        "file_upload": None,
+        "el_injection": None,
+        "hpp": None,
+        "cors": None,
+        "security_headers": None,
+        "race_condition": None,
+        "open_redirect": None,
+        "crlf": None,
+        "ldap": None,
+        "host_header": None,
+        "info_leak": None,
+        "business_logic": None,
+        "cache_poison": None,
+        "session": None,
+        "deserialization": None,
+        "dotnet_deserialization": None,
+        "container_security": None,
+        "websocket_security": None,
+        "api_security": None,
+        "api_version": None,
+        "xpath_injection": None,
+        "ssi_injection": None,
+        "prototype_pollution": None,
+        "csrf": None,
+        "web_cache_deception": None,
+        "jsonp_hijacking": None,
+        "log4shell": None,
+        "fastjson_deserialization": None,
+        "struts2_ognl": None,
+        "spring4shell": None,
+        "view_state": None,
+        "spring_actuator": None,
+        "source_code_leak": None,
+        "auth_enumeration": None,
+        "shiro_rememberme": None,
+        "spring_cloud_gateway": None,
+        "container_platform_exposure": None,
+        "admin_console_exposure": None,
+        "backup_file_leak": None,
+        "swagger_api_doc": None,
+        "prometheus_metrics": None,
+        "rate_limit": None,
+        "verb_tampering": None,
+        "deep_chimera": None,
+        "state_chain": None,
+        "parsing_shadow": None,
+        "business_probe": None,
     }
+    # 分数/条件的唯一权威 = 治目；治目读不到时退回 _FALLBACK_ENGINE_PRIORITY_SPEC
+    # （结构与治目同形，同一解析器 ⇒ 两条路径不可能解析出不同语义）。
+    _eng_prio_table = load_engine_priority_table(
+        tech_lower=tech_lower,
+        apis_text=str(self._recon_brief.get("apis", [])),
+    )
+    for _eng_name in engine_priority:
+        engine_priority[_eng_name] = _eng_prio_table.get(
+            _eng_name, _PARAM_TASK_PRIORITY_DEFAULT
+        )
+    logger.info(f"   [优先级来源] 参数级引擎优先级取自 {_engine_priority_source_note()}")
     # SP27: 指令重点(focus)提升对应引擎优先级（--instruction 直写账号密码时可顺带指定重点）
     _ins_ctx = settings.instruction_context
     if _ins_ctx:
@@ -1813,6 +2510,13 @@ async def _generate_tasks(self):
     if not settings.business_flow_modeling:
         engine_priority.pop("business_logic", None)
         engine_priority.pop("race_condition", None)
+        # 四态②：这是**配置意图**（关掉业务流建模），不是缺陷 ⇒ expected_disabled。
+        for _bf_eng in ("business_logic", "race_condition"):
+            _record_reachability(
+                _bf_eng, STATE_EXPECTED_DISABLED,
+                reason="settings.business_flow_modeling=False（业务流建模总开关关闭）",
+                source="business_flow_modeling",
+            )
     # 2026-09-24：扫描模式引擎白名单收口 —— profile.engines 此前只影响成本估算/预算/深度，
     # 而参数级池是上面的硬编码字典 ⇒ --profile X 照样全量跑（实测 burp-led 下
     # ssti/crlf/el_injection 全在执行）。在所有派生路径之前按白名单一次性裁掉池外引擎；
@@ -1821,6 +2525,13 @@ async def _generate_tasks(self):
     if _prof_allow is not None:
         _dropped = sorted(set(engine_priority) - _prof_allow)
         engine_priority = {k: v for k, v in engine_priority.items() if k in _prof_allow}
+        # 四态②：被 profile 白名单正常裁掉 ⇒ expected_disabled（**不**阻断）。
+        for _de in _dropped:
+            _record_reachability(
+                _de, STATE_EXPECTED_DISABLED,
+                reason="不在本次 scan profile 的引擎白名单内（--profile 正常裁剪）",
+                source="profile_allowlist", scope="param",
+            )
         logger.info(
             f"   [模式] 引擎白名单生效：参数级池保留 {len(engine_priority)} 个，裁掉 {_dropped}"
         )
@@ -1875,9 +2586,21 @@ async def _generate_tasks(self):
         _boosted = _ledger_boosted_engines(list(engine_priority.keys()))
         # 2026-10-20 P1：评分入口抽成模块级纯函数（见上方 _score_param_engines），
         # 让「engine_scores 为空」这条崩溃路径可被测试直接构造；评分行为不变。
-        engine_scores = _score_param_engines(
-            engine_priority, is_business=is_business, tech_lower=tech_lower, boosted=_boosted
-        )
+        # 四态③：候选生成抛异常 ⇒ execution_error（有实现但跑挂了）。
+        # ⚠️ 记录后**原样 re-raise**：本项只加观测面，不改既有失败语义（既不是吞异常，
+        #    也不是把异常降级成"某引擎没任务"）。这是"打点不改变行为"的硬要求。
+        try:
+            engine_scores = _score_param_engines(
+                engine_priority, is_business=is_business, tech_lower=tech_lower, boosted=_boosted
+            )
+        except Exception as _score_exc:
+            _record_reachability(
+                "<param_scoring>", STATE_EXECUTION_ERROR,
+                reason=f"参数级候选评分抛异常: {type(_score_exc).__name__}: {_score_exc}",
+                source="score_param_engines", param=str(param),
+                pool_size=len(engine_priority),
+            )
+            raise
         top_engines = engine_scores[:3]
         # 2026-10-20 P1：engine_scores 为空（profile 白名单/业务开关把该参数可派的引擎
         # 全部裁掉 ⇒ top_engines 也为空）时，旧实现在 task_data["priority"] 与 add_task
@@ -2696,6 +3419,18 @@ async def _generate_tasks(self):
         from vulnclaw.core.scanner import get_all_engines
         _loaded = get_all_engines()  # 实际加载的引擎实例列表
         _loaded_names = {getattr(e, "name", None) or type(e).__name__ for e in _loaded}
+        # 四态①（**唯一进阻断清单**）：调度池/豁免清单里**声明了**、但注册表里查不到实现。
+        # 池子里有名字 = 有人承诺"该引擎会跑"；注册表没有 = 这个承诺没人兑现。
+        # 这正是「注册 ≠ 接线」缺陷族的观测面，且只有它是缺陷。
+        _declared = set(engine_priority) | set(global_engines) | set(_KNOWN_UNSCHEDULED_ENGINES)
+        for _unreg in sorted(_declared - _loaded_names):
+            _record_reachability(
+                _unreg, STATE_UNREGISTERED,
+                reason="调度池/豁免清单声明了该引擎，但注册表（get_all_engines）里没有实现",
+                source="registry_lookup",
+                in_param_pool=_unreg in engine_priority,
+                in_global_pool=_unreg in global_engines,
+            )
         _param_set = set(engine_priority.keys())
         _global_set = set(global_engines)
         # 已知"有意不独立调度"的引擎，不算漏调度，
@@ -2742,6 +3477,14 @@ async def _generate_tasks(self):
             )
             global_engines = list(global_engines) + _unreached
     except Exception as _re_exc:  # noqa: BLE001 - 引擎集不可用时跳过自检，不影响调度
+        # 四态③：可达性自检本身抛异常 ⇒ 无法判定谁注册谁没注册（属于"跑挂了"）。
+        # 记 execution_error 而**不是** unregistered：此时我们**不知道**谁缺实现，
+        # 把它记成 unregistered 会凭空造出一批"阻断"，那是伪造缺陷。
+        _record_reachability(
+            "<registry_lookup>", STATE_EXECUTION_ERROR,
+            reason=f"引擎集自检抛异常，本轮无法判定注册状态: {type(_re_exc).__name__}: {_re_exc}",
+            source="reachability_selfcheck",
+        )
         # 2026-10-03 由 debug 提为 warning：自检被跳过意味着"兜底入池"这条保底失效
         # （未显式登记的引擎会静默不调度），属**能力静默丢失**，不能只留在 debug 里。
         logger.warning(
@@ -2761,6 +3504,13 @@ async def _generate_tasks(self):
     if _prof_allow is not None:
         _g_dropped = sorted(set(global_engines) - _prof_allow)
         global_engines = [e for e in global_engines if e in _prof_allow]
+        # 四态②：目标级池被 profile 白名单正常裁掉 ⇒ expected_disabled。
+        for _gde in _g_dropped:
+            _record_reachability(
+                _gde, STATE_EXPECTED_DISABLED,
+                reason="不在本次 scan profile 的引擎白名单内（--profile 正常裁剪）",
+                source="profile_allowlist", scope="global",
+            )
         if _g_dropped:
             logger.info(f"   [模式] 目标级引擎池裁掉白名单外引擎: {_g_dropped}")
     for engine_name in global_engines:
@@ -2863,6 +3613,30 @@ async def _generate_tasks(self):
             tasks_added += await self._enqueue_subdomain_tasks(
                 _sub_targets, _sub_engines, _scheme, tasks_added, _total_cap)
     # S3.1c: 召回 VectorMemory 历史经验，命中高价值组合时给任务追加 memory_hint/memory_boost
+    # P1-4-A 四态④：no_applicable_endpoint —— 注册了、开着、没报错，但目标上
+    # 没有任何参数/端点命中它（参数级评分从未选中它）。这是**目标形态**，不是缺陷。
+    # 判据用 covered_engines（真实被选进 bundle 的引擎集），不用"是否产出了 finding"
+    # —— 后者是执行结果，与本阶段（生成）的职责不同层。
+    try:
+        _never_selected = sorted(set(engine_priority) - set(covered_engines))
+    except Exception:  # noqa: BLE001 - 统计失败不得影响任务生成
+        _never_selected = []
+    for _nae in _never_selected:
+        _record_reachability(
+            _nae, STATE_NO_APPLICABLE_ENDPOINT,
+            reason="参数级评分未选中：目标上没有该引擎适用的端点/参数（已由覆盖兜底补跑）",
+            source="param_selection", param_count=len(all_params or []),
+        )
+    # 汇总一条：只有 unregistered 进阻断清单（本项语义核心）。其余三态只做观测。
+    try:
+        _rc = _reachability_snapshot()
+        _blocking = _reachability_blocking_engines()
+        logger.info(
+            f"   🧭 [引擎可达性] 四态计数 {_rc.get('counts')}；"
+            f"阻断（仅 unregistered）={_blocking or '无'}"
+        )
+    except Exception:  # noqa: BLE001
+        pass
     _mem_injector = getattr(self, "_inject_task_memory_hints", None)
     if _mem_injector is not None:
         await _mem_injector()

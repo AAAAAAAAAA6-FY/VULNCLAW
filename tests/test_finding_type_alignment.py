@@ -379,7 +379,7 @@ def _lab_reachable():
         return False
 
 
-@pytest.mark.skipif(not _lab_reachable(), reason="本地靶场 127.0.0.1:8090 未运行")
+@pytest.mark.skipif(not _lab_reachable(), reason=f"本地靶场 {BASE} 未运行")
 def test_real_lab_six_endpoints_are_tp(tmp_path):
     from vulnclaw.core import catch_all, utils as core_utils
 

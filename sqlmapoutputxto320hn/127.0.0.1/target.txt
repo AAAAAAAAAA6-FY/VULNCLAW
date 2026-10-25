@@ -1,1 +1,0 @@
-http://127.0.0.1:8090/sqli (GET)  # C:\Users\39624\Desktop\pentest_platform\thirdparty\sqlmap\sqlmap.py -u http://127.0.0.1:8090/sqli --level 2 --risk 1 --batch --timeout 30 -p id

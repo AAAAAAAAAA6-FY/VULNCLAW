@@ -31,6 +31,8 @@ from types import MethodType
 
 import pytest
 
+from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
+
 from vulnclaw.ai.v100.phases import phases_recon as _pr
 from vulnclaw.config.settings import settings
 
@@ -212,7 +214,7 @@ async def test_no_subdomains_still_probes_main_target(monkeypatch, stub_tools):
     spy = _LogSpy()
     monkeypatch.setattr(_pr, 'logger', spy)
 
-    target = 'http://127.0.0.1:8090'
+    target = LAB_BASE
     orch = _make_orch(target)
     orch._deep_recon_deadline = time.time() + 60
     brief = _new_brief(target)
@@ -238,7 +240,7 @@ async def test_no_subdomains_dead_target_yields_zero_assets(monkeypatch, stub_to
     spy = _LogSpy()
     monkeypatch.setattr(_pr, 'logger', spy)
 
-    target = 'http://127.0.0.1:8090'
+    target = LAB_BASE
     orch = _make_orch(target)
     orch._deep_recon_deadline = time.time() + 60
     brief = _new_brief(target)
@@ -266,7 +268,7 @@ async def test_dead_target_skips_nuclei(monkeypatch, stub_tools):
     spy = _LogSpy()
     monkeypatch.setattr(_pr, 'logger', spy)
 
-    target = 'http://127.0.0.1:8090'
+    target = LAB_BASE
     orch = _make_orch(target)
     orch._deep_recon_deadline = time.time() + 60
     brief = _new_brief(target)

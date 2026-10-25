@@ -1026,7 +1026,10 @@ def _kill_sync_process_tree(proc: Any) -> None:
                 except Exception:  # noqa: BLE001
                     pass
         except ImportError:
-            pass
+            # 2026-10-26：契约 1（test_env_selfcheck）——「缺依赖 ⇒ 静默 return/pass」
+            # 会让能力凭空消失且无人知晓。这里不可用只是**收尾清理降级**（不影响
+            # 取消语义本身），但必须说出来，否则出问题时无从判断是没杀干净。
+            logger.warning("⚠️ [tool_registry] psutil 未安装 ⇒ 子进程树等待降级为直接 kill")
         except Exception:  # noqa: BLE001 - 清理失败不影响异常语义
             pass
     try:

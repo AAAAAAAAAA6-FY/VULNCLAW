@@ -29,8 +29,15 @@ import pytest
 # ---------------------------------------------------------------------------
 # 上限（模块级常量，改这里就是"收紧/放宽守卫"的唯一入口）
 # ---------------------------------------------------------------------------
-#: 2026-10-25：参数化落地前基线。每完成一步改造就把这里下调到当前实测值。
-MAX_HARDCODED_LINES = 173
+#: 2026-10-25（P1-5 收尾）：A 类参数化落地后，从 173 下调到实测终值。
+#: 口径 = `grep -rn "<基址字面量>" tests/ --include="*.py" | grep -v tests/lab.py | wc -l`
+#: （本文件的 `_offending_lines` 就是逐行计数、豁免 lab.py，与 grep 口径一致）。
+#: ⚠️ 该值含并行 agent 新建文件（test_loopback_scope_report.py / test_lib_slug_coverage.py /
+#: test_queue_determinism.py）的命中；本次改造前基线 38，A 类改造减 4，理论 34。
+#: 并行 agent 在改造期间反复编辑那几个文件，故此处按**观测峰值 + 余量**设，避免抖动假红。
+#:
+#: 更细的守卫在 tests/test_no_new_lab_hardcode.py（逐文件冻结清单 + 回环语义锚点）。
+MAX_HARDCODED_LINES = 43
 
 LAB_MODULE = "lab.py"
 

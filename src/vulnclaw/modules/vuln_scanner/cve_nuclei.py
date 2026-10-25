@@ -409,9 +409,24 @@ async def run_nuclei_community_line(
     # 走同一 verify_nuclei_with_ai_async 验证（FP 安全）。缺失/超时/崩溃均 fail-closed。
     if tool_available("nikto"):
         try:
+            # 2026-10-25 P1-2 补漏：此处原为 max(60, min(int(timeout or 120), 300))，
+            # 是**同一病灶的最后一处遗漏** —— 治目给 nikto 声明 timeout_s=30，
+            # 但 max(60, ...) 把地板抬到 60s，且 min(..., 300) 又把上限压到 300s
+            # ⇒ 治目声明**两头都失效**（写 30 得 60；写 599 得 300）。
+            # 改法与其他调用点一致：治目是权威，调用点只保留「不高于治目」的安全阀。
+            _nikto_auth_s, _nikto_src = resolve_timeout("nikto", None)
+            _nikto_out_s = int(timeout or 0)
+            if _nikto_out_s > 0 and _nikto_out_s < _nikto_auth_s:
+                # 外层（nuclei 批量）给的更紧预算时取更紧者，但**不得反向抬高**
+                _nikto_eff_s, _nikto_eff_src = _nikto_out_s, "caller_tighter_budget"
+            else:
+                _nikto_eff_s, _nikto_eff_src = _nikto_auth_s, _nikto_src
+            logger.debug(
+                f"🧬 [Nikto] timeout={_nikto_eff_s}s (来源={_nikto_eff_src})"
+            )
             nikto_rs = await run_nikto(
                 str(target or "").rstrip("/"),
-                timeout=max(60, int(min(int(timeout or 120), 300))),
+                timeout=_nikto_eff_s,
             )
             root = str(target or "").rstrip("/")
             for r in nikto_rs or []:

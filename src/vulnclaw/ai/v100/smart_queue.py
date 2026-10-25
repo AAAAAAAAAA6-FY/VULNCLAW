@@ -71,6 +71,72 @@ def _is_sentinel(task_data) -> bool:
     return isinstance(task_data, dict) and task_data.get("__done_sentinel__") is True
 
 
+# ============================================================
+# P2-9 回放留痕（2026-10-25）：**只记录，不改排序**。
+#
+# 先纠一个前提错误：设计文档把本项写成「去随机性」，但本文件 `random|shuffle|seed`
+# 零命中（grep 退出码 1）—— 队列自身没有随机源，tie-break 也没问题
+# （`__lt__` 是 rank → priority → created_at 的全序，同输入顺序完全确定）。
+#
+# 真正的不可复现源在**可选挂件** bandit.adjust() 的 `random.betavariate`
+# （stdlib 全局 random，无独立实例/无 seed）——实测同一候选集跑三次，出队序列
+# 三次两两不一致（首个差异 pos=27）。所以本项做「留痕以便回放比对」，
+# 而不是按文档去动排序：**没有 demonstrated impact 就不该改 tie-break**。
+#
+# 打点策略：入队时只做**内存累加**（一次 list.append，零 IO），
+# 在 `mark_production_done()`（生产端封板 = 候选集已定）时**一次性**落记录。
+# 不在每次 add_task 落盘的原因：一次真实扫描 3000+ 次入队，逐条落盘是纯噪声。
+# ============================================================
+
+#: 一台队列实例最多留痕多少条候选明细（指纹永远算全量，这里只限制"留在内存里的"）。
+_REPLAY_MAX_CANDIDATES = 20000
+
+
+def _replay_candidate(task_data):
+    """把一条任务压成"可稳定指纹化"的候选条目（缺失记 None，不编造）。
+
+    只取**决定这个候选是什么**的字段；priority 属于排序输入、不属于候选身份，
+    单独放在 `priority` 键里（指纹会把它算进去 —— 优先级变了就是不同输入，
+    这一点必须能被回放比对出来）。
+    """
+    if not isinstance(task_data, dict):
+        return {"raw_type": type(task_data).__name__}
+    return {
+        "engine": task_data.get("engine"),
+        "engines": task_data.get("engines"),
+        "url": task_data.get("url") or task_data.get("target"),
+        "param": task_data.get("param"),
+        "source": task_data.get("source") or "taskgen",
+    }
+
+
+def _bandit_strategy_snapshot(bandit):
+    """bandit 策略快照（只读；任何异常都降级为 None ⇒ 留痕不阻断）。"""
+    if bandit is None:
+        return {"kind": "none"}
+    snap = {"kind": "bandit"}
+    try:
+        snap["enabled"] = bool(getattr(bandit, "enabled", None))
+        snap["influence"] = getattr(bandit, "_influence", None)
+        snap["state_path"] = getattr(bandit, "_state_path", None) or None
+        _stats = getattr(bandit, "_stats", None)
+        snap["samples"] = len(_stats) if isinstance(_stats, dict) else None
+        _pol = getattr(bandit, "_policy_combos", None)
+        snap["policy_combos"] = len(_pol) if isinstance(_pol, dict) else None
+        # 策略内容指纹：state 变了但样本数没变（同 key 反复 hit）也必须能分辨。
+        from vulnclaw.core.replay_record import fingerprint as _fp
+        if isinstance(_stats, dict):
+            snap["state_fingerprint"] = _fp(
+                [{"k": k, "hits": (v or {}).get("hits"), "fails": (v or {}).get("fails")}
+                 for k, v in _stats.items()]
+            )
+        if isinstance(_pol, dict) and _pol:
+            snap["policy_fingerprint"] = _fp([{"k": k, "action": v} for k, v in _pol.items()])
+    except Exception:  # noqa: BLE001 - 策略快照失败不得影响调度
+        audit_suppressed()
+    return snap
+
+
 def _ledger_task_fields(task_data, priority_tier):
     """L1 账本：各边界事件公共字段构造（缺失记 None，绝不编造）。
 
@@ -249,6 +315,12 @@ class SmartTaskQueue:
         # 纯只读附加字段，不参与任何调度判定。
         self._queue_uid = _next_queue_uid(self)
 
+        # P2-9 回放留痕：候选集内存累加器 + 是否已落记录（避免重复落盘）。
+        # 只 append，不做任何计算/IO ⇒ 对入队路径的额外开销可忽略。
+        self._replay_candidates: List[Dict] = []
+        self._replay_flushed = False
+        self._replay_dropped = 0   # 超出 _REPLAY_MAX_CANDIDATES 未留痕的条数（要可见）
+
         logger.info("📋 智能任务队列已创建")
 
     @property
@@ -331,6 +403,70 @@ class SmartTaskQueue:
             audit_suppressed()
         d.update(extra)
         return d
+
+    def _replay_note_candidate(self, task_data, priority: int) -> None:
+        """P2-9：把一条候选记进内存（**零 IO、永不 raise、不改控制流**）。
+
+        刻意放在 `add_task` 的成功入队分支之后：只留痕"真的进了队"的候选，
+        被拒收/去重/预算挡下的不算本次扫描的输入集（它们的去向由 L1 账本记录）。
+        """
+        try:
+            if len(self._replay_candidates) >= _REPLAY_MAX_CANDIDATES:
+                self._replay_dropped += 1
+                return
+            item = _replay_candidate(task_data)
+            item["priority"] = priority
+            self._replay_candidates.append(item)
+        except Exception:  # noqa: BLE001 - 留痕故障不得影响入队
+            audit_suppressed()
+
+    def flush_replay_record(self, *, reason: str = "explicit",
+                            config: Optional[Dict] = None) -> Optional[Dict]:
+        """P2-9：把本实例的候选集落成一条可回放的上下文记录（幂等）。
+
+        幂等的原因：`mark_production_done` 与调用方的收尾路径都可能触发，
+        重复落盘会在账本里造出"同一 run 两条记录"，反而让比对变模糊。
+        返回落盘的那条记录（未落盘时返回 None）。**永不 raise**。
+        """
+        if self._replay_flushed:
+            return None
+        self._replay_flushed = True
+        try:
+            from vulnclaw.core.replay_record import record_scan_context
+            bases = []
+            for c in self._replay_candidates:
+                if isinstance(c, dict):
+                    bases.append({k: v for k, v in c.items() if k != "priority"})
+            return record_scan_context(
+                self._replay_candidates,
+                strategy=_bandit_strategy_snapshot(self._bandit),
+                config=config if config is not None else self._queue_config_snapshot(),
+                run_id=self._queue_uid,
+                reason=reason,
+                queue_uid=self._queue_uid,
+                candidate_count=len(self._replay_candidates),
+                total_added=self._stats.get("total_added"),
+                distinct_candidates=len(
+                    {repr(sorted(b.items(), key=lambda kv: kv[0])) for b in bases}
+                ) if bases else 0,
+                replay_dropped=self._replay_dropped,
+                stats=dict(self._stats),
+            )
+        except Exception:  # noqa: BLE001 - 留痕故障不得影响调度收尾
+            audit_suppressed()
+            return None
+
+    def _queue_config_snapshot(self) -> Dict:
+        """本队列影响候选集/排序的配置快照（只读、失败降级为空 dict）。"""
+        snap: Dict = {}
+        try:
+            snap["max_size"] = self._max_size
+            snap["dedup_enable"] = bool(self._dedup_enable)
+            snap["budget_enabled"] = self._budget_total is not None
+            snap["budget_total"] = self._budget_total
+        except Exception:  # noqa: BLE001
+            audit_suppressed()
+        return snap
 
     def _ledger_queue_reject(self, task_id: str, reason: str, **extra) -> None:
         """L1 账本：add_task 在**入队之前**拒收时留痕（否则该 task_id 在账本里完全不存在）。
@@ -630,6 +766,8 @@ class SmartTaskQueue:
                     **_ledger_task_fields(task_data, _final_priority),
                     detail=self._ledger_queue_detail(evicted=lowest.task_id),
                 )
+                # P2-9 回放留痕：候选集内存累加（零 IO，不改排序）
+                self._replay_note_candidate(task_data, _final_priority)
 
                 return task_id
 
@@ -656,6 +794,8 @@ class SmartTaskQueue:
                 **_ledger_task_fields(task_data, _final_priority),
                 detail=self._ledger_queue_detail(),
             )
+            # P2-9 回放留痕：候选集内存累加（零 IO，不改排序）
+            self._replay_note_candidate(task_data, _final_priority)
 
             return task_id
 
@@ -809,6 +949,10 @@ class SmartTaskQueue:
         """
         async with self._lock:
             self._production_done = True
+            # P2-9：生产端封板 ⇒ 候选集已定，落一条可回放记录（幂等 + 永不 raise）。
+            # 放在锁内是为了与 _replay_note_candidate 的追加串行化（避免落盘时
+            # 还有并发入队追加到一半）；落盘本身不阻塞调度——它发生在收尾路径上。
+            self.flush_replay_record(reason="production_done")
             for _ in range(max(1, int(num_consumers))):
                 sentinel = PrioritizedTask(
                     priority=0,

@@ -78,6 +78,14 @@ __all__ = [
     "SIDE_EFFECT_LEVELS",
     "DESTRUCTIVE_SIDE_EFFECTS",
     "DEFAULT_ACTION_OUTCOMES_PATH",
+    # P1-10(b)：八字段动作契约 + 读契约的执行器 + G8 的 blocked_by 取值
+    "ACTION_CONTRACT_FIELDS",
+    "BLAST_RADIUS_LEVELS",
+    "FORBIDDEN_ACTIONS",
+    "ACTION_CONTRACT",
+    "GUARD_INTERNAL_ERROR",
+    "ActionContractExecutor",
+    "contract_for_action",
     "ActionProposal",
     "validate_proposal",
     "record_outcome",
@@ -113,6 +121,416 @@ DEFAULT_ACTION_OUTCOMES_PATH: Path = RUNTIME_DIR / "audit" / "action_outcomes.js
 #: 成本比较的浮点容差：cost_estimate 与预算**相等**时应放行（避免 0.1+0.2 的浮点噪声
 #: 把"刚好够"判成"超支"）。
 _COST_EPS: float = 1e-9
+
+#: 门卫自身异常时的 blocked_by 取值（G8）。**不是** "internal_error"：那个词在
+#: record_outcome / proposal_effectiveness 里另有语义（"记账失败"），把两者混成一个
+#: 会让审计分不清「闸坏了」和「账没写成」。G8 要求可定位 ⇒ 单独一档。
+GUARD_INTERNAL_ERROR: str = "guard_internal_error"
+
+
+# ============================================================
+# 1b) 八字段动作契约（P1-10(b)）
+# ============================================================
+#
+# 设计依据：docs/design/INTERNAL_AGENT_NECESSITY_AND_REA_PARITY.md §4.3.1
+#   "契约补齐：把 tool_directory.yaml 从三字段扩到八字段"，
+#   且 GPT 的关键补充被采纳：**"安全限制必须由执行器读同一契约强制"**。
+#
+# 为什么契约落在**本模块**而不是 tool_directory.yaml：
+#   tool_directory.yaml 描述的是「工具」（nuclei / ffuf …，字段 capability/ver/danger），
+#   这里描述的是「动作」（受控 HTTP 差分 / 模板验证 …，带爆炸半径与调用预算）。
+#   两者是多对多：一个动作可以用一个工具，也可以用一个既有引擎探针。把动作契约塞进
+#   工具清单会让「同一工具在不同动作下预算不同」无法表达。本模块是**动作执行前置门卫**
+#   的所在地（validate_proposal 的宿主），契约与读它的门卫同源 ⇒ 不会出现
+#   "契约写在 A、强制写在 B、两边漂移" 的经典失效。
+#
+# 三字段 → 八字段的映射（三字段指 tool_directory.yaml 的 capability/ver/danger）：
+#   capability                     → （由 action_key 自身承担）
+#   danger                         → blast_radius + idempotency + max_calls_per_scan
+#   ver（版本钉定）                 → requires_prerequisite 内的工具版本前提
+#   —— 新增的 5 项（when_to_use / evidence_shape / limitations /
+#      expected_discriminating_result / requires_prerequisite）是"给模型读"的部分，
+#      原来一个都没有。
+
+#: 契约的八个字段名（**顺序即文档顺序**；守卫按此断言"每个动作都齐"）。
+ACTION_CONTRACT_FIELDS: Tuple[str, ...] = (
+    "when_to_use",
+    "evidence_shape",
+    "limitations",
+    "blast_radius",
+    "idempotency",
+    "max_calls_per_scan",
+    "expected_discriminating_result",
+    "requires_prerequisite",
+)
+
+#: 爆炸半径四级（设计文档 §4.3.1 原文 `read / probe / write / destructive`）。
+#: 与既有的 SIDE_EFFECT_LEVELS（read/write/destructive）**并存而不合并**：
+#:   - SIDE_EFFECT_LEVELS 是第三道闸的输入域（既有测试与调用点都按它断言，不能动）；
+#:   - BLAST_RADIUS_LEVELS 是**契约**的输入域，多出 `probe` 一档。
+#: 两者由 `_blast_to_side_effect()` 单向映射（probe → read），映射关系写在函数里可测。
+BLAST_RADIUS_LEVELS: Tuple[str, ...] = ("read", "probe", "write", "destructive")
+
+#: 硬禁止的动作（**不进首批、也不进灰区**）：执行器见到即拒，不提供任何开关。
+#: 理由（设计文档 §4.3.2 分歧裁决）：sqlmap 的行为面无法用白名单参数穷举
+#: （插件 / 注入点枚举 / 并发 / 指纹 / tamper 脚本），而 tool_registry 的
+#: `is_danger_allowed` 只按 danger 字段一刀切 ⇒ `guarded` 级 ≠ 参数级受控。
+#: 将来若要进灰区，前置条件是「参数级契约 + 类型化适配器」先落地。
+FORBIDDEN_ACTIONS: Tuple[str, ...] = ("sqlmap",)
+
+#: 首批 6 个动作的八字段契约。**每一个字段都必须非空**（守卫逐条断言）。
+#:
+#: limitations 里的 `severity_cap:...` / `exclude_tag:...` 是**机器可读的安全边界**
+#: （不是散文）：执行器/审计脚本可以按前缀解析，守卫也按它们断言"boundary 真的写进去了"。
+#: 这是把"设计文档说 nuclei 限 info-low-medium 排除 intrusive"从**文档**变成**字段**。
+ACTION_CONTRACT: Dict[str, Dict[str, Any]] = {
+    # ---- ① 受控 HTTP 基线/差分请求 ----------------------------------------
+    "controlled_http_diff": {
+        "when_to_use": (
+            "已拿到同一 endpoint 的基线响应，需要一次受控变体来判别两条竞争解释"
+            "（例如「参数未过滤」vs「过滤但回显被编码」）时"
+        ),
+        "evidence_shape": (
+            "pair{baseline:{status,headers_whitelisted,body_sha256,length},"
+            "probe:{...},differential{status_delta,length_delta,echo_offsets[]}}"
+        ),
+        "limitations": [
+            "session_dependent",
+            "rate_limit_sensitive",
+            "waf_aware",
+            "no_redirect_follow",           # 重定向必须显式关掉：跟随会把测量点挪到别的主机
+            "response_truncated",           # 响应截断 ⇒ 长度差分只在截断窗口内可比
+        ],
+        "blast_radius": "read",
+        "idempotency": True,                # GET/HEAD 型差分：同一输入重放不改服务端状态
+        "max_calls_per_scan": 40,           # read 档不受调用预算硬拦，此值是**审计上限**
+        "expected_discriminating_result": (
+            "同一 payload 在 baseline 与 probe 之间的 status/length/echo 至少一项出现"
+            "**可复现**差异，且第二次重复观测一致（首轮差异不算：噪声也会产生差异）"
+        ),
+        "requires_prerequisite": ["host_resolved", "scope_verified"],
+    },
+    # ---- ② 有限端点发现（katana） -----------------------------------------
+    "endpoint_discovery": {
+        "when_to_use": "已有存活站点与初始 endpoint 集，需要二次发现隐藏路径/JS 引用时才用",
+        "evidence_shape": "url_set[]（去重后，每条带 discovered_from 与 depth）",
+        "limitations": [
+            "rate_limit_sensitive",
+            "depth_capped",                 # 深度封顶 ⇒ 「没扫到」不等于「不存在」
+            "external_links_dropped",       # 站外链接一律丢弃，不跟随
+            "js_rendered_partial",          # 不跑 headless 渲染 ⇒ SPA 里的路由可能看不到
+        ],
+        "blast_radius": "probe",
+        "idempotency": True,
+        "max_calls_per_scan": 3,
+        "expected_discriminating_result": (
+            "出现**初始 endpoint 集之外**的新 URL，且该 URL 可被一次独立 GET 复核为 200/30x"
+        ),
+        "requires_prerequisite": ["host_resolved", "scope_verified"],
+    },
+    # ---- ③ 小范围路径枚举（ffuf） -----------------------------------------
+    "path_enum": {
+        "when_to_use": "需要在一个**已确认存在**的目录下做小范围路径猜测，且先用通配响应校准过",
+        "evidence_shape": "hit_list[]{path,status,length,words,lines,calibrated_by}",
+        "limitations": [
+            "rate_limit_sensitive",
+            "waf_aware",
+            "wildcard_response",            # 未校准通配响应 ⇒ 全部命中都是假的
+            "wordlist_dependent",           # 结果强度 = 字典覆盖度，别把「没命中」当「不存在」
+            "candidate_capped",
+        ],
+        "blast_radius": "probe",
+        "idempotency": True,
+        "max_calls_per_scan": 3,
+        "expected_discriminating_result": (
+            "出现与通配响应**可区分**的命中（status/length 至少一项落在通配基线之外），"
+            "且同一路径的第二次请求仍复现该差异"
+        ),
+        "requires_prerequisite": ["host_resolved", "scope_verified", "wildcard_calibrated"],
+    },
+    # ---- ④ 已审核模板验证（nuclei） ---------------------------------------
+    "template_scan": {
+        "when_to_use": "存在**已审核模板清单**（模板 ID + 摘要固定），需要对已知 CVE/配置类问题做判定时",
+        "evidence_shape": "template_hits[]{template_id,template_sha256,severity,matcher,extracted[]}",
+        "limitations": [
+            "template_set_fixed",           # 模板集外的问题一律看不到
+            "severity_cap:info,low,medium",  # ← 硬边界：high/critical 模板不在首批
+            "exclude_tag:intrusive",         # ← 硬边界：intrusive tag 一律不发
+            "template_not_finished",         # 「模板没跑完」≠「无漏洞」
+            "waf_aware",
+        ],
+        "blast_radius": "probe",
+        "idempotency": True,
+        "max_calls_per_scan": 2,
+        "expected_discriminating_result": (
+            "某模板的 matcher 在**目标实际响应**上成立并带出可复核的 extracted 值；"
+            "仅有模板加载日志/仅有一条 info 级 fingerprint 不算发现"
+        ),
+        "requires_prerequisite": ["host_resolved", "scope_verified", "template_whitelist"],
+    },
+    # ---- ⑤ 既有引擎受限探针 -----------------------------------------------
+    "engine_probe": {
+        "when_to_use": "候选 finding 已由引擎给出，需要在**同一判据**下做一次受限复现时才用",
+        "evidence_shape": "probe_result{engine,vuln_type,request_digest,response_digest,verdict}",
+        "limitations": [
+            "engine_specific",              # 每个引擎的判据不同，不能跨引擎套用结论
+            "session_dependent",
+            "no_payload_escalation",        # 只在既有 payload 上复现，不升级为利用
+        ],
+        "blast_radius": "write",            # 部分引擎探针会改服务端状态（写操作档）
+        "idempotency": False,               # 写档：重放可能叠加状态 ⇒ 不幂等
+        "max_calls_per_scan": 2,
+        "expected_discriminating_result": (
+            "引擎判据在复现请求上**再次成立**，且 response_digest 与首次一致（漂移即 inconclusive）"
+        ),
+        "requires_prerequisite": ["host_resolved", "scope_verified", "candidate_finding"],
+    },
+    # ---- ⑥ OOB 验证（interactsh-client，单独开关） -------------------------
+    "oob_verification": {
+        "when_to_use": "盲打类候选（SSRF/盲 XSS/XXE）需要**带外回调**才能判别时才用，且必须是单独开关打开的状态",
+        "evidence_shape": "callback_record{token,protocol,source_ip,received_at,raw_request_digest}",
+        "limitations": [
+            "oob_channel_dependent",        # 通道不通 ⇒ 恒 inconclusive，绝不算 miss
+            "callback_window",              # 超窗口的回调不归属本次动作
+            "attribution_required",         # 必须靠唯一 token 归属，不能凭时间猜
+            "egress_sensitive",
+        ],
+        "blast_radius": "probe",
+        "idempotency": True,
+        "max_calls_per_scan": 3,
+        "expected_discriminating_result": (
+            "收到携带**本次唯一 token** 的回调（协议/来源 IP/时间窗三项均可归属），"
+            "且同 token 的重复回调不改变结论"
+        ),
+        "requires_prerequisite": ["host_resolved", "scope_verified", "oob_channel"],
+    },
+}
+
+
+def contract_for_action(action_key: Any) -> Optional[Dict[str, Any]]:
+    """取某动作的契约（**深副本**，防调用方就地改写全局常量）。未知 ⇒ None。
+
+    fail-open：任何异常 ⇒ None（取契约失败必须表现成"没有契约"，由门卫拒绝，
+    而不是抛到调用方）。
+
+    为什么必须是**深**副本（守卫实测抓到的真缺陷，2026-10-25）：
+    第一版用的是 `dict(entry)` 浅拷贝 ⇒ `limitations` / `requires_prerequisite`
+    这两个**列表字段仍与全局常量共享同一对象**。调用方一次
+    `contract["limitations"].append("x")` 就把模块级 `ACTION_CONTRACT` 改了，
+    本进程内所有后续读取（包括别的测试）都拿到被污染的契约。
+    对"安全边界"来说这是最坏的失效方式：**改的是那条 severity_cap 边界**。
+    项目红线 3 禁止把状态放在模块级可变对象里，深拷贝是这条红线的直接落实。
+    """
+    try:
+        key = _safe_str(action_key)
+        if not key:
+            return None
+        entry = ACTION_CONTRACT.get(key)
+        if not isinstance(entry, dict):
+            return None
+        return _deep_copy_json(entry)
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        return None
+
+
+def _deep_copy_json(value: Any) -> Any:
+    """JSON 形状（dict/list/标量）的深拷贝。**不引入 copy 模块**以守住 import 白名单
+    （既有守卫断言本模块只允许 json/time/pathlib/typing/__future__/vulnclaw.paths）。
+
+    非 JSON 形状的对象退回 `json.dumps(default=str)` 往返，仍得到独立副本。
+    """
+    try:
+        return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+    except Exception:  # noqa: BLE001 - 兜底：至少给一层浅拷贝
+        try:
+            return dict(value) if isinstance(value, dict) else value
+        except Exception:  # noqa: BLE001
+            return value
+
+
+def _blast_to_side_effect(blast_radius: Any) -> str:
+    """契约爆炸半径 → 第三道闸的副作用等级（单向映射，未知 ⇒ 空串 = 必被拒）。
+
+    read  → read
+    probe → read      （probe 是"只探测不改状态"，在副作用维度上与 read 同级；
+                        它比 read 多出来的只有"会发出更多请求"这一层，由
+                        max_calls_per_scan / cost 管，不由副作用闸管）
+    write → write
+    destructive → destructive
+    其余 → ""（第三道闸会判 unknown_side_effect_level ⇒ 拒）
+    """
+    level = _safe_str(blast_radius).lower()
+    if level in ("read", "probe"):
+        return "read"
+    if level == "write":
+        return "write"
+    if level == "destructive":
+        return "destructive"
+    return ""
+
+
+class ActionContractExecutor:
+    """**读契约的执行器**（P1-10(b) 的核心：安全限制不能只写给人看）。
+
+    为什么需要一个类而不是再写一个纯函数：`max_calls_per_scan` 是**每次扫描的局部
+    计数**，必须有地方存。把它做成模块级可变状态会让两次扫描互相污染（等于没限制），
+    做成全局配置又违反本模块红线 3（不读 settings）。所以：**每次扫描 new 一个实例**，
+    计数随实例销毁。
+
+    执行顺序（任一步不过 ⇒ 不执行，且 blocked_by 可读定位）：
+      0. 门卫自身异常            ⇒ ok=False, blocked_by="guard_internal_error"（G8）
+      1. 动作在契约里吗          ⇒ 否：blocked_by="contract"
+      2. 动作是否硬禁止（sqlmap） ⇒ 是：blocked_by="contract"（无开关可绕）
+      3. requires_prerequisite 满足吗 ⇒ 否：blocked_by="prerequisites"
+      4. 调用预算（**只对 write/destructive 强制**）
+                                 ⇒ 超：blocked_by="max_calls_per_scan"
+      5. 四道闸（scope/prereq/副作用/成本，复用 validate_proposal）
+      6. 全过 ⇒ 计数 +1，ok=True
+
+    **read/probe 不消耗调用预算**（blast_radius 的语义：只读动作反复观测不改变目标状态，
+    其风险由 cost 预算而不是次数管）。这条是设计文档 §4.3.1 的 `blast_radius` 语义，
+    也是本类必须真读 blast_radius 的理由 —— 不是记录一下，而是决定走哪条分支。
+    """
+
+    #: 受调用预算约束的爆炸半径档（其余档不计数硬拦，只记录 calls_used 供审计）。
+    BUDGETED_BLAST_RADII: Tuple[str, ...] = ("write", "destructive")
+
+    def __init__(self, contract: Optional[Dict[str, Dict[str, Any]]] = None):
+        # 构造器 fail-open：契约搬运失败 ⇒ 空契约（于是全部动作被"无契约"拒）。
+        try:
+            src = contract if isinstance(contract, dict) else ACTION_CONTRACT
+            self._contract: Dict[str, Dict[str, Any]] = {
+                _safe_str(k): _deep_copy_json(v) for k, v in src.items() if isinstance(v, dict)
+            }
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            self._contract = {}
+        self._calls: Dict[str, int] = {}
+
+    # -- 只读观测面（审计 / 测试用） -------------------------------------
+    def calls_used(self, action_key: Any) -> int:
+        """该动作本轮已**放行执行**的次数（被拒的不计入 —— 被拒没有执行）。"""
+        try:
+            return int(self._calls.get(_safe_str(action_key), 0))
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def snapshot(self) -> Dict[str, int]:
+        """本轮计数快照（确定性排序，便于写进报告）。"""
+        try:
+            return dict(sorted(self._calls.items()))
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def reset(self) -> None:
+        """清空本轮计数（下一次扫描重新开始）。"""
+        self._calls = {}
+
+    # -- 执行 ------------------------------------------------------------
+    def execute(self, action_key: Any, *, scope_ok=None, prerequisites_met=None,
+                satisfied_prerequisites: Optional[Sequence[Any]] = None,
+                budget_remaining=None, allow_destructive=False,
+                cost_estimate: float = 0.0,
+                params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """按契约执行一次动作（**只放行，不真的发请求**；真实执行由调用方继续做）。
+
+        返回值恒为结构完整的 dict（键恒存在），异常一律 fail-closed。
+        """
+        key = ""
+        out: Dict[str, Any] = {
+            "ok": False,
+            "action_key": "",
+            "blocked_by": "",
+            "reason": "",
+            "blast_radius": "",
+            "max_calls_per_scan": 0,
+            "calls_used": 0,
+            "budgeted": False,
+            "contract": {},
+            "notes": [],
+            "gate": {},
+        }
+        try:
+            key = _safe_str(action_key)
+            out["action_key"] = key
+
+            # ---- 1) 契约存在性（没有契约就没有安全边界 ⇒ 拒） ----
+            entry = self._contract.get(key)
+            if not isinstance(entry, dict):
+                out["blocked_by"] = "contract"
+                out["reason"] = "action_not_in_contract"
+                return out
+            out["contract"] = dict(entry)
+
+            # ---- 2) 硬禁止动作（sqlmap：不进首批也不进灰区） ----
+            if key in FORBIDDEN_ACTIONS:
+                out["blocked_by"] = "contract"
+                out["reason"] = "action_forbidden:%s" % key
+                return out
+
+            blast = _safe_str(entry.get("blast_radius")).lower()
+            out["blast_radius"] = blast
+            try:
+                cap = int(entry.get("max_calls_per_scan"))
+            except Exception:  # noqa: BLE001 - 非 int ⇒ 视为无上限（但仍记录）
+                cap = 0
+            out["max_calls_per_scan"] = cap
+
+            # ---- 3) requires_prerequisite（契约读，不是调用方口头声明） ----
+            need = [str(x) for x in _as_sequence(entry.get("requires_prerequisite")) if str(x)]
+            have = {str(x) for x in _as_sequence(satisfied_prerequisites) if str(x)}
+            missing = [n for n in need if n not in have]
+            if missing:
+                out["blocked_by"] = "prerequisites"
+                out["reason"] = "prerequisite_missing:" + ",".join(sorted(missing))
+                out["notes"].append("required=%s" % ",".join(need))
+                return out
+
+            # ---- 4) 调用预算：**只对写档强制**（blast_radius 决定走哪条分支） ----
+            budgeted = blast in self.BUDGETED_BLAST_RADII
+            out["budgeted"] = budgeted
+            used = self.calls_used(key)
+            out["calls_used"] = used
+            if budgeted:
+                if cap <= 0:
+                    out["blocked_by"] = "max_calls_per_scan"
+                    out["reason"] = "max_calls_per_scan_invalid:%r" % (entry.get("max_calls_per_scan"),)
+                    return out
+                if used >= cap:
+                    out["blocked_by"] = "max_calls_per_scan"
+                    out["reason"] = "max_calls_per_scan_exceeded:%d/%d" % (used, cap)
+                    return out
+            else:
+                out["notes"].append(
+                    "blast_radius=%s 不受调用预算约束（只读档由 cost 预算而非次数管）" % blast)
+
+            # ---- 5) 四道闸（副作用等级由**契约**推导，不由调用方声明） ----
+            gate = validate_proposal(
+                {"action_id": key, "kind": "distinguish_explanation",
+                 "cost_estimate": cost_estimate, "params": dict(params or {})},
+                scope_ok=scope_ok,
+                prerequisites_met=prerequisites_met,
+                side_effect_level=_blast_to_side_effect(blast),
+                budget_remaining=budget_remaining,
+                allow_destructive=allow_destructive,
+            )
+            out["gate"] = dict(gate) if isinstance(gate, dict) else {}
+            if not bool(out["gate"].get("ok")):
+                out["blocked_by"] = _safe_str(out["gate"].get("blocked_by")) or "unknown"
+                out["reason"] = _safe_str(out["gate"].get("reason")) or "gate_denied"
+                return out
+
+            # ---- 6) 全过：计数 +1（**只统计真的被放行的**） ----
+            self._calls[key] = used + 1
+            out["calls_used"] = used + 1
+            out["ok"] = True
+            out["reason"] = "executed"
+            return out
+        except Exception as exc:  # noqa: BLE001 - G8：门卫自身异常 ⇒ 拒绝执行
+            out["ok"] = False
+            out["blocked_by"] = GUARD_INTERNAL_ERROR
+            out["reason"] = "guard_internal_error"
+            out["detail"] = str(exc)
+            return out
 
 
 # ============================================================
@@ -310,9 +728,9 @@ class ActionProposal:
 # 2) orchestrator 四道闸
 # ============================================================
 
-def validate_proposal(proposal, *, scope_ok=None, prerequisites_met=None,
-                      side_effect_level="read", budget_remaining=None,
-                      max_cost=None, allow_destructive=False) -> dict:
+def _validate_proposal_inner(proposal, *, scope_ok=None, prerequisites_met=None,
+                             side_effect_level="read", budget_remaining=None,
+                             max_cost=None, allow_destructive=False) -> dict:
     """orchestrator 侧的四道检查（astra 逐条要求）：scope / prerequisites / side effects / cost。
 
     返回 `{"ok": bool, "blocked_by": str, "reason": str, ...}`
@@ -406,6 +824,74 @@ def validate_proposal(proposal, *, scope_ok=None, prerequisites_met=None,
         result["reason"] = "internal_error"
         result["detail"] = str(exc)
         return result
+
+
+def validate_proposal(proposal, *, scope_ok=None, prerequisites_met=None,
+                      side_effect_level="read", budget_remaining=None,
+                      max_cost=None, allow_destructive=False) -> dict:
+    """**G8 门卫**：四道闸的 fail-closed 外层（内部实现见 `_validate_proposal_inner`）。
+
+    为什么需要这一层（2026-10-25 实测，不是推断）
+    ------------------------------------------------
+    `_validate_proposal_inner` 的 try 从 `result` 字典构造**之后**才起（原第 352 行），
+    而 `result` 里有两处**在 try 之外**求值：
+
+        "side_effect_level": _safe_str(side_effect_level),      # 原 :349
+        "allow_destructive": bool(allow_destructive),           # 原 :350
+
+    实测（`_runtime_cache/tmp/probe_g8.py`，改前）：
+        allow_destructive=Boom()（__bool__ 抛 RuntimeError）
+        ⇒ RuntimeError: boom-in-bool 直接冒到调用方，`validate_proposal` **没有返回**。
+
+    调用方 `phases_verify.py:1792` 的 `_adaptive_candidate_run` 外面的 `:2017`
+    捕获后 **回落既有逐条遍历并继续执行候选** —— 即：门卫自己坏了 ⇒ 动作照跑。
+    这就是 fail-open（"异常 = 放行"），也正是 G8 要消灭的语义。
+
+    本层语义（三条，缺一不可）
+    --------------------------
+    1. **异常 = 拒绝**：内层抛任何异常 ⇒ `ok=False, blocked_by="guard_internal_error"`，
+       与 dispatcher.py:1322-1326 的 DangerGuard 处理同口径。
+    2. **返回值形状仍然单调**：门卫只要没有**明确**产出 `ok=True`，调用方拿到的就是 False
+       —— 包括"内层返回了非 dict""返回了缺 ok 键的 dict""返回了 ok 为真值但非 True"
+       这些畸形返回（`ok is True` 严格判定，不做 truthiness 宽松处理）。
+    3. **fail-open 的位置不变**：本模块红线 4 说四个公开函数"异常吞掉并返回空但结构完整
+       的结果"—— 本层正是它的实现方式。**fail-open 指的是"不打断调用方"，
+       不是"放行动作"**；两者在这里首次被拆开写清楚。
+    """
+    try:
+        gate = _validate_proposal_inner(
+            proposal,
+            scope_ok=scope_ok,
+            prerequisites_met=prerequisites_met,
+            side_effect_level=side_effect_level,
+            budget_remaining=budget_remaining,
+            max_cost=max_cost,
+            allow_destructive=allow_destructive,
+        )
+        # 畸形返回一律按拒绝处理（并**不**升级成内层异常路径，避免掩盖内层的业务拒绝）。
+        if not isinstance(gate, dict):
+            return {
+                "ok": False, "blocked_by": GUARD_INTERNAL_ERROR,
+                "reason": "guard_bad_return", "detail": repr(type(gate)),
+                "checks": {"scope": False, "prerequisites": False,
+                           "side_effects": False, "cost": False},
+                "action_id": "", "kind": "", "cost_estimate": 0.0,
+                "side_effect_level": "", "allow_destructive": False,
+            }
+        if gate.get("ok") is not True:
+            gate["ok"] = False
+        return gate
+    except Exception as exc:  # noqa: BLE001 - G8：门卫自身异常 ⇒ 拒绝执行（fail-closed）
+        return {
+            "ok": False,
+            "blocked_by": GUARD_INTERNAL_ERROR,
+            "reason": "guard_internal_error",
+            "detail": str(exc),
+            "checks": {"scope": False, "prerequisites": False,
+                       "side_effects": False, "cost": False},
+            "action_id": "", "kind": "", "cost_estimate": 0.0,
+            "side_effect_level": "", "allow_destructive": False,
+        }
 
 
 # ============================================================

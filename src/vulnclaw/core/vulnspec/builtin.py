@@ -601,9 +601,9 @@ _BUILTIN: List[Dict] = [
         "payloads": ['<script>alert(1)</script>', '<img src=x onerror=alert(1)>',
                      "'><svg/onload=alert(1)>"],
         # 流程型 oracle：先把 payload 写入留言，再回读列表；读回时未被转义 → 存储型 XSS 证实。
+        # P3-4 两段式：write/read 的**靶场绑定**（/guestbook、msg …）已迁到
+        # _ORACLE_ANCHOR_CANDIDATES["stored_xss"]，此处只留**判据**（assert）。
         "detect": {"type": "flow", "extra": {"flow": {
-            "write": {"path": "/guestbook", "param": "msg"},
-            "read": {"path": "/guestbook/list"},
             "assert": {"mode": "unescaped_reflect"},
         }}},
         "severity": "high",
@@ -618,9 +618,9 @@ _BUILTIN: List[Dict] = [
         "category": "injection",
         "payloads": ["'", "1'", "1\"", "')", "1')"],
         # 流程型 oracle：payload 先被安全存入，随后被**拼接**进查询 → 读回时触发 SQL 报错。
+        # P3-4 两段式：write/read 的靶场绑定已迁到
+        # _ORACLE_ANCHOR_CANDIDATES["second_order_sqli"]，此处只留判据（assert.patterns）。
         "detect": {"type": "flow", "extra": {"flow": {
-            "write": {"path": "/notes", "param": "note"},
-            "read": {"path": "/notes/search"},
             "assert": {"mode": "regex", "patterns": [
                 r"sql syntax", r"unterminated", r"sqlite error", r"quotation mark",
             ]},
@@ -743,7 +743,8 @@ _BUILTIN: List[Dict] = [
                      '"><img src=x onerror=alert(1)>'],
         # 浏览器执行 oracle：渲染页面并监听 dialog；**只有真的弹出 alert 才算**
         # （执行级证实，而非"响应里出现 payload 字符串"的字符串匹配）。
-        "detect": {"type": "dom_xss", "extra": {"path": "/dom-xss", "inject": "hash"}},
+        # P3-4 两段式：path/inject 已迁到 _ORACLE_ANCHOR_CANDIDATES["dom_xss"]。
+        "detect": {"type": "dom_xss", "extra": {}},
         "severity": "high",
         "cvss": 6.1,
         "confidence": "medium",
@@ -757,10 +758,9 @@ _BUILTIN: List[Dict] = [
         "payloads": ["-100", "-1", "0", "-0.01", "999999999"],
         # 业务不变量：订单金额必须为正。把负数/零/超限值发给下单点，
         # 若服务端接受并回显异常金额 → 业务校验缺失（不变量被破坏）。
+        # P3-4 两段式：mode/path/param 已迁到
+        # _ORACLE_ANCHOR_CANDIDATES["biz_negative_amount"]，此处只留判据（violation.patterns）。
         "detect": {"type": "biz_logic", "extra": {"logic": {
-            "mode": "violation",
-            "path": "/api/order",
-            "param": "price",
             "violation": {"patterns": [r'"total"\s*:\s*-\d', r'"amount"\s*:\s*-\d']},
         }}},
         "severity": "high",
@@ -776,11 +776,9 @@ _BUILTIN: List[Dict] = [
         "payloads": ["probe"],
         # 业务不变量：优惠券/一次性凭证只能用一次。同一请求连续发两次，
         # 若两次都返回"已应用" → 可重复使用 → 不变量破坏。
+        # P3-4 两段式：mode/path/param/value 已迁到
+        # _ORACLE_ANCHOR_CANDIDATES["biz_coupon_reuse"]，此处只留判据（success_patterns）。
         "detect": {"type": "biz_logic", "extra": {"logic": {
-            "mode": "repeatable",
-            "path": "/api/coupon",
-            "param": "code",
-            "value": "SAVE10",
             "success_patterns": [r'"status"\s*:\s*"applied"', r'"success"\s*:\s*true'],
         }}},
         "severity": "medium",
@@ -798,7 +796,9 @@ _BUILTIN: List[Dict] = [
         "name": "服务端请求伪造（盲，带外回连证实）",
         "category": "ssrf",
         "payloads": ["probe"],
-        "detect": {"type": "oob", "extra": {"path": "/ssrf-blind"}},
+        # 盲 SSRF：P3-4 两段式，extra.path 已迁到
+        # _ORACLE_ANCHOR_CANDIDATES["blind_ssrf"]（该 oracle 无其它判据键）。
+        "detect": {"type": "oob", "extra": {}},
         "severity": "high",
         "cvss": 8.6,
         "confidence": "high",
@@ -810,7 +810,9 @@ _BUILTIN: List[Dict] = [
         "name": "命令注入（盲，带外回连证实）",
         "category": "cmdi",
         "payloads": ["probe"],
-        "detect": {"type": "oob", "extra": {"path": "/cmdi-blind"}},
+        # 盲命令注入：P3-4 两段式，extra.path 已迁到
+        # _ORACLE_ANCHOR_CANDIDATES["cmd_blind"]（该 oracle 无其它判据键）。
+        "detect": {"type": "oob", "extra": {}},
         "severity": "critical",
         "cvss": 9.8,
         "confidence": "high",
@@ -911,6 +913,217 @@ def _inject_promoted_component_sigs() -> int:
 
 _inject_external_sigs()
 _inject_promoted_component_sigs()
+
+
+# ============================================================================
+# P3-4：oracle 锚点两段式（GEN:276-284 P2）
+#
+# **什么算「锚点」**：`detect.extra` 里写死的**具体路径/参数/值** —— 即这条声明
+# 只能在作者当时那一个靶场端点上生效的那部分数据。原文（单段式）把它们直接嵌在
+# 声明字典里，读的人无法区分"这是判据"还是"这是某个靶场的私货"。
+#
+# 实测锚点 = **7 条**（每条 = 一个 spec 的 detect.extra 里的端点绑定）：
+#   stored_xss / second_order_sqli / dom_xss / biz_negative_amount /
+#   biz_coupon_reuse / blind_ssrf / cmd_blind
+# （展开成键值对是 19 个，但"条"按 spec 计 7 条，与设计文档数字一致；
+#   统计方式见 tests/test_oracle_two_stage.py::test_anchor_count_is_seven）
+#
+# **两段式**：
+#   第 1 段 —— 按 spec **类型**查候选表（_ORACLE_ANCHOR_CANDIDATES）：拿到该类
+#             oracle 的**锚点结构模板**（哪些键必须回填、回填位置在哪）。
+#   第 2 段 —— 用该 spec 的 id 从候选里**选型并回填**（_resolve_oracle_extra）：
+#             产出与单段式逐字节相同的 extra。
+#
+# **为什么不是"改成可配置"**：本次改造的验收标准是**行为等价**（同 id → 同 extra，
+# 逐字节）。真正的价值不在"能换靶场"，而在于把「判据」与「靶场绑定」在**结构上**
+# 分家 —— 判据留在声明里，靶场绑定进候选表。这样以后换靶场只动一张表，
+# 而不会再有人在声明字典里埋一个 /guestbook。
+#
+# ⚠️ 候选表**不做任何推断或兜底**：查不到就是查不到，返回原 extra（等价性优先）。
+# ============================================================================
+
+#: 第 1 段：spec 类型 → 该类型 oracle 的锚点结构（哪些键是"靶场绑定"而非"判据"）。
+#: 这张表回答的是「这类 oracle 长什么形状」，与具体靶场无关。
+#: 路径一律**从 extra 根写全**（含 flow/logic 这类容器层）—— 少写一层就会把锚点
+#: 铺到 extra 根上，流型 oracle 的 runner 读不到（实测踩过，等价性断言当场变红）。
+_ORACLE_ANCHOR_SHAPES: Dict[str, Tuple[str, ...]] = {
+    "flow": ("flow.write.path", "flow.write.param", "flow.read.path",
+             "flow.assert.mode"),
+    "dom_xss": ("path", "inject"),
+    "biz_logic": ("logic.mode", "logic.path", "logic.param", "logic.value"),
+    "oob": ("path",),
+}
+
+#: 第 2 段候选表：spec id → 锚点取值。
+#: 结构说明（**这是唯一允许出现具体靶场路径的地方**）：
+#:   kind      —— oracle 类型（必须与该 spec 的 detect.type 一致，否则不选型）
+#:   anchors   —— 扁平锚点键值（键名用 `a.b` 表示嵌套位置，见 _ORACLE_ANCHOR_SHAPES）
+#: 之所以键名用点号而不是嵌套字典：让"哪些键是靶场绑定"在一行里可穷举，
+#: 编译器/守卫都能直接把键集与 _ORACLE_ANCHOR_SHAPES 对账。
+_ORACLE_ANCHOR_CANDIDATES: Dict[str, Dict] = {
+    "stored_xss": {
+        "kind": "flow",
+        "anchors": {
+            "flow.write.path": "/guestbook",
+            "flow.write.param": "msg",
+            "flow.read.path": "/guestbook/list",
+            "flow.assert.mode": "unescaped_reflect",
+        },
+    },
+    "second_order_sqli": {
+        "kind": "flow",
+        "anchors": {
+            "flow.write.path": "/notes",
+            "flow.write.param": "note",
+            "flow.read.path": "/notes/search",
+            "flow.assert.mode": "regex",
+        },
+    },
+    "dom_xss": {
+        "kind": "dom_xss",
+        "anchors": {"path": "/dom-xss", "inject": "hash"},
+    },
+    "biz_negative_amount": {
+        "kind": "biz_logic",
+        "anchors": {"logic.mode": "violation", "logic.path": "/api/order",
+                    "logic.param": "price"},
+    },
+    "biz_coupon_reuse": {
+        "kind": "biz_logic",
+        "anchors": {"logic.mode": "repeatable", "logic.path": "/api/coupon",
+                    "logic.param": "code", "logic.value": "SAVE10"},
+    },
+    "blind_ssrf": {
+        "kind": "oob",
+        "anchors": {"path": "/ssrf-blind"},
+    },
+    "cmd_blind": {
+        "kind": "oob",
+        "anchors": {"path": "/cmdi-blind"},
+    },
+}
+
+
+def _anchor_paths(spec_id: str, detect_type: str) -> List[str]:
+    """第 1 段：按 **spec 类型** 查候选表，返回该 id 的锚点键清单（未登记返回空）。
+
+    刻意收两个入参并**交叉校验** kind：只有"类型对得上"才算选型成功。
+    只按 id 查会让"把 dom_xss 的锚点塞进 flow spec"这类错配静默生效 ——
+    类型校验是这张表唯一的自我保护。
+    """
+    cand = _ORACLE_ANCHOR_CANDIDATES.get(spec_id) or {}
+    if not cand:
+        return []
+    if str(cand.get("kind") or "") != str(detect_type or ""):
+        return []
+    return sorted((cand.get("anchors") or {}).keys())
+
+
+def _set_by_path(target: Dict, dotted: str, value) -> None:
+    """按 `a.b` 把 value 写进嵌套 dict（逐层建 dict，不覆盖兄弟键）。"""
+    parts = dotted.split(".")
+    cur = target
+    for p in parts[:-1]:
+        nxt = cur.get(p)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[p] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
+
+
+def _get_by_path(target: Dict, dotted: str, default=None):
+    cur = target
+    for p in dotted.split("."):
+        if not isinstance(cur, dict) or p not in cur:
+            return default
+        cur = cur[p]
+    return cur
+
+
+def _resolve_oracle_extra(spec_id: str, detect_type: str,
+                          anchor: Optional[Dict] = None) -> Optional[Dict]:
+    """第 2 段：按 spec 的 id + 类型**选型并回填**，产出完整 extra（or None）。
+
+    返回 None 表示"该 spec 不是锚点型 oracle"（调用方据此保持原样，不硬塞空 dict）。
+    回填顺序 = 候选表里键的书写顺序 → 产出的 dict 键序与单段式一致（逐字节等价的前提）。
+
+    `anchor` 是**逃逸口**：允许调用方传入自定义锚点（换靶场时用），
+    缺键直接 None 返回，绝不用默认值糊弄 —— 一个猜出来的 /api/order
+    会让这条 oracle 在别人靶场上静默跑错端点。
+    """
+    cand = _ORACLE_ANCHOR_CANDIDATES.get(spec_id) or {}
+    if not cand or str(cand.get("kind") or "") != str(detect_type or ""):
+        # 未登记：若调用方给了 anchor 也不编结构（没有 candidate 就没有形状）
+        return None
+    chosen = cand.get("anchors") or {}
+    if anchor is not None:
+        # 显式覆盖：必须把该类型的全部锚点键给齐
+        if any(k not in anchor for k in chosen):
+            return None
+        chosen = {k: anchor[k] for k in chosen}
+
+    extra: Dict = {}
+    for dotted, val in chosen.items():
+        _set_by_path(extra, dotted, val)
+    # 嵌套字段里的**判据**（patterns 等）不属于锚点，仍由声明本体持有；
+    # 这里只回填靶场绑定，判据的合并由 _merge_oracle_anchor 完成。
+    return extra
+
+
+def _merge_oracle_anchor(extra: Dict, filled: Dict) -> Dict:
+    """把回填出来的锚点**合并进**声明里的 extra（判据键保留，锚点键以候选表为准）。
+
+    为什么是合并而不是替换：`assert.patterns` / `violation.patterns` /
+    `success_patterns` 是**判据**（属于声明本体），只有 path/param/mode/value
+    是**靶场绑定**。替换会把判据丢掉 ⇒ 流型 oracle 变成无判据的空壳。
+
+    键序规则：**先按候选表（filled）的顺序铺，再把声明里多出来的判据键追加在后**。
+    这条规则不是审美 —— 单段式原文的书写顺序恰好就是"锚点在前、判据在后"
+    （如 biz_negative_amount 的 mode/path/param 在 violation 之前），
+    所以这条规则能让两段式的产物与原文**逐字节同序**（守卫按 repr 逐字节比对）。
+    """
+    def _merge(d_filled: Dict, d_extra: Dict) -> Dict:
+        out: Dict = {}
+        for k, v in (d_filled or {}).items():
+            if isinstance(v, dict):
+                sub_extra = (d_extra or {}).get(k)
+                out[k] = _merge(v, sub_extra if isinstance(sub_extra, dict) else {})
+            else:
+                out[k] = v
+        for k, v in (d_extra or {}).items():
+            if k in out:
+                continue
+            out[k] = dict(v) if isinstance(v, dict) else v
+        return out
+
+    return _merge(filled or {}, extra or {})
+
+
+def _apply_two_stage_oracles() -> int:
+    """把 _BUILTIN 里的锚点型 oracle 就地升级成两段式；返回**卖出**的代码。"""
+    n = 0
+    for spec in _BUILTIN:
+        sid = str(spec.get("id") or "")
+        det = spec.get("detect")
+        if not isinstance(det, dict):
+            continue
+        dtype = str(det.get("type") or "")
+        filled = _resolve_oracle_extra(sid, dtype)
+        if filled is None:
+            continue
+        det["extra"] = _merge_oracle_anchor(det.get("extra") or {}, filled)
+        n += 1
+    return n
+
+
+_BUILTIN_ANCHOR_SHAPES = _ORACLE_ANCHOR_SHAPES  # 供守卫对账
+
+# P3-4：锚点两段式**接线**（声明构建前完成回填）。
+# 放在外部签名注入之后、BUILTIN_SPECS 之前：外部注入只改 patterns/signatures
+# （判据），不碰 extra（锚点），两者顺序不冲突，但必须先回填再 from_dict —— 
+# 否则 spec 拿到的是只有判据、没有靶场绑定的空 extra（流型 oracle 直接静默失效）。
+_ORACLE_ANCHORS_APPLIED = _apply_two_stage_oracles()
 
 
 BUILTIN_SPECS: Tuple = tuple(from_dict(d) for d in _BUILTIN)

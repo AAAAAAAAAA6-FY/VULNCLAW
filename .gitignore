@@ -208,6 +208,9 @@ vulnclaw-backup-*.bundle
 # visualize 插件的卡片副本目录（工具产物，2026-10-08；与 .archify 同类）
 viz/
 
+# core/sandbox.py 的沙箱工作目录（工具产物，2026-10-26；与 .archify 同类）
+vulnclaw_sandbox/
+
 # ============ 机器状态快照：不入库（2026-10-09，缺陷 J 的收尾决定） ============
 # 这三份是"某台机器某一刻"的快照，**与仓库内容无关**，因此无法用仓库守卫钉住：
 #   • engine_disposition_report.md —— L3 写 wall-clock（实测两次运行差 17s），

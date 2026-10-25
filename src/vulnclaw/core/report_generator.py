@@ -925,6 +925,11 @@ def enrich_report(report_data):
     # 「无基线可比」，**显式**写进报告，绝不静默跳过（静默 = 读者以为「没差异」）。
     report_data["scan_version_diff"] = _scan_diff_vs_baseline(
         report_data, _baseline_report_path())
+    # 2026-10-25 P3-2：回环豁免账**接线**（与 dual_ledger 同一治理纪律 ——
+    # 只定义不接线就是本仓头号缺陷族「声明 ≠ 接线」）。
+    # 注意：这里写进 report_data 的是**账本**，渲染层据此决定要不要印声明；
+    # 「有没有豁免」由账本自己算，渲染层不重复判断，避免两套口径。
+    report_data["scope_ledger"] = build_scope_exemption_ledger(report_data)
     return report_data
 
 
@@ -1250,6 +1255,179 @@ def build_coverage_evidence_ledger(report_data=None, coverage_snapshot=None):
         "evidence_findings_deduped": dedup_count,
         "evidence_findings_merged": max(0, raw_count - dedup_count),
     }
+
+
+def build_scope_exemption_ledger(report_data=None) -> Dict[str, Any]:
+    """**回环豁免账**：本轮有多少目标靠"回环地址豁免"绕过了 allowed_scope。
+
+    为什么必须单独立一段（P3-2，GEN:276-284）：
+    `http_client.url_in_scope()` 对 127.0.0.0/8 / ::1 / localhost 一律放行（这是**对的** ——
+    回环不可能是第三方资产，拦它只会把本地靶场链路整个废掉）。但豁免一旦无声，
+    报告读者会把"在本机靶场上 72 个端点报出 N 个洞"读成"公网目标命中率 N/72"。
+    实测病灶（core/http_client.py:113-123 注释里的原始记录）：`.env` 配
+    ALLOWED_SCOPE=signup.ticketmaster.com 时 eval_prf 的 72 个真值端点里有 69 个
+    探测失败、端点记 ERR，Recall 直接变成假指标。豁免必须**显式标注**而不是静默。
+
+    口径纪律：
+      · 只统计**真的发生了豁免**的目标：即"回环 host" 且 "**不在** allowed_scope 白名单里"。
+        本来就被 allowed_scope 显式覆盖的回环目标（如把 127.0.0.1 写进白名单）不算豁免
+        —— 那是白名单命中，不是豁免，混在一起会把数字吹大。
+      · 未配置 allowed_scope 时 `url_in_scope` 对一切放行，此时**不存在"豁免"概念**
+        （没有边界就无所谓越界）⇒ exempted=False、reason 说明清楚，绝不硬凑数字。
+      · 数据源是报告里真实存在的目标（target / alive_assets / crawled_endpoints /
+        js_endpoints / findings.url），缺哪个就少算哪个，**不推断、不补数**。
+    """
+    rd = report_data if isinstance(report_data, dict) else {}
+
+    def _norm(u: str) -> str:
+        return str(u or "").strip()
+
+    # 目标池：去重后按出现顺序保留，便于点名
+    urls: List[str] = []
+    seen = set()
+
+    def _add(u) -> None:
+        s = _norm(u)
+        if not s:
+            return
+        if "://" not in s:
+            s = ensure_scheme(s)
+        if s in seen:
+            return
+        seen.add(s)
+        urls.append(s)
+
+    _add(rd.get("target"))
+    for key in ("alive_assets", "subdomains"):
+        raw = rd.get(key)
+        if isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                if isinstance(item, dict):
+                    _add(item.get("url") or item.get("host") or item.get("asset"))
+                else:
+                    _add(item)
+    for key in ("crawled_endpoints", "js_endpoints"):
+        raw = rd.get(key)
+        if isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                if isinstance(item, dict):
+                    _add(item.get("url"))
+                else:
+                    _add(item)
+    for f in (rd.get("vulnerabilities") or []):
+        if isinstance(f, dict):
+            _add(f.get("url"))
+
+    # 读 allowed_scope：显式属性（项目守卫禁止 getattr(settings, "<name>", ...) 兜底）
+    scope_entries: List[str] = []
+    scope_configured = False
+    try:
+        from vulnclaw.core.http_client import parse_scope
+        scope_entries = parse_scope()
+        scope_configured = bool(scope_entries)
+    except Exception:  # noqa: BLE001 - 配置不可用 ⇒ 按"未配置"处理（不推断）
+        scope_entries = []
+        scope_configured = False
+
+    loopback_urls: List[str] = []
+    exempted_urls: List[str] = []
+    if scope_configured:
+        try:
+            from vulnclaw.core.http_client import _is_loopback_host, url_in_scope
+            from urllib.parse import urlparse as _up
+        except Exception:  # noqa: BLE001
+            _is_loopback_host = None  # type: ignore[assignment]
+            url_in_scope = None  # type: ignore[assignment]
+        if _is_loopback_host is not None and url_in_scope is not None:
+            for u in urls:
+                try:
+                    host = (_up(u).hostname or "").lower()
+                except Exception:  # noqa: BLE001
+                    continue
+                if not host or not _is_loopback_host(host):
+                    continue
+                loopback_urls.append(u)
+                # 只有"回环 + 不在白名单"才是真豁免；白名单命中的回环不算
+                try:
+                    if url_in_scope(u, scope_entries) is True and not _in_scope_by_entry(u, scope_entries):
+                        exempted_urls.append(u)
+                except Exception:  # noqa: BLE001
+                    continue
+
+    count = len(exempted_urls)
+    return {
+        "scope_ledger_source": "scope_exemption",
+        "scope_exemption_count": count,
+        "scope_exemption_urls": exempted_urls,
+        "scope_loopback_target_count": len(loopback_urls),
+        "scope_total_targets": len(urls),
+        "scope_configured": scope_configured,
+        "scope_entries": list(scope_entries),
+        # exempted=True 只在**真的**有豁免时成立：给渲染层一个直接判据
+        "scope_exempted": bool(count),
+        "scope_exemption_note": (
+            f"本次扫描有 {count} 个目标是回环地址豁免，检出率不可外推到公网"
+            if count else ""
+        ),
+    }
+
+
+def _in_scope_by_entry(url: str, scope_entries) -> bool:
+    """URL 是否被 allowed_scope **条目本身**命中（不含回环豁免这条旁路）。
+
+    用途：把"白名单命中的回环"从"回环豁免"里摘出来 —— 两者结论相同（都放行），
+    但性质完全不同：前者是操作者显式声明的范围，后者是守卫的旁路。
+    报告要标注的是后者，混进来就等于虚报豁免数量。
+    """
+    try:
+        import ipaddress as _ia
+        from urllib.parse import urlparse
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:  # noqa: BLE001
+        return False
+    if not host:
+        return False
+    for entry in (scope_entries or []):
+        if not entry:
+            continue
+        if "/" in entry:
+            try:
+                return _ia.ip_address(host) in _ia.ip_network(entry, strict=False)
+            except ValueError:
+                continue
+        base = entry[2:] if entry.startswith("*.") else entry
+        if host == base or host.endswith("." + base):
+            return True
+    return False
+
+
+def _render_scope_exemption_note(report_data) -> str:
+    '''P3-2 回环豁免声明块：**有豁免才出现**，没有就完全不出声。
+
+    为什么必须"没豁免就不出现"：这条声明是**风险提示**，不是固定样板。
+    每份报告都印一句"检出率不可外推"，读者会当成套话直接略过；
+    只在真的测过回环目标时出现，它才有信息量。
+    '''
+    import html as html_escape
+
+    sl = (report_data or {}).get("scope_ledger") or {}
+    if not isinstance(sl, dict) or not sl.get("scope_exempted"):
+        return ''
+    n = int(sl.get("scope_exemption_count", 0) or 0)
+    urls = sl.get("scope_exemption_urls") or []
+    _shown = [html_escape.escape(str(u)) for u in urls[:10]]
+    _more = f"（另有 {len(urls) - 10} 个未列出）" if len(urls) > 10 else ""
+    return (
+        '<div style="background:#fff3cd;border:1px solid #ffc107;border-radius:8px;'
+        'padding:12px;margin:16px 0;">'
+        '<h3 style="margin:0 0 6px;">⚠️ 扫描范围声明（P3-2）：回环地址豁免</h3>'
+        f'<p style="margin:0 0 6px;"><strong>本次扫描有 {n} 个目标是回环地址豁免，'
+        '检出率不可外推到公网</strong>。回环（127.0.0.0/8 / ::1 / localhost）必然是操作者'
+        '本机资产，越界守卫对其放行；但本机靶场上的命中率<strong>不等于</strong>'
+        '公网目标的命中率。</p>'
+        f'<p style="margin:0;color:#856404;font-size:13px;">豁免目标：'
+        + '、'.join(f'<code>{u}</code>' for u in _shown) + _more + '</p></div>'
+    )
 
 
 def _dual_ledger(report_data: Dict) -> Dict[str, Any]:
@@ -1807,6 +1985,10 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
     # 此前这两块只有定义没有消费方（= 本仓头号缺陷族「声明 ≠ 接线」）。
     dual_ledger_html = _render_dual_ledger_block(enhanced_report)
     version_diff_html = _render_version_diff_block(enhanced_report)
+    # 2026-10-25 P3-2：回环豁免声明块（有豁免才出现，无豁免返回空串）。
+    # 落点选择：紧贴 dual_ledger（口径声明区）—— 它是"读数该怎么理解"的提示，
+    # 而不是漏洞明细的一部分，放进概览区会和统计卡片抢语义。
+    scope_exempt_html = _render_scope_exemption_note(enhanced_report)
 
     html_content = f"""
 <!DOCTYPE html>
@@ -1863,6 +2045,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
 
         {lifecycle_block}
         {dual_ledger_html}
+        {scope_exempt_html}
         {version_diff_html}
 
         <h2>📊 可视化统计</h2>
@@ -2165,6 +2348,19 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
     lines.append(f"- **端点池**: {_ep_n}")   # 2026-10-18：端点池此前完全不在报告里
     lines.append(f"- **漏洞总数**: {len(normalize_vulns(report_data.get('vulnerabilities', [])))}")
     lines.append("")
+    # 2026-10-25 P3-2：回环豁免声明（Markdown 与 HTML **同一口径**）。
+    # 一处有一处没有 ⇒ 客户拿到的是 Markdown 版时就看不到这条风险提示，
+    # 而本项目跨格式口径断裂是有前科的（见 enrich_report 里 2026-10-04 那段注释）。
+    _sl_md = report_data.get("scope_ledger") or {}
+    if isinstance(_sl_md, dict) and _sl_md.get("scope_exempted"):
+        _n_md = int(_sl_md.get("scope_exemption_count", 0) or 0)
+        lines.append(f"> ⚠️ **扫描范围声明（P3-2）**：本次扫描有 {_n_md} 个目标是回环地址豁免，"
+                     "检出率不可外推到公网。")
+        _urls_md = [str(u) for u in (_sl_md.get("scope_exemption_urls") or [])[:10]]
+        if _urls_md:
+            lines.append(">")
+            lines.append("> 豁免目标：" + "、".join(f"`{md_escape_inline(u)}`" for u in _urls_md))
+        lines.append("")
 
     vulns = normalize_vulns(report_data.get("vulnerabilities", []))
     # 对齐 HTML 语义：full 全量展示，summary/compact 按 max_findings 截断

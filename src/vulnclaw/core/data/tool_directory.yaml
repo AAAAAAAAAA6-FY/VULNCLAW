@@ -584,3 +584,216 @@ capabilities:
   fingerprint:
     candidates: [EHole]
     builtin_fallback: builtin_fingerprints    # modules/recon 内置 FINGERPRINTS 中间件指纹
+
+engine_priority:
+  # 🔒 唯一权威：参数级调度池的引擎优先级（2026-10-25 P2-4）。
+  #
+  # 迁移前这份表**只存在于** ai/v100/phases/phases_taskgen.py:1665-1732 的函数体内联
+  # 字典里 —— 也就是「引擎优先级」这条治理事实散落在代码中的最后一处：改分要动 Python、
+  # 无处复核、且与治目「要加/改工具先在这里声明」的硬约束互相打架。
+  # 现迁到这里；taskgen 只做「读取 + 解析」，不再持有这张表。
+  #
+  # 字段语义（逐引擎）：
+  #   priority            基线分（无规则命中时取它）
+  #   priority_by_tech    条件覆盖规则，**按序首次命中生效**（原实现是单条
+  #                       `X if COND else Y` ⇒ 与本结构一一对应，语义零变化）
+  #     when.tech_any     任一子串出现在 tech_stack 拼接串（小写）里即命中
+  #     when.apis_contains 该子串出现在 str(recon_brief['apis']) 里即命中
+  #     then              命中后的取值
+  #
+  # ⚠️ 条件语义**刻意原样保留**（含历史遗留的宽松子串匹配，例如 'go' 会命
+  #    'django'、'java' 会命中 'javascript'）。改成精确匹配会改变既有调度分数 ⇒
+  #    那是另一项需要单独实测的行为变更，不能混在「搬家」里悄悄做。
+  # ⚠️ 引擎**顺序有意义**：`_score_param_engines` 用稳定排序，同分引擎的出队序
+  #    等于本表声明顺序。等价性守卫会逐位比对顺序，不可随意重排。
+  version: 1
+  engines:
+    sqli:
+      priority: 8
+      priority_by_tech:
+        - when: {tech_any: ["php", "java", "python", "asp.net"]}
+          then: 10
+    xss:
+      priority: 9
+    lfi:
+      priority: 7
+      priority_by_tech:
+        - when: {tech_any: ["php"]}
+          then: 9
+    rfi:
+      priority: 6
+      priority_by_tech:
+        - when: {tech_any: ["php"]}
+          then: 8
+    cmdi:
+      priority: 8
+    nosql:
+      priority: 5
+      priority_by_tech:
+        - when: {tech_any: ["node", "java"]}
+          then: 7
+    ssti:
+      priority: 6
+      priority_by_tech:
+        - when: {tech_any: ["python", "java", "php"]}
+          then: 8
+    ssrf:
+      priority: 7
+    xxe:
+      priority: 6
+      priority_by_tech:
+        - when: {tech_any: ["java"]}
+          then: 8
+    idor:
+      priority: 8
+    jwt:
+      priority: 7
+    oauth:
+      priority: 7
+    graphql:
+      priority: 5
+      priority_by_tech:
+        - when: {apis_contains: "/graphql"}
+          then: 7
+    file_upload:
+      priority: 8
+    el_injection:
+      priority: 6
+      priority_by_tech:
+        - when: {tech_any: ["java"]}
+          then: 8
+    hpp:
+      priority: 7
+    cors:
+      priority: 6
+    security_headers:
+      priority: 5
+    race_condition:
+      priority: 7
+    open_redirect:
+      priority: 7
+    crlf:
+      priority: 6
+    ldap:
+      priority: 6
+    host_header:
+      priority: 6
+    info_leak:
+      priority: 7
+    business_logic:
+      priority: 8
+    cache_poison:
+      priority: 5
+    session:
+      priority: 5
+    deserialization:
+      priority: 7
+    dotnet_deserialization:
+      priority: 4
+      priority_by_tech:
+        - when: {tech_any: ["dotnet", "asp.net"]}
+          then: 6
+    container_security:
+      priority: 5
+    websocket_security:
+      priority: 6
+    api_security:
+      priority: 6
+    api_version:
+      priority: 5
+    xpath_injection:
+      priority: 5
+      priority_by_tech:
+        - when: {tech_any: ["xml", "java", "php"]}
+          then: 7
+    ssi_injection:
+      priority: 5
+      priority_by_tech:
+        - when: {tech_any: ["apache", "php"]}
+          then: 7
+    prototype_pollution:
+      priority: 4
+      priority_by_tech:
+        - when: {tech_any: ["node", "express"]}
+          then: 6
+    csrf:
+      priority: 7
+    web_cache_deception:
+      priority: 6
+    jsonp_hijacking:
+      priority: 5
+    log4shell:
+      priority: 5
+      priority_by_tech:
+        - when: {tech_any: ["java", "log4j"]}
+          then: 8
+    fastjson_deserialization:
+      priority: 4
+      priority_by_tech:
+        - when: {tech_any: ["java"]}
+          then: 8
+    struts2_ognl:
+      priority: 4
+      priority_by_tech:
+        - when: {tech_any: ["java", "struts"]}
+          then: 7
+    spring4shell:
+      priority: 4
+      priority_by_tech:
+        - when: {tech_any: ["spring", "java"]}
+          then: 7
+    view_state:
+      priority: 4
+      priority_by_tech:
+        - when: {tech_any: ["dotnet", "asp.net", "iis"]}
+          then: 6
+    spring_actuator:
+      priority: 5
+      priority_by_tech:
+        - when: {tech_any: ["spring", "java"]}
+          then: 7
+    source_code_leak:
+      priority: 6
+    auth_enumeration:
+      priority: 6
+    shiro_rememberme:
+      priority: 4
+      priority_by_tech:
+        - when: {tech_any: ["shiro", "java"]}
+          then: 6
+    spring_cloud_gateway:
+      priority: 4
+      priority_by_tech:
+        - when: {tech_any: ["spring", "gateway"]}
+          then: 8
+    container_platform_exposure:
+      priority: 5
+    admin_console_exposure:
+      priority: 4
+      priority_by_tech:
+        - when: {tech_any: ["java", "tomcat", "jboss", "weblogic", "jenkins"]}
+          then: 6
+    backup_file_leak:
+      priority: 6
+    swagger_api_doc:
+      priority: 5
+      priority_by_tech:
+        - when: {apis_contains: "/api"}
+          then: 7
+    prometheus_metrics:
+      priority: 4
+      priority_by_tech:
+        - when: {tech_any: ["spring", "go"]}
+          then: 6
+    rate_limit:
+      priority: 5
+    verb_tampering:
+      priority: 5
+    deep_chimera:
+      priority: 7
+    state_chain:
+      priority: 6
+    parsing_shadow:
+      priority: 6
+    business_probe:
+      priority: 7

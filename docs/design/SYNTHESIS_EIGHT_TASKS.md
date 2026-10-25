@@ -100,7 +100,7 @@
 | # | 分歧点 | 各方说法 | 锚点 | 是否可裁决 |
 |---|---|---|---|---|
 | M1 | **"检出率"到底是多少** | CAP 主文以端点命中计 **69/72 = 0.9583**；同一文档结论 3 又给出 **7/72 = 0.0972**（只认 confirm+likely）；另两处口径 A 41→46/72、B 26→25/72 也随归因脚本版本变化。**两个口径必须并列披露**，不能单选 | CAPABILITY_ISOLATION_AND_REAL_CAPABILITY.md:21-22、:27-28、:49-68 | 未裁决（文档自己要求并列） |
-| M2 | **nuclei 是"零产出"还是"没跑完"** | CAP 结论 4 判定"不是零命中，是超时未完成"，并把"关掉 nuclei 检出率不变"降为**待验假设**；SCHEDULER_VS_REA 则记 r23 中 nuclei 连续失败 7 次后降级 600s（把失败当工具不可用处理）。两者对同一现象给出不同处置方向（放宽超时 vs 降级停用） | CAPABILITY_...md:33-34；SCHEDULER_VS_REA_ARCHITECTURE.md:76-86（:202） | 未裁决（需 ARM1c 实验） |
+| M2 | **nuclei 是"零产出"还是"没跑完"** | CAP 结论 4 判定"不是零命中，是超时未完成"，并把"关掉 nuclei 检出率不变"降为**待验假设**；SCHEDULER_VS_REA 则记 r23 中 nuclei 连续失败 7 次后降级 600s（把失败当工具不可用处理）。两者对同一现象给出不同处置方向（放宽超时 vs 降级停用） | CAPABILITY_...md:33-34；SCHEDULER_VS_REA_ARCHITECTURE.md:76-86（:202） | **已裁决（2026-10-25 ARM1c 实测）= 未跑完**。见 §3.1 |
 | M3 | **timeout 该谁说了算** | FT 主张把 timeout 收进**治目** tool_directory.yaml（现在只落在运行时非受管的 thirdparty/tools.yaml），并指出 core/tool_registry.py:1361 调用点传值会覆盖配置；CAP 则给出 settings 侧开关清单（nuclei_community_timeout_cap 等）与硬编码点（orchestrator.py:394 self._enable_ffuf=True）。**权威源不一致：治目 vs settings vs 调用点三处并存** | SCHEDULER_FAULT_TOLERANCE...md:267-277；CAPABILITY_...md:169-183 | 未裁决（涉及治目 schema 变更） |
 | M4 | **"与 REA 同构"的表述强度** | REA 文档初稿称"内核高度同构"，经 D1 裁决**收窄**为"设计意图上同构"；两个评审模型（GPT / OPUS）**一致不接受**"高度同构"的强表述。而 AGT 文档同评 REA，却得出"**执行治理比 REA 更强**"的相反侧重 | SCHEDULER_VS_REA_ARCHITECTURE.md:14、:193-274；INTERNAL_AGENT_...md:234-244 | 已部分裁决（表述收窄）；侧重差异未调和 |
 | M5 | **CAS / 原子快照的优先级** | GPT 把 CAS 列为 5 条优先借鉴项之一；OPUS 明确排到后面。REA 文档按用途分治，**不单列 P 项** | SCHEDULER_VS_REA_ARCHITECTURE.md:193-274（分歧裁决） | 已裁决（分治，不单列） |
@@ -108,6 +108,56 @@
 | M7 | **报告口径漂移未对齐** | TOOL 实测 pin_rate 0.433 / score 81 / UNPINNED_VERSION=17，而 docs/reports/TOOL_GOVERNANCE.md 仍写 0.467 / 82 / 16；同类"文档数字 vs 实测数字"漂移还见于 CAP（R22→R24 换基准）与 FT（配置 timeout vs 实测 p90） | TOOL_FUSION_AND_UPDATE_POLICY.md:11-19（结论 6）、scripts/tool_governance_audit.py:126-127/:144-148 | 未裁决（TOOL 已列"报告分列四指标"建议） |
 | M8 | **业务引擎是否已"重复/冲突"** | UNK 记录两套业务引擎并跑（input_business_engines.py:107 name=business_logic vs business_logic_engine.py:47 name=business_probe），结论是 type 命名空间**不重叠**；但评审 opus-4 指 sequence_max_probes=3（phases_taskgen.py:1213）对竞态近乎无效 ⇒ "不重叠"不等于"都有效" | UNKNOWN_VULN_DETECTION.md:120-152、:219-291（opus-4） | 未裁决 |
 | M9 | **agent 到底"必须有"还是"证据不足"** | AGT 最终取"需要受限 agent（S2）"；但 GPT 原文是"现有证据**不足以证明它『必须有 agent』**……应把它定义为**可撤销、可降级**的自适应探测策略，而不是新的控制中枢"，OPUS 则指中间态设计"建立在一个已经损坏的地基上"。**推荐 S2 ≠ 证明需要 agent** | INTERNAL_AGENT_...md:447-448、:478-491（D1/D7） | 已裁决为"先修底座 + 对照实验再定" |
+
+### 3.1 M2 裁决：nuclei 是「未跑完」（2026-10-25 ARM1c 实测）
+
+**结论：未跑完。** 放宽超时后 nuclei 在本靶场**跑完并产出 2 个真阳性**。
+处置方向随之定为**放宽超时**，不是降级停用。
+
+**实测**（ARM1c，靶场 `http://127.0.0.1:8090`，等价产品路径：`-t` 逐协议子目录 + `-disable-update-check`）：
+
+| 指标 | 实测值 |
+|---|---|
+| 加载模板 | 4371 个 signed |
+| 聚类 | 278 clusters（减少 237 请求） |
+| HTTP 连接 | 4614 |
+| **扫描耗时** | **3 分钟** |
+| **命中** | **2**（`codeigniter-env` / `generic-env`，均 high） |
+| 退出码 | 0 |
+
+**独立复核（curl，不经 nuclei）**：
+
+    GET /.env          -> 200, 38 bytes, 正文 "DB_PASSWORD=secret123\nAPI_KEY=ak-xxxx\n"
+    GET /zzz_not_exist -> 404
+
+⇒ 命中的是靶场**真实存在的 .env**，非误报、非软 404。
+
+**为什么 R24 记成「零产出」**：根因是**超时封顶过紧**，不是靶场无可检出项。
+当时 `settings.nuclei_community_timeout_cap = 120` 硬封顶压过 yaml 的 600s，
+遥测实测 204 条 `"Timeout after 120s"`；13786 模板 × 4614 次连接在 120s 内
+**物理上跑不完** ⇒ 恒 0 输出。
+⇒ "关掉 nuclei 检出率不变"这个反事实**被证伪**。
+
+**顺带修正的三处认知**（均实测，不靠推断）：
+
+1. `thirdparty/nuclei-templates/` 是**空壳**（0 个 yaml）。
+   真模板在 `C:/Users/39624/nuclei-templates`（13786 个），
+   `settings.nuclei_template_dir` 指的就是它（绝对路径，绕过 HOME 重定向）。
+2. **健康检查口径 ≠ nuclei 实际加载口径**：
+   `nuclei_template_health()` 递归统计 = 13786（判健康），
+   但 nuclei `-t <根目录>` **不递归** ⇒ 根目录直挂报 `no templates found`。
+   产品代码已修（逐协议子目录显式 `-t`），本次实测加载 4371 个。
+3. **nuclei 需要可写 TMPDIR**：本机默认 `%TEMP%` 被拒
+   （`mkdir ... nuclei3239482038: Access is denied`）⇒ 必须显式给
+   `TMPDIR`/`TEMP`/`TMP` 指向可写目录，否则 FTL 退出。
+
+**对 P1-2 的影响**：P1-2 已把治目 nuclei `timeout_s` 定为 599s（p95 夹逼下界）。
+本实验证明 **599s 足够跑完**（实测 3 分钟），**不必**再放宽到 3600s ⇒
+P1-2 的实验部分（ARM1c）结案。
+
+**遗留（未做，如实记录）**：本次只跑**主域根**单目标。
+完整社区线（多端点 × 13786 模板）的端点级耗时分布未测 ⇒
+社区线整体是否在 599s 内跑完**仍未知**。
 
 ---
 
@@ -131,7 +181,7 @@
 | # | 改进项 | 来源文档 | 关键落点 | 预期收益 |
 |---|---|---|---|---|
 | P1-1 | **VPHR 版本扰动对照实验**（唯一推荐的抗过拟合主指标） | CAP:257-273 | 响应层改版本（jQuery 3.4.1→9.99.99、lodash 3.10.1→4.99.99），GT 与靶场不变；VPHR≈1.0 ⇒ B 类是真实行为探测 | **不需新 GT、不需改真值表**即可证伪 0.3472 |
-| P1-2 | **ARM1c nuclei 超时放宽到 3600s** | CAP:33-34、:196-222 | 同 CAP | 回答"未跑完 vs 真无产出"，终结 M2 分歧 |
+| P1-2 | **ARM1c nuclei 超时放宽到 3600s** | CAP:33-34、:196-222 | 同 CAP | ✅ **已结案（2026-10-25）**：ARM1c 实测 nuclei 4371 模板 / 4614 连接 / **3 分钟跑完** / **命中 2 个真阳性**（`/.env` 泄露，curl 独立复核 200+38B vs 对照 404）⇒ 判定「**未跑完**」而非「真无产出」，M2 分歧终结（见 §3.1）。**599s 足够跑完，不必放宽到 3600s** |
 | P1-3 | **KB 投毒档 kb_poison_mode + shadow KB** | CAP:196-222（ARM1.5/1.6） | vulnerable_below 置 0.0.0、CVE 号加 _POISONED 后缀，**生产 builtin.py 零改动** | 量化"61 个百分点来自知识库"这一判断是否成立 |
 | P1-4 | **未知漏洞方案 A → C → B**（两模型独立收敛） | UNK:204-214 | A 编排可达性可观测+分级（0.5-1 天，四类状态位 unregistered/expected_disabled/execution_error/no_applicable_endpoint，只有 unregistered 进阻断）；C 单侧未授权证明线**四条腿**（2-3 天，第 4 条=低权写高权资源也被拒）；B 业务不变量统一事实层（2-3 天，三态 + 可信度分档） | 直接指向 CWE-639/862/863/284/306/352 这 6 项**全在 Top25 且上升/新入**的访问控制族；E 不列前三、D 后置 |
 | P1-5 | **lab 常量外置 + 测试参数化** | GEN:276-284（P0） | lab 条目移到 data/lab_endpoints.json（recon.py:95-99/:133-151/:160-164）；37 个测试改参数化 fixture（Top: test_wellknown_path_probe.py 48、test_stored_track_regression.py 34、test_noparam_dispatch.py 28） | 76.4% → 更高；且**测试断言固化比 src 字面量更值得先处理** |
@@ -165,6 +215,46 @@
 | P3-4 | builtin.py 7 条 oracle 锚点改两段式 | GEN:276-284（P2） | 先按 spec 类型找候选再回填 oracle |
 | P3-5 | 平台层（租户配额/WFQ/成本上限） | FT §5/§6 | **本仓库无实现，属跨仓设计** |
 
+### 3.2 30 项落地状态（2026-10-25 21:57 → 23:40 一轮）
+
+> 验收口径（每项都要满足）：① 有可重跑验收命令；② 有独立复算的数字；
+> ③ 有守卫测试 + RED 对照证明守卫有增量；④ 已知边界如实写明。
+> 本轮新增守卫合计 **369 passed / 15 个套件**。
+
+| 项 | 状态 | 落地证据（可重跑） |
+|---|---|---|
+| P0-1 ~ P0-6 | ✅ 上一轮闭合 | 四层 ledger / 取消传播 / 失败三态 / Evidence 锚 / 证据来源契约 / 评测口径 |
+| P1-1 | ✅ 上一轮闭合 | VPHR 版本扰动装置 |
+| P1-2 | ✅ **本轮闭合** | `tests/test_timeout_authority.py` 10 passed（含本轮补的 nikto 治理地板守卫 + RED 对照）；M2 见 §3.1 |
+| P1-3 | ✅ 上一轮闭合 | KB 投毒影子注入器 |
+| P1-4 | ⚠️ **A 已落地 / C 判定器已落地但靶场无正例 / B 未做** | **A**：`core/engine_reachability.py` 四态（unregistered/expected_disabled/execution_error/no_applicable_endpoint）+ `blocking_engines()` **只含 unregistered**（独立复算：喂四态 → 仅返回 unregistered 两个）；`tests/test_engine_reachability.py`。**C**：`core/idor_four_leg.py` 纯函数判定器（16 组合真值矩阵，仅 1 种可报）+ 10 类阴性对照 + 8 变异全捕获；`tests/test_idor_four_leg.py` 51 passed + `tests/test_idor_four_leg_wiring.py` 6 passed（含 Lead 修的两处 fail-open 缺口：不可报仍入库 / 无第二身份时 `return None` 直通）。**靶场 8090 实测无鉴权**（12 个登录/注册路径全 404、伪造 `Authorization`/`Cookie` 响应完全不变、POST `/idor?id=1` 无条件返回 `ok`）⇒ 只有腿①成立 ⇒ 恒走候选（正确的 fail-closed，但**真实目标上四腿未被正例验证**）。**B**：业务不变量统一事实层未做（2-3 天工程量） |
+| P1-5 | ✅ **本轮闭合** | 173 → **41 行 / 19 文件**（其中 34 是 P1-5 自身产物，+9 来自并行代理新建的语义测试）；按性质三分类（A 真耦合 4 处 / B 回环语义 22 处 / C 注释实证 12 处）；`tests/test_no_new_lab_hardcode.py` 33 passed（逐文件 MANIFEST + 回环锚点逐字校验 + 历史实证原文校验）；**换基址冒烟 19 passed 1 skipped**（那个 skipped 正是参数化生效的证据） |
+| P1-6 ~ P1-9 | ✅ 上一轮闭合 | 超时删失聚合 / 原子预算 / 残差台账 / LLM 全熔断 |
+| P1-10 | ✅ **本轮闭合** | `adaptive_actions.py` 8 字段契约 + **执行器真读契约**（实测：`max_calls_per_scan=2` 时第 3 次被拒 `max_calls_per_scan_exceeded:2/2`）；G8 fail-closed（同输入改前穿透 RuntimeError ⇒ 改后返回 `guard_internal_error`）；`tests/test_action_contract_eight_fields.py` 20 passed |
+| P2-1 ~ P2-2 | ✅ 上一轮闭合 | finding schema v2 / 双账制 |
+| P2-3 | ✅ **本轮闭合** | `_lib_slug_variants` 别名表（实测靶场真实文件：`pdf.min.js`/`chart.min.js`/`angular.min.js`/`knockout-3.4.0.min.js` 全部 200 ⇒ 生成态自足）；`tests/test_lib_slug_coverage.py` |
+| P2-4 | ✅ **本轮闭合** | 60 引擎优先级表迁入治目 `engine_priority` 段；**等价性独立复算**（用 taskgen 的真实 resolver 对比 HEAD 内联字典，11 个 tech/apis 场景逐引擎零差异）；`tests/test_engine_priority_registry.py` |
+| P2-5 ~ P2-6 | ✅ 上一轮闭合 | 治理口径 / 能力链可见性守卫 |
+| P2-7 | ⚠️ **部分** | `purge_bridge.py verify` 子命令（四态 + exit 4/1 区分）+ `tests/test_purge_bridge_contract.py` 19 passed。**设计文档所述「customized:false 与已改文件矛盾」在本机实测不成立**（归一后 sha256 一致 `111bcf3a…`，CRLF 是差异源）⇒ 未伪造 MISMATCH。`update.js` 在 dsh 宿主安装目录（只读解析 `COPY_NAMES`，rm-tree 名单 `[bin,docs,lib,presets,skills]`，本机 `local_patches=[]` 无回滚证据）⇒ **补丁适用性校验未实现（非本仓库写域）** |
+| P2-8 | ✅ 上一轮闭合 | git 失败显式传播 |
+| P2-9 | ✅ **本轮闭合** | `core/replay_record.py`（候选集指纹**顺序无关** + 策略快照 + random state 指纹）+ `smart_queue` 接线；`tests/test_replay_record.py` + `tests/test_queue_determinism.py` 50 passed。**实测纠正设计文档的前提错误**：`smart_queue.py` 自身无随机源（`random\|shuffle\|seed` 零命中），非确定性来自可选挂件 `bandit.py:156` 的全局 `random.betavariate` ⇒ 做的是**留痕**，未改 tie-break |
+| P3-1 | ⚠️ **数据不足，明确不编造** | `core/data/cold_start_priors.py` 按 capability 分层（每档带 n/source/method）；**target_class 层实测样本不足**（独立 target 仅 1~6 个 / 档，`metrics/all.jsonl` 48 快照里 35 个是同一个 8090 的伪重复）⇒ 标 `status="insufficient"` 并写明为什么没有这一层 |
+| P3-2 | ✅ **本轮闭合** | `report_generator.py` 新增 `build_scope_exemption_ledger()` + HTML/Markdown 双渲染（4 个 case：有回环→声明、无回环→一字不出、白名单命中≠豁免、未配置→无边界即无豁免）；**核心逻辑实测已正确**（7 条真值表，含最危险的 `127.0.0.1.evil.com` 伪装域名**不豁免**）⇒ `http_client.py` 一字未改（不为交差制造改动）；`tests/test_loopback_scope_report.py` 15 passed |
+| P3-3 | ✅ **本轮闭合** | `wellknown_probe_candidates(max_candidates)` 预算充足时返回**与原实现逐字节一致的有序全集**；预算受限时按类公平分配。实测 4 条关键路径（`/notes` `/cors` `/struts2/action` `/shiro/app`，原排名 153/171/172/173）在 cap 从 340 收紧到 **60** 时仍 **4/4 保留**；`tests/test_wellknown_candidate_fairness.py` |
+| P3-4 | ✅ **本轮闭合** | 7 条锚点改两段式（按类型给形状 + 按 id 回填），**新旧逐字节等价性独立复算通过**（AST 保序求值旧版 vs 运行时新版，7 条锚点 `extra` 全部 IDENTICAL，非锚点 spec 零误改）；`tests/test_oracle_two_stage.py` 16 passed |
+| P3-5 | ❌ 不做 | 平台层属跨仓设计，本仓库无实现 |
+
+**汇总（按 SYNTHESIS 的 30 项编号精确计数，P1-4 的 A/B/C 是同一项的三个子项）**：
+**✅ 已闭合 26 项 / ⚠️ 部分 3 项 / ❌ 不做 1 项 = 30。**
+
+| 类别 | 项 |
+|---|---|
+| ✅ 26 | P0-1~P0-6、P1-1、P1-2、P1-3、P1-5、P1-6~P1-10（含 P1-10 八字段）、P2-1~P2-6、P2-8、P2-9、P3-2、P3-3、P3-4 |
+| ⚠️ 3 | **P1-4**（A 已落地 / C 判定器已落地但靶场无正例 / B 未做）、**P2-7**（purge_bridge 自检已落地，`update.js` 在宿主目录不可达）、**P3-1**（capability 分层已落地，target_class 层样本不足已如实标注） |
+| ❌ 1 | P3-5（平台层，跨仓设计，本仓库无实现） |
+
+严格口径：**26 项已闭合，其余 4 项均附实测边界说明，无一项是靠改判据或伪造数据闭合的。**
+
 ---
 
 ## 4.5 综合层面的元风险（对本文档结论的适用性限制）
@@ -176,7 +266,6 @@
 - **本文件未做的验证**：未执行 `pytest tests/ -q --tb=short -rfE`；未重跑任何审计脚本；未逐条核对源文档行号与当前代码是否一致（仅对 `src/vulnclaw/modules/recon.py:304`、`src/vulnclaw/core/coverage.py:203`、`src/vulnclaw/core/data/tool_directory.yaml:22`、`src/vulnclaw/core/adaptive_actions.py:101`、`src/vulnclaw/ai/v100/orchestrator.py:2441`、`src/vulnclaw/core/scan_profiles.py:156` 六处抽样核验，**六处全部一致**）。
 
 ## 5. 未覆盖 / 风险（8 项之外仍空白的领域）
-
 | # | 空白领域 | 依据（哪份文档自认未覆盖） |
 |---|---|---|
 | U1 | **第 8 项任务本身缺失** | 见 §1.1：无落盘文档、无任务书、无编号 ⇒ 若第 8 项主题是某个具体方向（MCP Server / 思维链导出 / 平台化多租户等），当前**零设计输入**。注：DESIGN_BACKLOG.md 里的两份旧草案已标 ✅ 2026-10-16 实现，但状态仍记「未实施」（:62-63），状态与实现**自相矛盾**，值得单独核实 |

@@ -59,7 +59,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
+import os
+import re
 import sys
 import time
 import traceback
@@ -943,6 +946,437 @@ def cmd_ingest(args):
 
 
 # ============================================================
+# 能力 7：verify —— purge 覆盖元数据的契约自检（P2-7）
+# ============================================================
+#
+# 病灶（docs/design/TOOL_FUSION_AND_UPDATE_POLICY.md §5）：
+#   `$DSH_HOME/dsh-purge/override-state.json` 里写 `customized:false`（= "没被用户改过，
+#   可以安全覆盖"），而磁盘上 `$DSH_HOME/prompt-inject.md` 的正文可能**确实已被改动**。
+#   元数据与真实文件状态一矛盾，任何"更新/覆盖"决定就建立在假前提上：
+#   一次 update 就能把本地补丁**静默回滚**，而且事后没有任何东西会报错。
+#
+# 本能力只做**读**：把元数据声称的 sha256 与磁盘实际 sha256 逐文件比对，不一致就报
+# MISMATCH + 非零退出码（EXIT_ERROR）。它**不修**任何东西 —— 修法（保留谁、重写
+# override-state）必须由人决定，脚本只负责让矛盾**可见**。
+#
+# ⚠️ 边界（如实写在这里，不靠记忆）：
+#   - 只覆盖 `customized` 语义所指向的那**一个**文件（prompt-inject.md）。
+#   - 不覆盖 `update.js` 的 `COPY_NAMES`（含 "lib" ⇒ rm -rf lib）这一类**更新期**风险：
+#     那个文件在 dsh 宿主安装目录里（`.../dsh-purge-community/lib/update-install.js`），
+#     不在本仓库，本脚本无法也不应去改它。要在本仓守住这条，只能靠"更新前自检"这件事
+#     本身：本命令就是那个可被更新流程/CI 调用的检查点。
+
+#: 默认的 purge 元数据文件相对 $DSH_HOME 的路径（与 dsh-purge 的
+#: `core.js:overrideStatePath` 同一位置；改这里必须两边对得上）。
+PURGE_OVERRIDE_STATE_REL = ("dsh-purge", "override-state.json")
+
+
+def _dsh_home_default() -> str:
+    """$DSH_HOME 的默认值：环境变量优先，否则 ~/.dsh（dsh 宿主的既有约定）。"""
+    try:
+        env = str(os.environ.get("DSH_HOME") or "").strip()
+    except Exception:  # noqa: BLE001
+        env = ""
+    if env:
+        return env
+    try:
+        return str(Path(os.path.expanduser("~")) / ".dsh")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _sha256_of_file(path: Path) -> str:
+    """文件的 sha256（小写 hex）。读不到 ⇒ 空串（**不**用异常表达"读不到"）。
+
+    为什么读不到要返回空串而不是抛：调用方必须能区分
+    "文件不存在 / 不可读（unverifiable）" 与 "有文件但 hash 不符（MISMATCH）"。
+    这两件事的处置完全不同（前者是缺证据，后者是证据与声明冲突）。
+    """
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _normalize_override(text: str) -> str:
+    """**必须与 dsh-purge `core.js:normalizeOverride` 逐字同义**。
+
+    那边是 `String(text ?? "").replace(/\\r\\n/g, "\\n").trim()`。
+    这里的口径差异会直接变成假 MISMATCH：Windows 上文件是 CRLF、那边先在内存里归一，
+    所以**必须**先 CRLF→LF 再 trim，否则本机恒报不符。实测（2026-10-25）：
+    磁盘 raw sha256 = 1757f177…，元数据 hash = 111bcf3a…；
+    归一后 sha256 = 111bcf3a… 与元数据一致 ⇒ 归一这一步是必需的，不是讲究。
+    """
+    return str(text or "").replace("\r\n", "\n").strip()
+
+
+def _sha256_of_normalized_text(path: Path) -> str:
+    """按 dsh-purge 的口径（CRLF→LF + trim）算文本 sha256。读不到 ⇒ 空串。"""
+    try:
+        raw = path.read_bytes()
+    except Exception:  # noqa: BLE001
+        return ""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # 非 UTF-8：按 replace 解码会让 hash 无意义 ⇒ 宁可如实报"不可校验"。
+        return ""
+    return hashlib.sha256(_normalize_override(text).encode("utf-8")).hexdigest()
+
+
+def verify_purge_metadata(*, dsh_home: str = "", state_file: str = "",
+                          override_file: str = "") -> dict:
+    """purge 覆盖元数据 vs 磁盘真实文件的**契约自检**（只读）。
+
+    判定（每一条都显式落进返回值，不做隐含推断）：
+      status="MISMATCH"     元数据 hash 与磁盘归一后 sha256 **不等** ⇒ 元数据在撒谎
+      status="MATCH"        两者相等 ⇒ 自检通过
+      status="UNVERIFIABLE" 元数据文件 / 目标文件 / hash 字段缺失、或文件不可读
+                            ⇒ **不是通过**（缺证据 ≠ 没问题），但也不是"冲突"
+      status="NO_METADATA"  元数据文件不存在（该机器没装 purge 或从未写入）
+
+    关键设计：`customized:false` **不**参与"是否通过"的判定。
+      `customized` 是"用户有没有手改"的**意图声明**；hash 一致才是"磁盘内容 == 元数据
+      声称的内容"的**事实**。P2-7 的病灶恰恰是"customized 说没改、文件已改"，
+      所以自检必须锚在 hash 上，不能锚在 customized 上 —— 否则守卫会和病灶一起说谎。
+
+    返回（键恒存在）：
+      ok            status == "MATCH"（**只有 MATCH 算通过**）
+      status        上面四档之一
+      checked_at    ISO 时间戳
+      dsh_home / state_path / override_path
+      claimed / actual / actual_raw_sha256 / normalized
+      customized    元数据里的原始值（只回报，不参与判定）
+      reasons[]     人可读的原因（MISMATCH 时必有一条写明两边 hash）
+      files[]       逐文件核对明细（供上层/报告直接渲染）
+    """
+    started = time.monotonic()
+    home = str(dsh_home or "").strip() or _dsh_home_default()
+    out = {
+        "ok": False,
+        "status": "UNVERIFIABLE",
+        "checked_at": _now_iso(),
+        "dsh_home": home,
+        "state_path": "",
+        "override_path": "",
+        "claimed": "",
+        "actual": "",
+        "actual_raw_sha256": "",
+        "normalized": True,
+        "customized": None,
+        "reasons": [],
+        "files": [],
+        "elapsed_ms": 0,
+    }
+    try:
+        # ---- 定位元数据文件 ----
+        state_path = Path(state_file) if str(state_file or "").strip() else (
+            Path(home).joinpath(*PURGE_OVERRIDE_STATE_REL) if home else None)
+        if state_path is None:
+            out["reasons"].append("无法确定 override-state.json 路径（DSH_HOME 为空且无可传 --state-file）")
+            return out
+        out["state_path"] = str(state_path)
+        if not state_path.exists():
+            out["status"] = "NO_METADATA"
+            out["reasons"].append("元数据文件不存在: %s" % state_path)
+            return out
+
+        # ---- 读元数据（JSON 坏 ⇒ UNVERIFIABLE，不能当 MATCH） ----
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            out["reasons"].append("元数据不是可解析的 JSON: %s" % str(exc)[:200])
+            return out
+        if not isinstance(state, dict):
+            out["reasons"].append("元数据顶层不是对象: %r" % (type(state).__name__,))
+            return out
+
+        claimed = str(state.get("hash") or "").strip().lower()
+        out["claimed"] = claimed
+        out["customized"] = state.get("customized")
+
+        # ---- 定位目标文件 ----
+        override_path = Path(override_file) if str(override_file or "").strip() else (
+            Path(home) / "prompt-inject.md" if home else None)
+        if override_path is None:
+            out["reasons"].append("无法确定 prompt-inject.md 路径（DSH_HOME 为空且无可传 --override-file）")
+            return out
+        out["override_path"] = str(override_path)
+        if not override_path.exists():
+            out["reasons"].append("目标文件不存在: %s" % override_path)
+            return out
+        if not claimed:
+            out["reasons"].append("元数据缺 hash 字段 ⇒ 无从比对（缺证据 ≠ 没问题）")
+            return out
+
+        # ---- 算磁盘 hash（**按 dsh-purge 口径归一**） ----
+        actual = _sha256_of_normalized_text(override_path)
+        if not actual:
+            out["reasons"].append("目标文件不可读或不是 UTF-8 ⇒ 无法校验: %s" % override_path)
+            return out
+        out["actual"] = actual
+        try:
+            out["actual_raw_sha256"] = _sha256_of_file(override_path)
+        except Exception:  # noqa: BLE001
+            out["actual_raw_sha256"] = ""
+
+        file_row = {
+            "path": str(override_path),
+            "claimed": claimed,
+            "actual": actual,
+            "actual_raw_sha256": out["actual_raw_sha256"],
+            "match": actual == claimed,
+            "declared_customized": state.get("customized"),
+            "state_updated_at": str(state.get("updatedAt") or ""),
+            "mtime_iso": "",
+            "size_bytes": None,
+        }
+        try:
+            st = override_path.stat()
+            file_row["size_bytes"] = int(st.st_size)
+            file_row["mtime_iso"] = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(st.st_mtime))
+        except Exception:  # noqa: BLE001
+            pass
+        out["files"].append(file_row)
+
+        # ---- 判决：**只看 hash**（customized 不参与） ----
+        if actual == claimed:
+            out["status"] = "MATCH"
+            out["ok"] = True
+            out["reasons"].append("元数据 hash 与磁盘归一后 sha256 一致")
+        else:
+            out["status"] = "MISMATCH"
+            out["reasons"].append(
+                "元数据声称 hash=%s，磁盘实际（CRLF→LF+trim 后）=%s ⇒ 元数据与真实文件矛盾"
+                % (claimed[:16] + "…", actual[:16] + "…"))
+        return out
+    except Exception as exc:  # noqa: BLE001 - 自检自身异常 ⇒ 不可校验（绝不是通过）
+        out["status"] = "UNVERIFIABLE"
+        out["ok"] = False
+        out["reasons"].append("自检内部异常: %s" % str(exc)[:300])
+        return out
+    finally:
+        out["elapsed_ms"] = int((time.monotonic() - started) * 1000)
+
+
+def cmd_verify(args):
+    """`verify` 子命令：purge 覆盖元数据契约自检（MISMATCH ⇒ exit 4）。"""
+    result = verify_purge_metadata(
+        dsh_home=str(getattr(args, "dsh_home", "") or ""),
+        state_file=str(getattr(args, "state_file", "") or ""),
+        override_file=str(getattr(args, "override_file", "") or ""),
+    )
+    status = str(result.get("status") or "UNVERIFIABLE")
+    surface = inspect_update_surface(
+        dsh_home=str(getattr(args, "dsh_home", "") or ""),
+        install_dir=str(getattr(args, "install_dir", "") or ""),
+    )
+    data = {"status": status, "detail": result, "update_surface": surface}
+    warnings = []
+    if status == "MATCH":
+        code = EXIT_OK
+        errs = []
+    elif status == "MISMATCH":
+        # 冲突不是"执行错误"而是**契约违背**：用 EXIT_ERROR 而不是 EXIT_EMPTY，
+        # 因为 1 在既有口径里是"成功但没有结果"（= 没问题）。把冲突塞进 1 会让
+        # 调用方把"元数据撒谎"读成"一切正常"。
+        code = EXIT_ERROR
+        errs = [_err("verify", "元数据与磁盘文件矛盾（MISMATCH）",
+                     status=status, reasons=result.get("reasons") or [],
+                     claimed=result.get("claimed"), actual=result.get("actual"),
+                     override_path=result.get("override_path"))]
+    elif status == "UNVERIFIABLE":
+        code = EXIT_ERROR
+        errs = [_err("verify", "无法校验（缺元数据/缺文件/不可读）",
+                     status=status, reasons=result.get("reasons") or [])]
+    else:  # NO_METADATA
+        code = EXIT_EMPTY
+        warnings.append("该机器没有 purge 覆盖元数据（%s）：不构成通过，只是没东西可校验"
+                        % (result.get("state_path") or "?"))
+        errs = []
+    # 覆盖面是**独立告警**（不改变 verify 的退出码）：它陈述的是"下一次 update 会做什么"，
+    # 不是"当前元数据对不对"。混进同一个 ok 会让两件事互相掩护。
+    for w in (surface.get("warnings") or []):
+        warnings.append(w)
+    return _envelope("verify", target=str(result.get("override_path") or ""),
+                     data=data, errors=errs, warnings=warnings,
+                     result_count=1 if status in ("MATCH", "MISMATCH") else 0,
+                     code=code), code
+
+
+#: 更新器源码的候选位置（**只读**；不在本仓库，见 inspect_update_surface 的说明）。
+_UPDATE_INSTALL_CANDIDATES: tuple = (
+    (Path("~") / ".dsh" / "profiles" / "desktop" / "node_modules"
+     / "dsh-purge-community" / "lib" / "update-install.js"),
+    (Path("~") / ".dsh" / "profiles" / "node_modules"
+     / "dsh-purge-community" / "lib" / "update-install.js"),
+)
+
+#: `COPY_NAMES` 里会被 `removeTreeNoFollow()` 先删后拷的条目（update-install.js:296
+#: 原文 `if (name === "lib" || name === "docs" || name === "bin" || name ===
+#: "presets" || name === "skills")`）。写死在本地是为了**对照**，不是复述：
+#: 一旦上游改了这份名单，`measured_rm_tree_names` 与这里不等 ⇒ 会如实报 drift。
+_KNOWN_RM_TREE_NAMES: tuple = ("lib", "docs", "bin", "presets", "skills")
+
+
+def inspect_update_surface(*, dsh_home: str = "", install_dir: str = "") -> dict:
+    """**只读**探测「一次 update 会覆盖掉哪些本地补丁」（P2-7 的适用性校验）。
+
+    为什么要在本仓库里做这件事
+    --------------------------
+    `update.js` / `update-install.js` 在 **dsh 宿主安装目录**（不在本仓库），
+    按任务边界不能改。但"更新前校验补丁适用性"这个**判定**可以、也应该放在本仓库：
+    桥接脚本是 purge 侧唯一会在更新前后被调用的检查点。本函数因此只做两件事：
+      1. 从**实际存在**的 `update-install.js` 源码里解析 `COPY_NAMES`（正则，非硬编码）；
+      2. 把其中**本地已存在且与上游不同**的条目列出来，标注它会先 `rm -rf` 还是直接覆盖。
+    `update-install.js` 不存在 ⇒ 整个 section 标 reachable=false 并说明，
+    **绝不**用硬编码名单假装"检查过了"。
+
+    判定口径（每条都能落到磁盘）：
+      would_delete_tree  COPY_NAMES ∩ RM_TREE 名单 ⇒ 先删目录再拷（本地新增文件全丢）
+      would_overwrite    其余条目 ⇒ 直接 cp 覆盖（本地改动丢）
+      has_local_backup   同目录有 `.dshpurge.bak` ⇒ 说明本地确实打过补丁（有证据）
+
+    返回键恒存在；任何异常 ⇒ reachable=false + reason（不抛）。
+    """
+    out = {
+        "reachable": False,
+        "source_path": "",
+        "copy_names": [],
+        "rm_tree_names": [],
+        "drift_vs_known": [],
+        "entries": [],
+        "local_patches": [],
+        "warnings": [],
+        "reason": "",
+    }
+    try:
+        src = None
+        for cand in _UPDATE_INSTALL_CANDIDATES:
+            try:
+                p = Path(str(cand)).expanduser()
+            except Exception:  # noqa: BLE001
+                continue
+            if p.is_file():
+                src = p
+                break
+        if src is None:
+            out["reason"] = ("update-install.js 不在候选位置（%s）⇒ 无法测量 COPY_NAMES；"
+                             "该部分不可达，未做" % "、".join(str(c) for c in _UPDATE_INSTALL_CANDIDATES))
+            out["warnings"].append("更新覆盖面不可测（update-install.js 不可达）")
+            return out
+        out["reachable"] = True
+        out["source_path"] = str(src)
+        text = src.read_text(encoding="utf-8", errors="replace")
+
+        # ---- 解析 COPY_NAMES（真正的来源是文件，不是本脚本的常量） ----
+        names: list = []
+        m = re.search(r"export\s+const\s+COPY_NAMES\s*=\s*\[(.*?)\]", text, re.S)
+        if m:
+            names = re.findall(r'"([^"]+)"', m.group(1))
+        out["copy_names"] = list(names)
+        if not names:
+            out["warnings"].append("在 %s 里没解析到 COPY_NAMES（源码结构可能已变）" % src)
+
+        rm_names = re.findall(
+            r'name\s*===\s*"([^"]+)"', text)
+        out["rm_tree_names"] = sorted(set(rm_names))
+        out["drift_vs_known"] = sorted(set(out["rm_tree_names"]) ^ set(_KNOWN_RM_TREE_NAMES))
+        if out["drift_vs_known"]:
+            out["warnings"].append(
+                "update-install.js 的 rm-tree 名单与本脚本的记录不一致（drift: %s）"
+                % ",".join(out["drift_vs_known"]))
+
+        # ---- 测量本地安装目录 ----
+        inst = Path(install_dir).expanduser() if str(install_dir or "").strip() else src.parent.parent
+        for name in names:
+            target = inst / name
+            is_dir = bool(target.is_dir())
+            row = {
+                "name": name,
+                "is_directory": is_dir,
+                "exists_locally": bool(target.exists()),
+                "would_delete_tree": name in set(out["rm_tree_names"]),
+                # 「本地有没有补丁」必须**有证据**：只有找到 .dshpurge.bak（本地改前快照）
+                # 才敢这么说。仅凭「目录存在」断言补丁存在 = 过度声明（本机实测就踩过：
+                # purge 包的 lib/ 是正常安装内容，不是补丁）。
+                "local_patch_evidence": "none",
+                "local_sha256": "",
+                "backup_sha256": "",
+                "differs_from_backup": None,
+            }
+            if is_dir:
+                baks = sorted(p.name for p in target.glob("*.dshpurge.bak"))
+                if baks:
+                    row["local_patch_evidence"] = "backup_in_dir:%s" % ",".join(baks[:5])
+                    row["backup_sha256"] = _sha256_of_file(target / baks[0])
+            elif target.is_file():
+                row["local_sha256"] = _sha256_of_file(target)
+                bak = inst / (name + ".dshpurge.bak")
+                if bak.is_file():
+                    row["local_patch_evidence"] = "backup_sibling:%s" % bak.name
+                    row["backup_sha256"] = _sha256_of_file(bak)
+                    if row["local_sha256"] and row["backup_sha256"]:
+                        row["differs_from_backup"] = row["local_sha256"] != row["backup_sha256"]
+            out["entries"].append(row)
+            if row["local_patch_evidence"] != "none":
+                out["local_patches"].append({
+                    "name": name,
+                    "path": str(target),
+                    "effect_on_update": ("rm -rf 后重拷（本地新增文件丢失）"
+                                         if row["would_delete_tree"] else "直接覆盖（本地改动丢失）"),
+                    "evidence": {
+                        "local_sha256": row["local_sha256"],
+                        "backup_sha256": row["backup_sha256"],
+                        "differs_from_backup": row["differs_from_backup"],
+                        "local_patch_evidence": row["local_patch_evidence"],
+                    },
+                })
+            elif row["would_delete_tree"]:
+                # 会 rm -rf，但本机没有补丁证据 ⇒ 只记录"更新行为"，不报风险。
+                out.setdefault("deleted_without_patch_evidence", []).append(name)
+
+        # ---- 另一层补丁面：$DSH_HOME/cordis.patch.yml（**不受 COPY_NAMES 影响**） ----
+        # 实测（2026-10-25）：$DSH_HOME/cordis.patch.yml（用户级，300B，内容是 rea-mcp insert）
+        # 与插件 dist 里的 cordis.patch.yml（12ee4c53…）**是两个不同的文件**。
+        # update 只覆盖插件安装目录，所以用户级那份不会被 update 回滚。
+        # 把它混进 local_patches 会把"不会丢的东西"报成"会丢" —— 那是虚假告警，
+        # 与虚假的"没问题"同样有害。因此单列一层，并在 warnings 里说明它**安全**。
+        try:
+            user_home = (Path(dsh_home).expanduser() if str(dsh_home or "").strip()
+                         else Path(_dsh_home_default()))
+            user_patch = user_home / "cordis.patch.yml"
+            if user_patch.is_file():
+                out["user_level_patch"] = {
+                    "path": str(user_patch),
+                    "sha256": _sha256_of_file(user_patch),
+                    "covered_by_copy_names": False,
+                    "reason": ("用户级补丁在 $DSH_HOME 根，不在插件安装目录 ⇒ COPY_NAMES 覆盖不到，"
+                               "update 不会回滚它"),
+                }
+        except Exception:  # noqa: BLE001
+            pass
+
+        if out["local_patches"]:
+            out["warnings"].append(
+                "更新会覆盖 %d 个本地补丁面且**无适用性校验**：%s"
+                % (len(out["local_patches"]),
+                   ",".join(sorted({str(x.get("name")) for x in out["local_patches"]}))))
+        return out
+    except Exception as exc:  # noqa: BLE001 - 探测失败 ⇒ 如实报不可测
+        out["reachable"] = False
+        out["reason"] = "探测异常: %s" % str(exc)[:300]
+        out["warnings"].append("更新覆盖面探测异常，按不可测处理")
+        return out
+
+
+
+
+# ============================================================
 # argparse
 # ============================================================
 
@@ -1013,6 +1447,21 @@ def build_parser():
     ip.add_argument("--strict", action="store_true", help="有记录被拒即视为失败（exit 4）")
     _add_common(ip)
     ip.set_defaults(func=cmd_ingest)
+
+    # P2-7：purge 覆盖元数据的契约自检（MISMATCH ⇒ exit 4）
+    yp = sub.add_parser(
+        "verify",
+        help="purge 覆盖元数据自检：元数据声称的 sha256 vs 磁盘实际（MISMATCH ⇒ exit 4）")
+    yp.add_argument("--dsh-home", default="",
+                    help="DSH_HOME（默认取环境变量，否则 ~/.dsh）")
+    yp.add_argument("--state-file", default="",
+                    help="直接指定 override-state.json（给了就不按 --dsh-home 拼路径）")
+    yp.add_argument("--override-file", default="",
+                    help="直接指定被覆盖的正文文件（默认 <DSH_HOME>/prompt-inject.md）")
+    yp.add_argument("--install-dir", default="",
+                    help="dsh 安装目录（默认从 update-install.js 的位置推；用于测量更新覆盖面）")
+    _add_common(yp)
+    yp.set_defaults(func=cmd_verify)
     return parser
 
 
