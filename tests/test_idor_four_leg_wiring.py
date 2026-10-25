@@ -22,7 +22,6 @@ finding。本轮实测确认过两个这样的漏法（lead 自踩 + 代理指�
 """
 from __future__ import annotations
 
-import inspect
 import os
 import sys
 

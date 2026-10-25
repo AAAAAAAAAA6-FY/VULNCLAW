@@ -40,7 +40,6 @@ signup.ticketmaster.com，真正的验收只有一条：靶标 127.0.0.1 + .env 
 from __future__ import annotations
 
 import argparse
-import glob
 import json
 import os
 import re
@@ -157,8 +156,8 @@ def main() -> int:
     if not logs:
         print("❌ 找不到扫描日志。请加 --run 真跑一次，或确认 $TEMP/p0_verify.log 存在。")
         return 2
-    print(f"\n[判据①] 越界真实请求数必须 = 0（只数 `HTTP Request:` 行，"
-          f"不算[D2] 拦截日志）")
+    print("\n[判据①] 越界真实请求数必须 = 0（只数 `HTTP Request:` 行，"
+          "不算[D2] 拦截日志）")
     total_real = 0
     for p in logs:
         txt = p.read_text(encoding="utf-8", errors="replace")
@@ -172,7 +171,7 @@ def main() -> int:
           f"（越界真实请求 {total_real}，要求 0）")
 
     # 判据 ② 报告里必须有可见计数
-    print(f"\n[判据②] 剔除必须有**可见计数**（不许静默丢弃）")
+    print("\n[判据②] 剔除必须有**可见计数**（不许静默丢弃）")
     se, src = _read_report()
     if not se:
         print("❌ 真实报告里没有 performance.scope_enforcement"
@@ -187,7 +186,7 @@ def main() -> int:
           f"（dropped = {se.get('dropped')}）")
 
     # 语义自检：授权集合必须与 allowed_scope 分离
-    print(f"\n[语义自检] 白名单里的域**有上界、无授权**（本次修复的核心语义）")
+    print("\n[语义自检] 白名单里的域**有上界、无授权**（本次修复的核心语义）")
     auth = [str(x) for x in (se.get("authorized_targets") or [])]
     scope = [str(x) for x in (se.get("allowed_scope") or [])]
     print(f"    authorized_targets = {auth}")

@@ -184,11 +184,12 @@ def _run(coro):
 
 
 def test_both_get_model_stats_expose_token_totals():
-    """**两份**同源 `_get_model_stats` 都必须暴露 token 用量（铁律 12）。
+    """`_get_model_stats` 必须暴露 token 用量（铁律 12）。
 
-    `orchestrator.py` 与 `orchestrator_models.py` 各有一份**逐字相同**的实现
-    （同一语义 ≥2 套实现）—— 只改一处就是假闭环，会变成"按哪条路径出报告"
-    决定有没有 token 数。
+    2026-10-26 更新：原先有**两份**同源实现（orchestrator.py 与
+    orchestrator_models.py 各一份逐字相同），本测试钉住两份。同日体检复核
+    （memory 2026-10-25）实测 mixin 文件 16/19 逐字相同、3 份陈旧、0 份独有
+    ⇒ 已删除 mixin、以 orchestrator.py 为唯一实现，本测试改为只钉这一份。
 
     ⚠️ 断言必须**有判别力**（变异验证实测过两次教训）：只找 `"total_tokens"`
     这个字符串常量是**不够的** —— 异常兜底那行 `stats["total_tokens"] = 0`
@@ -201,7 +202,6 @@ def test_both_get_model_stats_expose_token_totals():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     targets = [
         os.path.join(root, "src", "vulnclaw", "ai", "v100", "orchestrator.py"),
-        os.path.join(root, "src", "vulnclaw", "ai", "v100", "orchestrator_models.py"),
     ]
     missing = []
     for path in targets:

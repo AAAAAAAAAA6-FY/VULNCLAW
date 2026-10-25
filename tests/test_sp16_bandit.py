@@ -15,7 +15,6 @@
 - snapshot 诊断形状。
 """
 import json
-import random
 
 import pytest
 

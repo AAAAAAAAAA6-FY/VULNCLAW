@@ -83,7 +83,7 @@ def main():
     #    后面所有变异结果都无意义（任务书 §R4 明确要求先确认）。
     skipped = [ln.strip() for ln in out.splitlines() if ln.startswith("SKIPPED")]
     if skipped:
-        print(f"[FAIL] 本机该文件有 skip 记录，守卫的「真会切走」断言可能未执行：")
+        print("[FAIL] 本机该文件有 skip 记录，守卫的「真会切走」断言可能未执行：")
         for s in skipped[:5]:
             print("   ", s)
         return 3

@@ -3,10 +3,7 @@
 # 守卫：InfoLeakEngine.scan 的「target 自身即敏感文件」直检语义（2026-10-21 R19）。
 
 import inspect
-import re
-from urllib.parse import urlparse
 
-import pytest
 
 from vulnclaw.engines.input_content_engines import InfoLeakEngine
 

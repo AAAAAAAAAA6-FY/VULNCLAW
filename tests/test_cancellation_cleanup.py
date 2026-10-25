@@ -42,7 +42,6 @@ def _alive(pid):
 @pytest.mark.asyncio
 async def test_cancellation_kills_child_process_tree():
     """取消一个永不返回的任务 ⇒ 子进程必须被杀掉，不留残留。"""
-    from vulnclaw.core.tool_registry import _run_tool_impl
 
     holder = {}
 
@@ -80,7 +79,6 @@ async def test_cancellation_kills_child_process_tree():
 @pytest.mark.asyncio
 async def test_cancelled_task_is_recorded_in_ledger(tmp_path, monkeypatch):
     """取消必须落账本：skipped/cancelled，不许隐形。"""
-    import json
     from vulnclaw.core import task_ledger
 
     ledger_file = str(tmp_path / "ledger.jsonl")

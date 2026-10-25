@@ -39,7 +39,6 @@ import tempfile
 import zipfile
 from typing import Optional
 
-from vulnclaw.config.settings import PROJECT_CACHE_DIR
 from vulnclaw.core.logger import logger
 from vulnclaw.core.utils import get_tool_path, kill_subprocess_on_timeout
 

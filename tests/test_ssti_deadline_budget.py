@@ -41,7 +41,6 @@ import pytest
 
 import vulnclaw.engines.base as be
 import vulnclaw.engines.web_injection_engines as wie
-from vulnclaw.core.settings import settings
 from vulnclaw.engines.web_injection_engines import SSTIEngine
 
 TARGET = "http://example.com/ssti?name=1"

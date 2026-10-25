@@ -246,7 +246,6 @@ class _FixtureProc:
         # ② 否则退化为直接跑协程直到 kill 完成（wait 不可跨 loop，不 await 它），
         #    退出收割由 asyncio 的 ThreadedChildWatcher 兜底（烟测实测端口已释放）。
         import asyncio
-        import inspect
 
         try:
             loop = proc._loop  # noqa: SLF001 - 适配层专用
@@ -398,7 +397,6 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
         "--initial-qps", "1",
     ]
     (scan_dir / "scanner_cmd.txt").write_text(" ".join(cmd), encoding="utf-8")
-    import os
     # 基准要的是**确定性引擎检测率**：AI_MODE=0（纯引擎模式，不调 AI）。
     # 实测（2026-10-18 烟测）：不设 AI_MODE 时扫描进入 ReAct/协调器阶段，会卡在
     # glm-4.7 限流重试上（单题 20 分钟+ 不收敛），且引入非确定性。差异如实记录。

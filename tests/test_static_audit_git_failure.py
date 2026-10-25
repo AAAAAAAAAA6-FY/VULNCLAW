@@ -16,7 +16,6 @@ succeed (rc=0) because git walks UP to an outer repository. So the reliable
 """
 
 import json
-import os
 import subprocess
 import tempfile
 

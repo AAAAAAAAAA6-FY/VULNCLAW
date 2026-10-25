@@ -14,7 +14,6 @@ c) bandit.py 策略加载：加载策略后 adjust() 在命中组合按 action �
    于 [1,10]；未加载策略时回退纯 Thompson（monkeypatch betavariate 校验是否调用）。
 """
 import json
-import random
 
 from vulnclaw.ai.v100 import bandit_report, bandit_train
 from vulnclaw.ai.v100.bandit import ContextualBandit, bandit_key

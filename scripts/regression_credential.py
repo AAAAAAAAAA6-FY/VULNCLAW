@@ -121,7 +121,7 @@ def build_credential(xml: pathlib.Path, label: str, cmd: str) -> pathlib.Path:
         f"sha256sum {xml.name}   # 应等于上面的 sha256",
         "```",
         "",
-        f"- **生成命令**：",
+        "- **生成命令**：",
         "",
         "```bash",
         cmd,

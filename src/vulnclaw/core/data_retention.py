@@ -35,7 +35,7 @@ import hashlib
 import json
 import os
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings

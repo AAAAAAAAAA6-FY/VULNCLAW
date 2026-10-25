@@ -10,11 +10,9 @@
 from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 import importlib
-import json
 import os
 import sys
 
-import pytest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "src"))

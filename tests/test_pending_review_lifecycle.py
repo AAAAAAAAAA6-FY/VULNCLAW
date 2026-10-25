@@ -7,7 +7,6 @@
 """
 import os
 
-import pytest
 
 from vulnclaw.core import pending_review as pr
 

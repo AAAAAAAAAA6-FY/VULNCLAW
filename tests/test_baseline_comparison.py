@@ -407,7 +407,6 @@ def test_unified_epilogue_reuses_differential_cache(monkeypatch):
 # 早就写好了，但全仓 0 调用点。本节钉住"有人真的去取两个身份的两份响应"，
 # 以及**只有单身份时如实标缺、绝不伪造**这条诚实性底线。
 # 全部离线：身份用鸭子类型替身，网络层用 ev.async_get 替身。
-import json as _json
 
 _OWNER_EMAIL = "owner-a@example.test"
 _IDOR_TYPE = "IDOR/BOLA-水平越权（双会话差分证实）"

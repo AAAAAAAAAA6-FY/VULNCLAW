@@ -8,7 +8,6 @@
 分类依据是 capability 而非硬编码工具名。
 """
 
-import pytest
 
 from vulnclaw.core.tool_registry import (
     classify_evidence_source,

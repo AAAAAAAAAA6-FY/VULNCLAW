@@ -485,7 +485,12 @@ class REStaticEngine(BaseEngine):
                     severity="Info",
                 ))
         except Exception as _exc:
-            logging.getLogger(__name__).debug("re_static: go buildinfo parse failed: %s", _exc)
+            # 2026-10-26 P0（体检报告复核）：原为 `logging.getLogger(__name__).debug(...)`
+            # 但本模块只 `from vulnclaw.core.logger import logger`，从未 `import logging`
+            # ⇒ except 处理器自己抛 NameError ⇒ "就地容错"变成"把异常抛出去"，
+            # 调用点 scan():648 又不在 try 内 ⇒ 该样本**已收集的全部静态 finding 清零**，
+            # 账本记"引擎失败"而真实原因一条日志都没有（体检报告 P0 实测复现）。
+            logger.debug("re_static: go buildinfo parse failed: %s", _exc)
         return out
 
 

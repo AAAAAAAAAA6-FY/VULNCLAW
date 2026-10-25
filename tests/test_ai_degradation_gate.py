@@ -501,7 +501,10 @@ def test_ai_dead_batch_closes_recheck_loop_in_one_round(monkeypatch):
     """
     import asyncio
 
-    from vulnclaw.ai.v100.orchestrator_stream import StreamVerifyMixin
+    # 2026-10-26：orchestrator_stream/orchestrator_models 两个 mixin 已删除
+    # （16/19 与 orchestrator.py 逐字相同、3 份陈旧、0 份独有 ⇒ 纯死代码；
+    #   详情见 .codebuddy/memory/2026-10-25.md 体检复核段）。
+    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
 
     _set_limit(monkeypatch, 3)
     orch = _stream_orch(_orchestrator_cls())
@@ -534,7 +537,7 @@ def test_ai_dead_batch_closes_recheck_loop_in_one_round(monkeypatch):
     assert orch._stream_recheck_counts == {}, (
         f"AI 全死的批次不该消耗 Fix-3b 额度：{orch._stream_recheck_counts}"
     )
-    keys = {StreamVerifyMixin._finding_verify_key(None, v) for v in batch}
+    keys = {V100Orchestrator._finding_verify_key(None, v) for v in batch}
     assert keys <= orch._stream_touched_keys, (
         "单轮未写 touched ⇒ 下一轮 flush 还会把同批捞出 ⇒ 重验死循环没闭合"
     )
@@ -544,7 +547,10 @@ def test_sticky_marker_batch_still_rechecks_when_channel_healthy():
     """守恒守卫：AI 健康但无证据的批次照旧触发有界重验（不许把 R12 修成静默漏检）。"""
     import asyncio
 
-    from vulnclaw.ai.v100.orchestrator_stream import StreamVerifyMixin
+    # 2026-10-26：orchestrator_stream/orchestrator_models 两个 mixin 已删除
+    # （16/19 与 orchestrator.py 逐字相同、3 份陈旧、0 份独有 ⇒ 纯死代码；
+    #   详情见 .codebuddy/memory/2026-10-25.md 体检复核段）。
+    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
 
     orch = _stream_orch(_orchestrator_cls())
     orch._stream_recheck_counts = {}
@@ -561,7 +567,7 @@ def test_sticky_marker_batch_still_rechecks_when_channel_healthy():
     asyncio.run(orch._stream_verify_batch(batch))
 
     assert batch[0].get("_ai_degraded") is True, "健康态降级标记被误摘"
-    key = StreamVerifyMixin._finding_verify_key(None, batch[0])
+    key = V100Orchestrator._finding_verify_key(None, batch[0])
     assert orch._stream_recheck_counts.get(key) == 1, (
         f"健康态降级批次必须计入 Fix-3b 有界重验，实际 {orch._stream_recheck_counts}"
     )

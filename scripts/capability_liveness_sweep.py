@@ -44,7 +44,6 @@ L3 复用项目自己的 fixture（583 case，声明了「期望检出」），�
 from __future__ import annotations
 
 import argparse
-import inspect
 import sys
 from pathlib import Path
 

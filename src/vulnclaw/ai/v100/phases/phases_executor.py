@@ -23,7 +23,7 @@ from vulnclaw.core.utils import (
 from vulnclaw.engines.input_engines import BusinessLogicEngine
 from vulnclaw.engines.auxiliary_engines import APIVersionDiffEngine, RequestSmugglingEngine, HTTP2WebSocketEngine
 from vulnclaw.engines.http_engines import CachePoisonEngine
-from vulnclaw.engines.base import annotate_chain_info, BaseEngine, is_transport_sentinel
+from vulnclaw.engines.base import annotate_chain_info, BaseEngine
 from vulnclaw.deepsec.sqlmap_wrapper import SQLMapWrapper
 from vulnclaw.ai.v100.smart_queue import is_protected_task
 from vulnclaw.core.http_client import url_in_scope, parse_scope

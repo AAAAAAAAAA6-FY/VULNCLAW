@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from vulnclaw.ai.v100.bandit import ContextualBandit, key_from_task  # SP16.1
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.task_ledger import ledger_emit  # L1 账本：六边界逐事件对账（emit 永不 raise）
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple  # 2026-10-26 补 Any（体检报告 F821：budget_snapshot 的返回注解用了它）
 
 
 # ============================================================

@@ -125,7 +125,6 @@ def _new_brief(target):
 @pytest.fixture()
 def stub_tools(monkeypatch):
     """把 8 个外部工具全部打桩：除显式要求外一律**瞬间**返回。"""
-    from vulnclaw.core import utils as _u
     from vulnclaw.modules import recon as _rc
     from vulnclaw.modules import vuln_scanner as _vs
 

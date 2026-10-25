@@ -411,7 +411,11 @@ def test_recon_alive_single_step_timeout_is_contained():
     assert hits, "未找到 try 包裹的 _track_deep_step 调用（alive 保护丢失？）"
     timeout_ok = [c for _s, c in hits if "asyncio.TimeoutError" in c]
     assert timeout_ok, ("alive/_track_deep_step 未被 try/except asyncio.TimeoutError 包裹：" +
-                       str([(ast.dump(_s)[:40], sorted(c)) for _s, c in hits]) +
+                       # 2026-10-26 P0（体检报告复核）：原写 `ast.dump`，而本模块只
+                       # `import ast as _ast` ⇒ 该行在 assert 消息体里，只在断言**失败
+                       # 时**才求值 ⇒ 守卫抓到回归的瞬间 NameError 顶替 AssertionError，
+                       # 真实失败原因全丢（体检报告已实测证实）。改用 _ast。
+                       str([(_ast.dump(_s)[:40], sorted(c)) for _s, c in hits]) +
                        "。单步超时会冒泡打断并发组2（端点池饥饿）。")
     # 捕获 TimeoutError 的**那个** try 自身还必须兜住一般异常。
     # 只判「是否存在某个捕获 Exception 的 try」会被别的 try 蒙混过关：把这个 try 的

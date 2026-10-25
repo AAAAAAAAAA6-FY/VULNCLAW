@@ -721,7 +721,7 @@ class V100Orchestrator(FindingEvidenceMixin):
         self._share_knowledge(f"model:{model}", success=success, detail=error_msg or "ok")
 
     async def _get_model_stats(self) -> Dict:
-        # ⚠️ 本方法与 `orchestrator_models.py::_get_model_stats` 是**同源两份实现**
+        # 2026-10-26：原「与 orchestrator_models.py 同源两份实现」已收口（mixin 文件已删，本文件是唯一实现）
         # （铁律 12：同一语义 ≥2 套实现 ⇒ 只修一处＝假闭环）。改这里必须同步改那边。
         async with self._model_lock:
             stats = {

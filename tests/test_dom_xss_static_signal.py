@@ -6,7 +6,6 @@
 bundle 预检把 finding 压成 pending_review（ai_nonvuln）⇒ 对账记 FN。
 """
 from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
-import pytest
 
 from vulnclaw.ai.v100.phases.phases_verify import _local_rule_verify
 from vulnclaw.ai.v100.phases.phases_verify import _technical_signal_present

@@ -155,12 +155,12 @@ class TestMainChainSmoke:
     """主链路冒烟：任何文件级损坏都必须在测试里立刻暴露。"""
 
     def test_orchestrator_and_mixins_importable(self):
-        """orchestrator 及其 3 个 mixin 必须可导入（防文件级损坏）。"""
+        """orchestrator 及其 findings mixin 必须可导入（防文件级损坏）。"""
         import importlib
+        # 2026-10-26：orchestrator_models / orchestrator_stream 两个 mixin 已删除
+        # （死代码收口，见 memory 2026-10-25 体检复核段），故不再要求可导入。
         for mod in (
             "vulnclaw.ai.v100.orchestrator",
-            "vulnclaw.ai.v100.orchestrator_models",
-            "vulnclaw.ai.v100.orchestrator_stream",
             "vulnclaw.ai.v100.orchestrator_findings",
         ):
             importlib.import_module(mod)
@@ -1792,7 +1792,6 @@ class TestBundleEngineConcurrency:
     @pytest.mark.asyncio
     async def test_wait_for_wraps_semaphore_acquisition(self, monkeypatch):
         """wait_for 的 awaitable 必须是『含等锁』的 _run_one，而不是锁内的裸 check。"""
-        from types import SimpleNamespace
 
         from vulnclaw.ai.v100.phases import phases_executor as pe
         from vulnclaw.config.settings import settings

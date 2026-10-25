@@ -24,12 +24,9 @@ import inspect
 import os
 import re
 
-import pytest
 
 from vulnclaw.core.timeout_resolver import (
-    resolve_timeout, timeout_for,
-    TIMEOUT_SOURCE_AUTHORITY, TIMEOUT_SOURCE_TOOLS_YAML, TIMEOUT_SOURCE_DEFAULT,
-    DEFAULT_TIMEOUT_S,
+    resolve_timeout, TIMEOUT_SOURCE_AUTHORITY, TIMEOUT_SOURCE_TOOLS_YAML, TIMEOUT_SOURCE_DEFAULT,
 )
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

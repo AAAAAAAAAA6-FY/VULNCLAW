@@ -35,7 +35,6 @@ import os
 
 import aiohttp
 import pytest
-import pytest_asyncio
 
 import vulnclaw.core.oob_channel as oob_mod
 from vulnclaw.core.oob_channel import (

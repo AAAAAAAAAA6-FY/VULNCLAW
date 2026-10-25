@@ -16,7 +16,6 @@ P3-1 的守卫集中在本文件的 `TestColdStartPriorsP31`，并在类 docstri
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import random

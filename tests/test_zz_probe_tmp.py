@@ -1,11 +1,11 @@
-import asyncio, os, sys, time
+import asyncio
+import sys
 import pytest
 
 
 @pytest.mark.asyncio
 async def test_a():
     """Does pytest capture break asyncio subprocess after loop close?"""
-    import subprocess
     # spawn via asyncio (asyncio subprocess uses the loop executor)
     p = await asyncio.create_subprocess_exec(
         sys.executable, "-c", "import time;time.sleep(3600)",

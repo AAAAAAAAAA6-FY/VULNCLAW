@@ -18,7 +18,6 @@ R16 的 5 个被丢候选恰好是 A 类依赖清单（含 4 个 GT：/spring-po
 from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 
-import pytest
 
 from vulnclaw.core import utils as U
 from vulnclaw.modules import recon as R

@@ -622,10 +622,10 @@ def main() -> int:
         "> 「有没有测试碰过这个引擎」。真正「断言是否有效」看 DEPTH 列与",
         "> `_selfcheck()` 的阳性对照。",
         "",
-        f"- 判据自检（阳性对照，always-on）：**SELF_CHECK=OK**（6 场景：S1 真实例化"
-        f"命中 / S2 注释不命中 / S2b 字面量命中 / S3 docstring 不充当 import 证据 / "
-        f"S4 assert-True 假深测不进 DEPTH + 真断言进 DEPTH）。自检失败时本报告"
-        f"**拒绝生成**（exit 2），绝不带着坏判据输出全绿。",
+        "- 判据自检（阳性对照，always-on）：**SELF_CHECK=OK**（6 场景：S1 真实例化"
+        "命中 / S2 注释不命中 / S2b 字面量命中 / S3 docstring 不充当 import 证据 / "
+        "S4 assert-True 假深测不进 DEPTH + 真断言进 DEPTH）。自检失败时本报告"
+        "**拒绝生成**（exit 2），绝不带着坏判据输出全绿。",
         f"- 测试文件：**{len(files)}** 个",
         f"- 测试函数：**{total}** 个",
         f"- 引擎总数：**{len(engines)}** ｜ 有测试提及（AST 口径）：**{len(covered)}** "

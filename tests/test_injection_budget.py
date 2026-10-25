@@ -172,7 +172,7 @@ async def test_a2_expired_deadline_cmdi_and_nosql_return_without_request(monkeyp
         _run_nosql(_nosql_engine(), deadline=time.monotonic() - 1.0), timeout=10.0)
     assert nosql is None
     assert h2.calls == [], f"NoSQL 预算耗尽时不应发请求，实测 {len(h2.calls)} 发"
-    print(f"\n[a2] cmdi requests=0 nosql requests=0")
+    print("\n[a2] cmdi requests=0 nosql requests=0")
 
 
 # ---------------------------------------------------------------------------

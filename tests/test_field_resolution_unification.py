@@ -86,7 +86,6 @@ def test_metrics_ecr_is_authoritative_reconstructable():
 
 def test_metrics_ecr_matches_adjudication_on_archive():
     """端到端对账：脚本 ECR 与裁决层 reconstructable 必须逐条一致。"""
-    from pathlib import Path
 
     from scripts import judgment_metrics as jm
     from vulnclaw.core.adjudication import build_evidence_package

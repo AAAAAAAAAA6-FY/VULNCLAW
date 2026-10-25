@@ -22,7 +22,6 @@ import asyncio
 import pathlib
 import sys
 
-import pytest
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(_ROOT / "src") not in sys.path:

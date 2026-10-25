@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import inspect
 import json
 import pathlib
 import sys

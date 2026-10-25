@@ -624,7 +624,7 @@ API 规范解析器 - 修复版 v2.1
 修复：懒加载，避免在 __init__ 中执行异步操作导致死锁
 """
 from pathlib import Path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-from typing import Dict, List, Optional  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from typing import Dict, List  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 from vulnclaw.ai.core import get_llm_client  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import

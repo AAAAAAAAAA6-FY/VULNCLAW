@@ -9,7 +9,6 @@
 下面每一条都在赌"如果这件事错了，测试会不会红"。
 """
 from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
-import json
 
 import pytest
 

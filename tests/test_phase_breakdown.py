@@ -564,4 +564,3 @@ def test_real_report_on_disk_contains_phase_breakdown():
 
 
 # 需要 pytest（异常断言用）
-import pytest  # noqa: E402

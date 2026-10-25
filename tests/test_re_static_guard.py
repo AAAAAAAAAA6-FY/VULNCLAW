@@ -20,7 +20,6 @@ import asyncio
 import hashlib
 import logging
 import os
-import re
 import struct
 import subprocess
 import sys

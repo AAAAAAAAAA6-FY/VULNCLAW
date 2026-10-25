@@ -127,7 +127,7 @@ def _is_degraded_scan(report_path: str) -> bool:
         return False
 
 
-def _latest_report():
+def _latest_report(expected_target: str = ""):
     """取最新报告 JSON。
 
     2026-10-25 归档坑修复：扫描结束时报告会被搬进 reports_archive.zip，
@@ -135,21 +135,50 @@ def _latest_report():
     而调用方若已有一份旧报告在手就会**静默拿旧报告对账**（实测踩过：
     差点把 R35 的 81.9% 误判成检出率退化，实际那是 lab-hinted 关闭的对照轮）。
     现在：目录为空时自动从 archive 取最新一份，且**显式打印来源**，不许静默。
+
+    2026-10-26 P1（体检报告复核）：归档兜底**必须校验 target** —— 原实现按
+    date_time 取归档里最新的 report_*.json，实测会取到 18108 的报告去对 8090
+    的端点算 TP/检出率（看起来正常、实则完全无关）。传 `expected_target` 时
+    候选必须 target 匹配；匹配不到就抛错（宁可失败，不可错算）。
     """
     files = list(glob.glob(os.path.join(REPORT_DIR, "report_*.json")))
     if files:
         files.sort(key=os.path.getmtime, reverse=True)
         return files[0]
 
-    # 兜底：从归档里取最新
+    # 兜底：从归档里取**target 匹配**的最新报告
+    # 2026-10-26 P1（体检报告复核）：原实现按 date_time 取归档里最新的 report_*.json，
+    # **不校验 target** ⇒ 实测会取到 18108 的报告去对 8090 的端点集合算 TP/检出率
+    # ⇒ 得到一个看起来正常、实则完全无关的数字（日志打印了来源，但评分照算）。
+    # 修法：候选必须 target 匹配才可入备选；匹配不到就报错（宁可失败，不可错算）。
     arch = os.path.join(REPORT_DIR, "reports_archive.zip")
     if os.path.isfile(arch):
         import zipfile
         try:
+            _want = str(expected_target or "").rstrip("/").lower()
             with zipfile.ZipFile(arch) as zf:
                 cands = [i for i in zf.infolist()
                          if os.path.basename(i.filename).startswith("report_")
                          and i.filename.endswith(".json")]
+                if _want:
+                    # 按 target 匹配过滤（打开 JSON 看 target 字段，防文件名骗人）
+                    matched = []
+                    for i in cands:
+                        try:
+                            with zf.open(i) as src:
+                                _d = json.loads(src.read().decode("utf-8", "ignore"))
+                        except Exception:  # noqa: BLE001 - 单份坏档不阻断
+                            continue
+                        got = str(_d.get("target") or "").rstrip("/").lower()
+                        if got == _want:
+                            matched.append(i)
+                    if matched:
+                        cands = matched
+                    else:
+                        _log(f'⚠️ 归档里有 {len(cands)} 份 report_*.json，'
+                             f'但没有一份 target=={_want} ⇒ 拒绝兜底（不可用别的目标算检出率）')
+                        raise FileNotFoundError(
+                            f'归档无 target=={_want} 的报告（兜底拒绝错算）')
                 if cands:
                     newest = max(cands, key=lambda i: i.date_time)
                     out_dir = os.path.join(REPORT_DIR)
@@ -162,6 +191,8 @@ def _latest_report():
                          f'{os.path.basename(newest.filename)}'
                          f'（归档时间 {newest.date_time}）—— 请确认这是你想对账的那一轮')
                     return tgt
+        except FileNotFoundError:
+            raise
         except Exception as exc:  # noqa: BLE001 - 兜底失败仍走原报错
             _log(f'⚠️ 归档兜底失败：{exc}')
     raise FileNotFoundError(f'未找到报告 JSON（{REPORT_DIR}，归档亦无）')
@@ -628,15 +659,15 @@ def main():
         _log("跳过扫描，直接比对最新报告")
 
     try:
-        report = _latest_report()
+        report = _latest_report(args.target)
     except FileNotFoundError as e:
         _log(str(e))
         return 2
     # 2026-10-25 P1-9：回归基线保护 —— 降级扫描不参与基线（会污染 FP/检出率口径）
     if args.exclude_degraded and _is_degraded_scan(report):
-        _log(f'⚠️ ���报告是**降级扫描**（LLM 全熔断等）⇒ 其 FP/检出率不可作基线。')
-        _log(f'   降级扫描会因未执行的引擎不产出 finding 而把端点误记成 FN。')
-        _log(f'   如需诊断降级影响，请显式加 --include-degraded。')
+        _log('⚠️ ���报告是**降级扫描**（LLM 全熔断等）⇒ 其 FP/检出率不可作基线。')
+        _log('   降级扫描会因未执行的引擎不产出 finding 而把端点误记成 FN。')
+        _log('   如需诊断降级影响，请显式加 --include-degraded。')
         return 3
     _log(f'使用报告: {report}')
 

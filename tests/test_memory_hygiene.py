@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -221,7 +220,7 @@ def test_known_stale_claims_are_not_reintroduced():
                     if not any(m in ln for m in mark):
                         hits.append(f"{key}: {ln.strip()[:70]}")
     assert not hits, (
-        f"以下**已被实测证伪**的断言被重新写进了 canonical MEMORY.md：\n"
+        "以下**已被实测证伪**的断言被重新写进了 canonical MEMORY.md：\n"
         + "\n".join(f"  - {h}" for h in hits)
         + "\n\n⇒ 对面给的每条已知错误：\n"
         + "\n".join(f"  · {k}: {v}" for k, v in KNOWN_STALE_CLAIMS.items())

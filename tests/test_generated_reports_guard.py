@@ -208,6 +208,9 @@ _HANDWRITTEN = frozenset({
     "ACCEPTANCE_2026-10-25.md",             # 本轮验收报告（30 项任务盘点 + 证据链）
     "CAPABILITY_ISOLATION_MEASURED.md",     # 能力隔离实测阶梯（denylist 口径修正版）
     "TIMEOUT_SUGGESTIONS.md",               # 超时建议表（删失感知聚合，未自动生效）
+    # 2026-10-26 补登记：lead 的 run-to-run 波动实验报告（3+3+3 轮三组对照 + bandit 修复）
+    # —— 入库后没登记会让本守卫红（实测）。
+    "RUN_TO_RUN_VARIANCE.md",
 })
 # ⚠️ 2026-10-11 文档整理：原在此处的 4 个条目
 #   FIXTURE_HEALTH_1.md / _2.md / _3.md / FIXTURE_HEALTH_TPL.md 已删除。

@@ -149,7 +149,7 @@ class TestAuditParseFailureVisible:
             seg = ast.unparse(h)
             assert "stderr" in seg, (
                 "解析失败**没有写 stderr** ⇒ 与本文件 `:54 _test_funcs` 的正确范式不一致"
-                f"（那一处已是 `print(..., file=sys.stderr)`）"
+                "（那一处已是 `print(..., file=sys.stderr)`）"
             )
 
     def test_sibling_case_already_fixed(self):

@@ -25,7 +25,7 @@ import json
 import os
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict
 
 __all__ = ["ledger_emit", "ledger_path", "ledger_tool_degraded",
            "LEDGER_DIR", "LEDGER_PATH"]

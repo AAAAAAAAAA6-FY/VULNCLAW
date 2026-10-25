@@ -991,7 +991,7 @@ class SQLiEngine(BaseEngine):
                                 ),
                                 timeout=max(1.0, _budget_left()),
                             )
-                        except Exception:  # noqa: BLE001（含 asyncio.TimeoutError）
+                        except Exception:  # noqa: BLE001  # 2026-10-26：原全角括号写法非法，ruff 告警且不生效（体检报告 P1）
                             self.log_debug("A/B 复核未在预算内完成，按未验证处理")
                             ab_result = {'verified': False, 'diff_ratio': 0.0}
                         if not ab_result.get('verified', False):
@@ -1105,7 +1105,7 @@ class SQLiEngine(BaseEngine):
                                     ),
                                     timeout=max(1.0, _budget_left()),
                                 )
-                            except Exception:  # noqa: BLE001（含 asyncio.TimeoutError）
+                            except Exception:  # noqa: BLE001  # 2026-10-26：原全角括号写法非法，ruff 告警且不生效（体检报告 P1）
                                 self.log_debug("反射验证未在预算内完成，按无反射处理")
                                 reflected, reflect_evidence = False, ""
                             if reflected:

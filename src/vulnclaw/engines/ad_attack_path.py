@@ -207,7 +207,7 @@ def analyze_ad_attack_paths(
                     rank, "high",
                     f"{sam or dn} 注册了 servicePrincipalName：任何**已认证的普通域用户**"
                     f"都可请求其服务票据并离线破解服务账户口令。",
-                    f"servicePrincipalName 非空"
+                    "servicePrincipalName 非空"
                     + (f"；该主体是特权组「{group_name}」成员。" if is_privileged else ""),
                     "把服务账户口令改为 25 位以上随机值，或迁移到 groupManaged Service Account（gMSA）。",
                     "T1558.003", kind, sam, group_name,

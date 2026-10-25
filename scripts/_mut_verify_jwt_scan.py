@@ -31,7 +31,6 @@ EQ1 等价变异说明（2026-10-06 实测）
 from __future__ import annotations
 
 import ast
-import re
 import shutil
 import subprocess
 import sys

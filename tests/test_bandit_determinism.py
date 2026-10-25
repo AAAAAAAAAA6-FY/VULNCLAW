@@ -32,11 +32,9 @@ A/B 对照证明 bandit 是**最大单一抖动源**。根因：同一候选组�
 """
 from __future__ import annotations
 
-import inspect
 import os
 import sys
 
-import pytest
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SRC = os.path.join(_ROOT, "src")

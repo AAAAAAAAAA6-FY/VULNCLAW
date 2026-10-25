@@ -50,12 +50,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import io
 import re
 import sys
-from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List
 
 import yaml
 
@@ -414,8 +412,8 @@ def main() -> int:
             "",
             f"- 变异模式：`{args.mode}`",
             f"- 引擎数：**{len(results)}** ｜ KILLED=**{killed_n}** ｜ SURVIVED=**{len(results) - killed_n}**",
-            f"- 判定口径：注入变异后，`scripts/fixture_health_check.py` 同口径实跑，",
-            f"  BAD 相对**同引擎基线**新增 > 0 ⇒ KILLED（守卫生效）；新增 = 0 ⇒ SURVIVED（**假覆盖**）。",
+            "- 判定口径：注入变异后，`scripts/fixture_health_check.py` 同口径实跑，",
+            "  BAD 相对**同引擎基线**新增 > 0 ⇒ KILLED（守卫生效）；新增 = 0 ⇒ SURVIVED（**假覆盖**）。",
             "- 零源码改动：变异通过 import 后替换引擎 `check`/`scan` 实现，不改`src/`任何文件。",
             "",
             "| 引擎 | 实跑 case | 基线 BAD | 变异 BAD | 新增 BAD | 结论 |",

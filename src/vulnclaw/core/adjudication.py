@@ -60,7 +60,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from vulnclaw.core.finding_schema import (
-    EXECUTION_DEPTH_DEFAULT,
     EXECUTION_DEPTH_STATIC,
     normalize_execution_depth,
 )

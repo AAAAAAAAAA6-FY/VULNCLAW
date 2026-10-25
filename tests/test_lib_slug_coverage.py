@@ -21,7 +21,6 @@ RED 对照（证明本守卫真的在测东西，而不是恒真）：
     pytest tests/test_lib_slug_coverage.py -q -m integration
 """
 import os
-import sys
 import urllib.error
 import urllib.request
 

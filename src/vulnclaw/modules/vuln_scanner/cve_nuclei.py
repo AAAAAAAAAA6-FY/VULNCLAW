@@ -904,6 +904,17 @@ async def run_nuclei_async(
         _partial = _parse_nuclei_output(output_file)
         if _partial:
             logger.warning(f"🧬 [Nuclei] 超时前已写入 {len(_partial)} 条命中，已保留（未丢弃）")
+        # 2026-10-26 P1（体检报告复核）：超时分支原**不落降级事件** ⇒ 超时返回的
+        # []/部分结果与「目标真干净」同形 —— 而超时恰是 nuclei 最常见的失败形态
+        # （历史：光模板元数据加载就可能耗 600s）。这也和 directory_ffuf 的超时分支
+        # **有**落事件不一致。修法：空结果时照常落 `_nuclei_degrade`（有部分结果时
+        # 不落，避免把"跑了一半"记成"整线失效"——与异常分支的语义一致）。
+        if not _partial:
+            _nuclei_degrade(
+                f"进程通信超时 (> {timeout + 30}s) 且无部分结果可保留；"
+                f"cmd[:200]={' '.join(cmd)[:200]}",
+                target=target, call_site="cve_nuclei.run_nuclei_async",
+            )
         return _partial
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(

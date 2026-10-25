@@ -578,7 +578,6 @@ def test_pe_metadata_survives_disasm_failure(engine, monkeypatch):
 
 def test_elf_metadata_survives_disasm_failure(engine, monkeypatch):
     """同上，ELF 侧也要有这层隔离。"""
-    import io
     import types
 
     class _ElfStub:

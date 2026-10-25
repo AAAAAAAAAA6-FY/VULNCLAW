@@ -32,7 +32,6 @@ import os
 from typing import Any, Dict, List
 from urllib.parse import urlsplit
 
-from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 
 

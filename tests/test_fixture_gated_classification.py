@@ -12,8 +12,6 @@
 """
 import io
 import logging
-import os
-import subprocess
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path

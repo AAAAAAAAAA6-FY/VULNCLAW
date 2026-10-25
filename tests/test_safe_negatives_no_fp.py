@@ -24,7 +24,6 @@
 from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import asyncio
 
-import pytest
 
 
 LAB_SAFE_BODY = (

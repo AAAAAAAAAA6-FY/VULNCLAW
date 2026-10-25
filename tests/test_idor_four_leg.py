@@ -31,13 +31,11 @@ pytest 断言失败 ⇒ 守卫有效（RED 对照必须让 pytest **失败**）�
 
 from __future__ import annotations
 
-import importlib.util
-import itertools
 import os
 import shutil
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Tuple
+from typing import List, Tuple
 
 import pytest
 

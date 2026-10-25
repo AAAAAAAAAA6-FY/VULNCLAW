@@ -57,7 +57,10 @@ jobs:
       - name: New blind-except gate (T02)
         # T02 增量门禁：对 PR 变更的 .py 文件强制零裸 except（BLE001）。
         # 存量 957 处为已知债务（T15 迁移），不在此拦截范围内；只拦"新增"。
-        # --no-config 绕开 pyproject 配置，保证本步骤的 BLE001 规则不被弱化。
+        # --isolated 绕开 pyproject 配置，保证本步骤的 BLE001 规则不被弱化。
+        # 2026-10-26（体检报告复核）：原 `--no-config` 在 ruff 0.16.5 已不存在
+        # （实测 `error: unexpected argument '--no-config'`，exit 2）⇒ 该 step
+        # 是直接报错、不是执行检查。改用 `--isolated`（新版本等价物）。
         run: |
           BASE="${GITHUB_BASE_REF:+origin/$GITHUB_BASE_REF}"
           if [ -z "$BASE" ]; then BASE="HEAD~1"; fi
@@ -66,7 +69,7 @@ jobs:
           if [ -z "$CHANGED" ]; then
             echo "no changed python files"
           else
-            echo "$CHANGED" | xargs ruff check --no-config --select BLE001
+            echo "$CHANGED" | xargs ruff check --isolated --select BLE001
           fi
 
       - name: Run tests

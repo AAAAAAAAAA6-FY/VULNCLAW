@@ -22,7 +22,6 @@ import pytest
 
 from vulnclaw.core import utils
 from vulnclaw.core.utils import (
-    _global_rate_limit,
     _http_bucket_feedback,
     _http_bucket_qps_floor,
     _is_loopback_host,

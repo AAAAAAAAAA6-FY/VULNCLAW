@@ -8,10 +8,9 @@
 本守卫钉住：四段锚齐全、缺失如实留空、确定性、以及「代码锚能区分引擎版本」。
 """
 
-import json
 
 from vulnclaw.core.evidence_ref import (
-    build_evidence_ref, engine_source_sha, normalize_for_hash,
+    build_evidence_ref, normalize_for_hash,
 )
 
 

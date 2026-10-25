@@ -2171,8 +2171,13 @@ def classify_evidence_source(tool_name: str, capability: str = "") -> str:
         # 权威是 **治目** core/data/tool_directory.yaml（不是 thirdparty/tools.yaml
         # —— 那是运行配置，没有 capability 字段，用它会全部落到 fallback）。
         try:
-            from vulnclaw.core.tool_governance import ToolGovernance
-            ent = ToolGovernance().get_tool(str(tool_name or "")) or {}
+            # 2026-10-26 P1（体检报告复核）：原 `ToolGovernance()` 每次调用都新建
+            # 实例 ⇒ `_dir_cache` 为空 ⇒ 每次都重新 yaml.safe_load 治目（实测
+            # 23.9 ms/次）。本函数被设计成"每次工具调用都带"的执行面字段，
+            # 批量调用（nuclei 批量、ffuf 循环）下是可观的固定开销。
+            # 改用进程级单例 `get_governance()`（tool_governance.py:456 本就有）。
+            from vulnclaw.core.tool_governance import get_governance
+            ent = get_governance().get_tool(str(tool_name or "")) or {}
             cap = str(ent.get("capability") or "")
         except Exception:  # noqa: BLE001 - 分类失败不得影响工具调用
             cap = ""

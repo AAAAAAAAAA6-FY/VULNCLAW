@@ -113,7 +113,6 @@ class _QuietTCPServer(socketserver.ThreadingTCPServer):
     }
 
     def handle_error(self, request, client_address):  # noqa: D102
-        import errno as _errno
         import sys as _sys
 
         exc = _sys.exc_info()[1]
