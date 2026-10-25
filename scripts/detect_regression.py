@@ -35,7 +35,16 @@ DEFAULT_TARGET = "http://127.0.0.1:8090"
 # finding 的引擎归属字段：两条生产链路各写各的（phases_executor 批量分支写
 # bundle_engine，单引擎分支写 engine），所以 denylist 必须**两处都看**，
 # 只看一处会把另一条链路的产物判成「无归属」而静默漏放。
-ENGINE_FIELDS = ("engine", "bundle_engine")
+#: 一条 finding 声明的引擎归属字段（按优先级）。
+#:
+#: 2026-10-25 实测修正：原口径只有 engine 与 bundle_engine 两处，
+#: 而 R31 报告里 152/196 条 finding 没有 engine 字段（占 78%）。
+#: 它们的归属在 source 字段里（dependency_manifest 37 / agent_coordinator 27 /
+#: js_library_cve 20 / ffuf 20 / local_filter 8 等）。
+#: 漏掉 source 意味着 denylist 根本没法过滤这 78% 的 finding，
+#: 「关掉某类引擎后检出率如何」这类实验对绝大多数 finding 是无效的。
+#: P0-4 的 evidence_ref 已经把 source 算进引擎锚了，这里必须对齐同一口径。
+ENGINE_FIELDS = ("engine", "bundle_engine", "source")
 
 
 def _log(msg):

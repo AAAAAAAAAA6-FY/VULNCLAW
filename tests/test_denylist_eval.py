@@ -61,6 +61,30 @@ def test_config_hash_differs_by_denylist():
     assert ha != hb, "不同 denylist 给出了相同指纹"
 
 
+def test_engine_fields_include_source():
+    """ENGINE_FIELDS 必须含 source —— 否则 78% 的 finding 无法被 denylist 过滤。
+
+    实测（R31 报告 196 条）：152 条没有 engine 字段，归属在 source 里
+    （dependency_manifest 37 / agent_coordinator 27 / js_library_cve 20 ...）。
+    漏掉 source ⇒ 「关掉某类引擎后检出率如何」这类实验对绝大多数 finding 无效。
+    """
+    import importlib.util
+    import os
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    p = os.path.join(here, "scripts", "detect_regression.py")
+    spec = importlib.util.spec_from_file_location("dr2", p)
+    dr = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dr)
+    assert "source" in dr.ENGINE_FIELDS, dr.ENGINE_FIELDS
+    # 归属字段必须去重且保序
+    assert len(set(dr.ENGINE_FIELDS)) == len(dr.ENGINE_FIELDS)
+    # 无归属的 finding 仍放行（不得把所有 finding 一锅端）
+    assert dr._is_denied({"url": "http://t/a"}, ("xss",)) is False
+    # source 命中的必须被排除
+    assert dr._is_denied({"source": "xss"}, ("xss",)) is True
+    assert dr._is_denied({"engine": "xss"}, ("xss",)) is True
+
+
 def test_denylist_only_reduces_detection():
     """denylist 只能让检出率不增（过滤 finding 不会凭空多出 TP）。"""
     import re

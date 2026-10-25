@@ -244,6 +244,25 @@ class GitCommandError(RuntimeError):
 #: 而 git 失败可能发生在 collect_candidates 阶段（账本建立之前）。
 _GIT_FAILURES = []
 
+#: 本进程内「确实调用过 git」的次数（P2-8）—— 供 git_status 区分
+#: 「跑了且成功」与「压根没问 git」。
+_GIT_ATTEMPTS = [0]
+
+
+def _mark_git_attempted() -> None:
+    """标记「本轮确实调用了 git」（P2-8）。
+
+    只在真正会走 git 的路径上调用（collect_candidates 的 diff_only 分支）。
+    这样 git_status 的三态才有依据：
+      · failed        —— 调了，且失败了；
+      · ok            —— 调了，且成功了（有没有变更都算 ok）；
+      · not_attempted —— 没调（如 diff_only=False 或调用方直接给了文件清单）。
+    """
+    try:
+        _GIT_ATTEMPTS[0] += 1
+    except Exception:  # noqa: BLE001 - 计数失败不得影响审计
+        pass
+
 
 def _note_git_failure(exc, repo_path: str, phase: str = "") -> None:
     """把一次 git 失败**显式留痕**（P2-8）—— 失败不许隐形。
@@ -269,6 +288,21 @@ def _note_git_failure(exc, repo_path: str, phase: str = "") -> None:
 def git_failures():
     """本进程内记录的全部 git 失败（P2-8，供报告/账本消费）。"""
     return list(_GIT_FAILURES)
+
+
+def _git_failure_snapshot(since: int) -> List[Dict[str, Any]]:
+    """取本模块记录里**第 since 条之后**新增的 git 失败。
+
+    为什么按索引切而不是「每次清空」：_GIT_FAILURES 是**进程级**列表，
+    长驻进程里会跨轮累积（实测：第二轮开始时仍留着上一轮的 3 条）。
+    若直接用 git_failures() 全量，就会把**上一轮**的失败算到**这一轮**头上
+    ⇒ 报告里的 git 失败与本轮无关 ⇒ 又是另一种「失败被降级为噪音」。
+    故每轮审计记录自己的起始索引，只认自己那一段。
+    """
+    try:
+        return [dict(r) for r in _GIT_FAILURES[int(since):]]
+    except Exception:  # noqa: BLE001 - 取快照失败按空处理（不得影响审计）
+        return []
 
 def _git_run(repo_path: str, *args: str) -> Optional[str]:
     try:
@@ -326,6 +360,9 @@ def collect_candidates(repo_path: str, config: Optional[StaticAuditConfig] = Non
     if changed_only_files is not None:
         names = list(changed_only_files)
     elif cfg.diff_only:
+        # 2026-10-25 P2-8：标记「本轮确实问了 git」—— 供 git_status 区分
+        # 「git 跑了且成功」与「压根没问 git」（两者都不是失败，但也不能混同）。
+        _mark_git_attempted()
         src = set()
         # 2026-10-25 P2-8：每条 git 查询单独处理失败 —— 失败记事件、不静默。
         for _args in (("diff", "--name-only"),
@@ -547,6 +584,12 @@ def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
     runtime = detect_runtime(cfg)
     t0 = time.time()
 
+    # 2026-10-25 P2-8：本轮 git 失败的起始索引 —— 只把**本轮新增**的失败算进结果。
+    # _GIT_FAILURES 是进程级列表（长驻进程跨轮累积），全量取会把上一轮的失败
+    # 算到这一轮头上 ⇒ 报告与本轮无关（另一种「失败被降级为噪音」）。
+    _git_fails_before = len(_GIT_FAILURES)
+    _git_attempts_before = _GIT_ATTEMPTS[0]
+
     # 环境事实
     ledger.record("env", "env.node", "ran" if runtime["node_ok"] else "skipped",
                   reason="node<22 或缺失" if not runtime["node_ok"] else runtime["node_version"])
@@ -646,6 +689,30 @@ def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
         _save_cache(cache)
         cache_updated = True
 
+    # 2026-10-25 P2-8：git 失败**显式化**到结果与账本。
+    #
+    # 为什么必须落到 result（而不是只留进程级日志）：
+    #   改动前 git 失败与「git 成功但确实没变更」在结果里**逐字相同**
+    #   （findings_count=0、无任何失败标记）⇒ 调用方无法区分
+    #   「审计没发现问题」与「审计根本没跑起来」。这是 CT-4 家族的核心病灶。
+    #   现在：git_failed / git_failures / git_status 三个字段把这件事写进结果，
+    #   且账本里有一行 status="failed" 的 git 事件 —— 报告与账本两处都能看见。
+    git_fails = _git_failure_snapshot(_git_fails_before)
+    # 本轮是否真的调用过 git（与失败无关）—— git_status 三态的判据。
+    _git_attempted = _GIT_ATTEMPTS[0] > _git_attempts_before
+    if git_fails:
+        for rec in git_fails:
+            ledger.record_failed(
+                "repo", "git",
+                "git %s 失败（rc=%s）: %s" % (
+                    rec.get("phase", "?"), rec.get("returncode"),
+                    (rec.get("stderr") or rec.get("error") or "")[:120]),
+            )
+        logger.warning(
+            "⚠️ [static_audit] 本轮 git 失败 %d 次 —— 结果已标记 git_failed=True"
+            "（不得与「审计没发现问题」混淆）", len(git_fails),
+        )
+
     ledger.try_register_sp3()
     ledger_path = ledger.write()
 
@@ -663,6 +730,24 @@ def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
         "budget": {**est, "truncated_files": truncated},
         "findings": findings,
         "findings_count": len(findings),
+        # ---- 2026-10-25 P2-8：git 失败的显式传播 ----
+        # 三个字段各司其职，缺一个就留一个「失败被当成空」的缺口：
+        #   git_failed   —— 布尔判定：调用方**一眼**能分「失败」与「无问题」；
+        #   git_failures —— 结构化明细（returncode + stderr + phase）；
+        #   git_status   —— 三态字符串（ok / failed / not_attempted），
+        #                   用于「git 压根没跑」与「git 跑了但失败」也分得开。
+        "git_failed": bool(git_fails),
+        "git_failures": git_fails,
+        # git_status 三态：
+        #   failed        —— git 跑了，但失败了（**必须与「无问题」分开**）；
+        #   ok            —— git 跑了且成功（无论有没有变更）；
+        #   not_attempted —— 本轮压根没调 git（diff_only=False 或调用方直接给了
+        #                   changed_only_files）⇒ 「没问 git」与「问了 git 且失败」
+        #                   也分得开（否则又是一种静默降级）。
+        "git_status": (
+            "failed" if git_fails
+            else ("ok" if _git_attempted else "not_attempted")
+        ),
         "ledger_path": ledger_path,
         "elapsed_seconds": round(time.time() - t0, 3),
         "cache_updated": cache_updated,
@@ -723,4 +808,6 @@ __all__ = [
     "collect_candidates", "detect_runtime", "_trim_python_slices",
     "AUDIT_CACHE_FILENAME", "AUDIT_COVERAGE_FILENAME", "APACHE2_NOTICE",
     "DEFAULT_MAX_COST_USD",
+    # ---- 2026-10-25 P2-8：git 失败的显式传播 ----
+    "GitCommandError", "git_failures",
 ]

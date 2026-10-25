@@ -15,7 +15,7 @@ import json
 import os
 import re
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from vulnclaw.core.finding_schema import apply_schema_inplace
 from vulnclaw.core.logger import logger
@@ -944,6 +944,292 @@ def _is_pending_review(vuln: Dict) -> bool:
 
 
 
+# ============================================================
+# P2-2：调度预算账的**账本来源**与阶段耗时分解
+#
+# WHY（为什么不能只读报告里的标量）：
+#   报告自带的 elapsed_seconds / total_tasks 是**二手汇总**，答不了两个真问题：
+#     ① "这轮有多少任务**根本没跑成**"（被取消 / 超时 / 被策略拦下）；
+#     ② "预算烧在哪个阶段"（只有总耗时，没有分阶段耗时）。
+#   这两个量的唯一权威来源是**任务账本**（core/task_ledger.py 的
+#   task_events.jsonl，append-only）。把二手汇总当账 = 把"没跑成"重新藏起来。
+#
+#   ⇒ 本块只做**读账 + 聚合**：不新造计数器、不新开 subprocess、
+#   不写任何文件（纯只读）。
+# ============================================================
+
+#: 任务账本事件 → 调度预算账的口径分类（事件名取自 core/task_ledger.py 词表）。
+#: **只统计"去向"，不统计"内容"** —— 内容归覆盖证据账。
+_SCHEDULE_EVENT_KINDS = {
+    "enqueued": "enqueued",
+    "dispatched": "dispatched",
+    "started": "started",
+    "finished": "finished",
+    "failed": "failed",
+    "skipped": "skipped",
+    "dropped": "dropped",
+}
+
+#: 归入"没跑成"的细分原因。
+#: ⚠️ 只登记**账本里真实出现过的**枚举值，不臆造新词表：
+#:   _SKIP_REASONS（ai/v100/phases/phases_executor.py:60）里的
+#:   cancelled / deadline_exhausted / d2_out_of_scope / ai_engine_blacklist /
+#:   sp27_excluded / unknown_task_type，以及 detail.kind="task_timeout"。
+_SCHEDULE_NOT_EXECUTED_TAGS = {
+    "cancelled": "cancelled",
+    "task_cancelled": "cancelled",
+    "task_timeout": "timeout",
+    "timeout": "timeout",
+    "deadline_exhausted": "deadline_exhausted",
+    "d2_out_of_scope": "out_of_scope",
+    "ai_engine_blacklist": "engine_blacklist",
+    "sp27_excluded": "excluded",
+    "unknown_task_type": "unknown_task_type",
+}
+
+
+def _read_task_ledger_events(ledger_path=None, since_ts=None):
+    """读任务账本 JSONL 事件（只读；坏行跳过，绝不抛异常）。
+
+    路径**不硬编码**：优先用调用方入参，其次用 core/task_ledger.ledger_path()
+    （它已支持 VULNCLAW_LEDGER_DIR 隔离，测试正是靠它做隔离）。
+    """
+    path = ledger_path
+    if not path:
+        try:
+            from vulnclaw.core.task_ledger import ledger_path as _lp
+            path = _lp()
+        except Exception:  # noqa: BLE001 - 账本模块不可用 ⇒ 无账本数据
+            path = ""
+    if not path or not os.path.exists(path):
+        return []
+    out = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:  # noqa: BLE001 - 坏行跳过（append-only 文件可能被截断）
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                if since_ts is not None:
+                    try:
+                        if float(row.get("ts") or 0.0) < float(since_ts):
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                out.append(row)
+    except Exception as exc:  # noqa: BLE001 - 只读路径异常 ⇒ 空集
+        logger.debug(f"[P2-2] 任务账本读取失败（按无账本处理）: {exc}")
+        return []
+    return out
+
+
+def build_schedule_budget_ledger(report_data=None, ledger_path=None, since_ts=None):
+    """**调度预算账**：本轮跑了多久、预算烧在哪、哪些任务没跑成。
+
+    数据源：**任务账本** task_events.jsonl（core/task_ledger.py）+ 报告里的
+    阶段耗时（phase_timings / elapsed_seconds / phase_timeouts）。
+
+    口径边界（**本账只回答"调度"**）：
+      · 阶段耗时与超时阶段（schedule_phase_seconds / schedule_phases_timed_out）
+      · 任务去向计数（schedule_task_outcomes）：enqueued/started/finished/…
+      · 没跑成的任务归因（schedule_not_executed）：cancelled/timeout/…
+
+    ⚠️ 本账**不含**任何"测到了什么"的量（端点数/finding 数）——
+    那是覆盖证据账的事。两账混在一起正是本项要消灭的缺陷。
+    """
+    rd = report_data if isinstance(report_data, dict) else {}
+    events = _read_task_ledger_events(ledger_path=ledger_path, since_ts=since_ts)
+
+    outcomes = {}
+    not_executed = {}
+    task_ids = set()
+    engines = set()
+    for ev in events:
+        ev_name = str(ev.get("event") or "")
+        kind = _SCHEDULE_EVENT_KINDS.get(ev_name)
+        if kind:
+            outcomes[kind] = outcomes.get(kind, 0) + 1
+        tid = ev.get("task_id")
+        if tid:
+            task_ids.add(str(tid))
+        eng = str(ev.get("engine") or "")
+        if eng:
+            engines.add(eng)
+        if ev_name in ("skipped", "dropped", "failed"):
+            detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
+            reason = str(detail.get("reason") or "").strip()
+            kind_tag = str(detail.get("kind") or "").strip()
+            tag = (_SCHEDULE_NOT_EXECUTED_TAGS.get(reason)
+                   or _SCHEDULE_NOT_EXECUTED_TAGS.get(kind_tag))
+            if tag:
+                not_executed[tag] = not_executed.get(tag, 0) + 1
+
+    # 阶段耗时：报告自带的 phase_timings（编排层写入，秒）。
+    phase_seconds = {}
+    raw_phases = rd.get("phase_timings")
+    if isinstance(raw_phases, dict):
+        for name, val in raw_phases.items():
+            try:
+                phase_seconds[str(name)] = round(float(val), 3)
+            except (TypeError, ValueError):
+                continue
+    try:
+        elapsed = round(float(rd.get("elapsed_seconds") or 0.0), 3)
+    except (TypeError, ValueError):
+        elapsed = 0.0
+    timed_out = [str(x) for x in (rd.get("phase_timeouts") or [])]
+
+    # 预算占用：只报**报告里真实存在的**上限字段，绝不臆造。
+    budget_limits = {}
+    try:
+        from vulnclaw.core.settings import settings as _st
+        for key in ("phase_timeout_scan_s", "recon_budget_floor_s"):
+            val = getattr(_st, key, None)
+            if isinstance(val, (int, float)) and val > 0:
+                budget_limits[key] = round(float(val), 3)
+    except Exception:  # noqa: BLE001 - 配置不可用 ⇒ 不报上限
+        pass
+
+    # 阶段耗时 vs 上限：占用率是**纯调度侧**的（耗时/上限），不涉及触达量。
+    budget_usage = {}
+    limit = budget_limits.get("phase_timeout_scan_s")
+    for phase, spent in phase_seconds.items():
+        if limit:
+            budget_usage[phase] = {
+                "schedule_phase_limit_s": limit,
+                "schedule_phase_spent_s": spent,
+                "schedule_phase_utilization": round(spent / limit, 4) if limit else None,
+            }
+
+    return {
+        "schedule_ledger_source": "task_ledger",
+        "schedule_ledger_available": bool(events),
+        "schedule_event_count": len(events),
+        "schedule_task_count": len(task_ids),
+        "schedule_task_outcomes": {
+            "schedule_enqueued": outcomes.get("enqueued", 0),
+            "schedule_dispatched": outcomes.get("dispatched", 0),
+            "schedule_started": outcomes.get("started", 0),
+            "schedule_finished": outcomes.get("finished", 0),
+            "schedule_failed": outcomes.get("failed", 0),
+            "schedule_skipped": outcomes.get("skipped", 0),
+            "schedule_dropped": outcomes.get("dropped", 0),
+        },
+        "schedule_not_executed": {
+            "schedule_cancelled": not_executed.get("cancelled", 0),
+            "schedule_timeout": not_executed.get("timeout", 0),
+            "schedule_deadline_exhausted": not_executed.get("deadline_exhausted", 0),
+            "schedule_skipped_other": sum(
+                n for tag, n in not_executed.items()
+                if tag not in ("cancelled", "timeout", "deadline_exhausted")
+            ),
+        },
+        "schedule_phase_seconds": phase_seconds,
+        "schedule_phases_timed_out": timed_out,
+        "schedule_total_elapsed_s": elapsed,
+        "schedule_budget_limits_s": budget_limits,
+        "schedule_budget_usage": budget_usage,
+        "schedule_engines": sorted(engines),
+    }
+
+
+def _coverage_snapshot_safe() -> Optional[Dict]:
+    """取本进程覆盖账本快照（只读；账本从未创建 ⇒ None ⇒ "无覆盖证据"）。"""
+    try:
+        from vulnclaw.core import coverage as _cov
+        if getattr(_cov, "_LEDGER", None) is None:
+            return None
+        return _cov.get_coverage_ledger().snapshot()
+    except Exception as exc:  # noqa: BLE001 - 覆盖账本不可用 ⇒ 无覆盖证据
+        logger.debug(f"[P2-2] 覆盖账本快照不可用（按无证据处理）: {exc}")
+        return None
+
+
+def build_coverage_evidence_ledger(report_data=None, coverage_snapshot=None):
+    """**覆盖证据账**：本轮实际触达了什么、产出了多少 finding。
+
+    数据源：覆盖账本 core/coverage.py（引擎×资产）+ 报告自身的端点池/findings。
+
+    口径边界（**本账只回答"覆盖"**）：
+      · 触达资产与引擎（evidence_assets / evidence_engines_ran）
+      · 覆盖缺口（evidence_gaps：failed/blocked/never_ran）
+      · 端点与**参数**触达（evidence_endpoints_touched / evidence_params_touched）
+      · finding **去重前后**计数（evidence_findings_raw / evidence_findings_deduped）
+
+    ⚠️ 本账**不含**任何耗时/预算字段——那是调度预算账的事。
+    """
+    rd = report_data if isinstance(report_data, dict) else {}
+    snap = coverage_snapshot if isinstance(coverage_snapshot, dict) else _coverage_snapshot_safe()
+
+    assets = []
+    engines_ran = []
+    gaps = []
+    if snap:
+        asset_set = set()
+        engine_set = set()
+        for r in (snap.get("rows") or []):
+            if not isinstance(r, dict):
+                continue
+            a = str(r.get("asset") or "")
+            if a:
+                asset_set.add(a)
+            e = str(r.get("engine") or "")
+            if e:
+                engine_set.add(e)
+        assets = sorted(asset_set)
+        engines_ran = sorted(engine_set)
+        gaps = [g for g in (snap.get("gaps") or []) if isinstance(g, dict)]
+
+    # 端点池：crawled_endpoints 是 [url, params] 结构的 dict 列表，
+    # js_endpoints 是裸 URL 列表 —— 两种形态都要能读。
+    endpoint_urls = set()
+    param_names = set()
+    raw_endpoints = rd.get("crawled_endpoints")
+    if isinstance(raw_endpoints, (list, tuple, set)):
+        for item in raw_endpoints:
+            if isinstance(item, dict):
+                u = str(item.get("url") or "")
+                if u:
+                    endpoint_urls.add(u)
+                for p in (item.get("params") or []):
+                    if p:
+                        param_names.add(str(p))
+            elif isinstance(item, str) and item:
+                endpoint_urls.add(item)
+    raw_js = rd.get("js_endpoints")
+    if isinstance(raw_js, (list, tuple, set)):
+        for item in raw_js:
+            if isinstance(item, str) and item:
+                endpoint_urls.add(item)
+
+    raw_findings = rd.get("vulnerabilities") or []
+    raw_count = len([v for v in raw_findings if isinstance(v, dict)])
+    deduped = normalize_vulns(raw_findings)
+    dedup_count = len([v for v in deduped if isinstance(v, dict)])
+
+    return {
+        "coverage_ledger_source": "coverage_ledger",
+        "evidence_coverage_available": bool(snap),
+        "evidence_assets": assets,
+        "evidence_asset_count": len(assets),
+        "evidence_engines_ran": engines_ran,
+        "evidence_engine_count": len(engines_ran),
+        "evidence_gaps": gaps,
+        "evidence_gap_count": len(gaps),
+        "evidence_endpoints_touched": len(endpoint_urls),
+        "evidence_params_touched": len(param_names),
+        "evidence_findings_raw": raw_count,
+        "evidence_findings_deduped": dedup_count,
+        "evidence_findings_merged": max(0, raw_count - dedup_count),
+    }
+
+
 def _dual_ledger(report_data: Dict) -> Dict[str, Any]:
     """双账制：把**调度预算账**与**覆盖证据账**分开呈现（P2-2，2026-10-25）。
 
@@ -954,39 +1240,25 @@ def _dual_ledger(report_data: Dict) -> Dict[str, Any]:
       ① 预算没花完被当成「测得少」；
       ② 阶段被掐（不是没漏洞）被当成「没漏洞」。
 
-    口径纪律：**两账的键不许重叠**（有守卫 tests/test_report_dual_ledger.py 钉住），
-    且**任何一账缺失都不许推断另一账**。
+    口径纪律：
+      · **两账的键不许重叠**（守卫：tests/test_report_dual_ledger.py）；
+      · **任何一账缺失都不许推断另一账**（预算账没有账本 ⇒ 只说"没账本"，
+        绝不据此说"测得少"）；
+      · **禁止派生比率**：两账之间不许出现任何"把两边乘起来"的指标
+        （如 findings/requests 式的"检出率"）—— 那正是让两账重新污染的入口。
     """
-    out: Dict[str, Any] = {
-        # —— 账一：调度预算账（只关心「跑了多久 / 预算 / 阶段」）——
-        "budget_ledger": {
-            "elapsed_seconds": report_data.get("elapsed_seconds"),
-            "total_tasks": report_data.get("total_tasks"),
-            "processed_tasks": report_data.get("processed_tasks"),
-            "total_engine_calls": report_data.get("total_engine_calls"),
-            "phase_timeouts": report_data.get("phase_timeouts") or [],
-        },
-        # —— 账二：覆盖证据账（只关心「测到了什么 / 没测到什么」）——
-        "coverage_ledger": {
-            "crawled_endpoints": len(report_data.get("crawled_endpoints") or []),
-            "js_endpoints": len(report_data.get("js_endpoints") or []),
-            "found_dirs": len(report_data.get("found_dirs") or []),
-            "open_ports": len(report_data.get("open_ports") or []),
-            "alive_assets": len(report_data.get("alive_assets") or []),
-            "vulnerabilities": len(report_data.get("vulnerabilities") or []),
-            "pending_review": len(report_data.get("pending_review") or []),
-            "verdict": _coverage_evidence(),
-        },
-    }
+    rd = report_data if isinstance(report_data, dict) else {}
+    budget_ledger = build_schedule_budget_ledger(rd)
+    coverage_ledger = build_coverage_evidence_ledger(rd)
     # 覆盖证据账附上「这轮有没有降级」（P1-9 落的 degradation 段）
     try:
         from vulnclaw.core.coverage import get_coverage_ledger
         deg = getattr(get_coverage_ledger(), "_degraded_snapshot", None)
         if isinstance(deg, dict):
-            out["coverage_ledger"]["degradation"] = deg
+            coverage_ledger["degradation"] = deg
     except Exception:  # noqa: BLE001 - 降级状态取不到就不给（不推断）
         pass
-    return out
+    return {"budget_ledger": budget_ledger, "coverage_ledger": coverage_ledger}
 
 
 def _scan_diff_vs_baseline(report_data: Dict, baseline_path: str) -> Dict[str, Any]:

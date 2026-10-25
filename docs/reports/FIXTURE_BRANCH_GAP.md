@@ -33,7 +33,7 @@
 | `csrf` | 2 | 1 | OK |
 | `css_exfiltration` | 2 | 1 | OK |
 | `deep_chimera` | 4 | 1 | OK |
-| `deserialization` | 10 | 0 | OK |
+| `deserialization` | 10 | 1 | OK |
 | `dns_rebinding` | 2 | 2 | ORACLE(单测覆盖) |
 | `dns_security` | 2 | 8 | ORACLE(单测覆盖) |
 | `dom_clobbering` | 2 | 2 | OK |
@@ -48,7 +48,7 @@
 | `hpp` | 2 | 1 | OK |
 | `http2_ws` | 2 | 6 | ORACLE(单测覆盖) |
 | `idor` | 7 | 4 | OK |
-| `idor_dual_session` | 3 | 1 | ORACLE(单测覆盖) |
+| `idor_dual_session` | 3 | 2 | ORACLE(单测覆盖) |
 | `info_leak` | 13 | 5 | OK |
 | `js_library_cve` | 2 | 0 | OK |
 | `jsonp_hijacking` | 3 | 3 | OK |
