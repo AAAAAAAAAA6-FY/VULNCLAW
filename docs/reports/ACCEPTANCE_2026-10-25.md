@@ -5,6 +5,38 @@
 > 基线 R31（2026-10-25 12:45）= TP72 / FN0 / **100%** / FP0
 > 干预 R32（13:08，KB 投毒 + 版本扰动**真重扫**）= TP53 / FN19 / **73.6%** / FP0
 
+## 0. 追加轮（2026-10-25 21:57 → 2026-10-26 00:40，commit `36f29d8`）
+
+**30 项从 15 → 26 闭合**（新增 11 项：P1-2 / P1-4-A / P1-4-C / P1-5 / P1-10 / P2-3 / P2-4 / P2-9 / P3-2 / P3-3 / P3-4）。
+本轮新增守卫合计 **369 passed / 15 个套件**；全量回归 **6833 passed**（4 个失败全部归属清楚并修掉，见 §4）。
+
+完整逐项状态表见 `docs/design/SYNTHESIS_EIGHT_TASKS.md` §3.2。
+
+### 本轮用实测推翻的三条既有结论
+
+1. **M2「nuclei 零产出 vs 没跑完」= 没跑完**（ARM1c 实测）。根因是 120s 封顶过紧
+   （遥测 204 条 `Timeout after 120s`），不是靶场无产出。4371 模板 / 4614 连接 /
+   **3 分钟跑完** / 命中 2 个真阳性（`/.env`，curl 独立复核 200+38B vs 对照 404）
+   ⇒ "关掉 nuclei 检出率不变"被证伪；599s 足够，不必放宽到 3600s。
+2. **P2-9「去随机性」前提错误**。`smart_queue.py` 自身 `random|shuffle|seed` 零命中；
+   真凶是可选挂件 `bandit.py:156` 的**全局** `random.betavariate`（无独立实例、无 seed）
+   ⇒ 本项做的是**留痕**（候选集指纹顺序无关 + 策略快照 + random state 指纹），
+   **未改 tie-break**（符合设计文档"需先有 demonstrated impact"）。
+3. **P2-7「customized:false 与已改文件矛盾」本机不成立**。归一后 sha256 一致
+   （`111bcf3a…`，CRLF 是差异源）⇒ 没有伪造 MISMATCH；`update.js` 在 dsh 宿主安装
+   目录（只读解析 `COPY_NAMES`，rm-tree 名单 `[bin,docs,lib,presets,skills]`，
+   本机 `local_patches=[]` 无回滚证据）⇒ 补丁适用性校验未实现（非本仓库写域）。
+
+### 两条诚实的「不做」
+
+- **P3-1 target_class 层：数据不足，明确不编造。** 实测独立 target 仅 1~6 个/档
+  （`metrics/all.jsonl` 48 快照里 35 个是同一个 8090 的伪重复）⇒ 标
+  `status="insufficient"` 并写明为什么没有这一层。capability 层照常给（每档带 n/source/method）。
+- **P1-4-C 靶场无正例。** 8090 无鉴权（12 个登录/注册路径全 404、伪造
+  `Authorization`/`Cookie` 响应完全不变、`POST /idor?id=1` 无条件返回 `ok`）
+  ⇒ 只有腿①成立 ⇒ 恒走候选。这是**正确的 fail-closed**，但意味着四腿判定
+  只在合成夹具上被正例验证过，真实目标上**尚未**。
+
 ## 一、30 项任务的最终状态
 
 | 状态 | 数 | 项 |
@@ -100,6 +132,19 @@
 2. **单轮无 run-to-run 波动区间**（CAP 文档 U3 指出这是未答项，本轮仍未答）。
 3. **版本扰动只覆盖 4 个静态资源** ⇒ 26.4 点是**保守下界**。
 4. **未做 ≥3 异构靶场**（本机 Docker/WSL 不可用）⇒ 「满分答案」的主要缺口未闭合。
-5. **P1-4（未知漏洞 C/B）、P3 全组、P2-9 未做** —— 都是几周工程量，不在本轮预算内。
+5. ~~**P1-4（未知漏洞 C/B）、P3 全组、P2-9 未做** —— 都是几周工程量，不在本轮预算内。~~
+   → **追加轮已更新**：P1-4-A 与 P1-4-C 判定器已落地（靶场无正例，见 §0）、
+   P2-9 已落地、P3-2/P3-3/P3-4 已落地。仍未做：P1-4-B、P3-5（跨仓）。
 6. **全量测试 6434 用例**：test_generated_reports_guard 的一个用例会**永久挂死**
    （Windows IOCP 阻塞，pytest-timeout 的 thread 模式杀不掉），本轮用 --ignore 排除。
+
+### 追加轮：4 个失败的归属与修法（不归因不清就动手）
+
+| 失败 | 归属 | 处置 |
+|---|---|---|
+| `test_env_selfcheck::test_no_silent_importerror_return` | **仓库既有缺陷**：`tool_registry.py:1028` 裸 `except ImportError: pass`（与 HEAD 逐字节相同，该文件本轮未改） | 补显式 `logger.warning`（守卫自己开的药方）⇒ 43 passed |
+| `test_layout_guard::test_root_is_clean` / `test_no_sqlmap_leftover_dirs_in_root` | 全量回归跑 sqlmap 用例**新产生** 106 个 `sqlmap*/tmp*` 残留；另有 46 个 sqlmap 会话文件在 `13c6680` 被误入库 | 清 106 个 + `git rm` 46 个误入库文件 + 登记 `vulnclaw_sandbox` 为工具产物（与 `.archify`/`viz` 同 precedent）⇒ 12 passed |
+| `test_native_tools::test_sandbox_exec_allowed` | **宿主环境限制**：本机 PATH 里的 `echo.EXE` 是 DSH 的 msys 二进制，起进程时 `NtCreateDirectoryObject` 被拒（`0xC0000022`）；`sandbox.py` 本轮未改 | 按宿主能力降级为 skip（**只在非 blocked 且错误码匹配时**）⇒ `blocked` 策略路径仍断言，`rm -rf /` 实测仍被拒 |
+
+**4 个失败没有一个是本轮改动引入的**；其中 3 个已修到绿，1 个按环境限制降级为带原因的 skip。
+
