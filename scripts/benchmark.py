@@ -382,10 +382,12 @@ def _run_probe_method(spec: Dict, engine, loop, method_name: str) -> List[Dict]:
     if "session" in names:
         call_kwargs["session"] = None
     try:
-        result = loop.run_until_complete(probe(**call_kwargs))
+        result = loop.run_until_complete(
+            asyncio.wait_for(probe(**call_kwargs), timeout=_case_wall_s(spec)))
     except TypeError:
         # 签名不兼容 → 退化为单位置参数（endpoint）
-        result = loop.run_until_complete(probe(endpoint))
+        result = loop.run_until_complete(
+            asyncio.wait_for(probe(endpoint), timeout=_case_wall_s(spec)))
     if isinstance(result, list):
         return [r for r in result if isinstance(r, dict)]
     if isinstance(result, dict):
@@ -393,6 +395,20 @@ def _run_probe_method(spec: Dict, engine, loop, method_name: str) -> List[Dict]:
     if isinstance(result, tuple):
         return [r for r in result if isinstance(r, dict)]
     return []
+
+
+def _case_wall_s(spec: Dict, default: float = 60.0) -> float:
+    """单 case 的墙钟上限（秒）。fixture 可用顶层 `case_timeout_s` 覆盖。
+
+    2026-10-26 P1（体检报告复核）：此前 _run_case 的三个执行点都没有超时保护 ⇒
+    mock 未命中时引擎真发网（实测 dotnet_deser 4 次重试 × ~3s / case），
+    把 fixture_health_check 拖到 pytest-timeout（120s）被杀。
+    """
+    try:
+        v = float(spec.get("case_timeout_s") or 0)
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _run_case(spec: Dict, engine, loop) -> List[Dict]:
@@ -442,20 +458,30 @@ def _run_case(spec: Dict, engine, loop) -> List[Dict]:
             normal_resp = spec.get("normal_resp") or [200, "", {}]
             # 透传 fixture 声明的可选上下文（如 state_chain 二次触发需要的消费端点列表）
             extra_kwargs = {k: spec[k] for k in ("endpoints", "consumers") if spec.get(k)}
+            # 2026-10-26 P1（体检报告复核）：每 case 墙钟闸。此前 fixture_health_check
+            # 与本函数都没有超时保护 ⇒ mock 未命中时引擎真发网（dotnet_deser 实测
+            # 4 次重试 × ~3s），把生成器拖到 pytest-timeout。闸超时 ⇒ 抛
+            # asyncio.TimeoutError，由 fixture_health_check 记入 gated（未跑，不判好坏）。
             finding = loop.run_until_complete(
-                engine.check(
-                    spec.get("url", spec.get("target", "http://127.0.0.1:8080")),
-                    spec.get("param", "url"),
-                    tuple(normal_resp),
-                    spec.get("parsed_query", ""),
-                    None,
-                    **extra_kwargs,
+                asyncio.wait_for(
+                    engine.check(
+                        spec.get("url", spec.get("target", "http://127.0.0.1:8080")),
+                        spec.get("param", "url"),
+                        tuple(normal_resp),
+                        spec.get("parsed_query", ""),
+                        None,
+                        **extra_kwargs,
+                    ),
+                    timeout=_case_wall_s(spec),
                 )
             )
             return [finding] if finding else []
         if method_name == "scan":
             findings = loop.run_until_complete(
-                engine.scan(spec.get("target", "http://127.0.0.1:8080"), None)
+                asyncio.wait_for(
+                    engine.scan(spec.get("target", "http://127.0.0.1:8080"), None),
+                    timeout=_case_wall_s(spec),
+                )
             )
             return findings or []
         # 专有探针方法（如 oauth.test_redirect_uri_hijack / metamorphic.probe_*）

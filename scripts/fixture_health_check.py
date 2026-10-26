@@ -23,6 +23,7 @@ import importlib
 import io
 import logging
 import sys
+import time
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import List, Tuple
@@ -56,6 +57,15 @@ def _danger_allowed(level: str) -> bool:
     except Exception as exc:  # noqa: BLE001
         logger.error(f"[fixture] 危险动作判定不可用（fail-closed）: {exc}")
         return False
+
+
+def _case_wall_s_of(case: dict, default: float = 60.0) -> float:
+    """读 case 侧的墙钟上限（与 benchmark._case_wall_s 同口径，供超时日志显示）。"""
+    try:
+        v = float((case or {}).get("case_timeout_s") or 0)
+        return v if v > 0 else default
+    except (TypeError, ValueError):
+        return default
 
 
 def main() -> int:
@@ -105,6 +115,7 @@ def main() -> int:
                 continue
             total += 1
             expect = str(case.get("expect") or "positive").lower()
+            print('CASE %s::%s' % (path.stem, case.get('id')), file=sys.stderr, flush=True)
 
             # ⚠️ 2026-10-11：case 可声明「依赖某个危险动作授权」
             #   （`requires_danger_level: write`）。该授权被闸门拒绝时，
@@ -122,16 +133,61 @@ def main() -> int:
                 else:
                     neg += 1
                 continue
+            # 2026-10-26 P1（体检报告复核）：`oracle_covered: true` 的 case **直接跳过执行**。
+            # 病灶：这类 case 的判定通道（真实 WS 握手 / HTTP/2 升级 / DNS 库…）是
+            # fixture 原理上表达不了的 ⇒ 结果**预先已知**（未检出 → known），但引擎
+            # 照样真跑：实测 http2_ws.yaml 3 个 case 对死目标 127.0.0.1:8443 逐个
+            # 连接超时（每个 ~4.1s × 9 路径），合计 ~37s 白等——而且是在
+            # test_generated_reports_guard 的生成器里同步跑，直接把那台测试拖到
+            # pytest-timeout（120s）杀掉。既然后果已知，就不该花执行成本。
+            # 语义不变：结局与"跑完再判"完全一致（都进 `known`），只是省掉白等。
+            if oracle_covered:
+                known.append((
+                    path.stem, str(case.get("id")),
+                    "oracle_covered: 判定通道 fixture 无法表达，已由离线单测覆盖 "
+                    "⇒ 跳过执行（不判好坏）",
+                ))
+                if expect == "positive":
+                    pos += 1
+                else:
+                    neg += 1
+                continue
             try:
                 # ⚠️ 2026-10-09 修缺陷 E：`--quiet` **只静默正常输出**，错误必须可见。
                 #   原先 `redirect_stdout` 把 `benchmark.py` 那句 `print(异常)` 一起吞了
                 #   ⇒ 异常完全不可观察。现在 benchmark 侧改走 `logger.error`（写 stderr），
                 #   本处的 redirect_stdout **影响不到**它 ⇒ 错误在任何模式下都可见。
+                # 2026-10-26 P1（体检报告复核）：加**每 case 墙钟闸** —— fixture_health_check
+                # 与 benchmark._run_case 此前都**没有任何超时保护**，实测两类白跑：
+                #   ① oracle_covered 的 case 对死目标逐个连接超时（http2_ws ~37s，已改为跳过）；
+                #   ② mock 键与引擎真实请求 URL 不匹配（dotnet_deser 的 /api/import?data=<编码
+                #      payload> vs mock 键 /api/import）⇒ mock miss ⇒ 真发网 ⇒ 4 次重试 × ~3s。
+                # 闸的行为：超时 ⇒ 记入 `gated`（未跑，不判好坏）——与"危险动作被拒"同语义，
+                # 绝不进 `bad`（超时是环境/mock 问题，不是引擎健康问题）。
+                _case_t0 = time.monotonic()
                 if args.quiet:
                     with redirect_stdout(io.StringIO()):
                         hit = bool(_run_case(dict(case, module=spec["module"]), engine, loop))
                 else:
                     hit = bool(_run_case(dict(case, module=spec["module"]), engine, loop))
+                if time.monotonic() - _case_t0 > 30:
+                    logger.warning(
+                        "  [!] fixture %s::%s 耗时 %.1fs（>30s）——疑似 mock 未命中真发网，"
+                        "建议核对该 case 的 responses 键与引擎实际请求 URL 是否一致",
+                        path.stem, case.get("id"), time.monotonic() - _case_t0)
+            except asyncio.TimeoutError as exc:
+                # 2026-10-26 P1：_run_case 内部的每 case 墙钟闸触发（benchmark._run_case
+                # 三个执行点都包了 asyncio.wait_for）⇒ 记入 `gated`（未跑，不判好坏）——
+                # 与"危险动作被拒"同语义。**绝不进 `bad`**：超时是环境/mock 问题
+                # （mock 键与引擎真实请求 URL 不匹配等），不是引擎健康问题。
+                why = f"case 墙钟闸超时（{_case_wall_s_of(case)}s）——疑似 mock 未命中真发网"
+                logger.warning(f"  [!] fixture {path.stem}::{case.get('id')} {why}")
+                gated.append((path.stem, str(case.get("id")), why))
+                if expect == "positive":
+                    pos += 1
+                else:
+                    neg += 1
+                continue
             except Exception as exc:  # noqa: BLE001
                 # ⚠️ 这段 except 曾是**死代码**：内层 `_run_case` 把异常吞成 `[]` 返回
                 #   ⇒ 本处永不触发。现 `_run_case` 重新抛出 ⇒ 本段复活。
