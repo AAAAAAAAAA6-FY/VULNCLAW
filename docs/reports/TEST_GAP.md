@@ -12,8 +12,8 @@
 > `_selfcheck()` 的阳性对照。
 
 - 判据自检（阳性对照，always-on）：**SELF_CHECK=OK**（6 场景：S1 真实例化命中 / S2 注释不命中 / S2b 字面量命中 / S3 docstring 不充当 import 证据 / S4 assert-True 假深测不进 DEPTH + 真断言进 DEPTH）。自检失败时本报告**拒绝生成**（exit 2），绝不带着坏判据输出全绿。
-- 测试文件：**457** 个
-- 测试函数：**6597** 个
+- 测试文件：**462** 个
+- 测试函数：**6651** 个
 - 引擎总数：**96** ｜ 有测试提及（AST 口径）：**96** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**87** 个引擎在名含 `_deep_` 的**测试函数**里被**真的引用**（`ast.Call`/`ast.Attribute`，不是文本出现），且同一函数体内存在 `_deep_positive(...)` 调用**或**对 `evidence`+`payload` 的**真实断言**。⚠️ 2026-10-12 修正：此前口径是「类名出现在 `ast.unparse` 反解文本里」——而 `unparse` 会把**函数名本身**一起反解进去 ⇒ 把测试改名成`test_deep_XXXEngine_smoke` 再写一句 `assert True` 就能骗过（审计 G-03）。2026-10-05 修正仍生效：只认 `test*` 函数（helper 不算深度测试）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 
@@ -97,6 +97,7 @@
 | test_oob_channel.py | 28 |
 | test_output_persist_guards.py | 28 |
 | test_predicate_mutation.py | 28 |
+| test_release_gate_guard.py | 28 |
 | test_execution_controls_aiohttp.py | 27 |
 | test_llm_top10_coverage.py | 27 |
 | test_response_origin.py | 27 |
@@ -255,6 +256,7 @@
 | test_tools_menu_ai_check.py | 12 |
 | test_anti_scan_detector.py | 11 |
 | test_batch2_health_feedback_guards.py | 11 |
+| test_budget_floor_guard.py | 11 |
 | test_candidate_family_wiring.py | 11 |
 | test_cli_ledger_verify.py | 11 |
 | test_deployment_static.py | 11 |
@@ -357,6 +359,7 @@
 | test_autofix.py | 7 |
 | test_capability_ownership.py | 7 |
 | test_confirmation_funnel.py | 7 |
+| test_crawler_retry_guard.py | 7 |
 | test_encoding_guard.py | 7 |
 | test_engine_priority_registration.py | 7 |
 | test_evidence_ref.py | 7 |
@@ -420,6 +423,7 @@
 | test_agent_audit_trail.py | 5 |
 | test_capability_chains_dispatchable.py | 5 |
 | test_cors_engine_budget.py | 5 |
+| test_dedup_channel_guard.py | 5 |
 | test_denylist_eval.py | 5 |
 | test_engine_allowlist_empty_guard.py | 5 |
 | test_engine_reachability_single_source.py | 5 |
@@ -484,6 +488,7 @@
 | test_target_anti_scan_baseline.py | 4 |
 | test_catch_all_coverage.py | 3 |
 | test_ci_workflow.py | 3 |
+| test_crawler_fetch_failure_guard.py | 3 |
 | test_deep_chimera.py | 3 |
 | test_endpoint_param_chain_real_taskgen.py | 3 |
 | test_graphql_endpoint_audit.py | 3 |
