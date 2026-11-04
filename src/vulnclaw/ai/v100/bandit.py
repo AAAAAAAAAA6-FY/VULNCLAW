@@ -36,21 +36,37 @@ from pathlib import Path
 from vulnclaw.core.logger import logger
 
 
-def bandit_key(target: str = "", param: str = "", engine: str = "") -> str:
-    """组合键：target|param|engine，缺失位降级为空串。"""
-    return "|".join([str(target or ""), str(param or ""), str(engine or "")])
+def bandit_key(target: str = "", param: str = "", engine: str = "",
+               channel: str = "") -> str:
+    """组合键：target|param|engine|channel，缺失位降级为空串。
+
+    channel 维度（A5）：区分产生同一注入点的任务来源（source，缺省回退
+    type）。**跨 channel 任务共存是刻意的**：不同 channel 的同注入任务
+    会共存（可能重复执行）——dedup 的本意是防同 channel 重复入队，而跨
+    channel 任务携带不同 hint/预算语义（参数级 vs 端点级 bundle），跨
+    channel 静默互吞曾吃光端点级任务（tests/test_taskgen_crawl_bundle_cap.py
+    8 红事故）；残余重复由 finding 层去重兜底（orchestrator._seen_ut /
+    deterministic_dedupe）。channel 默认 ""（既有调用方零改动），为空时
+    键仅比旧行为多一个尾部空段。
+    """
+    return "|".join([str(target or ""), str(param or ""), str(engine or ""),
+                     str(channel or "")])
 
 
-def bandit_key_v2(tech: str = "", param: str = "", engine: str = "", family: str = "") -> str:
-    """P3-⑤ 跨目标可迁移组合键：v2|tech|param|engine|payload_family。
+def bandit_key_v2(tech: str = "", param: str = "", engine: str = "",
+                  family: str = "", channel: str = "") -> str:
+    """P3-⑤ 跨目标可迁移组合键：v2|tech|param|engine|payload_family|channel。
 
     为什么需要 v2：v1 键含 target → 每个新目标都是冷启动，学到的经验
     **永不迁移**（跨扫描记忆实质是断的）。v2 去掉 target、换成技术栈与
     payload 族，让"PHP 站点的 sqli 参数用什么 payload 出货"这类知识可复用。
     v1 键与既有统计/策略文件完全不动，二者由调用方按 v2 开关选择。
+    channel 维度（A5）同 bandit_key：跨 channel 任务共存是刻意的，
+    残余重复由 finding 层去重兜底。
     """
     return "|".join([
-        "v2", str(tech or ""), str(param or ""), str(engine or ""), str(family or ""),
+        "v2", str(tech or ""), str(param or ""), str(engine or ""),
+        str(family or ""), str(channel or ""),
     ])
 
 
@@ -58,21 +74,30 @@ def key_from_task(task_data: dict, v2: bool = False) -> str:
     """从任务 data 提取组合键（engine_bundle 取 engines 首项 / 单引擎取 engine 字段）。
 
     v2=True 时用可迁移键（tech_stack + payload_family 代替 target）；
-    缺省 False 保持 v1 行为（零回归）。
+    缺省 False 保持 v1 行为（键形态：旧三段 + 末段 channel，空 channel
+    时仅多一个尾部空段，既有统计/策略不受影响）。
+    channel 维度（A5）：source 优先、回退 type，区分参数级与端点级等
+    任务来源。跨 channel 任务共存是刻意的（可能重复执行，残余重复由
+    finding 层去重兜底）；已知的遗留错位：key_from_finding 侧 finding
+    dict 无 source/type 语义 channel 字段（取 ""），与带 channel 任务的
+    bandit 键差一个尾段——与旧代码多引擎 bundle 下 finding 非首引擎时
+    键错位同类，修复需主线给 finding 盖 channel 戳，超出本文件。
     """
     if not isinstance(task_data, dict):
         return ""
     param = task_data.get("param") or ""
     engines = task_data.get("engines")
     engine = engines[0] if isinstance(engines, list) and engines else (task_data.get("engine") or "")
+    channel = str(task_data.get("source") or task_data.get("type") or "")
     if v2:
         tech = task_data.get("tech") or task_data.get("tech_stack") or ""
         if isinstance(tech, (list, tuple)):
             tech = tech[0] if tech else ""
         return bandit_key_v2(tech=str(tech or ""), param=param, engine=engine,
-                             family=str(task_data.get("payload_family") or ""))
+                             family=str(task_data.get("payload_family") or ""),
+                             channel=channel)
     target = task_data.get("target") or task_data.get("url") or ""
-    return bandit_key(target=target, param=param, engine=engine)
+    return bandit_key(target=target, param=param, engine=engine, channel=channel)
 
 
 def key_from_finding(finding: dict) -> str:

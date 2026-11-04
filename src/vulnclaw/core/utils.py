@@ -1910,13 +1910,29 @@ def note_target_success(url: str) -> None:
 # ------------------------------------------------------------
 _HTTP_REQ_COUNT: Dict[str, int] = {}
 
+# ------------------------------------------------------------
+# 核心攻击引擎保底池（2026-11-04，A3/Wave2）：常规预算耗尽后仍为核心引擎保留
+# 最后份额（档位预算的 _BUDGET_FLOOR_RATIO），保底池也耗尽才真正拦截。
+# 事故：Altoro 实测弱口令真值线（/login 等，admin/admin）被「预算耗尽」拦一次
+# 没打出去 ⇒ 检出率虚低。硬边界：显式静态封顶（explicit>0）下保底**禁用**
+# ——静态值是用户意图的绝对上限，保底池绝不突破硬上限；仅在纯自动分档模式
+# （auto 开且 explicit<=0）生效。名单窄：只含直接打漏洞的引擎。
+# ------------------------------------------------------------
+_CORE_ATTACK_ENGINES = frozenset({
+    "sqli", "xss", "cmdi", "weak_credential", "idor", "log4shell", "deserialization",
+})
+_BUDGET_FLOOR_RATIO = 0.12  # 保底份额 = 档位预算的 12%（10-15% 中位）
+_HTTP_FLOOR_COUNT: Dict[str, int] = {}  # host -> 保底份额已消耗数
+
 
 def reset_http_budget(host: str = "") -> None:
     """重置请求预算计数（切换扫描目标时调用）。host 为空则全清。"""
     if host:
         _HTTP_REQ_COUNT.pop(_target_host(host), None)
+        _HTTP_FLOOR_COUNT.pop(_target_host(host), None)
     else:
         _HTTP_REQ_COUNT.clear()
+        _HTTP_FLOOR_COUNT.clear()
 
 
 def _count_http_request(url: str) -> None:
@@ -1956,8 +1972,31 @@ def _budget_host_exempt(url: str) -> bool:
         return False
 
 
-def http_budget_exhausted(url: str) -> bool:
-    """该 host 是否已用尽单目标请求预算（0/负 = 不限制）。"""
+def _budget_floor_applies(url: str) -> bool:
+    """保底池是否适用（纯自动分档模式：auto 开且无静态硬上限）。
+
+    显式静态封顶（explicit > 0）下保底禁用：静态值是用户意图的绝对上限，
+    保底池绝不突破硬上限。
+    """
+    try:
+        if int(settings.http_max_requests_per_target or 0) > 0:
+            return False
+        return bool(settings.http_budget_auto_enabled)
+    except Exception:  # noqa: BLE001 - 读配置失败 ⇒ 保底不适用（保守）
+        return False
+
+
+def _budget_floor_limit(budget: int) -> int:
+    """保底份额大小：档位预算的 12%，至少 1 次请求。"""
+    return max(1, int(round(budget * _BUDGET_FLOOR_RATIO)))
+
+
+def http_budget_exhausted(url: str, engine: str = "") -> bool:
+    """该 host 是否已用尽单目标请求预算（0/负 = 不限制）。
+
+    engine 为核心攻击引擎且保底池适用时：常规耗尽后仍放行，直到保底份额
+    （_budget_floor_limit）也消耗完毕。其余情形与既有语义完全一致。
+    """
     if _budget_host_exempt(url):
         return False
     budget = effective_http_budget(url)
@@ -1966,7 +2005,15 @@ def http_budget_exhausted(url: str) -> bool:
     host = _target_host(url)
     if not host:
         return False
-    return _HTTP_REQ_COUNT.get(host, 0) >= budget
+    if _HTTP_REQ_COUNT.get(host, 0) >= budget:
+        if (
+            str(engine or "").strip().lower() in _CORE_ATTACK_ENGINES
+            and _budget_floor_applies(url)
+            and _HTTP_FLOOR_COUNT.get(host, 0) < _budget_floor_limit(budget)
+        ):
+            return False  # 保底池尚有份额 ⇒ 核心引擎放行
+        return True
+    return False
 
 
 # ------------------------------------------------------------
@@ -2962,6 +3009,10 @@ async def _http_request(
     # observation is incomplete, and baseline_comparison ends up empty -- exactly the
     # 436/436 gap. Only evidence paths pass no_dedup; ordinary scanning is unchanged.
     _no_dedup = bool(kwargs.pop('no_dedup', False))
+    # 2026-11-04：引擎标识由本层消费（绝不外发 aiohttp——TypeError 同型事故防线，
+    # 与 no_dedup/_inv_nonce 同族）。用于预算保底池：核心引擎常规预算耗尽后仍可
+    # 消耗保底份额（见 _CORE_ATTACK_ENGINES / http_budget_exhausted）。
+    _engine = str(kwargs.pop('engine', '') or '')
     # 2026-10-31 P0：`_` 前缀 kwargs 是**编排层伪参数**，不是 aiohttp 参数。
     # 现场证据：business_logic_engine.py:363 每一腿都塞 `_inv_nonce=uuid4().hex`
     # 用于绕 core/scanner.py 的响应缓存（缓存 key 在 scanner 侧已算完，此处不再需要），
@@ -2982,13 +3033,36 @@ async def _http_request(
     if http_breaker_tripped(url):
         return 0, "[REQUEST-BREAKER] %s 熔断冷却中，跳过（剩余 %.0fs）" % (
             _target_host(url), http_breaker_remaining(url)), {}
-    if http_budget_exhausted(url):
+    if http_budget_exhausted(url, _engine):
         # 2026-10-22 文案 bug 修复：原打印静态 settings 值（默认 0 ⇒ "上限 0"），
         # 而实际生效的是 effective_http_budget（自动分档 300~80000）。
         # 哨兵文本会被引擎当响应体做证据，报错值 = 误导复核者、也会掩盖真实预算口径。
         return 0, "[REQUEST-BUDGET] %s 已达单目标请求预算上限 %d，跳过" % (
             _target_host(url), int(effective_http_budget(url))), {}
+    # 保底记账判定必须在常规计数**之前**：「常规已满」是本次放行前的状态（放
+    # 在 _count_http_request 之后会把填满预算的最后一个常规请求错记成保底消耗
+    # ⇒ 保底池被常规偷走一格，2026-11-04 E2E 实测抓出，纯查询单测盖不住）。
+    _floor_pass = False
+    _floor_host = ""
+    if (
+        _engine.strip().lower() in _CORE_ATTACK_ENGINES
+        and not _budget_host_exempt(url)
+        and _budget_floor_applies(url)
+    ):
+        try:
+            _floor_budget = effective_http_budget(url)
+            _floor_host = _target_host(url)
+            if (
+                _floor_budget > 0
+                and _floor_host
+                and _HTTP_REQ_COUNT.get(_floor_host, 0) >= _floor_budget
+            ):
+                _floor_pass = True  # 本次放行走的是保底份额 ⇒ 计数后扣减
+        except Exception:  # noqa: BLE001 - 保底记账失败绝不影响主流程
+            _floor_pass = False
     _count_http_request(url)
+    if _floor_pass and _floor_host:
+        _HTTP_FLOOR_COUNT[_floor_host] = _HTTP_FLOOR_COUNT.get(_floor_host, 0) + 1
 
     # 2026-10-22：本机回环豁免（FN3 主因之一）。全局 2 rps 与 per-engine 76.5s 预算
     # 不相容：单引擎 ~33 请求、5 worker 并发时排队累计 790.68s，直接吃光 deadline。

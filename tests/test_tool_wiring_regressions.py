@@ -1012,8 +1012,12 @@ _DEVTOOL_ALLOWLIST = {
     # 而这三态区分正是它判定的全部依据 ⇒ 必须是真子进程。
     # 属 gen_lockfile.py / bench_update.py 同类的「机制型直连」。
     "predicate_mutation.py": "判据级变异器（逐候选改一处判据、跑 kill 测试判存活）",
+    # ---- 发布门禁（2026-11-04 A11）----
+    # 判据⑤要读 `git status --porcelain` 的真实输出，无法用进程内 API 替代；
+    # 与 gen_lockfile.py / predicate_mutation.py 同类的「机制型直连」。
+    "release_gate.py": "发布门禁（判据⑤须真跑 git status --porcelain 读工作树）",
 }
-_SCRIPTS_SUBPROCESS_BASELINE = 35   # 真实工具脚本（实测 35，余量 0；2026-11-03 predicate_mutation.py 登记进豁免清单后计数回落至 35，基线维持 35）
+_SCRIPTS_SUBPROCESS_BASELINE = 35   # 真实工具脚本（实测 35，余量 0；2026-11-04 release_gate.py 登记进豁免清单后计数回落至 35，基线维持 35）
 
 
 def test_direct_subprocess_calls_do_not_grow():

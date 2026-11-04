@@ -306,21 +306,45 @@ async def _recon(self):
         logger.info(f"   🕷️ [同源爬虫] 返回端点数: {len(_crawled or {})}")
         if not _crawled:
             # 防御：真扫环境下曾出现"共享会话返回空但独立会话正常"的场景
-            # （检出率排查 2026-09-06）。空结果时用裸会话重试一次，绕过共享会话的状态干扰。
-            logger.warning("   🕷️ [同源爬虫] 首次返回空——使用独立裸会话重试一次")
-            try:
-                import aiohttp as _aio
-                async with _aio.ClientSession() as _bare:
-                    _crawled = await crawl_same_origin(
-                        self.target, session=_bare, max_depth=2, max_urls=80, render=False,
-                        crawl_hash_routing=settings.crawl_hash_routing,
-                        crawl_websocket=settings.crawl_websocket,
-                        ws_endpoints=_ws,
-                        crawled_by_us=_crawl_registry(self),
+            # （检出率排查 2026-09-06）。空结果时用裸会话多轮重试（每轮新建独立
+            # 裸会话，带退避 2s→5s，共 3 次尝试），绕过共享会话的状态干扰；
+            # 单次重试曾撞上瞬时网络窗口超时（2026-11-04 复扫 Timeout after 10s，
+            # 同时刻宿主直连与 async_get 12 连发全成功）⇒ 升级为带退避的多轮重试。
+            _retry_waits = (2, 5)
+            for _attempt, _wait in enumerate((0,) + _retry_waits, start=1):
+                if _wait:
+                    logger.warning(
+                        f"   🕷️ [同源爬虫] 第 {_attempt} 次尝试前等待 {_wait}s 后重试"
                     )
-                logger.info(f"   🕷️ [同源爬虫] 裸会话重试返回端点数: {len(_crawled or {})}")
-            except Exception as _re:  # noqa: BLE001
-                logger.warning(f"   🕷️ [同源爬虫] 裸会话重试失败: {_re}")
+                    await asyncio.sleep(_wait)
+                try:
+                    import aiohttp as _aio
+                    async with _aio.ClientSession(
+                        timeout=_aio.ClientTimeout(total=30)
+                    ) as _bare:
+                        _crawled = await crawl_same_origin(
+                            self.target, session=_bare, max_depth=2, max_urls=80,
+                            render=False,
+                            crawl_hash_routing=settings.crawl_hash_routing,
+                            crawl_websocket=settings.crawl_websocket,
+                            ws_endpoints=_ws,
+                            crawled_by_us=_crawl_registry(self),
+                        )
+                    logger.info(
+                        f"   🕷️ [同源爬虫] 第 {_attempt} 次裸会话重试返回端点数: "
+                        f"{len(_crawled or {})}"
+                    )
+                    if _crawled:
+                        break
+                except Exception as _re:  # noqa: BLE001
+                    logger.warning(
+                        f"   🕷️ [同源爬虫] 第 {_attempt} 次裸会话重试失败: {_re}"
+                    )
+            if not _crawled:
+                logger.warning(
+                    "   🕷️ [同源爬虫] 3 次裸会话重试全部失败——放弃重试，"
+                    "保留告警链路"
+                )
         if _crawled:
             # D5: URL 价值排序——带参数/API/敏感路径的端点优先进入扫描队列
             def _rank(u: str) -> int:

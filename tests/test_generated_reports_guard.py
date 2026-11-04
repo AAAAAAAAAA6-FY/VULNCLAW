@@ -211,6 +211,10 @@ _HANDWRITTEN = frozenset({
     # 2026-10-26 补登记：lead 的 run-to-run 波动实验报告（3+3+3 轮三组对照 + bandit 修复）
     # —— 入库后没登记会让本守卫红（实测）。
     "RUN_TO_RUN_VARIANCE.md",
+    # 2026-11-04 补登记：三份 11 月初分析报告（人写/快照混合，非一条命令可再生）
+    "ENGINE_PROVENANCE_AUDIT.md",          # 只读审计报告（106 条行号复核，无生成脚本）
+    "PREDICATE_COVERAGE.md",               # predicate_coverage.py 产物，但带生成时间戳+指定引擎参数
+    "PREDICATE_MUTATION.md",               # 渲染脚本产 + tmp 脚本注入分析，无法单命令再生
 })
 # ⚠️ 2026-10-11 文档整理：原在此处的 4 个条目
 #   FIXTURE_HEALTH_1.md / _2.md / _3.md / FIXTURE_HEALTH_TPL.md 已删除。

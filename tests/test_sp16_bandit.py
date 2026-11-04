@@ -51,7 +51,8 @@ def test_no_sample_returns_base():
 
 def test_key_from_task_bundle_uses_first_engine():
     td = {"type": "engine_bundle", "target": "http://t/x", "param": "id", "engines": ["xss", "sqli"]}
-    assert key_from_task(td) == bandit_key("http://t/x", "id", "xss")
+    # A5 channel 维度：type 作为 channel 末段（source 优先、回退 type）。
+    assert key_from_task(td) == bandit_key("http://t/x", "id", "xss", "engine_bundle")
 
 
 def test_key_from_task_single_engine():

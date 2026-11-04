@@ -62,7 +62,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 ENV_FLAG = "RUN_NEGATIVE_CONTROLS"
 
 #: 注册表少于这个数就说明有人在删 case（而不是"没有缺陷了"）
-MIN_CASES = 42
+MIN_CASES = 46
 
 
 # ============================================================
@@ -564,6 +564,43 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
         "broken": "    if not manifest or not manifest.get('clues'):  # NEGATIVE CONTROL\n        cov = _coverage_evidence(enhanced_report)  # NEGATIVE CONTROL\n",
         "guard": "tests/test_coverage_gap_disclosure_guard.py::test_call_site_args_are_in_scope",
         "why": "在 render_review_section(report_data) 里把实参写成 enhanced_report（那是 render_html 的形参）⇒ NameError。与 2026-11-04 那次方向相反但同类：名字跨作用域拿错。",
+    },
+    {
+        "id": 'crawler_single_retry_regression',
+        "target": 'src/vulnclaw/ai/v100/phases/phases_recon.py',
+        "needle": '            for _attempt, _wait in enumerate((0,) + _retry_waits, start=1):\n',
+        "broken": '            for _attempt, _wait in enumerate((0,), start=1):  # NEGATIVE CONTROL: 退回单次重试\n',
+        "guard": 'tests/test_crawler_retry_guard.py::test_retry_count_is_three',
+        "why": '退回单次裸会话重试后，瞬时网络窗口超时（2026-11-04 Altoro 实测第 1 次重试 Timeout、第 3 次才拿到 35 端点）会直接把端点池留成 0，真值全部漏报。',
+    },
+    {
+        "id": 'dedup_ignores_channel',
+        "target": 'src/vulnclaw/ai/v100/bandit.py',
+        "needle": '    channel = str(task_data.get("source") or task_data.get("type") or "")\n',
+        "broken": '    channel = ""  # NEGATIVE CONTROL: 忽略 channel 维度\n',
+        "guard": 'tests/test_dedup_channel_guard.py::test_channel_differs_on_source',
+        "why": 'key_from_task 不含 channel 时，参数级与端点级任务共享 (target,param,engines[0]) 就互相静默吞噬、先入队者胜；实测曾让端点级 bundle 全灭（taskgen 8 红）。',
+    },
+    {
+        "id": 'budget_floor_removed',
+        "target": 'src/vulnclaw/core/utils.py',
+        "needle": '    if _HTTP_REQ_COUNT.get(host, 0) >= budget:\n        if (\n            str(engine or "").strip().lower() in _CORE_ATTACK_ENGINES\n            and _budget_floor_applies(url)\n            and _HTTP_FLOOR_COUNT.get(host, 0) < _budget_floor_limit(budget)\n        ):\n            return False  # 保底池尚有份额 ⇒ 核心引擎放行\n        return True\n    return False\n',
+        "broken": '    if _HTTP_REQ_COUNT.get(host, 0) >= budget:  # NEGATIVE CONTROL: 去掉保底池\n        return True\n    return False\n',
+        "guard": 'tests/test_budget_floor_guard.py::test_core_engine_passes_when_regular_budget_exhausted',
+        "why": '去掉保底池后常规预算一耗尽就全拦，核心引擎（sqli/xss/cmdi/weak_credential/idor/log4shell/deserialization）在预算 2000 的 fast 档尾部直接 ran=0。',
+    },
+    {
+        "id": 'crawler_failure_recorded_as_page',
+        "target": 'src/vulnclaw/modules/recon.py',
+        "needle": '        if not status or status <= 0:\n',
+        "broken": '        if status is None:  # NEGATIVE CONTROL: 传输失败被当成空页面\n',
+        "guard": 'tests/test_crawler_fetch_failure_guard.py::test_transport_failure_is_not_recorded_as_page',
+        "why": (
+            '退回旧判据后 `async_get` 的 `(0, "[REQUEST-FAILED] …", {})` 会被'
+            '当成「抓到一张没链接的页面」登记进 results ⇒ 端点池塌成种子自己，'
+            '且 `_fetch_failed` 不再递增、告警消失（实测 testasp 23 端点塌成 1、'
+            '参数 21 塌成 0，日志里却看不出来）。'
+        ),
     },
 )
 
