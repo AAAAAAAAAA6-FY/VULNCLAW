@@ -1,24 +1,34 @@
 # VULNCLAW 项目统一记录
 
-> 唯一项目状态记录入口。最后整理：2026-09-13。
+> 唯一项目状态记录入口。最后整理：2026-11-01。
 > 其他 AI 先读本文，再读代码、测试和正式用户文档。
 
 ## 1. 当前事实
 
+> 本表口径随代码变动刷新（2026-11-01 重取权威数）。2026-09-13 那版的数字
+> （引擎 80/82、fixture 28 例、测试函数 1755、未提及引擎 39）已全部过期，
+> 下表为重取后的真值。
+
 | 项目 | 当前值 | 事实来源 |
 |---|---:|---|
-| 静态引擎定义 | 80 | `scripts/engine_registry_check.py` |
-| 运行时发现 | 82 | `scanner.get_engine_inventory()` |
-| 运行时启用 | 80 | `src/vulnclaw/core/scanner.py` |
-| 抽象类 | 2 | 运行时健康检查 |
+| 静态引擎定义 | 96 | `scripts/engine_registry_check.py` |
+| 运行时发现 | 97 | `scanner.get_engine_inventory()` |
+| 运行时启用 | 96 | `src/vulnclaw/core/scanner.py` |
+| 抽象类 | 1 | 运行时健康检查（`_ProbeEngine`） |
 | 普通加载失败 | 0 | 运行时健康检查 |
-| 离线 fixture | 28 | `tests/fixtures/benchmark_baseline.json` |
-| fixture TP/FN/FP/TN | 15/0/0/13 | `tests/fixtures/benchmark_baseline.json` |
-| fixture 检出率/误报率 | 1.0/0.0 | `scripts/benchmark.py` |
-| fixture evidence rate | 约 0.54 | `scripts/benchmark.py` |
+| 离线 fixture | 579 | `tests/fixtures/benchmark_baseline.json` |
+| fixture TP/FN/FP/TN | 365/25/0/189 | `tests/fixtures/benchmark_baseline.json` |
+| fixture 检出率/误报率 | 0.936/0.0 | `scripts/benchmark.py` |
+| fixture evidence rate | 0.630 | `scripts/benchmark.py` |
 | fixture reproduction rate | 0 | fixture 无 OOB/exploit 信号；统计已接五档规范字段（G4） |
-| 测试函数 | 1755 | `scripts/test_coverage_audit.py` |
-| 未被测试文件提及的引擎 | 39 | 最近一次覆盖审计快照 |
+| 测试函数 | 6211 | `scripts/test_coverage_audit.py` |
+| 未被测试文件提及的引擎 | 0 | 最近一次覆盖审计快照（`docs/reports/TEST_GAP.md`） |
+
+补充口径：
+- 运行时「发现 97 / 启用 96」差 1 个是抽象基类 `_ProbeEngine`（`scanner.get_engine_inventory()` 的 `abstract` 列表），不是加载失败。
+- fixture 检出率 0.936 = 365/(365+25)；误报率 0（FP=0）。按引擎看 FN 集中在 9 个引擎（`dns_rebinding`/`dns_security`/`http2_ws`/`idor_dual_session`/`metamorphic`/`sequence_chain`/`stored_tracker`/`symbolic_logic`/`tls_security` detect_rate=0.0），另有 `request_smuggling`/`xpath_injection` detect_rate=50.0。
+- fixture 正反例 YAML 共 88 个，位于 `tests/fixtures/engines/`。
+- CI 门禁口径：`.github/workflows/ci.yml` L82-90 D7.4（`benchmark.py --mode eval --min-recall 0.8 --min-precision 0.7`）、L92-97 G.1（`benchmark.py --min-detection-rate 0.8 --max-false-rate 0.2 --strict-evidence`）、L108- fixture health gate；nightly 工作流 L241/L269 同样跑 G.1。
 
 fixture 覆盖：反序列化、SSRF、暴露面、GraphQL/API Security、JWT、XXE、IDOR 候选、XSS、LFI、文件上传、SSTI、NoSQL。
 
@@ -39,10 +49,113 @@ fixture 覆盖：反序列化、SSRF、暴露面、GraphQL/API Security、JWT、
 - `.github/workflows/ci.yml` 已接入 eval 与 fixture 两类门禁。
 - 最近完整 pytest 已通过；benchmark 定向回归 22 passed。
 
+### 2026-11-01：nuclei「退出码 0 ≠ 扫完无漏洞」五处独立 bug 收口
+
+同一症状（单端点 nuclei 恒超时，报告里「超时」与「无漏洞」长得一样）下查出**五个互不相同**的
+根因，逐个修完后单端点 398.7s → **18.6s**（在 120s cap 内），且「0 命中」不再可能与
+「根本没跑完」混为一谈：
+
+1. `.env` 里 `NUCLEI_RATE_LIMIT=5` 覆盖 settings 默认值（改 settings 不改 `.env` 等于没改）。
+2. 限流是最强瓶颈：`-rl 5` ⇒ RPS 恒 6~7；`-rl 150 -c 100` ⇒ RPS 206。
+3. 协议子目录 8 个全挂 ⇒ RPS 26；改为按目标 scheme 选 ⇒ 只挂 http。
+4. `http/cves` 4320 条模板独占 91% 时间 ⇒ 默认移出同步路径，CVE 走 `-id` 定向复扫。
+5. nuclei 默认 `-mhe 30`：攒够 30 个 host error 就跳过整台主机并 exit 0 ⇒ 静默丢 95% 覆盖；
+   改传 `-nmhe`。
+
+平台侧新增可观测性：`tool_usage.jsonl` 落 `coverage_percent/requests/request_total/request_errors/
+matched/templates_loaded/coverage_verdict`（`complete`/`partial`/`unreachable`/`unknown`），
+判「不可达」看 `errors >= requests`（死目标 percent 也是 100），判「没跑完」看 `percent < 90`，
+两者都落降级事件而不是假 success。
+
+事故档案（5 篇 + 1 篇归档）：
+`docs/records/incidents/2026-10-31-nuclei-rate-limit-starves-scan.md`、
+`2026-10-31-nuclei-protocol-dirs-collapse-rps.md`、
+`2026-11-01-nuclei-max-host-error-aborts-scan.md`、
+`2026-11-01-nuclei-cves-subdir-dominates-runtime.md`、
+`2026-11-01-nuclei-coverage-collapse-looks-like-success.md`、
+`2026-11-01-archive-null-report-member.md`。
+
+### 2026-11-01：真实站点误报首测 —— HostHeaderEngine 把 CDN 错误页回显当成 Host 头反射
+
+此前所有 FP 结论都来自离线 fixture，而 fixture 的 mock **忽略请求头、按 URL 子串返回固定 body**，
+「真实站点零误报」从未实测。首次对真实不可控目标（`http://example.com`，IANA 保留示例域、静态页）
+跑引擎线评测，得到 `命中 1 条` —— 即 1 条真实 FP。
+
+归因（逐引擎复刻 `check()`/`scan()` 两条路径 + 给 `HostHeaderEngine.async_get` 打补丁记录 45 次探针）：
+目标位于 Cloudflare 之后，非法 Host 一律返回 **409/403/530 边缘错误页**，而错误页正文**回显了注入的
+Host 名**；`_is_host_reflected()` 只做纯子串匹配 ⇒ 判 High「Host 头反射」。同一批响应头
+`private, max-age=0, no-store, no-cache, must-revalidate` 含 `max-age` ⇒ 旧判据
+`'max-age' in cc` 又判一条 Medium「缓存投毒（潜在）」。
+
+四处修法（`src/vulnclaw/engines/http_engines.py`）：
+
+1. 新增 `_looks_like_upstream_error_page(status, text)`：状态码 ≥500、正文含
+   `origin dns error`/`cf-ray`/`bad request syntax`/`invalid host header` 等边缘错误页特征、
+   或 `≥400 且含 cloudflare` ⇒ 不作为应用层证据（文本层面「应用反射」与「CDN 回显」不可区分，
+   只能叠加状态码档位）。
+2. 新增 `_is_shared_cacheable(cache_control)`：`no-store`/`private`/`must-revalidate`/`no-cache`
+   一票否决，`max-age`/`s-maxage` 必须 **>0**（`max-age=0` 语义是立即过期）。
+3. 换 Host 头的全部探针（反射/缓存投毒/密码重置/vhost/单恶意 Host）补 `no_dedup=True` ——
+   请求级去重键不含变异的头，探针会被回放成基线响应，制造"稳定复现"的假漏洞
+   （实测 30 条 vhost finding 的 `content_length` 全是默认页的 577）。
+4. `_probe_virtual_hosts` 先取不带注入 Host 的基线，正文与基线同文即跳过（兜底页 ≠ 发现的虚拟主机）。
+
+同时修掉两处口径矛盾：`scripts/eval_prf.py::_strong_hit()` 的 type 保底档让 `severity: Info` 的
+「虚拟主机发现」也算强命中（与同函数「Info 不算命中」自相矛盾）⇒ 改为显式 severity 优先；
+`scripts/benchmark.py` 完全不认 `requires_danger_level`，把 `fixture_health_check` 记作
+`GATED`「不判好坏」的 `llm_agent_injection::kb_unauth_write_accepted` 算成 FN（`write_level_not_allowed`
+是**正确行为**）⇒ benchmark 复用同一入口 `core.tool_registry.is_danger_allowed`，新增 `SKIP` 口径。
+
+复测：同命令 **`命中 0 条`**（1 → 0）；耗时 225.4s → 862.6s（去重关闭后真发请求）。
+`benchmark.py --save`：`368 TP / 25 FN / 0 FP / 189 TN / 1 SKIP`、`FIXTURE_DETECTION_RATE=0.9364`；
+`fixture_health_check.py`：`FIXTURE_CASES=583 BAD=0 GATED=1`（两脚本口径已一致）。
+新增两条 FP 回归守卫（`tests/test_engine_adversarial.py`：上游错误页回显 Host / `no-store` 响应头）。
+
+未验证项如实标注：本机连不上境外 interactsh ⇒ **OOB 类检出能力无法在真实目标上验证**；
+仅测 1 个真实目标，「零误报」不构成对所有真实站点的泛化结论。
+事故档案：`docs/records/incidents/2026-11-01-host-header-engine-cdn-error-page-false-positive.md`。
+
+### 2026-11-01：三条口径收口 —— 缓存判据 4→1、qps 断言改口径、事故档案登记守卫
+
+**1. 可缓存判据从 4 处合并成 1 个入口。** 同一份 `Cache-Control` 此前被四处各自判：
+`HostHeaderEngine._test_cache_poisoning`、`CachePoisoningEngine._analyze_cache_headers`、
+`CachePoisoningEngine._test_cache_key_pollution`（`src/vulnclaw/engines/http_engines.py`）、
+`WebCacheDeceptionEngine._cache_evidence`（`src/vulnclaw/engines/http_advanced_engines.py:237`）。
+其中 WebCacheDeception 的旧判据**漏了 `private`/`must-revalidate`** ⇒ 同一个响应头在两个引擎上
+给出相反结论（一个报"可缓存"、一个报"不可缓存"）。现统一为模块级
+`is_shared_cacheable(cache_control)`：`no-store`/`private`/`must-revalidate`/`no-cache` 一票否决，
+`max-age`/`s-maxage` 必须 >0；四处全部改调用，真值表 14 例固化在
+`tests/test_engine_adversarial.py::test_is_shared_cacheable_truth_table`。
+另加 `test_shared_cacheable_single_entry_point` —— **用 AST** 扫 `src/vulnclaw/**/*.py` 抓
+`"max-age" in x` 这类复辟判据。用正则版本连败两次（`re.PatternError: global flags not at the start`；
+即便 `compile()+IGNORECASE` 仍把 `http_engines.py:36` 的 **docstring 旧写法**和 `:1714` 的合法合取
+判成违规）⇒ 教训：**"禁止复辟"类守卫必须 AST 判定，正则会把文档里的旧写法当实现**。
+
+**2. qps 逐区间断言是抖动型 flake。** 全量跑到
+`tests/test_target_capacity_probe.py::TestSetQps::test_set_qps_only_affects_target_model_bucket` 红：
+`AssertionError: qps=8 未按严格间隔节流: [0.0, 0.1234, 0.0938]`。根因不是限流失效，而是断言口径错：
+`AdaptiveRateLimiter.acquire()` 是**锁内预约槽位 + 锁外睡眠**（`ai/v100/rate_limiter.py:56-130`），
+返回值是"本次 sleep 量"，某次超调后下一槽位链会**追赶**而变短；累计 0.2172s / 2 区间 = 0.1086
+已达标，只有单区间短 6ms。改为量**真实发送时刻**（`stamps.append(time.monotonic())` 后
+`sent = stamp + slept`）再算间隔（阈值 `need * 0.9`）。
+⚠️ 首版改成"在 acquire 被调用时刻打点"是错的（gap 只有 2–17ms，8/8 全红）——
+sleep 在锁外，发送时刻 = 调用时刻 + 返回值。**deadline 追赶式限流器只能量发送时刻。**
+负向对照（`_max_wait_time = 0.0` 即不节流）断言稳定变红 ⇒ 不是空过。
+
+**3. 事故档案登记守卫补位。** `docs/records/incidents/INDEX.md` 正文要求"新增事故记录…并在下表登记"，
+但 2026-10-31/2026-11-01 的 **7 篇档案全部未登记**（`Select-String` 零命中）⇒ 补齐表行后新增
+`tests/test_memory_hygiene.py::test_incident_records_are_registered_in_index`（每个 `incidents/*.md`
+必须出现在 INDEX；带 `len(files) >= 50` 反向对照防 glob 失效空过）与
+`test_incident_index_has_no_dead_links`（改名后残留空指针）。负向对照：造一篇假档案 → 判红；删除 → 复绿。
+现状 120 篇 / 0 未登记 / 0 死链。
+⇒ 顺带记住一条规矩：**动 `tests/` 之后必须重生成 `docs/reports/`**
+（本轮新增测试使 `TEST_GAP.md` 的 `TEST_FUNCS` 6216→6218，不重生成则生成报告守卫必红）。
+
 ### 引擎与覆盖统计
 
 - 静态引擎解析支持多级继承、类型标注和模块常量。
-- 运行时数量统一为 discovered=82、enabled=80、abstract=2、failed=0。
+- 运行时数量：此处原写 discovered=82、enabled=80、abstract=2、failed=0（2026-09-13 口径，已过期）；
+  现以 §1 事实表为准 —— discovered=97、enabled=96、abstract=1（`_ProbeEngine`）、failed=0（2026-11-01 重取）。
 - 已有离线正反例不代表真实互联网泛化能力。
 
 ## 3. 架构摘要

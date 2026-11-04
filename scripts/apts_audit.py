@@ -76,7 +76,7 @@ def load_requirements():
                     + ", last_updated " + str(data.get("last_updated")) + ")"
                 )
                 return reqs, src
-        except Exception:
+        except Exception:  # noqa: BLE001 - [parse_toler] requirements 解析失败即视为无来源
             pass
     try:
         req = urllib.request.Request(REQ_JSON_URL, headers={"User-Agent": "apts-audit"})
@@ -91,7 +91,7 @@ def load_requirements():
             data["requirements"],
             "refetched from " + REQ_JSON_URL + " (version " + str(data.get("version")) + ")",
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - 审计脚本：依赖缺失时给出明确 SystemExit 提示，属有意终止
         raise SystemExit(
             "[apts-audit] requirement list unavailable: cache "
             + str(cache_file)
@@ -643,7 +643,7 @@ spec("APTS-RP-015",
 def main():
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
+    except Exception:  # noqa: BLE001 - [best_effort] stdout 重配编码失败不影响审计输出
         pass
     reqs, req_source = load_requirements()
     results = {}
@@ -701,7 +701,6 @@ def main():
     print("score: %.1f / %d = %.1f%%  (implemented=1.0, partial=0.5, missing=0, n/a excluded)" % (score_num, score_den, total_pct))
     print("report: docs/reports/APTS_AUDIT.md")
 
-    now = _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines = []
     lines.append("# OWASP APTS 静态合规自评报告")
     lines.append("")

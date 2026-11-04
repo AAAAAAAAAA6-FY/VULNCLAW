@@ -70,7 +70,7 @@ def git_rev() -> str:
     try:
         return subprocess.run(["git", "rev-parse", "--short", "HEAD"],
                               cwd=str(ROOT), capture_output=True, text=True).stdout.strip() or "?"
-    except Exception:
+    except Exception:  # noqa: BLE001 - [probe] 取不到凭据返回 '?'（未知）
         return "?"
 
 
@@ -79,7 +79,7 @@ def git_dirty() -> str:
         out = subprocess.run(["git", "status", "--porcelain", "src/", "tests/", "scripts/"],
                              cwd=str(ROOT), capture_output=True, text=True).stdout.strip()
         return "有未提交改动(src/tests/scripts)" if out else "干净"
-    except Exception:
+    except Exception:  # noqa: BLE001 - [probe] 取不到凭据返回 '?'（未知）
         return "?"
 
 

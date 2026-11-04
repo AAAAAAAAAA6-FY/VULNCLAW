@@ -21,7 +21,7 @@
   4. danger_guard 台账 —— 直接读 danger_guard.DANGEROUS_OPS 与 TOOL_DANGER_PROFILES；
   5. 间接闸门站点      —— 有些工具自己不过闸门，而是把活交给下层模块（exploit.verify ->
                           core/exploit_verify.py；verify.gateway -> verification_gateway.py；
-                          burp.* -> ai/tools CLITool；engine.run/code.audit -> tool_registry）。
+                          engine.run/code.audit -> tool_registry）。
                           这些**逐条到目标文件里验证** sentinel 字面存在；验证不到就如实标
                           unverified，绝不写成"已受控"。
 
@@ -65,7 +65,7 @@ CATEGORY_TRAFFIC = "sends_real_traffic"
 #: 判定"会真实发包"的源码记号。这些是处理函数里**真出现过**的调用/字面，不是猜测的名字：
 #: shared_session_lease = 拿共享 HTTP 会话；run_engine = 直调引擎；
 #: ReActAgent / BrowserAIAgent = 自主 agent 循环；aiohttp = 裸 HTTP 客户端；
-#: execute_tool = 交给 ai.tools 的工具层（Burp / 外部二进制）。
+#: execute_tool = 交给 ai.tools 的工具层（外部二进制）。
 _EGRESS_TOKENS: Tuple[str, ...] = (
     "shared_session_lease", "run_engine", "ReActAgent", "BrowserAIAgent",
     "aiohttp", "execute_tool",
@@ -120,7 +120,7 @@ _EGRESS_SITES: Tuple[Tuple[str, str, str, str, str, bool], ...] = (
 #: ⚠️ 为什么必须"锚点体内"而不是"文件里存在"（2026-10-18 实测踩到的假保证）：
 #:   第一版只检查 sentinel 是否在**整个文件**里出现过。ai/tools.py 里
 #:   `guard.require_tool_approval(` 确实存在 —— 但它在 **CLITool.execute**（外部二进制
-#:   那一支）里；而 burp.scan 走的是 **BurpIssuesTool.execute**，那个类**根本没有闸门**。
+#:   那一支）里；而某些工具类的 execute 根本没有闸门。
 #:   于是清单把"没闸门的工具"标成了"受 danger_guard 控制" —— 这是最坏的一类错：
 #:   外部 agent 据此会以为利用行为被拦住了。
 #:   修法：锚定到**真正执行这条工具的那个函数/类**，只在它的体内找 sentinel。
@@ -145,14 +145,9 @@ _INDIRECT_GATES: Tuple[Tuple[str, str, str, str, str, str], ...] = (
     ("verify.gateway", "vulnclaw/core/verification_gateway.py",
      "async def _blind_repro_one", 'guard.require_approval("blind_repro"', "blind_repro",
      "run_gateway"),
-    # Burp 两把 tool 各是独立类，闸门只在 Intruder 的那个类里有；
-    # 拿整个 ai/tools.py 搜 sentinel 会把 BurpIssuesTool 也标成受控（假保证，已修）。
-    ("burp.scan", "vulnclaw/ai/tools.py",
-     "class BurpIssuesTool", "require_tool_approval(", "tool-level(DANGER profiles)",
-     "execute_tool"),
-    ("burp.intruder", "vulnclaw/ai/tools.py",
-     "class BurpIntruderTool", "require_tool_approval(", "tool-level(DANGER profiles)",
-     "execute_tool"),
+    # 2026-10-27：Burp 集成整体移除后，原本挂在这里的 burp.scan / burp.intruder
+    # 两个锚点条目一并删除（BurpIssuesTool / BurpIntruderTool 已不存在，
+    # 留着会让本清单宣告不存在的工具、并因锚点缺失而取不到锚点体）。
     # run_engine / run_code_audit 都**不**经过 tool_registry 的门（实测：体内无 sentinel）。
     # 保留条目是为了让清单显式写"这条路径上没有闸门"，而不是悄悄不写。
     ("engine.run", "vulnclaw/core/scanner.py",

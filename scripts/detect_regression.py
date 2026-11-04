@@ -58,7 +58,7 @@ def _import_expected(target):
         if local_lab.EXPECTED_FINDINGS.get("target") == target:
             return local_lab.EXPECTED_FINDINGS
         return None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - [probe] 读 local_lab 阈值失败已记日志，用默认
         _log(f'无法导入 local_lab 真值表（仅做误报统计）: {e}')
         return None
 
@@ -69,7 +69,7 @@ def _ensure_lab(target):
             if r.status == 200:
                 _log(f'靶机已存活: {target}')
                 return True
-    except Exception:
+    except Exception:  # noqa: BLE001 - [probe] 探活失败本身就是『不可用』这一结论
         pass
     if target != DEFAULT_TARGET:
         _log(f'靶机 {target} 未存活且非 local_lab，跳过自动拉起')
@@ -87,9 +87,9 @@ def _ensure_lab(target):
                     if r.status == 200:
                         _log("local_lab 已就绪")
                         return True
-            except Exception:
+            except Exception:  # noqa: BLE001 - [probe] 单次探活失败继续重试
                 continue
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - [probe] local_lab 起不来已记日志，继续
         _log(f'拉起 local_lab 失败: {e}')
         return False
     return False
@@ -168,6 +168,13 @@ def _latest_report(expected_target: str = ""):
                             with zf.open(i) as src:
                                 _d = json.loads(src.read().decode("utf-8", "ignore"))
                         except Exception:  # noqa: BLE001 - 单份坏档不阻断
+                            continue
+                        # 见 docs/records/incidents/2026-11-01-archive-null-report-member.md
+                        # 归档里实测有 1/460 份成员内容是 JSON `null`（写入时被截断/清空），
+                        # 原实现直接 `_d.get(...)` ⇒ AttributeError: 'NoneType' object
+                        # has no attribute 'get'，把整条归档兜底链路打断，最终表现为
+                        # `--no-scan --config-hash` 拿不到任何输出（评测指纹为空）。
+                        if not isinstance(_d, dict):
                             continue
                         got = str(_d.get("target") or "").rstrip("/").lower()
                         if got == _want:
@@ -281,7 +288,7 @@ def _tier_engines(name_override=None):
         sys.path.insert(0, os.path.join(ROOT, "src"))
         from vulnclaw.core.scan_profiles import get_profile
         return set(get_profile(name).engines) or None
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - [probe] 单档定位失败已记日志，继续下一档
         _log(f'档位 {name!r} 解析失败，按不过滤统计: {e}')
         return None
 

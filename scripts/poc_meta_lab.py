@@ -28,6 +28,59 @@ USERS = {
 }
 
 
+# ---------------------------------------------------------------------------
+# 端点级真值（2026-10-31，8791 CI 门禁立项）：与 local_lab.EXPECTED_FINDINGS 同构，
+# 供 eval_prf._load_expected() / --manifest 直读。expect 标签必须是 eval_prf._ALIAS
+# 已登记词或 _KNOWN_UNCOVERED 已登记词（漏登记会被 honesty 门禁拦下）。
+# /api/headers（响应缺安全头）对齐 8090 口径**不进**端点级真值：missing_security_headers
+# 在 too_generic 禁区（任何端点都能命中），安全头缺失只作 orphan 发现不进 Recall 分母。
+# /api/graphql 的内省线**已由 graphql_introspection 声明覆盖**（2026-10-31 实测命中，
+# severity 同步对齐到 Medium）：此前登记的"已知缺口"只反映引擎线事实
+# （GraphQLIntrospectionEngine 是样本型引擎，被 scan_profiles._known_unscheduled 钉死），
+# 与声明线无关 —— 继续按缺口计数等于把能检出的端点剔出 Recall 分母。
+# ---------------------------------------------------------------------------
+EXPECTED_FINDINGS = {
+    "target": "http://127.0.0.1:8791",
+    "endpoints": {
+        "/order/create?price=0.01": {"expect": ["业务逻辑"], "min_severity": "Medium"},
+        "/coupon/claim?coupon_id=C1": {"expect": ["业务逻辑"], "min_severity": "Medium"},
+        "/profile?user_id=1002": {"expect": ["越权", "IDOR"], "min_severity": "High"},
+        "/api/order": {"expect": ["业务逻辑"], "min_severity": "Medium"},
+        "/api/profile/1002": {"expect": ["越权", "IDOR"], "min_severity": "High"},
+        "/api/me": {"expect": ["越权", "IDOR"], "min_severity": "High"},
+        "/search?q=test": {"expect": ["XSS"], "min_severity": "High"},
+        "/search?q='": {"expect": ["SQL注入", "SQLi"], "min_severity": "High"},
+        "/api/cmd?c=id": {"expect": ["命令注入", "cmdi"], "min_severity": "High"},
+        "/api/file?file=/etc/passwd": {"expect": ["路径遍历", "LFI"], "min_severity": "High"},
+        "/api/fetch?url=http://169.254.169.254/": {"expect": ["SSRF"], "min_severity": "High"},
+        "/api/sleep?q=SLEEP(3)": {"expect": ["SQL注入", "SQLi"], "min_severity": "Medium"},
+        "/api/xml?xml=ENTITY": {"expect": ["XXE"], "min_severity": "High"},
+        "/api/tpl?tpl={{7*7}}": {"expect": ["SSTI", "模板注入"], "min_severity": "High"},
+        "/api/header?v=X-Injected:1": {"expect": ["CRLF"], "min_severity": "Medium"},
+        "/api/redirect?url=https://evil.test/": {"expect": ["开放重定向"], "min_severity": "Medium"},
+        "/api/nosql?q=$gt": {"expect": ["nosql"], "min_severity": "High"},
+        "/api/ldap?user=*": {"expect": ["ldap"], "min_severity": "High"},
+        "/api/deser?data=rO0AB": {"expect": ["反序列化", "deserialization"], "min_severity": "High"},
+        "/api/ssi": {"expect": ["SSI"], "min_severity": "High"},
+        "/api/el": {"expect": ["EL"], "min_severity": "High"},
+        "/api/rfi?url=http://evil.test/x": {"expect": ["RFI"], "min_severity": "High"},
+        "/api/dotnet?data=AAEAAAD": {"expect": ["dotnet", ".NET"], "min_severity": "High"},
+        "/api/php?data=O:1:x:0:{}": {"expect": ["php对象注入"], "min_severity": "High"},
+        "/api/pickle?data=gASV": {"expect": ["pickle"], "min_severity": "High"},
+        "/api/graphql?query={__schema{queryType{name}}}": {"expect": ["内省"], "min_severity": "Medium"},
+        "/api/xpath?q='": {"expect": ["xpath"], "min_severity": "High"},
+        "/api/log?msg=jndi:ldap://127.0.0.1:1389/x": {"expect": ["log4shell"], "min_severity": "High"},
+        "/api/cors": {"expect": ["cors"], "min_severity": "Medium"},
+        "/api/host": {"expect": ["host"], "min_severity": "High"},
+    },
+    "negatives": {
+        "/profile_safe?user_id=1002": {"reason": "非属主 403，安全对照"},
+        "/safe/html?q=<script>alert(1)</script>": {"reason": "HTML 转义正确，安全对照"},
+        "/api/safe?c=<script>": {"reason": "纯回显无漏洞特征，安全对照"},
+    },
+}
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 

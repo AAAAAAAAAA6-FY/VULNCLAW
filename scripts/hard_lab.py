@@ -30,6 +30,28 @@ EXPECTED_FINDINGS = {
     "negatives": {
         "/static": "静态资源端点，不应出现在漏洞报告中"
     },
+    # 2026-10-30 归因（8091 复盘）：扫描器对 fast/全档位靶场**结构必出**的宿主环境噪音
+    # （靶场无安全头、Server 版本行、目录枚举 404 探测等），GT 端点级真值无法覆盖——
+    # 它们不是引擎误判，而是"靶场真没有安全头"这类事实性命中。登记于此表示
+    # "已知且接受，不进 FP 统计"。评测侧消费口径：
+    #   · eval_prf.py / detect_regression.py 均按 dict.get 取已知字段，未知字段宽容忽略；
+    #   · mega_lab._send_baseline 合并 hard_lab 字段时用 .get 同样宽容。
+    # 结构：{url_path_or_type_substring: 说明}。归因脚本（attrib_parse 类）按
+    # "finding url 含 path 或 type 含 type_substring" 匹配豁免。
+    "accepted_noise": {
+        "/": "靶场宿主环境噪音：缺 HSTS/CSP/X-Frame-Options/X-Content-Type-Options/Referrer-Policy 等安全头（事实性命中，靶场故意不配），含 安全头/header缺失/评分/probe 类 finding",
+        "Server": "Server 版本行暴露（BaseHTTPRequestHandler 默认头，事实性命中）",
+        "虚拟主机": "vhost 枚举发现 admin.127.0.0.1（DNS 侧事实，非漏洞）",
+        "probe": "目录/路径探测类 404 噪音（侦察事实，非漏洞）",
+        "文件上传端点发现": "路径词触发的侦察级 Info（引擎侧已加 fail-closed 前置判据，2026-10-30 起应不再出现，登记为豁兜底）",
+        # 2026-10-30 ④ 归因：/lfi_bypass 对不含 passwd/win.ini/etc 的 file 值原样
+        # 回显进 <pre>（靶场回显设计使然），xss/local_filter 引擎报的反射在**事实上
+        # 成立**，只是 GT 口径把该端点只认作 LFI。修引擎（忽略 <pre> 反射）属全局
+        # 检测能力退化，否决；修靶场 html.escape 会改动共享 HA 基线，留作根修建议。
+        # 此处按 "type 含 type_substring 且 url 含 url_path" 组合登记豁免：
+        "lfi_bypass|XSS": "file 参数反射回显进 <pre> 触发的 XSS finding（事实性反射，GT 口径外；根修=靶场回显 escape）",
+        "lfi_bypass|敏感信息泄露": "LFI 成功回显 root:x:0:0:root 的重复证据（TP 副产物，避免双计）",
+    },
     "notes": "高难度：WAF 绕过的布尔 SQLi / 纯时间盲注 / 属性注入 XSS / SSRF 地址变形 / JWT 算法绕过等，对引擎启发式与 AI 复验要求高。",
 }
 

@@ -186,7 +186,7 @@ def main() -> int:
                     tomllib.loads(mutated)
                 else:
                     ast.parse(mutated)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - 变异体检脚本：单个变异体异常记为 INVALID，不中断整批
                 results.append((name, desc, "INVALID"))
                 print(f"\n[{name}] {desc}\n  语法错误: {type(e).__name__}: {e}")
                 continue
@@ -220,7 +220,7 @@ def main() -> int:
             mutated = original.replace(old, new, 1)
             try:
                 ast.parse(mutated)
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - 变异体检脚本：单个变异体异常记为 EQ-INVALID，不中断整批
                 results.append((name, desc, "EQ-INVALID"))
                 print(f"\n[{name}] {desc}\n  语法错误: {e}")
                 continue

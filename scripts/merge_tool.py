@@ -68,7 +68,6 @@ MERGE_ACTIONS = [
         "target": "modules/collectors.py",
         "sources": [
             "modules/js_deep_analyzer.py",
-            "modules/burp_plugin_emulator.py",
             "modules/browser_collector.py",
             "modules/api_spec_parser.py",
             "modules/session_scanner.py",
@@ -103,7 +102,6 @@ DELETE_FILES = [
     "modules/port_scan.py",
     "modules/endpoint_collector.py",
     "modules/js_deep_analyzer.py",
-    "modules/burp_plugin_emulator.py",
     "modules/browser_collector.py",
     "modules/api_spec_parser.py",
     "modules/session_scanner.py",
@@ -124,7 +122,6 @@ IMPORT_REPLACEMENTS = [
     (r'from modules\.port_scan import', 'from vulnclaw.modules.recon import'),
     (r'from modules\.endpoint_collector import', 'from vulnclaw.modules.recon import'),
     (r'from modules\.js_deep_analyzer import', 'from vulnclaw.modules.collectors import'),
-    (r'from modules\.burp_plugin_emulator import', 'from vulnclaw.modules.collectors import'),
     (r'from modules\.browser_collector import', 'from vulnclaw.modules.collectors import'),
     (r'from modules\.api_spec_parser import', 'from vulnclaw.modules.collectors import'),
     (r'from modules\.session_scanner import', 'from vulnclaw.modules.collectors import'),

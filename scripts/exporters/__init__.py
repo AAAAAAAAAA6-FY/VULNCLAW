@@ -11,7 +11,7 @@
 刻意不重复任何渲染逻辑。
 
 支持的格式（``--format`` 取值，见 ``EXPORTERS``）：
-    jsonl / vulnclaw_json / csv / sarif / nuclei_jsonl / burp_xml / markdown
+    jsonl / vulnclaw_json / csv / sarif / nuclei_jsonl / markdown
 
 CLI 用法：
     python -m scripts.exporters.cli --format sarif --input report.json --output report.sarif
@@ -41,7 +41,6 @@ _ensure_src_on_path()
 from vulnclaw.core.interop import (  # noqa: E402,F401 - 统一 re-export（薄）
     EXPORTERS,
     export_any,
-    export_burp_xml,
     export_csv,
     export_jsonl,
     export_markdown,
@@ -55,7 +54,6 @@ from vulnclaw.core.interop import (  # noqa: E402,F401 - 统一 re-export（薄�
 __all__ = [
     "EXPORTERS",
     "export_any",
-    "export_burp_xml",
     "export_csv",
     "export_jsonl",
     "export_markdown",

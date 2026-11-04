@@ -30,7 +30,6 @@ CONCURRENCY_POINTS = [
     ("cve_nuclei.sem", 4, 2000),
     ("ai_core._semaphore", 2, 2000),
     ("bundle_engine_semaphore", 2, 2000),
-    ("burp.concurrency(max 16)", 16, 2000),
 ]
 
 PRESCREEN_MAX_TOKENS = 400  # cost_router.pre_screen_candidates max_tokens（实测）

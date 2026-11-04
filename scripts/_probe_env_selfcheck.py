@@ -48,7 +48,6 @@ IMPORT_TO_PKG = {
     "h2": "h2",
     "yarl": "yarl",
     "z3": "z3-solver",
-    "h2": "h2",
     "peft": "peft",
     "msgpack": "msgpack",
     "jinja2": "Jinja2",

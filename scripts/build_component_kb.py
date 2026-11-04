@@ -43,7 +43,28 @@ DEFAULT_OUT = os.path.join(OSV_DIR, "component_kb.json")
 ECOSYSTEMS = ("Maven", "PyPI", "npm", "Go")
 
 
-def _events_to_ranges(affected: Dict[str, Any]) -> List[Dict[str, str]]:
+#: GHSA（GitHub Advisory）用的严重度用词 → 本项目的 severity 词表。
+#  为什么只认 database_specific.severity：OSV 的顶层 `severity` 是 **CVSS 向量串**
+#  （如 "CVSS:3.1/AV:N/AC:H/..."），要落成 Low/Medium/High/Critical 必须先算分，
+#  而 CVSS v3/v4 打分器不在依赖里、自己实现又是一处可能出错的口径。GHSA 记录的
+#  `database_specific.severity` 已经是官方评定过的离散等级，直接采信。
+_SEV_MAP = {
+    "LOW": "Low",
+    "MODERATE": "Medium",   # GHSA 用 MODERATE，本项目用 Medium
+    "MEDIUM": "Medium",
+    "HIGH": "High",
+    "CRITICAL": "Critical",
+}
+
+
+def _advisory_severity(rec: Dict[str, Any]) -> str:
+    """从一条 OSV 记录里取严重度（取不到返回空串，绝不猜）。"""
+    ds = rec.get("database_specific") or {}
+    raw = str(ds.get("severity") or "").strip().upper()
+    return _SEV_MAP.get(raw, "")
+
+
+def _events_to_ranges(affected: Dict[str, Any], sev: str = "") -> List[Dict[str, str]]:
     """把 OSV 的 ranges 展开成若干区间。
 
     只取 SEMVER / ECOSYSTEM 两种区间类型；GIT 区间（commit 粒度）无法用于
@@ -53,6 +74,13 @@ def _events_to_ranges(affected: Dict[str, Any]) -> List[Dict[str, str]]:
       - `fixed: X`         → **开区间**（X 已修复，不含 X）
       - `last_affected: X` → **闭区间**（X 仍受影响，含 X）
     只认 fixed 会把 last_affected 当成"无上界"→ 高版本被误报（实测 aws-sdk 就踩到）。
+
+    `sev`：该公告自身的严重度（`_advisory_severity` 已归一），落进每条的 `sev` 键。
+    为什么区间要带严重度：KB 型签名（maven(KB) 等）一条覆盖整个生态，而
+    `dependency_manifest` 声明级只有**一个** severity —— 报 jackson-databind 反序列化 RCE
+    和报一个 MODERATE 的路径遍历会用同一个数字，前者欠判后者过判。KB 里有数据，
+    就没理由不用（local_lab 实测：/jackson-pom.xml 要 High、/struts-pom.xml 要 Critical，
+    而声明级 Medium 两条全 BELOW）。
     """
     out: List[Dict[str, str]] = []
     for rng in (affected.get("ranges") or []):
@@ -64,13 +92,13 @@ def _events_to_ranges(affected: Dict[str, Any]) -> List[Dict[str, str]]:
                 intro = str(ev["introduced"] or "")
             elif "fixed" in ev:
                 fixed = str(ev["fixed"] or "")
-                out.append({"i": intro, "f": fixed, "la": last_aff, "id": ""})
+                out.append({"i": intro, "f": fixed, "la": last_aff, "id": "", "sev": sev})
             elif "last_affected" in ev:
                 last_aff = str(ev["last_affected"] or "")
-                out.append({"i": intro, "f": "", "la": last_aff, "id": ""})
+                out.append({"i": intro, "f": "", "la": last_aff, "id": "", "sev": sev})
         # 只有 introduced、没有上界（至今未修）→ 也记录（无上界）
         if intro and not fixed and not last_aff and not out:
-            out.append({"i": intro, "f": "", "la": "", "id": ""})
+            out.append({"i": intro, "f": "", "la": "", "id": "", "sev": sev})
     return out
 
 
@@ -97,11 +125,12 @@ def build(eco: str, path: str) -> Dict[str, List[Dict[str, str]]]:
             if rec.get("withdrawn"):
                 continue
             vid = str(rec.get("id") or "")
+            sev = _advisory_severity(rec)
             for aff in (rec.get("affected") or []):
                 pkg = (aff.get("package") or {}).get("name")
                 if not pkg:
                     continue
-                for r in _events_to_ranges(aff):
+                for r in _events_to_ranges(aff, sev):
                     if not (r["i"] or r["f"]):
                         continue
                     r = dict(r)

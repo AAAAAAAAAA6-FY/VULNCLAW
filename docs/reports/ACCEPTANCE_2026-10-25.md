@@ -203,3 +203,38 @@ lint 门禁三道防线全失效也是实锤。已修复项合计消掉 1 个 P0
 
 **未修清单（按 ROI）**：① run_tool 三态接线（结构性，建议下轮做）；
 ② fixture_health_check 超时保护；③ main_async 拆分（数天）。
+
+## 七、未修清单收口（2026-10-26 13:30，本轮 `be12397`…HEAD）
+
+上一节 §六 的三条"未修"与四条体检原文未动项，本轮全部收口。commit 记录见 git log。
+
+| 条目 | 修法 | 验收 |
+|---|---|---|
+| ① run_tool 三态接线 | `tool_registry.py` 成功/失败构造点补挂 `outcome` / `evidence_source`（截断前分类） | `872f749`；`test_run_tool_three_state_behavior.py` 4 passed |
+| ② fixture_health_check 超时保护 | oracle_covered 跳过 + 每 case `asyncio.wait_for` 墙钟闸 + TimeoutError→`gated` | `be12397`；`test_fixture_health_gates.py` 6 passed |
+| ③ main_async 拆分 | **1930 行 → 246 行**，12 个模块级 `_phase_*`，AST 同构逐字迁移 | 子代理交付；`test_scan_runner_phases.py` 36 passed（含 RED×2 轮）；变异测试：删 `absorb_dag_profile` 接线 ⇒ 守卫红 |
+| P0 `scan():648` 三段 extend 裸调 | 每段独立 try，单段失败只丢它自己 | `test_re_static_partial_failure.py` 6 passed；RED：改回裸调 ⇒ 4 failed |
+| P1 降级事件无消费点 | 对账器计数 `tool_degraded` + 报告出「能力降级」清单（实测账本 26 条：nuclei template_scan x22 / cross_check x4） | `test_ledger_event_consumers.py` 7 passed；RED：删登记 ⇒ 2 failed |
+| P1（追加发现）`tool_selected` 未登记 | `KNOWN_EVENTS` + `PROTOCOL_NONE_TASK_EVENTS`（按字段判定，非白名单放行）；I5/I6 从恒 FAIL 转 PASS | 同上；正向+反向（无自述字段仍报警）双测 |
+| P0（体检没报，本轮实测挖出）`safe_request` kwarg 撞车 | 入口 pop `no_retry` / `allow_redirects`（`engines/base.py` 4 调用点此前永远 TypeError ⇒ 4 条公共检测路径静默全哑） | `test_safe_request_kwargs_collision.py` 6 passed；RED：删 pop ⇒ 4 failed，报错原文与生产缺陷同串 |
+| P2 `_ensure_all_engines_reachable` 死代码 | 调用点改调纯函数（排除集显式传入，消除两份真相） | `test_engine_reachability_single_source.py` 5 passed（含 64 组穷举等价） |
+| P2 `_BAD_MARKERS` 中文 Windows | 补 7 条中文失败标记；实测 `text=True` 在 cp936 下解码正确（码点 0x4e0d） | 探针实测：zap `'java' 不是内部或外部命令` → **UNEXECUTABLE**（修前 EXECUTABLE 假阳性） |
+| P2 ysoserial `default_args` 重复 `-jar` | 置空（jar 由包装脚本负责）；实测带 `-jar` 只打 usage、不带才真跑 payload | `tools.yaml` + 探针 EXECUTABLE |
+| P3 `eeaeline`/`skippee`/`cancellee` 文字损坏 | 改回 `deadline` / `skipped`/`cancelled` | grep 零残留 |
+| P3 `mypy` 死配置 | 配置块标注 `STATUS: NOT_ENFORCED`（CI 无调用、venv 无包，实测） | `test_lockfile_promise_is_honest.py` 5 passed |
+| P3 `requirements-lock.txt` 承诺落空 | 新增生成器 `scripts/gen_lockfile.py`（192 包，--check 自查）+ pyproject 注释拆「跨机器可复现 vs 本地快照」两层 | 同上；生成物实测 200 行 |
+| P3 TEST_GAP 数字过期 | 重跑生成器：383→**409 文件 / 5803 函数** | `test_coverage_audit.py` REPORT=…GAP=0 |
+| lint F401×4 / F601×1 / F841（业务侧 2 处死赋值） | `ruff --fix` + 手工；`business_logic_engine` 的 `resp`/`mgr` 死赋值删除 | ruff 统计 148→142（余为已登记债务 T15 与风格类） |
+
+**mock 键治理（子代理，同轮）**：病灶不是体检猜的"responses 键不匹配"，而是
+**patch 缝**——`from vulnclaw.core.utils import async_get` 是模块级绑定，
+`_run_case` 只换引擎模块那份，`scanner.safe_request` 用 `scanner.py:29` 自己那份
+⇒ 两跳链全绕过 mock。修后 dotnet_deserialization **61.6s/GATED=1 → 1.7s/GATED=0**，
+88 fixture 连跑 dirty modules=0。守卫 `tests/test_fixture_mock_seam.py` 6 passed
+（含运行时缩缝 RED）。已知边界：`async_head` 全仓无人持有 ⇒ 用它的引擎在 mock 下
+仍真发网（既有缺口，未扩范围）；`lfi` 23 个 MISS 属既有 mock 键覆盖不足。
+
+**子代理测试口径改动（Lead 复核通过）**：`main_async` 拆分后 6 条既有守卫
+"只在 main_async 体内找接线"全红；改为「main_async 可达闭包」定位，断言强度不变。
+复核方式：变异测试删除 `absorb_dag_profile` 接线 ⇒
+`test_scan_runner_calls_absorb_dag_profile` 立即红 ⇒ 检测力真实存在。

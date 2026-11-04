@@ -62,7 +62,7 @@ def find_semgrep() -> str | None:
         p = get_tool_path("semgrep")
         if p:
             return p
-    except Exception:
+    except Exception:  # noqa: BLE001 - [probe] 探测脚本：目标不可达即结论本身
         pass
     return shutil.which("semgrep")
 

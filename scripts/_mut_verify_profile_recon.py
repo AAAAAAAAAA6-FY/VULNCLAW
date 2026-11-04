@@ -122,7 +122,7 @@ def main() -> int:
         "M8 help 退回手写字面量且漏 budget（复现原缺陷）",
         CLI,
         "        help=_profile_help_text(),",
-        '        help="扫描预算模式（fast/standard/deep/low-noise/oob/api/burp-led）：收窄引擎集合",',
+        '        help="扫描预算模式（fast/standard/deep/low-noise/oob/api）：收窄引擎集合",',
         "test_help_text_is_derived_not_handwritten",
     )
     m3_scan_main_own = _Mut(
@@ -136,7 +136,7 @@ def main() -> int:
         "M10 help 文本漏掉 budget 档（复现原缺陷：--help 拼不出来的档位）",
         CLI,
         "        f\"扫描预算模式（{'/'.join(PROFILES)}）：收窄引擎集合与 payload 深度、\"",
-        "        \"扫描预算模式（fast/standard/deep/low-noise/oob/api/burp-led）：收窄引擎集合与 payload 深度、\"",
+        "        \"扫描预算模式（fast/standard/deep/low-noise/oob/api）：收窄引擎集合与 payload 深度、\"",
         "test_every_profile_appears_in_help",
     )
 

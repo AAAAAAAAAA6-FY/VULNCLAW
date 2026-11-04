@@ -175,7 +175,7 @@ def main() -> int:
                         "  [!] fixture %s::%s 耗时 %.1fs（>30s）——疑似 mock 未命中真发网，"
                         "建议核对该 case 的 responses 键与引擎实际请求 URL 是否一致",
                         path.stem, case.get("id"), time.monotonic() - _case_t0)
-            except asyncio.TimeoutError as exc:
+            except asyncio.TimeoutError:
                 # 2026-10-26 P1：_run_case 内部的每 case 墙钟闸触发（benchmark._run_case
                 # 三个执行点都包了 asyncio.wait_for）⇒ 记入 `gated`（未跑，不判好坏）——
                 # 与"危险动作被拒"同语义。**绝不进 `bad`**：超时是环境/mock 问题

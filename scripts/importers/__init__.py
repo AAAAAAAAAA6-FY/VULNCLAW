@@ -11,7 +11,7 @@
 刻意不重复任何解析逻辑——避免"同一格式两处实现"的漂移。
 
 支持的格式（``--format`` 取值，见 ``IMPORTERS``）：
-    nuclei_jsonl / jsonl / vulnclaw_json / burp_xml / zap_json / sarif / csv / raw_http
+    nuclei_jsonl / jsonl / vulnclaw_json / zap_json / sarif / csv / raw_http
 
 CLI 用法：
     python -m scripts.importers.cli --format nuclei_jsonl --input nuclei.jsonl --output unified.json
@@ -41,7 +41,6 @@ from vulnclaw.core.interop import (  # noqa: E402,F401 - 统一 re-export（薄�
     IMPORTERS,
     ImportResult,
     import_any,
-    import_burp_xml,
     import_csv,
     import_jsonl,
     import_nuclei_jsonl,
@@ -57,7 +56,6 @@ __all__ = [
     "IMPORTERS",
     "ImportResult",
     "import_any",
-    "import_burp_xml",
     "import_csv",
     "import_jsonl",
     "import_nuclei_jsonl",

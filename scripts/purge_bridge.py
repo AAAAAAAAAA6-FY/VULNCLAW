@@ -1208,6 +1208,40 @@ def cmd_verify(args):
                      code=code), code
 
 
+def cmd_preflight(args):
+    """`preflight` 子命令：更新前适用性校验（P2-7 的「更新前校验」）。
+
+    退出码口径（与 verify 的 MATCH/MISMATCH 明确分开）：
+      0  SAFE         没有会被覆盖的已证实补丁面
+      4  WILL_LOSE    有本地补丁面会被覆盖（契约违背级：更新会毁掉本机改动）
+      1  UNMEASURABLE 探测不可达 ⇒ **不构成结论**（既不是安全也不是危险）
+    """
+    out = preflight_update(
+        dsh_home=str(getattr(args, "dsh_home", "") or ""),
+        install_dir=str(getattr(args, "install_dir", "") or ""),
+    )
+    result = str(out.get("result") or PREFLIGHT_UNMEASURABLE)
+    errs = []
+    warnings = []
+    if result == PREFLIGHT_SAFE:
+        code = EXIT_OK
+        warnings.append(out.get("next_action") or "")
+    elif result == PREFLIGHT_WILL_LOSE:
+        code = EXIT_ERROR
+        errs = [_err("preflight", "更新会覆盖本机补丁面",
+                     result=result, reason=out.get("reason"),
+                     local_patches=out.get("local_patches"))]
+    else:  # UNMEASURABLE
+        code = EXIT_EMPTY
+        warnings.append(out.get("reason") or "更新覆盖面不可测")
+        warnings.append(out.get("next_action") or "")
+    warnings = [w for w in warnings if w]
+    return _envelope("preflight", target=str(getattr(args, "install_dir", "") or ""),
+                     data=out, errors=errs, warnings=warnings,
+                     result_count=1 if result in (PREFLIGHT_SAFE, PREFLIGHT_WILL_LOSE) else 0,
+                     code=code), code
+
+
 #: 更新器源码的候选位置（**只读**；不在本仓库，见 inspect_update_surface 的说明）。
 _UPDATE_INSTALL_CANDIDATES: tuple = (
     (Path("~") / ".dsh" / "profiles" / "desktop" / "node_modules"
@@ -1374,6 +1408,94 @@ def inspect_update_surface(*, dsh_home: str = "", install_dir: str = "") -> dict
         return out
 
 
+#: `preflight_update` 的判定结果码（与 verify 的 MATCH/MISMATCH 分开，语义不同）。
+PREFLIGHT_SAFE = "SAFE"                # 无本地补丁面会被覆盖 ⇒ 更新安全
+PREFLIGHT_WILL_LOSE = "WILL_LOSE"      # 有本地补丁面会被覆盖，且无可用重建证据
+PREFLIGHT_UNMEASURABLE = "UNMEASURABLE"  # 探测不可达 ⇒ 不构成任何结论
+
+
+def preflight_update(*, dsh_home: str = "", install_dir: str = "") -> dict:
+    """**更新前适用性校验**（P2-7 设计要求的「更新前校验补丁适用性」）。
+
+    ## 为什么这是本仓库该做的事
+
+    设计文档 P2-7 写「更新前校验补丁适用性（`update.js:20-32` COPY_NAMES 含 "lib"
+    ⇒ 更新会 `rm -rf lib` 覆盖）」。上游 `update-install.js` 在 dsh 宿主目录，
+    按任务边界**改不了**；但「这次更新会不会毁掉本机补丁」这个**判定**属于 purge 侧，
+    而 `purge_bridge.py` 正是 update 前后唯一会被调用的检查点。
+
+    前一轮已经把**测量**做完（`inspect_update_surface`：解析真实源码、drift 检测、
+    逐条标注删除/覆盖），但只停在一堆 `entries` 与一句告警。本函数把它收成一个
+    **可执行判定**：三种结果码 + 明确的下一步动作。
+
+    ## 判定口径（全部落到磁盘证据，不含主观判断）
+
+    | 结果 | 条件 |
+    |---|---|
+    | `UNMEASURABLE` | `update-install.js` 不可达 ⇒ **不构成任何结论**（既不说安全也不说危险）|
+    | `WILL_LOSE` | 存在 `local_patches`（有 `.dshpurge.bak` 等磁盘证据）⇒ 更新会覆盖它们 |
+    | `SAFE` | 可达且无本地补丁证据 ⇒ 更新不会丢任何已证实的本机改动 |
+
+    **刻意保守**：`SAFE` 只说"没有会被覆盖的**已证实**补丁"，不说"更新绝对无害"。
+    用户级补丁（`$DSH_HOME/cordis.patch.yml`）不受 COPY_NAMES 影响，单列说明。
+
+    ## 返回
+
+    `{result, reason, next_action, local_patches, user_level_patch, reachable}`，
+    恒不抛异常（探测异常 ⇒ UNMEASURABLE）。
+    """
+    try:
+        surface = inspect_update_surface(dsh_home=dsh_home, install_dir=install_dir)
+    except Exception as exc:  # noqa: BLE001 - 判定入口绝不抛
+        return {
+            "result": PREFLIGHT_UNMEASURABLE,
+            "reason": "覆盖面探测异常: %s" % str(exc)[:300],
+            "next_action": "修复探测后再判断；不要凭猜测执行 update",
+            "local_patches": [],
+            "user_level_patch": None,
+            "reachable": False,
+        }
+
+    patches = surface.get("local_patches") or []
+    user_patch = surface.get("user_level_patch")
+    base = {
+        "local_patches": patches,
+        "user_level_patch": user_patch,
+        "reachable": bool(surface.get("reachable")),
+        "copy_names": surface.get("copy_names") or [],
+        "drift_vs_known": surface.get("drift_vs_known") or [],
+    }
+
+    if not surface.get("reachable"):
+        return dict(base, result=PREFLIGHT_UNMEASURABLE,
+                    reason=surface.get("reason") or "更新安装器源码不可达",
+                    next_action=("更新器源码不可达 ⇒ 无法判断这次更新会覆盖什么。"
+                                 "先修好路径（或用 --install-dir 指定），不要盲跑 update。"))
+
+    if patches:
+        names = sorted({str(p.get("name")) for p in patches})
+        effects = sorted({str(p.get("effect_on_update")) for p in patches})
+        return dict(
+            base,
+            result=PREFLIGHT_WILL_LOSE,
+            reason=("更新会覆盖 %d 个**有磁盘证据**的本地补丁面（%s）；覆盖方式：%s"
+                    % (len(patches), ",".join(names), "；".join(effects))),
+            next_action=("先备份这些补丁面的当前内容（或确认 .dshpurge.bak 可重建），"
+                         "再执行 update；否则本地改动会被静默回滚。"),
+        )
+
+    return dict(
+        base,
+        result=PREFLIGHT_SAFE,
+        reason=("更新器可达，且**没有**任何有磁盘证据的本地补丁面会被覆盖"
+                + ("（用户级 %s 不受 COPY_NAMES 影响）" % user_patch.get("path")
+                   if user_patch else "")),
+        next_action=("可以执行 update。注意：本判定只说「没有会被覆盖的**已证实**补丁」，"
+                     "不等于「更新绝对无害」——未生成 .dshpurge.bak 的手改仍可能覆盖。"),
+    )
+
+
+
 
 
 # ============================================================
@@ -1462,6 +1584,14 @@ def build_parser():
                     help="dsh 安装目录（默认从 update-install.js 的位置推；用于测量更新覆盖面）")
     _add_common(yp)
     yp.set_defaults(func=cmd_verify)
+
+    pp = sub.add_parser(
+        "preflight",
+        help="更新前适用性校验：这次 update 会不会覆盖本机补丁面（P2-7）")
+    pp.add_argument("--install-dir", default="",
+                    help="dsh 安装目录（默认从 update-install.js 的位置推）")
+    _add_common(pp)
+    pp.set_defaults(func=cmd_preflight)
     return parser
 
 

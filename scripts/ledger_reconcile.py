@@ -62,6 +62,17 @@ KNOWN_EVENTS = {
     "enqueued", "dispatched", "started", "finished", "failed", "skipped", "dropped",
     "verify_entered", "verify_passed", "verify_pending", "landed",
     "report_included", "report_pending",
+    # 2026-10-26 P1（体检报告复核的**追加**发现）：`capability_dispatch._emit_tool_selected`
+    # 一直在发 `tool_selected`（实测账本 11 条），但本表没登记它 ⇒ I6 判"未知事件名"、
+    # I5 判"疑似漏传 task_id"，对账器在这两条上**恒 FAIL**（与降级不可见同族：
+    # 账本发了、消费者不认）。它是**子步骤观测**（任务级事件之外的工具选择留痕），
+    # 刻意 `task_id=None`，故同时登记为设计协议事件。
+    "tool_selected",
+}
+# 刻意 task_id=None 的子步骤观测事件（不是"漏传 task_id"）。
+# 判据：事件自身带足以下任一自述字段 ⇒ 它描述的是子步骤而非任务。
+PROTOCOL_NONE_TASK_EVENTS = {
+    "tool_selected": ("capability", "tool", "selector"),
 }
 TERMINAL = {"finished", "failed"}
 # finding/verify 轨与汇总行的 kind 标签（见模块 docstring 轨口径）
@@ -98,7 +109,7 @@ def _load(path):
                 continue
             try:
                 recs.append(json.loads(line))
-            except Exception:
+            except Exception:  # noqa: BLE001 - 对账脚本：坏行登记为 _bad_line 后继续，不丢其余行
                 recs.append({"_bad_line": i})
     return recs, recs
 
@@ -155,6 +166,15 @@ def reconcile(path, no_summary=False, only_process=None):
     f_dropped_neg = 0     # reason=negative_endpoint（设计内第四去向）
     f_dropped_other = 0   # 其他 reason：落地后蒸发（I4 残差，终局对账应为 0）
     v_landed = 0          # verify 轨 landed（信息行，不进 I4）
+    # 2026-10-26 P1（体检报告复核）：`tool_degraded` 此前只被下面 :219 **豁免**
+    # （`continue` 掉，不进任务级恒等式），**从未被计数或展示** ⇒ 降级事件写进了
+    # 账本，但对账器与报告都不消费它 ⇒ 「哪条能力这轮其实是降级跑的」在输出里
+    # 完全不可见，等于白记。体检原话：「降级事件落进了账本，但账本对账器与报告
+    # 都不消费它 ⇒ 降级仍然不可见」。
+    # 修法：单独计数 + 在报告里出一段「能力降级」清单（不进任何恒等式，
+    # 与既有豁免语义完全一致 —— 它本来就不是任务级事件）。
+    _degraded = collections.Counter()   # (tool, capability) -> 次数
+    _degraded_fallback = collections.Counter()  # fallback 路径 -> 次数
     # 2026-10-24 R32 集合语义修正：I4 原先用「计数相加」，但实测 report_pending
     # 是 report_included 的子集（174/174 全重叠）⇒ 相加必然重复计数，永远 FAIL。
     # 改为按 (target, type, param) 三元组做**集合并集**。
@@ -178,8 +198,17 @@ def reconcile(path, no_summary=False, only_process=None):
         unowned = tid in (None, "", "NO_TASK_ID")
         if unowned:
             no_task += 1
-            if kind or name.startswith("verify_"):
-                f_no_task_id += 1   # 带 kind 标签 / verify 族：刻意 task_id=None（设计协议）
+            # 2026-10-26 P1：三类都算「设计协议」而非「漏传」——
+            #   ① 带 kind 标签；② verify 族；③ PROTOCOL_NONE_TASK_EVENTS 里声明过的
+            #   子步骤观测事件（且自身带足自述字段，证明不是漏传）。
+            _proto_fields = PROTOCOL_NONE_TASK_EVENTS.get(name)
+            _is_protocol_substep = bool(
+                _proto_fields
+                and isinstance(r.get("detail"), dict)
+                and any(r["detail"].get(f) not in (None, "") for f in _proto_fields)
+            )
+            if kind or name.startswith("verify_") or _is_protocol_substep:
+                f_no_task_id += 1   # 带 kind 标签 / verify 族 / 已登记子步骤：刻意 task_id=None
             else:
                 no_task_alarm += 1  # 既无 id 又无标签：疑似调用点漏传，I5 报警
                 _alarm_break[(name, str(r.get("engine") or ""))] += 1
@@ -197,11 +226,16 @@ def reconcile(path, no_summary=False, only_process=None):
         # 任务级计数（排除 NO_TASK_ID 与 finding/verify 轨）
         if not unowned and not is_finding_track and kind not in VERIFY_KINDS and name in (
                 "enqueued", "dispatched", "started", "finished", "failed"):
-            if name == "enqueued": t_enqueued += 1
-            elif name == "dispatched": t_dispatched += 1
-            elif name == "started": t_started += 1
-            elif name == "finished": t_finished += 1
-            elif name == "failed": t_failed += 1
+            if name == "enqueued":
+                t_enqueued += 1
+            elif name == "dispatched":
+                t_dispatched += 1
+            elif name == "started":
+                t_started += 1
+            elif name == "finished":
+                t_finished += 1
+            elif name == "failed":
+                t_failed += 1
         if name == "dispatched" and not unowned:
             _seen_dispatch.add(tid)
             # retry 语义：同一 task_id 第 k 次 dispatched = 第 k 个 attempt；
@@ -217,6 +251,15 @@ def reconcile(path, no_summary=False, only_process=None):
             # 任务被跳过：任务仍会跑，只是该能力换了一条路径。若调用方顺手传了
             # task_id，不豁免就会让 I2 右端凭空多一项 ⇒ 假 FAIL。
             if name == "skipped" and _dk in ("bundle", "engine_check", "tool_degraded"):
+                # 2026-10-26 P1：豁免的同时**记账**（此前只豁免、从不展示 ⇒ 降级不可见）。
+                # 仍不进任务级恒等式，语义与改前一致。
+                if _dk == "tool_degraded":
+                    _dd = r.get("detail") or {}
+                    _degraded[(
+                        str(_dd.get("tool") or "?"),
+                        str(_dd.get("capability") or "?"),
+                    )] += 1
+                    _degraded_fallback[str(_dd.get("fallback") or "?")] += 1
                 continue
             if unowned:
                 continue  # 无主事件（未入队子步骤）不进任务级恒等式，由 I5 报警兜底
@@ -316,7 +359,7 @@ def reconcile(path, no_summary=False, only_process=None):
             for _ts, _n in _by_ts.most_common(8):
                 try:
                     _hms = time.strftime("%H:%M:%S", time.localtime(int(_ts)))
-                except Exception:
+                except Exception:  # noqa: BLE001 - 对账脚本：时长不可解析时记 '?'，保留行本身
                     _hms = "?"
                 lines.append("         %s  %d 条" % (_hms, _n))
             if time.localtime().tm_year and _by_ts:
@@ -395,6 +438,24 @@ def reconcile(path, no_summary=False, only_process=None):
         emit("PASS", "I7", "无孤儿 landed")
 
     if not no_summary:
+        # 2026-10-26 P1（体检报告复核）：能力降级清单。此前 `tool_degraded` 事件
+        # 写进账本却**没有任何消费者** ⇒ 「这轮哪条能力其实是降级跑的」不可见。
+        # 本段只做展示，**不进任何恒等式**（它从来就不是任务级事件）。
+        lines.append("")
+        lines.append("--- 能力降级（tool_degraded：外部工具不可用 → 显式降级）---")
+        if not _degraded:
+            lines.append("  (无降级事件 —— 本轮所有能力均走主路径)")
+        else:
+            _tot = sum(_degraded.values())
+            lines.append("  合计 %d 次，涉及 %d 条能力：" % (_tot, len(_degraded)))
+            for (tool, cap), n in _degraded.most_common():
+                lines.append("    %-22s %-26s x%d" % (tool, cap, n))
+            if _degraded_fallback:
+                lines.append("  降级后走向（fallback）：")
+                for fb, n in _degraded_fallback.most_common():
+                    lines.append("    %-40s x%d" % (fb[:40], n))
+            lines.append("  [!] 有降级的扫描**不可**当作「该能力已覆盖」的证据。")
+
         lines.append("")
         lines.append("--- 每 task_id 事件序列（任务级事件，按账本出现顺序）---")
         if not per_task:

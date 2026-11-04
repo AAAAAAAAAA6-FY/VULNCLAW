@@ -74,23 +74,27 @@ _ALIAS = {
     "sqli": ["sql", "sqli"],
     "ssti": ["ssti"],
     "模板注入": ["ssti"],
-    "环境变量泄露": ["dotenv", "env"],
-    ".env": ["dotenv", "env"],
+    "环境变量泄露": ["dotenv"],
+    ".env": ["dotenv"],
     "文件上传": ["upload"],
     "nosql": ["nosql"],
     "ldap": ["ldap"],
     "开放重定向": ["redirect", "open"],
     "open redirect": ["redirect", "open"],
     "cors": ["cors"],
-    "反序列化": ["deserialization"],
-    "deserialization": ["deserialization"],
+    "反序列化": ["deserialization", "php", "pickle"],
+    "deserialization": ["deserialization", "php", "pickle"],
+    # 路径遍历 == LFI 族（历史上走裸词 → 解析为空 → 端点被判 NA 而无人察觉）
+    "路径遍历": ["lfi"],
     "ssrf": ["ssrf"],
     "xxe": ["xxe"],
     "实体注入": ["xxe"],
     "越权": ["idor"],
     "idor": ["idor"],
-    "未授权": ["actuator", "unauth"],
-    "actuator": ["actuator", "unauth"],
+    "未授权": ["actuator"],
+    "actuator": ["actuator"],
+    # LFI 曾长期是"裸词"（不在 _ALIAS 里，靠分词碰巧匹配），与"漏映射"不可区分
+    "lfi": ["lfi"],
     "信息泄露": [],          # 过宽 → 不映射（避免误配 graphql_introspection）
     "组件": ["component"],
     "cve": ["component"],
@@ -121,7 +125,84 @@ _ALIAS = {
     "密钥": ["secret"],
     "凭证泄露": ["secret"],
     "secret": ["secret"],
+    # 产品级框架漏洞（2026-10-30 新增声明：struts2_ognl / shiro_rememberme / jwt_none / weak_admin）
+    # 此前这 7 个标签都登记在 _KNOWN_UNCOVERED（"无 X 声明"），端点被判 NA；
+    # 声明落地后必须**从缺口表移到本表**，否则 _specs_for_unresolved 会把它们报成漏登记。
+    "struts2": ["struts2"],
+    "ognl": ["ognl"],
+    "shiro": ["shiro"],
+    "rememberme": ["rememberme"],
+    "jwt": ["jwt"],
+    "弱口令": ["weak"],
+    "默认凭据": ["weak"],
+    # 2026-10-30（8791 GT）：poc_meta_lab 端点级真值需要这 4 个短词。
+    # token 均为对应声明 id 的首词，非泛化（不在 too_generic 集）：
+    #   el→el_injection / xpath→xpath_injection / ssi→ssi_injection / host→host_header_injection
+    "el": ["el"],
+    "el注入": ["el"],
+    "xpath": ["xpath"],
+    "ssi": ["ssi"],
+    "host": ["host"],
+    "crlf": ["crlf"],
+    "rfi": ["rfi"],
+    "log4shell": ["log4shell"],
+    # 2026-10-31：内省线从 _KNOWN_UNCOVERED 迁入。
+    # 旧登记的迁移理由是"GraphQLIntrospectionEngine 是样本型引擎不参与扫描"——但那是
+    # **引擎线**的事实，声明线（vulnspec）根本不依赖它：graphql_introspection 声明
+    # 实测在 /api/graphql?query=... 上直接命中（severity 已同步对齐到 Medium）。
+    # 标签继续留在缺口表里 = 把一条能检出的端点当成"无覆盖"剔出 Recall 分母。
+    # 防退化的判据不靠 blanket 禁令，而靠 test_graphql_family_mapping_is_not_catch_all
+    # 对声明自身做自证（require_content_type=json + patterns 必须全是 JSON 键锚定形态）。
+    "内省": ["graphql"],
 }
+
+# 已知"当前无声明覆盖"的标签 —— 与 _ALIAS 中"值为空列表"是同一语义，但**拆开登记**：
+# 为什么必须拆开：_ALIAS 里写 `[]` 和"这个标签根本没登记"在旧口径下走的是同一条路径
+# （裸词 → 分词匹配 → 大概率匹配不到 → 静默返回 [] → 端点被判 NA → 悄悄剔出 Recall 分母）。
+# 也就是说，"漏映射"和"已知功能缺口"产出的数字完全一样，排查时无从区分。
+# 拆开后：既不在 _ALIAS 也不在 _KNOWN_UNCOVERED 的标签 = **漏登记**，评测器必须报出来
+# （见 _unknown_labels），而 _KNOWN_UNCOVERED 里的 = 已确认的功能缺口（不是口径 bug）。
+_KNOWN_UNCOVERED = {
+    "信息泄露": "过宽（任何端点都能套上），刻意不映射以免误配 graphql_introspection",
+    "反射型xss": "子标签，端点已带 XSS；若无 XSS 则需 xss_reflect 覆盖",
+    "编码绕过": "XSS 绕过手法标签，非独立漏洞族",
+    "时间盲注": "子标签，端点已带 SQLi；若无 SQLi 则需 sqli_time_blind 覆盖",
+    # jwt / 弱口令 / 默认凭据 / struts2 / ognl / shiro / rememberme 已于 2026-10-30
+    # 随 4 条新声明（jwt_none / weak_admin / struts2_ognl / shiro_rememberme）迁入 _ALIAS。
+    # 留下的都是"真·无覆盖"或子标签。
+    "负数金额": "业务逻辑子标签，端点已带 逻辑漏洞",
+    "金额不守恒": "业务逻辑子标签，端点已带 逻辑漏洞",
+    "重复领取": "业务逻辑子标签，端点已带 逻辑漏洞",
+    "一次性不变量": "业务逻辑子标签，端点已带 逻辑漏洞",
+    "状态跳跃": "业务逻辑子标签，端点已带 逻辑漏洞",
+    "未授权支付": "业务逻辑子标签，端点已带 逻辑漏洞",
+    "重置口令": "业务逻辑子标签，端点已带 逻辑漏洞",
+    # 2026-10-31：「内省」已迁入 _ALIAS（见该表末尾注释）—— 声明线实测可检出，
+    # 继续登记为缺口等于把能检出的端点剔出 Recall 分母。留此记录防止被改回去。
+}
+
+# 负样本 FP 判定中被豁免的"安全头缺失"型声明（**显式白名单**）。
+# 历史写法是 `if getattr(d.detect, "header_absent", False): continue` —— 那是"凡带
+# header_absent 标记的一律豁免"，是个会随判据增长而自动扩口的洞：哪天新增一条
+# header_absent 型声明（比如 cookie_flags_missing），它也会被静默豁免，负样本上
+# 的真实 FP 就再也测不出来。改成显式 id 白名单后，新增的 header_absent 声明
+# 默认参与 FP 判定，必须由人显式加入本集合才豁免（守卫会盯住这个集合的变动）。
+_NEG_SKIP_HEADER_ABSENT_IDS = frozenset({"missing_security_headers"})
+
+# 严重级别序（用于校验"命中结论的严重级是否低于真值要求"）
+_SEV_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+# 弱证据 type 标记词：type 串里出现这些 ⇒ 只是观测线索/回显，不给 Medium 保底档。
+# （CRLF 弱证据已按 task-1 在引擎侧降为 `crlf_body_echo_weak` 类 method/type；
+#  这里兜住其它引擎未来可能出现的同类命名。）
+_WEAK_TYPE_RE = re.compile(
+    r"weak|回显|观测|线索|candidate|待确认|疑似|低置信|echo|probe|hint|info",
+    re.IGNORECASE,
+)
+
+
+def _severity_rank(sev: str) -> int:
+    return _SEV_RANK.get(str(sev or "").strip().lower(), -1)
 
 
 def _log(msg: str) -> None:
@@ -155,6 +236,28 @@ def _port_listening(url: str) -> bool:
         return False
 
 
+def _spawn_and_wait(script: str, probe_url: str, label: str) -> bool:
+    """Popen 拉起靶场脚本并轮询就绪 —— **本文件唯一的 subprocess 直连点**。
+
+    2026-10-31 合并：`_ensure_lab`（local_lab）与 `_ensure_lab_generic`
+    （hard/mega/meta）原本各写一份 Popen，把 scripts/ 直连 subprocess 额度
+    从 35 顶到 36，撞上 `tests/test_tool_wiring_regressions.py:1097`
+    `test_direct_subprocess_calls_do_not_grow`。合并成单点：既守住 35 的额度，
+    也免掉两份逻辑各自漂移（轮询次数/DEVNULL/就绪判定只此一处）。
+    """
+    _log(f"拉起 {label} ({script}) ...")
+    subprocess.Popen(
+        [sys.executable, str(HERE / script)],
+        cwd=str(HERE), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    for _ in range(24):
+        time.sleep(0.5)
+        if _alive(probe_url):
+            _log(f"{label} 已就绪: {probe_url}")
+            return True
+    return False
+
+
 def _ensure_lab() -> bool:
     if _alive(DEFAULT_TARGET):
         _log(f"靶机已存活: {DEFAULT_TARGET}")
@@ -164,23 +267,74 @@ def _ensure_lab() -> bool:
         _log("端口已被占用但 HTTP 不响应 —— 疑似僵尸 local_lab 实例（历史堆积）。")
         _log("请先清理再跑：powershell -c \"Get-CimInstance Win32_Process -Filter \\\"Name='python.exe'\\\" | ? { $_.CommandLine -like '*local_lab*' } | % { Stop-Process -Id $_.ProcessId -Force }\"")
         return False
-    _log("拉起 local_lab ...")
-    subprocess.Popen(
-        [sys.executable, str(HERE / "local_lab.py")],
-        cwd=str(HERE), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    for _ in range(24):
-        time.sleep(0.5)
-        if _alive(DEFAULT_TARGET):
-            _log("local_lab 已就绪")
-            return True
-    return False
+    return _spawn_and_wait("local_lab.py", DEFAULT_TARGET, "local_lab")
 
 
 def _load_expected():
     sys.path.insert(0, str(HERE))
     import local_lab  # type: ignore
     return local_lab.EXPECTED_FINDINGS
+
+
+# ---- 自建靶场多选（2026-10-31，CI 门禁 1→4 扩建）----
+# 每个 lab = (target, 拉起脚本文件名, EXPECTED_FINDINGS 取法)。
+# mega-logic 只评逻辑差分线（LOGIC_BASELINE），与 hard 主线拆开各挂各的阈值
+# （hard 0.95 硬门禁 / logic 低阈值黄灯——已知缺口保留分母，不伪装通过）。
+_LAB_REGISTRY = {
+    "local": None,  # 走原 _ensure_lab() 路径
+    "hard": ("http://127.0.0.1:8091", "hard_lab.py"),
+    "mega": ("http://127.0.0.1:8092", "mega_lab.py"),
+    "mega-logic": ("http://127.0.0.1:8092", "mega_lab.py"),
+    "meta": ("http://127.0.0.1:8791", "poc_meta_lab.py"),
+}
+
+
+def _load_lab_expected(lab: str):
+    """按 --lab 名直读对应靶场模块的 EXPECTED_FINDINGS / LOGIC_BASELINE。"""
+    spec = _LAB_REGISTRY.get(lab)
+    if spec is None:
+        return None
+    base, script = spec
+    sys.path.insert(0, str(HERE))
+    if lab == "mega-logic":
+        import mega_lab  # type: ignore
+        return mega_lab.LOGIC_BASELINE
+    mod_name = script[:-3]
+    import importlib
+    mod = importlib.import_module(mod_name)  # type: ignore
+    base_url = _LAB_REGISTRY[lab][0]
+    if lab == "mega":
+        # mega_lab 无 EXPECTED_FINDINGS 常量：真值 = hard_lab(10) + LOGIC_BASELINE(4)
+        # 合并口径与其 /__baseline__ 端点（mega_lab._send_baseline）完全一致。
+        import mega_lab, hard_lab  # type: ignore
+        merged = {
+            "target": base_url,
+            "endpoints": dict(hard_lab.EXPECTED_FINDINGS.get("endpoints", {})),
+            "negatives": dict(hard_lab.EXPECTED_FINDINGS.get("negatives", {})),
+        }
+        merged["endpoints"].update(mega_lab.LOGIC_BASELINE.get("endpoints", {}))
+        merged["negatives"].update(mega_lab.LOGIC_BASELINE.get("negatives", {}))
+        return merged
+    expected = dict(mod.EXPECTED_FINDINGS)  # type: ignore[attr-defined]
+    expected.setdefault("target", base_url)
+    return expected
+
+
+def _ensure_lab_generic(lab: str) -> bool:
+    """按 _LAB_REGISTRY 拉起/探活非 local 靶场（复用 _alive 探测）。
+
+    探活路径带一个真实端点而不是裸根 URL：poc_meta_lab 根路径 404（无 / 路由），
+    裸根探测会误判"僵尸实例"——2026-10-31 实测 8791 根 404、/api/safe 200。
+    """
+    base, script = _LAB_REGISTRY[lab]
+    probe_url = base.rstrip("/") + ("/api/safe?c=ping" if lab == "meta" else "/")
+    if _alive(probe_url):
+        _log(f"靶机已存活: {base} ({lab})")
+        return True
+    if _port_listening(base):
+        _log(f"端口已被占用但 HTTP 不响应 —— 疑似僵尸 {lab} 实例（历史堆积），请先清理。")
+        return False
+    return _spawn_and_wait(script, probe_url, lab)
 
 
 # ================================================================
@@ -513,31 +667,126 @@ def _specs_for(expect_words, builtin_specs):
     return picked
 
 
+def _resolve_labels(expect_words):
+    """把真值 expect 标签解析成结构化结论（**不做 spec 匹配**，便于守卫静态审计）。
+
+    返回 (wanted_tokens, unresolved, uncovered)：
+      - wanted_tokens：参与 spec 匹配的分词 token（_ALIAS 值）
+      - unresolved：既不在 _ALIAS 也不在 _KNOWN_UNCOVERED 的标签 ⇒ **漏登记**（口径 bug）
+      - uncovered：命中 _KNOWN_UNCOVERED 的标签 ⇒ 已确认的功能缺口（不是 bug）
+    为什么要分开：旧口径下"漏映射"和"已知缺口"都产出空列表 → 端点被判 NA →
+    Recall 分母悄悄缩小，两者在数字上完全无法区分。
+    """
+    wanted, unresolved, uncovered = [], [], []
+    for w in expect_words or []:
+        ks = str(w).lower()
+        if ks in _ALIAS:
+            wanted.extend(_ALIAS[ks])
+        elif ks in _KNOWN_UNCOVERED:
+            uncovered.append(str(w))
+        else:
+            unresolved.append(str(w))
+    return wanted, unresolved, uncovered
+
+
+def _specs_for_unresolved(expect_words) -> list:
+    """返回该端点上"漏登记"的标签（守卫与评测器共用同一判定，避免两套口径漂移）。"""
+    return _resolve_labels(expect_words)[1]
+
+
 # ---- 引擎线（老范式）映射：expect 关键词 → 引擎类路径 ----
 # 用于双线对照：同一样本，声明线检出 vs 引擎线检出。空列表 = 该族无引擎覆盖。
 _ENGINE_MAP = {
-    "xss": ["vulnclaw.engines.web_engines.XSSEngine"],
-    "sql注入": ["vulnclaw.engines.web_engines.SQLiEngine"],
-    "sqli": ["vulnclaw.engines.web_engines.SQLiEngine"],
-    "ssti": ["vulnclaw.engines.web_engines.SSTIEngine"],
-    "模板注入": ["vulnclaw.engines.web_engines.SSTIEngine"],
-    "nosql": ["vulnclaw.engines.web_engines.NoSQLEngine"],
-    "ldap": ["vulnclaw.engines.input_engines.LDAPEngine"],
+    # 2026-10-31：模块路径按真实文件名校正。旧值一律指向不存在的
+    # `vulnclaw.engines.web_engines` / `auth_engines` / `net_engines` / `input_engines`，
+    # `_engine_any_hit` 里 import 全部抛异常被静默吞掉 ⇒ 引擎线整片 NA、FN 无法归因。
+    "xss": ["vulnclaw.engines.web_xss_engines.XSSEngine"],
+    "sql注入": ["vulnclaw.engines.web_injection_engines.SQLiEngine"],
+    "sqli": ["vulnclaw.engines.web_injection_engines.SQLiEngine"],
+    "ssti": ["vulnclaw.engines.web_injection_engines.SSTIEngine"],
+    "模板注入": ["vulnclaw.engines.web_injection_engines.SSTIEngine"],
+    "nosql": ["vulnclaw.engines.web_injection_engines.NoSQLEngine"],
+    "ldap": ["vulnclaw.engines.input_injection_engines.LDAPEngine"],
     "开放重定向": ["vulnclaw.engines.http_engines.OpenRedirectEngine"],
     "open redirect": ["vulnclaw.engines.http_engines.OpenRedirectEngine"],
-    "cors": ["vulnclaw.engines.input_engines.CORSEngine"],
+    "cors": ["vulnclaw.engines.input_header_engines.CORSEngine"],
     "反序列化": ["vulnclaw.engines.deserialization.DeserializationEngine"],
     "deserialization": ["vulnclaw.engines.deserialization.DeserializationEngine"],
-    "ssrf": ["vulnclaw.engines.net_engines.SSRFEngine"],
-    "xxe": ["vulnclaw.engines.net_engines.XXEEngine"],
-    "实体注入": ["vulnclaw.engines.net_engines.XXEEngine"],
-    "越权": ["vulnclaw.engines.auth_engines.IDOREngine"],
-    "idor": ["vulnclaw.engines.auth_engines.IDOREngine"],
-    "文件上传": ["vulnclaw.engines.input_engines.FileUploadEngine"],
-    "lfi": ["vulnclaw.engines.web_engines.LFIEngine"],
-    "cmdi": ["vulnclaw.engines.web_engines.CMDIEngine"],
-    "环境变量泄露": [], ".env": [], "未授权": [], "actuator": [],
-    "信息泄露": [], "组件": [], "cve": [], "jquery": [],
+    "ssrf": ["vulnclaw.engines.net_ssrf_engines.SSRFEngine"],
+    "xxe": ["vulnclaw.engines.net_ssrf_engines.XXEEngine"],
+    "实体注入": ["vulnclaw.engines.net_ssrf_engines.XXEEngine"],
+    "越权": ["vulnclaw.engines.auth_idor_engines.IDOREngine"],
+    "idor": ["vulnclaw.engines.auth_idor_engines.IDOREngine"],
+    "文件上传": ["vulnclaw.engines.input_content_engines.FileUploadEngine"],
+    "lfi": ["vulnclaw.engines.web_file_engines.LFIEngine"],
+    "路径遍历": ["vulnclaw.engines.web_file_engines.LFIEngine"],
+    "cmdi": ["vulnclaw.engines.web_injection_engines.CMDIEngine"],
+    "命令注入": ["vulnclaw.engines.web_injection_engines.CMDIEngine"],
+    # 以下族旧表整片缺失 ⇒ 这些端点在引擎线上恒判 NA（缺口被藏进分母）：
+    "el": ["vulnclaw.engines.input_injection_engines.ELInjectionEngine"],
+    "el注入": ["vulnclaw.engines.input_injection_engines.ELInjectionEngine"],
+    "xpath": ["vulnclaw.engines.web_advanced_engines.XPathInjectionEngine"],
+    "ssi": ["vulnclaw.engines.web_advanced_engines.SSIInjectionEngine"],
+    "rfi": ["vulnclaw.engines.web_injection_engines.RFIEngine"],
+    "log4shell": ["vulnclaw.engines.framework_zero_day_engines.Log4ShellEngine"],
+    "log4j": ["vulnclaw.engines.framework_zero_day_engines.Log4ShellEngine"],
+    "host": ["vulnclaw.engines.http_engines.HostHeaderEngine"],
+    "host头": ["vulnclaw.engines.http_engines.HostHeaderEngine"],
+    "crlf": ["vulnclaw.engines.input_header_engines.CRLFEngine"],
+    "dotnet": ["vulnclaw.engines.dotnet_deserialization.DotNetDeserializationEngine"],
+    ".net": ["vulnclaw.engines.dotnet_deserialization.DotNetDeserializationEngine"],
+    "pickle": ["vulnclaw.engines.deserialization.DeserializationEngine"],
+    "php对象注入": ["vulnclaw.engines.deserialization.DeserializationEngine"],
+    "内省": ["vulnclaw.engines.net_graphql_engines.GraphQLEngine"],
+    "业务逻辑": ["vulnclaw.engines.input_business_engines.BusinessLogicEngine",
+                  "vulnclaw.engines.business_logic_engine.BusinessLogicEngine"],
+    # 逻辑漏洞族（mega_lab 8092 的 4 条剧本线）。
+    # 注意：`invariant_diff_engine.InvariantDiffEngine` **不是 BaseEngine 子类**
+    # （只有 diagnose()/kind_map，是被 BusinessLogicEngine 等消费的判定库），
+    # 引擎线的 `_engine_any_hit` 按 check() 调用，够不到它 ⇒ 这里只登记真引擎。
+    "逻辑漏洞": ["vulnclaw.engines.input_business_engines.BusinessLogicEngine",
+                  "vulnclaw.engines.business_logic_engine.BusinessLogicEngine"],
+    "负数金额": ["vulnclaw.engines.input_business_engines.BusinessLogicEngine",
+                  "vulnclaw.engines.business_logic_engine.BusinessLogicEngine"],
+    "金额不守恒": ["vulnclaw.engines.input_business_engines.BusinessLogicEngine",
+                  "vulnclaw.engines.business_logic_engine.BusinessLogicEngine"],
+    "重复领取": ["vulnclaw.engines.input_business_engines.BusinessLogicEngine",
+                  "vulnclaw.engines.business_logic_engine.BusinessLogicEngine"],
+    "一次性不变量": ["vulnclaw.engines.input_business_engines.BusinessLogicEngine",
+                  "vulnclaw.engines.business_logic_engine.BusinessLogicEngine"],
+    "状态跳跃": ["vulnclaw.engines.state_chain.StateChainEngine"],
+    "未授权支付": ["vulnclaw.engines.state_chain.StateChainEngine"],
+    "重置口令": ["vulnclaw.engines.auth_credential_engines.PasswordResetEngine"],
+    # 认证/凭据族
+    "jwt": ["vulnclaw.engines.auth_token_engines.JWTEngine"],
+    "弱口令": ["vulnclaw.engines.auth_credential_engines.WeakCredentialEngine"],
+    "默认凭据": ["vulnclaw.engines.auth_credential_engines.WeakCredentialEngine"],
+    # XSS 细分：反射/编码走同一个 XSSEngine，DOM/存储各有独立引擎
+    "反射型xss": ["vulnclaw.engines.web_xss_engines.XSSEngine"],
+    "编码绕过": ["vulnclaw.engines.web_xss_engines.XSSEngine"],
+    "domxss": ["vulnclaw.engines.web_xss_engines.XSSEngine"],
+    "存储xss": ["vulnclaw.engines.stored_tracker.StoredPayloadTrackerEngine"],
+    "二次注入": ["vulnclaw.engines.stored_tracker.StoredPayloadTrackerEngine",
+                 "vulnclaw.engines.state_chain.StateChainEngine"],
+    "时间盲注": ["vulnclaw.engines.web_injection_engines.SQLiEngine"],
+    # 信息泄露 / 组件族
+    "密钥泄露": ["vulnclaw.engines.input_content_engines.InfoLeakEngine"],
+    "源码泄露": ["vulnclaw.engines.leak_logic_engines.SourceCodeLeakEngine"],
+    "git": ["vulnclaw.engines.leak_logic_engines.SourceCodeLeakEngine"],
+    "环境变量泄露": ["vulnclaw.engines.input_content_engines.InfoLeakEngine"],
+    ".env": ["vulnclaw.engines.input_content_engines.InfoLeakEngine"],
+    "actuator": ["vulnclaw.engines.leak_logic_engines.SpringActuatorEngine"],
+    "信息泄露": ["vulnclaw.engines.input_content_engines.InfoLeakEngine"],
+    "组件": ["vulnclaw.engines.logic_leak_engines_2.JsLibraryCveEngine"],
+    "cve": ["vulnclaw.engines.logic_leak_engines_2.JsLibraryCveEngine"],
+    "jquery": ["vulnclaw.engines.logic_leak_engines_2.JsLibraryCveEngine"],
+    "依赖审计": ["vulnclaw.engines.dependency_manifest_engine.DependencyManifestEngine"],
+    # 中间件框架族
+    "shiro": ["vulnclaw.engines.framework_zero_day_engines_2.ShiroRememberMeEngine"],
+    "rememberme": ["vulnclaw.engines.framework_zero_day_engines_2.ShiroRememberMeEngine"],
+    "struts2": ["vulnclaw.engines.framework_zero_day_engines.Struts2OGNLEngine"],
+    "ognl": ["vulnclaw.engines.framework_zero_day_engines.Struts2OGNLEngine"],
+    "未授权": [],
 }
 
 
@@ -551,14 +800,91 @@ def _engines_for(expect_words):
     return got
 
 
+def _benign_url(url: str) -> str:
+    """把 URL 里每个 query 参数值替换成无害值 `1`，保留参数名与个数。
+
+    用途：引擎线评测取 baseline 时必须用**干净请求**，否则「基线」本身就是
+    注入后的响应，任何与基线比对式的判定（差异长度/状态/回显）都会恒为「无差异」。
+    无 query 的 URL 原样返回。
+    """
+    from urllib.parse import urlparse, urlunparse
+
+    p = urlparse(url)
+    if not p.query:
+        return url
+    pairs = [f"{kv.split('=')[0]}=1" for kv in p.query.split("&") if kv]
+    return urlunparse(p._replace(query="&".join(pairs)))
+
+
+def _strong_hit(res) -> bool:
+    """弱证据不算命中 —— 至少一条 finding 达到"可用证据"档才算 TP。
+
+    2026-10-31 修三（task-2 / 弱证据虚高）：
+      旧口径是 `if res:` —— 只要引擎返回非空 list 就算命中。后果：
+        · Info / Low 档且未确认的"观测线索"被算成 TP ⇒ TP 虚高；
+        · 一旦这类弱证据端点被挪进 negatives，立刻变成 FP —— 同一份判据
+          在正负样本上给出自相矛盾的结论。
+      新口径（三条任一成立即算命中）：
+        ① `confirmed is True`（已被差分/OOB/跨身份等强通道证实）
+        ② `is_candidate is True`（引擎已自证本族判据可达，如 IDOR 参数存在性）
+        ③ `severity` 档位 >= Medium（复用 _SEV_RANK / _severity_rank）
+      全部是 Info/Low 且未 confirmed/is_candidate ⇒ 不算命中。
+
+    为什么要留②③：`auth_idor_engines.py:154` 的候选参数、以及 admission 型
+    finding 常常**不带 confirmed 字段但 severity 已是 Medium+**，砍掉会误伤
+    真实弱可观测漏洞。三条是"或"关系，任一够强即承认检出能力。
+    """
+    items = res if isinstance(res, list) else ([res] if res else [])
+    for f in items:
+        if not isinstance(f, dict):
+            continue
+        if f.get("confirmed") is True:
+            return True
+        if f.get("is_candidate") is True:
+            return True
+        if f.get("rce_confirmed") is True:
+            return True
+        if _severity_rank(f.get("severity")) >= _SEV_RANK.get("medium", 2):
+            return True
+        # 引擎手拼 dict 缺 severity 是历史形态（XXE/SSTI/NoSQL/EL/RFI 等引擎
+        # 的 check() 直接 return {'type': ..., 'evidence': ...}，不走统一
+        # _finding()，severity 字段从来没写过）。这类 finding 的 type 串
+        # （如 'SSTI-L3 RCE验证'、'NoSQL注入(MongoDB $ne)'）本身就是引擎的
+        # 注入确认结论 —— 只有证据（错误页/回显/命令执行）成立时才构造，
+        # 等价于 Medium+。仅当 type 不含弱证据标记词时才给保底档。
+        #
+        # 2026-11-01 真实站点 FP（example.com 实测）：保底档此前**不看 severity
+        # 是否显式给出** ⇒ 引擎明确自评 `severity: "Info"` 的「虚拟主机发现」
+        # 也走保底档被算成强命中，与上面③「Info 档不算命中」的口径直接矛盾。
+        # 修法：只有 severity **缺失/无法识别**时才走 type 保底档；显式给了
+        # Low/Info 的 finding 一律以引擎自评为准。
+        if _severity_rank(f.get("severity")) >= 0:
+            continue
+        _t = str(f.get("type") or "")
+        if _t and not _WEAK_TYPE_RE.search(_t):
+            return True
+    return False
+
+
 async def _engine_any_hit(ep: str, cls_paths, base: str = DEFAULT_TARGET) -> bool:
     """对单个端点跑给定引擎，任一引擎报结果即算命中（与引擎线真实调用方式一致）。
 
     ep 传完整 http(s) URL 时直接用（真实目标模式）；否则拼在 base 之后（靶场模式）。
+
+    2026-10-31 修（引擎线 FN 的真实主因）：
+      旧实现用**带注入 payload 的 URL** 去取 baseline（`async_get(url)`），
+      引擎随后再把同一 payload 发一遍 ⇒ 两次响应自然一致 ⇒「与基线无差异」
+      ⇒ check() 恒 None。实测 16 个 FN 端点里 6 个（/search /api/cmd /api/sleep
+      /api/tpl /api/rfi /api/xpath）仅仅把 baseline 换成**干净基准**就立刻命中。
+      这不是引擎能力缺口，是标尺自身的对照口径错了 —— 会让所有"引擎线召回"
+      结论系统性偏低。
+      修法：baseline 用 `_benign_url()` 把每个参数值换成 1（保留参数名与个数），
+      拿"参数存在但值无害"的响应作对照；无 query 的端点保持原 URL。
     """
     import asyncio as _aio
     import importlib
     from urllib.parse import urlparse as _up
+    from urllib.parse import urlunparse as _uu
 
     from vulnclaw.core.scanner import AntiScanDetector
     from vulnclaw.core.utils import async_get
@@ -567,7 +893,7 @@ async def _engine_any_hit(ep: str, cls_paths, base: str = DEFAULT_TARGET) -> boo
     param = ep.split("?")[1].split("=")[0] if "?" in ep else ""
     parsed_query = _up(url).query
     try:
-        baseline = await async_get(url, session=None, timeout=10, no_retry=True)
+        baseline = await async_get(_benign_url(url), session=None, timeout=10, no_retry=True)
     except Exception:  # noqa: BLE001
         baseline = (0, "", {})
 
@@ -584,9 +910,30 @@ async def _engine_any_hit(ep: str, cls_paths, base: str = DEFAULT_TARGET) -> boo
                 engine = getattr(importlib.import_module(mod_name), cls_name)()
                 res = await _aio.wait_for(
                     engine.check(url, param, baseline, parsed_query, None), timeout=45)
-                if res:
+                # task-2：非空 dict 不再等于命中 —— 两条路径统一走弱证据口径
+                if _strong_hit(res):
                     return True
             except Exception:  # noqa: BLE001
+                continue
+
+        # 2026-10-31 修二（引擎线范式错配）：
+        #   `check(url, param, baseline, query, session)` 是**参数级**入口；有些引擎
+        #   只实现了**目标级** `scan(target, session)`（IDOREngine / HostHeaderEngine /
+        #   BusinessLogicEngine / DotNetDeserializationEngine …），check() 要么继承
+        #   BaseEngine 的抽象壳、要么内部要求真实调度上下文 ⇒ 恒 None。
+        #   真实扫描器两条路都会走（phases_executor 既调 check 也调 scan），
+        #   评测器只走 check 会把这些引擎整族判成"无能力"。
+        #   实测补 scan 兜底后 IDOR 3 条 + HostHeader 1 条立刻命中，FP 仍为 0。
+        #   注意：scan 只传 target（不带注入值），超时收紧，避免拖长整体评测。
+        for cp in cls_paths:
+            try:
+                mod_name, cls_name = cp.rsplit(".", 1)
+                engine = getattr(importlib.import_module(mod_name), cls_name)()
+                res = await _aio.wait_for(engine.scan(url, None), timeout=60)
+                # task-2：scan 兜底路径同口径（list 非空不代表证据达标）
+                if _strong_hit(res):
+                    return True
+            except Exception:  # noqa: BLE001 - 单引擎调用异常只跳过该引擎，继续下一个
                 continue
     finally:
         AntiScanDetector.analyze_response = _orig
@@ -673,10 +1020,24 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
     t0 = time.time()
 
     tp, fn, na, ep_err = [], [], [], []
+    # 标签漏登记清单：既不在 _ALIAS 也不在 _KNOWN_UNCOVERED ⇒ 这是**评测器自身的口径 bug**
+    # （标签没接上 → 端点被判 NA → 从 Recall 分母里悄悄消失）。必须显式报出来，
+    # 否则"漏映射"会被自动美化成"功能缺口"，Recall 越测越高却没人发现。
+    unregistered: "collections.Counter" = collections.Counter()
+    unknown_ep = []
+    # 严重级欠判：真值要求 min_severity=X，但判定命中结论的严重级低于 X。
+    # 旧口径完全不消费 min_severity（manifest/lab 里声明了却没人读）⇒ 判据把
+    # Critical 判成 Low 也能拿满 TP，Recall 数字虚高。这里只**记录并告警**，
+    # 不直接改判 TP（避免与其它代理正在改的判据抢口径）。
+    sev_shortfall = []
     tier_stat = collections.defaultdict(lambda: {"tp": 0, "fn": 0, "na": 0, "err": 0})
     for ep, spec_meta in expected["endpoints"].items():
         tier = str(spec_meta.get("tier") or "base")
         url = base.rstrip("/") + ep
+        if line != "engine":
+            for _u in _specs_for_unresolved(spec_meta.get("expect") or []):
+                unregistered[_u] += 1
+                unknown_ep.append((ep, _u))
         if line == "engine":
             labels = _engines_for(spec_meta.get("expect") or [])
             specs = None
@@ -689,6 +1050,7 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
             continue
         _reset_http_gates()
         _err0 = getattr(runner, "request_errors", 0)
+        hit_sev = ""
         try:
             if line == "engine":
                 hit = await _engine_any_hit(ep, labels, base=base)
@@ -696,7 +1058,11 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
             else:
                 out = await runner.run(spec_from_url(url, "GET"), specs=specs)
                 hit = bool(out)
-                detail = (out[0].get("evidence") or "")[:60] if out else ""
+                if out:
+                    hit_sev = str(out[0].get("severity") or "")
+                    detail = (out[0].get("evidence") or "")[:60]
+                else:
+                    detail = ""
         except Exception as exc:  # noqa: BLE001
             _log(f"  {ep} 执行异常: {exc}")
             hit, detail = False, ""
@@ -709,17 +1075,36 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
         if hit:
             tp.append((ep, labels[0], detail))
             tier_stat[tier]["tp"] += 1
+            # 严重级欠判核查：真值声明了 min_severity，命中结论的级别低于它 ⇒ 判据把
+            # 洞"判轻了"。这在旧口径下完全不扣分（TP 照记），属于最隐蔽的虚高通道。
+            if line != "engine":
+                _need = _severity_rank(spec_meta.get("min_severity"))
+                _got = _severity_rank(hit_sev)
+                if _need >= 0 and 0 <= _got < _need:
+                    sev_shortfall.append({"endpoint": ep, "required": spec_meta.get("min_severity"),
+                                          "got": hit_sev})
         else:
             fn.append((ep, labels))
             tier_stat[tier]["fn"] += 1
 
     # 负样本：全部声明打过去，任一命中即误报
     fp = []
+    _neg_skipped = 0
+    # 带 header_absent 标记但**未在豁免白名单登记**的声明 id（口径漏登记 → 必须暴露）
+    _neg_unlisted = set()
     for neg_path, _desc in (expected.get("negatives") or {}).items():
         neg_url = base.rstrip("/") + neg_path
         for d in BUILTIN_SPECS:
+            # 豁免理由：靶场确实缺安全头 ⇒ 命中属实（真实 FP 是"端点没这个洞却报了"）。
+            # 但豁免必须是**显式 id 白名单**，不能是"凡 header_absent 一律跳过"——
+            # 后者会随判据增长自动扩口，把新增 header_absent 型声明的真实 FP 也吞掉。
+            if str(getattr(d, "id", "")).lower() in _NEG_SKIP_HEADER_ABSENT_IDS:
+                _neg_skipped += 1
+                continue
             if getattr(d.detect, "header_absent", False):
-                continue  # 靶场确实缺安全头，命中属实而非误报
+                # 走到这里 = 有 header_absent 标记但**未在白名单登记** ⇒ 口径漏登记，
+                # 必须暴露（否则新增的 header_absent 声明会静默退出 FP 判定）
+                _neg_unlisted.add(str(getattr(d, "id", "")))
             try:
                 got = await runner.run(spec_from_url(neg_url, "GET"), specs=[d])
             except Exception:  # noqa: BLE001
@@ -733,8 +1118,17 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
     elapsed = time.time() - t0
     denom_r = len(tp) + len(fn)
     recall = len(tp) / denom_r if denom_r else 0.0
+    # NA 口径（2026-10-30 修）：NA 端点既不进 TP 也不进 FN，旧口径下 denom_r = tp+fn
+    # ⇒ **NA 越多，Recall 分母越小，Recall 反而越高**，且完全无告警。
+    # 现在同时给出**全量口径** coverage：以全部真值端点为分母，NA 计为未检出。
+    # 这不是要把 NA 当 FN 扣分（功能缺口 ≠ 漏报），而是让"分母被悄悄缩小"这件事
+    # 在数字上无处可藏：recall（覆盖口径）与 coverage（全量口径）并列报出，
+    # 两者差距就是 NA 造成的虚高幅度。
+    denom_all = len(tp) + len(fn) + len(na)
+    coverage = len(tp) / denom_all if denom_all else 0.0
     precision = len(tp) / (len(tp) + len(fp)) if (len(tp) + len(fp)) else 0.0
     f1 = (2 * precision * recall / (precision + recall)) if (precision + recall) else 0.0
+    f1_all = (2 * precision * coverage / (precision + coverage)) if (precision + coverage) else 0.0
     total_ep = len(expected["endpoints"])
 
     _line_name = "引擎线（老范式）" if line == "engine" else "声明线（新范式）"
@@ -743,10 +1137,20 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
         "elapsed": round(elapsed, 1), "total_endpoints": total_ep,
         "tp": len(tp), "fn": len(fn), "na": len(na), "fp": len(fp), "err": len(ep_err),
         "recall": round(recall, 4), "precision": round(precision, 4), "f1": round(f1, 4),
+        # NA 显式暴露三件套：全量口径覆盖率 / 被 NA 抹掉的分母 / 虚高幅度
+        "coverage": round(coverage, 4),
+        "f1_all": round(f1_all, 4),
+        "na_rate": round(len(na) / total_ep, 4) if total_ep else 0.0,
+        "recall_inflation": round(recall - coverage, 4),
+        # 评测器自身口径健康度（非检出能力）
+        "unregistered_labels": dict(unregistered),
+        "unregistered_label_endpoints": [{"endpoint": e, "label": u} for e, u in unknown_ep],
+        "severity_shortfall": sev_shortfall,
+        "neg_skipped_header_absent": sorted(_neg_unlisted),
+        "na_detail": na, "request_errors": req_err, "probe_error_endpoints": ep_err,
         "tp_endpoints": [e for e, _l, _d in tp],
         "fn_detail": [{"endpoint": e, "specs": i} for e, i in fn],
         "fp_detail": [{"endpoint": e, "spec": s} for e, s in fp],
-        "na_detail": na, "request_errors": req_err, "probe_error_endpoints": ep_err,
     }
     if json_out:
         return stats
@@ -758,7 +1162,12 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
     # 口径提示：分母为 0 有两种完全不同的原因，必须分开报，否则会误导
     # （"正样本全部探测失败" ≠ "本目标没有正样本"；前者是**数据无效**）。
     if denom_r:
-        print(f"  ★ 检出率 Recall    = {recall*100:6.1f}%   ({len(tp)}/{denom_r} 有声明覆盖的端点)")
+        print(f"  ★ 检出率 Recall    = {recall*100:6.1f}%   ({len(tp)}/{denom_r} 有声明覆盖的端点)"
+              f"   ← 覆盖口径（NA 已剔出分母）")
+        print(f"  ★ 全量覆盖率 Cover = {coverage*100:6.1f}%   ({len(tp)}/{denom_all} 全部真值端点，NA 计未检出)")
+        if len(na):
+            print(f"     ⚠️ 覆盖口径比全量口径高 {(recall - coverage)*100:.1f} 个百分点 "
+                  f"（{len(na)} 个端点被判 NA 后**从分母里消失**）—— 引用 Recall 时必须连带 Coverage")
     elif ep_err and total_ep:
         print("  ★ 检出率 Recall    =    N/A   （正样本全部探测失败 → **本轮数据无效**）")
     else:
@@ -790,9 +1199,25 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
         for ep, sid in fp:
             print(f"    - {ep}  by {sid}")
     if na:
-        print("\n  NA 覆盖缺口（无声明可覆盖，属功能缺口非漏报）:")
+        print("\n  ⚠️ NA 覆盖缺口（无声明可覆盖 —— 功能缺口，但**已从 Recall 分母中剔除**）:")
         for ep in na:
             print(f"    - {ep}")
+        print(f"    共 {len(na)} 个端点（占真值 {len(na)/total_ep*100:.1f}%）"
+              f" ⇒ 只报 Recall 会把这部分缺口藏起来，请以 Coverage 为准")
+    # 评测器自身口径健康度告警：这些都不是"检出能力"问题，而是**数字可信度**问题
+    if unregistered:
+        print("\n  ❌ 评测器口径 bug：以下真值标签**既未登记映射、也未登记为已知缺口**")
+        print("     （等价于漏映射 → 端点被判 NA → Recall 分母悄悄变小）:")
+        for _lb, _n in unregistered.most_common():
+            print(f"    - {_lb}（{_n} 个端点）")
+        print("     修法：在 scripts/eval_prf.py 的 _ALIAS 补映射，或加入 _KNOWN_UNCOVERED 并写明理由")
+    if sev_shortfall:
+        print(f"\n  ⚠️ 严重级欠判 {len(sev_shortfall)} 处（命中结论的严重级低于真值 min_severity）:")
+        for _s in sev_shortfall[:10]:
+            print(f"    - {_s['endpoint']}  要求 {_s['required']} / 实判 {_s['got'] or '(空)'}")
+    if _neg_unlisted:
+        print(f"\n  ❌ 负样本 FP 判定漏登记：以下 header_absent 声明未登记豁免却会被跳过 → "
+              f"真实 FP 被吞: {sorted(_neg_unlisted)}")
     if ep_err:
         print("\n  ERR 探测失败端点（有请求失败 → 结论不可信，单列不冒充干净/漏报）:")
         for ep in ep_err:
@@ -812,7 +1237,7 @@ async def _main(no_lab: bool, line: str = "spec", target: str = "",
                 manifests=None, json_out: bool = False,
                 authorized: bool = False, no_proxy: bool = False,
                 repeat: int = 1, min_f1: float = None,
-                min_recall: float = None) -> int:
+                min_recall: float = None, lab: str = None) -> int:
     """评测入口：真实目标(单) / 自建靶机 / 一个或多个外部测试集清单。"""
     if no_proxy:
         _disable_proxy()
@@ -846,10 +1271,22 @@ async def _main(no_lab: bool, line: str = "spec", target: str = "",
                 _log(f"外部测试集（本地目标）: {src_name} → {base}")
             jobs.append((expected, base, src_name, "manifest"))
     else:
-        if not no_lab and not _ensure_lab():
-            _log("靶机不可用")
-            return 2
-        jobs.append((_load_expected(), DEFAULT_TARGET, "local_lab(自建)", "local_lab"))
+        if lab and lab != "local":
+            # 自建靶场多选（2026-10-31）：--lab hard|mega|mega-logic|meta
+            expected = _load_lab_expected(lab)
+            if expected is None:
+                print(f"[eval] 未知 --lab: {lab}（可选: {', '.join(_LAB_REGISTRY)}）")
+                return 3
+            base = str(expected.get("target") or _LAB_REGISTRY[lab][0])
+            if not no_lab and not _ensure_lab_generic(lab):
+                _log(f"靶机不可用: {lab}")
+                return 2
+            jobs.append((expected, base, f"{lab}(自建)", "lab"))
+        else:
+            if not no_lab and not _ensure_lab():
+                _log("靶机不可用")
+                return 2
+            jobs.append((_load_expected(), DEFAULT_TARGET, "local_lab(自建)", "local_lab"))
 
     if not jobs:
         print("[eval] 所有外部目标都不可用 → 本轮无有效数据（不做任何 0 命中的推断）")
@@ -885,6 +1322,10 @@ async def _main(no_lab: bool, line: str = "spec", target: str = "",
             "na": sum(r["na"] for r in rs),
             "fp": sum(r["fp"] for r in rs),
             "err": sum(r["err"] for r in rs),
+            # 口径健康度：跨目标累加，任何一项非零都说明**数字本身**有问题
+            "unregistered_labels": sum(len(r.get("unregistered_labels") or {}) for r in rs),
+            "severity_shortfall": sum(len(r.get("severity_shortfall") or []) for r in rs),
+            "neg_undeclared_skip": sum(len(r.get("neg_skipped_header_absent") or []) for r in rs),
         }
         d = a["tp"] + a["fn"]
         p = a["tp"] + a["fp"]
@@ -893,8 +1334,19 @@ async def _main(no_lab: bool, line: str = "spec", target: str = "",
         a["f1"] = (round(2 * a["recall"] * a["precision"]
                         / (a["recall"] + a["precision"]), 4)
                    if a["recall"] and a["precision"] else None)
+        # 全量口径：NA 计为未检出（分母 = 全部真值端点），与覆盖口径并列报出。
+        # 这是 NA 口径修正的核心 —— 不让 NA 端点从分母里悄悄消失。
+        _da = a["tp"] + a["fn"] + a["na"]
+        a["coverage"] = round(a["tp"] / _da, 4) if _da else None
+        a["f1_all"] = (round(2 * a["coverage"] * a["precision"]
+                            / (a["coverage"] + a["precision"]), 4)
+                       if a["coverage"] and a["precision"] else None)
+        a["na_rate"] = round(a["na"] / a["total_endpoints"], 4) if a["total_endpoints"] else 0.0
         # 有效性判据：有端点探测失败 → 该轮数字不可信（不是"检出变差"，是**没测成**）
         a["valid"] = a["err"] == 0
+        # 口径有效性：口径自身有 bug（漏映射/漏登记）⇒ 数字不可信，逐项暴露以便定位
+        a["honest"] = (a["unregistered_labels"] == 0
+                       and a["neg_undeclared_skip"] == 0)
         return a
 
     per_run = [_agg(rs) for rs in runs]
@@ -946,21 +1398,41 @@ async def _main(no_lab: bool, line: str = "spec", target: str = "",
             else:
                 print(f"  ✅ 稳定性：{repeats} 轮结论完全一致（无端点结果翻转）")
         else:
-            print(f"  ★ 检出率 Recall    = {agg['recall']*100:6.1f}%")
+            print(f"  ★ 检出率 Recall    = {agg['recall']*100:6.1f}%"
+                  f"  ← 覆盖口径（NA {agg['na']} 个已剔出分母）")
+            print(f"  ★ 全量覆盖率 Cover = {agg['coverage']*100:6.1f}%"
+                  f"  ← 全部 {agg['total_endpoints']} 个真值端点为分母（NA 计未检出）")
             print(f"  ★ 精确率 Precision = {agg['precision']*100:6.1f}%")
+            if agg["na"]:
+                print(f"  ⚠️  Recall 比 Coverage 高 "
+                      f"{(agg['recall'] - agg['coverage'])*100:.1f} 个百分点"
+                      f"（{agg['na']} 个 NA 端点从分母中消失，占真值 "
+                      f"{agg['na_rate']*100:.1f}%）—— 对外引用必须带 Coverage")
+            if not agg["honest"]:
+                print(f"  ❌ 口径不诚实：漏映射标签 {agg['unregistered_labels']} 个 / "
+                      f"负样本漏登记豁免 {agg['neg_undeclared_skip']} 个"
+                      f" ⇒ 本轮 P/R/F1 数字不可信（先修口径再看数字）")
+            if agg["severity_shortfall"]:
+                print(f"  ⚠️  严重级欠判 {agg['severity_shortfall']} 处"
+                      f"（命中结论级别低于真值 min_severity，Recall 不扣分但质量不达标）")
         if unavailable:
             print(f"\n  ⚠️ 不可用目标 {len(unavailable)} 个（**未测**，不计入分母；不是 0 命中）:")
             for _n, _b, _d in unavailable:
                 print(f"    - {_n} → {_b}（{_d}）")
         print("=" * 64)
     ok = (all(not a["fn"] and not a["fp"] and not a["err"] for a in per_run)
-          and not unstable and not unavailable)
+          and not unstable and not unavailable
+          # 口径不诚实 = 数字不可信：即使全绿也不许算通过（否则漏映射会被自动美化）
+          and all(a["honest"] for a in per_run))
     # 可选阈值门禁（CI 用）：给定时按 F1/Recall 数值判定——允许"已知缺口"存在
     # （如 DOM XSS 需浏览器渲染 oracle），但拦大幅回归；未给定时沿用"全清"严格口径。
-    # 注意：不稳定端点/不可用目标/探测失败在两种口径下都视为结果不可信，一律拦截。
+    # 注意：不稳定端点/不可用目标/探测失败/口径不诚实，在两种口径下都一律拦截。
     if min_f1 is not None or min_recall is not None:
         if unstable or unavailable or any(not a["valid"] for a in per_run):
             print("[eval] ❌ 存在不稳定端点/不可用目标/探测失败 → 结果不可信，门禁不通过")
+            return 1
+        if any(not a["honest"] for a in per_run):
+            print("[eval] ❌ 评测器口径不诚实（漏映射/漏登记豁免）→ P/R/F1 不可信，门禁不通过")
             return 1
         if min_f1 is not None and (agg.get("f1") is None or agg["f1"] < min_f1):
             print(f"[eval] ❌ F1 门禁未过: {agg.get('f1')} < {min_f1}")
@@ -980,6 +1452,11 @@ if __name__ == "__main__":
             _s.reconfigure(encoding="utf-8", errors="replace")
     ap = argparse.ArgumentParser()
     ap.add_argument("--no-lab", action="store_true", help="靶机已在跑，跳过拉起")
+    ap.add_argument("--lab", default=None,
+                    choices=("local", "hard", "mega", "mega-logic", "meta"),
+                    help="自建靶场多选（默认 local=8090 local_lab；hard=8091；"
+                         "mega=8092 主线；mega-logic=8092 逻辑差分线；meta=8791）。"
+                         "真值直读对应脚本内 EXPECTED_FINDINGS/LOGIC_BASELINE")
     ap.add_argument("--line", choices=("spec", "engine"), default="spec",
                     help="spec=声明线（默认，快）; engine=引擎线（老范式，慢一些）")
     ap.add_argument("--manifest", dest="manifests", action="append",
@@ -1005,4 +1482,4 @@ if __name__ == "__main__":
     raise SystemExit(asyncio.run(_main(_args.no_lab, _args.line, _args.target,
                                        _args.manifests, _args.json_out, _args.authorized,
                                        _args.no_proxy, _args.repeat, _args.min_f1,
-                                       _args.min_recall)))
+                                       _args.min_recall, _args.lab)))

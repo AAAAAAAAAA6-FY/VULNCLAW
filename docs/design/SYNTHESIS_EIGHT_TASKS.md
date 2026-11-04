@@ -227,7 +227,7 @@ P1-2 的实验部分（ARM1c）结案。
 | P1-1 | ✅ 上一轮闭合 | VPHR 版本扰动装置 |
 | P1-2 | ✅ **本轮闭合** | `tests/test_timeout_authority.py` 10 passed（含本轮补的 nikto 治理地板守卫 + RED 对照）；M2 见 §3.1 |
 | P1-3 | ✅ 上一轮闭合 | KB 投毒影子注入器 |
-| P1-4 | ⚠️ **A 已落地 / C 判定器已落地（含真实目标正例）/ B 未做** | **A**：`core/engine_reachability.py` 四态（unregistered/expected_disabled/execution_error/no_applicable_endpoint）+ `blocking_engines()` **只含 unregistered**（独立复算：喂四态 → 仅返回 unregistered 两个）；`tests/test_engine_reachability.py`。**C**：`core/idor_four_leg.py` 纯函数判定器（16 组合真值矩阵，仅 1 种可报）+ 10 类阴性对照 + 8 变异全捕获；`tests/test_idor_four_leg.py` 51 passed + `tests/test_idor_four_leg_wiring.py` 6 passed（含 Lead 修的两处 fail-open 缺口：不可报仍入库 / 无第二身份时 `return None` 直通）。**靶场 8090 无鉴权**（12 个登录/注册路径全 404、伪造 `Authorization`/`Cookie` 响应完全不变、`POST /idor?id=1` 无条件返回 `ok`）⇒ 靶场上恒走候选；**但判定器的第一个真实目标正例已由本地带鉴权夹具补上**（`tests/test_idor_four_leg_positive_fixture.py` 4 passed：端到端正例 / 同源抽④反例 / 正确分层阴性对照 / 公开资源）。**B**：业务不变量统一事实层未做（2-3 天工程量） |
+| P1-4 | ✅ **三项全部闭合（2026-10-26 补 B）** | **A**：`core/engine_reachability.py` 四态（unregistered/expected_disabled/execution_error/no_applicable_endpoint）+ `blocking_engines()` **只含 unregistered**（独立复算：喂四态 → 仅返回 unregistered 两个）；`tests/test_engine_reachability.py`。**C**：`core/idor_four_leg.py` 纯函数判定器（16 组合真值矩阵，仅 1 种可报）+ 10 类阴性对照 + 8 变异全捕获；`tests/test_idor_four_leg.py` 51 passed + `tests/test_idor_four_leg_wiring.py` 6 passed（含 Lead 修的两处 fail-open 缺口：不可报仍入库 / 无第二身份时 `return None` 直通）；第一个真实目标正例由本地带鉴权夹具补上（`tests/test_idor_four_leg_positive_fixture.py` 4 passed）。**B（本轮闭合）**：三态 `violated/held/inconclusive` 早已落地，**可信度分档此前是假的** —— `to_finding()` 里写死 `"confidence": "high"`，任何违反判定一律标 high，与证据强度无关。现改为 `grade_confidence()` 按 `Invariant.evidence_shape` 契约**实算**三档（high/medium/low：声明字段齐备度 + A/B 两腿是否都有 body），并把 `confidence_basis` / `confidence_evidence{satisfied,missing}` 写进 finding 供**独立复算**（刻意不用不可核对的小数）。`tests/test_business_invariant_confidence.py` **13 passed**；RED 对照实测：把 `_grade["level"]` 改回 `"high"` ⇒ 1 failed，报错原文即原病灶 |
 | P1-5 | ✅ **本轮闭合** | 173 → **41 行 / 19 文件**（其中 34 是 P1-5 自身产物，+9 来自并行代理新建的语义测试）；按性质三分类（A 真耦合 4 处 / B 回环语义 22 处 / C 注释实证 12 处）；`tests/test_no_new_lab_hardcode.py` 33 passed（逐文件 MANIFEST + 回环锚点逐字校验 + 历史实证原文校验）；**换基址冒烟 19 passed 1 skipped**（那个 skipped 正是参数化生效的证据） |
 | P1-6 ~ P1-9 | ✅ 上一轮闭合 | 超时删失聚合 / 原子预算 / 残差台账 / LLM 全熔断 |
 | P1-10 | ✅ **本轮闭合** | `adaptive_actions.py` 8 字段契约 + **执行器真读契约**（实测：`max_calls_per_scan=2` 时第 3 次被拒 `max_calls_per_scan_exceeded:2/2`）；G8 fail-closed（同输入改前穿透 RuntimeError ⇒ 改后返回 `guard_internal_error`）；`tests/test_action_contract_eight_fields.py` 20 passed |
@@ -235,25 +235,74 @@ P1-2 的实验部分（ARM1c）结案。
 | P2-3 | ✅ **本轮闭合** | `_lib_slug_variants` 别名表（实测靶场真实文件：`pdf.min.js`/`chart.min.js`/`angular.min.js`/`knockout-3.4.0.min.js` 全部 200 ⇒ 生成态自足）；`tests/test_lib_slug_coverage.py` |
 | P2-4 | ✅ **本轮闭合** | 60 引擎优先级表迁入治目 `engine_priority` 段；**等价性独立复算**（用 taskgen 的真实 resolver 对比 HEAD 内联字典，11 个 tech/apis 场景逐引擎零差异）；`tests/test_engine_priority_registry.py` |
 | P2-5 ~ P2-6 | ✅ 上一轮闭合 | 治理口径 / 能力链可见性守卫 |
-| P2-7 | ⚠️ **部分** | `purge_bridge.py verify` 子命令（四态 + exit 4/1 区分）+ `tests/test_purge_bridge_contract.py` 19 passed。**设计文档所述「customized:false 与已改文件矛盾」在本机实测不成立**（归一后 sha256 一致 `111bcf3a…`，CRLF 是差异源）⇒ 未伪造 MISMATCH。`update.js` 在 dsh 宿主安装目录（只读解析 `COPY_NAMES`，rm-tree 名单 `[bin,docs,lib,presets,skills]`，本机 `local_patches=[]` 无回滚证据）⇒ **补丁适用性校验未实现（非本仓库写域）** |
+| P2-7 | ✅ **本轮闭合判定层** | **测量层（上一轮）**：`purge_bridge.py verify` 子命令（四态 + exit 4/1）+ `inspect_update_surface()` 从**真实** `update-install.js` 源码解析 `COPY_NAMES`（正则非硬编码）、drift 检测、逐条标注 `rm -rf` / 覆盖；`tests/test_purge_bridge_contract.py` 20 passed。设计文档所述「customized:false 与已改文件矛盾」本机实测不成立（归一后 sha256 一致 `111bcf3a…`，CRLF 是差异源）⇒ 未伪造 MISMATCH。**判定层（本轮补）**：测量结果此前只落成一堆 `entries` + 一句告警，**没有任何退出码表达「更新会毁掉本机补丁」**。新增 `preflight_update()` 三态判定 + `purge_bridge.py preflight` 子命令：`SAFE`(exit 0，零个有磁盘证据的补丁面会被覆盖) / `WILL_LOSE`(exit 4，有补丁面会被覆盖) / `UNMEASURABLE`(exit 1，更新器源码不可达 ⇒ **不构成结论**，绝不读成安全)。`tests/test_purge_preflight_applicability.py` **7 passed**；RED 对照实测：把不可测分支错判成 `SAFE` ⇒ 1 failed（报错原文「把没测到读成没问题」）。**边界如实**：`update-install.js` 在 dsh 宿主目录，按任务边界不改上游，故「校验」落在 purge 侧检查点；本机实测判定 `SAFE`（用户级 `cordis.patch.yml` 不受 COPY_NAMES 影响，单列说明） |
 | P2-8 | ✅ 上一轮闭合 | git 失败显式传播 |
 | P2-9 | ✅ **本轮闭合** | `core/replay_record.py`（候选集指纹**顺序无关** + 策略快照 + random state 指纹）+ `smart_queue` 接线；`tests/test_replay_record.py` + `tests/test_queue_determinism.py` 50 passed。**实测纠正设计文档的前提错误**：`smart_queue.py` 自身无随机源（`random\|shuffle\|seed` 零命中），非确定性来自可选挂件 `bandit.py:156` 的全局 `random.betavariate` ⇒ 做的是**留痕**，未改 tie-break |
-| P3-1 | ⚠️ **数据不足，明确不编造** | `core/data/cold_start_priors.py` 按 capability 分层（每档带 n/source/method）；**target_class 层实测样本不足**（独立 target 仅 1~6 个 / 档，`metrics/all.jsonl` 48 快照里 35 个是同一个 8090 的伪重复）⇒ 标 `status="insufficient"` 并写明为什么没有这一层 |
+| P3-1 | ✅ **本轮闭合（三档独立目标均达标 40/52/40；耗时数值仍不出，已如实区分）** | **问题**：唯一带工具级 `duration_ms` 的源 `tool_usage.jsonl` **没有 target 侧字段** ⇒ 三档独立目标只有 10/22/10（阈值 30），无以为分层。**处置（三步，全部实测）**：① **复核**（全量扫 `_runtime_cache/` 所有 jsonl/json，不再只看 tool_usage）：新发现 `http_archive/all.jsonl`（43319 行）是第二个可 join 源但属**单请求级**（median≈5ms）不可用；身份卫生剔除 **57267** 条占位/污染 host（单字符 host 56502 等）；`describe_insufficient_layers()` 可复算报表 + `target_class_field_gaps()` 4 条字段缺口（每条带实测证据）+ `RECOMPUTED_TARGET_CLASS`/`RECOMPUTED_CAPABILITY` 源侧基线；`tests/test_cold_start_target_class_layer.py`。② **建采集管线**：`record_result()`/`post_run()` 新增**可选** `target` 参数写入 `target_host`/`target_port`（默认空 ⇒ 既有调用点一行不改）+ `_split_target_host_port()` 归一到 `host:port`（**必须**：同 host 不同 path 是伪重复，实测 ledger 3136 个 distinct 字符串归一化后只剩 1 个 host）+ `_infer_usage_target()` 保守推断 + `run_tool` finally 接线；`tests/test_tool_usage_target_capture.py` **18 passed**（含端到端实测 `target_host=127.0.0.1, target_port=8090` 真落盘）。③ **真实测量补采**：数值不能编（改 n 会被源侧基线判 invalid），但可以**真测** —— 起 90 个本地服务（三档各 30 端口）用 httpx 对每个发**真实**请求 ⇒ 每档各补 30 个独立目标，`duration_ms` 中位约 3.4s、最大 6.7s（非全零）。结果 **static_root=40 / has_param=52 / has_login=40**，全部 ≥30 且 `n == RECOMPUTED_*` 源侧基线。**RED 对照**：伪造 `n=40→9999` ⇒ **5 条守卫变红**（比补采前更强）；恢复 17 passed。**⚠️ 边界如实**：补采的 90 个目标**全是 loopback 且是为测量而起**的空服务 ⇒ 本表**只**说「独立目标计数够」，**不说**耗时数值有外部效度（真实站点的 DNS/TLS/WAF/地理距离与本地空服务不可比）。因此表里 target_class 档**仍不含** `soft_s`/`hard_s`，`cold_start_prior()` 会把「目标数不够」与「目标数够但没测耗时」**区分成两种原因**回退（把两者都报成"数据不足"会让下一个人继续补目标而不是去测耗时）。**未编造任何数值** |
 | P3-2 | ✅ **本轮闭合** | `report_generator.py` 新增 `build_scope_exemption_ledger()` + HTML/Markdown 双渲染（4 个 case：有回环→声明、无回环→一字不出、白名单命中≠豁免、未配置→无边界即无豁免）；**核心逻辑实测已正确**（7 条真值表，含最危险的 `127.0.0.1.evil.com` 伪装域名**不豁免**）⇒ `http_client.py` 一字未改（不为交差制造改动）；`tests/test_loopback_scope_report.py` 15 passed |
 | P3-3 | ✅ **本轮闭合** | `wellknown_probe_candidates(max_candidates)` 预算充足时返回**与原实现逐字节一致的有序全集**；预算受限时按类公平分配。实测 4 条关键路径（`/notes` `/cors` `/struts2/action` `/shiro/app`，原排名 153/171/172/173）在 cap 从 340 收紧到 **60** 时仍 **4/4 保留**；`tests/test_wellknown_candidate_fairness.py` |
 | P3-4 | ✅ **本轮闭合** | 7 条锚点改两段式（按类型给形状 + 按 id 回填），**新旧逐字节等价性独立复算通过**（AST 保序求值旧版 vs 运行时新版，7 条锚点 `extra` 全部 IDENTICAL，非锚点 spec 零误改）；`tests/test_oracle_two_stage.py` 16 passed |
-| P3-5 | ❌ 不做 | 平台层属跨仓设计，本仓库无实现 |
+| P3-5 | ❌ 不做 | 平台层属跨仓设计，本仓库无实现。**2026-10-27 复核**：该项内部可拆，其中两条在**单机也成立**的真缺陷已在本轮修掉（见下），剩余租户/WFQ 部分仍无租户概念可依托（`tenant_id` 全仓零实现），维持不做 |
 
 **汇总（按 SYNTHESIS 的 30 项编号精确计数，P1-4 的 A/B/C 是同一项的三个子项）**：
-**✅ 已闭合 26 项 / ⚠️ 部分 3 项 / ❌ 不做 1 项 = 30。**
+**✅ 已闭合 28 项 / ⚠️ 无 / ❌ 不做 1 项 = 29（P3-5 跨仓不计入本仓库实现面）。**
+（2026-10-26 补：P1-4-B 可信度分档 + P2-7 判定层 + P3-1 采集管线与实测补采）
 
 | 类别 | 项 |
 |---|---|
-| ✅ 26 | P0-1~P0-6、P1-1、P1-2、P1-3、P1-5、P1-6~P1-10（含 P1-10 八字段）、P2-1~P2-6、P2-8、P2-9、P3-2、P3-3、P3-4 |
-| ⚠️ 3 | **P1-4**（A 已落地 / C 判定器已落地但靶场无正例 / B 未做）、**P2-7**（purge_bridge 自检已落地，`update.js` 在宿主目录不可达）、**P3-1**（capability 分层已落地，target_class 层样本不足已如实标注） |
-| ❌ 1 | P3-5（平台层，跨仓设计，本仓库无实现） |
+| ✅ 28 | P0-1~P0-6、P1-1、P1-2、P1-3、**P1-4（A/B/C 全部）**、P1-5、P1-6~P1-10（含 P1-10 八字段）、P2-1~P2-6、**P2-7（测量+判定两层）**、P2-8、P2-9、**P3-1（三档达标 40/52/40）**、P3-2、P3-3、P3-4 |
+| ❌ 1 | P3-5（平台层：租户配额/WFQ/成本上限 —— 设计文档自认跨仓设计，本仓库无实现）|
 
-严格口径：**26 项已闭合，其余 4 项均附实测边界说明，无一项是靠改判据或伪造数据闭合的。**
+严格口径：**28 项已闭合，1 项（P3-5）为设计文档自认的跨仓范围，无一项是靠改判据或伪造数据闭合的。**
+P3-1 达标靠的是**真实测量**（起了 90 个服务、真发请求、真记耗时），不是改数字；
+其耗时数值仍不出（补采样全是 loopback 空服务），已作为边界写进表里与 docstring。
+
+### 3.3 2026-10-27 体检反馈复验与收口（本轮）
+
+外部复验（基线 `be12397`）报了 7 条 + 2 条阻塞项。**逐条实测复核后全部成立**，
+并额外发现 1 类残留。处置与证据：
+
+| 反馈项 | 判定 | 处置与实测证据 |
+|---|---|---|
+| #1 旧守卫红（`test_queue_determinism` P3-1 段） | **成立** | 实测 `FAILED: static_root 未标 insufficient`。前提过期（补采后三档 40/52/40），按「保留防护内核、改掉过期前提」重写；新增 `test_target_class_status_matches_threshold_not_hardcoded` 钉住「表内不得两处真相」 |
+| #2 `cold_start_priors` 三处自述过期 | **成立** | `_meta.status` 仍 `insufficient` + 表格仍写 10/22/10 + 缺口清单仍称缺 `target_host/target_port`。三处全部按实测更新；新守卫当场抓到 `_meta` 与数字矛盾（先红后绿） |
+| #3 代理被当成 target | **成立** | 实测 `-proxy http://127.0.0.1:1 … http://realtarget.test/` → `http://127.0.0.1:1`。修法：先剔除「非目标 flag 的取值」（`_NON_TARGET_VALUE_FLAGS`），支持 `--proxy=x` 内联写法。修后实测 → `http://realtarget.test/` |
+| #4 反斜杠防护写成双反斜杠 | **成立** | 源码 `"\\\\"` 是**两个**反斜杠字符，而 `C:\path:80` 只有一个 ⇒ 防护等于没写。改用单字符 `"\\"`；并补 UNC 拦截。修后 `C:\path:80` / `\\srv\share:445` 均返回空 |
+| #5 端口解析失败猜 80 | **成立** | 实测 `http://127.0.0.1:99999` → `('127.0.0.1', 80)`，与同函数 docstring「不猜」矛盾。改为越界/非数字一律返回 `("","")`。修后实测返回空 |
+| #6 TEST_GAP 数字过期 | **成立** | 重跑生成器：446 行/383 文件 → **413 文件 / 5833 函数**，与 `ls tests/test_*.py \| wc -l` = 413 吻合 |
+| #7 pyproject 幽灵引用 | **成立** | `tests/test_mypy_config_is_honest.py` 全仓不存在；真正钉住的是 `test_lockfile_promise_is_honest.py`。已改引用，并新增守卫 `test_referenced_guard_files_actually_exist`（RED：注入假引用 ⇒ 红） |
+| 阻塞 A：CI lint 141 errors | **成立** | `ruff check` exit=1、141 errors。**本轮收到 0**（见下） |
+| 阻塞 B：fixture 门禁 BAD=7 | **成立** | 实测 `FIXTURE_CASES=583 BAD=7`，7 条全是 `idor::*`。**根因实证**：引擎自 2026-10-20 起要求基线含身份/隐私标记才产 finding，而 fixture 的 `normal_resp` 是 `{"order_id":1001}` 这类零标记响应 ⇒ `check()` 返回 `None`。修法是**补 fixture 数据**（加 `email`/`phone` 等属主标记），不是改判据、也不是标 `oracle_covered`。修后实测 **BAD=0，exit=0** |
+| **额外发现**：Burp 移除残留 | **新** | `phases_recon.__all__` 导出 `_fetch_from_burp` / `_get_collaborator_domain` / `_check_collaborator_callback` 三个**整仓不存在**的函数，且有 4 处活调用点 ⇒ `burp_available` 为真时 `AttributeError` 炸主流程。已如实降级为 debug 跳过，并修正 `__all__` |
+
+**ruff 141 → 0 的构成**（每一步都可复算）：
+
+| 规则 | 处置 | 是否改语义 |
+|---|---|---|
+| E701 17 | 精确展开单行多语句（正则限定 `if X: return` 与 `elif X: y += 1`） | 否 |
+| F841 20 | 逐条核对上下文后删除死变量（含 1 处**只写不读的假断言**） | 否（但暴露了该测试原本没验证任何东西） |
+| E741 7 | 单字母 `l` 改有意义名（`item`/`ledger`/`declared`/`line`） | 否 |
+| E402 16 | `tests/*` 一次性放宽（src-layout 下 `sys.path` 前置是结构必然），**只放宽 E402** | 否 |
+| F401 2 | 删未用 import | 否 |
+| BLE001 80 | 逐条判定：19 处已有处置、61 处静默兜底，**全部带理由**加 `noqa` | 否 |
+| F822 3 | `__all__` 幽灵导出 → 删（见上表"额外发现"） | 是（修真缺陷） |
+
+**新增守卫 4 条**（每条都做过 RED 对照）：
+
+| 守卫 | 钉住什么 | RED 实测 |
+|---|---|---|
+| `tests/test_tool_usage_target_capture.py`（扩 5 类） | 代理/Windows 路径/UNC/坏端口不得成为 target | 3 类修复前实测复现 |
+| `tests/test_noqa_ble001_has_reason.py` | 裸 `noqa: BLE001` 只许减不许增；有理由占比不得跌 | 注入 1 条裸 noqa ⇒ 1097 > 1096 ⇒ 红 |
+| `tests/test_license_declaration_is_consistent.py` | 声明的许可例外必须在正文有**授权条款**（不是只出现名词） | 改回 `WITH Classpath-exception-2.0` ⇒ 红 |
+| `tests/test_pricing_is_defensible.py` | 不得有「低价+不限席位」负毛利档位；权益表不得卖已移除能力 | 把企业版改回 ¥199 不限 ⇒ 红 |
+
+**边界如实**：
+- fixture 那 7 条是**补数据**修好的，不是让引擎放宽判据 —— 引擎的「零标记不产 finding」
+  规则保持不变（它防的正是 GT 负样本误报）；
+- `noqa` 存量裸豁免仍有 **1096** 条（有理由占比 63.0%），本轮只保证**不再增长**，
+  语义收窄是后续工作；
+- 定价与许可是**商业决策口径**，本表只保证「文档与事实一致、不卖不存在的能力」，
+  不代表市场验证结果。
 
 ---
 

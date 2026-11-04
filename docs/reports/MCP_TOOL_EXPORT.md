@@ -18,10 +18,10 @@
 
 ## 总览
 
-- 工具总数：**21**
-- 只读/本地：**8**；第三方情报查询：**2**；**真实发包：11**
-- 受 danger_guard 限制：**5**（另有 3 处间接闸门只有一半证据，见各工具详情里的 ⚠️ 项）
-- scope 执法（MCP 层，处理函数里真实出现的调用）：白名单 **2** ／ 仅 scheme **9** ／ 不校验 **10**
+- 工具总数：**19**
+- 只读/本地：**8**；第三方情报查询：**2**；**真实发包：9**
+- 受 danger_guard 限制：**4**（另有 2 处间接闸门只有一半证据，见各工具详情里的 ⚠️ 项）
+- scope 执法（MCP 层，处理函数里真实出现的调用）：白名单 **2** ／ 仅 scheme **7** ／ 不校验 **10**
 - 其中 **5** 把工具的请求经 `http_client` 发出 ⇒ 另受该层 `_scope_guard` 事件钩子约束（**独立维度**，不等于 MCP 白名单）
 - 默认配置下不可用：http.probe
 
@@ -30,8 +30,6 @@
 | 工具 | 分类 | 碰目标 | danger_guard | scope 执法 | 默认可用 |
 |---|---|---|---|---|---|
 | `browser.explore` | **真实发包**（对目标产生流量） | 是 | 否 | 仅 scheme 校验（**不过白名单**） | 是 |
-| `burp.intruder` | **真实发包**（对目标产生流量） | 是 | 是 | 仅 scheme 校验（**不过白名单**） | 是 |
-| `burp.scan` | **真实发包**（对目标产生流量） | 是 | 否 | 仅 scheme 校验（**不过白名单**） | 是 |
 | `code.audit` | 第三方情报查询（不碰授权目标） | 否 | 否 | 不校验目标域 | 是 |
 | `engine.list` | 只读/本地（不出网） | 否 | 否 | 不校验目标域 | 是 |
 | `engine.run` | **真实发包**（对目标产生流量） | 是 | 否 | ALLOWED_SCOPE 白名单（fail-closed） | 是 |
@@ -81,83 +79,6 @@
       "max_actions": {
         "type": "integer",
         "description": "最大交互步数（可选，默认取环境配置）"
-      }
-    },
-    "required": [
-      "url"
-    ]
-  }
-}
-```
-
-### `burp.intruder`
-
-Burp Intruder 模糊测试：对 URL 标记位（默认 FUZZ）逐 payload 发送，收集 status/length/耗时差异表（需要 Burp 运行且已加载 vulnclaw-bridge.jar 1.1.0+；不可用时返回可用性说明）。
-
-- **分类**：**真实发包**（对目标产生流量）
-- **处理函数**：`_tool_burp_intruder`（分发映射已命中）
-- **scope 执法（MCP 层）**：仅 scheme 校验（**不过白名单**） —— 只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单
-- **scope 执法（HTTP 层）**：无 —— 无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）
-- **danger_guard（间接，锚点体内已核对）**：`tool-level(DANGER profiles)` @ `vulnclaw/ai/tools.py` · `class BurpIntruderTool`
-- **annotations**：{"destructiveHint": true, "idempotentHint": false, "openWorldHint": true, "readOnlyHint": false}
-
-```json
-{
-  "name": "burp.intruder",
-  "description": "Burp Intruder 模糊测试：对 URL 标记位（默认 FUZZ）逐 payload 发送，收集 status/length/耗时差异表（需要 Burp 运行且已加载 vulnclaw-bridge.jar 1.1.0+；不可用时返回可用性说明）。",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "url": {
-        "type": "string",
-        "description": "目标 URL，含标记位（如 http://x/?q=FUZZ）"
-      },
-      "payloads": {
-        "type": "string",
-        "description": "逗号分隔的 payload 列表"
-      },
-      "marker": {
-        "type": "string",
-        "description": "标记占位符（默认 FUZZ）"
-      },
-      "concurrency": {
-        "type": "number",
-        "description": "并发数（默认 4，上限 16）"
-      }
-    },
-    "required": [
-      "url",
-      "payloads"
-    ]
-  }
-}
-```
-
-### `burp.scan`
-
-把 URL 提交给本机 Burp Pro Scanner 深度扫描并收割 issues（需要 Burp 运行且 REST API 已开启；未运行时返回可用性说明，不报错崩溃）。
-
-- **分类**：**真实发包**（对目标产生流量）
-- **处理函数**：`_tool_burp_scan`（分发映射已命中）
-- **scope 执法（MCP 层）**：仅 scheme 校验（**不过白名单**） —— 只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单
-- **scope 执法（HTTP 层）**：无 —— 无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）
-- ⚠️ **无 danger_guard 证据**：`tool-level(DANGER profiles)` @ `vulnclaw/ai/tools.py` · `class BurpIssuesTool`（锚点体内**没有**闸门 sentinel `require_tool_approval(`）=> 本条工具**不可**断言受该闸门控制
-- **annotations**：{"destructiveHint": true, "idempotentHint": false, "openWorldHint": true, "readOnlyHint": false}
-
-```json
-{
-  "name": "burp.scan",
-  "description": "把 URL 提交给本机 Burp Pro Scanner 深度扫描并收割 issues（需要 Burp 运行且 REST API 已开启；未运行时返回可用性说明，不报错崩溃）。",
-  "inputSchema": {
-    "type": "object",
-    "properties": {
-      "url": {
-        "type": "string",
-        "description": "目标 URL"
-      },
-      "wait_timeout": {
-        "type": "number",
-        "description": "等待扫描终态的秒数（默认 120）"
       }
     },
     "required": [
@@ -840,7 +761,7 @@ Burp Intruder 模糊测试：对 URL 标记位（默认 FUZZ）逐 payload 发�
       },
       "source": {
         "type": "string",
-        "description": "标注输入来源（strix/burp/nuclei/...）；SARIF 会自动读取 tool 名（可选，与 CLI --source 同义）"
+        "description": "标注输入来源（strix/zap/nuclei/...）；SARIF 会自动读取 tool 名（可选，与 CLI --source 同义）"
       }
     },
     "required": [

@@ -439,7 +439,7 @@ def extract_code(output_file=None):
     IGNORE_DIRS = [
         "__pycache__", ".git", ".venv", ".env", "venv",
         "thirdparty", "chrome_profile_a", "chrome_profile_b",
-        "nyxstrike", "testssl.sh", "sqlmap", "BurpSuite V2026.7.2", "BurpSuite V2026.7.3",
+        "nyxstrike", "testssl.sh", "sqlmap",
         "logs", "outputs", "tmp", ".cache", ".scan_state_*",
         "node_modules", "legacy", "scripts", "tests", DEBUG_DIR,
         ".vectordb", ".nuclei_cache", ".venv",
@@ -460,7 +460,7 @@ def extract_code(output_file=None):
         "*.sqlite3", "*.sqlite", "*.db-journal",
         "*.lock", "*.tmp", "*.temp", "nul",
         "*.txt", "*.md", "*.rst",
-        "cookies.txt", "burp_cookies.json"
+        "cookies.txt"
     ]
     INCLUDE_EXTS = [".py", ".yml", ".yaml", ".json", ".sh", ".bat"]
     # 2026-10-24 体积闸：单文件超过此值一律不收，且在结尾打印被跳过的清单。
@@ -1159,7 +1159,7 @@ def manage_ai_config():
 def system_maintenance():
     print_header("🔧 系统维护")
     print("  1. 扫描器自检（一键检测所有组件）")
-    print("  2. 一键环境恢复（安装依赖 + 配置 Burp）")
+    print("  2. 一键环境恢复（安装依赖 + 生成配置文件）")
     print("  3. 全部执行（自检 + 环境恢复）")
     print("  ---")
     print("  4. 🆕 清理所有扫描缓存和临时文件（含 _runtime_cache）")
@@ -1365,25 +1365,7 @@ def self_test(return_summary=False):
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print(f"   ❌ Playwright 浏览器初始化失败: {e}")
         results.append(False)
-    print("\n10. 检查 Burp 代理连通性...")
-    try:
-        import socket
-        for port in [8081, 8080, 1337]:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(2)
-            result = sock.connect_ex(('127.0.0.1', port))
-            sock.close()
-            if result == 0:
-                print(f"   ✅ Burp 代理正在监听 127.0.0.1:{port}")
-                results.append(True)
-                break
-        else:
-            print("   ⚠️ Burp 代理未监听 (扫描器仍可运行)")
-            results.append(True)
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        print(f"   ⚠️ 无法检查 Burp 代理: {e}")
-        results.append(True)
-    print("\n11. 检查数据库读写权限...")
+    print("\n10. 检查数据库读写权限...")
     db_files = ["vuln_knowledge.db", "chroma.sqlite3"]
     db_ok = True
     for db in db_files:
@@ -1400,7 +1382,7 @@ def self_test(return_summary=False):
     print("\n" + "=" * 60)
     print("   📊 自检报告")
     print("=" * 60)
-    status_names = ["Python 版本", "依赖包", ".env 配置", "AI 模型连接", "关键目录", "第三方工具", "Nuclei 模板", "ChromaDB", "Playwright 浏览器", "Burp 代理", "数据库权限"]
+    status_names = ["Python 版本", "依赖包", ".env 配置", "AI 模型连接", "关键目录", "第三方工具", "Nuclei 模板", "ChromaDB", "Playwright 浏览器", "数据库权限"]
     for i, (name, passed) in enumerate(zip(status_names, results)):
         status = "✅ 通过" if passed else "❌ 失败"
         print(f"{name:.<20} {status}")
@@ -1418,7 +1400,7 @@ def self_test(return_summary=False):
 def setup_environment():
     print_header("🔧 一键环境恢复")
     print("正在安装依赖和配置环境...\n")
-    print("[1/6] 检查 Python 环境...")
+    print("[1/4] 检查 Python 环境...")
     try:
         result = subprocess.run(["python", "--version"], capture_output=True, text=True)
         if result.returncode != 0:
@@ -1428,7 +1410,7 @@ def setup_environment():
     except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print("❌ Python 未安装，请先安装 Python 3.8+")
         return
-    print("\n[2/6] 安装 Python 依赖包...")
+    print("\n[2/4] 安装 Python 依赖包...")
     try:
         if os.path.exists("requirements.txt"):
             subprocess.run(["pip", "install", "-r", "requirements.txt", "-q"], check=False)
@@ -1437,121 +1419,10 @@ def setup_environment():
         print("✅ Python 依赖安装完成")
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         print(f"⚠️ 依赖安装部分失败: {e}")
-    print("\n[3/6] 创建 Burp 日志目录...")
-    burp_log_dir = os.path.expanduser("~/burp_logs")
-    os.makedirs(burp_log_dir, exist_ok=True)
-    print(f"✅ Burp 日志目录已创建: {burp_log_dir}")
-    print("\n[4/6] 生成 Burp 插件...")
-    plugin_dir = os.path.join(PROJECT_ROOT, "thirdparty", "extensions")
-    os.makedirs(plugin_dir, exist_ok=True)
-    plugin_content = '''# -*- coding: utf-8 -*-
-# BurpExtender.py - Cookie/Token 自动导出插件
-import json
-import os
-import time
-import traceback
-from threading import Lock
-from burp import IBurpExtender, IHttpListener
-
-OUTPUT_FILE = os.path.expanduser("~/burp_cookies.json")
-LOCK = Lock()
-
-class BurpExtender(IBurpExtender, IHttpListener):
-    def registerExtenderCallbacks(self, callbacks):
-        self._callbacks = callbacks
-        self._helpers = callbacks.getHelpers()
-        callbacks.setExtensionName("Cookie Exporter")
-        callbacks.registerHttpListener(self)
-        self._data = {}
-        self._save_interval = 2
-        print("[+] Cookie Exporter 已加载")
-        print("[+] 输出文件: " + OUTPUT_FILE)
-        try:
-            if os.path.exists(OUTPUT_FILE):
-                with open(OUTPUT_FILE, "r", encoding="utf-8") as f:
-                    _old = json.load(f)
-                _domains = [k for k in _old if k != "_meta"]
-                print("[+] 已继承历史 Cookie 域 " + str(len(_domains)) + " 个")
-        except Exception as e:
-            print("[!] 读取历史 Cookie 失败（将从头累积）: " + repr(e))
-
-    def processHttpMessage(self, toolFlag, messageIsRequest, messageInfo):
-        if not messageIsRequest:
-            return
-        try:
-            request = messageInfo.getRequest()
-            if request is None: return
-            analyzed = self._helpers.analyzeRequest(request)
-            headers = analyzed.getHeaders()
-            url = messageInfo.getUrl()
-            if url is None: return
-            host = url.getHost()
-            if not host: return
-            cookies = {}
-            tokens = {}
-            for header in headers:
-                h = header.lower()
-                if h.startswith("cookie:"):
-                    for part in header[7:].strip().split(";"):
-                        part = part.strip()
-                        if "=" in part:
-                            k, v = part.split("=", 1)
-                            cookies[k] = v
-                elif h.startswith("authorization:"):
-                    tokens["Authorization"] = header[14:].strip()
-                elif h.startswith("x-api-key:"):
-                    tokens["X-API-Key"] = header[10:].strip()
-            if cookies or tokens:
-                with LOCK:
-                    if host not in self._data:
-                        self._data[host] = {}
-                    self._data[host].update(cookies)
-                    self._data[host].update(tokens)
-                self._save_data()
-        except Exception:
-            print("[!] Cookie Exporter 处理请求异常（插件仍运行）:")
-            traceback.print_exc()
-
-    def _save_data(self):
-        if not self._data:
-            return
-        with LOCK:
-            existing = {}
-            if os.path.exists(OUTPUT_FILE):
-                try:
-                    with open(OUTPUT_FILE, "r", encoding="utf-8") as f:
-                        existing = json.load(f)
-                except Exception:
-                    print("[!] 读取历史 Cookie 文件失败，将重建该文件:")
-                    traceback.print_exc()
-            for domain, items in self._data.items():
-                if domain not in existing:
-                    existing[domain] = {}
-                existing[domain].update(items)
-            existing["_meta"] = {
-                "last_update": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                "domains": len([k for k in existing if k != "_meta"]),
-            }
-            try:
-                with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-                    json.dump(existing, f, indent=2, ensure_ascii=False)
-                print("[+] Cookie 已写盘: " + time.strftime("%H:%M:%S") + " 域数=" + str(existing["_meta"]["domains"]))
-            except Exception:
-                print("[!] 写 cookie 文件失败:")
-                traceback.print_exc()
-'''
-    plugin_path = os.path.join(plugin_dir, "BurpExtender.py")
-    with open(plugin_path, 'w', encoding='utf-8') as f:
-        f.write(plugin_content)
-    print(f"✅ Burp 插件已生成: {plugin_path}")
-    print("\n[5/6] 创建 .env 配置文件...")
+    print("\n[3/4] 创建 .env 配置文件...")
     if not os.path.exists(".env"):
         env_content = '''# ========== AI 模型别名映射 ==========
 AI_MODEL_ALIASES={"1":"glm-4-flash","2":"qwen-plus-2025-07-28","4":"deepseek-ai/DeepSeek-V3.1-Terminus","5":"glm-4.7"}
-
-# ========== Burp 配置 ==========
-BURP_API_URL=http://127.0.0.1:1337
-BURP_API_KEY=
 
 # ========== AI 默认配置（请填写你的 API Key） ==========
 AI_MODEL_CONFIGS={"glm-4-flash":{"api_key":"","base_url":"https://open.bigmodel.cn/api/paas/v4/"},"qwen-plus-2025-07-28":{"api_key":"","base_url":"https://dashscope.aliyuncs.com/compatible-mode/v1"},"deepseek-ai/DeepSeek-V3.1-Terminus":{"api_key":"","base_url":"https://api.siliconflow.cn/v1"},"glm-4.7":{"api_key":"","base_url":"https://open.bigmodel.cn/api/paas/v4/"}}
@@ -1562,7 +1433,7 @@ AI_MODELS=["1","2","4","5"]'''
     else:
         print("✅ .env 已存在，跳过创建")
         print("💡 提醒：请检查 .env 中的 base_url 是否包含正确的 'paas'（不是 'pass'）和 'api'（不是 'apis'）")
-    print("\n[6/6] 创建输出目录...")
+    print("\n[4/4] 创建输出目录...")
     for d in [
         os.path.join(PROJECT_CACHE_DIR, "reports"),
         os.path.join(PROJECT_CACHE_DIR, "logs"),
@@ -1572,20 +1443,15 @@ AI_MODELS=["1","2","4","5"]'''
     print("\n" + "=" * 60)
     print("  ✅ 环境恢复完成！")
     print("=" * 60)
-    print("\n📌 后续步骤:")
-    print("  1. 打开 Burp → Extender → Add → 加载 BurpExtender.py")
-    print("  2. Burp → Project options → Logging → 开启 Request logging")
-    print(f"     日志路径: {burp_log_dir}\\requests.log")
-    print(f"\n📂 Burp 插件位置: {plugin_path}")
     print("\n💡 如果使用 '查看模型评价' 功能卡住，按 Ctrl+C 中断即可，不影响主扫描器。")
 
 # ============================================================
-# 功能6：启动浏览器（走 Burp 代理）
+# 功能6：启动浏览器（走本地抓包代理）
 # ============================================================
 
 
-def start_browser_burp():
-    print_header("🌐 启动浏览器（走 Burp 代理）")
+def start_browser_proxy():
+    print_header("🌐 启动浏览器（走本地代理）")
     print("请选择要启动的浏览器：")
     print("  1. Chrome")
     print("  2. Firefox")
@@ -1597,7 +1463,7 @@ def start_browser_burp():
     if choice not in ["1", "2", "3"]:
         print("❌ 无效选择")
         return
-    port_input = input("请输入 Burp 代理端口（默认 8080）: ").strip()
+    port_input = input("请输入代理端口（默认 8080）: ").strip()
     proxy_port = port_input if port_input else "8080"
     proxy = f"127.0.0.1:{proxy_port}"
     target_url = input("请输入要访问的目标 URL（直接回车使用 https://www.tw.coupang.com）: ").strip()
@@ -1677,7 +1543,7 @@ user_pref("network.proxy.no_proxies_on", "localhost, 127.0.0.1");
             cmd = [edge_path, f"--proxy-server={proxy}", f"--user-data-dir={edge_profile_dir}", "--new-window", target_url]
             subprocess.Popen(cmd, shell=False)
         print(f"✅ {browser_name} 已启动，代理 {proxy}，目标 {target_url}")
-        print("🔍 所有流量将经过 Burp（127.0.0.1:{proxy_port}）")
+        print(f"🔍 所有流量将经过代理（127.0.0.1:{proxy_port}）")
         print(f"📁 用户数据已保存到: {chrome_profile_dir if browser_cmd == 'chrome' else (edge_profile_dir if browser_cmd == 'edge' else firefox_profile_dir)}")
         print("💡 下次启动将自动恢复登录状态，无需重新登录。")
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
@@ -1831,10 +1697,6 @@ def health_check_and_fix():
         try:
             default_env = '''# ========== AI 模型别名映射 ==========
 AI_MODEL_ALIASES={"1":"glm-4-flash","2":"qwen-plus-2025-07-28","4":"deepseek-ai/DeepSeek-V3.1-Terminus","5":"glm-4.7"}
-
-# ========== Burp 配置 ==========
-BURP_API_URL=http://127.0.0.1:1337
-BURP_API_KEY=
 
 # ========== AI 默认配置（请填写你的 API Key） ==========
 AI_MODEL_CONFIGS={"glm-4-flash":{"api_key":"","base_url":"https://open.bigmodel.cn/api/paas/v4/"},"qwen-plus-2025-07-28":{"api_key":"","base_url":"https://dashscope.aliyuncs.com/compatible-mode/v1"},"deepseek-ai/DeepSeek-V3.1-Terminus":{"api_key":"","base_url":"https://api.siliconflow.cn/v1"},"glm-4.7":{"api_key":"","base_url":"https://open.bigmodel.cn/api/paas/v4/"}}
@@ -2425,7 +2287,7 @@ def main():
             elif choice == "4":
                 system_maintenance()
             elif choice == "5":
-                start_browser_burp()
+                start_browser_proxy()
             elif choice == "0":
                 print("👋 退出工具")
                 return 0
@@ -2449,7 +2311,7 @@ def main():
             print("  2. 提取所有脚本内容及路径")
             print("  3. 🔧 切换 AI 配置（预设/交互式向导/任务分配）")
             print("  4. 🔧 系统维护（自检 + 环境恢复 + 清理缓存 + 健康检查）")
-            print("  5. 🌐 启动浏览器（走 Burp 代理）")
+            print("  5. 🌐 启动浏览器（走本地代理）")
             print("  ---")
             print("  0. 退出")
             print("=" * 60)
@@ -2467,7 +2329,7 @@ def main():
                 system_maintenance()
                 wait_enter()
             elif choice == "5":
-                start_browser_burp()
+                start_browser_proxy()
                 wait_enter()
             elif choice == "0":
                 print("👋 退出工具")

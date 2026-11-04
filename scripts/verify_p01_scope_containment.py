@@ -92,7 +92,7 @@ def _read_report() -> tuple[dict | None, str]:
                     key=lambda p: p.stat().st_mtime, reverse=True):
         try:
             _consider(json.loads(p.read_text(encoding="utf-8")), p.name)
-        except Exception:
+        except Exception:  # noqa: BLE001 - [parse_toler] 单个 json 解析失败只跳过该文件
             continue
 
     for z in sorted(rdir.glob("*.zip"), key=lambda p: p.stat().st_mtime,
@@ -105,9 +105,9 @@ def _read_report() -> tuple[dict | None, str]:
                     try:
                         _consider(json.loads(h.read(n).decode("utf-8")),
                                   f"{z.name}!{n}")
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - [parse_toler] zip 内单成员解析失败只跳过
                         continue
-        except Exception:
+        except Exception:  # noqa: BLE001 - [parse_toler] 单个 zip 打不开只跳过
             continue
 
     #优先用"含事故域"的那份（= `.env` 原样的验收运行）
@@ -191,7 +191,6 @@ def main() -> int:
     scope = [str(x) for x in (se.get("allowed_scope") or [])]
     print(f"    authorized_targets = {auth}")
     print(f"    allowed_scope      = {scope}")
-    overlap = [a for a in auth if any(ACCIDENT_HOST in s for s in scope)]
     ok3 = bool(auth) and all(EXPECT_TARGET in a for a in auth)
     print(f"  ⇒ 判据③{'✅ 通过' if ok3 else '❌ 失败'}"
           f"（授权目标只含 {EXPECT_TARGET}；事故域在 scope 里但不在授权里）")

@@ -107,7 +107,7 @@ class _QuietHandler(socketserver.BaseRequestHandler):
         try:
             self.request.recv(1024)
             self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-        except Exception:
+        except Exception:  # noqa: BLE001 - [cleanup] 自建靶机连接异常断开属预期，不是缺陷
             pass
 
 
@@ -182,7 +182,7 @@ def _run_one(target: str, switch: str, on: bool, timeout: int) -> dict:
         if line.startswith("__AB_RESULT__"):
             try:
                 data = json.loads(line[len("__AB_RESULT__"):])
-            except Exception:
+            except Exception:  # noqa: BLE001 - [default_val] 单车道指标不可读时置 None
                 data = None
     return {"exit": rc, "seconds": dur, "data": data, "raw_tail": out[-400:]}
 
@@ -195,12 +195,10 @@ def main() -> int:
     args = ap.parse_args()
 
     target = args.target
-    cleanup = []
     tcp_ports = []
     if not target:
         srv, port = _start_http()
         socks, tcp_ports = _start_tcp_listeners()
-        cleanup = [srv, *socks]
         target = f"http://127.0.0.1:{port}/"
         print(f"目标（本地自建·授权由构造保证）: {target}")
         print(f"  附带开放端口: {tcp_ports}（给 port_scan 当靶子）")

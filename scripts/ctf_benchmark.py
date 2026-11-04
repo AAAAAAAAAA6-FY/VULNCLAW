@@ -249,14 +249,14 @@ class _FixtureProc:
 
         try:
             loop = proc._loop  # noqa: SLF001 - 适配层专用
-        except Exception:
+        except Exception:  # noqa: BLE001 - [best_effort] 取私有 loop 属性失败即视为无 loop
             loop = None
         coro = None
         try:
             coro = proc.kill()
         except ProcessLookupError:
             return
-        except Exception:
+        except Exception:  # noqa: BLE001 - [best_effort] kill 返回非协程时按无协程处理
             coro = None
         if coro is None:
             return
@@ -264,18 +264,18 @@ class _FixtureProc:
             if loop is not None and not loop.is_closed() and loop.is_running():
                 asyncio.run_coroutine_threadsafe(_drain(coro), loop)
                 return
-        except Exception:
+        except Exception:  # noqa: BLE001 - [best_effort] 尽力把协程投到运行中的 loop，失败走下一策略
             pass
         try:
             asyncio.run(_drain(coro))
-        except Exception:
+        except Exception:  # noqa: BLE001 - [best_effort] 尽力 asyncio.run 排空协程，失败不影响判分
             pass
 
 
 async def _drain(coro):
     try:
         await coro
-    except Exception:
+    except Exception:  # noqa: BLE001 - [best_effort] 排空协程时目标异常即为已结束
         pass
 
 
@@ -321,7 +321,7 @@ def _start_fixture(ch: dict):
             with urllib.request.urlopen(url, timeout=1.5) as r:
                 if r.status < 500:
                     return handle
-        except Exception:
+        except Exception:  # noqa: BLE001 - [default_val] 等待后重试，失败不影响后续判定
             time.sleep(0.25)
     handle.kill()
     return None
@@ -355,7 +355,7 @@ def online_get(url: str, auth=None, timeout: float = 12.0):
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - [best_effort] 在线取样本失败已记日志，继续下一个
         _log(f"online_get fail {url}: {e}")
         return None
 
@@ -411,7 +411,6 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
     os.environ["AI_MODE"] = "0"
     os.environ["AI_MODELS"] = ""
     os.environ["ALLOWED_SCOPE"] = _target_host(ch)
-    env = dict(os.environ)
 
     # 2026-10-18 烟测实测：capture=True 分支在 Windows 上会挂死 —— scan.py 子进程
     # 退出后 communicate() 仍等不到 EOF（asyncio proactor 管道 + 子进程孙代继承写端的
@@ -445,7 +444,7 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
             # 判分以报告内容为准，不因进程收割问题丢弃真实产出。
             try:
                 proc.kill()
-            except Exception:
+            except Exception:  # noqa: BLE001 - [cleanup] 超时后 kill 残留进程失败不影响按报告判分
                 pass
         return {"timeout": rc is None, "returncode": -1 if rc is None else rc,
                 "success": True,  # 成败交给报告 glob 判定，rc 不再一票否决
@@ -464,8 +463,7 @@ def run_scanner(ch: dict, scan_dir: Path, t0: float):
         # glob 也失败时错误信息里如实记录超时。
         pass
     proc_returncode = int(result.get("returncode") or 0)
-    proc_stdout = ""
-    proc_stderr = str(result.get("stderr") or "")
+
     time.sleep(1.0)
     prefix = _expected_report_prefix(ch)
     cands = sorted(REPORTS_DIR.glob(f"report_*{prefix}*.json"), key=lambda p: p.stat().st_mtime)
@@ -517,7 +515,7 @@ def score(ch: dict, report_path):
         return out
     try:
         data = json.loads(Path(report_path).read_text(encoding="utf-8"))
-    except Exception:
+    except Exception:  # noqa: BLE001 - [parse_toler] 报告解析失败返回空统计，不中断批量
         return out
     vulns = data.get("vulnerabilities") or []
     out["findings"] = len(vulns)
@@ -533,7 +531,7 @@ def score(ch: dict, report_path):
         try:
             if float(v.get("confidence", 0) or 0) >= 0.8:
                 out["confirms"] += 1
-        except Exception:
+        except Exception:  # noqa: BLE001 - [best_effort] confidence 非数值时不计 confirm，不中断统计
             pass
         vt_norm = vtype.lower().replace("_", "").replace("-", "")
         loose = any(a.lower() in vt_norm for a in aliases) or vt_l in vt_norm

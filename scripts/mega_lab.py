@@ -199,10 +199,19 @@ class MegaHandler(BaseHTTPRequestHandler):
         return inst
 
     def _delegate_do(self, cls, method):
+        inst = self._delegate(cls)
         try:
-            getattr(self._delegate(cls), method)()
+            getattr(inst, method)()
         except Exception as e:  # noqa: BLE001
             self.send_error(500, f"delegate {cls.__name__}.{method} failed: {e}")
+        finally:
+            # 2026-10-30 连接关闭同步：BaseHTTPRequestHandler.send_header('Connection','close')
+            # 的 close_connection=True 特判写在**被委托实例**上（inst 是 __new__ 出来的另一个
+            # 对象），而外层 handle_one_request 检查的是 MegaHandler 实例（self）的
+            # close_connection ⇒ 委托路径响应头里明明有 Connection: close 却永不关连接，
+            # aiohttp keep-alive 读无 body 的 302 时等 EOF 挂死（/open_redirect 系全超时）。
+            # 处理完把实例状态写回 self，语义与直连 8091 一致。
+            self.close_connection = getattr(inst, "close_connection", self.close_connection)
 
     def _send_baseline(self):
         merged = {

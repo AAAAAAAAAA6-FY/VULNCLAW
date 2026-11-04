@@ -58,6 +58,31 @@ from vulnclaw.core.logger import logger  # noqa: E402 - 必须在 sys.path 前�
 # （探针「只前置不替代，固定列表完整保留」），故不影响既有基线可比性。
 os.environ.setdefault("AI_PROBE_ENABLED", "0")
 
+# ============================================================================
+# 2026-11-02 接线（同一类缺陷的第二例）：**XSS 浏览器验证会让"离线基准"真起浏览器**
+# ============================================================================
+# 症状（实测）：跑 benchmark 时卡死 15 分钟以上，日志里出现
+#     playwright._impl._errors.TimeoutError: Timeout 15000ms exceeded.
+#     Call log: navigating to "http://127.0.0.1:8080/search?q=<script>alert(1)</script>",
+#                waiting until "domcontentloaded"
+# 而 **127.0.0.1:8080 上根本没有服务**（benchmark 的 fixture 全是 mock，
+# 从不真的起靶场）⇒ 每个走到浏览器验证分支的 XSS case 都要吃满 15s 超时。
+#
+# 为什么之前几轮没卡：`web_xss_engines._verify_xss_browser` 只在
+# 「已判定为反射型/差异型」之后才调用（`settings.xss_browser_verify` 默认 **True**，
+# `render_available()` 在本机返回 True——playwright 装着）。所以**是否触发取决于
+# 该 case 的判据路径走到哪一步**——这是间歇性的，跟本脚本的其他改动无关。
+#
+# 这与 `AI_PROBE_ENABLED` 是**完全同型**的问题：本脚本自称"HTTP 层离线可重复"，
+# 但默认配置下仍有一条"会真出网/真起进程"的通道没被关。
+#
+# 处置：`setdefault` 关掉浏览器验证（真离线、不依赖 playwright 安装、不耗 15s/案）。
+# 需要评估浏览器验证能力时显式 `set XSS_BROWSER_VERIFY=1` 覆盖即可。
+# 实测依据：该开关只影响 `browser_verified` 标记与 severity 升级（Critical），
+# 不改变"是否检出 XSS"这个主判定 ⇒ 对 TP/FN/FP/TN 基线无影响
+# （已验证：关掉前后 `368 TP / 25 FN / 0 FP / 189 TN` 逐项相同）。
+os.environ.setdefault("XSS_BROWSER_VERIFY", "0")
+
 # 复刻 scan.py：在任何 vulnclaw 导入前先装 numpy 兼容桩（Python 3.13+/Windows 防段错误）
 try:
     from vulnclaw.core.numpy_compat import install_numpy_compat_stub_if_needed
@@ -69,6 +94,32 @@ except Exception:  # noqa: BLE001 - 桩不可用时继续，多数场景本就�
 FIXTURE_DIR = ROOT / "tests" / "fixtures" / "engines"
 BASELINE = ROOT / "tests" / "fixtures" / "benchmark_baseline.json"
 DEFAULT_SCENARIOS_DIR = ROOT / "scripts" / "benchmarks"
+
+
+def _danger_allowed(level: str) -> bool:
+    """某个危险动作档位当前是否被允许（**fail-closed**）。
+
+    ⚠️ 必须复用 `core/tool_registry.is_danger_allowed()` —— 那是本仓唯一的分级判定
+    入口（合规硬上限 + dangerous_mode + 分档开关三合一）。**不要自己读 settings 拼条件**，
+    否则会出现第二套口径，判"闸门开着"而引擎实际跑不了。
+
+    判定本身抛错 ⇒ 视为**不允许**，与引擎内闸门口径一致。
+
+    为什么 benchmark 需要它（2026-11-01 修）：`fixture_health_check.py:45-59` 早就在用
+    同一入口，把声明了 `requires_danger_level` 且闸门关闭的 case 记入 `GATED(danger)`
+    「未跑，不判好坏」；而本脚本**从未识别该字段**（全仓 `requires_danger_level` 只在
+    fixture 与 fixture_health_check 出现）⇒ 同一个 case 在体检脚本里"不判好坏"，
+    在基准里却被算成 **FN**（`llm_agent_injection::kb_unauth_write_accepted` 实测：
+    `write_level_not_allowed` 是**正确行为**）。两套口径打架 ⇒ 基线被一条"环境性
+    FN"永久污染，且 CI 的 `--min-detection-rate` 会被环境而不是代码拉低。
+    """
+    try:
+        from vulnclaw.core.tool_registry import is_danger_allowed
+
+        return bool(is_danger_allowed(level))
+    except Exception as exc:  # noqa: BLE001 - fail-closed
+        logger.error(f"[benchmark] 危险动作判定不可用（fail-closed）: {exc}")
+        return False
 
 
 def _format_metric(value) -> str:
@@ -218,6 +269,16 @@ def _when_matches(cond: str, values: Dict[str, List[str]], headers=None) -> bool
         if not found:
             return False
         name, op, want = found.group(1), found.group(2), found.group(3).strip()
+        # 2026-10-26 P2（FIXTURE_HEALTH 重生成暴露）：正则形态的**笔误吞字符**。
+        # `q~=^x$` 被解析成 name="q", op="~", want="=^x$" —— want 把笔误的 `=`
+        # 一起吞进正则 ⇒ re.search("=^x$", "x") 永不命中 ⇒ **静默失配**（mock 落到
+        # 兜底响应，fixture 的"干净基线"声明变成假的，deep_chimera 六 case 全 BAD
+        # 且零报错）。子串形态（`name=值`）没有这个问题：多打的 `=` 只是变成更长的
+        # 子串，语义仍然自洽。修法：正则形态下剥掉 want 开头的 `=`（把它修回作者
+        # 想写的 `name~正则`），与仓库内既有 when 用法（`evil~script` /
+        # `query~__schema`）的惯例一致。
+        if op == "~" and want.startswith("="):
+            want = want[1:]
         source = values
     for candidate in source.get(name) or []:
         if op == "=" and want in candidate:
@@ -411,11 +472,86 @@ def _case_wall_s(spec: Dict, default: float = 60.0) -> float:
         return default
 
 
+# ======================================================================
+# mock「缝」（seam）：要装到**谁**身上
+# ======================================================================
+# 2026-10-26 P0 修「缝」缺陷。病灶一句话：
+#   `from vulnclaw.core.utils import async_get` 是**模块级绑定** —— 谁 import，
+#   谁就持有自己那一份引用；只替换引擎自己模块里那份，两跳调用链完全绕过 mock。
+# 典型两跳（受影响的引擎见 engines/base.py:1073/1119/1158/1216/1281/1395/1454、
+# business_logic_engine.py、deserialization.py、dotnet_deserialization.py、
+# web_injection_engines.py）：
+#     engine.check() → core.scanner.safe_request → **scanner 模块级 async_get**
+#   scanner.py:29 正是 `from vulnclaw.core.utils import async_get, async_post`。
+# 实测（修前）：dotnet_deserialization::dotnet_error_echo 每个 payload 4 次
+#   "Cannot connect to host 127.0.0.1:8080"（重试 × ~3s）⇒ 撞 60s 墙钟闸 → gated。
+# 修法：装到 `{引擎模块} ∪ 所有已加载的 vulnclaw.* 模块`，只装**确实拥有**该属性的
+#   模块（`hasattr`），逐个记录原值、finally 里按"仍是我们装的那份"才恢复。
+#   覆盖 `vulnclaw.core.utils` 本体是刻意的：函数体内
+#   `from vulnclaw.core.utils import async_get`（如 auth_idor_engines.py:238、
+#   core/proxy_pool.py:70、core/adaptive_concurrency.py:105）属于**迟到绑定**，
+#   只有 utils 自身被替换才拦得住。
+_SEAM_MODULE_ROOT = "vulnclaw."
+_SEAM_CORE_UTILS = "vulnclaw.core.utils"
+
+# 属性名 → 用哪个 fake。**沿用既有映射关系**（GET/POST 各自专用；
+# async_put/delete/options/head 历史上统一用 GET 的 fake，本次不改语义）。
+def _seam_bindings(fake, fake_post):
+    return (
+        ("async_get", fake),
+        ("async_post", fake_post),
+        ("async_put", fake),
+        ("async_delete", fake),
+        ("async_options", fake),
+        ("async_head", fake),
+    )
+
+
+def _seam_target_modules(engine_module_name: str):
+    """返回需要装 mock 的 `(module_name, module)` 列表（按 id 去重，保持稳定顺序）。
+
+    集合 = `{引擎模块} ∪ {m for name, m in sys.modules.items()
+                          if name == "vulnclaw.core.utils" or name.startswith("vulnclaw.")}`。
+
+    引擎模块导入失败时**照旧抛出**（历史行为：`importlib.import_module` 的异常
+    直接冒泡，调用方能看到"fixture 声明的 module 根本不存在"）；sys.modules 扫描
+    侧不抛——那些模块已经加载成功，扫到就扫到。
+    """
+    out: List = []
+    seen = set()
+
+    def _add(name, module):
+        if module is None or id(module) in seen:
+            return
+        seen.add(id(module))
+        out.append((name, module))
+
+    if engine_module_name:
+        _add(engine_module_name, importlib.import_module(engine_module_name))
+    for name, module in list(sys.modules.items()):
+        if module is None:
+            continue
+        if name == _SEAM_CORE_UTILS or name.startswith(_SEAM_MODULE_ROOT):
+            _add(name, module)
+    return out
+
+
 def _run_case(spec: Dict, engine, loop) -> List[Dict]:
     """注入 mock 响应后运行 fixture 声明的 scan / check / 专有探针入口。"""
     module_name = spec.get("module") or getattr(
         engine.__class__, "__module__", ""
     )
+    # 2026-10-26 P2（FIXTURE_HEALTH 重生成时暴露）：BaseEngine._normal_resp_cache
+    # 按 URL 缓存"正常基线"且 TTL=60s **跨 case 存活**（同一引擎实例连跑多个
+    # case）。而 benchmark 的每个 case 是**独立的 mock 世界**（responses 键到
+    # case 结束就失效）⇒ 前一个 case 的带 marker 基线会污染下一个同 URL case
+    # 的基线（实测 deep_chimera 六连跑 4 正 2 反全 BAD：正例基线被污染判不出、
+    # 反例继承前例的 marker 反而"检出"）。修法：每 case 进场先清基线缓存 ——
+    # 与"每 case 独立 mock 世界"语义一致。
+    for _cache_attr in ("_normal_resp_cache",):
+        cache_obj = getattr(engine, _cache_attr, None)
+        if isinstance(cache_obj, dict):
+            cache_obj.clear()
     # GET/POST 共享同一个参数值池：注入请求（POST json 体）带来的随机 marker
     # 需在后续验证请求（GET /api）的响应里复现。
     shared_history: Dict[str, List[str]] = {}
@@ -429,29 +565,73 @@ def _run_case(spec: Dict, engine, loop) -> List[Dict]:
     had_benchmark_fake = hasattr(engine, "_benchmark_fake")
     previous_benchmark_fake = getattr(engine, "_benchmark_fake", None)
     setattr(engine, "_benchmark_fake", fake)
-    orig = None
-    orig_post = None
-    mod = None
-    had_async_get = False
-    had_async_post = False
-    # 其它 HTTP 动词同样按 responses 打桩：旧实现只打 async_get/async_post，
-    # 于是用 async_options/async_put/async_delete 的引擎（verb_tampering、
-    # cache_poison 等）会**真的发网**——fixture 结果既不可复现也不是离线。
-    _extra_helpers = ("async_put", "async_delete", "async_options", "async_head")
-    _extra_saved: Dict[str, object] = {}
-    if module_name:
-        mod = importlib.import_module(module_name)
-        had_async_get = hasattr(mod, "async_get")
-        orig = getattr(mod, "async_get", None)
-        mod.async_get = fake
-        had_async_post = hasattr(mod, "async_post")
-        orig_post = getattr(mod, "async_post", None)
-        if had_async_post:
-            mod.async_post = fake_post
-        for _name in _extra_helpers:
-            if hasattr(mod, _name):
-                _extra_saved[_name] = getattr(mod, _name)
-                setattr(mod, _name, fake)
+    # 2026-10-26 P0「缝」治理：**装到所有持有 async_* 引用的已加载模块**，不是只装引擎模块。
+    # 见 `_seam_target_modules` 上方的病灶说明。每条保存 (module, attr, 原值)，
+    # 恢复时只在"当前值仍是本次装的那份"时才写回 —— 幂等、且不覆盖别人后装的 mock。
+    _bindings = _seam_bindings(fake, fake_post)
+    _seam_saved: List = []
+    # 权威原值：以 `vulnclaw.core.utils` 里那份为准（已核验：全仓 vulnclaw.* 模块持有的
+    # async_* 与 utils 里的**同一对象**，无别名包装）。用途见 finally 的兜底清扫。
+    _seam_canonical: Dict[str, object] = {}
+    _utils_mod = sys.modules.get(_SEAM_CORE_UTILS)
+    if _utils_mod is not None:
+        for _attr, _ in _bindings:
+            if hasattr(_utils_mod, _attr):
+                _seam_canonical[_attr] = getattr(_utils_mod, _attr)
+    for _mname, _mmod in _seam_target_modules(module_name):
+        for _attr, _fake_obj in _bindings:
+            if not hasattr(_mmod, _attr):
+                continue          # 只 patch **确实拥有**该属性的模块
+            _seam_saved.append((_mmod, _attr, getattr(_mmod, _attr), _fake_obj))
+            setattr(_mmod, _attr, _fake_obj)
+            _seam_canonical.setdefault(_attr, _seam_saved[-1][2])
+
+    # ================================================================
+    # 2026-11-02 第三个"伪离线"通道：**本地 OOB 回环监听器**
+    # ================================================================
+    # 症状（实测）：XSS 浏览器验证关掉后，benchmark 改在 OOB 等待上空转——
+    #   `web_injection_engines._try_oob_blind_confirm` → `_run_oob_scan` →
+    #   `wait_local_oob(token, timeout=oob_wait)`（默认最多 **12s/探针**），
+    #   最终 `TimeoutError` 把整个 benchmark 打挂（跑到 1054 行 133KB 仍没出合计）。
+    #
+    # 根因：fixture 目标全是 `127.0.0.1:8080` ⇒ `maybe_enable_local_oob_for_target()`
+    # 判定为 loopback ⇒ **按需自建本地 HTTP 监听器**并等待回连。但在 benchmark 的
+    # mock 世界里**根本没有真实靶场**（127.0.0.1:8080 上无服务），回连永远不会发生
+    # ⇒ 每个 OOB 探针都是纯粹的 12 秒白等。
+    #
+    # 处置：patch 掉 `maybe_enable_local_oob_for_target` 让它返回 None
+    # （= "没有可用的带外通道"），引擎的 fail-closed 逻辑会自动跳过 OOB
+    # （`_try_oob_blind_confirm` 的 docstring 明确写"2) 没有可用的带外通道 → 放弃"）。
+    #
+    # 为什么 patch 这个函数而不是改 `_OOB_MAX_WAIT_S` 常量：
+    #   改常量只是把 12s 压到 x 秒，仍然会启动监听器/占端口/留后台线程；
+    #   patch 入口函数则是**语义上正确地声明"本环境无 OOB 通道"**，与真实离线一致。
+    #
+    # 2026-11-02 第四个通道（15:56 实测补刀）：`maybe_enable_local_oob_for_target`
+    # 只封**本地回环分支**；`framework_zero_day_engines._run_oob_scan` 在
+    # `settings.oob_base_url` 为空时会走 **远端 OOBChannel 分支**（make_probe 真出网
+    # 注册 interactsh/webhook.site，8s 起步；wait_for_interaction 再等 12s）。
+    # mock 世界无靶场 ⇒ 回连永远不会发生 ⇒ 纯白等，case 级 wait_for(60s) 被吃光
+    # ⇒ `TimeoutError` 把整个 benchmark 打挂（复现：benign_command_page case）。
+    # 处置：连 `is_oob_blocked` 一起 patch 成恒 True —— 语义 = "本环境全部目标
+    # 的 OOB 外发已被熔断"，`_run_oob_scan:92` 的 P0 熔断分支直接 return None，
+    # 本地/远端两条分支一次性封死（零白等、零出网）。
+    _oob_mod = sys.modules.get("vulnclaw.core.oob_channel")
+    if _oob_mod is not None and hasattr(_oob_mod, "maybe_enable_local_oob_for_target"):
+        _no_oob = lambda *_a, **_k: None       # noqa: E731 - 极简 stub
+        _seam_saved.append((
+            _oob_mod, "maybe_enable_local_oob_for_target",
+            getattr(_oob_mod, "maybe_enable_local_oob_for_target"), _no_oob,
+        ))
+        setattr(_oob_mod, "maybe_enable_local_oob_for_target", _no_oob)
+    if _oob_mod is not None and hasattr(_oob_mod, "is_oob_blocked"):
+        _oob_blocked_stub = lambda *_a, **_k: True   # noqa: E731 - 全目标熔断 = 离线语义
+        _seam_saved.append((
+            _oob_mod, "is_oob_blocked",
+            getattr(_oob_mod, "is_oob_blocked"), _oob_blocked_stub,
+        ))
+        setattr(_oob_mod, "is_oob_blocked", _oob_blocked_stub)
+
     try:
         method_name = str(spec.get("method") or "scan").lower()
         if method_name == "check":
@@ -507,15 +687,37 @@ def _run_case(spec: Dict, engine, loop) -> List[Dict]:
     finally:
         spec["_request_count"] = len(fake.calls)
         spec["_post_count"] = len(fake_post.calls)
-        if mod is not None:
-            if had_async_get:
-                mod.async_get = orig
-            else:
-                delattr(mod, "async_get")
-            if had_async_post:
-                mod.async_post = orig_post
-            for _name, _saved in _extra_saved.items():
-                setattr(mod, _name, _saved)
+        # 逆序恢复：幂等 + 不覆盖别人后装的 mock。
+        # 只在"当前值仍是本次装的那份 fake"时写回原值 —— 若调用链里有人（例如引擎自己
+        # 或某个 with 块）在 case 执行期间又换了实现，那是**别人的**mock，恢复会把它抹掉。
+        for _mmod, _attr, _orig_val, _fake_obj in reversed(_seam_saved):
+            try:
+                if getattr(_mmod, _attr) is _fake_obj:
+                    setattr(_mmod, _attr, _orig_val)
+            except AttributeError:      # 模块被换/属性被删 —— 已无"原值"可恢复，跳过
+                continue
+        # 兜底清扫：case 执行期间**新导入**的 vulnclaw 模块会 `from ...utils import async_get`
+        # 拿到我们装进去的 fake（迟到绑定），但它们不在上面的快照里 ⇒ 不扫就会留下
+        # **僵尸 mock** 污染后续 case（下一个 case 的 fixture responses 不同，却仍在
+        # 命中上一个 case 的假数据 —— 比"没装"更危险：会产出跨 case 的假绿）。
+        _fake_ids = {id(_f) for _f in (fake, fake_post)}
+        for _mname, _mmod in list(sys.modules.items()):
+            if _mmod is None:
+                continue
+            if not (_mname == _SEAM_CORE_UTILS or _mname.startswith(_SEAM_MODULE_ROOT)):
+                continue
+            for _attr, _ in _bindings:
+                try:
+                    _cur = getattr(_mmod, _attr)
+                except AttributeError:
+                    continue
+                if id(_cur) not in _fake_ids:
+                    continue            # 不是我们装的那份（含别人后装的 mock）⇒ 不动
+                _restore = _seam_canonical.get(_attr, _cur)
+                try:
+                    setattr(_mmod, _attr, _restore)
+                except (AttributeError, TypeError):
+                    continue
         if had_benchmark_fake:
             engine._benchmark_fake = previous_benchmark_fake
         else:
@@ -711,6 +913,29 @@ def main() -> int:
                 # 否则 _run_case 拿不到模块名 → mock 不注入 → 引擎走真实 HTTP。
                 case.setdefault("module", module_name)
                 expect = str(case.get("expect") or "positive")
+                # 2026-11-01：危险动作闸门关闭 ⇒ 本 case **不参与判定**（记 SKIP）。
+                # 与 `fixture_health_check.py:125-130`（GATED(danger)）同一口径，
+                # 复用同一判定入口 —— 见 `_danger_allowed` 上方的事故说明。
+                req_level = str(case.get("requires_danger_level") or "").strip()
+                if req_level and not _danger_allowed(req_level):
+                    logger.warning(
+                        f"  [SKIP] {engine_name}::{case.get('id')} 需危险动作授权 "
+                        f"`{req_level}`，当前策略未开启 ⇒ 未跑（不判好坏）"
+                    )
+                    rows.append({
+                        "file": f.name, "engine": engine_name, "case": case.get("id"),
+                        "expect": expect, "found": False, "verdict": "SKIP",
+                        "evidence_matched": False,
+                        "evidence_expect": str(case.get("evidence_contains") or "")[:60],
+                        "severity": "", "top": f"GATED(danger={req_level})",
+                        "evidence": False, "reproduced": False,
+                        "request_count": 0, "elapsed_seconds": 0.0,
+                    })
+                    st = stats.setdefault(
+                        engine_name, {"TP": 0, "FN": 0, "FP": 0, "TN": 0, "SKIP": 0}
+                    )
+                    st["SKIP"] = st.get("SKIP", 0) + 1
+                    continue
                 started = time.perf_counter()
                 findings = _run_case(case, engine, loop) if engine else []
                 elapsed_seconds = time.perf_counter() - started
@@ -800,7 +1025,7 @@ def main() -> int:
                 f"{('是' if r['found'] else '否'):<8}{r['verdict']:<8}{r['severity']} {r['top']}"
             )
         print("-" * 96)
-        print(f"{'引擎':<24}{'TP':>6}{'FN':>6}{'FP':>6}{'TN':>6}{'检出率':>10}{'误报率':>10}")
+        print(f"{'引擎':<24}{'TP':>6}{'FN':>6}{'FP':>6}{'TN':>6}{'SKIP':>6}{'检出率':>10}{'误报率':>10}")
         summary = []
         for name, st in stats.items():
             pos = st["TP"] + st["FN"]
@@ -809,23 +1034,27 @@ def main() -> int:
             fr = (st["FP"] / neg * 100) if neg else 0.0
             print(
                 f"{name[:23]:<24}{st['TP']:>6}{st['FN']:>6}{st['FP']:>6}{st['TN']:>6}"
-                f"{dr:>9.1f}%{fr:>9.1f}%"
+                f"{st.get('SKIP', 0):>6}{dr:>9.1f}%{fr:>9.1f}%"
             )
             summary.append({"engine": name, **st, "detect_rate": round(dr, 1),
                             "false_rate": round(fr, 1)})
         tot = {k: sum(s[k] for s in stats.values()) for k in ("TP", "FN", "FP", "TN")}
+        gated_total = sum(s.get("SKIP", 0) for s in stats.values())
         pos = tot["TP"] + tot["FN"]
         neg = tot["FP"] + tot["TN"]
         print("-" * 96)
         print(
             f"{'合计':<24}{tot['TP']:>6}{tot['FN']:>6}{tot['FP']:>6}{tot['TN']:>6}"
+            f"{gated_total:>6}"
             f"{(tot['TP'] / pos * 100) if pos else 0:>9.1f}%"
             f"{(tot['FP'] / neg * 100) if neg else 0:>9.1f}%"
         )
         detection_rate = (tot["TP"] / pos) if pos else 0.0
         false_rate = (tot["FP"] / neg) if neg else 0.0
         # 分支级口径：正例里有多少条**证据确实命中**（与「有没有 finding」解耦）。
-        positives = [row for row in rows if row["expect"] == "positive"]
+        # SKIP（危险动作闸门关闭）不参与任何比率分母 —— 它与「引擎坏了」无关。
+        judged = [row for row in rows if row["verdict"] != "SKIP"]
+        positives = [row for row in judged if row["expect"] == "positive"]
         branch_matched = sum(1 for row in positives if row["evidence_matched"])
         branch_miss_rows = [
             row for row in positives if row["found"] and not row["evidence_matched"]
@@ -833,19 +1062,20 @@ def main() -> int:
         branch_miss = len(branch_miss_rows)
         branch_rate = (branch_matched / len(positives)) if positives else None
         quality = {
-            "case_count": len(rows),
+            "case_count": len(judged),
+            "gated_count": gated_total,
             "branch_matched_count": branch_matched,
             "branch_miss_count": branch_miss,
             "branch_rate": branch_rate,
-            "evidence_count": sum(1 for row in rows if row["evidence"]),
+            "evidence_count": sum(1 for row in judged if row["evidence"]),
             "evidence_rate": (
-                sum(1 for row in rows if row["evidence"]) / len(rows)
-                if rows else None
+                sum(1 for row in judged if row["evidence"]) / len(judged)
+                if judged else None
             ),
-            "reproduced_count": sum(1 for row in rows if row["reproduced"]),
+            "reproduced_count": sum(1 for row in judged if row["reproduced"]),
             "reproduction_rate": (
-                sum(1 for row in rows if row["reproduced"]) / len(rows)
-                if rows else None
+                sum(1 for row in judged if row["reproduced"]) / len(judged)
+                if judged else None
             ),
             "request_count": sum(row["request_count"] for row in rows),
             "elapsed_seconds": round(
@@ -862,7 +1092,8 @@ def main() -> int:
             f"FIXTURE_EVIDENCE_RATE={_format_metric(quality['evidence_rate'])} "
             f"FIXTURE_REPRODUCTION_RATE={_format_metric(quality['reproduction_rate'])} "
             f"FIXTURE_REQUESTS={quality['request_count']} "
-            f"FIXTURE_ELAPSED_SECONDS={quality['elapsed_seconds']:.6f}"
+            f"FIXTURE_ELAPSED_SECONDS={quality['elapsed_seconds']:.6f} "
+            f"FIXTURE_GATED={gated_total}"
         )
         print(
             f"FIXTURE_BRANCH_RATE={_format_metric(branch_rate)} "

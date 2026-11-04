@@ -145,13 +145,62 @@ jobs:
           echo "AI_MODEL_CONFIGS={\"zhipu\":{\"api_key\":\"test\"}}" > .env
           python scan.py --health
 
-      - name: Endpoint P/R gate (eval_prf, local_lab)
+      - name: Endpoint P/R gate (eval_prf, local_lab spec)
         # 端点级 P/R/F1 持续门禁：真实 HTTP 靶场（local_lab 自动拉起）+ 真值比对，
-        # 任何引擎/声明改动导致的回归在此暴露。阈值 0.95 允许已知缺口
-        # （如 DOM XSS 需浏览器渲染 oracle），但拦截大幅回归；不稳定/不可用一律拦。
+        # 任何引擎/声明改动导致的回归在此暴露。阈值 0.99：本地实测 72/72 F1=100%，
+        # 留 1 条 FN 的余量（真值集合偶尔会加端点），大幅回归一律拦，不稳定/不可用也拦。
+        # 严重级欠判曾 15 处、现已 0 处：severity 从"声明级单值"升级为 per-hit ——
+        #   · component 型：`component_hits` 返回第 4 元素（该依赖自身的严重度），
+        #     KB 命中的公告严重度优先于签名级（scripts/build_component_kb.py 从
+        #     OSV `database_specific.severity` 抽取，重生成 KB 才带上）；
+        #   · `_finding` 接受 severity/cvss 覆盖，cvss 按档位中位补齐，避免
+        #     severity=Critical / cvss=6.1 自相矛盾；
+        #   · dotenv_exposure High→Critical、file_upload_point Medium→High。
         timeout-minutes: 15
         run: |
-          python scripts/eval_prf.py --line spec --min-f1 0.95 --no-proxy
+          python scripts/eval_prf.py --line spec --lab local --min-f1 0.99 --no-proxy
+
+      - name: Endpoint P/R gate (eval_prf, local_lab engine)
+        # 8090 引擎线门禁：与上面声明线互补 —— 声明线验 oracle 口径，
+        # 引擎线验"引擎自己能不能真打出来"（不经 vulnspec）。本地实测 72/72 F1=100%
+        # （SSRF 盲打靠本地 OOB 闭环、_engine_any_hit 的干净基线与 scan 兜底都已修）。
+        timeout-minutes: 15
+        run: |
+          python scripts/eval_prf.py --line engine --lab local --min-f1 0.99 --no-proxy
+
+      - name: Endpoint P/R gate (eval_prf, hard_lab 8091 spec + engine)
+        # 8091 hard_lab 门禁：manifest 由 --lab hard 直读 hard_lab.EXPECTED_FINDINGS
+        # （10 端点 + 1 negatives），本地实测两条线均 10/10 F1=100%。
+        timeout-minutes: 10
+        run: |
+          python scripts/eval_prf.py --line spec --lab hard --min-f1 1.0 --no-proxy
+          python scripts/eval_prf.py --line engine --lab hard --min-f1 1.0 --no-proxy
+
+      - name: Endpoint P/R gate (eval_prf, mega_lab 8092 spec + engine)
+        # 8092 拆四条（hard/logic × spec/engine）：本地实测全部 100%
+        # （mega 14/14、mega-logic 4/4）。逻辑差分线曾整体 FN（biz 锚点只有剧本型
+        # business_probe 引擎、声明线 /logic/vuln/reset 恒判阴性），修好后不留余量。
+        timeout-minutes: 20
+        run: |
+          python scripts/eval_prf.py --line spec --lab mega --min-f1 1.0 --no-proxy
+          python scripts/eval_prf.py --line engine --lab mega --min-f1 1.0 --no-proxy
+          python scripts/eval_prf.py --line spec --lab mega-logic --min-f1 1.0 --no-proxy
+          python scripts/eval_prf.py --line engine --lab mega-logic --min-f1 1.0 --no-proxy
+
+      - name: Endpoint P/R gate (eval_prf, poc_meta_lab 8791 spec + engine)
+        # 8791 两条线门禁：manifest 由 --lab meta 直读 poc_meta_lab.EXPECTED_FINDINGS
+        # （30 端点 + 3 negatives）。两条线实测均 30/30 F1=100%、NA=0、严重级欠判=0。
+        # 声明线此前 F1=76.6%/FN 11，靠 5 项范式修复清零：idor anon_probe 多形状、
+        # 无参端点自证通道（ssi/el）、time 型无害值参照、open_redirect body-location、
+        # biz 锚点补 8791 三路径 + JSON body 双形态尝试。
+        # 曾经的 1 条 NA（/api/graphql 内省）已消除：「内省」从 _KNOWN_UNCOVERED 迁入
+        # _ALIAS（engine 不参与扫描是**引擎线**的事实，声明线 graphql_introspection
+        # 实测可命中），防退化靠 test_graphql_family_mapping_is_not_catch_all 对声明
+        # 自身自证（require_content_type=json + patterns 必须全是 JSON 键锚定形态）。
+        timeout-minutes: 20
+        run: |
+          python scripts/eval_prf.py --line spec --lab meta --min-f1 1.0 --no-proxy
+          python scripts/eval_prf.py --line engine --lab meta --min-f1 1.0 --no-proxy
 
   supply-chain:
     # F1 供应链门禁（离线）：SBOM + 许可证清单 + 第三方工具 SHA256 完整性。

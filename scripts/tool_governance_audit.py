@@ -40,6 +40,23 @@ _BAD_MARKERS = (
     "traceback (most recent call last)", "syntaxerror",
     "can't open file", "cannot find the file", "the system cannot find",
     "command not found",
+    # --- 2026-10-26 补：中文 Windows 的系统报错（体检报告 P2 实测）---
+    # 病灶：本表原本**只有英文**，而中文版 cmd.exe 输出的是
+    #   'java' 不是内部或外部命令，也不是可运行的程序
+    # ⇒ `_classify_probe` 落回 EXECUTABLE ⇒ 治理审计据此报告 zap "可执行"，
+    #   而它连 java 都起不来（实测 zap-cli.bat 输出上述中文报错 + exit 1）。
+    # 这是**假阳性**，比假阴性更糟：让人以为能力在位，实际一条都跑不出来。
+    #
+    # 编码已实测：`subprocess.run(text=True)` 用 locale 编码（本机 cp936）
+    # 解码，中文错误串解出来是**正确字符**（实测 "不是内部或外部命令" in blob
+    # 为 True，码点 0x4e0d/0x662f）。故字面量直接匹配即可，无需乱码兜底。
+    "不是内部或外部命令",
+    "也不是可运行的程序",
+    "系统找不到指定的路径",
+    "系统找不到指定的文件",
+    "拒绝访问",
+    "另一个程序正在使用此文件",
+    "文件名、目录名或卷标语法不正确",
 )
 
 

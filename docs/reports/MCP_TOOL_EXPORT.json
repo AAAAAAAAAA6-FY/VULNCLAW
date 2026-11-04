@@ -10,17 +10,17 @@
     "本清单不含时间戳、不含绝对路径 => 同一棵树必得同一份清单（可入库、可被新鲜度守卫比对）"
   ],
   "summary": {
-    "tools_total": 21,
+    "tools_total": 19,
     "by_category": {
       "read_only_local": 8,
       "third_party_lookup": 2,
-      "sends_real_traffic": 11
+      "sends_real_traffic": 9
     },
-    "danger_guard_gated": 5,
-    "danger_guard_unproven_gates": 3,
+    "danger_guard_gated": 4,
+    "danger_guard_unproven_gates": 2,
     "egress_unverified_sites": 0,
     "scope_allowlist_enforced": 2,
-    "scope_scheme_only": 9,
+    "scope_scheme_only": 7,
     "scope_transport_layer": 5,
     "scope_none": 10,
     "dispatch_unmapped": [],
@@ -41,10 +41,12 @@
     ],
     "default_mode": "deny",
     "ops": {
+      "active_scan": "对目标发起主动扫描（ZAP/nuclei 类；主动发包但不落地数据）",
       "blind_repro": "盲复现验证：不看发现者推理/载荷，独立重打目标以压误报（探测级，不提数不提权）",
       "db_data_extraction": "对已确认的注入点做数据库结构/数据导出（sqlmap --dbs/--columns/--dump 等拖库动作）",
       "exploit_chain": "执行深度利用链（POC 生成 + 自动利用 + 回连确认）",
       "exploit_verify": "对已确认漏洞执行利用验证（发送真实攻击载荷）",
+      "gadget_payload_gen": "生成可直接用于 RCE 的反序列化/内存马载荷（ysoserial 类工具）",
       "msf_exploit": "通过 Metasploit RPC 实际执行漏洞利用模块",
       "msf_shell_write": "向已建立的 MSF 会话 shell 写入命令",
       "privilege_escalation": "尝试权限提升（对已获低权 shell 的目标执行提权验证命令）",
@@ -174,6 +176,21 @@
           "--sql-query",
           "--dump"
         ]
+      },
+      "ysoserial": {
+        "op": "gadget_payload_gen",
+        "level": "destructive",
+        "dual_use": true
+      },
+      "zap": {
+        "op": "active_scan",
+        "level": "write",
+        "dual_use": true
+      },
+      "zap-cli": {
+        "op": "active_scan",
+        "level": "write",
+        "dual_use": true
       }
     },
     "how_to_allow": "DANGEROUS_MODE=allow 或 DANGEROUS_ALLOW=op1,op2（CLI: --dangerous）"
@@ -234,147 +251,6 @@
         "danger_guard_ops_in_handler": [],
         "danger_guard_ops_indirect": [],
         "danger_guard_unproven": [],
-        "danger_guard_gated": false
-      }
-    },
-    {
-      "name": "burp.intruder",
-      "description": "Burp Intruder 模糊测试：对 URL 标记位（默认 FUZZ）逐 payload 发送，收集 status/length/耗时差异表（需要 Burp 运行且已加载 vulnclaw-bridge.jar 1.1.0+；不可用时返回可用性说明）。",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "url": {
-            "type": "string",
-            "description": "目标 URL，含标记位（如 http://x/?q=FUZZ）"
-          },
-          "payloads": {
-            "type": "string",
-            "description": "逗号分隔的 payload 列表"
-          },
-          "marker": {
-            "type": "string",
-            "description": "标记占位符（默认 FUZZ）"
-          },
-          "concurrency": {
-            "type": "number",
-            "description": "并发数（默认 4，上限 16）"
-          }
-        },
-        "required": [
-          "url",
-          "payloads"
-        ]
-      },
-      "annotations": {
-        "readOnlyHint": false,
-        "destructiveHint": true,
-        "idempotentHint": false,
-        "openWorldHint": true
-      },
-      "handler": "_tool_burp_intruder",
-      "dispatch_mapped": true,
-      "scope_enforcement": {
-        "level": "scheme_only",
-        "detail": "只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单",
-        "transport_layer_scope": false,
-        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
-      },
-      "settings_gates": [],
-      "classification": {
-        "category": "sends_real_traffic",
-        "category_why": {
-          "egress_tokens_in_handler": [
-            "execute_tool"
-          ],
-          "intel_tokens_in_handler": [],
-          "declared_openWorldHint": true,
-          "declared_destructiveHint": true,
-          "declared_readOnlyHint": false
-        },
-        "touches_target": true,
-        "egress_verified": [],
-        "egress_unverified": [],
-        "danger_guard_ops_in_handler": [],
-        "danger_guard_ops_indirect": [
-          {
-            "gate_op": "tool-level(DANGER profiles)",
-            "site": "vulnclaw/ai/tools.py",
-            "anchor": "class BurpIntruderTool",
-            "sentinel": "require_tool_approval(",
-            "entry_symbol": "execute_tool",
-            "anchor_body_found": true,
-            "gate_in_anchor_body": true,
-            "path_reached": true,
-            "verified_how": "闸门出现在执行路径锚点体内"
-          }
-        ],
-        "danger_guard_unproven": [],
-        "danger_guard_gated": true
-      }
-    },
-    {
-      "name": "burp.scan",
-      "description": "把 URL 提交给本机 Burp Pro Scanner 深度扫描并收割 issues（需要 Burp 运行且 REST API 已开启；未运行时返回可用性说明，不报错崩溃）。",
-      "inputSchema": {
-        "type": "object",
-        "properties": {
-          "url": {
-            "type": "string",
-            "description": "目标 URL"
-          },
-          "wait_timeout": {
-            "type": "number",
-            "description": "等待扫描终态的秒数（默认 120）"
-          }
-        },
-        "required": [
-          "url"
-        ]
-      },
-      "annotations": {
-        "readOnlyHint": false,
-        "destructiveHint": true,
-        "idempotentHint": false,
-        "openWorldHint": true
-      },
-      "handler": "_tool_burp_scan",
-      "dispatch_mapped": true,
-      "scope_enforcement": {
-        "level": "scheme_only",
-        "detail": "只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单",
-        "transport_layer_scope": false,
-        "transport_layer_detail": "无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）"
-      },
-      "settings_gates": [],
-      "classification": {
-        "category": "sends_real_traffic",
-        "category_why": {
-          "egress_tokens_in_handler": [
-            "execute_tool"
-          ],
-          "intel_tokens_in_handler": [],
-          "declared_openWorldHint": true,
-          "declared_destructiveHint": true,
-          "declared_readOnlyHint": false
-        },
-        "touches_target": true,
-        "egress_verified": [],
-        "egress_unverified": [],
-        "danger_guard_ops_in_handler": [],
-        "danger_guard_ops_indirect": [],
-        "danger_guard_unproven": [
-          {
-            "gate_op": "tool-level(DANGER profiles)",
-            "site": "vulnclaw/ai/tools.py",
-            "anchor": "class BurpIssuesTool",
-            "sentinel": "require_tool_approval(",
-            "entry_symbol": "execute_tool",
-            "anchor_body_found": true,
-            "gate_in_anchor_body": false,
-            "path_reached": true,
-            "verified_how": "闸门不在本工具的静态执行路径上，或路径未证实"
-          }
-        ],
         "danger_guard_gated": false
       }
     },
@@ -1482,7 +1358,7 @@
           },
           "source": {
             "type": "string",
-            "description": "标注输入来源（strix/burp/nuclei/...）；SARIF 会自动读取 tool 名（可选，与 CLI --source 同义）"
+            "description": "标注输入来源（strix/zap/nuclei/...）；SARIF 会自动读取 tool 名（可选，与 CLI --source 同义）"
           }
         },
         "required": [

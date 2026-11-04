@@ -7,7 +7,11 @@ name = "vulnclaw"
 version = "0.1.0"
 description = "AI-driven penetration testing platform"
 readme = "README.md"
-license = {text = "AGPL-3.0-or-later WITH Classpath-exception-2.0"}
+# 2026-10-27 更正：原为 "AGPL-3.0-or-later WITH Classpath-exception-2.0"。
+# 该声明不成立 —— LICENSE 正文里没有任何 Classpath Exception 条款，且它是
+# Java 链接场景的例外，对 Python 项目无意义。详见 LICENSE 末尾「如实说明」。
+# 想表达的「闭源集成接口不被传染」已由 MIT 子许可的 core/mcp_server.py 实际提供。
+license = {text = "AGPL-3.0-or-later"}
 authors = [{name = "VULNCLAW Contributors"}]
 requires-python = ">=3.11"
 dependencies = [
@@ -53,8 +57,18 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# T04 依赖可复现（2026-09-15）：dev 工具链锁下限，配合 _runtime_cache/requirements-lock.txt
-# （pip freeze 产物，运行时缓存不入库）保证 CI/本地环境可复现。升级需显式改动并跑全量回归。
+# T04 依赖可复现（2026-09-15）：dev 工具链锁**下限**。
+#
+# 2026-10-26 P3（体检报告复核）：原注释写「配合 `_runtime_cache/requirements-lock.txt`
+# （pip freeze 产物，运行时缓存不入库）保证 CI/本地环境可复现」—— 这是**承诺落空**：
+# `_runtime_cache/` 在 `.gitignore:2` 内 ⇒ 该文件在干净 clone 里**永远不存在**，
+# 「配合它保证可复现」物理上不可能成立；且全仓原本**没有生成器**（grep `pip freeze` 零命中）。
+#
+# 现在如实拆成两件事：
+#   ① **跨机器可复现** ← 由下面的下限约束 + CI 的 `pip install` 保证（与 lock 文件无关）；
+#   ② **本地环境快照** ← `scripts/gen_lockfile.py` 生成 `_runtime_cache/requirements-lock.txt`，
+#      只用于排障与漂移检测，**不入库、不承诺跨机器**。
+# 守卫：tests/test_lockfile_promise_is_honest.py 钉住这两句话不得再被写回成一句。
 dev = [
     "ruff>=0.16.0",
     "mypy>=1.10.0",
@@ -62,6 +76,11 @@ dev = [
     "pytest>=8.2.0",
     "pytest-cov>=5.0.0",
     "pytest-asyncio>=0.23.0",
+    # pytest 的 `timeout` / `timeout_method` 是**插件提供的 ini 键**，不是 pytest 内置。
+    # 不声明的话，干净 clone 或 Linux CI 上只会得到
+    # `PytestConfigWarning: Unknown config option: timeout` 并**静默不设防**
+    # ——本项目已经在为 cache_dir 报同类警告了，别再加一个。
+    "pytest-timeout>=2.4.0",
 ]
 # 高级功能：代码内均为可选导入（try/except ImportError 优雅降级），默认不装、不阻塞 pip install .
 #   curl_cffi            -> SP16.2/SP17.3 TLS 指纹伪装（core/impersonate.py）
@@ -162,7 +181,13 @@ cache-dir = "_runtime_cache/ruff"
 select = ["E4", "E7", "E9", "F", "BLE001"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["E501"]
+# 2026-10-27（体检反馈 #2 收口）：`tests/*` 放宽 E402 是**结构必然**，不是偷懒。
+# 本项目是 src-layout，测试必须先 `sys.path.insert(0, ROOT/"src")` 才能
+# `import vulnclaw.*` —— 而 `sys.path` 操作本身是语句，任何 import 在它之后
+# 都会命中 E402。要么给几十个文件各挂一条 noqa（噪音，且下次忘挂就红），
+# 要么在这里一次性、带理由地放宽。选后者，并且**只放宽 E402**：
+# F/E7/E9/BLE001 在测试里仍然全量生效（真实缺陷照样拦）。
+"tests/*" = ["E501", "E402"]
 # 根 scan.py 是有意保持的薄壳（布局守卫要求 <=15 行），import 无法按 ruff 分组留空行
 "scan.py" = ["I001"]
 
@@ -171,6 +196,31 @@ testpaths = ["tests"]
 addopts = "-q"
 asyncio_mode = "strict"
 cache_dir = "_runtime_cache/pytest"
+# 全局单测超时（2026-11-03 挂起事故的第二道防线）。
+#
+# 事故：v18 全量在 tests/test_generated_reports_guard.py 上永久阻塞（mtime 停在
+# 06:43:12、CPU 不再增长、之后零写入），当时是裸 `pytest tests/`，没有任何单测
+# 上限 ⇒ 只能人工 kill 整个会话。第一道防线是那条测试自己改子进程 + 硬超时；
+# 这里是兜底：任何一条测试卡住都在下面的预算内变成失败而不是把整场挂死。
+#
+# 为什么是 thread 而不是 signal：**signal 方法在 Windows 上直接崩**
+# （`AttributeError: module 'signal' has no attribute 'SIGALRM'` → INTERNALERROR，
+# 退出码 3，实测），不是"静默无效"。thread 方法先尝试中断、失败才 os._exit，
+# 跨平台可用（本仓 Windows 开发 + Linux CI 都要跑）。
+#
+# 为什么不写 timeout_func_only：它默认 false，**必须保持 false**。实测：设 true 后
+# 只对 call 阶段计时，teardown 阶段的挂起完全不 fire（一条 40s 的 teardown 在 8s
+# 预算下照样 rc=0 跑满）。而本仓最危险的挂起恰好出现在 teardown（见
+# tests/test_scan_exit_hang.py 记录的 archive.zip 自打包事故）。
+#
+# 为什么是 180s：实测最慢的合法用例是
+# tests/test_generated_reports_guard.py::test_reproducible_reports_match_their_generator
+# ——7 个生成器串行起子进程，单趟 call 68.5s / wall 71.9s；该用例在产物失配时还会
+# 再枚举一遍 ⇒ 最坏 ≈137s，120s 会误伤（届时先报 TIMEOUT，而不是给出"报告已过期
+# 请重新生成"这个真正有用的诊断）。180 = 137×1.3，同时把挂起诊断成本压到 3 分钟。
+# 依赖：本配置依赖 pytest-timeout 插件，已在 [project.optional-dependencies].dev 声明。
+timeout = 180
+timeout_method = "thread"
 markers = [
     "integration: exercises a live local or remote target",
     "network: requires outbound network access",
@@ -181,5 +231,26 @@ markers = [
 source = ["src/vulnclaw"]
 
 [tool.mypy]
+# 2026-10-26 P3（体检报告复核）：本配置块此前是**死配置** —— `mypy` 只在
+# dev 依赖里声明（pyproject:60），CI 的 lint 步骤只跑 ruff，全仓 grep 不到任何
+# mypy 调用；且没有 `py.typed`，`strict=false` + 大量 `Any` 兜底。
+# 也就是说：它给人"项目有类型检查"的印象，实际从未执行过一次。
+#
+# 处置（如实标注，而不是假装已接线）：
+#   - 本块**保留**（作为将来接线的目标配置），但显式标注状态；
+#   - 当前**不作为门禁**：`venv` 里连 mypy 都没装（实测 `No module named mypy`），
+#     贸然写进 CI 会让流水线红，而那是"环境缺依赖"不是"代码有类型错误"；
+#   - 守卫 `tests/test_lockfile_promise_is_honest.py`（`test_mypy_block_declares_not_enforced`
+#     + `test_mypy_is_not_silently_enforced_in_ci`）钉住：配置块必须带状态标注，
+#     且不得在 CI 里出现 mypy 调用（一旦有人接线，必须同时把 venv/CI 依赖补齐）。
+#
+#     2026-10-27 修（体检反馈 #7）：此处原写 `tests/test_mypy_config_is_honest.py`，
+#     而该文件**从未存在**（glob 实测无此文件）—— 典型的幽灵引用：读者按注释去找守卫
+#     会扑空，进而以为"没有守卫"。真正钉住这两条的是
+#     `tests/test_lockfile_promise_is_honest.py:45-76`。
+#
+# 接线步骤（将来做）：pip install mypy → 先只对 `core/` 跑 → 逐模块收紧 →
+# 加 `py.typed` → 最后才进 CI 门禁。
+# STATUS: NOT_ENFORCED (配置存在，未接线；不得当作类型安全证据)
 strict = false
 ignore_missing_imports = true

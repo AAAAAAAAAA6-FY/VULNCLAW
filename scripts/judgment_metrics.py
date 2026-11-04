@@ -59,7 +59,11 @@ def load_findings(report_path: str = "") -> List[Dict[str, Any]]:
                 continue  # 时间戳前缀副本，跳过
             try:
                 d = json.loads(zf.read(name).decode("utf-8", "replace"))
-            except Exception:
+            except Exception:  # noqa: BLE001 - [parse_toler] zip 内单个 JSON 坏了只跳过该成员
+                continue
+            # 与 scripts/detect_regression.py 同源：归档里实测存在内容是 JSON `null`
+            # 的成员（报告写入被截断），`d.get` 会抛 AttributeError 打断整条统计。
+            if not isinstance(d, dict):
                 continue
             out.extend(list(d.get("vulnerabilities") or []))
     return out
@@ -109,7 +113,7 @@ def evidence_completeness(findings: List[Dict[str, Any]]) -> Dict[str, Any]:
     # 代价（显式接受）：评测脚本与核心判据强耦合，核心改判据后历史分数不可比。
     try:
         from vulnclaw.core.adjudication import build_evidence_package
-    except Exception:  # 评测脚本不得因核心不可导入而崩
+    except Exception:  # 评测脚本不得因核心不可导入而崩  # noqa: BLE001 - [default_val] 可选依赖缺失时置 None（能力关闭）
         build_evidence_package = None
 
     for f in findings:
@@ -186,9 +190,9 @@ def severity_drift() -> Dict[str, Any]:
                 if ln:
                     try:
                         rows.append(json.loads(ln))
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - [parse_toler] 单行 JSONL 坏了只跳过该行
                         pass
-    except Exception:
+    except Exception:  # noqa: BLE001 - [best_effort] 指标文件读失败即视为无数据，不中断统计
         pass
     changed = sum(1 for r in rows if str(r.get("severity_changed") or "") in ("true", "1"))
     return {"value": round(changed / len(rows), 4) if rows else None,
