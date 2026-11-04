@@ -19,7 +19,7 @@ from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from vulnclaw.core.logger import logger
 from vulnclaw.core.payload_pool import PayloadPool
 from vulnclaw.core.settings import settings
-from vulnclaw.core.utils import async_get, clean_ai_json
+from vulnclaw.core.utils import async_get, clean_ai_json, parse_set_cookie_header
 from vulnclaw.engines.base import BaseEngine
 from typing import Dict, List, Optional, Tuple
 
@@ -1264,8 +1264,13 @@ class SessionEngine(BaseEngine):
         return unique
 
     def _extract_cookies(self, set_cookie: str) -> Dict[str, str]:
+        """逐条取 `name=value`（共享实现，见 core.utils.parse_set_cookie_header）。
+
+        2026-11-04 修复：原实现按 `,` 切分，`Expires=Wed, 21 Oct 2026 07:28:00 GMT`
+        的日期逗号会造出名为 `21 Oct 2026 07:28:00 GMT; Path` 的伪 cookie。
+        """
         cookies = {}
-        for part in set_cookie.split(","):
+        for part in parse_set_cookie_header(set_cookie):
             part = part.strip()
             if "=" in part:
                 name, value = part.split("=", 1)
@@ -1274,7 +1279,9 @@ class SessionEngine(BaseEngine):
 
     def _analyze_cookie_security(self, set_cookie: str, url: str) -> List[Dict]:
         findings = []
-        cookie_parts = [p.strip() for p in set_cookie.split(",")]
+        # 2026-11-04 修复：按 `,` 切分会把 `Expires=Wed, 21 Oct …` 的日期逗号当成
+        # 分隔符，切出的前半段看不到 Secure/HttpOnly/SameSite ⇒ 三条误报。
+        cookie_parts = [p.strip() for p in parse_set_cookie_header(set_cookie)]
 
         for cookie in cookie_parts:
             if "=" not in cookie:

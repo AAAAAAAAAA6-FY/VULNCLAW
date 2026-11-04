@@ -522,7 +522,7 @@ def generate_html_report(report_data, html_file="report.html", detail: str = 'fu
             # 而实际可能是 0 个引擎跑成功。注意这份 TXT 恰恰是**客户端在 HTML 渲染崩溃时
             # 唯一拿到的产物**（本段位于 `except Exception` 内），信息缺失的代价最高。
             # 判据与同文件 HTML/Markdown/SARIF 三处一致（`_coverage_evidence()` 门控）。
-            _txt_cov = _coverage_evidence()
+            _txt_cov = _coverage_evidence(report_data)
             if _txt_cov is not None and _txt_cov.get("clean_claim_allowed"):
                 _lines.append("结论: ✅ 未发现安全漏洞（本次扫描完整结束且无覆盖缺口）\n")
             else:
@@ -576,6 +576,12 @@ SEVERITY_CANON = {
 def normalize_severity(value) -> str:
     """把 severity 归一到标准 5 档（首字母大写）。
 
+    2026-11-02 包 A 统一（三层收敛）：①中文别名（严重/高/中/低/信息）本层
+    优先识别；②其余走 interop.normalize_severity（拉丁/数字/SARIF/ZAP 别名的
+    全仓唯一口径）；③未识别兜底 Info——报告渲染层有意约定（未知 severity
+    不能打断 5 卡片），与 interop 的 fail-closed "" 分工。共享域（拉丁别名）
+    的等价性由 tests/test_severity_hygiene.py 对照测试锁死。
+
     2026-10-03 新增。背景：**同一份报告数据里severity 有多种大小写形式并存**——
     `core/vulnspec/builtin.py`（26+ 处）与 `cross_verify.py:48` 用**全小写**
     `"high"`/`"critical"`，`modules/collectors.py`、`auth_privilege.py` 用
@@ -591,8 +597,20 @@ def normalize_severity(value) -> str:
     一致）。未识别的取值归 `Info`——HTML 只有 5 个卡片，若归到桶外会导致
     "卡片合计 ≠ 漏洞总数"。
     """
-    key = str(value or "").strip().lower()
-    return SEVERITY_CANON.get(key, "Info")
+    # 2026-11-02 severity 收口：委托 vulnspec.loader.canonical_severity（任务指定唯一入口）
+    # 做主查（拉丁/中文/moderate 直接出 Title），"UNKNOWN" 落 interop 长尾别名
+    # （SARIF/数字/ZAP riskdesc），仍不可识别兜底 Info（本层契约：报告 5 卡片不能缺）。
+    from vulnclaw.core.vulnspec.loader import canonical_severity
+
+    hit = canonical_severity(value)
+    if hit != "UNKNOWN":
+        return hit
+    try:
+        from vulnclaw.core.interop import normalize_severity as _interop_norm
+    except ImportError:  # pragma: no cover - 独立部署退化，保持原行为
+        return "Info"
+    n = _interop_norm(value)
+    return n.title() if n else "Info"
 
 def _numeric_cvss(v: Dict) -> Optional[float]:
     """取 finding 的**数值型** CVSS 分数；**未知时返回 None**（不是 0.0）。
@@ -930,7 +948,63 @@ def enrich_report(report_data):
     # 注意：这里写进 report_data 的是**账本**，渲染层据此决定要不要印声明；
     # 「有没有豁免」由账本自己算，渲染层不重复判断，避免两套口径。
     report_data["scope_ledger"] = build_scope_exemption_ledger(report_data)
+    # 2026-10-28：两套证据口径的一致性账**接线**。
+    # 仓库有 `finding_schema`（10 态）与 `chain_proof`（三档+三态）两套口径，
+    # 此前各写各的 ⇒ 真实风险是同一份报告里一条 finding 标 `verified`
+    # 而它的判据结论是 `disproven`，读者不知道信哪个。
+    # 与 dual_ledger / scope_ledger 同一治理纪律：**真的写进 report_data**，
+    # 不做"只定义不接线"（本仓头号缺陷族）。
+    report_data["evidence_scale_ledger"] = build_evidence_scale_ledger(report_data)
+    # 2026-10-28：profile 覆盖账**接线**（见函数 docstring 的靶场实测证据）。
+    # 与 dual_ledger / scope_ledger 同一纪律：真的写进 report_data，
+    # 避免"声明≠接线"（本仓头号缺陷族）。
+    report_data["profile_scope"] = build_profile_scope_ledger(report_data)
     return report_data
+
+
+def build_evidence_scale_ledger(report_data):
+    """两套口径的一致性账（只读，不改写任何 finding）。
+
+    返回::
+
+        {"checked": int, "violations": [...], "by_code": {...},
+         "note": str}
+
+    **不改写 status**：`disproven` 在 `finding_schema` 里没有自动否证态，
+    应由人工治理流程处理（见 core/evidence_scale.py 三条纪律）。
+    本账本的职责只是"让矛盾可见"，不是"自动改判"。
+    """
+    try:
+        from vulnclaw.core.evidence_scale import check_consistency, describe
+
+        vulns = report_data.get("vulnerabilities") or []
+        violations = []
+        by_code = {}
+        for i, f in enumerate(vulns):
+            try:
+                for v in check_consistency(f):
+                    item = {"index": i,
+                            "url": str((f or {}).get("url") or "")[:200],
+                            "type": str((f or {}).get("type") or "")[:80],
+                            **v}
+                    violations.append(item)
+                    by_code[v["code"]] = by_code.get(v["code"], 0) + 1
+            except Exception:  # noqa: BLE001 - 单条坏数据不阻断账本
+                continue
+        return {
+            "checked": len(vulns),
+            "violations": violations,
+            "violations_count": len(violations),
+            "by_code": by_code,
+            "schema": describe(),
+            "note": ("两套口径互补：finding_schema 答「检测到哪一级」，"
+                     "chain_proof 答「命题是否被证明」。"
+                     "本账本只让矛盾可见，不改写 status（disproven 需人工治理）。"),
+        }
+    except Exception as exc:  # noqa: BLE001 - 账本失败绝不阻断出报告
+        logger.debug(f"[EvidenceScale] 一致性账构建失败（不影响报告）: {exc}")
+        return {"checked": 0, "violations": [], "violations_count": 0,
+                "by_code": {}, "note": "一致性账构建失败（不影响报告）"}
 
 
 def _baseline_report_path() -> str:
@@ -1255,6 +1329,69 @@ def build_coverage_evidence_ledger(report_data=None, coverage_snapshot=None):
         "evidence_findings_deduped": dedup_count,
         "evidence_findings_merged": max(0, raw_count - dedup_count),
     }
+
+
+def build_profile_scope_ledger(report_data=None) -> Dict[str, Any]:
+    """**profile 覆盖账**：本次扫描用的是哪个预算档，**明确跑了/没跑哪些引擎**。
+
+    为什么必须单独立一段（2026-10-28 靶场实测）：
+    `engine_inventory.enabled` 的语义是「已加载可用的引擎总数」（96），
+    而 profile 会把引擎集**收窄**：
+      · `low-noise` → 8 个   · `oob` → 4 个   · `api` → 12 个   · `fast` → 20 个
+    实测后果：用 `oob` profile 扫本地靶场，检出率 32.4%（vs `fast` 的 63.4%），
+    漏掉的正是 `/cors` `/redirect` `/cmdi` `/ldap` `/dom-xss` 与全套依赖审计。
+    报告里**没有任何一处**说明"这些是因为没扫，而不是没漏洞" ⇒
+    读者必然把"没扫"误读成"没发现" —— 这是比误报更危险的静默失真。
+
+    本账本与 `scope_ledger` / `dual_ledger` 同一治理纪律：**真的写进 report_data**。
+    """
+    out: Dict[str, Any] = {
+        "profile": "", "engines_selected": 0, "engines_total": 0,
+        "gated": False, "selected_names": [], "not_selected_count": 0,
+        "not_selected_sample": [], "note": "",
+    }
+    try:
+        prof_name = str((report_data or {}).get("scan_profile") or "")
+        out["profile"] = prof_name
+        inv = (report_data or {}).get("engine_inventory") or {}
+        total = int(inv.get("enabled") or 0)
+        out["engines_total"] = total
+
+        if not prof_name:
+            out["note"] = ("未指定 profile ⇒ 全部引擎可用；"
+                           "若报告缺某类发现，不能据此外推『无该类漏洞』")
+            return out
+        try:
+            from vulnclaw.core.scan_profiles import PROFILES
+
+            pr = PROFILES.get(prof_name)
+        except Exception:  # noqa: BLE001 - profile 未登记按未知处理，覆盖面照实写未知
+            pr = None
+        if pr is None:
+            out["note"] = "profile %r 未登记 ⇒ 覆盖面未知" % prof_name
+            return out
+        sel = tuple(str(e) for e in (pr.engines or ()))
+        if not sel:
+            out["note"] = "profile %r 未收窄引擎集 ⇒ 全部引擎可用" % prof_name
+            return out
+        names = [str(n) for n in (inv.get("names") or [])]
+        not_sel = sorted(set(names) - set(sel)) if names else []
+        out.update({
+            "engines_selected": len(sel),
+            "gated": True,
+            "selected_names": sorted(sel),
+            "not_selected_count": len(not_sel),
+            "not_selected_sample": not_sel[:20],
+            "note": ("⚠️ 本报告只用了 profile=%s 的 %d 个引擎（共 %d 个可用）。"
+                     "**未选中的 %d 个引擎完全没有执行** ⇒ 本报告缺少其对应类别的"
+                     "发现时，应读作『未检测』，**不是**『无该类漏洞』。"
+                     % (prof_name, len(sel), total, len(not_sel))),
+        })
+        return out
+    except Exception as exc:  # noqa: BLE001 - 账本失败绝不阻断出报告
+        logger.debug(f"[ProfileScope] 覆盖账构建失败（不影响报告）: {exc}")
+        out["note"] = "覆盖账构建失败（不影响报告）"
+        return out
 
 
 def build_scope_exemption_ledger(report_data=None) -> Dict[str, Any]:
@@ -1702,7 +1839,7 @@ def _scan_diff_vs_baseline(report_data: Dict, baseline_path: str) -> Dict[str, A
     return res
 
 
-def _coverage_evidence() -> Optional[Dict]:
+def _coverage_evidence(report_data: Optional[Dict] = None) -> Optional[Dict]:
     """取本次进程的覆盖账本判定；**渲染路径专用，零副作用**。
 
     2026-10-12 新增。报告层此前有三处无条件断言（本文件 :911 / :1335 / :1488），
@@ -1716,8 +1853,15 @@ def _coverage_evidence() -> Optional[Dict]:
     崩掉出报告），但 fail-safe 的**方向**必须是"少说肯定"而不是"默认干净"。
     """
     try:
-        from vulnclaw.core.coverage import coverage_verdict
-        return coverage_verdict()
+        from vulnclaw.core.coverage import coverage_verdict, profile_engine_fullset
+        # 2026-11-04：fullset 从「注册表全集」收敛到「本次档位应跑集」。此前不传
+        # fullset ⇒ `never_ran` 恒空 ⇒ 本文件 :2379 / :2572 两段 never_ran 展示
+        # 是**死代码**（同一「声明 ≠ 接线」缺陷族）。取不到档位名时仍不传，
+        # 保证 code_audit_runner 等无 scan_profile 的调用方行为不变。
+        _fullset = []
+        if isinstance(report_data, dict):
+            _fullset = profile_engine_fullset(str(report_data.get("scan_profile") or ""))
+        return coverage_verdict(engine_fullset=(_fullset or None))
     except Exception as exc:  # noqa: BLE001 - 渲染路径绝不因取证据而中断
         logger.warning(f"[report] 覆盖账本判定不可用（报告按「未获覆盖证据」处理）: {exc}")
         return None
@@ -1746,7 +1890,7 @@ def _unproven_clean_reason(cov: Optional[Dict]) -> str:
     return "覆盖账本存在缺口（未执行/失败/被拦下的引擎，详见 coverage.json 的 gaps 段）"
 
 
-def render_pending_review_section(vulns: List[Dict]) -> str:
+def render_pending_review_section(vulns: List[Dict], report_data: Optional[Dict] = None) -> str:
     """渲染“待人工复核”分组：把验证层保留但未 AI 确认的漏洞集中列出，便于人工判别。
 
     2026-10-12：空分支不再无条件断言「所有保留漏洞均已确认或已排除」。
@@ -1762,7 +1906,7 @@ def render_pending_review_section(vulns: List[Dict]) -> str:
         if vulns:
             return "<p>✅ 无待人工复核项（所有保留漏洞均已确认或已排除）。</p>"
         # ⓑ 一条发现都没有 ⇒ 必须先证明"确实跑过"，才能说"没有待复核项"。
-        cov = _coverage_evidence()
+        cov = _coverage_evidence(report_data)
         if cov is not None and cov.get("clean_claim_allowed"):
             return "<p>✅ 无待人工复核项（所有保留漏洞均已确认或已排除）。</p>"
         why = _unproven_clean_reason(cov)
@@ -2097,7 +2241,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
         {source_attribution_html}
 
         <h2>🟠 待人工复核漏洞</h2>
-        {render_pending_review_section(vulns)}
+        {render_pending_review_section(vulns, enhanced_report)}
 
         <h2>🧑‍💻 人工审核清单</h2>
         {render_review_section(enhanced_report)}
@@ -2230,7 +2374,7 @@ def render_review_section(report_data):
     """
     manifest = report_data.get('review_manifest')
     if not manifest or not manifest.get('clues'):
-        cov = _coverage_evidence()
+        cov = _coverage_evidence(report_data)
         if cov is not None and cov.get("clean_claim_allowed"):
             return "<p>✅ 无可疑线索，无需人工审核。</p>"
         # 无线索但**也没有覆盖证据**（或证据显示有缺口）⇒ 不得断言安全。
@@ -2424,7 +2568,7 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
         # 2026-10-12：`vulns` 为空**不再**直接断言「未发现安全漏洞」。
         # 空 findings 有两种来路：扫了且干净 / 压根没跑起来。前者可以说，
         # 后者说就是虚假安全感。判据 = 覆盖账本（`core/coverage.py`）。
-        _cov = _coverage_evidence()
+        _cov = _coverage_evidence(report_data)
         if _cov is not None and _cov.get("clean_claim_allowed"):
             lines.append("✅ 未发现安全漏洞。")
         else:
@@ -2719,7 +2863,6 @@ _SOURCE_LABELS = {
     "param_mining": ("参数挖掘 D3.5", "#6f42c1"),
     "live:crawl": ("实时采集 · 爬虫", "#0d6efd"),
     "live:render": ("实时采集 · 渲染", "#0d6efd"),
-    "live:burp": ("实时采集 · Burp", "#0d6efd"),
 }
 _SOURCE_COLORS = {"live": "#0d6efd"}
 
@@ -2850,7 +2993,7 @@ def generate_sarif(report_data: Dict, out_path: str = "") -> Dict:
     # 只有 `clean_claim_allowed` 为真才允许 True。拿不到证据一律 False ——
     # fail-safe 的方向是「少说肯定」而不是「默认干净」。
     # （`never_ran` 刻意不进该判据，理由见 core/coverage.py::verdict docstring。）
-    _cov = _coverage_evidence()
+    _cov = _coverage_evidence(report_data)
     _notif: List[Dict] = []
     if _cov is None:
         _cov_ok = False
@@ -3151,7 +3294,7 @@ def _export_pdf_reportlab(report_data, path):
     by_severity = (report_data.get("distribution") or {}).get("by_severity") or {}
     styles = getSampleStyleSheet()
     # 2026-10-12：只取一次覆盖判定（两次调用理论上可返回不同结果，且账本可能被并发改写）
-    _pdf_cov = _coverage_evidence()
+    _pdf_cov = _coverage_evidence(report_data)
     _pdf_clean = _pdf_cov is not None and _pdf_cov.get("clean_claim_allowed")
     doc = SimpleDocTemplate(path, pagesize=landscape(A4))
     story = [

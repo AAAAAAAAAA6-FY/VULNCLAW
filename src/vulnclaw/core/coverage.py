@@ -366,6 +366,33 @@ def reset_coverage_ledger(target: str = "") -> CoverageLedger:
     return _LEDGER
 
 
+def profile_engine_fullset(profile_name: str) -> List[str]:
+    """本次**应跑**的引擎集（按扫描档位）；拿不到就返回空列表。
+
+    2026-11-04：修「覆盖缺口静默」。`verdict(engine_fullset=...)` 的 `never_ran`
+    此前一直用**注册表全集**当 fullset，于是从未被任何档位调度的引擎全被算成
+    "未执行"——实测 testasp 一次 fast 扫描：全集口径 62 个，档位口径只有 1 个
+    （`log4shell`）。噪音大到没人看，反而把真正的 1 个盖掉了。
+
+    返回 `[]` 的语义 = "不知道本次应跑什么" ⇒ 调用方应**不传** fullset（保持旧行为，
+    `never_ran=[]`）。绝不在这里回退到注册表全集：那正是本函数要消除的口径。
+    """
+    key = str(profile_name or "").strip().lower()
+    if not key:
+        return []
+    try:
+        from vulnclaw.core.scan_profiles import PROFILES
+    except Exception:  # noqa: BLE001 - 取不到档位定义 ⇒ 退化为旧行为
+        return []
+    prof = PROFILES.get(key)
+    if prof is None:
+        return []
+    try:
+        return [str(e) for e in (prof.engines or ()) if str(e)]
+    except Exception:  # noqa: BLE001 - 档位定义形态异常 ⇒ 同上
+        return []
+
+
 def coverage_verdict(engine_fullset: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
     """进程级账本的只读判定；**账本尚未创建时返回 None**。
 
@@ -437,6 +464,7 @@ async def run_engine_tracked(
 __all__ = [
     "CoverageLedger", "run_engine_tracked",
     "get_coverage_ledger", "reset_coverage_ledger", "coverage_verdict",
+    "profile_engine_fullset",
     "COVERAGE_FILENAME", "COVERAGE_SCHEMA_VERSION",
     "STATUS_RAN", "STATUS_SKIPPED", "STATUS_FAILED", "STATUS_BLOCKED",
     # 候选→确认转化漏斗（astra 分母指标；2026-10-16）

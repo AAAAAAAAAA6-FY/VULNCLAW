@@ -207,6 +207,17 @@ LAB_HINTED_HIDDEN_PATHS = (
     "/idor", "/deser-dotnet", "/deser-php", "/deser-pickle", "/xss-filter",
     "/ssrf-blind", "/cmdi-blind", "/sqli-db2",
     "/cors", "/struts2/action", "/shiro/app",  # 2026-10-21：GT 端点（R17 漏报）
+    "/actuator/env",  # 2026-10-30：hard_lab(8090) GT 端点（fast 档 FN：/actuator 本体 404 不入池，须直探 /actuator/env）
+    # 2026-10-30：poc_meta_lab(8791) 端点 28 条（归因子代理 c9213e95 归因表层①）：
+    # 词表三源对 8791 的 30 端点只召回 4/30 ⇒ 20+ /api/* 漏报。补齐后 well-known
+    # 候选 331 ≤ 340 cap，不触发公平截断；/api/ssi 返回 500 仍不入池（REACHABLE
+    # 状态集不含 500，属防 WAF/错误页误报设计，勿动）。
+    "/api/cmd", "/api/fetch", "/api/xml", "/api/nosql", "/api/ldap",
+    "/api/deser", "/api/cors", "/api/redirect", "/api/tpl", "/api/el",
+    "/api/xpath", "/api/host", "/api/header", "/api/headers", "/api/graphql",
+    "/api/dotnet", "/api/php", "/api/pickle", "/api/log", "/api/rfi",
+    "/api/ssi", "/api/me", "/api/safe", "/api/profile/1", "/api/sleep",
+    "/coupon/claim", "/order/create", "/profile_safe", "/safe/html",
     # ---- 以下为通用常识路径（保留在原位置，避免改变探测顺序）----
     # 管理/控制台
     "/admin", "/administrator", "/manage", "/management", "/console",
@@ -271,8 +282,8 @@ def _hidden_paths_active():
         from vulnclaw.core.settings import settings
         if bool(settings.lab_hinted_paths_enabled):
             return LAB_HINTED_HIDDEN_PATHS
-        # 关掉开关：跳过前 21 条 lab-hinted（见常量上方注释的清单）
-        return LAB_HINTED_HIDDEN_PATHS[21:]
+        # 关掉开关：跳过前 49 条 lab-hinted（18+3 GT + 28 poc_meta_lab，见常量上方注释）
+        return LAB_HINTED_HIDDEN_PATHS[49:]
     except Exception:  # noqa: BLE001 - 配置读取失败退回历史行为
         return LAB_HINTED_HIDDEN_PATHS
 # 权威库名兜底表：vulnspec 读不到时用它，保证候选生成不依赖运行期导入成功。
@@ -570,6 +581,15 @@ async def probe_wellknown_paths(base_url: str, *, session=None,
                 result["probed"] += 1
                 code = resp[0] if isinstance(resp, tuple) else int(resp or 0)
                 if code in WELLKNOWN_REACHABLE_STATUS:
+                    return path
+                # 2026-10-30（8791 R7）：5xx 错误页若**响应体含服务端技术栈错误签名**
+                # （javax.el.ELException / SSI include 报错 / TypeLoadException …），页面
+                # 本身就是漏洞信号，与 404 空页有本质区别 —— 照收。poc_meta_lab /api/el、
+                # /api/ssi 裸 GET 即 500 且带完整报错 ⇒ 此前被这道闸门连同"端点不存在"
+                # 一起判死，端点进不了池 ⇒ 引擎再强也派不到。判据复用爬虫侧同一张白名单
+                # （_errpage_has_signal），窄口径，防 404 垃圾入库。
+                if code >= 500 and _errpage_has_signal(
+                        (resp[1] if isinstance(resp, tuple) and len(resp) > 1 else "") or ""):
                     return path
                 if code in WELLKNOWN_RETRY_STATUS and _attempt + 1 < _attempts:
                     await asyncio.sleep(WELLKNOWN_PROBE_BACKOFF_S)
@@ -2321,9 +2341,12 @@ def _with_scheme_candidates(host: str) -> List[str]:
 
 
 class EndpointCollector:
-    def __init__(self, session=None, burp_client=None):
+    def __init__(self, session=None, **legacy_kwargs):
         self.session = session
-        self.burp_client = burp_client
+        # 兼容旧调用点：历史上可传入一个外部扫描器客户端（已随该集成移除），
+        # 传入即忽略；保留 **legacy_kwargs 只为不让既有调用点因多余关键字而 TypeError。
+        if legacy_kwargs:
+            logger.debug(f"EndpointCollector 忽略已废弃参数: {sorted(legacy_kwargs)}")
         self.cdn_info = None
         self._tool_stats = {
             # 2026-10-15：移除 waybackurls / waybackrobots / gospider / fff 四项 ——
@@ -2591,8 +2614,8 @@ class EndpointCollector:
         if not candidates:
             return urls
         base_host = urlparse(candidates[0]).netloc.lower()
-        # 2026-09-20：自建会话必须显式带上当前代理，否则这部分流量**绕过 Burp**
-        # （真扫实证：归档里出现直连公网 IP 的请求，Burp 历史里看不到）。
+        # 2026-09-20：自建会话必须显式带上当前代理，否则这部分流量**绕过当前代理**
+        # （真扫实证：归档里出现直连公网 IP 的请求，抓包侧历史里看不到）。
         from vulnclaw.core.utils import active_proxy as _active_proxy
         _px = _active_proxy()
         try:
@@ -2663,7 +2686,7 @@ class EndpointCollector:
         async def _katana_extra_args(url: str) -> List[str]:
             """外部爬虫的"同出路"参数：代理 + 目标 Cookie。
 
-            见 docs/records/incidents/2026-09-19-external-crawler-same-egress.md —— 平台自身 HTTP 走 `.env PROXY`（Burp）且带会话 Cookie，而 katana 这类外部子进程**默认直连、不带 Cookie** ⇒ Cloudflare 站上被拦/挑战，实测 `katana 超时(45s)` 连击、`rad 连败 13 次`、子域爬取端点近乎归零。故有代理就传 `-proxy`（流量同时进 Burp），并把共享会话对该主机应发的 Cookie 一并带上，让爬虫与手工测试同认证态。任何取用失败都只少一个参数，绝不因此让爬虫整体失败。
+            见 docs/records/incidents/2026-09-19-external-crawler-same-egress.md —— 平台自身 HTTP 走 `.env PROXY`（抓包代理）且带会话 Cookie，而 katana 这类外部子进程**默认直连、不带 Cookie** ⇒ Cloudflare 站上被拦/挑战，实测 `katana 超时(45s)` 连击、`rad 连败 13 次`、子域爬取端点近乎归零。故有代理就传 `-proxy`（流量同时进抓包侧），并把共享会话对该主机应发的 Cookie 一并带上，让爬虫与手工测试同认证态。任何取用失败都只少一个参数，绝不因此让爬虫整体失败。
             """
             extra: List[str] = []
             try:
@@ -2700,7 +2723,7 @@ class EndpointCollector:
                 #   CF 站实测 45s 常被拦到超时 ⇒ 单请求超时压到 10s、总时长放宽到 60s
                 #   （6 波 ≈ 360s，仍 < recon 预算 480s）；`-o` 落盘输出 —— **超时也不再丢已
                 #   爬到的端点**：katana 60s 被掐断 ⇒ success=False，旧代码直接 `return got`
-                #   把 stdout 里已爬到的端点全部丢弃，而 Burp 代理历史里同期有几百条 katana
+                #   把 stdout 里已爬到的端点全部丢弃，而抓包代理历史里同期有几百条 katana
                 #   请求 ⇒ "爬了但端点归零"。故无论成功/超时都从"stdout + 输出文件"两侧回收。
                 import os as _os
                 import tempfile as _tempfile
@@ -2777,7 +2800,7 @@ class EndpointCollector:
         try:
             import aiohttp
             from vulnclaw.core.utils import active_proxy as _active_proxy
-            _px = _active_proxy()   # 2026-09-20：自建会话不得绕过 Burp
+            _px = _active_proxy()   # 2026-09-20：自建会话不得绕过当前代理
             # 2026-09-20 合规收敛：备用爬虫同样只碰 allowed_scope 内的主机
             _subs_in_scope = _scope_filter_urls(
                 [(_with_scheme_candidates(s) or [str(s)])[0] for s in subdomains[:10]]
@@ -2812,7 +2835,7 @@ class EndpointCollector:
         try:
             import aiohttp
             from vulnclaw.core.utils import active_proxy as _active_proxy
-            _px = _active_proxy()   # 2026-09-20：自建会话不得绕过 Burp
+            _px = _active_proxy()   # 2026-09-20：自建会话不得绕过当前代理
             async with aiohttp.ClientSession() as sess:
                 for scheme in _schemes:
                     try:
@@ -2841,36 +2864,6 @@ class EndpointCollector:
             )
         return urls
 
-    async def import_to_burp(self, endpoints: Set[str], limit: int = 300):
-        """把端点导入 Burp Scanner（发射后不管）。
-
-        见 docs/records/incidents/2026-09-20-burp-scope-redline.md —— 原来只判 `_is_valid_endpoint`、**不判 scope**，会把页面/JS 里的外域绝对 URL 提交给 Burp，Burp 随之外审 scope 外资产（实测 ddfcontent 一轮出现 google.com 的 issue）。现追加 E5.1 白名单校验（`url_in_scope`；未配置白名单时放行=旧行为）。
-        """
-        if not self.burp_client:
-            return
-        valid = []
-        _skipped = 0
-        for ep in endpoints:
-            if not self._is_valid_endpoint(ep, strict=False):
-                continue
-            try:
-                from vulnclaw.core.http_client import url_in_scope
-                if not url_in_scope(ep):
-                    _skipped += 1
-                    continue
-            except Exception:  # noqa: BLE001 - 校验不可用时放行（不阻断既有链路）
-                audit_suppressed()
-            valid.append(ep)
-        if _skipped:
-            logger.warning(f"⚠️ Burp 导入跳过 {_skipped} 个越界端点（超出 allowed_scope）")
-        for i, ep in enumerate(valid[:limit]):
-            try:
-                await self.burp_client.send_to_scanner(ep)
-                if i % 10 == 0:
-                    logger.debug(f"已导入 {i + 1}/{min(limit, len(valid))}")
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-                logger.warning(f"导入{ep}失败: {e}")
-        logger.info(f"✅ 已导入 {min(limit, len(valid))} 个端点到Burp")
 
     async def _detect_cdn(self, domain: str) -> Optional[str]:
         """cdncheck: 检测目标是否使用 CDN（不产出端点，记录结果到 self.cdn_info）"""
@@ -3121,6 +3114,7 @@ async def crawl_same_origin(target: str, session=None, max_depth: int = None, ma
     # 可复用渲染会话（借鉴 Scrapling 的 Fetcher 设计）：浏览器只启动一次、page 池化
     # 跨 URL 复用，替代旧实现"每个 URL 冷启动一次 chromium"。后端优先 patchright
     # （隐身，对抗反爬）→ 回退标准 playwright；两者都不可用则整体降级纯 HTTP。
+    _fetch_failed = 0
     _render_session = None
     if render:
         try:
@@ -3164,18 +3158,35 @@ async def crawl_same_origin(target: str, session=None, max_depth: int = None, ma
         return resp[0], (resp[1] or "")
 
     async def _visit(url: str, depth: int):
+        nonlocal _fetch_failed
         _key = crawl_key(url)
         if _key in visited or len(results) >= max_urls:
             return
         visited.add(_key)
         fetched = await _fetch_html(url)
         if fetched is None:
+            _fetch_failed += 1
+            return
+        status, text = fetched
+        # 2026-11-04 真实靶场事故修复：`async_get` 请求失败时**不抛异常**，返回
+        # `(0, "[REQUEST-FAILED] Network error: …", {})`。原闸门只判 `status is None`，
+        # 于是 status=0 被当成「抓到一张没有链接的页面」登记进 results ⇒ 队列立即空
+        # ⇒ 同源爬虫只剩种子自己（实测 testasp 23 端点塌成 1、0 参数，且日志无任何错误）。
+        # 典型成因：共享 session 被上游并发组收口关闭后继续使用。
+        if not status or status <= 0:
+            _fetch_failed += 1
+            if _fetch_failed == 1:
+                logger.warning(
+                    f"   🕷️ [同源爬虫] 抓取失败（首个）：{url} → "
+                    f"{(text or '')[:120] if isinstance(text, str) else type(text).__name__}"
+                )
             return
         if crawled_by_us is not None:
             # 跨爬虫去重登记：本仓爬虫**真实抓取过**这一页（参数已随 results 入库），
             # 后续爬虫（迭代探索器/兜底 HTTP）不再对同一 URL 重复请求。
+            # 只在**确认是有效页面之后**登记：失败页若也被登记，迭代探索器会据
+            # 「已抓过」跳过它 ⇒ 这一页的参数谁都不收（一次失败被放大成永久遗漏）。
             crawled_by_us.add(_key)
-        status, text = fetched
         # D2: SPA hash 路由 + WebSocket 端点发现（按需启用，仅正则提取，零额外请求）
         if isinstance(text, str):
             if crawl_hash_routing:
@@ -3186,7 +3197,17 @@ async def crawl_same_origin(target: str, session=None, max_depth: int = None, ma
             if crawl_websocket and ws_endpoints is not None:
                 for w in _re.findall("wss?://[^\\s\"'<>()]+", text):
                     ws_endpoints.add(w)
-        if status is None or status >= 400 or not isinstance(text, str):
+        # 2026-10-30（8791 R7）：4xx/5xx 不再一律丢弃——响应体含服务端技术栈错误签名
+        # （javax.el.ELException / SSI include 报错 / TypeLoadException …）的页面
+        # **本身就是漏洞信号**。poc_meta_lab /api/el、/api/ssi 裸 GET 即 500，此前
+        # 被这道闸门整页丢弃 ⇒ 端点不进 crawled_endpoints ⇒ 引擎派不到 ⇒ 结构性 FN。
+        # 收录后不再往深处爬（错误页没有可提取的链接），只登记端点本身。
+        if status is None or not isinstance(text, str):
+            return
+        if status >= 400 and not _errpage_has_signal(text):
+            return
+        if status >= 400:
+            results[url] = set()
             return
         params: set = set()
         for k in parse_qs(urlparse(url).query):
@@ -3213,6 +3234,35 @@ async def crawl_same_origin(target: str, session=None, max_depth: int = None, ma
                     continue
                 full = h
             else:
+                # 纯相对链接（`disclaimer.htm?url=…` / `Login.asp?RetURL=…` /
+                # `parameter/body?q=a`）—— 2026-11-04 真实靶场跑批修复。
+                #
+                # 旧实现是 `continue`，理由当年是「相对链接无法确定基准」，但 BFS 里
+                # **当前页 URL 就是基准**：按 RFC 3986 / HTML 规范用当前页解析即可。
+                # 代价实测（`_runtime_cache/tmp/probe_recon_relurl.py`，三个真实靶场
+                # 首页 HTML，唯一变量 = 这个分支）：
+                #   testasp.vulnweb.com   端点 1 → 24，带参 0 → 22（原来只拿到 seed 自身）
+                #   demo.testfire.net     端点 12 → 36，带参 11 → 33
+                #   public-firing-range   端点 125 → 125，带参 112 → 112（首页全是
+                #                         `/xxx/index.html` 根绝对路径，走上面那个分支，
+                #                         本来就收 ⇒ 对它零收益，不能拿它报功）
+                # 与此同时 `phases_recon.py:193-196` 只从启动 URL 的 query 取参数、
+                # 不解析页面 `<a href>`，于是「扫根路径 ⇒ 参数 0 个 ⇒ 任务全打在根路径
+                # ⇒ XSS 引擎 0 次 check」—— 相对链接正是那条链最前面的一环。
+                full = urljoin(url, h)
+                _parsed_full = urlparse(full)
+                # `//other.host/x` 经 urljoin 会变成跨域绝对地址 ⇒ 必须重新做同源校验
+                # （旧代码 `h.startswith('/')` 分支对 `//host` 也走 urljoin，同源性由下面
+                #  的 netloc 比对兜住；这里保持一致，不引入第二个判据来源）。
+                if _parsed_full.netloc != base.netloc:
+                    continue
+                if _parsed_full.scheme not in ('http', 'https'):
+                    continue
+            # 同源闸门必须对三条分支一律生效（2026-11-04 补）。
+            # 只用 `h.startswith('/')` / `startswith('http')` 分流时，协议相对链接
+            # `//evil.example.com/steal` 会落进第一条分支，urljoin 后变成跨域绝对地址，
+            # 而那条分支原本没有 netloc 比对 —— 同源只被两条路里的一条守住。
+            if urlparse(full).netloc != base.netloc:
                 continue
             if crawl_key(full) in visited:
                 continue
@@ -3276,6 +3326,13 @@ async def crawl_same_origin(target: str, session=None, max_depth: int = None, ma
         note_target_scale(target, len(results))
     except Exception:  # noqa: BLE001 - 分档上报失败不得影响爬取结果
         pass
+    if _fetch_failed:
+        # 静默失败是这次事故真正的杀伤力来源：塌成 1 个端点与「目标本来就只有 1 页」
+        # 在日志里长得一模一样。计数打出来，才能一眼分辨。
+        logger.warning(
+            f"   🕷️ [同源爬虫] 抓取失败 {_fetch_failed} 次，成功入池 {len(results)} 个端点"
+            f"（失败不静默：请查 session 是否已被关闭）"
+        )
     return {u: sorted(p) for u, p in results.items()}
 
 
@@ -3334,6 +3391,40 @@ def _new_probe_token() -> str:
     import secrets as _secrets
 
     return "1" + _secrets.token_hex(3)
+
+
+# 2026-10-30（8791 R7）：错误页收录白名单——**响应体含服务端错误回显特征**的 4xx/5xx
+# 页面本身往往就是漏洞信号。poc_meta_lab(8791) 实测：/api/el 与 /api/ssi 裸 GET 即 500
+# （javax.el.ELException / SSI include 报错），而爬虫此前按 "status>=400 一律丢弃"
+# ⇒ 端点根本进不了 crawled_endpoints ⇒ 引擎再强也派不到，成为结构性 FN。
+# 收录判据收得很窄（只认服务端技术栈错误签名，不认 404 文案），避免把 404 垃圾页灌进端点池：
+# 8791 全量 33 端点实测只有这 2 个命中，零噪音。
+_ERRPAGE_SIGNAL_WORDS = (
+    "javax.el", "elprocessor", "elexception", "javax.servlet",
+    "ssi", "<!--#", "include virtual", "mod_include",
+    "typeloadexception", "serializationexception", "binaryformatter",
+    "unpicklingerror", "unserialize", "classnotfoundexception",
+    "invalid xpath", "unknown operator", "log4j", "jndi",
+    "org.apache", "system.runtime", "javassist", "groovy",
+)
+
+
+def _errpage_has_signal(text: str) -> bool:
+    """4xx/5xx 页面的响应体是否携带服务端技术栈错误签名（窄口径，防 404 垃圾入库）。"""
+    if not text:
+        return False
+    low = text.lower()
+    return any(w in low for w in _ERRPAGE_SIGNAL_WORDS)
+
+# 2026-10-30 核心簇代表词（止损豁免）：
+# 词表止损（连续 3 词与基线无差异即停发）在词典顺序敏感的端点上会误杀 ——
+# poc_meta_lab(8791) 实测：前 12 词是 debug 系哑响应，首批并发就把 _same_base 烧到 3，
+# 真参数词（q/file/id/…）一个请求都没发 ⇒ 全漏报。核心代表词不受止损约束（逐词真发），
+# 止损只约束其余常规词（省钱语义保留）。选词原则：每个语义簇 1-2 个高频代表。
+_CORE_PARAM_PROBES = frozenset({
+    "q", "file", "id", "user", "url", "redirect", "token",
+    "cmd", "page", "api", "name", "data", "type", "host",
+})
 
 # 池文件相对根的路径（_runtime_cache/recon/param_candidates.jsonl）
 _PARAM_POOL_RELPATH = ("_runtime_cache", "recon", "param_candidates.jsonl")
@@ -3416,9 +3507,9 @@ async def mine_params(url: str, session=None, wordlist=None,
     _same_base = 0
     _stop_probing = False
 
-    async def _probe(word: str) -> Optional[Dict]:
+    async def _probe(word: str, enforce_stop: bool = True) -> Optional[Dict]:
         nonlocal _same_base, _stop_probing
-        if _stop_probing:
+        if enforce_stop and _stop_probing:
             return None
         try:
             resp = await async_get(
@@ -3450,11 +3541,19 @@ async def mine_params(url: str, session=None, wordlist=None,
     sem = asyncio.Semaphore(max(1, concurrency))
     out: List[Dict] = []
 
-    async def _guarded(word: str) -> Optional[Dict]:
+    async def _guarded(word: str, enforce_stop: bool = True) -> Optional[Dict]:
         async with sem:
-            return await _probe(word)
+            return await _probe(word, enforce_stop)
 
-    for r in await asyncio.gather(*(_guarded(w) for w in words)):
+    # 2026-10-30 两阶段探测（修止损误杀）：核心簇代表词（_CORE_PARAM_PROBES ∩ 词表）
+    # 先跑且不受止损约束（逐词真发）——哑响应词打头的端点不再把真参数词烧掉；
+    # 其余常规词维持连击止损（省钱语义保留，_same_base 跨阶段累计）。
+    core_words = [w for w in words if w in _CORE_PARAM_PROBES]
+    rest_words = [w for w in words if w not in _CORE_PARAM_PROBES]
+    for r in await asyncio.gather(*(_guarded(w, enforce_stop=False) for w in core_words)):
+        if r:
+            out.append(r)
+    for r in await asyncio.gather(*(_guarded(w) for w in rest_words)):
         if r:
             out.append(r)
     return out

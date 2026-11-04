@@ -37,6 +37,98 @@ MAX_RESPONSE_SIZE = settings.max_response_size_mb * 1024 * 1024
 # 响应体分块读取的单块大小（见 _read_capped：aiohttp read(n) 不保证读满 n）
 _READ_CHUNK = 65536
 
+
+class _CIHeaders(dict):
+    """大小写不敏感的 header 映射（**仍然是 `dict` 的子类**）。
+
+    事故（2026-11-04 真实靶场跑批发现）：`_read_response` 里 `dict(resp.headers)`
+    把 aiohttp 的 ``CIMultiDict``（大小写不敏感）降级成普通 dict。服务端若按 HTTP/1.1
+    惯例发**小写**的 ``location:``，则 ``headers.get('Location')`` **恒空** ⇒
+    开放重定向引擎拿着一个真 302 却读不到 Location，只能落进
+    ``http_engines.py:556`` 的兜底分支：``severity='Low'``，
+    ``evidence='响应状态码 302，但 Location 头为空'``。
+
+    实测（``_runtime_cache/tmp/ffr_header_case.json``，Google firing range 三个真实
+    302 端点，curl 侧确认响应头原文就是小写）：
+        header_keys = ["Alt-Svc","Content-Length","content-type","date",
+                       "location","server","x-cloud-trace-context"]
+        Location_exact = null      # 用原写法取不到
+        location_lower = "http://evil.com"
+    同病根的全库读取点 39 处，其中 ``Location`` 9 处、``Set-Cookie`` 6 处。
+
+    为什么是 ``dict`` 子类而不是 ``UserDict``：下游有 80 处
+    ``isinstance(resp[2], dict)`` 判据，含 ``tests/test_vulnspec.py:88`` 的硬断言与
+    ``core/vulnspec/runner.py:956`` 的显式报错分支；``UserDict`` 是 ``MutableMapping``
+    包装、**不是** ``dict`` 的子类 ⇒ 换成它会把这些点全部打断。
+
+    为什么不覆写 ``__eq__``：``tests/test_http_dedup_replay.py:230`` 断言
+    ``_dedup_replay(...) == (200, "b4", {})``；只靠 ``dict.__eq__`` 按内容比较才成立。
+
+    存储保留**原始键**（``dict`` 的键视图与 ``.items()`` 不变，归档
+    ``_archive_sanitize_headers`` 零改动），查找时再按小写索引兜底。
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._reindex()
+
+    def _reindex(self) -> None:
+        self._lower = {str(k).lower(): k for k in super().keys()}
+
+    def _resolve(self, key):
+        if not isinstance(key, str):
+            return key
+        if super().__contains__(key):
+            return key
+        lower = getattr(self, "_lower", None)
+        if lower is None:
+            return key
+        return lower.get(key.lower(), key)
+
+    def __getitem__(self, key):
+        return super().__getitem__(self._resolve(key))
+
+    def get(self, key, default=None):
+        try:
+            return self[key]
+        except KeyError:
+            return default
+
+    def __contains__(self, key):
+        return super().__contains__(self._resolve(key))
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        if isinstance(key, str):
+            if getattr(self, "_lower", None) is None:
+                self._lower = {}
+            self._lower[key.lower()] = key
+
+    def __delitem__(self, key):
+        resolved = self._resolve(key)
+        super().__delitem__(resolved)
+        if isinstance(resolved, str) and getattr(self, "_lower", None):
+            self._lower.pop(resolved.lower(), None)
+
+    def setdefault(self, key, default=None):
+        if key in self:
+            return self[key]
+        self[key] = default
+        return default
+
+    def pop(self, key, *args):
+        try:
+            return dict.pop(self, self._resolve(key))
+        except KeyError:
+            if args:
+                return args[0]
+            raise
+
+    def update(self, *args, **kwargs):
+        super().update(*args, **kwargs)
+        self._reindex()
+
+
 _SHARED_SESSION: Optional[aiohttp.ClientSession] = None
 _SHARED_SESSION_LOCK = asyncio.Lock()
 _LAST_TARGET: Optional[str] = None
@@ -232,7 +324,7 @@ _POST_EXPLOIT_PLAYBOOKS: List[Tuple[Tuple[str, ...], str, List[Dict[str, str]]]]
         (
             {"action": "敏感文件清单逐项拉取：win.ini / boot.ini / /etc/passwd / "
                       "/etc/shadow（权限允许时）",
-             "tool_hint": "Burp Intruder + LFI 字典；curl 逐项验证",
+             "tool_hint": "ffuf + LFI 字典；curl 逐项验证",
              "risk": _RISK_READ},
             {"action": "日志投毒链验证：User-Agent 写入 access.log 后包含日志文件",
              "tool_hint": "nc/curl 注入 UA + LFI 点读 /var/log/apache2/access.log",
@@ -289,7 +381,7 @@ _POST_EXPLOIT_PLAYBOOKS: List[Tuple[Tuple[str, ...], str, List[Dict[str, str]]]]
         "idor_post_exploit",
         (
             {"action": "横向 ID 遍历采样：替换 user_id/order_id 确认可访问他人数据",
-             "tool_hint": "Burp Autorize/Authz 插件；脚本遍历 id=1..N（限采样 20 条）",
+             "tool_hint": "多角色矩阵脚本遍历 id=1..N（限采样 20 条）",
              "risk": _RISK_READ},
             {"action": "权限矩阵采样：多角色账号 × 关键接口交叉比对（admin/普通/游客）",
              "tool_hint": "矩阵脚本对比 200/403 差异；记录越权接口清单",
@@ -320,7 +412,7 @@ _POST_EXPLOIT_PLAYBOOKS: List[Tuple[Tuple[str, ...], str, List[Dict[str, str]]]]
 # 通用兜底模板：复核 → 扩散 → 留证（三步）
 _DEFAULT_PLAYBOOK_STEPS: List[Dict[str, str]] = (
     {"action": "复核：换请求形态（GET/POST/编码变体）二次验证漏洞稳定性",
-     "tool_hint": "curl 重放 + Burp Repeater；对比响应差异",
+     "tool_hint": "curl 重放 + http.probe 原语；对比响应差异",
      "risk": _RISK_READ},
     {"action": "扩散：同类参数/端点批量探测，确认影响范围",
      "tool_hint": "active_scan 扫全站同型参数；记录命中清单",
@@ -786,22 +878,6 @@ async def _load_and_filter_cookies(session: aiohttp.ClientSession, target: Optio
                 logger.info(f"📂 目标 Cookie 文件不存在，回退到父域名文件: {parent}")
                 break
 
-    # 兼容旧文件 ~/burp_cookies.json
-    old_file = resolve_burp_cookies_path()
-    if not cookie_file.exists() and os.path.exists(old_file):
-        try:
-            with open(old_file, 'r', encoding='utf-8') as f:
-                all_cookies = json.load(f)
-            filtered = {}
-            for domain, cookies in all_cookies.items():
-                clean_domain = domain.lstrip('.')
-                if clean_domain == host or clean_domain.endswith('.' + host):
-                    filtered[domain] = cookies
-            if filtered:
-                _atomic_write_json(cookie_file, encode_cookie_store(filtered))
-                logger.info(f"📂 从旧文件提取了 {len(filtered)} 个匹配 {host} 的凭证")
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            logger.warning(f"提取旧 Cookie 失败: {e}")
 
     if not cookie_file.exists():
         return
@@ -1069,7 +1145,7 @@ def clamp_qps_to_rps(qps: float) -> float:
 # 方案 B：HTTP 请求/响应归档（2026-09-19）
 # ============================================================
 # 目标：把扫描期间的逐请求明细落盘为 JSONL，供人/AI 排查"为什么这个 payload
-# 没报/报了"（现状只有 finding 证据字段与 Burp history）。设计取舍：
+# 没报/报了"（现状只有 finding 证据字段与 HTTP 归档）。设计取舍：
 #   · 默认关闭（HTTP_ARCHIVE=false）→ 出口处只多读一次 settings 属性，其余零开销；
 #   · 默认只归档"候选/异常"（HTTP_ARCHIVE_FULL=false）→ 真实扫描里全量 JSONL 是
 #     几十万行 / GB 级，且绝大多数是无关的 200 静态资源。候选 = 状态码 >=400 /
@@ -1479,8 +1555,8 @@ def active_proxy() -> Optional[str]:
 
     **自建会话**的调用方（裸 ``aiohttp.ClientSession()``）必须显式把它传进每次请求。
     见 docs/records/incidents/2026-09-20-bare-session-bypass-burp.md —— 真扫实证：裸会话
-    不带代理 ⇒ 那部分流量绕过 Burp（归档里出现直连公网 IP 的请求），既在 Burp 里看不到，
-    也拿不到 Burp 的容错/可视化。
+    不带代理 ⇒ 那部分流量绕过平台代理（归档里出现直连公网 IP 的请求），既不在代理链路里
+    留下可见记录，也拿不到代理侧的重试/容错与可视化。
     """
     try:
         return settings.proxy or _pool_active_proxy() or None
@@ -1502,13 +1578,38 @@ def _is_protocol_parse_error(err: BaseException) -> bool:
     return any(m in text for m in _PROTO_PARSE_MARKERS)
 
 
+_SELF_INFLICTED_MARKERS = (
+    "session is closed",
+    "connector is closed",
+    "client session is closed",
+    "cannot connect to host none",
+)
+
+
+def _is_self_inflicted_error(err: BaseException) -> bool:
+    """是否为**扫描器自己**造成的失败（会话/连接被我们自己关掉），而非目标不合作。
+
+    2026-11-04 真实靶场跑批事故（三个靶场独立复现）：租约归零 ⇒ 共享会话被
+    `_close_if_unleased` 关掉 ⇒ 调用方仍拿旧引用发请求 ⇒ `Session is closed`
+    ⇒ 旧的 `except Exception: note_target_fail(url)` 把**自己的错误**计成目标失败
+    ⇒ 0.5s 内连发 27 条 ⇒ 打到阈值 25 ⇒ 熔断 60s ⇒
+    `phases_executor` 判 `evidence_starved:breaker` 直接 `return None`
+    ⇒ sqli/xss/cmdi/weak_credential/idor 全部 `ran=0 skipped=2`。
+
+    判据只认**明确指向本进程会话状态**的错误文本，不做宽泛匹配：
+    误把目标的 5xx/连接重置当成自我错误，会让真·目标故障不再熔断（反向失效）。
+    """
+    text = f"{type(err).__name__} {err}".lower()
+    return any(m in text for m in _SELF_INFLICTED_MARKERS)
+
+
 def mark_network_activity() -> None:
     """把"平台发起了一次对目标的网络活动"记到心跳时间戳上。
 
     **覆盖外部工具**（katana / httpx / nuclei / ffuf …）：它们不走 ``_http_request``，
     但同样是对目标的真实请求。
     见 docs/records/incidents/2026-09-20-bare-session-bypass-burp.md —— 不记的话心跳会显示
-    "尚未发出请求"，把"工具正在跑"误报成"没有请求"（真扫实证：Burp 代理历史里近 1 小时
+    "尚未发出请求"，把"工具正在跑"误报成"没有请求"（真扫实证：代理侧历史里近 1 小时
     2131 条流量，而心跳写着"尚未发出请求"——只统计了平台自己的 aiohttp 客户端）。
     """
     global _LAST_REQUEST_TS
@@ -1529,7 +1630,7 @@ _TARGET_429: Dict[str, float] = {"last_ts": 0.0, "hits": 0.0, "last_ok_ts": 0.0,
 # ============================================================
 # 背景（实测）：一轮 pornbox 扫描 5616 条归档请求里 —— 无响应/失败 3808(67.8%)、
 # 被限流 429 1036(18.4%)、完全重复请求 1581(28.2%)、拿到完整页面 0 条。
-# 命中率为 0 时继续发请求只是把浪费放大：既打爆目标限流，又撑爆 Burp 内存。
+# 命中率为 0 时继续发请求只是把浪费放大：既打爆目标限流，又撑爆代理进程内存。
 # 故加两道闸门：①相同请求短期内只发一次；②某 host 连续失败达阈值即熔断冷却。
 #
 # ⚠️ 去重**默认关闭**（settings.http_dedup_enabled）：IDOR / 越权类 oracle 会用
@@ -1610,7 +1711,7 @@ def _dedup_resp_record(method: str, url: str, body, headers, resp) -> None:
         if _DEDUP_RESP_CHARS + need > _DEDUP_RESP_CHAR_BUDGET:
             _DEDUP_RESP.pop(key, None)
             return
-        _DEDUP_RESP[key] = (time.time(), status, body_s, dict(hdrs or {}))
+        _DEDUP_RESP[key] = (time.time(), status, body_s, _CIHeaders(hdrs or {}))
         _DEDUP_RESP_CHARS += need
         # ⑤ 条数有界：LRU 淘汰最旧
         while len(_DEDUP_RESP) > _DEDUP_RESP_MAX:
@@ -1643,7 +1744,7 @@ def _dedup_replay(method: str, url: str, body=None, headers=None):
         from vulnclaw.engines.base import is_transport_sentinel
         if is_transport_sentinel(status, text):
             return None          # ④ 记录本身是哨兵 ⇒ 不回放
-        return int(status), str(text), dict(hdrs or {})   # headers 拷贝，防调用方改写
+        return int(status), str(text), _CIHeaders(hdrs or {})   # headers 拷贝，防调用方改写
     except Exception:  # noqa: BLE001
         return None
 
@@ -2202,7 +2303,7 @@ def compact_runtime_artifacts(junk_max_age_h: float = 2.0,
     安全约束（两条，缺一不可）：
       - **先写后删**：归档写入并 flush/校验成功后才删源；中途异常保留源文件；
       - **活文件保护**：mtime 新于 `live_grace_s`（默认 1h）的一律不动 ——
-        运行中的轮次正在读写 Burp 桥 / 当前轮 DB / cookie jar / 缓存。
+        运行中的轮次正在读写当前轮 DB / cookie jar / 缓存。
       - `tools/` 只读豁免：nuclei 模板库等 14k+ 是**能力本体**，不是过程产物。
     `ruff/`、`pytest/` 是**可随时重建的工具缓存**（非过程记录）⇒ 直接删。
     返回各计数；任何异常静默（合并绝不阻断扫描）。`dry_run=True` 只报不删。
@@ -2861,6 +2962,16 @@ async def _http_request(
     # observation is incomplete, and baseline_comparison ends up empty -- exactly the
     # 436/436 gap. Only evidence paths pass no_dedup; ordinary scanning is unchanged.
     _no_dedup = bool(kwargs.pop('no_dedup', False))
+    # 2026-10-31 P0：`_` 前缀 kwargs 是**编排层伪参数**，不是 aiohttp 参数。
+    # 现场证据：business_logic_engine.py:363 每一腿都塞 `_inv_nonce=uuid4().hex`
+    # 用于绕 core/scanner.py 的响应缓存（缓存 key 在 scanner 侧已算完，此处不再需要），
+    # 但本函数此前原样 `**kwargs` 透传到 `ClientSession.request()`
+    # ⇒ TypeError("unexpected keyword argument '_inv_nonce'")
+    # ⇒ safe_request 的 except 兜成 warning + 重试 + 最终 None
+    # ⇒ 业务不变量路 C 的每一条腿都读成"未拿到响应" ⇒ 该引擎 100% 零命中。
+    # 与 no_dedup 同族处理：由本层消费，绝不外发。任何 `_` 开头的都按伪参数处理。
+    for _pseudo_k in [k for k in kwargs if k.startswith('_')]:
+        kwargs.pop(_pseudo_k, None)
     if not _no_dedup and http_dedup_should_skip(method, url, _req_body, headers):
         # 2026-10-20：命中回放记录时返回**第 1 次的真实响应**（仍然不出网），
         # 否则退回原哨兵语义（无记录/过期/记录本身是哨兵 ⇒ 不重放、不编造）。
@@ -3005,7 +3116,11 @@ async def _http_request(
             return 0, f"[REQUEST-FAILED] Timeout after {timeout}s", {}
 
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            note_target_fail(url)
+            # 2026-11-04：`Session is closed` 不记目标失败（自我熔断，见
+            # `_is_self_inflicted_error` 的 docstring 与本文件顶部事故链）。
+            # 判据只认「本进程会话状态」类文本，目标侧 5xx/连接重置照旧计数。
+            if not _is_self_inflicted_error(e):
+                note_target_fail(url)
             # 见 docs/records/incidents/2026-09-20-protocol-parse-error-retry.md ——
             #   **协议解析错专用兜底**：实测（pornbox 真扫）连接池里被污染的 keep-alive 连接
             #   会让对端以 `HTTP/2 200 OK` 这类起始行回包，aiohttp 抛 `Bad status line:
@@ -3120,7 +3235,7 @@ async def _read_response(resp: aiohttp.ClientResponse) -> Tuple[int, str, Dict]:
                 raw, _ = await _read_capped(resp, MAX_RESPONSE_SIZE)
                 text = raw.decode('utf-8', errors='ignore')
                 text += "\n... [截断: 响应体过大]"
-                return resp.status, text, dict(resp.headers)
+                return resp.status, text, _CIHeaders(resp.headers)
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             audit_suppressed()
 
@@ -3137,7 +3252,7 @@ async def _read_response(resp: aiohttp.ClientResponse) -> Tuple[int, str, Dict]:
     except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         text = await resp.text(errors='ignore')
 
-    return resp.status, text, dict(resp.headers)
+    return resp.status, text, _CIHeaders(resp.headers)
 
 
 # ============================================================
@@ -3209,7 +3324,7 @@ def sync_get(url: str, **kwargs) -> Tuple[int, str, Dict]:
     _t0 = time.perf_counter()
     try:
         resp = requests.get(url, **kwargs)
-        _result = (resp.status_code, resp.text, dict(resp.headers))
+        _result = (resp.status_code, resp.text, _CIHeaders(resp.headers))
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         # 失败文本加 `[REQUEST-FAILED]` 前缀：异常原文不是服务端响应，
         # 引擎的错误特征匹配必须先识别它（否则一次客户端报错会被当"服务端错误回显"）
@@ -3253,7 +3368,7 @@ def sync_post(url: str, **kwargs) -> Tuple[int, str, Dict]:
     _t0 = time.perf_counter()
     try:
         resp = requests.post(url, **kwargs)
-        _result = (resp.status_code, resp.text, dict(resp.headers))
+        _result = (resp.status_code, resp.text, _CIHeaders(resp.headers))
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         _result = (0, f"[REQUEST-FAILED] {str(e)[:200]}", {})
     # 方案 B：同步出口同样收口（开关关闭时 _archive_http_exchange 首行即返回）
@@ -3395,7 +3510,10 @@ def tool_env_fingerprint():
 THIRDPARTY_TOOLS = [
     {
         "name": "nuclei",
-        "ver": "3.3.8",
+        # 2026-11-01：此前记 3.3.8，与本机 `thirdparty/nuclei.exe -version`
+        # 自报的 v3.11.1 不符（下载清单与治目 tool_directory.yaml 也已同步到 3.11.1）。
+        # 版本号必须与实际二进制一致，否则 --download-thirdparty 会把旧版当新版装。
+        "ver": "3.11.1",
         "owner": "projectdiscovery",
         "repo": "nuclei",
         "bin": {
@@ -4291,10 +4409,10 @@ def get_tool_path(tool_name: str) -> Optional[str]:
     # 真实入口为 thirdparty/sqlmap/sqlmapapi.py；别名命中后 _invoke 会自动前置 python。
     _tool_aliases = {
         "sqlmapapi": os.path.join("sqlmap", "sqlmapapi.py"),
-        # 2026-10-24 新增（Burp 替代链）：两者都是 .bat 包装脚本，
+        # 2026-10-24 新增（外部扫描器接入）：两者都是 .bat 包装脚本，
         # 而下方 thirdparty 分支只试 <name>.exe（third_exe），不试 .bat
         # ⇒ 必须走别名表，否则 tool_available 恒 False、调用静默空转。
-        "ysoserial": "ysoserial.bat",   # 内部固定用 Burp 自带 JRE 跑 ysoserial-all.jar
+        "ysoserial": "ysoserial.bat",   # 内部用系统 JRE 跑 ysoserial-all.jar
         "zap": "zap-cli.bat",           # 转发到 thirdparty/ZAP_2.17.0/zap.bat
     }
     _alias_path = _tool_aliases.get(tool_name)
@@ -4358,37 +4476,47 @@ def resolve_hostnames(domains: List[str]) -> Dict[str, List[str]]:
 
 
 def detect_waf(headers: Dict, body: str) -> Optional[str]:
-    combined = str(headers) + body
-    waf_signatures = {
-        "cloudflare": ["cf-ray", "__cfduid", "cf_clearance", "Cloudflare"],
-        "aws_waf": ["x-amzn-RequestId", "AWS WAF", "Request blocked"],
-        "modsecurity": ["ModSecurity", "www.modsecurity.org"],
-        "akamai": ["X-Akamai-Transformed", "Akamai", "Access Denied"],
-        "f5_bigip": ["X-Cnection", "X-F5-Client-IP", "BigIP", "F5"],
-        "imperva": ["X-Iinfo", "Imperva", "Incapsula"],
-        "sucuri": ["X-Sucuri-ID", "Sucuri"],
-        "wordfence": ["Wordfence", "Generated by Wordfence"],
-        "barracuda": ["X-Barracuda", "Barracuda"],
-        "fortinet": ["X-Fortinet", "Fortinet"],
-        "paloalto": ["X-Pan", "Palo Alto"],
-        "radware": ["X-Radware", "Radware"],
-        "citrix": ["X-Citrix", "Citrix"],
-        "ddos_guard": ["X-DDOS-Guard", "DDOS-Guard"],
-        "stackpath": ["X-StackPath", "StackPath"],
-        "fastly": ["X-Served-By", "X-Cache", "Fastly"],
-        "azure_waf": ["X-Msedge-Ref", "Azure"],
-        "gcp_waf": ["X-GCP", "Google Cloud"],
-        "aliyun_waf": ["X-Aliyun", "Aliyun"],
-        "tencent_waf": ["X-Tencent", "Tencent"],
-        "aws_cloudfront": ["X-Amz-Cf-Id", "CloudFront"],
-    }
-    combined_lower = combined.lower()
-    for waf_name, signatures in waf_signatures.items():
-        for sig in signatures:
-            if sig.lower() in combined_lower:
-                return waf_name
-    return None
+    """检测 WAF（**委托到唯一实现**，不在此维护第二份签名表）。
 
+    ⚠️ 2026-11-02 审计修正：本函数与 `engines/base.py::BaseEngine._detect_waf_sync`
+    曾经是**两套并存的 WAF 签名表**，且两处行为不一致：
+
+      · 本函数签名是 `(headers, body)` —— 方向是对的（吃 headers），
+        但全仓**0 个调用点** ⇒ 纯死代码；
+      · `base.py` 那份签名是 `(resp_text)` —— 不吃 headers，
+        而签名表里有一批条目**本身就是响应头名**（`cf-ray` / `X-Sucuri-ID` /
+        `X-Iinfo` …）⇒ 那些头名永远匹配不到正文 ⇒ Sucuri/Imperva/Akamai
+        这批"只靠响应头自报家门"的 WAF 全部漏检。
+
+    处置：**不删本函数、也不给它硬找调用点**，而是让它委托到 `base.py` 的
+    唯一实现。理由：
+      ① 删除会让下游 fork / 插件 / 测试里潜在的调用方直接 ImportError；
+      ② 给死代码硬塞调用点等于为了"消除死代码告警"而制造一条并不需要的链路；
+      ③ 委托 = 一个实现 + 一个薄包装，签名表只维护一份（这才是"声明≠接线"的正确修法）。
+
+    注意：本函数是**同步**的（历史签名），而 `base.py` 的实现是 async —— 所以不能
+    直接 await。这里复用它的**同步内核** `_detect_waf_sync`（那才是真正做匹配的部分）。
+    """
+    try:
+        from vulnclaw.engines.base import BaseEngine
+
+        # ⚠️ 2026-11-02 实测修正：**不能** `object.__new__(BaseEngine)` ——
+        # BaseEngine 是 ABC（`class BaseEngine(ABC)`，有抽象方法 `check`），
+        # 那样会 `TypeError: Can't instantiate abstract class BaseEngine`。
+        # 实测首版就是这么写的 ⇒ 委托永远失败、静默返回 None（又一次"看着接上实际没人干活"）。
+        #
+        # 正确做法：`_detect_waf_sync` 虽然签名带 `self`，但**完全不使用实例状态**
+        # （纯函数式：只看 resp_text 和 headers）。所以用 `types.SimpleNamespace`
+        # 作为 self 绑定即可，不需要真的构造引擎。
+        # 用 SimpleNamespace 而不是伪造实例的另一个理由：明确表达"这里不需要引擎状态"，
+        # 避免后续维护者误以为能从这里访问 self 的其他属性。
+        import types as _types
+
+        _self_stub = _types.SimpleNamespace()
+        return BaseEngine._detect_waf_sync(_self_stub, str(body or ""), headers=headers)
+    except Exception:  # noqa: BLE001 - 委托失败时保守返回 None（不得伪造 WAF 结论）
+        audit_suppressed()
+        return None
 
 def generate_mutated_requests(
     original_data: Union[str, Dict, List],
@@ -4527,7 +4655,7 @@ def normalize_target_url(raw: str, default_scheme: str = "https") -> str:
 def restore_original_url(url: str, param: str = '', payload: str = '') -> str:
     """把"注入后的 URL"还原成原始端点（``finding["url"]`` 的统一契约）。
 
-    见 docs/records/incidents/2026-09-20-finding-url-payload-contamination.md —— 不少引擎把**拼好载荷的 URL** 直接写进 ``finding["url"]``，下游（Burp 候选 / 验证层 / 复现命令 / 去重键）拿到后再拼一次就产生 ``...?login_email=*?login_email=*`` 畸形 URL；畸形请求的客户端解析失败文本又可能被误当"服务端错误回显"。
+    见 docs/records/incidents/2026-09-20-finding-url-payload-contamination.md —— 不少引擎把**拼好载荷的 URL** 直接写进 ``finding["url"]``，下游（候选池 / 验证层 / 复现命令 / 去重键）拿到后再拼一次就产生 ``...?login_email=*?login_email=*`` 畸形 URL；畸形请求的客户端解析失败文本又可能被误当"服务端错误回显"。
 
     规则（保守：结构对不上就原样返回，绝不猜测业务参数）：
       1. query 段里再出现 ``?`` ⇒ 只保留第一个 ``?`` 之前的部分；
@@ -4579,28 +4707,6 @@ def build_attack_url(base_url: str, param: str, payload: str, original_query: st
     return urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, new_query, parsed.fragment))
 
 
-def resolve_burp_cookies_path() -> str:
-    """双路回退：返回 burp_cookies.json 的实际可读路径。
-
-    scan_main.py 为防 nuclei/uncover 往 HOME 写垃圾，会把 HOME/USERPROFILE
-    重定向到 _runtime_cache/tools，导致 expanduser("~/burp_cookies.json")
-    解析到不存在的位置（真实文件仍在用户目录）。这里按存在性双路回退：
-      1) 当前 HOME 解析结果（若被重定向，即 _runtime_cache/tools/）；
-      2) 真实用户目录（以系统盘 + 用户名重建，不受重定向影响）。
-    任一存在即返回，均不存在时返回第 1 个候选（保持调用方报错路径可读）。
-    """
-    candidates = [os.path.expanduser("~/burp_cookies.json")]
-    drive = os.environ.get("SystemDrive") or "C:"
-    username = os.environ.get("USERNAME")
-    if username:
-        candidates.append(os.path.join(drive + os.sep, "Users", username, "burp_cookies.json"))
-    for cand in candidates:
-        try:
-            if os.path.isfile(cand):
-                return cand
-        except OSError:
-            continue
-    return candidates[0]
 
 
 def urlencode_payload(payload: str) -> str:
@@ -4735,7 +4841,7 @@ def cap(seq, limit: int):
 # 端点池（recon_brief["crawled_endpoints"]）统一口径 —— 2026-09-21
 # ============================================================
 # 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 该 key 的元素形态
-#   长期不统一（Burp 侧写裸字符串、爬虫侧写字典）+ 同源爬虫整体赋值覆盖。
+#   长期不统一（外部工具侧写裸字符串、爬虫侧写字典）+ 同源爬虫整体赋值覆盖。
 # 收敛策略（纪律，留在本文件）：①取 URL 一律走 `endpoint_url()`（两形态都吃）；
 #   ②写池一律走 `merge_endpoints()`（只合并不覆盖、输出恒为字典形态、去重键走 `endpoint_key()`）。
 _SANE_PARAM_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_\-\.]{0,63}$")
@@ -4859,7 +4965,7 @@ def _is_calibration_endpoint(url) -> bool:
 def merge_endpoints(existing, new, limit: int = 0) -> list:
     """按 `endpoint_key` 去重**合并**端点池，统一输出 `{"url","params"}` 字典形态。
 
-    合并语义（刻意如此）：`existing` 在前保序（保来源优先级：Burp 历史吸收通常先入池），
+    合并语义（刻意如此）：`existing` 在前保序（保来源优先级：历史吸收通常先入池），
     同一端点再次出现时**并入参数名集合**而不是丢弃；`limit>0` 时截断至该长度。
     （形参刻意不叫 `cap` —— 会遮蔽模块级 `cap()` 函数，实测已栽一次。）
     """
@@ -5078,6 +5184,61 @@ def obfuscate_payload(payload: str, level: int = 1) -> str:
     return result
 
 
+# ============================================================
+# Set-Cookie 解析（共享实现）
+# ============================================================
+# `Set-Cookie` 是**逗号既作分隔符又作日期分隔符**的头，这是 HTTP 里少见的歧义点：
+#   SID=abc; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/; Secure; HttpOnly
+# 天真地 `header.split(',')` 会把上面的**一条** cookie 切成两段：
+#   段一 `SID=abc; Expires=Wed`            —— 看不到 Secure/HttpOnly ⇒ 误报三项缺失
+#   段二 `21 Oct 2026 07:28:00 GMT; Path=/; Secure; HttpOnly` —— 被当成名为 `21 Oct …` 的 cookie
+# 2026-11-04 在 http_engines 与 auth_token_engines 三处消费点同时实测复现（真实靶场
+# AltoroMutual 的 JSESSIONID 带 Expires 时就命中）。
+#
+# 判据用 RFC 6265 的结构事实，不用启发式：**新 cookie 只在「`=` 之前的片段是合法 token 且
+# 该 token 不是属性名」时才起始**。`Expires=Wed, 21 Oct …` 里逗号后的片段
+# `21 Oct 2026 07:28:00 GMT` 既无 `=`、也不是 token，所以绝不会被当成新 cookie 的起点。
+_COOKIE_ATTR_NAMES = frozenset({
+    "expires", "max-age", "domain", "path", "secure", "httponly",
+    "samesite", "priority", "partitioned", "samesitenone",
+})
+_COOKIE_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def _looks_like_cookie_start(chunk: str) -> bool:
+    """该片段是否可以开启一条新 cookie（`name=value` 形态，且 name 不是属性名）。"""
+    head = chunk.split("=", 1)[0].strip() if "=" in chunk else ""
+    if not head or not _COOKIE_NAME_RE.match(head):
+        return False
+    return head.lower() not in _COOKIE_ATTR_NAMES
+
+
+def parse_set_cookie_header(header_value: str) -> List[str]:
+    """把 `Set-Cookie` 头解析成**逐条** cookie 字符串（保留原始属性文本）。
+
+    多 cookie 合并进同一个头（HTTP/2 或部分中间件会这样）时也能正确切分。
+    刻意不返回 `{name: value}` 字典：调用方需要判断 `Secure`/`HttpOnly`/`SameSite`
+    这些**属性**是否存在，字典会把它们丢掉。
+    """
+    text = str(header_value or "")
+    if not text.strip():
+        return []
+    cookies: List[str] = []
+    current: List[str] = []
+    for chunk in text.split(","):
+        if _looks_like_cookie_start(chunk):
+            if current:
+                cookies.append(",".join(current).strip())
+            current = [chunk]
+        elif current:
+            # 属于上一条 cookie 的续行（典型：`Expires=Wed, 21 Oct …` 的后半段）
+            current.append(chunk)
+        # 开头就没有 cookie 起点、也不在任何 cookie 内 ⇒ 丢弃（如纯垃圾片段）
+    if current:
+        cookies.append(",".join(current).strip())
+    return [c for c in cookies if "=" in c]
+
+
 def load_cookie_file(cookie_path: str) -> Dict[str, str]:
     cookies = {}
     try:
@@ -5228,7 +5389,7 @@ __all__ = [
     'build_attack_url', 'urlencode_payload',
     'limit_response_size', 'compress_http_response', 'clean_ai_json',
     'redact_secrets', 'REDACT_MASK',
-    'obfuscate_payload', 'load_cookie_file',
+    'obfuscate_payload', 'load_cookie_file', 'parse_set_cookie_header',
     'classify_severity',
     'score_asset_value',
     'get_shared_session', 'close_shared_session', 'shared_session_lease',

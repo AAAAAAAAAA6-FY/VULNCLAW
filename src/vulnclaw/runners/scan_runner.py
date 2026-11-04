@@ -8,7 +8,7 @@
 
 包含 main_async 主扫描逻辑及其专属辅助函数：
 - Cookie 获取链路（_get_cookie_file_path / _try_default_login / _try_browser_cookies /
-  _try_burp_cookies / _manual_cookie_input / auto_fetch_cookie / extract_target_cookies）
+  _manual_cookie_input / auto_fetch_cookie / extract_target_cookies）
 - 启动前环境检查 check_environment
 - 扫描入口 main_async
 """
@@ -31,7 +31,7 @@ from vulnclaw.config import PROJECT_CACHE_DIR, settings
 from vulnclaw.core.auth.instruction_auth import try_instruction_login
 from vulnclaw.core.instructions import load_instruction
 from vulnclaw.core.logger import audit_suppressed, logger
-from vulnclaw.core.utils import close_all_registered_sessions, close_shared_session, ensure_thirdparty_tools, get_shared_session, normalize_target_url, resolve_burp_cookies_path
+from vulnclaw.core.utils import close_all_registered_sessions, close_shared_session, ensure_thirdparty_tools, get_shared_session, normalize_target_url
 from vulnclaw.runners.code_audit_runner import run_code_audit
 
 COOKIE_DIR = Path(PROJECT_CACHE_DIR) / "cookies"
@@ -214,9 +214,9 @@ def parse_cookie_str(cookie_str: str) -> dict:
     return cookies
 
 def seed_cookie_for_domain(domain: str, cookie_str: str) -> bool:
-    """把 CLI 直传的内联 Cookie 写入目标专属 Cookie 文件（与 Burp 链路同一落点）。
+    """把 CLI 直传的内联 Cookie 写入目标专属 Cookie 文件（与浏览器导出同一落点）。
 
-    优先级高于陈旧的 burp_cookies.json：用户显式指定的 Cookie 直接生效，
+    优先级高于任何历史导出的 Cookie 文件：用户显式指定的 Cookie 直接生效，
     供 get_shared_session / extract_target_cookies 统一读取。
     """
     if not domain or not cookie_str:
@@ -538,152 +538,6 @@ async def _try_browser_cookies(domain: str) -> bool:
 
         return False
 
-async def _try_burp_cookies(domain: str) -> bool:
-
-
-
-    """尝试Burp 插件文件导入 Cookie"""
-
-
-
-    burp_file = resolve_burp_cookies_path()
-
-
-
-    if not os.path.exists(burp_file):
-
-
-
-        return False
-
-
-
-
-
-
-
-    try:
-
-
-
-        with open(burp_file, 'r', encoding='utf-8') as f:
-
-
-
-            all_cookies = json.load(f)
-
-
-
-
-
-
-
-        filtered = {}
-
-
-
-        for cookie_domain, cookies in all_cookies.items():
-
-
-
-            clean_domain = cookie_domain.lstrip('.')
-
-
-
-            if clean_domain == domain or clean_domain.endswith('.' + domain):
-
-
-
-                filtered[cookie_domain] = cookies
-
-
-
-
-
-
-
-        if filtered:
-
-
-
-            cookie_file = _get_cookie_file_path(domain)
-
-
-
-            existing = {}
-
-
-
-            if cookie_file.exists():
-
-
-
-                try:
-
-
-
-                    with open(cookie_file, 'r', encoding='utf-8') as f:
-
-
-
-                        existing = json.load(f)
-
-
-
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-
-
-
-                    pass
-
-
-
-            existing.update(filtered)
-
-
-
-            with open(cookie_file, 'w', encoding='utf-8') as f:
-
-
-
-                json.dump(existing, f, indent=2, ensure_ascii=False)
-
-
-
-            print(f"Burp 文件提取{len(filtered)} 个匹{domain} Cookie（已保存")
-
-
-
-            return True
-
-
-
-        return False
-
-
-
-    except json.JSONDecodeError:
-
-
-
-        print("⚠️ Burp Cookie 文件损坏，跳")
-
-
-
-        return False
-
-
-
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-
-
-
-        print(f"⚠️ 读取 Burp Cookie 失败: {e}")
-
-
-
-        return False
-
 def _stdin_is_usable() -> bool:
     """判定 stdin 是否可安全用于交互式提问。
 
@@ -954,31 +808,11 @@ async def auto_fetch_cookie(target_url: str, domain: str) -> bool:
 
 
 
-    # 1. 尝试 Burp 文件
+    # 1. 尝试浏览器导出
 
 
 
-    print("   [1/4] 尝试Burp 文件导入...")
-
-
-
-    if await _try_burp_cookies(domain):
-
-
-
-        return True
-
-
-
-
-
-
-
-    # 2. 尝试浏览
-
-
-
-    print("   [2/4] 尝试从浏览器导入...")
+    print("   [1/3] 尝试从浏览器导入...")
 
 
 
@@ -994,11 +828,11 @@ async def auto_fetch_cookie(target_url: str, domain: str) -> bool:
 
 
 
-    # 3. 尝试默认凭证登录
+    # 2. 尝试默认凭证登录
 
 
 
-    print("   [3/4] 尝试默认凭证登录...")
+    print("   [2/3] 尝试默认凭证登录...")
 
 
 
@@ -1014,11 +848,11 @@ async def auto_fetch_cookie(target_url: str, domain: str) -> bool:
 
 
 
-    # 4. 提示手动输入
+    # 3. 提示手动输入
 
 
 
-    print("   [4/4] 请手动输Cookie...")
+    print("   [3/3] 请手动输Cookie...")
 
 
 
@@ -1086,7 +920,6 @@ async def extract_target_cookies(target_url: str):
                 break
 
 
-    old_file = resolve_burp_cookies_path()
 
 
 
@@ -1154,91 +987,6 @@ async def extract_target_cookies(target_url: str):
 
 
 
-    # 如果旧文件存在，尝试加载但不分离写入
-
-
-
-    if os.path.exists(old_file):
-
-
-
-        try:
-
-
-
-            with open(old_file, 'r', encoding='utf-8') as f:
-
-
-
-                all_cookies = json.load(f)
-
-
-
-            filtered = {}
-
-
-
-            for domain, cookies in all_cookies.items():
-
-
-
-                clean_domain = domain.lstrip('.')
-
-
-
-                if clean_domain == host or clean_domain.endswith('.' + host):
-
-
-
-                    filtered[domain] = cookies
-
-
-
-            if filtered:
-
-
-
-                # 写入新文
-
-
-
-                with open(target_file, 'w', encoding='utf-8') as f:
-
-
-
-                    json.dump(filtered, f, indent=2, ensure_ascii=False)
-
-
-
-                print(f"🧹 已从旧文件提{host} Cookie（{len(filtered)} 个域名）")
-
-
-
-                return
-
-
-
-        except json.JSONDecodeError:
-
-
-
-            print("⚠️ Cookie ")
-
-
-
-
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-
-
-
-            print(f"⚠️ 提取Cookie 失败: {e}")
-
-
-
-
-
-
-
     # 尝试自动获取
 
 
@@ -1267,7 +1015,7 @@ def scope_preflight(target: str, scope_entries: Optional[list] = None) -> Option
     2026-09-20 真扫实证（同一晚连踩两轮才发现，故前置 fail-fast）：
       HackerOne 官方 scope 常写成 `https://www.X/` 形态 ⇒ `.env ALLOWED_SCOPE=www.X`；
       而扫描目标写成裸域 `X`（或反过来）⇒ `http_client.url_in_scope()` 为 False ⇒
-      **平台自己的 HTTP 客户端层把全部目标请求拦掉**：Burp 里零流量、引擎/FFUF 全 0 结果、
+      **平台自己的 HTTP 客户端层把全部目标请求拦掉**：抓包侧零流量、引擎/FFUF 全 0 结果、
       心跳长时间无活动 —— 典型的"看起来在跑，其实完全空转"。
     本地/私网目标（靶场 / local_lab）豁免：scope 是给外部目标用的。
     """
@@ -1386,16 +1134,27 @@ def _apply_coverage_gaps(report: dict, rows=None) -> dict:
     return gaps
 
 
-async def main_async(args):
 
-    # 2026-10-06：阶段耗时台账（**只加观测，不改任何判定/控制流**）。
-    # 事故背景见 docs/records/SCAN_TIME_ATTRIBUTION_20261006.md：
-    # 一次 1708s 的扫描里，AI 调用节流只占 140s（8.2%），
-    # **剩下 1568s（26 分钟）无处可查** —— 报告只有一个 `elapsed_seconds`。
-    from vulnclaw.core.phase_timer import PhaseTimer as _PhaseTimer
 
-    _ptimer = _PhaseTimer()
+# ======================================================================
+# 阶段函数（2026-10-26 由 main_async 拆出：逐字迁移，零逻辑改动）
+#
+# 口径（与 tests/test_scan_runner_phases.py 的守卫一致）：
+#   * main_async 只保留编排骨架；每个阶段一个模块级 async def，放在其之前。
+#   * 跨阶段变量一律「显式参数传入 + 返回值传出」，不新增 module-level 可变全局。
+#   * 原 `try:`（原第 1748 行）连同 `except KeyboardInterrupt` / `except Exception`
+#     / `finally` **留在 main_async 里**，只把 try 的 body 换成两个阶段调用 ——
+#     于是「哪个 try 包住哪几行」与拆分前逐行等价（守卫测试固定此选择）。
+#   * 三处原 `return`（原 1704 / 1811 / 1835）改为显式返回值，由 main_async
+#     立即 `return`，语义等价（finally 照常执行）。
+# ======================================================================
 
+
+async def _phase_startup_selfcheck(args):
+    """启动自检（E5 fail-fast）+ 出站防护提示 + 增长摄入 + 本地 OOB 回环。
+
+    ⚠️ 逐字迁移自 main_async 原第 1399..1439 行（41 行），仅整体缩进 -0。
+    """
     # E5 启动自检（fail-fast）：目标不在 allowed_scope ⇒ 全部请求会被 HTTP 客户端层拦掉，
     # 扫描必然空转（真扫实证）。这里直接中止，避免"跑一晚上什么都没扫到"。
     _scope_err = scope_preflight(str(getattr(args, "target", "") or ""))
@@ -1438,6 +1197,12 @@ async def main_async(args):
     except Exception as exc:  # noqa: BLE001
         logger.debug(f"本地 OOB 回环跳过: {exc}")
 
+
+async def _phase_metrics_and_http2(args):
+    """Prometheus 指标端口 + HTTP/2 开关。
+
+    ⚠️ 逐字迁移自 main_async 原第 1441..1455 行（15 行），仅整体缩进 -0。
+    """
     # P0-5: --metrics-port 启动 Prometheus 指标服务器
     metrics_port = getattr(args, 'metrics_port', 0) or settings.metrics_port
     # P0-5b: ENABLE_METRICS=true 且未显式指定端口时使用默认 9090（默认开后的接线）
@@ -1454,8 +1219,12 @@ async def main_async(args):
     if getattr(args, 'http2', False):
         settings.http2 = True
 
-    target = args.target
 
+async def _phase_network_preflight(target):
+    """代理池初始化 / 单代理可用性预检 / SQLMap API 守护进程。
+
+    ⚠️ 逐字迁移自 main_async 原第 1459..1497 行（39 行），仅整体缩进 -0。
+    """
     # P3-4: 启动时代理池健康检查（探测 proxy_list 并剔除坏代理）
     try:
         from vulnclaw.core.proxy_pool import init_proxy_pool
@@ -1463,7 +1232,7 @@ async def main_async(args):
     except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"⚠️ 代理池初始化跳过: {exc}")
 
-    # 单代理（settings.proxy，如 Burp）可用性预检 —— 死代理会让整轮扫描**静默零结果**：
+    # 单代理（settings.proxy，如本地抓包代理）可用性预检 —— 死代理会让整轮扫描**静默零结果**：
     # 请求全部失败，而失败在结果里与"目标干净"无法区分（真实目标实测踩过）。
     # 只告警、不改路由决策，把"静默空转"变成"显性可处置"。
     try:
@@ -1482,7 +1251,7 @@ async def main_async(args):
                     logger.error(
                         f"🚨 代理不可用：经 {_pxy} 访问 {target} 失败，但直连成功。"
                         f"继续跑只会得到零结果（请求失败与'目标干净'不可区分）。"
-                        f"处置：① 启动 Burp/代理；② 注释掉 .env 的 PROXY；③ 用 --no-proxy 直连。"
+                        f"处置：① 启动代理；② 注释掉 .env 的 PROXY；③ 用 --no-proxy 直连。"
                     )
                 else:
                     logger.warning(f"⚠️ 目标不可达（代理与直连均失败）：{target}")
@@ -1497,11 +1266,11 @@ async def main_async(args):
         logger.debug(f"SQLMap API 守护进程未启动: {exc}")
 
 
+async def _phase_resolve_target(args, target):
+    """目标归一：多目标占位 + 缺目标早退（返回 None = 原实现 return）。
 
-
-
-
-
+    ⚠️ 逐字迁移自 main_async 原第 1505..1525 行（21 行），仅整体缩进 -0。
+    """
     if args.target_list and not target:
 
 
@@ -1524,24 +1293,14 @@ async def main_async(args):
 
         return
 
+    return target
 
 
+async def _phase_prepare_cookies(args, target):
+    """Cookie 获取 + SP27 指令凭据登录。
 
-
-
-
-    # 环境检
-
-
-
-    check_environment()
-
-
-
-
-
-
-
+    ⚠️ 逐字迁移自 main_async 原第 1545..1570 行（26 行），仅整体缩进 -0。
+    """
     # 修复：Cookie 获取（写入文件）
 
 
@@ -1570,11 +1329,11 @@ async def main_async(args):
                 logger.warning(f"指令登录异常（回退现有流程）: {_exc}")
 
 
+async def _phase_print_banner(args, target):
+    """启动横幅与认证态展示（纯打印）。
 
-
-
-
-
+    ⚠️ 逐字迁移自 main_async 原第 1578..1680 行（103 行），仅整体缩进 -0。
+    """
     print("=" * 70)
 
 
@@ -1680,11 +1439,11 @@ async def main_async(args):
     print()
 
 
+async def _phase_select_session(args, target):
+    """会话选择；返回 (session, 是否走了代码审计, 审计结果)。
 
-
-
-
-
+    ⚠️ 逐字迁移自 main_async 原第 1688..1730 行（43 行），仅整体缩进 -0。
+    """
     # 会话管理
 
 
@@ -1701,7 +1460,7 @@ async def main_async(args):
 
 
 
-        return await run_code_audit(args)
+        return None, True, await run_code_audit(args)
 
 
 
@@ -1729,110 +1488,114 @@ async def main_async(args):
 
 
 
+    return session, False, None
 
 
+async def _phase_dag_scan(args, _ptimer):
+    """DAG 调度模式（原 `if args.dag:` 体）；返回 (report, 是否原实现早退)。
 
+    ⚠️ 逐字迁移自 main_async 原第 1756..2564 行（809 行），仅整体缩进 -8。
+    """
+    from vulnclaw.dag.scheduler import DAGScheduler
 
-    report = None
 
 
+    from vulnclaw.dag.graph import DAG, DAGNode, NodeType
 
-    error_info = None
 
 
+    from vulnclaw.dag.context import DAGContext
 
 
 
+    from vulnclaw.dag.executor import _ctx_key
 
 
-    try:
 
 
 
-        if args.dag:
 
 
+    targets = []
 
-            from vulnclaw.dag.scheduler import DAGScheduler
 
 
+    if args.target_list:
 
-            from vulnclaw.dag.graph import DAG, DAGNode, NodeType
 
 
+        try:
 
-            from vulnclaw.dag.context import DAGContext
 
 
+            with open(args.target_list, 'r', encoding='utf-8') as f:
 
-            from vulnclaw.dag.executor import _ctx_key
 
 
+                _raw_targets = [line.strip() for line in f if line.strip() and not line.strip().startswith('#')]
+                # 2026-09-19：列表内每行与 -t 同口径归一化（无前缀/错协议/大小写都不再出错）
+                targets = []
+                for _ln in _raw_targets:
+                    try:
+                        targets.append(normalize_target_url(_ln))
+                    except ValueError as _exc:
+                        print(f"⚠️ 跳过无法解析的目标 {_ln!r}: {_exc}")
 
 
 
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
-            targets = []
 
+            print(f"读取目标列表失败: {e}")
 
 
-            if args.target_list:
 
+            return None, True
 
 
-                try:
 
+    if args.target:
 
 
-                    with open(args.target_list, 'r', encoding='utf-8') as f:
 
+        targets.append(args.target)
 
 
-                        _raw_targets = [line.strip() for line in f if line.strip() and not line.strip().startswith('#')]
-                        # 2026-09-19：列表内每行与 -t 同口径归一化（无前缀/错协议/大小写都不再出错）
-                        targets = []
-                        for _ln in _raw_targets:
-                            try:
-                                targets.append(normalize_target_url(_ln))
-                            except ValueError as _exc:
-                                print(f"⚠️ 跳过无法解析的目标 {_ln!r}: {_exc}")
 
 
 
-                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
+    if not targets:
 
-                    print(f"读取目标列表失败: {e}")
 
 
+        print("无有效目")
 
-                    return
 
 
+        return None, True
 
-            if args.target:
 
 
 
-                targets.append(args.target)
 
 
 
+    logger.info(f"🔀 使用 DAG 调度模式 (Agent={args.agents}, 目标{len(targets)})")
 
 
 
 
-            if not targets:
 
 
 
-                print("无有效目")
+    dag = DAG()
 
 
 
-                return
+    context = DAGContext()
 
 
 
@@ -1840,519 +1603,370 @@ async def main_async(args):
 
 
 
-            logger.info(f"🔀 使用 DAG 调度模式 (Agent={args.agents}, 目标{len(targets)})")
+    for idx, tgt in enumerate(targets):
 
 
 
+        prefix = f"t{idx}" if len(targets) > 1 else ""
 
 
 
+        # (P0-4 移除的无效 re.sub 死代码行)
 
-            dag = DAG()
 
 
+        domain = urlparse(tgt).netloc
 
-            context = DAGContext()
 
 
 
 
 
 
-
-            for idx, tgt in enumerate(targets):
-
-
-
-                prefix = f"t{idx}" if len(targets) > 1 else ""
-
-
-
-                # (P0-4 移除的无效 re.sub 死代码行)
-
-
-
-                domain = urlparse(tgt).netloc
-
-
-
-
-
-
-
-                if len(targets) > 1:
-                    # P0-4: 多目标 → 共享"批量子域名收集"节点（subfinder -dL + 跨目标限并发）
-                    if idx == 0:
-                        batch_sub_node = DAGNode(
-                            node_id="batch_recon_sub",
-                            node_type=NodeType.RECON_SUB,
-                            name="批量子域名收集",
-                            target=",".join(targets),
-                            params={
-                                'targets': [(f"t{i}", urlparse(t).netloc) for i, t in enumerate(targets)],
-                                'prefix': '',
-                            },
-                        )
-                        dag.add_node(batch_sub_node)
-                    recon_sub_id = "batch_recon_sub"
-                    recon_sub = None
-                else:
-                    recon_sub_id = f"{prefix}recon_sub"
-                    recon_sub = DAGNode(
-                        node_id=recon_sub_id,
-                        node_type=NodeType.RECON_SUB,
-                        name="子域名收",
-                        target=tgt,
-                        params={'domain': domain, 'prefix': prefix},
-                    )
-
-
-
-                recon_alive = DAGNode(
-
-
-
-                    node_id=f"{prefix}recon_alive",
-
-
-
-                    node_type=NodeType.RECON_ALIVE,
-
-
-
-                    name="存活探测",
-
-
-
-                    target=tgt,
-
-
-
-                    params={'prefix': prefix},
-
-
-
-                    depends_on=[recon_sub_id]
-
-
-
+        if len(targets) > 1:
+            # P0-4: 多目标 → 共享"批量子域名收集"节点（subfinder -dL + 跨目标限并发）
+            if idx == 0:
+                batch_sub_node = DAGNode(
+                    node_id="batch_recon_sub",
+                    node_type=NodeType.RECON_SUB,
+                    name="批量子域名收集",
+                    target=",".join(targets),
+                    params={
+                        'targets': [(f"t{i}", urlparse(t).netloc) for i, t in enumerate(targets)],
+                        'prefix': '',
+                    },
                 )
+                dag.add_node(batch_sub_node)
+            recon_sub_id = "batch_recon_sub"
+            recon_sub = None
+        else:
+            recon_sub_id = f"{prefix}recon_sub"
+            recon_sub = DAGNode(
+                node_id=recon_sub_id,
+                node_type=NodeType.RECON_SUB,
+                name="子域名收",
+                target=tgt,
+                params={'domain': domain, 'prefix': prefix},
+            )
 
 
 
-                recon_nuclei = DAGNode(
+        recon_alive = DAGNode(
 
 
 
-                    node_id=f"{prefix}recon_nuclei",
+            node_id=f"{prefix}recon_alive",
 
 
 
-                    node_type=NodeType.RECON_NUCLEI,
+            node_type=NodeType.RECON_ALIVE,
 
 
 
-                    name="Nuclei扫描",
+            name="存活探测",
 
 
 
-                    target=tgt,
+            target=tgt,
 
 
 
-                    params={'prefix': prefix}
+            params={'prefix': prefix},
 
 
 
-                )
+            depends_on=[recon_sub_id]
 
 
 
-                recon_js = DAGNode(
+        )
 
 
 
-                    node_id=f"{prefix}recon_js",
+        recon_nuclei = DAGNode(
 
 
 
-                    node_type=NodeType.RECON_JS,
+            node_id=f"{prefix}recon_nuclei",
 
 
 
-                    name="JS分析",
+            node_type=NodeType.RECON_NUCLEI,
 
 
 
-                    target=tgt,
+            name="Nuclei扫描",
 
 
 
-                    params={'prefix': prefix}
+            target=tgt,
 
 
 
-                )
+            params={'prefix': prefix}
 
 
 
-                recon_port = DAGNode(
+        )
 
 
 
-                    node_id=f"{prefix}recon_port",
+        recon_js = DAGNode(
 
 
 
-                    node_type=NodeType.RECON_PORT,
+            node_id=f"{prefix}recon_js",
 
 
 
-                    name="端口扫描",
+            node_type=NodeType.RECON_JS,
 
 
 
-                    target=tgt,
+            name="JS分析",
 
 
 
-                    params={'domain': domain, 'prefix': prefix}
+            target=tgt,
 
 
 
-                )
+            params={'prefix': prefix}
 
 
 
-                recon_ffuf = DAGNode(
+        )
 
 
 
-                    node_id=f"{prefix}recon_ffuf",
+        recon_port = DAGNode(
 
 
 
-                    node_type=NodeType.RECON_FFUF,
+            node_id=f"{prefix}recon_port",
 
 
 
-                    name="目录爆破",
+            node_type=NodeType.RECON_PORT,
 
 
 
-                    target=tgt,
+            name="端口扫描",
 
 
 
-                    params={'prefix': prefix}
+            target=tgt,
 
 
 
-                )
+            params={'domain': domain, 'prefix': prefix}
 
 
 
-                attack_node = DAGNode(
+        )
 
 
 
-                    node_id=f"{prefix}attack",
+        recon_ffuf = DAGNode(
 
 
 
-                    node_type=NodeType.ATTACK,
+            node_id=f"{prefix}recon_ffuf",
 
 
 
-                    name="攻击",
+            node_type=NodeType.RECON_FFUF,
 
 
 
-                    target=tgt,
+            name="目录爆破",
 
 
 
-                    params={'prefix': prefix, 'max_tasks': args.max_tasks, 'initial_qps': args.initial_qps},
+            target=tgt,
 
 
 
-                    depends_on=[
+            params={'prefix': prefix}
 
 
 
-                        recon_sub_id, f"{prefix}recon_alive",
+        )
 
 
 
-                        f"{prefix}recon_nuclei", f"{prefix}recon_js",
+        attack_node = DAGNode(
 
 
 
-                        f"{prefix}recon_port", f"{prefix}recon_ffuf"
+            node_id=f"{prefix}attack",
 
 
 
-                    ]
+            node_type=NodeType.ATTACK,
 
 
 
-                )
+            name="攻击",
 
 
 
-                verify_node = DAGNode(
+            target=tgt,
 
 
 
-                    node_id=f"{prefix}verify",
+            params={'prefix': prefix, 'max_tasks': args.max_tasks, 'initial_qps': args.initial_qps},
 
 
 
-                    node_type=NodeType.VERIFY,
+            depends_on=[
 
 
 
-                    name="验证",
+                recon_sub_id, f"{prefix}recon_alive",
 
 
 
-                    target=tgt,
+                f"{prefix}recon_nuclei", f"{prefix}recon_js",
 
 
 
-                    params={'prefix': prefix},
+                f"{prefix}recon_port", f"{prefix}recon_ffuf"
 
 
 
-                    depends_on=[f"{prefix}attack"]
+            ]
 
 
 
-                )
+        )
 
 
 
-                exploit_node = DAGNode(
+        verify_node = DAGNode(
 
 
 
-                    node_id=f"{prefix}exploit",
+            node_id=f"{prefix}verify",
 
 
 
-                    node_type=NodeType.EXPLOIT,
+            node_type=NodeType.VERIFY,
 
 
 
-                    name="利用",
+            name="验证",
 
 
 
-                    target=tgt,
+            target=tgt,
 
 
 
-                    params={'prefix': prefix},
+            params={'prefix': prefix},
 
 
 
-                    depends_on=[f"{prefix}verify"]
+            depends_on=[f"{prefix}attack"]
 
 
 
-                )
+        )
 
 
 
+        exploit_node = DAGNode(
 
 
 
+            node_id=f"{prefix}exploit",
 
-                # Sprint 3: --deep 时在 exploit 之后追加深度利用链节
 
 
+            node_type=NodeType.EXPLOIT,
 
-                deep_node = None
 
 
+            name="利用",
 
-                if args.deep:
 
 
+            target=tgt,
 
-                    deep_node = DAGNode(
 
 
+            params={'prefix': prefix},
 
-                        node_id=f"{prefix}exploit_deep",
 
 
+            depends_on=[f"{prefix}verify"]
 
-                        node_type=NodeType.EXPLOIT_DEEP,
 
 
+        )
 
-                        name="深度利用",
 
 
 
-                        target=tgt,
 
 
 
-                        params={
+        # Sprint 3: --deep 时在 exploit 之后追加深度利用链节
 
 
 
-                            'prefix': prefix,
+        deep_node = None
 
 
 
-                            'dangerous': args.dangerous,
+        if args.deep:
 
 
 
-                            'findings_key': _ctx_key(prefix, 'verified_findings'),
+            deep_node = DAGNode(
 
 
 
-                        },
+                node_id=f"{prefix}exploit_deep",
 
 
 
-                        depends_on=[f"{prefix}exploit"]
+                node_type=NodeType.EXPLOIT_DEEP,
 
 
 
-                    )
+                name="深度利用",
 
 
 
+                target=tgt,
 
 
 
+                params={
 
-                report_node = DAGNode(
 
 
+                    'prefix': prefix,
 
-                    node_id=f"{prefix}report",
 
 
+                    'dangerous': args.dangerous,
 
-                    node_type=NodeType.REPORT,
 
 
+                    'findings_key': _ctx_key(prefix, 'verified_findings'),
 
-                    name="报告",
 
 
+                },
 
-                    target=tgt,
 
 
+                depends_on=[f"{prefix}exploit"]
 
-                    params={'prefix': prefix},
 
 
-
-                    depends_on=[f"{prefix}exploit_deep" if deep_node else f"{prefix}exploit"]
-
-
-
-                )
-
-
-
-
-
-
-
-                if recon_sub is not None:
-                    dag.add_node(recon_sub)
-                for n in [recon_alive, recon_nuclei, recon_js,
-
-
-
-                          recon_port, recon_ffuf, attack_node, verify_node,
-
-
-
-                          exploit_node, report_node]:
-
-
-
-                    dag.add_node(n)
-
-
-
-                if deep_node is not None:
-
-
-
-                    dag.add_node(deep_node)
-
-
-
-
-
-
-
-                dag.add_edge(recon_sub_id, f"{prefix}recon_alive")
-
-
-
-                for recon_id in [recon_sub_id, f"{prefix}recon_alive",
-
-
-
-                                 f"{prefix}recon_nuclei", f"{prefix}recon_js",
-
-
-
-                                 f"{prefix}recon_port", f"{prefix}recon_ffuf"]:
-
-
-
-                    dag.add_edge(recon_id, f"{prefix}attack")
-
-
-
-                dag.add_edge(f"{prefix}attack", f"{prefix}verify")
-
-
-
-                dag.add_edge(f"{prefix}verify", f"{prefix}exploit")
-
-
-
-                if deep_node is not None:
-
-
-
-                    dag.add_edge(f"{prefix}exploit", f"{prefix}exploit_deep")
-
-
-
-                    dag.add_edge(f"{prefix}exploit_deep", f"{prefix}report")
-
-
-
-                else:
-
-
-
-                    dag.add_edge(f"{prefix}exploit", f"{prefix}report")
-
-
-
-
-
-
-
-            scheduler = DAGScheduler(
-                dag, max_concurrent=args.agents, context=context,
-                scan_id=f"scan_{time.strftime('%Y%m%d_%H%M%S')}",
             )
 
 
@@ -2361,207 +1975,109 @@ async def main_async(args):
 
 
 
-            from vulnclaw.dag.executor import NODE_EXECUTORS
+        report_node = DAGNode(
 
 
 
-            for nt, exec_fn in NODE_EXECUTORS.items():
+            node_id=f"{prefix}report",
 
 
 
-                scheduler.register_executor(nt, exec_fn)
+            node_type=NodeType.REPORT,
 
 
 
+            name="报告",
 
 
 
+            target=tgt,
 
-            results = await scheduler.run()
 
 
+            params={'prefix': prefix},
 
 
 
+            depends_on=[f"{prefix}exploit_deep" if deep_node else f"{prefix}exploit"]
 
 
-            if len(targets) == 1:
 
+        )
 
 
-                prefix = ""
 
 
 
-                report = await context.get(_ctx_key(prefix, 'report'), {})
 
 
+        if recon_sub is not None:
+            dag.add_node(recon_sub)
+        for n in [recon_alive, recon_nuclei, recon_js,
 
-            else:
 
 
+                  recon_port, recon_ffuf, attack_node, verify_node,
 
-                report = {'multi_target': True, 'targets': []}
 
 
+                  exploit_node, report_node]:
 
-                for idx, tgt in enumerate(targets):
 
 
+            dag.add_node(n)
 
-                    prefix = f"t{idx}"
 
 
+        if deep_node is not None:
 
-                    tgt_report = await context.get(_ctx_key(prefix, 'report'), {})
 
 
+            dag.add_node(deep_node)
 
-                    if tgt_report:
 
 
 
-                        report['targets'].append(tgt_report)
 
 
 
+        dag.add_edge(recon_sub_id, f"{prefix}recon_alive")
 
 
 
+        for recon_id in [recon_sub_id, f"{prefix}recon_alive",
 
-            # DAG Scheduler 产出的画资源/并发指标合并进最终报告，便于离线复盘
 
 
+                         f"{prefix}recon_nuclei", f"{prefix}recon_js",
 
-            # （单JSON 报告中直接即可得最3 节点 / 并发峰/ 资源限额"）
 
 
+                         f"{prefix}recon_port", f"{prefix}recon_ffuf"]:
 
-            if isinstance(results, dict) and "dag_profile" in results:
 
 
+            dag.add_edge(recon_id, f"{prefix}attack")
 
-                report["dag_profile"] = results["dag_profile"]
 
 
+        dag.add_edge(f"{prefix}attack", f"{prefix}verify")
 
 
 
+        dag.add_edge(f"{prefix}verify", f"{prefix}exploit")
 
-                # 2026-10-06：把 DAG 的**真实节点耗时**折算进阶段台账。
-                # 缺陷背景：原先唯一的 `ai_orchestrate` 埋点挂在**非 DAG 分支**
-                # （`else:` 里）⇒ `--dag` 模式下整个台账恒为全 0
-                # （“看起来有台账，实则一个数都没有”，与归档事故同型）。
-                # 数据源 `dag_profile.nodes[*].duration_ms` 由 scheduler 已算好，
-                # 这里零额外开销。失败只记录、不阻断扫描。
-                try:
-                    _absorbed = _ptimer.absorb_dag_profile(results["dag_profile"])
-                    if _absorbed:
-                        logger.info(f"阶段台账：已折算 {_absorbed} 个 DAG 节点的真实耗时")
-                except Exception as _ad_exc:  # noqa: BLE001 - 台账绝不阻断
-                    logger.debug(f"阶段台账折算 DAG 耗时跳过（忽略）: {_ad_exc}")
 
-                # 结果摘要里同步一Top3 慢节点视图，避免扫描结束时再全量 grep 日志
 
+        if deep_node is not None:
 
 
-                nodes = results["dag_profile"].get("nodes") or {}
 
+            dag.add_edge(f"{prefix}exploit", f"{prefix}exploit_deep")
 
 
-                ranked = sorted(
 
-
-
-                    (
-
-
-
-                        (nid, info.get("duration_ms") or 0, info.get("type"), info.get("status"))
-
-
-
-                        for nid, info in nodes.items()
-
-
-
-                    ),
-
-
-
-                    key=lambda x: x[1],
-
-
-
-                    reverse=True,
-
-
-
-                )[:3]
-
-
-
-                report["dag_profile"]["slowest_3_nodes"] = [
-
-
-
-                    {
-
-
-
-                        "node_id": nid,
-
-
-
-                        "duration_ms": dur,
-
-
-
-                        "type": typ,
-
-
-
-                        "status": st,
-
-
-
-                    }
-
-
-
-                    for nid, dur, typ, st in ranked
-
-
-
-                ]
-
-
-
-                # 总耗时兜底：非 dag 异常report.elapsed_seconds 取的是报告内部字段，
-
-
-
-                # 这里DAG 级总耗时再镜像一份到根字段，保证 summary 打印一致
-
-
-
-                if "elapsed_seconds" in results["dag_profile"] and not report.get("elapsed_seconds"):
-
-
-
-                    report["elapsed_seconds"] = results["dag_profile"]["elapsed_seconds"]
-
-
-
-
-
-
-
-            if not report:
-
-
-
-                report = {"target": str(targets), "error": "DAG 执行未生成报告", "vulnerabilities": []}
+            dag.add_edge(f"{prefix}exploit_deep", f"{prefix}report")
 
 
 
@@ -2569,9 +2085,315 @@ async def main_async(args):
 
 
 
-            # 阶段：ai_orchestrate（v100 编排：引擎调用 + AI 决策）
-            _ai_t0 = time.perf_counter()
-            report = await run_v100_scan(
+            dag.add_edge(f"{prefix}exploit", f"{prefix}report")
+
+
+
+
+
+
+
+    scheduler = DAGScheduler(
+        dag, max_concurrent=args.agents, context=context,
+        scan_id=f"scan_{time.strftime('%Y%m%d_%H%M%S')}",
+    )
+
+
+
+
+
+
+
+    from vulnclaw.dag.executor import NODE_EXECUTORS
+
+
+
+    for nt, exec_fn in NODE_EXECUTORS.items():
+
+
+
+        scheduler.register_executor(nt, exec_fn)
+
+
+
+
+
+
+
+    results = await scheduler.run()
+
+
+
+
+
+
+
+    if len(targets) == 1:
+
+
+
+        prefix = ""
+
+
+
+        report = await context.get(_ctx_key(prefix, 'report'), {})
+
+
+
+    else:
+
+
+
+        report = {'multi_target': True, 'targets': []}
+
+
+
+        for idx, tgt in enumerate(targets):
+
+
+
+            prefix = f"t{idx}"
+
+
+
+            tgt_report = await context.get(_ctx_key(prefix, 'report'), {})
+
+
+
+            if tgt_report:
+
+
+
+                report['targets'].append(tgt_report)
+
+
+
+
+
+
+
+    # DAG Scheduler 产出的画资源/并发指标合并进最终报告，便于离线复盘
+
+
+
+    # （单JSON 报告中直接即可得最3 节点 / 并发峰/ 资源限额"）
+
+
+
+    if isinstance(results, dict) and "dag_profile" in results:
+
+
+
+        report["dag_profile"] = results["dag_profile"]
+
+
+
+
+
+
+        # 2026-10-06：把 DAG 的**真实节点耗时**折算进阶段台账。
+        # 缺陷背景：原先唯一的 `ai_orchestrate` 埋点挂在**非 DAG 分支**
+        # （`else:` 里）⇒ `--dag` 模式下整个台账恒为全 0
+        # （“看起来有台账，实则一个数都没有”，与归档事故同型）。
+        # 数据源 `dag_profile.nodes[*].duration_ms` 由 scheduler 已算好，
+        # 这里零额外开销。失败只记录、不阻断扫描。
+        try:
+            _absorbed = _ptimer.absorb_dag_profile(results["dag_profile"])
+            if _absorbed:
+                logger.info(f"阶段台账：已折算 {_absorbed} 个 DAG 节点的真实耗时")
+        except Exception as _ad_exc:  # noqa: BLE001 - 台账绝不阻断
+            logger.debug(f"阶段台账折算 DAG 耗时跳过（忽略）: {_ad_exc}")
+
+        # 结果摘要里同步一Top3 慢节点视图，避免扫描结束时再全量 grep 日志
+
+
+
+        nodes = results["dag_profile"].get("nodes") or {}
+
+
+
+        ranked = sorted(
+
+
+
+            (
+
+
+
+                (nid, info.get("duration_ms") or 0, info.get("type"), info.get("status"))
+
+
+
+                for nid, info in nodes.items()
+
+
+
+            ),
+
+
+
+            key=lambda x: x[1],
+
+
+
+            reverse=True,
+
+
+
+        )[:3]
+
+
+
+        report["dag_profile"]["slowest_3_nodes"] = [
+
+
+
+            {
+
+
+
+                "node_id": nid,
+
+
+
+                "duration_ms": dur,
+
+
+
+                "type": typ,
+
+
+
+                "status": st,
+
+
+
+            }
+
+
+
+            for nid, dur, typ, st in ranked
+
+
+
+        ]
+
+
+
+        # 总耗时兜底：非 dag 异常report.elapsed_seconds 取的是报告内部字段，
+
+
+
+        # 这里DAG 级总耗时再镜像一份到根字段，保证 summary 打印一致
+
+
+
+        if "elapsed_seconds" in results["dag_profile"] and not report.get("elapsed_seconds"):
+
+
+
+            report["elapsed_seconds"] = results["dag_profile"]["elapsed_seconds"]
+
+
+
+
+
+
+
+    if not report:
+
+
+
+        report = {"target": str(targets), "error": "DAG 执行未生成报告", "vulnerabilities": []}
+
+    return report, False
+
+
+async def _phase_v100_scan(args, target, session, _ptimer):
+    """v100 编排模式（原 `else:` 体）；返回 report。
+
+    ⚠️ 逐字迁移自 main_async 原第 2572..2698 行（127 行），仅整体缩进 -8。
+    """
+    # 阶段：ai_orchestrate（v100 编排：引擎调用 + AI 决策）
+    _ai_t0 = time.perf_counter()
+    report = await run_v100_scan(
+
+
+
+        target=target,
+
+
+
+        session=session,
+
+
+
+        max_tasks=args.max_tasks,
+
+
+
+        initial_qps=args.initial_qps,
+
+        resume=getattr(args, "resume_scan", False),
+        profile=getattr(args, "profile", ""),
+        adaptive=getattr(args, "adaptive", False),
+
+
+
+    )
+    # 阶段耗时：ai_orchestrate
+    # 2026-10-30：SH17.1 阶段预算超时时 V100Orchestrator.run() 返回 None（正常返回，
+    # 不是异常）=> 原样透传会让 _phase_persist_json 写出 4 字节 "null" 主报告、
+    # HTML/降级报告全炸（'NoneType' object has no attribute 'get'），整轮 findings
+    # 全丢（实测事故：第 6 次 8791 扫描 report 阶段卡 900s 超时）。这里与
+    # KeyboardInterrupt / except 分支同构造 stub，保证下游永远拿到可落盘的 dict。
+    if not isinstance(report, dict):
+        logger.warning(
+            "v100 编排返回非 dict（report 阶段超时或异常吞没）—— 已造 error stub 保住落盘路径"
+        )
+        report = {
+            "target": target,
+            "error": "v100 orchestration returned non-dict (report phase likely timed out)",
+            "scan_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "vulnerabilities": [],
+            "severity_stats": {},
+            "elapsed_seconds": 0,
+        }
+    _ptimer.add_duration("ai_orchestrate", time.perf_counter() - _ai_t0)
+    # 2026-10-06（P0-3）：折算编排层逐阶段耗时 ⇒ 补齐 recon/verify/report。
+    # 缺陷：唯一埋点是 `ai_orchestrate` 的整段墙钟，
+    #   而编排层 `V100Orchestrator._phase_timings` 里**本来就有**
+    #   recon/verify/report 的真实耗时（只是没进报告、台账也读不到）
+    #   ⇒ 端到端实测报告里 `unmeasured_phases` 含这三项。
+    # 数据源零额外开销（编排层本来就记了）。
+    try:
+        _pt = (report or {}).get("phase_timings") if isinstance(report, dict) else None
+        if isinstance(_pt, dict) and _pt:
+            _n = _ptimer.absorb_phase_timings(_pt)
+            if _n:
+                logger.info(f"阶段台账：已折算编排层 {_n} 个阶段（phase_timings）")
+    except Exception as _pt_exc:  # noqa: BLE001 - 台账绝不阻断
+        logger.debug(f"阶段台账折算 phase_timings 跳过（忽略）: {_pt_exc}")
+
+
+
+    # Sprint 3: DAG 模式的深度利用链-deep 时对扫描发现执行
+
+
+
+    if args.deep and isinstance(report, dict) and report.get('vulnerabilities'):
+
+
+
+        try:
+
+
+
+            from vulnclaw.deepsec.exploit_chain import ExploitChain
+
+
+
+            chain = ExploitChain(
 
 
 
@@ -2583,247 +2405,68 @@ async def main_async(args):
 
 
 
-                max_tasks=args.max_tasks,
-
-
-
-                initial_qps=args.initial_qps,
-
-                resume=getattr(args, "resume_scan", False),
-                profile=getattr(args, "profile", ""),
-                adaptive=getattr(args, "adaptive", False),
+                dangerous=args.dangerous,
 
 
 
             )
-            # 阶段耗时：ai_orchestrate
-            _ptimer.add_duration("ai_orchestrate", time.perf_counter() - _ai_t0)
-            # 2026-10-06（P0-3）：折算编排层逐阶段耗时 ⇒ 补齐 recon/verify/report。
-            # 缺陷：唯一埋点是 `ai_orchestrate` 的整段墙钟，
-            #   而编排层 `V100Orchestrator._phase_timings` 里**本来就有**
-            #   recon/verify/report 的真实耗时（只是没进报告、台账也读不到）
-            #   ⇒ 端到端实测报告里 `unmeasured_phases` 含这三项。
-            # 数据源零额外开销（编排层本来就记了）。
-            try:
-                _pt = (report or {}).get("phase_timings") if isinstance(report, dict) else None
-                if isinstance(_pt, dict) and _pt:
-                    _n = _ptimer.absorb_phase_timings(_pt)
-                    if _n:
-                        logger.info(f"阶段台账：已折算编排层 {_n} 个阶段（phase_timings）")
-            except Exception as _pt_exc:  # noqa: BLE001 - 台账绝不阻断
-                logger.debug(f"阶段台账折算 phase_timings 跳过（忽略）: {_pt_exc}")
 
 
 
-            # Sprint 3: DAG 模式的深度利用链-deep 时对扫描发现执行
+            deep_results = await chain.execute(report['vulnerabilities'])
 
 
 
-            if args.deep and isinstance(report, dict) and report.get('vulnerabilities'):
+            report['deep_exploit_results'] = deep_results
 
 
 
-                try:
+            report['deep_exploit_stats'] = {
 
 
 
-                    from vulnclaw.deepsec.exploit_chain import ExploitChain
+                'total_findings': len(report['vulnerabilities']),
 
 
 
-                    chain = ExploitChain(
+                'exploited': len([r for r in deep_results if r.get('success')]),
 
 
 
-                        target=target,
+                'dangerous_mode': args.dangerous,
 
 
 
-                        session=session,
+            }
 
 
 
-                        dangerous=args.dangerous,
+            logger.info(
 
 
 
-                    )
+                f"⛓️ [EXPLOIT_DEEP] DAG 模式完成: {len(deep_results)} 条链"
 
 
 
-                    deep_results = await chain.execute(report['vulnerabilities'])
+            )
 
 
 
-                    report['deep_exploit_results'] = deep_results
+        except Exception as deep_err:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
 
 
 
-                    report['deep_exploit_stats'] = {
+            logger.warning(f"⚠️ [EXPLOIT_DEEP] 深度利用失败（不影响扫描报告 {deep_err}")
 
+    return report
 
 
-                        'total_findings': len(report['vulnerabilities']),
+async def _phase_persist_json(args, target, report, _ptimer):
+    """报告 JSON 落盘；返回 (safe_target, json_path)。
 
-
-
-                        'exploited': len([r for r in deep_results if r.get('success')]),
-
-
-
-                        'dangerous_mode': args.dangerous,
-
-
-
-                    }
-
-
-
-                    logger.info(
-
-
-
-                        f"⛓️ [EXPLOIT_DEEP] DAG 模式完成: {len(deep_results)} 条链"
-
-
-
-                    )
-
-
-
-                except Exception as deep_err:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-
-
-
-                    logger.warning(f"⚠️ [EXPLOIT_DEEP] 深度利用失败（不影响扫描报告 {deep_err}")
-
-
-
-    except KeyboardInterrupt:
-        print("\n⚠️ 用户中断")
-        error_info = "用户中断"
-        # 2026-10-04：**不再 return**。原实现裸 return，而报告落盘段在其后
-        # ⇒「跑太久所以 Ctrl+C」恰恰是最需要保留已获发现的那一刻，却成了唯一
-        # 拿不到报告的路径（紧邻的 except Exception 分支同位置会造 stub 并落盘）。
-        # report 由 `report = await run_v100_scan(...)` 一次性赋值；中断发生在该
-        # await 期间时 report 仍是 None ⇒ 只在非 dict 时补 stub，绝不覆盖已经
-        # 跑出来的完整报告。
-        if not isinstance(report, dict):
-            report = {"target": target, "error": error_info,
-                      "scan_time": datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                      "vulnerabilities": [], "severity_stats": {}, "elapsed_seconds": 0}
-
-
-
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-
-
-
-        print(f"\n扫描异常: {e}")
-
-
-
-        traceback.print_exc()
-
-
-
-        error_info = str(e)
-
-
-
-        report = {
-
-
-
-            "target": target,
-
-
-
-            "error": error_info,
-
-
-
-            "scan_time": datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-
-
-
-            "vulnerabilities": [],
-
-
-
-            "severity_stats": {},
-
-
-
-            "elapsed_seconds": 0
-
-
-
-        }
-
-
-
-    finally:
-
-
-
-        # P4-4: 停止 SQLMap API 守护进程（sqlmapapi）
-        try:
-            from vulnclaw.deepsec.sqlmap_wrapper import stop_sqlmap_api
-            await stop_sqlmap_api()
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            logger.debug(f"SQLMap API 守护进程停止异常: {exc}")
-
-        # 2026-09-19 资源泄漏收口（"Unclosed client session" 每站收尾必出）：
-        # ① 原实现挂在 `if session is not None:` 上 —— DAG/多目标路径该变量恒为 None
-        #    （见本函数上方 `if args.dag and args.target_list: session = None`），
-        #    导致共享会话（含引擎内部经 get_shared_session() 自建的）从不关闭；
-        # ② 自建会话登记簿统一收尾（会话管理器换角色留下的旧会话、身份矩阵匿名会话等）。
-        # 两者都 try/except 静默 + 幂等，**关闭失败绝不影响出报告**。
-        try:
-
-
-
-            await close_shared_session()
-
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-
-            logger.debug(f"共享会话关闭异常（忽略）: {exc}")
-
-        try:
-
-            await close_all_registered_sessions()
-
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-
-            logger.debug(f"自建会话关闭异常（忽略）: {exc}")
-
-
-
-        # 关闭全局 AI 客户端，释放aiohttp 会话
-
-
-
-        try:
-
-
-
-            await close_llm_client()
-
-
-
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-
-
-
-            pass
-
-
-
-
-
-
-
+    ⚠️ 逐字迁移自 main_async 原第 2827..3004 行（178 行），仅整体缩进 -0。
+    """
     # 保存 JSON 报告
 
 
@@ -3003,12 +2646,14 @@ async def main_async(args):
 
     print(f"📄 JSON报告: {json_path}")
 
+    return safe_target, json_path
 
 
+async def _phase_render_reports(args, target, report, safe_target, json_path):
+    """HTML / SARIF / scan_diff / coverage.json / growth 回灌 / 影子统计。
 
-
-
-
+    ⚠️ 逐字迁移自 main_async 原第 3012..3130 行（119 行），仅整体缩进 -0。
+    """
     # 生成 HTML 报告
 
     # 2026-10-12：**先把覆盖账本标记为「扫描完整结束」再出报告**。
@@ -3130,11 +2775,11 @@ async def main_async(args):
         logger.debug(f"growth shadow 落盘跳过: {exc}")
 
 
+async def _phase_print_summary(report, error_info):
+    """终端收尾摘要（异常 / 覆盖判定 / 严重性分布 / 漏洞前 10）。
 
-
-
-
-
+    ⚠️ 逐字迁移自 main_async 原第 3138..3318 行（181 行），仅整体缩进 -0。
+    """
     print("\n" + "=" * 70)
 
 
@@ -3206,9 +2851,16 @@ async def main_async(args):
         # 而实际可能是 0 个引擎跑成功（合规模式拦下 / 预算砍掉 / 超时）。
         # 证据同进程可取（coverage_verdict 是只读零副作用的）。
         _cov_note = ""
+        _cov_info = ""
         try:
             from vulnclaw.core.coverage import coverage_verdict as _cv
-            _cov = _cv()
+            from vulnclaw.core.coverage import profile_engine_fullset as _pfs
+            # 2026-11-04：fullset 从注册表全集收敛到「本次档位应跑集」。此前 `_cv()`
+            # 不带 fullset ⇒ never_ran 恒空 ⇒ 「按档位该跑但一个都没跑」的引擎在终端
+            # 完全不可见（实测一次 fast 扫描：全集口径 62 个、档位口径 1 个）。
+            _pf = str((report or {}).get("scan_profile") or "")
+            _cov = _cv(engine_fullset=(_pfs(_pf) or None))
+            _nr = list((_cov or {}).get("never_ran") or [])
             if _cov is None:
                 _cov_note = "⚠️ 本次未产生覆盖账本 ⇒ 漏洞数为 0 **不构成「目标无漏洞」的结论**"
             elif not _cov.get("clean_claim_allowed"):
@@ -3222,17 +2874,32 @@ async def main_async(args):
                         _bits.append(f"失败引擎 {len(_cov['failed'])} 个")
                     if _cov.get("blocked"):
                         _bits.append(f"被拦下引擎 {len(_cov['blocked'])} 个")
+                    if _nr:
+                        _bits.append(
+                            f"按档位未执行引擎 {len(_nr)} 个（如 {'、'.join(_nr[:5])}）"
+                        )
                     if not _bits:
                         _bits.append("覆盖账本存在缺口")
                 _cov_note = ("⚠️ 覆盖面未经证实（" + "、".join(_bits)
                              + "）⇒ 漏洞数为 0 **不构成「目标无漏洞」的结论**"
                              + "（明细见 coverage.json 的 gaps 段）")
+            elif _nr:
+                # 2026-11-04：干净结论成立（无失败/无拦下/已完整结束），但档位应跑的
+                # 引擎里有未执行的 ⇒ 如实披露，不再静默。**不进** `clean_claim_allowed`
+                # （口径见 core/coverage.py::verdict docstring：拿它当闸门会让每份干净
+                # 报告都带警告 ⇒ 噪音 ⇒ 被忽略），所以这里是 info 而非 ⚠️。
+                _cov_info = (
+                    f"ℹ️ 覆盖提示（档位 {_pf or '?'}）："
+                    f"{len(_nr)} 个应跑引擎未执行（如 {'、'.join(_nr[:5])}）"
+                )
         except Exception as _cov_e:  # noqa: BLE001 - 取证据失败不得阻断 CLI 收尾
             logger.debug(f"覆盖账本判定不可用（按「未获覆盖证据」提示）: {_cov_e}")
             _cov_note = "⚠️ 覆盖证据不可用 ⇒ 漏洞数为 0 **不构成「目标无漏洞」的结论**"
         if _cov_note:
             print("")
             print(f"   {_cov_note}")
+        if _cov_info:
+            print(f"   {_cov_info}")
 
 
 
@@ -3317,3 +2984,253 @@ async def main_async(args):
 
     print("=" * 70)
 
+
+# ======================================================================
+# main_async 编排骨架（原 1389..3318 行的逐字迁移目标）
+# ======================================================================
+async def main_async(args):
+
+    # 2026-10-06：阶段耗时台账（**只加观测，不改任何判定/控制流**）。
+    # 事故背景见 docs/records/SCAN_TIME_ATTRIBUTION_20261006.md：
+    # 一次 1708s 的扫描里，AI 调用节流只占 140s（8.2%），
+    # **剩下 1568s（26 分钟）无处可查** —— 报告只有一个 `elapsed_seconds`。
+    from vulnclaw.core.phase_timer import PhaseTimer as _PhaseTimer
+
+    _ptimer = _PhaseTimer()
+
+    await _phase_startup_selfcheck(args)
+
+    await _phase_metrics_and_http2(args)
+
+    target = args.target
+
+    await _phase_network_preflight(target)
+
+
+
+
+
+
+
+    target = await _phase_resolve_target(args, target)
+    if target is None:
+        return
+
+
+
+
+
+
+
+    # 环境检
+
+
+
+    check_environment()
+
+
+
+
+
+
+
+    await _phase_prepare_cookies(args, target)
+
+
+
+
+
+
+
+    await _phase_print_banner(args, target)
+
+
+
+
+
+
+
+    session, _code_audit_ran, _code_audit_result = await _phase_select_session(args, target)
+    if _code_audit_ran:
+        return _code_audit_result
+
+
+
+
+
+    report = None
+
+
+
+    error_info = None
+
+
+
+
+
+
+
+    try:
+
+
+
+        if args.dag:
+
+
+
+            report, _dag_early = await _phase_dag_scan(args, _ptimer)
+            if _dag_early:
+                return
+
+
+
+        else:
+
+
+
+            report = await _phase_v100_scan(args, target, session, _ptimer)
+
+
+
+    except KeyboardInterrupt:
+        print("\n⚠️ 用户中断")
+        error_info = "用户中断"
+        # 2026-10-04：**不再 return**。原实现裸 return，而报告落盘段在其后
+        # ⇒「跑太久所以 Ctrl+C」恰恰是最需要保留已获发现的那一刻，却成了唯一
+        # 拿不到报告的路径（紧邻的 except Exception 分支同位置会造 stub 并落盘）。
+        # report 由 `report = await run_v100_scan(...)` 一次性赋值；中断发生在该
+        # await 期间时 report 仍是 None ⇒ 只在非 dict 时补 stub，绝不覆盖已经
+        # 跑出来的完整报告。
+        if not isinstance(report, dict):
+            report = {"target": target, "error": error_info,
+                      "scan_time": datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                      "vulnerabilities": [], "severity_stats": {}, "elapsed_seconds": 0}
+
+
+
+    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+
+
+
+        print(f"\n扫描异常: {e}")
+
+
+
+        traceback.print_exc()
+
+
+
+        error_info = str(e)
+
+
+
+        report = {
+
+
+
+            "target": target,
+
+
+
+            "error": error_info,
+
+
+
+            "scan_time": datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+
+
+
+            "vulnerabilities": [],
+
+
+
+            "severity_stats": {},
+
+
+
+            "elapsed_seconds": 0
+
+
+
+        }
+
+
+
+    finally:
+
+
+
+        # P4-4: 停止 SQLMap API 守护进程（sqlmapapi）
+        try:
+            from vulnclaw.deepsec.sqlmap_wrapper import stop_sqlmap_api
+            await stop_sqlmap_api()
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            logger.debug(f"SQLMap API 守护进程停止异常: {exc}")
+
+        # 2026-09-19 资源泄漏收口（"Unclosed client session" 每站收尾必出）：
+        # ① 原实现挂在 `if session is not None:` 上 —— DAG/多目标路径该变量恒为 None
+        #    （见本函数上方 `if args.dag and args.target_list: session = None`），
+        #    导致共享会话（含引擎内部经 get_shared_session() 自建的）从不关闭；
+        # ② 自建会话登记簿统一收尾（会话管理器换角色留下的旧会话、身份矩阵匿名会话等）。
+        # 两者都 try/except 静默 + 幂等，**关闭失败绝不影响出报告**。
+        try:
+
+
+
+            await close_shared_session()
+
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+
+            logger.debug(f"共享会话关闭异常（忽略）: {exc}")
+
+        try:
+
+            await close_all_registered_sessions()
+
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+
+            logger.debug(f"自建会话关闭异常（忽略）: {exc}")
+
+
+
+        # 关闭全局 AI 客户端，释放aiohttp 会话
+
+
+
+        try:
+
+
+
+            await close_llm_client()
+
+
+
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+
+
+
+            pass
+
+
+
+
+
+
+
+    safe_target, json_path = await _phase_persist_json(args, target, report, _ptimer)
+
+
+
+
+
+
+
+    await _phase_render_reports(args, target, report, safe_target, json_path)
+
+
+
+
+
+
+
+    await _phase_print_summary(report, error_info)

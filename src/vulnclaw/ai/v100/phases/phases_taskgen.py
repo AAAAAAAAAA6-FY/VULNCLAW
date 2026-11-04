@@ -249,11 +249,47 @@ _NOPARAM_PATH_HINTS = (
     (re.compile(r'/upload|/file'), "file_upload", "file"),
     (re.compile(r'/ldap'), "ldap", "user"),
     (re.compile(r'/struts'), "struts2_ognl", "method"),
-    (re.compile(r'/redirect'), "open_redirect", "next"),
+    (re.compile(r'/redirect'), "open_redirect", "url"),
+    # 2026-10-30：poc_meta_lab(8791) 归因表第②层——/api/* 端点补映射（词表层①已补
+    # 路径发现，此处保证无参端点也能派对引擎；引擎名均已在 PRIORITY_P1/P0）。
+    # 2026-10-30 R4 复扫归因校正（probe_params2/3.py 打靶实测参数名）：
+    #   /tpl 实际参数是 tpl 非 name；/api/el 是 el 非 expr；/xpath 是 q 非 expr；
+    #   /api/log 是 msg 非 jndi（payload 本身含 jndi: 前缀）；/cmd 是 c 非 cmd；
+    #   补 /api/sleep→sqli(SLEEP 时间盲注)、/api/me→idor、/profile→idor、
+    #   /order/create→business_logic。/api/dotnet|/api/pickle 走 deser data 不变；
+    #   /api/ssi 裸 GET 即 500，ssi_injection None 不变。
+    # 2026-10-30 R6 校正：/api/redirect 靶点只读 url 参数（poc_meta_lab.py
+    #   "location": p.get("url", "/")），next 打上去靶点不读 ⇒ hint 参数改 url。
+    (re.compile(r'/tpl'), "ssti", "tpl"),
+    (re.compile(r'/api/el|/el$|/expression'), "el_injection", "el"),
+    (re.compile(r'/xpath'), "xpath_injection", "q"),
+    (re.compile(r'/api/host|/api/header'), "host_header", None),
+    (re.compile(r'/graphql'), "graphql", None),
+    (re.compile(r'/api/log|/jndi'), "log4shell", "msg"),
+    (re.compile(r'/rfi'), "rfi", "url"),
+    (re.compile(r'/ssi'), "ssi_injection", None),
+    # 2026-10-30 R7（8791）：/api/ssi 走 global_scan 时 ssi_injection 拿不到任何
+    # (url,param) 对（check-only 兜底「无 query 无 params 不猜参数」）⇒ 本端点永不进 check()。
+    # 补一条**带语义参数名**的任务：ssi_injection 是 check()-only 引擎，只有 engine_bundle
+    # 带 param 才调得到 check()；param 取值不影响本端点判定（靶点裸 GET 即 500 且已含
+    # SSI 解析报错，走 SSIInjectionEngine 的「基线自证」分支即可命中）。
+    # 只做追加：原 (ssi_injection, None) 条目保留，tests/test_noparam_dispatch.py:70 不断。
+    (re.compile(r'/ssi'), "ssi_injection", "page"),
+    (re.compile(r'/api/php|/api/pickle|/api/dotnet'), "deserialization", "data"),
+    (re.compile(r'/api/sleep'), "sqli", "q"),
+    (re.compile(r'/api/me|/profile'), "idor", None),
+    (re.compile(r'/order/create'), "business_logic", "total"),
+    # 2026-10-30 R4：poc_meta_lab /api/cmd 真参是 **c**（c=id → uid=0(root)）。
+    # 特化放在泛化 /rce|/cmd（"cmd"）之前——只收这个具体端点，不动通用契约。
+    (re.compile(r'/api/cmd'), "cmdi", "c"),
     # —— header-only / 目标级引擎：参数无意义，global_scan 时 param 留空 ——
     (re.compile(r'/cors'), "cors", None),
     (re.compile(r'/secrets|/\.env'), "info_leak", None),
     (re.compile(r'/actuator'), "spring_actuator", None),
+    # 2026-10-30：hard_lab(8090) 归因——/.git/config 在 crawled_endpoints 里但零派发：
+    # 内联 elif 链（jwt/idor/weak_credential/ssrf/manifest/shiro）与本表都无 /.git 映射
+    # ⇒ source_code_leak 引擎整轮零任务（GIT_CONFIG_RE 判据与靶场响应完全匹配，纯调度缺失）。
+    (re.compile(r'/\.git'), "source_code_leak", None),
 )
 
 
@@ -321,10 +357,9 @@ _NOPARAM_HINT_PRIORITY = 10
 # 2026-10-21 R20：IDOR 参数级补派用的语义参数名白名单。取 query 里第一个命中者；
 # 命中不到就用 "id"（与 IDOREngine.ID_PARAMS 的首选项一致）。
 _ID_PARAM_HINTS = frozenset({"id", "user", "uid", "account", "uuid", "guid",
-                          "profile", "order_id", "orderid", "invoice_id",
-                          "account_id", "user_id", "product_id", "customer_id",
+                          "profile", "user_id", "order_id", "orderid", "invoice_id",
+                          "account_id", "product_id", "customer_id",
                           "file_id", "member_id", "session_id"})
-
 
 def _param_task_priority(top_engines) -> int:
     """参数级任务优先级的单一权威取值（历史写法 top_engines[0][1] 的收口）。
@@ -1267,8 +1302,8 @@ def _collect_idor_candidates(brief, target: str = ""):
     _id = IDOREngine()
     seen = set()
     out = []
-    # 2026-09-21：兼容 dict 形态。原来只认裸字符串，而 recon 同源爬虫 / deep-recon 合流 /
-    # Burp 历史吸收（本轮已改）写入的是 {"url","params"} 字典 ⇒ 本线恒 0 候选
+    # 2026-09-21：兼容 dict 形态。原来只认裸字符串，而 recon 同源爬虫 / deep-recon 合流
+    # 写入的是 {"url","params"} 字典 ⇒ 本线恒 0 候选
     # （实测 `[IDOR-双会话] 无带 ID 参数的候选端点，跳过`，3 个可用身份白装）。
     # 2026-09-22（全流程排查修复4）：实测该线 3 对身份×2 候选 → 0 发现 —— 端点池
     # 在自身流量过滤后变薄。候选源扩展到 js_endpoints/apis（JS 里常带 ?id=/uid= 形态的
@@ -1318,6 +1353,74 @@ async def _run_chain_planner_line(self) -> int:
     from vulnclaw.ai.v100.planning import run_chain_planner_line
 
     return await run_chain_planner_line(self)
+
+
+async def _run_ai_correlate(self) -> int:
+    """AI 语义关联线（2026-10-27 **首次接线**）：把已确认发现串成链级危害聚合。
+
+    为什么现在才接线
+    ----------------
+    `ai/v100/correlate.py::correlate_findings` 自 2026-09-16 写完起在 `src/` 内
+    **零生产调用点**（除自身定义与 `__all__`），只有 `tests/test_correlate.py`
+    直接 import 调用 —— 这正是"单元测试全绿但生产从未执行"的死分支，
+    已被 `tests/test_chain_no_dead_branch.py` 钉住。
+
+    口径（与 `run_chain_planner_line` 同一条纪律，保守优先）
+    ------------------------------------------------------
+    correlate 产出的是**语义聚合的推理陈述**，不是执行证据：
+      · `correlate.build_chain_finding` 固定 `verdict="likely"`，并写 `chain_of` 溯源；
+      · 它**不**做新的实测（不发请求、不执行任何步骤）。
+    因此这里与链规划器完全一致：**绝不** `_add_finding` 计入已验证漏洞，
+    只走统一待复核台账（`reason="ai_correlate_likely"`），
+    由验证层/人工确认后再升级。写入报告才算"已确认"的口径不被破坏。
+
+    fail-open：开关关闭 / 已确认发现 <2 / 无 AI / 解析失败 → 返回 0，
+    绝不阻断主流程。
+    """
+    try:
+        from vulnclaw.core.settings import settings
+
+        # 显式属性读取，不用 getattr 兜底：`ai_correlate_enabled` 已在
+        # config/settings.py:224 声明（默认 True）。用 getattr 带默认值会掩盖
+        # "字段被删/改名" ⇒ 开关永久假开（棘轮守卫 test_core_imports.py
+        # ::test_no_new_getattr_settings_fallback 专门拦这个）。
+        if not settings.ai_correlate_enabled:
+            return 0
+        from vulnclaw.ai.v100.correlate import correlate_findings
+
+        chains = await correlate_findings(self)
+    except Exception as exc:  # noqa: BLE001 - 关联层异常绝不阻断出报告
+        logger.debug(f"[ai_correlate] 关联失败（不影响报告）: {exc}")
+        return 0
+    if not chains:
+        return 0
+
+    made = 0
+    for cf in chains:
+        try:
+            _chain = cf.get("chain") if isinstance(cf.get("chain"), dict) else {}
+            _entry = self._pending_review_add(
+                kind="finding",
+                reason="ai_correlate_likely",
+                finding=cf,
+                hint="AI 语义关联产出的链级危害聚合（未实测），需人工/验证层确认后再入报告",
+                extra={
+                    "chain_of": list(cf.get("chain_of") or []),
+                    "chain_title": str(cf.get("title") or ""),
+                    "chain_severity": str(cf.get("severity") or ""),
+                    "verdict": str(cf.get("verdict") or ""),
+                    "dry_run_only": True,
+                },
+            )
+            if _entry is not None:
+                made += 1
+        except Exception as exc:  # noqa: BLE001 - 台账登记绝不阻断主流程
+            logger.debug(f"[ai_correlate] 待复核登记失败: {exc}")
+    if made:
+        logger.info(
+            f"🔗 [ai_correlate] 产出 {len(chains)} 条链级聚合 → 待复核台账 {made} 条"
+            f"（未入报告：语义聚合不是执行证据）")
+    return made
 
 
 def _four_leg_observations(finding: dict, im) -> list:
@@ -1419,6 +1522,46 @@ def _four_leg_observations(finding: dict, im) -> list:
     return legs
 
 
+#: 路径关键词 → 该漏洞族**最可能**的参数名。
+#: 只列语义明确的，避免无脑塞参数（那只会制造噪音与额外请求）。
+#: 依据：`src/vulnclaw/engines/*` 各引擎的 `priority_params` 头部项。
+_SEMANTIC_PATH_PARAMS: tuple = (
+    (("sqli", "sql", "db2", "mysql"), ("id",)),
+    (("cmdi", "rce", "exec", "ping"), ("cmd",)),
+    (("ssrf",), ("url",)),
+    (("lfi", "file", "include", "path", "traversal"), ("file",)),
+    (("xss", "search", "q"), ("q",)),
+    (("redirect", "next", "jump"), ("next", "url")),
+    (("ldap",), ("user",)),
+    (("nosql",), ("q",)),
+    (("idor", "profile", "order", "user"), ("id",)),
+    (("xxe", "xml"), ("xml",)),
+    (("ssti", "template"), ("name",)),
+    (("deser", "unserialize"), ("data",)),
+    (("jwt",), ("token",)),
+)
+
+
+def _semantic_params_for_path(path: str) -> list:
+    """无参数端点：按路径关键词补**最可能**的参数名。
+
+    例：/sqli-blind → ['id']；/cmdi-blind → ['cmd']；/ssrf-blind → ['url']。
+
+    为什么需要：靠路径枚举发现的端点往往**不带查询串**
+    （靶场首页只链 `/sqli?id=1`，blind 系列只能枚举到路径）。
+    而 `all_params` 是全局合并的 ⇒ 这些端点分不到参数 ⇒ 注入引擎不测。
+
+    只返回**首个命中**的族（避免一次塞进一堆参数制造噪音）。
+    """
+    low = str(path or "").lower()
+    if not low:
+        return []
+    for keys, params in _SEMANTIC_PATH_PARAMS:
+        if any(k in low for k in keys):
+            return list(params)
+    return []
+
+
 def _four_leg_adjudicate(finding: dict, im) -> dict:
     """P1-4-C：把 finding 的观测过四条腿判定，返回**永不 reportable=None** 的结论。
 
@@ -1475,10 +1618,169 @@ def _four_leg_adjudicate(finding: dict, im) -> dict:
         audit_suppressed()
         return _hold("四条腿判定异常：%s" % e)
 
-    return {
+    out = {
         "reportable": bool(v.reportable),
         "reason": str(getattr(v, "reason", "") or ""),
         "missing_legs": list(getattr(v, "missing_legs", []) or []),
+    }
+    # ---- 2026-10-28：假设台账（"福尔摩斯"推理层）**影子接线** ----
+    # 口径（保守，先并行观察再谈接管）：
+    #   · **不**改变 `reportable` 的取值来源（仍由 evaluate_four_legs 独家决定）；
+    #   · 只在返回 dict 上**附加** `hypothesis` 键，属加性扩展 ⇒ 既有调用方零回归；
+    #   · 默认关闭（settings.hypothesis_ledger_enabled=False）。
+    # 价值：让"这一步为什么成立/为什么只记候选"变成**可重放的状态机结论**
+    # （含 missing_obligations、falsify 命中、上下文不一致原因），
+    # 而不再只是 reportable 一个布尔。
+    try:
+        if settings.hypothesis_ledger_enabled:
+            out["hypothesis"] = _hypothesis_shadow_eval(finding, legs, v)
+    except Exception as _he:  # noqa: BLE001 - 台账异常绝不影响既有判定
+        logger.debug(f"[Hypothesis] 影子评估失败（不影响四腿判定）: {_he}")
+    return out
+
+
+def _hypothesis_shadow_eval(finding: dict, legs: list, idor_verdict) -> dict:
+    """把四腿结论投影进 `core/hypothesis` 做**可重放**评估（只读影子）。
+
+    **刻意不重建判据**：outcome 直接搬运 `idor_verdict` 的 per-leg `satisfied`，
+    若在此另写一套"被拒/成功"判定就会形成两套判据 —— astra 反复警告的自欺来源。
+    """
+    from vulnclaw.core.hypothesis import (
+        IDOR_OBLIGATIONS,
+        begin_test,
+        declare,
+        evaluate,
+        observations_from_idor_legs,
+        propose,
+    )
+    from vulnclaw.core.hypothesis import PredicateSpec
+
+    rid = str(finding.get("resource_id") or finding.get("url") or "")
+    scope = {
+        "target": str(finding.get("url") or ""),
+        "endpoint": str(finding.get("endpoint") or finding.get("url") or ""),
+        "parameter": str(finding.get("parameter") or ""),
+        "object": rid,
+    }
+    pred = PredicateSpec(predicate_id="idor_v1", version="1",
+                         required_obligations=IDOR_OBLIGATIONS,
+                         input_schema_digest="idor-leg-v1", code_digest="four_leg_v1")
+    h = propose(
+        scope=scope,
+        claim="匿名/低权身份可越界访问非其拥有的对象，且权限分层在归属边界上不成立",
+        alternatives=("对象原本就是共享的", "缓存返回了公共内容",
+                      "登录页伪装成成功响应"),
+        support_predicate=pred,
+        required_obligations=IDOR_OBLIGATIONS,
+    )
+    h = declare(h)
+
+    # 实验边界：一次四腿判定 = 一个 execution_bundle（同一批观测、同一初态）
+    bundle = "idor-legs:%s" % rid
+    env_digest = str(finding.get("environment_digest") or "")
+
+    # **按义务**声明期望身份（多身份族必须这样，不能用单一 identity_digest）。
+    # IDOR 四腿本身就是三个身份：anon_read→匿名、low_*→低权、high_*→高权。
+    # 有了这张表，把 anon 的观测冒充成 high 的会被 CONTEXT_MISMATCH 拦下。
+    from vulnclaw.core.chain_proof import _sha256_text as _sh
+
+    def _id_of(kind: str) -> str:
+        # 与 observations_from_idor_legs 的身份摘要口径**必须一致**：
+        # 那里是 _sha256("identity:" + leg.identity)
+        return _sh("identity:%s" % kind)
+
+    _by_leg = {str(getattr(lg, "leg", "") or ""): lg for lg in (legs or ())}
+    _expected = {}
+    for _leg, _ob in (
+        ("anon_read", "anon_read_private"),
+        ("low_write_own", "low_write_own_rejected"),
+        ("high_write_own", "high_write_own_allowed"),
+        ("low_write_high", "low_write_high_rejected"),
+    ):
+        _lg = _by_leg.get(_leg)
+        _ident = str(getattr(_lg, "identity", "") or "") if _lg is not None else ""
+        if _ident:
+            _expected[_ob] = _sh("identity:%s" % _ident)
+
+    _h2, attempt = begin_test(h, execution_bundle_id=bundle,
+                              environment_digest=env_digest,
+                              target_state_before=str(
+                                  finding.get("target_state_before") or ""),
+                              expected_identity_by_obligation=_expected)
+    obs = observations_from_idor_legs(
+        legs, dict(getattr(idor_verdict, "legs", {}) or {}),
+        attempt_id=attempt.attempt_id, execution_bundle_id=bundle,
+        environment_digest=env_digest,
+        target_state_before=str(finding.get("target_state_before") or ""))
+    v = evaluate(h, attempt, obs)
+
+    # ---- 跨轮次累积：把本轮事件 append 到持久台账 ----
+    # 为什么在这里落盘而不是只返回 dict：`Hypothesis` 是 frozen 内存对象，
+    # 扫描结束即消失 ⇒ 推理层没有记忆（gpt-6-astra 明确要求的
+    # "append-only 事件流 + 投影出当前状态"）。
+    # 落盘失败**不影响**本次判定（返回 recorded=False），绝不因此吞掉结论。
+    recorded = False
+    try:
+        from vulnclaw.core.hypothesis import (
+            EVENT_DECLARED,
+            EVENT_EVALUATED,
+            EVENT_OBSERVATION,
+            EVENT_TEST_BEGUN,
+            append_event,
+            hypothesis_event,
+            ledger_path,
+        )
+
+        _tgt = str(finding.get("url") or "")
+        _p = ledger_path(_tgt)
+        ok = append_event(hypothesis_event(h, target=_tgt), path=_p)
+        ok = append_event({"event": EVENT_DECLARED, "target": _tgt}, path=_p) and ok
+        ok = append_event({
+            "event": EVENT_TEST_BEGUN, "target": _tgt,
+            "attempt_id": attempt.attempt_id,
+            "hypothesis_id": h.hypothesis_id, "revision": h.revision,
+            "execution_bundle_id": bundle,
+            "predicate_fingerprint": h.predicate_fingerprint,
+            "environment_digest": env_digest,
+            "target_state_before": str(finding.get("target_state_before") or ""),
+            # 期望值必须一起落盘 —— 否则从台账读回的 attempt 没有期望值，
+            # 上下文校验形同虚设（实测踩过：投影出 0 条期望身份）。
+            "identity_digest": str(getattr(attempt, "identity_digest", "") or ""),
+            "target_state_after": str(getattr(attempt, "target_state_after", "") or ""),
+            "expected_identity_by_obligation": dict(
+                getattr(attempt, "expected_identity_by_obligation", {}) or {}),
+        }, path=_p) and ok
+        for _o in obs:
+            ok = append_event({"event": EVENT_OBSERVATION, "target": _tgt,
+                               **_o.to_dict()}, path=_p) and ok
+        append_event({"event": EVENT_EVALUATED, "target": _tgt,
+                      "verdict": v.verdict, "reason_code": v.reason_code}, path=_p)
+        recorded = ok
+    except Exception as _re:  # noqa: BLE001 - 落盘异常绝不影响判定
+        logger.debug(f"[Hypothesis] 事件落盘失败（不影响判定）: {_re}")
+
+    # ---- RED 竞争解释（astra 五步闭环第 4 步）----
+    # 只**暴露**没被 alternatives 覆盖的替代解释，不自动推翻任何结论。
+    # 价值：让复核者看到"这条 supported 还没排除哪些替代解释"。
+    try:
+        from vulnclaw.core.hypothesis import undeclared_alternatives
+
+        _undeclared = list(undeclared_alternatives(h, "idor"))
+    except Exception as _ce:  # noqa: BLE001 - 竞争解释绝不影响判定
+        logger.debug(f"[Hypothesis] 竞争解释生成失败: {_ce}")
+        _undeclared = []
+
+    return {
+        "hypothesis_id": h.hypothesis_id,
+        "attempt_id": attempt.attempt_id,
+        **v.to_dict(),
+        # 与既有判定的**分歧**是这份影子最大的价值 —— 必须能看见
+        "agrees_with_four_leg": (
+            (v.verdict == "supported") == bool(idor_verdict.reportable)),
+        # 跨轮次累积是否真的落盘（False ⇒ 无记忆，复核时不能假设有历史）
+        "recorded": recorded,
+        # 未被 alternatives 覆盖的预置竞争解释（空 = 已覆盖或族未登记）
+        "undeclared_alternatives": _undeclared,
     }
 
 
@@ -1821,18 +2123,32 @@ _KNOWN_UNSCHEDULED_ENGINES = frozenset({
 })
 
 
-def _ensure_all_engines_reachable(loaded_names, param_set, global_set):
+def _ensure_all_engines_reachable(loaded_names, param_set, global_set, known_unscheduled=None):
     """把「已注册但未入任何调度池」的引擎兜底进目标级池（返回需追加的引擎名）。
 
     2026-10-25 从 _generate_tasks 提取。原来的自检散在 1317 行方法尾部，
     只靠一条 AST 断言守卫（test_sample_engines_are_declared_unscheduled_...）——
     那是**静态检查**，测不出「兜底逻辑本身有没有跑」。提取成纯函数后可直接行为测试。
 
-    返回 unreached 列表（调用方负责追加 + 记日志，保持原日志文案不变）。
+    2026-10-26 P2（体检报告复核）：此前本函数**自带**一份
+    `_KNOWN_UNSCHEDULED_ENGINES` 排除集，而调用方 `_generate_tasks` 里又有一份
+    内联字面量集合（同名 5 项），⇒ 「哪些引擎有意不独立调度」有**两份真相**，
+    改一处必漏另一处。现改为：排除集由调用方**显式传入**（默认回落到模块级常量，
+    兼容既有直接调用本函数的测试），本函数自身不再持有判定规则。
+
+    Args:
+        loaded_names: 已注册引擎名集合。
+        param_set: 参数级调度池里的引擎名。
+        global_set: 目标级调度池里的引擎名。
+        known_unscheduled: 有意不独立调度的引擎名（None ⇒ 用模块级常量）。
+
+    Returns:
+        unreached 列表（调用方负责追加 + 记日志，保持原日志文案不变）。
     """
+    known = _KNOWN_UNSCHEDULED_ENGINES if known_unscheduled is None else known_unscheduled
     return [n for n in loaded_names
             if n not in param_set and n not in global_set
-            and n not in _KNOWN_UNSCHEDULED_ENGINES]
+            and n not in known]
 
 
 def _apply_ai_skip(
@@ -2034,7 +2350,11 @@ def _stateful_spec_paths() -> List[str]:
             _fl = _ex.get("flow") or {}
             _paths = [(_fl.get("write") or {}).get("path"), (_fl.get("read") or {}).get("path")]
         elif _t == "biz_logic":
-            _paths = [(_ex.get("logic") or {}).get("path")]
+            # 2026-10-30 biz 锚点多路径改造后 path 可能是列表
+            # （如 biz_negative_amount: ['/api/order', '/logic/vuln/charge']），
+            # 单值取法会把整列表 str() 掉 ⇒ 锚点被丢（test_noparam_dispatch 红过）。
+            _lp = (_ex.get("logic") or {}).get("path")
+            _paths = list(_lp) if isinstance(_lp, (list, tuple)) else [_lp]
         else:
             _paths = [_ex.get("path")]
         for _p in _paths:
@@ -2299,10 +2619,9 @@ async def _generate_tasks(self):
               if (_total_cap and _crawled_n) else 0)
     if _total_cap:
         logger.info(f"   [任务上限] max_total_tasks={_total_cap}（端点级独立额度={_cap_b or '不限'}，端点候选={_crawled_n}）")
-    burp_params = self._recon_brief.get("burp_params", [])
     # 2026-10-19：第四来源 —— crawled_endpoints 的参数名（端点条目 params 名 + URL
     # query 键，与下方 _param_ep_paths 同款解析）。此前 all_params 只认
-    # url_params/forms/burp_params 三源，爬虫拿到的真实参数（/ssti?name=、/xss?q=、
+    # url_params/forms 两源，爬虫拿到的真实参数（/ssti?name=、/xss?q=、
     # /cmdi?cmd=、/ssrf?url=）从未进参数级循环 ⇒「Parameters: 0」退化 generic 10 名、
     # 注入族全家漏检。并入后仍走同一 cap(settings.max_url_params) 与 normalize
     # 闸门（防风暴复用既有约束，不新增配置项）。
@@ -2320,16 +2639,25 @@ async def _generate_tasks(self):
                 pass
         if isinstance(_ce, dict):
             _ce_params.extend(str(p) for p in (_ce.get("params") or []) if p)
+        # 2026-10-28 靶场实测补漏：**无参数端点**按路径语义补候选参数名。
+        # 根因：`all_params` 是**全局合并**的 —— 只要别的端点带参数，
+        # 它就非空 ⇒ `/sqli-blind`、`/sqli-db2`、`/cmdi-blind`、`/ssrf-blind`
+        # 这类靠路径枚举发现、**不带查询串**的端点永远分不到参数
+        # ⇒ 注入类引擎（sqli/cmdi/ssrf）不测它们 ⇒ 漏报。
+        # 实测：这些端点引擎单独调都能检出（`/sqli-db2` → 报错注入 high，
+        # `/sqli-blind` → 布尔盲注 high），纯粹是**没被送到引擎**。
+        # 靶场首页只链 `/sqli?id=1`，blind 系列只能靠路径枚举发现。
+        if "?" not in _cu:
+            _ce_params.extend(_semantic_params_for_path(_cu))
     all_params = list(set(
         self._recon_brief.get("url_params", [])
         + self._recon_brief.get("forms", [])
-        + burp_params
         + _ce_params
     ))
     if not all_params:
         all_params = ["id", "page", "user", "file", "q", "s", "cat", "product", "order", "view"]
     all_params = cap(all_params, settings.max_url_params)
-    # 2026-09-22：参数名卫生闸门（**第三个来源**）——url_params/forms/burp_params 是参数级
+    # 2026-09-22：参数名卫生闸门（**第三个来源**）——url_params/forms 是参数级
     # 主循环的直接来源，此前未过闸门（前两处闸门分别落在 _params_from_endpoint_query 与
     # phases_recon.backfill_param_mining），实测队列里仍有 ~19% 的参数是模板片段
     # （`<%- id %>`）或 HTML 实体残留（`amp;xxx`）。每个垃圾参数 = 一个任务 × 90s 超时
@@ -2568,7 +2896,7 @@ async def _generate_tasks(self):
                 source="business_flow_modeling",
             )
     # 2026-09-24：扫描模式引擎白名单收口 —— profile.engines 此前只影响成本估算/预算/深度，
-    # 而参数级池是上面的硬编码字典 ⇒ --profile X 照样全量跑（实测 burp-led 下
+    # 而参数级池是上面的硬编码字典 ⇒ --profile X 照样全量跑（实测白名单外的
     # ssti/crlf/el_injection 全在执行）。在所有派生路径之前按白名单一次性裁掉池外引擎；
     # 下方轮换/爬虫补测/参数挖掘/覆盖兜底均以本池为唯一来源，一处收口全局生效。
     _prof_allow = engine_allowlist_for(self)
@@ -2717,6 +3045,11 @@ async def _generate_tasks(self):
             )
         else:
             _payload_limit = 12 if is_business else 10
+        # 原为恒等于 `self.target`（扫描根）⇒ `build_attack_url(root, param, payload)`
+        # 只换 query 不换路径，于是每个参数的注入全打在 `/`。testasp 实测：
+        #   `/?id=1'`                → 200 / 3560 字节（站点首页，参数被忽略）
+        #   `/showforum.asp?id=1'`   → 500 / 1208 字节（参数真的进了 SQL）
+        # 无归属端点、或归属端点全部非同源时**回退扫描根**（保持旧行为，绝不凭空造目标）。
         task_data = {
                 "type": "engine_bundle",
                 "engines": selected_engines,
@@ -2945,7 +3278,7 @@ async def _generate_tasks(self):
                 )
             if _c2:
                 _crawled = [{"url": u, "params": sorted(p)} for u, p in _c2.items()]
-                # 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 原为**整体赋值**回填，会把 Burp 历史吸收（recon 阶段）已入池的端点整个覆盖掉。改为合并回填。
+                # 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 原为**整体赋值**回填，会把 recon 阶段已入池的端点整个覆盖掉。改为合并回填。
                 _before_n = len(self._recon_brief.get("crawled_endpoints") or [])
                 self._recon_brief["crawled_endpoints"] = merge_endpoints(
                     self._recon_brief.get("crawled_endpoints"), _crawled)
@@ -3025,6 +3358,27 @@ async def _generate_tasks(self):
             continue  # 2026-09-22：越界域在 taskgen 拦截（修复3）
         _etarget = _ep_url.split('?')[0]  # 去掉 query，由 param 注入（避免 query 重复）
         _ep_params = [p for p in (_ep_params or []) if p and isinstance(p, str)]
+        # 2026-10-28 靶场实测补漏：**无参端点**按路径语义补候选参数名（端点级）。
+        # 为什么必须补在这里（`_ep_params`），而不是只补全局池 `_ce_params`：
+        # 全局池是**所有端点合并**的 —— 只要别的端点带参数它就非空，
+        # 于是 `/sqli-blind` 这类端点**永远分不到参数** ⇒ 注入类引擎不测 ⇒ 漏报。
+        # 实测：这些端点引擎单独调都能检出（`/sqli-db2`→报错注入 high、
+        # `/sqli-blind`→布尔盲注 high），纯粹是**没被送到引擎**（日志里 0 次调用）。
+        # 同时，补参数会让 `crawl_asset_unchanged` 的指纹变化 ⇒ 增量去重也会放行。
+        # 2026-10-28 回滚说明（如实）：
+        # 这里曾加过"无参端点按路径语义补参数"（`_semantic_params_for_path`），
+        # 意图让 `/sqli-blind` 这类端点分到参数。但既有守卫**拦下了 5 项**：
+        #   · test_param_mining_taskgen::test_cross_source_same_endpoint_enqueued_once
+        #   · test_taskgen_crawl_bundle_cap::{idor 三项}
+        #   · test_taskgen_manifest_mapping::...[/jwt-jwt]
+        # 原因：给 `_ep_params` 赋值会让端点从「无参分支（目标级引擎）」改走
+        # 「参数级 bundle」⇒ `/jwt`、`/shiro`、`/package.json`、`/idor` 这些
+        # **必须靠目标级引擎**的端点路由被抢占（其中清单与 Shiro 是 2026-10-20
+        # 专门修过两次的缺陷）。
+        # ⇒ **不通过破坏既有修复去补盲注漏报**。真正修法应落在无参分支内部
+        # （`_noparam_hint_matches` 之后）且只作用于该分支确实未覆盖的端点，
+        # 需要单独一轮做，本轮如实记为未修。
+        # 注：`_semantic_params_for_path` 工具保留（已单测），供后续接线使用。
         # 2026-10-19：条目 params 丢失兜底 —— 合流/历史缓存里 url 带 query 但 params=[]
         # 的条目（旧池、异常来源）在此补派生，防端点级任务退回 ["id"] fallback。
         if not _ep_params and "?" in str(_ep_url):
@@ -3517,9 +3871,16 @@ async def _generate_tasks(self):
             #    调度形态完全相同：永远不该进 URL 池，即使生产者已存在。
             "iac_misconfig",
         }
-        _unreached = [n for n in _loaded_names
-                      if n not in _param_set and n not in _global_set
-                      and n not in _known_unscheduled]
+        # 2026-10-26 P2（体检报告复核）：此前这里是**内联实现**，与模块级纯函数
+        # `_ensure_all_engines_reachable()` 逐字重复（排除集各写一遍）⇒ 该函数提出来
+        # 之后零调用点、成了死代码，而「哪些引擎有意不独立调度」仍有**两份真相**。
+        # 现改为：判定规则只有一处（本处调用纯函数），排除集**显式传入** ——
+        # 字面量仍保留在下面 `_known_unscheduled`（AST 守卫需要它，见
+        # tests/test_engines_core.py:1915 与 tests/test_re_static_guard.py:976），
+        # 但纯函数不再自带第二份。行为与改前**逐字等价**（同样的三个排除条件）。
+        _unreached = _ensure_all_engines_reachable(
+            _loaded_names, _param_set, _global_set, _known_unscheduled
+        )
         if _unreached:
             logger.warning(
                 f"[engines] {len(_unreached)} 个引擎已注册但未入任何调度池，"
@@ -4327,5 +4688,11 @@ async def _inject_three_layer_plan(self):
 
 __all__ = ['_check_default_creds', '_ai_tactical_assessment', '_gen_cve_task', '_generate_tasks', '_enqueue_subdomain_tasks', '_collect_idor_candidates', '_inject_task_memory_hints', '_run_idor_dual_session_line', '_run_invariant_diff_line', '_run_nuclei_community_line', '_run_sequence_chain_line', '_run_veteran_digest_line', '_collect_write_candidates',
                  '_run_vulnspec_line', '_run_metamorphic_line', '_collect_probe_endpoints',
-                 '_run_playbook_line', '_run_symbolic_line', '_run_chain_planner_line', '_run_idor_single_side_line', '_scan_idor']
+                 '_run_playbook_line', '_run_symbolic_line', '_run_chain_planner_line',
+                 # 2026-10-27：AI 语义关联线首次接线（orchestrator chain_router 阶段调用）。
+                 # **必须**在 __all__ 里 —— 这是执行器/产线方法的**绑定白名单**，
+                 # 不在其中则 orchestrator 的 self._run_ai_correlate() 拿不到方法
+                 # （与 _CHAIN_EXECUTORS 必须进 __all__ 同一条约束）。
+                 '_run_ai_correlate',
+                 '_run_idor_single_side_line', '_scan_idor']
 

@@ -87,7 +87,71 @@ def backfill_param_mining(brief: dict, pool_path: str | None = None) -> None:
             f"（模板片段/HTML 实体残留/页面文本单词，见 is_sane_param_name）")
     if pool and callable(brief_param_mining):
         brief["param_mining"] = brief_param_mining(brief, pool)
-        logger.info(f"   [SP15.2] 参数池回灌 brief: {len(pool)} 条候选入 brief")
+
+
+async def produce_param_mining(brief: dict, session=None) -> None:
+    """SP15.2-B 生产侧：对 brief["crawled_endpoints"] 主动挖参（写池 + 入 brief）。
+
+    2026-10-30 事故修复：mine_hidden_params 原挂在 EndpointCollector.collect()
+    尾部（recon.py SP14.1-B 钩子），而 V100 并发组2「静态端点收割」有 14s 时间片
+    收口纪律，collect 每次都在外部工具步骤（cdncheck/gau/katana/rad）被掐 ⇒ 挖参
+    钩子从未执行 ⇒ 池文件恒不存在 ⇒ taskgen 消费侧拿空 brief["param_mining"]
+    ⇒ poc_meta_lab(8791) 全漏报（crawled_endpoints 4 个、params 全 []）。
+    现在挖参独立成 _recon 主链步骤（同源爬虫端点合并之后、backfill 回灌之前），
+    不再依赖 collect 尾部。异常走 T15 容错（warning 不中断主流程）。
+    session：aiohttp 会话（None 时挖参函数自建裸会话）。
+    """
+    if not settings.enable_param_mining:
+        logger.info("   🔎 [参数挖掘] 探测侧开关 ENABLE_PARAM_MINING=false，跳过生产侧挖参")
+        return
+    try:
+        from vulnclaw.modules.recon import (
+            append_param_candidates,
+            brief_param_mining,
+            mine_params_for_endpoints,
+        )
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"参数挖掘导入失败（跳过生产侧挖掘）: {e}")
+        return
+    eps = brief.get("crawled_endpoints") or []
+    urls = []
+    _tgt = str(brief.get("target") or "").rstrip("/")
+    for _e in eps:
+        if isinstance(_e, dict):
+            _u = str(_e.get("url") or "")
+        elif isinstance(_e, str):
+            _u = _e
+        else:
+            continue
+        if _u.startswith("http"):
+            urls.append(_u)
+        elif _u.startswith("/") and _tgt.startswith("http"):
+            # 2026-10-30：well-known/静态收割常以**路径形态**入池（{"url": "/.env"}），
+            # 只按 http 前缀提取会把 4 条全丢 ⇒ 生产侧挖参恒空转。路径拼 target 成完整 URL。
+            urls.append(_tgt + _u)
+    if not urls:
+        logger.info(
+            f"   🔎 [参数挖掘] crawled_endpoints 中无 http 端点（共 {len(eps)} 条），跳过生产侧挖参")
+        return
+    try:
+        mined = await mine_params_for_endpoints(
+            urls, session=session, max_endpoints=10)
+    except Exception as e:  # noqa: BLE001 - T15
+        logger.warning(f"参数挖掘失败（不影响主流程）: {e}")
+        return
+    if not mined:
+        return
+    written = 0
+    try:
+        written = append_param_candidates(mined)
+    except Exception as e:  # noqa: BLE001 - T15（池写失败不影响 brief 合并）
+        logger.warning(f"参数候选池写入失败: {e}")
+    brief["param_mining"] = brief_param_mining(brief, mined)
+    logger.info(
+        f"   🔎 [参数挖掘] {len(mined)} 个候选（入池 {written}），"
+        f"已并入 brief['param_mining']（共 {len(brief['param_mining'])}）")
+
+
 def _host_is_ip(target: str) -> bool:
     """判断目标 host 是否为 IP 地址（IP 靶机无需做子域枚举等外部侦察）。"""
     try:
@@ -112,8 +176,7 @@ async def _recon(self):
     brief = {
         "target": self.target, "domain": urlparse(self.target).netloc,
         "status": 0, "tech_stack": [], "url_params": [], "forms": [],
-        "has_auth": False, "apis": [], "burp_params": [],
-        "burp_cookies": {}, "burp_tokens": {}, "subdomains": [],
+        "has_auth": False, "apis": [], "subdomains": [],
         "alive_assets": [], "nuclei_results": [], "js_endpoints": [],
         "crawled_endpoints": [], "open_ports": [], "found_dirs": [],
         # 2026-10-18 P0：「没测完」与「没有」必须可区分（缺口如实记账）
@@ -154,7 +217,7 @@ async def _recon(self):
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"侦察失败: {e}")
     if brief["status"] <= 0:
-        # 首次探测失败（超时/被拒，如走 Burp 代理卡住）→ 直连重试一次（30s）
+        # 首次探测失败（超时/被拒/代理卡住）→ 直连重试一次（30s）
         try:
             resp2 = await async_get(self.target, timeout=30, proxy=None, no_retry=True)
             status2, text2, headers2 = resp2
@@ -216,12 +279,10 @@ async def _recon(self):
             logger.warning(f"🛡️ 反检测基线学习失败（沿用全局阈值）: {e}")
     if self._enable_deep_recon:
         await self._deep_recon(brief)
-    if self.burp_available and self.burp_client:
-        await self._fetch_from_burp(brief)
     try:
         arjun_params = await run_arjun(self.target, timeout=30)
         if arjun_params:
-            brief["burp_params"] = list(set(brief.get("burp_params", []) + arjun_params))
+            brief["url_params"] = sorted(set(brief.get("url_params") or []) | set(arjun_params))
             logger.info(f"   Arjun found hidden parameters: {len(arjun_params)}")
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"Arjun 执行失败: {e}")
@@ -273,14 +334,14 @@ async def _recon(self):
                 return _s + min(_l.count('/'), 5)
             _eps = [{"url": u, "params": p} for u, p in _crawled.items()]
             _eps.sort(key=lambda e: _rank(e["url"]), reverse=True)
-            # 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 原为 `= _eps` 整体赋值，会把 Burp 已入池端点全丢掉；且爬虫写字典形态、Burp 写裸字符串，只认 str 的消费方（IDOR/不变量/竞态/探针/playbook）随即全拿 0 候选。故改为 merge_endpoints（去重合并、保序、参数取并集、形态统一为字典）。
+            # 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 原为 `= _eps` 整体赋值，会把前序来源已入池的端点全丢掉；且不同来源写出的形态不一（字典/裸字符串），只认 str 的消费方（IDOR/不变量/竞态/探针/playbook）随即全拿 0 候选。故改为 merge_endpoints（去重合并、保序、参数取并集、形态统一为字典）。
             _before_n = len(brief.get("crawled_endpoints") or [])
             brief["crawled_endpoints"] = merge_endpoints(
                 brief.get("crawled_endpoints"), _eps)
             logger.info(
                 f"   🕷️ 同源链接爬虫发现 {len(_crawled)} 个可注入端点（已按价值排序）；"
                 f"端点池 {_before_n} → {len(brief['crawled_endpoints'])}"
-                f"（合并保留 Burp 等前序来源）")
+                f"（合并保留前序来源的端点）")
         if _ws:
             brief["ws_endpoints"] = sorted(_ws)
             logger.info(f"   🔌 发现 {len(_ws)} 个 WebSocket 端点（已纳入全局 WS 安全扫描）")
@@ -288,7 +349,7 @@ async def _recon(self):
         # 检出率排查发现：此失败曾静默吞掉（debug 级），导致端点级 bundle 整段缺失。
         # 升级为 warning + 堆栈，让真扫环境下的爬虫异常直接可见。
         logger.warning(f"同源链接爬虫失败（不影响主流程，但端点覆盖受损）: {e}", exc_info=True)
-        # 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 原为 `= []`：爬虫一失败就把 Burp 已入池的端点也扔掉（与上面覆盖事故同源）。改为只告警、不动已有素材。
+        # 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 原为 `= []`：爬虫一失败就把前序来源已入池的端点也扔掉（与上面覆盖事故同源）。改为只告警、不动已有素材。
         logger.warning(
             f"   🕷️ [同源爬虫] 失败但**保留已有端点池** "
             f"{len(brief.get('crawled_endpoints') or [])} 条")
@@ -296,18 +357,22 @@ async def _recon(self):
     if session_mgr:
         cookies = session_mgr.get_cookies_for_url(self.target)
         brief["has_auth"] = bool(cookies)
-    if brief.get("burp_cookies"):
-        brief["has_auth"] = True
     # P4-1: Shodan / Censys 情报补全（未配置 API Key 时自动跳过）
     try:
         from vulnclaw.modules.intelligence import enrich_brief_with_intel
         await enrich_brief_with_intel(brief, domain=brief.get("domain", ""))
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"情报补全跳过: {e}")
+    # SP15.2-B（2026-10-30）：生产侧参数挖掘——collect 尾部钩子被并发组2 的 14s
+    # 时间片收口掐死（静态端点收割每次收口都在外部工具步骤，挖参钩子从未执行），
+    # 池恒空 ⇒ taskgen 拿空 param_mining ⇒ 8791 靶场全漏报。改为在主链里对
+    # crawled_endpoints（同源爬虫/静态收割已合并完）主动挖参，先于回灌执行。
+    try:
+        await produce_param_mining(brief, session=self.session)
+    except Exception as e:  # noqa: BLE001 - T15：生产侧挖参失败不得中断主流程
+        logger.warning(f"生产侧参数挖掘异常（不影响主流程）: {e}")
     backfill_param_mining(brief)
     self._recon_brief = brief
-    if self.burp_available:
-        self._collaborator_domain = await self._get_collaborator_domain()
     logger.info("=" * 60)
     logger.info("📊 侦察汇总")
     logger.info(f"   Subdomains: {len(brief.get('subdomains', []))}")
@@ -333,7 +398,7 @@ async def _recon(self):
             for g in brief["recon_gaps"][:8]
         )
         logger.warning(f"   ⚠️ 侦察缺口 {len(brief['recon_gaps'])} 项: {_gap_txt}")
-    logger.info(f"   Parameters: {len(brief.get('url_params', [])) + len(brief.get('forms', [])) + len(brief.get('burp_params', []))}")
+    logger.info(f"   Parameters: {len(brief.get('url_params', [])) + len(brief.get('forms', []))}")
     if self._collaborator_domain:
         logger.info(f"   📡 Collaborator: {self._collaborator_domain}")
     model_stats = await self._get_model_stats()
@@ -581,7 +646,6 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                         self._track_deep_step("js", recon_js()),
                         self._track_deep_step("ports", recon_ports()),
                         self._track_deep_step("ffuf", recon_ffuf()),
-                        self._track_deep_step("collaborator", recon_collaborator()),
                         return_exceptions=True,
                     ),
                     timeout=_g1_slice,
@@ -593,7 +657,6 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                     self._track_deep_step("js", recon_js()),
                     self._track_deep_step("ports", recon_ports()),
                     self._track_deep_step("ffuf", recon_ffuf()),
-                    self._track_deep_step("collaborator", recon_collaborator()),
                     return_exceptions=True,
                 )
             group1_elapsed = time.time() - group1_start
@@ -803,12 +866,6 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             logger.warning(f"      Directory brute-force timeout ({settings.recon_ffuf_timeout_s}s), skipping")
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"      ⚠️ 目录爆破失败: {e}")
-    async def recon_collaborator():
-        if self.burp_available:
-            logger.info(f"      📡 [7/10] 获取Collaborator... start_ts={time.time():.3f}")
-            self._collaborator_domain = await self._get_collaborator_domain()
-            if self._collaborator_domain:
-                logger.info(f"         ✅{self._collaborator_domain}")
     # 并发组1 失败/超时**绝不允许**饿死并发组2：组2 含静态端点收割与爬虫（recon_iterative），
     # 是端点池的主要来源。此前组1 内 alive 单步串行 await 的 TimeoutError 冒泡即可让整段组2 不可达，
     # 实测三次真实扫描里首页 17 个链接一次都没进过端点池。组1 的缺口已在组内如实 WARNING，此处只兜底不掩盖。
@@ -822,8 +879,7 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
         try:
             from vulnclaw.modules.recon import EndpointCollector
             collector = EndpointCollector(
-                session=self.session,
-                burp_client=self.burp_client if self.burp_available else None
+                session=self.session
             )
             # ⚠️ 2026-09-17 编排加固：collect() 内部串联了 10+ 次外部工具调用
             #   （cdncheck → gau → katana×N → rad×N → anew → unfurl），单次耗时累加可观。
@@ -874,15 +930,6 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                     # 派生，端点条目长期 params=[]（端点级任务断链根因之一）。
                     brief["crawled_endpoints"] = merge_endpoints(_M, _new)
                     logger.info(f"      🔗 合流 {len(_new)} 个静态端点 → crawled_endpoints（累计 {len(_M)} + {len(_new)}）")
-            auto_import = os.getenv("ENABLE_BURP_IMPORT", "false").lower() == "true"
-            if self.burp_available and self.burp_client and auto_import:
-                try:
-                    await collector.import_to_burp(endpoints, limit=200)
-                    logger.info(f"      📥 导入 {min(200, len(unique_endpoints))} 个端点到Burp")
-                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-                    logger.warning(f"      ⚠️ Burp导入失败: {e}")
-            else:
-                logger.info(f"      Burp import skipped: {len(unique_endpoints)} endpoints")
         except TimeoutError:
             logger.warning("      ⚠️ 静态收割超时（300s 硬上限），跳过本步骤（不影响主流程）")
         except ImportError as e:
@@ -1235,239 +1282,6 @@ def _is_likely_id(self, value: str) -> bool:
     if re.match(r'^[0-9a-f]{32,64}$', value, re.IGNORECASE):
         return True
     return False
-def _absorb_burp_history(brief: dict, history: list, safe_params, cap_endpoints: int = 300) -> tuple:
-    """把 Burp 历史（REST + 扩展桥合并）吸收为**参数集 + scope 内端点池**。
-
-    2026-09-20 新增（诊断实证）：桥里有 14751 条真实流量，平台原先只取 100 条 history、
-    且只从前 50 条 URL 里抠参数 ⇒ 登录后的 API 攻击面全丢，端点级引擎（IDOR/越权/SQLi）
-    只能对着首页空转。现在全量解析并**把端点并入 `crawled_endpoints`**（该 key 是
-    IDOR/竞态/不变量/playbook/nuclei 等消费方的统一入口）。
-
-    安全边界：只吸收 `allowed_scope` 命中的 URL；**校验器不可用/异常一律丢弃（fail-closed）**，
-    绝不把桥里的越界外域流量放进扫描队列。
-    返回 (参数个数, 并入端点数, 越界丢弃数)。
-    """
-    params_found = set(brief.get("burp_params") or [])
-    endpoints: list = []
-    seen: set = set()
-    out_of_scope = 0
-    # 2026-09-22（用户要求 #1）：**自身流量过滤**。
-    # 实测：桥里目标域请求 548 条是**我们自己**发的（UA = 项目 UA），真实浏览器只有 12 条；
-    # 样例 `GET /?eval='+AND+1=1--+`、`?eval=${7*7}` 全是我们注入的 payload。
-    # 吸收它们 = **自产自销**：引擎把自己造的 URL 当"目标真实攻击面"再喂回任务生成
-    # （报告里 `load_file`/`trace` 这类臆造参数即由此来，SSRF 必然 0 回调）。
-    # 判据用 UA（唯一可靠来源标记）；非 dict 项（裸字符串）无法判定来源 ⇒ 保守保留。
-    _self_ua = str(settings.user_agent or "").strip().lower()
-    self_skipped = 0
-    scope = str(settings.allowed_scope or "").strip()
-    checker = None
-    if scope:
-        try:
-            from vulnclaw.core.http_client import url_in_scope as checker  # type: ignore
-        except Exception:  # noqa: BLE001 - 校验器不可用 → 后续全部按越界丢弃
-            checker = None
-    for item in history or []:
-        try:
-            url = str(item.get("url") or "") if isinstance(item, dict) else str(item or "")
-        except Exception:  # noqa: BLE001
-            continue
-        if not url.startswith(("http://", "https://")):
-            continue
-        # 自身流量过滤（见上方 _self_ua 注释）：UA 命中项目 UA ⇒ 是我们自己发的，跳过
-        if _self_ua and isinstance(item, dict):
-            _ua = ""
-            for _k, _v in (item.get("request_headers") or {}).items():
-                if str(_k).lower() == "user-agent":
-                    _ua = str(_v).strip().lower()
-                    break
-            if _ua and _ua == _self_ua:
-                self_skipped += 1
-                continue
-        if scope:
-            try:
-                if checker is None or not checker(url):
-                    out_of_scope += 1
-                    continue
-            except Exception:  # noqa: BLE001 - 校验异常按越界处理
-                out_of_scope += 1
-                continue
-        _url_params: list = []
-        if "?" in url:
-            for part in url.split("?", 1)[1].split("&"):
-                if "=" in part:
-                    pname = part.split("=", 1)[0]
-                    if pname:
-                        _url_params.append(pname)
-                        if pname not in (safe_params or ()):
-                            params_found.add(pname)
-        if url not in seen:
-            seen.add(url)
-            # 2026-09-21：改为写入**字典形态**（与同源爬虫 / deep-recon 合流侧一致）并带上该
-            # URL 自己的参数名。原为裸字符串 —— 而 IDOR/竞态/不变量/探针/playbook 等消费方
-            # 仍按 `isinstance(u, str)` 过滤，写 str 会让这些端点**对它们不可见**（实测
-            # `idor_dual_session candidates=0`，3 个身份白装）。
-            endpoints.append({"url": url, "params": list(dict.fromkeys(_url_params))})
-    if self_skipped:
-        logger.info(
-            f"      🧹 [Burp] 自身扫描流量已剔除 {self_skipped} 条"
-            f"（UA={_self_ua[:40]}；防端点池/参数集自产自销）")
-    brief["burp_params"] = sorted(params_found)
-    added = 0
-    if endpoints:
-        existing = list(brief.get("crawled_endpoints") or [])
-        fresh = endpoints[: max(0, int(cap_endpoints or 300))]
-        _before = len(existing)
-        # merge_endpoints：只合并不覆盖（去重键 = 端点归一）+ 统一字典形态 + 参数取并集
-        brief["crawled_endpoints"] = merge_endpoints(existing, fresh)
-        added = max(0, len(brief["crawled_endpoints"]) - _before)
-    return len(params_found), added, out_of_scope
-
-
-async def _fetch_from_burp(self, brief: dict):
-    logger.info("   🔌 [Burp] 获取历史数据...")
-    history: list = []
-    try:
-        history = await self.burp_client.get_history_since(0, limit=100) or []
-        if history:
-            logger.info(f"      Burp history entries: {len(history)}")
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        logger.debug(f"Burp历史获取失败: {e}")
-    # 2026-09-20：**扩展桥 JSONL 是端点池主力**（本地增量读、零网络成本）。
-    try:
-        _bridge_limit = int(settings.burp_bridge_history_limit or 2000)
-        _bridge_hist = self.burp_client.get_history_from_bridge(limit=_bridge_limit) or []
-        if not _bridge_hist:
-            # 2026-09-20 实测：桥增量 offset 是**单消费者**语义——本进程内 live_intake 被动采集
-            # 已经先取走（日志"扩展桥被动采集到 268 条流量"），这里再读为 0 ⇒ 端点池 +0。
-            # 退化路径：直接读文件尾部（独立 offset），保证端点素材拿到手。
-            try:
-                _bridge_hist = self.burp_client.history_tail(limit=_bridge_limit) or []
-                if _bridge_hist:
-                    logger.info(f"      🌉 桥增量已被其它消费者取空 → 改读文件尾部 {len(_bridge_hist)} 条")
-            except Exception as e:  # noqa: BLE001
-                logger.debug(f"桥尾部读取失败: {e}")
-        if _bridge_hist:
-            logger.info(f"      🌉 扩展桥历史 entries: {len(_bridge_hist)}（上限 {_bridge_limit}）")
-            history = list(history) + list(_bridge_hist)
-    except Exception as e:  # noqa: BLE001
-        logger.debug(f"扩展桥历史获取失败: {e}")
-    if history:
-        try:
-            _n_params, _n_eps, _n_oos = _absorb_burp_history(
-                brief, history, self._safe_params,
-                cap_endpoints=int(settings.burp_endpoint_cap or 300))
-            logger.info(f"      Burp hidden parameters: {_n_params} 个；"
-                        f"端点入池 +{_n_eps}（越界丢弃 {_n_oos} 条）")
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            logger.debug(f"Burp 历史吸收失败: {e}")
-    try:
-        _burp_domain = urlparse(self.target).netloc
-        cookies = await self.burp_client.get_cookies_from_history(limit=100, target_domain=_burp_domain)
-        if cookies:
-            target_domain = _burp_domain
-            for domain, cookie_dict in cookies.items():
-                if target_domain in domain or domain in target_domain:
-                    brief["burp_cookies"] = cookie_dict
-                    logger.info(f"      🍪 Burp获取 {len(cookie_dict)} 个Cookie")
-                    break
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        audit_suppressed()
-    # ===== 2026-09-22：认证素材补全（本轮**最高价值**修复，"挖不到真实漏洞"的根因）=====
-    # 实测：该目标有验证门槛 —— 只带 `boxsessid` 时**任意路径都返回同一份 3496B 兜底壳**
-    # （匿名/仅 boxsessid 的 body sha256 完全相同）；带上**真实浏览器那套 cookie**
-    # （boxaverified/agree18/boxvid/pornboxcookie…）后：`/` → 302 跳 /application、
-    # `/application/model/123796` → **200 / 239,876B 真实页面**。
-    # 原实现只从**响应 Set-Cookie** + `~/burp_cookies.json` 取会话 ⇒ 只有 `boxsessid` 一个键
-    # ⇒ 所有引擎都在兜底壳上检测（这正是"nuclei 全 0 / ffuf 0 目录 / 14 条壳上误报"的共同原因）。
-    # 现在从桥历史里把真实浏览器请求携带的完整 Cookie 集取出来，并**三处落地**：
-    #   ① `brief["burp_cookies"]`（curl 复现/审计口径）② 活会话 `session_manager.add_cookies`
-    #   （引擎后续请求立即生效）③ 目标 cookie 文件（下一轮同样生效）。
-    try:
-        _host = urlparse(self.target).hostname or ""
-        _dom = urlparse(self.target).netloc
-        _base = _host[4:] if _host.startswith("www.") else _host
-        _real_ck = self.burp_client.get_request_cookies_from_bridge(
-            domains=[_host, _base], exclude_ua=str(settings.user_agent or "")) or {}
-        if _real_ck:
-            _merged = dict(_real_ck)
-            _merged.update(brief.get("burp_cookies") or {})   # 已有的响应侧 Cookie 优先覆盖
-            brief["burp_cookies"] = _merged
-            brief["has_auth"] = True
-            # ② 活会话：让引擎后续请求立刻带上完整集
-            try:
-                session_mgr = get_session_manager()
-                if session_mgr is not None:
-                    session_mgr.add_cookies(_base or _dom, dict(_merged))
-                logger.info(f"      🍪 [认证素材] 已注入活会话 {len(_merged)} 个 Cookie"
-                            f"（boxaverified={'有' if 'boxaverified' in _merged else '无'}）")
-            except Exception as _ie:  # noqa: BLE001 - 注入失败不阻断 recon
-                logger.debug(f"Cookie 注入会话失败: {_ie}")
-            # ③ 落盘（下一轮/其它消费者同样拿得到）：保持与既有文件同构 {domain: {name: value}}
-            try:
-                import json as _json
-                from vulnclaw.config import PROJECT_CACHE_DIR as _PCD
-                _cf = os.path.join(str(_PCD), "cookies", f"{_base or _dom}.json")
-                _data = {}
-                if os.path.exists(_cf):
-                    try:
-                        with open(_cf, "r", encoding="utf-8") as _f:
-                            _data = _json.load(_f) or {}
-                    except Exception:  # noqa: BLE001
-                        _data = {}
-                for _k in {_dom, _host, _base} - {""}:
-                    _data[_k] = {**( _data.get(_k) or {}), **_merged}
-                with open(_cf, "w", encoding="utf-8") as _f:
-                    _json.dump(_data, _f, ensure_ascii=False, indent=2)
-                logger.info(f"      🍪 [认证素材] 已落盘 {_cf}（{len(_merged)} 键）")
-            except Exception as _pe:  # noqa: BLE001 - 落盘失败不影响本轮
-                logger.debug(f"Cookie 落盘失败: {_pe}")
-    except Exception as _ce:  # noqa: BLE001 - 补全失败不得中断 recon
-        logger.debug(f"真实浏览器 Cookie 集补全失败: {_ce}")
-    try:
-        tokens = await self.burp_client.get_tokens_from_history(limit=100)
-        if tokens:
-            target_domain = urlparse(self.target).netloc
-            for domain, token_dict in tokens.items():
-                if target_domain in domain or domain in target_domain:
-                    brief["burp_tokens"] = token_dict
-                    logger.info(f"      🔑 Burp获取 {len(token_dict)} 个Token")
-                    break
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        audit_suppressed()
-    # 步骤2 修复：原逻辑把 Burp 知识库的 issue 类型定义（静态目录）
-    # 当作目标漏洞加入 findings，属于严重误报，已移除。
-    # 真实的 Burp 扫描结果应通过 send_to_scanner 提交后用
-    # get_scan_issues(scan_id) 拉取（见 orchestrator 集成，步骤3）。
-async def _get_collaborator_domain(self) -> str | None:
-    if not self.burp_available:
-        return None
-    try:
-        result = await self.burp.collaborator("get_domain")
-        if result and result.get("domain"):
-            self.burp._interactsh_domain = result["domain"]
-            return result["domain"]
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        audit_suppressed()
-    return None
-async def _check_collaborator_callback(self):
-    if not self._collaborator_domain:
-        return
-    try:
-        logger.info(f"💚 [Collaborator] 检查回调: {self._collaborator_domain}")
-        results = await self.burp.collaborator("check")
-        if results and results.get("results"):
-            logger.info(f"   Collaborator callbacks: {len(results['results'])}")
-            for item in results["results"]:
-                self._add_finding({
-                    "type": "带外交互 (OOB)",
-                    "severity": "High",
-                    "evidence": f"收到 {item.get('type', 'unknown')} 回调: {item.get('data', '')[:100]}",
-                    "url": self.target,
-                    "source": "burp_collaborator",
-                    "confidence": "high",
-                })
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        logger.debug(f"Collaborator 回调检查失败: {e}")
 def _detect_tech(self, headers: dict, text: str) -> list[str]:
     techs = []
     server = headers.get("Server", "")
@@ -1530,5 +1344,6 @@ async def _persist_recon_memory(self):
         logger.debug(f"[ScanMemory] recon 写入失败（不影响侦察）: {exc}")
 
 
-__all__ = ['_check_collaborator_callback', '_deep_recon', '_deep_recon_internal', '_detect_tech', '_extract_strings_from_json', '_fetch_from_burp', '_get_collaborator_domain', '_is_likely_id', '_iterative_api_explorer', '_persist_recon_memory', '_recon', '_track_deep_step']
+__all__ = ['_deep_recon', '_deep_recon_internal', '_detect_tech', '_extract_strings_from_json', '_is_likely_id', '_iterative_api_explorer', '_persist_recon_memory', '_recon', '_track_deep_step']
+
 

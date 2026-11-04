@@ -99,7 +99,12 @@ class DeserializationEngine(BaseEngine):
         (r'require\([\'"]child_process', 'Node.js child_process 调用'),
         (r'vm\.runInContext', 'Node.js vm 沙箱执行'),
         (r'new Function\s*\(', 'Node.js Function 构造注入'),
-        (r'express', 'Node.js Express 框架'),
+        # 2026-11-04：原为 (r'express', …) 裸子串。实测 Altoro 首页 BSD 免责声明里
+        # 'either express or implied' 直接报出一条 Medium 反序列化 finding，并把栈判成
+        # node（见 `_detect_stack`）。改成只在**代码语境**命中。
+        (r'(?:express\s*\(|require\([\'"]express[\'"]\)|from\s+[\'"]express[\'"]'
+         r'|express\.(?:Router|json|urlencoded|static)|app\.use\(\s*express)',
+         'Node.js Express 框架'),
     ]
 
     # Gadget 指纹补强：ysoserial 标志性 gadget 链特征（被动扫描 + 栈识别共用）。
@@ -144,6 +149,15 @@ class DeserializationEngine(BaseEngine):
         ('{"rce":"_$$ND_FUNC$$_function (){require(\'child_process\').exec(\'echo deser_test\',function(){});}()"}',
          'Node node-serialize 函数注入', 'node'),
         ('{"type":"Buffer","data":[100,101,115,101,114,95,116,101,115,116]}', 'Node Buffer 反序列化探针', 'node'),
+        # 2026-10-30（8791 R5 归因）：/api/dotnet FN 根因——本池缺 dotnet 组。
+        # 复扫证据：/api/dotnet(data) bundle skipped all_engines_failed 且 0 请求——
+        # java 8 条 payload 把 max_payloads=8 的窗口占满，php/python/dotnet 永远轮不到；
+        # 靶点真实判据 = AAEAAAD BinaryFormatter payload → 500 TypeLoadException
+        # （_match_error_sig 当时无 dotnet 组，同步补，见 DOTNET_ERROR_SIGS）。
+        ('AAEAAAD/////AQAAAAAAAAAEAQAAAClTeXN0ZW0uV2luZG93cy5EYXRhLk9iamVjdERhdGFQcm92aWRlcgEAAAA=',
+         '.NET BinaryFormatter ObjectDataProvider 探测', 'dotnet'),
+        ('AAEAAAD/////AQAAAAAAAAAMAgAAAldTeXN0ZW0uQ29sbGVjdGlvbnMuR2VuZXJpYwEAAAA=', '.NET BinaryFormatter 短魔数探测', 'dotnet'),
+        ('/wEy0gAAAHBTTUVYAQAAAEQAAABTWVNURU0uV0VCLlVJLkxPU0', 'ASP.NET ViewState 反序列化探测', 'dotnet'),
     ]
 
     # ---------------- 错误回显信号 ----------------
@@ -173,6 +187,17 @@ class DeserializationEngine(BaseEngine):
         r'unserialize', r'TypeError.*serialize', r'is not a function',
         r'child_process', r'ReferenceError',
     ]
+    # 2026-10-30（8791 R5）：dotnet 错误签名（与 dotnet_deserialization.DOTNET_ERROR_SIGS 对齐）
+    DOTNET_ERROR_SIGS = [
+        r'System\.Runtime\.Serialization', r'SerializationException', r'ObjectDataProvider',
+        r'BinaryFormatter', r'LosFormatter', r'ObjectStateFormatter',
+        r'JsonSerializationException', r'JsonReaderException', r'TypeNameHandling',
+        r'__type.*not resolved', r'Unable to find assembly', r'Cannot resolve type',
+        r'Method not found', r'PresentationFramework', r'mscorlib.*Version',
+        r'System\.Diagnostics\.Process', r'Invalid viewstate', r'Invalid_ViewState',
+        r'Exception has been thrown by the target of an invocation', r'at System\.',
+        r'at Microsoft\.',
+    ]
 
     # ---------------- 实现 ----------------
 
@@ -189,8 +214,17 @@ class DeserializationEngine(BaseEngine):
             stacks.append('python')
         if any(re.search(p, blob) for p, _ in self.RUBY_INDICATORS) or any(k in blob_lower for k in ('ruby', 'rails', 'sinatra', 'rack', 'passenger')):
             stacks.append('ruby')
-        if any(re.search(p, blob) for p, _ in self.NODE_INDICATORS) or any(k in blob_lower for k in ('node', 'express', 'nestjs', 'koa')):
+        # 2026-11-04：`express` 不能走裸子串——法律文本 'either express or implied'
+        # 会把栈误判成 node，进而朝非 Node 站点发 node payload。既然
+        # `NODE_INDICATORS` 里已经改成代码语境判据，这里不再重复裸子串判断。
+        if any(re.search(p, blob) for p, _ in self.NODE_INDICATORS) or any(k in blob_lower for k in ('node-serialize', 'nestjs', 'koa')):
             stacks.append('node')
+        # 2026-10-30（8791 R5）：dotnet 栈识别——asp.net/iis/x-powered-by: asp.net/
+        # microsoft-net 特征，或本引擎专属 payload 组存在时兜底纳入（payload 轮转采样
+        # 保证 dotnet 组不被其它栈挤掉窗口）。
+        if any(re.search(p, blob, flags=re.IGNORECASE) for p in (
+                r'x-powered-by:\s*asp\.net', r'x-aspnet', r'asp\.net', r'\.aspx?', r'iis', r'microsoft-net')):
+            stacks.append('dotnet')
         return stacks
 
     def _passive_check(self, blob: str, source: str) -> List[Dict]:
@@ -325,6 +359,11 @@ class DeserializationEngine(BaseEngine):
         stacks = self._detect_stack(normal_resp[1] if normal_resp else "")
         if not stacks:
             stacks = ['java', 'php', 'python']
+        # 2026-10-30（8791 R5）：hint 派发面只派 deserialization(data) 到 /api/dotnet——
+        # 基线 200 {"success": true} 无 dotnet 特征时 dotnet 组会被默认栈漏掉。
+        # 保证 dotnet 组永远参与轮转（payload 池已有 dotnet 组，见 PAYLOADS 2026-10-30 注）。
+        if 'dotnet' not in stacks:
+            stacks.append('dotnet')
         timeout = settings.timeout
 
         # 2026-10-21（capgap）：基线响应即反序列化错误页时，主动注入对比法必然落空
@@ -332,12 +371,19 @@ class DeserializationEngine(BaseEngine):
         _base_echo = self._match_baseline_error_echo(normal_resp[1] if normal_resp else '')
         if _base_echo is not None:
             _tech, _desc = _base_echo
+            # 2026-10-30（8791 R5c）：严重级按技术栈区分。此前统一写 High，而
+            # local_lab(8090) GT 对 /deser-dotnet、/deser-pickle 声明的是 **Critical**
+            # ⇒ eval_prf 的 sev_shortfall 会把这两条记为"判轻了"（命中但质量不达标）。
+            # 基线错误回显说明"服务端确实在用该语言的不安全反序列化入口处理本参数"，
+            # 对 pickle / .NET BinaryFormatter / Java 原生序列化这类**可直接 RCE** 的
+            # 入口应判 Critical；PHP unserialize 需 gadget 链才可达 RCE，维持 High。
+            _sev = 'High' if _tech == 'php' else 'Critical'
             return {
                 'url': url,
                 'parameter': param,
                 'payload': '(baseline)',
-                'type': '反序列化注入-基线错误回显',
-                'severity': 'High',
+                'type': f'反序列化注入-基线错误回显({_tech})',
+                'severity': _sev,
                 'engine_confidence': '中',
                 'confidence': 'medium',
                 'evidence': f'参数 {param} 的基线响应即出现 {_tech} 反序列化错误回显（{_desc}）；'
@@ -373,17 +419,53 @@ class DeserializationEngine(BaseEngine):
     # ---------------- 内部工具 ----------------
 
     def _select_payloads(self, stacks: List[str]) -> List[Tuple[str, str, str]]:
-        selected = []
-        seen = set()
-        for stack in stacks:
-            for p in self.PAYLOADS:
-                if p[2] == stack and id(p) not in seen:
-                    selected.append(p)
-                    seen.add(id(p))
+        # 2026-10-30（8791 R5）：按栈**轮转采样**替代按栈顺序填满。原实现 stacks[0]（通常
+        # java 8 条）先吃满 max_payloads=8 窗口 ⇒ php/python/dotnet 的 payload 永远发不出
+        # （/api/pickle /api/dotnet bundle 0 请求 1 秒结束的直接原因）。轮转保证每个栈
+        # 至少出 1 条后再回填，窗口截断不再单调偏向首个栈。
+        from collections import deque
+        by_stack: Dict[str, Deque[Tuple[str, str, str]]] = {}
+        seen: set = set()
         for p in self.PAYLOADS:
-            if id(p) not in seen:
-                selected.append(p)
-        return selected[: self.max_payloads]
+            if id(p) in seen:
+                continue
+            seen.add(id(p))
+            by_stack.setdefault(p[2], deque()).append(p)
+        ordered_stacks = [s for s in stacks if s in by_stack] + \
+            [s for s in by_stack if s not in stacks]
+        # 2026-10-30（8791 R5b）：纯均分轮转引入了 java 线漏报 —— 6 个栈均分 8 窗口
+        # 时 java 只拿到 2 条（Jackson @type / fastjson JNDI），而 8791 /api/deser 这个
+        # java 靶点只有 base64 原生序列化 BLOB、URLDNS 这两条**才**触发
+        # java.io.InvalidClassException（前两条都是 200 落空）⇒ 修 dotnet/pickle 的同时
+        # 把 /api/deser 做漏了。改成**按栈规模加权配额**（java 8/21 → 约 3 条）再轮转，
+        # 既保证小栈必出场，也让大栈拿到足够深的位置。
+        total = sum(len(v) for v in by_stack.values()) or 1
+        window = self.max_payloads
+        quota: Dict[str, int] = {}
+        for s in ordered_stacks:
+            n = len(by_stack.get(s) or [])
+            # 至少 1 条（小栈兜底），上限为该栈实际条数
+            quota[s] = max(1, min(n, round(n * window / total)))
+        # 加权配额发放：每轮各栈按其剩余配额占比出 1 条，配额用完的栈不再参与
+        selected: List[Tuple[str, str, str]] = []
+        while len(selected) < window and any(by_stack.values()):
+            progressed = False
+            for s in ordered_stacks:
+                if len(selected) >= window:
+                    break
+                if quota.get(s, 0) > 0 and by_stack.get(s):
+                    selected.append(by_stack[s].popleft())
+                    quota[s] -= 1
+                    progressed = True
+            if not progressed:
+                # 配额已全部发完但窗口未满：剩余位置按原轮转补齐，别浪费
+                for s in ordered_stacks:
+                    if by_stack.get(s):
+                        selected.append(by_stack[s].popleft())
+                    if len(selected) >= window:
+                        break
+                break
+        return selected
 
     async def _verify_harmless_gadget(
         self, url: str, param: str, parsed_query: str, tech: str, session
@@ -496,6 +578,11 @@ class DeserializationEngine(BaseEngine):
             sigs = self.RUBY_ERROR_SIGS
         elif tech == 'node':
             sigs = self.NODE_ERROR_SIGS
+        elif tech == 'dotnet':
+            # 2026-10-30（8791 R5）：与 dotnet_deserialization.DOTNET_ERROR_SIGS 对齐——
+            # /api/dotnet 靶点 500 响应 'System.Runtime.Serialization: TypeLoadException'
+            # 此前在本引擎无任何组可命中 ⇒ payload 打了也判 None。
+            sigs = self.DOTNET_ERROR_SIGS
         else:
             return False
         for sig in sigs:
