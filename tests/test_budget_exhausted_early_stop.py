@@ -521,6 +521,76 @@ def test_funnel_bump_kinds():
     assert f.get("unknown_kind") is None, "未知 kind 不得建新键"
 
 
+def test_funnel_bump_new_named_kinds_are_counted_but_unknown_still_rejected():
+    """2026-11-05 FIX_3：`dedup_dropped` / `stream_verified` 必须是**有名有姓**的合法 key。
+
+    背景：`_add_finding` 的证据级去重打的是 `_funnel_bump("dedup_dropped", 1,
+    "evidence_identical")`，收尾阶段打的是 `stream_verified`。这两个 kind 原先不在
+    默认字典里 ⇒ 被 `isinstance(f.get(kind), int)` 判为未知 ⇒ **静默吞掉**，
+    账本上表现为「引擎命中 - 入库 - 丢弃」算不平的残差，排查时只能猜。
+
+    同时这条测试守住反面：**未知 kind 依然不得建新键** —— 否则任何拼写错误都会
+    在账本里长出一个没人读的字段，比吞掉更难发现。
+    """
+    orch = _bind_wrap_up(_DispatchStub(_FakeQueue([]), None))
+    orch._funnel = None          # 关键：走默认字典初始化路径
+    orch._funnel_bump("dedup_dropped", 3, "evidence_identical")
+    orch._funnel_bump("stream_verified", 2)
+    orch._funnel_bump("unknown_kind", 5)
+    f = orch._funnel
+    assert f["dedup_dropped"] == 3, f
+    assert f["stream_verified"] == 2, f
+    assert f.get("unknown_kind") is None, "未知 kind 不得建新键"
+    # 另外三个既有 key 必须仍在（默认字典换过，别把老的丢了）
+    for k in ("engine_hits", "queued_for_verify", "published"):
+        assert f[k] == 0, (k, f)
+    assert f["dropped"] == {}, f
+
+
+def test_funnel_summary_does_not_overwrite_runtime_engine_hits(monkeypatch):
+    """2026-11-05 FIX_3：`_funnel_summary` 不得用 coverage 账本**覆盖**运行期加计。
+
+    原实现 `f["engine_hits"] = <coverage findings_total>` 是覆盖式赋值：运行期
+    `_funnel_bump("engine_hits", N)` 攒下的量会被直接抹平，于是「命中 11 条 =
+    入库 3 + 超时 5 + 重复 1，还剩 2 条无解释」这类残差无法判断是真丢失还是
+    记账被覆盖。改成取两者较大值。
+
+    ⚠️ 双向断言，防止空过：只断言「小口径不覆盖」的话，代码里把整个 coverage
+    读取删掉也能绿（照样是 11）。所以另测一次**大口径必须被采纳**，
+    证明覆盖账本这条通路真的被执行到了。
+    """
+    import vulnclaw.core.coverage as _cov_mod
+
+    for ledger_hits, expected in ((4, 11), (99, 99)):
+        orch = _bind_wrap_up(_DispatchStub(_FakeQueue([]), None))
+        orch._funnel = {"engine_hits": 11, "queued_for_verify": 0, "published": 3,
+                        "dedup_dropped": 0, "stream_verified": 0, "dropped": {}}
+        orch._pending_review = []
+        orch._ledger_appended = {}
+        orch.findings = []
+        # ⚠️ `_funnel_summary` 整段包在 `try/except Exception: pass` 里：替身上少任何一个
+        # 方法（这里是 `_collect_runtime_review_gaps`，它在最开头被调）都会让整个函数
+        # 静默空转 —— 而「静默空转」恰好让第一段断言（11 保持 11）**假绿**。
+        # 这就是为什么必须有上面那条「大口径必须被采纳」的反向断言。
+        orch._collect_runtime_review_gaps = lambda: None
+
+        class _Ledger:
+            def __init__(self, hits):
+                self._hits = hits
+
+            def snapshot(self):
+                return {"stats": {"findings_total": self._hits}}
+
+        # 生产代码在函数体内 `from vulnclaw.core.coverage import get_coverage_ledger`
+        # ⇒ 必须 patch 源模块上的符号（与上面 ledger_registry fixture 同一坑）。
+        monkeypatch.setattr(_cov_mod, "get_coverage_ledger",
+                            lambda *_a, **_k: _Ledger(ledger_hits))
+        MethodType(_OrchCls._funnel_summary, orch)()
+
+        assert orch._funnel["engine_hits"] == expected, (
+            f"覆盖账本={ledger_hits}、运行期=11 ⇒ 应为 {expected}，实际 {orch._funnel}")
+
+
 def test_executor_source_bumps_every_pending_verify_append():
     """静态契约：phases_executor.py 里每次 _pending_verify.append 都要有 bump。
 

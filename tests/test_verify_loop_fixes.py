@@ -66,8 +66,11 @@ class _FunnelPhase:
         self._pending_verify = list(pending)
         self._stream_touched_keys = set(touched)
         self._max_pending_verify = 64
+        # 与生产 orchestrator._funnel_bump 的默认字典保持同构（含 dedup_dropped /
+        # stream_verified 两个 2026-11-05 新增的合法 key），否则夹具会把生产能记的账
+        # 静默吞掉 —— 断言就会变成在测一个更弱的 shim。
         self._funnel = {"engine_hits": 0, "queued_for_verify": 0, "published": 0,
-                        "dropped": {}}
+                        "dedup_dropped": 0, "stream_verified": 0, "dropped": {}}
         self.findings = []
         self._pending_review = []
         self.candidates = 0          # _verify_candidate_families 被调用的证据
@@ -130,11 +133,17 @@ def test_residual_empty_verify_emits_warning_when_all_touched(monkeypatch, caplo
     assert detail, warns
     msg = detail[0]
     assert "touched=1" in msg, msg
-    # funnel 计数必须真的涨（只能落在已存在的合法 key 上）
-    assert phase._funnel["engine_hits"] > before["engine_hits"], phase._funnel
-    # queued_for_verify 必须在收尾把「被抢跑去重而未验证」的条目退回（净额下行）
-    assert phase._funnel["queued_for_verify"] < before["queued_for_verify"], phase._funnel
-    assert phase._funnel["dropped"].get("stream_pre_verified_wasted", 0) >= 1, phase._funnel
+    # 2026-11-05 FIX_2：这三笔账原来记的是「engine_hits 涨 / queued 跌 / 记成丢弃」，
+    # 全是错方向 —— 这些条目其实**已经验证过了**，只是收尾不必重复验证。
+    # 现在只允许 `stream_verified` 这个独立计数上涨，另外三项必须一动不动；
+    # 下面这条断言同时钉死了「不许偷偷把 stream_verified 记回 engine_hits」。
+    assert phase._funnel["stream_verified"] >= 1, phase._funnel
+    assert phase._funnel["engine_hits"] == before["engine_hits"], (
+        f"『收尾不必重验』不是引擎命中，engine_hits 不得变动：{before} -> {phase._funnel}")
+    assert phase._funnel["queued_for_verify"] == before["queued_for_verify"], (
+        f"入队量是历史累计，不得被回调：{before} -> {phase._funnel}")
+    assert phase._funnel["dropped"].get("stream_pre_verified_wasted", 0) == 0, (
+        f"已验证过的条目不是丢弃，不得记进 dropped：{phase._funnel}")
 
 
 def test_residual_empty_verify_warns_empty_queue_too(monkeypatch, caplog):

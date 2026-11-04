@@ -181,6 +181,58 @@ _TECH_TAG_MAP: Dict[str, List[str]] = {
 }
 
 
+def _select_nuclei_template_dirs(
+    tdir_abs: str,
+    subs: list,
+    *,
+    include_cve: bool,
+    needs_cve_dir: bool,
+) -> list:
+    """选择要传给 nuclei `-t` 的模板目录集合（模块级纯函数，production 与测试共用）。
+
+    ## 两个互相矛盾的诉求（2026-11-01 vs 2026-11-05）
+
+    - **性能**：`http/cves` 独占 4320 条模板，含它 398.7s、不含它 17.7s
+      （见 `docs/records/incidents/2026-11-01-nuclei-cves-subdir-dominates-runtime.md`）
+      ⇒ 默认**剔除** cves，把 http 拆成二级目录逐个 `-t`。
+    - **正确性**：CVE 定向复扫用 `-id CVE-xxxx`，而那些模板**全在** `http/cves` 里
+      ⇒ 若 `-t` 集合不含 cves，`-id` 就是空指令，nuclei 直接
+      `[FTL] Could not run nuclei: no templates provided for scan`、requests=0，
+      平台却把「没跑」渲染成「12 个 CVE 模板均无匹配」（实测 2026-11-05 03:19:51）。
+
+    本函数的规则：**只要 `needs_cve_dir` 为真（即调用方给了 `-id`），就把 cves 加进集合**。
+    此时模板集合由 `-id` 精确裁剪，不会退化成扫 4320 条全量 —— 性能取舍仍然成立。
+
+    Args:
+        tdir_abs: 模板库根目录的绝对路径。
+        subs: 要展开的协议子目录名（如 `["http"]` 或 `["http", "ssl"]`）。
+        include_cve: `NUCLEI_INCLUDE_CVE_TEMPLATES` 开关；为真时无条件保留 cves。
+        needs_cve_dir: 调用方是否指定了模板 id（真 ⇒ 必须让 cves 可见）。
+
+    Returns:
+        目录绝对路径列表（可能为空，调用方据此回退到整库 `-t tdir_abs`）。
+    """
+    out: list[str] = []
+    for sub in subs:
+        abs_sub = os.path.join(tdir_abs, sub)
+        kids = ([d for d in sorted(os.listdir(abs_sub))
+                 if os.path.isdir(os.path.join(abs_sub, d))] if sub == "http" else [])
+        if not kids:
+            out.append(abs_sub)
+            continue
+        if not include_cve:
+            kids = [d for d in kids if d != "cves"]
+        out.extend(os.path.join(abs_sub, d) for d in kids)
+
+    if needs_cve_dir:
+        cves_dir = os.path.join(tdir_abs, "http", "cves")
+        if os.path.isdir(cves_dir):
+            already = any(os.path.normcase(p) == os.path.normcase(cves_dir) for p in out)
+            if not already:
+                out.append(cves_dir)
+    return out
+
+
 def nuclei_template_health(min_count: int = 300) -> tuple:
     """统计 ~/nuclei-templates 下 yaml 模板数。返回 (count, 是否健康)。
 
@@ -922,18 +974,21 @@ async def run_nuclei_async(
         # 超 120s cap 三倍），排除后其余 16 子目录仅 17.7s / 3532 请求 / percent=100。
         # 故按子目录细化加载：http 拆成它下面的二级目录逐个 `-t`，默认剔除 cves；
         # CVE 由 `-id` 定向复扫承担（recon 已知组件版本时精确命中）。
+        #
+        # 2026-11-05：选择逻辑抽到模块级纯函数 `_select_nuclei_template_dirs()`，
+        # 生产与测试**共用同一份实现**。原因：早先测试只能在源码里 grep 字符串，
+        # 变异（`if not _has_cves` → `if False`）时守卫照样全绿 —— 假通过。
         _include_cve = bool(settings.nuclei_include_cve_templates)
-        _tpl_paths: list[str] = []
-        for _sub in _tpl_subs:
-            _abs_sub = os.path.join(_tdir_abs, _sub)
-            _kids = [d for d in sorted(os.listdir(_abs_sub))
-                     if os.path.isdir(os.path.join(_abs_sub, d))] if _sub == "http" else []
-            if not _kids:
-                _tpl_paths.append(_abs_sub)
-                continue
-            if not _include_cve:
-                _kids = [d for d in _kids if d != "cves"]
-            _tpl_paths.extend(os.path.join(_abs_sub, d) for d in _kids)
+        _id_list_pre = [str(i).strip() for i in (template_ids or []) if str(i).strip()]
+        # ⚠️ `_wf` 在**后面**（约 :1019）才定义（workflow 优先、与 -id 互斥），
+        # 这里不能引用它 —— 引用了就是 `UnboundLocalError`（本会话刚踩过一次）。
+        # 因此判据只用 `template_ids`：有 id 就一定要让 cves 可见；
+        # 若同时给了 workflow，后面的 `if id_list and not _wf` 会跳过 `-id`，
+        # 此时多加载一个 cves 目录无害（workflow 自带 flow，`-t` 不会生效）。
+        _tpl_paths = _select_nuclei_template_dirs(
+            _tdir_abs, _tpl_subs, include_cve=_include_cve,
+            needs_cve_dir=bool(_id_list_pre),
+        )
         if _tpl_paths:
             for _p in _tpl_paths:
                 args.extend(["-t", _p])
@@ -976,6 +1031,19 @@ async def run_nuclei_async(
         # Z1.2：指定模板 ID 时用 -id 精确命中（覆盖 tags 无法匹配的 CVE 模板）
         id_list = [str(i).strip() for i in (template_ids or []) if str(i).strip()]
         if id_list and not _wf:
+            # 2026-11-05 修（实测 testasp 03:19:51 `[FTL] Could not run nuclei: no templates provided for scan`）：
+            # 按子目录细化加载时**默认剔除 http/cves**（2026-11-01 性能事故的既定取舍），
+            # 但 CVE 定向复扫恰恰是 `-id CVE-xxxx` 指名的那些模板 —— 它们**全在** http/cves 里。
+            # 于是同一份 args 里 `-t …（不含 cves）` + `-id CVE-..` ⇒ nuclei 找不到能匹配的
+            # 模板 ⇒ 立刻 FTL 退出、requests=0、percent 溢出成 2^63。平台侧表现是
+            # 「12 个 CVE 模板均无匹配」——把「没跑」谎报成「没洞」。
+            # 选择逻辑已由 `_select_nuclei_template_dirs(needs_cve_dir=True)` 保证
+            # cves 目录在 `-t` 集合里（见上方调用），这里只需追加 `-id`。
+            logger.info(
+                "🧬 [Nuclei] 指定了 %d 个模板 id ⇒ 模板集合已含 http/cves"
+                "（否则 -id 指向的 CVE 模板不在集合内，工具会 FTL 退出）",
+                len(id_list),
+            )
             args.extend(["-id", ",".join(id_list[:50])])
         if tag_list and not id_list and not _wf:
             args.extend(["-tags", ",".join(tag_list)])

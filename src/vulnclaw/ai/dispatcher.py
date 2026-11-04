@@ -2269,6 +2269,56 @@ class AgentNode:
             pass
 
         findings: List[Dict] = []
+        # `base` 原先只在最内层循环里赋值 ⇒ targets 为空时走到下面就是 NameError
+        # （被 `if findings` 顺带遮住，属于潜伏炸弹）。提到循环外，语义不变。
+        base = targets[0][0].split("?")[0] if targets else target.split("?")[0]
+
+        # ---- 增量落盘（2026-11-05 FIX_1） ----------------------------------
+        # 原实现只在「整轮工具循环跑完」后 update 一次。而 agent_coordinator 的
+        # 900s 预算会在循环中途对协程抛 CancelledError —— 它是 BaseException，
+        # 下面那个 `except Exception` 抓不到 ⇒ 已经收集到的 findings 随协程销毁
+        # 一起蒸发。testasp 实测丢了 10 条 security_headers（引擎 23:04:36 就返回
+        # 了，23:06:53 才被取消）。这与 orchestrator.py 里 2026-09-21 那个 P0
+        # （44 命中→22 报告）是同一条路径的复发：那次只把 bridge_into 挪进
+        # finally，可它桥的是**空快照**。
+        # 改成每轮合并后立刻落盘，取消最多只丢「正在执行的那一次工具调用」。
+        _flushed = 0
+        _endpoint_published = False
+
+        async def _flush() -> None:
+            """把 findings[未落盘:] 增量写进共享快照并通知根节点。"""
+            nonlocal _flushed, _endpoint_published
+            if _flushed >= len(findings):
+                return
+            batch = findings[_flushed:]
+            _flushed = len(findings)
+            pub: Dict[str, Any] = {"vulns": batch}
+            if not _endpoint_published:
+                pub["endpoints"] = [base]
+                _endpoint_published = True
+            # shield：取消态下裸 await 会立刻再抛 CancelledError，落盘本身被打断
+            # 就等于什么都没修。外层仍会收到 CancelledError（这里 re-raise），
+            # 但内层 update 会跑完。
+            try:
+                await asyncio.shield(
+                    self.coordinator.snapshot.update(findings=batch, publish=pub)
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # noqa: BLE001 - 落盘失败绝不能中断扫描
+                logger.warning(
+                    f"[AgentNode {self.addr}] 增量落盘失败（{len(batch)} 条已收集发现）: {e}"
+                )
+                return
+            try:
+                await asyncio.shield(self.mailbox.post(self.coordinator.root_addr, {
+                    "type": "finding", "from": self.addr, "findings": batch,
+                }))
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - 通知失败不影响已落盘的数据
+                audit_suppressed()
+
         for tool_name in tool_names:
             if tool_name not in TOOL_REGISTRY:
                 continue
@@ -2279,6 +2329,7 @@ class AgentNode:
                     if has_scan:
                         f = await self._call(tool_name, target=base, param="", session=session)
                         findings = self._merge(findings, f)
+                        await _flush()
                     if has_check and params:
                         for p in params:
                             # focus 参数优先；否则遍历 query 参数
@@ -2286,18 +2337,12 @@ class AgentNode:
                                 continue
                             f = await self._call(tool_name, target=full, param=p, session=session)
                             findings = self._merge(findings, f)
+                            await _flush()
             except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.warning(f"[AgentNode {self.addr}] 工具 {tool_name} 失败: {e}")
 
-        if findings:
-            # 写入共享快照/黑板（兄弟 agent 可见），并通知父/根
-            await self.coordinator.snapshot.update(
-                findings=findings,
-                publish={"vulns": findings, "endpoints": [base]},
-            )
-            await self.mailbox.post(self.coordinator.root_addr, {
-                "type": "finding", "from": self.addr, "findings": findings,
-            })
+        # 收尾兜底：正常情况下上面每轮已经落过，这里通常是 no-op。
+        await _flush()
         self.status["findings"] = len(findings)
         self.status["state"] = "done"
         await self.coordinator.snapshot.update(status={self.addr: dict(self.status)})
@@ -2646,18 +2691,80 @@ class AgentCoordinator:
 
         去重后逐一 _add_finding（编排器侧再次按 key 去重），并把共享黑板摘要
         写入编排器 blackboard（若其具备 publish），使多 agent 深扫成果透传进报告。
+
+        2026-11-05 FIX_1 补：**入队**。原实现只 `_add_finding`，即「只入库、不进
+        验证队列」——主链路 `phases_executor._execute_global_scan`（`:2780-2788`）
+        是入库 + 入队 + 记账三件套，副 agent 这条路只做了第一件。后果是副 agent
+        的发现永远拿不到交叉验证，`queued_for_verify` 也看不出它来过。
+        这里按同样的三件套补齐；`_pending_verify` 是 list（多处测试直接对它赋值），
+        append 在 CPython 里是原子的，不需要额外加锁。
         """
+        enqueued = 0
         try:
             merged = _dedup_findings(self.snapshot.findings)
+
+            # 入队前先去重：编排器侧可能已经因为别的路径把同一条塞进队列了
+            pending_list = getattr(orchestrator, "_pending_verify", None)
+            key_fn = getattr(orchestrator, "_finding_verify_key", None)
+            queued_keys: set = set()
+            if isinstance(pending_list, list) and callable(key_fn):
+                for _v in pending_list:
+                    if isinstance(_v, dict):
+                        try:
+                            queued_keys.add(key_fn(_v))
+                        except Exception:  # noqa: BLE001 - 单条算不出 key 就跳过
+                            audit_suppressed()
+            else:
+                pending_list = None
+
             for f in merged:
-                if isinstance(f, dict):
-                    f.setdefault("source", "agent_coordinator")
-                    orchestrator._add_finding(f)
+                if not isinstance(f, dict):
+                    continue
+                f.setdefault("source", "agent_coordinator")
+                _before = len(getattr(orchestrator, "findings", None) or [])
+                orchestrator._add_finding(f)
+                _after = len(getattr(orchestrator, "findings", None) or [])
+                # 只有**真的新增**的才入队：被去重挡掉的不该占一次验证预算
+                if pending_list is None or _after <= _before:
+                    continue
+                if callable(key_fn):
+                    try:
+                        _k = key_fn(f)
+                    except Exception:  # noqa: BLE001
+                        audit_suppressed()
+                        continue
+                    if _k in queued_keys:
+                        continue
+                    queued_keys.add(_k)
+                pending_list.append(f)
+                enqueued += 1
+
             ob = getattr(orchestrator, "blackboard", None)
             if ob is not None and hasattr(ob, "publish"):
                 ob.publish("agent_coordinator_knowledge", self.snapshot.blackboard.digest())
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.warning(f"⚠️ [AgentCoordinator] bridge_into 失败（不影响主链路）: {e}")
+            return
+
+        if enqueued:
+            try:
+                orchestrator._funnel_bump("queued_for_verify", enqueued)
+            except Exception:  # noqa: BLE001 - 记账绝不阻断扫描
+                audit_suppressed()
+            # bridge_into 是同步方法（在 finally 里被调用，此刻协程可能正处于
+            # 取消态，裸 await 会立刻再抛）。通知只影响「流式验证是否被提前唤醒」，
+            # 最坏情况下由收尾阶段的 _verify_all_findings 兜住，所以用 create_task
+            # 尽力而为，不 await。
+            try:
+                _loop = asyncio.get_running_loop()
+                _notify = getattr(orchestrator, "_stream_notify_pending", None)
+                if callable(_notify):
+                    _loop.create_task(_notify(1))
+            except RuntimeError:
+                pass  # 没有运行中的事件循环（同步测试/CLI 收尾）⇒ 跳过
+            except Exception:  # noqa: BLE001
+                audit_suppressed()
+            logger.info(f"   🔀 [AgentCoordinator] 副 agent 发现入验证队列: {enqueued} 条")
 
     async def _llm_plan_roles(self, roles: List[str]) -> Optional[List[str]]:
         try:

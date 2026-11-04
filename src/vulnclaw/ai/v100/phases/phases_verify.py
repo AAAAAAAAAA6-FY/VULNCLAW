@@ -584,12 +584,25 @@ async def _verify_cross_batch(self, group: list) -> Optional[Dict[int, Dict]]:
         except (TypeError, ValueError):
             continue
         if 0 <= idx < len(group):
+            _conf = str(item.get("confidence", "low")).lower()
             parsed[idx] = {
                 "confirmed": bool(item.get("confirmed")),
-                "confidence": str(item.get("confidence", "low")).lower(),
+                "confidence": _conf,
                 "votes": [],
                 "verification_method": "ai_batch",
                 "batch_reason": str(item.get("reason", ""))[:300],
+                # 2026-11-05：批量路径的 `confirmed=False + confidence=low` 表示
+                # **证据不足**（见上面的裁决规则 2「无客观证据或 probe 缺失/失败 ⇒
+                # confirmed=false 且 confidence=low（证据不足）」），**不是**「判定非漏洞」。
+                # 原先没这个标记 ⇒ verify_one 的 `_insufficient` 判据只看
+                # `insufficient_evidence` / `local_fallback` 两个键 ⇒ 批量结论全部落到
+                # 「判定非漏洞」分支，被记成 dropped/verify_ai_nonvuln 并扣掉。
+                # 实测（testasp 2026-11-05 02:23）：模型连续 reasoning 耗尽 + provider
+                # 冷却，交叉验证只拿到 0/2 有效票，L817 已经写明「属未能验证，不得作为
+                # 证伪依据」，紧接着却把 9 条记成「判定非漏洞」——同一份日志里自相矛盾。
+                # 误报面不变（confirmed 仍为 False、severity/confidence 不变），
+                # 只是把它们从「丢弃」改回「保守保留 + 待复核」，与 verbatim 契约一致。
+                "insufficient_evidence": (not bool(item.get("confirmed")) and _conf == "low"),
             }
     return parsed or None
 
@@ -2078,9 +2091,15 @@ async def _verify_all_findings(self):
                 _tk_len,
                 skipped_stream_dupes,
             )
-            self._funnel_bump("engine_hits", skipped_stream_dupes, "stream_pre_verified_wasted")
-            self._funnel_bump("queued_for_verify", -skipped_stream_dupes, "stream_pre_verified_wasted")
-            self._funnel_bump("dropped", skipped_stream_dupes, "stream_pre_verified_wasted")
+            # 2026-11-05 FIX_2：这里原来记三笔**全是错方向**的账 ——
+            #   engine_hits += N        ：引擎命中哪会因为"收尾不必重验"而变多（虚增）
+            #   queued_for_verify -= N  ：入队量是历史累计，不该被回调成负数
+            #   dropped/stream_pre_verified_wasted += N：这些条目**已经验证过了**，
+            #                             不是丢弃；记成 dropped 会让"命中 - 入库"的
+            #                             缺口凭空变大，排查时误判为又丢了 N 条。
+            # 真实语义只是一件事：流式阶段已经验过、收尾跳过 N 条。给独立计数，
+            # 不再动 engine_hits / queued_for_verify / dropped 任何一个。
+            self._funnel_bump("stream_verified", skipped_stream_dupes)
         return
     logger.warning(f"🧪[验证器] 开始交叉验证：{len(pending_snapshot)} 个疑似漏洞...")
     critical_high = []
@@ -2102,6 +2121,17 @@ async def _verify_all_findings(self):
     MAX_AI_VERIFY = settings.verify_max_concurrent_ai
     MAX_LOW_INFO_VERIFY = settings.verify_max_low_info_ai
     verified_count = 0
+    # 2026-11-05：`verified_count` 的真实语义是「**处理完**了几条」—— 它在 9 个分支里
+    # 都 `+= 1`（组件版本确认 / bundle 保留 / 证据足够保留 / 实锤确认 / SQL 规则兜底 /
+    # 证据不足保留 / 验证异常兜底 / 预筛规则命中 …）。但总结日志打的是
+    # `Cross verification complete: {verified_count}/{total} confirmed` ——
+    # 读起来像「确认了 N 条」。实测 testasp 2026-11-05 03:42：
+    # `11/11 confirmed` 而终稿 `High: 4`、报告里 `verdict=confirm` 只有几条，
+    # 那 11 里大部分是「证据不足，保守保留待复核」。**数字对得上，文案在说谎。**
+    # 所以另起一个只统计**真确认**的计数器（打 `verify_passed` 的那三处），
+    # 总结行保留原格式（N/M confirmed）以免打断既有的 `_summary()` 正则断言，
+    # 另外追加一行把两个数都说清。
+    confirmed_count = 0
     total = len(pending_sorted)
     # Reserve the complete verification budget before starting any work.  This
     # keeps concurrent tasks from racing past either of the serial limits.
@@ -2640,6 +2670,10 @@ async def _verify_all_findings(self):
                 ledger_emit("landed", task_id=None, kind="verify",
                             verdict="ai_confirmed", **_verify_ledger_fields(vuln))
                 verified_count += 1
+                # 只有这一支是真确认（`verify_passed` 账本同源）。其余 8 处
+                # `verified_count += 1` 都是「处理完但未确认」，不得进这个计数。
+                if not _differential_demoted:
+                    confirmed_count += 1
                 logger.info(f"   ✅ 确认漏洞： {vuln_type} (参数： {vuln_param})")
             else:
                 evidence = vuln.get('evidence', '')
@@ -2835,6 +2869,14 @@ async def _verify_all_findings(self):
         except Exception:  # noqa: BLE001
             audit_suppressed()
     logger.info(f"   Cross verification complete: {verified_count}/{total} confirmed ({MAX_AI_VERIFY} AI quota)")
+    # 2026-11-05：上面那行的 N 是「处理完的条数」，**不是**「确认的条数」（见 :2123 的注释）。
+    # 保留原格式（既有测试 `_summary()` 正则 `: *(\d+)/(\d+) *confirmed` 逐字依赖它），
+    # 追加一行把真正的确认数说清，否则「11/11 confirmed」会被读成「11 条全确认」。
+    logger.info(
+        "   验证收口口径: 处理 %d 条 / 其中**已确认** %d 条 / 未确认 %d 条"
+        "（未确认=证据不足或规则兜底，均保守保留待复核，不得读成「误报」）",
+        verified_count, confirmed_count, max(0, verified_count - confirmed_count),
+    )
     # 2026-10-17 候选族收口（**唯一收口点**，不改三个引擎）：三族引擎只产"候选"就停 ⇒
     # 100+ 条积压永不流动；verify_candidate_family 早已实现却无调用点 ⇒ 管线不闭合。
     try:

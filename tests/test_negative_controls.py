@@ -43,6 +43,24 @@ $env:RUN_NEGATIVE_CONTROLS="1"; python -m pytest "tests/test_negative_controls.p
 
 新增守卫时必须同时在这里登记一条 case，否则新守卫就是"没被打死过的守卫"。
 登记后**先跑一遍锚点校验**；锚点不对会立刻红，不会像 tmp 脚本那样静默跳过。
+
+## 这个文件**不能并发跑**（2026-11-04 血账）
+
+实弹层的动作是「改源码 → 跑守卫 → 写回原字节」。两个进程同时做这件事，会互相
+看到对方的变异窗口，产生两类恶果：
+
+1. **假红**：读到别人正在变异的文件，锚点 0 次、守卫意外 GREEN，结论全不可信。
+2. **真损坏**：A 抓的"原字节"是在 B 变异之后读的 ⇒ A 把**变异版**当成原文写回去，
+   变异就永久留下了。2026-11-04 本仓实际发生过两次：
+   `scripts/predicate_mutation.py:552`（`if False:  # NEGATIVE CONTROL`）与
+   `:628`（`if True:  # NEGATIVE CONTROL`）。当时残留行号一直在漂
+   （`:552` → `:628` → `:597`），这就是活变异窗口的指纹。
+
+所以 `run_case` 现在**先拿一把跨进程互斥锁**（`_runtime_cache/.negative_controls.lock`），
+拿不到就当场抛错并说清是谁在跑，而不是"试试看"。锁只在单条 case 的变异窗口内持有，
+case 之间会释放，因此同进程串行跑 46 条不受影响；但 `--dist load` 这类会把同一个文件
+拆到多个 worker 的调度方式会被这把锁拦住 —— 那是**故意的**，`--dist loadfile`
+（本仓全量测试用的就是它）才安全。
 """
 
 from __future__ import annotations
@@ -54,6 +72,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 import tokenize
 
 import pytest
@@ -62,7 +81,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 ENV_FLAG = "RUN_NEGATIVE_CONTROLS"
 
 #: 注册表少于这个数就说明有人在删 case（而不是"没有缺陷了"）
-MIN_CASES = 46
+MIN_CASES = 48
 
 
 # ============================================================
@@ -474,9 +493,13 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
             "tests/test_recon_relative_links_guard.py::test_cross_host_is_still_rejected"
         ),
         "why": (
-            "协议相对链接 //evil.example.com/steal 以 / 开头 ⇒ 落进 startswith('/') 分支 ⇒ "
+            "协议相对链接 //<cross-host>/steal 以 / 开头 ⇒ 落进 startswith('/') 分支 ⇒ "
             "urljoin 成跨域绝对地址；该分支原本没有 netloc 比对（只有 startswith('http') "
-            "那条有）⇒ 放宽 else 分支时必须补统一闸门，否则同源只被两条路里的一条守住"
+            "那条有）⇒ 放宽 else 分支时必须补统一闸门，否则同源只被两条路里的一条守住。"
+            "2026-11-04 实弹复跑发现原守卫没有牙齿：跨源目标用的是 evil.example.com，"
+            "既不可达又落在 ALLOWED_SCOPE 之外（core/utils.py 抛 ScopeGuardError），"
+            "于是「字符串不在 keys 里」在变异前后恒真。现改用第二个 127.0.0.1 端口当跨源目标"
+            "（真跨源 + 回环豁免 scope ⇒ 真可达），判据升级为「跨源服务器被请求次数必须为 0」"
         ),
     },
     {
@@ -600,6 +623,32 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
             '当成「抓到一张没链接的页面」登记进 results ⇒ 端点池塌成种子自己，'
             '且 `_fetch_failed` 不再递增、告警消失（实测 testasp 23 端点塌成 1、'
             '参数 21 塌成 0，日志里却看不出来）。'
+        ),
+    },
+    {
+        "id": 'agent_node_findings_dropped_on_cancel',
+        "target": 'src/vulnclaw/ai/dispatcher.py',
+        "needle": '                        findings = self._merge(findings, f)\n                        await _flush()\n',
+        "broken": '                        findings = self._merge(findings, f)  # NEGATIVE CONTROL: 退回只收尾落盘\n',
+        "guard": 'tests/test_agent_node_cancel_flush.py::test_findings_flushed_before_cancellation',
+        "why": (
+            '退回「整轮跑完才 update」后，900s 预算中途抛的 CancelledError'
+            '（BaseException，`except Exception` 抓不到）会让已收集的发现随协程销毁'
+            '一起蒸发 —— testasp 实测丢 10 条 security_headers（引擎 23:04:36 返回、'
+            '23:06:53 才取消）。orchestrator.py 2026-09-21 那次 P0（44 命中→22 报告）'
+            '是同一条路径：当时只把 bridge_into 挪进 finally，可它桥的是空快照。'
+        ),
+    },
+    {
+        "id": 'bridge_into_skips_verify_queue',
+        "target": 'src/vulnclaw/ai/dispatcher.py',
+        "needle": '                pending_list.append(f)\n                enqueued += 1\n',
+        "broken": '                pass  # NEGATIVE CONTROL: 只入库不入队\n',
+        "guard": 'tests/test_agent_node_cancel_flush.py::test_bridge_into_enqueues_and_bumps',
+        "why": (
+            '副 agent 的发现若不进 `_pending_verify`，就永远拿不到交叉验证 —— '
+            '与主链路 phases_executor._execute_global_scan（入库+入队+记账三件套）'
+            '不一致，且 `queued_for_verify` 上看不出它们来过。'
         ),
     },
 )
@@ -764,6 +813,207 @@ class TestVerdictClassification:
             assert (classify_rc(rc) == "RED") is False, f"rc={rc} 被误判成 RED"
 
 
+#: 跨进程互斥锁文件。放在 gitignore 的运行时目录里，不会污染工作树。
+#: 2026-11-04：没有这把锁时，两个并发实弹进程互踩，把
+#: `scripts/predicate_mutation.py` 的变异永久写进仓库两次。
+MUTATION_LOCK_PATH = ROOT / "_runtime_cache" / ".negative_controls.lock"
+
+#: 拿不到锁时最多等多久（秒）。
+#:
+#: **这个数不是「排队耐心」，是「检测窗口」** —— 同一进程内 case 串行执行，
+#: 锁在 case 之间就释放了，正常情况下永远不会等。真正会撞上的只有「另一个
+#: pytest 进程正在跑」，那时要的是**立刻炸**并说清原因，不是默默排 15 分钟的队。
+#:
+#: 而且它必须让 `LOCK_WAIT_SECONDS + 单条 case timeout` 小于 pytest 全局
+#: `timeout = 180`（pyproject.toml）：5 + 150 = 155 < 180，留出取消与恢复的余量。
+#: 2026-11-05 实测：把它设成 900 时，锁竞争会让外层 180s 先杀进程，`finally`
+#: 来不及执行 —— 正是本文件开篇骂的那个「会改源码的测试反而成了唯一能留残骸的东西」。
+LOCK_WAIT_SECONDS = 5
+
+
+class MutationLockBusy(RuntimeError):
+    """另一条负向对照正在变异源码 —— 同一时刻只允许一个变异窗口存在。"""
+
+
+class mutation_lock:
+    """跨进程互斥：保证同一时刻只有一个进程处于「源码被改过」的状态。
+
+    为什么必须是**文件锁**而不是进程内 `threading.Lock`：
+    `run_case` 会 `subprocess.run` 起一个 pytest 子进程，而 xdist 的
+    `--dist load` 会把同一个测试文件拆到多个 worker 进程里并行跑。进程内
+    锁对它们完全无效，只有跨进程的内核级锁才拦得住。
+
+    实现用 `msvcrt.locking`（Windows）/ `fcntl.flock`（POSIX），两者都是
+    **按字节区间**加锁，所以锁文件不需要有内容，`seek(0)` + 锁 1 字节即可。
+    在 Windows 上实测（同一进程内两个句柄也一样会被挡）：
+    `FIRST ACQUIRED` / `SECOND_SAME_PROC_DIFF_HANDLE BLOCKED:13`。
+    """
+
+    def __init__(self, timeout: float = LOCK_WAIT_SECONDS, path: pathlib.Path | None = None):
+        self.timeout = timeout
+        self.path = path or MUTATION_LOCK_PATH
+        self._fh = None
+
+    def __enter__(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(self.path, "a+b")
+        deadline = time.monotonic() + self.timeout
+        while True:
+            try:
+                self._acquire(fh)
+            except OSError:
+                if time.monotonic() >= deadline:
+                    fh.close()
+                    raise MutationLockBusy(
+                        f"等了 {self.timeout:.0f}s 仍拿不到 {self.path.name} ——"
+                        "另一个负向对照进程正在变异源码。"
+                        "先确认没有别的 pytest 在跑，再用 `--dist loadfile` 重跑；"
+                        "硬并行会把脚本里不存在的行号写进仓库（2026-11-04 已发生过两次）。"
+                    ) from None
+                time.sleep(0.2)
+                continue
+            self._fh = fh
+            return self
+
+    @staticmethod
+    def _acquire(fh) -> None:
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:  # pragma: no cover - 本仓在 Windows 上开发，POSIX 走另一条锁
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    @staticmethod
+    def _release(fh) -> None:
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:  # pragma: no cover
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def __exit__(self, *exc):
+        fh, self._fh = self._fh, None
+        if fh is None:
+            return False
+        try:
+            self._release(fh)
+        finally:
+            fh.close()
+        return False
+
+
+class TestMutationLockHasTeeth:
+    """锁自己的负向对照 —— 锁不拦人的话，上面那段血账还会重演。
+
+    2026-11-04：两个进程同时 write-broken/restore，把
+    `scripts/predicate_mutation.py` 的变异永久写进仓库两次。当时的判断依据是
+    「残留行号一直在漂」（`:552` → `:628` → `:597`）—— 那就是活变异窗口的指纹。
+    """
+
+    def test_second_acquirer_is_blocked_while_first_holds(self, tmp_path):
+        """同一时刻只允许一个变异窗口 —— 这条断言才是锁的牙齿。
+
+        注意这里必须用**两个独立句柄**去试：Windows 的 `msvcrt.locking` 是按
+        字节区间加锁的，同进程第二个句柄也会被挡（实测 `BLOCKED:13`）。
+        如果哪天有人把它换成 `threading.Lock`，跨进程就失效了 —— 但那不会让
+        本用例变红（同进程仍然互斥）。所以下面还有一条**子进程**用例。
+        """
+        lock_file = tmp_path / "mut.lock"
+        with mutation_lock(path=lock_file):
+            with pytest.raises(MutationLockBusy):
+                # 0 秒超时 = 立刻判定「有人在用」，不要在这里等 15 分钟
+                with mutation_lock(timeout=0, path=lock_file):
+                    raise AssertionError("第二个变异窗口竟然拿到了锁")
+
+    def test_lock_is_released_after_the_window(self, tmp_path):
+        """窗口结束后必须能再拿到 —— 否则第一条 case 跑完就永久卡死。"""
+        lock_file = tmp_path / "mut.lock"
+        with mutation_lock(path=lock_file):
+            pass
+        with mutation_lock(timeout=0, path=lock_file):
+            pass
+
+    def test_lock_is_released_even_when_the_body_raises(self, tmp_path):
+        """变异中途抛异常也必须释放 —— 否则一次崩溃就让整个套件卡死到超时。"""
+        lock_file = tmp_path / "mut.lock"
+        with pytest.raises(ZeroDivisionError):
+            with mutation_lock(path=lock_file):
+                1 / 0
+        with mutation_lock(timeout=0, path=lock_file):
+            pass
+
+    def test_another_process_cannot_enter(self, tmp_path):
+        """真跨进程：子进程必须拿不到锁。这是 `threading.Lock` 挡不住的那一类。"""
+        lock_file = tmp_path / "mut.lock"
+        child = (
+            "import sys; sys.path.insert(0, {root!r});"
+            "from tests.test_negative_controls import mutation_lock, MutationLockBusy;"
+            "import pathlib;"
+            "enter = lambda: mutation_lock(timeout=0, path=pathlib.Path({lock!r}));\n"
+            "try:\n"
+            "    with enter():\n"
+            "        print('ACQUIRED')\n"
+            "except MutationLockBusy:\n"
+            "    print('BLOCKED')\n"
+        ).format(root=str(ROOT), lock=str(lock_file))
+        with mutation_lock(path=lock_file):
+            proc = subprocess.run(
+                [sys.executable, "-X", "utf8", "-c", child],
+                cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=120,
+            )
+        assert "BLOCKED" in (proc.stdout or ""), (
+            "子进程在锁被持有期间仍然进去了 ⇒ 这把锁只在本进程有效，"
+            f"跨进程互斥已失效。stdout={proc.stdout!r} stderr={proc.stderr[-800:]!r}"
+        )
+
+    def test_run_case_holds_the_lock_while_mutating(self):
+        """把锁挂到 `run_case` 上的那一行，必须有测试守着。
+
+        做法：在 `run_case` 的变异窗口里，从外部再抢一次锁，必须被挡。
+        用真实 case（最快的那条）成本太高，这里改成直接读源码结构 +
+        用一条只改临时文件的合成 case 走完 `run_case` 的完整路径。
+        """
+        fake_dir = ROOT / "_runtime_cache" / "tmp" / "negctl_lock_probe"
+        fake_dir.mkdir(parents=True, exist_ok=True)
+        fake = fake_dir / "victim.py"
+        try:
+            fake.write_text("VALUE = 1\n", encoding="utf-8", newline="\n")
+            case = {
+                "id": "lock_probe_synthetic",
+                "target": str(fake.relative_to(ROOT)),
+                # 守卫用一条**必绿**的测试：我们只关心「变异期间锁被持有」，
+                # 不关心这条合成 case 能不能把守卫打红。
+                "needle": "VALUE = 1\n",
+                "broken": "VALUE = 2  # NEGATIVE CONTROL\n",
+                "guard": "tests/test_negative_controls.py::TestVerdictClassification::test_green_is_not_red",
+                "why": "合成 case：只为验证 run_case 在变异窗口内持有锁",
+            }
+            # 先把锁抢过来，再让 run_case 去跑 —— 它必须因为拿不到锁而失败，
+            # 这反过来证明「它确实会去拿锁」。
+            # `lock_timeout=0` 是关键：默认要等 900s，而 pytest 全局 timeout=180，
+            # 外层会先杀掉本进程，`finally` 来不及跑 —— 那正是本文件开篇骂的那个坑。
+            with mutation_lock(timeout=0):
+                with pytest.raises(MutationLockBusy):
+                    run_case(case, timeout=60, lock_timeout=0)
+            assert fake.read_text(encoding="utf-8") == "VALUE = 1\n", (
+                "合成 case 没能原样恢复 —— run_case 的 finally 出问题了"
+            )
+        finally:
+            for p in fake_dir.glob("*"):
+                p.unlink()
+            if fake_dir.exists() and not any(fake_dir.iterdir()):
+                fake_dir.rmdir()
+
+
 def _pytest_cmd(guard: str) -> list[str]:
     return [
         sys.executable, "-X", "utf8", "-m", "pytest", guard,
@@ -792,7 +1042,7 @@ def classify_rc(rc: int | None) -> str:
     )
 
 
-def run_case(case: dict, timeout: int = 150) -> dict:
+def run_case(case: dict, timeout: int = 150, lock_timeout: float = LOCK_WAIT_SECONDS) -> dict:
     """真改文件 → 跑守卫 → 断言红 → 字节级恢复 → 核对 sha256。
 
     **单条 case 的 timeout 必须显著小于 pytest 全局 `timeout = 180`**（`pyproject.toml`）。
@@ -806,54 +1056,58 @@ def run_case(case: dict, timeout: int = 150) -> dict:
     `NEGATIVE CONTROL` / `_negctl_`，作为最后一道网。
     """
     target = ROOT / case["target"]
-    original = target.read_bytes()
-    sha_before = hashlib.sha256(original).hexdigest()
 
-    text = original.decode("utf-8", errors="surrogateescape")
-    norm, is_crlf = _normalize(text)
-    needle = case["needle"].replace("\r\n", "\n")
-    if norm.count(needle) != 1:
-        raise AssertionError(
-            f"{case['id']}：锚点匹配 {norm.count(needle)} 次，拒绝执行（先跑锚点校验）"
-        )
+    # 锁必须在**读原字节之前**拿：否则 A 可能把 B 变异后的内容当成原文，
+    # 恢复时反而把变异固化下来（2026-11-04 两次真损坏就是这么来的）。
+    with mutation_lock(timeout=lock_timeout):
+        original = target.read_bytes()
+        sha_before = hashlib.sha256(original).hexdigest()
 
-    patched = norm.replace(needle, case["broken"].replace("\r\n", "\n"), 1)
-    if is_crlf:
-        patched = patched.replace("\n", "\r\n")
-
-    rc = None
-    out = ""
-    timed_out = False
-    try:
-        target.write_bytes(patched.encode("utf-8", errors="surrogateescape"))
-        proc = subprocess.run(
-            _pytest_cmd(case["guard"]),
-            cwd=str(ROOT),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout,
-            env={**os.environ, "AI_PROBE_ENABLED": "0", "XSS_BROWSER_VERIFY": "0"},
-        )
-        rc = proc.returncode
-        out = (proc.stdout or "") + (proc.stderr or "")
-    except subprocess.TimeoutExpired as exc:
-        # 超时不要往外抛：抛出去会让 finally 之外多一层「这是异常还是失败」的歧义，
-        # 而且外层 pytest 会把 TimeoutExpired 记成 error 而不是一条可读的负向对照结论。
-        timed_out = True
-        rc = None
-        out = ((exc.stdout or b"").decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")) + (
-            (exc.stderr or b"").decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        )
-    finally:
-        # 即使 subprocess 超时/抛异常，也必须把原字节写回去并且当场核对。
-        target.write_bytes(original)
-        if hashlib.sha256(target.read_bytes()).hexdigest() != sha_before:
+        text = original.decode("utf-8", errors="surrogateescape")
+        norm, is_crlf = _normalize(text)
+        needle = case["needle"].replace("\r\n", "\n")
+        if norm.count(needle) != 1:
             raise AssertionError(
-                f"{case['id']}：恢复失败，{case['target']} 没有回到原字节。"
-                "这是数据损坏级问题，立刻手工 git diff 该文件。"
+                f"{case['id']}：锚点匹配 {norm.count(needle)} 次，拒绝执行（先跑锚点校验）"
             )
+
+        patched = norm.replace(needle, case["broken"].replace("\r\n", "\n"), 1)
+        if is_crlf:
+            patched = patched.replace("\n", "\r\n")
+
+        rc = None
+        out = ""
+        timed_out = False
+        try:
+            target.write_bytes(patched.encode("utf-8", errors="surrogateescape"))
+            proc = subprocess.run(
+                _pytest_cmd(case["guard"]),
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                env={**os.environ, "AI_PROBE_ENABLED": "0", "XSS_BROWSER_VERIFY": "0"},
+            )
+            rc = proc.returncode
+            out = (proc.stdout or "") + (proc.stderr or "")
+        except subprocess.TimeoutExpired as exc:
+            # 超时不要往外抛：抛出去会让 finally 之外多一层「这是异常还是失败」的歧义，
+            # 而且外层 pytest 会把 TimeoutExpired 记成 error 而不是一条可读的负向对照结论。
+            timed_out = True
+            rc = None
+            out = ((exc.stdout or b"").decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")) + (
+                (exc.stderr or b"").decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            )
+        finally:
+            # 即使 subprocess 超时/抛异常，也必须把原字节写回去并且当场核对。
+            target.write_bytes(original)
+            if hashlib.sha256(target.read_bytes()).hexdigest() != sha_before:
+                raise AssertionError(
+                    f"{case['id']}：恢复失败，{case['target']} 没有回到原字节。"
+                    "这是数据损坏级问题，立刻手工 git diff 该文件。"
+                )
     # 走到这里说明 finally 里的核对已经通过（恢复失败会直接抛）。
     verdict = "TIMEOUT" if timed_out else classify_rc(rc)
     return {

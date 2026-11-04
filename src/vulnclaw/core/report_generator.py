@@ -1037,7 +1037,24 @@ def _pending_md_verdict(v: Dict) -> str:
 
 
 def _is_pending_review(vuln: Dict) -> bool:
-    """判定 finding 是否处于“待人工复核”状态（验证层未能 AI 确认但保留）。"""
+    """判定 finding 是否处于“待人工复核”状态（验证层未能 AI 确认但保留）。
+
+    2026-11-05（实测漏判 11/12）：原实现**只扫文本**，不读 `verdict` 字段。
+    而终稿门（`phases_verify.py:3370`）与 OOB 无回调（`orchestrator.py:1761`）
+    写入「待复核」用的是**结构化字段** `verdict="pending_review"`，`ai_verdict`
+    往往为空 ⇒ 文本判据只能看到那几条恰好写了中文描述的。
+
+    实测同一份报告（testasp 2026-11-05 02:23）：按文本命中 **1 条**，按 `verdict`
+    字段命中 **12 条** ⇒ HTML「待人工复核」卡片显示 1、实际 12；Markdown 分组
+    （同一判据）同样漏 11 条 —— 而这 11 条**全都在** `pending_review` 台账里
+    （按 type 匹配 12/12 全覆盖）。文案说「待人工复核」而页面只列 1 条，比不列更糟。
+
+    两路判据取**并集**：结构化字段优先（权威），文本描述兜底（兼容未写 verdict
+    的老报告与外部导入数据）。这是「新增结构化来源」而非「换掉旧判据」，
+    所以既有行为不会丢失。
+    """
+    if str(vuln.get("verdict") or "").strip() == "pending_review":
+        return True
     text = " ".join(str(vuln.get(k, "")) for k in
                     ("ai_verdict", "confidence", "verification_method"))
     return any(k in text for k in ("待人工复核", "待复核", "已跳过验证", "预算已满"))

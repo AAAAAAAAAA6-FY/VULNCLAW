@@ -724,6 +724,52 @@ def _attach_adjudication_queue(orch, report: Dict) -> None:
     except Exception as _exc:  # noqa: BLE001 - 裁决接线失败绝不影响报告落盘
         logger.debug(f"[裁决] 队列接线跳过: {_exc}")
 
+_SEVERITY_BUCKETS = ("Critical", "High", "Medium", "Low", "Info", "Unknown")
+_VERDICT_BUCKETS = ("confirm", "likely", "suspicious", "pending_review", "unknown")
+
+
+def _norm_severity(raw) -> str:
+    """归一化 severity 到报告用的六个桶之一（与 `severity_stats` 完全同口径）。"""
+    if raw is None or not str(raw).strip():
+        return "Unknown"
+    s = str(raw).strip().capitalize()
+    return s if s in _SEVERITY_BUCKETS else "Unknown"
+
+
+def split_severity_by_verdict(findings) -> tuple[dict, dict]:
+    """把 findings 分成「严重度 × verdict」两轨，返回 `(已确认严重度分布, verdict 分布)`。
+
+    2026-11-05：headline 的 `severity_stats` **不区分 verdict**，把「待人工复核」的
+    条目算成已确认高危。实测（testasp 02:23 报告）：`severity_stats.High=5`，而
+    `verdict=="confirm" && severity=="High"` 只有 **2** 条 —— 另外 3 条
+    （安全头综合评分 / 缺 STS / 缺 CSP）全是 `pending_review`。
+
+    根因是「上游分了桶、headline 没分桶」：终稿门在 AI 缺席时刻意**保留 severity**
+    （避免把 .env 原判 Critical 压成 Info 那类历史失真），只把 `verdict` 改
+    `pending_review`，注释写明「绝不当成已确认」—— 但统计层三次重算
+    （`:758-769` / 去重后重算 / `:994`）**零处读 verdict**，没兑现该意图。
+
+    修法：**加分轨，不改旧键语义**（`docs/design/SEVERITY_RECONCILIATION_GAP.md`
+    已定的「双轨」结论）。`severity_stats` 仍是「报告里出现的严重度分布」，
+    `severity_stats_confirmed` 才是「其中已确认的」，`verdict_stats` 给出分档明细。
+    旧键不动 ⇒ dashboard / mcp 四个消费方零破坏。
+
+    抽成模块级纯函数是为了让**测试直接调它**（而不是复制一份等价判据 —— 本会话
+    已经因「测试里手写等价物」制造过一次假红）。
+    """
+    sc_conf = dict.fromkeys(_SEVERITY_BUCKETS, 0)
+    vs = dict.fromkeys(_VERDICT_BUCKETS, 0)
+    for f in findings or []:
+        if not isinstance(f, dict):
+            continue
+        vd = str(f.get("verdict") or "").strip()
+        vs[vd if vd in vs else "unknown"] += 1
+        if vd != "confirm":
+            continue
+        sc_conf[_norm_severity(f.get("severity"))] += 1
+    return sc_conf, vs
+
+
 async def _generate_report(self) -> Dict:
     from vulnclaw.core.scanner import get_engine_inventory
 
@@ -1189,6 +1235,24 @@ async def _generate_report(self) -> Dict:
                 if _s in _sc:
                     _sc[_s] += 1
             report["severity_stats"] = _sc
+            # 2026-11-05：headline 严重度分布**不区分 verdict**，把「待人工复核」的条目
+            # 算成已确认高危。实测（testasp 02:23 报告）：`severity_stats.High=5`，
+            # 而 `verdict=="confirm" && severity=="High"` 只有 **2** 条 —— 另外 3 条
+            # （安全头综合评分 / 缺 STS / 缺 CSP）全是 `pending_review`。
+            # 根因是「上游分了桶、headline 没分桶」：终稿门在 AI 缺席时刻意
+            # **保留 severity**（避免把 .env 原判 Critical 压成 Info 那类历史失真），
+            # 只把 `verdict` 改 `pending_review`，注释写明「绝不当成已确认」——
+            # 但统计层三次重算（:758-769 / 这里 / :994）**零处读 verdict**，没兑现该意图。
+            # 修法：**加分轨，不改旧键语义**（`docs/design/SEVERITY_RECONCILIATION_GAP.md`
+            # 已定的「双轨」结论）。`severity_stats` 仍是「报告里出现的严重度分布」，
+            # 新键 `severity_stats_confirmed` 才是「其中已确认的」，`verdict_stats`
+            # 给出分档明细。旧键不动 ⇒ dashboard/mcp 四个消费方零破坏。
+            try:
+                _sc_conf, _vs = split_severity_by_verdict(_post)
+                report["severity_stats_confirmed"] = _sc_conf
+                report["verdict_stats"] = _vs
+            except Exception as _conf_exc:  # noqa: BLE001 - 分轨统计不得影响报告落盘
+                logger.debug(f"已确认分轨统计失败（忽略）: {_conf_exc}")
             report["verified_findings"] = len(_post)
             if isinstance(report.get("summary"), dict):
                 report["summary"]["total_findings"] = len(_post)

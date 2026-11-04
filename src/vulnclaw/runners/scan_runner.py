@@ -1065,6 +1065,32 @@ def scope_preflight(target: str, scope_entries: Optional[list] = None) -> Option
 _BUDGET_SKIP_TOKEN = "budget"
 
 
+# ---------- 2026-11-05：漏洞列表里的 verdict 标记 ----------
+# 事故：`漏洞列表（前 10 条）` 只打 `[severity]`，不打 verdict ⇒ 用户看到的
+# `[High] Security Headers 综合评分` 实际是 `verdict=pending_review`（未获 AI 背书），
+# 与已确认的那两条 `[High] .NET 反序列化` 看起来一模一样。
+# 实测同一份报告 verdict 分布 `{confirm: 2, pending_review: 12}` —— 14 条里 12 条待复核，
+# 列表却一条都标不出来。
+# 只在**非 confirm**时追加标记：绝大多数已确认的报告输出逐字不变（零视觉噪音）。
+#
+# ⚠️ 常量写在函数体内（不是模块级）：`tests/test_scan_runner_phases.py::test_no_new_mutable_module_globals`
+# 明确禁止新增 module-level 全局（"跨阶段一律参数 + 返回值"）。本处不是可变容器、
+# 但守卫按 `ast.Assign` 的白名单判，写在模块级一样会被判红 —— 遵守它，别改守卫。
+
+
+def _verdict_tag(vuln) -> str:
+    """给漏洞列表行尾追加 `verdict` 标记；已确认（confirm）时不追加任何内容。"""
+    if not isinstance(vuln, dict):
+        return ""
+    _vd = str(vuln.get("verdict") or "").strip()
+    if not _vd or _vd in ("confirm", "confirmed"):
+        return ""
+    _label = {"pending_review": "待人工复核",
+              "suspicious": "存疑",
+              "likely": "待确认"}.get(_vd, _vd)
+    return f" ⇢ {_label}"
+
+
 def _coverage_gaps_from_rows(rows, skipped_reason_token: str = _BUDGET_SKIP_TOKEN) -> dict:
     """从覆盖账本行里汇总**预算耗尽型**未覆盖（零副作用，可对垃圾输入空转）。
 
@@ -2930,6 +2956,27 @@ async def _phase_print_summary(report, error_info):
 
         print(f"      Info:     {summary.get('info', 0)}")
 
+        # 2026-11-05：并列打印「其中已确认」—— headline 的严重度分布不过滤 verdict，
+        # 把「待人工复核」也算进去了（实测 testasp 02:23：High=5，其中已确认只有 2）。
+        # 上面前五行的语义**保持不变**（它们是「报告里出现的严重度分布」），
+        # 这里补上真正回答「有几个已确认高危」的那组数字。缺键时静默跳过（fail-open），
+        # 老报告 / 外部导入数据没有分轨字段也不会崩。
+        try:
+            _conf = report.get("severity_stats_confirmed")
+            _vds = report.get("verdict_stats")
+            if isinstance(_conf, dict) and _conf:
+                print("")
+                print("   严重性分（其中已确认）")
+                for _k, _kk in (("Critical", "critical"), ("High", "high"),
+                                ("Medium", "medium"), ("Low", "low"), ("Info", "info")):
+                    print(f"      {_k}: {_conf.get(_k, 0)}")
+            if isinstance(_vds, dict) and _vds:
+                _pend = int(_vds.get("pending_review", 0) or 0)
+                if _pend:
+                    print(f"      ⚠️ 待人工复核: {_pend} 条（未计入上面的「已确认」）")
+        except Exception:  # noqa: BLE001 - 打印增强项，失败不得影响收尾
+            pass
+
 
 
 
@@ -2966,7 +3013,7 @@ async def _phase_print_summary(report, error_info):
 
 
 
-                print(f"      {i}. [{sev}] {vtype} (参数: {param})")
+                print(f"      {i}. [{sev}] {vtype} (参数: {param}){_verdict_tag(v)}")
 
 
 

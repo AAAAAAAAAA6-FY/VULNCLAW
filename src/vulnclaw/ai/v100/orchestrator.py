@@ -1437,7 +1437,14 @@ class V100Orchestrator(FindingEvidenceMixin):
         try:
             f = getattr(self, "_funnel", None)
             if not isinstance(f, dict):
-                f = {"engine_hits": 0, "queued_for_verify": 0, "published": 0, "dropped": {}}
+                # 2026-11-05：`dedup_dropped` / `stream_verified` 原先是「未知 kind」，
+                # 被下面的 isinstance 判断静默吞掉 —— 于是 _add_finding 的证据级去重
+                # （:1862）与收尾阶段的「已被流式验证过」这两个量在账本里**完全不存在**，
+                # 对账时只能表现为"算不平的残差"。现在把它们写进默认字典，
+                # 语义各自独立：dedup_dropped = 证据相同被合并（不是丢弃，是去重），
+                # stream_verified = 流式阶段已经验过、收尾不必重验（不是丢弃）。
+                f = {"engine_hits": 0, "queued_for_verify": 0, "published": 0,
+                     "dedup_dropped": 0, "stream_verified": 0, "dropped": {}}
                 self._funnel = f
             if kind == "dropped":
                 _r = reason or "unknown"
@@ -1525,7 +1532,13 @@ class V100Orchestrator(FindingEvidenceMixin):
             f = self._funnel if isinstance(getattr(self, "_funnel", None), dict) else {}
             try:
                 _snap = get_coverage_ledger(str(getattr(self, "target", "") or "")).snapshot()
-                f["engine_hits"] = int((( _snap.get("stats") or {}).get("findings_total")) or 0)
+                _cov_hits = int((( _snap.get("stats") or {}).get("findings_total")) or 0)
+                # 2026-11-05：原来是**覆盖式赋值**，会把运行期 `_funnel_bump("engine_hits", …)`
+                # 的加计直接抹掉（同一个量两个来源，后写的赢），于是账本里出现
+                # "引擎命中 11 条 = 入库 3 + 超时 5 + 重复 1，还剩 2 条无解释"这类残差，
+                # 排查时无法判断是真丢失还是记账被覆盖。改成取两者较大值：
+                # 覆盖账本代表引擎侧口径，bump 代表运行期观测，任何一方更大都不该被抹平。
+                f["engine_hits"] = max(int(f.get("engine_hits") or 0), _cov_hits)
             except Exception:  # noqa: BLE001
                 f.setdefault("engine_hits", 0)
             f["report_findings"] = len(getattr(self, "findings", []) or [])
@@ -1642,17 +1655,36 @@ class V100Orchestrator(FindingEvidenceMixin):
             except Exception:  # noqa: BLE001
                 pass
             _drp = ", ".join(f"{k}={v}" for k, v in sorted((f.get("dropped") or {}).items())) or "无"
+            # 2026-11-05：摘要行必须把 `stream_verified` / `dedup_dropped` 也打出来。
+            # 原先只打五个老键，于是人读那一行永远像「对不平」—— 而这两个键本身就是
+            # 解释「为什么 published + queued 小于 engine_hits」的关键：
+            #   · stream_verified = 流式阶段已经验过、收尾不必重验（不是丢弃）
+            #   · dedup_dropped   = 证据相同被合并（不是丢弃）
+            # 不打出来，就只能去翻 JSON 才知道账是平的。零控制流影响。
             logger.info(
-                "🧾 [命中漏斗] 引擎原始命中 %d ｜ 进验证队列 %d ｜ 入库 %d ｜ 报告 %d ｜ 待复核台账 %d ｜ 丢弃: %s",
+                "🧾 [命中漏斗] 引擎原始命中 %d ｜ 进验证队列 %d ｜ 入库 %d ｜ 报告 %d ｜ "
+                "待复核台账 %d ｜ 流式已验 %d ｜ 证据去重 %d ｜ 丢弃: %s",
                 f.get("engine_hits", 0), f.get("queued_for_verify", 0),
                 f.get("published", 0), f.get("report_findings", 0),
-                len(getattr(self, "_pending_review", []) or []), _drp,
+                len(getattr(self, "_pending_review", []) or []),
+                f.get("stream_verified", 0), f.get("dedup_dropped", 0), _drp,
             )
+            # 2026-11-05：gap 恒等式在**跨口径**时必为负（副 agent 与 vulnspec 声明线的
+            # finding 计入 published 但不经 coverage 记账 ⇒ 不进 engine_hits，实测
+            # published=14 > engine_hits=12）。原实现 `_gap > 0` 才告警 ⇒ 负 gap 静默 ⇒
+            # 下次真丢数时这个警报器也不响（等于把警报器拆了）。
+            # 改成双向告警：负 gap 单独说清是口径差，不冒充「丢数」。
             _gap = int(f.get("engine_hits", 0)) - int(f.get("published", 0)) - int(f.get("queued_for_verify", 0))
             if _gap > 0:
                 logger.warning(
                     "⚠️ [命中漏斗] %d 条引擎命中**既未入库也未进验证队列**（原因见上方 dropped 分布；"
                     "账本: _runtime_cache/metrics/finding_funnel.jsonl）", _gap,
+                )
+            elif _gap < 0:
+                logger.warning(
+                    "⚠️ [命中漏斗] 恒等式为负（%d）：入库+队列比引擎命中多 ⇒ 有 finding **不来自 "
+                    "coverage 记账口径**（副 agent / vulnspec 声明线）。数据没丢，但两边分母不同，"
+                    "别把这个负数当「多出来的条目」", _gap,
                 )
         except Exception:  # noqa: BLE001 - 账本绝不阻断出报告
             pass

@@ -36,23 +36,62 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 RECON = REPO_ROOT / "src" / "vulnclaw" / "modules" / "recon.py"
 
-INDEX_HTML = b"""<!doctype html><html><body>
+# 跨源目标必须是**真实可达的第二个源**。
+#
+# 2026-11-04 实弹复跑暴露的守卫缺陷（`recon_origin_gate_removed` 负向对照判定 GREEN）：
+# 原实现写的是 `//evil.example.com/steal` 与 `https://other.example.com/x`，
+# 而这两台主机在测试环境里**根本连不上**（且 `evil.example.com` 落在 ALLOWED_SCOPE 之外，
+# `_http_request` 直接抛 ScopeGuardError）⇒ 无论同源闸门在不在，它们都走不到
+# `results[url] = params` 那一行 ⇒ `"evil.example.com" not in joined` 恒真 ⇒ **守卫没有牙齿**。
+#
+# 现在改成「两个 127.0.0.1 不同端口」：`netloc` 含端口，所以它们是**真跨源**；
+# 而回环地址被 scope 守卫豁免（`core/utils.py` 的 `_is_loopback_host` 两处早退），
+# 所以它们**都能真的取到 200**。判据随之从「字符串不在 keys 里」升级为
+# 「跨源服务器收到的请求数必须为 0」—— 闸门一旦被删，爬虫会真的把跨源页抓回来。
+_CROSS_MARK = "cross-host-marker-9f3a"
+
+
+class _CrossHandler(BaseHTTPRequestHandler):
+    """第二个源：能正常响应，并记录自己被请求了几次。"""
+
+    hits = 0
+
+    def do_GET(self):  # noqa: N802
+        type(self).hits += 1
+        body = f"<html><body>{_CROSS_MARK}</body></html>".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        return
+
+
+_CROSS: dict[str, str] = {"authority": ""}
+
+
+def _index_html() -> bytes:
+    """首页 HTML —— 跨源链接指向**当前这次测试**启动的第二个源。"""
+    cross = _CROSS["authority"] or "127.0.0.1:1"
+    return f"""<!doctype html><html><body>
 <a href="/absolute/page?q=1">abs</a>
 <a href="relative/page?q=2">rel-with-query</a>
 <a href="relative/nested/deep?item=3">rel-nested</a>
 <a href="plain.html">rel-plain</a>
-<a href="//evil.example.com/steal">protocol-relative-cross-host</a>
-<a href="https://other.example.com/x">absolute-cross-host</a>
+<a href="//{cross}/steal">protocol-relative-cross-host</a>
+<a href="http://{cross}/x">absolute-cross-host</a>
 <a href="#frag">frag</a>
 <a href="mailto:a@b.c">mail</a>
 <a href="javascript:alert(1)">js</a>
 <a href="style.css">static</a>
-</body></html>"""
+</body></html>""".encode()
 
 
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
-        body = INDEX_HTML if self.path in ("/", "") else b"<html><body>ok</body></html>"
+        body = _index_html() if self.path in ("/", "") else b"<html><body>ok</body></html>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -66,12 +105,18 @@ class _Handler(BaseHTTPRequestHandler):
 @pytest.fixture()
 def site():
     srv = HTTPServer(("127.0.0.1", 0), _Handler)
+    cross = HTTPServer(("127.0.0.1", 0), _CrossHandler)
     port = srv.server_address[1]
+    _CROSS["authority"] = f"127.0.0.1:{cross.server_address[1]}"
+    _CrossHandler.hits = 0
     threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=cross.serve_forever, daemon=True).start()
     try:
         yield f"http://127.0.0.1:{port}"
     finally:
         srv.shutdown()
+        cross.shutdown()
+        _CROSS["authority"] = ""
 
 
 # ---------------------------------------------------------------- 行为层
@@ -101,8 +146,11 @@ def test_relative_links_enter_endpoint_pool_with_their_params(site):
 def test_cross_host_is_still_rejected(site):
     """放宽 else 分支**不得**顺手放宽同源限制。
 
-    `//evil.example.com/steal` 经 `urljoin` 变成 `http://evil.example.com/steal`
-    （跨域）、`https://other.example.com/x` 是显式跨域 —— 两条都必须被拒。
+    跨源目标是**当前这次测试启动的第二个源**（`127.0.0.1:<另一个端口>`）：
+    `netloc` 含端口 ⇒ 真跨源；回环地址被 scope 守卫豁免 ⇒ **真的能取到 200**。
+
+    判据从「字符串不在 keys 里」升级为「跨源服务器收到的请求数必须为 0」——
+    旧判据在跨源目标不可达时恒真（2026-11-04 `recon_origin_gate_removed` 实弹揭穿）。
     """
     import asyncio
 
@@ -110,10 +158,39 @@ def test_cross_host_is_still_rejected(site):
 
     crawled = asyncio.run(crawl_same_origin(site + "/", max_depth=2, max_urls=80, render=False))
     joined = " ".join(crawled.keys())
-    assert "evil.example.com" not in joined, (
-        "协议相对链接 `//evil.example.com/steal` 被收进池 ⇒ 同源限制被放宽了（这是真放水）"
+    authority = _CROSS["authority"]
+
+    assert authority and authority not in joined, (
+        "协议相对链接 `//<cross-host>/steal` 被收进池 ⇒ 同源限制被放宽了（这是真放水）"
     )
-    assert "other.example.com" not in joined, "显式跨域绝对链接被收进池"
+    assert _CROSS_MARK not in joined, "跨源页面正文的标记出现在结果里 ⇒ 跨源页面真的被抓了"
+    assert _CrossHandler.hits == 0, (
+        f"跨源服务器被请求了 {_CrossHandler.hits} 次 ⇒ 同源闸门没挡住。"
+        "注意：这条断言才是本用例的牙齿 —— 目标不可达时它也会绿，所以跨源目标必须是可达的。"
+    )
+
+
+def test_cross_host_target_is_actually_reachable():
+    """反向对照：证明上面那条断言的跨源目标**真的可达**。
+
+    跨源目标不可达时，`hits == 0` 会因为「请求根本没成功」而恒真 —— 守卫就退化成装饰品。
+    这条用例把「可达」本身也钉住，任何把它们换成不可达域名（`evil.example.com`）的改动
+    都会在这里立刻红。
+    """
+    import urllib.request
+
+    srv = HTTPServer(("127.0.0.1", 0), _CrossHandler)
+    authority = f"127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        _CrossHandler.hits = 0
+        with urllib.request.urlopen(f"http://{authority}/steal", timeout=10) as resp:
+            body = resp.read().decode("utf-8", "replace")
+        assert resp.status == 200, "跨源目标的本地对照服务器没返回 200"
+        assert _CROSS_MARK in body, "跨源目标返回的不是预期页面"
+        assert _CrossHandler.hits == 1, "对照服务器没有真的被请求到（判据基线不成立）"
+    finally:
+        srv.shutdown()
 
 
 def test_static_and_special_schemes_rejected(site):
