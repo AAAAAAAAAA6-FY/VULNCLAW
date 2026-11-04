@@ -74,7 +74,7 @@ class TestReconBudgetFloor:
 
     def test_floor_enforced_above_inner_budget(self, monkeypatch):
         """09-21 修正的回归守卫：内层(1200)+300 > floor_seed ⇒ 外层必须被顶到 1500，
-        杜绝"深度侦察 1200s 预算永远用不满"（实测 Burp 3048 条流量入池被 900s 外层掐断）。"""
+        杜绝"深度侦察 1200s 预算永远用不满"（实测代理侧 3048 条流量入池被 900s 外层掐断）。"""
         from vulnclaw.ai.v100 import orchestrator as _om
 
         monkeypatch.setattr(_om.settings, "recon_budget_floor_s", 480, raising=False)

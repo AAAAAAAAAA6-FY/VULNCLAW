@@ -14,10 +14,12 @@
 ⇒ **过期/片面的信息不报错，只让人做错决定。**
    所以需要一道**可自动发现**的门，而不是靠人记得去核对。
 
-本守卫覆盖三类问题：
+本守卫覆盖四类问题：
   ①废弃目录里仍存在**未标注的事实性断言**（最高危：会被当现状读）
   ②canonical MEMORY.md 规模失控（只增不减 ⇒ 无人敢信）
   ③canonical MEMORY.md 里的**已知过期项**被重新写回
+  ④事故档案未在 `docs/records/incidents/INDEX.md` 登记 / 索引死链
+    （2026-11-01 新增：实证 7 篇 nuclei/FP 事故档案长期未登记 ⇒ 没人读到 ⇒ 坑重犯）
 """
 
 from __future__ import annotations
@@ -29,6 +31,10 @@ ROOT = Path(__file__).resolve().parent.parent
 CANONICAL = ROOT / ".codebuddy" / "memory" / "MEMORY.md"
 #: 2026-10-16 目录已按用户要求删除；本守卫保留，用于防止它被重建后内容又被当事实读。
 DEPRECATED = ROOT / ".workbuddy" / "memory"
+
+#: 事故档案目录与索引（2026-11-01 新增登记守卫，见文件末尾 ④）。
+INCIDENTS_DIR = ROOT / "docs" / "records" / "incidents"
+INCIDENTS_INDEX = INCIDENTS_DIR / "INDEX.md"
 
 #: canonical MEMORY.md 的规模上限。
 #: 实测 2026-10-06 已达 65 KB / 993 行 —— 设计上它只该存"结论 + 判据"，
@@ -170,6 +176,15 @@ def test_canonical_memory_size_is_bounded():
         "  修法：把当日推理过程下沉到 `.codebuddy/memory/YYYY-MM-DD.md`，"
         "MEMORY.md 只留结论 + 判据 + 指向详情的链接。"
     )
+    # 2026-11-03 修：`MEMORY_MAX_LINES` 此前是**死常量**——声明了 1400 却从未参与
+    # 任何断言，唯一生效的闸只有字节数。死常量的坏处不是"少一道闸"，而是它让读代码
+    # 的人以为行数受控（字节上限对"短行很多"的文件并不敏感）。
+    assert lines <= MEMORY_MAX_LINES, (
+        f"canonical MEMORY.md 已到 {lines} 行（上限 {MEMORY_MAX_LINES} 行，"
+        f"{size / 1024:.0f}KB）。\n"
+        "  ⇒ 行数上限管的是**条数**：字节没超但条数爆炸时，同样没人读得完。\n"
+        "  修法：合并同型条目、把展开的复盘搬到 archive/。"
+    )
 
 
 # ============================================================
@@ -185,7 +200,6 @@ def test_known_stale_claims_are_not_reintroduced():
     会顺手引用"以前也遇到过 X"——而那个 X 可能已经被推翻。
     """
     text = _canonical_text()
-    low = text.lower()
 
     forbidden = {
         "semgrep": ("semgrep 在 python 3.14 无 wheel",
@@ -249,6 +263,148 @@ def test_stale_claim_registry_is_non_empty():
             f"KNOWN_STALE_CLAIMS[{key!r}] 的理由过短（{len(why)} 字符），"
             "应写清「实测什么 ⇒ 结论是什么 ⇒ 照旧结论会做错什么决定」"
         )
+
+
+def test_incident_records_are_registered_in_index():
+    """⛔ 每篇事故档案都必须在 `docs/records/incidents/INDEX.md` 登记。
+
+    为什么需要这条（2026-11-01 实测）：
+    `INDEX.md` 自己在正文里写着「新增事故记录请沿用 `YYYY-MM-DD-<slug>.md`
+    命名，**并在下表登记**」，但截至本轮，仓内 **2026-10-31 与 2026-11-01 的 7 篇
+    事故档案全部未登记**（`Select-String "2026-11-01|2026-10-31"` 零命中），
+    要靠人翻目录才发现 —— 而"翻目录"从来不会自动发生。
+
+    ⇒ 与 `MEMORY.md` 的 stale-claim 守卫同型：**没被登记的事故等于没发生过**。
+      后续 AI/人不会读到它，同类坑照原样再踩一次（本轮 nuclei 五连坑、
+      HostHeaderEngine 的 CDN 错误页 FP 都是这个模式）。
+    """
+    assert INCIDENTS_DIR.is_dir(), (
+        f"事故档案目录不存在：{INCIDENTS_DIR}\n"
+        "  ⇒ AGENTS.md 第一节：正式过程记录放 `docs/records/`。"
+    )
+    files = sorted(p.name for p in INCIDENTS_DIR.glob("*.md") if p.name != "INDEX.md")
+    # 反向对照：目录扫空了会让下面的「全部已登记」空过（守卫失明）。
+    assert len(files) >= 50, (
+        f"只扫到 {len(files)} 篇事故档案 —— 目录结构变动或 glob 失效，"
+        "本守卫会**空过**（比没有守卫更坏）。"
+    )
+    index_text = INCIDENTS_INDEX.read_text(encoding="utf-8")
+    unregistered = [n for n in files if n not in index_text]
+    assert not unregistered, (
+        f"有 {len(unregistered)} 篇事故档案未在 INDEX.md 登记：\n"
+        + "\n".join(f"  - docs/records/incidents/{n}" for n in unregistered)
+        + "\n\n⇒ INDEX.md 开头明文要求「新增事故记录…并在下表登记」。"
+        "\n   🔑 未登记 = 后续 AI 读不到 = 同类事故照原样重犯"
+        "（实证：7 篇 nuclei/FP 事故档案长期躺在目录里没人知道）。"
+        "\n   修法：在 INDEX.md「一、已归档事故」表末补一行"
+        "（日期 / 标题 / 原始位置 / 一句话结论 / 文件链接）。"
+    )
+
+
+def test_incident_index_has_no_dead_links():
+    """⛔ `INDEX.md` 的链接不得指向不存在的文件（改名后必须同步）。
+
+    反向失效：档案被改名/删除后，INDEX 里的行会变成"看起来有据可查、
+    实际点不开"的空指针 —— 比漏登记更难发现（读者以为存在）。
+    """
+    index_text = INCIDENTS_INDEX.read_text(encoding="utf-8")
+    dead: list[str] = []
+    for target in re.findall(r"\]\(([^)]+)\)", index_text):
+        if target.startswith("http") or target.startswith(".."):
+            continue  # 目录外引用（如 ../AD_ATTACK_PATH_DELIVERY_*.md）单独维护
+        path = (INCIDENTS_DIR / target.lstrip("./")).resolve()
+        if not path.is_file():
+            dead.append(target)
+    assert not dead, (
+        "INDEX.md 里存在死链（文件已改名或删除）：\n"
+        + "\n".join(f"  - {d}" for d in sorted(set(dead)))
+        + "\n\n⇒ 死链让「有据可查」变成空指针：读者以为档案在，实际点不开。"
+        "\n   修法：档案改名时同步改 INDEX 行；删除档案时同步删行。"
+    )
+
+
+def _index_table_faults(text: str) -> list[str]:
+    """找出 markdown 表格的结构性故障（粘连行 / 列数不一致）。
+
+    为什么要单独抽成函数：守卫本体必须能被打红。下面
+    `test_incident_index_has_no_merged_rows` 会拿合成文本喂它，
+    证明「真的有故障时它确实报」，而不是只看真实文件碰巧没故障。
+
+    判据必须是「数据行比表头宽」而不是「一行里出现两个日期」——
+    表格正文完全可能写出日期（`2026-11-02` 那行就写着
+    "2026-11-01 真实 FP 修完后用户质疑…"，结构正常但 dates==2）。
+    """
+    lines = text.splitlines()
+    faults: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if not line.startswith("|"):
+            i += 1
+            continue
+        header_no = i + 1
+        expected = line.count("|")
+        j = i + 1
+        while j < n and lines[j].startswith("|"):
+            pipes = lines[j].count("|")
+            if pipes != expected:
+                faults.append(
+                    f"  :{header_no} 表头 {expected} 个竖线，:{j + 1} 数据行 {pipes} 个"
+                    + ("（比表头宽 ⇒ 两行被粘成一行）" if pipes > expected else "（比表头窄 ⇒ 单元格缺失）")
+                )
+            j += 1
+        i = j
+    return faults
+
+
+def test_incident_index_has_no_merged_rows():
+    """⛔ `INDEX.md` 的表格不得有粘连行 / 缺格行（2026-11-04 实测）。
+
+    实测故障：「一、已归档事故」表里 `2026-11-02 response-origin-shared-fact-layer`
+    那行的行尾 ` |` 与下一行行首 `| ` 之间少了换行，两行被写成一行
+    （`pipes=12`、`dates=3`）。肉眼几乎看不出——因为前一行末尾与后一行开头
+    都是 `|`，读起来像多了一格，渲染出来的表格却把后一条事故整段塞进
+    「文件」列。
+
+    🔑 为什么这条要和「登记/死链」分开写：那两个守卫只看**链接字符串在不在**，
+    而粘连行里的链接**照样在**（被吞进合并的那一行）⇒ 两个守卫全绿，
+    但人读到的表格已经错位。
+    """
+    text = INCIDENTS_INDEX.read_text(encoding="utf-8")
+    tables = text.count("\n|")
+    # 反向对照：解析退化成 0 张表时，下面的「无故障」是**空过**，比没有守卫更坏。
+    assert tables >= 50, (
+        f"只解析到 {tables} 行表格 —— INDEX.md 结构变动或判据失效，"
+        "本守卫会空过。"
+    )
+    faults = _index_table_faults(text)
+    assert not faults, (
+        f"INDEX.md 表格结构故障 {len(faults)} 处：\n"
+        + "\n".join(faults)
+        + "\n\n⇒ 粘连行里的链接**照样存在**，所以「登记」「死链」两个守卫都不会报；"
+        "\n   但渲染出来的表格把两条事故挤进同一行，人读到的是错位的。"
+        "\n   修法：在行尾 ` |` 与下一行 `| ` 之间补一个换行（不要动任何字符内容）。"
+    )
+
+
+def test_merged_row_detector_has_teeth():
+    """负向对照：合成一段粘连表格，`_index_table_faults` 必须报出来。
+
+    没有这条，上面那个守卫只是「当前文件碰巧没故障」的陈述，
+    而不是「有故障时它会红」的证明——两者的差别就是装饰与守卫的差别。
+    """
+    merged = "| a | b |\n|---|---|\n| 1 | 2 || 3 | 4 |\n"
+    faults = _index_table_faults(merged)
+    assert faults, "粘连行（数据行 6 个竖线 vs 表头 4 个）没有被识别 ⇒ 守卫失明"
+
+    narrow = "| a | b | c |\n|---|---|---|\n| 1 | 2 |\n"
+    assert _index_table_faults(narrow), "缺格行没有被识别 ⇒ 守卫失明"
+
+    healthy = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n"
+    assert _index_table_faults(healthy) == [], (
+        "健康的表格被误报 ⇒ 守卫会把人逼成「改了源码让它闭嘴」，比没有守卫更坏"
+    )
 
 
 def test_canonical_memory_points_to_daily_logs():

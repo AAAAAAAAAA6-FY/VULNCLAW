@@ -274,7 +274,9 @@ async def test_deser_dotnet_baseline_error_echo_check():
     )
     assert f is not None, ".NET 基线错误页未判定（主动注入对比法对该端点恒落空）"
     assert "反序列化" in f["type"]
-    assert f["severity"] == "High"
+    # 2026-10-30（8791 R5c）：.NET BinaryFormatter 可直接 RCE ⇒ Critical
+    #（local_lab 8090 GT 对 /deser-dotnet 声明 min_severity=Critical）
+    assert f["severity"] == "Critical"
     assert "基线" in f["evidence"]
 
 

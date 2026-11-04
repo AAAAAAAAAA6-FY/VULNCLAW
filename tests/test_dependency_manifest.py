@@ -101,7 +101,7 @@ def _run_scan(routes, path):
             # session 必须与 scan 同一事件循环：async_get(session=None) 会回退到模块级
             # _SHARED_SESSION（绑定第一个 asyncio.run 的循环，循环关闭后复用静默失败）。
             import aiohttp
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
                 return await eng.scan(base + path, session=session)
 
         return asyncio.run(_go())

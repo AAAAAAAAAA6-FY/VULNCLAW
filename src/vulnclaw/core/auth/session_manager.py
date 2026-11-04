@@ -15,7 +15,6 @@
    （2026-10-12：原为「返回占位响应 `404, "", {}`」，因与目标真实 404 无法区分，
    会把我方请求失败当成状态差异，导致 IDOR 链路假阳性，已改为哨兵值）
 5. Cookie 文件损坏时自动修复（备份恢复）
-6. 🔧 修复 load_from_burp_plugin 中异步锁使用错误（改用 threading.Lock）
 """
 
 import asyncio
@@ -24,7 +23,6 @@ import json
 import os
 import time
 import re
-import threading  # 🔧 新增：用于同步方法的线程锁
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from yarl import URL  # 🔧 修复：aiohttp.CookieJar.update_cookies 的 response_url 必须是 yarl.URL
@@ -32,59 +30,32 @@ from yarl import URL  # 🔧 修复：aiohttp.CookieJar.update_cookies 的 respo
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import (  # noqa: E402
-    register_session, resolve_burp_cookies_path, _get_cookie_file_path,
-    encode_cookie_store, decode_cookie_store, _atomic_write_json,
+    COOKIE_DIR,
+    register_session,
 )
 
 
-
 # ============================================================
-# 桥代理历史 → 认证 Cookie 自动保鲜
+# Cookie 持久化文件枚举（2026-10-27）
 # ============================================================
-# 认证类 Cookie 白名单：只把这些键（而非全量分析 cookie）从 Burp 桥的
-# proxy_history.jsonl 增量同步到 burp_cookies.json，实现
-# "Burp 新抓登录态 → 扫描器 60s 重载自动带上"的闭环（无需 py 插件）。
-AUTH_COOKIE_KEYS = (
-    # —— 亚马逊系（历史兼容，audible/amazon 扫描继续生效）——
-    "session-id", "ubid-main", "at-main", "sess-at-main",
-    "session-token", "x-main", "csm-hit", "i18n-prefs", "lc-main",
-    # —— 通用认证键（跨目标）——
-    "session", "sessionid", "session_id", "sid", "sess", "token",
-    "access_token", "refresh_token", "auth", "auth_token", "authtoken",
-    "jwt", "id_token", "cas_session", "usid", "stable-id", "device",
-    "__Secure-claims", "__Secure-urs",
-)
+# Burp 集成移除后，不再有全局 `burp_cookies.json`（旧实现只读那一个文件）。
+# 现在的 Cookie 落盘形态是**每域一个文件**（`_get_cookie_file_path(domain)`）。
+# 后台重载因此改为枚举这些文件，语义仍是"外部改动可被拾取"。
+def _iter_cookie_store_files():
+    """枚举本项目 Cookie 目录下的每域 Cookie 文件（不含备份/加密附属文件）。"""
+    try:
+        return [f for f in COOKIE_DIR.glob("*.json")
+                if not f.name.endswith((".bak", ".enc", ".tmp"))]
+    except Exception:  # noqa: BLE001 - 枚举失败按"无文件"处理，调用方会安全返回
+        return []
 
 
-def _is_auth_cookie_key(key: str) -> bool:
-    """判定 cookie 键是否为认证类（白名单精确匹配 + 安全前缀/令牌后缀通配）。
-
-    精确命中白名单→ True；再按安全前缀（__Secure-/__Host- 必为认证类）与
-    常见令牌后缀（token/auth/session/jwt/credential/assertion）兜底，避免
-    目标站点登录态全被滤掉。广告/分析类（__cf_bm/_ga/…）由前缀规则天然排除。
-    """
-    if key in AUTH_COOKIE_KEYS:
-        return True
-    low = key.lower()
-    if low.startswith(("__secure-", "__host-")):
-        return low not in ("__cf_bm", "__cfduid", "_cfuvid")
-    for suf in ("token", "auth", "session", "sess", "jwt", "credential", "assertion", "login", "logged"):
-        if suf in low:
-            return True
-    return False
-
-
-_BRIDGE_DIR_ENV = os.environ.get("VULNCLAW_BRIDGE_DIR", "")
-
-
-def _bridge_proxy_history_path() -> str:
-    """定位 Burp 扩展桥的代理历史文件（与 vulnclaw/ai/burp.py 同源规则）。"""
-    if _BRIDGE_DIR_ENV:
-        return os.path.join(_BRIDGE_DIR_ENV, "proxy_history.jsonl")
-    # session_manager.py 位于 <root>/src/vulnclaw/core/auth/ → 项目根为上四级
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
-        os.path.dirname(os.path.abspath(__file__))))))
-    return os.path.join(root, "_runtime_cache", "burp_bridge", "proxy_history.jsonl")
+def _safe_mtime(path) -> float:
+    """取 mtime，失败返回 0（排序用，不抛）。"""
+    try:
+        return os.path.getmtime(path)
+    except Exception:  # noqa: BLE001
+        return 0.0
 
 
 # ============================================================
@@ -229,8 +200,6 @@ class SessionManager:
         self.cookie_manager = CookieManager()
         self._lock = asyncio.Lock()
         self._reload_lock = asyncio.Lock()
-        # 🔧 新增：用于同步方法（如 load_from_burp_plugin）的线程锁
-        self._file_lock = threading.Lock()
 
         self.stats: Dict[str, Dict[str, Any]] = {}
 
@@ -256,7 +225,7 @@ class SessionManager:
         self.refresh_handlers: Dict[str, callable] = {}
 
         # 2026-09-08: 60s -> settings.CONN_COOKIE_RELOAD_INTERVAL（默认 15s），
-        # 登录态自动保鲜更快生效（Burp 桥同步 -> 文件 -> 会话加载）。
+        # 登录态自动保鲜更快生效（cookie 文件 -> 会话加载）。
         self._cookie_reload_interval = int(
             settings.cookie_reload_interval or 15
         )
@@ -271,7 +240,7 @@ class SessionManager:
     def _ensure_loop_safe(self) -> None:
         """为同步入口补齐事件循环：aiohttp>=3.9 在构造 CookieJar/ClientSession 时要求
         存在 "running event loop"（asyncio.get_running_loop()）。脚本里同步调用
-        add_session / load_from_burp_plugin 会因此抛 RuntimeError。
+        add_session 会因此抛 RuntimeError。
 
         解法：先尝试 set_event_loop(new_event_loop())，再用 try...finally 手动
         `loop.run_until_complete(noop)` 进入一次 loop 运行态，之后 aiohttp 的
@@ -321,7 +290,7 @@ class SessionManager:
         # 会调用 asyncio.get_running_loop()，同步入口会抛 "no running event loop"。
         # 策略：若已在运行中 async 上下文内，直接构造；否则在一个 "临时 loop 上下文"
         # （loop.run_until_complete(协程)）里完成构造。这样同步脚本调用（例如
-        # load_from_burp_plugin → add_session）也能顺利完成，真正发起 request 时再
+        # 命令行直接 add_session）也能顺利完成，真正发起 request 时再
         # 由用户进入 asyncio.run(...) 即可。
         # ============================================================
         try:
@@ -411,121 +380,6 @@ class SessionManager:
 
         logger.info(f"👤 添加用户会话: {role}")
 
-    def _sync_bridge_auth_cookies_to_file(self) -> bool:
-        """增量扫描桥 proxy_history.jsonl → 合并认证 Cookie 回 burp_cookies.json。
-
-        用字节偏移记录已消费位置，只处理 AUTH_COOKIE_KEYS 白名单键，
-        避免把广告/分析类 Cookie 堆进文件。有新增才写盘（防止每 60s 空写）。
-        """
-        hist = _bridge_proxy_history_path()
-        if not os.path.exists(hist):
-            return False
-        try:
-            fsize = os.path.getsize(hist)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            return False
-
-        pos = getattr(self, "_bridge_stream_pos", 0)
-        if pos >= fsize:
-            return False  # 无新增行
-
-        found: Dict[str, Dict[str, str]] = {}
-        try:
-            with open(hist, "r", encoding="utf-8", errors="replace") as f:
-                f.seek(pos)
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                    except Exception:  # noqa: BLE001
-                        continue
-                    host = (ev.get("host") or "").split(":")[0].strip().lower()
-                    if not host or not _is_valid_cookie_domain(host):
-                        continue
-                    ch = ev.get("request_headers") or {}
-                    ck = ch.get("Cookie") or ch.get("cookie")
-                    if not ck:
-                        continue
-                    for kv in ck.split(";"):
-                        kv = kv.strip()
-                        if not kv or "=" not in kv:
-                            continue
-                        k, _, v = kv.partition("=")
-                        k, v = k.strip(), v.strip()
-                        if _is_auth_cookie_key(k) and v:
-                            found.setdefault(host, {})[k] = v  # 后行覆盖 = 取最近值
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"桥历史读取异常: {e}")
-            return False
-
-        # 推进偏移（无论有无变更，已读行不重复消费）
-        self._bridge_stream_pos = fsize
-        # 同步到目标专属 Cookie 文件（权威落点）：使下一轮/读取方立即拿到最新认证态。
-        # 见 docs/records/incidents/2026-09-24-cookie-reload-source.md —— 此前只依赖 legacy ~/burp_cookies.json，桥里已更新的凭证在下一轮又退回去（reload 源收口）。
-        try:
-            for _d, _creds in found.items():
-                if _d in ("_meta",):
-                    continue
-                _pf = _get_cookie_file_path(_d)
-                _existing: Dict[str, str] = {}
-                if _pf.exists():
-                    try:
-                        with open(_pf, "r", encoding="utf-8") as _f:
-                            _existing = decode_cookie_store(json.load(_f)) or {}
-                    except Exception:  # noqa: BLE001
-                        _existing = {}
-                _existing.update(_creds)
-                _atomic_write_json(_pf, encode_cookie_store(_existing))
-        except Exception as _e:  # noqa: BLE001
-            logger.debug(f"per-domain cookie 同步失败（非致命）: {_e}")
-        if not found:
-            return False
-
-        cookie_file = resolve_burp_cookies_path()
-        # 只做合并增强：文件缺失或损坏时跳过（不播种、不覆盖损坏文件），
-        # 保持 _reload_cookies_from_file 既有"缺失/损坏 → False + 备份恢复"语义。
-        if not os.path.exists(cookie_file):
-            return False
-        try:
-            with open(cookie_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if not isinstance(data, dict):
-                return False
-        except Exception:  # noqa: BLE001
-            logger.debug("Cookie 文件损坏，桥同步跳过（交给主流程备份恢复）")
-            return False
-
-        changed = False
-        for domain, creds in found.items():
-            if domain in ("_meta",):
-                continue
-            cur = data.get(domain) or {}
-            # 仅当确有变更才写，避免 60s 空写盘
-            if any(cur.get(k) != v for k, v in creds.items()):
-                cur.update(creds)
-                data[domain] = cur
-                changed = True
-
-        if not changed:
-            return False
-
-        data["_meta"] = {
-            "last_update": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "source": "session_manager bridge 增量同步",
-        }
-        try:
-            tmp = cookie_file + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=1)
-            os.replace(tmp, cookie_file)
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"桥认证 Cookie 写盘失败: {e}")
-            return False
-        logger.info(f"🔄 桥增量同步: {len(found)} 个域新增/更新认证 Cookie")
-        return True
-
     # ============================================================
     # 后台 Cookie 重载
     # ============================================================
@@ -533,16 +387,13 @@ class SessionManager:
         if not self._enabled_reload:
             return False
 
-        # 🔧 自动保鲜：先把桥代理历史里新增的认证 Cookie 合并回 Cookie 文件，
-        # 使下方 mtime diff 自然触发更新（无需 Burp py 插件）。
-        try:
-            self._sync_bridge_auth_cookies_to_file()
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"桥认证 Cookie 同步异常（不阻断）: {e}")
-
-        cookie_file = resolve_burp_cookies_path()
-        if not os.path.exists(cookie_file):
+        # 2026-10-27：Burp 移除后不再有全局 `burp_cookies.json`（原实现读它）。
+        # 改为扫描本项目自己的**每域 Cookie 文件**，语义保持"外部改动可被拾取"：
+        # 取改动最晚的一个文件做 mtime 水位，再逐文件把域合并进 cookie_map。
+        _files = sorted(_iter_cookie_store_files(), key=lambda f: _safe_mtime(f), reverse=True)
+        if not _files:
             return False
+        cookie_file = _files[0]
 
         try:
             mtime = os.path.getmtime(cookie_file)
@@ -580,8 +431,8 @@ class SessionManager:
             for domain, creds in all_cookies.items():
                 if not isinstance(creds, dict):
                     continue
-                # `_meta` 等以 `_` 开头的键是 cookie 文件**自身的元数据**（由
-                # `_sync_bridge_auth_cookies_to_file` 写入），不是域名 —— 静默跳过。
+                # `_meta` 等以 `_` 开头的键是 cookie 文件**自身的元数据**，
+                # 不是域名 —— 静默跳过。
                 # 修因：原实现把它当域名判无效，每 15s 刷一条"纯 TLD"告警（噪声）。
                 if str(domain).startswith("_"):
                     continue
@@ -641,7 +492,7 @@ class SessionManager:
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
-                # 同步入口（如命令行直接调用 load_from_burp_plugin）没有现成事件循环，
+                # 同步入口（如命令行直接调用 add_session）没有现成事件循环，
                 # 调用 asyncio.create_task 会炸 "no running event loop"。
                 # 此处不致命：记录提示并跳过后台重载启动，待真正进入 async 主流程后再启动即可。
                 logger.debug("ℹ️ 无运行中的事件循环，已跳过启动后台 Cookie 重载")
@@ -900,137 +751,6 @@ class SessionManager:
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 audit_suppressed()
         logger.info("🔒 所有会话已关闭")
-
-    # ============================================================
-    # load_from_burp_plugin（修复：使用线程锁替代异步锁）
-    # ============================================================
-    def load_from_burp_plugin(self, file_path: str = None, target_domain: str = None) -> int:
-        if file_path is None:
-            file_path = resolve_burp_cookies_path()
-
-        if not os.path.exists(file_path):
-            logger.warning(f"⚠️ Burp 插件文件不存在: {file_path}")
-            return 0
-
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-
-            if not isinstance(data, dict):
-                logger.warning("⚠️ Burp 插件文件格式错误（期望字典）")
-                return 0
-
-            # ============================================================
-            # 🔧 域名解析修复：Burp 插件导出的 key 可能是 URL / 主机名混合格式，
-            # 不再依赖已移除的 raw_host 属性，统一用
-            #   urllib.parse.urlparse(domain).hostname
-            # 做解析兜底：解析成功则用 hostname，失败则视为纯域名。
-            # ============================================================
-            def _normalize_host(key: str) -> Optional[str]:
-                raw = (key or "").strip()
-                if not raw:
-                    return None
-                # 若是 URL，交给 urlparse 抽 hostname；否则 raw 本身就是 host
-                if raw.startswith("http://") or raw.startswith("https://") or "://" in raw:
-                    parsed = urlparse(raw)
-                    return (parsed.hostname or "").lower() or None
-                return raw.lstrip('.').lower() or None
-
-            if target_domain:
-                clean_target_raw = _normalize_host(target_domain) or target_domain.lower().lstrip('.')
-                if clean_target_raw.startswith('www.'):
-                    clean_target_raw = clean_target_raw[4:]
-                clean_target = clean_target_raw
-
-                if '.' not in clean_target:
-                    logger.warning(f"⚠️ 目标域名 '{clean_target}' 不包含点，跳过过滤以防止误匹配")
-                else:
-                    filtered_data = {}
-                    for domain, creds in data.items():
-                        host = _normalize_host(domain)
-                        if not host:
-                            continue
-                        clean_domain = host[4:] if host.startswith('www.') else host
-                        # 保留原有的两层匹配逻辑：先域名/子域名命中，再防祖先级域越权匹配
-                        if clean_domain == clean_target or clean_domain.endswith('.' + clean_target):
-                            if clean_domain == clean_target or (
-                                clean_domain.endswith('.' + clean_target)
-                                and '.' not in clean_domain[:-len(clean_target) - 1]
-                            ):
-                                # 有效性校验也用规范化后的 host（原逻辑不变）
-                                if _is_valid_cookie_domain(clean_domain):
-                                    filtered_data[clean_domain] = creds
-                    data = filtered_data
-                    logger.info(f"🔒 按目标域名 '{clean_target}' 过滤后，保留 {len(data)} 个域名的凭证")
-
-            # 🔧 使用线程锁保护共享数据修改（同步方法使用 threading.Lock 正确）
-            with self._file_lock:
-                valid_count = 0
-                for domain, creds in data.items():
-                    if not isinstance(creds, dict):
-                        continue
-
-                    # 🔧 再次规范化为 hostname：
-                    #   - 去掉 raw_host 依赖后，domain 可能仍是 URL 形式或带前导点
-                    #   - 提取到真实 hostname 再做校验/写入，避免 Cookie 键里出现 https:// 前缀
-                    norm_host = _normalize_host(domain) or domain
-                    if not _is_valid_cookie_domain(norm_host):
-                        logger.warning(f"⚠️ 跳过无效 Cookie 域名: '{domain}'（纯 TLD）")
-                        continue
-
-                    cookies = {}
-                    tokens = {}
-                    for key, value in creds.items():
-                        key_lower = key.lower()
-                        if key_lower in ['authorization', 'x-api-key', 'x-auth-token', 'api-key']:
-                            tokens[key] = value
-                        else:
-                            cookies[key] = value
-
-                    # 🔧 确保使用同步版本 add_cookies_sync（此方法本身为同步 def）
-                    if cookies:
-                        self.cookie_manager.add_cookies_sync(norm_host, cookies)
-                        valid_count += 1
-                    # 见 docs/records/incidents/2026-09-21-cookie-only-no-role-registered.md ——
-                    #   原实现**只有 `tokens` 非空才 `add_session` 注册角色** ⇒ 纯 Cookie 凭证
-                    #   （Burp 导出的绝大多数就是纯 Cookie）只写进 cookie_manager、`self.sessions`
-                    #   始终为空 ⇒ `get_roles()` 返回 `[]` ⇒ IDOR-双会话差分线整条跳过
-                    #   （实测 3 个域名凭证加载成功、却一条越权检测都没跑）。故**只要有 Cookie
-                    #   或 Token 就注册角色**（角色名 `burp_<host>`）。
-                    if cookies or tokens:
-                        safe_domain = norm_host.replace('.', '_')[:30] or "unknown"
-                        role_name = f"burp_{safe_domain}"
-                        self.add_session(
-                            role=role_name,
-                            cookie_dict=cookies or None,
-                            token_dict=tokens or None,
-                            domain=norm_host
-                        )
-                        logger.info(f"👥 已注册角色 {role_name}（cookies={len(cookies)} tokens={len(tokens)}）")
-                        # 见 docs/records/incidents/2026-09-22-auth-material-archived.md ——
-                        #   认证素材薄弱时**必须显式告警**：此前静默继续，用户无从得知"本轮实为
-                        #   匿名/壳级扫描"（实测 pornbox 只剩 `boxsessid` 1 键 ⇒ 所有引擎都打在
-                        #   3496B 兜底壳上：零检出 + 误报；只有 15 键完整 Cookie 才 302 拿真页）。
-                        if len(cookies) < 3 and not tokens:
-                            logger.warning(
-                                "🔐 [认证态] %s 仅 %d 个 Cookie（<3）⇒ 极可能是**未登录/兜底壳**态，"
-                                "认证类引擎（IDOR / 越权 / 业务逻辑）与依赖真实页面的引擎结果不可信。"
-                                "恢复办法：用 Burp 内置浏览器登录目标并浏览几个页面（桥会记录完整 Cookie），"
-                                "或写 `_runtime_cache/cookies/<域>.json`。",
-                                norm_host, len(cookies),
-                            )
-
-                logger.info(f"✅ 从 Burp 插件加载了 {valid_count} 个域名的凭证（已过滤无效域名）")
-                self.start_background_reload()
-                return valid_count
-
-        except json.JSONDecodeError as e:
-            logger.error(f"❌ 解析 Burp 插件文件失败: {e}")
-            return 0
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            logger.error(f"❌ 加载 Burp 插件文件失败: {e}")
-            return 0
-
 
 # ============================================================
 # 会话健康检查

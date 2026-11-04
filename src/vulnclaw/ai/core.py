@@ -146,7 +146,7 @@ class TokenBudget:
         row = table.get(model or "") or table.get("*") or {}
         try:
             return (float(row.get("in", _default_in)), float(row.get("out", _default_out)))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 价格表脏数据回退默认费率，调用方只取数值
             return (_default_in, _default_out)
 
     def __init__(self, max_total_tokens: int = 5000000, max_rounds: int = 999999):
@@ -427,6 +427,31 @@ def get_remote_agents() -> List[Dict[str, Any]]:
     return _get_remote_agents()
 
 
+class ReasoningTruncated(RuntimeError):
+    """推理模型（如 glm-5.3-flash / glm-5.3-flashx）把 max_tokens 全用在思考上，
+    导致 `content` 为空、`finish_reason='length'`。
+
+    2026-11-02 实测依据（智谱 open.bigmodel.cn，同一 prompt 换 max_tokens 档位）：
+        max_tokens=10  → content='' finish=length reasoning_tokens=9
+        max_tokens=64  → content='' finish=length reasoning_tokens=59
+        max_tokens=128 → content='' finish=length reasoning_tokens=125
+        max_tokens=200 → content='' finish=length reasoning_tokens=195
+        max_tokens=300 → content='YES' OK（但 500 档又空了）
+        max_tokens=2048→ 稳定 OK
+    即：**思考与正文共享同一 max_tokens 预算，且思考长度随机波动**（同一问题 500 档
+    用了 497、900 档用了 575）⇒ 不存在"给够某固定值就安全"的档位。
+
+    为什么单独一个异常类型而不是继续抛 `ValueError("模型返回空内容")`：
+      ① 两者**归因完全不同** —— 推理截断是"预算不够，放大就能拿到答案"，
+         真·空回复是"模型没产出"。混在一起会让调用方无法选择正确处置。
+      ② 项目里 93 处调用点大量使用小 max_tokens（`prompt_registry.py` 的 10/64/128/200、
+         `cve_ingest.py:64`、`attack_graph.py:128`）⇒ 从 glm-4-flash 换成推理模型后，
+         那些点会**全数抛异常**、表现成"AI 完全没反应"。
+      ③ 由 `_call_model_once` 识别本异常后用**放大后的 max_tokens 重试一次**，
+         成本只落在真正需要的点上（而不是把所有调用点的预算无条件翻倍）。
+    """
+
+
 class LLMClient:
     _blocked_models = set()
     _last_rate_limit_time = 0
@@ -523,6 +548,25 @@ class LLMClient:
         本方法，改用 `_breaker_group`。
         """
         mn = model_name.lower()
+        # 2026-11-02：**先按「模型实际在哪个 provider 的清单里」判定**，再做名称兜底。
+        #
+        # 为什么必须加这一层（实测事故）：阿里 dashscope 平台上同时托管了
+        # `deepseek-v4.1-flash` / `glm-5.3` / `kimi-k3` 等第三方模型（阿里代售）。
+        # 旧实现只看名称前缀：`deepseek` → siliconflow、`glm` → zhipu、
+        # `kimi` → 无规则归 zhipu ⇒ 这些**明明配在 aliyun 下**的模型会被静默路由到
+        # 别的 base_url，表现为 404/401，而错误信息只会说「模型不可用」，
+        # 完全看不出是路由错了（典型的「声明≠接线」变体）。
+        #
+        # 判定顺序：
+        #   ① 显式清单：AI_MODEL_CONFIGS[provider].models 里出现了本模型 ⇒ 归该 provider
+        #      （这是**唯一权威**：用户把它配在哪里，就走哪里）
+        #   ② 名称前缀兜底（保持既有行为，避免破坏未声明 models 的旧配置）
+        #   ③ 未知归 zhipu（默认部署就是智谱）
+        # 注意：`models` 键是可选的；没有声明的 provider 走 ②。
+        _declared = self._declared_provider_for(model_name)
+        if _declared:
+            return _declared
+
         # 2026-10-21：先认「带斜杠的 vendor/model」。旧实现只看子串，
         # 而 z-ai/glm-5.3-flash 含 "glm" ⇒ 被错路由到智谱 base_url（实测 404/429）。
         # 只有已配置 openrouter 才归它；否则继续走下面的知名厂商规则。
@@ -532,9 +576,65 @@ class LLMClient:
             return "zhipu"
         if "qwen" in mn or "tongyi" in mn:
             return "aliyun"
+        if "kimi" in mn or "moonshot" in mn or "minimax" in mn:
+            # 2026-11-02：kimi/minimax 在阿里平台是 `aliyun` 代售；若用户把它们
+            # 配在 openrouter 下，上面 ① 已先命中。这里兜底归 aliyun（本仓当前唯一
+            # 真实可用的第三方托管点），而不是旧行为的「未知归 zhipu」。
+            return "aliyun"
         if "deepseek" in mn:
             return "siliconflow"
         return "zhipu"
+
+    def _declared_provider_for(self, model_name: str) -> Optional[str]:
+        """按 `AI_MODEL_CONFIGS` 里显式声明的 `models` 清单反查 provider。
+
+        2026-11-02 新增（见 `_get_model_provider` 的事故说明）。
+        配置形如：
+
+            AI_MODEL_CONFIGS={
+              "zhipu":  {"api_key": "...", "base_url": "...", "models": ["glm-4-flash"]},
+              "aliyun": {"api_key": "...", "base_url": "...", "models": ["qwen3.8-flash", "deepseek-v4.1-flash"]}
+            }
+
+        匹配**不区分大小写**且允许 provider 用精确名或前缀（`glm-5.3` 命中
+        `models: ["glm-5.3"]`）。没有任何 provider 声明该模型 ⇒ 返回 None（调用方走名称兜底）。
+
+        为什么这层必须存在：同一模型名可以在**不同 provider** 下提供（`deepseek-*` 既能走
+        siliconflow 也能走 aliyun 代售），只看名字无法判定。让配置说话是唯一可靠口径。
+        """
+        cfgs = self.model_configs or {}
+        if not isinstance(cfgs, dict):
+            return None
+        want = str(model_name or "").strip().lower()
+        if not want:
+            return None
+        for provider, cfg in cfgs.items():
+            if not isinstance(cfg, dict):
+                continue
+            declared = cfg.get("models") or cfg.get("model_ids") or []
+            # ⚠️ 2026-11-02 实测：`settings.ai_model_configs` 的类型是
+            # `Dict[str, Dict[str, str]]`（`config/settings.py:272`，全部 value 都被
+            # 强制成 **str**）⇒ 我在 .env 里写的 `"models": [...]` 会被 Pydantic 拒绝
+            # （ValidationError: Input should be a valid string），只能写成
+            # `"models": "[\\"a\\", \\"b\\"]"` 这个 JSON **字符串**。
+            # ⇒ 这里必须把字符串形式的 JSON 解析回 list，否则清单永远匹配不上、
+            # `_declared_provider_for` 恒返回 None、路由退化回名称前缀（等于没修）。
+            if isinstance(declared, str):
+                _s = declared.strip()
+                if _s.startswith("["):
+                    try:
+                        declared = json.loads(_s)
+                    except Exception:  # noqa: BLE001 - 解析失败就当单模型名处理
+                        declared = [m.strip().strip('"').strip("'")
+                                    for m in _s.strip("[]").split(",") if m.strip()]
+                else:
+                    declared = [declared]
+            if not isinstance(declared, (list, tuple)):
+                continue
+            for item in declared:
+                if str(item or "").strip().lower() == want:
+                    return provider
+        return None
 
     def _breaker_group(self, model_name: str) -> str:
         """熔断器分组键：把 provider 解析失败**隔离**到模型名自身。
@@ -775,7 +875,7 @@ class LLMClient:
                         continue
                 try:
                     attempted = True  # 真正发起一次请求（区别于被熔断跳过）
-                    result = await self._call_model_once(
+                    result = await self._call_model_with_reasoning_retry(
                         model=model,
                         prompt=processed_prompt,
                         system=final_system,
@@ -928,6 +1028,59 @@ class LLMClient:
             )
         raise RuntimeError(f"所有模型调用均失败: {last_error}")
 
+    # 推理截断后放大 max_tokens 的上限（2026-11-02）。
+    # 依据：智谱 glm-5.3-flash/flashx 实测在 max_tokens=2048 时稳定产出正文；
+    # 思考 token 长度会随机波动（同一问题 500 档用 497、900 档用 575），
+    # 故重试目标取 2048（而非"原值 ×4"这种可能仍不够的算法）。
+    _reasoning_retry_cap = 2048
+
+    async def _call_model_with_reasoning_retry(
+        self,
+        model: str,
+        prompt: str,
+        system: str,
+        temperature: float,
+        max_tokens: int,
+        usage_site: Optional[str] = None,
+    ) -> str:
+        """在 `_call_model_once` 之上加一层「推理模型放大重试」。
+
+        2026-11-02 为什么需要（实测依据，智谱 open.bigmodel.cn）：
+          glm-5.3-flash / glm-5.3-flashx 是**推理模型**，会先吐 `reasoning_content`
+          再吐 `content`，两者**共享同一个 max_tokens 预算**：
+            max_tokens=10   → content=''  finish=length  reasoning_tokens=9
+            max_tokens=64   → content=''  finish=length  reasoning_tokens=59
+            max_tokens=128  → content=''  finish=length  reasoning_tokens=125
+            max_tokens=200  → content=''  finish=length  reasoning_tokens=195
+            max_tokens=300  → content='YES'  （但同问题 500 档又空了）
+            max_tokens=2048 → 稳定 OK
+          ⇒ **思考长度随机波动，不存在"给够某固定值就安全"的档位**。
+          项目里 93 处调用点使用 10/64/128/200/300（`prompt_registry.py` 的 10、
+          `cve_ingest.py:64`、`attack_graph.py:128` …）⇒ 换用推理模型后那些点会
+          **全数抛 `ValueError("模型返回空内容")`**，表现成「AI 完全没反应」。
+
+        为什么不预先放大所有调用点的 max_tokens：会让 93 处调用的 token 成本
+        无条件翻倍（推理 token 计入 completion_tokens，实测成本约正文的 2 倍）。
+        只在**确实被思考吃空**时才放大，成本只落在需要的点上。
+
+        为什么不改调用点的 max_tokens 而是加这一层：调用点语义是"我要多长的答案"，
+        不该被迫理解"推理模型还要额外预算"；把它收敛到唯一入口，93 处不用动。
+        """
+        try:
+            return await self._call_model_once(
+                model=model, prompt=prompt, system=system,
+                temperature=temperature, max_tokens=max_tokens, usage_site=usage_site,
+            )
+        except ReasoningTruncated as exc:
+            _retry = max(int(max_tokens) * 4, self._reasoning_retry_cap)
+            logger.warning(
+                f"🔁 推理模型 {model} 思考耗尽 max_tokens={max_tokens} ⇒ 放大到 {_retry} 重试一次（{exc}）"
+            )
+            return await self._call_model_once(
+                model=model, prompt=prompt, system=system,
+                temperature=temperature, max_tokens=_retry, usage_site=usage_site,
+            )
+
     async def _call_model_once(
         self,
         model: str,
@@ -974,6 +1127,21 @@ class LLMClient:
                 "stream": False,
             }
 
+            # 2026-11-02：部分模型拒绝任意 temperature（实测阿里代售的 kimi-k3）：
+            #   `<400> InternalError.Algo.InvalidParameter: Parameter 'temperature'=0.1
+            #    is not supported for kimi-k3 model.`
+            # ⇒ 这些模型只接受固定值（通常 1.0）。若不处理，该模型 100% 400，
+            # 且错误信息只出现在日志里，上层看到的是「接口错误」，会误判成 provider 故障、
+            # 进而把**健康**的 aliyun 熔断（同 2026-10-05「拒答把 provider 熔断」同型）。
+            # 处理：按模型名归一化 temperature —— 清单式显式声明，不做模糊猜测。
+            _fixed_temp_models = ("kimi-k3", "kimi/kimi-k3", "kimi-k2.5", "kimi-k2.6",
+                                  "kimi-k2.7-code", "kimi-k2.8-preview")
+            if any(mm in str(model).lower() for mm in _fixed_temp_models):
+                if float(payload.get("temperature") or 0) != 1.0:
+                    logger.debug(
+                        f"🌡️ 模型 {model} 只接受 temperature=1.0（请求值 {payload['temperature']}）⇒ 已归一化")
+                    payload["temperature"] = 1.0
+
             # 修复：model_configs 的键是 provider 名（zhipu/aliyun/siliconflow），
             # 不是模型名。必须通过 _get_model_provider 反查 provider，再取配置。
             provider = self._get_model_provider(model)
@@ -1011,6 +1179,9 @@ class LLMClient:
                     logger.info(f"⏳ 全局限流冷却中，等待 {wait:.1f}s...")
                     await asyncio.sleep(wait)
 
+            # 2026-11-02：推理模型放大重试由外层 `_call_model_with_reasoning_retry`
+            # 负责（见该方法 docstring）。这里保持单次调用语义不变 ——
+            # 不在此改 `async with` 结构，避免把既有的限流/402/黑名单分支重排。
             try:
                 logger.debug(f"⏳ AI 调用 {model} (max_tokens={max_tokens})")
                 async with session.post(
@@ -1072,14 +1243,54 @@ class LLMClient:
                     if 'choices' not in data or not data['choices']:
                         raise ValueError("API 返回空 choices")
 
-                    content = data['choices'][0]['message']['content']
-                    finish_reason = data['choices'][0].get('finish_reason', '')
+                    _choice = data['choices'][0]
+                    _msg = _choice.get('message') or {}
+                    content = _msg.get('content')
+                    reasoning = _msg.get('reasoning_content') or _msg.get('reasoning') or ""
+                    finish_reason = _choice.get('finish_reason', '')
 
                     if finish_reason == 'content_filter':
                         logger.warning(f"⚠️ 模型 {model} 因内容审核拦截返回空")
                         raise ValueError("内容审核拦截")
 
-                    if not content or not content.strip():
+                    # ============================================================
+                    # 2026-11-02 推理模型（glm-5.3-flash / glm-5.3-flashx）实测适配
+                    # ============================================================
+                    # 实测数据（智谱 open.bigmodel.cn，同一个 prompt 换 max_tokens 档位）：
+                    #   max_tokens=10/64/128/200 → content='' + finish_reason='length'
+                    #     思考 token 恰好吃满上限（reason_tok=9/59/125/195）
+                    #   max_tokens=300 → content='YES' OK（但 max_tokens=500 时又空了）
+                    #   max_tokens=2048 → 稳定 OK
+                    # ⇒ 两个必须处理的问题：
+                    #   ① **思考 token 与正文共享 max_tokens**，且思考长度随机波动
+                    #      （同一问题 500 档用了 497、900 档用了 575）⇒ 不存在"给够某固定值就
+                    #      安全"的档位。项目里 93 处调用点大量用 10/64/128/200/300
+                    #      （`prompt_registry.py` 的 max_tokens=10、`cve_ingest.py:64`、
+                    #      `attack_graph.py:128` …）⇒ 旧实现会在这些点上**全数抛
+                    #      `ValueError("模型返回空内容")`**，表现成"AI 完全没反应"。
+                    #   ② `completion_tokens` 含 reasoning_tokens ⇒ 成本约是正文的 2 倍，
+                    #      预算记账必须按真实 token 算，否则 budget 低估。
+                    # 处理策略（防御性，不改任何调用点的 max_tokens）：
+                    #   · 只被 max_tokens 截断且**思考有内容** ⇒ 视作"推理模型思考耗尽预算"，
+                    #     抛专用异常 `ReasoningTruncated`（带标记），由外层用**放大后的
+                    #     max_tokens 重试一次**；绝不静默把思考当答案返回。
+                    #   · 思考为空且正文为空 ⇒ 仍是老语义（真·空回复，抛 ValueError）。
+                    #   · 有正文但 finish_reason='length' ⇒ 正常返回（截断是调用方预期内的）。
+                    # 为什么不一上来就放大 max_tokens：那会让 93 处调用点的 token 成本
+                    # 全面翻倍。只在"确实是被思考吃空"时才放大重试，成本只落在需要的点上。
+                    if (not content or not str(content).strip()) and finish_reason == 'length' \
+                            and str(reasoning).strip():
+                        _rt = ((data.get('usage') or {}).get('completion_tokens_details') or {}).get(
+                            'reasoning_tokens')
+                        logger.warning(
+                            f"🧠 模型 {model} 思考耗尽 max_tokens（reasoning_tokens={_rt}, "
+                            f"max_tokens={max_tokens}）⇒ 需放大重试，而非判空失败")
+                        raise ReasoningTruncated(
+                            f"reasoning exhausted max_tokens={max_tokens} "
+                            f"(reasoning_tokens={_rt}) finish_reason=length"
+                        )
+
+                    if not content or not str(content).strip():
                         logger.warning(f"⚠️ 模型 {model} 返回空内容 (finish_reason: {finish_reason})")
                         raise ValueError("模型返回空内容")
 
@@ -1898,18 +2109,7 @@ class AgentRuleEngine:
         返回工具优先级（数字越小优先级越高）
         """
         priority_map = {
-            "fetch_burp_issues": 1,
-            "fetch_burp_history": 1,
-            "classify_burp_traffic": 1,
-            "fetch_burp_extension": 1,
-            "scan_with_burp": 2,
-            "burp_intruder": 2,
-            "burp_repeater": 2,
-            "burp_collaborator": 2,
-            "burp_sequencer": 3,
-            "burp_turbo_intruder": 3,
             "send_payload": 3,
-            "burp_plugin_data": 4,
             "mutate_payload": 4,
             "exec_command": 5,
             "read_file": 5,
@@ -1973,12 +2173,6 @@ class AgentRuleEngine:
     # 前置依赖规则
     # ============================================================
     DEPENDENCY_MAP = {
-        "burp_intruder": ["fetch_burp_issues"],
-        "burp_repeater": ["fetch_burp_issues"],
-        "burp_collaborator": ["fetch_burp_issues"],
-        "burp_sequencer": ["fetch_burp_issues"],
-        "burp_turbo_intruder": ["fetch_burp_issues"],
-        "burp_plugin_data": ["fetch_burp_issues"],
         "send_payload": [],
     }
 
@@ -1995,13 +2189,8 @@ class AgentRuleEngine:
     # ============================================================
     # 结果降级规则
     # ============================================================
-    FALLBACK_MAP = {
-        "burp_intruder": "ffuf",   # 原指向 send_payload（不存在的工具名）→ 改指真实可执行的模糊测试工具
-        "burp_repeater": "curl",   # 原指向 send_payload → 改指真实可执行的原始请求重放（Repeater 等价物）
-        "burp_collaborator": None,
-        "burp_sequencer": None,
-        "burp_turbo_intruder": "burp_intruder",
-    }
+    # 原兜底条目随对应工具一并移除；表结构保留，便于日后新增。
+    FALLBACK_MAP: Dict[str, Optional[str]] = {}
 
     def get_fallback(self, tool_name: str) -> Optional[str]:
         return self.FALLBACK_MAP.get(tool_name)
@@ -2053,7 +2242,7 @@ class AgentRuleEngine:
                         "url": url,
                         "reason": f"响应长度异常变化 {normal_len} -> {current_len}（变化 {diff_ratio:.1%}）",
                         "confidence": "中",
-                        "suggested_action": "建议使用 Burp Repeater 对比差异，可能指示注入或越权"
+                        "suggested_action": "建议手动重放该请求并对比响应差异，可能指示注入或越权"
                     })
 
             if elapsed > 5:
@@ -2611,7 +2800,7 @@ __all__ += ['get_memory']
 AI 线索引擎 - 增强版
 功能：
 1. 从扫描响应中自动生成高价值可疑线索（状态码、时间、WAF、参数、支付、IDOR等）
-2. 结合上下文（技术栈、Burp数据、已有漏洞）使用AI进行深度分析，生成详细测试指南
+2. 结合上下文（技术栈、已有漏洞）使用AI进行深度分析，生成详细测试指南
 3. 过滤"一眼假"线索（基于规则预判），减少假阳性
 4. 支持人工审核清单导出（JSON/HTML）
 5. 🆕 集成0day越权字段检测（调用 context.find_anomalous_fields）
@@ -2844,8 +3033,6 @@ class ClueGenerator:
             "【上下文信息】\n"
             "目标技术栈: {tech_stack}\n"
             "目标域名: {target}\n"
-            "Burp发现漏洞数: {burp_issue_count}\n"
-            "历史流量数量: {burp_history_count}\n"
             "已有漏洞: {known_vulns}\n"
             "浏览器探索攻击面: {browser_surfaces}\n"
             "\n"
@@ -2865,8 +3052,6 @@ class ClueGenerator:
             priority=clue.get('priority'),
             tech_stack=context.get('tech_stack', []),
             target=context.get('target'),
-            burp_issue_count=context.get('burp_issue_count', 0),
-            burp_history_count=context.get('burp_history_count', 0),
             known_vulns=json.dumps(context.get('known_vulns', [])[:3],
                                    ensure_ascii=False, default=str),
             browser_surfaces=context.get('browser_attack_surfaces', []),
@@ -2995,8 +3180,6 @@ class ClueEngine:
         return {
             "target": target,
             "tech_stack": getattr(self.context, 'tech_stack', []),
-            "burp_issue_count": len(getattr(self.context, 'burp_issues', [])),
-            "burp_history_count": len(getattr(self.context, 'burp_history', [])),
             "known_vulns": getattr(self.context, 'verified_vulns', []),
             "browser_attack_surfaces": getattr(self.context, 'browser_attack_surfaces', []),
         }

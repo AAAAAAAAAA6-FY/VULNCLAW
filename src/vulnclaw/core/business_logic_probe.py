@@ -177,7 +177,7 @@ def judge_probe_outcome(probe: BoundaryProbe, status: int, body: str,
             out.verdict = "rejected"
             out.reason = "越界值 %s 被正确拒绝（error=%s）" % (
                 probe.label, sig.error_code or "-")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - 边界探针判定失败记 debug，按无结论处理
         logger.debug("boundary probe judge failed: %s", exc)
         out.verdict = "inconclusive"
         out.reason = "判定异常: %s" % type(exc).__name__
@@ -214,7 +214,7 @@ async def run_boundary_probes(
     }
     try:
         from vulnclaw.core.scanner import safe_request
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - [default_val] safe_request 异常写入 summary 供复核
         out["summary"] = "safe_request 不可用: %s" % exc
         return out
 
@@ -247,7 +247,7 @@ async def run_boundary_probes(
                 out["rejected"] += 1
             else:
                 out["inconclusive"] += 1
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 边界探针单参数失败记 debug，继续其余参数
             logger.debug("boundary probe %s=%r failed: %s", probe.param, probe.value, exc)
             out["inconclusive"] += 1
 

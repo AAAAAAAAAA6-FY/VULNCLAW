@@ -111,7 +111,7 @@ def global_scan_engines():
         def should_skip(self, *a, **k):
             return (False, "")
 
-    orch = object.__new__(V100Orchestrator)  # 绕开 __init__（不连 Burp / 不建会话）
+    orch = object.__new__(V100Orchestrator)  # 绕开 __init__（不做环境检查 / 不建会话）
     orch.target = "http://127.0.0.1:9/"
     orch._recon_brief = {
         "status": 200, "tech_stack": ["PHP"], "url_params": ["id", "page"],

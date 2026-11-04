@@ -272,7 +272,7 @@ def test_r1_never_changes_verdict_or_confidence(monkeypatch, caplog):
     phase_b, _ = _run_verify(monkeypatch, caplog, _empty_payload_vuln())
     assert _summary(caplog) == (confirmed_a, total_a), "教训命中不得改变 confirmed 计数"
     fb = phase_b.findings[0]
-    for key in ("ai_verdict", "confidence", "severity", "votes", "burp_verified"):
+    for key in ("ai_verdict", "confidence", "severity", "votes", "cross_tool_confirmed"):
         assert fb.get(key) == fa.get(key), f"{key}: {fa.get(key)} -> {fb.get(key)}"
     assert "lesson_fp_hint" not in fb, fb
     assert fa["confidence"] in ("高", "中（差分级疑似，待人工复核）"), fa

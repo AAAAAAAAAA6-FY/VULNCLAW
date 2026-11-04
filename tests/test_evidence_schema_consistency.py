@@ -88,9 +88,9 @@ CASES = {
         "type": "XSS", "url": "https://t/a", "parameter": "q",
         "evidence": "", "verification_method": "browser_execution",
     },
-    "burp_verified": {
+    "cross_tool_confirmed": {
         "type": "SQLi", "url": "https://t/a", "parameter": "id",
-        "evidence": "", "burp_verified": True,
+        "evidence": "", "cross_tool_confirmed": True,
     },
 }
 
@@ -108,7 +108,7 @@ SNAPSHOT = {
     "blind_repro_confirmed": (True, True, "reproduced"),
     "method_oob_callback": (True, True, "oob_confirmed"),
     "method_browser_execution": (False, False, "verified"),
-    "burp_verified": (True, False, "verified"),
+    "cross_tool_confirmed": (True, False, "verified"),
 }
 
 #: 已确认的"已验证方向"分歧（G.verified 与 schema.status∈{verified,reproduced,oob_confirmed} 不一致）

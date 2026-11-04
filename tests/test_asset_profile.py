@@ -130,7 +130,6 @@ class _StubOrch:
             "tech_stack": [],
             "url_params": ["id"],
             "forms": [],
-            "burp_params": [],
             "apis": ["/api/user"],
             "js_endpoints": ["/ajax/endpoint"],
             "crawled_endpoints": [{"url": "http://t/list?x=1", "params": ["q"]}],

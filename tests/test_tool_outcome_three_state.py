@@ -36,13 +36,13 @@ def test_zero_rc_empty_output_is_empty_not_ok():
 
 
 def test_whitelisted_stdin_tools_tolerate_empty():
-    for name in ("interactsh-client", "mitmdump", "burp"):
+    for name in ("interactsh-client", "mitmdump"):
         assert classify_tool_outcome(0, "", "", name) == _TOOL_OUTCOME_OK, name
 
 
 def test_whitelist_matches_declared_constant():
     assert _EMPTY_OUTPUT_OK_TOOLS == frozenset(
-        {"interactsh-client", "mitmdump", "burp"}
+        {"interactsh-client", "mitmdump"}
     )
 
 

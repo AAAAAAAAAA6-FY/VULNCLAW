@@ -200,25 +200,36 @@ def _purge_src_pycache_before_layout_checks():
     if not SRC_PKG.is_dir():
         yield
         return
+    # 2026-10-26：清理范围从 src/ 扩到 scripts/ —— scripts/benchmark.py 被
+    # test_scan_exit_hang 等测试 import ⇒ 产生 scripts/__pycache__（gitignore 内
+    # 运行时产物），test_no_pycache_in_root_or_scripts 断言的是仓库面 ⇒ 顺序敏感
+    # （先跑 import 类测试再跑 layout ⇒ 红）。实测踩到（全量回归 3 failed 之一）。
+    _pycache_roots = [SRC_PKG, ROOT / "scripts"]
     removed = 0
-    for pycache in SRC_PKG.rglob("__pycache__"):
-        try:
-            shutil.rmtree(pycache, ignore_errors=True)
-            removed += 1
-        except (Exception, SystemExit):  # SystemExit：IDE safe-delete 钩子会抛，Exception 接不住  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            pass
-    for pyc in SRC_PKG.rglob("*.pyc"):
-        try:
-            pyc.unlink()
-        except (Exception, SystemExit):  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            pass
+    for _root in _pycache_roots:
+        if not _root.is_dir():
+            continue
+        for pycache in _root.rglob("__pycache__"):
+            try:
+                shutil.rmtree(pycache, ignore_errors=True)
+                removed += 1
+            except (Exception, SystemExit):  # SystemExit：IDE safe-delete 钩子会抛，Exception 接不住  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                pass
+        for pyc in _root.rglob("*.pyc"):
+            try:
+                pyc.unlink()
+            except (Exception, SystemExit):  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                pass
     yield
     # 用例跑完后再清一次，避免下个会话继续被上一次的 pyc 污染。
-    for pycache in SRC_PKG.rglob("__pycache__"):
-        try:
-            shutil.rmtree(pycache, ignore_errors=True)
-        except (Exception, SystemExit):  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            pass
+    for _root in _pycache_roots:
+        if not _root.is_dir():
+            continue
+        for pycache in _root.rglob("__pycache__"):
+            try:
+                shutil.rmtree(pycache, ignore_errors=True)
+            except (Exception, SystemExit):  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                pass
 
 
 # ==================== runtime 守卫（2026-10-19 补回 4 条丢失用例）====================

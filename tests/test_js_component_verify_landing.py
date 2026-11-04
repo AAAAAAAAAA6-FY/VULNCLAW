@@ -21,11 +21,21 @@ import asyncio
 
 import pytest
 
-try:
-    from vulnclaw.ai.v100.orchestrator_stream import StreamVerifyMixin
-    from vulnclaw.ai.v100.phases import phases_verify as pv
-except (ImportError, AttributeError) as exc:  # pragma: no cover - 环境缺依赖
-    pytest.skip(f"verify 相关模块无法导入: {exc}", allow_module_level=True)
+# ⚠️ 2026-10-28 修正：本文件曾用 `try/except ImportError -> pytest.skip(...)`
+# 包住下面两个 import。那个写法把**接口漂移**静默吞成了"跳过"：
+#   `vulnclaw.ai.v100.orchestrator_stream` 后来被重构掉了，两个静态方法搬到
+#   `vulnclaw.ai.v100.orchestrator`（`_finding_verify_key` / `_classify_finding_verdict`），
+#   而本文件仍在 import 旧模块 ⇒ 每轮都 `0 collected`（EXIT=5），
+#   **看起来"没红"，实际一条断言都没跑**。
+# 这正是本仓库最危险的"守卫假绿"：skip 比失败更糟 —— 失败会有人修，skip 不会。
+# 现在改为**硬导入**：接口再漂就当场 ImportError。
+from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+from vulnclaw.ai.v100.phases import phases_verify as pv
+
+
+# 这两个方法已从 `orchestrator_stream.StreamVerifyMixin` 搬到
+# `orchestrator.V100Orchestrator`，保留同名引用以便下方断言路径不变。
+StreamVerifyMixin = V100Orchestrator
 
 import vulnclaw.engines.logic_leak_engines_2 as engine_mod
 from vulnclaw.engines.logic_leak_engines_2 import JsLibraryCveEngine

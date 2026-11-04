@@ -23,13 +23,13 @@ def _reset():
     U.reset_http_budget()
     try:
         settings.http_max_requests_per_target = 0
-    except Exception:
+    except Exception:  # noqa: BLE001 - [best_effort] 测试替身关闭失败无关断言
         pass
     yield
     U.reset_http_budget()
     try:
         settings.http_max_requests_per_target = 0
-    except Exception:
+    except Exception:  # noqa: BLE001 - [best_effort] 测试替身关闭失败无关断言
         pass
 
 

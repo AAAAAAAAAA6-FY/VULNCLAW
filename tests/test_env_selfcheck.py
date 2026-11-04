@@ -592,7 +592,7 @@ def test_httpx_degrade_flag_declared_global():
 # 契约 6：任务级开关不得常驻 .env（2026-10-06 残留事故）
 # ============================================================
 #: 这些开关**代码默认值全是 True**，而 .env 曾把它们设成 0
-#:（注释写着「2026-09-24 burp-led: skip lanes」= 单次任务的临时设置）
+#:（注释写着「2026-09-24 某次单任务: skip lanes」= 单次任务的临时设置）
 #: ⇒ 之后每次扫描都在静默漏检，且报告上看不出任何差别。
 TASK_SCOPED_SWITCHES = {
     "enable_subdomain_enum": "ENABLE_SUBDOMAIN_ENUM",

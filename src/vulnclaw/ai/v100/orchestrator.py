@@ -24,7 +24,6 @@ from vulnclaw.core.auth.session_manager import get_session_manager
 # 2026-10-24 阶段1建账本：落地/报告边界打点（ledger_emit 永不 raise，零控制流影响）
 from vulnclaw.core.task_ledger import ledger_emit
 from vulnclaw.ai.core import get_llm_client, get_memory
-from vulnclaw.ai.burp import get_burp_controller, get_burp_client
 from .rate_limiter import get_rate_limiter
 from .batch_processor import BatchProcessor
 from .local_filter import get_local_filter
@@ -231,11 +230,6 @@ class V100Orchestrator(FindingEvidenceMixin):
         self.batch_processor = None
         self.local_filter = None
         self.task_queue = None
-        self.burp = get_burp_controller()
-        self.burp_client = get_burp_client()
-        self.burp_available = False
-        self._burp_cookies = {}
-        self._burp_tokens = {}
         self._collaborator_domain = None
         self.balancer = get_balancer()
         self._model_to_provider = {}
@@ -311,7 +305,6 @@ class V100Orchestrator(FindingEvidenceMixin):
         self._stream_errors = 0
         self._recon_brief: Dict = {}
         self._processed_params: set = set()
-        self._burp_params: set = set()
         # E4: 早停——参数已确认高危/严重漏洞则跳过剩余引擎（减少无效调用）
         self._confirmed_params: set = set()
         self._confirmed_categories: Dict = {}
@@ -381,8 +374,6 @@ class V100Orchestrator(FindingEvidenceMixin):
             if _b > 0:
                 self._phase_budgets[_n] = _b
         self._direct_findings = 0
-        self._burp_findings = 0
-        self._burp_scan_task = None  # 步骤3：并行 Burp 扫描任务句柄
         self._browser_passive_task = None  # 浏览器被动爬虫后台任务
         self._nuclei_findings = 0
         self._idor_findings = 0
@@ -407,7 +398,6 @@ class V100Orchestrator(FindingEvidenceMixin):
         self._enable_smuggling = True
         self._enable_http2_ws = True
         bind_phase_methods(self)
-        self._check_burp_sync()
         self._init_multi_role()
         logger.info("=" * 70)
         logger.info("🧠 v100 终极版 (5模型自动负载均衡 + 智能调速)")
@@ -416,7 +406,6 @@ class V100Orchestrator(FindingEvidenceMixin):
         logger.info(f"   用户设定初始QPS: {initial_qps or '自动'}")
         logger.info(f"   引擎: {len(self.engines)} 个")
         logger.info(f"   AI模型池: {self._model_pool} ({len(self._model_pool)} 个，{'启用' if self._ai_enabled else '纯引擎模式'})")
-        logger.info(f"   Burp: {'✅ 可用' if self.burp_available else '❌ 不可用'}")
         logger.info("   并发上限: 40 任务, 8 QPS（保护模式）")
         logger.info("=" * 70)
 
@@ -594,39 +583,11 @@ class V100Orchestrator(FindingEvidenceMixin):
                 self._force_gc()
         return result
 
-    def _check_burp_sync(self):
-        if not self.burp_client:
-            self.burp_available = False
-            logger.warning("⚠️ Burp 客户端未初始化")
-            return
-
-        try:
-            try:
-                loop = asyncio.get_running_loop()
-                if loop.is_running():
-                    self.burp_available = True
-                    logger.info("🔌 Burp 将在首次 API 调用时自动检测")
-                    return
-            except RuntimeError:
-                audit_suppressed()
-
-            # P3-12：run_sync 安全包装（在事件循环内被调用时不再抛 RuntimeError）
-            from vulnclaw.core.utils import run_sync as _run_sync_burp
-            self.burp_available = _run_sync_burp(self.burp_client.get_status())
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            logger.warning(f"⚠️ Burp 连接检测异常: {e}")
-            self.burp_available = False
-
-        if self.burp_available:
-            logger.info("🔌 Burp 连接成功")
-        else:
-            logger.info("ℹ️ Burp 不可用，将使用浏览器被动爬虫采集流量")
-
     async def _run_browser_passive(self):
         """后台被动爬虫：启动 Playwright 浏览器 → 爬取目标 → 流量回注 LiveIntake。
 
-        Burp 不在时自动运行，将页面请求/响应对注入引擎管线做被动分析。
-        注意：不使用 settings.proxy（可能是未启动的 Burp 地址），浏览器直连目标。
+        浏览器被动爬虫：将页面请求/响应对注入引擎管线做被动分析。
+        注意：不使用 settings.proxy（可能是未启动的外部代理地址），浏览器直连目标。
         """
         try:
             from vulnclaw.core.browser_ai_agent import BrowserAIAgent, passive_pairs_to_intake
@@ -1059,12 +1020,6 @@ class V100Orchestrator(FindingEvidenceMixin):
                     logger.info(f"👥 多角色会话已装载 {_roles_loaded} 个（cookies 目录 @role 文件）")
             except Exception:  # noqa: BLE001 - 多角色装载失败不得阻断既有单会话流程
                 audit_suppressed()
-            if self.burp_available:
-                target_domain = urlparse(self.target).netloc
-                count = session_mgr.load_from_burp_plugin(target_domain=target_domain)
-                if count > 0:
-                    logger.info(f"👤 从Burp加载了 {count} 个角色的凭证")
-                    return
             from vulnclaw.core.auth.browser_cookie import get_browser_cookies
             domain = urlparse(self.target).netloc
             cookies = get_browser_cookies(domain)
@@ -1081,7 +1036,7 @@ class V100Orchestrator(FindingEvidenceMixin):
         """从 `cookies/{domain}@{role}.json` 装载多角色会话（P0-②）。
 
         与 `core/auth/instruction_auth.py::_save_cookie` 的落盘布局严格对齐：
-          `{domain}.json`         → 主账号（由既有浏览器/Burp 分支处理，本方法**跳过**）
+          `{domain}.json`         → 主账号（由既有浏览器分支处理，本方法**跳过**）
           `{domain}@{role}.json`  → 第 2..N 个角色（本方法装载）
 
         返回新装载的角色数（目录里没有匹配文件 ⇒ 0，调用方据此保持既有单会话语义）。
@@ -1408,7 +1363,7 @@ class V100Orchestrator(FindingEvidenceMixin):
         """C4-C10 三档分级：confirm / likely / suspicious。
 
         严格低误报优先，规则保持可解释：
-        1) 硬实锤（exploited / burp_verified / cross_confirmed / OOB 回调）或
+        1) 硬实锤（exploited / cross_confirmed / OOB 回调）或
            高置信(高/high/>=90)且 ai_verdict=真实漏洞  -> confirm；
         2) ai_verdict=真实漏洞 且置信中等（中/medium）  -> likely（需人工复核，概率较高）；
         3) 其余（待人工复核 / 已跳过 / 预算已满 / 低优先级 / 非漏洞 / low）-> suspicious。
@@ -1417,7 +1372,6 @@ class V100Orchestrator(FindingEvidenceMixin):
             return finding["verdict"]
         if (
             finding.get("exploited")
-            or finding.get("burp_verified")
             or finding.get("cross_confirmed")
             or finding.get("oob_confirmed")
             or finding.get("collaborator_callback")
@@ -1449,7 +1403,7 @@ class V100Orchestrator(FindingEvidenceMixin):
         2026-09-20 收口：约 50 处 finding 构造直接把 ``build_attack_url(...)`` 的结果写进
         ``url``（web_engines / net_engines / input_engines / framework_zero_day_engines /
         web_advanced_engines / deserialization …），下游拿它再注入一次就叠成
-        ``?login_email=*?login_email=*``：既进报告与 Burp 候选，又可能触发客户端解析失败
+        ``?login_email=*?login_email=*``：既进报告与扫描候选，又可能触发客户端解析失败
         而被误当"服务端错误回显"。逐引擎改造约 50 处易漏，故在入库口单点收口。
         载荷仍保留在 ``payload``/``parameter``（复现命令由 ``build_reproduction`` 重建），不丢信息。
         """
@@ -2114,12 +2068,28 @@ class V100Orchestrator(FindingEvidenceMixin):
     # （V100Orchestrator 已继承之），避免两份实现分叉（2026-09-24 修复）。
 
     async def _run_extras_block(self) -> None:
-        """SH17.1：extras 阶段主体（与 Burp 并行，收尾合并）。"""
-        # 步骤3：并行提交 Burp 扫描（与下面各全局扫描同时进行，收尾前合并结果）
-        self._burp_scan_task = asyncio.create_task(self._run_burp_scan())
+        """SH17.1：extras 阶段主体（与浏览器被动流并行，收尾合并）。
 
-        if self._collaborator_domain:
-            await self._check_collaborator_callback()
+        2026-10-30 hard_lab(8090) 归因：声明线/元规则线挪到社区线（Nuclei）之前——
+        实测 scan4 社区线 Nuclei 240s 超时 + 验证器冷却重试把 900s 阶段预算吃光，
+        wait_for 中断时声明线尚未开跑 ⇒ 存储XSS/二次注入/DOMXSS/业务逻辑整轮零检出。
+        声明线开销极小（32 候选 ≈4s）却承载 4 类 GT 检出，必须最先跑。
+        """
+
+        # 声明驱动产线（2026-09-10）：声明集覆盖老引擎够不到的注入位置
+        # （原位于社区线之后；2026-10-30 前移，理由见 docstring）
+        if settings.vulnspec_line_enabled:
+            try:
+                await self._run_vulnspec_line()
+            except Exception:  # noqa: BLE001 - 声明线异常不阻断 extras
+                audit_suppressed()
+
+        # 元orphic 不变量产线（ID 越权候选为只读，零副作用）（同步前移）
+        if settings.metamorphic_line_enabled:
+            try:
+                await self._run_metamorphic_line()
+            except Exception:  # noqa: BLE001
+                audit_suppressed()
 
         if self._enable_idor:
             # 实测教训（rest.vulnweb.com 首扫）：_scan_idor 内部任一计划线缺失
@@ -2150,19 +2120,8 @@ class V100Orchestrator(FindingEvidenceMixin):
             except Exception:  # noqa: BLE001 - 序列线异常不阻断 extras
                 audit_suppressed()
 
-        # 声明驱动产线（2026-09-10）：声明集覆盖老引擎够不到的注入位置
-        if settings.vulnspec_line_enabled:
-            try:
-                await self._run_vulnspec_line()
-            except Exception:  # noqa: BLE001 - 声明线异常不阻断 extras
-                audit_suppressed()
-
-        # 元orphic 不变量产线（ID 越权候选为只读，零副作用）
-        if settings.metamorphic_line_enabled:
-            try:
-                await self._run_metamorphic_line()
-            except Exception:  # noqa: BLE001
-                audit_suppressed()
+        # 2026-10-30 hard_lab(8090) 归因：声明线/元规则线已前移至本函数开头
+        # （社区线 Nuclei 240s 超时吃光阶段预算时声明线将整轮零跑），此处不再重复执行。
 
         # 2026-10-20 方案 A：这里原有五条**专项通道**直调（_run_business_logic_scan /
         # _run_api_version_scan / _run_smuggling_scan / _run_http2_ws_scan /
@@ -2175,14 +2134,6 @@ class V100Orchestrator(FindingEvidenceMixin):
         # 原 _enable_* 开关改为**目标级纳入开关**：由 phases_taskgen 读取，决定是否把这些
         # 引擎排进 global 池（见 phases_taskgen._append_special_channel_engines）。
 
-        # 步骤3：等待并行 Burp 扫描完成并合并其结果
-        if self._burp_scan_task is not None:
-            try:
-                await self._burp_scan_task
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-                logger.warning(f"⚠️ Burp 扫描任务异常: {e}")
-            finally:
-                self._burp_scan_task = None
         if self._browser_passive_task is not None and not self._browser_passive_task.done():
             try:
                 await self._browser_passive_task
@@ -2203,7 +2154,6 @@ class V100Orchestrator(FindingEvidenceMixin):
             from vulnclaw.core.utils import _atomic_write_json
             metrics_dir = Path(str(RUNTIME_DIR)) / "metrics"
             metrics_dir.mkdir(parents=True, exist_ok=True)
-            from vulnclaw.core_modules.metrics import get_metrics
             metrics = {
                 "target": self.target,
                 "scan_duration_s": round(_t.time() - self._start_time, 2),
@@ -2213,7 +2163,6 @@ class V100Orchestrator(FindingEvidenceMixin):
                 "engine_metrics": self._engine_metrics,
                 "phase_timings": self._phase_timings,
                 "model_stats": self._model_stats,
-                "burp_probe": get_metrics().burp_probe_stats(),
             }
             _atomic_write_json(metrics_dir / f"metrics_{_t.strftime('%Y%m%d_%H%M%S')}.json", metrics)
             logger.info(
@@ -2304,7 +2253,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             if balancer is not None:
                 try:
                     stats = dict(balancer.get_stats() or {})
-                except Exception:
+                except Exception:  # noqa: BLE001 - [default_val] 指标不可读时置空表，不中断扫描
                     stats = {}
             if not stats:
                 # 拿不到健康快照 => 不做任何判定，保持原行为（fail-safe）
@@ -2318,7 +2267,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                 cooldown_remaining = max(
                     float(v.get("cooldown_remaining") or 0.0) for v in down.values()
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001 - [default_val] 冷却剩余不可读时置 0
                 cooldown_remaining = 0.0
             if cooldown_remaining <= 0.0:
                 # 全挂但都不在冷却窗口（异常态）=> 不判定
@@ -2327,7 +2276,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             # 模型级熔断：只要还有 CLOSED 熔断器，就认为仍有模型可用
             try:
                 breakers = dict(get_provider_failover().get_status() or {})
-            except Exception:
+            except Exception:  # noqa: BLE001 - [default_val] 熔断器状态不可读时置空
                 breakers = {}
             if breakers and any(str(b.get("state")) == "CLOSED" for b in breakers.values()):
                 return False
@@ -2372,7 +2321,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                         "affected_findings": int(affected),
                     },
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001 - [best_effort] 降级事件打点失败不得影响降级决策本身
                 pass
 
             # 让 verify 内部走既有确定性降级链：_llm_degraded=True 会命中
@@ -2385,7 +2334,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                     self.rate_limiter = get_rate_limiter(
                         getattr(self, "initial_qps", None) or 3
                     )
-                except Exception:
+                except Exception:  # noqa: BLE001 - [best_effort] 限流器重建失败时仍标记降级，不中断
                     pass
             self._llm_degraded = lambda: True
 
@@ -2402,7 +2351,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             self._verify_cross_batch = _ai_unavailable_batch_stub
             self._ask_ai = _ai_unavailable_ask_stub
             return True
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 可用性判定异常只记 debug，保持原行为不误熔断
             logger.debug(f"[AI 熔断] 可用性判定异常，保持原行为: {exc}")
             return False
 
@@ -2493,7 +2442,7 @@ class V100Orchestrator(FindingEvidenceMixin):
     async def _feed_live_intake(self) -> None:
         """SP15.3 D4.2: recon 采集端点 -> 实时补测任务入队（开关默认关, 零行为回归）。
 
-        仅喂 crawler 采集结果（crawled_endpoints）；浏览器流/Burp 流由各自
+        仅喂 crawler 采集结果（crawled_endpoints）；浏览器被动流由各自
         写入点回注（后续增强）。评分不达标/重复注入面由 LiveIntake 内部滤除。
         """
         try:
@@ -2582,7 +2531,7 @@ class V100Orchestrator(FindingEvidenceMixin):
         "chain_router",     # 跨引擎攻击链路由
         "react_deep_dive",  # ReAct 深挖
         "agent_coordinator",# 多智能体协调器（可选）
-        "extras",           # Burp/IDOR/默认凭证/业务逻辑/... 补充扫描
+        "extras",           # IDOR/默认凭证/业务逻辑/... 补充扫描
         "verify",           # 验证 + 报告前收尾
         "report",           # 报告生成
     ]
@@ -2859,7 +2808,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             _pool_now = list(getattr(self, "_model_pool", []) or [])
             if _pool_now:
                 logger.info(
-                    "🔔 [AI 验证] 已启用: %d 个模型 - %s｜verify 将执行 粗筛→多模型投票→技术验证→Burp 双源",
+                    "🔔 [AI 验证] 已启用: %d 个模型 - %s｜verify 将执行 粗筛→多模型投票→技术验证",
                     len(_pool_now), ", ".join(_pool_now[:4] + (["..."] if len(_pool_now) > 4 else []))
                 )
             else:
@@ -2912,7 +2861,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             self._seed_resume_state()
 
             self._browser_passive_task = None
-            if not self.burp_available and not settings.no_passive:
+            if not settings.no_passive:
                 self._browser_passive_task = asyncio.create_task(self._run_browser_passive())
 
             self.balancer.init_clients(self.rate_limiter)
@@ -3016,6 +2965,15 @@ class V100Orchestrator(FindingEvidenceMixin):
                 #（SSRF->内网探测/Redis 未授权，文件上传/LFI->RCE 链）。
                 await self._record_coord_timing("chain_router", _ran_chain,
                     self._run_phase_timeboxed("chain_router", self._run_chain_router()))
+                # 2026-10-27 接线：`ai/v100/correlate.py` 的 AI 语义关联层自 2026-09-16
+                # 写完起**从未被生产调用过**（src 内除自身定义与 __all__ 外零引用，
+                # 只有 tests/test_correlate.py 直接调它 —— 单元测试恰好绕过了
+                # “生产入口有没有接线”这个唯一重要的问题）。死分支守卫
+                # tests/test_chain_no_dead_branch.py 已把它钉住。
+                # 口径（保守，与 chain_planner 同）：correlate 产出的是**推理聚合**
+                #（`verdict="likely"`、`chain_of` 溯源），不是执行证据 ⇒
+                # 一律走待复核台账，**绝不** `_add_finding` 计入已验证漏洞。
+                await self._run_phase_timeboxed("ai_correlate", self._run_ai_correlate())
 
             async with self._stage("react_deep_dive") as _ran_react:
                 # S1: ReActAgent 深挖阶段（插桩点：_generate_tasks 之后、全局扫描之前）。

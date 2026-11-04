@@ -11,7 +11,7 @@ cases:
     url: http://127.0.0.1:8080/orders?id=1001
     param: id
     parsed_query: "id=1001"
-    normal_resp: [200, '{"order_id":1001}', {}]
+    normal_resp: [200, '{"order_id":1001,"email":"alice@example.com","phone":"13800138001"}', {}]
     responses: {}
     evidence_contains: "发现 ID 参数 id=1001，建议进行越权测试"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/orders' --data-urlencode 'id=1001' → 期望命中「IDOR候选参数」"
@@ -32,7 +32,7 @@ cases:
     url: http://127.0.0.1:8080/profile?user_id=42
     param: user_id
     parsed_query: "user_id=42"
-    normal_resp: [200, '{"user":1}', {}]
+    normal_resp: [200, '{"user":1,"email":"bob@example.com","phone":"13800138002"}', {}]
     responses: {}
     evidence_contains: "发现 ID 参数 user_id=42，建议进行越权测试"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/profile' --data-urlencode 'user_id=42' → 期望命中「IDOR候选参数」"
@@ -43,7 +43,7 @@ cases:
     url: http://127.0.0.1:8080/account?account_id=100
     param: account_id
     parsed_query: "account_id=100"
-    normal_resp: [200, '{"acct":1}', {}]
+    normal_resp: [200, '{"acct":1,"email":"carol@example.com","phone":"13800138003"}', {}]
     responses: {}
     evidence_contains: "发现 ID 参数 account_id=100，建议进行越权测试"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/account' --data-urlencode 'account_id=100' → 期望命中「IDOR候选参数」"
@@ -54,7 +54,7 @@ cases:
     url: http://127.0.0.1:8080/orders/invoice
     param: order_id
     parsed_query: "order_id=9001"
-    normal_resp: [200, '{"order_id":9001}', {}]
+    normal_resp: [200, '{"order_id":9001,"email":"grace@example.com","phone":"13800138007"}', {}]
     responses: {}
     evidence_contains: "发现 ID 参数 order_id=9001，建议进行越权测试"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/orders/invoice' --data-urlencode 'order_id=9001' → 期望命中「IDOR候选参数」"
@@ -65,7 +65,7 @@ cases:
     url: http://127.0.0.1:8080/documents
     param: doc
     parsed_query: "doc=9f8c0a12-1a2b-3c4d-5e6f-7a8b9c0d1e2f"
-    normal_resp: [200, '{"doc":1}', {}]
+    normal_resp: [200, '{"doc":1,"email":"dave@example.com","phone":"13800138004"}', {}]
     responses: {}
     evidence_contains: "发现 ID 参数 doc=9f8c0a12-1a2b-3c4d-5e6f-7a8b9c0d1e2f，建议进行越权测试"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/documents' --data-urlencode 'doc=9f8c0a12-1a2b-3c4d-5e6f-7a8b9c0d1e2f' → 期望命中「IDOR候选参数」"
@@ -76,7 +76,7 @@ cases:
     url: http://127.0.0.1:8080/billing
     param: invoice_id
     parsed_query: "invoice_id=7"
-    normal_resp: [200, '{"invoice":1}', {}]
+    normal_resp: [200, '{"invoice":1,"email":"erin@example.com","phone":"13800138005"}', {}]
     responses: {}
     evidence_contains: "发现 ID 参数 invoice_id=7，建议进行越权测试"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/billing' --data-urlencode 'invoice_id=7' → 期望命中「IDOR候选参数」"
@@ -87,12 +87,12 @@ cases:
     url: http://127.0.0.1:8080/crm
     param: customer_id
     parsed_query: "customer_id=55"
-    normal_resp: [200, '{"customer":1}', {}]
+    normal_resp: [200, '{"customer":1,"email":"frank@example.com","phone":"13800138006"}', {}]
     responses: {}
-
-  # ---------- 反例：非 ID 参数 / 非 ID 值 ----------
     evidence_contains: "发现 ID 参数 customer_id=55，建议进行越权测试"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/crm' --data-urlencode 'customer_id=55' → 期望命中「IDOR候选参数」"
+
+  # ---------- 反例：非 ID 参数 / 非 ID 值 ----------
   - id: sort_parameter
     method: check
     expect: negative

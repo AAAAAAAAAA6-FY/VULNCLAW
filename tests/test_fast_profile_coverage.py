@@ -32,6 +32,26 @@ REQUIRED_FOR_GT_COVERAGE = (
     "dependency_manifest",  # 20 个依赖清单文件
     "business_logic",       # /api/order、/api/coupon
     "business_probe",       # 同上（业务不变量探针）
+    # 2026-10-30：poc_meta_lab(8791) 归因表第③层——这 8 族在 8791 有 GT 端点
+    # （/api/el /api/xpath /api/host /api/log(jndi) /api/graphql /api/dotnet /api/rfi /api/ssi），
+    # 但都不在 P0 ⇒ fast 档结构性检不出。全部已在 PRIORITY_P1（p1 契约测试继续锁）。
+    "el_injection",         # /api/tpl?tpl=（SSTI/EL 求值 7*7→49）
+    "xpath_injection",      # /api/xpath?expr=
+    "host_header",          # /api/host（X-Forwarded-Host 回显）
+    "log4shell",            # /api/log（${jndi:...}）
+    "graphql",              # /api/graphql（__schema 内省）
+    "dotnet_deserialization", # /api/dotnet（AAEAAAD ViewState）
+    "rfi",                  # /api/rfi?url=
+    "ssi_injection",        # /api/ssi
+    # 2026-10-30：hard_lab(8091) 归因——/admin/default（Basic 401→admin:admin）
+    # 需要 weak_credential 引擎，但它只登记在 PRIORITY_P1 ⇒ fast 档
+    # `任务零派发`（phases_taskgen 白名单裁剪）。已入 FAST_COVERAGE_ENGINES。
+    "weak_credential",      # /admin/default（默认凭据）
+    # 2026-10-30：hard_lab(8090) 归因——3 族 FN 全部同根因（引擎只登记 P1，
+    # fast 档白名单裁剪 ⇒ 参数级+目标级池双双零派发）：
+    "spring_actuator",      # /actuator/env（propertySources JSON 泄露，min_sev=Medium）
+    "source_code_leak",     # /.git/config（GIT_CONFIG_RE 命中，min_sev=High）
+    "shiro_rememberme",     # /shiro/app（rememberMe Cookie 探针，min_sev=Medium）
 )
 
 

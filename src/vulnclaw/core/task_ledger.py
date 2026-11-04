@@ -69,7 +69,7 @@ def ledger_emit(event: str, task_id: Any, **fields: Any) -> None:
         with _lock:
             with open(LEDGER_PATH, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
-    except Exception:
+    except Exception:  # noqa: BLE001 - 账本模块契约：打点永不 raise（目录只读/磁盘满时静默跳过）
         # 一次失败后禁用本轮剩余 emit（目录只读/磁盘满等场景），并吞掉异常
         _disabled = True
 
@@ -109,5 +109,5 @@ def ledger_tool_degraded(tool: str, capability: str, fallback: str,
                     tool=str(tool or ""), capability=str(capability or ""),
                     fallback=str(fallback or ""), **fields,
                     detail=detail)
-    except Exception:
+    except Exception:  # noqa: BLE001 - [best_effort] 账本打点永不 raise（模块契约）
         pass

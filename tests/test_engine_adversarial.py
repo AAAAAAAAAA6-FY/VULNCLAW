@@ -212,7 +212,12 @@ async def test_sqli_no_fp_on_waf_block_page(adv_base, session):
     t0 = time.monotonic()
     result = await eng.check(f"{adv_base}/adv/waf?id=x", "id", _normal(), "id=x", session)
     assert result is None, f"SQLi 引擎在 WAF 拦截页误报: {result}"
-    _assert_bounded("/adv/waf", 12)
+    # 2026-10-26 预算更新（12→20）：safe_request 的 no_retry kwarg 撞车修复后，
+    # SQLi 的 WAF 绕过链与动态重构腿**第一次真正发请求**（修前 base.py 调用点
+    # TypeError 秒失败 ⇒ 这 4~6 条腿从未执行过，18 次中的后 6 次是新增的真实
+    # 检测腿，全部一次命中、封禁页不重试 ⇒ 零浪费）。旧预算 12 是"腿没跑全"
+    # 时代的假设；实测隔离跑 18 次全部为合法检测腿、总耗时 2.8s（上限 20s）。
+    _assert_bounded("/adv/waf", 20)
     _assert_timebound(t0, 20)
 
 
@@ -458,6 +463,29 @@ def _build_p1_app():
         """不反射 Host 的静态页（HostHeader FP）。"""
         return web.Response(text="<html><body><h1>OK</h1><p>static host</p></body></html>")
 
+    async def _cdn_host_error(request):
+        """CDN 边缘错误页：把注入的 Host 回显进错误页（2026-11-01 真实站点 FP 场景）。
+
+        example.com 实测：伪造 Host 后被 Cloudflare 挡在边缘，409 错误页标题里带着
+        被注入的主机名 ⇒ 纯子串的反射判定把「边缘回显」当「应用反射」⇒ High 误报。
+        """
+        host = str(request.headers.get("Host", ""))
+        return web.Response(
+            status=409,
+            text=(
+                "<html><head><title>Error | " + host + " | Cloudflare</title></head>"
+                "<body><h1>Bad request syntax</h1>"
+                "<p>Cloudflare Ray ID: 8a1b2c3d4e5f</p></body></html>"
+            ),
+        )
+
+    async def _no_store_cache(request):
+        """明确禁止共享缓存的响应：`private, max-age=0, no-store` ⇒ 缓存投毒不得误报。"""
+        return web.Response(
+            text="<html><body><h1>OK</h1><p>no store</p></body></html>",
+            headers={"Cache-Control": "private, max-age=0, no-store, no-cache, must-revalidate"},
+        )
+
     app = web.Application(middlewares=[_adv_hit_counter])
     app.router.add_get("/ok", _ok)
     app.router.add_get("/p1/trunc", _trunc)
@@ -473,6 +501,8 @@ def _build_p1_app():
     app.router.add_get("/p1/graphql", _graphql)
     app.router.add_get("/p1/cors-unsafe", _cors_unsafe)
     app.router.add_get("/p1/static-host", _static_host)
+    app.router.add_get("/p1/cdn-host-error", _cdn_host_error)
+    app.router.add_get("/p1/no-store-cache", _no_store_cache)
     app.router.add_post("/p1/graphql", _graphql)
     return app
 
@@ -667,6 +697,156 @@ async def test_host_header_no_fp_on_nonreflective(p1_base, session):
     findings = await eng.scan(f"{p1_base}/p1/static-host", session)
     assert not findings, f"HostHeader 引擎在非反射端点误报: {findings}"
     _assert_timebound(t0, 40)
+
+
+@pytest.mark.asyncio
+async def test_host_header_no_fp_on_upstream_error_page(p1_base, session):
+    """(a) 上游/CDN 错误页回显 Host：不得算作「目标应用反射 Host」（真实站点 FP 场景）。
+
+    2026-11-01 example.com 实测：伪造 Host 后被 Cloudflare 拦在边缘，返回 409 的
+    **CDN 自家错误页**，标题里带着被注入的主机名 ⇒ 纯子串判定把「边缘回显」
+    当成「应用反射」⇒ High 级 FP。
+    """
+    eng = HostHeaderEngine()
+    eng.MALICIOUS_HOSTS = ["evil.com"]
+    eng.VIRTUAL_HOSTS = []
+    t0 = time.monotonic()
+    findings = await eng.scan(f"{p1_base}/p1/cdn-host-error", session)
+    assert not findings, f"HostHeader 在 CDN 错误页上误报（边缘回显 ≠ 应用反射）: {findings}"
+    _assert_timebound(t0, 40)
+
+
+@pytest.mark.asyncio
+async def test_host_header_no_fp_on_no_store_cache(p1_base, session):
+    """(a) `private, max-age=0, no-store` 是明确禁止共享缓存 ⇒ 不得报缓存投毒。
+
+    2026-11-01 example.com 实测：Cloudflare 默认 Cache-Control 含 `max-age` 子串，
+    旧判据（`'public' in cc or 'max-age' in cc`）即报 Medium 缓存投毒 ⇒ FP。
+    """
+    eng = HostHeaderEngine()
+    eng.MALICIOUS_HOSTS = []
+    eng.VIRTUAL_HOSTS = []
+    t0 = time.monotonic()
+    findings = await eng.scan(f"{p1_base}/p1/no-store-cache", session)
+    assert not findings, f"HostHeader 在 no-store/private 响应上误报缓存投毒: {findings}"
+    _assert_timebound(t0, 40)
+
+
+# ============================================================
+# 6.1b) 共享可缓存判据：唯一入口 + 语义真值表 + 禁止子串复辟
+# ============================================================
+_CACHEABLE_TRUTH_TABLE = [
+    # (Cache-Control, 期望 is_shared_cacheable)
+    ("public, max-age=60", True),
+    ("max-age=3600", True),
+    ("s-maxage=120", True),
+    ("public, no-cache", False),
+    ("public, no-store", False),
+    ("private, max-age=0, no-store, no-cache, must-revalidate", False),
+    ("private", False),
+    ("no-store", False),
+    ("no-cache", False),
+    ("must-revalidate", False),
+    ("max-age=0", False),
+    ("s-maxage=0", False),
+    ("", False),
+    ("no-cache, no-store, must-revalidate", False),
+]
+
+
+@pytest.mark.parametrize("cache_control,expect", _CACHEABLE_TRUTH_TABLE)
+def test_is_shared_cacheable_truth_table(cache_control, expect):
+    """`is_shared_cacheable` 必须按 **语义** 判，不能按子串判。
+
+    背景（2026-11-01 真实站点 FP）：Cloudflare 默认
+    `private, max-age=0, no-store, no-cache, must-revalidate` 里含 `max-age` 子串，
+    旧的 `'max-age' in cc` 判据直接报 Medium 缓存投毒 ⇒ 真实站点误报。
+    `max-age=0` 的语义是「立即过期」，`no-store` 是「不得存储」——两者都是**反证**。
+    """
+    from vulnclaw.engines.http_engines import is_shared_cacheable
+
+    assert is_shared_cacheable(cache_control) is expect, (
+        f"is_shared_cacheable({cache_control!r}) 应为 {expect} —— "
+        f"若这里红了，说明判据退回了子串匹配（max-age=0 / no-store / private 会被误判成可缓存）"
+    )
+
+
+def test_shared_cacheable_single_entry_point():
+    """「共享可缓存」判据全仓只有一个实现入口 —— 其它位置只能委托，不许重写。
+
+    为什么：同一份响应头曾被 4 处各自判（`HostHeaderEngine._test_cache_poisoning`、
+    `CachePoisoningEngine._analyze_cache_headers`/`_test_cache_key_pollution`、
+    `WebCacheDeceptionEngine._cache_evidence`），结论互相矛盾 ⇒ 修一处等于没修。
+
+    实现方式用 **AST** 而不是正则：正则会把 docstring 里「旧判据长什么样」的说明
+    也当成复辟（`is_shared_cacheable` 的 docstring 就引用了
+    `'public' in cc or 'max-age' in cc`）。AST 只认真正的比较表达式，且当同一
+    表达式被 `is_shared_cacheable(...)` 合取保护时（用于区分 finding 类型文案）放行。
+    """
+    import ast
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
+    offender = []
+    for path in root.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        try:
+            tree = ast.parse(text)
+        except SyntaxError:  # pragma: no cover - 语法都不过就不用查口径了
+            continue
+        # 共享判据自身的函数体是唯一合法实现，跳过其行区间
+        canon_start, canon_end = -1, -1
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
+                node.name in ("is_shared_cacheable", "_is_shared_cacheable")
+            ):
+                canon_start = node.lineno
+                canon_end = getattr(node, "end_lineno", node.lineno) or node.lineno
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare):
+                continue
+            left = node.left
+            if not isinstance(left, ast.Constant) or not isinstance(left.value, str):
+                continue
+            token = left.value.strip().lower()
+            if token not in ("max-age", "s-maxage", "no-store", "no-cache", "public"):
+                continue
+            if not any(isinstance(op, ast.In) for op in node.ops):
+                continue
+            if canon_start <= node.lineno <= canon_end:
+                continue        # 共享判据本体的实现
+            src_line = lines[node.lineno - 1] if node.lineno - 1 < len(lines) else ""
+            if "is_shared_cacheable" in src_line:
+                continue        # 与共享判据合取 ⇒ 只用于分类文案，不是独立判据
+            if token == "public" and "cache" not in src_line.lower():
+                continue        # `"public" in kinds` 之类与缓存无关
+            rel = path.relative_to(root.parents[1])
+            offender.append(f"{rel}:{node.lineno}: {src_line.strip()[:120]}")
+    assert not offender, (
+        "发现独立的子串式缓存判据（会 reintroduce `max-age=0` 误报，"
+        "应改调 `http_engines.is_shared_cacheable`）:\n" + "\n".join(offender)
+    )
+
+
+def test_web_cache_deception_uses_shared_judge():
+    """`WebCacheDeceptionEngine._cache_evidence` 必须复用共享判据。"""
+    from vulnclaw.engines.base import CaseInsensitiveDict
+    from vulnclaw.engines.http_advanced_engines import WebCacheDeceptionEngine
+
+    eng = WebCacheDeceptionEngine()
+    # `private, max-age=0, no-store` ⇒ 明确禁止共享缓存 ⇒ 不得进证据
+    denied = eng._cache_evidence(CaseInsensitiveDict({
+        "cache-control": "private, max-age=0, no-store, no-cache, must-revalidate"
+    }))
+    assert not any("cache-control" in e for e in denied), (
+        f"private/no-store 响应被当成可缓存证据（子串判据复辟）: {denied}"
+    )
+    # 真允许共享缓存 ⇒ 必须进证据
+    allowed = eng._cache_evidence(CaseInsensitiveDict({"cache-control": "public, max-age=60"}))
+    assert any("cache-control" in e for e in allowed), (
+        f"public/max-age=60 未被识别为可缓存证据: {allowed}"
+    )
 
 
 # ============================================================

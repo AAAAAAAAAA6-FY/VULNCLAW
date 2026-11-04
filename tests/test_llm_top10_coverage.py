@@ -451,8 +451,7 @@ def test_engine_fixture_still_green(monkeypatch):
             return (int(r.get("status", 200)), str(r.get("body", "")), {})
 
         monkeypatch.setattr(mod, "async_post", _fake)
-        with monkeypatch.context() as mp:
-            found = asyncio.run(LLMInjectionEngine().scan(case["target"], None))
+        found = asyncio.run(LLMInjectionEngine().scan(case["target"], None))
         expect = str(case.get("expect") or "positive").lower()
         if expect == "positive":
             assert found, (

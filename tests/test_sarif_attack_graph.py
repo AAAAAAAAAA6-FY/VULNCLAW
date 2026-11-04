@@ -170,8 +170,7 @@ class TestSourceAttribution:
 
     def test_badge_live_channels(self):
         from vulnclaw.core.report_generator import _source_badge
-        for chan, label in (("live:crawl", "爬虫"), ("live:render", "渲染"),
-                            ("live:burp", "Burp")):
+        for chan, label in (("live:crawl", "爬虫"), ("live:render", "渲染")):
             html = _source_badge({"source": chan})
             assert label in html and "实时采集" in html
 
@@ -210,18 +209,18 @@ class TestSourceAttribution:
                 {"url": "http://t.example.com/a?debug=1", "type": "SQL注入",
                  "severity": "High", "parameter": "debug", "source": "param_mining"},
                 {"url": "http://t.example.com/b?q=1", "type": "XSS",
-                 "severity": "Medium", "parameter": "q", "source": "live:burp"},
+                 "severity": "Medium", "parameter": "q", "source": "live:crawl"},
             ],
         }
         html_file = tmp_path / "r.html"
         generate_html_report(rep, str(html_file))
         html = html_file.read_text(encoding="utf-8")
         assert "溯源: 参数挖掘 D3.5" in html
-        assert "溯源: 实时采集 · Burp" in html
+        assert "溯源: 实时采集 · 爬虫" in html
         assert "溯源来源分布（S2）" in html
 
         md = tmp_path / "r.md"
         generate_markdown_report(rep, str(md))
         text = md.read_text(encoding="utf-8")
         assert "- **溯源来源**: 参数挖掘 D3.5（`param_mining`）" in text
-        assert "## 溯源来源分布（S2）" in text and "`live:burp`" in text
+        assert "## 溯源来源分布（S2）" in text and "`live:crawl`" in text

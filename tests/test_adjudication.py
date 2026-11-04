@@ -376,7 +376,7 @@ def test_canonical_poc_resolution_is_not_vacuous(monkeypatch):
 #
 # 背景：parameter 此前是无条件通用项，实测归档（reports_archive.zip，1003 条 /
 # unique case 347）缺 parameter 671 条（61.7%~66.9% 视口径）。逐类取证判定：
-#   (a) 绝对主导 —— Burp 安全头/点击劫持/信息泄露/DNS/CORS/传输层等类型的检测
+#   (a) 绝对主导 —— 安全头/点击劫持/信息泄露/DNS/CORS/传输层等类型的检测
 #       目标本就无请求参数语义（87 条 Strict-Transport-Security、70 条 Frameable、
 #       各 19 条 agent 安全头……），复核者重放它们不需要参数名；
 #   (b) 仅 2 处真实漏传（见 tests/test_engines 侧与 report 口径）—— mobile_api
@@ -399,12 +399,12 @@ def test_parameter_missing_only_for_param_typed_types():
 
 def test_parameter_not_missing_for_non_param_types():
     """无参数语义的类型 ⇒ 不因 parameter 进 missing（(a) 类合理缺失不再计缺口）。"""
-    for t in ("Burp: Strict transport security not enforced", "缺少安全头: X-Frame-Options",
-              "Burp: Frameable response (potential Clickjacking)", "Burp: Source code disclosure",
+    for t in ("Scanner: Strict transport security not enforced", "缺少安全头: X-Frame-Options",
+              "Scanner: Frameable response (potential Clickjacking)", "Scanner: Source code disclosure",
               "日志文件泄露: /.git/logs/HEAD", "环境变量泄露: /.env", "WebSocket 未授权访问",
               "dns_dnssec_missing", "email_spf_missing", "CORS Max-Age 过长",
-              "缓存策略未配置", "Burp: Cacheable HTTPS response", "移动端明文传输",
-              "Burp: Strict transport security not enforced"):
+              "缓存策略未配置", "Scanner: Cacheable HTTPS response", "移动端明文传输",
+              "Scanner: Strict transport security not enforced"):
         pkg = adj.build_evidence_package(_finding(type=t, parameter=None))
         assert "parameter" not in pkg["missing"], (t, pkg["missing"])
 
@@ -412,9 +412,9 @@ def test_parameter_not_missing_for_non_param_types():
 def test_parameter_blacklist_beats_literal_whitelist_hits():
     """黑名单优先：类型名字面命中白名单短词、但语义无参数 ⇒ 不得挂缺口。"""
     for t in ("建议添加安全头: X-XSS-Protection",      # 字面含 "xss"
-              "Burp: Cross-domain script include",     # 字面含 "dom"（domain ≠ DOM）
-              "Burp: Cross-origin resource sharing",   # 字面含 "rce"（resou-rce）
-              "Burp: Cookie manipulation (DOM-based)"):  # Burp 样本不记参数名
+              "Scanner: Cross-domain script include",     # 字面含 "dom"（domain ≠ DOM）
+              "Scanner: Cross-origin resource sharing",   # 字面含 "rce"（resou-rce）
+              "Scanner: Cookie manipulation (DOM-based)"):  # 该类样本不记参数名
         pkg = adj.build_evidence_package(_finding(type=t, parameter=None))
         assert "parameter" not in pkg["missing"], (t, pkg["missing"])
 
@@ -431,7 +431,7 @@ def test_parameter_applicability_fail_open_and_not_vacuous(monkeypatch):
     assert adj.build_evidence_package(_finding())["missing"] == []   # 修好后：SQLi 齐备无缺口
     monkeypatch.setattr(adj, "_FIELD_APPLICABILITY", {})             # 退化成旧的"无条件全量"
     monkeypatch.setattr(adj, "_FIELD_INAPPLICABILITY", {})
-    degraded = adj.build_evidence_package(_finding(type="Burp: Strict transport security not enforced",
+    degraded = adj.build_evidence_package(_finding(type="Scanner: Strict transport security not enforced",
                                                    parameter=None))
     assert "parameter" in degraded["missing"], (
         "适用表没被真正读取：这条断言对实现不敏感，等于恒真")

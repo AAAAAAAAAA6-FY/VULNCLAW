@@ -1601,20 +1601,36 @@ class CMDIEngine(BaseEngine):
                     (attack_status, self.strip_payload_reflection(attack_text, payload), {}),
                     threshold=0.2
                 )
-                if has_diff:
+                # ⚠️ 2026-10-28 靶场实测：此处原本是 `if has_diff:` 就报
+                # `命令注入-疑似`。**这是恒真判据**：把 `;id` 注入任意参数，
+                # 只要页面回显该参数，长度必然变化。
+                # 实测（hard_lab）：`/ssrf?url=` 被报成
+                # `命令注入-疑似(分号注入-id)` —— 端点本身与命令注入无关。
+                # 这已是本仓库第 6 处"长度变化即判漏洞"。
+                #
+                # 现在：必须出现**只有命令真被执行**才会有的回显，才能判"疑似"：
+                #   `uid=…gid=…`（id）、`drwx`/`-rw-`（ls）、`Directory of`（dir）、
+                #   Windows 卷序列号、`/bin/` 路径等。拿不到 ⇒ 不报。
+                _cmd_ev = self._cmd_exec_evidence(attack_text, payload)
+                if has_diff and _cmd_ev:
                     _confirmed = {
                         'url': url,
                         'parameter': param,
                         'payload': payload,
                         'type': f'命令注入-疑似({desc})',
-                        'severity': 'Medium',
                         'engine_confidence': '中',
                         'confidence': 'medium',
-                        'evidence': f"响应长度异常变化 {diff_ratio:.1%}",
+                        'evidence': (f"响应长度异常变化 {diff_ratio:.1%}；"
+                                     f"且命中命令执行回显: {_cmd_ev}"),
                         'diff_ratio': diff_ratio,
-                        'elapsed': elapsed
+                        'cmd_exec_evidence': _cmd_ev,
                     }
                     break
+                if has_diff:
+                    self.log_debug(
+                        f"参数 {param} 长度变化 {diff_ratio:.1%} 但无命令执行回显 "
+                        f"⇒ 不判命令注入")
+                    continue
 
             # 见 docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md —— 原 `except asyncio.TimeoutError` 恒不可达（async_get 超时是**返回值** status=0）；其语义已上移到本循环开头的 `is_timeout_result` 判定。
             except Exception as e:  # noqa: BLE001
@@ -1638,6 +1654,52 @@ class CMDIEngine(BaseEngine):
             return _oob
 
         return _confirmed
+
+    #: 命令执行回显特征 —— **只有命令真被执行**才可能出现。
+    #: 为什么必须有这一层（2026-10-28 靶场实测）：原判据 `if has_diff:`
+    #: （threshold=0.2）在任意回显参数上都成立 ⇒ `/ssrf?url=` 被报成
+    #: `命令注入-疑似(分号注入-id)`。这是本仓库第 6 处"长度变化即判漏洞"。
+    _CMD_EXEC_SIGNS = (
+        # `id` 输出
+        "uid=0(", "uid=33(", "uid=1000(", "uid=", "gid=", "groups=",
+        # `ls -la` / `dir`
+        "total 0", "drwxr-xr-x", "-rw-r--r--", "Directory of C:\\",
+        "Volume in drive", "Volume Serial Number",
+        # `whoami` / `hostname` / `pwd`
+        "nt authority\\", "root:x:0:0",
+        # `/etc/passwd` 被 `cat` 出来
+        "daemon:/usr/sbin", "nobody:/nonexistent",
+        # Windows `ver`
+        "Microsoft Windows [Version",
+        # 典型 shell 路径回显
+        "/bin/bash", "/bin/sh", "/usr/bin/",
+        # `uname -a`
+        "GNU/Linux", "Darwin Kernel Version",
+    )
+
+    def _cmd_exec_evidence(self, attack_text: str, payload: str) -> str:
+        """判断命令注入是否留下**命令执行回显**（而非单纯长度变化）。
+
+        返回命中的特征（截断），找不到返回空串。
+
+        关键：先把 payload 自身从响应里剥掉，避免"payload 含 `/bin/` 字样"
+        被当成"命令执行回显"（`;id` 这类 payload 本身不含这些词，但
+        `file:///bin/sh` 之类会）。
+        """
+        body = str(attack_text or "")
+        if not body:
+            return ""
+        try:
+            stripped = self.strip_payload_reflection(body, payload)
+        except Exception:  # noqa: BLE001 - 剥离失败则用原文
+            stripped = body
+        low = str(stripped or "").lower()
+        if not low:
+            return ""
+        for sign in self._CMD_EXEC_SIGNS:
+            if sign.lower() in low:
+                return sign[:60]
+        return ""
 
     async def _try_oob_blind_confirm(
         self,
@@ -2464,14 +2526,29 @@ class NoSQLEngine(BaseEngine):
         ('" OR "1"="1', "SQL风格-双引号"),
     ]
 
+    #: NoSQL **数据库错误**特征。
+    #: ⚠️ 2026-10-28 靶场实测：原清单里有 `'$ne', '$gt', '$regex', '$where',
+    #: '$or', '$and'` —— 这些是**我们自己的 payload 原文**，不是错误特征！
+    #: 目标页面只要把参数**回显**出来（`<pre>file: {"$ne": ""}</pre>`），
+    #: 就会命中 ⇒ 判 `NoSQL注入`（engine_confidence=高）。
+    #: 这是最强形式的恒真判据：**把 payload 当成证据**。
+    #: 实测（hard_lab）：`/input_xss`、`/double_encode`、`/lfi_bypass` 三个
+    #: 完全不相关的端点全被报成 NoSQL 注入。
+    #: 同理删掉了 `'mongo'`（裸词，任何含 mongo 字样的页面都会命中）、
+    #: `'TypeError'` / `'ReferenceError'` / `'SyntaxError'`（前端 JS 控制台错误
+    #: 会被回显在部分页面上，与数据库无关）。
+    #: 保留的都是**只可能来自数据库引擎**的短语。
     NOSQL_ERROR_INDICATORS = [
-        'mongodb', 'mongo', 'cast error', 'unknown operator',
-        'duplicate key', 'cannot apply', 'bad query',
-        'uncaught exception', 'MongoError', 'MongoDB',
-        '$ne', '$gt', '$regex', '$where', '$or', '$and',
-        'Cannot read property', 'is not defined',
-        'TypeError', 'ReferenceError', 'SyntaxError',
-        'invalid operator', 'not a valid operator',
+        'MongoError', 'MongoServerError', 'BSONTypeError',
+        'unknown top level operator', 'unknown operator:',
+        'not a valid operator', 'invalid operator:',
+        'CastError', 'Cast to ObjectId failed',
+        'duplicate key error',
+        'Cannot apply $', 'cannot apply $',
+        'bad query:',
+        'MongoDB\\Driver\\Exception',
+        'no such command:', 'not authorized on ',
+        'CouchDB', 'no_usable_index',
     ]
 
     async def check(
@@ -2539,9 +2616,17 @@ class NoSQLEngine(BaseEngine):
                     attack_status, attack_text = attack_resp.status, await attack_resp.text()
 
                 # 准确率修复：服务器错误/限流/连接失败与 payload 无关，跳过
+                # 例外（2026-10-30 poc_meta_lab 实测）：5xx 且响应已含 NoSQL 报错特征时，
+                # 500 恰恰是**注入触发的数据库错误页**，不是"目标不稳定"——
+                # `/api/nosql?q=$gt` → 500 `unknown operator: $gt`，裸 continue ⇒ 该端点恒 0 finding。
+                # 口径与 sqli 主循环（本文件 ~853）一致：含报错特征 → 继续走下方报错注入判定。
+                # 仅 status 0/429（连接级失败，无响应体可判）仍按不稳定跳过。
                 if attack_status in (0, 429) or attack_status >= 500:
-                    self.log_debug(f"攻击响应不稳定 (状态码 {attack_status})，跳过 payload: {payload[:30]}")
-                    continue
+                    if attack_status >= 500 and self._has_nosql_error(attack_text):
+                        pass  # 含 NoSQL 报错特征 → 继续走下方报错注入判定
+                    else:
+                        self.log_debug(f"攻击响应不稳定 (状态码 {attack_status})，跳过 payload: {payload[:30]}")
+                        continue
 
                 if attack_status in (403, 406) and len(attack_text) < 100:
                     self.log_debug(f"检测到 WAF 阻断 (状态码 {attack_status})，尝试绕过...")
@@ -2592,7 +2677,24 @@ class NoSQLEngine(BaseEngine):
                     (attack_status, self.strip_payload_reflection(attack_text, payload), {}),
                     threshold=0.15
                 )
-                if has_diff:
+                # ⚠️ 2026-10-28 靶场实测：此处原本是 `if has_diff:` 就报
+                # `NoSQL注入-疑似`。**这是恒真判据**（threshold=0.15 太低）：
+                # 向任意参数注入 `{"$ne": ""}`，只要目标页面把该参数回显出来，
+                # 响应长度就必然变化。
+                # 更糟的是 `strip_payload_reflection` 剥不掉 **HTML 实体编码**后的
+                # 回显（`value="{&quot;$ne&quot;: &quot;&quot;}"` 原文已被转义），
+                # 于是"反射"被当成了"注入效果"。
+                # 实测后果（hard_lab，9 个 GT 端点）：9 条类型错判里 **4 条是 NoSQL**，
+                # 包括 `/input_xss?q=`、`/ssrf?url=`、`/lfi_bypass?file=`、
+                # `/double_encode?q=` —— 全是不相关的端点。
+                #
+                # 现在：长度变化**只能**作为"值得继续验证"的信号，
+                # 必须另有 NoSQL 专属证据才判"疑似"：
+                #   ① 响应里出现 MongoDB/CouchDB 的**错误特征**（走了上面的分支）；
+                #   ② 或响应出现**结构性**变化（如 JSON 里多了/少了 key），
+                #      而不是纯长度差。
+                _struct = self._nosql_structural_change(normal_resp, attack_text)
+                if has_diff and _struct:
                     _confirmed = {
                         'url': url,
                         'parameter': param,
@@ -2600,10 +2702,17 @@ class NoSQLEngine(BaseEngine):
                         'type': f'NoSQL注入-疑似({desc})',
                         'engine_confidence': '中',
                         'confidence': 'medium',
-                        'evidence': f"响应长度异常变化 {diff_ratio:.1%}",
-                        'diff_ratio': diff_ratio
+                        'evidence': (f"响应长度异常变化 {diff_ratio:.1%}；"
+                                     f"且出现结构性差异: {_struct}"),
+                        'diff_ratio': diff_ratio,
+                        'structural_evidence': _struct,
                     }
                     break
+                if has_diff:
+                    self.log_debug(
+                        f"参数 {param} 长度变化 {diff_ratio:.1%} 但无结构性差异 "
+                        f"⇒ 不判 NoSQL（回显/编码差异不足以证明注入）")
+                    continue
 
             except Exception as e:  # noqa: BLE001
                 self.log_debug(f"NoSQL 检测异常 {param}: {e}")
@@ -2631,6 +2740,80 @@ class NoSQLEngine(BaseEngine):
 
         return True
 
+    #: NoSQL 注入会造成的**结构性**信号（不是长度差）。
+    #: 为什么不用"长度变化"：任何回显都会改变长度 —— 恒真判据。
+    _NOSQL_STRUCT_SIGNS = (
+        # MongoDB / CouchDB 错误特征（引擎侧泄露）
+        "MongoError", "MongoServerError", "BSONTypeError",
+        "unknown top level operator", "unknown operator",
+        "Cannot apply $", "BadValue", "CastError",
+        "Cast to ObjectId failed", "Cast to string failed",
+        "no such command", "not authorized on",
+        # CouchDB
+        "{\"error\":\"bad_request\"", "no_usable_index",
+    )
+
+    def _nosql_structural_change(self, normal_resp, attack_text: str) -> str:
+        """判断 NoSQL 注入是否留下**结构性**证据（而非单纯长度变化）。
+
+        返回命中的结构信号（截断），找不到返回空串。
+
+        **为什么必须有这一层**（2026-10-28 靶场实测）：
+        原判据 `if has_diff:`（threshold=0.15）在任意回显参数上都成立 ——
+        把 `{"$ne": ""}` 注入 `/input_xss?q=` 后页面原样（HTML 实体编码）回显，
+        长度必然变化 ⇒ 判 `NoSQL注入-疑似`。实测 9 条类型错判里 4 条是 NoSQL，
+        覆盖了 XSS/SSRF/LFI 三种完全不相关的端点。
+
+        结构信号的两类：
+          ① 响应体出现数据库**引擎错误**（说明 payload 真被当成查询执行了）；
+          ② JSON 响应的 **key 集合**发生变化（说明查询语义被改变）。
+        """
+        bexp = str(attack_text or "")
+        # ① 引擎错误特征（最强证据）
+        for sign in self._NOSQL_STRUCT_SIGNS:
+            if sign.lower() in bexp.lower():
+                return "db_error:%s" % sign[:40]
+
+        # ② JSON 结构变化：只在两边都像 JSON 时才比 key 集合
+        try:
+            import json as _json
+
+            def _keys(t):
+                s = str(t or "").strip()
+                if not s or s[0] not in "{[":
+                    return None
+                try:
+                    obj = _json.loads(s)
+                except Exception:  # noqa: BLE001
+                    return None
+
+                def _walk(o, out, depth=0):
+                    if depth > 3:
+                        return
+                    if isinstance(o, dict):
+                        out.update(str(k) for k in o)
+                        for v in o.values():
+                            _walk(v, out, depth + 1)
+                    elif isinstance(o, list):
+                        for v in o[:5]:
+                            _walk(v, out, depth + 1)
+
+                out = set()
+                _walk(obj, out)
+                return out
+
+            k0 = _keys(normal_resp if isinstance(normal_resp, str) else "")
+            k1 = _keys(bexp)
+            if k0 is not None and k1 is not None and k0 != k1:
+                added = sorted(k1 - k0)[:5]
+                removed = sorted(k0 - k1)[:5]
+                if added or removed:
+                    return "json_keys:+%s/-%s" % (",".join(added) or "-",
+                                                  ",".join(removed) or "-")
+        except Exception:  # noqa: BLE001 - 结构比较失败不升级判定
+            pass
+        return ""
+
     def _has_nosql_error(self, text: str) -> bool:
         text_lower = text.lower()
         for indicator in self.NOSQL_ERROR_INDICATORS:
@@ -2639,12 +2822,18 @@ class NoSQLEngine(BaseEngine):
         return False
 
     def _extract_nosql_error(self, text: str) -> str:
-        lines = text.split('\n')
+        """截取命中错误特征的那一行；**没命中返回空串**。
+
+        ⚠️ 原实现末尾有 `return text[:200]` 兜底 ⇒ 即使 `_has_nosql_error`
+        为真也只是因为别的原因，也会把响应前 200 字节当"错误证据"。
+        同一"兜底返回让判据恒真"的模式已在本仓库出现 5 次。
+        """
+        lines = str(text or "").split('\n')
         for line in lines:
             for indicator in self.NOSQL_ERROR_INDICATORS:
                 if indicator.lower() in line.lower():
                     return line[:200]
-        return text[:200]
+        return ""
 
 
 # ============================================================
@@ -2704,7 +2893,7 @@ class RFIEngine(BaseEngine):
                     normal_resp = (resp[0], resp[1] if resp[1] else "", resp[2] if len(resp) > 2 else {})
                 else:
                     return None
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 基线响应取不到则该检测腿无结论，返回 None 不误报
                 return None
 
         normal_status = normal_resp[0]

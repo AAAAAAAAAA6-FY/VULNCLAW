@@ -56,6 +56,10 @@ class TestAiProbeWiring:
         """核心不变量：AI 探针在前，固定列表一条不少。"""
         e = _DummyEngine()
         expected = _base_keys(e)
+        # 环境可能带 AI_PROBE_ENABLED=0（离线跑法），本用例测的是"开着时探针前置"
+        monkeypatch.setattr(
+            "vulnclaw.engines.base.settings.ai_probe_enabled", True, raising=False
+        )
 
         async def _fake_probe(engine, url, param, hint=""):
             return {"ai1": "用途1", "ai2": "用途2"}
@@ -131,6 +135,10 @@ class TestAiProbeWiring:
     async def test_caller_supplied_base_is_respected(self, monkeypatch):
         """调用方可传自己的 base（XSS 引擎传的是"按参数名重排"结果），不得被覆盖。"""
         e = _DummyEngine()
+        # 环境可能带 AI_PROBE_ENABLED=0（离线跑法），本用例测的是"开着时探针前置"
+        monkeypatch.setattr(
+            "vulnclaw.engines.base.settings.ai_probe_enabled", True, raising=False
+        )
 
         async def _fake(engine, url, param, hint=""):
             return {"ai1": "x"}
@@ -157,6 +165,10 @@ class TestAiProbeWiring:
         """上下文提示要真正传给 AI（XSS 传的是反射上下文，直接影响探针质量）。"""
         e = _DummyEngine()
         seen = {}
+        # 环境可能带 AI_PROBE_ENABLED=0（离线跑法），本用例测的是"开着时提示转发"
+        monkeypatch.setattr(
+            "vulnclaw.engines.base.settings.ai_probe_enabled", True, raising=False
+        )
 
         async def _spy(engine, url, param, hint=""):
             seen["hint"] = hint

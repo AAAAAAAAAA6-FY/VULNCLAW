@@ -374,10 +374,6 @@ class TestSettingsNoGhost:
         #   字段其实有消费者，守卫却看不见）。2026-10-07 改为 **AST 判定**
         #   （接受 `settings` / `_st` / `*settings`）后立刻抓出本条 ——
         #   这是"文本匹配冒充语义分析"的又一实证（MEMORY 铁律 A5）。
-        # max_burp_history：ai/burp.py:454/493/1596/1706 的 limit 全是函数默认参数
-        #   （50 / 2000 / 100 / 50），MAX_BURP_HISTORY 从不参与（默认 0）。
-        "max_burp_history",
-
         # ---------- [C] 无害保留：与"更权威的等价通道"重复，声明本身无独立语义 ----------
         # cache_ttl：真正被消费的是 twin 字段 cache_ttl_seconds（settings.py:1434，
         #   core_modules/cache.py:24/43/76/211），两者默认值同为 7200 ⇒ 纯重复声明。
@@ -533,12 +529,11 @@ class TestNoNewGetattrSettingsFallback:
     # 全部已在 Settings 声明（逐项实测，见 2026-10-05 日志），所以**不存在配置
     # 静默失效**。真正的语义是**导入韧性**：这些点都是「函数内 try: 局部导入 →
     # except: 用兜底」，配置模块异常时该功能仍能以默认值工作（metrics 绑地址、
-    # Burp scope 放行、队列去重、退避参数、登录选择器）。把 try/except 拆掉换成
+    # 运行期配置读取、队列去重、退避参数、登录选择器）。把 try/except 拆掉换成
     # 顶层显式属性读取会把这份韧性一并丢掉，**属行为变更而非缺陷修复**。
     #
     # 维护规则同上游：只许删；新增别名形态 getattr 仍一律失败。
     _BASELINE_ALIAS_NAMES = frozenset({
-        "allowed_scope",              # ai/burp.py:1284  Burp scope 放行（配置不可用 ⇒ 不设限）
         "anti_scan_backoff_base",     # core/scanner.py:556 反制退避基数
         "anti_scan_backoff_max",      # core/scanner.py:557 反制退避上限
         "login_username_selector",    # core/auth/auto_login.py:58  登录选择器（配置不可用 ⇒ 硬编码）
@@ -1152,7 +1147,7 @@ class TestMainChainLiveSmoke:
     「所有测试全绿、绑定都在、但扫描 0 任务 / 0 结果」。
 
     做法与取舍：
-      · `object.__new__` 绕过 __init__（真实构造会做环境检查、连 Burp、建会话，不适合单测）；
+      · `object.__new__` 绕过 __init__（真实构造会做环境检查、建会话，不适合单测）；
       · 只填 `_generate_tasks` 真正需要的状态（清单取自既有 `_FakeSelf`，
         见 tests/test_param_mining_taskgen.py）；
       · **刻意不桩 `_ai_tactical_assessment`** —— 那正是当年把真实缺陷掩盖掉的桩。
@@ -1956,6 +1951,33 @@ class TestHackerOneComplianceMode:
         has, ratio = eng.has_response_diff((200, base, {}), (200, other, {}))
         assert has and ratio > 0.2, (has, ratio)
 
+    def test_error_page_baseline_keeps_server_bytes(self):
+        """报错页基线（非 200 但有真实正文）不得被抹成空基线。
+
+        2026-10-31 修 SSI/EL 结构性 FN：check-only 兜底原用 `_baseline_unusable`
+        （非 200 即不可比）判定后把整份基线换成 (0,"",{}) ⇒ 引擎拿不到 5xx 报错页的
+        特征串（`[an error occurred while processing this directive]` /
+        `javax.el.ELException`），"错误页自证"分支永远不可达。
+        新口径拆成两个问题：`_baseline_unusable` = 能不能参与 diff（保持非 200 不可比），
+        `_baseline_no_server_bytes` = 有没有服务端输出（非 200 有正文 ⇒ False）。
+        """
+        from vulnclaw.ai.v100.phases.phases_executor import (
+            _baseline_no_server_bytes, _baseline_unusable,
+        )
+
+        _err_page = (500, '[an error occurred while processing this directive]', {})
+        # 旧判据：仍判"不可参与 diff"（不能放宽，否则长度差分会制造误报）
+        assert _baseline_unusable(_err_page) is True
+        # 新判据：有服务端字节 ⇒ 必须原样下发，不抹成空基线
+        assert _baseline_no_server_bytes(_err_page) is False
+        assert _baseline_no_server_bytes((404, 'Not Found', {})) is False
+        # 真正没拿到字节的三种形态仍要抹
+        assert _baseline_no_server_bytes((0, '', {})) is True
+        assert _baseline_no_server_bytes((200, '', {})) is True
+        assert _baseline_no_server_bytes(
+            (0, '[REQUEST-DEDUPLICATED] 与近期请求完全相同，已跳过', {})) is True
+        assert _baseline_no_server_bytes(None) is True
+
     def test_suspicious_finding_needs_native_signal(self):
         """'疑似'型 finding 不得被 AI 措辞顶成 verified（纯 diff 误报的污染链，实测过）。"""
         from vulnclaw.core.models import apply_evidence_schema
@@ -1970,20 +1992,6 @@ class TestHackerOneComplianceMode:
         # 反例：有原生信号（规则命中）时，疑似型仍可 verified
         g = apply_evidence_schema({'type': 'CRLF注入-疑似(x)', 'rule_hit': 'local_rule:crlf'})
         assert g['verified'] is True
-
-    def test_burp_informational_issue_filtered(self):
-        """Burp 自认"纯信息性"的 Info issue 不进报告；Low 以上即使同措辞也保留。"""
-        from vulnclaw.ai import burp as _burp
-
-        _cls = getattr(_burp, 'BurpClient', None) or next(
-            v for v in vars(_burp).values()
-            if isinstance(v, type) and hasattr(v, 'normalize_issue'))
-        tls = {'issueName': 'TLS certificate', 'severity': 'Information',
-               'url': 'https://www.pornbox.com/',
-               'issueDetail': 'The server presented a valid, trusted TLS certificate. '
-                              'This issue is purely informational.'}
-        assert _cls.normalize_issue(tls) is None
-        assert _cls.normalize_issue(dict(tls, severity='Low')) is not None
 
     def test_target_429_halves_global_qps(self, monkeypatch):
         """目标 429 必须触发实时降速（此前只有 LLM 侧认 429，目标侧毫无反应）。"""
@@ -2149,59 +2157,6 @@ class TestHackerOneComplianceMode:
         assert not list((base / 'metrics').glob('all.*.zip')), '关闭时不应轮转'
         text = allj.read_text(encoding='utf-8')
         assert text.startswith('OLD') and 'hits' in text, out
-
-    def test_burp_history_tail_ignores_consumed_offset(self, tmp_path, monkeypatch):
-        """桥增量 offset 被别的消费者取空后，尾部读取仍须拿到最近的流量（端点池兜底）。"""
-        import json as _json
-
-        from vulnclaw.ai import burp as _burp
-
-        _cls = getattr(_burp, 'BurpClient', None) or next(
-            v for v in vars(_burp).values()
-            if isinstance(v, type) and hasattr(v, 'get_history_from_bridge'))
-        path = tmp_path / 'proxy_history.jsonl'
-        path.write_text('\n'.join(
-            _json.dumps({'url': f'https://t.example/{i}'}) for i in range(10)), encoding='utf-8')
-
-        client = _cls.__new__(_cls)           # 不跑 __init__，避免网络/配置依赖
-        monkeypatch.setattr(client, '_bridge_file', lambda name: str(path), raising=False)
-        got = client.history_tail(limit=3)
-        assert [e['url'] for e in got] == ['https://t.example/7', 'https://t.example/8', 'https://t.example/9']
-        # 增量读取此时会返回空（offset=0 首次读全文），但尾部读取与它互不影响
-        assert client.history_tail(limit=0)[0]['url'] == 'https://t.example/0'
-
-    def test_burp_history_absorbed_into_endpoint_pool(self, monkeypatch):
-        """桥流量必须进端点池，且**越界一律丢弃**（fail-closed）。"""
-        from vulnclaw.ai.v100.phases import phases_recon as pr
-        from vulnclaw.config.settings import settings
-
-        monkeypatch.setattr(settings, 'allowed_scope', 'www.pornbox.com', raising=False)
-        brief = {'crawled_endpoints': ['https://www.pornbox.com/?a=1'], 'burp_params': ['a']}
-        history = [
-            {'url': 'https://www.pornbox.com/api/user?id=7&trace=1'},
-            {'url': 'https://www.pornbox.com/api/user?id=7&trace=1'},   # 重复
-            {'url': 'https://evil.example/collect?x=1'},                # 越界
-            {'url': 'https://cdn.other.com/a.js'},                      # 越界
-            {'url': '/relative/ignored'},                               # 非绝对 URL
-            'https://www.pornbox.com/list?page=2',                      # 纯字符串形态
-        ]
-        n_params, n_added, n_oos = pr._absorb_burp_history(
-            brief, history, safe_params=('a',), cap_endpoints=10)
-        assert n_oos == 2, n_oos
-        assert n_added == 2, n_added
-        assert 'id' in brief['burp_params'] and 'trace' in brief['burp_params']
-        assert 'page' in brief['burp_params']
-        assert 'a' in brief['burp_params'] and brief['burp_params'].count('a') == 1
-        urls = [e if isinstance(e, str) else e.get('url') for e in brief['crawled_endpoints']]
-        assert any('api/user?id=7' in str(u) for u in urls)
-        assert not any('evil.example' in str(u) or 'other.com' in str(u) for u in urls)
-        # 2026-09-21：端点池必须**统一为字典形态**并携带该端点的参数名 —— 原来这里写裸字符串，
-        # 而 IDOR/不变量/竞态/探针/playbook 等消费方只认字符串之外的形态（或只认字符串），
-        # 两形态混用导致多线恒 0 候选（详见 core.utils.endpoint_url 的说明）。
-        assert all(isinstance(e, dict) and e.get('url') for e in brief['crawled_endpoints']), \
-            brief['crawled_endpoints']
-        _api = next(e for e in brief['crawled_endpoints'] if 'api/user' in e['url'])
-        assert 'id' in _api['params'] and 'trace' in _api['params'], _api
 
     def test_deep_recon_tracks_completed_steps(self):
         """深度侦察超时告警要能点名未完成步骤 ⇒ 每步完成必须记账（含异常路径）。"""
@@ -2440,7 +2395,7 @@ class TestFindingUrlContract:
         """启动自检：目标不在 allowed_scope 时必须拦下（否则整轮空转）。
 
         实证场景：HackerOne 官方 scope 是 `https://www.X/`，目标写成裸域 `X` ⇒
-        `url_in_scope` 为 False ⇒ 平台 HTTP 客户端拦掉所有请求（Burp 零流量、引擎全 0）。
+        `url_in_scope` 为 False ⇒ 平台 HTTP 客户端拦掉所有请求（流量恒 0、引擎全 0）。
         """
         from vulnclaw.runners.scan_runner import scope_preflight
 
@@ -2890,18 +2845,19 @@ class TestFullProfileGuard:
         )
 
     def test_existing_profiles_engines_unchanged(self):
-        """(d) 既有 11 个档位的 .engines 与改动前逐字相同。
+        """(d) 既有档位的 .engines 与改动前逐字相同。
 
         * standard/deep/budget 三档**共享同一常量** _GENERIC_ENGINES：
           断言三者引用同一 tuple 对象（identity）⇒ 任何一档被改都破坏同源性。
         * 显式档位用 2026-10-16 改动前快照（集合相等）钉住。
-        * 档位总数钉在 12（11 既有 + full），防"顺手删档"。
+        * 档位总数钉在 11，防"顺手删档"。
+          2026-10-27：Burp 集成整体移除后 `burp-led` 档随之删除（原 12 → 11）。
         """
         from vulnclaw.core import scan_profiles as _sp
 
         PROFILES = _sp.PROFILES
-        assert len(PROFILES) == 12, (
-            f"档位总数应为 12（11 既有 + full），实际 {len(PROFILES)}：{sorted(PROFILES)}"
+        assert len(PROFILES) == 11, (
+            f"档位总数应为 11（Burp 移除后 burp-led 档已删除），实际 {len(PROFILES)}：{sorted(PROFILES)}"
         )
         # 三档共享同一常量对象（identity，不是值相等）
         assert PROFILES["standard"].engines is _sp._GENERIC_ENGINES, (
@@ -2921,7 +2877,10 @@ class TestFullProfileGuard:
             f"_GENERIC_ENGINES 应为 88（2026-10-20 去重后快照），实际 {len(_sp._GENERIC_ENGINES)}"
         )
         _SNAPSHOT = {
-            # fast 档 2026-10-20 扩表：P0 13 项 + FAST_COVERAGE_ENGINES 7 项 = 20 项。
+            # fast 档 2026-10-20 扩表：P0 13 项 + FAST_COVERAGE_ENGINES 7 项 = 20 项；
+            # 2026-10-30 再扩 8 项（poc_meta_lab 归因表第③层）= 28 项；
+            # 2026-10-30 晚再扩 1 项 weak_credential（hard_lab 8091 归因：
+            # /admin/default 弱口令在 fast 档结构性检不出，弱口令引擎原只登记 P1）。
             # 定因：GT 72 端点里 44 个（61%）在 fast 档无任何 P0 引擎覆盖 ⇒ 结构性
             # 不可能检出（上限 28/72=38.9%）。补齐 dependency_manifest / js_library_cve /
             # business_logic / business_probe / xxe / ldap / cors 七个 P1 引擎，
@@ -2932,7 +2891,16 @@ class TestFullProfileGuard:
                      "deserialization", "idor", "jwt", "file_upload",
                      "nosql", "open_redirect", "struts2_ognl",
                      "xxe", "ldap", "cors", "js_library_cve",
-                     "dependency_manifest", "business_logic", "business_probe"},
+                     "dependency_manifest", "business_logic", "business_probe",
+                     # 2026-10-30：poc_meta_lab(8791) 归因表第③层扩容（8 族 P1 引擎，
+                     # el/xpath/host/log4shell/graphql/dotnet_deser/rfi/ssi）。
+                     "el_injection", "xpath_injection", "host_header", "log4shell", 
+                     "graphql", "dotnet_deserialization", "rfi", "ssi_injection",
+                     # 2026-10-30：hard_lab(8091) /admin/default 归因扩容 +
+                     # 本地靶场(8090) 归因扩容（shiro_rememberme/source_code_leak/
+                     # spring_actuator），均只在 PRIORITY_P1、纯调度侧结构性漏报。
+                     "weak_credential", "shiro_rememberme",
+                     "source_code_leak", "spring_actuator"},
             "low-noise": {"sqli", "cmdi", "lfi", "ssrf", "deserialization",
                           "jwt", "xxe", "log4shell"},
             "oob": {"ssrf", "xxe", "log4shell", "fastjson_deserialization"},
@@ -2942,8 +2910,6 @@ class TestFullProfileGuard:
             "ad-assessment": {"ad_enum"},
             "ot-readonly": {"ot_probe"},
             "fuzz-optin": {"protocol_fuzz"},
-            "burp-led": {"deserialization", "idor", "jwt", "file_upload",
-                         "api_security", "idor_dual_session"},
         }
         for name, expected in _SNAPSHOT.items():
             assert set(PROFILES[name].engines) == expected, (
@@ -3496,3 +3462,127 @@ class TestAiModelsEnvNotJsonMustNotCrash:
         assert models == expected, (
             f"AI_MODELS={raw_value!r} 解析为 {models!r}，期望 {expected!r}"
         )
+
+
+# ==================================================================
+# 2026-11-02 severity 收口守卫：AST 级别锁死 src/vulnclaw 全部 severity
+# 字面量档位（防止大小写分裂复发）。
+#
+# 为什么用 AST 而不是正则扫源码文本：注释/docstring 里有同样的文本
+# （例如本文件上方的说明）会造成假红/假绿；ast.walk 只看真实语法节点。
+# ==================================================================
+import ast  # noqa: E402 - 守卫区块内 import（文件中部既有风格）
+
+_SEVERITY_TITLE_SET = {"Critical", "High", "Medium", "Low", "Info"}
+_SEVERITY_CSV_LOWER_SET = {"critical", "high", "medium", "low", "info"}
+#: 档位词表：值 strip().lower() 命中词表却不在允许集 ⇒ 违规（大小写分裂/别名档）。
+#: 词表外的东西（GraphML 键 id "k_severity"、字段映射 "ext.severity | severity"、
+#: 空占位符 "" 等**结构性字典**）不是档位写点，不属本守卫射程——见
+#: attack_graph.py:661 / interop.py FIELD_MAPPING / phishing_domain.py:735 实例。
+_GRADE_VOCAB = {
+    "critical", "high", "medium", "low", "info",
+    "informational", "information", "none", "unknown", "moderate", "severe",
+    "严重", "高", "中", "低", "信息",
+}
+
+
+def _scan_severity_dict_literals(source: str, filename: str = "<string>"):
+    """AST 扫描一段源码里所有 ``"severity": <Constant>`` 字面量。
+
+    返回违规列表：[(filename, lineno, value), ...]。
+    规则（只对**档位词形态**的值判定，结构性字符串出射程）：
+    * 单值：strip().lower() ∈ 档位词表 ⇒ 必须精确等于标准 Title 五档之一
+      （大小写敏感；``moderate``/``none``/``informational`` 等别名档也违规，
+      写点一律用 Title，运行时归一交给 canonical_severity）；
+    * 含逗号的 csv（nuclei CLI ``-severity`` 参数契约）→ 每段必须 ∈
+      小写五档集；
+    * 非 Constant 值（变量/表达式）不在此守卫射程（人工 + 定向测试管）。
+    """
+    violations = []
+    tree = ast.parse(source, filename=filename)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Dict):
+            continue
+        for key_node, value_node in zip(node.keys, node.values):
+            if (
+                isinstance(key_node, ast.Constant)
+                and key_node.value == "severity"
+                and isinstance(value_node, ast.Constant)
+                and isinstance(value_node.value, str)
+            ):
+                raw = value_node.value
+                if "," in raw:
+                    parts = [p.strip() for p in raw.split(",")]
+                    for part in parts:
+                        if part not in _SEVERITY_CSV_LOWER_SET:
+                            violations.append(
+                                (filename, node.lineno, raw)
+                            )
+                            break
+                elif raw.strip().lower() in _GRADE_VOCAB and raw not in _SEVERITY_TITLE_SET:
+                    violations.append((filename, node.lineno, raw))
+    return violations
+
+
+class TestSeverityLiteralHygiene:
+    """全仓 severity 字面量档位守卫（AST，单一归一化入口收口的机械防线）。"""
+
+    def test_all_severity_literals_are_standard(self):
+        import pathlib
+
+        root = pathlib.Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
+        py_files = sorted(root.rglob("*.py"))
+        # 文件数门槛：glob 失效/路径错会静默空跑成"假绿"。
+        # 2026-11-02 实测 src/vulnclaw 共 319 个 .py —— 任务书写 400 已过时，
+        # 门槛定为 >=300（低于此必是扫描出了问题）。
+        assert len(py_files) >= 300, (
+            f"src/vulnclaw 只扫到 {len(py_files)} 个 .py（应 >=300），glob 可能失效"
+        )
+        violations = []
+        for path in py_files:
+            source = path.read_text(encoding="utf-8", errors="replace")
+            for fname, lineno, value in _scan_severity_dict_literals(
+                source, filename=str(path.relative_to(root.parent))
+            ):
+                violations.append((fname, lineno, value))
+        assert not violations, (
+            "发现非标准 severity 字面量（唯一归一化入口 = "
+            "vulnclaw.core.vulnspec.loader.canonical_severity；写点只允许标准 "
+            "Title 五档；nuclei CLI csv 参数允许小写集）：\n"
+            + "\n".join(f"  {f}:{ln} value={v!r}" for f, ln, v in violations[:50])
+            + ("\n  ...（更多省略）" if len(violations) > 50 else "")
+        )
+
+    def test_guard_catches_lowercase_severity(self):
+        """负向对照：守卫必须真的能抓到违规，防止守卫空过（假绿）。"""
+        bad_source = (
+            'FINDING = {"severity": "low", "title": "x"}\n'
+            'BAD = {"severity": "HIGH"}\n'
+        )
+        violations = _scan_severity_dict_literals(bad_source, "negative_case.py")
+        caught = {v for (_, _, v) in violations}
+        assert caught == {"low", "HIGH"}, (
+            f"负向对照失败：守卫只抓到 {caught!r}（应包含 'low' 和 'HIGH'）"
+        )
+
+    def test_guard_csv_lowercase_contract_allowed(self):
+        """nuclei CLI -severity 参数契约：小写 csv 合法，不误报。"""
+        ok_source = (
+            'SPEC = {"severity": "critical,high"}\n'
+            'SPEC2 = {"severity": "critical,high,medium"}\n'
+        )
+        violations = _scan_severity_dict_literals(ok_source, "csv_case.py")
+        assert violations == [], f"csv 契约被误报：{violations!r}"
+
+    def test_guard_ignores_non_constant_and_comments(self):
+        """变量赋值/注释里的 severity 文本不属 Dict Constant 射程（防假红）。"""
+        tricky_source = (
+            '# 注释里出现 "severity": "low" 不应被抓\n'
+            'DOC = """docstring 里 "severity": "HIGH" 也不应被抓"""\n'
+            'V = {"severity": computed()}\n'
+            'STRUCT = {"severity": "k_severity"}\n'      # GraphML 键 id 映射
+            'MAPPING = {"severity": "ext.severity | severity"}\n'  # 字段映射表
+            'EMPTY = {"severity": ""}\n'                  # 空占位符
+        )
+        violations = _scan_severity_dict_literals(tricky_source, "tricky_case.py")
+        assert violations == [], f"注释/表达式/结构值被误报：{violations!r}"

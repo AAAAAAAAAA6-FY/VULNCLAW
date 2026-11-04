@@ -90,12 +90,12 @@ def test_dedup_and_corroboration():
         {"type": "sqli", "url": "http://t/a", "parameter": "id", "severity": "high",
          "evidence": "err", "source": "strix"},
         {"type": "SQLI", "url": "http://t/a", "parameter": "id", "severity": "critical",
-         "evidence": "", "source": "burp"},
+         "evidence": "", "source": "proxy"},
         {"type": "xss", "url": "http://t/b", "parameter": "", "severity": "low",
          "evidence": "x", "source": "strix"},
     ])
     sqli = next(f for f in merged if f["type"].lower() == "sqli")
-    assert sqli["corroboration"] == 2 and set(sqli["sources"]) == {"strix", "burp"}
+    assert sqli["corroboration"] == 2 and set(sqli["sources"]) == {"strix", "proxy"}
     assert sqli["severity"] == "critical"  # 双源冲突取高
     assert len(merged) == 2
 

@@ -127,7 +127,14 @@ def _do_load_engines():
     _ENGINE_INVENTORY = {
         "discovered": len(discovered),
         "instantiated": len(engines),
+        # ⚠️ `enabled` 的语义是「**已加载可用**的引擎数」，**不是**「本次扫描实际
+        # 会跑的引擎数」。2026-10-28 靶场实测发现此字段严重误导：
+        # `low-noise` profile 只跑 8 个引擎，但报告写 enabled=96 ⇒
+        # 读者以为 96 个全覆盖，把"没扫"误读成"没漏洞"。
+        # 保留键名（向后兼容），但**加了明确的语义说明**；
+        # 真正"本次会跑多少"见 `profile_scope`（由 profile 注入）。
         "enabled": len(engines),
+        "enabled_semantics": "已加载可用的引擎总数（≠ 本次扫描实际执行的引擎数）",
         "failed": failed,
         "abstract": abstract,
         "names": sorted(str(e.name) for e in engines),
@@ -462,6 +469,23 @@ async def safe_request(
     if timeout is None:
         timeout = settings.timeout
 
+    # 2026-10-26 P0（体检报告复核的**追加**发现，体检本身没报这条）：
+    # `no_retry` / `allow_redirects` 是 safe_request **自己**决定的传输参数
+    # （重试与重定向策略由本函数统一管），调用方不该也无法覆盖。此前这两个名字
+    # 既硬编码在下面 :486/:495 的 async_get/async_post 调用里，又会被 `**kwargs`
+    # 原样转发 ⇒ 调用方一旦传 `no_retry=True`（engines/base.py 的 :1119 :1158
+    # :1216 :1281 四处）就撞成
+    #   TypeError: async_get() got multiple values for keyword argument 'no_retry'
+    # ⇒ 请求在**发出前**就炸，被本函数的 except 兜成 warning + 重试 + 最终 None
+    # ⇒ 上游 22 个调用方一律读成"目标无此漏洞"。与体检 P0-1（re_static 的
+    # NameError 清零）同族：**静默把"没测"说成"没漏洞"**，但这条覆盖面更大
+    # （BaseEngine 的公共检测能力）。修法：入口处摘掉，不让它们撞车。
+    # 注意：**丢弃**而不是转交——重定向策略由本函数按方法分支固定（GET 恒
+    # `allow_redirects=False`、POST 用默认），把调用方的值转交下去反而会改变
+    # 既有的重定向语义（那属于另一个改动，不在本 P0 的范围里）。
+    kwargs.pop("allow_redirects", None)
+    kwargs.pop("no_retry", None)
+
     cache_key = _build_cache_key(url, method, **kwargs)
     cached = cache.get(cache_key)
     if cached is not None:
@@ -626,6 +650,21 @@ async def safe_request(
                 if _HONEYPOT_SLUMP.get(_hst3, 0) >= _slump_th_:
                     logger.info(f"🛑 蜜罐消极区生效: {url} 直接放弃（不再退避重试）")
                     return None
+                # 2026-10-26 P1（no_retry 修复暴露）：**封禁 ≠ 限流**，两者重试语义
+                # 必须分开。此前都走指数退避重试（base 3s × 2^n，封顶 30s）——
+                #   · 限流（429/限流页）：退避有意义，服务端过载是瞬时的；
+                #   · 封禁（403/401 WAF 拦截页）：**退避无意义** —— 拦截页是固定
+                #     判定信号（"WAF 在位"），与 5xx 同理（见下方 :660 的先例：
+                #     2026-09-19 n2 事故，5xx 重试把 SQLi 检测拖到 74~114s）。
+                # 实测（no_retry 修复后 base.py 的 4 条检测腿第一次真正发请求）：
+                # test_sqli_no_fp_on_waf_block_page 请求 14 次（上限 12）、
+                # test_lfi 21.0s（上限 20s）——全部烧在 403 封禁页的 3 轮退避上
+                # （3s+6s+sleep），同一载荷对目标重复打了 4 遍。
+                # 修法：`is_ip_blocked` 直接返回封禁响应（不重试），调用方照常
+                # 拿到 (403, 页面文本) 做判定；`is_rate_limited` 保留退避。
+                if anti_result["is_ip_blocked"] and not anti_result["is_rate_limited"]:
+                    logger.info(f"🚫 封禁页为固定判定信号，直接返回不重试: {url}")
+                    return status, text, headers
                 if retry_count < max_retries:
                     from vulnclaw.config.settings import settings as _ast
                     wait = min(

@@ -35,9 +35,11 @@ from vulnclaw.engines.base import BaseEngine
 __all__ = ['StateChainEngine']
 
 
-# 阶段类端点关键字（越序直达启发）
+# 阶段类端点关键字（越序直达启发）。reset/charge/coupon 同属业务流程阶段词
+# （凭据重置/扣费/优惠券核销），与 pay/checkout 同级；词表只决定"探不探"，
+# 是否判漏洞仍由下方证据门（自证供认串 / 登录页对照）把守。
 _STAGE_KEYWORD_RE = re.compile(
-    r"(?:/|^)(?:step|confirm|pay|checkout|admin|verify|finalize|commit|complete|activate)(?:/|$|[_-])",
+    r"(?:/|^)(?:step|confirm|pay|checkout|admin|verify|finalize|commit|complete|activate|reset|charge|coupon)(?:/|$|[_-])",
     re.IGNORECASE,
 )
 # 存储标记：stchain_ + 8 位 hex，精确随机，防止与其他引擎探测串扰
@@ -58,6 +60,17 @@ _READ_PATH_SUFFIXES = ("list", "all", "view", "show", "detail", "search", "index
 _LOGIN_KEYWORDS = (
     "login", "signin", "sign in", "请登录", "登录",
     "unauthorized", "unauthenticated", "forbidden access",
+)
+# 服务端自证越序的供认串：正文里明确声明"未校验状态/身份即执行"（如
+# "(impersonated …)"、"(state bypass)"、"as admin"）。这类小响应（纯文本/
+# JSON 型业务端点）不满足 len>200 + 登录页对照的形态假设，但供认串本身
+# 就是状态校验缺失的直接证据，值得单独走一条取证路径。
+# 判据必须锚定括号供认形态或明确的身份越权短语，裸词（"bypass" 出现在
+# 参数回显里、"admin" 出现在导航菜单里）绝不匹配 —— 否则纯回显端点会
+# 被误报成越序。
+_SELF_ATTEST_RE = re.compile(
+    r"\(\s*(?:impersonated|state[ _-]*bypass|auth[ _-]*bypass|no[ _-]*session|without[ _-]*session)",
+    re.IGNORECASE,
 )
 
 
@@ -332,7 +345,7 @@ class StateChainEngine(BaseEngine):
         is_stored = str(status)[0] == "2"
         return {
             "type": "stored_second_order",
-            "severity": "high" if is_stored else "medium",
+            "severity": "High" if is_stored else "Medium",
             "title": "存储型二次触发（State Chain）",
             "description": (
                 f"参数 {param} 注入的存储标记 {token} 被持久化，并在消费端点 "
@@ -387,6 +400,41 @@ class StateChainEngine(BaseEngine):
         # (b) 非 4xx/3xx 跳转，且为 2xx 业务页
         if not (200 <= status < 300):
             return None
+
+        # (b+) 服务端自证越序：响应正文明确供认"未校验状态/身份即执行"。
+        # 小响应（纯文本/JSON 型业务端点）不满足"业务页 len>200 + 登录页对照"
+        # 的形态假设，但供认串本身就是状态校验缺失的直接证据 —— 跳过形态门
+        # 直接取证。判据锚定括号供认形态（"(impersonated …)"、"(state bypass)"），
+        # 裸词不匹配（如参数回显里恰好出现 bypass 字样），避免把纯回显当证据；
+        # 守卫用例 test_state_chain_no_fp_on_tiny_reflect 钉住无供认串的小响应仍判 None。
+        if _SELF_ATTEST_RE.search(text):
+            return {
+                "type": "state_order_bypass",
+                "severity": "Medium",
+                "title": "越序直达 / 状态校验缺失（State Chain）",
+                "description": (
+                    f"阶段端点 {url} 可在无前置状态/Cookie 的情况下直接访问并返回 HTTP {status}，"
+                    f"响应正文自证未校验状态即执行业务（供认串 {_SELF_ATTEST_RE.search(text).group(0)!r}），"
+                    f"说明该端点缺少状态校验，攻击者可跳过前置步骤直达关键业务逻辑。"
+                ),
+                "evidence": (
+                    f"直接请求 {url} 返回 HTTP {status}（len={len(text)}），"
+                    f"正文含服务端自证供认串：{text[:120]!r}"
+                ),
+                "remediation": (
+                    "对阶段端点增加会话/状态/权限校验，未经前置流程直接访问时返回 302/403，"
+                    "并校验步骤令牌与角色权限。"
+                ),
+                "recommendation": (
+                    "按业务流程前置条件校验令牌、步骤状态与用户身份，禁止越序直达关键业务端点。"
+                ),
+                "url": url,
+                "parameter": "",
+                "method": "GET",
+                "confidence": "medium",
+                "cvss": 5.0,
+            }
+
         # 业务页面形态：非登录/错误页，长度足够
         if len(text) <= 200:
             return None
@@ -424,7 +472,7 @@ class StateChainEngine(BaseEngine):
 
         return {
             "type": "state_order_bypass",
-            "severity": "medium",
+            "severity": "Medium",
             "title": "越序直达 / 状态校验缺失（State Chain）",
             "description": (
                 f"阶段端点 {url} 可在无前置状态/Cookie 的情况下直接访问并返回业务页面"

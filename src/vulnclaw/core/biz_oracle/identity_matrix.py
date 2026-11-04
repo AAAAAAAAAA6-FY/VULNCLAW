@@ -1106,6 +1106,12 @@ class IdentityMatrix:
     # ---------------------------------------------------- 请求分发
     async def request(self, identity: str, method: str, url: str, timeout: int = 10, **kwargs) -> tuple:
         """按身份发请求，返回 (status, text, headers)。匿名身份不经会话管理器（防被注入 Cookie）。"""
+        # 2026-10-31 P0：编排层伪参数（`_inv_nonce` 等 `_` 前缀）不是 aiohttp 参数。
+        # 现场证据：business_logic_engine.py:363 传 `_inv_nonce` 绕 scanner 响应缓存，
+        # 本方法原样透传给 aiohttp ⇒ TypeError 被下面的 except 吞成 (0,"",{})
+        # ⇒ 每条不变量腿读成"无响应" ⇒ 业务不变量层 100% 零命中。
+        for _pseudo_k in [k for k in kwargs if k.startswith("_")]:
+            kwargs.pop(_pseudo_k, None)
         if identity == "oracle_anon":
             if self._anon_session is None:
                 return 0, "", {}

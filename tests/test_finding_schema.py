@@ -102,7 +102,7 @@ class TestSchemaShape:
             assert to_schema_v1(_finding(status=state))["status"] == state
 
     def test_nested_views_are_json_serializable(self):
-        out = to_schema_v1(_finding(evidence="proof", burp_verified=True,
+        out = to_schema_v1(_finding(evidence="proof", cross_tool_confirmed=True,
                                     reproduction_steps=["1. do it"]))
         json.dumps(out, ensure_ascii=False)
 
@@ -114,7 +114,7 @@ class TestDetectionIndependence:
     @pytest.mark.parametrize("signal,level", [
         ({"rule_hit": "local_rule:sql_error"}, DET_RULE_MATCH),
         ({"evidence": "MySQL syntax error near '1''"}, DET_RESPONSE_EVIDENCE),
-        ({"burp_verified": True}, DET_VERIFICATION),
+        ({"cross_tool_confirmed": True}, DET_VERIFICATION),
         ({"exploit_reproduced": True}, DET_REPRODUCTION),
         ({"oob_confirmed": True}, DET_OOB_CONFIRMED),
     ])
@@ -146,7 +146,7 @@ class TestDetectionIndependence:
         assert out["status"] == STATUS_OOB_CONFIRMED
 
     def test_verification_never_upgrades_to_reproduction(self):
-        out = to_schema_v1(_finding(exploited=True, burp_verified=True,
+        out = to_schema_v1(_finding(exploited=True, cross_tool_confirmed=True,
                                     verdict="confirm", cross_confirmed=True))
         assert out["detection"][DET_VERIFICATION] is True
         assert out["detection"][DET_REPRODUCTION] is False
@@ -167,7 +167,7 @@ class TestDetectionIndependence:
         signals = [
             {DET_RULE_MATCH: {"rule_hit": "local_rule:x"}},
             {DET_RESPONSE_EVIDENCE: {"evidence": "body"}},
-            {DET_VERIFICATION: {"burp_verified": True}},
+            {DET_VERIFICATION: {"cross_tool_confirmed": True}},
             {DET_REPRODUCTION: {"exploit_reproduced": True}},
             {DET_OOB_CONFIRMED: {"oob_confirmed": True}},
         ]
@@ -197,7 +197,7 @@ class TestDetectionIndependence:
 
     def test_all_levels_can_coexist(self):
         out = to_schema_v1(_finding(
-            rule_hit="local_rule:x", evidence="proof", burp_verified=True,
+            rule_hit="local_rule:x", evidence="proof", cross_tool_confirmed=True,
             exploit_reproduced=True, oob_confirmed=True,
         ))
         assert all(out["detection"].values())
@@ -206,14 +206,14 @@ class TestDetectionIndependence:
 
     def test_verification_method_tokens(self):
         assert compute_detection(_finding(verification_method="local_rule:sqli"))[DET_RULE_MATCH]
-        assert compute_detection(_finding(verification_method="burp_replay_diff"))[DET_VERIFICATION]
+        assert compute_detection(_finding(verification_method="cross_confirm_replay_diff"))[DET_VERIFICATION]
         assert compute_detection(_finding(verification_method="oob_engine_confirmed"))[DET_OOB_CONFIRMED]
         # 降级/预算兜底不是验证
         for method in ("local_fallback", "budget_fallback", "ai_batch"):
             det = compute_detection(_finding(verification_method=method))
             assert det[DET_VERIFICATION] is (method == "ai_batch"), method
-        # "burp_replay_diff" 含 replay，但不得据此点亮 reproduction
-        assert compute_detection(_finding(verification_method="burp_replay_diff"))[DET_REPRODUCTION] is False
+        # "cross_confirm_replay_diff" 含 replay，但不得据此点亮 reproduction
+        assert compute_detection(_finding(verification_method="cross_confirm_replay_diff"))[DET_REPRODUCTION] is False
 
     def test_false_positive_only_on_explicit_negative(self):
         assert is_false_positive(_finding(ai_verdict="误报")) is True
@@ -379,7 +379,7 @@ class TestFindingId:
 # ============================================================
 class TestNormalizeCompat:
     def test_to_schema_v1_is_idempotent(self):
-        first = to_schema_v1(_finding(evidence="proof", burp_verified=True, source="param_mining"))
+        first = to_schema_v1(_finding(evidence="proof", cross_tool_confirmed=True, source="param_mining"))
         second = to_schema_v1(first)
         assert second == first
 
@@ -458,7 +458,7 @@ class TestStatusMachine:
         ({}, STATUS_CANDIDATE),
         ({"rule_hit": "local_rule:x"}, STATUS_CANDIDATE),
         ({"evidence": "body"}, STATUS_SUSPECTED),
-        ({"burp_verified": True}, STATUS_VERIFIED),
+        ({"cross_tool_confirmed": True}, STATUS_VERIFIED),
         ({"exploit_reproduced": True}, STATUS_REPRODUCED),
         ({"oob_confirmed": True}, STATUS_OOB_CONFIRMED),
         ({"ai_verdict": "误报"}, STATUS_FALSE_POSITIVE),
@@ -473,7 +473,7 @@ class TestStatusMachine:
 
     def test_derived_status_is_monotonic(self):
         # 既有 candidate 遇到验证证据 -> 升级，不降级
-        assert resolve_status(_finding(status=STATUS_CANDIDATE, burp_verified=True)) == STATUS_VERIFIED
+        assert resolve_status(_finding(status=STATUS_CANDIDATE, cross_tool_confirmed=True)) == STATUS_VERIFIED
         # 既有 verified 遇到更弱证据 -> 保持
         assert resolve_status(_finding(status=STATUS_VERIFIED, evidence="body")) == STATUS_VERIFIED
 
@@ -498,7 +498,7 @@ class TestStatusMachine:
     def test_gap_summary(self):
         stats = schema_gap_summary([
             _finding(rule_hit="local_rule:x"),
-            _finding(rule_hit="local_rule:x", burp_verified=True),
+            _finding(rule_hit="local_rule:x", cross_tool_confirmed=True),
             _finding(ai_verdict="误报"),
             "not-a-dict",
         ])

@@ -86,11 +86,11 @@ def _strength(f: Dict[str, Any]) -> Tuple[int, int, float]:
 # 场外证据/实锤字段——同指纹重复项合并时必须并入保留对象，避免证据链断裂
 # 与 sigma 多源证据计数失真（合并时逐键"覆盖"或"整体丢弃"都会丢证据）。
 _EVIDENCE_KEYS = (
-    "nuclei_result", "burp_evidence", "oob_evidence", "cross_tool_evidence",
+    "nuclei_result", "oob_evidence", "cross_tool_evidence",
     "sqlmap_extracted", "confirm_evidence", "exploit_payload", "reproduction_steps",
 )
 _BOOST_KEYS = (
-    "burp_verified", "burp_confirmed", "cross_confirmed", "cross_tool_confirmed",
+    "cross_confirmed", "cross_tool_confirmed",
     "oob", "oob_verified", "oob_confirmed", "oob_callback", "exploited",
     "exploit_verified", "sqlmap_confirmed", "confirmation_sources",
 )

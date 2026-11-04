@@ -114,24 +114,85 @@ class RenderSession:
     async def __aexit__(self, *_exc: Any) -> None:
         await self.close()
 
+    # ---- 环境自愈（仅驱动子进程作用域）----
+    @staticmethod
+    def _redirect_driver_temp() -> None:
+        """把 TMP/TEMP/TMPDIR 指到项目运行时 tmp（playwright 驱动子进程继承）。
+
+        为什么只在这里做：settings.py 已把 Python 进程内的 ``tempfile.tempdir``
+        钉到 ``_runtime_cache/tmp``，但那是**进程内变量**，playwright 启动的
+        Node 驱动子进程拿不到 —— 它按 ``os.environ`` 继承，而系统 %TEMP% 对
+        本机工具子进程不可写（见 settings.py:1897 的同源记录）。挑 start()
+        时机设置：只有真的要起浏览器才改环境，且失败保持原样（绝不 raise）。
+        """
+        import os
+        import tempfile as _tf
+        try:
+            target = _tf.gettempdir()
+            os.makedirs(target, exist_ok=True)
+            for var in ("TMP", "TEMP", "TMPDIR"):
+                os.environ[var] = target
+        except Exception:  # noqa: BLE001 - 环境自愈失败按原样继续
+            pass
+        # 2026-10-30：本机 %LOCALAPPDATA%\ms-playwright 只有别的 python 装的
+        # chromium_headless_shell-1243，venv playwright 1.61 要 1228 且 install
+        # 因驱动 mkdtemp EPERM 装不进默认目录 ⇒ 项目内已通过
+        # PLAYWRIGHT_BROWSERS_PATH=_runtime_cache/pw_browsers 装好 1228。
+        # 这里做无环境变量兜底：默认目录缺该版本时指到项目内目录（已存在则跳过）。
+        try:
+            if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
+                import shutil
+                from pathlib import Path as _Path
+                _default = _Path(os.environ.get("LOCALAPPDATA", "")) / "ms-playwright"
+                _need = _default / "chromium_headless_shell-1228"
+                if not _need.exists():
+                    _proj = _Path(__file__).resolve().parents[3] / "_runtime_cache" / "pw_browsers"
+                    if (_proj / "chromium_headless_shell-1228").exists():
+                        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_proj)
+        except Exception:  # noqa: BLE001 - 兜底失败按原样继续
+            pass
+
+    @staticmethod
+    def _launch_args() -> List[str]:
+        """chromium 启动参数：反自动化指纹 + 本机沙箱自愈。
+
+        2026-10-30：本机 chrome 自身沙箱初始化报
+        ``Sandbox cannot access executable ... 拒绝访问 (0x5)``（实测 `--dump-dom`
+        不带 --no-sandbox 直接失败、带则正常）⇒ Windows 上默认加 ``--no-sandbox``，
+        可用 ``VULNCLAW_RENDER_KEEP_SANDBOX=1`` 关闭（还原默认行为）。
+        """
+        import os
+        import sys
+        args = ["--disable-blink-features=AutomationControlled"]
+        if sys.platform == "win32" and not os.environ.get("VULNCLAW_RENDER_KEEP_SANDBOX"):
+            args.append("--no-sandbox")
+        return args
+
     async def start(self) -> bool:
         """启动渲染后端。成功返回 True；所有后端缺失/启动失败返回 False（调用方回退 HTTP）。
 
         后端优先级（fetch 路径）：scrapling(AsyncStealthySession) → patchright/playwright。
         dialog/evaluate 路径只用 playwright/patchright（scrapling 不暴露底层 Page 句柄）。
-        """
-        # 1) 隐身 fetch 后端（scrapling），独立于 playwright/patchright
+        """        # 1) 隐身 fetch 后端（scrapling），独立于 playwright/patchright
         self._stealth = await self._try_start_scrapling()
 
         # 2) playwright/patchright：用于 dialog/evaluate 与 fetch 兜底
         module, name = _load_backend()
         if module is not None:
+            # 2026-10-30：playwright 的 **Node 驱动子进程**对系统 %TEMP% 不可写
+            #（本机实测 mkdtemp 'C:\Users\39624\AppData\Local\Temp\playwright-artifacts-XXXXXX'
+            # → EPERM；同一目录 pwsh 可写 ⇒ 是子进程令牌属性，与
+            # vulnclaw/config/settings.py:1897 记录的"工具子进程 TEMP 不可写"同源）。
+            # settings 只钉了 Python 进程内的 tempfile.tempdir，**不会传给驱动子进程**
+            # ⇒ 在 launch 前把 TMP/TEMP/TMPDIR 显式指到项目运行时 tmp（子进程继承环境）。
+            # 只在 start() 里做、不污染全局环境；失败（目录建不出来）则保持原样。
+            self._redirect_driver_temp()
             try:
                 self._pw_ctx = module.async_playwright()
                 pw = await self._pw_ctx.__aenter__()
                 self._browser = await pw.chromium.launch(
                     headless=self.headless,
-                    args=["--disable-blink-features=AutomationControlled"],
+                    args=self._launch_args(),
                 )
                 self.backend = name or ""
                 self._sem = asyncio.Semaphore(self.max_pages)

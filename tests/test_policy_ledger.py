@@ -364,8 +364,24 @@ def test_no_subprocess_import():
 
 
 def test_archive_path_sits_next_to_ledger():
-    assert PL.archive_path().name == "policy_ledger.1.jsonl"
-    assert PL.archive_path().parent == PL.ledger_path().parent
+    """归档路径必须与主账本**同目录**，且指向一个**存在或即将创建**的代号。
+
+    2026-10-27 修：原断言写死 `== "policy_ledger.1.jsonl"`，但 `archive_path()`
+    的语义是「已有归档则返回**最后一代**，否则返回即将创建的第 1 代」——
+    只要本地存在任何一代归档（开发机/CI 缓存都可能留下），第 1 代断言就假红。
+
+    实测病灶：本机存在 `policy_ledger.2.jsonl` ⇒ 原断言红，而功能完全正常。
+    改为断言**语义**而非**具体代号**：同目录 + 文件名匹配 `policy_ledger.N.jsonl`。
+    """
+    ap = PL.archive_path()
+    assert ap.parent == PL.ledger_path().parent, "归档必须与主账本同目录"
+    import re as _re
+    assert _re.fullmatch(r"policy_ledger\.\d+\.jsonl", ap.name), (
+        f"归档文件名不符合 policy_ledger.<代>.jsonl 约定: {ap.name}")
+    # 无任何归档时，必须是第 1 代（这条才是原断言真正想守的东西）
+    if not PL.generations():
+        assert ap.name == "policy_ledger.1.jsonl", (
+            "没有任何归档时，archive_path() 应返回即将创建的第 1 代")
 
 
 def test_stats_reports_real_path_and_counts(ledger):

@@ -158,7 +158,7 @@ class DashboardServer:
                 "VULNCLAW 实时监控 Dashboard。REST 分组：\n"
                 "- api：扫描状态列表、扫描详情、漏洞列表、DAG 进度、Worker 状态、发起扫描（GET/POST /api/*，可选 X-Dashboard-Token 鉴权）；\n"
                 "- webhook：入站工具生态 ingestion。\n"
-                "POST /api/webhook/ingest 请求体：{\"format\": \"nuclei_jsonl|jsonl|vulnclaw_json|burp_xml|zap_json|sarif|csv|raw_http\", "
+                "POST /api/webhook/ingest 请求体：{\"format\": \"nuclei_jsonl|jsonl|vulnclaw_json|zap_json|sarif|csv|raw_http\", "
                 "\"payload\": \"文本\" | <JSON 数组> | <JSON 对象>}；payload 上限 5 MiB。"
             ),
             openapi_tags=[

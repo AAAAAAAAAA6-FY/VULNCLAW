@@ -21,8 +21,16 @@ cases:
     normal_resp: [200, "plain plasma page", {}]
     responses:
       /echo:
-        status: 200
-        body: "<h1>result</h1><img src=x onerror=alert(1)><svg/onload=alert(2)>"
+        # 2026-10-26 P2（mock 缝修复暴露）：引擎 check() 刻意忽略传入的 normal_resp、
+        # 用 `_get_normal_response()` 取**真实基线**（防"占位基线与真实响应不同导致
+        # 误报"，见引擎 :106 注释）⇒ 基线请求（q=x）与攻击变体共用同一 mock 键时，
+        # 基线被 marker 污染 ⇒ 正例判不出/负例反而检出（实测六连跑全 BAD）。
+        # 修法：`when` 按参数值区分 —— 基线（值恰为 x）回干净体，攻击变体回带 marker 体。
+        - when: "q~^x$"
+          status: 200
+          body: "plain plasma page"          # 与 normal_resp 逐字一致（干净基线）
+        - status: 200
+          body: "<h1>result</h1><img src=x onerror=alert(1)><svg/onload=alert(2)>"
     evidence_contains: "<img"
     reproduction: "curl -sS -m 8 'http://127.0.0.1:8080/echo' --data-urlencode \"q=%253Cimg%2520src%253Dx%2520onerror%253Dalert(1)%253E\"  # 双层编码(URL->HTML)剥壳后落回未过滤 HTML 上下文，html_event(<img) 族强回显"
 
@@ -35,8 +43,11 @@ cases:
     normal_resp: [200, "static page skeleton", {}]
     responses:
       /render:
-        status: 200
-        body: "<div>frame</div></script><script>alert(1)</script><!--"
+        - when: "cb~^x$"
+          status: 200
+          body: "static page skeleton"
+        - status: 200
+          body: "<div>frame</div></script><script>alert(1)</script><!--"
     evidence_contains: "</script>"
     reproduction: "curl -sS -m 8 'http://127.0.0.1:8080/render' --data-urlencode \"cb=%253C%252Fscript%253E%253Cscript%253Ealert(1)%253C%252Fscript%253E\"  # 双层编码剥壳还原出 </script><script> 逃逸原语，script_break/html_comment 族强回显"
 
@@ -49,8 +60,11 @@ cases:
     normal_resp: [200, "{\"hits\":[]}", {}]
     responses:
       /search:
-        status: 200
-        body: "SELECT * WHERE name=' OR '1'='1"
+        - when: "s~^x$"
+          status: 200
+          body: "{\"hits\":[]}"
+        - status: 200
+          body: "SELECT * WHERE name=' OR '1'='1"
     evidence_contains: "' OR '1'='1"
     reproduction: "curl -sS -m 8 'http://127.0.0.1:8080/search' --data-urlencode \"s=%2527%2520OR%2520%25271%2527%253D%25271\"  # JSON->HTML->URL 剥壳后还原为 SQL 语义 ' OR '1'='1，json_sql_polyglot 族强回显"
 
@@ -63,8 +77,11 @@ cases:
     normal_resp: [200, "leaf template", {}]
     responses:
       /view:
-        status: 200
-        body: "{{tpl}}<!--&{x}</t>"
+        - when: "t~^x$"
+          status: 200
+          body: "leaf template"
+        - status: 200
+          body: "{{tpl}}<!--&{x}</t>"
     evidence_contains: "</t>"
     reproduction: "curl -sS -m 8 'http://127.0.0.1:8080/view' --data-urlencode \"t=%257B%257Btpl%257D%257D%253C%2521--%2526%257Bx%253C%252Ft%253E\"  # 双层编码剥壳还原出 '{{tpl}}' '<!--&{x</t>' 模板语义破坏，tag_break/tag_polyglot 族强回显"
 

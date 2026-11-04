@@ -154,7 +154,7 @@ class TestProfileRegistry:
 class TestHelpTextMatchesRegistry:
     """`--help` 里列出的档位必须**恰好等于** `PROFILES` 的键集合。
 
-    此前 `cli.py` 漏 `budget`、`scan_main.py` 漏 `budget` + `burp-led`
+    此前 `cli.py` 漏 `budget`、`scan_main.py` 漏 `budget` + 另一个档位
     ⇒ 用户照 `--help` 拼档位名会被 `get_profile()` fail-closed 抛 ValueError。
     """
 
@@ -206,7 +206,7 @@ class TestHelpTextMatchesRegistry:
                 imported |= any(a.name == "_profile_help_text" for a in node.names)
         assert imported, (
             "scan_main.py 没有从 cli 导入 _profile_help_text ⇒ 两处 help 会各自漂移"
-            "（历史上正是这样漏掉 budget / burp-led 的）")
+            "（历史上正是这样漏掉档位名的）")
 
     def test_no_stale_handwritten_profile_list_anywhere(self):
         """⛔ 全仓不得再有手写的档位字面量列表。
@@ -215,7 +215,7 @@ class TestHelpTextMatchesRegistry:
         ⚠️ 第一版守卫栽在 `api` **本身也是档位名** ⇒ `api/status` 这类 URL 全被误报。
         ⇒ 必须数"命中几个档位名"，不能只问"有没有档位名"。
         """
-        known = {"fast", "standard", "deep", "low-noise", "oob", "api", "budget", "burp-led"}
+        known = {"fast", "standard", "deep", "low-noise", "oob", "api", "budget"}
         pat = re.compile(r"\b([a-z][a-z\-]*(?:/[^/\s\"',)]+)+)")
         offenders = []
         for p in list(SRC.rglob("*.py")) + list((ROOT / "docs").rglob("*.md")):
@@ -621,7 +621,7 @@ class TestDocsNoPhantomProfile:
                     continue          # 守卫/变异脚本自身必须引用它才能守住它
                 try:
                     lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
-                except Exception:
+                except Exception:  # noqa: BLE001 - [parse_toler] 单行解析失败只跳过
                     continue
                 for i, line in enumerate(lines, 1):
                     if not pat.search(line):
@@ -646,9 +646,9 @@ class TestDocsNoPhantomProfile:
     def test_env_example_does_not_teach_phantom_profile(self):
         """`.env.example` 是**模板**（会被照抄），绝不能教错档位。"""
         txt = (ROOT / ".env.example").read_text(encoding="utf-8")
-        offenders = [i for i, l in enumerate(txt.splitlines(), 1)
-                     if re.search(r"--profile\s+safe", l)
-                     and "订正" not in l and "不存在" not in l]
+        offenders = [i for i, line in enumerate(txt.splitlines(), 1)
+                     if re.search(r"--profile\s+safe", line)
+                     and "订正" not in line and "不存在" not in line]
         assert not offenders, f".env.example 仍在教 `--profile safe`：行 {offenders}"
 
     @pytest.mark.parametrize("rel,marker", sorted(_ANNOTATED.items()))

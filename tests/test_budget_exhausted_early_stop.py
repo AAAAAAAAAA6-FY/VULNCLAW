@@ -315,7 +315,6 @@ def test_non_budget_starve_keeps_dispatching(monkeypatch, ledger_registry):
     """breaker / killswitch / egress 只跳过本任务，绝不收尾整个派发循环。"""
     _patch_env(monkeypatch)
     for starve in (_pe._STARVE_BREAKER, _pe._STARVE_KILLSWITCH, _pe._STARVE_EGRESS):
-        ledger_registry = None  # 每次循环重建分桶，避免跨轮串账
         buckets = {}
 
         def _fake_get(target=""):

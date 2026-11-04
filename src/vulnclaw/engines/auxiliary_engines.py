@@ -26,6 +26,26 @@ from vulnclaw.engines.base import BaseEngine
 from typing import Dict, List, Tuple
 
 
+def _weak7_origin_gate(status, text, headers=None):
+    """weak7 来源闸门：判据命中后判定响应来源。
+
+    返回 (degrade: bool, src: str)。edge/generic_error → True（降 Info）；
+    application/unknown → False（照常判定，契约规定 unknown 不降级）。
+    接线错误大声报错，保守放行（参照 http_engines 既有先例）。
+    """
+    try:
+        from vulnclaw.core.response_origin import classify_origin
+    except ImportError as _wire_err:
+        logger.error(f"❌ response_origin 接线错误（不得静默降级）: {_wire_err}")
+        return False, "unknown"
+    try:
+        origin = classify_origin(status, text, headers)
+        return origin.source in ("edge", "generic_error"), origin.source
+    except Exception as _run_err:
+        logger.debug(f"suppressed exception (response_origin 运行时异常，保守放行): {_run_err}")
+        return False, "unknown"
+
+
 # ============================================================
 # 1. AntiScanDetector（修复版 - 页面相似度检测蜜罐）
 # ============================================================
@@ -507,13 +527,21 @@ class RequestSmugglingEngine(BaseEngine):
             status, text = self._parse_response(resp)
 
             if marker in text:
+                # weak7 来源闸门（层1）：错误页/边缘页回显请求行不算走私确认
+                # （11-01 事故：CDN 409 页回显注入串被误判 High）
+                _dg, _src = _weak7_origin_gate(status, text, resp[2] if isinstance(resp, tuple) and len(resp) >= 3 else None)
+                _sev, _typ = 'Critical', 'HTTP请求走私-CL.TE确认'
+                _evid = f'走私前缀 GET /{marker} 被后端直接处理并回显'
+                if _dg:
+                    _sev, _typ = 'Info', 'HTTP请求走私-CL.TE确认（边缘页回显，待人工确认）'
+                    _evid += f'（response_origin={_src}：判据命中但响应来自边缘/错误页，回显不能证明走私，需人工复核）'
                 findings.append({
                     'url': target,
-                    'type': 'HTTP请求走私-CL.TE确认',
-                    'severity': 'Critical',
+                    'type': _typ,
+                    'severity': _sev,
                     'engine_confidence': '高',
                     'confidence': 'high',
-                    'evidence': f'走私前缀 GET /{marker} 被后端直接处理并回显',
+                    'evidence': _evid,
                     'method': 'request_smuggling_confirmed'
                 })
             else:
@@ -523,13 +551,20 @@ class RequestSmugglingEngine(BaseEngine):
                     follow = await async_get(target, session=session, timeout=10, no_retry=True)
                     f_status, f_text = self._parse_response(follow)
                     if marker in f_text:
+                        # weak7 来源闸门（层1）：连接污染腿同样可被错误页污染判定
+                        _dg, _src = _weak7_origin_gate(f_status, f_text, follow[2] if isinstance(follow, tuple) and len(follow) >= 3 else None)
+                        _sev, _typ = 'Critical', 'HTTP请求走私-CL.TE确认'
+                        _evid = f'后续请求收到了走私前缀 GET /{marker} 的响应（连接被污染）'
+                        if _dg:
+                            _sev, _typ = 'Info', 'HTTP请求走私-CL.TE确认（边缘页回显，待人工确认）'
+                            _evid += f'（response_origin={_src}：污染响应来自边缘/错误页，不能证明走私，需人工复核）'
                         findings.append({
                             'url': target,
-                            'type': 'HTTP请求走私-CL.TE确认',
-                            'severity': 'Critical',
+                            'type': _typ,
+                            'severity': _sev,
                             'engine_confidence': '高',
                             'confidence': 'high',
-                            'evidence': f'后续请求收到了走私前缀 GET /{marker} 的响应（连接被污染）',
+                            'evidence': _evid,
                             'method': 'request_smuggling_confirmed'
                         })
                     elif f_status == 0 and 'timeout' in f_text.lower():

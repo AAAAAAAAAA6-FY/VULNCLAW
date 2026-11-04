@@ -23,6 +23,17 @@ class _ProbeEngine(BaseEngine):
 
     async def _probe(self, target: str, session):
         base = target.split("?")[0].rstrip("/")
+        hit = await self._probe_base(base, session)
+        if hit is None:
+            # 2026-10-30 hard_lab(8090) 归因：taskgen 的 global_scan 任务可能以深层端点
+            # （如 /actuator/env、/.git/config）为 target，直接拼接 PROBE_PATHS 会得到
+            # /actuator/env/actuator/env 这类 404 双拼 URL。此时回退到 origin 根重试一遍。
+            origin = "/".join(base.split("/", 3)[:3]) if base.count("/") >= 3 else base
+            if origin and origin != base:
+                hit = await self._probe_base(origin, session)
+        return hit
+
+    async def _probe_base(self, base: str, session):
         for path in getattr(self, "PROBE_PATHS", []):
             probe_url = f"{base}/{path.lstrip('/')}"
             try:

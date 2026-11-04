@@ -18,7 +18,16 @@ WHY：这是扫描器此前**完全空白**的一类漏洞。业务逻辑的本�
     （哪些参数像金额/状态/归属/幂等键），build_plans 只对**适用**的不变量生成
     探针计划，judge 用数值与结构证据判定，to_finding 仅在命中时成型证据。
 
-三路都**只读**：不写业务状态、不重复提交订单、不提取数据。
+  路 D · 动作不变量差分（本文件 _probe_action_invariants，2026-10-31）
+    路 A / 路 C 的判定都以 `extract_response_signature().success_indicator` 为
+    前置，纯文本响应（`<pre>balance=…</pre>` / `ok` 之类）没有 JSON 成功字段时
+    恒 `inconclusive` ⇒ 永远判不出违规。而"**接受本应被拒绝的非法业务输入**"
+    本身就是不变量违反：同一动作发两次（或一次合法 + 一次越权/负数/跳状态），
+    两次都成功即自证，不需要跨端点对照。复用 invariant_diff_engine 的差分判据
+    （playbook 引擎已在用同一套），并对裸端点按路径语义**合成**探测参数名——
+    真实扫描器拿到的大多是无 query 的端点，缺这一层则差分器全 None。
+
+四路都**只读**：不写业务状态、不重复提交订单、不提取数据。
 """
 from __future__ import annotations
 
@@ -42,6 +51,48 @@ _ONESHOT_TOKENS = (
     "use", "checkin", "sign", "transfer", "pay", "order",
     "优惠", "核销", "领取", "兑换", "支付", "下单", "签到",
 )
+
+#: 路 D 的参数合成表：按 invariant_diff_engine 的 kind 分类补齐"被篡改的参数"。
+#  只补**缺失**的参数，绝不覆盖目标原有参数（合成值都带 invprobe/probe_ 前缀，
+#  便于在证据里回溯是哪次探测）。
+_ACTION_PARAM_SEEDS = {
+    "binding": (("token", "invprobe_token"), ("user", "probe_owner")),
+    "amount": (("amt", "1"),),
+    "once": (("code", "INVPROBE1"),),
+    "state": (("oid", "vsp_probe_oid"), ("ok", "1")),
+}
+
+_INV_ENGINE = None
+
+
+def _inv_engine():
+    """惰性单例（import 也惰性：避免引擎包初始化期互相拖死）。"""
+    global _INV_ENGINE
+    if _INV_ENGINE is None:
+        from vulnclaw.engines.invariant_diff_engine import InvariantDiffEngine
+        _INV_ENGINE = InvariantDiffEngine(timeout=10)
+    return _INV_ENGINE
+
+
+def _path_of(url: str) -> str:
+    return urlsplit(str(url or "")).path or "/"
+
+
+def _seed_action_query(url: str, kinds) -> str:
+    """按 kind 给裸端点补上探测参数名；已有同名参数则保留目标原值。"""
+    parts = urlsplit(str(url or ""))
+    pairs = list(parse_qsl(parts.query, keep_blank_values=True))
+    existing = {k for k, _v in pairs}
+    for kind in kinds:
+        for name, value in _ACTION_PARAM_SEEDS.get(kind, ()):
+            if name in existing:
+                continue
+            pairs.append((name, value))
+            existing.add(name)
+    if not pairs:
+        return str(url or "")
+    return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                       urlencode(pairs), parts.fragment))
 
 
 class BusinessLogicEngine(BaseEngine):
@@ -93,7 +144,7 @@ class BusinessLogicEngine(BaseEngine):
                     "probes": res.get("probes", []),
                 },
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - check 单次失败记 debug 返回 None，不中断整轮引擎
             logger.debug("business_logic.check failed: %s", exc)
             return None
 
@@ -104,7 +155,7 @@ class BusinessLogicEngine(BaseEngine):
             qs = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
             v = qs.get(param)
             return [str(v)] if v is not None else []
-        except Exception:
+        except Exception:  # noqa: BLE001 - [probe] URL 解析失败即无参数样本
             return []
 
     # ---------------------------------------------------------------- 幂等性
@@ -162,7 +213,7 @@ class BusinessLogicEngine(BaseEngine):
                     "same_shape": same_shape,
                 },
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 幂等性判定失败记 debug，按未确认处理
             logger.debug("idempotency check failed: %s", exc)
             return None
 
@@ -203,7 +254,7 @@ class BusinessLogicEngine(BaseEngine):
                     },
                 }
             return None
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 有状态幂等判定失败记 debug，按未确认处理
             logger.debug("stateful idempotency failed: %s", exc)
             return None
 
@@ -216,7 +267,7 @@ class BusinessLogicEngine(BaseEngine):
                 if qs.get(k):
                     return str(qs[k])[:80]
             return ""
-        except Exception:
+        except Exception:  # noqa: BLE001 - [probe] URL 解析失败即无标识值
             return ""
 
     # ================================================================
@@ -308,10 +359,45 @@ class BusinessLogicEngine(BaseEngine):
                         "reproduce_command") or plan.legs[0].purpose
                     findings.append(finding)
             return findings
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 不变量检查失败记 debug，按未确认处理
             logger.debug("check_invariants failed: %s", exc)
             return []
 
+
+    # ------------------------------------------------------------------
+    async def _probe_action_invariants(self, url: str) -> Optional[Dict[str, Any]]:
+        """路 D：动作不变量差分（不依赖 JSON 成功字段，也不需要外部 session）。
+
+        判据全部来自 `invariant_diff_engine`（成对/重复请求 + 拒绝词缺失）：
+          · binding：同一 token 换身份后仍成功 ⇒ 凭证绑定缺失（越权重置/兑换）；
+          · amount ：同一金额位投负值仍成功 ⇒ 金额不守恒；
+          · once   ：同一一次性凭证连发两次都成功 ⇒ 一次性不变量违反；
+          · state  ：补 `ok=1` 直接推进状态 ⇒ 状态机跳跃。
+        只在端点路径命中对应动作语义时才发请求（`_kind_of` 按 path 分类），
+        裸端点先按语义合成参数名；一切异常都按"未确认"返回 None。
+        """
+        raw = str(url or "")
+        if not raw.startswith(("http://", "https://")):
+            return None
+        try:
+            eng = _inv_engine()
+            kinds = list(eng._kind_of(raw) or [])
+            if not kinds:
+                return None
+            probe_url = _seed_action_query(raw, kinds)
+            finding = await eng.diagnose(probe_url)
+        except Exception as exc:  # noqa: BLE001 - 单端点差分失败按未确认处理
+            logger.debug("action invariant probe failed for %s: %s", raw, exc)
+            return None
+        if not finding:
+            return None
+        trace = (finding.get("evidence_trace") or [{}])[0]
+        finding.setdefault("engine", self.name)
+        finding.setdefault("url", raw)
+        finding.setdefault(
+            "reproduce_command",
+            f"重复/换值请求 {probe_url}（kind={trace.get('kind')}）")
+        return finding
 
     async def scan(self, target: str, session, **kwargs):
         """端点级全局入口（2026-10-18 接线）：幂等性（路 A）+ 业务不变量（路 C）。
@@ -355,7 +441,23 @@ class BusinessLogicEngine(BaseEngine):
                     out.append(f)
             except Exception as _e:  # noqa: BLE001 - 单端点失败不影响其余
                 logger.debug("invariants failed for %s: %s", ep, _e)
+        # 路 D：动作不变量差分（裸端点也能判；session 为 None 时同样有效，
+        # invariant_diff_engine 自带传输层）。放在路 C 之后，只补路 C 判不出的。
+        for ep in [target] + [e for e in list(endpoints)[:32] if e != target]:
+            try:
+                act = await self._probe_action_invariants(str(ep))
+            except Exception as _e:  # noqa: BLE001 - 差分失败按未确认处理
+                logger.debug("action invariants failed for %s: %s", ep, _e)
+                continue
+            if not act:
+                continue
+            key = (str(act.get("type") or ""), str(act.get("url") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(act)
         return out
+
     async def _inv_fetch(self, leg_url: str, method: str, session, spec,
                          identity_matrix, timeout: int):
         """发一条探针腿，返回 business_invariants.Leg；失败返回 None。"""
@@ -363,7 +465,6 @@ class BusinessLogicEngine(BaseEngine):
             kwargs = {"_inv_nonce": uuid4().hex}
             if method.upper() == "POST" and spec.form:
                 kwargs["data"] = dict(spec.form)
-            resp = None
             role = str(spec.identity_role or "")
             if identity_matrix is not None and role:
                 status, text, headers = await identity_matrix.request(
@@ -376,7 +477,7 @@ class BusinessLogicEngine(BaseEngine):
                 return None
             return _binv.Leg(spec.label, method.upper(), leg_url, int(status),
                              str(text or ""), dict(headers or {}), role, spec.purpose)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 单条不变量腿失败记 debug，其余腿继续
             logger.debug("invariant leg %s failed: %s", leg_url, exc)
             return None
 
@@ -391,7 +492,6 @@ class BusinessLogicEngine(BaseEngine):
     async def _resolve_identities(self, matrix, pairs, endpoint: str = ""):
         """向身份矩阵要 owner/attacker 两个身份值；拿不到 ⇒ 空 dict（fail-closed）。"""
         try:
-            mgr = getattr(matrix, "_mgr", None) or matrix
             roles = matrix.list_identities() or []
             if len(roles) < 2:
                 return {}
@@ -416,7 +516,7 @@ class BusinessLogicEngine(BaseEngine):
                                        "owner_value": owner_val,
                                        "attacker_value": attacker_val,
                                        "request_desc": "A/B 双身份改写同一资源"}}
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 身份解析失败记 debug，按无法确认处理
             logger.debug("identity resolve failed: %s", exc)
             return {}
 

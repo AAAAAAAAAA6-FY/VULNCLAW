@@ -15,11 +15,11 @@ from vulnclaw.core.coverage import CoverageLedger
 
 def test_degradation_state_persisted_in_snapshot():
     """降级状态必须进 snapshot（⇒ coverage.json），否则报告/回归都看不到。"""
-    l = CoverageLedger("http://t")
-    l.mark_ai_degraded("verify", "ai_unavailable")
-    l.mark_ai_degraded("verify", "ai_unavailable")   # 幂等
-    l.mark_ai_degraded("report", "ai_unavailable")
-    s = l.snapshot()
+    ledger = CoverageLedger("http://t")
+    ledger.mark_ai_degraded("verify", "ai_unavailable")
+    ledger.mark_ai_degraded("verify", "ai_unavailable")   # 幂等
+    ledger.mark_ai_degraded("report", "ai_unavailable")
+    s = ledger.snapshot()
     deg = s["degradation"]
     assert deg["ai_degraded"] is True
     assert deg["degraded_phases"] == ["verify", "report"]
@@ -28,13 +28,13 @@ def test_degradation_state_persisted_in_snapshot():
 
 def test_not_executed_reason_buckets_are_separated():
     """「因 AI 不可用未执行」与「门卫拒绝」必须分开统计（原因完全不同）。"""
-    l = CoverageLedger("http://t")
-    l.record_not_executed("http://t/a", "xss", "ai_unavailable")
-    l.record_not_executed("http://t/b", "sqli", "ai_unavailable")
-    l.record_not_executed("http://t/c", "lfi", "guard_rejected")
-    l.record_not_executed("http://t/d", "cmdi", "danger_blocked")
-    l.record_not_executed("http://t/e", "rce", "some_other")
-    b = l.snapshot()["degradation"]["not_executed_by_reason"]
+    ledger = CoverageLedger("http://t")
+    ledger.record_not_executed("http://t/a", "xss", "ai_unavailable")
+    ledger.record_not_executed("http://t/b", "sqli", "ai_unavailable")
+    ledger.record_not_executed("http://t/c", "lfi", "guard_rejected")
+    ledger.record_not_executed("http://t/d", "cmdi", "danger_blocked")
+    ledger.record_not_executed("http://t/e", "rce", "some_other")
+    b = ledger.snapshot()["degradation"]["not_executed_by_reason"]
     assert b["ai_unavailable"] == 2, b
     assert b["guard_rejected"] == 2, b
     assert b["other"] == 1, b
@@ -71,8 +71,8 @@ def test_regression_excludes_degraded_scan(tmp_path):
 
 def test_red_degradation_state_was_not_persisted():
     """RED 对照：改动前 coverage 快照里**没有** degradation 段。"""
-    l = CoverageLedger("http://t")
-    s = l.snapshot()
+    ledger = CoverageLedger("http://t")
+    s = ledger.snapshot()
     assert "degradation" in s, "本轮新增了 degradation 段"
     # 旧字段仍在（不能把既有可观测性改没了）
     for k in ("schema_version", "rows", "rollup", "gaps", "stats", "complete"):

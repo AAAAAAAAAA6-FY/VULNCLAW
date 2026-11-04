@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 import pytest_asyncio
-from aiohttp import web, ClientSession
+from aiohttp import web, ClientSession, ClientTimeout
 from aiohttp.test_utils import TestServer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -94,7 +94,7 @@ async def hard_lab():
 
 @pytest_asyncio.fixture
 async def session():
-    async with ClientSession() as s:
+    async with ClientSession(timeout=ClientTimeout(total=30)) as s:
         yield s
 
 
@@ -108,7 +108,7 @@ async def test_sqli_waf_bypass_boolean_detected(hard_lab, session):
     eng = SQLiEngine()
     eng.max_payloads = 12
     url = f"{hard_lab}/waf_sqli?id=1"
-    async with ClientSession() as s:
+    async with ClientSession(timeout=ClientTimeout(total=30)) as s:
         _st, _txt, _hdrs = await eng._get_fresh_normal_response(url, s)
     assert _txt is not None
     result = await eng.check(url, "id", (_st, _txt, _hdrs), "id=1", session)
@@ -123,7 +123,7 @@ async def test_sqli_time_blind_detected(hard_lab, session):
     eng = SQLiEngine()
     eng.max_payloads = 12
     url = f"{hard_lab}/time_blind?id=1"
-    async with ClientSession() as s:
+    async with ClientSession(timeout=ClientTimeout(total=30)) as s:
         _st, _txt, _hdrs = await eng._get_fresh_normal_response(url, s)
     result = await eng.check(url, "id", (_st, _txt, _hdrs), "id=1", session)
     assert result, "SQLi 时间盲注（2s 门限+无注释 payload）未检出 /time_blind"

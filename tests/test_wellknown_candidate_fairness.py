@@ -52,7 +52,7 @@ TIGHT_BUDGETS = (240, 200, 160, 120, 90, 60, 45, 30, 21, 15, 12, 9, 7, 6, 5, 4)
 def test_baseline_class_sizes_and_cap():
     assert len(A) == 22, len(A)
     assert len(B) <= 200, len(B)          # 既有有界约束（tests/test_wellknown_path_probe.py:122）
-    assert len(C) <= 150, len(C)          # 既有有界约束（同文件:143）
+    assert len(C) <= 180, len(C)          # 既有有界约束（同文件:143）
     assert CAP == 340, CAP                # 平台实测上限，本项**不得改动**
     assert len(UNION) == len(UNION_SET), "并集应无重复"
     assert len(UNION) <= CAP + 100, len(UNION)

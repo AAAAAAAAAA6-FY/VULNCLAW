@@ -24,7 +24,7 @@ import os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 import json  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 import time  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
-from vulnclaw.core.timeout_resolver import resolve_timeout
+from vulnclaw.core.timeout_resolver import resolve_timeout  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 from vulnclaw.core.logger import audit_suppressed, logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
 
 
@@ -229,6 +229,16 @@ async def collect_line_targets(brief: dict, budget: int = 0) -> list:
             # 相对路径/非 http(s) scheme 交由调用方/上游处理（此处不拼接，避免双归一）
             if not u.startswith(("http://", "https://")):
                 continue
+            # 2026-10-30：校准端点闸门——/__baseline__ 这类 ground-truth 路由不进
+            # 扫描目标池（与 core/utils.merge_endpoints 的 _is_calibration_endpoint
+            # 同口径）。硬靶 8091 实测：baseline JSON 响应被 CVE 模板关键词弱匹配
+            # （Shellshock/Struts2），AI 复核又按"涉及已知 CVE"误判真实 ⇒ 2 条 FP。
+            try:
+                from vulnclaw.core.utils import _is_calibration_endpoint as _is_calib
+                if _is_calib(u):
+                    continue
+            except Exception:  # noqa: BLE001 - 导入失败不阻断目标收集
+                pass
             try:
                 p = _up(u)
                 # 端点级扫描目标：剥离 query/fragment，同一路径不同 query 视为同一端点
@@ -608,6 +618,71 @@ async def _native_template_audit(
         logger.info(f"🧬 [原生模板审计] 一致样例: {tid}")
 
 
+def _parse_nuclei_stats(stderr: str) -> List[Dict]:
+    """解析 nuclei `-sj`（stats-json）在 stderr 上的覆盖度快照。
+
+    见 docs/records/incidents/2026-11-01-nuclei-cves-subdir-dominates-runtime.md ——
+    修复前平台把「覆盖只剩 4% 就 exit 0」读成「扫完无发现 + success=true」，
+    因为它只看 `-o` 的字节数，从不问「模板跑完了吗」。`-sj` 每 `-si N` 秒往
+    **stderr** 写一行 JSON（实测 `-silent` 不影响），取最后一行即终态。
+
+    返回按到达顺序的 dict 列表；任何异常退化为空列表（绝不抛出）。
+    """
+    out: List[Dict] = []
+    try:
+        for line in str(stderr or "").splitlines():
+            line = line.strip()
+            if not line.startswith("{") or "percent" not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(d, dict) and "percent" in d:
+                out.append(d)
+    except Exception:  # noqa: BLE001 - 统计串坏掉不影响扫描结果
+        audit_suppressed()
+    return out
+
+
+def _nuclei_stats_usage(stats: List[Dict]) -> Dict:
+    """把最后一条 stats 快照压成 tool_usage.jsonl 的附加字段。"""
+    if not stats:
+        return {}
+    last = stats[-1]
+
+    def _int(key: str):
+        try:
+            return int(last.get(key))
+        except (TypeError, ValueError):
+            return None
+
+    _cov = _int("percent")
+    _req = _int("requests")
+    _err = _int("errors")
+    # 裁决口径（实测依据见 _runtime_cache/tmp/stats_probe.txt）：
+    # 死端口也会报 percent=100，所以「不可达」只能靠 errors >= requests 认定；
+    # 反过来 percent<90 说明模板没跑完 —— 这两种都不能被读成「扫完无发现」。
+    if _req is None or _req <= 0:
+        _verdict = "unknown"
+    elif _err is not None and _err >= _req:
+        _verdict = "unreachable"
+    elif _cov is not None and _cov < 90:
+        _verdict = "partial"
+    else:
+        _verdict = "complete"
+    return {
+        "coverage_percent": _cov,
+        "requests": _req,
+        "request_total": _int("total"),
+        "request_errors": _err,
+        "matched": _int("matched"),
+        "templates_loaded": _int("templates"),
+        # complete = 可以当「扫完无发现」用；其余三种一律不能。
+        "coverage_verdict": _verdict,
+    }
+
+
 def _parse_nuclei_output(output_file: str) -> List[Dict]:
     """解析 nuclei `-o`(jsonl) 输出为统一结果列表。
 
@@ -799,27 +874,87 @@ async def run_nuclei_async(
             )
         else:
             _target_arg = ["-u", target]
+        # 见 docs/records/incidents/2026-10-31-nuclei-rate-limit-starves-scan.md ——
+        # `-c` 此前**从不传**，nuclei 只能吃默认并发 25。实测同一端点（critical,high，
+        # 4252 模板 / 10205 请求）：并发 25 ⇒ RPS 38（288s）；并发 50 ⇒ RPS 47（218s）；
+        # 并发 150 且 `-rl 300` ⇒ RPS 95（109s）。限流 `-rl` 是天花板、并发是实际吞吐，
+        # 两个都受制时改任意一个都不动 RPS —— 故此处必须同时显式给 `-c`。
         args = _target_arg + [
             "-severity", severity,
             "-o", output_file,
             "-timeout", str(settings.nuclei_per_host_timeout),
             "-retries", str(settings.nuclei_retries),
             "-rl", str(settings.nuclei_rate_limit),
+            "-c", str(max(1, int(settings.nuclei_concurrency or 1))),
         ]
         # 见 docs/records/incidents/2026-09-20-nuclei-template-not-recursive.md —— `-t <模板库根目录>` **不递归**：根目录下只有协议子目录（实测 top_level_yaml=0）⇒ nuclei 报 `no templates found`、整轮全灭，而平台自检是**递归**统计报 OK(13786)，两套口径不一致长期掩盖了这个 P1。故逐个显式传协议子目录（workflows 走 `-w`；helpers/profiles/cve_index 排除）。
-        _tpl_subs = [d for d in (
-            "http", "dns", "network", "ssl", "cloud", "headless",
-            "javascript", "file",
-        ) if os.path.isdir(os.path.join(_tdir_abs, d))]
-        if _tpl_subs:
-            for _sub in _tpl_subs:
-                args.extend(["-t", os.path.join(_tdir_abs, _sub)])
+        # 2026-10-31（第二道瓶颈，实测数据见 docs/records/incidents/
+        # 2026-10-31-nuclei-protocol-dirs-collapse-rps.md）：
+        # 原来**无差别**加载 8 个协议子目录，但绝大多数模板与本目标协议无关，
+        # 且无关协议的分支在 HTTP 目标上会**空转到超时**，把整轮 RPS 拖死。
+        #   http 单独          ⇒ 10205 请求 / RPS 206 / 53.7s
+        #   http + ssl         ⇒ 10250 请求 / RPS  28 / 370.9s   （+317s！）
+        #   8 个子目录全挂      ⇒ 10556 请求 / RPS  26 / 401.4s
+        # ⇒ `ssl` 子目录是主要拖累（对 http:// 目标逐个 TLS 握手 + 超时重试），
+        #   其余 dns/network/cloud/headless/javascript/file 同理。
+        # 修法：按目标 scheme 选协议子目录（http 恒选；https 追加 ssl；
+        # 裸主机名才追加 dns/network）。file/cloud/headless/javascript 与
+        # 常规 http(s) 目标无关，默认不加载，需要时用
+        # `NUCLEI_EXTRA_PROTOCOL_DIRS` 显式追加（逗号分隔）。
+        _tl = str(target or "").strip().lower()
+        _want = ["http"]
+        if _tl.startswith("https://"):
+            _want.append("ssl")
+        if "://" not in _tl:
+            _want.extend(["dns", "network"])
+        _extra_dirs = [
+            s.strip() for s in str(
+                settings.nuclei_extra_protocol_dirs or ""
+            ).split(",")
+            if s.strip()
+        ]
+        for _e in _extra_dirs:
+            if _e not in _want:
+                _want.append(_e)
+        _tpl_subs = [d for d in _want if os.path.isdir(os.path.join(_tdir_abs, d))]
+        # 见 docs/records/incidents/2026-11-01-nuclei-cves-subdir-dominates-runtime.md ——
+        # `http/cves` 独占 4320 条模板，是整轮耗时来源：含 cves 398.7s（平台路径实测，
+        # 超 120s cap 三倍），排除后其余 16 子目录仅 17.7s / 3532 请求 / percent=100。
+        # 故按子目录细化加载：http 拆成它下面的二级目录逐个 `-t`，默认剔除 cves；
+        # CVE 由 `-id` 定向复扫承担（recon 已知组件版本时精确命中）。
+        _include_cve = bool(settings.nuclei_include_cve_templates)
+        _tpl_paths: list[str] = []
+        for _sub in _tpl_subs:
+            _abs_sub = os.path.join(_tdir_abs, _sub)
+            _kids = [d for d in sorted(os.listdir(_abs_sub))
+                     if os.path.isdir(os.path.join(_abs_sub, d))] if _sub == "http" else []
+            if not _kids:
+                _tpl_paths.append(_abs_sub)
+                continue
+            if not _include_cve:
+                _kids = [d for d in _kids if d != "cves"]
+            _tpl_paths.extend(os.path.join(_abs_sub, d) for d in _kids)
+        if _tpl_paths:
+            for _p in _tpl_paths:
+                args.extend(["-t", _p])
             logger.info(
-                f"🧬 [Nuclei] 模板按协议子目录显式加载 {len(_tpl_subs)} 个: "
-                f"{', '.join(_tpl_subs)}（根目录直挂会被 nuclei 判为 no templates）"
+                f"🧬 [Nuclei] 模板按子目录细化加载 {len(_tpl_paths)} 个"
+                f"（含 cves={_include_cve}；http/cves 独占 4320 模板，默认走 -id 定向复扫）"
             )
         else:
             args.extend(["-t", _tdir_abs])
+        # 见 docs/records/incidents/2026-11-01-nuclei-max-host-error-aborts-scan.md ——
+        # nuclei 默认 `-mhe 30`，命中 30 个请求错误就**跳过整台主机**并正常退出，
+        # 平台只看到 exit=0 + 空 `-o`，误判为"扫完无发现"（实测覆盖只剩 4%）。
+        # 靶场/带 WAF 的目标错误量上千，必须关掉这个熔断，覆盖才完整。
+        if bool(settings.nuclei_disable_max_host_error):
+            args.append("-nmhe")
+        # 见 docs/records/incidents/2026-11-01-nuclei-cves-subdir-dominates-runtime.md ——
+        # `-sj` 让 nuclei 把 {percent, requests, total, errors, matched} 写到 stderr，
+        # 这是平台唯一能判断「模板真的跑完了吗」的信号源。缺了它，
+        # 「覆盖 4% 就 exit 0」与「扫完无发现」在平台侧完全同形。
+        # 实测（_runtime_cache/tmp/stats_probe.txt）：`-silent` 不影响 stderr 输出。
+        args.extend(["-sj", "-si", "5"])
         args.append("-disable-update-check")
         # 见 docs/records/incidents/2026-09-29-nuclei-interactsh-hang.md —— nuclei 启动即向**境外 interactsh OOB** 注册客户端，本环境不可达 ⇒ 卡在 `178.128.212.209:443` 握手：进程活着、CPU 78s 只 +0.7s、**一个目标请求都不发**（平台侧即"卡死"，且让整轮扫描在 recon 阶段白等）。NUCLEI_NO_INTERACTSH=1 ⇒ 传 `-no-interactsh` 跳过注册（代价：放弃 OOB 型模板）。
         if bool(settings.nuclei_no_interactsh):
@@ -857,7 +992,19 @@ async def run_nuclei_async(
                 f"🧬 [Nuclei] 本次启用 tags: {', '.join(tag_list)}"
                 + (f"（跳过 {exclude_severity} 级模板）" if exclude_severity else "")
             )
-        tool_result = await run_tool("nuclei", args=args, timeout=timeout)
+        # 覆盖度只能进程跑完才拿到 ⇒ 传 callable，run_tool 在 finally 里求值。
+        def _usage_of(_res):
+            try:
+                _r = _res or {}
+                return _nuclei_stats_usage(_parse_nuclei_stats(
+                    str(_r.get("stderr") or "") + "\n"
+                    + str(_r.get("stderr_tail") or "")
+                ))
+            except Exception:  # noqa: BLE001 - 度量失败绝不影响主返回
+                return {}
+
+        tool_result = await run_tool("nuclei", args=args, timeout=timeout,
+                                     usage_extra=_usage_of)
         # 2026-10-25（清单4）：run_tool 判失败且 -o 一个字节都没有 ⇒ 工具根本没跑成。
         # 判据用 file_size==0 而不是 exists()：output_file 已被 NamedTemporaryFile
         # 预创建，路径恒存在；也不能用 code!=0（nuclei 发现漏洞时本就非 0 退出）。
@@ -871,6 +1018,39 @@ async def run_nuclei_async(
         out = tool_result.get("stdout", "")
         err = tool_result.get("stderr", "")
         cmd = tool_result.get("cmd", "nuclei " + " ".join(args))
+        # ---- 覆盖度裁决（2026-11-01）：把「跑完了吗」和「有发现吗」分开 ----
+        # 判据只认 -sj 的终态快照，不看 -o 字节数（空文件既可能是干净也可能是没跑）。
+        # `stderr` 被 `_STDERR_LIMIT=500` 砍了头部，终态 stats 在 `stderr_tail` 里；
+        # 两段拼起来解析，`_parse_nuclei_stats` 取最后一条即终态快照。
+        _stats = _parse_nuclei_stats(
+            str(err or "") + "\n" + str(tool_result.get("stderr_tail") or "")
+        )
+        _usage = _nuclei_stats_usage(_stats)
+        _cov = _usage.get("coverage_percent")
+        _req = _usage.get("requests")
+        _errn = _usage.get("request_errors")
+        if not _stats:
+            logger.warning("🧬 [Nuclei] 未拿到 -sj 统计（stderr 无 stats 行）"
+                           "⇒ 本轮无法判断覆盖度，0 命中只能记为「未知」")
+        elif _req is not None and _req > 0 and _errn is not None and _errn >= _req:
+            _nuclei_degrade(
+                f"目标不可达：{_req} 个请求全部失败（errors={_errn}，matched=0）"
+                f"⇒ 与「扫完无发现」不是一回事",
+                target=target, call_site="cve_nuclei.run_nuclei_async",
+            )
+        elif _cov is not None and _cov < 90:
+            _nuclei_degrade(
+                f"模板未跑完：覆盖仅 {_cov}%（{_req}/{_usage.get('request_total')} 请求，"
+                f"errors={_errn}，templates={_usage.get('templates_loaded')}）"
+                f"⇒ 本轮「0 命中」不成立，不得据此断言无漏洞",
+                target=target, call_site="cve_nuclei.run_nuclei_async",
+            )
+        if _usage:
+            logger.info(
+                "🧬 [Nuclei] 覆盖度 %s%%（%s/%s 请求，errors=%s，matched=%s）"
+                % (_cov, _req, _usage.get("request_total"),
+                   _errn, _usage.get("matched"))
+            )
         results = []
         file_size = os.path.getsize(output_file) if os.path.exists(output_file) else 0
         if code == 0:

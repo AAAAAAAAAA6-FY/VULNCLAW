@@ -77,6 +77,24 @@ class IDOREngine(BaseEngine):
         'password_hash': r'[a-f0-9]{32,64}',
     }
 
+    # 身份语义叶子键：用于嵌套响应的属主差分（如 data.user / data.owner.name）
+    IDENTITY_KEYS = frozenset({
+        "user", "username", "name", "owner", "account", "userid", "user_id",
+        "uid", "email", "phone", "mobile", "nickname", "nick", "member",
+        "customer", "client", "tenant", "login", "accountname", "account_name",
+    })
+
+    # 身份资源路径：这类端点才值得补别名探针/身份头探针，把请求量收在可控范围
+    IDENTITY_PATH_RE = re.compile(
+        r'/(profile|user|users|account|accounts|member|members|me|customer|'
+        r'client|owner|tenant|order|orders)(/|$|\?)', re.I)
+
+    # 属主参数别名：调度侧默认补的探针是 ?id=1，而靶点常只读 user_id/uid
+    ID_ALIASES = ["user_id", "uid", "user"]
+
+    # 身份头：越权也可由请求头驱动（X-User-Id 等），参数探针无果时才探测
+    IDENTITY_HEADERS = ["X-User-Id", "X-User", "X-Auth-User"]
+
     # ============================================================
     # 修复：check 方法返回候选线索（不再恒返回 None）
     # ============================================================
@@ -241,6 +259,7 @@ class IDOREngine(BaseEngine):
         for ep in endpoints:
             if not isinstance(ep, str) or not ep:
                 continue
+            _before = len(findings)
             for param, original in self._extract_id_params(ep):
                 mutations = [m for m in self._generate_id_mutations(original)
                              if m not in ("", None) and m != original]
@@ -264,14 +283,75 @@ class IDOREngine(BaseEngine):
                             'engine_confidence': '疑似真实漏洞',
                             'confidence': 'medium',
                             'evidence': (
-                                f'同一会话访问 {param}={mv} 返回与 {param}={original} '
-                                f'不同的有效资源，疑似越权访问他人数据'
+                                f'相邻ID差分证实：同一会话访问 {param}={mv} 返回与 '
+                                f'{param}={original} 不同的有效资源，疑似越权访问他人数据'
                             ),
                             'recommendation': '服务端校验资源属主关系；使用不可预测引用标识；基于会话的访问控制',
                             'method': 'idor_adjacency',
                         })
                         break
+            if len(findings) == _before:
+                _hf = await self._idor_header_probe(ep, session, async_get)
+                if _hf:
+                    findings.extend(_hf)
         return findings
+
+    async def _idor_header_probe(self, ep: str, session, async_get) -> List[Dict]:
+        """身份头差分探测（补充路径）。
+
+        仅当参数化探针无果时才启用,且限定 :
+          1) URL 路径属身份资源语义(IDENTITY_PATH_RE);
+          2) 头名取值自固定的常见身份头清单(IDENTITY_HEADERS),不臆造;
+          3) 判据与 idor_adjacency 完全一致 —— 复用 _idor_other_user,
+             即"同一 identity 路径两侧都有非空值且不同"才算换到了他人资源。
+        每步都必须 no_dedup=True:去重键只把 Cookie 计入身份(utils._req_dedup_key),
+        本线路的 X-User-Id 不在键里,同一无 query 路径的 16 次差分会被判成重复请求
+        直接回放首次裸响应 ⇒ base == txt 恒成立,整条线静默失效。
+        """
+        from urllib.parse import urlparse as _urlparse
+        _p = _urlparse(ep)
+        if not self.IDENTITY_PATH_RE.search(_p.path):
+            return []
+        try:
+            _bs, base, _ = await async_get(
+                ep, session=session, timeout=8, no_retry=True, no_dedup=True)
+        except Exception:  # noqa: BLE001 - T15: 容错路径
+            return []
+        if _bs >= 500 or not base:
+            return []
+        out: List[Dict] = []
+        import asyncio as _asyncio
+        for _h in self.IDENTITY_HEADERS:
+            # 候选值顺序：先试最可能命中"另一个真实用户"的邻近 ID，再退到 1/1001；
+            # 命中哪个都只按"身份路径出现不同有效值"判定，不预置结论。
+            for _v in ("1002", "2", "1", "1001"):
+                try:
+                    _st, _txt, _ = await async_get(
+                        ep, session=session, headers={_h: _v}, timeout=8,
+                        no_retry=True, no_dedup=True)
+                except Exception:  # noqa: BLE001 - T15: 容错路径
+                    continue
+                if _st >= 500 or not _txt or _txt.strip() == base.strip():
+                    continue
+                if await _asyncio.to_thread(self._idor_other_user, base, _txt):
+                    out.append({
+                        'url': ep,
+                        'parameter': f'header:{_h}',
+                        'value': '',
+                        'mutated_value': _v,
+                        'type': 'IDOR/BOLA-请求头身份越权',
+                        'severity': 'High',
+                        'engine_confidence': '疑似真实漏洞',
+                        'confidence': 'medium',
+                        'evidence': (
+                            f'身份头差分证实：同一会话携带 {_h}: {_v} 访问返回与裸请求'
+                            f'不同的有效资源，疑似服务端依据客户端可控请求头判定身份'
+                        ),
+                        'recommendation': '服务端不得采信客户端可控请求头判定身份；基于服务端会话校验资源属主关系',
+                        'method': 'idor_header',
+                    })
+                    return out
+        return out
 
     def _idor_url(self, ep: str, param: str, value: str) -> str:
         parsed = urlparse(ep)
@@ -312,7 +392,13 @@ class IDOREngine(BaseEngine):
             return True
         # JSON 用户身份差分（修复靶场 id=1001 返回 {"name":"Alice"} 无 PII 漏检）：
         # 响应均为 JSON 且含 name/username 键、值不同 → 不同用户数据（越权信号）。
+        # 修复:身份常藏在嵌套结构里(如 {"success":true,"data":{"user":"alice"}}),
+        # 只比顶层键会整类漏检。改为展平后按"同名路径"比较;只在两侧该路径
+        # 都有非空标量值且不同时才成立,因此 403/unauthorized 这类拒绝体
+        # (身份路径缺失)天然不产出,不会抬高负样本误报。
         import json as _json
+        _base_obj = None
+        _txt_obj = None
         for _t in (base, txt):
             try:
                 _j = _json.loads(_t)
@@ -320,13 +406,42 @@ class IDOREngine(BaseEngine):
                 return False
             if not isinstance(_j, dict):
                 return False
-        _kn = [k for k in ("name", "username", "user", "owner", "account") if k in _json.loads(txt)] or None
-        if _kn:
-            _name_b = _json.loads(base).get(_kn[0])
-            _name_t = _json.loads(txt).get(_kn[0])
-            if _name_t and _name_b and _name_t != _name_b:
-                return True
+            if _base_obj is None:
+                _base_obj = _j
+            else:
+                _txt_obj = _j
+        _fb = self._flatten_identity(_base_obj)
+        _ft = self._flatten_identity(_txt_obj)
+        for _path, _vt in _ft.items():
+            _vb = _fb.get(_path)
+            if isinstance(_vt, (str, int, float)) and isinstance(_vb, (str, int, float)):
+                if str(_vt) and str(_vb) and str(_vt) != str(_vb):
+                    return True
         return False
+
+    @staticmethod
+    def _flatten_identity(obj, prefix: str = "") -> Dict[str, object]:
+        """把嵌套 JSON 展平成 {点号路径: 标量值},只收身份语义叶子键。
+
+        例: {"success": true, "data": {"user": "alice"}} -> {"data.user": "alice"}
+        """
+        out: Dict[str, object] = {}
+        if not isinstance(obj, dict):
+            return out
+        for k, v in obj.items():
+            if not isinstance(k, str):
+                continue
+            path = f"{prefix}.{k}" if prefix else k
+            leaf = k.strip().lower()
+            if isinstance(v, dict):
+                out.update(IDOREngine._flatten_identity(v, path))
+            elif isinstance(v, list):
+                # 列表只取首元素里的 dict,避免把整个订单数组当作身份值
+                if v and isinstance(v[0], dict):
+                    out.update(IDOREngine._flatten_identity(v[0], path + "[0]"))
+            elif isinstance(v, (str, int, float, bool)) and leaf in IDOREngine.IDENTITY_KEYS:
+                out[path] = v
+        return out
 
     # ============================================================
     # scan_with_roles（深度检测逻辑）
@@ -434,6 +549,9 @@ class IDOREngine(BaseEngine):
         if m:
             id_params.append(("id", m.group(1)))
 
+        if not id_params and self.IDENTITY_PATH_RE.search(parsed.path):
+            for _alias in self.ID_ALIASES:
+                id_params.append((_alias, "1"))
         return id_params
 
     def _generate_id_mutations(self, original_id: str) -> List[str]:

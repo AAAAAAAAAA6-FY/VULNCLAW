@@ -8,7 +8,7 @@ StateChainEngine 单元测试：二次存储触发 + 越序直达（2 正 2 反�
 """
 import pytest
 import pytest_asyncio
-from aiohttp import web, ClientSession
+from aiohttp import ClientTimeout, web, ClientSession
 from aiohttp.test_utils import TestServer
 
 from vulnclaw.engines.state_chain import StateChainEngine
@@ -46,6 +46,14 @@ def _build_app():
                  "<p>sign in</p></body></html>"
         )
 
+    # 小响应 + 服务端自证供认串：跳过 len>200 形态门直接取证（越序自证通道）
+    async def _api_reset(request):
+        return web.Response(text="<pre>reset ok (impersonated )</pre>")
+
+    # 小响应 + 无供认串：len<=200 门仍然守得住，必须判 None（防误报）
+    async def _api_charge(request):
+        return web.Response(text="<pre>ok</pre>")
+
     # 阶段端点：未加守卫时无 cookie 也返回 200 业务页（越序直达）
     async def _admin3(request):
         if _GUARD["on"]:
@@ -61,6 +69,8 @@ def _build_app():
     app.router.add_get("/reflect", _reflect)
     app.router.add_get("/login", _login)
     app.router.add_get("/admin/step3", _admin3)
+    app.router.add_get("/api/reset", _api_reset)
+    app.router.add_get("/api/charge", _api_charge)
     return app
 
 
@@ -79,7 +89,7 @@ async def lab():
 
 @pytest_asyncio.fixture
 async def session():
-    async with ClientSession() as s:
+    async with ClientSession(timeout=ClientTimeout(total=30)) as s:
         yield s
 
 
@@ -114,6 +124,28 @@ async def test_state_chain_bypass_detected(lab, session):
     type_l = str(result.get("type", "")).lower()
     assert "bypass" in type_l or "越序" in str(result.get("type", "")), \
         f"类型异常: {result.get('type')}"
+
+
+@pytest.mark.asyncio
+async def test_state_chain_bypass_on_small_self_attest(lab, session):
+    """小响应（<200B）只要正文自证越序，仍须检出（钉住自证通道，防被形态门打死）。"""
+    eng = StateChainEngine()
+    url = f"{lab}/api/reset"
+    result = await eng.check(url, "", _normal_resp(), "", session)
+    assert result, f"小响应自证越序未检出: {result}"
+    assert isinstance(result, dict), f"返回值应为 dict: {type(result)}"
+    type_l = str(result.get("type", "")).lower()
+    assert "bypass" in type_l, f"类型异常: {result.get('type')}"
+    assert "impersonated" in str(result.get("evidence", "")), f"证据应含供认串: {result}"
+
+
+@pytest.mark.asyncio
+async def test_state_chain_no_fp_on_tiny_reflect(lab, session):
+    """小响应且无供认串：len<=200 形态门仍须判 None（钉住不误报）。"""
+    eng = StateChainEngine()
+    url = f"{lab}/api/charge"
+    result = await eng.check(url, "", _normal_resp(), "", session)
+    assert result is None, f"小响应无供认串却误报: {result}"
 
 
 # ============================================================

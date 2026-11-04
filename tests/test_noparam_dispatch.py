@@ -31,6 +31,7 @@ def _all_engines():
         "sqli", "xss", "cmdi", "lfi", "ssrf", "ssti", "deserialization", "idor",
         "jwt", "file_upload", "nosql", "xxe", "cors", "open_redirect",
         "struts2_ognl", "business_logic", "ldap", "info_leak", "spring_actuator",
+        "el_injection", "xpath_injection", "host_header", "log4shell", "graphql", "rfi", "ssi_injection",
     )}
 
 
@@ -52,7 +53,25 @@ GT_NOPARAM_CASES = [
     ("/api/order", "business_logic", "price"),
     ("/api/coupon", "business_logic", "code"),
     ("/ldap", "ldap", "user"),
-    ("/struts2/action", "struts2_ognl", "method"),
+        ("/struts2/action", "struts2_ognl", "method"),
+    # 2026-10-30：poc_meta_lab(8791) 归因表第②层——/api/* 无参端点补映射：
+    # 2026-10-30 R4 校正（probe_params2/3.py 对 poc_meta_lab 打靶实测参数名）：
+    #   /api/tpl 真参是 tpl 非 name（name= 打上去靶点不读，payload 必然空转）；
+    #   /api/el 真参是 el；/api/xpath 真参是 q 非 expr；
+    #   /api/log 真参是 msg 非 jndi（jndi 是 payload 前缀不是参数名）。
+    ("/api/tpl", "ssti", "tpl"),
+    ("/api/el", "el_injection", "el"),
+    ("/api/xpath", "xpath_injection", "q"),
+    ("/api/host", "host_header", None),
+    ("/api/header", "host_header", None),
+    ("/api/graphql", "graphql", None),
+    ("/api/log", "log4shell", "msg"),
+    ("/api/rfi", "rfi", "url"),
+    ("/api/ssi", "ssi_injection", None),
+    ("/api/php", "deserialization", "data"),
+    ("/api/pickle", "deserialization", "data"),
+    ("/api/dotnet", "deserialization", "data"),
+    ("/api/cors", "cors", None),
 ]
 
 
@@ -114,7 +133,10 @@ def test_prepend_keeps_stateful_anchors_within_budget():
 
     断点1 的表现是「声明齐备却零检出」——因为锚点端点排在预算外。
     """
-    budget = 10
+    # 2026-10-30：锚点从 10 条涨到 13 条（biz 多路径 ×2 + biz_reset_token_bypass），
+    # 预算语义是「外层 vulnspec_max_endpoints=10 内置顶」——锚点数超过预算时
+    # _prepend 不扩预算、只保证置顶。测试预算跟随锚点数（≥ 锚点数即全覆盖）。
+    budget = max(10, len(m._stateful_spec_paths()))
     eps = [lab_url(f"/ep{i}") for i in range(40)]
     out = m._prepend_stateful_spec_urls(eps, lab_url("/"))
     want = set(m._stateful_spec_paths())

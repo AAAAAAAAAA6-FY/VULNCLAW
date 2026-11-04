@@ -1,0 +1,216 @@
+# 能力归属与分工登记表（Capability Ownership）
+#
+# ============================================================================
+# 为什么需要这张表（2026-10-27 建立）
+# ============================================================================
+#
+# 病灶：`tool_directory.yaml` 的 `capabilities:` 段声明了 16 条能力链，
+# 但**声明 ≠ 接线**。实测（`capability_wiring()` + `registered_handlers()`）：
+#
+#   16 条能力链里，只有 2 条真的有处理函数（且要 import recon 之后才注册）：
+#       liveness   -> ['httpx']            （recon.py:782 注册）
+#       port_scan  -> ['fscan','nmap','rustscan']（recon.py:2109 注册）
+#   其余 14 条 handlers = []，包括 sqli_deep(sqlmap) / xss_deep(dalfox)。
+#
+# 后果（实测数据）：`tool_usage.jsonl` 3817 行真实执行记录里
+#   sqlmap = 0 次、dalfox = 0 次、zap = 1 次。
+#   也就是说「能力已声明」这句话，在运行时是**不成立**的。
+#
+# 更糟的是：这会造成**纸面重复**的误判。曾有分析（读 YAML 推断）认为
+# 「sqli/xss 自研引擎与 sqlmap/dalfox 在同一目标上并行跑、浪费一倍时间」，
+# 并建议加分工协议 —— 而实测它们从未同时跑过，那个优化对象根本不存在。
+#
+# 所以这张表的职责不是"再声明一遍能力"，而是强制回答三个问题：
+#   1. 这条能力**谁负责**？（自研引擎 / 外部工具 / 两者分工）
+#   2. 如果两者都有，**怎么分工**？（staged / fallback / independent / none）
+#   3. 它现在**接线了吗**？（wired / declared_only / disabled）
+#
+# 守卫：`tests/test_capability_ownership.py` 逐条校验，不填/填错即红。
+# 这样"以后每加一个工具"都会被强制要求做归属决策，而不是半年后靠人审计。
+#
+# ============================================================================
+# 字段契约（每个字段都是必需的，缺一即红）
+# ============================================================================
+#
+#   candidates      : 外部工具候选（与 tool_directory.yaml 一致，守卫会交叉校验）
+#   self_engines    : 自研引擎名（必须真实存在于 ENGINE_REGISTRY，守卫会校验）
+#   division        : 分工模式，四选一
+#       staged      = 自研引擎先快筛，只把候选交给外部工具深挖（省时间，推荐）
+#       fallback    = 外部工具优先，不可用时才用自研引擎（现状 port_scan/liveness）
+#       independent = 两者并行、结果互证（只该用于 cross_check 这类交叉验证）
+#       none        = 只有一边（另一侧为空列表）
+#   wiring          : 接线状态，三选一
+#       wired         = 有真实注册的 handler，运行时会被调度
+#       declared_only = 只在 YAML 里声明，无 handler ⇒ **当前不会执行**
+#       disabled      = 有意关闭（附 reason）
+#   reason          : 为什么是这个分工/这个接线状态（必填，不允许空）
+#
+# ============================================================================
+# 纪律
+# ============================================================================
+# 1. `declared_only` 是**待办标记**，不是"已完成"。任何 declared_only 的能力
+#    在报告/文档里**不得**被描述成"已支持"。
+# 2. 新增工具时必须同时回答：它和现有自研引擎是什么关系？答不出来就别加。
+# 3. 本表与 `tool_directory.yaml` 的 `capabilities:` 必须**键集一致**
+#    （守卫会比对，任何一边多/少都红）。
+
+version: 1
+updated: "2026-10-27"
+
+capabilities:
+
+  # ---------------------------------------------------------------- 已接线
+  liveness:
+    candidates: [httpx]
+    self_engines: []
+    division: fallback
+    wiring: wired
+    reason: >-
+      recon.py:782 注册 httpx handler；builtin_probe 是工具不可用时的兜底探测。
+      实测 tool_usage 里 httpx 执行 507 次 ⇒ 真的在跑。
+
+  port_scan:
+    candidates: [naabu, rustscan, fscan, nmap]
+    self_engines: []
+    division: fallback
+    wiring: wired
+    reason: >-
+      recon.py:2109 为每个候选工具注册 handler；builtin_socket_scan 是兜底。
+      实测 rustscan 96 / fscan 96 / nmap 331 次 ⇒ 真的在跑。
+
+  # ------------------------------------------------- 声明了但从未接线（待办）
+  sqli_deep:
+    candidates: [sqlmap]
+    self_engines: [sqli]
+    division: staged
+    wiring: declared_only
+    reason: >-
+      **实测 sqlmap 执行 0 次**。自研 sqli 引擎执行 210 次，是目前唯一在跑的 SQLi 检测。
+      正确的分工应是 staged：sqli 引擎快筛出可疑参数 → 只把候选交 sqlmap 深挖确认。
+      当前既没有 handler，也没有交接逻辑 ⇒ 自研引擎在裸跑，sqlmap 完全闲置。
+      这是"能力已声明"与"能力可用"之间最大的一处落差。
+
+  xss_deep:
+    candidates: [dalfox]
+    self_engines: [xss]
+    division: staged
+    wiring: declared_only
+    reason: >-
+      **实测 dalfox 执行 0 次**。自研 xss 引擎执行 145 次。
+      与 sqli_deep 同型：声明了深挖工具但从未接线，自研引擎独自承担全部检测。
+
+  template_scan:
+    candidates: [nuclei]
+    self_engines: []
+    division: none
+    wiring: declared_only
+    reason: >-
+      nuclei 执行 727 次（最高频工具），但走的是 recon/引擎里的**硬编码直调**，
+      不经 capability_dispatch ⇒ handler 为空。
+      按 `wired` 的语义（"经能力调度层可调度"）如实标 declared_only。
+      ⚠️ 另有一个更严重的缺口：实测 `thirdparty/nuclei-templates/` 只有 CVE 索引
+      （cves.json + index_meta.json + records.jsonl），**没有可执行的模板 YAML**
+      ⇒ 能力在跑，但规则库是空的。这是数据依赖缺失，不是接线问题。
+
+  web_probe:
+    candidates: [curl, nikto]
+    self_engines: []
+    division: fallback
+    wiring: declared_only
+    reason: >-
+      curl 466 次 / nikto 237 次，实测在跑，但走硬编码直调（handler 为空）。
+      无自研对应引擎，不构成重复。
+
+  fingerprint:
+    candidates: [EHole]
+    self_engines: []
+    division: none
+    wiring: declared_only
+    reason: >-
+      EHole 执行 233 次（硬编码直调，handler 为空）。
+      自研侧有 exposure_fingerprint / backend_component_cve / js_library_cve
+      三个引擎，但它们做的是**不同层次**的识别（暴露面 / 组件CVE / JS库CVE），
+      与 EHole 的指纹库不是同一件事 ⇒ 不判为重复。
+      若将来要合并，必须先给出「谁负责识别、谁负责关联CVE」的分工。
+
+  endpoint_discovery:
+    candidates: [gau, katana, rad]
+    self_engines: []
+    division: none
+    wiring: declared_only
+    reason: >-
+      gau 160 / katana 242 / rad 9 次 —— 这些调用走的是 recon 里的**硬编码直调**，
+      不经 capability_dispatch ⇒ handler 为空但工具确实在跑。
+      这正是 tool_directory.yaml 顶部「声明 ≠ 接线」纪律说的那种情况：
+      调度在别处，能力表只是可见性登记。
+
+  oob:
+    candidates: [interactsh-client]
+    self_engines: []
+    division: fallback
+    wiring: declared_only
+    reason: >-
+      interactsh-client 执行 185 次（硬编码直调，同上）。
+      builtin_dnslog 是兜底。无自研对应引擎。
+
+  dir_brute:
+    candidates: [ffuf, feroxbuster]
+    self_engines: []
+    division: none
+    wiring: declared_only
+    reason: >-
+      ffuf 79 次（硬编码直调）。feroxbuster 未观测到执行。无自研对应引擎。
+
+  param_discovery:
+    candidates: [arjun]
+    self_engines: []
+    division: none
+    wiring: declared_only
+    reason: >-
+      arjun 80 次（硬编码直调）。无自研对应引擎。
+
+  subdomain_enum:
+    candidates: [subfinder, amass]
+    self_engines: []
+    division: none
+    wiring: declared_only
+    reason: >-
+      tool_usage 里 subfinder/amass 均为 0 次。工具未安装或未接线，
+      **不得**对外描述为"支持子域枚举"。
+
+  secret_scan:
+    candidates: [gitleaks, trivy, trufflehog]
+    self_engines: []
+    division: none
+    wiring: declared_only
+    reason: >-
+      三个工具实测均 0 次执行。与 subdomain_enum 同型：声明但不可用。
+
+  sast:
+    candidates: [trivy, slither, semgrep, codeql]
+    self_engines: [iac_misconfig]
+    division: staged
+    wiring: declared_only
+    reason: >-
+      实测全部 0 次（AGENTS.md 已记录 semgrep 在 Py3.14 无 wheel、codeql 无 release 资产）。
+      自研 iac_misconfig 覆盖 IaC 配置错误这一子集，与 SAST 是部分重叠，
+      ⇒ 应 staged（iac 先跑，其余交工具），但工具不可用 ⇒ 当前只有自研在跑。
+
+  cross_check:
+    candidates: []
+    self_engines: []
+    division: none
+    wiring: disabled
+    reason: >-
+      **空链**。这是三态判定最需要的能力（一个漏洞需两个独立实现互证），
+      现在是空的 ⇒ 三态判定缺乏"第二意见"的燃料。
+      不是重复问题，是**能力缺口**。恢复条件见 tool_directory.yaml 原注释。
+
+  host_forensics:
+    candidates: [wevtutil]
+    self_engines: []
+    division: none
+    wiring: declared_only
+    reason: >-
+      wevtutil 执行 72 次，但是**取证辅助**用途，不是漏洞检测能力。
+      保留登记以免被误认为"又一个扫描能力"。

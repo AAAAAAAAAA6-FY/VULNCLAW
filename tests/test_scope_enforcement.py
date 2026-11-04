@@ -195,7 +195,6 @@ def test_drop_counter_is_incremented_and_visible():
     静默丢弃 ⇒ 复核方看报告以为"没有这类任务"
     ⇒ 与「✅ 已扫描而实际 0」同型。
     """
-    mod = _load()
     tree = ast.parse(EXEC.read_text(encoding="utf-8"))
     fn = next(n for n in ast.walk(tree)
               if isinstance(n, ast.AsyncFunctionDef) and n.name == "_run_one_task")

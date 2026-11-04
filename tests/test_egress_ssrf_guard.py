@@ -125,9 +125,9 @@ async def lab():
 
 @pytest_asyncio.fixture
 async def session():
-    from aiohttp import ClientSession
+    from aiohttp import ClientSession, ClientTimeout
 
-    async with ClientSession() as s:
+    async with ClientSession(timeout=ClientTimeout(total=30)) as s:
         yield s
 
 

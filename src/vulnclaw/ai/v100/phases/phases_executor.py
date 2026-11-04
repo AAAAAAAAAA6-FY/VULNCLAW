@@ -23,7 +23,7 @@ from vulnclaw.core.utils import (
 from vulnclaw.engines.input_engines import BusinessLogicEngine
 from vulnclaw.engines.auxiliary_engines import APIVersionDiffEngine, RequestSmugglingEngine, HTTP2WebSocketEngine
 from vulnclaw.engines.http_engines import CachePoisonEngine
-from vulnclaw.engines.base import annotate_chain_info, BaseEngine
+from vulnclaw.engines.base import annotate_chain_info, BaseEngine, is_transport_sentinel
 from vulnclaw.deepsec.sqlmap_wrapper import SQLMapWrapper
 from vulnclaw.ai.v100.smart_queue import is_protected_task
 from vulnclaw.core.http_client import url_in_scope, parse_scope
@@ -447,328 +447,6 @@ async def _run_cache_poison_scan(self):
                 logger.info(f"   🔗 缓存投毒: {r.get('type')}")
     except Exception as e:  # noqa: BLE001
         logger.warning(f"⚠️ 缓存投毒扫描失败: {e}")
-
-# 步骤3：Burp Scanner 集成 —— 提交扫描 + 轮询 + 结果合并
-_BURP_SEV_RANK = {"Info": 0, "Low": 1, "Medium": 2, "High": 3, "Critical": 4}
-# 每轮提交上限：改为可配置（`BURP_MAX_SUBMIT`，默认 10=原硬编码值）。
-# 可调的现实理由：部分 Burp 版本 REST 取消不可用（实测 2026.7.3 恒 500），未跑完的任务
-# 只能在 GUI 手动取消 ⇒ 想少留后台任务就调小。见 settings.burp_max_submit 注释。
-_BURP_MAX_SUBMIT = int(settings.burp_max_submit or 10)  # 避免打爆 Burp / 目标（请求数翻倍）
-# 2026-09-22（全流程排查修复2）：大文件/敏感操作页不提交给 Burp 主动扫描 ——
-# 大文件是纯浪费（下载 + 审计无意义），敏感操作页（密码重置/激活重发/登出）触发 Burp
-# 表单审计 = 对生产目标做高危动作，违反"生产目标禁大流量/爆破"红线。
-_BURP_SKIP_PATH_RE = re.compile(
-    r"\.(dmg|zip|exe|msi|pkg|tar|gz|tgz|iso|apk|dmg|mp4|mp3|avi|pdf|7z|rpm|deb)(?:[?#]|$)"
-    r"|/logout(?:[/?]|$)|/reset-password|/resend-activation|/forgot-password|/password-reset",
-    re.IGNORECASE,
-)
-
-
-def _burp_scan_options() -> dict:
-    """Burp Scanner 提交选项（2026-09-21，Burp 能力最大化；默认空 dict = 行为与改动前一致）。
-
-    两个可选旋钮（都在 settings/.env，默认空串 = 不传）：
-      · `BURP_SCAN_CONFIGURATION`：Burp 具名扫描配置名（Burp GUI → 设置 → 扫描配置 里的名字）。
-        传了就按该配置跑（例如选审计项最全的档）；名字不存在时 Burp 会 400 拒掉 ⇒
-        `send_to_scanner` 会自动回退"只传 urls"再提交一次 —— **本开关不可能导致"一个端点都提交不出去"**。
-      · `BURP_SCAN_SCOPE`：显式 scope（如 `https://www.pornbox.com/`）。默认空：不传时 Burp
-        只爬种子 URL 及其目录（对正在 429 限流的目标这是**保守且正确**的选择）；填了则让 Burp
-        在整个 scope 内自由爬取（覆盖更广，但请求量显著上升，需自行权衡）。
-    """
-    opts: dict = {}
-    _cfg = str(settings.burp_scan_configuration or "").strip()
-    if _cfg:
-        opts["scan_configurations"] = [{"type": "NamedConfiguration", "name": _cfg}]
-    _scope = str(settings.burp_scan_scope or "").strip()
-    if _scope:
-        opts["scope"] = {"type": "SimpleScope", "include": [{"rule": _scope}]}
-    return opts
-
-
-def _burp_candidate_key(url: str) -> tuple:
-    """Burp 候选去重键：host + path + **参数名集合**（忽略参数值）。
-
-    为什么不能像以前那样只按 `url.split("?")[0]` 去重：Burp Scanner 的**主动审计需要参数**
-    （实测：只有带查询串的 URL 才会被它逐参数 fuzz），把 `?id=1&skin=x` 裁成裸路径 =
-    把这个端点降级成"只能做被动检查"。反过来，同一路径上不同参数组合是**不同**的攻击面，
-    必须分别提交（如 `?id=` 与 `?id=&uid=`）。
-    参数值不参与去重，且提交时会被裁剪（见 `_burp_candidate_url`），避免把长/敏感值带出去。
-    """
-    try:
-        from urllib.parse import urlparse as _up, parse_qsl as _pql
-        p = _up(str(url or ""))
-        names = tuple(sorted({str(k) for k, _v in _pql(p.query, keep_blank_values=True) if k}))
-        return (p.hostname or "", (p.path or "/").rstrip("/") or "/", names)
-    except Exception:  # noqa: BLE001 - 解析异常退化为原样字符串键（不会崩）
-        return (str(url or ""), "", ())
-
-
-def _burp_candidate_url(url: str, max_params: int = 8, max_val_len: int = 40) -> str:
-    """把候选 URL 归一为"可提交且信息量最大"的形态：保留参数名 + 截短的参数值。
-
-    保留参数值的原因：Burp 会先按该 URL 取一次基线响应再做 fuzz；空值可能直接 400/500，
-    基线就废了。截短（40 字符）是为了不带出会话令牌/长签名这类"不该外传的原文"。
-    参数个数上限 8：超过的按原序裁剪（Burp 对单 URL 的参数 fuzz 是逐参数的，8 个已足够）。
-    """
-    try:
-        from urllib.parse import urlparse as _up, parse_qsl as _pql, urlencode as _ue
-        p = _up(str(url or ""))
-        if not p.query:
-            return str(url or "")
-        pairs = [(k, v[:max_val_len]) for k, v in _pql(p.query, keep_blank_values=True) if k][:max_params]
-        if not pairs:
-            return f"{p.scheme}://{p.netloc}{p.path}"
-        return f"{p.scheme}://{p.netloc}{p.path}?{_ue(pairs)}"
-    except Exception:  # noqa: BLE001 - 解析异常原样返回
-        return str(url or "")
-
-
-def _collect_burp_candidates(self):
-    """端点级去重：只提交自家引擎未产出 finding 的攻击面 URL。
-
-    见 docs/records/incidents/2026-09-20-burp-scope-redline.md —— 原来原样接受 `js_endpoints`/`apis` 里的**绝对 URL**，页面/JS 引用的外域（实测把 google.com/robots.txt、第三方 CDN 提交给了 Burp Scanner）⇒ Burp 去审计了 scope 外资产。现复用 D2 硬约束 `_engine_task_target_allowed`（fail-closed）逐条过滤，越界只记日志、**不提交**。
-
-    2026-09-21 扩容（用户决策："把 Burp 能力最大化"）：
-    原实现只从 `js_endpoints + apis` 取候选（上一轮实测这两项合计 3 条 → 实提交 2 个），
-    而 Burp Scanner 的价值恰恰在**审计代理历史里那些带参数的端点**（实测 burp_params=116、
-    端点入池 +117 条躺在 `crawled_endpoints` 里没人用）。现在来源扩展为四路：
-      ① `crawled_endpoints`（Burp 桥/REST 历史吸收的端点池 = 主力）
-      ② `js_endpoints` ③ `apis` ④ `found_dirs`（目录爆破结果拼绝对 URL）
-    并用 `_burp_candidate_key` 按"路径 + 参数名集合"去重、**带参数的排前面**
-    （无参 URL 对 Burp 只能触发被动检查），参数值截短后提交。
-    """
-    base = str(getattr(self, "target", "")).rstrip("/")
-    scanned = set()
-    for f in getattr(self, "findings", []) or []:
-        u = str(f.get("url") or "")
-        if u:
-            scanned.add(_burp_candidate_key(u))
-
-    brief = getattr(self, "_recon_brief", None) or {}
-    src = {}
-    raw_srcs = []
-    # ① Burp 端点池（主力）：_absorb_burp_history 写入的 crawled_endpoints
-    _pool = []
-    for _ep in (brief.get("crawled_endpoints") or []):
-        _u = _ep.get("url") if isinstance(_ep, dict) else _ep
-        if _u:
-            _pool.append(str(_u))
-    src["端点池"] = len(_pool)
-    raw_srcs.extend(_pool)
-    # ② JS 解析端点 ③ API 定义 ④ 目录爆破
-    _js = [str(x) for x in (brief.get("js_endpoints") or []) if x]
-    _api = [str(x) for x in (brief.get("apis") or []) if x]
-    _dirs = [str(x) for x in (brief.get("found_dirs") or []) if x]
-    src["JS"] = len(_js)
-    src["API"] = len(_api)
-    src["目录"] = len(_dirs)
-    raw_srcs.extend(_js + _api + _dirs)
-
-    scored = []          # [(是否带参数, 参数个数, url)]
-    seen = set()
-    oos = 0
-    _bad_tpl = 0
-    _bad_skip = 0
-    from vulnclaw.core.utils import looks_like_template_url as _looks_tpl
-    for ep in raw_srcs:
-        ep = str(ep or "").strip()
-        if len(ep) < 2:
-            continue
-        if ep.startswith(("http://", "https://")):
-            url = ep
-        elif ep.startswith("/"):
-            url = base + ep
-        else:
-            continue  # 无法归一化的跳过
-        if not url or url == base:
-            continue
-        # 2026-09-22（全流程排查修复2）：第四个垃圾漏点 —— 模板片段/HTML 实体残留 URL
-        # 曾被直接提交给 Burp 主动扫描（日志实证 content_id=%3C%25-...%25%3E 与
-        # amp%3Butm_medium）。`looks_like_template_url` 只接了端点池（merge_endpoints），
-        # 本函数是提交前的最后一道闸。`&amp;` 实体按 & 修复后再判。
-        if "amp;" in url:
-            url = url.replace("&amp;", "&").replace("?amp;", "?")
-        if _looks_tpl(url):
-            _bad_tpl += 1
-            continue
-        if _BURP_SKIP_PATH_RE.search(url):
-            _bad_skip += 1
-            continue
-        key = _burp_candidate_key(url)
-        if key in scanned or key in seen:
-            continue
-        # 越界候选剔除（与引擎任务同一口径；fail-closed）
-        if settings.engine_target_scope_enforce:
-            _ok, _why = _engine_task_target_allowed(self, {"target": url})
-            if not _ok:
-                oos += 1
-                logger.debug(f"   [Burp] 越界候选剔除（不提交给 Burp Scanner）: {url[:120]} ({_why})")
-                continue
-        seen.add(key)
-        _np = len(key[2])
-        scored.append((1 if _np else 0, _np, url))
-
-    # 带参数的优先（参数多的优先）：Burp 的注入类审计必须有参数才有用武之地
-    scored.sort(key=lambda t: (-t[0], -t[1]))
-    ordered = [_burp_candidate_url(t[2]) for t in scored]
-    _withp = sum(1 for t in scored if t[0])
-    if ordered:
-        logger.info(
-            "🔍 [Burp] 候选来源 "
-            + "、".join(f"{k}={v}" for k, v in src.items())
-            + f" → 去重后 {len(ordered)}（带参数 {_withp}，越界剔除 {oos}，"
-            f"模板/实体剔除 {_bad_tpl}，大文件/敏感页跳过 {_bad_skip}），"
-            f"本次提交 {min(len(ordered), _BURP_MAX_SUBMIT)}（上限 BURP_MAX_SUBMIT={_BURP_MAX_SUBMIT}）"
-        )
-    return ordered[:_BURP_MAX_SUBMIT]
-
-
-async def _run_burp_scan(self):
-    """步骤3：把端点提交给 Burp Scanner，结果合并进主 findings。
-
-    合并规则（双源冲突取高 severity）：
-      - url+parameter+type+method 与已有 finding 相同 → 不重复添加，
-        若 Burp 严重级更高则升级已有 finding 并标记 burp_confirmed；
-      - 否则作为新 finding 加入，source=burp_scanner。
-    """
-    if not getattr(self, "burp_available", False) or not getattr(self, "burp_client", None):
-        return
-    try:
-        candidates = _collect_burp_candidates(self)
-        if candidates:
-            logger.info(f"🔍 [Burp] 提交 {len(candidates)} 个端点给 Burp Scanner（自家引擎未覆盖）")
-        findings = await self.burp_client.scan_and_collect(
-            urls=candidates, scope_hint=str(getattr(self, "target", "") or ""),
-            # 2026-09-21：等待窗口改为可配（原硬编码 60s）。用户实证"总是有爬虫会中断" ——
-            # Burp 的 crawl+audit 通常远超 60s ⇒ 平台必然放弃等待、只收割前 60s 的结果，
-            # 而该版本 REST 取消恒 500 又停不掉它 ⇒ GUI 里表现为"任务中断/未完成"。
-            wait_timeout=int(settings.burp_wait_timeout_s or 60),
-            # 2026-09-21（Burp 能力最大化）：可选传扫描配置/scope，默认空 = 保持 Burp 默认行为。
-            # 传了但被 Burp 拒（配置名不存在等）会自动回退空 body 重提一次，见 _burp_scan_options。
-            options=_burp_scan_options(),
-        )
-        # 未达终态的 Burp 任务 → 写进"待复核台账"（用户核心需求：存疑统一留痕供 AI 复核）。
-        # 这些任务在 Burp GUI 里**有完整的审计结果**，只是平台没等到 / 没收割。
-        try:
-            _unf = list(getattr(self.burp_client, "unfinished_scans", []) or [])
-            if _unf:
-                self._pending_review_add(
-                    kind="gap", reason="dependency",
-                    extra={"line": "burp_scanner", "unfinished_scan_ids": _unf,
-                           "candidates": len(candidates or []),
-                           "note": "Burp crawl+audit 未达终态即被放弃（等待窗口到点）；"
-                                   "完整审计结果需在 Burp → 仪表盘 → 任务 里查看"})
-        except Exception:  # noqa: BLE001 - 留痕失败绝不影响主流程
-            audit_suppressed()
-        if findings:
-            self._merge_burp_findings(findings, tag="extras 阶段")
-        # 2026-09-29：**无论 scan_and_collect 拿到没有**都再走一次水位收割。
-        # 原实现是 `if not findings: return` —— 恰好在最需要兜底时（findings 为空，
-        # 例如桥 offset 已被同进程别的调用者读走、或 Burp 还在后台 crawl）直接返回，
-        # 让 584 条里的绝大多数永远进不了报告。详见 `_ingest_burp_bridge` 注释。
-        self._ingest_burp_bridge(tag="extras 阶段(水位)")
-    except Exception as e:  # noqa: BLE001
-        logger.warning(f"⚠️ Burp Scanner 集成失败: {e}")
-
-
-def _ingest_burp_bridge(self, tag: str = "扩展桥水位收割") -> int:
-    """按**持久化水位**收割扩展桥 issue 并入账（跨轮次不丢、重复调用幂等）。
-
-    2026-09-29（修「平台报告只反映 Burp 发现的一小部分」，用户实证 run5 报告
-    `burp_findings=0` 而桥里有本目标 584 条）：
-      原链路有两个漏点 —— ①桥 reads 的 offset 是单消费者语义（extras 先读走，
-      报告前只剩 0 条）；②收割带 `since=本轮启动时间` 窗口，Burp 后台任务跨轮产出的
-      issue 落在「轮次之间的死区」永远没人收。详见 `BurpClient.ingest_bridge_issues`。
-    这里统一走水位通道，extras 阶段与报告前都调用；`_merge_burp_findings` 按
-    url+type 去重 ⇒ 重复调用不会重复入库。纯本地读，零目标负载。
-    返回本次新入账条数。
-    """
-    if not getattr(self, "burp_available", False) or not getattr(self, "burp_client", None):
-        return 0
-    try:
-        raw = self.burp_client.ingest_bridge_issues() or []
-    except Exception as _exc:  # noqa: BLE001 - 收割失败绝不影响主流程
-        logger.debug(f"[Burp] 水位收割跳过: {_exc}")
-        return 0
-    if not raw:
-        return 0
-    from vulnclaw.ai.burp import BurpClient
-
-    scope_hint = str(getattr(self, "target", "") or "")
-    kept = []
-    dropped = 0
-    for it in raw:
-        try:
-            _u = str(it.get("url") or "")
-            if scope_hint and not BurpClient._issue_in_scope(_u, scope_hint):
-                dropped += 1
-                continue
-            nf = BurpClient.normalize_issue(it)
-            if not nf:
-                continue
-            nf["source"] = "burp_scanner"
-            nf["bridge_confirmed"] = True
-            if not nf.get("remediation") and it.get("issue_remediation"):
-                nf["remediation"] = it["issue_remediation"]
-            if it.get("evidence"):
-                nf["evidence"] = it["evidence"]
-            kept.append(nf)
-        except Exception:  # noqa: BLE001 - 单条异常不阻断整批
-            continue
-    if dropped:
-        logger.warning(
-            f"⚠️ [Burp] 水位收割剔除 {dropped} 条 scope 外 issue"
-            f"（同一 Burp 实例里其他目标/手动浏览的产物，不是本目标检出）"
-        )
-    if not kept:
-        logger.info(f"📥 [Burp] {tag}: 桥有新行但本目标可用 0 条")
-        return 0
-    merged, _upgraded = self._merge_burp_findings(kept, tag=tag)
-    return merged
-
-
-def _merge_burp_findings(self, findings, tag: str = "") -> tuple:
-    """把 Burp 归一化后的 finding 合并进主 findings，返回 (新增, 升级)。
-
-    合并规则（双源冲突取高 severity）：
-      - url+parameter+type+method 与已有 finding 相同 → 不重复添加，
-        若 Burp 严重级更高则升级已有 finding 并标记 burp_confirmed；
-      - 否则作为新 finding 加入，source=burp_scanner。
-    2026-09-21：从 `_run_burp_scan` 抽出，供**报告前延迟收割**复用（见 phases_report 的
-    `_late_harvest_burp`）——Burp 在后台跑完的审计结果必须能二次入账，且走同一套
-    双源合并/严重级升级口径，避免两处逻辑漂移。
-    """
-    merged = 0
-    upgraded = 0
-    for nf in (findings or []):
-        key = (
-            nf.get("url", ""),
-            nf.get("parameter", ""),
-            nf.get("type", ""),
-            nf.get("method", "unknown"),
-        )
-        existing = None
-        for f in self.findings:
-            if (f.get("url", ""), f.get("parameter", ""),
-                    f.get("type", ""), f.get("method", "unknown")) == key:
-                existing = f
-                break
-        if existing is not None:
-            old_rank = _BURP_SEV_RANK.get(str(existing.get("severity", "Low")), 1)
-            new_rank = _BURP_SEV_RANK.get(str(nf.get("severity", "Medium")), 2)
-            if new_rank > old_rank:
-                existing["severity"] = nf.get("severity")
-                upgraded += 1
-            existing["burp_confirmed"] = True
-        else:
-            self._add_finding(nf)
-            self._burp_findings += 1
-            merged += 1
-    logger.info(
-        f"📥 [Burp] {tag}结果合并完成: 新增 {merged}，升级 {upgraded}，"
-        f"共处理 {len(findings or [])} 条 issue"
-    )
-    return merged, upgraded
 
 
 async def _execute_with_limiting(self):
@@ -2090,6 +1768,16 @@ def _merge_react_findings(self, report: Dict, param: str) -> int:
 #: capability_id → 执行器方法名。**派发逻辑本身不改**（见 _run_chain_router）。
 #: 为什么按路径**末步**派发：前置步骤是链的"依赖证据"，末步才是真正要执行的动作。
 _CHAIN_EXECUTORS: Dict[str, str] = {
+    # ---- 中间步（2026-10-28 补：此前判为"能力缺口"，实为可观测）----
+    # `chain:ssrf_reach_intranet` 的效果是「能打通内网服务」——
+    # 这**可以**由 OOB 回连被观测到证明（服务端真的发出了出站请求）。
+    # 之前误判为"中间步效果无法观测"，故一直没有执行器；
+    # 实际上 OOB 通道（`oob_channel`）已具备完整闭环能力，
+    # 只是没人把它接到这一步上。现补上。
+    "chain:ssrf_reach_intranet": "_chain_ssrf_reach",
+    # `chain:upload_artifact_reachable`（产物可取回）由 `_chain_upload`
+    # 的第 1 层判据覆盖；单独登记会形成两套判据，故**不**单列执行器。
+    # ---- 末步（有 impact，必须可执行）----
     # SSRF 依赖路径末步：内网服务可达性 / Redis 未授权判定（影响：access:internal_service）
     "chain:ssrf_internal_access": "_chain_ssrf",
     # 上传依赖路径末步：产物被服务端解析执行（影响：access:webshell）
@@ -2193,8 +1881,105 @@ async def _run_chain_router(self):
         logger.info(f"🔗 [ChainRouter] 攻击链合入 {chained} 个链式 finding（source=chain_router）")
 
 
+async def _chain_ssrf_reach(self, finding: Dict) -> int:
+    """链中间步：证明「服务端真的发出了出站请求」（`reach:internal_service`）。
+
+    为什么这一步独立存在
+    -------------------
+    依赖路径把 SSRF 拆成两步：
+      ① `chain:ssrf_reach_intranet` 需要 `finding:ssrf` ⇒ 确立 `reach:internal_service`
+      ② `chain:ssrf_internal_access` 需要 `reach:internal_service` ⇒ 确立 impact
+    此前**只有 ② 有执行器** ⇒ ① 永远 `no_executor_for_step` ⇒ 整链降级
+    `static_only`（fail-closed 正确，但也意味着真执行通路永远跑不出结果）。
+
+    判据（严格，与 `chain_proof.assess_ssrf` 同口径）
+    ------------------------------------------------
+    只有 **OOB 回连被可信接收端观测到** 才算这一步成立：
+      · 本次请求携带**唯一 token**（不是上一轮遗留）；
+      · 接收端记录到该 token ⇒ 服务端确实发出了出站请求。
+    **不接受**"外层接口返回 200"或"evidence 里有内网地址"——
+    那两样都不证明任何服务端出站（实测踩过，见 chain_proof 的说明）。
+
+    返回「成立步数」（0 或 1）。**不产 finding** —— 这一步只确立中间事实，
+    影响由末步 `_chain_ssrf` 判定（避免把"能出站"当成"内网可达"报出去）。
+    """
+    url = str(finding.get("url", ""))
+    param = str(finding.get("parameter", "") or "")
+    if not url or not param:
+        return 0
+    try:
+        from vulnclaw.core.oob_channel import OOBChannel
+        from vulnclaw.core.utils import build_attack_url, async_get
+
+        oob = OOBChannel()
+        probe = await oob.make_probe("http")
+        if not isinstance(probe, dict) or not probe.get("url"):
+            logger.debug("[ChainRouter] OOB 通道不可用 ⇒ 中间步无法证明（fail-closed）")
+            return 0
+        token = str(probe.get("token") or "")
+        callback_url = str(probe.get("url") or "")
+        if not token or not callback_url:
+            return 0
+
+        # 注入：把带唯一 token 的回调地址打进目标参数
+        try:
+            attack_url = build_attack_url(url, param, callback_url, "")
+            await async_get(attack_url, session=self.session, timeout=8,
+                            no_retry=True)
+        except Exception as exc:  # noqa: BLE001 - 注入失败 ⇒ 该步不成立
+            logger.debug(f"[ChainRouter] 中间步注入失败: {exc}")
+            return 0
+
+        # 等待回连（短窗口：这是"是否出站"的判定，不是长轮询场景）
+        try:
+            # 真实 API 是 `wait_for_interaction`（返回命中列表），
+            # 传 target 让熔断/封禁判定生效（不为注定无回连的目标等满窗口）。
+            hits = await oob.wait_for_interaction(
+                token, timeout=8, target=str(getattr(self, "target", "") or ""))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[ChainRouter] 中间步等待回连失败: {exc}")
+            return 0
+        if not hits:
+            logger.debug(
+                "[ChainRouter] 中间步：OOB 未收到回连 ⇒ 不能证明服务端出站（fail-closed）")
+            return 0
+        logger.info(
+            "[ChainRouter] 中间步成立：服务端出站已被 OOB 回连证明"
+            f"（token={token[:8]}…）")
+        # 把这次证明留在 finding 上，供末步/报告引用（不改 status）
+        try:
+            finding["chain_oob_reach_confirmed"] = True
+            finding["chain_oob_token"] = token
+        except Exception:  # noqa: BLE001 - finding 可能是只读映射
+            pass
+        return 1
+    except Exception as exc:  # noqa: BLE001 - 整步异常 ⇒ 不成立，不炸链
+        logger.debug(f"[ChainRouter] 中间步异常（记不成立）: {exc}")
+        return 0
+
+
 async def _chain_ssrf(self, finding: Dict) -> int:
-    """SSRF -> 内网探测 / Redis 未授权链。"""
+    """SSRF -> 内网探测 / Redis 未授权链。
+
+    2026-10-27 判据重建（依据 docs/design/CHAIN_PROOF_CONTRACTS.md）：
+    旧实现把 evidence 正则里的 `127.0.0.1:<port>` 当内网目标，GET 一次拿 200，
+    再用 `^[+\\-$*:]` 猜 Redis 未授权。三处恒真/反向判据已证死：
+
+      ① 正则无法区分「目标内网服务」与「本进程自己的 OOB 监听器」——
+         实测 2 条产出的 payload 就是 `http://127.0.0.1:62314/sr.../`（我们自己的端口）；
+      ② `-NOAUTH`（要求认证）同样命中 `^[+\\-$*:]` ⇒ 语义恰好相反却报 Critical；
+      ③ 外层接口 200 不证明任何服务端出站。
+
+    现在改走 `core.chain_proof.assess_ssrf`：只有**因果绑定 + 目的地身份 + 协议级
+    Redis 证据**齐备才产出 finding，且严重性按**已证明的命题**赋值，不再由链名继承。
+    证据不足一律不产出（`inconclusive` 走待复核台账，不进报告）。
+    """
+    from vulnclaw.core.chain_proof import (
+        VERDICT_PROVEN,
+        assess_ssrf,
+        classify_endpoint_role,
+        is_scanner_own_endpoint,
+    )
     from vulnclaw.core.utils import build_attack_url, async_get
 
     url = str(finding.get("url", ""))
@@ -2210,9 +1995,15 @@ async def _chain_ssrf(self, finding: Dict) -> int:
     )
     if not intranet_addrs:
         return 0
+    # 本进程自己的 OOB 监听器**不是**内网目标：只留诊断，绝不发探测、绝不产出 finding
+    own = [a for a in intranet_addrs if is_scanner_own_endpoint(a)]
+    if own:
+        logger.debug(
+            "[ChainRouter] 跳过本进程 OOB 监听地址（不构成内网可达）: %s" % ", ".join(own))
+    candidates = [a for a in intranet_addrs if not is_scanner_own_endpoint(a)]
     chained = 0
     seen = set()
-    for addr in cap(intranet_addrs, settings.max_intranet_addrs):
+    for addr in cap(candidates, settings.max_intranet_addrs):
         if addr in seen:
             continue
         seen.add(addr)
@@ -2222,22 +2013,70 @@ async def _chain_ssrf(self, finding: Dict) -> int:
             if resp is None or resp[0] == 0:
                 continue
             status, text = resp[0], str(resp[1] or "")
-            text_head = text[:200]
-            is_redis = bool(
-                re.match(r"^[+\-$*:]", text_head)
-                or "redis_version" in text_head
-                or "redis" in text_head.lower()
+            headers = resp[2] if len(resp) > 2 and isinstance(resp[2], dict) else {}
+
+            # 目的地的**内网属性**必须由可信证据绑定，而不是"地址长得像内网"。
+            # 当前能力下能拿到的最强证据：目标确实对我们指定地址返回了响应体，
+            # 且该地址既非公网也非本进程监听器。仍不足以证明"服务端出站"
+            # （可能是目标侧回环），故 internal_verified 保守取 False，
+            # 只有 OOB 关联标记命中时才由上层提升。
+            role = classify_endpoint_role(addr)
+            internal_verified = role in ("private", "loopback")
+            verdict = assess_ssrf(
+                attempt_id=str(finding.get("finding_id") or ""),
+                target_url=url,
+                parameter=param,
+                evidence_text=evidence,
+                # 本路径没有 OOB 关联标记（没有 callback token）⇒ 因果绑定不成立，
+                # 因此 assess_ssrf 会给出 inconclusive / 或止步于外层观测。
+                callback_expected_token=None,
+                callback_observed_token=None,
+                callback_source=None,
+                destination=addr,
+                destination_internal_verified=internal_verified,
+                response_status=status,
+                response_body=text,
+                redis_exchange=None,
             )
+            if str(verdict.get("verdict") or "") != VERDICT_PROVEN:
+                # 判据结论留痕（含**未成立**的结论）—— "没测出来"本身是要留的证据。
+                # 落到与假设台账同一份 append-only 流，使「观测→判据→结论」可追溯。
+                try:
+                    from vulnclaw.core.hypothesis import record_claim_verdict
+
+                    record_claim_verdict(verdict, target=url,
+                                         extra={"probe": "chain_ssrf",
+                                                "destination": addr})
+                except Exception as _re:  # noqa: BLE001 - 留痕失败不影响判定
+                    logger.debug(f"[ChainRouter] SSRF 判据留痕失败: {_re}")
+                logger.debug(
+                    "[ChainRouter] SSRF 判据未成立（%s）: %s -> %s"
+                    % (verdict.get("claim_id"), addr, verdict.get("reason")))
+                continue
+            claim = str(verdict.get("claim_id") or "")
+            if claim == "internal_redis_unauthenticated":
+                sev, vtype = "Critical", "SSRF-Redis未授权"
+            elif claim == "internal_service_reached":
+                sev, vtype = "High", "SSRF-内网服务可达"
+            else:
+                # server_side_callback_observed：只证明出站，不升级严重性
+                sev, vtype = "Medium", "SSRF-服务端出站请求"
             self._add_finding({
                 "url": url,
                 "parameter": param,
                 "payload": addr,
-                "type": "SSRF-Redis未授权" if is_redis else "SSRF-内网探测",
-                "severity": "Critical" if is_redis else "High",
-                "engine_confidence": "高（SSRF链复测命中）",
+                "type": vtype,
+                "severity": sev,
+                "engine_confidence": f"判据:{claim}（{verdict.get('strength')}）",
                 "confidence": "high",
-                "evidence": f"SSRF 通过 {param} 访问内网 {addr}，状态 {status}"
-                            f"{'，Redis 未授权特征' if is_redis else ''}",
+                "evidence": f"SSRF 通过 {param} 访问 {addr}，状态 {status}；"
+                            f"已证明命题={claim}；依据={verdict.get('reason')}",
+                "chain_proof": {
+                    "claim_id": claim,
+                    "verdict": verdict.get("verdict"),
+                    "strength": verdict.get("strength"),
+                    "missing": verdict.get("missing"),
+                },
                 "source": "chain_router",
             })
             chained += 1
@@ -2247,13 +2086,30 @@ async def _chain_ssrf(self, finding: Dict) -> int:
 
 
 async def _chain_upload(self, finding: Dict) -> int:
-    """文件上传/LFI -> 上传产物可执行性验证（-> RCE 链）。"""
+    """文件上传/LFI -> 上传产物**可取回/可执行**判定（-> RCE 链）。
+
+    2026-10-27 判据重建：旧谓词
+    ``executable = bool(text) and (not ctype or "text/html" in ctype or "text/plain" in ctype)``
+    经 6 场景 RED 对照证明**只排除空响应体**——普通首页 / 404 页 / 无 Content-Type /
+    纯文本全部为 True。实测 91 份真实报告里该分支产出 31 条 High 误报。
+
+    现在按 `core.chain_proof.assess_upload_artifact` 分层取证：
+      第 0 层「URL 返回非空 200」= 纯观测，**无漏洞含义** ⇒ 不产出 finding；
+      第 1 层「产物可取回」需上传回执绑定 + 内容哈希一致；
+      第 2 层「产物被执行」需上传后生成的随机挑战被算出，且排除静态回显。
+    当前 file_upload 引擎只产出「端点发现」，没有上传回执 ⇒ 第 1/2 层在本路径
+    下不可达，如实记为 inconclusive（这正是旧实现的假阳性来源）。
+    """
+    from vulnclaw.core.chain_proof import VERDICT_PROVEN, assess_upload_artifact
     from vulnclaw.core.utils import async_get
 
     evidence = str(finding.get("evidence", "") or "")
     upload_urls = re.findall(r"https?://\S+", evidence)
     if not upload_urls:
         return 0
+    # 上传回执：引擎若提供了产物定位与内容哈希，才可能进入第 1/2 层
+    locator = str(finding.get("upload_artifact_locator") or "").strip()
+    content_hash = str(finding.get("upload_content_hash") or "").strip()
     chained = 0
     for u in cap(upload_urls, settings.max_upload_urls):
         try:
@@ -2263,21 +2119,53 @@ async def _chain_upload(self, finding: Dict) -> int:
             status = resp[0]
             headers = resp[2] if len(resp) > 2 and isinstance(resp[2], dict) else {}
             text = str(resp[1] or "")
-            ctype = str(headers.get("content-type", "")).lower() if headers else ""
-            # 可执行判断：非纯静态类型 + 响应体非空（脚本被解析执行返回动态内容）
-            executable = bool(text) and (not ctype or "text/html" in ctype or "text/plain" in ctype)
-            if executable:
-                self._add_finding({
-                    "url": u,
-                    "type": "文件上传-可执行文件",
-                    "severity": "High",
-                    "engine_confidence": "高（上传产物可被解析执行，疑似 RCE 链）",
-                    "confidence": "medium",
-                    "evidence": f"上传产物 {u} 可被访问且内容为 {ctype or '未知类型'}（状态 {status}），"
-                                f"存在被服务端解析执行的可能（-> RCE 链）",
-                    "source": "chain_router",
-                })
-                chained += 1
+            ctype = str(headers.get("content-type", "") or "")
+            verdict = assess_upload_artifact(
+                fetch_status=status,
+                fetch_body=text,
+                fetch_content_type=ctype,
+                upload_artifact_locator=locator,
+                upload_content_hash=content_hash,
+                challenge_expected=finding.get("upload_challenge_expected"),
+                challenge_observed=finding.get("upload_challenge_observed"),
+                challenge_generated_after_upload=bool(
+                    finding.get("upload_challenge_after_upload")),
+            )
+            # 判据结论留痕（含未成立的）—— 与 SSRF 侧同一纪律
+            try:
+                from vulnclaw.core.hypothesis import record_claim_verdict
+
+                record_claim_verdict(verdict, target=u,
+                                     extra={"probe": "chain_upload"})
+            except Exception as _re:  # noqa: BLE001 - 留痕失败不影响判定
+                logger.debug(f"[ChainRouter] 上传判据留痕失败: {_re}")
+            if str(verdict.get("verdict") or "") != VERDICT_PROVEN:
+                logger.debug(
+                    "[ChainRouter] 上传判据未成立（%s）: %s -> %s"
+                    % (verdict.get("claim_id"), u, verdict.get("reason")))
+                continue
+            claim = str(verdict.get("claim_id") or "")
+            if claim == "uploaded_code_executed":
+                sev, vtype = "High", "文件上传-服务端执行"
+            else:
+                sev, vtype = "Medium", "文件上传-产物可取回"
+            self._add_finding({
+                "url": u,
+                "type": vtype,
+                "severity": sev,
+                "engine_confidence": f"判据:{claim}（{verdict.get('strength')}）",
+                "confidence": "high",
+                "evidence": f"上传产物 {u} 内容类型 {ctype or '未知'}（状态 {status}）；"
+                            f"已证明命题={claim}；依据={verdict.get('reason')}",
+                "chain_proof": {
+                    "claim_id": claim,
+                    "verdict": verdict.get("verdict"),
+                    "strength": verdict.get("strength"),
+                    "missing": verdict.get("missing"),
+                },
+                "source": "chain_router",
+            })
+            chained += 1
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[ChainRouter] 上传产物验证 {u} 失败: {exc}")
     return chained
@@ -2796,7 +2684,14 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                 _t0 = time.monotonic()
                 try:
                     _normal = await _fetch_normal_response(self, _url)
-                    if _normal is None or _baseline_unusable(_normal):
+                    # 2026-10-31 修（SSI/EL 报错页自证 FN）：原用 `_baseline_unusable`
+                    # 判定后把 5xx 基线整份抹成 (0,"",{}) ⇒ 引擎拿不到报错页正文 ⇒
+                    # "裸 GET 即 5xx 且含引擎特征串"这类端点（8791 /api/ssi、/api/el）
+                    # 的唯一证据源被结构性抹掉。这里改判"有没有服务端字节"：非 200
+                    # 但有真实正文的报错页照常下发，仅传输层哨兵/空正文才抹成空基线。
+                    # diff 类安全不受影响：engines/base.py::has_response_diff 对非 200
+                    # 基线有自己的不可比保护（见 L596-615）。
+                    if _baseline_no_server_bytes(_normal):
                         _normal = (0, "", {})
                     _pq = _url.split("?", 1)[1] if "?" in _url else ""
                     _res = await asyncio.wait_for(
@@ -2955,6 +2850,34 @@ def _baseline_unusable(resp) -> bool:
     except Exception:  # noqa: BLE001 - 形态不对一律视为不可用
         return True
     return status != 200 or not text.strip()
+
+
+def _baseline_no_server_bytes(resp) -> bool:
+    """基线是否**压根没拿到服务端字节**（传输层失败 / 控制面哨兵 / 空正文）。
+
+    与 `_baseline_unusable` 的分工（2026-10-31）：
+    - `_baseline_unusable` 回答"这份基线能不能参与长度/内容差异比较"——非 200 一律
+      不可比（差分会把 404/500 页与攻击响应算出巨大 length_diff ⇒ 满地疑似误报），
+      该语义被 `tests/test_core_imports.py::test_bad_baseline_never_produces_diff` 钉死。
+    - 本函数回答"这份基线里到底有没有服务端输出"——**非 200 但有真实正文的报错页
+      是货真价实的服务端字节**，不能抹掉。
+
+    为什么必须区分：SSI / EL / XPath / 报错注入这类端点**裸 GET 就返回 5xx 报错页**，
+    报错页里的引擎特征串（如 `[an error occurred while processing this directive]`、
+    `javax.el.ELException`）正是唯一证据源。原实现在 check-only 兜底里用
+    `_baseline_unusable` 判定后把整份基线抹成 `(0,"",{})` ⇒ 引擎拿到空基线 ⇒
+    "错误页自证"分支结构性不可达（8791 `/api/ssi`、`/api/el` 长期 FN 的根因）。
+    """
+    if resp is None:
+        return True
+    try:
+        status = int(resp[0] or 0)
+        text = str(resp[1] or "")
+    except Exception:  # noqa: BLE001 - 形态不对一律视为没拿到字节
+        return True
+    if is_transport_sentinel(status, text):
+        return True
+    return not text.strip()
 def _cache_normal_response(self, target: str, resp) -> None:
     """写入基线响应并**同步打时间戳**（2026-10-20 D1/D2 统一写入口）。
 
@@ -3608,4 +3531,4 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 engine.max_payloads = _orig_max_payloads
             except Exception:  # noqa: BLE001
                 pass
-__all__ = ['_cache_normal_response', '_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_run_burp_scan', '_ingest_burp_bridge', '_merge_burp_findings', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_artifact_scan', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_merge_react_findings', '_run_chain_router', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed', '_mark_budget_exhausted', '_sweep_budget_exhausted_tasks']
+__all__ = ['_cache_normal_response', '_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_artifact_scan', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_merge_react_findings', '_run_chain_router', '_chain_ssrf_reach', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed', '_mark_budget_exhausted', '_sweep_budget_exhausted_tasks']

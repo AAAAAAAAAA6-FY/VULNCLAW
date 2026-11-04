@@ -252,3 +252,170 @@ async def test_regex_oracle_ssi_el_rfi_hits():
         runner = SpecRunner(specs=[get_spec(sid)], requester=_req_for({marker: hit_resp}))
         out = await runner.run(spec_from_url(f"https://x.test/p?{param}=test"))
         assert out and out[0]["type"] == sid, f"{sid} 未命中"
+
+
+# ---------------------------------------------------------------- 重定向跟随
+@pytest.mark.asyncio
+async def test_send_get_does_not_follow_redirects(monkeypatch):
+    """回归（2026-10-30）：_send 的默认 GET 分支必须以 allow_redirects=False 发请求。
+
+    事故：aiohttp 的 session.request 对 GET **默认跟随重定向** ⇒ /open_redirect?next=
+    返回的 302 + Location 头在执行器眼里变成 200 落地页（无 Location），
+    open_redirect 的 header oracle 永远看不到证据 ⇒ 恒 FN（实测 hard_lab）。
+    vulnspec oracle 要看的是**原始响应**（3xx Location、原始 body），跟随后的落地页
+    反而丢证据。基线请求同样不跟随，对比口径一致。
+    """
+    import vulnclaw.core.vulnspec.runner as runner_mod
+
+    captured = {}
+
+    async def _fake_get(url, session=None, headers=None, timeout=None,
+                        no_retry=False, **kwargs):
+        captured["kwargs"] = kwargs
+        # 模拟"跟随与否会改变证据"的 302：不跟随时头里才有 Location
+        return (302, "", {"Location": "http://evil.test/landing"})
+
+    monkeypatch.setattr(runner_mod, "async_get", _fake_get)
+
+    runner = SpecRunner(specs=[get_spec("open_redirect")])
+    out = await runner.run(spec_from_url("http://127.0.0.1:9/open_redirect?next=/"))
+    assert captured["kwargs"].get("allow_redirects") is False, (
+        "GET 分支必须显式 allow_redirects=False（否则 aiohttp 默认跟随，"
+        "302 的 Location 证据丢失）"
+    )
+    assert out, "不跟随时 Location 头应能被 header oracle 看到"
+
+
+@pytest.mark.asyncio
+async def test_header_oracle_sees_redirect_location_unfollowed():
+    """端到端语义锁：302 + Location: …evil.test 必须命中 open_redirect（不跟随）。"""
+    decl = get_spec("open_redirect")
+
+    async def _req(spec):
+        if "evil.test" in spec.url:
+            return (302, "", {"Location": "//evil.test/go"})
+        if spec.url.rstrip("/").endswith("open_redirect"):
+            # 基线 next=/ ：安全跳转
+            return (302, "", {"Location": "/"})
+        return (302, "", {"Location": "//evil.test/go"})
+
+    out = await SpecRunner(specs=[decl], requester=_req).run(
+        spec_from_url("http://lab.test/open_redirect?next=/"))
+    assert out and out[0]["type"] == "open_redirect"
+
+# ---- 2026-10-30：render_session 环境自愈守卫（playwright 驱动 TEMP EPERM / chrome 沙箱 0x5）----
+# 根因见 _runtime_cache 与 settings.py:1897 同源记录：本机工具子进程对系统 %TEMP% 不可写，
+# playwright 的 Node 驱动按 os.environ 继承 ⇒ 必须在 launch 前显式重定向 TMP/TEMP/TMPDIR；
+# chrome 自身沙箱初始化报 0x5 ⇒ Windows 默认 --no-sandbox（可 VULNCLAW_RENDER_KEEP_SANDBOX 还原）。
+
+
+def test_redirect_driver_temp_pins_tmp_to_settings_tempdir(monkeypatch):
+    from vulnclaw.core import render_session as m
+    import os
+    import tempfile
+    monkeypatch.setenv("TMP", r"C:\definitely-not-real")
+    monkeypatch.setenv("TEMP", r"C:\definitely-not-real")
+    monkeypatch.delenv("TMPDIR", raising=False)
+    import vulnclaw.config.settings as _s  # noqa: F401  确保 settings 已 import（tempdir 钉定）
+    # 直接调静态方法：行为锁 —— 三个变量都指到 gettempdir()（settings 钉过的项目 tmp）
+    m.RenderSession._redirect_driver_temp()
+    for var in ("TMP", "TEMP", "TMPDIR"):
+        assert os.environ[var] == tempfile.gettempdir()
+
+
+def test_launch_args_no_sandbox_on_windows(monkeypatch):
+    from vulnclaw.core import render_session as m
+    import sys
+    monkeypatch.delenv("VULNCLAW_RENDER_KEEP_SANDBOX", raising=False)
+    args = m.RenderSession._launch_args()
+    assert "--disable-blink-features=AutomationControlled" in args
+    if sys.platform == "win32":
+        assert "--no-sandbox" in args
+        monkeypatch.setenv("VULNCLAW_RENDER_KEEP_SANDBOX", "1")
+        assert "--no-sandbox" not in m.RenderSession._launch_args()
+
+
+# ---- 2026-10-30：idor_multisession 匿名差分模式（anon_probe）----
+# 靶场真值 scripts/hard_lab.py:165-172：/idor/profile/1001 → {"name":"Alice"}，
+# 其它 uid → {"name":"other-user","email":"secret@x"}——无凭据即可读他人隐私，
+# 多会话双身份判据（owner_marker=admin@corp.local）在该端点恒不成立（响应无该邮箱）。
+# anon_probe 语义：baseline（uid_baseline）无凭据请求不含隐私 marker、
+# probe_uids 任一响应含 marker ⇒ 匿名越权证实。fail-closed：字段不全 return None。
+
+
+def _idor_spec(extra_overrides=None):
+    extra = {
+        "anon_probe": {
+            "path_template": "/idor/profile/{uid}",
+            "baseline_uid": "1001",
+            "probe_uids": ["2", "1002"],
+            "anon_marker": r"(?i)secret@",
+        }
+    }
+    extra.update(extra_overrides or {})
+    return from_dict({
+        "id": "idor_anon_test", "name": "idor anon", "category": "access_control",
+        "payloads": ["probe"], "severity": "medium", "cvss": 6.5, "confidence": "medium",
+        "detect": {"type": "idor_multisession", "extra": extra},
+    })
+
+
+def test_idor_anon_probe_flags_unauthenticated_cross_uid_read():
+    # baseline(1001) 干净；probe(2) 读到他人 email ⇒ 证实
+    req = _req_for({
+        "/idor/profile/1001": (200, '{"name": "Alice"}', {}),
+        "/idor/profile/2": (200, '{"name": "other-user", "email": "secret@x"}', {}),
+        "/idor/profile/1002": (200, '{"name": "other-user", "email": "secret@x"}', {}),
+    })
+    runner = SpecRunner(specs=[_idor_spec()], requester=req)
+    finding = asyncio.run(runner.run(
+        spec_from_url("http://127.0.0.1:8091/idor/profile/1"),
+        specs=[_idor_spec()]))
+    assert finding, "匿名差分应证实越权（baseline 干净 + probe 读到他人隐私）"
+    ev = finding[0]["evidence"] if isinstance(finding, list) else finding["evidence"]
+    assert "匿名" in ev or "anon" in ev.lower()
+
+
+def test_idor_anon_probe_clean_baseline_and_no_marker_is_silent():
+    # baseline 与 probe 都无隐私 marker（公开资料）⇒ 不出 finding（排除"公开数据"假象）
+    req = _req_for({
+        "/idor/profile/1001": (200, '{"name": "Alice"}', {}),
+        "/idor/profile/2": (200, '{"name": "Bob"}', {}),
+        "/idor/profile/1002": (200, '{"name": "Bob"}', {}),
+    })
+    runner = SpecRunner(specs=[_idor_spec()], requester=req)
+    finding = asyncio.run(runner.run(
+        spec_from_url("http://127.0.0.1:8091/idor/profile/1"),
+        specs=[_idor_spec()]))
+    assert not finding
+
+
+def test_idor_anon_probe_baseline_leaking_is_silent():
+    # baseline 本身就含 marker ⇒ 人人可读，差分不成立 ⇒ 不出 finding
+    req = _req_for({
+        "/idor/profile/1001": (200, '{"name": "other-user", "email": "secret@x"}', {}),
+        "/idor/profile/2": (200, '{"name": "other-user", "email": "secret@x"}', {}),
+    })
+    runner = SpecRunner(specs=[_idor_spec()], requester=req)
+    finding = asyncio.run(runner.run(
+        spec_from_url("http://127.0.0.1:8091/idor/profile/1"),
+        specs=[_idor_spec()]))
+    assert not finding
+
+
+def test_idor_anon_probe_missing_fields_is_fail_closed():
+    # 缺 path_template / baseline_uid / probe_uids / anon_marker 任一键 ⇒ return None
+    for missing in ("path_template", "baseline_uid", "probe_uids", "anon_marker"):
+        ex = {
+            "path_template": "/idor/profile/{uid}",
+            "baseline_uid": "1001",
+            "probe_uids": ["2"],
+            "anon_marker": r"(?i)secret@",
+        }
+        ex.pop(missing)
+        runner = SpecRunner(specs=[_idor_spec({"anon_probe": ex})],
+                            requester=_req_for({}))
+        finding = asyncio.run(runner.run(
+            spec_from_url("http://127.0.0.1:8091/idor/profile/1"),
+            specs=[_idor_spec({"anon_probe": ex})]))
+        assert not finding, f"缺 {missing} 时必须 fail-closed"

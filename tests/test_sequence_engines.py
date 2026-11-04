@@ -47,7 +47,7 @@ async def test_race_reports_duplicate_success_with_distinct_ids():
     )
     assert f is not None
     assert f["type"] == "race_condition"
-    assert f["severity"] == "high"
+    assert f["severity"] == "High"
     assert f["race_success_count"] == 4
     assert len(f["race_identifiers"]) >= 2
 

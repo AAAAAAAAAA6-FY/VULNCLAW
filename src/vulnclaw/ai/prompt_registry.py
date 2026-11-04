@@ -1853,8 +1853,6 @@ _PROMPTS: Dict[str, Dict[str, Any]] = {
             "【上下文信息】\n"
             "目标技术栈: {tech_stack}\n"
             "目标域名: {target}\n"
-            "Burp发现漏洞数: {burp_issue_count}\n"
-            "历史流量数量: {burp_history_count}\n"
             "已有漏洞: {known_vulns}\n"
             "浏览器探索攻击面: {browser_surfaces}\n"
             "\n"
@@ -1874,12 +1872,10 @@ _PROMPTS: Dict[str, Dict[str, Any]] = {
                 "name": "线索四要素与上下文六要素必须全部注入",
                 "vars": {"url": "http://x/a", "ctype": "sqli", "evidence": "E1",
                          "priority": "高", "tech_stack": "['PHP']", "target": "x",
-                         "burp_issue_count": 2, "burp_history_count": 10,
                          "known_vulns": "[]", "browser_surfaces": "['/admin']"},
                 "expect_contains": [
                     "URL: http://x/a",
                     "类型: sqli",
-                    "Burp发现漏洞数: 2",
                     "浏览器探索攻击面: ['/admin']",
                     '"is_real_vulnerability": true/false',
                     '"test_steps": ["步骤1", "步骤2", "步骤3"]',

@@ -107,9 +107,9 @@ def test_brief_entries_carry_params_after_bare_concat_merge():
 
 # ------------------------------- 3. all_params 并入 crawled_endpoints 参数名
 
-def _extract_all_params_sim(brief, url_params=(), forms=(), burp_params=()):
+def _extract_all_params_sim(brief, url_params=(), forms=(), feed_params=()):
     """复刻 phases_taskgen all_params 组装语义（修复后应含 crawled_endpoints 名）。"""
-    collected = set(url_params) | set(forms) | set(burp_params)
+    collected = set(url_params) | set(forms) | set(feed_params)
     for ep in brief.get("crawled_endpoints", []) or []:
         if isinstance(ep, dict):
             names = list(ep.get("params") or [])

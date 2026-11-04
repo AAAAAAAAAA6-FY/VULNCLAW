@@ -257,7 +257,7 @@ _FIELD_APPLICABILITY: Dict[str, Tuple[str, ...]] = {
     ),
     # 2026-10-18：parameter 从"全类型通用"改为**按类型适用**。
     # WHY（实测归档 1003 条 / unique case 347）：此前 parameter 无条件算 missing，
-    # 671 条缺失里 (a) 合理缺失占绝对主导 —— Burp/安全头/信息泄露/DNS/CORS 等类型
+    # 671 条缺失里 (a) 合理缺失占绝对主导 —— 安全头/信息泄露/DNS/CORS 等类型
     # 的检测目标本来就无"请求参数"语义（87 条 Strict-Transport-Security、70 条
     # Frameable、各 19 条 agent 安全头……），复核者重放它们根本不需要参数名；
     # 真正参数化的类型（SQLi/SSRF/SSTI/EL/IDOR候选等）实测 **273 条全部带
@@ -278,7 +278,7 @@ _FIELD_APPLICABILITY: Dict[str, Tuple[str, ...]] = {
         "idor", "bola", "越权", "object level",
         # 业务参数滥用：短信/OTP/验证码/口令重置
         "sms", "短信", "otp", "验证码", "captcha", "password reset", "密码重置",
-        # Burp 字面 "… in parameter"
+        # 外部扫描器字面 "… in parameter"
         "parameter",
     ),
 }
@@ -307,7 +307,7 @@ _FIELD_INAPPLICABILITY: Dict[str, Tuple[str, ...]] = {
         # 白名单短词的字面误伤排除（实测归档逐条复核得出）：
         #   "cross-domain script include" 字面含 "dom"（domain ≠ DOM sink）；
         #   "Cookie manipulation (DOM-based)" 的注入点是页面 JS 里的 cookie 读写，
-        #     Burp 样本不记录参数名（(a) 类）；"cross-origin resource sharing"
+        #    外部扫描器样本不记录参数名（(a) 类）；"cross-origin resource sharing"
         #     字面含 "rce"（resou-rce 子串）；三者都是泛词子串假命中。
         "cross-domain", "cross-domain script",
         "cookie manipulation",
@@ -427,8 +427,8 @@ _FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
                           "curl_command", "replay_command"),
 }
 
-# 2026-10-17: 嵌套字段回填路径（Burp 导入类 finding 的 url 只在 reproduction.url 里）。
-# WHY: 实测归档 506 条中 129 条缺顶层 url，全部是 Burp 安全头类；它们有 reproduction.url
+# 2026-10-17: 嵌套字段回填路径（外部扫描器导入类 finding 的 url 只在 reproduction.url 里）。
+# WHY: 实测归档 506 条中 129 条缺顶层 url，全部是安全头类；它们有 reproduction.url
 # 与 curl_command，只是没回填顶层。别名表只读顶层键，读不到嵌套 => ECR 被这 129 条
 # 压住（66.2% 上不去 90%）。这不是缺证据，是取值路径不全。
 _NESTED_URL_PATHS: Tuple[Tuple[str, str], ...] = (
@@ -529,7 +529,7 @@ def _resolve_field(finding: Dict[str, Any], field: str,
             if text:
                 return text
     # 2026-10-17: url 专属嵌套回填（只对 url，避免其他字段过度猜测）。
-    # Burp 导入的安全头/配置类 finding 把 url 放在 reproduction.url 里，顶层没有。
+    # 外部扫描器导入的安全头/配置类 finding 把 url 放在 reproduction.url 里，顶层没有。
     if field == "url" and not isinstance(staged_keys, dict):
         for outer, inner in _NESTED_URL_PATHS:
             sub = finding.get(outer)
@@ -680,7 +680,7 @@ def build_evidence_package(finding: dict, *, staged_keys: Optional[Dict[str, Any
 
     - missing 列出**该类型适用**的重建字段里缺失/为空（或值为布尔标志位）的项：
       6 项通用项恒适用；parameter 只对**参数型**检测类型适用（白名单 + 黑名单，
-      见 _FIELD_APPLICABILITY / _FIELD_INAPPLICABILITY：Burp 安全头、信息泄露、
+      见 _FIELD_APPLICABILITY / _FIELD_INAPPLICABILITY：安全头、信息泄露、
       点击劫持等本就无请求参数语义的类型不再被挂缺口）；reflection_location /
       cross_identity_evidence 只对**反射型 / 越权型** finding 适用 —— 一条 SQLi
       finding 缺这两项**不是**缺口，把它们算进 missing 只会让采集侧永远看到补不上
@@ -991,7 +991,7 @@ def cases_needing_adjudication(cases: list, *, high_consequence_min_severity="Me
     - 每条附 reconstructable / missing（直接复用 build_evidence_package），复核者开工前
       即可看到"哪些 case 的证据本来就重建不了"。missing 已按检测类型适用收窄：
       反射型 / 越权型的专属字段不会挂在无关类型（如 SQLi）的 case 上；
-      parameter 也不会挂在无参数语义的类型（Burp 安全头 / 信息泄露等）。
+      parameter 也不会挂在无参数语义的类型（安全头 / 信息泄露等）。
     - fail-open：任何异常返回**已收集到的部分**（最坏为空表）。
     """
     out: List[Dict[str, Any]] = []

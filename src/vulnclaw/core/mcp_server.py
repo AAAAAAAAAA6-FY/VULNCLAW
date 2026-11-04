@@ -711,7 +711,7 @@ class MCPJsonRpcHandler:
                         },
                         "source": {
                             "type": "string",
-                            "description": "标注输入来源（strix/burp/nuclei/...）；"
+                            "description": "标注输入来源（strix/zap/nuclei/...）；"
                                            "SARIF 会自动读取 tool 名（可选，与 CLI --source 同义）",
                         },
                     },
@@ -961,66 +961,6 @@ class MCPJsonRpcHandler:
                     "openWorldHint": False,
                 },
             },
-            "burp.scan": {
-                "name": "burp.scan",
-                "description": "把 URL 提交给本机 Burp Pro Scanner 深度扫描并收割 issues"
-                               "（需要 Burp 运行且 REST API 已开启；未运行时返回可用性说明，不报错崩溃）。",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "url": {
-                            "type": "string",
-                            "description": "目标 URL",
-                        },
-                        "wait_timeout": {
-                            "type": "number",
-                            "description": "等待扫描终态的秒数（默认 120）",
-                        },
-                    },
-                    "required": ["url"],
-                },
-                "annotations": {
-                    "readOnlyHint": False,
-                    "destructiveHint": True,
-                    "idempotentHint": False,
-                    "openWorldHint": True,
-                },
-            },
-            "burp.intruder": {
-                "name": "burp.intruder",
-                "description": "Burp Intruder 模糊测试：对 URL 标记位（默认 FUZZ）逐 payload 发送，"
-                               "收集 status/length/耗时差异表（需要 Burp 运行且已加载 "
-                               "vulnclaw-bridge.jar 1.1.0+；不可用时返回可用性说明）。",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "url": {
-                            "type": "string",
-                            "description": "目标 URL，含标记位（如 http://x/?q=FUZZ）",
-                        },
-                        "payloads": {
-                            "type": "string",
-                            "description": "逗号分隔的 payload 列表",
-                        },
-                        "marker": {
-                            "type": "string",
-                            "description": "标记占位符（默认 FUZZ）",
-                        },
-                        "concurrency": {
-                            "type": "number",
-                            "description": "并发数（默认 4，上限 16）",
-                        },
-                    },
-                    "required": ["url", "payloads"],
-                },
-                "annotations": {
-                    "readOnlyHint": False,
-                    "destructiveHint": True,
-                    "idempotentHint": False,
-                    "openWorldHint": True,
-                },
-            },
-
             "http.probe": {
                 "name": "http.probe",
                 "description": "原始请求原语：agent 自主构造请求用（method/url/headers/body 任填）。"
@@ -1200,10 +1140,6 @@ class MCPJsonRpcHandler:
             return await self._tool_engine_list(arguments)
         elif tool_name == "engine.run":
             return await self._tool_engine_run(arguments)
-        elif tool_name == "burp.scan":
-            return await self._tool_burp_scan(arguments)
-        elif tool_name == "burp.intruder":
-            return await self._tool_burp_intruder(arguments)
         elif tool_name == "report.get":
             return await self._tool_report_get(arguments)
         elif tool_name == "http.probe":
@@ -1931,64 +1867,6 @@ class MCPJsonRpcHandler:
                     "count": len(items),
                     "engines": items,
                 }, ensure_ascii=False, indent=2, default=str),
-            }],
-        }
-
-    async def _tool_burp_scan(self, args: dict) -> dict:
-        """burp.scan：URL 提交本机 Burp Pro Scanner 并收割 issues。
-
-        复用 ai.tools 的 fetch_burp_issues 可执行工具（同一实现，双入口：
-        MCP 外部 agent 与内部 agent 都能点）。Burp 未运行时返回可用性说明。
-        """
-        url = _normalize_target_url(args.get("url"), "url")
-        try:
-            wait_timeout = int(args.get("wait_timeout") or 120)
-        except (TypeError, ValueError):
-            wait_timeout = 120
-
-        from vulnclaw.ai.tools import execute_tool
-
-        result = await execute_tool("fetch_burp_issues", url=url, wait_timeout=wait_timeout)
-        if result.get("success"):
-            logger.info(f"MCP burp.scan: {url} → {result.get('count', 0)} issues")
-        else:
-            logger.info(f"MCP burp.scan: {url} → {result.get('error', '未获取 issue')}")
-        return {
-            "content": [{
-                "type": "text",
-                "text": json.dumps(result, ensure_ascii=False),
-            }],
-        }
-
-    async def _tool_burp_intruder(self, args: dict) -> dict:
-        """burp.intruder：真 Intruder 模糊测试（扩展桥 1.1.0+）。
-
-        复用 ai.tools 的 burp_intruder 可执行工具（同一实现，双入口：
-        MCP 外部 agent 与内部 agent 都能点）。桥不可用时返回可用性说明。
-        """
-        url = str(args.get("url", "")).strip()
-        payloads = str(args.get("payloads", "")).strip()
-        if not payloads:
-            raise MCPInvalidParams("payloads 参数不能为空（逗号分隔）")
-        url = _normalize_target_url(url, "url")
-        try:
-            concurrency = int(args.get("concurrency") or 4)
-        except (TypeError, ValueError):
-            concurrency = 4
-
-        from vulnclaw.ai.tools import execute_tool
-
-        result = await execute_tool(
-            "burp_intruder", url=url, payloads=payloads,
-            marker=str(args.get("marker") or "FUZZ"), concurrency=concurrency)
-        if result.get("success"):
-            logger.info(f"MCP burp.intruder: {url} → {result.get('ok', 0)}/{result.get('count', 0)}")
-        else:
-            logger.info(f"MCP burp.intruder: {url} → {result.get('error', '未完成')}")
-        return {
-            "content": [{
-                "type": "text",
-                "text": json.dumps(result, ensure_ascii=False),
             }],
         }
 

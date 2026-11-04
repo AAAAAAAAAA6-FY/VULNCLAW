@@ -160,16 +160,24 @@ class REStaticEngine(BaseEngine):
             return None, None
 
         if fmt == "PE":
-            if machine == 0x14c: return capstone.CS_ARCH_X86, capstone.CS_MODE_32
-            if machine == 0x8664: return capstone.CS_ARCH_X86, capstone.CS_MODE_64
-            if machine == 0x1c0: return capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM
-            if machine == 0xaa64: return capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM
+            if machine == 0x14c:
+                return capstone.CS_ARCH_X86, capstone.CS_MODE_32
+            if machine == 0x8664:
+                return capstone.CS_ARCH_X86, capstone.CS_MODE_64
+            if machine == 0x1c0:
+                return capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM
+            if machine == 0xaa64:
+                return capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM
         elif fmt == "ELF":
             arch, cls = machine
-            if arch == "x86": return capstone.CS_ARCH_X86, capstone.CS_MODE_32
-            if arch == "x64": return capstone.CS_ARCH_X86, capstone.CS_MODE_64
-            if arch == "ARM": return capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM
-            if arch == "AArch64": return capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM
+            if arch == "x86":
+                return capstone.CS_ARCH_X86, capstone.CS_MODE_32
+            if arch == "x64":
+                return capstone.CS_ARCH_X86, capstone.CS_MODE_64
+            if arch == "ARM":
+                return capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM
+            if arch == "AArch64":
+                return capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM
         elif fmt == "MACHO":
             # LIEF 的 `header.cpu_type` 返回**枚举**（`lief.MachO.Header.CPU_TYPE`），
             # 不是裸 int。**实测（LIEF 1.0.0）**：它当前是 IntEnum 语义，
@@ -182,10 +190,14 @@ class REStaticEngine(BaseEngine):
                 cpu = int(cpu)
             except (TypeError, ValueError):
                 return None, None
-            if cpu == 7: return capstone.CS_ARCH_X86, capstone.CS_MODE_32
-            if cpu == 16777223: return capstone.CS_ARCH_X86, capstone.CS_MODE_64
-            if cpu == 12: return capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM
-            if cpu == 16777228: return capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM
+            if cpu == 7:
+                return capstone.CS_ARCH_X86, capstone.CS_MODE_32
+            if cpu == 16777223:
+                return capstone.CS_ARCH_X86, capstone.CS_MODE_64
+            if cpu == 12:
+                return capstone.CS_ARCH_ARM, capstone.CS_MODE_ARM
+            if cpu == 16777228:
+                return capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM
         return None, None
 
     def _extract_exec_sections(self, fmt: str, parsed_obj: Any) -> List[Tuple[str, int, bytes]]:
@@ -448,14 +460,14 @@ class REStaticEngine(BaseEngine):
                         + _mod.decode("utf-8", "replace") + "\t"
                         + _ver.decode("utf-8", "replace")
                     )
-                except Exception:
+                except Exception:  # noqa: BLE001 - [parse_toler] 单条 buildinfo 记录坏了只跳过该条
                     continue
             text = "\n".join(lines)
             if not text:
                 return out
             try:
                 from vulnclaw.core.vulnspec.builtin import BUILTIN_SPECS
-            except Exception:
+            except Exception:  # noqa: BLE001 - [parse_toler] 内置 spec 导入失败时返回已收集结果
                 return out
             _seen = set()
             for _spec in BUILTIN_SPECS:
@@ -463,7 +475,10 @@ class REStaticEngine(BaseEngine):
                     continue
                 _dr = getattr(_spec, "detect", None)
                 _hits = _dr.component_hits(text) if _dr is not None else []
-                for _lib, _cve, _evidence in _hits:
+                # `component_hits` 的元组第 4 位是**该依赖自身**的严重度（可能为空串）。
+                # 这里用星号收尾而不是定长解包：定长会在元组再加字段时直接
+                # `ValueError: too many values to unpack`，把整条依赖审计路打瘸。
+                for _lib, _cve, _evidence, *_extra in _hits:
                     _key = (_lib, _cve)
                     if _key in _seen:
                         continue
@@ -484,7 +499,7 @@ class REStaticEngine(BaseEngine):
                     "go modules=%d; no KB match" % len(rows),
                     severity="Info",
                 ))
-        except Exception as _exc:
+        except Exception as _exc:  # noqa: BLE001 - [default_val] 见下方 P0 修复注释：调试日志不得炸主流程
             # 2026-10-26 P0（体检报告复核）：原为 `logging.getLogger(__name__).debug(...)`
             # 但本模块只 `from vulnclaw.core.logger import logger`，从未 `import logging`
             # ⇒ except 处理器自己抛 NameError ⇒ "就地容错"变成"把异常抛出去"，
@@ -649,9 +664,26 @@ class REStaticEngine(BaseEngine):
         else:
             logger.warning("re_static: unrecognized artifact format: %s", path)
             
-        findings.extend(self._hardening_findings(path, artifact_url))
-        findings.extend(self._parse_go_buildinfo(data, artifact_url))
-        findings.extend(self._parse_yara(data, artifact_url, kwargs.get("yara_rules_dir")))
+        # 2026-10-26 P0（体检报告复核）：三个 `extend` 此前**裸调**、无独立保护。
+        # 病灶：其中任一个抛异常（例如 YARA 规则目录不可读、Go buildinfo 解析遇到
+        # 畸形段）都会让异常冲出 `scan()` ⇒ 调用点 `scan():648` 不在 try 内 ⇒
+        # **本样本已收集的全部静态 finding 一起清零**，账本只记"引擎失败"，
+        # 真实原因一条日志都没有。这与本文件 :488 那个 NameError 是同一族缺陷
+        # （「就地容错」写成了「把异常抛出去」），只是这里连 NameError 都不需要。
+        # 修法：每段各自独立 try —— 一段失败只丢它自己那份，其余照常产出。
+        # 这与体检报告第九节的建议（"三个 extend 各自独立 try"）一致。
+        for _label, _fn in (
+            ("hardening", lambda: self._hardening_findings(path, artifact_url)),
+            ("go_buildinfo", lambda: self._parse_go_buildinfo(data, artifact_url)),
+            ("yara", lambda: self._parse_yara(data, artifact_url, kwargs.get("yara_rules_dir"))),
+        ):
+            try:
+                findings.extend(_fn() or [])
+            except Exception as exc:  # noqa: BLE001 - T15: 单段解析失败不得清零其余产出
+                logger.warning(
+                    "re_static: %s 解析失败（其余解析结果保留）%s: %s",
+                    _label, type(exc).__name__, exc,
+                )
         
         if not findings:
             findings.append(self._finding(artifact_url, "re_artifact_metadata", path.suffix.lower() or "artifact", f"sha256={digest}; bytes={len(data)}"))

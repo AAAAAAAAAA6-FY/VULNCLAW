@@ -48,8 +48,6 @@ class ScanContext:
         self.verified_vulns: List[Dict] = []
         self.suspected_vulns: List[Dict] = []
         self.discovered_apis: List[str] = []
-        self.burp_issues: List[Dict] = []
-        self.burp_history: List[Dict] = []
         self.browser_attack_surfaces: List[Dict] = []
         # 角色响应存储（用于0day检测）
         self._role_responses: Dict[str, Dict[str, str]] = {}

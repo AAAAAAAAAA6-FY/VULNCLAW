@@ -118,19 +118,42 @@ class FileUploadEngine(BaseEngine):
         """
         文件上传检测入口
         """
-        # 检查是否为上传端点
+        # 2026-10-30 hard_lab(8091) 误报归因：旧逻辑 URL 小写含 'profile' 等任意子串
+        # 即判"文件上传端点发现"，/idor/profile/1（个人资料页，无任何上传语义）被误报。
+        # 改为两级判据（fail-closed）：
+        # 1) 路径触发词收窄为强上传语义词（upload/import/avatar/attachment/上传 等），
+        #    'profile'/'image'/'photo'/'media' 这类普通业务词不再单独触发；
+        # 2) 路径词命中后还需端点响应确有上传表单（multipart/form-data 或
+        #    <input type=file，口径对齐 vulnspec/builtin.py file_upload_point spec），
+        #    或参数名本身属上传语义集，才出"端点发现"。
         url_lower = url.lower()
-        upload_keywords = ['upload', 'file', 'import', 'avatar', 'profile', 'picture', 'photo', 'image', 'media']
-        if any(kw in url_lower for kw in upload_keywords):
-            return {
-                'url': url,
-                'type': '文件上传端点发现',
-                'engine_confidence': '信息',
-                'evidence': f'发现文件上传端点: {url}',
-                'diff_ratio': 0.0,
-                'is_upload_endpoint': True
-            }
-        return None
+        path_part = url_lower.split('?')[0]
+        strong_path_keywords = ['upload', 'import', 'avatar', 'attachment', '上传']
+        path_hit = any(kw in path_part for kw in strong_path_keywords)
+        upload_param_names = {
+            'file', 'files', 'upload', 'uploadedfile', 'userfile', 'attachment',
+            'avatar', 'image', 'photo', 'picture', 'media', 'importfile', 'myfile',
+        }
+        param_hit = str(param or '').strip().lower() in upload_param_names
+        if not (path_hit or param_hit):
+            return None
+        if path_hit and not param_hit:
+            body_text = normal_resp[1] if isinstance(normal_resp, tuple) and len(normal_resp) > 1 and isinstance(normal_resp[1], str) else ''
+            has_upload_form = bool(
+                re.search(r'(?i)<form[^>]+enctype\s*=\s*["\']?multipart/form-data', body_text)
+                or re.search(r'(?i)<input[^>]+type\s*=\s*["\']?file', body_text)
+            )
+            if not has_upload_form:
+                # 路径词命中但页面无上传表单、参数亦无上传语义 → 不判上传端点
+                return None
+        return {
+            'url': url,
+            'type': '文件上传端点发现',
+            'engine_confidence': '信息',
+            'evidence': f'发现文件上传端点: {url}',
+            'diff_ratio': 0.0,
+            'is_upload_endpoint': True
+        }
 
     # ============================================================
     # 上传端点发现
@@ -343,7 +366,7 @@ class FileUploadEngine(BaseEngine):
                     }
                     # B2: 上传后回连访问验证（确认是否可被公开访问甚至被解析执行）
                     access = await self._verify_uploaded_access(
-                        upload_url, filepath, filename, session
+                        upload_url, filepath, filename, session, content=content
                     )
                     if access:
                         finding['upload_verified'] = True
@@ -410,13 +433,26 @@ class FileUploadEngine(BaseEngine):
         filepath: Optional[str],
         filename: str,
         session,
+        content: str = "",
     ) -> Optional[Dict]:
         """B2: 上传成功后回连访问该文件，确认是否可被公开访问甚至被解析执行。
 
-        仅做只读 GET 请求（不执行任何命令），依据 HTTP 200 与内容回显判定；
-        访问不到时返回 None，不改变原有检出结论。
+        仅做只读 GET 请求（不执行任何命令）；访问不到时返回 None，不改变原有检出结论。
+
+        **2026-10-28 判据重建**（靶场实测缺陷）：
+        旧判据 `if status == 200 and body:` **只查 HTTP 200 + 非空 body**
+        ⇒ 任何返回 200 的页面都会被当成"产物可访问/可执行"。
+        实测后果：本地靶场 `/upload` 是**假上传**（回固定文案、不存文件），
+        `/uploads/test.txt` 取回的其实是**上传表单页**（也是 200）⇒
+        产出 **20 条 Critical 级误报**（source=agent_coordinator）。
+
+        现改为 `chain_proof.assess_upload_artifact` 的**第 1 层判据**：
+        取回内容哈希必须 == 本次上传内容哈希 ⇒ 才能说"该 URL 承载本次产物"。
+        取回的是别的页面（表单页/首页/软 404）⇒ 哈希不匹配 ⇒ **不算可访问**。
         """
         from urllib.parse import urlparse as _urlparse
+
+        from vulnclaw.core.chain_proof import VERDICT_PROVEN, assess_upload_artifact
 
         parsed = _urlparse(upload_url)
         base = f"{parsed.scheme}://{parsed.netloc}"
@@ -431,18 +467,36 @@ class FileUploadEngine(BaseEngine):
         for folder in ("/uploads/", "/upload/", "/files/", "/static/uploads/", "/media/"):
             candidates.append(base + folder + filename)
 
+        # 本次上传内容的哈希（绑定判据的唯一期望值来源）
+        import hashlib as _hashlib
+
+        expect_hash = _hashlib.sha256(
+            str(content or "").encode("utf-8", "replace")).hexdigest()
+
         for url in candidates[:5]:
             try:
                 resp = await async_get(url, session=session, timeout=6, no_retry=True)
                 status = resp[0]
                 body = resp[1] or ""
+                headers = resp[2] if len(resp) > 2 and isinstance(resp[2], dict) else {}
             except Exception:  # noqa: BLE001
                 continue
-            if status == 200 and body:
+            verdict = assess_upload_artifact(
+                fetch_status=status,
+                fetch_body=body,
+                fetch_content_type=str(headers.get("content-type") or ""),
+                upload_artifact_locator=url,
+                upload_content_hash=expect_hash,
+            )
+            # 只有"取回内容 == 本次上传内容"才算产物真的可访问。
+            # 注意：`uploaded_code_executed`（第 2 层）需要上传后生成的挑战，
+            # 本引擎没有该观测 ⇒ 只能到第 1 层，**不得**声称"被解析执行"。
+            if str(verdict.get("verdict") or "") == VERDICT_PROVEN:
                 return {
                     "url": url,
                     "status": status,
-                    "echoed": filename.lower() in str(body).lower(),
+                    "echoed": True,
+                    "claim_id": str(verdict.get("claim_id") or ""),
                 }
         return None
 

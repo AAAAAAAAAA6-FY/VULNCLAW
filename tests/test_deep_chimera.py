@@ -21,7 +21,7 @@ import html
 
 import pytest
 import pytest_asyncio
-from aiohttp import web, ClientSession
+from aiohttp import ClientTimeout, web, ClientSession
 from aiohttp.test_utils import TestServer
 from urllib.parse import unquote
 
@@ -82,7 +82,7 @@ async def lab_base():
 
 @pytest_asyncio.fixture
 async def session():
-    async with ClientSession() as s:
+    async with ClientSession(timeout=ClientTimeout(total=30)) as s:
         yield s
 
 

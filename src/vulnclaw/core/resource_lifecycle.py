@@ -75,7 +75,7 @@ class ResourceStore:
                     lc = ResourceLifecycle.from_dict(row)
                     if lc.resource_id:
                         self._resources[(lc.resource_type, lc.resource_id)] = lc
-        except Exception:
+        except Exception:  # noqa: BLE001 - [probe] 台账读失败即视为空台账（首次运行）
             pass
 
     def _save(self) -> None:
@@ -89,7 +89,7 @@ class ResourceStore:
             }
             with open(self._path, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, ensure_ascii=False, indent=2)
-        except Exception:
+        except Exception:  # noqa: BLE001 - [cleanup] 资源台账落盘失败不得中断扫描
             pass
 
     # ---- 追踪 ----

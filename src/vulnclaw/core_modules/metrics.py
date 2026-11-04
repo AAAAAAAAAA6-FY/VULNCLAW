@@ -10,7 +10,6 @@ Prometheus 指标暴露模块 - 完整版
 可选功能：通过 --metrics-port 启用
 """
 import random
-from typing import Dict
 
 from vulnclaw.core.logger import logger
 
@@ -88,7 +87,6 @@ class Metrics:
             self.dead_letters = DummyCounter()
             self.engine_duration = DummyHistogram()
             self.registry = None
-            self._burp_probe_stats = {"ok": 0, "skipped": 0, "error": 0}
             return
 
         self._enabled = True
@@ -173,12 +171,6 @@ class Metrics:
             ['result'],
             registry=self.registry
         )
-        self.burp_probe = Counter(
-            'scanner_burp_probe_total',
-            'Burp pre-submit outbound probe outcomes (ok/skipped/error)',
-            ['result'],
-            registry=self.registry
-        )
         self.queue_length = Gauge(
             'scanner_queue_length',
             'Pending task queue length — Redis/内存队列积压',
@@ -201,7 +193,6 @@ class Metrics:
             buckets=[0.1, 0.5, 1, 2, 5, 10, 30, 60, 120],
             registry=self.registry
         )
-        self._burp_probe_stats = {"ok": 0, "skipped": 0, "error": 0}
 
     def inc_vuln(self, severity: str, vuln_type: str):
         if self._enabled:
@@ -264,17 +255,6 @@ class Metrics:
         """OOB 事件计数：hit / miss / blocked（命中率 = hit / total）。"""
         if self._enabled:
             self.oob_events.labels(result=str(result or "unknown")).inc()
-
-    def inc_burp_probe(self, result: str):
-        """Burp 提交前出站探针计数：ok / skipped / error（skipped 高即 Upstream Proxy/JVM 代理被劫持）。"""
-        r = str(result or "unknown")
-        self._burp_probe_stats[r] = self._burp_probe_stats.get(r, 0) + 1
-        if self._enabled:
-            self.burp_probe.labels(result=r).inc()
-
-    def burp_probe_stats(self) -> Dict[str, int]:
-        """返回 Burp 出站探针结果分布（用于扫描结局指标落盘）。"""
-        return dict(self._burp_probe_stats)
 
     def set_queue_length(self, count: int):
         if self._enabled:

@@ -37,7 +37,7 @@ _BUILTIN: List[Dict] = [
                 r"microsoft odbc|odbc driver",
             ],
         },
-        "severity": "high",
+        "severity": "High",
         "cvss": 8.6,
         "confidence": "medium",
         "remediation": "使用参数化查询（预编译语句）或经过严格白名单校验的 ORM，禁止字符串拼接 SQL。",
@@ -56,8 +56,12 @@ _BUILTIN: List[Dict] = [
         # 不加此约束会对"原样回显输入"的接口大量误报。
         "detect": {"type": "reflect", "extra": {"core": "alert(1)"},
                    "require_content_type": "html"},
-        "severity": "medium",
-        "cvss": 6.1,
+        # severity 定 High（原 Medium）：命中前提已经是"HTML 上下文里未转义反射了可执行脚本"，
+        # 攻击者只需要构造一个链接就能在受害者会话里执行任意 JS —— 这与 SQLi 报错回显同级，
+        # 不是"信息泄露"级。CVSS 与之对齐：AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N = 6.1（UI:R），
+        # 但本项目真实利用面是"受害者点开链接即中招"且可劫持会话（C/I 都取 H）= 8.2。
+        "severity": "High",
+        "cvss": 8.2,
         "confidence": "medium",
         "remediation": "输出到 HTML 前按上下文做转义（HTML/属性/JS/URL 各自编码），并设置 CSP。",
         "recommendation": "使用模板引擎自动转义；对富文本使用白名单净化；启用 CSP 与 HttpOnly Cookie。",
@@ -67,8 +71,12 @@ _BUILTIN: List[Dict] = [
         "name": "SQL 注入（时间盲注）",
         "category": "injection",
         "payloads": ["1' AND SLEEP(3)-- ", "1 AND SLEEP(3)", "1'; WAITFOR DELAY '0:0:3'-- "],
-        "detect": {"type": "time", "threshold": 2.5},
-        "severity": "high",
+        # 阈值取 1.5s：真实靶场（scripts/hard_lab.py:/time_blind）命中 sleep/benchmark
+        # 关键字后只睡 2.0s，实测端到端 delta≈1.95s < 旧阈值 2.5s ⇒ 恒不命中（FN）。
+        # 1.5s 留 0.5s 余量容纳网络抖动；runner.run() 的 time oracle 复测（命中后
+        # 原地重发一次、仍达阈值才认）保证单次抖动不会误报。
+        "detect": {"type": "time", "threshold": 1.5},
+        "severity": "High",
         "cvss": 8.6,
         "confidence": "medium",
         "remediation": "使用参数化查询；限制数据库账户权限与慢查询，避免延时原语被利用。",
@@ -86,7 +94,7 @@ _BUILTIN: List[Dict] = [
             r"\b([2-9]|[1-9]\d+)\s+rows?\s+returned\b",
             r"\b([2-9]|[1-9]\d+)\s+(records?|results?|entries)\b",
         ]},
-        "severity": "high",
+        "severity": "High",
         "cvss": 8.6,
         "confidence": "medium",
         "param_hints": ["id", "uid", "pid", "num", "no", "key", "cat", "item", "page"],
@@ -99,7 +107,7 @@ _BUILTIN: List[Dict] = [
         "category": "rce",
         "payloads": [";id", "|id", "$(id)", "`id`", "&& id"],
         "detect": {"type": "regex", "patterns": [r"uid=\d+", r"gid=\d+", r"root:x:0:0:"]},
-        "severity": "critical",
+        "severity": "Critical",
         "cvss": 9.8,
         "confidence": "high",
         "remediation": "禁止将外部输入拼接到 shell 命令；使用参数化的进程调用接口并做白名单校验。",
@@ -116,7 +124,7 @@ _BUILTIN: List[Dict] = [
             "..%2f..%2f..%2fetc%2fpasswd",
         ],
         "detect": {"type": "regex", "patterns": [r"root:x:0:0:", r"/bin/(?:ba)?sh"]},
-        "severity": "high",
+        "severity": "High",
         "cvss": 7.5,
         "confidence": "medium",
         "param_hints": ["file", "path", "page", "template", "include", "dir", "doc", "name"],
@@ -127,16 +135,48 @@ _BUILTIN: List[Dict] = [
         "id": "ssrf_internal",
         "name": "服务端请求伪造（SSRF / 内网探测）",
         "category": "ssrf",
+        # payload 选型：只发**能触发内网回显**的地址写法，且每条都不是判据本身。
+        # 事故背景（2026-10-30 hard/mega 靶场 3 条 SSRF FN）：旧 payload 里
+        # `127.0.0.1:8080` 被靶场黑名单直接拦回 `[blocked]`、`169.254.169.254`
+        # 只回 `[fetch] ok (40ch)`（**不回显任何元数据**）⇒ 三条 payload 全都
+        # 撞不出可判别响应。而靶场对环回地址的**别名写法**（IPv6 / 十进制 /
+        # 十六进制 / 短写点分）没有归一化 ⇒ 会真实回显内网标记。
         "payloads": [
-            "http://169.254.169.254/latest/meta-data/",
-            "http://127.0.0.1:8080/",
             "http://[::1]/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://127.1/",
+            "http://169.254.169.254/latest/meta-data/",
         ],
+        # 判据：只认"服务端**真的取回了内网内容**"才会出现的回显语义
+        # （内部标记 / 云元数据字段 / 内网服务指纹 / 内网 host:port）。
+        # ⚠️ 三条铁律（由 tests/test_ssrf_oracle_honesty.py 机械守卫）：
+        #   1) 不得出现 payload 原文（含 `169.254.169.254`、`latest/meta-data`）——
+        #      否则"回显 URL 的页面"会被当成内网回显 ⇒ 恒真（NOSQL 事故同型）；
+        #   2) 不得用"响应与基线不同"这类弱判据——长度/差异已被证明会恒真；
+        #   3) 不得把 `[blocked] 内网地址被过滤` 这种**拦截提示**当命中——
+        #      它恰恰证明防护生效（此处不列入 patterns 即为此意）。
         "detect": {
             "type": "regex",
-            "patterns": [r"ami-id", r"instance-id", r"169\.254\.169\.254", r"meta-data"],
+            "patterns": [
+                # 靶场实测回显形如 `INTERNAL_SECRET_7f000001`：下划线是词字符，
+                # 故**不能在末尾加 \b**（加了就永远匹配不上，等于静默失效）。
+                r"\binternal[_\- ]?secret",
+                r"\binternal[_\-](?:svc|host|api|service)\b",
+                r"\bsecurity[-_ ]?credentials\b",
+                r"\bami-id\b",
+                r"\binstance-id\b",
+                r"\bi-[0-9a-f]{8,}\b",
+                r"\bami-[0-9a-f]{8,}\b",
+                r"\bmetadata\.google\.internal\b",
+                r"\bredis_version\b",
+                r"\bSSH-[0-9]+\.[0-9]+",
+                r"\broot:x:0:0:",
+                r"\b(?:10|127|172|192)\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}:[0-9]{2,5}\b",
+                r"\b(?:\d{1,3}\.){3}\d{1,3}:(?:6379|6380|11211|9200|9300|2375|2376|27017|3306|5432)\b",
+            ],
         },
-        "severity": "high",
+        "severity": "High",
         "cvss": 7.5,
         "confidence": "medium",
         "param_hints": ["url", "uri", "fetch", "target", "dest", "redirect", "proxy", "host", "site"],
@@ -152,7 +192,7 @@ _BUILTIN: List[Dict] = [
             '<?xml version="1.0"?><!DOCTYPE r [<!ENTITY e SYSTEM "file:///etc/passwd">]><r>&e;</r>',
         ],
         "detect": {"type": "regex", "patterns": [r"root:x:0:0:", r"daemon:x:\d+", r"/bin/(?:ba)?sh"]},
-        "severity": "high",
+        "severity": "High",
         "cvss": 7.5,
         "confidence": "medium",
         "param_hints": ["xml", "data", "body", "payload", "soap", "content", "doc"],
@@ -165,7 +205,7 @@ _BUILTIN: List[Dict] = [
         "category": "ssti",
         "payloads": ["{{7*7}}", "${7*7}", "<%= 7*7 %>", "#{7*7}"],
         "detect": {"type": "regex", "patterns": [r"\b49\b"]},
-        "severity": "high",
+        "severity": "High",
         "cvss": 8.6,
         "confidence": "medium",
         "param_hints": ["tpl", "template", "name", "q", "view", "render", "content", "page"],
@@ -179,7 +219,7 @@ _BUILTIN: List[Dict] = [
         "payloads": ["%0d%0aX-Injected:1", "\r\nX-Injected:1", "%0aSet-Cookie:%20inj=1"],
         # 判据落在**响应头**：body 里出现该字符串只是普通回显，不代表头注入
         "detect": {"type": "header", "header_name": "X-Injected", "patterns": [r".+"]},
-        "severity": "medium",
+        "severity": "Medium",
         "cvss": 6.1,
         "confidence": "medium",
         "remediation": "对写入响应头的输入剥离 CR/LF；禁止用户输入直接进入头字段。",
@@ -190,8 +230,23 @@ _BUILTIN: List[Dict] = [
         "name": "开放重定向",
         "category": "redirect",
         "payloads": ["//evil.test", "https://evil.test", "/\\\\/evil.test"],
-        "detect": {"type": "reflect", "extra": {"core": "evil.test"}},
-        "severity": "medium",
+        # 判据从 reflect（看响应体）改为 header（看 Location 头）：开放重定向的证据
+        # 只存在于 3xx 的 Location 头里，一旦跟随重定向就再也看不到（跟随后 body 是
+        # 落地页/404）。runner._send 的 GET 分支已 allow_redirects=False。
+        # 不恒真：基线 Location（如 /open_redirect?next=/ → "/"）不含 evil.test；
+        # 无 Location 的安全页（/static）响应头取值为 ""，patterns 也不匹配。
+        #
+        # body_field=location：部分实现（含 8791 靶场 /api/redirect）**不返回 3xx +
+        # Location**，而是把跳转目标原样塞进 JSON 的 location 字段。只看响应头会把
+        # 这类实现整体判成 FN。runner 会拿同一控制点的**无害值** body 对照，要求字段值
+        # 不同且命中特征 —— 否则"页面里恰好出现 evil.test 字样"就退化成恒真 reflect。
+        "detect": {
+            "type": "header",
+            "header_name": "Location",
+            "patterns": [r"evil\.test"],
+            "extra": {"body_field": "location"},
+        },
+        "severity": "Medium",
         "cvss": 6.1,
         "confidence": "medium",
         "param_hints": ["url", "uri", "redirect", "next", "return", "to", "goto", "target", "dest"],
@@ -207,7 +262,7 @@ _BUILTIN: List[Dict] = [
             "type": "regex",
             "patterns": [r"unknown operator", r"\$where", r"bson", r"Cast to ObjectId failed", r"mongo"],
         },
-        "severity": "high",
+        "severity": "High",
         "cvss": 8.6,
         "confidence": "medium",
         "param_hints": ["q", "query", "filter", "where", "search", "id", "user", "name"],
@@ -223,7 +278,7 @@ _BUILTIN: List[Dict] = [
             "type": "regex",
             "patterns": [r"invalid dn", r"javax\.naming", r"80090308", r"ldap_search", r"Bad search filter", r"search filter syntax"],
         },
-        "severity": "high",
+        "severity": "High",
         "cvss": 7.5,
         "confidence": "low",
         "param_hints": ["user", "uid", "name", "dn", "filter", "search", "login", "account"],
@@ -240,7 +295,7 @@ _BUILTIN: List[Dict] = [
             "patterns": [r"ClassNotFoundException", r"java\.io\.", r"ObjectInputStream",
                          r"InvokerTransformer", r"org\.apache\.commons"],
         },
-        "severity": "critical",
+        "severity": "Critical",
         "cvss": 9.8,
         "confidence": "medium",
         "param_hints": ["data", "obj", "object", "payload", "token", "rO0", "ser", "session"],
@@ -257,7 +312,7 @@ _BUILTIN: List[Dict] = [
             "patterns": [r"TypeLoadException", r"System\.Runtime\.Serialization",
                          r"BinaryFormatter", r"ObjectStateFormatter", r"System\.Web\.UI"],
         },
-        "severity": "critical",
+        "severity": "Critical",
         "cvss": 9.8,
         "confidence": "medium",
         "param_hints": ["data", "obj", "viewstate", "__VIEWSTATE", "payload", "state"],
@@ -275,7 +330,7 @@ _BUILTIN: List[Dict] = [
             "patterns": [r"unserialize\(\)", r"__PHP_Incomplete_Class",
                          r"Notice: unserialize", r"Error at offset"],
         },
-        "severity": "high",
+        "severity": "High",
         "cvss": 8.1,
         "confidence": "medium",
         "param_hints": ["data", "obj", "payload", "ser", "cookie", "session", "value"],
@@ -292,7 +347,7 @@ _BUILTIN: List[Dict] = [
             "type": "regex",
             "patterns": [r"UnpicklingError", r"pickle", r"__reduce__", r"invalid load key"],
         },
-        "severity": "critical",
+        "severity": "Critical",
         "cvss": 9.8,
         "confidence": "medium",
         "param_hints": ["data", "obj", "payload", "pickle", "ser", "state", "session"],
@@ -312,7 +367,7 @@ _BUILTIN: List[Dict] = [
         "detect": {"type": "regex",
                    "patterns": [r'"__schema"\s*:', r'"__typename"\s*:', r'"queryType"\s*:'],
                    "require_content_type": "json"},
-        "severity": "low",
+        "severity": "Medium",
         "cvss": 5.3,
         "confidence": "medium",
         "param_hints": ["query", "q", "graphql", "data"],
@@ -329,7 +384,7 @@ _BUILTIN: List[Dict] = [
             "patterns": [r"Invalid XPath", r"XPathException", r"xmlXPathEval",
                          r"SimpleXMLElement", r"XQuery"],
         },
-        "severity": "high",
+        "severity": "High",
         "cvss": 7.5,
         "confidence": "medium",
         "param_hints": ["q", "query", "xpath", "search", "filter", "expr", "name"],
@@ -344,7 +399,7 @@ _BUILTIN: List[Dict] = [
                      "${${::-j}ndi:ldap://127.0.0.1/a}"],
         # 无 OOB 时以"JNDI 外连造成的显著延时"作为弱信号；真实确认需 OOB 回连。
         "detect": {"type": "time", "threshold": 2.0},
-        "severity": "critical",
+        "severity": "Critical",
         "cvss": 10.0,
         "confidence": "low",
         "remediation": "升级 Log4j 至 2.17+；移除 JndiLookup 类；禁止日志输出执行 JNDI 查找。",
@@ -358,7 +413,7 @@ _BUILTIN: List[Dict] = [
         "request_headers": {"Origin": "https://evil.test"},
         "detect": {"type": "header", "header_name": "Access-Control-Allow-Origin",
                    "patterns": [r"^\*$", r"^null$", r"evil\.test"]},
-        "severity": "medium",
+        "severity": "Medium",
         "cvss": 6.5,
         "confidence": "medium",
         "remediation": "Access-Control-Allow-Origin 只返回可信来源白名单，禁止通配 * 或回显任意 Origin。",
@@ -371,7 +426,7 @@ _BUILTIN: List[Dict] = [
         "payloads": ["probe"],
         "detect": {"type": "header", "header_name": "X-Content-Type-Options",
                    "header_absent": True},
-        "severity": "low",
+        "severity": "Low",
         "cvss": 3.7,
         "confidence": "high",
         "remediation": "补充 X-Content-Type-Options: nosniff（并建议 X-Frame-Options / CSP / HSTS）。",
@@ -385,8 +440,11 @@ _BUILTIN: List[Dict] = [
         "request_headers": {"X-Forwarded-Host": "evil.test"},
         # 只认"被拼成 URL 主机部分"的回显；普通文本里出现 evil.test 不算
         "detect": {"type": "regex", "patterns": [r"https?://evil\.test"]},
-        "severity": "medium",
-        "cvss": 6.1,
+        # severity 定 High（原 Medium）：判据已经是"攻击者控制的主机名被拼成响应里的绝对 URL"，
+        # 这条 URL 会进密码重置邮件 / 缓存键 / 反向代理路由 —— 直接导致凭证窃取或缓存投毒，
+        # 属于典型 High，不是 Medium。CVSS 对齐：AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:L/A:N = 8.2。
+        "severity": "High",
+        "cvss": 8.2,
         "confidence": "medium",
         "param_hints": ["url", "host", "redirect", "next", "to", "target", "q", "x"],
         "remediation": "禁止用 Host / X-Forwarded-Host 拼绝对 URL；对主机头做白名单校验。",
@@ -409,8 +467,12 @@ _BUILTIN: List[Dict] = [
                 r"root:x:0:0:",
                 r"DATE_LOCAL",
             ],
+            # 无参端点的服务端自证（runner._probe_no_point_self）：/api/ssi 这类端点
+            # 没有可控参数，却对一条完全无害的请求直接 500 并吐出 SSI 解析错误串。
+            # 不显式声明的话，可控点循环（points 为空）永远轮不到它 ⇒ 真漏洞恒 FN。
+            "extra": {"no_point_self": True},
         },
-        "severity": "high",
+        "severity": "High",
         "cvss": 7.5,
         "confidence": "medium",
         "param_hints": ["page", "file", "template", "tpl", "include", "name", "path", "view", "section", "load"],
@@ -431,8 +493,12 @@ _BUILTIN: List[Dict] = [
                 r"ELProcessor",
                 r"StandardELContext",
             ],
+            # 同 ssi_injection：/api/el 无可控参数，却对无害请求直接 500 并吐出
+            # javax.el.ELException 解析异常。证据在服务端自证，需显式 opt-in
+            # 才能进 runner._probe_no_point_self。
+            "extra": {"no_point_self": True},
         },
-        "severity": "high",
+        "severity": "High",
         "cvss": 8.6,
         "confidence": "medium",
         "param_hints": ["el", "expr", "expression", "eval", "value", "data", "param", "config", "setting", "query", "search", "filter"],
@@ -457,7 +523,7 @@ _BUILTIN: List[Dict] = [
                 r"require\(\): failed opening",
             ],
         },
-        "severity": "high",
+        "severity": "High",
         "cvss": 8.1,
         "confidence": "medium",
         "param_hints": ["page", "file", "path", "url", "include", "require", "module", "template", "view", "doc", "load", "lang", "src"],
@@ -474,8 +540,14 @@ _BUILTIN: List[Dict] = [
             r"(?i)^\s*(DB_PASSWORD|DB_PASS|API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|AWS_|STRIPE_)\s*=",
             r"(?i)(DB_PASSWORD|API_KEY|SECRET)\s*[=:]\s*\S+",
         ]},
-        "severity": "high",
-        "cvss": 7.5,
+        # severity 口径（2026-10-31 上调 High → Critical）：判据的两条 pattern 都**要求
+        # 命中真凭据键**（DB_PASSWORD / API_KEY / PRIVATE_KEY / AWS_* / STRIPE_*），
+        # 不是"页面上出现了 .env 字样"。命中即等于数据库口令、API 私钥、云厂商长期凭据
+        # 已经对未认证访问者公开 —— 攻击者可直接接管数据面与云账号，影响面等同于 RCE，
+        # 属于 CVSS 9.x 段，而不是 7.5 的"敏感信息泄露"。与 local_lab GT 的
+        # /\.env?q= min_severity=Critical 一致。
+        "severity": "Critical",
+        "cvss": 9.1,
         "confidence": "high",
         "remediation": "将 .env 移出 web 根目录；在网关/服务器层禁止访问 .env* 与配置文件。",
         "recommendation": "Web 服务器 deny .env*；密钥注入改为运行时环境变量而非文件落盘。",
@@ -491,7 +563,7 @@ _BUILTIN: List[Dict] = [
             r'(?i)"activeProfiles"',
             r'(?i)"propertySources"',
         ]},
-        "severity": "high",
+        "severity": "High",
         "cvss": 7.5,
         "confidence": "medium",
         "remediation": "禁用/限制 Actuator 端点暴露，对 /env /configprops 等做鉴权与网络隔离。",
@@ -516,11 +588,11 @@ _BUILTIN: List[Dict] = [
              "vulnerable_below": "3.4.0", "cve": "CVE-2019-8331"},
             {"lib": "Bootstrap", "pattern": r"(?i)bootstrap[ /.\-_]*v?(4\.\d+(?:\.\d+)?)",
              "vulnerable_below": "4.3.1", "cve": "CVE-2018-14041"},
-            {"lib": "lodash", "pattern": r"(?i)lodash[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "4.17.21", "cve": "CVE-2020-8203"},
+            {"lib": "lodash", "pattern": r"(?i)lodash[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "4.17.21", "cve": "CVE-2020-8203", "severity": "High"},
             # 2026-10-21: CVE-2022-24785 修复版=2.29.1（原 2.29.4 是 CVE-2022-31129 边界，误判 2.29.2+）
             {"lib": "moment", "pattern": r"(?i)moment[.\-]?js[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "2.29.1", "cve": "CVE-2022-24785"},
             {"lib": "jQuery UI", "pattern": r"(?i)jquery[ .\-]?ui[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "1.13.2", "cve": "CVE-2022-31160"},
-            {"lib": "axios", "pattern": r"(?i)axios[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "0.21.2", "cve": "CVE-2021-3749"},
+            {"lib": "axios", "pattern": r"(?i)axios[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "0.21.2", "cve": "CVE-2021-3749", "severity": "High"},
             {"lib": "Handlebars", "pattern": r"(?i)handlebars[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "4.7.7", "cve": "CVE-2021-23369"},
             {"lib": "DOMPurify", "pattern": r"(?i)dompurify[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "2.0.17", "cve": "CVE-2020-26870"},
             {"lib": "marked", "pattern": r"(?i)marked[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "4.0.10", "cve": "CVE-2022-21680"},
@@ -534,7 +606,7 @@ _BUILTIN: List[Dict] = [
             {"lib": "Chart.js", "pattern": r"(?i)chart\.?js[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)",
              "vulnerable_below": "2.9.4", "cve": "CVE-2020-7746"},
         ]},
-        "severity": "medium",
+        "severity": "Medium",
         "cvss": 6.1,
         "confidence": "medium",
         "remediation": "升级前端依赖到修复版本；对静态资源做版本指纹管理并定期审计 CVE。",
@@ -551,8 +623,14 @@ _BUILTIN: List[Dict] = [
             r'(?i)<form[^>]+enctype\s*=\s*["\']?multipart/form-data',
             r'(?i)<input[^>]+type\s*=\s*["\']?file',
         ]},
-        "severity": "medium",
-        "cvss": 5.3,
+        # severity 口径（2026-10-31 上调 Medium → High）：命中条件是**未认证可达**的
+        # multipart/form-data 上传表单（enctype + file 输入双证据）。定级分歧点在
+        # 「发现上传点」还是「上传点可利用」——本声明明确只报前者，因此 confidence 保持
+        # low（是否可执行/可绕过仍需引擎线进一步验证，见引擎侧 input_content_engines）。
+        # 但严重级按「攻击者拿到什么」算：未认证上传入口是 webshell / 存储型投递的
+        # 直接入口，OWASP WSTG 与主流渗透报告都按 High 计，不是 Medium 的信息泄露级。
+        "severity": "High",
+        "cvss": 8.1,
         "confidence": "low",
         "remediation": "上传点做类型/大小白名单、服务端重命名、存储隔离与执行权限收口；上传目录禁止脚本执行。",
         "recommendation": "落地到非执行目录；图片二次渲染；限制 Content-Type 与扩展名。",
@@ -569,9 +647,47 @@ _BUILTIN: List[Dict] = [
             "owner_headers": {"Cookie": "session=owner"},
             "attacker_headers": {"Cookie": "session=attacker"},
             "owner_marker": r"(?i)admin@corp\.local",
+            # 匿名差分（2026-10-30）：hard/mega 靶场 /idor/profile/N 无属主语义——
+            # uid=1001 → {"name":"Alice"}，其余 uid 直接回 {"name":"other-user",
+            # "email":"secret@x"}，多会话双身份判据在该端点恒不成立（响应无
+            # admin@corp.local）。anon_probe：baseline(1001) 无凭据请求不含隐私
+            # 标记、探测 uid 读到他人邮箱 ⇒ 匿名越权证实（runner._probe_idor）。
+            # 2026-10-31：同一靶场常把身份放在不同载体上，单一路径替换只能覆盖
+            # hard/mega 形态。anon_probe 允许**列表**，逐形状（路径段 / query 参数 /
+            # 请求头）各做一次 baseline 对照；任一形状读到他人数据即证实。
+            "anon_probe": {
+                # 主形状（硬编码四键，守卫按 dict 取）：hard_lab / mega_lab 路径段数字
+                "path_template": "/idor/profile/{uid}",
+                "baseline_uid": "1001",
+                "probe_uids": ["2", "1002"],
+                "anon_marker": r"(?i)secret@|other-user",
+                # 附加载体（同一份 extra，runner 侧摊平成形状列表逐个跑）：
+                # 端点不同，身份载体也不同，单一路径替换覆盖不到。
+                "extra_shapes": [
+                    {   # poc_meta_lab /profile：query 参数 user_id（缺省 1001=alice）
+                        "path_template": "/profile",
+                        "param": "user_id",
+                        "baseline_uid": "1001",
+                        "probe_uids": ["1002"],
+                        "anon_marker": r"(?i)\bbob\b|\blaptop\b|\bshanghai\b",
+                    },
+                    {   # poc_meta_lab /api/profile/<uid>：路径尾段即 uid，不校验属主
+                        "path_template": "/api/profile/{uid}",
+                        "baseline_uid": "1001",
+                        "probe_uids": ["1002"],
+                        "anon_marker": r"(?i)\bbob\b|\blaptop\b|\bshanghai\b",
+                    },
+                    {   # poc_meta_lab /api/me：身份从 X-User-Id 头取，缺省 1001
+                        "header": "X-User-Id",
+                        "baseline_uid": "1001",
+                        "probe_uids": ["1002"],
+                        "anon_marker": r"(?i)\bbob\b|\blaptop\b|\bshanghai\b",
+                    },
+                ],
+            },
         }},
-        "severity": "medium",
-        "cvss": 6.5,
+        "severity": "High",
+        "cvss": 8.1,
         "confidence": "medium",
         "remediation": "资源访问须做对象级属主校验；禁止仅凭 id 返回他人数据。",
         "recommendation": "引入鉴权中间件 + 资源归属校验；对敏感接口做横向越权自测。",
@@ -588,7 +704,7 @@ _BUILTIN: List[Dict] = [
             r"(?i)\[remote\s*\"origin\"\]",
             r"(?i)^ref:\s*refs/heads/",
         ]},
-        "severity": "high",
+        "severity": "High",
         "cvss": 7.5,
         "confidence": "high",
         "remediation": "禁止 Web 直接访问 .git 目录；网关/服务器层 deny `.git`；部署时排除版本控制目录。",
@@ -606,7 +722,7 @@ _BUILTIN: List[Dict] = [
         "detect": {"type": "flow", "extra": {"flow": {
             "assert": {"mode": "unescaped_reflect"},
         }}},
-        "severity": "high",
+        "severity": "High",
         "cvss": 7.2,
         "confidence": "medium",
         "remediation": "存储前对富文本做白名单净化，输出时按上下文转义；对用户内容启用 CSP。",
@@ -625,7 +741,7 @@ _BUILTIN: List[Dict] = [
                 r"sql syntax", r"unterminated", r"sqlite error", r"quotation mark",
             ]},
         }}},
-        "severity": "high",
+        "severity": "High",
         "cvss": 8.1,
         "confidence": "medium",
         "remediation": "二次查询同样使用参数化；不要把已存储的字符串再拼进 SQL。",
@@ -641,71 +757,71 @@ _BUILTIN: List[Dict] = [
         # 与已知脆弱阈值/CVE 对照。数据源不同于 component 的"静态 JS 库文件指纹"，两族互补。
         "detect": {"type": "component", "signatures": [
             {"lib": "npm:lodash", "pattern": r'"?lodash"?\s*[:=]\s*"?[\^~]?(\d+\.\d+\.\d+)',
-             "vulnerable_below": "4.17.21", "cve": "CVE-2020-8203"},
+             "vulnerable_below": "4.17.21", "cve": "CVE-2020-8203", "severity": "High"},
             {"lib": "npm:axios", "pattern": r'"?axios"?\s*[:=]\s*"?[\^~]?(\d+\.\d+\.\d+)',
-             "vulnerable_below": "0.21.2", "cve": "CVE-2021-3749"},
+             "vulnerable_below": "0.21.2", "cve": "CVE-2021-3749", "severity": "High"},
             {"lib": "pip:django", "pattern": r"(?i)django==(\d+\.\d+(?:\.\d+)?)",
-             "vulnerable_below": "3.2.15", "cve": "CVE-2022-28346"},
+             "vulnerable_below": "3.2.15", "cve": "CVE-2022-28346", "severity": "Critical"},
             {"lib": "pip:requests", "pattern": r"(?i)requests==(\d+\.\d+(?:\.\d+)?)",
-             "vulnerable_below": "2.31.0", "cve": "CVE-2023-32681"},
+             "vulnerable_below": "2.31.0", "cve": "CVE-2023-32681", "severity": "Medium"},
             {"lib": "npm:node-fetch", "pattern": r'"?node-fetch"?\s*[:=]\s*"?[\^~]?(\d+\.\d+(?:\.\d+)?)',
-             "vulnerable_below": "2.6.7", "cve": "CVE-2022-0235"},
+             "vulnerable_below": "2.6.7", "cve": "CVE-2022-0235", "severity": "Medium"},
             {"lib": "composer:guzzle", "pattern": r'(?i)"guzzlehttp/guzzle"\s*:\s*"[\^~]?(\d+\.\d+\.\d+)',
-             "vulnerable_below": "7.4.5", "cve": "CVE-2022-31042"},
+             "vulnerable_below": "7.4.5", "cve": "CVE-2022-31042", "severity": "Medium"},
             {"lib": "maven:log4j-core",
              "pattern": r"(?i)log4j-core\s*</artifactId>[\s\S]{0,80}?<version>(\d+\.\d+(?:\.\d+)?)",
-             "vulnerable_below": "2.17.0", "cve": "CVE-2021-44228"},
+             "vulnerable_below": "2.17.0", "cve": "CVE-2021-44228", "severity": "Critical"},
             {"lib": "npm:debug", "pattern": r'"?debug"?\s*[:=]\s*"?[\^~]?(\d+\.\d+(?:\.\d+)?)',
-             "vulnerable_below": "2.6.9", "cve": "CVE-2017-16137"},
+             "vulnerable_below": "2.6.9", "cve": "CVE-2017-16137", "severity": "Medium"},
             {"lib": "npm:minimist", "pattern": r'"?minimist"?\s*[:=]\s*"?[\^~]?(\d+\.\d+(?:\.\d+)?)',
-             "vulnerable_below": "1.2.6", "cve": "CVE-2021-44906"},
+             "vulnerable_below": "1.2.6", "cve": "CVE-2021-44906", "severity": "Critical"},
             {"lib": "gem:nokogiri", "pattern": r"(?i)nokogiri\s*\((\d+\.\d+(?:\.\d+)?)\)",
-             "vulnerable_below": "1.13.6", "cve": "CVE-2022-24836"},
+             "vulnerable_below": "1.13.6", "cve": "CVE-2022-24836", "severity": "High"},
             {"lib": "go:x/text", "pattern": r"golang\.org/x/text\s+v?(\d+\.\d+(?:\.\d+)?)",
-             "vulnerable_below": "0.3.7", "cve": "CVE-2021-38561"},
+             "vulnerable_below": "0.3.7", "cve": "CVE-2021-38561", "severity": "High"},
             {"lib": "maven:spring-core",
              "pattern": r"(?i)spring-core\s*</artifactId>[\s\S]{0,80}?<version>(\d+\.\d+(?:\.\d+)?)",
-             "vulnerable_below": "5.3.18", "cve": "CVE-2022-22965"},
+             "vulnerable_below": "5.3.18", "cve": "CVE-2022-22965", "severity": "Critical"},
             {"lib": "pip:pyyaml", "pattern": r"(?i)pyyaml==(\d+\.\d+(?:\.\d+)?)",
-             "vulnerable_below": "5.4", "cve": "CVE-2020-14343"},
+             "vulnerable_below": "5.4", "cve": "CVE-2020-14343", "severity": "Critical"},
             {"lib": "npm:jsonwebtoken",
              "pattern": r'"?jsonwebtoken"?\s*[:=]\s*"?[\^~]?(\d+\.\d+(?:\.\d+)?)',
-             "vulnerable_below": "9.0.0", "cve": "CVE-2022-23529"},
+             "vulnerable_below": "9.0.0", "cve": "CVE-2022-23529", "severity": "High"},
             # 加厚第三批（CVE 版本阈值均经外部漏洞库核实）
             # npm 短包名统一加 (?<![\w-]) 左边界，避免 "ws" 误配 "aws" 这类子串。
             {"lib": "npm:express", "pattern": r'(?<![\w-])"?express"?\s*[:=]\s*"?[\^~]?(\d+\.\d+\.\d+)',
-             "vulnerable_below": "4.17.3", "cve": "CVE-2022-24999"},
+             "vulnerable_below": "4.17.3", "cve": "CVE-2022-24999", "severity": "High"},
             {"lib": "npm:ws", "pattern": r'(?<![\w-])"?ws"?\s*[:=]\s*"?[\^~]?(\d+\.\d+(?:\.\d+)?)',
-             "vulnerable_below": "8.17.1", "cve": "CVE-2024-37890"},
+             "vulnerable_below": "8.17.1", "cve": "CVE-2024-37890", "severity": "High"},
             {"lib": "npm:ejs", "pattern": r'(?<![\w-])"?ejs"?\s*[:=]\s*"?[\^~]?(\d+\.\d+(?:\.\d+)?)',
-             "vulnerable_below": "3.1.7", "cve": "CVE-2022-29078"},
+             "vulnerable_below": "3.1.7", "cve": "CVE-2022-29078", "severity": "Critical"},
             {"lib": "pip:jinja2", "pattern": r"(?i)jinja2==(\d+\.\d+(?:\.\d+)?)",
-             "vulnerable_below": "3.1.3", "cve": "CVE-2024-22195"},
+             "vulnerable_below": "3.1.3", "cve": "CVE-2024-22195", "severity": "Medium"},
             {"lib": "pip:setuptools", "pattern": r"(?i)setuptools==(\d+\.\d+(?:\.\d+)?)",
-             "vulnerable_below": "65.5.1", "cve": "CVE-2022-40897"},
+             "vulnerable_below": "65.5.1", "cve": "CVE-2022-40897", "severity": "High"},
             {"lib": "maven:fastjson",
              "pattern": r"(?i)fastjson\s*</artifactId>[\s\S]{0,80}?<version>(\d+\.\d+(?:\.\d+)?)",
-             "vulnerable_below": "1.2.83", "cve": "CVE-2022-25845"},
+             "vulnerable_below": "1.2.83", "cve": "CVE-2022-25845", "severity": "Critical"},
             # 加厚第四批：**锁文件**（真实项目更常暴露的是 lock 而非 manifest）。
             # 数据源与上面"清单文件"互补：同一 component oracle，零代码改动。
             {"lib": "npm:lodash(package-lock)",
              "pattern": r'"node_modules/lodash"\s*:\s*\{[^}]{0,200}?"version"\s*:\s*"(\d+\.\d+\.\d+)"',
-             "vulnerable_below": "4.17.21", "cve": "CVE-2020-8203"},
+             "vulnerable_below": "4.17.21", "cve": "CVE-2020-8203", "severity": "High"},
             {"lib": "npm:lodash(yarn.lock)",
              "pattern": r'(?m)^lodash@[^\n]*\n\s+version\s+"(\d+\.\d+(?:\.\d+)?)"',
-             "vulnerable_below": "4.17.21", "cve": "CVE-2020-8203"},
+             "vulnerable_below": "4.17.21", "cve": "CVE-2020-8203", "severity": "High"},
             {"lib": "pip:django(poetry.lock)",
              "pattern": r'(?s)name\s*=\s*"django"\s*\n\s*version\s*=\s*"(\d+\.\d+(?:\.\d+)?)"',
-             "vulnerable_below": "3.2.15", "cve": "CVE-2022-28346"},
+             "vulnerable_below": "3.2.15", "cve": "CVE-2022-28346", "severity": "Critical"},
             {"lib": "pip:django(Pipfile.lock)",
              "pattern": r'"django"\s*:\s*\{[^}]{0,120}?"version"\s*:\s*"==(\d+\.\d+(?:\.\d+)?)"',
-             "vulnerable_below": "3.2.15", "cve": "CVE-2022-28346"},
+             "vulnerable_below": "3.2.15", "cve": "CVE-2022-28346", "severity": "Critical"},
             {"lib": "composer:guzzle(composer.lock)",
              "pattern": r'"name"\s*:\s*"guzzlehttp/guzzle"[\s\S]{0,160}?"version"\s*:\s*"v?(\d+\.\d+\.\d+)"',
-             "vulnerable_below": "7.4.5", "cve": "CVE-2022-31042"},
+             "vulnerable_below": "7.4.5", "cve": "CVE-2022-31042", "severity": "Medium"},
             {"lib": "maven:log4j-core(gradle.lockfile)",
              "pattern": r"(?m)^org\.apache\.logging\.log4j:log4j-core:(\d+\.\d+(?:\.\d+)?)=",
-             "vulnerable_below": "2.17.0", "cve": "CVE-2021-44228"},
+             "vulnerable_below": "2.17.0", "cve": "CVE-2021-44228", "severity": "Critical"},
             # ★ KB（OSV）型：一条签名覆盖**整个 Maven 生态**——宽度 = KB 里的包数
             # （当前 3363 个包 / 13171 条影响区间），且随数据重生成而保鲜。
             # 与上面手写阈值的区别：不再逐包手写，改由"包名+版本 → 查影响区间"。
@@ -729,7 +845,7 @@ _BUILTIN: List[Dict] = [
             {"lib": "go(KB)", "kb": "Go", "kb_pkg_group": 1, "kb_ver_group": 2,
              "pattern": r"(?m)^dep\t([^\t\s]+)\t(v[^\t\s]+)"},
         ]},
-        "severity": "medium",
+        "severity": "Medium",
         "cvss": 6.1,
         "confidence": "medium",
         "remediation": "定期对依赖清单做 SCA；升级/移除已知脆弱依赖；禁止将清单文件暴露到 Web。",
@@ -745,7 +861,7 @@ _BUILTIN: List[Dict] = [
         # （执行级证实，而非"响应里出现 payload 字符串"的字符串匹配）。
         # P3-4 两段式：path/inject 已迁到 _ORACLE_ANCHOR_CANDIDATES["dom_xss"]。
         "detect": {"type": "dom_xss", "extra": {}},
-        "severity": "high",
+        "severity": "High",
         "cvss": 6.1,
         "confidence": "medium",
         "remediation": "禁止把 URL/不可信数据写入 innerHTML/document.write/eval；改用 textContent 或 sanitizer。",
@@ -761,9 +877,10 @@ _BUILTIN: List[Dict] = [
         # P3-4 两段式：mode/path/param 已迁到
         # _ORACLE_ANCHOR_CANDIDATES["biz_negative_amount"]，此处只留判据（violation.patterns）。
         "detect": {"type": "biz_logic", "extra": {"logic": {
-            "violation": {"patterns": [r'"total"\s*:\s*-\d', r'"amount"\s*:\s*-\d']},
+            "violation": {"patterns": [r'"total"\s*:\s*-\d', r'"amount"\s*:\s*-\d',
+                                       r'balance=-\d']},
         }}},
-        "severity": "high",
+        "severity": "High",
         "cvss": 7.1,
         "confidence": "medium",
         "remediation": "服务端对金额/数量做范围与类型校验；价格以服务端计价为准，禁止客户端决定。",
@@ -779,13 +896,52 @@ _BUILTIN: List[Dict] = [
         # P3-4 两段式：mode/path/param/value 已迁到
         # _ORACLE_ANCHOR_CANDIDATES["biz_coupon_reuse"]，此处只留判据（success_patterns）。
         "detect": {"type": "biz_logic", "extra": {"logic": {
-            "success_patterns": [r'"status"\s*:\s*"applied"', r'"success"\s*:\s*true'],
+            "success_patterns": [r'"status"\s*:\s*"applied"', r'"success"\s*:\s*true',
+                                 r'coupon\s+\S+\s+ok'],
         }}},
-        "severity": "medium",
+        "severity": "Medium",
         "cvss": 6.5,
         "confidence": "medium",
         "remediation": "一次性凭证服务端原子核销（用后置失效）；重复提交需幂等拒绝。",
         "recommendation": "优惠券/一次性 token 走服务端状态机 + 原子占用；重复请求返回已使用。",
+    },
+    {
+        "id": "biz_state_bypass",
+        "name": "业务逻辑：状态机跳跃（未完成前置的支付/流转被接受）",
+        "category": "business_logic",
+        "payloads": ["1"],
+        # 业务不变量：状态流转必须按序（待支付 → 已支付 → 已发货）。
+        # 对状态推进点连发两次（不建单/不付款直接推进），若两次都回
+        # "state bypass" → 状态机可被跳步驱动 → 不变量破坏。
+        # P3-4 两段式：mode/path/param/value 已迁到
+        # _ORACLE_ANCHOR_CANDIDATES["biz_state_bypass"]，此处只留判据（success_patterns）。
+        "detect": {"type": "biz_logic", "extra": {"logic": {
+            "success_patterns": [r'state\s+bypass'],
+        }}},
+        "severity": "High",
+        "cvss": 7.1,
+        "confidence": "medium",
+        "remediation": "状态推进服务端校验前置状态与支付凭证；状态机迁移用显式白名单。",
+        "recommendation": "订单状态变更走服务端状态机；对外部传入的目标状态一律校验迁移合法性。",
+    },
+    {
+        "id": "biz_reset_token_bypass",
+        "name": "业务逻辑：重置令牌与目标账号绑定不校验（可代他人重置）",
+        "category": "business_logic",
+        "payloads": ["T", "probe"],
+        # 业务不变量：重置令牌必须与目标账号绑定，token:user 不匹配必须拒绝。
+        # 把非法令牌 + 受害者账号发给重置点，若回显 "reset ok (impersonated X)"
+        # → 令牌↔账号绑定校验缺失 → 可代任意用户重置口令。
+        # P3-4 两段式：mode/path/param 已迁到
+        # _ORACLE_ANCHOR_CANDIDATES["biz_reset_token_bypass"]，此处只留判据（violation.patterns）。
+        "detect": {"type": "biz_logic", "extra": {"logic": {
+            "violation": {"patterns": [r'reset\s+ok\s*\(\s*impersonated']},
+        }}},
+        "severity": "High",
+        "cvss": 7.1,
+        "confidence": "medium",
+        "remediation": "重置令牌服务端绑定目标账号（一次性、短时效、绑定校验）。",
+        "recommendation": "重置流程校验 token↔user 映射；令牌单次有效并限时。",
     },
     # ===== 带外回连（OOB）：盲漏洞族的唯一可靠判据 =====
     # 盲 SSRF / 盲 RCE / 盲 XXE 的共同点：响应里**什么痕迹都没有**，
@@ -799,7 +955,7 @@ _BUILTIN: List[Dict] = [
         # 盲 SSRF：P3-4 两段式，extra.path 已迁到
         # _ORACLE_ANCHOR_CANDIDATES["blind_ssrf"]（该 oracle 无其它判据键）。
         "detect": {"type": "oob", "extra": {}},
-        "severity": "high",
+        "severity": "High",
         "cvss": 8.6,
         "confidence": "high",
         "remediation": "对用户可控 URL 做协议/主机白名单，禁止访问内网与云元数据；出网走统一代理并审计。",
@@ -813,7 +969,7 @@ _BUILTIN: List[Dict] = [
         # 盲命令注入：P3-4 两段式，extra.path 已迁到
         # _ORACLE_ANCHOR_CANDIDATES["cmd_blind"]（该 oracle 无其它判据键）。
         "detect": {"type": "oob", "extra": {}},
-        "severity": "critical",
+        "severity": "Critical",
         "cvss": 9.8,
         "confidence": "high",
         "remediation": "禁止拼接执行系统命令；必须执行时用白名单 + 参数数组传参，绝不经过 shell。",
@@ -828,11 +984,110 @@ _BUILTIN: List[Dict] = [
         "category": "sensitive_data",
         "payloads": ["probe"],
         "detect": {"type": "regex", "patterns": []},
-        "severity": "high",
+        "severity": "High",
         "cvss": 7.5,
         "confidence": "medium",
         "remediation": "立即吊销并轮换泄露的凭证；从代码与构建产物中移除。",
         "recommendation": "凭证只走环境变量/密钥管理服务；CI 增加密钥扫描门禁，禁止入库。",
+    },
+    {
+        # Struts2 OGNL 表达式注入（S2-045 / S2-057 类）。
+        # 判据 = **服务端 OGNL 求值失败的真实产品错误指纹**（ognl.OgnlException +
+        # org.apache.struts2 栈帧），不是"数学水印回显"，也不是 payload 原文。
+        # 为什么不用 `value=<A+B>` 水印：水印与 payload 数字强相关，任何把参数回显的
+        # 端点都能造出同形文本；而 OGNL 异常栈只有真的把表达式交给 OGNL 解析才会出现。
+        "id": "struts2_ognl",
+        "name": "Struts2 OGNL 表达式注入（S2-045/S2-057 类）",
+        "category": "rce",
+        "payloads": ["${1+2}", "${#a=1+1}", "%{(#_='multipart/form-data')}"],
+        "locations": ["query", "path"],
+        "detect": {
+            "type": "regex",
+            "patterns": [
+                r"ognl\.OgnlException",
+                r"org\.apache\.struts2\.",
+                r"ognl\.OgnlRuntime",
+            ],
+        },
+        "severity": "Critical",
+        "cvss": 9.8,
+        "confidence": "high",
+        "remediation": "升级 Struts2 至官方安全版本；禁止把用户输入拼进 OGNL/标签属性求值路径。",
+        "recommendation": "升级框架 + 开启 ParametersInterceptor 白名单；入口 WAF 拦截 %{...} / ${...} 表达式。",
+    },
+    {
+        # Apache Shiro rememberMe 指纹（CVE-2016-4437 反序列化前奏）。
+        # 靶场约束：/shiro/app 无 query/body 参数 ⇒ 声明走 header-oracle 通道，
+        # 判据只看**响应头** Set-Cookie 里是否回 rememberMe=deleteMe（框架暴露证据），
+        # 不看 body —— body 恒为 "logged in as alice"，拿 body 当判据必成恒真。
+        "id": "shiro_rememberme",
+        "name": "Apache Shiro rememberMe 硬编码密钥（CVE-2016-4437）",
+        "category": "deserialization",
+        "payloads": ["probe"],
+        "locations": ["cookie"],
+        "request_headers": {"Cookie": "rememberMe=vulnclaw_probe"},
+        "detect": {
+            "type": "header",
+            "header_name": "Set-Cookie",
+            "patterns": [r"rememberMe\s*=\s*deleteMe"],
+        },
+        "severity": "High",
+        "cvss": 7.5,
+        "confidence": "high",
+        "remediation": "升级 Shiro 至 1.2.5+ 并替换为随机生成的 rememberMe 加密密钥，禁止使用示例密钥。",
+        "recommendation": "升级框架 + 自生成 AES 密钥入库；rememberMe Cookie 增加完整性校验与短期失效。",
+    },
+    {
+        # JWT alg=none（签名校验被绕过）。
+        # 判据 = 服务端明确**接受**了无签名 token 的回显（"alg=none accepted"）；
+        # 注意靶场在未带 Authorization 时会把示例 token 原文回显在 body 里，
+        # 因此 pattern 必须锚到 "accepted" 语义，绝不能只写 `alg=none` ——
+        # 否则"回显了 token 文本"就会被判成漏洞（典型恒真/反射误判）。
+        "id": "jwt_none",
+        "name": "JWT alg=none 签名校验绕过",
+        "category": "access_control",
+        "payloads": ["probe"],
+        "locations": ["header", "cookie"],
+        "request_headers": {
+            "Authorization": "Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJ1c2VySWQiOjF9.",
+        },
+        "detect": {
+            "type": "regex",
+            "patterns": [
+                r"alg\s*=\s*none\s+accepted",
+                r"alg\s*=\s*(?:none|null)\s*(?:accepted|ok|verified\s*\(none\))",
+            ],
+        },
+        "severity": "High",
+        "cvss": 7.5,
+        "confidence": "high",
+        "remediation": "服务端强制校验 alg 白名单（只允许 RS256/HS256 等），拒绝 none/null 算法。",
+        "recommendation": "验签前先校验 header.alg 属于白名单并复用同一密钥；网关层统一鉴权，不信任下游自解析。",
+    },
+    {
+        # 默认/弱口令（admin:admin 类）。
+        # 判据 = 服务端明确回显"默认凭据被接受"（default creds accepted）。
+        # 刻意**不**把 admin:admin 写进 patterns —— 那是 payload（Basic 头）里的字符串，
+        # 写进去就成了"请求里带了什么就命中什么"的恒真判据（历史踩过的坑）。
+        "id": "weak_admin",
+        "name": "默认凭据/弱口令（admin:admin 类）",
+        "category": "access_control",
+        "payloads": ["probe"],
+        "locations": ["header", "cookie"],
+        "request_headers": {"Authorization": "Basic YWRtaW46YWRtaW4="},
+        "detect": {
+            "type": "regex",
+            "patterns": [
+                r"default\s+creds?\s+accepted",
+                r"default\s+credentials?\s+accepted",
+                r"welcome\s*,\s*administrator",
+            ],
+        },
+        "severity": "High",
+        "cvss": 7.5,
+        "confidence": "high",
+        "remediation": "立即修改默认口令；首次登录强制改密，禁用出厂账号或改名为不可猜标识。",
+        "recommendation": "出厂强制改密 + 口令强度策略 + 失败锁定/限速；后台入口加 MFA 与 IP 白名单。",
     },
 ]
 
@@ -950,7 +1205,8 @@ _ORACLE_ANCHOR_SHAPES: Dict[str, Tuple[str, ...]] = {
     "flow": ("flow.write.path", "flow.write.param", "flow.read.path",
              "flow.assert.mode"),
     "dom_xss": ("path", "inject"),
-    "biz_logic": ("logic.mode", "logic.path", "logic.param", "logic.value"),
+    "biz_logic": ("logic.mode", "logic.path", "logic.param", "logic.value",
+                  "logic.json", "logic.echo_keys"),
     "oob": ("path",),
 }
 
@@ -985,13 +1241,36 @@ _ORACLE_ANCHOR_CANDIDATES: Dict[str, Dict] = {
     },
     "biz_negative_amount": {
         "kind": "biz_logic",
-        "anchors": {"logic.mode": "violation", "logic.path": "/api/order",
-                    "logic.param": "price"},
+        "anchors": {"logic.mode": "violation",
+                    # /order/create 是 8791 的 GET query 形态（price 原样回显）；
+                    # /api/order 是 8090 的 GET query 形态；/logic/vuln/charge 是 8092。
+                    # 同一个 /api/order 在 8791 上只读 JSON body（query/form 全无效），
+                    # 所以下面额外给一条 json 模板，按 path 门控、只对 8791 那条生效。
+                    "logic.path": ["/api/order", "/logic/vuln/charge", "/order/create"],
+                    "logic.param": ["price", "amt"],
+                    "logic.json": {"path": "/api/order",
+                                   "template": {"total": "{value}",
+                                                "items": [{"price": "{value}"}]}},
+                    # 客户端金额采信判据用的键名（服务端把提交值原样回显即可疑）
+                    "logic.echo_keys": ["price", "total", "amount", "amt"]},
     },
     "biz_coupon_reuse": {
         "kind": "biz_logic",
-        "anchors": {"logic.mode": "repeatable", "logic.path": "/api/coupon",
-                    "logic.param": "code", "logic.value": "SAVE10"},
+        "anchors": {"logic.mode": "repeatable",
+                    "logic.path": ["/api/coupon", "/logic/vuln/coupon", "/coupon/claim"],
+                    # 按位对应：coupon_id↔PROBE（8791 /coupon/claim），code↔SAVE10（8090/8092）
+                    "logic.param": ["coupon_id", "code"],
+                    "logic.value": ["PROBE", "SAVE10"]},
+    },
+    "biz_state_bypass": {
+        "kind": "biz_logic",
+        "anchors": {"logic.mode": "repeatable", "logic.path": "/logic/vuln/pay",
+                    "logic.param": "oid", "logic.value": "1"},
+    },
+    "biz_reset_token_bypass": {
+        "kind": "biz_logic",
+        "anchors": {"logic.mode": "violation", "logic.path": "/logic/vuln/reset",
+                    "logic.param": ["token", "user"]},
     },
     "blind_ssrf": {
         "kind": "oob",

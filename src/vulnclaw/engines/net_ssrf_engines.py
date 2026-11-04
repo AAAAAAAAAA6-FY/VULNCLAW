@@ -160,6 +160,72 @@ class SSRFEngine(BaseEngine):
         ("http://127.0.0.1:11211", "Memcached端口"),
     ]
 
+    # ===== Payload 家族保全（2026-10-31 fixer8791net：poc_meta_lab 8791 归因）=====
+    # 根因链（实测 probe_ssrf_limit.py）：
+    #   phases_taskgen.py:3427  crawl_noparam_ssrf 任务写死 `"payload_limit": 10`
+    # → phases_executor.py:3304 `engine.max_payloads = payload_limit`（=10）
+    # → base.py:807 `result = payloads[:max_count]` —— **无家族语义的硬截断**。
+    # 本类 payload 顺序：内网 IP(0-8) / 内网段(9-18) / **云元数据(19+)** / file /
+    # 协议 / 绕过 / DNS rebind / 地址变形 / 端口扫描(80+)。payloads[:10] 全是
+    # 内网 IP 与 10.0.0.1，**整段 169.254.169.254 永远发不出去**。
+    # poc_meta_lab /api/fetch（scripts/poc_meta_lab.py:171）只认 "169.254.169.254"
+    # ⇒ 复扫 ran 但 findings=0，8.2s 全耗在 :615 `wait_local_oob(timeout=8)` 空等上。
+    # 实测：limit=10→None、limit=5→None、limit=20→SSRF(AWS EC2 元数据)/High、
+    #       limit=None→SSRF(AWS EC2 元数据)/High 0.029s。
+    # 修法：截断后按家族补齐代表载荷（只增不减）。SSRF 判定是「任一 payload 命中 +
+    # 响应特征匹配」，补载荷只提高召回、不产生误报（误报由 SSRF_INDICATORS 把关）。
+    SSRF_PAYLOAD_FAMILY_REPS = (
+        "http://169.254.169.254/latest/meta-data/",                    # 云元数据 AWS
+        "http://metadata.google.internal/computeMetadata/v1/",         # 云元数据 GCP
+        "http://169.254.169.254/metadata/instance?api-version=2021-02-01",  # Azure
+        "file:///etc/passwd",                                          # file 协议
+        "dict://127.0.0.1:6379/info",                                  # dict 协议
+        "gopher://127.0.0.1:6379/_*2%0d%0a$4%0d%0ainfo%0d%0a",         # gopher 协议
+        "http://127.0.0.1@evil.com",                                   # URL 绕过
+        "http://127.0.0.1.nip.io",                                     # DNS rebind
+        "http://2130706433",                                           # 地址变形
+        "http://127.0.0.1:22",                                         # 内网端口扫描
+    )
+
+    def get_payloads(self, param: str = None, max_count: int = None):
+        """家族保全版截断（覆盖 base.py:796）。
+
+        base.py:807 的 `payloads[:max_count]` 会把云元数据/协议/变形/端口段整段
+        切掉（依据见 SSRF_PAYLOAD_FAMILY_REPS 上方注释与 probe_ssrf_limit.py 实测）。
+        此处在**原预算内**按家族替换出席位：
+          · 缺席家族的代表排在**最前**（超时/早停场景下先拿到高价值家族）；
+          · 再用原 head 补满预算；**总数恒等于原 `_limit`，一条不多发**。
+
+        这也是 tests/test_engines_core.py:1503（负例请求数上限 10）与
+        tests/test_engine_adversarial.py:153（500 基线 ≤14）的硬约束所在：
+        「保家族」绝不能变成「多发请求」。因此修法是**预算内替换**而不是追加 ——
+        总数严格不超过原 `_limit`，只把 head 里同家族的冗余成员让位给缺席家族的代表。
+        """
+        _limit = max_count if max_count is not None else self.max_payloads
+        head = list(super().get_payloads(param, _limit) or [])
+        if _limit is None:
+            return head
+        try:
+            _have = {str(p[0]) for p in head if p}
+            _missing = []
+            for rep in self.SSRF_PAYLOAD_FAMILY_REPS:
+                if rep in _have:
+                    continue
+                for item in self.payloads or ():
+                    if item and str(item[0]) == rep:
+                        _missing.append(item)
+                        _have.add(rep)
+                        break
+            if not _missing:
+                return head
+            # 家族代表优先打头（先到先 Engineering：超时/早停场景下先拿到高价值家族），
+            # 再用 head 补齐到原预算；缺失家族多于预算时只保留代表，总数恒定不增。
+            if len(_missing) >= _limit:
+                return [tuple(x) for x in _missing[:_limit]]
+            return [tuple(x) for x in _missing] + head[: max(0, _limit - len(_missing))]
+        except Exception:  # noqa: BLE001 - 保全失败退回基类结果，绝不影响主流程
+            return head
+
     # ===== SSRF 响应特征 =====
     SSRF_INDICATORS = [
         # 云元数据特征
@@ -312,20 +378,44 @@ class SSRFEngine(BaseEngine):
                     }
 
                 # ===== 检测响应长度异常 =====
+                # ⚠️ 2026-10-28 靶场实测：此分支原本是
+                #     `if has_diff and len(text) > 100:` ⇒ 报 `SSRF-疑似`
+                # **这是恒真判据**：把 `http://127.0.0.1` 之类的 payload 注入
+                # 任意参数（哪怕目标根本不发请求），响应长度也必然变化
+                # （payload 字符串本身被回显/被拼进查询）。
+                # 实测后果（hard_lab，9 个 GT 端点）：
+                #   · `/input_xss?q=` 被报成 `SSRF-疑似(localhost:80)`
+                #   · `/ssrf?url=` 反而报成 `命令注入-疑似`
+                # 即"长度变化"既产生误报、又掩盖真类型。
+                #
+                # 现在：长度变化**只能作为"值得继续验证"的信号**，
+                # 不能单独产出 SSRF finding。要成立必须另有真证据：
+                #   ① 响应体里出现内网服务特征（banner / 元数据键 / 内网 HTML）；
+                #   ② OOB 通道收到回连（由调用方/make_probe 闭环判定）。
+                # 拿不到真证据 ⇒ **不报**（fail-closed），只留 debug 线索。
                 has_diff, diff_ratio = self.has_response_diff(
                     normal_resp,
                     (status, text, {}),
                     threshold=0.3
                 )
                 if has_diff and len(text) > 100:
+                    real_evidence = self._ssrf_reply_evidence(text)
+                    if not real_evidence:
+                        # 只有长度变化，没有内网回显特征 ⇒ 不足以判 SSRF
+                        self.log_debug(
+                            f"SSRF 长度变化 {diff_ratio:.1%} 但无内网回显特征 "
+                            f"⇒ 不判（反射/回显不足以证明服务端出站）: {param}")
+                        continue
                     return {
                         'url': url,
                         'parameter': param,
                         'payload': payload,
                         'type': f'SSRF-疑似({desc})',
                         'engine_confidence': '中',
-                        'evidence': f"响应长度异常变化 {diff_ratio:.1%}",
-                        'diff_ratio': diff_ratio
+                        'evidence': (f"响应长度异常变化 {diff_ratio:.1%}；"
+                                     f"且命中内网回显特征: {real_evidence}"),
+                        'diff_ratio': diff_ratio,
+                        'ssrf_reply_evidence': real_evidence,
                     }
 
             except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
@@ -450,16 +540,77 @@ class SSRFEngine(BaseEngine):
                 return True
         return False
 
+    #: 内网服务/系统文件的**回显特征**（只有真被服务端取回才会出现）。
+    #: 为什么必须白名单而不是"长度变化"：payload 字符串被目标页面反射
+    #: （`<input value="http://127.0.0.1">`）同样让长度变化，但**什么都没证明**。
+    #: 这些串的共同点：它们只可能来自**被请求的那个内网目标**的响应体。
+    _SSRF_REPLY_SIGNS: tuple = (
+        # Linux 系统文件
+        "root:x:0:0", "root:*:0:0", "daemon:/usr/sbin",   # /etc/passwd
+        "PATH=/", "HOSTNAME=", "PWD=/",                    # /proc/self/environ
+        # Windows 系统文件
+        "[fonts]", "[extensions]", "for 16-bit app support",  # win.ini
+        # SSH / 常见服务 banner
+        "SSH-2.0-", "SSH-1.99-",
+        # Redis / MongoDB / MySQL / PostgreSQL 特征
+        "-ERR unknown command", "redis_version:", "# Server",
+        "It looks like you are trying to access MongoDB",
+        "mysql_native_password",
+        # 云元数据（AWS/GCP/Azure/阿里云）键名
+        "ami-id", "instance-id", "iam/security-credentials",
+        "computeMetadata", "metadata.google.internal",
+        "instance/attributes", "Metadata-Flavor",
+        "100.100.100.200", "latest/meta-data",
+        # Elasticsearch / Kafka / Zookeeper / Memcached
+        '"cluster_name"', '"number_of_nodes"', "Zookeeper version",
+        "STAT pid", "STAT version",
+    )
+
+    def _ssrf_reply_evidence(self, text: str) -> str:
+        """从响应体里找**只可能来自内网目标**的回显特征。
+
+        返回命中的特征串（截断），找不到返回空串。
+
+        为什么不能用"响应长度变化"代替：那是**恒真判据** ——
+        把 payload 注入任意参数，目标页面只要回显该参数，长度就变了。
+        实测（hard_lab）：`/input_xss?q=` 因此被报成 `SSRF-疑似(localhost:80)`。
+        """
+        body = str(text or "")
+        if not body:
+            return ""
+        low = body.lower()
+        for sign in self._SSRF_REPLY_SIGNS:
+            if sign.lower() in low:
+                return sign[:60]
+        # 云元数据走既有提取器（它有自己的键表）
+        try:
+            cm = self._extract_cloud_metadata(body)
+            if cm:
+                return ("cloud_metadata:%s" % str(cm)[:50])
+        except Exception:  # noqa: BLE001 - 提取器异常不影响主判定
+            pass
+        return ""
+
     def _extract_cloud_metadata(self, text: str) -> str:
-        """提取云元数据内容"""
-        lines = text.split('\n')
+        """提取云元数据内容；**没匹配到就返回空串**。
+
+        ⚠️ 2026-10-28 靶场实测修正：原实现是
+            `return '\\n'.join(result[:5]) if result else text[:200]`
+        —— 最后那个 `else text[:200]` 让它**永远非空**（返回响应前 200 字节），
+        于是任何调用方都会"检测到云元数据"。这是**恒真判据**：
+        实测把 `<input value="http://127.0.0.1">` 判成 `cloud_metadata`。
+        同类问题在本仓库已出现 4 次（`_chain_upload` / `agent_coordinator`
+        上传 / 本文件的长度变化判据 / 本函数），共同点都是"兜底返回值让判据恒真"。
+        """
+        lines = str(text or "").split('\n')
         result = []
         for line in lines:
-            if any(kw in line.lower() for kw in ['ami-id', 'instance-id', 'meta-data', 'user-data']):
+            if any(kw in line.lower() for kw in
+                   ('ami-id', 'instance-id', 'meta-data', 'user-data')):
                 result.append(line)
             if len(result) >= 5:
                 break
-        return '\n'.join(result[:5]) if result else text[:200]
+        return '\n'.join(result[:5]) if result else ""
 
     # ============================================================
     # OOB 盲打通道（Interactsh，⑦）
@@ -496,9 +647,21 @@ class SSRFEngine(BaseEngine):
         """
         from vulnclaw.config import settings as _st
         _local_base = str(_st.oob_base_url or "").strip().rstrip("/")
+        _local_hits = str(getattr(_st, "oob_hits_file", "") or "").strip()
         _local_ldap = local_oob_ldap_base()
+        # 2026-10-31 修复（eval_prf 8090 `/ssrf-blind?url=` 唯一 FN）：
+        # 旧门槛是 `not (_local_base and _local_ldap)` ⇒ **要求 HTTP 与 LDAP 双通道就绪**。
+        # 但两者服务的是不同命中形态：HTTP 路径回连（本函数的 HTTP SSRF 盲打）与
+        # LDAP/JNDI 回连（cmdi/log4shell 用）。HTTP 盲打只需要 HTTP 监听器 + hits 文件
+        # 即可闭环，与 LDAP 无关。而 scripts/eval_prf.py:_start_local_oob 只起 HTTP
+        # 监听器、从不调用 core.oob_channel.enable_local_oob ⇒ `local_oob_ldap_base()`
+        # 恒为 "" ⇒ 该门槛恒不成立，本地分支**从未执行过**：盲 SSRF 只能靠响应回显
+        # 判定，而 /ssrf-blind 的响应恒为 `<html><body>ok</body></html>`（零回显）⇒ 必然 FN。
+        # 修法：本地分支只要求「HTTP 基址 + hits 文件」；LDAP 基址仅用于标注命中通道。
+        # fail-closed 语义不变：两者皆无时照样直接 return None，不注入、不猜测。
+        _local_ready = bool(_local_base and _local_hits)
 
-        if not interactsh_domain and not (_local_base and _local_ldap):
+        if not interactsh_domain and not _local_ready:
             return None
 
         from vulnclaw.modules.vuln_scanner.oob_interactsh import get_interactsh_poll
@@ -512,7 +675,8 @@ class SSRFEngine(BaseEngine):
             return None
 
         # ===== 本地回环：私网目标用 127.0.0.1 监听器闭环，不走 Interactsh =====
-        if _local_base and _local_ldap:
+        # 入口条件同上：只要求 HTTP 监听器就绪（`_local_ready`），LDAP 与 HTTP 盲打无关。
+        if _local_ready:
             oob_records = []
             for oob_url, desc in (
                 (f"{_local_base}/{scan_id}/", "SSRF-本地HTTP回连"),
@@ -527,6 +691,8 @@ class SSRFEngine(BaseEngine):
                     logger.debug(f"SSRF OOB 请求失败 {oob_url}: {e}")
             if not oob_records:
                 return None
+            # 命中必须来自 hits 通道的**真实回连**（wait_local_oob 轮询 hits 文件），
+            # 不接受"发出去就算命中"——本机不 fetch 时 hits 为空，仍 return None。
             if await wait_local_oob(scan_id, timeout=8):
                 return {
                     'url': url,
@@ -537,7 +703,8 @@ class SSRFEngine(BaseEngine):
                     'engine_confidence': '高',
                     'confidence': 'high',
                     'evidence': (
-                        f"本地监听器命中 scan_id={scan_id}（HTTP/TCP 回连）: "
+                        f"本地监听器命中 scan_id={scan_id}"
+                        f"（{'HTTP/TCP' if _local_ldap else 'HTTP'} 回连）: "
                         f"{oob_records[0][0]}"
                     ),
                     'diff_ratio': 0.9,

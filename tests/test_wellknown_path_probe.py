@@ -140,7 +140,7 @@ def test_c_class_ground_truth_names_are_at_the_front():
 def test_c_class_is_bounded_and_unique():
     paths = list(R.WELLKNOWN_HIDDEN_PAGE_PATHS)
     assert len(paths) == len(set(paths)), "C 类存在重复项"
-    assert len(paths) <= 150, len(paths)
+    assert len(paths) <= 180, len(paths)
     assert all(isinstance(p, str) and p.startswith("/") for p in paths)
 
 

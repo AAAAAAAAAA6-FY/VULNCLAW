@@ -467,7 +467,7 @@ def test_static_downgrade_keeps_marker_when_channel_healthy(monkeypatch):
 def _orchestrator_cls():
     try:
         from vulnclaw.ai.v100.orchestrator import V100Orchestrator
-    except Exception as exc:  # pragma: no cover - 缺依赖时跳过
+    except Exception as exc:  # pragma: no cover - 缺依赖时跳过  # noqa: BLE001 - [probe] 引擎不可导入时 skip 而非 fail（环境缺依赖）
         pytest.skip(f"V100Orchestrator 无法导入: {exc}")
     return V100Orchestrator
 

@@ -4,7 +4,7 @@
 # This file is part of VULNCLAW / pentest_platform.
 # Licensed under GNU Affero General Public License v3.0 or later.
 
-"""老手模拟器（veteran digest）：把「老手翻 Burp history」自动化。
+"""老手模拟器（veteran digest）：把「老手翻请求历史」自动化。
 
 方法论对齐（2026-09-24 与用户定案）：真人猎手挖洞的核心不是撒 payload，而是
 「读请求 → 出假设 → 单变量实验验证」。本模块把这套手艺拆成三层：
@@ -46,7 +46,7 @@ __all__ = [
     "run_veteran_lane",
 ]
 
-_BRIDGE_HISTORY = os.path.join(PROJECT_CACHE_DIR, "burp_bridge", "proxy_history.jsonl")
+_BRIDGE_HISTORY = os.path.join(PROJECT_CACHE_DIR, "flow_history", "proxy_history.jsonl")
 
 #: 对象 ID 形态：纯数字(≥2位) / UUID / 长 hex
 _ID_VALUE_RE = re.compile(
@@ -348,7 +348,7 @@ async def run_veteran_lane(target: str, max_cards: Optional[int] = None,
                           "authz": "匿名可访问管理/私有语义路径（老手线差分）",
                           "redirect": "可控参数开放重定向（老手线 canary）"}[f["kind"]],
                 "url": f["url"], "parameter": f.get("parameter") or "",
-                "severity": "high" if f["kind"] in ("idor", "authz") else "medium",
+                "severity": "High" if f["kind"] in ("idor", "authz") else "Medium",
                 "evidence": f["evidence"], "verified": False,
                 "source": "veteran_digest",
             })

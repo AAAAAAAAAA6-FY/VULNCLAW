@@ -129,7 +129,7 @@ class MobileAPIEngine(BaseEngine):
         """弱认证检测：API 匿名可达返回业务数据 / 弱认证令牌头。"""
         findings: List[Dict] = []
         rule = self._rule("weak_auth", "anonymous_access")
-        rule = rule or {"name": "API 匿名可达", "severity": "high"}
+        rule = rule or {"name": "API 匿名可达", "severity": "High"}
 
         probe_paths = ["", "/api", "/api/v1", "/mobile", "/user", "/users", "/account", "/me"]
         for path in probe_paths:
@@ -166,7 +166,7 @@ class MobileAPIEngine(BaseEngine):
 
         if parsed.scheme == "http":
             rule = self._rule("cleartext", "http_transport")
-            rule = rule or {"name": "移动端明文传输", "severity": "high"}
+            rule = rule or {"name": "移动端明文传输", "severity": "High"}
             findings.append({
                 "url": base,
                 "type": rule.get("name", "移动端明文传输"),
@@ -178,7 +178,7 @@ class MobileAPIEngine(BaseEngine):
 
         if parsed.scheme == "https":
             rule = self._rule("cleartext", "missing_hsts")
-            rule = rule or {"name": "移动端 API 缺少 HSTS", "severity": "low"}
+            rule = rule or {"name": "移动端 API 缺少 HSTS", "severity": "Low"}
             try:
                 resp = await async_get(base, session=session, timeout=8, no_retry=True)
                 if resp is not None and len(resp) > 2:
@@ -206,7 +206,7 @@ class MobileAPIEngine(BaseEngine):
         """越权检测：路径含对象 ID 时尝试访问相邻 ID，判断对象级授权缺失。"""
         findings: List[Dict] = []
         rule = self._rule("broken_object_auth", "object_id_access")
-        rule = rule or {"name": "对象级越权", "severity": "high"}
+        rule = rule or {"name": "对象级越权", "severity": "High"}
 
         candidates: List[str] = []
         if _ID_PATH_RE.search(base):

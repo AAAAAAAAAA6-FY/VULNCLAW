@@ -70,7 +70,7 @@ class APIVersionEngine(BaseEngine):
         if old_resp and new_resp:
             findings.append({
                 "type": "api_multiple_versions",
-                "severity": "low",
+                "severity": "Low",
                 "title": f"API 多版本同时暴露: {old_ver} + {new_ver}",
                 "description": (
                     f"旧版本端点 {old_url}（HTTP {old_resp[0]}）与新版本端点 {base_url}"
@@ -90,7 +90,7 @@ class APIVersionEngine(BaseEngine):
             if degradation:
                 findings.append({
                     "type": "api_security_degradation",
-                    "severity": "medium",
+                    "severity": "Medium",
                     "title": "API 新版本安全头缺失（安全控制降级）",
                     "description": (
                         f"新版本 {base_url} 相比旧版本 {old_url} 缺失安全头: "

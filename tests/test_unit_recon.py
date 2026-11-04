@@ -1,4 +1,4 @@
-"""单元测试：_is_internal_domain 内网/回环/伪TLD 分类器 + SP14.1-B 参数挖掘器。"""
+﻿"""单元测试：_is_internal_domain 内网/回环/伪TLD 分类器 + SP14.1-B 参数挖掘器。"""
 import json as _json
 from urllib.parse import parse_qs as _parse_qs
 from urllib.parse import urlparse as _urlparse
@@ -177,6 +177,64 @@ class TestParamMiner:
             raise OSError("down")
         monkeypatch.setattr(core_utils, "async_get", fail_get)
         assert await mine_params("http://t.example.com/") == []
+
+    # ------------------------------------------------------------------
+    # 2026-10-30 止损误杀回归（poc_meta_lab 8791 全漏报根因之一）：
+    # 词表前段的哑响应词（debug/test/admin…）把 _same_base 烧到 3 ⇒ _stop_probing
+    # ⇒ 后面的真参数词（q/file/…）全部短路，一个请求都没发。
+    # 修复语义：核心簇代表词（_CORE_PARAM_PROBES）不受止损约束，逐词真发；
+    # 止损只约束"常规词"阶段（省钱语义保留）。
+    # ------------------------------------------------------------------
+    @pytest.mark.asyncio
+    async def test_early_dumb_words_do_not_burn_core_probes(self, monkeypatch):
+        """哑响应词在前时，核心词 q 仍必须被探测并命中 reflected。"""
+        probed = []
+
+        async def fake_async_get(url, **kw):
+            probed.append(url)
+            from urllib.parse import urlparse, parse_qs
+            qs = parse_qs(urlparse(url).query)
+            # 基线请求（无参数或空值）
+            if not qs:
+                return (200, "static page", {})
+            word = next(iter(qs))
+            token = qs[word][0]
+            if word == "q":
+                return (200, f"static page result for {token}", {})  # reflected
+            return (200, "static page", {})  # 其余词哑响应
+
+        monkeypatch.setattr(core_utils, "async_get", fake_async_get)
+        # 模拟默认词表前缀：哑词打头，q 在第 31 位
+        wl = ["debug", "debug_mode", "test", "admin", "verbose", "trace",
+              "trace_id", "log", "log_level", "show_errors", "error",
+              "errors", "dump", "user", "username", "uname", "userid",
+              "uid", "account", "email", "login", "token", "secret", "key",
+              "apikey", "api_key", "session", "redirect", "redirect_uri",
+              "redirect_url", "q"]
+        out = await mine_params("http://t.example.com/", wordlist=wl)
+        hit = [c for c in out if c["param"] == "q"]
+        assert hit and hit[0]["signal"] == "reflected", (
+            f"核心词 q 被止损误杀（共发出 {len(probed)} 个请求）")
+
+    @pytest.mark.asyncio
+    async def test_dumb_endpoint_still_stops_early(self, monkeypatch):
+        """省钱语义保留：常规词阶段连击止损仍然生效。"""
+        calls = {"n": 0}
+
+        async def fake_async_get(url, **kw):
+            calls["n"] += 1
+            return (200, "static page", {})  # 全词哑响应
+
+        monkeypatch.setattr(core_utils, "async_get", fake_async_get)
+        wl = ["q", "file", "id", "user", "url", "redirect", "token",
+              "cmd", "page", "api", "name", "data", "type", "host",
+              "debug", "debug_mode", "test", "admin", "verbose", "trace",
+              "trace_id", "log", "log_level", "show_errors", "error",
+              "errors", "dump", "username", "uname", "userid"]
+        await mine_params("http://t.example.com/", wordlist=wl)
+        # 核心词(~14) + 止损前若干常规词 << 全词表 30
+        assert calls["n"] < 25, (
+            f"止损失效：哑端点发了 {calls['n']} 个请求（应远小于词表长度）")
 
 
 class TestParamPool:

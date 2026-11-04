@@ -8,7 +8,7 @@
 """
 请求级采集抽象（D4.1）与去重（D4.3）
 
-- 三源归一：浏览器流（browser）/ Burp 代理流（burp）/ 被动爬取（passive）
+- 三源归一：浏览器流（browser）/ 渲染流（render）/ 被动爬取（passive）
   -> 统一的 RequestRecord，写入同一 RequestFeed 队列。
 - 精确去重：同 URL 同参数（名+值）丢弃；同 URL 不同参数/不同值保留
   （不同参数值是不同注入面，对扫描有价值）。
@@ -129,7 +129,7 @@ def jaccard_url_similarity(url_a: str, url_b: str) -> float:
 """D4.5 采集质量评分（SP15.3/SP15.5，A 线）。
 
 0-10 分：带参 > 无参；短 URL 优；静态资源直接 0（不进任务生成）；
-来源加权（browser/render、burp 高于被动爬取）。低于
+来源加权（browser/render 高于被动爬取）。低于
 settings.live_intake_min_score 的样本不进实时任务生成（控噪声预算）。
 """
 _STATIC_PATH_HINTS = (
@@ -150,7 +150,7 @@ def acq_score(record: "RequestRecord") -> int:
     if len(record.url) <= 200:
         score += 1
     src = (record.source or "").lower()
-    if "render" in src or "browser" in src or "burp" in src:
+    if "render" in src or "browser" in src:
         score += 1
     return min(score, 10)
 
@@ -164,7 +164,7 @@ class RequestRecord:
     method: str = "GET"
     params: Dict[str, str] = field(default_factory=dict)
     auth_state: str = ""  # 登录态标识（如会话标签/cookie 摘要），空=未认证
-    source: str = ""  # browser | burp | passive
+    source: str = ""  # browser | render | passive
     raw: Dict = field(default_factory=dict)  # 原始报文摘要（保留原始头/体）
     ts: float = field(default_factory=time.time)
     dedup_key: str = ""

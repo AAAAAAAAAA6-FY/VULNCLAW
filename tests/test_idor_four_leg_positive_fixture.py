@@ -109,7 +109,7 @@ async def test_real_http_observations_yield_reportable_true(fixture_server):
     from vulnclaw.core.idor_four_leg import evaluate_four_legs
 
     base = str(fixture_server.make_url("/api/res/"))
-    r1, r2, r3 = base + "r1", base + "r2", base + "r3"
+    r1, r2 = base + "r1", base + "r2"
 
     # ① 匿名读 r1（不带令牌）
     resp = await fixture_server.get("/api/res/r1")

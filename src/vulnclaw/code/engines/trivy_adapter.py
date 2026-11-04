@@ -390,7 +390,7 @@ class TrivyAdapter:
     def _join_code(code: Dict) -> str:
         """把 trivy 的 Code.Lines 拼成代码片段（截断在调用方做）。"""
         lines = (code or {}).get("Lines") or []
-        parts = [str(l.get("Content", "")) for l in lines if isinstance(l, dict)]
+        parts = [str(item.get("Content", "")) for item in lines if isinstance(item, dict)]
         return "\n".join(parts).strip()
 
     @staticmethod

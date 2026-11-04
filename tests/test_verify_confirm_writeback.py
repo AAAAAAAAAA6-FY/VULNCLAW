@@ -78,7 +78,6 @@ class _VerifyPhase:
         self._confirmed_calls2 = 0
         self._a44_gate = None
         self._collaborator_domain = None
-        self.burp_available = False
         self.session = object()
 
     def _severity_verify_plan(self, severity, vuln=None):
@@ -90,9 +89,6 @@ class _VerifyPhase:
 
     def _local_rule_verify(self, v):  # noqa: ARG002
         return ""
-
-    async def _verify_with_burp_repeater(self, vuln):  # noqa: ARG002
-        return {}
 
     async def _poll_collaborator_callback(self, expected_scan_id=None):  # noqa: ARG002
         return None

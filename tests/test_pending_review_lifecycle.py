@@ -69,14 +69,22 @@ def test_concurrent_close_loses_nothing(tmp_path):
     def worker(i):
         try:
             pr.close_review("RV-%d" % i, pr.STATUS_RESOLVED, path=p)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 测试：收集异常供最后统一断言，不提前中断
             errs.append(exc)
 
     ts = [threading.Thread(target=worker, args=(i,)) for i in range(100)]
     for t_ in ts:
         t_.start()
+    # 2026-11-03 修：`join()` 无超时 —— 100 个线程里只要有一个卡在锁上
+    # （正是这条用例要测的竞态），pytest 就会永久挂住，且挂住时没有任何输出，
+    # 只能靠外部 timeout 强杀。改成带超时 + 明确断言，让「卡住」变成可读的失败。
     for t_ in ts:
-        t_.join()
+        t_.join(timeout=30)
+    hung = [t_ for t_ in ts if t_.is_alive()]
+    assert not hung, (
+        f"{len(hung)}/{len(ts)} 个线程 30s 内没有结束 ⇒ 并发 close 用到锁上死锁了。"
+        " 这不是慢，是挂：请检查 close_review 的加锁范围。"
+    )
     assert not errs, "并发 close 抛错: %r" % (errs[:3],)
     back = pr.load_ledger(p)
     assert len(back) == 100, "并发 close 丢了条目: %d" % len(back)

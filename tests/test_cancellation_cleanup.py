@@ -1,11 +1,11 @@
 """P0-2 取消传播 + 进程组回收 —— 守卫（2026-10-25）。
 
 背景：R23 卡死 3h57m、R29/R30 无报告、双实例僵尸进程 —— 共同上游是
-「阶段 eeaeline 根本没掐断执行」。
+「阶段 deadline 根本没掐断执行」。
 
 本守卫钉住两件事：
   1. 取消时**子进程树必须被回收**（不留残留进程）
-  2. 取消必须**显式落账本**（skippee/cancellee），否则被取消的任务在账本里隐形
+  2. 取消必须**显式落账本**（skipped/cancelled），否则被取消的任务在账本里隐形
 
 用假工具（python -c "import time; time.sleep(3600)"）模拟"永不返回"，
 不依赖任何真实外部工具，可在 CI 稳定复现。
@@ -26,7 +26,7 @@ def _children_of(pid):
     try:
         import psutil
         return [c.pid for c in psutil.Process(pid).children(recursive=True)]
-    except Exception:
+    except Exception:  # noqa: BLE001 - [default_val] 测试替身取不到值即空
         return []
 
 
@@ -35,7 +35,7 @@ def _alive(pid):
     try:
         import psutil
         return psutil.pid_exists(pid)
-    except Exception:
+    except Exception:  # noqa: BLE001 - [default_val] 测试替身取不到值即 False
         return False
 
 

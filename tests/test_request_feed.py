@@ -82,15 +82,15 @@ class TestFeed:
     def test_three_sources_into_one_queue(self):
         feed = RequestFeed()
         assert feed.add("http://e/p1", source="browser") is True
-        assert feed.add("http://e/p2?a=1#x", source="burp") is True
+        assert feed.add("http://e/p2?a=1#x", source="render") is True
         assert feed.add("http://e/p3", source="passive") is True
         assert len(feed) == 3
         assert len(feed.records("browser")) == 1
-        assert len(feed.records("burp")) == 1
+        assert len(feed.records("render")) == 1
         assert len(feed.records("passive")) == 1
         st = feed.stats()
         assert st["added"] == 3
-        assert set(st["sources"]) == {"browser", "burp", "passive"}
+        assert set(st["sources"]) == {"browser", "render", "passive"}
 
     def test_dup_same_url_same_param_rejected(self):
         feed = RequestFeed()
@@ -140,13 +140,13 @@ class TestFeed:
     def test_record_fields_complete(self):
         feed = RequestFeed()
         feed.add("http://e/x?q=1", method="GET", params={"q": "1"},
-                 auth_state="sess1", source="burp", raw={"url": "orig"})
+                 auth_state="sess1", source="render", raw={"url": "orig"})
         r: RequestRecord = feed.records()[0]
         assert r.url == "http://e/x?q=1"
         assert r.method == "GET"
         assert r.params == {"q": "1"}
         assert r.auth_state == "sess1"
-        assert r.source == "burp"
+        assert r.source == "render"
         assert r.raw == {"url": "orig"}
         assert r.dedup_key
         assert r.path == "/x"

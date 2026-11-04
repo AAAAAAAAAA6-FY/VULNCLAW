@@ -158,6 +158,133 @@ def _attach_fallback(name: str, result: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+#: 这些 flag 的**取值不是被扫目标**，而是基础设施地址或文件路径。
+#: `_infer_usage_target()` 必须先把它们的取值剔掉，否则代理 URL（形如
+#: `http://127.0.0.1:8080`）会被当成 target 计入 target_class 计数
+#: （体检反馈 #3 实测：`-proxy http://127.0.0.1:1` 被当成了目标）。
+#:
+#: 键一律**小写、不含前导横线**（`--proxy` 与 `-proxy` 都归一成 `proxy`）。
+#: 注意：查表时 token 已 `.lower()`，所以这里**不得**出现大写键
+#: （`-oN` 归一后是 `on`，不是 `oN`）。
+_NON_TARGET_VALUE_FLAGS = frozenset({
+    # 代理 / 隧道（最危险的一族：取值本身就是合法 URL，会被当成目标）
+    "proxy", "http-proxy", "https-proxy", "socks", "socks5", "x",
+    # 字典 / 目标列表 / 输出 / 模板 / 配置 —— 取值是文件路径
+    "w", "wordlist", "o", "output", "out", "oj", "ox", "on", "og",
+    "t", "templates", "template", "l", "list", "targets", "target-file",
+    "config", "c",
+    # 请求修饰 —— 取值是头/Cookie，不是目标
+    "h", "header", "headers", "cookie", "user-agent", "ua",
+})
+
+
+def _infer_usage_target(args, kwargs) -> str:
+    """为 `tool_usage.jsonl` 的 target 侧采集推断目标（2026-10-26 P3-1）。
+
+    ## 为什么需要
+
+    P3-1（按 target_class 分层冷启动先验）实测复核的结论是：
+    **没有任何单一日志同时带「工具级 duration_ms + 目标标识」**。
+    `tool_usage.jsonl` 是唯一有工具级耗时的源，却完全没有 target 侧字段 ⇒
+    想分层时无从分组。数值不能编，但**采集可以现在就建起来**，让之后每次真实
+    扫描自动累积——本函数就是那条采集链路的"尽力推断"部分。
+
+    ## 判据（刻意保守：宁可留空，绝不猜）
+
+    按顺序找第一个**明确像 URL 或 host:port** 的 token：
+      1. 显式 `kwargs["target"]` / `kwargs["url"]`（调用方主动给，最可信）；
+      2. 以 `http://` / `https://` 开头的 token；
+      3. 形如 `host:port` 且 port 是纯数字的 token。
+    其它一律返回空字符串 —— 例如 `-u`、`http`、裸域名（`example.com` 不带端口）
+    都不认，因为裸域名可能是文件路径或参数值，猜错会制造假 identity。
+
+    ## 2026-10-27 修：代理地址不得被当成 target（体检反馈 #3）
+
+    实测原实现：`_infer_usage_target(['-proxy','http://127.0.0.1:1',…,
+    'http://realtarget.test/'], {})` 返回 **`'http://127.0.0.1:1'`** ——
+    上游代理地址进了 target_class 计数。代理 URL 长得和目标 URL 一模一样，
+    所以"按形状找第一个"必然踩这个坑。
+
+    修法：**先剔除"非目标 flag 的取值"**（`_NON_TARGET_VALUE_FLAGS`），再做形状判断。
+    这批 flag 的取值都是**基础设施地址/文件路径**，不是被扫目标：
+    `-proxy/--proxy/-x`（代理）、`-w`（字典）、`-o`（输出）、`-t/-templates`
+    （模板目录）、`-l`（目标列表文件）、`-H/--header`（头）、`--config`。
+    同时支持 `--proxy=http://…` 这种内联写法。
+
+    刻意**不**做成"猜哪个更像真目标"：那需要语义判断，猜错就制造假 identity。
+    宁可返回空串（空会被报表判 insufficient），也不返回一个可能错的 host。
+
+    ## 为什么不用"第一个非 flag 参数"
+
+    很多工具的命令行形如 `nuclei -u http://x -t /path`，第一个非 flag token
+    是 `http://x` 没错；但 `sqlmap -u http://x --batch` 里 `--batch` 之后可能
+    还有别的 URL，而 `ffuf -w wordlist.txt -u http://x/FUZZ` 的**第一个非 flag
+    token 是 wordlist 文件路径**。用"第一个非 flag"会把 wordlist 当 target，
+    那正是本项目反复出现的「声明≠现实」。
+    """
+    try:
+        for key in ("target", "url", "target_url"):
+            v = kwargs.get(key)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    except Exception:  # noqa: BLE001
+        pass
+
+    tokens = []
+    try:
+        if args:
+            tokens.extend(str(a) for a in args if a is not None)
+        if kwargs.get("extra_args"):
+            tokens.extend(str(a) for a in kwargs["extra_args"] if a is not None)
+    except Exception:  # noqa: BLE001
+        return ""
+
+    # --- 剔除"非目标 flag 的取值"（体检反馈 #3）---
+    # 代理/字典/输出/模板/头 的取值都不是被扫目标。不剔的话
+    # `-proxy http://127.0.0.1:1` 会被当成 target（实测原实现正是如此）。
+    candidates: list = []
+    _skip_next = False
+    for tok in tokens:
+        s = str(tok).strip()
+        if _skip_next:
+            _skip_next = False
+            continue
+        low = s.lower()
+        if low.startswith("-"):
+            # 内联写法 `--proxy=http://x`：flag 与值同一个 token
+            if "=" in s:
+                flag_part, _, val_part = s.partition("=")
+                if flag_part.lstrip("-").lower() in _NON_TARGET_VALUE_FLAGS:
+                    continue
+            # 分离写法 `--proxy http://x`：下一个 token 是它的值
+            if low.lstrip("-").split("=", 1)[0] in _NON_TARGET_VALUE_FLAGS:
+                _skip_next = True
+            continue
+        candidates.append(s)
+
+    for s in candidates:
+        low = s.lower()
+        if low.startswith("http://") or low.startswith("https://"):
+            return s
+    for s in candidates:
+        # host:port —— host 部分非空、port 纯数字，且**不得**是 Windows 路径。
+        #
+        # 2026-10-27 修（体检反馈 #4）：这里原本写成 `"\\\\" not in s`。
+        # Python 源码里 `"\\\\"` 是**两个**反斜杠字符，而 Windows 路径
+        # `C:\path:80` 只有**一个**反斜杠 ⇒ 条件永远为真、防护等于没写
+        # （实测 `_infer_usage_target(["C:\\path:80"], {})` 直接返回原串）。
+        # 现在用单字符 `"\\"`（源码两字符 = 运行时一个反斜杠）。
+        # 同时补 `"//"` 之外的 UNC 前缀判定：`\\srv\share` 走 rpartition 会得到
+        # head=`\\srv\share`（无冒号时不会进来），但 `\\srv\share:445` 会 ⇒ 也要拦。
+        if ":" in s and "\\" not in s and "\x00" not in s:
+            head, _, tail = s.rpartition(":")
+            # head 里再出现 ":" ⇒ 是 IPv6 字面量（`[::1]:8080`）或畸形串，交给
+            # 上层 _split_target_host_port 归一化，这里只认最朴素的 host:port。
+            if head and tail.isdigit() and ":" not in head:
+                return s
+    return ""
+
+
 def _finalize_failure(name: str, error: str, returncode: int = -1, cmd: str = "") -> Dict[str, Any]:
     """A5.5: 统一构造失败结果：记录统计 + 附降级说明。
 
@@ -216,8 +343,8 @@ _AUTO_DISCOVERY_MAX_DEPTH = 2
 
 # 明确排除的顶层目录前缀：这些是"人工交互式套件"而非可编排的扫描工具，
 # 其内部/启动脚本被登记只会污染 Agent 工具表（实测曾出现
-# Burp Suite_CN.bat / Burp Suite_EN.bat / Burp Suite_Keygen.bat / 清除数据.bat）。
-_AUTO_DISCOVERY_EXCLUDE_PREFIXES = ("BurpSuite",)
+# 各类启动器 .bat / .VBS 等）。
+_AUTO_DISCOVERY_EXCLUDE_PREFIXES = ()  # 2026-10-27：Burp 目录已移除，前缀排除表清空
 
 
 def _auto_discovery_included(executable: Path) -> bool:
@@ -225,8 +352,7 @@ def _auto_discovery_included(executable: Path) -> bool:
 
     只接受 thirdparty/<tool>.exe 与 thirdparty/<dir>/<tool>.exe 两种布局。更深的层
     属于"第三方工具自带的内部二进制"，它们不是扫描工具：
-      • BurpSuite V2026.7.3/jre/bin/{java,javac,javaw,jdb,keytool,jabswitch,
-        jaccessinspector,jaccesswalker,kinit,klist,ktab,rmiregistry,serialver}.exe
+      • <tool>/jre/bin/{java,javac,jdb,keytool,...}.exe（第三方工具自带的 JRE）
       • OneForAll/thirdparty/massdns/…/massdns.exe（OneForAll 自带子依赖）
     实测这些会被 rglob 抓进 tools_auto.yaml，把 Agent 的工具清单冲成噪音
     （曾出现 java/javac/jdb/keytool/klist/ktab/rmiregistry 等伪工具）。
@@ -889,7 +1015,6 @@ _TOOL_OUTCOME_FAILED = "failed"
 _EMPTY_OUTPUT_OK_TOOLS = frozenset({
     "interactsh-client",   # 常驻监听，正常时无 stdout
     "mitmdump",            # 常驻代理
-    "burp",                # REST 控制，结果走报告
 })
 
 
@@ -1517,6 +1642,13 @@ async def sandbox_run(cmd: List[str], timeout: int, stdin_text: Optional[str] = 
 _STDOUT_LIMIT = 5000
 _STDERR_LIMIT = 500
 
+#: 尾部保留长度（2026-11-01 加）：`_STDERR_LIMIT` 砍的是**头部**，
+#: 而很多工具把「终态」写在最后一行 —— nuclei 的 `-sj` 每隔 -si 秒追加一行
+#: stats 快照，最终快照永远在尾部，头部截断会把它整段丢掉（实测同一目标
+#: 一次读不到 stats、一次只读到 75% 的早期快照，两者都不是终态）。
+#: 加 `stderr_tail` 纯属**加字段**，不改 `stderr` 既有语义。
+_STDERR_TAIL_LIMIT = 2000
+
 
 def _truncate_with_marks(stdout_text: str, stderr_text: str) -> Dict[str, object]:
     """截断工具输出并**带上可判定的截断标记**。
@@ -1538,9 +1670,13 @@ def _truncate_with_marks(stdout_text: str, stderr_text: str) -> Dict[str, object
     """
     out_trunc = len(stdout_text) > _STDOUT_LIMIT
     err_trunc = len(stderr_text) > _STDERR_LIMIT
+    err_tail_trunc = len(stderr_text) > _STDERR_TAIL_LIMIT
     return {
         "stdout": stdout_text[:_STDOUT_LIMIT] if out_trunc else stdout_text,
         "stderr": stderr_text[:_STDERR_LIMIT] if err_trunc else stderr_text,
+        # 尾部切片：给需要「终态行」的消费者（nuclei -sj 等）用。
+        "stderr_tail": (stderr_text[-_STDERR_TAIL_LIMIT:] if err_tail_trunc
+                        else stderr_text),
         "stdout_truncated": out_trunc,
         "stdout_full_len": len(stdout_text),
         "stderr_truncated": err_trunc,
@@ -1634,6 +1770,7 @@ async def run_tool(
     extra_args: Optional[List[str]] = None,
     stdin_text: Optional[str] = None,
     env: Optional[Dict[str, str]] = None,
+    usage_extra: Optional[Any] = None,
     **kwargs
 ) -> Dict[str, Any]:
     """统一工具调用入口（含工具治理层钩子）。
@@ -1641,6 +1778,11 @@ async def run_tool(
     治理三件事：运行前完整性抽检（供应链） / 运行后健康记录（降级依据）
     / 每次调用审计（tool_usage.jsonl）。所有治理钩子吞异常——
     治理层故障绝不影响工具执行本身。
+
+    **target 采集（2026-10-26 P3-1）**：调用方可显式传 `target="http://x:80"`
+    （会进 `tool_usage.jsonl` 的 `target_host`/`target_port`）。不传时本函数会
+    **保守推断**（见 `_infer_usage_target`），推断不出就留空 —— 空值在分层报表
+    里会被如实判 insufficient，而猜出来的值会被当成真实样本，后者更危险。
     """
     import time
 
@@ -1664,6 +1806,7 @@ async def run_tool(
 
     ok = False
     error = ""
+    result: Optional[Dict[str, Any]] = None
     try:
         result = await _run_tool_impl(
             name, args=args, timeout=timeout, extra_args=extra_args,
@@ -1676,11 +1819,21 @@ async def run_tool(
         return result
     finally:
         if gov is not None:
+            # 2026-11-01：`usage_extra` 让调用方把**只有它才知道**的度量
+            # （nuclei 的 `-sj` 覆盖率/请求数/错误数）带进审计行。
+            # 传 callable 时在 finally 里对 result 求值 —— 覆盖率只有进程跑完
+            # 才拿得到，调用前无从得知。
+            try:
+                _ue = usage_extra(result) if callable(usage_extra) else usage_extra
+            except Exception:  # noqa: BLE001 - 度量失败绝不影响主返回
+                _ue = None
             try:
                 gov.post_run(
                     name, success=ok,
                     duration_ms=int((time.time() - started) * 1000),
                     error=error,
+                    target=_infer_usage_target(args, kwargs),
+                    extra=_ue if isinstance(_ue, dict) else None,
                 )
             except Exception:  # noqa: BLE001
                 pass
@@ -1774,7 +1927,7 @@ async def _run_passthrough(
         if fh is not None:
             try:
                 fh.close()
-            except Exception:
+            except Exception:  # noqa: BLE001 - [cleanup] 关闭临时文件句柄失败不得覆盖工具调用结果
                 pass
 
 
@@ -2044,7 +2197,7 @@ async def _run_tool_impl(
             result["outcome"] = classify_tool_outcome(returncode, "", "", name)
         try:
             result["evidence_source"] = classify_evidence_source(name)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 证据来源分类失败回落默认值，不得影响主返回
             result["evidence_source"] = _EVIDENCE_SOURCE_FALLBACK
         if _success_reason:
             result["success_reason"] = _success_reason
@@ -2087,7 +2240,7 @@ async def _run_tool_impl(
         # 2026-10-25 P0-2：复位 contextvar（否则下一个工具会读到上一个的名字）
         try:
             _CURRENT_TOOL.reset(_tool_token)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - contextvar 复位失败不能污染主返回路径
             pass
 
 

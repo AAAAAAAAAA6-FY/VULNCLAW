@@ -2,7 +2,7 @@
 
 钉住「两套取值口径」这个历史事故不再复发：
   · 度量脚本与裁决层必须走同一个 _resolve_field
-  · url 必须能从 reproduction.url 等嵌套路径回填（Burp 导入类 129 条实证）
+  · url 必须能从 reproduction.url 等嵌套路径回填（外部导入类 129 条实证）
   · 回填只对 url 生效，不波及其他字段
 """
 from __future__ import annotations

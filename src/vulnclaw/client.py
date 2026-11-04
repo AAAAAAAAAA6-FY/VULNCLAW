@@ -27,7 +27,7 @@ from vulnclaw.core.interop import export_any, resolve_format, to_unified_dicts
 
 #: 导入侧接受的 webhook 功能格式（与 interop.IMPORTERS 对齐，文档/校验用）
 INGEST_FORMATS = (
-    "nuclei_jsonl", "jsonl", "vulnclaw_json", "burp_xml",
+    "nuclei_jsonl", "jsonl", "vulnclaw_json",
     "zap_json", "sarif", "csv", "raw_http",
 )
 

@@ -88,7 +88,7 @@ def test_import_cli_unknown_format_exit1(tmp_path, import_cli):
 def test_import_cli_list_formats(import_cli, capsys):
     assert import_cli.main(["--list-formats"]) == 0
     out = capsys.readouterr().out
-    for fmt in ("nuclei_jsonl", "burp_xml", "sarif", "raw_http", "vulnclaw_json"):
+    for fmt in ("nuclei_jsonl", "zap_json", "sarif", "raw_http", "vulnclaw_json"):
         assert fmt in out
 
 
@@ -131,7 +131,7 @@ def test_export_cli_unknown_format_exit1(tmp_path, export_cli):
 def test_export_cli_list_formats(export_cli, capsys):
     assert export_cli.main(["--list-formats"]) == 0
     out = capsys.readouterr().out
-    for fmt in ("sarif", "csv", "burp_xml", "markdown"):
+    for fmt in ("sarif", "csv", "markdown"):
         assert fmt in out
 
 

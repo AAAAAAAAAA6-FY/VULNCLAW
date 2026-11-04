@@ -216,12 +216,12 @@ _EVIDENCE_TEXT_KEYS: Tuple[str, ...] = (
 
 # --- 3) verification：验证层/外部工具背书 ---
 _VERIFICATION_KEYS: Tuple[str, ...] = (
-    "exploited", "exploit_verified", "burp_verified", "burp_confirmed",
+    "exploited", "exploit_verified",
     "cross_confirmed", "cross_tool_confirmed", "probe_confirmed",
     "technical_confirmed", "browser_verified", "sqlmap_confirmed",
 )
 _VERIFICATION_METHOD_TOKENS: Tuple[str, ...] = (
-    "ai_batch", "burp", "cross_tool", "cross_confirm", "probe",
+    "ai_batch", "cross_tool", "cross_confirm", "probe",
     "technical", "browser", "sqlmap", "verify",
 )
 _VERIFICATION_VERDICTS = ("confirm", "confirmed", "likely")
@@ -682,7 +682,7 @@ def build_verification(finding: Any) -> Dict[str, Any]:
         "verified": bool(signals),
         "method": str(f.get("verification_method") or ""),
         "signals": signals,
-        "evidence": str(f.get("confirm_evidence") or f.get("burp_evidence") or "")[:2000],
+        "evidence": str(f.get("confirm_evidence") or "")[:2000],
     }
 
 

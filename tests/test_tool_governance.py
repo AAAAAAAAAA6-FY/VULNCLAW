@@ -69,7 +69,11 @@ def test_directory_loads_and_has_capabilities(gov):
 def test_get_tool_spec(gov):
     spec = gov.get_tool("nuclei")
     assert spec["capability"] == "template_scan"
-    assert spec["ver"] == "3.3.8"
+    # 2026-11-01：tool_directory.yaml 里的 nuclei 版本号此前记的是 3.3.8，
+    # 与本机 thirdparty/nuclei.exe 自报的 3.11.1 不符（实测 `nuclei -version`）。
+    # 这里同步成真实版本；3.3.8 是上游旧版号，download/verify 逻辑另有独立用例
+    # （tests/test_tool_health.py 用它当合成样本，与本机版本无关，不要一起改）。
+    assert spec["ver"] == "3.11.1"
     assert gov.get_tool("no-such-tool") is None
 
 

@@ -81,8 +81,6 @@ def _make_orch(target):
     o.target = target
     o.session = None
     o._enable_ffuf = False
-    o.burp_available = False
-    o.burp_client = None
     o._nuclei_findings = 0
     o._recon_brief = {}
     o._deep_recon_done = []
@@ -111,8 +109,8 @@ def _new_brief(target):
     return {
         "target": target, "domain": "t.example",
         "status": 200, "tech_stack": [], "url_params": [], "forms": [],
-        "has_auth": False, "apis": [], "burp_params": [],
-        "burp_cookies": {}, "burp_tokens": {}, "subdomains": [],
+        "has_auth": False, "apis": [],
+        "subdomains": [],
         "alive_assets": [], "nuclei_results": [], "js_endpoints": [],
         "crawled_endpoints": [], "open_ports": [], "found_dirs": [],
         "recon_gaps": [], "alive_assets_measured": None,

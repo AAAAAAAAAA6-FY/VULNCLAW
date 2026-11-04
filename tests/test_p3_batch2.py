@@ -159,7 +159,7 @@ class TestNativeTemplates:
             }],
         }
         try:
-            async with aiohttp.ClientSession() as s:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s:
                 out = await run_template(tmpl, f"http://127.0.0.1:{port}", s)
         finally:
             await runner.cleanup()

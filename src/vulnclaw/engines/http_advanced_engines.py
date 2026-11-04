@@ -19,6 +19,8 @@ from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get
 from vulnclaw.engines.base import BaseEngine, CaseInsensitiveDict
+# 2026-11-01：共享可缓存判据唯一入口（否决词优先 + max-age 必须 >0）。
+from vulnclaw.engines.http_engines import is_shared_cacheable
 
 
 # ============================================================
@@ -229,13 +231,23 @@ class WebCacheDeceptionEngine(BaseEngine):
         if x_cache in ("hit", "hit, hit", "hit from cloudfront"):
             evidence.append(f"x-cache:{x_cache}")
         cf = str(headers.get("cf-cache-status", "") or "").lower()
-        if cf in ("hit", "dynamic"):
+        # ⚠️ 2026-11-02 审计修正（H 级）：原实现 `if cf in ("hit", "dynamic")` ——
+        # **`dynamic` 的语义恰恰是「该响应未被 Cloudflare 缓存」**（Cloudflare
+        # 文档：DYNAMIC = "served from origin, not cached"）。把它当缓存证据，
+        # 与 2026-11-01 修掉的 `'max-age' in cc ⇒ 可缓存`（把 `max-age=0` 当成可缓存）
+        # 是完全同型的错误：**只看了字段出现过、没看字段的语义值**。
+        # ⇒ 只认真正命中缓存的档位（HIT / HIT-STALE / REVALIDATED）。
+        if cf in ("hit", "hit-stale", "hit-revalidated", "revalidated"):
             evidence.append(f"cf-cache-status:{cf}")
         age = str(headers.get("age", "") or "").strip()
         if age.isdigit() and int(age) > 0:
             evidence.append(f"age:{age}")
         cache_control = str(headers.get("cache-control", "") or "").lower()
-        if "public" in cache_control and "no-cache" not in cache_control and "no-store" not in cache_control:
+        # 2026-11-01：统一走 `http_engines.is_shared_cacheable`（否决词优先 +
+        # max-age 必须 >0）。此前的 `"public" in cc and "no-cache" not in cc
+        # and "no-store" not in cc` 漏了 `private` / `must-revalidate`，
+        # 会把 `private, max-age=0, ...` 这类明确禁止共享缓存的响应也算作可缓存证据。
+        if is_shared_cacheable(cache_control):
             evidence.append(f"cache-control:{cache_control[:40]}")
         return evidence
 

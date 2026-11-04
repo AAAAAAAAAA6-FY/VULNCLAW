@@ -36,7 +36,7 @@ import pytest
 
 try:
     import yaml
-except Exception:  # pragma: no cover - 环境缺 yaml 时守卫应报错而非静默跳过
+except Exception:  # pragma: no cover - 环境缺 yaml 时守卫应报错而非静默跳过  # noqa: BLE001 - [probe] yaml 不可导入时置 None，由后续断言判
     yaml = None
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]

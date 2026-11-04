@@ -68,6 +68,10 @@ __all__ = [
     "STATUS_HELD",
     "STATUS_INCONCLUSIVE",
     "STATUS_VIOLATED",
+    # 2026-10-26 P1-4-B：可信度分档（三态之外的另一半）
+    "CONFIDENCE_HIGH",
+    "CONFIDENCE_MEDIUM",
+    "CONFIDENCE_LOW",
     "DEFAULT_STATE_GRAPH",
     "Invariant",
     "Leg",
@@ -80,6 +84,7 @@ __all__ = [
     "derive_facts",
     "describe_table",
     "get_invariant",
+    "grade_confidence",
     "judge",
     "to_finding",
 ]
@@ -1645,6 +1650,110 @@ def _curl(method: str, url: str, form: Sequence[Tuple[str, str]] = ()) -> str:
     return " ".join(parts)
 
 
+# ============================================================
+# 6b) 可信度分档（P1-4-B 的「可信度分档」，2026-10-26 补）
+# ============================================================
+# 设计文档 SYNTHESIS_EIGHT_TASKS.md:186 的 P1-4-B 要求「三态 + **可信度分档**」。
+# 三态（violated/held/inconclusive）早已落地；**分档此前是假的**：
+# to_finding() 里 `"confidence": "high"` 是**硬编码字符串**，任何违反判定一律标
+# high —— 与证据实际强度无关。于是「A/B 两腿文本都在、differential 齐备」与
+# 「只靠差分比率勉强过闸」这两种强度完全不同的判定，在报告里长得一模一样。
+# 分档不是新增一套判定，而是把**已经存在的** `Invariant.evidence_shape` 契约
+# 拿来核对：声明要哪些证据字段，实际给了没有。
+#
+# 三档定义（判据是**证据齐备度**，不是"我有多确信"）：
+#   high   —— evidence_shape 声明的字段**全部**齐备，且 A/B 两腿都有 status+body；
+#   medium —— 缺 1 个非核心字段，或 A/B 有一腿缺 body（但状态语义仍可比）；
+#   low    —— 缺 2 个及以上，或 differential 为空（只靠单侧观测下的结论）。
+# 刻意**不设"无证据"档**：那样应该根本不产出 finding（to_finding 只在 violated
+# 时产出，而 violated 本身要求 A/B 观测）。所以最低档是 low 而不是 none。
+
+CONFIDENCE_HIGH = "high"
+CONFIDENCE_MEDIUM = "medium"
+CONFIDENCE_LOW = "low"
+
+#: 判 high 时必须齐备的**核心**字段（缺任一即降档）。
+#: 这些字段的共同点：缺了就无法让人独立复核判定（只能看结论、不能看过程）。
+_CONFIDENCE_CORE_FIELDS: Tuple[str, ...] = ("control", "probe", "differential")
+
+
+def _shape_satisfied(ev: Mapping[str, Any], shape: Sequence[str]) -> Tuple[List[str], List[str]]:
+    """按 evidence_shape 核对证据，返回 (齐备字段, 缺失字段)。
+
+    判定"齐备"的口径刻意保守：
+      · `control` / `probe` 这类**腿**字段要求是个 dict 且**非空**（空 dict = 没观测）；
+      · 其余字段（`differential` / `cross_identity` / `adopted_value` …）要求是
+        非空 dict / 非空 str / 非空 list（`0` / `""` / `[]` / `{}` 都算缺）。
+    这个口径与 `derive_facts` 的"缺就不适用"哲学一致：**没拿到 ≠ 拿到了空值**。
+    """
+    ok_fields: List[str] = []
+    missing: List[str] = []
+    for field_name in shape:
+        value = ev.get(field_name)
+        if isinstance(value, Mapping):
+            present = bool(value)
+            # 腿字段额外要求 status 有值（否则只是外壳）
+            if present and field_name in ("control", "probe"):
+                present = value.get("status") is not None
+        elif isinstance(value, (str, bytes)):
+            present = bool(value.strip()) if isinstance(value, str) else bool(value)
+        elif isinstance(value, (list, tuple, set)):
+            present = bool(value)
+        else:
+            present = value is not None
+        (ok_fields if present else missing).append(field_name)
+    return ok_fields, missing
+
+
+def grade_confidence(verdict: Verdict) -> Dict[str, Any]:
+    """给违反判定分档，返回 {level, satisfied, missing, basis}。
+
+    **纯函数**：只读 verdict.evidence 与 invariant 声明，不发请求、不读全局。
+    设计文档要求「可信度分档」而不是「多一个模糊分数」，所以这里给出的是
+    **可复算的分档理由**（satisfied/missing 是两个字段名列表，level 由它们决定），
+    而不是一个类似 0.83 的小数——小数没有可核对的来源。
+    """
+    out: Dict[str, Any] = {
+        "level": CONFIDENCE_LOW,
+        "satisfied": [],
+        "missing": [],
+        "basis": "",
+    }
+    if not isinstance(verdict, Verdict) or not verdict.violated:
+        out["basis"] = "非 violated 判定不分档（held/inconclusive 不产出 finding）"
+        return out
+
+    ev = verdict.evidence if isinstance(verdict.evidence, Mapping) else {}
+    inv = get_invariant(verdict.invariant_id)
+    shape: Sequence[str] = tuple(inv.evidence_shape) if inv else _CONFIDENCE_CORE_FIELDS
+
+    satisfied, missing = _shape_satisfied(ev, shape)
+    missing_core = [f for f in missing if f in _CONFIDENCE_CORE_FIELDS]
+
+    # A/B 两腿的 body 是否都在（有 status 但没 body ⇒ 只能看状态、看不到内容）
+    ctrl = ev.get("control") if isinstance(ev.get("control"), Mapping) else {}
+    prb = ev.get("probe") if isinstance(ev.get("probe"), Mapping) else {}
+    body_gap = [leg for leg, d in (("control", ctrl), ("probe", prb))
+                if d and not (str(d.get("body_snippet") or "").strip())]
+
+    if not missing:
+        level = CONFIDENCE_HIGH if not body_gap else CONFIDENCE_MEDIUM
+        basis = ("evidence_shape 的 %d 个字段全部齐备" % len(shape)) + (
+            "；但 %s 腿缺 body 原文 ⇒ 降一档" % "/".join(body_gap) if body_gap else "")
+    elif missing_core:
+        level = CONFIDENCE_LOW
+        basis = "核心证据字段缺失: %s" % ", ".join(missing_core)
+    elif len(missing) >= 2:
+        level = CONFIDENCE_LOW
+        basis = "缺 %d 个证据字段: %s" % (len(missing), ", ".join(missing))
+    else:
+        level = CONFIDENCE_MEDIUM
+        basis = "缺 1 个非核心证据字段: %s" % missing[0]
+
+    out.update(level=level, satisfied=satisfied, missing=missing, basis=basis)
+    return out
+
+
 def to_finding(verdict: Verdict) -> Dict[str, Any]:
     """把违反判定转成 finding。
 
@@ -1683,6 +1792,7 @@ def to_finding(verdict: Verdict) -> Dict[str, Any]:
         "control": ctrl,
         "probe": prb,
     }
+    _grade = grade_confidence(verdict)
     finding: Dict[str, Any] = {
         "url": endpoint,
         "type": "业务逻辑-不变量违反(%s %s)" % (inv.id, inv.name),
@@ -1699,7 +1809,16 @@ def to_finding(verdict: Verdict) -> Dict[str, Any]:
         "title": "%s：%s" % (inv.id, inv.name),
         "description": "%s（断言：%s）" % (verdict.reason, inv.claim),
         "evidence": "%s | %s" % (verdict.reason, inv.claim),
-        "confidence": "high",
+        # 2026-10-26 P1-4-B：原本这里是硬编码 `"confidence": "high"` —— 任何违反
+        # 判定一律标 high，与证据强度无关（"两腿齐备" 与 "只靠差分勉强过闸" 在报告
+        # 里长得一样）。现改为按 `evidence_shape` 契约**实算**分档，并把分档依据
+        # （齐备/缺失字段名）一并写进 finding，便于独立复核。
+        "confidence": _grade["level"],
+        "confidence_basis": _grade["basis"],
+        "confidence_evidence": {
+            "satisfied": list(_grade["satisfied"]),
+            "missing": list(_grade["missing"]),
+        },
         "method": "business_invariant_oracle",
         "engine_confidence": "待验证",
         "cwe": list(inv.cwe),

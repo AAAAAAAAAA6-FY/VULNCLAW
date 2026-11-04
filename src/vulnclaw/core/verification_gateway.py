@@ -56,9 +56,22 @@ _SEV_ALIASES = {
 
 
 def normalize_severity(raw: Any) -> str:
-    """任意来源的严重级说法 → 规范五档（未识别降为 info，宁保守）。"""
+    """任意来源的严重级说法 → 规范五档（未识别降为 info，宁保守）。
+
+    2026-11-02 包 A 统一（三层收敛）：①本网关超集表（拉丁全别名 + 严重/致命/
+    高危/中危/低危/提示等中文）优先识别；②未命中走 interop.normalize_severity
+    （纯增益：severe/m/h/l/c/数字 0-4/riskdesc 形态）；③未识别兜底 info——
+    triage 层有意约定（宁保守不炸链），与 interop 的 fail-closed "" 分工。
+    共享域等价性由 tests/test_severity_hygiene.py 对照测试锁死。"""
     s = str(raw or "").strip().lower()
-    return _SEV_ALIASES.get(s, "info")
+    hit = _SEV_ALIASES.get(s)
+    if hit is not None:
+        return hit
+    try:
+        from vulnclaw.core.interop import normalize_severity as _interop_norm
+    except ImportError:  # pragma: no cover - 独立部署退化，保持原行为
+        return _SEV_ALIASES.get(s, "info")
+    return _interop_norm(raw) or "info"
 
 
 def _sev_rank(sev: Any) -> int:

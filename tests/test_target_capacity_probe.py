@@ -4,6 +4,7 @@
 全部用注入假 send_one + 假 settings 的 asyncio 直驱模式，不依赖外网。
 """
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -251,10 +252,26 @@ class TestSetQps:
         # 严格间隔（2026-09-24 语义，2026-09-30 更正此处断言）：qps=8 ⇒ 两两间隔 ≥ 1/8s。
         # 原断言"1 秒窗口内允许 8 次全免费"是旧窗口语义，已废弃（窗口语义会放行 ~2×qps
         # 突发，实测 RPS=3 出现 ~5/s）；这里只验"set_qps 后的生效速率"，不验突发能力。
+        #
+        # ⚠️ 2026-11-01：**不得用 acquire() 的返回值做逐区间断言**。
+        # acquire() 的返回值是"本次请求的睡眠量"，而 _request_history 记的是**计划**
+        # 发送时刻（rate_limiter.py 第 99-116 行 `history.append(slot)`），实际发送
+        # 时刻取决于事件循环的 sleep 精度：一旦某次 sleep 超调，下一次的 wait 就会被
+        # deadline 槽位链"追回"而变短（实测 [0.1234, 0.0938]，单区间差 6ms 就误判，
+        # 而累计 0.2172s/2 = 0.1086/s 速率完全达标）。逐区间断言因此是抖动型 flake。
+        # 正确口径是测**真实经过时间**：槽位链保证相邻两次取到许可的实际间隔 ≥ 1/qps，
+        # 而 sleep 超调只会让它更长，永不更短 —— 这条断言既严格又稳定。
         need = 1.0 / 8
-        waits = [run(rl.acquire("glm-4-flash")) for _ in range(3)]
-        assert waits[0] == 0
-        assert all(w >= need * 0.8 for w in waits[1:]), f"qps=8 未按严格间隔节流: {waits}"
+        stamps, waits = [], []
+        for _ in range(3):
+            stamps.append(time.monotonic())
+            waits.append(run(rl.acquire("glm-4-flash")))
+        assert waits[0] == 0  # 首许可不等待
+        # 发送时刻 = 调用时刻 + 本次睡眠量（acquire 是"锁内预约槽位 + 锁外睡眠"，
+        # 睡眠结束后才真正放行，所以只有 sent 才能代表真实发包节奏）。
+        sent = [s + w for s, w in zip(stamps, waits)]
+        gaps = [b - a for a, b in zip(sent, sent[1:])]
+        assert all(g >= need * 0.9 for g in gaps), f"qps=8 未按严格间隔节流（实测发送间隔）: {gaps}"
 
     def test_set_qps_clamped_to_bounds(self):
         rl = AdaptiveRateLimiter(initial_qps=3)

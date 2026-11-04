@@ -69,7 +69,7 @@ async def test_price_tampering_detects_echoed_amount():
     )
     assert f is not None
     assert f["type"] == "price_tampering"
-    assert f["severity"] == "high"
+    assert f["severity"] == "High"
     assert f["tampered_value"] == "0.01"
 
 

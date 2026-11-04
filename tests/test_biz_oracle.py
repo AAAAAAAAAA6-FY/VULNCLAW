@@ -263,23 +263,23 @@ def test_collect_idor_candidates_accepts_dict_pool():
     assert "id" in params and "order_id" in params
 
 
-def test_merge_endpoints_keeps_burp_pool_and_unifies_form():
+def test_merge_endpoints_keeps_existing_pool_and_unifies_form():
     """回归：端点池**只合并不覆盖**、输出统一字典形态、同端点参数取并集。
 
     事故现场：`_recon` 同源爬虫用 `brief["crawled_endpoints"] = _eps` **整体赋值**，把
-    Burp 历史吸收已入池的端点（实测 `端点入池 +117`）整批丢掉；且写入侧形态不一
-    （Burp 写裸字符串、爬虫写字典）⇒ 只认字符串的消费方（IDOR/不变量/竞态/探针/playbook）
+    既有采集已入池的端点（实测 `端点入池 +117`）整批丢掉；且写入侧形态不一
+    （实时源写裸字符串、爬虫写字典）⇒ 只认字符串的消费方（IDOR/不变量/竞态/探针/playbook）
     全线拿 0 候选。本测试锁死"合并 + 字典形态 + 参数并集"三条契约。
     """
     from vulnclaw.core.utils import merge_endpoints
 
-    burp = [{"url": "https://x.test/model/7/view?id=7", "params": ["id"]}]
+    existing = [{"url": "https://x.test/model/7/view?id=7", "params": ["id"]}]
     crawler = [{"url": "https://x.test/", "params": []},
                {"url": "https://x.test/login", "params": []}]
-    pool = merge_endpoints(burp, crawler)
+    pool = merge_endpoints(existing, crawler)
     urls = [e["url"] for e in pool]
     assert all(isinstance(e, dict) and e.get("url") for e in pool), pool
-    assert "https://x.test/model/7/view?id=7" in urls, "Burp 端点不得被爬虫结果覆盖"
+    assert "https://x.test/model/7/view?id=7" in urls, "既有端点不得被爬虫结果覆盖"
     assert len(urls) == 3, pool
     # 归一后同一端点的两种写法 → 合并为一条、参数并集
     dup = merge_endpoints([{"url": "https://A.test/x?id=1", "params": ["id"]}],

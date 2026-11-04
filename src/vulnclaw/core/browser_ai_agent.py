@@ -35,7 +35,7 @@ except ImportError:
 
 
 def _get_default_proxy() -> str:
-    return os.getenv("BURP_PROXY", "") or settings.proxy or ""
+    return settings.proxy or ""
 
 
 def _get_max_actions() -> int:
@@ -195,7 +195,7 @@ class BrowserAIAgent:
     async def passive_crawl(self, start_url: str, timeout: int = 30) -> List[Dict]:
         """轻量被动爬虫：启动浏览器 → 导航目标 → 等待网络空闲 → 收集请求/响应对。
 
-        不依赖 Burp，不依赖外部代理。返回 captured_pairs 列表供 LiveIntake 回注。
+        不依赖外部代理。返回 captured_pairs 列表供 LiveIntake 回注。
         """
         logger.info(f"🕵️ [PassiveCrawl] 开始被动爬取: {start_url}")
         self.captured_pairs.clear()

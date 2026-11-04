@@ -216,10 +216,26 @@ async def test_legacy_executors_and_dispatch_map_unchanged(monkeypatch):
         assert method_name in pe.__all__, "%s -> %s 不在 __all__ ⇒ 永不被绑定" % (
             cap_id, method_name)
         assert inspect.iscoroutinefunction(getattr(pe, method_name, None))
-    # 登记了却**永不可达**的映射 = 假旋钮 ⇒ 必须能被真实 finding 解析出来
-    goals = {p["goal"] for p in parse_chain_paths(
-        capabilities=[], findings=[SSRF_FINDING, UPLOAD_FINDING])}
-    assert set(pe._CHAIN_EXECUTORS) <= goals
+    # 登记了却**永不可达**的映射 = 假旋钮 ⇒ 必须能被真实 finding 解析出来。
+    #
+    # 2026-10-28 口径修正：`_CHAIN_EXECUTORS` 现在同时含
+    #   · **末步**（有 impact，如 chain:ssrf_internal_access）——由 goal 派发
+    #   · **中间步**（如 chain:ssrf_reach_intranet）——由路径**逐步骤**执行
+    # 而 `parse_chain_paths` 的 `goal` 只取末步，故"每个 key 都必须是某个
+    # goal"这条断言对中间步不成立（旧口径过窄，会把合法中间步执行器判成假旋钮）。
+    # 正确口径：每个 key 必须是**某条路径上的步**（末步或中间步都算）。
+    paths = list(parse_chain_paths(
+        capabilities=[], findings=[SSRF_FINDING, UPLOAD_FINDING]))
+    goals = {p["goal"] for p in paths}
+    on_path = set()
+    for p in paths:
+        for st in (p.get("steps") or []):
+            cid = getattr(st, "capability_id", None)
+            if cid:
+                on_path.add(str(cid))
+    assert set(pe._CHAIN_EXECUTORS) <= (goals | on_path), (
+        "这些执行器既不是任何路径的末步、也不在任何路径上 ⇒ 假旋钮: %s"
+        % (set(pe._CHAIN_EXECUTORS) - (goals | on_path)))
     assert CHAIN_CAPABILITIES
 
     # ③ 语义未变（HTTP 打桩，零网络）
@@ -251,8 +267,71 @@ async def test_legacy_executors_and_dispatch_map_unchanged(monkeypatch):
 
     monkeypatch.setattr("vulnclaw.core.utils.async_get", _html_get)
     monkeypatch.setattr(settings, "max_upload_urls", 3, raising=False)
+    # 2026-10-27 判据重建：**普通 HTML 页面不再产出"可执行文件"**。
+    # 旧断言 `n2 == 1` 把 bug 写成了期望值 —— 旧谓词
+    # `bool(text) and (not ctype or "text/html" in ctype or "text/plain" in ctype)`
+    # 只排除空 body，普通首页/404页/无ctype/纯文本全部为 True，
+    # 实测在 91 份真实报告里产出 31 条 High 误报。
+    # 现在第 0 层「URL 返回非空 200」= 纯观测、无漏洞含义 ⇒ 不得产出 finding。
     n2 = await pe._chain_upload(stub, {"evidence": "上传成功 http://t/uploads/a.php"})
-    assert n2 == 1
-    assert stub.added[-1]["type"] == "文件上传-可执行文件"
-    assert stub.added[-1]["source"] == "chain_router"
+    assert n2 == 0, "普通 HTML 页面不得被报成「可执行文件」（该观测无漏洞含义）"
+    assert not [f for f in stub.added if "可执行" in str(f.get("type"))]
     assert await pe._chain_upload(stub, {"evidence": "没有 URL"}) == 0
+
+
+@pytest.mark.asyncio
+async def test_upload_claim_requires_artifact_binding(monkeypatch):
+    """RED 对照：只有「URL 返回非空 200」时**任何**内容类型都不得产出 finding。
+
+    这条守卫的存在意义：证明新判据不是"换了个更窄的 content-type 白名单"，
+    而是**结构性**地要求上传回执绑定 —— 没有绑定，200 + 任意 body 都不算证据。
+    """
+    from vulnclaw.core.settings import settings
+
+    cases = [
+        ("<html>hello</html>", "text/html; charset=utf-8"),
+        ("<html>not found</html>", "text/html"),
+        ("anything", ""),
+        ("plain", "text/plain"),
+        ("uid=33(www-data)", "text/html"),
+        ("", "image/png"),
+    ]
+    monkeypatch.setattr(settings, "max_upload_urls", 8, raising=False)
+    for body, ctype in cases:
+        async def _get(url, _b=body, _c=ctype, **kw):
+            return (200, _b, {"content-type": _c})
+
+        monkeypatch.setattr("vulnclaw.core.utils.async_get", _get)
+        stub = _Stub([])
+        n = await pe._chain_upload(
+            stub, {"evidence": "上传成功 http://t/uploads/a.php"})
+        assert n == 0, f"无上传回执时 body={body!r} ctype={ctype!r} 不得产出 finding"
+        assert stub.added == []
+
+
+@pytest.mark.asyncio
+async def test_upload_claim_proven_when_hash_binds(monkeypatch):
+    """正对照：有上传回执且取回内容哈希一致 ⇒ 只证明「可取回」，**不**证明执行。"""
+    import hashlib
+
+    from vulnclaw.core.settings import settings
+
+    payload = "<html>artifact</html>"
+    good = hashlib.sha256(payload.encode()).hexdigest()
+
+    async def _get(url, **kw):
+        return (200, payload, {"content-type": "text/html"})
+
+    monkeypatch.setattr("vulnclaw.core.utils.async_get", _get)
+    monkeypatch.setattr(settings, "max_upload_urls", 3, raising=False)
+    stub = _Stub([])
+    n = await pe._chain_upload(stub, {
+        "evidence": "上传成功 http://t/uploads/a.php",
+        "upload_artifact_locator": "http://t/uploads/a.php",
+        "upload_content_hash": good,
+    })
+    assert n == 1
+    f = stub.added[-1]
+    assert f["type"] == "文件上传-产物可取回", "只证明可取回，不得声称执行"
+    assert f["severity"] == "Medium", "未证明执行 ⇒ 不得给 High"
+    assert f["chain_proof"]["claim_id"] == "uploaded_artifact_retrievable"

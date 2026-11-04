@@ -1121,7 +1121,7 @@ def test_unauthorized_scan_records_blocked(monkeypatch):
 
     # 授权失败的前提：parse_scope 给不出上界（走真的 _authorize，不绕过）
     monkeypatch.setattr(ad_mod, "parse_scope", lambda *a, **k: None)
-    ledger = reset_coverage_ledger()          # 账本是进程级单例，必须重置
+    reset_coverage_ledger()                   # 账本是进程级单例，必须重置
     conn = _FakeConn(entries_by_needle={})
     asyncio.run(
         ADEnumEngine(ldap_factory=lambda *a: conn).scan(LOOPBACK_TARGET, None)

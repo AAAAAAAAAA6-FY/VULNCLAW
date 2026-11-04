@@ -11,15 +11,26 @@ class TestTargetLabLifecycle:
     async def test_start_stop_sqli(self):
         lab = tl.TargetLab("reflect_sqli")
         url = await lab.start()
-        assert url.startswith("http://127.0.0.1:")
-        # 靶机行为：正常 id 回显 1 row；恒假条件回显 0 rows
-        import aiohttp
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url + "/vuln", params={"id": "1"}) as r:
-                assert "1 row" in await r.text()
-            async with session.get(url + "/vuln", params={"id": "1' AND '1'='2"}) as r:
-                assert "0 rows" in await r.text()
-        await lab.stop()
+        # 2026-11-03 修：此前是「start() → 若干断言 → stop()」的直线结构，
+        # 任一断言失败都会跳过 `await lab.stop()`，把本地靶机服务器漏在后台跑
+        # （端口不释放 + 进程不退出，Windows 上还会占住 socket 让后续用例随机失败）。
+        # 用 try/finally 保证无论断言成败都停掉；`pytest.fail` 抛出的也是异常，
+        # 所以 finally 对断言失败同样生效。
+        try:
+            assert url.startswith("http://127.0.0.1:")
+            # 靶机行为：正常 id 回显 1 row；恒假条件回显 0 rows
+            import aiohttp
+
+            # timeout= 是必要的：aiohttp 默认 total=300s，一旦靶机没起来
+            # 这条用例会挂满 5 分钟才失败，看不出是「靶机没起」还是「逻辑错」。
+            timeout = aiohttp.ClientTimeout(total=30)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url + "/vuln", params={"id": "1"}) as r:
+                    assert "1 row" in await r.text()
+                async with session.get(url + "/vuln", params={"id": "1' AND '1'='2"}) as r:
+                    assert "0 rows" in await r.text()
+        finally:
+            await lab.stop()
         assert lab.base_url == ""
 
     @pytest.mark.asyncio
@@ -31,7 +42,7 @@ class TestTargetLabLifecycle:
     async def test_xss_reflects_payload(self):
         async with tl.TargetLab("reflect_xss") as lab:
             import aiohttp
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
                 async with session.get(lab.base_url + "/vuln", params={"name": "<script>"}) as r:
                     body = await r.text()
                     assert "<script>" in body
@@ -40,7 +51,7 @@ class TestTargetLabLifecycle:
     async def test_open_redirect_location(self):
         async with tl.TargetLab("open_redirect") as lab:
             import aiohttp
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
                 async with session.get(lab.base_url + "/vuln", params={"next": "//evil.example"}, allow_redirects=False) as r:
                     assert r.status == 302
                     assert r.headers.get("Location") == "//evil.example"
@@ -67,7 +78,7 @@ class TestLfiLab:
     async def test_winini_backslash_payload_hits(self):
         async with tl.TargetLab("lfi_read") as lab:
             import aiohttp
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
                 async with session.get(
                     lab.base_url + "/vuln", params={"file": "..\\..\\..\\windows\\win.ini"}
                 ) as r:
@@ -78,7 +89,7 @@ class TestLfiLab:
     async def test_etc_passwd_hits_strong_marker(self):
         async with tl.TargetLab("lfi_read") as lab:
             import aiohttp
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
                 async with session.get(
                     lab.base_url + "/vuln", params={"file": "../../../../etc/passwd"}
                 ) as r:
@@ -90,7 +101,7 @@ class TestLfiLab:
         # ..%252f 双重编码 → 解两次后归一化仍应命中 win.ini
         async with tl.TargetLab("lfi_read") as lab:
             import aiohttp
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
                 async with session.get(
                     lab.base_url + "/vuln", params={"file": "..%252f..%252fwindows%252fwin.ini"}
                 ) as r:
@@ -100,7 +111,7 @@ class TestLfiLab:
     async def test_baseline_and_benign_no_indicator(self):
         async with tl.TargetLab("lfi_read") as lab:
             import aiohttp
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
                 async with session.get(lab.base_url + "/vuln") as r:
                     assert "Target Lab Index Page" in await r.text()
                 async with session.get(

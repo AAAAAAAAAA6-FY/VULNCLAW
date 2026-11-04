@@ -138,7 +138,7 @@ def test_sticky_check_skips_blacklisted(monkeypatch):
 def test_sigma_buckets():
     """实锤证据高优先分档 / 普通证据低分档。"""
     truth = pr._sigma_score({
-        "exploited": True, "burp_verified": True, "cross_confirmed": True,
+        "exploited": True, "cross_confirmed": True,
         "evidence": "resp=1", "ai_verdict": "真实漏洞", "severity": "High",
     })
     assert truth[0] >= 5

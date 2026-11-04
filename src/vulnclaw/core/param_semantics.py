@@ -162,7 +162,7 @@ def extract_response_signature(status: int, body: str,
             try:
                 parsed = json.loads(text)
                 sig.is_json = True
-            except Exception:
+            except Exception:  # noqa: BLE001 - [parse_toler] JSON 解析失败按非 JSON 处理
                 parsed = None
         if parsed is not None:
             schema = _schema_of(parsed)
@@ -194,7 +194,7 @@ def extract_response_signature(status: int, body: str,
                     if k in low and isinstance(low[k], str):
                         sig.error_code = str(low[k])[:80]
                         break
-    except Exception:
+    except Exception:  # noqa: BLE001 - [parse_toler] 参数语义解析失败返回已积累的部分签名
         pass
     return sig
 
@@ -209,7 +209,7 @@ def infer_from_response(param_names: List[str], body: str,
     out: Dict[str, ParamMeta] = {}
     try:
         parsed = json.loads(body or "")
-    except Exception:
+    except Exception:  # noqa: BLE001 - [parse_toler] JSON 解析失败按非 JSON 处理
         parsed = None
     keys: List[str] = []
     if isinstance(parsed, dict):

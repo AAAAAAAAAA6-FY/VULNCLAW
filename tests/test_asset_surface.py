@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """B4 资产面枚举端（modules/asset_surface.py）专项测试。
 
 覆盖：主域/品牌派生、内网短路、桶名派生规则、GitHub 搜索降级、
@@ -29,7 +29,7 @@ def test_base_domain_multi_level_suffix():
 
 
 def test_base_domain_internal_shortcut():
-    assert AS._base_domain("http://127.0.0.1:8092") == "127.0.0.1"
+    assert AS._base_domain("http://127.0.0.1:8091") == "127.0.0.1"
     assert AS._base_domain("http://10.0.0.1/") == "10.0.0.1"
     assert AS._base_domain("http://localhost/x") == "localhost"
     assert AS._base_domain("http://srv.internal/") == "srv.internal"
@@ -132,7 +132,7 @@ async def _async_soft404():
 
 # ---------------------------------------------------------------- fail-open 语义
 def test_enum_mobile_hosts_internal_short_circuit():
-    r = asyncio.run(AS._enum_mobile_hosts("http://127.0.0.1:8092", "127.0.0.1", 30))
+    r = asyncio.run(AS._enum_mobile_hosts("http://127.0.0.1:8091", "127.0.0.1", 30))
     assert r == {"hosts": [], "apk_urls": [], "alive_urls": []}
 
 
@@ -142,12 +142,12 @@ def test_enum_cloud_buckets_internal_short_circuit():
 
 
 def test_enum_api_docs_internal_short_circuit():
-    r = asyncio.run(AS._enum_api_docs("http://127.0.0.1:8092", "127.0.0.1", 30))
+    r = asyncio.run(AS._enum_api_docs("http://127.0.0.1:8091", "127.0.0.1", 30))
     assert r == {"endpoints": []}
 
 
 def test_enum_dev_facilities_internal_short_circuit():
-    r = asyncio.run(AS._enum_dev_facilities("http://127.0.0.1:8092", "127.0.0.1", 30))
+    r = asyncio.run(AS._enum_dev_facilities("http://127.0.0.1:8091", "127.0.0.1", 30))
     assert r == {"git": [], "ci": [], "debug": [], "env": []}
 
 
@@ -181,7 +181,7 @@ def test_supply_chain_library_detection():
 # ---------------------------------------------------------------- 主入口契约
 def test_enumerate_asset_surface_contract():
     r = asyncio.run(AS.enumerate_asset_surface(
-        "http://127.0.0.1:8092", "127.0.0.1", brief={}, budget_s=20))
+        "http://127.0.0.1:8091", "127.0.0.1", brief={}, budget_s=20))
     # 结构契约：所有键齐备
     for key in ("target", "base_domain", "budget_s", "elapsed_s",
                 "subdomains_candidates", "api_docs", "mobile",

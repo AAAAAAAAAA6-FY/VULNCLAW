@@ -176,7 +176,7 @@ class MetamorphicEngine(BaseEngine):
                 finding = {
                     "url": endpoint,
                     "type": "price_tampering",
-                    "severity": "high" if echoed else "medium",
+                    "severity": "High" if echoed else "Medium",
                     "title": "金额篡改：服务端采信客户端提交的金额",
                     "description": (
                         f"参数 `{field}` 原值 {original} 被篡改为 {tamper} 后，服务端"
@@ -253,7 +253,7 @@ class MetamorphicEngine(BaseEngine):
         finding = {
             "url": endpoint,
             "type": "replay_not_idempotent",
-            "severity": "medium",
+            "severity": "Medium",
             "title": "重放未幂等：相同请求重放产生了新资源",
             "description": (
                 f"对 {endpoint} 串行重放同一请求两次均返回业务成功，且两次响应中的"
@@ -326,7 +326,7 @@ class MetamorphicEngine(BaseEngine):
                 finding = {
                     "url": self._with_param(endpoint, field, mv),
                     "type": "idor_candidate",
-                    "severity": "medium",
+                    "severity": "Medium",
                     "title": "越权候选：修改 ID 参数可获取不同的业务数据",
                     "description": (
                         f"参数 `{field}` 由 {params.get(field)} 改为 {mv} 后仍返回 200 业务数据，"
@@ -564,7 +564,7 @@ class MetamorphicEngine(BaseEngine):
             finding = {
                 "url": spec.url,
                 "type": "price_tampering",
-                "severity": "high" if echoed else "medium",
+                "severity": "High" if echoed else "Medium",
                 "title": "金额篡改：服务端采信客户端提交的金额",
                 "description": (
                     f"可控点 `{point.label()}` 原值 {point.value} 被篡改为 {tamper} 后，服务端"
@@ -610,7 +610,7 @@ class MetamorphicEngine(BaseEngine):
             finding = {
                 "url": spec.url,
                 "type": "idor_candidate",
-                "severity": "medium",
+                "severity": "Medium",
                 "title": "越权候选：修改 ID 类可控点可获取不同的业务数据",
                 "description": (
                     f"可控点 `{point.label()}` 由 {point.value} 改为 {mv} 后仍返回 200 业务数据，"

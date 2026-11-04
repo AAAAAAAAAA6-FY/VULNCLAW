@@ -150,13 +150,40 @@ class DeepChimeraEngine(BaseEngine):
                 max_len_delta_ratio = _delta
 
             if marker:
-                if family not in strong_families:
-                    strong_families.append(family)
-                    evidence_parts.append(f"强语义回显重构: {marker}")
+                # weak7 来源闸门（层1）：边缘/错误页上的语义标记回显不算强回显
+                _dc_headers = resp[2] if len(resp) >= 3 else None
+                try:
+                    from vulnclaw.core.response_origin import classify_origin as _dc_origin_fn
+                    _dc_origin = _dc_origin_fn(atk_status, atk_text, _dc_headers)
+                    _dc_edge = _dc_origin.source in ("edge", "generic_error")
+                except ImportError as _wire_err:
+                    logger.error(f"❌ response_origin 接线错误（不得静默降级）: {_wire_err}")
+                    _dc_edge = False
+                except Exception as _run_err:
+                    logger.debug(f"suppressed exception (response_origin 运行时异常，保守放行): {_run_err}")
+                    _dc_edge = False
+                # weak7 转义检查（层3）：标记原样出现次数不多于其 HTML 转义形态 ⇒ 已转义，无害
+                def _dc_escaped(marker_txt: str, body: str) -> bool:
+                    import html as _html
+                    _esc = _html.escape(marker_txt)
+                    if _esc == marker_txt:
+                        return False
+                    return body.count(marker_txt) <= body.count(_esc)
+                _dc_degrade = _dc_edge or _dc_escaped(marker, atk_text)
+                if _dc_degrade:
+                    _why = f"response_origin={'edge/generic_error' if _dc_edge else 'escaped'}"
+                    evidence_parts.append(f"强语义回显信号作废（{_why}：标记回显来自边缘页或已被 HTML 转义）")
                     signal_trace.append(
-                        {"family": family, "kind": "strong_echo", "marker": marker}
+                        {"family": family, "kind": "strong_echo_voided", "marker": marker, "why": _why}
                     )
-                residual_diff_seen = True
+                else:
+                    if family not in strong_families:
+                        strong_families.append(family)
+                        evidence_parts.append(f"强语义回显重构: {marker}")
+                        signal_trace.append(
+                            {"family": family, "kind": "strong_echo", "marker": marker}
+                        )
+                    residual_diff_seen = True
             elif ratio >= self.AGG_DIFF_THRESHOLD:
                 residual_diff_seen = True
                 # 连续两次独立 A/B 复核（每次都是独立请求）才认可该弱信号

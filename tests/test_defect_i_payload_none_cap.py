@@ -295,10 +295,6 @@ class TestSecondFalseGreen:
                 continue
 
             # ② 函数体里必须用该参数名调用 get_payloads（变量实参也算）
-            body_names = {
-                sub.id for sub in ast.walk(fn)
-                if isinstance(sub, ast.Name)
-            }
             for sub in ast.walk(fn):
                 if (isinstance(sub, ast.Call)
                         and isinstance(sub.func, ast.Attribute)

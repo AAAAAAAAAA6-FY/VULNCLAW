@@ -79,7 +79,6 @@ class _FakePhase:
         self._finding_keys = set()
         self._max_pending_verify = 8
         self.session = object()
-        self.burp_available = False
         self._concurrency_semaphore = asyncio.Semaphore(4)
         self._collaborator_domain = None
         self._stream_touched_keys = set()
@@ -210,7 +209,6 @@ def test_bridge1_existing_per_key_copies_unchanged(monkeypatch):
     assert f["repro_result"] == "three_variant_signal"
     assert isinstance(f["verify_elapsed_ms"], int) and f["verify_elapsed_ms"] >= 0
     assert f["votes"] == ["m1", "m2", "m3"]
-    assert f["burp_verified"] is False
     assert (f["severity"], f["confidence"]) == ("High", "高")   # 通用落库口径未变
     # 新增键不影响既有键：去掉它（与计时字段），其余字段完全一致
     _volatile = ("baseline_comparison", "verify_elapsed_ms")

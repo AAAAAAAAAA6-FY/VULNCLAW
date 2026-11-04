@@ -30,7 +30,10 @@ def _ctx(correct: bool, port: int = 0):
 
 async def _scan(base: str, token: str, engine=None) -> list:
     engine = engine or IDOREngine()
-    async with aiohttp.ClientSession(headers={"Authorization": f"Bearer {token}"}) as sess:
+    async with aiohttp.ClientSession(
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=aiohttp.ClientTimeout(total=30),
+    ) as sess:
         return await engine.scan(base, sess)
 
 
@@ -249,10 +252,10 @@ def test_init_multi_role_tolerates_broken_cookie_file(tmp_path, monkeypatch):
         asyncio.run(sm.close_all())
 
 
-def test_init_multi_role_calls_role_loader_before_burp_branch():
-    """AST 守卫：`_load_role_cookie_files` 调用必须在 burp/浏览器分支**之前**。
+def test_init_multi_role_calls_role_loader_before_browser_branch():
+    """AST 守卫：`_load_role_cookie_files` 调用必须在浏览器 Cookie 分支**之前**。
 
-    为什么承重：那两个分支命中即 `return`，若把角色装载放在其后，
+    为什么承重：该分支命中即 `return`，若把角色装载放在其后，
     「有浏览器 Cookie 的环境」会让角色文件被整段跳过 —— 静默失效。
     """
     import inspect
@@ -266,7 +269,7 @@ def test_init_multi_role_calls_role_loader_before_burp_branch():
     src = textwrap.dedent(inspect.getsource(V100Orchestrator._init_multi_role))
     tree = _ast.parse(src)
     lines: dict[str, int] = {}
-    _want = ("_load_role_cookie_files", "load_from_burp_plugin", "get_browser_cookies")
+    _want = ("_load_role_cookie_files", "get_browser_cookies")
     for node in _ast.walk(tree):
         if not isinstance(node, _ast.Call):
             continue
@@ -277,11 +280,7 @@ def test_init_multi_role_calls_role_loader_before_burp_branch():
         if nm in _want:
             lines.setdefault(nm, node.lineno)
     assert "_load_role_cookie_files" in lines, "角色装载调用缺失（接线被移除？）"
-    assert "load_from_burp_plugin" in lines, "burp 分支不见了（测试前提失效）"
     assert "get_browser_cookies" in lines, "浏览器分支不见了（测试前提失效）"
-    assert lines["_load_role_cookie_files"] < lines["load_from_burp_plugin"], (
-        "角色装载必须在 burp 分支之前（否则有 Burp 时角色文件被整段跳过）"
-    )
     assert lines["_load_role_cookie_files"] < lines["get_browser_cookies"], (
         "角色装载必须在浏览器 Cookie 分支之前"
     )

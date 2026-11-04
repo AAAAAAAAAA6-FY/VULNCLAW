@@ -54,7 +54,7 @@ _CROSS_SPEC = [
     (("ssti", "el_injection", "模板"),
      {"kind": "nuclei", "nuclei_tags": "ssti,template-injection,el-injection", "severity": "critical,high"}),
     (("smuggl", "走私", "te-cl", "transfer-encoding"),
-     {"kind": "nuclei", "nuclei_tags": "http-request-smuggling,request-smuggling", "severity": "critical"}),
+     {"kind": "nuclei", "nuclei_tags": "http-request-smuggling,request-smuggling", "severity": "Critical"}),
     (("cache", "poison", "缓存投毒"),
      {"kind": "nuclei", "nuclei_tags": "cache-poison,cache-key", "severity": "critical,high"}),
     (("hsts", "csp", "security-header", "安全头", "dnssec", "misconfig", "ssl", "配置"),
@@ -100,13 +100,22 @@ def _apply_biz_rule(vuln: Dict) -> None:
     """E3：业务逻辑候选必须有差分/双源证据，否则标记 cross_tool_pending（审核门降档）。"""
     ev = str(vuln.get("evidence", ""))
     ev_l = (ev + " " + str(vuln.get("engine_confidence", ""))).lower()
+    # 2026-10-30 8092 归因：IDOR 相邻差分线（auth_idor_engines.py scan，
+    # method='idor_adjacency'）的 finding 证据写的是"同一会话访问 id=1001 返回与
+    # id=1 不同的有效资源"——这就是差分实证（同一会话两次请求 body 身份差分），
+    # 但旧 has_diff 只认 evidence 里的"差分/双会话/oracle"字样 ⇒ 被误判
+    # "单点无差分证据" → cross_tool_pending=True → 终稿门把 High 压成 Info。
+    # 补两类判据：①method 字段本身即差分线署名；②相邻-ID 差分措辞。
+    _method = str(vuln.get("method", "") or "").lower()
     has_diff = (
         ("差分" in ev) or ("双会话" in ev) or ("oracle" in ev_l)
         or vuln.get("oracle_observation") or vuln.get("differential")
+        or _method.startswith("idor_")
+        or ("同一会话访问" in ev and "不同的有效资源" in ev)
     )
     if has_diff:
         return
-    if any(vuln.get(k) for k in ("burp_verified", "burp_confirmed", "oob_confirmed", "oob_callback", "cross_confirmed")):
+    if any(vuln.get(k) for k in ("oob_confirmed", "oob_callback", "cross_confirmed")):
         return
     vuln["cross_tool_pending"] = True
 

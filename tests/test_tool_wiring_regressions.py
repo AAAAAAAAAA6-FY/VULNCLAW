@@ -12,7 +12,7 @@
       4. run_tool 用 config["executable"]（"arjun.exe"）解析路径：裸文件名查不到
          thirdparty/arjun/arjun.exe，报 "未找到工具"；
       5. 结果 JSON 的真实键是 params，旧解析只认 "parameters"，即使扫出结果也被丢弃。
-  · discover_auto_tools 递归 rglob 会把第三方自带内部二进制（Burp 的 JRE：
+  · discover_auto_tools 递归 rglob 会把第三方自带内部二进制（如 JDK 的
     java/javac/jdb/keytool/klist/ktab/rmiregistry…、OneForAll 的 massdns）登记成
     受管工具，污染 Agent 的工具清单。
 """
@@ -214,19 +214,12 @@ def test_auto_discovery_includes_flat_and_one_dir(_allow_all_executables):
 
 
 def test_auto_discovery_excludes_deep_internal_binaries(_allow_all_executables):
-    """Burp 的 JRE 与 OneForAll 的 massdns 都不该被登记为受管工具。"""
+    """第三方套件自带的深层内部二进制与 OneForAll 的 massdns 都不该被登记为受管工具。"""
     root = tool_registry.THIRDPARTY_PATH
     assert not tool_registry._auto_discovery_included(
-        root / "BurpSuite V2026.7.3" / "jre" / "bin" / "java.exe")
+        root / "some-suite" / "jre" / "bin" / "java.exe")
     assert not tool_registry._auto_discovery_included(
         root / "OneForAll" / "thirdparty" / "massdns" / "bin" / "massdns.exe")
-
-
-def test_auto_discovery_excludes_burp_launchers(_allow_all_executables):
-    """Burp 的启动批处理是人工交互套件，不是可编排扫描工具。"""
-    root = tool_registry.THIRDPARTY_PATH
-    assert not tool_registry._auto_discovery_included(
-        root / "BurpSuite V2026.7.3" / "Burp Suite_CN.bat")
 
 
 # ============================================================
@@ -1002,8 +995,25 @@ _DEVTOOL_ALLOWLIST = {
     "recon_lane_ab.py": "P1-4 侦察车道单车道 A/B 探针（子进程隔离 settings 单例）",
     # ---- 验收凭证生成器（要跑 pytest 拿 junitxml）----
     "regression_credential.py": "回归验收凭证生成器",
+    # ---- 本机快照生成器（2026-10-26 体检 P3 收口）----
+    # `subprocess` 直连是**机制本体**：脚本唯一职责就是调 `pip freeze` 拿依赖快照
+    # （`_runtime_cache/requirements-lock.txt`）。`pip freeze` 没有库级 API 稳定面，
+    # 走治理网 `run_tool` 反而绕远（治理网管的是扫描工具，不是包管理器自省）。
+    "gen_lockfile.py": "pip freeze 依赖快照生成器（_runtime_cache/requirements-lock.txt）",
+    # ---- benchmark 账本更新器（2026-11-02 severity 收口会话补登记）----
+    # `subprocess.run` 直连是**机制本体**：脚本唯一职责就是用同一个 venv 解释器
+    # 复跑 `benchmark.py --save`（继承环境变量 AI_PROBE_ENABLED/XSS_BROWSER_VERIFY），
+    # 属 gen_lockfile.py 同类的「机制型直连」，不是扫描工具治理绕过。
+    "bench_update.py": "benchmark --save 账本更新器（带基线字节回滚）",
+    # ---- 判据级变异器（2026-11-03 T4）----
+    # `subprocess.run` 直连是**机制本体**：这个脚本唯一职责就是「改写一处判据 →
+    # 用 venv 解释器跑 kill 测试 → 看退出码判 KILLED/SURVIVED」。pytest 没有
+    # 进程内 API 能给出「收集失败 / 0 测试 / 断言失败」三态区分（rc=1 vs rc=5），
+    # 而这三态区分正是它判定的全部依据 ⇒ 必须是真子进程。
+    # 属 gen_lockfile.py / bench_update.py 同类的「机制型直连」。
+    "predicate_mutation.py": "判据级变异器（逐候选改一处判据、跑 kill 测试判存活）",
 }
-_SCRIPTS_SUBPROCESS_BASELINE = 35   # 真实工具脚本（实测 35，余量 0；2026-10-16 由 36 收紧）
+_SCRIPTS_SUBPROCESS_BASELINE = 35   # 真实工具脚本（实测 35，余量 0；2026-11-03 predicate_mutation.py 登记进豁免清单后计数回落至 35，基线维持 35）
 
 
 def test_direct_subprocess_calls_do_not_grow():
@@ -1419,7 +1429,7 @@ def test_engine_baseline_helpers_accept_dict_form():
 # ============================================================
 # 三条被这次修复钉死的 fail-open：
 #   G-05 `DANGEROUS_OPS` 的键是**动作名**，闸门收到的是**工具名**，无映射 ⇒ 别名工具
-#        （msf/metasploit/msfconsole/burp_intruder/shell）实测 allowed=True；
+#        （msf/metasploit/msfconsole/shell）实测 allowed=True；
 #   G-04 `run_tool` 的唯一执行前拦截点对 `compliance` 零命中 ⇒ 合规模式管不到工具层；
 #   G-03 sqlmap 的数据提取入口直连子进程，`require_approval`/`url_in_scope`/`run_tool`
 #        零命中 ⇒ `--dump` 拖库不过任何闸门。
@@ -1563,6 +1573,64 @@ def test_sqlmap_data_extraction_blocked_in_compliance():
     # 未登记的动作名一律拒绝进闸门（防止新增入口"忘了登记"反而绕开）
     with pytest.raises(ValueError):
         _gate_data_extraction("check_waf", "http://127.0.0.1:8080/x")
+
+
+def test_sqlmap_subprocess_entries_all_redirect_home():
+    """仓库根污染守卫（2026-10-30 实测事故）：sqlmap 的**每个**子进程入口都必须传受控 env。
+
+    根因链：sqlmap 的 home 在 Windows 解析为 %LOCALAPPDATA%\\sqlmap
+    （thirdparty/sqlmap/lib/core/common.py:1612-1622），不可建时
+    `_createHomeDirectories`（thirdparty/sqlmap/lib/core/option.py:1727）回退
+    `tempfile.mkdtemp(prefix="sqlmaphistory"/"sqlmapoutput")` **落在 cwd**。
+    事故当天根目录出现 60 个这样的空目录 —— 因为只有 `_extract_via_cli` 一个入口
+    做了重定向，其余 5 个 `create_subprocess_exec` 全裸奔。
+
+    守卫做法：AST 扫本文件的 `create_subprocess_exec` 调用点，逐个断言
+    带 `env=` 且指向 `_subprocess_env()`。**新增入口忘了重定向立刻红**。
+    """
+    import ast
+    from pathlib import Path
+
+    from vulnclaw.deepsec import sqlmap_wrapper as _m
+
+    src = Path(_m.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+
+    calls = [n for n in ast.walk(tree)
+             if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute)
+             and n.func.attr == "create_subprocess_exec"]
+    assert len(calls) >= 6, (
+        f"预期 >=6 个 sqlmap 子进程入口，实际 {len(calls)} 个 —— "
+        "删出入口请同步下调本断言，别让它悄悄变松"
+    )
+
+    # 两种写法都认可：
+    #   `_extract_via_cli` → `**({"env": _sub_env} if _sub_env else {})`
+    #   其余            → `**({"env": _subprocess_env()} or {})`
+    # 故不硬解包结构，直接在 `env=` / `**` 表达式子树里找这两个名字。
+    bad = []
+    for call in calls:
+        hits = set()
+        for kw in call.keywords:
+            if kw.arg == "env" or kw.arg is None:
+                hits |= {n.id for n in ast.walk(kw.value) if isinstance(n, ast.Name)}
+                hits |= {n.func.id for n in ast.walk(kw.value)
+                         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        if not hits & {"_subprocess_env", "_sub_env"}:
+            bad.append(f"行 {call.lineno}: 未传受控 env")
+
+    assert not bad, (
+        "以下 sqlmap 子进程入口没做 HOME 重定向，会把 sqlmaphistory*/sqlmapoutput* "
+        f"撒到仓库根：{bad}"
+    )
+
+    # 负控：helper 必须存在且接到受管的 cache 目录下（不是随便一个临时目录）
+    env = _m._subprocess_env()
+    assert env is not None and "HOME" in env, "_subprocess_env 必须返回带 HOME 的 dict"
+    assert "sqlmap_home" in env["HOME"], (
+        f"HOME 应落在受管目录 …/tmp/sqlmap_home，实际 {env['HOME']}"
+    )
 
 
 # ============================================================

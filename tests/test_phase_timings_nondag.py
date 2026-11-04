@@ -28,6 +28,36 @@ import ast
 import importlib.util
 from pathlib import Path
 
+
+# ---------------------------------------------------------------- 阶段闭包
+def _reachable_phase_fns(tree, root_name="main_async"):
+    """返回 `root_name` 及其**实际调用**的模块级函数（传递闭包，按名解析）。
+
+    2026-10-26：main_async 拆成阶段函数后，计时器埋点/落盘/挂载都搬进了阶段函数。
+    守卫的意图是「接线存在」，不是「字面写在 main_async 体内」⇒ 用可达闭包定位。
+    只沿**模块级函数**的调用边展开（不猜方法调用），找不到就是找不到 ⇒ 不会假绿。
+    """
+    defs = {}
+    for n in tree.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs[n.name] = n
+    if root_name not in defs:
+        return []
+    seen, stack = {root_name}, [root_name]
+    while stack:
+        cur = stack.pop()
+        for c in ast.walk(defs[cur]):
+            if (isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                    and c.func.id in defs and c.func.id not in seen):
+                seen.add(c.func.id)
+                stack.append(c.func.id)
+    return [defs[k] for k in defs if k in seen]
+
+
+def _fns_with_root(tree, root_name="main_async"):
+    """闭包内所有函数节点（供 `ast.walk` 逐个扫）。"""
+    return _reachable_phase_fns(tree, root_name)
+
 ROOT = Path(__file__).resolve().parent.parent
 ORCH = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "orchestrator.py"
 REPORT = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_report.py"
@@ -276,10 +306,10 @@ def test_scan_runner_calls_absorb_phase_timings():
     ⚠️ 用 AST 而非文本：源码注释里就写着这个名字 ⇒ 文本匹配会假绿。
     """
     tree = ast.parse(RUNNER.read_text(encoding="utf-8"))
-    fn = next(n for n in tree.body
-              if isinstance(n, ast.AsyncFunctionDef) and n.name == "main_async")
+    fns = _fns_with_root(tree)
+    assert fns, "找不到 main_async（函数改名？守卫需同步）"
     calls = [
-        n for n in ast.walk(fn)
+        n for fn in fns for n in ast.walk(fn)
         if isinstance(n, ast.Call)
         and isinstance(n.func, ast.Attribute)
         and n.func.attr == "absorb_phase_timings"

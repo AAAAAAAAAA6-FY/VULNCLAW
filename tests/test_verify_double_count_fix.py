@@ -8,7 +8,7 @@
 ## 被审计的控制流（src/vulnclaw/ai/v100/phases/phases_verify.py::_verify_all_findings）
 
 差分**明确否证**的降级分支落库一次后必须 continue，否则控制流继续落到同一个
-if ai_confirmed or burp_verified: 块末尾的通用「已确认」落库块，造成：
+「已确认」判定块末尾的通用落库块，造成：
 同一条 finding 二次 _add_finding、verified_count +2、总结日志出现
 Cross verification complete: N/M confirmed 的 N>M 不可能值、并给一条
 **未确证**的 finding 打上「确认漏洞」标记。
@@ -86,7 +86,6 @@ class _StubPhase:
         self.calls = []          # 每次 _add_finding 的入参快照
         self._keys = set()       # finding_dedup_key 判重集合
         self.session = object()
-        self.burp_available = False
         self._concurrency_semaphore = asyncio.Semaphore(4)
         self._collaborator_domain = None
         self.rate_limiter = types.SimpleNamespace(current_qps=12.0)

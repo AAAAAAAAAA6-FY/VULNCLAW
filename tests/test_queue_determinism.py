@@ -327,12 +327,23 @@ class TestColdStartPriorsP31:
     """分层冷启动表：每档必须有 n/source；n<30 必须标"不足"；开关默认关闭行为不变。
 
     数据来源与重跑命令见 `src/vulnclaw/core/data/cold_start_priors.py` docstring。
-    实测（2026-10-25）：
-      - `tool_usage.jsonl` 3033 行，**无** target/url/endpoint 字段；
-      - `ledger/task_events.jsonl` **无**任何耗时字段；
-      - 唯一能 join target 的 `metrics/all.jsonl` 只有 48 快照 / 10 个独立目标，
-        其中 35 个快照是同一个 `127.0.0.1:8090`。
-    ⇒ target_class 分层样本不足（每档 1~6 个独立目标），只为 capability 层给数值。
+
+    ## 2026-10-27 更正（体检反馈 #1）
+
+    本类原 docstring 与 `test_target_class_layer_is_marked_insufficient`
+    都写死「target_class 三档必然不足（每档 1~6 个独立目标）」，依据是
+    2026-10-25 的实测。**那个前提已经过期**：P3-1 建好 target 侧采集管线后，
+    真实补采了 90 个独立目标 ⇒ 三档 40/52/40，全部越过阈值 30。
+
+    旧断言因此恒红（实测 `test_target_class_layer_is_marked_insufficient`
+    FAILED：`static_root 未标 insufficient`）。处置原则与
+    `test_cold_start_target_class_layer.py` 一致：**保留防护内核，改掉过期前提**。
+
+    保留下来的内核（这些才是这条守卫真正要防的东西）：
+      1. 每档必须**显式**给出 `insufficient` 布尔（不是"缺字段默认 False"）；
+      2. 每档必须有 source（不得凭空来数）；
+      3. 达标也**不得**凭空给 `soft_s`/`hard_s` —— 假精度比没有更坏；
+      4. 三档都要在表里（不得只留一档充数）。
     """
 
     @staticmethod
@@ -360,20 +371,51 @@ class TestColdStartPriorsP31:
         assert m.MEASUREMENT["source"].endswith("tool_usage.jsonl")
 
     def test_target_class_layer_is_marked_insufficient(self):
-        """target_class 分层实测不足 ⇒ 每档必须显式 insufficient，且**不给数值**。"""
+        """target_class 每档必须**显式**标注是否不足，且标注必须与数字一致。
+
+        2026-10-27 改（体检反馈 #1）：原断言是「三档必然 insufficient 且 n<30」，
+        在补采 90 个实测目标后恒红。现在断言更强也更耐久的一条：
+        **标注不得与数字矛盾** —— 这正是"把不足糊成完成"要防的东西。
+
+        RED 对照：把某档 `insufficient` 删掉（缺字段）或改成与 n 矛盾的值 ⇒ 红。
+        """
         m = self._mod()
-        assert m.TARGET_CLASS_LAYER["_meta"]["status"] == "insufficient"
         seen = 0
         for name, row in m.TARGET_CLASS_LAYER.items():
             if name.startswith("_"):
                 continue
             seen += 1
-            assert row.get("insufficient") is True, f"{name} 未标 insufficient"
-            assert row["n"] < m.MIN_SAMPLES, f"{name} n={row['n']} 居然够 30"
+            assert "insufficient" in row, (
+                f"{name} 缺 insufficient 字段 —— 不得靠默认值表达状态")
+            n = row["n"]
+            if n >= m.MIN_SAMPLES:
+                assert row["insufficient"] is False, (
+                    f"{name} n={n} 已达阈值 {m.MIN_SAMPLES} 却仍标 insufficient")
+            else:
+                assert row["insufficient"] is True, (
+                    f"{name} n={n} 不足阈值 {m.MIN_SAMPLES} 却没标 insufficient")
             assert row.get("source"), f"{name} 缺 source"
+            # 达标不等于有资格给耗时数值：补采样是 loopback 空服务，外部效度不足。
             assert "soft_s" not in row and "hard_s" not in row, (
-                f"{name} 数据不足却给了数值 —— 会用上假精度")
+                f"{name} 给了耗时数值 —— 补采样全是本地空服务，这会用上假精度")
         assert seen >= 3, "target_class 层至少要登记 static_root/has_param/has_login 三档"
+
+    def test_target_class_status_matches_threshold_not_hardcoded(self):
+        """`_meta.status` 必须由三档实际数字推出，不得写死。
+
+        体检反馈 #1 的病灶本质是「两处真相」：表里达标了，另一处还写着不足。
+        这条钉住的是**同一文件内部**不得再出现这种矛盾。
+        """
+        m = self._mod()
+        rows = [r for k, r in m.TARGET_CLASS_LAYER.items() if not k.startswith("_")]
+        all_enough = all(r["n"] >= m.MIN_SAMPLES for r in rows)
+        declared = m.TARGET_CLASS_LAYER["_meta"]["status"]
+        if all_enough:
+            assert declared != "insufficient", (
+                f"三档 n={[r['n'] for r in rows]} 全部达标，_meta 却仍写 insufficient")
+        else:
+            assert declared == "insufficient", (
+                f"三档 n={[r['n'] for r in rows]} 未全部达标，_meta 却写 {declared}")
 
     def test_low_sample_layers_flagged(self):
         """n < MIN_SAMPLES 的档必须被标出来；n 够的档不得被误标。"""

@@ -177,6 +177,35 @@ FAST_COVERAGE_ENGINES: Tuple[str, ...] = (
     "dependency_manifest",
     "business_logic",
     "business_probe",
+    # 2026-10-30：poc_meta_lab(8791) 归因表第③层扩容（8 族 GT 端点在 fast 档结构性检不出，
+    # 全部已登记 PRIORITY_P1；扩容后 fast 仍 < P0+P1 真子集，预算/超时契约不变）。
+    "el_injection",
+    "xpath_injection",
+    "host_header",
+    "log4shell",
+    "graphql",
+    "dotnet_deserialization",
+    "rfi",
+    "ssi_injection",
+    # 2026-10-30：hard_lab(8091) 归因 —— /admin/default（401+Basic）在 fast 档零检出的
+    # 根因：weak_credential 只在 PRIORITY_P1，fast 引擎集=P0+本补全集不含它 ⇒
+    # phases_taskgen :3398 的 /admin→weak_credential 无参映射被 _prof_allow 白名单
+    # 整段裁掉（:3457 条件不成立），任务零派发。引擎有真实无参 Basic 探测线
+    # （auth_credential_engines.py :95 起），补进 fast 属检出覆盖扩容，与上面 8 族同型。
+    # 2026-10-30：hard_lab(8090) 归因 —— /shiro/app、/.git/config、/actuator/env
+    # 三个 GT 端点在 fast 档零检出的根因：shiro_rememberme / source_code_leak /
+    # spring_actuator 均只在 PRIORITY_P1，fast 引擎集=P0+本补全集不含它们 ⇒
+    # phases_taskgen 参数级池与目标级池被 _prof_allow 白名单整段裁掉
+    # （扫描日志 19:56:28/19:56:29 "白名单生效…裁掉 ['shiro_rememberme',
+    # 'source_code_leak', 'spring_actuator', …]"）。三个引擎判定逻辑与靶场
+    # 响应完全匹配（shiro: rememberMe→deleteMe 回显；source_code_leak:
+    # .git/config 的 [core]/repositoryformatversion；spring_actuator:
+    # /actuator/env 的 propertySources），纯调度侧结构性漏报，补进 fast
+    # 属检出覆盖扩容，与上面 8 族同型。
+    "weak_credential",
+    "spring_actuator",
+    "source_code_leak",
+    "shiro_rememberme",
 )
 
 _P0_SET = frozenset(PRIORITY_P0)
@@ -408,22 +437,6 @@ PROFILES: Dict[str, ScanProfile] = {
         report_detail="full",
         budget_requests=50,
     ),
-    "burp-led": ScanProfile(
-        name="burp-led",
-        description=(
-            "Burp 主导：把 XSS/SQLi/CMDi/LFI/SSRF/SSTI/XXE/信息泄露等「通用 Web 审计」车道"
-            "交给 Burp Scanner（需 Burp 在线且已登录），原生引擎只保留 Burp 不覆盖或更深的专业"
-            "车道（反序列化/IDOR/JWT/文件上传/API/双会话），显著降低对目标的重复流量与复核量。"
-            "⚠️ 假设 Burp 已在线；Burp 不可用时勿用本模式（会丢失通用 Web 覆盖）。"
-        ),
-        # 保留：Burp Scanner 不覆盖或平台更深的专业车道
-        engines=("deserialization", "idor", "jwt", "file_upload", "api_security", "idor_dual_session"),
-        default_payload_depth=8,
-        concurrency=5,
-        scan_timeout_s=1_800,
-        report_detail="full",
-        budget_requests=0,  # 不限（重叠车道已摘，无需靠预算裁减）
-    ),
     "full": ScanProfile(
         name="full",
         description=(
@@ -479,7 +492,7 @@ def engine_allowlist_for(orchestrator: Any) -> Optional[frozenset]:
     背景（2026-09-24 定案的"声明≠接线"）：``profile.engines`` 此前只参与成本估算 /
     ``apply_budget`` / payload 深度 / 报告详细度，**不参与实际引擎调度** ——
     taskgen 的参数级引擎池是硬编码字典，orchestrator 里按 ``prof.engines`` 过滤
-    ``self.engines`` 的逻辑对它无效（实测 ``--profile burp-led`` 下 ssti/crlf/
+    ``self.engines`` 的逻辑对它无效（实测 ``--profile low-noise`` 下 ssti/crlf/
     el_injection 照样全量跑）。
 
     数据源取 orchestrator 实例状态（``_apply_scan_profile`` 成功时已按

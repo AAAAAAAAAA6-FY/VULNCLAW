@@ -126,7 +126,7 @@ def test_multi_params_multi_tasks():
     assert {td["param"] for td in tasks} == {"a", "b"}
 
 
-# ---- R2-A S1: render / burp 两源全局回注 ----
+# ---- R2-A S1: render / 实时源两源全局回注 ----
 class TestFeedLiveGlobal:
     def test_off_short_circuits(self):
         _off()
@@ -151,16 +151,16 @@ class TestFeedLiveGlobal:
             li_mod.set_live_intake(None)
             _off()
 
-    def test_burp_source_uses_emit(self):
+    def test_emit_source_receives_task(self):
         _on()
         got = []
         li_mod.set_live_intake(LiveIntake(emit=got.append))
         try:
             tasks = li_mod.feed_live("http://t.example.com/api?id=1",
-                                     params={"id": "1"}, source="burp")
+                                     params={"id": "1"}, source="browser")
             assert tasks and got == tasks          # 有 emit → 直接回调
             assert li_mod.pending_count() == 0     # 不进 pending
-            assert all(t["source"] == "live:burp" for t in tasks)
+            assert all(t["source"] == "live:browser" for t in tasks)
         finally:
             li_mod.set_live_intake(None)
             _off()
@@ -183,28 +183,10 @@ class TestFeedLiveGlobal:
             first = li_mod.feed_live("http://t.example.com/api?uid=1",
                                      params={"uid": "1"}, source="render")
             second = li_mod.feed_live("http://t.example.com/api?uid=2",
-                                      params={"uid": "2"}, source="burp")
+                                      params={"uid": "2"}, source="browser")
             assert first and second is None  # 同注入面第二次被 emit 去重滤除
         finally:
             li_mod.drain_pending()
             li_mod.set_live_intake(None)
             _off()
 
-    def test_burp_client_history_feed(self):
-        """Burp 流：_feed_live_from_history 逐条回注，非法 URL/脏数据跳过。"""
-        _on()
-        li_mod.set_live_intake(LiveIntake())
-        try:
-            from vulnclaw.ai.burp import BurpClient
-            c = BurpClient()
-            fed = c._feed_live_from_history([
-                {"url": "http://t.example.com/api?id=1", "method": "GET"},
-                {"url": "http://t.example.com/api?id=2", "method": "GET"},  # 同注入面去重
-                {"url": "not-a-url", "method": "GET"},
-                None,
-            ])
-            assert fed == 1 and li_mod.pending_count() == 1
-        finally:
-            li_mod.drain_pending()
-            li_mod.set_live_intake(None)
-            _off()

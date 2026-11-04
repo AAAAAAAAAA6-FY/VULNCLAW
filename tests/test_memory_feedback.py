@@ -171,8 +171,6 @@ class _ReconSelf:
         self.target = "http://t/admin"
         self.session = None
         self._enable_deep_recon = False
-        self.burp_available = False
-        self.burp_client = None
         self._enable_ffuf = False
         self.memory = memory
         self._collaborator_domain = None

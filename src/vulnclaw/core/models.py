@@ -100,7 +100,7 @@ class Vulnerability:
 # 单一真源而非两边各补一个 `response` 键的完整理由）。
 # 验证/复现落锤信号（引擎与验证层异构字段的规范映射）
 _VERIFY_SIGNAL_KEYS = (
-    "exploited", "exploit_verified", "burp_verified", "burp_confirmed",
+    "exploited", "exploit_verified",
     "cross_confirmed", "cross_tool_confirmed", "probe_confirmed",
     "oob_confirmed", "oob_callback", "collaborator_callback",
     "technical_confirmed", "browser_verified",
@@ -137,7 +137,7 @@ def apply_evidence_schema(f: dict) -> dict:
     字段语义（全报告格式共用，勿在别处自行重新定义）：
       rule_hit          规则命中：本地规则/引擎特征规则确认；
       response_evidence 响应证据：evidence/proof/response_preview 等存在非空文本；
-      verified          验证成功：验证层背书（exploited/burp/cross/oob/probe/规则/
+      verified          验证成功：验证层背书（exploited/cross/oob/probe/规则/
                                    verdict=confirm|likely/ai_verdict=真实漏洞）；
       reproduced        复现成功：独立重打或 OOB 回调实锤（exploited/exploit_*
                                    /revalidated/probe_confirmed/blind_repro=confirmed）；

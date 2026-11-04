@@ -147,7 +147,7 @@ class WebSocketSecurityEngine(BaseEngine):
             ws_url,
             {
                 "type": "websocket_cswsh",
-                "severity": "high",
+                "severity": "High",
                 "title": "WebSocket CSWSH（跨站 WebSocket 劫持）",
                 "description": (
                     f"WebSocket 端点接受任意 Origin（{evil}）的升级请求并返回 101，"
@@ -237,7 +237,7 @@ class WebSocketSecurityEngine(BaseEngine):
             "url": ws_url,
             "parameter": "",
             "type": "websocket_cleartext",
-            "severity": "medium",
+            "severity": "Medium",
             "title": "WebSocket 明文传输（ws:// 未强制 TLS）",
             "description": (
                 "HTTPS 站点上的 WebSocket 端点同时接受明文 ws:// 升级（101），"
@@ -279,7 +279,7 @@ class WebSocketSecurityEngine(BaseEngine):
             expected = self._compute_accept_key(sec_key)
             if expected != accept:
                 finding["type"] = "websocket_accept_mismatch"
-                finding["severity"] = "medium"
+                finding["severity"] = "Medium"
                 finding["title"] = "Sec-WebSocket-Accept 校验失败"
                 finding["description"] = (
                     f"服务端返回的 Accept 值不正确 (expected: {expected}, got: {accept})，"

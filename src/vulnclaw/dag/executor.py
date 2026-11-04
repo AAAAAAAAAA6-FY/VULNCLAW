@@ -350,9 +350,6 @@ async def execute_recon_node(node: DAGNode, context: DAGContext) -> Dict:
     except Exception as e:
         logger.error(f"❌ [RECON] 失败: {e}")
         raise
-    finally:
-        orchestrator.burp_client = None
-        orchestrator.burp_available = False
 
     return brief
 
@@ -490,9 +487,6 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
             "forms": forms,
             "has_auth": False,
             "apis": apis,
-            "burp_params": list(node.params.get('burp_params') or []),
-            "burp_cookies": node.params.get('burp_cookies') or {},
-            "burp_tokens": node.params.get('burp_tokens') or {},
             "subdomains": list(subdomains or []),
             "alive_assets": list(alive or []),
             # Nuclei/FFUF 在外部是 severity list / [{path, status_code}] 两类，直接保留。
@@ -511,7 +505,6 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
                     brief["has_auth"] = True
             except Exception as _e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug(f"[ATTACK] 获取会话 Cookie 失败（忽略）: {_e}")
-        if brief.get("burp_cookies"):
             brief["has_auth"] = True
 
         # 4）绑定到 orchestrator 与 context，保持与 execute_recon_node 同等后续语义

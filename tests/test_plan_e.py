@@ -123,7 +123,7 @@ def test_biz_rule_oracle_field_skips_pending():
 
 
 def test_biz_rule_hard_proof_skips_pending():
-    v = _v("BOLA 越权", evidence="普通", burp_verified=True)
+    v = _v("BOLA 越权", evidence="普通", cross_confirmed=True)
     _apply_biz_rule(v)
     assert not v.get("cross_tool_pending")
 

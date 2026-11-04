@@ -115,7 +115,6 @@ class _StubOrch:
         self._stream_touched_keys = set(touched)
         self._max_pending_verify = 2000
         self._concurrency_semaphore = _Sem()
-        self.burp_available = False
         self._collaborator_domain = ""
         self.target = "http://fixture.local"
         self.rate_limiter = None

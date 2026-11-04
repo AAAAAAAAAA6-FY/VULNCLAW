@@ -156,7 +156,7 @@ def _rows(path: Path):
 
 async def _aio_get(url: str):
     import aiohttp
-    async with aiohttp.ClientSession() as session:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90)) as session:
         return await U.async_get(url, session=session, no_retry=True)
 
 

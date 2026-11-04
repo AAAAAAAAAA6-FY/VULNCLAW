@@ -16,6 +16,7 @@ from typing import List, Dict
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.utils import get_tool_path, kill_subprocess_on_timeout
+from vulnclaw.core.vulnspec.loader import canonical_severity
 
 
 # --- 支持的依赖文件模式 ---
@@ -80,7 +81,7 @@ class DependencyScanner:
                 "package": "requests",
                 "installed_version": "2.20.0",
                 "fixed_version": "2.31.0",
-                "severity": "HIGH",
+                "severity": "High",
                 "confidence": "HIGH",
                 "cwe": "CWE-89",
                 "description": "SQL injection in requests...",
@@ -323,7 +324,7 @@ class DependencyScanner:
                 "package": vuln.get("name", ""),
                 "installed_version": vuln.get("range", ""),
                 "fixed_version": vuln.get("fixAvailable", {}).get("version", "") if isinstance(vuln.get("fixAvailable"), dict) else "",
-                "severity": vuln.get("severity", "info").upper(),
+                "severity": canonical_severity(vuln.get("severity", "info")),
                 "confidence": "HIGH",
                 "cwe": "",
                 "description": f"npm vulnerability: {vuln_id}",
@@ -342,7 +343,7 @@ class DependencyScanner:
                     "package": dep.get("fileName", ""),
                     "installed_version": dep.get("version", ""),
                     "fixed_version": vuln.get("fixedVersion", ""),
-                    "severity": vuln.get("severity", "INFO").upper(),
+                    "severity": canonical_severity(vuln.get("severity", "INFO")),
                     "confidence": "HIGH",
                     "cwe": vuln.get("cwe", ""),
                     "description": vuln.get("description", "")[:300],
@@ -360,7 +361,7 @@ class DependencyScanner:
                 "package": vuln.get("module", ""),
                 "installed_version": vuln.get("version", ""),
                 "fixed_version": vuln.get("fixed", ""),
-                "severity": "HIGH" if vuln.get("fixed") else "MEDIUM",
+                "severity": "High" if vuln.get("fixed") else "Medium",
                 "confidence": "HIGH",
                 "cwe": "",
                 "description": vuln.get("details", "")[:300],
@@ -369,10 +370,17 @@ class DependencyScanner:
         return findings
 
     def _map_severity(self, severity: str) -> str:
-        """映射严重度。"""
-        s = severity.lower()
-        if s in ("critical", "high"):
-            return "HIGH"
-        elif s in ("moderate", "medium"):
-            return "MEDIUM"
-        return "LOW"
+        """映射严重度（粗化三档，输出 Title 存储约定）。
+
+        2026-11-02 severity 收口：识别口径委托 vulnspec.loader.canonical_severity
+        （任务指定唯一入口，先于 interop 别名域命中）；粗化语义有意保留
+        （critical/high 同档），未知值兜底 Low（原行为不变）。
+        """
+        from vulnclaw.core.vulnspec.loader import canonical_severity
+
+        n = canonical_severity(severity)
+        if n in ("Critical", "High"):
+            return "High"
+        if n == "Medium":
+            return "Medium"
+        return "Low"

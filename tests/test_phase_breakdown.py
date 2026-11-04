@@ -28,6 +28,36 @@ from pathlib import Path
 
 import pytest
 
+
+# ---------------------------------------------------------------- 阶段闭包
+def _reachable_phase_fns(tree, root_name="main_async"):
+    """返回 `root_name` 及其**实际调用**的模块级函数（传递闭包，按名解析）。
+
+    2026-10-26：main_async 拆成阶段函数后，计时器埋点/落盘/挂载都搬进了阶段函数。
+    守卫的意图是「接线存在」，不是「字面写在 main_async 体内」⇒ 用可达闭包定位。
+    只沿**模块级函数**的调用边展开（不猜方法调用），找不到就是找不到 ⇒ 不会假绿。
+    """
+    defs = {}
+    for n in tree.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs[n.name] = n
+    if root_name not in defs:
+        return []
+    seen, stack = {root_name}, [root_name]
+    while stack:
+        cur = stack.pop()
+        for c in ast.walk(defs[cur]):
+            if (isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                    and c.func.id in defs and c.func.id not in seen):
+                seen.add(c.func.id)
+                stack.append(c.func.id)
+    return [defs[k] for k in defs if k in seen]
+
+
+def _fns_with_root(tree, root_name="main_async"):
+    """闭包内所有函数节点（供 `ast.walk` 逐个扫）。"""
+    return _reachable_phase_fns(tree, root_name)
+
 ROOT = Path(__file__).resolve().parent.parent
 SCAN_RUNNER = ROOT / "src" / "vulnclaw" / "runners" / "scan_runner.py"
 TIMER_MODULE = ROOT / "src" / "vulnclaw" / "core" / "phase_timer.py"
@@ -173,26 +203,23 @@ def test_scan_runner_wires_timer_and_installs_before_dump():
     ⇒ 不用 `'phase_breakdown' in src`（会被注释满足）。
     """
     tree = ast.parse(SCAN_RUNNER.read_text(encoding="utf-8"))
-    fn = next(
-        (n for n in tree.body
-         if isinstance(n, ast.AsyncFunctionDef) and n.name == "main_async"),
-        None,
-    )
-    assert fn is not None, "找不到 main_async（函数改名？守卫需同步）"
-
-    seg = ast.get_source_segment(SCAN_RUNNER.read_text(encoding="utf-8"), fn) or ""
+    fns = _fns_with_root(tree)
+    assert fns, "找不到 main_async（函数改名？守卫需同步）"
+    # 2026-10-26：扫描范围 = main_async + 它实际调用的阶段函数（闭包）。
+    # 断言内容不变：任何一处接线被删，闭包里同样找不到 ⇒ 仍然红。
+    nodes = [x for fn in fns for x in ast.walk(fn)]
 
     instantiated = any(
         isinstance(n, ast.Call)
         and isinstance(n.func, ast.Name)
         and n.func.id == "_PhaseTimer"
-        for n in ast.walk(fn)
+        for n in nodes
     )
     assert instantiated, "main_async 里没有 `_PhaseTimer()` 实例化 ⇒ 台账未启用"
 
     marks = [
         ast.unparse(n.func)
-        for n in ast.walk(fn)
+        for n in nodes
         if isinstance(n, ast.Call)
         and isinstance(n.func, ast.Attribute)
         and n.func.attr in ("add_duration", "phase", "add_call")
@@ -209,12 +236,12 @@ def test_scan_runner_wires_timer_and_installs_before_dump():
     #   （这是"存在性口径"的反向错误：接线在，判定说没有）。
     # ⇒ 正解：先在 main_async 里找 import 别名，再按别名找调用。
     alias = None
-    for n in ast.walk(fn):
+    for n in nodes:
         if isinstance(n, ast.ImportFrom) and n.module == "vulnclaw.core.phase_timer":
             for a2 in n.names:
                 if a2.name == "install_on_report":
                     alias = a2.asname or a2.name
-    assert alias, "main_async 里没有 import `install_on_report`"
+    assert alias, "main_async（含阶段函数）里没有 import `install_on_report`"
     installed = any(
         isinstance(n, ast.Call)
         and isinstance(n.func, ast.Name)
@@ -222,7 +249,7 @@ def test_scan_runner_wires_timer_and_installs_before_dump():
         and n.args
         and isinstance(n.args[0], ast.Name)
         and n.args[0].id == "report"
-        for n in ast.walk(fn)
+        for n in nodes
     )
     assert installed, (
         f"main_async 里没有 `{alias}(report, ...)` 调用\n"
@@ -239,29 +266,28 @@ def test_install_happens_before_report_json_dump():
     """
     src = SCAN_RUNNER.read_text(encoding="utf-8")
     tree = ast.parse(src)
-    fn = next(
-        n for n in tree.body
-        if isinstance(n, ast.AsyncFunctionDef) and n.name == "main_async"
-    )
+    fns = _fns_with_root(tree)
+    assert fns, "找不到 main_async（函数改名？守卫需同步）"
+    nodes = [x for fn in fns for x in ast.walk(fn)]
     # 同样按 import 别名找（见上：本文件实测踩过这个坑）
     alias = None
-    for n in ast.walk(fn):
+    for n in nodes:
         if isinstance(n, ast.ImportFrom) and n.module == "vulnclaw.core.phase_timer":
             for a2 in n.names:
                 if a2.name == "install_on_report":
                     alias = a2.asname or a2.name
-    assert alias, "main_async 里没有 import `install_on_report`"
+    assert alias, "main_async（含阶段函数）里没有 import `install_on_report`"
     install_line = None
-    for n in ast.walk(fn):
+    for n in nodes:
         if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == alias:
             install_line = n.lineno
             break
     assert install_line is not None, f"找不到 {alias} 调用"
 
-    # 找 main_async 内的 json.dump / write_text（报告落盘）
+    # 找 main_async（含阶段函数）内的 json.dump / write_text（报告落盘）
     dump_lines = [
         n.lineno
-        for n in ast.walk(fn)
+        for n in nodes
         if isinstance(n, ast.Call)
         and isinstance(n.func, ast.Attribute)
         and n.func.attr in ("dump", "write_text")
@@ -403,12 +429,10 @@ def test_scan_runner_calls_absorb_dag_profile():
     """
     src = SCAN_RUNNER.read_text(encoding="utf-8")
     tree = ast.parse(src)
-    fn = next(
-        n for n in tree.body
-        if isinstance(n, ast.AsyncFunctionDef) and n.name == "main_async"
-    )
+    fns = _fns_with_root(tree)
+    assert fns, "找不到 main_async（函数改名？守卫需同步）"
     calls = [
-        n for n in ast.walk(fn)
+        n for fn in fns for n in ast.walk(fn)
         if isinstance(n, ast.Call)
         and isinstance(n.func, ast.Attribute)
         and n.func.attr == "absorb_dag_profile"
@@ -492,7 +516,7 @@ def test_real_report_breakdown_is_not_self_contradictory():
     for p in cands[:20]:
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception:  # noqa: BLE001 - [parse_toler] 单行解析失败只跳过
             continue
         pb = (d.get("performance") or {}).get("phase_breakdown")
         if not isinstance(pb, dict):
@@ -540,7 +564,7 @@ def test_real_report_on_disk_contains_phase_breakdown():
     for p in candidates[:30]:
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception:  # noqa: BLE001 - [parse_toler] 单行解析失败只跳过
             continue
         if isinstance(data, dict) and isinstance(data.get("performance"), dict) \
                 and isinstance(data["performance"].get("phase_breakdown"), dict):

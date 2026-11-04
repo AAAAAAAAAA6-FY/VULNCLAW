@@ -56,14 +56,8 @@ class FindingEvidenceMixin:
 
 
     def _request_cookie_header(self) -> str:
-        """2.1: 提取复现所需的 Cookie（会话 + Burp 抓取）。"""
+        """2.1: 提取复现所需的 Cookie（会话）。"""
         cookies: Dict[str, str] = {}
-        try:
-            burp_cookies = (self._recon_brief or {}).get("burp_cookies") or {}
-            if isinstance(burp_cookies, dict):
-                cookies.update({str(k): str(v) for k, v in burp_cookies.items()})
-        except Exception:  # noqa: BLE001
-            audit_suppressed()
         try:
             if self.session is not None and getattr(self.session, "cookies", None):
                 for k, v in self.session.cookies.items():
@@ -139,20 +133,16 @@ class FindingEvidenceMixin:
         # 各来源互异，避免单源被算两次：只有其中一个键为真才置 True，命中键名记入
         # cross_confirm_source 便于审计。dual_session_confirmed 目前无产出方（预留）。
         _cross_sources = (
-            "burp_confirmed",
-            "burp_verified",
             "oob_confirmed",
             "collaborator_callback",
             "dual_session_confirmed",
         )
         cross_hit = next((k for k in _cross_sources if bool(finding.get(k))), "")
-        burp_ok = bool(cross_hit)
-        if burp_ok:
+        cross_ok = bool(cross_hit)
+        if cross_ok:
             finding["cross_confirmed"] = True
             finding["cross_confirm_source"] = cross_hit
             sources = [str(s) for s in (finding.get("confirmation_sources") or [])]
-            if "burp" not in sources:
-                sources.append("burp")
             primary = str(finding.get("engine") or finding.get("type") or "engine")
             if primary not in sources:
                 sources.insert(0, primary)

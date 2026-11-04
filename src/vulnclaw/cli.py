@@ -23,7 +23,7 @@ def _profile_help_text() -> str:
     """`--profile` 的 help 文案：**档位列表从 PROFILES 派生**，不手写。
 
     ⚠️ 2026-10-07（"声明≠实际"家族）：此前 `cli.py` 与 `scan_main.py` 各自手写档位列表，
-    两处**都不完整**（都漏了 `budget`，`scan_main.py` 还多漏 `burp-led`）
+    两处**都不完整**（都漏了 `budget`）
     ⇒ 用户照 `--help` 拼出的档位名会被 `get_profile()` fail-closed 抛 `ValueError`。
     派生后新增档位自动出现，不会再漂移。
 
@@ -35,7 +35,6 @@ def _profile_help_text() -> str:
     return (
         f"扫描预算模式（{'/'.join(PROFILES)}）：收窄引擎集合与 payload 深度、"
         "设定并发/超时/报告详细度；空=不启用（保持默认全量行为）。"
-        "burp-led=把通用 Web 审计交给 Burp Scanner，原生只跑专业车道（需 Burp 在线）。"
         "⚠️ 此处不接受 safe（SCAN_PROFILE 轴的档位，不是本flag 的合法值）。"
     )
 
@@ -438,7 +437,7 @@ def _run_interop(args) -> int:
         # **上面** ⇒ UnicodeDecodeError（ValueError 子类）整条逃出 main() ⇒
         # rc=1 + 裸 traceback，与"文件不存在"的干净 rc=2 契约不一致（实测复现）。
         # 这不是理论问题：interop 的立意就是导入外部产物，而**中文locale 的Windows
-        # 上 Burp/ZAP 导出的 XML 正是 GBK** —— 最典型的输入恰好命中这条路径。
+        # 上外部扫描器导出的 XML 正是 GBK** —— 最典型的输入恰好命中这条路径。
         # 三种输入错误统一为 rc=2 + 单行中文 stderr；契约见
         # tests/test_output_persist_guards.py::test_interop_non_utf8_contract。
         try:
@@ -693,6 +692,180 @@ def _run_ledger(args) -> int:
     return 2
 
 
+def _run_rank(args) -> int:
+    """rank 子命令分发：shadow / evaluate。
+
+    2026-11-03：把 `core/llm_finding_ranker.py` 接到 CLI —— 此前该模块「有实现、
+    有 29 个测试」，但 `rank_findings_shadow` / `evaluate_ranking` 在全仓**零个
+    生产调用点**，也没有任何 CLI 参数能触发它，即「声明了但永远不会跑到」。
+    这正是 `docs/design/ANTI_REGRESSION_GOVERNANCE_PLAN.md` §8「已知失败史」里
+    记过的同一病理（`ai_probe_enabled`、`default_rule_dir` 两次前科）。本命令就是
+    那个能真跑到的入口。
+
+    **边界（不可越过）**：`core/model_disclosure.py` 的 never_delegated 明示
+    「结论落库与报告排序永不委托模型」。因此本命令只做 **shadow**：输出一份
+    「建议阅读顺序 + 解释」，`production_order_changed` 恒为 `false`，
+    `report_generator.normalize_vulns` 的确定性排序**一行不改**。
+
+    退出码：
+      0 = 拿到了结果（**含降级**——模型不可用是设计的确定性行为，降级原因在 JSON 里）
+      1 = 加 `--require-applied` 且实际降级（CI 想「必须真排出来」时用）
+      2 = 参数错误 / 输入文件不合法
+    """
+    import json
+
+    action = getattr(args, "rank_command", "") or "shadow"
+
+    def _emit(obj) -> None:
+        print(json.dumps(obj, ensure_ascii=False, indent=2, default=str))
+
+    def _read_json(path: str):
+        if not path:
+            print("缺少 --input（或该动作要求的路径参数）", file=sys.stderr)
+            return None
+        if not os.path.isfile(path):
+            print("输入文件不存在: {}".format(path), file=sys.stderr)
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as _fh:
+                return json.load(_fh)
+        except (OSError, ValueError) as exc:
+            print("输入文件不是合法 JSON: {}".format(exc), file=sys.stderr)
+            return None
+
+    def _findings_of(payload):
+        """从报告 JSON 取 findings；也接受裸 list（便于手工造小样本）。"""
+        if isinstance(payload, list):
+            return [x for x in payload if isinstance(x, dict)]
+        if isinstance(payload, dict):
+            for key in ("vulnerabilities", "findings", "results"):
+                value = payload.get(key)
+                if isinstance(value, list):
+                    return [x for x in value if isinstance(x, dict)]
+        return None
+
+    if action == "shadow":
+        from vulnclaw.core.llm_finding_ranker import MAX_ITEMS, rank_findings_shadow
+
+        payload = _read_json(getattr(args, "input", ""))
+        if payload is None:
+            return 2
+        findings = _findings_of(payload)
+        if findings is None:
+            print("输入里找不到 findings 数组（vulnerabilities / findings / results）",
+                  file=sys.stderr)
+            return 2
+        if not findings:
+            print("输入里 findings 为空，无可排序内容", file=sys.stderr)
+            return 2
+
+        raw_max = getattr(args, "max_items", MAX_ITEMS)
+        try:
+            max_items = int(raw_max)
+        except (TypeError, ValueError):
+            print("--max-items 必须是整数: {}".format(raw_max), file=sys.stderr)
+            return 2
+        if max_items <= 0:
+            print("--max-items 必须为正整数: {}".format(raw_max), file=sys.stderr)
+            return 2
+
+        import asyncio
+
+        result = asyncio.run(rank_findings_shadow(
+            findings,
+            model=str(getattr(args, "model", "") or ""),
+            max_items=max_items,
+        ))
+
+        # 顺序信息只在**这一份输出**里；调用方拿它做人工对比，
+        # 生产报告仍由 normalize_vulns 的确定性排序生成。
+        order = []
+        for item in result.ranked:
+            from vulnclaw.core.llm_finding_ranker import finding_id_of
+
+            fid = finding_id_of(item)
+            order.append({
+                "finding_id": fid,
+                "type": item.get("type", ""),
+                "severity": item.get("severity", ""),
+                "url": str(item.get("url", ""))[:200],
+                "reason": result.explanations.get(fid, ""),
+            })
+
+        out = {
+            "mode": result.mode,
+            "applied": bool(result.applied),
+            "retention": result.retention,
+            "degraded_reason": result.degraded_reason,
+            "cache_key": result.cache_key,
+            "input_count": len(findings),
+            "ranked_count": len(result.ranked),
+            "production_order_changed": False,
+            "order": order,
+        }
+        _emit(out)
+
+        out_path = getattr(args, "out", "") or ""
+        if out_path:
+            tmp = out_path + ".tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as _fh:
+                    _fh.write(json.dumps(out, ensure_ascii=False, indent=2, default=str))
+                os.replace(tmp, out_path)
+                print("影子排序已写入: {}".format(out_path), file=sys.stderr)
+            except OSError as exc:
+                print("结果写入失败: {}".format(exc), file=sys.stderr)
+                return 2
+
+        if result.applied:
+            print("影子排序建议已生成：{} 条（生产排序未改变）".format(len(result.ranked)),
+                  file=sys.stderr)
+            return 0
+        print("影子排序降级（这是设计的确定性行为，不是崩溃）：{}".format(
+            result.degraded_reason), file=sys.stderr)
+        return 1 if getattr(args, "require_applied", False) else 0
+
+    if action == "evaluate":
+        from vulnclaw.core.llm_finding_ranker import evaluate_ranking
+
+        ranked_payload = _read_json(getattr(args, "ranked", ""))
+        if ranked_payload is None:
+            return 2
+        if isinstance(ranked_payload, dict):
+            ranked_ids = ranked_payload.get("order") or ranked_payload.get("ranked") or []
+        else:
+            ranked_ids = ranked_payload
+        if not isinstance(ranked_ids, list):
+            print("--ranked 必须是 id 列表或含 order/ranked 的 JSON 对象", file=sys.stderr)
+            return 2
+        ranked_ids = [
+            str(x.get("finding_id", "")) if isinstance(x, dict) else str(x)
+            for x in ranked_ids
+        ]
+        ranked_ids = [x for x in ranked_ids if x]
+        if not ranked_ids:
+            print("--ranked 里没有可用的 finding_id", file=sys.stderr)
+            return 2
+
+        rel_payload = _read_json(getattr(args, "relevance", ""))
+        if not isinstance(rel_payload, dict):
+            print("--relevance 必须是 {finding_id: 分数} 的 JSON 对象", file=sys.stderr)
+            return 2
+
+        raw_k = getattr(args, "k", 10)
+        try:
+            k = int(raw_k)
+        except (TypeError, ValueError):
+            print("--k 必须是整数: {}".format(raw_k), file=sys.stderr)
+            return 2
+
+        _emit(evaluate_ranking(ranked_ids, rel_payload, k=k))
+        return 0
+
+    print("未知的 rank 动作: {}".format(action), file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
 
@@ -703,7 +876,7 @@ def main(argv: list[str] | None = None) -> None:
         # P1-3: python scan.py resume --scan-id xxx -> 转发为 --resume --scan-id xxx
         _run_scan_main(["--resume", *argv[1:]])
         return
-    elif argv[0] not in ("scan", "code", "health", "mcp", "setup", "verify", "tools", "bandit-report", "bandit-train", "archive", "flywheel", "baseline", "interop", "autofix", "authz", "disclosure", "ledger"):
+    elif argv[0] not in ("scan", "code", "health", "mcp", "setup", "verify", "tools", "bandit-report", "bandit-train", "archive", "flywheel", "baseline", "interop", "autofix", "authz", "disclosure", "ledger", "rank"):
         # 兼容模式：非子命令 -> 旧 scan.py 风格直接转发（保留全量旧参数行为）
         # 2026-10-16（外部评审缺口 ④）：旧风格同样是**发起扫描**的入口，授权闸门
         # 不能只在子命令路径上生效（否则一条 python scan.py -t X 就绕过去了）。
@@ -755,7 +928,7 @@ def main(argv: list[str] | None = None) -> None:
         "--profile",
         default="",
         # ⚠️ 2026-10-07：档位列表改为**从 PROFILES 派生**，不再手写。
-        #   此前两处help 文本各自手写 ⇒ 都漏了 `budget`（scan_main.py 还多漏 `burp-led`），
+        #   此前两处help 文本各自手写 ⇒ 都漏了 `budget`，
         #   即"声明≠实际"家族的又一例：用户按 --help 拼档位名会直接撞 ValueError。
         #   派生后新增档位自动出现在 --help，杜绝再次漂移。
         #   ⚠️ 别与 `SCAN_PROFILE`（strong/safe/aggressive，见 settings._apply_profile）
@@ -820,7 +993,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     scan_parser.add_argument(
         "--proxy",
-        help="HTTP/HTTPS 代理地址，例如 http://127.0.0.1:8080 （用于通过 Burp 等工具转发流量）。",
+        help="HTTP/HTTPS 代理地址，例如 http://127.0.0.1:8080 （用于通过抓包代理等工具转发流量）。",
     )
     scan_parser.add_argument(
         "--no-proxy",
@@ -832,7 +1005,7 @@ def main(argv: list[str] | None = None) -> None:
         "--no-passive",
         dest="no_passive",
         action="store_true",
-        help="禁用浏览器被动爬虫（Burp 不可用时不自动启动 Playwright 采集流量）。",
+        help="禁用浏览器被动爬虫（不自动启动 Playwright 采集流量）。",
     )
     scan_parser.add_argument(
         "--metrics-port",
@@ -883,7 +1056,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     scan_parser.add_argument(
         "--cookie",
-        help="内联 Cookie 直传（name=value; name=value），按目标域写入并优先于 Burp 文件生效",
+        help="内联 Cookie 直传（name=value; name=value），按目标域写入并优先于历史导出的 Cookie 文件生效",
     )
     _ins_group.add_argument(
         "--instruction-file",
@@ -1015,12 +1188,12 @@ def main(argv: list[str] | None = None) -> None:
     verify_parser = subparsers.add_parser(
         "verify",
         help="验证网关：对任意扫描器输出（SARIF/JSON）做去伪存真",
-        description="Verification Gateway：消费 Strix / Burp / nuclei / xray 等任意扫描器的输出，\n"
+        description="Verification Gateway：消费 Strix / nuclei / xray / SARIF 等任意扫描器的输出，\n"
                     "执行 去重合并 → 证据分诊 → 本地规则 → [可选]LLM 粗筛 → [可选]HTTP 重放探测 的验证链，\n"
                     "输出 verified SARIF + 防篡改审计凭证链（hash chain + 可选 HMAC）。",
         epilog="示例:\n"
                "  vulnclaw verify --input strix-output.sarif\n"
-               "  vulnclaw verify --input burp.json --probe          # 附加 HTTP 重放探测\n"
+               "  vulnclaw verify --input findings.json --probe      # 附加 HTTP 重放探测\n"
                "  vulnclaw verify --input n.sarif --use-llm --receipt-key $RC_KEY\n"
                "  vulnclaw verify --input x.sarif --verify-only      # 只做收据审计校验\n"
                "  DANGEROUS_ALLOW=blind_repro vulnclaw verify --input x.sarif --blind-repro\n"
@@ -1067,7 +1240,7 @@ def main(argv: list[str] | None = None) -> None:
     )
     verify_parser.add_argument(
         "--source", default="",
-        help="标注输入来源（strix/burp/nuclei/...）；SARIF 自动读取 tool 名",
+        help="标注输入来源（strix/nuclei/xray/...）；SARIF 自动读取 tool 名",
     )
     verify_parser.add_argument(
         "--verify-only", action="store_true",
@@ -1185,7 +1358,7 @@ def main(argv: list[str] | None = None) -> None:
     interop_parser = subparsers.add_parser(
         "interop",
         help="SP7 工具生态互导：多格式导入/导出（formats/import/export）",
-        description="把外部生态 finding（Nuclei/Burp/ZAP/SARIF/CSV/原始 HTTP/JSON）导入为统一模型，"
+        description="把外部生态 finding（Nuclei/ZAP/SARIF/CSV/原始 HTTP/JSON）导入为统一模型，"
                     "并链式导出为其它格式；全程离线、确定性、fail-closed。",
         epilog="示例:\n  vulnclaw interop formats\n"
                "  vulnclaw interop import nuclei_jsonl out.jsonl --export sarif\n"
@@ -1196,12 +1369,12 @@ def main(argv: list[str] | None = None) -> None:
     interop_sub = interop_parser.add_subparsers(dest="interop_command", required=True)
     iop_formats = interop_sub.add_parser("formats", help="打印支持矩阵（import/export 能力）")  # noqa: F841 - 赋值用于触发副作用或保留调试线索
     iop_import = interop_sub.add_parser("import", help="把外部格式导入为统一 JSONL 或链式导出")
-    iop_import.add_argument("fmt", help="输入格式（nuclei_jsonl/jsonl/vulnclaw_json/burp_xml/zap_json/sarif/csv/raw_http）")
+    iop_import.add_argument("fmt", help="输入格式（nuclei_jsonl/jsonl/vulnclaw_json/zap_json/sarif/csv/raw_http）")
     iop_import.add_argument("file", help="输入文件路径（- 表 stdin）")
     iop_import.add_argument("--export", dest="export_fmt", default="",
                             help="链式导出格式（默认输出统一 JSONL）")
     iop_export = interop_sub.add_parser("export", help="把统一 JSONL 导出为指定格式（stdout）")
-    iop_export.add_argument("fmt", help="输出格式（jsonl/vulnclaw_json/csv/sarif/nuclei_jsonl/burp_xml/markdown）")
+    iop_export.add_argument("fmt", help="输出格式（jsonl/vulnclaw_json/csv/sarif/nuclei_jsonl/markdown）")
     iop_export.add_argument("file", help="输入统一 JSONL 文件路径（- 表 stdin）")
 
     authz_parser = subparsers.add_parser(
@@ -1366,6 +1539,51 @@ def main(argv: list[str] | None = None) -> None:
     _led_stats.add_argument(
         "--path", default="", help="台账路径覆盖（缺省内置路径）",
     )
+
+    # ------------------------------------------------------------------
+    # rank —— LLM 影子排序（T9）的**唯一可达入口**
+    # 2026-11-03：模块与 29 个测试早就有了，但全仓零个生产调用点、零个 CLI 参数，
+    # 等于「声明了但永远跑不到」（治理计划 §8 已知失败史同型）。本子命令负责接线。
+    # 铁律：只做 shadow，生产排序（report_generator.normalize_vulns）一行不改。
+    # ------------------------------------------------------------------
+    rank_parser = subparsers.add_parser(
+        "rank",
+        help="LLM 影子排序：shadow（给建议阅读顺序+解释）/ evaluate（离线 NDCG@k）",
+        description="LLM finding ranking（**影子层**，不改变生产排序）。"
+                    "`core/model_disclosure.py` 的 never_delegated 明示"
+                    "「结论落库与报告排序永不委托模型」，所以本命令只产出"
+                    "「建议顺序 + 解释」供人工对比，输出里 "
+                    "production_order_changed 恒为 false。\n"
+                    "shadow:   读报告 JSON，输出影子顺序；模型不可用时降级为输入原序"
+                    "（rc 仍为 0，降级原因在 degraded_reason）。\n"
+                    "evaluate: 用人工标注算 NDCG@k；标注量 < 50 时**不给数值**"
+                    "（小样本 NDCG 是噪声）。",
+        epilog="示例:\n"
+               "  vulnclaw rank shadow --input report.json --out shadow.json\n"
+               "  vulnclaw rank shadow --input report.json --require-applied  # CI：必须真排出\n"
+               "  vulnclaw rank evaluate --ranked shadow.json --relevance labels.json --k 10",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    # 不设 required=True：裸 `scan.py rank` 等价于 shadow，与 getattr 默认动作一致。
+    rank_sub = rank_parser.add_subparsers(dest="rank_command")
+
+    _rank_shadow = rank_sub.add_parser("shadow", help="生成影子排序建议（默认动作）")
+    _rank_shadow.add_argument("--input", required=True,
+                              help="扫描报告 JSON（或 findings 数组）")
+    _rank_shadow.add_argument("--out", default="", help="结果写入路径（缺省只打印）")
+    _rank_shadow.add_argument("--model", default="", help="指定模型（缺省走配置）")
+    _rank_shadow.add_argument("--max-items", dest="max_items", type=int, default=60,
+                              help="送模型的最大条数，默认 60（超出直接降级不送模型）")
+    _rank_shadow.add_argument("--require-applied", dest="require_applied",
+                              action="store_true",
+                              help="降级时判失败（rc=1）；缺省按设计的确定性降级 rc=0")
+
+    _rank_eval = rank_sub.add_parser("evaluate", help="离线标注评测 NDCG@k")
+    _rank_eval.add_argument("--ranked", required=True,
+                            help="shadow 的输出 JSON（或 finding_id 数组）")
+    _rank_eval.add_argument("--relevance", required=True,
+                            help="人工标注 {finding_id: 分数} 的 JSON")
+    _rank_eval.add_argument("--k", type=int, default=10, help="NDCG@k 的 k，默认 10")
 
     args = parser.parse_args(argv)
 
@@ -1550,3 +1768,6 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(_run_disclosure(args))
     elif args.command == "ledger":
         sys.exit(_run_ledger(args))
+    elif args.command == "rank":
+        # T9 影子排序：唯一的可达入口（此前模块零生产调用点，见 _run_rank docstring）
+        sys.exit(_run_rank(args))

@@ -46,6 +46,30 @@ def _invoke(tool_path: str) -> List[str]:
     return [tool_path] if tool_path else []
 
 
+def _subprocess_env():
+    """给 sqlmap 子进程准备 env：把 HOME/LOCALAPPDATA 钉到 `_runtime_cache/tmp/sqlmap_home`。
+
+    2026-10-30 提取为共享 helper（此前只在 `_extract_via_cli` 内联）：
+    sqlmap 的 home 在 Windows 解析为 %LOCALAPPDATA%\\sqlmap
+    （thirdparty/sqlmap/lib/core/common.py:1612-1622），不可建时
+    `_createHomeDirectories`（thirdparty/sqlmap/lib/core/option.py:1727）
+    回退 `tempfile.mkdtemp(prefix="sqlmaphistory"/"sqlmapoutput")` **落在 cwd**
+    => 仓库根被撒随机空目录。实测根目录出现 60 个（30 sqlmaphistory* +
+    30 sqlmapoutput*），由本文件里**其余未设 env 的 subprocess 入口**所产
+    —— 只保护 `_extract_via_cli` 一个是不够的。
+    失败返回 None（调用方按原 env 跑，不阻断功能）。
+    """
+    try:
+        _home_abs = os.path.abspath(os.path.join(PROJECT_CACHE_DIR, "tmp", "sqlmap_home"))
+        os.makedirs(_home_abs, exist_ok=True)
+        _sub_env = dict(os.environ)
+        for _k in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
+            _sub_env[_k] = _home_abs
+        return _sub_env
+    except Exception:  # noqa: BLE001 - home 准备失败不阻断调用
+        return None
+
+
 class SqlmapDataExtractionBlocked(RuntimeError):
     """数据提取类动作被合规模式 / scope 门 / 危险门卫拒绝（G-03，fail-closed）。"""
 
@@ -266,6 +290,7 @@ class SQLMapAPIDaemon:
                 str(port),
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
+                **({"env": _subprocess_env()} or {}),
             )
         except (FileNotFoundError, OSError) as exc:
             logger.info(f"💉 [SQLMap] sqlmapapi 不可用，回退 CLI 模式: {exc}")
@@ -626,21 +651,9 @@ class SQLMapWrapper:
 
         logger.info(f"💉 [SQLMap] CLI 模式开始提取: {url} param={parameter}")
 
-        # 2026-10-18：sqlmap 的 home 目录在 Windows 上解析为 %LOCALAPPDATA%\\sqlmap
-        # （thirdparty/sqlmap/lib/core/common.py:1612-1622），而 pytest 的 conftest 会把
-        # HOME/USERPROFILE 钉到 _runtime_cache/tools ⇒ home 不可建 ⇒ _createHomeDirectories
-        # （thirdparty/sqlmap/lib/core/option.py:1727）回退 tempfile.mkdtemp(prefix=
-        # "sqlmaphistory"/"sqlmapoutput") 落在 cwd ⇒ 仓库根被撒上百个随机空目录。
-        # 修法：显式给子进程一份 env，把 home 指到 _runtime_cache 下可写目录。
-        _sub_env = None
-        try:
-            _home_abs = os.path.abspath(os.path.join(PROJECT_CACHE_DIR, "tmp", "sqlmap_home"))
-            os.makedirs(_home_abs, exist_ok=True)
-            _sub_env = dict(os.environ)
-            for _k in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
-                _sub_env[_k] = _home_abs
-        except Exception:  # noqa: BLE001 - home 准备失败不阻断提取
-            _sub_env = None
+        # home 重定向原因见 `_subprocess_env` 的 docstring（2026-10-18 事故：
+        # home 不可建 => sqlmap 回退 mkdtemp 落在 cwd，污染仓库根）。
+        _sub_env = _subprocess_env()
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -859,16 +872,15 @@ class SQLMapWrapper:
         sqlmap = self._get_sqlmap_path()
         cmd = _invoke(sqlmap) + ["-u", url, "--batch", "--identify-waf"]
 
-        # 2026-10-04：process 先置 None —— 子进程创建调用自身抛错时它未绑定，
-        # 下面的 except 分支引用它会变成 NameError（连降级结果都出不来）。
-        # （注释刻意不写函数全名：`tests/test_tool_wiring_regressions.py` 的
-        #   "直连 subprocess 不得增长"守卫是**纯文本正则**，会把注释当调用点。）
+        # 2026-10-30：与 `_extract_via_cli` 同口径补 home 重定向（见 `_subprocess_env`）——
+        # 本入口此前未设 env，是仓库根 60 个 sqlmaphistory*/sqlmapoutput* 的来源之一。
         process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **({"env": _subprocess_env()} or {}),
             )
             stdout, _ = await asyncio.wait_for(
                 process.communicate(), timeout=60
@@ -957,12 +969,14 @@ class SQLMapWrapper:
             cmd.extend(["--data", data])
         if cookie:
             cmd.extend(["--cookie", cookie])
+        # 2026-10-30：同上补 home 重定向（见 `_subprocess_env`）。
         process = None
         try:
             process = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **({"env": _subprocess_env()} or {}),
             )
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
             out = (stdout or b"").decode(errors="replace")
@@ -1040,6 +1054,7 @@ class SQLMapWrapper:
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **({"env": _subprocess_env()} or {}),
             )
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
             out = (stdout or b"").decode(errors="replace")
@@ -1173,6 +1188,7 @@ class SQLMapWrapper:
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **({"env": _subprocess_env()} or {}),
             )
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
             out = (stdout or b"").decode(errors="replace")

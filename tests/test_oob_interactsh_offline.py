@@ -91,7 +91,7 @@ class MockInteractshServer:
     # --- 生命周期 ------------------------------------------------
     async def start(self):
         await self._server.start_server()
-        self._session = aiohttp.ClientSession()
+        self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
         return self
 
     async def stop(self):

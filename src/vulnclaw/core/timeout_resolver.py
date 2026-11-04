@@ -8,7 +8,7 @@
 | 位置 | 值 | 实际生效吗 |
 |---|---|---|
 | thirdparty/tools.yaml 的 timeout | 各工具不同 | 多数不生效（调用点自己传值或传 None）|
-| settings.nuclei_community_timeout_cap | 120 | 生效（nuclei 实际 120s，压过 yaml 的 600s）|
+| settings.nuclei_community_timeout_cap | 120 | 生效但仅作安全阀（可调低不可调高）；2026-11-01 起 nuclei 实测 18.6s，不再压过治目 |
 | cve_nuclei.py arjun 放大式 | max(180, t*4+60) | 生效（arjun 实际 180s，yaml 写 30s）|
 
 => 实测结论：**只改 yaml 大概率不生效**，必须先修调用点。

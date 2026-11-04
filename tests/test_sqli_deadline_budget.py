@@ -256,7 +256,7 @@ async def test_green_main_loop_break_bounds_requests(monkeypatch):
 
     h_ctrl = _Harness(cost=cost).install(monkeypatch)
     t0 = time.monotonic()
-    res_ctrl = await asyncio.wait_for(_run(_engine()), timeout=60.0)
+    await asyncio.wait_for(_run(_engine()), timeout=60.0)
     t_ctrl = time.monotonic() - t0
 
     assert res_with is None, "预算耗尽且尚未确认 ⇒ 既有语义就是返回 None"

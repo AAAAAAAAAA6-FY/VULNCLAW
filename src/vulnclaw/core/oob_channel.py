@@ -42,6 +42,7 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, asdict
+from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 from vulnclaw.core.logger import audit_suppressed, logger
@@ -82,7 +83,7 @@ _OOB_WILDCARD_HOSTS = ("0.0.0.0", "::", "*")
 
 # P6-6（2026-09-21）：webhook.site 公网回连通道（provider="webhook"）。
 # 为什么加（本环境实测）：dnslog.cn **TCP 超时**、interactsh 公共 API **DNS 不可解析**、
-# Burp Collaborator（oastify.com / oast.pro）**TCP 通但 TLS 被重置** ⇒ 原 auto 链
+# 外部 OAST 服务（oastify.com / oast.pro）**TCP 通但 TLS 被重置** ⇒ 原 auto 链
 # （interactsh→dnslog→selfhost）在本机**全断**，连续 6 次零回调还被当成"目标外发被封禁"。
 # 而 webhook.site 的 token 申请/记录查询 API 从本机**可达（实测 0.59s）**，且它是公网服务、
 # **目标能回连** ⇒ "目标回连 + 我们查记录"闭环成立（自测已验：回连记录含来源 IP/UA）。
@@ -344,6 +345,15 @@ def enable_local_oob() -> Optional[str]:
         base = f"http://{_cb}:{_LOCAL_LISTENER.port}"
         _st.oob_base_url = base
         _st.oob_hits_file = _LOCAL_HITS_FILE
+        # 端点身份表：把真实监听成功的 authority 持久化，供**跨进程**判据使用
+        # （见 register_scanner_own_endpoint 的"为什么需要持久化"）。
+        try:
+            if _LOCAL_LISTENER.port:
+                register_scanner_own_endpoint(f"{_cb}:{_LOCAL_LISTENER.port}", kind="oob_http")
+            if _LOCAL_LDAP_LISTENER is not None and _LOCAL_LDAP_LISTENER.port:
+                register_scanner_own_endpoint(f"{_cb}:{_LOCAL_LDAP_LISTENER.port}", kind="oob_ldap")
+        except Exception as _re:  # noqa: BLE001 - 登记失败不得影响监听器可用性
+            logger.debug(f"[OOB] 端点身份登记异常: {_re}")
         return base
     except Exception as exc:  # noqa: BLE001
         logger.debug(f"[OOB] 本地监听启动失败: {exc}")
@@ -402,6 +412,83 @@ def selfhost_authorities() -> List[str]:
     if _LOCAL_LDAP_LISTENER is not None and _LOCAL_LDAP_LISTENER.port:
         authorities.append(f"{_selfhost_callback_base()[1]}:{_LOCAL_LDAP_LISTENER.port}")
     return authorities
+
+
+# ----------------------------------------------------------
+# 端点身份表：**跨进程持久化**的"这是扫描器自己"登记簿
+# ----------------------------------------------------------
+# 为什么需要持久化：`selfhost_authorities()` 只能看**本进程**的监听器。而
+# `chain_proof.classify_endpoint_role()` 的调用点可能在不同进程（报告后处理、
+# 独立复核、离线重算），此时 `_LOCAL_LISTENER is None` ⇒ 把自己的 OOB 端口
+# 误判成"目标内网服务"。实测 2 条 SSRF 误报的 payload 正是
+# `http://127.0.0.1:62314/sr.../`（上一轮进程的 OOB 端口）。
+# 落盘到 _runtime_cache/audit/ 的 append-only 台账，读取时取并集。
+_SCANNER_OWN_LEDGER = "scanner_own_endpoints.jsonl"
+
+
+def _scanner_own_ledger_path() -> str:
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__)))))
+    return os.path.join(root, "_runtime_cache", "audit", _SCANNER_OWN_LEDGER)
+
+
+def register_scanner_own_endpoint(authority: str, *, kind: str = "oob") -> bool:
+    """把一条 authority 登记进持久化端点身份表（幂等，append-only）。
+
+    只登记**本进程真实监听成功**的端口 —— 绝不接受调用方凭空传入的地址，
+    否则这张表会变成"想排除谁就排除谁"的后门。
+    """
+    a = str(authority or "").strip().lower()
+    if not a or ":" not in a:
+        return False
+    path = _scanner_own_ledger_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if a in persisted_scanner_own_endpoints():
+            return True
+        rec = {"authority": a, "kind": str(kind or "oob"),
+               "pid": os.getpid(), "at": datetime.now(timezone.utc).isoformat()}
+        with open(path, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return True
+    except Exception as exc:  # noqa: BLE001 - 登记失败不得阻断监听器启动
+        logger.debug(f"[OOB] 端点身份登记失败: {exc}")
+        return False
+
+
+def persisted_scanner_own_endpoints() -> List[str]:
+    """读回持久化端点身份表（去重、保序）。缺失/畸形行一律跳过。"""
+    path = _scanner_own_ledger_path()
+    seen: List[str] = []
+    try:
+        if not os.path.isfile(path):
+            return []
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except Exception:  # noqa: BLE001 - 单行坏数据不影响其它行
+                    continue
+                a = str((rec or {}).get("authority") or "").strip().lower()
+                if a and a not in seen:
+                    seen.append(a)
+    except Exception as exc:  # noqa: BLE001 - 端点身份表读坏时回落空表，不阻断扫描
+        logger.debug(f"[OOB] 端点身份表读取失败: {exc}")
+        return []
+    return seen
+
+
+def all_scanner_own_endpoints() -> List[str]:
+    """本进程监听器 ∪ 持久化登记表（判据层统一入口）。"""
+    out: List[str] = []
+    for a in list(selfhost_authorities()) + list(persisted_scanner_own_endpoints()):
+        s = str(a or "").strip().lower()
+        if s and s not in out:
+            out.append(s)
+    return out
 
 
 async def wait_local_oob(token: str, timeout: int = 12) -> bool:
@@ -1167,8 +1254,8 @@ class OOBChannel:
         返回 token uuid（该通道**无域名**，故 `interaction_url` 特判成
         `<base>/<uuid>/<token>`；`dns_label` 返回 None = 无 DNS 型回调）。
 
-        网络纪律：用**直连 aiohttp 会话**（不经 Burp 代理）—— 第三方服务不该混进
-        目标流量/污染 Burp 桥历史；`aiohttp` 默认不读环境代理变量，天然直连。
+        网络纪律：用**直连 aiohttp 会话**（不经外部代理）—— 第三方服务不该混进
+        目标流量/污染请求历史；`aiohttp` 默认不读环境代理变量，天然直连。
         """
         if not _OOB_WEBHOOK_ENABLED:
             return None
@@ -2639,6 +2726,9 @@ __all__ = [
     "OOBInjection", "register_injection", "get_injection",
     "injections_for_finding", "correlate_interaction", "correlate_hits",
     "reset_injections", "injection_count", "oob_confirm_finding",
+    # 端点身份表（跨进程持久化）：判据层用它区分"自己的监听器"与"目标内网服务"
+    "register_scanner_own_endpoint", "persisted_scanner_own_endpoints",
+    "all_scanner_own_endpoints",
     # T1-T4: persistent case<->callback index (cross-task, restart-safe)
     "OOBCaseOutcome", "OBPCallback", "OOBCaseRecord",
     "register_case", "lookup", "expire_stale", "pending_cases",

@@ -3,7 +3,7 @@
 
 钉住红线（project_memory 口径）：
   * verify 背书（ai_verdict 含"真实漏洞"，含单源"真实漏洞（本地规则确认）"）不降级；
-  * 硬证据（cross_confirmed / burp_verified / exploited / oob_confirmed）不降级；
+  * 硬证据（cross_confirmed / exploited / oob_confirmed）不降级；
   * AI 未背书且无实锤 -> severity 降 Info + verdict=pending_review + 入 _pending_review 桶
     （保留 original_severity / type / evidence 可追溯）；
   * E3：cross_tool_pending（业务逻辑单点且无差分证据）强制复核降级；
@@ -30,7 +30,7 @@ def _mk(**kw):
 
 # ---------------------------------------------------------------- 三档分级
 def test_classify_hard_proof_confirm():
-    for k in ("exploited", "burp_verified", "cross_confirmed", "oob_confirmed", "collaborator_callback"):
+    for k in ("exploited", "cross_confirmed", "oob_confirmed", "collaborator_callback"):
         assert Orchestrator._classify_finding_verdict({k: True}) == "confirm", k
 
 
@@ -84,7 +84,7 @@ def test_gate_local_rule_endorsed_not_downgraded():
 
 
 def test_gate_hard_proof_not_downgraded():
-    for k in ("cross_confirmed", "burp_verified", "exploited", "oob_confirmed"):
+    for k in ("cross_confirmed", "exploited", "oob_confirmed"):
         f = _mk(ai_verdict="待人工复核", **{k: True}, severity="High")
         o = _gate_apply([f])
         _apply_final_review_gate(o)

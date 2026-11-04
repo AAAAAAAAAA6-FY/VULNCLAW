@@ -146,6 +146,13 @@ def _kb_lookup(eco: str, pkg: str) -> List[Dict[str, str]]:
 ALL_LOCATIONS = ("query", "path", "header", "cookie", "body_form", "body_json")
 
 
+#: 严重级排序（小写键）。用途：同一包在 KB 里可能落在多个 GHSA 区间上，
+#  每个公告自带 sev；取**最严重那条**，避免宽区间公告把真 RCE 降级成 Medium
+#  （实测 log4j-core 2.14.1：GHSA-3pxv-7cmr-fjr4 宽区间 Medium 会先命中，
+#   把 CVE-2021-44228 的 Critical 盖掉）。与 runner._SEV_ORDER 同口径。
+_SEV_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
 @dataclass(frozen=True)
 class DetectRule:
     """判定规则（oracle）。"""
@@ -184,10 +191,21 @@ class DetectRule:
                 out.append(rx)
         return out
 
-    def component_hits(self, text: str) -> List[Tuple[str, str, str]]:
-        """component 型判定：返回命中列表 [(lib, cve, evidence)]，空=未命中。
-        逐签名：正则取版本号 → 与 vulnerable_below 阈值比较，低于阈值即脆弱（已修复则不报）。"""
-        out: List[Tuple[str, str, str]] = []
+    def component_hits(self, text: str) -> List[Tuple[str, str, str, str]]:
+        """component 型判定：返回命中列表 [(lib, cve, evidence, severity)]，空=未命中。
+        逐签名：正则取版本号 → 与 vulnerable_below 阈值比较，低于阈值即脆弱（已修复则不报）。
+
+        第 4 元素 severity：**该命中所属依赖自身**的严重度，取签名级 `severity` 键。
+        为什么按签名而不是按声明 —— 同一条 `dependency_manifest` 声明要同时覆盖
+        "log4j-core CVE-2021-44228（Critical，JNDI RCE）"与"npm:debug（Low，正则 ReDoS）"。
+        声明级只有一个 severity，取中间值就是前者欠判、后者过判（local_lab 实测 9 条
+        依赖端点全部 BELOW）。空串表示该签名未定级，调用方回落到声明级 severity。
+
+        KB（OSV）型命中另有一层：公告自身的严重度（KB 里的 `sev` 键）**优先于**签名级。
+        签名一条覆盖整个生态，而 KB 是逐公告的 —— 同一份 Maven 清单里
+        jackson-databind 是 CRITICAL、另一个包可能只是 MODERATE。有数据就不用签名级近似。
+        """
+        out: List[Tuple[str, str, str, str]] = []
         low = text or ""
         for sig in self.signatures:
             pat = sig.get("pattern")
@@ -220,22 +238,38 @@ class DetectRule:
                     # 因此两个候选名都试：先精确带 groupId，再退化为裸 artifactId。
                     names = [f"{gid}:{pkg}", pkg] if gid else [pkg]
                     for nm in names:
+                        # 命中的公告可能有多条（同一包在一个版本上通常落在多个 GHSA
+                        # 区间里）。旧实现取**第一条**命中的 advisory，实测 log4j-core
+                        # 2.14.1 先被 GHSA-3pxv-7cmr-fjr4 的宽区间（2.0-alpha1~2.25.4，
+                        # sev=Medium）接住，于是把 CVE-2021-44228 这条真正的 Critical
+                        # JNDI RCE 报成 Medium —— 这正是本次 severity 改造要消灭的欠判。
+                        # 现在扫完全部命中，按 sev 取最严重者（同级保留先出现的）。
                         hit_adv = None
+                        _best_rank = -1
                         for adv in _kb_lookup(kb_eco, nm):
                             intro = str(adv.get("i") or "")
                             fixed = str(adv.get("f") or "")
                             last_aff = str(adv.get("la") or "")
-                            if _version_in_range(ver, intro, fixed, last_aff):
+                            if not _version_in_range(ver, intro, fixed, last_aff):
+                                continue
+                            _adv_sev = str(adv.get("sev") or "")
+                            _rank = _SEV_ORDER.get(_adv_sev.strip().lower(), -1)
+                            if hit_adv is None or _rank > _best_rank:
+                                _best_rank = _rank
                                 hit_adv = (nm, ver, intro, fixed or last_aff,
-                                           str(adv.get("id") or ""))
-                                break
+                                           str(adv.get("id") or ""), _adv_sev)
                         if hit_adv:
-                            nm, ver, intro, fixed, aid = hit_adv
+                            nm, ver, intro, fixed, aid, adv_sev = hit_adv
                             lib = f"{kb_eco}:{nm}"
                             out.append((
                                 lib, aid,
                                 f"{lib} {ver} 落在 KB 影响区间 [ {intro or '0'} , {fixed or '未修复'} )"
-                                + (f" [{aid}]" if aid else "")))
+                                + (f" [{aid}]" if aid else ""),
+                                # 公告自身的严重度优先（KB 里有数据就该用）：
+                                # 签名级 severity 一条覆盖整个生态，只能给一个统一的数字，
+                                # 而同一份 Maven 清单里 jackson-databind 是 CRITICAL、
+                                # 另一个包可能只是 MODERATE。两者都没有才留空串回落声明级。
+                                adv_sev or str(sig.get("severity") or "")))
                             break
                     continue
                 ver = m.group(1) if m.groups() else ""
@@ -249,7 +283,7 @@ class DetectRule:
                 if cve:
                     ev += f" [{cve}]"
                 ev += f": ...{snippet}..."
-                out.append((lib, cve, ev))
+                out.append((lib, cve, ev, str(sig.get("severity") or "")))
         return out
 
 

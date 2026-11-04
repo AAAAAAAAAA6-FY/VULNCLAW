@@ -2319,10 +2319,6 @@ async def _verify_all_findings(self):
                     # 此处对齐 :1959，不改任何判据/阈值，只补齐缺失的记账。
                     vuln["ai_verdict"] = f"真实漏洞（本地规则确认：{rule_hit}）"
                     logger.info(f"   [本地兜底] 规则命中 ({rule_hit}): {vuln.get('type', '未知')}")
-            burp_verified = False
-            if self.burp_available and severity in ("Critical", "High"):
-                burp_result = await self._verify_with_burp_repeater(vuln)
-                burp_verified = burp_result.get("confirmed", False)
             # T11 回流写端（2026-09-16）：把单条 AI 验证裁决结构化落回经验账本。
             # 默认关（enable_growth_feedback=False）零影响；失败静默。
             # 覆盖"单条裁决 + 批量复用（preset_ai_result）"两条路径——二者都会在此收敛。
@@ -2331,14 +2327,13 @@ async def _verify_all_findings(self):
                 _tver = ai_result.get("technical_verification") or {}
                 maybe_absorb_verify(
                     vuln,
-                    verdict=("confirm" if (ai_result.get("confirmed") or burp_verified)
+                    verdict=("confirm" if ai_result.get("confirmed")
                              else "rejected"),
                     reason=str(ai_result.get("reason")
                                or ai_result.get("verification_method") or ""),
                     payload=str(vuln.get("payload") or ""),
                     payload_reproduced=bool(
-                        _tver.get("exploitable") or _tver.get("oob_confirmed")
-                        or burp_verified),
+                        _tver.get("exploitable") or _tver.get("oob_confirmed")),
                     target=str(vuln.get("url") or vuln.get("target") or ""),
                     tech_stack=vuln.get("tech_stack"),
                 )
@@ -2355,7 +2350,7 @@ async def _verify_all_findings(self):
             # 生产者契约对齐：确认结论必须同时落在 finding 上。
             # 只补记账、不改判据：不确认时不写（降级/跳过/预算分支各有自己的 verdict）。
             # 已有更强结论（本地规则命中 / 技术验证已写"真实漏洞"）时不覆盖。
-            if ai_result.get("confirmed") or burp_verified:
+            if ai_result.get("confirmed"):
                 _prev = str(vuln.get("ai_verdict") or "")
                 if "真实漏洞" not in _prev:
                     _method = str(
@@ -2364,16 +2359,13 @@ async def _verify_all_findings(self):
                         or ""
                     ).strip()
                     _basis = f"：{_method}" if _method else ""
-                    if burp_verified:
-                        vuln["ai_verdict"] = f"真实漏洞（Burp 重放确认{_basis}）"
-                    else:
-                        vuln["ai_verdict"] = f"真实漏洞（AI 交叉验证确认{_basis}）"
+                    vuln["ai_verdict"] = f"真实漏洞（AI 交叉验证确认{_basis}）"
                     logger.info(
                         "   ✅ 确认结论已写回 finding: %s (参数: %s)",
                         vuln.get("type", "未知"),
                         vuln.get("parameter", ""),
                     )
-            return ai_result, burp_verified
+            return ai_result
     # A 方案步骤2/3: 断言前置——组装证据包、并发 probe，客观信号落回 finding。
     # 必须在 batch 分组（下方 _verify_cross_batch 调用）之前执行，否则 batch prompt 吃不到。
     if settings.verify_evidence_pack or settings.verify_probe_before_ai:
@@ -2552,9 +2544,9 @@ async def _verify_all_findings(self):
                 if isinstance(outcome, asyncio.CancelledError):
                     raise outcome
                 raise outcome
-            ai_result, burp_verified = outcome
+            ai_result = outcome
             ai_confirmed = ai_result.get("confirmed", False)
-            if ai_confirmed or burp_verified:
+            if ai_confirmed:
                 # 安全验证（仅对比响应，不提取数据）
                 _differential_demoted = False
                 try:
@@ -2590,13 +2582,12 @@ async def _verify_all_findings(self):
                             # 2026-10-17 修（T5，报告计数/日志可信度）：差分降级 = **未确证** ⇒
                             # 等级/置信度必须在**落库前**一次定死（本分支随后 continue，不再落到下方
                             # 通用「确认即置高」块，那个 _differential_demoted 分支自此只剩异常兜底
-                            # 可达）；votes / burp_verified 同口径带全 ⇒ 落库内容与修复前**逐字一致**
+                            # 可达）；votes 同口径带全 ⇒ 落库内容与修复前**逐字一致**
                             # （修复前两次 _add_finding 用的是同一个 dict，最终状态相同），差别只在
                             # 落库次数 / verified_count / 日志（这次要修的就是后者）。
                             vuln["severity"] = "Medium"
                             vuln["confidence"] = "中（差分级疑似，待人工复核）"
                             vuln["votes"] = ai_result.get("votes", [])
-                            vuln["burp_verified"] = burp_verified
                             self._add_finding(_downgrade_unconfirmed_verdict(vuln))
                             ledger_emit("landed", task_id=None, kind="verify",
                                         verdict="differential_demoted", **_verify_ledger_fields(vuln))
@@ -2640,13 +2631,11 @@ async def _verify_all_findings(self):
                     vuln["severity"] = ai_result.get("severity", "High") if ai_confirmed else "High"
                     vuln["confidence"] = "高"
                 vuln["votes"] = ai_result.get("votes", [])
-                vuln["burp_verified"] = burp_verified
                 self._add_finding(_downgrade_unconfirmed_verdict(vuln))
-                # L3 账本：模型投票/技术验证/Burp 重放任一背书 ⇒ 验证通过
+                # L3 账本：模型投票/技术验证任一背书 ⇒ 验证通过
                 # （emit 永不 raise，零控制流影响）
                 ledger_emit("verify_passed", task_id=None,
-                            detail={"confirmed": bool(ai_confirmed),
-                                    "burp_verified": bool(burp_verified)},
+                            detail={"confirmed": bool(ai_confirmed)},
                             **_verify_ledger_fields(vuln))
                 ledger_emit("landed", task_id=None, kind="verify",
                             verdict="ai_confirmed", **_verify_ledger_fields(vuln))
@@ -3163,10 +3152,6 @@ async def _poll_collaborator_callback(self, expected_scan_id: Optional[str] = No
     if not self._collaborator_domain:
         return False
     try:
-        if self.burp_available:
-            result = await self.burp.collaborator("check")
-            if result and result.get("results"):
-                return result.get("results")[0]
         interactions = await get_interactsh_poll(self._collaborator_domain, timeout=5)
         if not interactions:
             return False
@@ -3183,87 +3168,6 @@ async def _poll_collaborator_callback(self, expected_scan_id: Optional[str] = No
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.debug(f"Collaborator 鍥炶繛杞失败: {e}")
         return False
-async def _verify_with_burp_repeater(self, vuln: Dict) -> Dict:
-    """Burp 重放对比验证（Repeater 思路自动化）：基线 vs 载荷的响应差异判定。
-
-    只作为 Critical/High finding 的**附加**确认（调用方把 burp_verified 当加分项，
-    本函数返回 False 不会降低原有判定）。流程：
-      1. 基线：优先取 Burp 历史里该 URL 的真实响应；历史没有 → 直连请求一次。
-      2. 重放：用 build_attack_url 注入 finding 自带的 payload 发起攻击请求。
-      3. 判定（任一命中即确认）：
-         - 载荷回显：attack body 含 payload 而 baseline body 不含（payload>=4 字符）；
-         - 状态突变：attack >=500 而 baseline <500（报错型注入特征）。
-    任何异常都不上抛（绝不影响验证主流程）。
-    """
-    try:
-        if not getattr(self, "burp_available", False):
-            return {"confirmed": False, "reason": "burp_unavailable"}
-        url = str(vuln.get("url", "") or "").strip()
-        param = str(vuln.get("parameter") or vuln.get("param") or "").strip()
-        payload = str(vuln.get("payload", "") or "").strip()
-        if not url:
-            return {"confirmed": False, "reason": "no_url"}
-        if not param or not payload:
-            return {"confirmed": False, "reason": "insufficient_param_payload"}
-
-        from vulnclaw.core.utils import async_get, build_attack_url
-
-        # 1) 基线：优先 Burp 历史（真实用户视角的响应）
-        base_status = None
-        base_body = ""
-        client = getattr(self, "burp_client", None)
-        if client is not None:
-            try:
-                history = await client.get_history_since(0, limit=50)
-                url_root = url.split("?")[0]
-                for ev in history or []:
-                    if str(ev.get("url", "") or "").split("?")[0] == url_root:
-                        base_status = ev.get("status")
-                        base_body = str(ev.get("body", "") or "")[:20000]
-                        break
-            except Exception as _he:  # noqa: BLE001
-                logger.debug(f"[BurpReplay] 历史基线获取失败，改用直连基线: {_he}")
-        if base_status is None:
-            try:
-                s, text, _h = await async_get(url, session=self.session, timeout=15, no_retry=True)
-                base_status, base_body = s, str(text or "")[:20000]
-            except Exception as _be:  # noqa: BLE001
-                logger.debug(f"[BurpReplay] 直连基线失败（基线未知）: {_be}")
-
-        # 2) 重放攻击请求（no_retry：攻击请求不吃退避，复用 SQLi 快失败经验）
-        attack_url = build_attack_url(url, param, payload)
-        a_status, a_text, _ah = await async_get(
-            attack_url, session=self.session, timeout=15, no_retry=True
-        )
-        a_body = str(a_text or "")[:20000]
-
-        # 3) 差异判定
-        confirmed = False
-        signals = []
-        low = payload.lower()
-        if len(payload) >= 4 and (low in a_body.lower()) and (low not in base_body.lower()):
-            confirmed = True
-            signals.append("payload_reflected")
-        if base_status is not None and a_status and a_status >= 500 and base_status < 500:
-            confirmed = True
-            signals.append("status_shift_5xx")
-
-        result = {
-            "confirmed": confirmed,
-            "verification_method": "burp_replay_diff",
-            "baseline_status": base_status,
-            "attack_status": a_status,
-            "signals": signals,
-        }
-        if confirmed:
-            logger.info(
-                f"   🔁 [BurpReplay] 重放确认: {vuln.get('type', '?')} "
-                f"(signals={signals}, base={base_status}, attack={a_status})"
-            )
-        return result
-    except Exception as exc:  # noqa: BLE001
-        logger.debug(f"[BurpReplay] 重放验证异常（按未确认处理）: {exc}")
-        return {"confirmed": False, "reason": f"error: {exc}"}
 # ============================================================
 # C9 / C10: AI 后处理 —— LLM-as-Judge 去重 + 幻觉抑制
 # 这两个能力此前只有 settings 开关（llm_as_judge_dedup /
@@ -3383,7 +3287,7 @@ def _apply_final_review_gate(self) -> None:
     降为 Info 并列入报告 pending_review 桶（保留 original_severity / type / evidence 可追溯）。
     规则可解释：doubted = ai_verdict 含存疑标记，或 verdict==suspicious 且 ai_verdict 非"真实漏洞"
     （即 verify 未背书，包括引擎裸模板/空值/预算跳过）。真漏洞经 verify 背书为"真实漏洞"或
-    带实锤字段（cross_confirmed / burp_verified / exploited / oob_confirmed）一律不动。
+    带实锤字段（cross_confirmed / exploited / oob_confirmed）一律不动。
     开关：settings.final_review_gate（默认 True）。幂等。
     """
     try:
@@ -3392,7 +3296,6 @@ def _apply_final_review_gate(self) -> None:
         _doubt_markers = ("待人工复核", "低优先级", "非漏洞", "预算已满",
                           "未确认", "无回显/无响应证据", "响应异常", "LLM 降级", "LLM降级")
         _hard_proof = ("cross_confirmed", "cross_tool_confirmed",
-                       "burp_verified", "burp_confirmed",
                        "exploited", "oob_confirmed", "oob_callback")
         downgraded = 0
         for f in self.findings:
@@ -3480,4 +3383,4 @@ def _apply_final_review_gate(self) -> None:
         pass
 
 
-__all__ = ['_severity_verify_plan', '_verify_cross_batch', '_should_upgrade_low_info', '_llm_degraded', '_ai_call_failure_calls', '_ai_call_failure_streak', '_ai_call_fail_streak_limit_degraded', '_note_ai_call_result', '_ai_degrade_exit', '_local_rule_verify', '_verify_all_findings', '_verify_candidate_families', '_verify_cross', '_poll_collaborator_callback', '_verify_with_burp_repeater', 'llm_judge_dedup', 'hallucination_suppress', '_run_verify_block', '_apply_final_review_gate']
+__all__ = ['_severity_verify_plan', '_verify_cross_batch', '_should_upgrade_low_info', '_llm_degraded', '_ai_call_failure_calls', '_ai_call_failure_streak', '_ai_call_fail_streak_limit_degraded', '_note_ai_call_result', '_ai_degrade_exit', '_local_rule_verify', '_verify_all_findings', '_verify_candidate_families', '_verify_cross', '_poll_collaborator_callback', 'llm_judge_dedup', 'hallucination_suppress', '_run_verify_block', '_apply_final_review_gate']

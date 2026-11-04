@@ -311,7 +311,7 @@ async def test_d_normal_detection_still_produces_type_string(monkeypatch):
 @pytest.mark.asyncio
 async def test_d2_type_strings_unchanged_across_engines(monkeypatch):
     """(d) 三个引擎的 type 前缀口径不变（下游对账依赖这些字符串）。"""
-    h = _Harness(cost=0.0).install(monkeypatch)
+    _Harness(cost=0.0).install(monkeypatch)
     monkeypatch.setattr(settings, "sqli_fast_fail", False)
 
     sqli = await asyncio.wait_for(

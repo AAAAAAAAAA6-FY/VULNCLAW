@@ -332,8 +332,6 @@ class Settings(BaseSettings):
     ai_batch_size: int = Field(5, alias="AI_BATCH_SIZE")                         # AI 批处理大小（BatchProcessor 原 5）
     subprocess_timeout: int = Field(60, alias="SUBPROCESS_TIMEOUT")  # 2026-09-21: 30→60              # 外部工具子进程超时（原 30）
     chain_flush_timeout: int = Field(900, alias="CHAIN_FLUSH_TIMEOUT")           # 流式落盘最终冲刷超时（原 900）
-    oob_domain_timeout: int = Field(20, alias="OOB_DOMAIN_TIMEOUT")              # OOB 域名申请超时（原 20）
-    oob_poll_timeout: int = Field(10, alias="OOB_POLL_TIMEOUT")                  # OOB 轮询超时（原 10）
     # HTTP/2 客户端（httpx）超时/连接池——原硬编码 15/30/30，外置便于受限目标调优
     http_connect_timeout: int = Field(15, alias="HTTP_CONNECT_TIMEOUT")
     http_write_timeout: int = Field(30, alias="HTTP_WRITE_TIMEOUT")
@@ -437,38 +435,6 @@ class Settings(BaseSettings):
     # ========== A4: 上下文管理（分层/裁剪） ==========
     context_clip_max_chars: int = Field(1500, alias="CONTEXT_CLIP_MAX_CHARS")  # 工具原始输出裁剪阈值
 
-    # ========== Burp 配置 ==========
-    burp_api_url: str = Field("http://127.0.0.1:1337", alias="BURP_API_URL")
-    burp_api_key: str = Field("", alias="BURP_API_KEY")
-    # 扫描收尾「取消未完成的 Burp 扫描」开关（2026-09-19 新增）。
-    # 语义：scan_and_collect 只等 BURP wait_timeout 秒就转扩展桥收割，但 Burp 端的
-    #       crawl+audit 会在后台继续跑完整轮（现象：VULNCLAW 扫描已结束，Burp 仍在爬取）。
-    #       True = 收割完 issue 后调用 BurpClient.cancel_unfinished()，只取消**未到终态**的
-    #       scan；已到终态（completed/succeeded/…）与查不到状态的绝不取消。
-    # 风险：被取消的 scan 在 Burp GUI 显示 canceled，之后无法在 GUI 看到其完整审计结果
-    #       （已通过 REST/扩展桥收割的 issue 不受影响）。需保留旧行为时置 False。
-    burp_cancel_on_finish: bool = Field(True, alias="BURP_CANCEL_ON_FINISH")
-    # Burp 扫描等待窗口（秒，2026-09-21 新增，默认 60 = 原硬编码行为）。
-    # 背景（用户实证："总是有爬虫会中断"）：`scan_and_collect` 只等 60s 就转扩展桥收割，
-    # 而 Burp 的 crawl+audit 通常要几分钟~几十分钟 ⇒ **必然被放弃**，只有极小的任务能在
-    # 60s 内跑完（GUI 里表现为"4 号爬虫中断/3 号已完成"）。把它调大（如 180~300）可让平台
-    # 等到 Burp 任务自然终态并收割**完整** issue。代价：占 extras 阶段 900s 预算的一部分
-    # （`_run_burp_scan` 是并发子任务，不阻塞 extras 其它线，故影响有限）。
-    burp_wait_timeout_s: int = Field(60, alias="BURP_WAIT_TIMEOUT_S")
-    # 每轮提交给 Burp Scanner 的端点数上限（2026-09-19 从硬编码 `_BURP_MAX_SUBMIT=10` 提上来）。
-    # 为什么要可调：**部分 Burp 版本 REST 取消不可用**（实测 2026.7.3：`/scan/{id}/cancel`
-    # 及 pause/stop 六种组合全部 HTTP 500，桥也只有 ping/scan/status 三个路由、无取消通道）
-    # ⇒ 未跑完的 Burp 任务只能在 GUI 手动取消。想少留后台任务就把本值调小（代价=Burp 侧覆盖下降）。
-    burp_max_submit: int = Field(10, alias="BURP_MAX_SUBMIT")
-    # ===== 2026-09-21 Burp 能力最大化：两个**默认空（=零行为变化）**的可选旋钮 =====
-    # 具名扫描配置名（Burp GUI → 设置 → 扫描配置 里的名字）。传了就按该配置审计；
-    # 名字不存在会被 Burp 400 拒 ⇒ send_to_scanner 自动回退"只传 urls"重提一次，
-    # 所以本项**不可能**导致端点提交失败。留空 = 用 Burp GUI 的默认配置（最稳）。
-    burp_scan_configuration: str = Field("", alias="BURP_SCAN_CONFIGURATION")
-    # 显式 scope 规则（如 `https://www.pornbox.com/`）。留空 = Burp 只爬种子 URL 及其目录
-    # （对正在 429 限流的目标这是保守且正确的默认）；填了会让 Burp 在整个 scope 内自由爬取，
-    # 覆盖更广但请求量显著上升。
-    burp_scan_scope: str = Field("", alias="BURP_SCAN_SCOPE")
 
     # ========== 工具路径 ==========
     thirdparty_dir: str = Field(str(_PKG_ROOT_DIR / "thirdparty"), alias="THIRDPARTY_DIR")
@@ -875,7 +841,7 @@ class Settings(BaseSettings):
     runtime_keep_persistence: int = Field(3, alias="RUNTIME_KEEP_PERSISTENCE")  # persistence 冷文件保留个数
     runtime_keep_cookies: int = Field(4, alias="RUNTIME_KEEP_COOKIES")      # cookies 冷 jar 保留个数
     # **活文件保护窗口**：mtime 在新窗口内的文件一律不动 —— 运行中的轮次正在读写
-    # Burp 桥 / 当前轮 checkpoint DB / cookie jar / ffuf 缓存，误删会打断扫描。
+    # 当前轮 checkpoint DB / cookie jar / ffuf 缓存等运行时产物，误删会打断扫描。
     runtime_live_grace_s: int = Field(3600, alias="RUNTIME_LIVE_GRACE_S")
     # 目标 429 自适应档位（2026-09-21，AIMD）：乘性降（减半）+ 加性回升。
     # 地板默认 1.0：实测地面 0.5 QPS 会让一轮的请求量（~600-1200）在 attack 预算内跑不完；
@@ -883,10 +849,6 @@ class Settings(BaseSettings):
     target_429_qps_floor: float = Field(1.0, alias="TARGET_429_QPS_FLOOR")
     target_429_recover_s: int = Field(60, alias="TARGET_429_RECOVER_S")      # 无 429 多久后开始回升
     target_429_recover_step: float = Field(0.25, alias="TARGET_429_RECOVER_STEP")  # 每次回升比例
-    # Burp 桥历史 → 端点池（2026-09-20）：桥 JSONL 是本地流量金矿（实测一轮 14751 条），
-    # 原先只取 REST 的 100 条 history ⇒ 登录后 API 攻击面全丢。这里给读取上限与入池条数上限。
-    burp_bridge_history_limit: int = Field(2000, alias="BURP_BRIDGE_HISTORY_LIMIT")
-    burp_endpoint_cap: int = Field(1000, alias="BURP_ENDPOINT_CAP")  # 2026-09-21: 300→1000
     # recon 阶段预算**地板**（秒）。原为 orchestrator._recompute_phase_budget 内硬编码 480：
     # 单目标即用该值，多目标按 240×N 放大（封顶 1920s），不低于本值。
     # 2026-09-19 改为可配：公网生产目标实测**必然被截断**——recon 内层含 nuclei(默认 240s) +
@@ -983,9 +945,6 @@ class Settings(BaseSettings):
     nuclei_content_fold_probe: int = Field(16, alias="NUCLEI_CONTENT_FOLD_PROBE")  # nuclei 目标折叠探测上限
     negative_endpoints: str = Field("", alias="NEGATIVE_ENDPOINTS")          # 已知负样本端点（逗号分隔，如 /safe）；命中则落库前判误报丢弃
     max_test_params_per_endpoint: int = Field(0, alias="MAX_TEST_PARAMS_PER_ENDPOINT")  # 单端点测试参数数
-    max_burp_history: int = Field(0, alias="MAX_BURP_HISTORY")             # Burp 历史解析条数
-    # ↑ 2026-10-04：**未接线**（勿以为配了生效）。全仓精确引用 0 处；
-    #   Burp 历史读取走各自模块内的常量/参数，不读本项。
     max_subdomains: int = Field(0, alias="MAX_SUBDOMAINS")                  # 子域收集上限（0=不限制）
     # 子域资产级任务（2026-09-07）：让 recon 发现的子域进入引擎任务池，弥合大站"子域零消费"漏洞
     enable_subdomain_taskgen: bool = Field(True, alias="ENABLE_SUBDOMAIN_TASKGEN")
@@ -1022,7 +981,45 @@ class Settings(BaseSettings):
 
 
     # Nuclei 扫描参数（原硬编码）改为可调
-    nuclei_rate_limit: int = Field(5, alias="NUCLEI_RATE_LIMIT")                       # -rl
+    # 见 docs/records/incidents/2026-10-31-nuclei-rate-limit-starves-scan.md ——
+    # `-rl 5` 与「每端点约 1 万次请求」在物理上不可兼容：单端点 critical,high
+    # 命中 4252 个模板 ⇒ 10205 次请求；实测 RPS 恒在 6~7（被 `-rl` 卡死），
+    # 走完全量需 ~25 分钟 > 任何超时上限 ⇒ 204 条 "Timeout after 120s" 的真因
+    # 不是模板加载慢、也不是网速，是**限流值把扫描饿死**。
+    # 150 = nuclei 上游默认值（projectdiscovery 官方默认 -rl 150）。
+    nuclei_rate_limit: int = Field(150, alias="NUCLEI_RATE_LIMIT")                     # -rl
+    # 实测（同一端点、-severity critical,high、-rl 150）：并发 25 ⇒ RPS 38（288s）；
+    # 并发 50 ⇒ RPS 47（218s）；并发 150 + -rl 300 ⇒ RPS 95（109s）。
+    # ⇒ 除限流外，**并发才是第二道瓶颈**；原代码从不传 `-c`，只能吃 nuclei 默认 25。
+    nuclei_concurrency: int = Field(100, alias="NUCLEI_CONCURRENCY")                   # -c
+    # 2026-10-31：nuclei 模板库按协议子目录分挂，原来**8 个全挂**。对 http(s) 目标
+    # 无关协议的模板会空转到超时，把整轮 RPS 从 206 压到 26（实测，端点不变）。
+    # 现按目标 scheme 自动选（http 恒选；https 加 ssl；裸主机名加 dns/network）；
+    # 需要 file/cloud/headless/javascript 等特殊协议时用本项显式追加（逗号分隔）。
+    # 见 docs/records/incidents/2026-10-31-nuclei-protocol-dirs-collapse-rps.md。
+    nuclei_extra_protocol_dirs: str = Field("", alias="NUCLEI_EXTRA_PROTOCOL_DIRS")
+    # 见 docs/records/incidents/2026-11-01-nuclei-cves-subdir-dominates-runtime.md ——
+    # `http/cves` 一个子目录独占 4320 条模板，是整轮耗时的全部来源。同一端点
+    # （-severity critical,high / -nmhe / -rl 150 / -c 100 / percent=100）实测：
+    #   http 全 17 子目录（含 cves）        ⇒ 398.7s（平台路径实测，超 120s cap 三倍）
+    #   http/cves 单独（critical,high）     ⇒ 362.9s / 6726 请求
+    #   http/cves 单独（critical）          ⇒  33.4s / 3218 请求
+    #   http 其余 16 子目录（critical,high）⇒  17.7s / 3532 请求
+    # ⇒ 默认把 cves 从同步路径移出（保留全部非 CVE 的 critical+high），
+    # CVE 走 `-id` 定向复扫（recon 已知组件/版本时精确命中，见 template_ids 通道）；
+    # 需要裸扫全量 CVE 模板时置 True，并自行放宽 NUCLEI_COMMUNITY_TIMEOUT_CAP。
+    nuclei_include_cve_templates: bool = Field(
+        False, alias="NUCLEI_INCLUDE_CVE_TEMPLATES"
+    )
+    # 见 docs/records/incidents/2026-11-01-nuclei-max-host-error-aborts-scan.md ——
+    # nuclei 默认 `-mhe 30`：同一主机累计 30 个请求错误后**整台主机被跳过**，
+    # 进程仍以 exit 0 正常退出、`-o` 为空 ⇒ 平台把它当成"扫完无发现"，实际只跑了
+    # 4%~5% 的模板。实测同一端点（critical,high / 4252 模板 / 10205 请求）：
+    #   默认 -mhe 30 ⇒ 3.1s，percent=4，requests=440（静默丢 95% 覆盖）
+    #   -mhe 5000    ⇒ 3.1s，percent=4（阈值抬到 5000 也不够，靶场错误就上万）
+    #   -nmhe        ⇒ 51.4s，percent=100，requests=10250，RPS 208
+    # 故默认强制 -nmhe；确需 nuclei 自带主机熔断时置 False。
+    nuclei_disable_max_host_error: bool = Field(True, alias="NUCLEI_DISABLE_MAX_HOST_ERROR")
     nuclei_retries: int = Field(1, alias="NUCLEI_RETRIES")                             # -retries
     nuclei_per_host_timeout: int = Field(120, alias="NUCLEI_PER_HOST_TIMEOUT")         # -timeout
     # 2026-09-19 新增：多目标批量扫描。nuclei 每次启动都要加载 2.7 万模板的元数据（Windows 上
@@ -1041,7 +1038,7 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def _apply_profile(self):
         # ⚠️ 2026-10-07：本函数属于 **SCAN_PROFILE 轴（strong/safe/aggressive）**，
-        # 与 CLI `--profile` 预算档（fast/standard/deep/low-noise/oob/api/budget/burp-led，
+        # 与 CLI `--profile` 预算档（fast/standard/deep/low-noise/oob/api/budget，
         # 见 core/scan_profiles.py::PROFILES）**是两条同名不同物的轴**。
         # ⇒ **`--profile safe` 不存在**（曾两次让人绕路）：本处的 "safe" 只能通过 env
         #    `SCAN_PROFILE=safe` 达成。同名导致长期混淆，引用档位时务必先确认是哪条轴。
@@ -1068,7 +1065,6 @@ class Settings(BaseSettings):
             self.max_engines_per_param = 3
             self.crawl_bundle_max_engines = 4
             self.max_test_params_per_endpoint = 5
-            self.max_burp_history = 50
             self.max_total_tasks = 200  # safe 模式更保守（控制任务膨胀）
             self.coverage_fallback_max = 8  # safe 档兜底更保守：只补最缺的少数引擎
             self.max_subdomains = 50
@@ -1077,7 +1073,7 @@ class Settings(BaseSettings):
             #
             # 背景：`_apply_profile` 此前只调「上限类」参数（max_*），
             # ⇒ 单次任务若把ENABLE_PORT_SCAN / ENABLE_SUBDOMAIN_ENUM 在 .env 里
-            # 设成 false（2026-09-24 burp-led 那次就是这么做的），
+            # 设成 false（历史上为压预算这么做过），
             #    **safe 档也救不回来** —— 端口扫描/子域名枚举直接整条 lane 消失，
             #    报告上却看不出任何差别（✅ 型静默失能）。
             #
@@ -1669,6 +1665,23 @@ class Settings(BaseSettings):
     #   钉住默认为 False；`...::test_auto_off_chains_go_to_pending_review_not_findings`
     #   钉住 auto=False 时链**必须**出现在 `_pending_review` 台账。
     chain_planner_auto_report: bool = Field(False, alias="CHAIN_PLANNER_AUTO_REPORT")   # 干跑闭合后是否直接入账（默认 False：干跑是谓词回放，不是证据）
+    # 2026-10-27 新增：链**真执行**开关。`chain_verifier.execute_chain` 此前零生产调用点
+    # （只被 planning/__init__.py 再导出）⇒ 真执行通路从未跑过。
+    # 三重闸（缺一不可，任一不过即不执行）：
+    #   ① 链必须 pre/post 闭合（chain_verifier.verify_chain）
+    #   ② 本开关必须为 True（**默认 False** ⇒ 行为与接线前逐字一致）
+    #   ③ danger_guard.require_approval("exploit_chain") 必须放行（默认 deny，
+    #      需 --dangerous；合规模式硬上限一律拒绝）
+    # 真执行产出的观测仍须经 `core/chain_proof` 裁决：**只有 proven 才入报告**，
+    # inconclusive/disproven 一律走待复核台账 —— 执行过 ≠ 证明成立。
+    chain_planner_allow_real: bool = Field(False, alias="CHAIN_PLANNER_ALLOW_REAL")
+    # 2026-10-28：假设台账（core/hypothesis.py，"福尔摩斯"推理层）接线开关。
+    # **默认 False** ⇒ IDOR 四腿判定仍以 `idor_four_leg.evaluate_four_legs` 为唯一权威，
+    # 行为与接线前逐字一致。打开后只是在四腿结论上**附加**一份可重放的假设评估
+    # （新增 `hypothesis` 键），**不**改变 `reportable` 的取值来源。
+    # 为什么默认关：台账是新代码，先让它作为**并行影子**跑一段，
+    # 观察它与既有判定是否一致（分歧要能看见），再谈接管。
+    hypothesis_ledger_enabled: bool = Field(False, alias="HYPOTHESIS_LEDGER_ENABLED")
     # ---- Playwright 自动登录选择器（core/auth/auto_login.py；env 可覆盖，默认硬编码兜底）----
     # 三级优先级：函数显式参数 > 此处 env 配置 > 硬编码默认值（见 auto_login.py）。
     # 此前这 4 个名字仅在 auto_login.py 被 getattr(_st, ...) 读取却无 Field 声明，
@@ -1696,6 +1709,13 @@ class Settings(BaseSettings):
     # ---- 引擎/工具预算 ----
     engine_cache_max_size: int = Field(100, alias="ENGINE_CACHE_MAX_SIZE")
     nuclei_community_max_fail: int = Field(3, alias="NUCLEI_COMMUNITY_MAX_FAIL")
+    # 单端点安全阀（调用点可调低、不可调高；治目 timeout_s=599 才是上限）。
+    # WHY 仍留 120 而不是直接对齐治目 599：cves 子目录剔除前，nuclei 光同步路径就要
+    # 398.7s（http/cves 4320 条独占 91% 时间），120s 是硬需求下的取舍。
+    # 2026-11-01 修完 cves 拆分后实测平台路径 18.6s（nuclei_platform_probe4.txt），
+    # 120s 已从「压制治目」变成「够用的安全阀」——见
+    # docs/records/incidents/2026-11-01-nuclei-cves-subdir-dominates-runtime.md。
+    # 真正吃慢目标的防线是下面的 nuclei_community_max_fail 熔断，不是这个数字。
     nuclei_community_timeout_cap: int = Field(120, alias="NUCLEI_COMMUNITY_TIMEOUT_CAP")
     stored_tracker_max_consumers: int = Field(6, alias="STORED_TRACKER_MAX_CONSUMERS")
     stored_tracker_crawl_timeout: float = Field(25.0, alias="STORED_TRACKER_CRAWL_TIMEOUT")
@@ -1847,7 +1867,7 @@ class Settings(BaseSettings):
     # 读请求→出假设→单变量差分实验；fail-closed（匿名与登录态同内容=公开资源=非洞）
     veteran_lane: bool = Field(True, alias="VETERAN_LANE")
     veteran_max_cards: int = Field(30, alias="VETERAN_MAX_CARDS")
-    # 覆盖扫描模式自带墙钟（秒；0=不覆盖）。背景：burp-led 1800s 把 scan 阶段压到
+    # 覆盖扫描模式自带墙钟（秒；0=不覆盖）。背景：历史上某档 1800s 把 scan 阶段压到
     # 1213s，实测 9 个已排队任务被"预算耗尽直接判败出队"（2026-09-24 13:07）。
     profile_scan_timeout_override: int = Field(0, alias="PROFILE_SCAN_TIMEOUT_S")
 
@@ -1891,7 +1911,6 @@ class Settings(BaseSettings):
     logic_leak_max_attempts: int = Field(5, alias="LOGIC_LEAK_MAX_ATTEMPTS")
     scan_max_retries: int = Field(3, alias="SCAN_MAX_RETRIES")
     sqlmap_poll_max: int = Field(24, alias="SQLMAP_POLL_MAX")
-    burp_poll_interval_s: int = Field(10, alias="BURP_POLL_INTERVAL_S")
     recon_retry_backoff_base_s: int = Field(2, alias="RECON_RETRY_BACKOFF_BASE_S")
     alerting_max_retries: int = Field(3, alias="ALERTING_MAX_RETRIES")
 

@@ -1,0 +1,171 @@
+{
+  "schema": "vulnclaw.evidence_rules/1",
+  "saved_at": 1793597666.44639,
+  "meta": {
+    "layer": "bundled_seed",
+    "description": "随代码入库的种子规则库（src/vulnclaw/core/data/）。运行时 overlay：_runtime_cache/rules/evidence_rules.json（同 id 优先）。",
+    "updated": "2026-11-02 判定核心改造：EvidenceRule 增 required_kinds/evidence_predicate；xss.echo_payload.v1 收紧（2026-11-01 CDN 边缘错误页误报事故，见 docs/records/incidents/）。"
+  },
+  "rules": [
+    {
+      "rule_id": "xss.dom_sink_static.v1",
+      "vuln_type_key": "xss",
+      "name": "DOM XSS 静态 sink 命中",
+      "pattern": "检测到\\s*DOM\\s*XSS\\s*特征",
+      "scope_fields": [
+        "evidence"
+      ],
+      "required_kinds": [],
+      "negate": false,
+      "status": "verified",
+      "source": "R28/R31 实测：/dom-xss 端点，sink 正则命中 innerHTML=",
+      "source_scope": "local_lab",
+      "origin": "human",
+      "evidence_predicate": "",
+      "severity_hint": "Medium",
+      "created_at": 0.0,
+      "verified_at": 0.0,
+      "notes": "为什么算硬证据：页面前端 JS 存在危险 sink 且与输入流有组合迹象，这可由响应体静态复算（抓一次页面 + 跑同一条正则即得同样结论），不依赖浏览器验证。但**不等于可利用**：需人工确认 sink 是否真被外部输入触达，故 severity 封顶 Medium。"
+    },
+    {
+      "rule_id": "xss.echo_payload.v1",
+      "vuln_type_key": "xss",
+      "name": "payload 原样回显",
+      "pattern": "(<script|onerror\\s*=|onload\\s*=|javascript:)",
+      "scope_fields": [
+        "evidence",
+        "response_snippet"
+      ],
+      "required_kinds": [
+        "reflected_input",
+        "response_body"
+      ],
+      "negate": false,
+      "status": "verified",
+      "source": "通用判据（非本靶场特有）：反射型 XSS 的经典证据形态",
+      "source_scope": "external",
+      "origin": "human",
+      "evidence_predicate": "not_edge_origin",
+      "severity_hint": "High",
+      "created_at": 0.0,
+      "verified_at": 0.0,
+      "notes": "为什么算硬证据：注入的 payload 原样出现在应用产生的响应体中，是反射存在的直接观测。但**仅回显不等于可执行**——需结合 Content-Type 与上下文（HTML/属性/脚本）判断。本条只证明'反射'，不单独证明'可执行'。2026-11-02 收紧：required_kinds 限定反射/响应体形态；predicate=not_edge_origin 拦截 CDN/边缘错误页回显（2026-11-01 事故：Cloudflare 边缘错误页回显注入 Host 被误判为应用反射）——origin 声明为非 application 时不命中，无 origin 信息放行不误杀旧路径。"
+    },
+    {
+      "rule_id": "sqli.db_error_leak.v1",
+      "vuln_type_key": "sqli",
+      "name": "数据库报错泄漏",
+      "pattern": "(SQL\\s*syntax|You have an error in your SQL|ORA-\\d{5}|SQLSTATE\\[|unclosed quotation)",
+      "scope_fields": [
+        "evidence"
+      ],
+      "required_kinds": [],
+      "negate": false,
+      "status": "verified",
+      "source": "通用判据：报错型 SQL 注入的经典指纹",
+      "source_scope": "external",
+      "origin": "human",
+      "evidence_predicate": "",
+      "severity_hint": "High",
+      "created_at": 0.0,
+      "verified_at": 0.0,
+      "notes": "为什么算硬证据：数据库引擎把语法错误返回到 HTTP 响应，证明输入确实进入了 SQL 解析器。这是行为观测，不是名单匹配。"
+    },
+    {
+      "rule_id": "sqli.boolean_divergence.v1",
+      "vuln_type_key": "sqli",
+      "name": "布尔差分成立",
+      "pattern": "(布尔盲注|boolean.*diverge|骨架\\s*A/B)",
+      "scope_fields": [
+        "evidence"
+      ],
+      "required_kinds": [],
+      "negate": false,
+      "status": "verified",
+      "source": "通用判据：真/假条件导致响应系统性差异",
+      "source_scope": "external",
+      "origin": "human",
+      "evidence_predicate": "",
+      "severity_hint": "High",
+      "created_at": 0.0,
+      "verified_at": 0.0,
+      "notes": "为什么算硬证据：同参数下 A/B 两条件产生可重复的响应差异，且差异在多次重复中稳定，排除随机波动。这是关系判据，无固定 payload 签名。"
+    },
+    {
+      "rule_id": "ssrf.oob_callback.v1",
+      "vuln_type_key": "ssrf",
+      "name": "带外回调实锤",
+      "pattern": "(OOB|带外|interactsh|回环.*回调|callback.*received)",
+      "scope_fields": [
+        "evidence"
+      ],
+      "required_kinds": [],
+      "negate": false,
+      "status": "verified",
+      "source": "R26/R28/R31 实测：本地 OOB 回环通道",
+      "source_scope": "local_lab",
+      "origin": "human",
+      "evidence_predicate": "",
+      "severity_hint": "Critical",
+      "created_at": 0.0,
+      "verified_at": 0.0,
+      "notes": "为什么算硬证据：目标服务器主动向受控地址发起请求，这是**不可伪造的行为观测**——只有服务端真执行了请求才会收到回调。注意去重键必须落在端点级而非主机级（见 MEMORY 铁律）。"
+    },
+    {
+      "rule_id": "ssrf.metadata_reach.v1",
+      "vuln_type_key": "ssrf",
+      "name": "云元数据可达",
+      "pattern": "(169\\.254\\.169\\.254|metadata/v1|iam/security-credentials)",
+      "scope_fields": [
+        "evidence"
+      ],
+      "required_kinds": [],
+      "negate": false,
+      "status": "verified",
+      "source": "通用判据：云环境 SSRF 的高价值目标",
+      "source_scope": "external",
+      "origin": "human",
+      "evidence_predicate": "",
+      "severity_hint": "Critical",
+      "created_at": 0.0,
+      "verified_at": 0.0,
+      "notes": "为什么算硬证据：响应中出现云元数据服务的特征内容，证明请求确实抵达链路本地地址。仅在响应体比对可复算。"
+    },
+    {
+      "rule_id": "cmdi.no_sample.v1",
+      "vuln_type_key": "cmdi",
+      "name": "no sample",
+      "pattern": "uid=",
+      "scope_fields": [
+        "evidence"
+      ],
+      "negate": false,
+      "status": "proposed",
+      "source": "",
+      "source_scope": "local_lab",
+      "origin": "ai_proposed",
+      "severity_hint": "",
+      "created_at": 1792795804.4591131,
+      "verified_at": 0.0,
+      "notes": "降级为 proposed：no_samples"
+    },
+    {
+      "rule_id": "cmdi.echo_uid.v1",
+      "vuln_type_key": "cmdi",
+      "name": "命令执行回显 uid=",
+      "pattern": "uid=\\d+\\(",
+      "scope_fields": [
+        "evidence"
+      ],
+      "negate": false,
+      "status": "verified",
+      "source": "AI 提议（模拟）：从证据文本反推出可复算判据",
+      "source_scope": "local_lab",
+      "origin": "ai_proposed",
+      "severity_hint": "Critical",
+      "created_at": 1792795804.460579,
+      "verified_at": 1792795804.4607267,
+      "notes": ""
+    }
+  ]
+}

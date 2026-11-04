@@ -178,7 +178,7 @@ class SequenceChainEngine(BaseEngine):
         finding = {
             "url": url,
             "type": "race_condition",
-            "severity": "high" if strong else "medium",
+            "severity": "High" if strong else "Medium",
             "title": "并发竞态：非幂等业务动作被重复成功执行",
             "description": (
                 f"对 {url} 并发 {conc} 次 {method} 请求，其中 {len(successes)} 次被业务"
@@ -358,7 +358,7 @@ class SequenceChainEngine(BaseEngine):
         finding = {
             "url": last_url,
             "type": "sequence_chain",
-            "severity": "medium",
+            "severity": "Medium",
             "title": "多步序列业务链可达（Sequence Chain）",
             "description": (
                 f"按 {len(steps)} 步业务链依次请求可达末步并满足业务成功判据（HTTP {st}），"

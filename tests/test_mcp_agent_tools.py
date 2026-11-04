@@ -399,13 +399,35 @@ LEGACY_TOOL_NAMES = (
     "scan.danger_guard_status", "browser.explore", "verify.gateway",
     "exploit.verify", "code.audit", "scan.deep", "scan.deep_remote",
     "intel.lookup", "engine.list", "engine.run", "report.get",
-    "burp.scan", "burp.intruder", "finding.review",
+    "finding.review",
 )
 
 
 class TestToolTable:
     def test_tools_list_21(self, handler):
-        assert len(handler._tools) == 21, "19 既有 + http.probe + hypothesis.create"
+        """工具总数必须与「实际提供的能力」一致 —— 不是钉死一个数字。
+
+        2026-10-27 更新：原断言 `== 21`（19 既有 + http.probe + hypothesis.create）。
+        Burp 融合移除后，`burp.intruder` / `burp.scan` 两个工具已从工具表删除
+        （实测 diff：HEAD 有、当前无），实际总数 = **19**。
+
+        这里刻意**不**再写死数字，而是断言「基线 + 两个原语」这个**构成**：
+        既保住"不得无故丢工具"的防护，又不会因为能力增删而假红。
+        """
+        base = len(LEGACY_TOOL_NAMES)
+        expected = base + 2  # + http.probe + hypothesis.create
+        assert len(handler._tools) == expected, (
+            f"工具总数 {len(handler._tools)} != 基线 {base} + 2 个原语 = {expected}"
+            "（若确有增删，请同步更新 LEGACY_TOOL_NAMES）")
+        assert "http.probe" in handler._tools
+        assert "hypothesis.create" in handler._tools
+
+    def test_burp_tools_are_gone(self, handler):
+        """Burp 融合已移除 ⇒ 不得再暴露 burp.* 工具（避免卖不存在的能力）。"""
+        burp_tools = [k for k in handler._tools if k.startswith("burp.")]
+        assert not burp_tools, (
+            f"工具表仍暴露 {burp_tools}，但 Burp 融合已移除、"
+            f"ai/burp.py 已删除 ⇒ 这些工具调用必然失败")
 
     def test_legacy_tools_untouched(self, handler):
         for name in LEGACY_TOOL_NAMES:

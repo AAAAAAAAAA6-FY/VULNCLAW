@@ -73,10 +73,6 @@ r"""docs/reports/ 生成物新鲜度守卫（候选缺陷 J，2026-10-09）。
 """
 from __future__ import annotations
 
-import contextlib
-import importlib
-import io
-import logging
 import pathlib
 import subprocess
 import sys
@@ -148,12 +144,16 @@ _REPRODUCIBLE = (
     # MCP 清单的 .json 由同一脚本的 --json-out 参数写出（export_mcp_manifest.py:796），
     # 不走模块级 OUT ⇒ 用 argv 传 {tmp} 重定向。校验"生成物新鲜度"时同时产 md+json，
     # 多写一份 md 到默认位置是无害的（内容与入库版一致，被 md 那条守卫各自比对）。
+    # 2026-10-26 修 regen 命令：此前写成 --json-out _runtime_cache/mcp_manifest.json，
+    # 但**入库文件是 docs/reports/MCP_TOOL_EXPORT.json** ⇒ 按提示执行会把新清单写进
+    # gitignore 目录，入库那份永远不更新 ⇒ 本守卫**恒红**且修复提示自相矛盾
+    # （实测踩到：按提示跑完 3 次守卫仍红）。regen 必须指向入库路径。
     {
         "name": "MCP_TOOL_EXPORT.json",
         "module": "export_mcp_manifest",
         "out_global": None,
         "argv": ["--json-out", "{tmp}"],
-        "regen": "python scripts/export_mcp_manifest.py --json-out _runtime_cache/mcp_manifest.json",
+        "regen": "python scripts/export_mcp_manifest.py --json-out docs/reports/MCP_TOOL_EXPORT.json",
     },
 )
 
@@ -259,35 +259,80 @@ def _first_diff(want: str, got: str, limit: int = 6) -> str:
     return "\n".join(lines)
 
 
-def _run_generator(spec: dict, dst: pathlib.Path) -> None:
-    """在进程内驱动生成器，把输出重定向到 `dst`（不碰仓库）。"""
+#: 单个生成器的硬上限（秒）。
+#:
+#: 实测（2026-11-03 全量计时）：最慢的**单个**生成器是 `fixture_health_check` ≈46s；
+#: 整条 `test_reproducible_reports_match_their_generator` 因为要串行跑 7 个生成器，
+#: call 68.5s / wall 71.9s，产物失配时还会再枚举一遍 ⇒ 最坏 ≈137s。
+#: 所以这一层按**单个**生成器定预算（46s × 2.6 ≈ 120s），整条用例的总预算由
+#: pyproject 的全局 `timeout = 180` 兜（137 < 180，不误伤）。
+_GENERATOR_TIMEOUT = 120.0
+
+
+# 子进程 bootstrap：在**独立解释器**里驱动生成器。
+#
+# 为什么不 importlib 在 pytest 进程内跑 `mod.main()`（2026-11-03 事故）：
+# v18 全量在 `test_reproducible_reports_match_their_generator` 上**永久阻塞**
+# —— 日志停在 06:43:12、CPU 不再增长、tmpdir 的最后一条是 this test，之后 5 小时
+# 无任何写入。根因是同步调用在 pytest 进程内执行：生成器一旦阻塞（等 stdin / 等
+# 子进程 / 死循环），pytest 既拿不到控制权也没有任何上限，只能人工 kill 会话。
+# 隔离到子进程后同时解决三件事：
+#   ① 超时可中断 —— 失败信息直接点出是哪个生成器；
+#   ② 生成器崩溃不会带走 pytest；
+#   ③ 它改的全局状态（`sys.argv` / `logging.disable` / 模块级 `OUT` 常量）不再污染
+#      同会话其它测试 —— 旧实现必须手工保存再还原这三样，漏一个就是难查的串扰。
+# 产物与进程内调 **逐字节一致**：7 个生成器实测 SAME（见 tmp/probe_gen_isolation.py）。
+_BOOTSTRAP = r"""
+import importlib, pathlib, sys
+root, mod_name, out_global = sys.argv[1], sys.argv[2], sys.argv[3]
+dst = pathlib.Path(sys.argv[4])
+script_argv = sys.argv[5:]
+root_path = pathlib.Path(root)
+sys.path.insert(0, str(root_path / "scripts"))
+sys.path.insert(0, str(root_path / "src"))
+mod = importlib.import_module(mod_name)
+sys.argv = [mod_name + ".py"] + script_argv
+if out_global:
+    setattr(mod, out_global, dst)
+try:
+    mod.main()
+except SystemExit:
+    pass
+"""
+
+
+def _run_generator(spec: dict, dst: pathlib.Path, timeout: float | None = None) -> None:
+    """在**子进程**里驱动生成器，把输出重定向到 `dst`（不碰仓库）。
+
+    `timeout` 默认 `_GENERATOR_TIMEOUT`；显式传小值是给「超时真的会被触发」那条
+    守卫用例用的。超时/非零退出都走 `pytest.fail`，不会静默跳过。
+    """
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists():
         dst.unlink()
 
-    mod = importlib.import_module(spec["module"])
-    argv = [f"{spec['module']}.py"] + [
-        str(a).replace("{tmp}", str(dst)) for a in spec["argv"]
-    ]
-    saved_argv = sys.argv
-    saved_disable = logging.root.manager.disable      # fixture_health_check 会
-    orig = None                                       # logging.disable(CRITICAL)
-    try:                                              # ⇒ 必须还原，否则污染
-        sys.argv = argv                               # 同会话其它用 caplog 的测试
-        if spec["out_global"]:
-            orig = getattr(mod, spec["out_global"])
-            setattr(mod, spec["out_global"], dst)
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-            try:
-                mod.main()
-            except SystemExit:
-                pass
-    finally:
-        sys.argv = saved_argv
-        logging.disable(saved_disable)
-        if spec["out_global"] and orig is not None:
-            setattr(mod, spec["out_global"], orig)
+    limit = _GENERATOR_TIMEOUT if timeout is None else timeout
+    cmd = [
+        sys.executable, "-X", "utf8", "-c", _BOOTSTRAP,
+        str(_ROOT), spec["module"], spec["out_global"] or "", str(dst),
+    ] + [str(a).replace("{tmp}", str(dst)) for a in spec["argv"]]
+    try:
+        proc = subprocess.run(
+            cmd, cwd=str(_ROOT), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=limit,
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(
+            f"{spec['module']}.main() 超过 {limit}s 仍未结束 ⇒ 生成器阻塞。"
+            f"（隔离成子进程前，这里会把整个 pytest 会话挂死，2026-11-03 事故）"
+            f"先单独跑 `python scripts/{spec['module']}.py` 定位它卡在哪。"
+        )
+    if proc.returncode != 0:
+        pytest.fail(
+            f"{spec['module']}.main() 以退出码 {proc.returncode} 结束：\n"
+            f"--- stderr（末 2000 字）---\n{proc.stderr[-2000:]}\n"
+            f"--- stdout（末 2000 字）---\n{proc.stdout[-2000:]}"
+        )
 
     assert dst.exists(), (
         f"{spec['module']}.main() 跑完却没有产出 {dst} ⇒ "
@@ -423,6 +468,82 @@ class TestGuardHasTeeth:
         real = tmp.read_text(encoding="utf-8", errors="replace")
         assert _first_diff(real, real) == ""
         assert _first_diff(real, real + "\n| 伪造 | 行 |\n") != ""
+
+
+class TestGeneratorIsolationHasTeeth:
+    """③.5 生成器隔离的**反向对照**（2026-11-03 挂起事故的回归守卫）。
+
+    事故：v18 全量在 `test_reproducible_reports_match_their_generator` 上永久阻塞
+    （日志停在 06:43:12，CPU 不再增长，之后 5 小时零写入），根因是 `mod.main()` 在
+    pytest 进程内同步执行，一旦阻塞就既没有上限也没有控制权。下面三条各自锁一个
+    侧面：①超时真的会被触发（不是写了个参数没人用）；②非零退出真的会红（不是
+    静默吞掉）；③实现里真的没有「在进程内 import 并调用 main」这条旧路径。
+    """
+
+    def test_timeout_actually_fires_on_a_slow_generator(self):
+        # 用真实的慢生成器（fixture_health_check ≈ 46s）配 0.05s 上限：即刻超时。
+        spec = next(s for s in _REPRODUCIBLE if s["name"] == "FIXTURE_HEALTH.md")
+        _TMP.mkdir(parents=True, exist_ok=True)
+        with pytest.raises(pytest.fail.Exception, match="超过 0.05s 仍未结束"):
+            _run_generator(spec, _TMP / "timeout_probe.md", timeout=0.05)
+
+    def test_nonzero_exit_surfaces_instead_of_silently_skipping(self):
+        # 不存在的模块 ⇒ bootstrap 里 import 失败、rc≠0；必须变成失败而不是跳过。
+        spec = {
+            "name": "no_such_report.md",
+            "module": "definitely_not_a_generator_module_xyz",
+            "out_global": "OUT",
+            "argv": [],
+        }
+        with pytest.raises(pytest.fail.Exception, match="以退出码"):
+            _run_generator(spec, _TMP / "no_such_report.md", timeout=60)
+
+    def test_run_generator_does_not_call_main_in_process(self):
+        """探针必须停在子进程边界：实现里不得再出现进程内 import + main() 调用。
+
+        判定用 **AST 而不是字符串包含** —— 首版写 `assert ".main()" not in body`，
+        被自己那句失败提示 `f"{spec['module']}.main() 超过 {limit}s 仍未结束"` 判红。
+        字符串里出现 `.main()` 不是缺陷，**真的调用它**才是。
+        """
+        import ast
+
+        src = pathlib.Path(__file__).read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        fn = next(
+            n for n in ast.walk(tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and n.name == "_run_generator"
+        )
+        body = ast.get_source_segment(src, fn) or ""
+        assert "subprocess.run" in body, (
+            "`_run_generator` 没有走子进程 ⇒ 生成器阻塞会再次把 pytest 挂死"
+        )
+        assert "timeout=" in body, "`_run_generator` 没设超时上限"
+
+        # ① 不得在函数内 import importlib（进程内 import 是挂起事故的直接成因）
+        imported = {
+            alias.name
+            for node in ast.walk(fn)
+            if isinstance(node, (ast.Import, ast.ImportFrom))
+            for alias in node.names
+        }
+        assert "importlib" not in imported, (
+            "`_run_generator` 里又 import 了 importlib —— 进程内 import + main() "
+            "是 2026-11-03 挂起事故的直接成因"
+        )
+
+        # ② 不得出现「模块对象.main()」这种进程内调用
+        in_process_calls = [
+            node.lineno for node in ast.walk(fn)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "main"
+            and isinstance(node.func.value, ast.Name)
+        ]
+        assert not in_process_calls, (
+            f"`_run_generator` 第 {in_process_calls} 行又在进程内调 `.main()` —— "
+            f"生成器阻塞时 pytest 拿不到控制权，必须留在 bootstrap 子进程里"
+        )
 
 
 class TestMachineSnapshotsAreNotTracked:

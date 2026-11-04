@@ -87,8 +87,11 @@ def test_alias_tokens_are_complete_tokens():
     for key, toks in eval_prf._ALIAS.items():
         for t in toks:
             assert t in all_toks or t in redundant, f"_ALIAS[{key!r}] 含非完整 token {t!r}"
-    # 反序列化必须是完整 token（v3 的 "deserial" 在精确口径下会漏配）
-    assert eval_prf._ALIAS["反序列化"] == ["deserialization"]
+    # 反序列化必须包含完整 token（v3 的 "deserial" 在精确口径下会漏配）。
+    # 不能锁死成单值：java/dotnet/php/pickle 四族各自 id 分词不同，
+    # 只写 ["deserialization"] 会让 php_object_injection / python_pickle_injection
+    # 的命中被记为漏报（历史欠账，见 2026-10-30 评测口径修正）。
+    assert "deserialization" in eval_prf._ALIAS["反序列化"]
 
 
 # ---------------------------------------------------------------- 组件判定
@@ -387,6 +390,89 @@ async def test_biz_repeatable_rejects_second_time_denied():
         spec_from_url("https://x.test/api/coupon?code=SAVE10")) == []
 
 
+# ---------------------------------------------------------------- mega 靶场锚点（多路径 / 真实响应语义）
+# mega_lab 的业务漏洞端点是 /logic/vuln/{charge,coupon,pay}，与 local_lab 的
+# /api/{order,coupon} 不同族。同一 spec 必须同时服务两套靶场：锚点 path/param/value
+# 允许列表；判据 patterns 必须覆盖 mega 的真实响应语义（balance=-N / coupon X ok /
+# state bypass），且负样本（正确线）不得命中。
+@pytest.mark.asyncio
+async def test_biz_violation_supports_multiple_paths_and_mega_balance():
+    """多路径锚点：mega 的 /logic/vuln/charge 也能触发 violation，balance=-N 即证据。"""
+    decl = get_spec("biz_negative_amount")
+
+    async def _req(spec):
+        return (200, 'balance=-310', {})
+
+    out = await SpecRunner(specs=[decl], requester=_req).run(
+        spec_from_url("https://x.test/logic/vuln/charge?amt=-310"))
+    assert out and out[0]["type"] == "biz_negative_amount"
+    # 正确线负数被拒 → 403 文本，不得命中
+    async def _req_ok(spec):
+        return (403, 'negative amount rejected', {})
+
+    assert await SpecRunner(specs=[decl], requester=_req_ok).run(
+        spec_from_url("https://x.test/logic/vuln/charge?amt=-310")) == []
+
+
+@pytest.mark.asyncio
+async def test_biz_repeatable_supports_mega_coupon_two_hits():
+    """mega coupon 漏洞线恒 coupon X ok：两连击全中才报；正确线第二次 403 不报。"""
+    decl = get_spec("biz_coupon_reuse")
+
+    async def _req(spec):
+        return (200, 'coupon PROBE ok', {})
+
+    out = await SpecRunner(specs=[decl], requester=_req).run(
+        spec_from_url("https://x.test/logic/vuln/coupon?code=PROBE"))
+    assert out and out[0]["type"] == "biz_coupon_reuse"
+
+    state = {"n": 0}
+
+    async def _req_ok(spec):
+        state["n"] += 1
+        if state["n"] >= 2:
+            return (403, 'coupon already redeemed', {})
+        return (200, 'coupon PROBE ok', {})
+
+    assert await SpecRunner(specs=[decl], requester=_req_ok).run(
+        spec_from_url("https://x.test/logic/vuln/coupon?code=PROBE")) == []
+
+
+@pytest.mark.asyncio
+async def test_biz_state_bypass_confirms_double_bypass():
+    """新 spec biz_state_bypass：状态机连发两次均 state bypass ⇒ 跳跃证实；正确线第二次 403 不报。"""
+    decl = get_spec("biz_state_bypass")
+    assert decl.detect.type == "biz_logic"
+
+    async def _req(spec):
+        return (200, 'order 1 paid (state bypass)', {})
+
+    out = await SpecRunner(specs=[decl], requester=_req).run(
+        spec_from_url("https://x.test/logic/vuln/pay?oid=1"))
+    assert out and out[0]["type"] == "biz_state_bypass"
+
+    state = {"n": 0}
+
+    async def _req_ok(spec):
+        state["n"] += 1
+        if state["n"] >= 2:
+            return (403, 'wrong state (not pending)', {})
+        return (200, 'order 1 paid (state bypass)', {})
+
+    assert await SpecRunner(specs=[decl], requester=_req_ok).run(
+        spec_from_url("https://x.test/logic/vuln/pay?oid=1")) == []
+
+
+def test_biz_state_bypass_decl_valid_and_not_hardcoded():
+    """biz_state_bypass 声明合法；路径值只能出现在锚点候选表（两段式铁律）。"""
+    from vulnclaw.core.vulnspec.builtin import _BUILTIN, _ORACLE_ANCHOR_CANDIDATES
+    decl = get_spec("biz_state_bypass")
+    assert validate(decl) == []
+    raw = _BUILTIN[-1]
+    assert raw["id"] != "biz_state_bypass" or "/logic/vuln/pay" not in json.dumps(raw, ensure_ascii=False), \
+        "spec 声明里不得硬编码靶场路径（唯一入口是锚点候选表）"
+
+
 # ---------------------------------------------------------------- 外部测试集 / 真实目标
 # 为什么这些用例重要：自建靶场的 100% 只证明"实现没写错"，不证明"真实世界能检出"。
 # 外部测试集入口一旦口径出错（把失败当干净、把类别级剧本当端点真值），
@@ -673,3 +759,218 @@ async def test_time_oracle_confirms_repeated_delay():
     out = await SpecRunner(specs=[_short_time_spec()], requester=_req).run(
         spec_from_url("https://x.test/a?q=1"))
     assert out and out[0]["type"] == "t_time"
+
+
+# ------------------------------------------------- 引擎线映射不得指向幽灵类
+def test_engine_map_paths_are_importable():
+    """`_ENGINE_MAP` 里每个类路径必须真能 import 到、且是 BaseEngine 子类。
+
+    历史事故（2026-10-31 定位）：表里 12 个键全指向不存在的
+    `vulnclaw.engines.web_engines` / `auth_engines` / `net_engines` / `input_engines`。
+    `_engine_any_hit` 把 import 异常吞进 `except: continue`，于是引擎线整片判 NA，
+    FN 被悄悄塞进 NA 而不是出现在漏报清单里 —— 数字看着"干净"，实际是标尺坏了。
+    """
+    import importlib
+
+    from vulnclaw.engines.base import BaseEngine
+
+    bad = []
+    for key, paths in eval_prf._ENGINE_MAP.items():
+        for cp in paths:
+            mod_name, cls_name = cp.rsplit(".", 1)
+            try:
+                mod = importlib.import_module(mod_name)
+            except Exception as exc:  # noqa: BLE001 - 就是要抓住"导入不了"
+                bad.append(f"{key} → {cp}（导入失败: {exc.__class__.__name__}）")
+                continue
+            cls = getattr(mod, cls_name, None)
+            if cls is None:
+                bad.append(f"{key} → {cp}（模块里没有 {cls_name}）")
+            elif not (isinstance(cls, type) and issubclass(cls, BaseEngine)):
+                bad.append(f"{key} → {cp}（{cls_name} 不是 BaseEngine 子类）")
+    assert not bad, "引擎线映射指向幽灵类：\n  " + "\n  ".join(bad)
+
+
+def test_engine_map_covers_every_manifest_expect_word():
+    """真值清单里出现的每个 expect 词，引擎线映射都必须有明确归属（含**显式空列表**）。
+
+    空列表 = 已确认"该族无引擎覆盖"，是有意的声明；键缺失 = 忘了登记。
+    两者在数字上的差别就是：缺失会让端点在引擎线上恒判 NA，缺口从分母里消失。
+    """
+    import glob
+
+    manifest_dir = os.path.join(os.path.dirname(_SCRIPTS), "_runtime_cache", "eval_manifests")
+    files = sorted(glob.glob(os.path.join(manifest_dir, "*.json")))
+    if not files:
+        pytest.skip("真值清单尚未生成（_runtime_cache/eval_manifests 为空）")
+
+    missing = {}
+    for path in files:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        for ep, meta in (data.get("endpoints") or {}).items():
+            for word in (meta or {}).get("expect") or []:
+                key = str(word).lower()
+                if key not in eval_prf._ENGINE_MAP:
+                    missing.setdefault(os.path.basename(path), set()).add(word)
+    assert not missing, (
+        "以下 expect 词在 _ENGINE_MAP 里没有任何归属（缺键会让端点恒判 NA）："
+        + json.dumps({k: sorted(v) for k, v in missing.items()}, ensure_ascii=False))
+
+
+# ---------------------------------------------------------------- severity 通道守卫
+# 背景（2026-10-31 task-5）：component_hits 返回 4 元组、_component_top_hit 取最严重、
+# _finding 接受 severity/cvss override——这是 severity 通道的三个关键环节，任何一环
+# 被改回去（比如 top_hit 退回 hits[0]、override 丢了 cvss 同步）都会静默拉低告警级别。
+# 下面 5 条机械化守卫把口径钉死成可回归的断言。
+_SEV_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
+
+def _rank(value) -> int:
+    return _SEV_RANK.get(str(value or "").strip().lower(), -1)
+
+
+def test_component_hits_fourth_element_is_severity():
+    """component_hits 的第 4 元素必须是该命中所属依赖自身的 severity。
+
+    ≥20 条签名声明了 severity（KB 生态覆盖整包，手写阈值逐条定级）；
+    命中结果的第 4 元素非空；log4j-core CVE-2021-44228（JNDI RCE）那条
+    必须是 Critical —— 声明级 Medium 的"取中间值"欠判正是本次改造的动因。
+    """
+    decl = get_spec("dependency_manifest")
+    sigs = list(decl.detect.signatures) + list((decl.detect.extra or {}).get("signatures") or [])
+    with_sev = [s for s in sigs if str(s.get("severity") or "").strip()]
+    assert len(with_sev) >= 20, f"声明 severity 的签名只有 {len(with_sev)} 条（要求 ≥20）"
+
+    pom = ('<dependency><groupId>org.apache.logging.log4j</groupId>'
+           '<artifactId>log4j-core</artifactId><version>2.14.1</version></dependency>')
+    hits = decl.detect.component_hits(pom)
+    assert hits, "log4j-core 2.14.1 必须命中 CVE-2021-44228"
+    log4j = [h for h in hits if "log4j-core" in h[0]]
+    assert log4j, f"命中里没有 log4j-core：{[h[0] for h in hits]}"
+    assert all(len(h) == 4 for h in hits), "component_hits 元组必须是 4 元（lib, cve, evidence, severity）"
+    # 同一份清单里 log4j-core 会命中两条：手写阈值签名（id=CVE-2021-44228）与
+    # KB/OSV 公告（id=GHSA-*）。OSV 记录的 `id` 本身是 GHSA 编号，KB 只存 `id`
+    # 不存 `aliases`，所以 KB 侧的 CVE 别名拿不到 —— 那一条不该要求 id 里带 CVE。
+    # 但**每一条**都必须是 Critical：2.14.1 落进 CVE-2021-44228（JNDI RCE）影响区间，
+    # 而 KB 里同一包还有若干 Medium 宽区间公告；旧实现取「第一条命中的公告」，
+    # 被 GHSA-3pxv-7cmr-fjr4（2.0-alpha1~2.25.4，Medium）先接住 ⇒ 把 RCE 降级成 Medium。
+    # 这条守卫就是钉「多公告命中时取最严重」：任一条回落 Medium 立刻红。
+    for h in log4j:
+        assert h[3].strip(), f"log4j-core 命中的 severity 为空：{h}"
+        assert h[3].strip().lower() == "critical", f"log4j-core 每条都应为 Critical，实际 {h[3]!r}"
+    assert any("CVE-2021-44228" in h[1] for h in log4j), (
+        f"没有一条 log4j-core 命中带 CVE-2021-44228：{[h[1] for h in log4j]}")
+
+    # npm 侧同口径抽查：debug(CVE-2017-16137, Medium) 的第 4 元不能被声明级 Medium 混淆成空
+    hits_debug = decl.detect.component_hits('{"dependencies":{"debug":"2.6.8"}}')
+    assert hits_debug and hits_debug[0][0] == "npm:debug"
+    assert hits_debug[0][3].strip().lower() == "medium", hits_debug[0][3]
+
+
+def test_component_top_hit_picks_most_severe():
+    """同一文本同时命中 log4j(Critical) 与 npm:debug(Medium)，top hit 必须选 Critical。
+
+    旧实现取 hits[0]：签名书写顺序决定告警级别——把「这页最严重能被打成什么样」
+    交给一个无关的排版细节。守卫点：取的是最严重那条，不是第一条。
+    """
+    decl = get_spec("dependency_manifest")
+    text = ('<dependency><groupId>org.apache.logging.log4j</groupId>'
+            '<artifactId>log4j-core</artifactId><version>2.14.1</version></dependency>\n'
+            '{"dependencies":{"debug":"2.6.8"}}')
+    best = SpecRunner._component_top_hit(decl.detect, text)
+    assert best is not None
+    assert "log4j-core" in best[0], f"top hit 应是 log4j-core（Critical），实际 {best[0]!r}"
+    assert _rank(best[3]) >= _rank("Critical"), f"top hit severity 应为 Critical：{best[3]!r}"
+
+    # 反向：只有 debug 命中时选 debug（不是把 Critical 的名字套到唯一命中上）
+    only_debug = SpecRunner._component_top_hit(
+        decl.detect, '{"dependencies":{"debug":"2.6.8"}}')
+    assert only_debug is not None and only_debug[0] == "npm:debug"
+
+    # 无命中 → None（不伪造）
+    assert SpecRunner._component_top_hit(
+        decl.detect, "nothing to see here") is None
+
+
+def test_finding_severity_override_keeps_cvss_consistent():
+    """severity override 必须带动 cvss 同步（报告里不能出现 Critical/6.1 自相矛盾）。"""
+    from vulnclaw.core.vulnspec.runner import _SEV_CVSS
+    runner = SpecRunner(specs=[get_spec("xss_reflect")])
+    decl = runner.specs[0]
+    point = None
+    # 覆盖 Critical：cvss 必须跟到 9.8（_SEV_CVSS['critical']）
+    f = SpecRunner._finding(decl, point, "p", decl, 200, "ev", "query",
+                            severity="Critical")
+    assert f["severity"] == "Critical"
+    assert f["cvss"] == _SEV_CVSS["critical"] == 9.8, f["cvss"]
+    # 覆盖 Medium：cvss 跟到 6.1，而不是声明级 8.2
+    f_med = SpecRunner._finding(decl, point, "p", decl, 200, "ev", "query",
+                                severity="Medium")
+    assert f_med["severity"] == "Medium" and f_med["cvss"] == 6.1, f_med
+    # 不传 override：沿用声明级（xss_reflect 声明级 High/8.2）
+    f_decl = SpecRunner._finding(decl, point, "p", decl, 200, "ev", "query")
+    assert f_decl["severity"] == decl.severity and f_decl["cvss"] == decl.cvss
+    # 显式 cvss 与 severity 同传：cvss 以显式值为准
+    f_both = SpecRunner._finding(decl, point, "p", decl, 200, "ev", "query",
+                                 severity="Critical", cvss=9.0)
+    assert f_both["cvss"] == 9.0 and f_both["severity"] == "Critical"
+
+
+def test_severity_floor_for_high_impact_decls():
+    """高影响声明不得低于档位下限：dotenv≥Critical、upload/xss_reflect/host_header≥High、
+    graphql≥Medium。有人把档位改回去时这条守卫立刻红。"""
+    floors = {
+        "dotenv_exposure": "Critical",
+        "file_upload_point": "High",
+        "xss_reflect": "High",
+        "host_header_injection": "High",
+        "graphql_introspection": "Medium",
+    }
+    for spec_id, floor in floors.items():
+        decl = get_spec(spec_id)
+        assert _rank(decl.severity) >= _rank(floor), (
+            f"{spec_id} severity={decl.severity!r} 低于档位下限 {floor}")
+        # 且不能超出 Critical 上限（词表校验：档位必须是已知等级）
+        assert _rank(decl.severity) >= 0, f"{spec_id} severity 无法识别：{decl.severity!r}"
+
+
+def test_kb_builder_emits_severity():
+    """KB 构建器必须把公告严重度写进区间（ast 静态守卫 + 产物键检查）。
+
+    - scripts/build_component_kb.py 源码含 `_advisory_severity` 与 "sev"（ast 解析，
+      不 eval 源码）；
+    - thirdparty/osv/component_kb.json 若存在，任一生态的区间里必须有 "sev" 键
+      （KB 未生成 ⇒ pytest.skip，与文件内其他 KB 用例同口径）。
+    """
+    import ast
+    src_path = os.path.join(_SCRIPTS, "build_component_kb.py")
+    with open(src_path, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    assert "_advisory_severity" in names, "KB 构建器缺少 _advisory_severity（公告严重度提取被移除？）"
+    # "sev" 键必须真的被写进区间 dict：在 ast 的字符串常量里找
+    consts = {n.value for n in ast.walk(tree)
+              if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+    assert "sev" in consts, 'KB 构建器缺少 "sev" 键（区间级严重度通路被移除？）'
+
+    kb_path = os.path.join(os.path.dirname(_SCRIPTS), "thirdparty", "osv", "component_kb.json")
+    if not os.path.isfile(kb_path):
+        pytest.skip("KB 未生成（thirdparty/osv/component_kb.json 不存在）")
+    with open(kb_path, encoding="utf-8") as fh:
+        kb = json.load(fh)
+    ecos = kb.get("ecosystems") or {}
+    assert ecos, "KB 的 ecosystems 为空"
+    ranges_checked = 0
+    for _eco, pkgs in ecos.items():
+        for _pkg, ranges in pkgs.items():
+            for r in ranges:
+                assert "sev" in r, f"区间缺 sev 键：{_eco}/{_pkg} -> {r!r}"
+                ranges_checked += 1
+                if ranges_checked >= 200:
+                    break
+            if ranges_checked >= 200:
+                break
+        if ranges_checked >= 200:
+            break
+    assert ranges_checked > 0, "KB 里没有任何可检查的区间"

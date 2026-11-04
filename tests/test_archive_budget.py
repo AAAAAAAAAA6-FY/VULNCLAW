@@ -260,7 +260,7 @@ def test_oversize_is_reported_as_warning_not_silent():
         assert rolls, (
             "归档突破预算（8 KB 预算 vs 待追加 ~228 KB ⇒ 必然轮转）"
             "但**没有任何 WARNING 级记录**"
-            f"（实际：{[(l, m[:44]) for l, m in records]}）\n"
+            f"（实际：{[(lvl, m[:44]) for lvl, m in records]}）\n"
             "  ⇒ 磁盘被静默撑爆（2026-10-06 事故形态）。\n"
             "  ⛔ 早期版本这里打的是 logger.info —— 默认不可见 = 等于没有"
         )

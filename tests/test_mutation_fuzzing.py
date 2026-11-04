@@ -28,7 +28,7 @@ from urllib.parse import parse_qsl, unquote, urlparse
 
 import pytest
 import pytest_asyncio
-from aiohttp import ClientSession, web
+from aiohttp import ClientTimeout, ClientSession, web
 from aiohttp.test_utils import TestServer
 
 _PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -282,7 +282,7 @@ async def lab_base():
 
 @pytest_asyncio.fixture
 async def session():
-    async with ClientSession() as sess:
+    async with ClientSession(timeout=ClientTimeout(total=30)) as sess:
         yield sess
 
 

@@ -608,6 +608,17 @@ class BaseEngine(ABC):
         if len(normal_text) == 0 and len(attack_text) == 0 and normal_status == attack_status:
             return False, 0.0
 
+        # 2026-10-31（配套 `_baseline_no_server_bytes` 放行错误页基线）：**非 200 基线
+        # 只在同类状态码之间才参与 diff**。
+        # 背景：check-only 兜底曾把 5xx 报错页基线抹成 (0,"",{})，导致 SSI/EL 这类
+        # "裸 GET 即 5xx 且正文含引擎特征串"的端点拿不到唯一证据源（结构性 FN）。
+        # 放行错误页正文后，diff 侧必须同时收紧，否则"500 报错页 vs 200 攻击响应"
+        # 会算出巨大 length_diff ⇒ 回到历史上那批"疑似"误报（本文件 L596 注释的同一事故）。
+        # 判据只收紧不放宽：状态码不同 ⇒ 无差异；同状态码（含同为 500）仍正常比较，
+        # 因此"注入让错误页内容变化"这类真实信号不受影响。
+        if normal_status != 200 and attack_status != normal_status:
+            return False, 0.0
+
         if normal_status == 200 and len(normal_text) == 0:
             if len(attack_text) == 0:
                 return False, 0.0
@@ -862,9 +873,29 @@ class BaseEngine(ABC):
             return False
         return param_value.lower() in ['true', 'false', '0', '1', 'yes', 'no']
 
-    async def detect_waf(self, resp_text: str) -> Optional[str]:
+    async def detect_waf(self, resp_text: str, headers=None) -> Optional[str]:
+        """检测响应是否来自 WAF（返回 WAF 名称或 None）。
+
+        ⚠️ 2026-11-02 审计修正（关键）：新增可选 `headers` 参数。
+
+        为什么必须加（审计发现的真实缺陷）：签名表里有一批条目**本身就是响应头名**
+        （`cf-ray` / `x-amzn-RequestId` / `X-Akamai-Transformed` / `X-Iinfo` /
+        `X-Sucuri-ID` / `X-Varnish` …）。旧实现只把 `resp_text`（正文）拿来做子串匹配
+        ⇒ **这些头名永远匹配不到正文**（除非正文恰好把响应头打印出来）。
+        实测后果：Sucuri / Imperva / Akamai 这批**只靠响应头**自报家门的 WAF
+        全部漏检（2026-11-02 真实形态对照里 Sucuri 403 页就是典型）。
+
+        另一个并存的死代码：`core/utils.py:4357 detect_waf(headers, body)` 签名是对的
+        （确实吃 headers），但全仓**0 个调用点** —— 它是"声明了但没接线"的又一例。
+        ⇒ 正确做法是**把 headers 接到真正在用的这个方法上**（而不是给死代码找调用点）。
+
+        向后兼容：`headers` 可选；不传时行为与旧实现**逐字节一致**（只扫正文）。
+        """
         if not resp_text or not isinstance(resp_text, str):
-            return None
+            # 正文为空时仍有意义：有些 WAF 会在空正文 + 特征响应头上自报家门
+            if not headers:
+                return None
+            return self._detect_waf_sync("", headers=headers)
 
         # ============================================================
         # 瓶颈4：WAF 签名匹配是纯字符串遍历（30+ WAF × 平均 2~3 条签名），
@@ -873,10 +904,36 @@ class BaseEngine(ABC):
         # 策略：text 较长或 payload 场景下，把纯字符串工作扔进 to_thread。
         # ============================================================
         if len(resp_text) >= 20_000:
-            return await asyncio.to_thread(self._detect_waf_sync, resp_text)
-        return self._detect_waf_sync(resp_text)
+            return await asyncio.to_thread(self._detect_waf_sync, resp_text, headers)
+        return self._detect_waf_sync(resp_text, headers=headers)
 
-    def _detect_waf_sync(self, resp_text: str) -> Optional[str]:
+    def _detect_waf_sync(self, resp_text: str, headers=None) -> Optional[str]:
+        """同步 WAF 签名匹配（两阶段，头指纹优先于正文措辞）。
+
+        ⚠️ 2026-11-02 审计修正（真实缺陷）：旧实现把 `headers` 和正文**拼成一个
+        字符串**然后按 `waf_signatures` 的**字典遍历顺序**取第一个命中。后果：
+
+          · `akamai` 的签名里有 `Access Denied`（泛化度极高的**正文措辞**），
+            而它在字典里排在 `sucuri` 之前 ⇒ 只要目标返回一句 "Access Denied"，
+            **哪怕响应头明确写着 `X-Sucuri-ID`（Sucuri 自报家门）**，
+            也会被判成 akamai（实测：`{'X-Sucuri-ID': '999'}` +
+            `Access Denied` 正文 ⇒ 返回 `akamai`，应为 `sucuri`）。
+          · `f5_bigip` 的签名 `F5` 在 `imperva`/`sucuri` 之前，同理可能抢先命中
+            （`F5` 只有两个字符，在任意正文里都可能作为子串出现 —— 这是最弱的签名之一）。
+
+        ⇒ 修法：**分两阶段**，且头指纹优先级绝对高于正文措辞：
+
+          阶段 1 · 只扫响应头（键+值）。头是**边缘设备自己注入**的，应用层几乎
+                   不可能伪造出"看起来像某家 WAF"的整套头 ⇒ 这是**最强证据**。
+          阶段 2 · 只扫正文。正文措辞可被任意页面抄写 ⇒ **弱证据**，
+                   只在没有任何头指纹时才用它下结论。
+
+        这样 `X-Sucuri-ID` + "Access Denied" 会正确判成 `sucuri`（阶段 1 先命中），
+        而纯正文 "Access Denied"（无任何头）仍判 `akamai`（阶段 2，保持旧行为）。
+
+        为什么不干脆删掉弱签名（`F5` / `Access Denied`）：它们在真实的老式 WAF
+        上确实出现过，删掉会造成漏检。**降级到阶段 2 而非删除**才是正确处置。
+        """
         waf_signatures = {
             "cloudflare": ["cf-ray", "__cfduid", "cf_clearance", "Cloudflare", "Cloudflare Ray ID"],
             "aws_waf": ["x-amzn-RequestId", "AWS WAF", "Request blocked"],
@@ -901,7 +958,26 @@ class BaseEngine(ABC):
             "aws_cloudfront": ["X-Amz-Cf-Id", "CloudFront"],
         }
 
-        resp_lower = resp_text.lower()
+        # ============================================================
+        # 阶段 1 · 只扫**响应头**（最强证据：边缘设备自己注入，应用难以伪造）
+        # ============================================================
+        if headers:
+            try:
+                _hdr_text = str(dict(headers)).lower()
+            except Exception:  # noqa: BLE001 - 头对象异常不得影响 WAF 检测
+                _hdr_text = ""
+                audit_suppressed()
+            if _hdr_text:
+                for waf_name, signatures in waf_signatures.items():
+                    for sig in signatures:
+                        if sig.lower() in _hdr_text:
+                            return waf_name
+
+        # ============================================================
+        # 阶段 2 · 只扫**正文**（弱证据：措辞可被任意页面抄写）
+        # 保留阶段 1 未命中时的旧行为，避免漏检老式 WAF。
+        # ============================================================
+        resp_lower = str(resp_text or "").lower()
         for waf_name, signatures in waf_signatures.items():
             for sig in signatures:
                 if sig.lower() in resp_lower:

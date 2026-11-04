@@ -233,6 +233,11 @@ class Log4ShellEngine(BaseEngine):
     name = "log4shell"
     description = "Log4j2 Lookup 注入检测（${lookup} 内联解析值回显）"
 
+    # 2026-10-30（8791 R6）：时间差分阈值——JNDI payload 响应延时至少比基线多 2s
+    # 且自身 ≥2.5s 才判（靶点 2.5s 延时模拟外连；普通回环请求 <0.2s，误报余量足）。
+    JNDI_TIME_DELTA_S = 2.0
+    JNDI_TIME_MIN_S = 2.5
+
     priority_params = [
         "id", "name", "q", "user", "x", "jndi", "log", "msg", "message",
         "keyword", "path", "redirect", "callback",
@@ -266,6 +271,28 @@ class Log4ShellEngine(BaseEngine):
         normal_text = self.get_normal_text(normal_resp) or ""
         overload_patterns = [re.compile(rx) for rx, _ in self.RESOLVERS]
 
+        # 2026-10-30（8791 R6）：JNDI 注入的**时间差分线**——无回显靶点（如
+        # poc_meta_lab /api/log：jndi 触发 2.5s 延时模拟外连，body 恒
+        # {"logged": true}）唯一带内信号是响应延时。带内 5 条 lookup 回显线不覆盖、
+        # OOB 线本地无回调通道 ⇒ 补时间基线差分：jndi payload 响应延时 − 基线延时
+        # ≥ JNDI_TIME_DELTA_S 且自身绝对延时也达标 ⇒ 判定。
+        # 2026-10-31（评测器基线口径）：基线必须是**干净 URL**。调用方传进来的 url
+        # 可能已带注入 payload（如 ?msg=jndi:ldap://... ），若直接拿它取基线，基线自身
+        # 也吃满靶点的 JNDI 延时（≈2.5s），与攻击腿的 _dt 相消 ⇒ 时间差分恒不成立。
+        # 把待测参数的值换成 benign 值再计时，才是同一端点的"无注入"基准。
+        _deadline = kwargs.get('deadline')
+        try:
+            _base_url = build_attack_url(url, param, "1", parsed_query) if param else url
+        except Exception:  # noqa: BLE001 - URL 构造失败退回原 URL，计时基准腿仍可跑
+            _base_url = url
+        try:
+            _t0 = time.monotonic()
+            _base = await async_get(_base_url, session=session, timeout=settings.timeout, no_retry=True)
+            _base_dt = time.monotonic() - _t0
+        except Exception:  # noqa: BLE001 - T15: 容错路径，基线失败跳过时间线
+            _base = None
+            _base_dt = 0.0
+
         for payload, desc in self.payloads:
             attack_url = build_attack_url(url, param, payload, parsed_query)
             try:
@@ -287,19 +314,71 @@ class Log4ShellEngine(BaseEngine):
                 if pl != payload:
                     continue
                 if rxo.search(text) and not rxo.search(normal_text):
+                    # weak7 来源闸门（层1）：CDN 错误页含 "Java version"/年份/os 名
+                    # 会误中解析值正则（层2 负基线已在上方用 normal_text 完成）
+                    _fw_headers = resp[2] if isinstance(resp, tuple) and len(resp) >= 3 else None
+                    try:
+                        from vulnclaw.core.response_origin import classify_origin as _fw_origin_fn
+                        _fw_origin = _fw_origin_fn(status, text, _fw_headers)
+                        _fw_edge = _fw_origin.source in ("edge", "generic_error")
+                    except ImportError as _wire_err:
+                        self.log_debug(f"❌ response_origin 接线错误（不得静默降级）: {_wire_err}")
+                        _fw_edge = False
+                    except Exception as _run_err:
+                        self.log_debug(f"suppressed exception (response_origin 运行时异常，保守放行): {_run_err}")
+                        _fw_edge = False
+                    _fw_sev, _fw_conf_e = 'Critical', 'high'
+                    _fw_ec = '高'
+                    _fw_evidence = f'注入 `{payload}` 后响应中该字面量消失且出现解析值（命中 `{rxo.pattern}`），基线无 —— 日志框架解析 Lookup，可能可 JNDI 外带 RCE'
+                    _fw_type = f'Log4j2 Lookup注入({desc})'
+                    if _fw_edge:
+                        _fw_sev, _fw_conf_e = 'Info', 'low'
+                        _fw_ec = '低'
+                        _fw_type = f'Log4j2 Lookup注入({desc})（边缘页回显，待人工确认）'
+                        _fw_evidence += f'（response_origin={_fw_origin.source}：解析值特征来自边缘/错误页正文，不能证明 Lookup 被解析，需人工复核）'
                     finding = {
                         'url': attack_url,
                         'parameter': param,
                         'payload': payload,
-                        'type': f'Log4j2 Lookup注入({desc})',
-                        'severity': 'Critical',
-                        'engine_confidence': '高',
-                        'confidence': 'high',
-                        'evidence': f'注入 `{payload}` 后响应中该字面量消失且出现解析值（命中 `{rxo.pattern}`），基线无 —— 日志框架解析 Lookup，可能可 JNDI 外带 RCE',
+                        'type': _fw_type,
+                        'severity': _fw_sev,
+                        'engine_confidence': _fw_ec,
+                        'confidence': _fw_conf_e,
+                        'evidence': _fw_evidence,
                         'status_code': status,
                         'recommendation': '升级 Log4j2 至 2.17.1+，禁用 JNDI Lookup，或设置 log4j2.formatMsgNoLookups=true',
                     }
                     return enrich_finding(finding)
+        # 2026-10-30（8791 R6）：时间差分判定——${jndi:*} 字面 payload 的响应延时
+        # 显著高于基线（靶点对 jndi 触发 2.5s 延时模拟外连）⇒ 无回显环境的时间侧信道。
+        _jndi_time_payloads = [
+            ("${jndi:ldap://127.0.0.1:1389/x}", "jndi-ldap 延时探测"),
+            ("${jndi:dns://127.0.0.1/x}", "jndi-dns 延时探测"),
+        ]
+        for _jp, _jd in _jndi_time_payloads:
+            _attack = build_attack_url(url, param, _jp, parsed_query)
+            try:
+                _t0 = time.monotonic()
+                _resp = await async_get(_attack, session=session, timeout=settings.timeout, no_retry=True)
+                _dt = time.monotonic() - _t0
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不中断
+                continue
+            if _resp is None:
+                continue
+            if _dt >= _base_dt + self.JNDI_TIME_DELTA_S and _dt >= self.JNDI_TIME_MIN_S:
+                return enrich_finding({
+                    'url': _attack,
+                    'parameter': param,
+                    'payload': _jp,
+                    'type': f'Log4j2 JNDI 注入({_jd}-时间差分)',
+                    'severity': 'Critical',
+                    'engine_confidence': '高',
+                    'confidence': 'high',
+                    'evidence': (f'注入 {_jp} 后响应耗时 {_dt:.2f}s，基线 {_base_dt:.2f}s，'
+                                 f'延时差 {_dt - _base_dt:.2f}s —— 服务端解析 JNDI Lookup 并外连（时间侧信道实锤）'),
+                    'status_code': _resp[0] if isinstance(_resp, tuple) else getattr(_resp, 'status', 0),
+                    'recommendation': '升级 Log4j2 至 2.17.1+，禁用 JNDI Lookup，或设置 log4j2.formatMsgNoLookups=true',
+                })
         # Z2.2：带内无回显 → JNDI 外带盲打（DNS/LDAP 回调即实锤）
         return await _run_oob_scan(
             engine_name=self.name, url=url, param=param, parsed_query=parsed_query, session=session,

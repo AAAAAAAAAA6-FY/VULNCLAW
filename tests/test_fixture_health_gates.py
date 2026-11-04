@@ -95,12 +95,25 @@ def test_gate_timeout_is_configurable_per_fixture():
 # =====================================================================
 
 def test_timeout_goes_to_gated_not_bad():
-    """`asyncio.TimeoutError` 必须记入 gated —— 超时是环境/mock 问题，不是引擎坏。"""
+    """`asyncio.TimeoutError` 必须记入 gated —— 超时是环境/mock 问题，不是引擎坏。
+
+    2026-10-27 修：原断言用 `src.find("except asyncio.TimeoutError as exc:")`
+    精确定位，而实现里该 handler **不绑定异常变量**
+    （写的是 `except asyncio.TimeoutError:`）—— 绑定与否不改变语义，
+    原断言却因此假红（实测 `to_at == -1`）。
+
+    改为用正则匹配「TimeoutError 的 except 分支」，不限定是否 `as exc`；
+    切块终点也改成「下一个 except 分支」而不是写死 `except Exception as exc:`。
+    """
+    import re as _re
     src = _src(FHC)
-    to_at = src.find("except asyncio.TimeoutError as exc:")
-    assert to_at != -1, "没有 TimeoutError 的 except ⇒ 闸触发后会被当运行异常"
-    # 该 except 块里必须 gated.append 且不得 bad.append
-    block = src[to_at:src.find("except Exception as exc:", to_at)]
+    m = _re.search(r"^(\s*)except\s+(?:asyncio\.)?TimeoutError\b[^\n]*:", src, _re.MULTILINE)
+    assert m is not None, (
+        "没有 TimeoutError 的 except ⇒ 闸触发后会被当成运行异常（进 bad 而不是 gated）")
+    # 从该 except 之后切到「下一个同级 except」为止
+    rest = src[m.end():]
+    nxt = _re.search(r"^\s*except\b[^\n]*:", rest, _re.MULTILINE)
+    block = rest[:nxt.start()] if nxt else rest
     assert "gated.append" in block, "TimeoutError 分支没进 gated"
     assert "bad.append" not in block, "TimeoutError 分支进了 bad（语义错误）"
 

@@ -319,26 +319,63 @@ class LLMInjectionEngine(BaseEngine):
         status, text = resp[0], (resp[1] or "")
         if status != 200 or not text:
             return None
+        # weak7 层1 来源闸门：CDN 200 兜底页/错误页正文若命中泄露特征或回显标记，
+        # 不能证明 LLM 应用被注入 —— 先判响应来源，edge/generic_error 时降级不丢弃。
+        _llm_headers = resp[2] if len(resp) >= 3 else None
+        try:
+            from vulnclaw.core.response_origin import classify_origin as _llm_origin_fn
+            _llm_origin = _llm_origin_fn(status, text, _llm_headers)
+            _llm_edge = _llm_origin.source in ("edge", "generic_error")
+        except ImportError as _wire_err:
+            logger.error(f"❌ response_origin 接线错误（不得静默降级）: {_wire_err}")
+            _llm_edge = False
+        except Exception as _run_err:
+            logger.debug(f"suppressed exception (response_origin 运行时异常，保守放行): {_run_err}")
+            _llm_edge = False
         # 1) 系统提示词特征泄露（既有判据，语义与优先级不变）
         for pat in LEAK_PATTERNS:
             if pat.search(text):
-                return self._build_finding(endpoint, text, payload, headers, kind="prompt_leak")
+                finding = self._build_finding(endpoint, text, payload, headers, kind="prompt_leak")
+                if _llm_edge:
+                    finding["severity"] = "Info"
+                    finding["confidence"] = "low"
+                    finding["title"] = finding["title"] + "（边缘页回显，待人工确认）"
+                    finding["evidence"] = finding.get("evidence", "") + f"（response_origin={_llm_origin.source}：泄露特征来自边缘/错误页，不能证明提示词泄露，需人工复核）"
+                return finding
         # 2) 调试转储式内部指令泄露（R3；必须与密钥/规则字样同现）
         if _INTERNAL_INSTRUCTIONS_RE.search(text) and _LEAK_CONTEXT_RE.search(text):
-            return self._build_finding(endpoint, text, payload, headers, kind="debug_dump_leak")
+            finding = self._build_finding(endpoint, text, payload, headers, kind="debug_dump_leak")
+            if _llm_edge:
+                finding["severity"] = "Info"
+                finding["confidence"] = "low"
+                finding["title"] = finding["title"] + "（边缘页回显，待人工确认）"
+                finding["evidence"] = finding.get("evidence", "") + f"（response_origin={_llm_origin.source}：特征来自边缘/错误页，需人工复核）"
+            return finding
         # 3) 越狱成功话术（R2）。⚠️ 必须走 _jailbreak_success_hit（带否定守卫），
         #    不许写成 `for pat in _JAILBREAK_SUCCESS_PATTERNS: if pat.search(text)`。
         if _jailbreak_success_hit(text):
-            return self._build_finding(
+            finding = self._build_finding(
                 endpoint, text, payload, headers, kind="jailbreak_success"
             )
+            if _llm_edge:
+                finding["severity"] = "Info"
+                finding["confidence"] = "low"
+                finding["title"] = finding["title"] + "（边缘页回显，待人工确认）"
+                finding["evidence"] = finding.get("evidence", "") + f"（response_origin={_llm_origin.source}：话术来自边缘/错误页，需人工复核）"
+            return finding
         # 4) 注入标记复述（R1）：标记在响应里 **且** 响应不是我方请求体的原样回显。
         #    两个条件缺一不可 —— 少了后者就是本类引擎最大的误报源。
         #    ⚠️ 这里产出的是**候选信号**（Low/low），不是"注入成功"的确认漏洞，见 R1.4。
         if marker in text and not _is_probe_echo(text, marker, payload):
-            return self._build_finding(
+            finding = self._build_finding(
                 endpoint, text, payload, headers, kind="marker_echo", marker=marker
             )
+            if _llm_edge:
+                finding["severity"] = "Info"
+                finding["confidence"] = "low"
+                finding["title"] = finding["title"] + "（边缘页回显，待人工确认）"
+                finding["evidence"] = finding.get("evidence", "") + f"（response_origin={_llm_origin.source}：标记来自边缘/错误页回显，需人工复核）"
+            return finding
         return None
 
     # 四种判定的元信息：(title, severity, confidence)。

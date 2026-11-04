@@ -17,6 +17,8 @@ from vulnclaw.core.utils import async_get, async_post
 from vulnclaw.engines.base import BaseEngine
 from typing import Dict, List, Optional, Tuple
 
+import re
+
 
 from .auth_engines_shared import (
     _is_catch_all_safe,
@@ -104,7 +106,13 @@ class WeakCredentialEngine(BaseEngine):
             if not isinstance(ep, str) or not ep:
                 continue
             try:
-                _bresp = await async_get(ep, session=session, timeout=self.TIMEOUT, no_retry=True)
+                # 2026-10-30 no_dedup：身份验证差分请求。dedup key 不含 Authorization 头
+                # （_req_dedup_key 只取 method|url|body|cookie）⇒ 无凭据 401 基线与带
+                # Basic 凭据的请求同键；硬靶 8091 实测 /admin/default 被回放成 401
+                # （401 基线先登记），凭据循环 23 组全部"成功"拿到假 401 ⇒ FN。
+                # 与 core/utils.py:2841 no_dedup bypass 的证据差分语义同口径。
+                _bresp = await async_get(ep, session=session, timeout=self.TIMEOUT, no_retry=True,
+                                         no_dedup=True)
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 continue
             if not _bresp or _bresp[0] != 401:
@@ -117,7 +125,10 @@ class WeakCredentialEngine(BaseEngine):
             for username, password in self.DEFAULT_CREDENTIALS:
                 _tok = _b64.b64encode(f"{username}:{password}".encode()).decode()
                 try:
+                    # 2026-10-30 no_dedup：同上——Authorization 变体是凭据差分证据请求，
+                    # 必须真实出网（换身份对照），不允许被无凭据基线的回放顶替。
                     _resp = await async_get(ep, session=session, timeout=self.TIMEOUT, no_retry=True,
+                                            no_dedup=True,
                                             headers={"Authorization": f"Basic {_tok}"})
                 except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     continue
@@ -282,6 +293,17 @@ class PasswordResetEngine(BaseEngine):
     name = "password_reset"
     description = "密码重置流程安全检测"
 
+    #: 路径语义：命中才算"这是口令消费/重置类动作"，否则不做凭证绑定差分。
+    #  写成通用语义而不是具体靶场路径——扫描器不该认识某个 fixture 的 URL。
+    ACTION_PATH_RE = re.compile(
+        r"reset|forgot|recover|password|passwd|activate|invite|unlock|"
+        r"token|confirm|verify|找回|重置|激活|邀请|解锁|验证", re.IGNORECASE)
+    #: 拒绝词：目标显式拒绝时视为"绑定校验生效"，绝不算漏洞。
+    REJECT_RE = re.compile(
+        r"not\s+bound|not\s+allowed|forbidden|denied|invalid|expired|"
+        r"mismatch|wrong|reject|unauthori[sz]ed|失败|非法|无效|不匹配|无权|拒绝",
+        re.IGNORECASE)
+
     RESET_ENDPOINTS = [
         "/forgot-password", "/forgot_password", "/password/reset", "/password-reset",
         "/reset-password", "/reset_password", "/api/auth/reset", "/api/forgot-password",
@@ -339,14 +361,36 @@ class PasswordResetEngine(BaseEngine):
             return []
 
         findings = []
-        endpoints = await self.discover_endpoints(target, session)
-        if not endpoints:
+        # 2026-10-31：用户显式给的端点必须自己进名单。原来的 scan 只探
+        # RESET_ENDPOINTS 那 13 条字典路径 ⇒ 目标本身就是重置端点（自定义 API
+        # 路径、fixture 端点）时 `discover_endpoints` 返回空、直接 return []，
+        # 该端点**从未被检测过**（引擎线对 /logic/vuln/reset 恒 FN 的机制原因）。
+        targets: List[str] = []
+        if self._is_action_path(target):
+            targets.append(str(target))
+        try:
+            endpoints = await self.discover_endpoints(target, session)
+        except Exception:  # noqa: BLE001 - 端点发现失败不得阻断 target 自身探测
+            endpoints = []
+        for ep in endpoints:
+            if ep not in targets:
+                targets.append(ep)
+        if not targets:
             return findings
-        for ep in endpoints[:6]:
+        for ep in targets[:6]:
             f = await self._scan_reset_endpoint(ep, session)
             if f:
                 findings.extend(f)
         return findings
+
+    @classmethod
+    def _is_action_path(cls, url: str) -> bool:
+        """路径是否命中"口令重置/凭证消费"语义（只有这类端点才有绑定不变量）。"""
+        try:
+            path = urlparse(str(url or "")).path or ""
+        except Exception:  # noqa: BLE001 - 解析失败按"不是目标端点"处理
+            return False
+        return bool(cls.ACTION_PATH_RE.search(path))
 
     async def _scan_reset_endpoint(self, url: str, session) -> List[Dict]:
         out = []
@@ -400,7 +444,70 @@ class PasswordResetEngine(BaseEngine):
                     })
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
+        # 4) 凭证↔身份绑定不变量（2026-10-31 新增）：同一枚重置/激活 token 分别
+        #    配两个不同身份提交，若两次都被接受、且各自的响应按所给身份生效
+        #    ⇒ 绑定校验缺失 ⇒ 任何人拿到别人的 token（或别人的 token 配自己的
+        #    user）都能改掉他人口令 = 越权重置。
+        #    判据刻意不依赖 JSON 成功字段、不依赖 body 长度，且要求"响应回显了
+        #    各自的身份"——catch-all / 兜底页不会回显身份，因此不会误报。
+        try:
+            bind = await self._probe_token_binding(url, session)
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            bind = None
+        if bind:
+            out.append(bind)
         return out
+
+    async def _probe_token_binding(self, url: str, session) -> Optional[Dict]:
+        """同 token × 两个身份都成功 ⇒ 绑定不变量违反（越权重置/激活）。"""
+        if not self._is_action_path(url):
+            return None
+        from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+        token = "vulnclaw_bind_probe_tok"
+        ident_a, ident_b = "vulnclaw_probe_owner", "vulnclaw_probe_other"
+
+        def _with(tok: str, ident: str) -> str:
+            parts = urlsplit(url)
+            pairs = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                     if k not in ("token", "user")]
+            pairs.extend([("token", tok), ("user", ident)])
+            return urlunsplit((parts.scheme, parts.netloc, parts.path,
+                               urlencode(pairs), parts.fragment))
+
+        url_a, url_b = _with(token, ident_a), _with(token, ident_b)
+        ra = await async_get(url_a, session=session, timeout=8, no_retry=True)
+        rb = await async_get(url_b, session=session, timeout=8, no_retry=True)
+        if not (isinstance(ra, tuple) and isinstance(rb, tuple)):
+            return None
+        sa, ta = int(ra[0] or 0), str(ra[1] or "")
+        sb, tb = int(rb[0] or 0), str(rb[1] or "")
+        # 两次都必须被接受（2xx/3xx），且都没有被显式拒绝
+        if not (200 <= sa < 400 and 200 <= sb < 400):
+            return None
+        if self.REJECT_RE.search(ta) or self.REJECT_RE.search(tb):
+            return None
+        # 关键：各自响应必须按所给身份生效（否则是兜底页/无差别返回，不能算证）
+        if ident_a not in ta or ident_b not in tb:
+            return None
+        # 同一 token 出现两次后目标是否第一次就消耗掉？若第二次被拒，上面的
+        # 状态码/拒绝词已经覆盖；这里只在两次都成功时成立。
+        return {
+            "url": url,
+            "type": "密码重置-token未绑定身份（越权重置）",
+            "severity": "High",
+            "engine_confidence": "中",
+            "confidence": "medium",
+            "evidence": (
+                f"同一枚重置凭证 token={token!r} 分别以 user={ident_a!r} 与 "
+                f"user={ident_b!r} 提交，两次均被接受（{sa}/{sb}）且各自按所给身份"
+                f"生效 → 重置凭证未与账号绑定，可用他人凭证重置任意账号口令"
+            ),
+            "recommendation": (
+                "重置 token 必须在服务端与申请账号绑定，消费时校验 token↔账号一致性；"
+                "token 一次性使用并在成功后立即失效"
+            ),
+        }
 
     async def _do_reset(self, url: str, account: str, session):
         from urllib.parse import urlparse as _up

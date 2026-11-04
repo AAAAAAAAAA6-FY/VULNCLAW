@@ -8,7 +8,7 @@
 ## 缺陷本体（改动前就存在：phases_verify._verify_all_findings 的差分降级分支）
 
 三变体差分**明确否证**时，降级分支落库一次（_add_finding + verified_count += 1），
-但**没有 continue** ⇒ 控制流继续落到同一个 if ai_confirmed or burp_verified: 块末尾的
+但**没有 continue** ⇒ 控制流继续落到同一个「已确认」判定块末尾的
 通用「已确认」落库（_add_finding + verified_count += 1 + 「✅ 确认漏洞」日志）：
 
   * 同一条降级 finding 的 _add_finding 被调用**两次**（落库前判重拦掉了第二条，
@@ -80,7 +80,6 @@ class _FakePhase:
         self._confirmed_params = set()      # E4 早停台账（与真实实现同口径）
         self._max_pending_verify = 8
         self.session = object()
-        self.burp_available = False
         self._concurrency_semaphore = asyncio.Semaphore(4)
         self._collaborator_domain = None
         self._stream_touched_keys = set()
@@ -225,7 +224,6 @@ def test_genuine_path_behaviour_unchanged(monkeypatch, caplog):
     assert f["exploit_method"] == "three_variant_signal"
     assert f["reproduced"] is True
     assert f["votes"] == AI_CONFIRMED["votes"]
-    assert f["burp_verified"] is False
     assert "differential_method" not in f      # 实锤路径不沾降级字段
     # 2026-10-21（verify 确认写回归一）：确认路径必须把确认结论写回 finding
     # 的 ai_verdict，否则终稿门只读到 scan 阶段的 Bundle 模板（"非漏洞"），

@@ -219,7 +219,7 @@ def test_source_marking_survives_and_case_ids_do_not_collide():
 
 def test_engine_named_agent_is_not_mislabelled_external():
     """⑥b 我方的 react_agent / remote_agent 产出**不得**被误判成外部产出。"""
-    for src in ("react_agent", "remote_agent", "burp_scanner", "llm", ""):
+    for src in ("react_agent", "remote_agent", "browser_agent", "llm", ""):
         pkg = adj.build_evidence_package({"url": "https://t.example/a", "type": "XSS",
                                           "evidence": "e", "source": src})
         assert pkg["source_origin"] == "internal", (
@@ -344,7 +344,7 @@ def test_classification_is_not_vacuous():
     assert "scan.start" in traffic, "scan.start 会真的扫目标，必须是 sends_real_traffic"
     assert by_name["engine.list"]["classification"]["category"] == CATEGORY_LOCAL
     # 确实过闸门的工具必须有可核对的证据（否则"谁在拦它"这一列是假的）
-    for name in ("exploit.verify", "burp.intruder", "scan.deep_remote", "verify.gateway"):
+    for name in ("exploit.verify", "scan.deep_remote", "verify.gateway"):
         c = by_name[name]["classification"]
         assert c["danger_guard_gated"] is True, f"{name} 未标 danger_guard 受控"
         assert (c["danger_guard_ops_in_handler"] or c["danger_guard_ops_indirect"]), (
@@ -356,7 +356,7 @@ def test_classification_is_not_vacuous():
         assert c["touches_target"] is False
     # 本次实测出的**真缺口**：这几条会真实发包，但静态核不到任何 danger_guard 闸门。
     # 清单必须如实写"无证据"，**不得**为了让表格好看而标成受控。
-    for name in ("burp.scan", "engine.run", "code.audit"):
+    for name in ("engine.run", "code.audit"):
         c = by_name[name]["classification"]
         assert c["danger_guard_gated"] is False, (
             f"{name} 被标成受控，但它的执行路径上没有闸门 —— 这是假保证")
@@ -367,12 +367,12 @@ def test_gate_proof_requires_sentinel_inside_anchor_body(monkeypatch):
     """⑨b 闸门证据必须是"锚点体内有 sentinel"，不是"该文件里出现过"。
 
     这是本任务里实测踩到的假保证：ai/tools.py 里确实有 require_tool_approval（在
-    CLITool 里），但 burp.scan 走的是另一个类 BurpIssuesTool —— 按"文件里存在"判定
+    CLITool 里），但另有工具类走的是不走闸门的实现 —— 按"文件里存在"判定
     会把没闸门的工具标成受控。反向对照：把锚点换成确实有闸门的类，判定必须翻转。
     """
     mod = _manifest_module()
-    no_gate = mod._anchor_body("vulnclaw/ai/tools.py", "class BurpIssuesTool")
-    has_gate = mod._anchor_body("vulnclaw/ai/tools.py", "class BurpIntruderTool")
+    no_gate = mod._anchor_body("vulnclaw/ai/tools.py", "class SandboxTool")
+    has_gate = mod._anchor_body("vulnclaw/ai/tools.py", "class CLITool")
     assert no_gate and has_gate, "锚点体取不到 => 下面的断言无意义"
     assert "require_tool_approval(" not in no_gate
     assert "require_tool_approval(" in has_gate

@@ -36,7 +36,6 @@ class _StubOrch:
             "tech_stack": [],
             "url_params": ["name"],
             "forms": [],
-            "burp_params": [],
             "apis": [],
             "js_endpoints": [],
             "crawled_endpoints": crawled_endpoints,

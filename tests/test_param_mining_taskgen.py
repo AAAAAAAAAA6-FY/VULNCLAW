@@ -313,7 +313,7 @@ def test_params_from_endpoint_query_drops_template_and_fixes_entities():
 
 @pytest.mark.asyncio
 async def test_all_params_gate_drops_template_and_fixes_entities():
-    """第三个参数来源（url_params / forms / burp_params）必须过同一道闸门。
+    """参数来源（url_params / forms）必须过同一道闸门。
 
     前两处闸门分别落在 `_params_from_endpoint_query` 与 `phases_recon.backfill_param_mining`，
     而 `all_params` 是参数级主循环的直接来源却一直没过闸门 ⇒ 实测队列里仍有约 19%
@@ -322,13 +322,12 @@ async def test_all_params_gate_drops_template_and_fixes_entities():
     brief = _brief_with_mining([])
     brief["url_params"] = ["<%- id %>", "amp;flowEntry", "id", "id"]
     brief["forms"] = ["{{name}}"]
-    brief["burp_params"] = ["${x}", "q"]
     s, _ = await _run(brief)
     params = {str(t.task_data.get("param") or "") for t in _queued_tasks(s)}
     bad = [p for p in params if p and ("<" in p or "{" in p or "$" in p or "amp;" in p)]
     assert not bad, params                 # 模板片段与实体残留不得进入任务
     assert "flowEntry" in params, params   # 实体残留按修复后的名字使用
-    assert {"id", "q"} <= params, params   # 合法参数与去重后保留项不受影响
+    assert "id" in params, params          # 合法参数与去重后保留项不受影响
 
 
 @pytest.mark.asyncio

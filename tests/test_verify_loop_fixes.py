@@ -8,7 +8,7 @@
 - scan 阶段 StreamVerify 增量批次把待验证条目全部写进 `_stream_touched_keys`；
   收尾 `_verify_all_findings` 用 touched 过滤后为空 → 在 phases_verify.py 里
   **裸 return**，日志一行都不留 ⇒ 「verify 只跑了 0.002s」永远无法归因。
-- `_enrich_finding` 只看 burp_confirmed / burp_verified 两个键，而 OOB /
+- `_enrich_finding` 原先只看外部扫描器确认的两个键，而 OOB /
   Collaborator / 双会话这三条独立确认来源的产出键不同 ⇒ cross_confirmed 恒 False。
 
 覆盖：
@@ -26,7 +26,6 @@ import pytest
 try:
     from vulnclaw.ai.v100.orchestrator import V100Orchestrator
     from vulnclaw.ai.v100 import orchestrator_findings as of
-    from vulnclaw.ai.v100.orchestrator_stream import StreamVerifyMixin
     from vulnclaw.ai.v100.phases import phases_verify as pv
 except (ImportError, AttributeError) as exc:  # pragma: no cover - 缺依赖时跳过
     pytest.skip(f"verify 修复相关模块无法导入: {exc}", allow_module_level=True)
@@ -40,8 +39,8 @@ _INFRA_VERDICT = "Bundle解析失败，采用规则结果"
 
 
 def _key(v) -> tuple:
-    """去重 key：与生产 _finding_verify_key 同源（StreamVerifyMixin 是唯一实现）。"""
-    return StreamVerifyMixin._finding_verify_key(None, v)
+    """去重 key：与生产 _finding_verify_key 同源（V100Orchestrator 是唯一实现）。"""
+    return V100Orchestrator._finding_verify_key(None, v)
 
 
 def _vuln(fid: int = 1, **extra) -> dict:
@@ -88,10 +87,7 @@ class _FunnelPhase:
 
     @staticmethod
     def _finding_verify_key(v):
-        return StreamVerifyMixin._finding_verify_key(None, v)
-
-    async def _verify_with_burp_repeater(self, vuln):  # noqa: ARG002
-        return {}
+        return V100Orchestrator._finding_verify_key(None, v)
 
 
 def _wire_verify_light(monkeypatch):
@@ -201,7 +197,7 @@ def _enrich(**extra) -> dict:
 
 
 @pytest.mark.parametrize("source_key", [
-    "burp_confirmed", "burp_verified", "oob_confirmed",
+    "oob_confirmed",
     "collaborator_callback", "dual_session_confirmed",
 ])
 def test_cross_confirmed_from_each_source(source_key):
@@ -213,14 +209,14 @@ def test_cross_confirmed_from_each_source(source_key):
 
 def test_cross_confirm_source_records_first_hit():
     """多来源同时命中：source 记**第一个**命中键（元组顺序即优先级）。"""
-    f = _enrich(oob_confirmed=True, burp_verified=True)
+    f = _enrich(oob_confirmed=True, collaborator_callback={"interaction_id": "x"})
     assert f["cross_confirmed"] is True
-    assert f["cross_confirm_source"] == "burp_verified", f["cross_confirm_source"]
+    assert f["cross_confirm_source"] == "oob_confirmed", f["cross_confirm_source"]
 
 
 def test_cross_confirmed_false_when_no_source():
     """全假 ⇒ cross_confirmed 仍 False，且不留 cross_confirm_source。"""
-    f = _enrich(burp_confirmed=False, burp_verified=False, oob_confirmed=False,
+    f = _enrich(oob_confirmed=False,
                 collaborator_callback=False, dual_session_confirmed=False)
     assert f["cross_confirmed"] is False
     assert "cross_confirm_source" not in f

@@ -262,7 +262,7 @@ class JSDeepAnalyzer:
             return
         try:
             from vulnclaw.core.utils import active_proxy as _active_proxy
-            _px = _active_proxy()   # 2026-09-20：自建会话不得绕过 Burp
+            _px = _active_proxy()   # 2026-09-20：自建会话不得绕过用户配置的代理
             async with aiohttp.ClientSession() as session:
                 async with session.get(self.findings["source_map_url"], timeout=10, ssl=False, proxy=_px) as resp:
                     if resp.status == 200:

@@ -29,6 +29,76 @@ from vulnclaw.core.audit_receipt import build_receipt_chain
 from vulnclaw.core.logger import logger
 from vulnclaw.config.settings import settings
 
+
+def _split_target_host_port(target: str) -> tuple:
+    """把 target 拆成 (host, port) —— 供 `tool_usage.jsonl` 的 target 侧采集用。
+
+    为什么单独抽这个函数（2026-10-26 P3-1）
+    --------------------------------------
+    target_class 分层要的是「独立 target」计数，而同一 host:port 下不同 path
+    是**伪重复**（实测：ledger 里 3136 个 distinct target 字符串归一化后只剩
+    1 个 host）。所以必须归一化到 `scheme://host:port` 粒度再计数。
+
+    设计取舍：
+      · 失败/不可解析 ⇒ 返回 `("", "")` 而**不猜**。空值在报表里会被判
+        insufficient，而猜出来的值会被当成真实样本 —— 后者更危险。
+      · port 缺失时按 scheme 补默认（http→80、https→443），这样
+        `http://x` 与 `http://x:80` 不会算成两个 target。
+      · host 一律小写（DNS 不分大小写）；不做 IDN/punycode 转换（超出本项范围，
+        且转换错了会制造假 identity）。
+    """
+    raw = str(target or "").strip()
+    if not raw:
+        return ("", "")
+    # 必须**看起来像个目标**：要么带 scheme，要么是明确的 host:port。
+    # 裸 token（如 "not-a-url"、Windows 路径 "C:\\path\\f.txt"）一律不认 ——
+    # 实测踩过：给裸串补 "http://" 后 urlsplit 会把它整个当 host ⇒
+    # "not-a-url" 变成 host、"C:\\path\\f.txt" 变成 host="c" port=80。
+    # 这类假 identity 进了 target_class 分层会直接把计数算虚高。
+    low = raw.lower()
+    if "://" not in low:
+        head, sep, tail = raw.rpartition(":")
+        if not (sep and head and tail.isdigit()):
+            return ("", "")
+        raw = "http://" + raw
+    try:
+        from urllib.parse import urlsplit
+        parts = urlsplit(raw)
+        host = (parts.hostname or "").lower()
+        if not host:
+            return ("", "")
+        # 单字符 host：实测 `_runtime_cache` 里有 **56502** 条 `http://a:80`
+        # 这类占位/污染目标（`TARGET_IDENTITY_HYGIENE` 的 placeholder_host），
+        # 它们会把独立 target 计数直接算爆。真实世界里单字符主机名几乎不存在 ⇒
+        # 直接判为不可信。**例外**：IPv6 的 `[::1]` 形式保留（hostname 会解出多位，
+        # 不会落到这里）。
+        if len(host) <= 1:
+            return ("", "")
+        # UNC / Windows 路径：`\\srv\share:445` 会被 urlsplit 解成 host=`\\srv\share`
+        # （体检反馈 #4 实测）。反斜杠在 URL 里是非法字符，出现即判不可信 ——
+        # 这不是"猜"，是 RFC 3986 的字符集约束。
+        if "\\" in host:
+            return ("", "")
+        # 2026-10-27 修（体检反馈 #5）：端口解析失败时**不得猜 80**。
+        # 原实现 `except: port = 80` 与本函数 docstring 的「失败 ⇒ 返回 ("","") 而
+        # 不猜」直接矛盾；实测 `http://127.0.0.1:99999` ⇒ `('127.0.0.1', 80)`，
+        # 把"端口写错的目标"和"真的 80 端口"合并成同一个 identity（污染计数）。
+        # 现在：越界/非数字端口一律判不可信，返回空 —— 空会被报表判 insufficient，
+        # 猜出来的会被当真实样本，后者更危险。
+        try:
+            if parts.port is not None:
+                port = int(parts.port)
+            else:
+                port = 443 if (parts.scheme or "").lower() == "https" else 80
+        except (TypeError, ValueError):
+            return ("", "")
+        # TCP 端口合法区间；0 与 >65535 都不是可用目标端口。
+        if not (0 < port <= 65535):
+            return ("", "")
+        return (host, port)
+    except Exception:  # noqa: BLE001 - 解析失败不得影响调用审计
+        return ("", "")
+
 GOVERNANCE_VERSION = "1.0.0"
 _DIR_YAML = Path(__file__).resolve().parent / "data" / "tool_directory.yaml"
 _GENESIS = "0" * 64
@@ -158,8 +228,20 @@ class ToolGovernance:
         return st
 
     def record_result(self, name: str, success: bool,
-                      duration_ms: int = 0, error: str = "") -> None:
-        """健康记录 + 调用审计（tool_usage.jsonl）。"""
+                      duration_ms: int = 0, error: str = "",
+                      target: str = "", extra: Optional[Dict] = None) -> None:
+        """健康记录 + 调用审计（tool_usage.jsonl）。
+
+        `target` 是 2026-10-26 为 **P3-1（target_class 冷启动分层）**加的采集字段：
+        `tool_usage.jsonl` 此前只有 `ts/tool/capability/success/duration_ms/error`，
+        **没有任何目标侧标识** ⇒ 想按 target_class 分层时无从分组
+        （实测复核见 `core/data/cold_start_priors.py` 头部：8 个数据源里唯一同时带
+        「工具级 duration_ms」的源就是它，却缺 target）。
+        数值不能编，但**采集管线可以现在建好** —— 之后每次真实扫描都会自动累积。
+
+        刻意**可选且默认空**：既有调用点一行都不用改，老数据的行结构也保持可读
+        （缺字段 ≠ 空值，下游 `describe_insufficient_layers()` 会如实报 insufficient）。
+        """
         self._load_health()
         max_fail = int(((self.directory().get("defaults") or {}).get("health")
                         or {}).get("max_consecutive_failures", 3))
@@ -189,6 +271,12 @@ class ToolGovernance:
         self._save_health()
 
         spec = self.get_tool(name) or {}
+        # 2026-10-26 P3-1：拆出 host/port 而不是存整条 URL。
+        # 理由：target_class 分层要的是「独立 target」计数，而同一 host:port 下不同
+        # path（如 /a /b /c）是**伪重复**——实测 metrics/all.jsonl 57 个快照里 44 个
+        # 是同一个 127.0.0.1:8090，ledger 里 3136 个 distinct target 字符串归一化后
+        # 只剩 1 个 host。存整条 URL 会让下一个人再次踩到"计数虚高"的坑。
+        _host, _port = _split_target_host_port(target)
         row = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "tool": name,
@@ -196,7 +284,16 @@ class ToolGovernance:
             "success": bool(success),
             "duration_ms": int(duration_ms),
             "error": str(error or "")[:200],
+            "target_host": _host,
+            "target_port": _port,
         }
+        # 2026-11-01：工具自述的覆盖度等附加字段（nuclei `-sj`）。
+        # 只补新键，绝不覆盖上面 7 个核心字段 —— 否则工具能用 stderr 里的一行 JSON
+        # 伪造自己的 success/duration，审计行就不再可信。
+        if isinstance(extra, dict):
+            for _k, _v in extra.items():
+                if _k not in row and _v is not None:
+                    row[_k] = _v
         try:
             self.usage_file.parent.mkdir(parents=True, exist_ok=True)
             with open(self.usage_file, "a", encoding="utf-8") as fp:
@@ -335,10 +432,12 @@ class ToolGovernance:
             logger.debug(f"[ToolGov] pre_run 异常（忽略）: {exc}")
 
     def post_run(self, name: str, success: bool,
-                 duration_ms: int = 0, error: str = "") -> None:
+                 duration_ms: int = 0, error: str = "",
+                 target: str = "", extra: Optional[Dict] = None) -> None:
         try:
             self.record_result(name, success=success,
-                               duration_ms=duration_ms, error=error)
+                               duration_ms=duration_ms, error=error,
+                               target=target, extra=extra)
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[ToolGov] post_run 异常（忽略）: {exc}")
 

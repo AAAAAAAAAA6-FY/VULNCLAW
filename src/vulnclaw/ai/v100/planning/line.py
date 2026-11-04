@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Sequence
 from vulnclaw.core.logger import logger
 
 from .capabilities import Capability, build_capabilities
-from .chain_verifier import dry_run
+from .chain_verifier import dry_run, execute_chain
 from .planner import AttackChain, plan_chains
 
 __all__ = ["CHAIN_VULN_TYPE", "initial_facts_for", "chains_to_findings", "run_chain_planner_line"]
@@ -78,6 +78,107 @@ def chains_to_findings(chains: Sequence[AttackChain], *, target: str = "") -> Li
             "confidence": "中",
         })
     return out
+
+
+def _registered_step_executors() -> Dict[str, str]:
+    """链步骤 → 可执行动作的注册表（**唯一事实源**）。
+
+    当前只有 `phases_executor._CHAIN_EXECUTORS` 里登记过的**末步**有真实执行器
+    （`chain:ssrf_internal_access` / `chain:upload_exec_impact`）。
+    **中间步（如 `chain:ssrf_reach_intranet`）刻意没有执行器** ——
+    它们的效果目前无法被独立观测证明。
+
+    刻意不伪造：给中间步随便挂一个"发个请求就算成功"的执行器，就会让整条链
+    看起来 proven 而实际什么都没证明。缺执行器 ⇒ 该步记 `not_run`
+    ⇒ 整链按 `REQUIRED_STEP_UNPROVEN` 降级为 `static_only` ⇒ **不入报告**。
+    这是 fail-closed，不是缺陷。
+
+    加新链的正确顺序：先补"这一步能被什么观测证明"，再登记执行器，
+    最后由本表的守卫（tests/test_chain_no_dead_branch.py）确认可达。
+    """
+    try:
+        from vulnclaw.ai.v100.phases.phases_executor import _CHAIN_EXECUTORS
+
+        return dict(_CHAIN_EXECUTORS)
+    except Exception as exc:  # noqa: BLE001 - 取不到注册表 ⇒ 没有任何步可执行
+        logger.debug(f"🔗 [链执行] 执行器注册表不可用: {exc}")
+        return {}
+
+
+def _make_step_runner(orchestrator: Any):
+    """构造 `execute_chain` 的 runner：逐步派发到已登记的执行动作。
+
+    未登记的步骤返回 `{"executed": False, "reason": "no_executor_for_step"}`
+    —— **绝不**假装成功。
+    """
+
+    async def _runner(step: Any) -> Dict[str, Any]:
+        cap_id = str(getattr(step, "capability_id", "") or "")
+        table = _registered_step_executors()
+        method_name = table.get(cap_id)
+        if not method_name:
+            return {"executed": False, "capability": cap_id,
+                    "reason": "no_executor_for_step（该步无可证明的执行动作）"}
+        fn = getattr(orchestrator, method_name, None)
+        if fn is None:
+            return {"executed": False, "capability": cap_id,
+                    "reason": f"executor_not_bound:{method_name}"}
+        try:
+            out = await fn(_step_to_finding_seed(step))
+        except Exception as exc:  # noqa: BLE001 - 单步失败如实返回，不吞成成功
+            return {"executed": False, "capability": cap_id,
+                    "reason": f"step_error: {exc}"[:200]}
+        return {"executed": True, "capability": cap_id, "result": out}
+
+    return _runner
+
+
+def _step_to_finding_seed(step: Any) -> Dict[str, Any]:
+    """把链步骤投影成一个最小 finding 种子，喂给既有 `_chain_*` 执行器。
+
+    既有执行器的签名是 `(self, finding)`，只吃 `url / parameter / evidence`
+    三个键。链步骤本身不带这些（它带 capability_id / requires / produces），
+    故这里做**显式投影**，绝不凭空造证据：拿不到就留空，
+    执行器会因"无 url/param/内网地址"自然返回 0（fail-closed）。
+    """
+    return {
+        "url": str(getattr(step, "path", "") or ""),
+        "parameter": "",
+        "evidence": "",
+        "chain_step": str(getattr(step, "capability_id", "") or ""),
+        "chain_requires": list(getattr(step, "requires", ()) or ()),
+        "chain_produces": list(getattr(step, "produces", ()) or ()),
+    }
+
+
+def _adjudicate_execution(chain: Any, result: Dict[str, Any]) -> Dict[str, Any]:
+    """把 `execute_chain` 的原始结果交给 `core/chain_proof` 裁决。
+
+    **核心不变量**：执行过 ≠ 证明成立。只有 `verdict == proven` 的步才计入，
+    且各步必须来自**同一次执行**（run_id 一致）才允许拼成完整见证。
+    """
+    from vulnclaw.core.chain_proof import (
+        VERDICT_PROVEN,
+        aggregate_chain_strength,
+    )
+
+    if not isinstance(result, dict) or not result.get("executed"):
+        return {"strength": "static_only", "claim_status": "inconclusive",
+                "reason_code": "NOT_EXECUTED",
+                "reason": str((result or {}).get("reason") or "未执行")}
+
+    run_id = str(getattr(chain, "id", "") or "chain")
+    steps = []
+    for r in (result.get("results") or []):
+        if not isinstance(r, dict):
+            continue
+        ok = bool(r.get("executed")) and not r.get("error")
+        steps.append({
+            "claim_id": str(r.get("capability") or "?"),
+            "verdict": VERDICT_PROVEN if ok else "inconclusive",
+            "run_id": run_id if ok else "",
+        })
+    return aggregate_chain_strength(steps, complete_witness_runs=[run_id])
 
 
 def _register_pending_reason() -> None:
@@ -152,6 +253,41 @@ async def run_chain_planner_line(orchestrator: Any) -> int:
             logger.info("🔗 [链规划] 无可闭合的可行链（规划的链都被干跑否决）")
             return 0
 
+        # ---- 真执行（2026-10-27 接线）：`chain_verifier.execute_chain` 此前零生产
+        # 调用点 ⇒ 真执行通路从未跑过。三重闸见 settings.chain_planner_allow_real：
+        #   ① 链 pre/post 闭合（上面 dry_run 已判） ② 本开关  ③ danger_guard
+        # **默认关闭** ⇒ 与接线前行为逐字一致。
+        # 关键：真执行**过 ≠ 证明成立**。执行产出必须经 `core/chain_proof` 聚合裁决，
+        # 只有整链 proven（且同一次执行、有完整见证）才允许入报告。
+        real = bool(_flag("chain_planner_allow_real", False))
+        executed_runs: Dict[str, Any] = {}
+        if real:
+            for ch in closed:
+                try:
+                    res = await execute_chain(
+                        ch, runner=_make_step_runner(orchestrator),
+                        initial_facts=initial, caps=caps, allow_real=True)
+                except Exception as exc:  # noqa: BLE001 - 执行异常不得阻断产线
+                    logger.debug(f"🔗 [链执行] {ch.id} 异常（记未执行）: {exc}")
+                    res = {"executed": False, "reason": f"执行异常: {exc}"}
+                chain_id = str(getattr(ch, "id", "") or "")
+                executed_runs[chain_id] = _adjudicate_execution(ch, res)
+                logger.info(
+                    f"🔗 [链执行] {ch.id}: executed={res.get('executed')} "
+                    f"strength={executed_runs[chain_id].get('strength')} "
+                    f"（{res.get('reason') or ''}）")
+
+        # 真执行若已开启，则**只有 proven 的链**才配谈入账；
+        # 未 proven 的链保持原路径（待复核台账），绝不因"执行过"而升级。
+        if real:
+            proven_ids = {
+                cid for cid, adj in executed_runs.items()
+                if str(adj.get("claim_status") or "") == "proven"
+            }
+            if not proven_ids:
+                logger.info(
+                    f"🔗 [链执行] {len(closed)} 条闭合链真执行后**无一 proven** "
+                    f"⇒ 全部降级待复核（执行过 ≠ 证明成立）")
         auto = bool(_flag("chain_planner_auto_report", False))
         _register_pending_reason()
         made = 0

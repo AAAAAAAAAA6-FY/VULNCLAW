@@ -46,7 +46,7 @@ def _tracked_cred_files() -> list:
     try:
         out = subprocess.run(["git", "ls-files", "docs/reports/"],
                              cwd=str(ROOT), capture_output=True, text=True, check=True).stdout
-    except Exception:
+    except Exception:  # noqa: BLE001 - [default_val] 无报告即空列表
         return []
     return [f for f in out.splitlines() if pathlib.Path(f).name.startswith("REGRESSION_CREDENTIAL_")]
 

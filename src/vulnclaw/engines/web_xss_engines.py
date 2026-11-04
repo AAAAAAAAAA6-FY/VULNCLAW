@@ -19,6 +19,9 @@ from vulnclaw.core.utils import (
     build_attack_url, async_get, obfuscate_payload,
 )
 from vulnclaw.engines.base import BaseEngine, _parse_response, is_server_output
+from vulnclaw.core.shadow_predicate import (
+    RECORD_DIVERGENCE, attribute, run_shadow, shadow_enabled,
+)
 from typing import Dict, List, Optional, Tuple
 
 
@@ -431,17 +434,21 @@ class XSSEngine(BaseEngine):
             else:
                 text = await resp.text()
 
-            if test_payload in text:
+            if test_payload in text or test_payload.replace('_', '%5F') in text or test_payload.replace('_', '&#95;') in text:
+                # weak7 来源闸门（层1）：错误页/access-log 页整页回显 query 串时
+                # 随机探针也会出现 —— 那不是应用反射，预筛直接判否
+                # （层2 基线天然成立：探针随机，正常基线不含；层3 不适用：无 HTML 语义）。
+                if isinstance(resp, tuple) and len(resp) >= 3:
+                    try:
+                        from vulnclaw.core.response_origin import classify_origin as _wx_origin_fn
+                        _wx_origin = _wx_origin_fn(resp[0], text, resp[2])
+                        if _wx_origin.source in ("edge", "generic_error"):
+                            return False
+                    except ImportError as _wire_err:
+                        logger.error(f"❌ response_origin 接线错误（不得静默降级）: {_wire_err}")
+                    except Exception as _run_err:
+                        logger.debug(f"suppressed exception (response_origin 运行时异常，保守放行): {_run_err}")
                 return True
-
-            encoded_variants = [
-                test_payload,
-                test_payload.replace('_', '%5F'),
-                test_payload.replace('_', '&#95;'),
-            ]
-            for variant in encoded_variants:
-                if variant in text:
-                    return True
 
             return False
         except Exception:  # noqa: BLE001
@@ -513,10 +520,13 @@ class XSSEngine(BaseEngine):
             ]
             if not any(v and v in text for v in core_variants):
                 # ---- 层 3：无结构反射，仅认"事件处理器=形态" ----
-                for word in ('onerror', 'onload', 'onmouseover', 'onfocus', 'ontoggle'):
-                    if word in payload.lower() and (word + '=') in text_lower:
-                        return True
-                return False
+                # 2026-11-04：判定体抽成 `_layer3_handler_hit`（**逐字搬运**，
+                # 行为零变更），再用影子判据观察「如果要求事件处理器必须落在
+                # 标签内的属性位，会少掉哪些命中」。生产的返回值仍是 hit，
+                # 影子结果只落归因、不参与返回（见 core/shadow_predicate.py）。
+                hit = self._layer3_handler_hit(text_lower, payload)
+                self._shadow_layer3(text, payload, hit)
+                return hit
 
         # ---- 层 2：上下文可达性（P2-②）----
         ctx = self._locate_reflection_context(text, payload)
@@ -529,6 +539,51 @@ class XSSEngine(BaseEngine):
                 return True
             return False  # HTML 标签型落在 script 字符串内 = 死 payload
         return True
+
+    def _layer3_handler_hit(self, text_lower: str, payload: str) -> bool:
+        """层 3 判定体：payload 未回显时，仅认"事件处理器=形态"。
+
+        **逐字搬运自 2026-09-15 的内联循环**（见 `_is_xss_reflected` 的 docstring
+        与 `docs/records/incidents/2026-09-08-spa-shell-keyword-false-positives.md`）。
+        抽成函数的唯一理由是让影子判据有一个可观测、可回滚的接缝：观察代码挂在
+        调用点，判定体本身不动。改这里的任何字符都属于判据变更，必须走
+        `scripts/predicate_mutation.py` + benchmark 差分。
+        """
+        payload_lower = payload.lower()
+        for word in ('onerror', 'onload', 'onmouseover', 'onfocus', 'ontoggle'):
+            if word in payload_lower and (word + '=') in text_lower:
+                return True
+        return False
+
+    def _shadow_layer3(self, text: str, payload: str, primary: bool) -> None:
+        """影子观察（**返回值丢弃，绝不影响本方法的调用方**）。
+
+        候选判据：事件处理器不仅要出现在正文里，还要落在 HTML 标签的属性位
+        （`<` 之后、`>` 之前）。理由——`<p>onerror=alert(1)</p>` 这种文本节点里
+        的 `onerror=` 不会执行，但当前层 3 会判命中。这是**候选**判据，是否采纳
+        由离线聚合 + benchmark 差分决定，生产值不变。
+        """
+        if not shadow_enabled():
+            return
+        try:
+            result = run_shadow(
+                "web_xss._is_xss_reflected.layer3_handler_in_tag",
+                primary,
+                lambda: any(
+                    w in payload.lower()
+                    and _handler_in_tag_position(text.lower(), w)
+                    for w in ('onerror', 'onload', 'onmouseover', 'onfocus', 'ontoggle')
+                ),
+            )
+            attribute(
+                result,
+                inputs={"text": text, "payload": payload},
+                reason="层 3：事件处理器=形态 vs 事件处理器需落在标签属性位",
+                extra={"engine": "xss", "stage": "layer3"},
+                sampling=RECORD_DIVERGENCE,
+            )
+        except Exception:  # noqa: BLE001 - 观察者永远不能拖垮判定
+            return
 
     def _extract_reflected_evidence(self, text: str, payload: str) -> str:
         ctx = self._locate_reflection_context(text, payload)
@@ -778,3 +833,21 @@ class XSSEngine(BaseEngine):
         return False
 
 
+def _handler_in_tag_position(text_lower: str, word: str) -> bool:
+    """`word + '='` 是否出现在某个 HTML 标签的属性位（`<` 之后、`>` 之前）。
+
+    与 `_locate_reflection_context` 的 attr 判据同构：取命中位置之前的最后一个
+    `<` 与 `>`，只有 `<` 更靠后（说明还在标签内部）才算属性位。找不到 `<`
+    一律不算——纯文本节点里的 `onerror=` 不会执行。
+    """
+    needle = word + '='
+    start = 0
+    while True:
+        idx = text_lower.find(needle, start)
+        if idx < 0:
+            return False
+        lt = text_lower.rfind('<', 0, idx)
+        gt = text_lower.rfind('>', 0, idx)
+        if lt >= 0 and lt > gt:
+            return True
+        start = idx + 1

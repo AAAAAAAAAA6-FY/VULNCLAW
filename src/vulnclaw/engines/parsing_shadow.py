@@ -199,7 +199,7 @@ class ParsingShadowEngine(BaseEngine):
         variant_query = urlencode(variant_pairs, doseq=True)
         return {
             "type": "parsing_shadow_auth_semantic_divergence",
-            "severity": "medium",
+            "severity": "Medium",
             "title": "鉴权/状态参数存在解析语义分歧，可致权限校验旁路",
             "description": (
                 f"参数 {param} 用于鉴权/状态判定，但针对相同取值的'显式否定'（HTTP {neg_status}）"
@@ -257,7 +257,8 @@ class ParsingShadowEngine(BaseEngine):
                 continue
             if len(vt) < self.MIN_MEANINGFUL_LEN:
                 continue
-            severity = "medium" if (base_status in (401, 403, 404) and self._looks_like_error(base_text)) else "low"
+            # 2026-11-02 severity 收口：写点统一标准 Title 档位（canonical_severity 契约）
+            severity = "Medium" if (base_status in (401, 403, 404) and self._looks_like_error(base_text)) else "Low"
             return self._build_path_finding(target, vpath, baseline, resp, severity)
         return None
 
@@ -291,9 +292,9 @@ class ParsingShadowEngine(BaseEngine):
             "url": target,
             "parameter": "",
             "evidence": f"status {bs}->{vs}; variant={vpath}; len {len(baseline[1] or '')}->{len(vt or '')}B; 内容非错误页",
-            "confidence": "medium" if severity == "medium" else "low",
+            "confidence": "medium" if severity == "Medium" else "low",
             "method": "GET",
-            "cvss": 5.0 if severity == "medium" else 3.5,
+            "cvss": 5.0 if severity == "Medium" else 3.5,
         }
 
     # ------------------------------------------------------------

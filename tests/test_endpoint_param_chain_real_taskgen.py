@@ -2,7 +2,7 @@
 """端点级任务参数断链 — 真实 _generate_tasks 链路测试（2026-10-19）。
 
 驱动真 phases_taskgen._generate_tasks：brief 只喂 crawled_endpoints（模拟第五轮
-fast 扫描实测态：url_params/forms/burp_params 全空），断言：
+fast 扫描实测态：url_params/forms 全空），断言：
 1. 参数级任务 param 集含爬虫端点真实参数名（name/q/cmd/url），不再退化 generic；
 2. 端点级任务（source=crawl）对 /ssti?name=hello 生成 param="name"。
 """

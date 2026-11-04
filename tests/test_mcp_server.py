@@ -196,8 +196,6 @@ class TestMCPJsonRpcHandler:
             "scan.deep",
             "engine.list",
             "engine.run",
-            "burp.scan",
-            "burp.intruder",
             # 2026-10-16（第三轮 K）：新增 agent 驱动原语，主代理裁决补钉
             "http.probe",
             "hypothesis.create",

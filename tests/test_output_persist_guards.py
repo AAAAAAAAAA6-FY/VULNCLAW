@@ -15,7 +15,7 @@
 2. `runners/scan_runner.py::main_async` 的 `except KeyboardInterrupt:` 裸`return`
    ⇒ 报告落盘段在其后，"跑太久所以 Ctrl+C"恰恰是唯一拿不到报告的路径。
 3. `cli.py::_read()` 只包"文件是否存在"，没包真正会失败的 `open+read`
-   ⇒ 中文 locale Windows 上 Burp/ZAP 的 GBK XML 触发 UnicodeDecodeError
+   ⇒ 中文 locale Windows 上外部扫描器导出的 GBK XML 触发 UnicodeDecodeError
    （ValueError 子类）整条逃出 `main()` ⇒ rc=1 + 裸 traceback，而"文件不存在"
    是干净 rc=2 ⇒ 同一函数两种失败模式契约不一致。
 
@@ -35,6 +35,36 @@ import json
 import os
 
 import pytest
+
+
+# ---------------------------------------------------------------- 阶段闭包
+def _reachable_phase_fns(tree, root_name="main_async"):
+    """返回 `root_name` 及其**实际调用**的模块级函数（传递闭包，按名解析）。
+
+    2026-10-26：main_async 拆成阶段函数后，计时器埋点/落盘/挂载都搬进了阶段函数。
+    守卫的意图是「接线存在」，不是「字面写在 main_async 体内」⇒ 用可达闭包定位。
+    只沿**模块级函数**的调用边展开（不猜方法调用），找不到就是找不到 ⇒ 不会假绿。
+    """
+    defs = {}
+    for n in tree.body:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            defs[n.name] = n
+    if root_name not in defs:
+        return []
+    seen, stack = {root_name}, [root_name]
+    while stack:
+        cur = stack.pop()
+        for c in ast.walk(defs[cur]):
+            if (isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+                    and c.func.id in defs and c.func.id not in seen):
+                seen.add(c.func.id)
+                stack.append(c.func.id)
+    return [defs[k] for k in defs if k in seen]
+
+
+def _fns_with_root(tree, root_name="main_async"):
+    """闭包内所有函数节点（供 `ast.walk` 逐个扫）。"""
+    return _reachable_phase_fns(tree, root_name)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UTILS_PY = os.path.join(ROOT, "src", "vulnclaw", "core", "utils.py")
@@ -185,9 +215,12 @@ def test_main_json_report_not_opened_for_writing():
 
 def test_main_json_report_write_goes_through_atomic_helper():
     """正向：落盘必须真的经原子 helper（防止"删掉裸 open"被当成修复）。"""
-    fn = _func(_tree(SCAN_RUNNER_PY), "main_async", SCAN_RUNNER_PY)
-    assert "atomic_write_text" in ast.unparse(fn), \
-        "main_async 里找不到 atomic_write_text —— 主报告落盘路径被删掉了？"
+    # 2026-10-26：扫描范围 = main_async + 它实际调用的阶段函数（闭包）。
+    # 落盘搬进了 _phase_persist_json，但「必须经原子 helper」这条**不变**。
+    fns = _fns_with_root(_tree(SCAN_RUNNER_PY))
+    assert fns, "找不到 main_async（函数改名？守卫需同步）"
+    assert any("atomic_write_text" in ast.unparse(f) for f in fns), \
+        "main_async（含阶段函数）里找不到 atomic_write_text —— 主报告落盘路径被删掉了？"
 
 
 def test_html_report_not_opened_for_writing():
@@ -261,12 +294,17 @@ def test_report_write_is_outside_try_finally():
     tree = _tree(SCAN_RUNNER_PY)
     fn = _func(tree, "main_async", SCAN_RUNNER_PY)
     _try, _handler = _keyboard_interrupt_handler(fn)
-    aliases = _imported_aliases(fn, "atomic_write_text")
-    assert aliases, "main_async 里没有 import atomic_write_text —— 主报告落盘路径被删掉了？"
-    calls = [n for n in ast.walk(fn)
+    # 2026-10-26：落盘已搬进 _phase_persist_json ⇒ 在闭包里找别名与调用。
+    # 断言「不得被 try 包住」的口径不变：闭包里任何一处落盘若落回 try 体内 ⇒ 红。
+    fns = _fns_with_root(tree)
+    aliases = set()
+    for f in fns:
+        aliases |= _imported_aliases(f, "atomic_write_text")
+    assert aliases, "main_async（含阶段函数）里没有 import atomic_write_text —— 主报告落盘路径被删掉了？"
+    calls = [n for f in fns for n in ast.walk(f)
              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
              and n.func.id in aliases]
-    assert calls, f"main_async 里没有 atomic_write_text(...) 调用（别名 {sorted(aliases)}）"
+    assert calls, f"main_async（含阶段函数）里没有 atomic_write_text(...) 调用（别名 {sorted(aliases)}）"
     inside = [n.lineno for n in calls if any(n is m for m in ast.walk(_try))]
     assert not inside, f"主报告落盘被放回 try 体内了（行 {inside}）—— 提前 return 会跳过它"
 
@@ -288,9 +326,9 @@ def _run_cli(argv):
 def gbk_file(tmp_path):
     """造一个**不是 UTF-8** 的 XML：中文 GBK 序列（D6 D0）在 UTF-8 下非法。
 
-    这正是中文 locale Windows 上 Burp / ZAP 导出的 XML 的真实编码。
+    这正是中文 locale Windows 上外部扫描器导出的 XML 的真实编码。
     """
-    p = tmp_path / "burp_issues.xml"
+    p = tmp_path / "issues.xml"
     p.write_bytes(
         '<?xml version="1.0"?><issues><issue>'.encode("utf-8")
         + "中文字段".encode("gbk")
@@ -723,3 +761,43 @@ def test_engine_audit_engine_selection_wired_in_main():
     assert "select_engines" in wired, (
         "main() 里 `engines` 不是经 select_engines() 赋值的 ⇒ 引擎集合又回到 AST 口径"
         f"（实际调用: {wired!r}）")
+
+# ==========================================================================
+# 8) report 阶段超时 ⇒ _phase_v100_scan 不得向下游透传 None（2026-10-30）
+# ==========================================================================
+# 实测事故：第 6 次 8791 扫描 report 阶段超时 900s，SH17.1 语义让
+# V100Orchestrator.run() 返回 None ⇒ _phase_v100_scan 原样透传 ⇒
+# _phase_persist_json 写出 4 字节 "null" 主报告 + HTML/降级报告全炸
+# （'NoneType' object has no attribute 'get'），整轮 findings 全丢。
+# 修复契约：_phase_v100_scan 收到非 dict 时必须自造 error stub（与
+# except KeyboardInterrupt/except 分支同构），让下游永远拿到可落盘的 dict。
+class _FakeTimer:
+    """_ptimer 最小桩：_phase_v100_scan 只调 add_duration。"""
+    def add_duration(self, *_a, **_k):
+        pass
+
+
+def test_v100_phase_none_return_becomes_stub_report():
+    """run_v100_scan 返回 None（report 阶段超时）⇒ _phase_v100_scan 返回 stub dict。"""
+    import asyncio
+    from types import SimpleNamespace
+
+    from vulnclaw.runners import scan_runner as sr
+
+    async def _fake_none(*a, **k):
+        return None
+
+    orig = sr.run_v100_scan
+    sr.run_v100_scan = _fake_none
+    try:
+        args = SimpleNamespace(dag=False, max_tasks=10, initial_qps=5,
+                               resume_scan=False, profile="fast", adaptive=False,
+                               deep=False, dangerous=False)
+        report = asyncio.run(sr._phase_v100_scan(args, "http://t", None, _FakeTimer()))
+    finally:
+        sr.run_v100_scan = orig
+    assert isinstance(report, dict), (
+        f"report 阶段超时（SH17.1 返回 None）被原样透传 ⇒ 落盘段拿 None 会炸出 4B null 报告，"
+        f"实际返回: {type(report).__name__}")
+    assert report.get("vulnerabilities") == []
+    assert "error" in report

@@ -28,7 +28,7 @@ tools:
     when_to_use: "需要已知 CVE/配置类模板匹配"
     limitations: "模板未跑完 != 无漏洞"
     side_effect: read
-    ver: "3.3.8"
+    ver: "3.11.1"
     danger: guarded
   # 2026-10-25 恢复：Burp 能力替代链的两块拼图。
   # ⚠️ 这两条曾在对话1 的未提交改动里，我一次 git checkout 回退把它们丢了（本文件在 git

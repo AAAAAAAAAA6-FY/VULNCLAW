@@ -111,11 +111,11 @@ class TestEvidenceMerge:
 
     def test_same_strength_merges_evidence(self):
         a = _f()
-        b = _f(nuclei_result="template-hit", burp_verified=True)
+        b = _f(nuclei_result="template-hit", cross_tool_confirmed=True)
         kept, _ = deterministic_dedupe([a, b])
         assert len(kept) == 1
         assert kept[0]["nuclei_result"] == "template-hit"
-        assert kept[0]["burp_verified"] is True
+        assert kept[0]["cross_tool_confirmed"] is True
 
     def test_stronger_update_keeps_weak_hardproof(self):
         weak = _f(severity="Low", verdict="suspicious", confidence="low",

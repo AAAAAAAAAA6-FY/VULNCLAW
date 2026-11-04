@@ -11,7 +11,6 @@ def grad(finding):
 class TestVerdictGrading:
     def test_confirm_hard_evidence(self):
         assert grad({"exploited": True, "ai_verdict": "真实漏洞"}) == "confirm"
-        assert grad({"burp_verified": True}) == "confirm"
         assert grad({"cross_confirmed": True}) == "confirm"
         assert grad({"collaborator_callback": {"interaction_id": "x"}}) == "confirm"
         assert grad({"oob_confirmed": True}) == "confirm"

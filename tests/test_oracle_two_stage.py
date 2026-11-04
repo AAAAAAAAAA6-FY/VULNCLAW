@@ -42,27 +42,50 @@ LEGACY_EXTRA_REPR = {
         "'sqlite error', 'quotation mark']}}}"
     ),
     "dom_xss": "{'path': '/dom-xss', 'inject': 'hash'}",
+    # 8791（poc_meta_lab）接入后本条扩了 /order/create（query 形态）与
+    # json/echo_keys（/api/order 只读 JSON body 的形态）—— 旧值已不能满足
+    # 该靶场，等价性基线随之更新。键序仍是候选表的书写顺序。
     "biz_negative_amount": (
-        "{'logic': {'mode': 'violation', 'path': '/api/order', 'param': 'price', "
+        "{'logic': {'mode': 'violation', "
+        "'path': ['/api/order', '/logic/vuln/charge', '/order/create'], "
+        "'param': ['price', 'amt'], "
+        "'json': {'path': '/api/order', "
+        "'template': {'total': '{value}', 'items': [{'price': '{value}'}]}}, "
+        "'echo_keys': ['price', 'total', 'amount', 'amt'], "
         "'violation': {'patterns': ['\"total\"\\\\s*:\\\\s*-\\\\d', "
-        "'\"amount\"\\\\s*:\\\\s*-\\\\d']}}}"
+        "'\"amount\"\\\\s*:\\\\s*-\\\\d', 'balance=-\\\\d']}}}"
     ),
+    # 同上：/coupon/claim + coupon_id（8791）并进允许列表；param 与 value
+    # 按位对应（coupon_id↔PROBE 给 8791，code↔SAVE10 给 local_lab/mega_lab）。
     "biz_coupon_reuse": (
-        "{'logic': {'mode': 'repeatable', 'path': '/api/coupon', 'param': 'code', "
-        "'value': 'SAVE10', 'success_patterns': ['\"status\"\\\\s*:\\\\s*\"applied\"', "
-        "'\"success\"\\\\s*:\\\\s*true']}}"
+        "{'logic': {'mode': 'repeatable', "
+        "'path': ['/api/coupon', '/logic/vuln/coupon', '/coupon/claim'], "
+        "'param': ['coupon_id', 'code'], 'value': ['PROBE', 'SAVE10'], "
+        "'success_patterns': ['\"status\"\\\\s*:\\\\s*\"applied\"', "
+        "'\"success\"\\\\s*:\\\\s*true', 'coupon\\\\s+\\\\S+\\\\s+ok']}}"
+    ),
+    "biz_state_bypass": (
+        "{'logic': {'mode': 'repeatable', 'path': '/logic/vuln/pay', 'param': 'oid', "
+        "'value': '1', 'success_patterns': ['state\\\\s+bypass']}}"
+    ),
+    "biz_reset_token_bypass": (
+        "{'logic': {'mode': 'violation', 'path': '/logic/vuln/reset', "
+        "'param': ['token', 'user'], "
+        "'violation': {'patterns': ['reset\\\\s+ok\\\\s*\\\\(\\\\s*impersonated']}}}"
     ),
     "blind_ssrf": "{'path': '/ssrf-blind'}",
     "cmd_blind": "{'path': '/cmdi-blind'}",
 }
 
-#: 7 条锚点 = 这 7 个 spec（按 spec 计；展开键值对为 19 个）
+#: 8 条锚点 = 这 8 个 spec（按 spec 计）；biz 三条锚点值允许列表（同一 spec
+#: 服务多套靶场：local_lab /api/*，mega_lab /logic/vuln/*）
 ANCHOR_SPEC_IDS = tuple(sorted(LEGACY_EXTRA_REPR))
 
 #: 这些**具体靶场路径**改造后不许再出现在声明字典里（只许在候选表里）
 HARDCODED_PATHS = ("/guestbook", "/guestbook/list", "/notes", "/notes/search",
                    "/dom-xss", "/api/order", "/api/coupon", "/ssrf-blind",
-                   "/cmdi-blind")
+                   "/cmdi-blind", "/logic/vuln/charge", "/logic/vuln/coupon",
+                   "/logic/vuln/pay", "/logic/vuln/reset")
 
 
 def _specs():
@@ -72,14 +95,14 @@ def _specs():
 # ============================================================================
 # A. 锚点条数与清单
 # ============================================================================
-def test_anchor_count_is_seven():
-    """锚点条数 = 7（按 spec 计），且候选表覆盖的正是这 7 条。
+def test_anchor_count_is_nine():
+    """锚点条数 = 9（按 spec 计），且候选表覆盖的正是这 9 条。
 
-    诚实说明：文档说"7 条"，`grep oracle` 会命中 8 行注释，那是**注释里的字**。
-    真正可机械判定的是"detect.extra 里出现了靶场绑定键的 spec"——恰好 7 个。
-    若哪天有人加/删一条，这条断言会先红，逼他解释数字为什么变了。
+    诚实说明：biz 四条的 path/param/value 允许列表（同一 spec 服务多套靶场：
+    local_lab /api/* 与 mega_lab /logic/vuln/*）。若哪天有人加/删一条，
+    这条断言会先红，逼他解释数字为什么变了。
     """
-    assert len(B._ORACLE_ANCHOR_CANDIDATES) == 7, (
+    assert len(B._ORACLE_ANCHOR_CANDIDATES) == 9, (
         f"锚点 spec 数变了：{sorted(B._ORACLE_ANCHOR_CANDIDATES)}"
     )
     assert tuple(sorted(B._ORACLE_ANCHOR_CANDIDATES)) == ANCHOR_SPEC_IDS
@@ -140,7 +163,7 @@ def test_two_stage_oracles_actually_applied():
     这是本仓头号缺陷族「声明 ≠ 接线」的专项守卫：`_ORACLE_ANCHORS_APPLIED`
     为 0 说明回填从未执行 ⇒ BUILTIN_SPECS 里的 extra 只剩判据（锚点全丢）。
     """
-    assert B._ORACLE_ANCHORS_APPLIED == 7, (
+    assert B._ORACLE_ANCHORS_APPLIED == 9, (
         f"两段式回填只作用于 {B._ORACLE_ANCHORS_APPLIED} 条 spec"
     )
 
@@ -191,8 +214,11 @@ def test_candidates_table_is_the_only_place_with_paths():
     all_anchors = {}
     for sid, cand in B._ORACLE_ANCHOR_CANDIDATES.items():
         for k, v in cand["anchors"].items():
-            if isinstance(v, str) and v.startswith("/"):
-                all_anchors[v] = f"{sid}.{k}"
+            # path 类值允许 str 或 list[str]（biz 三条多靶场锚点）
+            cand_vals = v if isinstance(v, (list, tuple)) else [v]
+            for item in cand_vals:
+                if isinstance(item, str) and item.startswith("/"):
+                    all_anchors[item] = f"{sid}.{k}"
     for p in HARDCODED_PATHS:
         assert p in all_anchors, f"候选表里找不到路径 {p}"
     assert len(B._ORACLE_ANCHOR_SHAPES) == 4, (

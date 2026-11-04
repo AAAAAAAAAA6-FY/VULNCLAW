@@ -61,6 +61,6 @@ def test_manifest_json_matches_the_markdown_source():
     assert data["summary"] == live["summary"], (
         "JSON 清单的 summary 与当前源码不一致 => JSON 已过期")
     assert [t["name"] for t in data["tools"]] == [t["name"] for t in live["tools"]]
-    for d, l in zip(data["tools"], live["tools"]):
-        assert d["classification"] == l["classification"], (
-            f"{d['name']} 的分类已变但 JSON 没重生成")
+    for declared, live_tool in zip(data["tools"], live["tools"]):
+        assert declared["classification"] == live_tool["classification"], (
+            f"{declared['name']} 的分类已变但 JSON 没重生成")

@@ -48,10 +48,10 @@ def _im(roles, **kw):
 class TestListIdentities:
     def test_ins_roles_first(self):
         """`ins:*` 是用户显式给的账号 → 价值最高，必须排最前。"""
-        im = _im(["default", "ins:admin", "burp_x"])
+        im = _im(["default", "ins:admin", "ext_x"])
         ids = im.list_identities()
         assert ids[0] == "ins:admin"
-        assert set(ids) == {"ins:admin", "default", "burp_x"}
+        assert set(ids) == {"ins:admin", "default", "ext_x"}
 
     def test_dedup_and_strip(self):
         im = _im([" default ", "default", "", "ins:a"])

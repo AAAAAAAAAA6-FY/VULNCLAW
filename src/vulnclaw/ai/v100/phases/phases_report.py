@@ -238,7 +238,7 @@ def _sigma_score(vuln: Dict) -> 'tuple[int, str]':
     s = 0
     if vuln.get('exploited') or vuln.get('exploit_verified'):
         s += 3
-    for _k in ("burp_verified", "cross_confirmed", "cross_tool_confirmed",
+    for _k in ("cross_confirmed", "cross_tool_confirmed",
                "oob", "oob_verified", "sqlmap_confirmed"):
         if vuln.get(_k):
             s += 2
@@ -250,7 +250,7 @@ def _sigma_score(vuln: Dict) -> 'tuple[int, str]':
         s += 1
     elif "真实" in _verdict or "高置信" in _verdict or _verdict == "real":
         s += 2
-    _sources = [k for k in ("evidence", "nuclei_result", "sqlmap_extracted", "burp_evidence", "oob_evidence")
+    _sources = [k for k in ("evidence", "nuclei_result", "sqlmap_extracted", "oob_evidence")
                  if vuln.get(k)]
     if len(_sources) >= 2:
         s += 1
@@ -275,7 +275,6 @@ def _build_evidence_chain(vuln: Dict, cap_len: int = 4000) -> List[str]:
         ("sqlmap_extracted", "sqlmap"),
         ("engine_confidence", "引擎置信度"),
         ("ai_verdict", "AI 裁决"),
-        ("burp_evidence", "Burp"),
         ("oob_evidence", "OOB 回调"),
     )
     for key, label in order:
@@ -298,33 +297,6 @@ def _build_evidence_chain(vuln: Dict, cap_len: int = 4000) -> List[str]:
             break
         out.append(p)
     return out
-
-
-async def _late_harvest_burp(self) -> None:
-    """报告前的 Burp 延迟收割（2026-09-21，Burp 能力最大化）。
-
-    为什么必须在报告前**再收一次**：`BURP_CANCEL_ON_FINISH=0` 之后，等待窗口（默认 240s）
-    到点并不会终止 Burp 的 crawl+audit —— 它会在平台继续跑 verify/extras/report 期间**自己跑完**，
-    并把 issue 增量写进扩展桥的 `audit_issues.jsonl`。而 extras 阶段那次收割只覆盖等待窗口内
-    产出的 issue ⇒ 后台跑完的结果**永远进不了报告**（上一轮 `burp_findings=0` 的一半原因在此）。
-    这也正是用户截图里"Burp 任务还在跑、报告里却什么都没有"的机制。
-
-    纯本地增量读：零目标负载、零 Burp 请求。链路 = 桥 JSONL 增量 → 归一化 → scope 过滤
-    （桥写的是**整个 Burp 实例**的 issue 流，含用户手动浏览别的站点产生的，必须剔除）
-    → 与 extras 阶段同一套 `_merge_burp_findings`（双源去重 + 严重级升级 + burp_confirmed）。
-    """
-    if not getattr(self, "burp_available", False) or not getattr(self, "burp_client", None):
-        return
-    # 2026-09-29（修「平台报告漏掉 Burp 的 95% 发现」）：改走 **持久化水位** 收割。
-    # 原实现有两个漏点，叠加后 run5 报告的 `burp_findings=0`（桥里本目标实有 584 条）：
-    #   ① `get_issues_from_bridge` 走 `_read_new_lines` 的**进程内 offset**（单消费者
-    #      语义）——extras 阶段先读走，这里就只能读到 0 条；
-    #   ② `since=self._start_time` 时间窗——Burp 后台 crawl+audit 跨轮产出，这些 issue
-    #      落在「轮次之间的死区」：上轮已结束（无读取者）、下轮窗口又太新，**没人收**
-    #      （实测 584 条里 415 条如此）。
-    # 水位文件落在桥目录，跨进程/跨轮次续收；`_merge_burp_findings` 按 url+type 去重
-    # ⇒ 与 extras 阶段重复调用也不会重复入库（幂等）。
-    self._ingest_burp_bridge(tag="报告前水位收割")
 
 
 def _collect_unreachable_surfaces(self, cap: int = 50) -> Dict:
@@ -755,14 +727,6 @@ def _attach_adjudication_queue(orch, report: Dict) -> None:
 async def _generate_report(self) -> Dict:
     from vulnclaw.core.scanner import get_engine_inventory
 
-    # 2026-09-21（Burp 能力最大化，用户决策）：**报告前延迟收割**。
-    # 必须在下面的"合规模式过滤"之前调用：这样晚到的 Burp issue 与 extras 阶段收的
-    # issue 走完全相同的后处理（合规清单过滤 / CWE 注入 / 严重级排序 / sigma 分档）。
-    try:
-        await _late_harvest_burp(self)
-    except Exception as _exc:  # noqa: BLE001 - 收割失败绝不影响出报告
-        logger.debug(f"[Burp] 报告前延迟收割跳过: {_exc}")
-
     # ===== HackerOne 合规模式（2026-09-20，**默认开**：COMPLIANCE_MODE=0 可关）=====
     # 依据官方「核心不合格发现」清单，把**不计奖金**的类别移出报告：
     #   TLS/证书/传输加固、安全响应头、SPF/DKIM/DMARC/DNSSEC、Cookie 属性、速率限制类、
@@ -1015,7 +979,6 @@ async def _generate_report(self) -> Dict:
         "processed_tasks": queue_stats.get("total_processed", 0),
         "total_engine_calls": self._total_engine_calls,
         "direct_findings": self._direct_findings,
-        "burp_findings": self._burp_findings,
         "nuclei_findings": self._nuclei_findings,
         "idor_findings": self._idor_findings,
         "cred_findings": self._cred_findings,
@@ -1072,8 +1035,6 @@ async def _generate_report(self) -> Dict:
         "crawled_endpoints": self._recon_brief.get("crawled_endpoints", []),
         "open_ports": self._recon_brief.get("open_ports", []),
         "found_dirs": self._recon_brief.get("found_dirs", []),
-        "burp_params": self._recon_brief.get("burp_params", []),
-        "burp_cookies": bool(self._recon_brief.get("burp_cookies")),
         # 2026-10-03接`review_manifest`（此前是**死字段**）。
         # 缺陷：HTML 模板 `core/report_generator.py:1136` 读 `report_data.get('review_manifest')`
         # 渲染"人工审核线索"区块，而**全仓 0 处写入该键** ⇒ 报告**永远**显示
@@ -1087,7 +1048,6 @@ async def _generate_report(self) -> Dict:
         # 落盘目录用**专用子目录** `reports/review_clues/`，避免 json/html 片段
         # 混进报告根目录（那里会被"按 mtime 找最新报告"的逻辑扫到）。
         "review_manifest": _build_review_manifest_safe(self),
-        "burp_tokens": bool(self._recon_brief.get("burp_tokens")),
         "collaborator_domain": self._collaborator_domain,
         "ai_model_usage": model_stats,
         # 2026-09-29：`ai_model_usage` 是**选模型次数**（口径见其 note）；真实成本看下面这个。
@@ -1146,13 +1106,12 @@ async def _generate_report(self) -> Dict:
     logger.info(f"      Nuclei: {self._nuclei_findings}")
     logger.info(f"      IDOR: {self._idor_findings}")
     logger.info(f"      Default credentials: {self._cred_findings}")
-    logger.info(f"      Burp: {self._burp_findings}")
     logger.info(f"      Business logic: {self._business_findings}")
     logger.info(f"      API version: {self._api_version_findings}")
     logger.info(f"      Request smuggling: {self._smuggling_findings}")
     logger.info(f"      HTTP2/WS: {self._http2_ws_findings}")
     logger.info(f"      Cache poisoning: {self._cache_poison_findings}")
-    other = len(self.findings) - self._nuclei_findings - self._idor_findings - self._cred_findings - self._burp_findings - self._business_findings - self._api_version_findings - self._smuggling_findings - self._http2_ws_findings - self._cache_poison_findings
+    other = len(self.findings) - self._nuclei_findings - self._idor_findings - self._cred_findings - self._business_findings - self._api_version_findings - self._smuggling_findings - self._http2_ws_findings - self._cache_poison_findings
     logger.info(f"      Other engines: {other}")
     # 2026-09-29：改标签 —— 原写"AI模型调用统计"会让人把它当真实调用数（实测差 ~13 倍）
     logger.info("   🤖 AI 模型*选中*次数（含重试/降级/被本地预筛拦下；"
@@ -1194,6 +1153,26 @@ async def _generate_report(self) -> Dict:
         _raw = list(report.get("vulnerabilities") or [])
         _kept, _ambiguous = deterministic_dedupe(_raw)
         report["vulnerabilities"] = _kept
+        # 2026-10-30 hard_lab(8090) 修复：severity 汇总层归一化（Lead 指令：不在每引擎散修）。
+        # 首扫实测杂散：小写 'high'×4/'medium'×1/'low'×2（流程型声明级头产出，
+        # verdict=pending_review）+ 完全缺 severity 键 ×4（/xxe 实证发现、
+        # file_upload 端点发现 ×3）。此处统一 Title Case + 缺键按类型兜底，
+        # 并就地回写 finding 本体（下方重算块 _sc 因此直接看到归一化值）。
+        try:
+            _SEV_VALID = ("Critical", "High", "Medium", "Low", "Info")
+            for _v in _kept:
+                if not isinstance(_v, dict):
+                    continue
+                _sv = _v.get("severity")
+                _sv_n = str(_sv).strip().capitalize() if _sv is not None else ""
+                if _sv_n not in _SEV_VALID:
+                    # 缺键/非法值 → 按类型兜底：XXE 实证发现 High，其余默认 Info
+                    _t = str(_v.get("type") or "").upper()
+                    _sv_n = "High" if "XXE" in _t else "Info"
+                _v["severity"] = _sv_n
+            logger.info("   [口径] severity 归一化: %d 条已统一 Title Case + 缺键兜底" % len(_kept))
+        except Exception as _sev_exc:  # noqa: BLE001 - 归一化失败不得影响报告落盘
+            logger.debug(f"severity 归一化失败（忽略）: {_sev_exc}")
         # 2026-10-17 主代理修复（S1 复核）：**去重后重算派生计数**。
         # 原先 severity_stats / verified_findings / summary / attack_graph 都在本段之前
         # 由去重前的 self.findings 算出，而 vulnerabilities 在这里被去重结果覆盖

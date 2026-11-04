@@ -106,11 +106,16 @@ def build_capabilities(ir: Optional[Dict[str, Any]] = None,
                        findings: Optional[Sequence[Dict[str, Any]]] = None,
                        *,
                        extra: Optional[Sequence[Capability]] = None,
-                       allow_side_effect: bool = True) -> List[Capability]:
+                       allow_side_effect: bool = True,
+                       include_chain_capabilities: bool = True) -> List[Capability]:
     """从 IR + findings 构建动作集（确定性；任何异常 → 返回已构建部分，绝不抛）。
 
     allow_side_effect 只控制"是否把写动作纳入集合"；是否真的允许规划走写路径
     由 planner 的参数决定（双闸，避免误开）。
+
+    `include_chain_capabilities`（默认 True）：是否并入内置 `CHAIN_CAPABILITIES`。
+    关掉它是为了兼容"只要 IR 动作集"的旧调用方（纯 IR 规划回归用），
+    生产路径一律保持默认 ⇒ 规划器看得见链步骤。
     """
     caps: List[Capability] = []
     ir = ir if isinstance(ir, dict) else {}
@@ -179,6 +184,19 @@ def build_capabilities(ir: Optional[Dict[str, Any]] = None,
             id=f"finding:{i}:{ftype}", kind="finding", requires=(),
             produces=tuple(facts), cost=0.0, side_effect=False, source=ftype,
         ))
+
+    # ④ 2026-10-27 修复：**内置链能力**此前从未进入规划器的动作集。
+    #    实测后果：`plan_chains` 只看 ①②③（IR 端点 / IR 迁移 / findings），
+    #    `CHAIN_CAPABILITIES`（那 4 条 `chain:*` 能力）**只**在 `_step_pool()` 里被
+    #    `parse_chain_paths` 合并 —— 即"依赖路径派发"看得见它们，"后向搜索规划器"
+    #    **完全看不见**。于是 `run_chain_planner_line` 规划出的链里**永远不会出现
+    #    任何 `chain:*` 步骤**，只能拼出"访问某端点"这类与攻击链无关的序列。
+    #    这正是 astra 说的"跑得通但产出与链无关"，也是本仓库第 2 例死分支的成因
+    #    （第 1 例是 correlate_findings，已接线）。
+    #    并入后：`plan_chains` 才能把 finding → chain:* 步骤串成真正的链。
+    #    并入顺序在 extra 之前 ⇒ 调用方可用 extra 覆盖同名 id（同一优先级规则）。
+    if include_chain_capabilities:
+        caps.extend(CHAIN_CAPABILITIES)
 
     for c in (extra or ()):
         if isinstance(c, Capability):

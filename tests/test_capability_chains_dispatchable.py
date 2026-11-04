@@ -64,12 +64,31 @@ def test_register_handler_has_real_call_site():
     import os
     import subprocess
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    out = subprocess.run(
-        ["grep", "-rn", "register_handler(", "src/", "--include=*.py"],
-        cwd=root, capture_output=True, text=True).stdout
-    calls = [ln for ln in out.splitlines()
-             if "def register_handler" not in ln and "import" not in ln
-             and "capability_dispatch.py:33" not in ln]
+    # NOTE: the previous implementation shelled out to `grep`, which does not
+    # exist on Windows -- the guard then died with FileNotFoundError instead of
+    # checking anything, i.e. it protected nothing on the platform this project
+    # actually runs on.  Scan the tree in-process so the check is real.
+    calls = []
+    src_root = os.path.join(root, "src")
+    for dirpath, _dirnames, filenames in os.walk(src_root):
+        for fn in filenames:
+            if not fn.endswith(".py"):
+                continue
+            full = os.path.join(dirpath, fn)
+            try:
+                with open(full, encoding="utf-8", errors="replace") as fh:
+                    lines = fh.read().splitlines()
+            except OSError:
+                continue
+            rel = os.path.relpath(full, src_root).replace("\\", "/")
+            for no, line in enumerate(lines, 1):
+                if "register_handler(" not in line:
+                    continue
+                if "def register_handler" in line or "import" in line:
+                    continue
+                if rel.endswith("capability_dispatch.py") and no == 33:
+                    continue
+                calls.append("%s:%d:%s" % (rel, no, line.strip()))
     if calls:
         import pytest
         pytest.skip("real register_handler call sites exist now: %r" % (calls[:3],))

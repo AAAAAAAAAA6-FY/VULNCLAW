@@ -397,7 +397,6 @@ def _profile_sigma_ci(y_exact: Sequence[float], y_cens: Sequence[float],
     mu_hat = _mle_mu(sigma_hat, y_exact, y_cens)
     ll_max = _tobit_loglik(mu_hat, sigma_hat, y_exact, y_cens)
     # 在每个 σ 上对 μ 做一维网格搜索（profile）
-    best_ll = float("-inf")
     lls = []
     for sg in grids:
         best = _tobit_loglik(_mle_mu(sg, y_exact, y_cens), sg, y_exact, y_cens)
@@ -742,7 +741,6 @@ def aggregate_tool(tool: str, samples: Sequence[Sample],
         # 此时 lower/upper 也必须改用夹逼区间 —— 否则会被退化的 Tobit 分位数
         #（p90=34668072s 这类天文数字）反向夹住，退回失效。
         br90 = res.bracket.get("p90", {})
-        br95 = res.bracket.get("p95", {})
         lo90 = br90.get("lo")
         lo95 = res.bracket.get("p95", {}).get("lo")
         base = lo95 if lo95 is not None else (lo90 if lo90 is not None else base)

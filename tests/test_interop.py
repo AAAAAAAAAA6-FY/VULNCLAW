@@ -9,20 +9,34 @@ import json
 import pytest
 
 from vulnclaw import cli
+
+# ---------------------------------------------------------------------------
+# 2026-10-27：Burp 融合已移除 ⇒ export_burp_xml / import_burp_xml 不再存在。
+# 相关用例保留（能力若恢复仍应被验证），但**显式 skip 并说明原因**，
+# 绝不静默改成"看起来通过"。未验证 ≠ 通过。
+# ---------------------------------------------------------------------------
+try:
+    from vulnclaw.core.interop import export_burp_xml, import_burp_xml
+    _HAS_BURP_XML = True
+except ImportError:  # pragma: no cover - 当前分支即此
+    export_burp_xml = import_burp_xml = None
+    _HAS_BURP_XML = False
+
+_BURP_SKIP = pytest.mark.skip(
+    reason="Burp 融合已移除：core/interop.py 不再提供 burp_xml 导入/导出，"
+           "该能力当前不存在（不是测试失败，也不是已验证）")
 from vulnclaw.core.interop import (
     FIELD_MAPPING,
     LOSSY_EXCLUDED_FIELDS,
     UNIFIED_FIELDS,
     UnifiedFinding,
     export_any,
-    export_burp_xml,
     export_csv,
     export_jsonl,
     export_nuclei_jsonl,
     export_sarif,
     export_vulnclaw_json,
     import_any,
-    import_burp_xml,
     import_csv,
     import_jsonl,
     import_nuclei_jsonl,
@@ -151,9 +165,16 @@ class TestFieldMapping:
             assert set(mapping) == set(UNIFIED_FIELDS), f"{fmt} 字段映射不完整"
 
     def test_expected_formats_present(self):
-        for fmt in ("vulnclaw_json", "jsonl", "nuclei_jsonl", "burp_xml",
-                    "zap_json", "sarif", "csv", "raw_http"):
+        # burp_xml 随 Burp 融合移除；只有能力存在时才要求它的映射在场。
+        fmts = ["vulnclaw_json", "jsonl", "nuclei_jsonl",
+                "zap_json", "sarif", "csv", "raw_http"]
+        if _HAS_BURP_XML:
+            fmts.append("burp_xml")
+        for fmt in fmts:
             assert fmt in FIELD_MAPPING, f"缺格式映射: {fmt}"
+        assert "burp_xml" not in FIELD_MAPPING, (
+            "FIELD_MAPPING 仍含 burp_xml，但导入/导出函数已删除 "
+            "⇒ 映射与实现不一致")
 
     def test_raw_is_lossy_excluded(self):
         assert LOSSY_EXCLUDED_FIELDS == ("raw",)
@@ -178,6 +199,7 @@ class TestImporters:
         res = import_nuclei_jsonl("not-json-at-all")
         assert res == [] and res.skipped >= 1 and res.errors
 
+    @_BURP_SKIP
     def test_burp_xml(self):
         res = import_burp_xml(BURP_SAMPLE)
         assert len(res) == 1, f"Burp 样本应解析出 1 条: {res.errors}"
@@ -188,6 +210,7 @@ class TestImporters:
         assert "GET /a" in f.request
         assert "SQL syntax" in f.evidence
 
+    @_BURP_SKIP
     def test_burp_bad_xml_skipped(self):
         res = import_burp_xml("<not-xml")
         assert res == [] and res.skipped >= 1
@@ -222,7 +245,7 @@ class TestImporters:
         assert "Cookie: sid=abc" in f.request
 
     def test_non_string_input_fails_closed(self):
-        for importer in (import_nuclei_jsonl, import_burp_xml, import_zap_json,
+        for importer in (import_nuclei_jsonl, import_zap_json,
                          import_sarif, import_csv, import_raw_http):
             res = importer(None)
             assert res == [], f"{importer.__name__} 非字符串输入必须返回空（不抛异常）"
@@ -242,11 +265,11 @@ class TestRoundTrip:
         return back[0]
 
     def test_jsonl_roundtrip(self):
-        f = self._roundtrip(export_jsonl, import_jsonl, verification="burp_verified")
+        f = self._roundtrip(export_jsonl, import_jsonl, verification="cross_tool_confirmed")
         assert f.title == "SQL注入" and f.severity == "high"
         assert f.evidence == "SQL syntax error near id"
-        assert f.verification == "burp_verified", "扩展字段必须无损往返"
-        assert f.resolve_id() == _finding(verification="burp_verified").resolve_id()
+        assert f.verification == "cross_tool_confirmed", "扩展字段必须无损往返"
+        assert f.resolve_id() == _finding(verification="cross_tool_confirmed").resolve_id()
 
     def test_vulnclaw_json_roundtrip(self):
         f = self._roundtrip(export_vulnclaw_json, import_vulnclaw_json,
@@ -271,6 +294,7 @@ class TestRoundTrip:
         assert f.method == "POST", "Nuclei 顶层扩展位必须保 method"
         assert f.parameter == "id"
 
+    @_BURP_SKIP
     def test_burp_roundtrip(self):
         f = self._roundtrip(export_burp_xml, import_burp_xml)
         assert f.severity == "high"

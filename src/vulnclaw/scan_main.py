@@ -580,7 +580,7 @@ def _apply_diff_flag(args) -> bool:
     try:
         settings.incremental_scan = True
         print("[E3.2] 增量扫描已启用（--diff）：只测相对上次目标画像的变化面")
-    except Exception as _de:  # noqa: BLE001
+    except Exception as _de:  # noqa: BLE001 - CLI 启动期设置项失败只告警不中断扫描
         print(f"⚠️ 启用增量扫描失败（忽略，继续全量扫描）: {_de}")
         return False
     return True
@@ -740,7 +740,7 @@ async def _run_scan_with_exit_cleanup(args) -> None:
             pass
         # --- 2026-09-21 退出级**无损合并**（用户："把这些文件合并就行了"）---
         # 启动时那次合并受 `live_grace_s`（默认 1h）保护，**本轮刚写的**过程文件动不了；
-        # 而进程退出时已无并发写者（Burp 桥 / ffuf 缓存不在合并范围内），故此处用
+        # 而进程退出时已无并发写者（抓包桥 / ffuf 缓存不在合并范围内），故此处用
         # 很短的 60s 保护窗再合一次：本轮 logs/metrics/http_archive/PoC/报告 一并归档 ⇒
         # 一轮跑完目录立刻收敛，不必等下一轮启动。
         # 注意：checkpoint DB（`persistence/*.db`）刚才还在写 ⇒ 仍在保护窗内，不会被动，
@@ -749,13 +749,13 @@ async def _run_scan_with_exit_cleanup(args) -> None:
             from vulnclaw.core.logger import flush_logs
 
             flush_logs()
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 退出期 flush 失败无可恢复动作，静默跳过
             pass
         try:
             from vulnclaw.core.utils import compact_runtime_artifacts
 
             compact_runtime_artifacts(junk_max_age_h=0.5, live_grace_s=60)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 退出期工件清理失败不阻塞进程退出
             pass
 
 
@@ -803,7 +803,7 @@ def _bounded_asyncio_run(coro, executor_shutdown_timeout: float = 10.0) -> None:
                 for _t in getattr(executor, "_threads", ()):
                     try:
                         _t.daemon = True
-                    except Exception:  # noqa: BLE001
+                    except Exception:  # noqa: BLE001 - 线程对象可能已退出，daemon 标记尽力而为
                         pass
             # 4) asyncgens 有界关闭
             try:
@@ -815,7 +815,7 @@ def _bounded_asyncio_run(coro, executor_shutdown_timeout: float = 10.0) -> None:
         finally:
             try:
                 loop.close()
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - loop.close() 对已停 loop 抛错属正常路径
                 pass
 
 
@@ -853,7 +853,7 @@ def main():
     parser.add_argument('--profile', default='',
                         # ⚠️ 2026-10-07：档位列表改为**从 PROFILES 派生**（复用 cli._profile_help_text），
                         #   不再手写。原文案列了 fast/standard/deep/low-noise/oob/api
-                        #   —— 漏了 `budget` **和 `burp-led`**（`--help` 拼不出来的档位 = 事实不存在）。
+                        #   —— 漏了 `budget`（`--help` 拼不出来的档位 = 事实不存在）。
                         #   同源派生后两处 help 文本不可能再各自漂移。
                         help=_profile_help_text())
     parser.add_argument('--adaptive', action='store_true',
@@ -863,9 +863,9 @@ def main():
 
     parser.add_argument('--proxy', help='HTTP代理')
     parser.add_argument('--no-proxy', dest='no_proxy', action='store_true',
-                        help='本次直连（忽略 .env 的 PROXY；.env 里配了未启动的 Burp 代理时用）')
+                        help='本次直连（忽略 .env 的 PROXY；.env 里配了未启动的代理时用）')
     parser.add_argument('--no-passive', dest='no_passive', action='store_true',
-                        help='禁用浏览器被动爬虫（Burp 不可用时不自动启动 Playwright 采集流量）')
+                        help='禁用浏览器被动爬虫（不自动启动 Playwright 采集流量）')
     # 2026-09-29：--replay 接线（此前只有 cli.py 形参 + replay.py 执行器，**无消费点**）
     parser.add_argument('--replay', default='',
                         help='外部验证步骤重放（JSON 文件路径）：逐条执行白名单步骤'
@@ -897,7 +897,7 @@ def main():
 
     parser.add_argument('--cookie-file', help='手动指定 Cookie 文件路径')
     parser.add_argument('--cookie', help='内联 Cookie 直传（name=value; name=value），'
-                                         '按目标域写入并优先于 Burp 文件生效')
+                                         '按目标域写入并优先于历史导出的 Cookie 文件生效')
 
 
 
@@ -1101,7 +1101,7 @@ def main():
             _un = _unav()
             if _un:
                 print("    已标禁用 : " + "；".join(f"{k}={v}" for k, v in list(_un.items())[:3]))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 自检信息展示失败不影响扫描主流程
             pass
         print("    提示     : 范围门与危险门相互独立 —— 即使 --dangerous 也无法越界扫描；"
               "COMPLIANCE_MODE=0 等价于退出合规上限")
@@ -1111,7 +1111,7 @@ def main():
 
     # --- 2026-09-21 过程文件**无损合并**（用户："我要完整的过程，只是把这些文件合并就行了"）---
     # 语义：同类多个小文件 → 单归档（先写归档成功再删源），**不丢内容**；
-    # 运行中的活文件（Burp 桥/当前轮 DB/cookie jar，mtime < RUNTIME_LIVE_GRACE_S）一律不动。
+    # 运行中的活文件（抓包桥/当前轮 DB/cookie jar，mtime < RUNTIME_LIVE_GRACE_S）一律不动。
     try:
         from vulnclaw.core.utils import compact_runtime_artifacts
 
@@ -1130,14 +1130,14 @@ def main():
     if getattr(args, "deep", False):
         try:
             settings.enable_react_dive = True
-        except Exception as _de:  # noqa: BLE001
+        except Exception as _de:  # noqa: BLE001 - 可选增强开关失败只告警，扫描继续
             print(f"⚠️ 启用 ReAct 深挖失败（忽略，继续扫描）: {_de}")
 
     # --- P2: --agent-coordinator 开启多智能体协调器（strix 式 agent 树 + 共享黑板知识融合） ---
     if getattr(args, "agent_coordinator", False):
         try:
             settings.agent_coordinator_enabled = True
-        except Exception as _ace:  # noqa: BLE001
+        except Exception as _ace:  # noqa: BLE001 - 可选协调器开关失败只告警，扫描继续
             print(f"⚠️ 启用多智能体协调器失败（忽略，继续扫描）: {_ace}")
 
     # --- E3.2: --diff 增量扫描（复用 A3.2 目标画像，只测变化面） ---
@@ -1149,9 +1149,9 @@ def main():
                 try:
                     if not load_prev_profile(_tgt):
                         print("   [E3.2] 该目标暂无历史画像 → 本次全量扫描并建立基线，二次扫描起生效")
-                except Exception as _dbl:  # noqa: BLE001
+                except Exception as _dbl:  # noqa: BLE001 - 历史画像读取不可用即按全量扫描降级
                     print("   [E3.2] 画像读取不可用 → 本次按全量扫描处理")
-        except Exception as _dfe:  # noqa: BLE001
+        except Exception as _dfe:  # noqa: BLE001 - 增量预检失败回退全量扫描，属设计内降级
             print(f"⚠️ 增量扫描预检失败（忽略，继续扫描）: {_dfe}")
 
 
@@ -1436,44 +1436,6 @@ def main():
         if _host:
             from vulnclaw.runners.scan_runner import seed_cookie_for_domain
             seed_cookie_for_domain(_host, args.cookie)
-
-    # Cookie 就绪度自检：burp 文件存在但目标域无匹配 / 文件老化 -> 警示
-    try:
-        import json as _json
-        import os as _os
-        from vulnclaw.core.utils import resolve_burp_cookies_path
-        import time as _time
-        _bf = resolve_burp_cookies_path()
-        if _os.path.exists(_bf):
-            _age = (time.time() - _os.path.getmtime(_bf)) / 86400
-            try:
-                with open(_bf, "r", encoding="utf-8") as f:
-                    _bk = _json.load(f)
-                _targ = (urlparse(args.target).hostname or "").lower()
-                if _targ.startswith("www."):
-                    _targ = _targ[4:]
-                _hits = {k for k in _bk if _targ and (k.lstrip(".") == _targ or k.lstrip(".").endswith("." + _targ))}
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-                _hits, _age = set(), 99.0
-            if _targ and not _hits:
-                if _age > 3:
-                    _plugin = Path(_PROJECT_ROOT) / "thirdparty" / "extensions" / "BurpExtender.py"
-                    if not _plugin.exists():
-                        print(f"⚠️ burp_cookies.json 已 {_age:.0f} 天未更新，且 Burp 插件尚未生成："
-                              f"先运行  python scan.py setup  生成 thirdparty/extensions/BurpExtender.py，"
-                              f"再到 Burp → Extender → Add 加载它并重新代理目标流量；"
-                              f"或直接 --cookie \"name=value; name=value\" 直传登录态")
-                    else:
-                        print(f"⚠️ burp_cookies.json 已 {_age:.0f} 天未更新（Burp 插件可能未加载）："
-                              f"1) 在 Burp → Extender 确认 Cookie Exporter 已加载并重新代理目标流量; "
-                              f"2) 或直接 --cookie \"name=value; name=value\" 直传; 3) 或 --cookie-file 指定导出文件")
-                else:
-                    print(f"ℹ️ burp_cookies.json 中未找到 {args.target} 的 Cookie（最近 {_age:.0f} 天更新过）。"
-                          f"如已登录目标，可用 --cookie 直传登录态")
-            elif not _targ:
-                print("⚠️ 无法从目标解析域名，跳过 Cookie 就绪度检查")
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        pass
 
     if args.no_auth:
 

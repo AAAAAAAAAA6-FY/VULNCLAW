@@ -375,7 +375,7 @@ def _lab_reachable():
     try:
         with urllib.request.urlopen(BASE + "/.env", timeout=3) as resp:
             return resp.status == 200
-    except Exception:
+    except Exception:  # noqa: BLE001 - [probe] AST 探测失败即视为不匹配
         return False
 
 

@@ -20,9 +20,11 @@ import asyncio
 import hashlib
 import logging
 import os
+import shutil
 import struct
 import subprocess
 import sys
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -2043,6 +2045,10 @@ _REQUIRE_PROBE_SOURCE = (
 )
 
 
+_PROBE_TIMEOUT_S = 300
+_SCRATCH_ROOT = REPO_ROOT / "_runtime_cache" / "probe_scratch"
+
+
 def _run_require_probe(probe: Path) -> tuple[str, int]:
     """跑一次探针子进程，返回 (stdout + stderr, returncode)。
 
@@ -2051,26 +2057,62 @@ def _run_require_probe(probe: Path) -> tuple[str, int]:
     与本处的 `-q` 叠成 `-qq` 造成的）。
     `--tb=short` 保证失败详情里带出 `_require` 的修复指引；
     `-rfEs` 显式要求 short-summary 印出 FAILED / ERROR / SKIPPED 行。
+
+    探针先**复制**到 `_runtime_cache/probe_scratch/<uuid>/` 再交子进程
+    （2026-11-04 修，v29 唯一红的真机制）：
+        pytest 收集时会把参数路径链上每一层都 `os.scandir` 成 Dir 节点。
+        原实现直接把 `tmp_path` 下的探针路径交给子进程，而那棵树在
+        `_runtime_cache/tmp/pytest-of-*/pytest-N/...` ⇒ 子 pytest 必然扫
+        `_runtime_cache/tmp`；xdist 下别的 worker 正在那儿建/删
+        `idor_mutant_*`、`pentest_scan_*`，于是
+        `_pytest/main.py:994 samefile_nofollow` → `os.path.samestat(p1.lstat(), ...)`
+        撞上刚被删的条目 ⇒ `FileNotFoundError` ⇒ `Interrupted: 1 error during
+        collection` ⇒ returncode=2 ⇒ 本用例概率性假红（实测单跑 3 次全绿、
+        全量 6 worker 下偶发）。audithook 实测：旧位置扫共享 tmp 1 次，
+        `probe_scratch` 位置 0 次。
+        复制安全：`_REQUIRE_PROBE_SOURCE` 用 `TESTS_DIR` 常量做 `sys.path.insert`，
+        不依赖探针所在目录。
+    `timeout=_PROBE_TIMEOUT_S` 是第二道防线（原实现无上限）：探针一旦挂住，
+    本用例会永久等下去；超时时返回 returncode=-1，交给
+    `_require_probe_violations` 按「没有以 TESTS_FAILED 收场」报违规。
     """
     env = dict(os.environ)
     env["PYTHONIOENCODING"] = "utf-8"
-    proc = subprocess.run(
-        [
-            sys.executable, "-m", "pytest", str(probe),
-            "-o", "addopts=",
-            "-q", "--no-header",
-            "-p", "no:randomly",
-            "--tb=short",
-            "-rfEs",
-        ],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-    )
-    return (proc.stdout or "") + (proc.stderr or ""), proc.returncode
+    _SCRATCH_ROOT.mkdir(parents=True, exist_ok=True)
+    scratch = _SCRATCH_ROOT / f"run_{uuid.uuid4().hex[:12]}"
+    scratch.mkdir(parents=True, exist_ok=True)
+    staged = scratch / probe.name
+    try:
+        staged.write_bytes(probe.read_bytes())
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "pytest", str(staged),
+                "-o", "addopts=",
+                "-q", "--no-header",
+                "-p", "no:randomly",
+                "--tb=short",
+                "-rfEs",
+                "--basetemp", str(scratch / "pytest-tmp"),
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            timeout=_PROBE_TIMEOUT_S,
+        )
+        return (proc.stdout or "") + (proc.stderr or ""), proc.returncode
+    except subprocess.TimeoutExpired as exc:
+        out = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        err = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+        return (
+            f"{out}{err}\n"
+            f"[探针超时] {_PROBE_TIMEOUT_S}s 内没有结束 ⇒ 探针挂住了，"
+            f"不是「依赖缺失可见」。已强杀子进程。\n"
+        ), -1
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _require_probe_violations(out: str, returncode: int, module: str = _PROBE_MODULE) -> list[str]:
@@ -2184,4 +2226,95 @@ class TestRequireProbeGuardHasTeeth:
         probe.write_text(_REQUIRE_PROBE_SOURCE, encoding="utf-8")
         out, code = _run_require_probe(probe)
         assert _require_probe_violations(out, code) == [], out[-1500:]
+
+
+class TestProbeRunsOutsideSharedTmp:
+    """把 v29 那条概率红的**机制**钉死：探针不得留在共享 tmp 下，且预算必须有上限。
+
+    机制（2026-11-04 实测，`_runtime_cache/tmp/probe_child_walk_scope.py`）：
+        子 pytest 会把参数路径链上每一层都 `os.scandir` 成 Dir 节点。
+        探针留在 `tmp_path`（其根是 `_runtime_cache/tmp`）下 ⇒ 子 pytest 必扫共享
+        tmp；xdist 下别的 worker 正在那儿建/删 `idor_mutant_*`、`pentest_scan_*`，
+        于是 `_pytest/main.py:994 samefile_nofollow` →
+        `_pytest/pathlib.py:1054 os.path.samestat(p1.lstat(), p2.lstat())`
+        撞上刚被删的条目 ⇒ `FileNotFoundError` ⇒
+        `Interrupted: 1 error during collection` ⇒ returncode=2 ⇒ 概率性假红。
+        audithook 实测：旧位置扫共享 tmp 1 次 / `probe_scratch` 位置 0 次。
+
+    为什么不判「源码里含不含 `--basetemp` 这个字符串」：
+        字符串只证明提到过，不证明传下去了 —— 本文件上一版就栽过两次
+        （`.main()` / `importlib` 的自查被提示文案和注释判红）。
+        这里捕获**真正交给 `subprocess.run` 的 argv**，并断言暂存文件在调用时刻存在。
+    """
+
+    def test_probe_is_staged_outside_the_shared_tmp_root(self, tmp_path, monkeypatch):
+        captured: dict[str, object] = {}
+
+        class _Proc:
+            stdout = ""
+            stderr = ""
+            returncode = 1
+
+        def _fake_run(cmd, **kwargs):
+            staged = next(Path(item) for item in cmd if str(item).endswith("test_require_probe.py"))
+            captured["staged"] = staged
+            captured["existed_at_call"] = staged.exists()
+            captured["bytes"] = staged.read_bytes() if staged.exists() else b""
+            captured["cmd"] = list(cmd)
+            captured["kwargs"] = dict(kwargs)
+            return _Proc()
+
+        monkeypatch.setattr(subprocess, "run", _fake_run)
+        probe = tmp_path / "test_require_probe.py"
+        probe.write_text(_REQUIRE_PROBE_SOURCE, encoding="utf-8")
+        _run_require_probe(probe)
+
+        staged = captured["staged"]
+        assert isinstance(staged, Path)
+        assert captured["existed_at_call"] is True, "交给子 pytest 的暂存文件当时不存在"
+        assert captured["bytes"] == probe.read_bytes(), (
+            "暂存的探针内容与源文件不一致 ⇒ 跑的不是同一段探针"
+            "（对照物必须是 probe 落盘后的真实字节：Windows 上 write_text 会把 \\n 翻成 \\r\\n，"
+            "拿源字符串 encode 来比会对不上，那是判据写错不是实现写错）"
+        )
+        shared_tmp = REPO_ROOT / "_runtime_cache" / "tmp"
+        assert _SCRATCH_ROOT in staged.parents, (
+            f"探针没有被搬出共享 tmp：实际交给子 pytest 的是 {staged}（期望在 {_SCRATCH_ROOT} 下）"
+        )
+        assert shared_tmp not in staged.parents, (
+            f"探针仍在共享 tmp（{shared_tmp}）下 ⇒ 子 pytest 会扫它，"
+            f"xdist 下撞上别处正在删除的 idor_mutant_* / pentest_scan_* 就会假红：{staged}"
+        )
+
+        cmd = captured["cmd"]
+        assert isinstance(cmd, list)
+        assert "--basetemp" in cmd, (
+            "没有把子 pytest 的 basetemp 指到私有目录 ⇒ 它仍会在共享 tmp 下建 pytest-of-*"
+        )
+        basetemp = Path(cmd[cmd.index("--basetemp") + 1])
+        assert _SCRATCH_ROOT in basetemp.parents, (
+            f"basetemp 不在私有 scratch 下：{basetemp}"
+        )
+        kwargs = captured["kwargs"]
+        assert isinstance(kwargs, dict)
+        assert kwargs.get("timeout") == _PROBE_TIMEOUT_S, (
+            f"子进程没有有界预算（实际 timeout={kwargs.get('timeout')!r}）⇒ 探针挂住会让本用例永久等"
+        )
+
+    def test_timeout_is_reported_as_a_violation_not_a_pass(self, tmp_path, monkeypatch):
+        """超时必须变成「违规」，不能变成「合格」——挂住的探针不是「依赖缺失可见」。"""
+
+        def _hang(cmd, **kwargs):
+            raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout") or 1)
+
+        monkeypatch.setattr(subprocess, "run", _hang)
+        probe = tmp_path / "test_require_probe.py"
+        probe.write_text(_REQUIRE_PROBE_SOURCE, encoding="utf-8")
+        out, code = _run_require_probe(probe)
+
+        assert code == -1, f"超时没有映射成哨兵退出码：code={code}"
+        assert "探针超时" in out, out[-500:]
+        violations = _require_probe_violations(out, code)
+        assert violations, f"超时被当成合格 ⇒ 挂住的探针会静默通过\n{out[-800:]}"
+        assert any("TESTS_FAILED" in item for item in violations), violations
 

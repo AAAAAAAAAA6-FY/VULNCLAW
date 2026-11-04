@@ -195,23 +195,9 @@ def test_orchestrator_records_provider_key_on_both_paths():
     # 每处都必须有 record_result(provider_key, ...)
     for assign in got:
         lineno = assign.lineno
-        seg = ast.unparse(assign)
         # 该赋值所在 try 块的后续代码里必须出现回写
-        found_true = False
-        found_false = False
-        for n in ast.walk(fn):
-            if not isinstance(n, ast.Call):
-                continue
-            if not (isinstance(n.func, ast.Attribute)
-                    and n.func.attr == "record_result"):
-                continue
-            s = ast.unparse(n)
-            if "provider_key" not in s:
-                continue
-            if s.rstrip().endswith("True)") or ", True)" in s:
-                found_true = True
-            else:
-                found_false = True
+        # （2026-10-27：此处原有一个 for 循环只给 found_true/found_false 赋值、
+        #   从不读取 —— 死代码，断言实际没验证任何东西。真判据在下方 btrue/bfalse。）
         # ⚠️⚠️ 逐赋值点判定（变异 M7/M8 的根因）：
         #   两个赋值点各自都要有回写；只查"函数内任一处有"⇒ 删一处仍绿。
         # 做法：把该赋值点所在的 try 块**单独**取出来查。

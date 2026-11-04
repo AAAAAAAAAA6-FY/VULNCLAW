@@ -150,7 +150,7 @@ class ReflectiveValidator:
                 return "json_value"
             # 5) Plain body
             return "html_body"
-        except Exception:
+        except Exception:  # noqa: BLE001 - [probe] 形状识别失败返回 unknown（三态之一）
             return "unknown"
 
     async def validate_reflection(

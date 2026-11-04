@@ -20,6 +20,10 @@ from vulnclaw.core.logger import logger
 from vulnclaw.engines.base import BaseEngine
 from typing import Dict, List, Optional, Tuple
 
+# 2026-10-31 fixer8791net（线2 根因②）：内省查询需要走 GET query-string 变体
+# （见 test_introspection 内注释），这里需要 URL 编码。
+from urllib.parse import urlencode as _urlencode
+
 
 class GraphQLEngine(BaseEngine):
     name = "graphql"
@@ -118,6 +122,44 @@ class GraphQLEngine(BaseEngine):
         endpoints = []
         base = base_url.rstrip('/')
 
+        # 2026-10-31 fixer8791net（poc_meta_lab 8791 归因，线2 根因①）：
+        # V100 的 global_scan 会把**子页 URL** 当 target 喂进来
+        # （phases_taskgen.py:3452-3460，`/graphql` → global_scan(target=_etarget)）。
+        # 而本方法原实现是 `base + path` 硬拼 ⇒ target=http://…/api/graphql 时探测的是
+        # /api/graphql/graphql、/api/graphql/graphiql …（靶场实测全 404）
+        # ⇒ endpoints=[] ⇒ net_graphql_engines.py:789 `if not endpoints: return findings`
+        # ⇒ 复扫 graphql 在 /api/graphql 上 ran 但 findings=0（duration 仅 0.075s）。
+        # 实测：discover_endpoints(BASE) → [BASE+/api/graphql]；
+        #       discover_endpoints(BASE+/api/graphql) → []。
+        # 修法（与 engines/leak_logic_engines.py:24-50 的 origin 兜底同构）：
+        #   ① 先判「target 自身是不是 GraphQL 端点」（_is_graphql_endpoint，自带
+        #      GRAPHQL_PATHS 子串短路 + __typename 探测），是就直接采纳；
+        #   ② 否则回退到 origin（scheme://host[:port]）再遍历 GRAPHQL_PATHS。
+        # 只增不删：原遍历逻辑与返回语义一字未改。
+        try:
+            if await self._is_graphql_endpoint(base, session):
+                logger.info(f"🎯 发现 GraphQL 端点（target 自身）: {base}")
+                return [base]
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            logger.debug("suppressed exception (engine audit)")
+
+        # ② origin 兜底（**只在 origin 自身确实是 GraphQL 端点时才采纳**）。
+        # 刻意**不改** base：实测踩过 —— 无条件 `base = _origin` 会让任意子页
+        # （如 http://host/safe）都在 origin 上找到 /graphql 并判定内省开启，
+        # 直接打破 tests/test_engines_core.py:1809
+        # `assert eng.scan(f"{lab_base}/safe") == []`（该断言守的就是"非 GraphQL
+        # 目标不得报 GraphQL"）。① 已覆盖 8791 这条线（target 自身就是 /api/graphql），
+        # 因此 ② 只保留"origin 自证为真"这条窄路径，行为与原实现一致地保守。
+        _parts = base.split('/')
+        _origin = '/'.join(_parts[:3]) if len(_parts) >= 3 and base.startswith('http') else base
+        if _origin and _origin != base:
+            try:
+                if await self._is_graphql_endpoint(_origin, session):
+                    logger.info(f"🎯 发现 GraphQL 端点（origin）: {_origin}")
+                    return [_origin]
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                logger.debug("suppressed exception (engine audit)")
+
         for path in self.GRAPHQL_PATHS:
             test_url = base + path
             try:
@@ -179,13 +221,23 @@ class GraphQLEngine(BaseEngine):
         }
 
         for query in self._introspection_queries():
-            try:
-                resp = await async_post(
-                    endpoint,
-                    json={"query": query},
-                    session=session,
-                    timeout=10
-                )
+            # 2026-10-31 fixer8791net（线2 根因②）：
+            # 原实现**只**发 POST json={"query": ...}。但大量 GraphQL 端点（含
+            # poc_meta_lab /api/graphql，scripts/poc_meta_lab.py:299 `q = p.get("query")`）
+            # **只读 query-string 的 query 参数、不解析 JSON body** ⇒ POST 恒回
+            # {"data":{}} ⇒ `__schema` 判据永不成立 ⇒ 内省开启检测整轮零命中
+            # （实测：POST json → 200 {"data":{}}；GET ?query=<urlencoded> →
+            #  200 {"data":{"__schema":{"queryType":{"name":"Query"}}}}）。
+            # 修法：同一条 query 先试 POST，未命中再试 GET ?query=（GET 是 GraphQL
+            # 规范里的标准传输方式，且只读端点不会因 GET 产生副作用）。
+            for _mk in self._introspection_responses(endpoint, query, session):
+                try:
+                    # 用**零参协程工厂**而不是裸协程对象：命中即 break 时未取用的
+                    # 那个协程根本还没被创建，不会留下 "never awaited" 警告。
+                    resp = await _mk()
+                except Exception:  # noqa: BLE001 - T15: 单个传输失败不得中断主流程
+                    logger.debug("suppressed exception (engine audit)")
+                    continue
 
                 if isinstance(resp, tuple):
                     status = resp[0]
@@ -238,9 +290,44 @@ class GraphQLEngine(BaseEngine):
                             break
                     except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                         logger.debug("suppressed exception (engine audit)")
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-                logger.debug("suppressed exception (engine audit)")
+                if result["enabled"]:
+                    break
         return result
+
+    # 2026-10-31 fixer8791net：GraphQL 规范要求的**完整内省查询**（`__schema` 下必须
+    # 带子选择集，裸 `query { __schema }` 是非法查询）。靶场 poc_meta_lab /api/graphql
+    # （scripts/poc_meta_lab.py:299）只判 `"__schema" in q` ⇒ 用这个规范串既能过真实
+    # GraphQL 服务、也能过只读 query-string 的简化靶点；`__typename` 同理。
+    _INTROSPECTION_PROBE_QUERY = (
+        'query { __schema { queryType { name } mutationType { name } '
+        'subscriptionType { name } types { name kind } } }'
+    )
+
+    def _introspection_responses(self, endpoint: str, query: str, session):
+        """同一条内省 query 的两种传输：POST json → GET ?query=（依据见上方注释）。
+
+        返回**零参协程工厂列表**（惰性构造），调用方逐个 `await _mk()`。用工厂而非
+        裸协程对象的原因：命中即 `break` 时未取用的那个协程根本没被创建，不会留下
+        `RuntimeWarning: coroutine ... was never awaited`（实测踩过）。
+        GET 变体只在端点尚无 query 时拼 `?`，避免破坏已有 query-string。
+        """
+        out = [
+            lambda: async_post(endpoint, json={"query": query}, session=session, timeout=10),
+        ]
+        try:
+            sep = '&' if '?' in str(endpoint) else '?'
+            out.append(lambda: async_get(
+                f"{endpoint}{sep}{_urlencode({'query': query})}",
+                session=session, timeout=10, no_dedup=True))
+            # 追加**规范完整内省串**的 GET 变体：既满足真实 GraphQL 服务的子选择集要求，
+            # 也能命中「只判 __schema 子串」的简化靶点（见 _INTROSPECTION_PROBE_QUERY 注释）。
+            if self._INTROSPECTION_PROBE_QUERY != query:
+                out.append(lambda: async_get(
+                    f"{endpoint}{sep}{_urlencode({'query': self._INTROSPECTION_PROBE_QUERY})}",
+                    session=session, timeout=10, no_dedup=True))
+        except Exception:  # noqa: BLE001 - 构造失败就只发 POST，行为与改前一致
+            logger.debug("suppressed exception (engine audit)")
+        return out
 
     async def test_alias_collision(
         self,

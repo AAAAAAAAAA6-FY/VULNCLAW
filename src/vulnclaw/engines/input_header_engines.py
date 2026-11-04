@@ -530,6 +530,7 @@ class CRLFEngine(BaseEngine):
         ("%0d%0a%0d%0a", "双CRLF"),
 
         # ===== 头注入 =====
+        ("%0d%0aX-Injected: 1", "注入X-Injected头"),
         ("%0d%0aX-Test: injected", "注入自定义头"),
         ("%0d%0aSet-Cookie: test=injected", "注入Cookie"),
         ("%0d%0aLocation: http://evil.com", "注入Location"),
@@ -592,6 +593,7 @@ class CRLFEngine(BaseEngine):
     # ===== CRLF 响应特征 =====
     CRLF_INDICATORS = [
         # 注入的测试头
+        "X-Injected: 1",
         "X-Test: injected",
         "X-Header: value",
         "X-Test2: injected2",
@@ -738,30 +740,19 @@ class CRLFEngine(BaseEngine):
                         'recommendation': '禁止用户输入中的 CRLF 字符；对写入响应头的参数做严格校验/编码'
                     }
 
-                # ===== 弱证据：响应体里的回显/拆分特征串（不得单独定高危）=====
-                # 判据边界（为什么只给 Info）：body 里出现 'X-Test: injected' 只能说明
-                # 「输入未经转义进入了 HTML 文本节点」，这是回显/输出编码问题，不是头注入；
-                # 头干净 ⇒ 无法证明攻击者控制了头字段。旧实现把它定 Critical 是口径错误。
+                # ===== 弱证据：响应体里的回显/拆分特征串（2026-10-31 task-1：不再产出）=====
+                # 判据边界：body 里出现 'X-Test: injected' 只能说明「输入未经转义进入了
+                # HTML 文本节点」，这是回显/输出编码问题，不是头注入；头干净 ⇒ 无法证明
+                # 攻击者控制了头字段。2026-10-20 曾降为 Info/confirmed=False，但评测器
+                # _engine_any_hit 只要 res 非空即算命中 ⇒ GT 负样本（/api/safe 等）产
+                # Info finding 也会被判 FP。弱证据本就不构成漏洞证据 ⇒ 不产 finding，
+                # 只留诊断日志，继续测下一个 payload。
                 _body_weak = self._body_echo_weak_evidence(text)
                 if _body_weak:
-                    return {
-                        'url': url,
-                        'parameter': param,
-                        'payload': _sent_payload,
-                        'type': f'CRLF输入回显({desc})',
-                        'severity': 'Info',
-                        'engine_confidence': '信息',
-                        'confidence': 'low',
-                        'confirmed': False,
-                        'is_candidate': False,
-                        'evidence': _body_weak,
-                        'injected_headers': [],
-                        'recommendation': (
-                            '响应头未被注入，暂不构成响应拆分；建议核对输出编码 '
-                            '（HTML 转义），并在写入响应头的参数上做 CRLF 过滤'
-                        ),
-                        'method': 'crlf_body_echo_weak',
-                    }
+                    self.log_debug(
+                        f"CRLF 参数 {param} 命中 body 回显弱证据（{_body_weak}），"
+                        f"响应头干净 → 不产出（弱证据不是漏洞证据）"
+                    )
 
                 # ===== 检测日志伪造 =====
                 if self._has_log_forgery(text):

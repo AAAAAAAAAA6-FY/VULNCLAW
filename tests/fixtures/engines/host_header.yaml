@@ -106,12 +106,20 @@ cases:
     expect: positive
     target: http://127.0.0.1:8080/host-vhost
     responses:
-      # _probe_virtual_hosts：Host=<vhost>.netloc 时仍 200 且 body>100 且不含 404/Not Found
+      # _probe_virtual_hosts：Host=<vhost>.netloc 时 200 且 body>100 且不含 404/Not Found，
+      # **且与默认站点基线不同文**。
+      # 2026-11-01 真实站点 FP 修法：判据新增「与基线同文 ⇒ 是兜底页，不是虚拟主机」，
+      # 而 benchmark mock 默认忽略请求头、同一 URL 恒返回同一 body ⇒ 基线==探针会被判负。
+      # 故这里必须用分支响应：带 `Host: admin.127.0.0.1:8080` 才返回内部门户页，
+      # 其余（含基线那次不带 Host 的请求）返回默认站点页。
       /host-vhost:
-        status: 200
-        body: "<html><head><title>Internal Portal</title></head><body><h1>Welcome to the internal portal</h1><p>This default virtual host page is served for any Host header value.</p></body></html>"
+        - when: "header:Host=admin.127.0.0.1:8080"
+          status: 200
+          body: "<html><head><title>Internal Portal</title></head><body><h1>Welcome to the internal portal</h1><p>This page is only served for the admin virtual host.</p></body></html>"
+        - status: 200
+          body: "<html><head><title>Default site</title></head><body><p>public default page</p></body></html>"
     evidence_contains: '虚拟主机 "admin.127.0.0.1:8080" 可访问，返回 200'
-    reproduction: "curl -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8080/host-vhost' -H 'Host: admin.127.0.0.1:8080'  # 伪造 vhost 仍返回真实页面 → 命中「虚拟主机发现」(Info)"
+    reproduction: "curl -sS -o /dev/null -w '%{http_code}' 'http://127.0.0.1:8080/host-vhost' -H 'Host: admin.127.0.0.1:8080'  # 伪造 vhost 返回与默认站点不同的页面 → 命中「虚拟主机发现」(Info)"
 
   # 暂不可 fixture 化（死分支，见汇报）：`Host 头注入-链接篡改` 与 `Host 头注入-内容篡改`
   # 均要求 "malicious_host 出现在响应体中"，而 _test_single_host 在它们之前已用同一判据

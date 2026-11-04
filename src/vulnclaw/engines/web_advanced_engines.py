@@ -174,9 +174,28 @@ class SSIInjectionEngine(BaseEngine):
         session,
         **kwargs
     ) -> Optional[Dict]:
+        # 2026-10-31（8791 门禁 FN /api/ssi）：基线自证段**必须在 `if not param` 之前**。
+        # 端点无参数时（`/api/ssi` 就是裸 GET）param 为空，原顺序会让这个"无参端点
+        # 无条件解析 SSI"的形态永远走不到自证分支 —— 而这恰恰是无参端点唯一的证据来源。
+        # 该分支只用 normal_resp（不构造任何攻击 URL），与 param 无关，前移无副作用。
+        normal_text = self.get_normal_text(normal_resp) or ""
+        _n_status = (normal_resp[0] if isinstance(normal_resp, tuple)
+                     else getattr(normal_resp, "status", 0))
+        if _n_status >= 500 and self.SSI_ERROR_RE.search(normal_text):
+            finding = {
+                'url': url, 'parameter': param or '(无参数)', 'payload': '(基线自证·无注入)',
+                'type': 'SSI注入-端点无条件解析SSI(基线报错)', 'severity': 'Medium',
+                'engine_confidence': '中', 'confidence': 'medium',
+                'evidence': ('基线响应（无注入，HTTP %s）已含 SSI 解析错误特征 '
+                             '"[an error occurred while processing this directive]"，'
+                             '说明服务端无条件解析 SSI 指令' % _n_status),
+                'status_code': _n_status,
+                'recommendation': '禁用 SSI 解析或严格过滤 SSI 指令语法',
+            }
+            return enrich_finding(finding)
+
         if not param:
             return None
-        normal_text = self.get_normal_text(normal_resp) or ""
         token = "vlcssi" + secrets.token_hex(4)
 
         # 第一段：唯一 Token 验证 —— 服务器执行了自定义 errmsg 指令即证明 SSI 被解析
@@ -203,6 +222,7 @@ class SSIInjectionEngine(BaseEngine):
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             self.log_debug(f"SSI Token 验证异常: {e}")
 
+        # 说明：基线自证判据已前移到函数开头（无参端点也要能命中），此处不再重复。
         payloads = self.reorder_payloads_by_param(param, max_count=7)
         for payload, desc in payloads:
             attack_url = build_attack_url(url, param, payload, parsed_query)
@@ -405,6 +425,18 @@ class PrototypePollutionEngine(BaseEngine):
             if not isinstance(text, str):
                 continue
             if marker in text and marker not in normal_text:
+                # weak7 来源闸门（层1）：边缘/错误页整页回显 query 串时随机 marker
+                # 也会出现 —— 那不是污染落地，不作验证证据（层2 负基线已含）。
+                _wa_headers = resp[2] if isinstance(resp, tuple) and len(resp) >= 3 else None
+                try:
+                    from vulnclaw.core.response_origin import classify_origin as _wa_origin_fn
+                    _wa_origin = _wa_origin_fn(resp[0], text, _wa_headers)
+                    if _wa_origin.source in ("edge", "generic_error"):
+                        continue
+                except ImportError as _wire_err:
+                    logger.error(f"❌ response_origin 接线错误（不得静默降级）: {_wire_err}")
+                except Exception as _run_err:
+                    logger.debug(f"suppressed exception (response_origin 运行时异常，保守放行): {_run_err}")
                 return p
         return None
 

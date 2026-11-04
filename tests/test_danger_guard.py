@@ -89,7 +89,7 @@ def test_audit_records_decisions(guard):
 # G-05：工具名 ≠ 危险 op 名 —— 别名表（2026-10-03）
 # ============================================================================
 # 历史缺陷：`DANGEROUS_OPS` 的键全是**动作名**（msf_exploit / msf_shell_write），
-# 而 `require_tool_approval` 收到的是**工具名**（msf / metasploit / burp_intruder / shell）。
+# 而 `require_tool_approval` 收到的是**工具名**（msf / metasploit / shell）。
 # 两套命名没有映射表 ⇒ `is_dangerous("msf")` 恒 False ⇒ COMPLIANCE_MODE=ON 下
 # 实测 allowed=True（**静默放行**）。下列用例把这条 fail-open 钉死。
 
@@ -111,7 +111,7 @@ def compliance_guard():
 @pytest.mark.parametrize("tool", [
     "msf", "metasploit", "msfconsole", "msf_payload", "exploit",
     "msf_shell", "meterpreter",
-    "sqlmap", "nmap", "curl", "burp_intruder",
+    "sqlmap", "nmap", "curl",
     "shell", "sandbox", "bash", "cmd", "powershell",
 ])
 def test_danger_tool_name_alias_table(compliance_guard, tool):

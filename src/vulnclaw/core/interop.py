@@ -9,7 +9,7 @@
 
 存在意义
 --------
-扫描器（VULNCLAW）与周边生态（Nuclei / Burp Suite / ZAP / SARIF 消费者 /
+扫描器（VULNCLAW）与周边生态（Nuclei / ZAP / SARIF 消费者 /
 CSV 台账 / 原始 HTTP 报文）各自有独立的 finding 表示。本模块提供**单一统一
 模型** ``UnifiedFinding`` 与一组**纯函数**导入器/导出器，使"别家产出的
 finding"能进入 VULNCLAW 报告链路，"VULNCLAW 的 finding"能交给别家工具。
@@ -24,15 +24,15 @@ finding"能进入 VULNCLAW 报告链路，"VULNCLAW 的 finding"能交给别家�
    与报告口径字段名（type/severity/url/method/parameter/evidence/confidence/
    source），不修改任何既有模块。
 4. **互导而非行为等价**：本模块只保证 **finding 级**字段互导，**不**追求
-   与 Nuclei/Burp/ZAP 的探测语义、模板引擎、请求重放行为等价（见
+   与 Nuclei/ZAP 的探测语义、模板引擎、请求重放行为等价（见
    ``docs/INTEROP.md`` 已知限制）。
 
 lossless 扩展（round-trip 保真）
 -------------------------------
 外部格式本身不承载 ``verification`` / ``reproduction`` / ``oob`` /
 ``finding_id`` 等字段。为让"导出→再导入"严格一致，导出器会写入**带命名空间
-的扩展位**（Nuclei JSONL 顶层键、Burp XML ``<vulnclaw-extension>``、
-SARIF ``properties.vulnclaw``、CSV 独立列）。导入器**优先读扩展位**，
+的扩展位**（Nuclei JSONL 顶层键、SARIF ``properties.vulnclaw``、
+CSV 独立列）。导入器**优先读扩展位**，
 缺失时才退回外部格式的原生字段（即第三方真实产物路径）。
 
 字段映射表 ``FIELD_MAPPING`` 覆盖**每个格式的每个统一字段**（含"无来源"
@@ -41,12 +41,10 @@ SARIF ``properties.vulnclaw``、CSV 独立列）。导入器**优先读扩展位
 """
 from __future__ import annotations
 
-import base64
 import csv
 import io
 import json
 import re
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlsplit
@@ -71,7 +69,6 @@ LOSSY_EXCLUDED_FIELDS: Tuple[str, ...] = ("raw",)
 
 #: round-trip 扩展位在各格式中的落点（文档与测试引用）
 EXT_KEY_NUCLEI = "vulnclaw"
-EXT_TAG_BURP = "vulnclaw-extension"
 EXT_KEY_SARIF = "vulnclaw"
 
 #: Nuclei JSONL 中承载统一字段的"顶层扩展键"（Nuclei 原生无 method/parameter）
@@ -106,7 +103,6 @@ _RAW_REQUEST_RE = re.compile(
     r"^(?P<method>[A-Z]{3,10})[ \t]+(?P<target>[^ \t]+)[ \t]+HTTP/(?P<version>\d\.\d)[ \t]*$",
     re.MULTILINE,
 )
-_B64_WS_RE = re.compile(r"\s+")
 
 
 def _s(value: Any) -> str:
@@ -172,7 +168,7 @@ def _ext_take(ext: Any, key: str, default: Any = "") -> str:
 def _origin(url: Any, *, lower_netloc: bool = True) -> str:
     """URL → ``scheme://netloc``（无 scheme/netloc → ""）。
 
-    ``lower_netloc=False`` 保留原始大小写（Burp XML 往返需要逐字节还原 URL）。
+    ``lower_netloc=False`` 保留原始大小写（逐字节还原 URL 的场景）。
     """
     raw = _s(url)
     if not raw or "://" not in raw:
@@ -203,21 +199,6 @@ def _query_params(url: Any) -> str:
     return ",".join(names)
 
 
-def _path_of(url: Any) -> str:
-    """URL → path?query（无 scheme 时按原样返回）。"""
-    raw = _s(url)
-    if not raw:
-        return ""
-    try:
-        parts = urlsplit(raw)
-    except ValueError:
-        return raw
-    if not parts.scheme or not parts.netloc:
-        return raw
-    path = parts.path or "/"
-    return "{}?{}".format(path, parts.query) if parts.query else path
-
-
 def _join_url(host: Any, target: Any) -> str:
     """``host``（origin 或裸域名）+ ``target``（path 或绝对 URL）→ 绝对 URL。"""
     tgt = _s(target)
@@ -231,17 +212,6 @@ def _join_url(host: Any, target: Any) -> str:
     if not tgt:
         return base
     return base.rstrip("/") + "/" + tgt.lstrip("/")
-
-
-def _decode_base64(text: Any) -> str:
-    """宽容 base64 解码（失败 → ""，绝不抛异常）。"""
-    raw = _B64_WS_RE.sub("", _s(text))
-    if not raw:
-        return ""
-    try:
-        return base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "replace")
-    except (ValueError, TypeError):
-        return ""
 
 
 def _request_method(text: Any) -> str:
@@ -265,14 +235,14 @@ def _request_method(text: Any) -> str:
 _SEVERITY_ALIASES: Dict[str, str] = {
     # critical
     "critical": "critical", "crit": "critical", "c": "critical", "4": "critical",
-    # high（SARIF level=error；ZAP riskcode=3；Burp High）
+    # high（SARIF level=error；ZAP riskcode=3）
     "high": "high", "h": "high", "error": "high", "3": "high", "severe": "high",
-    # medium（SARIF level=warning；ZAP riskcode=2；Burp Medium）
+    # medium（SARIF level=warning；ZAP riskcode=2）
     "medium": "medium", "med": "medium", "moderate": "medium", "m": "medium",
     "warning": "medium", "2": "medium",
-    # low（SARIF level=note；ZAP riskcode=1；Burp Low）
+    # low（SARIF level=note；ZAP riskcode=1）
     "low": "low", "l": "low", "note": "low", "minor": "low", "1": "low",
-    # info（ZAP riskcode=0；Burp Information）
+    # info（ZAP riskcode=0）
     "info": "info", "informational": "info", "information": "info",
     "0": "info", "none": "info", "unknown": "info",
 }
@@ -286,21 +256,12 @@ _CONFIDENCE_ALIASES: Dict[str, str] = {
 #: ZAP ``riskdesc`` 形如 ``"High (High)"`` → 取括号前主级别
 _RISKDESC_RE = re.compile(r"^([A-Za-z]+)")
 
-#: Burp severity/confidence 的规范书写（导出用）
-_BURP_SEVERITY_OUT: Dict[str, str] = {
-    "critical": "Critical", "high": "High", "medium": "Medium",
-    "low": "Low", "info": "Information", "": "Information",
-}
-_BURP_CONFIDENCE_OUT: Dict[str, str] = {
-    "high": "Certain", "medium": "Firm", "low": "Tentative", "": "Tentative",
-}
-
 
 def normalize_severity(value: Any) -> str:
     """严重度 → 统一五档（critical/high/medium/low/info）。
 
     - 空输入 → ""（fail-closed，不猜）；
-    - 可识别变体（SARIF level / ZAP riskcode / Burp 名称 / 数字 0-4）→ 规范档位；
+    - 可识别变体（SARIF level / ZAP riskcode / 名称字面 / 数字 0-4）→ 规范档位；
     - 非空但不可识别 → ""（**不降级为 info，避免把未知严重度伪装成确认结论**）。
     """
     key = _s(value).lower()
@@ -359,8 +320,8 @@ class UnifiedFinding:
 
     字段
     ----
-    source        来源通道（vulnclaw/nuclei/burp/zap/sarif/csv/raw_http）
-    scanner       产出工具名（如 ``nuclei``、``Burp Suite``、``ZAP``）
+    source        来源通道（vulnclaw/nuclei/zap/sarif/csv/raw_http）
+    scanner       产出工具名（如 ``nuclei``、``ZAP``）
     rule_id       规则/模板/插件标识（机器可读，用于去重与追踪）
     title         人类可读漏洞名（映射回报告口径 ``type``；本模块对规格的
                   唯一增补字段——没有它无法生成报告可消费的 finding）
@@ -371,7 +332,7 @@ class UnifiedFinding:
     url           目标 URL
     method        HTTP 方法（大写）
     parameter     受影响参数名（多参数逗号连接）
-    request       原始请求（文本；Burp/Curl 形态）
+    request       原始请求（文本；Curl/HTTP 报文形态）
     response      原始响应（文本）
     evidence      响应证据/命中证据原文
     verification  验证层证据文本（工具自带的"已确认"背书）
@@ -558,94 +519,6 @@ def import_nuclei_jsonl(text: Any) -> ImportResult:
                         or "oob" in tags_text.lower()):
             finding.oob = url
         out.append(finding)
-    return out
-
-
-def _xml_text(parent: Optional[ET.Element], tag: str) -> str:
-    if parent is None:
-        return ""
-    node = parent.find(tag)
-    return _xml_payload(node)
-
-
-def _xml_payload(node: Optional[ET.Element]) -> str:
-    """读元素文本；``base64="true"`` 时解码（失败 → ""）。"""
-    if node is None:
-        return ""
-    text = node.text or ""
-    if _s(node.get("base64")).lower() == "true":
-        return _decode_base64(text)
-    return text.strip()
-
-
-def _xml_ext_take(ext: Optional[ET.Element], tag: str, default: Any = "") -> str:
-    """XML 扩展位取值（元素存在即采信，缺失才回落；语义同 ``_ext_take``）。"""
-    if ext is None:
-        return _s(default)
-    node = ext.find(tag)
-    if node is None:
-        return _s(default)
-    return _xml_payload(node)
-
-
-def import_burp_xml(text: Any) -> ImportResult:
-    """Burp Suite issue 导出 XML → 统一模型列表。
-
-    识别 ``<issues><issue>`` 结构：``name``/``type``/``host``/``path``/
-    ``location``/``severity``/``confidence``/``issueDetail``/
-    ``requestresponse/{request,response}``（支持 ``base64="true"``）。
-    """
-    out = ImportResult()
-    src = str(text or "")
-    if not src.strip():
-        return out
-    try:
-        root = ET.fromstring(src)
-    except ET.ParseError as exc:
-        out.add_skip("burp: XML 解析失败: {}".format(exc))
-        return out
-    issues = [root] if root.tag == "issue" else list(root.findall(".//issue"))
-    if not issues:
-        out.add_skip("burp: 未找到 <issue> 元素")
-        return out
-    for idx, issue in enumerate(issues, 1):
-        ext = issue.find(EXT_TAG_BURP)
-        host = _xml_text(issue, "host")
-        location = _xml_text(issue, "location")
-        path = _xml_text(issue, "path")
-        if not (location or path or host):
-            out.add_skip("burp: issue[{}] 缺 host/path/location".format(idx))
-            continue
-        url = _join_url(host, location or path)
-        request = response = ""
-        rr = issue.find("requestresponse")
-        if rr is not None:
-            request = _xml_payload(rr.find("request"))
-            response = _xml_payload(rr.find("response"))
-        detail = _xml_text(issue, "issueDetail")
-        out.append(UnifiedFinding(
-            source=_xml_ext_take(ext, "source", "burp"),
-            scanner=_xml_ext_take(ext, "scanner", "Burp Suite"),
-            rule_id=_xml_ext_take(ext, "rule-id", _xml_text(issue, "type")),
-            title=_xml_ext_take(ext, "title", _first(_xml_text(issue, "name"),
-                                                    _xml_text(issue, "type"))),
-            finding_id=_xml_ext_take(ext, "finding-id", ""),
-            severity=normalize_severity(_xml_ext_take(
-                ext, "severity", _xml_text(issue, "severity"))),
-            confidence=normalize_confidence(_xml_ext_take(
-                ext, "confidence", _xml_text(issue, "confidence"))),
-            url=url,
-            method=_s(_xml_ext_take(ext, "method", _request_method(request)
-                                    or ("GET" if url else ""))).upper(),
-            parameter=_xml_ext_take(ext, "parameter", _query_params(url)),
-            request=request,
-            response=response,
-            evidence=_xml_ext_take(ext, "evidence", detail),
-            verification=_xml_ext_take(ext, "verification", ""),
-            reproduction=_xml_ext_take(ext, "reproduction", ""),
-            oob=_xml_ext_take(ext, "oob", ""),
-            raw={},
-        ))
     return out
 
 
@@ -1024,7 +897,6 @@ IMPORTERS: Dict[str, Any] = {
     "vulnclaw_json": import_vulnclaw_json,
     "jsonl": import_jsonl,
     "nuclei_jsonl": import_nuclei_jsonl,
-    "burp_xml": import_burp_xml,
     "zap_json": import_zap_json,
     "sarif": import_sarif,
     "csv": import_csv,
@@ -1037,7 +909,6 @@ FORMAT_ALIASES: Dict[str, str] = {
     "json": "vulnclaw_json", "native": "vulnclaw_json",
     "jsonlines": "jsonl", "ndjson": "jsonl", "unified_jsonl": "jsonl",
     "nuclei": "nuclei_jsonl", "nuclei-jsonl": "nuclei_jsonl",
-    "burp": "burp_xml", "burp-xml": "burp_xml", "xml": "burp_xml",
     "zap": "zap_json", "zap-json": "zap_json",
     "sarif21": "sarif", "sarif2": "sarif",
     "raw-http": "raw_http", "rawhttp": "raw_http", "http": "raw_http",
@@ -1248,44 +1119,6 @@ def export_nuclei_jsonl(findings: Any) -> str:
     return "".join(line + "\n" for line in lines)
 
 
-def export_burp_xml(findings: Any) -> str:
-    """Burp Suite issue XML 形态（无 ``exportTime`` 以保证确定性）。
-
-    ``request`` / ``response`` 以 ``base64="true"`` 承载（可含二进制/换行）；
-    统一模型附加字段写入 ``<vulnclaw-extension>``（Burp 忽略未知子元素）。
-    """
-    root = ET.Element("issues", attrib={"burpVersion": "0"})
-    for idx, uf in enumerate(_iter_uf(findings), 1):
-        issue = ET.SubElement(root, "issue")
-        ET.SubElement(issue, "serialNumber").text = str(idx)
-        ET.SubElement(issue, "name").text = _first(uf.title, uf.rule_id, "Finding")
-        # lower_netloc=False：保留 URL 原始大小写，保证 location+host 可逐字节还原
-        origin = _origin(uf.url, lower_netloc=False) or uf.url
-        ET.SubElement(issue, "host").text = origin
-        ET.SubElement(issue, "path").text = _path_of(uf.url)
-        ET.SubElement(issue, "location").text = _path_of(uf.url)
-        ET.SubElement(issue, "severity").text = _BURP_SEVERITY_OUT.get(uf.severity, "Information")
-        ET.SubElement(issue, "confidence").text = _BURP_CONFIDENCE_OUT.get(uf.confidence, "Tentative")
-        ET.SubElement(issue, "issueDetail").text = uf.evidence
-        rr = ET.SubElement(issue, "requestresponse")
-        request_node = ET.SubElement(rr, "request", attrib={"base64": "true"})
-        request_node.text = base64.b64encode(uf.request.encode("utf-8")).decode("ascii")
-        response_node = ET.SubElement(rr, "response", attrib={"base64": "true"})
-        response_node.text = base64.b64encode(uf.response.encode("utf-8")).decode("ascii")
-        ext = ET.SubElement(issue, EXT_TAG_BURP)
-        ext_fields = _ext_payload(uf)
-        ext_fields["rule-id"] = uf.rule_id
-        ext_fields["finding-id"] = ext_fields.pop("finding_id", "")
-        ext_fields["method"] = uf.method
-        ext_fields["parameter"] = uf.parameter
-        for key in ("source", "scanner", "rule-id", "title", "finding-id", "severity",
-                    "confidence", "method", "parameter", "evidence", "verification",
-                    "reproduction", "oob"):
-            ET.SubElement(ext, key).text = ext_fields.get(key, "")
-    body = ET.tostring(root, encoding="unicode")
-    return '<?xml version="1.0" encoding="UTF-8"?>\n' + body + "\n"
-
-
 def export_markdown(findings: Any) -> str:
     """Markdown 表格清单（人类可读；含严重度分布摘要）。"""
     items = list(_iter_uf(findings))
@@ -1324,7 +1157,6 @@ EXPORTERS: Dict[str, Any] = {
     "csv": export_csv,
     "sarif": export_sarif,
     "nuclei_jsonl": export_nuclei_jsonl,
-    "burp_xml": export_burp_xml,
     "markdown": export_markdown,
 }
 
@@ -1389,21 +1221,6 @@ FIELD_MAPPING: Dict[str, Dict[str, str]] = {
         "oob": "ext.oob | derive:type=dns/tags 含 oob|interactsh 时的 matched-at（仅无扩展位时）",
         "raw": "整行 JSON 对象",
     },
-    "burp_xml": {
-        "source": "ext.source | const:burp", "scanner": "ext.scanner | const:Burp Suite",
-        "rule_id": "ext.rule-id | issue/type", "title": "ext.title | issue/name | issue/type",
-        "finding_id": "ext.finding-id | derive:compute_finding_id(...)",
-        "severity": "ext.severity | issue/severity",
-        "confidence": "ext.confidence | issue/confidence",
-        "url": "derive:issue/host + (issue/location | issue/path)",
-        "method": "ext.method | derive:request 请求行 | const:GET",
-        "parameter": "ext.parameter | derive:location query keys",
-        "request": "requestresponse/request（base64=true 时解码）",
-        "response": "requestresponse/response（base64=true 时解码）",
-        "evidence": "ext.evidence | issue/issueDetail", "verification": "ext.verification",
-        "reproduction": "ext.reproduction", "oob": "ext.oob",
-        "raw": "n/a（XML 不归档原文，避免重复膨胀）",
-    },
     "zap_json": {
         "source": "const:zap", "scanner": "const:ZAP",
         "rule_id": "alertRef | pluginid | pluginId", "title": "alert | name",
@@ -1464,15 +1281,15 @@ FIELD_MAPPING: Dict[str, Dict[str, str]] = {
 __all__ = [
     "INTEROP_VERSION",
     "UNIFIED_FIELDS", "LOSSY_EXCLUDED_FIELDS", "SEVERITY_LEVELS", "CSV_COLUMNS",
-    "EXT_KEY_NUCLEI", "EXT_TAG_BURP", "EXT_KEY_SARIF", "EXT_KEYS_NUCLEI_TOP",
+    "EXT_KEY_NUCLEI", "EXT_KEY_SARIF", "EXT_KEYS_NUCLEI_TOP",
     "EXT_FIELDS", "SARIF_SCHEMA_URI", "SARIF_RULE_PREFIX",
     "UnifiedFinding", "ImportResult",
     "normalize_severity", "normalize_confidence",
-    "import_nuclei_jsonl", "import_burp_xml", "import_zap_json", "import_sarif",
+    "import_nuclei_jsonl", "import_zap_json", "import_sarif",
     "import_csv", "import_raw_http", "import_jsonl", "import_vulnclaw_json",
     "IMPORTERS", "FORMAT_ALIASES", "resolve_format", "import_any",
     "export_vulnclaw_json", "export_jsonl", "export_csv", "export_sarif",
-    "export_nuclei_jsonl", "export_burp_xml", "export_markdown", "export_any",
+    "export_nuclei_jsonl", "export_markdown", "export_any",
     "EXPORTERS", "supported_formats", "to_unified_dicts", "to_native_findings",
     "FIELD_MAPPING",
 ]
