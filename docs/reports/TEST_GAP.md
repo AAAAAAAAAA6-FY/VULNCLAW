@@ -12,8 +12,8 @@
 > `_selfcheck()` 的阳性对照。
 
 - 判据自检（阳性对照，always-on）：**SELF_CHECK=OK**（6 场景：S1 真实例化命中 / S2 注释不命中 / S2b 字面量命中 / S3 docstring 不充当 import 证据 / S4 assert-True 假深测不进 DEPTH + 真断言进 DEPTH）。自检失败时本报告**拒绝生成**（exit 2），绝不带着坏判据输出全绿。
-- 测试文件：**462** 个
-- 测试函数：**6651** 个
+- 测试文件：**466** 个
+- 测试函数：**6686** 个
 - 引擎总数：**96** ｜ 有测试提及（AST 口径）：**96** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**87** 个引擎在名含 `_deep_` 的**测试函数**里被**真的引用**（`ast.Call`/`ast.Attribute`，不是文本出现），且同一函数体内存在 `_deep_positive(...)` 调用**或**对 `evidence`+`payload` 的**真实断言**。⚠️ 2026-10-12 修正：此前口径是「类名出现在 `ast.unparse` 反解文本里」——而 `unparse` 会把**函数名本身**一起反解进去 ⇒ 把测试改名成`test_deep_XXXEngine_smoke` 再写一句 `assert True` 就能骗过（审计 G-03）。2026-10-05 修正仍生效：只认 `test*` 函数（helper 不算深度测试）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 
@@ -93,6 +93,7 @@
 | test_target_capacity_probe.py | 29 |
 | test_chain_no_dead_branch.py | 28 |
 | test_evidence_rules.py | 28 |
+| test_negative_controls.py | 28 |
 | test_new_capability_engines_guard.py | 28 |
 | test_oob_channel.py | 28 |
 | test_output_persist_guards.py | 28 |
@@ -115,6 +116,7 @@
 | test_queue_determinism.py | 25 |
 | test_vulnspec.py | 25 |
 | test_benchmark_eval.py | 24 |
+| test_budget_exhausted_early_stop.py | 24 |
 | test_execution_controls.py | 24 |
 | test_feedback_ledger.py | 24 |
 | test_hypothesis_ledger_store.py | 24 |
@@ -123,11 +125,9 @@
 | test_engines_offline_oracle.py | 23 |
 | test_handoff_replay.py | 23 |
 | test_lessons_bridge.py | 23 |
-| test_negative_controls.py | 23 |
 | test_plan_e.py | 23 |
 | test_request_feed.py | 23 |
 | test_b5_convergence_gate.py | 22 |
-| test_budget_exhausted_early_stop.py | 22 |
 | test_correlate.py | 22 |
 | test_disclosure_retention.py | 22 |
 | test_fscan_integration.py | 22 |
@@ -274,6 +274,7 @@
 | test_tls_verify_switch.py | 11 |
 | test_verify_confirm_writeback.py | 11 |
 | test_verify_loop_fixes.py | 11 |
+| test_agent_node_cancel_flush.py | 10 |
 | test_alerting.py | 10 |
 | test_attack_surface.py | 10 |
 | test_business_invariants.py | 10 |
@@ -370,6 +371,7 @@
 | test_js_library_cve_haystack.py | 7 |
 | test_ledger_event_consumers.py | 7 |
 | test_no_duplicate_engine_channels.py | 7 |
+| test_nuclei_cve_template_loading_guard.py | 7 |
 | test_oob_dedup_granularity.py | 7 |
 | test_param_semantics.py | 7 |
 | test_phase_timeboxed.py | 7 |
@@ -412,9 +414,11 @@
 | test_poc_generator.py | 6 |
 | test_predicate_coverage.py | 6 |
 | test_react_tool_loop.py | 6 |
+| test_recon_relative_links_guard.py | 6 |
 | test_safe_negatives_no_fp.py | 6 |
 | test_safe_request_kwargs_collision.py | 6 |
 | test_self_inflicted_breaker_guard.py | 6 |
+| test_severity_verdict_split_guard.py | 6 |
 | test_single_side_unauthorized.py | 6 |
 | test_sp17_export.py | 6 |
 | test_state_chain.py | 6 |
@@ -440,7 +444,6 @@
 | test_prompt_registry_guard.py | 5 |
 | test_react_trigger.py | 5 |
 | test_recon_p0_group_liveness.py | 5 |
-| test_recon_relative_links_guard.py | 5 |
 | test_report_dual_ledger.py | 5 |
 | test_report_format_consistency.py | 5 |
 | test_single_side_idor.py | 5 |
@@ -458,6 +461,7 @@
 | test_veteran_lane_e2e.py | 5 |
 | test_vphr_perturbation.py | 5 |
 | test_baseline_change_guard.py | 4 |
+| test_batch_verify_insufficient_guard.py | 4 |
 | test_benchmark_offline_guard.py | 4 |
 | test_dag_retry.py | 4 |
 | test_degradation_state.py | 4 |
