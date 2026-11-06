@@ -187,7 +187,22 @@ def verify_identity_binding(observation: Dict[str, Any]) -> bool:
         for item in _legs_raw:
             if isinstance(item, LegObservation):
                 legs.append(item)
+                continue
             elif isinstance(item, dict):
+                # 2026-11-07（真实数据测试暴露）：`LegObservation.to_dict()` 把 `body`
+                # 换成 `body_fingerprint`（防原始响应体泄漏的刻意设计），不输出原始 body。
+                # 走 to_dict 往返 => 判定器看到空 body => `high_write_own` 的
+                # 「写被采纳」无法确认 => reportable=False。
+                # 实测：同一组真实观测，直传对象 reportable=True，走 dict 往返 False。
+                # 修法：dict 里只有指纹没有原始 body 时，**跳过该腿**（不造证据），
+                # 由判定器如实判 reportable=False 并列 missing_legs。
+                _raw_body = item.get("body")
+                _fp_only = ("body_fingerprint" in item and _raw_body is None)
+                if _fp_only:
+                    logger.debug(
+                        "[cap-verifier] 腿观测只有 body_fingerprint 无原始 body"
+                        "（to_dict 产物）=> 无法判定该腿，跳过")
+                    continue
                 legs.append(LegObservation(**{
                     k: item.get(k) for k in getattr(LegObservation, "__dataclass_fields__", {})
                     if k in item

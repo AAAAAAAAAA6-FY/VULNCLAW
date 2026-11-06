@@ -157,6 +157,12 @@ def verify_capability_effects(cap: Capability, observation: Optional[Dict[str, A
       ③ 验证器抛异常              ⇒ verified=False, reason="verifier_error:<type>"
     这三种情况下 proven_facts 一律为空 —— 与"没有产出"同义，而不是"默认成功"。
     """
+    # 2026-11-07 修正（真实数据测试暴露）：验证器注册此前**只**在 `read_capabilities`
+    # 里触发。如果代码路径只调 `verify_capability_effects` 而不先调 `read_capabilities`
+    # （如 `chain_router` 的验证闸、holdout 适配器），注册表就是空的 ⇒
+    # 所有验证器都 `verifier_unregistered` ⇒ **fail-closed 反而变成了"全部误拒"**。
+    # 修法：在这里也 ensure 一次（幂等，`_BUILTINS_ENSURED` 只让第二次起是 no-op）。
+    _ensure_builtin_verifiers()
     obs = observation if isinstance(observation, dict) else {}
     expected = list(canonical_facts(cap.produces))
     out = {
