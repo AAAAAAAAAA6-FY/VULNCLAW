@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, Optional, Sequence
 
 from vulnclaw.core.logger import logger
 
+from .capabilities import canonical_facts
 from .planner import AttackChain
 
 __all__ = ["verify_chain", "dry_run", "execute_chain"]
@@ -30,12 +31,41 @@ def verify_chain(chain: AttackChain, caps: Optional[Sequence[Any]] = None,
     """逐步校验 pre/post 闭合。返回 {ok, violations, trace, final_facts, missing_goal}。
 
     `caps` 仅用于给出更可读的不可行原因（可选）。
+
+    **口径（P0-3，2026-11-05）**：集合运算一律走 `canonical_facts` 归一 ——
+    否则「规划器用规范事实找到的链」会被校验器用原样事实判成不闭合（同一批
+    事实两套比对口径）。`trace` / `violations` 里回报的仍是**原样** requires /
+    produces 文案：诊断与报告要能对上被校验的那条链本身。
     """
-    facts = {str(f) for f in (initial_facts or ()) if f}
+    facts = set(canonical_facts(initial_facts))
     violations: list = []
     trace: list = []
     steps = list(getattr(chain, "steps", None) or [])
     broken = False
+    # 阶段④（2026-11-07）：把 `Capability` 的 impact/cleanup 契约**接进校验 trace**。
+    # 为什么必须有这个消费点：`effect_scope`/`cleanup`/`budget_s`/`inputs` 四个字段
+    # 此前**只有定义和 to_dict，零判定消费**（实测 grep 只命中定义文件）——
+    # 属本项目「声明≠接线」的又一例。
+    # 口径：
+    #   · `effect_scope` 只**如实报告**到 trace.effect（供审批/复核看"这一步会写什么"），
+    #     **不**参与 ok 判定（避免用声明值改变既有闭合语义）；
+    #   · `cleanup` 同样只报告（真跑时的清理由执行器负责，校验器不臆造）。
+    _cap_by_id: Dict[str, Any] = {}
+    for _c in (caps or ()):
+        _cid = str(getattr(_c, "id", "") or "")
+        if _cid:
+            _cap_by_id[_cid] = _c
+
+    def _impact_of(capability_id: str) -> Dict[str, Any]:
+        _c = _cap_by_id.get(str(capability_id or ""))
+        if _c is None:
+            return {}
+        return {
+            "effect_scope": str(getattr(_c, "effect_scope", "") or ""),
+            "cleanup": str(getattr(_c, "cleanup", "") or ""),
+            "budget_s": float(getattr(_c, "budget_s", 0.0) or 0.0),
+            "inputs": list(getattr(_c, "inputs", ()) or ()),
+        }
 
     for i, st in enumerate(steps):
         if broken:
@@ -43,9 +73,12 @@ def verify_chain(chain: AttackChain, caps: Optional[Sequence[Any]] = None,
             trace.append({"step": i + 1, "capability": st.capability_id,
                           "requires": list(st.requires), "produces": list(st.produces),
                           "missing": [], "side_effect": bool(st.side_effect),
-                          "reached": False})
+                          "reached": False,
+                          # 未到达的步也要报告影响范围：审批方要知道"这一步本来会写什么"
+                          "impact": _impact_of(st.capability_id)})
             continue
-        missing = sorted({str(x) for x in st.requires} - facts)
+        missing = sorted({str(x) for x in st.requires
+                          if str(x).strip().lower() not in facts})
         if missing:
             violations.append({"step": i + 1, "capability": st.capability_id,
                                "missing": missing})
@@ -53,16 +86,22 @@ def verify_chain(chain: AttackChain, caps: Optional[Sequence[Any]] = None,
             trace.append({"step": i + 1, "capability": st.capability_id,
                           "requires": list(st.requires), "produces": list(st.produces),
                           "missing": missing, "side_effect": bool(st.side_effect),
-                          "reached": False})
+                          "reached": False,
+                          "impact": _impact_of(st.capability_id),
+                          # 缺前置的步额外标出"谁该提供这些输入"（capability.inputs）
+                          "required_inputs": list(
+                              getattr(_cap_by_id.get(st.capability_id), "inputs", ()) or ())})
             continue
-        facts |= {str(x) for x in st.produces}
+        facts |= canonical_facts(st.produces)
         trace.append({"step": i + 1, "capability": st.capability_id,
                       "requires": list(st.requires), "produces": list(st.produces),
                       "missing": [], "side_effect": bool(st.side_effect),
-                      "reached": True})
+                      "reached": True,
+                      "impact": _impact_of(st.capability_id)})
 
     goal_facts = {str(f) for f in (getattr(chain, "goal_facts", None) or ())}
-    missing_goal = sorted(goal_facts - facts) if goal_facts else []
+    missing_goal = sorted(str(f) for f in goal_facts
+                          if str(f).strip().lower() not in facts) if goal_facts else []
     ok = not violations and not missing_goal
     return {"ok": ok, "violations": violations, "trace": trace,
             "final_facts": sorted(facts), "missing_goal": missing_goal}
