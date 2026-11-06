@@ -2002,6 +2002,40 @@ async def _run_idor_single_side_line(self, im, *, oracle_factory) -> int:
         logger.warning(f"⚠️ [IDOR-单侧] 单侧证明线异常: {e}")
         return 0
 
+def resolve_identity_baseline(im: Any) -> Tuple[bool, Dict[str, bool]]:
+    """判定「双身份基线是否真的建立」，返回 `(established, evidence)`。
+
+    2026-11-07（holdout `identity_missing` 缺口的判定口径，抽成纯函数便于单测）。
+
+    为什么必须区分"匿名兜底"与"真实第二身份"：
+      holdout `astra-holdout-04` 是**对照面**，要求「绑定有效时也要给出对照证据」；
+      而匿名访问者与登录用户之间的"差分"证明不了**跨角色**绑定问题 ——
+      把 anon 当成第二身份，等于用"未登录 vs 登录"冒充"角色 A vs 角色 B"。
+
+    口径（只读事实，不推断）：
+      established = 有主身份 AND 有第二身份对象 AND 第二身份**不是**匿名兜底。
+
+    典型形态：
+      · (a=True,  b=True,  anon=False) ⇒ True   —— 真实双身份基线
+      · (a=True,  b=True,  anon=True ) ⇒ False  —— 匿名兜底，不是跨角色基线
+      · (a=False, b=any,   anon=any  ) ⇒ False  —— 无主身份，差分线本身 fail-closed
+      · 属性缺失/对象为 None          ⇒ False  —— 拿不到就是没建立，不猜
+    """
+    if im is None:
+        return False, {"identity_a": False, "identity_b": False,
+                       "second_is_anonymous": False}
+    _ia = getattr(im, "identity_a", None)
+    _ib = getattr(im, "identity_b", None)
+    _anon = bool(getattr(im, "anon", False))
+    evidence = {
+        "identity_a": bool(_ia),
+        "identity_b": bool(_ib is not None),
+        "second_is_anonymous": _anon,
+    }
+    established = bool(_ia) and _ib is not None and not _anon
+    return established, evidence
+
+
 async def _run_idor_dual_session_line(self) -> int:
     """B 方案差分线：双会话差分水平越权，单身份也自动配对匿名身份。返回产出 finding 数。"""
     if not settings.idor_dual_session:
@@ -2038,21 +2072,17 @@ async def _run_idor_dual_session_line(self) -> int:
         # 口径（只记事实，不推断）：
         #   identity_a 存在 ⇒ 主身份已建立；identity_b 非 None 且 anon=False ⇒ 真实第二身份；
         #   anon=True ⇒ 第二身份是匿名兜底（**不等于**真实跨角色基线，故如实降级标注）。
+        # 判定抽成纯函数 `resolve_identity_baseline()`（模块级），
+        # 原因：内联在 1300 行方法里，该口径**无法被单测直接钉住**（只能靠 AST 读源码），
+        # 而「anon=True 算未建立」恰恰是 holdout `identity_missing` 归因的关键口径。
         try:
-            _ia = getattr(im, "identity_a", None)
-            _ib = getattr(im, "identity_b", None)
-            _anon = bool(getattr(im, "anon", False))
-            _established = bool(_ia) and _ib is not None and not _anon
-            self._identity_established = _established
-            self._identity_evidence = {
-                "identity_a": bool(_ia),
-                "identity_b": bool(_ib is not None),
-                "second_is_anonymous": _anon,
-            }
+            _ib_est, _ib_ev = resolve_identity_baseline(im)
+            self._identity_established = _ib_est
+            self._identity_evidence = _ib_ev
             logger.info(
-                "   🪪 [IDOR-双会话] 双身份基线: established=%s"
-                "（a=%s b=%s anon=%s）",
-                _established, bool(_ia), _ib is not None, _anon)
+                "   🪪 [IDOR-双会话] 双身份基线: established=%s（a=%s b=%s anon=%s）",
+                _ib_est, _ib_ev.get("identity_a"), _ib_ev.get("identity_b"),
+                _ib_ev.get("second_is_anonymous"))
         except Exception as _ide:  # noqa: BLE001 - 记录失败不得打断差分线
             logger.debug(f"[IDOR-双会话] 身份基线记录失败: {_ide}")
         if _second is None:
