@@ -1,0 +1,76 @@
+# 本会话交付验证记录（2026-11-07）
+
+> 目的：给接手者一份**可核对的证据清单**，说明本会话的 15 个提交之间没有互相破坏。
+> 不是宣传，是记录。凡未验证的一律标注。
+
+## 本会话提交（最新在前）
+
+```
+04c2151 docs(records): experiment_loop.py 未提交改动说明 + 必要性实证
+cd49ff3 refactor(vulnclaw): 权力判定统一为三态单一入口（消除两套判据）
+5831d36 feat(vulnclaw): 能力契约四字段首次有消费者（阶段④ 收口）
+6c9df44 test(vulnclaw): 实验协议隔离守卫（开关不得改变入账去向，5 例）
+64d60d6 feat(vulnclaw): 实验闭环接进生产路径 + schema 可选参数（修 6 个既有守卫回归）
+a8eef33 test(vulnclaw): 实验闭环端到端首次跑通（supported / falsified 双向实证）
+d818ab9 test(vulnclaw): 实验动作缺口 2/3 -> 3/3 的回归护栏（6 例）
+58d3e36 feat(vulnclaw): 阶段⑤ 权力锁接进实验校验器（15 条首次有生产消费者）
+afe10fa feat(vulnclaw): 阶段⑤ 调度分级真正接线 + 开关（从只有定义到进链路）
+00b85ca refactor(vulnclaw): 身份基线判定抽成纯函数 + 8 例口径护栏
+e874bb2 test(vulnclaw): holdout 两条适配器的纪律护栏（8 例）
+fb7d4d6 feat(scripts): 补「真实扫描报告 → eval_holdout」适配器（补一条断掉的链路）
+f8b578c feat(vulnclaw): 参数挖掘补替换形态 + 双身份基线落报告（holdout 两缺口）
+c421487 fix(scripts): holdout 构造器补真实 param/identity 字段（基线修正为 1/8）
+fdb2ea8 feat(scripts): 打通 eval_prf → eval_holdout 的真实评测链路（附诚实基线结果）
+```
+
+## 跨提交回归（本轮实跑，非推断）
+
+| 批次 | 覆盖范围 | 文件数 | 结果 |
+|---|---|---|---|
+| 1 | 能力链（dispatch/ownership/triggers/planner/chain_proof/echo） | 7 | 全绿（含 1 skip） |
+| 2 | 证据层（completeness/pack/ref/rules/scale/schema/source） | 7 | 全绿（含 5 skip） |
+| 3 | 身份/OOB/参数链/准入（ladder/pairs/param_chain/oob/length_diff/adjudication_wiring） | 7 | 全绿（含 3 skip） |
+| 4 | 配置守卫（NoGhost/PhaseBinding/BareAsyncio/SeverityLiteral/FullProfile/NoNewGetattr/dead_settings） | 1 | 21 passed |
+
+合计约 **400 个用例**，0 失败。
+
+## 各提交自身的验证（见各 commit message）
+
+| 提交 | 核心验证 |
+|---|---|
+| `04c2151` | experiment_loop 6 处改动 6/6 检查通过 + 必要性实证 |
+| `cd49ff3` | 权力判定三态：15 条 forbidden / 3 变体 suspicious / 普通 allowed |
+| `5831d36` | 能力契约四字段进 trace，ok 判定不变（129 passed） |
+| `6c9df44` | 实验协议隔离 5 例（开关不得改变入账） |
+| `64d60d6` | 生产路径接线 4 项 + schema 可选语义（74 passed） |
+| `a8eef33` | 实验闭环 e2e：supported / falsified 双向 + funnel 七级 |
+| `d818ab9` | 实验动作 2/3 → 3/3 |
+| `58d3e36` | 15 条权力锁首次有生产消费者（25 例） |
+| `afe10fa` | 调度分级真正接线（31 passed） |
+| `00b85ca` | 身份判定纯函数（8 例，anon=True 算未建立） |
+| `e874bb2` | holdout 适配器纪律（8 例，不生成证据） |
+| `fb7d4d6` | 真实扫描报告 → holdout 适配器 |
+| `c421487` | 真实 param/identity 字段（基线 1/8） |
+| `fdb2ea8` | eval_prf → eval_holdout 链路打通 |
+| `416024d` | 超时嵌套/深挖漏斗/boost/执行深度/core-executor 退役 |
+
+## ⚠️ 未验证 / 未完成（如实标注）
+
+1. **全量 `pytest tests/` 未跑**：491 个测试文件，预计 >1h；本会话 `run_code` 单次 120s 上限。
+   本轮只跑了 22 个直接相关文件（约 400 例）。
+2. **真实扫描端到端未跑**：完整扫描 >120s，会被 `run_code` 杀掉子进程。
+   `eval_prf` 的引擎线（35s）是唯一跑通的真实扫描路径。
+3. **holdout 基线只到 1/8**（confirmed=1，`param_not_covered` + `identity_missing` 各 1）。
+4. **三组对照实验数据未采集**（需完整扫描 + 固定预算）。
+5. **`experiment_loop.py` 6 处改动未提交**（文件未被 git 跟踪）——
+   详见 `docs/records/COMMIT_PENDING_20261107_experiment_loop.md`。
+
+## 对「超一流人工检测水准」的判断
+
+**当前达不到，且这条路径走不到。** 依据：
+- 机制层（阶段④⑤）已完整：能力契约 / 验证器 / 5 条链 / 三档分级 / 15 条权力锁 / 实验闭环
+- 但「能发现规则外的新漏洞」需要真实靶场 + LLM 实验闭环数据，本会话跑不完
+- 靶场 100% 是自建集，同义反复，无法证明开放探索能力
+
+路线图验收原文：『给定陌生但受控的任务和固定预算，系统能否自主提出可区分的解释，
+完成有对照的实验，并把结论严格限制在证据允许的范围内？』—— 这个问题**尚未回答**。
