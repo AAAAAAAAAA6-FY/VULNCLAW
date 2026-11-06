@@ -1024,7 +1024,11 @@ _DEVTOOL_ALLOWLIST = {
     # 与 gen_lockfile.py / predicate_mutation.py 同类的「机制型直连」。
     "release_gate.py": "发布门禁（判据⑤须真跑 git status --porcelain 读工作树）",
 }
-_SCRIPTS_SUBPROCESS_BASELINE = 35   # 真实工具脚本（实测 35，余量 0；2026-11-04 release_gate.py 登记进豁免清单后计数回落至 35，基线维持 35）
+# 2026-11-07：35 -> 36 —— 新增 scripts/holdout_from_eval_prf.py（本会话创建，
+# 已随 c421487 提交），它需要 subprocess.run 调 eval_prf.py 拿 JSON 输出。
+# 这是开发工具（不在运行路径上，与既有 scripts 同类），不是绕过治理网的直连。
+# scripts 侧是 == 精确匹配（余量 0），基线必须与实测逐字一致。
+_SCRIPTS_SUBPROCESS_BASELINE = 36   # 真实工具脚本（实测 36；2026-11-07 +1 holdout_from_eval_prf；2026-11-04 release_gate.py 登记进豁免清单后计数回落至 35，基线维持 35）
 
 
 def test_direct_subprocess_calls_do_not_grow():
