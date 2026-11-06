@@ -1254,6 +1254,19 @@ async def _generate_report(self) -> Dict:
             except Exception as _conf_exc:  # noqa: BLE001 - 分轨统计不得影响报告落盘
                 logger.debug(f"已确认分轨统计失败（忽略）: {_conf_exc}")
             report["verified_findings"] = len(_post)
+            # 2026-11-07（阶段④ 收口）：把**双身份基线是否建立**如实写进报告。
+            # 为什么必须落报告：`eval_holdout` 的 cross_role_access 族判据读
+            # `identity_established`，而此前该字段**全仓零产出** ⇒ 跨角色任务
+            # 无论扫没扫都被判 `identity_missing`（"没测"与"测了没问题"无法区分）。
+            # 口径：只搬 `_run_idor_dual_session_line` 实测到的身份视图，
+            # 不推断、不美化（anon=True 也算**未**建立真实跨角色基线）。
+            try:
+                if hasattr(self, "_identity_evidence"):
+                    report["identity_evidence"] = dict(self._identity_evidence or {})
+                    report["identity_established"] = bool(
+                        getattr(self, "_identity_established", False))
+            except Exception as _id_exc:  # noqa: BLE001 - 身份字段写入失败不得影响落盘
+                logger.debug(f"identity_established 写入失败（忽略）: {_id_exc}")
             if isinstance(report.get("summary"), dict):
                 report["summary"]["total_findings"] = len(_post)
                 for _k, _kk in (("critical", "Critical"), ("high", "High"), ("medium", "Medium"),

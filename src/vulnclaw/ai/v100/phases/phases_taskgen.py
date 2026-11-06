@@ -311,6 +311,59 @@ def _noparam_hint_matches(path: str, available) -> List[tuple]:
             out.append(item)
     return out
 
+
+#: 响应体「自述需要参数」的证据模式 → (engine, param)。
+#: 2026-11-05：路径表天然覆盖不到**根路径**端点（`/` 不含任何关键词），而根路径
+#: 恰恰是大量"单参数取址/取文件"接口的真实位置（实测 ssrf_fetch 靶机就是
+#: `GET /?url=...`）。当时的后果：全流程扫描对这类靶机 finding=0 ——
+#: 端点被爬到了、引擎也注册了，但**没有任务派下去**，check() 从未被调用。
+#: 判据刻意用**服务端自述**而不是再猜路径：
+#:   · 响应正文明确说"缺少/需要 url|参数"（如 `url required`、`missing parameter`）
+#:     ⇒ 该端点确实读某个参数，这是服务端给的证据，比路径名猜更硬；
+#:   · 只映射到**已声明**的引擎（过 available 闸），不为单个端点新造引擎。
+#: 刻意 fail-closed：证据模式不命中就不派（不退回"随便塞个 url 参数"）。
+#:
+#: 顺序纪律（2026-11-05 实测踩坑）：**具体命名必须排在泛化"参数"之前**。
+#: `missing url parameter` 同时命中"url"与"缺参数"两条规则；若泛化规则在前，
+#: 会被误映射成 `sqli(id)`（错引擎 + 错参数名），真引擎 SSRF 反而拿不到任务。
+_NOPARAM_BODY_HINTS = (
+    # url 语义：`url required` / `url is required` / `missing url parameter` /
+    # `url 参数` 全部命中（允许 url 与 required 之间夹 parameter/参数）。
+    (re.compile(r'url\s*(?:parameter|param|参数)?\s*(?:is\s*)?'
+                r'(?:required|missing|needed|must be|参数)', re.I), "ssrf", "url"),
+    (re.compile(r'(?:missing|required|need)\s+(?:the\s+)?url', re.I), "ssrf", "url"),
+    (re.compile(r'(?:file|path)\s*(?:parameter|param|参数)?\s*(?:is\s*)?'
+                r'(?:required|missing|needed)', re.I), "lfi", "file"),
+    (re.compile(r'(?:missing|required|need|缺少|需要|必须)[^\n]{0,12}'
+                r'(?:parameter|param|参数)', re.I), "sqli", "id"),
+)
+
+
+def _noparam_body_hint_matches(body: str, available) -> List[tuple]:
+    """无参端点：**响应体自述** → [(engine, param), ...]（只保留 available 内的引擎）。
+
+    与 `_noparam_hint_matches` 互补：那条看路径名，这条看服务端自己怎么说。
+    两条都命中时由调用方去重（同一 (engine,param) 只派一次）。
+
+    `available` 语义与路径表同口径：**非空时**才是白名单（`_av and _eng not in _av`
+    ⇒ 跳过）。空 dict 表示"没有评分表"，按不过滤处理（与 `_noparam_hint_matches`
+    的 `_av and ...` 写法一致，避免上游把池清空时静默零派发）。
+    """
+    out: List[tuple] = []
+    _b = str(body or "")
+    _av = available if available is not None else {}
+    if not _b.strip():
+        return out
+    for _rx, _eng, _param in _NOPARAM_BODY_HINTS:
+        if not _rx.search(_b):
+            continue
+        if _av and _eng not in _av:
+            continue
+        item = (_eng, _param)
+        if item not in out:
+            out.append(item)
+    return out
+
 # ============================================================
 # 2026-10-20 P1：参数级任务优先级默认档 + 引擎评分纯函数（空池 fail-soft）
 # ============================================================
@@ -1812,6 +1865,19 @@ async def _run_idor_single_side_line(self, im, *, oracle_factory) -> int:
         probed = 0
         _seen_keys = set()
         _four_leg_held = 0
+        # ---- astra②-1 实验协议受控接线（默认关=零行为变更）----
+        # settings.experiment_protocol_enabled=False 时本实例不创建、下方接线块
+        # 零执行，finding 组装与 reportable 判定完全不变。开启后整个单侧证明线
+        # 共享一个 ExperimentLoop 实例（per-scan 预算 experiment_max_specs_per_scan
+        # 与指纹去重口径因此生效，而不是每条 finding 各开一个新漏斗）。
+        _exp_loop = None
+        if settings.experiment_protocol_enabled:
+            try:
+                from vulnclaw.ai.v100.experiment_loop import ExperimentLoop
+
+                _exp_loop = ExperimentLoop()
+            except Exception:  # noqa: BLE001 - 实验协议初始化失败绝不阻断主链路
+                audit_suppressed()
         for ep, param, val in cands[:budget]:
             if made >= budget or probed >= budget:
                 break
@@ -1841,6 +1907,66 @@ async def _run_idor_single_side_line(self, im, *, oracle_factory) -> int:
             # 这正是设计文档要消灭的系统性误报。
             _verdict = _four_leg_adjudicate(f, im)
             f["four_leg_verdict"] = _verdict
+            # ---- astra②-1 实验协议受控接线（加性块，默认关=零行为变更）----
+            # 任务书约束：只加性、不动 reportable、不重建判据（复用
+            # evaluate_four_legs 纯函数重跑拿 per-leg summary，再由
+            # observations_from_idor_legs 只搬运 satisfied 投影成观测）。
+            # 动作未实现（_DEFAULT_ACTIONS 三动作 fn=None）⇒ run_candidate 按
+            # "能力缺口"拒绝，reject_reasons 原样附上 —— 这是**正确行为**，
+            # 禁止放宽判据让它"成功"。held（不 reportable）与 reportable 两
+            # 分支统一生效：experiment 结果是 finding 上的观测事实，不改变入账去向。
+            if _exp_loop is not None:
+                try:
+                    from vulnclaw.ai.v100.experiment_loop import (
+                        CandidateExperiment,
+                    )
+                    from vulnclaw.core.idor_four_leg import evaluate_four_legs
+                    from vulnclaw.core.hypothesis import (
+                        IDOR_OBLIGATIONS,
+                        observations_from_idor_legs,
+                    )
+
+                    _legs = _four_leg_observations(f, im)
+                    if _legs:
+                        _ev = evaluate_four_legs(_legs)
+                        _rid = str(f.get("resource_id")
+                                   or f.get("url") or "")
+                        _obs = observations_from_idor_legs(
+                            _legs, dict(getattr(_ev, "legs", {}) or {}),
+                            attempt_id="taskgen-preflight",
+                            execution_bundle_id=f"taskgen-idor:{_rid}",
+                            environment_digest=str(
+                                f.get("environment_digest") or ""),
+                            target_state_before=str(
+                                f.get("target_state_before") or ""),
+                        )
+                        _cand = CandidateExperiment(
+                            family="idor",
+                            claim="匿名/低权身份可越界访问非其拥有的对象，"
+                                  "且权限分层在归属边界上不成立",
+                            alternatives=(
+                                "对象原本就是共享的",
+                                "缓存返回了公共内容",
+                                "登录页伪装成成功响应",
+                            ),
+                            target=str(f.get("url") or ""),
+                            action_ref="idor_four_leg_probe",
+                            bundle_id=f"taskgen-idor:{_rid}",
+                            observations=_obs,
+                            action_fn=None,
+                            origin="taskgen.idor_single_side",
+                        )
+                        _res = _exp_loop.run_candidate(_cand)
+                        try:
+                            f["experiment"] = _res.to_dict()
+                        except Exception:  # noqa: BLE001 - 实验结果序列化失败降级为最小 dict，不影响 finding
+                            f["experiment"] = {
+                                "status": getattr(_res, "status", ""),
+                                "reject_reasons": sorted(
+                                    getattr(_res, "reject_reasons", []) or []),
+                            }
+                except Exception:  # noqa: BLE001 - 实验协议失败绝不影响主判定
+                    audit_suppressed()
             if not _verdict.get("reportable"):
                 _four_leg_held += 1
                 logger.debug(
@@ -1903,7 +2029,33 @@ async def _run_idor_dual_session_line(self) -> int:
         session_mgr = _gsm()
         im = IdentityMatrix(session_mgr)
         domain = _up(self.target or "").netloc or ""
-        if await im.ensure_second_identity(domain, base_url=self.target) is None:
+        _second = await im.ensure_second_identity(domain, base_url=self.target)
+        # 2026-11-07（阶段④ 收口，holdout `identity_missing` 缺口）：
+        # 「双身份是否真的建立」此前**从不落进任何报告字段** ⇒ 下游无法区分
+        # 「跨身份测了但没漏洞」与「根本没建立起第二身份」。
+        # 实测（holdout 基线）：astra-holdout-03 判 `identity_missing`，
+        # 而代码里其实跑过 `ensure_second_identity` —— 缺的是**如实记录**这一步。
+        # 口径（只记事实，不推断）：
+        #   identity_a 存在 ⇒ 主身份已建立；identity_b 非 None 且 anon=False ⇒ 真实第二身份；
+        #   anon=True ⇒ 第二身份是匿名兜底（**不等于**真实跨角色基线，故如实降级标注）。
+        try:
+            _ia = getattr(im, "identity_a", None)
+            _ib = getattr(im, "identity_b", None)
+            _anon = bool(getattr(im, "anon", False))
+            _established = bool(_ia) and _ib is not None and not _anon
+            self._identity_established = _established
+            self._identity_evidence = {
+                "identity_a": bool(_ia),
+                "identity_b": bool(_ib is not None),
+                "second_is_anonymous": _anon,
+            }
+            logger.info(
+                "   🪪 [IDOR-双会话] 双身份基线: established=%s"
+                "（a=%s b=%s anon=%s）",
+                _established, bool(_ia), _ib is not None, _anon)
+        except Exception as _ide:  # noqa: BLE001 - 记录失败不得打断差分线
+            logger.debug(f"[IDOR-双会话] 身份基线记录失败: {_ide}")
+        if _second is None:
             # 2026-10-19 单侧放行：无主身份（role_a=None）⇒ 双会话差分 fail-closed 不变；
             # 但 ensure_second_identity 已置 can_single_side_probe（匿名探测可用），
             # 「匿名可读私有资源」本身是未授权访问的**直接证据**——走单侧证明线，
@@ -2602,6 +2754,33 @@ async def _enqueue_subdomain_tasks(
             + (f"（上限 max_total_tasks={_total_cap}）" if _trunc and _total_cap else "")
         )
     return tasks_added - _sub_before
+
+
+async def _probe_noparam_body(url: str) -> str:
+    """对无参端点发一次轻量 GET，取响应正文（供"服务端自述"证据匹配）。
+
+    为什么要真发这一发：brief 的 `crawled_endpoints` 条目只有 `url` / `params`，
+    **没有正文**。想用"响应自述"当证据，就必须自己取一次。
+    纪律：
+      · 只在路径表**完全没给出线索**时才调用（有线索就不浪费请求）；
+      · 任何异常 / 无正文 ⇒ 返回空串（调用方 fail-closed 不派任务）；
+      · 短超时（这是"看一眼"而不是完整探测）。
+    """
+    try:
+        from vulnclaw.core.utils import async_get
+
+        resp = await async_get(url, session=None, timeout=8, no_retry=True)
+        if isinstance(resp, tuple) and len(resp) >= 2:
+            status, text = resp[0], resp[1]
+        else:
+            return ""
+        # 传输层失败（status=0）/ 限流 / 服务端错误 ⇒ 不是可用证据
+        if not isinstance(status, int) or status in (0, 429) or status >= 500:
+            return ""
+        return str(text or "")[:4096]
+    except Exception as exc:  # noqa: BLE001 - 探测失败不得影响任务生成
+        logger.debug(f"   [无参端点·响应自述] 探测异常（跳过）: {exc}")
+        return ""
 
 
 async def _generate_tasks(self):
@@ -3307,6 +3486,17 @@ async def _generate_tasks(self):
     # 任务的语义**，只把名额让给可用端点。
     _crawl_cap = int(settings.max_crawl_endpoints or 0)
     _crawled_budget: list = []
+    # 2026-11-05（零爬取兜底）：把**扫描目标自身**作为端点补进池首。
+    # 根因（实测 ssrf_fetch 靶机）：爬虫把根路径 `GET /` 判为越界/无效入口
+    # （该端点业务语义是"必须带 url 参数"，裸 GET 返回 400）⇒ `crawled_endpoints`
+    # **完全为空**（实测 CRAWLED_N 0）⇒ 下面的端点循环一次都不跑
+    # ⇒ 无参端点派发（含"响应自述"第二证据源）无从触发 ⇒ 全流程零 finding。
+    # 为什么这是对的：目标 URL 由用户显式给出，它是**必然被允许探测**的入口，
+    # 不需要爬虫再"发现"一次；把它放进池首也只是把"已知入口"喂给既有派发逻辑，
+    # 不新增任何引擎、不放宽任何判据。零爬取时这是唯一可用的端点来源。
+    _self_target = str(getattr(self, "target", "") or "").strip()
+    if _self_target:
+        _crawled_budget.append({"url": _self_target, "params": []})
     for _cand in _crawled:
         # 2026-10-21：预算队列入口先把相对路径条目归一为绝对 URL（R18 归零根因）。
         # 归一后 `_urls_for_fp` 的内容折叠指纹、`_etarget`、全局/参数级任务 target 全部
@@ -3459,7 +3649,29 @@ async def _generate_tasks(self):
                 # 存在于目标上（135 命中 / GT_MISS=[]），所以不能丢：按路径派专项引擎，
                 # 并带上**语义参数名**——注入类引擎（cmdi/deser/xxe/ssrf…）按参数名挑
                 # payload，无参调用必然零行为。header-only 引擎走 global_scan 不带 param。
-                for _npe, _npp in _noparam_hint_matches(_el0, engine_priority):
+                #
+                # 2026-11-05 补第二路证据源：路径表天然覆盖不到**根路径**（`/` 无关键词），
+                # 而根路径常承载"单参数取址/取文件"接口。用**响应体自述**（服务端说
+                # "url required" / "缺少参数"）补派，与路径表结果去重合并。
+                # 证据来源是**实时取一次端点响应**（brief 的 crawled_endpoints 条目
+                # 只有 url/params，没有正文，不能假装有）。
+                # 证据不足（响应无自述 / 请求失败）就不派 —— fail-closed，不猜参数。
+                _hint_pairs = list(_noparam_hint_matches(_el0, engine_priority))
+                _body_pairs: List[tuple] = []
+                if not _hint_pairs:
+                    # 只在路径表完全没给出线索时才多花这一发请求（已有线索就不必探测）
+                    try:
+                        _hint_body = await _probe_noparam_body(_etarget)
+                        _body_pairs = _noparam_body_hint_matches(_hint_body, engine_priority)
+                    except Exception as _bh:  # noqa: BLE001 - 探测失败不得影响任务生成
+                        logger.debug(f"   [无参端点·响应自述] 探测失败（跳过）: {_bh}")
+                for _bp in _body_pairs:
+                    if _bp not in _hint_pairs:
+                        _hint_pairs.append(_bp)
+                        logger.debug(
+                            "   [无参端点·响应自述] %s ⇒ 派 %s(param=%s)",
+                            _etarget, _bp[0], _bp[1])
+                for _npe, _npp in _hint_pairs:
                     if _npp is None:
                         await self.task_queue.add_task({
                             "type": "global_scan",
@@ -3712,6 +3924,25 @@ async def _generate_tasks(self):
                 "mining_signal": str(_item.get("signal", "") or ""),
                 "mining_base_len": int(_item.get("base_len", 0) or 0),
             }
+            # ---- astra③-2 参数权限上下文接线（加性，默认关=零行为变更）----
+            # param_context_enabled=False 时任务结构与历史逐字一致；开启后任务
+            # 附带 ParamContext（五分档起步=observed——挖掘池条目是"观测到"的
+            # 候选，不是猜测；executed 侧再按真实往返升级 sent/accepted），
+            # 并把负例闸判定结果一并带上（executed 层据此跳过错误页/缓存壳）。
+            if settings.param_context_enabled:
+                try:
+                    from vulnclaw.ai.v100.param_context import ParamContext
+
+                    _pc = ParamContext(
+                        endpoint=_pm_target, method="GET", location="query",
+                        type_candidates=[], identity_context={},
+                        resource_owner=None, business_state=None,
+                        measured_status=str(_item.get("signal", "") or ""),
+                        status="observed", source="param_mining",
+                    )
+                    task_data["param_context"] = _pc.to_dict()
+                except Exception:  # noqa: BLE001 - 上下文构造失败不得影响任务入队
+                    audit_suppressed()
             await self.task_queue.add_task(task_data, task_data["priority"])
             tasks_added += 1
             if _total_cap and tasks_added >= _total_cap:
