@@ -204,3 +204,72 @@ def test_ssrf_to_oob_listener_itself_is_rejected():
         },
     }
     assert fn(obs) is False, "把 OOB 监听器当内网服务 = 自证误报"
+
+
+# ---------------------------------------------------------------------------
+# 与既有链产线的口径统一（阶段④ 收尾，2026-11-07）
+# ---------------------------------------------------------------------------
+# 实测踩坑记录（写进测试而不是只写注释）：
+#   `_adjudicate_execution` 若**无条件**调能力级验证器，会把两条既有正确路径打成
+#   inconclusive —— `test_real_execute_chain_into_adjudicate`（标量 1 自证）与
+#   `test_proven_chain_still_reports`（回执式 dict）当场红。
+#   ⇒ 判据必须收窄到"含 evidence 子结构的真执行器返回值"才二次裁决。
+# 三条用例把"拦该拦的 / 放该放的"钉死，防止以后把闸调得太紧或太松。
+
+
+def _ssrf_chain():
+    from vulnclaw.ai.v100.planning.capabilities import build_capabilities
+    from vulnclaw.ai.v100.planning.planner import plan_goal
+
+    ssrf = {"type": "SSRF(localhost)", "severity": "High",
+            "url": "http://t/", "parameter": "url"}
+    caps = build_capabilities(None, [ssrf])
+    return plan_goal("internal", ["access:internal_service"], caps,
+                     ["finding:ssrf"], max_depth=6)
+
+
+def test_line_adjudicate_rejects_wrong_oob_token():
+    """联调：执行器给了 evidence 但 token 对不上 ⇒ 必须在**该步**停止。
+
+    对应路线图验收判据『插入……错误 OOB token，链条必须在对应步骤停止』。
+    """
+    from vulnclaw.ai.v100.planning import line as L
+
+    ch = _ssrf_chain()
+    assert ch.feasible, "前置：该 finding 应能规划出 internal_service 目标"
+    res = {"executed": True, "results": [
+        {"capability": "chain:ssrf_reach_intranet",
+         "result": {"executed": True,
+                    "evidence": {"callback_observed_token": "wrong",
+                                 "callback_expected_token": "right"}}}]}
+    adj = L._adjudicate_execution(ch, res)
+    assert adj["claim_status"] != "proven", "错误 OOB token 不得判 proven"
+
+
+def test_line_adjudicate_accepts_scalar_self_proof():
+    """标量返回值 = 执行器自证契约（`_chain_ssrf` 等返回 0/1）⇒ 必须放行。
+
+    这条是**防误拦**：把 `test_real_execute_chain_into_adjudicate` 的语义单独钉住。
+    """
+    from vulnclaw.ai.v100.planning import line as L
+
+    ch = _ssrf_chain()
+    res = {"executed": True, "results": [
+        {"capability": "chain:ssrf_reach_intranet", "result": 1}]}
+    adj = L._adjudicate_execution(ch, res)
+    assert adj["claim_status"] == "proven"
+
+
+def test_line_adjudicate_accepts_receipt_dict_without_evidence():
+    """回执式 dict（`{"executed": True}`，无 evidence）⇒ 按既有语义放行。
+
+    这条同样是**防误拦**：证明能力级验证器只对"带原始证据"的返回值二次裁决。
+    """
+    from vulnclaw.ai.v100.planning import line as L
+
+    ch = _ssrf_chain()
+    res = {"executed": True, "results": [
+        {"capability": "chain:ssrf_reach_intranet",
+         "result": {"executed": True}}]}
+    adj = L._adjudicate_execution(ch, res)
+    assert adj["claim_status"] == "proven"
