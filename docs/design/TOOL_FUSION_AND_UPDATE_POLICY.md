@@ -96,7 +96,7 @@
 | code/engines/slither_adapter.py | 111 | `*cmd` |
 | code/engines/trivy_adapter.py | 214 | `*cmd` |
 | code/repo_manager.py | 393 | `*cmd` |
-| core/executor.py | 96, 104 / 173 / 179 | `*cmd` / `run ['taskkill','/F','/T','/PID',pid]` / `run ['kill','-9',-pid]` |
+| ~~core/executor.py~~ | ~~96, 104 / 173 / 179~~ | **2026-11-07 已退役并删除**：全仓零生产消费者（唯一引用是 `tests/test_subprocess_cleanup.py`，已同步移除），且本表 :113/:114 的 taskkill/kill 正是它的赤字。若需恢复"异步命令执行"，走 `core/tool_registry.run_tool`（唯一执行面），不要复活本模块。 |
 | core/oob_channel.py | 1459 | `*args` |
 | core/sandbox.py | 225 | `*argv` |
 | core/sandbox_runner.py | 53, 173 | `docker_bin` / `*argv` |
@@ -110,8 +110,8 @@
 
 | 二进制 | 调用点 | 说明 |
 |---|---|---|
-| `taskkill` | core/executor.py:173 | Windows 杀进程树 |
-| `kill` | core/executor.py:179 | POSIX 杀进程 |
+| ~~`taskkill`~~ | ~~core/executor.py:173~~ | **已随模块退役**（2026-11-07，见上表同条） |
+| ~~`kill`~~ | ~~core/executor.py:179~~ | **已随模块退役**（2026-11-07，见上表同条） |
 | `node` | core/static_audit.py:188（`--version` 探活）、ai/js_retriever/signer_pool.py:229 | JS 检索签名池 |
 | `git` | core/static_audit.py:225 | 仓库元信息 |
 | `deepsec` | core/static_audit.py:197（探活）、:419/:425（scan） | 经 `cfg.deepsec_bin`，默认值 `"deepsec"` 定义在 core/static_audit.py:85 |

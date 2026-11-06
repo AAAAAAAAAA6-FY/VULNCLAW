@@ -993,6 +993,12 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
                     [_SLOW_ENGINE_BUDGET_MULT.get(_e, 1.0) for _e in _slow_engines] or [1.0]
                 )
                 timeout = max(10.0, min(_task_cap * _bn * _slow_mult_task, budget, _task_cap_max))
+                # 2026-11-07 修复（外层 >= 内层 + 余量）：把**最终**外层墙钟灌给 bundle 自身，
+                # 由 _execute_engine_bundle 用 clamp_bundle_inner_budget 把内层压进这个数之内。
+                # 为什么在这里而不是让 bundle 自己重算：上面这行是外层唯一的真值来源
+                # （含 budget / _task_cap_max 两次 min），bundle 无法复原；两边各自乘倍率
+                # 却不做大小比较，正是 R22 修复被静默截断的根因。
+                task["_bundle_outer_timeout_s"] = float(timeout)
         else:
             # SP21.2: 动态补测任务在预算耗尽后仍给宽限窗口（可配，默认 45s）
             grace = float(settings.attack_dynamic_grace_s)
@@ -1000,6 +1006,9 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
             if task.get("type") == "engine_bundle":
                 # 同上：grace 分支的 bundle 放大同样封顶到 engine_task_timeout_max_s。
                 timeout = min(timeout * max(1, len(task.get("engines") or []) or 1), 300.0, _task_cap_max)
+                # 2026-11-07：grace 分支此前**不乘** _slow_mult_task ⇒ 外层 max(10,min(60,120))=60
+                # 对 sqli 内层 90×3=270 是 4.5 倍倒挂。同一注入点，bundle 侧统一钳制。
+                task["_bundle_outer_timeout_s"] = float(timeout)
     else:
         timeout = float(settings.engine_task_timeout_max_s or 240)
 
@@ -1271,6 +1280,54 @@ _SLOW_ENGINE_BUDGET_MULT: Dict[str, float] = {
     "lfi": 1.5,                 # 多路径变体
     "xxe": 1.5,
 }
+#: 外层 bundle 墙钟相对内层单引擎预算**必须**留出的余量（秒）。
+#: 为什么必须有正余量（2026-11-07 复核，三种事故形态）：
+#:   ① 默认 ENGINE_TASK_TIMEOUT_MAX_S=240（settings.py:840） vs sqli 内层 90×3=270
+#:      ⇒ 外层 240 < 内层 270 ⇒ 内层 wait_for **永不可达**；外层先推开账本
+#:      "task_timeout"（:1051），而 R22 想看到的 [Bundle] 子超时 warning 一条都不会出现。
+#:   ② 生产 .env ENGINE_TASK_TIMEOUT_MAX_S=320 ⇒ 外层 270 == 内层 270 ⇒ 零余量，
+#:      两个 wait_for 同时到点、外层先触发 ⇒ gather 整份被 CancelledError 砍掉，
+#:      表现与修复前逐字相同（R22 的"慢引擎只废自己、其余结果保留"完全落空）。
+#:   ③ 预算耗尽 grace 分支（:1002）外层**不乘** _slow_mult_task ⇒ 外层
+#:      max(10,min(60,ATTACK_DYNAMIC_GRACE_S=120)) = 60，而内层 270 ⇒ 倒挂 4.5 倍。
+#:   ⇒ 三者共同点：外层这个数从来不是内层的上界。本修正把内层压进外层之内
+#:      （而不是抬外层上限），既保住"单包不得吃满阶段预算"的既有上限语义
+#:      （test_sqli_deadline_budget.py:513 断言的正是这个上限），又让内层真正生效。
+_BUNDLE_OUTER_MARGIN_S = 10.0
+#: 内层单引擎预算下限（秒）：余量扣减不得把子预算压到做不完一次探测。
+_BUNDLE_INNER_FLOOR_S = 10.0
+
+
+def bundle_inner_budget_s(engines: Any, base_s: Optional[float] = None) -> float:
+    """**内层单引擎 wait_for 预算的唯一计算点**（禁止第二份公式）。
+
+    内层预算 = 基础单引擎预算 × 该 bundle 内最慢引擎的倍率。
+    """
+    base = float(settings.engine_task_timeout_s if base_s is None else base_s)
+    _mult = max(
+        [_SLOW_ENGINE_BUDGET_MULT.get(str(_e), 1.0) for _e in (engines or [])] or [1.0]
+    )
+    return base * _mult
+
+
+def clamp_bundle_inner_budget(per_engine: float, outer_s: Any,
+                              margin_s: float = _BUNDLE_OUTER_MARGIN_S) -> float:
+    """把内层预算压进外层墙钟之内：**保证 外层 >= 内层 + margin**。
+
+    outer_s 为 None（未被外层调度包裹，如测试直接调 _execute_engine_bundle）⇒ 原样返回，
+    保持该入口既有语义不变。
+    """
+    if outer_s is None:
+        return float(per_engine)
+    try:
+        outer = float(outer_s)
+    except (TypeError, ValueError):
+        return float(per_engine)
+    if outer <= 0:
+        return float(per_engine)
+    return max(_BUNDLE_INNER_FLOOR_S, min(float(per_engine), outer - float(margin_s)))
+
+
 async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
     """Run bundled engine checks concurrently, then request one batch AI verdict.
 
@@ -1325,12 +1382,14 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
     # 整个 bundle（外层判败后 bundle 内其它引擎已跑出的结果一并丢弃）。给每个引擎独立
     # wait_for：慢引擎只废自己，其余引擎结果保留（部分结果语义，与函数既有"单引擎异常
     # 不影响整个 bundle"一致）。
-    _per_engine_base = float(settings.engine_task_timeout_s or 90)
-    # 慢引擎按倍率放大（见上方 _SLOW_ENGINE_BUDGET_MULT）；外层任务级 timeout 仍封顶。
-    _slow_mult = max(
-        [_SLOW_ENGINE_BUDGET_MULT.get(str(_e), 1.0) for _e in engines] or [1.0]
-    )
-    _per_engine = _per_engine_base * _slow_mult
+    # 内层预算 = 唯一计算点 bundle_inner_budget_s(...)，再**压进外层墙钟之内**。
+    # 2026-11-07 修复（外层 >= 内层 + 余量）：此前这里独立乘倍率、外层（_run_one_task）
+    # 各自算一遍，两边从不比较大小 ⇒ 外层 240/320/60 都可能小于内层 270 ⇒
+    # 本段 wait_for 永不可达，R22 的"慢引擎只废自己、其余结果保留"完全落空（详见
+    # _BUNDLE_OUTER_MARGIN_S 处的三种事故形态）。
+    # outer 为 None（测试直接调用本函数）⇒ 不钳制，保持该入口既有语义。
+    _per_engine = clamp_bundle_inner_budget(
+        bundle_inner_budget_s(engines), task.get("_bundle_outer_timeout_s"))
 
     async def _run_one(engine_name: str):
         # 2026-10-22（bundle_sem 等锁计时外漏点）：wait_for 必须包住信号量获取。
@@ -1596,8 +1655,30 @@ def _collect_react_candidates(self) -> List[str]:
     形成"的对象，而不是重复解释已有结论。
     """
     bundle_results = getattr(self, "_bundle_results", None) or {}
+    # ---- P1 任务 B（2026-11-07）：bundle 结果空时不再直接返回空 ----
+    #
+    # 旧实现 `if not bundle_results: return []` 把候选完全绑在 bundle 执行上。
+    # 而 `_bundle_results` 只在 `_execute_engine_bundle` 真正跑完子引擎后才被填充
+    # （见 :1530-1534）—— bundle 被模式白名单裁空、被预算砍掉、或整体超时，
+    # 该字典就是空的 ⇒ 深挖整段跳过。这条与 AGENT_FUNNEL.md 记的
+    # 「候选常空 ⇒ source=react_agent 0 条」是同一形态的第二个成因。
+    #
+    # 兜底口径（**只用 recon 已观测到的事实**，不猜、不臆造参数名）：
+    #   · 有 finding 的参数（param_findings 非空）—— 本地规则已给出结论，值得解释；
+    #   · recon 的 url_params / forms —— 真实观测到的参数名；
+    #   · 无参端点的路径语义补参（_semantic_params_for_path，如 /sqli-blind → id）。
+    # 三者都拿不到才返回空（既不空转，也不硬凑）。
     if not bundle_results:
-        return []
+        # 防御：`_collect_react_candidates` 现在**依赖一个新方法** `_react_fallback_params`，
+        # 而它靠 `bind_phase_methods`（phases/__init__.py，按 `__all__` 绑定）挂到实例上。
+        # 用**简单桩对象**直接调用本函数的既有测试/工具没有这个属性 ⇒ 会 AttributeError。
+        # 这里退化为"取不到兜底就返回空"，与 B 之前的语义一致，绝不让新能力炸掉老调用方。
+        _fb_fn = getattr(self, "_react_fallback_params", None)
+        _fb = _fb_fn() if callable(_fb_fn) else []
+        if _fb:
+            logger.info(
+                "ℹ️ [ReActDive] bundle 结果为空，改用 recon 观测参数兜底：%d 个候选", len(_fb))
+        return _fb
     # 验收/调试：REACT_DIVE_FORCE=true 时跳过"模糊"门槛，把所有已执行参数交深挖，
     # 用于验证 ReActAgent 链路本身（默认关闭，不改变正常扫描行为）。
     if settings.react_dive_force:
@@ -1640,13 +1721,29 @@ def _collect_react_candidates(self) -> List[str]:
         p = f.get("parameter") or f.get("param") or ""
         if p:
             param_findings.setdefault(p, []).append(f)
-    # 高/中危参数集合：深挖对它们没有边际信息增益（结论已形成），旧口径已排除，
-    # 新口径继续排除，避免把预算花在重复确认上。
-    param_has_strong = {
-        p
-        for p, fs in param_findings.items()
-        if any(str(f.get("severity", "")).lower() in ("high", "critical", "严重", "高") for f in fs)
-    }
+    # ---- A2（2026-11-07 复盘修）：高/中危参数**不再排除**，改为靠评分自然前置排队 ----
+    #
+    # 旧实现把 high/critical 参数从候选里**剔除**，理由写的是「深挖对它们没有边际信息
+    # 增益（结论已形成）」。这句理由与 AGENT_FUNNEL.md 的实测**自相矛盾**：
+    #   · `docs/reports/AGENT_FUNNEL.md` §4 主断点：`param_has_strong` 把引擎判出
+    #     high/critical 的参数排除 ⇒ **候选常空** ⇒ 报告数 0 / source=react_agent 0 条；
+    #   · settings.py:374 自证「引擎判出高危的参数会被排除，深挖候选常为空 → agent 线
+    #     零产出、零审计」。
+    # 更关键的是**语义**：深挖的价值恰恰是在高危参数上追利用链（SSRF→内网、上传→RCE），
+    # 把最该深挖的对象排除，是"反向激励"（opus 原话见 :1644）。
+    #
+    # 为什么不直接删掉这段：`param_has_strong` 仍被下面两处 `continue` 使用——但已改为
+    # **空集**（语义：没有任何参数因"已有强 finding"而被硬剔除）。保留变量而非删干净，
+    # 是为了让"这里曾有过一道排除"在代码里可见，且让 `_collect_react_candidates_legacy`
+    # 的旧口径（:1671 那段）继续使用同一个名字，避免两处语义漂移。
+    #
+    # 成本闸在哪里（A2 的安全边界，**没有新增配置项**）：
+    #   ① `react_dive_max_params`（默认 3）——深挖前 N 个，硬截断；
+    #   ② `react_dive_budget`（默认 150s）——每参数墙钟；
+    #   ③ `_score` 的 `consequence` 给 critical/high 4.0/3.0（最高两档）⇒ 高危参数
+    #      自然排在最前，占满这 3 个名额；低价值参数被挤在后面而不是被额外排除。
+    #   ⇒ 换句话说：**准入不再额外排除，排序仍按信息增益**，预算由既有两道闸框住。
+    param_has_strong: set = set()
 
     # severity → consequence（后果权重）：深挖的价值与"漏判代价"成正比。用 4/3/2/1/0.5
     # 的不等比档位（而非线性 5/4/3/2/1）是有意的：critical 候选一旦证实需要立即阻断，
@@ -1729,6 +1826,27 @@ def _collect_react_candidates(self) -> List[str]:
             continue
         if _is_candidate_signal(fs):
             scored[param] = _score(param)
+    # 3) A2 补收：**high/critical 强信号参数**（2026-11-07）。
+    #
+    # 为什么必须有这一支：只把 `param_has_strong` 清空**不够** —— 上两支仍然把它们挡在外面，
+    # 挡板是两道隐含的：
+    #   ① 第 1 支要求 `all_low`（bundle 结果全 low/info）⇒ 有 High 结果的参数直接落选；
+    #   ② 第 2 支要求 `_is_candidate_signal`（severity∈{medium,low} 或 type 含候选标记）
+    #      ⇒ High/Critical 天然不满足。
+    # 实测（本仓库，`_collect_react_candidates` 桩跑）：去掉 `param_has_strong` 后候选取到
+    # `['q', 'safe']`，`id`(High) / `url`(Critical) **仍然缺席** —— 这正是 A2 只清排除项
+    # 会犯的"改了但没生效"（本项目历史上反复出现的缺陷族）。
+    #
+    # 排序无需新逻辑：`_score` 的 consequence 档位已给 critical=4.0 / high=3.0（最高两档），
+    # 叠加 evidence_quality(2.0，有 payload/evidence 素材) 后自然排在最前，
+    # 占满 `react_dive_max_params`（默认 3）名额——预算仍由既有两道闸框住。
+    for param, fs in param_findings.items():
+        if not param:
+            continue
+        if param in scored:
+            continue
+        if any(str(f.get("severity", "")).lower() in ("high", "critical", "严重", "高") for f in fs):
+            scored[param] = _score(param)
     # 按 score 降序返回；同分时保持 bundle_results 插入序（sorted 稳定），
     # 使相同增益下优先解释"先被执行到"的参数，结果可复现。
     ordered = sorted(scored, key=lambda p: -scored[p])
@@ -1736,6 +1854,67 @@ def _collect_react_candidates(self) -> List[str]:
         "🤖 [ReActDive] 候选评分：" + ", ".join(f"{p}={scored[p]:.2f}" for p in ordered)
     )
     return ordered
+
+
+def _react_fallback_params(self) -> List[str]:
+    """P1 任务 B：bundle 结果为空时的候选兜底（**只用 recon 已观测到的事实**）。
+
+    返回顺序即优先序（finding 参数 → recon 参数名 → 路径语义补参）；
+    三源全空则返回 []，让上层照旧跳过深挖并如实打日志 —— 宁可少也不臆造。
+    """
+    out: List[str] = []
+    seen: set = set()
+
+    def _add(p: Any) -> None:
+        s = str(p or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+
+    # ① 已有 finding 的参数（本地规则已给出结论 ⇒ 最值得解释）
+    try:
+        for f in (getattr(self, "findings", None) or []):
+            if isinstance(f, dict):
+                _add(f.get("parameter") or f.get("param"))
+    except Exception:  # noqa: BLE001 - 兜底绝不阻断深挖阶段
+        audit_suppressed()
+
+    # ② recon 真实观测到的参数名（url_params / forms）
+    # ③ 无参端点按路径语义补参（与 taskgen 共用同一张 _SEMANTIC_PATH_PARAMS 表）
+    try:
+        brief = getattr(self, "_recon_brief", None) or {}
+        if isinstance(brief, dict):
+            for _k in ("url_params", "forms"):
+                for _p in (brief.get(_k) or []):
+                    _add(_p)
+            for _ep in (brief.get("crawled_endpoints") or [])[:64]:
+                _cu = _ep.get("url") if isinstance(_ep, dict) else _ep
+                _cu = str(_cu or "")
+                if not _cu:
+                    continue
+                if isinstance(_ep, dict):
+                    for _p in (_ep.get("params") or []):
+                        _add(_p)
+                if "?" in _cu:
+                    try:
+                        from urllib.parse import parse_qsl
+                        for _p, _v in parse_qsl(_cu.split("?", 1)[1]):
+                            _add(_p)
+                    except Exception:  # noqa: BLE001
+                        audit_suppressed()
+                else:
+                    try:
+                        from vulnclaw.ai.v100.phases.phases_taskgen import _semantic_params_for_path
+                        for _p in _semantic_params_for_path(_cu):
+                            _add(_p)
+                    except Exception:  # noqa: BLE001 - 语义表缺席时只用前两源
+                        audit_suppressed()
+    except Exception:  # noqa: BLE001 - 兜底绝不阻断深挖阶段
+        audit_suppressed()
+
+    if out:
+        logger.debug("🤖 [ReActDive] 兜底候选（无 bundle 结果）：%s", ",".join(out[:8]))
+    return out
 
 
 def _merge_react_findings(self, report: Dict, param: str) -> int:
@@ -1869,8 +2048,23 @@ async def _run_chain_router(self):
             chained += await executor(findings[finding_index])
     else:
         logger.debug("[ChainRouter] 能力图未解析出依赖路径，退回既有字符串匹配派发")
+        # P2-4（2026-11-05）：兜底分支此前**完全没有证据闸** ——
+        # 只要 type 里含 "ssrf" 就直接派发执行器，哪怕这条 finding 已被判误报、
+        # 或是「疑似」型且没有任何原生验证信号。也就是说：能力图路径解析一失败
+        # （fail-open 成空表），整条"无证据不得派发"的判据就静默失效了 ——
+        # 越是不确定的时候，闸反而越松，这是方向性错误。
+        # 现在兜底分支也过同一把闸（`seed_is_usable`：误报/疑似无原生信号 ⇒ 跳过）。
+        try:
+            from vulnclaw.ai.v100.planning.capabilities import seed_is_usable
+        except Exception:  # noqa: BLE001 - 口径模块不可用时按旧行为（不阻断扫描）
+            seed_is_usable = None
         for f in list(findings):
             if not isinstance(f, dict):
+                continue
+            if seed_is_usable is not None and not seed_is_usable(f):
+                logger.debug(
+                    "[ChainRouter] 兜底派发跳过不可用种子（误报/疑似无原生信号）: %s",
+                    str(f.get("type", "")))
                 continue
             ftype = str(f.get("type", "")).lower()
             if "ssrf" in ftype or "ssr" in ftype:
@@ -2001,6 +2195,30 @@ async def _chain_ssrf(self, finding: Dict) -> int:
         logger.debug(
             "[ChainRouter] 跳过本进程 OOB 监听地址（不构成内网可达）: %s" % ", ".join(own))
     candidates = [a for a in intranet_addrs if not is_scanner_own_endpoint(a)]
+    # P2-1（2026-11-05）：把中间步 `_chain_ssrf_reach` 的 OOB 回连证据**接进判据**。
+    # 此前这里三个 callback 参数**硬编码 None** ⇒ `assess_ssrf` 第 1 层「因果绑定」
+    # 恒缺 ⇒ 无论 OOB 是否真收到回连，末步都不可能 PROVEN ⇒
+    # 「跨引擎攻击链」在真执行路径下永远产不出任何 SSRF 链式 finding
+    # （中间步辛苦证明的 `chain_oob_reach_confirmed` 从来没有消费者）。
+    # 现口径（只采用**本次同一条 finding 上**的实测记录，绝不凭空造 token）：
+    #   · `chain_oob_reach_confirmed is True` 且 `chain_oob_token` 非空
+    #     ⇒ expected/observed 都用该 token（`wait_for_interaction(token)` 命中即等价绑定）；
+    #   · `callback_source` 必须是接收端自己的登记名（`oob`）——
+    #     刻意**不**写 scanner/self/relay/browser：那四个值在 assess_ssrf 里是
+    #     "非目标服务端发出"的否定证据，会把结论直接打成 DISPROVEN。
+    oob_token = ""
+    try:
+        if bool(finding.get("chain_oob_reach_confirmed")):
+            oob_token = str(finding.get("chain_oob_token") or "").strip()
+    except Exception:  # noqa: BLE001 - finding 可能是只读映射
+        oob_token = ""
+    if oob_token:
+        logger.debug(
+            "[ChainRouter] 末步采用已确认的 OOB 回连标记（token=%s…）⇒ 因果绑定可用",
+            oob_token[:8])
+    else:
+        logger.debug(
+            "[ChainRouter] 末步无已确认 OOB 回连标记 ⇒ 因果绑定不成立（fail-closed）")
     chained = 0
     seen = set()
     for addr in cap(candidates, settings.max_intranet_addrs):
@@ -2027,11 +2245,11 @@ async def _chain_ssrf(self, finding: Dict) -> int:
                 target_url=url,
                 parameter=param,
                 evidence_text=evidence,
-                # 本路径没有 OOB 关联标记（没有 callback token）⇒ 因果绑定不成立，
-                # 因此 assess_ssrf 会给出 inconclusive / 或止步于外层观测。
-                callback_expected_token=None,
-                callback_observed_token=None,
-                callback_source=None,
+                # 只有本次 finding 上已确认的 OOB 回连标记才填（见上方 P2-1 说明）。
+                # 没有标记 ⇒ 三个参数保持 None ⇒ 第 1 层因果绑定不成立 ⇒ 不产出 finding。
+                callback_expected_token=(oob_token or None),
+                callback_observed_token=(oob_token or None),
+                callback_source=("oob" if oob_token else None),
                 destination=addr,
                 destination_internal_verified=internal_verified,
                 response_status=status,
@@ -3531,4 +3749,4 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 engine.max_payloads = _orig_max_payloads
             except Exception:  # noqa: BLE001
                 pass
-__all__ = ['_cache_normal_response', '_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_artifact_scan', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_merge_react_findings', '_run_chain_router', '_chain_ssrf_reach', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed', '_mark_budget_exhausted', '_sweep_budget_exhausted_tasks']
+__all__ = ['_cache_normal_response', '_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_artifact_scan', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_react_fallback_params', '_merge_react_findings', '_run_chain_router', '_chain_ssrf_reach', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed', '_mark_budget_exhausted', '_sweep_budget_exhausted_tasks']

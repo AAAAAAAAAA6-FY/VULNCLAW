@@ -550,3 +550,169 @@ async def test_bundle_timeout_capped_by_engine_task_timeout_max(monkeypatch):
     assert bundle_wait >= 10.0, f"bundle 墙钟不得低于 10s 下限，实测 {bundle_wait:.1f}s"
     assert bundle_wait < budget, (
         f"bundle 墙钟不应等于整段阶段预算({budget:.0f}s)，实测 {bundle_wait:.1f}s")
+
+# ---------------------------------------------------------------------------
+# 9. 2026-11-07（复核后修复）：外层 >= 内层 + 余量（含 grace 分支）
+# ---------------------------------------------------------------------------
+# 缺陷形态（三种，均实测于本仓库）：
+#   ① 默认 ENGINE_TASK_TIMEOUT_MAX_S=240 vs sqli 内层 90×3=270 ⇒ 外层 240 < 内层 270，
+#      内层 wait_for 永不可达；外层先推开账本 task_timeout，R22 想看的
+#      「[Bundle] 子超时」warning 一条都不会出现。
+#   ② 生产 .env=320 ⇒ 外层 270 == 内层 270 ⇒ 零余量：两个 wait_for 同时到点、外层先触发，
+#      gather 整份被 CancelledError 砍掉，表现与修复前逐字相同。
+#   ③ 预算耗尽 grace 分支外层**不乘** _slow_mult_task ⇒ 外层 60 vs 内层 270，倒挂 4.5 倍。
+# 修法：内层由 clamp_bundle_inner_budget 压进外层墙钟之内（不动外层上限语义，
+#      与上面 test_bundle_timeout_capped_by_engine_task_timeout_max 并存不冲突）。
+
+
+async def _collect_bundle_inner_waits(orchestrator, engines, outer_timeout=None, monkeypatch=None):
+    """跑一次 _execute_engine_bundle，抓取内层单引擎 wait_for 的 timeout 值。
+
+    只拦 wait_for 的**入参**不改语义；引擎执行体打桩成常量返回，零网络。
+    """
+    vf = SimpleNamespace()
+    waits = []
+    orig = pe.asyncio.wait_for
+
+    async def _fake_wait_for(aw, timeout=None):
+        waits.append(timeout)
+        return await aw
+
+    async def _fake_check(self, sub):
+        return {"evidence": "stub"}
+
+    monkeypatch.setattr(pe.asyncio, "wait_for", _fake_wait_for)
+    monkeypatch.setattr(pe, "_execute_engine_check", _fake_check, raising=False)
+    try:
+        task = {"engines": list(engines), "target": TARGET, "param": PARAM}
+        if outer_timeout is not None:
+            task["_bundle_outer_timeout_s"] = float(outer_timeout)
+        await pe._execute_engine_bundle(orchestrator, task)
+    finally:
+        pe.asyncio.wait_for = orig
+    return waits
+
+
+def test_bundle_inner_budget_is_single_formula():
+    """内层预算只有一处公式：base × 该 bundle 内最慢引擎倍率（禁止第二份）。"""
+    base = float(settings.engine_task_timeout_s or 90)
+    assert pe.bundle_inner_budget_s(["sqli"]) == base * 3.0
+    assert pe.bundle_inner_budget_s(["lfi"]) == base * 1.5
+    assert pe.bundle_inner_budget_s(["unknown_engine"]) == base * 1.0
+    # 多引擎取最慢那个的倍率（不是求和，也不是相乘）
+    assert pe.bundle_inner_budget_s(["sqli", "lfi"]) == base * 3.0
+    # base 可显式覆盖（测试注入用）
+    assert pe.bundle_inner_budget_s(["sqli"], base_s=10) == 30.0
+
+
+#: 三种**真实发生过的外层墙钟取值**（不是 cap_max，是 _run_one_task 里 :995/:1002 的最终值）：
+#:   · 240 —— 默认 ENGINE_TASK_TIMEOUT_MAX_S=240 压住 90×3 ⇒ 余量 -30s（倒挂）
+#:   · 270 —— 生产 .env=320 时 min(90×3, budget, 320)=270 ⇒ 余量 0s（零余量，两 wait_for 同时到点）
+#:   ·  60 —— 预算耗尽 grace 分支 max(10,min(60,120)) ⇒ 余量 -210s（4.5 倍倒挂）
+REAL_OUTER_TIMEOUTS = (240.0, 270.0, 60.0)
+
+
+@pytest.mark.parametrize("outer,margin", [(o, 10.0) for o in REAL_OUTER_TIMEOUTS])
+def test_clamp_keeps_outer_at_least_inner_plus_margin(outer, margin):
+    """钳制后必须满足 外层 >= 内层 + margin（本次修复的核心不变量）。"""
+    per_engine = pe.bundle_inner_budget_s(["sqli"])
+    inner = pe.clamp_bundle_inner_budget(per_engine, outer, margin_s=margin)
+    assert inner <= per_engine + 1e-9, "只许收紧，不许放大内层预算"
+    assert outer >= inner + margin - 1e-9, (
+        f"外层({outer}s) 必须不小于 内层({inner}s)+余量({margin}s) —— 否则内层 wait_for 永不触发")
+    # 余量必须**严格为正**：零余量时两个 wait_for 同时到点，外层先推开 CancelledError，
+    # gather 整份被砍 ⇒ 表现与"内层永不可达"逐字相同（生产 .env 320 正是这种形态）。
+    assert outer - inner > 0, f"外层({outer}s) 与内层({inner}s) 之间必须留正余量，实测 {outer - inner:.1f}s"
+
+
+def test_clamp_press_down_when_inner_would_exceed_outer():
+    """内层撞上限时必须**真的被压低到 outer-margin**，而不是原样返回。
+
+    这条钉死"余量"本身：若实现退化成"不压低"（余量算成 0），240/60 两个场景会立刻违反。
+    """
+    margin = pe._BUNDLE_OUTER_MARGIN_S
+    per_engine = pe.bundle_inner_budget_s(["sqli"])   # 270
+    for outer in (240.0, 60.0):
+        inner = pe.clamp_bundle_inner_budget(per_engine, outer, margin_s=margin)
+        expected = max(pe._BUNDLE_INNER_FLOOR_S, outer - margin)
+        assert inner == pytest.approx(expected), (
+            f"外层({outer}s) 小于内层({per_engine}s) 时必须压到 {expected}s，实测 {inner}s")
+
+
+def test_clamp_outer_none_keeps_legacy_semantics():
+    """未被外层调度包裹（outer=None，如测试直接调用）⇒ 不钳制，保持既有语义。"""
+    per_engine = pe.bundle_inner_budget_s(["sqli"])
+    assert pe.clamp_bundle_inner_budget(per_engine, None) == per_engine
+    assert pe.clamp_bundle_inner_budget(per_engine, 0) == per_engine
+    assert pe.clamp_bundle_inner_budget(per_engine, "not-a-number") == per_engine
+
+
+def test_clamp_never_below_inner_floor():
+    """外层小到离谱时，内层退回下限而不是 0/负数（否则子预算等于必然超时）。"""
+    inner = pe.clamp_bundle_inner_budget(pe.bundle_inner_budget_s(["sqli"]), 5.0)
+    assert inner == pe._BUNDLE_INNER_FLOOR_S
+    assert inner > 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outer", REAL_OUTER_TIMEOUTS)
+async def test_execute_bundle_inner_wait_for_stays_inside_outer(monkeypatch, outer):
+    """_execute_engine_bundle 真正传入 wait_for 的内层值，必须落在外层之内。"""
+    orch = _BundleOrch(budget_s=600.0)
+    orch._bundle_engine_semaphore = None
+    waits = await _collect_bundle_inner_waits(orch, ["sqli"], outer_timeout=outer, monkeypatch=monkeypatch)
+    assert waits, "内层必须走 wait_for 包裹（否则等锁阻塞会吃掉预算）"
+    inner = max(waits)
+    assert outer >= inner + pe._BUNDLE_OUTER_MARGIN_S - 1e-9, (
+        f"外层({outer}s) 与内层({inner}s) 之间必须有正余量({pe._BUNDLE_OUTER_MARGIN_S}s)")
+
+
+@pytest.mark.asyncio
+async def test_execute_bundle_without_outer_keeps_full_inner_budget(monkeypatch):
+    """直接调用（无外层调度）时内层保持完整预算，避免测试/工具入口被意外收紧。"""
+    orch = _BundleOrch(budget_s=600.0)
+    orch._bundle_engine_semaphore = None
+    waits = await _collect_bundle_inner_waits(orch, ["sqli"], outer_timeout=None, monkeypatch=monkeypatch)
+    assert max(waits) == pe.bundle_inner_budget_s(["sqli"])
+
+
+@pytest.mark.asyncio
+async def test_grace_branch_injects_outer_timeout_for_bundle(monkeypatch):
+    """**grace 分支回归**：预算耗尽（budget<=0）时外层墙钟必须同样灌给 bundle。
+
+    背景：grace 分支（phases_executor._run_one_task 的 else 支）外层
+    = max(10, min(60, ATTACK_DYNAMIC_GRACE_S)) **不乘** _slow_mult_task ——
+    修复前它恒为 60，而 sqli 内层恒为 90×3=270 ⇒ 4.5 倍倒挂，
+    整包只能被外层取消、内层一次都不触发。本用例钉住"这条分支也要注入"。
+    """
+    orch = _BundleOrch(budget_s=-1.0)   # deadline 已过 ⇒ budget < 0
+    # ⚠️ grace 分支的**唯一可达条件**：budget<=0 且 is_protected_task(task) 为真。
+    # 普通任务在更早的分支（:955）就被判败出队了，根本走不到 grace。
+    waits = []
+
+    async def _fake_wait_for(aw, timeout=None):
+        waits.append(timeout)
+        return await aw
+
+    captured = {}
+
+    async def _fake_safe(task):
+        captured.update(task)
+        return None
+
+    monkeypatch.setattr(pe.asyncio, "wait_for", _fake_wait_for)
+    monkeypatch.setattr(pe, "is_protected_task", lambda _t: True)
+    monkeypatch.setattr(orch, "_safe_execute_task", _fake_safe, raising=False)
+
+    await pe._run_one_task(
+        orch, {"type": "engine_bundle", "engines": ["sqli"], "target": TARGET}, "task_grace",
+        asyncio.Semaphore(1))
+
+    outer = captured.get("_bundle_outer_timeout_s")
+    assert outer is not None, (
+        "grace 分支必须把外层墙钟注入 bundle（否则 bundle 无法钳制内层，"
+        "sqli 内层 270s 相对外层 60s 永远倒挂")
+    # 内层必须落在这个外层之内
+    inner = pe.clamp_bundle_inner_budget(pe.bundle_inner_budget_s(["sqli"]), outer)
+    assert float(outer) >= inner + pe._BUNDLE_OUTER_MARGIN_S - 1e-9
+

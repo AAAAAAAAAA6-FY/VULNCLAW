@@ -275,28 +275,24 @@ class TestCancelPathKillsSubprocess:
             lambda: run_isolated(["python", "-c", "pass"], workdir=str(tmp_path)), proc)
         assert proc.killed, "PoC 子进程取消后必须 kill"
 
-    @pytest.mark.asyncio
-    async def test_executor_uses_process_tree_kill(self, monkeypatch):
-        """`executor.run_command`：取消必须走进程树清理，且不得残留在追踪表里。
-
-        旧实现的`except Exception` 捕不到 CancelledError ⇒ 既不清理，
-        `finally` 又把它从 `_running_processes` 摘掉 ⇒ 连 `close()` 都兜不住。
-        """
-        from vulnclaw.core.executor import AsyncExecutor
-        ex = AsyncExecutor()
-        proc = _BlockingProc()
-        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_spawn(proc))
-        killed = []
-
-        async def _fake_kill(p):
-            killed.append(p)
-            p.kill()
-            await p.wait()
-
-        monkeypatch.setattr(ex, "_kill_process_tree", _fake_kill)
-        await _drive_cancel(lambda: ex.run_command(["echo", "x"], timeout=30), proc)
-        assert killed == [proc], "取消路径必须调用 _kill_process_tree"
-        assert ex._running_processes == [], "清理后不得残留在 _running_processes"
+    # ⛔ 2026-11-07（#6 退役）：原 `test_executor_uses_process_tree_kill` 已随
+    # `core/executor.py` 一并退场，理由是**双向证据**且都落在仓库自身文档里：
+    #   ① 该模块全仓**零生产消费者**（grep `from vulnclaw.core.executor import`
+    #      只有本测试一处）⇒ 它测的是"没有任何调用方会走的代码"。
+    #   ② `docs/design/TOOL_FUSION_AND_UPDATE_POLICY.md:99` 把它**列为未收口**：「core/executor.py |
+    #      96, 104 / 173 / 179」= `create_subprocess_exec` ×2 + `run [taskkill...]` + `run [kill -9
+    #      -pid]`；同文档 :113/:114 把 taskkill / kill 记在「**未被治目声明、却被直连执行的外部二进制**」
+    #      表里。⇒ 它是治理网的**存量赤字**（占 subprocess 基线额度却不过 run_tool）。
+    #   ③ 其 `run_command` 同时被判为**未经授权的执行通道**（AGENTS.md §四「直连 subprocess 不得增长」，
+    #      治理网只挂 `run_tool`）。
+    #   ⚠️ 这里的"零生产消费者"是**必须现场核验的结论**，不是沿用审计稿；核验命令：
+    #      `grep -rn "core.executor import\|core/executor" src/ scripts/` 应只剩本文件已删块。
+    # 若将来真要恢复这条异步命令执行能力：**不要**复活本模块，而应走
+    # `core/tool_registry.run_tool(...)`（唯一执行面，自带危险门 + 审计 + 沙箱），
+    # 否则就是把刚清掉的赤字重新记回账上。
+    #
+    # 顺带说明：同文件其它三个用例（sqlmap / dependency_scanner / sandbox_runner）
+    # 都是**有生产调用方**的模块，保留不动。
 
 
 class TestTimeoutPathKillsSubprocess:

@@ -851,7 +851,14 @@ def test_directory_is_single_source_of_truth():
 # 把它算进产品额度，等于让开发工具挤占产品代码的安全预算；直接抬到 70 又会
 # 悄悄放松对 `src/` 的约束。拆开两边各自设上限，**src/ 的约束分毫未松**
 # （src 仍是 40，本次改动前后完全一致）。
-_SRC_SUBPROCESS_BASELINE = 40
+# ⚠️ 2026-11-07（**下调**，方向与"放水"相反）：40 -> 36。
+#    删除 `src/vulnclaw/core/executor.py`（全仓零生产消费者 + 未收口进 run_tool 的
+#    直连 subprocess 存量，该模块独占 4 处：96/104 的 `create_subprocess_exec`、
+#    173 的 `taskkill`、179 的 `kill`）⇒ 实测由 38 降到 34。
+#    ⇒ 基线跟着实测下调到 36（保持余量 2 不变，语义"还有 2 个额度可用"不变）。
+#    若不同步下调，余量会从 2 变成 6 ⇒ 本守卫的**余量锁**会红（它把"余量变大"
+#    理解为"有人抬基线放宽额度"）。下调基线不是放宽：上限从 40 收紧到 36。
+_SRC_SUBPROCESS_BASELINE = 36
 # 2026-10-18：基线 40 保持；_run_passthrough（tool_registry 内，scripts/ctf_benchmark.py
 # 治理收口用）+2 个治理内直连，实测 36->38，余量 4->2（见 _ALLOWED_SRC_MARGIN）。
 # ⚠️ 2026-10-11 补（扫描器全量审计发现）：`src/` 侧实测 **36**，基线 40 ⇒ **余量 4**，

@@ -892,6 +892,20 @@ class SmartTaskQueue:
                         task.task_data.setdefault("task_id", task.task_id)
                 except Exception:  # noqa: BLE001 - 注入失败不得影响派发
                     pass
+                # 2026-11-07 修（anti-starvation boost 不复位）：
+                # `boost` 只由 `_bump()` 单调累加（上限 _STARVATION_AGING_CAP），
+                # 全类**没有任何复位点**。后果：任务一旦被老化顶到 cap(10)，
+                # 若之后被 `retry_task` 复入队（走 heapq.heappush 直入，复用同一
+                # PrioritizedTask 对象），它会带着 rank=priority+10 回来 ⇒
+                # 永久压过同档新任务。饥饿从"老任务"转移到"新任务"，问题只是换了
+                # 一个受者，没有消失。
+                # 老化加成的**使命只在排队期**（防止被后来者一次次插队），
+                # 派发成功即已兑现 ⇒ 此处复位。放在 return 之前、ledger 之后，
+                # 不影响 dispatched 记账（记账用的是 task.priority，不是 rank）。
+                try:
+                    task.boost = 0
+                except Exception:  # noqa: BLE001 - 复位失败不得影响派发
+                    audit_suppressed()
                 return task.task_id, task.task_data
 
             return None

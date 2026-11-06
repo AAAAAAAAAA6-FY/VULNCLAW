@@ -103,11 +103,16 @@ async def test_aging_never_rewrites_business_priority_and_stays_bounded():
 
     low = next(t for t in q._pending_tasks.values() if _LOW_ENGINE in _engines_of(t.task_data))
     picked = False
+    # 2026-11-07：boost 现在**派发即复位**（见 test_smart_queue_boost_reset.py）。
+    # 因此"老化是否真的生效"只能在**出队前**观察，出队后再断言 low.boost > 0 等于
+    # 断言旧缺陷（虚高 boost 一直挂到 retry）⇒ 改为记录排队期的峰值加成。
+    _peak_boost = 0
     for round_i in range(40):
         if not picked:
             assert low.priority == 2, f"业务优先级被改写: {low.priority}"
             assert low.task_data["priority"] == 2, "task_data 里的业务优先级被改写"
             assert 0 <= low.boost <= _STARVATION_AGING_CAP, f"加成越界: {low.boost}"
+            _peak_boost = max(_peak_boost, low.boost)
         item = await q.get_next_full()
         assert item is not None
         task_id, task_data = item
@@ -121,8 +126,9 @@ async def test_aging_never_rewrites_business_priority_and_stays_bounded():
         )
 
     assert picked, "低优先级任务始终没被取出"
-    assert low.boost > 0, "老化未生效：低优先级任务没有拿到任何加成"
-    assert low.priority + low.boost <= 2 + _STARVATION_AGING_CAP
+    assert _peak_boost > 0, "老化未生效：低优先级任务在排队期没有拿到任何加成"
+    assert low.priority + _peak_boost <= 2 + _STARVATION_AGING_CAP
+    assert low.boost == 0, "派发后 boost 必须归零（否则 retry 会带虚高 rank 回来）"
 
 
 @pytest.mark.asyncio

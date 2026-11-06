@@ -9,10 +9,83 @@
 拆分原因：orchestrator.py 单文件过大（1661 行），按内聚性拆成 mixin；
 方法体逐字迁移（未改一行逻辑），`V100Orchestrator` 多继承后行为不变。
 """
-from typing import Dict
+from typing import Dict, Optional
 
 from vulnclaw.core.logger import audit_suppressed
 from vulnclaw.core.settings import settings
+
+
+# ============================================================
+# 执行深度打标（#4：主链路此前完全不产 execution_depth）
+# ============================================================
+# 缺陷（2026-11-07 复核）：`execution_depth` 全仓 41 处引用只落在
+# finding_schema / verification_gateway / adjudication 三处；
+# `ai/v100` 下**零**引用 ⇒ 主扫描链路的 finding 从来没有这个键。
+# 后果被严重限定（不是"报告被污染"）：`adjudication._execution_depth_gate` 只在
+# `record_adjudication`（人工裁决 append-only 落点）被调用，`_resolve_execution_depth`
+# 缺键时 fail-safe 落 `static` ⇒ **所有 Medium+ 条目在人工裁决时都会被降级成
+# suspected**，而理由写的是"证据只来自纯静态模板匹配"——这句话对一次真实 HTTP
+# 探测出来的 SQLi 是**假陈述**。
+#
+# 修法原则：**只按可核验的事实打标**，宁缺勿猜。
+#   · 有 OOB 回调实锤                  ⇒ live（外部系统真的回连了）
+#   · 引擎声明 requires_artifact=True  ⇒ static（离线样本分析，从不发包）
+#   · HTTP 引擎在真实目标上跑出来的     ⇒ live（引擎按 URL 发请求是**注册表可查的事实**，
+#                                        不是"发生了"的猜测，故不违背后端赛季一"零常态变更"）
+#   · 其余（未知引擎 / default source） ⇒ **不写**，交给 adjudication 的 fail-safe。
+#: 不带引擎名、但仍确定是 HTTP 链路产出的 source 取值（引擎名写在 finding["engine"]，
+#: 不在本集合；`_execute_global_scan` 会把它写进 source，那条走名字解析分支）。
+#: ⚠️ 刻意**不含空串**：`source=""` 且解析不出引擎时，我们对该条 finding 的来源一无所知，
+#: 打 `live` 就是把猜测写成事实（与"fail-safe 落 static ≠ 证据只来自静态"同一类自欺）。
+#: 空来源交给 ⑤ 返回 None，由 adjudication 的 fail-safe 兜底。
+_HTTP_PIPELINE_SOURCES = frozenset({"default", "global_scan", "engine_check", "bundle", "unnamed"})
+
+
+def _resolve_engine_for_depth(finding: Dict):
+    """按 finding 里的引擎名解析引擎实例；解析不到返回 None（**不猜**）。"""
+    from vulnclaw.core.scanner import get_engine_by_name
+    for _key in ("engine", "source"):
+        _name = str(finding.get(_key) or "").strip()
+        if not _name:
+            continue
+        try:
+            _eng = get_engine_by_name(_name)
+        except Exception:  # noqa: BLE001 - 解析失败按"未解析到"处理，不阻断
+            _eng = None
+        if _eng is not None:
+            return _eng
+    return None
+
+
+def infer_execution_depth(finding: Dict, engine: Optional[object] = None) -> Optional[str]:
+    """按**可核验事实**推导 execution_depth；推不出来返回 None（不猜）。
+
+    只升不降由调用方保证，本函数只给单次观测的深度。判据顺序（先硬后软）：
+      ① OOB 回调实锤          ⇒ live（外部系统真的回连了）
+      ② 引擎 requires_artifact ⇒ static（吃本地样本，从不发包）
+      ③ 引擎已注册且非样本型   ⇒ live（按 URL 发包是**注册表可查的事实**）
+      ④ 无引擎名但来源是 HTTP 流水线 ⇒ live
+      ⑤ 其余                  ⇒ None（交给 adjudication 的 fail-safe，宁缺勿猜）
+    """
+    if not isinstance(finding, dict):
+        return None
+    # ① OOB 回调 = 外部系统真的回连过，最高档
+    for _k in ("oob_confirmed", "collaborator_callback"):
+        if bool(finding.get(_k)):
+            return "live"
+    _oob = finding.get("oob_evidence") or finding.get("oob")
+    if isinstance(_oob, dict) and bool(_oob.get("token") or _oob.get("ts")):
+        return "live"
+    # ②③ 引擎解析（显式入参优先；否则按 engine/source 里的名字查注册表）
+    _eng = engine if engine is not None else _resolve_engine_for_depth(finding)
+    if _eng is not None:
+        return "static" if bool(getattr(_eng, "requires_artifact", False)) else "live"
+    # ④ 无引擎名，但来源确定是 HTTP 流水线
+    _src = str(finding.get("source") or "").strip().lower()
+    if _src in _HTTP_PIPELINE_SOURCES:
+        return "live"
+    # ⑤ 未知 ⇒ 不猜
+    return None
 
 
 class FindingEvidenceMixin:
@@ -127,6 +200,23 @@ class FindingEvidenceMixin:
             from vulnclaw.core.models import apply_evidence_schema
             apply_evidence_schema(finding)
         except Exception:  # noqa: BLE001 - 规范层缺席不阻断 finding 落库
+            audit_suppressed()
+
+        # #4（2026-11-07）：执行深度打标 —— 必须在唯一收口点 `_enrich_finding` 打，
+        # 否则 14 个 `_add_finding` 调用分支各自为政（实测 ai/v100 全目录零引用）。
+        # 失败一律静默：打标绝不阻断 finding 落库（与 evidence_ref 同口径）。
+        try:
+            from vulnclaw.core.finding_schema import normalize_execution_depth
+            from vulnclaw.core.scanner import get_engine_by_name as _gebn
+            _eng_name = str(finding.get("engine") or "")
+            _eng = _gebn(_eng_name) if _eng_name else None
+            _depth = infer_execution_depth(finding, _eng)
+            if _depth:
+                _prev = finding.get("execution_depth")
+                # 只升不降（与 verification_gateway._mark_execution_depth 同口径）
+                if _prev is None or normalize_execution_depth(_depth) != _prev:
+                    finding["execution_depth"] = _depth
+        except Exception:  # noqa: BLE001 - 打标失败不阻断入库
             audit_suppressed()
 
         # 轨道2 2.2: 双源确认（引擎命中 + 独立第二源确认）
