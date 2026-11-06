@@ -31,11 +31,17 @@ __all__ = [
     "Capability",
     "ChainStep",
     "CHAIN_CAPABILITIES",
+    "canonical_facts",
+    "seed_is_usable",
     "read_capabilities",
     "produce_index",
     "build_capabilities",
     "parse_chain_paths",
     "path_is_evidence_backed",
+    # 阶段④：验证器注册表 + 预期/已证事实分离
+    "register_capability_verifier",
+    "get_capability_verifier",
+    "verify_capability_effects",
 ]
 
 _WRITE_METHODS = ("POST", "PUT", "PATCH", "DELETE")
@@ -46,7 +52,7 @@ class Capability:
     """原子动作。字段全部可哈希 → 计划可比较、可复现。"""
 
     id: str
-    kind: str = "ir_endpoint"           # ir_endpoint | ir_transition | finding
+    kind: str = "ir_endpoint"           # ir_endpoint | ir_transition | finding | chain
     requires: Tuple[str, ...] = ()
     produces: Tuple[str, ...] = ()
     cost: float = 1.0
@@ -55,6 +61,24 @@ class Capability:
     path: str = ""
     source: str = ""
     note: str = ""
+    # ------------------------------------------------------------------
+    # 阶段④ 能力组合化（2026-11-07，ASTRA_NEXT_PHASE_ROADMAP.md §4）
+    # ------------------------------------------------------------------
+    # 路线图原文：『每个能力声明输入、前置条件、可执行动作、可产出的事实类型、
+    #   验证器、影响范围、清理操作和预算』。此前只有 requires/produces/cost/
+    #   side_effect 四项 ⇒ 加一条链要同时改 CHAIN_CAPABILITIES 与 _CHAIN_EXECUTORS
+    #   两处硬编码，且**无法表达"这一步怎么才算真的成功"**。
+    #
+    # ⚠️ 关键纪律（路线图原话）：
+    #   『必须区分**预期后置条件**与**已证后置条件**。执行器返回成功，只表示动作
+    #    完成；只有验证器通过，才能生成供下游消费的事实。』
+    #   ⇒ `produces` 只表示**预期**（规划期推理用），绝不能被当成已证事实喂给下游。
+    #   ⇒ 真正确认事实的是 `verifier` 的返回值（见 verify_capability_effects）。
+    verifier: str = ""       # 验证器名（注册表键）；空 = 无验证器 ⇒ 不得产出已证事实
+    cleanup: str = ""        # 清理动作名（注册表键）；空 = 无需清理
+    budget_s: float = 0.0    # 该能力单次执行的时间预算（秒；0 = 用全局默认）
+    effect_scope: str = ""   # 影响范围：read-only | write | destructive（与 side_effect 互补的口径）
+    inputs: Tuple[str, ...] = ()  # 该动作需要的**具名输入**（参数名/身份引用等），用于前置校验
 
     def __post_init__(self):
         # 归一化为「去重 + 排序」的字符串元组 → 计划可比较、可复现
@@ -69,11 +93,127 @@ class Capability:
             "cost": self.cost, "side_effect": self.side_effect,
             "method": self.method, "path": self.path,
             "source": self.source, "note": self.note,
+            # 阶段④ 新增（向后兼容：全部有默认值，既有调用方无需改）
+            "verifier": self.verifier, "cleanup": self.cleanup,
+            "budget_s": self.budget_s, "effect_scope": self.effect_scope,
+            "inputs": list(self.inputs),
         }
+
+    @property
+    def has_verifier(self) -> bool:
+        """该能力是否声明了验证器。
+
+        **没有验证器的能力不得产出「已证事实」**（路线图 §4 硬约束）：
+        执行器返回成功只代表动作跑完，不能代表该步骤的结论成立。
+        """
+        return bool(str(self.verifier or "").strip())
+
+
+# ============================================================
+# 阶段④：能力验证器注册表（"预期后置条件" → "已证后置条件"的唯一关口）
+# ============================================================
+# 路线图 §4 硬约束：『执行器返回成功，只表示动作完成；只有验证器通过，才能生成
+# 供下游消费的事实。沿用 chain_proof 和 OOB 因果绑定，不能另建一套更宽松的
+# Agent 成功标准。』
+#
+# 为什么必须有这一层：`Capability.produces` 是**规划期预期**，规划器靠它做后向
+# 搜索；若直接把它当已证事实往下游传，就等于"只要排进计划就算成功了"——
+# 这正是路线图要求防的『靠无限试探获得表面提升』。
+
+#: 验证器签名：fn(observation: Dict) -> bool。
+#: observation 至少含 {"capability": id, "executed": bool, "evidence": Any}。
+#: 返回 True 才允许把该能力的 produces 提升为**已证事实**。
+_CAPABILITY_VERIFIERS: Dict[str, Any] = {}
+
+
+def register_capability_verifier(name: str, fn: Any) -> None:
+    """登记一个能力验证器（重复登记覆盖，便于测试替换）。"""
+    key = str(name or "").strip()
+    if not key:
+        raise ValueError("verifier name 不能为空")
+    if not callable(fn):
+        raise TypeError(f"verifier {key!r} 必须可调用")
+    _CAPABILITY_VERIFIERS[key] = fn
+
+
+def get_capability_verifier(name: str) -> Any:
+    """取验证器；未登记返回 None（**不抛**，由调用方判定）。"""
+    return _CAPABILITY_VERIFIERS.get(str(name or "").strip())
+
+
+def verify_capability_effects(cap: Capability, observation: Optional[Dict[str, Any]] = None,
+                              ) -> Dict[str, Any]:
+    """判定一个能力执行后是否真的产生了它**预期**的事实。
+
+    返回值（全部显式，不靠调用方猜）：
+      proven_facts   —— 可以喂给下游的**已证事实**（仅当验证器通过）
+      expected_facts —— 该能力声明的预期 produces（**不得**直接当事实用）
+      verified       —— 验证器是否通过
+      reason         —— 未通过/未登记时的可读原因（用于归因，禁止静默）
+
+    三条拒绝路径（全部 fail-closed，且**原因可归因**，不静默）:
+      ① 能力未声明 verifier       ⇒ verified=False, reason="no_verifier"
+      ② 声明了但注册表里没有该名字 ⇒ verified=False, reason="verifier_unregistered:<name>"
+      ③ 验证器抛异常              ⇒ verified=False, reason="verifier_error:<type>"
+    这三种情况下 proven_facts 一律为空 —— 与"没有产出"同义，而不是"默认成功"。
+    """
+    obs = observation if isinstance(observation, dict) else {}
+    expected = list(canonical_facts(cap.produces))
+    out = {
+        "capability": cap.id,
+        "proven_facts": [],
+        "expected_facts": expected,
+        "verified": False,
+        "reason": "",
+    }
+    name = str(cap.verifier or "").strip()
+    if not name:
+        out["reason"] = "no_verifier"
+        return out
+    fn = get_capability_verifier(name)
+    if fn is None:
+        out["reason"] = f"verifier_unregistered:{name}"
+        return out
+    # 执行器没跑过 ⇒ 不能验证（防止"计划里有 = 成功"）
+    if not bool(obs.get("executed")):
+        out["reason"] = "not_executed"
+        return out
+    try:
+        ok = bool(fn(obs))
+    except Exception as exc:  # noqa: BLE001 - 验证器故障必须归因为"未证"，不得当成功
+        out["reason"] = f"verifier_error:{type(exc).__name__}"
+        return out
+    if not ok:
+        out["reason"] = f"verifier_failed:{name}"
+        return out
+    out["verified"] = True
+    out["proven_facts"] = expected
+    return out
+
+
+#: 阶段④：内置验证器只在**首次读取能力集**时登记（幂等，避免 import 副作用扩散）
+_BUILTINS_ENSURED = False
+
+
+def _ensure_builtin_verifiers() -> None:
+    """幂等登记内置验证器；失败静默（验证器缺席 ⇒ 该能力永远拿不到已证事实，
+    属 fail-closed，绝不能让一句话反过来"默认通过"）。"""
+    global _BUILTINS_ENSURED
+    if _BUILTINS_ENSURED:
+        return
+    _BUILTINS_ENSURED = True
+    try:
+        from vulnclaw.ai.v100.planning.capability_verifiers import (
+            register_builtin_verifiers,
+        )
+        register_builtin_verifiers()
+    except Exception as exc:  # noqa: BLE001 - 登记失败不阻断读取，但会 fail-closed
+        logger.debug(f"[capabilities] 内置验证器登记失败（能力将拿不到已证事实）: {exc}")
 
 
 def read_capabilities(caps: Iterable[Capability], *, allow_side_effect: bool = False) -> List[Capability]:
     """可用动作集（默认剔除写动作）。排序保证规划确定性。"""
+    _ensure_builtin_verifiers()
     out = [c for c in (caps or ()) if isinstance(c, Capability)]
     if not allow_side_effect:
         out = [c for c in out if not c.side_effect]
@@ -81,12 +221,22 @@ def read_capabilities(caps: Iterable[Capability], *, allow_side_effect: bool = F
 
 
 def produce_index(caps: Iterable[Capability]) -> Dict[str, List[Capability]]:
-    """事实 → 能产出它的动作（后向搜索用）。列表按 id 排序 → 选择顺序确定。"""
+    """事实 → 能产出它的动作（后向搜索用）。列表按 id 排序 → 选择顺序确定。
+
+    键是**规范事实**（小写 + finding 别名展开，见 `canonical_facts`）。
+
+    2026-11-05 修复（P0-3）：此前用**原样**事实串建索引，而链能力声明的
+    requires 是小写规范事实（`finding:ssrf`），finding 能力产出的却是原样
+    大小写（`finding:SSRF`）⇒ 两边字符串不等 ⇒ 后向搜索**找不到产出方**
+    ⇒ 规划器永远规划不出任何 `chain:*` 步骤（实测：SSRF finding +
+    `access:internal_service` 目标 ⇒ blocked_reason
+    "无从获得的目标事实: access:internal_service"）。
+    """
     idx: Dict[str, List[Capability]] = {}
     for c in caps or ():
         if not isinstance(c, Capability):
             continue
-        for f in c.produces:
+        for f in canonical_facts(c.produces):
             idx.setdefault(f, []).append(c)
     for f in idx:
         idx[f].sort(key=lambda c: c.id)
@@ -166,6 +316,10 @@ def build_capabilities(ir: Optional[Dict[str, Any]] = None,
     for i, f in enumerate(findings or ()):
         if not isinstance(f, dict):
             continue
+        # P0-2（2026-11-05）：只有**能当种子**的 finding 才进能力图。
+        # 被误报判否 / 疑似型无原生信号 ⇒ 不得成为链的前提（污染整条链）。
+        if not seed_is_usable(f):
+            continue
         ftype = str(f.get("type") or f.get("vuln_type") or "").strip()
         if not ftype:
             continue
@@ -236,11 +390,20 @@ _IMPACT_PREFIXES: Tuple[str, ...] = ("access:", "written:", "finding:", "role=",
 #: finding 类型 → 规范事实 的**声明式**别名表（(规范事实, 关键字元组)）。
 #: 关键字命中 finding 类型（小写子串）⇒ 该 finding 同时确立对应规范事实。
 #: 这是**数据表**，不是派发分支：加新链只需在此加一行，不必动任何 if-elif。
-#: 注：upload / 上传 / lfi / 文件包含 归一到同一规范事实 —— 对"产物能否被服务端解析执行"
-#: 这条依赖路径而言它们是同一个前置（与旧派发口径逐字一致，保证零回归）。
+#:
+#: D-7（2026-11-05 拆槽）：upload 与 LFI **不再**归一到同一规范事实。
+#: 旧表把 `upload/上传/lfi/文件包含` 全部映射到 `finding:upload`，后果是
+#: 一条「文件包含-LFI」finding 在能力图上被当成「攻击者上传了产物」——
+#: 两者是**不同的前置事实**（上传有回执/哈希绑定，LFI 只有可读路径），
+#: 混槽会让"产物可取回"这类依赖路径被 LFI 顶替满足（谓词看似成立、实则前提不同）。
+#: 拆槽后：`finding:upload` 由 upload/上传 命中；`finding:lfi` 由 lfi/文件包含 命中。
+#: **`finding:upload` 必须保留**（tests/test_chain_paths.py:176 的路径以此为前置）。
+#: LFI 侧当前**没有**登记的链能力 ⇒ 解析不出 LFI 路径 ⇒ 派发走既有字符串匹配
+#: 兜底（phases_executor 的 `lfi`/`文件包含` 分支），行为与拆槽前逐字一致。
 _FINDING_ALIAS_RULES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("finding:ssrf", ("ssrf", "ssr")),
-    ("finding:upload", ("upload", "上传", "lfi", "文件包含")),
+    ("finding:upload", ("upload", "上传")),
+    ("finding:lfi", ("lfi", "文件包含", "路径遍历", "pathtraversal", "path traversal")),
 )
 
 #: 单次解析最多产出的路径数（防组合爆炸；超限即停止扩展）
@@ -255,6 +418,10 @@ CHAIN_CAPABILITIES: Tuple[Capability, ...] = (
         id="chain:ssrf_reach_intranet", kind="chain",
         requires=("finding:ssrf",), produces=("reach:internal_service",),
         source="chain_router", note="SSRF 前置 → 内网地址可达性复测",
+        # 阶段④：预期 produces 只是规划期推理；能否升级为已证事实由验证器裁决。
+        # 这一步的效果是"服务端真的发出了出站请求"，只能由 OOB 回连证明。
+        verifier="oob_callback_observed", effect_scope="read-only",
+        budget_s=30.0, inputs=("target_url", "oob_token"),
     ),
     # 内网可达 → Redis 未授权 / 内网服务访问权（**影响**：access:internal_service）
     Capability(
@@ -262,12 +429,16 @@ CHAIN_CAPABILITIES: Tuple[Capability, ...] = (
         requires=("reach:internal_service",),
         produces=("access:internal_service", "finding:ssrf_internal_service"),
         source="chain_router", note="内网可达 → 内网服务/Redis 未授权判定",
+        verifier="internal_service_response", effect_scope="read-only",
+        budget_s=60.0, inputs=("target_url", "internal_addr"),
     ),
     # 上传/LFI 前置 → 回读上传产物，确认其可达（确立：产物能被访问到）
     Capability(
         id="chain:upload_artifact_reachable", kind="chain",
         requires=("finding:upload",), produces=("reach:uploaded_artifact",),
         source="chain_router", note="上传前置 → 上传产物可达性回读",
+        verifier="artifact_retrievable", effect_scope="read-only",
+        budget_s=30.0, inputs=("target_url", "artifact_url"),
     ),
     # 产物可达 → 服务端解析执行（**影响**：access:webshell）
     Capability(
@@ -275,6 +446,10 @@ CHAIN_CAPABILITIES: Tuple[Capability, ...] = (
         requires=("reach:uploaded_artifact",),
         produces=("access:webshell", "finding:upload_exec"),
         source="chain_router", note="产物可达 → 服务端解析执行判定（RCE 影响）",
+        # ⚠️ 这是**影响事实**（access:webshell）：必须由"产物被执行"的实证裁决，
+        # 单纯的"文件能下载到"（artifact_retrievable）不足以推出执行。
+        verifier="webshell_executed", effect_scope="write",
+        budget_s=60.0, inputs=("target_url", "artifact_url"),
     ),
 )
 
@@ -312,11 +487,30 @@ class ChainStep:
                 f"establishes={self.establishes!r}, evidence_kind={self.evidence_kind!r})")
 
 
-def _expand_facts(facts) -> FrozenSet[str]:
-    """事实集 → 规范事实集（小写 + finding 别名展开）。
+def canonical_facts(facts) -> FrozenSet[str]:
+    """事实集 → **规范事实集**（唯一归一入口：小写 + finding 别名展开）。
 
-    展开让 finding:SSRF-Redis未授权 既保留原字样、又同时确立 finding:ssrf，
-    于是依赖路径不必逐字匹配 finding 文案（旧字符串匹配正是靠 in 子串做到的）。
+    为什么需要它（P0-3，2026-11-05 修复的根因）
+    -------------------------------------------
+    本模块内同一份事实在三个方向流动：
+      ① `Capability.produces` 里是**原样**文案（`finding:SSRF`、`finding:越权访问`）；
+      ② `CHAIN_CAPABILITIES.requires` 里是**手写小写规范事实**（`finding:ssrf`）；
+      ③ 调用方给的 `initial_facts` / `goal_facts` 是第三种写法（`finding:ssrf`）。
+    此前 `produce_index()` / `_backward()` / `verify_chain()` 各自拿**原样串**做键与
+    集合差 ⇒ ②与①永不相等 ⇒ 后向搜索找不到产出方 ⇒ `plan_goal` 永远规划不出
+    任何 `chain:*` 步骤（实测 SSRF finding + `access:internal_service` 目标 ⇒
+    blocked_reason「无从获得的目标事实: access:internal_service」）。
+
+    归一规则（**只往下压，不改写任何字段的值**）：
+      · 去首尾空白；空串丢弃；
+      · 一律小写（事实是标识符，不是给人看的文案；报告仍用原样文案）；
+      · 仅 `finding:` 前缀做**别名展开**（`finding:SSRF-Redis未授权` 既确立原字样
+        小写版，也确立 `finding:ssrf`）—— 这正是旧字符串派发靠 `in` 子串做到的
+        那件事的显式版本。
+
+    刻意**不**改写 `Capability.produces` 字段本身：`tests/test_chain_planner.py:91`
+    断言原样大小写（`"finding:越权访问" in fc[0].produces`）。归一发生在**比较侧**，
+    而非常量侧 —— 这样"证据长什么样"与"怎么比对"两件事互不污染。
     """
     out = set()
     for f in (facts or ()):
@@ -332,6 +526,11 @@ def _expand_facts(facts) -> FrozenSet[str]:
             if any(k in tail for k in keys):
                 out.add(canon)
     return frozenset(out)
+
+
+def _expand_facts(facts) -> FrozenSet[str]:
+    """事实集 → 规范事实集（**委托 `canonical_facts`**，保留旧名供内部调用）。"""
+    return canonical_facts(facts)
 
 
 def _finding_facts(f) -> Tuple[str, ...]:
@@ -353,6 +552,59 @@ def _finding_facts(f) -> Tuple[str, ...]:
         except Exception:  # noqa: BLE001 - URL 畸形不阻断（该 finding 仍可能只带 finding: 事实）
             pass
     return tuple(facts)
+
+
+def _seed_type_text(f: Any) -> str:
+    if not isinstance(f, dict):
+        return ""
+    return str(f.get("type") or f.get("vuln_type") or "").strip()
+
+
+def seed_is_usable(f: Any) -> bool:
+    """该 finding 能否作为**链式利用的种子**（P0-2，2026-11-05）。
+
+    为什么要有这道闸
+    ----------------
+    此前 `build_capabilities` 第 ③ 路与 `parse_chain_paths` 的种子构造**无任何过滤**：
+    只要是 dict、只要 `type` 非空，就把 `finding:<type>` 当已确立的前置事实。
+    后果是「已被判误报的洞」和「疑似型 finding」都能继续往下串链 ——
+    在链证明里，前置事实就是**前提**，前提是假的一定会污染后面每一步
+    （典型形态：SSRF 误报 ⇒ 链出"内网服务可达"⇒ 再链出"Redis 未授权"）。
+
+    判据（只压不抬，且**复用既有唯一口径** `core/finding_schema`）：
+      ① `is_false_positive(f)` 为真 ⇒ 不可用（显式否定信号：误报标记 / refute 裁决 /
+         "非漏洞"/"误报"/"幻觉" 的 ai_verdict）；
+      ② 「疑似」型（type 含「疑似」或 lower 含 `suspected`）**且**没有任何原生验证信号
+         ⇒ 不可用（与 `verification_signals` 的 2026-09-20 事故口径逐字一致：
+         措辞不能替代原生信号；有原生信号则可以当种子）；
+      ③ 其它情况 ⇒ 可用。
+
+    刻意**不**要求"必须 verified 才可用"：链规划器默认只产出**待复核台账**
+    （`chain_planner_auto_report` 默认 False），把候选级 finding 当种子去**规划**
+    （而非当结论去**报告**）是产品设计内的行为；一旦要求全 verified，
+    A3 产线在真实扫描里将恒为零产出（等于把规划器关掉）。真正的红线在入账侧，
+    即 `line.run_chain_planner_line` 的 proven 闸（P0-1b）。
+    """
+    if not isinstance(f, dict):
+        return False
+    if not _seed_type_text(f):
+        return False
+    try:
+        from vulnclaw.core.finding_schema import is_false_positive, verification_signals
+    except Exception:  # noqa: BLE001 - 口径模块不可用时按"可用"（不因缺依赖而静默清零）
+        return True
+    try:
+        if is_false_positive(f):
+            return False
+    except Exception:  # noqa: BLE001 - 误报判据异常时按"非误报"处理（不因判据抖动而清空能力图）
+        pass
+    _type = _seed_type_text(f)
+    if "疑似" in _type or "suspected" in _type.lower():
+        try:
+            return bool(verification_signals(f))
+        except Exception:  # noqa: BLE001 - 验证信号判据异常时按"无原生信号"（fail-closed）
+            return False
+    return True
 
 
 def _step_pool(capabilities) -> List[Capability]:
@@ -423,7 +675,17 @@ def _enumerate_paths(*, pool: Sequence[Capability], seed_src: Dict[str, str],
     taken: set = set()
 
     def _walk(steps: List[ChainStep]) -> None:
-        if steps and (len(steps) >= max_depth or len(paths) >= _MAX_CHAIN_PATHS):
+        if steps and len(steps) >= max_depth:
+            paths.append(_path_dict(steps, finding_index, seed_src, rejected - taken))
+            return
+        if steps and len(paths) >= _MAX_CHAIN_PATHS:
+            # P2-3（2026-11-05）：触顶此前是**静默截断** —— 调用方看到"路径解析成功"
+            # 却不知道有一批路径根本没被枚举（"看不到"被当成"没有"）。留一行日志，
+            # 让"上限真的生效"可被观测。行为本身不变（仍截断，防组合爆炸）。
+            logger.debug(
+                "[Capabilities] 路径数触顶 %d（finding_index=%r），停止扩展；"
+                "已产出 %d 条，后续组合被截断"
+                % (_MAX_CHAIN_PATHS, finding_index, len(paths)))
             paths.append(_path_dict(steps, finding_index, seed_src, rejected - taken))
             return
         extended = False
@@ -473,15 +735,24 @@ def parse_chain_paths(*, capabilities, findings, initial_facts=(), max_depth=4):
             return []
         base: Dict[str, str] = {f: "initial_fact" for f in _expand_facts(initial_facts)}
         seed_groups: List[Tuple[Optional[int], Dict[str, str]]] = []
+        rejected_seeds: List[int] = []
         if base:
             seed_groups.append((None, dict(base)))
         for i, f in enumerate(findings or ()):
+            # P0-2：被误报判否 / 疑似型无原生信号的 finding 不得当种子
+            if not seed_is_usable(f):
+                rejected_seeds.append(i)
+                continue
             raw = _finding_facts(f)
             if not raw:
                 continue
             src = {x: "finding" for x in _expand_facts(raw)}
             src.update(base)            # 初始事实的出处按 initial_fact 记账
             seed_groups.append((i, src))
+        if rejected_seeds:
+            logger.debug(
+                "[Capabilities] 跳过 %d 个不可用种子（误报/疑似型无原生信号）: %s"
+                % (len(rejected_seeds), rejected_seeds))
         if not seed_groups:
             return []
         out: List[Dict[str, Any]] = []

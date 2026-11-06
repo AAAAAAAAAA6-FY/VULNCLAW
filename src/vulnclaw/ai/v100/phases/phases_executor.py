@@ -2045,7 +2045,54 @@ async def _run_chain_router(self):
                 f"（已演示影响: {'/'.join(path.get('demonstrated_impact') or []) or '无'}）:"
                 f" {_describe_chain_path(path)}"
             )
-            chained += await executor(findings[finding_index])
+            # 阶段④（2026-11-07）：执行器返回成功 ≠ 该步骤的结论成立。
+            # 路线图 §4：『执行器返回成功，只表示动作完成；只有验证器通过，才能
+            #   生成供下游消费的事实。』
+            # 这里对**末步能力**过一遍验证器：未声明 verifier 或验证未通过 ⇒
+            # 记 ineligible（不生成已证事实），但仍保留执行器产出供人工复核 ——
+            # 绝不因此丢弃已收集的证据（与"fail-closed 但不丢证据"一致）。
+            _res = await executor(findings[finding_index])
+            chained += (_res if isinstance(_res, int) else 0)
+            try:
+                from vulnclaw.ai.v100.planning.capabilities import (
+                    CHAIN_CAPABILITIES,
+                    verify_capability_effects,
+                )
+                _cap = next(
+                    (c for c in CHAIN_CAPABILITIES if c.id == goal), None)
+                if _cap is not None:
+                    _verdict = verify_capability_effects(_cap, {
+                        "executed": True,
+                        "evidence": {
+                            "target_url": getattr(self, "target", ""),
+                            "parameter": findings[finding_index].get("parameter"),
+                            "evidence_text": str(findings[finding_index].get("evidence") or "")[:500],
+                            "destination_internal_verified": False,
+                        },
+                    })
+                    if not _verdict.get("verified"):
+                        logger.info(
+                            "   🔒 [ChainRouter] %s 执行完成但**未获验证**（%s）⇒ "
+                            "不生成已证事实，产出保留待人工复核",
+                            goal, _verdict.get("reason") or "unknown",
+                        )
+                        try:
+                            ledger_emit("skipped", task_id=None, engine="chain_router",
+                                        target=getattr(self, "target", ""),
+                                        param=findings[finding_index].get("parameter"),
+                                        source="phases_executor",
+                                        detail={"reason": "capability_unverified",
+                                                "capability": goal,
+                                                "why": str(_verdict.get("reason") or "")[:120]})
+                        except Exception:  # noqa: BLE001 - 记账不得阻断派发
+                            audit_suppressed()
+                    else:
+                        logger.info(
+                            "   ✅ [ChainRouter] %s 已获验证 ⇒ 已证事实: %s",
+                            goal, "/".join(_verdict.get("proven_facts") or []),
+                        )
+            except Exception as _v_exc:  # noqa: BLE001 - 验证层故障不得中断链路由
+                logger.debug(f"[ChainRouter] 能力验证跳过（{_v_exc}）")
     else:
         logger.debug("[ChainRouter] 能力图未解析出依赖路径，退回既有字符串匹配派发")
         # P2-4（2026-11-05）：兜底分支此前**完全没有证据闸** ——
