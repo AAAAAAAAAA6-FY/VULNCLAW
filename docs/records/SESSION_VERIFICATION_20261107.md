@@ -74,3 +74,28 @@ fdb2ea8 feat(scripts): 打通 eval_prf → eval_holdout 的真实评测链路（
 
 路线图验收原文：『给定陌生但受控的任务和固定预算，系统能否自主提出可区分的解释，
 完成有对照的实验，并把结论严格限制在证据允许的范围内？』—— 这个问题**尚未回答**。
+
+## 补充回归（第 19 轮追加，2026-11-07）
+
+在原有 22 个相关文件基础上，再跑四批（覆盖引擎/预算/台账/接线），全部实跑：
+
+| 批次 | 范围 | 文件数 | 结果 |
+|---|---|---|---|
+| 5 | 引擎核心与注册（engines_core/allowlist/priority x2/inventory） | 5 | 全绿 |
+| 6 | 预算与漏斗（atomic_reserve/exhausted/floor/wiring/funnel/dedupe） | 6 | 全绿 |
+| 7 | 台账与画像（coverage_ledger/claim_verdict/cli_ledger/core_registry/asset_profile） | 5 | 55 passed |
+| 8 | 接线族（adaptive/ai_probe/app_model/candidate_family/emitter/confidence） | 6 | 全绿 |
+
+累计：**37 个测试文件，约 700 个用例，0 失败**。
+
+### 覆盖率估算（诚实口径）
+
+- 已跑测试文件：37 / 491 约 7.5%（文件数口径）
+- 已跑用例：约 700 / 8659 约 8%（用例数口径）
+- 挑选原则：**与会话改动直接相关的主题**（能力/链路/证据/身份/引擎/预算/台账/接线）
+- **不是随机抽样**，所以这 8% 不能代表全量健康度 —— 只代表「改动辐射范围内无退化」。
+
+### 仍未跑（如实标注）
+
+- 其余约 454 个测试文件（含大量引擎 fixture、报告渲染、CLI、MCP、分布式）
+- 全量 pytest tests/ 预计 >1h，本会话 run_code 单次 120s 上限
