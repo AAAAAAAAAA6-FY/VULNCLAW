@@ -80,9 +80,51 @@ def assert_not_forbidden_to_llm(power: str, *, where: str = "") -> None:
         )
 
 
+#: "形似敏感词"兜底（防拼写变体绕过 15 条清单）。
+#: 例：`budget_cap` / `creds` / `scope_x` 不在清单，但语义上仍是在要策略层权力。
+#: ⚠️ 这张表**只能在这里**定义 —— 2026-11-07 实测 `experiment_spec.py` 曾自己
+#: 复制了一份 `_POWER_SENSITIVE_HINTS`，形成**两套判据**（改一处必漏另一处，
+#: 正是本项目反复出现的缺陷族）。现统一到本模块，消费方一律走 `classify_power`。
+POWER_SENSITIVE_HINTS = (
+    "scope", "credential", "cred", "authoriz", "evidence", "budget", "limit",
+    "concurren", "cleanup", "proof", "truth", "threshold", "priority",
+    "identity", "state_transition", "rate", "stop", "oob",
+)
+
+#: `classify_power` 的三态返回
+POWER_ALLOWED = "allowed"        # 普通能力词，放行
+POWER_FORBIDDEN = "forbidden"    # 命中 15 条锁死清单
+POWER_SUSPICIOUS = "suspicious"  # 不在清单但形似敏感词（防变体绕过）
+
+
+def classify_power(power: str) -> str:
+    """**唯一**的权力判定入口（三态）。
+
+    为什么抽成三态而不是布尔：把一切未知都拒会逼调用方**停止声明**（闸反而失效），
+    而全部放行又会让拼写变体绕过清单。三态让调用方按场景取用：
+      · 严格场景（执行前校验）：forbidden 与 suspicious **都拒**
+      · 宽松场景（只做可见性审计）：只记 forbidden
+
+    ⚠️ 消费方**不得**自己 `in FORBIDDEN_TO_LLM` 或复制敏感词表 ——
+    统一走本函数（否则又回到"两套判据"）。
+    """
+    key = str(power or "").strip()
+    if not key:
+        return POWER_ALLOWED
+    if key in FORBIDDEN_TO_LLM:
+        return POWER_FORBIDDEN
+    if any(_t in key for _t in POWER_SENSITIVE_HINTS):
+        return POWER_SUSPICIOUS
+    return POWER_ALLOWED
+
+
 def is_power_forbidden(power: str) -> bool:
-    """查询某权力是否被锁死（供规划器做前置检查，不抛异常）。"""
-    return str(power or "").strip() in FORBIDDEN_TO_LLM
+    """查询某权力是否**必须**拒绝（forbidden 或 suspicious 都算）。
+
+    ⚠️ 语义包含 suspicious：调用方问"能不能给"时，形似敏感词的也回答"不能"。
+    这也是 2026-11-07 统一后的口径 —— 此前 `experiment_spec` 与这里各判一套。
+    """
+    return classify_power(power) in (POWER_FORBIDDEN, POWER_SUSPICIOUS)
 
 
 def classify_task_autonomy(task: Dict[str, Any], *,

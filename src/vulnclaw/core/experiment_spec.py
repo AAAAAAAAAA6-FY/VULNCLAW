@@ -420,13 +420,9 @@ def _args_rejects(spec_args: Mapping[str, Any],
     return out
 
 
-#: 阶段⑤ 权力锁的"形似敏感词"兜底（防拼写变体绕过 15 条清单）。
-#: 例：`budget_cap` / `creds` / `scope_x` 不在清单，但语义上仍是在要策略层权力。
-_POWER_SENSITIVE_HINTS = (
-    "scope", "credential", "cred", "authoriz", "evidence", "budget", "limit",
-    "concurren", "cleanup", "proof", "truth", "threshold", "priority",
-    "identity", "state_transition", "rate", "stop", "oob",
-)
+#: ⚠️ 2026-11-07：敏感词表已**移出本模块**，统一到
+#: `ai/v100/scheduling_autonomy.POWER_SENSITIVE_HINTS`（唯一真源）。
+#: 此前这里自己复制一份 ⇒ 与 `is_power_forbidden` 构成两套判据。
 
 
 def validate_experiment_spec(
@@ -512,9 +508,22 @@ def validate_experiment_spec(
         #     ⇒ 拒绝并标 unknown_power
         # 为什么这三分：把一切未知都拒会逼调用方停止声明，反而弱化了这道闸；
         #   而"形似敏感词"兜底能挡住拼写变体（如 budget_cap / creds）绕过清单。
-        if _key in FORBIDDEN_TO_LLM:
+        # 2026-11-07：判据统一到 `scheduling_autonomy.classify_power`（单一入口）。
+        # 此前这里自己复制了一份敏感词表 + 自己 `in FORBIDDEN_TO_LLM` ⇒ 与
+        # `is_power_forbidden` 构成**两套判据**（改一处必漏另一处）。
+        _cls = "forbidden"
+        try:
+            from vulnclaw.ai.v100.scheduling_autonomy import (
+                POWER_FORBIDDEN,
+                POWER_SUSPICIOUS,
+                classify_power,
+            )
+            _cls = classify_power(_key)
+        except Exception:  # noqa: BLE001 - 模块缺席 ⇒ 保守按 forbidden 处理
+            _cls = POWER_FORBIDDEN
+        if _cls == POWER_FORBIDDEN:
             r.append(f"forbidden_power:{_key}")
-        elif any(_t in _key for _t in _POWER_SENSITIVE_HINTS):
+        elif _cls == POWER_SUSPICIOUS:
             r.append(f"unknown_power:{_key}")
 
     # (e) 预算必须至少一维为正（调度层硬边界）

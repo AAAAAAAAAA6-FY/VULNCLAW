@@ -94,3 +94,58 @@ def test_powers_roundtrip_through_dict():
     assert d["delegated_powers"] == ["budget_limit"]
     back = ExperimentSpec.from_dict(d)
     assert back.delegated_powers == ("budget_limit",)
+
+
+# ---------------------------------------------------------------------------
+# 判据唯一性（2026-11-07 统一后补的守卫）
+# ---------------------------------------------------------------------------
+# 实测缺口：`experiment_spec.py` 曾**自己复制**一份敏感词表并自己 `in FORBIDDEN_TO_LLM`，
+# 与 `scheduling_autonomy.is_power_forbidden` 构成**两套判据** ——
+# 改一处必漏另一处，正是本项目反复出现的缺陷族。
+# 现已统一到 `classify_power`（三态单一入口）。本组断言防止回退。
+
+
+def test_sensitive_hints_defined_only_in_scheduling_autonomy():
+    """敏感词表**只能**在 scheduling_autonomy 定义（不得有第二份副本）。"""
+    import vulnclaw.ai.v100.scheduling_autonomy as sa
+    import vulnclaw.core.experiment_spec as es
+
+    assert hasattr(sa, "POWER_SENSITIVE_HINTS"), "唯一真源缺失"
+    assert not hasattr(es, "_POWER_SENSITIVE_HINTS"), (
+        "experiment_spec 又出现了敏感词表副本 ⇒ 回到两套判据（改一处必漏另一处）")
+    assert not hasattr(es, "POWER_SENSITIVE_HINTS"), (
+        "experiment_spec 不得重新导出该表（会诱导拆分两份）")
+
+
+def test_classify_power_three_states():
+    """三态判定：锁死 / 形似敏感 / 普通。"""
+    from vulnclaw.ai.v100.scheduling_autonomy import (
+        POWER_ALLOWED, POWER_FORBIDDEN, POWER_SUSPICIOUS, classify_power,
+    )
+
+    assert classify_power("budget_limit") == POWER_FORBIDDEN
+    assert classify_power("chain_proof") == POWER_FORBIDDEN
+    assert classify_power("budget_cap") == POWER_SUSPICIOUS   # 变体兜底
+    assert classify_power("creds") == POWER_SUSPICIOUS
+    assert classify_power("tool_choice") == POWER_ALLOWED     # 普通能力放行
+    assert classify_power("") == POWER_ALLOWED
+
+
+def test_experiment_spec_uses_unified_classifier():
+    """`validate_experiment_spec` 必须走 `classify_power`，不得自己判。"""
+    import inspect
+
+    from vulnclaw.core.experiment_spec import validate_experiment_spec
+
+    src = inspect.getsource(validate_experiment_spec)
+    assert "classify_power" in src, "校验器未走唯一入口 ⇒ 两套判据复活"
+    assert "_POWER_SENSITIVE_HINTS" not in src, "校验器仍引用已删除的本地副本"
+
+
+def test_is_power_forbidden_counts_suspicious():
+    """`is_power_forbidden` 语义包含 suspicious（问"能不能给"时也回答不能）。"""
+    from vulnclaw.ai.v100.scheduling_autonomy import is_power_forbidden
+
+    assert is_power_forbidden("budget_limit") is True
+    assert is_power_forbidden("budget_cap") is True    # suspicious 也算禁止
+    assert is_power_forbidden("tool_choice") is False
