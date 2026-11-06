@@ -160,3 +160,48 @@ def test_force_mode_returns_all(monkeypatch):
     monkeypatch.setattr(pe.settings, "react_dive_force", True, raising=False)
     c = pe._collect_react_candidates(_orch())
     assert set(c) == {"id", "url", "q", "safe"}
+
+
+# ---------------------------------------------------------------------------
+# 真实扫描形态回归（2026-11-07，A2 收尾）
+# ---------------------------------------------------------------------------
+# 上面几个用例是**最小桩**；本条用"真实扫描结束后的 orchestrator 状态形态"
+# （多条 finding + bundle 结果 + recon_brief 齐备）验证派生效果，
+# 并明确记录修复前后的差异 —— 这是 AGENT_FUNNEL.md 主断点的直接对照。
+
+
+class _RealisticOrch:
+    """模拟一次真实扫描跑完后的状态（字段取自 phases_executor 实际读写）。"""
+
+    target = "http://127.0.0.1:8092"
+    findings = [
+        {"parameter": "id", "severity": "High", "type": "SQL注入",
+         "url": "http://127.0.0.1:8092/sqli?id=1", "evidence": "bool diff", "payload": "1'"},
+        {"parameter": "cmd", "severity": "Critical", "type": "命令注入",
+         "url": "http://127.0.0.1:8092/cmdi?cmd=", "evidence": "echo", "payload": "id"},
+        {"parameter": "url", "severity": "Medium", "type": "SSRF",
+         "url": "http://127.0.0.1:8092/ssrf?url=", "evidence": "oob"},
+    ]
+    _bundle_results = {
+        "id": [{"severity": "High"}],
+        "cmd": [{"severity": "Critical"}],
+        "url": [{"severity": "Medium"}],
+        "q": [{"severity": "Low"}],
+    }
+    _recon_brief = {"url_params": ["id", "cmd", "url", "q"],
+                    "forms": [], "crawled_endpoints": []}
+
+
+def test_realistic_scan_state_yields_high_value_candidates():
+    """真实扫描形态下，high/critical 参数必须进候选且排前。
+
+    修复前（`param_has_strong` 硬剔除 + 两处隐含挡板）该状态只会产出低价值参数，
+    这正是 `AGENT_FUNNEL.md` 记的「候选常空 ⇒ source=react_agent 0 条」。
+    """
+    c = pe._collect_react_candidates(_RealisticOrch())
+    assert "id" in c, "High 参数缺席 ⇒ AGENT_FUNNEL 主断点复发"
+    assert "cmd" in c, "Critical 参数缺席 ⇒ AGENT_FUNNEL 主断点复发"
+    assert "url" in c, "Medium 参数缺席"
+    # 排序：Critical 应最前，High 次之（consequence 4.0 / 3.0）
+    assert c.index("cmd") < c.index("id"), f"Critical 应排在 High 之前，实测 {c}"
+    assert c.index("id") < c.index("q"), f"High 应排在 Low 之前，实测 {c}"
