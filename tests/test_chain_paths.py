@@ -31,6 +31,11 @@ SSRF_FINDING = {"type": "SSRF", "url": "http://t/fetch?u=1", "parameter": "u",
                 "evidence": "回显 http://127.0.0.1:6379/"}
 UPLOAD_FINDING = {"type": "文件上传", "url": "http://t/upload",
                   "evidence": "上传成功 http://t/uploads/a.php"}
+#: 2026-11-07（阶段④ 第 5 条链）：跨身份绑定验证的起点 finding。
+#: 没有它，`chain:identity_binding_check` 在 `parse_chain_paths` 里规划不出来 ⇒
+#: 会被下方"假旋钮"守卫判成登记了却永不可达。这不是实现缺陷，是夹具缺一条输入。
+IDOR_FINDING = {"type": "IDOR", "url": "http://t/api/user?id=1", "parameter": "id",
+                "evidence": "身份 A 读到身份 B 的资源"}
 
 #: 造一个**前置永远无人满足**的动作：它必须被"缺证据"闸剪掉，不得出现在任何路径里
 BROKEN_CAP = Capability(id="chain:broken_no_evidence", kind="chain",
@@ -224,8 +229,10 @@ async def test_legacy_executors_and_dispatch_map_unchanged(monkeypatch):
     # 而 `parse_chain_paths` 的 `goal` 只取末步，故"每个 key 都必须是某个
     # goal"这条断言对中间步不成立（旧口径过窄，会把合法中间步执行器判成假旋钮）。
     # 正确口径：每个 key 必须是**某条路径上的步**（末步或中间步都算）。
+    # 夹具必须覆盖**所有**已登记执行器的起点 finding，否则"某条路径规划不出来"
+    # 会被误判成假旋钮（2026-11-07 新增 identity_binding 时实测红过一次）。
     paths = list(parse_chain_paths(
-        capabilities=[], findings=[SSRF_FINDING, UPLOAD_FINDING]))
+        capabilities=[], findings=[SSRF_FINDING, UPLOAD_FINDING, IDOR_FINDING]))
     goals = {p["goal"] for p in paths}
     on_path = set()
     for p in paths:

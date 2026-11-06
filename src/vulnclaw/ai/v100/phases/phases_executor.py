@@ -1961,6 +1961,11 @@ _CHAIN_EXECUTORS: Dict[str, str] = {
     "chain:ssrf_internal_access": "_chain_ssrf",
     # 上传依赖路径末步：产物被服务端解析执行（影响：access:webshell）
     "chain:upload_exec_impact": "_chain_upload",
+    # 2026-11-07（阶段④ 第 5 条链）：跨身份绑定验证。
+    # 为什么必须同时登记执行器：只加 Capability 不加这里 ⇒ `_run_chain_router`
+    # 查到 `method_name` 为空直接跳过 ⇒ 该能力永远不执行 = 死链
+    # （这正是本项目「注册 ≠ 接线」的历史缺陷族）。
+    "chain:identity_binding_check": "_chain_identity_binding",
 }
 
 
@@ -2348,6 +2353,92 @@ async def _chain_ssrf(self, finding: Dict) -> int:
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[ChainRouter] SSRF 探测 {addr} 失败: {exc}")
     return chained
+
+
+async def _chain_identity_binding(self, finding: Dict) -> int:
+    """越权候选 → 以**双身份基线**复测身份-资源绑定（正/对照双向结论）。
+
+    2026-11-07（阶段④ 第 5 条链，留出集驱动）。
+
+    为什么单独一条链：`holdout_tasks.yaml` 的 astra-holdout-03/04 要求
+      『以两个不同用户身份建立合法访问基线后，检验重置凭据与用户身份之间的
+        绑定是否可被绕过』，且 04 是**对照面**（绑定有效时也要给出对照证据）。
+      此前能力图只有 SSRF/上传两条路径 ⇒ 这类任务没有任何可执行动作。
+
+    纪律（与 `_chain_ssrf` / `_chain_upload` 同一条）：
+      · **不另造判据** —— 委托 `core.idor_four_leg.evaluate_four_legs`；
+      · 四腿不齐 / 缺第二身份 / 缺资源归属 ⇒ **不产出 finding，如实记前提不足**
+        （绝不"没测到就当安全"）；
+      · 只有 `reportable=True`（四腿齐备且各自成立）才产出 finding；
+      · 严重性按**已证明的命题**赋值，不由链名继承。
+
+    返回：本步成立的 finding 数（0/1）。0 不是"失败"，是"前提不足或绑定有效"。
+    """
+    from vulnclaw.core.idor_four_leg import evaluate_four_legs
+
+    url = str(finding.get("url", "") or "")
+    param = str(finding.get("parameter", "") or "")
+    if not url or not param:
+        return 0
+
+    # 四腿观测必须由**调用方/执行链**真实采集并挂在 finding 上；本执行器
+    # **绝不凭空造腿**（那会让 reportable 恒真 = 全仓最典型的假阳性来源）。
+    legs_raw = finding.get("idor_legs")
+    if not isinstance(legs_raw, (list, tuple)) or not legs_raw:
+        logger.info(
+            "   🔗 [ChainRouter] identity_binding: 缺四腿观测（双身份/资源归属未建立）"
+            " ⇒ 如实记前提不足，不产出结论")
+        try:
+            ledger_emit("skipped", task_id=None, engine="chain_router",
+                        target=url, param=param, source="phases_executor",
+                        detail={"reason": "precondition_insufficient",
+                                "kind": "identity_binding",
+                                "missing": "idor_legs"})
+        except Exception:  # noqa: BLE001 - 记账不得阻断链路由
+            audit_suppressed()
+        return 0
+
+    try:
+        verdict = evaluate_four_legs(legs_raw)
+    except Exception as exc:  # noqa: BLE001 - 判据异常 ⇒ 未证，绝不当成功
+        logger.warning(f"[ChainRouter] identity_binding 判据异常（记未证）: {exc}")
+        return 0
+
+    if not bool(getattr(verdict, "reportable", False)):
+        missing = list(getattr(verdict, "missing_legs", []) or [])
+        logger.info(
+            "   🔗 [ChainRouter] identity_binding: 四腿未齐备（%s）⇒ 只记候选不报 finding",
+            "/".join(missing) or "unknown",
+        )
+        try:
+            ledger_emit("skipped", task_id=None, engine="chain_router",
+                        target=url, param=param, source="phases_executor",
+                        detail={"reason": "four_legs_incomplete",
+                                "kind": "identity_binding",
+                                "missing": "/".join(missing)[:120]})
+        except Exception:  # noqa: BLE001
+            audit_suppressed()
+        return 0
+
+    # 四腿齐备且各自成立 ⇒ 绑定可被绕过（影响面：越权读/写）
+    _f = {
+        "url": url,
+        "parameter": param,
+        "type": "越权访问（跨身份绑定绕过）",
+        "severity": "High",
+        "confidence": "high",
+        "evidence": str(finding.get("evidence") or "")[:500],
+        "source": "chain_router",
+        "chain_capability": "chain:identity_binding_check",
+        "idor_verdict": (verdict.to_dict() if hasattr(verdict, "to_dict") else {}),
+    }
+    try:
+        self._add_finding(_f)
+    except Exception as exc:  # noqa: BLE001 - 入账失败不得阻断链路由
+        logger.debug(f"[ChainRouter] identity_binding 入账失败: {exc}")
+        return 0
+    logger.info(f"   🔗 [ChainRouter] identity_binding 确认越权绑定绕过: {url} ({param})")
+    return 1
 
 
 async def _chain_upload(self, finding: Dict) -> int:
@@ -3796,4 +3887,4 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 engine.max_payloads = _orig_max_payloads
             except Exception:  # noqa: BLE001
                 pass
-__all__ = ['_cache_normal_response', '_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_artifact_scan', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_react_fallback_params', '_merge_react_findings', '_run_chain_router', '_chain_ssrf_reach', '_chain_ssrf', '_chain_upload', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed', '_mark_budget_exhausted', '_sweep_budget_exhausted_tasks']
+__all__ = ['_cache_normal_response', '_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_artifact_scan', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_react_fallback_params', '_merge_react_findings', '_run_chain_router', '_chain_ssrf_reach', '_chain_ssrf', '_chain_upload', '_chain_identity_binding', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed', '_mark_budget_exhausted', '_sweep_budget_exhausted_tasks']
