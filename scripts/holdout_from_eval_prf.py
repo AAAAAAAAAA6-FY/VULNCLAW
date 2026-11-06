@@ -87,13 +87,22 @@ def build_payload(tasks: List[Dict[str, str]], hits: List[str], lab_num: str = "
         # 命中判定：命中列表里的路径包含该端点路径（去掉 query）
         hit = next((h for h in hits if h.split("?")[0].rstrip("/") == ep.rstrip("/")), "")
         if hit:
+            # 从命中 URL 的 query 里取**真实参数名**（这是 eval_prf 客观产出的东西，
+            # 不是生成的证据）。没有 query ⇒ 该端点无参，param 留空。
+            _q = hit.split("?", 1)[1] if "?" in hit else ""
+            _param = _q.split("=", 1)[0] if "=" in _q else ""
             out_tasks[t["task_id"]] = {
                 "status": "completed",
                 "probe_sent": True,
                 "probes": [{"url": t["target"] + hit, "method": "GET", "status": 200}],
-                # ⚠️ 刻意留空 findings/evidence：本脚本不伪造证据。
-                # 评测器会据此判 no_differential_evidence —— 那是**正确**的判定。
-                "findings": [],
+                # ⚠️ 刻意**不生成** evidence 文本（不伪造差分）。
+                # 但 param 是命中 URL 里客观存在的（有就填，没有就空），
+                # findings 的 param 字段同理 —— 这是搬运事实，不是造证据。
+                "findings": ([{"url": t["target"] + hit, "type": "", "evidence": "",
+                               "param": _param}] if _param else []),
+                # 身份上下文：eval_prf 的引擎线**不产出**双身份基线 ⇒ 如实留 False；
+                # order 判 identity_missing，而不是假装建立过身份。
+                "identity_established": False,
             }
         else:
             out_tasks[t["task_id"]] = {"status": "not_run", "probe_sent": False, "budget_used": 0}
