@@ -124,3 +124,50 @@ def test_summary_handles_empty_without_zero_division():
     s = summarize_autonomy([], tier=SchedulingTier.HYBRID)
     assert s["total_tasks"] == 0
     assert s["llm_ratio"] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# 真实任务形态下的三组对照（2026-11-07 收尾）
+# ---------------------------------------------------------------------------
+# 用「一次真实扫描会产生的一批任务形态」跑三档，验证分级原则在**混合任务集**上成立：
+#   · deterministic 档必须 llm_ratio=0（基线纯净）
+#   · llm/hybrid 档只把高价值任务交给 LLM（低成本明确任务仍走确定性）
+
+
+REALISTIC_TASKS = [
+    {"type": "engine_check", "engine": "sqli"},
+    {"type": "engine_check", "engine": "xss"},
+    {"type": "global_scan"},
+    {"type": "cve_scan"},
+    {"type": "engine_bundle", "engines": ["sqli", "cmdi"]},
+    {"type": "chain"},
+    {"type": "engine_check", "engine": "business_logic"},
+]
+
+
+def test_realistic_task_set_baseline_is_pure():
+    """基线组必须 llm_ratio=0.00 —— 三组对照的干净性靠这条守。"""
+    rows = [classify_task_autonomy(t, tier=SchedulingTier.DETERMINISTIC)
+            for t in REALISTIC_TASKS]
+    s = summarize_autonomy(rows, tier=SchedulingTier.DETERMINISTIC)
+    assert s["total_tasks"] == 7
+    assert s["llm_eligible"] == 0
+    assert s["llm_ratio"] == 0.0
+
+
+def test_realistic_task_set_only_high_value_goes_to_llm():
+    """LLM 档只接高价值任务：7 个里恰好 2 个（chain + business_logic）。
+
+    这个比例是**分级原则的直接体现**：低成本明确任务（engine_check/global_scan/
+    cve_scan/engine_bundle）仍走确定性，不做无谓的模型消耗。
+    """
+    rows = [classify_task_autonomy(t, tier=SchedulingTier.LLM)
+            for t in REALISTIC_TASKS]
+    s = summarize_autonomy(rows, tier=SchedulingTier.LLM)
+    assert s["llm_eligible"] == 2, f"实测 {s}"
+    assert s["deterministic_only"] == 5
+    assert s["llm_ratio"] == pytest.approx(2 / 7, rel=1e-3)
+    # 被交给 LLM 的必须是这两类，不是别的
+    _llm = [t for t, d in zip(REALISTIC_TASKS, rows) if d["llm_eligible"]]
+    assert {x["type"] for x in _llm} == {"chain", "engine_check"}
+    assert any(x.get("engine") == "business_logic" for x in _llm)
