@@ -1940,6 +1940,33 @@ async def _run_idor_single_side_line(self, im, *, oracle_factory) -> int:
                             target_state_before=str(
                                 f.get("target_state_before") or ""),
                         )
+                        # 2026-11-07（闭环端到端打穿后的生产侧收口）：
+                        # 上一轮只修了"实验驱动侧"能跑通，但**生产路径**仍会失败：
+                        #   · 缺 `expected_identity_by_obligation` ⇒ 多身份族必然
+                        #     CONTEXT_MISMATCH（四腿是三个不同身份做的）；
+                        #   · `typed_arguments` 缺 `legs` ⇒ 动作拿不到观测。
+                        # 两处都在这里补齐 —— 声明口径与
+                        # `phases_taskgen:1747` 那段（_sh("identity:%s")）**完全一致**，
+                        # 不另立第二套算法。
+                        # ⚠️ `_sh` 是 `_four_leg_adjudicate` 内部导入的名字，
+                        # 不在本函数作用域 —— 必须在这里**同样局部导入**，
+                        # 且口径与 observations_from_idor_legs 逐字一致
+                        # （`_sha256("identity:" + identity)`）。
+                        from vulnclaw.core.chain_proof import _sha256_text as _sh_tg
+                        _by_leg_tg = {str(getattr(_lg, "leg", "") or ""): _lg
+                                      for _lg in (_legs or ())}
+                        _expected_tg = {}
+                        for _leg_n, _ob_n in (
+                            ("anon_read", "anon_read_private"),
+                            ("low_write_own", "low_write_own_rejected"),
+                            ("high_write_own", "high_write_own_allowed"),
+                            ("low_write_high", "low_write_high_rejected"),
+                        ):
+                            _lg_tg = _by_leg_tg.get(_leg_n)
+                            _ident_tg = (str(getattr(_lg_tg, "identity", "") or "")
+                                         if _lg_tg is not None else "")
+                            if _ident_tg:
+                                _expected_tg[_ob_n] = _sh_tg("identity:%s" % _ident_tg)
                         _cand = CandidateExperiment(
                             family="idor",
                             claim="匿名/低权身份可越界访问非其拥有的对象，"
@@ -1952,7 +1979,19 @@ async def _run_idor_single_side_line(self, im, *, oracle_factory) -> int:
                             target=str(f.get("url") or ""),
                             action_ref="idor_four_leg_probe",
                             bundle_id=f"taskgen-idor:{_rid}",
+                            typed_arguments={
+                                "base_url": str(f.get("url") or ""),
+                                "resource_path": str(f.get("url") or ""),
+                                "session_anon": "anon",
+                                "session_low": str(getattr(im, "identity_a", "") or ""),
+                                "session_high": str(getattr(im, "identity_b", "") or ""),
+                                "payload_marker": "taskgen",
+                                # legs 走 dict 形态（fn 内部会转 LegObservation）
+                                "legs": [lg.to_dict() if hasattr(lg, "to_dict") else lg
+                                         for lg in (_legs or ())],
+                            },
                             observations=_obs,
+                            expected_identity_by_obligation=_expected_tg,
                             action_fn=None,
                             origin="taskgen.idor_single_side",
                         )

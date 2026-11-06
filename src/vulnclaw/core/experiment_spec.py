@@ -397,14 +397,21 @@ _TYPE_CHECKS: Dict[str, Tuple[type, ...]] = {
 def _args_rejects(spec_args: Mapping[str, Any],
                   schema: Mapping[str, str]) -> List[str]:
     out: List[str] = []
+    # 2026-11-07：schema 键名带 `?` 后缀 ⇒ **可选参数**（不传不算缺失）。
+    # 为什么需要：给 `idor_four_leg_probe` 补 `legs` 时，既有调用方（含多个守卫用例）
+    # 都不传它 ⇒ 全被 `missing_argument:legs` 拒绝（实测 6 个既有守卫当场红）。
+    # 但 `legs` 在语义上**天然可选**：没有腿观测时 fn 会如实记 precondition_insufficient。
+    # ⚠️ 既有 schema（不带 `?`）语义**逐字不变** —— 这条只新增能力，不放松任何老校验。
     for k in schema:
-        if k not in spec_args:
-            out.append(f"missing_argument:{k}")
+        _req = not str(k).endswith("?")
+        _base = str(k).rstrip("?")
+        if _req and _base not in spec_args:
+            out.append(f"missing_argument:{_base}")
     for k, v in spec_args.items():
-        if k not in schema:
+        if k not in schema and (k + "?") not in schema:
             out.append(f"unexpected_argument:{k}")
             continue
-        want = schema[k]
+        want = schema.get(k) or schema.get(k + "?", "")
         pytypes = _TYPE_CHECKS.get(want)
         if pytypes is None:
             out.append(f"unknown_type:{k}:{want}")
