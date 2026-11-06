@@ -171,3 +171,52 @@ def test_realistic_task_set_only_high_value_goes_to_llm():
     _llm = [t for t, d in zip(REALISTIC_TASKS, rows) if d["llm_eligible"]]
     assert {x["type"] for x in _llm} == {"chain", "engine_check"}
     assert any(x.get("engine") == "business_logic" for x in _llm)
+
+
+# ---------------------------------------------------------------------------
+# 接线验证（2026-11-07）：阶段⑤ 从"只有定义"到"真的接进调度链路"
+# ---------------------------------------------------------------------------
+# 上一批提交只交付了判定函数，全仓**零消费者、无开关** ⇒ 阶段⑤ 只有壳。
+# 本批补 `SCHEDULING_TIER` 开关 + 执行器观测 + 报告统计，三条断言钉住接线。
+
+
+def test_settings_expose_scheduling_tier():
+    """开关必须存在且有默认值（缺配置 ⇒ 阶段⑤ 等于没做）。"""
+    from vulnclaw.core.settings import settings
+
+    assert hasattr(settings, "scheduling_tier")
+    assert hasattr(settings, "scheduling_tier_report")
+    # 默认必须是确定性（路线图 §5：没有对照数据的开闸 = 拿误报率换噱头）
+    assert str(settings.scheduling_tier).strip().lower() == "deterministic"
+
+
+def test_executor_records_autonomy_decision():
+    """派发点必须真的调用判定（不是只加了函数没人调）。"""
+    import inspect
+    from vulnclaw.ai.v100.phases import phases_executor as pe
+
+    src = inspect.getsource(pe._execute_task)
+    assert "classify_task_autonomy" in src, "_execute_task 未接判定 ⇒ 观测永远为空"
+    assert "_autonomy_decisions" in src, "判定结果未落实例 ⇒ 报告拿不到分母"
+
+
+def test_report_emits_scheduling_summary():
+    """报告必须产出三组对照可用的分母。"""
+    import inspect
+    from vulnclaw.ai.v100.phases import phases_report as pr
+
+    src = inspect.getsource(pr)
+    assert "summarize_autonomy" in src, "报告未接统计 ⇒ 三组对照缺分母"
+    assert "scheduling_autonomy" in src, "报告未写字段"
+
+
+def test_deterministic_default_keeps_baseline_pure():
+    """默认档下 llm_ratio 必须为 0（基线纯净，否则对照组被污染）。"""
+    from vulnclaw.core.settings import settings
+
+    tier = str(settings.scheduling_tier)
+    rows = [classify_task_autonomy(t, tier=tier) for t in (
+        {"type": "chain"}, {"type": "engine_check"}, {"type": "global_scan"})]
+    s = summarize_autonomy(rows, tier=tier)
+    assert s["llm_eligible"] == 0, f"默认档下不该有任何任务标记为 LLM 可接管，实测 {s}"
+    assert s["llm_ratio"] == 0.0

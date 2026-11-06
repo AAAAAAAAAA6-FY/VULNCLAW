@@ -1254,6 +1254,25 @@ async def _generate_report(self) -> Dict:
             except Exception as _conf_exc:  # noqa: BLE001 - 分轨统计不得影响报告落盘
                 logger.debug(f"已确认分轨统计失败（忽略）: {_conf_exc}")
             report["verified_findings"] = len(_post)
+            # 2026-11-07（阶段⑤）：调度权分级的**分母**写进报告。
+            # 路线图 §5：『成功率、无效尝试数、请求量、模型成本和耗时共同评估，
+            #   防止靠无限试探获得表面提升』—— 没有分母就没有这个口径。
+            # 注意：本字段只反映**判定结果**，不代表任务真的交给了 LLM
+            # （默认 deterministic 档下 llm_eligible 恒为 0）。
+            try:
+                from vulnclaw.ai.v100.scheduling_autonomy import (
+                    summarize_autonomy,
+                )
+                from vulnclaw.core.settings import settings as _sched_settings
+                # ⚠️ 直接属性访问，**不用 getattr 兜底** —— 本项目棘轮守卫
+                # （TestNoNewGetattrSettingsFallback）明令禁止新增
+                # `getattr(settings, "x", 默认)`：那会把"字段漏声明"变成静默默认值失效。
+                if bool(_sched_settings.scheduling_tier_report):
+                    report["scheduling_autonomy"] = summarize_autonomy(
+                        getattr(self, "_autonomy_decisions", []) or [],
+                        tier=str(_sched_settings.scheduling_tier or ""))
+            except Exception as _sa_exc:  # noqa: BLE001 - 统计失败不得影响落盘
+                logger.debug(f"scheduling_autonomy 统计失败（忽略）: {_sa_exc}")
             # 2026-11-07（阶段④ 收口）：把**双身份基线是否建立**如实写进报告。
             # 为什么必须落报告：`eval_holdout` 的 cross_role_access 族判据读
             # `identity_established`，而此前该字段**全仓零产出** ⇒ 跨角色任务

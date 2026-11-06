@@ -377,12 +377,31 @@ class Settings(BaseSettings):
     react_dive_max_params: int = Field(3, alias="REACT_DIVE_MAX_PARAMS")  # 每轮最多深挖参数数
     react_dive_max_iterations: int = Field(5, alias="REACT_DIVE_MAX_ITERATIONS")  # 每参数 ReAct 轮数
     react_dive_budget: float = Field(150.0, alias="REACT_DIVE_BUDGET")  # 每参数总预算（秒）
+    # ========== ASTRA①-2: Agent 决策漏斗追踪（2026-11-06） ==========
+    # 加性观测开关：开启后 orchestrator 在 ReAct 深挖阶段按漏斗级
+    # （candidates/gated/agents/reports/merged）计数并落账日志，
+    # 供 scripts/react_funnel_audit.py 静态审计（docs/reports/AGENT_FUNNEL.md）。
+    # 纯计数，不改变任何行为；默认开。
+    react_funnel_trace: bool = Field(True, alias="REACT_FUNNEL_TRACE")
+    # ========== ASTRA③: 参数权限上下文（ParamContext 接线开关） ==========
+    # docs/design/ASTRA_NEXT_PHASE_ROADMAP.md 阶段③。默认关闭=任务结构与历史
+    # 逐字一致；开启后 param_mining/engine_bundle 任务附带 param_context
+    # （ParamContext.to_dict：端点+方法+位置+五分档+身份/归属/业务状态），
+    # 执行层据此做负例闸（错误页/公开资源/缓存壳不确认）与"新增且验证有效"计分。
+    param_context_enabled: bool = Field(False, alias="PARAM_CONTEXT_ENABLED")
     # ========== T09: 通用 ReAct 工具循环 MVP（走 tool_registry 治理链路） ==========
     # 与 enable_react_dive（扫描深挖 agent）不同：本开关控制通用 think→act→observe 循环，
     # 工具经 CLITool→tool_registry.run_tool 治理执行。默认关闭 = 零行为变更。
     react_tool_loop: bool = Field(False, alias="REACT_TOOL_LOOP")
     react_tool_loop_max_steps: int = Field(6, alias="REACT_TOOL_LOOP_MAX_STEPS")  # 每轮循环硬上限（防 runaway）
     react_tool_loop_max_context_chars: int = Field(4000, alias="REACT_TOOL_LOOP_MAX_CONTEXT_CHARS")  # 上下文长度保护（防爆 token）
+    # ========== ASTRA: 证据驱动实验闭环（ExperimentSpec 协议 + 实验循环） ==========
+    # docs/design/ASTRA_NEXT_PHASE_ROADMAP.md 阶段②。默认关闭=零行为变更；
+    # 开启后 taskgen/executor 把假设转入 ExperimentSpec 受控实验（动作/裁决/反证三注册表，
+    # 观测登记仓 raw/derived 分级，台账 core/hypothesis 持久化）。
+    experiment_protocol_enabled: bool = Field(False, alias="EXPERIMENT_PROTOCOL_ENABLED")
+    experiment_max_specs_per_scan: int = Field(12, alias="EXPERIMENT_MAX_SPECS_PER_SCAN")  # 单扫描实验预算上限（调度层硬边界）
+    experiment_fingerprint_dedupe: bool = Field(True, alias="EXPERIMENT_FINGERPRINT_DEDUPE")  # 同指纹实验不重复执行（重复试探守卫）
     # ========== P2: AgentCoordinator 多智能体协调器（strix 式 agent 树，Tier-1 确定性引擎） ==========
     agent_coordinator_enabled: bool = Field(True, alias="AGENT_COORDINATOR_ENABLED")  # 默认开：与 enable_agent_roles 协同深挖（预算软截止保护）
     # ========== DualAgent 双智能体并行（广度=主链路 scan 与 深度=AgentCoordinator 同时执行） ==========
@@ -1675,6 +1694,23 @@ class Settings(BaseSettings):
     # 真执行产出的观测仍须经 `core/chain_proof` 裁决：**只有 proven 才入报告**，
     # inconclusive/disproven 一律走待复核台账 —— 执行过 ≠ 证明成立。
     chain_planner_allow_real: bool = Field(False, alias="CHAIN_PLANNER_ALLOW_REAL")
+    # ------------------------------------------------------------------
+    # 阶段⑤ 调度权分级（ASTRA_NEXT_PHASE_ROADMAP.md §5）
+    # ------------------------------------------------------------------
+    # 三组对照的档位唯一开关。**默认 deterministic** ⇒ 行为与接线前逐字一致
+    # （所有任务仍由确定性流程完成，`classify_task_autonomy` 只做判定、不改派发）。
+    #
+    # ⚠️ 为什么默认不开 llm / hybrid（路线图 §5 原话）：
+    #   『只有在留出集和代表性任务上稳定获益，才扩大主导范围。』
+    #   没有对照数据的开闸 = 拿误报率换噱头。
+    #   本会话实测基线（引擎线，无 LLM 参与）：confirmed=1 / FP=2 / missed=2，
+    #   还远未证明「LLM 主导能带来 +20% 新增确认」。
+    #
+    # 合法值：deterministic（默认）/ llm / hybrid。非法值按 deterministic 处理
+    # （fail-closed 到"少用模型"，不静默走 LLM）。
+    scheduling_tier: str = Field("deterministic", alias="SCHEDULING_TIER")
+    #: 档位判定结果是否写进报告（三组对照需要分母；默认 True，零行为变更）
+    scheduling_tier_report: bool = Field(True, alias="SCHEDULING_TIER_REPORT")
     # 2026-10-28：假设台账（core/hypothesis.py，"福尔摩斯"推理层）接线开关。
     # **默认 False** ⇒ IDOR 四腿判定仍以 `idor_four_leg.evaluate_four_legs` 为唯一权威，
     # 行为与接线前逐字一致。打开后只是在四腿结论上**附加**一份可重放的假设评估
@@ -1882,7 +1918,8 @@ class Settings(BaseSettings):
     backpressure_poll_interval_s: float = Field(0.05, alias="BACKPRESSURE_POLL_INTERVAL_S")
     verify_max_concurrent_ai: int = Field(80, alias="VERIFY_MAX_CONCURRENT_AI")
     verify_max_low_info_ai: int = Field(30, alias="VERIFY_MAX_LOW_INFO_AI")
-    verify_cross_timeout_s: float = Field(20.0, alias="VERIFY_CROSS_TIMEOUT_S")
+    verify_cross_timeout_s: float = Field(60.0, alias="VERIFY_CROSS_TIMEOUT_S")  # 2026-11-05：20s 闸掐死 2048 放大重试（glm 思考耗尽三连根因），单票含 400 截断调用 + 2048 重试两次串行 HTTP 需 35-70s ⇒ 60s
+    verify_cross_max_tokens: int = Field(2048, alias="VERIFY_CROSS_MAX_TOKENS")  # 2026-11-05：400 对推理模型必截断（core.py:430-452 docstring 实测思考长度随机），2048 = core.py:1035 _reasoning_retry_cap 实测稳定档
     recon_template_timeout_s: int = Field(120, alias="RECON_TEMPLATE_TIMEOUT_S")
     recon_enum_timeout_s: int = Field(180, alias="RECON_ENUM_TIMEOUT_S")
     recon_ffuf_concurrency: int = Field(20, alias="RECON_FFUF_CONCURRENCY")

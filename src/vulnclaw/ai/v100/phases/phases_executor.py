@@ -1083,6 +1083,30 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
         return None
 async def _execute_task(self, task: Dict) -> Optional[Dict]:
     task_type = task.get("type", "engine_check")
+    # ------------------------------------------------------------------
+    # 阶段⑤（2026-11-07）：调度权分级**观测**（零行为变更）。
+    # ------------------------------------------------------------------
+    # 为什么先只做观测：路线图 §5 要求『只有在留出集和代表性任务上稳定获益，
+    # 才扩大主导范围』。当前默认 `SCHEDULING_TIER=deterministic` ⇒ 所有任务
+    # 仍由确定性流程完成；这里只**记录判定结果**，攒三组对照的分母。
+    # 真正的「把任务交给 LLM」需要模型侧产出 ExperimentSpec 并过执行器注册，
+    # 属于后续阶段，不在本开关的语义内（本开关不改变谁执行）。
+    try:
+        from vulnclaw.ai.v100.scheduling_autonomy import (
+            SchedulingTier,
+            classify_task_autonomy,
+        )
+        from vulnclaw.core.settings import settings as _sa_settings
+        # ⚠️ 直接属性访问（棘轮守卫禁止新增 `getattr(settings, "x", 默认)`）
+        _decision = classify_task_autonomy(
+            task, tier=str(_sa_settings.scheduling_tier or "deterministic"))
+        _bucket = getattr(self, "_autonomy_decisions", None)
+        if _bucket is None:
+            _bucket = []
+            self._autonomy_decisions = _bucket
+        _bucket.append(_decision)
+    except Exception:  # noqa: BLE001 - 观测失败绝不阻断派发
+        audit_suppressed()
     if task_type == "global_scan":
         return await self._execute_global_scan(task)
     elif task_type == "artifact_scan":
