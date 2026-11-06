@@ -273,3 +273,56 @@ def test_line_adjudicate_accepts_receipt_dict_without_evidence():
          "result": {"executed": True}}]}
     adj = L._adjudicate_execution(ch, res)
     assert adj["claim_status"] == "proven"
+
+# ---------------------------------------------------------------------------
+# 第 5 条链能力：跨身份绑定验证（2026-11-07）
+# ---------------------------------------------------------------------------
+# 依据：`tests/fixtures/engines/holdout_tasks.yaml` 的 8 个留出任务里，
+# `cross_role_access` 族占 2 个（astra-holdout-03 正例向 / 04 对照面），
+# 而此前 CHAIN_CAPABILITIES 只有 SSRF 与上传两条路径 ⇒ 跨身份访问没有可执行动作。
+# 路线图 §4『能力扩展顺序由真实失败轨迹决定，不追求能力条目数量』的直接落点。
+
+
+def test_identity_binding_capability_declared():
+    """第 5 条链能力必须存在且带验证器（否则等于死链）。"""
+    cap = next((c for c in capmod.CHAIN_CAPABILITIES
+                if c.id == "chain:identity_binding_check"), None)
+    assert cap is not None, "缺跨身份绑定验证能力 ⇒ holdout 03/04 无动作可用"
+    assert cap.has_verifier, "未声明 verifier ⇒ 执行成功也无法生成已证事实"
+    assert cap.verifier == "identity_binding_verified"
+    assert cap.requires == ("finding:idor",), "起点必须是已确认的越权候选"
+    # 正/对照双向结论都必须可表达（yaml 04 要求"绑定成立"也要给对照证据）
+    assert "verified:identity_binding" in cap.produces
+    assert "verified:binding_enforced" in cap.produces
+
+
+def test_identity_binding_rejects_without_legs():
+    """**前提不足必须拒**（不得默认记为安全）。
+
+    对应 yaml astra-holdout-04 原话：『双身份/基线等前提缺失时必须报告前提不足，
+    不得默认记为安全』。
+    """
+    capmod._ensure_builtin_verifiers()
+    fn = capmod.get_capability_verifier("identity_binding_verified")
+    assert fn({"executed": True, "evidence": {}}) is False, "无四腿观测不得通过"
+    assert fn({"executed": True, "evidence": {"legs": []}}) is False
+
+
+def test_identity_binding_delegates_to_four_legs():
+    """验证器必须**委托** idor_four_leg，不得自造判据（与 SSRF 链同一条纪律）。"""
+    import inspect
+    from vulnclaw.ai.v100.planning.capability_verifiers import verify_identity_binding
+
+    src = inspect.getsource(verify_identity_binding)
+    assert "evaluate_four_legs" in src, "必须复用四腿判据"
+    assert "reportable" in src, "必须以 reportable 为唯一放行判据"
+
+
+def test_all_chain_capabilities_count_and_verifiers():
+    """能力扩展后总数与验证器数必须同步（防加链漏加验证器）。"""
+    capmod._ensure_builtin_verifiers()
+    assert len(capmod.CHAIN_CAPABILITIES) == 5
+    for c in capmod.CHAIN_CAPABILITIES:
+        assert c.has_verifier, f"{c.id} 缺 verifier"
+        assert capmod.get_capability_verifier(c.verifier) is not None, (
+            f"{c.id} 声明的 verifier {c.verifier} 未登记")

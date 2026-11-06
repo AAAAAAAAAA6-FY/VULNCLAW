@@ -158,12 +158,55 @@ def verify_webshell_executed(observation: Dict[str, Any]) -> bool:
         return False
 
 
+def verify_identity_binding(observation: Dict[str, Any]) -> bool:
+    """`chain:identity_binding_check` —— 身份与资源的绑定是否可被绕过 / 是否成立。
+
+    **委托** `core/idor_four_leg.evaluate_four_legs` 的四腿判据（不另造判据）：
+      ① 双身份基线各自合法可访问
+      ② 身份 A 能读到身份 B 的资源（越权读取）
+      ③ 绑定校验缺失（无 owner 校验）
+      ④ 影响可复现（同一请求可重放）
+
+    本验证器主张的是"绑定**已被检验**"这一事实：
+      · 四腿齐备且成立 ⇒ 绕过成立（产出 verified:identity_binding）
+      · 四腿齐备但绑定有效 ⇒ 对照答案（产出 verified:binding_enforced）
+      · 前提不足（缺身份/缺资源归属）⇒ **不通过**，原因写进 missing_legs。
+    为什么后者也算"不通过"：路线图/留出集要求"不得默认记为安全"，
+      "没测出来"与"测出来安全"是两件事，前者不能冒充后者。
+    """
+    obs = observation if isinstance(observation, dict) else {}
+    ev = obs.get("evidence") if isinstance(obs.get("evidence"), dict) else {}
+    try:
+        from vulnclaw.core.idor_four_leg import LegObservation, evaluate_four_legs
+
+        _legs_raw = ev.get("legs")
+        if not isinstance(_legs_raw, (list, tuple)) or not _legs_raw:
+            # 没有四条腿的观测 ⇒ 无从判定（前提不足，拒绝）
+            return False
+        legs = []
+        for item in _legs_raw:
+            if isinstance(item, LegObservation):
+                legs.append(item)
+            elif isinstance(item, dict):
+                legs.append(LegObservation(**{
+                    k: item.get(k) for k in getattr(LegObservation, "__dataclass_fields__", {})
+                    if k in item
+                }))
+        verdict = evaluate_four_legs(legs)
+        return bool(getattr(verdict, "reportable", False))
+    except Exception as exc:  # noqa: BLE001 - 判定失败=未证，不得当成功
+        logger.debug(f"[cap-verifier] identity_binding_verified 判定异常: {exc}")
+        audit_suppressed()
+        return False
+
+
 #: 内置验证器名 → 实现（注册表初始集）
 BUILTIN_VERIFIERS: Dict[str, Any] = {
     "oob_callback_observed": verify_oob_callback_observed,
     "internal_service_response": verify_internal_service_response,
     "artifact_retrievable": verify_artifact_retrievable,
     "webshell_executed": verify_webshell_executed,
+    "identity_binding_verified": verify_identity_binding,
 }
 
 

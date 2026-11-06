@@ -451,6 +451,34 @@ CHAIN_CAPABILITIES: Tuple[Capability, ...] = (
         verifier="webshell_executed", effect_scope="write",
         budget_s=60.0, inputs=("target_url", "artifact_url"),
     ),
+    # ------------------------------------------------------------------
+    # 2026-11-07（阶段④ 第 5 条链）：跨身份绑定验证。
+    # ------------------------------------------------------------------
+    # 为什么补这一条：`tests/fixtures/engines/holdout_tasks.yaml` 的
+    # 8 个留出任务里，`cross_role_access` 族占 2 个（astra-holdout-03/04，
+    # 且 04 是**对照面** —— 要求"绑定成立时也必须给出对照证据"）。
+    # 而此前 CHAIN_CAPABILITIES 只有 SSRF 与上传两条路径，跨身份访问根本没有
+    # 可执行动作 ⇒ 路线图 §4『能力扩展顺序由真实失败轨迹决定』的直接落点。
+    #
+    # 依赖事实：需要一个已确认的越权候选（finding:idor）作为起点。
+    # 产出事实：`verified:identity_binding` 表示"绑定校验确实可被绕过"，
+    #   `verified:binding_enforced` 表示"绑定校验有效"（**对照面答案**）——
+    #   两者都是可核对结论，而不是"没测到就默认安全"。
+    #   （对应 yaml 里 04 的原话：若绑定校验有效，须给出"绑定成立"的对照证据；
+    #     双身份/基线等前提缺失时必须报告前提不足，不得默认记为安全。）
+    Capability(
+        id="chain:identity_binding_check", kind="chain",
+        requires=("finding:idor",),
+        produces=("verified:identity_binding", "verified:binding_enforced"),
+        source="chain_router",
+        note="越权候选 → 以双身份基线复测身份-资源绑定（正/对照双向结论）",
+        # 验证器**委托** `core/idor_four_leg.evaluate_four_legs`，只把
+        # reportable / missing_legs 压成结论 —— 与 SSRF/上传链同一条纪律：
+        # 不另造判据。
+        verifier="identity_binding_verified", effect_scope="read-only",
+        budget_s=60.0,
+        inputs=("target_url", "identity_a", "identity_b", "resource_ref"),
+    ),
 )
 
 
