@@ -1,0 +1,58 @@
+[
+  {
+    "engine": "sqli",
+    "type": "SQL注入-布尔盲注(数字骨架A/B)",
+    "severity": "High",
+    "url": "http://127.0.0.1:8091/waf_sqli?id=1",
+    "evidence": "A/B 数字骨架一致且数字令牌集不同（剥离 payload 反射后有差异），判定无特征布尔差异成立"
+  },
+  {
+    "engine": "sqli",
+    "type": "SQL注入-时间盲注(时间盲注-无注释)",
+    "severity": "High",
+    "url": "http://127.0.0.1:8091/time_blind?id=1",
+    "evidence": "确认延迟 2.0s (对比请求正常)"
+  },
+  {
+    "engine": "xss",
+    "type": "XSS-反射型(基础script标签)",
+    "severity": "High",
+    "url": "http://127.0.0.1:8091/input_xss?q=test",
+    "evidence": "[context=attr] text\" name=\"q\" value=\"<script>alert(1)</script>\"><button>go</button></body></html>"
+  },
+  {
+    "engine": "xss",
+    "type": "XSS-反射型(基础script标签(混淆))",
+    "severity": "High",
+    "url": "http://127.0.0.1:8091/double_encode?q=x",
+    "evidence": "[context=body] html><body><p>echo: <scRipt>ALeRT(1)</scRIPT></p></body></html>"
+  },
+  {
+    "engine": "ssrf",
+    "type": "SSRF(IPv6 localhost)",
+    "severity": "High",
+    "url": "http://127.0.0.1:8091/ssrf?url=http://x",
+    "evidence": "<pre>[fetch] <b>INTERNAL_SECRET_7f000001</b> len=18</pre>"
+  },
+  {
+    "engine": "jwt",
+    "type": "JWT漏洞",
+    "severity": "Critical",
+    "url": "http://127.0.0.1:8091/jwt",
+    "evidence": "发现 2 个问题: alg: none 算法混淆, 缺少过期时间"
+  },
+  {
+    "engine": "open_redirect",
+    "type": "开放重定向(协议相对-基础)",
+    "severity": "Medium",
+    "url": "http://127.0.0.1:8091/open_redirect?next=/",
+    "evidence": "Location 头包含恶意地址: /evil.com"
+  },
+  {
+    "engine": "xss",
+    "type": "XSS-反射型(基础script标签(混淆))",
+    "severity": "High",
+    "url": "http://127.0.0.1:8091/lfi_bypass?file=x",
+    "evidence": "[context=body] <pre>file: <scr<script>ipt>alert(1)</script></pre>"
+  }
+]
