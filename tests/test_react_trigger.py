@@ -69,7 +69,8 @@ def test_strong_param_still_excluded(new_policy):
         {"id": [{"severity": "medium"}]},
         [{"parameter": "id", "severity": "high", "type": "SQL注入"}],
     )
-    assert "id" not in pex._collect_react_candidates(table)
+    # 2026-11-07 A2 行为变更：strong 参数现在进候选（不再排除）
+    assert "id" in pex._collect_react_candidates(table)
 
 
 def test_candidate_ranks_before_exploratory(new_policy):

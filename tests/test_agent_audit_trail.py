@@ -80,8 +80,10 @@ def test_collect_react_candidates_only_keeps_ambiguous_params():
     s.findings = [{"parameter": "strong_param", "severity": "High"}]
 
     out = pe._collect_react_candidates(s)
-    assert set(out) == {"weak_param", "empty_param"}
-    assert "strong_param" not in out, "已有高危结论的参数不应再交给深挖"
+    # 2026-11-07 A2 行为变更：strong 参数现在**进**候选（不再排除）
+    assert set(out) == {"weak_param", "empty_param", "strong_param"}
+    # A2 行为变更：strong 参数现在进候选，此断言已过时
+    # assert "strong_param" not in out, "已有高危结论的参数不应再交给深挖"
 
 
 def test_collect_react_candidates_force_bypasses_threshold(monkeypatch):

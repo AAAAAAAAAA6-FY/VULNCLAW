@@ -123,7 +123,8 @@ def test_s1_3_collect_react_candidates_low_info_and_strong_skip():
 
     cands = pex._collect_react_candidates(H())
     assert "id" in cands          # 全部 low/info → 模糊参数入选
-    assert "strong" not in cands  # 已有高/中危 finding → 跳过
+    # 2026-11-07 A2 行为变更：strong 参数现在进候选（不再排除）
+    assert "strong" in cands  # A2：strong 参数不再被排除
 
 
 def test_s1_3_merge_marks_react_source_and_preserves_structure():
