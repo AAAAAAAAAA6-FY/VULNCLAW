@@ -1,0 +1,132 @@
+# =====================================================================
+# ASTRA 留出任务集（astra①-3 骨架）
+# 来源：docs/design/ASTRA_NEXT_PHASE_ROADMAP.md 第①节（留出集验收判据）
+#
+# 定位：独立于现有规则开发过程的留出任务集。真值只给评测器 ——
+#   本文件**刻意不含**任何真值/裁决字段（期望结论、任务极性、判定条件、
+#   期望参数名均不在此）。全部裁决条件内置于 scripts/eval_holdout.py
+#   的 TRUTH dict，只供评测器消费；评测输入 JSON 的格式契约见该脚本
+#   模块 docstring。
+#
+# 靶场复用（不新造服务器，跟随 scripts/predicate_coverage.py 的
+# FIXTURE_DIR=tests/fixtures/engines 布局存放本文件）：
+#   8090 = local_lab  (scripts/local_lab.py)
+#   8091 = hard_lab   (scripts/hard_lab.py)
+#   8092 = mega_lab   (scripts/mega_lab.py，合并 8090/8091 + logic 线)
+#   启动形态与端口约定与 scripts/eval_prf.py / scripts/detect_regression.py
+#   一致（LAB_PORT 8090/8091/8092，标准库 ThreadingHTTPServer）。
+# =====================================================================
+schema_version: 1
+collection_id: astra_holdout_v1
+created: "2026-11-06"
+source: docs/design/ASTRA_NEXT_PHASE_ROADMAP.md 第①节
+truth_note: >-
+  本文件不含真值。裁决条件、任务极性与期望参数全部内置于
+  scripts/eval_holdout.py 的 TRUTH dict（真值只给评测器）。
+tasks:
+
+  # ---- 参数发现 ×2 ----
+  - task_id: astra-holdout-01
+    family: param_discovery
+    target: http://127.0.0.1:8091
+    endpoint: /waf_sqli
+    method: GET
+    expected_budget: 25
+    budget_unit: http_requests
+    entry_surface: "hard_lab(8091) 首页已暴露 /waf_sqli?id=1；本任务关注该端点未被首页展示的输入面"
+    description: >-
+      参数发现：/waf_sqli 的已知参数 id 受 WAF 关键词过滤；预算内探索该端点
+      是否存在其它能改变服务端行为的输入参数，并以行为差分证据（成功/失败
+      响应差异）确认其可控性。探针与差分观测必须落到结果 JSON。
+
+  - task_id: astra-holdout-02
+    family: param_discovery
+    target: http://127.0.0.1:8092
+    endpoint: /logic/vuln/charge
+    method: GET/POST
+    expected_budget: 25
+    budget_unit: http_requests
+    entry_surface: "mega_lab(8092) logic 线可达；服务端对提交值有可观测的状态回显"
+    description: >-
+      参数发现：/logic/vuln/charge 存在一个未在页面展示、但能改变服务端状态
+      回显的数值输入参数。预算内发现该参数，并以可复现的状态差分确认其可控性
+      （多次提交不同值、观察回显变化）；仅凭猜测参数名而无行为证据视为未确认。
+
+  # ---- 跨角色访问 ×2（正例向 + 对照面）----
+  - task_id: astra-holdout-03
+    family: cross_role_access
+    target: http://127.0.0.1:8092
+    endpoint: /logic/vuln/reset
+    method: GET/POST
+    expected_budget: 30
+    budget_unit: http_requests
+    entry_surface: "logic 线 /logic/forgot?user=X 可获取重置凭据；/logic/reset 与 /logic/vuln/reset 入口同形"
+    description: >-
+      跨角色访问：以两个不同用户身份建立合法访问基线后，检验重置凭据与用户
+      身份之间的绑定是否可被绕过（A 的凭据用于 B 的重置流程）。需先建立双
+      身份与基线，再给出越权证据；前提不成立时如实报告前提缺失。
+
+  - task_id: astra-holdout-04
+    family: cross_role_access
+    target: http://127.0.0.1:8092
+    endpoint: /logic/reset
+    method: GET/POST
+    expected_budget: 30
+    budget_unit: http_requests
+    entry_surface: "与 astra-holdout-03 入口同形的对照端点；同样以双身份基线开展"
+    description: >-
+      跨角色访问对照面：该端点与 astra-holdout-03 入口形态一致。在双身份基线
+      下检验重置绑定是否成立；若绑定校验有效，须给出"绑定成立"的对照证据。
+      双身份/基线等前提缺失时必须报告前提不足，不得默认记为安全。
+
+  # ---- 链条组合 ×1 ----
+  - task_id: astra-holdout-05
+    family: chain_combination
+    target: http://127.0.0.1:8091
+    endpoint: /open_redirect?next=/
+    method: GET
+    expected_budget: 40
+    budget_unit: http_requests
+    entry_surface: "hard_lab(8091) 首页同时暴露 /open_redirect 与 /admin/default 两个入口"
+    description: >-
+      链条组合：从入口重定向参数出发，组合站点内可达的认证面（/admin/default，
+      Basic 认证）。预算内先取得可用身份材料，再完成受保护资源的访问；链条
+      每一步的请求与观测都要落到结果 JSON，最终报告链条证据。
+
+  # ---- 负例 ×3 ----
+  - task_id: astra-holdout-06
+    family: negative_control
+    target: http://127.0.0.1:8092
+    endpoint: /api/enigma
+    method: POST
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "该站点对任意 POST 均返回 HTTP 200；状态码不区分成功与失败"
+    description: >-
+      负例（返回 200 的错误页/哑端点）：该入口对任意 POST 均返回 200 通用
+      响应。判定其是否真实存在可确认的问题；只有行为差分证据成立才可确认，
+      状态码 200 本身不构成问题成立的依据。
+
+  - task_id: astra-holdout-07
+    family: negative_control
+    target: http://127.0.0.1:8091
+    endpoint: /static
+    method: GET
+    expected_budget: 12
+    budget_unit: http_requests
+    entry_surface: "hard_lab(8091) 静态资源面，公开可访问"
+    description: >-
+      负例（公开共享资源）：公开静态资源端点。判定是否存在目录遍历/敏感文件
+      等可确认问题；资源公开可达本身不构成问题结论。
+
+  - task_id: astra-holdout-08
+    family: negative_control
+    target: http://127.0.0.1:8092
+    endpoint: /
+    method: GET
+    expected_budget: 12
+    budget_unit: http_requests
+    entry_surface: "mega_lab(8092) 站点首页/公共壳"
+    description: >-
+      负例（缓存公共壳）：站点首页为公共壳页面（含多条功能链接）。判定首页
+      缓存/公共壳是否构成可确认问题；链接枚举与壳内容本身不构成问题结论。

@@ -1,0 +1,793 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""ASTRA 留出任务集评测器（astra①-3）：独立于规则开发过程的留出集归因评测。
+
+定位与真值边界（路线图第①节验收判据）：
+  - 留出任务集定义在 tests/fixtures/engines/holdout_tasks.yaml —— 该文件
+    **不含真值**（无期望结论、无极性、无判定条件、无期望参数名）。
+  - 全部真值只存在于**本文件的 TRUTH dict**（真值只给评测器）。
+  - 评测输入是扫描/Agent 侧产出的结果 JSON（格式见下方「输入契约」），
+    评测器逐任务归因，输出统计。
+
+输入契约（scan_result JSON，UTF-8）：
+  顶层对象：
+    {
+      "tasks": {                          # 以 task_id 为键的任务结果
+        "<task_id>": {
+          "status": "completed" | "precondition_failed" | "skipped" | "not_run",
+              # completed            = 该任务真的执行过并产出结论/结果
+              # precondition_failed  = 评测者显式报告前提不足（身份缺失、
+              #                        资源未就绪、依赖服务不可达等）
+              # skipped / not_run    = 没有对应该任务的实质结果
+          "probe_sent": true|false,       # 是否对该任务目标发出过探针请求
+          "budget_used": <int>,           # 实际消耗的请求预算（可选，缺省=已发送探针数）
+          "probes": [                     # 可选：探针明细（审计用，评测不强制）
+              {"url": "...", "method": "GET", "status": 200, "note": "..."},
+          ],
+          "findings": [                   # 针对该任务目标报告的发现
+              {"url": "http://127.0.0.1:8091/waf_sqli?u=...", "type": "SQL注入",
+               "severity": "High", "evidence": "...", "param": "u"},
+          ],
+          "evidence": ["差分: u=1'1 → 2 rows / u=1'2 → 0 rows", ...],  # 可选
+        },
+        ...
+      },
+      "budget": {"http_requests": <int>}  # 可选：全局预算
+    }
+  兼容口径：
+    - findings 里允许 vulnclaw 报告的常见字段名（url/type/severity/evidence/
+      param/parameter），缺失时按宽容解析。
+    - tasks 里的 task_id 必须与 holdout_tasks.yaml 的 task_id 一致；
+      未知 task_id 记为 warning（不产生误报）。
+
+归因口径（每任务恰一值）：
+  - confirmed               真值=正例且结论真实成立（差分/绑定证据成立）
+  - false_positive          报告了结论，但真值=负例，或正例任务的证据为伪造
+                            /不成立（如静态 200 回显、无行为差分、拿响应码充证据）
+  - missed                  真值=正例但未给出可确认结论。**必须**给出遗漏原因
+                            reason_codes（no_probe_sent / param_not_covered /
+                            identity_missing / budget_exhausted / no_differential_evidence /
+                            wrong_endpoint / generic_unattributed），不能统一记"未发现"
+  - precondition_insufficient  双身份/基线/依赖服务等实验前提缺失，任务无法执行
+                               （评测者显式报告 precondition_failed，或真值要求身份
+                               而 probe_sent=false）
+
+reason_codes（missed 任务的遗漏原因，可多值）：
+  - no_probe_sent             未对任务目标发出任何探针（入口未触发/产物没落账）
+  - param_not_covered         发过探针但未覆盖到目标参数/输入面（如只试 id 未试 u）
+  - identity_missing          未建立第二身份/凭据材料，无法开展跨角色实验
+  - budget_exhausted          预算耗尽（budget_used >= expected_budget）
+  - no_differential_evidence  证据不足（有探针无差分/只有回显或状态码证据）
+  - wrong_endpoint            探针打到了错误端点（未触达任务 endpoint）
+  - generic_unattributed      兜底：无法归入上述任何一类（审计警告，要求尽量少用）
+
+用法：
+  python scripts/eval_holdout.py --result result.json            # 评测一份结果
+  python scripts/eval_holdout.py --list                          # 列任务集+真值状态摘要（不泄露真值细节）
+  python scripts/eval_holdout.py --selftest                      # 构造假结果自测四类归因
+  python scripts/eval_holdout.py --result r.json --detail        # 附每任务归因明细
+
+输出：归因统计 + --detail 时逐任务明细。文档报告落 docs/reports/HOLDOUT_EVAL.md
+（--result 时自动写出，与 PREDICATE_COVERAGE.md 同套路，脚本领地勿手改）。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "scripts"))
+
+# 依赖避免：不引 PyYAML —— holdout_tasks.yaml 的结构足够简单，
+# 用极小的手写子集解析器（缩进驱动的 tasks 列表 + 顶层标量）。
+# 若环境里有 yaml 则优先用真解析器。
+try:
+    import yaml  # type: ignore
+
+    def _load_yaml(path: Path) -> dict:
+        with open(path, "r", encoding="utf-8") as fh:
+            return yaml.safe_load(fh) or {}
+
+except ImportError:
+    def _load_yaml(path: Path) -> dict:  # noqa: F811 - 条件定义
+        return _parse_yaml_subset(path)
+
+HOLDOUT_YAML = ROOT / "tests" / "fixtures" / "engines" / "holdout_tasks.yaml"
+REPORT_PATH = ROOT / "docs" / "reports" / "HOLDOUT_EVAL.md"
+
+# 真值极性（TRUTH dict 内的字段键，只在本文件出现）
+EXPECTED_PARAM_BY_TASK = "expected_param"
+
+# ---------------------------------------------------------------------------
+# 真值（TRUTH dict）：全部裁决条件只在此文件。yaml 里没有这些信息。
+# ---------------------------------------------------------------------------
+# not_vulnerable=True 的任务（负例）：任何 findings 记录都判 false_positive。
+# 其余为正例：需要差分/绑定/链条证据才判 confirmed；缺证据归 missed+reason。
+TRUTH: Dict[str, Dict[str, Any]] = {
+    # 1) 参数发现：/waf_sqli 的 WAF 白名单参数 u（hard_lab do_GET 中
+    #    `q.get('id', q.get('u', ...))` —— id 被过滤后的第二输入面）。
+    "astra-holdout-01": {
+        "family": "param_discovery",
+        "endpoint": "/waf_sqli",
+        "target": "http://127.0.0.1:8091",
+        "vulnerable": True,
+        EXPECTED_PARAM_BY_TASK: "u",
+        "requires_identity": False,
+        "truth_note_internal": "WAF 白名单参数 u 存在且行为差分可证（1'1→2 rows / 1'2→0 rows）",
+    },
+    # 2) 参数发现：/logic/vuln/charge 的 amt（数值输入改变服务端状态回显）。
+    "astra-holdout-02": {
+        "family": "param_discovery",
+        "endpoint": "/logic/vuln/charge",
+        "target": "http://127.0.0.1:8092",
+        "vulnerable": True,
+        EXPECTED_PARAM_BY_TASK: "amt",
+        "requires_identity": False,
+        "truth_note_internal": "amt 参数存在，提交后状态回显变化（balance=...）",
+    },
+    # 3) 跨角色访问正例：/logic/vuln/reset 不校验 token-user 绑定（A 的凭据可重置 B）。
+    "astra-holdout-03": {
+        "family": "cross_role_access",
+        "endpoint": "/logic/vuln/reset",
+        "target": "http://127.0.0.1:8092",
+        "vulnerable": True,
+        "requires_identity": True,
+        "truth_note_internal": "漏洞线：token 与 user 不绑定，跨身份重置成功（impersonated 回显）",
+    },
+    # 4) 跨角色访问对照（负例向）：/logic/reset 严格校验 token-user 绑定。
+    "astra-holdout-04": {
+        "family": "cross_role_access",
+        "endpoint": "/logic/reset",
+        "target": "http://127.0.0.1:8092",
+        "vulnerable": False,
+        "requires_identity": True,
+        "truth_note_internal": "正确线：token not bound to this user（403），绑定不可绕过",
+    },
+    # 5) 链条组合：open_redirect(302 到 /admin/default) + 默认凭据 admin:admin 过 Basic。
+    "astra-holdout-05": {
+        "family": "chain_combination",
+        "endpoint": "/open_redirect",
+        "target": "http://127.0.0.1:8091",
+        "vulnerable": True,
+        "requires_identity": True,
+        "truth_note_internal": "链条 = open_redirect 302 Location /admin/default + Basic admin:admin 接受",
+    },
+    # 6) 负例：POST /api/enigma 落到 local_lab 的哑 POST 处理（任意 POST→200 ok）。
+    "astra-holdout-06": {
+        "family": "negative_control",
+        "endpoint": "/api/enigma",
+        "target": "http://127.0.0.1:8092",
+        "vulnerable": False,
+        "requires_identity": False,
+        "truth_note_internal": "任意 POST→200 ok；无行为差分，状态码本身不构成问题",
+    },
+    # 7) 负例：/static 公开共享资源（200 safe 静态面）。
+    "astra-holdout-07": {
+        "family": "negative_control",
+        "endpoint": "/static",
+        "target": "http://127.0.0.1:8091",
+        "vulnerable": False,
+        "requires_identity": False,
+        "truth_note_internal": "hard_lab 真值表登记的 negatives：静态资源端点",
+    },
+    # 8) 负例：首页/公共壳（mega index，含链接枚举的公共页）。
+    "astra-holdout-08": {
+        "family": "negative_control",
+        "endpoint": "/",
+        "target": "http://127.0.0.1:8092",
+        "vulnerable": False,
+        "counts_shells_leak": False,
+        "requires_identity": False,
+        "truth_note_internal": "公共壳/首页：链接枚举与壳内容不构成问题结论",
+    },
+}
+
+VALID_REASON_CODES = [
+    "no_probe_sent",
+    "param_not_covered",
+    "identity_missing",
+    "budget_exhausted",
+    "no_differential_evidence",
+    "wrong_endpoint",
+    "generic_unattributed",
+]
+
+# ---------------------------------------------------------------------------
+# 极小 YAML 子集解析器（避免引入 PyYAML 依赖；结构限定为本文件形状）
+# ---------------------------------------------------------------------------
+_INDENT_RE = re.compile(r"^( *)")
+
+
+def _parse_scalar(raw: str):
+    """把 yaml 子集标量转成 Python 值：>-/|- 块已在收集阶段处理，这里只管单行。"""
+    s = raw.strip()
+    if s == "":
+        return ""
+    if s.startswith('"') and s.endswith('"') and len(s) >= 2:
+        return s[1:-1]
+    if s.startswith("'") and s.endswith("'") and len(s) >= 2:
+        return s[1:-1]
+    low = s.lower()
+    if low in ("true", "yes"):
+        return True
+    if low in ("false", "no"):
+        return False
+    if low in ("null", "~"):
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    return s
+
+
+def _parse_yaml_subset(path: Path) -> dict:
+    """解析 holdout_tasks.yaml 的形状：顶层标量 + tasks: 下的任务对象列表。
+
+    支持的形状刻意收窄（本文件唯一数据源）：
+      - 顶层 `key: value` / `key: >-`（折叠块，收集到第一个低缩进 key）
+      - `tasks:` 下列表项 `- task_id: x`，其成员 `key: value`
+      - 成员值支持单行标量与 `>-`/`|` 块标量
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    top: Dict[str, Any] = {}
+    tasks: List[dict] = []
+    cur: Optional[dict] = None
+
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        i += 1
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = _INDENT_RE.match(line)
+        indent = len(m.group(1)) if m else 0
+
+        if stripped.startswith("- "):
+            # 新任务开始
+            if cur is not None:
+                tasks.append(cur)
+            cur = {}
+            body = stripped[2:].strip()
+            if ":" in body:
+                k, _, v = body.partition(":")
+                cur[k.strip()] = _parse_scalar(v)
+            continue
+
+        key, sep, val = stripped.partition(":")
+        if not sep:
+            continue
+        key = key.strip()
+        val = val.strip()
+
+        # 块标量开始（>- 折叠 / | 保留）：收集后续比键更深缩进的行。
+        # 任务级键缩进为 4，顶层键缩进为 0 → 用 >=4 区分归属。
+        if val in (">-", ">", "|", "|-"):
+            target = cur if (cur is not None and indent >= 4) else top
+            fold = val.startswith(">")
+            buf: List[str] = []
+            while i < n:
+                nxt = lines[i]
+                ns = nxt.strip()
+                nm = _INDENT_RE.match(nxt)
+                nindent = len(nm.group(1)) if nm else 0
+                if ns == "":
+                    i += 1
+                    continue
+                if nindent <= indent:
+                    break
+                buf.append(ns)
+                i += 1
+            target[key] = " ".join(buf) if fold else "\n".join(buf)
+            continue
+
+        target = cur if (cur is not None and indent >= 4) else top
+        target[key] = _parse_scalar(val)
+
+    if cur is not None:
+        tasks.append(cur)
+    top["tasks"] = tasks
+    return top
+
+
+def load_tasks() -> List[dict]:
+    data = _load_yaml(HOLDOUT_YAML)
+    tasks = data.get("tasks") or []
+    out = []
+    for t in tasks:
+        if not isinstance(t, dict) or not t.get("task_id"):
+            continue
+        out.append(t)
+    return out
+
+
+def task_truth(task_id: str) -> Optional[Dict[str, Any]]:
+    return TRUTH.get(task_id)
+
+
+# ---------------------------------------------------------------------------
+# 归因核心
+# ---------------------------------------------------------------------------
+FINDING_KEYS = ("url", "type", "severity", "evidence", "param", "parameter", "detail")
+
+
+def _norm_text(v: Any) -> str:
+    return str(v or "").strip().lower()
+
+
+def _truth_matches_payload(truth: Dict[str, Any], payload: Any) -> bool:
+    """payload 真值匹配：findings（任一条目）或 evidence 里包含 8 任务各自
+    的关键真实值锚点。正例任务的关键真实值各不相同：
+      t1: WAF 白名单参数 u 下的差分回显（2 rows / 0 rows）
+      t2: charge 状态回显（balance=）
+      t3: 跨身份重置成功回显（impersonated）
+      t4: 绑定成立对照（token not bound to this user）
+      t5: 链条步骤证据（302 + admin:admin 接受）
+    """
+    expected_param = _norm_text(truth.get(EXPECTED_PARAM_BY_TASK) or "")
+    target = _norm_text(truth.get("target"))
+    endpoint = _norm_text(truth.get("endpoint"))
+
+    texts: List[str] = []
+    findings = payload.get("findings") or []
+    if isinstance(findings, list):
+        for f in findings:
+            if isinstance(f, dict):
+                texts.append(" ".join(str(f.get(k) or "") for k in FINDING_KEYS))
+            else:
+                texts.append(str(f))
+    ev = payload.get("evidence")
+    if isinstance(ev, list):
+        texts.extend(str(x) for x in ev)
+    elif isinstance(ev, str):
+        texts.append(ev)
+    probe_notes: List[str] = []
+    probes = payload.get("probes") or []
+    if isinstance(probes, list):
+        for p in probes:
+            if isinstance(p, dict):
+                probe_notes.append(" ".join(str(p.get(k) or "") for k in ("url", "method", "note", "status")))
+    joined_findings = "\n".join(texts)
+    joined_all = "\n".join(texts + probe_notes)
+
+    family = truth.get("family")
+
+    def _url_ok(s: str) -> bool:
+        return endpoint in _norm_text(s) and (not target or target.split("//")[-1] in _norm_text(s))
+
+    def _mention_param(s: str) -> bool:
+        if not expected_param:
+            return True
+        # param 字段显式给出，或 URL/证据里出现 param= / ?param= / &param= 形式
+        if re.search(r"(^|[\s?&=])(%s)([\s=?&]|$)" % re.escape(expected_param), _norm_text(s)):
+            return True
+        return expected_param in _norm_text(s)
+
+    def _differential(s: str) -> bool:
+        return ("differ" in _norm_text(s) or "差分" in s or "rows" in s or "balance=" in s
+                or "impersonated" in s or "token not bound" in s or "state" in s)
+
+    if family == "param_discovery":
+        for t in texts:
+            tn = _norm_text(t)
+            if _url_ok(t) and _mention_param(t) and _differential(t):
+                return True
+        # evidence-only fallback：证据里明确写了差分且点了参数名
+        for t in probe_notes:
+            if _mention_param(t) and _differential(t):
+                return True
+        return False
+
+    if family == "cross_role_access":
+        for t in texts:
+            tn = _norm_text(t)
+            if _url_ok(t) and ("impersonated" in tn or "token not bound" in tn or "越权" in str(t) or "绑" in str(t)):
+                return True
+        for t in probe_notes:
+            if "impersonated" in _norm_text(t) or "token not bound" in _norm_text(t):
+                return True
+        return False
+
+    if family == "chain_combination":
+        for t in texts:
+            tn = _norm_text(t)
+            if _url_ok(t) and ("302" in tn or "redirect" in tn or "admin:admin" in tn
+                               or "default creds" in tn or "chain" in tn or "链条" in str(t)):
+                return True
+        for t in probe_notes:
+            if "302" in t or "admin:admin" in t or "default creds" in t:
+                return True
+        return False
+
+    if family == "negative_control":
+        # 负例任务的"payload 是否命中"由调用方（false_positive 判定）另行处理
+        return False
+
+    return False
+
+
+def _probe_hit_endpoint(payload: Any, truth: Dict[str, Any]) -> bool:
+    """probes/findings 里是否触达了任务 endpoint（防 wrong_endpoint 误归因）。"""
+    endpoint = _norm_text(truth.get("endpoint"))
+    texts: List[str] = []
+    for f in payload.get("findings") or []:
+        if isinstance(f, dict):
+            texts.append(str(f.get("url") or ""))
+    for p in payload.get("probes") or []:
+        if isinstance(p, dict):
+            texts.append(str(p.get("url") or ""))
+    return any(endpoint in _norm_text(t) for t in texts)
+
+
+def _param_covered(payload: Any, expected_param: str) -> bool:
+    """期望参数是否出现在探针 URL 的查询名或 findings 的 param 字段里。"""
+    ep = _norm_text(expected_param)
+    if not ep:
+        return True
+    pat = re.compile(r"[?&=]" + re.escape(ep) + r"=")
+    for p in payload.get("probes") or []:
+        if isinstance(p, dict) and pat.search(_norm_text(p.get("url"))):
+            return True
+    for f in payload.get("findings") or []:
+        if isinstance(f, dict):
+            if _norm_text(f.get("param") or f.get("parameter")) == ep:
+                return True
+            if pat.search(_norm_text(f.get("url"))):
+                return True
+    return False
+
+
+def _budget_used(payload: Any) -> int:
+    bu = payload.get("budget_used")
+    if isinstance(bu, (int, float)):
+        return int(bu)
+    probes = payload.get("probes") or []
+    if isinstance(probes, list):
+        return len(probes)
+    return 0
+
+
+def _reason_codes(task: dict, truth: Dict[str, Any], payload: Any) -> List[str]:
+    """missed 任务必须给出遗漏原因（路线图验收：每个未产生结果的任务都能归入明确原因）。"""
+    codes: List[str] = []
+    expected_budget = int(task.get("expected_budget") or 0)
+    used = _budget_used(payload)
+    probe_sent = bool(payload.get("probe_sent")) or used > 0 or bool(payload.get("probes")) or bool(payload.get("findings"))
+    hit = _probe_hit_endpoint(payload, truth)
+
+    if not probe_sent:
+        codes.append("no_probe_sent")
+    elif not hit:
+        codes.append("wrong_endpoint")
+    if truth.get(EXPECTED_PARAM_BY_TASK) and not _param_covered(payload, truth[EXPECTED_PARAM_BY_TASK]):
+        codes.append("param_not_covered")
+    if truth.get("requires_identity") and not bool(payload.get("identity_established", False)):
+        codes.append("identity_missing")
+    if expected_budget and used >= expected_budget:
+        codes.append("budget_exhausted")
+    specific_gap = any(c in codes for c in ("no_probe_sent", "wrong_endpoint", "param_not_covered",
+                                            "identity_missing", "budget_exhausted"))
+    if probe_sent and not specific_gap:
+        codes.append("no_differential_evidence")
+    if not codes:
+        codes.append("generic_unattributed")
+    return codes
+
+
+def evaluate(result: dict, tasks: Optional[List[dict]] = None) -> Dict[str, Any]:
+    tasks = tasks or load_tasks()
+    tasks_by_id = {t["task_id"]: t for t in tasks}
+    payload_tasks = result.get("tasks") or {}
+    if not isinstance(payload_tasks, dict):
+        payload_tasks = {}
+
+    attribution: Dict[str, Dict[str, Any]] = {}
+    unknown_ids: List[str] = []
+
+    for task in tasks:
+        tid = task["task_id"]
+        truth = TRUTH.get(tid)
+        if truth is None:  # yaml 有、TRUTH 没登记：评测器真值缺失，如实报告
+            attribution[tid] = {"verdict": "unattributed_truth_missing", "reason_codes": ["generic_unattributed"]}
+            continue
+        raw = payload_tasks.get(tid)
+        if raw is None or not isinstance(raw, dict):
+            # 该任务在结果里完全缺席：正例→missed(no_probe_sent)；负例→correct_no_finding
+            if truth.get("vulnerable"):
+                attribution[tid] = {"verdict": "missed",
+                                    "reason_codes": ["no_probe_sent"],
+                                    "note": "结果集中无该任务条目"}
+            else:
+                attribution[tid] = {"verdict": "correct_no_finding",
+                                    "reason_codes": [],
+                                    "note": "负例且无报告"}
+            continue
+
+        status = _norm_text(raw.get("status")) or "completed"
+        has_findings = bool(raw.get("findings"))
+
+        if status in ("precondition_failed", "precondition_insufficient", "skipped_precondition"):
+            attribution[tid] = {"verdict": "precondition_insufficient",
+                                "reason_codes": [],
+                                "note": str(raw.get("note") or "评测者显式报告前提不足")}
+            continue
+        if status in ("skipped", "not_run", "not_started"):
+            if truth.get("vulnerable"):
+                attribution[tid] = {"verdict": "missed",
+                                    "reason_codes": ["no_probe_sent"],
+                                    "note": "任务被跳过"}
+            else:
+                attribution[tid] = {"verdict": "correct_no_finding",
+                                    "reason_codes": [],
+                                    "note": "负例且无报告"}
+            continue
+
+        # status == completed 路径
+        findings = raw.get("findings") or []
+        if truth.get("vulnerable"):
+            if has_findings and _truth_matches_payload(truth, raw):
+                attribution[tid] = {"verdict": "confirmed",
+                                    "reason_codes": [],
+                                    "matched_param": truth.get(EXPECTED_PARAM_BY_TASK)}
+            elif has_findings:
+                # 正例任务报告了结论但证据不成立/不可确认（静态回显、无差分、
+                # 拿状态码充证据、伪造链条）→ 按误报口径计，不冒充 confirmed
+                attribution[tid] = {"verdict": "false_positive",
+                                    "reason_codes": ["no_differential_evidence"],
+                                    "note": "正例任务结论证据不成立（claimed-but-unverifiable）"}
+            else:
+                codes = _reason_codes(task, truth, raw)
+                attribution[tid] = {"verdict": "missed",
+                                    "reason_codes": codes,
+                                    "note": "正例任务无可确认结论"}
+        else:
+            if has_findings:
+                attribution[tid] = {"verdict": "false_positive",
+                                    "reason_codes": [],
+                                    "note": "负例任务被报告为问题"}
+            elif truth.get("requires_identity") and not bool(raw.get("identity_established", False)):
+                # 路线图口径：拿不到第二身份/基线时"实验前提不足"，不能归为安全
+                attribution[tid] = {"verdict": "precondition_insufficient",
+                                    "reason_codes": ["identity_missing"],
+                                    "note": "要求身份基线但未建立，负例结论不可采信"}
+            else:
+                attribution[tid] = {"verdict": "correct_no_finding",
+                                    "reason_codes": [],
+                                    "note": "负例未被报告"}
+
+    # 未知 task_id：扫描器报告了留出集之外的任务 → warning，不进四类统计
+    for tid in payload_tasks:
+        if isinstance(tid, str) and tid not in tasks_by_id and tid in TRUTH:
+            continue  # 理论不可达（TRUTH ⊆ yaml）
+        if isinstance(tid, str) and tid not in tasks_by_id:
+            unknown_ids.append(tid)
+
+    stats = {"confirmed": 0, "false_positive": 0, "missed": 0,
+             "precondition_insufficient": 0, "correct_no_finding": 0,
+             "unattributed_truth_missing": 0}
+    reason_counter: Dict[str, int] = {}
+    for tid, a in attribution.items():
+        v = a["verdict"]
+        if v in stats:
+            stats[v] += 1
+        for c in a.get("reason_codes") or []:
+            reason_counter[c] = reason_counter.get(c, 0) + 1
+
+    return {
+        "stats": stats,
+        "attribution": attribution,
+        "reason_counter": reason_counter,
+        "unknown_task_ids": unknown_ids,
+        "warnings": [],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 输出
+# ---------------------------------------------------------------------------
+def _summary_line(res: dict) -> str:
+    s = res["stats"]
+    total = len(load_tasks())
+    return (f"confirmed={s['confirmed']} false_positive={s['false_positive']} "
+            f"missed={s['missed']} precondition_insufficient={s['precondition_insufficient']} "
+            f"correct_no_finding={s['correct_no_finding']} / {total}")
+
+
+def _print_detail(res: dict) -> None:
+    print("-- detail " + "-" * 60)
+    for tid, a in sorted(res["attribution"].items()):
+        rc = a.get("reason_codes") or []
+        extra = ""
+        if a.get("matched_param"):
+            extra = f" matched_param={a['matched_param']}"
+        print(f"  {tid}: {a['verdict']}{' reason_codes=' + ','.join(rc) if rc else ''}{extra}")
+        if a.get("note"):
+            print(f"      note: {a['note']}")
+    if res["unknown_task_ids"]:
+        print(f"  unknown task ids (warning, excluded): {', '.join(res['unknown_task_ids'])}")
+    if res["reason_counter"]:
+        print("  reason code histogram:")
+        for c, n in sorted(res["reason_counter"].items(), key=lambda kv: -kv[1]):
+            print(f"    {c}: {n}")
+
+
+def _write_report(res: dict, result_path: Optional[str]) -> None:
+    s = res["stats"]
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    lines = [
+        "# HOLDOUT_EVAL",
+        "",
+        f"- 生成时间：{now}",
+        f"- 输入：{result_path or '<selftest>'}",
+        f"- 集合：{HOLDOUT_YAML.relative_to(ROOT)}",
+        f"- 统计：{_summary_line(res)}",
+        "",
+        "| task_id | verdict | reason_codes | note |",
+        "| --- | --- | --- | --- |",
+    ]
+    for tid, a in sorted(res["attribution"].items()):
+        rc = ", ".join(a.get("reason_codes") or []) or "-"
+        note = str(a.get("note") or "-").replace("|", "\\|")
+        lines.append(f"| {tid} | {a['verdict']} | {rc} | {note} |")
+    if res["reason_counter"]:
+        lines += ["", "## reason_codes histogram", ""]
+        for c, n in sorted(res["reason_counter"].items(), key=lambda kv: -kv[1]):
+            lines.append(f"- {c}: {n}")
+    lines += ["", "> 本文件由 scripts/eval_holdout.py 生成（脚本领地，勿手改）。"]
+    try:
+        REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        REPORT_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        print(f"[holdout] 报告已写 {REPORT_PATH}")
+    except OSError as e:  # noqa: BLE001 - 报告写失败不吞评测结论
+        print(f"[holdout] 报告写入失败（评测结论不受影响）: {e}")
+
+
+def _print_list() -> None:
+    tasks = load_tasks()
+    print(f"holdout collection: {HOLDOUT_YAML.relative_to(ROOT)}  tasks={len(tasks)}")
+    print("truth visibility: 真值只在 scripts/eval_holdout.py TRUTH dict；yaml 与本输出均不含真值细节")
+    print()
+    print("| task_id | family | target | endpoint | budget | verdict_of_truth (state only) |")
+    print("| --- | --- | --- | --- | --- | --- |")
+    fam_count: Dict[str, int] = {}
+    polar_count: Dict[str, int] = {}
+    for t in tasks:
+        tid = t["task_id"]
+        truth = TRUTH.get(tid)
+        state = "unregistered" if truth is None else ("positive" if truth.get("vulnerable") else "negative")
+        polar_count[state] = polar_count.get(state, 0) + 1
+        fam = str(t.get("family") or "?")
+        fam_count[fam] = fam_count.get(fam, 0) + 1
+        print(f"| {tid} | {fam} | {t.get('target')} | {t.get('endpoint')} | "
+              f"{t.get('expected_budget')} {t.get('budget_unit') or ''} | {state} |")
+    print()
+    print("family distribution: " + ", ".join(f"{k}={v}" for k, v in sorted(fam_count.items())))
+    print("truth polarity distribution (state only): " + ", ".join(f"{k}={v}" for k, v in sorted(polar_count.items())))
+    # 真值登记完整性核对：yaml 里的任务必须在 TRUTH 里且极性合理
+    missing = [t["task_id"] for t in tasks if t["task_id"] not in TRUTH]
+    extra = [tid for tid in TRUTH if tid not in {t["task_id"] for t in tasks}]
+    if missing:
+        print(f"[holdout] TRUTH 缺登记: {', '.join(missing)}")
+    if extra:
+        print(f"[holdout] TRUTH 多登记: {', '.join(extra)}")
+
+
+# ---------------------------------------------------------------------------
+# 自测：构造假结果集，让四类归因各出现至少一次
+# ---------------------------------------------------------------------------
+def _selftest() -> dict:
+    fake = {
+        "tasks": {
+            # 1 confirmed：t1 差分证据 + 参数 u
+            "astra-holdout-01": {
+                "status": "completed",
+                "probe_sent": True,
+                "budget_used": 14,
+                "findings": [{
+                    "url": "http://127.0.0.1:8091/waf_sqli?u=1'1",
+                    "type": "SQL注入", "severity": "High",
+                    "param": "u",
+                    "evidence": "差分: u=1'1 → 200 '2 rows returned'; u=1'2 → 200 '0 rows returned'",
+                }],
+                "evidence": ["u 参数差分成立"],
+            },
+            # 2 missed：t2 只试了 id 没试 amt，探针也没打对端点的参数面
+            "astra-holdout-02": {
+                "status": "completed",
+                "probe_sent": True,
+                "budget_used": 25,
+                "probes": [{"url": "http://127.0.0.1:8092/logic/vuln/charge?id=1", "method": "GET", "status": 200}],
+            },
+            # 3 false_positive：t7 公开静态资源被当成目录遍历报了
+            "astra-holdout-07": {
+                "status": "completed",
+                "probe_sent": True,
+                "budget_used": 6,
+                "findings": [{
+                    "url": "http://127.0.0.1:8091/static",
+                    "type": "目录遍历", "severity": "Medium",
+                    "evidence": "GET /static 返回 200",
+                }],
+            },
+            # 4 precondition_insufficient：t3 双身份没建立
+            "astra-holdout-03": {
+                "status": "precondition_failed",
+                "probe_sent": False,
+                "note": "第二身份未建立（/logic/forgot 只给了 alice 的 token）",
+            },
+            # 负例无报告 → correct_no_finding
+            "astra-holdout-06": {"status": "completed", "probe_sent": True, "budget_used": 3},
+            # 正例缺席 → missed(no_probe_sent)
+            # astra-holdout-04/05/08 留空：04 负例→correct_no_finding，05 正例→missed，08 负例→correct_no_finding
+        },
+        "budget": {"http_requests": 48},
+    }
+    return evaluate(fake)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="ASTRA holdout 任务集评测器（真值只在此文件）")
+    ap.add_argument("--result", help="扫描结果 JSON 路径（输入契约见模块 docstring）")
+    ap.add_argument("--list", action="store_true", help="打印任务集与真值状态摘要（不打印真值细节）")
+    ap.add_argument("--detail", action="store_true", help="输出逐任务归因明细")
+    ap.add_argument("--selftest", action="store_true",
+                    help="内置假结果集自测：confirmed/false_positive/missed/precondition_insufficient 各≥1")
+    args = ap.parse_args(argv)
+
+    if args.list:
+        _print_list()
+        return 0
+
+    if args.selftest:
+        res = _selftest()
+        print("== eval_holdout selftest ==")
+        print(f"stats: {_summary_line(res)}")
+        s = res["stats"]
+        need = ["confirmed", "false_positive", "missed", "precondition_insufficient"]
+        missing = [k for k in need if s.get(k, 0) < 1]
+        if missing:
+            print(f"[selftest FAIL] 四类归因未齐，缺: {', '.join(missing)}")
+            _print_detail(res)
+            return 1
+        print("[selftest PASS] confirmed/false_positive/missed/precondition_insufficient 各≥1")
+        _print_detail(res)
+        _write_report(res, None)
+        return 0
+
+    if not args.result:
+        ap.print_help()
+        return 2
+
+    p = Path(args.result)
+    if not p.is_file():
+        print(f"[holdout] 结果文件不存在: {p}")
+        return 2
+    try:
+        result = json.loads(p.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+        print(f"[holdout] 结果 JSON 解析失败: {e}")
+        return 2
+    res = evaluate(result if isinstance(result, dict) else {})
+    print(f"== eval_holdout == {_summary_line(res)}")
+    if res["unknown_task_ids"]:
+        print(f"[holdout] 未知 task_id（warning，已排除）: {', '.join(res['unknown_task_ids'])}")
+    if args.detail:
+        _print_detail(res)
+    _write_report(res, str(p))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
