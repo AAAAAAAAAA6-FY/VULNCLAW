@@ -1105,6 +1105,12 @@ async def _execute_task(self, task: Dict) -> Optional[Dict]:
             _bucket = []
             self._autonomy_decisions = _bucket
         _bucket.append(_decision)
+        # 阶段⑤：接 log_autonomy_decision（原零消费者，扫描发现后接上）
+        try:
+            from vulnclaw.ai.v100.scheduling_autonomy import log_autonomy_decision
+            log_autonomy_decision(_decision, task)
+        except Exception:
+            pass
     except Exception:  # noqa: BLE001 - 观测失败绝不阻断派发
         audit_suppressed()
     if task_type == "global_scan":

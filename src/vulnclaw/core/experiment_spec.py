@@ -522,6 +522,11 @@ def validate_experiment_spec(
         except Exception:  # noqa: BLE001 - 模块缺席 ⇒ 保守按 forbidden 处理
             _cls = POWER_FORBIDDEN
         if _cls == POWER_FORBIDDEN:
+            try:
+                from vulnclaw.ai.v100.scheduling_autonomy import assert_not_forbidden_to_llm
+                assert_not_forbidden_to_llm(_key, where="validate_experiment_spec")
+            except Exception:
+                pass
             r.append(f"forbidden_power:{_key}")
         elif _cls == POWER_SUSPICIOUS:
             r.append(f"unknown_power:{_key}")
