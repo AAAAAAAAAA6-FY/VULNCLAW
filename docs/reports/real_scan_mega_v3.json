@@ -1,0 +1,23 @@
+[
+  {
+    "engine": "xss",
+    "type": "XSS-反射型(基础script标签(混淆))",
+    "severity": "High",
+    "url": "http://127.0.0.1:8092/logic/vuln/reset?user=bob",
+    "evidence": "[context=body] et ok (impersonated <scrIPT>aLerT(1)</scrIpt>)</pre>"
+  },
+  {
+    "engine": "xss",
+    "type": "XSS-反射型(基础script标签(混淆))",
+    "severity": "High",
+    "url": "http://127.0.0.1:8092/logic/forgot?user=alice",
+    "evidence": "[context=body] <pre>reset_token=<script>aLeRt(1)</script>@374a534e</pre>"
+  },
+  {
+    "engine": "xss",
+    "type": "XSS-反射型(基础script标签)",
+    "severity": "Critical",
+    "url": "http://127.0.0.1:8092/logic/vuln/coupon?code=DISC10",
+    "evidence": "[context=body] <pre>coupon <script>alert(1)</script> ok</pre>；浏览器执行验证命中（弹窗/事件触发），已确认可执行"
+  }
+]
