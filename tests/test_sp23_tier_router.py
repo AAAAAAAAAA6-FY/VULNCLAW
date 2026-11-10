@@ -314,3 +314,35 @@ async def test_prescreen_tier_failure_falls_back_to_orch(monkeypatch):
     assert seen.get("task_type") == "filter"
     assert seen.get("usage_site") == PRESCREEN_SITE
     assert fp_ids == set()
+
+def test_init_clients_skips_undeclared_provider(monkeypatch):
+    """值级守卫：只给 AI_MODEL_CONFIGS 声明过的供应商建客户端（2026-11-11）。
+
+    硬编码池里的 aliyun/qwen-plus 在删掉欠费供应商后没有对应 config，却仍被
+    init_clients 建成 available=True 的真 client → _select_client 会选它去打
+    ai_api_base 返 400「模型不存在」。这条真跑 init_clients，钉住「未声明 ⇒
+    client=None / available=False / get_llm_client 从未收到 qwen-plus」——
+    防的是只看名字不查值的静态守卫。
+    """
+    import vulnclaw.ai.v100.provider_balancer as pb
+
+    monkeypatch.setattr(settings, "ai_model_configs", {"zhipu": {"models": "[]"}})
+    calls = []
+
+    class _F:
+        def __init__(self, model):
+            self.model = model
+
+    def _fake_get_llm_client(force_new=False, models=None):
+        calls.append(list(models or []))
+        return _F((models or ["?"])[0])
+
+    monkeypatch.setattr(pb, "get_llm_client", _fake_get_llm_client)
+    b = ProviderBalancer()
+    b.init_clients()
+
+    assert b.providers["aliyun"]["client"] is None
+    assert b.providers["aliyun"]["available"] is False
+    assert b.providers["zhipu"]["client"] is not None
+    assert b.providers["zhipu"]["available"] is True
+    assert ["qwen-plus"] not in calls, "qwen-plus 仍被建成客户端（空壳没清干净）"

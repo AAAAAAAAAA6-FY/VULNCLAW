@@ -91,3 +91,31 @@ def test_bad_markers_chinese_cmd_errors_present():
     """中文 Windows cmd 报错特征串必须在 _BAD_MARKERS（2026-10-26 补丁不回退）。"""
     for marker in ("不是内部或外部命令", "也不是可运行的程序", "系统找不到指定的路径"):
         assert marker in tga._BAD_MARKERS
+
+def test_bad_markers_real_subcommand_crash_signatures_present():
+    """2026-11-11：真实子命令级崩溃特征必须全小写且进 _BAD_MARKERS。
+
+    ⚠️ _classify_probe 里 m 原样比较、被搜文本已 .lower()
+    ⇒ 大小写混合的 marker 永远命中不到（变异验证 friendly）。
+    """
+    for marker in (
+        "ca_certs_iter_on_anchors",
+        "semgrep-core exited with",
+        "failed to acquire home directory lock",
+        "permissionerror",
+    ):
+        assert marker in tga._BAD_MARKERS
+        assert marker == marker.lower(), "marker 必须全小写，否则永不命中"
+
+
+def test_classify_probe_real_crash_signature_is_unexecutable():
+    """值级：顶格崩溃特征 ⇒ UNEXECUTABLE；干净 usage ⇒ EXECUTABLE（阳性对照）。"""
+    crash = (
+        "Failure: ca_certs_iter_on_anchors: CertOpenSystemStore returned NULL\n"
+        "semgrep-core exited with 1!\n"
+    )
+    assert tga._classify_probe(crash) == "UNEXECUTABLE"
+    lock = "Failed to acquire home directory lock.\n"
+    assert tga._classify_probe(lock) == "UNEXECUTABLE"
+    ok = "usage: zap-cli [options]\n    -cmd   run command\n"
+    assert tga._classify_probe(ok) == "EXECUTABLE"

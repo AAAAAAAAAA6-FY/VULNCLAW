@@ -244,7 +244,20 @@ class ProviderBalancer:
 
         self.rate_limiter = rate_limiter
 
+        # 2026-11-11：只给「在 AI_MODEL_CONFIGS 声明过的供应商」建客户端。
+        # 硬编码池里的 aliyun/qwen-plus 是历史遗留：删掉欠费供应商后它没有对应
+        # config，建出来的 client 会打 ai_api_base 返 400「模型不存在」——纯空壳，
+        # 却因 available=True 被 _select_client 选中，白耗一次调用并触发熔断。
+        # 网关型（openrouter/gateway）走统一 ai_api_base、无需独立 config，恒允许。
+        _declared = set((settings.ai_model_configs or {}).keys())
+        _gateway = {"openrouter", "gateway"}
         for key, config in self.providers.items():
+            _base = config.get("_base_provider") or key.split("::", 1)[0]
+            if _base not in _declared and _base not in _gateway:
+                config["client"] = None
+                config["available"] = False
+                logger.warning(f"   ⏭️ {config['name']} 未在 AI_MODEL_CONFIGS 声明，跳过建客户端")
+                continue
             try:
                 client = get_llm_client(
                     force_new=True,

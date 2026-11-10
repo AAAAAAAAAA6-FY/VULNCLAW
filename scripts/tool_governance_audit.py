@@ -40,6 +40,12 @@ _BAD_MARKERS = (
     "traceback (most recent call last)", "syntaxerror",
     "can't open file", "cannot find the file", "the system cannot find",
     "command not found",
+    # --- 2026-11-11 补：真实子命令级崩溃特征（全小写！）---
+    # semgrep 真实 scan 崩在 OCaml 证书存储、zap 锁失败会顶格出现在 stderr。
+    # ⚠️ _classify_probe 里 m 原样比较、被搜文本已 .lower()
+    #    ⇒ 大小写混合的 marker 永远命中不到，新 marker 必须全小写。
+    "ca_certs_iter_on_anchors", "semgrep-core exited with",
+    "failed to acquire home directory lock", "permissionerror",
     # --- 2026-10-26 补：中文 Windows 的系统报错（体检报告 P2 实测）---
     # 病灶：本表原本**只有英文**，而中文版 cmd.exe 输出的是
     #   'java' 不是内部或外部命令，也不是可运行的程序
