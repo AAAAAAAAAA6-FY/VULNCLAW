@@ -733,15 +733,7 @@ def test_safe_profile_disables_request_footprint_lanes():
 #:     空耗有界且自愈：`oob_channel.py:531-548` 连续失败 2 次 ⇒ 熔断 300s。
 #:   2026-09-29 事故路径另由 `NUCLEI_NO_INTERACTSH=1` 独立封住，与 denylist 无关
 #:   ⇒ 见 `test_nuclei_interactsh_registration_is_disabled`。
-INTENTIONALLY_DENIED = {
-    "semgrep": (
-        "二进制装得上也看得见（venv\\Scripts\\semgrep.exe），但每次调用都在启动阶段硬崩"
-        "（`ca_certs_iter_on_anchors: CertOpenSystemStore returned NULL`，rc=2，恒零 JSON）"
-        "⇒ tool_available 报 True 属**假可用**；4 组环境变量（SSL_CERT_FILE / "
-        "SEMGREP_ENABLE_VERSION_CHECK=0 / SEMGREP_SEND_METRICS=off）实测全部同样 rc=2，"
-        "无法用配置绕过。不禁会让 sast 链在 trivy 不健康时落到必然零信号的候选上"
-    ),
-}
+INTENTIONALLY_DENIED = {}  # 2026-11-10: semgrep 已摘 TOOL_DENYLIST 并经 thirdparty/tools.yaml 接 pysemgrep.exe 恢复启用（本表是 test_tool_wiring_regressions.py 同款镜像）
 
 
 def test_tool_denylist_documented_in_env_example():

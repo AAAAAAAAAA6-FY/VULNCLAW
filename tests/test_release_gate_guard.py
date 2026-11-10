@@ -278,9 +278,15 @@ class TestGateIntegration:
 
     def test_missing_files_no_go_no_exception(self, tmp_path: pathlib.Path):
         # 全部工件缺失 ⇒ NO-GO 且不抛异常
-        results, overall = rg.run_gate(
-            tmp_path / "nope", tmp_path / "nope.json",
-            tmp_path / "nope_src.py", 46, False)
+        # 2026-11-10: ⑤ 工作树检查走真实 git_porcelain(ROOT)；三笔 A/B/C commit 后
+        # 工作树仅剩 thirdparty/ 排除项 ⇒ ⑤ 会 PASS，令 all(not r.passed) 假。
+        # 用确定性夹具造一条非 thirdparty 脏行让 ⑤ 确定 FAIL，保住「每项全 FAIL」
+        # 原始强度，不与真实工作树状态耦合（_setup_all_go 同款 mock 手法）。
+        from unittest import mock
+        with mock.patch.object(rg, "git_porcelain", return_value=[" M src/x.py"]):
+            results, overall = rg.run_gate(
+                tmp_path / "nope", tmp_path / "nope.json",
+                tmp_path / "nope_src.py", 46, False)
         assert overall is False
         assert all(not r.passed for r in results)
 

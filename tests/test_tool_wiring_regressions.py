@@ -38,9 +38,7 @@ from vulnclaw.modules.vuln_scanner import cve_nuclei
 #: ⇒ 处置为「可执行但当前环境不可达」，**不进** denylist（永久禁用 = 把能跑的工具当不存在）；
 #: 空耗有界且自愈（oob_channel.py:531-548 连续失败 2 次 ⇒ 熔断 300s），
 #: nuclei 那条事故路径由 NUCLEI_NO_INTERACTSH=1 独立封住。
-INTENTIONALLY_DENIED = {
-    "semgrep": "装得上但每次调用硬崩（CertOpenSystemStore returned NULL, rc=2）⇒ 假可用",
-}
+INTENTIONALLY_DENIED = {}  # 2026-11-10: semgrep 已摘 TOOL_DENYLIST 并经 thirdparty/tools.yaml 接 pysemgrep.exe 恢复启用（空集与 .env 的 TOOL_DENYLIST= 精确同集）
 
 
 # ============================================================
@@ -587,7 +585,6 @@ _SRC = _ROOT / "src"
 
 # 治理目录已声明，但三套"运行清单"里都没有 —— 每条给出**为什么可以不在**。
 _GOVERNED_NOT_IN_RUNTIME_MANIFESTS = {
-    "semgrep": "SAST：由 code/engines/semgrep_adapter.py 直调，不经 run_tool/tools.yaml",
     "codeql": "SAST：由 code/engines/codeql_adapter.py 直调，不经 run_tool/tools.yaml",
     "slither": "Solidity SAST：runners/code_audit_runner.py:507-576（Step 2.7）与 "
                "dag/executor.py:744-752（code_scan gather）经 "

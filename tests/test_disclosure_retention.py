@@ -401,6 +401,13 @@ class TestSovereigntyGuards:
         # settings 是进程级单例（env 在导入期已固化），改环境变量不会生效，
         # 所以这里直接 patch settings 字段 —— 这正是真实读数路径。
         monkeypatch.setattr(settings, "egress_allowlist", "e3s8.com,webhook.site")
+        # 2026-11-10: 删 aliyun 后真实 AI_MODEL_CONFIGS 只剩 zhipu 一家（provider lane 仅 1 host），
+        # 「多主机逐 host 拆分」断言需要 >=2 host 才成立。注入双 provider 测试夹具，
+        # 不改生产配置、不放宽断言强度（两 host 均不在白名单 ⇒ provider lane 仍判 False）。
+        monkeypatch.setattr(settings, "ai_model_configs", {
+            "provider_a": {"base_url": "https://host-a.example.com/v1/"},
+            "provider_b": {"base_url": "https://host-b.example.net/v1/"},
+        })
         inv = reload(sov)
         report = inv.egress_inventory()
         assert report["egress_allowlist_active"] is True
