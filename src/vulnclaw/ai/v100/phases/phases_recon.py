@@ -1020,6 +1020,12 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
             _wk = await probe_wellknown_paths(
                 self.target, deadline_s=_probe_budget,
                 max_candidates=None, concurrency=None,
+                # 2026-11-05（爬虫 Session is closed 翻案·方案C）：本阶段其它探测
+                # （反制基线 / 同源爬虫 / 参数挖掘）一律复用 self.session，唯独 well-known
+                # 探测没传 ⇒ probe_wellknown_paths 内部 get_shared_session(base) 会按
+                # target 归一化判定「切目标」把共享会话抽走，持有旧引用的爬虫全部毒哑。
+                # 显式传运行时会话，让探针与爬虫共享同一连接池与 cookie 状态。
+                session=getattr(self, "session", None),
             )
             _paths = [p for p in (_wk.get("paths") or [])
                       if isinstance(p, str) and p.startswith("/")]

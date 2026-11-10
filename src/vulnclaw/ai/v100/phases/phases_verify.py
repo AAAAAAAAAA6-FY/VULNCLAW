@@ -164,6 +164,39 @@ def _component_version_marker(vuln: Dict) -> str:
         return "component_version_marker" if _component_facts(vuln) else ""
     except Exception:  # noqa: BLE001 - 背书判定绝不抛
         return ""
+# C 修复（2026-11-08）：反序列化证据必须能区分「注入导致」与「本来就是错误页/被动指纹」。
+# WHY（真实扫描 70 条取证）：引擎 evidence 模板里 `反序列化错误` 是必然词，
+# 旧关键词表对它恒命中 ⇒ 所有反序列化 finding 在 LLM 降级时都被「本地规则确认」，
+# 其中包含两类与注入完全无关的形态：
+#   · `参数 X 的基线响应即出现 … 反序列化错误回显`（基线本来就是错误页，注入前后一致）；
+#   · `在响应/头中发现反序列化特征: …`（被动指纹，根本没发过 payload）。
+# 反过来「注入 + 后出现错误回显」与盲验证实锤才是真信号。三张形态互斥，按形态判别。
+_DESER_NON_INJECTION_FORMS = ("的基线响应即出现", "发现反序列化特征")
+_DESER_HARD_TOKENS = (
+    "实锤", "gadget", "ysoserial", "unsupported pickle", "no module named",
+    "not implemented for this type", "invalid object character",
+    "failed to deserialize", "deserialize",
+)
+
+
+def _deser_injection_evidence(vuln: Dict) -> bool:
+    """反序列化 finding 是否携带「注入导致」的证据形态（而非基线错误页/被动指纹）。
+
+    仅做形态判别，不改引擎产出、不加网络请求。`deser_confirmed` 硬标志由调用方先行拦截。
+    """
+    ev = str(vuln.get("evidence", "") or "")
+    evl = ev.lower()
+    if not evl:
+        return False
+    # ① 基线错误页 / 被动指纹：与注入无关，不得当作本地规则确认
+    if any(f in ev for f in _DESER_NON_INJECTION_FORMS):
+        return False
+    # ② 注入后出现错误回显：真信号
+    if "注入" in ev and "反序列化错误回显" in ev:
+        return True
+    # ③ 引擎侧硬词（盲验证实锤 / gadget 链 / 序列化异常类名）
+    return any(k in evl for k in _DESER_HARD_TOKENS)
+
 def _local_rule_verify(self, vuln: Dict) -> str:
     """LLM 降级时的本地规则验证（纯静态，0 成本）。
 
@@ -201,11 +234,9 @@ def _local_rule_verify(self, vuln: Dict) -> str:
         )):
             return "ldap_error_marker"
     if "反序列化" in vuln_type or "deser" in vuln_type_l:
-        if any(k in ev for k in (
-            "反序列化错误", "实锤", "gadget", "ysoserial", "readobject",
-            "deserialize", "failed to deserialize", "unsupported pickle",
-            "no module named", "not implemented for this type",
-        )):
+        # 2026-11-08 C 修复：原关键词表含 `反序列化错误`（引擎 evidence 模板必然词）
+        # ⇒ 对任意反序列化 finding 恒命中，族内零区分度。改为形态判别。
+        if _deser_injection_evidence(vuln):
             return "deser_error_marker"
     _nosql_local = ("nosql" in vuln_type_l) or ("mongodb" in vuln_type_l) or ("非关系" in vuln_type)
     if _nosql_local:
@@ -371,11 +402,8 @@ def _technical_signal_present(vuln: Dict) -> bool:
         )):
             return True
     if "反序列化" in str(vuln.get("type", "")) or "deser" in vuln_type:
-        if any(k in evl for k in (
-            "反序列化错误", "实锤", "gadget", "ysoserial", "readobject",
-            "deserialize", "failed to deserialize", "invalid object character",
-            "unsupported pickle", "no module named", "not implemented for this type",
-        )):
+        # 2026-11-08 C 修复：与 _local_rule_verify 共用同一形态判据（两张表口径不得分裂）
+        if _deser_injection_evidence(vuln):
             return True
     _nosql_type = "nosql" in vuln_type or "mongodb" in vuln_type or "非关系" in vuln_type
     if _nosql_type:
@@ -2576,6 +2604,12 @@ async def _verify_all_findings(self):
                 raise outcome
             ai_result = outcome
             ai_confirmed = ai_result.get("confirmed", False)
+            # B 修复（2026-11-08）：区分「AI/技术验证确认」与「LLM 降级时的本地关键词兜底」。
+            # WHY：本地兜底（:2336-2351）把 ai_result["confirmed"] 置 True，随后 confirm 分支
+            # 无差别写 severity=High / confidence=高 并计 confirmed_count ⇒ 纯文本关键词命中
+            # 被记账成「AI 交叉验证确认的真漏洞」。真实扫描 70 条里这一类是假阳性放大器之一。
+            _verif_method = str(ai_result.get("verification_method") or "")
+            _local_rule_backed = _verif_method.startswith("local_rule:")
             if ai_confirmed:
                 # 安全验证（仅对比响应，不提取数据）
                 _differential_demoted = False
@@ -2657,6 +2691,11 @@ async def _verify_all_findings(self):
                 if _differential_demoted:
                     vuln["severity"] = "Medium"
                     vuln["confidence"] = "中（差分级疑似，待人工复核）"
+                elif _local_rule_backed:
+                    # 本地规则只证明「证据文本自洽」，不证明可利用 ⇒ 保留引擎原 severity
+                    # （不在此处凭关键词抬档），置信度标待人工复核，且不计入 confirmed_count。
+                    vuln["severity"] = vuln.get("severity", "Medium") or "Medium"
+                    vuln["confidence"] = "中（本地规则背书，待人工复核）"
                 else:
                     vuln["severity"] = ai_result.get("severity", "High") if ai_confirmed else "High"
                     vuln["confidence"] = "高"
@@ -2672,8 +2711,11 @@ async def _verify_all_findings(self):
                 verified_count += 1
                 # 只有这一支是真确认（`verify_passed` 账本同源）。其余 8 处
                 # `verified_count += 1` 都是「处理完但未确认」，不得进这个计数。
+                # 守卫 test_severity_verdict_split_guard 要求这行字面量存在（差分降级不得计数）；
+                # 本地规则背书同样不计入真确认，故在其内部再判一层，不动外层字面量。
                 if not _differential_demoted:
-                    confirmed_count += 1
+                    if not _local_rule_backed:
+                        confirmed_count += 1
                 logger.info(f"   ✅ 确认漏洞： {vuln_type} (参数： {vuln_param})")
             else:
                 evidence = vuln.get('evidence', '')
@@ -3051,7 +3093,7 @@ async def _verify_cross(
                         system=("Answer ONLY a single JSON object per the schema; "
                                 "no markdown, no extra text."),
                         temperature=0.1,
-                        max_tokens=400,
+                        max_tokens=settings.verify_cross_max_tokens,
                         force_json=True,
                         wrap_data=True,  # 安全加固
                         use_cache=True,  # P1-2: 语义缓存（1h TTL，重复验证命中直接返回）
@@ -3081,7 +3123,9 @@ async def _verify_cross(
                 *(ask_model(provider_key, client) for provider_key, client in selected_models),
                 return_exceptions=True
             ),
-            timeout=30
+            # 2026-11-05：总闸必须 ≥ 单路超时（60s）+ 余量，否则 30s 先掐总闸，
+            # 单路 wait_for 放宽就是白改（glm 思考耗尽三连的共犯）。
+            timeout=max(60.0, float(_VERIFY_CROSS_TIMEOUT) + 15.0)
         )
         # 投票明细：只有"**成功返回并给出判定**"的路由才计入 votes。
         # 调用失败 / 解析失败 = 验证基础设施不可用 = **弃权**（不计票、不拉高门槛）。
@@ -3173,7 +3217,12 @@ async def _verify_cross(
         return {**base, "confirmed": False, "confidence": "low"}
     except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
         logger.warning(f"AI验证失败: {e}")
-        return {"confirmed": False, "votes": [], "severity": "Low"}
+        # 2026-11-05：总闸超时兜底必须带 insufficient_evidence —— 上游 :2725 读
+        # `ai_result.get("insufficient_evidence")` 判「未能验证」，缺键会走
+        # verify_ai_nonvuln 分支把「基础设施弃权」误判成「判定非漏洞」丢真发现
+        # （testasp 实测 9 条被丢）。与 :3065-3069 单路超时弃权语义对齐。
+        return {"confirmed": False, "votes": [], "severity": "Low",
+                "insufficient_evidence": True}
 async def _poll_collaborator_callback(self, expected_scan_id: Optional[str] = None):
     """Poll the configured OOB provider and return the matching interaction.
 

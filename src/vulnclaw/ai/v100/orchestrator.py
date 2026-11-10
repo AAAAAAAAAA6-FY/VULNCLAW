@@ -2517,8 +2517,30 @@ class V100Orchestrator(FindingEvidenceMixin):
               （见 phases_executor._merge_react_findings），与引擎来源（engine）区分，
               进入 verify 与报告；不破坏既有 finding 结构，source 为新增可选字段。
         """
+        # ASTRA①-2: 决策漏斗计数（加性观测，零行为变更；settings.react_funnel_trace 控制）
+        funnel = getattr(self, "_react_funnel", None)
+        if funnel is None and settings.react_funnel_trace:
+            funnel = {
+                "enable_react_dive": bool(settings.enable_react_dive),
+                "react_dive_force": bool(settings.react_dive_force),
+                "enable_agent_roles": bool(settings.enable_agent_roles),
+                "react_tool_loop": bool(settings.react_tool_loop),
+                "hypothesis_ledger_enabled": bool(settings.hypothesis_ledger_enabled),
+                "ai_enabled": bool(getattr(self, "_ai_enabled", False)),
+                "danger_allowed": True,
+                "candidates": 0,
+                "dive_entered": 0,
+                "agents_spawned": 0,
+                "agent_reports": 0,
+                "merged": 0,
+            }
+            self._react_funnel = funnel
+        if funnel is not None:
+            funnel["enable_react_dive"] = bool(settings.enable_react_dive)
+            funnel["ai_enabled"] = bool(getattr(self, "_ai_enabled", False))
         if not settings.enable_react_dive:
             # 未开启 deep：保持与现状完全一致，交给 _run_react_deep_dive 打印"未开启"后返回。
+            logger.info("[ASTRA①-2] ReAct 漏斗: 出口=enable_react_dive=False（阶段整体关闭）")
             return await self._run_react_deep_dive()
         logger.info(
             "[S1] 深度挖掘 阶段启动（ReActAgent 单点深度：V100=广度覆盖，ReAct=深度推理）"
@@ -2527,6 +2549,9 @@ class V100Orchestrator(FindingEvidenceMixin):
             logger.warning(
                 "[S1] 深度挖掘 danger_guard 未放行，降级为本地确定性兜底（扫描继续，不启用 LLM 深挖）"
             )
+            if funnel is not None:
+                funnel["danger_allowed"] = False
+                logger.info("[ASTRA①-2] ReAct 漏斗: 出口=danger_guard 未放行（降级本地兜底） %s", funnel)
             return None
         return await self._run_react_deep_dive()
 
@@ -2754,6 +2779,15 @@ class V100Orchestrator(FindingEvidenceMixin):
         findings = getattr(self, "findings", None) or []
         chain_routes = sum(1 for f in findings if isinstance(f, dict) and f.get("source") == "chain_router")
         dive_count = sum(1 for f in findings if isinstance(f, dict) and f.get("source") == "react_agent")
+        # ASTRA①-2: 把 ReAct 漏斗计数并入 react_deep_dive 账本条目（加性观测）
+        funnel = getattr(self, "_react_funnel", None)
+        if funnel:
+            logger.info("[ASTRA①-2] ReAct 漏斗终值: %s", funnel)
+            try:
+                import json as _json  # 局部导入，避免扩大模块头部依赖面
+                logger.info("[ASTRA①-2] ReAct 漏斗终值(JSON): %s", _json.dumps(funnel, ensure_ascii=False))
+            except Exception:  # noqa: BLE001 - 观测失败不得影响账本
+                pass
         for name in ("chain_router", "react_deep_dive", "agent_coordinator"):
             if name not in stages:
                 continue
@@ -2763,6 +2797,8 @@ class V100Orchestrator(FindingEvidenceMixin):
                 entry["chain_routes"] = chain_routes
             elif name == "react_deep_dive":
                 entry["dive_count"] = dive_count
+                if funnel:
+                    entry["react_funnel"] = dict(funnel)
             elif name == "agent_coordinator":
                 entry["agents_dispatched"] = int(getattr(self, "_coord_dispatch_count", 0) or 0)
             ledger[name] = entry

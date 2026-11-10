@@ -1401,7 +1401,10 @@ class Settings(BaseSettings):
 
     # ========== Sprint 1: Provider 故障转移 ==========
     provider_priority: Annotated[List[str], NoDecode] = Field(
-        default_factory=lambda: ["zhipu", "aliyun"],
+        # 2026-11-10: keep zhipu only; aliyun/dashscope is exhausted (HTTP400 Arrearage).
+        #   ProviderFailover uses this default; a dead provider in the list causes repeated timeouts
+        #   whenever the primary fails. Add providers via .env PROVIDER_PRIORITY / AI_MODEL_CONFIGS.
+        default_factory=lambda: ["zhipu"],
         alias="PROVIDER_PRIORITY"
     )
     # 2026-10-05 补声明：熔断器阈值/超时。此前 `ai/provider_failover.py` 用

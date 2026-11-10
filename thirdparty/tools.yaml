@@ -40,7 +40,20 @@ tools:
     executable: ysoserial.bat
     # 用 Burp 自带 JRE（避免依赖系统 java）：thirdparty/BurpSuite V2026.7.3/jre/bin/java.exe
     # 调用形态：java -jar thirdparty/ysoserial/ysoserial-all.jar <payload> <cmd>
-    default_args: "-jar ../ysoserial/ysoserial-all.jar"
+    #
+    # 2026-10-26 P2（体检报告复核）：`default_args` 原为
+    #   "-jar ../ysoserial/ysoserial-all.jar"
+    # 但包装脚本 thirdparty/ysoserial.bat 自己**已经**拼了
+    #   "%JRE%" -jar "%~dp0ysoserial\ysoserial-all.jar" %*
+    # ⇒ 实际命令变成 `java -jar X.jar -jar ../ysoserial/ysoserial-all.jar <payload> <cmd>`，
+    # 第二个 `-jar` 被 ysoserial 当成 **payload 名** ⇒ 实测只打印 usage 表
+    # （`Usage: java -jar ysoserial-[version]-all.jar [payload] '[command]'`），
+    # 而真正需要的 payload 一次都没执行过。实测对照（同机）：
+    #   带 -jar → 打印 usage（未执行）
+    #   不带    → 真跑 payload（报 InaccessibleObjectException = JDK 模块化限制，
+    #             属另一件事：需要 --add-opens，见 ysoserial 文档）
+    # 修法：`default_args` 置空 —— jar 由包装脚本负责，调用点只传 payload 与命令。
+    default_args: ""
     timeout: 60
     output_format: text
     output_file: false
@@ -49,6 +62,18 @@ tools:
     # thirdparty/ZAP_2.17.0/zap.bat（ZAP 2.17.0）。headless 扫描：
     #   zap.bat -cmd -quickurl <url> -quickout <file> -quickprogress
     # 需先 zap.bat -daemon 起后台，再调 REST API；此处登记 CLI 形态。
+    #
+    # 2026-10-26 P2（体检报告复核）：`default_args: "-cmd"` 本身**不与**包装脚本重复
+    # —— thirdparty/zap-cli.bat 只是 `"%~dp0ZAP_2.17.0\zap.bat" %*` 的透传，
+    # `-cmd` 是 ZAP 自己的开关，必须由调用方给。故该字段保持不变。
+    # 真正的问题是**注释描述的形态与实际能力不符**：zap.bat 需要 `java`，
+    # 而本机实测 `./zap-cli.bat -cmd ...` 直接输出
+    #   'java' 不是内部或外部命令，也不是可运行的程序
+    # ⇒ 该工具在当前环境**不可用**（不是"已接线"）。这与 ysoserial 不同：
+    # 后者自带 Burp JRE 兜底，zap 没有。
+    # 期望：`tool_governance_audit.py --probe` 判 UNEXECUTABLE（2026-10-26 补的
+    # 中文标记正是为这条场景）。若将来装了 JRE 或改用 ZAP 自带 jre，
+    # 探针会自动转 EXECUTABLE —— 无需改本文件。
     default_args: "-cmd"
     timeout: 900
     output_format: text
@@ -292,3 +317,16 @@ tools:
     # 与"跑了但没结果"混为一谈），故必须配套 fail_output_markers 双条件判定。
     ok_returncodes: [0, 1]
     fail_output_markers: ["[error]"]
+
+  # 2026-11-10 工具治理修复：semgrep.exe 是 osemgrep(OCaml 原生)入口，
+  # 本机 Windows 证书存储异常导致任何子命令(含 -h)均崩：
+  #   Fatal error: exception Failure: ca_certs_iter_on_anchors: CertOpenSystemStore returned NULL
+  # pysemgrep.exe 是同包的纯 Python 入口，实测 -h RC=0 正常输出 usage。
+  # run_tool 经 resolve_configured_tool 读 executable 优先于注册名，
+  # 故生产调用链改指 pysemgrep.exe，避开崩溃入口；无需新建文件。
+  semgrep:
+    executable: pysemgrep.exe
+    default_args: ""
+    timeout: 300
+    output_format: json
+    output_file: false

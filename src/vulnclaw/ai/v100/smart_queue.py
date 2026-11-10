@@ -813,8 +813,22 @@ class SmartTaskQueue:
         return task_data
 
     def pending_count(self) -> int:
-        """待执行任务数（队列中尚未被消费者取走的任务）。用于 attack 阶段预算自适应。"""
-        return len(self._queue)
+        """待完成任务数（**队列中排队 + 已被取走仍在执行**）。用于 attack 阶段预算自适应。
+
+        2026-11-09（D9）：原实现 `return len(self._queue)` 只数堆内排队任务，
+        正在执行的 M 个任务不在分母里 ⇒ `budget / pending × 3` 的分母偏小 ⇒
+        单任务上限被放大，整段 attack 预算提前被吃光（后面排队的任务全被判
+        deadline_exhausted）。分母必须反映「真还剩多少活」，否则自适应分配
+        是在用一个漏算的量做除法。
+
+        `_pending_tasks` 是入队即登记、complete/fail/淘汰即移除的活账簿，
+        故 outstanding = 其中非 sentinel 的条目数；堆里可能残留已被完成但
+        尚未弹出的条目（get_next_full 会静默丢弃），所以两者取 max 才是上界。
+        """
+        _outstanding = len([
+            _tid for _tid in self._pending_tasks if _tid != DONE_SENTINEL_TASK_ID
+        ])
+        return max(len(self._queue), _outstanding)
 
     async def get_next_full(self) -> Optional[Tuple[str, Dict]]:
         """获取下一个 (task_id, task_data)。瓶颈3多消费者需要真实 task_id：

@@ -23,7 +23,13 @@ A1 在"应用状态机"上前向探索，回答"从这个状态能走到哪"；A
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Tuple
 
-from .capabilities import Capability, build_capabilities, produce_index, read_capabilities
+from .capabilities import (
+    Capability,
+    build_capabilities,
+    canonical_facts,
+    produce_index,
+    read_capabilities,
+)
 
 __all__ = [
     "ChainStep",
@@ -88,6 +94,13 @@ def _backward(need: FrozenSet[str], initial: FrozenSet[str],
     """后向递归：把 need 归约到 initial 可达，返回**按执行顺序**排列的动作列表。
 
     memo 既做记忆化也做**防环占位**（先置 None，成功再覆盖）——避免相互依赖的事实死循环。
+
+    **口径（P0-3，2026-11-05）**：进出的 `need` / `initial` 与 `cap.requires` 一律走
+    `canonical_facts` 归一后再做集合运算。此前直接用原样串，导致 `finding:ssrf`
+    （链能力 requires，手写小写）与 `finding:SSRF`（finding 能力 produces，原样）
+    集合差永不消掉 ⇒ 后向搜索找不到产出方 ⇒ 规划不出任何 `chain:*` 步骤。
+    归一只发生在**比较侧**：返回的计划里仍是原始 `Capability` 对象，
+    因此 `ChainStep.requires/produces` 保持原样文案（报告与断言都据此）。
     """
     if not (need - initial):
         return []
@@ -103,7 +116,7 @@ def _backward(need: FrozenSet[str], initial: FrozenSet[str],
     for cap in prod_idx.get(target, []):
         if cap.side_effect and not allow_side_effect:
             continue
-        sub_need = (need - {target}) | frozenset(cap.requires)
+        sub_need = (need - {target}) | canonical_facts(cap.requires)
         sub = _backward(frozenset(sub_need), initial, prod_idx, depth - 1,
                         allow_side_effect, memo)
         if sub is not None:
@@ -116,20 +129,29 @@ def _backward(need: FrozenSet[str], initial: FrozenSet[str],
 def blocking_facts(need: Sequence[str], initial: Sequence[str],
                    caps: Sequence[Capability], *, allow_side_effect: bool = False,
                    limit: int = 6) -> List[str]:
-    """哪些目标事实在给定动作集下**根本无从获得**（用于给出不可行原因）。"""
-    reachable = set(initial or ())
+    """哪些目标事实在给定动作集下**根本无从获得**（用于给出不可行原因）。
+
+    可达闭包同样走 `canonical_facts` 归一（P0-3）：否则会把"其实可达的目标事实"
+    报成阻塞项，给出一句与事实相反的不可行原因。返回仍是**调用方原样文案**
+    （目标事实由 goal 声明，报错要能对得上调用方的措辞）。
+    """
+    reachable = set(canonical_facts(initial))
     usable = [c for c in (caps or ())
               if isinstance(c, Capability) and (allow_side_effect or not c.side_effect)]
     changed = True
     while changed:                            # 事实可达闭包（不动点）
         changed = False
         for c in usable:
-            if all(f in reachable for f in c.requires):
-                for f in c.produces:
+            if canonical_facts(c.requires) <= reachable:
+                for f in canonical_facts(c.produces):
                     if f not in reachable:
                         reachable.add(f)
                         changed = True
-    return sorted(set(need or ()) - reachable)[: max(1, int(limit))]
+    blocked: List[str] = []
+    for raw in sorted(set(str(f) for f in (need or ()) if f)):
+        if raw not in reachable and raw.strip().lower() not in reachable:
+            blocked.append(raw)
+    return blocked[: max(1, int(limit))]
 
 
 def _to_steps(caps: Sequence[Capability]) -> List[ChainStep]:
@@ -151,9 +173,23 @@ def plan_goal(goal_id: str, goal_facts: Sequence[str],
         return chain
 
     usable = read_capabilities(caps, allow_side_effect=allow_side_effect)
+    # P0-4（2026-11-05）：finding 能力是**已知前置**，不是动作。
+    # 此前它被当成链上一步 ⇒ 规划出的链里含 `finding:0:SSRF` 这种"步"，
+    # 而这类步**没有任何执行器**（`_CHAIN_EXECUTORS` 里不可能有 finding 的映射）
+    # ⇒ `execute_chain` 记 no_executor_for_step ⇒ 整链 REQUIRED_STEP_UNPROVEN
+    # ⇒ 真执行通路**结构性**永不 proven（接上了却永远证明不了）。
+    # 正解：把 finding 能力的 produces 折进**初始事实**（它就是"已经拿到的东西"），
+    # 并从后向搜索的动作集里剔除 —— 于是规划结果只剩真正要执行的动作。
+    seed_caps = [c for c in usable if str(c.kind) == "finding"]
+    usable = [c for c in usable if str(c.kind) != "finding"]
     idx = produce_index(usable)
-    initial = frozenset(str(f) for f in (initial_facts or ()) if f)
-    plan = _backward(frozenset(gfacts), initial, idx, max(1, int(max_depth)),
+    seed_facts = frozenset().union(
+        *(canonical_facts(c.produces) for c in seed_caps)) if seed_caps else frozenset()
+
+    # P0-3：目标事实与初始事实都按**规范事实**参与搜索（原样文案仍留在
+    # `chain.goal_facts` 里，报告/诊断要看的是调用方声明的措辞）。
+    initial = canonical_facts(initial_facts) | seed_facts
+    plan = _backward(canonical_facts(gfacts), initial, idx, max(1, int(max_depth)),
                      allow_side_effect, {})
 
     if plan is None:

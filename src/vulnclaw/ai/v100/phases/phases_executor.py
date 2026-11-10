@@ -372,12 +372,40 @@ def _engine_task_target_allowed(self, task) -> tuple:
         return False, f"域校验异常: {_e}"
 
 
-def _sticky_mark_failed(self, task) -> None:
-    """D1.2: 记录 (engine,target,param) 失败次数，达阈值写墓碑黑名单。"""
+#: 不计入粘滞黑名单的失败原因 —— **预算/墙钟**造成的超时是调度侧信号，
+#: 不是「引擎不可用」。
+#:
+#: 事故形态（2026-11-09 D8 复核）：`_run_one_task` 外层 `wait_for(_lifecycle)`
+#: 到点后调 `_sticky_mark_failed`，同一 (engine,target,param) 第二次超时
+#: （`sticky_fail_threshold` 默认 2）就把该键写进墓碑 ⇒ 后续同键任务在
+#: `_execute_engine_check` 入口被永久跳过。慢的往往是整包/bundle 排队（D6 的
+#: `bundle_sem` 等锁计入同一预算），引擎自身可能一次都没超时 —— 于是"预算不足"
+#: 被固化成"引擎不可用"，该参数从此不再被任何引擎检测 = 系统性漏检。
+#: 超时本身已由 `complete_task(success=False)` + 账本 failed 事件留痕，不需要
+#: 再用墓碑表达一次。
+_STICKY_BUDGET_REASONS = frozenset(("task_timeout", "bundle_inner_timeout"))
+
+
+def _sticky_mark_failed(self, task, reason: str = "engine_error") -> None:
+    """D1.2: 记录 (engine,target,param) 失败次数，达阈值写墓碑黑名单。
+
+    reason="task_timeout" 等**预算类**原因只进观测计数（`_sticky_budget_counter`），
+    不写黑名单、也不污染引擎失败计数（见 `_STICKY_BUDGET_REASONS` 处的事故记录）。
+    """
     if not hasattr(self, "_sticky_fail_counter"):
         self._sticky_fail_counter = {}
         self._sticky_blacklist = set()
     key = (str(task.get("engine", "")), str(task.get("target", "")), str(task.get("param", "")))
+    if str(reason) in _STICKY_BUDGET_REASONS:
+        _budget_counter = getattr(self, "_sticky_budget_counter", None)
+        if not isinstance(_budget_counter, dict):
+            _budget_counter = self._sticky_budget_counter = {}
+        _budget_counter[key] = int(_budget_counter.get(key, 0)) + 1
+        logger.debug(
+            f"   [D1] 预算类超时（不入墓碑）: {key[0]}/{key[2]} 第"
+            f" {_budget_counter[key]} 次，reason={reason}"
+        )
+        return
     n = self._sticky_fail_counter.get(key, 0) + 1
     self._sticky_fail_counter[key] = n
     threshold = int(settings.sticky_fail_threshold)
@@ -993,6 +1021,13 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
                     [_SLOW_ENGINE_BUDGET_MULT.get(_e, 1.0) for _e in _slow_engines] or [1.0]
                 )
                 timeout = max(10.0, min(_task_cap * _bn * _slow_mult_task, budget, _task_cap_max))
+                # 2026-11-08（D2）：外层墙钟必须容得下"内层下限 + 余量"，
+                # 否则 clamp 的内层下限（10s）会击穿"外层 >= 内层 + 余量"不变量
+                # （例：外层 15s ⇒ 内层被下限顶到 10s ⇒ 10+10 > 15）。
+                # 抬外层下限而不是改 clamp：clamp 的下限语义被既有守卫钉死。
+                _outer_floor = _BUNDLE_OUTER_MARGIN_S + _BUNDLE_INNER_FLOOR_S
+                if timeout < _outer_floor:
+                    timeout = min(_outer_floor, budget)  # 预算不足时以 budget 为准
                 # 2026-11-07 修复（外层 >= 内层 + 余量）：把**最终**外层墙钟灌给 bundle 自身，
                 # 由 _execute_engine_bundle 用 clamp_bundle_inner_budget 把内层压进这个数之内。
                 # 为什么在这里而不是让 bundle 自己重算：上面这行是外层唯一的真值来源
@@ -1011,6 +1046,11 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
                 task["_bundle_outer_timeout_s"] = float(timeout)
     else:
         timeout = float(settings.engine_task_timeout_max_s or 240)
+        # 2026-11-08（D3）：此前这条分支（无全局截止）**不注入** bundle 外层墙钟
+        # ⇒ bundle 侧 clamp 收到 outer=None ⇒ 内层回到 90×3=270 而外层只有 240
+        # ⇒ 倒挂重演（外层先取消，内层 wait_for 一次都不触发）。
+        if task.get("type") == "engine_bundle":
+            task["_bundle_outer_timeout_s"] = float(timeout)
 
     async def _lifecycle():
         # 2026-10-24 阶段2 账本：started 事件 —— 真正进入执行（模型选择/限流/引擎调用）的起点。
@@ -1055,7 +1095,8 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
         self._task_pick_ts.pop(task_id, None)
         raise
     except asyncio.TimeoutError:
-        self._sticky_mark_failed(task)
+        # D8：预算/墙钟超时不得写粘滞墓碑（否则预算不足被固化成引擎不可用）。
+        self._sticky_mark_failed(task, reason="task_timeout")
         # 2026-10-24 账本：任务级超时 = 任务没跑完（此处持有真实 task_id 形参）。
         ledger_emit("failed", task_id=task_id, engine=task.get("engine") or task.get("type"),
                     target=task.get("url") or task.get("target"), param=task.get("param"),
@@ -1358,6 +1399,56 @@ def clamp_bundle_inner_budget(per_engine: float, outer_s: Any,
     return max(_BUNDLE_INNER_FLOOR_S, min(float(per_engine), outer - float(margin_s)))
 
 
+#: 引擎兜底 wait_for 的额外宽限（秒）：_execute_engine_check 的兜底上限 = 剩余预算 + 8s
+#: （引擎完全无视 deadline 卡死时才触发）。bundle 场景下这 8s 必须从**内层预算里预留**，
+#: 否则引擎兜底上限会顶穿 bundle 的内层 wait_for —— 两者同时到点、外层先砍 gather，
+#: 表现与 _BUNDLE_OUTER_MARGIN_S 处记录的"内层永不可达"事故逐字相同。
+_ENGINE_FALLBACK_GRACE_S = 8.0
+
+
+def engine_inner_budget_s(engine_name: str, base_s: Optional[float] = None,
+                          outer_s: Any = None) -> float:
+    """引擎自身预算（引擎 deadline 的计算基数）—— **唯一计算点**。
+
+    无 bundle 外层（直接调 _execute_engine_check）⇒ 基础预算（90s），保持既有语义
+    （tests/test_sqli_deadline_budget.py:432 钉住的正是这一口径）。
+
+    有外层 ⇒ 单引擎在 bundle 内的额度 = bundle_inner_budget_s([engine]) 压进外层之内，
+    再**预留**兜底宽限，保证引擎兜底 wait_for 严格小于 bundle 的内层 wait_for。
+    """
+    base = float(settings.engine_task_timeout_s if base_s is None else base_s)
+    if outer_s is None:
+        return base
+    try:
+        outer = float(outer_s)
+    except (TypeError, ValueError):
+        return base
+    if outer <= 0:
+        return base
+    per_engine = bundle_inner_budget_s([engine_name], base_s=base)
+    clamped = clamp_bundle_inner_budget(per_engine, outer_s)
+    return max(1.0, clamped - _ENGINE_FALLBACK_GRACE_S)
+
+
+def _react_funnel_bump(orch: Any, key: str, n: int = 1) -> None:
+    """给 ReAct 漏斗计数器 +n（orchestrator._react_funnel）。
+
+    为什么不用 orchestrator._funnel_bump：那是**另一个**字典（self._funnel，
+    键为 engine_hits/queued_for_verify/...），且未知 kind 会被静默丢弃 ⇒
+    candidates/dive_entered/agents_spawned/agent_reports/merged 永远打不上点
+    （2026-11-08 实测：ReAct 漏斗终值恒 0，与"报告 candidates=0 而候选有 20 个"矛盾）。
+
+    本函数是**模块级**函数（不是 self.X）⇒ 不触发 phase 绑定守卫。
+    """
+    funnel = getattr(orch, "_react_funnel", None)
+    if not isinstance(funnel, dict):
+        return
+    cur = funnel.get(key)
+    if not isinstance(cur, int) or isinstance(cur, bool):
+        return
+    funnel[key] = cur + int(n)
+
+
 async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
     """Run bundled engine checks concurrently, then request one batch AI verdict.
 
@@ -1420,6 +1511,17 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
     # outer 为 None（测试直接调用本函数）⇒ 不钳制，保持该入口既有语义。
     _per_engine = clamp_bundle_inner_budget(
         bundle_inner_budget_s(engines), task.get("_bundle_outer_timeout_s"))
+    # 2026-11-08（D2）：clamp 的内层下限 _BUNDLE_INNER_FLOOR_S 在外层过小时会**击穿**
+    # "外层 >= 内层 + margin"不变量（例：外层 15s ⇒ 内层被下限顶到 10s ⇒ 10+10>15）。
+    # clamp 语义本身被既有守卫钉死不可改 ⇒ 这里在**使用侧**兜底压低内层。
+    _outer_raw = task.get("_bundle_outer_timeout_s")
+    try:
+        _outer_val = float(_outer_raw) if _outer_raw is not None else None
+    except (TypeError, ValueError):
+        _outer_val = None
+    if _outer_val is not None and _outer_val > 0:
+        _per_engine = min(
+            _per_engine, max(1.0, _outer_val - _BUNDLE_OUTER_MARGIN_S))
 
     async def _run_one(engine_name: str):
         # 2026-10-22（bundle_sem 等锁计时外漏点）：wait_for 必须包住信号量获取。
@@ -1428,8 +1530,12 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
         # 拿到锁的引擎反而在 84.5s 内正常返回 ⇒ 0 条「[Bundle] 子超时」warning，整份 gather
         # 只能被外层 wait_for(_lifecycle) 砍掉，全部 finding 蒸发（R21 /ssrf、/cmdi-blind）。
         # 现在等锁也计入同一 _per_engine 预算：锁拿不到就判该引擎子超时，其余引擎结果保留。
+        # 2026-11-08（D1）：内层截止时间取"从派发起算"的绝对时刻 ⇒ 等锁消耗被算进去
+        # （bundle_sem 全局闸门下后队引擎可能等很久），引擎据此收口自己的 deadline。
+        _inner_deadline = time.monotonic() + _per_engine
         try:
-            return await asyncio.wait_for(_one_locked(engine_name), timeout=_per_engine)
+            return await asyncio.wait_for(
+                _one_locked(engine_name, _inner_deadline), timeout=_per_engine)
         except asyncio.TimeoutError:
             logger.warning(
                 "   ⏱ [Bundle] 引擎 %s 子超时（%.0fs），跳过该引擎（其余引擎结果保留）",
@@ -1462,12 +1568,13 @@ async def _execute_engine_bundle(self, task: Dict) -> Optional[Dict]:
     # 杜绝子任务以 "cancelling" 态堆积成孤儿协程。仅做取消回收、不加硬超时，
     # 避免误杀合法慢引擎导致漏检（fail-closed 优先于速度）。
 
-    async def _one_locked(engine_name: str) -> Optional[Dict]:
+    async def _one_locked(engine_name: str, inner_deadline: float) -> Optional[Dict]:
         async with bundle_sem:
             return await self._execute_engine_check({
                 **task,
                 "type": "engine_check",
                 "engine": engine_name,
+                "_bundle_inner_deadline_ts": float(inner_deadline),
             })
 
     gather_task = asyncio.gather(*(_run_one(name) for name in engines), return_exceptions=False)
@@ -1614,6 +1721,9 @@ async def _run_react_deep_dive(self):
         await self._run_multi_agent_dive()
         return
     candidates = self._collect_react_candidates()
+    # 2026-11-08（D11）：ReAct 漏斗计数器此前**零写入点** ⇒ 终值恒 0
+    # （与"报告 candidates=0 而实际候选有 20 个"直接矛盾）。
+    _react_funnel_bump(self, "candidates", len(candidates))
     if not candidates:
         logger.info("ℹ️ [ReActDive] 无本地判定模糊参数，跳过深挖")
         return
@@ -1637,6 +1747,7 @@ async def _run_react_deep_dive(self):
             logger.debug(f"[ClueEngine] 预生成线索失败（继续深挖）: {_ce}")
 
     total_merged = 0
+    _react_funnel_bump(self, "dive_entered", 1)
     for param in candidates[:max_params]:
         try:
             agent = ReActAgent(self.target, self.session, max_iterations=max_iters, focus_param=param, stage="execute")
@@ -1963,6 +2074,7 @@ def _merge_react_findings(self, report: Dict, param: str) -> int:
             v["severity"] = "Medium"
         self._add_finding(v)
         merged += 1
+    _react_funnel_bump(self, "merged", merged)
     if merged:
         logger.info(f"🤖 [ReActDive] 参数 {param} 深挖产出 {merged} 个 finding（source=react_agent）")
     return merged
@@ -2633,6 +2745,7 @@ async def _run_multi_agent_dive(self):
         logger.info("ℹ️ [MultiAgent] 纯引擎模式（AI 未配置），跳过")
         return
     candidates = self._collect_react_candidates()
+    _react_funnel_bump(self, "candidates", len(candidates))
     if not candidates:
         logger.info("ℹ️ [MultiAgent] 无本地判定模糊参数，跳过")
         return
@@ -2650,6 +2763,7 @@ async def _run_multi_agent_dive(self):
     )
     blackboard = Blackboard()
     total_merged = 0
+    _react_funnel_bump(self, "dive_entered", 1)
     for param in candidates[:max_params]:
         try:
             agents = [
@@ -2657,6 +2771,7 @@ async def _run_multi_agent_dive(self):
                            focus_param=param, role=r, blackboard=blackboard)
                 for r in roles
             ]
+            _react_funnel_bump(self, "agents_spawned", len(agents))
             for a in agents:
                 if getattr(self, "memory", None) is not None:
                     a.memory = self.memory
@@ -2686,6 +2801,7 @@ async def _run_multi_agent_dive(self):
                 results = await asyncio.gather(*[a.run() for a in agents], return_exceptions=True)
                 reports = [r for r in results if isinstance(r, dict)]
 
+            _react_funnel_bump(self, "agent_reports", len(reports))
             raw_findings = []
             for rep in reports:
                 raw_findings.extend((rep or {}).get("vulnerabilities") or [])
@@ -3709,7 +3825,29 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
     # 而 120 > 90 ⇒ 这层永不触发、纯属死代码，引擎拿不到任何预算信息，只能被整轮砍掉。
     # 改法：把墙钟 deadline 灌进 kwargs，让引擎自己按阶段提前收口并返回已确认结果；
     # 这里的 wait_for 退化为**兜底**（引擎完全无视 deadline 卡死时才生效），留 5s 余量。
-    _engine_budget = float(settings.engine_task_timeout_s or 90)
+    # 2026-11-08（D1 修复）：引擎自身预算此前**恒为 90s**（不读 bundle 外层）
+    # ⇒ 内层 wait_for 恒 84.5s，而 bundle 实际给 slow 引擎（如 sqli 实测 avg 71s）
+    # 的额度是 270/230s ⇒ 引擎被外层 L4 取消时**已经跑出的结果一并丢弃**。
+    # 修法：存在 bundle 外层时，引擎预算 = bundle_inner_budget_s([engine]) 压进外层
+    # （唯一公式，仍经 clamp_bundle_inner_budget），并预留兜底宽限；
+    # 无外层（直接调 engine_check）保持 90s 既有口径。
+    _base_budget = float(settings.engine_task_timeout_s or 90)
+    _engine_budget = _base_budget
+    _bundle_outer = task.get("_bundle_outer_timeout_s")
+    if _bundle_outer is not None:
+        _engine_budget = engine_inner_budget_s(
+            engine_name, base_s=_base_budget, outer_s=_bundle_outer)
+    # bundle 内层剩余时间（含等锁消耗）：引擎预算不得越过它，否则引擎兜底
+    # wait_for 会顶穿 bundle 的内层 wait_for。
+    _inner_abs = task.get("_bundle_inner_deadline_ts")
+    if _inner_abs is not None:
+        try:
+            _remaining = float(_inner_abs) - time.monotonic()
+        except (TypeError, ValueError):
+            _remaining = None
+        if _remaining is not None:
+            _cap = max(1.0, _remaining - _ENGINE_FALLBACK_GRACE_S)
+            _engine_budget = max(1.0, min(_engine_budget, _cap))
     # 2026-10-21 修（R19 实测 bundle 子超时 9 次 ⇒ 已确认 finding 整份丢失）：
     # 内层引擎 deadline 必须显著小于外层 wait_for，否则外层先到点取消协程。
     # 旧实现：内层 deadline = 预算-3s(87s)，内层 wait_for = 剩余+5s(92s)，而外层
@@ -3718,6 +3856,9 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
     # 现：内层 deadline = 预算-15%(76.5s)，引擎按 deadline 自行收口并返回部分结果；
     #     内层 wait_for = 剩余+8s(84.5s) 仍 < 外层(90s) ⇒ 结果先于取消返回。
     _kill_margin = max(4.0, min(20.0, _engine_budget * 0.15))
+    #: 引擎兜底 wait_for 的**真实**上限（用于日志/账本口径，不再单独写一份数字）：
+    #: = deadline 剩余 + grace，与上面 wait_for 的表达式逐字同源。
+    _engine_timeout_cap = max(1.0, max(1.0, _engine_budget - _kill_margin)) + _ENGINE_FALLBACK_GRACE_S
     # 共享单例 engine：max_payloads 被本调用改写 ⇒ 必须在 finally 恢复原值，否则同一
     # 引擎被多参数/多目标并发调度时会互相串改 payload 上限（并发串改风险）。
     _orig_max_payloads = None
@@ -3750,8 +3891,10 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 session=self.session,
                 **kwargs
             ),
-            # 兜底上限 = 剩余预算 + 5s；正常路径由引擎自己在 deadline 前收口
-            timeout=max(1.0, kwargs["deadline"] - time.monotonic()) + 8.0
+            # 兜底上限 = deadline + _ENGINE_FALLBACK_GRACE_S（与 bundle 内层预留同一个常量，
+            # 不得在此再写第二份数字：两处必须恒等，否则引擎兜底会顶穿 bundle 内层 wait_for
+            # —— 表现与 _BUNDLE_OUTER_MARGIN_S 记录的"内层永不可达"事故逐字相同）。
+            timeout=max(1.0, kwargs["deadline"] - time.monotonic()) + _ENGINE_FALLBACK_GRACE_S
         )
         # 引擎**成功返回**后才记完成（超时/异常走下面 except，不写 checkpoint ⇒ 下轮可重试）
         if _cp2 is not None:
@@ -3864,12 +4007,12 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
         # 超时是"引擎命中被丢"的主要来源之一。
         # 2026-10-20：内层硬编码 120 已改成「引擎预算 + 5s 兜底」，这里按实际预算上报。
         self._funnel_bump("dropped", 1, "engine_timeout")
-        logger.warning(f"   ⏭️ 引擎检查超时({_engine_budget + 5.0:.0f}s): {engine_name} {param}")
+        logger.warning(f"   ⏭️ 引擎检查超时({_engine_timeout_cap:.0f}s): {engine_name} {param}")
         # 统一台账：超时=**没测完**，不是"没问题"。复核 AI 可据此单独重跑该引擎+参数。
         self._pending_review_add(
             kind="gap", reason="engine_timeout",
             extra={"engine": engine_name, "param": param, "target": str(target),
-                   "timeout_s": round(_engine_budget + 5.0)})
+                   "timeout_s": round(_engine_timeout_cap, 1)})
         self._record_engine_metric(engine_name, time.monotonic() - _t0, hit=False, timeout=True)
         if _ledger is not None:
             try:
@@ -3880,7 +4023,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
         ledger_emit("skipped", task_id=_tid(task), engine=engine_name,
                     target=str(target), param=param, source="phases_executor",
                     detail={"reason": "engine_timeout", "kind": "engine_check",
-                            "budget_s": round(_engine_budget + 5.0, 1)})
+                            "budget_s": round(_engine_timeout_cap, 1)})
         return None
     except Exception as e:  # noqa: BLE001
         error_str = str(e)

@@ -650,6 +650,8 @@ class IDORScanner:
                         if score >= 2:
                             admin_roles.append(role)
 
+                # 2026-11-09 恒真放大器收口：len>100 catch-all + 泛词 score>=2 是 SPA/页脚
+                # 兜底页常态，缺高低权限响应差分 ⇒ 任何站点恒报 High。仅降级声称待人工复核。
                 if admin_roles:
                     if len(admin_roles) == len(roles):
                         continue
@@ -657,9 +659,10 @@ class IDORScanner:
                     findings.append({
                         'url': test_url,
                         'type': '垂直越权-管理路径访问',
-                        'severity': 'High',
-                        'engine_confidence': '高',
-                        'confidence': 'high',
+                        'severity': 'Info',
+                        'engine_confidence': '低',
+                        'confidence': 'low',
+                        'needs_manual': True,
                         'evidence': f"低权限角色可访问管理路径: {', '.join([r for r in roles if r not in admin_roles])}",
                         'accessible_roles': admin_roles,
                         'recommendation': '检查权限中间件配置'

@@ -2730,7 +2730,7 @@ class AgentCoordinator:
                 if callable(key_fn):
                     try:
                         _k = key_fn(f)
-                    except Exception:  # noqa: BLE001
+                    except Exception:  # noqa: BLE001 - 单条 finding key_fn 异常只跳过该条，不得中断整批入队
                         audit_suppressed()
                         continue
                     if _k in queued_keys:
@@ -2762,7 +2762,7 @@ class AgentCoordinator:
                     _loop.create_task(_notify(1))
             except RuntimeError:
                 pass  # 没有运行中的事件循环（同步测试/CLI 收尾）⇒ 跳过
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 流式通知失败不影响已入队 finding（通知是可丢增强）
                 audit_suppressed()
             logger.info(f"   🔀 [AgentCoordinator] 副 agent 发现入验证队列: {enqueued} 条")
 

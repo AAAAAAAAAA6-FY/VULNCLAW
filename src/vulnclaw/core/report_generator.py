@@ -17,7 +17,11 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from vulnclaw.core.finding_schema import apply_schema_inplace
+from vulnclaw.core.finding_schema import (
+    apply_schema_inplace,
+    classify_finding_kind,
+    KIND_ADVISORY,
+)
 from vulnclaw.core.logger import logger
 from vulnclaw.core.utils import ensure_scheme
 
@@ -766,6 +770,67 @@ def _truncate_text(value, max_chars: int) -> str:
         return text[:max_chars].rstrip()
     return text[: max_chars - len(suffix)].rstrip() + suffix
 
+# ============================================================
+# finding_kind 分离：真漏洞 vs 配置建议（advisory）
+# ============================================================
+def _advisory_key(finding: Any) -> str:
+    """advisory 去重键：同 (url, type, parameter) 视为同一条建议。"""
+    if not isinstance(finding, dict):
+        return ""
+    return "|".join((
+        str(finding.get("url", "")),
+        str(finding.get("type", "")),
+        str(finding.get("parameter", "") or ""),
+    ))
+
+
+def separate_advisories(report_data: Dict[str, Any]) -> Dict[str, Any]:
+    """把"配置建议"类 finding 从 vulnerabilities 里挑出来，单列到 advisories。
+
+    口径（唯一真源在 ``core.finding_schema.classify_finding_kind``）：
+      · ``finding_kind == "advisory"`` ⇒ 进 ``report_data["advisories"]``；
+      · 其余（含未知类型、非 dict 脏数据）⇒ 留在 ``report_data["vulnerabilities"]``。
+
+    契约（三条，写死是为了不让下一个人改坏）：
+      1. **只增不删**：不删任何既有顶层键；``advisories`` / ``advisory_count`` /
+         ``vulnerability_count`` 是**新增**键。
+      2. **脏数据不丢**：非 dict 条目无法分类 ⇒ 留在 vulnerabilities（fail-safe）。
+      3. **幂等**：重复调用结果一致（已挑出的建议不会被二次重复计入）。
+
+    背景（为什么需要这条链路）：真实扫描（testaspnet 70 条 finding）里
+    "缺安全头 / 版本泄露 / 目录存在性"这类**加固建议**与 SSRF / 反序列化 /
+    XSS 等**真漏洞**混在同一个顶层 vulnerabilities 列表，verdict 大面积
+    pending_review ⇒ 真漏洞被淹没。本函数把两类分开记账：顶层 vulnerabilities
+    只留真漏洞，建议进 advisories（并附计数）。
+    """
+    if not isinstance(report_data, dict):
+        return report_data
+    raw = report_data.get("vulnerabilities")
+    vulns = raw if isinstance(raw, list) else []
+    existing = report_data.get("advisories")
+    advisories = list(existing) if isinstance(existing, list) else []
+    seen = set(_advisory_key(a) for a in advisories)
+    kept = []
+    for v in vulns:
+        if isinstance(v, dict) and classify_finding_kind(v) == KIND_ADVISORY:
+            key = _advisory_key(v)
+            if key in seen:
+                continue
+            seen.add(key)
+            advisories.append(v)
+            # 就地补写 schema 附加键（含 finding_kind="advisory"）——
+            # 与 vulnerabilities 走 apply_schema_inplace 同一条链路。
+            apply_schema_inplace(v)
+            continue
+        kept.append(v)
+    if isinstance(raw, list):
+        report_data["vulnerabilities"] = kept
+    report_data["advisories"] = advisories
+    report_data["advisory_count"] = len(advisories)
+    report_data["vulnerability_count"] = sum(1 for v in kept if isinstance(v, dict))
+    return report_data
+
+
 def compact_report(report_data, detail: str = "summary", max_findings: int = 25, max_evidence: int = MAX_EVIDENCE_LENGTH):
     """???????????? CLI/API ???????
 
@@ -778,6 +843,9 @@ def compact_report(report_data, detail: str = "summary", max_findings: int = 25,
         raise ValueError(f"unsupported detail={detail!r}")
 
     base = dict(report_data or {})
+    # 先分离：建议不占"漏洞"名额，也不占展示窗口（否则 12 条"缺安全头"
+    # 会把真漏洞挤出 25 条展示上限）。
+    separate_advisories(base)
     vulns = normalize_vulns(base.get("vulnerabilities", []))
     severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "unknown": 0}
     type_counts = {}
@@ -908,6 +976,9 @@ def enrich_report(report_data):
     B1：同时就地补写 finding schema v1 附加键（apply_schema_inplace，纯新增，
     非 dict 条目跳过，保证坏 finding 不阻断报告链路）。
     """
+    # 2026-11-08：先分离"配置建议"⇒ 顶层 vulnerabilities 只留真漏洞，
+    # distribution / severity 卡片等派生统计只按真漏洞算（建议单列 advisories）。
+    separate_advisories(report_data)
     vulns = normalize_vulns(report_data.get("vulnerabilities") or [])
     # 2026-10-04：`build_distribution` 的入参改为**去重后**的 vulns。
     # 它产出的 `distribution.by_severity` 被 HTML 分布图/严重级卡片与 PDF 表格**共用**；
@@ -2775,6 +2846,9 @@ def generate_poc_artifacts(report_data: Dict, base_dir: str, max_artifacts: int 
     - 优先 Critical/High，上限 max_artifacts（默认 20）防产物爆炸。
     - 全链异常隔离：单条失败只跳过该条，绝不上抛。
     """
+    # 扫描主链路在 JSON 落盘前会调本函数 ⇒ 分离在**落盘前**生效，
+    # 报告文件里顶层 vulnerabilities 即为纯真漏洞，advisories 单列。
+    separate_advisories(report_data)
     vulns = normalize_vulns(report_data.get("vulnerabilities", [])) or []
     if not vulns:
         return []
@@ -3382,6 +3456,7 @@ __all__ = [
     "suggest_remediation",
     "build_distribution",
     "enrich_report",
+    "separate_advisories",
 
     "compact_report",
     "generate_markdown_report",

@@ -300,9 +300,17 @@ async def run_engine(engine_name, target=None, url=None, param=None, session=Non
 
     has_scan, has_check = engine_capability(engine)
     own_session = session is None
+    _lease_ctx = None
     if own_session:
-        from vulnclaw.core.utils import get_shared_session, close_shared_session
-        session = await get_shared_session(target=target)
+        # 2026-11-05（爬虫 Session is closed 翻案）：这里拿的是**全局共享单例**
+        # （get_shared_session），不是本函数私有的会话——原 finally 直接
+        # close_shared_session() 会把并发中其他引擎正在用的会话关掉，
+        # 下游 _http_request 重试循环复用死引用 ⇒ 3 连败耗尽
+        # "Session is closed"。改用租约：只有最后一个租约释放才真正关闭。
+        from vulnclaw.core.utils import shared_session_lease
+        _lease_ctx = shared_session_lease(target=str(target))
+        session = await _lease_ctx.__aenter__()
+        own_session = False  # 收尾改由 finally 里的 lease 退出负责
     # P4-2: 机器事实覆盖账本（旁路记账，异常零传播——绝不影响引擎执行语义）
     try:
         from vulnclaw.core.coverage import get_coverage_ledger
@@ -356,8 +364,15 @@ async def run_engine(engine_name, target=None, url=None, param=None, session=Non
         raise
     finally:
         if own_session:
+            # 旧路径保留（session 由调用方传入且为 None 的历史形态）——
+            # 现代码 own_session 恒 False，走上面的租约退出。
             from vulnclaw.core.utils import close_shared_session
             await close_shared_session()
+        elif _lease_ctx is not None:
+            try:
+                await _lease_ctx.__aexit__(None, None, None)
+            except Exception:  # noqa: BLE001 - 收尾路径绝不外抛
+                audit_suppressed()
 
 
 # ============================================================

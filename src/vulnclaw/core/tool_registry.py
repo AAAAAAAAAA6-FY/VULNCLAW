@@ -1805,6 +1805,7 @@ async def run_tool(
         gov = None
 
     ok = False
+    _cancelled = False  # 2026-11-05：预算取消不是工具失败，不得计入治理健康
     error = ""
     result: Optional[Dict[str, Any]] = None
     try:
@@ -1817,8 +1818,15 @@ async def run_tool(
         # 让 tool_usage.jsonl 里不再出现 error="" 的无信息失败行（EHole 曾如此）。
         error = str(result.get("error") or result.get("success_reason") or "")
         return result
+    except asyncio.CancelledError:
+        # 2026-11-05（ffuf 连败 31 次翻案）：phases_recon 组时间片 wait_for 取消
+        # 是预算管理，不是工具失败——CancelledError 是 BaseException 穿透 except
+        # Exception，ok 恒 False ⇒ 每次取消 = ToolGov 连败+1，结构性永久毒化
+        # （ffuf cf=31，degraded 600s 反复触发）。取消时跳过 post_run。
+        _cancelled = True
+        raise
     finally:
-        if gov is not None:
+        if gov is not None and not _cancelled:
             # 2026-11-01：`usage_extra` 让调用方把**只有它才知道**的度量
             # （nuclei 的 `-sj` 覆盖率/请求数/错误数）带进审计行。
             # 传 callable 时在 finally 里对 result 求值 —— 覆盖率只有进程跑完

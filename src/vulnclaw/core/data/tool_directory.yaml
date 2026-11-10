@@ -279,7 +279,7 @@ tools:
     capability: sast
     evidence_shape: "code_findings[]"
     when_to_use: "有源码且允许静态分析"
-    limitations: "无源码或语言不支持时不可用"
+    limitations: "无源码或语言不支持时不可用；本机 osemgrep(OCaml) 入口因 Windows 证书存储异常(平台不兼容)不可用，生产经 tools.yaml executable=pysemgrep.exe 走纯 Python 入口"
     side_effect: read
     danger: safe
     # pip 安装（非 thirdparty 二进制）：get_tool_path 找不到时回退裸名 "semgrep" 走 PATH。
