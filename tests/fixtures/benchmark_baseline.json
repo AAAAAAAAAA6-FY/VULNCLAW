@@ -191,20 +191,20 @@
     },
     {
       "engine": "dns_rebinding",
-      "TP": 0,
-      "FN": 2,
+      "TP": 2,
+      "FN": 0,
       "FP": 0,
       "TN": 2,
-      "detect_rate": 0.0,
+      "detect_rate": 100.0,
       "false_rate": 0.0
     },
     {
       "engine": "dns_security",
-      "TP": 0,
-      "FN": 2,
+      "TP": 2,
+      "FN": 0,
       "FP": 0,
       "TN": 1,
-      "detect_rate": 0.0,
+      "detect_rate": 100.0,
       "false_rate": 0.0
     },
     {
@@ -299,11 +299,11 @@
     },
     {
       "engine": "http2_ws",
-      "TP": 0,
-      "FN": 2,
+      "TP": 2,
+      "FN": 0,
       "FP": 0,
       "TN": 1,
-      "detect_rate": 0.0,
+      "detect_rate": 100.0,
       "false_rate": 0.0
     },
     {
@@ -317,11 +317,11 @@
     },
     {
       "engine": "idor_dual_session",
-      "TP": 0,
-      "FN": 3,
+      "TP": 3,
+      "FN": 0,
       "FP": 0,
       "TN": 1,
-      "detect_rate": 0.0,
+      "detect_rate": 100.0,
       "false_rate": 0.0
     },
     {
@@ -408,11 +408,11 @@
     },
     {
       "engine": "metamorphic",
-      "TP": 0,
-      "FN": 3,
+      "TP": 3,
+      "FN": 0,
       "FP": 0,
       "TN": 2,
-      "detect_rate": 0.0,
+      "detect_rate": 100.0,
       "false_rate": 0.0
     },
     {
@@ -516,11 +516,11 @@
     },
     {
       "engine": "request_smuggling",
-      "TP": 1,
-      "FN": 1,
+      "TP": 2,
+      "FN": 0,
       "FP": 0,
       "TN": 1,
-      "detect_rate": 50.0,
+      "detect_rate": 100.0,
       "false_rate": 0.0
     },
     {
@@ -543,11 +543,11 @@
     },
     {
       "engine": "sequence_chain",
-      "TP": 0,
-      "FN": 3,
+      "TP": 3,
+      "FN": 0,
       "FP": 0,
       "TN": 2,
-      "detect_rate": 0.0,
+      "detect_rate": 100.0,
       "false_rate": 0.0
     },
     {
@@ -661,9 +661,10 @@
     {
       "engine": "stored_tracker",
       "TP": 0,
-      "FN": 2,
+      "FN": 0,
       "FP": 0,
-      "TN": 3,
+      "TN": 0,
+      "SKIP": 5,
       "detect_rate": 0.0,
       "false_rate": 0.0
     },
@@ -696,20 +697,20 @@
     },
     {
       "engine": "symbolic_logic",
-      "TP": 0,
-      "FN": 4,
+      "TP": 4,
+      "FN": 0,
       "FP": 0,
       "TN": 3,
-      "detect_rate": 0.0,
+      "detect_rate": 100.0,
       "false_rate": 0.0
     },
     {
       "engine": "tls_security",
-      "TP": 0,
-      "FN": 2,
+      "TP": 2,
+      "FN": 0,
       "FP": 0,
       "TN": 2,
-      "detect_rate": 0.0,
+      "detect_rate": 100.0,
       "false_rate": 0.0
     },
     {
@@ -726,7 +727,7 @@
       "TP": 2,
       "FN": 0,
       "FP": 0,
-      "TN": 1,
+      "TN": 2,
       "detect_rate": 100.0,
       "false_rate": 0.0
     },
@@ -759,11 +760,11 @@
     },
     {
       "engine": "xpath_injection",
-      "TP": 1,
-      "FN": 1,
+      "TP": 2,
+      "FN": 0,
       "FP": 0,
       "TN": 1,
-      "detect_rate": 50.0,
+      "detect_rate": 100.0,
       "false_rate": 0.0
     },
     {
@@ -777,32 +778,32 @@
     },
     {
       "engine": "xxe",
-      "TP": 7,
+      "TP": 6,
       "FN": 0,
       "FP": 0,
-      "TN": 6,
+      "TN": 8,
       "detect_rate": 100.0,
       "false_rate": 0.0
     }
   ],
   "total": {
-    "TP": 368,
-    "FN": 25,
+    "TP": 390,
+    "FN": 0,
     "FP": 0,
     "TN": 189
   },
   "quality": {
-    "case_count": 582,
-    "gated_count": 1,
-    "branch_matched_count": 367,
-    "branch_miss_count": 1,
-    "branch_rate": 0.9338422391857506,
-    "evidence_count": 368,
-    "evidence_rate": 0.6323024054982818,
-    "reproduced_count": 0,
-    "reproduction_rate": 0.0,
-    "request_count": 9306,
-    "elapsed_seconds": 253.36511
+    "case_count": 579,
+    "gated_count": 6,
+    "branch_matched_count": 390,
+    "branch_miss_count": 0,
+    "branch_rate": 1.0,
+    "evidence_count": 390,
+    "evidence_rate": 0.6735751295336787,
+    "reproduced_count": 17,
+    "reproduction_rate": 0.02936096718480138,
+    "request_count": 9402,
+    "elapsed_seconds": 44.74769
   },
   "cases": [
     {
@@ -819,7 +820,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.00132
+      "elapsed_seconds": 0.001884
     },
     {
       "file": "admin_console_exposure.yaml",
@@ -835,7 +836,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.000937
+      "elapsed_seconds": 0.001491
     },
     {
       "file": "admin_console_exposure.yaml",
@@ -851,7 +852,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.00085
+      "elapsed_seconds": 0.001138
     },
     {
       "file": "api_security.yaml",
@@ -867,7 +868,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.00214
+      "elapsed_seconds": 0.00098
     },
     {
       "file": "api_security.yaml",
@@ -883,7 +884,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001417
+      "elapsed_seconds": 0.000881
     },
     {
       "file": "api_security.yaml",
@@ -899,7 +900,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001176
+      "elapsed_seconds": 0.000852
     },
     {
       "file": "api_security.yaml",
@@ -915,7 +916,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001063
+      "elapsed_seconds": 0.001073
     },
     {
       "file": "api_security.yaml",
@@ -931,7 +932,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 32,
-      "elapsed_seconds": 0.001223
+      "elapsed_seconds": 0.001335
     },
     {
       "file": "api_security.yaml",
@@ -942,12 +943,12 @@
       "verdict": "TP",
       "evidence_matched": true,
       "evidence_expect": "个别名查询耗时",
-      "severity": "High",
+      "severity": "Info",
       "top": "GraphQL 别名碰撞 DoS",
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 3.51049
+      "elapsed_seconds": 3.518054
     },
     {
       "file": "api_version.yaml",
@@ -963,7 +964,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.00186
+      "elapsed_seconds": 0.001871
     },
     {
       "file": "api_version.yaml",
@@ -979,7 +980,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001593
+      "elapsed_seconds": 0.001576
     },
     {
       "file": "api_version.yaml",
@@ -995,7 +996,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001449
+      "elapsed_seconds": 0.003062
     },
     {
       "file": "api_version_diff.yaml",
@@ -1010,8 +1011,8 @@
       "top": "API版本差异-v1可访问",
       "evidence": true,
       "reproduced": false,
-      "request_count": 1,
-      "elapsed_seconds": 0.001946
+      "request_count": 2,
+      "elapsed_seconds": 0.001765
     },
     {
       "file": "api_version_diff.yaml",
@@ -1027,7 +1028,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001551
+      "elapsed_seconds": 0.001
     },
     {
       "file": "api_version_diff.yaml",
@@ -1043,7 +1044,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002059
+      "elapsed_seconds": 0.002548
     },
     {
       "file": "auth.yaml",
@@ -1059,7 +1060,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.0228
+      "elapsed_seconds": 0.024841
     },
     {
       "file": "auth.yaml",
@@ -1075,7 +1076,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001653
+      "elapsed_seconds": 0.001875
     },
     {
       "file": "auth.yaml",
@@ -1091,7 +1092,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.041093
+      "elapsed_seconds": 0.011084
     },
     {
       "file": "auth.yaml",
@@ -1107,7 +1108,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.003337
+      "elapsed_seconds": 0.003946
     },
     {
       "file": "auth.yaml",
@@ -1123,7 +1124,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.003681
+      "elapsed_seconds": 0.00243
     },
     {
       "file": "auth.yaml",
@@ -1139,7 +1140,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002475
+      "elapsed_seconds": 0.001617
     },
     {
       "file": "auth.yaml",
@@ -1155,7 +1156,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.005307
+      "elapsed_seconds": 0.001513
     },
     {
       "file": "auth.yaml",
@@ -1171,7 +1172,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001568
+      "elapsed_seconds": 0.001608
     },
     {
       "file": "auth_enumeration.yaml",
@@ -1187,7 +1188,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 4,
-      "elapsed_seconds": 0.005994
+      "elapsed_seconds": 0.001236
     },
     {
       "file": "auth_enumeration.yaml",
@@ -1203,7 +1204,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.003335
+      "elapsed_seconds": 0.000945
     },
     {
       "file": "auth_enumeration.yaml",
@@ -1219,7 +1220,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 9,
-      "elapsed_seconds": 0.001419
+      "elapsed_seconds": 0.000885
     },
     {
       "file": "backend_component_cve.yaml",
@@ -1235,7 +1236,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001381
+      "elapsed_seconds": 0.002356
     },
     {
       "file": "backend_component_cve.yaml",
@@ -1251,7 +1252,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001586
+      "elapsed_seconds": 0.00142
     },
     {
       "file": "backend_component_cve.yaml",
@@ -1267,7 +1268,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002357
+      "elapsed_seconds": 0.001842
     },
     {
       "file": "backup_file_leak.yaml",
@@ -1283,7 +1284,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 17,
-      "elapsed_seconds": 0.002937
+      "elapsed_seconds": 0.002192
     },
     {
       "file": "backup_file_leak.yaml",
@@ -1299,7 +1300,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 17,
-      "elapsed_seconds": 0.001949
+      "elapsed_seconds": 0.002485
     },
     {
       "file": "backup_file_leak.yaml",
@@ -1315,7 +1316,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 17,
-      "elapsed_seconds": 0.002104
+      "elapsed_seconds": 0.002036
     },
     {
       "file": "backup_file_leak.yaml",
@@ -1331,7 +1332,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 17,
-      "elapsed_seconds": 0.002515
+      "elapsed_seconds": 0.001554
     },
     {
       "file": "backup_file_leak.yaml",
@@ -1347,7 +1348,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 17,
-      "elapsed_seconds": 0.002217
+      "elapsed_seconds": 0.001654
     },
     {
       "file": "backup_file_leak.yaml",
@@ -1363,7 +1364,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 17,
-      "elapsed_seconds": 0.00159
+      "elapsed_seconds": 0.001515
     },
     {
       "file": "business_logic.yaml",
@@ -1379,7 +1380,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.002095
+      "elapsed_seconds": 0.002075
     },
     {
       "file": "business_logic.yaml",
@@ -1395,7 +1396,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001539
+      "elapsed_seconds": 0.002026
     },
     {
       "file": "business_logic.yaml",
@@ -1411,7 +1412,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.00149
+      "elapsed_seconds": 0.001821
     },
     {
       "file": "business_logic.yaml",
@@ -1427,7 +1428,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.002202
+      "elapsed_seconds": 0.001963
     },
     {
       "file": "business_logic.yaml",
@@ -1443,7 +1444,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.002957
+      "elapsed_seconds": 0.005374
     },
     {
       "file": "business_logic.yaml",
@@ -1459,7 +1460,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 22,
-      "elapsed_seconds": 0.003638
+      "elapsed_seconds": 0.002501
     },
     {
       "file": "business_logic.yaml",
@@ -1475,7 +1476,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.00178
+      "elapsed_seconds": 0.001578
     },
     {
       "file": "business_logic.yaml",
@@ -1491,7 +1492,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001662
+      "elapsed_seconds": 0.001464
     },
     {
       "file": "business_logic.yaml",
@@ -1507,7 +1508,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001945
+      "elapsed_seconds": 0.002479
     },
     {
       "file": "business_logic.yaml",
@@ -1523,7 +1524,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001568
+      "elapsed_seconds": 0.001572
     },
     {
       "file": "business_logic.yaml",
@@ -1539,7 +1540,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001335
+      "elapsed_seconds": 0.0014
     },
     {
       "file": "business_logic.yaml",
@@ -1555,7 +1556,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001797
+      "elapsed_seconds": 0.001462
     },
     {
       "file": "business_logic.yaml",
@@ -1571,7 +1572,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 17,
-      "elapsed_seconds": 0.003723
+      "elapsed_seconds": 0.002755
     },
     {
       "file": "business_logic.yaml",
@@ -1580,14 +1581,14 @@
       "expect": "positive",
       "found": true,
       "verdict": "TP",
-      "evidence_matched": false,
-      "evidence_expect": "可能超卖",
+      "evidence_matched": true,
+      "evidence_expect": "疑似超卖",
       "severity": "Critical",
       "top": "业务逻辑-竞态条件(库存超卖)",
       "evidence": true,
       "reproduced": false,
       "request_count": 27,
-      "elapsed_seconds": 0.006625
+      "elapsed_seconds": 0.003095
     },
     {
       "file": "business_logic.yaml",
@@ -1603,7 +1604,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 27,
-      "elapsed_seconds": 0.002172
+      "elapsed_seconds": 0.002661
     },
     {
       "file": "business_logic.yaml",
@@ -1619,7 +1620,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 24,
-      "elapsed_seconds": 0.002172
+      "elapsed_seconds": 0.002912
     },
     {
       "file": "business_logic.yaml",
@@ -1635,7 +1636,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 18,
-      "elapsed_seconds": 0.005343
+      "elapsed_seconds": 0.002386
     },
     {
       "file": "business_logic.yaml",
@@ -1646,12 +1647,12 @@
       "verdict": "TP",
       "evidence_matched": true,
       "evidence_expect": "直接跳转",
-      "severity": "High",
-      "top": "业务逻辑-状态篡改(已支付)",
+      "severity": "Critical",
+      "top": "业务逻辑-流程绕过(成功页)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 24,
-      "elapsed_seconds": 0.002611
+      "request_count": 31,
+      "elapsed_seconds": 0.002542
     },
     {
       "file": "business_logic.yaml",
@@ -1667,7 +1668,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 17,
-      "elapsed_seconds": 0.002293
+      "elapsed_seconds": 0.001901
     },
     {
       "file": "cache_poison.yaml",
@@ -1683,7 +1684,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 54,
-      "elapsed_seconds": 0.003082
+      "elapsed_seconds": 0.002978
     },
     {
       "file": "cache_poison.yaml",
@@ -1699,7 +1700,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 35,
-      "elapsed_seconds": 0.002377
+      "elapsed_seconds": 0.002271
     },
     {
       "file": "cache_poison.yaml",
@@ -1715,7 +1716,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 35,
-      "elapsed_seconds": 0.002324
+      "elapsed_seconds": 0.002222
     },
     {
       "file": "cache_poison.yaml",
@@ -1731,7 +1732,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 54,
-      "elapsed_seconds": 0.003499
+      "elapsed_seconds": 0.002629
     },
     {
       "file": "cache_poison.yaml",
@@ -1747,7 +1748,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 35,
-      "elapsed_seconds": 0.002974
+      "elapsed_seconds": 0.002533
     },
     {
       "file": "cache_poison.yaml",
@@ -1763,7 +1764,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 24,
-      "elapsed_seconds": 0.002936
+      "elapsed_seconds": 0.003431
     },
     {
       "file": "cache_poison.yaml",
@@ -1779,7 +1780,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 24,
-      "elapsed_seconds": 0.002369
+      "elapsed_seconds": 0.002385
     },
     {
       "file": "cache_poison.yaml",
@@ -1795,7 +1796,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 26,
-      "elapsed_seconds": 0.00203
+      "elapsed_seconds": 0.002108
     },
     {
       "file": "cache_poison.yaml",
@@ -1811,7 +1812,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 35,
-      "elapsed_seconds": 0.002576
+      "elapsed_seconds": 0.002639
     },
     {
       "file": "cache_poison.yaml",
@@ -1827,7 +1828,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 35,
-      "elapsed_seconds": 0.003134
+      "elapsed_seconds": 0.002675
     },
     {
       "file": "cloud_container_exposure.yaml",
@@ -1843,7 +1844,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 26,
-      "elapsed_seconds": 0.00218
+      "elapsed_seconds": 0.002594
     },
     {
       "file": "cloud_container_exposure.yaml",
@@ -1859,7 +1860,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 26,
-      "elapsed_seconds": 0.0017
+      "elapsed_seconds": 0.001779
     },
     {
       "file": "cloud_container_exposure.yaml",
@@ -1875,7 +1876,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 26,
-      "elapsed_seconds": 0.001629
+      "elapsed_seconds": 0.001677
     },
     {
       "file": "cmdi.yaml",
@@ -1891,7 +1892,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001856
+      "elapsed_seconds": 0.001991
     },
     {
       "file": "cmdi.yaml",
@@ -1906,8 +1907,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 24,
-      "elapsed_seconds": 23.538148
+      "request_count": 18,
+      "elapsed_seconds": 0.006823
     },
     {
       "file": "cmdi.yaml",
@@ -1923,7 +1924,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001576
+      "elapsed_seconds": 0.002017
     },
     {
       "file": "cmdi.yaml",
@@ -1939,7 +1940,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001571
+      "elapsed_seconds": 0.001658
     },
     {
       "file": "cmdi.yaml",
@@ -1955,7 +1956,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001414
+      "elapsed_seconds": 0.001513
     },
     {
       "file": "cmdi.yaml",
@@ -1971,7 +1972,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.00181
+      "elapsed_seconds": 0.001865
     },
     {
       "file": "cmdi.yaml",
@@ -1987,7 +1988,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001426
+      "elapsed_seconds": 0.001516
     },
     {
       "file": "cmdi.yaml",
@@ -2003,7 +2004,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001401
+      "elapsed_seconds": 0.001493
     },
     {
       "file": "cmdi.yaml",
@@ -2019,7 +2020,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001513
+      "elapsed_seconds": 0.001577
     },
     {
       "file": "cmdi.yaml",
@@ -2035,7 +2036,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 18,
-      "elapsed_seconds": 0.002413
+      "elapsed_seconds": 0.002403
     },
     {
       "file": "cmdi.yaml",
@@ -2051,7 +2052,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 18,
-      "elapsed_seconds": 0.002723
+      "elapsed_seconds": 0.002622
     },
     {
       "file": "cmdi.yaml",
@@ -2067,7 +2068,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.017718
+      "elapsed_seconds": 0.010341
     },
     {
       "file": "cmdi.yaml",
@@ -2083,7 +2084,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 18,
-      "elapsed_seconds": 0.002565
+      "elapsed_seconds": 0.002437
     },
     {
       "file": "cmdi.yaml",
@@ -2098,8 +2099,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 25,
-      "elapsed_seconds": 21.727219
+      "request_count": 19,
+      "elapsed_seconds": 0.00608
     },
     {
       "file": "cmdi.yaml",
@@ -2115,7 +2116,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 18,
-      "elapsed_seconds": 0.004393
+      "elapsed_seconds": 0.00535
     },
     {
       "file": "cmdi.yaml",
@@ -2131,7 +2132,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 18,
-      "elapsed_seconds": 0.003323
+      "elapsed_seconds": 0.005949
     },
     {
       "file": "confluence_exposure.yaml",
@@ -2147,7 +2148,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001125
+      "elapsed_seconds": 0.001992
     },
     {
       "file": "confluence_exposure.yaml",
@@ -2163,7 +2164,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001084
+      "elapsed_seconds": 0.001582
     },
     {
       "file": "confluence_exposure.yaml",
@@ -2179,7 +2180,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.000942
+      "elapsed_seconds": 0.001366
     },
     {
       "file": "confluence_exposure.yaml",
@@ -2195,7 +2196,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.000818
+      "elapsed_seconds": 0.00133
     },
     {
       "file": "container_platform_exposure.yaml",
@@ -2211,7 +2212,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.002059
+      "elapsed_seconds": 0.001557
     },
     {
       "file": "container_platform_exposure.yaml",
@@ -2227,7 +2228,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.002676
+      "elapsed_seconds": 0.001412
     },
     {
       "file": "container_platform_exposure.yaml",
@@ -2243,7 +2244,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.002282
+      "elapsed_seconds": 0.002658
     },
     {
       "file": "container_security.yaml",
@@ -2259,7 +2260,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001902
+      "elapsed_seconds": 0.002057
     },
     {
       "file": "container_security.yaml",
@@ -2275,7 +2276,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001295
+      "elapsed_seconds": 0.001373
     },
     {
       "file": "container_security.yaml",
@@ -2291,7 +2292,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002417
+      "elapsed_seconds": 0.001397
     },
     {
       "file": "cors.yaml",
@@ -2307,7 +2308,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.002468
+      "elapsed_seconds": 0.002403
     },
     {
       "file": "cors.yaml",
@@ -2323,7 +2324,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001336
+      "elapsed_seconds": 0.000952
     },
     {
       "file": "cors.yaml",
@@ -2339,7 +2340,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001298
+      "elapsed_seconds": 0.000879
     },
     {
       "file": "cors.yaml",
@@ -2355,7 +2356,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001297
+      "elapsed_seconds": 0.000853
     },
     {
       "file": "cors.yaml",
@@ -2371,7 +2372,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001277
+      "elapsed_seconds": 0.000852
     },
     {
       "file": "cors.yaml",
@@ -2387,7 +2388,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001984
+      "elapsed_seconds": 0.001242
     },
     {
       "file": "cors.yaml",
@@ -2403,7 +2404,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001859
+      "elapsed_seconds": 0.001152
     },
     {
       "file": "cors.yaml",
@@ -2419,7 +2420,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.002422
+      "elapsed_seconds": 0.001422
     },
     {
       "file": "cors.yaml",
@@ -2435,7 +2436,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001908
+      "elapsed_seconds": 0.001634
     },
     {
       "file": "cors.yaml",
@@ -2451,7 +2452,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001877
+      "elapsed_seconds": 0.002108
     },
     {
       "file": "cors.yaml",
@@ -2467,7 +2468,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.00199
+      "elapsed_seconds": 0.002072
     },
     {
       "file": "cors.yaml",
@@ -2483,7 +2484,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001903
+      "elapsed_seconds": 0.001982
     },
     {
       "file": "crlf.yaml",
@@ -2499,7 +2500,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 9,
-      "elapsed_seconds": 0.00798
+      "elapsed_seconds": 0.005532
     },
     {
       "file": "crlf.yaml",
@@ -2515,7 +2516,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 8,
-      "elapsed_seconds": 0.00338
+      "elapsed_seconds": 0.003004
     },
     {
       "file": "crlf.yaml",
@@ -2531,7 +2532,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 20,
-      "elapsed_seconds": 0.004967
+      "elapsed_seconds": 0.004351
     },
     {
       "file": "csrf.yaml",
@@ -2547,7 +2548,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001621
+      "elapsed_seconds": 0.002606
     },
     {
       "file": "csrf.yaml",
@@ -2563,7 +2564,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001333
+      "elapsed_seconds": 0.001699
     },
     {
       "file": "csrf.yaml",
@@ -2579,7 +2580,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001306
+      "elapsed_seconds": 0.001389
     },
     {
       "file": "csrf.yaml",
@@ -2595,7 +2596,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001291
+      "elapsed_seconds": 0.00137
     },
     {
       "file": "csrf.yaml",
@@ -2611,7 +2612,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001275
+      "elapsed_seconds": 0.001332
     },
     {
       "file": "css_exfiltration.yaml",
@@ -2626,8 +2627,8 @@
       "top": "CSS外泄-CSS值上下文反射",
       "evidence": true,
       "reproduced": false,
-      "request_count": 1,
-      "elapsed_seconds": 0.002074
+      "request_count": 2,
+      "elapsed_seconds": 0.001988
     },
     {
       "file": "css_exfiltration.yaml",
@@ -2642,8 +2643,8 @@
       "top": "CSS外泄-CSS值上下文反射",
       "evidence": true,
       "reproduced": false,
-      "request_count": 1,
-      "elapsed_seconds": 0.001952
+      "request_count": 2,
+      "elapsed_seconds": 0.00171
     },
     {
       "file": "css_exfiltration.yaml",
@@ -2659,7 +2660,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001878
+      "elapsed_seconds": 0.002064
     },
     {
       "file": "deep_chimera.yaml",
@@ -2675,7 +2676,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 15,
-      "elapsed_seconds": 0.877307
+      "elapsed_seconds": 0.8427
     },
     {
       "file": "deep_chimera.yaml",
@@ -2691,7 +2692,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 14,
-      "elapsed_seconds": 0.779291
+      "elapsed_seconds": 0.831916
     },
     {
       "file": "deep_chimera.yaml",
@@ -2707,7 +2708,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 16,
-      "elapsed_seconds": 0.915621
+      "elapsed_seconds": 0.902262
     },
     {
       "file": "deep_chimera.yaml",
@@ -2723,7 +2724,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 15,
-      "elapsed_seconds": 0.834738
+      "elapsed_seconds": 0.899224
     },
     {
       "file": "deep_chimera.yaml",
@@ -2739,7 +2740,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 9,
-      "elapsed_seconds": 0.483355
+      "elapsed_seconds": 0.498824
     },
     {
       "file": "deep_chimera.yaml",
@@ -2755,7 +2756,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 9,
-      "elapsed_seconds": 0.484188
+      "elapsed_seconds": 0.484344
     },
     {
       "file": "deserialization.yaml",
@@ -2771,7 +2772,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.004169
+      "elapsed_seconds": 0.004193
     },
     {
       "file": "deserialization.yaml",
@@ -2787,7 +2788,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001361
+      "elapsed_seconds": 0.003296
     },
     {
       "file": "deserialization.yaml",
@@ -2803,7 +2804,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001639
+      "elapsed_seconds": 0.002271
     },
     {
       "file": "deserialization.yaml",
@@ -2819,7 +2820,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002859
+      "elapsed_seconds": 0.002085
     },
     {
       "file": "deserialization.yaml",
@@ -2835,7 +2836,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002798
+      "elapsed_seconds": 0.002111
     },
     {
       "file": "deserialization.yaml",
@@ -2851,7 +2852,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.004094
+      "elapsed_seconds": 0.00212
     },
     {
       "file": "deserialization.yaml",
@@ -2867,7 +2868,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002164
+      "elapsed_seconds": 0.00214
     },
     {
       "file": "deserialization.yaml",
@@ -2883,7 +2884,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002077
+      "elapsed_seconds": 0.00246
     },
     {
       "file": "deserialization.yaml",
@@ -2899,7 +2900,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.008551
+      "elapsed_seconds": 0.003973
     },
     {
       "file": "deserialization.yaml",
@@ -2915,7 +2916,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.005035
+      "elapsed_seconds": 0.004161
     },
     {
       "file": "deserialization.yaml",
@@ -2931,7 +2932,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002378
+      "elapsed_seconds": 0.002012
     },
     {
       "file": "deserialization.yaml",
@@ -2947,7 +2948,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.003183
+      "elapsed_seconds": 0.001877
     },
     {
       "file": "deserialization.yaml",
@@ -2963,7 +2964,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002709
+      "elapsed_seconds": 0.001891
     },
     {
       "file": "deserialization.yaml",
@@ -2979,7 +2980,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002126
+      "elapsed_seconds": 0.001995
     },
     {
       "file": "deserialization.yaml",
@@ -2995,7 +2996,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002203
+      "elapsed_seconds": 0.003467
     },
     {
       "file": "deserialization.yaml",
@@ -3011,39 +3012,39 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.00228
+      "elapsed_seconds": 0.002548
     },
     {
       "file": "dns_rebinding.yaml",
       "engine": "dns_rebinding",
       "case": "ttl_toctou_ip_flip",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "DNS rebinding 风险",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Medium",
+      "top": "DNS 重绑定（多网段混合 A 记录）",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.24905
+      "elapsed_seconds": 0.511597
     },
     {
       "file": "dns_rebinding.yaml",
       "engine": "dns_rebinding",
       "case": "mixed_network_a_records",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "DNS rebinding 风险",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Medium",
+      "top": "DNS 重绑定（多网段混合 A 记录）",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.257404
+      "elapsed_seconds": 0.517034
     },
     {
       "file": "dns_rebinding.yaml",
@@ -3059,7 +3060,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.244316
+      "elapsed_seconds": 2.01565
     },
     {
       "file": "dns_rebinding.yaml",
@@ -3075,39 +3076,39 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.22576
+      "elapsed_seconds": 2.015967
     },
     {
       "file": "dns_security.yaml",
       "engine": "dns_security",
       "case": "missing_spf_and_dmarc_none",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "的 TXT 记录中未找到 v=spf1 记录",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Medium",
+      "top": "邮件安全：缺少 SPF 记录",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 2.89834
+      "elapsed_seconds": 0.008832
     },
     {
       "file": "dns_security.yaml",
       "engine": "dns_security",
       "case": "dnssec_disabled",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "无 DS 记录（DNSSEC 未启用）",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Low",
+      "top": "域名未启用 DNSSEC",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 1.844052
+      "elapsed_seconds": 0.00863
     },
     {
       "file": "dns_security.yaml",
@@ -3123,7 +3124,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.772501
+      "elapsed_seconds": 0.006785
     },
     {
       "file": "dom_clobbering.yaml",
@@ -3139,7 +3140,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001912
+      "elapsed_seconds": 0.002876
     },
     {
       "file": "dom_clobbering.yaml",
@@ -3155,7 +3156,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002197
+      "elapsed_seconds": 0.001632
     },
     {
       "file": "dom_clobbering.yaml",
@@ -3171,7 +3172,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002389
+      "elapsed_seconds": 0.001391
     },
     {
       "file": "dotnet_deserialization.yaml",
@@ -3187,7 +3188,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.004355
+      "elapsed_seconds": 0.003217
     },
     {
       "file": "dotnet_deserialization.yaml",
@@ -3203,7 +3204,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.003031
+      "elapsed_seconds": 0.002655
     },
     {
       "file": "dotnet_deserialization.yaml",
@@ -3219,7 +3220,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002257
+      "elapsed_seconds": 0.001833
     },
     {
       "file": "el_injection.yaml",
@@ -3235,7 +3236,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002108
+      "elapsed_seconds": 0.001473
     },
     {
       "file": "el_injection.yaml",
@@ -3251,7 +3252,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 20,
-      "elapsed_seconds": 0.005777
+      "elapsed_seconds": 0.002949
     },
     {
       "file": "el_injection.yaml",
@@ -3267,7 +3268,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001628
+      "elapsed_seconds": 0.00097
     },
     {
       "file": "exposure.yaml",
@@ -3283,7 +3284,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.013884
+      "elapsed_seconds": 0.007787
     },
     {
       "file": "exposure.yaml",
@@ -3299,7 +3300,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 6,
-      "elapsed_seconds": 0.002044
+      "elapsed_seconds": 0.001215
     },
     {
       "file": "exposure.yaml",
@@ -3315,7 +3316,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.001891
+      "elapsed_seconds": 0.001052
     },
     {
       "file": "exposure.yaml",
@@ -3331,7 +3332,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.002159
+      "elapsed_seconds": 0.000983
     },
     {
       "file": "exposure.yaml",
@@ -3347,7 +3348,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 4,
-      "elapsed_seconds": 0.00184
+      "elapsed_seconds": 0.00091
     },
     {
       "file": "exposure.yaml",
@@ -3363,7 +3364,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 6,
-      "elapsed_seconds": 0.001935
+      "elapsed_seconds": 0.001012
     },
     {
       "file": "fastjson.yaml",
@@ -3379,7 +3380,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.00214
+      "elapsed_seconds": 0.001016
     },
     {
       "file": "fastjson.yaml",
@@ -3395,7 +3396,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001824
+      "elapsed_seconds": 0.00094
     },
     {
       "file": "fastjson.yaml",
@@ -3411,7 +3412,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001851
+      "elapsed_seconds": 0.000905
     },
     {
       "file": "fastjson.yaml",
@@ -3421,13 +3422,13 @@
       "found": true,
       "verdict": "TP",
       "evidence_matched": true,
-      "evidence_expect": "注入 JSON 后响应出现 Fastjson 错误特征 `parseexception`,基线无 —— autoType",
+      "evidence_expect": "注入 JSON 后响应出现 Fastjson 错误特征 `fastjson`,基线无 —— autoType",
       "severity": "Critical",
       "top": "Fastjson反序列化(autoType-Closeable)",
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.00173
+      "elapsed_seconds": 0.000918
     },
     {
       "file": "fastjson.yaml",
@@ -3437,13 +3438,13 @@
       "found": true,
       "verdict": "TP",
       "evidence_matched": true,
-      "evidence_expect": "unexpected token",
+      "evidence_expect": "注入 JSON 后响应出现 Fastjson 错误特征 `fastjson`,基线无 —— autoType",
       "severity": "Critical",
       "top": "Fastjson反序列化(autoType-Closeable)",
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001775
+      "elapsed_seconds": 0.001475
     },
     {
       "file": "fastjson.yaml",
@@ -3459,7 +3460,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001777
+      "elapsed_seconds": 0.001595
     },
     {
       "file": "file_upload.yaml",
@@ -3475,7 +3476,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001857
+      "elapsed_seconds": 0.000973
     },
     {
       "file": "file_upload.yaml",
@@ -3491,7 +3492,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001705
+      "elapsed_seconds": 0.000845
     },
     {
       "file": "file_upload.yaml",
@@ -3507,7 +3508,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001861
+      "elapsed_seconds": 0.000831
     },
     {
       "file": "file_upload.yaml",
@@ -3523,7 +3524,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001566
+      "elapsed_seconds": 0.000901
     },
     {
       "file": "file_upload.yaml",
@@ -3539,7 +3540,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001611
+      "elapsed_seconds": 0.000904
     },
     {
       "file": "file_upload.yaml",
@@ -3555,7 +3556,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001636
+      "elapsed_seconds": 0.000832
     },
     {
       "file": "file_upload.yaml",
@@ -3571,7 +3572,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001436
+      "elapsed_seconds": 0.000815
     },
     {
       "file": "file_upload.yaml",
@@ -3587,7 +3588,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001415
+      "elapsed_seconds": 0.000807
     },
     {
       "file": "file_upload.yaml",
@@ -3603,7 +3604,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.00139
+      "elapsed_seconds": 0.000795
     },
     {
       "file": "file_upload.yaml",
@@ -3619,7 +3620,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001411
+      "elapsed_seconds": 0.000802
     },
     {
       "file": "file_upload.yaml",
@@ -3635,7 +3636,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001452
+      "elapsed_seconds": 0.001173
     },
     {
       "file": "graphql.yaml",
@@ -3651,7 +3652,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 14,
-      "elapsed_seconds": 0.003334
+      "elapsed_seconds": 0.003837
     },
     {
       "file": "graphql.yaml",
@@ -3667,7 +3668,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 34,
-      "elapsed_seconds": 0.002433
+      "elapsed_seconds": 0.003128
     },
     {
       "file": "graphql.yaml",
@@ -3683,7 +3684,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 589,
-      "elapsed_seconds": 0.030409
+      "elapsed_seconds": 0.026504
     },
     {
       "file": "graphql.yaml",
@@ -3699,7 +3700,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 589,
-      "elapsed_seconds": 0.068439
+      "elapsed_seconds": 0.022714
     },
     {
       "file": "graphql.yaml",
@@ -3715,7 +3716,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 589,
-      "elapsed_seconds": 0.029771
+      "elapsed_seconds": 0.020755
     },
     {
       "file": "graphql.yaml",
@@ -3731,7 +3732,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 589,
-      "elapsed_seconds": 0.021274
+      "elapsed_seconds": 0.0212
     },
     {
       "file": "graphql.yaml",
@@ -3747,7 +3748,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001809
+      "elapsed_seconds": 0.00138
     },
     {
       "file": "graphql.yaml",
@@ -3763,7 +3764,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002247
+      "elapsed_seconds": 0.002354
     },
     {
       "file": "graphql.yaml",
@@ -3779,7 +3780,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002832
+      "elapsed_seconds": 0.001724
     },
     {
       "file": "graphql.yaml",
@@ -3795,7 +3796,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002195
+      "elapsed_seconds": 0.00145
     },
     {
       "file": "graphql.yaml",
@@ -3811,7 +3812,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002205
+      "elapsed_seconds": 0.001404
     },
     {
       "file": "graphql.yaml",
@@ -3827,7 +3828,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 23,
-      "elapsed_seconds": 0.002334
+      "elapsed_seconds": 0.001789
     },
     {
       "file": "graphql.yaml",
@@ -3843,7 +3844,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 137,
-      "elapsed_seconds": 0.016795
+      "elapsed_seconds": 0.012362
     },
     {
       "file": "graphql.yaml",
@@ -3859,7 +3860,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 145,
-      "elapsed_seconds": 0.01495
+      "elapsed_seconds": 0.014634
     },
     {
       "file": "graphql.yaml",
@@ -3875,7 +3876,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 145,
-      "elapsed_seconds": 0.016723
+      "elapsed_seconds": 0.013254
     },
     {
       "file": "graphql.yaml",
@@ -3891,7 +3892,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001591
+      "elapsed_seconds": 0.001435
     },
     {
       "file": "graphql.yaml",
@@ -3907,7 +3908,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001586
+      "elapsed_seconds": 0.002074
     },
     {
       "file": "graphql.yaml",
@@ -3923,7 +3924,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 137,
-      "elapsed_seconds": 0.018569
+      "elapsed_seconds": 0.016508
     },
     {
       "file": "graphql.yaml",
@@ -3939,7 +3940,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.00181
+      "elapsed_seconds": 0.001667
     },
     {
       "file": "graphql.yaml",
@@ -3955,7 +3956,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001904
+      "elapsed_seconds": 0.001465
     },
     {
       "file": "graphql.yaml",
@@ -3971,7 +3972,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001945
+      "elapsed_seconds": 0.001413
     },
     {
       "file": "graphql.yaml",
@@ -3987,7 +3988,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 5.513163
+      "elapsed_seconds": 5.512006
     },
     {
       "file": "graphql.yaml",
@@ -4003,7 +4004,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 8.517043
+      "elapsed_seconds": 8.516104
     },
     {
       "file": "graphql.yaml",
@@ -4019,7 +4020,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 10.514936
+      "elapsed_seconds": 10.518533
     },
     {
       "file": "graphql_introspection.yaml",
@@ -4035,7 +4036,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001738
+      "elapsed_seconds": 0.001542
     },
     {
       "file": "graphql_introspection.yaml",
@@ -4051,7 +4052,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001309
+      "elapsed_seconds": 0.001445
     },
     {
       "file": "graphql_introspection.yaml",
@@ -4067,7 +4068,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.001338
+      "elapsed_seconds": 0.001399
     },
     {
       "file": "graphql_introspection.yaml",
@@ -4083,7 +4084,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.001327
+      "elapsed_seconds": 0.001405
     },
     {
       "file": "graphql_introspection.yaml",
@@ -4099,7 +4100,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.001402
+      "elapsed_seconds": 0.001375
     },
     {
       "file": "host_header.yaml",
@@ -4115,7 +4116,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 46,
-      "elapsed_seconds": 0.005106
+      "elapsed_seconds": 0.005275
     },
     {
       "file": "host_header.yaml",
@@ -4131,7 +4132,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 46,
-      "elapsed_seconds": 0.003835
+      "elapsed_seconds": 0.00381
     },
     {
       "file": "host_header.yaml",
@@ -4147,7 +4148,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 46,
-      "elapsed_seconds": 0.007017
+      "elapsed_seconds": 0.003643
     },
     {
       "file": "host_header.yaml",
@@ -4163,7 +4164,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 45,
-      "elapsed_seconds": 0.003803
+      "elapsed_seconds": 0.003676
     },
     {
       "file": "host_header.yaml",
@@ -4179,7 +4180,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 46,
-      "elapsed_seconds": 0.004018
+      "elapsed_seconds": 0.004855
     },
     {
       "file": "host_header.yaml",
@@ -4195,7 +4196,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 46,
-      "elapsed_seconds": 0.003879
+      "elapsed_seconds": 0.003943
     },
     {
       "file": "host_header.yaml",
@@ -4211,7 +4212,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 41,
-      "elapsed_seconds": 0.004952
+      "elapsed_seconds": 0.003517
     },
     {
       "file": "host_header.yaml",
@@ -4227,7 +4228,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 46,
-      "elapsed_seconds": 0.004827
+      "elapsed_seconds": 0.004682
     },
     {
       "file": "hpp.yaml",
@@ -4243,7 +4244,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001547
+      "elapsed_seconds": 0.001741
     },
     {
       "file": "hpp.yaml",
@@ -4259,7 +4260,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001389
+      "elapsed_seconds": 0.001427
     },
     {
       "file": "hpp.yaml",
@@ -4275,39 +4276,39 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001583
+      "elapsed_seconds": 0.001494
     },
     {
       "file": "http2_ws.yaml",
       "engine": "http2_ws",
       "case": "http2_support_detected",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "HTTP/2",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Info",
+      "top": "HTTP/2 支持",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 38.536642
+      "elapsed_seconds": 0.002113
     },
     {
       "file": "http2_ws.yaml",
       "engine": "http2_ws",
       "case": "ws_endpoint_discovered",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "WebSocket",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Medium",
+      "top": "WebSocket 端点发现",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 38.537513
+      "elapsed_seconds": 0.001856
     },
     {
       "file": "http2_ws.yaml",
@@ -4323,7 +4324,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 38.519808
+      "elapsed_seconds": 0.00224
     },
     {
       "file": "idor.yaml",
@@ -4339,7 +4340,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002788
+      "elapsed_seconds": 0.002408
     },
     {
       "file": "idor.yaml",
@@ -4355,7 +4356,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.00149
+      "elapsed_seconds": 0.001475
     },
     {
       "file": "idor.yaml",
@@ -4371,7 +4372,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001488
+      "elapsed_seconds": 0.001692
     },
     {
       "file": "idor.yaml",
@@ -4387,7 +4388,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001555
+      "elapsed_seconds": 0.002438
     },
     {
       "file": "idor.yaml",
@@ -4403,7 +4404,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001702
+      "elapsed_seconds": 0.001406
     },
     {
       "file": "idor.yaml",
@@ -4419,7 +4420,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001628
+      "elapsed_seconds": 0.001367
     },
     {
       "file": "idor.yaml",
@@ -4435,7 +4436,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001377
+      "elapsed_seconds": 0.001344
     },
     {
       "file": "idor.yaml",
@@ -4451,7 +4452,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001355
+      "elapsed_seconds": 0.001335
     },
     {
       "file": "idor.yaml",
@@ -4467,7 +4468,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001298
+      "elapsed_seconds": 0.00132
     },
     {
       "file": "idor.yaml",
@@ -4483,7 +4484,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001447
+      "elapsed_seconds": 0.001315
     },
     {
       "file": "idor.yaml",
@@ -4499,7 +4500,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001511
+      "elapsed_seconds": 0.001303
     },
     {
       "file": "idor.yaml",
@@ -4515,55 +4516,55 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001298
+      "elapsed_seconds": 0.001314
     },
     {
       "file": "idor_dual_session.yaml",
       "engine": "idor_dual_session",
       "case": "cross_account_private_leak",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "双会话差分证实",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "High",
+      "top": "水平越权：另一个身份未授权访问属主敏感资源",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.003036
+      "elapsed_seconds": 0.002034
     },
     {
       "file": "idor_dual_session.yaml",
       "engine": "idor_dual_session",
       "case": "cross_account_write_to_owner",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "双会话差分证实",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "High",
+      "top": "水平越权：另一个身份未授权访问属主敏感资源",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.00268
+      "elapsed_seconds": 0.001661
     },
     {
       "file": "idor_dual_session.yaml",
       "engine": "idor_dual_session",
       "case": "cross_account_delete_doc",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "双会话差分证实",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "High",
+      "top": "水平越权：另一个身份未授权访问属主敏感资源",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001309
+      "elapsed_seconds": 0.001586
     },
     {
       "file": "idor_dual_session.yaml",
@@ -4579,7 +4580,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.005319
+      "elapsed_seconds": 0.001436
     },
     {
       "file": "info_leak.yaml",
@@ -4594,8 +4595,8 @@
       "top": "Server 头版本泄露",
       "evidence": true,
       "reproduced": false,
-      "request_count": 52,
-      "elapsed_seconds": 0.020465
+      "request_count": 51,
+      "elapsed_seconds": 0.024832
     },
     {
       "file": "info_leak.yaml",
@@ -4611,7 +4612,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.002836
+      "elapsed_seconds": 0.005933
     },
     {
       "file": "info_leak.yaml",
@@ -4627,7 +4628,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.00183
+      "elapsed_seconds": 0.002766
     },
     {
       "file": "info_leak.yaml",
@@ -4643,7 +4644,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.001504
+      "elapsed_seconds": 0.001986
     },
     {
       "file": "info_leak.yaml",
@@ -4659,7 +4660,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.015266
+      "elapsed_seconds": 0.002512
     },
     {
       "file": "info_leak.yaml",
@@ -4675,7 +4676,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.011213
+      "elapsed_seconds": 0.016037
     },
     {
       "file": "info_leak.yaml",
@@ -4691,7 +4692,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.011942
+      "elapsed_seconds": 0.017789
     },
     {
       "file": "info_leak.yaml",
@@ -4707,7 +4708,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.02573
+      "elapsed_seconds": 0.018022
     },
     {
       "file": "info_leak.yaml",
@@ -4723,7 +4724,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.031045
+      "elapsed_seconds": 0.017345
     },
     {
       "file": "info_leak.yaml",
@@ -4739,7 +4740,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.00288
+      "elapsed_seconds": 0.003456
     },
     {
       "file": "info_leak.yaml",
@@ -4755,7 +4756,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.005432
+      "elapsed_seconds": 0.004319
     },
     {
       "file": "info_leak.yaml",
@@ -4771,7 +4772,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.003468
+      "elapsed_seconds": 0.002653
     },
     {
       "file": "info_leak.yaml",
@@ -4787,7 +4788,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.002833
+      "elapsed_seconds": 0.002431
     },
     {
       "file": "info_leak.yaml",
@@ -4803,7 +4804,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.003478
+      "elapsed_seconds": 0.002729
     },
     {
       "file": "info_leak.yaml",
@@ -4819,7 +4820,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 51,
-      "elapsed_seconds": 0.003261
+      "elapsed_seconds": 0.00397
     },
     {
       "file": "js_library_cve.yaml",
@@ -4835,7 +4836,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.06035
+      "elapsed_seconds": 0.008358
     },
     {
       "file": "js_library_cve.yaml",
@@ -4851,7 +4852,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.004112
+      "elapsed_seconds": 0.00215
     },
     {
       "file": "js_library_cve.yaml",
@@ -4867,7 +4868,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.0021
+      "elapsed_seconds": 0.002823
     },
     {
       "file": "jsonp_hijacking.yaml",
@@ -4883,7 +4884,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001627
+      "elapsed_seconds": 0.001714
     },
     {
       "file": "jsonp_hijacking.yaml",
@@ -4899,7 +4900,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 4,
-      "elapsed_seconds": 0.001565
+      "elapsed_seconds": 0.001626
     },
     {
       "file": "jsonp_hijacking.yaml",
@@ -4915,7 +4916,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.001501
+      "elapsed_seconds": 0.001562
     },
     {
       "file": "jsonp_hijacking.yaml",
@@ -4931,7 +4932,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001157
+      "elapsed_seconds": 0.001406
     },
     {
       "file": "jwt.yaml",
@@ -4947,7 +4948,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002313
+      "elapsed_seconds": 0.001995
     },
     {
       "file": "jwt.yaml",
@@ -4963,7 +4964,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001713
+      "elapsed_seconds": 0.001602
     },
     {
       "file": "jwt.yaml",
@@ -4979,7 +4980,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002212
+      "elapsed_seconds": 0.001625
     },
     {
       "file": "jwt.yaml",
@@ -4995,7 +4996,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001972
+      "elapsed_seconds": 0.002604
     },
     {
       "file": "jwt.yaml",
@@ -5011,7 +5012,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002024
+      "elapsed_seconds": 0.00186
     },
     {
       "file": "jwt.yaml",
@@ -5027,7 +5028,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.014311
+      "elapsed_seconds": 0.008007
     },
     {
       "file": "jwt.yaml",
@@ -5043,7 +5044,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002327
+      "elapsed_seconds": 0.001868
     },
     {
       "file": "jwt.yaml",
@@ -5059,7 +5060,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001686
+      "elapsed_seconds": 0.001842
     },
     {
       "file": "jwt.yaml",
@@ -5075,7 +5076,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001694
+      "elapsed_seconds": 0.00227
     },
     {
       "file": "jwt.yaml",
@@ -5091,7 +5092,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002573
+      "elapsed_seconds": 0.002621
     },
     {
       "file": "jwt.yaml",
@@ -5107,7 +5108,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001706
+      "elapsed_seconds": 0.00164
     },
     {
       "file": "jwt.yaml",
@@ -5123,7 +5124,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002899
+      "elapsed_seconds": 0.001934
     },
     {
       "file": "jwt.yaml",
@@ -5139,7 +5140,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001882
+      "elapsed_seconds": 0.001622
     },
     {
       "file": "jwt.yaml",
@@ -5155,7 +5156,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.003554
+      "elapsed_seconds": 0.001607
     },
     {
       "file": "jwt.yaml",
@@ -5171,7 +5172,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001678
+      "elapsed_seconds": 0.001673
     },
     {
       "file": "jwt.yaml",
@@ -5187,7 +5188,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001633
+      "elapsed_seconds": 0.00163
     },
     {
       "file": "jwt.yaml",
@@ -5203,7 +5204,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001639
+      "elapsed_seconds": 0.001596
     },
     {
       "file": "jwt.yaml",
@@ -5219,7 +5220,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001681
+      "elapsed_seconds": 0.001673
     },
     {
       "file": "jwt.yaml",
@@ -5235,7 +5236,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.003156
+      "elapsed_seconds": 0.002462
     },
     {
       "file": "jwt.yaml",
@@ -5251,7 +5252,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001911
+      "elapsed_seconds": 0.001806
     },
     {
       "file": "jwt.yaml",
@@ -5267,7 +5268,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002956
+      "elapsed_seconds": 0.001686
     },
     {
       "file": "jwt.yaml",
@@ -5283,7 +5284,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002177
+      "elapsed_seconds": 0.001653
     },
     {
       "file": "jwt.yaml",
@@ -5299,7 +5300,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002025
+      "elapsed_seconds": 0.001657
     },
     {
       "file": "jwt.yaml",
@@ -5315,7 +5316,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001926
+      "elapsed_seconds": 0.001695
     },
     {
       "file": "jwt.yaml",
@@ -5331,7 +5332,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 4,
-      "elapsed_seconds": 0.002358
+      "elapsed_seconds": 0.002346
     },
     {
       "file": "jwt.yaml",
@@ -5347,7 +5348,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 4,
-      "elapsed_seconds": 0.002917
+      "elapsed_seconds": 0.002076
     },
     {
       "file": "jwt.yaml",
@@ -5363,7 +5364,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.002652
+      "elapsed_seconds": 0.002509
     },
     {
       "file": "jwt.yaml",
@@ -5379,7 +5380,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 2.016553
+      "elapsed_seconds": 2.007054
     },
     {
       "file": "ldap.yaml",
@@ -5395,7 +5396,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002161
+      "elapsed_seconds": 0.001711
     },
     {
       "file": "ldap.yaml",
@@ -5411,7 +5412,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 20,
-      "elapsed_seconds": 0.005019
+      "elapsed_seconds": 0.005259
     },
     {
       "file": "ldap.yaml",
@@ -5427,7 +5428,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001683
+      "elapsed_seconds": 0.001509
     },
     {
       "file": "ldap.yaml",
@@ -5443,7 +5444,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001698
+      "elapsed_seconds": 0.001454
     },
     {
       "file": "ldap.yaml",
@@ -5459,7 +5460,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 20,
-      "elapsed_seconds": 0.004844
+      "elapsed_seconds": 0.003887
     },
     {
       "file": "ldap.yaml",
@@ -5475,7 +5476,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 20,
-      "elapsed_seconds": 0.00776
+      "elapsed_seconds": 0.00415
     },
     {
       "file": "ldap.yaml",
@@ -5491,7 +5492,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 20,
-      "elapsed_seconds": 0.005087
+      "elapsed_seconds": 0.003477
     },
     {
       "file": "ldap.yaml",
@@ -5507,7 +5508,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 26,
-      "elapsed_seconds": 0.004755
+      "elapsed_seconds": 0.004551
     },
     {
       "file": "lfi.yaml",
@@ -5521,9 +5522,9 @@
       "severity": "Critical",
       "top": "文件包含-LFI(Windows win.ini)",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 1,
-      "elapsed_seconds": 0.00181
+      "elapsed_seconds": 0.001902
     },
     {
       "file": "lfi.yaml",
@@ -5539,7 +5540,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 20,
-      "elapsed_seconds": 0.004682
+      "elapsed_seconds": 0.005046
     },
     {
       "file": "lfi.yaml",
@@ -5555,7 +5556,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001737
+      "elapsed_seconds": 0.001555
     },
     {
       "file": "lfi.yaml",
@@ -5569,9 +5570,9 @@
       "severity": "Critical",
       "top": "文件包含-LFI(Windows win.ini)",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 1,
-      "elapsed_seconds": 0.002086
+      "elapsed_seconds": 0.001525
     },
     {
       "file": "lfi.yaml",
@@ -5587,7 +5588,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001967
+      "elapsed_seconds": 0.001505
     },
     {
       "file": "lfi.yaml",
@@ -5603,7 +5604,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001748
+      "elapsed_seconds": 0.001706
     },
     {
       "file": "lfi.yaml",
@@ -5619,7 +5620,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001597
+      "elapsed_seconds": 0.001874
     },
     {
       "file": "lfi.yaml",
@@ -5635,7 +5636,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001732
+      "elapsed_seconds": 0.00166
     },
     {
       "file": "lfi.yaml",
@@ -5651,7 +5652,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 20,
-      "elapsed_seconds": 0.002612
+      "elapsed_seconds": 0.002418
     },
     {
       "file": "lfi.yaml",
@@ -5667,7 +5668,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 20,
-      "elapsed_seconds": 0.0027
+      "elapsed_seconds": 0.00238
     },
     {
       "file": "lfi.yaml",
@@ -5683,7 +5684,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.005632
+      "elapsed_seconds": 0.005969
     },
     {
       "file": "lfi.yaml",
@@ -5699,7 +5700,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 20,
-      "elapsed_seconds": 0.00272
+      "elapsed_seconds": 0.002875
     },
     {
       "file": "lfi.yaml",
@@ -5715,7 +5716,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 23,
-      "elapsed_seconds": 0.003023
+      "elapsed_seconds": 0.003175
     },
     {
       "file": "lfi.yaml",
@@ -5731,7 +5732,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 20,
-      "elapsed_seconds": 0.005111
+      "elapsed_seconds": 0.00509
     },
     {
       "file": "llm_agent_injection.yaml",
@@ -5763,7 +5764,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 8,
-      "elapsed_seconds": 0.016352
+      "elapsed_seconds": 0.003508
     },
     {
       "file": "llm_agent_injection.yaml",
@@ -5779,7 +5780,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 8,
-      "elapsed_seconds": 0.002279
+      "elapsed_seconds": 0.002933
     },
     {
       "file": "llm_injection.yaml",
@@ -5795,7 +5796,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.002529
+      "elapsed_seconds": 0.002172
     },
     {
       "file": "llm_injection.yaml",
@@ -5811,7 +5812,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.00205
+      "elapsed_seconds": 0.002022
     },
     {
       "file": "llm_injection.yaml",
@@ -5827,7 +5828,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.00207
+      "elapsed_seconds": 0.001976
     },
     {
       "file": "llm_injection.yaml",
@@ -5843,7 +5844,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.002416
+      "elapsed_seconds": 0.001906
     },
     {
       "file": "llm_injection.yaml",
@@ -5859,7 +5860,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.002276
+      "elapsed_seconds": 0.003113
     },
     {
       "file": "log4shell.yaml",
@@ -5874,8 +5875,8 @@
       "top": "Log4j2 Lookup注入(lookup-sys.os.name)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 4,
-      "elapsed_seconds": 0.00256
+      "request_count": 6,
+      "elapsed_seconds": 0.002544
     },
     {
       "file": "log4shell.yaml",
@@ -5890,8 +5891,8 @@
       "top": "Log4j2 Lookup注入(lookup-sys.os.name)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 4,
-      "elapsed_seconds": 0.001774
+      "request_count": 6,
+      "elapsed_seconds": 0.001856
     },
     {
       "file": "log4shell.yaml",
@@ -5906,8 +5907,8 @@
       "top": "Log4j2 Lookup注入(lookup-sys.java.version)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 2,
-      "elapsed_seconds": 0.001747
+      "request_count": 4,
+      "elapsed_seconds": 0.001812
     },
     {
       "file": "log4shell.yaml",
@@ -5922,8 +5923,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 20,
-      "elapsed_seconds": 16.417166
+      "request_count": 14,
+      "elapsed_seconds": 0.002333
     },
     {
       "file": "log4shell.yaml",
@@ -5938,8 +5939,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 8,
-      "elapsed_seconds": 0.002022
+      "request_count": 14,
+      "elapsed_seconds": 0.002988
     },
     {
       "file": "mass_assignment.yaml",
@@ -5955,7 +5956,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 52,
-      "elapsed_seconds": 0.004556
+      "elapsed_seconds": 0.00295
     },
     {
       "file": "mass_assignment.yaml",
@@ -5971,7 +5972,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 52,
-      "elapsed_seconds": 0.002741
+      "elapsed_seconds": 0.002638
     },
     {
       "file": "mass_assignment.yaml",
@@ -5987,55 +5988,55 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 16,
-      "elapsed_seconds": 0.002454
+      "elapsed_seconds": 0.002334
     },
     {
       "file": "metamorphic.yaml",
       "engine": "metamorphic",
       "case": "metamorphic_amount_echo_reaccepted",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "响应 HTTP ",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "High",
+      "top": "金额篡改：服务端采信客户端提交的金额",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001534
+      "elapsed_seconds": 0.001759
     },
     {
       "file": "metamorphic.yaml",
       "engine": "metamorphic",
       "case": "metamorphic_replay_dup_coupon",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "重放 2 次均成功",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Medium",
+      "top": "重放未幂等：相同请求重放产生了新资源",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002229
+      "elapsed_seconds": 0.001447
     },
     {
       "file": "metamorphic.yaml",
       "engine": "metamorphic",
       "case": "metamorphic_idor_foreign_user_data",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "未出现无权限提示",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Medium",
+      "top": "越权候选：修改 ID 参数可获取不同的业务数据",
+      "evidence": true,
       "reproduced": false,
-      "request_count": 4,
-      "elapsed_seconds": 0.002317
+      "request_count": 0,
+      "elapsed_seconds": 0.001726
     },
     {
       "file": "metamorphic.yaml",
@@ -6051,7 +6052,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.00275
+      "elapsed_seconds": 0.001659
     },
     {
       "file": "metamorphic.yaml",
@@ -6067,7 +6068,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.004232
+      "elapsed_seconds": 0.001449
     },
     {
       "file": "mobile_api.yaml",
@@ -6083,7 +6084,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 14,
-      "elapsed_seconds": 0.00922
+      "elapsed_seconds": 0.006282
     },
     {
       "file": "mobile_api.yaml",
@@ -6099,7 +6100,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.002267
+      "elapsed_seconds": 0.001837
     },
     {
       "file": "mobile_api.yaml",
@@ -6115,7 +6116,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 21,
-      "elapsed_seconds": 0.002398
+      "elapsed_seconds": 0.002078
     },
     {
       "file": "nacos_exposure.yaml",
@@ -6131,7 +6132,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001993
+      "elapsed_seconds": 0.002028
     },
     {
       "file": "nacos_exposure.yaml",
@@ -6147,7 +6148,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001807
+      "elapsed_seconds": 0.002081
     },
     {
       "file": "nacos_exposure.yaml",
@@ -6163,7 +6164,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002847
+      "elapsed_seconds": 0.001417
     },
     {
       "file": "nacos_exposure.yaml",
@@ -6179,7 +6180,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001608
+      "elapsed_seconds": 0.001309
     },
     {
       "file": "nosql.yaml",
@@ -6195,7 +6196,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.002594
+      "elapsed_seconds": 0.002074
     },
     {
       "file": "nosql.yaml",
@@ -6211,7 +6212,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 21,
-      "elapsed_seconds": 0.009684
+      "elapsed_seconds": 0.006444
     },
     {
       "file": "nosql.yaml",
@@ -6227,7 +6228,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.002443
+      "elapsed_seconds": 0.002035
     },
     {
       "file": "nosql.yaml",
@@ -6243,7 +6244,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001534
+      "elapsed_seconds": 0.001689
     },
     {
       "file": "nosql.yaml",
@@ -6259,7 +6260,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001712
+      "elapsed_seconds": 0.001651
     },
     {
       "file": "nosql.yaml",
@@ -6275,7 +6276,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 21,
-      "elapsed_seconds": 0.002666
+      "elapsed_seconds": 0.002834
     },
     {
       "file": "nosql.yaml",
@@ -6290,8 +6291,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 11,
-      "elapsed_seconds": 0.010716
+      "request_count": 12,
+      "elapsed_seconds": 0.008265
     },
     {
       "file": "nosql.yaml",
@@ -6307,7 +6308,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 21,
-      "elapsed_seconds": 0.002963
+      "elapsed_seconds": 0.002875
     },
     {
       "file": "nosql.yaml",
@@ -6323,7 +6324,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 21,
-      "elapsed_seconds": 0.005051
+      "elapsed_seconds": 0.005019
     },
     {
       "file": "oauth.yaml",
@@ -6339,7 +6340,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001673
+      "elapsed_seconds": 0.001686
     },
     {
       "file": "oauth.yaml",
@@ -6355,7 +6356,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001662
+      "elapsed_seconds": 0.001356
     },
     {
       "file": "oauth.yaml",
@@ -6371,7 +6372,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001817
+      "elapsed_seconds": 0.001559
     },
     {
       "file": "oauth.yaml",
@@ -6387,7 +6388,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 31,
-      "elapsed_seconds": 0.005896
+      "elapsed_seconds": 0.004235
     },
     {
       "file": "oauth.yaml",
@@ -6403,7 +6404,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001691
+      "elapsed_seconds": 0.001711
     },
     {
       "file": "oauth.yaml",
@@ -6419,7 +6420,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001429
+      "elapsed_seconds": 0.001427
     },
     {
       "file": "oauth.yaml",
@@ -6435,7 +6436,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002687
+      "elapsed_seconds": 0.001462
     },
     {
       "file": "oauth.yaml",
@@ -6451,7 +6452,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.006766
+      "elapsed_seconds": 0.001539
     },
     {
       "file": "oauth.yaml",
@@ -6467,7 +6468,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.002002
+      "elapsed_seconds": 0.001916
     },
     {
       "file": "open_redirect.yaml",
@@ -6483,7 +6484,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.00204
+      "elapsed_seconds": 0.001814
     },
     {
       "file": "open_redirect.yaml",
@@ -6499,7 +6500,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001505
+      "elapsed_seconds": 0.002766
     },
     {
       "file": "open_redirect.yaml",
@@ -6515,7 +6516,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 20,
-      "elapsed_seconds": 0.005641
+      "elapsed_seconds": 0.006735
     },
     {
       "file": "parsing_shadow.yaml",
@@ -6526,12 +6527,12 @@
       "verdict": "TP",
       "evidence_matched": true,
       "evidence_expect": "路径归一化",
-      "severity": "medium",
+      "severity": "Medium",
       "top": "路径归一化差异导致防护绕过（拒绝→200）",
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.182139
+      "elapsed_seconds": 0.169546
     },
     {
       "file": "parsing_shadow.yaml",
@@ -6547,7 +6548,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.184074
+      "elapsed_seconds": 0.198827
     },
     {
       "file": "parsing_shadow.yaml",
@@ -6563,7 +6564,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.182561
+      "elapsed_seconds": 0.199274
     },
     {
       "file": "parsing_shadow.yaml",
@@ -6579,7 +6580,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.298869
+      "elapsed_seconds": 0.319106
     },
     {
       "file": "password_reset.yaml",
@@ -6595,7 +6596,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 41,
-      "elapsed_seconds": 0.0018
+      "elapsed_seconds": 0.003637
     },
     {
       "file": "password_reset.yaml",
@@ -6611,7 +6612,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 41,
-      "elapsed_seconds": 0.001464
+      "elapsed_seconds": 0.004651
     },
     {
       "file": "password_reset.yaml",
@@ -6627,7 +6628,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 29,
-      "elapsed_seconds": 0.001111
+      "elapsed_seconds": 0.002442
     },
     {
       "file": "password_reset.yaml",
@@ -6643,7 +6644,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 26,
-      "elapsed_seconds": 0.000985
+      "elapsed_seconds": 0.001918
     },
     {
       "file": "prometheus_metrics.yaml",
@@ -6659,7 +6660,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.000946
+      "elapsed_seconds": 0.001636
     },
     {
       "file": "prometheus_metrics.yaml",
@@ -6675,7 +6676,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.000922
+      "elapsed_seconds": 0.001448
     },
     {
       "file": "prometheus_metrics.yaml",
@@ -6691,7 +6692,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.000881
+      "elapsed_seconds": 0.001514
     },
     {
       "file": "prometheus_metrics.yaml",
@@ -6707,7 +6708,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.000872
+      "elapsed_seconds": 0.001788
     },
     {
       "file": "prometheus_metrics.yaml",
@@ -6723,7 +6724,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.001401
+      "elapsed_seconds": 0.001678
     },
     {
       "file": "prototype_pollution.yaml",
@@ -6735,11 +6736,11 @@
       "evidence_matched": true,
       "evidence_expect": "vlc_polluted",
       "severity": "Low",
-      "top": "原型链污染-疑似(proto-polluted-数组)",
+      "top": "原型链污染-疑似(constructor-prototype-点号)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 5,
-      "elapsed_seconds": 0.00211
+      "request_count": 8,
+      "elapsed_seconds": 0.002654
     },
     {
       "file": "prototype_pollution.yaml",
@@ -6755,7 +6756,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 26,
-      "elapsed_seconds": 0.00212
+      "elapsed_seconds": 0.00222
     },
     {
       "file": "prototype_pollution.yaml",
@@ -6767,11 +6768,11 @@
       "evidence_matched": true,
       "evidence_expect": "gadget",
       "severity": "High",
-      "top": "原型链污染-已验证(gadget链路)(proto-polluted-数组)",
+      "top": "原型链污染-已验证(gadget链路)(constructor-prototype-点号)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 4,
-      "elapsed_seconds": 0.001781
+      "request_count": 7,
+      "elapsed_seconds": 0.002266
     },
     {
       "file": "prototype_pollution.yaml",
@@ -6787,7 +6788,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.003077
+      "elapsed_seconds": 0.002626
     },
     {
       "file": "prototype_pollution.yaml",
@@ -6803,7 +6804,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 26,
-      "elapsed_seconds": 0.002255
+      "elapsed_seconds": 0.002792
     },
     {
       "file": "race_condition.yaml",
@@ -6819,7 +6820,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001698
+      "elapsed_seconds": 0.001213
     },
     {
       "file": "race_condition.yaml",
@@ -6835,7 +6836,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001444
+      "elapsed_seconds": 0.000975
     },
     {
       "file": "race_condition.yaml",
@@ -6851,7 +6852,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001582
+      "elapsed_seconds": 0.000873
     },
     {
       "file": "race_condition.yaml",
@@ -6867,7 +6868,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001578
+      "elapsed_seconds": 0.003192
     },
     {
       "file": "rate_limit.yaml",
@@ -6883,7 +6884,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001832
+      "elapsed_seconds": 0.001236
     },
     {
       "file": "rate_limit.yaml",
@@ -6899,7 +6900,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001556
+      "elapsed_seconds": 0.001011
     },
     {
       "file": "rate_limit.yaml",
@@ -6915,7 +6916,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001454
+      "elapsed_seconds": 0.000908
     },
     {
       "file": "rate_limit.yaml",
@@ -6931,7 +6932,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 12,
-      "elapsed_seconds": 0.001645
+      "elapsed_seconds": 0.00097
     },
     {
       "file": "rate_limit.yaml",
@@ -6947,23 +6948,23 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 12,
-      "elapsed_seconds": 0.001738
+      "elapsed_seconds": 0.000943
     },
     {
       "file": "request_smuggling.yaml",
       "engine": "request_smuggling",
       "case": "clte_smuggling_marker_echo",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "smuggled-",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Critical",
+      "top": "HTTP请求走私-CL.TE确认",
+      "evidence": true,
       "reproduced": false,
-      "request_count": 3,
-      "elapsed_seconds": 0.00367
+      "request_count": 0,
+      "elapsed_seconds": 0.001303
     },
     {
       "file": "request_smuggling.yaml",
@@ -6978,8 +6979,8 @@
       "top": "HTTP请求走私-h2c升级暴露面",
       "evidence": true,
       "reproduced": false,
-      "request_count": 3,
-      "elapsed_seconds": 0.002331
+      "request_count": 0,
+      "elapsed_seconds": 0.001187
     },
     {
       "file": "request_smuggling.yaml",
@@ -6994,8 +6995,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 3,
-      "elapsed_seconds": 0.002045
+      "request_count": 0,
+      "elapsed_seconds": 0.001058
     },
     {
       "file": "rfi.yaml",
@@ -7011,7 +7012,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001762
+      "elapsed_seconds": 0.001534
     },
     {
       "file": "rfi.yaml",
@@ -7027,7 +7028,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.003763
+      "elapsed_seconds": 0.0011
     },
     {
       "file": "rfi.yaml",
@@ -7043,7 +7044,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.00188
+      "elapsed_seconds": 0.000995
     },
     {
       "file": "security_headers.yaml",
@@ -7054,12 +7055,12 @@
       "verdict": "TP",
       "evidence_matched": true,
       "evidence_expect": "Strict-Transport-Security",
-      "severity": "High",
+      "severity": "Medium",
       "top": "缺少安全头: Strict-Transport-Security",
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002673
+      "elapsed_seconds": 0.002309
     },
     {
       "file": "security_headers.yaml",
@@ -7075,7 +7076,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002349
+      "elapsed_seconds": 0.001817
     },
     {
       "file": "security_headers.yaml",
@@ -7086,12 +7087,12 @@
       "verdict": "TP",
       "evidence_matched": true,
       "evidence_expect": "Strict-Transport-Security",
-      "severity": "High",
+      "severity": "Medium",
       "top": "缺少安全头: Strict-Transport-Security",
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002031
+      "elapsed_seconds": 0.001718
     },
     {
       "file": "security_headers.yaml",
@@ -7102,12 +7103,12 @@
       "verdict": "TP",
       "evidence_matched": true,
       "evidence_expect": "缺乏 max-age",
-      "severity": "High",
+      "severity": "Medium",
       "top": "HSTS 缺乏 max-age",
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002019
+      "elapsed_seconds": 0.001691
     },
     {
       "file": "security_headers.yaml",
@@ -7123,7 +7124,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002023
+      "elapsed_seconds": 0.001697
     },
     {
       "file": "security_headers.yaml",
@@ -7139,7 +7140,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.006718
+      "elapsed_seconds": 0.001711
     },
     {
       "file": "security_headers.yaml",
@@ -7150,12 +7151,12 @@
       "verdict": "TP",
       "evidence_matched": true,
       "evidence_expect": "未包含 default-src",
-      "severity": "High",
+      "severity": "Medium",
       "top": "CSP 缺乏 default-src",
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.003357
+      "elapsed_seconds": 0.001709
     },
     {
       "file": "security_headers.yaml",
@@ -7171,7 +7172,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002588
+      "elapsed_seconds": 0.004707
     },
     {
       "file": "security_headers.yaml",
@@ -7187,7 +7188,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002137
+      "elapsed_seconds": 0.002732
     },
     {
       "file": "security_headers.yaml",
@@ -7203,7 +7204,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002724
+      "elapsed_seconds": 0.001769
     },
     {
       "file": "security_headers.yaml",
@@ -7219,7 +7220,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002859
+      "elapsed_seconds": 0.001759
     },
     {
       "file": "security_headers.yaml",
@@ -7235,7 +7236,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002614
+      "elapsed_seconds": 0.001774
     },
     {
       "file": "security_headers.yaml",
@@ -7251,7 +7252,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002284
+      "elapsed_seconds": 0.001779
     },
     {
       "file": "security_headers.yaml",
@@ -7267,7 +7268,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001966
+      "elapsed_seconds": 0.001822
     },
     {
       "file": "security_headers.yaml",
@@ -7283,7 +7284,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001806
+      "elapsed_seconds": 0.002725
     },
     {
       "file": "security_headers.yaml",
@@ -7299,55 +7300,55 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001705
+      "elapsed_seconds": 0.001858
     },
     {
       "file": "sequence_chain.yaml",
       "engine": "sequence_chain",
       "case": "sequence_chain_skip_guard_bypass",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "业务成功信号",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Medium",
+      "top": "多步序列业务链可达（Sequence Chain）",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001791
+      "elapsed_seconds": 0.001581
     },
     {
       "file": "sequence_chain.yaml",
       "engine": "sequence_chain",
       "case": "sequence_chain_token_pwd_reset",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "业务成功信号",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Medium",
+      "top": "多步序列业务链可达（Sequence Chain）",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001622
+      "elapsed_seconds": 0.001422
     },
     {
       "file": "sequence_chain.yaml",
       "engine": "sequence_chain",
       "case": "sequence_chain_cart_checkout",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "业务成功信号",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Medium",
+      "top": "多步序列业务链可达（Sequence Chain）",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001546
+      "elapsed_seconds": 0.001372
     },
     {
       "file": "sequence_chain.yaml",
@@ -7363,7 +7364,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001541
+      "elapsed_seconds": 0.00133
     },
     {
       "file": "sequence_chain.yaml",
@@ -7379,7 +7380,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001572
+      "elapsed_seconds": 0.002696
     },
     {
       "file": "session.yaml",
@@ -7395,7 +7396,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 4,
-      "elapsed_seconds": 0.002306
+      "elapsed_seconds": 0.001863
     },
     {
       "file": "session.yaml",
@@ -7411,7 +7412,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001914
+      "elapsed_seconds": 0.001805
     },
     {
       "file": "session.yaml",
@@ -7427,7 +7428,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 8,
-      "elapsed_seconds": 0.003849
+      "elapsed_seconds": 0.001762
     },
     {
       "file": "session.yaml",
@@ -7443,7 +7444,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.002016
+      "elapsed_seconds": 0.007384
     },
     {
       "file": "session.yaml",
@@ -7459,7 +7460,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 8,
-      "elapsed_seconds": 0.001892
+      "elapsed_seconds": 0.002723
     },
     {
       "file": "session.yaml",
@@ -7475,7 +7476,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 8,
-      "elapsed_seconds": 0.002032
+      "elapsed_seconds": 0.001951
     },
     {
       "file": "session.yaml",
@@ -7491,7 +7492,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 8,
-      "elapsed_seconds": 0.001867
+      "elapsed_seconds": 0.001735
     },
     {
       "file": "shiro_rememberme.yaml",
@@ -7507,7 +7508,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001616
+      "elapsed_seconds": 0.001701
     },
     {
       "file": "shiro_rememberme.yaml",
@@ -7523,7 +7524,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001387
+      "elapsed_seconds": 0.001736
     },
     {
       "file": "shiro_rememberme.yaml",
@@ -7539,7 +7540,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.005831
+      "elapsed_seconds": 0.001684
     },
     {
       "file": "solr_exposure.yaml",
@@ -7555,7 +7556,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.002219
+      "elapsed_seconds": 0.001758
     },
     {
       "file": "solr_exposure.yaml",
@@ -7571,7 +7572,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001909
+      "elapsed_seconds": 0.001574
     },
     {
       "file": "solr_exposure.yaml",
@@ -7587,7 +7588,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001389
+      "elapsed_seconds": 0.001399
     },
     {
       "file": "solr_exposure.yaml",
@@ -7603,7 +7604,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001365
+      "elapsed_seconds": 0.001367
     },
     {
       "file": "source_code_leak.yaml",
@@ -7619,7 +7620,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001928
+      "elapsed_seconds": 0.002132
     },
     {
       "file": "source_code_leak.yaml",
@@ -7635,7 +7636,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.00617
+      "elapsed_seconds": 0.001525
     },
     {
       "file": "source_code_leak.yaml",
@@ -7651,7 +7652,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001634
+      "elapsed_seconds": 0.001473
     },
     {
       "file": "source_code_leak.yaml",
@@ -7667,7 +7668,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001614
+      "elapsed_seconds": 0.001416
     },
     {
       "file": "source_code_leak.yaml",
@@ -7683,7 +7684,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001458
+      "elapsed_seconds": 0.001403
     },
     {
       "file": "source_code_leak.yaml",
@@ -7699,7 +7700,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.001435
+      "elapsed_seconds": 0.001502
     },
     {
       "file": "spring4shell.yaml",
@@ -7709,13 +7710,13 @@
       "found": true,
       "verdict": "TP",
       "evidence_matched": true,
-      "evidence_expect": "classLoader",
+      "evidence_expect": "invalid property",
       "severity": "High",
       "top": "Spring4Shell-疑似(参数解析特征)",
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.00714
+      "elapsed_seconds": 0.002143
     },
     {
       "file": "spring4shell.yaml",
@@ -7731,7 +7732,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001545
+      "elapsed_seconds": 0.002028
     },
     {
       "file": "spring4shell.yaml",
@@ -7747,7 +7748,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.001557
+      "elapsed_seconds": 0.002036
     },
     {
       "file": "spring_actuator.yaml",
@@ -7763,7 +7764,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001551
+      "elapsed_seconds": 0.001073
     },
     {
       "file": "spring_actuator.yaml",
@@ -7779,7 +7780,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.001417
+      "elapsed_seconds": 0.000939
     },
     {
       "file": "spring_actuator.yaml",
@@ -7795,7 +7796,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.003657
+      "elapsed_seconds": 0.000908
     },
     {
       "file": "spring_actuator.yaml",
@@ -7811,7 +7812,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.004304
+      "elapsed_seconds": 0.000871
     },
     {
       "file": "spring_actuator.yaml",
@@ -7827,7 +7828,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 11,
-      "elapsed_seconds": 0.0016
+      "elapsed_seconds": 0.000899
     },
     {
       "file": "spring_actuator.yaml",
@@ -7843,7 +7844,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.004816
+      "elapsed_seconds": 0.000849
     },
     {
       "file": "spring_cloud_gateway.yaml",
@@ -7859,7 +7860,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001678
+      "elapsed_seconds": 0.000964
     },
     {
       "file": "spring_cloud_gateway.yaml",
@@ -7875,7 +7876,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001391
+      "elapsed_seconds": 0.001133
     },
     {
       "file": "spring_cloud_gateway.yaml",
@@ -7891,7 +7892,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.001392
+      "elapsed_seconds": 0.001486
     },
     {
       "file": "sqli.yaml",
@@ -7903,11 +7904,11 @@
       "evidence_matched": true,
       "evidence_expect": "check the manual that corresponds to your MySQL server vers",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 7,
-      "elapsed_seconds": 0.002532
+      "elapsed_seconds": 0.003228
     },
     {
       "file": "sqli.yaml",
@@ -7919,11 +7920,11 @@
       "evidence_matched": true,
       "evidence_expect": "SQL错误特征(新出现): 检测到 SQL 错误特征",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 9,
-      "elapsed_seconds": 0.005585
+      "elapsed_seconds": 0.002731
     },
     {
       "file": "sqli.yaml",
@@ -7935,11 +7936,11 @@
       "evidence_matched": true,
       "evidence_expect": "SQL错误特征(新出现): : SQL command not properly ended",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 9,
-      "elapsed_seconds": 0.004008
+      "elapsed_seconds": 0.002111
     },
     {
       "file": "sqli.yaml",
@@ -7951,11 +7952,11 @@
       "evidence_matched": true,
       "evidence_expect": "SQL错误特征(新出现): : syntax error at or near",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 9,
-      "elapsed_seconds": 0.003355
+      "elapsed_seconds": 0.002071
     },
     {
       "file": "sqli.yaml",
@@ -7967,11 +7968,11 @@
       "evidence_matched": true,
       "evidence_expect": ": sqlite3.OperationalError: near \"1'\": syntax error",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 9,
-      "elapsed_seconds": 0.002165
+      "elapsed_seconds": 0.002075
     },
     {
       "file": "sqli.yaml",
@@ -7983,11 +7984,11 @@
       "evidence_matched": true,
       "evidence_expect": "SQL错误特征(新出现): : you have an error in your SQL syntax",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 9,
-      "elapsed_seconds": 0.001728
+      "elapsed_seconds": 0.002186
     },
     {
       "file": "sqli.yaml",
@@ -7999,11 +8000,11 @@
       "evidence_matched": true,
       "evidence_expect": ": : mysqli_fetch_array",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 7,
-      "elapsed_seconds": 0.001663
+      "elapsed_seconds": 0.002913
     },
     {
       "file": "sqli.yaml",
@@ -8015,11 +8016,11 @@
       "evidence_matched": true,
       "evidence_expect": "SQL错误特征(新出现): 检测到 SQL 错误特征",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 9,
-      "elapsed_seconds": 0.001527
+      "elapsed_seconds": 0.002676
     },
     {
       "file": "sqli.yaml",
@@ -8031,11 +8032,11 @@
       "evidence_matched": true,
       "evidence_expect": ": Invalid query: union select 1",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 9,
-      "elapsed_seconds": 0.001305
+      "elapsed_seconds": 0.002077
     },
     {
       "file": "sqli.yaml",
@@ -8050,8 +8051,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 103,
-      "elapsed_seconds": 0.028601
+      "request_count": 131,
+      "elapsed_seconds": 0.01705
     },
     {
       "file": "sqli.yaml",
@@ -8066,8 +8067,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 110,
-      "elapsed_seconds": 0.013222
+      "request_count": 118,
+      "elapsed_seconds": 0.023411
     },
     {
       "file": "sqli.yaml",
@@ -8082,8 +8083,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 11,
-      "elapsed_seconds": 0.001676
+      "request_count": 13,
+      "elapsed_seconds": 0.002363
     },
     {
       "file": "sqli.yaml",
@@ -8098,8 +8099,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 18,
-      "elapsed_seconds": 0.006205
+      "request_count": 20,
+      "elapsed_seconds": 0.006958
     },
     {
       "file": "sqli.yaml",
@@ -8114,8 +8115,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 116,
-      "elapsed_seconds": 0.016861
+      "request_count": 125,
+      "elapsed_seconds": 0.015344
     },
     {
       "file": "sqli.yaml",
@@ -8130,8 +8131,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 89,
-      "elapsed_seconds": 0.011365
+      "request_count": 107,
+      "elapsed_seconds": 0.014415
     },
     {
       "file": "sqli.yaml",
@@ -8143,11 +8144,11 @@
       "evidence_matched": true,
       "evidence_expect": "check the manual that corresponds to your MySQL server vers",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 7,
-      "elapsed_seconds": 0.001978
+      "elapsed_seconds": 0.002505
     },
     {
       "file": "sqli.yaml",
@@ -8159,11 +8160,11 @@
       "evidence_matched": true,
       "evidence_expect": "Unclosed quotation mark",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 7,
-      "elapsed_seconds": 0.001951
+      "elapsed_seconds": 0.002144
     },
     {
       "file": "sqli.yaml",
@@ -8175,11 +8176,11 @@
       "evidence_matched": true,
       "evidence_expect": "SQLSTATE",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 9,
-      "elapsed_seconds": 0.002624
+      "elapsed_seconds": 0.002222
     },
     {
       "file": "sqli.yaml",
@@ -8191,11 +8192,11 @@
       "evidence_matched": true,
       "evidence_expect": "unterminated string literal",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 9,
-      "elapsed_seconds": 0.002332
+      "elapsed_seconds": 0.002224
     },
     {
       "file": "sqli.yaml",
@@ -8207,11 +8208,11 @@
       "evidence_matched": true,
       "evidence_expect": "/*!50000union*/",
       "severity": "High",
-      "top": "SQL注入-报错注入(数字自逆布尔)",
+      "top": "SQL注入-报错注入(数值布尔真(OR,基线上))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 9,
-      "elapsed_seconds": 0.00207
+      "elapsed_seconds": 0.002283
     },
     {
       "file": "sqli.yaml",
@@ -8226,8 +8227,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 9,
-      "elapsed_seconds": 0.002105
+      "request_count": 12,
+      "elapsed_seconds": 0.003482
     },
     {
       "file": "ssi_injection.yaml",
@@ -8243,7 +8244,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.002551
+      "elapsed_seconds": 0.001859
     },
     {
       "file": "ssi_injection.yaml",
@@ -8259,7 +8260,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 8,
-      "elapsed_seconds": 0.001936
+      "elapsed_seconds": 0.001876
     },
     {
       "file": "ssi_injection.yaml",
@@ -8275,7 +8276,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.00153
+      "elapsed_seconds": 0.001548
     },
     {
       "file": "ssrf.yaml",
@@ -8291,7 +8292,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002057
+      "elapsed_seconds": 0.002267
     },
     {
       "file": "ssrf.yaml",
@@ -8307,7 +8308,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 89,
-      "elapsed_seconds": 0.006473
+      "elapsed_seconds": 0.006604
     },
     {
       "file": "ssrf.yaml",
@@ -8323,7 +8324,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001707
+      "elapsed_seconds": 0.00172
     },
     {
       "file": "ssrf.yaml",
@@ -8339,7 +8340,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.00151
+      "elapsed_seconds": 0.0018
     },
     {
       "file": "ssrf.yaml",
@@ -8355,7 +8356,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002428
+      "elapsed_seconds": 0.003723
     },
     {
       "file": "ssrf.yaml",
@@ -8371,7 +8372,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 4,
-      "elapsed_seconds": 0.001706
+      "elapsed_seconds": 0.002136
     },
     {
       "file": "ssrf.yaml",
@@ -8387,7 +8388,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 47,
-      "elapsed_seconds": 0.004446
+      "elapsed_seconds": 0.004291
     },
     {
       "file": "ssrf.yaml",
@@ -8403,7 +8404,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 47,
-      "elapsed_seconds": 0.004939
+      "elapsed_seconds": 0.003981
     },
     {
       "file": "ssrf.yaml",
@@ -8419,7 +8420,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 50,
-      "elapsed_seconds": 0.004023
+      "elapsed_seconds": 0.005362
     },
     {
       "file": "ssrf.yaml",
@@ -8435,7 +8436,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 71,
-      "elapsed_seconds": 0.005655
+      "elapsed_seconds": 0.006394
     },
     {
       "file": "ssrf.yaml",
@@ -8451,7 +8452,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 81,
-      "elapsed_seconds": 0.007109
+      "elapsed_seconds": 0.006132
     },
     {
       "file": "ssrf.yaml",
@@ -8467,7 +8468,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 89,
-      "elapsed_seconds": 0.007856
+      "elapsed_seconds": 0.008157
     },
     {
       "file": "ssrf.yaml",
@@ -8483,7 +8484,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 89,
-      "elapsed_seconds": 0.015068
+      "elapsed_seconds": 0.016708
     },
     {
       "file": "ssrf.yaml",
@@ -8499,7 +8500,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 89,
-      "elapsed_seconds": 0.015709
+      "elapsed_seconds": 0.018447
     },
     {
       "file": "ssrf.yaml",
@@ -8515,7 +8516,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 89,
-      "elapsed_seconds": 0.007743
+      "elapsed_seconds": 0.00673
     },
     {
       "file": "ssrf.yaml",
@@ -8531,7 +8532,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 89,
-      "elapsed_seconds": 0.00738
+      "elapsed_seconds": 0.008965
     },
     {
       "file": "ssrf.yaml",
@@ -8547,7 +8548,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001485
+      "elapsed_seconds": 0.001479
     },
     {
       "file": "ssrf.yaml",
@@ -8563,7 +8564,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001669
+      "elapsed_seconds": 0.001671
     },
     {
       "file": "ssrf.yaml",
@@ -8579,7 +8580,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 68,
-      "elapsed_seconds": 0.047101
+      "elapsed_seconds": 0.005067
     },
     {
       "file": "ssrf.yaml",
@@ -8595,7 +8596,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 69,
-      "elapsed_seconds": 0.005243
+      "elapsed_seconds": 0.007426
     },
     {
       "file": "ssti.yaml",
@@ -8606,12 +8607,12 @@
       "verdict": "TP",
       "evidence_matched": true,
       "evidence_expect": "SSTI-L1算术检测",
-      "severity": null,
+      "severity": "Low",
       "top": "SSTI-L1算术检测(Jinja2/Twig/Nunjucks)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 28,
-      "elapsed_seconds": 0.004378
+      "request_count": 29,
+      "elapsed_seconds": 0.004238
     },
     {
       "file": "ssti.yaml",
@@ -8627,7 +8628,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001671
+      "elapsed_seconds": 0.00144
     },
     {
       "file": "ssti.yaml",
@@ -8638,12 +8639,12 @@
       "verdict": "TP",
       "evidence_matched": true,
       "evidence_expect": "SSTI-L1算术检测",
-      "severity": null,
+      "severity": "Low",
       "top": "SSTI-L1算术检测(Jinja2/Twig/Nunjucks)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 28,
-      "elapsed_seconds": 0.003031
+      "request_count": 29,
+      "elapsed_seconds": 0.002931
     },
     {
       "file": "ssti.yaml",
@@ -8654,12 +8655,12 @@
       "verdict": "TP",
       "evidence_matched": true,
       "evidence_expect": "SSTI-L1算术检测",
-      "severity": null,
+      "severity": "Low",
       "top": "SSTI-L1算术检测(Jinja2字符串乘法)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 30,
-      "elapsed_seconds": 0.004331
+      "request_count": 31,
+      "elapsed_seconds": 0.00422
     },
     {
       "file": "ssti.yaml",
@@ -8670,12 +8671,12 @@
       "verdict": "TP",
       "evidence_matched": true,
       "evidence_expect": "SSTI-L1算术检测",
-      "severity": null,
+      "severity": "Low",
       "top": "SSTI-L1算术检测(Jinja2字符串乘法)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 30,
-      "elapsed_seconds": 0.003634
+      "request_count": 31,
+      "elapsed_seconds": 0.004539
     },
     {
       "file": "ssti.yaml",
@@ -8691,7 +8692,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 27,
-      "elapsed_seconds": 0.001758
+      "elapsed_seconds": 0.003059
     },
     {
       "file": "ssti.yaml",
@@ -8705,9 +8706,9 @@
       "severity": null,
       "top": "SSTI-L3 RCE验证(Jinja2 RCE(cycler))",
       "evidence": true,
-      "reproduced": false,
+      "reproduced": true,
       "request_count": 23,
-      "elapsed_seconds": 0.001624
+      "elapsed_seconds": 0.002724
     },
     {
       "file": "ssti.yaml",
@@ -8723,7 +8724,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 27,
-      "elapsed_seconds": 0.002268
+      "elapsed_seconds": 0.003007
     },
     {
       "file": "ssti.yaml",
@@ -8739,7 +8740,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 22,
-      "elapsed_seconds": 0.001458
+      "elapsed_seconds": 0.002539
     },
     {
       "file": "ssti.yaml",
@@ -8755,7 +8756,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.000999
+      "elapsed_seconds": 0.004368
     },
     {
       "file": "ssti.yaml",
@@ -8771,7 +8772,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.000905
+      "elapsed_seconds": 0.001569
     },
     {
       "file": "ssti.yaml",
@@ -8787,7 +8788,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.000866
+      "elapsed_seconds": 0.001441
     },
     {
       "file": "ssti.yaml",
@@ -8803,7 +8804,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 22,
-      "elapsed_seconds": 0.001639
+      "elapsed_seconds": 0.003185
     },
     {
       "file": "ssti.yaml",
@@ -8819,7 +8820,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.000892
+      "elapsed_seconds": 0.001453
     },
     {
       "file": "state_chain.yaml",
@@ -8835,7 +8836,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.587715
+      "elapsed_seconds": 0.599874
     },
     {
       "file": "state_chain.yaml",
@@ -8851,7 +8852,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.617681
+      "elapsed_seconds": 0.567355
     },
     {
       "file": "state_chain.yaml",
@@ -8867,7 +8868,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.116009
+      "elapsed_seconds": 0.116916
     },
     {
       "file": "state_chain.yaml",
@@ -8883,7 +8884,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 9,
-      "elapsed_seconds": 0.542831
+      "elapsed_seconds": 0.548698
     },
     {
       "file": "stored_tracker.yaml",
@@ -8891,15 +8892,15 @@
       "case": "stored_xss_unescaped_tag_echo",
       "expect": "positive",
       "found": false,
-      "verdict": "FN",
+      "verdict": "SKIP",
       "evidence_matched": false,
       "evidence_expect": "存储型XSS",
       "severity": "",
-      "top": "",
+      "top": "ORACLE_COVERED(offline)",
       "evidence": false,
       "reproduced": false,
-      "request_count": 8,
-      "elapsed_seconds": 1.848416
+      "request_count": 0,
+      "elapsed_seconds": 0.0
     },
     {
       "file": "stored_tracker.yaml",
@@ -8907,15 +8908,15 @@
       "case": "escaped_output_is_safe",
       "expect": "negative",
       "found": false,
-      "verdict": "TN",
+      "verdict": "SKIP",
       "evidence_matched": false,
       "evidence_expect": "",
       "severity": "",
-      "top": "",
+      "top": "ORACLE_COVERED(offline)",
       "evidence": false,
       "reproduced": false,
-      "request_count": 8,
-      "elapsed_seconds": 1.434958
+      "request_count": 0,
+      "elapsed_seconds": 0.0
     },
     {
       "file": "stored_tracker.yaml",
@@ -8923,15 +8924,15 @@
       "case": "bare_marker_without_tags_is_safe",
       "expect": "negative",
       "found": false,
-      "verdict": "TN",
+      "verdict": "SKIP",
       "evidence_matched": false,
       "evidence_expect": "",
       "severity": "",
-      "top": "",
+      "top": "ORACLE_COVERED(offline)",
       "evidence": false,
       "reproduced": false,
-      "request_count": 8,
-      "elapsed_seconds": 1.424807
+      "request_count": 0,
+      "elapsed_seconds": 0.0
     },
     {
       "file": "stored_tracker.yaml",
@@ -8939,15 +8940,15 @@
       "case": "second_order_sqli_error_window",
       "expect": "positive",
       "found": false,
-      "verdict": "FN",
+      "verdict": "SKIP",
       "evidence_matched": false,
       "evidence_expect": "二阶SQL注入",
       "severity": "",
-      "top": "",
+      "top": "ORACLE_COVERED(offline)",
       "evidence": false,
       "reproduced": false,
-      "request_count": 8,
-      "elapsed_seconds": 1.436666
+      "request_count": 0,
+      "elapsed_seconds": 0.0
     },
     {
       "file": "stored_tracker.yaml",
@@ -8955,15 +8956,15 @@
       "case": "unrelated_sql_error_far_from_marker",
       "expect": "negative",
       "found": false,
-      "verdict": "TN",
+      "verdict": "SKIP",
       "evidence_matched": false,
       "evidence_expect": "",
       "severity": "",
-      "top": "",
+      "top": "ORACLE_COVERED(offline)",
       "evidence": false,
       "reproduced": false,
-      "request_count": 8,
-      "elapsed_seconds": 1.433897
+      "request_count": 0,
+      "elapsed_seconds": 0.0
     },
     {
       "file": "struts2_ognl.yaml",
@@ -8979,7 +8980,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001611
+      "elapsed_seconds": 0.001643
     },
     {
       "file": "struts2_ognl.yaml",
@@ -8994,8 +8995,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 12,
-      "elapsed_seconds": 13.757417
+      "request_count": 6,
+      "elapsed_seconds": 0.001776
     },
     {
       "file": "struts2_ognl.yaml",
@@ -9011,7 +9012,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 5,
-      "elapsed_seconds": 0.002702
+      "elapsed_seconds": 0.003878
     },
     {
       "file": "subdomain_takeover.yaml",
@@ -9027,7 +9028,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.442588
+      "elapsed_seconds": 0.243256
     },
     {
       "file": "subdomain_takeover.yaml",
@@ -9043,7 +9044,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.272882
+      "elapsed_seconds": 0.271536
     },
     {
       "file": "subdomain_takeover.yaml",
@@ -9059,7 +9060,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.258704
+      "elapsed_seconds": 0.253543
     },
     {
       "file": "subdomain_takeover.yaml",
@@ -9075,7 +9076,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.003219
+      "elapsed_seconds": 0.001524
     },
     {
       "file": "subdomain_takeover.yaml",
@@ -9091,7 +9092,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002677
+      "elapsed_seconds": 0.000921
     },
     {
       "file": "swagger_api_doc.yaml",
@@ -9107,7 +9108,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001822
+      "elapsed_seconds": 0.001133
     },
     {
       "file": "swagger_api_doc.yaml",
@@ -9123,7 +9124,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 7,
-      "elapsed_seconds": 0.002226
+      "elapsed_seconds": 0.001154
     },
     {
       "file": "swagger_api_doc.yaml",
@@ -9139,7 +9140,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.001755
+      "elapsed_seconds": 0.00251
     },
     {
       "file": "swagger_api_doc.yaml",
@@ -9155,7 +9156,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.001851
+      "elapsed_seconds": 0.001886
     },
     {
       "file": "swagger_api_doc.yaml",
@@ -9171,71 +9172,71 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 10,
-      "elapsed_seconds": 0.002447
+      "elapsed_seconds": 0.001836
     },
     {
       "file": "symbolic_logic.yaml",
       "engine": "symbolic_logic",
       "case": "quantity_overflow_solvable",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "约束求解证明目标可满足",
-      "severity": "",
+      "severity": "medium",
       "top": "",
-      "evidence": false,
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.002347
+      "elapsed_seconds": 0.00234
     },
     {
       "file": "symbolic_logic.yaml",
       "engine": "symbolic_logic",
       "case": "authz_idor_escalation",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "约束求解证明目标可满足",
-      "severity": "",
+      "severity": "medium",
       "top": "",
-      "evidence": false,
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001741
+      "elapsed_seconds": 0.001925
     },
     {
       "file": "symbolic_logic.yaml",
       "engine": "symbolic_logic",
       "case": "amount_tamper_total_solvable",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "约束求解证明目标可满足",
-      "severity": "",
+      "severity": "medium",
       "top": "",
-      "evidence": false,
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.00154
+      "elapsed_seconds": 0.002886
     },
     {
       "file": "symbolic_logic.yaml",
       "engine": "symbolic_logic",
       "case": "quantity_negative_solvable",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "约束求解证明目标可满足",
-      "severity": "",
+      "severity": "medium",
       "top": "",
-      "evidence": false,
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001505
+      "elapsed_seconds": 0.00248
     },
     {
       "file": "symbolic_logic.yaml",
@@ -9251,7 +9252,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001494
+      "elapsed_seconds": 0.001411
     },
     {
       "file": "symbolic_logic.yaml",
@@ -9267,7 +9268,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001475
+      "elapsed_seconds": 0.001351
     },
     {
       "file": "symbolic_logic.yaml",
@@ -9283,39 +9284,39 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 0.001789
+      "elapsed_seconds": 0.001734
     },
     {
       "file": "tls_security.yaml",
       "engine": "tls_security",
       "case": "legacy_protocol_and_rc4",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "服务端仍可与以下已废弃协议完成握手",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "High",
+      "top": "TLS 最高协议版本过低（仅支持废弃协议）",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 2.059456
+      "elapsed_seconds": 0.001822
     },
     {
       "file": "tls_security.yaml",
       "engine": "tls_security",
       "case": "weak_cipher_3des_only",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "协商套件:",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "High",
+      "top": "TLS 最高协议版本过低（仅支持废弃协议）",
+      "evidence": true,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 2.033997
+      "elapsed_seconds": 0.001684
     },
     {
       "file": "tls_security.yaml",
@@ -9331,7 +9332,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 2.042181
+      "elapsed_seconds": 0.002278
     },
     {
       "file": "tls_security.yaml",
@@ -9347,7 +9348,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 0,
-      "elapsed_seconds": 2.027033
+      "elapsed_seconds": 0.001895
     },
     {
       "file": "verb_tampering.yaml",
@@ -9363,7 +9364,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001962
+      "elapsed_seconds": 0.001643
     },
     {
       "file": "verb_tampering.yaml",
@@ -9379,7 +9380,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001584
+      "elapsed_seconds": 0.001381
     },
     {
       "file": "verb_tampering.yaml",
@@ -9395,7 +9396,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001535
+      "elapsed_seconds": 0.001372
     },
     {
       "file": "verb_tampering.yaml",
@@ -9411,7 +9412,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001597
+      "elapsed_seconds": 0.001573
     },
     {
       "file": "verb_tampering.yaml",
@@ -9427,7 +9428,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001698
+      "elapsed_seconds": 0.00138
     },
     {
       "file": "view_state.yaml",
@@ -9437,13 +9438,13 @@
       "found": true,
       "verdict": "TP",
       "evidence_matched": true,
-      "evidence_expect": "validation of viewstate mac failed",
-      "severity": "High",
-      "top": "ViewState未启用MAC校验",
+      "evidence_expect": "ViewState篡改被接受",
+      "severity": "Low",
+      "top": "ViewState篡改被接受(疑似未启用MAC)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 2,
-      "elapsed_seconds": 0.001895
+      "request_count": 3,
+      "elapsed_seconds": 0.002217
     },
     {
       "file": "view_state.yaml",
@@ -9453,13 +9454,29 @@
       "found": true,
       "verdict": "TP",
       "evidence_matched": true,
-      "evidence_expect": "the state information is invalid",
-      "severity": "High",
-      "top": "ViewState未启用MAC校验",
+      "evidence_expect": "ViewState篡改被接受",
+      "severity": "Low",
+      "top": "ViewState篡改被接受(疑似未启用MAC)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 2,
-      "elapsed_seconds": 0.002284
+      "request_count": 3,
+      "elapsed_seconds": 0.001599
+    },
+    {
+      "file": "view_state.yaml",
+      "engine": "view_state",
+      "case": "viewstate_mac_rejection_is_not_a_finding",
+      "expect": "negative",
+      "found": false,
+      "verdict": "TN",
+      "evidence_matched": false,
+      "evidence_expect": "",
+      "severity": "",
+      "top": "",
+      "evidence": false,
+      "reproduced": false,
+      "request_count": 3,
+      "elapsed_seconds": 0.001403
     },
     {
       "file": "view_state.yaml",
@@ -9475,7 +9492,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002645
+      "elapsed_seconds": 0.001475
     },
     {
       "file": "weak_credential.yaml",
@@ -9491,7 +9508,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 107,
-      "elapsed_seconds": 0.007733
+      "elapsed_seconds": 0.007376
     },
     {
       "file": "weak_credential.yaml",
@@ -9507,7 +9524,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 35,
-      "elapsed_seconds": 0.002882
+      "elapsed_seconds": 0.002637
     },
     {
       "file": "weak_credential.yaml",
@@ -9523,7 +9540,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 101,
-      "elapsed_seconds": 0.004268
+      "elapsed_seconds": 0.003976
     },
     {
       "file": "weak_credential.yaml",
@@ -9539,7 +9556,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 107,
-      "elapsed_seconds": 0.007957
+      "elapsed_seconds": 0.006867
     },
     {
       "file": "weak_credential.yaml",
@@ -9555,7 +9572,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 35,
-      "elapsed_seconds": 0.003523
+      "elapsed_seconds": 0.002956
     },
     {
       "file": "weak_credential.yaml",
@@ -9571,7 +9588,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 21,
-      "elapsed_seconds": 0.0023
+      "elapsed_seconds": 0.001926
     },
     {
       "file": "web_cache_deception.yaml",
@@ -9587,7 +9604,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.002307
+      "elapsed_seconds": 0.002511
     },
     {
       "file": "web_cache_deception.yaml",
@@ -9603,7 +9620,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 2,
-      "elapsed_seconds": 0.001811
+      "elapsed_seconds": 0.001608
     },
     {
       "file": "web_cache_deception.yaml",
@@ -9619,7 +9636,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001593
+      "elapsed_seconds": 0.001572
     },
     {
       "file": "websocket_security.yaml",
@@ -9635,7 +9652,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 13,
-      "elapsed_seconds": 0.004183
+      "elapsed_seconds": 0.002498
     },
     {
       "file": "websocket_security.yaml",
@@ -9651,7 +9668,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 13,
-      "elapsed_seconds": 0.002495
+      "elapsed_seconds": 0.002104
     },
     {
       "file": "websocket_security.yaml",
@@ -9667,7 +9684,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 13,
-      "elapsed_seconds": 0.002657
+      "elapsed_seconds": 0.001733
     },
     {
       "file": "websocket_security.yaml",
@@ -9683,7 +9700,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 26,
-      "elapsed_seconds": 0.002502
+      "elapsed_seconds": 0.003201
     },
     {
       "file": "xpath_injection.yaml",
@@ -9698,8 +9715,8 @@
       "top": "XPath注入-报错回显(OR恒真-单引号)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 1,
-      "elapsed_seconds": 0.001795
+      "request_count": 0,
+      "elapsed_seconds": 0.001706
     },
     {
       "file": "xpath_injection.yaml",
@@ -9714,24 +9731,24 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 14,
-      "elapsed_seconds": 0.003059
+      "request_count": 0,
+      "elapsed_seconds": 0.002094
     },
     {
       "file": "xpath_injection.yaml",
       "engine": "xpath_injection",
       "case": "xpath_or_true_derived",
       "expect": "positive",
-      "found": false,
-      "verdict": "FN",
-      "evidence_matched": false,
+      "found": true,
+      "verdict": "TP",
+      "evidence_matched": true,
       "evidence_expect": "XPath",
-      "severity": "",
-      "top": "",
-      "evidence": false,
+      "severity": "Medium",
+      "top": "XPath注入-布尔盲注(A/B差异)",
+      "evidence": true,
       "reproduced": false,
-      "request_count": 12,
-      "elapsed_seconds": 0.00295
+      "request_count": 0,
+      "elapsed_seconds": 0.002629
     },
     {
       "file": "xss.yaml",
@@ -9747,7 +9764,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.002144
+      "elapsed_seconds": 0.002154
     },
     {
       "file": "xss.yaml",
@@ -9763,7 +9780,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.003041
+      "elapsed_seconds": 0.002027
     },
     {
       "file": "xss.yaml",
@@ -9779,7 +9796,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.001972
+      "elapsed_seconds": 0.00183
     },
     {
       "file": "xss.yaml",
@@ -9795,7 +9812,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.001813
+      "elapsed_seconds": 0.00259
     },
     {
       "file": "xss.yaml",
@@ -9807,11 +9824,11 @@
       "evidence_matched": true,
       "evidence_expect": "[context=body]",
       "severity": "High",
-      "top": "XSS-反射型(基础script标签)",
+      "top": "XSS-反射型(基础script标签(混淆))",
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.001795
+      "elapsed_seconds": 0.002623
     },
     {
       "file": "xss.yaml",
@@ -9827,7 +9844,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.002412
+      "elapsed_seconds": 0.001567
     },
     {
       "file": "xss.yaml",
@@ -9843,7 +9860,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.0018
+      "elapsed_seconds": 0.001506
     },
     {
       "file": "xss.yaml",
@@ -9859,7 +9876,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001596
+      "elapsed_seconds": 0.00141
     },
     {
       "file": "xss.yaml",
@@ -9875,7 +9892,7 @@
       "evidence": false,
       "reproduced": false,
       "request_count": 1,
-      "elapsed_seconds": 0.001565
+      "elapsed_seconds": 0.001383
     },
     {
       "file": "xss.yaml",
@@ -9891,7 +9908,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.001903
+      "elapsed_seconds": 0.001781
     },
     {
       "file": "xss.yaml",
@@ -9903,11 +9920,11 @@
       "evidence_matched": true,
       "evidence_expect": "检测到JS执行特征",
       "severity": "Medium",
-      "top": "XSS-JS执行(基础script标签)",
+      "top": "XSS-JS执行(基础script标签(混淆))",
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.001915
+      "elapsed_seconds": 0.001731
     },
     {
       "file": "xss.yaml",
@@ -9923,7 +9940,7 @@
       "evidence": true,
       "reproduced": false,
       "request_count": 3,
-      "elapsed_seconds": 0.001992
+      "elapsed_seconds": 0.002053
     },
     {
       "file": "xxe.yaml",
@@ -9938,8 +9955,8 @@
       "top": "XXE(Linux passwd)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 1,
-      "elapsed_seconds": 0.00203
+      "request_count": 2,
+      "elapsed_seconds": 0.002518
     },
     {
       "file": "xxe.yaml",
@@ -9954,8 +9971,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 40,
-      "elapsed_seconds": 0.010358
+      "request_count": 41,
+      "elapsed_seconds": 0.00717
     },
     {
       "file": "xxe.yaml",
@@ -9970,8 +9987,8 @@
       "top": "XXE(Linux passwd)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 1,
-      "elapsed_seconds": 0.001832
+      "request_count": 2,
+      "elapsed_seconds": 0.001702
     },
     {
       "file": "xxe.yaml",
@@ -9986,8 +10003,8 @@
       "top": "XXE(Linux passwd)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 1,
-      "elapsed_seconds": 0.002232
+      "request_count": 2,
+      "elapsed_seconds": 0.002031
     },
     {
       "file": "xxe.yaml",
@@ -9997,13 +10014,13 @@
       "found": true,
       "verdict": "TP",
       "evidence_matched": true,
-      "evidence_expect": "XML parsing error: Entity not found, line 3, column 10",
+      "evidence_expect": "Cannot find the declaration of element",
       "severity": null,
       "top": "XXE(Linux passwd)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 1,
-      "elapsed_seconds": 0.00236
+      "request_count": 2,
+      "elapsed_seconds": 0.00176
     },
     {
       "file": "xxe.yaml",
@@ -10013,13 +10030,13 @@
       "found": true,
       "verdict": "TP",
       "evidence_matched": true,
-      "evidence_expect": "<?php echo 'PD9waHAgc3lzdGVtKCdpZCcpOw=='; ?>",
+      "evidence_expect": "cm9vdDp4OjA6MDpyb290",
       "severity": null,
-      "top": "XXE(Linux passwd)",
+      "top": "XXE-Base64编码(Linux passwd)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 1,
-      "elapsed_seconds": 0.001863
+      "request_count": 2,
+      "elapsed_seconds": 0.002367
     },
     {
       "file": "xxe.yaml",
@@ -10034,24 +10051,40 @@
       "top": "XXE(Linux passwd)",
       "evidence": true,
       "reproduced": false,
-      "request_count": 1,
-      "elapsed_seconds": 0.001666
+      "request_count": 2,
+      "elapsed_seconds": 0.001886
     },
     {
       "file": "xxe.yaml",
       "engine": "xxe",
       "case": "xxe_db_stack_error",
-      "expect": "positive",
-      "found": true,
-      "verdict": "TP",
-      "evidence_matched": true,
-      "evidence_expect": "Redis: connection refused while resolving 127.0.0.1:6379",
-      "severity": null,
-      "top": "XXE(Linux passwd)",
-      "evidence": true,
+      "expect": "negative",
+      "found": false,
+      "verdict": "TN",
+      "evidence_matched": false,
+      "evidence_expect": "",
+      "severity": "",
+      "top": "",
+      "evidence": false,
       "reproduced": false,
-      "request_count": 1,
-      "elapsed_seconds": 0.001643
+      "request_count": 41,
+      "elapsed_seconds": 0.008249
+    },
+    {
+      "file": "xxe.yaml",
+      "engine": "xxe",
+      "case": "xxe_generic_network_error",
+      "expect": "negative",
+      "found": false,
+      "verdict": "TN",
+      "evidence_matched": false,
+      "evidence_expect": "",
+      "severity": "",
+      "top": "",
+      "evidence": false,
+      "reproduced": false,
+      "request_count": 41,
+      "elapsed_seconds": 0.010272
     },
     {
       "file": "xxe.yaml",
@@ -10066,8 +10099,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 40,
-      "elapsed_seconds": 0.005574
+      "request_count": 41,
+      "elapsed_seconds": 0.005663
     },
     {
       "file": "xxe.yaml",
@@ -10082,8 +10115,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 40,
-      "elapsed_seconds": 0.009369
+      "request_count": 41,
+      "elapsed_seconds": 0.008377
     },
     {
       "file": "xxe.yaml",
@@ -10098,8 +10131,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 40,
-      "elapsed_seconds": 0.013376
+      "request_count": 41,
+      "elapsed_seconds": 0.007298
     },
     {
       "file": "xxe.yaml",
@@ -10114,8 +10147,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 40,
-      "elapsed_seconds": 0.005694
+      "request_count": 41,
+      "elapsed_seconds": 0.005154
     },
     {
       "file": "xxe.yaml",
@@ -10130,8 +10163,8 @@
       "top": "",
       "evidence": false,
       "reproduced": false,
-      "request_count": 40,
-      "elapsed_seconds": 0.004994
+      "request_count": 41,
+      "elapsed_seconds": 0.008901
     }
   ]
 }

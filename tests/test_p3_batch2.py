@@ -813,8 +813,13 @@ class TestLLMAgentInjection:
 class TestEnginesNeedingUnitTests:
     """补 3 个无法静态 mock 的引擎覆盖（同时提及引擎名，维持 audit GAP=0）。"""
 
-    def test_view_state_mac_missing_detected(self, monkeypatch):
-        """ViewState：GET 取 __VIEWSTATE → 篡改后 POST → 回显 MAC 校验失败 → 报。"""
+    def test_view_state_mac_rejection_means_protected(self, monkeypatch):
+        """ViewState：篡改后回显 MAC 校验失败 ⇒ **MAC 已启用** ⇒ 必须不报。
+
+        2026-11-08 语义倒置修复：原断言是 `assert found, "ViewState MAC 缺失未检出"`，
+        即「服务端拒绝篡改」被当成「未启用 MAC」。真实扫描里这类条目 100% 不可复现。
+        正确语义：MAC 拒绝文案是**防护生效**的证据。
+        """
         import asyncio
         import base64
 
@@ -825,7 +830,8 @@ class TestEnginesNeedingUnitTests:
         async def fake_get(url, **kw):
             return (200, f'<input type="hidden" name="__VIEWSTATE" value="{vs}"/>', {})
 
-        async def fake_post(url, **kw):
+        async def fake_post(url, data=None, **kw):
+            # 原样回发 ⇒ 与基线同形；篡改回发 ⇒ 服务端拒绝。两者都不该产 finding。
             return (500, "Validation of viewstate MAC failed.", {})
 
         monkeypatch.setattr(mod, "async_get", fake_get)
@@ -833,8 +839,37 @@ class TestEnginesNeedingUnitTests:
 
         from vulnclaw.engines.framework_zero_day_engines import ViewStateEngine
         found = asyncio.run(ViewStateEngine().scan("http://lab.local/x.aspx", None))
-        assert found, "ViewState MAC 缺失未检出"
-        assert "ViewState" in str(found[0].get("type", ""))
+        assert found == [], (
+            "服务端明确拒绝篡改（MAC 生效）却被报成「未启用MAC」: %r" % (found,))
+
+    def test_view_state_tamper_accepted_is_low_and_needs_manual(self, monkeypatch):
+        """篡改被接受（2xx、无拒绝文案、与基线不同）⇒ 只允许 Low + needs_manual。
+
+        证明不了可反序列化就不能给 High —— 这条钉住「不把可疑当实锤」。
+        """
+        import asyncio
+        import base64
+
+        import vulnclaw.engines.framework_zero_day_engines as mod
+
+        vs = base64.b64encode(b"VIEWSTATE_ORIGINAL_BYTES_0123456789").decode()
+
+        async def fake_get(url, **kw):
+            return (200, f'<input type="hidden" name="__VIEWSTATE" value="{vs}"/>', {})
+
+        async def fake_post(url, data=None, **kw):
+            if str((data or {}).get("__VIEWSTATE", "")) == vs:
+                return (200, "ok", {})
+            return (200, "Welcome back, administrator", {})
+
+        monkeypatch.setattr(mod, "async_get", fake_get)
+        monkeypatch.setattr(mod, "async_post", fake_post)
+
+        from vulnclaw.engines.framework_zero_day_engines import ViewStateEngine
+        found = asyncio.run(ViewStateEngine().scan("http://lab.local/x.aspx", None))
+        assert found, "篡改被接受的端点应当产出待人工复核条目"
+        assert found[0].get("severity") == "Low", found[0]
+        assert found[0].get("needs_manual") is True, found[0]
 
     def test_auth_enumeration_user_diff_detected(self, monkeypatch):
         """用户枚举：admin 与随机 ghost 用户响应可区分（按 payload 里的用户名分支）。"""

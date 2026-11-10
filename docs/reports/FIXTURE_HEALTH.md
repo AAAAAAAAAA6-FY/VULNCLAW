@@ -11,7 +11,7 @@
   ⇒ 未检出是**正确行为**，既不算坏、也不算已覆盖，单列一类以保持可见。
 
 ```
-FIXTURE_CASES=583 POSITIVE=394 NEGATIVE=189 BAD=0 ORACLE_COVERED=46 GATED=1
+FIXTURE_CASES=585 POSITIVE=393 NEGATIVE=192 BAD=0 ORACLE_COVERED=46 GATED=1
   KNOWN(oracle)  dns_rebinding::ttl_toctou_ip_flip  -> oracle_covered: 判定通道 fixture 无法表达，已由离线单测覆盖 ⇒ 跳过执行（不判好坏）
   KNOWN(oracle)  dns_rebinding::mixed_network_a_records  -> oracle_covered: 判定通道 fixture 无法表达，已由离线单测覆盖 ⇒ 跳过执行（不判好坏）
   KNOWN(oracle)  dns_rebinding::stable_single_public_ip_long_ttl  -> oracle_covered: 判定通道 fixture 无法表达，已由离线单测覆盖 ⇒ 跳过执行（不判好坏）

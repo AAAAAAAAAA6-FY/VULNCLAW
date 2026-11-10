@@ -217,7 +217,14 @@ async def test_sqli_no_fp_on_waf_block_page(adv_base, session):
     # TypeError 秒失败 ⇒ 这 4~6 条腿从未执行过，18 次中的后 6 次是新增的真实
     # 检测腿，全部一次命中、封禁页不重试 ⇒ 零浪费）。旧预算 12 是"腿没跑全"
     # 时代的假设；实测隔离跑 18 次全部为合法检测腿、总耗时 2.8s（上限 20s）。
-    _assert_bounded("/adv/waf", 20)
+    # 2026-11-09 预算更新（20→25）：WAF 阻断从"参数级 bail"改为"族级 bail"
+    # （base.py::WafBlockTracker）。旧语义在只拦 OR 族的 WAF 上会把 AND/quote/time
+    # 族一起丢掉 ⇒ 真洞漏报（test_detection_line1 的 /waf_sqli 随机漏报根因）。
+    # 族级化后"每个族至少发一次"是**必须付的检测成本**，全拦目标实测稳定 24~25 次
+    # （6 连跑 25/25/24/24/25/25，耗时 0.058~0.085s，远低于 20s 上限）；压回 20 等于
+    # 回退成"拦一族丢全部族"。上限只用于拦住"对全拦目标无限发包"的失控，25 仍比
+    # 无 bail 时的 ~90 次低一个量级。
+    _assert_bounded("/adv/waf", 25)
     _assert_timebound(t0, 20)
 
 
@@ -796,13 +803,34 @@ def test_shared_cacheable_single_entry_point():
         except SyntaxError:  # pragma: no cover - 语法都不过就不用查口径了
             continue
         # 共享判据自身的函数体是唯一合法实现，跳过其行区间
-        canon_start, canon_end = -1, -1
+        funcs = []
         for node in ast.walk(tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and (
-                node.name in ("is_shared_cacheable", "_is_shared_cacheable")
-            ):
-                canon_start = node.lineno
-                canon_end = getattr(node, "end_lineno", node.lineno) or node.lineno
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                funcs.append(
+                    (
+                        node.name,
+                        node.lineno,
+                        getattr(node, "end_lineno", node.lineno) or node.lineno,
+                    )
+                )
+        canon_start, canon_end = -1, -1
+        for name, start, end in funcs:
+            if name in ("is_shared_cacheable", "_is_shared_cacheable"):
+                canon_start, canon_end = start, end
+
+        def _enclosing_func(lineno: int) -> str:
+            """返回包住该行的**最小**函数名（用于按语义放行）。"""
+            best, best_span = "", 10 ** 9
+            for name, start, end in funcs:
+                if start <= lineno <= end and (end - start) < best_span:
+                    best, best_span = name, end - start
+            return best
+
+        # 2026-11-09：判据分叉的两种写法都要拦 ——
+        #   `'public' in cc`   (ast.In)     —— 直接判「可缓存」
+        #   `'no-store' not in cc` (ast.NotIn) —— 用「缺少禁止指令」反推「可缓存」
+        # 旧守卫只查 ast.In，http_engines.py 的 CachePoisonEngine 两处 ast.NotIn
+        # 长期漏网（正是 2026-11-01 Cloudflare 误报的同款写法）。
         for node in ast.walk(tree):
             if not isinstance(node, ast.Compare):
                 continue
@@ -812,15 +840,27 @@ def test_shared_cacheable_single_entry_point():
             token = left.value.strip().lower()
             if token not in ("max-age", "s-maxage", "no-store", "no-cache", "public"):
                 continue
-            if not any(isinstance(op, ast.In) for op in node.ops):
+            has_in = any(isinstance(op, ast.In) for op in node.ops)
+            has_not_in = any(isinstance(op, ast.NotIn) for op in node.ops)
+            if not (has_in or has_not_in):
                 continue
             if canon_start <= node.lineno <= canon_end:
                 continue        # 共享判据本体的实现
             src_line = lines[node.lineno - 1] if node.lineno - 1 < len(lines) else ""
-            if "is_shared_cacheable" in src_line:
+            if "is_shared_cacheable" in src_line or "response_allows_shared_cache" in src_line:
                 continue        # 与共享判据合取 ⇒ 只用于分类文案，不是独立判据
             if token == "public" and "cache" not in src_line.lower():
                 continue        # `"public" in kinds` 之类与缓存无关
+            if has_not_in and not has_in:
+                # ast.NotIn 的合法例外：这些位置判的不是「响应能不能被缓存」，
+                # 而是「某项指令在不在」——语义不同，且都不产出可缓存结论。
+                owner = _enclosing_func(node.lineno)
+                if owner == "_check_hsts" and token == "max-age":
+                    continue    # HSTS 是否存在 max-age 指令
+                if owner == "_check_security_header" and token in ("no-cache", "no-store"):
+                    continue    # 安全头配置建议（缺少 no-cache/no-store ⇒ 建议补）
+                if "cookie" in src_line.lower():
+                    continue    # Cookie 过期属性检查（set-cookie 的 max-age/expires）
             rel = path.relative_to(root.parents[1])
             offender.append(f"{rel}:{node.lineno}: {src_line.strip()[:120]}")
     assert not offender, (

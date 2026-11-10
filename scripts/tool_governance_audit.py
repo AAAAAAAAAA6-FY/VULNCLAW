@@ -60,6 +60,26 @@ _BAD_MARKERS = (
 )
 
 
+def _decode_probe_blob(raw):
+    """探针输出解码：产出全部候选视图供判定逐视图判错。
+    三层：utf-8 严格（Go 工具 banner）；GBK 严格（cmd/bat 错误输出，实测
+    ysoserial.bat/zap 的「不是内部或外部命令」）；双 replace 兜底（bat 混合流
+    两个编码严格解码都失败 ⇒ 必须留 replace 视图，否则真不可用会误判 EXECUTABLE）。
+    判定时任一视图命中错误特征即判 UNEXECUTABLE（见 _classify_probe）。
+    """
+    if isinstance(raw, str):
+        return [raw]
+    views = []
+    for enc in ("utf-8", "gbk"):
+        try:
+            views.append(raw.decode(enc).strip())
+        except UnicodeDecodeError:
+            continue
+    views.append(raw.decode("utf-8", errors="replace").strip())
+    views.append(raw.decode("gbk", errors="replace").strip())
+    return views
+
+
 def _classify_probe(blob: str) -> str:
     """按探针输出判定 `EXECUTABLE` / `UNEXECUTABLE`（抽成纯函数，便于守卫直测）。
 
@@ -68,11 +88,27 @@ def _classify_probe(blob: str) -> str:
     误判为不可用 —— 那比起假阳性更糟（会让人去"补"一个本来好好的工具）。
     真正要判的是：**有没有产出输出** + **是否命中失败特征串**。
     """
-    text = (blob or "").strip()
-    if not text:
-        return "UNEXECUTABLE"
-    low = text.lower()
-    if any(m in low for m in _BAD_MARKERS):
+    views = _decode_probe_blob(blob)
+    for text in views:
+        text = (text or "").strip()
+        if not text:
+            continue
+        low_full = text.lower()
+        # 2026-11-09 修复：`-h` 的帮助文本（argparse usage）可能恰好包含错误特征子串
+    # （实测：mitmdump -h 的 WireGuard 帮助行 "If no such file exists, it will be
+    # created on startup" 命中 "no such file" ⇒ 可正常运行的工具被误判 UNEXECUTABLE）。
+    # 判定口径：错误特征必须出现在**顶格行**（错误输出从不缩进；帮助文本正文全部
+    # 缩进）。Traceback 例外天然成立——首行 "Traceback (most recent call last):"
+    # 顶格即命中，无需看内部缩进行。若整段输出没有任何顶格行（罕见），回退全量匹配。
+        low_top = "\n".join(
+            ln for ln in text.splitlines() if ln[:1] not in (" ", "\t")
+        ).lower()
+        if low_top:
+            if any(m in low_top for m in _BAD_MARKERS):
+                return "UNEXECUTABLE"
+        elif any(m in low_full for m in _BAD_MARKERS):
+            return "UNEXECUTABLE"
+    if all(not (v or "").strip() for v in views):
         return "UNEXECUTABLE"
     return "EXECUTABLE"
 
@@ -90,10 +126,18 @@ def _probe_tools(names):
     真正要判的是"有没有产出输出"以及"是否命中失败特征"。
     """
     import subprocess
-    from vulnclaw.core.tool_registry import resolve_tool_path
+    from vulnclaw.core.tool_registry import is_tool_denied, resolve_tool_path
 
     rows = []
     for name in names:
+        # 2026-11-09：显式禁用（TOOL_DENYLIST）与未安装是两个状态，混报 MISSING 会
+        # 误导排查（实测：.env TOOL_DENYLIST=semgrep ⇒ semgrep 是显式禁用项，
+        # 不是缺失项；resolve_tool_path 对 denied 一律 None ⇒ 探针误报 MISSING）。
+        try:
+            if is_tool_denied(name):
+                rows.append((name, "DENIED", "TOOL_DENYLIST")); continue  # noqa: E702 - 保持单行紧凑写法
+        except Exception:  # noqa: BLE001 - 判定异常走原路径
+            pass
         try:
             path = resolve_tool_path(name)
         except Exception as exc:  # noqa: BLE001
@@ -104,9 +148,18 @@ def _probe_tools(names):
         if str(path).lower().endswith(".py"):
             cmd = [sys.executable, str(path), "-h"]  # 脚本型工具（如 sqlmap 的 .py）
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=_PROBE_TIMEOUT)
-            blob = ((r.stdout or "") + (r.stderr or "")).strip()
-            state = _classify_probe(blob)
+            # 2026-11-09 修复：text=True 用 locale（本机 cp936）起 readerthread 解码，
+            # Go 工具输出含 UTF-8/GBK 混合字节 ⇒ UnicodeDecodeError ⇒ stdout/stderr
+            # 缓冲整体被丢弃 ⇒ blob 空 ⇒ 五个正常工具（EHole/cdncheck/fscan/httpx/rad）
+            # 被误判 UNEXECUTABLE。改 bytes 模式自行解码，解码口径三层：
+            # ① utf-8 严格解码（Go 工具 banner 是 UTF-8）；② GBK（Windows cmd/bat 的
+            # 错误输出是 GBK 字节——实测 ysoserial.bat/zap 的 "不是内部或外部命令"，
+            # utf-8 replace 解成 \ufffd ⇒ BAD_MARKERS 中文串匹配不上 ⇒ 真不可用的
+            # 工具被误判 EXECUTABLE）；③ errors="replace" 兜底。
+            r = subprocess.run(cmd, capture_output=True, timeout=_PROBE_TIMEOUT)
+            _raw = (r.stdout or b"") + (r.stderr or b"")
+            blob = _decode_probe_blob(_raw)[0]
+            state = _classify_probe(_raw)
             if state == "UNEXECUTABLE":
                 rows.append((name, "UNEXECUTABLE",
                              blob.splitlines()[0][:90] if blob else "无输出"))
@@ -180,7 +233,11 @@ def main() -> int:
             print("|---|---|---|")
             rows = _probe_tools(sorted(tools.keys()))
             for name, state, detail in rows:
-                print(f"| `{name}` | {state} | {detail} |")
+                # 2026-11-09：stdout 编码（本机 cp936）解不出 replace 字符（工具 banner
+                # 经 utf-8 replace 解码产生 \ufffd）⇒ print 崩 ⇒ 整个探针结果块丢失。
+                # 输出行按 stdout 编码做 errors="replace" 降级，探针结果永不为零。
+                safe = lambda s: str(s).encode(sys.stdout.encoding or "utf-8", errors="replace").decode(sys.stdout.encoding or "utf-8")
+                print(f"| `{safe(name)}` | {safe(state)} | {safe(detail)} |")
             bad = [r for r in rows if r[1] in ("UNEXECUTABLE", "ERROR")]
             print(f"PROBE_UNEXECUTABLE={len(bad)} {[r[0] for r in bad]}")
         except Exception as exc:  # noqa: BLE001

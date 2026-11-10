@@ -410,6 +410,15 @@ async def _reset_runtime_state_between_rounds() -> None:
             getattr(mod, _fn)()
         except Exception:  # noqa: BLE001
             pass
+    # 2026-11-08（D7）：引擎实例挂在 core.scanner._ENGINES 进程级缓存上，
+    # `_waf_blocked_count` / `_waf_bypass_failed` 跨轮继承 ⇒ 上一轮被拦两次，
+    # 这一轮 `_WAF_BLOCK_BAIL=2` 立刻触发、整个参数的检测被提前 break。
+    # 实测后果：同一目标同参数命中率在 3/6 与 4/9 之间抖动。
+    try:
+        from vulnclaw.engines.base import reset_waf_runtime_state
+        reset_waf_runtime_state()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _host_of(url: str) -> str:
@@ -1107,7 +1116,7 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
                 _neg_unlisted.add(str(getattr(d, "id", "")))
             try:
                 got = await runner.run(spec_from_url(neg_url, "GET"), specs=[d])
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 评测容错：单轮采样异常按未命中处理，不影响汇总
                 got = []
             if got:
                 fp.append((neg_path, d.id))

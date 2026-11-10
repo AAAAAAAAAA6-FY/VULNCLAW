@@ -53,16 +53,44 @@ JFULL_WITH_ERROR = JFULL_SAMPLE.replace(
     "ERROR tests/test_x.py - ImportError: no module\n\n======== warnings summary",
 )
 
+# 与 scripts/release_gate.py 同步的达标线：**直接引用生产常量**，
+# 不在本文件里另抄一份数字——另抄就会漂移（2026-11-05 就是本文件写着
+# 368/25/189/1 而生产已是 391/0/186/6，守卫整片变红）。
+# 单一事实源：release_gate.BENCH_TP / BENCH_FP / BENCH_FN_MAX / BENCH_TN /
+# release_gate.DEFAULT_MIN_CASES。
+DECLARED_TP = rg.BENCH_TP
+DECLARED_FP = rg.BENCH_FP
+DECLARED_FN_MAX = rg.BENCH_FN_MAX
+DECLARED_TN = rg.BENCH_TN
+DECLARED_MIN_CASES = rg.DEFAULT_MIN_CASES
+# SKIP 不是门禁达标项（parse_bench 不校验它），仅用于造样本时求和自洽。
+DECLARED_SKIP = 6
+
 # bench 真实形状（解码后）：引擎行 + 合计行；列序以 bench_v32.log:7211 表头
 # 「引擎 TP FN FP TN SKIP 检出率 误报率」为准。此处给 2+1 的最小等价样本，
-# 求和等于真实 declared 值 [368, 25, 0, 189, 1]。
+# 求和等于真实 declared 值（由生产常量生成，见上方 DECLARED_*）。
 # 真实日志里「合计」是 GBK 字节混排，解码后首字符可能带 \ufeff 或非 ASCII ——
 # 解析器按「名字含非 ASCII ⇒ declared」判定。
-BENCH_SAMPLE = (
-    "nmap            100      10       0      50        0   90.91%   0.00%\n"
-    "rustscan        268      15       0     139        1   94.70%   0.00%\n"
-    "\u5408\u8ba1            368      25       0     189        1   93.60%   0.00%\n"
-)
+# 2026-11-05（oracle 适配层收官）：declared 由 [368,25,0,189,1] 改为
+# [391,0,0,186,6]——11 组 oracle_covered 引擎接入 fixture 链路后 FN 25→0、
+# FP 9→0、TN 189→186、SKIP 1→6。样本改为**按生产常量生成**，避免再次漂移。
+def _bench_sample_text() -> str:
+    """按生产 declared 常量生成 2 引擎 + 1 合计行的真实形状样本。"""
+    tp, fp, tn = DECLARED_TP, DECLARED_FP, DECLARED_TN
+    skip = DECLARED_SKIP
+    half_tp, half_tn = tp // 2, tn // 2
+    e1 = (half_tp, 0, fp, half_tn, skip)
+    e2 = (tp - half_tp, 0, fp - fp, tn - half_tn, skip - skip)
+    row = "{name:<12}{tp:>8}{fn:>8}{fp:>8}{tn:>8}{xo:>8}   99.50%   0.00%"
+    lines = [
+        row.format(name="nmap", tp=e1[0], fn=e1[1], fp=e1[2], tn=e1[3], xo=e1[4]),
+        row.format(name="rustscan", tp=e2[0], fn=e2[1], fp=e2[2], tn=e2[3], xo=e2[4]),
+    ]
+    total = row.format(name="\u5408\u8ba1", tp=tp, fn=0, fp=fp, tn=tn, xo=skip)
+    return "\n".join(lines) + "\n" + total + "\n"
+
+
+BENCH_SAMPLE = _bench_sample_text()
 
 
 def bench_text(tp: int, fn: int, fp: int, tn: int, other: int) -> tuple[str, str]:
@@ -82,7 +110,7 @@ def bench_text(tp: int, fn: int, fp: int, tn: int, other: int) -> tuple[str, str
     return "\n".join(lines) + "\n" + total + "\n", total
 
 
-NEG_SRC_OK = "MIN_CASES = 46\n"
+NEG_SRC_OK = "MIN_CASES = 48\n"
 NEG_SRC_41 = "MIN_CASES = 41\n"
 NEG_SRC_WITH_COMMENT = "MIN_CASES = 42  # \u8d1f\u5411\u5bf9\u7167\u6848\u4f8b\u95e8\u69db\n"
 
@@ -118,42 +146,42 @@ class TestParseBench:
         """内嵌 BENCH_SAMPLE 求和==declared，列为 TP,FN,FP,TN,SKIP。"""
         d = rg.parse_bench(BENCH_SAMPLE)
         assert "MATCHES_DECLARED=True" in d["detail"]
-        assert "TP=368 FP=0 FN=25 TN=189" in d["detail"]
+        assert "TP=391 FP=0 FN=0 TN=186" in d["detail"]
 
     def test_real_shape_tp_fn_fp_tn(self):
-        # 真实列序: TP FN FP TN SKIP —— declared [368,25,0,189,1]
+        # 真实列序: TP FN FP TN SKIP —— declared [391,0,0,186,6]
         d = rg.parse_bench(BENCH_SAMPLE)
         assert d["ok"] is True
 
     def test_sample_matches_declared(self):
-        text, _ = bench_text(368, 10, 0, 189, 1)
+        text, _ = bench_text(DECLARED_TP, 0, 0, DECLARED_TN, DECLARED_SKIP)
         d = rg.parse_bench(text)
         assert "MATCHES_DECLARED=True" in d["detail"]
-        # TP=368 ✓ FN=10<=25 ✓ FP=0 ✓ TN=189 ✓ ⇒ PASS
+        # TP=391 ✓ FN=0<=0 ✓ FP=0 ✓ TN=186 ✓ ⇒ PASS
         assert d["ok"] is True
 
     def test_tp_wrong_fails(self):
-        text, _ = bench_text(300, 10, 0, 189, 1)
+        text, _ = bench_text(300, 0, 0, DECLARED_TN, DECLARED_SKIP)
         assert rg.parse_bench(text)["ok"] is False
 
     def test_fp_nonzero_fails(self):
-        text, _ = bench_text(368, 10, 3, 189, 1)
+        text, _ = bench_text(DECLARED_TP, 0, 3, DECLARED_TN, DECLARED_SKIP)
         assert rg.parse_bench(text)["ok"] is False
 
     def test_fn_over_limit_fails(self):
-        text, _ = bench_text(368, 26, 0, 189, 1)
+        text, _ = bench_text(DECLARED_TP, 2, 0, DECLARED_TN, DECLARED_SKIP)
         assert rg.parse_bench(text)["ok"] is False
 
     def test_tn_wrong_fails(self):
-        text, _ = bench_text(368, 10, 0, 100, 1)
+        text, _ = bench_text(DECLARED_TP, 0, 0, 100, DECLARED_SKIP)
         assert rg.parse_bench(text)["ok"] is False
 
     def test_sum_mismatch_declared_fails(self):
         # 求和 != declared ⇒ MATCHES_DECLARED=False ⇒ FAIL
         bad = (
-            "nmap            100      10       0      50        0   90.91%   0.00%\n"
-            "rustscan        268      15       0     139        1   94.70%   0.00%\n"
-            "\u5408\u8ba1            999      25       0     189        1   93.60%   0.00%\n"
+            "nmap            195       0       0      93        6   99.50%   0.00%\n"
+            "rustscan        196       0       0      93        0   99.50%   0.00%\n"
+            "\u5408\u8ba1            999       0       0     186        6   99.50%   0.00%\n"
         )
         d = rg.parse_bench(bad)
         assert "MATCHES_DECLARED=False" in d["detail"]
@@ -166,7 +194,7 @@ class TestParseBench:
 # ---------------------------------------------------------- ③ MIN_CASES
 class TestMinCases:
     def test_extract(self):
-        assert rg.parse_min_cases(NEG_SRC_OK) == 46
+        assert rg.parse_min_cases(NEG_SRC_OK) == 48
         assert rg.parse_min_cases(NEG_SRC_WITH_COMMENT) == 42
 
     def test_missing_constant(self):
@@ -208,7 +236,7 @@ class TestWorktree:
 
 
 # ---------------------------------------------------------- 集成：门禁语义
-def _setup_all_go(tmp_path: pathlib.Path, min_cases: int = 46) -> dict:
+def _setup_all_go(tmp_path: pathlib.Path, min_cases: int = DECLARED_MIN_CASES) -> dict:
     """在 tmp_path 造一套全 PASS 工件，返回路径字典。
 
     run_gate 内部会调 git_porcelain(ROOT)（真实仓库工作树当前有 src 变更），
@@ -219,7 +247,7 @@ def _setup_all_go(tmp_path: pathlib.Path, min_cases: int = 46) -> dict:
     log_dir = tmp_path / "tmp"
     log_dir.mkdir()
     (log_dir / "j_full_v33.log").write_text(JFULL_SAMPLE, encoding="utf-8")
-    text, _ = bench_text(368, 10, 0, 189, 1)
+    text, _ = bench_text(DECLARED_TP, 0, 0, DECLARED_TN, DECLARED_SKIP)
     (log_dir / "bench_v32.log").write_text(text, encoding="utf-8")
     cov = tmp_path / "coverage.json"
     cov.write_text(json.dumps({"complete": True, "gaps": []}), encoding="utf-8")
@@ -243,7 +271,7 @@ class TestGateIntegration:
 
     def test_all_pass_go(self, all_go_env):
         results, overall = rg.run_gate(all_go_env["log_dir"], all_go_env["coverage"],
-                                       all_go_env["neg"], 46, False)
+                                       all_go_env["neg"], DECLARED_MIN_CASES, False)
         assert overall is True
         assert all(r.passed for r in results)
         assert len(results) == 5
@@ -259,7 +287,7 @@ class TestGateIntegration:
     def test_min_cases_41_fails_check3(self, all_go_env):
         (all_go_env["neg"]).write_text("MIN_CASES = 41\n", encoding="utf-8")
         results, overall = rg.run_gate(all_go_env["log_dir"], all_go_env["coverage"],
-                                       all_go_env["neg"], 46, False)
+                                       all_go_env["neg"], DECLARED_MIN_CASES, False)
         assert overall is False
         by_name = {r.name: r for r in results}
         assert by_name["3. 负向对照 MIN_CASES"].passed is False
@@ -272,11 +300,11 @@ class TestGateIntegration:
             json.dumps({"complete": True, "gaps": [{"id": 1}]}), encoding="utf-8")
         # 非 strict：gaps>0 仅展示 ⇒ PASS
         _, o1 = rg.run_gate(all_go_env["log_dir"], all_go_env["coverage"],
-                            all_go_env["neg"], 46, False)
+                            all_go_env["neg"], DECLARED_MIN_CASES, False)
         assert o1 is True
         # strict：gaps>0 ⇒ FAIL
         results, o2 = rg.run_gate(all_go_env["log_dir"], all_go_env["coverage"],
-                                  all_go_env["neg"], 46, True)
+                                  all_go_env["neg"], DECLARED_MIN_CASES, True)
         assert o2 is False
         cov = [r for r in results if r.name.startswith("4.")][0]
         assert cov.passed is False
@@ -285,7 +313,7 @@ class TestGateIntegration:
         fake = [" M src/vulnclaw/ai/v100/phases/phases_recon.py"]
         monkeypatch.setattr(rg, "git_porcelain", lambda root: fake)
         results, overall = rg.run_gate(all_go_env["log_dir"], all_go_env["coverage"],
-                                       all_go_env["neg"], 46, False)
+                                       all_go_env["neg"], DECLARED_MIN_CASES, False)
         assert overall is False
 
 
@@ -320,7 +348,7 @@ class TestExitCodes:
         assert (len(fails) > 0) == no_go, (
             f"NO-GO={no_go} 但 FAIL 行 {len(fails)} 条 —— 门禁判定与逐项结果不自洽")
         assert "[PASS] 3." in r.stdout, (
-            "负向对照条数必须已达标（MIN_CASES>=46）；这条不达标说明"
+            "负向对照条数必须已达标（MIN_CASES>=48）；这条不达标说明"
             "有人把注册表退回去了，或门槛被抬高却没补用例")
 
     def test_go_exit_zero(self, tmp_path: pathlib.Path):
@@ -334,7 +362,7 @@ class TestExitCodes:
                 "--log-dir", str(p["log_dir"]),
                 "--coverage", str(p["coverage"]),
                 "--neg-src", str(p["neg"]),
-                "--min-cases", "46",
+                "--min-cases", str(DECLARED_MIN_CASES),
             ])
         assert rc == 0
 
@@ -348,6 +376,6 @@ class TestExitCodes:
                 "--log-dir", str(p["log_dir"]),
                 "--coverage", str(p["coverage"]),
                 "--neg-src", str(p["neg"]),
-                "--min-cases", "46",
+                "--min-cases", str(DECLARED_MIN_CASES),
             ])
         assert rc == 1

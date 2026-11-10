@@ -206,6 +206,10 @@ _HANDWRITTEN = frozenset({
     # 2026-10-25 补登记：本轮 lead 产出的 3 份**人写**报告（无生成脚本）——
     # 未登记会让 TestClassificationIsComplete 变红（分类不完备）。
     "ACCEPTANCE_2026-10-25.md",             # 本轮验收报告（30 项任务盘点 + 证据链）
+    # 2026-11-07 补登记：eval_holdout.py 生成的留出集评测报告（含手工编辑的归因分析）
+    "HOLDOUT_EVAL.md",                      # 留出集评测（脚本生成+手工编辑归因）
+    "SESSION_VERIFICATION_20261107.md",     # 本会话交付验证记录（人写）
+    "COMMIT_PENDING_20261107_experiment_loop.md",  # experiment_loop 未提交改动说明（人写）
     "CAPABILITY_ISOLATION_MEASURED.md",     # 能力隔离实测阶梯（denylist 口径修正版）
     "TIMEOUT_SUGGESTIONS.md",               # 超时建议表（删失感知聚合，未自动生效）
     # 2026-10-26 补登记：lead 的 run-to-run 波动实验报告（3+3+3 轮三组对照 + bandit 修复）
@@ -215,6 +219,16 @@ _HANDWRITTEN = frozenset({
     "ENGINE_PROVENANCE_AUDIT.md",          # 只读审计报告（106 条行号复核，无生成脚本）
     "PREDICATE_COVERAGE.md",               # predicate_coverage.py 产物，但带生成时间戳+指定引擎参数
     "PREDICATE_MUTATION.md",               # 渲染脚本产 + tmp 脚本注入分析，无法单命令再生
+    # 2026-11-09 补登记：三轮本机真实靶场验证归档（hard/mega 含 127.0.0.1 靶场当时状态 +
+    # 三次独立运行对照，无一条命令可字节再生；与 HOLDOUT_EVAL / SESSION_VERIFICATION 同类归 C 类）。
+    # 未登记会让 TestClassificationIsComplete 变红（missing 7 份）。
+    "real_scan_hard.json",
+    "real_scan_hard_v2.json",
+    "real_scan_hard_v3.json",
+    "real_scan_mega.json",
+    "real_scan_mega_v2.json",
+    "real_scan_mega_v3.json",
+    "real_scan_v3_summary.md",
 })
 # ⚠️ 2026-10-11 文档整理：原在此处的 4 个条目
 #   FIXTURE_HEALTH_1.md / _2.md / _3.md / FIXTURE_HEALTH_TPL.md 已删除。

@@ -14,8 +14,11 @@ cases:
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 200
-        body: "root:x:0:0:root:/root:/bin/bash"
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 200
+          body: "root:x:0:0:root:/root:/bin/bash"
     evidence_contains: "root:x:0:0:root:/root:/bin/bash"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/xxe' --data-urlencode 'xml=x' → 期望命中「XXE(Linux passwd)」"
 
@@ -28,8 +31,11 @@ cases:
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 200
-        body: "request accepted"
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 200
+          body: "request accepted"
 
   # ---------- 正例：实体回显特征 ----------
   - id: xxe_winini_registry
@@ -41,8 +47,11 @@ cases:
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 200
-        body: "[fonts]\r\n[extensions]\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft"
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 200
+          body: "[fonts]\r\n[extensions]\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft"
     evidence_contains: "HKEY_LOCAL_MACHINE"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/xxe' --data-urlencode 'xml=x' → 期望命中「XXE(Linux passwd)」"
 
@@ -55,8 +64,11 @@ cases:
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 500
-        body: "java.io.FileNotFoundException: /nonexistent (No such file or directory)"
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 500
+          body: "java.io.FileNotFoundException: /nonexistent (No such file or directory)"
     evidence_contains: "java.io.FileNotFoundException: /nonexistent"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/xxe' --data-urlencode 'xml=x' → 期望命中「XXE(Linux passwd)」"
 
@@ -69,9 +81,12 @@ cases:
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 400
-        body: "XML parsing error: Entity not found, line 3, column 10"
-    evidence_contains: "XML parsing error: Entity not found, line 3, column 10"
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 400
+          body: "Cannot find the declaration of element 'root'."
+    evidence_contains: "Cannot find the declaration of element"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/xxe' --data-urlencode 'xml=x' → 期望命中「XXE(Linux passwd)」"
 
   - id: xxe_php_filter_rce
@@ -83,9 +98,13 @@ cases:
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 200
-        body: "<?php echo 'PD9waHAgc3lzdGVtKCdpZCcpOw=='; ?>"
-    evidence_contains: "<?php echo 'PD9waHAgc3lzdGVtKCdpZCcpOw=='; ?>"
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        # php://filter 把 /etc/passwd base64 化后回显；目标按 76 列折行 => 多行 base64
+        - status: 200
+          body: "cm9vdDp4OjA6MDpyb290Oi9yb290Oi9iaW4vYmFzaApkYWVtb246eDoxOjE6ZGFlbW9uOi91c3Iv\nc2JpbjovdXNyL3NiaW4vbm9sb2dpbgpiaW46eDoyOjI6YmluOi9iaW46L2Jpbi9zYmluL25vbG9n\naW4Kc3lzOng6MzozOnN5czovZGV2Oi91c3Ivc2Jpbi9ub2xvZ2luCm5vYm9keTp4OjY1NTM0OjY1\nNTM0Om5vYm9keTovbm9uZXhpc3RlbnQ6L3Vzci9zYmluL25vbG9naW4K"
+    evidence_contains: "cm9vdDp4OjA6MDpyb290"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/xxe' --data-urlencode 'xml=x' → 期望命中「XXE(Linux passwd)」"
 
   - id: xxe_env_secret_leak
@@ -97,26 +116,52 @@ cases:
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 200
-        body: "DB_PASSWORD=sup3rsecret&SECRET_KEY=prod"
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 200
+          body: "DB_PASSWORD=sup3rsecret&SECRET_KEY=prod"
     evidence_contains: "DB_PASSWORD=sup3rsecret&SECRET_KEY=prod"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/xxe' --data-urlencode 'xml=x' → 期望命中「XXE(Linux passwd)」"
 
   - id: xxe_db_stack_error
     method: check
-    expect: positive
+    # 2026-11-09 改判为负例：Connection refused 是任意服务的通用网络错误文案，
+    # 不在 XXE_INDICATORS 内（2026-11-08 已作为恒真词剔除）。把它当正例
+    # 等于要求引擎重新引入恒真判据 —— 期望本身是错的。
+    expect: negative
     url: http://127.0.0.1:8080/xxe
     param: xml
     parsed_query: ""
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 500
-        body: "Redis: connection refused while resolving 127.0.0.1:6379"
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 500
+          body: "Redis: connection refused while resolving 127.0.0.1:6379"
 
   # ---------- 反例：空 / 5xx / WAF / 重定向 / 安全解析 ----------
-    evidence_contains: "Redis: connection refused while resolving 127.0.0.1:6379"
-    reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/xxe' --data-urlencode 'xml=x' → 期望命中「XXE(Linux passwd)」"
+
+  - id: xxe_generic_network_error
+    method: check
+    # 目标把 payload 打到内网 redis 但只回通用连接错误：无任何文件内容特征 =>
+    # 有出站尝试不等于取回了数据，不得产 finding（fail-closed）。旧 xxe_db_stack_error
+    # 就是这一形态，曾被错标为正例。
+    expect: negative
+    url: http://127.0.0.1:8080/xxe
+    param: xml
+    parsed_query: ""
+    normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
+    responses:
+      /xxe:
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 500
+          body: "Redis: connection refused while resolving 127.0.0.1:6379"
+
   - id: empty_response
     method: check
     expect: negative
@@ -126,8 +171,11 @@ cases:
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 200
-        body: ""
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 200
+          body: ""
 
   - id: server_error_5xx
     method: check
@@ -138,8 +186,11 @@ cases:
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 500
-        body: "500 Internal Server Error"
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 500
+          body: "500 Internal Server Error"
 
   - id: waf_block_403
     method: check
@@ -150,8 +201,11 @@ cases:
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 403
-        body: "<html><body>403 Forbidden</body></html>"
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 403
+          body: "<html><body>403 Forbidden</body></html>"
 
   - id: redirect_302
     method: check
@@ -162,8 +216,11 @@ cases:
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 302
-        body: ""
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 302
+          body: ""
 
   - id: secure_disallow_doctype
     method: check
@@ -174,5 +231,8 @@ cases:
     normal_resp: [200, "<?xml version=\"1.0\"?><root/>", {}]
     responses:
       /xxe:
-        status: 400
-        body: "DOCTYPE is disallowed when the feature \"http://apache.org/xml/features/disallow-doctype-decl\" set to true"
+        - when: "xml~vulnclaw_benign_probe"
+          status: 200
+          body: "<root>ok</root>"
+        - status: 400
+          body: "DOCTYPE is disallowed when the feature \"http://apache.org/xml/features/disallow-doctype-decl\" set to true"

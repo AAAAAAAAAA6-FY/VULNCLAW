@@ -17,7 +17,12 @@ cases:
       /upload:
         status: 500
         body: "java.lang.IllegalStateException: Invalid property 'classLoader' of bean class [java.lang.Class]"
-    evidence_contains: "classLoader"
+    # 2026-11-09（FN 收口）：旧期望串 `classLoader` 是 **payload 的字面组成词**。
+    # 引擎侧判据（find_signature_outside_payload）刻意要求签名不属 payload 组成
+    # 且不在 payload 反射区间内 ⇒ 只会认「invalid property」（Spring BeanWrapper
+    # 抛错专有文案），不会把自家 payload 的字面量当证据 —— 这是正确的保守行为。
+    # 期望串应对齐引擎真正能证明的那一条签名。
+    evidence_contains: "invalid property"
     reproduction: "curl --get 'http://127.0.0.1:8080/upload' --data-urlencode 'file=class.module.classLoader.resources.context.parent.pipeline.first.pattern=v'  # 触发参数绑定链"
 
   - id: spring4shell_request_rejected

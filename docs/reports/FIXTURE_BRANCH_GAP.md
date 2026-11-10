@@ -48,7 +48,7 @@
 | `graphql_introspection` | 2 | 1 | OK |
 | `host_header` | 7 | 6 | OK |
 | `hpp` | 2 | 1 | OK |
-| `http2_ws` | 2 | 6 | ORACLE(单测覆盖) |
+| `http2_ws` | 2 | 5 | ORACLE(单测覆盖) |
 | `idor` | 7 | 5 | OK |
 | `idor_dual_session` | 3 | 2 | ORACLE(单测覆盖) |
 | `info_leak` | 13 | 5 | OK |
@@ -102,4 +102,4 @@
 | `websocket_security` | 3 | 3 | OK |
 | `xpath_injection` | 2 | 1 | ORACLE(单测覆盖) |
 | `xss` | 7 | 2 | OK |
-| `xxe` | 7 | 0 | OK |
+| `xxe` | 6 | 0 | OK |

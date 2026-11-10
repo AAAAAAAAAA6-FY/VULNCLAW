@@ -58,10 +58,16 @@ cases:
     parsed_query: "data=x"
     normal_resp: [200, "ok", {}]
     responses:
+      # 2026-11-09（FN 收口）：旧 body 是 `ParseException: unclosed string literal`，
+      # 只有通用词。2026-11-08 已把 parseexception / unexpected token / syntax error
+      # 三个通用词从 FASTJSON_ERROR_PATTERNS 删除（它们对任意 JSON 解析器都成立，
+      # 是恒真放大器）；因此这条 case 期望的是一条**不存在于判据里的**签名 ⇒ 结构性
+      # FN。修法不是把通用词加回去，而是让 fixture 描述真实的 Fastjson 报错页：
+      # Fastjson 的所有异常都带 com.alibaba.fastjson.JSONException 前缀（专有标记）。
       /json:
         status: 400
-        body: "ParseException: unclosed string literal in JSON input"
-    evidence_contains: "注入 JSON 后响应出现 Fastjson 错误特征 `parseexception`,基线无 —— autoType"
+        body: "com.alibaba.fastjson.JSONException: unclosed string literal at pos 12, json : {\"a\":"
+    evidence_contains: "注入 JSON 后响应出现 Fastjson 错误特征 `fastjson`,基线无 —— autoType"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/json' --data-urlencode 'data=x' → 期望命中「Fastjson反序列化(autoType-Closeable)」"
 
   - id: fastjson_unexpected_token_marker
@@ -73,9 +79,12 @@ cases:
     normal_resp: [200, "ok", {}]
     responses:
       /json:
+        # 2026-11-09（FN 收口）：同 fastjson_parse_exception_marker —— 通用词
+        # `unexpected token` 已从判据移除（任意 JSON 解析器都会吐），改为真实
+        # Fastjson 报错页（com.alibaba.fastjson.JSONException 前缀）。
         status: 400
-        body: "unexpected token, expected { or [ near \"{\"@type\""
-    evidence_contains: "unexpected token"
+        body: "com.alibaba.fastjson.JSONException: unexpected token, expected { or [ near {\"@type\""
+    evidence_contains: "注入 JSON 后响应出现 Fastjson 错误特征 `fastjson`,基线无 —— autoType"
     reproduction: "fixture 复现（离线 mock）：curl -sS --get 'http://127.0.0.1:8080/json' --data-urlencode 'data=x' → 期望命中「Fastjson反序列化(autoType-Closeable)」"
 
   - id: fastjson_jndi_chain_marker

@@ -50,10 +50,16 @@ class TestContextAwareDetection:
         html = "<html><body><p>search: <script>alert(1)</script></p></body></html>"
         assert eng._is_xss_reflected(html, "<script>alert(1)</script>") is True
 
-    def test_encoded_reflection_hits(self, eng):
-        """实体编码回显（&lt;script&gt;...）→ 保持旧行为命中"""
+    def test_encoded_reflection_not_hits(self, eng):
+        """实体编码回显（&lt;script&gt;...）→ 不命中（2026-11-08 payload 锚定收紧）。
+
+        旧行为：core_variants 显式接受 &lt;/&gt; 实体变体 ⇒ 目标把 payload
+        HTML 转义后回显也判命中（testaspnet 实扫 70 条 finding 中 18 条 XSS
+        族假阳性即此因：evidence 形如 quot;&lt;script&gt;alert(1)&lt;/sc...）。
+        新行为：结构被实体转义破坏 ⇒ 不构成结构反射命中。
+        """
         html = "<div>q=&lt;script&gt;alert(1)&lt;/script&gt;</div>"
-        assert eng._is_xss_reflected(html, "<script>alert(1)</script>") is True
+        assert eng._is_xss_reflected(html, "<script>alert(1)</script>") is False
 
     def test_comment_reflection_rejected(self, eng):
         """注释内回显 → 拒绝（永不执行）"""

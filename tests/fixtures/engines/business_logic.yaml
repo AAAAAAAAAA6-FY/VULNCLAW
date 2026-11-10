@@ -226,14 +226,14 @@ cases:
     method: scan
     expect: positive
     # 覆盖"业务逻辑-竞态条件(库存超卖)"：target 命中 RACE_KEYWORDS("order") 后并发 10 次 POST，
-    # 成功 >=2 次即报（并发真实下单 → 可能超卖）
+    # 成功 >=2 次即报（并发真实下单 → 疑似超卖）
     target: http://127.0.0.1:8080/order
     responses: {}
     post_responses:
       /order:
         status: 200
         body: '{"order_id":1,"status":"created","stock":1}'
-    evidence_contains: "可能超卖"
+    evidence_contains: "疑似超卖"
     reproduction: "for i in $(seq 1 10); do curl -s -X POST 'http://127.0.0.1:8080/order' -H 'Content-Type: application/json' --data '{\"product_id\":\"1\",\"quantity\":1}' & done; wait  # 10 并发下单全部成功 → 库存超卖"
 
   - id: business_race_coupon_reuse

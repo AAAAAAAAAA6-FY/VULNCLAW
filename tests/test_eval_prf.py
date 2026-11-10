@@ -896,8 +896,7 @@ def test_component_top_hit_picks_most_severe():
 def test_finding_severity_override_keeps_cvss_consistent():
     """severity override 必须带动 cvss 同步（报告里不能出现 Critical/6.1 自相矛盾）。"""
     from vulnclaw.core.vulnspec.runner import _SEV_CVSS
-    runner = SpecRunner(specs=[get_spec("xss_reflect")])
-    decl = runner.specs[0]
+    decl = get_spec("xss_reflect")
     point = None
     # 覆盖 Critical：cvss 必须跟到 9.8（_SEV_CVSS['critical']）
     f = SpecRunner._finding(decl, point, "p", decl, 200, "ev", "query",

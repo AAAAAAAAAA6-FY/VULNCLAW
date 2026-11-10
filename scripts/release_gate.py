@@ -27,10 +27,13 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEFAULT_LOG_DIR = ROOT / "_runtime_cache" / "tmp"
 DEFAULT_COVERAGE = ROOT / "_runtime_cache" / "reports" / "coverage.json"
 DEFAULT_NEG_SRC = ROOT / "tests" / "test_negative_controls.py"
-DEFAULT_MIN_CASES = 46
+DEFAULT_MIN_CASES = 48
 
-# bench 达标线：TP=368 FP=0 FN<=25 TN=189
-BENCH_TP, BENCH_FP, BENCH_FN_MAX, BENCH_TN = 368, 0, 25, 189
+# bench 达标线：TP=391 FP=0 FN<=0 TN=186
+# 2026-11-05（oracle 适配层收官）：11 组 oracle_covered 引擎接入 benchmark 后
+# TP 368→391、FN 25→0、FP 0、TN 189→186、SKIP 6（stored_tracker 2 条 +
+# llm_agent_injection 1 条 + 其它危险度闸门）。FP 归零是硬要求，FN 上限设 0。
+BENCH_TP, BENCH_FP, BENCH_FN_MAX, BENCH_TN = 391, 0, 0, 186
 
 # bench 引擎行 / 合计行（与 _runtime_cache/tmp/sum_bench.py 的 ROW_RE 口径一致：
 # 5 个整数列 + 2 个百分比列；名字列非 ASCII 即视为 declared 行——真实日志中

@@ -287,7 +287,11 @@ def _build_lab_app():
             content_type="application/json",
         )
 
-    # .NET ViewState（view_state 引擎）
+    # .NET ViewState —— MAC 已启用（view_state 引擎的**负例**）
+    #
+    # 2026-11-08 语义倒置修复后：篡改 ViewState 换来「state information is invalid」
+    # 恰恰证明 MAC 校验工作正常，是**防护生效**的证据。原用例断言这里必须报
+    # 「ViewState未启用MAC校验」High，钉住的正是方向反了的判据。
     async def _viewstate(request):
         if request.method == "POST":
             return web.Response(text="Server Error: the state information is invalid for this page")
@@ -295,6 +299,28 @@ def _build_lab_app():
             text='<html><body><form method="post">'
                  '<input type="hidden" name="__VIEWSTATE" value="QUJDREVGR0hJSktMTU5PUA==" />'
                  '<input type="hidden" name="__VIEWSTATEGENERATOR" value="DEADBEEF" />'
+                 '</form></body></html>',
+            content_type="text/html",
+        )
+
+    # .NET ViewState —— 篡改被接受（view_state 引擎的**正例**，但只允许 Low+待人工）
+    _VS_ORIGINAL = "QUJDREVGR0hJSktMTU5PUA=="
+
+    async def _viewstate_nomac(request):
+        if request.method == "POST":
+            post = await request.post()
+            vs = str(post.get("__VIEWSTATE", ""))
+            if vs == _VS_ORIGINAL:
+                # 原样回发 ⇒ 与基线同形，不构成任何差异证据
+                return web.Response(text="<html><body>ok</body></html>", content_type="text/html")
+            # 篡改后仍被接受，且页面内容随 ViewState 变化 —— 只有这种形态才可疑
+            return web.Response(
+                text="<html><body>Welcome back, administrator</body></html>",
+                content_type="text/html",
+            )
+        return web.Response(
+            text='<html><body><form method="post">'
+                 '<input type="hidden" name="__VIEWSTATE" value="' + _VS_ORIGINAL + '" />'
                  '</form></body></html>',
             content_type="text/html",
         )
@@ -426,6 +452,8 @@ def _build_lab_app():
     app.router.add_get("/version", _k8s_version)
     app.router.add_get("/viewstate", _viewstate)
     app.router.add_post("/viewstate", _viewstate)
+    app.router.add_get("/viewstate_nomac", _viewstate_nomac)
+    app.router.add_post("/viewstate_nomac", _viewstate_nomac)
     app.router.add_get("/ws", _ws_echo)
     app.router.add_get("/api/v1/namespaces/kube-system/pods", _k8s_pods)
     app.router.add_get("/fastjson", _fastjson)
@@ -1221,11 +1249,33 @@ async def test_container_platform_exposure_detected(lab_base, session):
 
 
 @pytest.mark.asyncio
-async def test_view_state_detected(lab_base, session):
+async def test_view_state_mac_rejection_is_not_a_finding(lab_base, session):
+    """篡改换来 MAC 拒绝文案 ⇒ **防护已启用** ⇒ 必须不报（2026-11-08 语义倒置修复）。
+
+    原用例名 test_view_state_detected，断言回显 "state information is invalid" 的端点
+    必须报「ViewState未启用MAC校验」High。该文案恰恰是服务端拒绝篡改的证明，
+    方向反了；真实扫描里这类条目 100% 不可复现。
+    """
     from vulnclaw.engines.framework_zero_day_engines import ViewStateEngine
 
     findings = await ViewStateEngine().scan(f"{lab_base}/viewstate", session)
-    assert any("ViewState" in f.get("type", "") for f in findings), findings
+    assert not findings, (
+        "服务端明确拒绝篡改（MAC 生效）却被报成「未启用MAC」: %r" % (findings,))
+
+
+@pytest.mark.asyncio
+async def test_view_state_tamper_accepted_reports_low_needs_manual(lab_base, session):
+    """篡改被接受（2xx、无拒绝文案、与基线不同）⇒ 只允许 Low + needs_manual。
+
+    证明不了可反序列化，就不能给 High。这条钉住「不再把可疑当实锤」。
+    """
+    from vulnclaw.engines.framework_zero_day_engines import ViewStateEngine
+
+    findings = await ViewStateEngine().scan(f"{lab_base}/viewstate_nomac", session)
+    assert findings, "篡改被接受的端点应当产出待人工复核的条目"
+    f0 = findings[0]
+    assert f0.get("severity") == "Low", f0
+    assert f0.get("needs_manual") is True, f0
 
 
 @pytest.mark.asyncio
@@ -1299,13 +1349,22 @@ async def test_spring4shell_detected(lab_base, session):
 
 
 @pytest.mark.asyncio
-async def test_prototype_pollution_detected(lab_base, session):
+async def test_prototype_pollution_not_reported_on_echo_only(lab_base, session):
+    """"/reflect" 只把 query_string 原样回显 ⇒ 必须**不报**（2026-11-08 行为变更）。
+
+    原用例名 test_prototype_pollution_detected，断言「回显端点必须报原型链污染」。
+    这钉住的正是「反射即命中」这一恒真判据：payload 模板里的 __proto__ 被站点
+    原样吐回来，判据就成立 —— 证明的只是「我把 payload 发出去并且看到了它」。
+    真实扫描实测该类 8 条 findings 全部不可复现（另见 Spring4Shell 16 条）。
+    现判据要求响应不是 payload 回声，故此端点必须返回 None。
+    """
     from vulnclaw.engines.web_advanced_engines import PrototypePollutionEngine
 
     finding = await PrototypePollutionEngine().check(
         f"{lab_base}/reflect?config=x", "config", (200, "ok", {}), "config=x", session
     )
-    assert finding and "原型链污染" in finding.get("type", ""), finding
+    assert not finding, (
+        "回显端点被打成原型链污染 ⇒ 回到 70 条报告里 8 条不可复现误报: %r" % (finding,))
 
 
 @pytest.mark.asyncio

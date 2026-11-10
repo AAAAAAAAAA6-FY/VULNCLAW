@@ -1,6 +1,14 @@
 # G.1/组 D fixture：ViewState MAC 校验缺失（scan 型）正反例。
-# 引擎判定：目标含 __VIEWSTATE → 翻转 base64 字节后 POST，回显 MAC 校验失败签名
-# （view state mac validation failed / the state information is invalid 等）。
+# 引擎判定（src/vulnclaw/engines/framework_zero_day_engines.py:767-854）：
+#   GET 取含 __VIEWSTATE 的页面 → 先发「原样」__VIEWSTATE 作基线 POST
+#   → 再发「翻转中间字节」的篡改 POST，四条判据：
+#   ① 回显 MAC 拒绝文案 ⇒ MAC 已启用 ⇒ 不报（负结论）
+#   ② 篡改响应与原样基线完全一致 ⇒ 页面没消费 ViewState ⇒ 不报
+#   ③ 非 2xx 或含 exception/error/invalid/failed/denied/forbidden ⇒ 不报
+#   ④ 只有「2xx + 与基线不同 + 无拒绝词」才报 Low + needs_manual
+# 2026-11-09 重写：旧 fixture 把「MAC 拒绝文案 + 500」当正例，与判据方向相反
+# （服务端拒绝篡改恰恰证明防护生效）。正例改为「篡改被接受」形态：
+# 原样 __VIEWSTATE 回 200 ok，篡改后回 200 Welcome back（无任何拒绝词）。
 module: vulnclaw.engines.framework_zero_day_engines
 class: ViewStateEngine
 engine: view_state
@@ -15,33 +23,61 @@ cases:
         status: 200
         body: '<input type="hidden" name="__VIEWSTATE" id="__VIEWSTATE" value="/wEPDwUKLTEw"/><input type="hidden" name="__VIEWSTATEGENERATOR" value="CA0B0334"/>'
     post_responses:
-      # POST：篡改 __VIEWSTATE 后回显 MAC 校验失败（GET/POST 需不同响应）
+      # POST 两腿（同一 URL 不同 body，靠 when 区分）：
+      #   原样 /wEPDwUKLTEw  → 200 "ok"（基线）
+      #   篡改 /wEPDwQKLTEw  → 200 "Welcome back, administrator"（被接受、无拒绝词）
       /Login.aspx:
-        status: 500
-        body: "Validation of viewstate MAC failed."
-    evidence_contains: "validation of viewstate mac failed"
-    reproduction: "curl -sS -m 8 -c cj.txt 'http://127.0.0.1:8080/Login.aspx' >/dev/null && curl -sS -m 8 -b cj.txt -d '__VIEWSTATE=/wEPDwUKLTEx' -d '__VIEWSTATEGENERATOR=CA0B0334' 'http://127.0.0.1:8080/Login.aspx'  # 篡改 __VIEWSTATE 基础字节翻转变体 POST → 回显 MAC 校验失败 → 命中「ViewState未启用MAC校验」"
+        - when: "__VIEWSTATE=/wEPDwUKLTEw"
+          status: 200
+          body: "ok"
+        - when: "__VIEWSTATE=/wEPDwQKLTEw"
+          status: 200
+          body: "<html><body>Welcome back, administrator</body></html>"
+        - status: 200
+          body: "ok"
+    evidence_contains: "ViewState篡改被接受"
+    reproduction: "curl -sS -m 8 'http://127.0.0.1:8080/Login.aspx' | grep -o '__VIEWSTATE[^>]*'  # 取原值 /wEPDwUKLTEw；翻转中间字节后得 /wEPDwQKLTEw，POST 回去服务端仍 200 且响应变化 ⇒ 篡改被接受"
 
   - id: viewstate_state_invalid_generator_present
     expect: positive
     target: http://127.0.0.1:8080/Account/Login.aspx
     responses:
-      # 另一形态：带 VIEWSTATEGENERATOR 的页面，篡改后回显"状态信息无效"签名
+      # 另一形态：带 VIEWSTATEGENERATOR 的页面，篡改后仍被接受（无 MAC 拒绝文案）
       /Account/Login.aspx:
         status: 200
         body: '<form><input type="hidden" name="__VIEWSTATE" value="L3dFcGRk"/><input type="hidden" name="__VIEWSTATEGENERATOR" value="CA0B0334"/></form>'
     post_responses:
       /Account/Login.aspx:
+        - when: "__VIEWSTATE=L3dFcGRk"
+          status: 200
+          body: "ok"
+        - when: "__VIEWSTATE=L3dFcWRk"
+          status: 200
+          body: "<html><body>Welcome back, user</body></html>"
+        - status: 200
+          body: "ok"
+    evidence_contains: "ViewState篡改被接受"
+    reproduction: "curl -sS -m 8 'http://127.0.0.1:8080/Account/Login.aspx' | grep -o '__VIEWSTATE[^>]*'  # 原值 L3dFcGRk → 篡改 L3dFcWRk 仍 200 ⇒ 篡改被接受"
+
+  - id: viewstate_mac_rejection_is_not_a_finding
+    expect: negative
+    # 反例：服务端回显 "Validation of viewstate MAC failed." ⇒ MAC 已启用
+    # ⇒ 这是防护生效的证据，绝不产 finding（旧 fixture 曾把它当正例）。
+    target: http://127.0.0.1:8080/Secure/Login.aspx
+    responses:
+      /Secure/Login.aspx:
+        status: 200
+        body: '<input type="hidden" name="__VIEWSTATE" value="/wEPDwUKLTEw"/>'
+    post_responses:
+      /Secure/Login.aspx:
         status: 500
-        body: "The state information is invalid for this page and might be corrupted."
-    evidence_contains: "the state information is invalid"
-    reproduction: "curl -sS -m 8 'http://127.0.0.1:8080/Account/Login.aspx' | grep -o '__VIEWSTATE[^>]*' && curl -sS -m 8 -d '__VIEWSTATE=L3dFcGRl' -d '__VIEWSTATEGENERATOR=CA0B0334' 'http://127.0.0.1:8080/Account/Login.aspx'  # 篡改后回显状态无效 → 未启用 MAC 校验"
+        body: "Validation of viewstate MAC failed."
 
   - id: viewstate_normal_form
     expect: negative
-    target: http://127.0.0.1:8080/Login.aspx
+    target: http://127.0.0.1:8080/Plain.aspx
     responses:
-      /Login.aspx:
+      /Plain.aspx:
         status: 200
         body: '<html><body><form><input name="username"></form>welcome</body></html>'
     evidence_contains: ""

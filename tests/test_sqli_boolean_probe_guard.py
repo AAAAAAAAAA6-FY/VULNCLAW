@@ -21,28 +21,21 @@
 （实测最终产出的是 `布尔盲注疑似` 而不是硬报 High，正是判据在起作用）。
 """
 
-from vulnclaw.engines.web_injection_engines import SQLiEngine
+from vulnclaw.engines.web_injection_engines import (
+    SQLiEngine,
+    select_fast_fail_probes,
+    _FAST_FAIL_MAX_PROBES,
+)
 
 
-def _probes_for(engine: SQLiEngine, payloads):
-    """复刻 check() 快失败阶段的探针挑选逻辑（与生产同源口径）。"""
-    probes = list(payloads[:2])
-    for p, d in payloads:
-        up = str(p).upper()
-        if any(k in up for k in ("SLEEP(", "PG_SLEEP(", "WAITFOR DELAY", "DBMS_LOCK.SLEEP")):
-            if (p, d) not in probes:
-                probes.append((p, d))
-            break
-    for p, d in payloads:
-        s = str(p)
-        if "1=1" in s or "1=2" in s or "AND 1" in s.upper():
-            if (p, d) not in probes:
-                probes.append((p, d))
-            if any(k in str(pp).upper() for pp, _ in probes
-                   for k in ("1=2", "AND 1=2", "1=2#", "AND '1'='2")):
-                break
-    return probes
+def _probes_for(engine: SQLiEngine, payloads, db_type: str = "All"):
+    """直接调用生产实现 —— 不再复刻一份逻辑。
 
+    2026-11-08（D1）：本文件原先自己复刻了一遍探针挑选算法，于是生产代码改了、
+    复刻的那份没改，测试照样绿 —— 测试成了"第二份不生效的实现"。
+    现在一律走 `select_fast_fail_probes()`，与 `check()` 同一口径。
+    """
+    return select_fast_fail_probes(payloads, db_type)
 
 def test_boolean_probe_includes_false_proposition():
     """布尔对必须成对入场：真命题之外，**假命题**也必须在探针里。
@@ -80,3 +73,100 @@ def test_reverse_payload_pairs_true_and_false():
     assert eng._generate_reverse_payload("1=1") == "1=2"
     assert eng._generate_reverse_payload("1=2") == "1=1"
     assert eng._generate_reverse_payload("1 AND 1=1") == "1 AND 1=2"
+
+
+# ============================================================
+# 2026-11-08（D1）：探针集必须打到**目标真的会执行**的方言
+# ============================================================
+# 事故实测（hard_lab /time_blind，只认 sleep/benchmark）：
+#   旧探针集恒为 [1 OR 1=1, 1 OR 1=2, 1;WAITFOR DELAY '0:0:5'--] ⇒ 0/4 命中
+#   （0.47~0.51s）；把 `1 AND SLEEP(5)` 放进探针集后 2/2 命中（8.49s / 8.52s）。
+# 下面几条钉住"方言相关"的选取行为，避免又被改回"随便挑一条时间形态"。
+
+
+def _time_probe_payloads(probes):
+    keys = ("SLEEP(", "PG_SLEEP(", "WAITFOR DELAY", "DBMS_LOCK.SLEEP")
+    return [str(p) for p, _ in probes
+            if any(k in str(p).upper() for k in keys)]
+
+
+def test_mysql_dialect_time_probe_is_sleep():
+    """已识别为 MySQL 时，第一条时间探针必须是 SLEEP —— 不是 MSSQL 的 WAITFOR。"""
+    eng = SQLiEngine()
+    payloads = eng._get_payloads_for_db("MySQL", "id", eng.max_payloads)
+    probes = _probes_for(eng, payloads, "MySQL")
+    times = _time_probe_payloads(probes)
+    assert times, "MySQL 目标上一条时间探针都没有 ⇒ 时间盲注必然漏报"
+    assert "SLEEP(" in times[0].upper(), f"首条时间探针不是 MySQL 方言: {times}"
+    assert "WAITFOR" not in times[0].upper(), f"首条时间探针是 MSSQL 方言: {times}"
+
+
+def test_mssql_dialect_time_probe_is_waitfor():
+    """已识别为 SQL Server 时优先 WAITFOR；SLEEP 仍在（方言识别可能错，留兜底）。"""
+    eng = SQLiEngine()
+    payloads = eng._get_payloads_for_db("SQL Server", "id", eng.max_payloads)
+    probes = _probes_for(eng, payloads, "SQL Server")
+    times = _time_probe_payloads(probes)
+    assert times
+    assert "WAITFOR" in times[0].upper(), f"SQL Server 首条应是 WAITFOR: {times}"
+    assert any("SLEEP(" in t.upper() for t in times), "方言兜底缺失 ⇒ 识别错就全哑"
+
+
+def test_unknown_dialect_covers_both_families():
+    """方言未知（All）时必须同时覆盖 SLEEP 与 WAITFOR 两族。"""
+    eng = SQLiEngine()
+    payloads = eng._get_payloads_for_db("All", "id", eng.max_payloads)
+    times = _time_probe_payloads(_probes_for(eng, payloads))
+    assert any("SLEEP(" in t.upper() for t in times), f"缺 SLEEP 方言: {times}"
+    assert any("WAITFOR" in t.upper() for t in times), f"缺 WAITFOR 方言: {times}"
+
+
+def test_control_sleep_zero_is_not_a_time_probe():
+    """`SLEEP(0)` / `0:0:0` 是对照形态，不产生延时信号，占预算无收益。"""
+    eng = SQLiEngine()
+    payloads = eng._get_payloads_for_db("All", "id", eng.max_payloads)
+    times = _time_probe_payloads(_probes_for(eng, payloads))
+    for t in times:
+        assert "SLEEP(0)" not in t.upper(), f"对照形态进了探针集: {t}"
+        assert "0:0:0" not in t, f"对照形态进了探针集: {t}"
+
+
+def test_and_boolean_pair_present():
+    """OR 族之外必须补齐 AND 族 —— 拦 " or " 的 WAF 上 OR 族必 403。"""
+    eng = SQLiEngine()
+    payloads = eng._get_payloads_for_db("All", "id", eng.max_payloads)
+    names = [str(p).upper() for p, _ in _probes_for(eng, payloads)]
+    assert any("AND 1=1" in n for n in names), f"AND 真命题缺失: {names}"
+    assert any("AND 1=2" in n for n in names), f"AND 假命题缺失: {names}"
+
+
+def test_probe_cap_is_enforced():
+    """封顶常量真被使用（否则快失败退化成一次全量扫描）。"""
+    eng = SQLiEngine()
+    payloads = eng._get_payloads_for_db("All", "id", eng.max_payloads)
+    probes = _probes_for(eng, payloads)
+    assert len(probes) <= _FAST_FAIL_MAX_PROBES
+    assert _FAST_FAIL_MAX_PROBES <= 6
+
+
+def test_probe_selection_has_no_io():
+    """纯函数：不接 session、不 await —— 选取本身不得发请求。"""
+    import inspect
+    sig = inspect.signature(select_fast_fail_probes)
+    assert "session" not in sig.parameters
+    assert not inspect.iscoroutinefunction(select_fast_fail_probes)
+
+
+def test_real_payload_table_yields_working_probe_for_time_blind_lab():
+    """端到端语义复刻：/time_blind 只认 sleep/benchmark。
+
+    这是 D1 的最小复现：探针集里必须存在一条 **MySQL 方言** 的延时载荷，
+    否则该靶场一次延时都观察不到 ⇒ check() 落到 `return None`。
+    """
+    eng = SQLiEngine()
+    payloads = eng._get_payloads_for_db("MySQL", "id", eng.max_payloads)
+    probes = _probes_for(eng, payloads, "MySQL")
+    hits = [p for p, _ in probes
+            if any(k in str(p).upper() for k in ("SLEEP(", "BENCHMARK("))
+            and "SLEEP(0)" not in str(p).upper()]
+    assert hits, f"没有任何能触发 /time_blind 的探针: {[str(p) for p, _ in probes]}"

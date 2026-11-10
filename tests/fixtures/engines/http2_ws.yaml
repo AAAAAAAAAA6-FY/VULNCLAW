@@ -13,6 +13,10 @@ cases:
   - id: http2_support_detected
     expect: positive
     target: https://127.0.0.1:8443/app
+    # 2026-11-09（FN 收口）：旧适配器只调 _analyze_ws_endpoint，绕过了 scan 的
+    # HTTP/2 段 ⇒ 该 case 结构性 FN。现在适配器桩 aiohttp 让 scan 真跑，协议版本
+    # 必须由世界声明（真实环境里由 TLS ALPN 协商得出，YAML 表达不了）。
+    http_version: "2"
     responses:
       /ws:
         status: 101

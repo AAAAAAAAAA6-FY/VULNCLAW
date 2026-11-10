@@ -12,8 +12,8 @@
 > `_selfcheck()` 的阳性对照。
 
 - 判据自检（阳性对照，always-on）：**SELF_CHECK=OK**（6 场景：S1 真实例化命中 / S2 注释不命中 / S2b 字面量命中 / S3 docstring 不充当 import 证据 / S4 assert-True 假深测不进 DEPTH + 真断言进 DEPTH）。自检失败时本报告**拒绝生成**（exit 2），绝不带着坏判据输出全绿。
-- 测试文件：**466** 个
-- 测试函数：**6686** 个
+- 测试文件：**509** 个
+- 测试函数：**7198** 个
 - 引擎总数：**96** ｜ 有测试提及（AST 口径）：**96** ｜ **未被提及：0**
 - 深度覆盖（DEPTH）：**87** 个引擎在名含 `_deep_` 的**测试函数**里被**真的引用**（`ast.Call`/`ast.Attribute`，不是文本出现），且同一函数体内存在 `_deep_positive(...)` 调用**或**对 `evidence`+`payload` 的**真实断言**。⚠️ 2026-10-12 修正：此前口径是「类名出现在 `ast.unparse` 反解文本里」——而 `unparse` 会把**函数名本身**一起反解进去 ⇒ 把测试改名成`test_deep_XXXEngine_smoke` 再写一句 `assert True` 就能骗过（审计 G-03）。2026-10-05 修正仍生效：只认 `test*` 函数（helper 不算深度测试）。（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）
 
@@ -27,7 +27,7 @@
 | `smart_queue` | 是 | test_budget_atomic_reserve.py |
 | `rate_limiter` | 是 | test_rate_limiter_bound_guard.py |
 | `tool_governance` | 是 | test_evidence_source_contract.py |
-| `report_generator` | 是 | test_attack_graph.py |
+| `report_generator` | 是 | test_advisory_separation.py |
 | `dedupe` | 是 | test_ad_enum_guard.py |
 | `finding_lifecycle` | 是 | test_finding_lifecycle.py |
 | `exploit_verify` | 是 | test_adaptive_wiring.py |
@@ -51,14 +51,14 @@
 | 文件 | 测试函数数 |
 |---|---|
 | test_core_imports.py | 117 |
-| test_engines_core.py | 110 |
+| test_engines_core.py | 111 |
 | test_mcp_server.py | 82 |
 | test_re_static_guard.py | 81 |
 | test_tool_wiring_regressions.py | 69 |
 | test_eval_prf.py | 67 |
 | test_ad_enum_guard.py | 61 |
 | test_platform_security.py | 61 |
-| test_p3_batch2.py | 59 |
+| test_p3_batch2.py | 60 |
 | test_hypothesis_ledger.py | 58 |
 | test_sprint2.py | 57 |
 | test_sp20_redis_backend.py | 53 |
@@ -67,6 +67,7 @@
 | test_engine_adversarial.py | 49 |
 | test_unit_recon.py | 47 |
 | test_authz_doc.py | 45 |
+| test_false_positive_amplifier_guards.py | 45 |
 | test_optimization_c1_c2_c3.py | 42 |
 | test_timeout_censored_stats.py | 41 |
 | test_chain_proof.py | 40 |
@@ -87,6 +88,7 @@
 | test_tool_health.py | 33 |
 | test_interop.py | 31 |
 | test_sprint1.py | 31 |
+| test_chain_planning_guards.py | 30 |
 | test_idor_four_leg.py | 29 |
 | test_mcp_agent_tools.py | 29 |
 | test_s1_deep_react.py | 29 |
@@ -97,6 +99,7 @@
 | test_new_capability_engines_guard.py | 28 |
 | test_oob_channel.py | 28 |
 | test_output_persist_guards.py | 28 |
+| test_param_context.py | 28 |
 | test_predicate_mutation.py | 28 |
 | test_release_gate_guard.py | 28 |
 | test_execution_controls_aiohttp.py | 27 |
@@ -110,6 +113,7 @@
 | test_evidence_scale.py | 26 |
 | test_shadow_attribution_report.py | 26 |
 | test_engine_reachability.py | 25 |
+| test_length_diff_is_not_evidence.py | 25 |
 | test_llm_cache.py | 25 |
 | test_mobile_static_guard.py | 25 |
 | test_profile_and_recon_budget.py | 25 |
@@ -144,8 +148,10 @@
 | test_upload_probe.py | 21 |
 | test_action_contract_eight_fields.py | 20 |
 | test_asset_surface.py | 20 |
+| test_capability_composition.py | 20 |
 | test_distributed_security.py | 20 |
 | test_eval_prf_honesty.py | 20 |
+| test_experiment_protocol_guards.py | 20 |
 | test_oob_persistent.py | 20 |
 | test_purge_bridge_contract.py | 20 |
 | test_remote_agents.py | 20 |
@@ -153,22 +159,25 @@
 | test_wellknown_path_probe.py | 20 |
 | test_xss_context.py | 20 |
 | test_community_nuclei.py | 19 |
+| test_deepsec_exploit_chain_guard.py | 19 |
 | test_external_agent_bridge.py | 19 |
 | test_param_mining_taskgen.py | 19 |
 | test_phase_breakdown.py | 19 |
 | test_sarif_attack_graph.py | 19 |
 | test_sp19_sqlmap_parse.py | 19 |
+| test_sqli_deadline_budget.py | 19 |
 | test_symbolic_objectives.py | 19 |
+| test_advisory_separation.py | 18 |
 | test_dag_fault_injection.py | 18 |
 | test_defect_a_mark_done_timing.py | 18 |
 | test_helm_chart.py | 18 |
 | test_narrate.py | 18 |
 | test_risk_propagation.py | 18 |
-| test_subprocess_cleanup.py | 18 |
 | test_supply_chain.py | 18 |
 | test_symbolic_executor.py | 18 |
 | test_tool_output_guard.py | 18 |
 | test_version_regression_matrix.py | 18 |
+| test_waf_family_bail.py | 18 |
 | test_wellknown_candidate_fairness.py | 18 |
 | test_claim_verdict_ledger.py | 17 |
 | test_cold_start_target_class_layer.py | 17 |
@@ -176,13 +185,16 @@
 | test_engine_priority_registry.py | 17 |
 | test_forensics_collector.py | 17 |
 | test_incremental_scan.py | 17 |
-| test_length_diff_is_not_evidence.py | 17 |
 | test_markdown_injection.py | 17 |
 | test_report_severity_consistency.py | 17 |
+| test_scheduling_autonomy.py | 17 |
 | test_session_manager.py | 17 |
 | test_set_cookie_parse_guard.py | 17 |
 | test_sp16_bandit.py | 17 |
 | test_stored_track_regression.py | 17 |
+| test_subprocess_cleanup.py | 17 |
+| test_upload_status_guard.py | 17 |
+| test_xss_reflection_strict.py | 17 |
 | test_ai_plan_and_dom.py | 16 |
 | test_attack_graph.py | 16 |
 | test_coverage_gap_disclosure_guard.py | 16 |
@@ -217,6 +229,7 @@
 | test_tool_governance.py | 14 |
 | test_ai_unavailable_verify_degrade.py | 13 |
 | test_batch_proc.py | 13 |
+| test_cache_deception_guard.py | 13 |
 | test_chain_info_echo_signal.py | 13 |
 | test_cve_ingest.py | 13 |
 | test_defect_c_e_guard.py | 13 |
@@ -240,6 +253,7 @@
 | test_transport_sentinel_guard.py | 13 |
 | test_unit_rate_limiter.py | 13 |
 | test_vulnspec_four_specs.py | 13 |
+| test_bundle_budget_invariants.py | 12 |
 | test_finding_lifecycle.py | 12 |
 | test_global_engine_priority.py | 12 |
 | test_js_component_verify_landing.py | 12 |
@@ -251,8 +265,10 @@
 | test_sp17_report.py | 12 |
 | test_sp20_worker.py | 12 |
 | test_sp24_agent_race.py | 12 |
+| test_sqli_boolean_probe_guard.py | 12 |
 | test_stats.py | 12 |
 | test_symbolic_engine.py | 12 |
+| test_timing_and_css_selfproof.py | 12 |
 | test_tools_menu_ai_check.py | 12 |
 | test_anti_scan_detector.py | 11 |
 | test_batch2_health_feedback_guards.py | 11 |
@@ -270,9 +286,10 @@
 | test_phase_timings_nondag.py | 11 |
 | test_sp16_graph.py | 11 |
 | test_sp23_tier_router.py | 11 |
-| test_sqli_deadline_budget.py | 11 |
 | test_tls_verify_switch.py | 11 |
 | test_verify_confirm_writeback.py | 11 |
+| test_verify_degrade_order_guard.py | 11 |
+| test_verify_local_rule_not_confirm.py | 11 |
 | test_verify_loop_fixes.py | 11 |
 | test_agent_node_cancel_flush.py | 10 |
 | test_alerting.py | 10 |
@@ -283,12 +300,14 @@
 | test_dependency_manifest.py | 10 |
 | test_egress_ssrf_guard.py | 10 |
 | test_endpoint_form_normalization.py | 10 |
+| test_experiment_power_lock.py | 10 |
 | test_ffuf_cache_key.py | 10 |
 | test_idor_multirole_e2e.py | 10 |
 | test_mutation_fuzzing.py | 10 |
 | test_oracle_anchor_decoupling.py | 10 |
 | test_oracle_two_stage.py | 10 |
 | test_plan_d.py | 10 |
+| test_react_dive_candidates.py | 10 |
 | test_regression_evidence_guard.py | 10 |
 | test_report_asset_cards.py | 10 |
 | test_rule_bazaar.py | 10 |
@@ -302,20 +321,24 @@
 | test_ai_probe_wiring.py | 9 |
 | test_asset_profile.py | 9 |
 | test_bandit_flywheel.py | 9 |
+| test_benchmark_oracle_adapter_guard.py | 9 |
 | test_business_invariant_confidence.py | 9 |
 | test_business_ir_core.py | 9 |
 | test_cancellation_cleanup.py | 9 |
+| test_capability_impact_wiring.py | 9 |
 | test_coverage_ledger.py | 9 |
 | test_crawled_item_absolutize.py | 9 |
 | test_danger_compliance_ceiling.py | 9 |
 | test_defect_b_dedup_key_guard.py | 9 |
 | test_dependency_manifest_endpoints.py | 9 |
+| test_deser_reflection_guard.py | 9 |
 | test_filename_safety.py | 9 |
 | test_fixture_gated_classification.py | 9 |
 | test_hypothesis_wiring.py | 9 |
 | test_io_cli.py | 9 |
 | test_loopback_scope_report.py | 9 |
 | test_memory_hygiene.py | 9 |
+| test_noparam_body_hint_guard.py | 9 |
 | test_oob_selfhost.py | 9 |
 | test_playbook.py | 9 |
 | test_rate_limiter_concurrency.py | 9 |
@@ -340,7 +363,10 @@
 | test_defect_i_payload_none_cap.py | 8 |
 | test_dns_rebinding.py | 8 |
 | test_engine_emitter_guard.py | 8 |
+| test_experiment_loop_e2e.py | 8 |
 | test_hang_risk_guard.py | 8 |
+| test_holdout_adapters.py | 8 |
+| test_identity_baseline.py | 8 |
 | test_info_leak_self_path.py | 8 |
 | test_instruction_auth.py | 8 |
 | test_integration_smoke.py | 8 |
@@ -352,6 +378,7 @@
 | test_rank_wiring_guard.py | 8 |
 | test_severity_hygiene.py | 8 |
 | test_sp17_impersonate_pool.py | 8 |
+| test_ssrf_indicator_guard.py | 8 |
 | test_ssti_deadline_budget.py | 8 |
 | test_taskgen_empty_engine_scores.py | 8 |
 | test_txt_report_integrity.py | 8 |
@@ -364,6 +391,7 @@
 | test_encoding_guard.py | 7 |
 | test_engine_priority_registration.py | 7 |
 | test_evidence_ref.py | 7 |
+| test_experiment_loop_guards.py | 7 |
 | test_field_resolution_unification.py | 7 |
 | test_http_dedup_replay.py | 7 |
 | test_hypothesis_idor_closed_loop.py | 7 |
@@ -376,6 +404,7 @@
 | test_param_semantics.py | 7 |
 | test_phase_timeboxed.py | 7 |
 | test_playbook_ir.py | 7 |
+| test_probe_decode_guard.py | 7 |
 | test_probe_lines.py | 7 |
 | test_purge_preflight_applicability.py | 7 |
 | test_recon_gather_cancel_reporting.py | 7 |
@@ -390,6 +419,8 @@
 | test_ssrf_payload_coverage.py | 7 |
 | test_stdin_interactive_guard.py | 7 |
 | test_tool_outcome_three_state.py | 7 |
+| test_upload_receipt_propagation_guard.py | 7 |
+| test_waf_state_reset.py | 7 |
 | test_adjudication_wiring.py | 6 |
 | test_app_model_wiring.py | 6 |
 | test_archive_budget.py | 6 |
@@ -400,6 +431,8 @@
 | test_e32_diff_cli.py | 6 |
 | test_endpoint_param_chain.py | 6 |
 | test_evidence_source_contract.py | 6 |
+| test_execution_depth_marking.py | 6 |
+| test_experiment_actions.py | 6 |
 | test_fixture_health_gates.py | 6 |
 | test_fixture_mock_seam.py | 6 |
 | test_global_finding_enqueued.py | 6 |
@@ -413,16 +446,20 @@
 | test_oob_url_probe.py | 6 |
 | test_poc_generator.py | 6 |
 | test_predicate_coverage.py | 6 |
+| test_rate_limit_scan_gate.py | 6 |
 | test_react_tool_loop.py | 6 |
 | test_recon_relative_links_guard.py | 6 |
 | test_safe_negatives_no_fp.py | 6 |
 | test_safe_request_kwargs_collision.py | 6 |
 | test_self_inflicted_breaker_guard.py | 6 |
 | test_severity_verdict_split_guard.py | 6 |
+| test_shared_session_lease_guard.py | 6 |
 | test_single_side_unauthorized.py | 6 |
+| test_smart_queue_boost_reset.py | 6 |
 | test_sp17_export.py | 6 |
 | test_state_chain.py | 6 |
 | test_upload_engine_endpoint_pool.py | 6 |
+| test_verify_cross_config_guard.py | 6 |
 | test_verify_double_count_fix.py | 6 |
 | test_agent_audit_trail.py | 5 |
 | test_capability_chains_dispatchable.py | 5 |
@@ -433,6 +470,7 @@
 | test_engine_reachability_single_source.py | 5 |
 | test_evidence_completeness.py | 5 |
 | test_execution_witness.py | 5 |
+| test_experiment_protocol_isolation.py | 5 |
 | test_fast_profile_coverage.py | 5 |
 | test_header_case_guard.py | 5 |
 | test_idor_verify_signal_branch.py | 5 |
@@ -455,11 +493,13 @@
 | test_spring_actuator_engine.py | 5 |
 | test_stream_verify_recheck_bound.py | 5 |
 | test_symbolic_pipeline.py | 5 |
+| test_tool_cancel_and_repro_keys_guard.py | 5 |
 | test_verdict_grading.py | 5 |
 | test_verify_double_count.py | 5 |
 | test_verify_phase_no_skip.py | 5 |
 | test_veteran_lane_e2e.py | 5 |
 | test_vphr_perturbation.py | 5 |
+| test_xss_reflection_fail_closed.py | 5 |
 | test_baseline_change_guard.py | 4 |
 | test_batch_verify_insufficient_guard.py | 4 |
 | test_benchmark_offline_guard.py | 4 |
@@ -493,8 +533,10 @@
 | test_catch_all_coverage.py | 3 |
 | test_ci_workflow.py | 3 |
 | test_crawler_fetch_failure_guard.py | 3 |
+| test_dead_export_guard.py | 3 |
 | test_deep_chimera.py | 3 |
 | test_endpoint_param_chain_real_taskgen.py | 3 |
+| test_experiment_loop_real_data.py | 3 |
 | test_graphql_endpoint_audit.py | 3 |
 | test_js_crypto_restore.py | 3 |
 | test_js_endpoint_consumption.py | 3 |
@@ -510,6 +552,7 @@
 | test_css_exfiltration.py | 2 |
 | test_engine_confidence_field.py | 2 |
 | test_engine_inventory.py | 2 |
+| test_holdout_identity_gate.py | 2 |
 | test_mcp_manifest_freshness.py | 2 |
 | test_noqa_ble001_has_reason.py | 2 |
 | test_sp21_export_real.py | 2 |

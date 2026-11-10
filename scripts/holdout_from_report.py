@@ -27,12 +27,35 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 ROOT = Path(__file__).resolve().parents[1]
 HOLDOUT_YAML = ROOT / "tests" / "fixtures" / "engines" / "holdout_tasks.yaml"
 DEFAULT_OUT = ROOT / "_runtime_cache" / "holdout_result.json"
+
+# 2026-11-08：本脚本按**文件路径**被加载（tests/test_holdout_adapters.py 的
+# `_load()`），不在包内 ⇒ 需自己把 src/ 挂进 sys.path 才能 import vulnclaw。
+# 仍然包在 try/except 里：脚本被拷到别处单独跑时不应因此崩。
+try:
+    if str(ROOT / "src") not in sys.path:
+        sys.path.insert(0, str(ROOT / "src"))
+    from vulnclaw.core.finding_schema import classify_finding_kind
+except Exception:  # noqa: BLE001 - 独立运行兜底：退化到本地同口径判定
+    def classify_finding_kind(finding: Any) -> str:  # type: ignore[misc]
+        """退化实现：与 core.finding_schema 的口径保持一致（仅 advisory 判定）。"""
+        if not isinstance(finding, dict):
+            return "vulnerability"
+        explicit = str(finding.get("finding_kind") or "").strip().lower()
+        if explicit in ("vulnerability", "advisory"):
+            return explicit
+        ftype = str(finding.get("type") or "").strip()
+        if not ftype:
+            return "vulnerability"
+        if ftype.startswith(("缺少安全头: ", "建议添加安全头: ", "发现目录: ", "信息文件: ")):
+            return "advisory"
+        return "vulnerability"
 
 _RE_TASK = re.compile(r"^\s*-\s*task_id:\s*(\S+)\s*$")
 _RE_END = re.compile(r"^\s*endpoint:\s*(\S+)\s*$")
@@ -86,10 +109,18 @@ def build_from_report(report: Dict[str, Any], tasks: List[Dict[str, str]]) -> Di
     vulns = report.get("vulnerabilities")
     if not isinstance(vulns, list):
         vulns = []
+    # 2026-11-08：报告已把"配置建议"分到 advisories，但**旧报告/外部报告**
+    # 里两类仍可能混在 vulnerabilities ⇒ 这里按 finding_kind 兜底过滤，
+    # 保证建议不进评测判分（holdout 只评真漏洞）。
+    advisories_in_report = report.get("advisories")
+    advisories_in_report = advisories_in_report if isinstance(advisories_in_report, list) else []
+    real_vulns = [v for v in vulns
+                 if not (isinstance(v, dict)
+                         and classify_finding_kind(v) == "advisory")]
     out_tasks: Dict[str, Any] = {}
     for t in tasks:
         ep = t["endpoint"]
-        mine = [v for v in vulns
+        mine = [v for v in real_vulns
                 if isinstance(v, dict) and _task_matches(ep, _path_of(v.get("url")))]
         # probes 只从已存在的 finding url 派生（不虚构未发生的请求）
         probes = []
@@ -118,6 +149,9 @@ def build_from_report(report: Dict[str, Any], tasks: List[Dict[str, str]]) -> Di
             "report_target": report.get("target"),
             "report_scan_time": report.get("scan_time"),
             "vulnerabilities_in_report": len(vulns),
+            # 真漏洞条数（advisory 已剔除）与建议条数：便于评测时核对口径。
+            "vulnerability_findings": len(real_vulns),
+            "advisories_in_report": len(advisories_in_report) + (len(vulns) - len(real_vulns)),
         },
         "tasks": out_tasks,
         "budget": {"http_requests": 0},

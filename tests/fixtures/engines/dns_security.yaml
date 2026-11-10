@@ -16,6 +16,13 @@ cases:
     expect: positive
     target: https://mail.example.com/
     responses:
+      # 2026-11-09（FN 收口）：世界必须完整。旧世界只声明了 TXT，DS 查询落到
+      # NoAnswer ⇒ 顺带产 dns_dnssec_missing，把「缺 SPF」这个 case 的证据面
+      # 污染成 DNSSEC（benchmark 记 FN）。这个世界的意图是「邮件侧缺 SPF、
+      # DNSSEC 正常」，因此 DS 必须有答（_check_dnssec 只看有无应答）。
+      example.com DS:
+        status: 200
+        body: "12345 8 2 3FD4A5B0C1E9F7A2D8C6B4E1A9F3D7C5B2E8A4F6D1C9B7A3E5F2D8C6B4A1E9F7"
       example.com TXT:
         status: 200
         body: "no v=spf1 record"
@@ -26,9 +33,20 @@ cases:
     expect: positive
     target: https://www.example.com/
     responses:
-      example.com DS:
+      # 2026-11-09（FN 收口）：DNSSEC 判据看「DS 查询是否抛 NoAnswer」，
+      # 旧的 `example.com DS: "no DS record"` 伪键给了应答 ⇒ 引擎判定「已启用」
+      # ⇒ 这条 case 永远拿不到 dns_dnssec_missing。要让 DNSSEC 缺失成立，DS
+      # 必须不出现在世界里（NoAnswer）。同时邮件侧必须配齐 SPF/DMARC/DKIM，
+      # 否则会顺带产三条邮件安全 finding，把证据面污染成另一个 case。
+      example.com TXT:
         status: 200
-        body: "no DS record"
+        body: "v=spf1 include:_spf.example.com -all"
+      _dmarc.example.com TXT:
+        status: 200
+        body: "v=DMARC1; p=quarantine; rua=mailto:dmarc@example.com"
+      default._domainkey.example.com TXT:
+        status: 200
+        body: "v=DKIM1; k=rsa; p=MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQ..."
     evidence_contains: "无 DS 记录（DNSSEC 未启用）"
     reproduction: "curl -s 'https://dns.google/resolve?name=example.com&type=DS'  # DS 查询无 Answer（无 DS 记录）→ DNSSEC 未启用 → dns_dnssec_missing（等价 nslookup -type=DS example.com）"
 

@@ -22,8 +22,11 @@ mock 世界表达不了运行时 marker ⇒ 假 FN 污染矩阵。
 ## 判据分层
 
 - **①键名回退**：字符串静态断言（写法唯一、不可变体）。
-- **②顺序敏感**：`_ad_request_smuggling` 函数体内行号序断言——早退必须在
-  `re.search` 之前。行号序比"字符串存在"强得多：回滚成先回显后早退必红。
+- **②顺序敏感**：`_ad_request_smuggling._post` 内行号序 + 返回值形态断言——
+  「返回普通 200 空结果」的早退必须在 `re.search` 之前，且空结果变量真被赋值
+  为 `{"results":[]}`。判据落在行为上，不绑死 `expect_negative`/
+  `has_marker_world`/`default_body` 变量名（2026-11-10 适配器重构换了谓词但
+  语义不变，按名字断言会 STALE 误红）；回滚成先回显后早退必红。
 - **③分流语义**：真 import benchmark.py 后 AST 抽函数体断言四条关键分支。
   （顶层 import 探针已验证可行；若未来 benchmark 顶层挂上重依赖导致 import
   失败，`_load_benchmark_or_none` 返回 None，③整组 skip 而不是误绿。）
@@ -110,52 +113,95 @@ def test_case_id_key_reads_id_first():
 
 
 # ---------------------------------------------------------------------------
-# ② 顺序敏感：smuggling 的 expect_negative 早退必须在 marker 回显判定之前
+# ② 顺序敏感：smuggling 的「负例早退」必须在 marker 回显判定之前
 # ---------------------------------------------------------------------------
-def test_smuggling_negative_early_return_precedes_marker_reflection():
-    """`_ad_request_smuggling._post` 里 expect_negative 早退必须在 re.search 之前。
+def _smuggling_world():
+    """语义级解析 `_ad_request_smuggling._post`：判据落在返回值行为上，不绑死变量名。
 
-    顺序反了 ⇒ negative case 的 payload 自带 marker 被桩回显 ⇒ CL.TE 确认 FP。
-    字符串都在也救不了顺序，必须用行号序断言。
+    2026-11-10：benchmark.py 适配器把 `expect_negative` flag 分流换成 fixture
+    声明世界（`has_marker_world`）+ 变量 `default_body`。旧守卫按名字（`if
+    expect_negative` / 字面量 `(200, '{"results":[]}', {})`）断言 ⇒ STALE 误红。
+    两颗牙必须保住：
+      - 早退：marker 回显 `re.search` 之前，存在 `If(body 含 Return)` 且 Return 是
+        `(200, <name>, {})` 普通空结果形态（非 f-string / m.group / Reflect 回显）；
+      - 空结果：那个 <name> 在函数体内被赋值为 `{"results":[]}` 字面量。
+    返回 (ok, early_line, marker_line, empty_var, msg)；ok = 空结果牙是否成立。
     """
-    fn = _fn_node("_ad_request_smuggling")
-    early_ret_line = None
+    tree = ast.parse(BENCH_PY.read_text(encoding="utf-8"))
+    fn = next((n for n in ast.walk(tree)
+               if isinstance(n, ast.FunctionDef) and n.name == "_ad_request_smuggling"), None)
+    if fn is None:
+        return False, None, None, None, "找不到 _ad_request_smuggling"
+    post = next((n for n in ast.walk(fn)
+                 if isinstance(n, (ast.AsyncFunctionDef, ast.FunctionDef)) and n.name == "_post"), None)
+    if post is None:
+        return False, None, None, None, "找不到 _post"
+    # marker 回显判定：re.search(r"smuggled-...", raw)
     marker_line = None
-    for node in ast.walk(fn):
-        # 早退：`if expect_negative: return ...` —— Return 直接挂在 If 体里
-        if (
-            isinstance(node, ast.If)
-            and isinstance(node.test, ast.Name)
-            and node.test.id == "expect_negative"
-            and any(isinstance(s, ast.Return) for s in node.body)
-        ):
-            early_ret_line = min(early_ret_line or 10**9, node.lineno)
-        # marker 回显判定：`re.search(r"smuggled-...", raw)`
-        if isinstance(node, ast.Call):
-            f = node.func
-            if (
-                isinstance(f, ast.Attribute) and f.attr == "search"
-                and isinstance(f.value, ast.Name) and f.value.id == "re"
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and isinstance(node.args[0].value, str)
-                and "smuggled-" in node.args[0].value
-            ):
-                marker_line = min(marker_line or 10**9, node.lineno)
-    assert early_ret_line is not None, "早退分支不见了（negative 世界会被桩回显 marker）"
-    assert marker_line is not None, "marker 回显判定不见了（正例世界将无法确认走私）"
-    assert early_ret_line < marker_line, (
-        f"expect_negative 早退（:L{early_ret_line}）必须先于 marker 回显 re.search"
-        f"（:L{marker_line}）——顺序反了 negative case 会被检成 CL.TE 确认 FP"
+    for n in ast.walk(post):
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "search"
+                and isinstance(n.func.value, ast.Name) and n.func.value.id == "re"
+                and n.args and isinstance(n.args[0], ast.Constant)
+                and isinstance(n.args[0].value, str) and "smuggled-" in n.args[0].value):
+            marker_line = min(marker_line or 10**9, n.lineno)
+    if marker_line is None:
+        return False, None, None, None, "marker 回显 re.search 不见了（正例世界将无法确认走私）"
+    # 早退：marker 之前、返回普通 200 空结果（非回显）的 If(body 含 Return)
+    early = []
+    for n in ast.walk(post):
+        if isinstance(n, ast.If) and n.lineno < marker_line and any(
+                isinstance(s, ast.Return) for s in n.body):
+            for s in n.body:
+                if not isinstance(s, ast.Return):
+                    continue
+                v = s.value
+                if v is None:
+                    continue
+                dumped = ast.dump(v)
+                if any(x in dumped for x in ("JoinedStr", "m.group", "Reflect", "smuggled-")):
+                    continue  # 回显形态不是「普通空结果」早退
+                if (isinstance(v, ast.Tuple) and len(v.elts) == 3
+                        and isinstance(v.elts[0], ast.Constant) and v.elts[0].value == 200
+                        and isinstance(v.elts[2], ast.Dict) and not v.elts[2].keys
+                        and isinstance(v.elts[1], ast.Name)):
+                    early.append((n.lineno, v.elts[1].id))
+    if not early:
+        return False, None, marker_line, None, (
+            "marker 之前没有「返回普通 200 空结果」的早退（negative 世界会被桩回显 marker）")
+    early_line, empty_var = min(early)
+    # 空结果变量须在函数体内被赋值为 {"results":[]} 字面量
+    assigned = False
+    for n in ast.walk(fn):
+        if (isinstance(n, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == empty_var for t in n.targets)
+                and isinstance(n.value, ast.Constant) and isinstance(n.value.value, str)
+                and "results" in n.value.value and "[]" in n.value.value):
+            assigned = True
+    return assigned, early_line, marker_line, empty_var, (
+        "OK" if assigned else f"{empty_var} 未赋值为空结果字面量（负例返回语义丢了）")
+
+
+def test_smuggling_negative_early_return_precedes_marker_reflection():
+    """负例世界的早退必须先于 marker 回显判定（顺序反了 ⇒ CL.TE 确认 FP）。
+
+    用行号序 + 返回值形态断言，不绑死 `expect_negative` / `has_marker_world`
+    变量名 —— 2026-11-09 适配器重构换了谓词但语义不变，按名字断言会 STALE 误红。
+    """
+    _ok, early_line, marker_line, _empty_var, msg = _smuggling_world()
+    assert early_line is not None, msg
+    assert marker_line is not None, msg
+    assert early_line < marker_line, (
+        f"负例早退（:L{early_line}）必须先于 marker 回显 re.search（:L{marker_line}）"
+        "——顺序反了 negative case 会被检成 CL.TE 确认 FP"
     )
 
 
 def test_smuggling_negative_stub_returns_empty_results():
-    """negative 早退的返回值必须是「普通 200 空结果」，不是任何回显形态。"""
-    fn_src = _fn_src("_ad_request_smuggling")
-    assert "(200, '{\"results\":[]}', {})" in fn_src, (
-        "negative 桩返回形态被改 ⇒ 正常代理对走私 payload 的响应语义丢了"
-    )
+    """负例早退返回值必须是「普通 200 空结果」，不是任何回显形态。"""
+    ok, _early_line, _marker_line, empty_var, msg = _smuggling_world()
+    assert empty_var is not None, msg
+    assert ok, msg
 
 
 # ---------------------------------------------------------------------------
