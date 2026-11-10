@@ -13,12 +13,17 @@
 import re
 import asyncio
 import random
+from html import unescape as _html_unescape
+from urllib.parse import unquote
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import (
     build_attack_url, async_get, obfuscate_payload,
 )
-from vulnclaw.engines.base import BaseEngine, _parse_response, is_server_output
+from vulnclaw.engines.base import (
+    BaseEngine, _parse_response, is_server_output, is_likely_reflection,
+    _payload_fragments, _payload_variants,
+)
 from vulnclaw.core.shadow_predicate import (
     RECORD_DIVERGENCE, attribute, run_shadow, shadow_enabled,
 )
@@ -336,7 +341,7 @@ class XSSEngine(BaseEngine):
                     result['engine_confidence'] = '极高'
                 return result
 
-            if self._has_js_execution(attack_text):
+            if self._has_js_execution(attack_text, payload):
                 return {
                     'url': url,
                     'parameter': param,
@@ -345,7 +350,7 @@ class XSSEngine(BaseEngine):
                     'severity': 'Medium',
                     'engine_confidence': '中',
                     'confidence': 'medium',
-                    'evidence': f"检测到JS执行特征: {self._extract_js_evidence(attack_text)}",
+                    'evidence': f"检测到JS执行特征: {self._extract_js_evidence(attack_text, payload)}",
                 }
 
             has_diff, diff_ratio = self.has_response_diff(
@@ -451,8 +456,13 @@ class XSSEngine(BaseEngine):
                 return True
 
             return False
-        except Exception:  # noqa: BLE001
-            return True
+        except Exception as _ref_err:  # noqa: BLE001
+            # 2026-11-09：反射探针异常 fail-closed。
+            # 旧实现 return True 把"没观测到反射"当成"反射已证明"，是恒真放大器：
+            # 任何网络抖动 / 解析器异常都会让整条 XSS 链凭空跑起来。
+            # 真反射必须靠上面的 test_payload 在真实响应字节里命中来证明。
+            self.log_debug(f"反射探针异常，按未反射处理: {_ref_err}")
+            return False
 
     def _locate_reflection_context(self, text: str, payload: str) -> str:
         """定位 payload 反射点的 HTML 上下文（P2-②，2026-09-15）。
@@ -492,9 +502,13 @@ class XSSEngine(BaseEngine):
             return "body"
 
     def _is_xss_reflected(self, text: str, payload: str) -> bool:
-        """三层判定（2026-09-15 重构为"结构反射 → 上下文可达性 → 收紧残面"）：
+        """payload 锚定的结构反射判定（2026-11-08 收紧"反射即命中"）。
 
-        层 1：payload 结构必须真的回显（原样 / 前缀 / 核心片段 / 实体编码变体）。
+        层 1：payload 必须以**未被转义破坏**的形态回显。HTML 实体转义
+              （&lt; &gt; &quot; &#39; &#x3c;）、JSON 反斜杠-u 转义、
+              URL 编码回显 ⇒ 结构已被破坏，**不算**结构反射命中
+              （testaspnet 实扫 70 条 finding 中 18 条 XSS 族假阳性即此因：
+               目标把 payload 转义后回显，扫描器仍按"反射即命中"报出）。
         层 2：反射点上下文决定可执行性 —— 注释内永不执行；script 文本区内
               只有能逃出当前 JS 语法的 payload（</script> 闭合型、;alert(1)//
               语句型）才有效，HTML 标签型在字符串内是死 payload。
@@ -509,24 +523,20 @@ class XSSEngine(BaseEngine):
 
         text_lower = text.lower()
 
-        # ---- 层 1：结构反射确认 ----
-        head = payload[:32]
-        if not (head and head in text):
-            core_variants = [
-                clean_payload,
-                clean_payload.replace(' ', '%20'),
-                payload.replace('<', '&lt;').replace('>', '&gt;'),
-                payload.replace('"', '&quot;').replace("'", '&#39;'),
-            ]
-            if not any(v and v in text for v in core_variants):
-                # ---- 层 3：无结构反射，仅认"事件处理器=形态" ----
-                # 2026-11-04：判定体抽成 `_layer3_handler_hit`（**逐字搬运**，
-                # 行为零变更），再用影子判据观察「如果要求事件处理器必须落在
-                # 标签内的属性位，会少掉哪些命中」。生产的返回值仍是 hit，
-                # 影子结果只落归因、不参与返回（见 core/shadow_predicate.py）。
-                hit = self._layer3_handler_hit(text_lower, payload)
-                self._shadow_layer3(text, payload, hit)
-                return hit
+        # ---- 层 1：结构反射确认（payload 锚定；转义/编码回显不算命中）----
+        state = self._payload_echo_state(text, payload)
+        if state == 'neutralized':
+            # 反射发生了，但结构已被转义/编码破坏 ⇒ 明确不命中（也不落到层 3）
+            return False
+        if state != 'structural':
+            # ---- 层 3：无结构反射，仅认"事件处理器=形态" ----
+            # 2026-11-04：判定体抽成 `_layer3_handler_hit`（**逐字搬运**，
+            # 行为零变更），再用影子判据观察「如果要求事件处理器必须落在
+            # 标签内的属性位，会少掉哪些命中」。生产的返回值仍是 hit，
+            # 影子结果只落归因、不参与返回（见 core/shadow_predicate.py）。
+            hit = self._layer3_handler_hit(text_lower, payload)
+            self._shadow_layer3(text, payload, hit)
+            return hit
 
         # ---- 层 2：上下文可达性（P2-②）----
         ctx = self._locate_reflection_context(text, payload)
@@ -540,6 +550,114 @@ class XSSEngine(BaseEngine):
             return False  # HTML 标签型落在 script 字符串内 = 死 payload
         return True
 
+    # ---- payload 锚定的辅助（2026-11-08）----
+    _JSON_UNESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+    _GENERIC_EVIDENCE_TOKENS = (
+        'alert', 'script', 'onerror', 'onload', 'onmouseover', 'onfocus',
+        'ontoggle', 'onstart', 'prompt', 'confirm', 'eval', 'function',
+        'document', 'innerhtml', 'outerhtml', 'javascript', 'vbscript',
+        'atob', 'btoa', 'constructor', 'settimeout', 'setinterval',
+        'fetch', 'cookie',
+    )
+
+    _HANDLER_TOKENS = (
+        'onerror=', 'onload=', 'onmouseover=', 'onfocus=', 'ontoggle=',
+    )
+
+    _JS_EXEC_TOKENS = (
+        'alert(', 'confirm(', 'prompt(', 'eval(', 'document.write',
+        'document.cookie', 'constructor.constructor', 'settimeout(',
+        'setinterval(', 'atob(', 'btoa(', 'fetch(', '<script', '</script',
+        'onerror=', 'onload=', 'onclick=', 'onmouseover=', 'onfocus=',
+        'ontoggle=', 'onstart=', 'javascript:', 'vbscript:',
+        'data:text/html', '.innerhtml=', '.outerhtml=', 'window.location',
+    )
+
+    @staticmethod
+    def _decode_payload_intent(payload: str) -> str:
+        """payload 的"危险意图"形态：percent / HTML 实体解码后的形态。
+
+        payload 自身就是编码形态时（%3Cscript%3E… / &lt;script&gt;…），目标
+        原样回显浏览器并不会执行 —— 只有解码后的形态才代表可执行结构。
+        """
+        raw = str(payload or "")
+        if not raw:
+            return ""
+        intent = raw
+        if '%' in intent:
+            try:
+                unq = unquote(intent)
+            except Exception:  # noqa: BLE001
+                unq = intent
+            if unq != intent and any(c in unq for c in '<>"\'='):
+                intent = unq
+        if '&' in intent:
+            try:
+                unesc = _html_unescape(intent)
+            except Exception:  # noqa: BLE001
+                unesc = intent
+            if unesc != intent and any(c in unesc for c in '<>"\'='):
+                intent = unesc
+        return intent
+
+    @staticmethod
+    def _payload_core(intent: str) -> str:
+        """意图形态里的"结构核心"：第一个 '<' 到最后一个 '>' 之间的片段。
+
+        前缀闭合符（' / "）只是打断属性的辅助，真正的可执行结构是标签本身；
+        反射判定与证据都以核心为准，避免"只逃了引号就算命中"。
+        """
+        s = str(intent or "")
+        i = s.find('<')
+        j = s.rfind('>')
+        if i >= 0 and j > i:
+            return s[i:j + 1]
+        return ""
+
+    @classmethod
+    def _decoded_text_forms(cls, text: str) -> List[str]:
+        """响应文本的解码形态集合（HTML 实体 / JSON 反斜杠-u / URL percent）。"""
+        body = str(text or "")
+        forms: List[str] = []
+        candidates = [
+            body,
+            _html_unescape(body),
+            cls._JSON_UNESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), body),
+            unquote(body),
+            _html_unescape(unquote(body)),
+            unquote(_html_unescape(body)),
+        ]
+        for form in candidates:
+            if form and form not in forms:
+                forms.append(form)
+        return forms
+
+    def _payload_echo_state(self, text: str, payload: str) -> str:
+        """payload 在响应里的回显形态：'structural' | 'neutralized' | 'none'。
+
+        - structural : 意图形态（或结构核心）以**未转义**的原文出现 ⇒ 可执行；
+        - neutralized: 只在转义/编码形态里出现（HTML 实体 / JSON 反斜杠-u /
+          percent 编码）⇒ 结构已被破坏，**不**构成反射型命中（假阳性主因）；
+        - none       : 完全没有回显（走层 3 的事件处理器形态兜底）。
+        """
+        body = str(text or "")
+        intent = self._decode_payload_intent(payload)
+        core = self._payload_core(intent)
+        probe = core or intent
+        if not probe:
+            return 'none'
+        probe_l = probe.lower()
+        intent_l = intent.lower()
+        if probe_l in body.lower():
+            return 'structural'
+        for form in self._decoded_text_forms(body):
+            form_l = form.lower()
+            if probe_l in form_l:
+                return 'neutralized'
+            if intent_l and intent_l in form_l:
+                return 'neutralized'
+        return 'none'
     def _layer3_handler_hit(self, text_lower: str, payload: str) -> bool:
         """层 3 判定体：payload 未回显时，仅认"事件处理器=形态"。
 
@@ -586,52 +704,111 @@ class XSSEngine(BaseEngine):
             return
 
     def _extract_reflected_evidence(self, text: str, payload: str) -> str:
+        """证据必须定位到**本次 payload**（或其变体片段）——裸词不算证据。
+
+        旧行为：响应里出现 alert / script / onerror 等通用词就截一段当证据
+        （响应里有 script 但没有本次 payload 也照样当证据）。
+        新行为：① payload 原文 / 解码意图 / 结构核心；② payload 自带的事件
+        处理器形态；③ 片段级回显（用共享工具确认确实回显了 payload）——三者
+        都定位不到就明说"未定位到"，绝不拿裸词凑证据。
+        """
         ctx = self._locate_reflection_context(text, payload)
         prefix = f"[context={ctx}] "
-        for part in ['alert', 'script', 'onerror', 'onload', 'onmouseover', 'prompt', 'confirm']:
-            if part in text:
-                idx = text.find(part)
-                if idx != -1:
-                    start = max(0, idx - 30)
-                    end = min(len(text), idx + 60)
-                    return prefix + text[start:end]
+        body = str(text or "")
+        body_l = body.lower()
 
-        for encoded in [payload, payload.replace('<', '&lt;')]:
-            if encoded in text:
-                idx = text.find(encoded)
-                if idx != -1:
-                    start = max(0, idx - 20)
-                    end = min(len(text), idx + len(encoded) + 20)
-                    return prefix + text[start:end]
+        intent = self._decode_payload_intent(payload)
+        core = self._payload_core(intent)
+        forms: List[str] = []
+        for form in [payload, intent, core] + list(_payload_variants(payload)):
+            f = str(form or "")
+            if len(f) >= 3 and f not in forms:
+                forms.append(f)
+        for form in forms:
+            idx = body_l.find(form.lower())
+            if idx >= 0:
+                return prefix + self._evidence_snippet(body, idx, len(form))
 
-        return prefix + "检测到 XSS 反射特征"
+        # payload 自带的事件处理器形态（层 3 同源）
+        payload_lower = str(payload or "").lower()
+        for word in ('onerror', 'onload', 'onmouseover', 'onfocus', 'ontoggle'):
+            if word in payload_lower:
+                idx = body_l.find(word + '=')
+                if idx >= 0:
+                    return prefix + self._evidence_snippet(body, idx, len(word) + 1)
 
-    def _has_js_execution(self, text: str) -> bool:
-        js_patterns = [
-            r'alert\s*\(', r'confirm\s*\(', r'prompt\s*\(',
-            r'console\.log', r'document\.write',
-            r'eval\s*\(', r'Function\s*\(', r'setTimeout\s*\(',
-            r'setInterval\s*\(', r'<script>', r'</script>',
-            r'onerror\s*=', r'onload\s*=', r'onclick\s*=',
-            r'onmouseover\s*=', r'onfocus\s*=',
-            r'javascript:', r'vbscript:',
-            r'constructor\.constructor',
-            r'\.innerHTML\s*=', r'\.outerHTML\s*=',
-            r'atob\s*\(', r'btoa\s*\(',
-        ]
-        return any(re.search(pattern, text, re.I) for pattern in js_patterns)
+        # 片段级回显：共享工具确认"确实回显了 payload"，再取最长的非通用片段
+        if is_likely_reflection(body, payload):
+            best = ""
+            for frag in _payload_fragments(payload, 6):
+                fl = str(frag or "").lower()
+                if fl in body_l and fl not in self._GENERIC_EVIDENCE_TOKENS and len(fl) > len(best):
+                    best = fl
+            if best:
+                idx = body_l.find(best)
+                return prefix + self._evidence_snippet(body, idx, len(best))
 
-    def _extract_js_evidence(self, text: str) -> str:
-        patterns = ['alert', 'confirm', 'prompt', 'eval', 'Function', 'document.write', 'innerHTML']
+        return prefix + "未在响应中定位到本次payload片段"
+
+    @staticmethod
+    def _evidence_snippet(text: str, idx: int, length: int, pad: int = 20) -> str:
+        """证据片段：命中位置前后各取一点上下文。"""
+        start = max(0, idx - pad)
+        end = min(len(text), idx + length + pad)
+        return text[start:end]
+    def _has_js_execution(self, text: str, payload: str = "") -> bool:
+        """JS 执行特征必须与**本次 payload** 锚定。
+
+        旧行为：对任意响应里的通用词（onerror= / javascript: / <script> …）
+        直接判 True —— 目标页面模板自带这些词时，每个参数都会报一条 JS 执行。
+        新行为：① payload 必须以未被转义破坏的形态回显；② 回显里必须出现
+        **本次 payload 自带**的可执行结构（token 来自 payload，不是通用词表）。
+        """
+        payload = str(payload or "")
+        if not payload:
+            return False
+        body_l = str(text or "").lower()
+        payload_l = payload.lower()
+        state = self._payload_echo_state(text, payload)
+        if state == 'neutralized':
+            # 结构已被转义/编码破坏 ⇒ 响应里没有"可执行"的回显结构
+            return False
+        if state == 'structural':
+            # payload 整体回显：要求**本次 payload 自带**的可执行结构同时出现
+            # 在 payload 与响应里（不是响应里的任意通用词）
+            for token in self._JS_EXEC_TOKENS:
+                if token in payload_l and token in body_l:
+                    return True
+            return False
+        # state == 'none'：payload 未整体回显，但事件处理器形态可能被单独回显
+        # （与层 3 同源）。要求响应里是**未转义**的属性原文形态
+        # （onerror&#x3d; 不算）。
+        for token in self._HANDLER_TOKENS:
+            if token in payload_l and token in body_l:
+                return True
+        return False
+    def _extract_js_evidence(self, text: str, payload: str = "") -> str:
+        """JS 执行证据片段：优先取 payload 回显附近，其次通用词兜底。"""
+        body = str(text or "")
+        body_l = body.lower()
+        if payload:
+            intent = self._decode_payload_intent(payload)
+            core = self._payload_core(intent)
+            for form in (payload, intent, core):
+                f = str(form or "")
+                if len(f) >= 3:
+                    idx = body_l.find(f.lower())
+                    if idx >= 0:
+                        return self._evidence_snippet(body, idx, len(f))
+        patterns = ['alert', 'confirm', 'prompt', 'eval', 'function', 'document.write', 'innerhtml']
         for p in patterns:
-            if p in text.lower():
-                idx = text.lower().find(p)
+            if p in body_l:
+                idx = body_l.find(p)
                 if idx != -1:
                     start = max(0, idx - 20)
-                    end = min(len(text), idx + 50)
-                    return text[start:end]
+                    end = min(len(body), idx + 50)
+                    return body[start:end]
         return "检测到JS执行特征"
-
     async def _maybe_dom_xss(self, url: str, param: str, normal_resp) -> Optional[Dict]:
         url = str(url or "").strip()
         """DOM 型 XSS 的**静态特征**探测（接线，2026-09-17）。
@@ -663,7 +840,7 @@ class XSSEngine(BaseEngine):
                 return None
             try:
                 _ct = str((normal_resp[2] or {}).get("Content-Type", "") or "")
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - XSS 探测容错：单请求异常跳过该 payload，不中断判据
                 _ct = ""
             _html = str(normal_resp[1] or "")
             if _ct and "html" not in _ct.lower():
@@ -674,7 +851,7 @@ class XSSEngine(BaseEngine):
             if len(_html) < 200 and not _looks_like_html_document(_html):
                 return None          # 太短且非完整 HTML 文档，不做 DOM 分析
             hits = await self.detect_dom_xss(url, _html, None)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - XSS 探测容错：单请求异常跳过该 payload，不中断判据
             logger.debug(f"suppressed exception (engine audit): {exc}")
             return None
         if not hits:

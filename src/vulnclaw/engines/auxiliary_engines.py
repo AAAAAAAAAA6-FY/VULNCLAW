@@ -314,6 +314,13 @@ class APIVersionDiffEngine(BaseEngine):
                     resp = await async_get(test_url, session=session, timeout=5)
                     status, text = self._parse_response(resp)
                     if status == 200 and len(text) > 50:
+                        # SPA / 通配路由兜底页：对任意猜测路径都回 200 + 同一份 HTML，
+                        # 不能据此判定「旧版本 API 仍可访问」(真扫误报根因)。
+                        # catch_all 内部 fail-open：取不到基线 / 基线非 HTML / 状态不同
+                        # 一律返回 False，JSON API 与真实版本端点不受抑制。
+                        from vulnclaw.core.catch_all import is_catch_all
+                        if await is_catch_all(test_url, status=status, body=text, session=session):
+                            continue
                         findings.append({
                             'url': test_url,
                             'type': f'API版本差异-v{v}可访问',
@@ -435,17 +442,13 @@ class HTTP2WebSocketEngine(BaseEngine):
                         'method': 'websocket_accept_mismatch',
                     })
 
+                # 2026-11-09（70 条报告·恒真放大器）：普通 HTTP 200（SPA fallback /
+                # 软 404 / 登录页）既不是 101 握手、也没有 Upgrade/Sec-WebSocket-Accept，
+                # 不足以证明「WebSocket 端点未授权」。旧判据 len(body)>50 对任意非空
+                # 200 页面恒真 ⇒ /ws 返回首页即报 High。未授权与否交由下面真实
+                # ws_connect 段（CSWSH）证明，握手层只记诊断日志不产该 finding。
                 if resp.status == 200:
-                    body = await resp.text()
-                    if len(body) > 50:
-                        findings.append({
-                            'url': ws_url,
-                            'type': 'WebSocket 未授权访问',
-                            'severity': 'High',
-                            'engine_confidence': '高',
-                            'evidence': 'WebSocket 端点无需认证即可访问',
-                            'method': 'websocket_unauth',
-                        })
+                    logger.debug("WS probe got plain HTTP 200 (no upgrade) - not an unauth proof")
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
 

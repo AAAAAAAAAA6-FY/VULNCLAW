@@ -88,14 +88,66 @@ class FileUploadEngine(BaseEngine):
         ("shell.php%00.jpg", "<?php echo 'test'; ?>", "空字节绕过", "image/jpeg"),
     ]
 
-    # ===== 上传成功标志 =====
+    # ===== 上传成功标志（2026-11-08 收紧：只认**特异**短语）=====
+    # 旧口径是"任意子串命中裸词"（ok / saved / created / success / uploaded）：
+    #   · 'ok' 会命中 book / took / look，'saved' 会命中 unsaved，
+    #     'created' 会命中 recreated ⇒ 成功判定近乎恒真；
+    #   · 旧 test_upload 判成功时**完全不看 status_code** ⇒ 4xx/5xx 错误页
+    #     里出现这些词也报 High『文件上传漏洞』（误报放大器）。
+    # 现口径：裸 'ok' / 'saved' / 'created' / 'success' **一律不算成功标志**，
+    # 只认自带上传语义（upload / file / 上传 / 文件）的特异短语，
+    # 或 'upload' 与 'success' 的邻近共现（见 _match_success_indicator）。
     SUCCESS_INDICATORS = [
-        "uploaded", "success", "upload success", "uploaded successfully",
-        "file saved", "saved", "file created", "created",
-        "upload ok", "ok", "successfully", "completed",
-        "文件上传成功", "上传成功", "上传完成",
-        "存储成功", "保存成功",
+        # 英文特异短语
+        "uploaded successfully", "successfully uploaded", "upload success",
+        "upload successful", "upload succeeded", "upload completed",
+        "upload finished", "upload ok", "uploaded ok", "upload received",
+        "file uploaded", "file saved", "file created", "file stored",
+        "file was saved", "file was created", "image uploaded",
+        # 中文特异短语
+        "上传成功", "上传完成", "上传完毕", "上传已成功", "文件上传成功",
+        "文件保存成功", "存储成功", "保存成功", "写入成功",
     ]
+
+    #: 'upload' 与 'success'（或 '上传' 与 '成功'）的邻近共现窗口（字符）
+    _SUCCESS_PROXIMITY_WINDOW = 40
+
+    #: 非 2xx 响应的留痕类型前缀（每个端点只留一条 Info）
+    _FAILURE_TRACE_TYPE = "文件上传-异常响应"
+
+    # ===== 服务端错误指纹（异常响应的**特异**证据）=====
+    # 旧口径用 'error' / 'denied' / 'permission' / 'php' / 'script' / 'execute' /
+    # 'syntax' / 'exception' 这类通用词做子串匹配 ⇒ 几乎任何错误页都命中。
+    # 现只认语言/框架级指纹（fatal error、栈回溯、SQLSTATE、框架异常……）。
+    ERROR_SIGNATURES = [
+        (r'(?i)fatal\s+error\s*:', '运行时 fatal error'),
+        (r'(?i)uncaught\s+exception', '未捕获异常'),
+        (r'(?i)\bphp\s+(?:warning|fatal\s+error|parse\s+error|notice)\b', 'PHP 运行时告警'),
+        (r'(?i)warning\s*:\s*(?:include|require|fopen|file_get_contents|unlink|move_uploaded_file)\b',
+         'PHP 文件操作告警'),
+        (r'(?i)move_uploaded_file\(\)', 'PHP 上传处理函数告警'),
+        (r'(?i)traceback\s*\(most recent call last\)', 'Python 栈回溯'),
+        (r'(?i)java\.lang\.\w*(?:exception|error)', 'Java 异常'),
+        (r'(?i)org\.apache\.(?:commons|struts|catalina|jasper)', 'Java 框架异常'),
+        (r'(?i)sqlstate\[\w+\]', '数据库错误'),
+        (r'(?i)ora-\d{5}', 'Oracle 错误'),
+        (r'(?i)microsoft ole db provider', '数据库驱动错误'),
+        (r'(?i)django\.core\.exceptions', 'Django 异常'),
+        (r'(?i)werkzeug\.exceptions', 'Werkzeug 异常'),
+        (r'(?i)\bnginx\s+\d+\.\d+\.\d+\s+\d+\s+\[error\]', 'nginx 错误日志'),
+        (r'(?i)\[error\]\s+\d+#\d+:.*\b(?:php|script|upstream)\b', 'Web 服务器错误日志'),
+    ]
+
+    # ===== 成功标志识别的补充规则（2026-11-08）=====
+    #: 'success' 家族词（单词边界 ⇒ 不命中 unsuccessful / successly）
+    _SUCCESS_WORD_RE = re.compile(r'(?i)\b(?:success|successful|successfully)\b|成功')
+    #: 'upload' 家族词
+    _UPLOAD_WORD_RE = re.compile(r'(?i)\b(?:upload|uploaded|uploading)\b|上传')
+    #: 否定语境（命中即不算成功标志，如 not / failed / 失败）
+    _NEGATION_RE = re.compile(
+        r'(?i)(?:\b(?:not|failed|failure|unsuccessful|denied|cannot|unable|invalid)\b'
+        r'|失败|未成功|不成功|拒绝)'
+    )
 
     # ===== 路径泄露模式 =====
     PATH_PATTERNS = [
@@ -347,10 +399,17 @@ class FileUploadEngine(BaseEngine):
                     status = resp.status
                     text = await resp.text()
 
-                # ===== 检测上传成功 =====
-                if self._is_upload_success(text):
-                    # 提取可能返回的文件路径
-                    filepath = self._extract_filepath(text)
+                # ===== 检测上传成功（2026-11-08 收紧判据）=====
+                # 三条件缺一不可：
+                #   (a) HTTP 状态 2xx；
+                #   (b) 命中**特异**成功标志（裸 ok/saved/created/success 不算）；
+                #   (c) 响应回显了本次上传的 filename 或提取到的 filepath。
+                # 旧逻辑只看「文本里有没有裸词」，完全不看 status_code ⇒
+                # 任何 4xx/5xx 错误页只要出现 ok/saved/created 就报 High。
+                ok, indicator, filepath = self._assess_upload_success(
+                    status, text, filename
+                )
+                if ok:
                     finding = {
                         'url': upload_url,
                         'parameter': pname,
@@ -359,7 +418,12 @@ class FileUploadEngine(BaseEngine):
                         'type': f'文件上传漏洞({description})',
                         'severity': 'High',
                         'engine_confidence': '高',
-                        'evidence': f'文件 {filename} 被接受，响应包含成功标志',
+                        'evidence': (
+                            f'文件 {filename} 被接受（HTTP {status}），'
+                            f'响应命中上传成功标志「{indicator}」'
+                            + (f'，并回显存储路径 {filepath}' if filepath
+                               else f'，并回显文件名 {filename}')
+                        ),
                         'filepath': filepath,
                         'status': status,
                         'recommendation': '限制文件类型，执行内容验证'
@@ -374,7 +438,7 @@ class FileUploadEngine(BaseEngine):
                         finding['type'] = f'文件上传-可访问/可执行({description})'
                         finding['evidence'] = (
                             f'{finding["evidence"]}；上传后访问 {access["url"]} '
-                            f'返回 HTTP {access["status"]}'
+                            f' 返回 HTTP {access["status"]}'
                             + ('，且文件内容被原样返回（可直接访问/被解析执行）'
                                if access.get('echoed') else '（文件可公开访问）')
                         )
@@ -382,9 +446,52 @@ class FileUploadEngine(BaseEngine):
                             '将上传目录与 Web 目录隔离并禁用其脚本执行权限，'
                             '校验文件内容类型、随机重命名存储，禁止直接返回可访问路径'
                         )
+                        # 2026-11-05 攻击链 C 路：把上传回执写回 finding，键名与
+                        # phases_executor._chain_upload（:2111-2112）读取的完全一致。
+                        # 只有 access 非 None（即 assess_upload_artifact 判 PROVEN、
+                        # 取回内容 == 本次上传内容）时才走到这里；取回的是表单页/
+                        # 软 404 ⇒ _verify_uploaded_access 返回 None ⇒ 绝不写这三键、
+                        # 绝不声称产物可访问。此前恒缺 ⇒ 链判据第 1/2 层永不可达。
+                        finding['upload_artifact_locator'] = access['locator']
+                        finding['upload_content_hash'] = access['content_hash']
+                        finding['upload_claim_id'] = access.get('claim_id', '')
                     return finding
 
-                # ===== 检测路径泄露 =====
+                # ===== 非 2xx：只允许 Info 留痕，且必须写明 status =====
+                # 2026-11-08：异常响应分支由「通用词（error/denied/php/…）命中」
+                # 改为「语言/框架级错误指纹命中」，并把 severity 降到 Info ——
+                # 非 2xx 一律不得产出任何『文件上传漏洞』High finding；
+                # 非 2xx 的其它留痕也只允许 Info（路径泄露分支因此只对 2xx 生效）。
+                # ===== 非 2xx：只允许 Info 留痕，且必须写明 status =====
+                # 2026-11-08：异常响应分支由「通用词（error/denied/php/…）命中」
+                # 改为「语言/框架级错误指纹命中」，并把 severity 降到 Info ——
+                # 非 2xx 一律不得产出任何『文件上传漏洞』High finding；
+                # 非 2xx 的其它留痕也只允许 Info（路径泄露分支因此只对 2xx 生效）。
+                # 2026-11-08（第二轮）：异常响应只能算「疑似」—— 通用错误词 +
+                # 长响应体本身不构成漏洞证据 ⇒ 固定 Info + needs_manual 交人工复核。
+                if not (200 <= self._status_int(status) < 300):
+                    signature = self._match_error_signature(text)
+                    if signature:
+                        return {
+                            'url': upload_url,
+                            'parameter': pname,
+                            'filename': filename,
+                            'file_type': description,
+                            'type': f'{self._FAILURE_TRACE_TYPE}({description})',
+                            'severity': 'Info',
+                            'engine_confidence': '信息',
+                            'needs_manual': True,
+                            'evidence': (
+                                f'HTTP {status}：疑似异常响应，上传未被接受'
+                                f'（{signature}）；响应片段：{text[:200]}'
+                            ),
+                            'status': status,
+                            'recommendation': '检查服务器错误日志并人工复核该响应'
+                        }
+                    # 无特异错误指纹 ⇒ fail-closed，不留痕。
+                    return None
+
+                # ===== 检测路径泄露（仅 2xx）=====
                 path = self._extract_filepath(text)
                 if path:
                     return {
@@ -400,23 +507,6 @@ class FileUploadEngine(BaseEngine):
                         'status': status,
                         'recommendation': '不要在响应中返回文件路径'
                     }
-
-                # ===== 检测异常响应 =====
-                if status in (500, 400, 403) and len(text) > 100:
-                    error_keywords = ['php', 'script', 'execute', 'permission', 'denied', 'syntax', 'error', 'exception']
-                    if any(kw in text.lower() for kw in error_keywords):
-                        return {
-                            'url': upload_url,
-                            'parameter': pname,
-                            'filename': filename,
-                            'file_type': description,
-                            'type': f'文件上传-异常响应({description})',
-                            'severity': 'Medium',
-                            'engine_confidence': '中',
-                            'evidence': f'服务器返回错误: {text[:200]}',
-                            'status': status,
-                            'recommendation': '检查服务器错误日志'
-                        }
 
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"文件上传测试异常 {filename}: {e}")
@@ -497,16 +587,154 @@ class FileUploadEngine(BaseEngine):
                     "status": status,
                     "echoed": True,
                     "claim_id": str(verdict.get("claim_id") or ""),
+                    # 2026-11-05 攻击链 C 路：把本次上传的**回执**（产物定位 + 内容
+                    # 哈希）一并返回给调用点，供其写回 finding。此前只回 url/status/
+                    # echoed/claim_id ⇒ test_upload 无从写回 ⇒ phases_executor
+                    # ._chain_upload（:2111-2112 读 upload_artifact_locator /
+                    # upload_content_hash）恒拿到 None ⇒ 第 1/2 层判据在生产路径
+                    # 上永远不可达。只有 PROVEN（取回内容 == 本次上传内容）才走到
+                    # 这里；哈希口径与 chain_proof._sha256_text 完全一致
+                    # （str + utf-8/replace）。
+                    "content_hash": expect_hash,
+                    "locator": url,
                 }
         return None
 
     def _is_upload_success(self, text: str) -> bool:
-        """检测上传是否成功"""
-        text_lower = text.lower()
+        """检测上传是否成功（2026-11-08 收紧：只认**特异**成功标志）。
+
+        旧口径对 SUCCESS_INDICATORS 做裸词子串匹配（ok / saved / created /
+        success / uploaded）：'ok' 会命中 book / took / look，'saved' 会命中
+        unsaved ⇒ 成功判定近乎恒真。现口径只认自带上传语义的短语
+        （见 SUCCESS_INDICATORS）或 upload↔success 邻近共现。
+
+        注意：本方法**不**看 HTTP 状态码。是否判『文件上传漏洞』High 必须
+        走 _assess_upload_success()（状态 2xx + 特异标志 + 文件名/路径回显）。
+        """
+        return self._match_success_indicator(text) is not None
+
+    def _status_int(self, status) -> int:
+        """把各种形态的 HTTP 状态归一成 int（解析不了按 0 ⇒ 不算 2xx）。"""
+        if status is None or isinstance(status, bool):
+            return 0
+        if isinstance(status, int):
+            return status
+        raw = getattr(status, "status", None)
+        if raw is not None and not callable(raw):
+            status = raw
+        try:
+            return int(str(status).strip())
+        except (TypeError, ValueError):
+            return 0
+
+    def _match_success_indicator(self, text: str) -> Optional[str]:
+        """返回命中的**特异**上传成功标志；命中不到返回 None。
+
+        两条路：
+          1) SUCCESS_INDICATORS 里的特异短语（uploaded successfully /
+             file saved / 上传成功 …），且上下文没有否定词（not / failed / 失败…）；
+          2) 'upload' 与 'success' 在 _SUCCESS_PROXIMITY_WINDOW 字符内共现。
+        裸 'ok' / 'saved' / 'created' / 'success' **不算**成功标志。
+        """
+        text = str(text or "")
+        if not text:
+            return None
+        lower = text.lower()
         for indicator in self.SUCCESS_INDICATORS:
-            if indicator.lower() in text_lower:
-                return True
-        return False
+            needle = indicator.lower()
+            start = 0
+            while True:
+                idx = lower.find(needle, start)
+                if idx < 0:
+                    break
+                if not self._has_negation(text, idx):
+                    return indicator
+                start = idx + len(needle)
+        return self._match_success_proximity(text)
+
+    def _match_success_proximity(self, text: str) -> Optional[str]:
+        """'upload' 与 'success' 邻近共现（并排除否定语境）。"""
+        window = self._SUCCESS_PROXIMITY_WINDOW
+        uploads = list(self._UPLOAD_WORD_RE.finditer(text))
+        if not uploads:
+            return None
+        for succ in self._SUCCESS_WORD_RE.finditer(text):
+            for up in uploads:
+                if succ.start() - up.end() > window or up.start() - succ.end() > window:
+                    continue
+                seg = text[min(up.start(), succ.start()):max(up.end(), succ.end())]
+                if self._NEGATION_RE.search(seg):
+                    continue
+                lo = max(0, min(up.start(), succ.start()) - 10)
+                hi = min(len(text), max(up.end(), succ.end()) + 10)
+                snippet = " ".join(text[lo:hi].split())
+                return f"upload↔success 共现（{snippet[:120]}）"
+        return None
+
+    #: 子句分隔符（否定词只看同一子句，别把上一句的错误带到下一句）
+    _CLAUSE_SEP_RE = re.compile(r'[\n\r.;!?\u3002\uff1b\uff01\uff1f]')
+
+    def _has_negation(self, text: str, idx: int, window: int = 30) -> bool:
+        """命中位置所在的**同一子句**里有没有否定词（not / failed / 失败 …）。
+
+        只看命中点之前的一小段，且截到最近的子句分隔符为止 —— 否则
+        "Invalid token. Upload successful" 会被上一句的 invalid 误杀。
+        """
+        seg = text[max(0, idx - window):idx]
+        seps = list(self._CLAUSE_SEP_RE.finditer(seg))
+        if seps:
+            seg = seg[seps[-1].end():]
+        return bool(self._NEGATION_RE.search(seg))
+
+    def _echoes_upload_artifact(self, text: str, filename: str) -> bool:
+        """响应里是否回显了本次上传的文件名。"""
+        name = str(filename or "").strip()
+        if not name:
+            return False
+        return name.lower() in str(text or "").lower()
+
+    def _match_error_signature(self, text: str) -> Optional[str]:
+        """非 2xx 响应的**特异**错误指纹（语言/框架级）；命中不到返回 None。
+
+        旧口径用 'error' / 'denied' / 'php' / 'script' 这类通用词做子串
+        匹配，几乎任何错误页都命中 ⇒ 只剩噪音。现只认 ERROR_SIGNATURES。
+        """
+        text = str(text or "")
+        if not text:
+            return None
+        for pattern, label in self.ERROR_SIGNATURES:
+            if re.search(pattern, text):
+                return label
+        return None
+
+    def _assess_upload_success(
+        self,
+        status,
+        text: str,
+        filename: str = "",
+    ) -> Tuple[bool, str, Optional[str]]:
+        """上传成功三条件判定（2026-11-08）。
+
+        返回 (ok, indicator, filepath)：
+          (a) HTTP 状态必须 200 <= status < 300；
+          (b) 文本必须命中**特异**成功标志（裸 ok/saved/created/success 不算）；
+          (c) 响应必须回显本次上传的 filename，或能提取到 filepath。
+        三者缺一 ⇒ ok=False。非 2xx 更不得产出任何『文件上传漏洞』High。
+        """
+        text = str(text or "")
+        status_code = self._status_int(status)
+        if not (200 <= status_code < 300):
+            return False, "", None
+        indicator = self._match_success_indicator(text)
+        if not indicator:
+            return False, "", None
+        filepath = self._extract_filepath(text)
+        if filepath:
+            return True, indicator, filepath
+        if self._echoes_upload_artifact(text, filename):
+            return True, indicator, None
+        return False, indicator, None
+
 
     def _extract_filepath(self, text: str) -> Optional[str]:
         """从响应中提取文件路径"""
@@ -709,17 +937,30 @@ class FileUploadEngine(BaseEngine):
                     status = resp.status
                     text = await resp.text()
 
-                if status < 400 and self._is_upload_success(text):
+                # 2026-11-08 收紧：与主上传判据同口径 ——
+                # 2xx + 特异成功标志 + 回显本次文件名/提取到路径，缺一不算成功。
+                ok, _indicator, _filepath = self._assess_upload_success(
+                    status, text, filename
+                )
+                if ok:
                     success_count += 1
 
             if success_count > 1:
+                # 2026-11-08：竞争条件与主上传判据同口径收紧 —— 并发多次返回 2xx
+                # 本身不是漏洞证据（可能是幂等写入）⇒ 只留 Info + needs_manual，
+                # 不得升到 Medium/High。
                 return {
                     'url': upload_url,
                     'parameter': param_name,
                     'type': '文件上传-竞争条件',
-                    'severity': 'Medium',
-                    'evidence': f'并发上传同一文件，成功 {success_count} 次（可能存在竞争条件）',
-                    'recommendation': '使用文件锁或唯一文件名'
+                    'severity': 'Info',
+                    'engine_confidence': '疑似',
+                    'needs_manual': True,
+                    'evidence': (
+                        f'并发上传同一文件，{success_count} 次响应均判定上传成功'
+                        '（疑似竞争条件，需人工复核）'
+                    ),
+                    'recommendation': '使用文件锁或唯一文件名，并人工复核并发写入结果'
                 }
         except Exception:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
@@ -820,9 +1061,31 @@ class FileUploadEngine(BaseEngine):
                 if result:
                     findings.append(result)
 
+        # 每个端点只留一条『文件上传-异常响应』Info 留痕：
+        # 非 2xx 时 15 个测试文件 + 21 个绕过组合会重复命中同一条错误指纹 ⇒ 噪音放大。
+        findings = self._dedupe_failure_traces(findings)
+
         findings = self._collapse_access_findings(findings)
         logger.info(f"✅ 文件上传扫描完成，发现 {len(findings)} 个问题")
         return findings
+
+    def _dedupe_failure_traces(self, findings: List[Dict]) -> List[Dict]:
+        """同一个端点只保留一条『文件上传-异常响应』Info 留痕。
+
+        非 2xx 时 scan() 会用 15 个测试文件 + 多个绕过组合反复打同一个端点，
+        每次都可能命中同一条错误指纹 ⇒ 同一个端点堆出十几条同型 Info。
+        这里按 url 去重（保留第一条），其余留痕（High/路径泄露/端点发现）一律不动。
+        """
+        seen = set()
+        out = []
+        for f in findings:
+            if str(f.get('type') or '').startswith(self._FAILURE_TRACE_TYPE):
+                key = str(f.get('url') or '')
+                if key in seen:
+                    continue
+                seen.add(key)
+            out.append(f)
+        return out
 
     def _collapse_access_findings(self, findings: List[Dict]) -> List[Dict]:
         """降噪：把同一上传点的"可访问/可执行"逐类型条目聚合为 1 条。
@@ -1086,7 +1349,7 @@ class InfoLeakEngine(BaseEngine):
 
                 if status == 200 and len(text) > 10:
                     if '.git' in _sp:
-                        if 'ref:' in text or 'commit' in text:
+                        if self._looks_like_git_internals(text):
                             findings.append({
                                 'url': test_url,
                                 'type': f'Git 仓库泄露: {_sp}',
@@ -1099,7 +1362,7 @@ class InfoLeakEngine(BaseEngine):
                             continue
 
                     if '.env' in _sp:
-                        if any(kw in text for kw in ['DB_', 'API_', 'SECRET', 'KEY', 'PASSWORD']):
+                        if self._looks_like_env_secrets(text):
                             findings.append({
                                 'url': test_url,
                                 'type': f'环境变量泄露: {_sp}',
@@ -1231,6 +1494,59 @@ class InfoLeakEngine(BaseEngine):
     # ============================================================
     # 辅助方法
     # ============================================================
+
+    # ===== 敏感文件暴露判据（2026-11-08 收紧）=====
+    # 旧口径：.git 分支只要正文出现 'ref:' 或 'commit'、.env 分支只要出现
+    # 'DB_'/'API_'/'SECRET'/'KEY'/'PASSWORD' 之一就判 Critical ⇒ 普通页面里
+    # 一句 "commit message"、一个 "KEY" 表单字段就能伪造出「仓库/密钥泄露」。
+    # 现口径：只认**专有**形态 ——
+    #   .git/config ⇒ '[core]' / '[remote "…"]' 段
+    #   .git/HEAD  ⇒ 'ref: refs/heads/…'
+    #   .git/logs  ⇒ '<sha> commit <sha>' 回移行
+    #   .git/index  ⇒ '<mode> <sha> <stage>\t<path>' 索引行
+    #   .env       ⇒ 凭据型变量赋值（变量名段命中 KEY/SECRET/PASSWORD/TOKEN…）
+    _GIT_INTERNAL_PATTERNS = (
+        re.compile(r'(?mi)^\s*\[core\]\s*$'),
+        re.compile(r'(?mi)^\s*\[remote\s+"[^"]*"\]\s*$'),
+        re.compile(r'(?mi)^\s*ref:\s*refs/(?:heads|tags|remotes)/'),
+        re.compile(r'(?mi)^\s*[0-9a-f]{7,40}\s+commit\s+[0-9a-f]{7,40}'),
+        re.compile(r'(?m)^\d{6}\s+[0-9a-f]{40}\s+\d+\t'),
+        re.compile(r'(?i)unnamed repository; edit this file'),
+    )
+
+    #: 凭据型变量名段（小写比较）—— 命中即视为 .env 里的敏感配置
+    _ENV_CREDENTIAL_NAME_SEGMENTS = frozenset({
+        'key', 'keys', 'apikey', 'secret', 'secrets', 'token', 'tokens',
+        'password', 'passwd', 'pwd', 'credential', 'credentials',
+        'privatekey', 'accesskey', 'sessionkey', 'signingkey',
+        'encryptionkey', 'authtoken', 'passphrase',
+    })
+
+    def _looks_like_git_internals(self, text: str) -> bool:
+        """只认 Git 仓库内部的**专有**形态，不认正文里的泛词 'commit'。"""
+        if not text:
+            return False
+        return any(p.search(text) for p in self._GIT_INTERNAL_PATTERNS)
+
+    def _looks_like_env_secrets(self, text: str) -> bool:
+        """只认 .env 里的**凭据型**变量赋值（KEY=/SECRET=/PASSWORD= …）。
+
+        变量名按 '_' 切段后逐段比对 ⇒ 'monkey=' 这类普通单词不误命中；
+        APP_NAME / APP_ENV / LOG_LEVEL / APP_DEBUG / DB_HOST 等非凭据变量不认。
+        """
+        if not text:
+            return False
+        for line in text.splitlines():
+            m = re.match(r'\s*([A-Za-z_][A-Za-z0-9_]*)\s*=', line)
+            if not m:
+                continue
+            name = m.group(1).lower()
+            if name in self._ENV_CREDENTIAL_NAME_SEGMENTS:
+                return True
+            if any(seg in self._ENV_CREDENTIAL_NAME_SEGMENTS
+                   for seg in name.split('_')):
+                return True
+        return False
 
     def _is_directory_listing(self, text: str) -> bool:
         text_lower = text.lower()

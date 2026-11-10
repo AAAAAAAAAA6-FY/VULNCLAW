@@ -24,6 +24,43 @@ from vulnclaw.core.settings import settings
 from vulnclaw.engines.auth_engines import IDOREngine
 from vulnclaw.engines.base import BaseEngine, enrich_finding
 
+# 单侧未授权证明的「合格私有标记」白名单：只认身份 / 凭据语义标记。
+# SENSITIVE_PATTERNS 里的 password_hash(32-64 hex)、credit_card(16-19 位数字)、
+# internal_ip 属于内容特征而非身份标识 —— 公共页的静态资源 hash、订单号、
+# 配置片段都能命中，单侧（无对照腿）据此判 High 属结构恒真。
+# 双会话差分仍消费完整 _private_markers（有 A/B 对照腿，不构成恒真），
+# 因此收窄只落在单侧证明路径，不碰 diff_oracle 的四个消费者。
+_SINGLE_SIDE_PRIVATE_KEYS = frozenset({
+    "email", "phone", "id_card", "jwt", "aws_key", "uuid",
+})
+# 公开组织联系邮箱：出现在 About / Footer / 客服页属公开信息，不是他人私有数据。
+_SINGLE_SIDE_PUBLIC_EMAIL_LOCAL = frozenset({
+    "support", "info", "contact", "noreply", "no-reply", "donotreply",
+    "help", "sales", "webmaster", "postmaster", "abuse", "privacy",
+    "hello", "team", "feedback", "enquiries", "inquiries", "service",
+    "services", "office", "marketing", "press", "media", "security",
+    "legal", "hr", "jobs", "careers", "billing", "invoice", "orders",
+    "notifications", "notification", "mail", "email",
+})
+
+
+def _single_side_qualified_markers(marks) -> Dict:
+    """收窄单侧证明的私有标记：白名单 + 剔除通用联系邮箱。
+
+    不新造标记表（仍复用 diff_oracle._private_markers 的输出），只做公开性
+    过滤；过滤后为空 ⇒ 调用方 fail-closed 返回 None，公开壳绝不转正。
+    """
+    out: Dict = {}
+    for key, val in (marks or {}).items():
+        if key not in _SINGLE_SIDE_PRIVATE_KEYS:
+            continue
+        if key == "email":
+            local = str(val).lower().rpartition("@")[0]
+            if local in _SINGLE_SIDE_PUBLIC_EMAIL_LOCAL:
+                continue
+        out[key] = val
+    return out
+
 
 class DualSessionOracleEngine(BaseEngine):
     """双会话差分水平越权 oracle v1.0。"""
@@ -78,7 +115,9 @@ class DualSessionOracleEngine(BaseEngine):
         sig = await single_side_probe(endpoint, identities, timeout=10)
         if not sig.get("ok"):
             return None
-        marks = sig.get("b_private")
+        # 单侧证明无 A/B 对照腿 ⇒ 只认身份语义标记，剔掉通用联系邮箱与
+        # 静态资源 hash 这类「公共页也必然出现」的内容特征（结构恒真放大器）。
+        marks = _single_side_qualified_markers(sig.get("b_private"))
         if not marks:
             return None
         anon = bool(getattr(identities, "anon", False))

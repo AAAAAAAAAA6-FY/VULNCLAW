@@ -18,6 +18,7 @@ from vulnclaw.core.utils import (
     build_attack_url, async_get,
 )
 from vulnclaw.engines.base import BaseEngine, is_server_output
+from vulnclaw.engines.base import classify_payload_family, WafBlockTracker
 from typing import Dict, List, Optional, Tuple
 
 
@@ -236,7 +237,14 @@ class LFIEngine(BaseEngine):
         if is_static:
             payloads = payloads[:8]
 
-        for payload, desc in payloads:
+        # 2026-11-09：WAF 阻断按 payload 族跟踪（同族被拦只放弃该族）。
+        _waf_tracker = WafBlockTracker(family_bail=_WAF_BLOCK_BAIL)
+        _payload_families = [classify_payload_family(_p) for _p, _ in payloads]
+
+        for _idx, (payload, desc) in enumerate(payloads):
+            _fam = _payload_families[_idx]
+            if _waf_tracker.exhausted(_fam):
+                continue
             if compliant:
                 await asyncio.sleep(0.3)
 
@@ -270,9 +278,12 @@ class LFIEngine(BaseEngine):
                     )
                     if bypass_result:
                         return bypass_result
-                    # P1-15b：绕过未成功且已被拦 ≥2 次 → 停止该参数后续检测
-                    if self._note_waf_block(url, param) >= _WAF_BLOCK_BAIL:
-                        self.log_debug("WAF 持续阻断且绕过未成功，停止该参数后续检测")
+                    # 2026-11-09：族级 bail —— 同族被拦达阈值只放弃该族；多族被拦才放弃参数。
+                    _action = _waf_tracker.note_block(_fam, _payload_families[_idx + 1:])
+                    if _action == 'skip_family':
+                        self.log_debug(f"WAF 阻断族 {_fam} 已达阈值，仅放弃该族后续 payload")
+                    if _action == 'abandon_param' and not _waf_tracker.protected_pending(_payload_families[_idx + 1:]):
+                        self.log_debug("WAF 按族持续阻断且绕过未成功，停止该参数后续检测")
                         break
                     continue
 
@@ -285,12 +296,15 @@ class LFIEngine(BaseEngine):
                     )
                     if bypass_result:
                         return bypass_result
-                    if self._note_waf_block(url, param) >= _WAF_BLOCK_BAIL:
-                        self.log_debug(f"WAF ({waf_type}) 持续阻断且绕过未成功，停止后续检测")
+                    _action = _waf_tracker.note_block(_fam, _payload_families[_idx + 1:])
+                    if _action == 'skip_family':
+                        self.log_debug(f"WAF 阻断族 {_fam} 已达阈值，仅放弃该族后续 payload")
+                    if _action == 'abandon_param' and not _waf_tracker.protected_pending(_payload_families[_idx + 1:]):
+                        self.log_debug("WAF 按族持续阻断且绕过未成功，停止该参数后续检测")
                         break
                     continue
 
-                if self._is_file_included(attack_text):
+                if self._is_file_included(attack_text, payload):
                     evidence = self._extract_file_evidence(attack_text, payload)
                     verified = self._is_strong_system_evidence(attack_text)
                     _env_base = self._env_config_basename(url)
@@ -360,19 +374,15 @@ class LFIEngine(BaseEngine):
                     (attack_status, self.strip_payload_reflection(attack_text, payload), {}),
                     threshold=0.3
                 )
+                # 2026-11-09（恒真放大器）：原「响应变长 >1.2x 即报 文件包含-疑似
+                # Medium」是纯长度判据 —— 普通回显页/CSP nonce/CSRF token 让响应稍长
+                # 即命中（实测 47.5%），与是否读到文件无关。7 个 fixture 正例无一走此
+                # 分支（全走文件内容/报错/目录列表实锤）。降级为诊断日志，不产疑似 finding。
                 if has_diff and len(attack_text) > len(normal_text) * 1.2:
-                    return {
-                        'url': url,
-                        'parameter': param,
-                        'payload': payload,
-                        'type': f'文件包含-疑似({desc})',
-                        'severity': 'Medium',
-                        'engine_confidence': '中',
-                        'confidence': 'medium',
-                        'evidence': f"响应长度异常变化 {diff_ratio:.1%}",
-                        'diff_ratio': diff_ratio,
-                        'suspected': True
-                    }
+                    self.log_debug(
+                        f"LFI 参数 {param} 响应长度变化 {diff_ratio:.1%}（纯长度，"
+                        f"非文件内容证据）-> 不产出疑似 finding"
+                    )
 
             except Exception as e:  # noqa: BLE001
                 self.log_debug(f"LFI 检测异常 {param}: {e}")
@@ -409,9 +419,14 @@ class LFIEngine(BaseEngine):
 
         return True
 
-    def _is_file_included(self, text: str) -> bool:
+    def _is_file_included(self, text: str, payload: str = "") -> bool:
+        # 2026-11-09（恒真放大器）：RFI payload 自带 127.0.0.1/localhost/::1 等
+        # 指标同义词，目标只要把 URL 回显就命中 ⇒ High 恒真。先用完整 payload
+        # 变形剥掉反射区间再判文件内容特征；apache_access_log 等正例的
+        # '127.0.0.1 - - [...]' 日志正文不含完整 payload 形态 ⇒ 指标仍命中（TP 保住）。
+        _clean = self.strip_payload_reflection(text, payload) if payload else text
         for indicator in self.FILE_INCLUDE_INDICATORS:
-            if indicator in text:
+            if indicator in _clean:
                 return True
         return False
 
@@ -432,7 +447,7 @@ class LFIEngine(BaseEngine):
         """
         ERROR_PATTERNS = [
             'failed to open stream', 'no such file or directory',
-            'open_basedir', 'warning:', 'fatal error:', 'traceback',
+            'open_basedir', 'fatal error:', 'traceback',
             'filenotfounderror', 'permission denied', 'include(',
             'java.io.filenotfoundexception', 'system.io.filenotfoundexception',
         ]

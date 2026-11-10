@@ -17,6 +17,17 @@
 1. 被动检测：GET 目标，扫描响应文本 / 响应头 / Cookie / URL 参数中的反序列化标记；
 2. 主动检测：对可注入参数发送典型序列化 Payload，观察错误回显（Java/PHP/Python
    反序列化异常信息）作为漏洞确认信号。
+
+2026-11-08（判据恒真事故）后的三层把关
+--------------------------------------
+1) **签名专有化**：错误签名表只保留反序列化专有特征（序列化框架异常类名 /
+   原生序列化异常族 / 反序列化栈帧形态）。通用词（'Unexpected token' /
+   'SyntaxError' / 'cannot be cast to' / 'Serializable' …）已移除 ⇒ 任何返回
+   400 JSON 错误页的接口不再被判「反序列化注入 High」。
+2) **反射排除**：本次注入的 payload 若被原样回显到响应里，那段报错只是回显，
+   不构成反序列化证据（判据复用 engines/base.py 的现成函数，不另造第二套表）。
+3) **基线差分**：未注入时的基线响应里若已出现同一条错误签名 ⇒ 接口本来就返回
+   这个错误页 ⇒ 注入没造成差分 ⇒ 不算注入证据。
 """
 import re
 from typing import Dict, List, Optional, Tuple
@@ -25,7 +36,7 @@ from urllib.parse import urlparse
 from vulnclaw.core.logger import logger
 from vulnclaw.config import settings
 from vulnclaw.core.utils import async_get, build_attack_url
-from vulnclaw.engines.base import BaseEngine
+from vulnclaw.engines.base import BaseEngine, is_likely_reflection
 
 
 class DeserializationEngine(BaseEngine):
@@ -161,12 +172,40 @@ class DeserializationEngine(BaseEngine):
     ]
 
     # ---------------- 错误回显信号 ----------------
+    # 2026-11-08（判据恒真事故）：原表混入**任何 JSON 接口都会出现**的通用词
+    # （'cannot be cast to' / 'deserializ' / 'Serializable' / 'Could not read JSON' /
+    # 'ClassNotFoundException' / 'NoClassDefFoundError' …）⇒ 任何返回 400 JSON
+    # 错误页的接口都会被判「反序列化注入 High」。现在只保留**反序列化专有**证据：
+    # 序列化框架异常类名 / 原生序列化异常族 / 反序列化栈帧形态。
     JAVA_ERROR_SIGS = [
-        r'com\.fasterxml\.jackson', r'fastjson', r'InvalidStreamException',
-        r'ObjectStreamException', r'ClassNotFoundException', r'NoClassDefFoundError',
-        r'UnrecognizedPropertyException', r'cannot be cast to',
-        r'Could not read JSON', r'java\.io\.EOFException', r'deserializ',
-        r'java\.io\.ObjectInputStream', r'Serializable', r'NotSerializableException',
+        # --- Jackson（JSON 反序列化）专用异常 ---
+        r'com\.fasterxml\.jackson\.databind\.exc\.',
+        r'com\.fasterxml\.jackson\.core\.JsonParseException',
+        r'JsonMappingException',
+        r'MismatchedInputException',
+        r'UnrecognizedPropertyException',
+        r'InvalidDefinitionException',
+        r'InvalidFormatException',
+        r'InvalidStreamException',
+        r'Cannot deserialize (?:value of type|instance of|constructor)',
+        r'Cannot construct instance of',
+        # --- fastjson（autoType 反序列化）---
+        r'com\.alibaba\.fastjson',
+        r'autoType is not support',
+        # --- Java 原生序列化（java.io.* 序列化异常族）---
+        r'java\.io\.ObjectInputStream',
+        r'java\.io\.InvalidClassException',
+        r'java\.io\.StreamCorruptedException',
+        r'java\.io\.OptionalDataException',
+        r'java\.io\.NotSerializableException',
+        r'java\.io\.WriteObjectException',
+        r'NotSerializableException',
+        r'InvalidClassException',
+        r'ObjectStreamException',
+        r'StreamCorruptedException',
+        # --- 反序列化栈帧形态 ---
+        r'at\s+java\.io\.ObjectInputStream',
+        r'at\s+com\.fasterxml\.jackson',
     ]
     PHP_ERROR_SIGS = [
         r'unserialize\s*\(\)', r'__wakeup\(\)', r'PHP\s+Warning', r'PHP\s+Notice',
@@ -177,15 +216,32 @@ class DeserializationEngine(BaseEngine):
         r'unsupported pickle protocol', r'No module named', r'not implemented for this type',
         r'ValueError.*marshal', r'marshal.*error', r'bad marshal data',
     ]
+    # 2026-11-08：'Marshal' / 'ArgumentError' / 'RubyGems' 三条泛词收紧为
+    # **形态绑定**（Marshal 必须是 .load/.dump/.restore 调用点；ArgumentError
+    # 必须与 Marshal 同句），避免任意 'ArgumentError' 都被判 Ruby 反序列化。
     RUBY_ERROR_SIGS = [
-        r'Marshal', r'ArgumentError', r'undefined class/module',
+        r'Marshal\.(?:load|dump|restore)', r'Marshal.*ArgumentError',
+        r'ArgumentError.*Marshal', r'undefined class/module',
         r'TypeError.*Marshal', r'can\'t dump', r'expected Marshal',
-        r'Psych::', r'bad Marshal', r'RubyGems',
+        r'Psych::', r'bad Marshal',
     ]
+    # 2026-11-08（判据恒真事故）：原表含 'Unexpected token' / 'SyntaxError' /
+    # 'ReferenceError' / 'is not a function' —— 这四个是**任意 JS 错误页**都会出现
+    # 的通用词 ⇒ 任何返回 400 JSON 错误页的接口都被判「反序列化注入 High」。
+    # 现在只保留 node-serialize / 原型污染 / unserialize 栈帧等**专有**特征。
     NODE_ERROR_SIGS = [
-        r'_\$\$ND_FUNC\$\$_', r'node-serialize', r'Unexpected token', r'SyntaxError',
-        r'unserialize', r'TypeError.*serialize', r'is not a function',
-        r'child_process', r'ReferenceError',
+        r'_\$\$ND_FUNC\$\$_',
+        r'node-serialize',
+        r'nodeSerialize',
+        r'node_serialize',
+        r'payloadNode',
+        r'__proto__',
+        r'prototype pollution',
+        r'Cannot create property',
+        r'unserialize\s*\(',
+        r'at\s+unserialize',
+        r'unserialize\s+failed',
+        r'TypeError.*serialize',
     ]
     # 2026-10-30（8791 R5）：dotnet 错误签名（与 dotnet_deserialization.DOTNET_ERROR_SIGS 对齐）
     DOTNET_ERROR_SIGS = [
@@ -201,18 +257,71 @@ class DeserializationEngine(BaseEngine):
 
     # ---------------- 实现 ----------------
 
+    # 2026-11-08（判据恒真事故）：**栈帧形态**判据表。
+    # WHY：原实现用裸子串 'java' / 'php' / 'python' / 'ruby' 判栈——任何 JSON 错误页里
+    # 出现 "java"（如 "javascript"）、"php"、"python" 都会把栈误判成对应语言，
+    # 进而朝错误语言发反序列化 payload。现在要求**栈帧/异常形态**：
+    #   Java  : 'at com.' / 'at org.' / 'java.lang.' / 'Caused by:' / 'javax.'
+    #   PHP   : 'PHP Warning' / 'PHP Notice' / 'PHP Fatal error' / 'on line <n>'
+    #   Python: 'Traceback (most recent call last)' / 'File "x.py", line <n>'
+    #   Ruby  : 'RubyGems' / '.rb:<n>' / 'undefined method'
+    # 裸字样 'java'/'php'/'python'/'ruby' **不再**单独成立。
+    STACK_FRAME_PATTERNS = {
+        'java': [
+            r'at\s+com\.[A-Za-z0-9_.$]+\(',
+            r'at\s+org\.[A-Za-z0-9_.$]+\(',
+            r'at\s+java\.[A-Za-z0-9_.$]+\(',
+            r'java\.lang\.[A-Za-z0-9_.$]+Exception',
+            r'javax\.[A-Za-z0-9_.$]+',
+            r'Caused by:\s*[A-Za-z0-9_.$]+Exception',
+        ],
+        'php': [
+            r'PHP\s+(?:Warning|Notice|Fatal error|Parse error|Deprecated)',
+            r'\bPHP\b.{0,40}\bon line\s+\d+',
+            r'Stack trace:\s*#0',
+            r'\.php\(\d+\)',
+        ],
+        'python': [
+            r'Traceback \(most recent call last\)',
+            r'File "[^"]+\.py", line \d+',
+            r'ModuleNotFoundError',
+            r'No module named',
+        ],
+        'ruby': [
+            r'RubyGems',
+            r'\.rb:\d+:in ',
+            r'undefined method ',
+            r'undefined local variable or method',
+            r'\.rb:\d+',
+        ],
+    }
+
+    def _has_stack_frame(self, blob: str, tech: str) -> bool:
+        """blob 里是否存在该语言的**栈帧/异常形态**（裸字样不算）。"""
+        for pat in self.STACK_FRAME_PATTERNS.get(tech, ()):
+            if re.search(pat, blob):
+                return True
+        return False
+
     def _detect_stack(self, text: str, headers_str: str = "") -> List[str]:
         blob = (text or "") + "\n" + headers_str
         blob_lower = blob.lower()
         stacks = []
-        if any(re.search(p, blob) for p, _ in self.JAVA_INDICATORS) or 'java' in blob_lower \
-                or any(re.search(p, blob) for p, _, _ in self.JAVA_GADGET_FINGERPRINTS):
+        if any(re.search(p, blob) for p, _ in self.JAVA_INDICATORS) \
+                or any(re.search(p, blob) for p, _, _ in self.JAVA_GADGET_FINGERPRINTS) \
+                or self._has_stack_frame(blob, 'java'):
             stacks.append('java')
-        if any(re.search(p, blob) for p, _ in self.PHP_INDICATORS) or 'php' in blob_lower or 'x-powered-by: php' in headers_str.lower():
+        if any(re.search(p, blob) for p, _ in self.PHP_INDICATORS) \
+                or 'x-powered-by: php' in headers_str.lower() \
+                or self._has_stack_frame(blob, 'php'):
             stacks.append('php')
-        if any(re.search(p, blob) for p, _ in self.PY_INDICATORS) or 'python' in blob_lower or 'wsgi' in blob_lower:
+        if any(re.search(p, blob) for p, _ in self.PY_INDICATORS) \
+                or 'wsgi' in blob_lower \
+                or self._has_stack_frame(blob, 'python'):
             stacks.append('python')
-        if any(re.search(p, blob) for p, _ in self.RUBY_INDICATORS) or any(k in blob_lower for k in ('ruby', 'rails', 'sinatra', 'rack', 'passenger')):
+        if any(re.search(p, blob) for p, _ in self.RUBY_INDICATORS) \
+                or any(k in blob_lower for k in ('rails', 'sinatra', 'passenger')) \
+                or self._has_stack_frame(blob, 'ruby'):
             stacks.append('ruby')
         # 2026-11-04：`express` 不能走裸子串——法律文本 'either express or implied'
         # 会把栈误判成 node，进而朝非 Node 站点发 node payload。既然
@@ -319,7 +428,9 @@ class DeserializationEngine(BaseEngine):
                         resp_text = resp_a[1] if isinstance(resp_a, tuple) else str(resp_a)
                         if not isinstance(resp_text, str):
                             continue
-                        if self._match_error_sig(resp_text, tech):
+                        if self._match_error_sig(
+                            resp_text, tech, payload=payload, baseline_text=text,
+                        ):
                             finding = {
                                 'url': test_url,
                                 'parameter': param,
@@ -400,7 +511,10 @@ class DeserializationEngine(BaseEngine):
                 resp_text = resp[1] if isinstance(resp, tuple) else str(resp)
                 if not isinstance(resp_text, str):
                     continue
-                if self._match_error_sig(resp_text, tech):
+                if self._match_error_sig(
+                    resp_text, tech, payload=payload,
+                    baseline_text=(normal_resp[1] if normal_resp else ""),
+                ):
                     return {
                         'url': test_url,
                         'parameter': param,
@@ -567,26 +681,92 @@ class DeserializationEngine(BaseEngine):
                 return tech, desc
         return None
 
-    def _match_error_sig(self, resp_text: str, tech: str) -> bool:
-        if tech == 'java':
-            sigs = self.JAVA_ERROR_SIGS
-        elif tech == 'php':
-            sigs = self.PHP_ERROR_SIGS
-        elif tech == 'python':
-            sigs = self.PY_ERROR_SIGS
-        elif tech == 'ruby':
-            sigs = self.RUBY_ERROR_SIGS
-        elif tech == 'node':
-            sigs = self.NODE_ERROR_SIGS
-        elif tech == 'dotnet':
+    def _sigs_for_tech(self, tech: str) -> List[str]:
+        """取某技术栈的错误签名表（空表表示该栈无判据）。"""
+        return {
+            'java': self.JAVA_ERROR_SIGS,
+            'php': self.PHP_ERROR_SIGS,
+            'python': self.PY_ERROR_SIGS,
+            'ruby': self.RUBY_ERROR_SIGS,
+            'node': self.NODE_ERROR_SIGS,
             # 2026-10-30（8791 R5）：与 dotnet_deserialization.DOTNET_ERROR_SIGS 对齐——
             # /api/dotnet 靶点 500 响应 'System.Runtime.Serialization: TypeLoadException'
             # 此前在本引擎无任何组可命中 ⇒ payload 打了也判 None。
-            sigs = self.DOTNET_ERROR_SIGS
-        else:
+            'dotnet': self.DOTNET_ERROR_SIGS,
+        }.get(tech, [])
+
+    def _match_error_sig(
+        self,
+        resp_text: str,
+        tech: str,
+        payload: str = "",
+        baseline_text: str = "",
+    ) -> bool:
+        """响应文本是否构成**反序列化错误证据**。
+
+        2026-11-08（判据恒真事故）后有三层把关，缺一不可：
+
+        1) **签名专有化**：签名表只保留反序列化专有特征（序列化框架异常类名 /
+           原生序列化异常族 / 反序列化栈帧），通用词（'Unexpected token' /
+           'SyntaxError' / 'cannot be cast to' …）已移除 ⇒ 任意 400 JSON 错误页
+           不再命中。
+
+        2) **反射排除**：若本次注入的 payload 文本（原文 / percent-encoded /
+           quote_plus 形态）出现在响应里，说明这段报错**可能只是把 payload
+           回显出来** ⇒ 只能算回显，不能算反序列化证据。判据复用
+           vulnclaw.engines.base 的 is_likely_reflection / _payload_variants
+           （**不在本文件另造第二套反射判据表**）。
+
+        3) **基线差分**：若**未注入**时的基线响应文本里已经出现同一条错误签名，
+           说明该接口本来就返回这个错误页 ⇒ 注入没造成任何差分 ⇒ 不算注入证据。
+
+        与 dotnet_deserialization._match_error_sig 的 K3 守卫同源（响应里
+        签名出现次数必须多于 payload 里出现的次数）。
+        """
+        sigs = self._sigs_for_tech(tech)
+        if not sigs:
+            return False
+        text = str(resp_text or "")
+        if not text:
+            return False
+
+        # ---- 2) 反射排除：payload 回显 ⇒ 只算回显 ----
+        if payload and is_likely_reflection(text, payload):
+            # 响应里出现了本次注入的 payload（原文 / percent-encoded / quote_plus
+            # 三种形态，由 base.is_likely_reflection 统一识别）⇒ 这段报错至多是
+            # "目标把我的 payload 原样吐回来了"，**不是**服务端解析后的反序列化证据。
+            #
+            # 真 gadget 形态不受影响：真实异常栈只带类型名片段
+            # （java.io.NotSerializableException / com.fasterxml.jackson.…），
+            # 不会把整段 payload 原样搬进报错文本 ⇒ is_likely_reflection 为 False。
+            #
+            # 与 dotnet_deserialization 的 K3 守卫同源（那边用"响应里签名出现次数
+            # 必须多于 payload 里出现次数"表达同一件事）；这里直接按不变量取严：
+            # 出现回显 ⇒ 一律只算回显。
+            return False
+
+        # ---- 3) 基线差分：基线已有同一签名 ⇒ 注入无差分 ----
+        if baseline_text and self._baseline_has_same_sig(text, baseline_text, sigs):
+            return False
+
+        for sig in sigs:
+            if re.search(sig, text, flags=re.IGNORECASE):
+                return True
+        return False
+
+    def _baseline_has_same_sig(self, text: str, baseline_text: str, sigs: List[str]) -> bool:
+        """基线（未注入）响应里是否已出现**同一条**错误签名。
+
+        命中 ⇒ 说明这是接口本来就有的静态错误页，注入前后响应一致 ⇒ 无差分，
+        不能算"注入导致"的反序列化证据。
+        """
+        base_l = str(baseline_text or "").lower()
+        if not base_l:
             return False
         for sig in sigs:
-            if re.search(sig, resp_text, flags=re.IGNORECASE):
+            if not re.search(sig, text, flags=re.IGNORECASE):
+                continue
+            if re.search(sig, base_l, flags=re.IGNORECASE):
                 return True
         return False
 

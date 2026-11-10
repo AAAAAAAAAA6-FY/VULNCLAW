@@ -14,13 +14,16 @@ import asyncio
 import re
 import base64
 import secrets
+import statistics
 import time
 from typing import Dict, List, Optional, Tuple
 
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get, async_post, build_attack_url
-from vulnclaw.engines.base import BaseEngine, enrich_finding
+from vulnclaw.engines.base import (
+    BaseEngine, enrich_finding, find_signature_outside_payload,
+)
 
 # ============================================================
 # OOB 盲打共享支撑（Z2.2）
@@ -238,6 +241,28 @@ class Log4ShellEngine(BaseEngine):
     JNDI_TIME_DELTA_S = 2.0
     JNDI_TIME_MIN_S = 2.5
 
+    # 2026-11-08（假确认修复 · 时间差分抗噪）：旧口径是**单次采样 + 单次差分**
+    # （基线 1 次、攻击 1 次，_dt - _base_dt >= 2s 即判 Critical）⇒ 单次网络抖动
+    # 会被当成实锤。实测 testaspnet.vulnweb.com：攻击 14.02s / 基线 10.97s /
+    # 差 3.04s ⇒ 报 Critical confirm，人工复核为假确认（慢站点的抖动而已）。
+    # 新口径：基线腿与攻击腿**各采样 >= JNDI_TIME_SAMPLES 次取中位数**，且只有当
+    # 攻击样本中**至少 JNDI_TIME_MIN_HITS 次**超过「基线中位数 + JNDI_TIME_DELTA_S」
+    # 才判命中 ⇒ 一次性噪声（1/3 次超阈）不再命中，稳定延时（3/3 次超阈）仍命中。
+    # 保留旧语义里的绝对门槛：计入的样本还须 >= JNDI_TIME_MIN_S
+    # （普通回环请求 <0.2s，不可能是 JNDI 外连造成的延时）。
+    JNDI_TIME_SAMPLES = 3
+    JNDI_TIME_MIN_HITS = 2
+
+    # 2026-11-09（假确认修复 · 第二刀：慢站点判别力）：
+    # 多点采样只消灭「单次抖动」，消灭不了「站点本来慢、且本底抖动幅度已接近判据阈值」
+    # —— 探针实测 7.0s 基线 / 9.2s 攻击（目标根本没有 JNDI 外连）仍 3/3 超阈 ⇒
+    # Critical「时间侧信道实锤」，与 11-08 那条历史假确认同型。
+    # 物理依据：JNDI 外连延时是**固定量级**（连接超时/查询耗时），不随站点基线增长；
+    # 基线越慢，「+2s 差分」越可能只是本底噪声。故命中还须过相对门，慢/抖站点降级。
+    JNDI_TIME_MAX_BASE_S = 3.0        # 基线中位数超过此值 ⇒ 慢站点，+2s 落在噪声带内
+    JNDI_TIME_MAX_BASE_SPREAD_S = 1.5  # 基线样本极差 ≥ 此值 ⇒ 本底抖动已能伪造差分
+    JNDI_TIME_MIN_RATIO = 1.5         # 命中样本还须 ≥ 基线中位数 × 1.5（相对门）
+
     priority_params = [
         "id", "name", "q", "user", "x", "jndi", "log", "msg", "message",
         "keyword", "path", "redirect", "callback",
@@ -285,13 +310,31 @@ class Log4ShellEngine(BaseEngine):
             _base_url = build_attack_url(url, param, "1", parsed_query) if param else url
         except Exception:  # noqa: BLE001 - URL 构造失败退回原 URL，计时基准腿仍可跑
             _base_url = url
-        try:
-            _t0 = time.monotonic()
-            _base = await async_get(_base_url, session=session, timeout=settings.timeout, no_retry=True)
-            _base_dt = time.monotonic() - _t0
-        except Exception:  # noqa: BLE001 - T15: 容错路径，基线失败跳过时间线
-            _base = None
-            _base_dt = 0.0
+        # 2026-11-08（假确认修复 · 时间差分抗噪）：基线腿改**多次采样取中位数**。
+        # 旧口径只采 1 次 ⇒ 那一次的网络抖动会直接变成"延时差"，把噪声当实锤
+        # （实测 testaspnet.vulnweb.com：3.04s 差分 ⇒ Critical confirm，复核为假确认）。
+        # 采样不足 JNDI_TIME_SAMPLES 次 ⇒ 判据无法成立 ⇒ 整条时间线不走（fail-closed）。
+        _base_samples: List[float] = []
+        for _bi in range(self.JNDI_TIME_SAMPLES):
+            if _deadline and time.monotonic() >= _deadline:
+                break
+            try:
+                _t0 = time.monotonic()
+                _base = await async_get(_base_url, session=session, timeout=settings.timeout, no_retry=True)
+                _base_dt = time.monotonic() - _t0
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单次基线失败只丢一个样本
+                continue
+            if _base is None:
+                continue
+            _base_samples.append(_base_dt)
+        _base_median = statistics.median(_base_samples) if _base_samples else 0.0
+        _base_spread = (max(_base_samples) - min(_base_samples)) if _base_samples else 0.0
+        _jndi_threshold = _base_median + self.JNDI_TIME_DELTA_S
+        # 判别力闸（见类常量注释）：慢站点 / 高抖动站点上时间差分不具判别力。
+        _timing_discriminative = (
+            _base_median <= self.JNDI_TIME_MAX_BASE_S
+            and _base_spread < self.JNDI_TIME_MAX_BASE_SPREAD_S
+        )
 
         for payload, desc in self.payloads:
             attack_url = build_attack_url(url, param, payload, parsed_query)
@@ -356,29 +399,96 @@ class Log4ShellEngine(BaseEngine):
             ("${jndi:dns://127.0.0.1/x}", "jndi-dns 延时探测"),
         ]
         for _jp, _jd in _jndi_time_payloads:
+            # 2026-11-09（假确认修复 · 补漏）：基线腿采样不足 JNDI_TIME_SAMPLES 次时，
+            # 中位数会退化成那唯一一次采样 —— 这正是 3.04s 噪声被当成实锤的病灶
+            # （旧代码只要 1 个基线样本就放行）。样本不足 ⇒ 差分基准不可信 ⇒ 时间差分线
+            # 整体不成立（fail-closed）：不做判定，把结论交回 OOB 线，绝不拿单样本当基线。
+            if len(_base_samples) < self.JNDI_TIME_SAMPLES:
+                self.log_debug(
+                    f"Log4Shell 时间差分线跳过：基线仅采到 {len(_base_samples)}/"
+                    f"{self.JNDI_TIME_SAMPLES} 个样本（样本不足 ⇒ 中位数不可信，不做差分判定）"
+                )
+                break
             _attack = build_attack_url(url, param, _jp, parsed_query)
-            try:
-                _t0 = time.monotonic()
-                _resp = await async_get(_attack, session=session, timeout=settings.timeout, no_retry=True)
-                _dt = time.monotonic() - _t0
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不中断
+            # 2026-11-08（假确认修复）：攻击腿同样**多次采样**（旧口径只采 1 次 ⇒
+            # 慢站点上的一次抖动就能凑出"延时差 ≥ 2s"）。
+            _atk_samples: List[float] = []
+            _last_status = 0
+            for _ai in range(self.JNDI_TIME_SAMPLES):
+                if _deadline and time.monotonic() >= _deadline:
+                    break
+                try:
+                    _t0 = time.monotonic()
+                    _resp = await async_get(_attack, session=session, timeout=settings.timeout, no_retry=True)
+                    _dt = time.monotonic() - _t0
+                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不中断
+                    continue
+                if _resp is None:
+                    continue
+                _last_status = (_resp[0] if isinstance(_resp, tuple) else getattr(_resp, 'status', 0)) or 0
+                _atk_samples.append(_dt)
+            if len(_atk_samples) < self.JNDI_TIME_SAMPLES:
                 continue
-            if _resp is None:
+            _atk_median = statistics.median(_atk_samples)
+            # 判据：攻击样本中至少 JNDI_TIME_MIN_HITS 次同时满足
+            # ① 超过「基线中位数 + 绝对阈值」 ② ≥ 绝对门槛 ③ ≥ 基线中位数 × 相对门
+            # ③ 是 2026-11-09 补的：绝对 +2s 在慢站点上恒真（7.0s→9.2s 并非 JNDI），
+            # 必须同时要求「相对基线显著变慢」才有判别力。
+            _base_floor = max(_base_median, 1e-3)
+            _hits = [
+                d for d in _atk_samples
+                if d > _jndi_threshold
+                and d >= self.JNDI_TIME_MIN_S
+                and d >= _base_floor * self.JNDI_TIME_MIN_RATIO
+            ]
+            if len(_hits) < self.JNDI_TIME_MIN_HITS:
                 continue
-            if _dt >= _base_dt + self.JNDI_TIME_DELTA_S and _dt >= self.JNDI_TIME_MIN_S:
+            # 慢/抖站点：不声称 Critical。结论交回 OOB 线，此处只留 Info + needs_manual，
+            # 把「时间差分无判别力」这件事显式写进证据，而不是把噪声包装成实锤。
+            if not _timing_discriminative:
+                _base_txt_i = "、".join(f"{d:.2f}s" for d in _base_samples)
+                _atk_txt_i = "、".join(f"{d:.2f}s" for d in _atk_samples)
                 return enrich_finding({
                     'url': _attack,
                     'parameter': param,
                     'payload': _jp,
-                    'type': f'Log4j2 JNDI 注入({_jd}-时间差分)',
-                    'severity': 'Critical',
-                    'engine_confidence': '高',
-                    'confidence': 'high',
-                    'evidence': (f'注入 {_jp} 后响应耗时 {_dt:.2f}s，基线 {_base_dt:.2f}s，'
-                                 f'延时差 {_dt - _base_dt:.2f}s —— 服务端解析 JNDI Lookup 并外连（时间侧信道实锤）'),
-                    'status_code': _resp[0] if isinstance(_resp, tuple) else getattr(_resp, 'status', 0),
+                    'type': f'Log4j2 JNDI 注入({_jd}-时间差分不可判定，待人工/OOB)',
+                    'severity': 'Info',
+                    'engine_confidence': '低',
+                    'confidence': 'low',
+                    'needs_manual': True,
+                    'evidence': (
+                        f'注入 {_jp} 后攻击腿采样 {len(_atk_samples)} 次（{_atk_txt_i}，中位数 {_atk_median:.2f}s），'
+                        f'基线腿采样 {len(_base_samples)} 次（{_base_txt_i}，中位数 {_base_median:.2f}s，'
+                        f'极差 {_base_spread:.2f}s）；原始差分命中 {len(_hits)}/{len(_atk_samples)} 次，'
+                        f'但基线中位数 {_base_median:.2f}s（> {self.JNDI_TIME_MAX_BASE_S:.1f}s 判慢）'
+                        f'或本底抖动极差 {_base_spread:.2f}s（≥ {self.JNDI_TIME_MAX_BASE_SPREAD_S:.1f}s 判抖）'
+                        f'⇒ 该站点上时间差分无判别力，延时差可完全由本底噪声造成，'
+                        f'不声称时间侧信道实锤；需 OOB 回连或人工复核确认'
+                    ),
+                    'status_code': _last_status,
                     'recommendation': '升级 Log4j2 至 2.17.1+，禁用 JNDI Lookup，或设置 log4j2.formatMsgNoLookups=true',
                 })
+            _base_txt = "、".join(f"{d:.2f}s" for d in _base_samples)
+            _atk_txt = "、".join(f"{d:.2f}s" for d in _atk_samples)
+            return enrich_finding({
+                'url': _attack,
+                'parameter': param,
+                'payload': _jp,
+                'type': f'Log4j2 JNDI 注入({_jd}-时间差分)',
+                'severity': 'Critical',
+                'engine_confidence': '高',
+                'confidence': 'high',
+                'evidence': (
+                    f'注入 {_jp} 后攻击腿采样 {len(_atk_samples)} 次（{_atk_txt}，中位数 {_atk_median:.2f}s），'
+                    f'基线腿（benign 参数值）采样 {len(_base_samples)} 次（{_base_txt}，中位数 {_base_median:.2f}s）；'
+                    f'{len(_hits)}/{len(_atk_samples)} 次攻击耗时 > 基线中位数+{self.JNDI_TIME_DELTA_S:.1f}s'
+                    f'={_jndi_threshold:.2f}s 且 ≥{self.JNDI_TIME_MIN_S:.1f}s 绝对门槛 '
+                    f'⇒ 服务端**多次采样稳定**解析 JNDI Lookup 并外连（时间侧信道，非单次抖动）'
+                ),
+                'status_code': _last_status,
+                'recommendation': '升级 Log4j2 至 2.17.1+，禁用 JNDI Lookup，或设置 log4j2.formatMsgNoLookups=true',
+            })
         # Z2.2：带内无回显 → JNDI 外带盲打（DNS/LDAP 回调即实锤）
         return await _run_oob_scan(
             engine_name=self.name, url=url, param=param, parsed_query=parsed_query, session=session,
@@ -426,10 +536,13 @@ class FastjsonDeserializationEngine(BaseEngine):
         ('{"@type":"com.sun.rowset.JdbcRowSetImpl"}', "autoType-JdbcRowSet"),
     ]
 
+    # 2026-11-08（同一事故族）：原表含 `unexpected token` / `syntax error` /
+    # `parseexception` —— 任意 JSON 解析器（含 Python requests 的报错页、
+    # 前端 JS 控制台）都会吐这三个词。实测 `HTTP 400: Unexpected token } in
+    # JSON at position 3` 被判 Critical。只保留 Fastjson 专有特征。
     FASTJSON_ERROR_PATTERNS = [
         "fastjson", "com.alibaba.fastjson", "jsonexception",
         "autotype", "org.apache.commons.", "typeexception",
-        "unexpected token", "syntax error", "parseexception",
     ]
 
     async def check(
@@ -456,22 +569,23 @@ class FastjsonDeserializationEngine(BaseEngine):
 
             if not isinstance(text, str):
                 continue
-            text_lower = text.lower()
-            for sig in self.FASTJSON_ERROR_PATTERNS:
-                if sig in text_lower and sig not in normal_text.lower():
-                    finding = {
-                        'url': attack_url,
-                        'parameter': param,
-                        'payload': payload[:40],
-                        'type': f'Fastjson反序列化({desc})',
-                        'severity': 'Critical',
-                        'engine_confidence': '高',
-                        'confidence': 'high',
-                        'evidence': f'注入 JSON 后响应出现 Fastjson 错误特征 `{sig}`,基线无 —— autoType 解析在处理，可能可触发 JNDI 链',
-                        'status_code': status,
-                        'recommendation': '升级 Fastjson 至 1.2.83+ 或 2.x，或改用 Jackson 并配置安全后备',
-                    }
-                    return enrich_finding(finding)
+            # 2026-11-08：同上，签名可能只是 payload 回声（payload 自带 fastjson/autotype）。
+            _sig = find_signature_outside_payload(text, self.FASTJSON_ERROR_PATTERNS, payload)
+            if _sig and _sig not in normal_text.lower():
+                sig = _sig
+                finding = {
+                    'url': attack_url,
+                    'parameter': param,
+                    'payload': payload[:40],
+                    'type': f'Fastjson反序列化({desc})',
+                    'severity': 'Critical',
+                    'engine_confidence': '高',
+                    'confidence': 'high',
+                    'evidence': f'注入 JSON 后响应出现 Fastjson 错误特征 `{sig}`,基线无 —— autoType 解析在处理，可能可触发 JNDI 链',
+                    'status_code': status,
+                    'recommendation': '升级 Fastjson 至 1.2.83+ 或 2.x，或改用 Jackson 并配置安全后备',
+                }
+                return enrich_finding(finding)
         # Z2.2：带内无报错回显 → JNDI/DNS 外带盲打（回调即实锤）
         return await _run_oob_scan(
             engine_name=self.name, url=url, param=param, parsed_query=parsed_query, session=session,
@@ -509,9 +623,11 @@ class Struts2OGNLEngine(BaseEngine):
         ("${(233*233)}", "54289"),
     ]
 
+    # 2026-11-08（同一事故族）：原表含 `java.lang` / `stacktrace` —— 任意 Java
+    # 异常页（含 Tomcat 默认 500）都会吐这两个词。实测
+    # `java.lang.NullPointerException\n\tat com.x.Y` 被判 High。
     OGNL_ERROR_PATTERNS = [
-        "java.lang", "ognl", "org.apache.struts", "stacktrace",
-        "does not find the value", "struts",
+        "ognl", "org.apache.struts", "does not find the value", "struts",
     ]
 
     async def check(
@@ -565,21 +681,23 @@ class Struts2OGNLEngine(BaseEngine):
                 continue
             if not isinstance(text, str):
                 continue
-            text_lower = text.lower()
-            for sig in self.OGNL_ERROR_PATTERNS:
-                if sig in text_lower and sig not in normal_text.lower():
-                    finding = {
-                        'url': attack_url,
-                        'parameter': param,
-                        'payload': payload,
-                        'type': 'Struts2 OGNL注入-疑似(报错)',
-                        'severity': 'High',
-                        'engine_confidence': '中',
-                        'confidence': 'medium',
-                        'evidence': f'注入 OGNL `{payload}` 后响应出现 `{sig}` 错误特征（基线无）',
-                        'recommendation': '升级 Struts2 至最新安全版本',
-                    }
-                    return enrich_finding(finding)
+            # 2026-11-08（同一事故族）：签名表里的 java.lang / ognl / struts 都可能
+            # 出现在页面模板或 payload 回声里。要求命中不是回声、且基线没有。
+            _sig = find_signature_outside_payload(text, self.OGNL_ERROR_PATTERNS, payload)
+            if _sig and _sig not in normal_text.lower():
+                sig = _sig
+                finding = {
+                    'url': attack_url,
+                    'parameter': param,
+                    'payload': payload,
+                    'type': 'Struts2 OGNL注入-疑似(报错)',
+                    'severity': 'High',
+                    'engine_confidence': '中',
+                    'confidence': 'medium',
+                    'evidence': f'注入 OGNL `{payload}` 后响应出现 `{sig}` 错误特征（基线无）',
+                    'recommendation': '升级 Struts2 至最新安全版本',
+                }
+                return enrich_finding(finding)
         # Z2.2：带内均无回显 → OGNL 静态方法触发 DNS 解析外带（回调即实锤）
         return await _run_oob_scan(
             engine_name=self.name, url=url, param=param, parsed_query=parsed_query, session=session,
@@ -611,10 +729,20 @@ class Spring4ShellEngine(BaseEngine):
         "class.module.classLoader.resources.context.parent.pipeline.first.suffix=.jsp",
     ]
 
+    # 2026-11-08（70 条报告取证事故·第二刀）：原表含 `invalid character` /
+    # `overflow` / `bad request` —— 这三条是**任意 HTTP 服务端**的通用 400 文案，
+    # 与 Spring 无关；只要目标偶发一个 400 页就命中，与 payload 无关也能报。
+    # 签名表只保留「只有 Spring 参数绑定失败才会出现」的词。
     S4S_ERROR_PATTERNS = [
-        "class.module", "requestrejectedexception", "invalid character",
-        "overflow", "bad request", "filterchainproxy",
+        "class.module", "requestrejectedexception", "filterchainproxy",
         "classloader",
+        # 2026-11-09（12 FN 定性·真误杀修复）：上面四条都是 S4S_PAYLOADS 的字面
+        # 组成词；find_signature_outside_payload 在响应未反射完整 payload 时 spans 为空，
+        # 会按 base.py 的「sig 属 payload 组成且无 spans ⇒ 跳过」把它们一律吞掉，
+        # 连真 Spring 参数绑定异常（Invalid property ... bean class）也一并漏掉。
+        # 补的这四条不属于任何 payload，是 Spring BeanWrapper 抛错专有的响应文案。
+        "invalid property", "bean class", "org.springframework.beans",
+        "illegalstateexception",
     ]
 
     async def check(
@@ -639,22 +767,28 @@ class Spring4ShellEngine(BaseEngine):
                 continue
             if not isinstance(text, str):
                 continue
-            text_lower = text.lower()
-            for sig in self.S4S_ERROR_PATTERNS:
-                if sig in text_lower and sig not in normal_text.lower():
-                    finding = {
-                        'url': attack_url,
-                        'parameter': param,
-                        'payload': payload[:60],
-                        'type': 'Spring4Shell-疑似(参数解析特征)',
-                        'severity': 'High',
-                        'engine_confidence': '中',
-                        'confidence': 'medium',
-                        'evidence': f'注入 `class.module.*` 命名参数后响应出现 `{sig}` 特征（基线无）：疑似进入 Spring 参数绑定，建议人工验证是否可写 JSP 实现 RCE',
-                        'status_code': status,
-                        'recommendation': '升级 Spring Framework 至 >=5.3.18/5.2.20，禁用 class.* 属性绑定',
-                    }
-                    return enrich_finding(finding)
+            # 2026-11-08（70 条报告取证事故）：原判据是
+            #   if sig in text_lower and sig not in normal_text.lower()
+            # 而 S4S_ERROR_PATTERNS 里的 `class.module` 本身就是 payload 的字面前缀
+            # ⇒ 目标只要把 query 反射进 <form action>/链接 就 100% 命中，
+            # 证明的只是「我把 payload 发出去并看到了它」。实测 16 条全不可复现。
+            # 现改为：只在「签名不是 payload 组成部分」且「该次出现不在 payload
+            # 反射区间内」时才认，即要求响应里出现的是**服务端真正的解析反馈**。
+            _sig = find_signature_outside_payload(text, self.S4S_ERROR_PATTERNS, payload)
+            if _sig and _sig not in normal_text.lower():
+                finding = {
+                    'url': attack_url,
+                    'parameter': param,
+                    'payload': payload[:60],
+                    'type': 'Spring4Shell-疑似(参数解析特征)',
+                    'severity': 'High',
+                    'engine_confidence': '中',
+                    'confidence': 'medium',
+                    'evidence': f'注入 `class.module.*` 命名参数后响应出现 `{_sig}` 特征（基线无、且该出现不在 payload 反射区间内）：疑似进入 Spring 参数绑定，建议人工验证是否可写 JSP 实现 RCE',
+                    'status_code': status,
+                    'recommendation': '升级 Spring Framework 至 >=5.3.18/5.2.20，禁用 class.* 属性绑定',
+                }
+                return enrich_finding(finding)
         return None
 
 
@@ -670,12 +804,15 @@ class ViewStateEngine(BaseEngine):
     VIEWSTATE_RE = re.compile(r'<input[^>]+name=["\']__VIEWSTATE["\'][^>]*value=["\']([^"\']*)["\']', re.I)
     GENERATOR_RE = re.compile(r'<input[^>]+name=["\']__VIEWSTATEGENERATOR["\'][^>]*value=["\']([^"\']*)["\']', re.I)
 
-    MAC_ERROR_PATTERNS = [
+    # 2026-11-08（70 条报告取证事故·语义倒置）：这张表里的文案出现，恰恰**证明
+    # MAC 校验已启用**（服务端拒绝了篡改后的 ViewState）。原实现把它当成「未启用
+    # MAC」并直接报 High —— 方向反了。现改为：命中这些文案 ⇒ 防护已启用 ⇒ 不报。
+    # `object reference not set` 已删：.NET 通用空引用，与 ViewState 无关也会命中。
+    MAC_REJECT_PATTERNS = [
         "view state mac validation failed",
         "validation of viewstate mac failed",
         "the state information is invalid",
         "unable to validate data",
-        "object reference not set",
     ]
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
@@ -708,6 +845,16 @@ class ViewStateEngine(BaseEngine):
             if gen:
                 post_data["__VIEWSTATEGENERATOR"] = gen.group(1)
 
+            # 基线：把**原样** ViewState 发回去。没有这条基线，就无法区分
+            # 「篡改被接受」与「ViewState 压根没被这个页面使用」（后者也会 200）。
+            base_data = dict(post_data)
+            base_data["__VIEWSTATE"] = original
+            resp_base = await async_post(
+                target, data=base_data, session=session, timeout=settings.timeout, no_retry=True,
+            )
+            base_text = (resp_base[1] or "") if (resp_base is not None and isinstance(resp_base[1], str)) else ""
+            base_status = resp_base[0] if resp_base is not None else 0
+
             resp2 = await async_post(target, data=post_data, session=session, timeout=settings.timeout, no_retry=True)
             if resp2 is None:
                 return findings
@@ -715,20 +862,44 @@ class ViewStateEngine(BaseEngine):
             if not isinstance(post_text, str):
                 return findings
             post_lower = post_text.lower()
-            for sig in self.MAC_ERROR_PATTERNS:
+
+            # ① 服务端回显 MAC 拒绝文案 ⇒ MAC **已启用**（这正是我们想要的防护）
+            #    ⇒ 明确的负结论，不得报漏洞（原实现报 High，语义倒置）。
+            for sig in self.MAC_REJECT_PATTERNS:
                 if sig in post_lower:
-                    findings.append({
-                        'url': target,
-                        'parameter': '__VIEWSTATE',
-                        'payload': f'base64 翻转(长度{len(tampered_bytes)})',
-                        'type': 'ViewState未启用MAC校验',
-                        'severity': 'High',
-                        'engine_confidence': '高',
-                        'confidence': 'high',
-                        'evidence': f'篡改 __VIEWSTATE（翻转中间字节）后回显 `{sig}` —— 服务端直接解析未签名 ViewState，可构造恶意反序列化(YSOSerial.Net)',
-                        'recommendation': '启用 ViewState MAC(enableViewStateMac=true + machineKey),或升级 .NET 4.5.2+ 并保留兼容开关',
-                    })
+                    self.log_debug(f"ViewState MAC 已启用（服务端拒绝篡改：{sig}）⇒ 不报")
                     return findings
+
+            # ② 篡改后响应与「原样 ViewState」基线无差异 ⇒ 这个页面根本没消费
+            #    ViewState，篡改是否被接受无从判断 ⇒ 前提不足，不报。
+            if status == base_status and post_text == base_text:
+                self.log_debug("篡改后的响应与原样基线完全一致 ⇒ 页面未消费 ViewState，前提不足，不报")
+                return findings
+
+            # ③ 只剩一种可报的形态：篡改被**接受**（2xx）且响应确实变了，且没有
+            #    任何拒绝/异常文案。即便如此也证明不了可反序列化 ⇒ 只给 Low + 待人工。
+            _reject_hint = any(k in post_lower for k in (
+                "exception", "error", "invalid", "failed", "denied", "forbidden",
+            ))
+            if not (200 <= status < 300) or _reject_hint:
+                self.log_debug(f"篡改 ViewState 后未获接受（status={status} reject_hint={_reject_hint}）⇒ 不报")
+                return findings
+            findings.append({
+                'url': target,
+                'parameter': '__VIEWSTATE',
+                'payload': f'base64 翻转(长度{len(tampered_bytes)})',
+                'type': 'ViewState篡改被接受(疑似未启用MAC)',
+                'severity': 'Low',
+                'engine_confidence': '低',
+                'confidence': 'low',
+                'evidence': (
+                    '篡改 __VIEWSTATE 后服务端仍返回 2xx 且响应与原样基线不同、无任何 MAC/解析拒绝文案',
+                    ' —— 仅说明该字段未触发校验拒绝，**不足以证明可反序列化**，需人工用 YSOSerial.Net 验证',
+                ),
+                'needs_manual': True,
+                'recommendation': '启用 ViewState MAC(enableViewStateMac=true + machineKey),或升级 .NET 4.5.2+ 并保留兼容开关',
+            })
+            return findings
         except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug(f"[{self.name}] ViewState 检测异常: {e}")
         return findings

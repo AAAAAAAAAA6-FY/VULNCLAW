@@ -108,6 +108,15 @@ _VERIFY_SIGNAL_KEYS = (
 _REPRO_SIGNAL_KEYS = (
     "exploited", "exploit_verified", "exploit_reproduced",
     "revalidated", "probe_confirmed",
+    # 2026-11-05（复现率 0% 翻案·桥2）：引擎自证键——引擎在 mock/实弹里
+    # 用差分/时间/上下文/上传/反序列化等判据自证的布尔键（web_injection_engines
+    # :1087-1089 / :1577、web_file_engines:311、input_content_engines:372、
+    # deserialization:338）此前不在复现信号里 ⇒ benchmark/生产链路恒 0%。
+    # sql_error_phrases 是 list（报错短语命中即视为复现证据）。
+    "lfi_verified", "ab_verified", "reflection_verified",
+    "digit_skeleton_verified", "time_verified", "context_verified",
+    "calc_verified", "upload_verified", "deser_confirmed",
+    "rce_confirmed", "browser_verified", "sql_error_phrases",
 )
 
 #: OOB 实锤 verification_method 白名单（**精确匹配**）。与 core.finding_schema._OOB_CONFIRMED_METHODS

@@ -37,6 +37,182 @@ _DIFFLIB_MAX_CHARS = 20000
 # P1-15c：响应归一化（`_normalize_response`）的体积上限——超过直接跳过归一化
 _NORMALIZE_MAX_CHARS = 100_000
 
+# 2026-11-08（WAF 误判导致真漏洞漏报）：正文侧弱签名的匹配约束。
+# 事故：testaspnet.vulnweb.com/ReadNews.aspx?id=1 是可实锤注入点
+#   · `1 OR 1=1` → 22936B vs 基线 13528B（布尔差分）
+#   · `1;WAITFOR DELAY '0:0:5'--` → +4.8s（MSSQL 堆叠时间注入）
+# 而 sqli 引擎返回 NO HIT。根因不在注入判据，在 WAF 检测：签名 `F5` 只有两个
+# 字符，命中的是响应里一段 base64 中间的 "f5" 子串；`detect_waf()` 因此返回
+# `f5_bigip`，SQLiEngine.check 判"WAF 阻断"，`_note_waf_block` 连续两次达
+# `_WAF_BLOCK_BAIL` 就 `break` 掉该参数**全部**后续检测 —— 放弃的那一刻，真差分
+# 其实已经测出来了。教训：弱签名留在正文侧不是错，缺的是**匹配约束**。
+_WAF_BODY_SIG_MIN_LEN = 4      # 短于此的签名只允许在响应头命中（头是强证据面）
+_WAF_BODY_TOKEN_MIN_LEN = 40   # 命中若被包在这么长的 token 里，忽略（base64 blob）
+_WAF_BODY_TOKEN_SCAN_CAP = 200 # 单侧向 token 边界回溯的最大字符数
+_B64_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=_-.")
+
+
+# 2026-11-08（WAF 族级 bail）：WAF 按**语法规则**拦截，不是按参数拦截。
+# 事故：hard_lab 的 /waf_sqli 只拦 " or " 族，但 bail 判定是**参数级**的
+# （同一参数被拦 2 次 ⇒ break 掉该参数全部后续 payload）⇒ 唯一能过的
+# `2 AND 1=1` 根本没发出去 ⇒ 真实布尔盲注漏报
+# （tests/test_detection_line1.py::test_sqli_waf_bypass_boolean_detected 长期红）。
+# 修法：阻断计数下沉到**族**维度 —— 同族被拦达阈值 ⇒ 只放弃该族（后续同族 payload
+# 不再发请求）；多族都被拦（WAF 泛规则而非单规则）才放弃整个参数。
+_WAF_FAMILY_BAIL = 2         # 同族被拦达到该次数 ⇒ 放弃该族
+_WAF_ABANDON_FAMILIES = 2    # 至少这么多族被拦 ⇒ 放弃整个参数
+_WAF_PROTECTED_FAMILIES = ('time',)  # 时间盲注是独立检测面，未尝试过不得放弃参数
+_WAF_GLOBAL_BAIL = 4  # 单参数累计被拦次数硬封顶：族级化后不能对全拦目标逐族无限发包
+
+
+def classify_payload_family(payload):
+    """把 payload 归入检测族（纯函数，无 IO，可单测）。
+
+    族 = 一组会被同一类 WAF 规则拦下的 payload。族划分必须与 WAF 规则粒度同量级，
+    否则"按族放弃"依然会丢族。返回 or / and / time / union / quote / other。
+    """
+    up = str(payload or '').upper()
+    flat = up.replace(' ', '')
+    if any(k in up for k in ('SLEEP(', 'PG_SLEEP(', 'WAITFOR', 'DBMS_LOCK', 'BENCHMARK(')):
+        return 'time'
+    if 'UNION' in up:
+        return 'union'
+    if ' OR ' in up or "'OR" in flat or flat.startswith('OR'):
+        return 'or'
+    if ' AND ' in up or "'AND" in flat or flat.startswith('AND'):
+        return 'and'
+    if "'" in up or '"' in up:
+        return 'quote'
+    return 'other'
+
+
+class WafBlockTracker:
+    """WAF 族级拦截跟踪器（每次参数检测独立实例，避免跨轮/跨调用污染计数）。
+
+    事故背景见 `_WAF_FAMILY_BAIL` 上方注释：参数级 bail 让"只拦 OR 族"的 WAF
+    顺手丢掉 AND/时间族全部 payload ⇒ 真洞漏报。本类把判定下沉到族维度：
+
+    * 同族被拦达到 `family_bail` ⇒ 该族放弃（后续同族 payload 不再发请求）；
+    * 被放弃的族数达到 `abandon_families` ⇒ 放弃整个参数（泛规则 WAF）；
+    * 受保护族（默认 time）尚未尝试过时 ⇒ 暂不放弃整个参数（时间盲注是独立检测面，
+      其它族被拦不能替代它）。
+    """
+
+    def __init__(self, family_bail=_WAF_FAMILY_BAIL, abandon_families=_WAF_ABANDON_FAMILIES,
+                 protected_families=_WAF_PROTECTED_FAMILIES, global_bail=_WAF_GLOBAL_BAIL):
+        self._family_bail = max(1, int(family_bail or 1))
+        self._abandon_families = max(1, int(abandon_families or 1))
+        self._protected = tuple(protected_families or ())
+        self._global_bail = max(1, int(global_bail or 1))
+        self._counts = {}
+        self._exhausted = set()
+        self._total = 0
+
+    @property
+    def total(self):
+        """本参数累计被 WAF 阻断次数（族维度合计）。"""
+        return self._total
+
+    @property
+    def exhausted_families(self):
+        """已被放弃的族（排序后返回，便于日志）。"""
+        return sorted(self._exhausted)
+
+    def exhausted(self, family):
+        """该族是否已被放弃（放弃后不再为其发请求）。"""
+        return family in self._exhausted
+
+    def untried_families(self, remaining):
+        """remaining 中**从未被拦过**的族 —— 即一次请求都还没发出去的检测面。
+
+        只要还剩一个，就不能因封顶放弃整个参数：那些族没有观测依据，
+        "这个参数没有 SQLi" 这句话就还没有证据基础。
+        """
+        fam_set = set(remaining or ())
+        return sorted(f for f in fam_set if self._counts.get(f, 0) == 0)
+
+    def note_block(self, family, remaining=()):
+        """记一次族级阻断，返回后续动作：continue / skip_family / abandon_param。
+
+        `remaining` 传本参数还没跑到的 payload 族，用于判断封顶是否真该放弃参数。
+        """
+        self._total += 1
+        self._counts[family] = self._counts.get(family, 0) + 1
+        # 2026-11-09 修（test_detection_line1.py::test_sqli_waf_bypass_boolean_detected
+        # 随机漏报的真实根因）：旧实现只看累计拦截次数做全局封顶，而混淆变体会系统性
+        # 额外吃配额 —— obfuscate_payload() 把空格换成注释符、大小写混合、OR 换成 ||，
+        # 这类变体既命中 WAF 的注释符规则被 403，又因为不再含 " or " 被
+        # classify_payload_family 归入 other 族 ⇒ 只探测 OR 族就可能产生 or+other
+        # 共 3~4 次拦截 ⇒ total 触顶 ⇒ abandon_param ⇒ AND/quote/time 族一次都没发出
+        # 就被丢弃。是否加混淆由 random.random() 决定 ⇒ 同一用例时红时绿（实测 10 连跑
+        # 有 4 次全无 finding）。封顶本意只是不对全拦目标无限发包，而"全拦"的定义必须是
+        # 剩余族里没有未尝试过的 —— 否则封顶就变成了随机漏报发生器。
+        _untried = self.untried_families(remaining)
+        if self._total >= self._global_bail and not _untried:
+            self._exhausted.add(family)
+            return 'abandon_param'
+        if self._counts[family] < self._family_bail:
+            return 'continue'
+        self._exhausted.add(family)
+        if len(self._exhausted) >= self._abandon_families and not _untried:
+            return 'abandon_param'
+        return 'skip_family'
+
+    def protected_pending(self, families):
+        """受保护族（如时间盲注）是否还没被尝试过。"""
+        if self._total >= self._global_bail and not self.untried_families(families):
+            # 全局封顶已触发 **且** 剩余族全都被拦过 ⇒ 受保护族不再续命。
+            # 2026-11-09：旧实现只看 total 就无条件放弃，与 note_block 的新语义打架 ——
+            # 混淆变体在其它族上吃满配额时，时间盲注族（一次都没发过请求）会被一起丢掉。
+            return False
+        fam_set = set(families or ())
+        for _f in self._protected:
+            if _f in fam_set and self._counts.get(_f, 0) == 0:
+                return True
+        return False
+
+
+def _inside_long_token(text: str, start: int, end: int) -> bool:
+    """命中区间 `[start,end)` 是否被包在长度 >= _WAF_BODY_TOKEN_MIN_LEN 的长 token 内。
+
+    base64/长随机串里出现任意两三字母组合是必然事件，不是 WAF 措辞。
+    """
+    left = start
+    steps = 0
+    while left > 0 and text[left - 1] in _B64_CHARS and steps < _WAF_BODY_TOKEN_SCAN_CAP:
+        left -= 1
+        steps += 1
+    right = end
+    steps = 0
+    n = len(text)
+    while right < n and text[right] in _B64_CHARS and steps < _WAF_BODY_TOKEN_SCAN_CAP:
+        right += 1
+        steps += 1
+    return (right - left) >= _WAF_BODY_TOKEN_MIN_LEN
+
+
+def _body_signature_hits(resp_lower: str, sig: str) -> bool:
+    """正文侧的 WAF 签名匹配，带两道约束（2026-11-08 漏报事故后新增）。
+
+    约束 1 · 长度 < _WAF_BODY_SIG_MIN_LEN 的签名**只允许在响应头命中**。
+             `F5` / `X-Pan` 这类两三字符串在任意正文里都可能偶然出现；响应头是
+             边缘设备自己注入的强证据，正文不是。限在强证据面 ⇒ 既保留 F5 检出
+             （头里有 X-Cnection / X-F5-Client-IP / BigIP / F5），又不误判。
+    约束 2 · 命中若落在长 base64/字母数字 token 内部，忽略该次命中并继续向后找。
+    """
+    sig_l = str(sig or "").lower()
+    if not sig_l or len(sig_l) < _WAF_BODY_SIG_MIN_LEN:
+        return False
+    start = 0
+    while True:
+        idx = resp_lower.find(sig_l, start)
+        if idx < 0:
+            return False
+        if not _inside_long_token(resp_lower, idx, idx + len(sig_l)):
+            return True
+        start = idx + 1
+
+
 # 2026-10-18（反射型自证误报修复）：传输层哨兵 / 护栏降级文本的前缀。
 # core/utils.py:_http_request 在失败、去重、熔断、预算、护栏拦截时一律
 # **返回 status=0 且正文是下面这些字符串**（从不抛异常）。这些字符串里常常
@@ -126,6 +302,118 @@ def is_server_output(status, text) -> bool:
         return False
     return bool(str(text or "").lstrip())
 
+
+# 2026-11-08（70 条报告取证事故）：**反射 ≠ 报错**。
+#
+# 真实扫描（testaspnet，报告 report_http___testaspnet_vulnweb_com_20261108_045548_*）
+# 产出 70 条，其中 Spring4Shell 16 条 + prototype_pollution 8 条**全部不可复现**。
+# 根因不是签名表长短，是判据方向反了：
+#   if sig in text_lower and sig not in normal_text.lower():  报 High
+# 而 payload 本身就是 `class.module.classLoader...`，目标把 query 原样拼进
+# `<form action>` / 链接 ⇒ **只要反射就 100% 命中**，且必然 `sig not in 基线`。
+# 判据实际证明的是"我把 payload 发出去了并看到了它"，不是"服务端解析了它"。
+#
+# 这类误报比漏报更毒：它稳定复现、每次都报、参数换一个就多一条，
+# 会把报告淹没成噪声（本次 70 条里 34% 属此族）。
+_REFLECT_WINDOW_CHARS = 400
+
+
+def _payload_fragments(payload: str, min_len: int = 6) -> List[str]:
+    """把 payload 拆成可用于反射识别的片段（按分隔符切，保留够长的）。"""
+    raw = str(payload or "")
+    if not raw:
+        return []
+    parts = re.split(r"[&=;\s'\"<>()\[\]{},|]+", raw)
+    out: List[str] = []
+    for part in parts:
+        piece = part.strip()
+        if len(piece) >= min_len and piece not in out:
+            out.append(piece)
+    # 整串本身也是强反射证据
+    if len(raw) >= min_len and raw not in out:
+        out.insert(0, raw)
+    return out
+
+
+def _payload_variants(payload: str) -> List[str]:
+    """payload 在响应里可能出现的几种字面形态（原文 / percent-encoded / quote_plus）。
+
+    事故背景：目标把 query 原样拼进 <form action> 时通常是**编码后**文本，
+    只拿原文比对会漏判回声（2026-11-08 修 prototype_pollution 时实测）。
+    """
+    from urllib.parse import quote, quote_plus
+    out: List[str] = []
+    for v in (str(payload or ""), quote(str(payload or ""), safe=""), quote_plus(str(payload or ""))):
+        if len(v) >= 6 and v not in out:
+            out.append(v)
+    return out
+
+
+def is_likely_reflection(body: str, payload: str) -> bool:
+    """响应体是否只是把 **payload 原文反射回来**（而不是服务端解析后的报错）。
+
+    判据：payload 全串命中 ⇒ 反射（True）。
+          否则若 >= 2 个长度 >= 6 的 payload 片段命中 ⇒ 反射（True）。
+    用途：任何"响应里出现某特征词"型判据，在匹配前先过这一关；
+    反射文本绝不能当服务端解析证据（见 is_server_output 的同类事故）。
+    """
+    text = str(body or "")
+    if not text:
+        return False
+    raw = str(payload or "")
+    for variant in _payload_variants(raw):
+        if variant in text:
+            return True
+    hits = 0
+    for frag in _payload_fragments(raw):
+        if frag != raw and frag in text:
+            hits += 1
+            if hits >= 2:
+                return True
+    return False
+
+
+def find_signature_outside_payload(body: str, signatures, payload: str) -> str:
+    """返回首个「不是回声」的签名命中，无则返回空串。
+
+    两层排除（2026-11-08 事故驱动）：
+      1. 签名本身是 payload 的组成部分（class.module / __proto__ 这类）⇒ 只要目标
+         反射 query 就一定命中，这是回声不是解析证据，直接跳过；
+      2. 签名在响应里的那一次出现落在 payload 反射区间内 ⇒ 同样是回声，换下一次
+         出现继续找（避免「页面模板自带该词」与「反射回来」混为一谈）。
+    """
+    text = str(body or "")
+    if not text:
+        return ""
+    text_l = text.lower()
+    payload_l = str(payload or "").lower()
+    spans: List[Tuple[int, int]] = []
+    for variant in _payload_variants(payload_l):
+        _start = 0
+        while True:
+            _idx = text_l.find(variant, _start)
+            if _idx < 0:
+                break
+            spans.append((_idx, _idx + len(variant)))
+            _start = _idx + 1
+    for sig in (signatures or []):
+        sig_l = str(sig or "").lower()
+        if not sig_l:
+            continue
+        # 签名是 payload 组成部分时的处置（2026-11-08 二次修正）：
+        #   ① 响应里连 payload 都没找到（spans 空）⇒ 分不清「服务端自己吐的」
+        #      与「以编码/变形形态回显的」⇒ 保守跳过，不放行（误报比漏报毒）；
+        #   ② 响应里确实反射了 payload ⇒ 用区间排除法：落在反射区间内的是回声，
+        #      落在区间外的才是服务端独立输出（例如 Spring 真的抛了
+        #      「Invalid property class.module...」），此时必须认。
+        if sig_l in payload_l and not spans:
+            continue
+        pos = text_l.find(sig_l)
+        while pos >= 0 and any(a <= pos and pos + len(sig_l) <= b for a, b in spans):
+            pos = text_l.find(sig_l, pos + 1)
+        if pos >= 0:
+            return str(sig)
+    return ""
 
 def build_curl_command(url: str, method: str = "GET", data=None, headers: Optional[Dict] = None) -> str:
     """P2-5: 生成可执行的 curl 复现命令（供各引擎 findings 使用）。"""
@@ -980,7 +1268,7 @@ class BaseEngine(ABC):
         resp_lower = str(resp_text or "").lower()
         for waf_name, signatures in waf_signatures.items():
             for sig in signatures:
-                if sig.lower() in resp_lower:
+                if _body_signature_hits(resp_lower, sig):
                     return waf_name
         return None
 
@@ -1390,6 +1678,7 @@ class BaseEngine(ABC):
 
         return None
 
+
     def _waf_bypass_take(self) -> bool:
         """消耗一次 WAF 绕过预算（含子步骤 _verify_waf_bypass_success）。
 
@@ -1413,6 +1702,21 @@ class BaseEngine(ABC):
         counter = getattr(self, "_waf_blocked_count", None)
         if counter is None:
             counter = self._waf_blocked_count = {}
+        key = (url, param)
+        counter[key] = counter.get(key, 0) + 1
+        return counter[key]
+
+    def _note_unstable_block(self, url: str, param: str) -> int:
+        """记录一次「目标不稳定」（0/429/5xx 且无 SQL 报错特征），返回该参数累计次数。
+
+        2026-11-08：原先与 WAF 阻断共用 `_waf_blocked_count` 计数器 ⇒ 两条语义
+        不同的轴互相干扰（一次 500 + 一次 403 就凑够 `_WAF_BLOCK_BAIL`，WAF 只拦了
+        一族也被当成"持续阻断"）。拆成独立计数轴：WAF 阻断（按族）与目标不稳定
+        （按参数）互不影响。
+        """
+        counter = getattr(self, "_unstable_blocked_count", None)
+        if counter is None:
+            counter = self._unstable_blocked_count = {}
         key = (url, param)
         counter[key] = counter.get(key, 0) + 1
         return counter[key]
@@ -1511,6 +1815,36 @@ class BaseEngine(ABC):
             elapsed_2 = time.time() - start_time
 
             if elapsed_1 > 3.0 and elapsed_2 > 3.0:
+                # 2026-11-09（同类假确认 · WAF 绕过线的 A-B 延时）：旧口径「两次都 >3s」
+                # 是一个**绝对**阈值 —— 站点本身慢（冷启动 / 限速 / 后端慢）就能同时满足，
+                # 与「WAF 是否被绕过」无关。日志伪造、Log4j 时间差分两条历史假确认都是
+                # 同型缺陷（把绝对耗时当证据）。此处只在**本来就要判成功**的分支补一次
+                # 对照腿：同端点 benign 值连采 2 次。
+                #   · 对照腿也慢（中位数 >3s）或抖动极差 ≥1.5s ⇒ 该站点上延时无判别力
+                #     ⇒ 不判「稳定可复现的延时」，返回 False（结论交回反射/报错两条线）；
+                #   · 对照腿明显快于攻击腿 ⇒ 延时差真由注入造成，保留原语义返回 True。
+                # 只在可疑分支采样，正常路径请求数不变（预算纪律：_waf_bypass_take 共用）。
+                _ctrl_url = build_attack_url(url, param, "1", parsed_query) if param else url
+                _ctrl: List[float] = []
+                for _ci in range(2):
+                    if not self._waf_bypass_take():
+                        break
+                    _ct0 = time.time()
+                    _ctrl_resp = await safe_request(_ctrl_url, session, method="GET", timeout=30)
+                    if _ctrl_resp is None:
+                        continue
+                    _ctrl.append(time.time() - _ct0)
+                if len(_ctrl) < 2:
+                    return False
+                _ctrl_sorted = sorted(_ctrl)
+                _ctrl_median = (_ctrl_sorted[0] + _ctrl_sorted[1]) / 2.0
+                _ctrl_spread = _ctrl_sorted[-1] - _ctrl_sorted[0]
+                if _ctrl_median > 3.0 or _ctrl_spread >= 1.5:
+                    logger.debug(
+                        f"WAF 绕过 A-B 延时不可判定：对照腿中位数 {_ctrl_median:.2f}s / "
+                        f"极差 {_ctrl_spread:.2f}s ⇒ 站点本身慢或抖动，延时差无判别力"
+                    )
+                    return False
                 return True
         except Exception:  # noqa: BLE001
             logger.debug("suppressed exception (engine audit)")
@@ -1801,3 +2135,44 @@ async def _parse_response(resp):
     headers = dict(getattr(resp, 'headers', {}))
     return status, text, headers
 
+
+# P1-15b 状态复位（2026-11-08）：`_waf_blocked_count` / `_waf_bypass_failed` 都是
+# **实例级**可变状态，实例又由 `core.scanner._ENGINES` 进程级缓存持有 ⇒ 同一进程里
+# 每一轮评测/每一次重扫都继承上一轮的计数。后果是实测到的命中率抖动（同目标历史
+# 3/6、4/9）：上一轮被 403 拦两次 ⇒ `_WAF_BLOCK_BAIL=2` 立刻触发 ⇒ 这一轮整个参数
+# 的检测被提前 break，看起来像"引擎不行"。这两个计数描述的是**目标当下**的状态，
+# 不是引擎的固有属性，跨轮必须清零。
+#
+# `_WAF_BYPASS_FAILED_TTL=900.0` 设计上就允许 15 分钟内跳过重复绕过，说明它本意是
+# "同一个扫描内省请求"，不是"跨扫描省请求"。
+_WAF_STATE_ATTRS = ("_waf_blocked_count", "_waf_bypass_failed", "_waf_bypass_budget", "_unstable_blocked_count")
+
+
+def reset_waf_runtime_state(engines=None) -> int:
+    """清零引擎实例上的 WAF 阻断/绕过记忆，返回被清理的实例数。
+
+    供评测每轮开始（`scripts/eval_prf.py::_reset_runtime_state_between_rounds`）
+    与重扫入口调用；不传 `engines` 时清理注册表里的全部实例。
+    """
+    if engines is None:
+        try:
+            from vulnclaw.core.scanner import get_all_engines
+            engines = get_all_engines()
+        except Exception:  # noqa: BLE001 - 探测容错：单个 payload 的请求异常不影响整轮扫描
+            return 0
+    cleared = 0
+    for _eng in list(engines or []):
+        hit = False
+        for _attr in _WAF_STATE_ATTRS:
+            _v = getattr(_eng, _attr, None)
+            if not _v:
+                continue
+            try:
+                _v.clear()
+                hit = True
+            except AttributeError:
+                setattr(_eng, _attr, {})
+                hit = True
+        if hit:
+            cleared += 1
+    return cleared

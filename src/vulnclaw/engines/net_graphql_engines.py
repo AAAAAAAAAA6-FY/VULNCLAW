@@ -25,6 +25,43 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlencode as _urlencode
 
 
+# ---------------------------------------------------------------------------
+# 2026-11-09（GraphQL 端点判据副本统一）：本模块此前自带一份与
+# api_security_engines._graphql_probe_positive 语义不一致的判据副本
+# （裸 'data' in text / 'graphql' in text.lower() 子串 + 路径子串零请求判真）。
+# 探针实证（_probe_gql_fix）：/search?q=query 与 /graph 在 HTML 404 响应下仍判 True。
+# 统一修法：本文件只保留一份判据实现 _graphql_response_is_graphql，语义与
+# api_security_engines._graphql_probe_positive 逐条对齐（status 200/400、
+# __typename 子串、JSON 顶层 data/errors 键），并带两处有意差异（超集）：
+#   ① JSON 数组（HTTP JSON batch）任一元素为含 data/errors 键的 dict 也判 True
+#      —— 旧判据靠裸子串 'data' in text 恰好覆盖批量世界，收紧后必须显式保留，
+#      否则 graphql_http_batch_supported 等 scan 正例在发现阶段即 FN；
+#   ② 路径零请求判真收窄为「URL 路径段 == 候选端点名」精确匹配
+#      （见 _is_graphql_endpoint 注释），不再接受参数区/子串碰撞。
+# ---------------------------------------------------------------------------
+def _graphql_response_is_graphql(status: int, text: str) -> bool:
+    """GraphQL 探针应答判定（与 api_security_engines._graphql_probe_positive 对齐）。
+
+    判据：status 为 200/400，且（含 __typename 子串，或整体可解析为 JSON 且
+    顶层为 dict 含 data/errors 键，或顶层为 list 且任一元素为含 data/errors
+    键的 dict —— HTTP JSON batch）。刻意保留 data:null 为 True（合法 GraphQL
+    响应，要求非 null 会引入假阴性，与 api_security 侧产品决策一致）。
+    """
+    if status not in (200, 400):
+        return False
+    if "__typename" in text:
+        return True
+    try:
+        obj = json.loads(text)
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        return False
+    if isinstance(obj, dict):
+        return "data" in obj or "errors" in obj
+    if isinstance(obj, list):
+        return any(isinstance(e, dict) and ("data" in e or "errors" in e) for e in obj)
+    return False
+
+
 class GraphQLEngine(BaseEngine):
     name = "graphql"
     description = "GraphQL 攻击检测引擎"
@@ -33,7 +70,7 @@ class GraphQLEngine(BaseEngine):
         "/graphql", "/graphiql", "/playground", "/gql",
         "/api/graphql", "/v1/graphql", "/v2/graphql",
         "/graphql/console", "/graphql/playground", "/api/graphql/console",
-        "/query", "/api/query", "/graph", "/api/graph",
+        "/query", "/api/query",
         "/graphql/explorer", "/explorer"
     ]
 
@@ -90,9 +127,11 @@ class GraphQLEngine(BaseEngine):
         return None
 
     async def _is_graphql_endpoint(self, url: str, session) -> bool:
-        url_lower = url.lower()
-        if any(path in url_lower for path in self.GRAPHQL_PATHS):
-            return True
+        # 2026-11-09 终态：路径一律不做零请求判真 —— 判真只来自真实 POST 探针
+        # 的响应（status 200/400 且 __typename / JSON data|errors 键）。
+        # 理由：路径名只回答「像不像 GraphQL 端点」，不回答「是不是」；
+        # 恰好同名的普通页面（如某静态 /graph 页返回 JSON data 字段）会构成
+        # 事实 FP 面，探针多花 1 次请求换 FP 清零是划算交易。
 
         try:
             resp = await async_post(
@@ -108,7 +147,7 @@ class GraphQLEngine(BaseEngine):
                 text = await resp.text()
                 status = resp.status
 
-            if status == 200 and ('__typename' in text or 'data' in text):
+            if _graphql_response_is_graphql(status, text):
                 return True
         except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
             logger.debug("suppressed exception (engine audit)")
@@ -185,7 +224,7 @@ class GraphQLEngine(BaseEngine):
                         test_text = await test_resp.text()
                         test_status = test_resp.status
 
-                    if test_status in (200, 400) and ('__typename' in test_text or 'data' in test_text or 'graphql' in test_text.lower()):
+                    if _graphql_response_is_graphql(test_status, test_text):
                         endpoints.append(test_url)
                         logger.info(f"🎯 发现 GraphQL 端点: {test_url}")
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程

@@ -754,18 +754,16 @@ class CRLFEngine(BaseEngine):
                         f"响应头干净 → 不产出（弱证据不是漏洞证据）"
                     )
 
-                # ===== 检测日志伪造 =====
+                # ===== 日志伪造：只作诊断，不再产出 finding（2026-11-09 恒真放大器）=====
+                # payload 表自带 %0d%0a[ERROR]/[WARNING]/... 标签，目标只要把输入回显进
+                # 响应体，_has_log_forgery 整页正则即 100% 命中 ⇒ Medium 恒真。响应体里的
+                # 日志标签无法证明服务端日志被伪造（那是服务端侧证据，扫描器只见 HTTP 响应）。
+                # 真正的头注入已由上面 header_hit 分支（Critical）覆盖。不 return，继续测下一 payload。
                 if self._has_log_forgery(text):
-                    return {
-                        'url': url,
-                        'parameter': param,
-                        'payload': _sent_payload,
-                        'type': f'CRLF注入-日志伪造({desc})',
-                        'severity': 'Medium',
-                        'engine_confidence': '高',
-                        'evidence': f'检测到日志伪造特征: {text[:200]}',
-                        'recommendation': '对日志输入进行过滤'
-                    }
+                    self.log_debug(
+                        f"CRLF 参数 {param} 响应体命中日志标签（疑似 payload 回显），"
+                        f"响应头干净 -> 不产出日志伪造 finding"
+                    )
 
                 # ===== 响应差异：仅作诊断，**不再产出 finding** =====
                 # 2026-09-21 定点修复（人工复核实证为误报）：原实现在"响应内容差异 > 阈值"

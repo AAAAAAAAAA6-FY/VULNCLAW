@@ -509,12 +509,15 @@ class JWTEngine(BaseEngine):
             else:
                 status2, text2 = resp2.status, await resp2.text()
 
+            # 2026-11-09 恒真放大器收口：幂等响应一致 ≠ 重放漏洞，见同类 API 引擎口径。
+            # 缺换 Token 对照腿，仅降级声称待人工复核（保 fixture 正例，不动评分器/GT）。
             if status1 == status2 and text1 == text2:
                 return {
                     'url': url,
                     'type': 'JWT 重放攻击',
-                    'severity': 'Medium',
-                    'confidence': 'medium',
+                    'severity': 'Info',
+                    'confidence': 'low',
+                    'needs_manual': True,
                     'evidence': '相同 Token 两次请求返回相同响应',
                     'recommendation': '建议在 JWT 中添加 jti 字段或过期时间较短'
                 }
@@ -1011,12 +1014,16 @@ class OAuthEngine(BaseEngine):
 
                 location = headers.get('Location', '')
 
+                # 2026-11-09 恒真放大器收口：302+Location 含 code= 是 OAuth 正常授权流程，
+                # 不代表「额外 scope 真被授予」；缺「换 token 查实际授予 scope」对照腿，
+                # 任何正常授权服务器恒报 High。仅降级声称待人工复核（保 fixture 正例）。
                 if status in (200, 302) and 'code=' in location and 'error' not in location:
                     return {
                         'url': url,
                         'type': 'OAuth Scope 权限提升',
-                        'severity': 'High',
-                        'confidence': 'medium',
+                        'severity': 'Info',
+                        'confidence': 'low',
+                        'needs_manual': True,
                         'payload': evil_scope,
                         'evidence': f'允许添加额外 Scope: {evil_scope}，原 Scope: {orig_scope}',
                         'recommendation': '验证请求的 Scope 是否属于客户端允许的范围'

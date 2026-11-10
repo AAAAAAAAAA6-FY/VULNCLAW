@@ -19,7 +19,16 @@ from typing import Dict, List, Optional, Tuple
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get, async_post, build_attack_url
-from vulnclaw.engines.base import BaseEngine, enrich_finding
+# 原型污染特征词（2026-11-08）：与 payload 模板字面量同名，匹配前必须排除回声区间，
+# 否则「反射」会被当成「污染生效」。
+_PROTO_HINTS = ("__proto__", "prototype", "[object Object]")
+
+from vulnclaw.engines.base import (
+    BaseEngine,
+    enrich_finding,
+    find_signature_outside_payload,
+    is_likely_reflection,
+)
 
 
 # ============================================================
@@ -346,7 +355,15 @@ class PrototypePollutionEngine(BaseEngine):
                     continue
                 if marker not in text or marker in normal_text:
                     continue
-                if proto_hint.search(text):
+                # 2026-11-08 事故族（70 条里 prototype_pollution 8 条全部不可复现）：
+                # 原判据 proto_hint.search(text) 里 __proto__ / prototype 就是 payload
+                # 模板（见上方 payloads）自己的字面量，目标把 query 反射进页面即 100% 命中。
+                # 现在要求：① 响应不是 payload 回声；② 特征词出现在 payload 反射区间之外。
+                _sent_key = template.replace("vlcpp", marker)
+                if is_likely_reflection(text, _sent_key):
+                    self.log_debug(f"原型污染：响应只是 payload 回声，不计证据 {param}")
+                    continue
+                if find_signature_outside_payload(text, _PROTO_HINTS, _sent_key):
                     finding = self._make_finding(attack_url, param, f"{template}(value={marker})", desc, "Low", "low", status)
                     verified = await self._verify_pollution(url, marker, normal_text, session)
                     if verified:
@@ -702,6 +719,45 @@ class CssExfiltrationEngine(BaseEngine):
             return "<style> 块上下文"
         return None
 
+    # 2026-11-08（假确认修复 · CSS 外泄自我证明）：下面两个 helper 把
+    # "Token 落在 CSS 值上下文" 拆成**浏览器会不会真的解析它**这件事：
+    #   _css_context_present：响应里**有没有** CSS 值上下文（页面自带 sink？）；
+    #   _css_context_is_live  ：Token 所在的那个 CSS 上下文是不是**活**的——即
+    #     浏览器真会把它当 style 属性 / <style> 规则解析并去外带 url()。
+    # 为什么要区分"活/死"：我们的载荷自带 style=" / url(，目标把它 URL 编码后
+    # 回显（实测 testaspnet.vulnweb.com：%22 / %3d / %3a 全被编码）⇒ 页面里
+    # 那个 "url(" 只是**一段文本**，浏览器根本不会解析成 CSS ⇒ 拿它当 CSS 上下文
+    # 就是自我证明。
+
+    def _css_context_present(self, text: str) -> bool:
+        """响应里是否存在**任何** CSS 值上下文（url() / style 属性 / <style> 块）。"""
+        if not isinstance(text, str) or not text:
+            return False
+        if re.search(r'url\(\s*["\']?', text, re.I):
+            return True
+        if re.search(r'style\s*=\s*["\']', text, re.I):
+            return True
+        if re.search(r'<style\b[^>]*>', text, re.I):
+            return True
+        return False
+
+    def _css_context_is_live(self, token: str, text: str) -> bool:
+        """Token 所在的那段 CSS 是不是**活的**（浏览器真会解析并外带）。
+
+        判据：Token 落在 style="..." 属性的值里且该属性内含 url( ，或落在
+        <style> 块里的 url( 内 ⇒ 浏览器会真的发起对 url() 的请求（可外带）。
+        反之（Token 只出现在一段被编码过的文本里，如 action="...%22...url(...)"）
+        ⇒ 浏览器不会解析成 CSS ⇒ 只是回显，不是 CSS sink。
+        """
+        if not isinstance(text, str) or not token:
+            return False
+        tok = re.escape(token)
+        if re.search(r'style\s*=\s*["\'][^"\']*url\([^)]*' + tok, text, re.I):
+            return True
+        if re.search(r'<style\b[^>]*>[^<]*url\([^)]*' + tok, text, re.I | re.S):
+            return True
+        return False
+
     async def check(
         self,
         url: str,
@@ -717,6 +773,41 @@ class CssExfiltrationEngine(BaseEngine):
         token = secrets.token_hex(6)  # 12 位唯一 Token
         payload = self._build_payload(token)
         attack_url = build_attack_url(url, param, payload, parsed_query)
+        # ================================================================
+        # 2026-11-08（假确认修复 · CSS 外泄自我证明）：加一条**对照腿**。
+        # 病灶：我们注入的载荷本身就带 style=" / url(，目标原样回显时，
+        # "Token 落在 CSS 值上下文" 这件事是**我们自己造出来的**（自我证明）。
+        # 实测 testaspnet.vulnweb.com：tbPassword 是 ASP.NET 自身控件名，页面
+        # 本来就带 49 个 style 属性；注入后 Token 落进 <form action="..."> 的
+        # URL 反射里（连 style=/url( 都被目标 URL 编码成 %3d / %3a），仍被判成
+        # url() 值上下文 ⇒ Medium confirm，复核为假确认。
+        # 对照腿：先用**不含任何 CSS 语法**的纯 Token 探同一端点，得到基线形态。
+        #   闸① 基线响应里**本来就存在** CSS 值上下文 ⇒ 否则该端点没有 CSS sink
+        #        ⇒ 不报（找不到基线上下文 ⇒ 不报）。
+        #   闸② 攻击腿看到的 CSS 上下文必须是**活的**（浏览器真会解析成 style 属性
+        #        并去外带 url()）⇒ 真阳性；否则那个上下文只存在于我们注入载荷的
+        #        编码回显里 ⇒ 自我证明 ⇒ 不报。
+        #        （对照腿里的 probe_ctx 仅用于证据说明：它=页面自带 sink 时，
+        #          攻击腿即便不是活的也说明页面本身就把反射值放进了 CSS。）
+        # ================================================================
+        probe_url = build_attack_url(url, param, token, parsed_query)
+        try:
+            probe_resp = await async_get(probe_url, session=session, timeout=settings.timeout, no_retry=True)
+        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            self.log_debug(f"CSS 外泄对照腿异常 {param}: {e}")
+            return None
+        if probe_resp is None:
+            return None
+        probe_text = probe_resp[1] if isinstance(probe_resp, tuple) else ""
+        if not isinstance(probe_text, str) or not probe_text:
+            return None
+        # 闸①：基线响应里必须本来就存在 CSS 值上下文（找不到基线上下文 ⇒ 不报）
+        if not self._css_context_present(probe_text):
+            self.log_debug(f"CSS 外泄基线响应无 CSS 值上下文 {param} ⇒ 不报")
+            return None
+        # 对照腿里纯 Token 落到的 CSS 上下文（None = 页面没把反射值放进 CSS 上下文）
+        probe_ctx = self._css_context(token, probe_text)
+        _base_css_ctx = probe_ctx or "CSS 值上下文"
         try:
             resp = await async_get(attack_url, session=session, timeout=settings.timeout, no_retry=True)
             if resp is None:
@@ -734,6 +825,32 @@ class CssExfiltrationEngine(BaseEngine):
         ctx = self._css_context(token, text)
         if ctx is None:
             return None
+        # 2026-11-09（自我证明收口 · 补漏）：**对照腿里的 Token 也必须自己落进 CSS
+        # 上下文**（probe_ctx 非空 = 页面本来就把反射值放进 style / url() / <style>，
+        # 那个上下文与我们的载荷语法无关）。probe_ctx 为空 ⇒ 页面从不把值放进 CSS，
+        # 攻击腿里冒出来的 CSS 上下文只可能来自我们载荷自带的 style= / url( ⇒ 自证 ⇒ 不报。
+        # 为什么不只判 is_live：目标把载荷**原样**回显到文本节点时，载荷自身就含 url(
+        # ⇒ is_live 在载荷文本上恒为真，据此判定即自证（2026-11-09 实测抓到的残留路径；
+        # 部分编码回显 style%3D 也令整串剥离不可靠，故本判据不依赖字符串手术）。
+        if probe_ctx is None:
+            self.log_debug(
+                f"CSS 外泄对照腿 Token 未落入 CSS 上下文（probe=None, attack={ctx}）{param} "
+                f"⇒ 攻击腿的上下文只可能来自注入载荷 ⇒ 不报（自我证明排除）"
+            )
+            return None
+        # 闸②（反自我证明）：CSS 上下文必须是**活的**——浏览器真会把它当 CSS 解析
+        # 并去取 url()。判据：Token 落在 style="..." 属性值内或 <style> 块内，且
+        # 同一上下文里含 url(。
+        # 为什么必须判"活"：我们注入的载荷自带 style=" / url(，目标把它 URL 编码后
+        # 回显（实测 testaspnet.vulnweb.com：%22 / %3d / %3a 全被编码）⇒ 页面里
+        # 那个 "url(" 只是**一段文本**，浏览器不会解析成 CSS ⇒ 拿它当 CSS 上下文
+        # 就是自我证明（本次误报的根因）。
+        _page_owned_sink = bool(probe_ctx) and ctx == probe_ctx
+        if not (_page_owned_sink or self._css_context_is_live(token, text)):
+            self.log_debug(
+                f"CSS 外泄上下文非活且非页面自带（ctx={ctx}, probe={probe_ctx}）{param} ⇒ 不报（自我证明排除）"
+            )
+            return None
 
         finding = {
             'url': attack_url,
@@ -745,7 +862,12 @@ class CssExfiltrationEngine(BaseEngine):
             'confidence': 'high',
             'evidence': (
                 f'用户可控参数 `{param}` 注入的 12 位 Token `{token}` 回显进 CSS 值上下文'
-                f'（{ctx}），且基线响应无此 Token；可构造 CSS Exfiltration 载荷'
+                f'（{ctx}，已剥除本次注入片段后该上下文仍成立 ⇒ 非自我证明），'
+                f'且基线响应无此 Token；对照腿（同端点 + 纯 Token、无 CSS 语法）'
+                f'证实该端点会把参数值放进 CSS 上下文（{_base_css_ctx}，纯 Token 自身即落入其中'
+                f' ⇒ 该上下文不是我们载荷造的），且本次回显落在'
+                f'**活的** CSS 上下文（style 属性 / <style> 块内的 url()）⇒ 浏览器真会外带，'
+                f'不是自我证明；可构造 CSS Exfiltration 载荷'
                 f'（background-image:url / @import url）让浏览器把敏感数据随请求外泄到攻击者域'
             ),
             'status_code': status,

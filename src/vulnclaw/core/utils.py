@@ -793,8 +793,16 @@ async def get_shared_session(target: Optional[str] = None) -> aiohttp.ClientSess
 
     # --- slow path: 初始化 / 切 target / 重启 closed session ---
     async with _SHARED_SESSION_LOCK:
-        # 双检：避免多个并发任务同时穿过 fast path 后重复新建 session
-        if target and target != _LAST_TARGET and _SHARED_SESSION is not None:
+        # 2026-11-05（爬虫 Session is closed 翻案·方案B）：target 比对先做
+        # 尾斜杠归一化——CLI 传 `http://t/` 而探测层传 `http://t`（rstrip 后）
+        # 时，原样字符串比对误判「切 target」直接 close 共享会话，把持有旧
+        # 引用的爬虫/迭代探索器全部毒哑。同一 URL 两种写法必须视为同一目标。
+        _norm_t = lambda u: (u or "").rstrip("/")  # noqa: E731
+        if (
+            target
+            and _norm_t(target) != _norm_t(_LAST_TARGET)
+            and _SHARED_SESSION is not None
+        ):
             # 2026-10-03：原为无条件 `await close()`，会把**正被他人持有**的会话抽走
             # （见文件头"共享会话租约"注释）。改为按租约判定：有人用就先记账。
             await _close_if_unleased(_SHARED_SESSION)
@@ -844,7 +852,7 @@ async def get_shared_session(target: Optional[str] = None) -> aiohttp.ClientSess
             register_session(_SHARED_SESSION)
             _LAST_TARGET = target
             await _load_and_filter_cookies(_SHARED_SESSION, target)
-        elif target and target != _LAST_TARGET:
+        elif target and _norm_t(target) != _norm_t(_LAST_TARGET):
             _LAST_TARGET = target
             _SHARED_SESSION.cookie_jar.clear()
             reset_http_budget()  # 换目标 ⇒ 重置单目标请求预算
@@ -3093,6 +3101,23 @@ async def _http_request(
     if proxy:
         kwargs['proxy'] = proxy
 
+    # 2026-11-05（爬虫 Session is closed 翻案·方案A 的**撤回**）：
+    # 曾经的写法是「调用方手里的 session 已 closed ⇒ 落回共享会话重发」。
+    # 该写法被既有守卫 `tests/test_self_inflicted_breaker_guard.py::
+    # test_closed_session_does_not_increment_target_failure` 明确钉死为**缺陷**：
+    # 已关闭的会话必须**如实抛** `Session is closed`（status 0 + 错误文本）且
+    # **不涨**目标失败计数——「换个会话偷偷重发」会把「我们的会话被关了」伪装成
+    # 「这次请求正常」，既吞掉真实故障，也让计数与实际出网次数脱钩。
+    # ⇒ 这里**不做**落回；`except Exception` 分支的 `_is_self_inflicted_error`
+    # 守卫（utils.py:3206-3211）负责保证它不计入目标失败、不触发自我熔断。
+    # 真正的根因修复在别处：
+    #   ① 租约化——`core/scanner.py` / `core/verification_gateway.py` 改用
+    #      `shared_session_lease()`，不再在 finally 里关掉别人还在用的共享会话；
+    #   ② 目标归一化——`get_shared_session()` slow path 的 `_norm_t`（:800）
+    #      抹平尾斜杠差异，避免「同一目标的两种写法」被误判成切目标而关会话。
+    # （防御式取值的教训：`session.closed` 对测试替身（`_RecordingSession` /
+    #   `_ArchiveFakeSession`）不存在，直接读会 AttributeError 把 17 条守卫
+    #   一起打红；本文件其它 `.closed` 读取点都已用 `getattr` 兜底。）
     if session is None and use_shared:
         session = await get_shared_session()
 

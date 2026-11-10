@@ -383,7 +383,11 @@ class IDOREngine(BaseEngine):
         for pat in self.SENSITIVE_PATTERNS.values():
             mb = _re.search(pat, base)
             mt = _re.search(pat, txt)
-            if mt and (not mb or mt.group(0) != mb.group(0)):
+            # 2026-11-09（恒真放大器）：原判据「txt 命中且值与 base 不同即报」对
+            # 公共页两侧各有不同静态资源 hash/nonce 恒真（实测 High）。收紧为
+            # 「base 该类别零命中、txt 才出现」= 注入后新出现他人 PII。真 IDOR
+            # （同一路径属主切换）由下面 JSON 身份叶子键展平分支接住。
+            if mt and not mb:
                 return True
         # 不同的 UUID/对象标识
         ub = set(_re.findall(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', base, _re.I))
@@ -870,12 +874,15 @@ class IDOREngine(BaseEngine):
                     low_accessible = [
     r for r in accessible if role_privilege.get(r) == '低权限']
                     if low_accessible:
+                        # 2026-11-09 恒真放大器收口：len>100 catch-all + 泛词命中是 SPA/页脚
+                        # 兜底页常态，缺高低权限响应差分 ⇒ 任何站点恒报 High。仅降级声称。
                         findings.append({
                             'url': test_url,
                             'type': '垂直越权-低权限访问管理路径',
-                            'severity': 'High',
-                            'engine_confidence': '高',
-                            'confidence': 'high',
+                            'severity': 'Info',
+                            'engine_confidence': '低',
+                            'confidence': 'low',
+                            'needs_manual': True,
                             'evidence': f"低权限角色可访问管理路径 {path}: {', '.join(low_accessible)}",
                             'accessible_roles': accessible,
                             'role_privilege': role_privilege,

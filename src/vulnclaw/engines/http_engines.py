@@ -61,6 +61,58 @@ def is_shared_cacheable(cache_control: str) -> bool:
             return True
     return False
 
+
+def _expires_allows_shared_cache(expires_value: str) -> bool:
+    """`Expires` 响应头是否**仍指向未来**（缓存可继续复用）。
+
+    2026-11-09：原先两处判据写作 `bool(resp_headers.get('Expires'))` —— 只要头存在
+    就算可缓存，而 `Expires: 0` / `Expires: Thu, 01 Jan 1970 00:00:00 GMT` 的语义
+    恰好是「已过期、必须回源」。这里补上日期语义；解析失败时**退化为老行为**
+    （存在即真），不因判据升级而丢证据。
+    """
+    raw = str(expires_value or '').strip()
+    if not raw:
+        return False
+    if raw in ('0', '-1'):
+        return False
+    try:
+        import datetime as _dt
+        from email.utils import parsedate_to_datetime
+
+        dt = parsedate_to_datetime(raw)
+        if dt is None:
+            return True
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        return dt > _dt.datetime.now(_dt.timezone.utc)
+    except Exception:  # noqa: BLE001 - 解析失败保守按老行为
+        return True
+
+
+def response_allows_shared_cache(headers) -> bool:
+    """**响应级**共享缓存判据：一次判完 `Cache-Control` 与 `Expires`。
+
+    它不是一个新口径 —— 内部只做两件事：把 `Cache-Control` 原样交给全仓唯一判据
+    `is_shared_cacheable`，把 `Expires` 交给 `_expires_allows_shared_cache`。
+    存在的理由是：引擎里需要判「这份**响应**能不能被共享缓存」，而
+    `is_shared_cacheable` 的入参是 Cache-Control 字符串，调用方各自补 `Expires`
+    分支时就会写出第二套子串判据（本文件 :1005/:1019 历史形态）。
+    """
+    if not isinstance(headers, dict):
+        try:
+            headers = dict(headers or {})
+        except Exception:  # noqa: BLE001 - 非映射按无头处理
+            headers = {}
+    cc = headers.get('Cache-Control', '')
+    # RFC 9111 §4.2：Cache-Control 一旦出现即**优先于** Expires —— 两者冲突以
+    # Cache-Control 为准。因此只有「响应根本没给 Cache-Control」时才回落到 Expires。
+    # 旧写法让 no-store + 未来 Expires 也判可缓存，与 is_shared_cacheable 记录的
+    # 2026-11-01 误判是同一枚硬币的两面。
+    if str(cc or '').strip():
+        return is_shared_cacheable(cc)
+    return _expires_allows_shared_cache(headers.get('Expires', ''))
+
+
 def _emit_finding(engine: str, draft: Dict, response_context: Optional[Dict]=None) -> List[Dict]:
     """T1 发射瓶颈点：draft 过 emitter 契约闸门后返回入账 finding 列表。
 
@@ -80,7 +132,7 @@ class SecurityHeadersEngine(BaseEngine):
     """HTTP 安全头检测引擎"""
     name = 'security_headers'
     description = 'HTTP 安全头检测引擎'
-    SECURITY_HEADERS = {'Strict-Transport-Security': {'required': True, 'description': 'HSTS - 强制 HTTPS', 'severity': 'High', 'expected': 'max-age', 'min_age': 31536000, 'check_preload': True}, 'Content-Security-Policy': {'required': True, 'description': 'CSP - 内容安全策略', 'severity': 'High', 'expected': 'default-src', 'check_default_src': True}, 'X-Frame-Options': {'required': True, 'description': '点击劫持防护', 'severity': 'Medium', 'expected': ['DENY', 'SAMEORIGIN']}, 'X-Content-Type-Options': {'required': True, 'description': 'MIME 嗅探防护', 'severity': 'Medium', 'expected': 'nosniff'}, 'Referrer-Policy': {'required': True, 'description': 'Referrer 策略', 'severity': 'Medium', 'expected': ['no-referrer', 'same-origin', 'strict-origin', 'strict-origin-when-cross-origin']}, 'Permissions-Policy': {'required': False, 'description': '权限策略', 'severity': 'Low', 'expected': ['geolocation', 'microphone', 'camera']}, 'X-XSS-Protection': {'required': False, 'description': 'XSS 防护（已废弃）', 'severity': 'Low', 'expected': ['1', '1; mode=block']}, 'Cache-Control': {'required': False, 'description': '缓存控制', 'severity': 'Medium', 'expected': 'no-cache, no-store, must-revalidate'}, 'Pragma': {'required': False, 'description': '缓存控制（兼容）', 'severity': 'Low', 'expected': 'no-cache'}}
+    SECURITY_HEADERS = {'Strict-Transport-Security': {'required': True, 'description': 'HSTS - 强制 HTTPS', 'severity': 'Medium', 'expected': 'max-age', 'min_age': 31536000, 'check_preload': True}, 'Content-Security-Policy': {'required': True, 'description': 'CSP - 内容安全策略', 'severity': 'Medium', 'expected': 'default-src', 'check_default_src': True}, 'X-Frame-Options': {'required': True, 'description': '点击劫持防护', 'severity': 'Medium', 'expected': ['DENY', 'SAMEORIGIN']}, 'X-Content-Type-Options': {'required': True, 'description': 'MIME 嗅探防护', 'severity': 'Medium', 'expected': 'nosniff'}, 'Referrer-Policy': {'required': True, 'description': 'Referrer 策略', 'severity': 'Medium', 'expected': ['no-referrer', 'same-origin', 'strict-origin', 'strict-origin-when-cross-origin']}, 'Permissions-Policy': {'required': False, 'description': '权限策略', 'severity': 'Low', 'expected': ['geolocation', 'microphone', 'camera']}, 'X-XSS-Protection': {'required': False, 'description': 'XSS 防护（已废弃）', 'severity': 'Low', 'expected': ['1', '1; mode=block']}, 'Cache-Control': {'required': False, 'description': '缓存控制', 'severity': 'Medium', 'expected': 'no-cache, no-store, must-revalidate'}, 'Pragma': {'required': False, 'description': '缓存控制（兼容）', 'severity': 'Low', 'expected': 'no-cache'}}
     COOKIE_SECURITY_FLAGS = {'Secure': 'Cookie 仅通过 HTTPS 传输', 'HttpOnly': 'Cookie 不可被 JavaScript 访问', 'SameSite': 'Cookie 跨站请求限制', 'SameSite=Strict': 'Cookie 仅同站发送', 'SameSite=Lax': 'Cookie 同站或顶层导航发送'}
 
     async def check(self, url: str, param: str, normal_resp: Tuple[int, str, Dict], parsed_query: str, session, **kwargs) -> Optional[Dict]:
@@ -93,14 +145,24 @@ class SecurityHeadersEngine(BaseEngine):
         logger.info(f'🛡️ 开始 HTTP 安全头检测: {target}')
         try:
             resp = await async_get(target, session=session, timeout=settings.timeout)
+            status = 0
             if isinstance(resp, tuple):
-                resp[0]
+                status = resp[0] if len(resp) > 0 else 0
                 headers = resp[2] if len(resp) > 2 else {}
                 text = resp[1]
             else:
+                status = getattr(resp, 'status_code', 0) or 0
                 headers = resp.headers
                 text = await resp.text()
-            for header_name, config in self.SECURITY_HEADERS.items():
+            # 2026-11-08：安全头检查只对 **2xx** 响应做。
+            # 理由：错误页（404/403/5xx）的安全头缺失是**服务端默认错误模板**的
+            # 特征，不代表应用层缺头 ⇒ 旧行为把 HTTP 404 也当正常页面查，
+            # 报出"缺少安全头"的误报（真实扫描里出现 2 条）。
+            try:
+                is_2xx = 200 <= int(status) < 300
+            except (TypeError, ValueError):
+                is_2xx = False
+            for header_name, config in (self.SECURITY_HEADERS.items() if is_2xx else ()):
                 header_value = headers.get(header_name, '')
                 result = self._check_security_header(header_name, header_value, config)
                 if result:
@@ -125,7 +187,7 @@ class SecurityHeadersEngine(BaseEngine):
             return [{'url': target, 'type': '安全头检测失败', 'severity': 'Info', 'evidence': f'无法获取响应头: {e}', 'recommendation': '检查目标是否可达'}]
         score = max(0, score)
         severity = 'High' if score < 60 else 'Medium' if score < 80 else 'Low' if score < 90 else 'Info'
-        if findings:
+        if findings and is_2xx:
             findings.extend(_emit_finding(self.name, {'url': target, 'type': 'Security Headers 综合评分', 'severity': severity, 'evidence': f"评分: {score}/100, 发现 {len([f for f in findings if f.get('severity') in ['Critical', 'High']])} 个高危问题", 'score': score, 'total_issues': len(findings), 'recommendation': self._get_recommendation(score, findings)}))
         logger.info(f'✅ 安全头检测完成: 评分 {score}/100, 发现 {len(findings)} 个问题')
         return findings
@@ -171,7 +233,7 @@ class SecurityHeadersEngine(BaseEngine):
     def _check_csp(self, header_value: str, config: Dict) -> Optional[Dict]:
         header_lower = header_value.lower()
         if 'default-src' not in header_lower:
-            return {'type': 'CSP 缺乏 default-src', 'severity': 'High', 'evidence': 'Content-Security-Policy 未包含 default-src', 'recommendation': "在 CSP 中设置 default-src 'self' 作为后备"}
+            return {'type': 'CSP 缺乏 default-src', 'severity': 'Medium', 'evidence': 'Content-Security-Policy 未包含 default-src', 'recommendation': "在 CSP 中设置 default-src 'self' 作为后备"}
         if 'unsafe-inline' in header_lower:
             return {'type': 'CSP 允许 unsafe-inline', 'severity': 'Medium', 'evidence': 'CSP 包含 unsafe-inline，可能被 XSS 利用', 'recommendation': '避免使用 unsafe-inline，改用 nonce 或 hash'}
         if 'unsafe-eval' in header_lower:
@@ -923,7 +985,7 @@ class CachePoisonEngine(BaseEngine):
             result = await self._test_header_injection(target, header_name, header_value, normal_status, normal_text, session)
             if result:
                 findings.extend(_emit_finding(self.name, result))
-        deception_findings = await self._test_cache_deception(target, normal_headers, session)
+        deception_findings = await self._test_cache_deception(target, normal_headers, session, normal_text=normal_text, normal_status=normal_status)
         findings.extend(deception_findings)
         poison_key_findings = await self._test_cache_key_pollution(target, session)
         findings.extend(poison_key_findings)
@@ -991,8 +1053,12 @@ class CachePoisonEngine(BaseEngine):
                 status1 = resp1.status
                 text1 = await resp1.text()
                 resp_headers1 = dict(resp1.headers)
-            cache_control1 = (resp_headers1.get('Cache-Control') or '').lower()
-            cacheable1 = bool(resp_headers1.get('Expires')) or (cache_control1 and 'no-store' not in cache_control1 and ('private' not in cache_control1))
+            # 2026-11-09 口径统一：原先此处是自写子串判据
+            # （'no-store' not in ... and 'private' not in ...），漏 must-revalidate /
+            # no-cache，且把 max-age=0 判成可缓存 —— 与 is_shared_cacheable 语义分叉。
+            # test_shared_cacheable_single_entry_point 的 AST 守卫只查 ast.In，
+            # 本处是 ast.NotIn ⇒ 长期漏网；改调响应级共享判据（内部只委托唯一入口）。
+            cacheable1 = response_allows_shared_cache(resp_headers1)
             if not cacheable1:
                 return None
             resp2 = await async_get(url, session=session, timeout=timeout)
@@ -1005,15 +1071,14 @@ class CachePoisonEngine(BaseEngine):
             if header_value in text2 or header_value in str(resp_headers2.values()):
                 return {'type': f'缓存投毒-头反射({header_name})', 'url': url, 'severity': 'High', 'evidence': f'第一阶段带注入头请求后，第二阶段响应仍反射注入值 {header_value}', 'payload': f'{header_name}: {header_value}', 'recommendation': '禁止在响应中反射用户可控的头，或确保缓存键安全'}
             if status1 != normal_status or abs(len(text1) - len(normal_text)) > 100:
-                cache_control = (resp_headers1.get('Cache-Control') or '').lower()
-                cacheable = bool(resp_headers1.get('Expires')) or (cache_control and 'no-store' not in cache_control and ('private' not in cache_control))
+                cacheable = response_allows_shared_cache(resp_headers1)
                 if cacheable:
                     return {'type': f'缓存投毒-响应差异({header_name})', 'url': url, 'severity': 'Info', 'evidence': f'注入 {header_name} 后响应变化，但未确认缓存投毒', 'payload': f'{header_name}: {header_value}', 'recommendation': '进一步验证缓存行为'}
         except Exception as e:
             logger.debug(f'缓存投毒测试失败: {e}')
         return None
 
-    async def _test_cache_deception(self, url: str, normal_headers: Dict, session) -> List[Dict]:
+    async def _test_cache_deception(self, url: str, normal_headers: Dict, session, normal_text: str = '', normal_status: int = 0) -> List[Dict]:
         findings = []
         urlparse(url)
         timeout = settings.timeout
@@ -1031,6 +1096,24 @@ class CachePoisonEngine(BaseEngine):
                 content_type = resp_headers.get('Content-Type', '')
                 if status == 200 and ('html' in content_type.lower() or 'json' in content_type.lower()):
                     if len(text) > 100 and ('<html' in text.lower() or '{' in text):
+                        # 2026-11-09 护栏①：与基线同形的 catch-all 路由不算缓存欺骗。
+                        # SPA / 通配路由对任意路径（含 /test.css）都返回同一个 index.html，
+                        # 旧判据仅凭 "静态后缀 + html 正文" 即报 High，是恒真放大器。
+                        _base = (normal_text or '').strip()
+                        _cur = (text or '').strip()
+                        if _base and _cur:
+                            _ratio = abs(len(_cur) - len(_base)) / max(1, len(_base))
+                            if _cur == _base or _ratio < 0.1:
+                                logger.debug(f'静态路径 {test_url} 与基线同形（长度比 {_ratio:.0%}），按 catch-all 跳过')
+                                continue
+                        # 护栏②：响应明确禁止共享缓存时，缓存欺骗前提不成立。
+                        # 复用全仓唯一口径 is_shared_cacheable，不在此重写子串判据
+                        # （test_shared_cacheable_single_entry_point 的 AST 守卫会拦独立 Compare）。
+                        # 无 Cache-Control 头时不做判断：缓存代理默认可能缓存静态后缀路径。
+                        _cc = str(resp_headers.get('Cache-Control') or '').strip()
+                        if _cc and not is_shared_cacheable(_cc):
+                            logger.debug(f'静态路径 {test_url} 明确禁止共享缓存，跳过')
+                            continue
                         findings.extend(_emit_finding(self.name, {'type': '缓存欺骗(Web Cache Deception)', 'url': test_url, 'severity': 'High', 'evidence': f'访问 {test_url} 返回了 {content_type} 内容（正常应返回静态资源），可能存在缓存欺骗', 'payload': f'/test.{ext}', 'recommendation': '确保静态资源路径不会返回动态内容，并对缓存键进行严格控制'}))
                         break
             except Exception as e:
@@ -1042,14 +1125,18 @@ class CachePoisonEngine(BaseEngine):
         timeout = settings.timeout
         test_params = [('normal', 'cacheprobe7x9q'), ('evil', '<script>alert(1)</script>'), ('evil', '../../../etc/passwd'), ('evil', 'http://evil.com')]
         baseline_text = ''
+        baseline_headers: Dict = {}
         try:
             base_resp = await async_get(url, session=session, timeout=timeout)
             if isinstance(base_resp, tuple):
                 baseline_text = base_resp[1] or ''
+                baseline_headers = base_resp[2] or {}
             else:
                 baseline_text = await base_resp.text()
+                baseline_headers = dict(base_resp.headers)
         except Exception:
             baseline_text = ''
+            baseline_headers = {}
         for param_name, param_value in test_params:
             try:
                 if '?' in url:
@@ -1066,7 +1153,14 @@ class CachePoisonEngine(BaseEngine):
                     findings.extend(_emit_finding(self.name, {'url': test_url, 'type': f'缓存键污染-参数反射({param_name})', 'severity': 'Medium', 'evidence': f'参数 {param_name}={param_value} 被反射到响应中', 'param': param_name, 'value': param_value, 'recommendation': '避免将用户输入作为缓存键的一部分'}))
                 cache_control = resp_headers.get('Cache-Control', '')
                 if is_shared_cacheable(cache_control):
-                    if param_value in text and param_value not in baseline_text or (param_value in str(resp_headers) and 'evil' in param_name):
+                    # 2026-11-09 加固：响应头分支原先只判「本次响应头里出现了 evil 值」，
+                    # 无基线对照 ⇒ 任何把上游/入参打进调试头（X-Cache-Debug 之类）的站点
+                    # 都会命中 High。基线响应头里本来就有该值 ⇒ 站点头回显是常态，
+                    # 不构成本次注入被缓存的证据。
+                    _hdr_echo_in_baseline = bool(baseline_headers) and param_value in str(baseline_headers.values())
+                    _body_proof = param_value in text and param_value not in baseline_text
+                    _header_proof = (param_value in str(resp_headers) and 'evil' in param_name and not _hdr_echo_in_baseline)
+                    if _body_proof or _header_proof:
                         findings.extend(_emit_finding(self.name, {'url': test_url, 'type': '缓存键污染-可缓存参数', 'severity': 'High', 'evidence': f'包含参数的响应被缓存 ({param_name}={param_value})', 'param': param_name, 'value': param_value, 'recommendation': '不要在缓存键中包含用户输入'}))
             except Exception as e:
                 logger.debug(f'缓存键污染检测失败: {e}')

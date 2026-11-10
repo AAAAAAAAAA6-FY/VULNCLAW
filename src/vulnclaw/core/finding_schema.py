@@ -283,6 +283,7 @@ SCHEMA_ADDITIVE_KEYS: Tuple[str, ...] = (
     # （见 `_has_native_verification_signal`），KEV/EPSS 刻意不在其中。
     # 缺数据时恒定给 False / 0.0，与其它附加键同一契约。
     "kev_known_exploited", "epss_score",
+    "finding_kind",
 )
 
 
@@ -743,6 +744,79 @@ def build_oob(finding: Any) -> Dict[str, Any]:
 
 
 # ============================================================
+# finding_kind：真漏洞 vs 配置建议（advisory）—— 唯一真源
+# ============================================================
+#: finding 里承载"这条是漏洞还是配置建议"的键名。
+FINDING_KIND_KEY = "finding_kind"
+#: 真漏洞（默认档）。
+KIND_VULNERABILITY = "vulnerability"
+#: 配置建议 / 加固建议（不是可利用漏洞，报告里单列到 advisories）。
+KIND_ADVISORY = "advisory"
+
+#: 明确属于"配置建议"而非可利用漏洞的 finding 类型（**精确匹配**）。
+#: 刻意不做 category 级判定 —— category="hardening" 这类粗粒度标签会把
+#: 真正的漏洞（例如二进制加固类检查）一并降级成建议。
+ADVISORY_TYPES = frozenset({
+    "X-Content-Type-Options 配置错误",
+    "Referrer-Policy 配置弱",
+    "Cache-Control 缺乏缓存控制",
+    "HSTS 缺乏 max-age",
+    "HSTS max-age 过短",
+    "HSTS 缺乏 includeSubDomains",
+    "CSP 缺乏 default-src",
+    "CSP 允许 unsafe-inline",
+    "CSP 允许 unsafe-eval",
+    "CSP default-src 过于宽泛",
+    "X-Frame-Options 配置无效",
+    "Security Headers 综合评分",
+    "安全头检测失败",
+    "服务器版本泄露",
+    "Server 头版本泄露",
+    "X-Powered-By 头泄露技术栈",
+    "ASP.NET 版本泄露",
+    "ASP.NET MVC 版本泄露",
+    "X-Generator 头泄露技术信息",
+    "missing_security_headers",
+})
+
+#: 同族前缀（安全头族 / 目录与信息文件存在性）。
+ADVISORY_PREFIXES = (
+    "缺少安全头: ",
+    "建议添加安全头: ",
+    "发现目录: ",
+    "信息文件: ",
+)
+
+
+def classify_finding_kind(finding: Any) -> str:
+    """判定一条 finding 是**真漏洞**还是**配置建议**（advisory）。
+
+    口径（显式、可测、fail-safe）：
+
+    1. 已显式带 ``finding_kind`` 的，尊重显式值（已定稿结论不被改写）；
+    2. 否则按**精确类型表** ``ADVISORY_TYPES`` 命中 ⇒ advisory；
+    3. 否则按**前缀表** ``ADVISORY_PREFIXES`` 命中 ⇒ advisory；
+    4. 其余（含未知类型、缺字段、非 dict）⇒ **vulnerability**。
+
+    ⚠️ 第 4 条是刻意的 fail-safe：宁可多算一条漏洞，也不把没见过的类型
+    悄悄降级成"建议"，从而把真实漏洞从报告里抹掉。
+    """
+    if not isinstance(finding, dict):
+        return KIND_VULNERABILITY
+    explicit = str(finding.get(FINDING_KIND_KEY) or "").strip().lower()
+    if explicit in (KIND_VULNERABILITY, KIND_ADVISORY):
+        return explicit
+    ftype = str(finding.get("type") or "").strip()
+    if not ftype:
+        return KIND_VULNERABILITY
+    if ftype in ADVISORY_TYPES:
+        return KIND_ADVISORY
+    for prefix in ADVISORY_PREFIXES:
+        if ftype.startswith(prefix):
+            return KIND_ADVISORY
+    return KIND_VULNERABILITY
+
+# ============================================================
 # 归一化入口
 # ============================================================
 def to_schema_v1(finding: Any) -> Dict[str, Any]:
@@ -777,6 +851,8 @@ def to_schema_v1(finding: Any) -> Dict[str, Any]:
         out["epss_score"] = float(out.get("epss_score") or 0.0)
     except (TypeError, ValueError):
         out["epss_score"] = 0.0
+    # finding_kind：真漏洞 vs 配置建议（判定唯一真源见 classify_finding_kind）
+    out[FINDING_KIND_KEY] = classify_finding_kind(out)
     return out
 
 
@@ -868,6 +944,9 @@ __all__ = [
     # 合规模式（HackerOne 核心不合格清单）
     "COMPLIANCE_MODE_ENV", "compliance_mode_enabled",
     "classify_core_ineligible", "split_core_ineligible",
+    # finding_kind：真漏洞 vs 配置建议
+    "FINDING_KIND_KEY", "KIND_VULNERABILITY", "KIND_ADVISORY",
+    "ADVISORY_TYPES", "ADVISORY_PREFIXES", "classify_finding_kind",
 ]
 
 

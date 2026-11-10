@@ -20,8 +20,53 @@ from vulnclaw.core.utils import (
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.oob_channel import local_oob_ldap_base, wait_local_oob
-from vulnclaw.engines.base import BaseEngine, is_server_output
+from vulnclaw.engines.base import (
+    BaseEngine, is_server_output, is_likely_reflection,
+    find_signature_outside_payload,
+)
 from typing import Dict, List, Optional, Tuple
+
+
+#: SSRF 回显特征的**唯一权威串表**（服务 banner / 内网系统文件 / 云元数据专有串）。
+#: 为什么单点维护：指标表（SSRF_INDICATORS）与回显证据表（_SSRF_REPLY_SIGNS）
+#: 必须同一套口径 —— 两处各写一遍必然漂移，而漂移出来的**泛词**就是误报放大器
+#: （2026-11-08 审计 M9/M10：旧指标表混进 '220' / 'SSH' / 'instance' /
+#: '127.0.0.1' 等泛词，判定又是裸子串扫描 => 任意普通页面都能报出 High SSRF）。
+SSRF_REPLY_SIGNS: tuple = (
+    # Linux 系统文件（/etc/passwd、/proc/self/environ）
+    "root:x:0:0", "root:*:0:0", "daemon:/usr/sbin",
+    "PATH=/", "HOSTNAME=", "PWD=/",
+    # Windows 系统文件（win.ini / 注册表）
+    "[fonts]", "[extensions]", "for 16-bit app support", "HKEY_LOCAL_MACHINE",
+    # SSH banner（**专有前缀**；裸 'SSH' / 'ssh' 已是泛词）
+    "SSH-2.0-", "SSH-1.99-",
+    # Redis / MongoDB / MySQL 专有应答串
+    "-ERR unknown command", "redis_version:", "# Server",
+    "It looks like you are trying to access MongoDB",
+    "mysql_native_password",
+    # 云元数据（AWS / GCP / Azure / 阿里云）**响应体**专有键名。
+    # ⚠️ 2026-11-08 回放实测：本表曾含 "latest/meta-data" 与
+    #    "iam/security-credentials" / "instance/attributes" / "computeMetadata" /
+    #    "metadata.google.internal" / "100.100.100.200" / "instance-identity" ——
+    #    这些**全是请求 URL 的路径或主机名**，不是云元数据的响应内容（AWS 返回的是
+    #    键名清单：ami-id / hostname / instance-id …）。结果是"页面回显了注入的 URL"
+    #    被当成"取回了元数据"：70 条历史样本回放中，SSRF 3 条里有 2 条仅因响应体
+    #    出现 payload 自带的路径片段而仍然成立。这属于**第三形态恒真判据
+    #    （签名属于自家 payload 的组成）**，必须从签表剔除，而不是靠调用方记得先剥离。
+    "ami-id", "instance-id",
+    # Elasticsearch / Kafka / Zookeeper / Memcached 专有串
+    '"cluster_name"', '"number_of_nodes"', "Zookeeper version",
+    "STAT pid", "STAT version",
+    # Redis 无冒号形态（dict:// 回显：$1\r\nredis_version\r\n）
+    "redis_version",
+)
+
+#: 权威表里**不能**单独当 High 判据的串（普通页面 / 教程 / 文档里也会出现）。
+#: 它们仍留在 SSRF_REPLY_SIGNS 内 —— 长度差异分支只当"疑似"证据，不直接定 High。
+_SSRF_NON_INDICATOR_SIGNS = frozenset((
+    "PATH=/", "HOSTNAME=", "PWD=/", "# Server",
+    "metadata.google.internal", "100.100.100.200", "latest/meta-data",
+))
 
 
 class SSRFEngine(BaseEngine):
@@ -226,29 +271,79 @@ class SSRFEngine(BaseEngine):
         except Exception:  # noqa: BLE001 - 保全失败退回基类结果，绝不影响主流程
             return head
 
-    # ===== SSRF 响应特征 =====
+    # ===== SSRF 响应特征（2026-11-08 收紧：泛词恒真 => 误报放大器）=====
+    # 口径（与模块级 SSRF_REPLY_SIGNS **单一权威表**同源，不造第二套判据）：
+    #   ① 指标表 = 权威表里**可作 High 判据**的专有串；普通页面 / 文档里也会出现
+    #      的串在 _SSRF_NON_INDICATOR_SIGNS 内显式排除；
+    #   ② 数字类（'220' 等）**不进串表**（裸 anywhere 命中 = 恒真），改由
+    #      _SSRF_PROTOCOL_PATTERNS 做**协议应答位置专用判定**；
+    #   ③ 'internal_secret' 是靶场 / 自建服务的 SSRF 回显标记
+    #      （tests/test_detection_line1.py 钉住）。
     SSRF_INDICATORS = [
-        # 云元数据特征
-        'ami-id', 'instance-id', 'public-keys', 'security-credentials',
-        'meta-data', 'user-data', 'instance-identity',
-        'computeMetadata', 'project-id', 'service-accounts',
-        'ram/security-credentials', 'instance', 'api-version',
+        s for s in SSRF_REPLY_SIGNS if s not in _SSRF_NON_INDICATOR_SIGNS
+    ] + ['internal_secret']
 
-        # 内网服务特征
-        'Redis', 'redis_version', 'MySQL', 'PostgreSQL', 'MongoDB',
-        'Elasticsearch', 'Kibana', 'Prometheus', 'Grafana',
-        'Druid', 'Stat Monitor', 'Zookeeper', 'Kafka',
+    #: 协议应答形态的**专用判据**（数字类不允许裸 anywhere 命中）。
+    #: 口径：应答码必须落在**协议应答位置**（行首 / 引用前缀 '>' 之后），且同行
+    #: 带该协议的**特征形态** => "220 items"、"API version 220" 这类普通页面
+    #: 数字不命中，而真 SMTP / FTP banner 命中。
+    _SSRF_PROTOCOL_PATTERNS = (
+        # SMTP / FTP 220 greeting（220 mail.x ESMTP Postfix / 220 ProFTPD 1.3.5）
+        re.compile(
+            r'(?im)(?:^|>)[ \t]*220[ \t]+[^\r\n]*'
+            r'\b(?:esmtp|smtp|proftpd|vsftpd|pure-?ftpd|filezilla)\b'
+        ),
+        # SMTP 250 能力行（250-AUTH PLAIN / 250-SIZE ... / 250-STARTTLS）
+        re.compile(
+            r'(?im)(?:^|>)[ \t]*250[ \t]*-[ \t]*'
+            r'(?:AUTH|PIPELINING|SIZE|STARTTLS|DSN|ENHANCEDSTATUSCODES|8BITMIME)\b'
+        ),
+        # SMTP 错误应答（421 / 450 / 500 / 502 / 503 / 554，带 SMTP 特征形态）
+        re.compile(
+            r'(?im)(?:^|>)[ \t]*(?:421|450|500|502|503|554)[ \t]+[^\r\n]*'
+            r'\b(?:esmtp|smtp)\b'
+        ),
+        # Docker Engine API /version 的专有 JSON 字段
+        re.compile(r'(?i)"(?:ApiVersion|MinAPIVersion|DockerRootDir)"[ \t]*:[ \t]*"\d'),
+        # SSH 主机公钥行（ssh-rsa AAAA... / ssh-ed25519 AAAA...）
+        re.compile(
+            r'(?im)^[ \t]*ssh-(?:rsa|dss|ed25519|ecdsa-sha2-nistp\d+)'
+            r'[ \t]+AAAA[A-Za-z0-9+/]{20,}'
+        ),
+        # MySQL 真 greeting（版本号 + build 形态且在行首；裸 'MySQL' 是泛词）
+        re.compile(
+            r'(?im)^[ \t]*\d+\.\d+\.\d+[ \t]*-[ \t]*'
+            r'(?:debug|log|commercial)\b'
+        ),
+        # PostgreSQL / MongoDB 真 greeting（产品名 + 版本号）
+        re.compile(r'(?im)^[ \t]*PostgreSQL[ \t]+\d+\.\d+'),
+        re.compile(r'(?im)^[ \t]*MongoDB[ \t]+shell[ \t]+version[ \t]+v\d+\.\d+'),
+    )
 
-        # 文件内容特征
-        'root:', 'nobody:', 'daemon:', 'bin:',
-        'internal_secret',  # 靶场/自建服务 SSRF 回显特征
-        'Windows Registry', 'HKEY_LOCAL_MACHINE',
-        '127.0.0.1', 'localhost',
+    #: 云元数据的**专有键名 / 路径**（普通页面不会带这些形态）。
+    _SSRF_CLOUD_KEYS = (
+        'ami-id', 'instance-id', 'instance-identity',
+        'iam/security-credentials', 'ram/security-credentials',
+        'computeMetadata', 'instance/attributes', 'Metadata-Flavor',
+    )
 
-        # 协议特征
-        'ssh-rsa', 'SSH', 'ssh',
-        '220', 'HELO', 'EHLO',
-    ]
+    #: 云元数据 JSON 文档（AWS IMDS / Azure IMDS / GCP）的**专有键**。
+    #: 必须是 JSON 键值形态（"key": "value"）=> 页面里的普通 JS 变量名不命中。
+    _SSRF_CLOUD_JSON_RE = re.compile(
+        r'(?i)"(?P<cloud_key>amiId|instanceId|instanceType|availabilityZone'
+        r'|privateIp|reservationId|ownerId|resourceGroupName|subscriptionId'
+        r'|vmSize|vmId|azEnvironment|machineType|machineId|projectId)"'
+        r'[ \t]*:[ \t]*"'
+    )
+
+    #: 上述 JSON 键里**单独出现即可判定**的强专有键（弱键如 instanceId /
+    #: privateIp 需要成组出现，避免命中普通前端页面里的 JS 对象）。
+    _SSRF_CLOUD_JSON_STRONG = frozenset((
+        'amiid', 'instancetype', 'availabilityzone', 'reservationid', 'ownerid',
+        'resourcegroupname', 'subscriptionid', 'vmsize', 'vmid', 'azenvironment',
+        'machinetype', 'machineid', 'projectid',
+    ))
+
 
     async def check(
         self,
@@ -399,7 +494,7 @@ class SSRFEngine(BaseEngine):
                     threshold=0.3
                 )
                 if has_diff and len(text) > 100:
-                    real_evidence = self._ssrf_reply_evidence(text)
+                    real_evidence = self._ssrf_reply_evidence(text, payload)
                     if not real_evidence:
                         # 只有长度变化，没有内网回显特征 ⇒ 不足以判 SSRF
                         self.log_debug(
@@ -500,11 +595,44 @@ class SSRFEngine(BaseEngine):
         return out
 
     def _has_ssrf_indicator(self, text: str) -> bool:
-        """检测 SSRF 响应特征"""
-        text_lower = text.lower()
+        """检测 SSRF 响应特征（**专用判定**，不是裸子串扫描）。
+
+        三层口径：
+        ① 协议应答形态（数字类专用判定）：应答码必须落在**协议应答位置**
+           （行首 / 引用前缀后）且同行带协议特征形态 => "220 items" 这类
+           普通页面数字不命中，真 SMTP / FTP banner 命中；
+        ② 服务 banner / 内网系统文件 / 云元数据的**专有串**
+           （SSRF_INDICATORS，与 SSRF_REPLY_SIGNS 同一套证据口径，
+           大小写不敏感）；
+        ③ 云元数据专有形态（复用 _is_cloud_metadata 单一判据）。
+
+        ⚠️ 历史缺陷（2026-11-08 修复，审计 M9/M10）：旧实现是"表内任意串
+        anywhere 命中"，而旧表混着 '220' / 'SSH' / 'ssh' / 'instance' /
+        'api-version' / 'HELO' / 'EHLO' / '127.0.0.1' / 'localhost' /
+        'MySQL' / 'Redis' / 'root:' 等**泛词** => 任意页面含这些词就报
+        High SSRF（误报放大器）。
+        """
+        body = str(text or "")
+        if not body.strip():
+            return False
+
+        # ① 协议应答形态（数字类专用判定，不允许裸 anywhere）
+        for pattern in self._SSRF_PROTOCOL_PATTERNS:
+            try:
+                if pattern.search(body):
+                    return True
+            except Exception:  # noqa: BLE001 - 单个正则异常不影响主判定
+                continue
+
+        # ② 服务 banner / 系统文件 / 云元数据专有串
+        low = body.lower()
         for indicator in self.SSRF_INDICATORS:
-            if indicator.lower() in text_lower:
+            if indicator.lower() in low:
                 return True
+
+        # ③ 云元数据专有形态（JSON 文档 / 专有键名）
+        if self._is_cloud_metadata(body):
+            return True
         return False
 
     def _extract_ssrf_evidence(self, text: str, payload: str) -> str:
@@ -527,46 +655,45 @@ class SSRFEngine(BaseEngine):
         return text[:200]
 
     def _is_cloud_metadata(self, text: str) -> bool:
-        """检测是否为云元数据响应"""
-        cloud_indicators = [
-            'ami-id', 'instance-id', 'security-credentials',
-            'meta-data', 'user-data', 'instance-identity',
-            'computeMetadata', 'project-id', 'service-accounts',
-            'ram/security-credentials'
-        ]
-        text_lower = text.lower()
-        for indicator in cloud_indicators:
-            if indicator.lower() in text_lower:
+        """检测是否为云元数据响应（**专用判定**：专有键名 / JSON 键形态）。
+
+        ⚠️ 2026-11-08 收紧：旧表含 'meta-data' / 'user-data' / 'project-id' /
+        'service-accounts' / 'security-credentials' 等**普通页面也可能出现**的
+        泛词 => 正文里出现 "user-data"、"service-accounts" 就被判成云元数据
+        SSRF（与 SSRF_INDICATORS 同源的恒真放大器）。
+        """
+        body = str(text or "")
+        if not body.strip():
+            return False
+        low = body.lower()
+        for indicator in self._SSRF_CLOUD_KEYS:
+            if indicator.lower() in low:
                 return True
+        try:
+            keys = set()
+            for match in self._SSRF_CLOUD_JSON_RE.finditer(body):
+                keys.add(match.group("cloud_key").lower())
+            if len(keys) >= 2:
+                return True
+            for key in keys:
+                if key in self._SSRF_CLOUD_JSON_STRONG:
+                    return True
+        except Exception:  # noqa: BLE001 - 正则异常不影响主判定
+            pass
         return False
 
     #: 内网服务/系统文件的**回显特征**（只有真被服务端取回才会出现）。
     #: 为什么必须白名单而不是"长度变化"：payload 字符串被目标页面反射
     #: （`<input value="http://127.0.0.1">`）同样让长度变化，但**什么都没证明**。
     #: 这些串的共同点：它们只可能来自**被请求的那个内网目标**的响应体。
-    _SSRF_REPLY_SIGNS: tuple = (
-        # Linux 系统文件
-        "root:x:0:0", "root:*:0:0", "daemon:/usr/sbin",   # /etc/passwd
-        "PATH=/", "HOSTNAME=", "PWD=/",                    # /proc/self/environ
-        # Windows 系统文件
-        "[fonts]", "[extensions]", "for 16-bit app support",  # win.ini
-        # SSH / 常见服务 banner
-        "SSH-2.0-", "SSH-1.99-",
-        # Redis / MongoDB / MySQL / PostgreSQL 特征
-        "-ERR unknown command", "redis_version:", "# Server",
-        "It looks like you are trying to access MongoDB",
-        "mysql_native_password",
-        # 云元数据（AWS/GCP/Azure/阿里云）键名
-        "ami-id", "instance-id", "iam/security-credentials",
-        "computeMetadata", "metadata.google.internal",
-        "instance/attributes", "Metadata-Flavor",
-        "100.100.100.200", "latest/meta-data",
-        # Elasticsearch / Kafka / Zookeeper / Memcached
-        '"cluster_name"', '"number_of_nodes"', "Zookeeper version",
-        "STAT pid", "STAT version",
-    )
+    #: 内网服务/系统文件的**回显特征**（引用模块级权威表 SSRF_REPLY_SIGNS，
+    #: 与 SSRF_INDICATORS 同一套口径 —— 不允许两张表各写一遍而漂移）。
+    #: 为什么必须白名单而不是"长度变化"：payload 字符串被目标页面反射
+    #: （例如 <input value="http://127.0.0.1">）同样让长度变化，但**什么都没证明**。
+    #: 这些串的共同点：它们只可能来自**被请求的那个内网目标**的响应体。
+    _SSRF_REPLY_SIGNS: tuple = SSRF_REPLY_SIGNS
 
-    def _ssrf_reply_evidence(self, text: str) -> str:
+    def _ssrf_reply_evidence(self, text: str, payload: str = "") -> str:
         """从响应体里找**只可能来自内网目标**的回显特征。
 
         返回命中的特征串（截断），找不到返回空串。
@@ -578,6 +705,14 @@ class SSRFEngine(BaseEngine):
         body = str(text or "")
         if not body:
             return ""
+        # 先剥离 payload 的反射形态（原文 / percent-encoded / quote_plus / %40）：
+        # 回显 URL 的页面会把 "169.254.169.254"、"metadata.google.internal" 这类
+        # **请求侧**字面量原样带进正文，那不是"取回了内网内容"的证据。
+        # 判据的分界线：签名必须来自**响应内容**，不能来自**请求**。
+        if payload:
+            body = self._strip_payload_refl(body, payload)
+            if not body.strip():
+                return ""
         low = body.lower()
         for sign in self._SSRF_REPLY_SIGNS:
             if sign.lower() in low:
@@ -825,9 +960,27 @@ class SSRFEngine(BaseEngine):
             ports: 要扫描的端口列表
         """
         if ports is None:
-            ports = [22, 80, 443, 3306, 5432, 6379, 27017, 9200, 9092, 2181, 11211]
+            ports = list(self._DEFAULT_INTERNAL_PORTS)
 
         findings = []
+
+        # ==========================================================================
+        # 2026-11-08 判据重写（报告取证事故：70 条里「内网服务发现」类不可复现）
+        # ==========================================================================
+        # 原判据：`if status < 400 and len(text) > 10:` ⇒ 报 `SSRF-内网服务发现(service)`。
+        # 这是**恒真判据**：把 `http://127.0.0.1:<port>` 注入任意参数，只要目标页面把参数
+        # 原样回显（`<input value="http://127.0.0.1:6379">`），status 必 < 400、长度必 > 10，
+        # 于是 11 个端口全部命中。再看 `_detect_service_by_banner`：banner 匹配不上就返回
+        # `port_service_map.get(port, "Unknown")` —— **按端口号猜服务**，与响应内容无关，
+        # 却把「Unknown」也当发现写进报告。同一函数在本文件的兄弟判据（`_extract_cloud_metadata`
+        # 的 `else text[:200]`）曾犯过完全一样的错。
+        #
+        # 现在必须同时满足三条：
+        #   ① 是服务端真实输出（控制面哨兵不算）；
+        #   ② 响应体里出现 `_ssrf_reply_evidence` 的真回显特征（只有真被取回才会有）；
+        #   ③ 与**对照端口**的响应不同（对照取一个几乎必然关闭的端口）。
+        # 三条任一不满足 ⇒ 不报（fail-closed），只留 debug。
+        control_text = await self._control_probe_text(url, param, parsed_query, session)
 
         for port in ports:
             payload = f"http://127.0.0.1:{port}"
@@ -841,24 +994,76 @@ class SSRFEngine(BaseEngine):
                 else:
                     status, text = resp.status, await resp.text()
 
-                if status < 400 and len(text) > 10:
-                    # 检测服务特征
-                    service = self._detect_service_by_banner(text, port)
-                    findings.append({
-                        'url': url,
-                        'parameter': param,
-                        'payload': payload,
-                        'port': port,
-                        'service': service,
-                        'type': f'SSRF-内网服务发现({service})',
-                        'engine_confidence': '中',
-                        'evidence': f"端口 {port} 可访问，服务: {service}",
-                        'diff_ratio': 0.5
-                    })
+                text = text if isinstance(text, str) else ""
+
+                # ① 控制面哨兵（[REQUEST-FAILED] / Blocked by egress/ 等）不是服务端输出
+                if not is_server_output(status, text):
+                    self.log_debug(f"内网端口 {port}: 非服务端响应 (status={status})，跳过")
+                    continue
+
+                # ③ 与对照端口同形 ⇒ 无法区分「端口开着」与「页面在回显参数」
+                if control_text is not None and text == control_text:
+                    self.log_debug(f"内网端口 {port}: 与对照端口响应完全相同 ⇒ 回显，不判")
+                    continue
+
+                # ② 必须拿到只可能来自内网目标的回显特征
+                evidence_hit = self._ssrf_reply_evidence(text, payload)
+                if not evidence_hit:
+                    self.log_debug(
+                        f"内网端口 {port}: status={status} 但无内网回显特征 "
+                        f"⇒ 不足以证明出站（回显/长度变化不算），不判")
+                    continue
+
+                service = self._detect_service_by_banner(text, port)
+                findings.append({
+                    'url': url,
+                    'parameter': param,
+                    'payload': payload,
+                    'port': port,
+                    'service': service,
+                    'type': f'SSRF-内网服务发现({service})',
+                    'engine_confidence': '高',
+                    'confidence': 'high',
+                    'evidence': (
+                        f"端口 {port} 的回显含内网目标特征 `{evidence_hit}`，"
+                        f"且与对照端口响应不同 —— 服务端确实发起了对该端口的请求"
+                    ),
+                    'diff_ratio': 0.5,
+                    'ssrf_reply_evidence': evidence_hit,
+                })
             except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                 logger.debug("suppressed exception (engine audit)")
 
         return findings
+
+    #: 内网端口枚举的默认端口表（保持原值，行为兼容）
+    _DEFAULT_INTERNAL_PORTS = (22, 80, 443, 3306, 5432, 6379, 27017, 9200, 9092, 2181, 11211)
+
+    #: 对照端口：选一个几乎必然关闭的高位端口，用于证明「响应差异来自端口本身」
+    _CONTROL_PORT = 6553
+
+    async def _control_probe_text(
+        self, url: str, param: str, parsed_query: str, session,
+    ) -> Optional[str]:
+        """取对照端口的响应体，作为「页面在回显参数」的基线。
+
+        对照不通（服务端报错/超时）时返回 None —— 此时无法做同形比对，
+        判据退化为「仍须有 `_ssrf_reply_evidence` 真特征」，不会因此放宽。
+        """
+        try:
+            payload = f"http://127.0.0.1:{self._CONTROL_PORT}"
+            ctrl_url = build_attack_url(url, param, payload, parsed_query)
+            resp = await async_get(ctrl_url, session=session, timeout=5)
+            if isinstance(resp, tuple):
+                status, text = resp[0], resp[1]
+            else:
+                status, text = resp.status, await resp.text()
+            text = text if isinstance(text, str) else ""
+            if not is_server_output(status, text):
+                return None
+            return text
+        except Exception:  # noqa: BLE001 - 对照失败不阻断主判定
+            return None
 
     def _detect_service_by_banner(self, text: str, port: int) -> str:
         """根据 Banner 和端口检测服务类型"""
@@ -897,7 +1102,20 @@ class SSRFEngine(BaseEngine):
             if banner in text_lower:
                 return service
 
-        return port_service_map.get(port, 'Unknown')
+        # 2026-11-08：不再 `return port_service_map.get(port, "Unknown")`。
+        # 按端口号返回服务名与响应内容无关（端口 6379 有响应 ≠ 那是 Redis），
+        # 而 "Unknown" 被当发现写进报告更是纯噪声。三种文件头特征也补上：
+        # 它们只可能来自被取回的目标文件。
+        file_map = {
+            "root:x:0:0": "Linux-/etc/passwd",
+            "[fonts]": "Windows-win.ini",
+            "ssh-2.0-": "SSH",
+        }
+        for sign, service in file_map.items():
+            if sign in text_lower:
+                return service
+
+        return 'Unknown'
 
 
 class XXEEngine(BaseEngine):
@@ -935,24 +1153,23 @@ class XXEEngine(BaseEngine):
         ('<?xml version="1.0"?><!DOCTYPE root [<!ENTITY xxe SYSTEM "http://127.0.0.1:9999/">]><root>&xxe;</root>', "端口探测"),
     ]
 
+    # ==========================================================================
+    # 2026-11-08 重写（报告取证事故：XXE 类条目 100% 不可复现）
+    # ==========================================================================
+    # 原表里有 8 个**恒真**成员：`DOCTYPE` / `ENTITY` / `SYSTEM` / `<?xml` 是我们
+    # 自己 payload 的组成部分，目标只要回显参数就命中；`Connection refused` /
+    # `Connection timed out` / `Unknown host` 是任意服务的通用网络错误文案；
+    # `Redis` / `MySQL` / `PostgreSQL` / `MongoDB` 是任意页面都可能出现的普通词。
+    # 现在只留「只可能来自被取回文件/被真正出站」的特征串。
     XXE_INDICATORS = [
-        'root:', 'nobody:', 'daemon:', 'bin:', 'sys:',
-        'games:', 'man:', 'lp:', 'mail:', 'news:',
-        '[boot loader]', '[operating systems]',
+        'root:x:0:0', 'root:*:0:0', 'nobody:x:', 'daemon:/usr/sbin',
+        'bin/bash', '[boot loader]', '[operating systems]',
         'Windows Registry', 'HKEY_LOCAL_MACHINE',
-        '<?php', '<?xml', 'DB_PASSWORD', 'SECRET_KEY',
+        'DB_PASSWORD=', 'SECRET_KEY=',
         'java.io.FileNotFoundException',
-        'No such file or directory',
         'Cannot find the declaration of element',
-        'Entity not found',
-        'XML parsing error',
-        'DOCTYPE', 'ENTITY', 'SYSTEM',
-        'Connection refused',
-        'Connection timed out',
-        'Unknown host',
-        'ami-id', 'instance-id', 'meta-data',
-        'computeMetadata', 'project-id',
-        'Redis', 'MySQL', 'PostgreSQL', 'MongoDB',
+        'ami-id', 'instance-id', 'iam/security-credentials',
+        'computeMetadata', 'metadata.google.internal',
     ]
 
     # 安全加固响应的显式拒绝语义（fail-closed：这是"未中招"的证据，不是漏洞特征）。
@@ -1014,6 +1231,38 @@ class XXEEngine(BaseEngine):
         if is_static:
             payloads = payloads[:8]
 
+        # ==========================================================================
+        # 2026-11-08 新增良性对照基线
+        # ==========================================================================
+        # 没有这条基线就无法区分「服务端解析了 XML 并取回文件」与「服务端只是把
+        # 请求体原样吐回来」。对照体与攻击体同形（同样的 XML 声明/包裹），只是不含
+        # DOCTYPE/ENTITY —— 若两者响应完全一致，说明服务端对 XML 内容毫无区分力，
+        # 任何差异都只能来自字符串拼接，不构成 XXE 证据。
+        _benign_xml = '<?xml version="1.0"?><root>vulnclaw_benign_probe</root>'
+        _benign_text = None
+        try:
+            if '?' in url or param:
+                _b_url = build_attack_url(url, param, _benign_xml, parsed_query)
+                _b_resp = await async_get(
+                    _b_url, session=session,
+                    headers={'Content-Type': 'application/xml'},
+                    timeout=settings.timeout,
+                )
+            else:
+                _b_resp = await async_post(
+                    url, data=_benign_xml,
+                    headers={'Content-Type': 'application/xml'},
+                    session=session, timeout=settings.timeout,
+                )
+            if isinstance(_b_resp, tuple):
+                _b_st, _b_tx = _b_resp[0], _b_resp[1]
+            else:
+                _b_st, _b_tx = _b_resp.status, await _b_resp.text()
+            if is_server_output(_b_st, _b_tx):
+                _benign_text = _b_tx if isinstance(_b_tx, str) else None
+        except Exception:  # noqa: BLE001 - 对照失败不阻断主判定（判据退化为更强要求）
+            _benign_text = None
+
         for payload, desc in payloads:
             if compliant:
                 await asyncio.sleep(0.3)
@@ -1068,7 +1317,18 @@ class XXEEngine(BaseEngine):
                             return bypass_result
                         continue
 
-                    if self._has_xxe_indicator(text):
+                    if not is_server_output(status, text):
+                        self.log_debug(f"XXE: 非服务端响应 (status={status})，跳过")
+                        continue
+
+                    # 与良性 XML 对照同形 ⇒ 服务端对 XML 内容无区分力，
+                    # 任何「命中」都只是字符串拼接的产物。
+                    if _benign_text is not None and text == _benign_text:
+                        self.log_debug(
+                            f"XXE: 与良性 XML 对照响应完全相同 ⇒ 回显，不判 ({desc})")
+                        continue
+
+                    if self._has_xxe_indicator(text, payload):
                         # 安全加固响应（显式禁用 DOCTYPE/外部实体）本身含 "DOCTYPE"
                         # 等字样，但恰是"未中招"的证据 —— fail-closed 跳过，防把
                         # 加固响应误判为 XXE 实锤。
@@ -1084,37 +1344,32 @@ class XXEEngine(BaseEngine):
                             'payload': payload,
                             'type': f'XXE({desc})',
                             'engine_confidence': '高',
+                            'confidence': 'high',
                             'evidence': evidence,
                             'diff_ratio': 0.5
                         }
 
-                    if self._is_base64_content(text):
-                        return {
-                            'url': url,
-                            'parameter': param,
-                            'payload': payload,
-                            'type': f'XXE-Base64编码({desc})',
-                            'engine_confidence': '高',
-                            'evidence': f"检测到 Base64 编码内容: {text[:100]}...",
-                            'diff_ratio': 0.5,
-                            'base64_encoded': True
-                        }
+                    # Base64 型：只有「响应整段是 base64」且**不是**原样回显时才判；
+                    # 且必须与良性对照不同（否则是把我们自己的 payload 编码回来了）。
+                    if self._is_base64_content(text) and not is_likely_reflection(text, payload):
+                        if _benign_text is None or text != _benign_text:
+                            return {
+                                'url': url,
+                                'parameter': param,
+                                'payload': payload,
+                                'type': f'XXE-Base64编码({desc})',
+                                'engine_confidence': '高',
+                                'confidence': 'high',
+                                'evidence': f"检测到 Base64 编码内容: {text[:100]}...",
+                                'diff_ratio': 0.5,
+                                'base64_encoded': True
+                            }
 
-                    has_diff, diff_ratio = self.has_response_diff(
-                        normal_resp,
-                        (status, text, {}),
-                        threshold=0.3
-                    )
-                    if has_diff and len(text) > 100:
-                        return {
-                            'url': url,
-                            'parameter': param,
-                            'payload': payload,
-                            'type': f'XXE-疑似({desc})',
-                            'engine_confidence': '中',
-                            'evidence': f"响应长度异常变化 {diff_ratio:.1%}",
-                            'diff_ratio': diff_ratio
-                        }
+                    # 2026-11-08：删掉「长度变化 > 100 ⇒ XXE-疑似」分支。
+                    # 那是恒真判据：注入一段比原参数长得多的 XML，长度必然变化；
+                    # 真实扫描里它把每个 XML 参数都报成 XXE（同文件 SSRF 段落
+                    # 2026-10-28 已因同一原因删过一次）。长度变化只能当线索，
+                    # 不能单独产 finding —— 拿不到真特征就不报（fail-closed）。
 
                 except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
                     self.log_debug(f"XXE 检测异常 {param}: {e}")
@@ -1143,12 +1398,16 @@ class XXEEngine(BaseEngine):
 
         return False
 
-    def _has_xxe_indicator(self, text: str) -> bool:
-        text_lower = text.lower()
-        for indicator in self.XXE_INDICATORS:
-            if indicator.lower() in text_lower:
-                return True
-        return False
+    def _has_xxe_indicator(self, text: str, payload: str = "") -> bool:
+        """响应里是否有**非回声**的 XXE 特征。
+
+        2026-11-08：必须传 payload —— 目标把 XML 原样回显时（`<textarea><?xml...`）
+        响应里当然会出现 XML 关键字与实体名，那不是解析证据。这里统一走
+        `find_signature_outside_payload`（区间排除法），只认落在反射区间之外的命中。
+        """
+        if not text:
+            return False
+        return bool(find_signature_outside_payload(text, self.XXE_INDICATORS, payload))
 
     def _extract_xxe_evidence(self, text: str, payload: str) -> str:
         file_indicators = ['root:', 'nobody:', 'daemon:', 'bin:', 'sys:', 'games:', 'man:', 'lp:', 'mail:', 'news:']

@@ -890,20 +890,26 @@ async def run_gateway(
                         f.setdefault("signals", []).append("llm_gate_reject")
 
     if probe:
+        # 2026-11-05（Session is closed 翻案）：原代码同步调用 async 的
+        # get_shared_session() 拿到 coroutine（次生 bug），再 finally 一律
+        # close_shared_session()——主扫描同进程时把别人的会话关掉。
+        # mcp_server.py:1335/:2995 已全改租约，这里补齐同一纪律。
+        _lease_ctx = None
         try:
-            from vulnclaw.core.utils import get_shared_session
+            from vulnclaw.core.utils import shared_session_lease
 
-            session = get_shared_session()
+            _lease_ctx = shared_session_lease()
+            session = await _lease_ctx.__aenter__()
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[Gateway] 共享会话不可用（逐条独立会话兜底）: {exc}")
+            _lease_ctx = None
             session = None
         findings = list(await asyncio.gather(*[_probe_one(f, session) for f in findings]))
-        try:
-            from vulnclaw.core.utils import close_shared_session
-
-            await close_shared_session()
-        except Exception as exc:  # noqa: BLE001 - 会话清理失败静默降级
-            logger.debug(f"[Gateway] 共享会话关闭失败（忽略）: {exc}")
+        if _lease_ctx is not None:
+            try:
+                await _lease_ctx.__aexit__(None, None, None)
+            except Exception as exc:  # noqa: BLE001 - 会话清理失败静默降级
+                logger.debug(f"[Gateway] 共享会话关闭失败（忽略）: {exc}")
 
     blind_stats: dict[str, int] = {}
     if blind_repro:

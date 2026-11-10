@@ -587,26 +587,20 @@ class LDAPEngine(BaseEngine):
                         'recommendation': '对用户输入进行 LDAP 过滤，使用安全查询函数'
                     }
 
-                # ===== 检测响应长度异常 =====
+                # ===== 响应长度异常仅作诊断，不再产出「疑似」finding =====
+                # 纯长度变化是结构恒真判据：任何正常回显页 / 动态内容都能满足
+                # len(text) > 500 且 > baseline*1.5（真扫误报实测 47.5% 即报 Medium）。
+                # LDAP 专有错误特征由上方 _has_ldap_error 独立把关，此处只留线索。
                 has_diff, diff_ratio = self.has_response_diff(
                     normal_resp,
                     (status, text, {}),
                     threshold=0.2
                 )
-                if has_diff:
-                    # 检查是否是 LDAP 特定的长度变化
-                    if len(text) > 500 and len(text) > len(normal_text) * 1.5:
-                        return {
-                            'url': url,
-                            'parameter': param,
-                            'payload': payload,
-                            'type': f'LDAP注入-疑似({desc})',
-                            'severity': 'Medium',
-                            'engine_confidence': '中',
-                            'evidence': f"响应长度异常变化 {diff_ratio:.1%}，可能返回额外数据",
-                            'diff_ratio': diff_ratio,
-                            'recommendation': '手动验证是否存在 LDAP 注入'
-                        }
+                if has_diff and len(text) > 500 and len(text) > len(normal_text) * 1.5:
+                    self.log_debug(
+                        f"LDAP 参数 {param} 响应长度异常变化 {diff_ratio:.1%}，"
+                        f"无 LDAP 专有错误特征 -> 仅诊断，不产出疑似 finding"
+                    )
 
             except Exception as e:  # noqa: BLE001
                 self.log_debug(f"LDAP 检测异常 {param}: {e}")
