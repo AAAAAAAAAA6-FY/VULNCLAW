@@ -26,7 +26,7 @@ import asyncio
 import pytest
 
 try:
-    from vulnclaw.ai.v100.phases import phases_verify as pv
+    from vulnclaw.ai.orchestration.phases import phases_verify as pv
     from vulnclaw.engines.base import annotate_chain_info
     from vulnclaw.core.exploit_verify import SafeExploit
 except (ImportError, AttributeError) as exc:  # pragma: no cover - 缺依赖时跳过
@@ -100,7 +100,7 @@ class _VerifyPhase:
 
     @staticmethod
     def _finding_verify_key(v):
-        from vulnclaw.ai.v100.orchestrator_stream import StreamVerifyMixin
+        from vulnclaw.ai.orchestration.orchestrator_stream import StreamVerifyMixin
         return StreamVerifyMixin._finding_verify_key(None, v)
 
     def _funnel_bump(self, kind: str, n: int = 1, reason: str = "") -> None:
@@ -256,3 +256,173 @@ def test_verify_ognl_uses_ognl_probe_syntax(monkeypatch):
     assert res["exploitable"] is True
     assert res["method"] == "calc_proof"
     assert "579" in res["evidence"]
+
+# ---------------------------------------------------------------------------
+# P0 (2026-11-17): a PROVEN finding must not be verified into a false positive
+# ---------------------------------------------------------------------------
+# Live evidence, _runtime_cache/tmp/_live_fast21.out:835-841:
+#   [AI 降级出口] 连续 N 次 LLM 调用失败 → 改走静态降级判定（保留证据/标
+#                 low_confidence/转 pending_review）
+#   [未确认] 存储型XSS(表单POST回写) (参数: tbComment)
+#   [判定非漏洞] 存储型XSS(表单POST回写) (参数: tbComment)，已登记 ai_nonvuln 台账
+#
+# Two independent defects fed that line:
+#   FIX-1  the discard branch only knew `insufficient_evidence` / `local_fallback`,
+#          never `_ai_call_failed` / `ai_unavailable_static` => after the degrade exit
+#          (no call at all) it still recorded a "false positive";
+#   FIX-2  `_technical_signal_present` had no replay/persisted family, so the engine's
+#          hard proof (marker written back by POST, page re-read, payload returned
+#          verbatim and unescaped) matched nothing.
+_REPLAY_URL = "http://fixture.local/Signup.aspx"
+_REPLAY_MARKER = "sxd343c0b11d"
+#: Verbatim shape from src/vulnclaw/engines/form_post_engines.py:438-440.
+_REPLAY_EVIDENCE = ("POST 回写 marker sxd343c0b11d 后重取页面，payload 原样出现（未转义）"
+                    "→ 持久化 XSS 实锤（重取 14944B）")
+
+
+def _replay_vuln(**extra) -> dict:
+    """Stored-XSS replay finding as the engine emits it (no echo/diff flags set)."""
+    f = {"type": "存储型XSS(表单POST回写)", "url": _REPLAY_URL, "parameter": "tbComment",
+         "method": "form_stored_xss_replay",
+         "payload": '<svg/onload=alert("%s")>' % _REPLAY_MARKER,
+         "evidence": _REPLAY_EVIDENCE, "severity": "High",
+         "engine_confidence": "高", "needs_manual": True,
+         "ai_verdict": "Bundle解析失败，采用规则结果"}
+    f.update(extra)
+    return f
+
+
+def _no_replay_noise_vuln(**extra) -> dict:
+    """Same family, zero proof: the "XSS-疑似" noise must keep being dropped."""
+    f = {"type": "XSS-疑似(基础script标签)", "url": _REPLAY_URL, "parameter": "tbUsername",
+         "evidence": "反射候选：参数值被拼接到 HTML 上下文（疑似标签，未做浏览器验证）",
+         "severity": "High", "engine_confidence": "中", "needs_manual": True,
+         "ai_verdict": "Bundle解析失败，采用规则结果"}
+    f.update(extra)
+    return f
+
+
+async def _engine_down_cross(vuln, model_count=3, preferred_model=None):  # noqa: ARG001
+    """Real failure shape: the wrapper raises, so `ai_result` carries neither
+    `insufficient_evidence` nor `verification_method` (the discard branch's two keys)."""
+    raise RuntimeError("LLM endpoint down (fixture)")
+
+
+def test_ai_unavailable_exit_lands_instead_of_ai_nonvuln(monkeypatch):
+    """FIX-1: after the AI-unavailable exit the finding must land for manual review."""
+    _wire(monkeypatch)
+    v = _neutral_vuln()
+    phase = _VerifyPhase([v])
+    phase._verify_cross = _engine_down_cross
+    # one failure away from the threshold => this finding trips the degrade exit itself
+    phase._ai_call_fail_streak = max(0, pv._ai_fail_streak_limit() - 1)
+
+    asyncio.run(pv._verify_all_findings(phase))
+
+    assert v in phase.findings, "AI 不可用时 finding 仍被丢弃（降级出口没有拦住 ai_nonvuln）"
+    assert v.get("ai_verification_mode") == "ai_unavailable_static"
+    assert v.get("_ai_call_failed") is True
+    reasons = [r.get("reason") for r in phase._pending_review]
+    assert "ai_nonvuln" not in reasons, reasons
+    assert "verify_unconfirmed" in reasons, reasons
+    assert str(v.get("ai_verdict", "")).startswith("待人工复核"), v.get("ai_verdict")
+    assert v.get("needs_manual") is True
+    assert not v.get("_verify_failed"), "_verify_failed 会点燃 recheck，把这条 finding 反复拉起"
+    assert phase._funnel["dropped"].get("verify_ai_nonvuln", 0) == 0, phase._funnel
+
+
+def test_replay_evidence_is_a_technical_signal():
+    """FIX-2: the replay/persisted family is recognized from evidence, not from the type."""
+    assert pv._technical_signal_present(_replay_vuln()) is True
+    # structured anchors
+    base = {"type": "内部信息泄露", "evidence": "响应体出现异常文本 abc123xyz"}
+    assert pv._technical_signal_present(dict(base)) is False
+    assert pv._technical_signal_present(
+        dict(base, reproduction={"method": "FORM_STORED_XSS_REPLAY"})) is True
+    assert pv._technical_signal_present(
+        dict(base, evidence_ref={"observed_at": "2026-11-17T12:15:05",
+                                 "method": "form_stored_xss_replay"})) is True
+    assert pv._technical_signal_present(
+        dict(base, evidence="payload 原样出现，未转义")) is True
+    assert pv._technical_signal_present(dict(base, evidence="no replay anchor in this text")) is False
+
+
+def test_type_name_alone_is_not_a_replay_signal():
+    """Guard: the type name must never be the evidence (else the whole noise class flips)."""
+    assert pv._technical_signal_present({"type": "存储型XSS(表单POST回写)", "evidence": ""}) is False
+    assert pv._technical_signal_present({"type": "XSS-疑似(基础script标签)",
+                                         "evidence": "疑似标签，未验证"}) is False
+
+
+def test_replay_finding_survives_a_negative_llm_verdict(monkeypatch):
+    """FIX-2 end-to-end: a real rejection must not discard the replayed proof."""
+    _wire(monkeypatch)
+    v = _replay_vuln()
+    phase = _VerifyPhase([v])
+    phase._verify_cross = _negative_cross
+
+    asyncio.run(pv._verify_all_findings(phase))
+
+    assert v in phase.findings, "回放证据的 High finding 仍被丢弃"
+    assert str(v.get("ai_verdict", "")).startswith("待人工复核"), v.get("ai_verdict")
+    assert v.get("needs_manual") is True
+    reasons = [r.get("reason") for r in phase._pending_review]
+    assert "ai_nonvuln" not in reasons, reasons
+    assert phase._funnel["dropped"].get("verify_ai_nonvuln", 0) == 0, phase._funnel
+
+
+def test_xss_suspected_noise_without_replay_anchor_is_still_dropped(monkeypatch):
+    """Guard: no replay anchor => unchanged behaviour (still a logged false positive)."""
+    _wire(monkeypatch)
+    v = _no_replay_noise_vuln()
+    assert pv._technical_signal_present(v) is False
+    # findings starts empty: a landed finding is only observable via _add_finding.
+    # Seeding it from `pending` would make "dropped" indistinguishable from "never touched".
+    phase = _VerifyPhase([v], findings=[])
+    phase._verify_cross = _negative_cross
+
+    asyncio.run(pv._verify_all_findings(phase))
+
+    assert v not in phase.findings, "无证据噪声被拉起来了（回放判据过宽）"
+    reasons = [r.get("reason") for r in phase._pending_review]
+    assert "ai_nonvuln" in reasons, reasons
+    assert phase._funnel["dropped"].get("verify_ai_nonvuln", 0) >= 1, phase._funnel
+
+
+def test_pure_engine_mode_makes_no_llm_call(monkeypatch, caplog):
+    """Pure-engine mode (empty model pool): zero LLM calls, zero `_verify_failed`."""
+    caplog.set_level("WARNING")
+    _wire(monkeypatch)
+    monkeypatch.setattr("vulnclaw.ai.core.get_configured_ai_models", lambda: [])
+    calls = {"cross": 0, "batch": 0}
+
+    async def _count_cross(vuln, model_count=3, preferred_model=None):  # noqa: ARG001
+        calls["cross"] += 1
+        return {"confirmed": False, "votes": [{"m": 1}], "confidence": "low"}
+
+    async def _count_batch(members):  # noqa: ARG001
+        calls["batch"] += 1
+        return None
+
+    replay, noise = _replay_vuln(), _no_replay_noise_vuln()
+    # Empty seed: landing must come from _add_finding, not from the fixture list.
+    phase = _VerifyPhase([replay, noise], findings=[])
+    phase._verify_cross = _count_cross
+    phase._verify_cross_batch = _count_batch
+
+    asyncio.run(pv._verify_all_findings(phase))
+
+    assert calls == {"cross": 0, "batch": 0}, f"纯引擎模式仍发了 LLM 调用: {calls}"
+    assert not any(v.get("_verify_failed") for v in (replay, noise)), "不得写 _verify_failed"
+    reasons = [r.get("reason") for r in phase._pending_review]
+    assert "ai_nonvuln" not in reasons, reasons
+    assert replay in phase.findings, "有引擎证据的 finding 必须保留待复核"
+    assert noise not in phase.findings, "无证据 finding 必须丢弃"
+    drops = [r for r in phase._pending_review
+             if (r.get("extra") or {}).get("gate") == "ai_pool_empty_static"]
+    assert len(drops) == 1, reasons
+    assert drops[0]["extra"].get("dropped") is True
+    assert phase._funnel["dropped"].get("verify_engine_only_no_evidence", 0) == 1, phase._funnel
+    assert phase._funnel["dropped"].get("verify_ai_nonvuln", 0) == 0, phase._funnel
+    msgs = [r.message for r in caplog.records if "纯引擎模式" in str(r.message)]
+    assert any("模型池空" in m and "跳过 AI 交叉验证" in m and "2 条" in m for m in msgs), msgs

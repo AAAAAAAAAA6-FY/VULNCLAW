@@ -28,9 +28,10 @@ from vulnclaw.core.shadow_predicate import (
     RECORD_DIVERGENCE, attribute, run_shadow, shadow_enabled,
 )
 from typing import Dict, List, Optional, Tuple
+from vulnclaw.core.response_origin import classify_origin as _wx_origin_fn
+import time  # 2026-11-16: monotonic deadline checks for lossless early-exit
 
 
-# 完整 HTML 文档的结构指纹 —— 见 `_maybe_dom_xss` 的长度门槛说明。
 _HTML_DOC_RE = re.compile(r"<!doctype\s+html|<html[\s>]", re.I)
 
 
@@ -148,9 +149,7 @@ class XSSEngine(BaseEngine):
         session,
         **kwargs
     ) -> Optional[Dict]:
-        # url 兜底（2026-10-19）：上游（如 phases_executor._execute_engine_check 在
-        # task 显式带 "target": None 时）可能把 url=None 传进来；finding['url']
-        # 绝不允许为 None，否则报告层 v.get('url','') 会原样吐出 None。
+        # Absolutely not allowed to be None, otherwise the report layer v.get('url','') will output None as is.
         url = str(url or "").strip()
         if normal_resp is None or not isinstance(normal_resp, tuple) or len(normal_resp) < 2:
             try:
@@ -171,10 +170,6 @@ class XSSEngine(BaseEngine):
         is_static = kwargs.get('is_static', False)
 
         if not await self._is_param_reflected(url, param, normal_resp, parsed_query, session):
-            # 无反射 → 反射型不成立；但 **DOM 型仍可能成立**（2026-09-17 接线）。
-            # 这是 `detect_dom_xss`（此前零调用点）唯一合理的触发位置：
-            # 它在反射型没有结论时补一条"静态特征线索"（severity=Medium、confidence=low，
-            # 明确标注需人工复核），而不是把 DOM 型 XSS 整类留成零覆盖。
             _dom = await self._maybe_dom_xss(url, param, normal_resp)
             if _dom:
                 return _dom
@@ -182,15 +177,11 @@ class XSSEngine(BaseEngine):
             return None
 
         if is_static:
-            # 静态页保持原行为（浅测 5 条）：不引入 AI 探针，避免探针挤占本就很小的配额
             payloads = self.reorder_payloads_by_param(param)[:5]
         else:
-            # P1-③：探针判上下文 → 针对性 payload 优先（检出更快更准；只重排不删除）
             ctx = await self._probe_reflection_context(url, param, parsed_query, session)
-            # AI 层2 接线（2026-09-16）：AI 探针**前置**，固定 payload 列表完整保留。
-            # ⚠️ 不替代固定列表 —— 探针只能提高"优先命中"概率，无法证明漏洞不存在；
-            # 先用探针争取早命中早返回，未命中时仍按原列表穷举（零 FN 风险）。
-            # 传入重排后的列表作为 base，保持原有"按参数名重排"语义不变。
+            # AI layer 2 wiring (2026-09-16): AI probe **pre-positioned**, complete payload list retained as fixed.
+            # Use the probe first to aim for early hit and return, still enumerate the original list if not hit (zero FN risk).
             payloads = await self._probe_payloads(
                 url,
                 param,
@@ -201,6 +192,10 @@ class XSSEngine(BaseEngine):
                 payloads = self._prioritize_payloads_for_context(payloads, ctx)
 
         for payload, desc in payloads:
+            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
+            _deadline = kwargs.get('deadline')
+            if _deadline is not None and time.monotonic() >= float(_deadline):
+                break
             if not is_static and self.enable_obfuscation and random.random() > 0.3:
                 try:
                     mutated = obfuscate_payload(payload)
@@ -226,14 +221,10 @@ class XSSEngine(BaseEngine):
 
         return None
 
-    # 上下文 → payload 优先选择器（P1-③，2026-09-15）：命中任一子串的 payload 提前。
-    # 只重排不删除 —— 判定端三层逻辑不变，零 FN 风险。
+    # Only reordering, not deleting — three layers of logic at the judgment end remain unchanged, zero FN risk.
     _CTX_PAYLOAD_HINTS = {
-        # script 文本区：只有逃逸型（闭合标签/语句中断）有效
         "script": ("</script", "alert(1)//", "})alert"),
-        # 属性区：闭合引号 + 事件处理器
         "attr": ("onmouseover=", "onfocus=", "onclick=", "onerror=", "ontoggle=", "onstart=", "onload="),
-        # 标签名位置：直接补全事件标签
         "tag": ("<svg", "<img", "<details", "<video", "<audio", "<marquee", "<body", "<iframe"),
     }
 
@@ -292,9 +283,7 @@ class XSSEngine(BaseEngine):
             else:
                 attack_status, attack_text = attack_resp.status, await attack_resp.text()
 
-            # 2026-10-18：框架控制面哨兵（[REQUEST-*] / Blocked by egress/…）不是服务端
-            # 输出——回显型判定必须建立在真实字节上，否则会"自证"出幻影 XSS。
-            # **只收紧不放宽**：真实响应时下方 _is_xss_reflected / diff 分支行为不变。
+            # Output — reflective judgment must be based on real bytes, otherwise it will 'self-prove' a phantom XSS.
             if not is_server_output(attack_status, attack_text):
                 self.log_debug(f"非服务端响应 (status={attack_status})，跳过 payload: {payload[:30]}")
                 return None
@@ -321,6 +310,16 @@ class XSSEngine(BaseEngine):
                     return bypass_result
                 return None
 
+            # Be cautious: ASP.NET Yellow Pages ('An unhandled exception occurred') as per contract judgment
+            # _wx_origin_fn must be imported at module level: local import within function would cause issues here
+            _attack_origin_headers = attack_resp[2] if isinstance(attack_resp, tuple) and len(attack_resp) > 2 else {}
+            try:
+                _attack_origin = _wx_origin_fn(attack_status, attack_text, _attack_origin_headers)
+            except Exception:  # noqa: BLE001 - origin probe failure means the origin gate is unknown
+                _attack_origin = None
+            if _attack_origin is not None and getattr(_attack_origin, 'source', '') in ('edge', 'generic_error'):
+                self.log_debug(f"攻击响应来源判定 {_attack_origin.source}，错误页回显不算可执行反射: {payload[:30]}")
+                return None
             if self._is_xss_reflected(attack_text, payload):
                 evidence = self._extract_reflected_evidence(attack_text, payload)
                 result = {
@@ -353,22 +352,43 @@ class XSSEngine(BaseEngine):
                     'evidence': f"检测到JS执行特征: {self._extract_js_evidence(attack_text, payload)}",
                 }
 
+            # 2026-11-17: a length delta alone is a ALWAYS-TRUE criterion on any
+            # echoing form page (real run: 82% on every parameter of
+            # testaspnet, including __VIEWSTATE / cbPersistCookie which cannot
+            # be XSS sinks at all). The suspected channel now requires a RAW
+            # (non-neutralized) fragment of THIS payload located in the
+            # response; the delta is only kept as a side note. One suspected
+            # finding per target per engine, evidence must name the fragment.
+            trace = self._reflection_trace(attack_text, payload)
+            if not trace:
+                self.log_debug(
+                    f"长度差而无本次 payload 未转义片段 ⇒ 不产出疑似: {param}")
+                return None
+            if not self._suspected_slot_available(url):
+                self.log_debug(
+                    f"每目标仅允许 1 条 XSS-疑似，已用尽: {param}")
+                return None
             has_diff, diff_ratio = self.has_response_diff(
                 normal_resp,
                 (attack_status, self.strip_payload_reflection(attack_text, payload), {}),
                 threshold=0.2
             )
-            if has_diff and len(attack_text) > 100:
+            if len(attack_text) > 100:
+                self._suspected_slot_consume(url)
                 return {
                     'url': url,
                     'parameter': param,
                     'payload': payload,
                     'type': f'XSS-疑似({desc})',
                     'severity': 'Low',
-                    'engine_confidence': '低（仅长度异常）',
+                    'engine_confidence': '低（反射未转义，未达可执行）',
                     'confidence': 'low',
-                    'evidence': f"响应长度异常变化 {diff_ratio:.1%}",
-                    'diff_ratio': diff_ratio
+                    'evidence': (
+                        f"反射位置={trace['context']}，未转义片段: {trace['fragment']}"
+                        f"（上下文: {trace['snippet']}；长度差 {diff_ratio:.1%} 仅作旁证）"
+                    ),
+                    'diff_ratio': diff_ratio,
+                    'needs_manual': True
                 }
 
         except Exception as e:  # noqa: BLE001
@@ -389,12 +409,12 @@ class XSSEngine(BaseEngine):
         try:
             from vulnclaw.core.render_session import RenderSession, render_available
         except ImportError:
-            return False  # 浏览器不可用，不降级原结论
+            return False
         if not render_available():
             return False
         try:
-            # 浏览器验证超时接 settings.xss_browser_timeout（秒→毫秒）；
-            # 此前硬编码 15s，慢目标/JS 重站点真实 XSS 会被截断漏报。
+            # Browser validation timeout to settings.xss_browser_timeout (seconds to milliseconds);
+            # Previously hard-coded to 15s, slow targets/JS re-hosting real XSS would be truncated and missed.
             _xss_to_ms = int(settings.xss_browser_timeout or 15) * 1000
             async with RenderSession(timeout_ms=_xss_to_ms) as rs:
                 if rs is None:
@@ -404,13 +424,13 @@ class XSSEngine(BaseEngine):
             self.log_debug(f"XSS 浏览器验证异常: {e}")
             return False
         if res is None:
-            return False  # 渲染故障按"未确认"处理，不得当作命中
+            return False  # Render failure is handled as 'unconfirmed', not as a hit
         dialog_hit, runtime_hits = res
         if dialog_hit:
             return True
         if not runtime_hits:
             return False
-        # payload 碎片校验：runtime sink 的 detail 必须含 payload 核心 24 字符
+        # Payload fragment verification: runtime sink detail must contain payload core 24 characters
         core = (payload.replace('<', '').replace('>', '')
                 .replace('"', '').replace("'", '').strip()[:24])
         if not core:
@@ -440,9 +460,6 @@ class XSSEngine(BaseEngine):
                 text = await resp.text()
 
             if test_payload in text or test_payload.replace('_', '%5F') in text or test_payload.replace('_', '&#95;') in text:
-                # weak7 来源闸门（层1）：错误页/access-log 页整页回显 query 串时
-                # 随机探针也会出现 —— 那不是应用反射，预筛直接判否
-                # （层2 基线天然成立：探针随机，正常基线不含；层3 不适用：无 HTML 语义）。
                 if isinstance(resp, tuple) and len(resp) >= 3:
                     try:
                         from vulnclaw.core.response_origin import classify_origin as _wx_origin_fn
@@ -457,10 +474,7 @@ class XSSEngine(BaseEngine):
 
             return False
         except Exception as _ref_err:  # noqa: BLE001
-            # 2026-11-09：反射探针异常 fail-closed。
-            # 旧实现 return True 把"没观测到反射"当成"反射已证明"，是恒真放大器：
-            # 任何网络抖动 / 解析器异常都会让整条 XSS 链凭空跑起来。
-            # 真反射必须靠上面的 test_payload 在真实响应字节里命中来证明。
+            # True reflection must be proven by hitting the test_payload above in the actual response bytes.
             self.log_debug(f"反射探针异常，按未反射处理: {_ref_err}")
             return False
 
@@ -493,8 +507,6 @@ class XSSEngine(BaseEngine):
                 between = text[lt:idx]
                 if "=" in between:
                     return "attr"
-                # '<' 后到反射点之间没有 '='：反射点位于标签名处
-                # （如 <svg... 的 'svg' 处，甚至 '<' 与首字母之间）
                 if re.match(r"<\s*[a-zA-Z0-9-]*$", between):
                     return "tag"
             return "body"
@@ -523,34 +535,25 @@ class XSSEngine(BaseEngine):
 
         text_lower = text.lower()
 
-        # ---- 层 1：结构反射确认（payload 锚定；转义/编码回显不算命中）----
         state = self._payload_echo_state(text, payload)
         if state == 'neutralized':
-            # 反射发生了，但结构已被转义/编码破坏 ⇒ 明确不命中（也不落到层 3）
             return False
         if state != 'structural':
-            # ---- 层 3：无结构反射，仅认"事件处理器=形态" ----
-            # 2026-11-04：判定体抽成 `_layer3_handler_hit`（**逐字搬运**，
-            # 行为零变更），再用影子判据观察「如果要求事件处理器必须落在
-            # 标签内的属性位，会少掉哪些命中」。生产的返回值仍是 hit，
-            # 影子结果只落归因、不参与返回（见 core/shadow_predicate.py）。
+            # Zero-change behavior, then observe with shadow criteria 'if the event handler must fall within
             hit = self._layer3_handler_hit(text_lower, payload)
             self._shadow_layer3(text, payload, hit)
             return hit
 
-        # ---- 层 2：上下文可达性（P2-②）----
         ctx = self._locate_reflection_context(text, payload)
         if ctx == "comment":
-            return False  # HTML 注释内永不执行
+            return False
         if ctx == "script":
-            # script 文本区内：只有能逃出当前 JS/字符串语法的 payload 才有效
             p = payload.lstrip().lower()
             if p.startswith('</script') or ';' in payload or '//' in payload:
                 return True
-            return False  # HTML 标签型落在 script 字符串内 = 死 payload
+            return False
         return True
 
-    # ---- payload 锚定的辅助（2026-11-08）----
     _JSON_UNESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
 
     _GENERIC_EVIDENCE_TOKENS = (
@@ -700,7 +703,7 @@ class XSSEngine(BaseEngine):
                 extra={"engine": "xss", "stage": "layer3"},
                 sampling=RECORD_DIVERGENCE,
             )
-        except Exception:  # noqa: BLE001 - 观察者永远不能拖垮判定
+        except Exception:  # noqa: BLE001 - Observers should never collapse the judgment
             return
 
     def _extract_reflected_evidence(self, text: str, payload: str) -> str:
@@ -729,7 +732,6 @@ class XSSEngine(BaseEngine):
             if idx >= 0:
                 return prefix + self._evidence_snippet(body, idx, len(form))
 
-        # payload 自带的事件处理器形态（层 3 同源）
         payload_lower = str(payload or "").lower()
         for word in ('onerror', 'onload', 'onmouseover', 'onfocus', 'ontoggle'):
             if word in payload_lower:
@@ -737,7 +739,6 @@ class XSSEngine(BaseEngine):
                 if idx >= 0:
                     return prefix + self._evidence_snippet(body, idx, len(word) + 1)
 
-        # 片段级回显：共享工具确认"确实回显了 payload"，再取最长的非通用片段
         if is_likely_reflection(body, payload):
             best = ""
             for frag in _payload_fragments(payload, 6):
@@ -771,18 +772,12 @@ class XSSEngine(BaseEngine):
         payload_l = payload.lower()
         state = self._payload_echo_state(text, payload)
         if state == 'neutralized':
-            # 结构已被转义/编码破坏 ⇒ 响应里没有"可执行"的回显结构
             return False
         if state == 'structural':
-            # payload 整体回显：要求**本次 payload 自带**的可执行结构同时出现
-            # 在 payload 与响应里（不是响应里的任意通用词）
             for token in self._JS_EXEC_TOKENS:
                 if token in payload_l and token in body_l:
                     return True
             return False
-        # state == 'none'：payload 未整体回显，但事件处理器形态可能被单独回显
-        # （与层 3 同源）。要求响应里是**未转义**的属性原文形态
-        # （onerror&#x3d; 不算）。
         for token in self._HANDLER_TOKENS:
             if token in payload_l and token in body_l:
                 return True
@@ -809,6 +804,75 @@ class XSSEngine(BaseEngine):
                     end = min(len(body), idx + 50)
                     return body[start:end]
         return "检测到JS执行特征"
+
+    #: Per-target ceiling for the low-confidence suspected channel.
+    _SUSPECTED_MAX_PER_TARGET = 1
+
+    @staticmethod
+    def _target_scope_key(url: str) -> str:
+        # Target key for per-target caps: scheme-independent netloc.
+        try:
+            from urllib.parse import urlsplit
+            parts = urlsplit(str(url or ""))
+            return (parts.netloc or str(url or "")).lower()
+        except Exception:  # noqa: BLE001 - malformed url falls back to raw text
+            return str(url or "").lower()
+
+    def _suspected_slot_available(self, url: str) -> bool:
+        # True while this target has not spent its suspected-channel quota.
+        counts = getattr(self, "_suspected_counts", None)
+        if counts is None:
+            counts = {}
+            self._suspected_counts = counts
+        key = self._target_scope_key(url)
+        return int(counts.get(key, 0) or 0) < self._SUSPECTED_MAX_PER_TARGET
+
+    def _suspected_slot_consume(self, url: str) -> None:
+        counts = getattr(self, "_suspected_counts", None)
+        if counts is None:
+            counts = {}
+            self._suspected_counts = counts
+        key = self._target_scope_key(url)
+        counts[key] = int(counts.get(key, 0) or 0) + 1
+
+    def _reflection_trace(self, text: str, payload: str):
+        # Locate a RAW (non-neutralized) fragment of THIS payload in the response.
+        # Entity / URL / JSON-escaped echoes are neutralized bytes (see
+        # _payload_echo_state) and never qualify; a merely different response
+        # length is not a reflection at all.
+        body = str(text or "")
+        if not body or not payload:
+            return None
+        if self._payload_echo_state(body, payload) == "neutralized":
+            return None
+        body_l = body.lower()
+        intent = self._decode_payload_intent(payload)
+        core = self._payload_core(intent)
+        candidates = []
+        for form in [core, intent, payload] + list(_payload_variants(payload)):
+            f = str(form or "")
+            if len(f) >= 4 and f not in candidates:
+                candidates.append(f)
+        for form in candidates:
+            idx = body_l.find(form.lower())
+            if idx >= 0:
+                return {
+                    "fragment": form[:80],
+                    "context": self._locate_reflection_context(body, form),
+                    "snippet": self._evidence_snippet(body, idx, len(form)),
+                }
+        payload_lower = str(payload or "").lower()
+        for word in self._HANDLER_TOKENS:
+            if word in payload_lower:
+                idx = body_l.find(word)
+                if idx >= 0:
+                    return {
+                        "fragment": word,
+                        "context": self._locate_reflection_context(body, word),
+                        "snippet": self._evidence_snippet(body, idx, len(word)),
+                    }
+        return None
+
     async def _maybe_dom_xss(self, url: str, param: str, normal_resp) -> Optional[Dict]:
         url = str(url or "").strip()
         """DOM 型 XSS 的**静态特征**探测（接线，2026-09-17）。
@@ -840,23 +904,19 @@ class XSSEngine(BaseEngine):
                 return None
             try:
                 _ct = str((normal_resp[2] or {}).get("Content-Type", "") or "")
-            except Exception:  # noqa: BLE001 - XSS 探测容错：单请求异常跳过该 payload，不中断判据
+            except Exception:  # noqa: BLE001 - XSS detection fault tolerance: Skip this payload on single request exception, do not interrupt the criterion
                 _ct = ""
             _html = str(normal_resp[1] or "")
             if _ct and "html" not in _ct.lower():
-                return None          # 非 HTML 响应不做 DOM 分析
-            # 2026-10-21：不再用「绝对长度」一刀切 —— DOM 注入页可以短到百来字节
-            # （典型 `<html><body><script>...location.hash...</script></body></html>`）。
-            # 仅当正文既短、又不像完整 HTML 文档（无 doctype/<html> 骨架）时才跳过。
+                return None
             if len(_html) < 200 and not _looks_like_html_document(_html):
-                return None          # 太短且非完整 HTML 文档，不做 DOM 分析
+                return None
             hits = await self.detect_dom_xss(url, _html, None)
-        except Exception as exc:  # noqa: BLE001 - XSS 探测容错：单请求异常跳过该 payload，不中断判据
+        except Exception as exc:  # noqa: BLE001 - XSS detection fault tolerance: Skip this payload on single request exception, do not interrupt the criterion
             logger.debug(f"suppressed exception (engine audit): {exc}")
             return None
         if not hits:
             return None
-        # 只取第一条：同一页面命中的多个"静态特征"本质是同一个根因，避免刷屏。
         f = dict(hits[0])
         f["parameter"] = ""
         f["severity"] = "Medium"
@@ -871,12 +931,10 @@ class XSSEngine(BaseEngine):
         )
         return f
 
-    # ---------------- postMessage 漏洞组合判据 ----------------
-    # 见 docs/records/incidents/2026-09-17-postmessage-zero-coverage.md —— 补齐前全项目 `postMessage`/`onmessage` 搜索 **0 命中**；判据为**三连、缺一不报**（监听 + 无 origin 校验 + 数据流入危险 sink）：单有消息监听不是漏洞，很多站点合法使用。
     _MSG_LISTEN_RE = re.compile(
         r"addEventListener\s*\(\s*['\"]message['\"]|\.onmessage\s*=", re.I
     )
-    #: 见 docs/records/incidents/2026-09-17-postmessage-zero-coverage.md —— origin 校验三种形态缺一即漏判：① `e.origin.indexOf('...')`（属性访问，初版正则漏的就是它）② `e.origin === '...'` / `!==` ③ `'...' === e.origin`。不限定变量名（`evt.origin` 写法各异），但要求 `origin` 后**紧跟** `.方法` 或比较符 —— 否则 `location.origin`（读值、非校验）会被误判成"已校验"。
+    # See docs/records/incidents/2026-09-17-postmessage-zero-coverage.md - Origin validation in three forms must not be missing to avoid misjudgment: ① `e.origin.indexOf('...')` (attribute access, the regex in the initial version missed this) ② `e.origin === '...'` / `!==` ③ `'...' === e.origin`. Variable names are not restricted (`evt.origin` can vary), but 'origin' must be immediately followed by `.method` or a comparison operator - otherwise, `location.origin` (read value, not validation) would be incorrectly judged as 'checked'.
     _ORIGIN_CHECK_RE = re.compile(
         r"origin\s*\.\s*(?:indexOf|includes|startsWith|test|match|search)"
         r"|origin\s*(?:===?|!==?)"
@@ -928,10 +986,6 @@ class XSSEngine(BaseEngine):
             if matches:
                 findings.append({
                     'url': url,
-                    # 2026-10-21：type 追加 `dom_xss` 机器可读标记 —— 对账脚本
-                    # scripts/detect_regression.py:137-143 的 domxss 同义表只认 dom_xss，
-                    # 原「XSS-DOM型」双向子串零交集 ⇒ 正确检出仍被记 FN（与
-                    # tests/test_finding_type_alignment.py 记录的 2026-10-20 同类错配）。
                     'type': 'XSS-DOM型(dom_xss)',
                     'engine_confidence': '中',
                     'evidence': f"检测到 DOM XSS 特征: {pattern}",
@@ -940,7 +994,6 @@ class XSSEngine(BaseEngine):
                     'suggestion': '建议手动审查 JS 代码中用户输入的使用方式'
                 })
 
-        # 见 docs/records/incidents/2026-09-17-postmessage-zero-coverage.md —— 三连判定（有监听 + 无 origin 校验 + 数据流入危险 sink）**缺一不报**：仅凭"存在 message 监听"报关会把大量合法跨窗口通信误报成漏洞。
         if self._has_unsafe_postmessage(js_code):
             findings.append({
                 'url': url,

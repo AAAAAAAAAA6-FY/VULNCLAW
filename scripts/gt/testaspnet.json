@@ -1,0 +1,34 @@
+{
+  "target": "http://testaspnet.vulnweb.com",
+  "note": "手工实测确认的 ground truth（2026-11-17），排除项见 excluded",
+  "expected": [
+    {
+      "id": "A",
+      "type": "存储型XSS(表单POST回写)",
+      "url_contains": "Comments.aspx",
+      "param": "tbComment",
+      "severity_min": "Medium"
+    },
+    {
+      "id": "B",
+      "type": "认证绕过(表单SQL注入)",
+      "url_contains": "login.aspx",
+      "param": "tbUsername",
+      "severity_min": "High"
+    }
+  ],
+  "excluded": [
+    {
+      "id": "C",
+      "type": "SQL注入",
+      "url_contains": "Comments.aspx",
+      "reason": "id=1'/id=abc/' or 1=1-- 全部 200+0B（与 id=abc 同现象=服务端格式异常）；1 AND 1=1 与 1 AND 1=2 长度同为 13457 ⇒ 无布尔差"
+    },
+    {
+      "id": "D",
+      "type": "XSS",
+      "url_contains": "Signup.aspx",
+      "reason": "tbUsername 回显被 HTML 转义"
+    }
+  ]
+}
