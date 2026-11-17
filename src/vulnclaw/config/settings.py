@@ -183,6 +183,10 @@ class Settings(BaseSettings):
     # {"framework":"claude-code","model":"opus-4","timeout":300}]
     deep_dive_coders: Annotated[List[Dict[str, Any]], NoDecode] = Field(
         default_factory=list, alias="DEEP_DIVE_CODERS")
+    # Hybrid routing: "escalate" = cheap single-shot model screens first, a coder
+    # only starts when the screen says the clue is actionable; "first_success" =
+    # take the first backend that answers, never escalate.
+    deep_dive_strategy: str = Field("escalate", alias="DEEP_DIVE_STRATEGY")
     # Hard budget gates: they are enforced in code, not by operator discipline.
     deep_dive_max_turns: int = Field(20, alias="DEEP_DIVE_MAX_TURNS")
     deep_dive_max_usd: float = Field(1.5, alias="DEEP_DIVE_MAX_USD")

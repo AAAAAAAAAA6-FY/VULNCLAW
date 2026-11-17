@@ -205,7 +205,8 @@ def should_trigger(finding: Dict[str, Any]):
 class DeepDiveBackend:
     """Contract: run one dive and return a report dict."""
 
-    kind = "base"          # "model" | "coder"
+    kind = "base"          # "model" (tier 1) | "coder" (tier 2)
+    tier = 0
     framework = ""         # pool | proxy | local-react | dsh | claude-code | codex
     model = ""
     id = "base"
@@ -246,9 +247,10 @@ def _which(binary: str) -> str:
 
 
 class CoderBackend(DeepDiveBackend):
-    """An external agentic framework (dsh / claude-code / codex) with a pinned model."""
+    """TIER 2: an external agentic framework with a pinned model."""
 
     kind = "coder"
+    tier = 2
 
     def __init__(self, framework: str, model: str = "", binary: str = "",
                  args: Optional[List[str]] = None, timeout: int = 300):
@@ -294,10 +296,105 @@ class CoderBackend(DeepDiveBackend):
         return report if isinstance(report, dict) else {"vulnerabilities": report or []}
 
 
+class ModelBackend(DeepDiveBackend):
+    """TIER 1: one chat model, single-shot. Cheap screen, no tool loop.
+
+    A model cannot produce new evidence on its own; it reads the brief and says
+    whether the clue is worth a real dive, and what to try next. That is exactly
+    what should happen BEFORE spending a coder's $0.3-1.5 per task.
+    """
+
+    kind = "model"
+    tier = 1
+    framework = "pool"
+
+    def __init__(self, model: str, via_proxy: bool = False, proxy: str = ""):
+        self.model = str(model or "").strip()
+        self.proxy = str(proxy or "")
+        self.via_proxy = bool(via_proxy)
+        self.framework = "proxy" if via_proxy else "pool"
+        self.id = ("model:proxy:%s" % self.proxy) if via_proxy else ("model:%s" % self.model)
+
+    def available(self):
+        if self.via_proxy:
+            try:
+                from vulnclaw.ai.remote_agents import get_remote_agents
+                for agent in get_remote_agents() or []:
+                    if getattr(agent, "name", "") == self.proxy:
+                        return True, "proxy " + self.proxy
+            except Exception as exc:  # noqa: BLE001
+                return False, "remote bridge unavailable: %s" % exc
+            return False, "agent %r not configured" % self.proxy
+        try:
+            from vulnclaw.ai.core import get_configured_ai_models
+            pool = get_configured_ai_models()
+        except Exception as exc:  # noqa: BLE001
+            return False, "model pool unreadable: %s" % exc
+        if not pool:
+            return False, "empty model pool (pure-engine mode)"
+        if self.model and self.model not in pool:
+            return False, "model %r not in the configured pool" % self.model
+        return True, ",".join(pool[:3])
+
+    async def run(self, target: str, context: Dict[str, Any],
+                  max_turns: int) -> Optional[Dict[str, Any]]:
+        brief = (context or {}).get("brief") or {}
+        prompt = json.dumps({
+            "task": "deep_dive_screen",
+            "target": target,
+            "brief": brief,
+            "instruction": "Screen this clue. Answer JSON: "
+                           "{\"verdict\":\"actionable|unclear|not_a_vuln\","
+                           "\"vulnerabilities\":[],\"next_steps\":[],"
+                           "\"scanner_defects\":[],\"reason\":\"\"}. "
+                           "Do not invent evidence you were not given.",
+        }, ensure_ascii=False)
+        system = "You are a senior penetration tester. Output JSON only."
+        text = None
+        if self.via_proxy:
+            from vulnclaw.ai.remote_agents import get_remote_agents, _create_backend
+            for agent in get_remote_agents() or []:
+                if getattr(agent, "name", "") == self.proxy:
+                    text = await _create_backend(agent).analyze(prompt, system, 0.2, 1200)
+                    break
+        else:
+            from vulnclaw.ai.core import get_llm_client
+            client = get_llm_client()
+            if client is None:
+                return None
+            text = await client.ask(prompt, system=system, temperature=0.2,
+                                    max_tokens=1200,
+                                    models=[self.model] if self.model else None)
+        if not text:
+            return None
+        try:
+            data = json.loads(str(text).strip())
+        except Exception:  # noqa: BLE001 - a non-JSON answer is still a usable note
+            import re as _re
+            m = _re.search(r"\{.*\}", str(text), _re.S)
+            try:
+                data = json.loads(m.group(0)) if m else {"raw": str(text)[:2000]}
+            except Exception:  # noqa: BLE001
+                data = {"raw": str(text)[:2000]}
+        return data if isinstance(data, dict) else {"raw": str(data)[:2000]}
+
+
+class RemoteProxyBackend(ModelBackend):
+    """A named REMOTE_AGENTS entry used as a tier-1 model (id shape kept stable)."""
+
+    framework = "proxy"
+
+    def __init__(self, agent_name: str):
+        super().__init__(model=str(agent_name or ""), via_proxy=True,
+                         proxy=str(agent_name or ""))
+        self.id = "model:proxy:%s" % (agent_name or "")
+
+
 class LocalReActBackend(DeepDiveBackend):
-    """The scanner's own ReAct loop -- an agentic backend that lives in-process."""
+    """TIER 2: the scanner's own ReAct loop (in-process agentic backend)."""
 
     kind = "coder"
+    tier = 2
     framework = "local-react"
     id = "coder:local-react"
 
@@ -349,7 +446,7 @@ def describe_coders() -> List[Dict[str, Any]]:
             timeout=int(raw.get("timeout") or 300),
         )
         ok, detail = backend.available()
-        out.append({"id": backend.id, "kind": backend.kind,
+        out.append({"id": backend.id, "kind": backend.kind, "tier": backend.tier,
                     "framework": backend.framework, "model": backend.model,
                     "available": ok, "detail": detail,
                     "command": backend.command_line()})
@@ -359,21 +456,47 @@ def describe_coders() -> List[Dict[str, Any]]:
             continue
         backend = CoderBackend(framework=framework)
         ok, detail = backend.available()
-        out.append({"id": backend.id, "kind": backend.kind,
+        out.append({"id": backend.id, "kind": backend.kind, "tier": backend.tier,
                     "framework": backend.framework, "model": "",
                     "available": ok, "detail": detail,
                     "command": backend.command_line()})
     local = LocalReActBackend()
     ok, detail = local.available()
-    out.append({"id": local.id, "kind": local.kind, "framework": local.framework,
-                "model": "", "available": ok, "detail": detail,
+    out.append({"id": local.id, "kind": local.kind, "tier": local.tier,
+                "framework": local.framework, "model": "", "available": ok, "detail": detail,
                 "command": "(in-process ReActAgent)"})
+    return out
+
+
+def describe_models() -> List[Dict[str, Any]]:
+    """TIER 1 windows: the configured pool plus any HTTP proxy agents."""
+    out: List[Dict[str, Any]] = []
+    try:
+        from vulnclaw.ai.core import get_configured_ai_models
+        for name in get_configured_ai_models() or []:
+            backend = ModelBackend(name)
+            ok, detail = backend.available()
+            out.append({"id": backend.id, "kind": backend.kind, "tier": backend.tier,
+                        "framework": backend.framework, "model": name,
+                        "available": ok, "detail": detail})
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from vulnclaw.ai.remote_agents import get_remote_agents
+        for agent in get_remote_agents() or []:
+            backend = RemoteProxyBackend(getattr(agent, "name", ""))
+            ok, detail = backend.available()
+            out.append({"id": backend.id, "kind": backend.kind, "tier": backend.tier,
+                        "framework": backend.framework, "model": backend.model,
+                        "available": ok, "detail": detail})
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 
 def available_backends() -> List[Dict[str, Any]]:
     """Every window, two kinds kept apart: coder first, then model."""
-    return describe_coders()
+    return describe_models() + describe_coders()
 
 
 def selected_backends() -> List[str]:
@@ -389,8 +512,11 @@ def selected_backends() -> List[str]:
         configured = []
     if configured:
         return configured
+    models = [b["id"] for b in describe_models() if b["available"]]
     coders = [b["id"] for b in describe_coders() if b["available"]]
-    return coders[:5]
+    # Tier-1 first on purpose: run_task escalates to a coder only when the cheap
+    # screen says the clue is worth it.
+    return (models[:1] + coders)[:5]
 
 
 def build_backend(identifier: str) -> Optional[DeepDiveBackend]:
@@ -405,10 +531,10 @@ def build_backend(identifier: str) -> Optional[DeepDiveBackend]:
         if framework == "local-react":
             return LocalReActBackend()
         return CoderBackend(framework=framework, model=model)
+    if key.startswith("model:proxy:"):
+        return RemoteProxyBackend(key[len("model:proxy:"):])
     if key.startswith("model:"):
-        # Model mode was removed 2026-11-18: a chat model cannot dive (no tool loop),
-        # and every coder already takes the model as a parameter.
-        return None
+        return ModelBackend(key[len("model:"):])
     # Legacy plain name (old config) -> treat as a coder framework, so the operator
     # sees "binary not found" instead of a silent None.
     return CoderBackend(framework=key)
@@ -485,51 +611,115 @@ def start_task(target: str, backend: str = "", focus: Optional[Dict[str, Any]] =
     return dict({"status": "ok"}, **brief)
 
 
+def _signal_in(report: Optional[Dict[str, Any]]) -> bool:
+    """Did the tier-1 screen find something worth a coder's money?"""
+    if not isinstance(report, dict):
+        return False
+    for key in ("vulnerabilities", "findings"):
+        if report.get(key):
+            return True
+    if str(report.get("verdict") or "").lower() == "actionable":
+        return True
+    if report.get("next_steps") or report.get("scanner_defects"):
+        return True
+    return False
+
+
 async def run_task(target: str, backend: str = "", focus: Optional[Dict[str, Any]] = None,
                    seed_findings: Optional[List[Dict[str, Any]]] = None,
-                   endpoints: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Reserve -> run -> charge. Returns a normalised summary, never raises."""
+                   endpoints: Optional[List[str]] = None,
+                   strategy: str = "") -> Dict[str, Any]:
+    """Reserve -> screen (tier 1) -> escalate (tier 2) -> charge.
+
+    Hybrid by design: the cheap single-shot model decides whether the clue is
+    worth a coder. A coder is only started when the screen says "actionable" or
+    produced next_steps, and only while the per-target budget can absorb it.
+    """
     started = start_task(target, backend=backend, focus=focus,
                          seed_findings=seed_findings, endpoints=endpoints)
     if started.get("status") != "ok":
         return started
     task_id = started["task_id"]
     max_turns = int(started["budget"]["max_turns"])
+    strat = str(strategy or settings.deep_dive_strategy or "escalate").lower()
+    if strat not in ("escalate", "first_success"):
+        strat = "escalate"
 
-    names = [backend] if backend and backend != "auto" else selected_backends()
-    last_error = ""
-    for name in names:
+    async def _run(name: str) -> Optional[Dict[str, Any]]:
         impl = build_backend(name)
         if impl is None:
-            continue
+            return {"name": name, "skip": "unresolvable id"}
         ok, detail = impl.available()
         if not ok:
-            last_error = "%s: %s" % (name, detail)
-            continue
+            return {"name": name, "skip": detail}
         try:
             report = await impl.run(target, {"brief": started, "task_id": task_id}, max_turns)
         except Exception as exc:  # noqa: BLE001 - a backend failure is data, not a crash
-            last_error = "%s: %s" % (name, exc)
-            continue
-        turns = int((report or {}).get("turns") or max_turns)
+            return {"name": name, "error": str(exc)}
+        turns = int((report or {}).get("turns") or
+                    (max_turns if getattr(impl, "kind", "") == "coder" else 2))
         usd = float((report or {}).get("usd") or estimate_usd(turns))
         _append("ledger.jsonl", {"event": "charge", "task_id": task_id,
                                  "target": str(target), "backend": name,
                                  "turns": turns, "usd": round(usd, 4), "ts": time.time()})
-        return {"status": "ok", "task_id": task_id, "backend": name,
-                "turns": turns, "usd": round(usd, 4),
-                "report": report or {}, "budget": budget_state(target).as_dict()}
+        return {"name": name, "report": report or {}, "turns": turns,
+                "usd": round(usd, 4), "tier": getattr(impl, "tier", 0)}
+
+    if backend and backend != "auto":
+        picked = await _run(backend)
+        if picked and "report" in picked:
+            return {"status": "ok", "task_id": task_id, **picked,
+                    "escalated": False, "budget": budget_state(target).as_dict()}
+        _append("ledger.jsonl", {"event": "failed", "task_id": task_id,
+                                 "target": str(target),
+                                 "reason": str((picked or {}).get("skip") or (picked or {}).get("error")),
+                                 "ts": time.time()})
+        return {"status": "failed", "task_id": task_id,
+                "reason": str((picked or {}).get("skip") or (picked or {}).get("error") or "backend failed"),
+                "budget": budget_state(target).as_dict()}
+
+    names = selected_backends()
+    models = [n for n in names if n.startswith("model:")]
+    coders = [n for n in names if n.startswith("coder:") or n == "local"]
+
+    screened: Optional[Dict[str, Any]] = None
+    for name in models:
+        screened = await _run(name)
+        if screened and "report" in screened:
+            break
+        screened = None
+
+    if strat == "first_success" and screened is not None:
+        return {"status": "ok", "task_id": task_id, **screened,
+                "escalated": False, "budget": budget_state(target).as_dict()}
+
+    if screened is not None and not _signal_in(screened.get("report")):
+        # The cheap screen found nothing to work with: stop here and keep the money.
+        return {"status": "ok", "task_id": task_id, **screened,
+                "escalated": False, "budget": budget_state(target).as_dict()}
+
+    # Escalation gate: only spend a coder when the cheap screen said it matters
+    # AND the per-target budget can still absorb a full coder run.
+    state = budget_state(target)
+    remaining = max(0.0, state.max_usd - state.usd)
+    if coders and remaining >= estimate_usd(max_turns) * 0.5:
+        for name in coders:
+            picked = await _run(name)
+            if picked and "report" in picked:
+                out = {"status": "ok", "task_id": task_id, **picked, "escalated": True,
+                       "screened": (screened or {}).get("report")}
+                out["budget"] = budget_state(target).as_dict()
+                return out
+    if screened is not None:
+        return {"status": "ok", "task_id": task_id, **screened, "escalated": False,
+                "budget": budget_state(target).as_dict()}
+
     _append("ledger.jsonl", {"event": "failed", "task_id": task_id,
-                             "target": str(target), "reason": last_error,
+                             "target": str(target), "reason": "no backend available",
                              "ts": time.time()})
-    return {"status": "failed", "task_id": task_id,
-            "reason": last_error or "no backend available",
+    return {"status": "failed", "task_id": task_id, "reason": "no backend available",
             "budget": budget_state(target).as_dict()}
 
-
-# --------------------------------------------------------------------------- #
-# submit / feedback / progress
-# --------------------------------------------------------------------------- #
 
 def _persist_review(entry: Dict[str, Any], target: str = "") -> None:
     """Append one review entry to the shared JSONL ledger.

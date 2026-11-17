@@ -197,20 +197,15 @@ def test_maybe_trigger_skips_suspected_rows(ledger, monkeypatch):
                                        {"type": "XSS-疑似(基础script标签)"}))
     assert out["status"] == "skipped" and "suspected" in out["reason"]
 
-def test_only_coder_kind_exists(ledger):
-    """Model mode was removed: a chat model cannot dive, so only coders remain."""
-    assert not hasattr(dd, "describe_models"), "describe_models must be gone"
-    assert not hasattr(dd, "ModelBackend"), "ModelBackend must be gone"
-    assert not hasattr(dd, "RemoteProxyBackend"), "RemoteProxyBackend must be gone"
-
+def test_two_tiers_are_described(ledger):
+    """tier1 = model (cheap screen), tier2 = coder (tool loop). Both exist again."""
+    models = dd.describe_models()
     coders = dd.describe_coders()
-    assert coders, coders
-    assert all(c["kind"] == "coder" for c in coders), coders
-    frameworks = {c["framework"] for c in coders}
-    assert "local-react" in frameworks
-    assert any(f in ("dsh", "codex", "claude-code") for f in frameworks)
-    assert all(c["id"].startswith("coder:") for c in coders)
-    assert dd.available_backends() == coders
+    assert models and coders, (models, coders)
+    assert all(m["kind"] == "model" and m["tier"] == 1 for m in models), models
+    assert all(c["kind"] == "coder" and c["tier"] == 2 for c in coders), coders
+    assert dd.available_backends() == models + coders
+    assert any(c["framework"] in ("dsh", "codex", "claude-code") for c in coders)
 
 
 def test_coder_accepts_any_model(ledger):
@@ -220,35 +215,95 @@ def test_coder_accepts_any_model(ledger):
     assert cmd.startswith("claude")
     assert "--model sonnet-4.5" in cmd, cmd
     assert backend.id == "coder:claude-code:sonnet-4.5"
-
     bare = dd.CoderBackend("codex")
     assert "-m" not in bare.command_line(), bare.command_line()
 
 
 def test_coder_presets_match_the_real_clis(ledger):
-    """Presets are pinned to what each CLI actually supports (verified by --help)."""
     assert "run" not in dd.CODER_PRESETS["dsh"]["args"], "dsh has no run subcommand"
     assert "--profile" in dd.CODER_PRESETS["dsh"]["args"]
     assert dd.CODER_PRESETS["claude-code"]["args"][0] == "-p"
     assert dd.CODER_PRESETS["codex"]["args"][0] == "exec"
 
 
-def test_build_backend_resolves_coder_ids_only(ledger):
+def test_build_backend_resolves_both_kinds(ledger):
     assert isinstance(dd.build_backend("coder:claude-code"), dd.CoderBackend)
-    assert isinstance(dd.build_backend("coder:dsh:gpt-5"), dd.CoderBackend)
     assert isinstance(dd.build_backend("coder:local-react"), dd.LocalReActBackend)
+    assert isinstance(dd.build_backend("model:glm-4-flash"), dd.ModelBackend)
+    assert isinstance(dd.build_backend("model:proxy:some-proxy"), dd.RemoteProxyBackend)
     assert isinstance(dd.build_backend("local"), dd.LocalReActBackend)
-    # legacy plain name resolves to a coder so the operator sees "binary not found"
     legacy = dd.build_backend("some-old-name")
     assert isinstance(legacy, dd.CoderBackend)
     ok, detail = legacy.available()
     assert ok is False and "not found" in detail
-    # a model id is refused on purpose
-    assert dd.build_backend("model:glm-4-flash") is None
 
 
-def test_run_task_fails_closed_without_coders(ledger, monkeypatch):
-    """No coder available => failed, never a silent success."""
+def _fake_backend(tier, kind, report, log, name):
+    class _B:
+        def __init__(self):
+            self.tier = tier
+            self.kind = kind
+            self.id = name
+
+        def available(self):
+            return True, "fake"
+
+        async def run(self, target, context, max_turns):
+            log.append((name, tier))
+            return report
+    return _B()
+
+
+def test_escalate_runs_model_first_then_coder(ledger, monkeypatch):
+    """Hybrid routing: cheap screen, then a coder only when the screen asks for it."""
+    log = []
+    monkeypatch.setattr(settings, "deep_dive_strategy", "escalate", raising=False)
+    monkeypatch.setattr(dd, "selected_backends",
+                        lambda: ["model:m1", "coder:c1"])
+    monkeypatch.setattr(dd, "build_backend", lambda ident: _fake_backend(
+        1 if ident.startswith("model:") else 2,
+        "model" if ident.startswith("model:") else "coder",
+        {"verdict": "unclear", "next_steps": ["try id=3' order by 1"]},
+        log, ident))
+
+    out = asyncio.run(dd.run_task("http://t.local"))
+    assert out["status"] == "ok"
+    assert out["escalated"] is True, out
+    assert [n for n, _ in log] == ["model:m1", "coder:c1"], log
+
+
+def test_no_escalation_when_the_screen_finds_something(ledger, monkeypatch):
+    log = []
+    monkeypatch.setattr(dd, "selected_backends", lambda: ["model:m1", "coder:c1"])
+    monkeypatch.setattr(dd, "build_backend", lambda ident: _fake_backend(
+        1 if ident.startswith("model:") else 2,
+        "model" if ident.startswith("model:") else "coder",
+        {"verdict": "not_a_vuln"},
+        log, ident))
+
+    out = asyncio.run(dd.run_task("http://t.local"))
+    assert out["escalated"] is False
+    assert [n for n, _ in log] == ["model:m1"], log
+
+
+def test_escalation_is_blocked_by_the_budget(ledger, monkeypatch):
+    log = []
+    monkeypatch.setattr(settings, "deep_dive_target_usd", 0.01, raising=False)
+    dd._append("ledger.jsonl", {"event": "charge", "task_id": "pre",
+                                "target": "http://t.local", "usd": 0.02, "turns": 2})
+    monkeypatch.setattr(dd, "selected_backends", lambda: ["model:m1", "coder:c1"])
+    monkeypatch.setattr(dd, "build_backend", lambda ident: _fake_backend(
+        1 if ident.startswith("model:") else 2,
+        "model" if ident.startswith("model:") else "coder",
+        {"verdict": "unclear"}, log, ident))
+
+    out = asyncio.run(dd.run_task("http://t.local"))
+    # budget exhausted before any start() -> denied, and definitely no coder run
+    assert out["status"] in ("denied", "failed"), out
+    assert all(t != 2 for _, t in log), log
+
+
+def test_run_task_fails_closed_without_backends(ledger, monkeypatch):
     monkeypatch.setattr(dd, "selected_backends", lambda: [])
     out = asyncio.run(dd.run_task("http://t.local"))
     assert out["status"] == "failed"

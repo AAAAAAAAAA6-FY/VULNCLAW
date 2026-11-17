@@ -1799,15 +1799,20 @@ class MCPJsonRpcHandler:
         from vulnclaw.ai import deep_dive
         return self._payload({
             "selected": deep_dive.selected_backends(),
+            "strategy": str(settings.deep_dive_strategy or "escalate"),
+            "models": deep_dive.describe_models(),
             "coders": deep_dive.describe_coders(),
             "backends": deep_dive.available_backends(),
-            "note": "只有编码器（coder=dsh/claude-code/codex/local-react）：它们自带工具循环，模型是参数。"
-                    "单模型模式已于 2026-11-18 移除。selected 由 DEEP_DIVE_BACKENDS 决定，留空=全部可用 coder（≤5）",
+            "note": "混合两级：tier1=model（单发筛一遍，$0.01-0.03）；tier2=coder（dsh/claude-code/codex/local-react，"
+                    "自带工具循环，$0.3-1.5）。strategy=escalate 时先用 model 筛，只有 actionable/next_steps 才升级到 coder。"
+                    "selected 由 DEEP_DIVE_BACKENDS 决定，留空=1 个 model + 全部可用 coder（≤5）",
         })
 
     async def _tool_agent_status(self, args: dict) -> dict:
         from vulnclaw.ai import deep_dive
-        return self._payload(deep_dive.status())
+        payload = deep_dive.status()
+        payload["strategy"] = str(settings.deep_dive_strategy or "escalate")
+        return self._payload(payload)
 
     async def _tool_deep_dive_brief(self, args: dict) -> dict:
         from vulnclaw.ai import deep_dive

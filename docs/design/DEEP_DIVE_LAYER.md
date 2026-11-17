@@ -12,13 +12,28 @@
 
 **不做什么**：agent 不做主扫描。广度由 100 个规则引擎负责（可复现、零 token）；agent 只在"已经闻到味道"的点上工作。
 
-## 2. 后端窗口：两类，永不混
+## 2. 后端窗口：两级混合（tier1 model / tier2 coder）
 
-| 类型 | 是什么 | 有无工具循环 | 成本 | 例子 |
-|---|---|---|---|---|
-| `kind=coder` | 编码器/框架，**自带工具循环** | ✅ 有 | 中（20-50 轮） | `coder:dsh`、`coder:claude-code`、`coder:codex`、`coder:local-react` |
+| tier | 类型 | 是什么 | 工具循环 | 单次成本 | 例子 |
+|---|---|---|---|---|---|
+| 1 | `kind=model` | 单发模型：**筛线索**，读简报给 verdict / next_steps | ❌ | $0.01-0.03 | `model:glm-4-flash`、`model:proxy:e3s8-claude-sonnet` |
+| 2 | `kind=coder` | 编码器：**真动手**，自带工具循环 | ✅ | $0.3-1.5 | `coder:dsh`、`coder:claude-code`、`coder:codex`、`coder:local-react` |
 
-> 2026-11-18：**单模型模式（`kind=model`）已移除**。理由：单发模型没有工具循环，"深挖"退化成"猜"；而每个 coder 本来就能把模型当参数（`--model` / `-m`）。HTTP 模型代理（`e3s8-*` / `glm` / `qwen`）仍可作 coder 背后的大脑，但不作为深挖后端。
+### 路由策略 `DEEP_DIVE_STRATEGY`
+
+| 值 | 行为 |
+|---|---|
+| `escalate`（默认） | 先跑 tier1 筛；**筛出线索才升级** tier2；筛不出东西就停（钱只花在有线索的地方） |
+| `first_success` | 谁先答就用谁，不升级（最省） |
+
+升级条件（代码判定，不看自觉）：tier1 返回 `actionable` / 有 `next_steps` / 有 findings / 有 scanner_defects；且剩余预算 ≥ 一次 coder 估算的一半。
+
+升级时把 tier1 的 `next_steps` 一并塞进 coder 的任务书，避免 coder 从零重来。
+
+**编码器可钉任意模型**：`DEEP_DIVE_CODERS=[{"framework":"dsh","model":"sonnet-4.5"}]` → `dsh --profile headless {prompt}`（dsh 的模型由 profile 定）；`claude --model` / `codex -m` 直接透传。
+id 自描述：`coder:<framework>[:<model>]` / `model:<name>` / `model:proxy:<agent名>`。
+
+选择方式：`DEEP_DIVE_BACKENDS=...`；留空 = **1 个 model + 全部可用 coder（≤5）**，顺序即升级顺序。
 
 **编码器可钉任意模型**：`DEEP_DIVE_CODERS=[{"framework":"dsh","model":"sonnet-4.5"}]` → 实际命令行 `dsh run {prompt} --model sonnet-4.5`（`model` 是编码器的参数，不是后端身份）。
 id 自描述：`coder:<framework>[:<model>]` / `model:<name>` / `model:proxy:<agent名>`。
