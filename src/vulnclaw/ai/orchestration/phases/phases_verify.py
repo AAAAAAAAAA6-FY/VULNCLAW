@@ -2595,6 +2595,29 @@ async def _verify_all_findings(self):
                     if not _local_rule_backed:
                         confirmed_count += 1
                 logger.info(f"   ✅ 确认漏洞： {vuln_type} (参数： {vuln_param})")
+                # Deep-dive trigger (opt-in, 2026-11-17): a CONFIRMED finding is the
+                # only moment worth an agent's money. Suspected rows are re-tested
+                # by their engine instead, so this never fires on noise.
+                try:
+                    if settings.deep_dive_trigger_enabled:
+                        from vulnclaw.ai import deep_dive as _deep_dive
+                        _ok, _why = _deep_dive.should_trigger(vuln)
+                        if _ok:
+                            _tgt = str(getattr(self, "target", "") or vuln.get("url") or "")
+                            if _tgt:
+                                # Held in an instance set with a done callback: a bare
+                                # create_task keeps the reference nowhere, so an exception
+                                # is never retrieved and the task cannot be cancelled
+                                # (tests/test_core_imports.py::TestNoBareAsyncioTaskCreation).
+                                _task = asyncio.create_task(_deep_dive.maybe_trigger(_tgt, vuln))
+                                _bg = getattr(self, "_deep_dive_tasks", None)
+                                if _bg is None:
+                                    _bg = set()
+                                    setattr(self, "_deep_dive_tasks", _bg)
+                                _bg.add(_task)
+                                _task.add_done_callback(_bg.discard)
+                except Exception:  # noqa: BLE001 - a trigger must never break verify
+                    audit_suppressed()
             else:
                 evidence = vuln.get('evidence', '')
                 if 'SQL' in vuln_type and ('error' in evidence.lower() or 'syntax' in evidence.lower()):

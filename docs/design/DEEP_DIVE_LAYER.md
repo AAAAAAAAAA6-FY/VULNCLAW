@@ -1,0 +1,85 @@
+# 深挖层（Deep-dive Layer）设计稿
+
+> 状态：已实现（2026-11-17）。代码：`src/vulnclaw/ai/deep_dive.py`；MCP 工具：`src/vulnclaw/core/mcp_server.py`；测试：`tests/test_deep_dive_contract.py`。
+
+## 1. 分工：手 / 脑 / 钱
+
+| 角色 | 谁 | 边界 |
+|---|---|---|
+| 手 | 扫描器 | 所有请求走 `core/http_client`（五道出站闸 + scope 白名单 + 请求台账）；finding 只能过 `core/emitter` 进报告 |
+| 脑 | 外部 agent（dsh / claude code / codex / 本地 ReAct） | 决定单点下一步做什么；不发请求、不写报告 |
+| 钱 | 操作者 + 代码硬闸 | 单次 ≤ `DEEP_DIVE_MAX_USD`、每目标 ≤ `DEEP_DIVE_TARGET_USD` 且 ≤ `DEEP_DIVE_MAX_CALLS` |
+
+**不做什么**：agent 不做主扫描。广度由 100 个规则引擎负责（可复现、零 token）；agent 只在"已经闻到味道"的点上工作。
+
+## 2. 后端窗口（多后端可插，启动扫描时可选）
+
+- `local`：`ai/dispatcher.ReActAgent`，需要模型池（纯引擎模式下不可用）。
+- 任意 `REMOTE_AGENTS` 条目名（`mcp http/stdio/sse` 或 `cli`）：走 `ai/remote_agents.delegate_deep`。
+
+选择方式：`DEEP_DIVE_BACKENDS=dsh,claude-code,local`；留空 = 自动（本地 + 所有已配置远程 agent）。
+查看当前窗口：MCP 工具 `agent.list` / `agent.status`。
+
+## 3. 接口（MCP 工具）
+
+| 工具 | 用途 |
+|---|---|
+| `agent.list` | 列出可用后端与不可用原因 |
+| `agent.status` | 预算上限、已花金额/次数、agent 反馈统计 |
+| `deep_dive.brief` | 取任务书（target/scope/focus/seed/endpoints/预算/工具白名单/输出契约） |
+| `deep_dive.start` | 登记任务并预留预算（不发请求），返回 `task_id` |
+| `deep_dive.submit` | 提交 finding（必过 emitter 契约；不合契约→拒绝并进复核台账） |
+| `deep_dive.feedback` | **反馈扫描器缺陷**（漏报/误报/超时/缺能力/配置错误） |
+| `deep_dive.progress` | 上报轮数与花费（预算监控） |
+| `deep_dive.finish` | 收尾写小结与命中数 |
+
+任务书里的工具白名单：允许 `http.probe / engine.run / engine.list / hypothesis.create / verify.gateway / finding.review / browser.explore`；禁止 `scan.start / scan.deep_remote / code.audit`。
+
+## 4. 触发策略（不白烧钱）
+
+`should_trigger(finding)` 三条同时满足才允许开一次深挖：
+
+1. 类型不是"疑似/待确认"族；
+2. 带硬证据标记（`exploited / auth_bypass / technical_confirmed / browser_verified / oob_confirmed / oob_success / cross_confirmed / rule_hit`）；
+3. 预算未耗尽。
+
+管线接线点：`phases_verify` 确认漏洞后（`DEEP_DIVE_TRIGGER_ENABLED=true` 才生效，默认关）。
+
+## 5. 成本
+
+默认按 `DEFAULT_USD_PER_TURN = 0.06`（≈12k 输入 + 700 输出，Sonnet 级上界）估算；后端若回报实际 `usd` 则以回报为准。
+
+| 场景 | 轮数 | 估算 |
+|---|---|---|
+| 验证器复核一条 finding | 5-10 | $0.3-0.6 |
+| 单点深挖（有硬证据） | 20 | $1.2，硬闸 $1.5 |
+| 每目标总账 | ≤2 次 | ≤ $3 |
+
+对比基线：一次全量扫描 306 请求 / 50 分钟 / 0 token。
+
+## 6. 反馈闭环（agent 报扫描器的问题）
+
+`deep_dive.feedback` 的 kind 枚举：
+
+- `engine_miss` 漏报（真洞引擎没出）
+- `false_positive` 误报（引擎给了但复现不了）
+- `engine_timeout` 引擎超预算被跳过
+- `judge_too_wide` 判据恒真（页面固有文案/转义回显）
+- `missing_capability` 缺某类能力
+- `misconfig` 工具/治理接线错
+
+前四类会同时写 `feedback.jsonl` 与人工复核台账（`reason=agent_feedback:<kind>`），可直接进入下一轮修判据的输入。
+
+## 7. 落盘
+
+`_runtime_cache/deep_dive/`：`ledger.jsonl`（start/charge/finish/failed）、`findings.jsonl`、`rejected.jsonl`、`feedback.jsonl`、`progress.jsonl`。
+
+## 8. 验收（已通过）
+
+`tests/test_deep_dive_contract.py` 14 用例：任务书字段、预算双闸、提交契约（拒绝+停放）、反馈双写、触发策略、后端选择、MCP 注册与调用。
+
+## 9. 未做（下一棒）
+
+- `deep_dive.submit` 的 evidence 自动核对（把 `reproduce_cmd` 直接跑一遍再收）；
+- agent 会话的流式进度（目前 progress 靠 agent 主动上报）；
+- 报告里按 `source=deep_dive:<backend>` 单列一节与成本明细。

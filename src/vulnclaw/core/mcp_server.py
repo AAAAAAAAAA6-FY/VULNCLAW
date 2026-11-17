@@ -120,16 +120,11 @@ def _coverage_block(target: str = "") -> dict:
         from vulnclaw.core.coverage import coverage_verdict
 
         verdict = coverage_verdict()
-        # ⚠️ 这里**只能**读模块级 `_LEDGER`，绝不能调 `get_coverage_ledger()`：
-        # 后者在账本不存在时会**惰性新建**一个空账本（`core/coverage.py:296-297`），
-        # 于是"本次进程从未记账（None = 无证据）"被悄悄改写成
-        # "账本存在但 0 行（available=False）"——查询动作本身篡改了证据状态，
-        # 正是本函数要防的那类缺陷。（实测：首版就是在这里翻了车。）
         out["ledger_target"] = (
             (getattr(_existing_ledger, "target", "") or None)
             if _existing_ledger is not None else None
         )
-    except Exception as exc:  # noqa: BLE001 - 取证据失败绝不能让工具失败
+    except Exception as exc:  # noqa: BLE001 - Failure to gather evidence must not cause tool failure
         out["hint"] = f"覆盖账本不可用（{type(exc).__name__}: {exc}）；无法判定本次是否真的跑过"
         return out
 
@@ -153,7 +148,7 @@ def _coverage_block(target: str = "") -> dict:
     if t and out["ledger_target"]:
         out["target_matches_request"] = (out["ledger_target"] == t)
     elif t:
-        out["target_matches_request"] = None  # 账本未标 target ⇒ 无法比对，不猜
+        out["target_matches_request"] = None
 
     gaps = []
     if out["failed"]:
@@ -191,11 +186,6 @@ class MCPInvalidParams(ValueError):
     """
 
 
-# ===== 目标 URL 归一化（2026-10-03 修 P0-5）=====
-# 旧实现一律 `if not startswith(("http://","https://")): target = "https://" + target`，
-# 于是 `ftp://internal.corp/` 被拼成 `https://ftp://internal.corp/`（实测）——scheme 形同虚设；
-# 而 ALLOWED_SCOPE / EGRESS_ALLOWLIST / SSRF_GUARD 默认全关或为空 ⇒ 没有任何兜底。
-# MCP 是不可信输入面 ⇒ 显式拒绝，不猜也不拼。
 _ALLOWED_TARGET_SCHEMES = ("http", "https")
 _OPAQUE_URL_PREFIXES = ("javascript:", "data:", "file:", "gopher:", "dict:", "about:", "blob:")
 
@@ -237,13 +227,13 @@ def _assert_target_in_scope(url: str, param: str = "target") -> None:
 
     try:
         entries = parse_scope()
-    except Exception as exc:  # noqa: BLE001 - 安全边界：异常必须 fail-closed
+    except Exception as exc:  # noqa: BLE001 - Security boundary: exceptions must fail-closed
         raise MCPInvalidParams(f"scope 白名单解析异常，已 fail-closed 拒绝: {exc}") from exc
     if not entries:
         return
     try:
         in_scope = bool(url_in_scope(url, entries))
-    except Exception as exc:  # noqa: BLE001 - 安全边界：异常必须 fail-closed
+    except Exception as exc:  # noqa: BLE001 - Security boundary: exceptions must fail-closed
         raise MCPInvalidParams(f"scope 白名单校验异常，已 fail-closed 拒绝: {exc}") from exc
     if not in_scope:
         raise MCPInvalidParams(
@@ -253,19 +243,11 @@ def _assert_target_in_scope(url: str, param: str = "target") -> None:
 
 
 # ============================================================
-# 2026-10-16：http.probe / hypothesis.create（外部 agent 原语）
-#   默认配置下行为：http.probe 关闭（HTTP_PROBE_ENABLED 默认 False，未启用时只回
-#   结构化说明）、hypothesis.create 开启（MCP_HYPOTHESIS_ENABLED 默认 True）。
-#   既有 19 个工具零改动。
 # ============================================================
 
-#: http.probe 响应体截断上限（防止把超大响应塞进 agent 上下文）
 _HTTP_PROBE_BODY_LIMIT = 16 * 1024
-#: http.probe 允许的 HTTP 方法
 _HTTP_PROBE_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
-#: agent 漏洞假设台账文件名（与 policy_ledger.jsonl 同目录）
 AGENT_HYPOTHESES_NAME = "agent_hypotheses.jsonl"
-#: hypothesis payload / rationale 截断上限（截断不拒绝）
 _HYPOTHESIS_TEXT_LIMIT = 2000
 
 
@@ -287,7 +269,7 @@ def _probe_ledger(url: str, verdict: str, reason: str) -> None:
             reason=str(reason)[:200],
             mode="http_probe",
         )
-    except Exception:  # noqa: BLE001 - 记录失败绝不影响判定（治理层红线）
+    except Exception:  # noqa: BLE001 - Recording failure does not affect judgment (governance red line)
         pass
 
 
@@ -322,10 +304,9 @@ class ScanJob:
     _task: Optional[asyncio.Task] = field(default=None, repr=False)
 
 
-# ===== 事件总线 / 任务表容量护栏（2026-10-03 修 P1-6）=====
-MAX_TRACKED_JOBS = 512          # 任务表上限；超出先淘汰终态、再淘汰最旧
-JOB_TTL_SECONDS = 24 * 3600     # 任务表保留时长（秒）
-_DROP_WARN_EVERY = 50           # 事件丢弃告警节流，避免刷屏
+MAX_TRACKED_JOBS = 512
+JOB_TTL_SECONDS = 24 * 3600     # Retention time of task table (seconds)
+_DROP_WARN_EVERY = 50
 
 
 class ScanEventBus:
@@ -372,7 +353,7 @@ class ScanEventBus:
         except asyncio.QueueFull:
             self.dropped_events += 1
             try:
-                self._queue.get_nowait()      # 丢最旧，保留更新的扫描意图
+                self._queue.get_nowait()      # Discard the oldest, retain the updated scan intent
                 self._queue.put_nowait(event)
             except (asyncio.QueueEmpty, asyncio.QueueFull):
                 logger.error("[MCP] 事件队列丢弃最旧后仍无法写入，事件彻底丢失")
@@ -432,10 +413,6 @@ class ScanEventBus:
         )
         victims = finished[:overflow]
         if len(victims) < overflow:
-            # 2026-10-03：原式把**RUNNING** 任务也按created_at 淘汰 —— 正在跑的
-            # 扫描被踢出表后，`update_job` 找不到它就静默 return（无日志），于是
-            # 状态永远停在 running、`scan.stop` 报"任务不存在"无法取消、findings
-            # 永不落盘。**绝不淘汰正在执行的任务**。
             evicted_ids = {j.scan_id for j in victims}
             pending = sorted(
                 (j for j in self._jobs.values()
@@ -506,7 +483,6 @@ class MCPJsonRpcHandler:
         self._register_tools()
 
     def _register_tools(self) -> None:
-        # annotations 遵循 MCP 2025-06-18 规范，告知客户端工具危险性
         self._tools = {
             "scan.start": {
                 "name": "scan.start",
@@ -840,6 +816,128 @@ class MCPJsonRpcHandler:
                     "openWorldHint": False,
                 },
             },
+            "agent.list": {
+                "name": "agent.list",
+                "description": "列出深挖层可用后端（本地 ReAct / 远程 mcp·cli），标注是否可用与原因。"
+                               "启动扫描前用它确认这一轮接了哪些 agent。",
+                "inputSchema": {"type": "object", "properties": {}},
+                "annotations": {"readOnlyHint": True, "idempotentHint": True,
+                                "openWorldHint": False},
+            },
+            "agent.status": {
+                "name": "agent.status",
+                "description": "深挖层运行视图：可用后端、预算上限、已花金额/次数、agent 对扫描器的反馈统计。",
+                "inputSchema": {"type": "object", "properties": {}},
+                "annotations": {"readOnlyHint": True, "idempotentHint": True,
+                                "openWorldHint": False},
+            },
+            "deep_dive.brief": {
+                "name": "deep_dive.brief",
+                "description": "取深挖任务书（target/scope/focus/seed_findings/endpoints/预算/工具白名单/输出契约）。"
+                               "只读，不占预算；agent 用它建立上下文。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string", "description": "目标 URL（精确到单点）"},
+                        "focus": {"type": "object", "description": "线索：type/url/parameter/evidence"},
+                        "endpoints": {"type": "array", "items": {"type": "string"},
+                                      "description": "已发现的端点（建议 ≤20 条）"},
+                    },
+                    "required": ["target"],
+                },
+                "annotations": {"readOnlyHint": True, "openWorldHint": False},
+            },
+            "deep_dive.start": {
+                "name": "deep_dive.start",
+                "description": "登记一次深挖任务并预留预算（不发起请求）。返回 task_id + 任务书。"
+                               "预算闸：单次 ≤ DEEP_DIVE_MAX_USD，每目标 ≤ DEEP_DIVE_TARGET_USD 且 ≤ DEEP_DIVE_MAX_CALLS 次。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string"},
+                        "backend": {"type": "string",
+                                    "description": "指定后端（local / 远程 agent 名）；留空=按 DEEP_DIVE_BACKENDS 自动"},
+                        "focus": {"type": "object"},
+                        "seed_findings": {"type": "array", "items": {"type": "object"}},
+                        "endpoints": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["target"],
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": False,
+                                "idempotentHint": False, "openWorldHint": False},
+            },
+            "deep_dive.submit": {
+                "name": "deep_dive.submit",
+                "description": "提交一条深挖发现的漏洞。必须过 emitter 契约（type 必须在契约表内），"
+                               "并带 evidence 片段与复现命令；不合契约的会被拒绝并停放到复核台账（不会静默丢弃）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {"type": "string"},
+                        "backend": {"type": "string"},
+                        "finding": {
+                            "type": "object",
+                            "description": "type/url/severity 必填；建议带 parameter/payload/evidence/reproduce_cmd",
+                        },
+                    },
+                    "required": ["task_id", "finding"],
+                },
+                "annotations": {"readOnlyHint": False, "destructiveHint": False,
+                                "idempotentHint": False, "openWorldHint": False},
+            },
+            "deep_dive.feedback": {
+                "name": "deep_dive.feedback",
+                "description": "把「扫描器自身的问题」反馈回来：漏报引擎、误报判据过宽、引擎超时、缺能力、配置错误。"
+                               "会落 feedback.jsonl 并同时进入人工复核台账，用于后续修判据。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string",
+                                 "description": "engine_miss / false_positive / engine_timeout / judge_too_wide / missing_capability / misconfig / other"},
+                        "detail": {"type": "string", "description": "现象、复现步骤、期望行为"},
+                        "target": {"type": "string"},
+                        "task_id": {"type": "string"},
+                        "backend": {"type": "string"},
+                        "evidence": {"type": "object", "description": "可选：请求/响应片段或引擎名"},
+                    },
+                    "required": ["kind", "detail"],
+                },
+                "annotations": {"readOnlyHint": False, "idempotentHint": False,
+                                "openWorldHint": False},
+            },
+            "deep_dive.progress": {
+                "name": "deep_dive.progress",
+                "description": "上报进度（轮数/累计花费/当前在做什么），用于预算监控与中断判断。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {"type": "string"},
+                        "turns": {"type": "integer"},
+                        "usd": {"type": "number"},
+                        "note": {"type": "string"},
+                        "backend": {"type": "string"},
+                    },
+                    "required": ["task_id"],
+                },
+                "annotations": {"readOnlyHint": False, "idempotentHint": False,
+                                "openWorldHint": False},
+            },
+            "deep_dive.finish": {
+                "name": "deep_dive.finish",
+                "description": "收尾一次深挖任务：写入小结与命中数，供成本账与复盘。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": {"type": "string"},
+                        "summary": {"type": "string"},
+                        "findings": {"type": "integer"},
+                        "backend": {"type": "string"},
+                    },
+                    "required": ["task_id"],
+                },
+                "annotations": {"readOnlyHint": False, "idempotentHint": False,
+                                "openWorldHint": False},
+            },
             "intel.lookup": {
                 "name": "intel.lookup",
                 "description": "威胁情报查询：Shodan/Censys 对 IP 反查（开放端口、已知 CVE、产品指纹），FOFA 对域名做资产测绘。返回体逐源标注 configured/queried/found，未配置 API Key 时返回降级说明。",
@@ -1070,16 +1168,12 @@ class MCPJsonRpcHandler:
                 return self._success_response(req_id, result)
             return {}
         except ValueError as exc:
-            # 2026-10-03 修 P1-4：入参校验失败此前统一回 -32603 InternalError，
-            # 外部 AI 会把它当"平台内部故障"去重试/换模型/报 bug。
-            # JSON-RPC 2.0 为这类错误定义了 -32602 Invalid params。
-            # 各工具 handler 的参数校验统一抛 ValueError / MCPInvalidParams（其子类），
-            # 这里一并按"入参错"归类；**真内部异常已改抛 RuntimeError**，走下面的 32603。
+            # 2026-10-03 Fix P1-4: Input validation failure previously returned -32603 InternalError,
             logger.warning(f"MCP 请求参数非法: {exc}")
             if req_id is not None:
                 return self._error_response(req_id, -32602, str(exc))
             return {}
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.error(f"MCP 请求处理异常: {exc}\n{traceback.format_exc()}")
             if req_id is not None:
                 return self._error_response(req_id, -32603, str(exc))
@@ -1148,12 +1242,26 @@ class MCPJsonRpcHandler:
             return await self._tool_hypothesis_create(arguments)
         elif tool_name == "finding.review":
             return await self._tool_finding_review(arguments)
+        elif tool_name == "agent.list":
+            return await self._tool_agent_list(arguments)
+        elif tool_name == "agent.status":
+            return await self._tool_agent_status(arguments)
+        elif tool_name == "deep_dive.brief":
+            return await self._tool_deep_dive_brief(arguments)
+        elif tool_name == "deep_dive.start":
+            return await self._tool_deep_dive_start(arguments)
+        elif tool_name == "deep_dive.submit":
+            return await self._tool_deep_dive_submit(arguments)
+        elif tool_name == "deep_dive.feedback":
+            return await self._tool_deep_dive_feedback(arguments)
+        elif tool_name == "deep_dive.progress":
+            return await self._tool_deep_dive_progress(arguments)
+        elif tool_name == "deep_dive.finish":
+            return await self._tool_deep_dive_finish(arguments)
         else:
             raise ValueError(f"Tool not implemented: {tool_name}")
 
     async def _tool_scan_start(self, args: dict) -> dict:
-        # 2026-10-03 修 P0-5：旧代码只判 startswith(http/https)，`ftp://internal.corp/`
-        # 会被拼成 `https://ftp://internal.corp/`；现统一走 _normalize_target_url（显式拒绝）。
         target = _normalize_target_url(args.get("target"), "target")
 
         scan_id = str(uuid.uuid4())[:8]
@@ -1166,8 +1274,6 @@ class MCPJsonRpcHandler:
             status=ScanStatus.PENDING,
             created_at=time.time(),
         )
-        # 2026-10-03 修 P1-6：队列饱和时 fail-fast，而不是靠丢事件让调用方拿到
-        # 一个"已创建但永远不会跑"的假 pending 任务。
         if self._event_bus.is_saturated():
             raise MCPInvalidParams(
                 f"事件队列已饱和（maxsize={self._event_bus.maxsize}），本次未创建任务；"
@@ -1219,8 +1325,7 @@ class MCPJsonRpcHandler:
             "findings_count": len(job.findings),
             "elapsed_seconds": round(elapsed, 1),
             "error": job.error or None,
-            # 2026-10-03 修 P1-6：把背压丢弃暴露出来，否则"扫了没结果"与
-            # "请求根本没被 Worker 消费"在调用方看起来一模一样。
+            # 2026-10-03 Fix P1-6: Expose backpressure discard, otherwise "scanned but no results" and
             "event_bus": self._event_bus.stats(),
         }
 
@@ -1255,7 +1360,6 @@ class MCPJsonRpcHandler:
         if job._task is not None:
             job._task.cancel()
         else:
-            # 任务仍在队列排队未真正启动：直接作废，避免 Worker 启动它
             await self._event_bus.update_job(
                 scan_id,
                 status=ScanStatus.CANCELLED,
@@ -1287,13 +1391,8 @@ class MCPJsonRpcHandler:
         if job is None:
             raise ValueError(f"扫描任务不存在: {scan_id}")
 
-        # 2026-10-12 补覆盖缺口：`status` 原样透传 job.status，而 job.status 只
-        # 表示**任务生命周期**（COMPLETED 只说明 scan_worker 没抛异常），
-        # 不表示**引擎真的跑了**。scan_worker 把所有引擎失败都吞进 report
-        # （`core/scanner.py` 的引擎调度对单引擎异常容错），因此外部 agent
-        # 拿到 "completed + total_findings=0" 时无法区分
-        # 「所有引擎跑完、确实没发现问题」与「引擎全部失败/被拦下、一个都没跑成」。
-        # 这里补 coverage 小节 + coverage_status，让 agent 自己能判。
+        # Not indicating the engine actually ran. scan_worker swallows all engine failures into report
+        # 'All engines have run and no issues found' vs. 'All engines failed/intercepted, none ran'.
         cov = _coverage_block(target=job.target)
         findings_data = {
             "scan_id": job.scan_id,
@@ -1307,7 +1406,6 @@ class MCPJsonRpcHandler:
             "coverage_hint": cov["hint"],
         }
         if cov["status"] != "success" and not job.findings:
-            # 0 findings + 覆盖有缺口 = 最容易被误读成"干净"的情形，显式点名
             findings_data["coverage_warning"] = (
                 f"本次返回 0 个漏洞，但覆盖状态为 {cov['status']}：{cov['hint']}。"
                 "**不得**据此断言目标不存在漏洞。"
@@ -1330,23 +1428,17 @@ class MCPJsonRpcHandler:
         from vulnclaw.engines.api_security_engines import APISecurityEngine
 
         try:
-            # 2026-10-03：改用**租约**。原写法 `finally: close_shared_session()`
-            # 会把scan_worker 正在跑整轮扫描的共享会话关掉 ⇒ 该轮扫描静默归零。
             async with shared_session_lease(target) as session:
                 engine = APISecurityEngine()
                 findings = await _run_quietly(engine.scan(target, session, jwt_token=jwt_token))
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault tolerance path, single exception must not interrupt the main process
             logger.error(f"API 审计失败: {exc}\n{traceback.format_exc()}")
             raise RuntimeError(f"API 审计失败: {exc}")
 
         logger.info(f"MCP API 审计完成: {target}，发现 {len(findings)} 个问题")
-        # 2026-10-12 补覆盖缺口：原 `status` 硬编码 "success"，而
-        # `APISecurityEngine.scan` 内部 `_is_graphql_endpoint` 等探测对异常一律
+        # 2026-10-12: Fill coverage gap: Original `status` hardcoded as "success", but
         # `return False`（`engines/api_security_engines.py:152-153`）⇒
-        # 目标不可达 / 全部探测抛错时 `findings=[]`，agent 拿到
-        # "success + 0 findings"，会把「一个探测都没成功」读成「这个 API 没问题」。
-        # 另注：`engine.scan` 内部若因白名单/fail-closed 直接 `return []`，
-        # 同样无法从返回值区分。故必须外挂覆盖证据。
+        # It's also impossible to distinguish from return values. External evidence must be appended.
         cov = _coverage_block(target=target)
         payload = {
             "status": "success",
@@ -1424,7 +1516,7 @@ class MCPJsonRpcHandler:
         vuln_type = (args.get("type") or "").strip()
         if not url or not parameter or not vuln_type:
             raise MCPInvalidParams("url / parameter / type 三个参数均为必填")
-        # 2026-10-03 修 P0-5：复用验证会主动重打目标，scheme 必须显式合法。
+        # 2026-10-03: Fix P0-5: Reuse validation actively resubmits targets, scheme must be explicitly valid.
         url = _normalize_target_url(url, "url")
 
         vuln = {
@@ -1435,7 +1527,6 @@ class MCPJsonRpcHandler:
         }
 
         try:
-            # 2026-10-03：租约用法，理由同 _tool_scan_api_audit。
             async with shared_session_lease(url) as session:
                 result = await _run_quietly(
                     safe_verify_vulnerability(vuln, session, args.get("interactsh_domain"))
@@ -1477,16 +1568,15 @@ class MCPJsonRpcHandler:
         logger.info(f"MCP 深度渗透: {target} (max_iterations={max_iterations or '默认'})")
 
         try:
-            # 2026-10-03：租约用法，理由同 _tool_scan_api_audit。
             async with shared_session_lease(target) as session:
                 agent = ReActAgent(target, session, max_iterations=max_iterations)
                 report = await _run_quietly(agent.run())
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault tolerance path, single exception must not interrupt the main process
             logger.error(f"MCP 深度渗透失败: {exc}\n{traceback.format_exc()}")
             raise RuntimeError(f"深度渗透失败: {exc}")
 
         vulnerabilities = report.get("vulnerabilities", []) or []
-        # ReAct Agent 产出的是原始 finding，部分缺少 severity；如实统计而非静默补默认值
+        # ReAct Agent outputs raw findings, some missing severity; count truthfully, not default silently
         missing_severity = sum(1 for v in vulnerabilities if not v.get("severity"))
         logger.info(f"MCP 深度渗透完成: {target} → {len(vulnerabilities)} 个漏洞（缺 severity: {missing_severity}）")
 
@@ -1550,16 +1640,11 @@ class MCPJsonRpcHandler:
         if report is None:
             raise ValueError("远程深度渗透失败：未配置可用远程 Agent 或全部委派失败")
 
-        # 兼容两种远程返回结构：直接是漏洞数组 / 含 vulnerabilities/findings 字段
         vulnerabilities = report.get("vulnerabilities") or report.get("findings") or []
         if not vulnerabilities and isinstance(report, list):
             vulnerabilities = report
 
-        # 2026-10-12 补覆盖缺口：原 `status` 硬编码 "success"，而
-        # `delegate_deep` 侧的发现完全来自**远程 Agent 自述**（无本地引擎、无本地账本），
-        # 既无法核对"远程 agent 到底做了什么"，也无法在 `findings_count=0` 时区分
-        # 「远程 agent 跑完了、确实没发现」与「远程 agent 早退 / 上下文截断 / 只做了几步」。
-        # 外部 agent 最容易被这个骗到 ⇒ 补覆盖证据 + 显式声明"本地账本不覆盖远程执行"。
+        # 2026-10-12: Fill coverage gap: Original `status` hardcoded as "success", but
         cov = _coverage_block(target=target)
         cov["scope"] = "local_process_only"
         cov["covers_remote_run"] = False
@@ -1644,15 +1729,13 @@ class MCPJsonRpcHandler:
 
         logger.info(f"MCP 代码审计: {repo} (lang={lang})")
         started_at = time.time()
-        # run_code_audit 会 print 大量进度到 stdout，必须隔离以免污染 JSON-RPC 流
+        # run_code_audit prints a lot of progress to stdout, must be isolated to avoid polluting JSON-RPC stream
         await _run_quietly(run_code_audit(Namespace(code=repo, repo=repo, lang=lang)))
 
         from pathlib import Path
         summary_path = Path(PROJECT_CACHE_DIR) / "reports" / "code_audit_summary.json"
         summary: dict = {}
-        # 摘要文件是**跨次调用复用**的同一路径：若本次 run_code_audit 中途崩掉、
-        # 没能重写摘要，直接读会拿到**上一次的旧摘要**⇒ 又变成"看起来扫过了"。
-        # 因此只接受本次调用窗口内写出的摘要，否则视为 unknown。
+        # Only accept summaries written within this call window, otherwise considered unknown.
         try:
             fresh = summary_path.is_file() and summary_path.stat().st_mtime >= started_at - 1
         except OSError as exc:
@@ -1664,14 +1747,9 @@ class MCPJsonRpcHandler:
             except Exception as exc:  # noqa: BLE001
                 logger.warning(f"代码审计摘要解析失败: {exc}")
 
-        # 2026-10-03 修 P0-2：status 原为硬编码 "success"，而 `run_code_audit` 把
-        # 所有失败都吞进 `errors` 并恒 `return 0`（`code_audit_runner.py:1006`）
-        # ⇒ 提交**不存在的 Git URL** 也拿到 success + 计数全 0，外部 agent 会把
-        # "根本没扫成" 读成 "扫过了、没发现问题"。现在按实际结果推导：
-        #   error   —— 一条都没扫成（仓库都没克隆下来）
-        #   partial —— 部分扫描器失败/被跳过，结果不完整
-        #   unknown —— 摘要没生成，无法判定是否真扫过
-        #   success —— 全部扫描器跑完
+        # 2026-10-03: Fix P0-2: `status` was hardcoded as "success", but `run_code_audit` swallows
+        # all failures into `errors` and always returns `0` (from `code_audit_runner.py:1006`)
+        # partial —— Some scanners failed/skipped, results incomplete
         errors = list(summary.get("errors") or []) if isinstance(summary, dict) else []
         fatal_markers = ("仓库克隆失败", "克隆失败")
         fatal = [e for e in errors if any(m in str(e) for m in fatal_markers)]
@@ -1711,6 +1789,95 @@ class MCPJsonRpcHandler:
                 }, ensure_ascii=False, indent=2, default=str),
             }],
         }
+
+    @staticmethod
+    def _payload(data) -> dict:
+        return {"content": [{"type": "text",
+                             "text": json.dumps(data, ensure_ascii=False, default=str)}]}
+
+    async def _tool_agent_list(self, args: dict) -> dict:
+        from vulnclaw.ai import deep_dive
+        return self._payload({
+            "selected": deep_dive.selected_backends(),
+            "backends": deep_dive.available_backends(),
+            "note": "selected 由 DEEP_DIVE_BACKENDS 决定；留空=自动（本地 ReAct + 所有远程 agent）",
+        })
+
+    async def _tool_agent_status(self, args: dict) -> dict:
+        from vulnclaw.ai import deep_dive
+        return self._payload(deep_dive.status())
+
+    async def _tool_deep_dive_brief(self, args: dict) -> dict:
+        from vulnclaw.ai import deep_dive
+        target = _normalize_target_url(args.get("target"), "target")
+        brief = deep_dive.build_brief(
+            target,
+            focus=args.get("focus") if isinstance(args.get("focus"), dict) else {},
+            endpoints=args.get("endpoints") if isinstance(args.get("endpoints"), list) else [],
+        )
+        return self._payload(brief)
+
+    async def _tool_deep_dive_start(self, args: dict) -> dict:
+        from vulnclaw.ai import deep_dive
+        target = _normalize_target_url(args.get("target"), "target")
+        started = deep_dive.start_task(
+            target,
+            backend=str(args.get("backend") or ""),
+            focus=args.get("focus") if isinstance(args.get("focus"), dict) else {},
+            seed_findings=args.get("seed_findings") if isinstance(args.get("seed_findings"), list) else [],
+            endpoints=args.get("endpoints") if isinstance(args.get("endpoints"), list) else [],
+        )
+        return self._payload(started)
+
+    async def _tool_deep_dive_submit(self, args: dict) -> dict:
+        from vulnclaw.ai import deep_dive
+        task_id = str(args.get("task_id") or "").strip()
+        if not task_id:
+            raise MCPInvalidParams("task_id 必填")
+        finding = args.get("finding")
+        if not isinstance(finding, dict):
+            raise MCPInvalidParams("finding 必须是对象")
+        return self._payload(deep_dive.submit_finding(
+            task_id, finding, backend=str(args.get("backend") or "agent")))
+
+    async def _tool_deep_dive_feedback(self, args: dict) -> dict:
+        from vulnclaw.ai import deep_dive
+        kind = str(args.get("kind") or "").strip()
+        detail = str(args.get("detail") or "").strip()
+        if not kind or not detail:
+            raise MCPInvalidParams("kind 与 detail 均必填")
+        return self._payload(deep_dive.record_feedback(
+            kind, detail,
+            target=str(args.get("target") or ""),
+            task_id=str(args.get("task_id") or ""),
+            backend=str(args.get("backend") or ""),
+            evidence=args.get("evidence") if isinstance(args.get("evidence"), dict) else {},
+        ))
+
+    async def _tool_deep_dive_progress(self, args: dict) -> dict:
+        from vulnclaw.ai import deep_dive
+        task_id = str(args.get("task_id") or "").strip()
+        if not task_id:
+            raise MCPInvalidParams("task_id 必填")
+        return self._payload(deep_dive.record_progress(
+            task_id,
+            turns=int(args.get("turns") or 0),
+            usd=float(args.get("usd") or 0.0),
+            note=str(args.get("note") or ""),
+            backend=str(args.get("backend") or ""),
+        ))
+
+    async def _tool_deep_dive_finish(self, args: dict) -> dict:
+        from vulnclaw.ai import deep_dive
+        task_id = str(args.get("task_id") or "").strip()
+        if not task_id:
+            raise MCPInvalidParams("task_id 必填")
+        return self._payload(deep_dive.finish_task(
+            task_id,
+            summary=str(args.get("summary") or ""),
+            findings=int(args.get("findings") or 0),
+            backend=str(args.get("backend") or ""),
+        ))
 
     async def _tool_intel_lookup(self, args: dict) -> dict:
         """威胁情报查询。
@@ -1758,17 +1925,15 @@ class MCPJsonRpcHandler:
                 }],
             }
 
-        # --- FOFA 资产测绘：只吃域名（IP 套 domain_query 是错误查询语法）---
         fofa_assets: list = []
         if fofa.enabled and not ip_literal:
             providers["fofa"]["queried"] = True
             try:
                 fofa_assets = await _run_quietly(fofa.search(domain_query(host)))
-            except Exception as exc:  # noqa: BLE001 — 情报非关键路径，只能降级
+            except Exception as exc:  # noqa: BLE001 - Intelligence is not a critical path, can only be degraded
                 logger.debug(f"🌐 [FOFA] 资产测绘异常，降级跳过: {exc}")
             providers["fofa"]["found"] = len(fofa_assets)
 
-        # --- IP 反查：逐源记录是否真的发起（Shodan 命中则不再兜底 Censys）---
         ip = await resolve_ip(target)
         info: Optional[dict] = None
         if ip:
@@ -1789,7 +1954,7 @@ class MCPJsonRpcHandler:
 
         queried = [name for name, p in providers.items() if p["queried"]]
         if not ip and not ip_literal and not queried:
-            # 域名解析失败且没有任何数据源发起过查询：保持原语义（明确报错）
+            # Domain resolution failed and no data source has initiated a query: Maintain original semantics (clearly report error)
             raise ValueError(f"无法解析目标 IP: {target}")
 
         intel: Any = info if isinstance(info, dict) else None
@@ -1855,7 +2020,6 @@ class MCPJsonRpcHandler:
                 "name": eng.name,
                 "description": getattr(eng, "description", "") or "",
                 "capabilities": caps,
-                # SP7: 逐引擎 OpenAPI 式入参 schema（常驻主链路）
                 "schema": _engine_schema(eng),
             })
 
@@ -1917,13 +2081,7 @@ class MCPJsonRpcHandler:
         if scan_id:
             matched = [f for f in files if scan_id in _os.path.basename(f)]
             if not matched:
-                # 2026-10-03 修**跨扫描静默兜底**（P0-1，实测：请求 scan_id=AAA11111
-                # 却返回了 report_BBB22222.json、且 scan_id_hint 仍标着 AAA11111）
-                # ⇒ 外部 agent 会把**另一个目标**的漏洞清单当成本次扫描结论去写报告。
-                # 工具描述（:549-550）承诺"精确匹配"，实现却是"子串匹配 + 兜底全量" ⇒
-                # 改为 fail-closed：匹配不到就报错，绝不返回别的扫描。
-                # 2026-10-05：fail-closed **不变**，但把查找面从"活目录"扩到"活目录+归档"
-                # —— 归档里确实有该 scan_id 时返回它是**精确匹配**，不是兜底。
+                # Changed to fail-closed: Report error if no match, never return other scans.
                 _name, _text = _archived_lookup(scan_id)
                 if _name is None:
                     raise ValueError(
@@ -1936,7 +2094,7 @@ class MCPJsonRpcHandler:
                     raise ValueError(f"归档报告读取失败 {_name}: {e}")
             files = matched
         if not files:
-            # 活目录为空（已被归档轮转清空）→ 退回归档里最新的一份
+            # Empty active directory (has been archived and rotated clean) → fallback to the latest in the archive
             _name, _text = _archived_lookup("")
             if _name is None:
                 raise ValueError("未找到任何扫描报告")
@@ -1961,12 +2119,6 @@ class MCPJsonRpcHandler:
             raise ValueError("scan_id 与 finding_id 必填")
         if verdict not in ("confirmed", "false_positive", "pending"):
             raise ValueError("verdict 必须为 confirmed / false_positive / pending 之一")
-        # 2026-10-03 修**路径穿越**（P0-4）：`scan_id`/`finding_id` 此前只`.strip()` 就参与
-        # 拼路径并 `mkdir(parents=True)` ⇒ 实测 `scan_id="../../../../pwned"` 会在
-        # `_runtime_cache/reports` **之外**创建目录并追加写 jsonl（note 还是自由文本）。
-        # 对外 MCP 是不可信输入面 ⇒ 这里要求两者是**安全文件名片段**。
-        # 2026-10-03 起改为调用共享工具 `validate_safe_filename_fragment`
-        # （原先此处内联一份，dashboard 漏检 ⇒ 已收敛为唯一实现）。
         from vulnclaw.core.utils import validate_safe_filename_fragment
         validate_safe_filename_fragment(scan_id, field="scan_id")
         validate_safe_filename_fragment(finding_id, field="finding_id")
@@ -2003,15 +2155,6 @@ class MCPJsonRpcHandler:
         param = (args.get("param") or "").strip()
         jwt_token = args.get("jwt_token")
 
-        # 2026-10-03 修 P0-5（`engine.run` 曾是绕过 D2 域约束的后门）：
-        #   本工具直调 `core.scanner.run_engine`，**不经 taskgen** ⇒
-        #   `phases_executor._engine_task_target_allowed`（D2，默认
-        #   ENGINE_TARGET_SCOPE_ENFORCE=true）拿它完全没辙；而旧代码连 scheme 都没校验
-        #   （实测 `ftp://internal.corp/` 被 run_engine 拼成 `https://ftp://internal.corp/`），
-        #   且 ALLOWED_SCOPE / EGRESS_ALLOWLIST / SSRF_GUARD 默认全关或为空 ⇒ 零兜底。
-        # 这里补齐与 taskgen 同口径的两道闸：scheme 白名单 + ALLOWED_SCOPE 域约束（fail-closed）。
-        # ⚠️ 刻意**不**把它登记进 DANGEROUS_OPS：那会让 engine.run 在默认
-        # COMPLIANCE_MODE=ON 下被整体拒绝，等于砍掉默认可用能力面（与审计要求相悖）。
         if url:
             url = _normalize_target_url(url, "url")
         if target:
@@ -2034,7 +2177,6 @@ class MCPJsonRpcHandler:
                 **kwargs,
             )
         except ValueError as exc:
-            # run_engine 的 ValueError 均为"引擎不存在/无可用入口"等入参问题
             raise MCPInvalidParams(str(exc))
         except Exception as exc:  # noqa: BLE001
             logger.error(f"MCP engine.run 失败: {exc}\n{traceback.format_exc()}")
@@ -2082,7 +2224,6 @@ class MCPJsonRpcHandler:
         except (TypeError, ValueError):
             timeout = None
 
-        # (a) 总开关：默认关。结构化说明怎么开，不抛错。
         if not bool(settings.http_probe_enabled):
             _probe_ledger(url_raw or "-", "denied",
                           "http_probe disabled（HTTP_PROBE_ENABLED 未开启）")
@@ -2098,16 +2239,11 @@ class MCPJsonRpcHandler:
         if method not in _HTTP_PROBE_METHODS:
             raise MCPInvalidParams(
                 f"method 只支持 {','.join(_HTTP_PROBE_METHODS)}，收到 {method}")
-        # (b) scheme 白名单（不猜测也不拼接；非 http/https 一律拒绝）
         url = _normalize_target_url(url_raw, "url")
-        # (c-前) ALLOWED_SCOPE 域约束：fail-closed，与 engine.run 同口径
         _assert_target_in_scope(url, "url")
 
         from vulnclaw.core.utils import REDACT_MASK, redact_secrets
 
-        #: 值级凭据键（大小写不敏感）：redact_secrets 是内容级（匹配
-        #: "authorization: bearer ..." 拼接形态），而 MCP 入参里键值分离，
-        #: 纯内容级匹配对 {"Authorization": "Bearer x"} 漏检 ⇒ 键级白名单兜底。
         _CRED_HEADER_KEYS = ("authorization", "cookie", "set-cookie", "proxy-authorization",
                              "x-api-key", "api-key")
         redacted_headers = {}
@@ -2117,8 +2253,7 @@ class MCPJsonRpcHandler:
                 v_s = REDACT_MASK if v_s.strip() else v_s
             redacted_headers[str(k)] = v_s
 
-        # (c) 五道出站闸：与 http_client._http2_request 的调用顺序逐字一致
-        #     （http_client.py:789-793）——kill switch → egress → ssrf → budget → 解析钉。
+        # (c) Five exit gates: Call sequence must match http_client._http2_request exactly
         from vulnclaw.core.http_client import (
             EgressBlockError,
             HTTPX_AVAILABLE,
@@ -2159,8 +2294,6 @@ class MCPJsonRpcHandler:
             result = await _http2_request(
                 method, url, headers=headers_in or None, data=body, timeout=timeout)
         if result is None and not HTTPX_AVAILABLE:
-            # httpx 缺失 ⇒ 回退 aiohttp 主链路（utils._http_request 自带 kill switch /
-            # scope / egress/ssrf / dedup / breaker / budget 前置闸，同口径）。
             from vulnclaw.core.utils import _http_request
 
             result = await _http_request(method, url, None, headers_in or None,
@@ -2168,7 +2301,7 @@ class MCPJsonRpcHandler:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
 
         if result is None:
-            # HTTP/2 路径对"失败"统一返回 None（网络错 / 重定向落点被 event hook 拦等）。
+            # For "failed" in HTTP/2 paths, return None uniformly (network errors / redirect targets intercepted by event hook, etc.).
             _probe_ledger(url, "denied", "http_probe request_failed（传输层无响应）")
             return _reply({
                 "enabled": True,
@@ -2192,7 +2325,6 @@ class MCPJsonRpcHandler:
                 resp_headers[str(k)] = redact_secrets(str(v))
         limit = _HTTP_PROBE_BODY_LIMIT
         truncated = len(text) > limit
-        # (f) 放行也留痕（每次调用落台账）
         _probe_ledger(url, "allowed",
                       f"http_probe {method} → status={status} body={len(text)}B truncated={truncated}")
         logger.info(f"MCP http.probe: {method} {url} → {status} ({len(text)}B, "
@@ -2243,8 +2375,7 @@ class MCPJsonRpcHandler:
             raise MCPInvalidParams("vuln_type 参数不能为空")
         scan_id = str(args.get("scan_id") or "").strip()
         if scan_id:
-            # 与 finding.review（P0-4）同款修法：scan_id 参与路径语义前必须过
-            # 安全文件名片段校验；`../../pwned` 一类路径穿越 fail-closed 拒绝。
+            # Same fix as finding.review (P0-4): scan_id must be processed before participating in path semantics
             from vulnclaw.core.utils import validate_safe_filename_fragment
 
             validate_safe_filename_fragment(scan_id, field="scan_id")
@@ -2316,7 +2447,6 @@ class MCPStdioServer:
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
         self._writer_lock = asyncio.Lock()
-        # 暴露工具注册表（委托给 handler），便于外部/测试直接查询可用工具
         self._tools = self._handler._tools
 
     async def run(self) -> None:
@@ -2326,7 +2456,7 @@ class MCPStdioServer:
             await self._read_loop()
         except asyncio.CancelledError:
             logger.info("MCP Server 收到取消信号")
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.error(f"MCP Server 异常退出: {exc}\n{traceback.format_exc()}")
 
     async def _read_loop(self) -> None:
@@ -2361,21 +2491,15 @@ class MCPStdioServer:
                 if response:
                     self._write_response(response)
             except (json.JSONDecodeError, UnicodeDecodeError) as exc:
-                # 2026-10-03 修 P1-1（stdio 一帧坏数据后永久失聪）：
-                # 旧代码 `except json.JSONDecodeError: continue` **不清 buffer**（只有成功分支
-                # 与其它异常分支清）⇒ 坏帧的残余字节永久留在 buffer 里，之后每个好帧都被拼在
-                # 残余字节后继续解析失败。实测喂 [good, garbage, good] 只回1 个响应，
-                # 后两帧被静默丢弃、客户端只见超时、日志都不写。触发条件很现实：
-                # `_run_quietly` 只隔离被 await 的协程，其它线程/子进程/atexit 往 fd 1
-                # 写一行就够，而 stdio 是默认主传输。
-                # 现在：坏帧同样清空 buffer + warning 留痕，绝不留残余字节。
+                # Residual bytes parsing failed after continuation. Test feed [good, garbage, good] only returns 1 response,
+                # The last two frames are silently discarded, the client only sees timeouts, and no logs are written. The triggering condition is very realistic:
                 logger.warning(
                     f"MCP stdio 收到无法解析的帧（已丢弃 {len(buffer)} 字节，"
                     f"不清 buffer 会导致后续帧永久失聪）: {type(exc).__name__}: {exc}"
                 )
                 buffer = b""
                 continue
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.error(f"消息处理异常: {exc}")
                 buffer = b""
 
@@ -2390,42 +2514,33 @@ class MCPStdioServer:
 
 
 # ============================================================
-# HTTP 传输层（远程接入；默认只听本机）
 # ============================================================
 
-# 视为"本机"的地址：外网物理不可达，允许免鉴权
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "::"}
 
-# 请求体上限：JSON-RPC 调用体本就很小，超限直接拒绝
 MAX_BODY_BYTES = 512 * 1024
 
-# 鉴权失败封禁：连续失败达上限后临时拉黑（暴力破解本就无效，主要为降噪并压缩探测面）
+# Authentication failure ban: Temporarily blacklist after reaching the limit of consecutive failures (brute force attacks are already ineffective, mainly for noise reduction and compressing the detection surface)
 MAX_AUTH_FAILURES = 5
-AUTH_BLOCK_SECONDS = 900  # 15 分钟
-# 追踪表上限：防止海量伪造 IP 把内存撑爆
+AUTH_BLOCK_SECONDS = 900
 _MAX_TRACKED_IPS = 10000
 
-# ===== 入侵检测（IDS）=====
 
-# 渐进封禁阶梯：第 n 次触发封禁时的时长（秒）；超出列表长度即永久封禁
-# 15 分钟 → 1 小时 → 1 天 → 7 天 → 永久
+# Progressive ban tier: Duration (in seconds) at the nth trigger of ban; permanent ban if list length exceeded
 BAN_LADDER_SECONDS = (900, 3600, 86400, 604800)
 
-# 正常的 MCP 客户端只会访问这两个路径；访问其它路径 = 探测行为
 ALLOWED_PATHS = ("/mcp", "/healthz")
 
-# 已知攻击/扫描工具的 User-Agent 特征（不含 curl / python-requests 这类通用客户端，避免误伤自己）
 SCANNER_UA_PATTERNS = (
     "sqlmap", "nmap", "masscan", "nikto", "dirbuster", "gobuster", "ffuf",
     "wpscan", "acunetix", "nessus", "openvas", "metasploit", "havij",
     "w3af", "arachni", "zgrab", "shodan", "censys", "zmap", "brutex",
 )
 
-# 洪泛阈值：窗口期内请求数上限（正常 AI 客户端远低于此，自动化工具会瞬间突破）
 FLOOD_WINDOW_SECONDS = 10
 FLOOD_MAX_REQUESTS = 60
 
-# 永久封禁的哨兵值
+# Sentinel value for permanent ban
 BAN_FOREVER = float("inf")
 
 
@@ -2449,10 +2564,9 @@ class BanList:
             self._path = __import__("pathlib").Path(PROJECT_CACHE_DIR) / "mcp_banned.json"
         self._permanent: dict = {}   # ip -> {"reason":..., "at":...}
         self._temporary: dict = {}   # ip -> {"until":..., "reason":...}
-        self._strikes: dict = {}     # ip -> 累计违规次数
+        self._strikes: dict = {}
         self._load()
 
-    # ---------- 持久化 ----------
     def _load(self) -> None:
         try:
             if self._path.is_file():
@@ -2477,7 +2591,6 @@ class BanList:
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"封禁表写入失败: {exc}")
 
-    # ---------- 查询 ----------
     def remaining(self, ip: str) -> float:
         """剩余封禁秒数；0=未封禁，inf=永久。"""
         if ip in self._permanent:
@@ -2495,7 +2608,6 @@ class BanList:
     def strikes(self, ip: str) -> int:
         return int(self._strikes.get(ip, 0))
 
-    # ---------- 处置 ----------
     def strike(self, ip: str, reason: str) -> float:
         """记录一次违规，按阶梯升级封禁。返回本次封禁时长（inf=永久）。"""
         if not ip:
@@ -2595,9 +2707,8 @@ class MCPHttpServer:
         self._handler = MCPJsonRpcHandler(event_bus or get_event_bus())
         self._runner: Optional[web.AppRunner] = None
         self._banlist = banlist if banlist is not None else BanList()
-        self._requests: dict = {}  # ip -> 请求时间戳队列（洪泛检测）
+        self._requests: dict = {}
 
-        # IP 白名单（CIDR 或单个 IP）；为空表示不限制
         self._allow_networks: list = []
         for entry in allow_ips or []:
             try:
@@ -2605,17 +2716,16 @@ class MCPHttpServer:
             except ValueError as exc:
                 raise ValueError(f"非法 --allow-ip 条目: {entry}（{exc}）")
 
-        # 反向代理后的真实 IP：默认不信任 XFF，否则任何人都能伪造头绕过白名单
+        # Real IP after reverse proxy: Default distrust XFF, otherwise anyone can forge headers to bypass whitelist
         self._trust_proxy = bool(trust_proxy)
         self._max_failures = max(1, int(max_failures))
         self._block_seconds = max(1, int(block_seconds))
-        self._failures: dict = {}   # ip -> [失败时间戳...]（仅用于累计连续失败，封禁由 BanList 管）
+        self._failures: dict = {}   # ip -> [timestamp of failures...] (used only for cumulative consecutive failures, ban is managed by BanList)
 
     @property
     def requires_auth(self) -> bool:
         return bool(self._token)
 
-    # ---------- 访问控制 ----------
 
     def _client_ip(self, request: web.Request) -> str:
         """取客户端 IP。只有显式 --trust-proxy 才采信 X-Forwarded-For。"""
@@ -2659,7 +2769,7 @@ class MCPHttpServer:
         if not ip:
             return
         now = time.time()
-        # 只保留窗口内的失败记录
+        # Only retain failure records within the window
         attempts = [t for t in self._failures.get(ip, []) if now - t < self._block_seconds]
         attempts.append(now)
         self._failures[ip] = attempts
@@ -2668,7 +2778,6 @@ class MCPHttpServer:
             self._failures.pop(ip, None)
             self._banlist.strike(ip, f"连续 {len(attempts)} 次鉴权失败")
 
-        # 内存兜底：超过上限时清掉最旧的一半
         if len(self._failures) > _MAX_TRACKED_IPS:
             for key in sorted(self._failures, key=lambda k: self._failures[k][-1])[:_MAX_TRACKED_IPS // 2]:
                 self._failures.pop(key, None)
@@ -2676,7 +2785,6 @@ class MCPHttpServer:
     def _clear_failures(self, ip: str) -> None:
         self._failures.pop(ip, None)
 
-    # ---------- 入侵检测 ----------
 
     def _is_flooding(self, ip: str) -> bool:
         if not ip:
@@ -2709,24 +2817,21 @@ class MCPHttpServer:
         async def middleware(request: web.Request, handler):
             ip = self._client_ip(request)
 
-            # 1) 已封禁
+            # 1) Already banned
             left = self._banlist.remaining(ip)
             if left > 0:
                 return self._reject(429, "Too many requests", self._retry_after(left))
 
-            # 2) 已知攻击/扫描工具特征（零容忍）
             ua = (request.headers.get("User-Agent") or "").lower()
             for pattern in SCANNER_UA_PATTERNS:
                 if pattern in ua:
                     self._banlist.ban_forever(ip, f"攻击工具特征 UA: {pattern}")
                     return self._reject(403, "Forbidden")
 
-            # 3) 路径探测（零容忍）：正常客户端不会去试 /admin、/.env 之类的路径
             if request.path not in ALLOWED_PATHS:
                 self._banlist.ban_forever(ip, f"探测非服务路径: {request.path}")
                 return self._reject(403, "Forbidden")
 
-            # 4) 洪泛
             if self._is_flooding(ip):
                 self._banlist.strike(ip, "请求频率异常（疑似自动化洪泛）")
                 return self._reject(429, "Too many requests", FLOOD_WINDOW_SECONDS)
@@ -2737,7 +2842,7 @@ class MCPHttpServer:
 
     def _authorized(self, request: web.Request) -> bool:
         if not self._token:
-            return True  # 仅本机模式允许免鉴权
+            return True
         auth = request.headers.get("Authorization", "")
         presented = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
         if not presented:
@@ -2747,7 +2852,7 @@ class MCPHttpServer:
     async def _handle_rpc(self, request: web.Request) -> web.Response:
         ip = self._client_ip(request)
 
-        # 1) 封禁检查（优先于一切，不透露任何校验细节）
+        # 1) Ban check (priority over all, no verification details are disclosed)
         remaining = self._blocked_for(ip)
         if remaining > 0:
             return web.json_response(
@@ -2756,7 +2861,6 @@ class MCPHttpServer:
                 headers={"Retry-After": str(self._retry_after(remaining))},
             )
 
-        # 2) IP 白名单
         if not self._ip_allowed(ip):
             logger.warning(f"MCP HTTP: 拒绝非白名单来源 {ip}")
             return web.json_response(
@@ -2764,7 +2868,6 @@ class MCPHttpServer:
                 status=403,
             )
 
-        # 3) token 校验
         if not self._authorized(request):
             self._record_failure(ip)
             logger.warning(f"MCP HTTP 鉴权失败（来源 {ip}）")
@@ -2776,7 +2879,7 @@ class MCPHttpServer:
 
         try:
             body = await request.json()
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return web.json_response(
                 {"jsonrpc": "2.0", "error": {"code": -32700, "message": "Parse error"}},
                 status=400,
@@ -2788,7 +2891,7 @@ class MCPHttpServer:
             )
 
         result = await self._handler.handle_request(body)
-        # aiohttp 的 json_response 不支持 ensure_ascii；工具描述含中文，需保留原文
+        # aiohttp's json_response does not support ensure_ascii; tool description contains Chinese, original text must be retained
         return web.Response(
             text=json.dumps(result, ensure_ascii=False),
             content_type="application/json",
@@ -2818,7 +2921,6 @@ class MCPHttpServer:
         site = web.TCPSite(self._runner, self._host, self._port)
         await site.start()
 
-        # --port 0 时由系统分配随机端口，回填真实值便于打印与配置生成
         self._actual_port = self._port
         try:
             server = getattr(site, "_server", None)
@@ -2890,7 +2992,6 @@ async def run_mcp_http(
 
 
 # ============================================================
-# 客户端配置生成（一键接入）
 # ============================================================
 
 MCP_CLIENT_PROFILES = {
@@ -2981,7 +3082,6 @@ async def scan_worker(event_bus: Optional[ScanEventBus] = None) -> None:
 
         logger.info(f"Scan Worker 开始执行扫描: {scan_id} → {target}")
 
-        # 排队期间被 scan.stop 取消的任务直接跳过，不再启动
         pre = await bus.get_job(scan_id)
         if pre is not None and pre.status == ScanStatus.CANCELLED:
             logger.info(f"Scan Worker 跳过已取消任务: {scan_id}")
@@ -2990,21 +3090,14 @@ async def scan_worker(event_bus: Optional[ScanEventBus] = None) -> None:
         try:
             from vulnclaw.core.utils import shared_session_lease
 
-            # 2026-10-03 租约用法：本处是**最长持有者**（整轮扫描），
-            # 原 `finally: close_shared_session()` 会与并发 tools/call 互相关闭。
             async with shared_session_lease(target) as session:
-                from vulnclaw.ai.v100 import run_v100_scan
+                from vulnclaw.ai.orchestration import run_v100_scan
                 scan_task = asyncio.create_task(run_v100_scan(
                     target=target,
                     session=session,
                     max_tasks=max_tasks,
                     initial_qps=initial_qps,
                 ))
-                # 2026-10-03 修竞态：此前是无条件回写 RUNNING，若在
-                # `get_shared_session`（含 await）期间 `scan.stop` 已把状态置
-                # CANCELLED，这里会**覆盖回 RUNNING** ⇒ 用户明确要求停止却继续
-                # 跑完全程（真实发包 + 真实 LLM 花费），且调用方只看到 "cancelling"。
-                # 改为"原子置位"：交给 update_job 在锁内判CANCELLED 终态。
                 started = await bus.update_job(
                     scan_id,
                     status=ScanStatus.RUNNING,
@@ -3013,7 +3106,7 @@ async def scan_worker(event_bus: Optional[ScanEventBus] = None) -> None:
                     _guard_cancel=True,
                 )
                 if not started:
-                    # 期间已被取消：撤掉刚建的任务并退出，不要空跑
+                    # Cancelled during the process: Cancel the newly created task and exit, do not run empty
                     scan_task.cancel()
                     logger.info(f"Scan Worker 启动前检测到取消，放弃执行: {scan_id}")
                     continue
@@ -3038,7 +3131,7 @@ async def scan_worker(event_bus: Optional[ScanEventBus] = None) -> None:
                 completed_at=time.time(),
             )
 
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.error(f"Scan Worker 扫描失败: {scan_id} - {exc}\n{traceback.format_exc()}")
             await bus.update_job(
                 scan_id,
@@ -3063,8 +3156,6 @@ async def run_mcp_server(with_worker: bool = True) -> None:
         tasks.append(asyncio.create_task(scan_worker(event_bus=bus)))
 
     try:
-        # stdio 关闭（客户端断开）即视为服务结束：
-        # scan_worker 是无限循环，若用 gather 等待会导致进程在客户端断开后仍挂起不退出。
         _done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for task in pending:
             task.cancel()
@@ -3082,7 +3173,7 @@ def main() -> None:
         asyncio.run(run_mcp_server())
     except KeyboardInterrupt:
         logger.info("MCP Server 已停止")
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.error(f"MCP Server 启动失败: {exc}")
         sys.exit(1)
 
