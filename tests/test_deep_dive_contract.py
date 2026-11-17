@@ -342,3 +342,13 @@ def test_panel_requires_agreement_before_a_claim_counts(ledger, monkeypatch):
 def test_panel_needs_two_models(ledger):
     assert dd.PanelBackend(models=["only-one"]).available()[0] is False
     assert isinstance(dd.build_backend("panel:2"), dd.PanelBackend)
+
+def test_coders_get_isolated_homes(ledger):
+    """A CLI coder must not inherit the operator's home: that is where EPERM came from."""
+    claude = dd.CoderBackend("claude-code", model="sonnet-4.5")
+    env = claude._env()
+    assert "CLAUDE_CONFIG_DIR" in env
+    assert env["CLAUDE_CONFIG_DIR"].startswith(os.path.join(str(ledger), "_runtime_cache"))
+    assert "TMPDIR" in env and "TEMP" in env
+    assert "CODEX_HOME" in dd.CoderBackend("codex")._env()
+    assert "DSH_HOME" in dd.CoderBackend("dsh")._env()

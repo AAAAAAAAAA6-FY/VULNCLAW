@@ -52,7 +52,6 @@ MCP_PROTOCOL_VERSION = "2024-11-05"
 
 
 # ============================================================
-# 配置模型
 # ============================================================
 
 @dataclass
@@ -61,20 +60,19 @@ class RemoteAgent:
     type: str
     url: str = ""
     token: str = ""
-    command: str = ""                    # cli / stdio 后端：可执行命令
-    args: List[str] = field(default_factory=list)   # stdio 后端：命令参数
-    env: Dict[str, str] = field(default_factory=dict)  # stdio 后端：环境变量
-    cwd: str = ""                        # stdio 后端：工作目录
-    tool: str = "analyze"                # mcp 后端：调用远程 MCP 的工具名
-    model: str = ""                      # http 后端：模型名（留空用默认）
+    command: str = ""
+    args: List[str] = field(default_factory=list)
+    env: Dict[str, str] = field(default_factory=dict)
+    cwd: str = ""
+    tool: str = "analyze"
+    model: str = ""
     timeout: int = 60
-    transport: str = "http"              # mcp 后端：http | stdio | sse
+    transport: str = "http"
     extra_headers: Dict[str, str] = field(default_factory=dict)
-    ssl_verify: bool = True              # http/sse 后端：是否校验 TLS
+    ssl_verify: bool = True
 
 
 # ============================================================
-# 配置解析与安全校验
 # ============================================================
 
 def _is_local_url(url: str) -> bool:
@@ -82,7 +80,7 @@ def _is_local_url(url: str) -> bool:
     try:
         host = urllib.parse.urlparse(url).hostname or ""
         return host.strip().lower() in LOCAL_HOSTS
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
         return False
 
 
@@ -101,7 +99,7 @@ def _validate_agent(raw: Dict[str, Any]) -> Optional[RemoteAgent]:
             logger.warning(f"远程 Agent[{name}]：MCP transport {transport!r} 不支持（支持 {MCP_TRANSPORTS}），已忽略")
             return None
 
-        # http / sse 必须有 url；stdio / cli 必须有 command
+        # http / sse must have a URL; stdio / cli must have a command
         if atype == "mcp" and transport in ("http", "sse") and not (url.startswith("http://") or url.startswith("https://")):
             logger.warning(f"远程 Agent[{name}]：MCP {transport} 必须提供 http/https url，已忽略")
             return None
@@ -113,7 +111,7 @@ def _validate_agent(raw: Dict[str, Any]) -> Optional[RemoteAgent]:
             return None
 
         token = str(raw.get("token", "")).strip()
-        # 安全默认：非本机地址必须带 token，否则该 Agent 不生效
+        # Security default: non-local addresses must have a token, otherwise this Agent is not effective
         if atype != "cli" and url and not _is_local_url(url) and not token:
             logger.warning(
                 f"远程 Agent[{name}]：非本机地址({url})未配置 token，为安全已忽略（本机地址可免 token）"
@@ -125,14 +123,14 @@ def _validate_agent(raw: Dict[str, Any]) -> Optional[RemoteAgent]:
         if isinstance(extra, str):
             try:
                 extra = json.loads(extra)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 extra = {}
 
         args = raw.get("args") or []
         if isinstance(args, str):
             try:
                 args = json.loads(args)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 args = shlex.split(args)
         args = [str(a) for a in args]
 
@@ -140,7 +138,7 @@ def _validate_agent(raw: Dict[str, Any]) -> Optional[RemoteAgent]:
         if isinstance(env, str):
             try:
                 env = json.loads(env)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 env = {}
         env = {str(k): str(v) for k, v in env.items()}
 
@@ -160,7 +158,7 @@ def _validate_agent(raw: Dict[str, Any]) -> Optional[RemoteAgent]:
             extra_headers={str(k): str(v) for k, v in (extra or {}).items()},
             ssl_verify=bool(raw.get("ssl_verify", True)),
         )
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
         logger.warning(f"远程 Agent 配置解析失败: {exc}")
         return None
 
@@ -171,7 +169,7 @@ def get_remote_agents() -> List[RemoteAgent]:
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             return []
     if not isinstance(raw, list):
         return []
@@ -185,7 +183,6 @@ def get_remote_agents() -> List[RemoteAgent]:
 
 
 # ============================================================
-# 统一后端抽象
 # ============================================================
 
 class AgentBackend(ABC):
@@ -238,7 +235,6 @@ def _normalize_remote_result(result: Any) -> Dict[str, Any]:
 
 
 # ============================================================
-# MCP over HTTP（stateless JSON-RPC，完整 initialize 握手）
 # ============================================================
 
 class MCPHttpBackend(AgentBackend):
@@ -342,7 +338,6 @@ class MCPHttpBackend(AgentBackend):
 
 
 # ============================================================
-# MCP over stdio（子进程 stdin/stdout JSON-RPC，完整 initialize 握手）
 # ============================================================
 
 class MCPStdioBackend(AgentBackend):
@@ -476,13 +471,12 @@ class MCPStdioBackend(AgentBackend):
             try:
                 self._proc.kill()
                 await asyncio.wait_for(self._proc.wait(), timeout=5)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 audit_suppressed()
             self._proc = None
 
 
 # ============================================================
-# MCP over SSE（2024-11-05 规范：GET /sse -> endpoint，POST endpoint -> message）
 # ============================================================
 
 class MCPSSEBackend(AgentBackend):
@@ -547,7 +541,7 @@ class MCPSSEBackend(AgentBackend):
                     data_lines = []
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"MCP SSE Agent[{self.agent.name}] 读取循环异常: {exc}")
         finally:
             for fut in list(self._pending.values()):
@@ -597,8 +591,6 @@ class MCPSSEBackend(AgentBackend):
             if params is not None:
                 payload["params"] = params
 
-            # 协程内用 get_running_loop()：get_event_loop() 在 3.12+ 的 running-loop
-            # 上下文已弃用（DeprecationWarning），未来版本无 running loop 时直接抛错。
             loop = asyncio.get_running_loop()
             fut: asyncio.Future = loop.create_future()
             self._pending[req_id] = fut
@@ -686,7 +678,6 @@ class MCPSSEBackend(AgentBackend):
 
 
 # ============================================================
-# HTTP / OpenAI 兼容后端
 # ============================================================
 
 class HTTPBackend(AgentBackend):
@@ -713,9 +704,9 @@ class HTTPBackend(AgentBackend):
         url = self.agent.url.rstrip("/")
         if not url.endswith("/chat/completions"):
             url = url + "/chat/completions"
-        # T12: 默认 system 收口到注册表（remote.default_system），逐字保留、只换引用。
-        # 注：`delegate_analysis` / `run_remote_analysis` 的**签名默认值**保持原字面量不动
-        #（在默认值里调函数会牵动导入时机），此处是实际发出的那一处。
+        # T12: Default system encapsulation to registry (remote.default_system), retain verbatim, only change references.
+        # Note: The default literal values of `delegate_analysis` and `run_remote_analysis` signatures are not altered
+        # (Calling functions in default values affects import timing), this is the actual call location.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         payload = {
@@ -734,9 +725,7 @@ class HTTPBackend(AgentBackend):
             body = await resp.json(content_type=None)
         if resp.status >= 400:
             raise RuntimeError(f"HTTP Agent 调用失败 HTTP {resp.status}: {str(body)[:200]}")
-        # 部分推理型 Provider（尤其 OpenRouter 的 :free 推理模型）在 max_tokens 偏小时，
-        # 会把预算全烧在 reasoning 上导致正式回答缺失，返回 {"id":..,"error":..} 但 HTTP 200。
-        # 这类情况单独报错，避免与真正的网关异常混淆（否则只能看到「格式异常」无从下手）。
+        # Such cases should report errors separately to avoid confusion with genuine gateway exceptions (otherwise only 'format exception' is visible).
         if isinstance(body, dict) and "choices" not in body:
             err = body.get("error")
             if err:
@@ -776,7 +765,6 @@ class HTTPBackend(AgentBackend):
 
 
 # ============================================================
-# CLI 子进程后端
 # ============================================================
 
 def _split_windows_command(command: str) -> List[str]:
@@ -812,46 +800,65 @@ class CLIBackend(AgentBackend):
     async def _run(self, command: str, stdin: Optional[bytes] = None) -> bytes:
         if not command:
             raise RuntimeError("CLI 后端未配置 command")
-        # Windows 路径含反斜杠，而 shlex 的 POSIX 模式会把 \ 当转义符吃掉
-        # （C:\Users\... → C:Users...，找不到可执行文件）；但任务模板又常用
-        # 单/双引号把含空格的 JSON payload 包成单个 argv。因此 Windows 走自写
-        # 分词器：仅按空白切分、引号分组并剥掉引号字符、反斜杠保持字面量。
-        # 非 Windows 仍用标准 POSIX split（路径无反斜杠，引号语义正确）。
         if sys.platform == "win32":
             tokens = _split_windows_command(command)
         else:
             tokens = shlex.split(command, posix=True)
+        # Agent-declared env must reach the child: coders write their own config
+        # dirs and hit EPERM when they inherit the operator's home (2026-11-18:
+        # codex "failed to clean up stale arg0 temp dirs", dsh could not write
+        # cordis.yml). Isolated homes are injected by the caller via agent.env.
+        _env = None
+        if self.agent.env:
+            import os as _os
+            _env = {**_os.environ, **self.agent.env}
         proc = await asyncio.create_subprocess_exec(
             *tokens,
             stdin=asyncio.subprocess.PIPE if stdin is not None else None,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=_env,
         )
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(stdin), self.agent.timeout)
         except asyncio.TimeoutError:
             try:
                 proc.kill()
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 audit_suppressed()
-            # 2026-10-04：kill 后必须 wait —— 不 wait 则子进程未被回收，管道/句柄
-            # 仍被占着（Windows 上句柄有限，跑久了会"跑不动"）。
+            # 2026-10-04: Must call wait after kill — not waiting means child process not recycled, pipes/handles
             try:
                 await asyncio.wait_for(proc.wait(), timeout=5)
-            except Exception:  # noqa: BLE001 - 回收失败不得上抛（这是超时清理路径）
+            except Exception:  # noqa: BLE001 - Do not propagate on recovery failure (this is the timeout cleanup path)
                 audit_suppressed()
             raise RuntimeError(f"CLI Agent 超时（{self.agent.timeout}s）")
         except asyncio.CancelledError:
-            # 取消路径：kill + wait 后裸 raise，保持取消语义。
             try:
                 proc.kill()
                 await asyncio.wait_for(proc.wait(), timeout=5)
-            except Exception:  # noqa: BLE001 - 清理失败不得上抛
+            except Exception:  # noqa: BLE001 - Do not propagate on cleanup failure
                 audit_suppressed()
             raise
         if proc.returncode != 0:
+            # Claude Code exits 1 when the turn ended in an error but STILL prints a
+            # complete JSON result (session_id / usage / total_cost_usd). Treating
+            # that as "no output" threw away real cost data and the error text.
+            try:
+                _parsed = json.loads((stdout or b"").decode("utf-8", "replace").strip())
+            except Exception:  # noqa: BLE001 - not JSON => a genuine CLI failure
+                _parsed = None
+            if isinstance(_parsed, dict) and any(
+                    k in _parsed for k in ("result", "usage", "total_cost_usd", "session_id")):
+                logger.warning(
+                    "CLI Agent 退出码 %s，但 stdout 是完整 JSON 结果（按数据收下）: %s",
+                    proc.returncode, str(_parsed.get("result") or _parsed.get("is_error"))[:160])
+                return stdout
+            # Many CLIs print their diagnosis to STDOUT ("Not logged in · Please run
+            # /login"); dropping it made every auth failure look identical and empty.
+            _err = (stderr or b"").decode("utf-8", "replace").strip()
+            _out = (stdout or b"").decode("utf-8", "replace").strip()
             raise RuntimeError(
-                f"CLI Agent 退出码 {proc.returncode}: {(stderr or b'').decode('utf-8', 'replace')[:200]}"
+                f"CLI Agent 退出码 {proc.returncode}: {(_err or _out)[:300]}"
             )
         return stdout
 
@@ -894,7 +901,6 @@ class CLIBackend(AgentBackend):
 
 
 # ============================================================
-# Backend 工厂 & 缓存
 # ============================================================
 
 _backend_cache: Dict[str, AgentBackend] = {}
@@ -931,13 +937,12 @@ async def close_remote_agents() -> None:
         for backend in list(_backend_cache.values()):
             try:
                 await backend.close()
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.warning(f"关闭远程 Agent 后端失败: {exc}")
         _backend_cache.clear()
 
 
 # ============================================================
-# 统一委派入口
 # ============================================================
 
 async def delegate_analysis(
@@ -962,7 +967,7 @@ async def delegate_analysis(
                 logger.info(f"远程 Agent[{agent.name}]({agent.type}/{agent.transport}) 委派成功")
                 return text
             last_error = RuntimeError(f"Agent[{agent.name}] 返回空结果")
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             last_error = exc
             logger.warning(f"远程 Agent[{agent.name}]({agent.type}/{agent.transport}) 委派失败: {exc}")
     if last_error:
@@ -978,7 +983,6 @@ def run_remote_analysis(
 ) -> Optional[str]:
     """同步版委派入口（内部跑事件循环）。"""
     try:
-        # P3-12：run_sync 安全包装（事件循环内调用不再炸）
         from vulnclaw.core.utils import run_sync
         return run_sync(
             delegate_analysis(prompt=prompt, system=system, temperature=temperature, max_tokens=max_tokens)
@@ -1011,7 +1015,7 @@ async def delegate_task(
             result = await backend.execute(name, arguments or {})
             logger.info(f"远程 Agent[{agent.name}]({agent.type}/{agent.transport}) 任务 {name} 委派成功")
             return _normalize_remote_result(result)
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             last_error = exc
             logger.warning(f"远程 Agent[{agent.name}]({agent.type}/{agent.transport}) 任务 {name} 委派失败: {exc}")
     if last_error:
@@ -1041,7 +1045,7 @@ async def delegate_deep(
             result = await backend.deep(target, context or {}, max_iterations)
             logger.info(f"远程 Agent[{agent.name}]({agent.type}/{agent.transport}) 深度渗透 {target} 委派成功")
             return _normalize_remote_result(result)
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             last_error = exc
             logger.warning(f"远程 Agent[{agent.name}]({agent.type}/{agent.transport}) 深度渗透 {target} 委派失败: {exc}")
     if last_error:

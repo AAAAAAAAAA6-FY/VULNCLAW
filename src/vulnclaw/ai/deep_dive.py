@@ -253,7 +253,12 @@ class CoderBackend(DeepDiveBackend):
     tier = 2
 
     def __init__(self, framework: str, model: str = "", binary: str = "",
-                 args: Optional[List[str]] = None, timeout: int = 300):
+                 args: Optional[List[str]] = None, timeout: int = 300,
+                 env: Optional[Dict[str, Any]] = None):
+        # Per-coder credentials: a proxy endpoint or an API key belongs to THIS
+        # window, not to the whole platform process.
+        self.env_extra = {str(k): str(v) for k, v in (env or {}).items()
+                          if str(k).strip()} if isinstance(env, dict) else {}
         self.framework = str(framework or "").strip()
         self.model = str(model or "").strip()
         preset = CODER_PRESETS.get(self.framework, {})
@@ -278,6 +283,32 @@ class CoderBackend(DeepDiveBackend):
             parts.extend([self.model_flag, self.model])
         return " ".join(parts)
 
+    def _env(self) -> Dict[str, str]:
+        """Per-coder isolated homes.
+
+        A CLI coder writes its own config/temp; inheriting the operator's home hits
+        EPERM under a sandbox (measured 2026-11-18). Each framework gets a writable
+        directory inside the workspace instead.
+        """
+        base = os.path.join(_root(), "_runtime_cache", "toolhome")
+        env = {"TMPDIR": os.path.join(base, "tmp"), "TEMP": os.path.join(base, "tmp"),
+               "TMP": os.path.join(base, "tmp")}
+        mapping = {
+            "claude-code": ("CLAUDE_CONFIG_DIR", "claude"),
+            "codex": ("CODEX_HOME", "codex"),
+            "dsh": ("DSH_HOME", "dsh"),
+        }
+        key_dir = mapping.get(self.framework)
+        if key_dir:
+            env[key_dir[0]] = os.path.join(base, key_dir[1])
+        for path in list(env.values()):
+            try:
+                os.makedirs(path, exist_ok=True)
+            except Exception:  # noqa: BLE001 - a missing dir is reported by the CLI itself
+                pass
+        env.update(self.env_extra)
+        return env
+
     async def run(self, target: str, context: Dict[str, Any],
                   max_turns: int) -> Optional[Dict[str, Any]]:
         ok, _detail = self.available()
@@ -289,6 +320,7 @@ class CoderBackend(DeepDiveBackend):
             type="cli",
             command=self.command_line(),
             args=[],
+            env=self._env(),
             model=self.model or "remote-agent",
             timeout=self.timeout,
         )
@@ -296,6 +328,10 @@ class CoderBackend(DeepDiveBackend):
         payload = dict(context or {}, target=target, max_iterations=max_turns,
                        brief=(context or {}).get("brief"))
         report = await backend.deep(target, payload, max_turns)
+        # A CLI that answers with is_error=true did not dive: surface it as failure so
+        # the router can try the next coder instead of accepting an error blob.
+        if isinstance(report, dict) and report.get("is_error"):
+            raise RuntimeError("coder is_error: %s" % str(report.get("result") or "")[:200])
         return report if isinstance(report, dict) else {"vulnerabilities": report or []}
 
 
@@ -553,6 +589,7 @@ def describe_coders() -> List[Dict[str, Any]]:
             binary=str(raw.get("binary") or ""),
             args=raw.get("args") if isinstance(raw.get("args"), list) else None,
             timeout=int(raw.get("timeout") or 300),
+            env=raw.get("env") if isinstance(raw.get("env"), dict) else None,
         )
         ok, detail = backend.available()
         out.append({"id": backend.id, "kind": backend.kind, "tier": backend.tier,

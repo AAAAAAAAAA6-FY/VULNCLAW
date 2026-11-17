@@ -1034,6 +1034,48 @@ class Settings(BaseSettings):
                 return fld.default
         return v
 
+    @field_validator("deep_dive_coders", mode="before")
+    @classmethod
+    def parse_deep_dive_coders(cls, v):
+        """DEEP_DIVE_CODERS accepts a JSON array (or a single object) from env.
+
+        The field is NoDecode on purpose (it holds objects, not scalars), so the
+        raw env string arrives here; without this the documented
+        'DEEP_DIVE_CODERS=[{"framework":"dsh"}]' crashes Settings() with
+        list_type (measured 2026-11-18).
+        """
+        if isinstance(v, str):
+            raw = v.strip()
+            if not raw:
+                return []
+            try:
+                parsed = json.loads(raw)
+            except Exception:  # noqa: BLE001 - a malformed config must not kill import
+                return []
+            if isinstance(parsed, dict):
+                return [parsed]
+            return [x for x in parsed if isinstance(x, dict)] if isinstance(parsed, list) else []
+        if isinstance(v, dict):
+            return [v]
+        return v
+
+    @field_validator("deep_dive_backends", "deep_dive_panel_models", mode="before")
+    @classmethod
+    def parse_deep_dive_str_lists(cls, v):
+        """Comma string or JSON array -> list[str] (NoDecode fields)."""
+        if isinstance(v, str):
+            raw = v.strip()
+            if not raw:
+                return []
+            if raw.startswith("["):
+                try:
+                    parsed = json.loads(re.sub(r",\s*\]", "]", raw))
+                    return [str(x).strip() for x in parsed if str(x).strip()]
+                except Exception:  # noqa: BLE001
+                    return []
+            return [x.strip() for x in raw.split(",") if x.strip()]
+        return v
+
     @field_validator("ai_models", mode="before")
     @classmethod
     def parse_ai_models(cls, v):
