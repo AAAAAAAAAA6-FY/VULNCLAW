@@ -16,8 +16,9 @@
 
 | 类型 | 是什么 | 有无工具循环 | 成本 | 例子 |
 |---|---|---|---|---|
-| `kind=model` | 单个 chat 模型，**单发推理** | ❌ 无 | 低（1-2 轮） | `model:glm-4-flash`、`model:proxy:e3s8-claude-sonnet` |
 | `kind=coder` | 编码器/框架，**自带工具循环** | ✅ 有 | 中（20-50 轮） | `coder:dsh`、`coder:claude-code`、`coder:codex`、`coder:local-react` |
+
+> 2026-11-18：**单模型模式（`kind=model`）已移除**。理由：单发模型没有工具循环，"深挖"退化成"猜"；而每个 coder 本来就能把模型当参数（`--model` / `-m`）。HTTP 模型代理（`e3s8-*` / `glm` / `qwen`）仍可作 coder 背后的大脑，但不作为深挖后端。
 
 **编码器可钉任意模型**：`DEEP_DIVE_CODERS=[{"framework":"dsh","model":"sonnet-4.5"}]` → 实际命令行 `dsh run {prompt} --model sonnet-4.5`（`model` 是编码器的参数，不是后端身份）。
 id 自描述：`coder:<framework>[:<model>]` / `model:<name>` / `model:proxy:<agent名>`。

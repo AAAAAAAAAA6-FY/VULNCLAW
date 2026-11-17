@@ -1800,10 +1800,9 @@ class MCPJsonRpcHandler:
         return self._payload({
             "selected": deep_dive.selected_backends(),
             "coders": deep_dive.describe_coders(),
-            "models": deep_dive.describe_models(),
             "backends": deep_dive.available_backends(),
-            "note": "两类后端不混：coder=编码器（dsh/claude-code/codex，自带工具循环，可钉任意模型）；"
-                    "model=单模型推理（无工具循环）。selected 由 DEEP_DIVE_BACKENDS 决定，留空=全部可用 coder + 1 个 model",
+            "note": "只有编码器（coder=dsh/claude-code/codex/local-react）：它们自带工具循环，模型是参数。"
+                    "单模型模式已于 2026-11-18 移除。selected 由 DEEP_DIVE_BACKENDS 决定，留空=全部可用 coder（≤5）",
         })
 
     async def _tool_agent_status(self, args: dict) -> dict:

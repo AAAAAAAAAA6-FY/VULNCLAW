@@ -197,21 +197,24 @@ def test_maybe_trigger_skips_suspected_rows(ledger, monkeypatch):
                                        {"type": "XSS-疑似(基础script标签)"}))
     assert out["status"] == "skipped" and "suspected" in out["reason"]
 
-def test_coder_and_model_kinds_are_kept_apart(ledger):
+def test_only_coder_kind_exists(ledger):
+    """Model mode was removed: a chat model cannot dive, so only coders remain."""
+    assert not hasattr(dd, "describe_models"), "describe_models must be gone"
+    assert not hasattr(dd, "ModelBackend"), "ModelBackend must be gone"
+    assert not hasattr(dd, "RemoteProxyBackend"), "RemoteProxyBackend must be gone"
+
     coders = dd.describe_coders()
-    models = dd.describe_models()
-    assert coders and models
+    assert coders, coders
     assert all(c["kind"] == "coder" for c in coders), coders
-    assert all(m["kind"] == "model" for m in models), models
     frameworks = {c["framework"] for c in coders}
     assert "local-react" in frameworks
-    # an installed CLI must show up as an available coder window
-    assert any(c["framework"] in ("dsh", "codex", "claude-code") for c in coders)
-    assert all(not m["id"].startswith("coder:") for m in models)
+    assert any(f in ("dsh", "codex", "claude-code") for f in frameworks)
+    assert all(c["id"].startswith("coder:") for c in coders)
+    assert dd.available_backends() == coders
 
 
 def test_coder_accepts_any_model(ledger):
-    """The whole point of the coder kind: the model is a parameter."""
+    """The whole point of the coder kind: the model is a parameter, not an identity."""
     backend = dd.CoderBackend("claude-code", model="sonnet-4.5")
     cmd = backend.command_line()
     assert cmd.startswith("claude")
@@ -219,38 +222,34 @@ def test_coder_accepts_any_model(ledger):
     assert backend.id == "coder:claude-code:sonnet-4.5"
 
     bare = dd.CoderBackend("codex")
-    assert "--model" not in bare.command_line(), bare.command_line()
+    assert "-m" not in bare.command_line(), bare.command_line()
 
 
-def test_build_backend_resolves_every_id_shape(ledger):
+def test_coder_presets_match_the_real_clis(ledger):
+    """Presets are pinned to what each CLI actually supports (verified by --help)."""
+    assert "run" not in dd.CODER_PRESETS["dsh"]["args"], "dsh has no run subcommand"
+    assert "--profile" in dd.CODER_PRESETS["dsh"]["args"]
+    assert dd.CODER_PRESETS["claude-code"]["args"][0] == "-p"
+    assert dd.CODER_PRESETS["codex"]["args"][0] == "exec"
+
+
+def test_build_backend_resolves_coder_ids_only(ledger):
     assert isinstance(dd.build_backend("coder:claude-code"), dd.CoderBackend)
     assert isinstance(dd.build_backend("coder:dsh:gpt-5"), dd.CoderBackend)
     assert isinstance(dd.build_backend("coder:local-react"), dd.LocalReActBackend)
-    assert isinstance(dd.build_backend("model:glm-4-flash"), dd.ModelBackend)
-    assert isinstance(dd.build_backend("model:proxy:some-proxy"), dd.RemoteProxyBackend)
     assert isinstance(dd.build_backend("local"), dd.LocalReActBackend)
+    # legacy plain name resolves to a coder so the operator sees "binary not found"
+    legacy = dd.build_backend("some-old-name")
+    assert isinstance(legacy, dd.CoderBackend)
+    ok, detail = legacy.available()
+    assert ok is False and "not found" in detail
+    # a model id is refused on purpose
+    assert dd.build_backend("model:glm-4-flash") is None
 
-def test_proxy_backends_are_single_shot_models(ledger, monkeypatch):
-    """A proxy entry is an OpenAI-compatible chat endpoint: it has no /deep route."""
-    import types
 
-    calls = {}
-
-    class _FakeBackend:
-        async def analyze(self, prompt, system, temperature, max_tokens):
-            calls["analyze"] = True
-            return '{"vulnerabilities": []}'
-
-        async def deep(self, *a, **k):
-            raise AssertionError("a proxy model must never be called as a coder (/deep)")
-
-    monkeypatch.setattr(
-        "vulnclaw.ai.remote_agents.get_remote_agents",
-        lambda: [types.SimpleNamespace(name="proxy-x", type="http", transport="http")])
-    monkeypatch.setattr(
-        "vulnclaw.ai.remote_agents._create_backend", lambda agent: _FakeBackend())
-
-    backend = dd.build_backend("model:proxy:proxy-x")
-    out = asyncio.run(backend.run("http://t.local", {"brief": {}}, 5))
-    assert calls.get("analyze") is True
-    assert out == {"vulnerabilities": []}
+def test_run_task_fails_closed_without_coders(ledger, monkeypatch):
+    """No coder available => failed, never a silent success."""
+    monkeypatch.setattr(dd, "selected_backends", lambda: [])
+    out = asyncio.run(dd.run_task("http://t.local"))
+    assert out["status"] == "failed"
+    assert "no backend available" in out["reason"]
