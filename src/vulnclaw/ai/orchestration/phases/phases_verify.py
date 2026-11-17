@@ -3243,7 +3243,9 @@ def _apply_final_review_gate(self) -> None:
         _doubt_markers = ("待人工复核", "低优先级", "非漏洞", "预算已满",
                           "未确认", "无回显/无响应证据", "响应异常", "LLM 降级", "LLM降级")
         _hard_proof = ("cross_confirmed", "cross_tool_confirmed",
-                       "exploited", "oob_confirmed", "oob_callback")
+                       "exploited", "oob_confirmed", "oob_callback",
+                       # Engine-observed proof: re-read body carried the raw marker.
+                       "technical_confirmed", "browser_verified")
         downgraded = 0
         for f in self.findings:
             if f.get("verdict") == "pending_review":

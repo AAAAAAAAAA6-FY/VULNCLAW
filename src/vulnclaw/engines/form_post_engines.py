@@ -260,7 +260,14 @@ class FormPostEngine(BaseEngine):
         pages = sorted(pages, key=lambda p: 0 if any(h in p.lower() for h in _AUTH_PAGE_HINTS) else 1)
         weak_index: Dict[tuple, Dict] = {}
 
+        _hit_hard = False
         for page in pages:
+            # A confirmed auth bypass is a complete result for this engine: keep
+            # probing other pages and the task wall clock (320s) can kill the
+            # bundle before `scan()` returns, discarding the finding entirely
+            # (live 2026-11-17 20:39: hit logged, task timed out 20:43, row gone).
+            if _hit_hard:
+                break
             deadline = kwargs.get("deadline")
             base = await _fetch_page(page, session)
             if not base or base[0] != 200:
@@ -424,6 +431,7 @@ class FormPostEngine(BaseEngine):
                                 action, strong=True)
                             logger.info("🧪 [FormPost] 认证绕过命中: %s field=%s title %r -> %r"
                                         % (action, field, title_cmp, title_after))
+                            _hit_hard = True
                             break
                         if abs(delta) > 400:
                             signal = ("auth field swing %+dB vs wrong-credential control"
@@ -645,6 +653,12 @@ class FormStoredXSSEngine(BaseEngine):
                         "evidence": ("POST 回写 marker %s 后重取页面，payload 原样出现（未转义）"
                                      "→ 持久化 XSS 实锤（重取 %dB）" % (marker, len(after))),
                         "method": "form_stored_xss_replay",
+                        # Hard proof: the marker was written and re-read RAW. Without these
+                        # flags the final收敛 gate treats the row as "unproven", downgrades
+                        # it to Info and parks it in pending_review (live 2026-11-17 21:20:
+                        # a reproducible stored XSS shipped as Info).
+                        "technical_confirmed": True,
+                        "reproduced": True,
                         "recommendation": "对存储字段做输出编码；按 HTML/属性/JS 上下文分别转义",
                     }))
                     logger.info(f"🧪 [StoredXSS] 命中存储型 XSS: {page} field={field}")
