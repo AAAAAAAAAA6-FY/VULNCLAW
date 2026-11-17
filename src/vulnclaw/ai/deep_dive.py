@@ -267,10 +267,13 @@ class CoderBackend(DeepDiveBackend):
         path = _which(self.binary)
         if not path:
             return False, "binary %r not found in PATH" % self.binary
+        # Windows shims are .CMD/.BAT: create_subprocess_exec cannot resolve the
+        # bare name (WinError 2), so the RESOLVED path is what must be spawned.
+        self._resolved = path
         return True, path
 
     def command_line(self) -> str:
-        parts = [self.binary] + [str(a) for a in self.args]
+        parts = [getattr(self, "_resolved", "") or self.binary] + [str(a) for a in self.args]
         if self.model:
             parts.extend([self.model_flag, self.model])
         return " ".join(parts)
@@ -379,6 +382,112 @@ class ModelBackend(DeepDiveBackend):
         return data if isinstance(data, dict) else {"raw": str(data)[:2000]}
 
 
+class PanelBackend(DeepDiveBackend):
+    """TIER 1 multi-model panel: k models screen the same brief, claims need agreement.
+
+    Why this exists (measured 2026-11-18): a single cheap model FABRICATED an
+    evidence snippet it was never given ("You have an error in your SQL syntax")
+    on a target where it cannot run requests. Claims that only one model makes are
+    therefore not worth a coder's money, and must never reach a report as facts.
+
+    Merge rule:
+      * verdict  -> majority ("actionable" only when the majority says so);
+      * claims   -> kept only when >= deep_dive_panel_agree models report the same
+                    (type, url, parameter) triple, marked claim=True;
+      * next_steps -> union, deduped by text;
+      * disagreement -> surfaced as "disagreement": true, which raises the cue for
+                        escalation (a coder is exactly what settles a disagreement).
+    """
+
+    kind = "model"
+    tier = 1
+    framework = "panel"
+
+    def __init__(self, models: Optional[List[str]] = None, agree: Optional[int] = None):
+        declared = [str(m).strip() for m in (settings.deep_dive_panel_models or []) if str(m).strip()]
+        self.models = [str(m).strip() for m in (models or declared or self._default_models())
+                       if str(m).strip()]
+        self.agree = max(1, int(agree or settings.deep_dive_panel_agree or 2))
+        self.id = "panel:%d" % len(self.models)
+
+    @staticmethod
+    def _default_models() -> List[str]:
+        try:
+            from vulnclaw.ai.core import get_configured_ai_models
+            return list(get_configured_ai_models() or [])
+        except Exception:  # noqa: BLE001
+            return []
+
+    def available(self):
+        if len(self.models) < 2:
+            return False, "needs >=2 configured models (have %d)" % len(self.models)
+        return True, ",".join(self.models[:4])
+
+    async def _ask_one(self, model: str, prompt: str, system: str) -> Optional[Dict[str, Any]]:
+        backend = ModelBackend(model)
+        ok, _detail = backend.available()
+        if not ok:
+            return None
+        try:
+            return await backend.run("", {"brief": {"_prompt": prompt}}, 1)
+        except Exception:  # noqa: BLE001 - one model failing must not kill the panel
+            return None
+
+    async def run(self, target: str, context: Dict[str, Any],
+                  max_turns: int) -> Optional[Dict[str, Any]]:
+        brief = (context or {}).get("brief") or {}
+        prompt = json.dumps({
+            "task": "deep_dive_screen",
+            "target": target,
+            "brief": brief,
+            "instruction": "Screen this clue. Answer JSON: "
+                           "{\"verdict\":\"actionable|unclear|not_a_vuln\","
+                           "\"vulnerabilities\":[],\"next_steps\":[],"
+                           "\"scanner_defects\":[]}. Only report a vulnerability you can "
+                           "justify from the brief; never invent evidence.",
+        }, ensure_ascii=False)
+        system = "You are a senior penetration tester. Output JSON only."
+        votes: List[Dict[str, Any]] = []
+        for model in self.models:
+            data = await ModelBackend(model).run(target, {"brief": brief}, 1)
+            if isinstance(data, dict):
+                votes.append(data)
+        if not votes:
+            return None
+
+        claims: Dict[tuple, Dict[str, Any]] = {}
+        support: Dict[tuple, int] = {}
+        steps: List[str] = []
+        actionable = 0
+        for vote in votes:
+            if str(vote.get("verdict") or "").lower() == "actionable":
+                actionable += 1
+            for item in vote.get("vulnerabilities") or []:
+                if not isinstance(item, dict):
+                    continue
+                key = (str(item.get("type") or ""), str(item.get("url") or ""),
+                       str(item.get("parameter") or ""))
+                claims.setdefault(key, dict(item))
+                support[key] = support.get(key, 0) + 1
+            for step in vote.get("next_steps") or []:
+                text = step if isinstance(step, str) else json.dumps(step, ensure_ascii=False)
+                if text and text not in steps:
+                    steps.append(text)
+
+        agreed = [dict(claims[k], claim=True, support=support[k])
+                  for k in claims if support.get(k, 0) >= self.agree]
+        kept = [k for k in claims if support.get(k, 0) < self.agree]
+        return {
+            "verdict": "actionable" if actionable > len(votes) / 2 else "unclear",
+            "vulnerabilities": agreed,
+            "next_steps": steps,
+            "scanner_defects": [],
+            "panel": {"models": self.models, "votes": len(votes), "agree": self.agree,
+                      "agreed": len(agreed), "rejected": len(kept),
+                      "disagreement": bool(kept)},
+        }
+
+
 class RemoteProxyBackend(ModelBackend):
     """A named REMOTE_AGENTS entry used as a tier-1 model (id shape kept stable)."""
 
@@ -481,6 +590,12 @@ def describe_models() -> List[Dict[str, Any]]:
                         "available": ok, "detail": detail})
     except Exception:  # noqa: BLE001
         pass
+    panel = PanelBackend()
+    ok, detail = panel.available()
+    if ok:
+        out.append({"id": panel.id, "kind": panel.kind, "tier": panel.tier,
+                    "framework": panel.framework, "model": "panel",
+                    "available": True, "detail": detail})
     try:
         from vulnclaw.ai.remote_agents import get_remote_agents
         for agent in get_remote_agents() or []:
@@ -531,6 +646,8 @@ def build_backend(identifier: str) -> Optional[DeepDiveBackend]:
         if framework == "local-react":
             return LocalReActBackend()
         return CoderBackend(framework=framework, model=model)
+    if key.startswith("panel:"):
+        return PanelBackend()
     if key.startswith("model:proxy:"):
         return RemoteProxyBackend(key[len("model:proxy:"):])
     if key.startswith("model:"):
@@ -645,16 +762,20 @@ async def run_task(target: str, backend: str = "", focus: Optional[Dict[str, Any
     if strat not in ("escalate", "first_success"):
         strat = "escalate"
 
+    attempts: List[Dict[str, Any]] = []
+
     async def _run(name: str) -> Optional[Dict[str, Any]]:
         impl = build_backend(name)
         if impl is None:
             return {"name": name, "skip": "unresolvable id"}
         ok, detail = impl.available()
         if not ok:
+            attempts.append({"name": name, "skip": detail})
             return {"name": name, "skip": detail}
         try:
             report = await impl.run(target, {"brief": started, "task_id": task_id}, max_turns)
         except Exception as exc:  # noqa: BLE001 - a backend failure is data, not a crash
+            attempts.append({"name": name, "error": str(exc)[:200]})
             return {"name": name, "error": str(exc)}
         turns = int((report or {}).get("turns") or
                     (max_turns if getattr(impl, "kind", "") == "coder" else 2))
@@ -662,13 +783,15 @@ async def run_task(target: str, backend: str = "", focus: Optional[Dict[str, Any
         _append("ledger.jsonl", {"event": "charge", "task_id": task_id,
                                  "target": str(target), "backend": name,
                                  "turns": turns, "usd": round(usd, 4), "ts": time.time()})
-        return {"name": name, "report": report or {}, "turns": turns,
-                "usd": round(usd, 4), "tier": getattr(impl, "tier", 0)}
+        row = {"name": name, "report": report or {}, "turns": turns,
+               "usd": round(usd, 4), "tier": getattr(impl, "tier", 0)}
+        attempts.append({"name": name, "tier": row["tier"], "turns": turns, "usd": row["usd"]})
+        return row
 
     if backend and backend != "auto":
         picked = await _run(backend)
         if picked and "report" in picked:
-            return {"status": "ok", "task_id": task_id, **picked,
+            return {"status": "ok", "task_id": task_id, **picked, "attempts": attempts,
                     "escalated": False, "budget": budget_state(target).as_dict()}
         _append("ledger.jsonl", {"event": "failed", "task_id": task_id,
                                  "target": str(target),
@@ -690,12 +813,12 @@ async def run_task(target: str, backend: str = "", focus: Optional[Dict[str, Any
         screened = None
 
     if strat == "first_success" and screened is not None:
-        return {"status": "ok", "task_id": task_id, **screened,
+        return {"status": "ok", "task_id": task_id, **screened, "attempts": attempts,
                 "escalated": False, "budget": budget_state(target).as_dict()}
 
     if screened is not None and not _signal_in(screened.get("report")):
         # The cheap screen found nothing to work with: stop here and keep the money.
-        return {"status": "ok", "task_id": task_id, **screened,
+        return {"status": "ok", "task_id": task_id, **screened, "attempts": attempts,
                 "escalated": False, "budget": budget_state(target).as_dict()}
 
     # Escalation gate: only spend a coder when the cheap screen said it matters
@@ -706,7 +829,9 @@ async def run_task(target: str, backend: str = "", focus: Optional[Dict[str, Any
         for name in coders:
             picked = await _run(name)
             if picked and "report" in picked:
-                out = {"status": "ok", "task_id": task_id, **picked, "escalated": True,
+                out = {"status": "ok", "task_id": task_id, **picked,
+                       # No tier-1 answer means this is not an escalation, it is a fallback.
+                       "escalated": screened is not None, "attempts": attempts,
                        "screened": (screened or {}).get("report")}
                 out["budget"] = budget_state(target).as_dict()
                 return out

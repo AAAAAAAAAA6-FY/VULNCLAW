@@ -187,6 +187,11 @@ class Settings(BaseSettings):
     # only starts when the screen says the clue is actionable; "first_success" =
     # take the first backend that answers, never escalate.
     deep_dive_strategy: str = Field("escalate", alias="DEEP_DIVE_STRATEGY")
+    # Multi-model screening panel (tier 1). Empty list = use the configured pool.
+    # A claim only survives the panel when at least this many models report it.
+    deep_dive_panel_models: Annotated[List[str], NoDecode] = Field(
+        default_factory=list, alias="DEEP_DIVE_PANEL_MODELS")
+    deep_dive_panel_agree: int = Field(2, alias="DEEP_DIVE_PANEL_AGREE")
     # Hard budget gates: they are enforced in code, not by operator discipline.
     deep_dive_max_turns: int = Field(20, alias="DEEP_DIVE_MAX_TURNS")
     deep_dive_max_usd: float = Field(1.5, alias="DEEP_DIVE_MAX_USD")

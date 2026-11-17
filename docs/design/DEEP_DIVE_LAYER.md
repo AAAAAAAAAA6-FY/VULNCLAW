@@ -42,6 +42,18 @@ id 自描述：`coder:<framework>[:<model>]` / `model:<name>` / `model:proxy:<ag
 留空 = 自动（全部可用 coder + 1 个 model，最多 5 个）。
 查看窗口：MCP 工具 `agent.list`（`coders` / `models` 分列）与 `agent.status`。
 
+
+## 2.5 多模型筛选盘（tier1 panel）
+
+**要不要**：要，但只用在**筛**这一步，不用来挖。
+
+理由（实测 2026-11-18）：单个便宜模型会**编证据**——在它根本发不出请求的目标上，它声称"响应里有 SQL 语法错误"。一个模型的话只能算"线索"，不能算事实。多个模型对同一 (type,url,param) 至少 N 个同意，才把这条 claim 交给 coder 去证实。
+
+设计：
+- id `panel:<k>`，k = 参与模型数；`DEEP_DIVE_PANEL_MODELS` 留空用配置池。
+- 合并规则：verdict 取多数；claims 只在 `DEEP_DIVE_PANEL_AGREE`（默认 2）个模型一致时保留，并标 `claim=True, support=N`；next_steps 取并集去重；有分歧时 `panel.disagreement=true`（分歧本身是升级信号——这正是 coder 能定的事）。
+- 成本：k × 单发（$0.01-0.03）≈ **$0.06/次**，仍然是 coder 的 1/10。
+
 ## 3. 接口（MCP 工具）
 
 | 工具 | 用途 |

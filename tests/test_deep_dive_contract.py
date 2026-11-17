@@ -308,3 +308,37 @@ def test_run_task_fails_closed_without_backends(ledger, monkeypatch):
     out = asyncio.run(dd.run_task("http://t.local"))
     assert out["status"] == "failed"
     assert "no backend available" in out["reason"]
+
+def test_panel_requires_agreement_before_a_claim_counts(ledger, monkeypatch):
+    """One model's claim is a lead, not a finding: only agreement passes the panel."""
+    async def _fake_run(self, target, context, max_turns):
+        return {
+            "glm-a": {"verdict": "actionable",
+                      "vulnerabilities": [{"type": "认证绕过", "url": "http://t/login",
+                                           "parameter": "tbUsername"}],
+                      "next_steps": ["try admin'--"]},
+            "glm-b": {"verdict": "actionable",
+                      "vulnerabilities": [{"type": "认证绕过", "url": "http://t/login",
+                                           "parameter": "tbUsername"}],
+                      "next_steps": ["try ' or 1=1--"]},
+            "glm-c": {"verdict": "unclear",
+                      "vulnerabilities": [{"type": "SQL注入", "url": "http://t/x",
+                                           "parameter": "id"}],
+                      "next_steps": ["try admin'--"]},
+        }[self.model]
+
+    monkeypatch.setattr(dd.ModelBackend, "run", _fake_run)
+    panel = dd.PanelBackend(models=["glm-a", "glm-b", "glm-c"], agree=2)
+    out = asyncio.run(panel.run("http://t/login", {"brief": {}}, 1))
+
+    assert out["verdict"] == "actionable"
+    assert len(out["vulnerabilities"]) == 1, out["vulnerabilities"]
+    kept = out["vulnerabilities"][0]
+    assert kept["claim"] is True and kept["support"] == 2
+    assert out["panel"]["rejected"] == 1 and out["panel"]["disagreement"] is True
+    assert out["next_steps"] == ["try admin'--", "try ' or 1=1--"], out["next_steps"]
+
+
+def test_panel_needs_two_models(ledger):
+    assert dd.PanelBackend(models=["only-one"]).available()[0] is False
+    assert isinstance(dd.build_backend("panel:2"), dd.PanelBackend)
