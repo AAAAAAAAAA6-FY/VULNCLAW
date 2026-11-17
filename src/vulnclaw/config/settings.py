@@ -175,6 +175,14 @@ class Settings(BaseSettings):
     deep_dive_enabled: bool = Field(True, alias="DEEP_DIVE_ENABLED")
     deep_dive_backends: Annotated[List[str], NoDecode] = Field(
         default_factory=list, alias="DEEP_DIVE_BACKENDS")
+    # Two backend KINDS, never mixed:
+    #   model -> one chat model, single-shot reasoning (no tool loop)
+    #   coder -> an agentic CLI/framework (dsh / claude-code / codex) that brings
+    #            its own tool loop; any model can be pinned per coder.
+    # Coders are declared as JSON: [{"framework":"dsh","model":"sonnet-4.5"},
+    # {"framework":"claude-code","model":"opus-4","timeout":300}]
+    deep_dive_coders: Annotated[List[Dict[str, Any]], NoDecode] = Field(
+        default_factory=list, alias="DEEP_DIVE_CODERS")
     # Hard budget gates: they are enforced in code, not by operator discipline.
     deep_dive_max_turns: int = Field(20, alias="DEEP_DIVE_MAX_TURNS")
     deep_dive_max_usd: float = Field(1.5, alias="DEEP_DIVE_MAX_USD")

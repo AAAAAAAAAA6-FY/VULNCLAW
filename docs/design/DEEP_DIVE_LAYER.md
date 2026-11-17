@@ -12,13 +12,19 @@
 
 **不做什么**：agent 不做主扫描。广度由 100 个规则引擎负责（可复现、零 token）；agent 只在"已经闻到味道"的点上工作。
 
-## 2. 后端窗口（多后端可插，启动扫描时可选）
+## 2. 后端窗口：两类，永不混
 
-- `local`：`ai/dispatcher.ReActAgent`，需要模型池（纯引擎模式下不可用）。
-- 任意 `REMOTE_AGENTS` 条目名（`mcp http/stdio/sse` 或 `cli`）：走 `ai/remote_agents.delegate_deep`。
+| 类型 | 是什么 | 有无工具循环 | 成本 | 例子 |
+|---|---|---|---|---|
+| `kind=model` | 单个 chat 模型，**单发推理** | ❌ 无 | 低（1-2 轮） | `model:glm-4-flash`、`model:proxy:e3s8-claude-sonnet` |
+| `kind=coder` | 编码器/框架，**自带工具循环** | ✅ 有 | 中（20-50 轮） | `coder:dsh`、`coder:claude-code`、`coder:codex`、`coder:local-react` |
 
-选择方式：`DEEP_DIVE_BACKENDS=dsh,claude-code,local`；留空 = 自动（本地 + 所有已配置远程 agent）。
-查看当前窗口：MCP 工具 `agent.list` / `agent.status`。
+**编码器可钉任意模型**：`DEEP_DIVE_CODERS=[{"framework":"dsh","model":"sonnet-4.5"}]` → 实际命令行 `dsh run {prompt} --model sonnet-4.5`（`model` 是编码器的参数，不是后端身份）。
+id 自描述：`coder:<framework>[:<model>]` / `model:<name>` / `model:proxy:<agent名>`。
+
+选择方式：`DEEP_DIVE_BACKENDS=coder:dsh:sonnet-4.5,coder:claude-code,model:glm-4-flash`；
+留空 = 自动（全部可用 coder + 1 个 model，最多 5 个）。
+查看窗口：MCP 工具 `agent.list`（`coders` / `models` 分列）与 `agent.status`。
 
 ## 3. 接口（MCP 工具）
 

@@ -205,8 +205,10 @@ def should_trigger(finding: Dict[str, Any]):
 class DeepDiveBackend:
     """Contract: run one dive and return a report dict."""
 
-    name = "base"
-    kind = "base"
+    kind = "base"          # "model" | "coder"
+    framework = ""         # pool | proxy | local-react | dsh | claude-code | codex
+    model = ""
+    id = "base"
 
     def available(self):
         return False, "not implemented"
@@ -216,11 +218,150 @@ class DeepDiveBackend:
         raise NotImplementedError
 
 
-class LocalReActBackend(DeepDiveBackend):
-    """The in-process ReAct loop (needs a configured model pool)."""
+# --- coder presets -------------------------------------------------------- #
+# An agentic CLI brings its OWN tool loop; the model is a parameter of it, so
+# the same coder can run any model the operator prefers.
+CODER_PRESETS: Dict[str, Dict[str, Any]] = {
+    "claude-code": {"binary": "claude", "args": ["-p", "{prompt}"], "model_flag": "--model"},
+    "codex": {"binary": "codex", "args": ["exec", "--json", "{prompt}"], "model_flag": "-m"},
+    "dsh": {"binary": "dsh", "args": ["run", "{prompt}"], "model_flag": "--model"},
+}
 
-    name = "local"
-    kind = "local"
+
+def _which(binary: str) -> str:
+    try:
+        import shutil
+        return shutil.which(binary) or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+class CoderBackend(DeepDiveBackend):
+    """An external agentic framework (dsh / claude-code / codex) with a pinned model."""
+
+    kind = "coder"
+
+    def __init__(self, framework: str, model: str = "", binary: str = "",
+                 args: Optional[List[str]] = None, timeout: int = 300):
+        self.framework = str(framework or "").strip()
+        self.model = str(model or "").strip()
+        preset = CODER_PRESETS.get(self.framework, {})
+        self.binary = str(binary or preset.get("binary") or self.framework)
+        self.args = list(args or preset.get("args") or ["{prompt}"])
+        self.model_flag = str(preset.get("model_flag") or "--model")
+        self.timeout = int(timeout or 300)
+        self.id = "coder:%s%s" % (self.framework, (":" + self.model) if self.model else "")
+
+    def available(self):
+        path = _which(self.binary)
+        if not path:
+            return False, "binary %r not found in PATH" % self.binary
+        return True, path
+
+    def command_line(self) -> str:
+        parts = [self.binary] + [str(a) for a in self.args]
+        if self.model:
+            parts.extend([self.model_flag, self.model])
+        return " ".join(parts)
+
+    async def run(self, target: str, context: Dict[str, Any],
+                  max_turns: int) -> Optional[Dict[str, Any]]:
+        ok, _detail = self.available()
+        if not ok:
+            return None
+        from vulnclaw.ai.remote_agents import RemoteAgent, _create_backend
+        agent = RemoteAgent(
+            name=self.id,
+            type="cli",
+            command=self.command_line(),
+            args=[],
+            model=self.model or "remote-agent",
+            timeout=self.timeout,
+        )
+        backend = _create_backend(agent)
+        payload = dict(context or {}, target=target, max_iterations=max_turns,
+                       brief=(context or {}).get("brief"))
+        report = await backend.deep(target, payload, max_turns)
+        return report if isinstance(report, dict) else {"vulnerabilities": report or []}
+
+
+class ModelBackend(DeepDiveBackend):
+    """One chat model, single-shot reasoning. NO tool loop.
+
+    This is the cheap mode: hand the brief to a model and take its verdict. Use a
+    coder when the dive has to *do* things (login flows, multi-step chains).
+    """
+
+    kind = "model"
+    framework = "pool"
+
+    def __init__(self, model: str, via_proxy: bool = False, proxy: str = ""):
+        self.model = str(model or "").strip()
+        self.proxy = str(proxy or "")
+        self.via_proxy = bool(via_proxy)
+        self.framework = "proxy" if via_proxy else "pool"
+        # Stable, self-describing id: kind:scope:name. Proxy entries have their
+        # own backend class, so a proxy id never carries a model suffix.
+        self.id = ("model:proxy:%s" % self.proxy) if via_proxy else ("model:%s" % self.model)
+
+    def available(self):
+        if self.via_proxy:
+            return True, "proxy " + self.proxy
+        try:
+            from vulnclaw.ai.core import get_configured_ai_models
+            pool = get_configured_ai_models()
+        except Exception as exc:  # noqa: BLE001
+            return False, "model pool unreadable: %s" % exc
+        if not pool:
+            return False, "empty model pool (pure-engine mode)"
+        if self.model and self.model not in pool:
+            return False, "model %r not in the configured pool" % self.model
+        return True, ",".join(pool[:3])
+
+    async def run(self, target: str, context: Dict[str, Any],
+                  max_turns: int) -> Optional[Dict[str, Any]]:
+        brief = (context or {}).get("brief") or {}
+        prompt = json.dumps({
+            "task": "deep_dive_review",
+            "target": target,
+            "brief": brief,
+            "instruction": "Review the brief. Answer with JSON: "
+                           "{\"vulnerabilities\":[{\"type\",\"url\",\"severity\","
+                           "\"evidence\",\"reproduce_cmd\"}],\"next_steps\":[...],"
+                           "\"scanner_defects\":[...]}. Do not invent evidence.",
+        }, ensure_ascii=False)
+        system = "You are a senior penetration tester. Output JSON only."
+        if self.via_proxy:
+            from vulnclaw.ai.remote_agents import delegate_analysis
+            text = await delegate_analysis(prompt, system=system, temperature=0.2,
+                                           max_tokens=1200)
+        else:
+            from vulnclaw.ai.core import get_llm_client
+            client = get_llm_client()
+            if client is None:
+                return None
+            text = await client.ask(prompt, system=system, temperature=0.2,
+                                    max_tokens=1200,
+                                    models=[self.model] if self.model else None)
+        if not text:
+            return None
+        try:
+            data = json.loads(str(text).strip())
+        except Exception:  # noqa: BLE001 - a non-JSON answer is still a usable note
+            import re as _re
+            m = _re.search(r"\{.*\}", str(text), _re.S)
+            data = json.loads(m.group(0)) if m else {"raw": str(text)[:2000]}
+        if isinstance(data, dict):
+            return data
+        return {"raw": str(data)[:2000]}
+
+
+class LocalReActBackend(DeepDiveBackend):
+    """The scanner's own ReAct loop -- an agentic backend that lives in-process."""
+
+    kind = "coder"
+    framework = "local-react"
+    id = "coder:local-react"
 
     def available(self):
         try:
@@ -238,8 +379,9 @@ class LocalReActBackend(DeepDiveBackend):
         if not ok:
             return None
         from vulnclaw.ai.dispatcher import ReActAgent
+        focus = ((context.get("brief") or {}).get("focus") or {})
         agent = ReActAgent(target, session=None, max_iterations=max_turns,
-                           focus_param=str((context.get("brief") or {}).get("focus", {}).get("parameter") or ""),
+                           focus_param=str(focus.get("parameter") or ""),
                            role="deep_dive", stage="react_deep_dive")
         report = await agent.run()
         if isinstance(report, list):
@@ -247,75 +389,119 @@ class LocalReActBackend(DeepDiveBackend):
         return report if isinstance(report, dict) else None
 
 
-class RemoteAgentBackend(DeepDiveBackend):
-    """Any agent reachable through ai.remote_agents (mcp http/stdio/sse, cli)."""
+class RemoteProxyBackend(DeepDiveBackend):
+    """Legacy: a named entry from REMOTE_AGENTS (kept for back-compat)."""
 
-    kind = "remote"
+    kind = "model"
+    framework = "proxy"
 
-    def __init__(self, agent_name: str = ""):
-        self.agent_name = agent_name
-        self.name = agent_name or "remote"
-
-    def _resolve(self):
-        try:
-            from vulnclaw.ai.remote_agents import get_remote_agents
-            agents = get_remote_agents()
-        except Exception as exc:  # noqa: BLE001
-            return None, "remote bridge unavailable: %s" % exc
-        if not agents:
-            return None, "no REMOTE_AGENTS configured"
-        if not self.agent_name:
-            return agents[0], ""
-        for agent in agents:
-            if getattr(agent, "name", "") == self.agent_name:
-                return agent, ""
-        return None, "agent %r not configured" % self.agent_name
+    def __init__(self, agent_name: str):
+        self.model = str(agent_name or "")
+        self.id = "model:proxy:%s" % self.model
 
     def available(self):
-        agent, why = self._resolve()
-        if agent is None:
-            return False, why
-        return True, "%s/%s" % (getattr(agent, "type", "?"), getattr(agent, "transport", "-"))
+        try:
+            from vulnclaw.ai.remote_agents import get_remote_agents
+            agents = get_remote_agents() or []
+        except Exception as exc:  # noqa: BLE001
+            return False, "remote bridge unavailable: %s" % exc
+        for agent in agents:
+            if getattr(agent, "name", "") == self.model:
+                return True, "%s/%s" % (getattr(agent, "type", "?"),
+                                        getattr(agent, "transport", "-"))
+        return False, "agent %r not configured" % self.model
 
     async def run(self, target: str, context: Dict[str, Any],
                   max_turns: int) -> Optional[Dict[str, Any]]:
-        agent, _why = self._resolve()
-        if agent is None:
-            return None
         from vulnclaw.ai.remote_agents import delegate_deep
-        report = await delegate_deep(
-            target=target,
-            context=dict(context or {}, source="deep_dive"),
-            max_iterations=max_turns,
-            agent_name=getattr(agent, "name", None),
-        )
+        report = await delegate_deep(target=target,
+                                     context=dict(context or {}, source="deep_dive"),
+                                     max_iterations=max_turns,
+                                     agent_name=self.model)
         return report if isinstance(report, dict) else None
 
 
-def available_backends() -> List[Dict[str, Any]]:
-    """Every backend the operator could pick right now, plus why not."""
+# --- descriptors ---------------------------------------------------------- #
+
+def describe_coders() -> List[Dict[str, Any]]:
+    """Coder windows: declared ones first, then auto-detected installed CLIs."""
     out: List[Dict[str, Any]] = []
+    declared = []
+    try:
+        declared = list(settings.deep_dive_coders or [])
+    except Exception:  # noqa: BLE001
+        declared = []
+    seen = set()
+    for raw in declared:
+        if not isinstance(raw, dict):
+            continue
+        backend = CoderBackend(
+            framework=str(raw.get("framework") or ""),
+            model=str(raw.get("model") or ""),
+            binary=str(raw.get("binary") or ""),
+            args=raw.get("args") if isinstance(raw.get("args"), list) else None,
+            timeout=int(raw.get("timeout") or 300),
+        )
+        ok, detail = backend.available()
+        out.append({"id": backend.id, "kind": backend.kind,
+                    "framework": backend.framework, "model": backend.model,
+                    "available": ok, "detail": detail,
+                    "command": backend.command_line()})
+        seen.add(backend.framework)
+    for framework in CODER_PRESETS:
+        if framework in seen:
+            continue
+        backend = CoderBackend(framework=framework)
+        ok, detail = backend.available()
+        out.append({"id": backend.id, "kind": backend.kind,
+                    "framework": backend.framework, "model": "",
+                    "available": ok, "detail": detail,
+                    "command": backend.command_line()})
     local = LocalReActBackend()
     ok, detail = local.available()
-    out.append({"name": local.name, "kind": local.kind, "available": ok, "detail": detail})
+    out.append({"id": local.id, "kind": local.kind, "framework": local.framework,
+                "model": "", "available": ok, "detail": detail,
+                "command": "(in-process ReActAgent)"})
+    return out
+
+
+def describe_models() -> List[Dict[str, Any]]:
+    """Model windows: the configured pool plus any HTTP proxy agents."""
+    out: List[Dict[str, Any]] = []
+    try:
+        from vulnclaw.ai.core import get_configured_ai_models
+        for name in get_configured_ai_models() or []:
+            backend = ModelBackend(name)
+            ok, detail = backend.available()
+            out.append({"id": backend.id, "kind": backend.kind,
+                        "framework": backend.framework, "model": name,
+                        "available": ok, "detail": detail})
+    except Exception:  # noqa: BLE001 - a missing pool simply yields no model windows
+        pass
     try:
         from vulnclaw.ai.remote_agents import get_remote_agents
         for agent in get_remote_agents() or []:
-            backend = RemoteAgentBackend(getattr(agent, "name", ""))
+            backend = RemoteProxyBackend(getattr(agent, "name", ""))
             ok, detail = backend.available()
-            out.append({"name": backend.name, "kind": backend.kind,
+            out.append({"id": backend.id, "kind": backend.kind,
+                        "framework": backend.framework, "model": backend.model,
                         "available": ok, "detail": detail})
-    except Exception:  # noqa: BLE001 - the remote bridge is optional
+    except Exception:  # noqa: BLE001
         pass
     return out
 
 
-def selected_backends() -> List[str]:
-    """Per-run selection.
+def available_backends() -> List[Dict[str, Any]]:
+    """Every window, two kinds kept apart: coder first, then model."""
+    return describe_coders() + describe_models()
 
-    Empty setting means auto: local when a model pool exists, plus every
-    configured remote agent. An explicit list is honoured verbatim, and unknown
-    names are kept so agent.status shows the operator the typo.
+
+def selected_backends() -> List[str]:
+    """Per-run selection of backend ids.
+
+    Empty setting means auto: every available coder plus ONE available model.
+    Coders first because a dive usually has to *do* something; the single model
+    keeps the cheap path available without listing the whole pool.
     """
     try:
         configured = [str(x).strip() for x in (settings.deep_dive_backends or []) if str(x).strip()]
@@ -323,14 +509,30 @@ def selected_backends() -> List[str]:
         configured = []
     if configured:
         return configured
-    return [b["name"] for b in available_backends() if b["available"]]
+    coders = [b["id"] for b in describe_coders() if b["available"]]
+    models = [b["id"] for b in describe_models() if b["available"]]
+    auto = coders + models[:1]
+    return auto[:5]
 
 
-def build_backend(name: str) -> Optional[DeepDiveBackend]:
-    key = str(name or "").strip()
+def build_backend(identifier: str) -> Optional[DeepDiveBackend]:
+    """Resolve an id back to a backend. Ids are stable and self-describing."""
+    key = str(identifier or "").strip()
     if not key or key == "local":
         return LocalReActBackend()
-    return RemoteAgentBackend(key)
+    if key.startswith("coder:"):
+        parts = key.split(":")
+        framework = parts[1] if len(parts) > 1 else ""
+        model = ":".join(parts[2:]) if len(parts) > 2 else ""
+        if framework == "local-react":
+            return LocalReActBackend()
+        return CoderBackend(framework=framework, model=model)
+    if key.startswith("model:proxy:"):
+        return RemoteProxyBackend(key[len("model:proxy:"):])
+    if key.startswith("model:"):
+        return ModelBackend(key[len("model:"):])
+    return RemoteProxyBackend(key)
+
 
 
 # --------------------------------------------------------------------------- #

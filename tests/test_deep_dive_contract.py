@@ -196,3 +196,36 @@ def test_maybe_trigger_skips_suspected_rows(ledger, monkeypatch):
     out = asyncio.run(dd.maybe_trigger("http://t.local",
                                        {"type": "XSS-疑似(基础script标签)"}))
     assert out["status"] == "skipped" and "suspected" in out["reason"]
+
+def test_coder_and_model_kinds_are_kept_apart(ledger):
+    coders = dd.describe_coders()
+    models = dd.describe_models()
+    assert coders and models
+    assert all(c["kind"] == "coder" for c in coders), coders
+    assert all(m["kind"] == "model" for m in models), models
+    frameworks = {c["framework"] for c in coders}
+    assert "local-react" in frameworks
+    # an installed CLI must show up as an available coder window
+    assert any(c["framework"] in ("dsh", "codex", "claude-code") for c in coders)
+    assert all(not m["id"].startswith("coder:") for m in models)
+
+
+def test_coder_accepts_any_model(ledger):
+    """The whole point of the coder kind: the model is a parameter."""
+    backend = dd.CoderBackend("claude-code", model="sonnet-4.5")
+    cmd = backend.command_line()
+    assert cmd.startswith("claude")
+    assert "--model sonnet-4.5" in cmd, cmd
+    assert backend.id == "coder:claude-code:sonnet-4.5"
+
+    bare = dd.CoderBackend("codex")
+    assert "--model" not in bare.command_line(), bare.command_line()
+
+
+def test_build_backend_resolves_every_id_shape(ledger):
+    assert isinstance(dd.build_backend("coder:claude-code"), dd.CoderBackend)
+    assert isinstance(dd.build_backend("coder:dsh:gpt-5"), dd.CoderBackend)
+    assert isinstance(dd.build_backend("coder:local-react"), dd.LocalReActBackend)
+    assert isinstance(dd.build_backend("model:glm-4-flash"), dd.ModelBackend)
+    assert isinstance(dd.build_backend("model:proxy:some-proxy"), dd.RemoteProxyBackend)
+    assert isinstance(dd.build_backend("local"), dd.LocalReActBackend)
