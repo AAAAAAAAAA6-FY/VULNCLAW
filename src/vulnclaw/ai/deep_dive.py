@@ -332,9 +332,16 @@ class ModelBackend(DeepDiveBackend):
         }, ensure_ascii=False)
         system = "You are a senior penetration tester. Output JSON only."
         if self.via_proxy:
-            from vulnclaw.ai.remote_agents import delegate_analysis
-            text = await delegate_analysis(prompt, system=system, temperature=0.2,
-                                           max_tokens=1200)
+            # A proxy entry is an OpenAI-compatible chat endpoint (HTTPBackend._chat
+            # posts to <url>/chat/completions). Its /deep route does not exist, so a
+            # proxy can only ever be a single-shot MODEL -- call THAT agent, not the
+            # first one in the list, or the answer comes from the wrong model.
+            from vulnclaw.ai.remote_agents import get_remote_agents, _create_backend
+            text = None
+            for agent in get_remote_agents() or []:
+                if getattr(agent, "name", "") == self.proxy:
+                    text = await _create_backend(agent).analyze(prompt, system, 0.2, 1200)
+                    break
         else:
             from vulnclaw.ai.core import get_llm_client
             client = get_llm_client()
@@ -389,15 +396,19 @@ class LocalReActBackend(DeepDiveBackend):
         return report if isinstance(report, dict) else None
 
 
-class RemoteProxyBackend(DeepDiveBackend):
-    """Legacy: a named entry from REMOTE_AGENTS (kept for back-compat)."""
+class RemoteProxyBackend(ModelBackend):
+    """A named REMOTE_AGENTS entry used as a single-shot model (back-compat id).
 
-    kind = "model"
+    Kept as its own class only so the id shape model:proxy:<name> stays stable and
+    available() can report per-entry config errors.
+    """
+
     framework = "proxy"
 
     def __init__(self, agent_name: str):
-        self.model = str(agent_name or "")
-        self.id = "model:proxy:%s" % self.model
+        super().__init__(model=str(agent_name or ""), via_proxy=True,
+                         proxy=str(agent_name or ""))
+        self.id = "model:proxy:%s" % (agent_name or "")
 
     def available(self):
         try:
@@ -411,14 +422,9 @@ class RemoteProxyBackend(DeepDiveBackend):
                                         getattr(agent, "transport", "-"))
         return False, "agent %r not configured" % self.model
 
-    async def run(self, target: str, context: Dict[str, Any],
-                  max_turns: int) -> Optional[Dict[str, Any]]:
-        from vulnclaw.ai.remote_agents import delegate_deep
-        report = await delegate_deep(target=target,
-                                     context=dict(context or {}, source="deep_dive"),
-                                     max_iterations=max_turns,
-                                     agent_name=self.model)
-        return report if isinstance(report, dict) else None
+    # NOTE: no run() override on purpose. A proxy is a chat endpoint, so it uses
+    # ModelBackend's single-shot path; overriding it with delegate_deep() would
+    # POST /deep to an OpenAI-compatible proxy, which has no such route.
 
 
 # --- descriptors ---------------------------------------------------------- #

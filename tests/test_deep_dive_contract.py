@@ -229,3 +229,28 @@ def test_build_backend_resolves_every_id_shape(ledger):
     assert isinstance(dd.build_backend("model:glm-4-flash"), dd.ModelBackend)
     assert isinstance(dd.build_backend("model:proxy:some-proxy"), dd.RemoteProxyBackend)
     assert isinstance(dd.build_backend("local"), dd.LocalReActBackend)
+
+def test_proxy_backends_are_single_shot_models(ledger, monkeypatch):
+    """A proxy entry is an OpenAI-compatible chat endpoint: it has no /deep route."""
+    import types
+
+    calls = {}
+
+    class _FakeBackend:
+        async def analyze(self, prompt, system, temperature, max_tokens):
+            calls["analyze"] = True
+            return '{"vulnerabilities": []}'
+
+        async def deep(self, *a, **k):
+            raise AssertionError("a proxy model must never be called as a coder (/deep)")
+
+    monkeypatch.setattr(
+        "vulnclaw.ai.remote_agents.get_remote_agents",
+        lambda: [types.SimpleNamespace(name="proxy-x", type="http", transport="http")])
+    monkeypatch.setattr(
+        "vulnclaw.ai.remote_agents._create_backend", lambda agent: _FakeBackend())
+
+    backend = dd.build_backend("model:proxy:proxy-x")
+    out = asyncio.run(backend.run("http://t.local", {"brief": {}}, 5))
+    assert calls.get("analyze") is True
+    assert out == {"vulnerabilities": []}
