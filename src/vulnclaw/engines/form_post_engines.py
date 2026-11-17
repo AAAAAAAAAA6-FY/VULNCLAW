@@ -133,13 +133,20 @@ async def _fetch_page(page, session, timeout=6, attempts=3):
     return last
 
 
-def _discover_form_pages(home_html, base_url):
-    """Same-origin links whose path smells like a form/POST surface."""
+def _discover_form_pages(home_html, base_url, limit=6):
+    """Same-origin links whose path smells like a form/POST surface.
+
+    2026-11-17: `limit` is a parameter now (was a hard `[:4]`). The form pages are
+    the ONLY POST sinks on a classic site, and the pooled crawl routinely misses
+    them (live telemetry: 6 pages, no Comments.aspx, findings=0). Callers harvest
+    from several pages and need room for the union.
+    """
     import re as _re
     from urllib.parse import urljoin as _uj, urlparse as _up
 
     hints = ("comment", "guestbook", "feedback", "message", "post",
-             "login", "signup", "register", "form", "contact", "submit")
+             "login", "signup", "register", "form", "contact", "submit",
+             "reply", "guest", "board", "thread", "discuss")
     base_host = (_up(base_url).netloc or "").lower()
     out = []
     for m in _re.finditer(r'href="([^"]+)"', home_html or "", _re.IGNORECASE):
@@ -155,7 +162,50 @@ def _discover_form_pages(home_html, base_url):
             continue
         if absu not in out:
             out.append(absu)
-    return out[:4]
+    return out[:max(1, int(limit or 6))]
+
+
+async def _harvest_form_pages(target, pages, session, limit=6, depth_hosts=2):
+    """Union of form-ish links from the root plus one hop of already-known pages.
+
+    Why one hop: the pooled crawl routinely returns the site shell without the
+    actual POST sinks (live 2026-11-17: 6 pages, no Comments.aspx, findings=0 for
+    a stored XSS that reproduces by hand). One bounded hop over same-origin pages
+    we already intend to visit costs <=2 extra GETs and makes discovery stable.
+    Fail-closed: any error keeps whatever was known before.
+    """
+    from urllib.parse import urlparse as _up
+
+    known = [p for p in (pages or []) if isinstance(p, str)
+             and p.startswith(("http://", "https://"))]
+    found = []
+
+    async def _from(page):
+        try:
+            resp = await _fetch_page(page, session)
+        except Exception:  # noqa: BLE001 - discovery must never abort the engine
+            return []
+        if not resp or resp[0] != 200:
+            return []
+        return _discover_form_pages(resp[1] or "", target, limit=limit)
+
+    found.extend(await _from(target))
+
+    base_host = (_up(target).netloc or "").lower()
+    hops = 0
+    for cand in known:
+        if hops >= depth_hosts:
+            break
+        if (_up(cand).netloc or "").lower() != base_host:
+            continue
+        hops += 1
+        found.extend(await _from(cand))
+
+    merged = []
+    for page in list(found) + known:
+        if page not in merged:
+            merged.append(page)
+    return merged[:limit]
 
 
 class FormPostEngine(BaseEngine):
@@ -191,13 +241,13 @@ class FormPostEngine(BaseEngine):
         # misses the form page itself (live telemetry: pages=6 / findings=0 in
         # 3s because Comments.aspx was never in it).
         try:
-            _home = await _fetch_page(target, session)
-            if _home and _home[0] == 200:
-                _disc = _discover_form_pages(_home[1] or "", target)
-                # 2026-11-17: DISCOVERED form pages go FIRST -- they are the
-                # actual POST sinks; crawled endpoints are background noise
-                # (telemetry: capping after append still dropped ?id=3).
-                pages = list(dict.fromkeys(list(_disc) + list(pages)))[: self.max_pages]
+            # 2026-11-17: root + one hop. DISCOVERED pages go FIRST -- they are the
+            # actual POST sinks; crawled endpoints are background noise. The hop is
+            # what makes discovery stable: without it a run that never crawled
+            # Comments.aspx silently scored 0 findings on a reproducible stored XSS.
+            _harvested = await _harvest_form_pages(target, pages, session,
+                                                   limit=self.max_pages)
+            pages = list(dict.fromkeys(list(_harvested) + list(pages)))[: self.max_pages]
         except Exception:  # noqa: BLE001 - discovery is an enhancement only
             pass
 
@@ -523,13 +573,13 @@ class FormStoredXSSEngine(BaseEngine):
         if not pages:
             return findings
         try:
-            _home = await _fetch_page(target, session)
-            if _home and _home[0] == 200:
-                _disc = _discover_form_pages(_home[1] or "", target)
-                # 2026-11-17: DISCOVERED form pages go FIRST -- they are the
-                # actual POST sinks; crawled endpoints are background noise
-                # (telemetry: capping after append still dropped ?id=3).
-                pages = list(dict.fromkeys(list(_disc) + list(pages)))[: self.max_pages]
+            # 2026-11-17: root + one hop. DISCOVERED pages go FIRST -- they are the
+            # actual POST sinks; crawled endpoints are background noise. The hop is
+            # what makes discovery stable: without it a run that never crawled
+            # Comments.aspx silently scored 0 findings on a reproducible stored XSS.
+            _harvested = await _harvest_form_pages(target, pages, session,
+                                                   limit=self.max_pages)
+            pages = list(dict.fromkeys(list(_harvested) + list(pages)))[: self.max_pages]
         except Exception:  # noqa: BLE001 - discovery is an enhancement only
             pass
         deadline = kwargs.get("deadline")

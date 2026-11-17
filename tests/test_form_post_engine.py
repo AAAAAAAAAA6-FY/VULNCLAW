@@ -240,3 +240,44 @@ async def test_weak_findings_dedupe_across_pages(monkeypatch):
     assert f["also_seen_on"] == 1, f
     assert f["url"].endswith("/a.aspx"), "首次命中页必须保留为 url"
     assert "also_seen_on=1" in f["evidence"], f["evidence"]
+
+@pytest.mark.asyncio
+async def test_harvester_finds_sink_the_crawl_missed(monkeypatch):
+    """The pooled crawl routinely misses the POST sink; one hop must recover it.
+
+    Live 2026-11-17: a run whose page pool held only the site shell scored 0
+    findings on a stored XSS that reproduces by hand (Comments.aspx never made it
+    into the pool). Discovery is only worth anything if it survives that.
+    """
+    import vulnclaw.engines.form_post_engines as fpe
+
+    pages = {
+        "http://t.local": '<a href="/about.aspx">a</a><a href="/login.aspx">l</a>',
+        "http://t.local/about.aspx": '<a href="/Comments.aspx?id=0">c</a>',
+        "http://t.local/login.aspx": '<a href="/Signup.aspx">s</a>',
+    }
+
+    async def _fake_fetch(page, session=None, timeout=6, attempts=3):
+        body = pages.get(page)
+        return (200, body) if body else (404, "")
+
+    monkeypatch.setattr(fpe, "_fetch_page", _fake_fetch)
+    pool = ["http://t.local", "http://t.local/about.aspx", "http://t.local/login.aspx"]
+    out = await fpe._harvest_form_pages("http://t.local", pool, None, limit=8)
+
+    assert "http://t.local/Comments.aspx?id=0" in out, out
+    assert "http://t.local/login.aspx" in out, "known pages must never be dropped"
+
+
+@pytest.mark.asyncio
+async def test_harvester_is_bounded_and_fail_closed(monkeypatch):
+    """Unreachable pages must not abort discovery nor blow past the cap."""
+    import vulnclaw.engines.form_post_engines as fpe
+
+    async def _boom(page, session=None, timeout=6, attempts=3):
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(fpe, "_fetch_page", _boom)
+    pool = ["http://t.local", "http://t.local/about.aspx"]
+    out = await fpe._harvest_form_pages("http://t.local", pool, None, limit=4)
+    assert out == pool, out
