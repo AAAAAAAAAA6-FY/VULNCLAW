@@ -54,6 +54,31 @@ id 自描述：`coder:<framework>[:<model>]` / `model:<name>` / `model:proxy:<ag
 - 合并规则：verdict 取多数；claims 只在 `DEEP_DIVE_PANEL_AGREE`（默认 2）个模型一致时保留，并标 `claim=True, support=N`；next_steps 取并集去重；有分歧时 `panel.disagreement=true`（分歧本身是升级信号——这正是 coder 能定的事）。
 - 成本：k × 单发（$0.01-0.03）≈ **$0.06/次**，仍然是 coder 的 1/10。
 
+
+## 2.6 用中转站给 coder 供模型（实测 2026-11-18）
+
+一个中转站（base + key）可以给所有 coder 供模型，平台按框架映射成各自的变量：
+
+| coder | 注入的变量 | 实测结果 |
+|---|---|---|
+| `claude-code` | `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` | 协议层通过（收到供应商 403），只差**余额** |
+| `codex` | `OPENAI_BASE_URL` / `OPENAI_API_KEY` | 需要该中转提供 OpenAI 兼容端点；官方 api.openai.com 另有 TLS 证书拦截 |
+| `dsh` | `DEEPSEEK_API_KEY` / `DEEPSEEK_BASE_URL` | 协议层通过，返回 `AUTH: no access to model deepseek-v4-flash`（模型权限问题） |
+
+配置一次即可：
+
+```bash
+DEEP_DIVE_RELAY_BASE=https://relay.example/v1
+DEEP_DIVE_RELAY_KEY=sk-xxxx
+# claude 走 Anthropic 协议时，base 通常不带 /v1：
+DEEP_DIVE_RELAY_ANTHROPIC_BASE=https://relay.example
+```
+
+显式给某个 coder 的 `env` 永远优先于中转映射；密钥不会出现在 `describe_coders()` 或日志里（有测试钉住）。
+
+**dsh 的额外修复**：npm 的 `dsh.CMD` 会在 `DSH_HOME` 里建 symlink 完成 bootstrap，沙箱子进程会 EPERM。现在优先用
+`node <npm>/node_modules/@deepseek-ai/dsh/lib/bin.js --profile headless <task>`，绕开这一步；找不到入口才回落到 shim。
+
 ## 3. 接口（MCP 工具）
 
 | 工具 | 用途 |

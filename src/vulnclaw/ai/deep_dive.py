@@ -229,11 +229,38 @@ class DeepDiveBackend:
 #   claude -> "claude -p": print mode, reads the prompt from stdin when none is
 #             given, so no {prompt} placeholder (keeps big briefs out of argv).
 #   codex  -> "codex exec --json": non-interactive, reads stdin when piped, -m for model.
+def _dsh_entry() -> str:
+    """Absolute path of dsh's JS entry, or "".
+
+    The npm shim (dsh.CMD) bootstraps by creating a symlink inside DSH_HOME, which
+    a sandboxed child cannot do (EPERM: symlink @deepseek-ai/dsh -> ...). Running
+    the package entry with node skips that step entirely (verified 2026-11-18).
+    """
+    import glob
+    candidates = []
+    env_entry = os.environ.get("DSH_ENTRY", "").strip()
+    if env_entry:
+        candidates.append(env_entry)
+    appdata = os.environ.get("APPDATA", "")
+    if appdata:
+        candidates.append(os.path.join(appdata, "npm", "node_modules",
+                                       "@deepseek-ai", "dsh", "lib", "bin.js"))
+    candidates.extend(glob.glob(os.path.join(
+        os.path.expanduser("~"), ".npm-global", "lib", "node_modules",
+        "@deepseek-ai", "dsh", "lib", "bin.js")))
+    for path in candidates:
+        if path and os.path.exists(path):
+            return path
+    return ""
+
+
 CODER_PRESETS: Dict[str, Dict[str, Any]] = {
     "claude-code": {"binary": "claude", "args": ["-p", "--output-format", "json"],
                     "model_flag": "--model"},
     "codex": {"binary": "codex", "args": ["exec", "--json"], "model_flag": "-m"},
-    "dsh": {"binary": "dsh", "args": ["--profile", "headless", "{prompt}"],
+    # dsh: prefer the package entry via node (no symlink bootstrap => no EPERM).
+    # Falls back to the npm shim only when the entry cannot be located.
+    "dsh": {"binary": "node", "args": ["--profile", "headless", "{prompt}"],
             "model_flag": ""},
 }
 
@@ -262,8 +289,17 @@ class CoderBackend(DeepDiveBackend):
         self.framework = str(framework or "").strip()
         self.model = str(model or "").strip()
         preset = CODER_PRESETS.get(self.framework, {})
+        explicit_args = args is not None
         self.binary = str(binary or preset.get("binary") or self.framework)
-        self.args = list(args or preset.get("args") or ["{prompt}"])
+        self.args = list(args if explicit_args else (preset.get("args") or ["{prompt}"]))
+        if self.framework == "dsh" and not explicit_args:
+            entry = _dsh_entry()
+            if entry:
+                # node <entry> --profile headless <task>
+                self.args = [entry] + self.args
+            else:
+                self.binary = "dsh"
+                self.args = ["--profile", "headless", "{prompt}"]
         self.model_flag = str(preset.get("model_flag") or "--model")
         self.timeout = int(timeout or 300)
         self.id = "coder:%s%s" % (self.framework, (":" + self.model) if self.model else "")
@@ -307,6 +343,22 @@ class CoderBackend(DeepDiveBackend):
             except Exception:  # noqa: BLE001 - a missing dir is reported by the CLI itself
                 pass
         env.update(self.env_extra)
+        # Relay shortcut: one base+key powers every coder. An explicit per-coder
+        # env always wins over the relay mapping.
+        base = str(settings.deep_dive_relay_base or "").strip()
+        key = str(settings.deep_dive_relay_key or "").strip()
+        anthropic_base = str(settings.deep_dive_relay_anthropic_base or "").strip() or base
+        if base and key:
+            if self.framework == "claude-code":
+                env.setdefault("ANTHROPIC_BASE_URL", anthropic_base)
+                env.setdefault("ANTHROPIC_AUTH_TOKEN", key)
+            elif self.framework == "codex":
+                env.setdefault("OPENAI_BASE_URL",
+                               base if base.rstrip("/").endswith("/v1") else base.rstrip("/") + "/v1")
+                env.setdefault("OPENAI_API_KEY", key)
+            elif self.framework == "dsh":
+                env.setdefault("DEEPSEEK_API_KEY", key)
+                env.setdefault("DEEPSEEK_BASE_URL", base)
         return env
 
     async def run(self, target: str, context: Dict[str, Any],

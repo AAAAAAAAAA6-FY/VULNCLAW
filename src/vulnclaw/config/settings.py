@@ -192,6 +192,12 @@ class Settings(BaseSettings):
     deep_dive_panel_models: Annotated[List[str], NoDecode] = Field(
         default_factory=list, alias="DEEP_DIVE_PANEL_MODELS")
     deep_dive_panel_agree: int = Field(2, alias="DEEP_DIVE_PANEL_AGREE")
+    # One relay (cheap reseller) can power every coder: the base URL + key are
+    # mapped per framework (Anthropic for claude-code, OpenAI-compatible for codex,
+    # DeepSeek route for dsh). Secrets are never logged or echoed in descriptors.
+    deep_dive_relay_base: str = Field("", alias="DEEP_DIVE_RELAY_BASE")
+    deep_dive_relay_key: str = Field("", alias="DEEP_DIVE_RELAY_KEY")
+    deep_dive_relay_anthropic_base: str = Field("", alias="DEEP_DIVE_RELAY_ANTHROPIC_BASE")
     # Hard budget gates: they are enforced in code, not by operator discipline.
     deep_dive_max_turns: int = Field(20, alias="DEEP_DIVE_MAX_TURNS")
     deep_dive_max_usd: float = Field(1.5, alias="DEEP_DIVE_MAX_USD")

@@ -352,3 +352,45 @@ def test_coders_get_isolated_homes(ledger):
     assert "TMPDIR" in env and "TEMP" in env
     assert "CODEX_HOME" in dd.CoderBackend("codex")._env()
     assert "DSH_HOME" in dd.CoderBackend("dsh")._env()
+
+def test_one_relay_powers_every_coder(ledger, monkeypatch):
+    """A cheap relay should be configurable once and reach claude/codex/dsh."""
+    monkeypatch.setattr(settings, "deep_dive_relay_base", "https://relay.example/v1", raising=False)
+    monkeypatch.setattr(settings, "deep_dive_relay_key", "sk-test-relay", raising=False)
+    monkeypatch.setattr(settings, "deep_dive_relay_anthropic_base", "https://relay.example", raising=False)
+
+    claude = dd.CoderBackend("claude-code")._env()
+    assert claude["ANTHROPIC_BASE_URL"] == "https://relay.example"
+    assert claude["ANTHROPIC_AUTH_TOKEN"] == "sk-test-relay"
+
+    codex = dd.CoderBackend("codex")._env()
+    assert codex["OPENAI_BASE_URL"].endswith("/v1")
+    assert codex["OPENAI_API_KEY"] == "sk-test-relay"
+
+    dsh = dd.CoderBackend("dsh")._env()
+    assert dsh["DEEPSEEK_API_KEY"] == "sk-test-relay"
+
+
+def test_explicit_env_beats_the_relay(ledger, monkeypatch):
+    monkeypatch.setattr(settings, "deep_dive_relay_base", "https://relay.example/v1", raising=False)
+    monkeypatch.setattr(settings, "deep_dive_relay_key", "relay-key", raising=False)
+    backend = dd.CoderBackend("claude-code", env={"ANTHROPIC_AUTH_TOKEN": "explicit-key"})
+    assert backend._env()["ANTHROPIC_AUTH_TOKEN"] == "explicit-key"
+
+
+def test_descriptors_never_leak_the_secret(ledger, monkeypatch):
+    monkeypatch.setattr(settings, "deep_dive_relay_base", "https://relay.example/v1", raising=False)
+    monkeypatch.setattr(settings, "deep_dive_relay_key", "sk-super-secret", raising=False)
+    blob = json.dumps(dd.describe_coders(), ensure_ascii=False)
+    assert "sk-super-secret" not in blob
+
+def test_dsh_prefers_the_node_entry(ledger, monkeypatch):
+    """npm shim needs a symlink the sandbox forbids; the package entry does not."""
+    monkeypatch.setattr(dd, "_dsh_entry", lambda: "C:/pkg/@deepseek-ai/dsh/lib/bin.js")
+    cmd = dd.CoderBackend("dsh").command_line()
+    assert "lib/bin.js" in cmd or "lib\\bin.js" in cmd, cmd
+    assert "--profile headless" in cmd or "--profile" in cmd, cmd
+
+    monkeypatch.setattr(dd, "_dsh_entry", lambda: "")
+    fallback = dd.CoderBackend("dsh").command_line()
+    assert fallback.split()[0].lower().endswith("dsh") or "dsh" in fallback
