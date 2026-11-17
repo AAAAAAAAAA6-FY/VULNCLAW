@@ -332,6 +332,23 @@ class CoderBackend(DeepDiveBackend):
         # the router can try the next coder instead of accepting an error blob.
         if isinstance(report, dict) and report.get("is_error"):
             raise RuntimeError("coder is_error: %s" % str(report.get("result") or "")[:200])
+        if isinstance(report, dict):
+            # Claude Code reports the REAL charge (total_cost_usd). Prefer it over
+            # our per-turn estimate so the ledger reflects the invoice, not a guess.
+            for key in ("total_cost_usd", "cost_usd"):
+                if report.get(key) not in (None, ""):
+                    try:
+                        report["usd"] = float(report[key])
+                    except (TypeError, ValueError):
+                        pass
+                    break
+            usage = report.get("usage")
+            if isinstance(usage, dict):
+                report.setdefault("tokens", {
+                    "input": usage.get("input_tokens"),
+                    "output": usage.get("output_tokens"),
+                    "cache_read": usage.get("cache_read_input_tokens"),
+                })
         return report if isinstance(report, dict) else {"vulnerabilities": report or []}
 
 
