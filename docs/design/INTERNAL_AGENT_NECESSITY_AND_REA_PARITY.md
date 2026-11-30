@@ -19,7 +19,7 @@
 
 ```
 确定性底座（不可交给 agent）
-  ├─ 预算 / deadline / 重试上限 / 熔断状态     src/vulnclaw/ai/v100/orchestrator.py:2421 _run_phase_timeboxed
+  ├─ 预算 / deadline / 重试上限 / 熔断状态     src/vulnclaw/ai/orchestration/orchestrator.py:2421 _run_phase_timeboxed
   ├─ 危险操作放行                             src/vulnclaw/core/danger_guard.py:382 require_approval
   ├─ 工具治理网（完整性抽检 / 健康记录 / 审计） src/vulnclaw/core/tool_registry.py:1028 run_tool
   └─ 证据判定与 finding 落库                    src/vulnclaw/core/adaptive_actions.py:313 validate_proposal
@@ -62,12 +62,12 @@ agent 提议层（有界、可关、可降级）
 
 | # | 形态 | 实现位置 | 触发点 | 失败时的降级方式 | 已知失败模式 |
 |---|---|---|---|---|---|
-| 1 | LLM 单次调用（引擎重排） | `src/vulnclaw/ai/v100/phases/phases_executor.py:103` `async def _ai_reshuffle_engines(self, processed: int) -> None` | `phases_executor.py:860-864`（每 N 个任务触发） | `:147` `asyncio.wait_for(client.ask(..., timeout=5.0), timeout=5.0)` 超时即放弃；`:169` `logger.debug("suppressed exception (ai reshuffle)")` 静默吞异常 | 静默空转：异常被吞后调用方无法区分「LLM 说不停这些引擎」与「LLM 没调通」；提示词注册于 `src/vulnclaw/ai/prompt_registry.py:1906`、`:1946` |
-| 2 | 多步 ReAct（角色化单 Agent） | `src/vulnclaw/ai/dispatcher.py:214` `class ReActAgent` | `src/vulnclaw/ai/v100/phases/phases_executor.py:2165` `_run_multi_agent_dive()` → `:2195-2199` 造 `ReActAgent(role="analysis"/"verify")` | `:2204-2217` 竞争模式 `asyncio.wait(FIRST_COMPLETED, timeout=per_budget)` 后 cancel 落败者并 `await asyncio.gather(*pending, return_exceptions=True)` 回收孤儿协程（注释记录「真扫实证 D1.1 报的 217 个孤儿协程」）；`:2234-2239` 超时/异常各自记日志不中断 | 工具循环被 `src/vulnclaw/ai/tools.py:855-862` 的 `max_steps` 硬上限收口（`:987` `for step in range(self.max_steps)`，`:1003` `stopped_reason="max_steps"`），但 `src/vulnclaw/ai/tools.py:878` 显示 `react_tool_loop` 默认关闭（`src/vulnclaw/config/settings.py:385`） |
-| 3 | 派生 sub-agent（Coordinator 树） | `src/vulnclaw/ai/dispatcher.py:2342` `class AgentCoordinator`，`:2364` `async def spawn(self, role: str, parent_addr: str = "root", focus: str = None) -> AgentNode` | `phases_executor.py:2501` `recon_node = await self.spawn("recon","root")`（orchestrator 的 `agent_coordinator` 阶段） | `src/vulnclaw/ai/dispatcher.py:2391` 注释原文：「任何异常都被吞掉——记忆是增强项，不是必需项」 | **上下文参数在签名里就丢了**：`spawn()` 形参只有 `role` / `parent_addr` / `focus`，没有 `max_paths` / 预算等；而 `src/vulnclaw/ai/v100/phases/phases_taskgen.py:1513` 给 info_leak 子域任务设 `_sd_task["max_paths"] = 40`、`src/vulnclaw/config/settings.py:372` `max_paths: int = Field(600, alias="MAX_PATHS")` ⇒ 派生 agent 拿不到父任务上下文 |
-| 4 | 编排层多 Agent 深挖（竞争/串行） | `src/vulnclaw/ai/v100/phases/phases_executor.py:2165` `_run_multi_agent_dive`；`src/vulnclaw/ai/v100/orchestrator.py:2332` `_run_react_gated_deep_dive()` | `orchestrator.py:2384-2394` 固定 9 阶段 `recon → taskgen → scan → chain_router → react_deep_dive → agent_coordinator → extras → verify → report` | `orchestrator.py:2351-2355`：`guard.require_approval("react_dive_probe", ...)` 未放行时「降级为本地确定性兜底（扫描继续，不启用 LLM 深挖）」；`orchestrator.py:2358-2377` `_deep_dive_danger_allowed()` 异常按 deny | 阶段级超时：`orchestrator.py:2421` `_run_phase_timeboxed` → `:2434` `asyncio.wait_for(coro, timeout=float(budget))` → `:2435-2445` 超时写 `_phase_timeouts_hit` 并记 `_pending_review_add(kind="gap", reason="phase_timeout")`，但该阶段产出被截断且不落报告 |
-| 5 | 冲突消解（确定性裁决雏形） | `src/vulnclaw/ai/v100/phases/phases_executor.py:2243` `def _resolve_agent_conflicts(self, findings)` | `phases_executor.py:2232` 合并后调用 | 取最高分者去重，不阻断流程 | **评分把「证据长度」当「证据强度」**：`:2246` docstring 原文「证据强度 = severity 权重 × 100 + 证据文本长度（上限 300）/10 + payload(20) + AI 判定(10)」，`:2248-2249` `sev_weight = critical4/high3/medium2/low1/info0` ⇒ 长错误页会压过短而有效的回显；AI 判定还能给自己 +10 |
-| 6 | bandit（自适应优先级，非 LLM） | `src/vulnclaw/ai/v100/bandit.py:87` `class ContextualBandit`，`:136` `def adjust(self, base: int, key: str) -> int`，`:161` `def record(self, key, hit)`，`:173` `def _write_feed`（JSONL） | `src/vulnclaw/ai/v100/smart_queue.py:18` import，`:127` `__init__(self, max_size: int = 10000, bandit: ContextualBandit | None = None)`，`:249` `_final_priority = self._bandit.adjust(priority, _bk)`；构造点 `src/vulnclaw/ai/v100/orchestrator.py:2698-2699`、`:2705` `SmartTaskQueue(max_size=2000, bandit=self._bandit)` | `:245` 判空、`:251` 异常时退回原始优先级（`logger.debug`） | **反馈回路从未闭合**（见 §2.2 实测） |
+| 1 | LLM 单次调用（引擎重排） | `src/vulnclaw/ai/orchestration/phases/phases_executor.py:103` `async def _ai_reshuffle_engines(self, processed: int) -> None` | `phases_executor.py:860-864`（每 N 个任务触发） | `:147` `asyncio.wait_for(client.ask(..., timeout=5.0), timeout=5.0)` 超时即放弃；`:169` `logger.debug("suppressed exception (ai reshuffle)")` 静默吞异常 | 静默空转：异常被吞后调用方无法区分「LLM 说不停这些引擎」与「LLM 没调通」；提示词注册于 `src/vulnclaw/ai/prompt_registry.py:1906`、`:1946` |
+| 2 | 多步 ReAct（角色化单 Agent） | `src/vulnclaw/ai/dispatcher.py:214` `class ReActAgent` | `src/vulnclaw/ai/orchestration/phases/phases_executor.py:2165` `_run_multi_agent_dive()` → `:2195-2199` 造 `ReActAgent(role="analysis"/"verify")` | `:2204-2217` 竞争模式 `asyncio.wait(FIRST_COMPLETED, timeout=per_budget)` 后 cancel 落败者并 `await asyncio.gather(*pending, return_exceptions=True)` 回收孤儿协程（注释记录「真扫实证 D1.1 报的 217 个孤儿协程」）；`:2234-2239` 超时/异常各自记日志不中断 | 工具循环被 `src/vulnclaw/ai/tools.py:855-862` 的 `max_steps` 硬上限收口（`:987` `for step in range(self.max_steps)`，`:1003` `stopped_reason="max_steps"`），但 `src/vulnclaw/ai/tools.py:878` 显示 `react_tool_loop` 默认关闭（`src/vulnclaw/config/settings.py:385`） |
+| 3 | 派生 sub-agent（Coordinator 树） | `src/vulnclaw/ai/dispatcher.py:2342` `class AgentCoordinator`，`:2364` `async def spawn(self, role: str, parent_addr: str = "root", focus: str = None) -> AgentNode` | `phases_executor.py:2501` `recon_node = await self.spawn("recon","root")`（orchestrator 的 `agent_coordinator` 阶段） | `src/vulnclaw/ai/dispatcher.py:2391` 注释原文：「任何异常都被吞掉——记忆是增强项，不是必需项」 | **上下文参数在签名里就丢了**：`spawn()` 形参只有 `role` / `parent_addr` / `focus`，没有 `max_paths` / 预算等；而 `src/vulnclaw/ai/orchestration/phases/phases_taskgen.py:1513` 给 info_leak 子域任务设 `_sd_task["max_paths"] = 40`、`src/vulnclaw/config/settings.py:372` `max_paths: int = Field(600, alias="MAX_PATHS")` ⇒ 派生 agent 拿不到父任务上下文 |
+| 4 | 编排层多 Agent 深挖（竞争/串行） | `src/vulnclaw/ai/orchestration/phases/phases_executor.py:2165` `_run_multi_agent_dive`；`src/vulnclaw/ai/orchestration/orchestrator.py:2332` `_run_react_gated_deep_dive()` | `orchestrator.py:2384-2394` 固定 9 阶段 `recon → taskgen → scan → chain_router → react_deep_dive → agent_coordinator → extras → verify → report` | `orchestrator.py:2351-2355`：`guard.require_approval("react_dive_probe", ...)` 未放行时「降级为本地确定性兜底（扫描继续，不启用 LLM 深挖）」；`orchestrator.py:2358-2377` `_deep_dive_danger_allowed()` 异常按 deny | 阶段级超时：`orchestrator.py:2421` `_run_phase_timeboxed` → `:2434` `asyncio.wait_for(coro, timeout=float(budget))` → `:2435-2445` 超时写 `_phase_timeouts_hit` 并记 `_pending_review_add(kind="gap", reason="phase_timeout")`，但该阶段产出被截断且不落报告 |
+| 5 | 冲突消解（确定性裁决雏形） | `src/vulnclaw/ai/orchestration/phases/phases_executor.py:2243` `def _resolve_agent_conflicts(self, findings)` | `phases_executor.py:2232` 合并后调用 | 取最高分者去重，不阻断流程 | **评分把「证据长度」当「证据强度」**：`:2246` docstring 原文「证据强度 = severity 权重 × 100 + 证据文本长度（上限 300）/10 + payload(20) + AI 判定(10)」，`:2248-2249` `sev_weight = critical4/high3/medium2/low1/info0` ⇒ 长错误页会压过短而有效的回显；AI 判定还能给自己 +10 |
+| 6 | bandit（自适应优先级，非 LLM） | `src/vulnclaw/ai/orchestration/bandit.py:87` `class ContextualBandit`，`:136` `def adjust(self, base: int, key: str) -> int`，`:161` `def record(self, key, hit)`，`:173` `def _write_feed`（JSONL） | `src/vulnclaw/ai/orchestration/smart_queue.py:18` import，`:127` `__init__(self, max_size: int = 10000, bandit: ContextualBandit | None = None)`，`:249` `_final_priority = self._bandit.adjust(priority, _bk)`；构造点 `src/vulnclaw/ai/orchestration/orchestrator.py:2698-2699`、`:2705` `SmartTaskQueue(max_size=2000, bandit=self._bandit)` | `:245` 判空、`:251` 异常时退回原始优先级（`logger.debug`） | **反馈回路从未闭合**（见 §2.2 实测） |
 
 ### 2.2 自适应账本实测（本轮读取 `_runtime_cache/audit/action_outcomes.jsonl`）
 
@@ -83,16 +83,16 @@ ts 范围               = 2026-10-18T11:01:56 → 2026-10-22T14:11:54
 
 1. **零 hit。** 历史引用口径（records=357 / hits=0 / inconclusive=113 / not_executed=244）是更早快照；现盘更差，且 64% 的动作从未执行。
 2. **340 条 `resolve_prerequisite` 的预测字段全空。** `src/vulnclaw/core/adaptive_actions.py:237` 要求预测必须是可观测成功条件，空预测 ⇒ 记账只能记 `inconclusive`（对应 `:48-51` 的纪律）。
-3. **100% 是既有契约动作，不是 LLM 提案。** 记账路径 `src/vulnclaw/ai/v100/phases/phases_verify.py:1651-1658` 调 `validate_proposal(...)`，`:1665-1667` 注释原文「被拦的提案如实记 not_executed（闸拦下没有观测 ⇒ 不能算 miss）」，`:1668-1681` 硬拦则本轮不执行、软拦（scope/prerequisites）则回落既有保守验证。⇒ **「agent 自适应」这条线至今没跑过一次完整闭环**。
+3. **100% 是既有契约动作，不是 LLM 提案。** 记账路径 `src/vulnclaw/ai/orchestration/phases/phases_verify.py:1651-1658` 调 `validate_proposal(...)`，`:1665-1667` 注释原文「被拦的提案如实记 not_executed（闸拦下没有观测 ⇒ 不能算 miss）」，`:1668-1681` 硬拦则本轮不执行、软拦（scope/prerequisites）则回落既有保守验证。⇒ **「agent 自适应」这条线至今没跑过一次完整闭环**。
 
 ### 2.3 结构性缺陷（不是 bug，是设计缺口）
 
 | 缺口 | 证据 |
 |---|---|
 | **派生 agent 丢上下文参数** | `src/vulnclaw/ai/dispatcher.py:2364` `spawn(self, role, parent_addr="root", focus=None)` 无参数字段 |
-| **扫描 profile 被硬编码字典架空** | `src/vulnclaw/ai/v100/phases/phases_taskgen.py:1641` `engine_priority = {`（硬编码优先级字典）、`:1799` 过滤；`:1796-1799` `_prof_allow` |
+| **扫描 profile 被硬编码字典架空** | `src/vulnclaw/ai/orchestration/phases/phases_taskgen.py:1641` `engine_priority = {`（硬编码优先级字典）、`:1799` 过滤；`:1796-1799` `_prof_allow` |
 | **无残余未知台账**（REA 有、vulnclaw 没有） | 全库无 `record_unknown` / `verify_unknown_resolution` 对应物；最接近的是 `adaptive_actions.py:101` 的 `not_executed` 档，但它是「动作级」而非「未知项级」 |
-| **流式验证有 290 行死重复** | `src/vulnclaw/ai/v100/orchestrator_stream.py:19` `class StreamVerifyMixin`；`:22/:35/:60/:77/:114/:128/:158/:198/:251` 为其方法。但 `src/vulnclaw/ai/v100/orchestrator.py:198` 是 `class V100Orchestrator(FindingEvidenceMixin):`，导入段（`:8-31`）**没有** `from .orchestrator_stream import StreamVerifyMixin` ⇒ 生产实现已内联在 `orchestrator.py:1116` `_finding_verify_key` / `:1157` `_start_stream_verify` / `:1173` `_stop_stream_verify` / `:1209` `_stream_notify_pending` / `:1222` `_stream_verify_loop` / `:1290` `_stream_verify_batch` / `:1397` `_classify_finding_verdict`，mixin 未被接线 |
+| **流式验证有 290 行死重复** | `src/vulnclaw/ai/orchestration/orchestrator_stream.py:19` `class StreamVerifyMixin`；`:22/:35/:60/:77/:114/:128/:158/:198/:251` 为其方法。但 `src/vulnclaw/ai/orchestration/orchestrator.py:198` 是 `class V100Orchestrator(FindingEvidenceMixin):`，导入段（`:8-31`）**没有** `from .orchestrator_stream import StreamVerifyMixin` ⇒ 生产实现已内联在 `orchestrator.py:1116` `_finding_verify_key` / `:1157` `_start_stream_verify` / `:1173` `_stop_stream_verify` / `:1209` `_stream_notify_pending` / `:1222` `_stream_verify_loop` / `:1290` `_stream_verify_batch` / `:1397` `_classify_finding_verdict`，mixin 未被接线 |
 | **LLM 可用性判据过宽** | `src/vulnclaw/ai/core.py:408` `def is_ai_enabled() -> bool`，`:411` docstring 原文「判据只能问"模型池是否为空"」⇒ 所有 provider 熔断时它仍返回 True |
 ---
 
@@ -108,7 +108,7 @@ ts 范围               = 2026-10-18T11:01:56 → 2026-10-22T14:11:54
 
 | 事项 | 为什么模型有优势 | 失败可回收性 | 现有可复用件 |
 |---|---|---|---|
-| 从非结构化响应中判断「这条线索值不值得追」 | 需要语义相似 + 常识，规则难穷举 | 只读推断，无副作用 | `src/vulnclaw/ai/v100/phases/phases_verify.py:1122-1124` 已引用 astra 原文口径 |
+| 从非结构化响应中判断「这条线索值不值得追」 | 需要语义相似 + 常识，规则难穷举 | 只读推断，无副作用 | `src/vulnclaw/ai/orchestration/phases/phases_verify.py:1122-1124` 已引用 astra 原文口径 |
 | 决定「下一步该探测哪个端点 / 哪个参数」 | 需要结合页面语义选动作 | 只读 | 无现成件，需新建 |
 | 归纳「这个响应像不像某类漏洞的错位信息」 | 需要语言理解 | 只读 | 无现成件 |
 | 选择**已审核**的 payload 变体（从白名单里挑，不是自由生成） | 组合空间大，规则难覆盖 | 变体已在白名单且被约束 | `src/vulnclaw/engines/base.py:1555` `probe_param` 恒返回 True（fail-open，故意）⇒ 跳过它不改变判据 |
@@ -119,8 +119,8 @@ ts 范围               = 2026-10-18T11:01:56 → 2026-10-22T14:11:54
 
 | 事项 | 现状 | 依据 |
 |---|---|---|
-| 预算与 deadline 分配 | 已在确定性层 | `src/vulnclaw/ai/v100/orchestrator.py:2421` `_run_phase_timeboxed` |
-| 重试次数与退避 | 确定性层 | `src/vulnclaw/ai/v100/orchestrator.py:2434` `asyncio.wait_for(coro, timeout=float(budget))` |
+| 预算与 deadline 分配 | 已在确定性层 | `src/vulnclaw/ai/orchestration/orchestrator.py:2421` `_run_phase_timeboxed` |
+| 重试次数与退避 | 确定性层 | `src/vulnclaw/ai/orchestration/orchestrator.py:2434` `asyncio.wait_for(coro, timeout=float(budget))` |
 | 熔断判定与降级 | 确定性层 | `src/vulnclaw/ai/core.py:164` `TokenBudget.consume`、`:209` `is_degraded`、`:539` `_breaker_group`、`:769-775` 熔断跳过 |
 | 危险操作放行 | 确定性层 | `src/vulnclaw/core/danger_guard.py:382` `require_approval`、`:192` `DANGEROUS_TOOL_PARAMS` |
 | 工具可用性判定 | 确定性层 | `src/vulnclaw/core/tool_registry.py:533` `tool_available`、`:490` `resolve_tool_path` |
@@ -173,7 +173,7 @@ ts 范围               = 2026-10-18T11:01:56 → 2026-10-22T14:11:54
 | # | 规则 | 判定依据 | 失败处置 |
 |---|---|---|---|
 | G1 | 动作类型 / schema / 版本合法 | 严格类型校验，拒绝未知字段 | `blocked_by="schema_invalid"` |
-| G2 | 目标在授权范围内（不可 override） | 授权范围 ≠ 固定 endpoint 集；`src/vulnclaw/ai/v100/phases/phases_verify.py:1239` `_adaptive_target_in_scope` 是现成参考 | `blocked_by="scope_not_verified"`（对应 `src/vulnclaw/core/adaptive_actions.py:359-362` 的 `scope_not_verified`） |
+| G2 | 目标在授权范围内（不可 override） | 授权范围 ≠ 固定 endpoint 集；`src/vulnclaw/ai/orchestration/phases/phases_verify.py:1239` `_adaptive_target_in_scope` 是现成参考 | `blocked_by="scope_not_verified"`（对应 `src/vulnclaw/core/adaptive_actions.py:359-362` 的 `scope_not_verified`） |
 | G3 | 前置证据真实存在且未过期 | `adaptive_actions.py:365-371` 现成 `prerequisites_not_verified` | 拒 |
 | G4 | 副作用等级 ≤ profile 允许 | `adaptive_actions.py:104` `SIDE_EFFECT_LEVELS = ("read","write","destructive")`、`:108` `DESTRUCTIVE_SIDE_EFFECTS`、`:373-383` | 拒 |
 | G5 | 原子预留预算 + 剩余 deadline 充足 | `adaptive_actions.py:385-396`（`:115` `_COST_EPS` 处理相等放行） | 拒 |
@@ -185,11 +185,11 @@ G8 的现状缺口（OPUS 指出、本文确认）：`src/vulnclaw/core/adaptive
 
 #### 3.3.3 冲突怎么裁（**排序 ≠ 去重 ≠ 确认**，三件事分开）
 
-现有实现把三件事混在一个分数里：`src/vulnclaw/ai/v100/phases/phases_executor.py:2246` docstring 原文「证据强度 = severity 权重 × 100 + 证据文本长度（上限 300）/10 + payload(20) + AI 判定(10)」。GPT-6-astra 明确反对用这个分数裁决真实性或删除反证。
+现有实现把三件事混在一个分数里：`src/vulnclaw/ai/orchestration/phases/phases_executor.py:2246` docstring 原文「证据强度 = severity 权重 × 100 + 证据文本长度（上限 300）/10 + payload(20) + AI 判定(10)」。GPT-6-astra 明确反对用这个分数裁决真实性或删除反证。
 
 本文裁决：**拆成三个独立动作**。
 
-1. **排序（可排序）**：仅影响展示顺序与任务队列优先级，可以用分数（`src/vulnclaw/ai/v100/smart_queue.py:249` `_final_priority = self._bandit.adjust(priority, _bk)`）。
+1. **排序（可排序）**：仅影响展示顺序与任务队列优先级，可以用分数（`src/vulnclaw/ai/orchestration/smart_queue.py:249` `_final_priority = self._bandit.adjust(priority, _bk)`）。
 2. **去重（合并来源，不吞反证）**：同一 `(url, type, param)` 的多条 finding 合并为一条，但**保留全部来源证据**，冲突证据并列而不是丢弃。
 3. **确认（唯一裁决者＝验证器）**：只有「具体漏洞的最小证据规则」能决定 finding 成立；模型的高严重度描述、长错误页、`ai_verdict` 加分都不能单独确认。这条同时回应 GPT 的「确定性 ≠ 正确」异议（确定性裁决者也要对**规则**负责，规则可以被修，但不能由模型临场改写）。
 
@@ -240,7 +240,7 @@ skill 还明确：「Do not run diagnostics or setup before every investigation�
 | 失败代价 | 「分析不完整」 | 「FP 进基线、回归脚本失效」（项目以 `detect_regression` 检出率 80%+ / FP 0 为口径） | S3 从根本上不适合 vulnclaw |
 | 工具契约 | 描述自带 `effects` / `limitations` / `availability_code` / 证据形状 | `src/vulnclaw/core/data/tool_directory.yaml:13` `version: 1`，每个工具只有 `capability` / `ver` / `danger`（例：`:22` nuclei、`:38` ffuf、`:75` sqlmap） | **信息量差一个数量级**，可照抄补齐 |
 | 未知项台账 | 有（`record_unknown` / `verify_unknown_resolution`） | 无；最接近的 `src/vulnclaw/core/adaptive_actions.py:101` 的 `not_executed` 是动作级 | 可迁移范式，需新增执行侧 |
-| 调度权 | 模型选工具（skill 原文「Choose the first tool from the target the user supplied.」） | 程序选工具：`src/vulnclaw/engines/base.py:782` `check` / `:793` `scan` 固定接口，编排固定 9 阶段（`src/vulnclaw/ai/v100/orchestrator.py:2384-2394`） | 这是核心分歧点 |
+| 调度权 | 模型选工具（skill 原文「Choose the first tool from the target the user supplied.」） | 程序选工具：`src/vulnclaw/engines/base.py:782` `check` / `:793` `scan` 固定接口，编排固定 9 阶段（`src/vulnclaw/ai/orchestration/orchestrator.py:2384-2394`） | 这是核心分歧点 |
 | 治理网 | 工具签名自带声明 | `src/vulnclaw/core/tool_registry.py:1028` `run_tool` + `src/vulnclaw/core/tool_governance.py:325` `pre_run` / `:337` `post_run` / `:346` `resolve_capability` / `:367` `sandbox_status` | vulnclaw 的**执行治理比 REA 强**，缺的是**给模型读的契约** |
 
 **关于「REA 全是静态本地分析」的不准确说法**：GPT 指出该说法不成立——REA 也含浏览器 / Frida / GDB 动态能力。本文采纳此修正，但仍主张活目标与本地制品在**可重试性、副作用可撤回性、状态漂移**三点上根本不同，结论不变。
@@ -354,7 +354,7 @@ GPT 提出的模型采纳（与 OPUS 的 `execution_outcome` 并存，不是替�
 
 ### 5.1 方案定义
 
-- **S1（现状 + 修好底座）**：固定 9 阶段确定性流水线（`src/vulnclaw/ai/v100/orchestrator.py:2384-2394`），修超时可终止、结果增量落盘、覆盖率可分母；LLM 只在既有位置做单次辅助。
+- **S1（现状 + 修好底座）**：固定 9 阶段确定性流水线（`src/vulnclaw/ai/orchestration/orchestrator.py:2384-2394`），修超时可终止、结果增量落盘、覆盖率可分母；LLM 只在既有位置做单次辅助。
 - **S2（受限 agent 提议层，本文推荐）**：S1 之上加一层有界 agent：产出结构化提案 → 确定性门卫 → 确定性执行器 → 独立验证器 → 账本。模型不碰执行权、预算、证据裁决。
 - **S3（全 agent 编排）**：模型主导大部分流程，只保留外部硬门卫。
 
@@ -364,7 +364,7 @@ GPT 提出的模型采纳（与 OPUS 的 `execution_outcome` 并存，不是替�
 
 | 维度 | S1 | S2 | S3 | 依据 |
 |---|---|---|---|---|
-| 检出率上限 | 中 | **中高** | 高（但不可验证） | S3 的上限来自模型自由度，但 `src/vulnclaw/ai/v100/phases/phases_executor.py:2246` 的弱评分裁决会吞掉证据 |
+| 检出率上限 | 中 | **中高** | 高（但不可验证） | S3 的上限来自模型自由度，但 `src/vulnclaw/ai/orchestration/phases/phases_executor.py:2246` 的弱评分裁决会吞掉证据 |
 | 误报风险 | **低** | 低—中 | **高** | S3 下模型自述可进 finding；且 FP 进基线会让回归口径失效 |
 | 可复现性 | **高** | 中—高（带随机性） | 低 | 模型调用非确定性；S2 用「提案 + 门卫 + 审计」收窄 |
 | 成本 | **最低** | 中（多模型调用 + 审计存储） | 高 | `src/vulnclaw/ai/core.py:124` 注释指出「`AI_COST_BUDGET_USD` 这个熔断旋钮与实际花费脱钩」 |
@@ -392,21 +392,21 @@ S2 的上线前置条件（缺一不可）：
 
 ### 前置 0（不是建议，是准入条件）：先修底座，不修不许上 S2
 
-依据：`src/vulnclaw/ai/v100/orchestrator.py:2434` `asyncio.wait_for(coro, timeout=float(budget))` 只能中断协程，不能保证同步阻塞与外部进程停止；阶段超时只写 `_phase_timeouts_hit` + `_pending_review_add`（`:2435-2445`），产出不落盘。历史事故：R23 的 `react_deep_dive` 卡死 3h57m 导致整轮作废且无报告落盘。
+依据：`src/vulnclaw/ai/orchestration/orchestrator.py:2434` `asyncio.wait_for(coro, timeout=float(budget))` 只能中断协程，不能保证同步阻塞与外部进程停止；阶段超时只写 `_phase_timeouts_hit` + `_pending_review_add`（`:2435-2445`），产出不落盘。历史事故：R23 的 `react_deep_dive` 卡死 3h57m 导致整轮作废且无报告落盘。
 
 | # | 事项 | 改哪些文件 | 工作量 | 风险 | 验证方法 |
 |---|---|---|---|---|---|
-| 1 | **统一 deadline 到「排队 + 执行 + 重试 + 子进程」全链**，并让每步用剩余时间 | `src/vulnclaw/ai/v100/orchestrator.py:2421` `_run_phase_timeboxed`；引擎侧已完成的预算收敛改造（`src/vulnclaw/engines/web_injection_engines.py` 的 `_resolve_deadline` / `_budget_remaining` / `_converge_timeout`） | 2-3 天 | 中：触碰所有引擎的 timeout 口径 | 注入一个「永不返回」的引擎，断言总时长 ≤ 预算 + 收尾余量，且报告落盘 |
-| 2 | **finding 与报告增量持久化**，异常退出后可从账本恢复部分报告 | `src/vulnclaw/ai/v100/phases/phases_executor.py`（落库路径）、`src/vulnclaw/ai/v100/phases/phases_verify.py:1651-1658`（记账路径） | 2 天 | 低 | 扫描中途 kill，断言已确认 finding 不丢、`not_executed` 不被记成 `miss` |
-| 3 | **修 `phases_taskgen.py:1641` 硬编码引擎优先级字典**，让 `scan_profile` 过滤真正成为最终任务集的约束 | `src/vulnclaw/ai/v100/phases/phases_taskgen.py:1641`、`:1796-1799` | 1-2 天 | 中：可能改变现有任务集与检出率基线 | 同 profile 两次运行产出任务集一致；`ai_mode=0` 下 profile 过滤仍生效 |
-| 4 | **修自适应反馈回路**：让提案能被真正执行并落出 `hit` | `src/vulnclaw/core/adaptive_actions.py:313` `validate_proposal`（补 G8 fail-closed）、`:826` `suggest_actions`；`src/vulnclaw/ai/v100/phases/phases_verify.py:1651-1658` | 3-5 天 | 中：会让历史上 64% 的 not_executed 变成真实执行，**目标侧请求量上升**，需同时上速率与请求上限 | 连续跑 3 轮，断言账本出现非空 `hit`；同时断言目标侧请求数不超上限 |
-| 5 | **补 LLM 熔断可观测性 + 显式降级状态**（见 §6.2） | `src/vulnclaw/ai/core.py:757` `breaker_skipped`、`:769-775` 熔断日志；`src/vulnclaw/ai/v100/orchestrator.py:2078` `_maybe_trip_ai_unavailable_breaker`、`:2076` `settings.ai_mode = 0` | 2 天 | 低 | 熔断后断言：agent 阶段标 `skipped_lm_unavailable`（不是 completed）、报告顶部显示降级、not_executed 分因计数 |
+| 1 | **统一 deadline 到「排队 + 执行 + 重试 + 子进程」全链**，并让每步用剩余时间 | `src/vulnclaw/ai/orchestration/orchestrator.py:2421` `_run_phase_timeboxed`；引擎侧已完成的预算收敛改造（`src/vulnclaw/engines/web_injection_engines.py` 的 `_resolve_deadline` / `_budget_remaining` / `_converge_timeout`） | 2-3 天 | 中：触碰所有引擎的 timeout 口径 | 注入一个「永不返回」的引擎，断言总时长 ≤ 预算 + 收尾余量，且报告落盘 |
+| 2 | **finding 与报告增量持久化**，异常退出后可从账本恢复部分报告 | `src/vulnclaw/ai/orchestration/phases/phases_executor.py`（落库路径）、`src/vulnclaw/ai/orchestration/phases/phases_verify.py:1651-1658`（记账路径） | 2 天 | 低 | 扫描中途 kill，断言已确认 finding 不丢、`not_executed` 不被记成 `miss` |
+| 3 | **修 `phases_taskgen.py:1641` 硬编码引擎优先级字典**，让 `scan_profile` 过滤真正成为最终任务集的约束 | `src/vulnclaw/ai/orchestration/phases/phases_taskgen.py:1641`、`:1796-1799` | 1-2 天 | 中：可能改变现有任务集与检出率基线 | 同 profile 两次运行产出任务集一致；`ai_mode=0` 下 profile 过滤仍生效（2026-12-01 更新：已落地——优先级字典已迁治目，`phases_taskgen.py:442-460` `_load_engine_priority_spec()` 从 `tool_directory.yaml` `engine_priority` 段读取（mtime+size 指纹缓存），`:463` 起 `_resolve_one_priority()` 等价求值；本行 :1641/:1796-1799 为撰写时快照行号。历史原文保留。） |
+| 4 | **修自适应反馈回路**：让提案能被真正执行并落出 `hit` | `src/vulnclaw/core/adaptive_actions.py:313` `validate_proposal`（补 G8 fail-closed）、`:826` `suggest_actions`；`src/vulnclaw/ai/orchestration/phases/phases_verify.py:1651-1658` | 3-5 天 | 中：会让历史上 64% 的 not_executed 变成真实执行，**目标侧请求量上升**，需同时上速率与请求上限 | 连续跑 3 轮，断言账本出现非空 `hit`；同时断言目标侧请求数不超上限 |
+| 5 | **补 LLM 熔断可观测性 + 显式降级状态**（见 §6.2） | `src/vulnclaw/ai/core.py:757` `breaker_skipped`、`:769-775` 熔断日志；`src/vulnclaw/ai/orchestration/orchestrator.py:2078` `_maybe_trip_ai_unavailable_breaker`、`:2076` `settings.ai_mode = 0` | 2 天 | 低 | 熔断后断言：agent 阶段标 `skipped_lm_unavailable`（不是 completed）、报告顶部显示降级、not_executed 分因计数 |
 
 ### 6.2 LLM 全程熔断时的退化方案（专项）
 
 **触发条件（两个都要覆盖）**：
 
-1. 显式 `ai_mode=0`（`src/vulnclaw/ai/v100/orchestrator.py:2076` `settings.ai_mode = 0`，`:2074` 日志「降级为纯引擎模式（ai_mode=0）」）；
+1. 显式 `ai_mode=0`（`src/vulnclaw/ai/orchestration/orchestrator.py:2076` `settings.ai_mode = 0`，`:2074` 日志「降级为纯引擎模式（ai_mode=0）」）；
 2. **运行中**所有 provider 熔断（`src/vulnclaw/ai/core.py:539` `_breaker_group`、`:757` `breaker_skipped`、`:769-775` 熔断跳过日志）。
 
 **为什么必须区分**：`src/vulnclaw/ai/core.py:408` `is_ai_enabled()` 的判据是「模型池是否为空」（`:411` docstring 原文「判据只能问"模型池是否为空"」），**不判断当前是否全部熔断** ⇒ 熔断期间 agent 框架仍会接任务、产空结果、烧完整 phase 预算。这正是 R23「3h57m 空转」的机制。
@@ -455,7 +455,7 @@ S2 的上线前置条件（缺一不可）：
 | 2 | 四道闸全过 ≠ 执行安全（scope/前置/成本若来自模型自述或执行时已变仍会错放行） | 接受。门卫扩到 G1-G8，并新增「许可二次核验」：门卫签发短期、绑定动作摘要的执行许可，执行器再核验实际参数与出站范围 | ✅ 采纳（§3.3.2、§4.3.5 失败模式 1） |
 | 3 | 「只读工具」不是稳定安全类别（GET 可改状态、爬虫可能触发退出/管理操作、模板可能跑脚本/浏览器/OOB；活目标不可回滚） | 接受。本文的「blast_radius」四级（read/probe/write/destructive）里，`read` 不等于无副作用；契约里 `limitations` 必含 `session_dependent` / `rate_limit_sensitive` / `waf_aware` | ✅ 采纳（§4.3.1） |
 | 4 | 运行安全依赖描述但存在静默降级（`sandbox_enabled=True` ≠ 有隔离；要求隔离而后端缺失应拒绝） | 接受。证据：`src/vulnclaw/core/tool_governance.py:367` `sandbox_status` 自述「sandbox_enabled 默认 True 但后端默认 local —— local 后端没有隔离（只是集中审计）」「docker 不可用时静默降级 local（只有一条 warning）」 | ✅ 采纳（列入 §6 第 5 项与 §4.3.6 的 `exit_status`） |
-| 5 | 「证据更强」裁决沿用不可靠评分（长错误页可能胜过短而有效的回显；模型也能生成高严重度描述） | 完全接受。§3.3.3 已把排序/去重/确认三件事拆开；`src/vulnclaw/ai/v100/phases/phases_executor.py:2246` 的分数降级为「仅用于排序」 | ✅ 采纳 |
+| 5 | 「证据更强」裁决沿用不可靠评分（长错误页可能胜过短而有效的回显；模型也能生成高严重度描述） | 完全接受。§3.3.3 已把排序/去重/确认三件事拆开；`src/vulnclaw/ai/orchestration/phases/phases_executor.py:2246` 的分数降级为「仅用于排序」 | ✅ 采纳 |
 | 6 | 固定 endpoint 集会阻断有价值的新发现（正确边界是授权范围与准入流程） | 接受。§4.3.2 中 katana 的契约加「外部链接处理 / 准入规则」，§3.3.2 G2 明确「授权范围 ≠ 固定 endpoint 集」，新端点先登记核验再探测 | ✅ 采纳 |
 | 7 | `ai_mode=0` 不是完整的运行中故障转移；`is_ai_enabled()` 只看模型池非空 | 完全接受。§6.2 把「配置是否启用 AI / 模型当前是否可用 / 本任务是否需要 AI」拆成三态，并加入口健康快检（只查 breaker 不调模型） | ✅ 采纳 |
 | 8 | 「agent 不可用就退 S1」仍可能依赖 LLM（需独立确定性执行路径；确认规则若依赖 AI，发现应保留为待复核） | 完全接受。§6.2 第 4 条（基础扫描/持久化/最低验证/报告有独立资源）+ §3.3.3 的 `candidate_finding` 分层 | ✅ 采纳 |
@@ -510,16 +510,16 @@ S2 的上线前置条件（缺一不可）：
 
 | 文件 | 引用到的关键位置 |
 |---|---|
-| `src/vulnclaw/ai/v100/orchestrator.py` | `:29` `:198` `:1116` `:1157` `:1173` `:1209` `:1222` `:1290` `:1397` `:2076` `:2078` `:2332` `:2358` `:2384-2394` `:2397` `:2421` `:2426` `:2434` `:2435-2445` `:2698-2699` `:2705` |
-| `src/vulnclaw/ai/v100/orchestrator_stream.py` | `:19` `:22` `:35` `:60` `:77` `:114` `:128` `:158` `:198` `:251`（290 行死重复） |
-| `src/vulnclaw/ai/v100/phases/phases_executor.py` | `:103` `:110` `:147` `:169` `:860-864` `:1640` `:1877` `:2165` `:2195-2199` `:2204-2217` `:2232` `:2234-2239` `:2243` `:2246` `:2248-2249` `:2261` |
-| `src/vulnclaw/ai/v100/phases/phases_verify.py` | `:1122-1124` `:1135` `:1239` `:1301` `:1566` `:1604` `:1636-1646` `:1651-1658` `:1665-1667` `:1668-1681` `:1692-1699` `:1701+` `:2658-2664` |
-| `src/vulnclaw/ai/v100/phases/phases_taskgen.py` | `:1513` `:1641` `:1796-1799` `:2753` |
+| `src/vulnclaw/ai/orchestration/orchestrator.py` | `:29` `:198` `:1116` `:1157` `:1173` `:1209` `:1222` `:1290` `:1397` `:2076` `:2078` `:2332` `:2358` `:2384-2394` `:2397` `:2421` `:2426` `:2434` `:2435-2445` `:2698-2699` `:2705` |
+| `src/vulnclaw/ai/orchestration/orchestrator_stream.py` | `:19` `:22` `:35` `:60` `:77` `:114` `:128` `:158` `:198` `:251`（290 行死重复） |
+| `src/vulnclaw/ai/orchestration/phases/phases_executor.py` | `:103` `:110` `:147` `:169` `:860-864` `:1640` `:1877` `:2165` `:2195-2199` `:2204-2217` `:2232` `:2234-2239` `:2243` `:2246` `:2248-2249` `:2261` |
+| `src/vulnclaw/ai/orchestration/phases/phases_verify.py` | `:1122-1124` `:1135` `:1239` `:1301` `:1566` `:1604` `:1636-1646` `:1651-1658` `:1665-1667` `:1668-1681` `:1692-1699` `:1701+` `:2658-2664` |
+| `src/vulnclaw/ai/orchestration/phases/phases_taskgen.py` | `:1513` `:1641` `:1796-1799` `:2753` |
 | `src/vulnclaw/core/adaptive_actions.py` | `:48-51` `:92-96` `:99-101` `:104` `:108` `:111` `:115` `:231` `:237` `:313` `:359-362` `:365-371` `:373-383` `:385-396` `:398-399` `:415` `:461` `:600` `:826` |
 | `src/vulnclaw/ai/core.py` | `:124` `:164` `:209` `:408` `:411` `:414-415` `:539` `:757` `:769-775` `:786-801` |
 | `src/vulnclaw/ai/dispatcher.py` | `:166` `:214` `:1321` `:1322-1326` `:2201` `:2342` `:2364` `:2391` |
-| `src/vulnclaw/ai/v100/bandit.py` | `:87` `:136` `:161` `:173` |
-| `src/vulnclaw/ai/v100/smart_queue.py` | `:18` `:127` `:245` `:249` |
+| `src/vulnclaw/ai/orchestration/bandit.py` | `:87` `:136` `:161` `:173` |
+| `src/vulnclaw/ai/orchestration/smart_queue.py` | `:18` `:127` `:245` `:249` |
 | `src/vulnclaw/ai/tools.py` | `:855-862` `:878` `:987` `:1003` |
 | `src/vulnclaw/ai/prompt_registry.py` | `:1906` `:1946` `:2030` |
 | `src/vulnclaw/core/tool_registry.py` | `:490` `:533` `:1028` `:1037-1041` `:1184-1205` |

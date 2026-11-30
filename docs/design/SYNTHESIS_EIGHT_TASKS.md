@@ -229,7 +229,7 @@ P1-2 的实验部分（ARM1c）结案。
 | P1-3 | ✅ 上一轮闭合 | KB 投毒影子注入器 |
 | P1-4 | ✅ **三项全部闭合（2026-10-26 补 B）** | **A**：`core/engine_reachability.py` 四态（unregistered/expected_disabled/execution_error/no_applicable_endpoint）+ `blocking_engines()` **只含 unregistered**（独立复算：喂四态 → 仅返回 unregistered 两个）；`tests/test_engine_reachability.py`。**C**：`core/idor_four_leg.py` 纯函数判定器（16 组合真值矩阵，仅 1 种可报）+ 10 类阴性对照 + 8 变异全捕获；`tests/test_idor_four_leg.py` 51 passed + `tests/test_idor_four_leg_wiring.py` 6 passed（含 Lead 修的两处 fail-open 缺口：不可报仍入库 / 无第二身份时 `return None` 直通）；第一个真实目标正例由本地带鉴权夹具补上（`tests/test_idor_four_leg_positive_fixture.py` 4 passed）。**B（本轮闭合）**：三态 `violated/held/inconclusive` 早已落地，**可信度分档此前是假的** —— `to_finding()` 里写死 `"confidence": "high"`，任何违反判定一律标 high，与证据强度无关。现改为 `grade_confidence()` 按 `Invariant.evidence_shape` 契约**实算**三档（high/medium/low：声明字段齐备度 + A/B 两腿是否都有 body），并把 `confidence_basis` / `confidence_evidence{satisfied,missing}` 写进 finding 供**独立复算**（刻意不用不可核对的小数）。`tests/test_business_invariant_confidence.py` **13 passed**；RED 对照实测：把 `_grade["level"]` 改回 `"high"` ⇒ 1 failed，报错原文即原病灶 |
 | P1-5 | ✅ **本轮闭合** | 173 → **41 行 / 19 文件**（其中 34 是 P1-5 自身产物，+9 来自并行代理新建的语义测试）；按性质三分类（A 真耦合 4 处 / B 回环语义 22 处 / C 注释实证 12 处）；`tests/test_no_new_lab_hardcode.py` 33 passed（逐文件 MANIFEST + 回环锚点逐字校验 + 历史实证原文校验）；**换基址冒烟 19 passed 1 skipped**（那个 skipped 正是参数化生效的证据） |
-| P1-6 ~ P1-9 | ✅ 上一轮闭合 | 超时删失聚合 / 原子预算 / 残差台账 / LLM 全熔断 |
+| P1-6 ~ P1-9 | ✅ 上一轮闭合 | 超时删失聚合 / 原子预算 / 残差台账 / LLM 全熔断（2026-12-01 更新：本行「LLM 全熔断」的 ✅ 口径过宽——P1-9 的八条退化中**第 1/6/8 条直到 2026-12-01 才落地**（llm8：入口健康快检 is_lm_healthy + HALF_OPEN 放行、skipped_lm_unavailable 第四因 + 阶段清单、regression_baseline_exclude 透传报告层，13 用例全绿，见 .codebuddy/memory 会话记录）。现行口径：**P1-9 部分落地 + 2026-12-01 本轮补全**。历史原文保留。） |
 | P1-10 | ✅ **本轮闭合** | `adaptive_actions.py` 8 字段契约 + **执行器真读契约**（实测：`max_calls_per_scan=2` 时第 3 次被拒 `max_calls_per_scan_exceeded:2/2`）；G8 fail-closed（同输入改前穿透 RuntimeError ⇒ 改后返回 `guard_internal_error`）；`tests/test_action_contract_eight_fields.py` 20 passed |
 | P2-1 ~ P2-2 | ✅ 上一轮闭合 | finding schema v2 / 双账制 |
 | P2-3 | ✅ **本轮闭合** | `_lib_slug_variants` 别名表（实测靶场真实文件：`pdf.min.js`/`chart.min.js`/`angular.min.js`/`knockout-3.4.0.min.js` 全部 200 ⇒ 生成态自足）；`tests/test_lib_slug_coverage.py` |
@@ -312,7 +312,7 @@ P3-1 达标靠的是**真实测量**（起了 90 个服务、真发请求、真�
 - **评审同源**：§3 M9 与 U9 说明 14 次「双模型评审」全部来自同一聚合端点 `https://e3s8.com/v1/chat/completions`，且至少发生 1 次产物覆盖事故（U10）⇒ 「两模型独立收敛」不构成独立第三方背书。
 - **时间错位**：`docs/records/PROJECT_RECORD.md:3` 最后整理 **2026-09-13**，7 份设计文档均为 **2026-10-22** ⇒ 项目级事实表（80/82/28 fixtures/1755 测试）比设计文档旧约 5 周，X1（引擎数量 91/97/80/82/76）无法在本文件内裁定。
 - **口径未统一**：项目缺一个「唯一权威口径定义文件」；在其出现之前，任何跨文档比较都须标注口径来源与日期。
-- **本文件未做的验证**：未执行 `pytest tests/ -q --tb=short -rfE`；未重跑任何审计脚本；未逐条核对源文档行号与当前代码是否一致（仅对 `src/vulnclaw/modules/recon.py:304`、`src/vulnclaw/core/coverage.py:203`、`src/vulnclaw/core/data/tool_directory.yaml:22`、`src/vulnclaw/core/adaptive_actions.py:101`、`src/vulnclaw/ai/v100/orchestrator.py:2441`、`src/vulnclaw/core/scan_profiles.py:156` 六处抽样核验，**六处全部一致**）。
+- **本文件未做的验证**：未执行 `pytest tests/ -q --tb=short -rfE`；未重跑任何审计脚本；未逐条核对源文档行号与当前代码是否一致（仅对 `src/vulnclaw/modules/recon.py:304`、`src/vulnclaw/core/coverage.py:203`、`src/vulnclaw/core/data/tool_directory.yaml:22`、`src/vulnclaw/core/adaptive_actions.py:101`、`src/vulnclaw/ai/orchestration/orchestrator.py:2441`、`src/vulnclaw/core/scan_profiles.py:156` 六处抽样核验，**六处全部一致**）。
 
 ## 5. 未覆盖 / 风险（8 项之外仍空白的领域）
 | # | 空白领域 | 依据（哪份文档自认未覆盖） |

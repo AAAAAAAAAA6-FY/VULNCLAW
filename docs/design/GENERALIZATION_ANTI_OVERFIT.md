@@ -1,7 +1,7 @@
 # 防过拟合专项审计：vulnclaw 通用化能力与靶场耦合度体检
 
 > 版本基准：vulnclaw v1.0.x（`src/vulnclaw`）｜生成日期：2026-10-22
-> 源码锚点：`scripts/local_lab.py`（真值表）、`src/vulnclaw/ai/v100/phases/phases_taskgen.py`（端点→引擎派发）、`src/vulnclaw/modules/recon.py`（候选端点生成）、`src/vulnclaw/core/vulnspec/builtin.py`（漏洞规格 oracle）
+> 源码锚点：`scripts/local_lab.py`（真值表）、`src/vulnclaw/ai/orchestration/phases/phases_taskgen.py`（端点→引擎派发）、`src/vulnclaw/modules/recon.py`（候选端点生成）、`src/vulnclaw/core/vulnspec/builtin.py`（漏洞规格 oracle）
 > 审计范围：**只读**。本轮未修改任何 `src/`、`tests/` 文件，未运行扫描，未启停靶场，未提交 git。
 
 ---
@@ -63,7 +63,7 @@ vulnclaw 把端点送到引擎面前有三条路，审计对每条路都做了�
 
 ### 2.1 路由层：`_NOPARAM_PATH_HINTS`（无参端点 → 引擎）
 
-`src/vulnclaw/ai/v100/phases/phases_taskgen.py:217-247`，共 **25** 条正则。
+`src/vulnclaw/ai/orchestration/phases/phases_taskgen.py:217-247`，共 **25** 条正则。
 
 - 对 72 条真值端点，命中 **31** 条，未命中 **41** 条。
 - 未命中的 41 条 = 20 条 SCA/清单形态 + `/shiro/app`（其余 21 条靠 `_PARAM_PATH_ENGINE_HINTS`）。
@@ -137,7 +137,7 @@ vulnclaw 把端点送到引擎面前有三条路，审计对每条路都做了�
 | 文件 | 数量 | 性质 |
 |---|---|---|
 | `modules/recon.py` | **46** | 候选生成：manifest basename 9 + `/static/` 版本化真值文件名 19 + 隐藏页表首 21 条 lab 路径 |
-| `ai/v100/phases/phases_taskgen.py` | **19** | hint 正则 8 + manifest basename 副本 10 + `secrets.js` 白名单 1 |
+| `ai/orchestration/phases/phases_taskgen.py` | **19** | hint 正则 8 + manifest basename 副本 10 + `secrets.js` 白名单 1 |
 | `core/vulnspec/builtin.py` | **10** | 7 条 spec 的 flow/logic/oob **oracle 端点锚点** |
 | `engines/dependency_manifest_engine.py` | 3 | `package-lock.json` / `gradle.lockfile` / `deps.json`（**生态通用文件名**） |
 | `engines/input_content_engines.py` | 3 | 敏感路径表 `/package-lock.json`、`/gradle.lockfile`、`/secrets.js` |

@@ -7,17 +7,17 @@
 > | 文件 | md5 | 行数 |
 > |---|---|---|
 > | `src/vulnclaw/ai/core.py` | `7298660d389a95c396a7d68304492c48` | 3205 |
-> | `src/vulnclaw/ai/v100/phases/phases_executor.py` | `c8f5268042706d7a1cddcab5af3f4944` | 3594 |
-> | `src/vulnclaw/ai/v100/phases/phases_verify.py` | `f96d41d8e7db518c1af9fde5c0660c16` | 3483 |
+> | `src/vulnclaw/ai/orchestration/phases/phases_executor.py` | `c8f5268042706d7a1cddcab5af3f4944` | 3594 |
+> | `src/vulnclaw/ai/orchestration/phases/phases_verify.py` | `f96d41d8e7db518c1af9fde5c0660c16` | 3483 |
 > | `src/vulnclaw/core/tool_registry.py` | `1c0aadabc48f1ae9490a3fcbe1cf7a28` | 1552 |
 > | `src/vulnclaw/core/task_ledger.py` | `b474722ad55da000f541dcb4e9198479` | 113 |
-> | `src/vulnclaw/ai/v100/orchestrator.py` | `d925c6d0feff7546f1af65317f3d537a` | 3204 |
+> | `src/vulnclaw/ai/orchestration/orchestrator.py` | `d925c6d0feff7546f1af65317f3d537a` | 3204 |
 
 ## 0. 已核实的缺口（本轮起点）
 
 | 核实项 | 命令 | 结果 |
 |---|---|---|
-| 熔断/降级无结构化状态 | `grep -n "circuit_open\|DEGRADED\|FAILED" src/vulnclaw/ai/core.py src/vulnclaw/ai/v100/phases/phases_executor.py` | **零命中**（退出码 0、无输出） |
+| 熔断/降级无结构化状态 | `grep -n "circuit_open\|DEGRADED\|FAILED" src/vulnclaw/ai/core.py src/vulnclaw/ai/orchestration/phases/phases_executor.py` | **零命中**（退出码 0、无输出） |
 | `verify_entered` 事件 | `grep -rn "verify_entered" .` | 仅 `task_ledger.py:14`（docstring）与 `scripts/ledger_reconcile.py:63`（KNOWN_EVENTS），**零 emit 点** |
 | rc==0 空输出判成功 | `tool_registry.py:1076-1088` | 默认判据仍是 `return (returncode == 0), ""`，**不看输出** |
 | 三态字段是否被消费 | `grep -n "outcome" src/vulnclaw/core/tool_registry.py` | 仅 `_raw_command`(:690-695) 与 `_run_passthrough`(:1195-1199) 写入；`_run_tool_impl`(:1470-1478) **不消费** |
@@ -105,7 +105,7 @@ _AI_CIRCUIT_OPEN_TOKEN = "AI_CIRCUIT_OPEN"  # P1-1：熔断跳过的稳定机器
             )
 ```
 
-#### A3. `src/vulnclaw/ai/v100/orchestrator.py:2380-2391` —— 熔断期的 `_ask_ai` 桩只抛裸 RuntimeError
+#### A3. `src/vulnclaw/ai/orchestration/orchestrator.py:2380-2391` —— 熔断期的 `_ask_ai` 桩只抛裸 RuntimeError
 
 当前代码：
 
@@ -138,7 +138,7 @@ _AI_CIRCUIT_OPEN_TOKEN = "AI_CIRCUIT_OPEN"  # P1-1：熔断跳过的稳定机器
 
 （`_AI_CIRCUIT_OPEN_TOKEN` 从 `vulnclaw.ai.core` 导入。）
 
-#### A4. `src/vulnclaw/ai/v100/phases/phases_verify.py:89-105` —— `_llm_degraded()` 只返回 bool
+#### A4. `src/vulnclaw/ai/orchestration/phases/phases_verify.py:89-105` —— `_llm_degraded()` 只返回 bool
 
 当前代码（:97-105）：
 
@@ -174,7 +174,7 @@ _AI_CIRCUIT_OPEN_TOKEN = "AI_CIRCUIT_OPEN"  # P1-1：熔断跳过的稳定机器
         return False
 ```
 
-#### A5. `src/vulnclaw/ai/v100/phases/phases_verify.py:2208-2220` —— `budget_fallback` 分支**零事件**
+#### A5. `src/vulnclaw/ai/orchestration/phases/phases_verify.py:2208-2220` —— `budget_fallback` 分支**零事件**
 
 当前代码：
 

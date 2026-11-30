@@ -6,6 +6,63 @@
 
 ---
 
+## 0-NEW. 2026-11-16 接力增量（最高优先级，先读本节）
+
+> 本节由 2026-11-16 会话写入，覆盖下文 §0–§N 的过时数字（例如 §0 的「全量基线 8575 passed / 工作树 60 条改动」以本节为准）。
+> **权威明细**：`.codebuddy/memory/2026-11-16.md`（当日日志，逐项带验收证据与开放项清单，即使下列 tmp 报告丢失也够用）。
+> 用户最终口径（转录 L32500）：「快速收尾汇报进度并且给下一次对话接力」。
+> 报告均在 `_runtime_cache/tmp/`（gitignore，不随交接包下载，须从当前盘面读）：`_relay_q1.md` `_relay_q2.md` `_relay_q3.md` `_relay_q4.md` `_relay_q5.md`（459 行，md/注释/提交十步执行计划）`_relay_deadpool.md` `_relay_sqli.md` `_score_rest.md`；日志 `_r2_main.log` `_r2_rest.log` `_r2_demo.log`、补丁后 `_r3_smoke.log`。
+
+### 必读顺序
+1. `AGENTS.md` 全文（记录位置 / 硬约束 / 机械化守卫）。
+2. `.codebuddy/memory/2026-11-16.md`（本轮全部结论）。
+3. 上列七份子代理报告（含 `_relay_q5.md`）+ `_score_rest.md`（要动手改对应模块时再读；q5 §5 是 md/注释/提交十步执行计划）。
+
+### 本轮已落地并验证（全部可复核）
+- 模型 400 / code 1211 根因：`src/vulnclaw/ai/core.py` `ModelRouter.get_models_for_task` 加部署池过滤 + `_get_global_models` 兜底改 `return []`；Patch C（`provider_balancer.py` 部署池唯一真相）+ Patch E（`core.py:1819` `recommend_primary_model` 走 `get_models_for_task`）。验收：运行时探针 VERDICT PASS；补丁后 smoke 日志 1211 = 0。
+- 框架状态令牌闸门：`phases_taskgen.py`（revision 64fae8d3…）`FRAMEWORK_STATE_PARAM_NAMES`@948 / `_is_framework_state_param`@954 / 全局池过滤@2622 / 四个消费点；`tests/test_param_mining_taskgen.py` 6 条守卫 + 变异打红还原 VERDICT PASS。
+- 反制/蜜罐消极区：`scanner.py` / `recon.py`，`tests/test_anti_scan_consumer_guards.py` 9 守卫全绿 + 三轮变异验证。
+- 全量回归红项：`target_anti_scan_baseline.py:197,:206` 去 `getattr` 兜底改显式属性 ⇒ `bash-023d17f51c00441b` exit 0 `[100%]` 无 FAILED/ERROR（16 文件）。
+- `tests/test_sp23_tier_router.py` 补 `class _F`；`cross_subdomain` 显式登记 `_known_unscheduled`。
+- **覆盖不全修复（03:0x）**：`deep_chimera` 补进 `PRIORITY_P1`（`src/vulnclaw/core/scan_profiles.py`）⇒ 各档位 allowlist 自动收编（档位以 `PROFILES` 为唯一事实源，本文不再手写枚举）；探针 `_runtime_cache/tmp/_coverage_probe.py` 复核 `registry=97 / standard=89`，`registry−standard` 剩 8 个全有显式出口（2 opt-in + 3 artifact + 3 declared-unscheduled）。守卫 `TestEveryRegisteredEngineHasProfileSlotOrExplicitExclusion`（tests/test_engine_priority_registration.py）钉死「注册引擎必须有档位槽位或显式排除」；`test_cost_model.py:182` 钉同步为 `==1`。
+
+### 五问清单结论（详见当日日志 §二）
+① 预算：per-host HTTP 2000 上限才是真拦截，503 任务 skipped，推理轨迹 0；② 工具：16 条能力链仅 2 条接线，账本只写不读；③ 跨域：广度宽、深水线运行时全 0，子域枚举被硬跳过（`ENABLE_SUBDOMAIN_ENUM=0`）；④ 变异：保留 `payload_mutator.py` 并接能力链，瓶颈是 8 请求/15 秒预算饥饿；⑤ 清理：`src/` 真实代码中文 `#` 注释 = 0（严格 67 行全是 docstring：63 条 `##` 标题 + 4 条 docstring 内单行 `#`，按 AGENTS.md:42 例外勿盲删）；根目录 md 5 / docs md 271；精确重复 2 组待 hash 比对合并；git staged 259 / untracked 2941 / rename 4 / fsck missing 13；commit 默认允许已写进 `AGENTS.md:39`，push 仍需明确要求。详见 `_relay_q5.md`。
+
+### 当前盘面（2026-11-16 02:12 收口复核）
+- rest `bash-eb21893ee8b749ff` completed 0（完整报告 + L2/L3/L4 打分）；demo `bash-5a28ed04f63f413b` completed 0（报告已打分）；**main `bash-e0fd364c960c428e` killed**（23:59 旧代码进程，2h 卡在 `queue=255 pending=256 drained=False`，144 条 1211 属历史噪音，停掉交下轮重跑）；**smoke `bash-0f607c526ff842c2` 验收后停止**（补丁后 1211 / 模型不存在 / API error 400 / qwen-plus 命中全 0，引擎正常派发）。
+- `ReadNews.aspx?id=` MSSQL 时间盲注真洞确证（WAITFOR DELAY 0:0:5 Δ=5757.6ms），布尔疑似未确证；旧日志 21 处 `识别数据库: MySQL` 为误判。
+- 01:50 归档机制把 3 份 20261116 JSON 移进 `_runtime_cache/reports/reports_archive.zip`（34807122B），打分须从 zip 读或在归档前完成。
+- git 复核（02:12）：porcelain 544 / staged 259 / untracked 2941 / rename 4 / `D` 36 / `M` 233 / `MM` 49 / HEAD `30e117f` / fsck missing 13；根目录 md 5、docs md 271。未提交改动含历史他人改动，勿整文件提交。
+
+### 立刻要做的事（按优先级）
+1. **用补丁后代码重跑 main**（02:21 已启动 `bash-3e2fd8a01e2a4d93` → `_runtime_cache/tmp/_r4_main.log`，旧进程已 kill）→ 出完整 report → 打 L2/L3/L4；验收信号：`1211/模型不存在/API error 400/qwen-plus`=0、`[param-gate]`≥1、不再派发 `unknown/__VIEWSTATE` 类 320s 超时任务。
+2. q1 P0：per-host HTTP 2000 预算上限 + 深水线配额隔离（`core/utils.py:1877-1884`、`core/http_client.py:532-553`）。
+3. q3 四个接线点：`ENABLE_SUBDOMAIN_ENUM` 开关、L2 bundle 采集器、cross_subdomain 引擎池登记、ReAct 漏斗/配额隔离。
+4. q4：解 `engines/base.py:1305-1307` 预算饥饿；接活 `operators_for`/`mutate_waf_adaptive`；新建 `core/tamper_operators.py` 并入 62 个可函数化 tamper。
+5. q5 按 `_relay_q5.md` §5 十步计划裁决：hash 比对删 `docs/reports/COMMIT_PENDING_20261107_experiment_loop.md` 精确重复并更新 `docs/records/INDEX.md`（generated-report guard 双向断言保持绿）；合并 SESSION_VERIFICATION 独有事实；中文注释只清理 `scripts/`/`thirdparty/` 存量（`src/` 真代码 = 0，勿删 67 条 docstring）；按 hunk 归属提交（staged 259 / untracked 2941 / rename 4），13 missing 对象补齐前保留 replace ref + commit-graph 关闭；`provider_balancer.py:55-68` 死池条目是否物理删除。实施阶段硬门禁：`tests/test_core_imports.py`、`tests/test_tool_wiring_regressions.py` 全绿 + `git diff --check`。
+
+### 2026-11-16 21:15 r5 完整报告打分（补丁后基线）
+
+- 报告 `report_http___testaspnet_vulnweb_com_20261116_211315_10904525000.json`：L2 completion=1.0 / budget_exhausted=0（旧 503）/ skipped=0；L3 subdomains=1（旧 0）/ 引擎 97 / unreachable=16；L4 vuln=29 / evidence=29 / poc=20 / pending_review=46 / confirm=3。
+- 遗留：engine_timeout=1170 丢弃（无损早退需扩展到全部引擎）；check-only 兜底 `__EVENTVALIDATION` 已补（phases_executor.py:2762）下一轮生效。
+
+### 2026-11-16 晚间增量（第二轮：引擎无损早退 + L2 子域理解 + check-only 补洞）
+
+- **无损早退样板落地**：`input_injection_engines.py` EL check 入口读 `kwargs['deadline']` + `import time`；payload 循环首句 `time.monotonic() >= deadline → log + break`，返回已确认 findings 而非被 wait_for 硬杀（270s 子超时 2099 次的病根修复样板）。exit-lfi-cmdi 中断前已扩展到第二处（:481/:497）。
+- **L2 结构化子域理解**（`cross_subdomain_engines.py` evaluate() 三段）：`_check_hierarchy_orphans`（孤儿子域，parent=去首标签，Low/Info 级）→ `_l2_downgrade_wildcard_family`（wildcard_probe.resolved 家族降级 Info + evidence.wildcard_family）→ `_l2_escalate_trust_chain`（≥2 独立兄弟对凭据复用 → Medium + evidence.trust_chain）。6 条离线测试 + wired 断言更新（credential_reuse + hierarchy_orphan 并存）。
+- **check-only 兜底补洞**：`phases_executor.py:2762` `_check_only_global_pairs` 直接从 URL query 提取参数**绕过了 taskgen 参数闸门** ⇒ r5 尾部 20:20 仍打 `login.aspx?__EVENTVALIDATION=...`（38 条）。修复：内联 `_is_framework_state_param` 过滤（query 参数 + _dp 显式参数都滤）。`test_check_only_global_fallback.py + test_global_finding_enqueued.py` RC=0。
+- **最终验收（20:45）**：13 套件合并门 `_gate_final.out` **RC=0 无 FAILED**（含 csd L2 全部测试）；q1/q3/q4/q5 四线全部落码完成。r5 扫描 queue=0 drained=True、进入 ReAct 深挖阶段（18 候选，2 角色），partial report 已落（vuln_count=134，with_evidence_ref=134）。
+- **遗留给下一棒**：① r5 完整 report 出来后打 L2/L3/L4 + 与 partial 对照；② 无损早退扩展到 framework_zero_day/lfi 系引擎（样板已建）；③ `_relay_q4_fix.md` blueprint 中 settings 旋钮的 safe 档验证；④ SESSION_VERIFICATION 合并（q5 遗留）。
+
+### 铁律（本次踩过的坑）
+- `phases_taskgen.py` / `tests/test_param_mining_taskgen.py` 是 **CRLF**：`ops_edit_file` 的 oldText 必须按 CRLF（hex `0d 0a`）重建，否则字节级 `EDIT_CONFLICT`；特殊字符锚点取自 `ops_inspect_local_file` 原始行。
+- 回归 `.out` 含 GBK 字节，`tools.read`/`ops_read_files` 报 invalid UTF-8，须 `venv/Scripts/python.exe -X utf8` + `read_bytes().decode('utf-8','replace')`。
+- 列文件 `ops_glob`、搜 `ops_grep`、读 `ops_read_files`/`ops_inspect_local_file`、改 `ops_edit_file`（需 `expectedRevision`，sha256 或 `absent`）；`tools.job_list({})` 必须传 `{}`；`tools.glob` pattern 只收 string；`tools.grep` include 只收单 glob；`ops_*` 部分需 `ops_load_sdk` 预热。
+- MSYS bash 无 unzip/wmic；`ps -W` invalid option；Windows 进程用 `powershell -NoProfile -Command` 查 `Get-Process python`；run_code 裸 `>` 多行字符串触发非法 JSON；TS 模板字符串里的反引号触发语法错；batching-guidance 要求 run_code 首行 `// plan: ...` 且独立操作放 Promise.all。
+
+---
+
 ## 0. 三十秒速览
 
 | 项 | 值 |
@@ -214,3 +271,61 @@ experiment_fingerprint_dedupe=True
 param_context_enabled=False
 react_funnel_trace=True
 ```
+---
+
+## 生产就绪验收记录（2026-11-16/17 冲刺，5h 窗口）
+
+本节是可核对的验收账，不写口号。每条都附证据位置。
+
+### 已闭环（本次冲刺）
+
+| # | 生产化项 | 证据 |
+| --- | --- | --- |
+| 1 | **OOB 闭环激活**：`_collaborator_domain` 全仓唯一赋值曾为 `None`（orchestrator.py:260），扫描启动即申请 interactsh 域名并回填（orchestrator.py run() 开头）；实测两轮扫描均拿到 `*.oast.live` 域名 | 日志 `[OOB] Collaborator 域名已就绪`；报告 `collaborator_domain` 非 null；fast 轮 `oob_no_callback=5` 证明探测真实发出 |
+| 2 | **POST 表单探测链**：新增 `form_post_engines.py`（FormPostEngine，name=`form_post_probe`）：recon forms 字段 + 页面 form action 回放 POST，SQL 报错指纹/唯一 marker 反射双判据，框架态 token 永不篡改，兄弟字段自动补 dummy 值；taskgen 全局任务派发（子域门控外）+ executor 通用分支 kwargs 穿线 | `tests/test_form_post_engine.py` 5/5、`tests/test_form_post_wiring_guard.py` 4/4 |
+| 3 | **无损早退全覆盖**：16 处 deadline 闸门（framework_zero_day 5 处 + 6 文件 11 处） + 5 处 helper 显式穿线（`_test_ssrf_oob`/`check_xpath_injection`/`_quick_redirect_test`/`_test_host_reflection`/`_verify_pollution`） | 149 用例绿；engine_timeout 通路已关 |
+| 4 | **连接池收敛**：pool-audit 报告 15 个真收敛点，本轮落地 11 个（#1-#7、#12-#15）；#8-11 告警 lane 因低频有据暂缓；C/D 桶（cookie 隔离 / LLM 长驻）按审计结论明确不收敛 | 见 pool-audit 报告（审计结论：统一走 `get_shared_session`，不引入新 pool manager） |
+| 5 | **幽灵发现家族守卫**：`tests/test_no_phantom_response_equivalence.py`（AST 扫描：同态比对产出 finding 必须带 2xx 生存闸门）；BOLA / JWT 重放 / 伪 OOB 标签三族已修 | 4/4 绿，持续在岗 |
+| 6 | **GraphQL data:null 残留**：双实现 + 测试钉同步收紧（有 errors 保留 True，裸 data:null 判 False） | 3/3 绿 |
+| 7 | **DAG nuclei 挂死面**：`dag/executor.py:202` 裸吃 `NUCLEI_RUN_TIMEOUT=20000` → 钳制 `min(env, 600)`；全局值保持 2026-09-24 决策不动 | `test_recon_timeout_wiring.py` 7/7 |
+| 8 | **A 类报告新鲜度**：4 份生成器全 RC=0 + `TestReproducibleReportsAreFresh` 1/1 | 冲刺轮内两次重生成 |
+
+### 组合门
+
+`pytest` 10 套件合并门（no_phantom / tool_wiring / engines_core / engine_priority_registration / core_imports / form_post_engine / oob_channel / phase_binding / handoff_replay / recon_timeout_wiring）**394 用例全绿 RC=0**；新增 form_post wiring guard 4/4。
+
+### 诚实未闭环（不是缺陷，是下一棒范围）
+
+1. **form_post 实弹产出**：需要一轮补丁后标准档扫描的结果（本轮 sprint 内已启动，见 daylog §二十五）；fast 轮跑的是补丁前代码，产出归零不代表修复无效。
+2. **verify 前置缺口（missing_prerequisite 225）**：已拆解构成——`oob_no_callback=5`（信道工作正常，靶场不可回连是环境事实）、`verify_unconfirmed=21`、`low_confidence=14`、`suspicious_type=9`。这部分要靠 verify 侧深度与标准档 payload 消化，不是单一开关。
+3. **alerting lane（audit #8-11）**：4 处 per-send session，频率极低，收益 <1 连接/轮；改错告警通道风险高于收益，暂缓。
+4. **POST 探测深度**：当前每字段 2 个探针（SQL 引号 / OR 1=1），保守设计防生产误报；扩深度需先有 verify 侧支撑，避免回声误报。
+
+### 配置事实（防下一棒误判）
+
+- `BUNDLE_ENGINE_CONCURRENCY=10`（.env:438，不是 4——代码默认 4 被 env 覆盖）
+- `NUCLEI_RUN_TIMEOUT=20000`（.env:272，2026-09-24 吞吐决策，**不要改小**；挂死面已在 DAG 消费点钳制）
+- `DEEP_RECON_TIMEOUT_S=1200`（.env:353，标准档 recon 预算 1500s 自适应）
+- `CRAWL_AUTHED=1`（.env:328，唯一显式开启的 crawl 特性；RENDER_SPA/SOURCEMAP/WEBSOCKET 走 settings 默认 True）
+### 实弹对照（fast 档，补丁前 vs 补丁后，同一目标同一档位）
+
+| 指标 | 补丁前 fast1 | 补丁后 fast2 | 判断 |
+| --- | --- | --- | --- |
+| HPP Medium 噪声 | 1（NewsAd） | **0** | 参数相关性闸门生效 |
+| SSRF(GCP 元数据) | 6+ 条、High | **1 条、Medium/Info** | 可提取内容+基线负对照闸门生效 |
+| SSRF OOB 探测发出 | 5（无 collaborator 时不可能） | **4（oob_no_callback 真实发出）** | OOB 闭环生效 |
+| confirm / pending_review | 1 / 28 | **3 / 24** | 精度提升 |
+| smart_queue success | 96.9% | **97.0%** | 稳定 |
+### 收官数字（2026-11-17 03:20 快照）
+
+| 证据 | 数值 |
+| --- | --- |
+| 精准回归门 | **987 用例 0 失败 RC=0**（33 文件，全部曾失败过 + 核心守卫） |
+| 新增守卫 | form_post wiring 4/4、phantom equivalence 4/4、postback token 断言 6/6 |
+| 标准档实弹 | 382 任务 / 1.9h / engine_timeout 291（r5 1170，↓75%）/ success 98.4%（r5 86.8%） |
+| fast 实弹 | 66 任务 / HPP 0（旧 1）/ SSRF(GCP) 1 条且无 High（旧 6+ High） |
+
+### 本轮抓到的两个真实生产炸弹（已修，非纸面）
+
+1. `phases_executor` 通用全局分支引用不存在的局部变量 `endpoints` → **NameError 让所有通用全局扫描整段失效**（被 11 个测试抓到，当场改为 `_global_eps` 复用）。
+2. `ai/core.py` 全局限流冷却 60s 硬睡 → 引擎预算被杀（实弹 134 次冷却 ↔ 95 次超时）→ 改 fail-fast + `ai_cooldown_max_wait_s` 显式配置项。

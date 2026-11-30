@@ -48,7 +48,7 @@
 
 **没做完的两条：**
 
-1. **`/dom-xss` 修复未获端到端证实。** 根因已定位、修复已落盘（`src/vulnclaw/ai/v100/phases/phases_verify.py:215-231` 加 dom_xss 分支 + `:323-326` 同源 + `tests/test_dom_xss_static_signal.py` 6 例；连同另两个新守卫共 **20 passed**），但 R29 起跑后 1200s 进程消失无报告，R30（2026-10-24 01:24 起跑）01:33 后随进程树清理死亡也无报告。**因此当前代码状态下的真实检出率未知，权威基线仍是 R28 的 98.6%。不许写成「已解决」。**
+1. **`/dom-xss` 修复未获端到端证实。** 根因已定位、修复已落盘（`src/vulnclaw/ai/orchestration/phases/phases_verify.py:215-231` 加 dom_xss 分支 + `:323-326` 同源 + `tests/test_dom_xss_static_signal.py` 6 例；连同另两个新守卫共 **20 passed**），但 R29 起跑后 1200s 进程消失无报告，R30（2026-10-24 01:24 起跑）01:33 后随进程树清理死亡也无报告。**因此当前代码状态下的真实检出率未知，权威基线仍是 R28 的 98.6%。不许写成「已解决」。**
 2. **git 仓库对象库有历史损伤。** `git fsck` 报 26~30 处 missing tree/blob / broken link，commit-graph 写入失败。已用工作区真实内容生成新 blob 抢救出一次提交（`85745f7`），但**历史坏对象未清理**；且该提交落在 `audit-baseline-20261005` 分支而非 main（领先 main 104 个提交），是否合并**待你决定**。
 
 ### (b) 依据

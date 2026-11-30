@@ -78,6 +78,7 @@
 
 - `_CHAIN_EXECUTORS` 只登记 **2 条**（`chain:ssrf_internal_access`、
   `chain:upload_exec_impact`），且都只是"发一个 GET 看响应"，**不是链**；
+  （2026-12-01 更新：口径已过时——`phases_executor.py:2036-2046` 的 `_CHAIN_EXECUTORS` 现登记 **4 条**：`chain:ssrf_reach_intranet`/`chain:ssrf_internal_access`/`chain:upload_exec_impact`/`chain:identity_binding_check`，本文撰写时后两条尚未注册。历史原文保留备查，现行事实以代码为准。）
 - 更严重的是：**AI 语义关联层 `correlate_findings` 在 `src/` 内零生产调用点** ——
   300+ 行代码、6 个单元测试全绿，但**从未执行过**。这一条方案里没提到。
 

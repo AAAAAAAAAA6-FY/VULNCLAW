@@ -150,7 +150,7 @@ authority 持久化到 `_runtime_cache/audit/scanner_own_endpoints.jsonl`。
 
 实测到 2 例"写得很好、测试全绿、生产零调用"：
 
-1. **`ai/v100/correlate.py::correlate_findings`** —— AI 语义关联层，300+ 行，
+1. **`ai/orchestration/correlate.py::correlate_findings`** —— AI 语义关联层，300+ 行，
    自带 `tests/test_correlate.py`（6 例全绿），但 `src/` 内除自身 `__all__` 与
    `def` 外**零引用**。已于 2026-10-27 接线到 orchestrator 的 `chain_router` 阶段。
 2. **`planning/chain_verifier.execute_chain`** —— 真执行通路，只被

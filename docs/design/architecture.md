@@ -19,8 +19,8 @@ flowchart TB
 
     subgraph L2["② 编排层 · Orchestration"]
         direction LR
-        B1["ai/v100/orchestrator.py<br/>V100Orchestrator 主链路"]
-        B2["ai/v100/phases/*<br/>recon · taskgen · executor · verify · report"]
+        B1["ai/orchestration/orchestrator.py<br/>V100Orchestrator 主链路"]
+        B2["ai/orchestration/phases/*<br/>recon · taskgen · executor · verify · report"]
         B3["dag/*<br/>DAGScheduler 多目标调度（--dag）"]
         B4["distributed/*<br/>Master / Worker / Redis 后端（--distributed）"]
     end
@@ -80,7 +80,7 @@ flowchart TB
 
 ## 图 2：主链路阶段编排（V100Orchestrator）
 
-源码：`ai/v100/orchestrator.py` 的 `scan()`（约 L1617–L1722），阶段方法由 `ai/v100/phases/__init__.py::bind_phase_methods` 以 `MethodType` 动态绑定。
+源码：`ai/orchestration/orchestrator.py` 的 `scan()`（约 L1617–L1722），阶段方法由 `ai/orchestration/phases/__init__.py::bind_phase_methods` 以 `MethodType` 动态绑定。
 
 ```mermaid
 flowchart TB
@@ -141,7 +141,7 @@ flowchart LR
 
     CTX --> GEN["任务生成 phases_taskgen<br/>端点 × 参数 × 引擎名 = Task"]
 
-    GEN --> Q["SmartTaskQueue（ai/v100/smart_queue.py）<br/>PrioritizedTask 优先级堆 1-10<br/>bandit 可选 RL 排序 · 受保护任务豁免清理"]
+    GEN --> Q["SmartTaskQueue（ai/orchestration/smart_queue.py）<br/>PrioritizedTask 优先级堆 1-10<br/>bandit 可选 RL 排序 · 受保护任务豁免清理"]
 
     Q --> W["worker 池（并发上限由 adaptive_concurrency + safe_qps 决定）"]
 
@@ -172,7 +172,7 @@ flowchart LR
 | 对象 | 定义位置 | 主要字段 |
 | --- | --- | --- |
 | `ScanContext` | `core/context.py:25` | `url_graph`、`param_index`、`responses`(LRU)、`normal_responses`、`tech_stack`、`sensitive_leaks`、`verified_vulns`、`suspected_vulns`、`burp_issues` |
-| `PrioritizedTask` | `ai/v100/smart_queue.py:49` | `task_id`、`priority`(1–10)、`data`、`created_at`；`is_protected_task` 保护动态补测任务 |
+| `PrioritizedTask` | `ai/orchestration/smart_queue.py:49` | `task_id`、`priority`(1–10)、`data`、`created_at`；`is_protected_task` 保护动态补测任务 |
 | Finding（dict） | 引擎产出，规范见 `core/models.py:Vulnerability` | `type`、`severity`、`url`、`parameter`、`payload`、`evidence`、`confidence`、`ai_analysis`、`cve_ids`、`cvss_score`、`curl_command`、`reproduction_steps`、`oob_evidence` |
 | `VulnerabilityStrict` / `WebAsset` / `ScanContextModel` | `core/models.py` | pydantic 严格模型，用于边界校验 |
 | DAG 节点 | `dag/graph.py:DAGNode` | `node_id`、`node_type`、`target`、`params`、`depends_on`、`status`、`retry_count` |
@@ -311,9 +311,9 @@ flowchart TB
 | --- | --- |
 | CLI 入口 | `scan.py`、`src/vulnclaw/cli.py`、`scan_main.py` |
 | 扫描 runner | `src/vulnclaw/runners/scan_runner.py`（`main_async`） |
-| 主编排器 | `src/vulnclaw/ai/v100/orchestrator.py`（`V100Orchestrator`） |
-| 阶段实现 | `src/vulnclaw/ai/v100/phases/{phases_recon,phases_taskgen,phases_executor,phases_verify,phases_report}.py` |
-| 任务队列 | `src/vulnclaw/ai/v100/smart_queue.py` |
+| 主编排器 | `src/vulnclaw/ai/orchestration/orchestrator.py`（`V100Orchestrator`） |
+| 阶段实现 | `src/vulnclaw/ai/orchestration/phases/{phases_recon,phases_taskgen,phases_executor,phases_verify,phases_report}.py` |
+| 任务队列 | `src/vulnclaw/ai/orchestration/smart_queue.py` |
 | 引擎注册/分发 | `src/vulnclaw/core/scanner.py` |
 | 引擎实现 | `src/vulnclaw/engines/*.py`（基类 `engines/base.py`） |
 | 侦察 | `src/vulnclaw/modules/recon.py`、`modules/vuln_scanner/*` |

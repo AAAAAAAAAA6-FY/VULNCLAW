@@ -4,11 +4,11 @@
 > 三方：A 引擎类定义（`engines/*.py`）｜ B 导出（`engines/__init__.py`）｜ C 任务池（`phases_taskgen.py`）。
 > 注意：这里是静态注册矩阵；继承得到的名称、模块常量名称或动态注册可能不在 静态表中。运行时实际发现/实例化数量以扫描报告的 `engine_inventory` 为准。
 
-引擎总数：**96**
+引擎总数：**101**
 
 | 状态 | 数量 | 含义 |
 |---|---|---|
-| OK（已接入注册/调度链路） | 96 | 已出现在 __init__ 导入/导出、taskgen 调度池，或已声明为「故意不调度」（`_known_unscheduled`）；引擎实际为 glob 自动发现，未显式导出属正常 |
+| OK（已接入注册/调度链路） | 101 | 已出现在 __init__ 导入/导出、taskgen 调度池，或已声明为「故意不调度」（`_known_unscheduled`）；引擎实际为 glob 自动发现，未显式导出属正常 |
 | 两处均缺（需确认是否跑得到） | 0 | 既未导出也未入任何池（连 `_known_unscheduled` 都没声明）→**扫描时根本跑不到** |
 
 ## 明细
@@ -21,6 +21,7 @@
 | `api_version` | api_version.py | APIVersionEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `api_version_diff` | auxiliary_engines.py | APIVersionDiffEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `auth_enumeration` | leak_logic_engines.py | AuthEnumerationEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
+| `authz_idor` | auth_credential_engines.py | AuthzIDOREngine | 否 | 否 | 是 | 否 | OK（已接入注册/调度链路） |
 | `backend_component_cve` | logic_leak_engines_2.py | BackendComponentFingerprintEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `backup_file_leak` | logic_leak_engines_2.py | BackupFileLeakEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `business_logic` | input_business_engines.py | BusinessLogicEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
@@ -33,6 +34,7 @@
 | `container_security` | container_engines.py | ContainerSecurityEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `cors` | input_header_engines.py | CORSEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `crlf` | input_header_engines.py | CRLFEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
+| `cross_subdomain` | cross_subdomain_engines.py | CrossSubdomainEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `csrf` | http_advanced_engines.py | CSRFEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `css_exfiltration` | web_advanced_engines.py | CssExfiltrationEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `deep_chimera` | deep_chimera.py | DeepChimeraEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
@@ -46,6 +48,8 @@
 | `exposure_fingerprint` | exposure_fingerprint_engine.py | ExposureFingerprintEngine | 是 | 否 | 是 | 否 | OK（已接入注册/调度链路） |
 | `fastjson_deserialization` | framework_zero_day_engines.py | FastjsonDeserializationEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `file_upload` | input_content_engines.py | FileUploadEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
+| `form_post_probe` | form_post_engines.py | FormPostEngine | 否 | 否 | 是 | 否 | OK（已接入注册/调度链路） |
+| `form_stored_xss` | form_post_engines.py | FormStoredXSSEngine | 否 | 否 | 是 | 否 | OK（已接入注册/调度链路） |
 | `graphql` | net_graphql_engines.py | GraphQLEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `graphql_introspection` | logic_leak_engines_2.py | GraphQLIntrospectionEngine | 是 | 是 | 否 | 是（故意不调度） | OK（已接入注册/调度链路） |
 | `host_header` | http_engines.py | HostHeaderEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
@@ -83,6 +87,7 @@
 | `re_static` | re_static_engine.py | REStaticEngine | 是 | 是 | 否 | 是（故意不调度） | OK（已接入注册/调度链路） |
 | `request_smuggling` | auxiliary_engines.py | RequestSmugglingEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `rfi` | web_injection_engines.py | RFIEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
+| `schema_fuzz` | api_security_engines.py | SchemaFuzzEngine | 否 | 否 | 是 | 否 | OK（已接入注册/调度链路） |
 | `security_headers` | http_engines.py | SecurityHeadersEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |
 | `sequence_chain` | sequence_engines.py | SequenceChainEngine | 是 | 否 | 是 | 否 | OK（已接入注册/调度链路） |
 | `session` | auth_token_engines.py | SessionEngine | 是 | 是 | 是 | 否 | OK（已接入注册/调度链路） |

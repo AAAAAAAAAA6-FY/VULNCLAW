@@ -108,6 +108,7 @@
 4. **链条扩展应转向可组合能力，但暂时不要做任意代码执行型规划器。**
 
    当前 4 条能力、3 个执行器的根本限制，是可执行动作和状态转换太少。LLM 再强，也不能通过编排创造尚不存在的执行能力。
+   （2026-12-01 更新：执行器计数已过时——`phases_executor.py:2036-2046` 的 `_CHAIN_EXECUTORS` 现为 **4 条**（ssrf_reach_intranet / ssrf_internal_access / upload_exec_impact / identity_binding_check），「3 个执行器」为本节撰写时口径。历史原文保留，现行事实以代码为准。）
 
    **第四阶段：将硬编码路径改为带类型的能力组合。**
 

@@ -234,7 +234,7 @@ type=发现目录: actuator/env   severity=Info
 evidence: Directory actuator/env is accessible
 ```
 
-**产出锚点**（src/vulnclaw/ai/v100/phases/phases_recon.py:783）：
+**产出锚点**（src/vulnclaw/ai/orchestration/phases/phases_recon.py:783）：
 
 ```python
 :783        "type": f"发现目录: {path}", "severity": "Info",
@@ -294,7 +294,7 @@ GT 要求 Critical 高于引擎能证明的可利用性等级。
 这 4 条的共同特征：**引擎原始产出 severity 达标，报告里的 severity 被压到 Info / `downgraded_unbacked`**。
 `original_severity` 字段保留了原值，可证。
 
-降级链路源码（src/vulnclaw/ai/v100/phases/phases_verify.py:3214-3297）：
+降级链路源码（src/vulnclaw/ai/orchestration/phases/phases_verify.py:3214-3297）：
 
 ```python
 :3214  def _apply_final_review_gate(self) -> None:

@@ -110,3 +110,24 @@ candidate → suspected → verified → reproduced → oob_confirmed     （检
 ```powershell
 python -m pytest tests/test_finding_schema.py tests/test_sp17_report.py tests/test_sp17_export.py -q --disable-warnings
 ```
+
+## 9. 工具背书词汇表（judged_by 闭环，2026-11-24 收敛）
+
+tool_upgrades（模式 C）落库字段的唯一权威词汇表——代码与本节由守卫双向钉死：
+
+| 字段 | 取值（闭集） | 语义 | 生产点 |
+|---|---|---|---|
+| `judged_by` | `tool:<name>` | 现成工具模板/规则给出的结论，可回溯模板 | 各引擎 `_apply_tool_backing*` / `tool_finding`（现存 `tool:nuclei`、`tool:trivy`） |
+| `judged_by` | `builtin:<engine>` | 自研判据兜底结论 | `orchestrator.py` 归账点（无 judged_by 的一律记 builtin） |
+| `template_id` | 命中模板 id 原文 | 工具结论回溯锚 | nuclei / trivy 结果 |
+| `tool_severity` | 模板自带档位 | 只随行展示，**不覆盖**引擎档位 | 模板 severity |
+| `tool_endorsement_scope` | `same-origin` / `same-endpoint` / … | 背书对齐范围 | 各引擎逐 id 收口 |
+
+铁律：
+- `judged_by` 前缀只有 `tool:` 与 `builtin:` 两个（闭集）；新增前缀必须先改本节再加代码；
+- `tool:` 结论**永不**自动推出 schema 的 `reproduction=True`（与 §2 五级铁律一致）；
+- 消费面（HTML 徽标 / CSV / compact 白名单 / growth bridges）只读这些字段，不回写。
+
+守卫：`tests/test_tool_wiring_regressions.py::test_judged_by_vocabulary_closed_set`
+（源码 judged_by 字面量闭集扫描）与 `::test_finding_schema_doc_documents_endorsement_vocab`
+（本节 ↔ 代码同步）。

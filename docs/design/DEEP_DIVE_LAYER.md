@@ -35,7 +35,7 @@ id 自描述：`coder:<framework>[:<model>]` / `model:<name>` / `model:proxy:<ag
 
 选择方式：`DEEP_DIVE_BACKENDS=...`；留空 = **1 个 model + 全部可用 coder（≤5）**，顺序即升级顺序。
 
-**编码器可钉任意模型**：`DEEP_DIVE_CODERS=[{"framework":"dsh","model":"sonnet-4.5"}]` → 实际命令行 `dsh run {prompt} --model sonnet-4.5`（`model` 是编码器的参数，不是后端身份）。
+**编码器可钉任意模型**（2026-12-01 更新：本段命令行措辞**已废弃**——实现版为上文另一节的 `dsh --profile headless {prompt}`（dsh 模型由 profile 定），代码依据 `ai/deep_dive.py` CODER_PRESETS（:229 注释、:266 dsh 预设、:305 兜底 args），且 `dsh run` 在 src/ 全仓零命中。下文原文保留仅作历史追溯）：`DEEP_DIVE_CODERS=[{"framework":"dsh","model":"sonnet-4.5"}]` → 实际命令行 `dsh run {prompt} --model sonnet-4.5`（`model` 是编码器的参数，不是后端身份）。
 id 自描述：`coder:<framework>[:<model>]` / `model:<name>` / `model:proxy:<agent名>`。
 
 选择方式：`DEEP_DIVE_BACKENDS=coder:dsh:sonnet-4.5,coder:claude-code,model:glm-4-flash`；
@@ -78,6 +78,23 @@ DEEP_DIVE_RELAY_ANTHROPIC_BASE=https://relay.example
 
 **dsh 的额外修复**：npm 的 `dsh.CMD` 会在 `DSH_HOME` 里建 symlink 完成 bootstrap，沙箱子进程会 EPERM。现在优先用
 `node <npm>/node_modules/@deepseek-ai/dsh/lib/bin.js --profile headless <task>`，绕开这一步；找不到入口才回落到 shim。
+
+
+## 2.7 把操作者会话当 coder（inbox 交接，2026-11-18 实测）
+
+GUI/交互式会话无法被外部进程直接调用，所以平台把它当成一个**文件交接型 coder**：
+
+1. `run_task(backend="coder:session")` → 任务书写入 `_runtime_cache/deep_dive/inbox/<task_id>.json`，
+   ledger 记 `handoff`，**不计费**（`usd=0`，工作还没发生）；
+2. 会话（人或 agent）取件、干活，然后通过 `deep_dive.submit / .feedback / .progress / .finish` 回填；
+3. `progress` 里的 turns/usd 是这条路径的真实成本来源（会话本身边际成本为 0）。
+
+实测一轮（2026-11-18）：target `login.aspx`，task `dd13e98c6353`
+- submit → `accepted`（`认证绕过(表单SQL注入)` High，payload `' or 1=1--`，13480→16671B、title 摆动、登出链接）
+- feedback → `engine_miss`（csrf 引擎零派发）
+- ledger：start → handoff → charge(0.0) → finish
+
+优点：零成本、能读代码改判据、证据最硬。缺点：需要人/会话在场，不进无人值守流水线。
 
 ## 3. 接口（MCP 工具）
 

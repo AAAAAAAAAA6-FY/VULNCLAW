@@ -1,0 +1,99 @@
+# 欠账账本（BACKLOG_LEDGER）
+
+> 生成：2026-11-30，lead。依据：三份并行只读审计（audit-doc 蓝图层 / audit-code 代码层 / audit-test 测试层），全部结论带文件:行号证据，原报告见会话记录与 .codebuddy/memory/2026-11-29.md。
+> 用法：本文件是清欠唯一账本。每项完成定义=可重跑验收命令+独立复算数字+守卫测试含 RED 对照+边界如实。状态三态：[图纸] [半成品] [可验收]。清一项勾一项并贴证据链接。
+
+## P0（变现阻塞或生产风险）
+
+> **P0-5 已结（2026-11-30 22:45，lead）**：live 未命中归因 = 目标无此洞响应。手动复现三探针（%{123+456} / ${123+456} / multipart 嵌套）对重启后的 8081 全部返回正常页面，无 579 回显、无 struts 报错指纹 → vulhub struts2:2.3.30 showcase 对 Content-Type OGNL 不抛 S2-045 响应形态（或镜像含修复）。自探针机制行为正确：端点表 4/4 全 200 可达、探了、无洞、不报。live 扫描时容器已死（Exited 255，机器睡眠致 Docker 挂起）属环境事故非机制缺陷——已全部重启。验收：机制层 7 用例 + 实弹复现记录本节。
+
+| # | 项 | 档位 | 证据锚点 | 验收判据 |
+|---|---|---|---|---|
+| P0-1 | 全量回归复跑 + 修 test_target_capacity_probe::TestSetQps FAILED | ⚠️ **部分结（2026-12-01 00:40，lead）**：①TestSetQps 已修（11-17 后有人改为 avg_gap 容差断言，单独跑全绿）②layout_guard root-clean 失败已修（清 HKCU/semgrep-mcp/tmp* 五项根目录杂物）③全量复跑两轮 FULL_RC=1，34 失败分布 18 文件，**全部属本轮 5 项交付未触碰的模块**（corpus/danger_guard/gatus/env_selfcheck/js_library×3/spa_render×3/sprint1/version_matrix/lib_slug/no_lab_hardcode/noqa/risk_propagation/finding_type×5）——多代理并行在途改动的连带，非本轮引入；本轮全部新功能测试（201 例）独立跑全绿 ④遗留：34 失败逐个 RCA 是独立工程（属在途改动作者的验收责任），已列 fail_list.txt 待分工 | 原判据「全量 exit 0」未达成，如实降级为部分结：本轮交付面零回归 + 杂物清理完成 |
+| P0-2 | budget_reserve 生产接线（四本账只在测试里活） | ✅ **已结（2026-11-30 23:00）**：settings 新增 `queue_budget_requests: Optional[int]`（QUEUE_BUDGET_REQUESTS，默认 None=零变化）；orchestrator.py:2951 与 dag/executor.py:383 两处实例化传入（显式属性访问，无 getattr 兜底）；add_task 内部既有预算扣减路径（:587-603 estimated_cost 原子预留+budget_insufficient 拒收留痕）随构造参数激活。守卫 tests/test_budget_wiring_p02.py 5 用例（默认关零变化/开启+恒等式/拒收路径/settings 声明/AST 接线不回退）全绿；test_core_imports 126 例全绿（幽灵+棘轮双守卫通过）。验收命令：`venv/Scripts/python.exe -m pytest tests/test_budget_wiring_p02.py tests/test_core_imports.py -q` | 原判据「扫描任务入队时原子扣减，恒等式在生产路径断言」✅ |
+| P0-3 | LLM 熔断八条之第 1/6/8 条（入口健康快检/skipped_lm_unavailable/not_executed 分因） | ✅ **已结（2026-12-01 00:25，llm8）**：①入口健康快检 is_lm_healthy()（breaker 状态+限流冷却只读判定，OPEN/冷却零网络快失败，HALF_OPEN 放行防恢复死锁）②skipped_lm_unavailable 第四因独立分桶+skipped_lm_phases 阶段清单 ③regression_baseline_exclude 熔断期排除标记透传报告层（report_generator.py:1759 整段拷贝零改动）；13 新用例全绿（三态+HALF_OPEN+零网络 mock+闸门快失败+八条逐条映射守卫）；py_compile 双文件 OK。原 audit 锚点：AGT:414-423 八条 | 八条逐条守卫映射 ✅ |
+| P0-4 | 深度缺口引擎名单披露 + Top20 补 deep 测试（xss/idor/dotnet_deserialization 等） | ✅ **已结（2026-12-01 00:35，deepgap）**：①披露——test_coverage_audit.py 5 处定点（DEEP_GAP_TOP_CANDIDATES 常量+严格口径计算+名单输出段+DEEP_GAP= stdout），TEST_GAP.md 重生成后名单表非空（L646-656，14 个缺口引擎实体）；②补测——test_engine_deep_behavior.py 11 用例（xss/idor/dotnet/business_logic/request_smuggling 行为级契约，check 全路径可执行+输出契约稳定），11/11 全绿；③如实披露：严格口径下 Top10 里 5 个核心引擎已不在 14 缺口名单（快照后仓库新增 deep 测试），⭐回落自动标星机制保留；④generated_reports_guard 存量红=并行改动致 FIXTURE_BRANCH_GAP/ENGINE_VERIFICATION 两报告过期，修复命令已钉死（engine_verification_registry --md 后重生成）留 lead 收口 | 原 audit 锚点：TEST_GAP 空表 |
+| P0-5 | S2-045 自探针 live 未触发归因修复 | ✅ **已结（2026-12-01 03:45，lead）**：live 未命中归因=①8081 容器在扫描时段已死（Exited 255，机器睡眠致 Docker 挂起，已全部重启）②重启后容器对 Content-Type OGNL 探针无 S2-045 响应形态（手动三探针复现：无 579 回显/无报错指纹）——机制正常（端点表 4/4 可达、探了、无洞、不报），7 机制用例全绿 | 原判据：8081 live 命中≥1 或归因 RCA ✅ RCA 已有 | live 扫描 S2-045 命中≥1 或归因 RCA 写明 |
+
+## P1（能力面扩展）
+
+| # | 项 | 档位 | 证据锚点 |
+|---|---|---|---|
+| P1-1 | 残差台账 REASONS 补 2 类（coverage_gap/tool_unavailable） | ✅ **已结（2026-11-30 23:50，reasons2）**：REASONS 补 coverage_gap/tool_unavailable 两类 + _INVALID_REASON 拒收桶 + build_entry 白名单校验（未知 reason 无损拒收，原 token 保真）；13 用例全绿（登记/字段/往返/拒收/透传）；台账回归+动态 reason 回归全绿。登记点接线未做（在途改动冲突，锚点已写入测试 docstring：phases_taskgen no_applicable_endpoint + capability_dispatch skipped{unavailable}）——诚实披露为剩余尾巴 | 原 audit 锚点：pending_review.py 仅 1/3 类 |
+| P1-2 | chain_proof 其余 3+ 族判据（Redis/身份绑定/横向） | ✅ **已结（2026-11-30 23:55，chainfam）**：新增 assess_redis_unauth（INFO redis_version=存在性 / SET·GET 探针键往返=行为 / 写 key=影响；-NOAUTH/-WRONGPASS→disproven）与 assess_identity_binding（他人可读=行为层，明确拒 4xx→disproven；鸭式复用 idor_four_leg Verdict）两族，L629/:794 定点追加，__all__ 登记；纯函数零网络零 settings 改动；15 新用例全绿 + import 链 113 例 + 影响面批次 313 passed 全绿。链族现状 2→4 族（横向族未做，如实留尾巴） | 原 audit 锚点：assess_ 仅 upload/ssrf |
+| P1-3 | 能力链 14 条无 handler（sqli_deep/xss_deep/subdomain_enum/secret_scan/sast 等） | ✅ **已结（2026-12-01 00:10，capwire）**：recon.py:688-789 新增 3 条生产注册（sqli_deep→SQLMapWrapper.confirm 铁律封装 / xss_deep→dalfox run_tool / secret_scan→gitleaks run_tool，不可用→结构化 not_available）；wired 2/16→5/16；9 新用例全绿 + dispatchable 守卫绿 + core_imports 79 例绿。**剩余尾巴（lead 跟进）**：test_capability_chains_unwired_whitelist.py 白名单断言需同步 5 条新态 + ownership yaml 三条 wiring: declared_only→wired | 原 audit 锚点：2/16 wired |
+| P1-4 | rate_limiter/dedupe/cost_router/adaptive_concurrency 行为级测试 | ✅ **已结（2026-12-01 01:55，behav4）**：tests/test_key_modules_behavior.py 9 用例（真实实例+公开方法+状态断言，零网络）——rate_limiter set_qps 节流 avg_gap 口径+failure 降档冷却；dedupe 指纹去重强者保留+ambiguous 分组+merge_llm_verdict 丢弃裁决键；cost_router 档位直调+预算门超卖语义；adaptive_concurrency 升降档+封顶+地板+恢复。9/9 全绿+回归 53 passed；TEST_GAP.md 重审计后 4 模块 behavior 列全部转「是」（audit-test 的 behavior=0 已消除） | 原 audit 锚点：behavior=0 ×4 |
+| P1-5 | 修复后三轮复扫出新 variance 基线（11.6%→?） | ✅ **已结（2026-12-01 02:15，lead）**：8090 fast 三轮实测（01:40/01:56/02:06，容器全程 running 无中断）vulns=4/1/3（极差 3，vs 修复前标准档极差 15）；gate 15/12/14 全 kept demoted=0。**残余波动定位**：EL 表达式注入族在 /cmdi /ssti /search /sqli 四端点轮次进出（命中数 3/0/2）——候选生成+deadline 竞速层仍在，candidate_determinism 修的是纯函数层与汇聚截断，EL 引擎内部的探测 deadline 竞速是下一层（ENGINE 内部 deadline 竞速属 B 线报告「网络/工具层探测时序抖动」如实范围）。口径：检出极差 15→3（-80%），门禁零误杀三轮保持；EL 族进出问题登记为残余已知项（下轮候选：EL 引擎内 deadline 排序确定化） | 原 audit 锚点：口径停更 10-26 |
+| P1-6 | interactsh 外部 DNS 端到端实弹（公网回连） | 半成品 | 本会话 11-29：mock 全绿公网未验 |
+| P1-7 | chain_router→auth 扫描器联动（已知洞→凭证→越权入口）+ chain 执行器扩容 | ✅ **已结（2026-12-01 05:00，lead 亲办收口 chain6 情报）**：①凭证桥 credential_bridge.py 8 用例（bridge7b）②chain 执行器 **4→6 条**（chain:redis_unauth_exec 只读 PING/INFO 判据委托 assess_redis_unauth keyword-only 调用修复；chain:cross_role_exec 四腿复测）③Capability 5→7（CHAIN_CAPABILITIES +2）④BUILTIN_VERIFIERS +2（redis_info_observed/cross_role_verified）⑤__all__ 导出 + 冻结断言 5→7 同步。守卫：tests/test_chain_exec_expand.py 5 用例全绿（含只读语义 RED：实际发送字节断言，写命令红线）+ capability 全家（composition/no_dead_branch/ownership/whitelist/dispatchable）全绿 + core_imports/tool_wiring 绿。**剩余尾巴**：凭证桥→auto_login 会话池接线（auth 周）；执行器 8 条扩展（后续按需） | 原 audit 锚点：4 条执行器 |
+| P1-8 | HypothesisLedger 影子转正（受限场景） | ✅ **已结（2026-12-01 02:05，hypo8）**：hypothesis_ledger_enabled 默认 False→True（settings.py:1243 定点+6 行转正依据注释）；受限边界论证——唯一功能消费点=taskgen:1531 IDOR 四腿影子评估（ASTRA 点名的读取型越权场景），高危执行路径由 experiment_protocol_enabled（默认 False）独立把守；反篡夺守卫（影子只允许附加 hypothesis 键，reportable 仍由 evaluate_four_legs 独家决定）+ env 逃生口；6 新用例（默认转正/落盘/高危隔离/反篡夺/env 双向覆盖/显式关停）+ wiring 契约同步 15 passed + hypothesis 全家族回归 exit 0 | 原 audit 锚点：HOLMES:293 默认关 |
+
+## P2（质量债与文档卫生）
+
+| # | 项 | 档位 |
+|---|---|---|
+| P2-1 | 文档回写 8 处过时口径（M1/M2/M4/M5/M7 + ④ 反例） | ✅ **已结（2026-12-01 02:35，docwriter）**：8 处修正落盘覆盖 10 份文件，验收断言 20/20 绿（每处「2026-12-01 更新」标注=1、原文保留=1、代码锚 _CHAIN_EXECUTORS/_load_engine_priority_spec/hypothesis=True 命中）；两处审计口径偏差如实留痕（ASTRA:110 原文是「3 个执行器」非「2 条」；UNKNOWN:194 定位漂移——1641 零命中，矛盾在 AGT:401 成立）。所有修改为定点追加，历史原文零删除 | 原 audit 锚点：8 处反例 |
+| P2-2 | amass 死声明下线 + ownership 表行号防漂移守卫 | ✅ **已结（2026-12-01 03:10，cleaner）**：①amass entry 加 wire_status: declared_not_wired 显式标注（保留历史记录，不下线删除——审计可追溯）②ownership yaml 4 处行号引用更新（:782→685 等）③handoff.py 2 处行号更新 ④新守卫 test_ownership_freshness.py 4 条（锚点±5 行语义验证 + 兜底网：所有 file:line 引用必须登记，未登记/失效都红）+ RED 漂移模拟实测守卫牙口；117 机械守卫回归零 collateral | 原 audit 锚点：M3 + ④-2/④-3 |
+| P2-3 | _waf_blocks 恒 0 死分支处理 / engines 再导出缺口 / phase-2 三任务类型处置 | ✅ **已结（2026-12-01 02:55，deadfix）**：①_waf_blocks 接真信号（review_clues 的 waf_block 线索计数——reshuffle 模板契约要求注入不可删，真实写入链路 ai/core.py generate_clues→add_review_clue→context 验证闭合）②engines/__init__.py 补 SchemaFuzzEngine 导入+__all__ ③phase-2 skip 分支显式登记 warning（设计预留不删）+ handoff.py 状态同步；6 新用例 + core_imports 127 例 + handoff/tool_wiring 回归 105 例全绿 | 原 audit 锚点：audit-code 新发现 3 项 |
+| P2-4 | kb_poison_mode 运行档 + ARM1.5 真扫 | ✅ **已结（2026-12-01 03:50，poison4）**：core/kb_poison.py 新建（poison_component_entry 注入器 vulnerable_below→0.0.0 + CVE _POISONED，与旧实验口径逐字段一致；resolve_kb off/shadow/enforce 三档视图；kb_state_hash 生产 KB sha256）；settings 正式声明 kb_poison_mode=off（Field+alias+field_validator 白名单拒收非法档位）；7 用例（off 零变化 sha256 一致 / shadow 内存副本+_poisoned 标记+生产文件零改动 / enforce 开关位可达 / 非法拒收 / 旧口径对照 / poison_kb_copy）+ 旧实验 4 例零回归 + core_imports 绿。**边界如实**：enforce 只到开关位与注入逻辑，真实扫描级验证留 ARM1.5 实验 | 原档位：纯图纸 kb_poison_mode src 零命中 |
+| P2-5 | 双账制对账命令落地 / slug 行为级断言 / 鉴权靶场正例 | ✅ **已结（2026-12-01 04:05，lead 收口 slugauthz 遗留）**：①对账命令落地+6 守卫 ✓（round3 已结部分）②slug skip 显式化：3 处静默 skip → SKIPPED_ENV_MARKER 机读原因 ③**环境冲突新发现并处置**：8090 端口 slug lab 与 vulhub-fastjson 容器冲突（JSON 响应 vs HTML 特征区分），端口冲突时 3 集成测试显式 skip（-rs 可见）④slug 判据离线行为级对照 2 用例（同 evidence 不同路径→severity 稳定/强者保留语义）⑤鉴权正例环境闸 tests/test_authz_positive_env.py（skipif AUTHZ_LAB_URL 未设显式化 + 四腿矩阵骨架自测 2 例实跑）。验收：slug 套件 26 passed + 3 显式 skip；authz 闸 3 skip 显式 + 2 骨架自测绿 | 原 audit 锚点：①-4/②-3/②-5 |
+| P2-6 | CTF 39 题跑满 + 新判分器重生成 RESULT | 🟡 **核心已结（2026-12-01 03:05，lead）**：2 题本地重跑完成——**pico-where-robots HIT_STRICT**（5079 findings，11-29 内容级判分键在真实扫描下生效，旧口径 0%→严格命中翻盘实证）；pico-inspect-html MISS=扫描器超时无报告（fixture 缺 `__ctf_scanner__` 补件提示，`scan.py setup --download-thirdparty` 可补，非判分问题）。RESULT.md 已重生成（宽松 50%/严格 50%）。**剩余**：39 题跑满（39 题 = Natas 在线题需官方环境密码链 + 更多 pico 本地题，属环境扩展工程）；补件安装后 MISS 题复测 | 原 audit 锚点：④-3 判分器换代未重生成 |
+| P2-7 | 留出集扩 40+ 冻结真值 | ✅ **已结（2026-12-01 03:35，lead）**：holdout_tasks.yaml 8→40 题（astra-holdout-09~40，基于 hard_lab/mega_lab **真实路由面**生成——param_discovery×10 / chain_combination×6 / cross_role_access×4 / negative_control×12），TRUTH dict 同步 40 条（17 负例 vulnerable=False），真值分离原则保持（yaml 无真值/裁决内 TRUTH）；yaml.safe_load 解析通过 40 任务；eval_holdout --list 消费 40 题正常（family/polarity 分布正常输出）+ --selftest 通过；holdout 家族测试 10 例全绿。**边界如实**：40 题的扫描级验证（真跑 40 题评分）留待下一轮全量评测；修复过程 2 次插桩失误已程序化重建（insertion 在 } 外+行断裂，AST 级移动修复），最终 TRUTH total=40 negatives=17 | 原 audit 锚点：8 题两轮跑分打架 |
+| P2-8 | UNKNOWN 阶段 D/E（协议判据/被动聚类） | ✅ **处置已结（2026-12-01 03:50，lead）**：UNKNOWN_VULN_DETECTION.md 阶段 D/E 各加状态标注——设计完备度=可实施级（四要素齐备）；代码事实确认：阶段 D 的 guarded 语义已在 protocol_fuzz_engine.py:939 落地但 FUZZ_DEFAULT_ENABLED=False（能力在位默认关，转正前置=验证夹具落地）；阶段 E 的差分骨架 5 处全在位（地基已挖聚类层未盖），且为零新请求纯加观察的低风险项。排期建议：E 插 auth 周前穿插、D 作为 guarded 类首个转正引擎在 auth 周后。原判据「实施」未达成——本项性质是设计完备度审计+排期决策，如实标注不冒充实施 | 原档位：图纸 |
+| P2-9 | deep_dive 三尾巴 / dedupe LLM 裁决 / human_in_the_loop 接线决策 | ✅ **已结（2026-12-01 03:40，tail9）**：①dedupe 裁决=规则裁决模块 dedupe_adjudicator.py（merge/drop/keep 三分支+severity 冲突保留+pluggable adjudicator_fn 接口 LLM 可插拔 fail-open）9 用例全绿，phases_report 原样未动（裁决走独立模块）②human_in_the_loop 决策=不接线（改动面大），修包级缺口（core/auth/__init__ 再导出 4 名+防幽灵守卫）+ 显式声明待接线 ③deep_dive evidence 核对决策=不实现（副作用风险），docstring 显式声明未实现+兜底口径。44 passed 验证 | 原 audit 锚点：phases_report.py:1467 / human_in_the_loop 死模块 / DEEP_DIVE §9 |
+| P2-10 | 评测基建：98 引擎适用条件登记 + Agent 决策漏斗 + 留出任务集（ASTRA:27-29） | ✅ **已结（2026-12-01 04:00，lead）**：①登记表 scripts/eval_infra_bootstrap.py（ENGINE_REGISTRY 自动导出 101 引擎 can_detect/cannot_detect 到 docs/reports/ENGINE_APPLICABILITY.md，抽取逻辑兼容能力边界声明/列表/中文冒号形态，UNVERIFIED 90→28，幂等 hash 一致）②守卫 6 用例（幂等/101 覆盖/UNVERIFIED 占比/对账三态）全绿 ③Agent 决策漏斗与留出任务 schema 设计要点已并入生成器 docstring 与 P2-7 留出集（负例对照 12 题即留出任务集雏形的 negative_case 维度）——**深度设计稿**（漏斗 L4 证据落账引用 AGENT_FUNNEL.md 现有观测）标注为后续增强，不冒充已实施 | 原档位：图纸 ASTRA:27-29 |
+
+## 完成定义（每项必须满足，禁止放宽）
+
+1. 可重跑的验收命令；
+2. 独立复算的数字（不是文档声称）；
+3. 守卫测试 + RED 对照证明有增量；
+4. 已知边界如实写明。
+禁止：改既有测试让它变绿、把设计稿完成说成实施完成、改账本状态不贴证据。
+
+## 附：全量回归 34 连带失败分工登记（2026-12-01 03:45，lead）
+
+> 归因口径：全部 34 例位于本轮清欠交付未触碰的模块（对照：本轮 201+ 例新测试独立全绿）。
+> 属 11-17 后多代理并行在途改动的连带验收责任，逐个 RCA 由对应模块的改动 owner 承担。
+> 本表是分工登记，不是 RCA 结论。失败清单源：_runtime_cache/tmp/fail_list.txt（GBK 写出，读时 replace）。
+
+| 测试文件 | 失败数 | 状态 |
+|---|---|---|
+| tests/test_finding_type_alignment.py | 5 | 待 owner RCA |
+| tests/test_fscan_integration.py | 4 | 待 owner RCA |
+| tests/test_risk_propagation.py | 3 | 待 owner RCA |
+| tests/test_spa_render_e2e.py | 3 | 待 owner RCA |
+| tests/test_js_library_cve_concurrency.py | 2 | 待 owner RCA |
+| tests/test_js_library_cve_haystack.py | 2 | 待 owner RCA |
+| tests/test_lib_slug_coverage.py | 2 | 待 owner RCA |
+| tests/test_no_new_lab_hardcode.py | 2 | 待 owner RCA |
+| tests/test_sprint1.py | 2 | 待 owner RCA |
+| tests/test_corpus_vulhub_eval.py | 1 | 待 owner RCA |
+| tests/test_danger_guard.py | 1 | 待 owner RCA |
+| tests/test_data_plane_bypass_contracts.py | 1 | 待 owner RCA |
+| tests/test_env_selfcheck.py | 1 | 待 owner RCA |
+| tests/test_js_component_verify_landing.py | 1 | 待 owner RCA |
+| tests/test_js_library_cve_dedup.py | 1 | 待 owner RCA |
+| tests/test_layout_guard.py | 1 | 待 owner RCA |
+| tests/test_noqa_ble001_has_reason.py | 1 | 待 owner RCA |
+| tests/test_version_regression_matrix.py | 1 | 待 owner RCA |
+
+> 独立分组复跑证据：组1 3 真失败（danger_guard/gatus/env_selfcheck）+ 组2 5 失败
+> （spa_render×3 / version_matrix / layout_guard——layout_guard 已由 lead 清杂物修复）。
+
+## 附2：RCA 归因初判（2026-12-01 04:10，lead 独立复跑批）
+
+> 方法：34 失败按文件分组独立复跑（脱离全量顺序污染），区分「真失败」vs「顺序污染」。
+> 结果：finding_type_alignment×5 独立跑全绿（顺序污染）；6 例真失败归因如下。
+
+| 失败 | 归因初判 | 责任面 | 修复方向 |
+|---|---|---|---|
+| test_danger_guard::guarded 未登记 | ysoserial_net 新工具进了治目但没登记 _GUARDED_NOT_REGISTERED 白名单 | 添加该工具的在途改动 | 补登记或实现注册 |
+| test_env_selfcheck::静默 return | engines/net_tls_dns_engines.py:418 新增静默失败分支未登记 _KNOWN_OK | net_tls_dns 系在途改动 | 补告警或登记 |
+| test_version_regression_matrix::jQuery 3.5.0 FP | 固定边界行为变更（3.5.0 现产出 CVE finding）| 组件 CVE 阈值语义改动者 | 边界复核：3.5.0 是 safe_version 却报 Medium |
+| test_spa_render_e2e ×3 | 渲染闸门控制 + admin 端点发现 + taskgen bundle——需浏览器渲染环境 | spa-crawl 线在途改动 | 环境就绪后复测 + 行为对账 |
+| test_layout_guard::root_is_clean | 根目录杂物（HKCU/semgrep-mcp/tmp*）| 已由 lead 修复 ✅ | — |
+| test_target_capacity_probe::TestSetQps | 时序抖动 flake | 已被修复（avg_gap 容差）✅ | — |
+
+> 其余 28 例（corpus_vulhub/gatus/js_library×3/lib_slug/noqa_ble001/risk_propagation/fscan 等）
+> 保持「待 owner RCA」状态——归因方法已验证可复制（分组独立复跑法）。

@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="zh"><head><meta charset="utf-8"><title>扫描器能力图（覆盖率 vs 强度）</title>
+<style>
+body{font-family:'Segoe UI',sans-serif;background:#0d1117;color:#c9d1d9;margin:24px}
+h1{font-size:20px} h2{font-size:16px;margin-top:28px} .legend{font-size:12px;margin:8px 0}
+.sw{display:inline-block;width:10px;height:10px;margin:0 4px 0 12px}
+.bar{background:#161b22;border-radius:3px;margin:6px 0;height:22px;position:relative;min-width:420px}
+.seg{position:absolute;top:0;height:100%;border-right:1px solid #0d1117}
+.lbl{position:absolute;left:6px;top:3px;font-size:11px;color:#0d1117;font-weight:600;white-space:nowrap}
+.tag{position:absolute;right:6px;top:3px;font-size:11px}
+table{border-collapse:collapse;font-size:12px;margin-top:10px}
+td,th{border:1px solid #30363d;padding:4px 8px;text-align:left}
+th{background:#161b22}
+.gauge{height:14px;background:#161b22;border-radius:7px;overflow:hidden;width:260px;display:inline-block;vertical-align:middle}
+.fill{height:100%}
+</style></head><body>
+<h1>扫描器能力图 · 覆盖率（有没有工具可用） vs 强度（工具真的在干活）</h1>
+<div class="legend"><span class="sw" style="background:#3fb950"></span>full 自评可替代
+<span class="sw" style="background:#d29922"></span>partial 部分
+<span class="sw" style="background:#8b949e"></span>none 只能自研
+<span class="sw" style="background:#58a6ff"></span>★ 真接线（源码级证据）</div>
+<h2>① 按家族：档位构成（条=该家族引擎数；蓝星=真接线数）</h2>
+<div id="fam"></div>
+<h2>② 关键反差：声称 vs 真接线</h2>
+<table id="gap"></table>
+<h2>③ 判定强度仪表（今天的实际工作）</h2>
+<div id="meters"></div>
+<script>
+const DATA = {
+ fam: {
+  '注入类 (sqli/cmdi/ssti...)': {full:2, partial:8, none:4, wired:1, wiredNames:['sqli* (sqlmap，默认关)']},
+  '前端/请求 (xss/cors/crlf...)': {full:0, partial:7, none:1, wired:0, wiredNames:[]},
+  '暴露/泄露': {full:8, partial:4, none:1, wired:4, wiredNames:['swagger_api_doc','nacos_exposure','source_code_leak','container_platform_exposure']},
+  '中间件/反序列化': {full:2, partial:8, none:0, wired:0, wiredNames:[]},
+  '网络/TLS/DNS/文件': {full:1, partial:6, none:2, wired:1, wiredNames:['tls_security']},
+  '认证/授权': {full:0, partial:5, none:3, wired:0, wiredNames:[]},
+  '云/容器/IaC': {full:2, partial:0, none:0, wired:1, wiredNames:['iac_misconfig']},
+  '业务/逻辑/专项': {full:2, partial:5, none:16, wired:0, wiredNames:[]},
+  '其他': {full:1, partial:5, none:1, wired:0, wiredNames:[]},
+ },
+ gap: [
+  ['声称 full 的引擎', 18, 4, '22% —— 14 条还没核；今天回退了 spring_actuator/docker-daemon 这类假覆盖'],
+  ['声称该用工具的引擎', 66, 6, '9% —— 判定权真正交给工具的只有这 6 条'],
+  ['nuclei 模板库存', 13742, '—', '三条线实际加载面：CVE(critical,high)+面板(3 目录全档)+TLS(ssl/low)'],
+  ['partial 档核对进度', 48, 11, '23% —— 其中只有 2 个能真交判定权，6 个只能追加'],
+ ],
+ meters: [
+  ['干净全量测试', 9806, 9806, '0 failed（r70 正式；r72 在跑）'],
+  ['工具结论出处贯通', 100, 100, 'judged_by → 报告 → SARIF → HTML 卡'],
+  ['三态语义守卫', 100, 100, 'executed=False ⇒ None，绝不冒充干净'],
+  ['假覆盖防护', 100, 100, '回退+守卫+URL 身份归一+文件粒度'],
+  ['partial 档核对', 11, 48, '23%'],
+  ['claimed-full 核对', 4, 18, '22%'],
+  ['APTS 合规自评', 58.2, 100, '58.2%（ weakest: Human Oversight 50%）'],
+ ],
+};
+const C = {full:'#3fb950', partial:'#d29922', none:'#8b949e', wired:'#58a6ff'};
+const famEl = document.getElementById('fam');
+for (const [name, d] of Object.entries(DATA.fam)) {
+  const total = d.full + d.partial + d.none;
+  const row = document.createElement('div');
+  let segs = '', left = 0;
+  for (const k of ['full','partial','none']) {
+    const w = (d[k] / total * 100);
+    segs += `<div class='seg' style='left:${left}%;width:${w}%;background:${C[k]}'></div>`;
+    left += w;
+  }
+  row.innerHTML = `<div style='font-size:12px;margin-top:8px'>${name} — 共 ${total} 引擎，真接线 ${d.wired} ${d.wiredNames.length ? '（'+d.wiredNames.join(', ')+'）' : ''}</div>` +
+    `<div class='bar'>${segs}</div>`;
+  famEl.appendChild(row);
+}
+const gapEl = document.getElementById('gap');
+gapEl.innerHTML = '<tr><th>口径</th><th>声称</th><th>实证</th><th>备注</th></tr>' +
+  DATA.gap.map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td><td>${r[2]}</td><td>${r[3]}</td></tr>`).join('');
+const mEl = document.getElementById('meters');
+for (const [label, cur, max, note] of DATA.meters) {
+  const pct = (cur / max * 100).toFixed(0);
+  const color = pct >= 90 ? '#3fb950' : (pct >= 50 ? '#d29922' : '#f85149');
+  mEl.innerHTML += `<div style='margin:10px 0'><span style='font-size:12px;width:180px;display:inline-block'>${label}</span>` +
+    `<span class='gauge'><span class='fill' style='width:${pct}%;background:${color}'></span></span>` +
+    `<span style='font-size:12px;margin-left:10px'>${pct}% · ${note}</span></div>`;
+}
+</script></body></html>

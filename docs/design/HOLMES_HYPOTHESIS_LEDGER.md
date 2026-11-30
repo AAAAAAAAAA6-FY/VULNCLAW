@@ -38,7 +38,7 @@ grep -ril "福尔摩斯|holmes|sherlock|detective|deduction"  →  零命中
 |---|---|---|---|
 | **A 线索引擎** | `ai/core.py:2679 ClueGenerator` / `:2905 ClueEngine` | 从「基线响应 vs 攻击响应」的单次差异生成可疑线索（状态码/时间/WAF/参数/支付/IDOR），规则过滤"一眼假" | 单次差异**不能**建立跨请求因果；无持久状态 ⇒ 不能累积或撤销假设 |
 | **B 独立裁决** | `core/adjudication.py` | 把 finding 摊成自解释证据包，如实列出 missing；记录复核者裁决与四个量 | **事后**证据复核，不会自动产生下一次区分实验 |
-| **C AI 投票** | `ai/v100/phases/phases_verify.py` | 证据打包喂 LLM 投票 → verdict；QPS 降级时改走技术验证+本地规则 | 多次投票**共享同一份证据**，不能增加独立事实或排除混杂因素 |
+| **C AI 投票** | `ai/orchestration/phases/phases_verify.py` | 证据打包喂 LLM 投票 → verdict；QPS 降级时改走技术验证+本地规则 | 多次投票**共享同一份证据**，不能增加独立事实或排除混杂因素 |
 | **D ReAct 深挖** | `ai/dispatcher.py ReActAgent` | 选工具、执行探测、按观察继续；每参数 ≤5 轮、预算 150s | 无假设台账与预先声明的判据 ⇒ 轨迹无法证明它**排除了哪些**解释 |
 
 接线实测：
@@ -291,6 +291,7 @@ RED 对照：去掉 R2 封顶 / 让 R3 用历史结论顶状态 ⇒ **2 项守�
 ### 未落地（如实记录，不是"已完成"）
 
 1. **影子仍默认关闭，尚未接管判定** —— 它是并行观察层，不是生产权威。
+   （2026-12-01 更新：「默认关闭」已过时——`config/settings.py:1243-1249` `hypothesis_ledger_enabled` 现默认 **True**（P1-8 受限转正：读取型四腿影子默认启用，reportable 仍由 evaluate_four_legs 独家决定；链式实验执行路径 experiment_protocol_enabled 仍默认 False；env `HYPOTHESIS_LEDGER_ENABLED=0` 可整体关闭）。「尚未接管判定」仍成立。历史原文保留。）
    需先积累"分歧"样本再评估是否接管。
 2. **A 的 clue 未绑定 `hypothesis_id`** —— 线索仍是自由文本描述，
    写不出区分实验的 clue 目前仍会流向漏洞判断。

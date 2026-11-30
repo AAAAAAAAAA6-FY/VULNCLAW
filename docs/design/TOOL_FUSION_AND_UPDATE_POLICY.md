@@ -10,7 +10,7 @@
 
 | # | 结论 | 关键证据 |
 |---|---|---|
-| 1 | **声明 ≠ 接线** 这个病已被系统性治理，但**只有 `port_scan` 一条能力真正进入链式调度**；其余 15 条能力链目前只是 YAML 数据。 | `src/vulnclaw/core/capability_dispatch.py:33` 是全项目**唯一**的 `register_handler` 调用点；`dispatch(` 的真实调用点只有 `src/vulnclaw/modules/recon.py:1691`；模块 docstring 自己写明这一点：`capability_dispatch.py:5-9`「全项目唯一让它参与真实调度的地方是 `modules/recon.py::PortScanner._port_scan_order()`」 |
+| 1 | **声明 ≠ 接线** 这个病已被系统性治理，但**只有 `port_scan` 一条能力真正进入链式调度**；其余 15 条能力链目前只是 YAML 数据。 | `src/vulnclaw/core/capability_dispatch.py:33` 是全项目**唯一**的 `register_handler` 调用点；`dispatch(` 的真实调用点只有 `src/vulnclaw/modules/recon.py:1691`；模块 docstring 自己写明这一点：`capability_dispatch.py:5-9`「全项目唯一让它参与真实调度的地方是 `modules/recon.py::PortScanner._port_scan_order()`」（2026-12-01 更新：口径已过时——能力链 handler 现注册 **5 条**：`modules/recon.py:685` liveness→httpx、`:795` sqli_deep→sqlmap、`:796` xss_deep→dalfox、`:797` secret_scan→gitleaks、`:2040` port_scan（工厂注册）；`capability_dispatch.py:33` 现为 docstring 用法示例，非调用点。历史原文保留。） |
 | 2 | **死声明 1 个、无任何执行接线 4 个**：`amass` 在 `src/` 内零调用点（9 处出现全在治目 YAML 里）；`dalfox`/`naabu`/`curl` 仅存在于 `ai/tools.py` 的 AI spec 表与兜底文案里。 | `tool_directory.yaml:171/:174-189/:286/:288`（amass 全部出现）；`ai/tools.py:318`(dalfox) `:327`(naabu) `:335`(curl)；`core/tool_registry.py:48/:51`（兜底文案）。注：这三个**不是**完全死代码 —— `ai/tools.py:288` 的 `CLITool.execute()` 会 `run_tool(self.name,...)`，因此二者在二进制存在时可被 AI 层执行，真正的缺口是该表用 `get_tool_path(name)` 判定（`ai/tools.py:341`）而非 `tool_available`，与项目铁律（`modules/recon.py:588-595` 记录的历史缺陷）不一致 |
 | 3 | **直连 `subprocess` 38 处、余量只有 2**（不是"4 格空闲"）；其中 **11 处（29%）在 5 个适配器里，完全绕过 `tool_governance`**。 | 守卫基线 `tests/test_tool_wiring_regressions.py:792` `_SRC_SUBPROCESS_BASELINE=40`，`:805` `_ALLOWED_SRC_MARGIN=frozenset({2})`，守卫测试 `:940`；实测 38。适配器：`code/engines/codeql_adapter.py:118,:152`、`semgrep_adapter.py:198`、`slither_adapter.py:111`、`trivy_adapter.py:214`、`deepsec/sqlmap_wrapper.py:260,:645,:868,:962,:1039,:1172` |
 | 4 | **purge 本机并非原版**：本地 cwd 补丁（`lib/cwd-variable.js` 新增 + `lib/index.js` 改写）确实活着，但 `update.js` 的 `COPY_NAMES` 含 `"lib"` ⇒ 一次手动更新就会整目录覆盖、回滚补丁；且**状态元数据自相矛盾**（文件已改却记 `customized:false`）。 | `~/.dsh/profiles/desktop/node_modules/dsh-purge/lib/update.js:20-32`（COPY_NAMES 含 lib）、`:893-911`（overlay 先 `rm -rf lib` 再 `cp`）、`:958`(`applyUpdate`)、`:1112-1119`（`autoUpdateIfNeeded` 恒返回 `skipped:"manual-only"` ⇒ 启动永不自动升级）；实测 `lib/index.js` sha256 前 16 位 `06427cce9b33d9c9` == 本地补丁包 `patched/index.js`，≠ `pristine/index.js`(`a72b38c936a167cd`)；`~/.dsh/dsh-purge/override-state.json` `customized:false` |
@@ -38,10 +38,23 @@
 | `interactsh-client` | oob | safe | 1.1.10 | 有 | oob | resolve_tool_path + run_tool | core/oob_channel.py:146,:1075,:1452/:1094 |
 | `ffuf` | dir_brute | guarded | 2.1.0 | 有 | dir_brute | run_tool | modules/vuln_scanner/directory_ffuf.py:431 |
 | `trivy` | sast | safe | 0.74.0 | 有 | secret_scan,sast | get_tool_path + **直连 subprocess（无治理）** | code/engines/trivy_adapter.py:129; dag/executor.py:753; engines/iac_misconfig_engine.py:276; runners/code_audit_runner.py:415 |
+
+## 采纳优先铁律（2026-11-24，叶令）
+
+1. **能抄则抄**：任何新能力/组件实现前，必须先实测通道检索成熟开源等价物（pip index / github releases / codeload / gitee），有则优先接入专业组件，自研只做胶水与平台适配。
+2. **抄完必记**：每次采纳（新工具/新库/新语料/新模板）必须在当日账本 `.codebuddy/memory/YYYY-MM-DD.md` 登记：来源、版本、获取通道实测证据、验收命令与输出、接线方式（旁路/替换）。
+3. **先声明后落地**：二进制工具进 `thirdparty/` 前先登记 `tool_directory.yaml`；Python 库进 venv 后留存 `pip show` 证据。
+4. **自研须对照**：无法直接抄而必须自研的组件，交付时必须附「与最接近专业替代的对照实验」证据，并在采纳审计总表登记为「无替代/需改造」。
+5. **年度巡检**：采纳审计总表（本文档§采纳审计总表）每季度重跑通道探针，更新版本与可达性。
+
+## 采纳审计总表
+
+> 三份分册由采纳审计代理产出（检测面/基础设施/知识与语料面），合并后登记于此；当前状态与通道事实以实测为准。
+
 | `gitleaks` | secret_scan | safe | — | 有 | secret_scan | run_tool + tool_available | modules/collectors.py:155/:164 |
 | `gau` | endpoint_discovery | safe | — | 有 | endpoint_discovery | 动态名 run_tool（`_fetch_one_historical`） | modules/recon.py:2226/:2232/:2243 |
 | `katana` | endpoint_discovery | safe | — | 有 | endpoint_discovery | run_tool | modules/recon.py:2398 |
-| `sqlmap` | sqli_deep | guarded | — | 有 | sqli_deep | get_tool_path + **直连 subprocess（无治理）** | ai/v100/phases/phases_executor.py:3001; deepsec/sqlmap_wrapper.py:373 |
+| `sqlmap` | sqli_deep | guarded | — | 有 | sqli_deep | get_tool_path + **直连 subprocess（无治理）** | ai/orchestration/phases/phases_executor.py:3001; deepsec/sqlmap_wrapper.py:373 |
 | `nmap` | port_scan | guarded | — | 有 | port_scan | run_tool + tool_available | modules/recon.py:1339/:1349-1350；解析器注册 core/capability_dispatch.py:33；调度入口 modules/recon.py:1691 |
 | `arjun` | param_discovery | safe | — | 有 | param_discovery | run_tool + tool_available | modules/vuln_scanner/cve_nuclei.py:86/:93 |
 | `naabu` | port_scan | guarded | — | 有 | port_scan | **仅 AI spec + 兜底文案**（无 src 执行路径） | ai/tools.py:327; core/tool_registry.py:48; modules/recon.py:1631（注释：解析器缺失不调度） |
@@ -59,7 +72,7 @@
 | `anew` | endpoint_discovery | safe | 0.1.1 | 有 | — | run_tool | modules/recon.py:2714 |
 | `cdncheck` | fingerprint | safe | 1.3.1 | 有 | — | run_tool | modules/recon.py:2569 |
 | `unfurl` | endpoint_discovery | safe | 0.4.3 | 有 | — | run_tool | modules/recon.py:2689 |
-| `wevtutil` | host_forensics | safe | — | 有 | host_forensics | run_tool + tool_available | modules/forensics/host_collector.py:391/:401（唯一真实调用点；ai/v100/phases/phases_report.py:598,:1099 只是**注释**里声明「只读走 run_tool」，不是调用点） |
+| `wevtutil` | host_forensics | safe | — | 有 | host_forensics | run_tool + tool_available | modules/forensics/host_collector.py:391/:401（唯一真实调用点；ai/orchestration/phases/phases_report.py:598,:1099 只是**注释**里声明「只读走 run_tool」，不是调用点） |
 | `__ctf_fixture__` | local_fixture | safe | — | 无（故意） | — | run_tool 特判 | core/tool_registry.py:1313 |
 | `__ctf_scanner__` | ctf_scan_wrapper | safe | — | 无（故意） | — | run_tool 特判 | core/tool_registry.py:1313 |
 
@@ -319,3 +332,71 @@ venv\Scripts\python.exe -P _runtime_cache\tmp\llm_review.py --prompt-file <提�
 3. **`dalfox`/`naabu`/`curl` 的 AI 层是否真的被用过** —— 无调用日志可查，因此第 4 步把它们归为"声明口径不清"而非"死声明"，这一定性可能偏保守。
 4. **purge 补丁的"适用前置版本"未知** —— `~/.dsh/dsh-purge-cwdvar-fix` 里没有机器可读的版本约束字段，第 3 步的"补丁适用性校验"需要先补这个字段。
 5. **`docs/reports/PURGE_INTEGRATION.md` 声明的 75 个 bash 块，实测 78 个** —— 文档已漂移，本文未去改它（该文件不在 git 跟踪内）。
+
+## 采纳优先铁律（2026-11-24，叶令）
+
+1. **能抄则抄**：任何新能力/组件实现前，必须先实测通道检索成熟开源等价物（pip index / github releases / codeload / gitee），有则优先接入专业组件，自研只做胶水与平台适配。
+2. **抄完必记**：每次采纳（新工具/新库/新语料/新模板）必须在当日账本 .codebuddy/memory/YYYY-MM-DD.md 登记：来源、版本、获取通道实测证据、验收命令与输出、接线方式（旁路/替换）。
+3. **先声明后落地**：二进制工具进 thirdparty/ 前先登记 tool_directory.yaml；Python 库进 venv 后留存 pip show 证据。
+4. **自研须对照**：无法直接抄而必须自研的组件，交付时必须附「与最接近专业替代的对照实验」证据，并在采纳审计总表登记为「无替代/需改造」。
+5. **季度巡检**：采纳审计总表（本章）每季度重跑通道探针，更新版本与可达性。
+
+## 采纳审计总表
+
+> 分册由采纳审计代理产出（inv-engines 检测面 / inv-infra 基础设施 / inv-knowledge 知识语料面），lead 合并登记于此；分册另存 docs/reports/。通道事实以实测为准。
+
+## 存量登记（已采用清单 · 2026-11-24 首次全量入册）
+
+> 维护口径：二进制层以 tool_directory.yaml 的 ver 字段为权威（版本钉定+SHA256 校验）；
+> Python 库层以 venv pip freeze 为权威；新鲜度矩阵由 inv-knowledge 审计代理持续更新。
+
+### ① 二进制工具舰队（tool_directory.yaml 已声明 · 31 项）
+
+| 工具 | capability | 升级通道 |
+|---|---|---|
+| nuclei | template_scan | github releases（实测可达） |
+| ysoserial / zap / mitmdump | 反序列化 / 代理 | github / 官方站点 |
+| subfinder / httpx / interactsh-client / ffuf / katana / gau / anew / cdncheck / unfurl / naabu | 侦查与 OOB | projectdiscovery releases（实测可达） |
+| trivy | iac_misconfig | github releases（0.74.0 在位；compose 盲区已由 CM 通道补齐） |
+| gitleaks / trufflehog | secret_scan | github releases |
+| feroxbuster / nikto / arjun / rad | dir_brute / web_probe / param_discovery | github |
+| sqlmap | sqli_deep | github |
+| nmap / rustscan / fscan | port_scan | 官方 |
+| curl / EHole / dalfox / wevtutil | 辅助 | 各自上游 |
+| semgrep / codeql / slither | sast（适配器直连） | pypi / github |
+| amass | subdomain（死声明——治理文档①②已录） | — |
+
+### ② Python 库层（venv 232 包 · 关键项实测）
+
+| 库 | 版本 | 用途 | 升级通道 |
+|---|---|---|---|
+| patchright / playwright | 1.64.4 / 1.61.0 | SPA 渲染双后端 | pypi.org 直连（实测可用） |
+| scrapling | 0.5.1 | 隐身 fetch | 同上 |
+| httpx / aiohttp | 0.28.1 / （freeze 全量） | HTTP 客户端治理面 | 同上 |
+| PyJWT | 2.15.1 | jwt 引擎判据 | 同上 |
+| dnspython | 2.8.0 | dns 解析判据 | 同上 |
+| lxml / PyYAML | 6.1.3 / 6.0.3（本地 wheel 装入） | 解析 | 本地 wheel 通道（_runtime_cache/verify/acc/wheels） |
+| requests / beautifulsoup4 / rich / uvicorn | 2.34.2 / 4.15.0 / 15.0.0 / 0.54.0 | 基础设施 | 同上 |
+| pytest 9.1.1 + asyncio/timeout/xdist | — | 测试面 | 同上 |
+
+### ③ 知识与语料（今日入册）
+
+| 语料 | 规模 | 通道 | 状态 |
+|---|---|---|---|
+| Vulhub gitee 镜像 | 117MB / 1403 文件 / 88 产品族 | gitee.com/vulhub/vulhub（实测 200） | ✅ 已用于真值审计 |
+| 官方 nuclei-templates | 整包（codeload 实测 200） | codeload.github.com | 🔄 pro-templates-official 获取中 |
+| interactsh 外部云通道 | oast.pro/oast.fun | 实测注册+DNS 往返 | ✅ 闭环 |
+| Checkov / KICS / Schemathesis | 3.4.9 / v2.2.1 / 4.34.2 | pypi 直连 / github release / pypi 直连 | 🔄 三方对照审计中（pro-iac-crosscheck 等） |
+
+### 分册三：知识与语料面（inv-knowledge · 2026-11-24）
+
+> 全表见 docs/reports/ADOPTION_INV_KNOWLEDGE.md。核心发现：官方 nuclei-templates 本地未持久化（nuclei-tmp-* ×7 更新中断残留）而 codeload 整包通道 200 可达；引擎模板消费面仅触达官方 14,224 模板中 2 个子目录；ffuf/subfinder/interactsh 存在治目↔磁盘版本漂移（3 处）；9 工具落后、osv-scanner v2.7.1 与 retire.js 数据面可立即抄；SecLists 字典经 gitee 镜像字节级验真。
+> 分册 Top5：①官方模板整包落盘（P0）②SecLists 字典（P0）③retire.js 数据面（P1）④osv-scanner 接管版本判定（P1）⑤治目漂移修复+批量升级（P1）。
+
+### 分册二：基础设施面（inv-infra · 2026-11-24）
+
+> 全表见 docs/reports/ADOPTION_INV_INFRA.md。17 组件×4 分类形态。核心发现：z3-solver 5.4.1.0 装 venv 即启用 symbolic 预留交叉验证后端（零代码）；stix2 3.0.2 为 siem_export 补 --format stix 纯增量；Ray 2.60.1 有 cp314 win wheel；promptfoo npm 0.126.0（PyPI 同名 0.2.0 是假包）；jinja2 未入依赖段（同型缺口）；ECS schema 唯一通道=codeload zip。Top5：stix2 导出/z3 装即用/promptfoo npm 旁路/gatus YAML 导出器/jinja2 依赖声明补齐。
+
+### 分册四：契约模糊对照（pro-contract-schemathesis · 2026-11-24）
+
+> 全表见 docs/reports/PRO_CONTRACT_SCHEMATHESIS.md。核心结论：Schemathesis 4.34.2（3.14 直装成功，MIT）在 7 种子缺陷上 12 unique 全命中且 4.x stateful 已自动推断资源链（我方免 links 优势被对齐）；我方真实差异化=预算纪律（≤24 请求 vs 数千）+ 低噪声（clean 0 finding）+ stdlib 零依赖 + 10 键 finding 直连——**旁路互补非替换**。我方 6 盲区（B1 响应 schema 校验/B2 负向接受/B5 use-after-free/B6 状态码声明面等）已附补法建议。裁决：旁路工具形态接入（st run 子进程 + JSON→10 键映射），须先声明 tool_directory + subprocess 走 run_tool 治理网——接线排队。

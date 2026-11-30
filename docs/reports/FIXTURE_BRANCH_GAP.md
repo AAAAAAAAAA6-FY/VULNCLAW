@@ -28,7 +28,7 @@
 | `cloud_container_exposure` | 2 | 0 | OK |
 | `cmdi` | 8 | 0 | OK |
 | `confluence_exposure` | 2 | 2 | OK |
-| `container_platform_exposure` | 2 | 2 | OK |
+| `container_platform_exposure` | 2 | 0 | OK |
 | `container_security` | 2 | 0 | OK |
 | `cors` | 11 | 9 | OK |
 | `crlf` | 2 | 0 | OK |
@@ -76,7 +76,7 @@
 | `request_smuggling` | 2 | 2 | ORACLE(单测覆盖) |
 | `rfi` | 2 | 2 | OK |
 | `security_headers` | 15 | 16 | 疑似缺分支 |
-| `sequence_chain` | 3 | 2 | ORACLE(单测覆盖) |
+| `sequence_chain` | 3 | 3 | ORACLE(单测覆盖) |
 | `session` | 6 | 11 | 疑似缺分支 |
 | `shiro_rememberme` | 2 | 2 | OK |
 | `solr_exposure` | 2 | 2 | OK |
@@ -84,7 +84,7 @@
 | `spring4shell` | 2 | 1 | OK |
 | `spring_actuator` | 4 | 4 | OK |
 | `spring_cloud_gateway` | 2 | 1 | OK |
-| `sqli` | 14 | 1 | OK |
+| `sqli` | 14 | 3 | OK |
 | `ssi_injection` | 2 | 2 | OK |
 | `ssrf` | 13 | 2 | OK |
 | `ssti` | 7 | 0 | OK |

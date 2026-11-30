@@ -18,10 +18,10 @@
 
 ## 总览
 
-- 工具总数：**19**
-- 只读/本地：**8**；第三方情报查询：**2**；**真实发包：9**
+- 工具总数：**27**
+- 只读/本地：**16**；第三方情报查询：**2**；**真实发包：9**
 - 受 danger_guard 限制：**4**（另有 2 处间接闸门只有一半证据，见各工具详情里的 ⚠️ 项）
-- scope 执法（MCP 层，处理函数里真实出现的调用）：白名单 **2** ／ 仅 scheme **7** ／ 不校验 **10**
+- scope 执法（MCP 层，处理函数里真实出现的调用）：白名单 **2** ／ 仅 scheme **9** ／ 不校验 **16**
 - 其中 **5** 把工具的请求经 `http_client` 发出 ⇒ 另受该层 `_scope_guard` 事件钩子约束（**独立维度**，不等于 MCP 白名单）
 - 默认配置下不可用：http.probe
 
@@ -29,8 +29,16 @@
 
 | 工具 | 分类 | 碰目标 | danger_guard | scope 执法 | 默认可用 |
 |---|---|---|---|---|---|
+| `agent.list` | 只读/本地（不出网） | 否 | 否 | 不校验目标域 | 是 |
+| `agent.status` | 只读/本地（不出网） | 否 | 否 | 不校验目标域 | 是 |
 | `browser.explore` | **真实发包**（对目标产生流量） | 是 | 否 | 仅 scheme 校验（**不过白名单**） | 是 |
 | `code.audit` | 第三方情报查询（不碰授权目标） | 否 | 否 | 不校验目标域 | 是 |
+| `deep_dive.brief` | 只读/本地（不出网） | 否 | 否 | 仅 scheme 校验（**不过白名单**） | 是 |
+| `deep_dive.feedback` | 只读/本地（不出网） | 否 | 否 | 不校验目标域 | 是 |
+| `deep_dive.finish` | 只读/本地（不出网） | 否 | 否 | 不校验目标域 | 是 |
+| `deep_dive.progress` | 只读/本地（不出网） | 否 | 否 | 不校验目标域 | 是 |
+| `deep_dive.start` | 只读/本地（不出网） | 否 | 否 | 仅 scheme 校验（**不过白名单**） | 是 |
+| `deep_dive.submit` | 只读/本地（不出网） | 否 | 否 | 不校验目标域 | 是 |
 | `engine.list` | 只读/本地（不出网） | 否 | 否 | 不校验目标域 | 是 |
 | `engine.run` | **真实发包**（对目标产生流量） | 是 | 否 | ALLOWED_SCOPE 白名单（fail-closed） | 是 |
 | `exploit.verify` | **真实发包**（对目标产生流量） | 是 | 是 | 仅 scheme 校验（**不过白名单**） | 是 |
@@ -50,6 +58,50 @@
 | `verify.gateway` | **真实发包**（对目标产生流量） | 是 | 是 | 不校验目标域 | 是 |
 
 ## 逐工具详情（含 JSON Schema）
+
+### `agent.list`
+
+列出深挖层可用后端（本地 ReAct / 远程 mcp·cli），标注是否可用与原因。启动扫描前用它确认这一轮接了哪些 agent。
+
+- **分类**：只读/本地（不出网）
+- **处理函数**：`_tool_agent_list`（分发映射已命中）
+- **scope 执法（MCP 层）**：不校验目标域 —— 处理函数不校验入参目标域（目标来自本地上传物/参数组合）
+- **scope 执法（HTTP 层）**：无 —— 无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）
+- **配置闸**：`deep_dive_strategy`（默认 escalate）
+- **annotations**：{"idempotentHint": true, "openWorldHint": false, "readOnlyHint": true}
+
+```json
+{
+  "name": "agent.list",
+  "description": "列出深挖层可用后端（本地 ReAct / 远程 mcp·cli），标注是否可用与原因。启动扫描前用它确认这一轮接了哪些 agent。",
+  "inputSchema": {
+    "type": "object",
+    "properties": {}
+  }
+}
+```
+
+### `agent.status`
+
+深挖层运行视图：可用后端、预算上限、已花金额/次数、agent 对扫描器的反馈统计。
+
+- **分类**：只读/本地（不出网）
+- **处理函数**：`_tool_agent_status`（分发映射已命中）
+- **scope 执法（MCP 层）**：不校验目标域 —— 处理函数不校验入参目标域（目标来自本地上传物/参数组合）
+- **scope 执法（HTTP 层）**：无 —— 无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）
+- **配置闸**：`deep_dive_strategy`（默认 escalate）
+- **annotations**：{"idempotentHint": true, "openWorldHint": false, "readOnlyHint": true}
+
+```json
+{
+  "name": "agent.status",
+  "description": "深挖层运行视图：可用后端、预算上限、已花金额/次数、agent 对扫描器的反馈统计。",
+  "inputSchema": {
+    "type": "object",
+    "properties": {}
+  }
+}
+```
 
 ### `browser.explore`
 
@@ -118,6 +170,253 @@
     },
     "required": [
       "repo"
+    ]
+  }
+}
+```
+
+### `deep_dive.brief`
+
+取深挖任务书（target/scope/focus/seed_findings/endpoints/预算/工具白名单/输出契约）。只读，不占预算；agent 用它建立上下文。
+
+- **分类**：只读/本地（不出网）
+- **处理函数**：`_tool_deep_dive_brief`（分发映射已命中）
+- **scope 执法（MCP 层）**：仅 scheme 校验（**不过白名单**） —— 只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单
+- **scope 执法（HTTP 层）**：无 —— 无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）
+- **annotations**：{"openWorldHint": false, "readOnlyHint": true}
+
+```json
+{
+  "name": "deep_dive.brief",
+  "description": "取深挖任务书（target/scope/focus/seed_findings/endpoints/预算/工具白名单/输出契约）。只读，不占预算；agent 用它建立上下文。",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "target": {
+        "type": "string",
+        "description": "目标 URL（精确到单点）"
+      },
+      "focus": {
+        "type": "object",
+        "description": "线索：type/url/parameter/evidence"
+      },
+      "endpoints": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "已发现的端点（建议 ≤20 条）"
+      }
+    },
+    "required": [
+      "target"
+    ]
+  }
+}
+```
+
+### `deep_dive.feedback`
+
+把「扫描器自身的问题」反馈回来：漏报引擎、误报判据过宽、引擎超时、缺能力、配置错误。会落 feedback.jsonl 并同时进入人工复核台账，用于后续修判据。
+
+- **分类**：只读/本地（不出网）
+- **处理函数**：`_tool_deep_dive_feedback`（分发映射已命中）
+- **scope 执法（MCP 层）**：不校验目标域 —— 处理函数不校验入参目标域（目标来自本地上传物/参数组合）
+- **scope 执法（HTTP 层）**：无 —— 无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）
+- **annotations**：{"idempotentHint": false, "openWorldHint": false, "readOnlyHint": false}
+
+```json
+{
+  "name": "deep_dive.feedback",
+  "description": "把「扫描器自身的问题」反馈回来：漏报引擎、误报判据过宽、引擎超时、缺能力、配置错误。会落 feedback.jsonl 并同时进入人工复核台账，用于后续修判据。",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "kind": {
+        "type": "string",
+        "description": "engine_miss / false_positive / engine_timeout / judge_too_wide / missing_capability / misconfig / other"
+      },
+      "detail": {
+        "type": "string",
+        "description": "现象、复现步骤、期望行为"
+      },
+      "target": {
+        "type": "string"
+      },
+      "task_id": {
+        "type": "string"
+      },
+      "backend": {
+        "type": "string"
+      },
+      "evidence": {
+        "type": "object",
+        "description": "可选：请求/响应片段或引擎名"
+      }
+    },
+    "required": [
+      "kind",
+      "detail"
+    ]
+  }
+}
+```
+
+### `deep_dive.finish`
+
+收尾一次深挖任务：写入小结与命中数，供成本账与复盘。
+
+- **分类**：只读/本地（不出网）
+- **处理函数**：`_tool_deep_dive_finish`（分发映射已命中）
+- **scope 执法（MCP 层）**：不校验目标域 —— 处理函数不校验入参目标域（目标来自本地上传物/参数组合）
+- **scope 执法（HTTP 层）**：无 —— 无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）
+- **annotations**：{"idempotentHint": false, "openWorldHint": false, "readOnlyHint": false}
+
+```json
+{
+  "name": "deep_dive.finish",
+  "description": "收尾一次深挖任务：写入小结与命中数，供成本账与复盘。",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "task_id": {
+        "type": "string"
+      },
+      "summary": {
+        "type": "string"
+      },
+      "findings": {
+        "type": "integer"
+      },
+      "backend": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "task_id"
+    ]
+  }
+}
+```
+
+### `deep_dive.progress`
+
+上报进度（轮数/累计花费/当前在做什么），用于预算监控与中断判断。
+
+- **分类**：只读/本地（不出网）
+- **处理函数**：`_tool_deep_dive_progress`（分发映射已命中）
+- **scope 执法（MCP 层）**：不校验目标域 —— 处理函数不校验入参目标域（目标来自本地上传物/参数组合）
+- **scope 执法（HTTP 层）**：无 —— 无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）
+- **annotations**：{"idempotentHint": false, "openWorldHint": false, "readOnlyHint": false}
+
+```json
+{
+  "name": "deep_dive.progress",
+  "description": "上报进度（轮数/累计花费/当前在做什么），用于预算监控与中断判断。",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "task_id": {
+        "type": "string"
+      },
+      "turns": {
+        "type": "integer"
+      },
+      "usd": {
+        "type": "number"
+      },
+      "note": {
+        "type": "string"
+      },
+      "backend": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "task_id"
+    ]
+  }
+}
+```
+
+### `deep_dive.start`
+
+登记一次深挖任务并预留预算（不发起请求）。返回 task_id + 任务书。预算闸：单次 ≤ DEEP_DIVE_MAX_USD，每目标 ≤ DEEP_DIVE_TARGET_USD 且 ≤ DEEP_DIVE_MAX_CALLS 次。
+
+- **分类**：只读/本地（不出网）
+- **处理函数**：`_tool_deep_dive_start`（分发映射已命中）
+- **scope 执法（MCP 层）**：仅 scheme 校验（**不过白名单**） —— 只做 _normalize_target_url（http/https scheme 校验）；**不过** ALLOWED_SCOPE 白名单
+- **scope 执法（HTTP 层）**：无 —— 无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）
+- **annotations**：{"destructiveHint": false, "idempotentHint": false, "openWorldHint": false, "readOnlyHint": false}
+
+```json
+{
+  "name": "deep_dive.start",
+  "description": "登记一次深挖任务并预留预算（不发起请求）。返回 task_id + 任务书。预算闸：单次 ≤ DEEP_DIVE_MAX_USD，每目标 ≤ DEEP_DIVE_TARGET_USD 且 ≤ DEEP_DIVE_MAX_CALLS 次。",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "target": {
+        "type": "string"
+      },
+      "backend": {
+        "type": "string",
+        "description": "指定后端（local / 远程 agent 名）；留空=按 DEEP_DIVE_BACKENDS 自动"
+      },
+      "focus": {
+        "type": "object"
+      },
+      "seed_findings": {
+        "type": "array",
+        "items": {
+          "type": "object"
+        }
+      },
+      "endpoints": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "required": [
+      "target"
+    ]
+  }
+}
+```
+
+### `deep_dive.submit`
+
+提交一条深挖发现的漏洞。必须过 emitter 契约（type 必须在契约表内），并带 evidence 片段与复现命令；不合契约的会被拒绝并停放到复核台账（不会静默丢弃）。
+
+- **分类**：只读/本地（不出网）
+- **处理函数**：`_tool_deep_dive_submit`（分发映射已命中）
+- **scope 执法（MCP 层）**：不校验目标域 —— 处理函数不校验入参目标域（目标来自本地上传物/参数组合）
+- **scope 执法（HTTP 层）**：无 —— 无证据表明请求经 http_client（可能是子进程/第三方 SDK，本清单不断言其域校验）
+- **annotations**：{"destructiveHint": false, "idempotentHint": false, "openWorldHint": false, "readOnlyHint": false}
+
+```json
+{
+  "name": "deep_dive.submit",
+  "description": "提交一条深挖发现的漏洞。必须过 emitter 契约（type 必须在契约表内），并带 evidence 片段与复现命令；不合契约的会被拒绝并停放到复核台账（不会静默丢弃）。",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "task_id": {
+        "type": "string"
+      },
+      "backend": {
+        "type": "string"
+      },
+      "finding": {
+        "type": "object",
+        "description": "type/url/severity 必填；建议带 parameter/payload/evidence/reproduce_cmd"
+      }
+    },
+    "required": [
+      "task_id",
+      "finding"
     ]
   }
 }

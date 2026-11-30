@@ -57,8 +57,8 @@ flowchart LR
 
 | 模块 | 职责 |
 | --- | --- |
-| `ai/v100/orchestrator.py` | **主链路大脑** `V100Orchestrator`：阶段管道、模型池与降级、成本熔断、流式验证、checkpoint 续扫、阶段计时账本 |
-| `ai/v100/phases/__init__.py` | `bind_phase_methods()` 把 5 个阶段模块的函数以 `MethodType` 绑成编排器实例方法（少数静态工具函数直接挂） |
+| `ai/orchestration/orchestrator.py` | **主链路大脑** `V100Orchestrator`：阶段管道、模型池与降级、成本熔断、流式验证、checkpoint 续扫、阶段计时账本 |
+| `ai/orchestration/phases/__init__.py` | `bind_phase_methods()` 把 5 个阶段模块的函数以 `MethodType` 绑成编排器实例方法（少数静态工具函数直接挂） |
 | `phases_recon.py` | 侦察：子域、存活、端口、JS、爬虫、参数挖掘、Burp/Collaborator 收割、技术栈识别 |
 | `phases_taskgen.py` | 任务生成：端点 × 参数 × 引擎 → Task；`global_engines`（目标级引擎，如 `api_version`、`cache_poison`、`info_leak`）；`max_total_tasks` 膨胀上限 |
 | `phases_executor.py` | 执行：worker 池、`engine_bundle` 并发执行、ReAct 深挖、链路由、多智能体协调、冲突消解 |
@@ -97,11 +97,11 @@ recon → taskgen → [live_intake 动态喂料] → scan（同时启动 StreamV
 | --- | --- |
 | `ai/core.py` | AI 基座：LLMClient（OpenAI-compatible）、TokenBudget、ModelRouter、AgentRuleEngine、VectorMemory（ChromaDB，可降级）、ClueEngine/ClueGenerator、AdaptiveML、LocalLLM、ContextManager |
 | `ai/provider_failover.py` | 多 Provider 故障转移与降级 |
-| `ai/v100/rate_limiter.py` | 自适应限流（按响应码/延迟动态调 QPS，5xx 风暴自动降速） |
-| `ai/v100/local_filter.py` | 0 成本本地预筛选，减少 60–80% LLM 调用 |
-| `ai/v100/batch_processor.py` | 请求合批 |
-| `ai/v100/smart_queue.py` | 优先级任务队列（heapq，priority 1–10）+ 可选 RL bandit 排序 + 受保护任务豁免清理 |
-| `ai/v100/bandit*.py` | 上下文老虎机：训练 / 报告 / 飞轮 |
+| `ai/orchestration/rate_limiter.py` | 自适应限流（按响应码/延迟动态调 QPS，5xx 风暴自动降速） |
+| `ai/orchestration/local_filter.py` | 0 成本本地预筛选，减少 60–80% LLM 调用 |
+| `ai/orchestration/batch_processor.py` | 请求合批 |
+| `ai/orchestration/smart_queue.py` | 优先级任务队列（heapq，priority 1–10）+ 可选 RL bandit 排序 + 受保护任务豁免清理 |
+| `ai/orchestration/bandit*.py` | 上下文老虎机：训练 / 报告 / 飞轮 |
 | `ai/dispatcher.py` | Agent 体系：`ReActAgent`、`Blackboard`、`Mailbox`、`AgentNode`、`AgentCoordinator`（可寻址 agent 树）、`PayloadGenerator` |
 | `ai/tools.py` | Agent 可用工具集与能力声明 |
 | `ai/remote_agents.py` | 远程 Agent 协同；`ai/burp.py` Burp 集成；`ai/cost_router.py` 成本路由 |
@@ -147,7 +147,7 @@ recon → taskgen → [live_intake 动态喂料] → scan（同时启动 StreamV
 | --- | --- |
 | `core/mcp_server.py` | MCP Server（15 个工具）：`scan.start` / `scan.status` / `scan.findings` / `scan.api_audit` / `scan.danger_guard_status` / `browser.explore` / `exploit.verify` / `code.audit` / `scan.deep` / `scan.deep_remote` / `intel.lookup` / `engine.list` / `engine.run` / `burp.scan` / `burp.intruder`；支持 stdio 与 HTTP（Token + IP 白名单 + BanList） |
 | `dashboard/server.py` | FastAPI：状态/扫描/发现/Worker 查询 + `/ws` 实时推送 + `/metrics` |
-| `core/plugin_market.py` | 插件市场（安装/列出/更新/卸载）已接线；插件钩子注册已实现，**事件派发入口**（`dispatch_plugin_event` / `dispatch_plugin_event_sync`，载荷契约 v1 见模块 docstring）已实现并有契约守卫，但扫描链路 3 个调用锚点**待插入**（`ai/v100/orchestrator.py`，三处各一行）⇒ 锚点插入前扫描过程中不会真的产生事件 |
+| `core/plugin_market.py` | 插件市场（安装/列出/更新/卸载）已接线；插件钩子注册已实现，**事件派发入口**（`dispatch_plugin_event` / `dispatch_plugin_event_sync`，载荷契约 v1 见模块 docstring）已实现并有契约守卫，但扫描链路 3 个调用锚点**待插入**（`ai/orchestration/orchestrator.py`，三处各一行）⇒ 锚点插入前扫描过程中不会真的产生事件 |
 | `growth/bridges.py` | 自动成长：CVE 情报摄入 → 规则草稿；实战经验回灌（默认关闭） |
 
 ---
@@ -235,7 +235,7 @@ worker 取任务 → `core/scanner.run_engine()` → 原始 findings → `local_
 | 新 MCP 工具 | 在 `core/mcp_server.py` 的 tools 列表中追加 `{name, description, inputSchema}` 并实现分发分支 |
 | 换 LLM | `.env` 配 `AI_MODEL_CONFIGS` / `AI_MODELS`（OpenAI-compatible 即可，含 Ollama 本地）；多 Provider 自动 failover |
 | 接外部 Agent | 内置 `ReActAgent` / `AgentCoordinator` 走 MCP 与外部 Agent 平权 |
-| 插件 | `core/plugin_market.py` 安装到插件目录并注册钩子；钩子事件（on_scan_start / on_vuln_found / on_scan_end）的**派发入口已实现并有契约守卫**（`dispatch_plugin_event` / `dispatch_plugin_event_sync`，载荷契约 v1）；扫描链路上的 3 个调用锚点在 `ai/v100/orchestrator.py`，属另一 agent 的文件范围，**待插入**（三处各一行，补丁文本见 `_runtime_cache/verify/acc/WIRING_DONE.md`） |
+| 插件 | `core/plugin_market.py` 安装到插件目录并注册钩子；钩子事件（on_scan_start / on_vuln_found / on_scan_end）的**派发入口已实现并有契约守卫**（`dispatch_plugin_event` / `dispatch_plugin_event_sync`，载荷契约 v1）；扫描链路上的 3 个调用锚点在 `ai/orchestration/orchestrator.py`，属另一 agent 的文件范围，**待插入**（三处各一行，补丁文本见 `_runtime_cache/verify/acc/WIRING_DONE.md`） |
 
 ---
 
@@ -262,7 +262,7 @@ scan.py
      └─ runners/scan_runner.py::main_async
          ├─ check_environment / extract_target_cookies / try_instruction_login
          ├─ [--dag] dag/scheduler.DAGScheduler.run  → NODE_EXECUTORS
-         └─ [默认] ai/v100.run_v100_scan → V100Orchestrator.scan
+         └─ [默认] ai/orchestration.run_v100_scan → V100Orchestrator.scan
                 recon → taskgen → scan(+StreamVerify) → chain_router
                 → react_deep_dive → agent_coordinator → extras → verify → report
          └─ 落盘：report_generator（JSON/HTML/SARIF）+ coverage + report_diff + growth

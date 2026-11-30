@@ -1,6 +1,7 @@
 # 调度器容错与平台化超时治理设计
 
 > 状态：设计稿（未实施）。日期：2026-10-22。范围：vulnclaw 扫描调度栈（recon → taskgen → smart_queue → executor → engine → verify → coverage）。
+> 状态补充（2026-12-01 更新）：整体「未实施」定位已过时，改为**部分实施**——四层账本/原子预算已落地（`ai/orchestration/smart_queue.py:214-217` enqueued/completed/failed/budget 四本账初始化、`:451` `budget_snapshot()` 快照供对账器消费）+ Evidence 可复算锚（`core/evidence_ref.py`，P0-4）；对应 SYNTHESIS_EIGHT_TASKS 汇总表 P1-6~P1-9 行（超时删失聚合/原子预算/残差台账/LLM 全熔断）。其余项仍按设计稿口径保留。原文历史保留。
 > 约束：本文只做设计，不改 `src/`、不跑扫描、不启停靶场、不做 git 提交。所有论断都带 `文件路径:行号` 或本机实测数字。
 > 评审：双模型交叉评审（gpt-6-astra / claude-opus-5-5）产物见 §8，原始文件在 `_runtime_cache/tmp/`。
 
@@ -16,10 +17,10 @@
 
 | 类 | 根因 | 覆盖的坑 | 关键代码落点 |
 |---|---|---|---|
-| R-A 优先级编码失真 | 把"业务档位/价值/紧急度"压成一个可被通用数值变换的标量；调权器与业务档位**域不一致** | 坑1（优先级倒置） | `src/vulnclaw/ai/v100/phases/phases_taskgen.py:361`（12/11/10 三档）、`src/vulnclaw/ai/v100/bandit.py:146,148,158`（`max(1, min(10, ...))` 硬夹逼） |
-| R-B 预算无预留、无归属 | 任务在**读**剩余预算时不预留，事后扣减；多个任务各自读到"全额剩余" | 坑2（预算被大包吃光）、坑3（任务从未执行） | `src/vulnclaw/ai/v100/phases/phases_executor.py:751,766-783`（预算=min(自适应, 外层-80)）、`:1201-1227`（任务级 timeout 夹逼）、`src/vulnclaw/ai/v100/smart_queue.py:525-553`（预算耗尽整队清空） |
-| R-C 取消/超时传播不闭环 | 外层 deadline 只取消"自己这一层 await"，子进程与 agent 内部派生的 task 逃出取消链 | 坑6（阶段预算对 ReAct 无效，实测卡死 3h57m）、坑8（双实例/僵尸进程） | `src/vulnclaw/ai/v100/phases/phases_executor.py:1705`（`wait_for(agent.run(), timeout=per_budget)` 之外仍有退避 sleep）、`src/vulnclaw/core/tool_registry.py:661`（旧实现超时只取消等待、从不终止子进程）、`:467-487`（JobObject 仅兜底当前进程） |
-| R-D 失败被降级为"空" | 失败/跳过/未执行与"确实没有漏洞"在下游不可区分 | 坑4（落地期蒸发）、坑5（误降级）、坑7（熔断静默空转）、坑9（git 树损坏） | `src/vulnclaw/ai/core.py:769-775`（熔断跳过不记失败不抛错）、`src/vulnclaw/core/static_audit.py:227-228`（returncode!=0 静默 None）、`src/vulnclaw/ai/v100/phases/phases_executor.py:1473-1483`（bundle 引擎裁空 → return None 被上层当"无结果"） |
+| R-A 优先级编码失真 | 把"业务档位/价值/紧急度"压成一个可被通用数值变换的标量；调权器与业务档位**域不一致** | 坑1（优先级倒置） | `src/vulnclaw/ai/orchestration/phases/phases_taskgen.py:361`（12/11/10 三档）、`src/vulnclaw/ai/orchestration/bandit.py:146,148,158`（`max(1, min(10, ...))` 硬夹逼） |
+| R-B 预算无预留、无归属 | 任务在**读**剩余预算时不预留，事后扣减；多个任务各自读到"全额剩余" | 坑2（预算被大包吃光）、坑3（任务从未执行） | `src/vulnclaw/ai/orchestration/phases/phases_executor.py:751,766-783`（预算=min(自适应, 外层-80)）、`:1201-1227`（任务级 timeout 夹逼）、`src/vulnclaw/ai/orchestration/smart_queue.py:525-553`（预算耗尽整队清空） |
+| R-C 取消/超时传播不闭环 | 外层 deadline 只取消"自己这一层 await"，子进程与 agent 内部派生的 task 逃出取消链 | 坑6（阶段预算对 ReAct 无效，实测卡死 3h57m）、坑8（双实例/僵尸进程） | `src/vulnclaw/ai/orchestration/phases/phases_executor.py:1705`（`wait_for(agent.run(), timeout=per_budget)` 之外仍有退避 sleep）、`src/vulnclaw/core/tool_registry.py:661`（旧实现超时只取消等待、从不终止子进程）、`:467-487`（JobObject 仅兜底当前进程） |
+| R-D 失败被降级为"空" | 失败/跳过/未执行与"确实没有漏洞"在下游不可区分 | 坑4（落地期蒸发）、坑5（误降级）、坑7（熔断静默空转）、坑9（git 树损坏） | `src/vulnclaw/ai/core.py:769-775`（熔断跳过不记失败不抛错）、`src/vulnclaw/core/static_audit.py:227-228`（returncode!=0 静默 None）、`src/vulnclaw/ai/orchestration/phases/phases_executor.py:1473-1483`（bundle 引擎裁空 → return None 被上层当"无结果"） |
 
 ### 1.3 平台化"工具真实耗时不可得"的前提，只有一半成立
 
@@ -44,12 +45,12 @@
 
 | 段 | 组件 | 关键行 |
 |---|---|---|
-| ① 侦察产出 brief | `recon_wellknown()` 等写 `brief["crawled_endpoints"]` | `src/vulnclaw/ai/v100/phases/phases_recon.py:921-964`（:952 回填 crawled_endpoints）、:394-417（`_budget_slice` 预算切片）、:970-998（组2 三步并发：静态端点收割/迭代爬虫/well-known 探测） |
-| ② 任务生成 | `_is_manifest_basename` → `global_scan(engine=dependency_manifest)` | `src/vulnclaw/ai/v100/phases/phases_taskgen.py:78-103`（20 个清单 basename）、:2178-2192（端点池入口 + `_crawl_cap` 截断）、:2227-2228（scope 判定）、:2295-2299（清单 → dependency_manifest 映射）、:352-361（GT 直连引擎 12 档） |
-| ③ 优先级队列 | `PrioritizedTask` 堆 + bandit 调权 + 去重 + 老化 | `src/vulnclaw/ai/v100/smart_queue.py:73-115`（rank=priority+boost，数值大者先出队）、:232-355（add_task）、:245-249（bandit 调权）、:274-288（去重丢弃）、:291-304（队列满且优先级≤最低 ⇒ 丢弃）、:374-406（get_next_full）、:410-443（老化，:426 未开派发时禁老化）、:445-472（sentinel 广播） |
-| ④ 派发与预算 | worker 池 + 阶段预算 + 截止强制 | `src/vulnclaw/ai/v100/phases/phases_executor.py:741-784`（attack 预算=min(自适应,外层-80)；:766-780 完整性模式放宽）、:793-887（worker）、:934-993（watchdog，>300s 滞留强制回收）、:995-1052（孤儿任务侦测）、:1056-1106（deadline enforcer → `fail_all_pending`）、:2850-2897（预算耗尽任务逐条记 `skipped(budget_exhausted)`） |
-| ⑤ 任务级执行 | 单任务 timeout 夹逼 / bundle 拆包 | `src/vulnclaw/ai/v100/phases/phases_executor.py:1187-1236`（:1201-1208 完整性模式放宽；:1210 `timeout=max(10, min(_task_cap, budget))`；:1215-1227 bundle 乘数）、:1438-1450（慢引擎倍率 sqli/ssti=3.0、deser 系=1.5）、:1451-1634（bundle 执行，:1496-1527 子引擎 wait_for，:1473-1483 白名单裁空） |
-| ⑥ 落地与报告 | 校验 → 降级 → finding → 覆盖统计 | `src/vulnclaw/ai/v100/phases/phases_verify.py:698-753`（`_downgrade_unconfirmed_verdict`）、`src/vulnclaw/engines/base.py:313`（`_evidence_echo_signal`）、`src/vulnclaw/core/coverage.py:203`（`clean_claim_allowed`）、`src/vulnclaw/core/finding_lifecycle.py:28`、`src/vulnclaw/core/pending_review.py:62`（缺口原因表） |
+| ① 侦察产出 brief | `recon_wellknown()` 等写 `brief["crawled_endpoints"]` | `src/vulnclaw/ai/orchestration/phases/phases_recon.py:921-964`（:952 回填 crawled_endpoints）、:394-417（`_budget_slice` 预算切片）、:970-998（组2 三步并发：静态端点收割/迭代爬虫/well-known 探测） |
+| ② 任务生成 | `_is_manifest_basename` → `global_scan(engine=dependency_manifest)` | `src/vulnclaw/ai/orchestration/phases/phases_taskgen.py:78-103`（20 个清单 basename）、:2178-2192（端点池入口 + `_crawl_cap` 截断）、:2227-2228（scope 判定）、:2295-2299（清单 → dependency_manifest 映射）、:352-361（GT 直连引擎 12 档） |
+| ③ 优先级队列 | `PrioritizedTask` 堆 + bandit 调权 + 去重 + 老化 | `src/vulnclaw/ai/orchestration/smart_queue.py:73-115`（rank=priority+boost，数值大者先出队）、:232-355（add_task）、:245-249（bandit 调权）、:274-288（去重丢弃）、:291-304（队列满且优先级≤最低 ⇒ 丢弃）、:374-406（get_next_full）、:410-443（老化，:426 未开派发时禁老化）、:445-472（sentinel 广播） |
+| ④ 派发与预算 | worker 池 + 阶段预算 + 截止强制 | `src/vulnclaw/ai/orchestration/phases/phases_executor.py:741-784`（attack 预算=min(自适应,外层-80)；:766-780 完整性模式放宽）、:793-887（worker）、:934-993（watchdog，>300s 滞留强制回收）、:995-1052（孤儿任务侦测）、:1056-1106（deadline enforcer → `fail_all_pending`）、:2850-2897（预算耗尽任务逐条记 `skipped(budget_exhausted)`） |
+| ⑤ 任务级执行 | 单任务 timeout 夹逼 / bundle 拆包 | `src/vulnclaw/ai/orchestration/phases/phases_executor.py:1187-1236`（:1201-1208 完整性模式放宽；:1210 `timeout=max(10, min(_task_cap, budget))`；:1215-1227 bundle 乘数）、:1438-1450（慢引擎倍率 sqli/ssti=3.0、deser 系=1.5）、:1451-1634（bundle 执行，:1496-1527 子引擎 wait_for，:1473-1483 白名单裁空） |
+| ⑥ 落地与报告 | 校验 → 降级 → finding → 覆盖统计 | `src/vulnclaw/ai/orchestration/phases/phases_verify.py:698-753`（`_downgrade_unconfirmed_verdict`）、`src/vulnclaw/engines/base.py:313`（`_evidence_echo_signal`）、`src/vulnclaw/core/coverage.py:203`（`clean_claim_allowed`）、`src/vulnclaw/core/finding_lifecycle.py:28`、`src/vulnclaw/core/pending_review.py:62`（缺口原因表） |
 
 ### 2.2 端点池到引擎的传递链（本次重点复核的"清白链"）
 
@@ -167,7 +168,7 @@
 
 ### 4.5 失败即失败，禁止"空集当成功"（治 R-D / 坑7）
 - 熔断跳过必须产出**结构化状态** `skipped(circuit_open)`，而不是空返回（改 `ai/core.py:769-775` 的 `continue` 为"记录并继续"，并在阶段结束时按 `required_capabilities` 判定阶段态）：
-  - 所需 provider 全 OPEN ⇒ 阶段置 `DEGRADED`/**FAILED** 并向上传播（`ai/v100/phases/phases_verify.py:67` 的 `_llm_degraded` 是现成的判据入口）。
+  - 所需 provider 全 OPEN ⇒ 阶段置 `DEGRADED`/**FAILED** 并向上传播（`ai/orchestration/phases/phases_verify.py:67` 的 `_llm_degraded` 是现成的判据入口）。
 - bundle 引擎裁空已是正确形态（`phases_executor.py:1473-1483` 显式 `logger.error`），**global_scan 路径要同等对待**。
 - 报告层：`never_ran` 的引擎必须在报告里显式列出"未运行"，且 `clean_claim_allowed`（`core/coverage.py:203`）**必须**把 `never_ran` 纳入考虑（现 :206 刻意排除，需重新论证该决策）。
 - 验收：把 zhipu 熔断，阶段报告必须显示 `DEGRADED: llm_unavailable`，而不是"无漏洞"。
@@ -208,7 +209,7 @@
 
 | 语义 | 谁来定 | 是否计入工具运行时长 | 说明 |
 |---|---|---|---|
-| **排队截止** | 调度层（公平队列/配额） | 否 | 任务等了多久，与工具快慢无关；今天没有这一维（`src/vulnclaw/ai/v100/smart_queue.py:374-406` 出队即执行） |
+| **排队截止** | 调度层（公平队列/配额） | 否 | 任务等了多久，与工具快慢无关；今天没有这一维（`src/vulnclaw/ai/orchestration/smart_queue.py:374-406` 出队即执行） |
 | **工具执行截止** | 执行器（本文规则） | 是 | 工具单次调用的 soft/hard |
 | **任务执行截止** | 调度层（按预留额反推） | 是 | 一个 bundle 的总预算 = Σ 子引擎截止 + 清理期 |
 | **阶段/扫描截止** | 平台 | 是 | 最外层；**必须能真正终止**（见 §4.4） |
@@ -331,13 +332,13 @@ class ExecResult:
 
 | 优先级 | 机制 | 治的坑 | 改动面 | 验收成本 | ROI |
 |---|---|---|---|---|---|
-| P0 | 统一取消传播 + 进程组回收 + 硬期限后资源释放验证 | 6, 8 | `src/vulnclaw/core/tool_registry.py:775/1028`、`src/vulnclaw/ai/v100/phases/phases_executor.py:1705` | 注入式测试（永不返回的 agent / 睡 1h 子进程） | 最高：它是坑4/坑8 的共同上游，且今天"改 timeout 数值"完全无效 |
+| P0 | 统一取消传播 + 进程组回收 + 硬期限后资源释放验证 | 6, 8 | `src/vulnclaw/core/tool_registry.py:775/1028`、`src/vulnclaw/ai/orchestration/phases/phases_executor.py:1705` | 注入式测试（永不返回的 agent / 睡 1h 子进程） | 最高：它是坑4/坑8 的共同上游，且今天"改 timeout 数值"完全无效 |
 | P0 | 四层对账 ledger + 差集报表 | 3, 4, 5 | 新增 `_runtime_cache/ledger/` + 四处打点 | 复现 R19 场景 | 最高：把"看不见的漏报"变成"可指认的差集" |
-| P0 | 失败即失败（熔断跳过/裁空 → 结构化状态 + 阶段 DEGRADED） | 7, 4 | `src/vulnclaw/ai/core.py:769-775`、`src/vulnclaw/ai/v100/phases/phases_executor.py:1473-1483`、`src/vulnclaw/ai/v100/phases/phases_verify.py:67` | 把 zhipu 熔断跑一轮 | 最高：改动最小、语义最正 |
-| P1 | 原子预算预留 + 任务/阶段/工具/落地四本账 | 2, 3 | `src/vulnclaw/ai/v100/smart_queue.py:232/374`、`src/vulnclaw/ai/v100/phases/phases_executor.py:751/1210/1215` | 账目恒等式断言 | 高 |
-| P1 | PriorityTier 结构化 + bandit 只改 confidence + 入队断言 | 1 | `src/vulnclaw/ai/v100/bandit.py:136-158`、`src/vulnclaw/ai/v100/phases/phases_taskgen.py:359-361`、`src/vulnclaw/ai/v100/smart_queue.py:73-115` | 属性测试 + 影子排序 diff | 高 |
+| P0 | 失败即失败（熔断跳过/裁空 → 结构化状态 + 阶段 DEGRADED） | 7, 4 | `src/vulnclaw/ai/core.py:769-775`、`src/vulnclaw/ai/orchestration/phases/phases_executor.py:1473-1483`、`src/vulnclaw/ai/orchestration/phases/phases_verify.py:67` | 把 zhipu 熔断跑一轮 | 最高：改动最小、语义最正 |
+| P1 | 原子预算预留 + 任务/阶段/工具/落地四本账 | 2, 3 | `src/vulnclaw/ai/orchestration/smart_queue.py:232/374`、`src/vulnclaw/ai/orchestration/phases/phases_executor.py:751/1210/1215` | 账目恒等式断言 | 高 |
+| P1 | PriorityTier 结构化 + bandit 只改 confidence + 入队断言 | 1 | `src/vulnclaw/ai/orchestration/bandit.py:136-158`、`src/vulnclaw/ai/orchestration/phases/phases_taskgen.py:359-361`、`src/vulnclaw/ai/orchestration/smart_queue.py:73-115` | 属性测试 + 影子排序 diff | 高 |
 | P1 | 超时规则落地：治理清单收 timeout + 删失感知聚合 + 限幅更新 | 2, 6 | `src/vulnclaw/core/data/tool_directory.yaml`、`src/vulnclaw/core/tool_governance.py:160-175` | 离线回放历史 2124 行 | 高 |
-| P2 | finding result schema v2 + 按类型分派判据 | 4, 5 | `src/vulnclaw/engines/base.py:313`、`src/vulnclaw/ai/v100/phases/phases_verify.py:698-753` | 差分回放降级率统计 | 中高 |
+| P2 | finding result schema v2 + 按类型分派判据 | 4, 5 | `src/vulnclaw/engines/base.py:313`、`src/vulnclaw/ai/orchestration/phases/phases_verify.py:698-753` | 差分回放降级率统计 | 中高 |
 | P2 | git 失败显式传播 + 归因缺口记账 | 9 | `src/vulnclaw/core/static_audit.py:223-236` | 单测（伪造 returncode != 0） | 中（落点单一、收益确定） |
 | P2 | PID 锁 + 启动前端口预检 | 8 | 扫描入口 | 双启演练 | 中 |
 | P3 | 冷启动表精细化（规模档、租户层、流式分位数） | 2, 6 | 平台层 | 需积累新样本 | 中低（但没有它就无法"零样本第一天"） |
@@ -373,7 +374,7 @@ venv/Scripts/python.exe -P _runtime_cache/tmp/llm_review.py \
 | A3 | Bundle 拆分、配额、公平调度（WFQ + 最大连续服务量） | **采纳（拆包部分）**，配额/公平性 P3 | 拆包进 §4.2 的 `estimated_max_cost` 规则；租户级 WFQ 需平台层，列 P3 |
 | A4 | 分层账本 + 派发前可执行性检查 + 单调时钟 deadline | **采纳** | §4.2（入队时原子预留）+ §4.4（单调时钟 CancellationToken） |
 | A5 | 结构化取消 + 子进程生命周期（进程组/租约/启动标识） | **采纳** | §4.4 + §4.8（setsid / JobObject / PID 锁） |
-| A6 | 阶段能力门禁 + 降级显式化（skipped_circuit_open） | **采纳** | §4.5 + §6 阶段能力门禁；现成判据入口 `src/vulnclaw/ai/v100/phases/phases_verify.py:67` |
+| A6 | 阶段能力门禁 + 降级显式化（skipped_circuit_open） | **采纳** | §4.5 + §6 阶段能力门禁；现成判据入口 `src/vulnclaw/ai/orchestration/phases/phases_verify.py:67` |
 | A7 | 结果契约版本化 + 机器可读拒绝原因 + 不静默丢弃 | **采纳** | §4.6（result schema v2）+ §4.3（逐层 trace） |
 | A8 | 统一超时执行器 + 工具配置进版本控制并 schema 校验 | **采纳** | §6 统一执行器契约 + §5.4（timeout 收进 `src/vulnclaw/core/data/tool_directory.yaml`） |
 | A9 | Git/外部依赖失败显式传播 | **采纳** | §4.7（`src/vulnclaw/core/static_audit.py:223-229` 改造） |

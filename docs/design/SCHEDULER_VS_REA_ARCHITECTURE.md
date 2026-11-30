@@ -2,7 +2,7 @@
 
 > 作者：struts-miss（只读诊断队友）
 > 日期：2026-10-22
-> 范围：src/vulnclaw/ai/v100 编排栈（orchestrator / taskgen / executor / verify / smart_queue / bandit）与 core（coverage / pending_review / scan_profiles / report_generator）
+> 范围：src/vulnclaw/ai/orchestration 编排栈（orchestrator / taskgen / executor / verify / smart_queue / bandit）与 core（coverage / pending_review / scan_profiles / report_generator）
 > 参照物：REA（reverse-engineer-anything）——skill 全文 22113 字符 + 约 190 个 mcp__rea__* 工具描述原文
 > 证据纪律：每条论断带「文件路径:行号」或 REA 工具描述原文引用；无引用即不写。
 > 约束声明：本次只写本文件，未改 src/ 与 tests/，未跑扫描，未启停靶场，未 commit。
@@ -11,12 +11,12 @@
 
 ## ① 结论先行
 
-**一句话**：调度器（scheduler）这个架构方向**是对的**，而且在**设计意图上**与 REA 同构（经 ⑦.3 D1 裁决收窄，不再称"内核高度同构"）——两者都是「有界预算 + 显式未知 + 不可静默降级」的证据调度器；但 vulnclaw 当前的调度器**只是 REA 理念的半成品**：它已有 REA 的**调度层**（优先级、预算、超时、台账），并已有初级状态三分（core/coverage.py:408-412、ai/v100/orchestrator.py:2441-2444），却缺 REA 的**证据内核**（Evidence 绑定、观察/推断/未知三分、原子快照、CAS 变更、差异分析、残差未知台账）。方向要保留，缺的这一半必须补。
+**一句话**：调度器（scheduler）这个架构方向**是对的**，而且在**设计意图上**与 REA 同构（经 ⑦.3 D1 裁决收窄，不再称"内核高度同构"）——两者都是「有界预算 + 显式未知 + 不可静默降级」的证据调度器；但 vulnclaw 当前的调度器**只是 REA 理念的半成品**：它已有 REA 的**调度层**（优先级、预算、超时、台账），并已有初级状态三分（core/coverage.py:408-412、ai/orchestration/orchestrator.py:2441-2444），却缺 REA 的**证据内核**（Evidence 绑定、观察/推断/未知三分、原子快照、CAS 变更、差异分析、残差未知台账）。方向要保留，缺的这一半必须补。
 
 **三句展开**：
 
-1. **方向对不对 —— 对。** vulnclaw 已经自发实现了 REA 的三个最难的核心动作：把「没测到」和「测了没问题」分开（core/coverage.py:203-204 clean_claim_allowed 是唯一允许报告说"干净"的条件；core/report_generator.py:2069-2077 对未满足条件逐条给原因、逐个点名 failed/blocked 引擎），把「未完成的处理管道」和「观测站不住」分开（core/coverage.py:408-412 CONFIRMATION_INCONCLUSIVE_REASONS 与 CONFIRMATION_BLOCKED_REASONS 分桶，注释明写「把它并进前者会被直接读成'这些观测站不住'，是错误结论」），把「阶段被掐断」和「没漏洞」分开（ai/v100/orchestrator.py:2441-2444 阶段超时写 pending_review(kind="gap", reason="phase_timeout") 并附 note「该阶段被 wait_for 中断，阶段内产出可能不完整（不是'没漏洞'）」）。这三条正是 REA 的 fail-closed + unknowns 显式化。**结论：不该推翻重来。**
-2. **与 REA 是否类似 —— 是，且相似度在"调度/预算/可观测"这一层很高，在"证据/复现/对比"这一层接近于零。** REA 的核心是「结论必须绑定到具体 Evidence ID，并保留 limitations 与未覆盖范围」（skill 原文：Every conclusion must distinguish observations, inferences, and unknowns. Cite Evidence IDs, preserve limitations and incomplete coverage, and never imply that static analysis observed execution.）。vulnclaw 的对应物是 core/coverage.py:40-90 的 CoverageLedger 行级记账 + ai/v100/orchestrator.py:1691 的 _add_finding 落库，但**行记录不含请求/响应摘要、不含引擎版本、不含可复算的哈希**（finding 侧另已有 poc_sha256 / response_preview / evidence_chain，真正缺的是执行标识，见 3.5 G1），因此 finding 无法像 Evidence 那样被"重放校验"。**结论：设计意图同构、实现不对称，证据层欠一整级（措辞按 ⑦.3 D1 裁决调整）。**
+1. **方向对不对 —— 对。** vulnclaw 已经自发实现了 REA 的三个最难的核心动作：把「没测到」和「测了没问题」分开（core/coverage.py:203-204 clean_claim_allowed 是唯一允许报告说"干净"的条件；core/report_generator.py:2069-2077 对未满足条件逐条给原因、逐个点名 failed/blocked 引擎），把「未完成的处理管道」和「观测站不住」分开（core/coverage.py:408-412 CONFIRMATION_INCONCLUSIVE_REASONS 与 CONFIRMATION_BLOCKED_REASONS 分桶，注释明写「把它并进前者会被直接读成'这些观测站不住'，是错误结论」），把「阶段被掐断」和「没漏洞」分开（ai/orchestration/orchestrator.py:2441-2444 阶段超时写 pending_review(kind="gap", reason="phase_timeout") 并附 note「该阶段被 wait_for 中断，阶段内产出可能不完整（不是'没漏洞'）」）。这三条正是 REA 的 fail-closed + unknowns 显式化。**结论：不该推翻重来。**
+2. **与 REA 是否类似 —— 是，且相似度在"调度/预算/可观测"这一层很高，在"证据/复现/对比"这一层接近于零。** REA 的核心是「结论必须绑定到具体 Evidence ID，并保留 limitations 与未覆盖范围」（skill 原文：Every conclusion must distinguish observations, inferences, and unknowns. Cite Evidence IDs, preserve limitations and incomplete coverage, and never imply that static analysis observed execution.）。vulnclaw 的对应物是 core/coverage.py:40-90 的 CoverageLedger 行级记账 + ai/orchestration/orchestrator.py:1691 的 _add_finding 落库，但**行记录不含请求/响应摘要、不含引擎版本、不含可复算的哈希**（finding 侧另已有 poc_sha256 / response_preview / evidence_chain，真正缺的是执行标识，见 3.5 G1），因此 finding 无法像 Evidence 那样被"重放校验"。**结论：设计意图同构、实现不对称，证据层欠一整级（措辞按 ⑦.3 D1 裁决调整）。**
 3. **优缺点各是什么 —— 见 ⑤。核心优势是"全覆盖 + 有界预算"（72 端点真值表式评测、独有 engine_priority 档位、慢引擎倍率、子超时/阶段超时双层保险丝、bundle 并发信号量）；核心劣势是"同质化降级"（同一条 finding 在 verify 阶段被多条互不知情的分支各自降级/丢弃，见 phases_verify.py:2307/2314/2334/2368/2375/2435/2477/2484/2511/2529/2580/2601/2615 十四个 _add_finding 调用点）与"预算吞并"（59 引擎 bundle 吃光 attack 预算；r23 计数 total_tasks 155 vs processed 144，差 11 条未进入执行集——按 ⑦.3 D6 裁决，155-144 只证明计数差异，具体归因待查）。**结论：调度策略偏"广度优先 + 事后追认"，REA 偏"证据优先 + 失败留痕"。**
 
 **给决策者的一句话**：不要把 vulnclaw 改成 REA 的复刻（vulnclaw 的对象是"活靶机 + 破坏性 payload + 业务影响"，REA 的对象是"不可变产物 + 可复现静态/动态证据"，语义不同）；要做的，是**把 REA 的证据纪律嫁接到 vulnclaw 的调度骨架上**（具体 5 项见 ⑥）。
@@ -48,22 +48,22 @@
 
 ### 3.1 骨架与调度流
 
-- 阶段顺序（ai/v100/orchestrator.py:2745-2893）：recon → taskgen → scan（双跑/单跑）→ chain_router → react_deep_dive → agent_coordinator → extras → verify → report。每段都套 _run_phase_timeboxed（orchestrator.py:2421-2445）。
+- 阶段顺序（ai/orchestration/orchestrator.py:2745-2893）：recon → taskgen → scan（双跑/单跑）→ chain_router → react_deep_dive → agent_coordinator → extras → verify → report。每段都套 _run_phase_timeboxed（orchestrator.py:2421-2445）。
 - 阶段预算自适应：orchestrator.py:2447-2516 _recompute_phase_budget；:2504-2507 系数表 {verify:1.5, extras:3.0, agent_coordinator:4.0, chain_router:0.8, react_deep_dive:2.0, report:0.4, fallback:1.0}；:2508 地板取 settings.phase_timeout_{name}_s（默认 120）；:2510-2515 完整性模式下抬到 min(剩余, phase_timeout_min_s or 900)。
-- 队列内核（ai/v100/smart_queue.py）：:73 PrioritizedTask，:76 priority(1-10)，:88-90 boost 只进排序键不改业务口径，:93 rank()=priority+boost，:103-113 __lt__ 数值大者先出队；:232 add_task(priority=5)，:249 经 bandit.adjust，:292-301 队列满时丢最低优先且新任务更低则拒收；:525 fail_all_pending(reason, protect=False)，:564 retry_task(priority-1)，:606 get_stats，:626 finalize。
-- 多臂老虎机（ai/v100/bandit.py:136 adjust(base, key)）：有策略记录按 action 调整，否则 Thompson 采样，clamp 1..10（:19 docstring）。**这条与 REA 的确定性偏好相冲突**（REA 反复强调 deterministic / deterministic ID order）。
-- 任务生成（ai/v100/phases/phases_taskgen.py）：:1776 ENABLE_ENGINE_BUNDLE 开关；:1924/:1990/:2283/:2324/:2378/:2469/:2553 造 engine_bundle 任务；:2314/:2338/:2749/:2757 造 global_scan 任务；:157-171 _PARAM_PATH_ENGINE_HINTS（:163 (r'/struts', "struts2_ognl")）；:217-247 _NOPARAM_PATH_HINTS（:241 (re.compile(r'/struts'), "struts2_ognl", "method")）；:250-266 _noparam_hint_matches（:261 "if _av and _eng not in _av: continue" ⇒ 引擎必须在 engine_priority 池内）；:2389-2420 有参端点的参数选取（hint 优先，:2434/:2451/:2473）。
+- 队列内核（ai/orchestration/smart_queue.py）：:73 PrioritizedTask，:76 priority(1-10)，:88-90 boost 只进排序键不改业务口径，:93 rank()=priority+boost，:103-113 __lt__ 数值大者先出队；:232 add_task(priority=5)，:249 经 bandit.adjust，:292-301 队列满时丢最低优先且新任务更低则拒收；:525 fail_all_pending(reason, protect=False)，:564 retry_task(priority-1)，:606 get_stats，:626 finalize。
+- 多臂老虎机（ai/orchestration/bandit.py:136 adjust(base, key)）：有策略记录按 action 调整，否则 Thompson 采样，clamp 1..10（:19 docstring）。**这条与 REA 的确定性偏好相冲突**（REA 反复强调 deterministic / deterministic ID order）。
+- 任务生成（ai/orchestration/phases/phases_taskgen.py）：:1776 ENABLE_ENGINE_BUNDLE 开关；:1924/:1990/:2283/:2324/:2378/:2469/:2553 造 engine_bundle 任务；:2314/:2338/:2749/:2757 造 global_scan 任务；:157-171 _PARAM_PATH_ENGINE_HINTS（:163 (r'/struts', "struts2_ognl")）；:217-247 _NOPARAM_PATH_HINTS（:241 (re.compile(r'/struts'), "struts2_ognl", "method")）；:250-266 _noparam_hint_matches（:261 "if _av and _eng not in _av: continue" ⇒ 引擎必须在 engine_priority 池内）；:2389-2420 有参端点的参数选取（hint 优先，:2434/:2451/:2473）。
 - 档位与优先级事实源（core/scan_profiles.py）：:52-61 PRIORITY_P0 含 "struts2_ognl"（:55-59 注释记 2026-10-19 提级原因）；:63-151 P1；:172-180 FAST_COVERAGE_ENGINES；:199-202 _OPT_IN_ENGINES / _GENERIC_ENGINES；:205-212 engine_priority(): P0=2 / P1=1 / 未登记=0（未登记 ⇒ 预算裁减第一目标 + 档位整段裁掉）；:476-500 engine_allowlist_for()（只读、纯函数、失败退化为不过滤）；:156-158 实测：72 个真值端点按期望类型映射后 fast 档 44/72 无对应引擎。
 
-### 3.2 执行与预算（ai/v100/phases/phases_executor.py）
+### 3.2 执行与预算（ai/orchestration/phases/phases_executor.py）
 
 - 任务级：:1196-1236 _task_cap=engine_task_timeout_s(90) / _task_cap_max=240；:1215-1227 bundle 整体 timeout = min(_task_cap × 引擎数 × 慢引擎倍率, budget, _task_cap_max)（:1217-1219 注释记 59 引擎 bundle 吃满 2633s attack 预算）。
 - bundle 级：:1438-1450 _SLOW_ENGINE_BUDGET_MULT（sqli/ssti 3.0；cmdi/deserialization/dotnet_deserialization/fastjson_deserialization/nosql/struts2_ognl/ssrf/lfi/xxe 1.5），:1433-1437 注释记 R22 实测 140 次子超时；:1451 _execute_engine_bundle；:1464-1472 模式白名单保险丝；:1473-1483 白名单裁空即"任务未执行"；:1486-1490 全局 bundle_sem=Semaphore(bundle_engine_concurrency 默认 4)；:1496-1501 每引擎预算 = 90×倍率；:1504-1518 wait_for 必须包住信号量获取（2026-10-22 修，等锁阻塞在计时外 ⇒ 子超时永不启动、finding 全蒸发）。
 - 单引擎：:3024 _execute_engine_check；:3037-3043 粘滞墓碑；:3046-3056 早停（:3049-3053 注释：misc 引擎不参与早停，点名 idor/jwt/file_upload/struts2_ognl 全落 misc）；:3068-3076 补记 coverage 账本（因直调 engine.check 绕过 core/scanner.py 的 run_engine 导致 coverage 永远 never_ran）；:3081-3117 基线 single-flight（TTL 300s、坏基线负缓存 120s）；:3164 parsed_query = target.split('?')[1]；:3174 _engine_budget=90；:3182 _kill_margin=max(4.0,min(20.0,budget*0.15))；:3206-3217 内层 deadline 必须显著小于外层 wait_for。
 
-### 3.3 证据与裁决（ai/v100/phases/phases_verify.py、core/pending_review.py、core/coverage.py）
+### 3.3 证据与裁决（ai/orchestration/phases/phases_verify.py、core/pending_review.py、core/coverage.py）
 
-- 落库面：ai/v100/orchestrator.py:1691 定义 _add_finding（phases_verify.py 只是调用方）；十四个调用点在 phases_verify.py :2307/:2314/:2334/:2368/:2375/:2435/:2477/:2484/:2511/:2529/:2580/:2601/:2615。
+- 落库面：ai/orchestration/orchestrator.py:1691 定义 _add_finding（phases_verify.py 只是调用方）；十四个调用点在 phases_verify.py :2307/:2314/:2334/:2368/:2375/:2435/:2477/:2484/:2511/:2529/:2580/:2601/:2615。
 - 三变体差分压制：:2404-2417（exploitable 真 ∧ differential.confirmed 非真 ∧ method 不在 ("unsupported","error","fetch_failed") ⇒ 降级为疑似）；:2411 _differential_demoted=True；:2414-2417 warning『⚠️ 差分未确证，降级为疑似』；:2425-2442 降级落库一次定死（:2431 severity=Medium、:2432 confidence="中（差分级疑似，待人工复核）"、:2435 _add_finding、:2436-2442 continue 承重墙）。
 - 证据不足分支：:2514-2549（:2523 _insufficient=bool(ai_result.get("insufficient_evidence"))；:2525-2529 落库 + 标 verify_insufficient_evidence=True；:2534-2544 pending_review_add(kind="finding", reason="verify_unconfirmed", extra 含 gate="verify_unconfirmed_landing")；:2547-2549 warning『验证未完成（证据不足），保守保留待复核并登记台账』）；:2518-2522 注释明写这条正是 R19 实测 /struts2/action 的 "Struts2 OGNL注入(数学回显)" 的落库路径。
 - 判定非漏洞分支：:2550-2570（_funnel_bump("dropped",1,"verify_ai_nonvuln") + pending_review reason=ai_nonvuln）。
@@ -88,12 +88,12 @@
 
 | # | 差距 | vulnclaw 现状（证据） | REA 现状（原文） |
 |---|---|---|---|
-| G1 | finding 无证据绑定 | 落库面在 ai/v100/orchestrator.py:1691 _add_finding。finding 侧已有证据字段：core/report_generator.py:1883 poc_sha256、engines/base.py:172/:176 response_preview、ai/v100/phases/phases_report.py:268 _build_evidence_chain（:867 注入）、core/evidence_merkle.py:43/:59/:100/:114 leaf_hash/merkle/chain/verify、core/audit_receipt.py:39/:79；覆盖账本行 core/coverage.py:53-68 只有 asset/engine/status/reason/findings/duration/ts。**缺的是执行锚（哪一次执行/哪份配置/哪个引擎版本/什么时间）⇒ 有哈希也定位不到那次执行，不能被重放校验** | skill：Cite Evidence IDs…；工具 mcp__rea__export_evidence_bundle：Atomically write the session's deterministic Evidence bundle to the requested local path… records and manifests use canonical byte-stable ordering |
+| G1 | finding 无证据绑定 | 落库面在 ai/orchestration/orchestrator.py:1691 _add_finding。finding 侧已有证据字段：core/report_generator.py:1883 poc_sha256、engines/base.py:172/:176 response_preview、ai/orchestration/phases/phases_report.py:268 _build_evidence_chain（:867 注入）、core/evidence_merkle.py:43/:59/:100/:114 leaf_hash/merkle/chain/verify、core/audit_receipt.py:39/:79；覆盖账本行 core/coverage.py:53-68 只有 asset/engine/status/reason/findings/duration/ts。**缺的是执行锚（哪一次执行/哪份配置/哪个引擎版本/什么时间）⇒ 有哈希也定位不到那次执行，不能被重放校验** | skill：Cite Evidence IDs…；工具 mcp__rea__export_evidence_bundle：Atomically write the session's deterministic Evidence bundle to the requested local path… records and manifests use canonical byte-stable ordering |
 | G2 | 无 CAS 变更控制 | 全仓 grep expected_revision 与 compare_versions **均零命中**（按 ⑦.3 D2 裁决：仅证明未用这两个符号名，不排除 etag/version/事务/行锁等等价语义）；仓内对比只有 core/baseline.py:597 compare_with_baseline 与 core/auth/session_manager.py:771 compare_requests（业务对比，不是变更 CAS）；core/pending_review.py 全文无 resolve/close/status 字段 ⇒ 台账只能追加、不可关闭 | 工具 mcp__rea__update_unknown：Requires exact expected_revision; stale concurrent writers fail instead of overwriting newer analysis |
-| G3 | 账本写非原子、快照语义弱 | **并非全仓无原子写**：core/utils.py:5016 atomic_write_text（tmp 带 PID + flush + fsync + os.replace）、:588 _atomic_write_json 已是标准件，core/report_generator.py:492/:515、ai/v100/orchestrator.py:2009/:2224、ai/v100/bandit.py:211/:222 都在用；真缺陷收窄为 **core/coverage.py:277-285 write() 内 :282 裸 open 写 + :283 json.dump**（截断风险、非原子）；:238-254 snapshot() 的 complete 参数历史上默认可被静默改写 | 工具 mcp__rea__close_binary：write a provider-neutral analysis snapshot **atomically** … a failed save leaves the session open so cached analysis is not lost |
+| G3 | 账本写非原子、快照语义弱 | **并非全仓无原子写**：core/utils.py:5016 atomic_write_text（tmp 带 PID + flush + fsync + os.replace）、:588 _atomic_write_json 已是标准件，core/report_generator.py:492/:515、ai/orchestration/orchestrator.py:2009/:2224、ai/orchestration/bandit.py:211/:222 都在用；真缺陷收窄为 **core/coverage.py:277-285 write() 内 :282 裸 open 写 + :283 json.dump**（截断风险、非原子）；:238-254 snapshot() 的 complete 参数历史上默认可被静默改写 | 工具 mcp__rea__close_binary：write a provider-neutral analysis snapshot **atomically** … a failed save leaves the session open so cached analysis is not lost |
 | G4 | 无残差未知台账 | 只有 core/pending_review.py 的 finding/gap 两类台账（:36-70+ REASONS），无"未做过的分析"型条目，也无 resolve/verify 机制 | 工具 mcp__rea__record_unknown / list_unknowns / update_unknown / verify_unknown_resolution 四件套：Create / List / Append revision / Revalidate |
 | G5 | 差异分析缺位 | 只有 core/baseline.py:597 compare_with_baseline（当前 vs 基线响应），没有"两版 finding 集合的语义差异" | 工具 mcp__rea__compare_bundles / compare_artifacts：Reports added, removed, changed, ambiguous, and unknown entities；Missing bundle members describe omission only, never behavioral equivalence |
-| G6 | 调度随机性未留痕（按 ⑦.3 D4 裁决：先补可回放记录，不直接判死采样策略） | ai/v100/bandit.py:136 adjust() 走 Thompson 采样 ⇒ 同一目标两次扫描的引擎顺序/预算分配不同，且候选集/策略版本/种子未随执行落记录 | 工具 mcp__rea__list_unknowns：in **deterministic ID order**；mcp__rea__search_procedures：Results are **deterministic and complete** |
+| G6 | 调度随机性未留痕（按 ⑦.3 D4 裁决：先补可回放记录，不直接判死采样策略） | ai/orchestration/bandit.py:136 adjust() 走 Thompson 采样 ⇒ 同一目标两次扫描的引擎顺序/预算分配不同，且候选集/策略版本/种子未随执行落记录 | 工具 mcp__rea__list_unknowns：in **deterministic ID order**；mcp__rea__search_procedures：Results are **deterministic and complete** |
 | G7 | 能力可用性未进调度决策 | core/scan_profiles.py:199-202 有 _OPT_IN_ENGINES 白名单，但工具级可用性（如 nuclei 连续失败降级、interactsh 熔断）只体现为日志，不参与"该引擎本轮是否值得派" | skill：inspect binary_session with {} and its result.tool_availability for availability reasons and remediation；工具描述含 effects 标注（launches_process / may_show_ui / may_access_network / may_write_filesystem） |
 | G8 | 降级/丢弃分支分散 | phases_verify.py 十四个 _add_finding 调用点 + :2425-2442 continue 承重墙，多分支各自决定"落库/丢弃" | REA 的等价物是"每条 claim 必须能被独立复算"，分支不会静默改变结论；compare_* 系列把 changed 与 unknown 分开 |
 | G9 | 覆盖完整性的"干净"闸门过宽 | core/coverage.py:206-212 never_ran 刻意不进 clean_claim_allowed（理由：注册表全集噪声） | REA 允许"未覆盖"作为一等事实展示（limitations / incomplete coverage），但不允许把未覆盖静默为无 |
@@ -141,7 +141,7 @@
 
 ### 5.2 vulnclaw 调度器的劣势（应换掉或补齐）
 
-1. **证据层欠执行标识（对应 G1/G2/G3/G5）**：finding 有 poc_sha256 但不能被复算，不能回答"这条结论由哪次请求、哪个响应、哪个引擎版本支撑"。落库路径 ai/v100/orchestrator.py:1691 需要补执行标识（哪一次执行/哪份配置/引擎版本/时间）与 Evidence 锚；台账还需补关闭机制。
+1. **证据层欠执行标识（对应 G1/G2/G3/G5）**：finding 有 poc_sha256 但不能被复算，不能回答"这条结论由哪次请求、哪个响应、哪个引擎版本支撑"。落库路径 ai/orchestration/orchestrator.py:1691 需要补执行标识（哪一次执行/哪份配置/引擎版本/时间）与 Evidence 锚；台账还需补关闭机制。
 2. **降级决策分散在十四个分支（G8）**：同一 finding 会被"差分压制(:2435)"、"证据不足保留(:2529)"、"判定非漏洞丢弃(:2550-2570)"等多条互不知情的路径各自决定命运；任何一个分支的实现漂移都会造成整类静默蒸发（本项目已发生过：bundle 子超时 3 次使 struts2_ognl 被跳过、未进入本轮结果集，r23_scan.log:1971/:1994/:2336；按 ⑦.3 D6 裁决，"其 finding 全部丢弃"未追查持久化/取消回收路径，不作强结论）。
 3. **预算层数过多导致"预算黑洞"（3.4 实测）**：59 引擎 bundle 吃满 attack 预算（phases_executor.py:1217-1219 注释），r23 计数 total_tasks 155 vs processed 144，差 11 条未进入执行集（按 ⑦.3 D6 裁决：155-144 仅证明计数差异，11 条全部归因于 bundle 耗尽预算尚需任务 ID / 时间区间交叉验证）；react_deep_dive 900s 预算实际放任 3h57m（r23_scan.log:3634/:3690；按 ⑦.3 D7 裁决，外层 wait_for 并未在 900s 处掐断，属"预算未真正约束执行"）。**预算被吃掉而不留痕**是本架构最大的结构缺陷——它既不是"没找到"，也不是"报错了"，而是"根本没排到"。
 4. **非确定性调度（G6）**：bandit.py:136 的 Thompson 采样让同一目标的两次扫描难以复现，也让"回归对比"难以解释（按 ⑦.3 D4 裁决，此项先做"候选集+策略版本+种子落记录"以支持回放，是否换确定性 tie-break 需先有 demonstrated impact；不把"随机性"本身当作与 REA 的原则冲突）。
@@ -160,18 +160,18 @@
 > 以下只给"改哪个文件的哪一段、改什么"，不代改。
 
 **P1｜finding 加 Evidence 锚（对应 G1，收益最大）**
-落点：`src/vulnclaw/ai/v100/orchestrator.py:1691` 的 `_add_finding`（**定义在 orchestrator.py，不在 phases_verify.py**），以及 `src/vulnclaw/core/coverage.py:53-68` 的 record() 与 `:72-90` 的 record_*；并把 core/coverage.py:282 的裸 open 换成 core/utils.py:5016 atomic_write_text。
+落点：`src/vulnclaw/ai/orchestration/orchestrator.py:1691` 的 `_add_finding`（**定义在 orchestrator.py，不在 phases_verify.py**），以及 `src/vulnclaw/core/coverage.py:53-68` 的 record() 与 `:72-90` 的 record_*；并把 core/coverage.py:282 的裸 open 换成 core/utils.py:5016 atomic_write_text。
 改什么：finding 里新增 `evidence_ref`（= 引擎名 + 引擎源码锚 + 请求 URL/参数/payload + 响应 status/长度/正文 sha256 + 引擎代码 sha256），并把 `engine.check()` 返回的 response 摘要随 finding 一起传递。判断标准沿用 MEMORY.md 铁律 A.3："拿掉被守护那行会红吗？不红＝零检测力"——去掉 evidence_ref 的生成，必须有测试红。
 
 **P2｜把"未做过的分析"升为残差未知台账（对应 G4）**
-落点：`src/vulnclaw/core/pending_review.py:36-70+` 的 REASONS 枚举（新增 coverage_gap / budget_exhausted / tool_unavailable 三类），并在 `src/vulnclaw/ai/v100/phases/phases_executor.py:1473-1483`（白名单裁空）、`:1504-1518`（子超时）、`src/vulnclaw/ai/v100/orchestrator.py:2436-2444`（阶段超时）三处统一登记。语义照抄 REA 的三态：**未做（blocked）/ 做了但证据不足（inconclusive）/ 做了且被推翻（refuted）** 三者必须分开，vulnclaw 已有雏形（coverage.py:408-412）可直接复用。**条目结构按 ⑦.3 D3 裁决改为三维**：`缺口对象 + 原因 + 生命周期`——对象（哪条任务 / 哪个引擎 / 哪个参数 / 哪段结论）、原因（子超时 / 排队未执行 / 白名单裁空 / 阶段超时 / 工具不可用 / 证据不足）、生命周期（open → 复核中 → 已归因 / 已关闭 / 无法判断）；不要把"缺口类型"直接当"状态"用。
+落点：`src/vulnclaw/core/pending_review.py:36-70+` 的 REASONS 枚举（新增 coverage_gap / budget_exhausted / tool_unavailable 三类），并在 `src/vulnclaw/ai/orchestration/phases/phases_executor.py:1473-1483`（白名单裁空）、`:1504-1518`（子超时）、`src/vulnclaw/ai/orchestration/orchestrator.py:2436-2444`（阶段超时）三处统一登记。语义照抄 REA 的三态：**未做（blocked）/ 做了但证据不足（inconclusive）/ 做了且被推翻（refuted）** 三者必须分开，vulnclaw 已有雏形（coverage.py:408-412）可直接复用。**条目结构按 ⑦.3 D3 裁决改为三维**：`缺口对象 + 原因 + 生命周期`——对象（哪条任务 / 哪个引擎 / 哪个参数 / 哪段结论）、原因（子超时 / 排队未执行 / 白名单裁空 / 阶段超时 / 工具不可用 / 证据不足）、生命周期（open → 复核中 → 已归因 / 已关闭 / 无法判断）；不要把"缺口类型"直接当"状态"用。
 
 **P3｜双账制：调度预算账 + 覆盖证据账分离（对应"预算黑洞"）**
-落点：`src/vulnclaw/ai/v100/phases/phases_executor.py:1196-1236`（任务预算）与 `:1215-1227`（bundle 整体预算）。
+落点：`src/vulnclaw/ai/orchestration/phases/phases_executor.py:1196-1236`（任务预算）与 `:1215-1227`（bundle 整体预算）。
 改什么：为每个任务加"预算归属行"（被谁挤掉、排队等待了多久、被哪层 timeout 掐死），最终并入报告层的"未执行任务"清单。当前 r23 的计数差（total_tasks 155 vs processed 144）在报告层完全不可见，正是因为排队等待不记账。目标：**"没排到"必须像"排到了但没发现"一样可见**。
 
 **P4｜去掉调度随机性（G6）**
-落点：`src/vulnclaw/ai/v100/bandit.py:136` adjust()。
+落点：`src/vulnclaw/ai/orchestration/bandit.py:136` adjust()。
 改什么（**按 ⑦.3 D4 裁决已降级并重构，原文"直接去 Thompson 采样"不再作为建议项**）：**先做**——把每次调度的候选集、策略版本、随机种子随本次执行落记录，使同一目标两次扫描可回放 / 可解释（这是 REA 侧证据纪律的直接对应，也是 Thompson 采样本身可能有效的安全用法）；**再议**——是否把 Thompson 采样换成确定性 tie-break，需先有 demonstrated impact（目前材料未证明任何 finding 丢失源于采样把高价值引擎排到预算外，见 ⑦.3 D4）。落地判据：同一目标连跑两次的 engine_bundle 引擎集合与执行序必须逐项一致（用 core/baseline.py:597 compare_with_baseline 或新增 compare 语义）。
 
 **P5｜报告层加"两版扫描差异"（对应 G5，顺带解决 R23 类回归不可见）**
@@ -209,7 +209,7 @@
 
 - **A 方向判断（原文）**：「**结论：部分对，前提条件是"调度器必须使 finding 的产生/丢失/未覆盖三态可区分，否则有界预算反而制造虚假干净报告"。**」结构性脆弱点原文：「调度器当前可以让 11 个任务从未执行、让引擎超时时把 finding 全丢，而这些事件对报告层是不可见的。」
 - **B 最该借鉴 5 条**：①观察/推断/未知三分（最高优先）；②Missing ≠ absence 断言（`compare_bundles` 语义：消失的 finding 必须归因）；③Evidence ID 绑定（引擎名 + 源码锚 + 请求摘要 + 响应 sha256）；④原子快照写入（`close_binary` 语义）；⑤未知台账四件套（record / list / update / verify_resolution）。原文另注：「**未列入的一条说明**：CAS（`expected_revision`）价值在此场景下次于上述五条。」
-- **C 挑错 3 条 + 1 处薄弱环节**：(一)用 grep 零命中证明"无 CAS"证据强度不足（可能存在 etag/version/seq/行锁/mtime 等价语义）；(二)P4 缺乏 demonstrated impact（材料未证明任何 finding 丢失源于采样把高价值引擎排到预算外）；(三)"高度同构"与"缺证据内核"并存有内部张力；(四)"只有调度外壳"低估现有工作——`core/coverage.py:408-412` 的 `CONFIRMATION_INCONCLUSIVE_REASONS`、`ai/v100/orchestrator.py:2441-2444` 的 phase_timeout note「不是'没漏洞'」已是初级状态三分。
+- **C 挑错 3 条 + 1 处薄弱环节**：(一)用 grep 零命中证明"无 CAS"证据强度不足（可能存在 etag/version/seq/行锁/mtime 等价语义）；(二)P4 缺乏 demonstrated impact（材料未证明任何 finding 丢失源于采样把高价值引擎排到预算外）；(三)"高度同构"与"缺证据内核"并存有内部张力；(四)"只有调度外壳"低估现有工作——`core/coverage.py:408-412` 的 `CONFIRMATION_INCONCLUSIVE_REASONS`、`ai/orchestration/orchestrator.py:2441-2444` 的 phase_timeout note「不是'没漏洞'」已是初级状态三分。
 - **D 反驳压力测试**：判定工程师反驳「1 处真实、4 处不成立」——真实的是 `close_binary` 不可变产物语义在活靶场景实现成本高；不成立的四条为"活靶更不需要证据锚"（正因目标在变，request/response sha256 是判断"消失是修复还是覆盖退化"的唯一手段）、"全量覆盖评测不需要可复现证据"（11 任务未执行而报告层不知道 ⇒ 覆盖率数字是虚的）、"REA 的目标是不可变产物"（误读，核心是三分语义与 Evidence ID，可用"会话快照 + 时间戳锚 + 目标状态标记"替代）、"证据锚是过度设计"（59 引擎/155 任务规模下人工复核不现实）。简版结论：「反驳者把"实现难度高"和"设计方向错"混淆了。」
 
 #### 2.3 两模型对照
@@ -232,12 +232,12 @@
 
 - **争议**：GPT C1「我不接受"与 REA 内核高度同构"的强结论」；OPUS C3「"高度同构"与"缺证据内核"并存有内部张力」。
 - **裁决**：采纳双方意见，正文 ① 已改为「在**设计意图上**与 REA 同构」，结论句改为「**设计意图同构、实现不对称，证据层欠一整级**」（①、附录 A 同步）。
-- **同时采纳 OPUS C4 的"低估现有工作"指摘**：把"只有调度外壳"改为"已有 REA 的**调度层**，并已有初级状态三分（`core/coverage.py:408-412`、`ai/v100/orchestrator.py:2441-2444`）"——已有机制在其上扩展，不重写。
+- **同时采纳 OPUS C4 的"低估现有工作"指摘**：把"只有调度外壳"改为"已有 REA 的**调度层**，并已有初级状态三分（`core/coverage.py:408-412`、`ai/orchestration/orchestrator.py:2441-2444`）"——已有机制在其上扩展，不重写。
 
 #### D2｜"全仓无 CAS / 无原子写"降级为"所查符号与文件未发现"，真缺陷收窄（两模型一致，采纳）
 
 - **争议**：GPT C3、OPUS C1 均判定 grep 零命中不足以证明"系统没有"。
-- **裁决**：①附录 A 与 G2 行补注"仅证明未用这两个符号名，不排除 etag/version/事务/行锁等等价语义"；②**真缺陷收窄**为 `core/coverage.py:277-285 write()` 内 `:282` 裸 `with open(path, "w", ...)` + `:283` `json.dump`（截断风险、非原子）——原子写标准件已存在于 `core/utils.py:5016 atomic_write_text` / `:588 _atomic_write_json`，调用方含 `core/report_generator.py:492/:515`、`ai/v100/orchestrator.py:2009/:2224`、`ai/v100/bandit.py:211/:222`。③对比业务函数位置更正为 `core/baseline.py:597 compare_with_baseline` 与 `core/auth/session_manager.py:771 compare_requests`（原写 utils.py 有误）。
+- **裁决**：①附录 A 与 G2 行补注"仅证明未用这两个符号名，不排除 etag/version/事务/行锁等等价语义"；②**真缺陷收窄**为 `core/coverage.py:277-285 write()` 内 `:282` 裸 `with open(path, "w", ...)` + `:283` `json.dump`（截断风险、非原子）——原子写标准件已存在于 `core/utils.py:5016 atomic_write_text` / `:588 _atomic_write_json`，调用方含 `core/report_generator.py:492/:515`、`ai/orchestration/orchestrator.py:2009/:2224`、`ai/orchestration/bandit.py:211/:222`。③对比业务函数位置更正为 `core/baseline.py:597 compare_with_baseline` 与 `core/auth/session_manager.py:771 compare_requests`（原写 utils.py 有误）。
 - **CAS 优先级分歧裁决（GPT 列入 5 条 vs OPUS 排在 5 条之后）**：**两边都对，按用途分治**——CAS 解决并发覆盖，vulnclaw 台账 `core/pending_review.py:36-70+` 目前是单进程追加式、无 `resolve/close/status` 字段（全文零命中），写冲突频率低 ⇒ **不把 CAS 列入 P1–P5 前 5 项**；但"Evidence ID + 执行锚"（P1）内含"每次执行一个可区分的 execution id"，未来台账若转为多写者再叠加 `expected_revision`。落点仍写进 P1 的扩展说明，不单列为 P 项。
 
 #### D3｜P2 台账条目结构改为三维"缺口对象 + 原因 + 生命周期"（GPT C5，采纳）
@@ -248,7 +248,7 @@
 #### D4｜P4"去掉 Thompson 采样"降级并重构（GPT C6 + OPUS C2，一致，采纳）
 
 - **争议**：两模型均指出无 demonstrated impact——现有事故是预算耗尽与超时，未证明与采样非确定性有因果链；GPT 更直接指出"随机性≠可信性的反面"。
-- **裁决**：P4 标题改为「去掉调度随机性（G6）」但"改什么"重构为两步：**先做**——把每次调度的候选集、策略版本、随机种子随本次执行落记录（同一次执行可回放/可解释，`ai/v100/bandit.py:136 adjust()` / `:156 random.betavariate` 本身可保留）；**再议**——是否换确定性 tie-break，须先有 demonstrated impact。正文 5.2 第 4 条同步改写，删除"与 REA 的确定性偏好直接冲突"这一过强表述。
+- **裁决**：P4 标题改为「去掉调度随机性（G6）」但"改什么"重构为两步：**先做**——把每次调度的候选集、策略版本、随机种子随本次执行落记录（同一次执行可回放/可解释，`ai/orchestration/bandit.py:136 adjust()` / `:156 random.betavariate` 本身可保留）；**再议**——是否换确定性 tie-break，须先有 demonstrated impact。正文 5.2 第 4 条同步改写，删除"与 REA 的确定性偏好直接冲突"这一过强表述。
 
 #### D5｜P5"消失必须归因"允许"原因未知"作为合法结论（GPT C7，采纳）
 
@@ -266,7 +266,7 @@
 #### D7｜react_deep_dive 3h57m 的因果定性更正为"预算未真正约束执行"（OPUS C2 的追问，采信并补证）
 
 - **争议**：OPUS C2 指出"react_deep_dive 3h57m"因果链断裂（未给 kill_margin 是否触发 / 外层预算是否覆盖，三种原因对应三种修法）。原文档写"wait_for 只能中断阶段、无法中断 ReAct 内层重试"，隐含"预算被内层放大"。
-- **裁决与补证**（本轮新查，r23_scan.log 时间线）：外层 `ai/v100/orchestrator.py:2434 asyncio.wait_for(coro, timeout=float(budget))` **并未在 900s 处掐断**——阶段在 07:50:54 启动、直到 11:48:39 才被判超时（r23_scan.log:3634 → :3690），即**跑满 ~3h57m 之后**才超时 ⇒ 属"**预算未真正约束执行**"，不是"预算被内层放大"。心跳在 07:51:10→11:48:39 完全静默（r23_scan.log:3686/:3689）指向**事件循环被同步阻塞**；最可能阻塞点为 `ai/dispatcher.py:229 self.memory = get_memory()`（同步）→ `ai/core.py:2374 chromadb.PersistentClient(path=VECTORDB_PATH)`（同步 IO），对照 `ai/v100/orchestrator.py:2730-2733` 已用 `loop.run_in_executor(None, get_memory)` + `asyncio.wait_for(..., timeout=60.0)` 规避。**另两类原因（同步工具调用 / LLM 客户端内部阻塞）尚未排除**（`ai/v100/phases/phases_executor.py:2226` 非 race 分支 `asyncio.gather(*[a.run() for a in agents])` 无 timeout；`config/settings.py:381 react_dive_budget=150.0`）。⇒ 修法顺序：先加探针（心跳静默期的事件循环栈 + 阻塞调用打点）定位阻塞源，再决定是给 `dispatcher.py:229` 加 executor、给 `phases_executor.py:2226` 加 timeout，还是给阶段预算加"强制取消 + 产出保存"（对应 D2/GPT A 的"取消是否保存已有产出"）。
+- **裁决与补证**（本轮新查，r23_scan.log 时间线）：外层 `ai/orchestration/orchestrator.py:2434 asyncio.wait_for(coro, timeout=float(budget))` **并未在 900s 处掐断**——阶段在 07:50:54 启动、直到 11:48:39 才被判超时（r23_scan.log:3634 → :3690），即**跑满 ~3h57m 之后**才超时 ⇒ 属"**预算未真正约束执行**"，不是"预算被内层放大"。心跳在 07:51:10→11:48:39 完全静默（r23_scan.log:3686/:3689）指向**事件循环被同步阻塞**；最可能阻塞点为 `ai/dispatcher.py:229 self.memory = get_memory()`（同步）→ `ai/core.py:2374 chromadb.PersistentClient(path=VECTORDB_PATH)`（同步 IO），对照 `ai/orchestration/orchestrator.py:2730-2733` 已用 `loop.run_in_executor(None, get_memory)` + `asyncio.wait_for(..., timeout=60.0)` 规避。**另两类原因（同步工具调用 / LLM 客户端内部阻塞）尚未排除**（`ai/orchestration/phases/phases_executor.py:2226` 非 race 分支 `asyncio.gather(*[a.run() for a in agents])` 无 timeout；`config/settings.py:381 react_dive_budget=150.0`）。⇒ 修法顺序：先加探针（心跳静默期的事件循环栈 + 阻塞调用打点）定位阻塞源，再决定是给 `dispatcher.py:229` 加 executor、给 `phases_executor.py:2226` 加 timeout，还是给阶段预算加"强制取消 + 产出保存"（对应 D2/GPT A 的"取消是否保存已有产出"）。
 
 #### D8｜对 OPUS D 段"反驳压力测试"的回应
 
@@ -285,10 +285,10 @@
 
 | 结论 | 证据落点 |
 |---|---|
-| 方向对（fail-closed 与 unknown 显式化已内建） | core/coverage.py:203-204、:206-212、:408-412；core/report_generator.py:2069-2080；ai/v100/orchestrator.py:2441-2444 |
+| 方向对（fail-closed 与 unknown 显式化已内建） | core/coverage.py:203-204、:206-212、:408-412；core/report_generator.py:2069-2080；ai/orchestration/orchestrator.py:2441-2444 |
 | 设计意图与 REA 同构、实现不对称，缺证据内核 | core/pending_review.py:7-27、:36-70+；core/coverage.py:40-90；对照 REA skill 原文（见 ②） |
-| 预算黑洞 | ai/v100/phases/phases_executor.py:1215-1227；_runtime_cache/tmp/r23_scan.log:1971/:1994/:2336、:3634/:3690 |
-| 降级分支分散 | ai/v100/phases/phases_verify.py:2307/2314/2334/2368/2375/2435/2477/2484/2511/2529/2580/2601/2615、:2404-2442、:2514-2549、:2550-2570 |
+| 预算黑洞 | ai/orchestration/phases/phases_executor.py:1215-1227；_runtime_cache/tmp/r23_scan.log:1971/:1994/:2336、:3634/:3690 |
+| 降级分支分散 | ai/orchestration/phases/phases_verify.py:2307/2314/2334/2368/2375/2435/2477/2484/2511/2529/2580/2601/2615、:2404-2442、:2514-2549、:2550-2570 |
 | 档位决定引擎生死 | core/scan_profiles.py:52-61、:156-158、:205-212、:476-500 |
 | 引擎确实被派发（不是引擎缺失） | _runtime_cache/tmp/r23_scan.log:40、:354、:563、:746 |
 | 无 CAS 变更控制 / 账本写非原子 / 无差异分析 | 全仓 grep expected_revision 与 compare_versions 均零命中（按 ⑦.3 D2 裁决：这只证明"未用这两个符号名"，等价语义如 etag/version/行锁需追查写入链）；对比业务函数在 core/baseline.py:597、core/auth/session_manager.py:771；pending_review.py 无 resolve/close/status；coverage.py:282 裸 open 写账本（原子写标准件在 core/utils.py:5016） |

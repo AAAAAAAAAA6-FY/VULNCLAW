@@ -84,13 +84,13 @@
 4. phases_verify.py 的 `_add_finding` 调用点收敛到 ≤3 个（单一出口）。
 5. 同输入重放 ⇒ 同门卫决策。
 
-**落点**：`src/vulnclaw/ai/v100/orchestrator.py:1845-1910`（能力触发三道 return）、`src/vulnclaw/ai/v100/phases/phases_verify.py`（14 个 `_add_finding`）、`src/vulnclaw/core/pending_review.py:90-149`（已复核：只有 reason_cn / _hint_for / build_entry / summarize / to_markdown 五个函数，**无 resolve/close/status** ⇒ 只能追加不可关闭）。
+**落点**：`src/vulnclaw/ai/orchestration/orchestrator.py:1845-1910`（能力触发三道 return）、`src/vulnclaw/ai/orchestration/phases/phases_verify.py`（14 个 `_add_finding`）、`src/vulnclaw/core/pending_review.py:90-149`（已复核：只有 reason_cn / _hint_for / build_entry / summarize / to_markdown 五个函数，**无 resolve/close/status** ⇒ 只能追加不可关闭）。
 
 **工作量**：15–25 人日。
 
 **验收判据**
 - 新增 `tests/test_task_lineage.py`：注入 N 条 task，断言六边界对账缺口 = 0、孤儿 task_id = 0。
-- `grep -c "_add_finding" src/vulnclaw/ai/v100/phases/phases_verify.py` ≤ 3。
+- `grep -c "_add_finding" src/vulnclaw/ai/orchestration/phases/phases_verify.py` ≤ 3。
 - 重放同一 fixture：两次运行的门卫决策集合全等。
 
 ### 2.2 工程实现质量 65 → 100（失分 35，权重 25%，拉低 8.75 分）
@@ -279,10 +279,10 @@
 
 | # | 整改项 | 落点（文件:行号） | 工作量 | 验收判据 |
 |---|---|---|---:|---|
-| P0-A | **四层对账 ledger + 差集报表**（生成→派发→执行→落地，按 task_id 全链） | `core/smart_queue.py:232/374/484/525`、`ai/v100/phases/phases_executor.py:2631-2638`、`ai/v100/phases/phases_verify.py`（12 处）、落地出口；产出 `_runtime_cache/ledger/reconciliation_failures.jsonl` | 5–8 人日 | 离线重放断言孤儿 task_id = 0、无理由消失 = 0；`engine_hits/published/report_findings` 三口径可逐条解释 |
-| P0-B | **统一取消传播 + 进程组回收 + 硬期限后资源释放验证** | `core/tool_registry.py:775/:1028`、`ai/v100/phases/phases_executor.py:1705`（Windows `CREATE_NEW_PROCESS_GROUP` + `taskkill /T /F`；POSIX `os.setsid()` + `os.killpg`） | 6–10 人日 | 注入 sleep 挂死：budget×1.1 内退出、无残留进程、已产出结果可读；不得再现 R23 的 3h57m |
+| P0-A | **四层对账 ledger + 差集报表**（生成→派发→执行→落地，按 task_id 全链） | `core/smart_queue.py:232/374/484/525`、`ai/orchestration/phases/phases_executor.py:2631-2638`、`ai/orchestration/phases/phases_verify.py`（12 处）、落地出口；产出 `_runtime_cache/ledger/reconciliation_failures.jsonl` | 5–8 人日 | 离线重放断言孤儿 task_id = 0、无理由消失 = 0；`engine_hits/published/report_findings` 三口径可逐条解释 |
+| P0-B | **统一取消传播 + 进程组回收 + 硬期限后资源释放验证** | `core/tool_registry.py:775/:1028`、`ai/orchestration/phases/phases_executor.py:1705`（Windows `CREATE_NEW_PROCESS_GROUP` + `taskkill /T /F`；POSIX `os.setsid()` + `os.killpg`） | 6–10 人日 | 注入 sleep 挂死：budget×1.1 内退出、无残留进程、已产出结果可读；不得再现 R23 的 3h57m |
 | P0-C | **失败即失败**（不许把失败降级为「空」） | `ai/core.py:769-775`、`phases_executor.py:1473-1483`、`phases_verify.py:67`、`core/tool_registry.py:1006-1021`（rc==0 + 空输出 ⇒ 失败，stdin 型工具 opt-out） | 3–5 人日 | 新用例 `test_rc0_empty_output_fail`；熔断跳过产出结构化 `skipped(circuit_open)`；阶段上传 DEGRADED/FAILED |
-| P0-D | **pending_review 可关闭 + 报告 guidance** | `core/pending_review.py:90-149`（新增 close/resolve/status + 生命周期）、`ai/v100/phases/phases_verify.py:2553-2579`、`ai/v100/orchestrator.py:2436-2444` | 3–5 人日 | `tests/test_pending_review_lifecycle.py`：open→复核中→已归因/已关闭/**无法判断** 四态可迁移且留痕可重放 |
+| P0-D | **pending_review 可关闭 + 报告 guidance** | `core/pending_review.py:90-149`（新增 close/resolve/status + 生命周期）、`ai/orchestration/phases/phases_verify.py:2553-2579`、`ai/orchestration/orchestrator.py:2436-2444` | 3–5 人日 | `tests/test_pending_review_lifecycle.py`：open→复核中→已归因/已关闭/**无法判断** 四态可迁移且留痕可重放 |
 | P0-E | **评测口径可配置化 + min_severity 对账** | `scripts/detect_regression.py:249/333-334`（补 `--engine-denylist` + `--config-hash` + min_severity 校验）、`scripts/local_lab.py:57` | 3–5 人日 | 断言「GT 要求 High、产出 Medium」被对账捕获；「关闭某能力后检出率」从离线集合差升级为真重扫 |
 | P0-F | **报告自动化进 CI**（最高 ROI，1–2 人日消掉 P2 整档） | `scripts/test_coverage_audit.py` / `scripts/engine_audit.py` / `scripts/tool_governance_audit.py` 接 CI；`docs/reports/*.md` 由脚本生成 | 1–2 人日 | CI 重生成 `git diff --stat docs/reports/` = 0；快照内含生成时间 + commit + 口径 |
 
@@ -293,8 +293,8 @@
 | P1-A | **VPHR 版本扰动对照实验**（唯一推荐的抗过拟合主指标） | 新增 `scripts/calc_vphr.py`；响应层改版本（jQuery 3.4.1→9.99.99、lodash 3.10.1→4.99.99），GT 与靶场不变 | 4–6 人日 | `calc_vphr.py` ≥ 0.6；A 类贡献在扰动后归零；**不需新 GT、不需改真值表** |
 | P1-B | **配置清理 + 守卫改 AST** | `settings.py:154→:634`（统一 `component_cve_check`）、`:929`、`:986/:1071`、`:1809`、`ai/provider_failover.py:31`、`tests/test_core_imports.py:227` | 4–6 人日 | `scripts/audit_settings_coverage.py` 零消费字段 = 0；动态拼名 f-string 形态**被检出**（阳性对照，当前逃逸） |
 | P1-C | **工具成功语义契约 + 适配器补治理** | `core/tool_registry.py:1006-1021`；11 处（29%）适配器绕行消除；`ai/tools.py:341` 改 `tool_available` | 5–8 人日 | subprocess 直连 ≤ 2（基线 40 / 余量 2 不动）；`test_directory_is_single_source_of_truth` 全绿 |
-| P1-D | **能力链真被调度**（移除对「恰好有队列+恰好有循环」的隐式依赖） | `ai/v100/orchestrator.py:1845-1910`；recon 产出进**持久待派发队列** | 5–8 人日 | 16 条链逐条回放：recon 阶段 / 无运行循环 / 延迟建队列三种情形均最终消费；守卫：每条 non-empty candidates 至少一个 handler |
-| P1-E | **finding 加 Evidence 执行锚**（可被重放校验） | `ai/v100/orchestrator.py:1691` `_add_finding`、`core/coverage.py:53-68/:72-90`；evidence_ref = 引擎名 + 引擎源码锚 + 请求 URL/参数/payload + 响应 status/长度/正文 sha256 + 引擎代码 sha256 | 5–8 人日 | 拿掉被守护那行会红吗？不红 = 零检测力（MEMORY.md A.3 判据） |
+| P1-D | **能力链真被调度**（移除对「恰好有队列+恰好有循环」的隐式依赖） | `ai/orchestration/orchestrator.py:1845-1910`；recon 产出进**持久待派发队列** | 5–8 人日 | 16 条链逐条回放：recon 阶段 / 无运行循环 / 延迟建队列三种情形均最终消费；守卫：每条 non-empty candidates 至少一个 handler |
+| P1-E | **finding 加 Evidence 执行锚**（可被重放校验） | `ai/orchestration/orchestrator.py:1691` `_add_finding`、`core/coverage.py:53-68/:72-90`；evidence_ref = 引擎名 + 引擎源码锚 + 请求 URL/参数/payload + 响应 status/长度/正文 sha256 + 引擎代码 sha256 | 5–8 人日 | 拿掉被守护那行会红吗？不红 = 零检测力（MEMORY.md A.3 判据） |
 | P1-F | **原子预算预留 + PriorityTier 结构化** | `core/smart_queue.py:232/374`、`phases_executor.py:751/1210/1215`；`PriorityTier(Enum)` GT_DIRECT=0 < FALLBACK=1 < NOPARAM_HINT=2 < PARAM=3 < TARGET=4 | 4–6 人日 | `Σreserved == Σsettled + Σreleased`；废掉「大者先出」反转约定 |
 
 ### P2 档（通用化与一致性）
@@ -380,7 +380,7 @@
 
 | # | 风险 | 说明与锚点 |
 |---|---|---|
-| R-1 | **设计文档 ≠ 交付** | 本方案引用的 S2 / VPHR / 证据内核 / 四层对账**全部是设计稿，未实施**（SCHEDULER_FAULT_TOLERANCE 自认「设计稿未实施」）。本文已为每项绑定可执行验收，但**落地前必须逐条复核行号是否漂移**（SYNTHESIS 附录 B 提醒 3） |
+| R-1 | **设计文档 ≠ 交付** | 本方案引用的 S2 / VPHR / 证据内核 / 四层对账**全部是设计稿，未实施**（SCHEDULER_FAULT_TOLERANCE 自认「设计稿未实施」）。本文已为每项绑定可执行验收，但**落地前必须逐条复核行号是否漂移**（SYNTHESIS 附录 B 提醒 3）（2026-12-01 更新：口径已过时——**四层 ledger 与 Evidence 锚已落地**：`ai/orchestration/smart_queue.py` 四本账 enqueued/completed/failed/budget（:214-217 初始化、:451 `budget_snapshot()` 四本账快照，对账器按恒等式消费）；`core/evidence_ref.py`（P0-4，2026-10-25）engine/request/response/observed_at 四段可复算锚。S2/VPHR 等其余项本行未复核，仍按撰写时口径保留。历史原文保留。） |
 | R-2 | **漏斗算术不自洽** | R28 `engine_hits 1034`、`report_findings 202` ⇒ 差 832；而 dropped 六项之和 = 763+2+28+6+133 = **932**，与 832 **不等**。可能原因：跨时间窗累加、去重与发布重叠、或字段口径不同源。**未查明**，因此 §6 第 17 条不采纳为验收判据。这是 P0-A 落地时必须先回答的问题 |
 | R-3 | **单点靶场的外部效度** | 7 份文档全部实测数字同源同靶（127.0.0.1:8090）。§2 各维度结论在外部效度上只能读作「对该靶场成立」 |
 | R-4 | **评审同源** | 两模型同属 `https://e3s8.com/v1/chat/completions`（llm_review.py:11）⇒ 「两模型一致」不构成独立第三方背书（U9） |

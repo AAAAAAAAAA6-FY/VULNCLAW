@@ -24,8 +24,8 @@
 **3. 本项目已具备「关系判据（无固定 payload 签名）」能力的地基，但存在「编排可达性」与「证据链闭环」两处硬缺口。**
 
 - 地基是真的：9 条业务不变量（src/vulnclaw/core/business_invariants.py:146-256）、差分验证三变体基线（src/vulnclaw/core/exploit_verify.py:410）、变形测试（src/vulnclaw/engines/metamorphic_engines.py:113）、协议结构模糊（src/vulnclaw/engines/protocol_fuzz_engine.py:1040）、存储型漏洞追踪（src/vulnclaw/engines/stored_tracker.py:161）、认证参数语义分歧（src/vulnclaw/engines/parsing_shadow.py:94）。
-- 缺口一：**97 个已注册引擎里 5 个被显式登记为「不进通用调度池」**（src/vulnclaw/ai/v100/phases/phases_taskgen.py:2700-2710 的 _known_unscheduled = graphql_introspection / symbolic_logic / re_static / mobile_static / iac_misconfig）；可达性自检（src/vulnclaw/ai/v100/phases/phases_taskgen.py:2711-2719）的 except 分支（同文件:2720-2727）只打 warning ⇒ **自检被跳过时未登记引擎静默不调度**。
-- 缺口二：多数关系判据引擎产出的是候选（verdict pending_review、verified false），而本地静态降级判据（src/vulnclaw/ai/v100/phases/phases_verify.py:145）与 LLM 裁决之间存在**证据强度断层**：缺少「不可换边」的单侧证明（同文件:1828-1831 明确「可用身份 <2 ⇒ 交由契约报 blocked」）。
+- 缺口一：**97 个已注册引擎里 5 个被显式登记为「不进通用调度池」**（src/vulnclaw/ai/orchestration/phases/phases_taskgen.py:2700-2710 的 _known_unscheduled = graphql_introspection / symbolic_logic / re_static / mobile_static / iac_misconfig）；可达性自检（src/vulnclaw/ai/orchestration/phases/phases_taskgen.py:2711-2719）的 except 分支（同文件:2720-2727）只打 warning ⇒ **自检被跳过时未登记引擎静默不调度**。
+- 缺口二：多数关系判据引擎产出的是候选（verdict pending_review、verified false），而本地静态降级判据（src/vulnclaw/ai/orchestration/phases/phases_verify.py:145）与 LLM 裁决之间存在**证据强度断层**：缺少「不可换边」的单侧证明（同文件:1828-1831 明确「可用身份 <2 ⇒ 交由契约报 blocked」）。
 
 > **基线数字的性质声明**：文中出现的 R21/R22 检出率 95.8%（TP 69 / FN 3 / FP 0）来自靶场 72 端点真值集，**只作为防回退门槛，不是泛化能力结论**。R21/R22 的命名意味着判据已迭代 21+ 轮，若每轮都能看到失败并据此修正，则 ground truth 与调优信号同源，FP=0 只能证明「没回退」。该数字**尚未在任何非靶场目标上复跑**（见 §6.2 opus-4、§7.2）。详见 §6 双模型交叉评审与回应。
 
@@ -119,8 +119,9 @@ curl -s "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerab
 
 盘点口径：**AST 级实测**（脚本 _runtime_cache/tmp/_eng_map.py），不是按名字猜。
 - 已注册引擎 name 总数 **97**；参数级 engine_priority 池 **60**；目标级 global_engines 池 **48**。
+  （2026-12-01 更新：engine_priority 现由治目 `tool_directory.yaml` `engine_priority` 段驱动（`phases_taskgen.py:442-460` `_load_engine_priority_spec()`，非硬编码）。审计留痕：lead 审计曾定位本文件 :194 引「phases_taskgen.py:1641 硬编码」——经核对本文「1641」零命中、:194 实为差分消费文件清单（exploit_verify/parsing_shadow/deep_chimera/phases_verify），系审计定位漂移，此处如实留痕。）
 - 池外仅 base（BaseEngine 基类，非引擎）。
-- _known_unscheduled（src/vulnclaw/ai/v100/phases/phases_taskgen.py:2700-2710）= {graphql_introspection, symbolic_logic, re_static, mobile_static, iac_misconfig}。
+- _known_unscheduled（src/vulnclaw/ai/orchestration/phases/phases_taskgen.py:2700-2710）= {graphql_introspection, symbolic_logic, re_static, mobile_static, iac_misconfig}。
 
 | 手段 | 代码位置 | 能抓哪类「未知」 | 抓不到什么 | 当前是否真在跑 |
 |---|---|---|---|---|
@@ -130,7 +131,7 @@ curl -s "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerab
 | 签名/规格库 | src/vulnclaw/core/vulnspec/builtin.py:838 _inject_external_sigs、:870 _inject_promoted_component_sigs、:912 iter_specs、:919 get_spec（:604/:621 flow 型 detect spec） | 已固化检测规格的族 | 规格库没写的新变体 | 在跑（phases_taskgen.py:1327 _run_vulnspec_line） |
 | 业务不变量 | src/vulnclaw/core/business_invariants.py:146-256（9 条 BL-INV-001..009）、:1139 judge、:1185 derive_facts、:1409 applicability、:1619 build_plans、:1648 to_finding、:1174 数量探针 999999999、:1175 分页探针上限 1000 | 金额/数量越界、越权改写、状态机越级、幂等重放、优惠叠加、订单归属篡改、分页越界、敏感操作无二次确认、并发写丢失更新 | 需要业务语义可推导的端点；纯接口无金额/资源语义时无效 | 部分在跑（business_probe：src/vulnclaw/engines/business_logic_engine.py:244 check_invariants(max_plans=12)、:316 scan；目标级池 phases_taskgen.py:2638） |
 | 变形测试 | src/vulnclaw/engines/metamorphic_engines.py:99 check、:113 probe_price_tampering、:213 probe_replay_idempotency、:287 probe_idor_candidate、:360 probe_all、:475/:485 金额/id 字段识别 | 价格篡改、重放、字段关系破坏 | 没有可识别金额/id 字段的接口 | 在跑（目标级池 phases_taskgen.py:2601） |
-| 差分验证（三变体） | src/vulnclaw/core/exploit_verify.py:410 three_variant_differential（A 基线 / B 载荷 / C 无效值）、:196 cache_key、:254 divergence、:559 specs_for、:634/:677/:712/:774/:804/:836/:873/:894/:953 各族 verify_*、:2150 verify_oob_blind、:2267 verify_cross_identity、:2425 verify_timing | 有回显差异的注入族、越权换边 | 无回显且无 OOB 通道的族；业务语义差异需额外不变量 | 在跑（验证层消费 src/vulnclaw/ai/v100/phases/phases_verify.py:2394-2469） |
+| 差分验证（三变体） | src/vulnclaw/core/exploit_verify.py:410 three_variant_differential（A 基线 / B 载荷 / C 无效值）、:196 cache_key、:254 divergence、:559 specs_for、:634/:677/:712/:774/:804/:836/:873/:894/:953 各族 verify_*、:2150 verify_oob_blind、:2267 verify_cross_identity、:2425 verify_timing | 有回显差异的注入族、越权换边 | 无回显且无 OOB 通道的族；业务语义差异需额外不变量 | 在跑（验证层消费 src/vulnclaw/ai/orchestration/phases/phases_verify.py:2394-2469） |
 | 认证语义分歧 / 路径规范化 | src/vulnclaw/engines/parsing_shadow.py:73 check、:94 scan、:126 _check_auth_semantic、:167 _is_divergence、:229 _check_path_normalization、:264 _path_variants、:302 _looks_like_error | 认证参数在不同身份下语义不一致、路径规范化绕过 | 需要多身份；单身份场景退化 | 在跑（参数级池） |
 | 协议结构类 | src/vulnclaw/engines/protocol_fuzz_engine.py:957 check、:1040 scan、:1075「没有可用的 fuzz 协议」、:1121「所有协议都未通过授权/归一检查」、:1343「未知结果类型，需人工复核」 | HPP/CRLF/走私/长度前缀类结构缺陷 | 协议不可识别时零产出 | 在跑但**默认关**（phases_taskgen.py:2617-2623 注释明说 FUZZ_DEFAULT_ENABLED=False，scan() 只打 warning 返回空）—— 这是设计，不是漏调度 |
 | 存储型漏洞追踪 | src/vulnclaw/engines/stored_tracker.py:89 check、:161 scan | 注入标记 → 消费端点 → 回读未转义/报错 → 二次标记验证 | 无回读端点、无持久化 | 在跑（目标级池 phases_taskgen.py:2601） |
@@ -139,8 +140,8 @@ curl -s "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerab
 | 符号执行 | src/vulnclaw/engines/symbolic_engine.py:116/:121、src/vulnclaw/engines/symbolic/detectors.py:34 ENGINE_NAME='symbolic_logic'、:92 invariant_holds、:103 differential_verdict、:131 findings_from_results | 越权/金额/数量/流程/幂等/溢出 | 依赖可达性推导，路径爆炸时放弃 | **在 _known_unscheduled（phases_taskgen.py:2700-2710）**，只有编排线 phases_taskgen.py:699 _run_symbolic_line 直接调用 |
 | 多载荷族一致性（DeepChimera） | src/vulnclaw/engines/deep_chimera.py:90 check、:216 scan、:273 _find_semantic_echo、:368 _sieve_violations、判定标题常量 :305/:308/:311/:314 | 绕过型注入（多层编码、载荷族分歧） | 只有一个载荷族时判为弱差异 | 在跑（参数级池） |
 | 双会话越权 oracle | src/vulnclaw/engines/biz_oracle_engines.py:31 name=idor_dual_session、:39 is_id_candidate、:125 check、:129 diagnose、:115 _cvss_vec | 水平越权（双会话差分） | 需 ≥2 身份（phases_verify.py:1828-1831：可用身份 <2 ⇒ blocked） | 在跑（目标级池 phases_taskgen.py:2601） |
-| 单侧未授权证明 | src/vulnclaw/ai/v100/phases/phases_verify.py:761/:765 候选族映射（IDOR 候选参数 / IDOR-BOLA-未授权访问（匿名可读，单侧证明）→ cross_identity）、:1136 _ADAPTIVE_COST_BY_FAMILY（oob_blind 1.0 / cross_identity 1.5 / timing 2.0）、:1143 分支表、:1150 前置表、:1160 硬闸门 ('side_effects','cost') | 匿名可读 + 换身份写失败的「半边证明」 | 需可写端点与副作用可控 | 部分在跑 |
-| 静态降级判据 | src/vulnclaw/ai/v100/phases/phases_verify.py:145 _local_rule_verify（:153 engine_structured_flag、:156 engine_hard_flag、:174/:186/:199/:202/:206/:210/:213/:218/:226/:229 各类 error/calc/echo/version marker）、:232 _technical_signal_present、:336 _probe_before_ai | LLM 不可用时仍能落证据 | 只认已知 marker，新判据要同步加 | 在跑 |
+| 单侧未授权证明 | src/vulnclaw/ai/orchestration/phases/phases_verify.py:761/:765 候选族映射（IDOR 候选参数 / IDOR-BOLA-未授权访问（匿名可读，单侧证明）→ cross_identity）、:1136 _ADAPTIVE_COST_BY_FAMILY（oob_blind 1.0 / cross_identity 1.5 / timing 2.0）、:1143 分支表、:1150 前置表、:1160 硬闸门 ('side_effects','cost') | 匿名可读 + 换身份写失败的「半边证明」 | 需可写端点与副作用可控 | 部分在跑 |
+| 静态降级判据 | src/vulnclaw/ai/orchestration/phases/phases_verify.py:145 _local_rule_verify（:153 engine_structured_flag、:156 engine_hard_flag、:174/:186/:199/:202/:206/:210/:213/:218/:226/:229 各类 error/calc/echo/version marker）、:232 _technical_signal_present、:336 _probe_before_ai | LLM 不可用时仍能落证据 | 只认已知 marker，新判据要同步加 | 在跑 |
 | OOB 通道 | src/vulnclaw/core/oob_channel.py:96 _selfhost_callback_base、:111 validate_interactsh_server、:143 get_oob_diagnostics | 无回显注入（盲注） | 需要外连许可 | 在跑（自托管回调 :179/:185/:190） |
 | 暴露面指纹 | src/vulnclaw/engines/exposure_fingerprint_engine.py:45/:87/:190 | 中间件/平台未授权暴露（规则驱动） | 规则库外的暴露 | 在跑（目标级池 phases_taskgen.py:2600） |
 | DOM Clobbering | src/vulnclaw/engines/dom_clobbering.py:54 check、:67 scan | 前端全局变量覆盖 | 需浏览器执行环境 | 在跑（目标级池） |
@@ -148,7 +149,7 @@ curl -s "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerab
 | 产物样本类 | re_static（src/vulnclaw/engines/re_static_engine.py:114）、mobile_static（src/vulnclaw/engines/mobile_static_engine.py:48）、graphql_introspection（src/vulnclaw/engines/logic_leak_engines_2.py:174） | 样本内嵌密钥/硬编码/GraphQL 暴露 | 需先拿到样本 | **在 _known_unscheduled**，由 artifact_scan 生产者入队（phases_taskgen.py:2700-2710 注释） |
 | 编排线专属 | phases_taskgen.py:537-539（_run_playbook_line/_run_symbolic_line/_run_chain_planner_line）、:647、:699、:788、:799 _run_idor_single_side_line、:893（调 _run_idor_single_side_line + DualSessionOracleEngine）、:1191 _run_sequence_chain_line、:1327 _run_vulnspec_line、:1373 _run_metamorphic_line | 剧本/符号/链规划/单侧越权/序列/规格/变形 | 预算受限（config/settings.py:763 playbook_budget_s=120、:793 vulnspec_max_endpoints=10、:795 metamorphic_max_endpoints=10） | 在跑 |
 | 旧业务规则引擎 | src/vulnclaw/engines/input_business_engines.py:107（name=business_logic）vs src/vulnclaw/engines/business_logic_engine.py:47（name=business_probe） | 两套独立规则表 | — | **两个不同引擎、两个不同 name，都被调度**（phases_taskgen.py:2636-2637 注释），语义有重叠 |
-| 去重/合并 | src/vulnclaw/ai/v100/orchestrator.py:121-139 finding_dedup_key=(url,parameter,type,method)（**项目唯一权威键**，tests/test_defect_b_dedup_key_guard.py 以 AST 强制所有调用方走它）；src/vulnclaw/core/dedupe.py:109 findings_fingerprint（host|path|method|type|param）、:122 deterministic_dedupe、:195 LLM 裁决 key=loc\|type\|param | — | url 在键内 ⇒ 同一份资源的别名副本永不折叠（组件 CVE 重复的根因） | 在跑（本轮只读，不改） |
+| 去重/合并 | src/vulnclaw/ai/orchestration/orchestrator.py:121-139 finding_dedup_key=(url,parameter,type,method)（**项目唯一权威键**，tests/test_defect_b_dedup_key_guard.py 以 AST 强制所有调用方走它）；src/vulnclaw/core/dedupe.py:109 findings_fingerprint（host|path|method|type|param）、:122 deterministic_dedupe、:195 LLM 裁决 key=loc\|type\|param | — | url 在键内 ⇒ 同一份资源的别名副本永不折叠（组件 CVE 重复的根因） | 在跑（本轮只读，不改） |
 | 开关与预算 | src/vulnclaw/config/settings.py:754 invariant_diff_enabled=True、:755 invariant_diff_max_probes=30、:759/:761/:763 playbook 开关与预算、:766/:768/:769 symbolic、:788/:790/:792/:793/:794/:795 metamorphic/sequence/vulnspec 开关、:1702 vulnspec_request_budget=60 | — | — | 多数默认开，但**单个开关只覆盖一段链路**，端到端仍受 phase 预算挤压 |
 ---
 
@@ -158,7 +159,7 @@ curl -s "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerab
 
 ### 阶段 A：编排可达性可观测 + 分级 + 关系判据族预算配额（0.5–1 天）
 
-- **改哪些文件**：src/vulnclaw/ai/v100/phases/phases_taskgen.py（引擎池与编排线）、src/vulnclaw/config/settings.py（新增一组预算开关；本项目守卫要求「声明了必须有人读」——见 tests/test_core_imports.py 的死配置检测）、src/vulnclaw/core/capability_dispatch.py。
+- **改哪些文件**：src/vulnclaw/ai/orchestration/phases/phases_taskgen.py（引擎池与编排线）、src/vulnclaw/config/settings.py（新增一组预算开关；本项目守卫要求「声明了必须有人读」——见 tests/test_core_imports.py 的死配置检测）、src/vulnclaw/core/capability_dispatch.py。
 - **做什么**（**2026-10-22 评审修订：不做「一律硬失败」**）：(1) 引擎可达性自检（phases_taskgen.py:2711-2719）改为**可观测 + 分级**：自检结果落成四类状态位 `unregistered` / `expected_disabled` / `execution_error` / `no_applicable_endpoint`，**只有 `unregistered`（注册完整性被破坏 = 我们的 bug）进阻断清单**，其余落 warning + 结构化日志——理由是「缺工具/缺依赖/目标不适用」是环境事实，不该让整轮扫描失败；(2) 给关系判据族（business_probe / metamorphic / state_chain / symbolic / deep_chimera / parsing_shadow / stored_tracker）单独设墙钟与请求配额，且按适用性**动态分配**（不静态切块），配额以历史请求轨迹回放校准；(3) 对 _known_unscheduled 的 5 个引擎逐个写明「谁在什么条件下会调度它」，并先做**必需/可选分类**：必需项（symbolic_logic、re_static —— 能力缺失会导致结论错误）加硬断言，可选项（graphql_introspection 由 graphql 引擎内部承接、mobile_static 由 artifact_scan 生产者入队）只做软降级记录；(4) 配额耗尽必须显式标记 `budget_exhausted` + `remaining_budget_s`，triage/报表层禁止把「未执行」显示为「未发现」。
 - **风险**：低（调度层改动，不改判据）。主要风险是配额切分不当导致签名族召回下降。
 - **验证**：新增守卫测试——遍历已注册引擎 name 集合，断言每个要么在两池内、要么在 _known_unscheduled 且有调度路径注释；断言自检**不会静默失败**（四类状态位至少有一类被记录）；断言「关系判据族预算 > 0 且被实际领取」。另做故障注入验证：人为让自检抛异常 / 让某个引擎缺依赖，确认覆盖缺口可见且核心扫描仍能跑完。
@@ -175,13 +176,15 @@ curl -s "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerab
 
 ### 阶段 C：访问控制「单侧未授权」证明线（2–3 天）
 
-- **改哪些文件**：src/vulnclaw/engines/auth_idor_engines.py（:105-140 一带）、src/vulnclaw/engines/biz_oracle_engines.py（name=idor_dual_session）、src/vulnclaw/core/exploit_verify.py（verify_cross_identity :2267、verify_idor :953）、src/vulnclaw/ai/v100/phases/phases_verify.py（候选族映射 :761/:765、自适应成本 :1136、身份解析 :1175、:1828-1831 的 blocked 分支）。
+- **改哪些文件**：src/vulnclaw/engines/auth_idor_engines.py（:105-140 一带）、src/vulnclaw/engines/biz_oracle_engines.py（name=idor_dual_session）、src/vulnclaw/core/exploit_verify.py（verify_cross_identity :2267、verify_idor :953）、src/vulnclaw/ai/orchestration/phases/phases_verify.py（候选族映射 :761/:765、自适应成本 :1136、身份解析 :1175、:1828-1831 的 blocked 分支）。
 - **做什么**（**评审修订：三条腿不足，补第四条为必要条件**）：原方案的三条现象（匿名可读 + 低权写被拒 + 高权写成功）**正确分层的访问控制系统同样会表现**，据此报越权等于把「有权限分层」误当「权限被突破」。改造后的证据结构是**四条腿**：① 匿名可读到资源 id 集合 R_anon；② 低权身份写 R_anon 中的 id 被拒；③ 高权身份写同一 id 成功；④ **低权身份写「高权拥有的资源」也被拒**（与 ② 构成同族行为一致对照，证明判别的是归属而非身份等级）。**缺第 ④ 条时不报，只记候选**。同时：两身份须**各自先创建归属已知资源**再做交叉读写矩阵；证据字段必须含「资源归属 / 请求身份 / 结果变化」三元组；「被拒」从断言变成**可复现观测**（同一请求换 token 后的状态码/体差异）。「可用身份 <2」从 blocked 升级为「用匿名 + 单身份 + 同一请求正交参数」的降级路径。
 - **风险**：中高——涉及**写操作副作用**。必须受 phases_verify.py:1160 的 _ADAPTIVE_HARD_GATES（'side_effects','cost'）约束，探测体必须可回滚或限定为无害字段。
 - **验证**：夹具化——同一资源在 3 个身份下构造读/写矩阵，验证四条腿的判定矩阵与真值一致；**必须包含阴性对照**：「低权写自己资源成功、写他人资源被拒」的正确分层实现**不得**产出 finding；另补公开资源、共享资源、不存在资源三类负对照；再跑靶场对账。
 - **防过拟合**：判据必须是「**同一资源在两个身份下的读写结果不对称**」，禁止针对具体 id、具体路径、具体状态码魔数（状态码集合要走基线差分，不写死）。
 
 ### 阶段 D：协议结构类（HPP / CRLF / 走私 / 参数污染）无签名判据（3–5 天）
+
+> **状态标注（2026-12-01 更新，lead 审计）**：设计完备度=可实施级（改动面/判据/验证/防过拟合四要素齐备）。**当前代码事实**：protocol_fuzz_engine 已注册但 FUZZ_DEFAULT_ENABLED=False（SYNTHESIS:325 U6），danger='guarded' 语义已在 protocol_fuzz_engine.py:939 落地——即「能力在位、默认关闭」，转正前置条件=本节验证夹具（两个解析行为不同的最小 HTTP 服务）落地。排期建议：auth 周之后，作为 guarded 类第一个转正引擎。
 
 - **改哪些文件**：src/vulnclaw/engines/input_header_engines.py（cors :25、crlf :508、hpp :1186）、src/vulnclaw/engines/auxiliary_engines.py（request_smuggling :322、http2_ws :366、api_version_diff :244）、src/vulnclaw/engines/protocol_fuzz_engine.py（:1040 scan、ber_len_bytes/nb_char/tlv 解析辅助）、src/vulnclaw/core/oob_channel.py。
 - **做什么**：把「结构类」从「发怪请求看有没有报错」升级为「**前后端解析差异的结构化判据**」：(1) 同一请求用「等价但不同编码」两种形式发，比较后端行为差（缓存键、路由选择、参数生效面）；(2) 走私/HTTP2 降级类用**前后端解析点差异**（前端按 A 解析、后端按 B 解析 ⇒ 走私成立）而不是靠超时猜；(3) 协议模糊的「未知结果类型」（:1343）必须**保留原始字节并归类**再输出：携带 A/B/C 三次请求的原始十六进制、逐字节差异标注、解析分歧点（哪一段被前端/后端按不同规则消费）与可直接粘贴的 curl 复现命令，不能只报一句「需人工复核」。
@@ -191,7 +194,9 @@ curl -s "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerab
 
 ### 阶段 E：被动语义增强 / 响应聚类（1–2 天）
 
-- **改哪些文件**：src/vulnclaw/core/exploit_verify.py（:239 _differential_normalize、:254 _differential_divergence、:375 _differential_fetch）、src/vulnclaw/engines/parsing_shadow.py、src/vulnclaw/engines/deep_chimera.py、src/vulnclaw/ai/v100/phases/phases_verify.py（:2394-2469 差分消费块）。
+> **状态标注（2026-12-01 更新，lead 审计）**：设计完备度=可实施级。**当前代码事实**：exploit_verify.py 的 _differential_cache_key(:196)/_differential_normalize(:239)/_differential_divergence(:254)/_differential_fetch(:375)/三变体(:410) 骨架全部在位——即「地基已挖、聚类层未盖」。本阶段是五个阶段中**风险最低收益最快**的一项（零新请求纯加观察），排期建议：auth 周之前穿插实施。
+
+- **改哪些文件**：src/vulnclaw/core/exploit_verify.py（:239 _differential_normalize、:254 _differential_divergence、:375 _differential_fetch）、src/vulnclaw/engines/parsing_shadow.py、src/vulnclaw/engines/deep_chimera.py、src/vulnclaw/ai/orchestration/phases/phases_verify.py（:2394-2469 差分消费块）。
 - **做什么**：**不给扫描器加新请求，只加新观察**。对已抓到的响应做被动聚类（同一端点在多身份/多参数下的响应指纹聚类），从「同一端点的响应空间里存在语义簇」这一事实中反推：哪些参数改变了行为簇 ⇒ 这些参数就是「有效输入面」，再对有效输入面做定向差分。这能把随机模糊变成定向测试，成本远低于盲扫。
 - **风险**：中。需要缓存与并发一致性（exploit_verify.py:196 _differential_cache_key 已是现成骨架），否则会重复打站点。**评审追加**：三变体差分（exploit_verify.py:410）当前固定 A→B→C 顺序，若 A 命中缓存会把 B/C 误判为「无差异」；限流/会话刷新/时间窗同样会污染差分。差分须支持**轮次随机化 + 轮间冷却**（按族在 _differential_specs_for :559 指定最小间隔），基线命中缓存时先失效再取 A，并把三次请求的时间戳与缓存头写进证据，**差分结论不得跨轮次合并**。
 - **验证**：在靶场与合成夹具上比较「聚类引导后的探测数 vs 无引导的探测数」，要求**探测数下降而 TP 不降**。
@@ -238,7 +243,7 @@ curl -s "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerab
 
 **gpt-4 / 结论 2 推断链断裂** —— **采纳**（同 6.0）。NVD 记录数受披露意愿、归类习惯、重复映射、产品覆盖影响；Top25 是弱点风险排名，不是未披露漏洞估计器；KEV 老漏洞占比受收录与利用确认机制影响。已删除所有由 CWE 存量直接推「未记录比例」的句子。
 
-**gpt-5 / 去重键可能合并不同安全上下文** —— **采纳（部分修正）**。现状键为 (url, parameter, type, method)（{{T}}src/vulnclaw/ai/v100/orchestrator.py:121-139{{T}}）。原担忧「同端点多漏洞被折叠」经现读源码**部分不成立**：9 条不变量的 type 天然含 invariant_id 与 name（{{T}}src/vulnclaw/core/business_invariants.py:1688{{T}} 的 type = "业务逻辑-不变量违反(%s %s)" % (inv.id, inv.name)），{{T}}:1703{{T}} method={{T}}"business_invariant_oracle"{{T}} ⇒ 同端点命中不同不变量不会被折叠。**但另一侧担忧成立**：同 URL/参数/类型在不同身份、归属、请求体、端点状态下可能是不同安全结论，当前键不含这些上下文。处置：不改去重键（波及全部 finding 且有回归风险），改为在 finding 中强制携带身份与资源上下文（阶段 B/C 的字段规范），triage 按上下文二次判定；回归脚本补「同 URL 多角色/多资源/多状态」夹具，审计去重前后数量与证据保留率。
+**gpt-5 / 去重键可能合并不同安全上下文** —— **采纳（部分修正）**。现状键为 (url, parameter, type, method)（{{T}}src/vulnclaw/ai/orchestration/orchestrator.py:121-139{{T}}）。原担忧「同端点多漏洞被折叠」经现读源码**部分不成立**：9 条不变量的 type 天然含 invariant_id 与 name（{{T}}src/vulnclaw/core/business_invariants.py:1688{{T}} 的 type = "业务逻辑-不变量违反(%s %s)" % (inv.id, inv.name)），{{T}}:1703{{T}} method={{T}}"business_invariant_oracle"{{T}} ⇒ 同端点命中不同不变量不会被折叠。**但另一侧担忧成立**：同 URL/参数/类型在不同身份、归属、请求体、端点状态下可能是不同安全结论，当前键不含这些上下文。处置：不改去重键（波及全部 finding 且有回归风险），改为在 finding 中强制携带身份与资源上下文（阶段 B/C 的字段规范），triage 按上下文二次判定；回归脚本补「同 URL 多角色/多资源/多状态」夹具，审计去重前后数量与证据保留率。
 
 **opus-1（严重）/ FP=0 很可能是过拟合的直接证据** —— **完全采纳，视为本次评审最重要的一条**。R21/R22 的命名意味着判据已迭代 21+ 轮；若每轮都能看到失败并据此修正，则回归脚本的 ground truth 与调优信号同源，FP=0 只能证明「没回退」，不能证明「泛化」。处置：(1) 全文凡引用 95.8% / FP=0 处标注为**防回退门槛**而非能力结论；(2) §7.2 新增硬判据「**盲跑合成夹具 FP 率 <=5%**」，夹具须在判据定稿后才构造且技术栈/语言/业务域均与靶场不同；(3) 增加参数语义泛化专项测试（同义参数名 / 无语义参数名）。
 
@@ -246,9 +251,9 @@ curl -s "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerab
 
 **opus-3（中等）/ 去重键会折叠同端点多漏洞** —— **部分不成立，已给出反证**。见 gpt-5 的 file:line 证据。真实残留风险缩小为「{{T}}src/vulnclaw/engines/business_logic_engine.py:50{{T}} name={{T}}"business_probe"{{T}} 与 {{T}}src/vulnclaw/engines/input_business_engines.py:116{{T}} name={{T}}"business_logic"{{T}}（两个同名类、不同 name 的引擎）的 type 命名空间是否重叠」——经逐行比对**不重叠**：business_probe 为 业务逻辑-边界值未校验(:81) / 业务逻辑-一次性操作可重复(:149) / 业务逻辑-一次性操作可重复(跨会话)(:191)；business_logic 为 支付金额篡改(:296) / 权限提升(:330) / 状态篡改(:367) / 订单枚举(IDOR)(:413) / 优惠券滥用(:442) / 批量操作越权(:470) / 数量溢出(:494) / 参数污染(:519) / 流程绕过(:544) / 2FA绕过(:592) / 竞态条件(:621/:636) 等 ⇒ 一般不会互相折叠。仍保留一条建议：未来新增 business_probe 的 type 必须自带判据标识。
 
-**opus-4（中等）/ sequence_chain budget=3 对竞态近乎无效却会把结果当证据** —— **采纳**。现状 {{T}}src/vulnclaw/ai/v100/phases/phases_taskgen.py:1213{{T}} 的预算为 3（{{T}}sequence_max_probes{{T}}）；竞态窗口小于 1ms 时 3 次并发命中概率极低。处置：阶段 B 交付时先做**触发概率测量**（同一已知竞态端点在 budget=3/10/50 下各跑 N 次求命中率），把 budget=3 的命中率下界写进文档；低于可报告阈值时该引擎的竞态结论一律降为 {{T}}insufficient_evidence{{T}}，不得进入 finding。
+**opus-4（中等）/ sequence_chain budget=3 对竞态近乎无效却会把结果当证据** —— **采纳**。现状 {{T}}src/vulnclaw/ai/orchestration/phases/phases_taskgen.py:1213{{T}} 的预算为 3（{{T}}sequence_max_probes{{T}}）；竞态窗口小于 1ms 时 3 次并发命中概率极低。处置：阶段 B 交付时先做**触发概率测量**（同一已知竞态端点在 budget=3/10/50 下各跑 N 次求命中率），把 budget=3 的命中率下界写进文档；低于可报告阈值时该引擎的竞态结论一律降为 {{T}}insufficient_evidence{{T}}，不得进入 finding。
 
-**opus-5（中等）/ 阶段 A 的硬失败会破坏 CI 与可选模块** —— **采纳**，与 gpt-2 合并处置。另接受其分类建议：{{T}}src/vulnclaw/ai/v100/phases/phases_taskgen.py:2700-2710{{T}} 的 5 个 {{T}}_known_unscheduled{{T}} 引擎须先分类「必需/可选」——必需项加硬断言（symbolic_logic、re_static 因能力缺失会导致结论错误，倾向必需；graphql_introspection 由 graphql 引擎内部承接、mobile_static 由 artifact_scan 生产者入队，倾向可选），只有必需项进阻断清单。
+**opus-5（中等）/ 阶段 A 的硬失败会破坏 CI 与可选模块** —— **采纳**，与 gpt-2 合并处置。另接受其分类建议：{{T}}src/vulnclaw/ai/orchestration/phases/phases_taskgen.py:2700-2710{{T}} 的 5 个 {{T}}_known_unscheduled{{T}} 引擎须先分类「必需/可选」——必需项加硬断言（symbolic_logic、re_static 因能力缺失会导致结论错误，倾向必需；graphql_introspection 由 graphql 引擎内部承接、mobile_static 由 artifact_scan 生产者入队，倾向可选），只有必需项进阻断清单。
 
 ### 6.2 对提问的回应（10 条）
 
