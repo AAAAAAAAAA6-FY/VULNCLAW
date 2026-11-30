@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "vulnclaw"
 ENG = SRC / "engines"
 INIT_PY = ENG / "__init__.py"
-TASKGEN = SRC / "ai" / "v100" / "phases" / "phases_taskgen.py"
+TASKGEN = SRC / "ai" / "orchestration" / "phases" / "phases_taskgen.py"
 OUT = ROOT / "docs" / "reports" / "engine_registry_matrix.md"
 
 

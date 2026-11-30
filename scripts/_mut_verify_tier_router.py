@@ -28,7 +28,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BALANCER = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "provider_balancer.py"
+BALANCER = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "provider_balancer.py"
 GUARD_FILE = ROOT / "tests" / "test_sp23_tier_router.py"
 GUARD_REL = "tests/test_sp23_tier_router.py"
 

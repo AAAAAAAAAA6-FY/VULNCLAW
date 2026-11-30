@@ -18,7 +18,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BALANCER = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "provider_balancer.py"
+BALANCER = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "provider_balancer.py"
 GUARD_REL = "tests/test_batch1_disclosure_guards.py"
 
 # ---- 三条变异 ---------------------------------------------------------------
@@ -118,7 +118,7 @@ def main():
     assert BALANCER.read_text(encoding="utf-8") == orig, "还原失败！"
     print("[OK]  源文件已按字节还原")
     print("[提示] 若 `git status` 仍显示 M 且 `git diff --numstat` 为空，"
-          "执行: git checkout -- src/vulnclaw/ai/v100/provider_balancer.py")
+          "执行: git checkout -- src/vulnclaw/ai/orchestration/provider_balancer.py")
 
     valid = [s for _, s in results if s in ("KILLED", "SURVIVED")]
     killed = [i for i, s in results if s == "KILLED"]

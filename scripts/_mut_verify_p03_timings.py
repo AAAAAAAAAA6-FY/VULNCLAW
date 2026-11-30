@@ -23,8 +23,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ORCH = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "orchestrator.py"
-REPORT = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_report.py"
+ORCH = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "orchestrator.py"
+REPORT = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_report.py"
 RUNNER = ROOT / "src" / "vulnclaw" / "runners" / "scan_runner.py"
 TIMER = ROOT / "src" / "vulnclaw" / "core" / "phase_timer.py"
 TEST_FILE = "tests/test_phase_timings_nondag.py"

@@ -1,0 +1,39 @@
+{
+  "target": "http://demo.testfire.net",
+  "note": [
+    "GT established 2026-11-18 by direct curl proof, not by scanner output:",
+    "A) reflected XSS: GET /search.jsp?query=<script>zzqalert</script> returns the payload",
+    "   unescaped inside <div>Search Results</div> (raw '<script>zzqalert</script>' present).",
+    "B) SQLi on the login path: POST /doLogin uid=' or 1=1-- => HTTP 500 with empty body,",
+    "   while uid=admin/passw=wrongpass => HTTP 200 Sign In page (differential on the",
+    "   single-quote payload; AltoroJ authenticates through raw SQL concatenation).",
+    "C) reflected XSS on the JSP include path: GET /index.jsp?content=<Img%5CnsRc=x%5CnOnerRor=aleRt(1)%3E",
+    "   comes back raw inside <p>Failed due to The requested resource (/static/<Img...>) is not available</p>",
+    "   (echo_raw=True). Verified 2026-11-18 against the live host with the scanner's own mixed-case/",
+    "   newline payload; a plain '<img src=x onerror=zzq9>' does NOT echo, so the payload shape matters."
+  ],
+  "expected": [
+    {
+      "id": "A",
+      "type": "XSS",
+      "url_contains": "/search.jsp",
+      "param": "query",
+      "severity_min": "Medium"
+    },
+    {
+      "id": "C",
+      "type": "XSS",
+      "url_contains": "/index.jsp",
+      "param": "content",
+      "severity_min": "High"
+    }
+  ],
+  "excluded": [
+    {
+      "id": "B",
+      "type": "SQL",
+      "url_contains": "/doLogin",
+      "reason": "WITHdrawn 2026-11-18 09:15: reproducible at 04:30 (uid=' or 1=1-- => 500 empty body while uid=admin/wrongpass => 200 Sign In), but NOT reproducible under scan load later the same day: every POST shape now returns 302 len=0, including the benign control. Target behaviour/rate limiting changed => this item cannot be scored against until re-proved with the same differential."
+    }
+  ]
+}

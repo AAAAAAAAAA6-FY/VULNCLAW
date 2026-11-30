@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-EXEC = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_executor.py"
+EXEC = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_executor.py"
 GUARD = "tests/test_defect_a_mark_done_timing.py"
 
 # ---- 变异锚点：**由源码行切片自动生成**（scripts 内的 gen 脚本产出）----

@@ -12,12 +12,16 @@ set "USERPROFILE=%TOOLS_DIR%"
 set "NUCLEI_CONFIG_DIR=%TOOLS_DIR%\nuclei"
 set "UNCOVER_CONFIG_DIR=%TOOLS_DIR%\uncover"
 set "TQDM_DISABLE=1"
+REM Raise the code-extract size cap so slightly oversized core sources stay in.
+set "EXTRACT_MAX_FILE_BYTES=1048576"
 set "PYTHONIOENCODING=utf-8"
 set "PYTHONUTF8=1"
 chcp 65001 >nul 2>&1
 set "PYEXE="
 if exist "%PROJECT_ROOT%\.venv\Scripts\python.exe"        set "PYEXE=%PROJECT_ROOT%\.venv\Scripts\python.exe"
 if exist "%PROJECT_ROOT%\thirdparty\venv\Scripts\python.exe" set "PYEXE=%PROJECT_ROOT%\thirdparty\venv\Scripts\python.exe"
+REM Prefer the workspace venv interpreter; the global python causes false reds.
+if exist "%PROJECT_ROOT%\venv\Scripts\python.exe" set "PYEXE=%PROJECT_ROOT%\venv\Scripts\python.exe"
 if not defined PYEXE set "PYEXE=python"
 if exist "%PROJECT_ROOT%\__pycache__"   rmdir /s /q "%PROJECT_ROOT%\__pycache__"   >nul 2>&1
 if exist "%PROJECT_ROOT%\.pytest_cache" rmdir /s /q "%PROJECT_ROOT%\.pytest_cache" >nul 2>&1

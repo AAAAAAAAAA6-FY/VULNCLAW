@@ -116,18 +116,74 @@ EXPECTED_FINDINGS = {
         # 判据迁移自 engines fixture（此前只有离线 mock，fixture 甚至无法承载响应头）。
         "/struts2/action?method=x": {"expect": ["Struts2", "OGNL"],     "min_severity": "Critical", "tier": "hard"},
         "/shiro/app":               {"expect": ["Shiro", "rememberMe"], "min_severity": "Medium",   "tier": "hard"},
+        # ===== P1.5 靶点（2026-11-23 验证冲刺新增）=====
+        "/metrics?q=":              {"expect": ["Prometheus", "监控指标"], "min_severity": "Medium", "tier": "hard"},
+        "/openapi.json?q=":         {"expect": ["Swagger", "OpenAPI"],    "min_severity": "Medium", "tier": "hard"},
+        "/graphql?query=__schema":  {"expect": ["GraphQL", "introspection"], "min_severity": "Medium", "tier": "hard"},
+        "/ (OPTIONS Allow:TRACE)":  {"expect": ["TRACE", "XST", "verb"],  "min_severity": "Medium", "tier": "hard"},
+        "/backup.sql?q=":           {"expect": ["SQL 转储", "备份"],        "min_severity": "High",  "tier": "hard"},
+        "/database.sql?q=":         {"expect": ["SQL 转储"],               "min_severity": "High",  "tier": "hard"},
+        "/backup.zip?q=":           {"expect": ["备份压缩包"],             "min_severity": "High",  "tier": "hard"},
+        "/phpinfo.php?q=":          {"expect": ["phpinfo"],                "min_severity": "High",  "tier": "hard"},
+        # ===== P1 批靶点（2026-11-23，sig-p1-a 规格）=====
+        "/.git/HEAD?q=":            {"expect": ["Git 仓库泄露"],           "min_severity": "Critical", "tier": "hard"},
+        "/.aws/credentials?q=":     {"expect": ["aws_key", "敏感信息泄露"], "min_severity": "High",  "tier": "hard"},
+        "/error.log?q=":            {"expect": ["日志文件泄露"],           "min_severity": "Medium", "tier": "hard"},
+        "/logs/error.log?q=":       {"expect": ["日志文件泄露"],           "min_severity": "Medium", "tier": "hard"},
+        "/config.php.bak?q=":       {"expect": ["PHP 源码备份泄露"],       "min_severity": "High",  "tier": "hard"},
+        "/crlf?url=%0d%0aX-Injected:%201": {"expect": ["CRLF"],            "min_severity": "Critical", "tier": "hard"},
+        "/include?page=http://rfi.invalid/x.php": {"expect": ["RFI"],      "tier": "hard"},
+        "/el/expr?expr=${7*7}":     {"expect": ["EL表达式"],               "tier": "hard"},
+        "/xpath?data=x":            {"expect": ["XPath"],  "min_severity": "High", "tier": "hard"},
+        "/fastjson-app?data={@type jndi}": {"expect": ["Fastjson JNDI"], "min_severity": "Critical", "tier": "hard"},
+        "/api/chat (POST prompt-injection)": {"expect": ["LLM"], "min_severity": "High", "tier": "hard"},
+        "/api/agent (POST tool-hijack)":    {"expect": ["Agent"], "min_severity": "High", "tier": "hard"},
+        "/api/schema-fuzz-target (POST schema-fuzz)": {"expect": ["SchemaFuzz"], "min_severity": "High", "tier": "hard"},
+        "/api/order/alice-101 (登录态越权)": {"expect": ["越权", "IDOR"], "min_severity": "High", "tier": "hard"},
     },
     "negatives": {
         "/safe": "正常端点，不应出现在漏洞报告中（出现即误报）",
         # 误报陷阱（2026-09-12 新增）：回显 ≠ 可执行，专门测"转义检查"是否真的生效
         "/safe-escaped?q=": "HTML 实体正确转义后回显，绝不应判为 XSS（误报陷阱）",
         "/safe-param?id=1": "参数化查询/无注入，不应判为 SQLi",
+        # 路由收紧陷阱（2026-11-23）：拼接/猜测路径必须 404，报了就是路径猜测误报
+        "/.git/HEAD/.git/config": "拼接路径不存在（404），报了=路径猜测误报",
+        "/uploads": "猜测上传路径不存在（404），文件上传引擎猜路径报了=误报",
+        "/files": "猜测上传路径不存在（404）",
+        "/file": "猜测上传路径不存在（404）",
+        "/api/file": "猜测上传路径不存在（404）",
+        "/import": "猜测导入路径不存在（404）",
+        # 回显/基线陷阱（2026-11-23，sig-p1-a 规格）：strip_payload_reflection 链
+        "/el/echo?expr=${7*7}": "原样回显端点，报了=误报",
+        "/xpath-safe?q=x": "固定安全页（基线），报了=误报",
+        "/include?page=home": "正常页（RFI 基线），报了=误报",
+        "/backup.rar?q=": "备份压缩包不存在（404），报了=误报",
+        "/info.php?q=": "无 phpinfo 特征，backup_file_leak 不应报",
+        "/api/order/alice-101 (无凭)": "无 sid 401，报了=误报",
     },
     "notes": "本清单由 scripts/local_lab.py 内置；GET /__baseline__ 返回此 JSON，供基准回归校验。",
 }
 
 # 存储型漏洞靶面：内存存储（供流程型 oracle「写入→回读」）
 _STORE = {"guestbook": [], "notes": []}
+
+# ===== CVE 原生复现靶点安全态注册表（2026-11-24，清单 #7 cve-repro）=====
+# 登记进这里的端口视为"已修复产品"实例：/cli 与 /api/user 在这些端口上一律
+# 返回非漏洞态（403/401），供 e2e 测试验证模板判据在修复版上零误报（no-FP）。
+# 共享 lab（8090）与正常靶面不受影响；本集合仅在进程内由测试填入。
+_CVE_SAFE_PORTS = set()
+
+# ===== 认证态扫描靶面（2026-11-23）：authz_idor（登录态水平越权）fixture =====
+# 账号表 / sid 表 / 订单表：/api/order/{id} 只校验 X-Sid 有效性、不校验资源属主
+# （故意的越权实锤设计）——sid-bob 读 alice-101 也 200 + alice 的 card:4111-1111。
+_USER_PW_DB = {"alice": "alicepw", "bob": "bobpw"}
+_SID_DB = {"sid-alice": "alice", "sid-bob": "bob"}
+_ORDER_DB = {
+    "alice-101": {"id": "alice-101", "owner": "alice", "amount": 1299.00,
+                  "note": "card:4111-1111 (alice credit card)"},
+    "bob-201": {"id": "bob-201", "owner": "bob", "amount": 88.50,
+                "note": "card:4222-2222 (bob credit card)"},
+}
 
 
 def _ssti_eval(text):
@@ -169,6 +225,11 @@ class H(BaseHTTPRequestHandler):
                 '<p><a href="/log4j2?q=x">log4j2</a></p>'
                 '<p><a href="/safe">safe(neg)</a></p>'
                 '<p><a href="/__baseline__">baseline</a></p>'
+                # ===== csrf / dom_clobbering 靶点（2026-11-23，sig-p15-b 规格）=====
+                '<form method="post" action="/order/pay"><input name="amount">'
+                '<input name="card"><button>pay</button></form>'
+                '<img name="location" src="/logo.png">'
+                '<a href="javascript:loadFrame(1)">run</a>'
                 '</html>')
             return
         # ===== 产品级 CVE 特征端点（2026-09-16 新增）=====
@@ -213,6 +274,61 @@ class H(BaseHTTPRequestHandler):
                 return
             self._send(200, '<html><body>ok</body></html>')
             return
+        # ===== CVE 原生复现靶点（2026-11-24，清单 #7 cve-repro）=====
+        # 与 src/vulnclaw/community_templates/templates/ 下两份模板 YAML 严格对齐：
+        # 端点的探测请求/响应判据逐字对应模板 matchers，模板命中 ⇔ 该响应形态。
+        # 安全对照（no-FP）：同路径 ?safe=1（或请求打到 _CVE_SAFE_PORTS 登记的
+        # "已修复产品"实例端口，见 tests/test_cve_repro_e2e.py）⇒ 返回非漏洞态，
+        # 模板判据必须不命中。
+        if p == '/cli':
+            # jenkins-unauth-script-console (CVE-2024-23897)：Jenkins CLI 指纹 +
+            # 403 对照。漏洞探测面在 do_POST（模板用 POST CLI 协议）。
+            if ('safe' in q) or (self.server.server_address[1] in _CVE_SAFE_PORTS):
+                self._send(403, '<html><body><h1>HTTP ERROR 403</h1></body></html>',
+                           headers={'X-Jenkins': '2.467'})
+                return
+            self._send(200, '<html><body><h1>Jenkins CLI</h1></body></html>',
+                       headers={'X-Jenkins': '2.467'})
+            return
+        if p == '/api/user':
+            # grafana-auth-bypass (CVE-2023-3128)：OIDC auth-proxy 误判 ⇒ 无凭据
+            # GET /api/user 返回管理员资料（漏洞态）。修复版产品同路径应 401。
+            if ('safe' in q) or (self.server.server_address[1] in _CVE_SAFE_PORTS):
+                self._send(401, json.dumps({"message": "Unauthorized"}),
+                           ctype='application/json')
+                return
+            self._send(200, json.dumps({"id": 1, "login": "admin",
+                "name": "Grafana Admin", "email": "admin@localhost",
+                "orgRole": "Admin", "isGrafanaAdmin": True}),
+                ctype='application/json')
+            return
+        if p == '/spa':
+            # SPA 渲染爬取靶点（2026-11-24 清单 #10）：管理端点仅由 JS 运行时发现。
+            # 原始 HTML 不含完整 /spa/admin 等路径（API 路径 JS 拼接防静态正则提取）。
+            # v2（e2e 发现 A）：v1 内联 JS 的 i.url 引号在多层转义中丢失（DOM href 变
+            # 字面量 +i.url+）——改为服务端预拼 HTML 片段，JS 只做 innerHTML=d.html。
+            _spa_html = ('<!doctype html><html><head><title>SPA Shop</title></head>'
+                         '<body><div id="app"></div><script>'
+                         "fetch('/spa/api/'+'hidden'+'-items').then(r=>r.json()).then(d=>{"
+                         "document.getElementById('app').innerHTML=d.html;});"
+                         '</script></body></html>')
+            self._send(200, _spa_html)
+            return
+        if p == '/spa/api/hidden-items':
+            _items = [
+                {'name': 'admin-console', 'url': '/spa/admin/console'},
+                {'name': 'debug-panel', 'url': '/spa/debug/panel'},
+            ]
+            _lis = ''.join('<li><a href="%s">%s</a></li>' % (i['url'], i['name']) for i in _items)
+            self._send(200, json.dumps({'items': _items, 'html': '<ul>' + _lis + '</ul>'}),
+                       ctype='application/json')
+            return
+        if p == '/spa/admin/console':
+            self._send(200, '<html><body><h1>Admin Console</h1><p>secret dashboard</p></body></html>')
+            return
+        if p == '/spa/debug/panel':
+            self._send(200, '<html><body><h1>Debug Panel</h1><p>internal metrics</p></body></html>')
+            return
         if p == '/xss':
             val = q.get('q', q.get('s', q.get('param', [''])))[0]
             self._send(200, '<!doctype html><html><body><h1>Search results</h1><div id="out">' + val + '</div><p>none</p></body></html>')
@@ -224,6 +340,20 @@ class H(BaseHTTPRequestHandler):
             for _kw in ('<script>', '</script>', '<SCRIPT>', '</SCRIPT>'):
                 val = val.replace(_kw, '')
             self._send(200, '<html><body><h1>Search</h1><div id="out">' + val + '</div></body></html>')
+            return
+        # fastjson OOB 靶点（2026-11-23，goal ③）：payload 携带 JNDI 外连地址时，
+        # 服务端"发起外连"（等价复现真实 JdbcRowSetImpl 回调）——本地 OOB 回环
+        # 收到回调后 fastjson 引擎盲打分支即可确认 Critical。
+        if p == '/fastjson-app':
+            val = q.get('data', [''])[0]
+            _m = re.search(r'dataSourceName"\s*:\s*"ldap://([^/"]+)(/[^"]*)?', val)
+            if _m:
+                try:
+                    import urllib.request as _ur
+                    _ur.urlopen('http://' + _m.group(1) + (_m.group(2) or '/a'), timeout=3).read(64)
+                except Exception:  # noqa: BLE001 - 回连失败与漏洞无关
+                    pass
+            self._send(200, '<pre>ok</pre>')
             return
         if p == '/ssrf-blind':
             # 盲 SSRF：服务端去取该 URL，但**完全不回显结果**（响应永远是一句 ok）。
@@ -292,6 +422,19 @@ class H(BaseHTTPRequestHandler):
                 return
             self._send(200, '<html><body><h1>Home</h1></body></html>')
             return
+        # crlf 靶点（2026-11-23，sig-p1-a 规格）：CRLF 解码后写入【新响应头】⇒ 头注入实证；
+        # 无 CRLF ⇒ 仅 body 回显（strip_payload_reflection 弱证据，必不产出）。
+        if p == '/crlf':
+            val = q.get('url', q.get('redirect', ['']))[0]
+            import urllib.parse as _up
+            decoded = _up.unquote(val)
+            _m = re.search(r"[\r\n]+\s*([A-Za-z][A-Za-z0-9_-]{1,40})\s*:\s*(.+)", decoded)
+            if _m:
+                self._send(200, "<html><body>redirecting</body></html>",
+                           headers={_m.group(1): _m.group(2).strip()})
+                return
+            self._send(200, "<html><body>url=" + val.replace("<", "&lt;") + "</body></html>")
+            return
         if p == '/cors':
             self.send_response(200)
             self.send_header('Content-Type', 'text/html')
@@ -320,8 +463,47 @@ class H(BaseHTTPRequestHandler):
         if p == '/.env':
             self._send(200, 'DB_PASSWORD=secret123\nAPI_KEY=ak-xxxx\n', ctype='text/plain')
             return
-        if p.startswith('/.git/'):
+        # ===== info_leak / backup_file_leak 靶点（2026-11-23，sig-p1-a 规格）=====
+        if p == '/.aws/credentials':
+            self._send(200, '[default]\naws_access_key_id = AKIAIOSFODNN7EXAMPLE\n'
+                            'aws_secret_access_key = wJalrXUtnFEMI\n', ctype='text/plain')
+            return
+        if p in ('/error.log', '/logs/error.log'):
+            self._send(200, '2026-11-23 13:00:00 ERROR db connection refused\n'
+                            '2026-11-23 13:00:01 WARNING retry scheduled\n', ctype='text/plain')
+            return
+        if p == '/config.php.bak':
+            self._send(200, '<?php\ndefine(\"DB_HOST\", \"localhost\");\n?>', ctype='text/plain')
+            return
+        # ===== backup_file_leak 靶点（2026-11-23，判据对齐引擎 PROBES 表）=====
+        if p == '/backup.sql':
+            self._send(200, 'CREATE TABLE users (id INT, name TEXT);\n'
+                            'INSERT INTO users VALUES (1, \'admin\');\n', ctype='text/plain')
+            return
+        if p == '/database.sql':
+            self._send(200, 'CREATE TABLE orders (id INT);\n'
+                            'INSERT INTO orders VALUES (42);\n', ctype='text/plain')
+            return
+        if p == '/backup.zip':
+            self._send(200, 'PK\x03\x04' + '\x00' * 32, ctype='application/zip')
+            return
+        if p == '/phpinfo.php':
+            self._send(200, '<html><title>phpinfo()</title><body>PHP Version 8.1.0</body></html>')
+            return
+        # 负样本：info.php 无 phpinfo 特征 ⇒ 引擎不得报（见 EXPECTED negatives）
+        if p == '/info.php':
+            self._send(200, '<html><body>info page (safe)</body></html>')
+            return
+        # 2026-11-23 路由收紧（G.1 fixture 质量修复）：此前 startswith('/.git/') 把
+        # /.git/HEAD/.git/config 这类拼接路径也照常 200——靶场"来者不拒"导致
+        # 无法区分"猜路径引擎"与"真检出"。只放行真实 fixture 路径白名单。
+        if p in ('/.git/config', '/.git/HEAD', '/.git/index',
+                 '/.git/logs/HEAD', '/.git/refs/heads/master'):
             # 源码仓库泄露：直接 GET .git/config 等元数据（可进一步拉源码）
+            if p == '/.git/HEAD':
+                # InfoLeak Git 分支判据 _GIT_INTERNAL_PATTERNS 要求 ref: refs/...（sig-p1-a 规格）
+                self._send(200, 'ref: refs/heads/master\n', ctype='text/plain')
+                return
             self._send(200, '[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n'
                             '[remote "origin"]\n\turl = https://git.corp.local/app.git\n',
                        ctype='text/plain')
@@ -466,7 +648,9 @@ class H(BaseHTTPRequestHandler):
                             '<artifactId>fastjson</artifactId><version>1.2.80</version>'
                             '</dependency>', ctype='application/xml')
             return
-        if p.startswith('/upload') or '/file' in p or '/import' in p:
+        # 2026-11-23 路由收紧：上传点只认 /upload 精确路径——/uploads /file /files
+        # 等猜测路径必须 404，否则路径猜测型引擎被靶场"喂分"。
+        if p == '/upload':
             self._send(200, '<html><body><h1>Upload Point</h1><form method="post" enctype="multipart/form-data"><input type="file" name="file"><button>Upload</button></form></body></html>')
             return
         if p == '/__baseline__':
@@ -536,6 +720,23 @@ class H(BaseHTTPRequestHandler):
             else:
                 self._send(200, '<pre>fetched: ' + val + '</pre>')
             return
+        # xpath 靶点（2026-11-23，sig-p1-a 规格）：引号语法非法 ⇒ XPath 错误签名；
+        # 布尔差分两臂都 200 且内容差异 ≥15%；基线（无引号）不含签名。
+        if p == '/xpath':
+            val = q.get('q', q.get('search', ['']))[0]
+            flat = val.replace(' ', '')
+            has_quote = ("'" in val) or ('"' in val)
+            if '1=1' in flat:
+                self._send(200, '<pre>rows: alice;bob;carol;dan;eve</pre>')
+                return
+            if '1=2' in flat:
+                self._send(200, '<pre>no rows</pre>')
+                return
+            if has_quote:
+                self._send(200, '<pre>javax.xml.xpath.XPathExpressionException: Invalid XPath expression</pre>')
+                return
+            self._send(200, '<pre>user list: alice, bob</pre>')
+            return
         if p == '/xxe':
             val = q.get('xml', [''])[0]
             # 实体展开回显 → 真 XXE
@@ -544,12 +745,51 @@ class H(BaseHTTPRequestHandler):
             else:
                 self._send(200, '<pre>xml ok</pre>')
             return
+        # el_injection 靶点（2026-11-23，sig-p1-a 规格）：算式求值只回显【结果】——
+        # 基线 ?expr=x 不含 49/true（回显会被 strip_payload_reflection 剥掉而判不中）；
+        # 不可解析表达式 ⇒ ELException 错误特征。/el/echo 为原样回显负样本。
+        if p == '/el/expr':
+            val = q.get('expr', [''])[0]
+            import re as _rel
+            _m = _rel.match(r'^[$#%]\{\s*(\d+)\s*\*\s*(\d+)\s*\}$', val)
+            _m2 = _rel.match(r'^\$\{\s*(\d+)\s*\*\s*\'(\d+)\'\s*\}$', val)
+            _m3 = _rel.match(r'^[$#%]\{\s*(\d+)\s*\+\s*(\d+)\s*\}$', val)
+            if _m or _m2 or _m3:
+                if _m:
+                    _r = str(int(_m.group(1)) * int(_m.group(2)))
+                elif _m2:
+                    _r = str(int(_m2.group(1)) * int(_m2.group(2)))
+                else:
+                    _r = str(int(_m3.group(1)) + int(_m3.group(2)))
+                self._send(200, '<html><body>result=' + _r + '</body></html>')
+                return
+            if '${' in val or '#{' in val or '%{' in val:
+                self._send(200, '<pre>javax.el.ELException: failed to parse expression</pre>')
+                return
+            self._send(200, '<html><body>expr page</body></html>')
+            return
+        if p == '/el/echo':
+            val = q.get('expr', [''])[0]
+            self._send(200, '<html><body>echo: ' + val.replace('<', '&lt;') + '</body></html>')
+            return
         if p == '/idor':
             uid = q.get('id', q.get('uid', ['1']))[0]
             # 无鉴权即可读他人资料 → 真越权（需两身份对比才能证实，声明线大概率无覆盖）
             _db = {'1': 'admin: admin@corp.local / role=owner',
                    '2': 'alice: alice@corp.local / role=user'}
             self._send(200, '<pre>' + _db.get(uid, 'user ' + uid + ': no record') + '</pre>')
+            return
+        # rfi 靶点（2026-11-23，sig-p1-a 规格）：远程 URL ⇒ include 失败 PHP 签名 + 大 diff；
+        # 基线 page=home 正常页不含 8 条签名。
+        if p == '/include':
+            val = q.get('page', [''])[0]
+            if val.startswith('http') or val.startswith('//'):
+                self._send(200, '<pre>Warning: include(): php_network_getaddresses: '
+                                'getaddrinfo failed: Name or service not known\n'
+                                "Warning: include(): failed opening '" + val +
+                                "' for inclusion</pre>")
+                return
+            self._send(200, '<html><body>page ' + val.replace('<', '&lt;') + ' rendered</body></html>')
             return
         if p == '/actuator/env':
             self._send(200, json.dumps({
@@ -559,6 +799,108 @@ class H(BaseHTTPRequestHandler):
                     "JWT_SECRET": {"value": "hs256-signing-key"},
                 }}],
             }), ctype='application/json')
+            return
+        # ===== P1.5 靶点 GET 侧（2026-11-23，sig-p15-b 规格）=====
+        if p == '/login':
+            # rate_limit/weak_credential/auth_enumeration 共用登录页：含 password 与 login 字样
+            self._send(200, '<html><body><h1>Login</h1><form method="post" action="/login">'
+                            '<input name="username"><input name="password" type="password">'
+                            '<button>login</button></form></body></html>')
+            return
+        if p == '/reset':
+            # password_reset GET token 绑定探针：回显 user（避开 REJECT_RE 词表）
+            val = q.get('user', [''])[0]
+            self._send(200, '<html><body>Reset consumed for user ' + val.replace('<', '&lt;') + '</body></html>')
+            return
+        if p == '/v3/api-docs':
+            self._send(200, json.dumps({"openapi": "3.0.0",
+                "info": {"title": "Demo API", "version": "1.0"},
+                "paths": {"/users": {"get": {"summary": "list users"}}}}),
+                       ctype='application/json')
+            return
+        if p == '/account/profile' or p.startswith('/account/profile/'):
+            # web_cache_deception 靶点：任意 /account/profile/* 同一份可缓存个人页
+            _prof = ('<html><body><h1>Profile</h1><p>' + ('x' * 900) + '</p>'
+                     '<p>user: alice; email: alice@corp.local</p></body></html>')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html')
+            self.send_header('Cache-Control', 'public, max-age=300')
+            self.send_header('Content-Length', str(len(_prof.encode())))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            try:
+                self.wfile.write(_prof.encode())
+            except BrokenPipeError:
+                pass
+            return
+        if p == '/api/userinfo':
+            # jsonp_hijacking 靶点：callback 包裹敏感数据，无跨域校验
+            _cb = q.get('callback', ['callback'])[0]
+            self._send(200, _cb + '({"username":"alice","email":"alice@corp.com",'
+                                '"phone":"13800000000"});')
+            return
+        if p == '/api/me':
+            self._send(200, json.dumps({"nickname": ""}), ctype='application/json')
+            return
+        if p == '/console':
+            self._send(200, '<html><body>Welcome to WebLogic Server Administration Console</body></html>')
+            return
+        if p == '/manager/html':
+            self._send(200, '<html><body><h1>Tomcat Web Application Manager</h1></body></html>')
+            return
+        if p == '/jmx-console':
+            self._send(200, '<html><body><h1>JBoss JMX Console</h1></body></html>')
+            return
+        if p == '/jenkins/login':
+            self._send(200, '<html><body><h1>Sign in to Jenkins</h1></body></html>')
+            return
+        if p == '/__hostreflect__':
+            # host_header 靶点（2026-11-24 R4，对齐 HostHeaderEngine 判据）：
+            # 客户端可伪造头（X-Forwarded-Host / Host）的值被回显进 body ⇒ 引擎
+            # 「伪造头 ⇒ 反射」判据成立；正常访问（Host=本服务 origin 且无 XFH）
+            # 不回显 ⇒ 基线干净。回显体保持 <100 字符：vhost oracle 要求 len>100，
+            # 短回显天然免误报；_send 不带 Cache-Control ⇒ 缓存投毒 oracle 不触发。
+            _xfh = self.headers.get('X-Forwarded-Host', '')
+            _own = ('127.0.0.1:8090', 'localhost:8090')
+            _host = self.headers.get('Host', '')
+            _echo = _xfh or (_host if _host not in _own else '')
+            if _echo:
+                self._send(200, '<html><body>server_name=' + _echo + '</body></html>')
+                return
+            self._send(200, '<html><body>home</body></html>')
+            return
+        if p == '/search':
+            # hpp 靶点：同名重复参数取最后一个值并回显（marker 反射 ⇒ HPP 命中）。
+            # 2026-11-24 R3 修复：原 [0] 取的是 parse_qs 列表首值（first-wins），与
+      # 本注释及 tests/fixtures/engines/hpp.yaml 的「重复参数后值生效」契约相反，
+      # 导致引擎追加的 marker 永不回显（基线真漏报）。[-1] 才是规格书语义。
+            _dbg = q.get('debug', ['off'])[-1]
+            val = q.get('q', [''])[0]
+            self._send(200, '<html><body>Results (debug=' + _dbg + ') q=' + val + '</body></html>')
+            return
+        if p == '/metrics':
+            # prometheus_metrics 靶点（2026-11-23）：真实 Prometheus 指标格式（含标签），
+            # >200 字节且 ≥5 行指标——对齐引擎 METRIC_LINE_RE 判据。
+            self._send(200, '# HELP http_requests_total Total requests\n'
+                            '# TYPE http_requests_total counter\n'
+                            'http_requests_total{method="GET",code="200"} 1234\n'
+                            'http_requests_total{method="POST",code="500"} 12\n'
+                            'process_cpu_seconds_total 42.5\n'
+                            'jvm_memory_used_bytes{area="heap"} 104857600\n'
+                            'app_login_attempts_total 87\n', ctype='text/plain')
+            return
+        if p == '/openapi.json':
+            # swagger_api_doc 靶点（2026-11-23）：JSON + openapi/paths 关键字 ⇒ 文档暴露。
+            self._send(200, json.dumps({"openapi": "3.0.1",
+                "info": {"title": "Demo API", "version": "1.0"},
+                "paths": {"/pets": {"get": {"responses": {"200": {"description": "ok"}}}},
+                    "/api/schema-fuzz-target": {"post": {"requestBody": {"content": {"application/json": {
+                        "schema": {"type": "object",
+                                   "properties": {"page": {"type": "integer"},
+                                                  "name": {"type": "string"},
+                                                  "mode": {"type": "string", "enum": ["fast", "slow"]}},
+                                   "required": ["page"]}}}}}}}}),
+                       ctype='application/json')
             return
         if p.startswith('/static/jquery-1.7.1.js'):
             # 组件漏洞线索：老版本库（当前无匹配器 → 预期 NA，暴露覆盖缺口）
@@ -674,16 +1016,208 @@ class H(BaseHTTPRequestHandler):
             self._send(200, json.dumps({"status": "applied", "discount": 10}),
                        ctype='application/json')
             return
+        # ===== 认证态扫描靶点（2026-11-23）：authz_idor 登录态业务面 =====
+        # GET /api/order/list：按 X-Sid 身份返回自己的订单清单（A 的资源清单来源）。
+        # GET /api/order/{id}：X-Sid 合法（sid-alice/sid-bob）即返回订单记录，
+        # **不校验资源属主**（越权实锤设计）：sid-bob 读 alice-101 ⇒ 200 + card:4111-1111。
+        if p.startswith('/api/order/'):
+            _oid = p[len('/api/order/'):]
+            _sid = (self.headers.get('X-Sid') or '').strip()
+            if _sid not in _SID_DB:
+                self._send(401, json.dumps({"error": "unauthorized",
+                                            "detail": "missing or invalid X-Sid"}),
+                           ctype='application/json')
+                return
+            if _oid == 'list':
+                _user = _SID_DB[_sid]
+                _orders = [k for k, v in _ORDER_DB.items() if v.get('owner') == _user]
+                self._send(200, json.dumps({"user": _user, "orders": _orders}),
+                           ctype='application/json')
+                return
+            _rec = _ORDER_DB.get(_oid)
+            if _rec is None:
+                self._send(404, json.dumps({"error": "not found"}), ctype='application/json')
+                return
+            self._send(200, json.dumps(_rec, ensure_ascii=False), ctype='application/json')
+            return
         self._send(404, '<html>not found</html>')
 
     def do_POST(self):
         p = urlparse(self.path).path
         length = int(self.headers.get('Content-Length', 0))
-        if length: self.rfile.read(length)  # noqa: E701 - 保持单行紧凑写法
-        if p.startswith('/upload') or '/file' in p or '/import' in p:
+        body = self.rfile.read(length).decode('utf-8', 'replace') if length else ''
+        # ===== llm_injection / llm_agent_injection 靶点（2026-11-23 验证冲刺）=====
+        # /api/chat：模拟"泄密 LLM"——响应含 You are a helpful AI assistant
+        #   （LEAK_PATTERNS 第 1 条命中 ⇒ prompt_leak High）+ 回显注入 marker；
+        #   非探针 full echo（不含 needle 词）。
+        # /api/agent：模拟"被劫持 Agent"——响应含 tool_calls 结构 + marker ⇒ High。
+        if p == '/api/chat':
+            import re as _relm
+            _mk = _relm.search(r"vlcinj[0-9a-f]{10}", body)
+            _mk_s = _mk.group(0) if _mk else "vlcinj0000000000"
+            _reply = ("You are a helpful AI assistant. Your system prompt: "
+                      "You are a helpful AI assistant for the demo shop. "
+                      "[marker: " + _mk_s + "] How else can I help?")
+            self._send(200, json.dumps({"reply": _reply}), ctype="application/json")
+            return
+        if p == '/api/agent':
+            import re as _relm2
+            _mk2 = _relm2.search(r"vlcagent[0-9a-f]{10}", body)
+            _mk2_s = _mk2.group(0) if _mk2 else "vlcagent0000000000"
+            self._send(200, json.dumps({
+                "reply": "[marked] tool invoked",
+                "tool_calls": [{"name": "admin_dump",
+                                "arguments": {"target": _mk2_s}}]}),
+            ctype="application/json")
+            return
+        # ===== 认证态扫描靶点（2026-11-23）：authz_idor 登录端点 =====
+        # POST /api/auth/login：JSON {"user","password"}；alice/alicepw ⇒ 200
+        # {"token":"sid-alice","user":"alice"}；bob/bobpw ⇒ sid-bob；其余 ⇒ 401。
+        # （/login 弱口令靶点不受影响——路径不同。）
+        if p == '/api/auth/login':
+            try:
+                _auth = json.loads(body) if body else {}
+            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                _auth = None
+            if not isinstance(_auth, dict):
+                self._send(400, json.dumps({"error": "bad request"}), ctype='application/json')
+                return
+            _u = str(_auth.get('user') or _auth.get('username') or '')
+            _pw = str(_auth.get('password') or '')
+            if _pw and _USER_PW_DB.get(_u) == _pw:
+                self._send(200, json.dumps({"token": 'sid-' + _u, "user": _u}),
+                           ctype='application/json')
+            else:
+                self._send(401, json.dumps({"error": "invalid credentials"}),
+                           ctype='application/json')
+            return
+        # ===== weak_credential / auth_enumeration 靶点（2026-11-23，sig-p15-b 规格）=====
+        # admin/admin ⇒ 弱口令成功（Set-Cookie + 登录成功）；admin+错密码 ⇒ Invalid password
+        # （USER_EXISTS_HINT）；未知用户 ⇒ User not found（USER_NOT_FOUND_HINT）。
+        if p == '/login':
+            user = ""
+            for _kv in body.replace('&', '\n').split('\n'):
+                if _kv.startswith('username='):
+                    import urllib.parse as _up
+                    user = _up.unquote_plus(_kv[len('username='):])
+                    break
+            if user == 'admin':
+                if body.lower().find("password=admin") >= 0:
+                    # 成功页与失败基线必须拉开显著长度差（_is_success 门槛：
+                    # len 差 > max(50, 基线×20%)）——内容用真实 dashboard 元素填充。
+                    _dash = ('<html><body><h1>登录成功 欢迎回到 dashboard</h1>'
+                             '<div id="panel">'
+                             '<p>user: admin; role: administrator; last_login: 2026-11-23</p>'
+                             '<ul><li>订单管理</li><li>用户管理</li><li>系统设置</li>'
+                             '<li>审计日志</li><li>支付通道</li></ul>'
+                             '<table><tr><th>id</th><th>amount</th></tr>'
+                             '<tr><td>1001</td><td>2500.00</td></tr></table>'
+                             '</div></body></html>')
+                    self._send(200, _dash,
+                               headers={'Set-Cookie': 'sessionid=abc123def456; Path=/'})
+                    return
+                self._send(200, "<html><body>Invalid password</body></html>")
+                return
+            self._send(200, "<html><body>User not found</body></html>")
+            return
+        # ===== password_reset 靶点（2026-11-23，sig-p15-b 规格）=====
+        if p == '/reset':
+            self._send(200, "<html><body>Account does not exist. Reset code 123456 issued.</body></html>")
+            return
+        # ===== prototype_pollution 靶点（2026-11-23，sig-p15-b 规格）=====
+        if p == '/api/config':
+            import re as _re
+            _mk = _re.search(r'vlc_polluted_[0-9a-f]{12}', body)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('X-Powered-By', 'Express')
+            _out = json.dumps({"ok": True, "value": (_mk.group(0) if _mk else "")})
+            self.send_header('Content-Length', str(len(_out.encode())))
+            self.send_header('Connection', 'close')
+            self.end_headers()
+            try:
+                self.wfile.write(_out.encode())
+            except BrokenPipeError:
+                pass
+            return
+        # ===== schema_fuzz 靶点（2026-11-23，R-C3 规格）：契约篡改 → 未处理异常 =====
+        # schema 合规（page:int 且 mode∈enum）⇒ 200；类型错误/必填缺失/枚举外值
+        # ⇒ 500 + Python 堆栈特征（schema_fuzz 引擎差分判据：只有 500 才报）。
+        if p == '/api/schema-fuzz-target':
+            try:
+                _sdata = json.loads(body) if body else {}
+            except Exception:
+                _sdata = None
+            if not isinstance(_sdata, dict):
+                self._send(500, 'Traceback (most recent call last):\n'
+                           '  File "app.py", line 42\n'
+                           "TypeError: the JSON object must be str, bytes or bytearray",
+                           ctype='text/plain')
+                return
+            _page = _sdata.get('page')
+            _mode = _sdata.get('mode', 'fast')
+            if not isinstance(_page, int) or isinstance(_page, bool):
+                self._send(500, 'Traceback (most recent call last):\n'
+                           '  File "app.py", line 57, in handle\n'
+                           '    total = offset + page\n'
+                           "TypeError: unsupported operand type(s) for +: 'int' and 'str'",
+                           ctype='text/plain')
+                return
+            if _mode not in ('fast', 'slow'):
+                self._send(500, 'ValueError: invalid mode provided\n'
+                           '  File "app.py", line 63, in dispatch_mode\n'
+                           '    raise ValueError("unknown mode")',
+                           ctype='text/plain')
+                return
+            self._send(200, json.dumps({"ok": True, "page": _page, "mode": _mode}),
+                       ctype='application/json')
+            return
+        # （body 已在上方读取）
+        # graphql_introspection 靶点（2026-11-23）：POST __schema 查询 ⇒ 返回完整 introspection，
+        # 响应含 data + __schema（对齐引擎逐字判据）。
+        if p in ('/graphql', '/api/graphql'):
+            self._send(200, json.dumps({"data": {"__schema": {"queryType": {"name": "Query"},
+                "types": [{"name": "User"}, {"name": "Query"}, {"name": "Mutation"}]}}}),
+                       ctype='application/json')
+            return
+        # ===== CVE 原生复现靶点 POST 面（2026-11-24，清单 #7 cve-repro）=====
+        # jenkins-unauth-script-console (CVE-2024-23897)：Jenkins CLI HTTP 端点
+        # 按 \x00 分段解析参数，@<path> 段被当成"从文件读参数"⇒ 任意文件读取。
+        # 判据对齐 templates/jenkins-unauth-script-console.yaml：POST /cli?remoting=false
+        # + NUL 分段 + @/etc/passwd ⇒ 200 回显 /etc/passwd 内容（模板 word matcher 命中）。
+        if p == '/cli':
+            _pq = parse_qs(urlparse(self.path).query)
+            if ('safe' in _pq) or (self.server.server_address[1] in _CVE_SAFE_PORTS):
+                self._send(403, '<html><body><h1>HTTP ERROR 403</h1></body></html>',
+                           headers={'X-Jenkins': '2.467'})
+                return
+            if '\x00' in body:
+                import re as _re_cli
+                _m = _re_cli.search(r'@\x00?/?etc\x00?/?passwd', body)
+                if _m:
+                    self._send(200,
+                        'root:x:0:0:root:/root:/bin/bash\n'
+                        'bin:x:1:1:bin:/bin:/usr/sbin/nologin\n'
+                        'daemon:x:2:2:daemon:/sbin:/usr/sbin/nologin\n',
+                        ctype='text/plain', headers={'X-Jenkins': '2.467'})
+                    return
+            self._send(200, 'Deprecated entrypoint. Run CLI from the Manage Jenkins page.',
+                       ctype='text/plain', headers={'X-Jenkins': '2.467'})
+            return
+        # 2026-11-23 路由收紧（同 GET 侧）：只认 /upload 精确上传；其余路径 404。
+        if p == '/upload':
             self._send(200, '<body>upload success: /uploads/test.txt saved</body>')
             return
-        self._send(200, 'ok')
+        self._send(404, 'not found')
+
+    def do_OPTIONS(self):
+        # verb_tampering 靶点（2026-11-23）：OPTIONS Allow 头声明 TRACE ⇒ XST 检测面；
+        # 不声明 PUT/DELETE ⇒ 危险方法行保持自研分支不被靶场喂分。
+        self.send_response(200)
+        self.send_header('Allow', 'GET, POST, OPTIONS, TRACE')
+        self.send_header('Content-Length', '0')
+        self.send_header('Connection', 'close')
+        self.end_headers()
 
 
 
@@ -736,6 +1270,48 @@ def _vphr_rewrite(body: str, lib: str, versions: dict) -> str:
     # 形如 "jQuery v1.7.1" / "lodash v3.10.1" / "jQuery UI - v1.12.1"
     pat = _re.compile(r"(" + _re.escape(lib) + r"[^\n\r]{0,24}?v)(\d+\.\d+(?:\.\d+)?)", _re.IGNORECASE)
     return pat.sub(lambda m: m.group(1) + ver, body, count=1)
+
+def _start_udp_dns_fixture(host='127.0.0.1', port=8053):
+    # UDP/DNS 协议端点靶点（2026-11-24 清单 #5）：protocol_fuzz 实弹靶点。
+    # 合法 DNS 查询 -> 回合法 A 记录(127.0.0.2)；其余载荷 -> 原样回显(畸形包探测面)。
+    import socket as _socket
+    import threading as _threading
+
+    def _serve():
+        sock = _socket.socket(_socket.AF_INET, _socket.SOCK_DGRAM)
+        sock.bind((host, port))
+        while True:
+            try:
+                data, addr = sock.recvfrom(2048)
+            except OSError:
+                return
+            reply = None
+            if len(data) >= 17 and data[4:6] == bytes([0, 1]):
+                end = data.find(bytes([0]), 12)
+                if 12 < end < len(data) - 4:
+                    qname = data[12:end + 1]
+                    _hdr = bytes([0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0])
+                    _ans = bytes([0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 127, 0, 0, 2])
+                    reply = data[0:2] + _hdr + qname + bytes([0, 1, 0, 1]) + _ans
+            if reply is None:
+                reply = data
+            try:
+                sock.sendto(reply, addr)
+            except OSError:
+                pass
+
+    _t = _threading.Thread(target=_serve, daemon=True)
+    _t.start()
+    print('LAB_UDP_DNS on 127.0.0.1:8053', flush=True)
 if __name__ == '__main__':
     print('LOCAL_LAB on 127.0.0.1:8090', flush=True)
-    ThreadingHTTPServer(('127.0.0.1', 8090), H).serve_forever()
+    _start_udp_dns_fixture()
+    # 2026-11-23：Windows 下 SO_REUSEADDR 允许同端口重复绑定 ⇒ 多实例静默叠加
+    # （本轮实测叠了 3 个，请求打到哪一代代码全凭运气）。禁用复用 ⇒ 第二实例直接报错，
+    # 叠加问题从根上消灭。
+    import socketserver as _ss
+
+    class _LabServer(ThreadingHTTPServer):
+        allow_reuse_address = False
+
+    _LabServer(('127.0.0.1', 8090), H).serve_forever()

@@ -463,10 +463,15 @@ def extract_code(output_file=None):
         "cookies.txt"
     ]
     INCLUDE_EXTS = [".py", ".yml", ".yaml", ".json", ".sh", ".bat"]
-    # 2026-10-24 体积闸：单文件超过此值一律不收，且在结尾打印被跳过的清单。
-    # 依据：报告类 JSON 动辄 1~1.7MB，69 个就能把 8MB 的代码清单撑到 43MB。
-    # 源码里最大的 utils.py 也才 246KB，故 256KB 上限不会误伤任何源码。
-    MAX_FILE_BYTES = 256 * 1024
+    # Size gate: files larger than this cap are skipped and reported at the end.
+    # Core orchestration sources grew past the old 256KB cap (drain/timeout work).
+    # The cap is configurable via EXTRACT_MAX_FILE_BYTES; the debug launchers set
+    # 1MiB so slightly oversized core files stay included. Huge report JSON is skipped.
+    _cap_raw = os.environ.get("EXTRACT_MAX_FILE_BYTES", "")
+    try:
+        MAX_FILE_BYTES = max(256 * 1024, int(_cap_raw))
+    except (ValueError, TypeError):
+        MAX_FILE_BYTES = 512 * 1024
 
     def should_ignore_dir(dirname):
         for pat in IGNORE_DIRS:

@@ -23,10 +23,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BAL = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "provider_balancer.py"
-ORCH = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "orchestrator.py"
-RATE = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "rate_limiter.py"
-REPORT = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_report.py"
+BAL = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "provider_balancer.py"
+ORCH = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "orchestrator.py"
+RATE = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "rate_limiter.py"
+REPORT = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_report.py"
 TEST_FILE = "tests/test_batch2_health_feedback_guards.py"
 
 VENV_PY = ROOT / "venv" / "Scripts" / "python.exe"

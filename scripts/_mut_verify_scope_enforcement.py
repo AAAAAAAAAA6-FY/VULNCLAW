@@ -30,8 +30,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-EXEC = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_executor.py"
-REPORT = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_report.py"
+EXEC = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_executor.py"
+REPORT = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_report.py"
 TEST_FILE = "tests/test_scope_enforcement.py"
 
 VENV_PY = ROOT / "venv" / "Scripts" / "python.exe"

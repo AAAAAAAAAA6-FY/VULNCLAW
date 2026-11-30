@@ -30,8 +30,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 OUT = ROOT / "docs" / "reports" / "AGENT_FUNNEL.md"
 
-ORCH = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "orchestrator.py"
-EXEC = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_executor.py"
+ORCH = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "orchestrator.py"
+EXEC = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_executor.py"
 SETTINGS = ROOT / "src" / "vulnclaw" / "config" / "settings.py"
 
 REPORT_DIRS = [ROOT / "_runtime_cache" / "reports"]

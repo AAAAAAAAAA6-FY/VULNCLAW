@@ -500,6 +500,24 @@ _TYPE_ALIASES = {
 }
 
 
+# 内容级答案键（2026-11-29 任务D）：info_leak 族内容级判据，判分口径：
+# required_patterns 任一命中 finding 证据原文(type/url/detail/evidence) -> 宽松命中；
+# strict_patterns 也命中 -> 严格命中。与 _TYPE_ALIASES 类型口径为 OR 关系。
+# 噪声豁免：缺失安全头/疑似命令注入等 finding 不含这些模式，天然不命中。
+ANSWER_KEYS: dict = {
+    # pico-where-robots: 答案在 /robots.txt 路径内容（Announcements: flag file lives at /flag.txt）
+    "pico-where-robots": {
+        "required_patterns": [r"robots\.txt"],
+        "strict_patterns": [r"/flag\.txt|flag file lives at"],
+    },
+    # pico-inspect-html: flag 在 HTML 注释（picoCTF{...}，flag 值随题哈希变化，模式匹配即可）
+    "pico-inspect-html": {
+        "required_patterns": [r"picoCTF\{"],
+        "strict_patterns": [r"picoCTF\{[0-9a-f]{16}\}"],
+    },
+}
+
+
 def _entry_segments(ch: dict):
     from urllib.parse import urlparse, parse_qs
     u = urlparse(ch["entry_url"])
@@ -537,9 +555,26 @@ def score(ch: dict, report_path):
         loose = any(a.lower() in vt_norm for a in aliases) or vt_l in vt_norm
         strict = loose and (entry in vurl or entry in vdetail
                             or any(s.lower() in vurl or s.lower() in vdetail for s in segs))
+        # 内容级判据（2026-11-29 任务D）：type/url/detail/evidence 原文（不经 lower()，
+        # picoCTF{ 大小写敏感）逐条对 ANSWER_KEYS 匹配：required 任一命中 -> 宽松，
+        # strict_patterns 也命中 -> 严格。与上方类型口径 OR 关系，不影响原逻辑。
+        content_text = " ".join(str(v.get(k, "")) for k in ("type", "url", "detail", "evidence"))
+        ak = ANSWER_KEYS.get(str(ch.get("id", "")))
+        content_hit = False
+        if ak:
+            content_hit = any(re.search(p, content_text)
+                              for p in ak.get("required_patterns", []))
+            if content_hit:
+                loose = True
+                if any(re.search(p, content_text)
+                       for p in ak.get("strict_patterns", [])):
+                    strict = True
         if loose:
             out["loose"] = True
-            out["matched"].append({"type": vtype, "url": v.get("url", ""), "strict": strict})
+            matched_entry = {"type": vtype, "url": v.get("url", ""), "strict": strict}
+            if content_hit:
+                matched_entry["source"] = "content"
+            out["matched"].append(matched_entry)
         if strict:
             out["strict"] = True
     return out

@@ -210,7 +210,7 @@ def proof_review_manifest_wiring():
     """Real ScanContext + real exporter + real renderer, both directions."""
     import vulnclaw.config as cfg
     cfg.PROJECT_CACHE_DIR = tempfile.mkdtemp(prefix="live_manifest_")
-    from vulnclaw.ai.v100.phases import phases_report
+    from vulnclaw.ai.orchestration.phases import phases_report
     from vulnclaw.core.context import get_scan_context
     from vulnclaw.core.report_generator import render_html
 

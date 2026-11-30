@@ -27,7 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 RECON = ROOT / "src" / "vulnclaw" / "modules" / "recon.py"
-BAL = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "provider_balancer.py"
+BAL = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "provider_balancer.py"
 PROBE = ROOT / "src" / "vulnclaw" / "core" / "target_capacity_probe.py"
 META = ROOT / "src" / "vulnclaw" / "engines" / "metamorphic_engines.py"
 ENVF = ROOT / ".env"

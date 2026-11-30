@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 PY = str(ROOT / "venv" / "Scripts" / "python.exe")
-ORCH = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "orchestrator.py"
+ORCH = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "orchestrator.py"
 PROFILES = ROOT / "src" / "vulnclaw" / "core" / "scan_profiles.py"
 CLI = ROOT / "src" / "vulnclaw" / "cli.py"
 GUARD = "tests/test_profile_and_recon_budget.py"

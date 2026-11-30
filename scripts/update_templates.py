@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Nuclei 模板质量过滤工具（v105，任务 4）
+"""Nuclei 模板质量过滤工具
 
 只保留高质量模板（severity ∈ critical/high/medium），移除 low/info 与无
 severity 字段的模板，降低扫描误报率。

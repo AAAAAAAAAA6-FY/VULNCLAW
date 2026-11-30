@@ -1,0 +1,18 @@
+{
+  "target": "http://testasp.vulnweb.com",
+  "note": [
+    "GT established 2026-11-18 by direct curl proof, not from scanner output:",
+    "GET /Search.asp?tfSearch=<script>zzqv</script> returns the payload verbatim inside",
+    "'You searched for '<script>zzqv</script>'' (raw match, echo_raw=True)."
+  ],
+  "expected": [
+    {
+      "id": "A",
+      "type": "XSS",
+      "url_contains": "/Search.asp",
+      "param": "tfSearch",
+      "severity_min": "Medium"
+    }
+  ],
+  "excluded": []
+}

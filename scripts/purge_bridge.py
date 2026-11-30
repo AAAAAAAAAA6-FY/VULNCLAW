@@ -305,7 +305,7 @@ def _title_of(body: str) -> str:
 def _tech_stack(headers: dict, body: str) -> list:
     """复用 vulnclaw 自己的技术栈识别（phases_recon._detect_tech），不自造指纹表。"""
     try:
-        from vulnclaw.ai.v100.phases.phases_recon import _detect_tech
+        from vulnclaw.ai.orchestration.phases.phases_recon import _detect_tech
         techs = _detect_tech(None, dict(headers or {}), str(body or ""))
         return [str(t) for t in (techs or [])][:10]
     except Exception:  # noqa: BLE001 - 复用失败就只用两个头，绝不编造

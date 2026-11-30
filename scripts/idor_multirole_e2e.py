@@ -129,7 +129,7 @@ async def _run_seq_detect(base_url: str, token: str) -> List[Dict]:
 async def _run_with_roles(base_url: str, role_tokens: Dict[str, Dict], no_ai: bool = False) -> List[Dict]:
     """多角色链路补充：build_multi_role_sessions 装载 ≥2 会话 → scan_with_roles。"""
     from vulnclaw.core.auth.session_manager import SessionManager
-    from vulnclaw.ai.v100.orchestrator import build_multi_role_sessions
+    from vulnclaw.ai.orchestration.orchestrator import build_multi_role_sessions
     sm = SessionManager()
     sm._enabled_reload = False      # 本地 mock 不需要后台 Cookie 保鲜
     sm.set_auto_refresh(False)      # 401 不触发 Cookie 文件重载/重试

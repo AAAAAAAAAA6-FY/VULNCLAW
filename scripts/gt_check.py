@@ -54,6 +54,11 @@ import re  # noqa: E402
 
 _SEV_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
+#: Last scored payload (used by the CLI's --json-out / --max-noise gates and by
+#: scripts/gt_matrix.py when it imports this module). Not a global cache: only
+#: the most recent score() call is retained.
+_last_payload: dict = {}
+
 _PROBE_MARKERS = ("疑似", "待确认", "发现候选", "blind")
 _INFO_MARKERS = (
     "安全头", "security headers", "版本泄露", "技术栈", "x-powered-by",
@@ -154,6 +159,20 @@ def score(report: dict, gt: dict, min_recall: float = 1.0, as_json: bool = False
         "other_types": dict(others.most_common(20)),
         "min_recall": min_recall,
     }
+    # 2026-11-19：结论出处（工具 vs 自研判据）。召回只回答"有没有找到"，
+    # 出处回答"是工具下的还是自研猜的"——两者必须一起看，否则"召回涨了"
+    # 可能是自研误报堆出来的。缺失（老报告）就不写字段，不冒充 0。
+    _jp = report.get("judge_provenance") if isinstance(report, dict) else None
+    if isinstance(_jp, dict) and _jp.get("total"):
+        payload["judge_provenance"] = {
+            "tool": int(_jp.get("tool") or 0),
+            "builtin": int(_jp.get("builtin") or 0),
+            "unknown": int(_jp.get("unknown") or 0),
+            "tool_share": float(_jp.get("tool_share") or 0.0),
+            "by_tool": dict(_jp.get("by_tool") or {}),
+        }
+
+    _last_payload["payload"] = payload
 
     if as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -168,6 +187,11 @@ def score(report: dict, gt: dict, min_recall: float = 1.0, as_json: bool = False
             print(f"  [MISS] {row['id']} {row['type']} (url~{row['url_contains']})")
         print(f"non-GT findings : probe={payload['noise']['probe']} "
               f"info={payload['noise']['info']} other={payload['noise']['other']}")
+        _jpd = payload.get("judge_provenance")
+        if _jpd:
+            print(f"judge provenance: tool={_jpd['tool']} builtin={_jpd['builtin']} "
+                  f"unknown={_jpd['unknown']} tool_share={_jpd['tool_share']:.0%} "
+                  f"by_tool={_jpd['by_tool'] or '{}'}")
         if others:
             print("other types:")
             for name, cnt in others.most_common(20):
@@ -182,13 +206,38 @@ def main(argv=None) -> int:
     ap.add_argument("--gt", required=True, help="ground-truth fixture JSON")
     ap.add_argument("--min-recall", type=float, default=1.0,
                     help="exit non-zero when recall is below this (default 1.0)")
+    ap.add_argument("--max-noise", type=int, default=-1,
+                    help="exit 2 when (probe+other) non-GT findings exceed this "
+                         "budget; -1 disables the gate (default: disabled)")
     ap.add_argument("--json", action="store_true", help="machine-readable output")
+    ap.add_argument("--json-out", default="",
+                    help="also write the scoring payload to this path "
+                         "(used by scripts/gt_matrix.py aggregation)")
     args = ap.parse_args(argv)
 
     report = _load(args.report)
     gt = _load(args.gt)
     score._report_path = args.report
-    return score(report, gt, min_recall=args.min_recall, as_json=args.json)
+    rc = score(report, gt, min_recall=args.min_recall, as_json=args.json)
+    # Noise gate (separate from recall): lead-generation output (疑似/OOB) and
+    # unclassified rows are allowed, but only within a budget. Recall says
+    # "did we find it"; this says "how much noise came with it".
+    payload = _last_payload.get("payload")
+    if payload is not None and args.json_out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.json_out)) or ".", exist_ok=True)
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+    if payload is not None and args.max_noise >= 0:
+        noise_total = int(payload["noise"]["probe"]) + int(payload["noise"]["other"])
+        payload["noise_total"] = noise_total
+        payload["max_noise"] = int(args.max_noise)
+        if noise_total > int(args.max_noise):
+            print(f"NOISE GATE FAILED: {noise_total} > --max-noise {args.max_noise}",
+                  file=_sys.stderr)
+            return 2
+        if rc == 0:
+            print(f"noise gate ok   : {noise_total} <= --max-noise {args.max_noise}")
+    return rc
 
 
 if __name__ == "__main__":

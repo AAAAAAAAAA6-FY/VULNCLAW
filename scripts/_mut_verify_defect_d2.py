@@ -23,7 +23,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 GUARD = "tests/test_defect_d_subdomain_task_log.py"
-TASKGEN = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_taskgen.py"
+TASKGEN = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_taskgen.py"
 
 LOG_ACTUAL = '            f" → 计划 {_planned} 个，实际入队 {_actual} 个{_trunc}"\n'
 LOG_PLANNED = '            f" → 计划 {_planned} 个，实际入队 {_planned} 个{_trunc}"\n'

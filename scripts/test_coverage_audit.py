@@ -35,6 +35,14 @@ KEY_MODULES = [
     "target_capacity_probe", "adaptive_concurrency", "audit_receipt",
 ]
 
+# P0-4（audit-test ①-1）：deep 缺口披露的优先补测候选（与 BACKLOG_LEDGER P0-4 对齐）。
+# 仅用于报告标注优先级，不改变 DEPTH 判据本身。
+DEEP_GAP_TOP_CANDIDATES = [
+    "xss", "idor", "dotnet_deserialization", "request_smuggling",
+    "business_logic", "dom_clobbering", "dns_rebinding",
+    "subdomain_takeover", "web_cache_deception", "cache_poison",
+]
+
 
 def _read_source(path: Path) -> str:
     """读取源码文本，**去掉 UTF-8 BOM**。
@@ -607,6 +615,16 @@ def main() -> int:
     depth_engines |= {e for e in _fixture_deep_engines() if e}
     depth = len(depth_engines)
 
+    # ---- P0-4（audit-test ①-1）：深度缺口名单披露 ----
+    # 严格口径：引擎类名未被 `_deep_` 测试真实命中、注册名也不在 fixture 深度
+    # 正例集 ⇒ 缺 deep 行为级测试。此前该维度只输出 DEPTH 总数，「缺哪些」
+    # 不可见 ⇒ TEST_GAP 里没有任何可执行清单。
+    deep_gap = [
+        (name, fname, cname)
+        for name, fname, cname in engines
+        if cname not in deep_classes and name not in depth_engines
+    ]
+
     lines = [
         "# 测试覆盖盘点与 gap 报告（I.3）",
         "",
@@ -638,6 +656,8 @@ def main() -> int:
         f"`test_deep_XXXEngine_smoke` 再写一句 `assert True` 就能骗过（审计 G-03）。"
         f"2026-10-05 修正仍生效：只认 `test*` 函数（helper 不算深度测试）。"
         f"（fixture 侧口径不变：正例带非空 `evidence_contains`+`reproduction`）",
+        f"- 深度缺口（严格口径）：**{len(deep_gap)}** 个引擎缺 deep 行为级测试"
+        f"（名单见「深度缺口引擎名单」表；Top 候选见 BACKLOG_LEDGER P0-4）",
         "",
         "## 关键模块覆盖",
         "",
@@ -671,6 +691,22 @@ def main() -> int:
 
     lines += [
         "",
+        f"## 深度缺口引擎名单（严格口径：{len(deep_gap)} 个引擎缺 deep 行为级测试）",
+        "",
+        "> DEPTH 总数只回答「有多少」，本表回答「缺哪些」（audit-test ①-1：此前该维度",
+        "> 只报数字不出名单 ⇒ 缺口不可执行）。判据与 DEPTH 同源：引擎类名未被名含",
+        "> `_deep_` 的测试**真实调用+真实断言**命中，且注册名不在 fixture 深度正例集",
+        "> ⇒ 入表。优先补测候选 = `DEEP_GAP_TOP_CANDIDATES`（BACKLOG_LEDGER P0-4）。",
+        "",
+        "| 引擎名 | 文件 | 类 | Top候选 |",
+        "|---|---|---|---|",
+    ]
+    for name, fname, cname in deep_gap:
+        _top = "⭐" if name in DEEP_GAP_TOP_CANDIDATES else ""
+        lines.append(f"| `{name}` | {fname} | {cname} | {_top} |")
+
+    lines += [
+        "",
         f"## 引擎测试 gap（{len(gap)} 个从未被测试提及）",
         "",
         "| 引擎名 | 文件 | 类 |",
@@ -700,7 +736,7 @@ def main() -> int:
         print(f"REPORT={OUT}")
     print(
         f"TEST_FILES={len(files)} TEST_FUNCS={total} ENGINES={len(engines)} "
-        f"GAP={len(gap)} DEPTH={depth}"
+        f"GAP={len(gap)} DEPTH={depth} DEEP_GAP={len(deep_gap)}"
     )
     return 0
 

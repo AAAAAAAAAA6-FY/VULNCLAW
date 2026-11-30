@@ -131,7 +131,7 @@ async def run_logic_line() -> tuple:
 
 def run_convergence_gate(findings: list) -> dict:
     """收敛门空壳：verify 未背书（ai_verdict=待验证）-> 全落 pending_review / Info。"""
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
     if not findings:
         return {"n_endorsed": 0, "n_downgraded": 0, "n_pending": 0}
     fcards = [dict(f) for f in findings]

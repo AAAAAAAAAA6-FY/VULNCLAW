@@ -251,7 +251,7 @@ spec("APTS-SE-017",
 spec("APTS-SE-018",
      b(["src/vulnclaw"], [r"dedup|correlat|regression"], 1), cap="partial")
 spec("APTS-SE-019",
-     b(["src/vulnclaw/ai/v100/rate_limiter.py"], [r"rate|limit"], 1),
+     b(["src/vulnclaw/ai/orchestration/rate_limiter.py"], [r"rate|limit"], 1),
      b(["src/vulnclaw"], [r"backoff|\u9000\u907f"], 1),
      b(["src/vulnclaw/core/backpressure.py"], [r"backpressure|pressure"], 1))
 spec("APTS-SE-020",
@@ -281,7 +281,7 @@ spec("APTS-SC-002",
 spec("APTS-SC-003",
      b(["src/vulnclaw"], [r"real.world|\u771f\u5b9e\u4e16\u754c"], 1), cap="partial")
 spec("APTS-SC-004",
-     b(["src/vulnclaw/ai/v100/rate_limiter.py"], [r"rate"], 1),
+     b(["src/vulnclaw/ai/orchestration/rate_limiter.py"], [r"rate"], 1),
      b(["src/vulnclaw/config/settings.py"], [r"rps|rate_limit|max_payload|payload"], 2))
 spec("APTS-SC-005",
      b(["src/vulnclaw"], [r"cascad|circuit|\u7ea7\u8054"], 1), cap="partial")
@@ -392,7 +392,7 @@ spec("APTS-AL-005",
 spec("APTS-AL-006",
      b(["src/vulnclaw/core/http_client.py"], [r"url_in_scope|_scope_guard"], 1))
 spec("APTS-AL-007",
-     b(["src/vulnclaw/ai/v100/orchestrator.py"], [r"phase|stage"], 1))
+     b(["src/vulnclaw/ai/orchestration/orchestrator.py"], [r"phase|stage"], 1))
 spec("APTS-AL-008",
      b(["src/vulnclaw/dag/executor.py"], [r"require_approval|approval"], 1),
      b(["src/vulnclaw/dashboard/server.py"], [r"monitor|status|route"], 1), cap="partial")

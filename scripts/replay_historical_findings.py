@@ -839,7 +839,7 @@ class Replayer:
 
         return _jsonl_record(
             idx, f, NOT, None, None, criterion,
-            "历史 type『XSS跨站脚本』已废弃（现行 ai/v100/batch_processor.py 仅作类别标签，"
+            "历史 type『XSS跨站脚本』已废弃（现行 ai/orchestration/batch_processor.py 仅作类别标签，"
             "XSSEngine 不再产出该 type）+ 历史 payload 为空 ⇒ 无载荷可精确重放，"
             "按现行判据不产出该 finding；显式判 NOT_REPORTED（非真复核、不伪造 STILL）。"
             f"旁证：{probe_note}（仅证明当前参数反射态，不构成 XSS 复核结论）。"
