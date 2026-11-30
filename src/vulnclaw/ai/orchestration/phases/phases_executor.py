@@ -164,7 +164,19 @@ async def _ai_reshuffle_engines(self, processed: int) -> None:
         eng = f.get("engine") or f.get("type") or ""
         if eng:
             findings_by_engine[eng] = findings_by_engine.get(eng, 0) + 1
-    waf_blocks = getattr(self, "_waf_blocks", 0)
+    # 2026-12-01 P2-3①: `_waf_blocks` 全仓从未赋值（恒 0 死分支）。改为消费真实信号源：
+    # context.review_clues 中 type=="waf_block" 的线索计数（ai/core.py generate_clues
+    # 检测到 WAF 拦截时经 add_review_clue 写入；handoff.py 消费同一桶）。
+    _ctx = getattr(self, "context", None)
+    waf_blocks = 0
+    if _ctx is not None:
+        try:
+            waf_blocks = sum(
+                1 for _c in (getattr(_ctx, "review_clues", None) or [])
+                if isinstance(_c, dict) and _c.get("type") == "waf_block"
+            )
+        except Exception:  # noqa: BLE001 - P2-3①: 线索桶异常不阻断 reshuffle 主线
+            waf_blocks = 0
     # T12: Sealing to the registry (reshuffle.engines / .system), retain word by word, only change references.
     from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
@@ -448,6 +460,25 @@ async def _execute_with_limiting(self):
         self.rate_limiter = get_rate_limiter(getattr(self, 'initial_qps', 3))
         logger.warning("⚠️ [_execute_with_limiting] 自动创建 rate_limiter（兜底）")
     logger.info("⚔️ [攻击执行] 开始执行（多消费者并发模式）...")
+    # sqlmap 工具优先：**每轮起点**清零预算/熔断/单飞锁。必须放在入口——
+    # 放到预取之前会清掉本轮刚记的 runs_used（同一轮第二次预取会再烧满预算）；
+    # 放到 worker 运行中会 clear 掉正在使用的锁（同一 URL 可能并发跑两遍 sqlmap）。
+    if settings.sqli_tool_first:
+        logger.info(
+            "   💉 [sqlmap][tool-first] 已启用：预算 %ss/目标，最多 %s 个 URL（生产者在 worker 前预取，"
+            "参数级三态消费）",
+            settings.sqli_tool_budget_s, settings.sqli_tool_max_urls)
+        try:
+            from vulnclaw.core.sqli_tool_first import reset_sqli_tool_budget
+            reset_sqli_tool_budget()
+        except Exception as _rst:  # noqa: BLE001 - 预算复位失败不得中断攻击阶段
+            logger.warning(f"   💉 [sqlmap] 本轮预算复位失败（忽略）: {_rst}")
+    # 2026-11-22 会话过期看门狗：每轮开始清零（与 sqli 预算同口径，跨轮复用会误判）
+    try:
+        from vulnclaw.core.session_watchdog import reset as _wd_reset
+        _wd_reset()
+    except Exception:  # noqa: BLE001
+        audit_suppressed()
     if settings.engine_target_scope_enforce:
         from urllib.parse import urlparse as _up_d
         _mh = str(getattr(self, "target", "") or "")
@@ -524,6 +555,7 @@ async def _execute_with_limiting(self):
         while True:
             if queue_ended.is_set():
                 return
+            _maybe_close_admission(self)
             if (getattr(self, "_budget_exhausted_global", False)
                     and not getattr(self, "_budget_grace_active", False)):
                 try:
@@ -583,8 +615,12 @@ async def _execute_with_limiting(self):
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"   ❌ [w{worker_id}] 任务异常: "
                                f"{task.get('engine', '?')}/{task.get('param', '')} - {e}")
+                # 2026-11-19：瞬态失败（超时/限流/供应商 5xx）允许有界重试；
+                # 引擎自身 bug 保持终态（重试只会重复同一次崩溃）。
                 try:
-                    await self.task_queue.complete_task(task_id, success=False)
+                    await self.task_queue.complete_task(
+                        task_id, success=False,
+                        transient=bool(_looks_like_provider_error(e)))
                 except Exception:  # noqa: BLE001
                     audit_suppressed()
                 continue
@@ -658,6 +694,43 @@ async def _execute_with_limiting(self):
                 queue_ended.set()
     # ============================================================
     # ============================================================
+    # sqlmap 工具优先：**生产者**（URL 级跑一次）必须早于 worker 创建。
+    # 晚了的话 worker 可能先取到 sqli 的 engine_check 任务，消费者查索引只能拿到 None
+    # ⇒ "接线了但从未生效"（与 core/sqli_tool_first.py 记录的静默失效同形）。
+    if settings.sqli_tool_first:
+        try:
+            from vulnclaw.core.sqli_tool_first import SqliToolBudget, prefetch_sqli_verdicts
+
+            _sf_pairs = _check_only_global_pairs(self)
+            _sf_max_urls = max(0, int(settings.sqli_tool_max_urls))
+            if _sf_pairs and _sf_max_urls > 0 and get_tool_path("sqlmap") is not None:
+                # 全局 URL 上限：check-only 参数池是所有注入族共享的，不截断就等于给
+                # ssti/cmdi/nosql 的参数也各起一次 sqlmap（单次分钟级 ⇒ 墙钟直接爆）。
+                _sf_keep = set(list(dict.fromkeys(u for u, _p in _sf_pairs))[:_sf_max_urls])
+                _sf_pairs = [(u, p) for (u, p) in _sf_pairs if u in _sf_keep]
+                _sf_deadline = getattr(self, "_attack_deadline_ts", None)
+                _sf_remain = (max(0.0, float(_sf_deadline) - time.time())
+                              if _sf_deadline is not None else float(settings.sqli_tool_budget_s))
+                _sf_cap = float(min(float(settings.sqli_tool_budget_s), _sf_remain))
+                _sf_stats = await prefetch_sqli_verdicts(
+                    _sf_pairs,
+                    budget=SqliToolBudget(
+                        max_seconds_per_origin=float(settings.sqli_tool_budget_s),
+                        max_urls_per_origin=max(1, _sf_max_urls),
+                        max_runs_per_origin=max(1, _sf_max_urls),
+                        per_url_timeout_s=min(60.0, float(settings.sqli_tool_budget_s)),
+                    ),
+                    deadline=time.monotonic() + _sf_cap,
+                )
+                logger.info(
+                    "   💉 [sqlmap][tool-first] 预取完成: urls=%s/%s ok=%s unknown=%s elapsed=%ss reason=%s",
+                    _sf_stats.get("urls_run"), _sf_stats.get("urls_considered"),
+                    _sf_stats.get("runs_ok"), _sf_stats.get("runs_unknown"),
+                    _sf_stats.get("elapsed_s"), _sf_stats.get("reason_hist") or {})
+            elif _sf_pairs:
+                logger.info("   💉 [sqlmap][tool-first] 跳过预取（无 sqlmap 可执行或上限为 0）")
+        except Exception as _sf_exc:  # noqa: BLE001 - 预取失败只能降级为"未知"，绝不可中断攻击阶段
+            logger.warning(f"   💉 [sqlmap][tool-first] 预取失败（本轮回落引擎）: {_sf_exc}")
     workers = [asyncio.create_task(_worker(i)) for i in range(MAX_CONCURRENT)]
     self._guard_early_exit = False
     guard = asyncio.create_task(_sentinel_guard())
@@ -898,6 +971,26 @@ async def _run_one_task(self, task: Dict, task_id: str, semaphore: asyncio.Semap
             if hasattr(self.task_queue, 'complete_task'):
                 await self.task_queue.complete_task(task_id, success=False)
             return None
+    # 2026-11-22 会话过期守门（backlog 首位）：host 已判会话过期 ⇒ 后续任务不再发请求
+    # （发出去也是拿登录页判定 = 假疑似/假干净）。任务按 skipped 入账本，报告可统计
+    # "N 个参数在会话过期后未测"。检测在 HTTP 层（_read_response），这里是消费点。
+    try:
+        from vulnclaw.core.session_watchdog import expired_hosts
+        _expired = expired_hosts()
+        _t_host = _host_of(str(task.get("target", "") or ""))
+        if _t_host and _t_host in _expired:
+            self._session_expired_skipped = getattr(self, "_session_expired_skipped", 0) + 1
+            _ledger_skipped(task_id, task, "session_expired", "dispatch",
+                            host=_t_host, suspicious=_expired[_t_host].get("suspicious"))
+            logger.warning(
+                f"   🔒 [会话过期] 停发 {task.get('engine', '?')}/{task.get('param', '')} "
+                f"@{_t_host}（该 host 累计跳过 {self._session_expired_skipped}）"
+            )
+            if hasattr(self.task_queue, 'complete_task'):
+                await self.task_queue.complete_task(task_id, success=True)
+            return None
+    except Exception:  # noqa: BLE001 - 看门狗故障不得影响派发主流程
+        audit_suppressed()
     _ai_bl = getattr(self, "_ai_engine_blacklist", set())
     if task.get("engine", "") in _ai_bl:
         _ledger_skipped(task_id, task, "ai_engine_blacklist", "dispatch",
@@ -1095,8 +1188,10 @@ async def _execute_task(self, task: Dict) -> Optional[Dict]:
     elif task_type == "cve_scan":
         return await _execute_cve_scan(self, task)
     elif task_type in {"stateful_flow", "multi_identity_compare", "openapi_spec_check"}:
+        # 2026-12-01 P2-3③: 显式登记。这三个任务类型当前全仓无生产者（防御性分支），
+        # 故意保留不删：phase-2 任务生成器落地时此分支即自动生效。
         logger.warning(
-            "Skipping phase-2 placeholder task type %s (framework stub, not yet implemented)",
+            "phase-2 任务类型无生产者（设计预留）: %s —— 按防御性分支跳过不执行",
             task_type,
         )
         return None
@@ -1315,6 +1410,43 @@ def clamp_bundle_inner_budget(per_engine: float, outer_s: Any,
 #: otherwise the engine's bottom-line limit will pierce through the inner wait_for of the bundle —— both reaching the point at the same time, the outer one cuts gather first,
 #: The behavior is identical to the 'inner layer never reachable' incident recorded at _BUNDLE_OUTER_MARGIN_S.
 _ENGINE_FALLBACK_GRACE_S = 8.0
+
+#: bundle 内工具优先切片登记（2026-11-22 缺口修复）：
+#:
+#: 历史：引擎的工具接入点全部长在 scan()（_tool_first / _apply_tool_backing），
+#: 而 engine_bundle 走参数级入口 _execute_engine_check → engine.check，
+#: 恰好绕过 scan 里的工具判定 —— 工具在这台主机上的命中结论对 bundle 内执行的同名
+#: 引擎不可见（与 core/sqli_tool_first.py 记录的"接线了但从未生效"同形）。
+#: 这里按引擎名登记 check 路径的工具切片，与各引擎 scan 侧声明一一对应
+#: （middleware_exposure_engines.NacosExposureEngine：
+#:   nuclei_template_ids=("nacos-authentication-bypass",) +
+#:   nuclei_required_slices=("http/misconfiguration",)）。
+#: 其余引擎的 scan 侧声明不在此登记：
+#:   · check 是主判据但库内无"同事实同通道"模板的，等模板对齐再逐个登记
+#:     （错登记 = 假覆盖 = 静默漏报）；
+#:   · 仅实现 check 的引擎，本修复不改变其语义。
+_BUNDLE_TOOL_SLICES = {
+    # nacos_exposure（middleware_exposure_engines.NacosExposureEngine）：
+    #   nuclei_template_ids=("nacos-authentication-bypass",) +
+    #   nuclei_required_slices=("http/misconfiguration",)
+    "nacos_exposure": {
+        "tool": "nuclei",
+        "template_any": ("nacos-authentication-bypass",),
+        "require_slices": ("http/misconfiguration",),
+        "slice_name": "nacos_exposure",
+    },
+    # swagger_api_doc（logic_leak_engines_2.SwaggerApiDocEngine）：
+    #   nuclei_template_substrings=("swagger","openapi","api-docs") +
+    #   nuclei_required_slices=("http/exposures",)
+    "swagger_api_doc": {
+        "tool": "nuclei",
+        "template_substrings": ("swagger", "openapi", "api-docs"),
+        "require_slices": ("http/exposures",),
+        "slice_name": "swagger_api_doc",
+    },
+}
+#: 旧名保留（外部引用/历史测试可能引用）
+_NACOS_TOOL_SLICE = _BUNDLE_TOOL_SLICES["nacos_exposure"]
 
 
 def engine_inner_budget_s(engine_name: str, base_s: Optional[float] = None,
@@ -1634,14 +1766,33 @@ async def _run_react_deep_dive(self):
 
     total_merged = 0
     _react_funnel_bump(self, "dive_entered", 1)
+    # 2026-11-19 实测（r7，1200s 档）：13:57:46 打完 [S1] 深度挖掘 阶段启动 之后 10+ 分钟没有任何输出，
+    # 进程只能等进程级硬墙钟收口。根因就在这个循环：**每参数**都有 per_budget 超时，
+    # 但**整体**没有截止 —— N 个候选 × per_budget 可以远超阶段预算（阶段外层 wait_for 对此无效，
+    # 因为取消发生在阶段边界，而这里每次都在"合法"地等待下一个参数）。
+    # 现在：整体预算取阶段预算（拿不到则退回 per_budget×候选数），剩余时间不足就停手并留痕。
+    _overall_budget = float(getattr(self, "_phase_budgets", {}).get("react_deep_dive") or 0.0)
+    if _overall_budget <= 0:
+        _overall_budget = float(per_budget) * max(1, len(candidates[:max_params]))
+    _overall_deadline = time.monotonic() + max(5.0, _overall_budget - 10.0)
     for param in candidates[:max_params]:
+        _left = _overall_deadline - time.monotonic()
+        if _left <= 5.0:
+            logger.warning(
+                "⏰ [ReActDive] 整体预算（%.0fs）用完，剩余 %s 个参数不做深挖（缺口如实保留）",
+                _overall_budget, max(0, len(candidates[:max_params]) - candidates.index(param)))
+            ledger_emit("skipped", task_id=None, engine="react_dive", target=self.target,
+                        param=param, source="phases_executor",
+                        detail={"reason": "react_overall_budget", "kind": "react_dive",
+                                "budget_s": round(float(_overall_budget), 1)})
+            break
         try:
             agent = ReActAgent(self.target, self.session, max_iterations=max_iters, focus_param=param, stage="execute")
             if clue_engine is not None:
                 agent.clue_engine = clue_engine
             if getattr(self, "memory", None) is not None:
                 agent.memory = self.memory
-            report = await asyncio.wait_for(agent.run(), timeout=per_budget)
+            report = await asyncio.wait_for(agent.run(), timeout=min(float(per_budget), _left))
             total_merged += self._merge_react_findings(report, param)
         except asyncio.TimeoutError:
             logger.warning(f"⏰ [ReActDive] 参数 {param} 深挖超时（{per_budget:.0f}s），跳过")
@@ -1906,6 +2057,9 @@ _CHAIN_EXECUTORS: Dict[str, str] = {
     # Why both executor registration is necessary: Simply adding Capability without here ⇒ `_run_chain_router`
     # This is exactly the historical defect family of this project where "registration ≠ connection".
     "chain:identity_binding_check": "_chain_identity_binding",
+    # ---- 2026-12-01 P1-7 补全：判据族落地后的执行器补齐（4→6）----
+    "chain:redis_unauth_exec": "_chain_redis_unauth",
+    "chain:cross_role_exec": "_chain_cross_role",
 }
 
 
@@ -2632,24 +2786,29 @@ async def _execute_cve_scan(self, task: Dict) -> Optional[Dict]:
             ),
             timeout=150,
         )
+        # 2026-11-19：登记原始命中（含 0 命中——"跑过且干净"也是一条结论），
+        # 让同目标的暴露面引擎能复用这次运行（core/tool_hit_index.py）。
+        try:
+            from vulnclaw.core.tool_hit_index import record_hits
+            from vulnclaw.modules.vuln_scanner.cve_nuclei import last_nuclei_quality
+            record_hits("nuclei", target, results,
+                        degraded=last_nuclei_quality().get("degraded", True))
+        except Exception as _ix_exc:  # noqa: BLE001 - 索引故障不得中断任务
+            logger.debug(f"[CVE任务] 工具命中索引登记失败: {_ix_exc}")
         if not results:
             logger.info(f"🎯 [CVE任务] 未命中（{len(cve_ids)} 个 CVE 模板均无匹配）")
             return None
+        from vulnclaw.core.tool_triage import should_land, tool_finding
         for item in await verify_nuclei_with_ai_async(results, target):
-            if item.get("ai_verdict") != "真实漏洞":
+            # 工具命中一律落库（口径见 core/tool_triage.py）：AI 表态只改 ai_triage/severity，
+            # 不决定是否入报告。旧实现按 ai_verdict != "真实漏洞" 丢弃，AI 缺席即全丢。
+            if not should_land(item):
                 continue
-            ftype = f"CVE: {item.get('template') or item.get('info') or '未知'}"
-            if self._dedup_key({"url": item.get('url', target), "type": ftype}) in self._seen_ut:
+            finding = tool_finding(
+                item, target, source="cve_index_nuclei", type_prefix="CVE")
+            ftype = str(finding.get("type") or "")
+            if self._dedup_key({"url": finding.get("url"), "type": ftype}) in self._seen_ut:
                 continue
-            finding = {
-                "type": ftype,
-                "severity": item.get("severity", "High"),
-                "evidence": item.get("matched", "")[:200],
-                "url": item.get("url", target),
-                "source": "cve_index_nuclei",
-                "confidence": "high",
-                "ai_reason": item.get("ai_reason", ""),
-            }
             try:
                 from vulnclaw.deepsec.poc_generator import build_cve_poc
                 cve_id = item.get("template") or item.get("info") or ""
@@ -3022,6 +3181,7 @@ async def _execute_global_scan(self, task: Dict) -> Optional[Dict]:
                             r["chain_info"] = annotate_chain_info(r, target, str(r.get("parameter", "") or "")).get("chain_info")
                         except Exception:  # noqa: BLE001
                             audit_suppressed()
+                    _mark_echo_technical_proof(r)
                     self._add_finding(r, engine_name)
                     # P0-1: Findings in global scanning paths must also enter the validation queue.
                     if isinstance(r, dict) and not _g_starve:
@@ -3192,6 +3352,40 @@ def _evidence_starve_reason(target: str, normal_resp=None) -> str:
 # Incident (6th round 8090 test): after the per-host HTTP budget was exhausted at 16:41:13, the original implementation only
 #
 _BUDGET_EXHAUSTED_REASON = "budget_exhausted:per_host_http_budget"
+
+#: 收尾窗口准入闸门的软/硬两档门槛（priority < 门槛 的新任务被拒收）
+_ADMISSION_SOFT_MIN_PRIORITY = 7
+_ADMISSION_HARD_MIN_PRIORITY = 99
+
+
+def _maybe_close_admission(orch) -> None:
+    """按墙钟剩余关闭动态入队闸门（软关 → 硬关），幂等、异常不抛出。
+
+    依据（实测，非推测）：testasp 2400s 墙钟 drain 模式下，scan 阶段 812s 内
+    pending 从 48 涨到 99（生产速度 > 消费速度）⇒ verify 只拿到几十秒 ⇒ 召回 0。
+    所以临近收尾必须**停止接新活**，让队列收敛，而不是继续无限续命。
+
+    两档：
+      · 剩余 ≤ tail（收尾预留）   ⇒ 软关：只放行 priority>=7（高价值跟进/复核）；
+      · 剩余 ≤ max(30, tail*0.5)  ⇒ 硬关：只放行哨兵与受保护任务。
+    _wall_deadline_ts==0（不限墙钟）时什么也不做，逐位保持旧行为。
+    """
+    try:
+        _wall = float(getattr(orch, "_wall_deadline_ts", 0.0) or 0.0)
+        if _wall <= 0:
+            return
+        _q = getattr(orch, "task_queue", None)
+        if _q is None or not hasattr(_q, "close_admission"):
+            return
+        _tail = float(getattr(orch, "_wall_tail_s", 0.0) or 0.0)
+        _left = _wall - time.time()
+        if _left <= max(30.0, _tail * 0.5):
+            _q.close_admission("wall_tail_hard", min_priority=_ADMISSION_HARD_MIN_PRIORITY)
+        elif _left <= _tail:
+            _q.close_admission("wall_tail_soft", min_priority=_ADMISSION_SOFT_MIN_PRIORITY)
+    except Exception:  # noqa: BLE001 - 闸门是收尾优化，失败不得影响执行
+        audit_suppressed()
+
 
 _BUDGET_CORE_GRACE_MAX_TASKS = 64
 
@@ -3425,6 +3619,41 @@ async def _maybe_sqlmap_confirm(result: Dict, target: str, param: str, dbms: str
         logger.debug(f"   💉 [SQLMap] 确认异常（忽略）: {_e}")
 
 
+def _mark_echo_technical_proof(finding: Dict) -> bool:
+    """注入串原样出现在**自己的证据**里 ⇒ 技术确认（不依赖 LLM 背书）。
+
+    2026-11-18 实测（demo.testfire.net 第 2 轮，form action 并入端点池之后）：
+      引擎在 `search.jsp?query` 上抓到了真回显 —— evidence 原文
+      `[context=body] y:<br /><br /> <scriPT>aLErT(1)</SCRipt>`；
+      但同一时段 LLM 侧降级，StreamVerify 重验达上限后把这批 finding **放弃**
+      ⇒ 终稿收敛只能把它塞进 pending_review，真漏洞变成「待复核」。
+
+    回显是**可复算的技术观测**：同一发同一收，重放即同结论，不需要模型。故标
+    `technical_confirmed`（已在 `_hard_proof` 白名单里）⇒ 终稿保留严重度。
+    只在 XSS 类 finding 上做（其它类型的"回显"不代表可利用）。
+    """
+    if not isinstance(finding, dict):
+        return False
+    _ty = str(finding.get("type") or "").lower()
+    if "xss" not in _ty and "跨站" not in _ty:
+        return False
+    _pl = str(finding.get("payload") or "").strip()
+    if not _pl:
+        return False
+    _blob = " ".join(str(finding.get(k) or "") for k in ("evidence", "response_snippet"))
+    _norm = lambda s: " ".join(str(s or "").split()).lower()  # noqa: E731
+    if _norm(_pl) not in _norm(_blob):
+        return False
+    finding["technical_confirmed"] = True
+    finding["technical_proof"] = f"payload echoed verbatim: {_pl[:80]}"
+    # 明写留痕：后续若被降级，日志能直接回答"为什么它还保持 High"。
+    logger.info(
+        "   🔒 技术确认（payload 原样回显）: %s @ %s (param: %s)",
+        str(finding.get("type") or ""), str(finding.get("url") or ""),
+        str(finding.get("parameter") or ""))
+    return True
+
+
 async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
     engine_name = task.get("engine")
     target = task.get("target", self.target)
@@ -3587,6 +3816,116 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
             _cp2 = getattr(self, "_checkpoint", None)
         else:
             _cp2 = None
+        # ===== sqlmap 工具优先：参数级三态消费（只对 sqli 引擎）=====
+        # nacos_exposure 的同类三态消费（2026-11-22 bundle 缺口修复）在下方紧邻 engine.check 处。
+        # None=没跑过 → 原样走引擎；[]=跑过且该参数干净 → 记账后跳过；[..]=命中 → 落库后返回。
+        # 三条都不可交换：把 None 当 [] 就是"买不到结论当成没漏洞"（静默漏报）。
+        if str(engine_name or "").strip().lower() == "sqli":
+            _sv_rows = None
+            try:
+                from vulnclaw.core.sqli_tool_first import sqlmap_finding, sqlmap_verdict
+                _sv_rows = sqlmap_verdict(target, param)
+            except Exception as _sv_exc:  # noqa: BLE001 - 索引不可用一律按未知，回落引擎
+                _sv_rows = None
+                logger.debug(f"   💉 [sqlmap] 三态查询失败（回落引擎）: {_sv_exc}")
+            if _sv_rows is not None:
+                _sv_elapsed = round(time.monotonic() - _t0, 3)
+                if _sv_rows:
+                    _sv_find = None
+                    for _row in _sv_rows:
+                        try:
+                            _sv_find = sqlmap_finding(_row, target, param)
+                        except Exception as _sf_exc:  # noqa: BLE001 - 单行组装失败不否定整批
+                            logger.debug(f"   💉 [sqlmap] finding 组装失败（跳该行）: {_sf_exc}")
+                            continue
+                        if _sv_find:
+                            break
+                    if _sv_find is not None:
+                        _sv_find.setdefault("engine", engine_name)
+                        _sv_find["url"] = target
+                        _sv_find["parameter"] = param     # 历史坑：工具条目的 parameter 曾被写成 URL
+                        self._total_engine_calls += 1
+                        self._record_engine_metric(engine_name, _sv_elapsed, hit=True)
+                        _add_ok = False
+                        try:
+                            self._add_finding(_sv_find, "sqlmap")
+                            _add_ok = True
+                        except Exception as _af_exc:  # noqa: BLE001 - 落库失败 ⇒ 回落引擎重查，绝不丢结论
+                            logger.warning(f"   💉 [sqlmap] 命中落库失败，回落引擎: {_af_exc}")
+                        if _add_ok:
+                            try:
+                                _ledger.record_run(str(target), engine_name, findings=1,
+                                                   duration=_sv_elapsed)
+                            except Exception:  # noqa: BLE001 - 记账失败不影响结论
+                                audit_suppressed()
+
+                            logger.info(f"   💉 [sqlmap][tool-first] 命中并落库: {param} @ {target}")
+                            return _sv_find
+                else:
+                    self._total_engine_calls += 1
+                    self._record_engine_metric(engine_name, _sv_elapsed, hit=False)
+                    try:
+                        _ledger.record_skipped(str(target), engine_name, "sqlmap_tool_clean")
+                    except Exception:  # noqa: BLE001 - 记账失败不影响跳过决定
+                        audit_suppressed()
+
+                    logger.info(f"   💉 [sqlmap][tool-first] 工具已跑且该参数干净，跳过引擎: {param} @ {target}")
+                    return None
+        # ===== nacos_exposure 工具优先：bundle 引擎判定收敛（2026-11-22 缺口修复）=====
+        # 引擎的接入点长在 scan()（NacosExposureEngine._tool_first），而 bundle 走
+        # engine.check 恰好绕过它 ⇒ 工具命中结论在此不可见。查 tool_hit_index 三态
+        # （与 sqli/sqlmap 的 sqlmap_verdict 三态同形、与 NacosExposureEngine.scan 的
+        # _tool_first 同口径）：
+        #   None=工具没跑过 ⇒ 原样走引擎（自研兜底，现状不变）；
+        #   [..]=命中 ⇒ 交出 tool_finding（工具背书字段），不再让引擎自研重判；
+        #   []=跑过且该通道干净 ⇒ 与 scan 侧"闭嘴"口径一致（原样走引擎会二猜出重复报/误报）。
+        _bt = _BUNDLE_TOOL_SLICES.get(str(engine_name or "").strip().lower())
+        if _bundle_outer is not None and _bt:
+            from vulnclaw.core import tool_judges as _tj
+
+            _nt = _bt
+            _nt_rows = _tj.exposure_findings(
+                target,
+                tool=_nt["tool"],
+                template_any=_nt.get("template_any", ()),
+                template_substrings=_nt.get("template_substrings", ()),
+                require_slices=_nt["require_slices"],
+                type_prefix="Nuclei",
+            )
+            if _nt_rows is not None:
+                _nt_elapsed = round(time.monotonic() - _t0, 3)
+                if _nt_rows:
+                    _nt_find = _nt_rows[0]
+                    _nt_find.setdefault("engine", engine_name)
+                    _nt_find["url"] = target
+                    _nt_find["parameter"] = param
+                    self._total_engine_calls += 1
+                    self._record_engine_metric(engine_name, _nt_elapsed, hit=True)
+                    try:
+                        self._add_finding(_nt_find, "nuclei")
+                        if _ledger is not None:
+                            try:
+                                _ledger.record_run(str(target), engine_name, findings=1,
+                                                   duration=_nt_elapsed)
+                            except Exception:  # noqa: BLE001 - 记账失败不影响结论
+                                audit_suppressed()
+                        logger.info(
+                            f"   🧭 [nacos][tool-first] 工具命中并落库（bundle 引擎收敛）: {param} @ {target}"
+                        )
+                        return _nt_find
+                    except Exception as _nf_exc:  # noqa: BLE001 - 落库失败 ⇒ 回落引擎重查，绝不丢结论
+                        logger.warning(f"   🧭 [nacos][tool-first] 命中落库失败，回落引擎: {_nf_exc}")
+                else:
+                    self._total_engine_calls += 1
+                    self._record_engine_metric(engine_name, _nt_elapsed, hit=False)
+                    try:
+                        _ledger.record_skipped(str(target), engine_name, "tool_ran_clean")
+                    except Exception:  # noqa: BLE001 - 记账失败不影响跳过决定
+                        audit_suppressed()
+                    logger.info(
+                        f"   🧭 [nacos][tool-first] 工具已跑且该通道干净，跳过引擎（与 scan 侧闭嘴口径一致）: {param} @ {target}"
+                    )
+                    return None
         result = await asyncio.wait_for(
             engine.check(
                 url=target,
@@ -3649,8 +3988,14 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                     target,
                     kwargs.get('response', '')
                 )
-            direct_finding = self.local_filter.quick_rule_check(param, result.get("evidence", ""), target)
+            # 2026-11-18：把引擎手上的 payload 一并交下去 —— local_filter 只有在
+            # 「我们注入的串原样出现在响应里」时才允许声明 reflected_input，
+            # 否则硬证据规则拿不到 kinds（xss.echo_payload.v1 判空 ⇒ 真反射被降级）。
+            direct_finding = self.local_filter.quick_rule_check(
+                param, result.get("evidence", ""), target,
+                payload=str(result.get("payload") or ""))
             if direct_finding:
+                _mark_echo_technical_proof(direct_finding)
                 direct_finding['parameter'] = param
                 direct_finding['url'] = target
                 direct_finding['source'] = 'local_filter'
@@ -3673,6 +4018,7 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                     await self.balancer.record_result(provider_key, success=True)
                 return result
             result["parameter"] = param
+            _mark_echo_technical_proof(result)
             self._pending_verify.append(result)
             self._funnel_bump("queued_for_verify")
             try:
@@ -3750,4 +4096,80 @@ async def _execute_engine_check(self, task: Dict) -> Optional[Dict]:
                 engine.max_payloads = _orig_max_payloads
             except Exception:  # noqa: BLE001
                 pass
-__all__ = ['_cache_normal_response', '_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_artifact_scan', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_react_fallback_params', '_merge_react_findings', '_run_chain_router', '_chain_ssrf_reach', '_chain_ssrf', '_chain_upload', '_chain_identity_binding', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed', '_mark_budget_exhausted', '_sweep_budget_exhausted_tasks']
+__all__ = ['_cache_normal_response', '_ai_reshuffle_engines', '_run_business_logic_scan', '_execute_batch', '_run_api_version_scan', '_run_smuggling_scan', '_run_http2_ws_scan', '_run_cache_poison_scan', '_execute_with_limiting', '_run_one_task', '_execute_task', '_safe_parse_bundle_json', '_execute_engine_bundle', '_execute_artifact_scan', '_execute_global_scan', '_execute_engine_check', '_run_react_deep_dive', '_collect_react_candidates', '_react_fallback_params', '_merge_react_findings', '_run_chain_router', '_chain_ssrf_reach', '_chain_ssrf', '_chain_upload', '_chain_identity_binding', '_generate_clues_for_dive', '_persist_scan_memory', '_run_multi_agent_dive', '_resolve_agent_conflicts', '_sticky_mark_failed', '_mark_budget_exhausted', '_sweep_budget_exhausted_tasks', '_chain_redis_unauth', '_chain_cross_role']
+
+async def _chain_redis_unauth(self, finding: Dict) -> int:
+    """Redis 未授权只读判定（P1-7 补全，判据委托 chain_proof.assess_redis_unauth）。
+
+    只读语义铁律：仅发 PING/INFO（禁 SET/DEL 等写命令）——危险红线写死在实现里。
+    判据不成立/响应样本不全 ⇒ 不产出 finding（fail-safe，绝不"没测到当安全"）。
+    返回：本步成立的 finding 数（0/1）。"""
+    url = str(finding.get("url", "") or "")
+    param = str(finding.get("parameter", "") or "")
+    if not url:
+        return 0
+    try:
+        from vulnclaw.core.chain_proof import assess_redis_unauth
+    except Exception as _e:  # noqa: BLE001
+        logger.debug(f"[ChainRouter] assess_redis_unauth 导入失败: {_e}")
+        return 0
+    # 只读探测：PING/INFO（无写命令）
+    import asyncio as _aio
+    _probe_resp = ""
+    try:
+        _reader, _writer = await _aio.wait_for(
+            _aio.open_connection("127.0.0.1", 6379), timeout=5.0)
+        _writer.write(b"PING\r\nINFO\r\n")
+        await _writer.drain()
+        _data = await _aio.wait_for(_reader.read(4096), timeout=5.0)
+        _probe_resp = (_data.decode("utf-8", "replace") or "")
+        _writer.close()
+    except Exception as _e:  # noqa: BLE001
+        logger.debug(f"[ChainRouter] Redis 探测不可达: {_e}")
+        return 0
+    verdict = assess_redis_unauth(info_sample=_probe_resp, no_prior_authentication=True)
+    if not verdict or not verdict.get("reportable"):
+        logger.debug("[ChainRouter] redis_unauth 判据不成立（如实不报）")
+        return 0
+    self._add_finding({
+        "url": url,
+        "parameter": param,
+        "type": "Redis未授权访问（链式只读判定）",
+        "severity": "High",
+        "confidence": "high",
+        "evidence": "Redis 只读探测（PING/INFO）命中未授权判据——写命令禁用（危险红线）",
+        "source": "chain_router",
+        "chain_capability": "chain:redis_unauth_exec",
+    })
+    return 1
+
+
+async def _chain_cross_role(self, finding: Dict) -> int:
+    """越权候选 → 四腿判据跨身份复测（P1-7 补全，复用 idor_four_leg）。
+
+    与 _chain_identity_binding 同判据源（idor_four_leg），差异在触发链与产物：
+    本执行器面向 cross_role 链产物（verified:cross_role）。四腿不齐 ⇒ 不产出。"""
+    from vulnclaw.core.idor_four_leg import evaluate_four_legs
+    url = str(finding.get("url", "") or "")
+    param = str(finding.get("parameter", "") or "")
+    legs_raw = finding.get("idor_legs")
+    if not isinstance(legs_raw, (list, tuple)) or not legs_raw or not url or not param:
+        return 0
+    try:
+        verdict = evaluate_four_legs(legs_raw)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[ChainRouter] cross_role 判据异常（记未证）: {exc}")
+        return 0
+    if not bool(getattr(verdict, "reportable", False)):
+        return 0
+    self._add_finding({
+        "url": url,
+        "parameter": param,
+        "type": "越权访问（跨角色四腿复测）",
+        "severity": "High",
+        "confidence": "high",
+        "evidence": str(finding.get("evidence") or "")[:500],
+        "source": "chain_router",
+        "chain_capability": "chain:cross_role_exec",
+    })
+    return 1

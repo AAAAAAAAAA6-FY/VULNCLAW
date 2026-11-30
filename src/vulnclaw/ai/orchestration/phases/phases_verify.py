@@ -2061,15 +2061,44 @@ async def _verify_all_findings(self):
         # 2026-… Fix-1: Must leave a trace for idle verification (historically here had a bare return,
         _tk_len = len(touched_keys) if touched_keys is not None else 0
         if skipped_stream_dupes:
-            logger.warning(
-                "⚠️ [StreamVerify] 收尾验证队列为空：%s 条待验证条目全被 touched 跳过"
-                "（touched=%s，跳过=%s）⇒ 收尾验证实际空转，交叉验证未执行",
-                original_total,
-                _tk_len,
-                skipped_stream_dupes,
-            )
+            # 2026-11-18: the old wording claimed "收尾验证实际空转，交叉验证未执行" — that was a
+            # false alarm. A touched key already ran through this very pipeline inside a stream
+            # batch, so skipping it here IS the completed cross-verification (measured on
+            # testaspnet 2026-11-18: funnel 流式已验 24 / 入库 24 while this line screamed
+            # "never cross-verified"). The only entries that genuinely never got one are those
+            # abandoned at the recheck bound, so count those apart instead of blaming the batch.
+            _gave_up = getattr(self, "_stream_gave_up_keys", None) or ()
+            _abandoned = 0
+            if _gave_up and callable(finding_key_fn):
+                _abandoned = sum(
+                    1 for v in self._pending_verify if finding_key_fn(v) in _gave_up
+                )
+            _verified_in_stream = max(0, int(skipped_stream_dupes) - int(_abandoned))
+            if _abandoned:
+                logger.warning(
+                    "⚠️ [StreamVerify] 收尾验证队列为空：%s 条待验证条目全被 touched 跳过"
+                    "（touched=%s，跳过=%s）⇒ 其中 %s 条在流式批次里已达重验上限被放弃"
+                    "（AI 持续降级 ⇒ 这些条目**确实**未交叉验证，AI 恢复后需重扫），"
+                    "其余 %s 条已在流式批次完成交叉验证",
+                    original_total,
+                    _tk_len,
+                    skipped_stream_dupes,
+                    _abandoned,
+                    _verified_in_stream,
+                )
+                self._funnel_bump("dropped", _abandoned, reason="stream_recheck_gave_up")
+            else:
+                logger.warning(
+                    "⚠️ [StreamVerify] 收尾验证队列为空：%s 条待验证条目全被 touched 跳过"
+                    "（touched=%s，跳过=%s）⇒ 这些条目已在流式批次内跑完同一套交叉验证流水线，"
+                    "收尾按 touched 去重不再重复验证（不是空转、不是覆盖缺口）",
+                    original_total,
+                    _tk_len,
+                    skipped_stream_dupes,
+                )
             # queued_for_verify -= N: The queue size is cumulative history, should not be callback as a negative number
-            self._funnel_bump("stream_verified", skipped_stream_dupes)
+            if _verified_in_stream:
+                self._funnel_bump("stream_verified", _verified_in_stream)
         return
     logger.warning(f"🧪[验证器] 开始交叉验证：{len(pending_snapshot)} 个疑似漏洞...")
     critical_high = []

@@ -182,12 +182,23 @@ class LocalFilter:
         self._stats["passed"] += 1
         return False, "需要分析"
 
-    def quick_rule_check(self, param: str, response: str, url: str = "") -> Optional[Dict]:
+    def quick_rule_check(self, param: str, response: str, url: str = "",
+                        payload: str = "") -> Optional[Dict]:
+        """快速规则检查 - 发现明显的漏洞迹象
+
+        不需要AI调用，直接返回结果；返回 None 表示未发现，Dict 表示发现明显漏洞。
+
+        2026-11-18 真实扫描（demo.testfire.net r1）暴露的断链：这里只说
+        「检测到XSS特征: <script>alert(1)</script>」，**不声明证据种类**，于是
+        evidence_rules 的 xss.echo_payload.v1（required_kinds=reflected_input+response_body）
+        永远判空（日志实锤：requires kinds [...] but finding provides []）⇒ 引擎明明看见了
+        原样回显，finding 仍被降级成 Info/待复核 ⇒ 真值漏报。
+        现在：response 里出现的注入串算 response_body；**当且仅当调用方给了 payload
+        且该 payload 原样出现在响应里**，才追加 reflected_input（没有 payload 就不许声明，
+        否则「页面自带 <script>」会被当成我们注入的反射）。
         """
-        快速规则检查 - 发现明显的漏洞迹象
-        不需要AI调用，直接返回结果
-        返回 None 表示未发现，返回 Dict 表示发现明显漏洞
-        """
+        _pl = str(payload or "").strip()
+        _echoed = bool(_pl) and _pl in response
         if not response:
             return None
 
@@ -214,7 +225,19 @@ class LocalFilter:
                 "type": "SQL注入",
                 "severity": "High",
                 "confidence": "高（规则检测）",
-                "evidence": f"检测到SQL错误: {evidence}",
+                # 2026-11-18：规则的判定面是 finding["evidence"]（bundled 规则文件里
+                # scope_fields=("evidence",) 优先于代码 seed）。而 _extract_evidence 会
+                # 在匹配点附近截断 —— 实测把 "You have an error in your SQL syntax"
+                # 截成 "You have an error " ⇒ sqli.db_error_leak.v1 判空。
+                # 这里把响应原文（前 600 字）写进 evidence，判据才读得到完整指纹。
+                "evidence": f"检测到SQL错误: {str(response or '')[:600]}",
+                # 报错型 SQLi 的硬证据就是「响应体里有数据库报错指纹」——声明出来，
+                # 让 sqli.db_error_leak.v1 能按 kinds 判定，而不是靠严重度猜。
+                # 片段用原文前 600 字（_extract_evidence 会截断到匹配点附近，
+                # 实测把 "You have an error in your SQL" 截成半句 ⇒ 规则判不出来）。
+                "response_snippet": str(response or "")[:600],
+                "evidence_kinds": ["db_error", "response_body"],
+                "payload": _pl,
                 "parameter": param,
                 "url": url,
                 "method": "error_based",
@@ -224,11 +247,18 @@ class LocalFilter:
         if self._xss_re.search(response):
             self._stats["direct_findings"] += 1
             evidence = self._extract_evidence(response, self._xss_re)
+            # 只有"注入串原样回显"才声明证据种类：规则的 required_kinds 是 **ANY-of**，
+            # 无条件塞 response_body 会让「页面自带的 <script>」也过 xss.echo_payload.v1
+            # ⇒ 那是拿假证据换召回，不能做。
+            _kinds = ["reflected_input", "response_body"] if _echoed else []
             return {
                 "type": "XSS跨站脚本",
                 "severity": "High",
                 "confidence": "高（规则检测）",
                 "evidence": f"检测到XSS特征: {evidence}",
+                "response_snippet": evidence if _echoed else "",
+                "evidence_kinds": _kinds,
+                "payload": _pl,
                 "parameter": param,
                 "url": url,
                 "method": "reflected",
