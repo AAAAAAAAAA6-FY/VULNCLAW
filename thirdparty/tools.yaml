@@ -33,6 +33,31 @@
 # ───────────────────────────────────────────────────────────────────────────
 
 tools:
+  # ---- 2026-11-26：promptfoo / gatus 数据面旁路运行参数（治目同日已声明；
+  # 缺此声明会触发 test_governed_tools_exist_in_some_runtime_manifest 报红）。
+  # promptfoo rc 契约实测（0.126.0）：0=全过，100=eval 运行成功但断言有失败
+  # （testFailCount 从 --output JSON 读，不靠 rc 区分）⇒ ok_returncodes: [0, 100]。----
+  promptfoo:
+    executable: promptfoo.bat
+    default_args: ""
+    timeout: 300
+    output_format: json
+    ok_returncodes: [0, 100]
+  gatus:
+    executable: gatus.exe
+    default_args: ""
+    timeout: 120
+    output_format: text
+  # ---- 2026-11-25：osv-scanner 运行参数（dependency_manifest 版本级判定外包接线）----
+  # rc=1 =「锁文件存在漏洞命中」而非工具失败：ok_returncodes 放宽（EHole 同型判据键）。
+  # 缺此声明会把每次「扫出漏洞」记成工具失败 ⇒ 健康治理连记 3 次 → 降级绕过 →
+  # 外包通道被静默架空（"接线了但永远跑不到"同型事故）。
+  osv-scanner:
+    executable: osv-scanner.exe
+    default_args: ""
+    timeout: 120
+    output_format: json
+    ok_returncodes: [0, 1]
   # 2026-10-24 新增（Burp 替代链）：治目已声明，此处补运行参数，
   # 否则 tests/test_tool_wiring_regressions.py::test_governed_tools_exist_in_some_runtime_manifest
   # 会报「治理目录声明但不在任何运行清单」——这是"声明≠接线"的机械拦截。
@@ -59,21 +84,14 @@ tools:
     output_file: false
   zap:
     executable: zap-cli.bat
-    # thirdparty/ZAP_2.17.0/zap.bat（ZAP 2.17.0）。headless 扫描：
-    #   zap.bat -cmd -quickurl <url> -quickout <file> -quickprogress
-    # 需先 zap.bat -daemon 起后台，再调 REST API；此处登记 CLI 形态。
-    #
-    # 2026-10-26 P2（体检报告复核）：`default_args: "-cmd"` 本身**不与**包装脚本重复
-    # —— thirdparty/zap-cli.bat 只是 `"%~dp0ZAP_2.17.0\zap.bat" %*` 的透传，
-    # `-cmd` 是 ZAP 自己的开关，必须由调用方给。故该字段保持不变。
-    # 真正的问题是**注释描述的形态与实际能力不符**：zap.bat 需要 `java`，
-    # 而本机实测 `./zap-cli.bat -cmd ...` 直接输出
-    #   'java' 不是内部或外部命令，也不是可运行的程序
-    # ⇒ 该工具在当前环境**不可用**（不是"已接线"）。这与 ysoserial 不同：
-    # 后者自带 Burp JRE 兜底，zap 没有。
-    # 期望：`tool_governance_audit.py --probe` 判 UNEXECUTABLE（2026-10-26 补的
-    # 中文标记正是为这条场景）。若将来装了 JRE 或改用 ZAP 自带 jre，
-    # 探针会自动转 EXECUTABLE —— 无需改本文件。
+    # thirdparty/ZAP_2.17.0/zap.bat（ZAP 2.17.0）。
+    # 2026-11-22 ✅ **已可用**：thirdparty/jre21（Temurin 21.0.13）落地后，
+    #   jre21/bin/java.exe -Xmx2g -jar ZAP_2.17.0/zap-2.17.0.jar -daemon -silent
+    #   -port 18080 -config api.disablekey=true -dir <home> ⇒
+    #   {"version":"2.17.0"}，MITM 代理（via_proxy=200）、core/action/sendRequest
+    #   重放原语（rtt 正常）、httpSessions 会话 token API 全部实测通过。
+    # 注意：zap-cli.bat 走 PATH 的 java ⇒ 会拿到 jre 26 ⇒ netty 崩溃；
+    #   **必须用 jre21 的 java.exe 显式启动**。
     default_args: "-cmd"
     timeout: 900
     output_format: text

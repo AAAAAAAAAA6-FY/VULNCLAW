@@ -81,7 +81,11 @@ services:
   worker:
     build: .
     restart: unless-stopped
-    mem_limit: 4g
+    # 内存配额按本机实测 16GB 总量重算：
+    #   redis 512m + master 2g + worker 2g x 2 = 6.5g 容器上限
+    #   预留 WSL2/dockerd 约 2g + Windows 本体 6-8g + 靶子容器 3-5 个(每套 0.5-1.5g)
+    #   原来 worker=4g x replicas=2 = 8g，合计上限 10.5g，会把 16GB 顶爆触发 swap/OOM
+    mem_limit: 2g
     cpus: "3.0"
     healthcheck:
       # 同 master：进程存活（精确匹配 `--worker` argv 令牌）+ Redis 可达，缺一即 unhealthy。

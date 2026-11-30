@@ -20,6 +20,8 @@ AI 驱动的自动化渗透测试平台（v103 · 基于 v100 限流感知编排
 - 编号（SP\*/A\*/C\*/D\*/E\*）索引：`python scripts/gen_code_index.py` → `docs/reports/CODE_INDEX.md`
 - 引擎去留盘点：`python scripts/engine_audit.py` → `docs/reports/engine_disposition_report.md`
 - 异步热路径体检：`python scripts/async_profile.py` → `docs/reports/async_hotpath_report.md`
+- **引擎×工具：判定权与出处规范**：[docs/ENGINE_TOOL_JUDGE_POLICY.md](docs/ENGINE_TOOL_JUDGE_POLICY.md)
+- **召回基线与验收口径**：[docs/GT_RECALL_BASELINE.md](docs/GT_RECALL_BASELINE.md)
 - **工作记录与文档存放约定**：[AGENTS.md](AGENTS.md)
 
 > **仅限对你拥有书面授权的目标进行测试**；使用者自担全部责任，与作者无关。
@@ -84,7 +86,7 @@ pentest_platform 是一个单机可运行的 Web 渗透测试平台，核心特�
 
 ```mermaid
 flowchart TD
-    CLI["scan.py（薄壳入口）"] --> ORCH["V100Orchestrator<br/>ai/v100/orchestrator.py"]
+    CLI["scan.py（薄壳入口）"] --> ORCH["V100Orchestrator<br/>ai/orchestration/orchestrator.py"]
 
     ORCH --> P1["phases_recon<br/>子域 / 存活 / 端口 / Nuclei / JS 深析"]
     P1 --> P2["phases_taskgen<br/>参数 × 引擎打分 + bundle 合并"]
@@ -110,7 +112,7 @@ flowchart TD
 scan.py (唯一顶层入口，薄壳 → src/vulnclaw/)
    │
    ▼
-src/vulnclaw/ai/v100/orchestrator.py   ← V100Orchestrator 编排器（阶段方法拆分至 phases/）
+src/vulnclaw/ai/orchestration/orchestrator.py   ← V100Orchestrator 编排器（阶段方法拆分至 phases/）
    ├── phases/phases_recon.py      侦察：子域/存活/端口/Nuclei/JS深析/FFUF/静态收集
    ├── phases/phases_taskgen.py    任务生成：参数×引擎打分 + bundle 合并
    ├── phases/phases_executor.py   执行：N-worker 并发 + 限流 + 引擎分派
@@ -389,7 +391,7 @@ vulnclaw mcp token                               # 远程接入时用的强随�
 > 需要让**云端** AI（不在本机）接入时，用 `vulnclaw mcp http`。默认只监听 `127.0.0.1`（外网连不进来，零风险）；
 > 只有显式监听非本机地址时才强制要求 token，否则拒绝启动。安全设计见文档。
 
-完整接入指南见 [docs/mcp_integration.md](docs/mcp_integration.md)。
+完整接入指南见 [MCP 集成（对外 AI 接口）](#mcp-集成对外-ai-接口)。
 从零上手见 [docs/quickstart.md](docs/quickstart.md)。
 
 ## Dashboard 访问

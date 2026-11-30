@@ -54,6 +54,11 @@ dependencies = [
     # 否则将来 aiohttp 换掉 yarl（或改用内置 URL 类型）时，import 该模块即崩。
     # 同型事故：PyJWT 未声明 ⇒ 弱密钥爆破能力静默关闭。
     "yarl>=1.17.0",
+    # 2026-11-24：jinja2 是**可选 import**（deepsec/poc_generator.py:145 try/except 降级有可见告警）——
+    # 但「可选依赖不入声明段」与 yarl 注释所记 PyJWT 事故同型（采纳审计分册二发现）。
+    # 声明进主依赖（repo 先例：portalocker/cryptography 同为静默降级可选项但已声明）；
+    # 未安装时降级路径保持不变，装了即用。采纳登记：docs/reports/ADOPTION_INV_INFRA.md Top5-5。
+    "jinja2>=3.1.6",
 ]
 
 [project.optional-dependencies]
@@ -105,6 +110,16 @@ full = [
     "fakeredis>=2.20.0",
     "uvicorn>=0.27.0",
     "PyJWT>=2.8.0",
+    # 2026-11-25 新增 sslyze（Top5 接线一，docs/reports/ADOPTION_WIRING_LIBS.md）：
+    #   TLS 弱套件「精确枚举」后端（nassl 5.4.0 同装）。未装时引擎回落关键词
+    #   分类路径（检测面不减但精度静默降级）——与 PyJWT 同型：不装=精度静默损失。
+    #   回归锁：tests/test_engines_offline_oracle.py::TestTlsSecuritySslyze。
+    "sslyze==6.3.1",
+    # 2026-11-25 新增 stix2（审计分册二 Top5-1，SIEM 导出接线）：
+    #   STIX 2.1 bundle 导出后端（core/siem_export.py export_stix，CLI --format stix）。
+    #   未装时 stix 格式抛可观测 RuntimeError——与 PyJWT/sslyze 同型：不装=导出面损失。
+    #   回归锁：tests/test_siem_export.py::test_stix_*。
+    "stix2==3.0.2",
 ]
 # 隐身渲染后端：scrapling[fetchers] 提供 AsyncStealthySession（基于 patchright 的
 # 指纹伪造/反爬 fetch）。仅用于 core/render_session.py 的 fetch() 取 HTML 路径；

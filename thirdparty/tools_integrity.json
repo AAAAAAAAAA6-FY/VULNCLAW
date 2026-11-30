@@ -6,6 +6,20 @@
     "SHA-256"
   ],
   "tools": {
+    "EHole": {
+      "executable": "EHole.exe",
+      "sha256": "7ad2bed1f4ac3d6ede4ae7f091ebbb1c3af7880a9a90dc3b5d40aa56ef2756b8",
+      "size": 10386432,
+      "source": "thirdparty",
+      "path": "Ehole/EHole.exe"
+    },
+    "anew": {
+      "executable": "anew.exe",
+      "sha256": "5b94d82043e2263b719f249a3e19f6af3653292d98798b01a6938af132fe6b96",
+      "size": 2054656,
+      "source": "thirdparty",
+      "path": "anew.exe"
+    },
     "arjun": {
       "executable": "arjun.exe",
       "sha256": "430e4f0e31e7873e12caffa92449d0a8c536b62238cb193883779418fa1cdd6c",
@@ -13,10 +27,17 @@
       "source": "thirdparty",
       "path": "arjun/arjun.exe"
     },
+    "cdncheck": {
+      "executable": "cdncheck.exe",
+      "sha256": "75fa3bc6d9e413735eddbf9a78417702b1efdaa95a099fafcf7a1f8029751629",
+      "size": 24360448,
+      "source": "thirdparty",
+      "path": "cdncheck.exe"
+    },
     "dalfox": {
       "executable": "dalfox.exe",
-      "sha256": "abd82854da79fdc0c669a53f2f5ad14cc51fc43837108236fba1a7d4a96c96aa",
-      "size": 25506304,
+      "sha256": "9f95d11da63594f4ed4ce45b8008574ac8dd805a7eb143c05ad10ea9c517b072",
+      "size": 20329984,
       "source": "thirdparty",
       "path": "dalfox.exe"
     },
@@ -26,6 +47,13 @@
       "size": 10211328,
       "source": "thirdparty",
       "path": "ffuf.exe"
+    },
+    "fscan": {
+      "executable": "fscan.exe",
+      "sha256": "34973a25a3d67077fccd687a46bf6ad737ecac7ea6133a5993915901f193114a",
+      "size": 8785920,
+      "source": "thirdparty",
+      "path": "fscan.exe"
     },
     "gau": {
       "executable": "gau.exe",
@@ -43,8 +71,8 @@
     },
     "httpx": {
       "executable": "httpx.exe",
-      "sha256": "8e6d1df4df12a2cd3a1a74e658a251963b6e191b6b24a047d565fe92947debb2",
-      "size": 38114816,
+      "sha256": "95129b2771ad64e675a436279bdfb72cbf00000ebab482f045d021fffff6fbeb",
+      "size": 54327808,
       "source": "thirdparty",
       "path": "httpx.exe"
     },
@@ -57,15 +85,15 @@
     },
     "katana": {
       "executable": "katana.exe",
-      "sha256": "e281be66d81eb4f86c01918955279bb8f55ae79f23bb8a01fd8a038b8e4a4801",
-      "size": 49131008,
+      "sha256": "e3be8ccbddb7c3b5afb63ef7e8b926c8ffa18b992babff9f9f3d45d74f510f89",
+      "size": 50167296,
       "source": "thirdparty",
       "path": "katana.exe"
     },
     "naabu": {
       "executable": "naabu.exe",
-      "sha256": "5a9648c3b0b50bae50b276716fc2f76f30c0bf979329f0c82ae19e20cc696d3c",
-      "size": 28837376,
+      "sha256": "5febb30edd48515585e31780438eb497175192c2d2d0696f1315d80de8cca81e",
+      "size": 34121728,
       "source": "thirdparty",
       "path": "naabu.exe"
     },
@@ -83,12 +111,40 @@
       "source": "thirdparty",
       "path": "nuclei.exe"
     },
+    "osv-scanner": {
+      "executable": "osv-scanner.exe",
+      "sha256": "7121dcf420aefbbf89a7f0050c4d3094e079ff93afd334dfc96f16b02ec85800",
+      "size": 59462656,
+      "source": "thirdparty",
+      "path": "osv-scanner/osv-scanner.exe"
+    },
+    "rad": {
+      "executable": "rad.exe",
+      "sha256": "4793f505bf74bbcb8293bc31ac76573e02c2790f82681d644f402f35d80b1bc5",
+      "size": 21945856,
+      "source": "thirdparty",
+      "path": "rad.exe"
+    },
+    "rustscan": {
+      "executable": "rustscan.exe",
+      "sha256": "273a1d95b66f9f4dd8a36669a7834c3648fd9871b75071249cb5b080a15050df",
+      "size": 4364288,
+      "source": "thirdparty",
+      "path": "rustscan.exe"
+    },
     "subfinder": {
       "executable": "subfinder.exe",
       "sha256": "90ad4f7d81d5c43eb40c4cec13db9faabcc6f41c1df7f3162da422de4fc05477",
       "size": 30048256,
       "source": "thirdparty",
       "path": "subfinder.exe"
+    },
+    "unfurl": {
+      "executable": "unfurl.exe",
+      "sha256": "bd0afbe0f129c4320d43b8fadd656d7409b2c5f0141a8a393050da9f04101802",
+      "size": 6832128,
+      "source": "thirdparty",
+      "path": "unfurl.exe"
     },
     "waybackurls": {
       "executable": "waybackurls.exe",

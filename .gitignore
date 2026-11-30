@@ -211,6 +211,14 @@ viz/
 # core/sandbox.py 的沙箱工作目录（工具产物，2026-10-26；与 .archify 同类）
 vulnclaw_sandbox/
 
+# nuclei/uncover **绕过 scan_main/tool_registry 直接调用**时落在仓库根的配置与缓存
+# （工具产物，2026-11-22；主链路已把 HOME/NUCLEI_CONFIG_DIR 钉到 _runtime_cache/tools）
+# ⚠️ 规则行不带行尾注释（gitignore 只把整行 # 开头当注释）。
+/.nuclei-cache/
+/.nuclei-config/
+/.uncover-config/
+/nuclei/
+
 # ============ 机器状态快照：不入库（2026-10-09，缺陷 J 的收尾决定） ============
 # 这三份是"某台机器某一刻"的快照，**与仓库内容无关**，因此无法用仓库守卫钉住：
 #   • engine_disposition_report.md —— L3 写 wall-clock（实测两次运行差 17s），
@@ -250,3 +258,25 @@ sqlmaphistory*/
 sqlmapbl*/
 
 nul
+# pip 泄漏临时目录（TEMP 被指到仓库根时产生，2026-11-25 清理后防复发）
+pip-build-env-*/
+pip-build-tracker-*/
+pip-metadata-*/
+pip-modern-metadata-*/
+pip-unpack-*/
+# 评估/模糊框架缓存
+.hypothesis/
+.schemathesis/
+.lark_cache_*.tmp
+
+# ============ thirdparty 工具产物目录（本机安装的工具本体，不入库）============
+thirdparty/jre/
+thirdparty/jre21/
+thirdparty/kics/
+thirdparty/nuclei-templates-official/
+thirdparty/osv-scanner/
+thirdparty/promptfoo/
+thirdparty/retirejs/
+thirdparty/wordlists/
+thirdparty/ysoserial_net/
+

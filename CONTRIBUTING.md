@@ -173,7 +173,7 @@ pytest --cov -q          # 覆盖率报告
 |---|---|---|
 | `engines/` | 单点检测逻辑（规则层） | 调 LLM、依赖 orchestrator、跨引擎互相 import |
 | `modules/` | 侦察/采集/外部工具封装 | import `ai.v100`（反向依赖） |
-| `ai/v100/` | 编排、任务调度、AI 验证 | 直接 import modules 内部私有函数（走 `modules/__init__.py` 门面） |
+| `ai/orchestration/` | 编排、任务调度、AI 验证 | 直接 import modules 内部私有函数（走 `modules/__init__.py` 门面） |
 | `core/` | 框架设施（日志/持久化/会话） | 包含任何目标特定业务逻辑 |
 | `phases/` | orchestrator 阶段实现 | 新增方法必须加进该模块 `__all__`（`bind_phase_methods` 依赖它绑定） |
 
