@@ -50,27 +50,18 @@ __all__ = [
 ]
 
 # ---------------------------------------------------------------
-# 可调常数（唯一"外部依赖"；改这里 = 改估算口径）
+# Tunable constants (the only 'external dependency'; changing here = changing the estimation scope)
 # ---------------------------------------------------------------
-#: 单请求经验 RTT（毫秒）。本地/常规 Web 目标实测中位数约 0.3s；
-#: 真实目标请用 ``per_request_latency_ms`` 显式覆盖（如容量探测测得的 RT）。
 DEFAULT_REQUEST_LATENCY_MS: float = 300.0
-#: 1 个"成本单位" = 100 请求
 COST_UNIT_REQUESTS: float = 100.0
-#: 1 个"成本单位" = 200 KB 报告产物
 COST_UNIT_BYTES: float = 200_000.0
-#: 未显式给出 payload 深度时的默认条数
 DEFAULT_PAYLOAD_COUNT: int = 10
-#: OOB 轮询默认间隔（秒）——与 ``core/oob_channel.wait_for_interaction`` 的默认
-#: ``interval=1.5`` 对齐，改动此处需同步该处。
 DEFAULT_OOB_POLL_INTERVAL_S: float = 1.5
-#: 报告渲染固定开销（字节 / 秒）
 _REPORT_FIXED_BYTES: int = 8_192
 _REPORT_FIXED_SECONDS: float = 0.5
 
 
 # ---------------------------------------------------------------
-# 引擎请求代价表
 # ---------------------------------------------------------------
 @dataclass(frozen=True)
 class EngineCostProfile:
@@ -87,14 +78,11 @@ class EngineCostProfile:
     payload_depth_hint: int
 
 
-#: 兜底画像：未登记引擎（自定义/第三方引擎）按"1 请求/payload + 2 基线"计。
 DEFAULT_ENGINE_COST = EngineCostProfile(
     requests_per_payload=1.0, baseline_requests=2, payload_depth_hint=10
 )
 
-#: 引擎 → 请求代价画像（键与 ``vulnclaw.engines.ENGINE_REGISTRY`` 的 name 对齐）。
 ENGINE_COST_PROFILES: Dict[str, EngineCostProfile] = {
-    # ---- 注入 / 模糊测试（核心）----
     "sqli": EngineCostProfile(1.5, 2, 12),
     "xss": EngineCostProfile(1.0, 1, 12),
     "cmdi": EngineCostProfile(1.5, 2, 10),
@@ -114,7 +102,6 @@ ENGINE_COST_PROFILES: Dict[str, EngineCostProfile] = {
     "http2_ws": EngineCostProfile(2.0, 3, 6),
     "parsing_shadow": EngineCostProfile(2.0, 2, 8),
     "llm_injection": EngineCostProfile(1.0, 2, 8),
-    # ---- 反序列化 / 框架 RCE（多为单发探测器）----
     "deserialization": EngineCostProfile(1.0, 2, 10),
     "dotnet_deserialization": EngineCostProfile(1.0, 2, 8),
     "view_state": EngineCostProfile(1.0, 2, 6),
@@ -124,17 +111,14 @@ ENGINE_COST_PROFILES: Dict[str, EngineCostProfile] = {
     "spring4shell": EngineCostProfile(1.0, 2, 6),
     "shiro_rememberme": EngineCostProfile(1.0, 2, 6),
     "spring_cloud_gateway": EngineCostProfile(1.0, 2, 6),
-    # ---- 带外回连（盲打：等待成本远大于请求成本）----
     "ssrf": EngineCostProfile(2.0, 3, 10),
     "xxe": EngineCostProfile(2.0, 2, 8),
-    # ---- 上传 / 重定向 / 缓存 ----
     "file_upload": EngineCostProfile(1.5, 3, 6),
     "open_redirect": EngineCostProfile(1.0, 1, 8),
     "cors": EngineCostProfile(1.0, 2, 6),
     "host_header": EngineCostProfile(1.0, 2, 6),
     "web_cache_deception": EngineCostProfile(2.0, 2, 6),
     "cache_poison": EngineCostProfile(2.0, 3, 6),
-    # ---- 暴露面（多为单路径单请求，极便宜）----
     "security_headers": EngineCostProfile(1.0, 1, 1),
     "info_leak": EngineCostProfile(1.0, 1, 8),
     "backup_file_leak": EngineCostProfile(1.0, 1, 20),
@@ -147,12 +131,13 @@ ENGINE_COST_PROFILES: Dict[str, EngineCostProfile] = {
     "nacos_exposure": EngineCostProfile(1.0, 1, 6),
     "solr_exposure": EngineCostProfile(1.0, 1, 6),
     "container_platform_exposure": EngineCostProfile(1.0, 1, 6),
-    "cloud_container_exposure": EngineCostProfile(1.0, 1, 6),
+    # 2026-11-19：探针结构化为 ≤11 次（6 容器面 + dashboard + metrics + AWS/GCP/Azure 元数据），
+    # 旧值 6 会低估请求量 ⇒ 预算/成本估算偏乐观。
+    "cloud_container_exposure": EngineCostProfile(1.0, 1, 11),
     "container_security": EngineCostProfile(1.0, 1, 5),
     "verb_tampering": EngineCostProfile(1.0, 5, 1),
     "dns_security": EngineCostProfile(1.0, 2, 4),
     "tls_security": EngineCostProfile(1.0, 2, 4),
-    # ---- API / 组件 ----
     "api_security": EngineCostProfile(1.0, 2, 10),
     "api_version": EngineCostProfile(1.0, 2, 6),
     "api_version_diff": EngineCostProfile(2.0, 4, 6),
@@ -163,7 +148,6 @@ ENGINE_COST_PROFILES: Dict[str, EngineCostProfile] = {
     "graphql_introspection": EngineCostProfile(1.0, 2, 2),
     "js_library_cve": EngineCostProfile(1.0, 2, 5),
     "backend_component_cve": EngineCostProfile(1.0, 2, 5),
-    # ---- 认证 / 会话（多身份差分，请求成对）----
     "idor": EngineCostProfile(1.0, 2, 10),
     "idor_dual_session": EngineCostProfile(2.0, 3, 10),
     "jwt": EngineCostProfile(1.0, 2, 8),
@@ -174,11 +158,9 @@ ENGINE_COST_PROFILES: Dict[str, EngineCostProfile] = {
     "password_reset": EngineCostProfile(1.0, 2, 6),
     "csrf": EngineCostProfile(1.0, 2, 6),
     "rate_limit": EngineCostProfile(1.5, 3, 10),
-    # ---- 业务逻辑（需状态机 / 并发复现，代价最高）----
     "business_logic": EngineCostProfile(2.0, 3, 8),
     "race_condition": EngineCostProfile(3.0, 4, 6),
     "state_chain": EngineCostProfile(2.0, 3, 6),
-    # ---- 实验性深挖 ----
     "deep_chimera": EngineCostProfile(3.0, 5, 8),
     "symbolic_logic": EngineCostProfile(1.5, 2, 6),
 }
@@ -190,7 +172,6 @@ def engine_cost_profile(engine_name: str) -> EngineCostProfile:
 
 
 # ---------------------------------------------------------------
-# 通用返回结构
 # ---------------------------------------------------------------
 @dataclass(frozen=True)
 class CostEstimate:
@@ -218,7 +199,6 @@ class CostEstimate:
 
 
 # ---------------------------------------------------------------
-# 估算函数
 # ---------------------------------------------------------------
 def estimate_request_cost(
     engine_name: str,
@@ -333,7 +313,6 @@ def estimate_oob_polling_cost(
     )
 
 
-#: 报告详细度 → (每条 finding 字节数, 每条 finding 渲染秒数)
 _REPORT_DETAIL_COST: Dict[str, Tuple[int, float]] = {
     "full": (4_200, 0.020),
     "summary": (900, 0.008),
@@ -371,9 +350,9 @@ def estimate_report_cost(finding_count: int, detail: str = "full") -> CostEstima
 
 
 # ---------------------------------------------------------------
-# 风险收益
+# Risk and return
 # ---------------------------------------------------------------
-#: 严重度 → 风险权重（0~10 量纲）
+# Severity → Risk weight (0~10 dimension)
 SEVERITY_WEIGHTS: Dict[str, float] = {
     "critical": 10.0,
     "high": 7.0,
@@ -383,7 +362,6 @@ SEVERITY_WEIGHTS: Dict[str, float] = {
     "unknown": 1.0,
 }
 
-#: 暴露面 → 可达性系数（0~1）
 EXPOSURE_FACTORS: Dict[str, float] = {
     "internet": 1.0,
     "external": 1.0,
@@ -397,7 +375,6 @@ EXPOSURE_FACTORS: Dict[str, float] = {
     "unknown": 0.5,
 }
 
-#: 置信度 → 系数（0~1）
 CONFIDENCE_FACTORS: Dict[str, float] = {
     "certain": 1.0,
     "confirmed": 1.0,
@@ -435,12 +412,11 @@ def risk_benefit_ratio(
 
 
 # ---------------------------------------------------------------
-# 内部工具（同样是纯函数）
 # ---------------------------------------------------------------
 def _lookup_factor(value: Any, table: Mapping[str, float], label: str) -> float:
     if value is None:
         return table["unknown"]
-    if isinstance(value, bool):  # bool 是 int 子类，显式拒绝避免 True→1.0 的歧义
+    if isinstance(value, bool):
         raise TypeError(f"{label} 不接受布尔值")
     if isinstance(value, (int, float)):
         return float(value)

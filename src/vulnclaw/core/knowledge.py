@@ -61,12 +61,7 @@ def format_knowledge_for_prompt(tech_stack: List[str]) -> str:
 
 
 # ==================================================================
-# P6-1: Skills 知识包（程序性知识，对标 strix skills）
 # ==================================================================
-# 与 A3.3 模式库互补：模式库回答「这个框架有什么已知弱点」（静态事实清单），
-# skills 回答「这类目标该怎么打」（可执行测试套路）。按上下文触发注入 Agent
-# prompt，并给出推荐引擎，作为 Tier-1 确定性引擎广覆盖的靶向指引。
-# 每个 skill：id -> {name, category, triggers{tech,param,vuln,role}, tools, body}
 SKILLS: Dict[str, Dict] = {
     "sqli_error_based": {
         "name": "报错型 SQL 注入",
@@ -79,7 +74,6 @@ SKILLS: Dict[str, Dict] = {
                  "3) 回显位 UNION SELECT null,null…；4) 报错函数 extractvalue/updatexml/"
                  "floor(rand(0)*2)（MySQL）、CAST((SELECT..) AS int)（MSSQL）、utl_inaddr（Oracle）；"
                  "5) 指纹 version()/@@version。禁 UPDATE/DELETE/DROP 等破坏性语句。"),
-        # SP6: payload 桥种子——exploit_chain 可直接引用（三腿沉淀·静态定义腿）
         "payloads": ["' OR 1=1 -- -", "' AND 1=1 -- -", "\" OR 1=1 -- -",
                      "1' AND '1'='1", "1' UNION SELECT NULL,2,3 -- -"],
     },
@@ -328,11 +322,7 @@ __all__ = [
 
 
 # ==================================================================
-# SP6: skill payload × exploit_chain 三腿沉淀闭环
 # ==================================================================
-# 静态定义腿（SKILLS[].payloads）+ 生成腿沉降台账（技能化 AI 新漏洞/验证
-# 成功 payload，写 _runtime_cache/metrics/skill_payloads.json 跨扫描持久）。
-# exploit_chain 通过 skill_payloads() 引用，命中后 register_payload() 反向闭环。
 
 _PAYLOAD_LEDGER = None
 
@@ -362,7 +352,7 @@ def skill_payloads(skill_id: str) -> List[str]:
             for pl in (data.get(skill_id) or []):
                 if pl not in out:
                     out.append(pl)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
         audit_suppressed()
     return out
 
@@ -384,7 +374,7 @@ def register_payload(skill_id: str, payload: str) -> bool:
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(data, fh, ensure_ascii=False, indent=1)
         return True
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
         audit_suppressed()
         return False
 
@@ -395,5 +385,5 @@ def reset_payload_ledger() -> None:
         path = _payload_ledger_path()
         if os.path.exists(path):
             os.remove(path)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
         audit_suppressed()

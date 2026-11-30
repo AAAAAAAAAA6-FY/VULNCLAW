@@ -5,7 +5,6 @@
 # Licensed under GNU Affero General Public License v3.0 or later.
 
 # ============================================================
-# modules/asset_surface.py —— B4 资产面枚举端（道3）
 # ============================================================
 """B4 资产面枚举：在既有侦察之下补齐"资产覆盖面"。
 
@@ -36,21 +35,17 @@ from vulnclaw.core.settings import settings
 __all__ = ["enumerate_asset_surface"]
 
 # ------------------------------------------------------------
-# 常量
 # ------------------------------------------------------------
-# 移动端常见前缀子域（与既有 recon 的 API_SUBDOMAINS 互补，偏"移动资产"语义）
 MOBILE_SUBDOMAIN_PREFIXES = (
     "m", "mobile", "app", "apps", "wap", "3g", "mapi", "mobile-api",
     "api-mobile", "apk", "dl", "download", "store", "h5", "mini", "i",
 )
 
-# 常见二级后缀（用于从子域反推主域；与 net_engines.MULTI_LEVEL_SUFFIXES 一致预防漂移）
 MULTI_LEVEL_SUFFIXES = {
     "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "com.hk",
     "co.uk", "org.uk", "com.tw", "co.jp", "com.au", "co.kr", "com.br",
 }
 
-# CI / 开发者设施探测路径（命中任一即记录，并入 crawled_endpoints 提示）
 DEV_FACILITY_PATHS = (
     ".git/config", ".git/HEAD", ".svn/entries", ".hg/store",
     ".gitlab-ci.yml", ".travis.yml", ".circleci/config.yml",
@@ -59,14 +54,12 @@ DEV_FACILITY_PATHS = (
     ".env", ".npmrc", ".pypirc", "docker-compose.yml",
 )
 
-# 调试口探测路径（命中即记录为 dev_facilities.debug，提示信息泄露）
 DEBUG_PATHS = (
     "actuator", "actuator/env", "swagger-ui.html", "swagger/index.html",
     "api-docs", "v2/api-docs", "v3/api-docs", "openapi.json",
     "graphiql", "debug", "druid/index.html", "nacos",
 )
 
-# 供应链前端：常见第三方 CDN 域名（命中即只记录，不扫描该外域）
 SCM_CDN_MARKERS = (
     "unpkg.com", "jsdelivr.net", "cdnjs.cloudflare.com", "cdn.jsdelivr.net",
     "cloudflare.com", "aliyuncs.com", "alicdn.com",
@@ -74,7 +67,6 @@ SCM_CDN_MARKERS = (
     "amazonaws.com", "azureedge.net", "akamaihd.net", "azurefd.net",
 )
 
-# 供应链前端：感兴趣的 JS 库（命中即记录库名+版本线索）
 SCM_LIB_MARKERS = {
     "react": "React", "vue": "Vue", "angular": "Angular", "jquery": "jQuery",
     "axios": "axios", "lodash": "Lodash", "underscore": "Underscore",
@@ -84,14 +76,12 @@ SCM_LIB_MARKERS = {
     "nuxt": "Nuxt.js", "gatsby": "Gatsby", "svelte": "Svelte",
 }
 
-# 云存储桶候选名派生规则：由主域 brand 生成
 BUCKET_NAME_PATTERNS = (
     "{brand}", "{brand}-assets", "{brand}-static", "{brand}-backup",
     "{brand}-backups", "{brand}-uploads", "{brand}-media", "{brand}-files",
     "{brand}-data", "{brand}-bucket", "{brand}-public", "{brand}-test",
     "{brand}-dev", "{brand}-logs", "{brand}-images", "{brand}s",
 )
-# 云存储厂商探测端点（provider 名 -> (URL 模板, 不存在指纹)）
 BUCKET_PROVIDERS = {
     "aws-s3": (
         "https://{bucket}.s3.amazonaws.com/",
@@ -119,12 +109,10 @@ BUCKET_PROVIDERS = {
     ),
 }
 
-# 内网 TLD（与 recon._is_internal_domain 同步判级）
 _INTERNAL_TLDS = (".local", ".localhost", ".internal", ".corp", ".lan", ".intranet")
 
 
 # ------------------------------------------------------------
-# 工具函数
 # ------------------------------------------------------------
 def _is_internal_host(host: str) -> bool:
     """主机为内网/IP/伪 TLD -> True（外部数据源短路用）。"""
@@ -157,7 +145,6 @@ def _base_domain(domain: str) -> str:
     if len(parts) <= 2:
         return host
     tail = ".".join(parts[-2:])
-    # 二级后缀（com.cn / co.uk 等）下的主域应取三段（example.com.cn）
     if tail in MULTI_LEVEL_SUFFIXES and len(parts) >= 3:
         return ".".join(parts[-3:])
     return tail
@@ -189,7 +176,6 @@ def _norm_url_candidate(host: str) -> str:
 
 
 # ------------------------------------------------------------
-# 各子枚举器（全部独立 try/except，绝不冒泡）
 # ------------------------------------------------------------
 async def _enum_mobile_hosts(target: str, domain: str, budget_left: float) -> dict:
     """面3-移动端：常见移动前缀子域存活探测 + 页面 .apk 下载链接识别。"""
@@ -199,7 +185,7 @@ async def _enum_mobile_hosts(target: str, domain: str, budget_left: float) -> di
         if not base or _is_internal_host(base):
             return out
         from vulnclaw.core.utils import async_get
-        # 1) 前缀子域存活探测（限并发，单个 6s 超时）
+        # 1) Prefix subdomain survival detection (limited to concurrent, single 6s timeout)
         candidates = [f"{p}.{base}" for p in MOBILE_SUBDOMAIN_PREFIXES]
         sem = asyncio.Semaphore(6)
         started = asyncio.get_running_loop().time()
@@ -219,7 +205,7 @@ async def _enum_mobile_hosts(target: str, domain: str, budget_left: float) -> di
                         out["hosts"].append(host)
                         out["alive_urls"].append(u)
                 except asyncio.TimeoutError:
-                    pass  # 单主机超时：降级跳过
+                    pass  # Single host timeout: Degrade and skip
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -227,7 +213,6 @@ async def _enum_mobile_hosts(target: str, domain: str, budget_left: float) -> di
         if out["hosts"]:
             logger.info(f"      [B4-移动端] 存活移动子域: {len(out['hosts'])}")
 
-        # 2) 目标页面的 .apk / 应用商店链接（仅信息收集，不抓包下载）
         from vulnclaw.core.utils import async_get as _ag
         try:
             resp = await asyncio.wait_for(_ag(target, timeout=8), timeout=6)
@@ -278,7 +263,6 @@ async def _enum_api_docs(target: str, base: str, budget_left: float) -> dict:
                     body = resp[1] if isinstance(resp, (tuple, list)) else ""
                     if status != 200:
                         return
-                    # 区分真命中（swagger JSON / 内省关键词）与软404
                     hit = False
                     for kw in ("swagger", "openapi", "__schema", "graphql"):
                         if kw in body[:4000].lower():
@@ -464,11 +448,9 @@ async def _enum_supply_chain(target: str, brief: dict, budget_left: float) -> di
         except Exception:  # noqa: BLE001
             pass
         body = got or ""
-        # 补充来自 JS 端点清单的脚本 URL（不重复抓取，仅解析域名）
         for u in (brief.get("js_endpoints") or [])[:200]:
             if isinstance(u, str) and "://" in u:
                 body += "\n" + u
-        # 1) 第三方 CDN 域名引用
         for m in re.findall(r'https?://([a-z0-9.\-]+\.(?:com|net|io|dev|org))[^"\'\s]*',
                             body, re.I):
             d = m.lower()
@@ -478,7 +460,6 @@ async def _enum_supply_chain(target: str, brief: dict, budget_left: float) -> di
                 host = urlparse("https://" + d).netloc or d
                 if host not in out["cdn_domains"]:
                     out["cdn_domains"].append(host)
-        # 2) JS 库名 + 版本线索
         for m in re.finditer(
             r'(["\']?)(react|vue|angular|jquery|axios|lodash|echarts|bootstrap|'
             r'moment|dayjs|element-ui|antd|d3|webpack|vite|next|nuxt|svelte)'
@@ -491,7 +472,6 @@ async def _enum_supply_chain(target: str, brief: dict, budget_left: float) -> di
             item = f"{label}@{ver}" if ver else label
             if item not in out["libraries"]:
                 out["libraries"].append(item)
-        # 去重保持稳定
         out["cdn_domains"] = list(dict.fromkeys(out["cdn_domains"]))
         out["libraries"] = list(dict.fromkeys(out["libraries"]))
         if out["cdn_domains"] or out["libraries"]:
@@ -507,10 +487,6 @@ async def _enum_supply_chain(target: str, brief: dict, budget_left: float) -> di
 async def _enum_public_repos(domain: str, budget_left: float) -> dict:
     """面7-公开仓库线索：GitHub 搜索（org/repo/用户），无 token 静默降级。"""
     out = {"repos": []}
-    # 2026-10-03 接线 `asset_surface_repos`（此前是**纯死配置**：`ASSET_SURFACE_REPOS=false`
-    # 拦不住任何东西）。它是"是否允许把目标域名送进 GitHub 搜索"的**合规/隐私闸门**
-    # （HackerOne 等平台对第三方 OSINT 外传有明确限制），之前只有 `osint_disable` 总闸。
-    # 默认 True ⇒ 零行为变化，只是把开关真正接上。
     if settings.osint_disable or not settings.asset_surface_repos or _is_internal_host(domain or ""):
         return out
     base = _strip_www(domain or "")
@@ -571,14 +547,13 @@ def _github_search(queries: list) -> list:
 
 
 # ------------------------------------------------------------
-# 主入口
 # ------------------------------------------------------------
 async def enumerate_asset_surface(
     target: str,
     domain: str = "",
     brief: dict | None = None,
     budget_s: int = 0,
-    session=None,  # noqa: ARG001 —— 保留签名兼容，内部使用独立连接
+    session=None,  # noqa: ARG001 —— Retain signature compatibility, use independent connections internally
 ) -> dict:
     """B4 资产面枚举主入口（6 面并发，总预算硬超时，fail-open）。
 
@@ -606,10 +581,9 @@ async def enumerate_asset_surface(
         left = max(2.0, budget - (asyncio.get_running_loop().time() - started))
         try:
             return await asyncio.wait_for(coro, timeout=left)
-        except (asyncio.TimeoutError, Exception):  # noqa: BLE001 —— 超时即降级该面
+        except (asyncio.TimeoutError, Exception):  # noqa: BLE001 - Timeout degrades the aspect
             return {}
 
-    # 6 面并发（各自内部又用 semaphore 控制请求并发）
     results = await asyncio.gather(
         _budget_wrap(_enum_mobile_hosts(target, base, budget)),
         _budget_wrap(_enum_api_docs(target, base, budget)),
@@ -622,15 +596,14 @@ async def enumerate_asset_surface(
     mobile, api_docs, cloud, dev, scm, repos = (
         r if isinstance(r, dict) else {} for r in results
     )
-    # 子枚举器超时/异常降级时可能返回 {}，统一补齐默认键，避免下游 None 相加
+    # On timeout or exception, sub enumerator may return {}, fill in default keys to avoid None addition downstream
     dev = {k: (dev.get(k) or []) for k in ("git", "ci", "debug", "env")}
 
-    # 计算授权范围内可并入目标池的新 URL（越界仅线索）
     extra_scan_urls: list = []
     try:
         from vulnclaw.core.http_client import url_in_scope
     except Exception:  # noqa: BLE001
-        url_in_scope = lambda u, *a, **k: True  # noqa: E731 —— 缺库放行
+        url_in_scope = lambda u, *a, **k: True  # noqa: E731 - Allow missing library
     _seen = set()
     for u in mobile.get("alive_urls") or []:
         if u and u not in _seen and url_in_scope(u):
@@ -664,7 +637,6 @@ async def enumerate_asset_surface(
         "cloud": cloud or {"buckets": [], "public_buckets": []},
         "dev_facilities": dev or {"git": [], "ci": [], "debug": [], "env": []},
         "public_repos": repos or {"repos": []},
-        # 授权范围内、可并入扫描目标池的新 URL
         "extra_scan_urls": extra_scan_urls,
         "lines": {
             "crawled_endpoints": [

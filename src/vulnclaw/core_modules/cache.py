@@ -4,7 +4,6 @@
 # This file is part of VULNCLAW / pentest_platform.
 # Licensed under GNU Affero General Public License v3.0 or later.
 
-# core_modules/cache.py（R3 迁移自 core/cache.py）
 import json
 import sqlite3
 import threading
@@ -69,7 +68,7 @@ class FileCache(CacheBackend):
                 data = json.loads(path.read_text(encoding="utf-8"))
                 if data.get("expire", 0) > time.time():
                     return data.get("value")
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process;
                 audit_suppressed()
         return None
 
@@ -108,7 +107,7 @@ class SQLiteCache(CacheBackend):
 
     def __init__(self, name="default", db_path=None, ttl=settings.cache_sqlite_default_ttl):
         if getattr(self, "_path", None):
-            return  # 单例已初始化
+            return
         if db_path is None:
             db_path = str(Path(PROJECT_CACHE_DIR) / "cache" / f"{name}.db")
         self._path = db_path
@@ -138,12 +137,11 @@ class SQLiteCache(CacheBackend):
                 return default
             value, expire = row
             if expire < now:
-                # 只判 miss、不删行：删除会销毁 get_raw 的增量重试数据源（见类 docstring）
                 self._misses += 1
                 return default
             self._hits += 1
             return json.loads(value)
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"[Cache] SQLite get 失败: {e}")
             return default
 
@@ -155,7 +153,7 @@ class SQLiteCache(CacheBackend):
                     "SELECT value FROM kv WHERE key=?", (key,)
                 ).fetchone()
             return json.loads(row[0]) if row else None
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
 
     def set(self, key: str, value: Any, ttl: Optional[int] = None):
@@ -167,7 +165,7 @@ class SQLiteCache(CacheBackend):
                     (key, data, time.time() + (ttl or self._ttl), time.time()),
                 )
                 self._conn.commit()
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"[Cache] SQLite set 失败: {e}")
 
     def delete(self, key: str):
@@ -175,7 +173,7 @@ class SQLiteCache(CacheBackend):
             with self._lock:
                 self._conn.execute("DELETE FROM kv WHERE key=?", (key,))
                 self._conn.commit()
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             audit_suppressed()
 
     def stats(self) -> Dict[str, Any]:
@@ -189,7 +187,7 @@ class SQLiteCache(CacheBackend):
     def close(self):
         try:
             self._conn.close()
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             audit_suppressed()
 
 
@@ -207,13 +205,12 @@ def get_cache():
     if backend == "file":
         return FileCache()
     if backend == "sqlite":
-        # 通用键空间与 ffuf 缓存分库，避免键冲突
         return SQLiteCache(name="general", ttl=settings.cache_ttl_seconds)
     if backend == "redis":
         try:
             from vulnclaw.core_modules.redis_cache import RedisCache
             return RedisCache()
-        except Exception as e:  # noqa: BLE001 — 缓存永不致命：不可用即回退
+        except Exception as e:  # noqa: BLE001 — Cache never fatal: unavailable means fallback
             logger.warning(f"[Cache] redis 后端不可用（{e}），回退 memory")
     return MemoryCache()
 
@@ -221,7 +218,6 @@ def get_cache():
 cache = get_cache()
 
 
-# ===== P3-2: 注册到 DI 容器（供测试注入 mock）=====
 try:
     from vulnclaw.core.container import get_container
     get_container().register("cache", cache)

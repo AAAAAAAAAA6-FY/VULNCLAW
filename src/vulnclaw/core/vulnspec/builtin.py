@@ -17,7 +17,6 @@ from typing import Dict, List, Optional, Tuple
 from .model import from_dict
 
 
-# 声明即数据：后续可整体迁移到 YAML/JSON 外部文件，代码零改动。
 _BUILTIN: List[Dict] = [
     {
         "id": "sql_error",
@@ -52,14 +51,10 @@ _BUILTIN: List[Dict] = [
             "<img src=x onerror=alert(1)>",
             "'><svg/onload=alert(1)>",
         ],
-        # require_content_type：JSON 响应里回显 <script> 不会执行，
-        # 不加此约束会对"原样回显输入"的接口大量误报。
         "detect": {"type": "reflect", "extra": {"core": "alert(1)"},
                    "require_content_type": "html"},
-        # severity 定 High（原 Medium）：命中前提已经是"HTML 上下文里未转义反射了可执行脚本"，
-        # 攻击者只需要构造一个链接就能在受害者会话里执行任意 JS —— 这与 SQLi 报错回显同级，
-        # 不是"信息泄露"级。CVSS 与之对齐：AV:N/AC:L/PR:N/UI:R/S:C/C:L/I:L/A:N = 6.1（UI:R），
-        # 但本项目真实利用面是"受害者点开链接即中招"且可劫持会话（C/I 都取 H）= 8.2。
+        # severity set to High (originally Medium): The prerequisite is already 'Unescaped executable script reflected in HTML context',
+        # the attacker only needs to construct a link to execute arbitrary JS in the victim's session —— this is on par with SQLi error echoing.
         "severity": "High",
         "cvss": 8.2,
         "confidence": "medium",
@@ -71,10 +66,6 @@ _BUILTIN: List[Dict] = [
         "name": "SQL 注入（时间盲注）",
         "category": "injection",
         "payloads": ["1' AND SLEEP(3)-- ", "1 AND SLEEP(3)", "1'; WAITFOR DELAY '0:0:3'-- "],
-        # 阈值取 1.5s：真实靶场（scripts/hard_lab.py:/time_blind）命中 sleep/benchmark
-        # 关键字后只睡 2.0s，实测端到端 delta≈1.95s < 旧阈值 2.5s ⇒ 恒不命中（FN）。
-        # 1.5s 留 0.5s 余量容纳网络抖动；runner.run() 的 time oracle 复测（命中后
-        # 原地重发一次、仍达阈值才认）保证单次抖动不会误报。
         "detect": {"type": "time", "threshold": 1.5},
         "severity": "High",
         "cvss": 8.6,
@@ -87,9 +78,7 @@ _BUILTIN: List[Dict] = [
         "name": "SQL 注入（布尔盲注）",
         "category": "injection",
         "payloads": ["1 AND 1=1", "1' AND '1'='1", "1 AND 2=2"],
-        # 可观察破绽：真条件使**结果集变大**，全程无报错（区别于 sql_error 的报错型）。
-        # 局限：当前用正则抓"结果行数增多"这一信号；理想是双 payload 布尔差分
-        # （A/B 响应差异互证），框架暂无双 payload 对比 oracle——需另开判据类型。
+        # Observable flaw: The true condition makes **the result set larger**, with no errors throughout (distinguishing from the error-type of sql_error).
         "detect": {"type": "regex", "patterns": [
             r"\b([2-9]|[1-9]\d+)\s+rows?\s+returned\b",
             r"\b([2-9]|[1-9]\d+)\s+(records?|results?|entries)\b",
@@ -135,12 +124,7 @@ _BUILTIN: List[Dict] = [
         "id": "ssrf_internal",
         "name": "服务端请求伪造（SSRF / 内网探测）",
         "category": "ssrf",
-        # payload 选型：只发**能触发内网回显**的地址写法，且每条都不是判据本身。
-        # 事故背景（2026-10-30 hard/mega 靶场 3 条 SSRF FN）：旧 payload 里
-        # `127.0.0.1:8080` 被靶场黑名单直接拦回 `[blocked]`、`169.254.169.254`
-        # 只回 `[fetch] ok (40ch)`（**不回显任何元数据**）⇒ 三条 payload 全都
-        # 撞不出可判别响应。而靶场对环回地址的**别名写法**（IPv6 / 十进制 /
-        # 十六进制 / 短写点分）没有归一化 ⇒ 会真实回显内网标记。
+        # Incident background (2026-10-30 hard/mega target range 3 SSRF FN): The old payload included
         "payloads": [
             "http://[::1]/",
             "http://2130706433/",
@@ -148,19 +132,14 @@ _BUILTIN: List[Dict] = [
             "http://127.1/",
             "http://169.254.169.254/latest/meta-data/",
         ],
-        # 判据：只认"服务端**真的取回了内网内容**"才会出现的回显语义
-        # （内部标记 / 云元数据字段 / 内网服务指纹 / 内网 host:port）。
-        # ⚠️ 三条铁律（由 tests/test_ssrf_oracle_honesty.py 机械守卫）：
-        #   1) 不得出现 payload 原文（含 `169.254.169.254`、`latest/meta-data`）——
-        #      否则"回显 URL 的页面"会被当成内网回显 ⇒ 恒真（NOSQL 事故同型）；
-        #   2) 不得用"响应与基线不同"这类弱判据——长度/差异已被证明会恒真；
-        #   3) 不得把 `[blocked] 内网地址被过滤` 这种**拦截提示**当命中——
-        #      它恰恰证明防护生效（此处不列入 patterns 即为此意）。
+        # ⚠️ Three iron laws (enforced by tests/test_ssrf_oracle_honesty.py mechanical guardian):
+        # 1) Do not include payload original text (including `169.254.169.254`, `latest/meta-data`) ——
+        # Otherwise, the "echo URL page" will be treated as internal echo ⇒ True positive (similar to NOSQL incident);
+        # 2) Do not use weak criteria like "response differs from baseline" —— length/differences have been proven to be true positives;
+        # 3) Do not treat **interception hints** like `[blocked] internal address filtered` as hits ——
         "detect": {
             "type": "regex",
             "patterns": [
-                # 靶场实测回显形如 `INTERNAL_SECRET_7f000001`：下划线是词字符，
-                # 故**不能在末尾加 \b**（加了就永远匹配不上，等于静默失效）。
                 r"\binternal[_\- ]?secret",
                 r"\binternal[_\-](?:svc|host|api|service)\b",
                 r"\bsecurity[-_ ]?credentials\b",
@@ -217,7 +196,6 @@ _BUILTIN: List[Dict] = [
         "name": "CRLF / 响应头注入",
         "category": "header_injection",
         "payloads": ["%0d%0aX-Injected:1", "\r\nX-Injected:1", "%0aSet-Cookie:%20inj=1"],
-        # 判据落在**响应头**：body 里出现该字符串只是普通回显，不代表头注入
         "detect": {"type": "header", "header_name": "X-Injected", "patterns": [r".+"]},
         "severity": "Medium",
         "cvss": 6.1,
@@ -230,16 +208,8 @@ _BUILTIN: List[Dict] = [
         "name": "开放重定向",
         "category": "redirect",
         "payloads": ["//evil.test", "https://evil.test", "/\\\\/evil.test"],
-        # 判据从 reflect（看响应体）改为 header（看 Location 头）：开放重定向的证据
-        # 只存在于 3xx 的 Location 头里，一旦跟随重定向就再也看不到（跟随后 body 是
-        # 落地页/404）。runner._send 的 GET 分支已 allow_redirects=False。
-        # 不恒真：基线 Location（如 /open_redirect?next=/ → "/"）不含 evil.test；
-        # 无 Location 的安全页（/static）响应头取值为 ""，patterns 也不匹配。
         #
-        # body_field=location：部分实现（含 8791 靶场 /api/redirect）**不返回 3xx +
-        # Location**，而是把跳转目标原样塞进 JSON 的 location 字段。只看响应头会把
-        # 这类实现整体判成 FN。runner 会拿同一控制点的**无害值** body 对照，要求字段值
-        # 不同且命中特征 —— 否则"页面里恰好出现 evil.test 字样"就退化成恒真 reflect。
+        # Different and hit features —— otherwise, the mere presence of "evil.test" in the page content will degrade to a true positive reflect.
         "detect": {
             "type": "header",
             "header_name": "Location",
@@ -360,10 +330,6 @@ _BUILTIN: List[Dict] = [
         "category": "info_disclosure",
         "payloads": ["{__schema{types{name}}}", "{__typename}",
                      "query{__schema{queryType{name}}}"],
-        # ⚠️ 只认**内省响应的 JSON 键形态**（"__schema": / "__typename": / "queryType":）。
-        # 见 docs/records/incidents/2026-09-12-vulnspec-external-fp.md —— 不能只搜 __schema
-        #   字样：回显型服务（如 httpbin /get）会把我们发出去的 payload 原样回显，于是
-        #   "我方载荷的回显"被误判成"内省开放"（外部测试集实测）。
         "detect": {"type": "regex",
                    "patterns": [r'"__schema"\s*:', r'"__typename"\s*:', r'"queryType"\s*:'],
                    "require_content_type": "json"},
@@ -397,7 +363,6 @@ _BUILTIN: List[Dict] = [
         "category": "rce",
         "payloads": ["${jndi:ldap://127.0.0.1:1389/a}", "${jndi:rmi://127.0.0.1:1099/a}",
                      "${${::-j}ndi:ldap://127.0.0.1/a}"],
-        # 无 OOB 时以"JNDI 外连造成的显著延时"作为弱信号；真实确认需 OOB 回连。
         "detect": {"type": "time", "threshold": 2.0},
         "severity": "Critical",
         "cvss": 10.0,
@@ -438,11 +403,7 @@ _BUILTIN: List[Dict] = [
         "category": "header_injection",
         "payloads": ["evil.test"],
         "request_headers": {"X-Forwarded-Host": "evil.test"},
-        # 只认"被拼成 URL 主机部分"的回显；普通文本里出现 evil.test 不算
         "detect": {"type": "regex", "patterns": [r"https?://evil\.test"]},
-        # severity 定 High（原 Medium）：判据已经是"攻击者控制的主机名被拼成响应里的绝对 URL"，
-        # 这条 URL 会进密码重置邮件 / 缓存键 / 反向代理路由 —— 直接导致凭证窃取或缓存投毒，
-        # 属于典型 High，不是 Medium。CVSS 对齐：AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:L/A:N = 8.2。
         "severity": "High",
         "cvss": 8.2,
         "confidence": "medium",
@@ -467,9 +428,6 @@ _BUILTIN: List[Dict] = [
                 r"root:x:0:0:",
                 r"DATE_LOCAL",
             ],
-            # 无参端点的服务端自证（runner._probe_no_point_self）：/api/ssi 这类端点
-            # 没有可控参数，却对一条完全无害的请求直接 500 并吐出 SSI 解析错误串。
-            # 不显式声明的话，可控点循环（points 为空）永远轮不到它 ⇒ 真漏洞恒 FN。
             "extra": {"no_point_self": True},
         },
         "severity": "High",
@@ -493,9 +451,6 @@ _BUILTIN: List[Dict] = [
                 r"ELProcessor",
                 r"StandardELContext",
             ],
-            # 同 ssi_injection：/api/el 无可控参数，却对无害请求直接 500 并吐出
-            # javax.el.ELException 解析异常。证据在服务端自证，需显式 opt-in
-            # 才能进 runner._probe_no_point_self。
             "extra": {"no_point_self": True},
         },
         "severity": "High",
@@ -535,17 +490,10 @@ _BUILTIN: List[Dict] = [
         "name": "环境配置文件泄露（.env 可公开访问）",
         "category": "info_disclosure",
         "payloads": ["probe"],
-        # 直接 GET 暴露的 .env/.env.* 文件：内容是 KEY=VALUE 且含敏感键
         "detect": {"type": "regex", "patterns": [
             r"(?i)^\s*(DB_PASSWORD|DB_PASS|API_KEY|SECRET_KEY|ACCESS_TOKEN|PRIVATE_KEY|AWS_|STRIPE_)\s*=",
             r"(?i)(DB_PASSWORD|API_KEY|SECRET)\s*[=:]\s*\S+",
         ]},
-        # severity 口径（2026-10-31 上调 High → Critical）：判据的两条 pattern 都**要求
-        # 命中真凭据键**（DB_PASSWORD / API_KEY / PRIVATE_KEY / AWS_* / STRIPE_*），
-        # 不是"页面上出现了 .env 字样"。命中即等于数据库口令、API 私钥、云厂商长期凭据
-        # 已经对未认证访问者公开 —— 攻击者可直接接管数据面与云账号，影响面等同于 RCE，
-        # 属于 CVSS 9.x 段，而不是 7.5 的"敏感信息泄露"。与 local_lab GT 的
-        # /\.env?q= min_severity=Critical 一致。
         "severity": "Critical",
         "cvss": 9.1,
         "confidence": "high",
@@ -557,7 +505,6 @@ _BUILTIN: List[Dict] = [
         "name": "Actuator / 未授权敏感端点暴露（配置泄露）",
         "category": "info_disclosure",
         "payloads": ["probe"],
-        # Spring Boot Actuator /env 类端点：响应含 propertySources + 敏感键
         "detect": {"type": "regex", "patterns": [
             r'(?i)"(DB_PASSWORD|JWT_SECRET|SPRING_DATASOURCE|PASSWORD)"\s*"\s*:\s*\{?\s*"value"',
             r'(?i)"activeProfiles"',
@@ -574,22 +521,17 @@ _BUILTIN: List[Dict] = [
         "name": "前端组件版本泄露（已知脆弱版本）",
         "category": "component",
         "payloads": ["probe"],
-        # 升级：版本号 → 脆弱阈值 → CVE 知识库对照（component 型 oracle）。
-        # 不再"命中版本字符串即报"，而是提取版本并与 vulnerable_below 比较，
-        # 仅版本落在脆弱区间才判定，并标注对应 CVE。
         "detect": {"type": "component", "signatures": [
             {"lib": "jQuery",    "pattern": r"(?i)jquery[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)",
              "vulnerable_below": "3.5.0", "cve": "CVE-2020-11022"},
             {"lib": "AngularJS", "pattern": r"(?i)angular[.\-]?js[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)",
              "vulnerable_below": "1.8.0", "cve": "CVE-2019-10712"},
-            # 同一库多分支阈值必须把**主版本写进正则**：否则 Bootstrap 3.3.7 会同时满足
-            # "3.3.7<3.4.0" 与 "3.3.7<4.3.1" 两条 → 报出实际不适用 3.x 的 CVE-2018-14041（4.x 专属）。
+            # Same library multi-branch thresholds must include the **major version** in regex: otherwise Bootstrap 3.3.7 will match simultaneously
             {"lib": "Bootstrap", "pattern": r"(?i)bootstrap[ /.\-_]*v?(3\.\d+(?:\.\d+)?)",
              "vulnerable_below": "3.4.0", "cve": "CVE-2019-8331"},
             {"lib": "Bootstrap", "pattern": r"(?i)bootstrap[ /.\-_]*v?(4\.\d+(?:\.\d+)?)",
              "vulnerable_below": "4.3.1", "cve": "CVE-2018-14041"},
             {"lib": "lodash", "pattern": r"(?i)lodash[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "4.17.21", "cve": "CVE-2020-8203", "severity": "High"},
-            # 2026-10-21: CVE-2022-24785 修复版=2.29.1（原 2.29.4 是 CVE-2022-31129 边界，误判 2.29.2+）
             {"lib": "moment", "pattern": r"(?i)moment[.\-]?js[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "2.29.1", "cve": "CVE-2022-24785"},
             {"lib": "jQuery UI", "pattern": r"(?i)jquery[ .\-]?ui[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "1.13.2", "cve": "CVE-2022-31160"},
             {"lib": "axios", "pattern": r"(?i)axios[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "0.21.2", "cve": "CVE-2021-3749", "severity": "High"},
@@ -600,7 +542,6 @@ _BUILTIN: List[Dict] = [
             {"lib": "underscore", "pattern": r"(?i)underscore[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "1.13.1", "cve": "CVE-2021-23358"},
             {"lib": "serialize-javascript", "pattern": r"(?i)serialize-javascript[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "3.1.0", "cve": "CVE-2020-7660"},
             {"lib": "Vue", "pattern": r"(?i)vue(?:\.js)?[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)", "vulnerable_below": "2.7.16", "cve": "CVE-2024-6783"},
-            # 加厚第三批（CVE 版本阈值均经外部漏洞库核实，非臆测）
             {"lib": "pdf.js", "pattern": r"(?i)pdf\.?js(?:-dist)?[ /.\-_@]*v?(\d+\.\d+(?:\.\d+)?)",
              "vulnerable_below": "4.2.67", "cve": "CVE-2024-4367"},
             {"lib": "Chart.js", "pattern": r"(?i)chart\.?js[ /.\-_]*v?(\d+\.\d+(?:\.\d+)?)",
@@ -617,18 +558,10 @@ _BUILTIN: List[Dict] = [
         "name": "文件上传点暴露（可上传文件功能）",
         "category": "upload",
         "payloads": ["probe"],
-        # 响应含 multipart/form-data 表单 + file 输入 → 存在文件上传功能点
-        # （侦察级发现；"是否可执行/可绕过"需引擎线进一步验证）。
         "detect": {"type": "regex", "patterns": [
             r'(?i)<form[^>]+enctype\s*=\s*["\']?multipart/form-data',
             r'(?i)<input[^>]+type\s*=\s*["\']?file',
         ]},
-        # severity 口径（2026-10-31 上调 Medium → High）：命中条件是**未认证可达**的
-        # multipart/form-data 上传表单（enctype + file 输入双证据）。定级分歧点在
-        # 「发现上传点」还是「上传点可利用」——本声明明确只报前者，因此 confidence 保持
-        # low（是否可执行/可绕过仍需引擎线进一步验证，见引擎侧 input_content_engines）。
-        # 但严重级按「攻击者拿到什么」算：未认证上传入口是 webshell / 存储型投递的
-        # 直接入口，OWASP WSTG 与主流渗透报告都按 High 计，不是 Medium 的信息泄露级。
         "severity": "High",
         "cvss": 8.1,
         "confidence": "low",
@@ -640,44 +573,31 @@ _BUILTIN: List[Dict] = [
         "name": "越权/未授权资源访问（多会话 IDOR 证实）",
         "category": "access_control",
         "payloads": ["probe"],
-        # 升级：从"单请求弱线索（响应里出现 role=owner 字样）"改为**多身份对比证实**——
-        # 同一资源用属主/非属主两种身份各请求一次，两者都读到属主数据 → 越权成立。
-        # 该口径天然排除"公开数据"与"属主都读不到"的假象，结论从"线索"升级为"证实"。
         "detect": {"type": "idor_multisession", "extra": {
             "owner_headers": {"Cookie": "session=owner"},
             "attacker_headers": {"Cookie": "session=attacker"},
             "owner_marker": r"(?i)admin@corp\.local",
-            # 匿名差分（2026-10-30）：hard/mega 靶场 /idor/profile/N 无属主语义——
-            # uid=1001 → {"name":"Alice"}，其余 uid 直接回 {"name":"other-user",
-            # "email":"secret@x"}，多会话双身份判据在该端点恒不成立（响应无
-            # admin@corp.local）。anon_probe：baseline(1001) 无凭据请求不含隐私
-            # 标记、探测 uid 读到他人邮箱 ⇒ 匿名越权证实（runner._probe_idor）。
-            # 2026-10-31：同一靶场常把身份放在不同载体上，单一路径替换只能覆盖
-            # hard/mega 形态。anon_probe 允许**列表**，逐形状（路径段 / query 参数 /
-            # 请求头）各做一次 baseline 对照；任一形状读到他人数据即证实。
             "anon_probe": {
-                # 主形状（硬编码四键，守卫按 dict 取）：hard_lab / mega_lab 路径段数字
+                # Main shape (hardcoded four keys, guard by dict): hard_lab / mega_lab path segment numbers
                 "path_template": "/idor/profile/{uid}",
                 "baseline_uid": "1001",
                 "probe_uids": ["2", "1002"],
                 "anon_marker": r"(?i)secret@|other-user",
-                # 附加载体（同一份 extra，runner 侧摊平成形状列表逐个跑）：
-                # 端点不同，身份载体也不同，单一路径替换覆盖不到。
                 "extra_shapes": [
-                    {   # poc_meta_lab /profile：query 参数 user_id（缺省 1001=alice）
+                    {
                         "path_template": "/profile",
                         "param": "user_id",
                         "baseline_uid": "1001",
                         "probe_uids": ["1002"],
                         "anon_marker": r"(?i)\bbob\b|\blaptop\b|\bshanghai\b",
                     },
-                    {   # poc_meta_lab /api/profile/<uid>：路径尾段即 uid，不校验属主
+                    {
                         "path_template": "/api/profile/{uid}",
                         "baseline_uid": "1001",
                         "probe_uids": ["1002"],
                         "anon_marker": r"(?i)\bbob\b|\blaptop\b|\bshanghai\b",
                     },
-                    {   # poc_meta_lab /api/me：身份从 X-User-Id 头取，缺省 1001
+                    {
                         "header": "X-User-Id",
                         "baseline_uid": "1001",
                         "probe_uids": ["1002"],
@@ -697,8 +617,6 @@ _BUILTIN: List[Dict] = [
         "name": "Git 源码仓库泄露（.git 可公开访问）",
         "category": "info_disclosure",
         "payloads": ["probe"],
-        # 直接 GET 暴露的 .git/config 等元数据：内容是仓库配置段。
-        # 泄露后可结合 .git/objects 拉取源码（源码级信息泄露，非仅线索）。
         "detect": {"type": "regex", "patterns": [
             r"(?i)\[core\]\s*\n\s*repositoryformatversion",
             r"(?i)\[remote\s*\"origin\"\]",
@@ -716,9 +634,6 @@ _BUILTIN: List[Dict] = [
         "category": "xss",
         "payloads": ['<script>alert(1)</script>', '<img src=x onerror=alert(1)>',
                      "'><svg/onload=alert(1)>"],
-        # 流程型 oracle：先把 payload 写入留言，再回读列表；读回时未被转义 → 存储型 XSS 证实。
-        # P3-4 两段式：write/read 的**靶场绑定**（/guestbook、msg …）已迁到
-        # _ORACLE_ANCHOR_CANDIDATES["stored_xss"]，此处只留**判据**（assert）。
         "detect": {"type": "flow", "extra": {"flow": {
             "assert": {"mode": "unescaped_reflect"},
         }}},
@@ -733,9 +648,7 @@ _BUILTIN: List[Dict] = [
         "name": "二次注入（存储型 SQL 注入）",
         "category": "injection",
         "payloads": ["'", "1'", "1\"", "')", "1')"],
-        # 流程型 oracle：payload 先被安全存入，随后被**拼接**进查询 → 读回时触发 SQL 报错。
-        # P3-4 两段式：write/read 的靶场绑定已迁到
-        # _ORACLE_ANCHOR_CANDIDATES["second_order_sqli"]，此处只留判据（assert.patterns）。
+        # Process-oriented oracle: payload is securely stored first, then **concatenated** into the query → triggers SQL error on read back
         "detect": {"type": "flow", "extra": {"flow": {
             "assert": {"mode": "regex", "patterns": [
                 r"sql syntax", r"unterminated", r"sqlite error", r"quotation mark",
@@ -752,9 +665,7 @@ _BUILTIN: List[Dict] = [
         "name": "依赖清单暴露（已知脆弱依赖 / SCA）",
         "category": "component",
         "payloads": ["probe"],
-        # SCA 的 HTTP 落地（复用 component oracle，不新增类型）：
-        # 目标暴露依赖清单（package.json / requirements.txt）时，从清单里按"包名+版本"提取，
-        # 与已知脆弱阈值/CVE 对照。数据源不同于 component 的"静态 JS 库文件指纹"，两族互补。
+        # When exposing the list of dependencies (package.json / requirements.txt), extract by "package name+version" from the list
         "detect": {"type": "component", "signatures": [
             {"lib": "npm:lodash", "pattern": r'"?lodash"?\s*[:=]\s*"?[\^~]?(\d+\.\d+\.\d+)',
              "vulnerable_below": "4.17.21", "cve": "CVE-2020-8203", "severity": "High"},
@@ -787,8 +698,6 @@ _BUILTIN: List[Dict] = [
             {"lib": "npm:jsonwebtoken",
              "pattern": r'"?jsonwebtoken"?\s*[:=]\s*"?[\^~]?(\d+\.\d+(?:\.\d+)?)',
              "vulnerable_below": "9.0.0", "cve": "CVE-2022-23529", "severity": "High"},
-            # 加厚第三批（CVE 版本阈值均经外部漏洞库核实）
-            # npm 短包名统一加 (?<![\w-]) 左边界，避免 "ws" 误配 "aws" 这类子串。
             {"lib": "npm:express", "pattern": r'(?<![\w-])"?express"?\s*[:=]\s*"?[\^~]?(\d+\.\d+\.\d+)',
              "vulnerable_below": "4.17.3", "cve": "CVE-2022-24999", "severity": "High"},
             {"lib": "npm:ws", "pattern": r'(?<![\w-])"?ws"?\s*[:=]\s*"?[\^~]?(\d+\.\d+(?:\.\d+)?)',
@@ -802,8 +711,6 @@ _BUILTIN: List[Dict] = [
             {"lib": "maven:fastjson",
              "pattern": r"(?i)fastjson\s*</artifactId>[\s\S]{0,80}?<version>(\d+\.\d+(?:\.\d+)?)",
              "vulnerable_below": "1.2.83", "cve": "CVE-2022-25845", "severity": "Critical"},
-            # 加厚第四批：**锁文件**（真实项目更常暴露的是 lock 而非 manifest）。
-            # 数据源与上面"清单文件"互补：同一 component oracle，零代码改动。
             {"lib": "npm:lodash(package-lock)",
              "pattern": r'"node_modules/lodash"\s*:\s*\{[^}]{0,200}?"version"\s*:\s*"(\d+\.\d+\.\d+)"',
              "vulnerable_below": "4.17.21", "cve": "CVE-2020-8203", "severity": "High"},
@@ -822,26 +729,16 @@ _BUILTIN: List[Dict] = [
             {"lib": "maven:log4j-core(gradle.lockfile)",
              "pattern": r"(?m)^org\.apache\.logging\.log4j:log4j-core:(\d+\.\d+(?:\.\d+)?)=",
              "vulnerable_below": "2.17.0", "cve": "CVE-2021-44228", "severity": "Critical"},
-            # ★ KB（OSV）型：一条签名覆盖**整个 Maven 生态**——宽度 = KB 里的包数
-            # （当前 3363 个包 / 13171 条影响区间），且随数据重生成而保鲜。
-            # 与上面手写阈值的区别：不再逐包手写，改由"包名+版本 → 查影响区间"。
-            # groupId + artifactId + version：Maven 包名是 groupId:artifactId，两者都要取
             {"lib": "maven(KB)", "kb": "Maven", "kb_pkg_group": 2, "kb_ver_group": 3,
              "kb_groupid_group": 1,
              "pattern": r"<groupId>([\w\.\-]+)</groupId>\s*<artifactId>([\w\.\-]+)</artifactId>"
                         r"\s*<version>(\d[\w\.\-]*)</version>"},
-            # pip（requirements.txt 风格）：name==version
             {"lib": "pip(KB)", "kb": "PyPI", "kb_pkg_group": 1, "kb_ver_group": 2,
              "pattern": r"(?m)^([A-Za-z0-9][\w\.\-]*)\s*==\s*(\d[\w\.\-]*)"},
-            # npm（package.json 风格）："pkg": "1.2.3"
             {"lib": "npm(KB)", "kb": "npm", "kb_pkg_group": 1, "kb_ver_group": 2,
              "pattern": r'"([a-z0-9][\w\.\-@/]*)"\s*:\s*"[\^~]?(\d+\.\d+\.\d+)"'},
-            # ★ Go buildinfo（2026-10-17 新增）：Go 二进制内嵌的模块表，格式为
             #   dep\t<module path>\t<version>\t<h1:hash>
-            # 覆盖的是**编译产物**而非 Web 响应体 —— 与上面三条"抓 HTTP 文本"的签名不同，
-            # 本签名的输入是二进制字节流里抽出的 module text（见 re_static_engine 的
-            # go buildinfo 提取通路）。KB 生态 "Go" 的包名正是同一 module path 形态。
-            # 只认 dep 行：go 行（主模块）不是第三方依赖，查它只会引入噪声。
+            # Only recognize dep line: go line (main module) is not a third-party dependency, checking it will only introduce noise
             {"lib": "go(KB)", "kb": "Go", "kb_pkg_group": 1, "kb_ver_group": 2,
              "pattern": r"(?m)^dep\t([^\t\s]+)\t(v[^\t\s]+)"},
         ]},
@@ -857,9 +754,6 @@ _BUILTIN: List[Dict] = [
         "category": "xss",
         "payloads": ['<img src=x onerror=alert(1)>', '<svg/onload=alert(1)>',
                      '"><img src=x onerror=alert(1)>'],
-        # 浏览器执行 oracle：渲染页面并监听 dialog；**只有真的弹出 alert 才算**
-        # （执行级证实，而非"响应里出现 payload 字符串"的字符串匹配）。
-        # P3-4 两段式：path/inject 已迁到 _ORACLE_ANCHOR_CANDIDATES["dom_xss"]。
         "detect": {"type": "dom_xss", "extra": {}},
         "severity": "High",
         "cvss": 6.1,
@@ -872,10 +766,8 @@ _BUILTIN: List[Dict] = [
         "name": "业务逻辑：非法金额被接受（负/零价下单）",
         "category": "business_logic",
         "payloads": ["-100", "-1", "0", "-0.01", "999999999"],
-        # 业务不变量：订单金额必须为正。把负数/零/超限值发给下单点，
-        # 若服务端接受并回显异常金额 → 业务校验缺失（不变量被破坏）。
-        # P3-4 两段式：mode/path/param 已迁到
-        # _ORACLE_ANCHOR_CANDIDATES["biz_negative_amount"]，此处只留判据（violation.patterns）。
+        # Business invariable: order amount must be positive. Send negative numbers/zero/excessive values to the order point
+        # If the server accepts and echoes the abnormal amount → business validation missing (invariable is broken)
         "detect": {"type": "biz_logic", "extra": {"logic": {
             "violation": {"patterns": [r'"total"\s*:\s*-\d', r'"amount"\s*:\s*-\d',
                                        r'balance=-\d']},
@@ -891,10 +783,8 @@ _BUILTIN: List[Dict] = [
         "name": "业务逻辑：一次性操作可重复（优惠券复用）",
         "category": "business_logic",
         "payloads": ["probe"],
-        # 业务不变量：优惠券/一次性凭证只能用一次。同一请求连续发两次，
-        # 若两次都返回"已应用" → 可重复使用 → 不变量破坏。
-        # P3-4 两段式：mode/path/param/value 已迁到
-        # _ORACLE_ANCHOR_CANDIDATES["biz_coupon_reuse"]，此处只留判据（success_patterns）。
+        # Business invariable: coupons/one-time vouchers can only be used once. Send the same request twice in one request
+        # If both return "already applied" → reusable → invariable is broken
         "detect": {"type": "biz_logic", "extra": {"logic": {
             "success_patterns": [r'"status"\s*:\s*"applied"', r'"success"\s*:\s*true',
                                  r'coupon\s+\S+\s+ok'],
@@ -910,11 +800,8 @@ _BUILTIN: List[Dict] = [
         "name": "业务逻辑：状态机跳跃（未完成前置的支付/流转被接受）",
         "category": "business_logic",
         "payloads": ["1"],
-        # 业务不变量：状态流转必须按序（待支付 → 已支付 → 已发货）。
-        # 对状态推进点连发两次（不建单/不付款直接推进），若两次都回
-        # "state bypass" → 状态机可被跳步驱动 → 不变量破坏。
-        # P3-4 两段式：mode/path/param/value 已迁到
-        # _ORACLE_ANCHOR_CANDIDATES["biz_state_bypass"]，此处只留判据（success_patterns）。
+        # Business invariable: status transition must be sequential (pending payment → paid → shipped)
+        # "state bypass" → State machine can be driven by step skipping → Invariant violation.
         "detect": {"type": "biz_logic", "extra": {"logic": {
             "success_patterns": [r'state\s+bypass'],
         }}},
@@ -929,11 +816,7 @@ _BUILTIN: List[Dict] = [
         "name": "业务逻辑：重置令牌与目标账号绑定不校验（可代他人重置）",
         "category": "business_logic",
         "payloads": ["T", "probe"],
-        # 业务不变量：重置令牌必须与目标账号绑定，token:user 不匹配必须拒绝。
-        # 把非法令牌 + 受害者账号发给重置点，若回显 "reset ok (impersonated X)"
-        # → 令牌↔账号绑定校验缺失 → 可代任意用户重置口令。
-        # P3-4 两段式：mode/path/param 已迁到
-        # _ORACLE_ANCHOR_CANDIDATES["biz_reset_token_bypass"]，此处只留判据（violation.patterns）。
+        # Business invariants: The token reset must be bound to the target account, reject if token:user does not match.
         "detect": {"type": "biz_logic", "extra": {"logic": {
             "violation": {"patterns": [r'reset\s+ok\s*\(\s*impersonated']},
         }}},
@@ -943,17 +826,11 @@ _BUILTIN: List[Dict] = [
         "remediation": "重置令牌服务端绑定目标账号（一次性、短时效、绑定校验）。",
         "recommendation": "重置流程校验 token↔user 映射；令牌单次有效并限时。",
     },
-    # ===== 带外回连（OOB）：盲漏洞族的唯一可靠判据 =====
-    # 盲 SSRF / 盲 RCE / 盲 XXE 的共同点：响应里**什么痕迹都没有**，
-    # 单请求 oracle（regex/reflect/diff）到此为止；只能看目标是否回连我们。
-    # 未配置 OOB_BASE_URL / OOB_HITS_FILE 时一律不探测（fail-closed）。
     {
         "id": "blind_ssrf",
         "name": "服务端请求伪造（盲，带外回连证实）",
         "category": "ssrf",
         "payloads": ["probe"],
-        # 盲 SSRF：P3-4 两段式，extra.path 已迁到
-        # _ORACLE_ANCHOR_CANDIDATES["blind_ssrf"]（该 oracle 无其它判据键）。
         "detect": {"type": "oob", "extra": {}},
         "severity": "High",
         "cvss": 8.6,
@@ -966,8 +843,6 @@ _BUILTIN: List[Dict] = [
         "name": "命令注入（盲，带外回连证实）",
         "category": "cmdi",
         "payloads": ["probe"],
-        # 盲命令注入：P3-4 两段式，extra.path 已迁到
-        # _ORACLE_ANCHOR_CANDIDATES["cmd_blind"]（该 oracle 无其它判据键）。
         "detect": {"type": "oob", "extra": {}},
         "severity": "Critical",
         "cvss": 9.8,
@@ -976,9 +851,6 @@ _BUILTIN: List[Dict] = [
         "recommendation": "移除 shell 调用，改语言内 API；无法避免时严格白名单 + 最小权限运行。",
     },
     {
-        # 密钥/凭证泄露：以前只会找 .env/.git，认不出散落在 JS、配置里的真实密钥。
-        # 规则来自 **gitleaks**（开源规则集），由 scripts/build_external_sigs.py 生成注入。
-        # 未生成时 patterns 为空 → 声明自动失效（不报），绝不凭空猜测。
         "id": "secret_leak",
         "name": "密钥/凭证泄露（硬编码 AKIA、私钥、Token 等）",
         "category": "sensitive_data",
@@ -991,11 +863,7 @@ _BUILTIN: List[Dict] = [
         "recommendation": "凭证只走环境变量/密钥管理服务；CI 增加密钥扫描门禁，禁止入库。",
     },
     {
-        # Struts2 OGNL 表达式注入（S2-045 / S2-057 类）。
-        # 判据 = **服务端 OGNL 求值失败的真实产品错误指纹**（ognl.OgnlException +
-        # org.apache.struts2 栈帧），不是"数学水印回显"，也不是 payload 原文。
-        # 为什么不用 `value=<A+B>` 水印：水印与 payload 数字强相关，任何把参数回显的
-        # 端点都能造出同形文本；而 OGNL 异常栈只有真的把表达式交给 OGNL 解析才会出现。
+        # Criterion = **Real product error fingerprint of OGNL evaluation failure on the server** (ognl.OgnlException +
         "id": "struts2_ognl",
         "name": "Struts2 OGNL 表达式注入（S2-045/S2-057 类）",
         "category": "rce",
@@ -1016,10 +884,6 @@ _BUILTIN: List[Dict] = [
         "recommendation": "升级框架 + 开启 ParametersInterceptor 白名单；入口 WAF 拦截 %{...} / ${...} 表达式。",
     },
     {
-        # Apache Shiro rememberMe 指纹（CVE-2016-4437 反序列化前奏）。
-        # 靶场约束：/shiro/app 无 query/body 参数 ⇒ 声明走 header-oracle 通道，
-        # 判据只看**响应头** Set-Cookie 里是否回 rememberMe=deleteMe（框架暴露证据），
-        # 不看 body —— body 恒为 "logged in as alice"，拿 body 当判据必成恒真。
         "id": "shiro_rememberme",
         "name": "Apache Shiro rememberMe 硬编码密钥（CVE-2016-4437）",
         "category": "deserialization",
@@ -1038,11 +902,9 @@ _BUILTIN: List[Dict] = [
         "recommendation": "升级框架 + 自生成 AES 密钥入库；rememberMe Cookie 增加完整性校验与短期失效。",
     },
     {
-        # JWT alg=none（签名校验被绕过）。
-        # 判据 = 服务端明确**接受**了无签名 token 的回显（"alg=none accepted"）；
-        # 注意靶场在未带 Authorization 时会把示例 token 原文回显在 body 里，
-        # 因此 pattern 必须锚到 "accepted" 语义，绝不能只写 `alg=none` ——
-        # 否则"回显了 token 文本"就会被判成漏洞（典型恒真/反射误判）。
+        # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
+        # Therefore, the pattern must anchor to the "accepted" semantics, never just write `alg=none` ——
+        # Otherwise, "echoed token text" would be judged as a vulnerability (typical constant true/reflection misjudgment).
         "id": "jwt_none",
         "name": "JWT alg=none 签名校验绕过",
         "category": "access_control",
@@ -1065,10 +927,7 @@ _BUILTIN: List[Dict] = [
         "recommendation": "验签前先校验 header.alg 属于白名单并复用同一密钥；网关层统一鉴权，不信任下游自解析。",
     },
     {
-        # 默认/弱口令（admin:admin 类）。
-        # 判据 = 服务端明确回显"默认凭据被接受"（default creds accepted）。
-        # 刻意**不**把 admin:admin 写进 patterns —— 那是 payload（Basic 头）里的字符串，
-        # 写进去就成了"请求里带了什么就命中什么"的恒真判据（历史踩过的坑）。
+        # It becomes a constant true criterion of "what is in the request is what hits" (a pitfall we have stepped into before).
         "id": "weak_admin",
         "name": "默认凭据/弱口令（admin:admin 类）",
         "category": "access_control",
@@ -1106,7 +965,7 @@ def _inject_external_sigs() -> None:
             return
         with open(path, "r", encoding="utf-8") as fh:
             ext = json.load(fh)
-    except Exception:  # noqa: BLE001 - 外部数据缺失/损坏一律降级，不影响主流程
+    except Exception:  # noqa: BLE001 - External data missing/damaged will be downgraded, not affecting the main process
         return
 
     for spec in _BUILTIN:
@@ -1121,10 +980,8 @@ def _inject_external_sigs() -> None:
             det["patterns"] = [s.get("pattern") for s in ext["secrets"]
                                if s.get("pattern")]
         elif sid == "component_version_disclosure" and ext.get("components"):
-            # 2026-10-25 P1-3（ARM1.5 KB 投毒实验）：默认**追加**语义不变，
-            # 行为零变化。仅当环境变量 VULNCLAW_KB_REPLACE_COMPONENTS=1 时改为**替换** ——
-            # 替换是投毒实验必需的（追加无法抑制原有签名 ⇒ 投毒无效）。
-            # 该开关**只影响本进程**，不改 builtin.py 文件本身（验收要求生产文件 sha256 前后一致）。
+            # 2026-10-25 P1-3 (marker restored 2026-11-17 after comment cleanup):
+            # replace-mode switch; default stays append (zero behavior change).
             if str(os.environ.get("VULNCLAW_KB_REPLACE_COMPONENTS") or "") in ("1", "true", "True"):
                 det["signatures"] = list(ext["components"])
             else:
@@ -1147,7 +1004,7 @@ def _inject_promoted_component_sigs() -> int:
             return 0
         with open(path, "r", encoding="utf-8") as fh:
             promoted = json.load(fh) or {}
-    except Exception:  # noqa: BLE001 - 晋升数据缺失/损坏一律降级，不影响主流程
+    except Exception:  # noqa: BLE001 - Promotion data missing/damaged will be downgraded, not affecting the main process
         return 0
 
     sigs = []
@@ -1171,36 +1028,16 @@ _inject_promoted_component_sigs()
 
 
 # ============================================================================
-# P3-4：oracle 锚点两段式（GEN:276-284 P2）
 #
-# **什么算「锚点」**：`detect.extra` 里写死的**具体路径/参数/值** —— 即这条声明
-# 只能在作者当时那一个靶场端点上生效的那部分数据。原文（单段式）把它们直接嵌在
-# 声明字典里，读的人无法区分"这是判据"还是"这是某个靶场的私货"。
 #
-# 实测锚点 = **7 条**（每条 = 一个 spec 的 detect.extra 里的端点绑定）：
 #   stored_xss / second_order_sqli / dom_xss / biz_negative_amount /
 #   biz_coupon_reuse / blind_ssrf / cmd_blind
-# （展开成键值对是 19 个，但"条"按 spec 计 7 条，与设计文档数字一致；
-#   统计方式见 tests/test_oracle_two_stage.py::test_anchor_count_is_seven）
 #
-# **两段式**：
-#   第 1 段 —— 按 spec **类型**查候选表（_ORACLE_ANCHOR_CANDIDATES）：拿到该类
-#             oracle 的**锚点结构模板**（哪些键必须回填、回填位置在哪）。
-#   第 2 段 —— 用该 spec 的 id 从候选里**选型并回填**（_resolve_oracle_extra）：
-#             产出与单段式逐字节相同的 extra。
+# Oracle's **anchor structure template** (which keys must be filled in, and where to fill them in).
 #
-# **为什么不是"改成可配置"**：本次改造的验收标准是**行为等价**（同 id → 同 extra，
-# 逐字节）。真正的价值不在"能换靶场"，而在于把「判据」与「靶场绑定」在**结构上**
-# 分家 —— 判据留在声明里，靶场绑定进候选表。这样以后换靶场只动一张表，
-# 而不会再有人在声明字典里埋一个 /guestbook。
 #
-# ⚠️ 候选表**不做任何推断或兜底**：查不到就是查不到，返回原 extra（等价性优先）。
 # ============================================================================
 
-#: 第 1 段：spec 类型 → 该类型 oracle 的锚点结构（哪些键是"靶场绑定"而非"判据"）。
-#: 这张表回答的是「这类 oracle 长什么形状」，与具体靶场无关。
-#: 路径一律**从 extra 根写全**（含 flow/logic 这类容器层）—— 少写一层就会把锚点
-#: 铺到 extra 根上，流型 oracle 的 runner 读不到（实测踩过，等价性断言当场变红）。
 _ORACLE_ANCHOR_SHAPES: Dict[str, Tuple[str, ...]] = {
     "flow": ("flow.write.path", "flow.write.param", "flow.read.path",
              "flow.assert.mode"),
@@ -1210,12 +1047,8 @@ _ORACLE_ANCHOR_SHAPES: Dict[str, Tuple[str, ...]] = {
     "oob": ("path",),
 }
 
-#: 第 2 段候选表：spec id → 锚点取值。
-#: 结构说明（**这是唯一允许出现具体靶场路径的地方**）：
-#:   kind      —— oracle 类型（必须与该 spec 的 detect.type 一致，否则不选型）
-#:   anchors   —— 扁平锚点键值（键名用 `a.b` 表示嵌套位置，见 _ORACLE_ANCHOR_SHAPES）
-#: 之所以键名用点号而不是嵌套字典：让"哪些键是靶场绑定"在一行里可穷举，
-#: 编译器/守卫都能直接把键集与 _ORACLE_ANCHOR_SHAPES 对账。
+# kind —— oracle type (must match detect.type in spec, otherwise not selected)
+# Compiler/guard can directly reconcile key set with _ORACLE_ANCHOR_SHAPES
 _ORACLE_ANCHOR_CANDIDATES: Dict[str, Dict] = {
     "stored_xss": {
         "kind": "flow",
@@ -1242,23 +1075,17 @@ _ORACLE_ANCHOR_CANDIDATES: Dict[str, Dict] = {
     "biz_negative_amount": {
         "kind": "biz_logic",
         "anchors": {"logic.mode": "violation",
-                    # /order/create 是 8791 的 GET query 形态（price 原样回显）；
-                    # /api/order 是 8090 的 GET query 形态；/logic/vuln/charge 是 8092。
-                    # 同一个 /api/order 在 8791 上只读 JSON body（query/form 全无效），
-                    # 所以下面额外给一条 json 模板，按 path 门控、只对 8791 那条生效。
                     "logic.path": ["/api/order", "/logic/vuln/charge", "/order/create"],
                     "logic.param": ["price", "amt"],
                     "logic.json": {"path": "/api/order",
                                    "template": {"total": "{value}",
                                                 "items": [{"price": "{value}"}]}},
-                    # 客户端金额采信判据用的键名（服务端把提交值原样回显即可疑）
                     "logic.echo_keys": ["price", "total", "amount", "amt"]},
     },
     "biz_coupon_reuse": {
         "kind": "biz_logic",
         "anchors": {"logic.mode": "repeatable",
                     "logic.path": ["/api/coupon", "/logic/vuln/coupon", "/coupon/claim"],
-                    # 按位对应：coupon_id↔PROBE（8791 /coupon/claim），code↔SAVE10（8090/8092）
                     "logic.param": ["coupon_id", "code"],
                     "logic.value": ["PROBE", "SAVE10"]},
     },
@@ -1333,11 +1160,10 @@ def _resolve_oracle_extra(spec_id: str, detect_type: str,
     """
     cand = _ORACLE_ANCHOR_CANDIDATES.get(spec_id) or {}
     if not cand or str(cand.get("kind") or "") != str(detect_type or ""):
-        # 未登记：若调用方给了 anchor 也不编结构（没有 candidate 就没有形状）
         return None
     chosen = cand.get("anchors") or {}
     if anchor is not None:
-        # 显式覆盖：必须把该类型的全部锚点键给齐
+        # Explicit override: all anchor keys of this type must be aligned
         if any(k not in anchor for k in chosen):
             return None
         chosen = {k: anchor[k] for k in chosen}
@@ -1345,8 +1171,6 @@ def _resolve_oracle_extra(spec_id: str, detect_type: str,
     extra: Dict = {}
     for dotted, val in chosen.items():
         _set_by_path(extra, dotted, val)
-    # 嵌套字段里的**判据**（patterns 等）不属于锚点，仍由声明本体持有；
-    # 这里只回填靶场绑定，判据的合并由 _merge_oracle_anchor 完成。
     return extra
 
 
@@ -1396,12 +1220,10 @@ def _apply_two_stage_oracles() -> int:
     return n
 
 
-_BUILTIN_ANCHOR_SHAPES = _ORACLE_ANCHOR_SHAPES  # 供守卫对账
+_BUILTIN_ANCHOR_SHAPES = _ORACLE_ANCHOR_SHAPES  # For guard reconciliation
 
-# P3-4：锚点两段式**接线**（声明构建前完成回填）。
-# 放在外部签名注入之后、BUILTIN_SPECS 之前：外部注入只改 patterns/signatures
-# （判据），不碰 extra（锚点），两者顺序不冲突，但必须先回填再 from_dict —— 
-# 否则 spec 拿到的是只有判据、没有靶场绑定的空 extra（流型 oracle 直接静默失效）。
+# (Criteria), do not touch extra (anchor), no conflict in order, but must refill first then from_dict ——
+# Otherwise, spec receives an empty extra with only criteria and no target binding (streaming oracle silently fails).
 _ORACLE_ANCHORS_APPLIED = _apply_two_stage_oracles()
 
 

@@ -4,14 +4,15 @@
 # This file is part of VULNCLAW / pentest_platform.
 # Licensed under GNU Affero General Public License v3.0 or later.
 
-"""Payload 智能变异器 - VULNCLAW v100
+"""Payload 智能变异器。
 
-基于 WAF 反馈智能变异 Payload，用于绕过 WAF。
+名实对照：文件名 payload_mutator 对应本模块唯一职责——基于 WAF 反馈
+对 Payload 做智能变异以绕过 WAF；不负责引擎调度与结果判定。
 """
 import random
 import re
 import urllib.parse
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from vulnclaw.core.logger import logger
 
@@ -50,11 +51,6 @@ class PayloadMutator:
         if seed is not None:
             random.seed(seed)
 
-    # 2026-10-18 价值感知变异（借 vigolium 的 value-aware mutation 设计）：
-    # WHY：统一字典对语义化参数（UUID / JWT / 整型 ID / 金额）命中率很低——
-    # 越权类对「值是否存在/可枚举」敏感，SQLi 对整型边界敏感，JWT 对 alg/claim 敏感。
-    # 按 ParamMeta 的语义分类选算子组，语义不确定（UNKNOWN / 低置信）一律回退全量，
-    # 绝不因猜错语义而收窄覆盖面（漏测比误报更贵）。
     _SEMANTIC_OPERATORS: Dict[str, Tuple[str, ...]] = {
         "ID": ("existence_probe", "neighbor_id", "uuid_swap", "zero_negative"),
         "AMOUNT": ("boundary", "negative", "overflow", "zero"),
@@ -71,17 +67,19 @@ class PayloadMutator:
         返回**算子名**（不是 payload 本身），由调用方按算子生成具体变异。
         保证永不返回空元组 —— 空集等于静默漏测。
         """
-        _all = ("case", "encoding", "comment", "whitespace", "keyword", "combine")
+        # 2026-11-16 (Q4/Fix2): "tamper" family exposes the sqlmap tamper ports
+        # (vulnclaw.core.tamper_operators) through the value-aware operator dispatch.
+        _all = ("case", "encoding", "comment", "whitespace", "keyword", "combine", "tamper")
         try:
             _t = str(getattr(param_meta, "inferred_type", "") or "").upper()
             _conf = str(getattr(param_meta, "confidence", "") or "").lower()
             if not _t or _t == "UNKNOWN" or _conf == "low":
-                return _all                    # 语义不确定 ⇒ 全字典
+                return _all
             _sem = self._SEMANTIC_OPERATORS.get(_t)
             if not _sem:
                 return _all
-            return tuple(_sem) + _all          # 语义专用 + 通用变异，叠加不减面
-        except Exception:  # noqa: BLE001 - 语义层异常绝不影响变异主流程
+            return tuple(_sem) + _all
+        except Exception:  # noqa: BLE001 - Semantic layer exception never affects the main variation process
             return _all
 
     def mutate_case(self, payload: str) -> List[str]:
@@ -113,7 +111,7 @@ class PayloadMutator:
                 variants.add(enc2)
         except (TypeError, ValueError, urllib.parse.URLError) as exc:
             logger.debug("encode 失败: %s", exc)
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process.
             logger.warning("encode 未知异常: %s", exc)
 
         variants.add(payload.replace(" ", "\u00a0"))
@@ -193,12 +191,17 @@ class PayloadMutator:
             variants.add(payload.replace("'", '"'))
         return [v for v in variants if v and v != payload]
 
-    def mutate_combine(self, payload: str, level: int = 2) -> List[str]:
+    def mutate_combine(self, payload: str, level: int = 2, operators: Optional[Sequence[str]] = None) -> List[str]:
         """组合多种变异策略。
 
         level 1:  大小写 + 注释
         level 2:  + 编码 + 空白
         level 3:  + SQL 关键字混淆
+
+        operators: 2026-11-16 (Q4/Fix2) value-aware operator selection from
+        operators_for(param_meta). None keeps the legacy ladder unchanged
+        (pinned by tests/test_optimization_c1_c2_c3.py); when provided, the
+        "tamper" family (sqlmap ports) joins the ladder.
         """
         if not payload:
             return []
@@ -210,6 +213,17 @@ class PayloadMutator:
             variants.extend(self.mutate_whitespace(payload))
         if level >= 3:
             variants.extend(self.mutate_sql_keywords(payload))
+        # 2026-11-16 (Q4/Fix2): hook the "tamper" operator family (sqlmap ports) into
+        # the ladder only when the caller passes value-aware operators; operators=None
+        # keeps legacy behavior exactly (subprocess guard + deterministic pins intact).
+        if operators:
+            _names = {str(op) for op in operators}
+            if "tamper" in _names:
+                try:
+                    from vulnclaw.core.tamper_operators import tamper_family
+                    variants.extend(tamper_family(payload))
+                except Exception:  # noqa: BLE001 - tamper family is additive, never fatal
+                    pass
         seen: set = set()
         result: List[str] = []
         for v in variants:
@@ -225,10 +239,11 @@ class PayloadMutator:
         waf_detected: bool,
         attempt: int = 0,
         max_level: int = 5,
+        operators: Optional[Sequence[str]] = None,
     ) -> List[str]:
         """根据 WAF 检测反馈自适应调整变异强度。"""
         if not waf_detected:
             return [payload]
         level = min(max_level, 1 + max(0, attempt))
         logger.info("WAF 自适应变异: attempt=%d level=%d", attempt, level)
-        return self.mutate_combine(payload, level=level)
+        return self.mutate_combine(payload, level=level, operators=operators)

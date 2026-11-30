@@ -23,11 +23,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil  # noqa: F401 - 看似未使用，实为测试的 monkeypatch 目标（勿删）
-# ⚠️ 上面这行 import 不要删：tests/test_plan_e.py 通过字符串路径
+import shutil  # noqa: F401 - Seemingly unused, actually a monkeypatch target for testing (do not delete)
+# ⚠️ Do not delete this import line: tests/test_plan_e.py through string path
 #     monkeypatch.setattr("vulnclaw.modules.vuln_scanner.cross_verify.shutil", fake_sh)
-# 替换本模块的 shutil 以模拟"工具缺失"分支。
-# 见 docs/records/incidents/2026-09-18-ruff-fix-removed-patch-target.md —— 一次 `ruff --fix` 曾按 F401 把这行 import 删掉，导致该测试与 test_cross_biz_rules_run_no_tool 报 AttributeError。
 import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -38,19 +36,8 @@ from vulnclaw.core.task_ledger import ledger_tool_degraded
 from vulnclaw.core.utils import vuln_category
 
 # ============================================================
-# 对照规格表：(匹配关键字, 规格)
-#   kind=nuclei → Nuclei 定向 tags/severity
 # ============================================================
 _CROSS_SPEC = [
-    # 大类级判据（非逐类枚举）：命中即交开源工具对照；未命中走硬证据/审核门兜底。
-    # 2026-10-15：原 `(("cmdi", "command", "rce", "命令"), {"kind": "commix", ...})`
-    #   条目已删除 —— commix 二进制**结构性不可得**（不在
-    #   `core/utils.py::THIRDPARTY_TOOLS` 2706-2865 的 15 项里 ⇒
-    #   `python scan.py setup --download-thirdparty` 永远取不到它），
-    #   见 _runtime_cache/verify/acc/TOOLS_10_GAP.md §9。
-    #   能力未丢：cmdi 引擎本身已做独立 OOB 确认
-    #   （`engines/web_injection_engines.py:1009`「支持 interactsh 外带确认」），
-    #   且本层 fail-open 语义不变（未命中规格 → 走硬证据/审核门兜底）。
     (("ssti", "el_injection", "模板"),
      {"kind": "nuclei", "nuclei_tags": "ssti,template-injection,el-injection", "severity": "critical,high"}),
     (("smuggl", "走私", "te-cl", "transfer-encoding"),
@@ -69,12 +56,11 @@ _CROSS_SPEC = [
      {"kind": "nuclei", "nuclei_tags": "java-deserialization,deserialization,php-deserialization", "severity": "critical,high"}),
     (("jwt", "oauth"),
      {"kind": "nuclei", "nuclei_tags": "jwt,oauth", "severity": "high,medium"}),
-    # 已知漏洞组件：cve 模板匹配面大，severity 收敛在高危段；超时/缺失由 fail-open 兜底。
+    # Known vulnerability components: cve template matching area is large, severity converges to high-risk section; timeouts/missing are covered by fail-open.
     (("cve", "middleware", "中间件", "framework", "框架", "组件", "已知漏洞"),
      {"kind": "nuclei", "nuclei_tags": "cve", "severity": "critical,high"}),
 ]
 
-# E3 业务逻辑类：开源无对照 → 规则化（强制差分/双源证据）
 _BIZ_HINTS = ("idor", "bola", "bopla", "race", "竞态", "越权", "水平越权",
               "垂直越权", "brute", "撞库", "unauth", "越权访问")
 
@@ -100,12 +86,6 @@ def _apply_biz_rule(vuln: Dict) -> None:
     """E3：业务逻辑候选必须有差分/双源证据，否则标记 cross_tool_pending（审核门降档）。"""
     ev = str(vuln.get("evidence", ""))
     ev_l = (ev + " " + str(vuln.get("engine_confidence", ""))).lower()
-    # 2026-10-30 8092 归因：IDOR 相邻差分线（auth_idor_engines.py scan，
-    # method='idor_adjacency'）的 finding 证据写的是"同一会话访问 id=1001 返回与
-    # id=1 不同的有效资源"——这就是差分实证（同一会话两次请求 body 身份差分），
-    # 但旧 has_diff 只认 evidence 里的"差分/双会话/oracle"字样 ⇒ 被误判
-    # "单点无差分证据" → cross_tool_pending=True → 终稿门把 High 压成 Info。
-    # 补两类判据：①method 字段本身即差分线署名；②相邻-ID 差分措辞。
     _method = str(vuln.get("method", "") or "").lower()
     has_diff = (
         ("差分" in ev) or ("双会话" in ev) or ("oracle" in ev_l)
@@ -138,7 +118,7 @@ def _collect_nuclei_hits(out_file: Optional[Path], result: Dict) -> List[dict]:
                 continue
             try:
                 hits.append(json.loads(raw))
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 hits.append({"raw": raw})
     if not hits:
         for raw in (result.get("stdout") or "").splitlines():
@@ -147,7 +127,7 @@ def _collect_nuclei_hits(out_file: Optional[Path], result: Dict) -> List[dict]:
                 continue
             try:
                 hits.append(json.loads(raw))
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 if raw and not raw.startswith("["):
                     hits.append({"raw": raw})
     return hits
@@ -155,11 +135,8 @@ def _collect_nuclei_hits(out_file: Optional[Path], result: Dict) -> List[dict]:
 
 
 
-# ==== 2026-10-25（清单4：单点依赖显式降级）====
-# cross_verify 是 nuclei 的**第 3 个** run_tool 调用点（另两个在 cve_nuclei）。
-# 本层 fail-open：工具缺失/失败一率返回 None 保留引擎原判定。设计如此，但它
-# 同时意味着「交叉验证层整层失效」是完全静默的 —— 报告里看不出哪些 finding
-# 本该被二次确认而没有。故补一条结构化降级事件（不影响任何控制流）。
+# ==== 2026-10-25 (List 4: Explicit degradation of single-point dependencies) ====
+# This layer uses fail-open: missing tools or failures always return None, retaining the engine's original judgment. Designed this way, but it
 _CROSS_NUCLEI_CAPABILITY = "cross_check"
 _CROSS_NUCLEI_FALLBACK_PATH = (
     "rule_based_triage: cross_verify._apply_biz_rule / 硬证据判据（差分·双会话·"
@@ -176,7 +153,7 @@ def _cross_nuclei_degrade(url: str, result: Dict) -> None:
             reason=reason, engine="nuclei", target=str(url or ""),
             source="cross_verify", call_site="cross_verify._run_nuclei",
         )
-    except Exception:  # noqa: BLE001 - 账本故障不得影响判定
+    except Exception:  # noqa: BLE001 - Account failure must not affect judgment
         pass
     try:
         logger.debug(
@@ -203,20 +180,16 @@ async def _run_nuclei(vuln: Dict, spec: Dict) -> Optional[bool]:
             "-timeout", str(min(timeout, 40)),
             "-tags", spec["nuclei_tags"],
         ]
-        # 2026-10-25（清单4）：run_tool **抛异常**时此前一路冒泡到 cross_check_findings
-        # 的 except Exception: logger.debug —— debug 级在默认日志级别下不可见，
-        # 等于整层静默失效。这里就地收口为与"返回失败"同一条降级路径。
+        # Is equivalent to the entire layer being silent and failing. Here, it closes locally to the same downgrade path as 'return failure'.
         try:
             result = await run_tool("nuclei", args=args, timeout=timeout)
-        except Exception as exc:  # noqa: BLE001 - 对照层 fail-open，绝不向上冒泡
+        except Exception as exc:  # noqa: BLE001 - Contrast layer fail-open, never bubble up
             _cross_nuclei_degrade(url, {"error": f"{type(exc).__name__}: {exc}"})
             return None
         in_file = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else ""
         if not result.get("success") and not in_file:
-            # 2026-10-25（清单4）：本层是 fail-open（返回 None ⇒ 保留引擎原判定），
-            # 所以「nuclei 不可用」**不会**让扫描失败——正因如此，静默返回 None
-            # 会让整层交叉验证悄悄消失：报告里既无 cross_tool_confirmed 也无
-            # 任何解释。这里落一条结构化降级事件，写明降级到规则化对照。
+            # 2026-10-25 (List 4): This layer is fail-open (return None ⇒ retain engine's original judgment),
+            # So 'nuclei unavailable' **will not** cause the scan to fail - that's why it silently returns None
             _cross_nuclei_degrade(url, result)
             return None
         hits = _collect_nuclei_hits(out_file, result)
@@ -260,7 +233,7 @@ async def cross_check_findings(findings: List[dict]) -> int:
                 changed = await _run_spec(vuln, spec)
                 if changed is not None:
                     checked += 1
-            except Exception as exc:  # 对照失败绝不影响原判定  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # Comparison failure does not affect the original judgment # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
                 logger.debug(f"[交叉验证层] 对照异常（忽略）: {exc}")
 
     await asyncio.gather(*(_one(v) for v in findings))

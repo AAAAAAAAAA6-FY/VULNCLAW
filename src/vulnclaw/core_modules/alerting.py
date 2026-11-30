@@ -4,7 +4,6 @@
 # This file is part of VULNCLAW / pentest_platform.
 # Licensed under GNU Affero General Public License v3.0 or later.
 
-# core_modules/alerting.py（R3 迁移自 core/alerting.py）
 """
 告警模块：支持钉钉、飞书、企业微信 Webhook
 功能：
@@ -71,12 +70,10 @@ class AlertSender:
         if url:
             full_message += f"\n\n🔗 URL: {url}"
 
-        # P4-5: 构建结构化卡片（未启用卡片时退化为纯文本）
         card = None
         if settings.alert_card_enabled:
             card = self._build_card(title, message, severity, url, finding)
 
-        # 带重试的发送
         for attempt in range(self._max_retries):
             try:
                 if "dingtalk" in self.webhook_url or "ding" in self.webhook_url:
@@ -93,14 +90,13 @@ class AlertSender:
 
                 if attempt < self._max_retries - 1:
                     await asyncio.sleep(self._retry_delay * (attempt + 1))
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process;
                 logger.error(f"❌ 告警发送失败 (尝试 {attempt + 1}/{self._max_retries}): {e}")
                 if attempt < self._max_retries - 1:
                     await asyncio.sleep(self._retry_delay * (attempt + 1))
 
         return False
 
-    # ---------------- P4-5: 富文本卡片 ----------------
     @staticmethod
     def _build_card(
         title: str,
@@ -205,10 +201,10 @@ class AlertSender:
                         if isinstance(data, dict) and data.get("errcode") not in (0, None):
                             logger.warning(f"⚠️ 钉钉告警返回异常: {str(data)[:200]}")
                             return False
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process;
                         audit_suppressed()
                     return True
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process;
             logger.error(f"❌ 钉钉告警发送失败: {e}")
             return False
 
@@ -256,10 +252,10 @@ class AlertSender:
                         if isinstance(data, dict) and data.get("code") not in (0, None):
                             logger.warning(f"⚠️ 飞书告警返回异常: {str(data)[:200]}")
                             return False
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process;
                         audit_suppressed()
                     return True
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process;
             logger.error(f"❌ 飞书告警发送失败: {e}")
             return False
 
@@ -285,7 +281,7 @@ class AlertSender:
                     payload = {"msgtype": "text", "text": {"content": message}}
                 async with session.post(self.webhook_url, json=payload, timeout=10) as resp:
                     return resp.status == 200
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process;
             logger.error(f"❌ 企业微信告警发送失败: {e}")
             return False
 
@@ -308,7 +304,7 @@ class AlertSender:
                     })
                 async with session.post(self.webhook_url, json=payload, timeout=10) as resp:
                     return resp.status in (200, 201, 204)
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process;
             logger.error(f"❌ 通用告警发送失败: {e}")
             return False
 
@@ -377,7 +373,7 @@ async def alert_findings(findings: List[Dict], min_severity: str = "high") -> in
         if ok:
             sent += 1
         if not is_critical:
-            await asyncio.sleep(1)  # 非致命级别错开，缓解限频
+            await asyncio.sleep(1)
     if sent:
         logger.info(f"📣 [告警] 已发送 {sent} 条卡片告警")
     return sent

@@ -60,10 +60,8 @@ __all__ = [
 
 # ---------------------------------------------------------------- severity
 
-#: 标准五档与序（index 越大档位越低）。
 SEVERITY_LEVELS: Tuple[str, ...] = ("Critical", "High", "Medium", "Low", "Info")
 
-#: 档位 → 序号（rank 越大越低危）。UNKNOWN 视为最低档（=Info 的 rank）。
 SEVERITY_RANK: Dict[str, int] = {
     "Critical": 0,
     "High": 1,
@@ -73,7 +71,7 @@ SEVERITY_RANK: Dict[str, int] = {
     "UNKNOWN": 4,
 }
 
-#: 标准五档（Title 形态，大小写敏感契约）——与 vulnspec.loader 对齐。
+# note archived during the English-only comment cleanup; the original Chinese text is kept in the archive
 SEVERITY_RANK_DOC = SEVERITY_LEVELS
 
 
@@ -84,7 +82,7 @@ def _fallback_canonical_severity(value: object) -> str:
     """
     try:
         key = str(value or "").strip().upper()
-    except Exception:  # noqa: BLE001 - 归一化绝不抛异常
+    except Exception:  # noqa: BLE001 - Normalization never throws exceptions
         return "UNKNOWN"
     canon = {
         "CRITICAL": "Critical",
@@ -105,9 +103,9 @@ def _fallback_canonical_severity(value: object) -> str:
     return canon.get(key, "UNKNOWN")
 
 
-try:  # 唯一入口优先；独立部署退化时用回退实现
+try:
     from vulnclaw.core.vulnspec.loader import canonical_severity as _canonical_severity
-except ImportError:  # pragma: no cover - 独立部署退化
+except ImportError:  # pragma: no cover - Independent deployment degradation
     _canonical_severity = _fallback_canonical_severity
 
 
@@ -174,17 +172,13 @@ def _build_contracts() -> Dict[str, FindingContract]:
     def add(t: str, sev: str) -> None:
         contracts[t] = _c(t, sev)
 
-    # ---- SecurityHeadersEngine：动态 type 模板逐 header 展开 ----
-    # （SECURITY_HEADERS 是类内静态字典、无 settings 覆盖 ⇒ max_severity
-    #   取静态默认 severity 安全。）
     sh_missing = {
-        # header: (severity 默认, required)
         "Strict-Transport-Security": ("High", True),
         "Content-Security-Policy": ("High", True),
         "X-Frame-Options": ("Medium", True),
         "X-Content-Type-Options": ("Medium", True),
         "Referrer-Policy": ("Medium", True),
-        "Permissions-Policy": ("Low", True),  # required=False，契约仍注册（保险）
+        "Permissions-Policy": ("Low", True),  # Required=False, the contract is still registered (insurance)
         "X-XSS-Protection": ("Low", False),
         "Cache-Control": ("Medium", False),
         "Pragma": ("Low", False),
@@ -193,6 +187,12 @@ def _build_contracts() -> Dict[str, FindingContract]:
         add(f"缺少安全头: {header}", sev)
         add(f"建议添加安全头: {header}", "Low")
 
+    # 2026-11-17: form-post chain contracts (stable type strings; the probe
+    # kind lives in evidence, never in the type -- dynamic types break the gate)
+    add("表单POST注入-疑似", "Medium")
+    add("登录/注册SQL注入-疑似(行为差异)", "High")
+    add("存储型XSS(表单POST回写)", "High")
+    add("认证绕过(表单SQL注入)", "High")
     add("X-Content-Type-Options 配置错误", "Medium")
     add("Referrer-Policy 配置弱", "Low")
     add("Cache-Control 缺乏缓存控制", "Medium")
@@ -208,7 +208,6 @@ def _build_contracts() -> Dict[str, FindingContract]:
 
     add("X-Frame-Options 配置无效", "Medium")
 
-    # ---- Cookie / 信息泄露 ----
     add("Cookie 缺乏 Secure 标志", "Medium")
     add("Cookie 缺乏 HttpOnly 标志", "Medium")
     add("Cookie 缺乏 SameSite 标志", "Low")
@@ -217,7 +216,7 @@ def _build_contracts() -> Dict[str, FindingContract]:
     for label in ("HTML 注释", "数据库用户名", "数据库密码", "API Key"):
         add(f"响应体包含敏感信息: {label}", "Medium")
 
-    # ---- SecurityHeadersEngine：综合评分（severity 动态变量，契约取实际可达最高档）----
+    # ---- SecurityHeadersEngine: Comprehensive score (severity dynamic variable, contract takes the highest actual level) ----
     add("Security Headers 综合评分", "High")
 
     # ---- HostHeaderEngine ----
@@ -232,7 +231,6 @@ def _build_contracts() -> Dict[str, FindingContract]:
     for payload in ("//evil.com", "https://evil.com", "http://evil.com"):
         add(f"开放重定向(全局-{payload})", "Medium")
 
-    # ---- CachePoisonEngine：静态头清单（TEST_HEADERS 13 条 + EXTRA 6 条）----
     _cp_headers = [
         "X-Forwarded-Host", "X-Forwarded-For", "X-Original-URL",
         "X-Rewrite-URL", "X-HTTP-Method-Override", "X-Forwarded-Scheme",
@@ -255,7 +253,7 @@ def _build_contracts() -> Dict[str, FindingContract]:
     return contracts
 
 
-#: type → 契约注册表（引擎发射的**唯一权威**）。
+# Type → Contract registry (the **sole authoritative** one emitted by the engine).
 CONTRACTS: Dict[str, FindingContract] = _build_contracts()
 
 
@@ -287,21 +285,20 @@ def emit(
 
     contract = CONTRACTS.get(ftype)
     if contract is None:
-        # 闸门①：未注册 type 一律拒收（防漂移、防拼写漂移、防"绕过契约"）
+        # Gate ①: All unregistered types are rejected (preventing drift, preventing spelling drift, preventing 'bypassing the contract')
         return EmitResult(status="REJECTED", reason="unregistered_type", finding=None)
 
-    finding = dict(draft)  # 拷贝，不污染调用方 draft
+    finding = dict(draft)
 
     reasons: list[str] = []
     status: Literal["PASS", "DOWNGRADED", "REJECTED", "MISSING_EVIDENCE"] = "PASS"
 
-    # ---- 闸门②：severity 归一 + 超档降级 ----
     raw_sev = finding.get("severity")
     canon = _canonical_severity(raw_sev)
     unknown_note = ""
     if canon == "UNKNOWN":
         unknown_note = "unknown_severity"
-        canon = "Info"  # UNKNOWN 视为最低档
+        canon = "Info"
 
     max_rank = SEVERITY_RANK.get(contract.max_severity, 4)
     if SEVERITY_RANK[canon] < max_rank:
@@ -314,7 +311,7 @@ def emit(
     if unknown_note:
         reasons.append(unknown_note)
 
-    # ---- 闸门③：非 application 来源的高危降档（11-01 事故机制化）----
+    # ---- Gate ③: High-risk demotion from non-application sources (mechanized 11-01 incident mechanism) ----
     origin = None
     if isinstance(response_context, dict):
         origin = response_context.get("origin")
@@ -329,7 +326,6 @@ def emit(
         if status == "PASS":
             status = "DOWNGRADED"
 
-    # ---- 闸门④：必需证据缺失 ----
     missing = [k for k in contract.required_evidence_keys if not finding.get(k)]
     if missing:
         if str(contract.on_missing).upper() == "DOWNGRADE":
@@ -346,6 +342,6 @@ def emit(
     if not reasons:
         return EmitResult(status="PASS", reason="", finding=finding)
 
-    # 结构化 reason：原因码按管道连接，保证日志/统计可 grep
-    # （PASS 但带 unknown_severity 说明时也保留 reason）
+    # Structured reason: reason codes are connected by pipeline, ensuring logs/statistics can be grep
+    # (PASS but with unknown_severity also retains reason)
     return EmitResult(status=status, reason="|".join(reasons), finding=finding)

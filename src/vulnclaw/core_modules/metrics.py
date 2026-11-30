@@ -4,7 +4,6 @@
 # This file is part of VULNCLAW / pentest_platform.
 # Licensed under GNU Affero General Public License v3.0 or later.
 
-# core_modules/metrics.py（R3 迁移自 core/metrics.py）
 """
 Prometheus 指标暴露模块 - 完整版
 可选功能：通过 --metrics-port 启用
@@ -14,7 +13,7 @@ import random
 from vulnclaw.core.logger import logger
 
 try:
-    from prometheus_client import Counter, Gauge, Histogram, Summary, start_http_server, CollectorRegistry, REGISTRY  # noqa: F401  (可用性探测)
+    from prometheus_client import Counter, Gauge, Histogram, Summary, start_http_server, CollectorRegistry, REGISTRY  # noqa: F401 (Availability detection)
     PROMETHEUS_AVAILABLE = True
 except ImportError:
     PROMETHEUS_AVAILABLE = False
@@ -63,7 +62,6 @@ class Metrics:
     """指标收集器"""
 
     def __init__(self, request_sample_rate: float = 1.0):
-        # 高频请求埋点采样率：1.0=全量；0.1=仅记录 10% 请求（降低 CPU 开销）
         self._request_sample_rate = request_sample_rate
         if not PROMETHEUS_AVAILABLE:
             self._enabled = False
@@ -79,7 +77,6 @@ class Metrics:
             self.scanned_urls = DummyGauge()
             self.tokens_used = DummyGauge()
             self.engine_failures = DummyCounter()
-            # 工作流8：可观测性补齐（扫描成功率/OOB/队列/worker/死信/引擎耗时）
             self.scan_results = DummyCounter()
             self.oob_events = DummyCounter()
             self.queue_length = DummyGauge()
@@ -121,8 +118,7 @@ class Metrics:
             buckets=[0.1, 0.5, 1, 2, 5, 10, 30, 60],
             registry=self.registry
         )
-        # 部分 prometheus_client 版本移除/不支持 Summary quantiles —— 尝试带分位数创建，
-        # 失败则稳健降级（保留 count/sum，import/调用不炸）。
+        # Failure leads to stable degradation (preserving count/sum, import/call does not explode).
         try:
             self.response_latency = Summary(
                 'scanner_response_latency_seconds',
@@ -130,7 +126,7 @@ class Metrics:
                 quantiles=(0.5, 0.9, 0.95, 0.99, 0.999),
                 registry=self.registry,
             )
-        except TypeError:  # noqa: BLE001 - 该版本不支持 quantiles，回退纯 count/sum
+        except TypeError:  # noqa: BLE001 - This version does not support quantiles, fallback to pure count/sum
             logger.warning("⚠️ prometheus_client 不支持 Summary quantiles，降级为 count/sum")
             self.response_latency = Summary(
                 'scanner_response_latency_seconds',
@@ -158,7 +154,6 @@ class Metrics:
             ['engine'],
             registry=self.registry
         )
-        # ===== 工作流8：可观测性补齐 =====
         self.scan_results = Counter(
             'scanner_scan_results_total',
             'Scan outcomes (success/failed/timeout/partial) — 扫描成功率',
@@ -201,7 +196,6 @@ class Metrics:
     def inc_request(self, method: str, status: int):
         if not self._enabled:
             return
-        # 高频埋点采样：sample_rate < 1.0 时仅记录部分请求，降低 CPU 开销
         if self._request_sample_rate < 1.0 and random.random() >= self._request_sample_rate:
             return
         status_str = str(status)
@@ -245,7 +239,6 @@ class Metrics:
         if self._enabled:
             self.tokens_used.set(tokens)
 
-    # ===== 工作流8：可观测性补齐（未启用时全部 no-op）=====
     def inc_scan_result(self, result: str):
         """扫描结局计数：success / failed / timeout / partial（成功率 = success / total）。"""
         if self._enabled:
@@ -311,7 +304,7 @@ def start_metrics_server(port: int = 9090, addr: str | None = None):
         try:
             from vulnclaw.config.settings import settings as _st
             addr = str(getattr(_st, "metrics_bind_addr", "") or "127.0.0.1")
-        except Exception:  # noqa: BLE001 - 配置不可用时不得阻断指标启动
+        except Exception:  # noqa: BLE001 - Configuration unavailability must not block metric startup
             addr = "127.0.0.1"
     try:
         metrics = get_metrics()
@@ -326,7 +319,7 @@ def start_metrics_server(port: int = 9090, addr: str | None = None):
                 )
         else:
             logger.warning("⚠️ 指标注册表为空，无法启动服务器")
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.warning(f"⚠️ 启动指标服务器失败: {e}")
 
 
@@ -334,7 +327,6 @@ __all__ = ['get_metrics', 'start_metrics_server', 'Metrics']
 
 
 # ============================================================
-# SP8: AI 成本/用量台账（机器事实，JSONL 追加写）
 # ============================================================
 import json  # noqa: E402
 import os  # noqa: E402
@@ -342,7 +334,6 @@ import threading  # noqa: E402
 import time  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-# src/vulnclaw/core_modules/metrics.py → 项目根（parents[3]）
 ROOT = Path(__file__).resolve().parents[3]
 _USAGE_LOCK = threading.Lock()
 
@@ -385,14 +376,14 @@ class UsageLedger:
             with _USAGE_LOCK:
                 with cls.path().open("a", encoding="utf-8") as f:
                     f.write(json.dumps(row, ensure_ascii=False) + "\n")
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             try:
                 import logging as _logging
 
                 _logging.getLogger(__name__).warning(
                     "⚠️ 成本台账写入失败，该行丢失（账本不再完整）: %s: %s",
                     type(exc).__name__, exc)
-            except Exception:  # noqa: BLE001 - 告警本身失败就真的只能放弃
+            except Exception:  # noqa: BLE001 Alert failure really means only giving up
                 pass
 
     @classmethod
@@ -408,7 +399,7 @@ class UsageLedger:
                     continue
                 try:
                     out.append(json.loads(line))
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                     continue
         return out
 

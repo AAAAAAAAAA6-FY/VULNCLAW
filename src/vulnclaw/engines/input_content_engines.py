@@ -22,10 +22,6 @@ from vulnclaw.engines.base import BaseEngine
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse as _urlparse_url
 
-# 敏感信息扫描的输入长度上限（ReDoS 护栏，2026-10-03）。
-# 背景：下游 15+ 条正则对全文逐条 `re.findall`，而 text 上游只受 MAX_RESPONSE_SIZE
-# （默认 50MB）约束 ⇒ 目标方返回一段长 base64/字典文本即可让 `email` 模式退化成
-# Θ(n²) 回溯。2MB 足以覆盖真实页面里全部有意义的敏感信息。
 _SENSITIVE_SCAN_LIMIT = 2 * 1024 * 1024
 
 
@@ -45,25 +41,19 @@ class FileUploadEngine(BaseEngine):
     name = "file_upload"
     description = "文件上传漏洞检测引擎"
 
-    # ===== 优先测试的参数名 =====
     priority_params = [
         "file", "upload", "image", "avatar", "profile",
         "picture", "photo", "attachment", "document",
         "media", "content", "asset", "import", "files",
         "photo", "logo", "banner", "icon", "thumbnail"
     ]
-    # ===== 扫描预算护栏（2026-10-21，R17 /upload 漏报修复）=====
-    # 外层对单个引擎任务的硬上限是 settings.engine_task_timeout_s（默认 90s），
-    # phases_executor 用 asyncio.wait_for 超时即"判失败出队(不重试)"。
-    # 本引擎此前无论端点多少都逐端点跑满 15 个测试文件 × 3 个参数名 + 4 套绕过 +
-    # 竞争条件（rps=2 时最坏 45 次 POST/端点），实测 3~5 分钟 ⇒ 稳定被超时杀掉、
-    # 零 finding。下面三个常量把它改成"预算内扫"，与具体站点无关。
-    _MAX_UPLOAD_TARGETS = 12    # 单轮最多实测多少个上传端点
-    _BUDGET_SAFETY = 0.7        # 用掉单任务上限的多少比例后停止发请求
-    _TIMEOUT_BUDGET_S = 90.0    # settings 取不到时的兜底上限
+    # phases_executor uses asyncio.wait_for timeout to "judge failure and remove from queue (no retry)".
+    # Race condition (worst 45 POSTs/endpoints at rps=2), measured 3~5 minutes ⇒ Stably killed by timeout
+    _MAX_UPLOAD_TARGETS = 12
+    _BUDGET_SAFETY = 0.7
+    _TIMEOUT_BUDGET_S = 90.0
 
 
-    # ===== 测试文件类型 =====
     TEST_FILES = [
         # (filename, content, description, content_type)
         ("test.php", "<?php echo 'test'; ?>", "PHP文件", "application/octet-stream"),
@@ -88,37 +78,20 @@ class FileUploadEngine(BaseEngine):
         ("shell.php%00.jpg", "<?php echo 'test'; ?>", "空字节绕过", "image/jpeg"),
     ]
 
-    # ===== 上传成功标志（2026-11-08 收紧：只认**特异**短语）=====
-    # 旧口径是"任意子串命中裸词"（ok / saved / created / success / uploaded）：
-    #   · 'ok' 会命中 book / took / look，'saved' 会命中 unsaved，
-    #     'created' 会命中 recreated ⇒ 成功判定近乎恒真；
-    #   · 旧 test_upload 判成功时**完全不看 status_code** ⇒ 4xx/5xx 错误页
-    #     里出现这些词也报 High『文件上传漏洞』（误报放大器）。
-    # 现口径：裸 'ok' / 'saved' / 'created' / 'success' **一律不算成功标志**，
-    # 只认自带上传语义（upload / file / 上传 / 文件）的特异短语，
-    # 或 'upload' 与 'success' 的邻近共现（见 _match_success_indicator）。
     SUCCESS_INDICATORS = [
-        # 英文特异短语
         "uploaded successfully", "successfully uploaded", "upload success",
         "upload successful", "upload succeeded", "upload completed",
         "upload finished", "upload ok", "uploaded ok", "upload received",
         "file uploaded", "file saved", "file created", "file stored",
         "file was saved", "file was created", "image uploaded",
-        # 中文特异短语
         "上传成功", "上传完成", "上传完毕", "上传已成功", "文件上传成功",
         "文件保存成功", "存储成功", "保存成功", "写入成功",
     ]
 
-    #: 'upload' 与 'success'（或 '上传' 与 '成功'）的邻近共现窗口（字符）
     _SUCCESS_PROXIMITY_WINDOW = 40
 
-    #: 非 2xx 响应的留痕类型前缀（每个端点只留一条 Info）
     _FAILURE_TRACE_TYPE = "文件上传-异常响应"
 
-    # ===== 服务端错误指纹（异常响应的**特异**证据）=====
-    # 旧口径用 'error' / 'denied' / 'permission' / 'php' / 'script' / 'execute' /
-    # 'syntax' / 'exception' 这类通用词做子串匹配 ⇒ 几乎任何错误页都命中。
-    # 现只认语言/框架级指纹（fatal error、栈回溯、SQLSTATE、框架异常……）。
     ERROR_SIGNATURES = [
         (r'(?i)fatal\s+error\s*:', '运行时 fatal error'),
         (r'(?i)uncaught\s+exception', '未捕获异常'),
@@ -138,18 +111,14 @@ class FileUploadEngine(BaseEngine):
         (r'(?i)\[error\]\s+\d+#\d+:.*\b(?:php|script|upstream)\b', 'Web 服务器错误日志'),
     ]
 
-    # ===== 成功标志识别的补充规则（2026-11-08）=====
-    #: 'success' 家族词（单词边界 ⇒ 不命中 unsuccessful / successly）
     _SUCCESS_WORD_RE = re.compile(r'(?i)\b(?:success|successful|successfully)\b|成功')
-    #: 'upload' 家族词
     _UPLOAD_WORD_RE = re.compile(r'(?i)\b(?:upload|uploaded|uploading)\b|上传')
-    #: 否定语境（命中即不算成功标志，如 not / failed / 失败）
+    #: Negate context (hit does not count as a success indicator, e.g., not / failed / failure)
     _NEGATION_RE = re.compile(
         r'(?i)(?:\b(?:not|failed|failure|unsuccessful|denied|cannot|unable|invalid)\b'
         r'|失败|未成功|不成功|拒绝)'
     )
 
-    # ===== 路径泄露模式 =====
     PATH_PATTERNS = [
         r'/(?:uploads?|files|media|images?|assets?|storage)/[^"\'\s<>]+',
         r'/(?:tmp|temp|upload)/[^"\'\s<>]+',
@@ -170,14 +139,6 @@ class FileUploadEngine(BaseEngine):
         """
         文件上传检测入口
         """
-        # 2026-10-30 hard_lab(8091) 误报归因：旧逻辑 URL 小写含 'profile' 等任意子串
-        # 即判"文件上传端点发现"，/idor/profile/1（个人资料页，无任何上传语义）被误报。
-        # 改为两级判据（fail-closed）：
-        # 1) 路径触发词收窄为强上传语义词（upload/import/avatar/attachment/上传 等），
-        #    'profile'/'image'/'photo'/'media' 这类普通业务词不再单独触发；
-        # 2) 路径词命中后还需端点响应确有上传表单（multipart/form-data 或
-        #    <input type=file，口径对齐 vulnspec/builtin.py file_upload_point spec），
-        #    或参数名本身属上传语义集，才出"端点发现"。
         url_lower = url.lower()
         path_part = url_lower.split('?')[0]
         strong_path_keywords = ['upload', 'import', 'avatar', 'attachment', '上传']
@@ -196,7 +157,6 @@ class FileUploadEngine(BaseEngine):
                 or re.search(r'(?i)<input[^>]+type\s*=\s*["\']?file', body_text)
             )
             if not has_upload_form:
-                # 路径词命中但页面无上传表单、参数亦无上传语义 → 不判上传端点
                 return None
         return {
             'url': url,
@@ -208,7 +168,6 @@ class FileUploadEngine(BaseEngine):
         }
 
     # ============================================================
-    # 上传端点发现
     # ============================================================
 
     async def discover_endpoints(
@@ -230,12 +189,6 @@ class FileUploadEngine(BaseEngine):
         if not base:
             return []
 
-        # 2026-10-21 修复（R17 /upload 漏报根因之一）：此前直接拿 base_url 拼候选路径，
-        # 而全局调度传入的 target 常常**带路径**（http://h:8090/upload），于是候选变成
-        # /upload/upload、/upload/file 这类不存在的 URL，30 次探测全部空转
-        #（实测 target=/upload ⇒ 33 个 /upload/... 怪路径、0 命中）。
-        # 修法：路径候选一律相对 **origin** 探测，同时把 base 自身也当候选
-        #（它本身可能正是那个上传页）。
         origin = _url_origin(base)
 
         candidates: List[str] = []
@@ -252,12 +205,10 @@ class FileUploadEngine(BaseEngine):
             if not isinstance(raw, str) or not raw:
                 continue
             clean = raw.split('?')[0].rstrip('/')
-            # 同 origin 收窄：绝不把上传请求发到站外
             if clean and _url_origin(clean) == origin:
                 _add(clean)
         _add(base)
 
-        # 检查常见上传路径
         upload_paths = [
             "/upload", "/uploads", "/file", "/files", "/media", "/assets",
             "/api/upload", "/api/uploads", "/api/file", "/api/files",
@@ -286,7 +237,6 @@ class FileUploadEngine(BaseEngine):
                 logger.debug("suppressed exception (engine audit)")
                 continue
 
-            # fail-closed：仅 200 且页面确实带文件上传表单才算上传端点
             if status == 200 and self._looks_like_upload_page(text):
                 endpoints.append(test_url)
                 logger.info(f"📎 发现文件上传端点: {test_url}")
@@ -353,7 +303,6 @@ class FileUploadEngine(BaseEngine):
         return out
 
     # ============================================================
-    # 核心上传检测
     # ============================================================
 
     async def test_upload(
@@ -374,14 +323,12 @@ class FileUploadEngine(BaseEngine):
         """
         filename, content, description, content_type = test_file
 
-        # 尝试不同的参数名
         param_names = [param_name, "file", "upload", "image", "avatar", "photo", "picture", "media", "attachment"]
         if param_name and param_name not in param_names:
             param_names.insert(0, param_name)
 
         for pname in param_names[:3]:
             try:
-                # 创建 multipart form data
                 data = aiohttp.FormData()
                 data.add_field(pname, content, filename=filename, content_type=content_type)
 
@@ -399,13 +346,6 @@ class FileUploadEngine(BaseEngine):
                     status = resp.status
                     text = await resp.text()
 
-                # ===== 检测上传成功（2026-11-08 收紧判据）=====
-                # 三条件缺一不可：
-                #   (a) HTTP 状态 2xx；
-                #   (b) 命中**特异**成功标志（裸 ok/saved/created/success 不算）；
-                #   (c) 响应回显了本次上传的 filename 或提取到的 filepath。
-                # 旧逻辑只看「文本里有没有裸词」，完全不看 status_code ⇒
-                # 任何 4xx/5xx 错误页只要出现 ok/saved/created 就报 High。
                 ok, indicator, filepath = self._assess_upload_success(
                     status, text, filename
                 )
@@ -428,7 +368,6 @@ class FileUploadEngine(BaseEngine):
                         'status': status,
                         'recommendation': '限制文件类型，执行内容验证'
                     }
-                    # B2: 上传后回连访问验证（确认是否可被公开访问甚至被解析执行）
                     access = await self._verify_uploaded_access(
                         upload_url, filepath, filename, session, content=content
                     )
@@ -446,29 +385,15 @@ class FileUploadEngine(BaseEngine):
                             '将上传目录与 Web 目录隔离并禁用其脚本执行权限，'
                             '校验文件内容类型、随机重命名存储，禁止直接返回可访问路径'
                         )
-                        # 2026-11-05 攻击链 C 路：把上传回执写回 finding，键名与
-                        # phases_executor._chain_upload（:2111-2112）读取的完全一致。
-                        # 只有 access 非 None（即 assess_upload_artifact 判 PROVEN、
-                        # 取回内容 == 本次上传内容）时才走到这里；取回的是表单页/
-                        # 软 404 ⇒ _verify_uploaded_access 返回 None ⇒ 绝不写这三键、
-                        # 绝不声称产物可访问。此前恒缺 ⇒ 链判据第 1/2 层永不可达。
                         finding['upload_artifact_locator'] = access['locator']
                         finding['upload_content_hash'] = access['content_hash']
                         finding['upload_claim_id'] = access.get('claim_id', '')
                     return finding
 
-                # ===== 非 2xx：只允许 Info 留痕，且必须写明 status =====
-                # 2026-11-08：异常响应分支由「通用词（error/denied/php/…）命中」
-                # 改为「语言/框架级错误指纹命中」，并把 severity 降到 Info ——
-                # 非 2xx 一律不得产出任何『文件上传漏洞』High finding；
-                # 非 2xx 的其它留痕也只允许 Info（路径泄露分支因此只对 2xx 生效）。
-                # ===== 非 2xx：只允许 Info 留痕，且必须写明 status =====
-                # 2026-11-08：异常响应分支由「通用词（error/denied/php/…）命中」
-                # 改为「语言/框架级错误指纹命中」，并把 severity 降到 Info ——
-                # 非 2xx 一律不得产出任何『文件上传漏洞』High finding；
-                # 非 2xx 的其它留痕也只允许 Info（路径泄露分支因此只对 2xx 生效）。
-                # 2026-11-08（第二轮）：异常响应只能算「疑似」—— 通用错误词 +
-                # 长响应体本身不构成漏洞证据 ⇒ 固定 Info + needs_manual 交人工复核。
+                # ===== Non-2xx: Only allow Info traces, and must specify status =====
+                # Non-2xx must not produce any 'File Upload Vulnerability' High findings
+                # ===== Non-2xx: Only allow Info traces, and must specify status =====
+                # Non-2xx must not produce any 'File Upload Vulnerability' High findings
                 if not (200 <= self._status_int(status) < 300):
                     signature = self._match_error_signature(text)
                     if signature:
@@ -488,10 +413,8 @@ class FileUploadEngine(BaseEngine):
                             'status': status,
                             'recommendation': '检查服务器错误日志并人工复核该响应'
                         }
-                    # 无特异错误指纹 ⇒ fail-closed，不留痕。
                     return None
 
-                # ===== 检测路径泄露（仅 2xx）=====
                 path = self._extract_filepath(text)
                 if path:
                     return {
@@ -514,7 +437,6 @@ class FileUploadEngine(BaseEngine):
         return None
 
     # ============================================================
-    # 响应分析
     # ============================================================
 
     async def _verify_uploaded_access(
@@ -553,11 +475,9 @@ class FileUploadEngine(BaseEngine):
                 candidates.append(filepath)
             else:
                 candidates.append(base + (filepath if filepath.startswith("/") else "/" + filepath))
-        # 兜底：尝试常见上传目录
         for folder in ("/uploads/", "/upload/", "/files/", "/static/uploads/", "/media/"):
             candidates.append(base + folder + filename)
 
-        # 本次上传内容的哈希（绑定判据的唯一期望值来源）
         import hashlib as _hashlib
 
         expect_hash = _hashlib.sha256(
@@ -578,22 +498,14 @@ class FileUploadEngine(BaseEngine):
                 upload_artifact_locator=url,
                 upload_content_hash=expect_hash,
             )
-            # 只有"取回内容 == 本次上传内容"才算产物真的可访问。
-            # 注意：`uploaded_code_executed`（第 2 层）需要上传后生成的挑战，
-            # 本引擎没有该观测 ⇒ 只能到第 1 层，**不得**声称"被解析执行"。
+            # Note: `uploaded_code_executed` (2nd layer) requires challenges generated after upload,
+            # This engine does not have this observation ⇒ Can only reach the 1st layer, **must not** claim 'parsed and executed'.
             if str(verdict.get("verdict") or "") == VERDICT_PROVEN:
                 return {
                     "url": url,
                     "status": status,
                     "echoed": True,
                     "claim_id": str(verdict.get("claim_id") or ""),
-                    # 2026-11-05 攻击链 C 路：把本次上传的**回执**（产物定位 + 内容
-                    # 哈希）一并返回给调用点，供其写回 finding。此前只回 url/status/
-                    # echoed/claim_id ⇒ test_upload 无从写回 ⇒ phases_executor
-                    # ._chain_upload（:2111-2112 读 upload_artifact_locator /
-                    # upload_content_hash）恒拿到 None ⇒ 第 1/2 层判据在生产路径
-                    # 上永远不可达。只有 PROVEN（取回内容 == 本次上传内容）才走到
-                    # 这里；哈希口径与 chain_proof._sha256_text 完全一致
                     # （str + utf-8/replace）。
                     "content_hash": expect_hash,
                     "locator": url,
@@ -671,7 +583,6 @@ class FileUploadEngine(BaseEngine):
                 return f"upload↔success 共现（{snippet[:120]}）"
         return None
 
-    #: 子句分隔符（否定词只看同一子句，别把上一句的错误带到下一句）
     _CLAUSE_SEP_RE = re.compile(r'[\n\r.;!?\u3002\uff1b\uff01\uff1f]')
 
     def _has_negation(self, text: str, idx: int, window: int = 30) -> bool:
@@ -741,14 +652,12 @@ class FileUploadEngine(BaseEngine):
         for pattern in self.PATH_PATTERNS:
             matches = re.findall(pattern, text, re.I)
             if matches:
-                # 过滤掉明显的 URL 编码
                 for match in matches:
                     if '%' not in match or len(match) > 20:
                         return match[:200]
         return None
 
     # ============================================================
-    # MIME 类型绕过
     # ============================================================
 
     async def test_mime_bypass(
@@ -770,7 +679,6 @@ class FileUploadEngine(BaseEngine):
             ("shell.php", "<?php echo 'test'; ?>", "PHP (MIME绕过)", "image/gif"),
             ("shell.php", "<?php echo 'test'; ?>", "PHP (MIME绕过)", "application/octet-stream"),
             ("shell.asp", "<% Response.Write(\"test\") %>", "ASP (MIME绕过)", "image/jpeg"),
-            # 内容型绕过：魔数头 + 代码（验证是否可通过白名单内容校验但被当脚本保存/执行）
             ("shell.php", "GIF89a\x01\x00\x01\x00\x00\x00\x00;<?php echo 'test'; ?>", "PHP (内容型绕过-GIF魔数)", "image/gif"),
             ("shell.php", "\xff\xd8\xff\xe0<?php echo 'test'; ?>", "PHP (内容型绕过-JPEG魔数)", "image/jpeg"),
             ("shell.png", "\x89PNG\r\n\x1a\n<?php echo 'test'; ?>", "PHP (内容型绕过-PNG魔数)", "image/png"),
@@ -791,7 +699,6 @@ class FileUploadEngine(BaseEngine):
         return findings
 
     # ============================================================
-    # 双扩展名绕过
     # ============================================================
 
     async def test_double_extension(
@@ -828,7 +735,6 @@ class FileUploadEngine(BaseEngine):
         return findings
 
     # ============================================================
-    # 大小写绕过
     # ============================================================
 
     async def test_case_bypass(
@@ -864,7 +770,6 @@ class FileUploadEngine(BaseEngine):
         return findings
 
     # ============================================================
-    # 空字节绕过
     # ============================================================
 
     async def test_null_byte_bypass(
@@ -880,7 +785,7 @@ class FileUploadEngine(BaseEngine):
         """
         findings = []
 
-        # 注意：实际请求中需要正确编码
+        # Note: Actual requests must be correctly encoded
         null_byte_files = [
             ("shell.php%00.jpg", "<?php echo 'test'; ?>", "空字节绕过"),
             ("shell.asp%00.jpg", "<% Response.Write(\"test\") %>", "空字节绕过"),
@@ -899,7 +804,6 @@ class FileUploadEngine(BaseEngine):
         return findings
 
     # ============================================================
-    # 竞争条件测试
     # ============================================================
 
     async def test_race_condition(
@@ -917,7 +821,6 @@ class FileUploadEngine(BaseEngine):
         content = f"Race test content {random.randint(1000, 9999)}"
 
         try:
-            # 创建多个并发任务
             tasks = []
             for _ in range(10):
                 data = aiohttp.FormData()
@@ -937,8 +840,6 @@ class FileUploadEngine(BaseEngine):
                     status = resp.status
                     text = await resp.text()
 
-                # 2026-11-08 收紧：与主上传判据同口径 ——
-                # 2xx + 特异成功标志 + 回显本次文件名/提取到路径，缺一不算成功。
                 ok, _indicator, _filepath = self._assess_upload_success(
                     status, text, filename
                 )
@@ -946,9 +847,7 @@ class FileUploadEngine(BaseEngine):
                     success_count += 1
 
             if success_count > 1:
-                # 2026-11-08：竞争条件与主上传判据同口径收紧 —— 并发多次返回 2xx
-                # 本身不是漏洞证据（可能是幂等写入）⇒ 只留 Info + needs_manual，
-                # 不得升到 Medium/High。
+                # Must not be elevated to Medium/High
                 return {
                     'url': upload_url,
                     'parameter': param_name,
@@ -968,7 +867,6 @@ class FileUploadEngine(BaseEngine):
         return None
 
     # ============================================================
-    # 主扫描方法
     # ============================================================
 
     async def scan(
@@ -991,7 +889,6 @@ class FileUploadEngine(BaseEngine):
         findings = []
         deadline = time.monotonic() + self._budget_seconds()
 
-        # 1. 发现上传端点：先用调用方给的池（同 origin），再用常见路径兜底。
         endpoints = await self.discover_endpoints(
             target, session,
             extra=self._pool_upload_candidates(kwargs.get('endpoints')),
@@ -1001,7 +898,7 @@ class FileUploadEngine(BaseEngine):
             logger.info("ℹ️ 未发现文件上传端点，跳过检测")
             return findings
 
-        # 预算护栏：端点太多时按"发现顺序"截断（fail-closed：宁少扫不超时不误报）
+        # Budget guardrail: Truncate by 'discovery order' when endpoints are too many (fail-closed: prefer less scanning over missing timeout and false positives)
         if len(endpoints) > self._MAX_UPLOAD_TARGETS:
             logger.info(
                 f"⏱️ 文件上传端点 {len(endpoints)} 个，"
@@ -1017,52 +914,42 @@ class FileUploadEngine(BaseEngine):
                 break
             logger.info(f"📤 测试文件上传端点: {endpoint}")
 
-            # 探测参数名：沿用优先参数名，口径不变（不猜站点特定名字）
             param_name = self.priority_params[0] if self.priority_params else "file"
 
-            # 2. 测试各种文件类型（预算内逐个，High 命中即停该端点的类型轮换）
             for test_file in self.TEST_FILES[:15]:
                 if self._expired(deadline):
                     break
                 result = await self.test_upload(endpoint, param_name, test_file, session)
                 if result:
                     findings.append(result)
-                    # 如果找到高危漏洞，继续测试其他绕过方式
                     if result.get('severity') == 'High':
                         break
 
-            # 3. MIME 类型绕过
             if not any(f.get('severity') == 'High' for f in findings):
                 if not self._expired(deadline):
                     results = await self.test_mime_bypass(endpoint, param_name, session)
                     findings.extend(results)
 
-            # 4. 双扩展名绕过
             if not any(f.get('severity') == 'High' for f in findings):
                 if not self._expired(deadline):
                     results = await self.test_double_extension(endpoint, param_name, session)
                     findings.extend(results)
 
-            # 5. 大小写绕过
             if not any(f.get('severity') == 'High' for f in findings):
                 if not self._expired(deadline):
                     results = await self.test_case_bypass(endpoint, param_name, session)
                     findings.extend(results)
 
-            # 6. 空字节绕过
             if not any(f.get('severity') == 'High' for f in findings):
                 if not self._expired(deadline):
                     results = await self.test_null_byte_bypass(endpoint, param_name, session)
                     findings.extend(results)
 
-            # 7. 竞争条件（最贵：10 并发 POST，故放最后且先看预算）
             if not self._expired(deadline):
                 result = await self.test_race_condition(endpoint, param_name, session)
                 if result:
                     findings.append(result)
 
-        # 每个端点只留一条『文件上传-异常响应』Info 留痕：
-        # 非 2xx 时 15 个测试文件 + 21 个绕过组合会重复命中同一条错误指纹 ⇒ 噪音放大。
         findings = self._dedupe_failure_traces(findings)
 
         findings = self._collapse_access_findings(findings)
@@ -1136,6 +1023,114 @@ class InfoLeakEngine(BaseEngine):
 
     name = "info_leak"
     description = "信息泄露检测引擎（误报优化版）"
+    # —— 模式C（2026-11-23 接线 misc 信息文件族 7 模板，只背书不替代）——
+    NUCLEI_TEMPLATE_IDS = (
+        "security-txt", "robots-txt", "robots-txt-endpoint", "sitemap-detect",
+        "dir-listing", "directory-listing", "email-extractor",
+    )
+    NUCLEI_REQUIRED_SLICES = ("http/miscellaneous",)
+    # 行 type 前缀 → 可背书模板 id 集（同一事实才允许背书；路径级精确对齐见 backing）
+    _TOOL_BACKING_ROWS = (
+        ("信息文件: /robots.txt", ("robots-txt", "robots-txt-endpoint")),
+        ("信息文件: /sitemap.xml", ("sitemap-detect",)),
+        ("信息文件: /security.txt", ("security-txt",)),
+        ("信息文件: /.well-known/security.txt", ("security-txt",)),
+        ("目录列表:", ("dir-listing", "directory-listing")),
+        ("敏感信息泄露: email", ("email-extractor",)),
+    )
+
+    @staticmethod
+    def _tool_origin(url: str) -> str:
+        """提取 scheme://netloc（小写），用于同源比对。"""
+        try:
+            from urllib.parse import urlsplit
+            _p = urlsplit(str(url or '').strip())
+            return f'{_p.scheme.lower()}://{_p.netloc.lower()}'
+        except Exception:
+            return ''
+
+    @staticmethod
+    def _norm_path(url: str) -> str:
+        """取 url 的 path（去 query/尾斜杠），用于路径级同事实比对。"""
+        try:
+            from urllib.parse import urlsplit
+            return (urlsplit(str(url or '').strip()).path or '').rstrip('/')
+        except Exception:
+            return ''
+
+    def _apply_tool_backing_infoleak(self, findings: List[Dict], target: str = '') -> List[Dict]:
+        """给信息文件/目录列表/email 行补 nuclei 模板出处（模式C：只背书、不替代）。
+
+        2026-11-23 接线（cand-wire-audit-s2 规格）：
+        · robots.txt ← robots-txt / robots-txt-endpoint（info）；sitemap.xml ← sitemap-detect（info）；
+          security.txt(含 .well-known) ← security-txt（info，paths 与模板完全一致）；
+        · 目录列表 ← dir-listing(info) / directory-listing(low)，模板只探根路径 ⇒
+          **只背书根路径行**（row path == "/"）；
+        · email ← email-extractor（info，body 正则抽邮箱）⇒ 同 URL 同命题，path 级对齐；
+        · 其余「敏感信息泄露: {非 email label}」与 API 文档行无同事实模板 ⇒ 不背书；
+        · 模板打 BaseURL 固定路径、引擎行带真实路径 ⇒ path 级精确对齐（scope same-endpoint）；
+        · 只补出处：不改 severity / type / confidence，不新增条目，零网络请求。
+        """
+        if not findings:
+            return findings
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                target or str(findings[0].get('url') or ''),
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'信息泄露工具背书查询失败: {e}')
+            return findings
+        if not _hits:
+            return findings
+        _by_tid = {}
+        for _h in _hits:
+            _tid = str(_h.get('template_id') or '').strip()
+            if _tid:
+                _by_tid.setdefault(_tid, _h)
+        if not _by_tid:
+            return findings
+        for _f in findings:
+            if not isinstance(_f, dict) or not _f:
+                continue
+            _ftype = str(_f.get('type') or '')
+            _allowed = None
+            _need_root = False
+            for _prefix, _ids in self._TOOL_BACKING_ROWS:
+                if _ftype.startswith(_prefix):
+                    _allowed = _ids
+                    _need_root = _prefix == "目录列表:"
+                    break
+            if not _allowed:
+                continue
+            _forigin = self._tool_origin(str(_f.get('url') or ''))
+            _fpath = self._norm_path(str(_f.get('url') or ''))
+            if _need_root and _fpath not in ("", "/"):
+                continue
+            for _tid in _allowed:
+                _h = _by_tid.get(_tid)
+                if not _h:
+                    continue
+                _h_url = str(_h.get('url') or '') or str(_h.get('parameter') or '')
+                if self._tool_origin(_h_url) != _forigin:
+                    continue
+                _hpath = self._norm_path(str(_h.get('parameter') or '') or _h_url)
+                # path 级精确对齐：命中路径必须与引擎行路径一致（目录列表行已限根路径）
+                if _fpath and _hpath and _hpath != _fpath:
+                    continue
+                _f['judged_by'] = 'tool:nuclei'
+                _f['template_id'] = _tid
+                _f['tool_severity'] = _h.get('severity')
+                _f['tool_endorsement_scope'] = 'same-endpoint'
+                _f['evidence'] = str(_f.get('evidence') or '') + (
+                f"；工具模板 {_tid} 独立命中同一事实（模板档位 {_h.get('severity')}，"
+                    '同一主机同路径暴露）')
+                break
+        return findings
 
     SENSITIVE_PATHS = [
         "/.git/HEAD", "/.git/config", "/.git/index", "/.git/logs/HEAD",
@@ -1152,8 +1147,8 @@ class InfoLeakEngine(BaseEngine):
         "/dump.sql", "/old.zip", "/old.tar.gz",
         "/composer.json", "/composer.lock", "/package.json",
         "/package-lock.json", "/requirements.txt", "/pom.xml",
-        "/gradle.lockfile",  # 2026-10-21：Gradle 构建清单泄露（R16 漏报端点之一）
-        "/secrets.js",  # 2026-10-21：前端硬编码密钥文件（GT /secrets.js?q= 漏报端点）
+        "/gradle.lockfile",
+        "/secrets.js",  # 2026-10-21: Front-end hard-coded key file (GT /secrets.js?q= missed endpoint)
         "/Dockerfile", "/docker-compose.yml", "/Makefile",
         "/error.log", "/access.log", "/debug.log", "/logs/error.log",
         "/logs/access.log", "/var/log/error.log",
@@ -1208,7 +1203,6 @@ class InfoLeakEngine(BaseEngine):
         return None
 
     # ============================================================
-    # scan 方法（修复：支持 max_paths + 误报过滤）
     # ============================================================
 
     async def scan(
@@ -1220,7 +1214,7 @@ class InfoLeakEngine(BaseEngine):
         findings = []
         base_url = target.rstrip('/')
         timeout = settings.timeout
-        import asyncio  # H.2 扩展：目录列表判定/敏感数据提取是全文正则（≤50 路径×N 模式），纯 CPU 挪线程池
+        import asyncio
 
         max_paths = kwargs.get('max_paths')
         if max_paths is None:
@@ -1233,15 +1227,6 @@ class InfoLeakEngine(BaseEngine):
 
         paths_to_scan = list(self.SENSITIVE_PATHS[:max_paths])
 
-        # 2026-10-21（结构性修复，非单点补洞）：端点池会把 /secrets.js、/gradle.lockfile、
-        # /.env 这类**敏感文件本身**当独立端点派给 info_leak（taskgen 无参分支
-        # `_noparam_hint_matches` → type=global_scan，target=该文件路径）。而本引擎的语义是
-        # 「以 target 为 base 逐个拼接 SENSITIVE_PATHS」，于是拼出 `/secrets.js/.git/HEAD`、
-        # `/.env/.env` 这类永 404 的路径 ⇒ 该端点恒 0 finding（R18 的 /secrets.js FN 即此因）。
-        # 修法：**仅当 target 本身就是一条待检敏感路径时**改语义 —— 直检 target 自身，
-        # 其余清单路径改挂到 origin 根；target 不是敏感文件时保持旧口径（base+path），
-        # 免得给普通业务端点的 info_leak 任务凭空多打上百个根路径请求。
-        # _self_url：直检用的完整 URL；_self_path：其相对路径（下游 '.git'/'.env' 等语义判据用它）。
         _self_url = ""
         _self_path = ""
         try:
@@ -1259,15 +1244,14 @@ class InfoLeakEngine(BaseEngine):
                         if p not in _cand
                     ]
                     logger.info(f"   🎯 target 本身即待检敏感文件，优先直检: {_self_url}")
-        except Exception:  # noqa: BLE001 - fail-open：解析不了就退回旧的 base+path 口径
+        except Exception:  # noqa: BLE001 - fail-open: If parsing fails, revert to the old base+path path
             audit_suppressed()
 
         for path in paths_to_scan:
             if _self_url and path is _self_url:
                 test_url = _self_url
             elif _self_url:
-                # 必须挂到 **origin 根**，不是父目录 —— 否则 /.aws/credentials 会拼成
-                # http://host/.aws/.git/HEAD（父目录拼接的经典错，R19 首版补丁即栽在这）。
+                # Must be mounted to **origin root**, not the parent directory – otherwise /.aws/credentials will be concatenated
                 test_url = _self_origin + path
             else:
                 test_url = base_url + path
@@ -1284,14 +1268,13 @@ class InfoLeakEngine(BaseEngine):
                 if status == 404:
                     continue
 
-                # ===== SPA 全捕获（catch-all）闸门（**单一收口点**）=====
-                # 见 docs/records/incidents/2026-09-21-info-leak-spa-catch-all.md —— 事故：一轮 9 条 info_leak **全误报**；SPA 对**任意未知路径**返回同一份兜底页（与随机瞎编路径响应体 **sha256 完全相同**）⇒ 下游所有"路径猜测 + 200 + 关键词"判据**全中**。既然与"不存在路径"逐字节一致，"此文件存在/泄露"的结论不成立 ⇒ 在所有分支之前统一挡掉（与 OAuth / 密码重置 / 后台暴露同一道门，见 `core/catch_all.py`）；判定不可用时放行（fail-open，绝不误杀真 finding）。
+                # See docs/records/incidents/2026-09-21-info-leak-spa-catch-all.md – Incident: One round of 9 info_leak **all false positives**; SPA returns the same fallback page for **any unknown path** (identical to the response body of randomly generated paths in sha256) ⇒ All 'path guessing + 200 + keyword' criteria for downstream are met. Since it is byte-by-byte identical to 'non-existent path', the conclusion of 'file exists/leaked' does not stand ⇒ Block uniformly before all branches (same door as OAuth / password reset / backend exposure, see `core/catch_all.py`); allow when deemed unusable (fail-open, never false kill true findings).
                 try:
                     from vulnclaw.core.catch_all import is_catch_all
 
                     if await is_catch_all(test_url, status=status, body=text, session=session):
                         continue
-                except Exception:  # noqa: BLE001 - fail-open：判不了就照旧走原判据
+                except Exception:  # noqa: BLE001 - fail-open: Proceed with original criteria if unable to judge
                     audit_suppressed()
 
                 if await asyncio.to_thread(self._is_directory_listing, text):
@@ -1306,32 +1289,26 @@ class InfoLeakEngine(BaseEngine):
                     })
                     continue
 
-                # ===== 修复：提取敏感数据（已收紧正则） =====
-                # 2026-09-21：单点隔离 —— 敏感数据抽取失败**不得**连带跳过本路径后续的
-                # .git/.env/备份/日志/robots/API 文档分支。原实现让抽取异常落进外层
-                # `except: continue` ⇒ 一次抽取失败 = **整条路径漏检**（已由 internal_ip 的
-                # 捕获组元组 bug 实测触发）。现在降级为空结果，继续走其余分支。
+                # 2026-09-21: Single-point isolation – Failure in sensitive data extraction **must not** skip the subsequent path of this route
+                # `except: continue` ⇒ One extraction failure = **full path missed inspection** (already by internal_ip's
                 try:
                     sensitive_matches = await asyncio.to_thread(
                         self._extract_sensitive_data, text)
-                except Exception as _se:  # noqa: BLE001 - 降级而非跳过
+                except Exception as _se:  # noqa: BLE001 - degrade instead of skipping
                     logger.debug(f"敏感数据抽取失败（继续走其余分支） {test_url}: {_se}")
                     sensitive_matches = {}
                 if sensitive_matches:
                     for label, matches in sensitive_matches.items():
-                        # 跳过 aws_secret 的误报（无 aws_key 佐证且出现次数过多）
                         if label == 'aws_secret':
                             if len(matches) > 2 and 'aws_key' not in sensitive_matches:
                                 logger.debug(f"      ⏭️ 跳过疑似误报: aws_secret (无 aws_key 佐证，出现 {len(matches)} 次)")
                                 continue
-                            # 如果匹配到的内容都是纯十六进制，也跳过
                             all_hex = all(re.match(r'^[0-9a-f]+$', m, re.I) for m in matches)
                             if all_hex:
                                 logger.debug("      ⏭️ 跳过疑似误报: aws_secret (纯十六进制字符串)")
                                 continue
 
                         severity = 'High' if label in ['aws_key', 'private_key', 'github_token'] else 'Medium'
-                        # 如果 label 是 aws_secret 且没有 aws_key 佐证，降低严重性
                         if label == 'aws_secret' and 'aws_key' not in sensitive_matches:
                             severity = 'Low'
 
@@ -1374,13 +1351,12 @@ class InfoLeakEngine(BaseEngine):
                             })
                             continue
 
-                    # 见 docs/records/incidents/2026-09-30-backup-file-unreachable-condition.md —— 原判据恒不可达：要求"备份后缀 AND 路径含 .php/.ini/.conf"，而备份归档（/backup.zip 等）都不含这些子串 ⇒ 候选恒为空、这个 High 分支从未产出过 finding。现分两类判定：源码/配置副本沿用原判据；备份归档额外要求响应体具备**备份内容特征**（避免 SPA catch-all 的 200 HTML 壳误报）。
                     _src_backup = _sp.endswith(('.bak', '.old', '.backup', '.swp', '~')) and (
                         '.php' in _sp or '.ini' in _sp or '.conf' in _sp)
                     _upper_text = text[:4096].upper()
                     _archive_backup = _sp.endswith(('.zip', '.tar.gz', '.tgz', '.sql')) and (
-                        text[:2] == 'PK'                      # zip 本地文件头魔数
-                        or 'INSERT INTO' in _upper_text       # SQL dump 特征
+                        text[:2] == 'PK'
+                        or 'INSERT INTO' in _upper_text
                         or 'CREATE TABLE' in _upper_text
                         or 'DROP TABLE' in _upper_text
                     )
@@ -1397,16 +1373,12 @@ class InfoLeakEngine(BaseEngine):
                         continue
 
                     if 'log' in _sp.lower():
-                        # 2026-09-21：在原关键词判据之外加**日志语义门**。
-                        # 原判据（正文含 error/exception/warning/fatal）在 SPA 站上必中 ——
-                        # 兜底页 JS 里就有 `browserPinError`/`cookieError` 这类标识符，
-                        # 于是一批不存在的 log 路径被批量判成"日志文件泄露"（本次 7 条误报）。
-                        # 真日志必须有日志行证据：时间戳（ISO / Apache CLF）或异常栈帧。
+                        # True logs must have log line evidence: timestamp (ISO / Apache CLF) or exception stack frame.
                         _log_evidence = bool(re.search(
-                            r'\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}'      # ISO 时间戳
+                            r'\d{4}[-/]\d{2}[-/]\d{2}[ T]\d{2}:\d{2}:\d{2}'
                             r'|\[\d{1,2}/\w{3}/\d{4}:\d{2}:\d{2}:\d{2}'          # Apache CLF
-                            r'|Traceback \(most recent call last\)'              # Python 栈
-                            r'|\bat [\w.$<>]+\([\w.$]+\.java:\d+\)',             # Java 栈帧
+                            r'|Traceback \(most recent call last\)'
+                            r'|\bat [\w.$<>]+\([\w.$]+\.java:\d+\)',
                             text or ''))
                         if _log_evidence and any(
                                 kw in text.lower()
@@ -1437,16 +1409,16 @@ class InfoLeakEngine(BaseEngine):
                             })
                             continue
 
-                    if _sp in ['/robots.txt', '/sitemap.xml']:
-                        # 2026-09-21：加**语义门** —— 真 robots.txt/sitemap.xml 必是纯文本/XML 形态；
-                        # 返回 HTML（含 SPA 兜底页）一律不算。原判据只有"路径在清单里 + 200"，
-                        # 兜底页必然命中（本次 2 条误报：/robots.txt、/sitemap.xml 与随机
-                        # 瞎编路径响应体 sha256 完全相同、均为 text/html 3496B）。
+                    # 2026-11-23 收尾（cand-wire-audit-s2）：security.txt 与 robots/sitemap
+                    # 同为「信息文件暴露」事实，且 security-txt.yaml（info）已在 misc 整目录加载；
+                    # 语义判据改用 RFC 标准字段 contact:/expires:。
+                    if _sp in ['/robots.txt', '/sitemap.xml', '/security.txt', '/.well-known/security.txt']:
                         _head = (text or '').lstrip()[:600].lower()
                         _looks_like = (
                             'user-agent' in _head or 'disallow' in _head
                             or 'sitemap:' in _head or _head.startswith('<?xml')
                             or '<urlset' in _head
+                            or 'contact:' in _head or 'expires:' in _head
                         )
                         _hdr_ct = ''
                         try:
@@ -1454,7 +1426,7 @@ class InfoLeakEngine(BaseEngine):
                                 if str(_k).lower() == 'content-type':
                                     _hdr_ct = str(_v).lower()
                                     break
-                        except Exception:  # noqa: BLE001 - 头不可用不阻断
+                        except Exception:  # noqa: BLE001 - Do not block if the header is unavailable
                             _hdr_ct = ''
                         if _looks_like and 'text/html' not in _hdr_ct:
                             findings.append({
@@ -1470,7 +1442,7 @@ class InfoLeakEngine(BaseEngine):
                         logger.debug(
                             f"      ⏭️ 跳过疑似误报（非 robots/XML 语义，疑 SPA 兜底页）: {test_url}")
 
-            # 见 docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md —— 原 `except asyncio.TimeoutError` 恒不可达（async_get 超时是**返回值** status=0 而非异常）；与原语义完全等价（两个 handler 都是 log+continue）⇒ 删除后行为零变化，超时场景仍由下面的通用 handler 覆盖。
+            # See docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md – Original `except asyncio.TimeoutError` never reached (async_get timeout is **return value** status=0, not exception); completely equivalent to original semantics (both handlers are log+continue) ⇒ Removing it has no effect, timeout scenarios are still covered by the general handler below.
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"信息泄露检测失败 {path}: {e}")
                 continue
@@ -1489,22 +1461,12 @@ class InfoLeakEngine(BaseEngine):
             logger.debug(f"响应头检测失败: {e}")
 
         logger.info(f"✅ 信息泄露检测完成，发现 {len(findings)} 个问题")
-        return findings
+        return self._apply_tool_backing_infoleak(findings, target=str(target or ""))
 
     # ============================================================
-    # 辅助方法
     # ============================================================
 
-    # ===== 敏感文件暴露判据（2026-11-08 收紧）=====
-    # 旧口径：.git 分支只要正文出现 'ref:' 或 'commit'、.env 分支只要出现
-    # 'DB_'/'API_'/'SECRET'/'KEY'/'PASSWORD' 之一就判 Critical ⇒ 普通页面里
-    # 一句 "commit message"、一个 "KEY" 表单字段就能伪造出「仓库/密钥泄露」。
-    # 现口径：只认**专有**形态 ——
-    #   .git/config ⇒ '[core]' / '[remote "…"]' 段
     #   .git/HEAD  ⇒ 'ref: refs/heads/…'
-    #   .git/logs  ⇒ '<sha> commit <sha>' 回移行
-    #   .git/index  ⇒ '<mode> <sha> <stage>\t<path>' 索引行
-    #   .env       ⇒ 凭据型变量赋值（变量名段命中 KEY/SECRET/PASSWORD/TOKEN…）
     _GIT_INTERNAL_PATTERNS = (
         re.compile(r'(?mi)^\s*\[core\]\s*$'),
         re.compile(r'(?mi)^\s*\[remote\s+"[^"]*"\]\s*$'),
@@ -1514,7 +1476,6 @@ class InfoLeakEngine(BaseEngine):
         re.compile(r'(?i)unnamed repository; edit this file'),
     )
 
-    #: 凭据型变量名段（小写比较）—— 命中即视为 .env 里的敏感配置
     _ENV_CREDENTIAL_NAME_SEGMENTS = frozenset({
         'key', 'keys', 'apikey', 'secret', 'secrets', 'token', 'tokens',
         'password', 'passwd', 'pwd', 'credential', 'credentials',
@@ -1556,7 +1517,6 @@ class InfoLeakEngine(BaseEngine):
         return False
 
     # ============================================================
-    # 修复：_extract_sensitive_data（核心修复）
     # ============================================================
     def _extract_sensitive_data(self, text: str) -> Dict[str, List[str]]:
         """提取敏感信息 - 修复版：大幅降低误报率
@@ -1572,13 +1532,10 @@ class InfoLeakEngine(BaseEngine):
         import re
         result = {}
 
-        # 先移除 Base64 图片/字体数据，避免误报
         text = re.sub(r'data:image/[^;]+;base64,[A-Za-z0-9+/=]+', '[BASE64_IMAGE]', text)
         text = re.sub(r'data:font/[^;]+;base64,[A-Za-z0-9+/=]+', '[BASE64_FONT]', text)
-        # 移除 CSS 中的哈希值
         text = re.sub(r'[a-f0-9]{32,64}(?=[;\s\}])', '[CSS_HASH]', text, flags=re.I)
 
-        # ReDoS 护栏：见docstring。2MB 足以覆盖绝大多数真实页面的全部敏感信息。
         if len(text) > _SENSITIVE_SCAN_LIMIT:
             logger.info(
                 f"[sensitive] 正文 {len(text)} 字节超过扫描上限 {_SENSITIVE_SCAN_LIMIT}，"
@@ -1587,18 +1544,14 @@ class InfoLeakEngine(BaseEngine):
             text = text[:_SENSITIVE_SCAN_LIMIT]
 
         patterns = {
-            # 邮箱：本地部分与总长都加上界（RFC 5321local-part ≤ 64、域名 ≤ 253）。
-            # 去掉无界 `+` 后单次匹配从 O(n) 降到 O(64) ⇒ 消除 Θ(n²)，
-            # 而**真实邮箱一律在界内**⇒ 检测能力零损失（原先超长的只是误报）。
             'email': r'[a-zA-Z0-9._%+-]{1,64}@[a-zA-Z0-9.-]{1,252}\.[a-zA-Z]{2,24}',
             'phone': r'1[3-9]\d{9}',
             'id_card': r'\d{18}|\d{17}X',
             'credit_card': r'\d{16,19}',
-            # AWS Access Key：以 AKIA/ASIA 开头，长度 16/20
             'aws_key': r'AKIA[0-9A-Z]{16}',
-            # AWS Secret Key：长度 40，必须包含大小写字母混合，前后不能有字母数字
+            # AWS Secret Key: Length 40, must contain mixed case letters, no letters or numbers at the beginning or end
             'aws_secret': r'(?<![A-Za-z0-9/+=])(?=.*[a-z])(?=.*[A-Z])[A-Za-z0-9/+=]{40}(?![A-Za-z0-9/+=])',
-            # JWT：必须在常见上下文中
+            # JWT: Must be in common contexts
             'jwt': r'(?:Bearer\s+|Authorization:\s*["\']?|["\'](?:token|access_token|refresh_token|id_token)["\']\s*[:=]\s*["\']?)eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+',
             'google_api_key': r'AIza[0-9A-Za-z\\-_]{35}',
             'github_token': r'gh[pousr]_[A-Za-z0-9]{36}',
@@ -1606,7 +1559,7 @@ class InfoLeakEngine(BaseEngine):
             'stripe_key': r'[sr]k_(live|test)_[0-9a-zA-Z]{24}',
             'openai_key': r'sk-[a-zA-Z0-9]{40,128}',
             'private_key': r'-----BEGIN (?:RSA|DSA|EC|OPENSSH) PRIVATE KEY-----',
-            # 见 docs/records/incidents/2026-09-21-capture-group-findall-tuple.md —— 内层分组必须写成**非捕获组** `(?:...)`：带捕获组时 `re.findall` 返回**元组**，喂给下方 `re.match` 会 TypeError，而该异常被路径级 `except: continue` 吞掉 ⇒ 正文里出现内网 IP 样式字符串就会让整条路径所有检测被跳过（漏报）。
+            # See docs/records/incidents/2026-09-21-capture-group-findall-tuple.md – Inner groups must be written as **non-capturing groups** `(?:...)`: When there is a capturing group, `re.findall` returns **tuple**, feeding it to `re.match` will cause TypeError, and this exception is swallowed by the path-level `except: continue` ⇒ The appearance of an internal IP style string in the body will cause all detection in the entire path to be skipped (missed report).
             'internal_ip': r'(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2[0-9]|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})',
             'database_dsn': r'(mysql|postgresql|mongodb|redis|sqlite)://[^"\'\s<>]+',
         }
@@ -1616,33 +1569,28 @@ class InfoLeakEngine(BaseEngine):
             if matches:
                 filtered = []
                 for m in set(matches):
-                    # 见 docs/records/incidents/2026-09-21-capture-group-findall-tuple.md —— 带捕获组的模式会让 re.findall 返回**元组**，直接喂给 re.match 会 TypeError（并让整条路径检测被 except 跳过 ⇒ 漏报）。
-                    # 这里统一压平成字符串，任何后续新增模式都不会再触发同一坑。
+                    # Flatten into a string once, no subsequent patterns will trigger the same issue.
                     if isinstance(m, tuple):
                         m = next((x for x in m if isinstance(x, str) and x), "")
                     if not isinstance(m, str) or not m:
                         continue
-                    # 跳过纯十六进制（可能是哈希或 CSS 类名）
                     if re.match(r'^[0-9a-f]{16,128}$', m, re.I) and not re.match(
                         r'^(?:AKIA|ASIA|sk-|gh_)', m, re.I
                     ):
                         continue
-                    # 跳过包含明显 CSS/JS 特征的
                     if any(x in m for x in ['.css', '.js', '.png', '.jpg', '.gif', '.svg', '.woff', '.ttf']):
                         continue
-                    # 跳过全是数字的（可能是随机数）
                     if re.match(r'^\d+$', m) and len(m) > 10:
                         continue
                     filtered.append(m)
                 if filtered:
                     result[label] = filtered[:5]
 
-        # 如果同时匹配到 aws_secret 和 aws_key，保留 aws_key 更可靠
+        # If both aws_secret and aws_key are matched, aws_key is more reliable to keep.
         if 'aws_secret' in result and result.get('aws_key'):
-            # 有 aws_key 佐证，保留
+            # Keep with aws_key evidence.
             pass
         elif 'aws_secret' in result and len(result.get('aws_secret', [])) > 2:
-            # 没有 aws_key 且出现多次，标记为可疑
             result['_note'] = 'aws_secret 出现多次且无 aws_key 佐证，可能为误报'
 
         return result

@@ -6,7 +6,7 @@
 
 # core/template_manager.py
 """
-社区模板仓库管理器（v105，任务 5）
+社区模板仓库管理器（社区模板元数据索引）
 
 提供社区模板仓库（community_templates/）的元数据索引访问，
 支持社区贡献模板的注册、查询与测试状态跟踪。
@@ -32,7 +32,7 @@ def _load_index() -> dict:
     try:
         with open(INDEX_FILE, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process.
         return empty
     if not isinstance(data, dict):
         return empty

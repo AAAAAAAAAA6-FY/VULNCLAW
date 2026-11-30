@@ -49,7 +49,6 @@ class ScanContext:
         self.suspected_vulns: List[Dict] = []
         self.discovered_apis: List[str] = []
         self.browser_attack_surfaces: List[Dict] = []
-        # 角色响应存储（用于0day检测）
         self._role_responses: Dict[str, Dict[str, str]] = {}
         self._max_role_responses_per_url = MAX_ROLE_RESPONSES
         self._enable_0day = os.getenv("ENABLE_0DAY_DETECTION", "true").lower() == "true"
@@ -61,7 +60,6 @@ class ScanContext:
             text = text[:MAX_STORED_RESPONSE] + f"\n... [响应体过大（原始 {original_len} 字符，已截断至 {MAX_STORED_RESPONSE} 字符]"
 
         async with self._lock:
-            # LRU 淘汰
             if len(self._responses) >= self._max_responses:
                 oldest = next(iter(self._responses))
                 del self._responses[oldest]
@@ -76,7 +74,6 @@ class ScanContext:
             self._extract_params(url)
             self._extract_sensitive(text, url)
 
-            # 自动收集角色响应（用于0day检测）
             if role and self._enable_0day and status == 200:
                 await self._store_role_response_internal(role, url, text)
 
@@ -161,7 +158,7 @@ class ScanContext:
             if len(obj_str) > max_chars:
                 logger.debug(f"⚠️ JSON 对象过大 ({len(obj_str)} 字符)，跳过递归解析")
                 return keys
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return keys
 
         if isinstance(obj, dict):
@@ -175,7 +172,7 @@ class ScanContext:
                         parsed = json.loads(v)
                         if isinstance(parsed, (dict, list)):
                             keys.update(self._flatten_keys(parsed, full_key, max_depth - 1, max_chars))
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                         audit_suppressed()
         elif isinstance(obj, list):
             for i, item in enumerate(obj[:100]):
@@ -186,7 +183,7 @@ class ScanContext:
                         parsed = json.loads(item)
                         if isinstance(parsed, (dict, list)):
                             keys.update(self._flatten_keys(parsed, prefix, max_depth - 1, max_chars))
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                         audit_suppressed()
         return keys
 
@@ -202,7 +199,6 @@ class ScanContext:
             snapshot = dict(self._role_responses)
 
         sensitive_keywords = [
-            # 权限相关
             'admin', 'secret', 'token', 'credit', 'password',
             'role', 'privilege', 'permission', 'root', 'superuser',
             'is_admin', 'can_delete', 'can_edit', 'owner', 'manager',
@@ -235,7 +231,7 @@ class ScanContext:
                         fields = self._flatten_keys(data[0], max_depth=10, max_chars=100000)
                     else:
                         fields = set()
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     fields = set(re.findall(r'"([a-zA-Z_][a-zA-Z0-9_]*)"\s*:', text[:10000]))
                 role_fields[role] = fields
 
@@ -379,10 +375,6 @@ class ScanContext:
         links_count = sum(len(v) for v in self.url_graph.values() if isinstance(v, set))
         params_count = sum(len(v) for v in self.param_index.values() if isinstance(v, set))
         return {
-            # 见 docs/records/incidents/2026-09-18-duplicate-key-and-all-lint-fixes.md ——
-            #   此处原键名也是 "total_urls"，与下方 self.total_urls 重复 ⇒ 后者覆盖前者、
-            #   len(self._responses) 的值被静默丢弃（F601）。改名 responses_count（新增键，
-            #   不改变任何既有读取方的行为）。
             "responses_count": len(self._responses),
             "links_count": links_count,
             "params_count": params_count,

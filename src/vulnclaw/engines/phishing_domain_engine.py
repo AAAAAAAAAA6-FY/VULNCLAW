@@ -22,10 +22,17 @@
 
 ⛔ 铁律（与 `core/phishing_domain.py` 同源，破一条即作废）
 ---------------------------------------------------------
-1. **零网络**：本模块只做字符串 / Unicode 运算。绝不 import `requests` / `httpx` /
-   `socket` / `dns` / `aiohttp` / `urllib`；`scan()` 形参里的 `session` 只是为满足
-   `BaseEngine.scan` 契约，**一次都不使用** —— 不发任何 DNS/HTTP 请求、不外传数据。
+1. **静态判定零网络**：同形字 / punycode / typosquat 判定只做字符串 / Unicode 运算。
+   判定路径绝不 import `requests` / `httpx` / `socket` / `dns` / `aiohttp` / `urllib`；
+   `scan()` 形参里的 `session` 只是为满足 `BaseEngine.scan` 契约，判定路径**一次都不使用**。
    （闸门按 **AST** 数 import，不做文本搜索：本 docstring 自己就在讨论这些词。）
+   2026-11-24 Top5-接线二：新增 **dnstwist live 维度**（DNS 注册态 / NS / MX 判定）——
+   只在静态命中之后运行：惰性 `import dnstwist`（库缺失 / 网络不可达 / 开关关闭时一律
+   优雅降级回纯静态，不崩、不新增 finding 键、不新增 `findings.append` 发射点）；DNS
+   探测走 dnstwist 自带 Scanner 线程池（`option_extdns`，dnspython 路径）。live 判定
+   只追加进既有 finding 的 `evidence` 文本（**发现 schema 不变**）。开关：模块级
+   `_LIVE_DNS_ENABLED`（零网络守卫测试显式置 False）+ 环境变量
+   `VULNCLAW_PHISHING_DNS_LIVE=0`（生产手动关闭）。
 2. **证据必须是码点**：finding 的 `evidence` 里必须出现 `U+XXXX ... -> U+XXXX ...`
    形态的"哪个码点被换成哪个码点"，**不允许只给相似度分数**。判定模块已产出该明细，
    本引擎原样透传；只有 punycode 这类"解码后无同形字替换"的边界形态没有明细，
@@ -42,6 +49,7 @@
 
 from __future__ import annotations
 
+import os
 import unicodedata
 from typing import Dict, List, Optional
 
@@ -51,11 +59,142 @@ from vulnclaw.engines.base import BaseEngine
 
 __all__ = ["PhishingDomainEngine", "host_of", "FINDING_PREFIX"]
 
-#: finding type 前缀（报告与守卫都按它识别本引擎产出）。
-#: 完整 type = `钓鱼域名仿冒-{kind}-{brand}` —— 带上 kind 与 brand 是**去重必需**：
-#: 全项目去重键是 `(url, parameter, type, method)`，而同一域名上可以同时命中
-#: "子域是 homoglyph + 主域是 typosquat"（同 brand、同 url、同 method），
-#: 若 type 只写固定前缀，后者会被前置去重整条丢掉。
+# =============================================================================
+# dnstwist live 维度（2026-11-24 Top5-接线二）
+# 口径：只在静态命中之后运行；DNS 不可达 / dnstwist 缺失 / 开关关闭 ⇒ 优雅降级回纯
+# 静态（不崩、不加 finding 键、不新增 findings.append 发射点，schema 不变）。
+# =============================================================================
+
+_LIVE_ENV_SWITCH = "VULNCLAW_PHISHING_DNS_LIVE"
+_LIVE_DNS_ENABLED = True        # 零网络守卫测试显式置 False（scan() 零网络口径不变）
+_LIVE_MAX_DOMAINS = 8
+_LIVE_THREADS = 8
+_LIVE_JOIN_TIMEOUT = 10.0
+_LIVE_CACHE: Dict[str, Dict] = {}   # 进程内缓存：同一域名只探测一次
+
+
+def _norm_live_key(domain: object) -> str:
+    return str(domain or "").strip().lower().rstrip(".")
+
+
+def _live_annotation(state: object) -> str:
+    """live 判定 -> 追加到 evidence 的文本；registered=None（未知/降级）一律空串。"""
+    if not isinstance(state, dict):
+        return ""
+    registered = state.get("registered")
+    if registered is None:
+        return ""
+    if registered:
+        ns = [x for x in (state.get("ns") or []) if x]
+        mx = [x for x in (state.get("mx") or []) if x]
+        bits = ["DNS live（dnstwist）：已注册"]
+        if ns:
+            bits.append("NS=%s" % ",".join(str(x) for x in ns[:2]))
+        if mx:
+            bits.append("MX=%s ⇒ 存在活跃邮件/基础设施" % ",".join(str(x) for x in mx[:2]))
+        else:
+            bits.append("未解析到 MX 记录")
+        return "；" + "，".join(bits)
+    return "；DNS live（dnstwist）：未注册（NXDOMAIN）⇒ 当前无活跃仿冒基础设施"
+
+
+def _probe_via_dnstwist(domains: List[str]) -> Dict[str, Dict]:
+    """用 dnstwist 自带 Scanner 线程池解析 NS/A/AAAA/MX；库缺失/异常返回 {}（降级）。
+
+    dnstwist 口径：任务 dict 上写入 dns_a / dns_aaaa / dns_ns / dns_mx；NXDOMAIN 时
+    键全部缺席（nxdomain=True 跳过后续查询）；解析器不可达时对应键为 ['!ServFail']。
+    ⇒ 映射：有任一记录 = 已注册；全缺席 = 未注册(NXDOMAIN)；!ServFail = 未知(不硬说)。
+    """
+    results: Dict[str, Dict] = {}
+    try:
+        import queue as _queue
+
+        import dnstwist  # 惰性导入：dnstwist/dnspython 缺失时走降级路径
+    except Exception as exc:  # noqa: BLE001 - 降级路径：库缺失不是故障
+        logger.debug("phishing_domain: dnstwist 不可用，live 维度降级为纯静态: %s", exc)
+        return results
+    try:
+        tasks = [{"domain": str(d)} for d in domains]
+        job_q = _queue.Queue()
+        for t in tasks:
+            job_q.put(t)
+        try:
+            # dnstwist 模块级 DNS 超时（默认 2.5s×2 重试）——收口到更短的探测预算
+            dnstwist.REQUEST_TIMEOUT_DNS = min(
+                float(getattr(dnstwist, "REQUEST_TIMEOUT_DNS", 2.5)), 1.5)
+        except Exception:  # noqa: BLE001
+            pass
+        workers = []
+        for _ in range(max(1, min(_LIVE_THREADS, len(tasks)))):
+            w = dnstwist.Scanner(job_q)
+            w.option_extdns = True  # dnspython 解析（NS/A/AAAA/MX），不走 getaddrinfo 旁路
+            w.daemon = True
+            workers.append(w)
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join(_LIVE_JOIN_TIMEOUT)
+        for w in workers:
+            try:
+                w.stop()
+            except Exception:  # noqa: BLE001
+                pass
+        for t in tasks:
+            d = str(t.get("domain") or "")
+            blobs = [
+                t.get("dns_a"), t.get("dns_aaaa"), t.get("dns_ns"), t.get("dns_mx"),
+            ]
+            servfail = any(
+                isinstance(b, (list, tuple, set)) and "!ServFail" in b for b in blobs
+            )
+            ns_v = [str(x).rstrip(".") for x in (t.get("dns_ns") or []) if x and x != "!ServFail"]
+            mx_v = [str(x).rstrip(".") for x in (t.get("dns_mx") or []) if x and x != "!ServFail"]
+            addrs = [
+                str(x) for x in ((t.get("dns_a") or []) + (t.get("dns_aaaa") or []))
+                if x and x != "!ServFail"
+            ]
+            if servfail:
+                # 解析器不可达 ≠ 未注册：不硬下结论，缓存为未知（evidence 不追加文本）
+                results[d] = {"registered": None, "source": "dnstwist"}
+            elif addrs or ns_v or mx_v:
+                results[d] = {
+                    "registered": True, "ns": ns_v[:4], "mx": mx_v[:4],
+                    "a": addrs[:4], "source": "dnstwist",
+                }
+            else:
+                # dnstwist 口径：四类记录全部缺席 = NXDOMAIN（nxdomain=True 跳过后续查询）
+                results[d] = {"registered": False, "source": "dnstwist"}
+        return results
+    except Exception as exc:  # noqa: BLE001 - 整体失败按降级处理，绝不抛给调度层
+        logger.debug("phishing_domain: dnstwist 探测异常，live 维度降级: %s", exc)
+        return results
+
+
+def _live_dns_state(domains: object) -> Dict[str, Dict]:
+    """live 维度入口：开关检查 + 进程内缓存 + dnstwist 探测；失败返回 {}（降级）。
+
+    ⚠️ 本函数在 worker 线程里运行（scan() 经 asyncio.to_thread 调入），不发 HTTP。
+    """
+    if not _LIVE_DNS_ENABLED:
+        return {}
+    if os.environ.get(_LIVE_ENV_SWITCH, "").strip().lower() in ("0", "false", "off"):
+        return {}
+    keys: List[str] = []
+    for d in domains or []:
+        k = _norm_live_key(d)
+        if k and k not in keys:
+            keys.append(k)
+    if not keys:
+        return {}
+    out = {k: _LIVE_CACHE[k] for k in keys if k in _LIVE_CACHE}
+    pending = [k for k in keys if k not in _LIVE_CACHE][:_LIVE_MAX_DOMAINS]
+    if pending:
+        probed = _probe_via_dnstwist(pending)
+        _LIVE_CACHE.update(probed)
+        out.update(probed)
+    return out
+
+# : Prefix for finding type (reports and guards identify this engine's output by it).
 FINDING_PREFIX = "钓鱼域名仿冒"
 
 
@@ -69,12 +208,12 @@ def host_of(target: object) -> str:
     if "://" in raw:
         raw = raw.split("://", 1)[1]
     raw = raw.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
-    if "@" in raw:  # 去用户信息（user:pass@host:port）
+    if "@" in raw:
         raw = raw.rsplit("@", 1)[1]
-    if raw.startswith("["):  # IPv6 字面量 [::1]:8080
+    if raw.startswith("["):
         end = raw.find("]")
         raw = raw[1:end] if end != -1 else raw[1:]
-    elif raw.count(":") == 1:  # host:port（裸 IPv6 的冒号多于一个，不动）
+    elif raw.count(":") == 1:
         raw = raw.rsplit(":", 1)[0]
     return raw.strip().strip(".")
 
@@ -126,7 +265,6 @@ class PhishingDomainEngine(BaseEngine):
         session,
         **kwargs,
     ) -> Optional[Dict]:
-        # scan 型引擎：判定面是主机名而不是参数，check 留空桩（不产出、不发请求）。
         return None
 
     @staticmethod
@@ -153,7 +291,6 @@ class PhishingDomainEngine(BaseEngine):
             "severity": str(hit.get("severity") or "").strip() or "Medium",
             "confidence": _confidence_label(hit.get("confidence", 0.0)),
             "evidence": evidence,
-            # ---- 供报告/AI 复核直接消费的结构化证据（不改变上面的兼容字段）----
             "host": host,
             "impersonated_brand": brand,
             "brand_name": brand_name,
@@ -178,15 +315,32 @@ class PhishingDomainEngine(BaseEngine):
         findings: List[Dict] = []
         host = host_of(target)
         if not host:
-            # 取不到主机名 = 本次判定不可能有结论，必须可见（不静默空转）。
+            # Unable to retrieve hostname = This judgment cannot have a conclusion, must be visible (not silent idle).
             logger.warning("phishing_domain: 目标里取不到主机名，跳过判定: %r", target)
             return findings
         try:
             hits = detect_impersonation(host)
-        except Exception as exc:  # noqa: BLE001 - 判定通道不得把异常抛给调度层
+        except Exception as exc:  # noqa: BLE001 - Judgment channel must not throw exceptions to the scheduling layer
             logger.warning("phishing_domain: 域名仿冒判定异常，按不命中处理: %s", exc)
             return findings
         for hit in hits or []:
             if isinstance(hit, dict):
                 findings.append(self._finding(str(target), host, hit))
+        if findings:
+            # live 维度（dnstwist）：只富化 evidence 文本，不加键、不加发射点（schema 不变）。
+            # DNS 不可达 / 库缺失 / 开关关闭 ⇒ _live_dns_state 返回 {} ⇒ evidence 原样（纯静态）。
+            import asyncio as _asyncio
+
+            try:
+                live = await _asyncio.to_thread(
+                    _live_dns_state,
+                    [f.get("match_domain") for f in findings],
+                )
+            except Exception as exc:  # noqa: BLE001 - live 维度失败不影响静态结论
+                logger.debug("phishing_domain: live 维度异常，降级为纯静态: %s", exc)
+                live = {}
+            for f in findings:
+                note = _live_annotation(live.get(_norm_live_key(f.get("match_domain"))))
+                if note:
+                    f["evidence"] = "%s%s" % (str(f.get("evidence") or ""), note)
         return findings

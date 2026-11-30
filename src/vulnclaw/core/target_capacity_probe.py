@@ -31,37 +31,35 @@ from vulnclaw.core.settings import settings as _default_settings
 
 
 # ============================================================
-# 结果对象（对外只读）
 # ============================================================
 @dataclass
 class CapacityResult:
-    probed: bool = False               # 是否成功测出容量
-    safe_qps: float = 4.0              # 应用的安全 QPS（已含安全系数）
-    safe_concurrency: int = 8          # 应用的安全并发上限
-    raw_qps: float = 0.0               # 探测收敛的最高 OK 档 QPS（未乘安全系数）
-    avg_rt_ms: float = 0.0             # 指纹基线 RT（毫秒）
-    stopped_level_qps: float = 0.0     # 触发降级信号的 QPS 档（0=未触发）
-    signal: str = ""                   # 降级信号：429/403/5xx/timeout/connect_reset/low_success/latency
-    latency_spike: bool = False        # 是否由延迟尖峰触发降级
-    burst_ok: bool = False             # 短突发确认是否全通过
-    fingerprint: str = ""              # 指纹摘要（status/Server）
+    probed: bool = False
+    safe_qps: float = 4.0
+    safe_concurrency: int = 8
+    raw_qps: float = 0.0
+    avg_rt_ms: float = 0.0
+    stopped_level_qps: float = 0.0
+    signal: str = ""
+    latency_spike: bool = False
+    burst_ok: bool = False
+    fingerprint: str = ""
 
 
 @dataclass
 class ProbeSample:
     """一次探测请求的采样结果（send_one 注入接口也用此形状，便于单测）。"""
     status: int = 0
-    latency_ms: float = 0.0            # 首字节耗时（毫秒）
-    rt_ms: float = 0.0                 # 完整请求耗时（毫秒）
+    latency_ms: float = 0.0
+    rt_ms: float = 0.0
     error: str = ""
     headers: Dict[str, str] = field(default_factory=dict)
 
 
 # ============================================================
-# 模块级注册表（单一数据源）
 # ============================================================
 _REGISTRY: Dict[str, CapacityResult] = {}
-_ROOT_KEY = ""  # 单目标兜底根 key：消费点无 target 参数时读"最近一次结果"
+_ROOT_KEY = ""
 
 
 def _normalize(target: str) -> str:
@@ -77,7 +75,7 @@ def _normalize(target: str) -> str:
 
 def set_capacity(target: str, r: CapacityResult) -> None:
     _REGISTRY[_normalize(target)] = r
-    _REGISTRY[_ROOT_KEY] = r  # 单目标根兜底，消费点无需传 target
+    _REGISTRY[_ROOT_KEY] = r
 
 
 def get_capacity(target: str = "") -> Optional[CapacityResult]:
@@ -121,9 +119,7 @@ def compute_adaptive_budget(pending: int, worker: Optional[int] = None,
         rt_ms = (_c.avg_rt_ms if (_c and _c.probed) else 200.0)
     if per_task_s is None:
         per_task_s = float(_default_settings.attack_per_task_s)
-    # rt 比率下限 0.5：单任务耗时由 AI 验证主导，极快目标（本地靶机 rt~3ms）不应把
-    # 单任务成本压到趋近 0，否则预算被算小 → 攻击阶段被地板截断
-    # （见 docs/records/incidents/2026-09-21-attack-budget-truncation.md；实测检出率 20% 根因之一）
+    # Single task cost pushed to near 0, otherwise budget is underestimated → attack phase is cut off
     _t = per_task_s * max(rt_ms / 200.0, 0.5)
     _needed = (max(int(pending), 0) * _t / max(int(worker), 1)) * safety
     _lo = float(floor if floor is not None else _default_settings.attack_node_budget)
@@ -134,7 +130,6 @@ def compute_adaptive_budget(pending: int, worker: Optional[int] = None,
 
 
 # ============================================================
-# 主入口
 # ============================================================
 async def run_capacity_probe(target: str, *, settings: Any = None,
                              send_one: Optional[Callable] = None) -> CapacityResult:
@@ -146,17 +141,6 @@ async def run_capacity_probe(target: str, *, settings: Any = None,
     """
     cfg = settings if settings is not None else _default_settings
     if not cfg.enable_target_probe:
-        # ⚠️ 2026-10-07（T1-4）：原分支**零日志**⇒ 能力关闭后
-        # `get_safe_qps()` / `get_safe_concurrency()` 静默返回 None，
-        # 下游全链路沿用静态默认限流，**读起来像"探测过、目标没压力"**。
-        # 实测插桩：关闭时`_run_impl` 调用 0 次、日志空串；
-        #           强制打开同一不可达目标 → 调用 1 次、probed=False
-        #           ⇒ 差异只来自这个开关。
-        # 本仓已有同类披露规范（视为标准）：
-        #   code_audit_runner.py「Semgrep 未执行（ENABLE_SAST=0，代码审计能力已关闭）」
-        #   dependency_scanner「未执行（不是「无漏洞」）」
-        #   modules/recon.py「端口扫描已关闭（ENABLE_PORT_SCAN=0），跳过」
-        # **纯披露，不改控制流**。
         logger.warning(
             "🛡️ [容量探测] 未执行（ENABLE_TARGET_PROBE=0）→ 全链路沿用静态默认限流"
             "（不是「目标无压力」）"
@@ -180,7 +164,6 @@ async def run_capacity_probe(target: str, *, settings: Any = None,
 
 async def _run_impl(target: str, *, cfg: Any, send_one: Optional[Callable]) -> CapacityResult:
     if send_one is None:
-        # 探测专属独立会话直连：天然绕过 _global_rate_limit，不污染共享会话与 LLM 限流桶
         async with aiohttp.ClientSession(
             connector=aiohttp.TCPConnector(ssl=False, limit=8, enable_cleanup_closed=True),
             timeout=aiohttp.ClientTimeout(total=float(cfg.timeout or 15)),
@@ -196,7 +179,6 @@ async def _run_impl(target: str, *, cfg: Any, send_one: Optional[Callable]) -> C
 
 
 # ============================================================
-# 默认发送器（独立会话直连 + scope/代理校验）
 # ============================================================
 def _make_default_send(cfg: Any, session: aiohttp.ClientSession) -> Callable:
     ua = (cfg.user_agent or "").strip() or \
@@ -209,8 +191,7 @@ def _make_default_send(cfg: Any, session: aiohttp.ClientSession) -> Callable:
         proxy = cfg.proxy or _default_settings.proxy
         parsed = urllib.parse.urlparse(target)
         if parsed.hostname and parsed.hostname.lower() in ("127.0.0.1", "localhost"):
-            proxy = None  # 与 core/utils._http_request 行为一致：本机地址强制不走代理
-        # E5.1 scope 硬约束（未配置则放行，兼容旧行为）
+            proxy = None
         scope = (cfg.allowed_scope or "").strip() or \
             (_default_settings.allowed_scope or "").strip()
         if scope:
@@ -221,13 +202,9 @@ def _make_default_send(cfg: Any, session: aiohttp.ClientSession) -> Callable:
                         f"E5 越界请求被容量探测拦截（超出 allowed_scope）: {target}"
                     )
             except ImportError as e:
-                # 2026-10-06：原先是 `except ImportError: pass`（静默吞掉）。
-                # 后果不是"少一项能力"，而是 **E5 scope 硬约束整体失效** ——
-                # 容量探测会继续对 `allowed_scope` 之外的���标发请求，
-                # 且**没有任何地方报告这件事**（属"✅ 型静默失能"家族）。
                 #
-                # 保留放行行为（兼容旧行为 + 依赖是项目自有模块，正常不会缺），
-                # 但必须**显式告警**，让"约束没生效"这件事可被观测。
+                # Preserve pass-through behavior (compatible with legacy behavior + dependencies are project's own modules, normally won't be missing),
+                # but must issue a **clear alert** to make the 'constraint not taking effect' observable.
                 logger.warning(
                     "⚠️ [E5-scope] 无法导入 scope 守卫（%s）⇒ "
                     "allowed_scope 约束在容量探测中**未生效**，"
@@ -252,7 +229,7 @@ def _make_default_send(cfg: Any, session: aiohttp.ClientSession) -> Callable:
                 status = resp.status
                 headers = dict(resp.headers) or {}
                 try:
-                    await resp.content.read(max_body + 1)  # 只读头部片段，快速完成请求
+                    await resp.content.read(max_body + 1)
                 except Exception:  # noqa: BLE001
                     pass
             t_end = time.perf_counter()
@@ -276,7 +253,6 @@ def _make_default_send(cfg: Any, session: aiohttp.ClientSession) -> Callable:
 
 
 # ============================================================
-# 状态机：指纹 → 渐进加压 → 短突发确认 → 收口
 # ============================================================
 class _Prober:
     def __init__(self, target: str, send_one: Callable, cfg: Any):
@@ -302,9 +278,8 @@ class _Prober:
             self.result.probed = False
         return self.result
 
-    # ---- 1) 指纹推断 ----
     async def _fingerprint(self) -> bool:
-        await asyncio.sleep(0.15)  # 冷静期，避免冷启动突发
+        await asyncio.sleep(0.15)
         s = await self.send_one(self.target)
         sig = self._classify(s)
         if s.status in (200, 201, 202, 204, 301, 302, 303, 307, 308) and not sig:
@@ -320,7 +295,6 @@ class _Prober:
         self.result.probed = False
         return False
 
-    # ---- 2) 渐进加压 ----
     async def _progressive(self) -> float:
         levels = self.cfg.target_probe_levels or [2.0, 4.0, 8.0, 16.0]
         duration = float(self.cfg.target_probe_duration_s or 1.0)
@@ -336,7 +310,7 @@ class _Prober:
             rt_n = 0
             degraded_sig = ""
             for _i in range(n):
-                await asyncio.sleep(interval)  # 严格按档位 QPS 摊匀发包
+                await asyncio.sleep(interval)
                 s = await self.send_one(self.target, qps=qps)
                 sig = self._classify(s)
                 if s.rt_ms and s.rt_ms > 0:
@@ -368,7 +342,6 @@ class _Prober:
             logger.debug(f"🛡️ [容量探测] 档位 {qps:g}QPS 全 OK")
         return cur
 
-    # ---- 3) 短突发确认 ----
     async def _burst(self, safe_qps: float) -> None:
         mult = float(self.cfg.target_probe_burst_multiplier or 2.5)
         burst_dur = float(self.cfg.target_probe_burst_duration_s or 0.5)
@@ -390,21 +363,19 @@ class _Prober:
             logger.info(f"🛡️ [容量探测] 短突发 {qps:g}QPS×{n} 全 OK")
         else:
             self.result.burst_ok = False
-            # 渐进档已记录降级则不覆盖（保留更早/更保守的档位信号）
+            # Do not overwrite if the progressive gear has been recorded as degraded (retain earlier/conservative gear signals).
             if not self.result.signal:
                 self.result.signal = degraded_sig or "burst_low_success"
             if not self.result.stopped_level_qps:
                 self.result.stopped_level_qps = qps
             logger.info(f"🛡️ [容量探测] 短突发 {qps:g}QPS×{n} 触发降级: {self.result.signal}")
 
-    # ---- 4) 收口 ----
     def _finalize(self, raw_qps: float) -> None:
         cap_qps = float(self.cfg.target_probe_qps_cap or 50)
         cap_cc = int(self.cfg.target_probe_concurrency_cap or 64)
         factor = float(self.cfg.target_probe_safety_factor or 0.7)
         r = self.result
         if raw_qps <= 0:
-            # 首档即降级：取最低档为原始值，仍走安全系数但下沉下限
             levels = self.cfg.target_probe_levels or [2.0]
             raw_qps = min(float(x) for x in levels)
             if r.signal == "":
@@ -412,9 +383,6 @@ class _Prober:
         r.raw_qps = raw_qps
         r.safe_qps = round(min(max(0.5, raw_qps * factor), cap_qps), 2)
         rt_s = (self.base_rt_ms or 200.0) / 1000.0
-        # 并发下限 min(4, cap_cc)：防打挂的主闸门是 safe_qps 限流而非并发数；
-        # 极快目标（本地靶机 rt~3ms）按 Little's Law 会算出并发 0→1，攻击任务
-        # （AI 验证主导）被压成串行，预算内跑不完大量任务（实测 398 任务被截断）
         r.safe_concurrency = max(min(4, cap_cc), min(round(r.safe_qps * rt_s), cap_cc))
         r.probed = True
         logger.info(

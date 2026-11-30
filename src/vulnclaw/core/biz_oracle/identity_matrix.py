@@ -30,19 +30,6 @@ from vulnclaw.core.utils import register_session
 _TOKEN_KEYS = ("authorization", "x-api-key", "x-auth-token", "api-key")
 
 
-# ===== 第二身份自动获取阶梯 L1-L5（2026-10-18）=====
-# 背景：本地靶场（scripts/local_lab.py）真扫确认漏斗 conversion_rate_candidate_to_confirmed=0.0%，
-#   failure_reasons 全是 missing_prerequisite —— 19/19 候选都是「IDOR候选参数」→ family=cross_identity，
-#   而该族前置条件就是「第二身份」。此前第二身份只有三个**外部**来源（会话管理器已有第 2+ 角色 /
-#   IDOR_ROLE_COOKIES_FILE / 匿名兜底），没有任何自动获取路径 ⇒ cross_identity 永远 blocked。
-# 阶梯插在「外部来源用尽之后、匿名兜底之前」（ensure_second_identity），逐级尝试拿**真实**第二身份：
-#   L1_register          目标自带注册入口 → 自动注册测试账号
-#   L2_login_form        登录表单 + 极小受限字典（硬上限：单账号<=3 次、每分钟<=10 次）
-#   L3_credential_hints  已抓响应 / JS / 错误页里的测试账号·默认口令·token 线索
-#   L4_session_reuse     复用进程内已收集会话 / token（含身份声明的 JWT）构造第二身份
-#   L5_config_docs       目标根 .env / README / swagger / openapi 里显式给出的测试账号
-# fail-closed 底线不变：拿不到成对且可信的凭据就返回 None，调用方如实记 missing_prerequisite；
-#   绝不用匿名兜底 / 单会话自比 / 「推测一个身份」凑出双会话差分。
 LADDER_LEVELS = (
     "L1_register",
     "L2_login_form",
@@ -77,12 +64,9 @@ LADDER_DOC_PATHS = (
     "/api-docs", "/v2/api-docs", "/v3/api-docs", "/api/swagger.json",
     "/config.json", "/settings.json", "/debug/vars", "/actuator/env",
 )
-# 极小受限字典：只在「目标自带登录表单」时使用，量级刻意压到个位数 —— 不是撞库。
 LADDER_DEFAULT_USERS = ("admin", "test", "demo", "user")
 LADDER_DEFAULT_PASSWORDS = ("admin", "admin123", "123456", "test", "changeme")
-# 配对后按笛卡尔积再截断：最多 6 组尝试，远低于任何凭据爆破的量级。
 LADDER_MAX_DICT_PAIRS = 6
-# L3/L5 文档里发现的账号线索，最多定向登录几组。
 LADDER_MAX_DOC_PAIRS = 4
 LADDER_AUTH_COOKIE_KEYS = (
     "session", "sessionid", "session_id", "jsessionid", "phpsessid",
@@ -91,13 +75,11 @@ LADDER_AUTH_COOKIE_KEYS = (
 )
 LADDER_JWT_RE = re.compile(
     r"eyJ[A-Za-z0-9_-]{4,}[.][A-Za-z0-9_-]{4,}[.][A-Za-z0-9_-]{4,}")
-# 键名分类：比较前统一小写并去掉 . _ -（LADDER_KV_RE 抽出的 raw_key 保留原样用于提交字段）。
+# Key name classification: unify to lowercase and remove . _ - (LADDER_KV_RE extracts raw_key as is for submission field)
 LADDER_USER_KEYS = (
     "username", "user", "login", "loginid", "account", "userid",
     "adminuser", "dbuser", "dbusername", "email", "mail",
     "testuser", "demouser", "defaultuser", "readmeuser",
-    # README/.env 里极常见的「修饰词 + user」写法：TEST_USERNAME / TEST_USER /
-    # ADMIN_USER / DEMO_LOGIN 等。归一键会去掉 _ 与 -，故这里按归一形态登记。
     "testusername", "testuserid", "testlogin", "adminusername", "adminlogin",
     "demousername", "demologin", "defaultusername", "defaultlogin",
     "readmeusername", "readmelogin", "sampleuser", "ftpuser", "dbadmin",
@@ -147,7 +129,7 @@ def _lad_b64_json(seg: str) -> dict:
     try:
         raw = base64.urlsafe_b64decode(seg + pad)
         data = json.loads(raw.decode("utf-8", "replace"))
-    except Exception:  # noqa: BLE001 - 非 JWT/损坏 ⇒ 无声明
+    except Exception:  # noqa: BLE001 - Non-JWT/damaged ⇒ No declaration
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -309,21 +291,18 @@ class IdentityMatrix:
 
     def __init__(self, session_mgr, anon_session=None):
         self._mgr = session_mgr
-        self._anon_session = anon_session   # 可为测试注入的伪会话
+        self._anon_session = anon_session
         self._role_a: Optional[str] = None
         self._role_b: Optional[str] = None
         self._anon = False
-        # 未授权型 IDOR 单侧证明标记（2026-10-19）：无主身份但匿名探测可用时置 True。
         self._can_single_side_probe = False
         self._tried_file = False
-        # --- 第二身份获取阶梯（L1-L5，2026-10-18）---
-        self._lad_sess = None            # 阶梯共用 aiohttp 会话（惰性创建）
-        self._lad_tried: set = set()     # 已跑过阶梯的域（同一目标不重复探测）
-        self._discovery: Dict[str, object] = {}   # 阶梯回执（只读）
-        self._lad_login_by_user: Dict[str, int] = {}   # L2/L3/L5 单账号尝试计数
-        self._lad_login_times: List[float] = []       # L2/L3/L5 每分钟尝试时间戳
+        self._lad_sess = None
+        self._lad_tried: set = set()
+        self._discovery: Dict[str, object] = {}
+        self._lad_login_by_user: Dict[str, int] = {}
+        self._lad_login_times: List[float] = []
 
-    # ---------------------------------------------------- 只读视图
     @property
     def identity_a(self) -> Optional[str]:
         return self._role_a
@@ -349,12 +328,6 @@ class IdentityMatrix:
     def roles(self) -> List[str]:
         return [r for r in (self._role_a, self._role_b) if r]
 
-    # ---------------------------------------------------- 多身份枚举（多角色 IDOR）
-    # 与 ensure_second_identity 的边界：那个会"固化 A/B 并挑出第 2 个角色"（有副作用：
-    # 可能注册 oracle_b / 建匿名会话）；下面三个方法**纯读枚举**，供调用方自行组合
-    # N 个账号的两两对比（用户诉求："用 --instruction 传入的多个账号自动切换做越权对比"）。
-    # 注：instruction_auth._register_role_sessions 已把多账号注册为 ``ins:<role>``
-    # 角色，因此它们会自然出现在 get_roles() 里，无需本模块额外接线。
     def list_identities(self, include_anon: bool = False) -> List[str]:
         """列出全部可用身份 role（**纯读，无副作用**）。
 
@@ -375,7 +348,6 @@ class IdentityMatrix:
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[多角色矩阵] 枚举角色失败（fail-closed）: {exc}")
             return []
-        # ins:* 是用户用 --instruction 显式提供的账号 → 价值最高，排前面
         roles.sort(key=lambda r: (0 if r.startswith("ins:") else 1))
         if include_anon and settings.idor_anon_pair and "oracle_anon" not in roles:
             roles.append("oracle_anon")
@@ -396,6 +368,45 @@ class IdentityMatrix:
         except Exception:  # noqa: BLE001
             return None
 
+
+    def identity_value(self, role: str) -> Optional[str]:
+        """把一个 role 解析成「业务侧主体标识」（user_id / username / email 的值）。
+
+        为什么必须单独存在：BL-INV-002（对象级越权写）要构造 `?user_id=<受害者>` 这类
+        属主参数，需要的是身份的**值**，不是会话键名。在此之前矩阵只给 role 名 ⇒
+        引擎 `_resolve_identities` 拿不到值就整体 fail-closed（实测：002 在生产里
+        从未生效，只有 fixture 里手工塞值才能命中）。
+
+        取值顺序（全部 fail-closed，取不到返回 None，**绝不猜**）：
+          ① 会话管理器显式访问器：identity_value / get_user_id / get_username / get_email；
+          ② role 名里的标识段：`ins:user:alice`、`user:alice@x.com` ⇒ 取最后一段；
+          ③ 拒绝 `oracle_anon`、纯十六进制（会话 id）、含 session/token/cookie/jwt 的段。
+        """
+        r = str(role or '').strip()
+        if not r or r == 'oracle_anon':
+            return None
+        for _name in ('identity_value', 'get_user_id', 'get_username', 'get_email'):
+            _fn = getattr(self._mgr, _name, None)
+            if not callable(_fn):
+                continue
+            try:
+                _v = _fn(r)
+            except Exception:  # noqa: BLE001 - 访问器异常按「取不到」处理（fail-closed）
+                _v = None
+            if _v is not None and str(_v).strip():
+                return str(_v).strip()
+        # 会话类 role（sess:/session:/token:/cookie:/jwt: 前缀）整串都要拒，
+        # 不能只看最后一段 —— `token:abc` 的末段 `abc` 看起来像用户名，实际是密钥。
+        _low_role = r.lower()
+        if any(_k in _low_role for _k in ('session', 'token', 'cookie', 'jwt')):
+            return None
+        _tail = r.split(':')[-1].strip()
+        if not _tail or _tail.lower() in ('anon', 'anonymous', 'default'):
+            return None
+        _low = _tail.lower()
+        if re.fullmatch(r'[0-9a-f]{16,}', _low):
+            return None
+        return _tail
     def set_pair(self, role_a: str, role_b: str) -> bool:
         """显式设定当前 A/B 身份对（供多角色矩阵逐对复用同一套差分逻辑）。
 
@@ -452,7 +463,6 @@ class IdentityMatrix:
         logger.info(f"👥 [多角色矩阵] 身份 {real} → 拟对比 {len(pairs)} 对: {pairs}")
         return pairs
 
-    # ---------------------------------------------------- 身份解析
     async def ensure_second_identity(self, domain: str = "",
                                     base_url: str = "") -> Optional[str]:
         """解析并固化 A/B 双身份。返回身份 B role；不可用返回 None（fail-closed）。
@@ -464,13 +474,7 @@ class IdentityMatrix:
         if self._role_b is not None:
             return self._role_b
         roles = self._mgr.get_roles() or []
-        # 见 docs/records/incidents/2026-09-21-cookie-only-no-role-registered.md —— 原实现对
-        #   "没有主身份"与"没有第二身份"打同一条「无可用第二身份」，而实测真凶是**角色注册
-        #   为空**（cookie-only 凭证不注册角色），排查被这句话带偏过 ⇒ 把"空角色表"单独说明。
-        # 见 docs/records/incidents/2026-09-21-cross-site-identity-pairing.md —— 多域名凭证会
-        #   产生 `burp_www_analvids_com` 这类**别的站点**的角色；原实现拿 `roles[0]` 当 A、
-        #   任取另一个当 B ⇒ 把外站账号当本目标第二账号做差分（结论完全无效）。故**先按目标
-        #   域过滤**，只在同域角色里选 A/B；域信息缺失时回退原行为（不制造新回归）。
+        # Domain filtering**, only select A/B in the same domain role; revert to original behavior if domain information is missing (do not create new regression)
         _clean = (domain or "").lower().lstrip(".")
         if _clean.startswith("www."):
             _clean = _clean[4:]
@@ -493,8 +497,6 @@ class IdentityMatrix:
         if self._role_a is None:
             logger.info("ℹ️ [双身份矩阵] 角色表为空（无主身份会话），差分无意义（跳过）"
                         "—— 检查凭证是否只带 Cookie 而未注册角色")
-            # 未授权型 IDOR（单侧证明）：无主身份 ≠ 无证据。若匿名探测可用，
-            # 标记「可单侧匿名证明」，由调用方决定是否走单侧分支（差分仍 fail-closed）。
             if settings.idor_anon_pair:
                 try:
                     await self._ensure_anon()
@@ -525,7 +527,6 @@ class IdentityMatrix:
         logger.info("ℹ️ [双身份矩阵] 无可用第二身份（fail-closed，不降级猜测）")
         return None
 
-    # ---------------------------------------------------- 第二身份获取阶梯（L1-L5）
     async def _discover_second_identity(self, domain: str,
                                       base_url: str = "") -> Optional[str]:
         """第二身份自动获取阶梯（L1→L5，逐级尝试）。成功返回新 role，全失败返回 None。
@@ -557,12 +558,7 @@ class IdentityMatrix:
             return None
         self._discovery["base"] = base
         for _lv_idx, level in enumerate(LADDER_LEVELS):
-            # 病灶（2026-10-18 靶场实跑）：本级计数若累计不清零，L1 的 9 次就会让 L2-L5
-            # 一进循环就判「配额用尽」⇒ 后面每一级直接空转。
             self._discovery["level_probes"] = 0
-            # 公平配额：每级只拿到「剩余预算 / 剩余级数」的上限。
-            #   病灶（2026-10-18 靶场实跑）：L1+L2 光是找表单就能吃掉 17+20=37 次探测，
-            #   48 的总上限在 L3 就见底 ⇒ 真正有料的 L5（.env/README/swagger）永远跑不到。
             _rest_levels = len(LADDER_LEVELS) - _lv_idx
             _rest_budget = (int(settings.idor_ladder_max_probes or 0)
                             - int(self._discovery.get("probes", 0)))
@@ -643,7 +639,7 @@ class IdentityMatrix:
         try:
             self._mgr.add_session(role=role, cookie_dict=cookies or None,
                                   token_dict=tokens or None, domain=clean)
-        except Exception as exc:  # noqa: BLE001 - 注册失败不中断阶梯
+        except Exception as exc:  # noqa: BLE001 - Registration failure does not interrupt the tier
             logger.debug(f"[第二身份阶梯] 注册第二账号 {role} 失败（fail-closed）: {exc}")
             return None
         self._role_b = role
@@ -674,7 +670,7 @@ class IdentityMatrix:
         try:
             from vulnclaw.core import http_client as _hc
             from vulnclaw.core.utils import _global_rate_limit
-        except Exception as exc:  # noqa: BLE001 - 执法设施不可用 ⇒ 不发请求
+        except Exception as exc:  # noqa: BLE001 - Enforcement facility unavailable ⇒ Do not send requests
             logger.debug(f"[第二身份阶梯] 出站执法设施不可用（fail-closed）: {exc}")
             return (0, "", {})
         try:
@@ -684,7 +680,7 @@ class IdentityMatrix:
             _hc.check_kill_switch(url)
             _hc.check_request_budget(url)
             await _global_rate_limit.acquire(1)
-        except Exception as exc:  # noqa: BLE001 - 闸门拦截/异常 ⇒ 视为不可发
+        except Exception as exc:  # noqa: BLE001 - Gate intercept/exception ⇒ Considered undeliverable
             logger.debug(f"[第二身份阶梯] 出站被既有闸门拦下 {url}: {exc}")
             return (0, "", {})
         self._discovery["probes"] = int(self._discovery.get("probes", 0)) + 1
@@ -697,7 +693,7 @@ class IdentityMatrix:
             async with sess.request(method, url, ssl=False, allow_redirects=True,
                                     data=data) as resp:
                 return (int(resp.status), await resp.text(), dict(resp.headers))
-        except Exception as exc:  # noqa: BLE001 - 网络失败 fail-closed
+        except Exception as exc:  # noqa: BLE001 - Network failure: fail-closed
             logger.debug(f"[第二身份阶梯] 请求失败 {url}: {exc}")
             return (0, "", {})
 
@@ -711,7 +707,7 @@ class IdentityMatrix:
                 connector=aiohttp.TCPConnector(ssl=False, limit=8),
                 timeout=aiohttp.ClientTimeout(total=int(settings.timeout or 30)))
             register_session(self._lad_sess)
-        except Exception as exc:  # noqa: BLE001 - 无会话 ⇒ 逐请求降级
+        except Exception as exc:  # noqa: BLE001 - No session ⇒ Degradation per request
             logger.debug(f"[第二身份阶梯] 会话创建失败: {exc}")
             self._lad_sess = None
         return self._lad_sess
@@ -817,11 +813,7 @@ class IdentityMatrix:
                 logger.info(f"🔍 [第二身份阶梯] {level} 定向登录触顶"
                             f"（blocked={self._discovery.get('blocked')}）→ 停止")
                 return None
-            # 病灶（2026-10-18 靶场实跑）：只按文档里的键名发，表单自己的字段名就被忽略了。
-            #   /login 表单声明 user/pwd，而 /.env 给的是 TEST_USER/TEST_PASSWORD ⇒
-            #   POST 带过去的字段名服务端根本不认，凭据明明是对的却登录失败。
-            #   表单对自己的字段名最有权威，文档只提供「值」；两种键名依次试，
-            #   且每次尝试都过 _lad_login_slot ⇒ 单账号硬上限 ≤3 次依旧成立。
+            # The field names passed in the POST are not recognized by the server, the credentials are correct but login fails.
             variants = []
             for uk, pk in ((ukey or dflt_u, pkey or dflt_p), (dflt_u, dflt_p)):
                 if (uk, pk) not in variants:
@@ -911,7 +903,6 @@ class IdentityMatrix:
                 dom = self._lad_mgr_domain(role)
                 if dom and dom != clean:
                     continue
-                # 身份 A 自己缓存里的 token 就是「自己」，冒充不了第二身份。
                 if role_a and role == role_a:
                     continue
                 for val in bag.values():
@@ -919,8 +910,6 @@ class IdentityMatrix:
                         continue
                     for t in _lad_identity_tokens(val):
                         sub = _lad_identity_claim(_lad_token_claims(t))
-                        # ignore_role=role：该 token 就躺在这个角色的缓存里，若不排除来源
-                        # 角色，_lad_subject_taken 会拿它自己否决它自己 ⇒ L4 恒返回 None。
                         if sub and not self._lad_subject_taken(sub, ignore_role=role):
                             pool.append((role, sub, t))
         for role, sub, t in pool:
@@ -935,9 +924,6 @@ class IdentityMatrix:
 
     async def _lad_find_form(self, base: str, paths, label: str) -> list:
         """找带口令输入框的表单页，返回 [(path, body)]（纯只读探测）。"""
-        # 病灶（2026-10-18 靶场实跑）：先 _lad_fetch 把整张路径表探完再看正文，
-        #   等看到正文时本级配额已被 404 吃光 ⇒ 表单找到了、随后的 POST 却发不出去。
-        #   改为「探一条立刻看正文，命中即收手」，把配额留给随后的提交动作。
         found = []
         for p in paths:
             code, body, _h = await self._lad_probe(base + p)
@@ -1085,10 +1071,6 @@ class IdentityMatrix:
         if loop_ok:
             self._anon_session = aiohttp.ClientSession(
                 headers=headers, connector=aiohttp.TCPConnector(ssl=False, limit=16))
-            # 2026-09-19：`close()` 在本项目**没有任何调用点**（IdentityMatrix 在
-            # taskgen 里是局部对象，函数返回即成垃圾）→ 匿名会话必然泄漏
-            # （aiohttp `ClientSession.__del__` 报 "Unclosed client session"）。
-            # 登记入册，由 scan_runner 收尾统一关闭。
             register_session(self._anon_session)
             return
         _loop = asyncio.new_event_loop()
@@ -1103,13 +1085,9 @@ class IdentityMatrix:
         finally:
             pass
 
-    # ---------------------------------------------------- 请求分发
     async def request(self, identity: str, method: str, url: str, timeout: int = 10, **kwargs) -> tuple:
         """按身份发请求，返回 (status, text, headers)。匿名身份不经会话管理器（防被注入 Cookie）。"""
-        # 2026-10-31 P0：编排层伪参数（`_inv_nonce` 等 `_` 前缀）不是 aiohttp 参数。
-        # 现场证据：business_logic_engine.py:363 传 `_inv_nonce` 绕 scanner 响应缓存，
-        # 本方法原样透传给 aiohttp ⇒ TypeError 被下面的 except 吞成 (0,"",{})
-        # ⇒ 每条不变量腿读成"无响应" ⇒ 业务不变量层 100% 零命中。
+        # ⇒ Each invariant leg is read as "unresponsive" ⇒ 100% zero hits in the business invariant layer.
         for _pseudo_k in [k for k in kwargs if k.startswith("_")]:
             kwargs.pop(_pseudo_k, None)
         if identity == "oracle_anon":
@@ -1119,7 +1097,7 @@ class IdentityMatrix:
                 async with self._anon_session.request(method, url, timeout=timeout, **kwargs) as resp:
                     text = await resp.text()
                     return resp.status, text, dict(resp.headers)
-            except Exception:  # noqa: BLE001 - 网络失败按 fail-closed 处理
+            except Exception:  # noqa: BLE001 - Network failure is handled as fail-closed
                 return 0, "", {}
         return await self._mgr.request(identity, method, url, timeout=timeout, **kwargs)
 
@@ -1130,8 +1108,6 @@ class IdentityMatrix:
             except Exception:  # noqa: BLE001
                 pass
             self._anon_session = None
-        # 阶梯会话同样登记在册（scan_runner 会统一关），这里再兜一次，
-        # 避免 IdentityMatrix 作为局部对象被丢弃时泄漏 aiohttp 连接。
         if self._lad_sess is not None:
             try:
                 await self._lad_sess.close()

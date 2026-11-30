@@ -52,11 +52,10 @@ from urllib.parse import parse_qsl, urlsplit
 from vulnclaw.core.finding_schema import compute_finding_id
 
 # ============================================================
-# 常量
 # ============================================================
 INTEROP_VERSION = 1
 
-#: 统一模型字段顺序（与 ``UnifiedFinding`` 声明顺序严格一致，测试锁死）
+#: Unify model field order (strictly consistent with `UnifiedFinding` declaration order, test lock-in)
 UNIFIED_FIELDS: Tuple[str, ...] = (
     "source", "scanner", "rule_id", "title", "finding_id",
     "severity", "confidence", "url", "method", "parameter",
@@ -64,20 +63,15 @@ UNIFIED_FIELDS: Tuple[str, ...] = (
     "oob", "raw",
 )
 
-#: 参与"导出→导入"JSON 往返的字段（``raw`` 是原始条目存档，不参与往返）
 LOSSY_EXCLUDED_FIELDS: Tuple[str, ...] = ("raw",)
 
-#: round-trip 扩展位在各格式中的落点（文档与测试引用）
 EXT_KEY_NUCLEI = "vulnclaw"
 EXT_KEY_SARIF = "vulnclaw"
 
-#: Nuclei JSONL 中承载统一字段的"顶层扩展键"（Nuclei 原生无 method/parameter）
 EXT_KEYS_NUCLEI_TOP: Tuple[str, ...] = ("method", "parameter")
 
-#: 扩展位承载的字段（导出写入 / 导入优先读取）
-#: 注意：``severity`` 与 ``evidence`` 也在其中——外部格式对它们存在**展示默认值**
-#: （如 Nuclei severity 必填 "info"、SARIF message 不可为空），若不落扩展位，
-#: 空值会在往返中被"默认值化"，破坏 round-trip 保真。
+#: Note: `severity` and `evidence` are also included - external format has default display values
+#: Null values are 'defaulted' in the round trip, breaking round-trip fidelity.
 EXT_FIELDS: Tuple[str, ...] = (
     "finding_id", "source", "scanner", "title", "severity",
     "confidence", "evidence", "verification", "reproduction", "oob",
@@ -85,16 +79,13 @@ EXT_FIELDS: Tuple[str, ...] = (
 
 SEVERITY_LEVELS: Tuple[str, ...] = ("critical", "high", "medium", "low", "info")
 
-#: SARIF 2.1.0 schema URI（与 report_generator.generate_sarif 同值，便于消费者复用）
 SARIF_SCHEMA_URI = "https://json.schemastore.org/sarif-2.1.0.json"
-#: SARIF ruleId / rule.id 前缀（与 report_generator 同形态：VULNCLAW-0001）
 SARIF_RULE_PREFIX = "VULNCLAW"
 
 DEFAULT_SCANNER_VULNCLAW = "vulnclaw"
 
 
 # ============================================================
-# 基础工具（全部幂等、无副作用）
 # ============================================================
 _INVALID = object()
 _WS_RE = re.compile(r"\s+")
@@ -230,7 +221,6 @@ def _request_method(text: Any) -> str:
 
 
 # ============================================================
-# 规范化：severity / confidence
 # ============================================================
 _SEVERITY_ALIASES: Dict[str, str] = {
     # critical
@@ -253,7 +243,6 @@ _CONFIDENCE_ALIASES: Dict[str, str] = {
     "low": "low", "tentative": "low", "1": "low", "0": "low",
 }
 
-#: ZAP ``riskdesc`` 形如 ``"High (High)"`` → 取括号前主级别
 _RISKDESC_RE = re.compile(r"^([A-Za-z]+)")
 
 
@@ -286,7 +275,6 @@ def normalize_confidence(value: Any) -> str:
 
 
 # ============================================================
-# 导入结果：既是 list[UnifiedFinding]，又携带跳过计数
 # ============================================================
 class ImportResult(list):
     """导入结果（``list[UnifiedFinding]`` + ``skipped`` / ``errors``）。
@@ -312,7 +300,6 @@ class ImportResult(list):
 
 
 # ============================================================
-# 统一模型
 # ============================================================
 @dataclass
 class UnifiedFinding:
@@ -359,7 +346,6 @@ class UnifiedFinding:
     oob: str = ""
     raw: Dict[str, Any] = field(default_factory=dict)
 
-    # ---------- 身份 ----------
     def resolve_id(self) -> str:
         """返回稳定 finding_id：自带优先，缺失时按 finding_schema 口径计算。
 
@@ -374,7 +360,6 @@ class UnifiedFinding:
             "parameter": self.parameter,
         })
 
-    # ---------- 视图 ----------
     def to_dict(self) -> Dict[str, str]:
         """统一模型字典（不含 ``raw``；用于 JSONL 往返）。
 
@@ -402,7 +387,6 @@ class UnifiedFinding:
             "evidence": self.evidence,
             "confidence": self.confidence,
             "source": self.source,
-            # --- 互导附加键（只增不改，渲染层忽略未知键） ---
             "title": self.title,
             "scanner": self.scanner,
             "rule_id": self.rule_id,
@@ -414,7 +398,6 @@ class UnifiedFinding:
             "response": self.response,
         }
 
-    # ---------- 反序列化 ----------
     @classmethod
     def from_dict(cls, data: Any) -> Optional["UnifiedFinding"]:
         """从 dict 还原（非 dict → ``None``；未知键忽略；缺失字段置 ""）。"""
@@ -438,7 +421,6 @@ def _uf_from_native(data: Any, *, source: str = "", scanner: str = "") -> Option
         if name in LOSSY_EXCLUDED_FIELDS:
             continue
         kwargs[name] = _s(data.get(name))
-    # 报告口径别名：type → title
     kwargs["title"] = _first(data.get("title"), data.get("type"), data.get("name"),
                              data.get("alert"))
     kwargs["source"] = _first(data.get("source"), source)
@@ -452,7 +434,6 @@ def _uf_from_native(data: Any, *, source: str = "", scanner: str = "") -> Option
 
 
 # ============================================================
-# 导入器
 # ============================================================
 def import_nuclei_jsonl(text: Any) -> ImportResult:
     """Nuclei JSONL（``-jsonl`` 输出）→ 统一模型列表。
@@ -514,7 +495,6 @@ def import_nuclei_jsonl(text: Any) -> ImportResult:
             oob=_ext_take(ext, "oob", ""),
             raw=dict(obj),
         )
-        # OOB 启发式仅在**无扩展位**时生效（保证带扩展导出的结果 100% 可逆）
         if not ext and (kind == "dns" or "interactsh" in tags_text.lower()
                         or "oob" in tags_text.lower()):
             finding.oob = url
@@ -705,14 +685,13 @@ def import_sarif(text: Any) -> ImportResult:
     return out
 
 
-#: 统一模型 ↔ CSV 列（顺序即输出列序，确定性）
+#: Unify model ↔ CSV column (order is the output column order, deterministic)
 CSV_COLUMNS: Tuple[str, ...] = (
     "source", "scanner", "rule_id", "finding_id", "title", "severity",
     "confidence", "url", "method", "parameter", "evidence",
     "verification", "reproduction", "oob",
 )
 
-#: 报告口径 CSV 列（``report_generator._CSV_COLUMNS`` 形态，导入侧兼容识别）
 _NATIVE_CSV_HINTS: Tuple[str, ...] = ("type", "remediation", "remediation_tier")
 
 
@@ -892,7 +871,92 @@ def import_vulnclaw_json(text: Any) -> ImportResult:
     return out
 
 
-#: 导入器注册表（格式键 → 函数）
+def import_burp_xml(text: Any) -> ImportResult:
+    """Burp Suite XML 报告（`<issues><issue>`）→ 统一模型列表。
+
+    — 路径：`issues[].issue` 的 `serialNumber|type|name|host|path|severity|
+      confidence|issueBackground|remediationDetail|requestresponse[]`；
+    — `confidence`：Burp 用 certain/firm/tentative ⇒ 统一 high/medium/low；
+    — `requestresponse[].request` base64 ⇒ 从请求行提取 method 与参数名
+      （首个 `?param=` / POST body 的 `param=`）；`response` 前 2KB 做 evidence。
+    Burp 的 severity 有 Information/Low/Medium/High/Critical，直接归一。
+    """
+    import base64
+    import re as _re
+    import xml.etree.ElementTree as _ET
+
+    out = ImportResult()
+    raw = _s(text)
+    if not raw.strip():
+        out.add_skip("burp: 空输入")
+        return out
+    try:
+        root = _ET.fromstring(raw)
+    except _ET.ParseError as exc:
+        out.add_skip("burp: XML 解析失败 ({})".format(exc))
+        return out
+    issues = root.findall(".//issue")
+    if not issues:
+        out.add_skip("burp: 未找到 issues//issue 节点")
+        return out
+    _CONF = {"certain": "high", "firm": "medium", "tentative": "low",
+             "high": "high", "medium": "medium", "low": "low"}
+    for ii, issue in enumerate(issues, 1):
+        name = _s(issue.findtext("name")).strip()
+        host = _s(issue.findtext("host")).strip()
+        path = _s(issue.findtext("path")).strip()
+        if not (name or host or path):
+            out.add_skip("burp: issues[{}] 全空".format(ii))
+            continue
+        url = _first(host and (host + path), path, host)
+        method, parameter = "", ""
+        rr = issue.findall("requestresponse")
+        evidence_parts = []
+        for ri, pair in enumerate(rr, 1):
+            req_b64 = _s(pair.findtext("request"))
+            resp_b64 = _s(pair.findtext("response"))
+            if req_b64:
+                try:
+                    req_text = base64.b64decode(req_b64 + "===").decode(
+                        "utf-8", errors="replace")
+                except Exception:
+                    req_text = ""
+                m = _re.match(r"([A-Z]+)\s+(\S+)", req_text.strip())
+                if m and not method:
+                    method = m.group(1)
+                    qpath = m.group(2)
+                    if "?" in qpath and not parameter:
+                        parameter = qpath.split("?", 1)[1].split("=", 1)[0]
+                    elif not parameter:
+                        parameter = qpath.rsplit("/", 1)[-1]
+            if resp_b64 and len(evidence_parts) < 2:
+                try:
+                    resp_text = base64.b64decode(resp_b64 + "===").decode(
+                        "utf-8", errors="replace")
+                except Exception:
+                    resp_text = ""
+                if resp_text:
+                    evidence_parts.append(resp_text[:2048])
+        evidence = issue.findtext("issueBackground") or "\n\n".join(evidence_parts)
+        out.append(UnifiedFinding(
+            source="burp",
+            scanner="burp",
+            rule_id=_first(_s(issue.findtext("serialNumber")),
+                           _s(issue.findtext("type"))),
+            title=name or "burp-issue",
+            severity=normalize_severity(_first(issue.findtext("severity"), "info")),
+            confidence=normalize_confidence(_CONF.get(
+                _s(issue.findtext("confidence")).lower(), "")),
+            url=url,
+            method=method.upper(),
+            parameter=parameter,
+            evidence=evidence,
+            verification=_first(issue.findtext("remediationDetail"), ""),
+            raw=dict(issue.attrib) if issue.attrib else {"name": name},
+        ))
+    return out
+
+
 IMPORTERS: Dict[str, Any] = {
     "vulnclaw_json": import_vulnclaw_json,
     "jsonl": import_jsonl,
@@ -901,9 +965,9 @@ IMPORTERS: Dict[str, Any] = {
     "sarif": import_sarif,
     "csv": import_csv,
     "raw_http": import_raw_http,
+    "burp_xml": import_burp_xml,
 }
 
-#: 格式别名（宽松解析，全部小写）
 FORMAT_ALIASES: Dict[str, str] = {
     "vulnclaw": "vulnclaw_json", "vulnclaw-json": "vulnclaw_json",
     "json": "vulnclaw_json", "native": "vulnclaw_json",
@@ -912,6 +976,7 @@ FORMAT_ALIASES: Dict[str, str] = {
     "zap": "zap_json", "zap-json": "zap_json",
     "sarif21": "sarif", "sarif2": "sarif",
     "raw-http": "raw_http", "rawhttp": "raw_http", "http": "raw_http",
+    "burp": "burp_xml", "burp-xml": "burp_xml", "burpxml": "burp_xml",
     "md": "markdown", "markdown": "markdown",
 }
 
@@ -932,7 +997,6 @@ def import_any(text: Any, fmt: Any) -> ImportResult:
 
 
 # ============================================================
-# 导出器（全部返回 str，确定性；空输入返回空清单而非异常）
 # ============================================================
 def _iter_uf(findings: Any) -> Iterator[UnifiedFinding]:
     """把任意输入宽容地转成 ``UnifiedFinding`` 迭代器。
@@ -1110,7 +1174,6 @@ def export_nuclei_jsonl(findings: Any) -> str:
             "extracted-results": [uf.evidence] if uf.evidence else [],
             "request": uf.request,
             "response": uf.response,
-            # --- 无损扩展位（Nuclei 消费者忽略未知键；本模块导入时优先读取）---
             "method": uf.method,
             "parameter": uf.parameter,
             EXT_KEY_NUCLEI: _ext_payload(uf),
@@ -1150,7 +1213,6 @@ def _md_cell(value: Any) -> str:
     return _WS_RE.sub(" ", _s(value).replace("|", "\\|")).strip() or "-"
 
 
-#: 导出器注册表（格式键 → 函数）
 EXPORTERS: Dict[str, Any] = {
     "vulnclaw_json": export_vulnclaw_json,
     "jsonl": export_jsonl,
@@ -1177,14 +1239,8 @@ def supported_formats() -> Dict[str, Dict[str, bool]]:
 
 
 # ============================================================
-# 字段映射表（文档与测试共用的事实来源）
 # ============================================================
-# 取值说明：
-#   ``const:x``   固定值
-#   ``derive:x``  由其它字段推导（见函数注释）
-#   ``n/a``       该格式不承载此字段（导入后为 ""，绝不编造）
-#   ``ext.<f>``   无损扩展位（vulnclaw-extension / properties.vulnclaw）
-#   多来源用 `` | `` 连接，顺序即回退优先级。
+# Multiple sources are connected with `|`, order is the fallback priority.
 FIELD_MAPPING: Dict[str, Dict[str, str]] = {
     "vulnclaw_json": {
         "source": "source | const:vulnclaw", "scanner": "scanner | const:vulnclaw",

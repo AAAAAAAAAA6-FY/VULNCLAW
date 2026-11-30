@@ -30,19 +30,15 @@ __all__ = [
     "INVALID",
 ]
 
-# 无法解析 / 无影响时的统一返回值（报告链对它的期望：不抛异常、字段可用）
 INVALID: Tuple[float, str] = (0.0, "None")
 
-# ---- 度量权重（规范 7.1 Base Metrics）----
 _AV_WEIGHT: Dict[str, float] = {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20}
 _AC_WEIGHT: Dict[str, float] = {"L": 0.77, "H": 0.44}
 _UI_WEIGHT: Dict[str, float] = {"N": 0.85, "R": 0.62}
 _CIA_WEIGHT: Dict[str, float] = {"H": 0.56, "L": 0.22, "N": 0.0}
-# PR 的权重随 Scope 变化：S=U 与 S=C 是**两张不同的表**（最常见的实现错误点之一）
 _PR_WEIGHT_UNCHANGED: Dict[str, float] = {"N": 0.85, "L": 0.62, "H": 0.27}
 _PR_WEIGHT_CHANGED: Dict[str, float] = {"N": 0.85, "L": 0.68, "H": 0.50}
 
-# 合法取值表：既用于取值合法性校验，也用于拒绝任何不属于 Base 组的度量
 _METRIC_VALUES: Dict[str, Tuple[str, ...]] = {
     "AV": ("N", "A", "L", "P"),
     "AC": ("L", "H"),
@@ -54,7 +50,6 @@ _METRIC_VALUES: Dict[str, Tuple[str, ...]] = {
     "A": ("H", "L", "N"),
 }
 _REQUIRED_METRICS = frozenset(_METRIC_VALUES)
-# 向量串前缀（CVSS:3.1/... / CVSS:3.0/...），解析时可选
 _PREFIX = "CVSS:"
 
 
@@ -90,7 +85,6 @@ def _parse_base_vector(vector: str) -> Optional[Dict[str, str]]:
         return None
 
     parts = text.split("/")
-    # 可选前缀（含 CVSS:3.1 / CVSS:3.0 等）；出现前缀就丢掉它
     if parts and parts[0].strip().upper().startswith(_PREFIX):
         parts = parts[1:]
     if not parts:
@@ -105,7 +99,6 @@ def _parse_base_vector(vector: str) -> Optional[Dict[str, str]]:
         key = key.strip().upper()
         value = value.strip().upper()
         if value not in _METRIC_VALUES.get(key, ()):
-            # 既拦非法取值（AV:X），也拦不属于 Base 组的多余度量（E:P / MAV:N ...）
             return None
         if key in metrics:
             return None
@@ -132,7 +125,6 @@ def _base_score_from_metrics(metrics: Dict[str, str]) -> Tuple[float, str]:
         impact = 6.42 * iss
     exploitability = 8.22 * _AV_WEIGHT[metrics["AV"]] * _AC_WEIGHT[metrics["AC"]] * pr_weight * _UI_WEIGHT[metrics["UI"]]
 
-    # 无任何影响（C/I/A 全为 N）时基础分定义为 0，不进 Roundup
     if impact <= 0.0:
         return (0.0, "None")
 

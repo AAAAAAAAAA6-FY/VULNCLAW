@@ -132,8 +132,7 @@ def egress_inventory() -> Dict[str, Any]:
             "lane": "OOB 带外通道（webhook.site 公网回连）",
             "endpoint_host": _host(
                 os.environ.get("OOB_WEBHOOK_BASE", "https://webhook.site")),
-            # 去掉 scheme/路径：这个字段的合同是"主机名"，
-            # 新白名单匹配与 _classify 都依赖无 scheme 的值。
+            # New whitelist matching and _classify depend on values without scheme.
             "enabled": True,
             "config": "OOB_WEBHOOK_BASE / OOB_SELFHOST_HOST",
             "carries": "随机 token（不含目标数据）；回调内容由被测目标产生",
@@ -160,10 +159,9 @@ def egress_inventory() -> Dict[str, Any]:
         },
     ]
     for lane in lanes:
-        # 注意：多端点 lane（provider 分流 / 情报同步）的 endpoint_host 是
-        # 逗号拼接的**字符串**，必须逐个 host 拆开再比，
-        # 否则永远不能匹配到任何真实白名单项（会进行进来的是一个
-        # 永远为 false 的就算配好了也看不出来的假转变量）。
+        # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
+        # a comma-separated **string**, which must be split by host individually for comparison,
+        # otherwise it will never match any real whitelist item (what comes in is a
         hosts = [h.strip() for h in str(lane["endpoint_host"]).split(",") if h.strip()]
         lane["allowed_by_egress_allowlist"] = (not allow) or any(
             host == h or host.endswith("." + h)

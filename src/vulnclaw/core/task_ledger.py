@@ -30,16 +30,13 @@ from typing import Any, Dict
 __all__ = ["ledger_emit", "ledger_path", "ledger_tool_degraded",
            "LEDGER_DIR", "LEDGER_PATH"]
 
-# 2026-10-24 账本隔离（R33 教训）：账本是**进程级共享追加文件**，而同一台机器上
-# 会同时跑真实扫描与 pytest（后者有 10+ 个 SmartTaskQueue 夹具、数千次 add_task）。
-# 不隔离时测试数据会把真实扫描的恒等式彻底污染 —— 实测跑完回归后账本从 1757 涨到
-# 5871 条、混入 5 个进程，I1 差值从 +310 变成 +3516，完全没有信号。
-# 约定：`VULNCLAW_LEDGER_DIR` 可覆盖目录（测试/临时验证用临时目录隔离）。
+# Test data will completely pollute the true scan's identity equation when not isolated —— after running regression tests, the ledger increased from 1757.
+# Agreement: `VULNCLAW_LEDGER_DIR` is an overridable directory (used for temporary verification with temporary directory isolation).
 LEDGER_DIR = os.environ.get("VULNCLAW_LEDGER_DIR") or os.path.join("_runtime_cache", "ledger")
 LEDGER_PATH = os.path.join(LEDGER_DIR, "task_events.jsonl")
 
 _lock = threading.Lock()
-_disabled = False  # 进程内探测到不可写后置 True，避免每个事件都白 stat 一次
+_disabled = False
 
 
 def ledger_path() -> str:
@@ -69,8 +66,8 @@ def ledger_emit(event: str, task_id: Any, **fields: Any) -> None:
         with _lock:
             with open(LEDGER_PATH, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
-    except Exception:  # noqa: BLE001 - 账本模块契约：打点永不 raise（目录只读/磁盘满时静默跳过）
-        # 一次失败后禁用本轮剩余 emit（目录只读/磁盘满等场景），并吞掉异常
+    except Exception:  # noqa: BLE001 - Ledger module contract: never raise on marking (directory read-only/disk full, silently skip).
+        # Disable remaining emit in this round after one failure (directory read-only/disk full scenarios), and swallow exceptions.
         _disabled = True
 
 
@@ -109,5 +106,5 @@ def ledger_tool_degraded(tool: str, capability: str, fallback: str,
                     tool=str(tool or ""), capability=str(capability or ""),
                     fallback=str(fallback or ""), **fields,
                     detail=detail)
-    except Exception:  # noqa: BLE001 - [best_effort] 账本打点永不 raise（模块契约）
+    except Exception:  # noqa: BLE001 - [best_effort] Never raise on ledger marking (module contract).
         pass

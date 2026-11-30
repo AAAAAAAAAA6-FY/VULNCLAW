@@ -34,13 +34,13 @@ try:
     import msgpack
 
     HAS_MSGPACK = True
-except ImportError:  # pragma: no cover - 可选依赖
+except ImportError:  # pragma: no cover - Optional dependency
     msgpack = None  # type: ignore
     HAS_MSGPACK = False
 
-DEFAULT_PAYLOAD = "cmd/unix/generic"  # 直接执行命令，无需反向连接
+DEFAULT_PAYLOAD = "cmd/unix/generic"
 
-# 常见 RCE → Metasploit 模块启发式映射（按命中顺序优先）
+# Common RCE → Heuristic mapping to Metasploit modules (priority based on hit order)
 _RCE_MODULE_HINTS: List[Tuple[str, str]] = [
     ("struts2", "exploit/multi/http/struts2_rest_xstream"),
     ("weblogic", "exploit/multi/misc/weblogic_deserialize"),
@@ -127,7 +127,7 @@ class MsfRpcClient:
             logger.info(f"🎯 [MSF] RPC 登录成功: {self.host}:{self.port}")
             return True
         logger.info(f"🎯 [MSF] RPC 登录失败: {result.get('error') or result}")
-        self._disabled = True  # 凭据错误 → 本次扫描内不再重试
+        self._disabled = True
         return False
 
     def _mark_unavailable(self, reason: str) -> None:
@@ -136,7 +136,7 @@ class MsfRpcClient:
             from vulnclaw.core.tool_registry import note_capability_unavailable
 
             note_capability_unavailable("msf_rpc", reason)
-        except Exception:  # noqa: BLE001 - 登记失败绝不影响主流程
+        except Exception:  # noqa: BLE001 - Registration failure never affects the main process
             pass
 
     async def is_available(self) -> bool:
@@ -168,15 +168,12 @@ class MsfRpcClient:
         wait: float = 15.0,
     ) -> Dict:
         """执行 exploit 模块并等待 session 建立。"""
-        # 危险操作权限门卫：MSF 利用默认拒绝
         from vulnclaw.core.danger_guard import guard
 
         if not guard.require_approval("msf_exploit", f"module={module} rhost={rhost}:{rport}"):
             return {"success": False, "module": module, "error": "danger_denied: MSF 利用被权限门卫拒绝"}
 
-        # 见 docs/records/incidents/2026-09-20-msf-unavailable-disguised.md —— MSF 同样属
-        #   "依赖外部环境的危险能力"：缺 msgpack/凭据/msfrpcd 时**显式标记 unavailable**，
-        #   而不是让 _call 返回 {} 后伪装成"模块执行未成功"（两者处置完全不同）。
+        # "Dependency on external environment's dangerous capabilities": Explicitly mark unavailable when msgpack/credentials/msfrpcd is missing,
         if not self.enabled:
             reason = ("未安装 msgpack（pip install msgpack）" if not HAS_MSGPACK
                       else "未配置 MSF_RPC_PASSWORD" if not self.password
@@ -222,7 +219,6 @@ class MsfRpcClient:
         }
 
     async def session_shell_write(self, session_id: str, command: str) -> bool:
-        # 危险操作权限门卫：向已建立会话写命令默认拒绝
         from vulnclaw.core.danger_guard import guard
 
         if not guard.require_approval("msf_shell_write", f"session={session_id} cmd={command[:60]}"):

@@ -50,11 +50,7 @@ def _split_target_host_port(target: str) -> tuple:
     raw = str(target or "").strip()
     if not raw:
         return ("", "")
-    # 必须**看起来像个目标**：要么带 scheme，要么是明确的 host:port。
-    # 裸 token（如 "not-a-url"、Windows 路径 "C:\\path\\f.txt"）一律不认 ——
-    # 实测踩过：给裸串补 "http://" 后 urlsplit 会把它整个当 host ⇒
-    # "not-a-url" 变成 host、"C:\\path\\f.txt" 变成 host="c" port=80。
-    # 这类假 identity 进了 target_class 分层会直接把计数算虚高。
+    # Must **look like a target**: either with a scheme or an explicit host:port.
     low = raw.lower()
     if "://" not in low:
         head, sep, tail = raw.rpartition(":")
@@ -67,24 +63,13 @@ def _split_target_host_port(target: str) -> tuple:
         host = (parts.hostname or "").lower()
         if not host:
             return ("", "")
-        # 单字符 host：实测 `_runtime_cache` 里有 **56502** 条 `http://a:80`
-        # 这类占位/污染目标（`TARGET_IDENTITY_HYGIENE` 的 placeholder_host），
-        # 它们会把独立 target 计数直接算爆。真实世界里单字符主机名几乎不存在 ⇒
-        # 直接判为不可信。**例外**：IPv6 的 `[::1]` 形式保留（hostname 会解出多位，
-        # 不会落到这里）。
+        # Directly deemed unreliable. **Exception**: IPv6 `[::1]` form is retained (hostname will resolve to multiple characters,
         if len(host) <= 1:
             return ("", "")
-        # UNC / Windows 路径：`\\srv\share:445` 会被 urlsplit 解成 host=`\\srv\share`
-        # （体检反馈 #4 实测）。反斜杠在 URL 里是非法字符，出现即判不可信 ——
-        # 这不是"猜"，是 RFC 3986 的字符集约束。
         if "\\" in host:
             return ("", "")
-        # 2026-10-27 修（体检反馈 #5）：端口解析失败时**不得猜 80**。
-        # 原实现 `except: port = 80` 与本函数 docstring 的「失败 ⇒ 返回 ("","") 而
-        # 不猜」直接矛盾；实测 `http://127.0.0.1:99999` ⇒ `('127.0.0.1', 80)`，
-        # 把"端口写错的目标"和"真的 80 端口"合并成同一个 identity（污染计数）。
-        # 现在：越界/非数字端口一律判不可信，返回空 —— 空会被报表判 insufficient，
-        # 猜出来的会被当真实样本，后者更危险。
+        # 2026-10-27 fix (feedback #5): Do not guess port 80 when port resolution fails.
+        # Original implementation `except: port = 80` and this function's docstring's 'failure ⇒ return ("","")' and
         try:
             if parts.port is not None:
                 port = int(parts.port)
@@ -92,11 +77,10 @@ def _split_target_host_port(target: str) -> tuple:
                 port = 443 if (parts.scheme or "").lower() == "https" else 80
         except (TypeError, ValueError):
             return ("", "")
-        # TCP 端口合法区间；0 与 >65535 都不是可用目标端口。
         if not (0 < port <= 65535):
             return ("", "")
         return (host, port)
-    except Exception:  # noqa: BLE001 - 解析失败不得影响调用审计
+    except Exception:  # noqa: BLE001 - Resolution failure must not affect call auditing
         return ("", "")
 
 GOVERNANCE_VERSION = "1.0.0"
@@ -121,10 +105,6 @@ class ToolGovernance:
 
     def __init__(self, base_dir: Optional[str] = None):
         self._dir_cache: Optional[Dict] = None
-        #: 目录缓存的新鲜度 = `tool_directory.yaml` 的 (mtime_ns, size)
-        #: （2026-10-14 平台化改造）。此前 `directory()` 是**进程级永久缓存**：
-        #: 运行期编辑治理目录（加一条工具/能力声明）要到重启才可见，与
-        #: 「拷二进制 + 加一条 YAML 即可扩展」的平台目标冲突。
         self._dir_stamp: Any = None
         self._integrity_memo: Dict[str, Dict] = {}   # name -> {path,mtime,size,verdict}
         self._health_state: Dict[str, Dict] = {}     # name -> {consecutive_failures, degraded_until, last_error}
@@ -144,9 +124,8 @@ class ToolGovernance:
             self.usage_file = rt / "metrics" / "tool_usage.jsonl"
             self.events_file = rt / "tools" / "integrity_events.json"
             self.chain_file = rt / "tools" / "integrity_chain.json"
-            self._thirdparty_dir = None              # 延迟解析 PROJECT_ROOT/thirdparty
+            self._thirdparty_dir = None
 
-    # ---------------- 目录 ----------------
     @staticmethod
     def _dir_fingerprint() -> Any:
         """治理目录文件的 (mtime_ns, size)；读不到 → None（含文件不存在）。
@@ -193,7 +172,6 @@ class ToolGovernance:
     def all_tool_names(self) -> List[str]:
         return list(self.directory().get("tools", {}).keys())
 
-    # ---------------- 健康降级 ----------------
     def _load_health(self) -> None:
         if self._health_loaded:
             return
@@ -261,7 +239,7 @@ class ToolGovernance:
             st["last_error"] = str(error or "")[:200]
             _still_degraded = int(st.get("degraded_until") or 0) > time.time()
             if _still_degraded:
-                # 降级期内的失败只记数不重复刷屏（失败计数跨进程持久化，重打无意义）
+                # Failures during degradation period are counted without repeating screen refreshes (failure count persists across processes, retrying is meaningless)
                 logger.debug(f"[ToolGov] {name} 仍在降级期（累计失败 {st['consecutive_failures']} 次）")
             elif st["consecutive_failures"] >= max_fail:
                 st["degraded_until"] = time.time() + ttl
@@ -271,11 +249,7 @@ class ToolGovernance:
         self._save_health()
 
         spec = self.get_tool(name) or {}
-        # 2026-10-26 P3-1：拆出 host/port 而不是存整条 URL。
-        # 理由：target_class 分层要的是「独立 target」计数，而同一 host:port 下不同
-        # path（如 /a /b /c）是**伪重复**——实测 metrics/all.jsonl 57 个快照里 44 个
-        # 是同一个 127.0.0.1:8090，ledger 里 3136 个 distinct target 字符串归一化后
-        # 只剩 1 个 host。存整条 URL 会让下一个人再次踩到"计数虚高"的坑。
+        # Only 1 host left. Storing the entire URL would let the next person fall into the "counting overestimation" trap again.
         _host, _port = _split_target_host_port(target)
         row = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -287,9 +261,7 @@ class ToolGovernance:
             "target_host": _host,
             "target_port": _port,
         }
-        # 2026-11-01：工具自述的覆盖度等附加字段（nuclei `-sj`）。
-        # 只补新键，绝不覆盖上面 7 个核心字段 —— 否则工具能用 stderr 里的一行 JSON
-        # 伪造自己的 success/duration，审计行就不再可信。
+        # Only supplement new keys, never overwrite the top 7 core fields - otherwise the tool can use a JSON line from stderr
         if isinstance(extra, dict):
             for _k, _v in extra.items():
                 if _k not in row and _v is not None:
@@ -320,7 +292,6 @@ class ToolGovernance:
         return {"usage_tail": rows, "chain_root": chain_root,
                 "health": {k: self.health_snapshot(k) for k in self._health_state}}
 
-    # ---------------- 供应链完整性 ----------------
     def _manifest_hash(self, name: str) -> Optional[str]:
         """安装时记录的 SHA256（thirdparty/tool_manifest.json）。"""
         try:
@@ -426,7 +397,7 @@ class ToolGovernance:
         try:
             verdict = self.integrity_check(name)
             if verdict.get("status") == "quarantined":
-                # 隔离后二进制缺失 → 上层自然走失败/降级链
+                # Binary missing after isolation → upper layer naturally goes to failure/degradation chain
                 logger.warning(f"🚨 [ToolGov] {name} 已因完整性校验失败被隔离")
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[ToolGov] pre_run 异常（忽略）: {exc}")
@@ -441,7 +412,6 @@ class ToolGovernance:
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[ToolGov] post_run 异常（忽略）: {exc}")
 
-    # ---------------- 能力解析（降级链） ----------------
     def resolve_capability(self, capability: str) -> List[Dict]:
         """能力 → 按序候选（缺失/不健康自动跳过；全灭时附内置兜底标记）。"""
         cap = (self.directory().get("capabilities") or {}).get(capability) or {}
@@ -462,7 +432,6 @@ class ToolGovernance:
                             "usable": True, "note": "全部外部候选不可用，启用内置兜底"})
         return out
 
-    # ---------------- 总览 ----------------
     def sandbox_status(self) -> Dict:
         """沙箱隔离是否**真的生效**（而不只是配置开着的）。
 
@@ -479,7 +448,7 @@ class ToolGovernance:
         try:
             import docker  # noqa: F401
         except ImportError:
-            docker_ok = None  # SDK 未安装
+            docker_ok = None
         else:
             try:
                 import docker as _d
@@ -488,7 +457,6 @@ class ToolGovernance:
                 docker_ok = True
             except Exception:  # noqa: BLE001
                 docker_ok = False
-        # 推演"危险模式下 write/destructive 的**实际**后端"
         if danger == "allow" and backend == "local":
             effective = "docker" if docker_ok else "local(降级！无隔离)"
         elif enabled:
@@ -527,11 +495,8 @@ class ToolGovernance:
                     self.chain_file.read_text(encoding="utf-8")).get("chain_root", ""))
         except Exception:  # noqa: BLE001
             pass
-        # 2026-09-18：把 `resolve_capability` 接进快照 —— 此前它**全项目零调用点**（死代码），
-        # 导致治理目录里的"能力降级链"只是纸面声明。此处让它成为真实消费点：
-        # 快照消费方（CLI tools / 健康检查 / 审计脚本）可直接看到每个能力的候选可用性。
-        # 注意语义边界：它只做"可用性解析 + 内置兜底标注"，**不是调度器** ——
-        # 真实调度仍在各模块硬编码的 run_tool(...) 调用处。
+        # Note semantic boundaries: it only does "availability parsing + built-in fallback marking", **not a scheduler**
+        # Real scheduling is still in the hardcoded run_tool() call in each module.
         capabilities: Dict[str, List[Dict]] = {}
         for cap_name in sorted((self.directory().get("capabilities") or {}).keys()):
             try:

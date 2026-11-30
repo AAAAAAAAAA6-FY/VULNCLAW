@@ -19,8 +19,8 @@ from typing import Dict, List, Optional, Tuple
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get, async_post, build_attack_url
-# 原型污染特征词（2026-11-08）：与 payload 模板字面量同名，匹配前必须排除回声区间，
-# 否则「反射」会被当成「污染生效」。
+# Prototype pollution keyword (2026-11-08): Must exclude echo range before matching if same as payload template literal
+# Otherwise, 'reflection' would be mistaken for 'pollution activation'.
 _PROTO_HINTS = ("__proto__", "prototype", "[object Object]")
 
 from vulnclaw.engines.base import (
@@ -34,6 +34,7 @@ from vulnclaw.engines.base import (
 # ============================================================
 # XPathInjectionEngine
 # ============================================================
+import time  # 2026-11-16: monotonic deadline checks for lossless early-exit
 class XPathInjectionEngine(BaseEngine):
     """XPath 注入检测引擎（XML/XPath 后端：Java/ASP.NET/PHP SimpleXML）"""
 
@@ -79,19 +80,23 @@ class XPathInjectionEngine(BaseEngine):
     ) -> Optional[Dict]:
         payloads = self.reorder_payloads_by_param(param, max_count=12)
         if not any(k in param.lower() for k in self.priority_params):
-            payloads = payloads[:6]  # 非疑似参数降低弹药量
+            payloads = payloads[:6]
 
         normal_text = self.get_normal_text(normal_resp) or ""
         normal_status = self.get_normal_status(normal_resp)
 
         for payload, desc in payloads:
+            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
+            _deadline = kwargs.get('deadline')
+            if _deadline is not None and time.monotonic() >= float(_deadline):
+                break
             attack_url = build_attack_url(url, param, payload, parsed_query)
             try:
                 resp = await async_get(attack_url, session=session, timeout=settings.timeout, no_retry=True)
                 if resp is None:
                     continue
                 status, text = resp[0], resp[1] or ""
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt main process
                 self.log_debug(f"XPath 检测异常 {param}: {e}")
                 continue
 
@@ -115,7 +120,6 @@ class XPathInjectionEngine(BaseEngine):
                     }
                     return enrich_finding(finding)
 
-        # 第二段：布尔盲注 A/B（仅当基线 200 且 A/B 均为 200 时采信，避免错误页噪音）
         if normal_status == 200:
             ab = await self.ab_verify(
                 url, param, "' and '1'='1", "' and '1'='2",
@@ -164,7 +168,6 @@ class SSIInjectionEngine(BaseEngine):
     ]
 
     UNIX_PASSWD_RE = re.compile(r"root:[x*]?:0:0:")
-    # 见 docs/records/incidents/2026-09-16-ssi-weekday-regex-gap.md —— 原 `[a-z]{2,5}` 既漏 `Wednesday`（nesday 为 6 字母）也不支持 `Wed,` 缩写 ⇒ 真实 SSI DATE_LOCAL 回显被判成无回显（漏报）。故星期名逐项枚举 + 后缀可选组（缩写与全名都接受）。
     DATE_LOCAL_RE = re.compile(
         r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)(?:day|sday|nesday|rsday|urday)?, "
         r"\d{2}-[A-Z][a-z]{2}-\d{4} \d{2}:\d{2}:\d{2}",
@@ -183,10 +186,8 @@ class SSIInjectionEngine(BaseEngine):
         session,
         **kwargs
     ) -> Optional[Dict]:
-        # 2026-10-31（8791 门禁 FN /api/ssi）：基线自证段**必须在 `if not param` 之前**。
-        # 端点无参数时（`/api/ssi` 就是裸 GET）param 为空，原顺序会让这个"无参端点
-        # 无条件解析 SSI"的形态永远走不到自证分支 —— 而这恰恰是无参端点唯一的证据来源。
-        # 该分支只用 normal_resp（不构造任何攻击 URL），与 param 无关，前移无副作用。
+        # 2026-10-31 (8791 access control FN /api/ssi): Baseline self-proclamation section must be before `if not param`.
+        # When endpoint has no parameters (`/api/ssi` is a bare GET), param is empty, original order would make this 'no parameter endpoint'
         normal_text = self.get_normal_text(normal_resp) or ""
         _n_status = (normal_resp[0] if isinstance(normal_resp, tuple)
                      else getattr(normal_resp, "status", 0))
@@ -207,14 +208,14 @@ class SSIInjectionEngine(BaseEngine):
             return None
         token = "vlcssi" + secrets.token_hex(4)
 
-        # 第一段：唯一 Token 验证 —— 服务器执行了自定义 errmsg 指令即证明 SSI 被解析
         token_payload = f"<!--#config errmsg=\"{token}\"--><!--#exec cmd=\"vlc_no_such_cmd_{token}\"-->"
         token_url = build_attack_url(url, param, token_payload, parsed_query)
         try:
             resp = await async_get(token_url, session=session, timeout=settings.timeout, no_retry=True)
             if resp is not None:
                 status, text = resp[0], resp[1] or ""
-                if isinstance(text, str) and token in text and token not in normal_text:
+                if (isinstance(text, str) and token in text and token not in normal_text
+                        and find_signature_outside_payload(text, [token], token_payload)):
                     finding = {
                         'url': token_url,
                         'parameter': param,
@@ -228,19 +229,22 @@ class SSIInjectionEngine(BaseEngine):
                         'recommendation': '禁用/剥离用户输入中的 SSI 指令，或关闭 SSI 解析',
                     }
                     return enrich_finding(finding)
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt main process
             self.log_debug(f"SSI Token 验证异常: {e}")
 
-        # 说明：基线自证判据已前移到函数开头（无参端点也要能命中），此处不再重复。
         payloads = self.reorder_payloads_by_param(param, max_count=7)
         for payload, desc in payloads:
+            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
+            _deadline = kwargs.get('deadline')
+            if _deadline is not None and time.monotonic() >= float(_deadline):
+                break
             attack_url = build_attack_url(url, param, payload, parsed_query)
             try:
                 resp = await async_get(attack_url, session=session, timeout=settings.timeout, no_retry=True)
                 if resp is None:
                     continue
                 status, text = resp[0], resp[1] or ""
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 self.log_debug(f"SSI 检测异常 {param}: {e}")
                 continue
 
@@ -309,7 +313,6 @@ class PrototypePollutionEngine(BaseEngine):
         ("[__proto__][polluted]=vlcpp", "proto-方括号键"),
     ]
 
-    # JSON 体污染向量（Node/Express body-parser 为主战场，原引擎零覆盖）
     json_payloads: List[Tuple[Dict, str]] = [
         ({"__proto__": {"polluted": "vlcpp"}}, "json-__proto__"),
         ({"constructor": {"prototype": {"polluted": "vlcpp"}}}, "json-constructor.prototype"),
@@ -338,16 +341,20 @@ class PrototypePollutionEngine(BaseEngine):
         marker = "vlc_polluted_" + secrets.token_hex(6)
         proto_hint = re.compile(r"(?:__proto__|prototype\s*[:=]|\[object Object\])", re.I)
 
-        # 1) 查询串向量（param 驱动，保留原保守判定）
+        # 1) Query string vector (param-driven, retain the original conservative judgment)
         if param:
             for template, desc in self.payloads:
+                # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
+                _deadline = kwargs.get('deadline')
+                if _deadline is not None and time.monotonic() >= float(_deadline):
+                    break
                 attack_url = self._build_query_url(url, param, template, marker)
                 try:
                     resp = await async_get(attack_url, session=session, timeout=settings.timeout, no_retry=True)
                     if resp is None:
                         continue
                     status, text = resp[0], resp[1] or ""
-                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     self.log_debug(f"原型污染检测异常 {param}: {e}")
                     continue
 
@@ -355,17 +362,14 @@ class PrototypePollutionEngine(BaseEngine):
                     continue
                 if marker not in text or marker in normal_text:
                     continue
-                # 2026-11-08 事故族（70 条里 prototype_pollution 8 条全部不可复现）：
-                # 原判据 proto_hint.search(text) 里 __proto__ / prototype 就是 payload
-                # 模板（见上方 payloads）自己的字面量，目标把 query 反射进页面即 100% 命中。
-                # 现在要求：① 响应不是 payload 回声；② 特征词出现在 payload 反射区间之外。
+                # 2026-11-08 Incident group (70 items, prototype_pollution 8 items all non-reproducible):
                 _sent_key = template.replace("vlcpp", marker)
                 if is_likely_reflection(text, _sent_key):
                     self.log_debug(f"原型污染：响应只是 payload 回声，不计证据 {param}")
                     continue
                 if find_signature_outside_payload(text, _PROTO_HINTS, _sent_key):
                     finding = self._make_finding(attack_url, param, f"{template}(value={marker})", desc, "Low", "low", status)
-                    verified = await self._verify_pollution(url, marker, normal_text, session)
+                    verified = await self._verify_pollution(url, marker, normal_text, session, deadline=kwargs.get('deadline'))
                     if verified:
                         finding = self._upgrade(finding, verified)
                         fp = await self._detect_gadget_fingerprint(verified, session)
@@ -373,7 +377,6 @@ class PrototypePollutionEngine(BaseEngine):
                             finding = self._upgrade_gadget(finding, fp)
                     return enrich_finding(finding)
 
-        # 2) JSON 体向量（Node/Express body-parser 为主战场，原引擎零覆盖）
         for body_tmpl, desc in self.json_payloads:
             body = self._fill_marker(body_tmpl, marker)
             try:
@@ -382,11 +385,11 @@ class PrototypePollutionEngine(BaseEngine):
                     session=session, timeout=settings.timeout, no_retry=True,
                 )
                 status = resp[0] if resp else 0
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 self.log_debug(f"原型污染(JSON)检测异常: {e}")
                 continue
-            # JSON 注入难以在响应直接回显，依赖落地验证（二次请求看 marker 是否泄漏）
-            verified = await self._verify_pollution(url, marker, normal_text, session)
+            # JSON injection is difficult to directly echo in the response, relies on on-the-ground verification (second request to see if marker leaks)
+            verified = await self._verify_pollution(url, marker, normal_text, session, deadline=kwargs.get('deadline'))
             if verified:
                 finding = self._make_finding(url, param or "(json-body)", f"JSON {desc}(value={marker})", desc, "Medium", "medium", status)
                 finding = self._upgrade(finding, verified)
@@ -424,7 +427,7 @@ class PrototypePollutionEngine(BaseEngine):
             f'说明属性已通过原型链泄漏，污染成立可能性高')
         return finding
 
-    async def _verify_pollution(self, url: str, marker: str, normal_text: str, session) -> Optional[str]:
+    async def _verify_pollution(self, url: str, marker: str, normal_text: str, session, deadline=None) -> Optional[str]:
         """落地验证（A6 核心补强）：注入后再次请求目标/常见 API 路径，
         若唯一 marker 出现在非基线响应中，说明污染属性已借原型链泄漏到后续响应（强证据）。
         无泄漏则返回 None，不误报。"""
@@ -432,9 +435,12 @@ class PrototypePollutionEngine(BaseEngine):
         origin = f"{parsed.scheme}://{parsed.netloc}"
         probes = [url, origin + "/api", origin + "/api/user", origin + "/api/me"]
         for p in probes:
+            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
+            if deadline is not None and time.monotonic() >= float(deadline):
+                return None
             try:
                 resp = await async_get(p, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 continue
             if not resp:
                 continue
@@ -442,8 +448,6 @@ class PrototypePollutionEngine(BaseEngine):
             if not isinstance(text, str):
                 continue
             if marker in text and marker not in normal_text:
-                # weak7 来源闸门（层1）：边缘/错误页整页回显 query 串时随机 marker
-                # 也会出现 —— 那不是污染落地，不作验证证据（层2 负基线已含）。
                 _wa_headers = resp[2] if isinstance(resp, tuple) and len(resp) >= 3 else None
                 try:
                     from vulnclaw.core.response_origin import classify_origin as _wa_origin_fn
@@ -457,8 +461,7 @@ class PrototypePollutionEngine(BaseEngine):
                 return p
         return None
 
-    # P1-3 (2026-09-15)：gadget 指纹库从 payload_pool.yaml 的 pp_gadget_fingerprints
-    # 分类加载（可运营更新，无需改代码）；下列内置常量仅作加载失败时的 fallback。
+    # Categorically loaded (can be updated by operation, no code changes required); the following built-in constants are only used as fallback when loading fails.
     _gadget_patterns_cache = None
 
     PP_VULNERABLE_FINGERPRINTS = [
@@ -491,7 +494,7 @@ class PrototypePollutionEngine(BaseEngine):
                         patterns.append(str(it["pattern"]))
                     elif isinstance(it, str) and it.strip():
                         patterns.append(it.strip())
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             patterns = []
         if not patterns:
             patterns = list(self.PP_VULNERABLE_FINGERPRINTS)
@@ -509,7 +512,7 @@ class PrototypePollutionEngine(BaseEngine):
     async def _detect_gadget_fingerprint(self, url: str, session) -> Optional[str]:
         try:
             resp = await async_get(url, session=session, timeout=settings.timeout, no_retry=True)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
         if not resp or len(resp) < 3:
             return None
@@ -582,8 +585,6 @@ class JSONPHijackingEngine(BaseEngine):
                 evidence = f'端点以 Callback `{callback}` 回显 JSONP：`{stripped[:120]}`'
 
                 if sensitive:
-                    # B11 深化：跨域 Referer/Origin 校验检测 —— 带恶意出处请求，
-                    # 若仍返回含敏感字段的真实数据（未拦截），则数据劫持确证（弱校验 -> High）。
                     referer_checked = await self._probe_cross_origin_guard(
                         probe_url, callback, session
                     )
@@ -624,7 +625,7 @@ class JSONPHijackingEngine(BaseEngine):
                         'evidence': evidence + '，未检出敏感字段，请人工确认返回内容敏感性与 Referer 校验',
                         'recommendation': '确认 JSONP 返回内容是否敏感，如敏感则禁用 JSONP 或做 Referer 校验',
                     })
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"[{self.name}] JSONP 检测异常: {e}")
         return findings
 
@@ -662,7 +663,7 @@ class JSONPHijackingEngine(BaseEngine):
                                       "not allowed", "access denied", "csrf")):
                 return False
             return None
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"[{self.name}] 跨域校验探测异常: {e}")
             return None
 
@@ -700,34 +701,20 @@ class CssExfiltrationEngine(BaseEngine):
     name = "css_exfiltration"
     description = "CSS 外泄探测引擎（CSS 值上下文反射 → data exfiltration 风险）"
 
-    # 载荷：闭合已有属性并注入 style="background-image:url(<attacker>/TOKEN)，
-    # Token 出现在 url() 的 CSS 值位置，作确定性反射证据。
     def _build_payload(self, token: str) -> str:
         return f'vlcx" style="background-image:url(https://x.attacker.vlc/{token})'
 
     def _css_context(self, token: str, text: str) -> Optional[str]:
         """判断 Token 是否落在真实 CSS 值上下文中（命中任一即返回上下文名，否则 None）。"""
         tok = re.escape(token)
-        # 1) url( 值上下文：url(...<token...)
         if re.search(r'url\(\s*["\']?\s*[^)]*' + tok, text, re.I):
             return "url() 值上下文"
-        # 2) style 属性上下文：style="...<token..."
         if re.search(r'style\s*=\s*["\'][^"\']*' + tok, text, re.I):
             return "style 属性上下文"
-        # 3) 内联 <style> 块内含 Token
         if re.search(r'<style\b[^>]*>[^<]*' + tok, text, re.I | re.S):
             return "<style> 块上下文"
         return None
 
-    # 2026-11-08（假确认修复 · CSS 外泄自我证明）：下面两个 helper 把
-    # "Token 落在 CSS 值上下文" 拆成**浏览器会不会真的解析它**这件事：
-    #   _css_context_present：响应里**有没有** CSS 值上下文（页面自带 sink？）；
-    #   _css_context_is_live  ：Token 所在的那个 CSS 上下文是不是**活**的——即
-    #     浏览器真会把它当 style 属性 / <style> 规则解析并去外带 url()。
-    # 为什么要区分"活/死"：我们的载荷自带 style=" / url(，目标把它 URL 编码后
-    # 回显（实测 testaspnet.vulnweb.com：%22 / %3d / %3a 全被编码）⇒ 页面里
-    # 那个 "url(" 只是**一段文本**，浏览器根本不会解析成 CSS ⇒ 拿它当 CSS 上下文
-    # 就是自我证明。
 
     def _css_context_present(self, text: str) -> bool:
         """响应里是否存在**任何** CSS 值上下文（url() / style 属性 / <style> 块）。"""
@@ -770,30 +757,18 @@ class CssExfiltrationEngine(BaseEngine):
         if not param:
             return None
         normal_text = self.get_normal_text(normal_resp) or ""
-        token = secrets.token_hex(6)  # 12 位唯一 Token
+        token = secrets.token_hex(6)
         payload = self._build_payload(token)
         attack_url = build_attack_url(url, param, payload, parsed_query)
         # ================================================================
-        # 2026-11-08（假确认修复 · CSS 外泄自我证明）：加一条**对照腿**。
-        # 病灶：我们注入的载荷本身就带 style=" / url(，目标原样回显时，
-        # "Token 落在 CSS 值上下文" 这件事是**我们自己造出来的**（自我证明）。
-        # 实测 testaspnet.vulnweb.com：tbPassword 是 ASP.NET 自身控件名，页面
-        # 本来就带 49 个 style 属性；注入后 Token 落进 <form action="..."> 的
-        # URL 反射里（连 style=/url( 都被目标 URL 编码成 %3d / %3a），仍被判成
-        # url() 值上下文 ⇒ Medium confirm，复核为假确认。
-        # 对照腿：先用**不含任何 CSS 语法**的纯 Token 探同一端点，得到基线形态。
-        #   闸① 基线响应里**本来就存在** CSS 值上下文 ⇒ 否则该端点没有 CSS sink
-        #        ⇒ 不报（找不到基线上下文 ⇒ 不报）。
-        #   闸② 攻击腿看到的 CSS 上下文必须是**活的**（浏览器真会解析成 style 属性
-        #        并去外带 url()）⇒ 真阳性；否则那个上下文只存在于我们注入载荷的
-        #        编码回显里 ⇒ 自我证明 ⇒ 不报。
-        #        （对照腿里的 probe_ctx 仅用于证据说明：它=页面自带 sink 时，
-        #          攻击腿即便不是活的也说明页面本身就把反射值放进了 CSS。）
+        # Gate ①: The baseline response must inherently contain CSS value context ⇒ Otherwise, the endpoint has no CSS sink
+        # Gate ②: The CSS context seen by the attack leg must be **live** (the browser will actually parse it into style attributes
+        # and take along url()) ⇒ True positive; otherwise, that context only exists in our injected payload
         # ================================================================
         probe_url = build_attack_url(url, param, token, parsed_query)
         try:
             probe_resp = await async_get(probe_url, session=session, timeout=settings.timeout, no_retry=True)
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             self.log_debug(f"CSS 外泄对照腿异常 {param}: {e}")
             return None
         if probe_resp is None:
@@ -801,11 +776,10 @@ class CssExfiltrationEngine(BaseEngine):
         probe_text = probe_resp[1] if isinstance(probe_resp, tuple) else ""
         if not isinstance(probe_text, str) or not probe_text:
             return None
-        # 闸①：基线响应里必须本来就存在 CSS 值上下文（找不到基线上下文 ⇒ 不报）
+        # Gate ①: The baseline response must inherently contain CSS value context (not found baseline context ⇒ no report)
         if not self._css_context_present(probe_text):
             self.log_debug(f"CSS 外泄基线响应无 CSS 值上下文 {param} ⇒ 不报")
             return None
-        # 对照腿里纯 Token 落到的 CSS 上下文（None = 页面没把反射值放进 CSS 上下文）
         probe_ctx = self._css_context(token, probe_text)
         _base_css_ctx = probe_ctx or "CSS 值上下文"
         try:
@@ -813,38 +787,28 @@ class CssExfiltrationEngine(BaseEngine):
             if resp is None:
                 return None
             status, text = resp[0], resp[1] or ""
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             self.log_debug(f"CSS 外泄检测异常 {param}: {e}")
             return None
 
         if not isinstance(text, str):
             return None
-        # 铁律 fail-closed：Token 必须新出现（基线无）且位于 CSS 值上下文
+        # Law of fail-closed: Tokens must newly appear (no baseline) and be within the CSS value context
         if token not in text or token in normal_text:
             return None
         ctx = self._css_context(token, text)
         if ctx is None:
             return None
-        # 2026-11-09（自我证明收口 · 补漏）：**对照腿里的 Token 也必须自己落进 CSS
-        # 上下文**（probe_ctx 非空 = 页面本来就把反射值放进 style / url() / <style>，
-        # 那个上下文与我们的载荷语法无关）。probe_ctx 为空 ⇒ 页面从不把值放进 CSS，
-        # 攻击腿里冒出来的 CSS 上下文只可能来自我们载荷自带的 style= / url( ⇒ 自证 ⇒ 不报。
-        # 为什么不只判 is_live：目标把载荷**原样**回显到文本节点时，载荷自身就含 url(
-        # ⇒ is_live 在载荷文本上恒为真，据此判定即自证（2026-11-09 实测抓到的残留路径；
-        # 部分编码回显 style%3D 也令整串剥离不可靠，故本判据不依赖字符串手术）。
+        # 2026-11-09 (self-proving closure · filling gaps): **The Tokens inside the leg must also fall into CSS themselves**
+        # Partial encoding echo style%3D makes the whole stripping unreliable, so this criterion does not rely on string surgery).
         if probe_ctx is None:
             self.log_debug(
                 f"CSS 外泄对照腿 Token 未落入 CSS 上下文（probe=None, attack={ctx}）{param} "
                 f"⇒ 攻击腿的上下文只可能来自注入载荷 ⇒ 不报（自我证明排除）"
             )
             return None
-        # 闸②（反自我证明）：CSS 上下文必须是**活的**——浏览器真会把它当 CSS 解析
-        # 并去取 url()。判据：Token 落在 style="..." 属性值内或 <style> 块内，且
-        # 同一上下文里含 url(。
-        # 为什么必须判"活"：我们注入的载荷自带 style=" / url(，目标把它 URL 编码后
-        # 回显（实测 testaspnet.vulnweb.com：%22 / %3d / %3a 全被编码）⇒ 页面里
-        # 那个 "url(" 只是**一段文本**，浏览器不会解析成 CSS ⇒ 拿它当 CSS 上下文
-        # 就是自我证明（本次误报的根因）。
+        # Gate 2 (anti-self-proving): The CSS context must be **alive** — the browser will actually parse it as CSS
+        # Why it must be 'alive': The payload we inject has style=" / url(, and the target encodes it as URL
         _page_owned_sink = bool(probe_ctx) and ctx == probe_ctx
         if not (_page_owned_sink or self._css_context_is_live(token, text)):
             self.log_debug(
@@ -879,7 +843,6 @@ class CssExfiltrationEngine(BaseEngine):
         return enrich_finding(finding)
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
-        # 目标级仅被动解析易误报（CSS 引用无处不在），把能力留给 check() 参数级判定，不产生误报。
         return []
 
 

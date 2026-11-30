@@ -64,21 +64,18 @@ __all__ = [
     "DECIDERS",
 ]
 
-# ---------------------------------------------------------------- 契约常量
-# Source 是**封闭枚举**（契约「不得扩展」）。改这里等于破坏契约，必须同步改文档。
+# ---------------------------------------------------------------- Contract Constants
+# Source is **closed enum** (contract 'no extension'). Changing here is equivalent to breaking the contract, and the document must be updated synchronously.
 SOURCES: Tuple[str, ...] = ("application", "edge", "generic_error", "unknown")
 DECIDERS: Tuple[str, ...] = ("deterministic", "llm", "unknown")
 
-MAX_EVIDENCE = 8           # 契约：evidence ≤8 条
-MAX_EVIDENCE_CHARS = 120   # 契约：每条 ≤120 字
+MAX_EVIDENCE = 8           # Contract: evidence ≤8 items
+MAX_EVIDENCE_CHARS = 120   # Contract: Each line ≤120 characters
 
-# 正文扫描上限。为什么要有：超长 body（测试里的 20 万字符量级）会让多组正则
-# 变成 O(n) 全文扫描；固定截断保证**确定性**（同一输入永远扫同样的前缀），
-# 同时把开销封顶。截断带来的漏检风险见模块末尾「已知薄弱点」。
+# Cap the overhead. The risk of missed detection due to truncation is see in the end of the module 'Known Weaknesses'.
 MAX_SCAN_CHARS = 200_000
 
-# 置信度档位表：(原始权重下限, 置信度)。用档位而不是线性公式，是为了让
-# "两个独立信号 ⇒ ≥0.9" 这类契约要求可被直接验证，而不是靠调系数凑。
+# Contracts like 'two independent signals ⇒ ≥0.9' must be directly verifiable, not by adjusting coefficients.
 EDGE_TIERS: Tuple[Tuple[float, float], ...] = (
     (1.30, 0.98),
     (1.00, 0.96),
@@ -95,28 +92,26 @@ APP_TIERS: Tuple[Tuple[float, float], ...] = (
     (0.45, 0.68),
     (0.30, 0.60),
 )
-GENERIC_ERROR_CONF_EMPTY = 0.85  # 空正文 + 4xx/5xx：无法归因是确定事实
-GENERIC_ERROR_CONF_TINY = 0.62   # 极短 4xx：可能是应用自产 404，不假装确定
+GENERIC_ERROR_CONF_EMPTY = 0.85
+GENERIC_ERROR_CONF_TINY = 0.62
 UNKNOWN_CONF = 0.30
 
-# 「要不要人复核」的门槛。为什么不统一给 False：
-# `edge` / `generic_error` 在契约里是**只用于降级/排除**的结论——判错了会静默
-# 丢掉真漏洞（弱证据被丢弃），所以低置信度必须显式举起复核旗。
-# 反过来 `application` 不限制任何判定（契约：照常判定），误判代价低，不给旗。
+# Threshold for whether to review manually. Why not set to False uniformly:
+# `edge` / `generic_error` are used only for **degradation/exclusion** conclusions in the contract — wrong judgment is silent.
+# Drop real vulnerabilities (weak evidence is discarded), so low confidence must explicitly raise a review flag.
+# Conversely, `application` does not limit any judgment (contract: normal judgment), with low misjudgment cost, no flag.
 MANUAL_CONF_FLOOR = 0.85
 
-# 门控阈值（为什么是这些数：见下方各常量注释与 `_edge_gate` 的推演）
-EDGE_MIN_RAW_CROSS_MODAL = 0.50   # 跨模态（≥2 类别且至少一个不在正文）的最低原始权重
-EDGE_MIN_RAW_BODY_ONLY = 1.00     # 仅正文（模板+机制，无署名）的最低原始权重
-EDGE_MIN_RAW_BODY_SIGNED = 0.70   # 仅正文但含"软件自我署名"两个类别时的最低权重
-EDGE_MIN_RAW_NONSTANDARD = 0.60   # 非标准状态码单类别放行线
-APP_VETO = 0.60                   # 应用层证据 ≥ 此值 ⇒ 否决 edge
-APP_CONFLICT = 0.45               # 应用层证据 ≥ 此值且 edge 不强 ⇒ 冲突 → unknown
-APP_FLOOR = 0.40                  # edge 不成立时，应用层证据 ≥ 此值 ⇒ application
-APP_FLOOR_ERR_PHRASE = 0.20       # 命中应用级错误语义时放宽：这类措辞 WAF 不会说
-STRONG_SIGNAL_WEIGHT = 0.30       # 该权重以上才算"一个有效证据类别"
+EDGE_MIN_RAW_CROSS_MODAL = 0.50
+EDGE_MIN_RAW_BODY_ONLY = 1.00
+EDGE_MIN_RAW_BODY_SIGNED = 0.70
+EDGE_MIN_RAW_NONSTANDARD = 0.60
+APP_VETO = 0.60
+APP_CONFLICT = 0.45
+APP_FLOOR = 0.40
+APP_FLOOR_ERR_PHRASE = 0.20
+STRONG_SIGNAL_WEIGHT = 0.30
 
-# 单个类别的权重上限：防止"把 20 个厂商名写在同一页"这种堆词把某一类刷爆。
 CATEGORY_CAPS: Dict[str, float] = {
     "status": 0.70,
     "header": 0.70,
@@ -127,23 +122,16 @@ CATEGORY_CAPS: Dict[str, float] = {
 EDGE_RAW_CAP = 2.00
 APP_RAW_CAP = 1.20
 
-# ---------------------------------------------------------------- 状态码档位
-# 非标准状态码：这些码**只有基础设施**会产出（nginx 444/494-497、IIS 449、
-# Cloudflare 520-527、部分 CDN 598/599）。应用框架默认不会返回它们，
-# 所以它们是"中间层自证"的强信号——但仍需正文/头部佐证（见 `_edge_gate`）。
 NONSTANDARD_EDGE_CODES = frozenset({
     444, 449, 494, 495, 496, 497,
     520, 521, 522, 523, 524, 525, 526, 527,
     530, 598, 599,
 })
 
-STATUS_5XX_WEIGHT = 0.55     # ≥500：上游不可用语义（但单独不足以判 edge）
-STATUS_NONSTD_WEIGHT = 0.68  # 非标准码：基础设施自证，比裸 5xx 更强
+STATUS_5XX_WEIGHT = 0.55
+STATUS_NONSTD_WEIGHT = 0.68
 
-# ---------------------------------------------------------------- 模板/品牌谱系
-# 为什么写一组厂商而不是只写 Cloudflare：契约禁止单条件判据，且真实世界里
-# 自建反代（nginx/openresty/haproxy）、Akamai、Imperva、CloudFront、Sucuri、
-# F5、FortiWeb、Radware、Varnish、Azure FD、Netlify 都在生产同样的"边缘错误页"。
+# Why write a group of vendors instead of just Cloudflare: the contract prohibits single-condition judgments, and in the real world
 EDGE_BRANDS: Tuple[str, ...] = (
     "cloudflare", "kestrel", "akamai", "incapsula", "imperva", "cloudfront",
     "sucuri", "fortiweb", "fortinet", "barracuda", "radware", "netscaler",
@@ -151,9 +139,8 @@ EDGE_BRANDS: Tuple[str, ...] = (
     "azure front door", "stackpath", "gcore", "bunnycdn", "quantumcdn",
 )
 
-BRAND_WEIGHT = 0.40          # 品牌名单独出现：只算 1 个类别，永远不会自成 edge
+BRAND_WEIGHT = 0.40
 
-# 厂商错误页的**模板句式**（不是品牌名重复，是错误页里才会出现的固定语义）。
 TEMPLATE_PHRASES: Tuple[str, ...] = (
     "cloudflare ray id", "cf-ray", "origin dns error", "error code:",
     "ray id:", "attention required", "checking your browser",
@@ -166,48 +153,39 @@ TEMPLATE_PHRASES: Tuple[str, ...] = (
     "the request is blocked", "guru meditation", "varnish cache server",
     "no server is available", "invalid host header",
     "upstream connect error", "website is under heavy load",
-    # Apache 默认错误页的专属句式（应用页面不会这么写）
     "additionally, a 404 not found error was encountered",
     "additionally, a 403 forbidden error was encountered",
     "the server is temporarily unable to service your request",
-    # ⚠️ 2026-11-02 实测补：Apache 2.4 默认 403 页的标准文案。
-    # 为什么必须单独加：该页只有「Forbidden + You don't have permission +
-    # Apache 署名」，**没有**厂商模板句也没有机制短语 ⇒ 只有 `signature` 一个类别，
-    # 过不了 `_edge_gate` 的"仅正文需 ≥2 类别"门槛（实测判成 unknown）。
-    # 加这两条后它与署名组成 template + signature 两类，正确判 edge。
+    # Why must be added separately: This page only has 'Forbidden + You don't have permission +
     "you don't have permission to access this resource",
     "you do not have permission to access this resource",
     "the requested url was not found on this server",
+    # 2026-11-29 vulhub 实测（solr:8.11.0 / struts2:2.3.30 容器）：Jetty/servlet 容器
+    # 标准 4xx/5xx 错误页——结构标志（HTTP ERROR <code> + URI/STATUS/MESSAGE 表格）
+    # 与容器头（Server: Jetty(...)）都是中间层（servlet 容器自身）而非应用生成的证据。
+    # 这类页面上「payload 字面量回显 + 框架栈指纹」曾被误读成注入语义（struts2_ognl
+    # Critical FP / xss_reflect FP），源头是分类器给了 unknown（0.3）让引擎守卫漏过。
+    "http error 500", "http error 404", "http error 403",
+    "<h3>caused by:</h3>", "problem accessing /",
 )
 TEMPLATE_WEIGHT = 0.35
 
-# 反代软件在**正文里的自我署名**（默认错误页页脚）。
-# 为什么单独一类：`Server: nginx` 头既可能是反代、也可能是应用进程本身，光凭头
-# 不敢判；但 `nginx` / `Apache/2.4.x` / `Server at ... Port 80` 出现在**4xx/5xx 的
-# 正文**里，就是反代默认错误页在自我署名——这是"自建反代"形态唯一可靠的落地证据，
-# 旧判据完全不认这一类，导致 nginx 自建反代错误页全漏判。
-# 只在 status>=400 时才采集（200 的应用文档里提到 nginx 不算）。
 SERVER_SIGNATURE_TOKENS: Tuple[str, ...] = (
-    # ⚠️ 2026-11-02 实测修正：原为 `"server at port"`（连写），而 Apache 默认
-    # 错误页的**标准句式**是 `Server at <host> Port <port>`（中间夹了主机名）
-    # （实测样本：`Apache Server at example.com Port 80`）⇒ 连写的子串永远匹配不上，
-    # 导致 Apache 默认错误页被判成 unknown（子代理报告里声称能识别，实测算错）。
-    # 现改为两个独立片段：`"server at "` 与 `" port "`，任一出现都算自署名语境；
-    # 两者同时出现的精确匹配由下面的 `_SERVER_AT_PORT_RE` 负责。
     "nginx", "openresty", "varnish", "apache/", "apache server at",
     "server at ",
     "caddy", "lighttpd", "iis ", "microsoft-iis", "haproxy", "envoy",
+    # 2026-11-29 vulhub 实测：Jetty/Tomcat 是 servlet 容器（中间层软件），其
+    # Server 头与错误页署名同属"软件自我署名"证据——solr:8.11.0 的 404 页
+    # （Server: Jetty(...) + HTTP ERROR 404 表格）此前因缺 Jetty 署名被卡在
+    # 仅正文 1 句（raw 0.35 < 1.00 门）⇒ unknown 0.3 ⇒ xss_reflect FP 漏过守卫。
+    "jetty", "tomcat", "jetty(",
 )
 
-#: Apache/nginx 默认错误页页脚的精确句式：`Server at <host> Port <port>`。
-#: 单独用正则而不是固定子串，因为中间的主机名长度不定（可能是域名，也可能是 IP）。
 _SERVER_AT_PORT_RE = re.compile(
     r"\bserver\s+at\s+[^\s<]{1,80}\s+port\s+\d{1,5}\b", re.IGNORECASE
 )
 SERVER_SIGNATURE_WEIGHT = 0.35
 
-# 反代/网关**机制语义**短语：没有品牌名也会出现在自建反代的默认错误页上。
-# 这一组是本模块对旧判据最实质的补充——旧实现只认"厂商句"，不认"机制句"。
 MECHANISM_PHRASES: Tuple[str, ...] = (
     "bad request syntax", "unsupported protocol",
     "no required ssl certificate", "request blocked",
@@ -219,12 +197,9 @@ MECHANISM_PHRASES: Tuple[str, ...] = (
 )
 MECHANISM_WEIGHT = 0.30
 
-# 边缘错误码（CF 1xxx / 52x 之类）：用正则而不是穷举，避免漏新码。
 _EDGE_CODE_RE = re.compile(r"\berror\s+(?:1\d{3}|52[0-7])\b", re.IGNORECASE)
 
-# ---------------------------------------------------------------- 响应头指纹
-# 为什么必须用响应头：正文可以被任何人抄，响应头是中间层**自己贴的身份证**，
-# 是最便宜也最可靠的跨模态证据。权重 ≥0.30 的头才算一个"有效类别"。
+# Why must use response headers: The body can be copied by anyone, but the response headers are the **ID card** the intermediate layer itself attaches.
 HEADER_RULES: Tuple[Tuple[str, float, str], ...] = (
     ("cf-ray", 0.50, "Cloudflare 边缘请求 ID"),
     ("cf-cache-status", 0.45, "Cloudflare 缓存层状态"),
@@ -251,9 +226,7 @@ HEADER_RULES: Tuple[Tuple[str, float, str], ...] = (
     ("via", 0.30, "Via 中间代理链"),
 )
 
-# `Server:` 头的取值分两类：厂商型（强）与自建反代型（弱）。
-# 为什么弱：`Server: nginx` 既可能是自建反代，也可能就是**应用进程自己**。
-# 单独一个 weak server 头不足以构成"有效类别"，必须配合状态码/机制句。
+# A single weak server header is not enough to constitute 'valid category', must be combined with status code/mechanism sentence.
 SERVER_STRONG_TOKENS: Tuple[str, ...] = (
     "cloudflare", "akamai", "sucuri", "incapsula", "imperva", "cloudfront",
     "netscaler", "barracuda", "fortiweb", "zscaler", "fastly",
@@ -265,9 +238,8 @@ SERVER_WEAK_TOKENS: Tuple[str, ...] = (
 SERVER_STRONG_WEIGHT = 0.45
 SERVER_WEAK_WEIGHT = 0.18
 
-# ---------------------------------------------------------------- 反向信号（应用层）
-# 契约核心约束 1：`unknown` 不等于 `application`；本模块同样**不允许**把
-# "有应用层特征"的响应判成 edge。"有明显应用层特征不得判 edge"是硬否决，不是打分项。
+# Contract core constraint 1: `unknown` is not equal to `application`; this module also **does not allow** to
+# Responses with 'application layer features' are not judged as edge. 'Responses with obvious application layer features must not be judged as edge' is a hard no, not a scoring item.
 APP_STACK_PATTERNS: Tuple[str, ...] = (
     "traceback (most recent call last)", "stack trace:", "stacktrace",
     "at org.springframework", "at java.", "at javax.", "at sun.reflect",
@@ -279,14 +251,12 @@ APP_STACK_PATTERNS: Tuple[str, ...] = (
 )
 APP_STACK_WEIGHT = 0.50
 
-# 业务 JSON 字段：结构化业务响应的最小特征集（≥2 个 Key 命中才算）。
 BUSINESS_JSON_KEYS = frozenset({
     "data", "items", "results", "user", "username", "account", "token",
     "success", "ok", "error", "message", "id", "total", "page", "session",
 })
 BUSINESS_JSON_WEIGHT = 0.40
 
-# 应用会话 Cookie：CF 只发 cf_clearance / __cf_bm，应用发的是这些。
 APP_SESSION_COOKIE_TOKENS: Tuple[str, ...] = (
     "phpsessid", "jsessionid", "asp.net_sessionid", "laravel_session",
     "ci_session", "_session_id", "wordpress_logged_in", "csrftoken",
@@ -300,13 +270,12 @@ APP_FRAMEWORK_HEADER_TOKENS: Tuple[str, ...] = (
 )
 FRAMEWORK_HEADER_WEIGHT = 0.25
 
-STATUS_OK_WEIGHT = 0.30        # 2xx/3xx 且正文非空：应用正常响应档位
-FORM_WEIGHT = 0.30             # <form> + <input>：真实交互页面
-NAV_WEIGHT = 0.25              # 多链接 + 站点骨架：真实站点结构
-PROSE_WEIGHT = 0.30            # 实质正文（≥500 可见字符且 ≥80 词）
-APP_ERROR_WEIGHT = 0.20        # 应用级错误语义（弱）
+STATUS_OK_WEIGHT = 0.30
+FORM_WEIGHT = 0.30
+NAV_WEIGHT = 0.25
+PROSE_WEIGHT = 0.30
+APP_ERROR_WEIGHT = 0.20
 
-# 应用级错误语义（WAF 一般不会这么说，这些措辞是业务代码/框架的产物）
 APP_ERROR_PHRASES: Tuple[str, ...] = (
     "invalid credentials", "incorrect password", "user not found",
     "validation failed", "validation error", "missing parameter",
@@ -314,12 +283,10 @@ APP_ERROR_PHRASES: Tuple[str, ...] = (
     "permission denied for user", "insufficient balance", "order not found",
 )
 
-# 应用层会出现在正文里的**实质内容**阈值
 PROSE_MIN_VISIBLE = 500
 PROSE_MIN_WORDS = 80
-TINY_ERROR_VISIBLE = 40        # 4xx/5xx 里"可见字太少" ⇒ 通用错误页
+TINY_ERROR_VISIBLE = 40
 
-# ---------------------------------------------------------------- 正则（模块级）
 _SCRIPT_STYLE_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
 _COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
 _TAG_RE = re.compile(r"<[^>]+>")
@@ -337,16 +304,15 @@ _INPUT_REQ = re.compile(r"<input\b[^>]*\b(?:name|id)\s*=", re.IGNORECASE)
 class ResponseOrigin:
     """契约数据结构。字段名/顺序/语义**逐条对齐** RESPONSE_PROVENANCE_CONTRACT.md。"""
 
-    source: str                          # 封闭枚举，见 SOURCES
-    confidence: float                    # 0.0~1.0，只用于排序/展示，不参与布尔决策
-    evidence: Tuple[str, ...]            # ≤8 条，每条 ≤120 字，人类可读判据
-    needs_manual_confirmation: bool      # 置信度不足或冲突时为 True
-    template_id: str = ""                # 由 response_clustering 提供；""=未聚类
+    source: str
+    confidence: float
+    evidence: Tuple[str, ...]
+    needs_manual_confirmation: bool
+    template_id: str = ""
     decider: str = "deterministic"       # "deterministic" / "llm" / "unknown"
 
     def __post_init__(self) -> None:
-        # 为什么在 dataclass 里做校验：契约的枚举是封闭的，越界值一旦流进
-        # finding 处置逻辑（`source == "edge"` 分支）会静默失效，比崩溃更糟。
+        # Why do validation in dataclass: The contract's enumerations are closed, and out-of-bound values once flowing in
         if self.source not in SOURCES:
             raise ValueError(f"source 必须是封闭枚举之一 {SOURCES}，收到 {self.source!r}")
         if self.decider not in DECIDERS:
@@ -368,7 +334,6 @@ class ResponseOrigin:
         if not isinstance(self.template_id, str):
             raise ValueError("template_id 必须是 str")
 
-    # 便于比较/日志：不可变 dataclass 自带 __eq__，这里只补一个可读 repr 维度。
     def as_dict(self) -> Dict[str, object]:
         """给引擎/finding 用的平铺字典（不改变 finding schema，只是方便落盘）。"""
         return {
@@ -381,7 +346,6 @@ class ResponseOrigin:
         }
 
 
-# ---------------------------------------------------------------- 内部工具
 def _status_int(status: object) -> int:
     """把 status 归一成 int。归一失败返回 0（0 不参与任何档位判断，等价"未知"）。"""
     try:
@@ -411,7 +375,6 @@ def _norm_headers(headers: Optional[object]) -> Dict[str, str]:
             k = str(key).strip().lower()
             if not k:
                 continue
-            # 同名多值：取第一次出现（不排序、不随机，保证确定性）
             if k in out:
                 continue
             out[k] = "" if value is None else str(value)
@@ -498,25 +461,19 @@ def _finalize(
     )
 
 
-# ---------------------------------------------------------------- 信号采集
 def _collect_edge_signals(
     code: int, body_l: str, headers: Dict[str, str]
 ) -> List[Tuple[str, float, str]]:
     """采集**中间层**证据。每条都带类别，供 `_edge_gate` 做"独立类别"门控。"""
     signals: List[Tuple[str, float, str]] = []
 
-    # 1) 状态码档位 ------------------------------------------------------
     if code in NONSTANDARD_EDGE_CODES:
-        # 非标准码只有基础设施会产出 ⇒ 单凭它 + 任一正文/头部佐证即可定 edge
         _add(signals, "status", STATUS_NONSTD_WEIGHT,
              f"状态码 {code} 为非标准基础设施码（应用框架不会产出此码）")
     elif code >= 500:
-        # 裸 5xx **不足以**判 edge：应用自身崩溃同样返回 500。
-        # 这就是旧判据 `if code >= 500: return True` 的系统性误判来源。
         _add(signals, "status", STATUS_5XX_WEIGHT,
              f"状态码 {code} 属 5xx 档（上游/网关不可用语义，需其它证据佐证）")
 
-    # 2) 响应头指纹 -----------------------------------------------------
     for name, weight, label in HEADER_RULES:
         value = headers.get(name)
         if value is None:
@@ -534,17 +491,14 @@ def _collect_edge_signals(
         else:
             weak = next((t for t in SERVER_WEAK_TOKENS if t in low), None)
             if weak:
-                # 弱信号：nginx 可能就是应用服务器本身，因此只加一点点权重，
-                # 且它的权重低于 STRONG_SIGNAL_WEIGHT ⇒ 不构成"有效类别"。
                 _add(signals, "header", SERVER_WEAK_WEIGHT,
                      f"响应头 Server={server.strip()[:60]} ⇒ 疑似自建反代（{weak}，弱信号）")
 
-    # 3) 厂商错误页模板特征 ---------------------------------------------
     for brand in EDGE_BRANDS:
         if brand in body_l:
             _add(signals, "template", BRAND_WEIGHT,
                  f"正文出现中间层品牌标识「{brand}」")
-            break  # 同一类别里品牌只计一次，避免堆词
+            break
 
     for phrase in TEMPLATE_PHRASES:
         if phrase in body_l:
@@ -556,19 +510,29 @@ def _collect_edge_signals(
         _add(signals, "template", MECHANISM_WEIGHT,
              f"正文命中边缘错误码「{match.group(0).strip()}」")
 
-    # 4) 反代/网关机制语义 ----------------------------------------------
     for phrase in MECHANISM_PHRASES:
         if phrase in body_l:
             _add(signals, "mechanism", MECHANISM_WEIGHT,
                  f"正文命中反代机制短语「{phrase}」")
 
-    # 5) 反代软件正文自我署名（4xx/5xx 才有意义，见常量注释）----------
     if code >= 400:
         for token in SERVER_SIGNATURE_TOKENS:
             if token in body_l:
                 _add(signals, "signature", SERVER_SIGNATURE_WEIGHT,
                      f"错误页正文自我署名中间层软件「{token.strip()}」")
                 break
+        # 2026-11-29 vulhub 实测：servlet 容器的署名往往只在 **Server 响应头**
+        # （Server: Jetty(9.4.44...)），正文里未必出现（Jetty 404 页正文只有
+        # HTTP ERROR 表格）。响应头是服务器软件的"身份证"，与正文署名同权重——
+        # 此前 Jetty 404 只有 1 句正文模板（raw 0.35）卡在 body-only 1.00 门下
+        # ⇒ unknown 0.3 ⇒ xss_reflect FP 漏过 xss 引擎守卫。
+        server_val = str(headers.get("server") or "")
+        if server_val:
+            for token in SERVER_SIGNATURE_TOKENS:
+                if token in server_val.lower():
+                    _add(signals, "header", SERVER_SIGNATURE_WEIGHT,
+                         f"响应头 Server 自报中间层软件「{server_val.strip()[:50]}」")
+                    break
 
     return signals
 
@@ -593,7 +557,6 @@ def _collect_app_signals(
                  f"正文含应用框架栈/异常特征「{pattern[:40]}」⇒ 应用自产错误页")
             break
 
-    # 业务 JSON：结构化业务响应的最小特征集。只在正文像 JSON 时解析。
     head = body.lstrip()[:1]
     if head in ("{", "["):
         try:
@@ -613,11 +576,9 @@ def _collect_app_signals(
                 _add(signals, "business_json", BUSINESS_JSON_WEIGHT,
                      f"正文为业务 JSON 数组（元素命中字段 {', '.join(sorted(hit_keys)[:4])}）")
 
-    # 真实交互页面：<form> + 带 name/id 的 <input>。CDN 错误页没有表单。
     if _FORM_RE.search(body) and _INPUT_REQ.search(body):
         _add(signals, "form", FORM_WEIGHT, "正文含 <form>+<input name|id> ⇒ 真实交互页面")
 
-    # 站点骨架：≥5 个锚点 + nav/header/footer。
     anchor_count = len(_ANCHOR_RE.findall(body))
     if anchor_count >= 5 and _NAV_RE.search(body):
         _add(signals, "nav", NAV_WEIGHT,
@@ -626,7 +587,6 @@ def _collect_app_signals(
         _add(signals, "nav", 0.15,
              f"正文含 {anchor_count} 个锚点与 <script> ⇒ 疑似正常站点结构（弱）")
 
-    # 实质正文：够长且够多词才叫内容，避免把 CDN 页脚的几句话当内容。
     if len(visible) >= PROSE_MIN_VISIBLE and _word_count(visible) >= PROSE_MIN_WORDS:
         _add(signals, "prose", PROSE_WEIGHT,
              f"正文含实质内容（可见 {len(visible)} 字符 / {_word_count(visible)} 词）")
@@ -637,7 +597,6 @@ def _collect_app_signals(
                  f"正文含应用级错误语义「{phrase}」")
             break
 
-    # 应用会话 Cookie / 框架指纹头：中间层不会替应用发这些。
     set_cookie = headers.get("set-cookie", "").lower()
     for token in APP_SESSION_COOKIE_TOKENS:
         if token in set_cookie:
@@ -703,7 +662,6 @@ def _edge_gate(signals: Sequence[Tuple[str, float, str]], raw: float, code: int)
         if raw >= EDGE_MIN_RAW_BODY_ONLY:
             return True, f"仅正文多句命中（原始权重 {raw:.2f} ≥ {EDGE_MIN_RAW_BODY_ONLY}）"
         return False, f"证据全在正文且权重不足（{raw:.2f}）"
-    # 只剩一个类别（status 或单个 header）⇒ 不足以判 edge
     return False, f"仅单一证据类别 {sorted(cats)} ⇒ 不足以归因中间层"
 
 
@@ -748,7 +706,6 @@ def _generic_error_reason(code: int, body: str, visible: str) -> Tuple[bool, str
     return False, "", 0.0
 
 
-# ---------------------------------------------------------------- 主入口
 def classify_origin(
     status,
     text: str,
@@ -775,7 +732,6 @@ def classify_origin(
     code = _status_int(status)
     body = "" if text is None else str(text)
     if len(body) > MAX_SCAN_CHARS:
-        # 固定前缀截断：确定性优先（同一输入永远截同样的位置）
         body = body[:MAX_SCAN_CHARS]
     body_l = body.lower()
     visible = _visible_text(body)
@@ -788,21 +744,16 @@ def classify_origin(
     app_raw = min(_cap_by_category(app_signals), APP_RAW_CAP)
     vendor_strong = _vendor_strong(edge_signals, hdrs)
 
-    # 阻尼：中间层自证存在时，HTML 结构/页脚文案这类**共性**信号不再算应用层
-    # 特征（否则 CF 自家错误页的样式与链接会把 edge 挤掉）。
+    # Features (otherwise CF's own error page style and links will displace edge).
     app_effective = app_raw * (0.45 if vendor_strong else 1.0)
 
-    # 应用级错误语义（`invalid credentials` / `validation failed` …）是业务代码
-    # 的产物，WAF 不会说这些话 ⇒ 命中它时把 application 的放行线降到 0.20。
-    # 否则 `500 + 应用异常文案 + nginx` 这类**应用自产错误页**会被判成 unknown
-    # （应用层证据只有 0.20 单条，够不到 APP_FLOOR）—— 那等于把一个已知归属
-    # 说成"不知道"，对本契约（共享事实层）是失真，不是保守。
+    # Otherwise, `500 + application exception text + nginx` such **application-generated error pages** will be judged as unknown
+    # Said as 'unknown', it is distortion for this contract (shared fact layer), not conservative.
     has_app_error_phrase = any(c == "app_error" for c, _w, _t in app_signals)
     app_floor = APP_FLOOR_ERR_PHRASE if has_app_error_phrase else APP_FLOOR
 
     edge_ok, edge_why = _edge_gate(edge_signals, edge_raw, code)
 
-    # 证据排序：先中间层（按权重降序），再反向信号，便于人读
     ordered = sorted(
         edge_signals,
         key=lambda s: (-s[1], s[0], s[2]),
@@ -821,7 +772,7 @@ def classify_origin(
             return False
         return conf < MANUAL_CONF_FLOOR
 
-    # ---- 裁决 1：应用层强证据 ⇒ 硬否决 edge（契约「明显应用层特征不得判 edge」）
+    # --- Decision 1: Strong evidence at the application layer ⇒ hard no to edge (contract 'Responses with obvious application layer features must not be judged as edge').
     if app_effective >= APP_VETO:
         conf = _tier(app_raw, APP_TIERS, 0.50)
         return _finalize(
@@ -831,9 +782,7 @@ def classify_origin(
             template_id, _manual(conf, "application"),
         )
 
-    # ---- 裁决 2：edge 成立但应用层证据处于冲突区间 ⇒ 保持 unknown，不静默覆盖
-    # 契约「有强因果证据时 edge 不得静默删除结论」的同构要求：本层不替引擎做
-    # 取舍，冲突就交回不确定态 + 复核旗，让引擎按自己的强证据规则处置。
+    # Isomorphic requirement of contract 'Edge must not be silently deleted when there is strong causal evidence': this layer does not
     if edge_ok and app_effective >= APP_CONFLICT and edge_raw < 1.00:
         return _finalize(
             "unknown",
@@ -843,7 +792,6 @@ def classify_origin(
             template_id, True,
         )
 
-    # ---- 裁决 3：中间层证据过门 ⇒ edge（只用于降级/排除，不用于确认漏洞）
     if edge_ok:
         conf = _tier(edge_raw, EDGE_TIERS, 0.68)
         return _finalize(
@@ -852,7 +800,6 @@ def classify_origin(
             template_id, _manual(conf, "edge"),
         )
 
-    # ---- 裁决 4：edge 不成立，但有应用层证据 ⇒ application
     if app_raw >= app_floor:
         conf = _tier(app_raw, APP_TIERS, 0.50)
         return _finalize(
@@ -861,7 +808,6 @@ def classify_origin(
             template_id, _manual(conf, "application"),
         )
 
-    # ---- 裁决 5：通用错误页（空/极短正文，无法归因）
     is_generic, why, generic_conf = _generic_error_reason(code, body, visible)
     if is_generic:
         return _finalize(
@@ -870,7 +816,7 @@ def classify_origin(
             template_id, _manual(generic_conf, "generic_error"),
         )
 
-    # ---- 裁决 6：证据不足 ⇒ unknown（**不等于** application，契约核心约束 1）
+    # --- Decision 6: Insufficient evidence ⇒ unknown (**not equal to** application, contract core constraint 1)
     return _finalize(
         "unknown", UNKNOWN_CONF,
         evidence[:3] + app_evidence[:2]

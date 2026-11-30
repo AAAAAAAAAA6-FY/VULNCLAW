@@ -83,20 +83,17 @@ __all__ = [
     "SEED_RULES",
 ]
 
-#: 规则状态机：proposed → verified → retired
-#: 只有 verified 参与生产判定；proposed 仅用于离线评估。
 STATUS_PROPOSED = "proposed"
 STATUS_VERIFIED = "verified"
 STATUS_RETIRED = "retired"
 
-#: 来源作用域：local_lab 的规则在泛化验收前不得计入通用化收益。
+#: Source scope: Rules in local_lab should not be counted for generalized benefits before generalization acceptance.
 SCOPE_LOCAL_LAB = "local_lab"
 SCOPE_EXTERNAL = "external"
 
 
 def _repo_root() -> str:
-    # 必须 4 层：core -> vulnclaw -> src -> 仓库根。
-    # （2026-10-24 修缺陷：只做 3 层 dirname 会得到 src/，规则库空转。）
+    # Must be 4 layers: core -> vulnclaw -> src -> repository root.
     return os.path.dirname(os.path.dirname(os.path.dirname(
         os.path.dirname(os.path.abspath(__file__)))))
 
@@ -129,10 +126,7 @@ def default_rule_dir() -> str:
 
 
 # ============================================================
-# 证据种类归一 + 白名单谓词（2026-11-02 判定核心改造）
 # ============================================================
-#: 证据种类别名表：`evidence_kinds()` 文本归类的唯一口径（受控子串，粗粒度，
-#: 宁松勿严——判定核心的强约束在 pattern 与谓词；required_kinds 只做形态门）。
 _KIND_ALIASES: Dict[str, Tuple[str, ...]] = {
     "reflected_input": ("回显", "反射", "echo", "reflect"),
     "response_body": ("响应体", "响应内容", "response_snippet", "response body", "snippet"),
@@ -146,13 +140,10 @@ _KIND_ALIASES: Dict[str, Tuple[str, ...]] = {
     "error_page": ("错误页", "error page", "error code", "cf-ray", "cloudflare"),
 }
 
-#: 响应来源语义值（与 core/response_origin.SOURCES 对齐；刻意用字面量，
-#: 避免 core 内部循环依赖——response_origin 不 import 本模块）。
+#: Avoid internal cyclic dependency in core — response_origin does not import this module).
 _ORIGIN_SOURCES: Tuple[str, ...] = ("application", "edge", "generic_error", "unknown")
 _ORIGIN_APPLICATION = "application"
 
-#: 边缘/网关错误页文本特征（口径来源：docs/records/incidents/2026-11-01-*.md
-#: 与 core/response_origin.py 的边缘特征词表）。
 _EDGE_TEXT_MARKERS: Tuple[str, ...] = (
     "cf-ray", "cloudflare ray id", "cloudflare", "error code:", "origin dns error",
     "attention required", "checking your browser", "bad gateway",
@@ -258,9 +249,6 @@ def _pred_not_upstream_error_page(vuln: Dict[str, Any], rule: "EvidenceRule") ->
     return True
 
 
-#: 受限白名单谓词注册表：`evidence_predicate` 只能引用这里注册的纯函数。
-#: 签名统一 `(vuln: dict, rule: EvidenceRule) -> bool`；执行异常/未注册名
-#: 一律 fail-closed（返回 False + warning），不允许谓词故障放行误报。
 PREDICATES: Dict[str, Callable[[Dict[str, Any], "EvidenceRule"], bool]] = {
     "not_edge_origin": _pred_not_edge_origin,
     "not_upstream_error_page": _pred_not_upstream_error_page,
@@ -279,23 +267,22 @@ class EvidenceRule:
     """
 
     rule_id: str
-    vuln_type_key: str          #: 归一的漏洞类型键，如 "xss" / "sqli" / "ssrf"
-    name: str                   #: 人读名称
-    pattern: str                #: 正则（大小写不敏感），对 evidence 文本匹配
-    scope_fields: Tuple[str, ...] = ("evidence",)  #: 参与匹配的 finding 字段
-    required_kinds: Tuple[str, ...] = ()  #: 证据种类白名单（ANY-of，空=不设限）
-    negate: bool = False        #: True 表示"命中即否定"（用于排除误报）
+    vuln_type_key: str
+    name: str
+    pattern: str
+    scope_fields: Tuple[str, ...] = ("evidence",)
+    required_kinds: Tuple[str, ...] = ()
+    negate: bool = False
     status: str = STATUS_PROPOSED
-    source: str = ""            #: 样本来源说明（哪次实测 / 哪份报告）
+    source: str = ""
     source_scope: str = SCOPE_LOCAL_LAB
     origin: str = "human"       #: human / ai_proposed
-    evidence_predicate: str = ""  #: PREDICATES 白名单谓词名（空=不设限）
-    severity_hint: str = ""     #: 命中时的严重度建议（可选，不参与判定）
+    evidence_predicate: str = ""
+    severity_hint: str = ""
     created_at: float = 0.0
     verified_at: float = 0.0
     notes: str = ""
 
-    # ---- 判定（纯函数，无副作用） ----
     def matches(self, finding: Dict[str, Any]) -> bool:
         """对单条 finding 判定。纯函数：同样的输入必然同样的输出。
 
@@ -324,11 +311,11 @@ class EvidenceRule:
                 if rx.search(text):
                     hit = True
                     break
-            except Exception:  # noqa: BLE001 - 单字段异常不得中断判定
+            except Exception:  # noqa: BLE001 - Single field exception must not interrupt judgment.
                 continue
         if not hit:
             return False
-        # ② required_kinds：证据必须具备声明种类之一（ANY-of）
+        # ② required_kinds: Evidence must have one of the declared types (ANY-of).
         required = tuple(k for k in self.required_kinds if k)
         if required:
             kinds = evidence_kinds(finding)
@@ -338,7 +325,6 @@ class EvidenceRule:
                     self.rule_id, list(required), sorted(kinds),
                 )
                 return False
-        # ③ evidence_predicate：白名单纯函数，未注册/异常 fail-closed
         name = (self.evidence_predicate or "").strip()
         if name:
             fn = PREDICATES.get(name)
@@ -351,7 +337,7 @@ class EvidenceRule:
             try:
                 if not fn(finding, self):
                     return False
-            except Exception as exc:  # noqa: BLE001 - 谓词故障不得放行误报
+            except Exception as exc:  # noqa: BLE001 - Predicate failure must not allow false positives.
                 _LOGGER.warning(
                     "evidence_rules: predicate %r of rule %s raised %r (fail-closed)",
                     name, self.rule_id, exc,
@@ -426,9 +412,7 @@ class RuleHit:
 
 
 # ============================================================
-# 种子规则（最小可用集，仅 3 类；全部标注来源与作用域）
 # ============================================================
-#: 每条都注明"为什么它算硬证据"，而不是"因为实测通过"。
 SEED_RULES: Tuple[EvidenceRule, ...] = (
     EvidenceRule(
         rule_id="xss.dom_sink_static.v1",
@@ -557,7 +541,7 @@ def _read_rule_file(path: str) -> List[EvidenceRule]:
             r = EvidenceRule.from_dict(item)
             if r.rule_id:
                 out.append(r)
-    except Exception:  # noqa: BLE001 - 规则库损坏不得中断扫描
+    except Exception:  # noqa: BLE001 - Rule library damage must not interrupt scanning.
         pass
     return out
 
@@ -602,7 +586,6 @@ def load_rules(rule_dir: Optional[str] = None, *, include_seed: bool = True) -> 
         for r in SEED_RULES:
             by_id[r.rule_id] = EvidenceRule.from_dict(r.to_dict())
     if rule_dir is None:
-        # 分层：bundled 种子层打底，运行时 overlay 覆盖（磁盘规则同 id 优先）
         _merge_rules(by_id, _read_rule_file(bundled_rule_file()))
         _merge_rules(by_id, _read_rule_file(rule_file(runtime_rule_dir())))
     else:
@@ -650,13 +633,9 @@ def match_rules(
     for r in rs:
         if only_verified and r.status != STATUS_VERIFIED:
             continue
-        # 2026-10-24 修缺陷（接线时实测发现）：原条件是
         #   if type_key and r.vuln_type_key and r.vuln_type_key != type_key: continue
-        # 当 finding 类型无法归一（type_key == ""）时**整段跳过类型过滤** ⇒ 所有带类型
-        # 限定的规则都参与匹配。实测 xss.dom_sink_static.v1 会误命中 type=missing_security_
-        # headers 的 finding（因其 evidence 恰好含 innerHTML=），违反既有守卫。
-        # 正确语义：规则声明了 vuln_type_key 就必须与 finding 类型一致；
-        # finding 类型不可识别时，只允许无类型限定的通用规则参与。
+        # headers' finding (due to evidence containing innerHTML=), violates existing guards.
+        # Correct semantics: If vuln_type_key is declared, it must be consistent with finding type;
         if r.vuln_type_key:
             if not type_key or r.vuln_type_key != type_key:
                 continue
@@ -752,7 +731,7 @@ def add_rule(
     rule.created_at = rule.created_at or time.time()
     verdict = verify_rule(rule, positives, negatives)
     if rule.status == STATUS_VERIFIED and not verdict["ok"]:
-        # 想直接标 verified 但没过校验 ⇒ 降级为 proposed，并记录原因
+        # If directly mark verified but not passed verification ⇒ downgrade to proposed and record the reason.
         rule.status = STATUS_PROPOSED
         rule.notes = (rule.notes + " | 降级为 proposed：" + verdict["reason"]).strip(" |")
     elif verdict["ok"]:

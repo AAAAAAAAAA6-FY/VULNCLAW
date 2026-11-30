@@ -62,7 +62,7 @@ class ReflectiveValidator:
                 return status, text, resp_headers
         except asyncio.TimeoutError:
             logger.debug("[ReflectiveValidator] 请求超时")
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
             logger.debug(f"[ReflectiveValidator] 请求失败: {e}")
         return 0, "", {}
 
@@ -71,7 +71,6 @@ class ReflectiveValidator:
             return False
         if token in text:
             return True
-        # URL 编码形态（部分目标会把参数原样回显但做了编码）
         from urllib.parse import quote
         enc = quote(token, safe="")
         if enc and enc in text:
@@ -150,7 +149,7 @@ class ReflectiveValidator:
                 return "json_value"
             # 5) Plain body
             return "html_body"
-        except Exception:  # noqa: BLE001 - [probe] 形状识别失败返回 unknown（三态之一）
+        except Exception:  # noqa: BLE001 - [probe] Return 'unknown' (one of the three states) on shape recognition failure
             return "unknown"
 
     async def validate_reflection(
@@ -192,7 +191,6 @@ class ReflectiveValidator:
         else:
             baseline_status, baseline_text, baseline_headers = await self._do_request(url, method, data, headers)
 
-        # 构造"payload + 唯一token"的攻击参数值
         attack_value = f"{payload}{token}"
         attack_url = build_attack_url(url, param, attack_value, parsed_query)
 
@@ -200,7 +198,6 @@ class ReflectiveValidator:
         if attack_status == 0:
             return False, ""
 
-        # 反射判定：token 在攻击响应中"新出现"，且不在基线中
         if self._token_in_body(token, attack_text) and not self._token_in_body(token, baseline_text):
             _ctx = self.classify_reflection_context(attack_text, token)
             where = f"响应体[{_ctx}]"

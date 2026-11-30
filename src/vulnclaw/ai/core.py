@@ -399,6 +399,92 @@ def get_remote_agents() -> List[Dict[str, Any]]:
     return _get_remote_agents()
 
 
+def breaker_group_for_model(model_name: str) -> str:
+    """模型名 → 熔断器分组键（P0-3 第1条：入口健康快检的判据底层）。
+
+    与 `LLMClient._breaker_group` **同一映射逻辑**：熔断器按 provider 分组，
+    健康快检必须按同样的分组口径读状态，否则会出现"ask 循环按 A 组跳过、
+    快检按 B 组判活"的口径分裂。模块级纯函数是为了让调用方（dispatcher /
+    orchestrator 的入口判定）**无需实例化 LLMClient** 就能查 breaker 状态。
+    """
+    mn = (model_name or "").lower()
+    if "glm" in mn or "zhipu" in mn:
+        return "zhipu"
+    if "qwen" in mn or "tongyi" in mn:
+        return "aliyun"
+    if "deepseek" in mn:
+        return "siliconflow"
+    return f"unresolved:{model_name}"
+
+
+def is_lm_healthy(models: Optional[List[str]] = None) -> bool:
+    """入口健康快检（P0-3 第1条）：只读 breaker 状态与冷却计时，**不发任何网络请求**。
+
+    判据：候选模型池解析出的每个熔断分组**全线**严格 OPEN 才判 False
+    （对应退化清单触发条件 2「运行中所有 provider 熔断」；部分熔断时 ask 内
+    的既有 failover 循环仍可换模型，不新增拒绝面）。
+
+    ⚠️ HALF_OPEN（冷却到期试探态）必须判**健康**：试探调用由 ask 循环发起，
+    成功才回 CLOSED——快检若拦住 HALF_OPEN，就没有任何调用能触发 on_success，
+    熔断器会被永久钉死在试探态（恢复路径被快检切断）。
+
+    快检是**纯内存读**：breaker.state 是从 _state/_last_fail_time 推导的属性，
+    读 HALF_OPEN 转换只是把 OPEN 的过期时间戳换成试探态，不触碰网络；
+    全局限流冷却（_last_rate_limit_time）同样只比时间戳。任何一处异常
+    fail-open 返回 True（宁可让 ask 内的既有熔断循环兜底，也不误杀健康链路）。
+
+    用法：调用方在发起 agent 阶段前先查；False 时跳过 AI 调用并标
+    `skipped_lm_unavailable`（coverage.record_not_executed 第四因）。
+    """
+    try:
+        from vulnclaw.ai.provider_failover import get_provider_failover
+        fo = get_provider_failover()
+    except Exception:
+        return True
+    try:
+        pool = [m for m in (models or get_configured_ai_models()) if m]
+    except Exception:
+        pool = []
+    if not pool:
+        return True
+    # 全局限流冷却先于 breaker 判定：冷却期内任何模型调用都会在 _call_model_once
+    # 入口被拒绝（超 ai_cooldown_max_wait_s 直接快失败），等价于全线不可用；
+    # 放在分组短路之后会被「任一分组 CLOSED 即放行」永久遮蔽。
+    try:
+        _rl = float(getattr(LLMClient, "_last_rate_limit_time", 0) or 0)
+        _cd = float(getattr(LLMClient, "_rate_limit_cooldown", 0) or 0)
+        if _rl > 0 and _cd > 0 and (time.time() - _rl) < _cd:
+            return False
+    except Exception:
+        pass
+    groups = []
+    seen = set()
+    for m in pool:
+        g = breaker_group_for_model(m)
+        if g not in seen:
+            seen.add(g)
+            groups.append(g)
+    for g in groups:
+        try:
+            b = fo.breaker_for(g)
+            if b.state == "OPEN":
+                continue
+            return True
+        except Exception:
+            return True
+    return False
+
+
+class LMUnavailableError(RuntimeError):
+    """入口健康快检判定全线熔断（P0-3 第1条）：未发起任何网络请求即失败。
+
+    继承 RuntimeError：既有调用方对 ask 失败统一按 RuntimeError 处置
+    （test_sprint1 / test_llm_cache 的 raises(RuntimeError) 契约不变），
+    新调用方可用 `except LMUnavailableError` 精确识别"快检拦下"并标
+    `skipped_lm_unavailable`（与运行中熔断的 ai_unavailable 分因统计）。
+    """
+
+
 class ReasoningTruncated(RuntimeError):
     """推理模型（如 glm-5.3-flash / glm-5.3-flashx）把 max_tokens 全用在思考上，
     导致 `content` 为空、`finish_reason='length'`。
@@ -585,6 +671,9 @@ class LLMClient:
     def _breaker_group(self, model_name: str) -> str:
         """熔断器分组键：把 provider 解析失败**隔离**到模型名自身。
 
+        P0-3 第1条: 映射逻辑已上提为模块级 `breaker_group_for_model`（健康快检
+        与 ask 轮询共用同一分组口径），此处只做委托，行为零变化。
+
         为什么不能直接用 `_get_model_provider` 的返回值分组（2026-10-05 修复）：
         ① siliconflow 缺口 —— deepseek 系模型映射为 `siliconflow`，而默认
            `PROVIDER_PRIORITY=['zhipu','aliyun']` 不含它 ⇒ 旧代码
@@ -601,14 +690,7 @@ class LLMClient:
         不会误杀无关 provider。分组键是模型名而非厂商名是刻意的：熔断器度量的是
         "这个调用目标可不可用"，同名模型背后换厂商时才会归组，不影响可用性判断。
         """
-        mn = (model_name or "").lower()
-        if "glm" in mn or "zhipu" in mn:
-            return "zhipu"
-        if "qwen" in mn or "tongyi" in mn:
-            return "aliyun"
-        if "deepseek" in mn:
-            return "siliconflow"
-        return f"unresolved:{model_name}"
+        return breaker_group_for_model(model_name)
 
     async def _get_session(self) -> aiohttp.ClientSession:
         if self._session is None or self._session.closed:
@@ -663,6 +745,15 @@ class LLMClient:
     ) -> Union[str, Dict[str, Any]]:
         if not self.api_key:
             raise ValueError("❌ API Key 未配置")
+
+        # P0-3 第1条: 入口健康快检——只读 breaker 状态与冷却计时，不发网络请求。
+        # 全线熔断时不进轮询（此前行为：ask 循环逐个跳过 OPEN 模型后拼 RuntimeError，
+        # 调用方无法区分"快检拦下"与"运行中熔断"，coverage 落账只能混计）。
+        if not is_lm_healthy(self.models):
+            raise LMUnavailableError(
+                "LLM 入口健康快检：全部候选模型的熔断器均处于 OPEN/HALF_OPEN（或全局限流冷却中），"
+                "未发起任何网络请求即失败。对应退化清单第1条：调用方应跳过本阶段并标"
+                "skipped_lm_unavailable；或等待熔断冷却到期自动恢复。")
 
         if not usage_site:
             # Much cheaper than `inspect.stack()`, tag failure does not affect the call itself.
@@ -1404,6 +1495,8 @@ __all__ = [
     'get_code_to_model',
     'get_configured_ai_models',
     'is_ai_enabled',
+    'is_lm_healthy',
+    'LMUnavailableError',
     'compress_http_response',
     'ai_filter_assets_enhanced',
     'ai_predict_vuln_type',
@@ -2129,7 +2222,7 @@ def _chromadb_probe() -> bool:
             capture_output=True, timeout=settings.subprocess_timeout,
         )
         ok = probe.returncode == 0
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - AI 核心熔断兜底：外部 SDK 异常类型无法穷举
         ok = False
     _CHROMA_PROBE_RESULT = ok
     return ok

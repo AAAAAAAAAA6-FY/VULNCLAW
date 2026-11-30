@@ -16,42 +16,48 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import time
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 from vulnclaw.core.http_client import parse_scope, url_in_scope
 from vulnclaw.core.logger import logger
-from vulnclaw.engines.ad_attack_path import analyze_ad_attack_paths
+from vulnclaw.engines.ad_attack_path import (
+    analyze_ad_attack_paths,
+    missing_attribute_report,
+)
 from vulnclaw.engines.base import BaseEngine
 
 __all__ = ["ADEnumEngine"]
 
 _LDAP_PORT = 389
 _SMB_PORT = 445
-# `userAccountControl` 位标志（`_DEFAULT_QUERIES` 里已经在查这个属性 ⇒ 判定这些位**零额外流量**）。
-# 只读取目录里已有的属性值并按位判定，不请求票据、不做任何认证尝试。
 _UAC_ACCOUNTDISABLE = 0x00000002
 _UAC_PASSWD_NOTREQD = 0x00000020
 _UAC_PASSWD_CANT_CHANGE = 0x00000040
 _UAC_ENCRYPTED_TEXT_PWD_ALLOWED = 0x00000080
 _UAC_DONT_EXPIRE_PASSWORD = 0x00010000
 _UAC_TRUSTED_FOR_DELEGATION = 0x00080000
-# 2026-10-11：NOT_DELEGATED 由"备查"转正 —— 它与 TRUSTED_FOR_DELEGATION **同时置位**
-# 表示"该主体被明确标记为不可委派"（常见加固手段）。不判它就会把加固过的主机报成
-# "无约束委派" ⇒ 误报。判定口径：TRUSTED_FOR_DELEGATION 且**非** NOT_DELEGATED。
 _UAC_NOT_DELEGATED = 0x00100000
-# 备查（未判定）：USE_DES_KEY_ONLY=0x00200000、PASSWORD_EXPIRED=0x00800000
 _UAC_DONT_REQ_PREAUTH = 0x00400000
-# 2026-10-11：协议转换位。⚠️ 它**单独置位是正常配置**（约束委派），
-# 只有与 TRUSTED_FOR_DELEGATION 同时置位才是"可冒充任意用户"的高危组合。
-# 单独置位**不报**（见 §5.1 的反向对照）。
 _UAC_TRUSTED_TO_AUTH_FOR_DELEGATION = 0x01000000
+_UAC_SERVER_TRUST_ACCOUNT = 0x00002000   # 域控（DC）的机器账户标志位
+
+#: 判断"这台机器有没有 LAPS"的**仅有**两项属性（旧版 LAPS / Windows LAPS）。
+_LAPS_ATTRIBUTES: Tuple[str, ...] = ("ms-Mcs-AdmPwd", "msLAPS-Password")
+
+#: `domain` 这条查询由 `_query_domain_object()` 单独执行一次（与
+#: ms-DS-MachineAccountQuota 合并成**同一次** search）。
+#: ⚠️ 它**不**进下面的循环 —— 进了就是零新增流量铁律的反面（多一个 LDAP 请求）。
+_DOMAIN_QUERY_KINDS: frozenset = frozenset({"domain"})
+
 _DEFAULT_QUERIES: Tuple[Tuple[str, str, List[str]], ...] = (
     (
         "users",
         "(&(objectCategory=person)(objectClass=user))",
         ["distinguishedName", "sAMAccountName", "userAccountControl", "adminCount",
-         "servicePrincipalName", "pwdLastSet"],
+         "servicePrincipalName", "pwdLastSet", "sIDHistory",
+         "msDS-SupportedEncryptionTypes", "lastLogonTimestamp"],
     ),
     ("groups", "(objectClass=group)", ["distinguishedName", "cn", "member"]),
     (
@@ -59,15 +65,20 @@ _DEFAULT_QUERIES: Tuple[Tuple[str, str, List[str]], ...] = (
         "(objectClass=computer)",
         [
             "distinguishedName", "dNSHostName", "operatingSystem", "operatingSystemVersion",
-            # 2026-10-11：补全。此前**不取** userAccountControl ⇒ 计算机账户的
-            # 委派位（TRUSTED_FOR_DELEGATION / TRUSTED_TO_AUTH_FOR_DELEGATION）
-            # 永远取不回来，而真实域里无约束委派主要配在**计算机**上
-            # ⇒ "无约束委派识别"这项能力此前是**声明有、实际零**。
-            # ⚠️ 只加 attributes，不动 filter / paged_size / 查询条数 ⇒ 零新增请求。
             "userAccountControl", "servicePrincipalName", "sAMAccountName",
+            "ms-Mcs-AdmPwd", "msLAPS-Password", "msDS-GroupMSAMembership",
+            "objectClass",
         ],
     ),
     ("trusts", "(objectClass=trustedDomain)", ["distinguishedName", "trustPartner"]),
+    (
+        "domain",
+        "(objectClass=domainDNS)",
+        [
+            "distinguishedName", "lockoutThreshold", "lockoutDuration",
+            "minPwdLength", "maxPwdAge", "ms-DS-MachineAccountQuota",
+        ],
+    ),
 )
 
 
@@ -87,7 +98,7 @@ def _parse_authority(entry: Any) -> Tuple[str, Optional[int]]:
         parsed = urlparse(raw)
         host = (parsed.hostname or "").lower().lstrip("*.")
         port = parsed.port
-    except Exception:  # noqa: BLE001 - 坏条目跳过，不影响其余授权
+    except Exception:  # noqa: BLE001 - Skip bad entries, does not affect other authorized entries
         return "", None
     return host, port
 
@@ -137,7 +148,7 @@ def _resolve_target(target: Any, default_port: Any = _LDAP_PORT) -> Tuple[str, i
 
     try:
         parsed = urlparse(raw)
-    except Exception:  # noqa: BLE001 - 坏目标既不猜也不放行
+    except Exception:  # noqa: BLE001 - Do not guess or allow bad targets
         return "", fallback
     host = (parsed.hostname or "").lower()
     if not host:
@@ -146,6 +157,42 @@ def _resolve_target(target: Any, default_port: Any = _LDAP_PORT) -> Tuple[str, i
     if scheme in ("ldap", "ldaps") and parsed.port:
         return host, int(parsed.port)
     return host, fallback
+
+
+def _optional_int(value: Any) -> Optional[int]:
+    """属性值 → int；**取不到就 None**（不是 0）。
+
+    ⚠️ 这条区别是"缺属性不得当成命中"的实现基础：`lockoutThreshold` 缺失必须
+    得到 None，否则"读不到"会被下游判成"永不锁定"。
+    """
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else None
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _present(value: Any) -> bool:
+    """属性是否真的有内容（ldap3 对不存在/空属性会给 None / 空列表 / 空串）。"""
+    if isinstance(value, (list, tuple)):
+        return any(_present(item) for item in value)
+    return value is not None and value != "" and value != b""
+
+
+def _domain_query(queries: Optional[Iterable[Tuple[str, str, List[str]]]] = None):
+    """取 domain 查询三元组（**唯一声明点**在 `_DEFAULT_QUERIES`）。
+
+    ⚠️ 找不到就抛 `LookupError`：静默退回一个只有配额属性的查询，
+       等于把口令策略判定悄悄做没了（声明≠生效的经典形态）。
+    """
+    for pool in (queries, _DEFAULT_QUERIES):
+        for query in pool or ():
+            if query[0] in _DOMAIN_QUERY_KINDS:
+                return query
+    raise LookupError("_DEFAULT_QUERIES 里没有声明 domain 查询")
 
 
 class ADEnumEngine(BaseEngine):
@@ -199,8 +246,7 @@ class ADEnumEngine(BaseEngine):
     def _authorize(self, host: str, port: int, authorities: Optional[Iterable[str]]) -> Tuple[bool, str]:
         """授权 = 上界 ∧ 显式目标。任一步失败即 fail-closed。"""
         if not str(host or "").strip():
-            # 空 target 会拼出 `ldap://:389/`，其 hostname 为 None，
-            # 而 `url_in_scope` 对空 host 返回 True（fail-open）⇒ 必须自己先拦。
+            # While `url_in_scope` returns True for empty host (fail-open) ⇒ Must intercept it first.
             reason = "empty target host"
             logger.warning("[ADEnum] refusing empty target: %s", reason)
             return False, reason
@@ -210,18 +256,18 @@ class ADEnumEngine(BaseEngine):
             logger.warning("[ADEnum] refusing %s: %s", target, reason)
             return False, reason
         try:
-            # ① 上界：不得越出 ALLOWED_SCOPE（未配置时不生效，但 ② 仍要求显式目标）
+            # Boundaries: Must not exceed ALLOWED_SCOPE (not effective if not configured, but still requires explicit target)
             entries = parse_scope()
             if entries and not url_in_scope(target, entries):
                 reason = "target is outside the ALLOWED_SCOPE ceiling"
                 logger.warning("[ADEnum] refusing %s: %s", target, reason)
                 return False, reason
-            # ② 授权：必须命中显式目标（此处无回环豁免）
+            # Authorization: Must hit explicit target (no loop exemption here)
             if not self._authority_allows(target, authorities):
                 reason = "target is not among the explicitly authorized targets"
                 logger.warning("[ADEnum] refusing %s: %s", target, reason)
                 return False, reason
-        except Exception as exc:  # noqa: BLE001 - 校验异常必须失败关闭
+        except Exception as exc:  # noqa: BLE001 - Validation exceptions must fail and close
             reason = f"scope check failed closed: {exc}"
             logger.warning("[ADEnum] refusing %s: %s", target, reason)
             return False, reason
@@ -238,9 +284,6 @@ class ADEnumEngine(BaseEngine):
         scheme: str = "ldap",
         **extra: Any,
     ) -> Dict[str, Any]:
-        # ⚠️ 原实现把 `quote(dn, safe="=, ")` 写在 f-string 的替换字段里并转义了引号，
-        #    而 Python **不允许** f-string 替换字段内出现反斜杠 ⇒ SyntaxError。
-        #    先算好再拼，既合法又可读。
         quoted = quote(str(dn), safe="=, ")
         return {
             "url": f"{scheme}://{host}:{port}/{quoted}",
@@ -305,8 +348,6 @@ class ADEnumEngine(BaseEngine):
                 else []
             )
         elif kind == "computers":
-            # 2026-10-11：此前这里**只报操作系统名**，完全不判委派位 ——
-            # 而真实域里无约束委派主要配在计算机上（见 R1 的属性补全）。
             reasons = []
             os_name = self._first_value(data, "operatingSystem")
             if os_name:
@@ -330,10 +371,18 @@ class ADEnumEngine(BaseEngine):
         data: Dict[str, Any],
         principals: List[Dict[str, Any]],
         group_members: Dict[str, List[str]],
+        requested: Iterable[str] = (),
     ) -> None:
         """把一个目录条目摊平成攻击路径分析需要的**事实**（全是内存里的字典运算）。
 
         ⚠️ 本方法**只读**：不发请求、不改 `data`、不产出 finding。
+
+        ⚠️ 三态口径（缺属性不得当成命中）：
+          * 键存在且非空 ⇒ 具体值（例如 sIDHistory 的条数）；
+          * 键存在但为空 ⇒ 明确的"没有"（0 条 / 没有 LAPS）；
+          * 键不存在，或该项**根本没请求** ⇒ None = 未知，下游不判定。
+        `requested` 就是这条查询真正请求过的属性名，用来区分后两种情形 ——
+        少了它，LAPS 的"没请求"会被读成"没部署"（对每台机器误报）。
         """
         dn = str(data.get("distinguishedName") or "")
         if not dn:
@@ -348,45 +397,118 @@ class ADEnumEngine(BaseEngine):
             return
         if kind not in ("users", "computers"):
             return
+
+        requested_names = {str(attr) for attr in requested or ()}
+        uac = ADEnumEngine._uac_of(data)
+
+        # sIDHistory：None=未知；0=明确没有；>0=有历史 SID。
+        sid_raw = data.get("sIDHistory")
+        if isinstance(sid_raw, (list, tuple)):
+            sid_history: Optional[int] = sum(1 for item in sid_raw if _present(item))
+        elif "sIDHistory" in data:
+            sid_history = 1 if _present(sid_raw) else 0
+        else:
+            sid_history = None
+
+        # LAPS：只有两项属性**都请求过**才谈得上"没有 LAPS"。
+        laps: Optional[bool] = None
+        if all(attr in requested_names for attr in _LAPS_ATTRIBUTES):
+            laps = any(_present(data.get(attr)) for attr in _LAPS_ATTRIBUTES)
+
+        os_raw = ADEnumEngine._first_value(data, "operatingSystem")
+        os_name = str(os_raw).strip() if os_raw else ""
+
+        object_class = data.get("objectClass")
+        if isinstance(object_class, (list, tuple)):
+            class_list = [str(item) for item in object_class if item]
+        elif object_class:
+            class_list = [str(object_class)]
+        else:
+            class_list = []
+
         principals.append(
             {
                 "dn": dn,
                 "sam": str(ADEnumEngine._first_value(data, "sAMAccountName") or ""),
                 "kind": "computer" if kind == "computers" else "user",
-                "uac": ADEnumEngine._uac_of(data),
+                "uac": uac,
                 "spn": bool(data.get("servicePrincipalName")),
                 "admin_count": ADEnumEngine._first_value(data, "adminCount") or 0,
+                "sid_history": sid_history,
+                "pwd_last_set": _optional_int(
+                    ADEnumEngine._first_value(data, "pwdLastSet")
+                ),
+                "enc_types": _optional_int(
+                    ADEnumEngine._first_value(data, "msDS-SupportedEncryptionTypes")
+                ),
+                "last_logon": _optional_int(
+                    ADEnumEngine._first_value(data, "lastLogonTimestamp")
+                ),
+                "laps": laps,
+                "os": os_name or None,
+                "is_dc": bool(uac & _UAC_SERVER_TRUST_ACCOUNT)
+                or "ou=domain controllers" in dn.lower(),
+                "gmsa": any(
+                    item.strip().lower() == "msds-groupmanagedserviceaccount"
+                    for item in class_list
+                ),
+                "gmsa_membership": data.get("msDS-GroupMSAMembership"),
             }
         )
 
-    async def _query_machine_account_quota(self, conn, host, port, naming, delay, page_size):
-        """真的去查 `ms-DS-MachineAccountQuota`，查到才报。
+    async def _query_domain_object(
+        self, conn, host, port, naming, delay, page_size, query=None
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """在**同一次** search 里取回域对象的配额与口令策略。
 
-        ⚠️ 原实现只看 `conn` 有没有 `extend` 属性，**一个包都没发**，
-        却报 description="machine account quota was queried" —— 声明≠现实，
-        正是本项目在打击的缺陷族。要么真查，要么不报。
+        ⚠️ 这里只能有**一次** `conn.search(...)`：domain 的策略属性与
+        `ms-DS-MachineAccountQuota` 合并成同一个请求，这正是本单"零新增网络流量"
+        的落点 —— 一次 scan 的 search 次数必须与改动前一致
+        （守卫 `tests/test_ad_enum_guard.py::test_search_call_count_unchanged`）。
+        把 domain 查询塞进 `_DEFAULT_QUERIES` 的循环里就是多发一个 LDAP 请求。
+
+        ⚠️ 原实现只看 `conn` 有没有 `extend` 属性就报 "machine account quota was queried"
+        ——**一个包都没发**。现在要么真查，要么不报。
+
+        Returns:
+            `(quota_finding, domain_facts)`：
+              * `quota_finding`：只有真的读到 `ms-DS-MachineAccountQuota` 才有值
+                （读不到 = None ⇒ 绝不编造 finding）；
+              * `domain_facts`：`lockoutThreshold` / `lockoutDuration` /
+                `minPwdLength` / `maxPwdAge` 的**原值**，属性缺失就不放键 ——
+                下游据"键不存在"判定为**未知**（不判定，而不是当成 0）。
         """
+        _, flt, attrs = query or _domain_query()
         await asyncio.sleep(delay)
-        conn.search(
-            naming,
-            "(objectClass=domainDNS)",
-            attributes=["ms-DS-MachineAccountQuota"],
-            paged_size=page_size,
+        conn.search(naming, flt, attributes=list(attrs), paged_size=page_size)
+        quota_finding: Optional[Dict[str, Any]] = None
+        facts: Dict[str, Any] = {"dn": naming}
+        policy_fields = (
+            ("lockoutThreshold", "lockout_threshold"),
+            ("lockoutDuration", "lockout_duration"),
+            ("minPwdLength", "min_pwd_length"),
+            ("maxPwdAge", "max_pwd_age"),
         )
         for entry in getattr(conn, "entries", None) or []:
             data = self._entry_dict(entry)
+            dn = str(self._first_value(data, "distinguishedName") or "")
+            if dn:
+                facts["dn"] = dn
+            for attribute, key in policy_fields:
+                value = self._first_value(data, attribute)
+                if value in (None, ""):
+                    continue
+                facts[key] = value
             value = self._first_value(data, "ms-DS-MachineAccountQuota")
-            if value in (None, ""):
-                continue
-            return self._finding(
-                host, port, naming, "LDAP-MACHINE-ACCOUNT-QUOTA",
-                f"ms-DS-MachineAccountQuota={value}", quota=str(value),
-            )
-        return None
+            if quota_finding is None and value not in (None, ""):
+                quota_finding = self._finding(
+                    host, port, naming, "LDAP-MACHINE-ACCOUNT-QUOTA",
+                    f"ms-DS-MachineAccountQuota={value}", quota=str(value),
+                )
+        return quota_finding, facts
 
     async def _ldap_findings(self, host, port, authorities, kwargs) -> List[Dict[str, Any]]:
         findings: List[Dict[str, Any]] = []
-        # 2026-10-11：跨查询关联用的中间数据（只存在内存里，不落盘、不外发）。
         principals: List[Dict[str, Any]] = []
         group_members: Dict[str, List[str]] = {}
         delay = max(0.0, float(kwargs.get("query_delay", 0.05)))
@@ -413,7 +535,6 @@ class ADEnumEngine(BaseEngine):
                     values = other.get("defaultNamingContext") or []
                     naming = values[0] if values else None
                 if not naming:
-                    # 原实现在这里静默变成"什么都不做"：没有任何 finding、也没有 warning。
                     logger.warning(
                         "[ADEnum] LDAP rootDSE for %s exposed no defaultNamingContext; "
                         "directory enumeration unavailable", host,
@@ -427,20 +548,25 @@ class ADEnumEngine(BaseEngine):
                 )
                 queries = kwargs.get("queries") or list(_DEFAULT_QUERIES)
                 for kind, flt, attrs in queries:
+                    if kind in _DOMAIN_QUERY_KINDS:
+                        # 零新增流量：domain 的策略属性与 ms-DS-MachineAccountQuota
+                        # 由 `_query_domain_object()` 的**同一次** search 取回。
+                        continue
                     await asyncio.sleep(delay)
                     try:
                         conn.search(naming, flt, attributes=attrs, paged_size=page_size)
-                    except Exception as exc:  # noqa: BLE001 - 单条查询失败不影响其余查询
+                    except Exception as exc:  # noqa: BLE001 - Single query failure does not affect other queries
                         logger.warning(
                             "[ADEnum] LDAP %s query failed for %s; capability unavailable: %s",
                             kind, host, exc,
                         )
                         continue
-                    # ⚠️ 逐条目容错（原实现把 except 包住整个 for ⇒ 一个坏条目废掉该查询余下全部）
                     for entry in getattr(conn, "entries", None) or []:
                         try:
                             entry_data = self._entry_dict(entry)
-                            self._collect_principal(kind, entry_data, principals, group_members)
+                            self._collect_principal(
+                                kind, entry_data, principals, group_members, attrs
+                            )
                             finding = self._entry_finding(host, port, kind, entry_data)
                         except Exception as exc:  # noqa: BLE001
                             logger.warning(
@@ -449,9 +575,38 @@ class ADEnumEngine(BaseEngine):
                             continue
                         if finding is not None:
                             findings.append(finding)
-                # 2026-10-11：攻击路径分析（纯计算，零网络）。
+                # domain 对象的策略属性必须先拿到 —— 它是攻击路径判定的输入之一；
+                # 与配额共用**同一次** search（零新增流量）。
+                domain_facts: Optional[Dict[str, Any]] = None
+                quota: Optional[Dict[str, Any]] = None
                 try:
-                    for path in analyze_ad_attack_paths(principals, group_members):
+                    quota, domain_facts = await self._query_domain_object(
+                        conn, host, port, naming, delay, page_size, _domain_query(queries)
+                    )
+                except Exception as exc:  # noqa: BLE001 - capability, failure only degrades, not silent
+                    logger.warning(
+                        "[ADEnum] LDAP machine-account-quota/domain-policy query failed "
+                        "for %s; capability unavailable: %s", host, exc,
+                    )
+                    quota, domain_facts = None, None
+                if quota is not None:
+                    findings.append(quota)
+                # 缺属性 ⇒ 不判定，但必须留一条可查的痕迹（"没取到"≠"没问题"）。
+                try:
+                    missing = missing_attribute_report(principals, domain_facts)
+                except Exception as exc:  # noqa: BLE001 - report failure must not break scanning
+                    missing = []
+                    logger.debug(
+                        "[ADEnum] missing-attribute report failed for %s: %s", host, exc
+                    )
+                if missing:
+                    logger.debug(
+                        "[ADEnum] AD 路径判定跳过（属性缺失）：%s", "；".join(missing)
+                    )
+                try:
+                    for path in analyze_ad_attack_paths(
+                        principals, group_members, domain_facts, time.time()
+                    ):
                         findings.append(
                             self._finding(
                                 host, port, path["dn"], path["method"], path["description"],
@@ -463,23 +618,11 @@ class ADEnumEngine(BaseEngine):
                                 attack_path=path["attack_path"],
                             )
                         )
-                except Exception as exc:  # noqa: BLE001 - 分析失败只降级，不静默
+                except Exception as exc:  # noqa: BLE001 - Analysis failure only degrades, not silent
                     logger.warning(
                         "[ADEnum] attack-path analysis failed for %s; "
                         "path findings unavailable: %s", host, exc,
                     )
-                try:
-                    quota = await self._query_machine_account_quota(
-                        conn, host, port, naming, delay, page_size
-                    )
-                except Exception as exc:  # noqa: BLE001 - 附加能力，失败只降级不静默
-                    logger.warning(
-                        "[ADEnum] LDAP machine-account-quota query failed for %s; "
-                        "capability unavailable: %s", host, exc,
-                    )
-                    quota = None
-                if quota is not None:
-                    findings.append(quota)
             finally:
                 try:
                     conn.unbind()
@@ -503,9 +646,7 @@ class ADEnumEngine(BaseEngine):
             try:
                 conn.login("", "")
                 shares = conn.listShares()
-                # ⚠️ 原实现用 `_finding(host, port, ...)`（port 是 LDAP 的 389），
-                #    URL 于是变成 `ldap://host:389/host` —— 实际走的是 445/SMB。
-                #    身份与去重键都失真 ⇒ 必须报真实 scheme 与端口。
+                # Identity and deduplication key both corrupted ⇒ Must report the real scheme and port.
                 findings.append(
                     self._finding(
                         host, _SMB_PORT, host, "SMB-NULL-SESSION",
@@ -522,24 +663,19 @@ class ADEnumEngine(BaseEngine):
         return findings
 
     async def scan(self, target: str, session=None, authorities=None, **kwargs) -> List[Dict[str, Any]]:
-        # 归一：调度层给的是**扫描目标**（URL），本引擎要的是 **LDAP 端点**。
-        # 不做这一步就会拼出 `ldap://https://host/:389/` 并被自己 fail-closed 拒掉（见 _resolve_target）。
         host, port = _resolve_target(target, kwargs.get("port", _LDAP_PORT))
         allowed, reason = self._authorize(host, port, authorities)
         if not allowed:
             logger.debug("[ADEnum] not authorized for %r: %s", host, reason)
-            # 2026-10-11：未授权 = **BLOCKED**（不是 SKIPPED）。
-            # 语义差别很重要：SKIPPED = "本目标不适用该能力"；BLOCKED =
-            # "能力存在、但本次没拿到授权" ⇒ 合规报告里必须能看出后者，
-            # 否则"没扫"与"没授权"在账本里长得一模一样（本项目的头号缺陷族：
-            # 静默 + 计数与事实不符）。
+            # "Capability exists but authorization not obtained" ⇒ Must be visible in the compliance report,
+            # Otherwise, "not scanned" and "not authorized" look identical in the ledger (top defect group in this project:)
             try:
                 from vulnclaw.core.coverage import get_coverage_ledger
 
                 get_coverage_ledger(target=str(target)).record_blocked(
                     asset=str(target), engine=self.name, reason=reason
                 )
-            except Exception:  # noqa: BLE001 - 账本不可用不得影响扫描主流程
+            except Exception:  # noqa: BLE001 - Ledger unavailability must not affect the main scanning process
                 logger.debug("[ADEnum] coverage ledger unavailable", exc_info=True)
             return []
         findings = await self._ldap_findings(host, port, authorities, kwargs)

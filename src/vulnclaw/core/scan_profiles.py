@@ -46,89 +46,34 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------
-# 引擎优先级（预算裁减时"先丢谁"的唯一事实源）
 # ---------------------------------------------------------------
-#: P0：检测价值最高、几乎必开的核心引擎
 PRIORITY_P0: Tuple[str, ...] = (
     "sqli", "xss", "cmdi", "lfi", "ssrf", "ssti",
     "deserialization", "idor", "jwt", "file_upload",
-    # 2026-10-19：注入族核心引擎提级 —— nosql/open_redirect/struts2_ognl 原在 P1，
-    # fast 档（engines=P0）下被 engine_allowlist_for 白名单裁掉，hint 也救不了
-    # （hint 追加条件 _h in engine_priority 同样受白名单约束）⇒ 靶场实测
-    # /nosql /redirect /struts2/action 三端点 fast 档结构性零检出。三者均为
-    # 强证据型注入/重定向族，提入 P0。
     "nosql", "open_redirect", "struts2_ognl",
 )
-#: P1：高价值但不属于 P0 的引擎
 PRIORITY_P1: Tuple[str, ...] = (
     "xxe", "fastjson_deserialization", "log4shell", "shiro_rememberme",
-    # 2026-10-20 修（既有 bug）：这三项已在上方 PRIORITY_P0 提级登记，P1 里的旧行
-    # 是 10-19 提级时漏删的残留 ⇒ PRIORITY_P0 ∩ PRIORITY_P1 ≠ ∅，
     # tests/test_engine_priority_registration.py::TestNoDuplicateRegistration::
-    # test_priority_lists_are_disjoint 一直红；连带 _GENERIC_ENGINES 出现 3 个重复项
-    # （91 项 / 88 唯一）⇒ standard/deep/budget 三档的实际引擎集被重复计入。
-    # 删 P1 残留、保留 P0 登记：优先级语义不变（三者仍是 P0=2），档位集合去重。
+    # Delete P1 residue, retain P0 registration: priority semantics unchanged (all three are P0=2), remove duplicates from level set.
     "spring4shell", "ldap", "graphql",
     "cors", "info_leak", "api_security",
     "mass_assignment", "auth_enumeration", "idor_dual_session",
     "security_headers", "backup_file_leak", "source_code_leak",
-    # 2026-10-10：钓鱼域名仿冒判定（`engines/phishing_domain_engine.py`）。
-    # 登记进 P1 是**接线必需**，不是"顺手加一项"：
-    #   ① `phases_taskgen` 的**目标级**池同样受模式白名单约束
-    #      （`engine_allowlist_for(self)` 会裁掉 `profile.engines` 之外的全局引擎）；
-    #   ② `apply_budget` 的裁减顺序是「低优先级 → 高成本 → 名称字典序」——
-    #      未登记 = `engine_priority()==0` ⇒ **第一个被预算裁掉**。
-    # 反过来说：本行删掉 ⇒ 引擎在启用档位时零调度（测试会红，见
-    # tests/test_phishing_domain.py 的档位可见性用例）。
+    # ② The reduction order of `apply_budget` is 'low priority → high cost → name lexicographical order' —
     "phishing_domain",
-    # 2026-10-11：AD 只读枚举 + 攻击路径分析。
-    #   补登记原因与上面 `phishing_domain` **完全同型**：`engine_priority()`
-    #   未登记 = 0，而 `apply_budget` 的裁减顺序是「低优先级 → 高成本 → 名称字典序」
-    #   ⇒ 优先级 0 = **第一个被裁**。
-    #   实测当前影响为零（`ad_enum` 只被 `ad-assessment` 一个档位引用，且
-    #   `apply_budget(ad-assessment)` 得 `dropped=()` —— 只剩 1 个引擎触发
-    #   「最小可用集」保护；`estimate.requests=3` 也远低于 `budget_requests=50`）。
-    #   但它是**隐患**：档位一旦加入第二个引擎、或预算调到 < 3，
-    #   `ad_enum` 会**第一个**被裁掉 ⇒ 档位静默失去 AD 能力（形态与
-    #   「声明了但没接线」同族）。
+    # Supplement registration reasons with the above `phishing_domain`: `engine_priority()`
+    # Unregistered = 0, while the reduction order of `apply_budget` is 'low priority → high cost → name lexicographical order'.
     "ad_enum",
-    # 2026-10-11：`api` 档位里的 5 个引擎（全局体检时与 `ad_enum` **同型**漏项）。
-    #   实测 `apply_budget(api)` 当前 `dropped=0`（estimate.requests=116 远低于
-    #   budget_requests=4000）⇒ **当下不影响裁减**，但它们与 `ad_enum` 一样处于
-    #   「优先级 0 = 预算裁减的第一个目标」的位置：预算一旦收紧或档位加入
-    #   更多引擎，这 5 个会**先**被裁掉。
-    #   登记为 P1（API 安全属高价值、非通用 Web P0 范畴）。
     "api_version",
     "api_version_diff",
     "mobile_api",
     "oauth",
     "rate_limit",
-    # 2026-10-12：OT 只读探测与协议 fuzzing（GAP_CLOSURE_PLAN P2-1 / P2-3）。
-    #   补登记原因与 `ad_enum` **完全同型**：`engine_priority()` 未登记 = 0，
-    #   而 `apply_budget` 的裁减顺序是「低优先级 → 高成本 → 名称字典序」
-    #   ⇒ 优先级 0 = **第一个被裁**。
-    #   这两个引擎都只被各自的**专用单引擎档位**引用
-    #   （`ot-readonly` / `fuzz-optin`），实测 `apply_budget` 得
-    #   `dropped=()` —— 只剩 1 个引擎触发「最小可用集」保护。
-    #   但它们是**隐患**：档位一旦加入第二个引擎、或预算调到 < 1，
-    #   引擎会**第一个**被裁掉 ⇒ 档位静默失去该能力（与「声明了但没接线」同族）。
-    #   登记为 P1（既非通用 Web P0，也不是"顺手加一项"）。
-    #   ⚠️ 另注：两引擎均为**目标型**（`requires_artifact=False`），
-    #      但 `protocol_fuzz` 默认关（`FUZZ_DEFAULT_ENABLED=False`）、
-    #      `ot_probe` 要求显式 authorities ⇒ 未授权时 fail-closed 拒绝，
-    #      与 `ad_enum` 同形态。
-    # 2026-10-15：平台化补登记（50 个「零档位可见」引擎）。
-    #   病灶：登记前 registered=94 而 P0(10)+P1(28)=38 ⇒ 56 个引擎
-    #   `engine_priority()==0`，而 `_GENERIC_ENGINES`（standard/deep/budget
-    #   三档的引擎集）只有 36 个 ⇒ 这 56 个既被 `engine_allowlist_for` 从启用档位
-    #   整段裁掉，又是 `apply_budget` 裁减的第一目标 ⇒ **档位静默失去能力**。
-    #   补登记依据：探针 `_runtime_cache/verify/acc/prio_plan_probe.py` 逐个证明
-    #   这 50 个在 `phases_taskgen` 里**有真实的参数级或目标级调度路径**
-    #   （param_level 池 / global_level 池），不是「顺手加一项」。
-    #   有意不登记的 6 个：`deep_chimera`（tests/test_cost_model.py:182 钉 0）、
+    # Supplement registration reasons with `ad_enum`: `engine_priority()` unregistered = 0,
+    # The `apply_budget` trimming order is 'low priority → high cost → name lexicographical order'
     #   `graphql_introspection`/`iac_misconfig`/`mobile_static`/`re_static`/
-    #   `symbolic_logic`（全在 `_known_unscheduled`；样本型 3 个
-    #   `requires_artifact=True` 必须保持 0 且不出现在任何档位的 engines 里）。
+    # `requires_artifact=True` must remain 0 and not appear in any engines level).
     "admin_console_exposure", "backend_component_cve", "business_logic", "business_probe", "cache_poison",
     "cloud_container_exposure", "confluence_exposure", "container_platform_exposure", "container_security",
     "crlf", "csrf", "css_exfiltration", "dns_rebinding",
@@ -142,33 +87,35 @@ PRIORITY_P1: Tuple[str, ...] = (
     "stored_tracker", "subdomain_takeover", "swagger_api_doc", "tls_security",
     "verb_tampering", "view_state", "weak_credential", "web_cache_deception",
     "websocket_security", "xpath_injection",
-    # 2026-10-19：依赖清单深度解析（`engines/dependency_manifest_engine.py`）。
-    #   接线必需，与 `phishing_domain` 同型：未登记 = engine_priority()==0 = 预算裁减第一目标，
-    #   且 `engine_allowlist_for` 会把未进档位引擎集的全局引擎整段裁掉。
+    # 2026-11-16: deep_chimera is registered in ENGINE_REGISTRY and wired into
+    # the global engine list (phases_taskgen.py:3564) and cost_model, but was
+    # absent from PRIORITY_P1, so _GENERIC_ENGINES (standard/deep/budget) never
+    # contained it and engine_allowlist_for() filtered it out of every scan --
+    # a structural coverage hole ("registry=97 vs standard=88"), not a tuned skip.
+    "deep_chimera",
+    "form_post_probe",  # 2026-11-16 production POST-chain engine
+    "form_stored_xss",  # 2026-11-17 stored-XSS replay engine (ground-truth backlog)
+    # 2026-10-19: Deep parsing of dependency list (`engines/dependency_manifest_engine.py`).
     "dependency_manifest",
     "ot_probe",
     "protocol_fuzz",
+    # 2026-11-16 q3 fix-2d: cross_subdomain is registered and now wired into
+    # the global engine list (phases_taskgen.py global_engines) with an L2
+    # producer (subdomain-task path) feeding its evidence bundle; without a
+    # P1 slot _GENERIC_ENGINES (standard/deep/budget) would never contain it
+    # and engine_allowlist_for() would silently filter it out of every scan
+    # -- same structural hole as deep_chimera above.
+    "cross_subdomain",
 )
 
-#: fast 档的「检出覆盖补全集」（2026-10-20 新增，**不是把 P1 提成 P0**）。
 #:
-#: 定因依据（实测，非猜测）：把 scripts/local_lab.py 的 72 个 GT 端点按
-#: 「期望类型 → 应有引擎」映射后，对照 fast 档原本的引擎集（= PRIORITY_P0 的 13 个），
-#: **44/72（61%）个 GT 端点没有任何对应引擎 ⇒ 结构性不可能检出**，
-#: fast 档理论天花板 ≈ 28/72 = 38.9%，而 R4/R5/R6 实测只有 4.2% / 6.9% / 6.9%。
-#: 被裁掉的是整族而非零星：xxe(1) ldap(1) cors(1)
-#: js_library_cve(19 个 /static/* 组件) dependency_manifest(20 个清单文件)
+#: **44/72 (61%) GT endpoints have no corresponding engines ⇒ structurally impossible to detect**
 #: business_logic(2) business_probe(2)。
 #:
-#: 为什么**不动 PRIORITY_P0**（曾考虑过，否决）：
-#:   ① engine_priority() 同时被 apply_budget 的裁减顺序消费（P0=2 / P1=1 / 未登记=0），
-#:      把 P1 提成 P0 等于同时改掉预算裁减语义，影响 standard/deep/budget 三个档位；
-#:   ② tests/test_cost_model.py::test_priority_mapping 钉着 engine_priority('xxe') == 1，
-#:      那是既有契约，不该为一个档位的覆盖缺口去改。
-#: 因此只用「档位引擎集 = P0 + 补全集」这个**更窄**的开关：优先级语义一字不动。
+#: ① engine_priority() is consumed by the `apply_budget` trimming order (P0=2 / P1=1 / unregistered=0),
+#: that is a prior agreement, should not be changed for a level's coverage gap.
 #:
-#: 契约：本元组的每一项都必须已登记进 PRIORITY_P1（否则 engine_priority()==0 ⇒
-#: 既是预算裁减第一目标，又会被 tests/test_engine_priority_registration.py 判红）。
+#: Agreement: Each item of this tuple must be registered in PRIORITY_P1 (otherwise engine_priority()==0 ⇒
 FAST_COVERAGE_ENGINES: Tuple[str, ...] = (
     "xxe",
     "ldap",
@@ -177,8 +124,7 @@ FAST_COVERAGE_ENGINES: Tuple[str, ...] = (
     "dependency_manifest",
     "business_logic",
     "business_probe",
-    # 2026-10-30：poc_meta_lab(8791) 归因表第③层扩容（8 族 GT 端点在 fast 档结构性检不出，
-    # 全部已登记 PRIORITY_P1；扩容后 fast 仍 < P0+P1 真子集，预算/超时契约不变）。
+    # All registered in PRIORITY_P1; after expansion, fast is still < P0+P1 true subset, budget/timeout agreement unchanged).
     "el_injection",
     "xpath_injection",
     "host_header",
@@ -187,44 +133,22 @@ FAST_COVERAGE_ENGINES: Tuple[str, ...] = (
     "dotnet_deserialization",
     "rfi",
     "ssi_injection",
-    # 2026-10-30：hard_lab(8091) 归因 —— /admin/default（401+Basic）在 fast 档零检出的
-    # 根因：weak_credential 只在 PRIORITY_P1，fast 引擎集=P0+本补全集不含它 ⇒
-    # phases_taskgen :3398 的 /admin→weak_credential 无参映射被 _prof_allow 白名单
-    # 整段裁掉（:3457 条件不成立），任务零派发。引擎有真实无参 Basic 探测线
-    # （auth_credential_engines.py :95 起），补进 fast 属检出覆盖扩容，与上面 8 族同型。
-    # 2026-10-30：hard_lab(8090) 归因 —— /shiro/app、/.git/config、/actuator/env
-    # 三个 GT 端点在 fast 档零检出的根因：shiro_rememberme / source_code_leak /
-    # spring_actuator 均只在 PRIORITY_P1，fast 引擎集=P0+本补全集不含它们 ⇒
-    # phases_taskgen 参数级池与目标级池被 _prof_allow 白名单整段裁掉
-    # （扫描日志 19:56:28/19:56:29 "白名单生效…裁掉 ['shiro_rememberme',
-    # 'source_code_leak', 'spring_actuator', …]"）。三个引擎判定逻辑与靶场
-    # 响应完全匹配（shiro: rememberMe→deleteMe 回显；source_code_leak:
-    # .git/config 的 [core]/repositoryformatversion；spring_actuator:
-    # /actuator/env 的 propertySources），纯调度侧结构性漏报，补进 fast
-    # 属检出覆盖扩容，与上面 8 族同型。
     "weak_credential",
     "spring_actuator",
     "source_code_leak",
     "shiro_rememberme",
+    # 2026-11-17: POST form chain is cheap, bounded and high-yield (stored XSS
+    # + postback SQLi); both are registered in PRIORITY_P1 so the agreement
+    # invariant (each item must be in P1) still holds.
+    "form_post_probe",
+    "form_stored_xss",
 )
 
 _P0_SET = frozenset(PRIORITY_P0)
 _P1_SET = frozenset(PRIORITY_P1)
 
-# 通用档位（standard / deep / budget）的引擎集 = P0 + P1，但**排除"须显式开启"的引擎**。
 #
-# 2026-10-12：`ot_probe` / `protocol_fuzz` 登记进 PRIORITY_P1 后，被
-# `PRIORITY_P0 + PRIORITY_P1` 自动吸收进三个通用档位 ⇒ **语义错位**：
-#   * `protocol_fuzz` 默认关（`FUZZ_DEFAULT_ENABLED=False`）⇒ 每次 standard 扫描
-#     都会走一遍闸一并留下 warning + 覆盖率账本里一条 BLOCKED ⇒ 「默认关」变成
-#     「默认吵」，而能力本身一次都没跑。**默认关的能力不该被通用档位调度。**
-#   * `ot_probe` 要求显式 authorities，且探测的是 Modbus/S7/ENIP 等**工业协议端口**
-#     ⇒ 挂在通用 Web 档位上会对普通 Web 目标发起工业协议连接（额外端口 + 额外噪声）。
-# 两者都只应由各自的**专用单引擎档位**（`ot-readonly` / `fuzz-optin`）触达。
 #
-# ⚠️ 不能改为「把两者移出 PRIORITY_P1」：那样 `engine_priority()==0`，
-#    `test_engine_priority_registration.py:26-39` 会红（专用档位里确实引用了它们），
-#    且预算收紧时它们会被**第一个**裁掉。
 _OPT_IN_ENGINES = frozenset({"ot_probe", "protocol_fuzz"})
 _GENERIC_ENGINES: Tuple[str, ...] = tuple(
     e for e in (PRIORITY_P0 + PRIORITY_P1) if e not in _OPT_IN_ENGINES
@@ -242,7 +166,6 @@ def engine_priority(engine_name: str) -> int:
 
 
 # ---------------------------------------------------------------
-# 模式定义
 # ---------------------------------------------------------------
 @dataclass(frozen=True)
 class ScanProfile:
@@ -308,7 +231,7 @@ class ScanProfile:
         return [(name, self.payload_count_for(name)) for name in self.engines]
 
 
-#: 全部模式（顺序即 list_profiles 输出顺序）
+#: All profiles (order is the same as list_profiles output order)
 PROFILES: Dict[str, ScanProfile] = {
     "fast": ScanProfile(
         name="fast",
@@ -319,6 +242,11 @@ PROFILES: Dict[str, ScanProfile] = {
         engines=PRIORITY_P0 + FAST_COVERAGE_ENGINES,
         default_payload_depth=4,
         concurrency=10,
+        # ⚠️ 2026-11-18 实测：本档声明的 300s 墙钟 < 它自己的阶段预算合计（≈740s），
+        # 这是档位内部的自相矛盾 —— 加了全局硬墙钟后，300s 内实测报告 0 条（r5）。
+        # **墙钟数字不因扩容而改**（tests/test_fast_profile_coverage.py 有明文守卫），
+        # 真实取舍由 orchestrator 启动时明写告警；要召回请用 standard/deep 或调
+        # PROFILE_SCAN_TIMEOUT_S。
         scan_timeout_s=300,
         report_detail="summary",
         budget_requests=2_000,
@@ -341,7 +269,7 @@ PROFILES: Dict[str, ScanProfile] = {
         concurrency=3,
         scan_timeout_s=7_200,
         report_detail="full",
-        budget_requests=0,  # 不限
+        budget_requests=0,
     ),
     "low-noise": ScanProfile(
         name="low-noise",
@@ -449,18 +377,17 @@ PROFILES: Dict[str, ScanProfile] = {
             "⚠️ scan_timeout_s=0 / budget_requests=0 = 均不限。"
             "⚠️ get_profile('full') 会打 WARNING：仅限授权范围内使用。"
         ),
-        engines=(),  # 空元组 = 调度侧展开全部已加载引擎（勿改为显式清单）
+        engines=(),
         default_payload_depth=8,
-        concurrency=5,  # 与 standard 一致（保守并发；"不限"的是预算与墙钟，不是并发）
+        concurrency=5,
         per_request_latency_ms=DEFAULT_REQUEST_LATENCY_MS,
-        scan_timeout_s=0,  # 不限
+        scan_timeout_s=0,
         report_detail="full",
-        budget_requests=0,  # 不限
-        recon_budget_ceiling_s=None,  # 不设上界
+        budget_requests=0,
+        recon_budget_ceiling_s=None,
     ),
 }
 
-#: 报告详细度合法值（与 report_generator.compact_report 对齐）
 _VALID_DETAILS = frozenset({"full", "summary", "compact"})
 
 
@@ -509,12 +436,11 @@ def engine_allowlist_for(orchestrator: Any) -> Optional[frozenset]:
         }
         names.discard("")
         return frozenset(names) or None
-    except Exception:  # noqa: BLE001 - 白名单解析失败不得阻断调度
+    except Exception:  # noqa: BLE001 - Do not block scheduling if whitelist parsing fails
         return None
 
 
 # ---------------------------------------------------------------
-# 预算裁减
 # ---------------------------------------------------------------
 @dataclass(frozen=True)
 class BudgetResult:

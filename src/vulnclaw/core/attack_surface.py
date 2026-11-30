@@ -49,15 +49,14 @@ __all__ = [
 class PointLocation(str, Enum):
     """可控点所在位置。"""
 
-    QUERY = "query"          # URL 查询参数
-    PATH = "path"            # URL 路径段（如 /user/1001 的 1001）
-    HEADER = "header"        # 请求头
-    COOKIE = "cookie"        # Cookie 子键
-    BODY_FORM = "body_form"  # application/x-www-form-urlencoded 表单字段
-    BODY_JSON = "body_json"  # JSON body 的某个键（用 json_path 定位，支持 a.b.0.c）
+    QUERY = "query"
+    PATH = "path"
+    HEADER = "header"
+    COOKIE = "cookie"
+    BODY_FORM = "body_form"
+    BODY_JSON = "body_json"
 
 
-# 不参与注入的请求头（改了只会破坏请求本身，无安全意义）
 _SKIP_HEADERS = {
     "host", "content-length", "connection", "transfer-encoding",
     "expect", "upgrade", "te", "trailer",
@@ -69,12 +68,11 @@ class ControlledPoint:
     """一个可被攻击者控制的输入位置。"""
 
     location: PointLocation
-    name: str                       # 参数名 / header 名 / cookie 名 / JSON 键名
-    value: str = ""                 # 当前观测到的值
-    json_path: str = ""             # 仅 BODY_JSON：点分路径（支持下标，如 items.0.price）
-    path_index: int = -1            # 仅 PATH：段索引
-    # 语义提示（可选，供探针/编排做优先级排序）
-    kind: str = ""                  # 如 amount / id / generic，由识别逻辑填
+    name: str
+    value: str = ""
+    json_path: str = ""
+    path_index: int = -1
+    kind: str = ""
 
     @property
     def key(self) -> Tuple[str, str, str, int]:
@@ -96,9 +94,9 @@ class RequestSpec:
     url: str
     method: str = "GET"
     headers: Dict[str, str] = field(default_factory=dict)
-    form: Optional[Dict[str, Any]] = None   # 表单字段（application/x-www-form-urlencoded）
-    json_obj: Optional[Any] = None          # JSON body（任意结构）
-    body_raw: Optional[str] = None          # 其它原始 body（优先级低于 form/json）
+    form: Optional[Dict[str, Any]] = None
+    json_obj: Optional[Any] = None
+    body_raw: Optional[str] = None
 
     def is_json(self) -> bool:
         return self.json_obj is not None
@@ -116,7 +114,6 @@ class RequestSpec:
 
 
 # --------------------------------------------------------------------------
-# 渲染：把某个可控点替换成新值
 # --------------------------------------------------------------------------
 def render(spec: RequestSpec, point: ControlledPoint, value: str) -> RequestSpec:
     """把 point 处的值替换为 value，返回新的 RequestSpec（不修改原对象）。"""
@@ -139,8 +136,8 @@ def render(spec: RequestSpec, point: ControlledPoint, value: str) -> RequestSpec
         return replace(spec, form=form)
     if loc == PointLocation.BODY_JSON:
         try:
-            obj = _json.loads(_json.dumps(spec.json_obj))  # 深拷贝，避免污染原对象
-        except Exception:  # noqa: BLE001 - json 不可序列化时退化为浅引用
+            obj = _json.loads(_json.dumps(spec.json_obj))
+        except Exception:  # noqa: BLE001 - When JSON is not serializable, degrade to shallow reference
             obj = spec.json_obj
         set_json_path(obj, point.json_path or point.name, _coerce(value, spec.json_obj,
                                                                  point.json_path or point.name))
@@ -149,7 +146,6 @@ def render(spec: RequestSpec, point: ControlledPoint, value: str) -> RequestSpec
 
 
 # --------------------------------------------------------------------------
-# 枚举：从一个请求中找出所有可控点
 # --------------------------------------------------------------------------
 def enumerate_points(spec: RequestSpec, include_headers: bool = True) -> List[ControlledPoint]:
     """枚举 spec 中所有可控点（探针的输入来源）。"""
@@ -159,7 +155,6 @@ def enumerate_points(spec: RequestSpec, include_headers: bool = True) -> List[Co
     # 1) query
     for k, v in parse_qsl(parsed.query, keep_blank_values=True):
         out.append(ControlledPoint(PointLocation.QUERY, k, str(v)))
-    # 2) path 段（只取"看起来像值"的段：纯数字或较长标识）
     segments = [s for s in parsed.path.split("/") if s]
     for idx, seg in enumerate(segments):
         if _looks_like_value(seg):
@@ -177,7 +172,6 @@ def enumerate_points(spec: RequestSpec, include_headers: bool = True) -> List[Co
     # 4) body form
     for k, v in (spec.form or {}).items():
         out.append(ControlledPoint(PointLocation.BODY_FORM, str(k), str(v)))
-    # 5) body json（递归到叶节点）
     if spec.json_obj is not None:
         for path, val in _walk_json(spec.json_obj):
             out.append(ControlledPoint(
@@ -198,7 +192,6 @@ def spec_from_url(url: str, method: str = "GET", headers: Optional[Dict[str, str
 
 
 # --------------------------------------------------------------------------
-# JSON 路径读写（支持 a.b.0.c）
 # --------------------------------------------------------------------------
 def set_json_path(obj: Any, path: str, value: Any) -> bool:
     if obj is None or not path:
@@ -245,7 +238,6 @@ def get_json_path(obj: Any, path: str) -> Any:
 
 
 # --------------------------------------------------------------------------
-# 内部工具
 # --------------------------------------------------------------------------
 def _set_query(url: str, key: str, value: str) -> str:
     parsed = urlparse(url)
@@ -258,7 +250,6 @@ def _set_query(url: str, key: str, value: str) -> str:
 def _set_path_segment(url: str, index: int, value: str) -> str:
     parsed = urlparse(url)
     segments = [s for s in parsed.path.split("/")]
-    # 还原带空段的原样结构，只对非空段计数
     pos = -1
     for i, seg in enumerate(segments):
         if seg:
@@ -299,11 +290,10 @@ def _looks_like_value(seg: str) -> bool:
         return False
     if seg.isdigit():
         return True
-    # 长随机串 / uuid 形态
     return len(seg) >= 8 and bool(_IDISH_RE.fullmatch(seg))
 
 
-import re  # noqa: E402 - 仅被 _looks_like_value 使用，置于文件尾避免与 dataclass 抢读
+import re  # noqa: E402 - Only used by _looks_like_value, placed at the end to avoid conflict with dataclass
 
 _IDISH_RE = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -317,8 +307,7 @@ def _coerce(value: str, original_obj: Any, path: str) -> Any:
     if isinstance(cur, bool):
         return value.lower() in ("1", "true", "yes")
     if isinstance(cur, (int, float)) and not isinstance(cur, bool):
-        # 数字字段保持数字类型：0.01 写入 int 字段时降级为 float，
-        # 避免"期望 number 却收到 string"导致服务端直接报错而漏判。
+        # Avoids direct server error and missed judgment due to 'expected number but received string'
         try:
             f = float(value)
             if isinstance(cur, int) and f.is_integer():

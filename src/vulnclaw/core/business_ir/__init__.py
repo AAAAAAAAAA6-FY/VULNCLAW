@@ -65,7 +65,7 @@ def business_ir_enabled() -> bool:
         from vulnclaw.core.settings import settings
 
         return bool(settings.business_ir_enabled)
-    except Exception:  # noqa: BLE001 - 配置读取失败按开启（后续步骤各自 fail-closed）
+    except Exception:  # noqa: BLE001 - Configuration read failure is treated as enabled (subsequent steps handle fail-closed individually)
         return True
 
 
@@ -110,7 +110,7 @@ async def build_business_ir(brief: Optional[Dict[str, Any]] = None,
             if path:
                 logger.debug(f"🧩 [IR] 已落盘 {path}")
         return clean
-    except Exception as exc:  # noqa: BLE001 - IR 构建失败必须无副作用地退化
+    except Exception as exc:  # noqa: BLE001 - IR construction failure must degrade without side effects
         logger.warning(f"🧩 [IR] 构建异常（fail-closed）: {exc}")
         return {}
 

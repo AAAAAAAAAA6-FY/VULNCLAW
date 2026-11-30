@@ -4,7 +4,7 @@
 # This file is part of VULNCLAW / pentest_platform.
 # Licensed under GNU Affero General Public License v3.0 or later.
 
-"""统一 CLI 入口 - VULNCLAW v103
+"""统一 CLI 入口。
 
 子命令：vulnclaw scan / code / health / bandit-report / bandit-train / archive / flywheel
 兼容：不带子命令时按旧 scan.py 参数风格转发（python scan.py --health 等）。
@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 
-import vulnclaw.bootstrap  # noqa: F401  环境固化
-from vulnclaw.paths import PROJECT_ROOT  # noqa: F401  确保路径锚定加载
+import vulnclaw.bootstrap  # noqa: F401 Environment solidification
+from vulnclaw.paths import PROJECT_ROOT  # noqa: F401 Ensure path anchoring for loading
 
 
 def _profile_help_text() -> str:
@@ -36,6 +37,9 @@ def _profile_help_text() -> str:
         f"扫描预算模式（{'/'.join(PROFILES)}）：收窄引擎集合与 payload 深度、"
         "设定并发/超时/报告详细度；空=不启用（保持默认全量行为）。"
         "⚠️ 此处不接受 safe（SCAN_PROFILE 轴的档位，不是本flag 的合法值）。"
+        "⚠️ 档位声明的墙钟会被 env 覆盖：PROFILE_SCAN_TIMEOUT_S>档位值即按 env 走，"
+        "SCAN_COMPLETENESS_MODE=1 且 SCAN_DRAIN_HARD_CAP_S=0 时攻击阶段 drain 到空、"
+        "不设丢弃式截止（2026-11-18 实测 fast 档 300s→2256s，启动时会打「档位墙钟」告警）。"
     )
 
 
@@ -72,7 +76,7 @@ def _write_client_config(client: str, config: dict) -> int:
         print(f"# 已备份原配置: {backup}")
         try:
             merged = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             print("# 原配置无法解析为 JSON，将写入全新配置（原文件已备份）")
             merged = {}
 
@@ -81,12 +85,11 @@ def _write_client_config(client: str, config: dict) -> int:
     merged["mcpServers"] = servers
     path.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 收紧权限：配置里可能含明文 token，POSIX 下只允许本人读写
     if os.name != "nt":
         try:
             os.chmod(path, 0o600)
             print("# 已收紧文件权限: 600（仅本人可读写）")
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             pass
 
     print(f"# 已写入: {path}")
@@ -124,7 +127,7 @@ def _run_mcp(args) -> int:
                 from pathlib import Path
 
                 token = Path(args.token_file).read_text(encoding="utf-8").strip()
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 print(f"读取 token 文件失败: {exc}")
                 return 1
 
@@ -177,7 +180,6 @@ def _run_mcp(args) -> int:
             print(f"生成配置失败: {exc}")
             return 1
 
-        # 打印时脱敏：http 模式携带真实 token 时不把它打到屏幕或重定向日志里
         printed = json.loads(json.dumps(config))
         printed_entry = printed.get("mcpServers", {}).get("vulnclaw", {})
         auth_value = (printed_entry.get("headers") or {}).get("Authorization", "")
@@ -192,7 +194,7 @@ def _run_mcp(args) -> int:
         if getattr(args, "token", None):
             print("# ⚠️ 该配置含明文 token：别把配置文件提交进 Git，也别贴到聊天/工单里。")
         if getattr(args, "write", False):
-            # 写入用原始 config（含真实 token），否则客户端连不上
+            # Write with the original config (including real token), otherwise the client cannot connect
             return _write_client_config(args.client, config)
         print("# （仅打印）加 --write 可自动写入：会先备份为 .bak，再合并进已有配置。")
         return 0
@@ -209,13 +211,7 @@ def _run_tools(args) -> int:
     gov = get_governance()
     action = getattr(args, "tools_command", "status")
     if action == "evidence":
-        # P3-④ 证据 Merkle 的**独立核验入口**（2026-10-15 接线）：
-        # 此前 `verify_evidence_chain` 零生产调用方，报告顶层的 evidence_root
-        # 只能生成、无人能独立核验 ⇒ 一个可随便改却没人验的完整性字段审计价值≈0。
         #
-        # ⚠️ 判据**只认报告顶层 `evidence_root`**：finding 级同名键
-        # `evidence_chain`（phases_report.py:268 产出的字符串列表）是同名不同物，
-        # 绝不能当判据 —— verify_evidence_chain 内部已按此实现（evidence_merkle.py:119）。
         from pathlib import Path
 
         from vulnclaw.core.evidence_merkle import verify_evidence_chain
@@ -227,11 +223,11 @@ def _run_tools(args) -> int:
             return 2
         try:
             _loaded = json.loads(_p.read_text(encoding="utf-8"))
-        except Exception as exc:  # noqa: BLE001 - 坏输入必须干净 rc=2，不容忍裸 traceback
+        except Exception as exc:  # noqa: BLE001 - Bad input must be clean, rc=2, no tolerance for raw traceback
             print(json.dumps({"ok": False, "reason": f"报告解析失败: {exc}"},
                              ensure_ascii=False, indent=2))
             return 2
-        # 非 dict 顶层（数组/标量）不得让 (report or {}).get(...) 抛 AttributeError
+        # Non-dict top-level (array/scalar) must not allow (report or {}).get(...) to raise AttributeError
         _rep = _loaded if isinstance(_loaded, dict) else {}
         _chain = _rep.get("evidence_chain")
         _chain = _chain if isinstance(_chain, dict) else {}
@@ -264,11 +260,6 @@ def _run_tools(args) -> int:
 
 
 # ============================================================
-# 签名授权书（外部评审缺口 ④，2026-10-16）
-#   `授权` 此前只有**提示词层声明**（ai/core.py:726 / ai/prompt_registry.py:1785
-#   的「已获得目标属主书面授权」）—— 那是给模型看的文案，不是可校验的凭据。
-#   本节把它接到**真实执行点**：`vulnclaw authz verify|sign` 与扫描前置闸门。
-#   验签实现全在 core/authz_doc.py（HMAC-SHA256，密钥 env AUTHZ_HMAC_KEY）。
 # ============================================================
 
 
@@ -299,6 +290,27 @@ def _extract_target(argv: list) -> str:
     return ""
 
 
+
+# RFC6265 token=value pairs; a natural-language instruction always contains bare
+# spaces, which this pattern forbids -- that is the whole discriminator.
+_COOKIE_PAIR = r"[!#$%&'*+\-.^_\`|~0-9A-Za-z]+=[^;\s]*"
+_COOKIE_RE = re.compile(r"^\s*%s(\s*;\s*%s)*\s*$" % (_COOKIE_PAIR, _COOKIE_PAIR))
+
+
+def _classify_auth(raw: str, forced: str = "auto"):
+    """'file' | 'cookie' | 'instruction' for the one-stop --auth flag."""
+    s = (raw or "").strip()
+    kind = (forced or "auto").lower()
+    if kind == "auto":
+        if s.startswith("@") and len(s) > 1:
+            kind = "file"
+        elif _COOKIE_RE.match(s):
+            kind = "cookie"
+        else:
+            kind = "instruction"
+    return kind, (s[1:] if kind == "file" else s)
+
+
 def _authz_scan_gate(target: str) -> None:
     """**扫描开始前**的授权闸门（fail-closed）。`settings.authz_require` 为假 ⇒ 立即返回。
 
@@ -312,12 +324,12 @@ def _authz_scan_gate(target: str) -> None:
     """
     try:
         from vulnclaw.config.settings import settings as _st
-    except Exception as exc:  # noqa: BLE001 - 读不到配置 ⇒ fail-closed（不能假设"不需要授权"）
+    except Exception as exc:  # noqa: BLE001 - Unreadable configuration ⇒ fail-closed (do not assume 'no authorization');
         print("❌ [授权闸门] 无法读取配置（AUTHZ_REQUIRE 状态未知）⇒ 拒绝执行: %s" % exc,
               file=sys.stderr)
         sys.exit(2)
     if not bool(_st.authz_require):
-        return  # 默认关：零行为变化
+        return
     from vulnclaw.core import authz_doc as _ad
 
     doc_file = str(_st.authz_doc_file or "").strip()
@@ -343,8 +355,6 @@ def _authz_scan_gate(target: str) -> None:
         sys.exit(2)
     cur_scope = str(_st.allowed_scope or "").strip()
     if not cur_scope:
-        # 授权书即本次扫描的范围来源：写入 allowed_scope，让既有的 E5 出站白名单
-        # （http_client.url_in_scope / _scope_guard）按**同一份**范围执法。
         _st.allowed_scope = ",".join(entries)
         print("ℹ️  [授权闸门] 本次扫描范围来自授权书（ALLOWED_SCOPE 未配置，已按授权书 targets 生效）: "
               "%s" % ", ".join(entries))
@@ -432,13 +442,9 @@ def _run_interop(args) -> int:
         if not os.path.isfile(path):
             print("输入文件不存在: {}".format(path), file=sys.stderr)
             sys.exit(2)
-        # 2026-10-04：解码/读取异常必须在这里收口。原实现的 `open+read` 裸奔，
-        # 而调用点的 `except ValueError` **只包住下游的 import_any**、`_read` 在它
-        # **上面** ⇒ UnicodeDecodeError（ValueError 子类）整条逃出 main() ⇒
-        # rc=1 + 裸 traceback，与"文件不存在"的干净 rc=2 契约不一致（实测复现）。
-        # 这不是理论问题：interop 的立意就是导入外部产物，而**中文locale 的Windows
-        # 上外部扫描器导出的 XML 正是 GBK** —— 最典型的输入恰好命中这条路径。
-        # 三种输入错误统一为 rc=2 + 单行中文 stderr；契约见
+        # 2026-10-04: Decode/Read exceptions must be handled here. The original implementation of `open+read` was bare
+        # rc=1 + raw traceback, inconsistent with clean rc=2 for "file not found" (practically reproducible).
+        # Three types of input errors are unified to rc=2 + single-line Chinese stderr; see the contract
         # tests/test_output_persist_guards.py::test_interop_non_utf8_contract。
         try:
             with open(path, "r", encoding="utf-8") as _fh:
@@ -458,10 +464,6 @@ def _run_interop(args) -> int:
         return 0
 
     if action == "import":
-        # 2026-10-04：删掉原先包裹 `_read` 的 `try: ... except SystemExit: raise`。
-        # 那是**惰性反模式**：`_read` 自己 `sys.exit(2)`，这里原样重抛，与"根本不
-        # catch"行为零差异（两侧都得到 SystemExit(code=2)，已实测）⇒ 零语义，
-        # 却在阅读时制造"这里显式处理过 SystemExit、有 fail-fast 保护"的错觉。
         text = _read(args.file)
         try:
             res = _iop.import_any(text, args.fmt)
@@ -521,7 +523,6 @@ def _run_disclosure(args) -> int:
             return None
 
     def _write_json(path: str, obj) -> None:
-        # 先写 .tmp 再 os.replace：凭证文件被读到半截会让人误判成「篡改」
         tmp = path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as _fh:
@@ -578,8 +579,7 @@ def _run_disclosure(args) -> int:
             return 0
         policy = retention_policy()
         if args.inventory:
-            # stdout 只承载**一份**机器可读载荷（管道消费约定），所以盘点结果
-            # 合并进同一份 JSON，而不是连续打两个 JSON 文档。
+            # stdout carries only one machine-readable payload (pipeline consumption agreement), so the inventory result
             policy["inventory"] = runtime_inventory()
         _emit(policy)
         return 0
@@ -637,8 +637,6 @@ def _run_ledger(args) -> int:
 
         ok, reason = verify_ledger(path)
         st = ledger_stats(path)
-        # exists 只看当前段；「当前段缺失但前代还在」是刚轮转或被删的异常，
-        # 交给 verify_ledger 的链锚判定（首行 prev 对不上锚）去解释，这里不重复。
         never_written = (not st.get("exists")) and not st.get("generations")
         payload = {
             "ok": bool(ok),
@@ -777,8 +775,7 @@ def _run_rank(args) -> int:
             max_items=max_items,
         ))
 
-        # 顺序信息只在**这一份输出**里；调用方拿它做人工对比，
-        # 生产报告仍由 normalize_vulns 的确定性排序生成。
+        # sequence information is only in this output; the caller uses it for manual comparison
         order = []
         for item in result.ranked:
             from vulnclaw.core.llm_finding_ranker import finding_id_of
@@ -869,19 +866,25 @@ def _run_rank(args) -> int:
 def main(argv: list[str] | None = None) -> None:
     argv = list(sys.argv[1:] if argv is None else argv)
 
-    # 无参数 / -h / --help：显示子命令帮助（直接走子命令 parser，不转发）
     if not argv or argv[0] in ("-h", "--help"):
         argv = ["--help"]
     elif argv[0] == "resume":
-        # P1-3: python scan.py resume --scan-id xxx -> 转发为 --resume --scan-id xxx
         _run_scan_main(["--resume", *argv[1:]])
         return
     elif argv[0] not in ("scan", "code", "health", "mcp", "setup", "verify", "tools", "bandit-report", "bandit-train", "archive", "flywheel", "baseline", "interop", "autofix", "authz", "disclosure", "ledger", "rank"):
-        # 兼容模式：非子命令 -> 旧 scan.py 风格直接转发（保留全量旧参数行为）
-        # 2026-10-16（外部评审缺口 ④）：旧风格同样是**发起扫描**的入口，授权闸门
-        # 不能只在子命令路径上生效（否则一条 python scan.py -t X 就绕过去了）。
-        # 仅在 argv 看起来是扫描时才过闸；AUTHZ_REQUIRE 默认关 ⇒ 闸门立即返回，
-        # 不读文件、不 import ⇒ 零行为变化。
+        # Compatibility mode: non-subcommand -> directly forward old scan.py style (retains all old parameter behaviors)
+        # Cannot only take effect on subcommand path (otherwise one python scan.py -t X bypasses it).
+        # The compat entry bypasses the parser, so `--mode` must be translated here
+        # or `python scan.py -t X --mode dag` silently means "default" (review F10).
+        if "--mode" in argv:
+            _i = argv.index("--mode")
+            _val = argv[_i + 1] if _i + 1 < len(argv) else ""
+            del argv[_i:_i + 2]
+            if _val == "dag" and "--dag" not in argv:
+                argv.append("--dag")
+            elif _val not in ("dag", "default", ""):
+                print(f"❌ --mode 只接受 default/dag，收到 {_val!r}", file=sys.stderr)
+                sys.exit(2)
         if _looks_like_scan(argv):
             _authz_scan_gate(_extract_target(argv))
         _run_scan_main(argv)
@@ -889,7 +892,7 @@ def main(argv: list[str] | None = None) -> None:
 
     parser = argparse.ArgumentParser(
         prog="vulnclaw",
-        description="VULNCLAW - AI 驱动的渗透测试平台 v103\n\n支持扫描、代码审计、健康检查、安装四大子命令。",
+        description="VULNCLAW - AI 驱动的渗透测试平台\n\n支持扫描、代码审计、健康检查、安装四大子命令。",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="使用示例:\n  python scan.py setup --download-thirdparty   # 首次使用先跑这个（下载 nuclei/ffuf/...）\n  python scan.py scan -t https://example.com\n  python scan.py code --repo ./myproject\n  python scan.py health",
     )
@@ -903,8 +906,6 @@ def main(argv: list[str] | None = None) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     scan_parser.add_argument("-t", "--target", required=True, help="目标 URL（必填）")
-    # 2026-10-09：样本型引擎（re_static / mobile_static）的输入。可重复指定。
-    # 离线静态分析（PE/ELF/APK/DEX），不发网络请求；在本轮扫描内执行，故仍要求 -t。
     scan_parser.add_argument(
         "--artifact",
         action="append",
@@ -927,23 +928,26 @@ def main(argv: list[str] | None = None) -> None:
     scan_parser.add_argument(
         "--profile",
         default="",
-        # ⚠️ 2026-10-07：档位列表改为**从 PROFILES 派生**，不再手写。
-        #   此前两处help 文本各自手写 ⇒ 都漏了 `budget`，
-        #   即"声明≠实际"家族的又一例：用户按 --help 拼档位名会直接撞 ValueError。
-        #   派生后新增档位自动出现在 --help，杜绝再次漂移。
-        #   ⚠️ 别与 `SCAN_PROFILE`（strong/safe/aggressive，见 settings._apply_profile）
-        #     混淆—— 那是**另一条轴**，且 `safe` 不是本flag 的合法值。
         help=_profile_help_text(),
     )
     scan_parser.add_argument(
         "--adaptive",
-        action="store_true",
-        help="启用自适应并发（按目标 RTT/错误率动态调节；默认关闭）。",
+        dest="adaptive",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="启用自适应并发（**默认已开启**；--no-adaptive 关闭）。",
     )
     scan_parser.add_argument(
         "--dag",
+        dest="dag",
         action="store_true",
-        help="启用 DAG 调度模式：侦察→攻击→验证→利用→报告，多 Agent 并行执行。",
+        help=argparse.SUPPRESS,
+    )
+    scan_parser.add_argument(
+        "--mode",
+        choices=["default", "dag"],
+        default="default",
+        help="运行模式：default=常规编排；dag=侦察→攻击→验证→利用→报告（等价于旧 --dag）。",
     )
     scan_parser.add_argument(
         "--agents",
@@ -952,9 +956,11 @@ def main(argv: list[str] | None = None) -> None:
         help="DAG 模式下的并行 Agent 数量，默认 3。建议 3~10。",
     )
     scan_parser.add_argument(
-        "--deep",
+        "--deep", "--deep-recon",
+        dest="deep",
         action="store_true",
-        help="启用深度侦察：子域名/存活/JS/端口/目录全量收集，耗时较长但覆盖更全面。",
+        help="启用**深度侦察**（子域名/存活/JS/端口/目录全量收集，耗时但覆盖更全）。"
+             "注意：这是侦察深度，不是深挖层（深挖层由 DEEP_DIVE_* 环境变量控制）。",
     )
     scan_parser.add_argument(
         "--agent-coordinator",
@@ -979,10 +985,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     scan_parser.add_argument(
         "--handoff",
+        dest="handoff",
         action="store_true",
-        help="[当前未接线·留档兼容] 移交包（handoff）导出开关。移交包由 ai/v100/handoff.py 的 "
-             "write_handoff() 产出，但该函数全仓零调用点 ⇒ 传本参数不触发任何导出（默认行为亦不导出）。"
-             "真正开关是 settings.handoff_enabled（HANDOFF_ENABLED，默认 true），需先接线 write_handoff 才生效。",
+        # Still accepted for old scripts, but never silently ignored: the scan
+        # branch prints a warning to stderr (review F4). Downstream has no such flag.
+        help=argparse.SUPPRESS,
     )
     scan_parser.add_argument(
         "--replay",
@@ -1019,10 +1026,11 @@ def main(argv: list[str] | None = None) -> None:
         help="启用 HTTP/2 多路复用（需目标支持，默认关闭）。可减少连接开销。",
     )
     scan_parser.add_argument(
-        "--report-detail",
+        "--report-detail", "--report",
+        dest="report_detail",
         choices=["full", "summary", "compact"],
         default="full",
-        help="HTML 报告详细度：full、summary 或 compact（默认 full）。",
+        help="HTML 报告详细度：full / summary / compact（默认 full；--report 是同一参数的短名）。",
     )
     scan_parser.add_argument(
         "--report-max-findings",
@@ -1047,7 +1055,18 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="扫描前强制重新下载所有第三方工具（对齐版本），含 nuclei 模板更新。",
     )
-    # SP27: 指令层（对标 Strix --instruction：凭据直写，自动登录）
+    scan_parser.add_argument(
+        "--auth",
+        help="认证态一站式参数：@文件=指令文件；**严格 Cookie 串**（k=v; k=v）=Cookie；其余=内联指令。"
+             "与旧的 --cookie / --instruction / --instruction-file 等价（同时给会报错）。"
+             "拿不准时用 --auth-kind 显式指定。",
+    )
+    scan_parser.add_argument(
+        "--auth-kind",
+        choices=["auto", "file", "cookie", "instruction"],
+        default="auto",
+        help="--auth 的判定方式（默认 auto）。指令里带 '=' 又不想被当 Cookie 时用 instruction。",
+    )
     _ins_group = scan_parser.add_mutually_exclusive_group()
     _ins_group.add_argument(
         "--instruction",
@@ -1367,7 +1386,7 @@ def main(argv: list[str] | None = None) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     interop_sub = interop_parser.add_subparsers(dest="interop_command", required=True)
-    iop_formats = interop_sub.add_parser("formats", help="打印支持矩阵（import/export 能力）")  # noqa: F841 - 赋值用于触发副作用或保留调试线索
+    iop_formats = interop_sub.add_parser("formats", help="打印支持矩阵（import/export 能力）")  # noqa: F841 - Assignment is used to trigger side effects or retain debugging clues
     iop_import = interop_sub.add_parser("import", help="把外部格式导入为统一 JSONL 或链式导出")
     iop_import.add_argument("fmt", help="输入格式（nuclei_jsonl/jsonl/vulnclaw_json/zap_json/sarif/csv/raw_http）")
     iop_import.add_argument("file", help="输入文件路径（- 表 stdin）")
@@ -1412,9 +1431,7 @@ def main(argv: list[str] | None = None) -> None:
     _authz_sign.add_argument("--out", default="", help="把授权书写入该路径（缺省只打印到 stdout）")
 
 
-    # 2026-10-18（APTS TP 域落地）：disclosure —— 披露/保留/主权/情报质量四类自证入口。
-    # 每个动作只读配置与运行时目录，输出 JSON 供评审归档；变更类动作（--attest /
-    # --compact）另给凭证落盘入口，使「披露过」本身可核验，而不只停留在文档声明。
+    # 2026-10-18 (APTS TP domain landing): disclosure - four self-certification entries for disclosure/retention/sovereignty/intelligence quality.
     disclosure_parser = subparsers.add_parser(
         "disclosure",
         help="披露与保留自证：基座模型披露 / 数据保留策略 / 出网与主权 / 情报质量",
@@ -1491,9 +1508,6 @@ def main(argv: list[str] | None = None) -> None:
         "--strict", action="store_true", help="不合格时 rc=1（缺省只报告不阻断）",
     )
 
-    # 2026-10-20：ledger —— 策略判定台账的「验」入口。写口已有 4 处（danger_guard /
-    # http_client ×3 / mcp_server），验口此前只出现在测试里 ⇒ 台账只写不验，
-    # 一个可随便改却没人验的 hash 链审计价值≈0。默认动作即 verify。
     ledger_parser = subparsers.add_parser(
         "ledger",
         help="策略判定台账：verify（默认，验 hash 链）/ show（读最近判定）/ stats（概况）",
@@ -1514,7 +1528,6 @@ def main(argv: list[str] | None = None) -> None:
                "  vulnclaw ledger verify --path ./_runtime_cache/audit/policy_ledger.jsonl",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    # 不设 required=True：裸 `scan.py ledger` 等价于 verify，与 getattr 默认动作一致。
     ledger_sub = ledger_parser.add_subparsers(dest="ledger_command")
 
     _led_verify = ledger_sub.add_parser(
@@ -1541,10 +1554,7 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     # ------------------------------------------------------------------
-    # rank —— LLM 影子排序（T9）的**唯一可达入口**
-    # 2026-11-03：模块与 29 个测试早就有了，但全仓零个生产调用点、零个 CLI 参数，
-    # 等于「声明了但永远跑不到」（治理计划 §8 已知失败史同型）。本子命令负责接线。
-    # 铁律：只做 shadow，生产排序（report_generator.normalize_vulns）一行不改。
+    # It is equivalent to "declared but never reached" (governance plan §8 known failure history type). This subcommand is responsible for connection.
     # ------------------------------------------------------------------
     rank_parser = subparsers.add_parser(
         "rank",
@@ -1564,7 +1574,6 @@ def main(argv: list[str] | None = None) -> None:
                "  vulnclaw rank evaluate --ranked shadow.json --relevance labels.json --k 10",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    # 不设 required=True：裸 `scan.py rank` 等价于 shadow，与 getattr 默认动作一致。
     rank_sub = rank_parser.add_subparsers(dest="rank_command")
 
     _rank_shadow = rank_sub.add_parser("shadow", help="生成影子排序建议（默认动作）")
@@ -1589,9 +1598,7 @@ def main(argv: list[str] | None = None) -> None:
 
 
     if args.command == "scan":
-        # 2026-10-16（外部评审缺口 ④）：**扫描开始前**的授权闸门。
-        # AUTHZ_REQUIRE 为假（默认）⇒ 立即返回，不读文件、不 import ⇒ 零行为变化；
-        # 为真 ⇒ 缺授权书 / 验签失败 / 目标越界一律 sys.exit(2)（fail-closed）。
+        # True ⇒ sys.exit(2) (fail-closed) for unauthorized certificate / signature failure / target boundary violation.
         _authz_scan_gate(str(getattr(args, "target", "") or ""))
         fwd = ["-t", args.target,
                "--initial-qps", str(args.initial_qps),
@@ -1602,8 +1609,23 @@ def main(argv: list[str] | None = None) -> None:
             fwd += ["--profile", args.profile]
         if getattr(args, "adaptive", False):
             fwd += ["--adaptive"]
-        if args.dag:
+        # --mode dag is the documented spelling; --dag kept as a hidden alias.
+        _mode = str(getattr(args, "mode", "default") or "default")
+        if bool(args.dag) and _mode == "default":
+            # Two spellings, opposite meanings: silently picking dag hides a typo
+            # (review F8). Make the user say which one they meant.
+            print("❌ --dag 与 --mode default 冲突：要 dag 就写 --mode dag（或只写 --dag），"
+                  "要常规编排就删掉 --dag", file=sys.stderr)
+            sys.exit(2)
+        if getattr(args, "handoff", False):
+            print("⚠️ --handoff 当前未接线（write_handoff 全仓零调用点），本参数不会触发导出；"
+                  "真正开关是 HANDOFF_ENABLED", file=sys.stderr)
+        _dag = bool(args.dag) or _mode == "dag"
+        if _dag:
             fwd += ["--dag", "--agents", str(args.agents)]
+        elif int(getattr(args, "agents", 3) or 3) != 3:
+            # --agents without dag mode would be silently dropped (review F5).
+            print("⚠️ --agents 仅在 dag 模式生效；当前 mode=default，已忽略", file=sys.stderr)
         if args.deep:
             fwd += ["--deep"]
         if getattr(args, "agent_coordinator", False):
@@ -1616,8 +1638,7 @@ def main(argv: list[str] | None = None) -> None:
             fwd += ["--diff"]
         if getattr(args, "cookie", None):
             fwd += ["--cookie", args.cookie]
-        # 2026-09-29：`--replay` 必须显式转发 —— 这里是**白名单**拼参，
-        # 不写进 fwd 就等于静默丢弃（此前 `--replay` 正是因此完全失效）。
+        # 2026-09-29: `--replay` must be explicitly forwarded - this is a **whitelist** parameter composition here,
         if getattr(args, "replay", ""):
             fwd += ["--replay", args.replay]
         if getattr(args, "no_proxy", False):
@@ -1635,7 +1656,29 @@ def main(argv: list[str] | None = None) -> None:
             "--report-max-findings", str(args.report_max_findings),
             "--report-max-evidence", str(args.report_max_evidence),
         ]
-        # SP27: 指令层转发（内联文本或指令文件，二选一）
+        # One-stop auth flag. Classification is strict on purpose: a login
+        # instruction routinely contains "=" (email=admin@x.com), and treating any
+        # "=" as a cookie silently downgraded a real instruction (review F2).
+        _auth = str(getattr(args, "auth", "") or "").strip()
+        if _auth and any(x is not None for x in (args.instruction, args.instruction_file,
+                                                 getattr(args, "cookie", None))):
+            # Truthiness would let --instruction "" slip through (review F3).
+            print("❌ --auth 不能与 --cookie / --instruction / --instruction-file 同时使用（选一种写法）",
+                  file=sys.stderr)
+            sys.exit(2)
+        if _auth:
+            _kind, _val = _classify_auth(_auth, str(getattr(args, "auth_kind", "auto") or "auto"))
+            if _kind == "file":
+                if not os.path.isfile(_val):
+                    print(f"❌ 指令文件不存在或不是文件: {_val}"
+                          f"（若这是内联指令，请用 --auth-kind instruction 或改传 --instruction）",
+                          file=sys.stderr)
+                    sys.exit(2)
+                fwd += ["--instruction-file", _val]
+            elif _kind == "cookie":
+                fwd += ["--cookie", _val]
+            else:
+                fwd += ["--instruction", _val]
         if args.instruction:
             fwd += ["--instruction", args.instruction]
         if args.instruction_file:
@@ -1643,13 +1686,12 @@ def main(argv: list[str] | None = None) -> None:
                 print(f"❌ 指令文件不存在: {args.instruction_file}")
                 sys.exit(2)
             fwd += ["--instruction-file", args.instruction_file]
-        # 扫描前自动下载工具（按需 / 强制）
         if getattr(args, "download_thirdparty", False) or getattr(args, "force_download_thirdparty", False):
             from vulnclaw.core.utils import download_thirdparty_tools
             only_missing = not getattr(args, "force_download_thirdparty", False)
             ok, fail = download_thirdparty_tools(only_missing=only_missing, update_nuclei_templates=True)
             if fail > 0 and not only_missing:
-                # 强制模式下仍有失败，阻断扫描
+                # Failure still occurs in forced mode, blocking the scan
                 print(f"❌ 强制下载仍有 {fail} 项失败，终止扫描。可单独重试  python scan.py setup --download-thirdparty --force")
                 sys.exit(2)
         _run_scan_main(fwd)
@@ -1702,10 +1744,10 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "tools":
         sys.exit(_run_tools(args))
     elif args.command == "bandit-report":
-        from vulnclaw.ai.v100 import bandit_report
+        from vulnclaw.ai.orchestration import bandit_report
         sys.exit(bandit_report.main(["--feed", args.feed, "--out", args.out]) or 0)
     elif args.command == "bandit-train":
-        from vulnclaw.ai.v100 import bandit_train
+        from vulnclaw.ai.orchestration import bandit_train
         sys.exit(bandit_train.main(["--feed", args.feed, "--out", args.out]) or 0)
     elif args.command == "archive":
         import json
@@ -1722,7 +1764,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "flywheel":
         import json
 
-        from vulnclaw.ai.v100.bandit_flywheel import run_flywheel
+        from vulnclaw.ai.orchestration.bandit_flywheel import run_flywheel
         res = run_flywheel(args.feed, args.out, min_new_samples=args.min_samples)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         sys.exit(0 if res.get("ran") else 1)
@@ -1769,5 +1811,4 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "ledger":
         sys.exit(_run_ledger(args))
     elif args.command == "rank":
-        # T9 影子排序：唯一的可达入口（此前模块零生产调用点，见 _run_rank docstring）
         sys.exit(_run_rank(args))

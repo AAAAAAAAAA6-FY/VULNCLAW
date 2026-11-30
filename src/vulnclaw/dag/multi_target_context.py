@@ -30,13 +30,11 @@ class MultiTargetContext(DAGContext):
     """
 
     def __init__(self, redis_url: Optional[str] = None, prefix: str = ""):
-        # 修复（2026-09-24）：原为 getattr(settings, "REDIS_URL", None)——pydantic 字段
-        # 是小写 redis_url，大写读取恒 None ⇒ 配了 REDIS_URL 也永远静默降级内存。
-        # 空串=未配置 → None → 内存模式（与 docstring 契约一致）。
+        # Empty string = not configured → None → memory mode (consistent with docstring contract).
         self._redis_url = redis_url or str(settings.redis_url or "").strip() or None
         self._prefix = prefix
         self._redis = None
-        self._memory: Dict[str, Any] = {}  # 降级内存存储
+        self._memory: Dict[str, Any] = {}
         self._lock = asyncio.Lock()
 
         if self._redis_url:
@@ -53,7 +51,7 @@ class MultiTargetContext(DAGContext):
         except ImportError:
             logger.warning("⚠️ redis 库未安装，MultiTargetContext 降级为内存模式")
             self._redis = None
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"⚠️ Redis 连接失败({exc})，降级为内存模式")
             self._redis = None
 
@@ -76,7 +74,6 @@ class MultiTargetContext(DAGContext):
             from vulnclaw.core.safe_pickle import safe_pickle_loads
             return safe_pickle_loads(raw)
 
-    # --- DAGContext 接口实现 ---
 
     async def set(self, key: str, value: Any) -> None:
         full_key = self._full_key(key)

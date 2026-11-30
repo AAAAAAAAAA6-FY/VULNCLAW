@@ -32,8 +32,7 @@ from vulnclaw.core.cvss import cvss_v31_base
 from vulnclaw.core.logger import logger
 from vulnclaw.engines.invariant_diff_engine import InvariantDiffEngine
 
-# ---------------------------------------------------------------- 语义资源
-# 功能语义 → 四类机器可裁决不变量（中英 hint 与 B2 kind_map 同源）
+# Functional semantics → Four types of machines can judge invariants (English hint and B2 kind_map are of the same origin)
 _INVARIANT_TEMPLATES: dict[str, dict] = {
     "binding": {
         "expect": "仅凭据属主可完成该操作，篡改身份参数不得成功",
@@ -57,9 +56,7 @@ _INVARIANT_TEMPLATES: dict[str, dict] = {
     },
 }
 
-# 领域模板：领域 → 典型功能语义（LLM 降级、待选领域枚举与剧本元信息使用）
-# 约定：每个领域尽量同时覆盖四类不变量（口令重置/激活=binding、金额=amount、
-# 兑换码/券/权益=once、状态流转=state），确保 LLM 命中任一候选项都有差分剧本可落。
+# Agreement: Try to cover four types of invariants simultaneously in each domain (password reset/activation = binding, amount = amount,)
 DOMAIN_TEMPLATES: dict[str, dict[str, list[str]]] = {
     "电商/交易": {"features": ["口令重置", "余额充值", "转账/提现", "优惠券领取", "支付/订单结账", "退款申请"]},
     "金融/支付": {"features": ["口令重置", "充值", "提现", "转账", "支付结算", "借贷/还款"]},
@@ -80,11 +77,10 @@ def _domain_names() -> str:
     """待选领域枚举（供 LLM 提示词使用，避免硬编码漂移）。"""
     return "、".join(DOMAIN_TEMPLATES)
 
-# LLM 标注输出 JSON 的固定 schema
-# T12: 收口到注册表（playbook.annotate.system / .format），逐字保留、只换引用。
+# T12: Closure to registry (playbook.annotate.system / .format), retain word by word, only replace references.
 try:
     from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
-except Exception:  # noqa: BLE001 - 注册表不可用 → 内嵌原文兜底（同口径渲染）
+except Exception:  # noqa: BLE001 - Registry unavailable → embedded original fallback (same tone rendering)
     def _rof(pid: str, fallback: str, **kwargs: object) -> str:  # type: ignore[misc]
         text = fallback
         try:
@@ -105,17 +101,16 @@ _ANNOTATE_FORMAT = _rof(
 )
 
 
-# ---------------------------------------------------------------- 剧本模型
 @dataclass
 class PlaybookAction:
     """剧本中的单步骤动作。"""
 
-    seq: int                         # 动作顺序
-    verb: str                        # 动作语义（reset/charge/coupon/pay...）
-    url: str                         # 触发该动作的绝对 URL（不含注入参数）
-    params: dict[str, str] = field(default_factory=dict)   # 动作关键参数（注入用于差分）
-    invariant: str = ""              # 绑定的不变量检查器：binding/amount/once/state
-    expect_ok: bool = True           # 期望该动作在合法情形下成功
+    seq: int                         # Action sequence
+    verb: str
+    url: str
+    params: dict[str, str] = field(default_factory=dict)
+    invariant: str = ""              # Bound invariants checker: binding/amount/once/state
+    expect_ok: bool = True
 
 
 @dataclass
@@ -129,7 +124,7 @@ class Playbook:
     invariant: str
     expected_state: str
     actions: list[PlaybookAction] = field(default_factory=list)
-    source: str = ""                 # llm / local（标注来源，可审计）
+    source: str = ""
     generated_at: str = ""
 
     @property
@@ -143,7 +138,6 @@ class Playbook:
         return f"[{self.id}] {self.title}：{acts}（期望：{self.expected_state}）"
 
 
-# ---------------------------------------------------------------- 小工具
 def _abs_url(target: str, u: str) -> str | None:
     """相对/绝对端点规范化。畸形 scheme（data:/htttps:// 等）一律跳过。"""
     s = str(u or "").strip()
@@ -179,7 +173,7 @@ def _map_llm_to_real(llm_eps: list[str], real_eps: list[str]) -> list[str]:
         cands = [u for p, u in real_paths if p.endswith(lep) or lep.endswith(p)]
         if not cands:
             continue
-        cands.sort(key=lambda u: (len(urlparse(u).path), u))  # 最短（最具体）路径优先
+        cands.sort(key=lambda u: (len(urlparse(u).path), u))
         out.append(cands[0])
     seen, res = set(), []
     for u in out:
@@ -207,7 +201,6 @@ def _collect_seed_endpoints(brief: dict | None, target: str) -> list[str]:
     seen, out = set(), []
     sources = []
     if brief:
-        # 见 docs/records/incidents/2026-09-21-burp-endpoint-pool-overwrite.md —— 原来只认裸字符串，而 recon 同源爬虫 / deep-recon 合流写入的是字典 ⇒ 种子端点在"有爬虫结果"时恒为空。故统一走 `endpoint_url` 取 URL（兼容 `{"url","params"}` 字典形态）。
         for _k in ("crawled_endpoints", "js_endpoints", "apis"):
             sources += [u for u in (endpoint_url(x) for x in (brief.get(_k) or [])) if u]
     if target and str(target).startswith(("http://", "https://")):
@@ -238,6 +231,8 @@ async def _grab_resource_texts_async(
             if client is not None:
                 async with client.get(url) as r:
                     return (await r.text(errors="replace"))[:4000] or ""
+            # 2026-11-17: shared-lane swap reverted -- playbook tests pin the
+            # per-call session shape (see tests/test_playbook.py).
             async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=timeout), raise_for_status=False
             ) as s, s.get(url) as r:
@@ -255,7 +250,6 @@ async def _grab_resource_texts_async(
     return out
 
 
-# ---------------------------------------------------------------- LLM 标注
 async def _annotate_features_llm(
     target: str, endpoints: list[str], texts: dict[str, str]
 ) -> list[dict]:
@@ -268,11 +262,10 @@ async def _annotate_features_llm(
             return []
         home = str(texts.get("home", "") or "")
         robots = str(texts.get("robots", "") or "")
-        # 文本去 HTML 标签与压缩（控制 token 成本）
         clean = re.sub(r"<[^>]+>", " ", home)[:1500]
         clean = " ".join(clean.split())[:1200]
         ep_lines = "\n".join(f"- {u}" for u in endpoints[:120]) or "(无)"
-        # T12: 收口到注册表（playbook.annotate），逐字保留、只换引用。
+        # T12: Closure to registry (playbook.annotate), retain word by word, only replace references.
         prompt = _rof(
             "playbook.annotate",
             "你是网站功能语义分析器。下面是一个网站目标的首页文字摘要、robots.txt 与候选端点。"
@@ -301,7 +294,7 @@ async def _annotate_features_llm(
             system=_ANNOTATE_SYSTEM,
             temperature=0.0,
             max_tokens=1200,
-            task_type="filter",   # 便宜快档（cost_router filter 语义）
+            task_type="filter",
             usage_site="playbook:annotate",
         )
         from vulnclaw.modules.vuln_scanner import safe_extract_json
@@ -374,7 +367,6 @@ def _infer_action_verbs(kind: str, feature: str = "") -> list[str]:
     return base
 
 
-# ---------------------------------------------------------------- 剧本引擎
 class PlaybookEngine:
     """B3 剧本生成器：LLM 功能语义标注 → 结构化剧本 → 逐动作差分验证。"""
 
@@ -385,7 +377,6 @@ class PlaybookEngine:
         self._timeout = timeout
         self._inv = InvariantDiffEngine(timeout=timeout)
 
-    # ---- 生成 ----------------------------------------------------------
     async def generate_playbooks(
         self, brief: dict | None, target: str = "", session=None
     ) -> list[Playbook]:
@@ -409,7 +400,6 @@ class PlaybookEngine:
                 logger.info("ℹ️ [PLAYBOOK] 未识别业务功能语义端点，跳过")
                 return []
 
-            # LLM 端点是简写路径，反向映射回真实候选端点（失真/找不到的直接丢弃）
             if source == "llm":
                 for ft in features:
                     ft["endpoints"] = _map_llm_to_real(ft["endpoints"], endpoints)
@@ -468,12 +458,11 @@ class PlaybookEngine:
                     expected_state=tmpl["expect"],
                     actions=actions,
                     source=source,
-                    generated_at="",  # 由调用方给时间
+                    generated_at="",
                 ))
-                break  # 每个端点归属其第一个命中不变量（避免剧本爆炸）
+                break  # Each endpoint belongs to its first hit invariance (to avoid script explosion)
         return out
 
-    # ---- 执行 ----------------------------------------------------------
     async def execute(self, book: Playbook, budget_s: float = 120) -> dict | None:
         """逐动作差分执行剧本；violation 聚合为 finding，任何失败 fail-closed None。"""
         checks = {
@@ -530,8 +519,6 @@ class PlaybookEngine:
             {"family": "playbook", "kind": r.get("kind", book.invariant),
              "marker": r.get("marker", "")} for r in results
         ]
-        # CVSS 向量 → 基础分：向量与分数**同源**（同一个局部变量）。
-        # 字段名用 `cvss_score`：`cvss` 键在本仓已被重载为**向量串**，不能改名/覆盖。
         cvss_vector = self._cvss(top.get("severity", "Medium"), kinds)
         return {
             "url": results[0].get("url", ""),

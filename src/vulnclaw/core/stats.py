@@ -29,13 +29,12 @@ try:
 except ImportError:  # pragma: no cover
     _np = None
 
-# t 分布单侧 0.01（双侧 0.02）临界值表；键为自由度下界，取 ≤df 的最大键（保守）。
 _T_CRIT: Tuple[Tuple[float, float], ...] = (
     (2.0, 6.965), (3.0, 4.541), (4.0, 3.747), (5.0, 3.365),
     (6.0, 3.143), (7.0, 2.998), (8.0, 2.896), (9.0, 2.821),
     (10.0, 2.764), (15.0, 2.602), (30.0, 2.457),
 )
-_T_CRIT_LARGE = 2.326  # df>30：近似正态 z(0.01)
+_T_CRIT_LARGE = 2.326
 
 
 def _clean(samples: Sequence[Optional[float]]) -> List[float]:
@@ -121,7 +120,6 @@ def welch_significant(
     if t == 0.0:
         return False, t
     if not math.isfinite(t):
-        # 两组均无方差：确定性差异 → 显著与否交给调用方的实用差值下限把关。
         return True, t
     df = _welch_df(a, b)
     return abs(t) > _t_crit(max(df, min_df)), t

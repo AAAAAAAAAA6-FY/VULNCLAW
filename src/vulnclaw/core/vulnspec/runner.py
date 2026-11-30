@@ -22,6 +22,7 @@ import json
 import random
 import re
 import time
+import urllib.parse as urllib_parse
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -47,7 +48,7 @@ def _set_query_value(url: str, name: str, value: str) -> str:
 def _path_of_url(url: str) -> str:
     try:
         return urlsplit(str(url or "")).path or "/"
-    except Exception:  # noqa: BLE001 - 解析失败不能阻断探测
+    except Exception:  # noqa: BLE001 - Parsing failure cannot interrupt detection
         return ""
 
 
@@ -55,7 +56,7 @@ def _pick_query_name(url: str, pattern) -> str:
     """在 URL 现有参数里挑出语义匹配的那个；挑不到返回空串。"""
     try:
         pairs = parse_qsl(urlsplit(str(url or "")).query, keep_blank_values=True)
-    except Exception:  # noqa: BLE001 - query 解析失败按"无参数"处理
+    except Exception:  # noqa: BLE001 - Handle query parsing failure as 'no parameters'
         return ""
     for name, _value in pairs:
         if pattern.search(name or ""):
@@ -63,12 +64,9 @@ def _pick_query_name(url: str, pattern) -> str:
     return ""
 
 
-#: 严重级排序（与 `scripts/eval_prf.py` 的 `_SEV_RANK` 同口径，小写键）。
-#  用途：component 型判定可能同时命中多条依赖，取**最严重的那条**作为本次 finding 的
-#  严重级 —— 报 CVE-2021-44228（log4j JNDI RCE）时不能被同页面的 npm:debug ReDoS 拉低。
+# Purpose: For component type, take the most severe match as the finding for this time.
 _SEV_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
-#: 严重级 → CVSS 基准分（v3.1 各档中位）。finding 里 severity 被 per-hit 覆盖时，
-#  cvss 必须跟着走，否则同一份报告出现 severity=Critical / cvss=6.1 的自相矛盾。
+# CVSS must follow, otherwise the same report will have contradictory severity=Critical / CVSS=6.1.
 _SEV_CVSS = {"info": 0.0, "low": 3.1, "medium": 6.1, "high": 8.1, "critical": 9.8}
 
 
@@ -77,19 +75,13 @@ def _sev_rank(value) -> int:
     return _SEV_ORDER.get(str(value or "").strip().lower(), -1)
 
 
-#: 凭证消费类动作的路径语义（重置 / 找回 / 激活 / 邀请 / 解锁 / 确认 / 验证）。
-#  写法上刻意用宽口径：真实目标的路径命名很杂，漏判比宽判代价大得多，真正的
-#  收敛靠下面的"凭证绑定差分"四条判据，而不是靠路径白名单。
 _CRED_CONSUME_RE = re.compile(
     r"reset|forgot|recover|password|passwd|activate|invite|unlock|"
     r"token|confirm|verify|找回|重置|激活|邀请|解锁|验证", re.IGNORECASE)
-#: 凭证被拒的措辞：两次提交里任一次出现即说明服务端做过绑定校验，不判越权。
 _CRED_REJECT_RE = re.compile(
     r"not\s+bound|not\s+allowed|forbidden|denied|invalid|expired|mismatch|wrong|"
     r"reject|unauthori[sz]ed|失败|非法|无效|不匹配|无权|拒绝", re.IGNORECASE)
-#: 凭证类参数的常见命名（token / code / key / ticket / nonce / otp）。
 _TOKEN_PARAM_RE = re.compile(r"^(?:token|code|t|key|ticket|nonce|otp)$", re.IGNORECASE)
-#: 身份类参数的常见命名（user / uid / email / account / login / name）。
 _IDENT_PARAM_RE = re.compile(r"^(?:user|username|uid|email|account|login|name)$", re.IGNORECASE)
 
 
@@ -107,8 +99,8 @@ class SpecRunner:
         self.session = session
         self.requester = requester
         self.timeout = timeout
-        # 请求层失败计数（状态 0 = 未拿到响应）。**必须对外可读**：
-        # 否则"网络/代理故障"与"目标确实干净"在结果里无法区分——真实目标上会静默全漏。
+        # Request layer failure count (status 0 = no response received). Must be externally readable:
+        # Otherwise, 'network/agent failure' and 'target is indeed clean' cannot be distinguished in the results - real targets will silently miss all.
         self.request_errors = 0
 
     # ------------------------------------------------------------------
@@ -126,7 +118,6 @@ class SpecRunner:
         max_requests = int(
             budget or settings.vulnspec_request_budget or 60
         )
-        # 有状态 oracle（idor_multisession / flow）：需多次请求或跨身份，单请求循环表达不了 → 单独处理
         idor_out: List[Dict] = []
         for _d in (specs or self.specs):
             _t = getattr(_d.detect, "type", "")
@@ -150,10 +141,8 @@ class SpecRunner:
                 idor_out.append(_f)
 
         if not points:
-            # 无可控点端点：仍有声明级 request_headers 的 oracle（CORS / Host 头等）需要探测
             _hdr = await self._probe_header_only(spec, specs=specs, budget=max_requests)
-            # 另有"服务端自证"型声明（ssi / el）：端点无参数却对无害请求直接吐解析器
-            # 内部错误，证据只在裸响应里，必须单独开一条通道（声明须显式 opt-in）。
+            # Internal error, evidence is only in the raw response, must open a separate channel (opt-in must be explicit).
             _self = await self._probe_no_point_self(spec, specs=specs, budget=max_requests)
             return idor_out + _hdr + _self
         used = 0
@@ -165,20 +154,14 @@ class SpecRunner:
 
         out: List[Dict] = []
         seen = set()
-        # time 型参照耗时：**不能用 spec 自带的 base_elapsed**——spec.url 往往已经
-        # 包含攻击载荷（如 /api/sleep?q=SLEEP(3)、/api/log?msg=jndi:...），基线阶段
-        # 就先睡满了，攻击腿再睡一次也抵不出差值 → 真漏洞恒判阴性。改为每个点先发
-        # 一次无害值请求取参照（8791 靶场实测 FN）。
         _time_ref: Dict[Tuple, float] = {}
-        # body 字段型 header-oracle（如开放重定向把目标塞进 JSON `location`）的无害值
-        # 基线：同样不能用 spec.url 自带响应——那里已含注入值，单看"响应里有载荷"会恒真。
         _benign_body: Dict[Tuple, str] = {}
         for decl in (specs or self.specs):
             if not decl.enabled or used >= max_requests:
                 continue
             _dtype = getattr(decl.detect, "type", "")
             if _dtype in (DETECT_IDOR, DETECT_FLOW, DETECT_DOM, DETECT_BIZ, DETECT_OOB):
-                continue  # 已由 _probe_* 处理
+                continue
             for point in points:
                 if used >= max_requests:
                     break
@@ -201,10 +184,6 @@ class SpecRunner:
                         if _pk not in _time_ref:
                             _r0, _e0 = await self._send(render(spec, point, "1"))
                             used += 1
-                            # 参照耗时取"最快的一次观测"：spec.url 自带载荷时 base_elapsed
-                            # 已被睡满（8791 /api/sleep?q=SLEEP(3)），只有无害值实测才是真基线；
-                            # 反过来基线本来快、无害值偶发抖动时，base_elapsed 才是真基线。
-                            # 取 min 两种情况都对，取任一侧都会各有反例。
                             _time_ref[_pk] = min(_e0, base_elapsed)
                         _dt_ref = _time_ref.get(_pk, base_elapsed)
 
@@ -228,9 +207,6 @@ class SpecRunner:
                                                 baseline, elapsed - _dt_ref,
                                                 resp_headers,
                                                 benign_text=_benign_text)
-                    # 时间型 oracle 在**真实网络**上单次极易误判：远端抖动/首个慢响应
-                    # 就能凑出 ≥2s 的"延时"，而真盲注/真 RCE 的延时是确定性的。
-                    # 因此要求原地复测一次仍达阈值才认（真实目标实测暴露：2.74s 抖动被当成 Log4Shell）。
                     if hit and _dtype == DETECT_TIME:
                         resp2, elapsed2 = await self._send(mutated)
                         used += 1
@@ -247,8 +223,7 @@ class SpecRunner:
                     if key in seen:
                         break
                     seen.add(key)
-                    # component 型：本次命中的最严重依赖可能比声明级更重/更轻
-                    # （log4j2 RCE 是 Critical，npm:debug ReDoS 是 Low，同一条声明）。
+                    # For component type, the most severe dependency hit may be heavier/lighter than the declared level
                     _hit_sev = None
                     if _dtype == DETECT_COMPONENT:
                         _top = self._component_top_hit(decl.detect, text)
@@ -257,7 +232,7 @@ class SpecRunner:
                     out.append(self._finding(decl, point, payload, mutated,
                                              status, evidence, loc,
                                              severity=_hit_sev))
-                    break  # 该点已命中，换下一个点
+                    break
         return out + idor_out
 
     async def _probe_header_only(self, spec, specs=None, budget: int = 60) -> List[Dict]:
@@ -324,7 +299,7 @@ class SpecRunner:
                 decl, None, "", spec, status,
                 f"无参端点在无害请求上即返回解析器内部错误（{evidence}）",
                 "<no-point-self>"))
-            break  # 同一端点只报一次（多个特征命中同一处报错页是同一事实）
+            break  # Report only once for the same endpoint (multiple features hitting the same place is the same fact).
         return out
 
     # ------------------------------------------------------------------
@@ -343,12 +318,10 @@ class SpecRunner:
         """
         ex = decl.detect.extra or {}
 
-        # ---- 匿名差分（anon_probe）：逐形状各做一次基线对照 ----
         _anons = ex.get("anon_probe") or None
         if _anons:
             if isinstance(_anons, dict):
-                # 主形状仍写成 dict（守卫按 dict 取四键），附加形状收在 extra_shapes 里；
-                # 两种写法等价，统一摊平成"形状列表"再逐个跑。
+                # The main shape is still written as dict (guard takes four keys from dict), additional shapes are collected in extra_shapes;
                 _extra = _anons.get("extra_shapes") or []
                 _primary = {k: v for k, v in _anons.items() if k != "extra_shapes"}
                 _anons = [_primary] + [s for s in _extra if isinstance(s, dict)]
@@ -367,23 +340,21 @@ class SpecRunner:
                 if not base_uid or not probe_uids or not a_marker:
                     continue
 
-                # 形状 ↔ 端点匹配：`{uid}` 当通配符，其余必须与当前路径完全一致。
-                # 否则形状会被套到别的端点上（实测：/api/profile/1002 被套上
-                # /profile 的 query 形状，虽然也读出数据，但证据里的载体是错的）。
+                # Shape ↔ endpoint matching: `{uid}` is a wildcard, the rest must match the current path completely.
+                # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
                 if tmpl:
                     _pat = "^" + re.escape(tmpl).replace(re.escape("{uid}"), r"[^/]+") + "$"
                     if not re.match(_pat, _cur_path):
                         continue
                 elif q_param:
-                    continue  # 纯 query 形状必须靠 path_template 指定端点
+                    continue  # Pure query shape must be specified by path_template to determine the endpoint
 
                 def _shape_url(uid: str, _q=q_param, _t=tmpl) -> str:
                     """把身份 uid 写进该形状对应的位置（路径段 / query 参数）。"""
                     if _q:
                         return _set_query_value(spec.url, _q, uid)
                     if _t:
-                        # 模板是**裸路径**，必须补回 scheme://netloc 才是可请求的 URL
-                        # （实测：直接塞 /idor/profile/1001 给 async_get 会得到
+                        # The template is a **bare path**, must supplement scheme://netloc to be a requestable URL
                         #  `[REQUEST-FAILED] Network error: /idor/profile/1001`）。
                         return _origin + _t.replace("{uid}", uid)
                     return re.sub(r"/\d+(?=[/?#]|$)", f"/{uid}", spec.url, count=1)
@@ -396,17 +367,15 @@ class SpecRunner:
                         return replace(spec, url=_u, headers=_hdrs)
                     return replace(spec, url=_u)
 
-                # 1) 属主基线：匿名拿属主 uid，若响应已含隐私标记 ⇒ 该数据本就公开，跳过
                 b_spec = _shape_spec(base_uid)
                 b_resp, _ = await self._send(b_spec)
                 b_text = b_resp[1] if isinstance(b_resp, tuple) and len(b_resp) > 1 else ""
                 if re.search(a_marker, b_text or "", re.IGNORECASE):
                     continue
-                # 2) 换成他人 uid：仍读到隐私标记 ⇒ 匿名越权证实
                 for uid in probe_uids:
                     p_spec = _shape_spec(uid)
                     if not h_name and p_spec.url == b_spec.url:
-                        continue  # 该端点不含此形状（无该路径数字 / 无该参数）→ 跳过
+                        continue
                     p_resp, _ = await self._send(p_spec)
                     p_text = p_resp[1] if isinstance(p_resp, tuple) and len(p_resp) > 1 else ""
                     if not re.search(a_marker, p_text or "", re.IGNORECASE):
@@ -417,20 +386,17 @@ class SpecRunner:
                           f"而 {where}={uid} 读到他人数据 → 对象级越权（IDOR）证实（anon_probe）")
                     return self._finding(decl, None, uid, p_spec, status, ev, "<idor-anon-probe>")
 
-        # ---- 多会话双身份（owner / attacker） ----
         owner_h = dict(ex.get("owner_headers") or {})
         attacker_h = dict(ex.get("attacker_headers") or {})
         marker = str(ex.get("owner_marker") or "")
         if not marker:
             return None
         base_hdrs = dict(getattr(spec, "headers", {}) or {})
-        # 1) 属主身份：确认属主数据存在
         o_spec = replace(spec, headers={**base_hdrs, **owner_h})
         o_resp, _ = await self._send(o_spec)
         o_text = o_resp[1] if isinstance(o_resp, tuple) and len(o_resp) > 1 else ""
         if not re.search(marker, o_text or "", re.IGNORECASE):
             return None
-        # 2) 非属主身份：访问同一资源，若仍读到属主数据 → IDOR 证实
         a_spec = replace(spec, headers={**base_hdrs, **attacker_h})
         a_resp, _ = await self._send(a_spec)
         a_text = a_resp[1] if isinstance(a_resp, tuple) and len(a_resp) > 1 else ""
@@ -468,7 +434,7 @@ class SpecRunner:
 
         spec_a, spec_b = _shape(ident_a), _shape(ident_b)
         if spec_a.url == spec_b.url:
-            return None  # 该端点不含身份参数（追加后仍相同）→ 不适用
+            return None
         resp_a, _ = await self._send(spec_a)
         resp_b, _ = await self._send(spec_b)
         st_a = resp_a[0] if isinstance(resp_a, tuple) else 0
@@ -504,16 +470,16 @@ class SpecRunner:
         from urllib.parse import urlencode, urlparse
         _u = urlparse(spec.url)
         if _u.path not in (w_path, r_path):
-            return None  # 只在自身流程端点触发，避免在无关端点写入而误报
+            return None
         base = f"{_u.scheme}://{_u.netloc}"
         read_url = base + r_path
         mode = str(ast.get("mode") or "unescaped_reflect")
         pats = [re.compile(p, re.IGNORECASE) for p in (ast.get("patterns") or [])]
         for payload in list(decl.payloads)[: decl.max_payloads]:
             w_url = base + w_path + "?" + urlencode({str(w.get("param") or "q"): payload})
-            await self._send(spec_from_url(w_url, str(w.get("method") or "GET")))  # 写入
+            await self._send(spec_from_url(w_url, str(w.get("method") or "GET")))
             r_spec = spec_from_url(read_url, "GET")
-            resp, _ = await self._send(r_spec)  # 回读
+            resp, _ = await self._send(r_spec)
             if not isinstance(resp, tuple) or len(resp) < 2:
                 continue
             status, text = resp[0], resp[1] or ""
@@ -547,7 +513,7 @@ class SpecRunner:
         except Exception:  # noqa: BLE001
             return None
         if not render_available():
-            return None  # 无浏览器后端 → 不报（宁可漏报，不可误报）
+            return None
         base = spec.url.split("#")[0]
         inject = str(ex.get("inject") or "hash")
         param = str(ex.get("param") or "q")
@@ -567,8 +533,7 @@ class SpecRunner:
                         ev = (f"浏览器执行：{inject} 注入 payload {payload!r} 后触发 alert → "
                               f"DOM sink 可执行，DOM 型 XSS 证实")
                         return self._finding(decl, None, payload, spec, 200, ev, "<dom-xss>")
-                    # P3-10：静默 DOM XSS（无弹窗）——但**必须确认是 payload 到达了 sink**：
-                    # 页面自身 JS 初始化也会调用 innerHTML 等，若不关联 payload 会全站误报。
+                    # P3-10: Silent DOM XSS (no popup) — but **must confirm payload reached the sink**:
                     if runtime_hits:
                         _core = (payload.replace('<', '').replace('>', '')
                                  .replace('"', '').replace("'", "").strip()[:24])
@@ -668,7 +633,7 @@ class SpecRunner:
                 return ""
             try:
                 obj = json.loads(text)
-            except Exception:  # noqa: BLE001 - 非 JSON 响应不算回显证据
+            except Exception:  # noqa: BLE001 - Non-JSON responses are not considered as evidence of echo;
                 return ""
             if not isinstance(obj, dict):
                 return ""
@@ -685,7 +650,7 @@ class SpecRunner:
                 value = _vals[_i % len(_vals)]
                 for attempt in _attempts(value, param):
                     hits = 0
-                    for _ in range(2):  # 同一一次性操作连发两次
+                    for _ in range(2):
                         resp, _el = await self._send(attempt)
                         if not isinstance(resp, tuple) or len(resp) < 2:
                             continue
@@ -772,7 +737,43 @@ class SpecRunner:
         status, text = resp
         kind = rule.type
 
-        # 上下文约束：如 XSS 要求 HTML 响应（JSON 回显不执行，判了就是误报）
+        # 2026-11-29 vulhub 靶场实测（struts2:2.3.30 path 注入 + solr:8.11.0 path 注入）：
+        # Jetty/JBoss 等 servlet 容器的 4xx/5xx 错误页会把「请求 URI/参数原文 + 框架栈回溯」
+        # 一起回显（Jetty: Action [xxx] does not match...；URI 表格；Caused by: org.apache...）。
+        # 这类页面天然同时满足「错误指纹 regex 命中」与「payload 核心（URL 解码后）回显」，
+        # 但它是框架拒绝/路由失败的输出，不是注入语义被执行的证明。
+        # 反证锚点：框架错误页把 payload 字面量（或其 URL 解码形态）留在错误消息里——
+        # 真正的求值场景里表达式会被替换成求值结果，不会原样出现在同一响应中。
+        # 仅当响应体里 payload 原文仍存在时降级；header-oracle（payload=""）与
+        # no_point_self（显式 opt-in 的 4xx 自证，payload=""）不受影响。
+        if status >= 400 and payload:
+            # 原文 / URL 解码 / percent-encoded 三形态任一出现在错误页正文 ⇒ 字面量回显。
+            # （Jetty 404 的 URI 表格是 percent-encoded 形态：/%22%3E%3Cscript%3Ealert%281%29...）
+            _hit_literal = payload in (text or "")
+            if not _hit_literal:
+                try:
+                    _hit_literal = urllib_parse.unquote(payload) in (text or "")
+                except Exception:  # noqa: BLE001
+                    _hit_literal = False
+            if not _hit_literal:
+                try:
+                    _hit_literal = urllib_parse.quote(payload, safe="") in (text or "")
+                except Exception:  # noqa: BLE001
+                    _hit_literal = False
+            if not _hit_literal:
+                # payload 核心片段（规则声明的 core）也按三形态查——alert(1) 的
+                # %281%29 形态同样构成"字面量回显"证据。
+                _core0 = str((rule.extra or {}).get("core") or "")
+                if _core0 and _core0 != payload:
+                    for _form in (_core0,
+                                  urllib_parse.unquote(_core0),
+                                  urllib_parse.quote(_core0, safe="")):
+                        if _form and _form in (text or ""):
+                            _hit_literal = True
+                            break
+            if _hit_literal:
+                return False, "错误页字面量回显（4xx/5xx 框架错误页含 payload/核心原文三形态之一）：降级不判"
+
         if rule.require_content_type:
             ctype = ""
             for k, v in (headers or {}).items():
@@ -801,12 +802,34 @@ class SpecRunner:
         if kind == DETECT_REFLECT:
             core = str(rule.extra.get("core") or payload)
             base_text = baseline[1] or ""
-            # 基线里已存在的字符串不算反射（避免把正常回显当漏洞）
-            if core in (text or "") and core not in base_text:
-                # 转义检查：core 虽出现，但 HTML 元字符已被转义 -> 不可执行，不算漏洞
+            # 2026-11-29 solr v2 复扫实测：Jetty 404 页把请求 URI **percent-encoded**
+            # 原样回显（/%22%3E%3Cscript%3Ealert%281%29...），payload 核心 alert(1)
+            # 以 %281%29 形态出现——裸 core 判据看不到它，但 URL 解码后的 core 片段
+            # 仍会撞上。对齐口径：core 与错误页守卫都用「原文 + 逐级解码」双形态。
+            _core_forms = [core]
+            try:
+                _dec1 = urllib_parse.unquote(core)
+                if _dec1 != core:
+                    _core_forms.append(_dec1)
+            except Exception:  # noqa: BLE001 - decode failure means raw form only
+                pass
+            _text_hit = None
+            for _cf in _core_forms:
+                if _cf in (text or ""):
+                    _text_hit = _cf
+                    break
+                _pct = urllib_parse.quote(_cf, safe="")
+                if _pct and _pct in (text or ""):
+                    _text_hit = _cf
+                    break
+            if _text_hit and _text_hit not in base_text:
+                # 4xx/5xx 错误页的字面量回显（含 percent-encoded 形态）不是反射执行：
+                # 同 _judge 入口的守卫（payload 字面量/解码形态在 4xx+ 错误页正文）。
+                if status >= 400:
+                    return False, "错误页字面量回显（含 percent-encoded 形态）：降级不判"
                 if self._is_html_escaped(payload, text):
                     return False, ""
-                return True, f"载荷核心 {core!r} 出现在响应中（基线中不存在）"
+                return True, f"载荷核心 {_text_hit!r} 出现在响应中（基线中不存在）"
             return False, ""
 
         if kind == DETECT_TIME:
@@ -829,7 +852,7 @@ class SpecRunner:
 
             if rule.header_absent:
                 if status == 0 and not headers:
-                    return False, ""  # 请求失败/无响应 → 不判（避免把"没拿到响应"当成"缺头"）
+                    return False, ""  # Failure/no response → do not judge (to avoid treating 'no response' as 'missing headers');
                 if rule.header_name and not _hval(rule.header_name):
                     return True, f"响应缺失安全头 {rule.header_name}"
                 return False, ""
@@ -840,8 +863,6 @@ class SpecRunner:
                     return True, (f"响应头 {rule.header_name or '*'} 命中 {pat.pattern!r}"
                                   f"：{target[:60]}")
 
-            # 结构化 body 字段形态：部分实现不发 3xx + Location，而把跳转目标塞进
-            # JSON 字段（8791 /api/redirect 的 `location`）。只look响应头会整体判 FN。
             _bf = str((rule.extra or {}).get("body_field") or "")
             if _bf:
                 def _field(raw: Optional[str]):
@@ -849,7 +870,7 @@ class SpecRunner:
                         return None
                     try:
                         obj = json.loads(raw)
-                    except Exception:  # noqa: BLE001 - 非 JSON 响应无字段可比
+                    except Exception:  # noqa: BLE001 - Non-JSON responses have no fields to compare;
                         return None
                     if isinstance(obj, dict) and _bf in obj:
                         return obj.get(_bf)
@@ -857,7 +878,6 @@ class SpecRunner:
 
                 _val = _field(text)
                 _bval = _field(benign_text)
-                # 没有无害基线就无法排除"恒真回显"，一律不判（宁可漏报）
                 if _val is not None and _bval is not None and str(_val) != str(_bval):
                     _sval = str(_val)
                     for pat in rule.compiled():
@@ -897,7 +917,7 @@ class SpecRunner:
                 continue
             point = p
             mutated = render(spec, point, payload)
-            await self._send(mutated)  # 注入：让目标去取该地址（响应内容无关）
+            await self._send(mutated)
             break
         if point is None or mutated is None:
             return None
@@ -930,11 +950,7 @@ class SpecRunner:
                 resp = await self.requester(spec)
             else:
                 kw = dict(spec.to_send_kwargs())
-                # `allow_redirects=False`：开放重定向的证据只在 3xx 的 Location 头里，
-                # 跟随跳转就等于把证据扔掉（hard_lab /open_redirect 恒 FN 的根因）。
                 kw.setdefault("allow_redirects", False)
-                # `no_dedup=True`：同一 URL 反复请求是差分判据的本体（身份/载荷变体），
-                # 被去重层回放首次响应会让"两侧响应相同"恒成立（/api/me 恒 FN 的根因）。
                 kw["no_dedup"] = True
                 if str(spec.method).upper() == "GET":
                     resp = await async_get(spec.url, session=self.session,
@@ -944,12 +960,10 @@ class SpecRunner:
                 else:
                     resp = await async_post(spec.url, session=self.session,
                                             timeout=self.timeout, no_retry=True, **kw)
-        except Exception as exc:  # noqa: BLE001 - 单请求失败不阻断
+        except Exception as exc:  # noqa: BLE001 - Single request failure does not block;
             logger.debug(f"vulnspec 请求失败: {exc}")
             resp = (0, "", {})
-        # 归一化：任何"非规范响应"（自定义 requester 可能返回 None / 2-tuple；
-        # 或响应头不是 dict）一律视作请求失败并告警——否则 run() 会静默 continue
-        # （request_errors 仍为 0 却判不出），把"没拿到响应"伪装成"目标干净/未命中"。
+        # Or the response header is not a dict) are all considered as request failure with an alert — otherwise run() will silently continue;
         if not (isinstance(resp, tuple) and len(resp) == 3):
             logger.warning("vulnspec 响应非 3-tuple，按请求失败处理: %r", resp)
             resp = (0, "", {})
@@ -958,8 +972,7 @@ class SpecRunner:
                            type(resp[2]).__name__)
             resp = (0, resp[1], {})
         if isinstance(resp, tuple) and resp and resp[0] == 0:
-            # 状态 0 = 根本没拿到响应（网络/代理/DNS）。计数以便上层把"执行失败"
-            # 与"目标干净"区分开；不阻断探测本身。
+            # Status 0 = No response at all (network/agent/DNS). Count to let the upper layer know 'execution failed';
             self.request_errors += 1
         return resp, time.perf_counter() - start
 
@@ -974,26 +987,19 @@ class SpecRunner:
             return False
         metas = [ch for ch in ("<", ">", '"', "'") if ch in payload]
         if not metas:
-            return False  # 载荷本身不含 HTML 元字符，无需转义判断
+            return False
         low = text.lower()
-        # payload 原样出现 -> 未被转义（可执行）
         if payload.lower() in low:
             return False
-        # 转义实体版本出现 -> 已转义（不可执行）。
-        # 见 docs/records/incidents/2026-09-12-vulnspec-external-fp.md —— 早期漏替换单引号
-        #   `'` → `&#39;`，于是 `'><svg/onload=alert(1)>` 这类载荷明明被转义却被判
-        #   "未转义"而误报 XSS。
         escaped_variant = (payload.replace("&", "&amp;").replace("<", "&lt;")
                                   .replace(">", "&gt;").replace('"', "&quot;")
                                   .replace("'", "&#39;"))
         if escaped_variant.lower() in low:
             return True
-        # 容错：部分实现把单引号转成命名实体 &apos; / &quot; 混用
         for alt in (escaped_variant.replace("&#39;", "&apos;"),
                     escaped_variant.replace("&#39;", "&quot;")):
             if alt.lower() in low:
                 return True
-        # 兜底：payload 的每个元字符都能在响应中找到实体形式（原样形式已排除）
         for ch, ent in (("<", "&lt;"), (">", "&gt;"), ('"', "&quot;")):
             if ch in payload and ent not in low:
                 return False
@@ -1037,9 +1043,7 @@ class SpecRunner:
             _cvss = _SEV_CVSS.get(_sev.strip().lower(), decl.cvss)
         else:
             _cvss = decl.cvss
-        # `mutated_spec` 正常情况下是 RequestSpec（带 .url）；severity 通道的单元
-        # 守卫直接传声明本体来验证 override↔cvss 联动。用 getattr 兜底，避免
-        # "为测一处定级而被迫先造一个完整请求"；真实链路行为不变（RequestSpec 必带 url）。
+        # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
         return {
             "url": str(getattr(mutated_spec, "url", "") or ""),
             "type": decl.id,

@@ -26,14 +26,22 @@ from vulnclaw.engines.base import BaseEngine
 from typing import Dict, List, Optional, Tuple
 
 
-try:  # dnspython 为可选依赖：缺失时 DNS/邮件安全引擎自动跳过，不影响其它检测
+try:  # dnspython is an optional dependency: skipped by DNS/email security engine if missing, does not affect other detections
     import dns.resolver
     import dns.query
     import dns.zone
 
     DNS_AVAILABLE = True
-except Exception:  # pragma: no cover - 环境未安装 dnspython  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+except Exception:  # pragma: no cover - Environment does not have dnspython # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
     DNS_AVAILABLE = False
+
+
+try:  # sslyze 是可选依赖：cipher suite 精确枚举；缺失/失败时回落关键词分类（检测面不减）
+    from sslyze import Scanner, ServerNetworkLocation, ServerScanRequest
+
+    SSLYZE_AVAILABLE = True
+except Exception:  # pragma: no cover - Environment does not have sslyze # noqa: BLE001 - T15: 可选依赖容错
+    SSLYZE_AVAILABLE = False
 
 
 class TlsSecurityEngine(BaseEngine):
@@ -42,17 +50,82 @@ class TlsSecurityEngine(BaseEngine):
     name = "tls_security"
     description = "TLS/SSL 传输层安全检测（废弃协议 / 弱加密套件 / 证书无效或过期）"
 
-    # 弱/废弃密码套件特征（对套件名做小写包含匹配）
     WEAK_CIPHER_KEYWORDS = (
         "rc4", "3des", "des-cbc", "null", "export", "anon", "md5", "idea", "seed",
     )
-    # 命中即视为严重（无加密 / 可降级到导出级 / 匿名）
     CRITICAL_CIPHER_KEYWORDS = ("null", "export", "anon")
-    # 已废弃协议（RFC 8996 要求禁用）
+    # Deprecated protocol (RFC 8996 requires disabling)
     LEGACY_PROTOCOLS = ("TLSv1", "TLSv1.1")
 
     EXPIRE_WARN_DAYS = 30
     CONNECT_TIMEOUT = 8
+    #: sslyze 逐协议枚举硬超时（秒）：超时/失败一律回落关键词分类，不放大扫描时延
+    SSLYZE_SCAN_TIMEOUT = 25
+
+    #: 模式C（只追加不替代）：nuclei `ssl/` 的模板判据与引擎同源（证书 notAfter），
+    #: 但**档位相反**——模板 expired-ssl=low，引擎 tls_cert_expired=High/7.4；
+    #: 且引擎多一档"≤30 天即将过期"，模板没有。所以只能背书，不能替代：
+    #: 替代 = 降档 + 丢档位。切片写 ("ssl","severity:low") 是**这条线实际跑的东西**。
+    NUCLEI_TEMPLATE_IDS = (
+        "expired-ssl", "self-signed-ssl", "untrusted-root-certificate",
+        "mismatched-ssl-certificate", "revoked-ssl-certificate", "weak-cipher-suites",
+    )
+    NUCLEI_REQUIRED_SLICES = ("ssl", "severity:low")
+    #: 引擎 finding type -> 可背书的模板 id（同一事实才允许背书）
+    _TOOL_BACKING_MAP = {
+        "tls_cert_expired": "expired-ssl",
+        "tls_cert_self_signed": "self-signed-ssl",
+        # 2026-11-23 修复（ssl-audit-s1）：原键 "tls_cert_mismatch" 是死键——引擎实际
+        # 产出的是 tls_cert_hostname_mismatch（:373），旧键恒 0 命中；
+        # mismatched-ssl-certificate（info 档）在 TLS 线 exclude 修复后才会真跑。
+        "tls_cert_hostname_mismatch": "mismatched-ssl-certificate",
+        "tls_weak_cipher": "weak-cipher-suites",
+    }
+
+    @staticmethod
+    def _norm_url(url: str) -> str:
+        return str(url or "").strip().split("?")[0].split("#")[0].rstrip("/").lower()
+
+    def _apply_tool_backing(self, findings: List[Dict], target: str) -> List[Dict]:
+        """给"同一事实"的 finding 附上工具出处（不改档位、不新增条目）。
+
+        为什么不追加工具独有条目：`ssl/` 的 6 个模板档位都是 low（expired/self-signed/
+        untrusted/revoked/weak-cipher/kubernetes-fake），直接落库会给每个站点加一批 low 噪声；
+        而"工具说过期、引擎说没过期"这种冲突要靠实测对齐，不在本轮范围内。
+        取舍写在这里，不写在某个人的记忆里。
+        """
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+
+            hits = tool_upgrades(
+                target,
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix="Nuclei",
+                source="nuclei",
+            )
+        except Exception as exc:  # noqa: BLE001 - 工具路径故障不得影响引擎结论
+            self.log_debug(f"TLS 工具背书查询失败（忽略）: {exc}")
+            return findings
+        if not hits:
+            return findings
+        by_tid = {}
+        for h in hits:
+            tid = str(h.get("template_id") or "").strip()
+            if tid:
+                by_tid.setdefault(tid, h)
+        for row in findings:
+            tid = self._TOOL_BACKING_MAP.get(str(row.get("type") or ""))
+            hit = by_tid.get(tid) if tid else None
+            if not hit:
+                continue
+            row["judged_by"] = str(hit.get("judged_by") or "tool:nuclei")
+            row["template_id"] = tid
+            row["tool_severity"] = str(hit.get("severity") or "")
+            row["evidence"] = (
+                f"{row.get('evidence', '')}；工具模板 {tid} 独立命中"
+                f"（模板档位 {row['tool_severity']}）")
+        return findings
 
     _VERSION_RANK = {
         "SSLv2": 0, "SSLv3": 1, "TLSv1": 2,
@@ -61,7 +134,6 @@ class TlsSecurityEngine(BaseEngine):
 
     @classmethod
     def _version_rank(cls, version: str) -> int:
-        # 见 docs/records/incidents/2026-09-16-tls-engine-methods-misplaced.md —— 该方法原先只存在于 DnsSecurityEngine ⇒ scan() 调 self._version_rank 直接 AttributeError，tls_legacy_only 检测从未工作过（漏报）。
         return cls._VERSION_RANK.get(str(version).strip(), -1)
 
     @staticmethod
@@ -75,7 +147,6 @@ class TlsSecurityEngine(BaseEngine):
         evidence: str,
         remediation: str,
     ) -> Dict:
-        # 见 docs/records/incidents/2026-09-16-tls-engine-methods-misplaced.md —— 同 _version_rank：原实现也只存在于 DnsSecurityEngine ⇒ TlsSecurityEngine 调 self._finding 会 AttributeError，TLS 全部 finding 均无法产出。
         return {
             "url": url,
             "type": ftype,
@@ -114,8 +185,7 @@ class TlsSecurityEngine(BaseEngine):
             negotiated = await asyncio.wait_for(
                 self._handshake(host, port), timeout=self.CONNECT_TIMEOUT
             )
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            # 目标未提供 TLS 服务（纯 HTTP / 端口未开放）属正常情况，不产生误报
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.info(f"TLS 检测跳过：{host}:{port} 无可用 TLS 服务（{exc}）")
             return findings
 
@@ -149,31 +219,55 @@ class TlsSecurityEngine(BaseEngine):
                 "关闭 TLSv1.0/TLSv1.1（如 Nginx: ssl_protocols TLSv1.2 TLSv1.3;）。",
             ))
 
-        lowered = cipher.lower()
-        weak_hits = [k for k in self.WEAK_CIPHER_KEYWORDS if k in lowered]
-        if weak_hits:
-            critical = any(k in lowered for k in self.CRITICAL_CIPHER_KEYWORDS)
-            findings.append(self._finding(
+        # 2026-11-24 Top5 接线（ADOPTION_INV_ENGINES #4）：cipher suite 精确枚举
+        # 替换 rc4/3des 关键词猜测——sslyze 逐协议真实握手枚举全部被接受套件，
+        # 覆盖「协商套件安全但可被降级到弱套件」的检测面；nuclei 模式C 背书链路不动。
+        # sslyze 缺失/失败/超时 ⇒ 回落协商套件关键词分类（检测面不减）。
+        # emitter 纪律：本块保持单 findings.append 发射点（枚举/回落两分支共用）。
+        _weak_finding = None
+        weak_suite_rows = await self._enumerate_weak_suites(host, port)
+        if weak_suite_rows:
+            critical = any(r["critical"] for r in weak_suite_rows)
+            shown = ", ".join(r["suite"] for r in weak_suite_rows[:8])
+            _weak_finding = self._finding(
                 target,
                 "tls_weak_cipher",
                 "TLS 协商使用弱加密套件",
                 "High" if critical else "Medium",
                 7.4 if critical else 5.9,
-                f"协商出的加密套件 {cipher} 命中弱算法特征: {', '.join(weak_hits)}。"
+                f"sslyze 逐协议枚举出 {len(weak_suite_rows)} 个被服务端接受的弱套件: {shown}。"
                 + ("（NULL/EXPORT/匿名套件等同未加密通信，可被直接解密或降级。）" if critical else ""),
-                f"协商套件: {cipher}（协议 {version}）",
+                f"枚举弱套件（当前协商 {cipher}，协议 {version}）: {shown}",
                 "禁用 NULL/EXPORT/RC4/3DES 等弱套件，优先 AEAD 套件（AES-GCM / ChaCha20-Poly1305）。",
-            ))
+            )
+        else:
+            lowered = cipher.lower()
+            weak_hits = [k for k in self.WEAK_CIPHER_KEYWORDS if k in lowered]
+            if weak_hits:
+                critical = any(k in lowered for k in self.CRITICAL_CIPHER_KEYWORDS)
+                _weak_finding = self._finding(
+                    target,
+                    "tls_weak_cipher",
+                    "TLS 协商使用弱加密套件",
+                    "High" if critical else "Medium",
+                    7.4 if critical else 5.9,
+                    f"协商出的加密套件 {cipher} 命中弱算法特征: {', '.join(weak_hits)}。"
+                    + ("（NULL/EXPORT/匿名套件等同未加密通信，可被直接解密或降级。）" if critical else ""),
+                    f"协商套件: {cipher}（协议 {version}）",
+                    "禁用 NULL/EXPORT/RC4/3DES 等弱套件，优先 AEAD 套件（AES-GCM / ChaCha20-Poly1305）。",
+                )
+        if _weak_finding is not None:
+            findings.append(_weak_finding)
 
         findings.extend(await self._verify_certificate(host, port, target))
 
+        findings = self._apply_tool_backing(findings, target)
         logger.info(
             f"TLS 安全检测完成：{host}:{port} 协商 {version}/{cipher}，"
             f"最高支持 {highest or 'N/A'}，发现 {len(findings)} 个问题"
         )
         return findings
 
-    # ---------- 内部实现 ----------
 
     def _resolve_endpoint(self, target: str) -> Tuple[str, int]:
         """解析出用于 TLS 握手的 host/port（统一探测 443，除非目标显式指定了端口）。"""
@@ -213,7 +307,7 @@ class TlsSecurityEngine(BaseEngine):
         if allow_legacy:
             try:
                 ctx.set_ciphers("DEFAULT@SECLEVEL=0")
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug("suppressed exception (engine audit)")
         if minimum is not None:
             ctx.minimum_version = minimum
@@ -241,7 +335,7 @@ class TlsSecurityEngine(BaseEngine):
             writer.close()
             try:
                 await writer.wait_closed()
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug("suppressed exception (engine audit)")
 
     async def _probe_protocol_support(self, host: str, port: int) -> Tuple[str, List[str]]:
@@ -265,14 +359,115 @@ class TlsSecurityEngine(BaseEngine):
                     ),
                     timeout=self.CONNECT_TIMEOUT,
                 )
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-                # 该版本不被服务端支持，或被本地 OpenSSL 安全策略禁用
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
+                # This version is not supported by the server or disabled by local OpenSSL security policy
                 continue
             if not highest:
                 highest = label
             if label in self.LEGACY_PROTOCOLS:
                 legacy.append(label)
         return highest, legacy
+
+    # —— sslyze 接线（2026-11-24 Top5 #4，docs/reports/ADOPTION_WIRING_LIBS.md）——
+    #: 弱套件名精确特征（兼容 OpenSSL 与 IANA 两种命名）：
+    #: True=弱且 Critical（NULL/EXPORT/anon 等同无加密）/ False=弱非 Critical。
+    _SSLYZE_WEAK_SUITE_PATTERNS = (
+        ("NULL", True),
+        ("EXP-", True),
+        ("EXPORT", True),
+        ("ADH-", True),
+        ("AECDH-", True),
+        ("ANON", True),
+        ("RC4", False),
+        ("DES-CBC3", False),
+        ("3DES", False),
+        ("DES-CBC", False),
+        ("IDEA", False),
+        ("SEED", False),
+        ("MD5", False),
+    )
+
+    #: sslyze 逐协议结果字段 → 协议版本标签（6.3.1 实测无聚合 cipher_suites 字段，
+    #: 且 suite.protocol_version 为空 ⇒ 版本由结果字段名映射）。
+    _SSLYZE_SUITE_FIELDS = (
+        ("ssl_2_0_cipher_suites", "SSLv2"),
+        ("ssl_3_0_cipher_suites", "SSLv3"),
+        ("tls_1_0_cipher_suites", "TLSv1"),
+        ("tls_1_1_cipher_suites", "TLSv1.1"),
+        ("tls_1_2_cipher_suites", "TLSv1.2"),
+        ("tls_1_3_cipher_suites", "TLSv1.3"),
+    )
+
+    @classmethod
+    def _classify_weak_suite(cls, suite_name: str) -> Optional[bool]:
+        """套件名特征判定：True=弱且 Critical / False=弱非 Critical / None=非弱。"""
+        up = str(suite_name or "").upper()
+        for _pat, _crit in cls._SSLYZE_WEAK_SUITE_PATTERNS:
+            if _pat in up:
+                return _crit
+        return None
+
+    async def _enumerate_weak_suites(self, host: str, port: int) -> List[Dict]:
+        """sslyze 逐协议真实握手，枚举被服务端接受的弱 cipher suite。
+
+        返回 [{suite, version, critical}]；sslyze 缺失/失败/超时/死目标 ⇒ []（调用方
+        回落协商套件关键词分类，检测面不减）。阻塞 API 放线程池 + 硬超时。
+        sslyze 6.3.1 实测：scan_result.<proto>_cipher_suites 是 ScanCommandAttempt 包装，
+        真正结果在 attempt.result（CipherSuitesScanResult.accepted_cipher_suites）。
+        """
+        if not SSLYZE_AVAILABLE:
+            return []
+
+        def _scan_sync():
+            from sslyze.plugins.scan_commands import ScanCommand
+
+            _cipher_cmds = {c for c in ScanCommand if "cipher_suites" in str(c.value)}
+            _scanner = Scanner()
+            _scanner.queue_scans([ServerScanRequest(
+                server_location=ServerNetworkLocation(hostname=host, port=port),
+                scan_commands=_cipher_cmds,
+            )])
+            rows: List[Dict] = []
+            seen = set()
+            for _res in _scanner.get_results():
+                _status = getattr(_res, "scan_status", None)
+                if getattr(_status, "name", str(_status)) != "COMPLETED":
+                    return []
+                _sr = getattr(_res, "scan_result", None)
+                if _sr is None:
+                    return []
+                for _field, _ver in self._SSLYZE_SUITE_FIELDS:
+                    _attempt = getattr(_sr, _field, None)
+                    if _attempt is None:
+                        continue
+                    _astatus = getattr(_attempt, "status", None)
+                    if getattr(_astatus, "name", str(_astatus)) != "COMPLETED":
+                        continue  # 单协议握手失败（如 SSLv2 被拒）不影响其余协议枚举
+                    _cs = getattr(_attempt, "result", None)
+                    if _cs is None:
+                        continue
+                    for _accepted in (getattr(_cs, "accepted_cipher_suites", None) or []):
+                        _suite = _accepted.cipher_suite
+                        _crit = self._classify_weak_suite(_suite.name)
+                        if _crit is None:
+                            continue
+                        _key = (_suite.name, _ver)
+                        if _key in seen:
+                            continue
+                        seen.add(_key)
+                        rows.append({
+                            "suite": _suite.name,
+                            "version": _ver,
+                            "critical": bool(_crit),
+                        })
+            return rows
+
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_scan_sync), timeout=self.SSLYZE_SCAN_TIMEOUT)
+        except Exception as exc:  # noqa: BLE001 - 工具路径故障不得影响引擎结论
+            logger.info(f"TLS sslyze 枚举失败（回落关键词分类）: {type(exc).__name__}: {exc}")
+            return []
 
     async def _verify_certificate(self, host: str, port: int, url: str) -> List[Dict]:
         """校验服务器证书：过期 / 即将过期 / 自签名 / 主机名不匹配 / 链不可信。
@@ -319,7 +514,6 @@ class TlsSecurityEngine(BaseEngine):
                 "为实际访问域名签发包含正确 SAN 的证书。",
             ))
 
-        # 已定位到具体证书问题时不叠加“链不可信”（后者通常是这些问题的结果）
         if any(f["type"] != "tls_cert_expiring" for f in findings):
             return findings
 
@@ -360,7 +554,7 @@ class TlsSecurityEngine(BaseEngine):
             info = await asyncio.wait_for(
                 self._handshake(host, port), timeout=self.CONNECT_TIMEOUT
             )
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return {}
         return self._decode_cert(info.get("der") or b"")
 
@@ -372,7 +566,7 @@ class TlsSecurityEngine(BaseEngine):
             )
         except ssl.SSLCertVerificationError as exc:
             return str(getattr(exc, "verify_message", "") or exc)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
         return None
 
@@ -392,7 +586,7 @@ class TlsSecurityEngine(BaseEngine):
             try:
                 san_ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
                 sans = san_ext.value.get_values_for_type(x509.DNSName)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 sans = []
             return {
                 "not_after_ts": not_after.timestamp(),
@@ -400,10 +594,9 @@ class TlsSecurityEngine(BaseEngine):
                 "self_signed": cert.issuer == cert.subject,
                 "sans": list(sans),
             }
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
 
-        # 2) 纯标准库兜底：最小 ASN.1 解析提取有效期（无 cryptography 时仍能判断过期）
         not_after_ts = cls._der_extract_validity(der)
         if not_after_ts is None:
             return {}
@@ -411,7 +604,7 @@ class TlsSecurityEngine(BaseEngine):
             text = datetime.datetime.fromtimestamp(
                 not_after_ts, datetime.timezone.utc
             ).strftime("%Y-%m-%d %H:%M:%S UTC")
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             text = ""
         return {
             "not_after_ts": not_after_ts,
@@ -428,7 +621,7 @@ class TlsSecurityEngine(BaseEngine):
         tag = data[offset]
         length = data[offset + 1]
         offset += 2
-        if length & 0x80:  # 长格式长度
+        if length & 0x80:
             nbytes = length & 0x7F
             if nbytes == 0 or offset + nbytes > len(data):
                 return None, b"", offset
@@ -443,11 +636,10 @@ class TlsSecurityEngine(BaseEngine):
         """解析 ASN.1 UTCTime / GeneralizedTime 为 UTC 时间戳。"""
         try:
             text = raw.decode("ascii").strip()
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
         if text.endswith("Z"):
             text = text[:-1]
-        # 去掉结尾 Z 之后的长度：UTCTime=12(YYMMDDHHMMSS)，GeneralizedTime=14(YYYYMMDDHHMMSS)
         if len(text) == 12:
             fmt = "%y%m%d%H%M%S"
         elif len(text) == 14:
@@ -461,7 +653,7 @@ class TlsSecurityEngine(BaseEngine):
         try:
             dt = datetime.datetime.strptime(text, fmt).replace(tzinfo=datetime.timezone.utc)
             return dt.timestamp()
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
 
     @classmethod
@@ -507,7 +699,7 @@ class TlsSecurityEngine(BaseEngine):
 
             if len(times) >= 2:
                 return times[1]
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
         return None
 
@@ -535,10 +727,8 @@ class DnsSecurityEngine(BaseEngine):
     MAX_NS = settings.dns_max_ns
     DNS_CONCURRENCY = settings.dns_concurrency
 
-    # 常见 DKIM 选择器（命中任一即认为已配置 DKIM）
     DKIM_SELECTORS = ("default", "selector1", "selector2", "google")
 
-    # 子域名接管： (CNAME 关键字, 接管后页面指纹, 服务名)
     TAKEOVER_FINGERPRINTS = (
         ("github.io", ("There isn't a GitHub Pages site here",), "GitHub Pages"),
         ("herokuapp.com", ("No such app", "There's nothing here, yet"), "Heroku"),
@@ -571,7 +761,6 @@ class DnsSecurityEngine(BaseEngine):
         "m", "mobile", "secure", "git", "ci", "wiki",
     )
 
-    # 常见二级后缀（用于基域提取）
     MULTI_LEVEL_SUFFIXES = {
         "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "com.hk",
         "co.uk", "org.uk", "com.tw", "co.jp", "com.au", "co.kr", "com.br",
@@ -607,12 +796,11 @@ class DnsSecurityEngine(BaseEngine):
         logger.info(f"DNS/邮件安全检测完成：{domain}，发现 {len(findings)} 个问题")
         return findings
 
-    # ---------- 邮件安全 ----------
 
     async def _check_email_security(self, domain: str) -> List[Dict]:
         findings: List[Dict] = []
         txts = await self._txt_records(domain)
-        if txts is None:  # DNS 查询整体失败（无可用解析器）时不做缺失判定
+        if txts is None:  # No missing judgment when overall DNS query fails (no available resolver)
             return findings
 
         spf = [t for t in txts if t.strip().lower().startswith("v=spf1")]
@@ -670,7 +858,6 @@ class DnsSecurityEngine(BaseEngine):
             ))
         return findings
 
-    # ---------- 区域传送 ----------
 
     async def _check_zone_transfer(self, domain: str) -> List[Dict]:
         try:
@@ -678,13 +865,9 @@ class DnsSecurityEngine(BaseEngine):
                 dns.resolver.resolve, domain, "NS", lifetime=self.DNS_TIMEOUT
             )
             nameservers = [str(rdata.target).rstrip(".") for rdata in ns_answer]
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            # ⚠️ 2026-10-09 补（审计 `docs/records/SWALLOW_AUDIT_20261009.md`）：
-            #   原为 `except Exception: return []` —— **零日志**。
-            #   而调用方（`:603findings.extend(await self._check_zone_transfer(...))`）
-            #   **零兜底、零统计** ⇒ DNS 解析一失败，这个检查**静默消失**，
-            #   报告上「没跑」与「跑了没发现」不可区分 ⇒ 假绿。
-            #   与已归档事故 `failure_rootcause_audit.py:33,38` 同型。
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
+            # **Zero fallback, zero statistics** ⇒ DNS resolution fails, this check **silently disappears**
+            # Similar to archived incident `failure_rootcause_audit.py:33,38`
             logger.warning(f"⚠️ [DNS] {domain} NS 解析失败，区域传送检查跳过: "
                            f"{type(e).__name__}: {e}")
             return []
@@ -704,7 +887,7 @@ class DnsSecurityEngine(BaseEngine):
                         f"名称服务器 {ns} 允许 AXFR 查询，返回 {count} 条记录",
                         "在 DNS 服务器上限制 AXFR 仅允许从服务器 IP（allow-transfer）。",
                     )]
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 continue
         return []
 
@@ -723,19 +906,14 @@ class DnsSecurityEngine(BaseEngine):
                 f"{domain} 无 DS 记录（DNSSEC 未启用）",
                 "在域名注册商与 DNS 服务商处启用 DNSSEC 并发布 DS 记录。",
             )]
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            # ⚠️ 2026-10-09 补（审计 `docs/records/SWALLOW_AUDIT_20261009.md`）：
-            #   原为**零日志**。调用方（`:604findings.extend(await self._check_dnssec(...))`）
-            #   零兜底 ⇒ DS 查询一失败，**整个 DNSSEC 检查静默消失**，
-            #   报告上无法区分「没跑」与「跑了没发现」⇒ 假绿。
-            #   注意与上面 `except dns.resolver.NoAnswer` 的区别：那个是
-            #   **有意义的业务结论**（无 DS 记录 ⇒ 真的没启用 DNSSEC），
-            #   这个是**查询本身失败** ⇒ 必须分开、且必须可见。
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
+            # Zero fallback => DS query failure, **entire DNSSEC check silently disappears**.
+            # Note the difference from the above `except dns.resolver.NoAnswer`: that one is
+            # This is a **query failure itself** ⇒ Must be separated and must be visible.
             logger.warning(f"⚠️ [DNS] {domain} DS 查询失败，DNSSEC 检查跳过（不等于已启用）: "
                            f"{type(e).__name__}: {e}")
             return []
 
-    # ---------- 子域名接管 ----------
 
     async def _check_subdomain_takeover(self, domain: str, session) -> List[Dict]:
         semaphore = asyncio.Semaphore(self.DNS_CONCURRENCY)
@@ -769,7 +947,6 @@ class DnsSecurityEngine(BaseEngine):
                     break
         return findings
 
-    # ---------- 内部实现 ----------
 
     @staticmethod
     def _base_domain(target: str) -> str:
@@ -782,7 +959,7 @@ class DnsSecurityEngine(BaseEngine):
         host = (urlparse(raw).hostname or "").lower().rstrip(".")
         if not host:
             return ""
-        if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):  # 纯 IP 无域名类检测
+        if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):
             return ""
         if host.startswith("www."):
             host = host[4:]
@@ -813,7 +990,7 @@ class DnsSecurityEngine(BaseEngine):
             return records
         except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
             return []
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
             return None
 
     async def _cname(self, host: str) -> Optional[str]:
@@ -823,7 +1000,7 @@ class DnsSecurityEngine(BaseEngine):
             )
             for rdata in answer:
                 return str(rdata.target).rstrip(".")
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
             return None
         return None
 
@@ -833,7 +1010,7 @@ class DnsSecurityEngine(BaseEngine):
             if isinstance(resp, tuple):
                 return resp[1] or ""
             return (await resp.text()) or ""
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
             return ""
 
     def _match_service(self, cname: str) -> str:
@@ -910,9 +1087,6 @@ class DnsRebindingEngine(BaseEngine):
     description = "DNS Rebinding 探测（TOCTOU 竞争 / 多 A 记录混合网段 / 低 TTL）"
 
     DNS_TIMEOUT = 5
-    # 竞争窗口内两次解析的必要间隔（秒）。TTL 极低（接近 0）时缓存几乎即时刷新，
-    # 用 0.5s 仍足以观察轮换；普通低 TTL 用 min(ttl,2) 等待缓存过期。该等待是
-    # rebinding 竞争检测的固有开销（最多 2s 一次 resolve），属可接受的必要成本。
     RACE_INTERVAL = 2.0
     MIN_RACE_INTERVAL = settings.race_min_interval_s
     LOW_TTL_THRESHOLD = 60
@@ -939,21 +1113,18 @@ class DnsRebindingEngine(BaseEngine):
             logger.info("DNS rebinding 检测跳过：未安装 dnspython")
             return findings
 
-        # 第一次解析：收集 IP 集合 + rrset TTL
         try:
             first_ips, ttl = await asyncio.to_thread(self._resolve_a, host)
-        except Exception as exc:  # DNS 解析失败 / 无记录 → fail-closed  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # DNS resolution failure / no record → fail-closed # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
             logger.debug(f"DNS rebinding 首次解析失败/无记录: {host} ({exc})")
             return findings
         first_ips = {str(ip) for ip in (first_ips or ())}
         if not first_ips:
             return findings
-        # 首次解析结果本身是私网/本机地址 → 目标自己就在内网，无 rebinding 意义
         if all(self._is_private(ip) for ip in first_ips):
             logger.debug(f"DNS rebinding 目标自身为内网地址，跳过: {host}")
             return findings
 
-        # 多 A 记录：单查询返回公网+私网混合网段 IP → rebinding 特征（Medium）
         if self._is_mixed_network(first_ips):
             findings.append(self._mk_finding(
                 host,
@@ -968,15 +1139,14 @@ class DnsRebindingEngine(BaseEngine):
                 "'解析结果必须为公网 IP'的严格校验，并配置 DNSSEC。",
             ))
 
-        # TOCTOU 竞争：等待缓存过期窗口后第二次解析，比较两次 IP 集合
         interval = self._race_interval(ttl)
         if interval > 0:
             await asyncio.sleep(interval)
         try:
             second_ips, _ttl2 = await asyncio.to_thread(self._resolve_a, host)
             second_ips = {str(ip) for ip in (second_ips or ())}
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            # 第二轮失败：保留已产出的混合网段 finding；其余场景 fail-closed
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
+            # Second round failure: Retain the mixed network segment finding produced; others fail-closed
             logger.debug(f"DNS rebinding 第二次解析失败/无记录: {host} ({exc})")
             return findings
 
@@ -995,14 +1165,12 @@ class DnsRebindingEngine(BaseEngine):
                 "响应 IP 二次校验，禁止访问 RFC1918/回环地址，并对敏感域名做固定 IP 白名单。",
             ))
         elif ttl is not None and 0 < ttl < self.LOW_TTL_THRESHOLD:
-            # 仅低 TTL 且两次解析一致：特征不足，fail-closed 不产出 finding
             logger.info(f"DNS rebinding 特征观察：{host} TTL={ttl}s（低），"
                         f"但两轮解析 IP 稳定（{', '.join(sorted(first_ips))}），不判定为风险")
 
         logger.info(f"DNS rebinding 检测完成：{host}，发现 {len(findings)} 个问题")
         return findings
 
-    # ---------- 内部实现 ----------
 
     @staticmethod
     def _extract_host(target: str) -> str:
@@ -1015,7 +1183,6 @@ class DnsRebindingEngine(BaseEngine):
         host = (urlparse(raw).hostname or "").lower().rstrip(".")
         if not host:
             return ""
-        # 纯 IP 直连（含 IPv4 字面量）→ 无 rebinding 意义
         if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", host):
             return ""
         return host

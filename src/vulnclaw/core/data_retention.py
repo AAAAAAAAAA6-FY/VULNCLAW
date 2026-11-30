@@ -41,15 +41,8 @@ from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 
 # ---------------------------------------------------------------------------
-# 保留期声明表：产物类别 → 真实处置方式 → 配置/代码出处。
-# 这张表是 docs/DATA_RETENTION.md 的数据源，也是评审时逐条核对的清单。
-# "处置方式"只允许取下列枚举值，避免文档里出现无法在代码里落实的表述：
-#   hot-kept        保持热态（按名读取的当前状态，冷了就合并）
-#   merged-on-cold  冷文件并入同目录归档（archive.zip / all.log / all.jsonl）
-#   count-capped     按数量上限删最旧的（不做归档合并）
-#   rolled-by-size  归档体积超阈值即滚动打包（runtime_roll_max_mb / runtime_roll_keep）
-#   rebuilt-cache   可随时重建的工具缓存，直接删（ruff/ pytest/）
-#   read-only       能力本体，禁止触碰（tools/）
+# Retention period declaration table: product category → real disposal method → configuration/code source.
+# note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
 # ---------------------------------------------------------------------------
 RETENTION_CLASSES: Dict[str, Dict[str, str]] = {
     "logs/scan_*（0 字节壳直接删，其余按时间顺序追加）": {
@@ -138,7 +131,6 @@ RETENTION_CLASSES: Dict[str, Dict[str, str]] = {
     },
 }
 
-# 归档体积轮转适用的归档（其余 zip 不做大文件轮转控制）
 _ROLLED_TARGETS = (
     "metrics/all.jsonl",
     "http_archive/all.jsonl",
@@ -376,7 +368,6 @@ def _collect_doomed_files(base: str) -> List[tuple]:
     grace = float(settings.runtime_live_grace_s or 0)
     _tools_prefix = os.path.join(base, "tools") + os.sep
 
-    # (标签, glob pattern, exclude) —— exclude 对齐 utils 里的同名排除项
     patterns = (
         ("logs", os.path.join(base, "logs", "scan_*"), ()),
         ("metrics", os.path.join(base, "metrics", "metrics_*.json"), ("all.jsonl",)),
@@ -394,19 +385,16 @@ def _collect_doomed_files(base: str) -> List[tuple]:
     seen = set()
     for label, pattern, exclude in patterns:
         for fp in _glob.glob(pattern):
-            # exclude 里放的是**文件名**（对齐 utils 的 exclude=("all.jsonl",)）
-            # 比全路径会永远不相等 ⇒ 归档目标自己被列进"待删清单"，
-            # 等于凭证声称要删掉它正在写入的归档文件。
             if fp in seen or os.path.basename(fp) in exclude:
                 continue
             if fp.startswith(_tools_prefix):
-                continue  # tools/ 只读豁免
+                continue
             if not os.path.isfile(fp):
                 continue
             try:
                 mt = os.path.getmtime(fp)
                 if (now - mt) < grace:
-                    continue  # 活文件，本轮不动
+                    continue
                 with open(fp, "rb") as fh:
                     data = fh.read()
             except OSError as exc:

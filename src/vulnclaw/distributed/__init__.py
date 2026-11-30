@@ -50,26 +50,20 @@ from typing import Any, Dict, Tuple
 
 from vulnclaw.core.logger import logger
 
-# 协议版本。破坏性变更（删必填字段/改语义）必须 +1。
+# Protocol version. Breaking changes (deleting required fields/changing semantics) must increment by 1.
 PROTOCOL_VERSION = "1.0"
 
-# --- 任务 HMAC 签名（2026-10-03）---
 #
-# Redis 默认无认证（`redis://localhost:6379/0` 连通即可 xadd）⇒"能连上 Redis 的人"
-# 就能往队列里投任务。配置本环境变量后：投递方签名、消费方验签，伪造/篡改即拒。
-# **刻意做成"可选"**：单机/本机 Redis 的默认用法不因缺 key 而失败（只打显著告警）。
+# **Deliberately made 'optional'**: The default usage of Redis on a single machine/local machine does not fail due to missing keys (only significant alerts are generated).
 TASK_HMAC_ENV = "DISTRIBUTED_TASK_HMAC_KEY"
 SIGNATURE_FIELD = "signature"
 
-# --- 信封 schema：kind → (必填字段, 可选字段) ---
 
 TASK_REQUIRED = frozenset({"task_id", "type"})
 TASK_OPTIONAL = frozenset({
     "params", "context", "ttl", "status",
     "submitted_at", "assigned_to", "assigned_at",
     "requeued_from", "requeued_at", "idempotency_key",
-    # 2026-10-03：以下是任务信封实际一直在用的字段，此前被误报成 `unknown:` 告警
-    # （不影响判定，但把真告警淹了）。
     "name", "target", "protocol_version", SIGNATURE_FIELD,
 })
 
@@ -90,7 +84,6 @@ _ENVELOPES: Dict[str, Tuple[frozenset, frozenset]] = {
     "result": (RESULT_REQUIRED, RESULT_OPTIONAL),
 }
 
-# 终态：进入后不再重试/重投递（故障转移时用于判定是否值得重入队）
 TASK_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
 
@@ -140,14 +133,9 @@ def envelope_version_ok(version: str) -> bool:
 
 
 # ============================================================
-# fail-closed 判据（2026-10-03 安全加固）
 #
-# 此前"是否阻断"完全交给调用方，而 Master/Worker 两侧都选了"只告警"⇒
-# 一个能连上 Redis 的第三方可以投递 `{"type":"attack_engine","target":"http://任意主机"}`。
-# 下面两个函数把"阻断"变成消费侧**可执行且有测试覆盖**的默认行为。
 # ============================================================
 
-#: 前向兼容告警前缀（命中它**不**算致命）
 _ADVISORY_ERR_PREFIX = "unknown:"
 
 
@@ -206,17 +194,17 @@ def task_scope_violations(task: Any) -> list:
     try:
         from vulnclaw.core.http_client import parse_scope, url_in_scope
         entries = parse_scope()
-    except Exception as exc:  # noqa: BLE001 - 判定不可用时必须 fail-closed
+    except Exception as exc:  # noqa: BLE001 - Must fail-closed when deemed unusable
         return [f"scope_check_unavailable:{exc}"]
 
     if not entries:
-        return []  # 未配置 scope = 不越界（保持单机默认用法）
+        return []
 
     bad = []
     for field, raw in probes:
         try:
             ok = url_in_scope(_normalize_probe_url(raw), entries)
-        except Exception:  # noqa: BLE001 - 单条判定失败按越界处理
+        except Exception:  # noqa: BLE001 - Single-item failure is handled as out-of-bounds
             ok = False
         if not ok:
             bad.append(f"out_of_scope:{field}={raw}")
@@ -224,10 +212,8 @@ def task_scope_violations(task: Any) -> list:
 
 
 # ============================================================
-# 任务 HMAC 签名（可选；未配置时显式告警但不阻断）
 # ============================================================
 
-#: 已经打过"未配置签名 key"告警的组件（避免刷屏）
 _UNSIGNED_WARNED: set = set()
 
 

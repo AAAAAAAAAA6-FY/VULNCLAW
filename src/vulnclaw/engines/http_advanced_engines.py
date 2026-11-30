@@ -19,7 +19,7 @@ from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get
 from vulnclaw.engines.base import BaseEngine, CaseInsensitiveDict
-# 2026-11-01：共享可缓存判据唯一入口（否决词优先 + max-age 必须 >0）。
+# 2026-11-01: Unique entry point for shared cacheable criteria (negation words take precedence + max-age must be >0).
 from vulnclaw.engines.http_engines import is_shared_cacheable
 
 
@@ -110,7 +110,7 @@ class CSRFEngine(BaseEngine):
                         'evidence': f'{method.upper()} 表单 action="{action}" 未发现 CSRF Token（字段: {", ".join(input_names[:8])}）',
                         'recommendation': '状态变更表单加入随机 CSRF Token（同步器令牌模式）并服务端校验',
                     })
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"[{self.name}] CSRF 检测异常: {e}")
         return findings
 
@@ -201,7 +201,7 @@ class WebCacheDeceptionEngine(BaseEngine):
                     'evidence': f'动态内容可通过 .css 伪装路径访问（长度比 {len_ratio:.0%}），但未检出缓存命中证据头，请人工确认 CDN/代理缓存行为',
                     'recommendation': '人工确认前端缓存/代理是否缓存此类带扩展名路径',
                 })
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"[{self.name}] 缓存欺骗检测异常: {e}")
         return findings
 
@@ -231,22 +231,14 @@ class WebCacheDeceptionEngine(BaseEngine):
         if x_cache in ("hit", "hit, hit", "hit from cloudfront"):
             evidence.append(f"x-cache:{x_cache}")
         cf = str(headers.get("cf-cache-status", "") or "").lower()
-        # ⚠️ 2026-11-02 审计修正（H 级）：原实现 `if cf in ("hit", "dynamic")` ——
-        # **`dynamic` 的语义恰恰是「该响应未被 Cloudflare 缓存」**（Cloudflare
-        # 文档：DYNAMIC = "served from origin, not cached"）。把它当缓存证据，
-        # 与 2026-11-01 修掉的 `'max-age' in cc ⇒ 可缓存`（把 `max-age=0` 当成可缓存）
-        # 是完全同型的错误：**只看了字段出现过、没看字段的语义值**。
-        # ⇒ 只认真正命中缓存的档位（HIT / HIT-STALE / REVALIDATED）。
         if cf in ("hit", "hit-stale", "hit-revalidated", "revalidated"):
             evidence.append(f"cf-cache-status:{cf}")
         age = str(headers.get("age", "") or "").strip()
         if age.isdigit() and int(age) > 0:
             evidence.append(f"age:{age}")
         cache_control = str(headers.get("cache-control", "") or "").lower()
-        # 2026-11-01：统一走 `http_engines.is_shared_cacheable`（否决词优先 +
-        # max-age 必须 >0）。此前的 `"public" in cc and "no-cache" not in cc
-        # and "no-store" not in cc` 漏了 `private` / `must-revalidate`，
-        # 会把 `private, max-age=0, ...` 这类明确禁止共享缓存的响应也算作可缓存证据。
+        # max-age must be >0). Previous "public" in cc and "no-cache" not in cc
+        # Treats responses like "private, max-age=0, ..." as cacheable evidence explicitly prohibiting sharing
         if is_shared_cacheable(cache_control):
             evidence.append(f"cache-control:{cache_control[:40]}")
         return evidence

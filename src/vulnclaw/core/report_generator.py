@@ -36,18 +36,8 @@ SEVERITY_COLORS = {
 
 MAX_EVIDENCE_LENGTH = 5000
 
-# ---------------------------------------------------------------- Markdown 注入
-# 2026-10-04：Markdown 报告存在**两处真实注入点**（HTML 报告侧已由 html_escape.escape 覆盖，
-# 唯独 markdown 这条路径当时是裸插）。markdown 报告是**交付物**，客户会在 GitHub /
-# 网页预览 / 编辑器里打开，而 `evidence` 来自**被扫描服务器的响应**——攻击者可控。
 #
-# 1. **围栏逃逸**（严重）：原先固定用 ``` 包裹 evidence。若响应里含 ```，
-#    会**提前闭合围栏**，其后的内容被当作 raw HTML 渲染 ⇒ 攻击者可在报告里
-#    插入任意 HTML/JS（图片热链即可外带数据）。用**动态围栏**根治：
-#    围栏长度 = 内容中最长反引号序列 + 1（CommonMark 规则，GitHub 原生支持），
-#    **不改动证据内容本身**，可读性与取证价值都不损失。
-# 2. **raw HTML 注入**：url / vuln_type / OOB 字段裸插，`<img src=x onerror=...>`
-#    会被直接渲染。仅中和 HTML 元字符（`<` `>` `&`），保留 URL 的可读性。
+# Will be rendered directly. Only neutralizes HTML meta characters (`<`, `>`, `&`), retains readability of URLs.
 
 _FENCE_RUN = re.compile(r"`+")
 
@@ -106,8 +96,6 @@ def _json_for_script(obj) -> str:
     ⚠️ 全局替换是安全的：JSON 的结构字符（`{}[]:,"`）不含上述字符，
     它们只可能出现在字符串值内部。
     """
-    # 本模块其它地方（_json_body）用**函数内局部 import**，这里同理：模块顶层
-    # 没有 `_json` 这个名字，直接写 `_json.dumps` 会 NameError。
     import json as _json
 
     s = _json.dumps(obj, ensure_ascii=False)
@@ -117,7 +105,6 @@ def _json_for_script(obj) -> str:
              .replace("\u2028", "\\u2028")
              .replace("\u2029", "\\u2029"))
 
-# --- P2-5: OWASP 修复建议映射（类型关键字 → CWE / OWASP 2021 / 修复要点） ---
 OWASP_REMEDIATION = {
     "sqli": {"cwe": "CWE-89", "owasp": "A03:2021-Injection",
              "fix": "使用参数化查询/预编译语句，禁止拼接 SQL；输入白名单校验；数据库使用最小权限账户"},
@@ -196,7 +183,7 @@ def _json_body(data) -> str:
         if data.strip().startswith(("{", "[")):
             try:
                 return _json.dumps(_json.loads(data), ensure_ascii=False, default=str)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 return _json.dumps(data, ensure_ascii=False, default=str)
         return _json.dumps(data, ensure_ascii=False, default=str)
     return _json.dumps(data, ensure_ascii=False, default=str)
@@ -219,9 +206,7 @@ def _build_reproduction_steps(vuln: Dict) -> List[str]:
     return steps
 
 # ============================================================
-# A8.3：漏报率回归基线（已知靶场命中率持续监控）
-# 通过环境变量 REGRESSION_BASELINE 指向基线 JSON（{"expect":[{cve_id,url?}...]}），
-# 扫描报告生成时计算漏报率并附段；未设置则完全无副作用。
+# A8.3: False positive rate regression baseline (known target hit rate is continuously monitored)
 # ============================================================
 def _extract_cve_ids(finding: Dict) -> List[str]:
     """从 finding 抽取包含的 CVE 编号（用于回归基线比对）。"""
@@ -279,9 +264,6 @@ def _regression_block(report_data: Dict) -> str:
     path = os.environ.get("REGRESSION_BASELINE", "").strip()
     if not path:
         return ""
-    # 2026-10-04：基线评估也须用**去重后**的 findings。原先用原始列表，
-    # 多引擎重复报出同一 finding 时会把它**重复计入**"新增/已修复"判定，
-    # 使漏报率等指标失真（同一 URL 被算成多条新增）。
     findings = normalize_vulns(report_data.get("vulnerabilities", []) or [])
     metrics = evaluate_regression_baseline(path, findings)
     if not metrics:
@@ -354,7 +336,7 @@ def ensure_attack_graph(report_data) -> None:
             return
         ag = report_data.get("attack_graph")
         if isinstance(ag, dict) and ag.get("nodes"):
-            ensure_risk_propagation(report_data)  # 已有图（AI 路径）：仅补风险传播
+            ensure_risk_propagation(report_data)  # Existing graph (AI path): Only supplement risk propagation
             return
         if not (report_data.get("vulnerabilities") or report_data.get("alive_assets")
                 or report_data.get("subdomains")):
@@ -391,11 +373,11 @@ def ensure_risk_propagation(report_data) -> None:
 
         data = dict(ag)
         if "links" in data and "edges" not in data:
-            data["edges"] = data.pop("links")  # 兼容 networkx <3.5 的边键
-        data.pop("stats", None)  # stats 不是 node_link 字段
+            data["edges"] = data.pop("links")
+        data.pop("stats", None)
         try:
             nxg = json_graph.node_link_graph(data, directed=True, edges="edges")
-        except TypeError:  # 旧版 networkx：边键参数名不同
+        except TypeError:
             nxg = json_graph.node_link_graph(data, directed=True, link="edges")
         result = propagate_risk(nxg)
         if result.get("sources"):
@@ -472,7 +454,7 @@ def _build_risk_block(report_data) -> str:
         '<h3 style="margin-top:16px;">🎯 风险传播 TOP 资产</h3>'
         '<table style="width:100%; border-collapse:collapse;" border="1" cellpadding="6">'
         '<thead><tr><th>资产</th><th>风险分</th><th>最高危漏洞</th><th>严重级</th><th>传播路径</th></tr></thead>'
-        # 注意：本段样式含裸 %（width:100%），不能用 % 格式化拼接，统一走 f-string
+        # Note: This section of style contains bare % (width:100%), cannot be formatted with % for concatenation, use f-string uniformly
         f'<tbody>{"".join(rows)}</tbody></table>'
         '<p style="color:#666; font-size:12px;">'
         '风险分口径：严重度权重 × 置信度概率为种子，沿攻击边以 decay=0.6 衰减取最强路径；'
@@ -482,9 +464,6 @@ def _build_risk_block(report_data) -> str:
 def generate_html_report(report_data, html_file="report.html", detail: str = 'full', max_findings: int = 50, max_evidence: int = MAX_EVIDENCE_LENGTH):
     """生成 HTML 报告 - 同步版本"""
     try:
-        # C1.4: 渲染前先落盘 PoC 产物并标注 finding（异常隔离，绝不影响报告主流程）
-        # 2026-10-03：接 `settings.report_include_poc`（此前无条件生成 ⇒ 设 REPORT_INCLUDE_POC=false 无效）。
-        # 声明默认 True，故默认行为不变。
         try:
             from vulnclaw.config.settings import settings as _st
             if _st.report_include_poc:
@@ -492,40 +471,28 @@ def generate_html_report(report_data, html_file="report.html", detail: str = 'fu
                 generate_poc_artifacts(report_data, _base_dir)
         except Exception as exc:  # noqa: BLE001
             logger.warning(f"[C1.4] PoC 产物生成失败（忽略）: {exc}")
-        ensure_attack_graph(report_data)  # E1.5：非 AI 路径攻击图兜底（缺失才构建）
+        ensure_attack_graph(report_data)
         html_content = render_html(report_data, detail=detail, max_findings=max_findings, max_evidence=max_evidence)
-        from vulnclaw.core.utils import atomic_write_text as _awt_html  # 2026-10-04 原子写（禁裸 open('w') 截断，见 test_output_persist_guards.py）
+        from vulnclaw.core.utils import atomic_write_text as _awt_html  # 2026-10-04 atomic write (prohibit bare open('w') truncation, see test_output_persist_guards.py)
         _awt_html(html_file, html_content)
-        # A8.3：漏报率回归基线（仅当 REGRESSION_BASELINE 设置）
+        # A8.3: Regression baseline rate (only when REGRESSION_BASELINE is set)
         reg = _regression_block(report_data)
         if reg:
             report_data["regression_baseline"] = reg
             logger.info(f"📊 [回归基线] {reg.strip().splitlines()[-1]}")
         logger.info(f"📄 HTML 报告已保存至 {html_file}")
         return True
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
         logger.error(f"❌ 生成 HTML 报告失败: {e}")
         try:
             txt_file = Path(html_file).with_suffix(".txt")
-            # 2026-10-04：**跨格式口径一致性**修复。
-            # 本段原先用 `report_data.get('vulnerabilities', [])` 的**原始**列表，
-            # 而 HTML/Markdown/SARIF 等**全仓 7 处**都走 `normalize_vulns()`
-            # （按 url+type+parameter **去重** + severity 规范化）。
-            # ⇒ 同一批findings 若被多个引擎重复报出（同 URL 同类型同参数），
-            #    HTML 显示去重后的 N 条、TXT 却显示原始 M 条（M > N），
-            #    **同一份交付物的不同格式给出不同的"漏洞总数"**，客户对比时会判为矛盾；
-            #    且TXT 的明细里会**逐条列出重复条目**。
-            # 降级报告尤其不该有自己的口径——它常常是客户唯一拿到的版本。
             _txt_vulns = normalize_vulns(report_data.get('vulnerabilities', []))
             from vulnclaw.core.utils import atomic_write_text as _awt_txt
             _lines = [f"扫描报告 - {report_data.get('target', 'Unknown')}\n",
                       f"生成时间: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n",
                       f"漏洞总数: {len(_txt_vulns)}\n\n", "漏洞明细:\n"]
-            # 2026-10-12：**降级 TXT 也必须区分「查了没有」与「查了没发现」**。
-            # 此前本路径只印「漏洞总数: 0」，读这份 TXT 的人会得出「扫过了、0 个漏洞」——
-            # 而实际可能是 0 个引擎跑成功。注意这份 TXT 恰恰是**客户端在 HTML 渲染崩溃时
-            # 唯一拿到的产物**（本段位于 `except Exception` 内），信息缺失的代价最高。
-            # 判据与同文件 HTML/Markdown/SARIF 三处一致（`_coverage_evidence()` 门控）。
+            # 2026-10-12: **TXT downgrade must differentiate between 'searched but not found' and 'searched but not discovered'**.
+            # It could be 0 engines running successfully. Note that this TXT is exactly when the client crashes during HTML rendering
             _txt_cov = _coverage_evidence(report_data)
             if _txt_cov is not None and _txt_cov.get("clean_claim_allowed"):
                 _lines.append("结论: ✅ 未发现安全漏洞（本次扫描完整结束且无覆盖缺口）\n")
@@ -539,13 +506,6 @@ def generate_html_report(report_data, html_file="report.html", detail: str = 'fu
                 )
             _lines.append("\n")
             for v in _txt_vulns:
-                # 2026-10-04：①**内容完整性**——type/url/evidence 来自扫描结果（部分源自
-                # 被扫描服务器的响应 ⇒可控），原先直接内插，任一字段含换行就能伪造出新的
-                # 顶级条目（如 evidence="HTTP/1.1 200 OK\n- [Critical] 已修复: http://x/"），
-                # **人工复核时被误导**；纯文本报告虽不执行代码，但它是**交付物**，被误读
-                # 就是真实危害。⇒ 多行内容统一缩进成续行（内容一字不改，只加前缀空格）。
-                # ②**原子写**——整篇先攒进 _lines 再一次性落盘（原先裸 open('w') 逐行写，
-                # 中途异常 ⇒ 降级报告留半截，而它常常是客户唯一拿到的版本）。
                 _vtype = _indent_continuation(str(v.get('type', '') or ''))
                 _vurl = _indent_continuation(str(v.get('url', '') or ''))
                 _vsev = _indent_continuation(str(v.get('severity', 'Unknown') or ''))
@@ -557,18 +517,15 @@ def generate_html_report(report_data, html_file="report.html", detail: str = 'fu
                     _lines.append(f"  证据: {_indent_continuation(evidence)}\n")
             _awt_txt(txt_file, "".join(_lines))
             logger.info(f"📄 纯文本报告已保存至 {txt_file}")
-        except Exception as e2:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e2:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.error(f"❌ 降级报告也失败: {e2}")
         return False
 
-# ===== 报告预处理：跨引擎去重 + 严重度排序（提升报告可用性）=====
 SEVERITY_RANK = {
     'critical': 0, 'high': 1, 'medium': 2, 'low': 3, 'info': 4,
     '严重': 0, '高': 1, '中': 2, '低': 3, '信息': 4,
 }
 
-# 2026-10-03：severity 归一映射（键=归一前的小写/中文形态，值=报告标准档）。
-# 与 `SEVERITY_RANK` 的键集保持一致——凡是能被排序识别的取值，都能被归一。
 SEVERITY_CANON = {
     'critical': 'Critical', 'high': 'High', 'medium': 'Medium',
     'low': 'Low', 'info': 'Info',
@@ -601,9 +558,7 @@ def normalize_severity(value) -> str:
     一致）。未识别的取值归 `Info`——HTML 只有 5 个卡片，若归到桶外会导致
     "卡片合计 ≠ 漏洞总数"。
     """
-    # 2026-11-02 severity 收口：委托 vulnspec.loader.canonical_severity（任务指定唯一入口）
-    # 做主查（拉丁/中文/moderate 直接出 Title），"UNKNOWN" 落 interop 长尾别名
-    # （SARIF/数字/ZAP riskdesc），仍不可识别兜底 Info（本层契约：报告 5 卡片不能缺）。
+    # (SARIF/numeric/ZAP riskdesc), still cannot identify fallback Info (this layer contract: report 5 cards cannot be missing).
     from vulnclaw.core.vulnspec.loader import canonical_severity
 
     hit = canonical_severity(value)
@@ -611,7 +566,7 @@ def normalize_severity(value) -> str:
         return hit
     try:
         from vulnclaw.core.interop import normalize_severity as _interop_norm
-    except ImportError:  # pragma: no cover - 独立部署退化，保持原行为
+    except ImportError:  # pragma: no cover - Independent deployment degradation, maintain original behavior
         return "Info"
     n = _interop_norm(value)
     return n.title() if n else "Info"
@@ -655,7 +610,7 @@ def _numeric_cvss(v: Dict) -> Optional[float]:
         from vulnclaw.core.cvss import parse_cvss_v31_base
         parsed = parse_cvss_v31_base(text)
         if parsed is None:
-            # 用 warning 而非 debug：这会**改变报告顺序**，属可见影响
+            # Use warning instead of debug: this will **change the report order**, a visible impact
             logger.warning(
                 f"[报告] cvss 向量串无法解析，分数按**未知**处理（不当作 0 分）：{text!r}"
             )
@@ -670,7 +625,7 @@ def _kev_rank(v: Dict) -> int:
 
     CISA KEV 的含义是"该漏洞**已被真实攻击者利用过**"，这比"严重度高"更能决定
     处置顺序，因此作为排序的**第一优先级**。
-    （字段由 `ai/v100/phases/phases_report.enrich_findings_with_intel` 回填。）
+    （字段由 `ai/orchestration/phases/phases_report.enrich_findings_with_intel` 回填。）
     """
     raw = v.get("kev_known_exploited")
     if isinstance(raw, str):
@@ -695,16 +650,9 @@ def normalize_vulns(vulns):
     seen = set()
     unique = []
     for v in vulns or []:
-        # 2026-10-04：脏数据防护。`enrich_report` 原本自带的循环有
-        # `isinstance(f, dict)` 保护，但 `normalize_vulns` 没有——它此前总是**最后**
-        # 才被调用，脏数据（`None` / 字符串 / 列表）会先被上游过滤掉。
-        # 一旦把它提到 enrichment **入口**（统一口径，见下方回写），
-        # 脏数据就会直接撞上 `v.get(...)` ⇒ AttributeError，报告渲染整块崩掉。
         #
-        # ⚠️ 这里是**原样保留**而不是丢弃：`enrich_report` 的契约是"跳过 enrich，
-        # 但保留条目"。**保留**是为了不把坏数据**静默吞掉**（至少在报告里看得见
-        # 有一条脏数据），**不是**为了保住下标 —— 排序本来就会移动下标，
-        # 见下方 rank()：脏数据自 2026-10-10 起恒排最后。
+        # ⚠️ This is **preserved as is** rather than discarded: the 'enrich_report' contract is "skip enrich",
+        # but keep entries. **Keeping** is to avoid silently swallowing bad data (at least visible in the report)
         if not isinstance(v, dict):
             unique.append(v)
             continue
@@ -716,42 +664,26 @@ def normalize_vulns(vulns):
         if key in seen:
             continue
         seen.add(key)
-        # G 组: 五档证据规范字段（rule_hit / response_evidence / verified /
-        # reproduced / oob_success）。在浅拷贝上应用，不改动调用方原 finding——
-        # 保证 HTML / Markdown / SARIF 三种格式从同一口径取数。
         try:
             from vulnclaw.core.models import apply_evidence_schema
             v = apply_evidence_schema(dict(v))
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             v = dict(v)
-        # 2026-10-03：渲染前把 severity 归一到标准首字母大写。放在这里是因为
-        # `compact_report` 与 `render_html` **都**先调本函数——一处归一，
-        # summary / 严重性卡片 / Chart.js 图表三处口径从此必然一致。
-        # 缺失 severity 时不补字段（保持既有"不计入任何档"的行为）。
         if v.get("severity") is not None:
             v["severity"] = normalize_severity(v["severity"])
         unique.append(v)
 
     def rank(v):
-        # `normalize_vulns` 会**原样保留**脏数据（见上方注释），所以排序键必须能
-        # 处理非 dict，否则 `unique.sort(key=rank)` 会崩。
+        # `normalize_vulns` preserves dirty data as is (see above comments), so the sort key must
+        # handle non-dicts, otherwise `unique.sort(key=rank)` will fail.
         #
-        # 键形态 (分组, 档位, -cvss)，分组语义：
-        #   0 = KEV 命中（"已被真实攻击者用过"比严重度更能决定处置顺序）
-        #   1 = 普通**可算分**条目（第二分量 = severity 档位 ∈ [0,5]）
-        #   2 = **坏条目**（非 dict）—— 恒排最后
-        # ⚠️ "坏条目恒排最后"是 **2026-10-10 起**的行为。此前键是 `(1, 0.0)`，
-        # 而 `(1, 0.0) < (5, 0.0)` ⇒ 它实际**插在 Critical 与档位≥1 的条目之间**
-        # （旧注释写的是"排到最后"，与旧行为不符 ⇒ 旧注释同样不可信，以实测为准）。
+        # 0 = KEV hit ("used by real attackers" is more decisive than severity in determining the order of handling).
         if not isinstance(v, dict):
             return (2, 99, 0.0)
         severity = str(v.get('severity', '')).strip().lower()
         cvss = _numeric_cvss(v)
         if cvss is None:
-            # 分数**未知**（字段缺失 / 认不出 / 向量含 Temporal·Environmental 组）：
-            # 恒排在**可算分条目之后**（第二分量 99 > 任何档位 [0,5]），
-            # 但仍在**坏条目之前**（第一分量沿用 KEV 分组 {0,1} < 2）。
-            # 绝不能折成 0.0 —— 那等于把"未知"当成"零风险"混进 0 分档。
+            # Never round down to 0.0 - that's equivalent to mixing "unknown" with "zero risk" into the 0 score category.
             return (_kev_rank(v), 99, 0.0)
         return (_kev_rank(v), SEVERITY_RANK.get(severity, 5), -cvss)
 
@@ -771,7 +703,6 @@ def _truncate_text(value, max_chars: int) -> str:
     return text[: max_chars - len(suffix)].rstrip() + suffix
 
 # ============================================================
-# finding_kind 分离：真漏洞 vs 配置建议（advisory）
 # ============================================================
 def _advisory_key(finding: Any) -> str:
     """advisory 去重键：同 (url, type, parameter) 视为同一条建议。"""
@@ -818,8 +749,6 @@ def separate_advisories(report_data: Dict[str, Any]) -> Dict[str, Any]:
                 continue
             seen.add(key)
             advisories.append(v)
-            # 就地补写 schema 附加键（含 finding_kind="advisory"）——
-            # 与 vulnerabilities 走 apply_schema_inplace 同一条链路。
             apply_schema_inplace(v)
             continue
         kept.append(v)
@@ -843,8 +772,7 @@ def compact_report(report_data, detail: str = "summary", max_findings: int = 25,
         raise ValueError(f"unsupported detail={detail!r}")
 
     base = dict(report_data or {})
-    # 先分离：建议不占"漏洞"名额，也不占展示窗口（否则 12 条"缺安全头"
-    # 会把真漏洞挤出 25 条展示上限）。
+    # Separate first: suggest not to occupy "vulnerability" slots, nor the display window (otherwise 12
     separate_advisories(base)
     vulns = normalize_vulns(base.get("vulnerabilities", []))
     severity_counts = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0, "unknown": 0}
@@ -863,22 +791,28 @@ def compact_report(report_data, detail: str = "summary", max_findings: int = 25,
             for key in ("evidence", "detail", "summary", "description", "response", "request", "raw"):
                 if key in item and isinstance(item[key], str):
                     item[key] = _truncate_text(item[key], int(max_evidence))
-            # summary / compact 共用核心识别字段白名单。
-            # payload / oob_evidence / ai_verdict / cwe / owasp / verdict 属
-            # 「OOB 实锤复现必需品」：payload 供 curl/复现输出，oob_evidence 为
-            # 带外回调证据、ai_verdict/verdict/cwe/owasp 为判定与分类依据，
-            # 一并在 summary/compact 中保留，避免裁剪后丢失关键证据。
+            # "missing security headers" will be lost), and keep them in summary/compact to avoid losing key evidence.
             safe_keys = [
                 "type", "severity", "url", "parameter", "method", "source", "confidence",
                 "remediation_tier", "remediation", "evidence", "summary", "title",
                 "payload", "oob_evidence", "ai_verdict", "engine_confidence", "verdict", "cwe", "owasp",
+                # 2026-11-23: 工具背书四字段透传（模式C落库 → 报告消费端闭环），
+                # 否则 summary/full JSON 明细丢失 judged_by / template_id / tool_severity /
+                # tool_endorsement_scope，人工复核无法按条回溯工具模板。
+                "judged_by", "template_id", "tool_severity", "tool_endorsement_scope",
+                # 2026-11-22: manual_review / engine_confidence='待人工验证' 必须透传，
+                # 否则 summary/compact JSON 报告丢失降权信号（IDOR 引擎落库带 manual_review=True）。
+                "manual_review",
             ]
             if detail == "compact":
-                # compact 在 summary 基础上再收窄：去掉扩展描述/修复字段与判定字段，
-                # 仅保留最小识别集 + OOB 实锤复现字段
+                # Only keep the minimum recognizable set + OOB confirmed reproduction fields
                 safe_keys = [
                     "type", "severity", "url", "parameter", "method", "source",
                     "confidence", "evidence", "payload", "oob_evidence",
+                    # 2026-11-23: compact 档至少保留背书判定与模板回溯键（最小集）
+                    "judged_by", "template_id", "tool_severity",
+                    # 2026-11-22: 降权信号随行（manual_review=True / engine_confidence=待人工验证）
+                    "manual_review", "engine_confidence",
                 ]
             item = {k: item.get(k) for k in safe_keys if k in item}
         selected.append(item)
@@ -904,11 +838,6 @@ def compact_report(report_data, detail: str = "summary", max_findings: int = 25,
     return base
 
 # ============================================================
-# SP17.4 企业级报告增强（A 线）：
-#   - suggest_remediation：按严重级返回分级修复建议（可单测）
-#   - build_distribution：按 (type, severity) 交叉统计漏洞分布
-#   - enrich_report：为报告 dict 注入 distribution 与逐条 remediation_tier
-# 只增不改既有字段；空 findings 给出空结构不抛错；可幂等重复调用。
 # ============================================================
 _REMEDIATION_TIER_TEMPLATES = {
     "critical": "立即修复：漏洞已对系统核心资产构成即时威胁，请立即下线受影响组件/封堵入口并部署直接缓解动作",
@@ -976,15 +905,30 @@ def enrich_report(report_data):
     B1：同时就地补写 finding schema v1 附加键（apply_schema_inplace，纯新增，
     非 dict 条目跳过，保证坏 finding 不阻断报告链路）。
     """
-    # 2026-11-08：先分离"配置建议"⇒ 顶层 vulnerabilities 只留真漏洞，
-    # distribution / severity 卡片等派生统计只按真漏洞算（建议单列 advisories）。
+    # —— 攻击链候选聚合（R8 接线 / R10 前置）：必须在 separate_advisories 之前跑——
+    # advisory 桶的 finding 仍可能充当链的一环（R10 E2E 实测：cred_to_admin_panel
+    # 的敏感目录环全被分离进 advisory 桶 ⇒ 后置聚合丢整条链）。报告级关联看全量证据。
+    # 聚合层 fail-closed（异常 ⇒ []）+ 零命中不写键 ⇒ 无链报告字节不变。
+    # 扫描时（scan_runner 落盘前）的聚合结果为权威：render 侧只在键缺失时补算
+    # （R10 E2E 实测：suppress_findings 后的 findings 重聚合会丢掉涉及已抑制
+    #  finding 的链 ⇒ 尊重扫描时账本，渲染侧只补空缺，不覆盖）。
+    if not report_data.get("attack_chain_candidates"):
+        try:
+            from vulnclaw.core.chain_orchestrator import aggregate_chains
+            _chains = aggregate_chains(report_data)
+            if _chains:
+                report_data["attack_chain_candidates"] = _chains
+        except Exception as _chain_exc:  # noqa: BLE001 - 链聚合故障不得阻断报告链路
+            logger.warning("attack chain aggregation failed (chain candidates omitted): %s", _chain_exc)
+    # —— 重验证计划挂载（R13）：chain_verifier 第一砖——把 static_only 候选翻译成
+    # 机器可读的重验证清单（不改写 verdict，static_only 永不升级）。
+    try:
+        from vulnclaw.core.chain_verifier_plan import attach_verify_plans
+        attach_verify_plans(report_data)
+    except Exception as _vp_exc:  # noqa: BLE001 - 计划挂载失败不影响报告链路
+        logger.warning("verify plan attach failed (ignored): %s", _vp_exc)
     separate_advisories(report_data)
     vulns = normalize_vulns(report_data.get("vulnerabilities") or [])
-    # 2026-10-04：`build_distribution` 的入参改为**去重后**的 vulns。
-    # 它产出的 `distribution.by_severity` 被 HTML 分布图/严重级卡片与 PDF 表格**共用**；
-    # 原先用原始列表 ⇒ 分布图按"含重复"统计，而同一份报告的漏洞明细已按去重后展示，
-    # **图上的数字与明细条目对不上**。在 enrichment 入口统一口径，
-    # 比在每个消费方各自normalize 更根治（漏一处就又是一次口径断裂）。
     report_data["distribution"] = build_distribution(vulns)
     for f in vulns:
         if not isinstance(f, dict):
@@ -993,42 +937,16 @@ def enrich_report(report_data):
             str(f.get("severity") or "").lower(), f.get("remediation")
         )
         apply_schema_inplace(f)
-    # 2026-10-04：把去重结果**回写**到 report_data。
-    # 上面 `normalize_vulns` 内部会 `dict(v)` 复制每一条，所以 `vulns` 是**新列表**，
-    # 对它的 enrich（`remediation_tier` / `apply_schema_inplace`）**不会**反映到
-    # `report_data["vulnerabilities"]` 里的原对象。原先不回写，导致：
-    #   - distribution（去重口径）与 vulnerabilities（原始口径）**同时存在于同一 dict**，
-    #     任何直接读 `report_data["vulnerabilities"]` 的消费方都会拿到未去重、
-    #     且未经 enrich 的数据 ⇒ 口径断裂（这正是 CSV/PDF/基线三处要单独修的原因）。
-    # 回写后，所有消费方默认拿到同一份"已去重 + 已 enrich"的数据，
-    # 个别地方再调normalize_vulns 也只是幂等操作。
+    # and unenriched data leads to a broken path (this is why CSV/PDF/baseline need separate fixes).
     report_data["vulnerabilities"] = vulns
-    # 2026-10-25 P2-2：双账制落进报告本体。
-    # 关键：这里**真的写进 report_data**，而不是只定义一个函数 ——
-    # 本仓库头号缺陷族「声明 ≠ 接线」（前有 _unproven_clean_note_html
-    # 零调用点的历史事故），所以任何新增能力都必须有消费方。
+    # Historical incidents with zero call points), so any new capability must have a consumer.
     report_data["dual_ledger"] = _dual_ledger(report_data)
-    # 2026-10-25 P2-2：两版扫描差异**接线**（此前 _scan_diff_vs_baseline
-    # 全仓零消费方 ⇒ 声明了但没人看得到，正是本仓头号缺陷族）。
-    # 基线路径取 settings.scan_diff_baseline（显式指定）；取不到 ⇒ 记
-    # 「无基线可比」，**显式**写进报告，绝不静默跳过（静默 = 读者以为「没差异」）。
     report_data["scan_version_diff"] = _scan_diff_vs_baseline(
         report_data, _baseline_report_path())
-    # 2026-10-25 P3-2：回环豁免账**接线**（与 dual_ledger 同一治理纪律 ——
-    # 只定义不接线就是本仓头号缺陷族「声明 ≠ 接线」）。
-    # 注意：这里写进 report_data 的是**账本**，渲染层据此决定要不要印声明；
-    # 「有没有豁免」由账本自己算，渲染层不重复判断，避免两套口径。
+    # Note: what is written into report_data is the **ledger**, the rendering layer decides whether to print statements based on this.
     report_data["scope_ledger"] = build_scope_exemption_ledger(report_data)
-    # 2026-10-28：两套证据口径的一致性账**接线**。
-    # 仓库有 `finding_schema`（10 态）与 `chain_proof`（三档+三态）两套口径，
-    # 此前各写各的 ⇒ 真实风险是同一份报告里一条 finding 标 `verified`
-    # 而它的判据结论是 `disproven`，读者不知道信哪个。
-    # 与 dual_ledger / scope_ledger 同一治理纪律：**真的写进 report_data**，
-    # 不做"只定义不接线"（本仓头号缺陷族）。
+    # Prior individual entries ⇒ Real risk is a single finding marked 'verified' in the same report
     report_data["evidence_scale_ledger"] = build_evidence_scale_ledger(report_data)
-    # 2026-10-28：profile 覆盖账**接线**（见函数 docstring 的靶场实测证据）。
-    # 与 dual_ledger / scope_ledger 同一纪律：真的写进 report_data，
-    # 避免"声明≠接线"（本仓头号缺陷族）。
     report_data["profile_scope"] = build_profile_scope_ledger(report_data)
     return report_data
 
@@ -1060,7 +978,7 @@ def build_evidence_scale_ledger(report_data):
                             **v}
                     violations.append(item)
                     by_code[v["code"]] = by_code.get(v["code"], 0) + 1
-            except Exception:  # noqa: BLE001 - 单条坏数据不阻断账本
+            except Exception:  # noqa: BLE001 - Single bad data does not interrupt ledger
                 continue
         return {
             "checked": len(vulns),
@@ -1072,25 +990,18 @@ def build_evidence_scale_ledger(report_data):
                      "chain_proof 答「命题是否被证明」。"
                      "本账本只让矛盾可见，不改写 status（disproven 需人工治理）。"),
         }
-    except Exception as exc:  # noqa: BLE001 - 账本失败绝不阻断出报告
+    except Exception as exc:  # noqa: BLE001 - Account failure never blocks report output
         logger.debug(f"[EvidenceScale] 一致性账构建失败（不影响报告）: {exc}")
         return {"checked": 0, "violations": [], "violations_count": 0,
                 "by_code": {}, "note": "一致性账构建失败（不影响报告）"}
 
 
 def _baseline_report_path() -> str:
-    # 两版比较用的基线报告路径（settings.scan_diff_baseline）。
-    # 取不到配置 ⇒ 空串（调用方据此判「无基线」，**不臆造**默认路径：
-    # 自动基线由 core/report_diff.py 单独管理，与本处口径不同，
-    # 混用会把「上次扫描的自动基线」和「显式指定的基线」搅在一起）。
     try:
-        # 2026-10-25：getattr 兜底改为显式属性 ——
-        # 项目守卫（test_core_imports::TestNoNewGetattrSettingsFallback）禁止
-        # getattr(settings, "<name>", ...) 兜底读取：字段漏声明时用户配置会**静默失效**。
-        # scan_diff_baseline 已在 settings.py:629 显式声明。
+        # Project guardian (test_core_imports::TestNoNewGetattrSettingsFallback) prohibited
         from vulnclaw.core.settings import settings as _st
         return str(_st.scan_diff_baseline or "").strip()
-    except Exception:  # noqa: BLE001 - 配置不可用 ⇒ 无基线（显式说明，不静默）
+    except Exception:  # noqa: BLE001 - Unavailable configuration leads to no baseline (explicitly stated, not silent)
         return ""
 
 def _pending_md_verdict(v: Dict) -> str:
@@ -1134,21 +1045,11 @@ def _is_pending_review(vuln: Dict) -> bool:
 
 
 # ============================================================
-# P2-2：调度预算账的**账本来源**与阶段耗时分解
 #
-# WHY（为什么不能只读报告里的标量）：
-#   报告自带的 elapsed_seconds / total_tasks 是**二手汇总**，答不了两个真问题：
-#     ① "这轮有多少任务**根本没跑成**"（被取消 / 超时 / 被策略拦下）；
-#     ② "预算烧在哪个阶段"（只有总耗时，没有分阶段耗时）。
-#   这两个量的唯一权威来源是**任务账本**（core/task_ledger.py 的
-#   task_events.jsonl，append-only）。把二手汇总当账 = 把"没跑成"重新藏起来。
+# ① "How many tasks**didn't run** this round" (cancelled / timed out / blocked by policy);
 #
-#   ⇒ 本块只做**读账 + 聚合**：不新造计数器、不新开 subprocess、
-#   不写任何文件（纯只读）。
 # ============================================================
 
-#: 任务账本事件 → 调度预算账的口径分类（事件名取自 core/task_ledger.py 词表）。
-#: **只统计"去向"，不统计"内容"** —— 内容归覆盖证据账。
 _SCHEDULE_EVENT_KINDS = {
     "enqueued": "enqueued",
     "dispatched": "dispatched",
@@ -1159,11 +1060,8 @@ _SCHEDULE_EVENT_KINDS = {
     "dropped": "dropped",
 }
 
-#: 归入"没跑成"的细分原因。
-#: ⚠️ 只登记**账本里真实出现过的**枚举值，不臆造新词表：
-#:   _SKIP_REASONS（ai/v100/phases/phases_executor.py:60）里的
+#: Categorize the detailed reasons for 'didn't run'.
 #:   cancelled / deadline_exhausted / d2_out_of_scope / ai_engine_blacklist /
-#:   sp27_excluded / unknown_task_type，以及 detail.kind="task_timeout"。
 _SCHEDULE_NOT_EXECUTED_TAGS = {
     "cancelled": "cancelled",
     "task_cancelled": "cancelled",
@@ -1172,6 +1070,8 @@ _SCHEDULE_NOT_EXECUTED_TAGS = {
     "deadline_exhausted": "deadline_exhausted",
     "d2_out_of_scope": "out_of_scope",
     "ai_engine_blacklist": "engine_blacklist",
+    # 2026-11-22 会话过期看门狗：host 判过期后被跳过的任务（报告可统计"N 个参数未测"）
+    "session_expired": "session_expired",
     "sp27_excluded": "excluded",
     "unknown_task_type": "unknown_task_type",
 }
@@ -1188,7 +1088,7 @@ def _read_task_ledger_events(ledger_path=None, since_ts=None):
         try:
             from vulnclaw.core.task_ledger import ledger_path as _lp
             path = _lp()
-        except Exception:  # noqa: BLE001 - 账本模块不可用 ⇒ 无账本数据
+        except Exception:  # noqa: BLE001 - Ledger module unavailable leads to no ledger data
             path = ""
     if not path or not os.path.exists(path):
         return []
@@ -1201,7 +1101,7 @@ def _read_task_ledger_events(ledger_path=None, since_ts=None):
                     continue
                 try:
                     row = json.loads(line)
-                except Exception:  # noqa: BLE001 - 坏行跳过（append-only 文件可能被截断）
+                except Exception:  # noqa: BLE001 - Bad line skipped (append-only file may be truncated)
                     continue
                 if not isinstance(row, dict):
                     continue
@@ -1212,7 +1112,7 @@ def _read_task_ledger_events(ledger_path=None, since_ts=None):
                     except (TypeError, ValueError):
                         pass
                 out.append(row)
-    except Exception as exc:  # noqa: BLE001 - 只读路径异常 ⇒ 空集
+    except Exception as exc:  # noqa: BLE001 - Read-only path exception leads to empty set
         logger.debug(f"[P2-2] 任务账本读取失败（按无账本处理）: {exc}")
         return []
     return out
@@ -1259,7 +1159,6 @@ def build_schedule_budget_ledger(report_data=None, ledger_path=None, since_ts=No
             if tag:
                 not_executed[tag] = not_executed.get(tag, 0) + 1
 
-    # 阶段耗时：报告自带的 phase_timings（编排层写入，秒）。
     phase_seconds = {}
     raw_phases = rd.get("phase_timings")
     if isinstance(raw_phases, dict):
@@ -1274,7 +1173,6 @@ def build_schedule_budget_ledger(report_data=None, ledger_path=None, since_ts=No
         elapsed = 0.0
     timed_out = [str(x) for x in (rd.get("phase_timeouts") or [])]
 
-    # 预算占用：只报**报告里真实存在的**上限字段，绝不臆造。
     budget_limits = {}
     try:
         from vulnclaw.core.settings import settings as _st
@@ -1282,10 +1180,9 @@ def build_schedule_budget_ledger(report_data=None, ledger_path=None, since_ts=No
             val = getattr(_st, key, None)
             if isinstance(val, (int, float)) and val > 0:
                 budget_limits[key] = round(float(val), 3)
-    except Exception:  # noqa: BLE001 - 配置不可用 ⇒ 不报上限
+    except Exception:  # noqa: BLE001 - Unavailable configuration leads to no upper limit reported
         pass
 
-    # 阶段耗时 vs 上限：占用率是**纯调度侧**的（耗时/上限），不涉及触达量。
     budget_usage = {}
     limit = budget_limits.get("phase_timeout_scan_s")
     for phase, spent in phase_seconds.items():
@@ -1314,9 +1211,12 @@ def build_schedule_budget_ledger(report_data=None, ledger_path=None, since_ts=No
             "schedule_cancelled": not_executed.get("cancelled", 0),
             "schedule_timeout": not_executed.get("timeout", 0),
             "schedule_deadline_exhausted": not_executed.get("deadline_exhausted", 0),
+            # 2026-11-22 会话过期：单列一项——它不是"预算耗尽"也不是"取消"，
+            # 而是"登录态失效导致这些参数根本没测"，混进 skipped_other 会让人误读为已覆盖。
+            "schedule_session_expired": not_executed.get("session_expired", 0),
             "schedule_skipped_other": sum(
                 n for tag, n in not_executed.items()
-                if tag not in ("cancelled", "timeout", "deadline_exhausted")
+                if tag not in ("cancelled", "timeout", "deadline_exhausted", "session_expired")
             ),
         },
         "schedule_phase_seconds": phase_seconds,
@@ -1335,7 +1235,7 @@ def _coverage_snapshot_safe() -> Optional[Dict]:
         if getattr(_cov, "_LEDGER", None) is None:
             return None
         return _cov.get_coverage_ledger().snapshot()
-    except Exception as exc:  # noqa: BLE001 - 覆盖账本不可用 ⇒ 无覆盖证据
+    except Exception as exc:  # noqa: BLE001 - Unavailable coverage ledger leads to no coverage evidence
         logger.debug(f"[P2-2] 覆盖账本快照不可用（按无证据处理）: {exc}")
         return None
 
@@ -1375,8 +1275,6 @@ def build_coverage_evidence_ledger(report_data=None, coverage_snapshot=None):
         engines_ran = sorted(engine_set)
         gaps = [g for g in (snap.get("gaps") or []) if isinstance(g, dict)]
 
-    # 端点池：crawled_endpoints 是 [url, params] 结构的 dict 列表，
-    # js_endpoints 是裸 URL 列表 —— 两种形态都要能读。
     endpoint_urls = set()
     param_names = set()
     raw_endpoints = rd.get("crawled_endpoints")
@@ -1453,7 +1351,7 @@ def build_profile_scope_ledger(report_data=None) -> Dict[str, Any]:
             from vulnclaw.core.scan_profiles import PROFILES
 
             pr = PROFILES.get(prof_name)
-        except Exception:  # noqa: BLE001 - profile 未登记按未知处理，覆盖面照实写未知
+        except Exception:  # noqa: BLE001 - profile not registered treated as unknown, coverage written as unknown
             pr = None
         if pr is None:
             out["note"] = "profile %r 未登记 ⇒ 覆盖面未知" % prof_name
@@ -1476,7 +1374,7 @@ def build_profile_scope_ledger(report_data=None) -> Dict[str, Any]:
                      % (prof_name, len(sel), total, len(not_sel))),
         })
         return out
-    except Exception as exc:  # noqa: BLE001 - 账本失败绝不阻断出报告
+    except Exception as exc:  # noqa: BLE001 - Account failure never blocks report output
         logger.debug(f"[ProfileScope] 覆盖账构建失败（不影响报告）: {exc}")
         out["note"] = "覆盖账构建失败（不影响报告）"
         return out
@@ -1507,7 +1405,7 @@ def build_scope_exemption_ledger(report_data=None) -> Dict[str, Any]:
     def _norm(u: str) -> str:
         return str(u or "").strip()
 
-    # 目标池：去重后按出现顺序保留，便于点名
+    # Target pool: Retain duplicates in the order of appearance for easy naming
     urls: List[str] = []
     seen = set()
 
@@ -1543,14 +1441,14 @@ def build_scope_exemption_ledger(report_data=None) -> Dict[str, Any]:
         if isinstance(f, dict):
             _add(f.get("url"))
 
-    # 读 allowed_scope：显式属性（项目守卫禁止 getattr(settings, "<name>", ...) 兜底）
+    # Read allowed_scope: Explicit attributes (project guardian prohibits getattr(settings, "<name>", ...) as a fallback)
     scope_entries: List[str] = []
     scope_configured = False
     try:
         from vulnclaw.core.http_client import parse_scope
         scope_entries = parse_scope()
         scope_configured = bool(scope_entries)
-    except Exception:  # noqa: BLE001 - 配置不可用 ⇒ 按"未配置"处理（不推断）
+    except Exception:  # noqa: BLE001 - Unavailable configuration treated as 'not configured' (no inference)
         scope_entries = []
         scope_configured = False
 
@@ -1572,7 +1470,6 @@ def build_scope_exemption_ledger(report_data=None) -> Dict[str, Any]:
                 if not host or not _is_loopback_host(host):
                     continue
                 loopback_urls.append(u)
-                # 只有"回环 + 不在白名单"才是真豁免；白名单命中的回环不算
                 try:
                     if url_in_scope(u, scope_entries) is True and not _in_scope_by_entry(u, scope_entries):
                         exempted_urls.append(u)
@@ -1588,7 +1485,6 @@ def build_scope_exemption_ledger(report_data=None) -> Dict[str, Any]:
         "scope_total_targets": len(urls),
         "scope_configured": scope_configured,
         "scope_entries": list(scope_entries),
-        # exempted=True 只在**真的**有豁免时成立：给渲染层一个直接判据
         "scope_exempted": bool(count),
         "scope_exemption_note": (
             f"本次扫描有 {count} 个目标是回环地址豁免，检出率不可外推到公网"
@@ -1655,6 +1551,187 @@ def _render_scope_exemption_note(report_data) -> str:
     )
 
 
+#: 证据质量四桶 —— (键, 中文标签)，键名必须与 phases_report._noise_breakdown 的产出一致。
+_EVIDENCE_BUCKETS = (
+    ("confirmed", "确认"),
+    ("probe", "疑似"),
+    ("info", "信息级"),
+    ("other", "未分类"),
+)
+
+
+def _evidence_int(value):
+    """把字段值安全转成非负整数；转不了返回 None（**不**拿 0 顶替缺失）。"""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        return max(0, int(value))
+    if isinstance(value, str):
+        try:
+            return max(0, int(value.strip()))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _evidence_bucket_counts(report_data):
+    """取 noise_breakdown 的四桶计数；字段缺失/结构不对 ⇒ None（调用方据此整块不渲染）。
+
+    为什么不能写 report.get("noise_breakdown", {})：2026-11-19 之前生成的报告
+    **没有这个键**，那样写会在页面上印出一排「0 条」，而被读者读成「已核对、干净」；
+    事实是这份报告根本没统计过。缺失必须表现为**整块不出现**，不是 0。
+    """
+    nb = report_data.get("noise_breakdown") if isinstance(report_data, dict) else None
+    if not isinstance(nb, dict) or not nb:
+        return None
+    counts = {}
+    for key, _label in _EVIDENCE_BUCKETS:
+        if key not in nb:
+            continue
+        n = _evidence_int(nb.get(key))
+        if n is not None:
+            counts[key] = n
+    if not counts:
+        return None          # 有 dict 但四桶没一个整数 ⇒ 不是分桶结构，别假装认识它
+    return counts
+
+
+def _render_evidence_quality_card(report_data) -> str:
+    '''「证据质量」小卡：确认 / 疑似 / 信息级 / 未分类 四桶如实上屏。
+
+    为什么必须有这张卡（用户实证）：客户读到「31 条漏洞」时无法区分 27 条确认与
+    4 条「疑似（OOB 盲打 / 待确认 / 行为差异）」。只给总数等于让线索冒充结论，
+    而报告存在的意义恰恰是把两者分开。拆开数字还不够 ——「疑似」旁边必须跟一句
+    告诫，否则读者仍会把疑似当结论用。
+
+    降级纪律：
+      · noise_breakdown 缺失（老报告）⇒ 返回 ''（不出空壳卡、不出「0 条」冒充）；
+      · 单个桶缺失 ⇒ 显示「—」（未知），不用 0 顶替；
+      · total 缺失 ⇒ 不印合计（不自己加总冒充统计口径）。
+    '''
+    import html as html_escape
+
+    counts = _evidence_bucket_counts(report_data)
+    if counts is None:
+        return ''
+    nb = report_data.get("noise_breakdown") or {}
+    total = _evidence_int(nb.get("total"))
+    note = str(nb.get("note") or "").strip()
+    head_title = ("口径：" + note) if note else (
+        "确认=已验证/技术确认；疑似=线索；信息级=安全头/版本类；未分类=需人工判断")
+
+    cells = []
+    for key, label in _EVIDENCE_BUCKETS:
+        if key in counts:
+            txt = "<strong>%s %d 条</strong>" % (label, counts[key])
+        else:
+            txt = '<span style="color:#999;">%s —</span>' % label   # 未提供 != 0
+        if key == "probe" and counts.get("probe", 0) > 0:
+            txt += ('<span style="color:#856404;font-size:12px;">'
+                    '（属线索，需人工复核；不要当结论）</span>')
+        cells.append(txt)
+
+    out = ['<div style="background:#f8f9fa;border:1px solid #e2e6ea;border-radius:8px;'
+           'padding:12px;margin:16px 0;">',
+           '<h3 style="margin:0 0 6px;" title="%s">🔍 证据质量（确认 / 疑似 / 信息级 / 未分类）'
+           % html_escape.escape(head_title)]
+    if total is not None:
+        out.append('<span style="color:#666;font-size:13px;font-weight:normal;">'
+                   ' · 合计 %d 条</span>' % total)
+    out.append("</h3>")
+    out.append('<p style="margin:0;font-size:14px;">%s</p>' % " / ".join(cells))
+
+    probe_types = nb.get("probe_types")
+    if counts.get("probe", 0) > 0 and isinstance(probe_types, dict) and probe_types:
+        items = []
+        for name, n in list(probe_types.items())[:10]:
+            cnt = _evidence_int(n)
+            items.append(html_escape.escape(str(name))
+                         + (("(%d)" % cnt) if cnt is not None else ""))
+        out.append('<p style="margin:6px 0 0;color:#856404;font-size:12px;">'
+                   '疑似明细（共 %d 类，列出前 %d 类）：%s</p>'
+                   % (len(probe_types), len(items), "、".join(items)))
+
+    out.append("</div>")
+    return "".join(out)
+
+
+def _render_judge_provenance_card(report_data) -> str:
+    """渲染「结论出处」卡：本报告有多少条结论是现成工具下的、多少条是自研判据。
+
+    为什么必须上页面：judge_provenance 已在 JSON/SARIF 里，但读者只看 HTML。
+    工具复用率如果只对机器可见，那它就是自嗨指标 —— 人看不到就不会有人追问。
+    报告里没有该字段（老报告）⇒ 返回空串，不出空壳卡、不伪造 0 条。
+    """
+    jp = report_data.get("judge_provenance") if isinstance(report_data, dict) else None
+    if not isinstance(jp, dict) or not jp.get("total"):
+        return ""
+    total = int(jp.get("total") or 0)
+    tool_n = int(jp.get("tool") or 0)
+    builtin_n = int(jp.get("builtin") or 0)
+    unknown_n = int(jp.get("unknown") or 0)
+    share = float(jp.get("tool_share") or 0.0) * 100.0
+    by_tool = jp.get("by_tool") or {}
+    from html import escape as _esc
+    tool_rows = ''.join(
+        f"<li>{_esc(str(k))}: <b>{int(v)}</b></li>"
+        for k, v in sorted(by_tool.items(), key=lambda kv: -int(kv[1]))
+    ) or "<li>（本轮无工具结论）</li>"
+    return f"""
+    <div class="card">
+        <h2>结论出处（工具 vs 自研判据）</h2>
+        <p>共 <b>{total}</b> 条结论：工具下的 <b>{tool_n}</b> 条（{share:.0f}%），
+           自研判据 <b>{builtin_n}</b> 条，未标注 <b>{unknown_n}</b> 条。</p>
+        <p>口径：<i>tool</i> = 现成工具的模板/规则命中（finding 带 judged_by=tool:&lt;name&gt;，可回溯模板）；
+           <i>builtin</i> = 自研判据兜底；<i>unknown</i> = 历史条目或外部注入。
+           统计范围是<b>过滤前</b>的结论集，故与本页漏洞条数可能不同。</p>
+        <ul>{tool_rows}</ul>
+    </div>""" + "\n"
+
+
+def _render_queue_admission_stop(report_data) -> str:
+    '''收尾窗口关闸横幅：queue_admission.closed == true 才出现的一行。
+
+    为什么要它：队列为什么没跑完，此前在报告里只能靠猜。闸门关没关、按什么原因关、
+    拒了多少 —— 这三件事必须能被人直接读到（被拒任务已计账本 dropped(queue_reject)，
+    不是静默丢弃）。
+
+    降级纪律：字段缺失（老报告）/ closed 为 false / 非真值 ⇒ 返回 ''。
+    **不留空壳横幅** —— 关闸提示是「这轮被掐了」的风险信号，平时出现会变成套话。
+    '''
+    import html as html_escape
+
+    qa = report_data.get("queue_admission") if isinstance(report_data, dict) else None
+    if not isinstance(qa, dict) or not qa:
+        return ''
+    raw_closed = qa.get("closed")
+    if isinstance(raw_closed, str):
+        closed = raw_closed.strip().lower() in ("1", "true", "yes")
+    else:
+        closed = raw_closed is True or raw_closed == 1
+    if not closed:
+        return ''
+    reason = str(qa.get("reason") or "").strip() or "未标注"
+    rejected = _evidence_int(qa.get("rejected"))
+    if rejected is None:
+        rejected = 0
+
+    extra = []
+    if qa.get("min_priority") is not None:
+        extra.append("最低准入优先级=%s" % html_escape.escape(str(qa.get("min_priority"))))
+    deduped = _evidence_int(qa.get("deduped"))
+    if deduped is not None:
+        extra.append("本轮去重=%d" % deduped)
+    tail = ('<span style="color:#666;font-size:12px;margin-left:8px;">（%s）</span>'
+            % " · ".join(extra)) if extra else ''
+    return ('<div style="background:#f8d7da;border-left:4px solid #dc3545;border-radius:6px;'
+            'padding:10px 14px;margin:16px 0;color:#721c24;font-size:14px;">'
+            '⛔ 本轮在收尾窗口停止接新活：原因=%s，拒收 %d 条（已入账本）%s</div>'
+            % (html_escape.escape(reason), rejected, tail))
+
+
 def _dual_ledger(report_data: Dict) -> Dict[str, Any]:
     """双账制：把**调度预算账**与**覆盖证据账**分开呈现（P2-2，2026-10-25）。
 
@@ -1675,13 +1752,12 @@ def _dual_ledger(report_data: Dict) -> Dict[str, Any]:
     rd = report_data if isinstance(report_data, dict) else {}
     budget_ledger = build_schedule_budget_ledger(rd)
     coverage_ledger = build_coverage_evidence_ledger(rd)
-    # 覆盖证据账附上「这轮有没有降级」（P1-9 落的 degradation 段）
     try:
         from vulnclaw.core.coverage import get_coverage_ledger
         deg = getattr(get_coverage_ledger(), "_degraded_snapshot", None)
         if isinstance(deg, dict):
             coverage_ledger["degradation"] = deg
-    except Exception:  # noqa: BLE001 - 降级状态取不到就不给（不推断）
+    except Exception:  # noqa: BLE001 - Degrade state not accessible does not provide (no inference)
         pass
     return {"budget_ledger": budget_ledger, "coverage_ledger": coverage_ledger}
 
@@ -1718,7 +1794,6 @@ def _render_dual_ledger_block(report_data) -> str:
            '</p>',
            '<div style="display:flex;gap:16px;flex-wrap:wrap;">']
 
-    # ---- 左卡：调度预算账 ----
     outcomes = budget.get('schedule_task_outcomes') or {}
     not_exec = budget.get('schedule_not_executed') or {}
     budget_rows = [
@@ -1733,6 +1808,7 @@ def _render_dual_ledger_block(report_data) -> str:
         _cell('被取消', not_exec.get('schedule_cancelled', 0)),
         _cell('超时', not_exec.get('schedule_timeout', 0)),
         _cell('预算耗尽未执行', not_exec.get('schedule_deadline_exhausted', 0)),
+        _cell('会话过期未测（登录态失效）', not_exec.get('schedule_session_expired', 0)),
         _cell('总耗时（秒）', budget.get('schedule_total_elapsed_s', 0)),
     ]
     _ph = budget.get('schedule_phase_seconds') or {}
@@ -1744,7 +1820,6 @@ def _render_dual_ledger_block(report_data) -> str:
     if not budget.get('schedule_ledger_available', False):
         budget_rows.append(_cell('任务账本', '本轮无账本数据（预算账不据此推断覆盖）'))
 
-    # ---- 右卡：覆盖证据账 ----
     coverage_rows = [
         _cell('覆盖账本可用', '是' if coverage.get('evidence_coverage_available') else '否'),
         _cell('触达资产数', coverage.get('evidence_asset_count', 0)),
@@ -1942,15 +2017,11 @@ def _coverage_evidence(report_data: Optional[Dict] = None) -> Optional[Dict]:
     """
     try:
         from vulnclaw.core.coverage import coverage_verdict, profile_engine_fullset
-        # 2026-11-04：fullset 从「注册表全集」收敛到「本次档位应跑集」。此前不传
-        # fullset ⇒ `never_ran` 恒空 ⇒ 本文件 :2379 / :2572 两段 never_ran 展示
-        # 是**死代码**（同一「声明 ≠ 接线」缺陷族）。取不到档位名时仍不传，
-        # 保证 code_audit_runner 等无 scan_profile 的调用方行为不变。
         _fullset = []
         if isinstance(report_data, dict):
             _fullset = profile_engine_fullset(str(report_data.get("scan_profile") or ""))
         return coverage_verdict(engine_fullset=(_fullset or None))
-    except Exception as exc:  # noqa: BLE001 - 渲染路径绝不因取证据而中断
+    except Exception as exc:  # noqa: BLE001 - Rendering path never interrupted by evidence retrieval
         logger.warning(f"[report] 覆盖账本判定不可用（报告按「未获覆盖证据」处理）: {exc}")
         return None
 
@@ -1990,10 +2061,9 @@ def render_pending_review_section(vulns: List[Dict], report_data: Optional[Dict]
     """
     pending = [v for v in vulns if _is_pending_review(v)]
     if not pending:
-        # ⓐ 有发现且都已处理 ⇒ 断言成立，保持原措辞（不制造噪音）。
         if vulns:
             return "<p>✅ 无待人工复核项（所有保留漏洞均已确认或已排除）。</p>"
-        # ⓑ 一条发现都没有 ⇒ 必须先证明"确实跑过"，才能说"没有待复核项"。
+        # ⓑ No findings ⇒ Must prove 'actually ran' before saying 'no items pending review'.
         cov = _coverage_evidence(report_data)
         if cov is not None and cov.get("clean_claim_allowed"):
             return "<p>✅ 无待人工复核项（所有保留漏洞均已确认或已排除）。</p>"
@@ -2009,8 +2079,6 @@ def render_pending_review_section(vulns: List[Dict], report_data: Optional[Dict]
         vt = html_escape.escape(str(v.get("type", "未知")))
         vu = html_escape.escape(str(v.get("url", "")))
         vp = html_escape.escape(str(v.get("parameter", "") or ""))
-        # P0-2：AI 缺席（ai_verdict 空）时显示引擎置信度，并明确标注来源，
-        # 不让引擎置信度冒充 AI 结论。
         _av = str(v.get("ai_verdict", "") or "").strip()
         _ec = str(v.get("engine_confidence", "") or "").strip()
         if _av:
@@ -2040,7 +2108,6 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
     """渲染 HTML 报告内容 - 修复：证据截断"""
     import html as html_escape
 
-    # SP17.4：注入 distribution 与逐条 remediation_tier（只增不改既有字段）
     report_view = compact_report(enhanced_report, detail=detail, max_findings=max_findings, max_evidence=max_evidence)
     enrich_report(report_view)
 
@@ -2053,45 +2120,29 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
     low = len([v for v in vulns if v.get('severity') == 'Low'])
     info = len([v for v in vulns if v.get('severity') == 'Info'])
     pending_review = len([v for v in vulns if _is_pending_review(v)])
+    # 2026-11-22: manual_review=True 独立计数（引擎降权信号，与待人工复核并排展示）
+    manual_review_count = len([v for v in vulns if v.get("manual_review")])
 
-    # 2026-10-03 修：资产卡片此前读 `report.get('alive')` / `get('high_value')`，
-    # 而报告里**从来没有这两个键**——真实字段是 `alive_assets`（`phases_report.py`
-    # 从 recon 黑洞板 `brief["alive_assets"]` 透传）⇒ 两张卡片**恒为 0**，
-    # 即使扫到几百个存活主机，用户看到的仍是"存活资产 0"。
-    # 全仓 grep 确认：0 处写入 `report["alive"]` / `report["high_value"]`。
-    #数据链已逐环验证：dag/executor.py:198/207 产出 `recon_alive` → :465 读回
-    # `alive` → :491 写入 `brief["alive_assets"]` → phases_report 透传 → 本卡片。
     _alive_raw = enhanced_report.get("alive_assets")
     if _alive_raw is None:
-        _alive_raw = enhanced_report.get("alive")   # 兼容外部数据源可能提供的旧键
+        _alive_raw = enhanced_report.get("alive")
     if isinstance(_alive_raw, (list, tuple, set)):
         alive_count = len(_alive_raw)
     elif isinstance(_alive_raw, (int, float)):
-        alive_count = int(_alive_raw)               # 旧语义：直接是计数
+        alive_count = int(_alive_raw)
     else:
         alive_count = 0
-    # 2026-10-04：「高价值资产」全仓**无任何数据源**，且本项目未定义该口径
-    # （`ai/v100/narrate.py` 里的 `high_value` 指的是"高价值**漏洞**"= Critical/High，
-    #  与"高价值资产"不是一回事）⇒ 不编数据。要启用需先给出判定口径
-    # （子域归属？关键业务面？），属产品决策。
-    # 但**不能显示 0**：0 在用户眼里是"没有高价值资产"这个**否定结论**，
-    # 而真实状态是"该指标从未定义"这种**未知**，两者渲染成同一个东西必然误读。
-    # ⇒ 区分「真的是 0」与「未启用」，宁可诚实标注也不编数字，
-    #也不单方面删卡片（删不删是产品决策，"要不要诚实标注它没启用"不是）。
+    # Not just unilaterally delete cards (whether to delete is a product decision, 'whether to honestly mark it as not enabled' is not).
     high_value_count = enhanced_report.get("high_value") or 0
     _hv_defined = enhanced_report.get("high_value") is not None
     high_value_display = (
         str(high_value_count) if _hv_defined
         else '<span title="本项目未定义「高价值资产」的判定口径，暂不统计">未启用</span>')
 
-    # 2026-10-18：新增「端点池」计数。此前报告**完全没有**端点池读数，
-    # 而 crawled_endpoints / js_endpoints / found_dirs 都没被消费 → 端点发现链
-    # 零产出时用户在报告里看不出任何异常（只看到"漏洞总数 1"）。
     _ep_pool = (enhanced_report.get("crawled_endpoints")
                 or enhanced_report.get("js_endpoints") or [])
     endpoint_count = len(_ep_pool) if isinstance(_ep_pool, (list, tuple, set)) else int(_ep_pool or 0)
 
-    # 漏洞类型分布（Chart.js 饼图数据，Top 8）
     import json
     from collections import Counter
     type_counter = Counter(str(v.get('type', '未知')) for v in vulns)
@@ -2100,8 +2151,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
     type_values = [count for _, count in top_types] or [0]
 
     vuln_items_html = []
-    # P2-5: 按漏洞类型映射 OWASP 修复建议
-    # 注意：compact_report 已按 max_findings 裁剪过，这里直接遍历展示集，不再硬编码 50
+    # Note: compact_report has been trimmed by max_findings, directly traverse the display set here, no longer hard-coded 50
     for v in vulns:
         severity = v.get('severity', 'unknown')
         sev_class = severity.lower()
@@ -2120,7 +2170,6 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
         else:
             evidence = html_escape.escape(str(evidence_raw))
 
-        # P2-5: OWASP 修复建议 + CWE 映射
         remediation = OWASP_REMEDIATION.get("default")
         for key, entry in OWASP_REMEDIATION.items():
             if key != "default" and key.lower() in vuln_type_raw.lower():
@@ -2129,10 +2178,8 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
         curl_cmd = html_escape.escape(_build_curl_command(v))
         repro_steps = _build_reproduction_steps(v)
         repro_html = "".join(f"<li>{html_escape.escape(s)}</li>" for s in repro_steps)
-        # R2-A S2: 来源溯源徽标（param_mining / live:*）
         source_badge = _source_badge(v)
-        # G 组: 五档证据徽标（rule_hit / response_evidence / verified /
-        # reproduced / oob_success）—— HTML / Markdown / SARIF 同语义
+        tool_badge_html = _tool_endorsement_badge(v)
         ev_badges_html = ""
         for _flag, _label, _color in (
             ("rule_hit", "规则命中", "#856404"),
@@ -2140,12 +2187,14 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
             ("verified", "验证成功", "#155724"),
             ("reproduced", "复现成功", "#0d5c46"),
             ("oob_success", "OOB 回调", "#383d41"),
+            # 2026-11-22: manual_review=True（IDOR 等引擎降权信号）渲染为可见徽标，
+            # 与「待人工复核」卡片同口径，让复核方在明细里直接看到需人工验证。
+            ("manual_review", "🔍待人工验证", "#fd7e14"),
         ):
             if v.get(_flag):
                 ev_badges_html += (f'<span style="display:inline-block;background:{_color};'
                                    f'color:#fff;border-radius:3px;padding:1px 6px;'
                                    f'font-size:11px;margin-right:4px;">{_label}</span>')
-        # C1.4: 已落盘 PoC 产物 → 该漏洞条目内附产物链接
         poc_link_html = ""
         if v.get('poc_file'):
             _pf = html_escape.escape(str(v.get('poc_file')))
@@ -2153,7 +2202,6 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
             poc_link_html = (f'<p style="margin:6px 0;"><strong>PoC 产物 (C1.4):</strong> '
                              f'<a href="{_pf}" download>{_pf}</a> '
                              f'<span style="color:#666;">[{_po}]</span></p>')
-        # SP14.3: OOB 回调证据段（有则渲染，无则留空）
         oob_html = ""
         _oob = v.get("oob_evidence")
         if isinstance(_oob, dict) and (_oob.get("ts") or _oob.get("detail")):
@@ -2180,6 +2228,7 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
             {f'<br><span style="color:#666;">参数: </span>{vuln_param}' if vuln_param else ''}
             {f'<br><span style="color:#666;">置信度: </span><strong>{vuln_confidence}</strong>' if vuln_confidence else ''}
             {source_badge}
+            {tool_badge_html}
             {'<br>' + ev_badges_html if ev_badges_html else ''}
             <br>
             <span style="color:#666;">证据: </span>
@@ -2209,18 +2258,62 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
                          f'仅显示前 {len(vulns)} 个。请查看 JSON 报告获取完整列表。</p>')
 
     lifecycle_block = _render_lifecycle_block(enhanced_report)
-    # C1.4: PoC 产物清单段（generate_poc_artifacts 已在 generate_html_report 前置落盘）
     poc_artifacts_html = _render_poc_artifacts_section(enhanced_report)
-    # R2-A S2: 溯源来源分布段
     source_attribution_html = _render_source_attribution_section(vulns)
-    # 2026-10-25 P2-2：双账块 + 两版差异块真正**接进渲染层**。
-    # 此前这两块只有定义没有消费方（= 本仓头号缺陷族「声明 ≠ 接线」）。
     dual_ledger_html = _render_dual_ledger_block(enhanced_report)
     version_diff_html = _render_version_diff_block(enhanced_report)
-    # 2026-10-25 P3-2：回环豁免声明块（有豁免才出现，无豁免返回空串）。
-    # 落点选择：紧贴 dual_ledger（口径声明区）—— 它是"读数该怎么理解"的提示，
-    # 而不是漏洞明细的一部分，放进概览区会和统计卡片抢语义。
     scope_exempt_html = _render_scope_exemption_note(enhanced_report)
+    # 2026-11-19：noise_breakdown / queue_admission 必须出现在**人看到的** HTML 里，
+    # 否则字段只对机器可见（JSON 有、页面无 ⇒ 读者仍把疑似当确认、把关闸当没发生）。
+    evidence_quality_html = _render_evidence_quality_card(enhanced_report)
+    queue_admission_html = _render_queue_admission_stop(enhanced_report)
+    judge_provenance_html = _render_judge_provenance_card(enhanced_report)
+    # —— 攻击链候选区（2026-11-24 R10）：static_only 候选的 HTML 渲染消费面。
+    # 候选≠漏洞口径随行：区块标题与说明固定写明「需按 chain_verifier 验证」。
+    # 报告视图经 enrich_report（R8）已带 attack_chain_candidates；compact 透传（C10 钉死）。
+    _chains_for_html = report_view.get("attack_chain_candidates") or []
+    if not isinstance(_chains_for_html, list):
+        _chains_for_html = []
+    chains_html = ""
+
+    def _chain_verify_cell(cand: dict) -> str:
+        """重验证状态格：verify_exec 在场 ⇒ staleness 记账；未执行 ⇒ 如实标注。"""
+        _vexec = cand.get("verify_exec")
+        if isinstance(_vexec, dict):
+            _state = "🔴 stale" if cand.get("chain_evidence_stale") else "🟢 fresh"
+            return (_state + "<br><small>revalidated=" + str(_vexec.get("revalidated"))
+                    + " needs_review=" + str(_vexec.get("needs_review_count") or 0)
+                    + " stale=" + str(_vexec.get("stale_count"))
+                    + " unreachable=" + str(_vexec.get("unreachable_count")) + "</small>")
+        return "<small>verify_plan 已生成，等待执行</small>"
+
+    if _chains_for_html:
+        _chain_rows = []
+        for _c in _chains_for_html:
+            if not isinstance(_c, dict):
+                continue
+            _inv_n = len(_c.get("involved_findings") or [])
+            _chain_rows.append(
+                "<tr>"
+                + "<td>" + html_escape.escape(str(_c.get("pattern_name") or _c.get("pattern") or "")) + "</td>"
+                + "<td>" + html_escape.escape(str(_c.get("chain_risk") or "")) + "</td>"
+                + "<td>" + html_escape.escape(str(_c.get("evidence_strength") or "")) + "</td>"
+                + "<td>" + html_escape.escape(str(_c.get("verdict") or "")) + "</td>"
+                + "<td>" + html_escape.escape(", ".join(str(h) for h in (_c.get("hosts") or []))) + "</td>"
+                + "<td>" + str(_inv_n) + "</td>"
+                + "<td>" + _chain_verify_cell(_c) + "</td>"
+                + "<td>" + html_escape.escape(str(_c.get("rationale") or "")) + "</td>"
+                + "</tr>"
+            )
+        chains_html = (
+            '<div class="review-section" id="chain-candidates">'
+            '<h2>⛓️ 攻击链候选（static_only · 候选≠漏洞）</h2>'
+            '<p>以下为聚合层静态线索，需按 chain_verifier 验证，不构成漏洞结论。</p>'
+            '<table border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;font-size:13px">'
+            '<tr><th>模式</th><th>链风险</th><th>证据强度</th><th>判定</th><th>hosts</th><th>涉及</th><th>重验证</th><th>理由</th></tr>'
+            + "".join(_chain_rows)
+            + "</table></div>"
+        )
 
     html_content = f"""
 <!DOCTYPE html>
@@ -2273,7 +2366,13 @@ def render_html(enhanced_report, detail: str = 'full', max_findings: int = 50, m
             <div class="summary-card"><div class="number">{low}</div>低</div>
             <div class="summary-card"><div class="number">{info}</div>信息</div>
             <div class="summary-card"><div class="number" style="color:#fd7e14">{pending_review}</div>待人工复核</div>
+<div class="summary-card"><div class="number" style="color:#fd7e14">{manual_review_count}</div>待人工验证</div>
         </div>
+
+        {evidence_quality_html}
+        {judge_provenance_html}
+        {queue_admission_html}
+        {chains_html}
 
         {lifecycle_block}
         {dual_ledger_html}
@@ -2465,11 +2564,9 @@ def render_review_section(report_data):
         cov = _coverage_evidence(report_data)
         if cov is not None and cov.get("clean_claim_allowed"):
             return "<p>✅ 无可疑线索，无需人工审核。</p>"
-        # 无线索但**也没有覆盖证据**（或证据显示有缺口）⇒ 不得断言安全。
-        # 措辞收口到 `_unproven_clean_reason()`，避免同一含义在四处漂移。
+        # No clues but**no coverage evidence** (or evidence shows gaps) ⇒ Do not assert security.
         why = _unproven_clean_reason(cov)
         if cov is not None and cov.get("available") and cov.get("complete"):
-            # 证据充分但仍有缺口 ⇒ 把缺口具体点出来（计数来自真实账本，不编造名字）
             gaps = []
             if cov.get("never_ran"):
                 gaps.append(f"未执行 {len(cov['never_ran'])} 个引擎")
@@ -2559,7 +2656,7 @@ def render_ai_test_guide(clue):
 def generate_markdown_report(report_data, output_path, detail: str = 'full', max_findings: int = 30, max_evidence: int = MAX_EVIDENCE_LENGTH):
     """生成 Markdown 报告"""
     lines = []
-    enrich_report(report_data)  # SP17.4：注入 distribution 与 remediation_tier
+    enrich_report(report_data)
     lines.append(f"# 渗透测试报告 - {md_escape_inline(report_data.get('target', 'Unknown'))}")
     lines.append("")
     lines.append(f"**生成时间**: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -2573,16 +2670,14 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
         _alive_md = report_data.get("alive")
     _alive_n = (len(_alive_md) if isinstance(_alive_md, (list, tuple, set))
                 else int(_alive_md) if isinstance(_alive_md, (int, float)) else 0)
-    lines.append(f"- **存活资产**: {_alive_n}")   # 2026-10-03：同上，改读真实字段 `alive_assets`
+    lines.append(f"- **存活资产**: {_alive_n}")
     _ep_md = report_data.get("crawled_endpoints") or report_data.get("js_endpoints") or []
     _ep_n = (len(_ep_md) if isinstance(_ep_md, (list, tuple, set))
              else int(_ep_md) if isinstance(_ep_md, (int, float)) else 0)
-    lines.append(f"- **端点池**: {_ep_n}")   # 2026-10-18：端点池此前完全不在报告里
+    lines.append(f"- **端点池**: {_ep_n}")
     lines.append(f"- **漏洞总数**: {len(normalize_vulns(report_data.get('vulnerabilities', [])))}")
     lines.append("")
-    # 2026-10-25 P3-2：回环豁免声明（Markdown 与 HTML **同一口径**）。
-    # 一处有一处没有 ⇒ 客户拿到的是 Markdown 版时就看不到这条风险提示，
-    # 而本项目跨格式口径断裂是有前科的（见 enrich_report 里 2026-10-04 那段注释）。
+    # One missing here and there ⇒ The customer won't see this risk alert when they get the Markdown version.
     _sl_md = report_data.get("scope_ledger") or {}
     if isinstance(_sl_md, dict) and _sl_md.get("scope_exempted"):
         _n_md = int(_sl_md.get("scope_exemption_count", 0) or 0)
@@ -2594,8 +2689,32 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
             lines.append("> 豁免目标：" + "、".join(f"`{md_escape_inline(u)}`" for u in _urls_md))
         lines.append("")
 
+    # —— 攻击链候选区（2026-11-24 R10）：Markdown 消费面（候选≠漏洞随行）。
+    _chains_md = report_data.get("attack_chain_candidates") or []
+    if isinstance(_chains_md, list) and _chains_md:
+        lines.append("## 攻击链候选（static_only · 候选≠漏洞）")
+        lines.append("")
+        lines.append("> 以下为聚合层静态线索，需按 chain_verifier 验证，不构成漏洞结论。")
+        lines.append("")
+        for _c_md in _chains_md:
+            if not isinstance(_c_md, dict):
+                continue
+            _pname_md = md_escape_inline(str(_c_md.get("pattern_name") or _c_md.get("pattern") or ""))
+            _risk_md = md_escape_inline(str(_c_md.get("chain_risk") or ""))
+            _verdict_md = md_escape_inline(str(_c_md.get("verdict") or ""))
+            _hosts_md = md_escape_inline(", ".join(str(h) for h in (_c_md.get("hosts") or [])))
+            _inv_md = len(_c_md.get("involved_findings") or [])
+            lines.append("- **" + _pname_md + "**（chain_risk=" + _risk_md + "，verdict=" + _verdict_md + "）：hosts=" + _hosts_md + "；involved=" + str(_inv_md))
+            _vexec_md = _c_md.get("verify_exec")
+            if isinstance(_vexec_md, dict):
+                _state_md = "🔴 stale" if _c_md.get("chain_evidence_stale") else "🟢 fresh"
+                lines.append("  - 重验证：" + _state_md + "（revalidated=" + str(_vexec_md.get("revalidated"))
+                             + " stale=" + str(_vexec_md.get("stale_count"))
+                             + " unreachable=" + str(_vexec_md.get("unreachable_count")) + "）")
+            else:
+                lines.append("  - 重验证：verify_plan 已生成，等待执行")
+        lines.append("")
     vulns = normalize_vulns(report_data.get("vulnerabilities", []))
-    # 对齐 HTML 语义：full 全量展示，summary/compact 按 max_findings 截断
     _md_limit = len(vulns) if detail == "full" else max(0, int(max_findings))
     if vulns:
         lines.append("## 漏洞明细")
@@ -2611,7 +2730,6 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
             lines.append(f"### {md_escape_inline(vuln_type)}")
             lines.append(f"- **严重性**: {md_escape_inline(severity)}")
             lines.append(f"- **URL**: {md_escape_inline(url)}")
-            # G 组: 五档证据标记（与 HTML/SARIF 同语义，仅打印为真的档位）
             _ev_flags = []
             if v.get("rule_hit"):
                 _ev_flags.append("规则命中")
@@ -2625,6 +2743,13 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
                 _ev_flags.append("OOB 回调")
             if _ev_flags:
                 lines.append(f"- **证据链路**: {' | '.join(_ev_flags)}")
+            # 2026-11-23: 工具背书随行（模式C字段 → Markdown 消费端）
+            _judged = str(v.get("judged_by") or "").strip()
+            if _judged.startswith("tool:"):
+                _te_line = _judged[len("tool:"):]
+                if v.get("template_id"):
+                    _te_line += "（模板 " + str(v.get("template_id")) + "）"
+                lines.append(f"- **工具背书**: {md_escape_inline(_te_line)}")
             lines.append("- **证据**:")
             _fence = md_fence(evidence)
             lines.append(_fence)
@@ -2646,23 +2771,19 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
                     lines.append(_detail)
                     lines.append(_dfence)
             _src = str(v.get("source") or "").strip()
-            if _src:  # R2-A S2: 单条溯源标记
+            if _src:
                 _label, _ = _source_label(_src)
                 lines.append(f"- **溯源来源**: {_label}（`{_src}`）")
             lines.append("---")
         if len(vulns) > _md_limit:
             lines.append(f"\n... 共 {len(vulns)} 个漏洞，仅显示前 {_md_limit} 个。请查看 JSON 报告获取完整列表。")
     else:
-        # 2026-10-12：`vulns` 为空**不再**直接断言「未发现安全漏洞」。
-        # 空 findings 有两种来路：扫了且干净 / 压根没跑起来。前者可以说，
-        # 后者说就是虚假安全感。判据 = 覆盖账本（`core/coverage.py`）。
         _cov = _coverage_evidence(report_data)
         if _cov is not None and _cov.get("clean_claim_allowed"):
             lines.append("✅ 未发现安全漏洞。")
         else:
             _why = _unproven_clean_reason(_cov)
             if _cov is not None and _cov.get("available") and _cov.get("complete"):
-                # 证据充分但仍有缺口 ⇒ 把缺口具体点出来（计数来自真实账本，不编造名字）
                 _parts = []
                 if _cov.get("never_ran"):
                     _parts.append(f"未执行引擎 {len(_cov['never_ran'])} 个："
@@ -2693,7 +2814,6 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
                          f"(参数: {md_escape_inline(v.get('parameter', '') or '-')}) — "
                          f"{md_escape_inline(_pending_md_verdict(v))}")
 
-    # R2-A S2: 溯源来源分布段
     _src_counter = {}
     for _v in vulns:
         _s = str((_v or {}).get("source") or "").strip()
@@ -2709,7 +2829,6 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
             _pct = round(_n / _total * 100, 1) if _total else 0.0
             lines.append(f"- **{_label}**（`{_s}`）：{_n} 条（{_pct}%）")
 
-    # C1.4: PoC 产物清单段
     arts = report_data.get("poc_artifacts") or []
     if arts:
         lines.append("")
@@ -2720,7 +2839,7 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
         for a in arts[:30]:
             lines.append(f"- `{md_escape_inline(a.get('file', ''))}` — {md_escape_inline(a.get('type', ''))} [{md_escape_inline(a.get('origin', ''))}]")
 
-    # A8.3：漏报率回归基线段（仅当 REGRESSION_BASELINE 设置）
+    # A8.3: Reporting rate baseline segment (only when REGRESSION_BASELINE is set)
     reg = _regression_block(report_data)
     if reg:
         lines.append(reg)
@@ -2732,7 +2851,7 @@ def generate_markdown_report(report_data, output_path, detail: str = 'full', max
     logger.info(f"📄 Markdown 报告已保存至 {output_path}")
 
 # ============================================================
-# B5: 高危跨平台可运行 PoC 脚本（不依赖 curl，python 内置库）
+# B5: High-risk cross-platform executable PoC script (not dependent on curl, uses built-in python libraries)
 # ============================================================
 def _build_poc_python(vuln: Dict) -> str:
     """B5/H1: 高危漏洞必带可运行 Python PoC 脚本（urllib 实现，规避 curl/环境依赖）。"""
@@ -2783,10 +2902,6 @@ if __name__ == "__main__":
 """
 
 # ============================================================
-# C1.4: PoC 产物落盘 + 报告挂接
-# 每个确认漏洞自动生成可运行 PoC 产物文件（<报告目录>/poc/），报告内附链接。
-# 内容来源优先级：A8.2 cve_poc.poc_script > POCGenerator 模板渲染 > B5 urllib 骨架。
-# 不主动触发 LLM 生成路径（成本不可控）；全链异常隔离，绝不影响报告主流程。
 # ============================================================
 _POC_GEN = None
 
@@ -2809,7 +2924,6 @@ def _run_poc_coro(coro):
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
         return ex.submit(asyncio.run, coro).result()
 
-# 中文漏洞类型 → POCGenerator 模板（真实扫描 type 串为中文，TEMPLATE_MAP 英文键覆盖不到）
 _CN_TYPE_TEMPLATE = [
     ("sql注入", "sqli.py.j2"), ("sql 注入", "sqli.py.j2"), ("sqli", "sqli.py.j2"),
     ("跨站脚本", "xss.html.j2"), ("xss", "xss.html.j2"),
@@ -2846,8 +2960,6 @@ def generate_poc_artifacts(report_data: Dict, base_dir: str, max_artifacts: int 
     - 优先 Critical/High，上限 max_artifacts（默认 20）防产物爆炸。
     - 全链异常隔离：单条失败只跳过该条，绝不上抛。
     """
-    # 扫描主链路在 JSON 落盘前会调本函数 ⇒ 分离在**落盘前**生效，
-    # 报告文件里顶层 vulnerabilities 即为纯真漏洞，advisories 单列。
     separate_advisories(report_data)
     vulns = normalize_vulns(report_data.get("vulnerabilities", [])) or []
     if not vulns:
@@ -2857,8 +2969,6 @@ def generate_poc_artifacts(report_data: Dict, base_dir: str, max_artifacts: int 
         enumerate(vulns),
         key=lambda kv: (order.get(str(kv[1].get("severity", "Info")), 5), kv[0]),
     )[:max_artifacts]
-    # (url, type, parameter) -> 原始 finding：normalize_vulns 返回浅拷贝，
-    # poc_file/poc_origin 需回写到原对象，后续 HTML/Markdown 渲染再取即得
     _orig_by_key = {}
     for _v0 in report_data.get("vulnerabilities") or []:
         _k0 = (
@@ -2899,9 +3009,6 @@ def generate_poc_artifacts(report_data: Dict, base_dir: str, max_artifacts: int 
             rel = f"poc/{fname}"
             v["poc_file"] = rel
             v["poc_origin"] = origin
-            # P3-④：PoC 内容摘要。**读回磁盘字节**算，而非对 content 字符串算——
-            # Windows 文本模式会把 \n 落成 \r\n，直接算 content 会导致
-            # 后续按文件验真时误判"证据被篡改"。
             try:
                 import hashlib as _hashlib
                 with open(os.path.join(poc_dir, fname), "rb") as _fh:
@@ -2945,10 +3052,7 @@ def _render_poc_artifacts_section(report_data: Dict) -> str:
             '<ul style="margin:0;padding-left:18px;line-height:1.9;">%s</ul></div>') % rows
 
 # ============================================================
-# R2-A S2: 漏洞来源溯源可视化（source=param_mining / live:* ）
-# 让"这条洞是从哪条采集/挖掘链路来的"在报告里一眼可见：
-#   条目内徽标（单条溯源） + 列表后汇总段（各来源检出占比）。
-# 无 source 字段的历史 finding 不渲染（向后兼容，零噪音）。
+# Findings without source field are not rendered (for backward compatibility, zero noise).
 # ============================================================
 _SOURCE_LABELS = {
     "param_mining": ("参数挖掘 D3.5", "#6f42c1"),
@@ -2977,6 +3081,34 @@ def _source_badge(vuln: Dict) -> str:
     return (f'<br><span style="display:inline-block;margin:4px 0;padding:2px 8px;'
             f'border-radius:10px;background:{color};color:#fff;font-size:12px;">'
             f'溯源: {_html_escape.escape(label)}</span>')
+
+def _tool_endorsement_badge(vuln: Dict) -> str:
+    """单条 finding 的「工具背书」徽章（2026-11-23 报告消费端 R-C2）。
+
+    背景：tool_upgrades（模式C）落库的 judged_by / template_id /
+    tool_severity / tool_endorsement_scope 此前只在 JSON 里——人工复核
+    最常看的是 HTML 明细卡，字段不浮出等于白写。
+    口径纪律：没有工具背书（judged_by 不带 tool: 前缀）⇒ 返回空串，
+    不伪造徽章、不输出空壳（与 _render_judge_provenance_card 同纪律）。
+    """
+    import html as _html_escape
+    judged = str(vuln.get("judged_by") or "").strip()
+    if not judged.startswith("tool:"):
+        return ""
+    tool = judged[len("tool:"):]
+    parts = [f'🛡 {_html_escape.escape(tool)} 背书']
+    tid = str(vuln.get("template_id") or "").strip()
+    if tid:
+        parts.append(f'模板 {_html_escape.escape(tid)}')
+    tool_sev = str(vuln.get("tool_severity") or "").strip()
+    if tool_sev and tool_sev.lower() != str(vuln.get("severity") or "").strip().lower():
+        parts.append(f'工具原始级 {_html_escape.escape(tool_sev)}')
+    scope = str(vuln.get("tool_endorsement_scope") or "").strip()
+    if scope:
+        parts.append(f'范围 {_html_escape.escape(scope)}')
+    return ('<br><span style="display:inline-block;margin:4px 0;padding:2px 8px;'
+            'border-radius:10px;background:#0b7285;color:#fff;font-size:12px;">'
+            + '&nbsp;·&nbsp;'.join(parts) + '</span>')
 
 def _render_source_attribution_section(vulns: List[Dict]) -> str:
     """R2-A S2: 来源汇总段（各来源检出数与占比）。全部无 source 时返回空串。"""
@@ -3009,13 +3141,12 @@ def _render_source_attribution_section(vulns: List[Dict]) -> str:
             f'{"".join(rows)}</ul></div>')
 
 # ============================================================
-# B5/H2: SARIF 2.1.0 输出（持续集成/DevSecOps 消费）
 # ============================================================
 def generate_sarif(report_data: Dict, out_path: str = "") -> Dict:
     """把报告漏洞列表转换为 SARIF 2.1.0 JSON 结构，可写入 out_path（若提供）。"""
     import json as _json
-    enrich_report(report_data)  # SP17.4：注入 distribution 与 remediation_tier
-    ensure_attack_graph(report_data)  # E1.5：非 AI 路径攻击图兜底（缺失才构建）
+    enrich_report(report_data)
+    ensure_attack_graph(report_data)
     rule_ids = {}
     sarif_rules = []
     results = []
@@ -3044,9 +3175,7 @@ def generate_sarif(report_data: Dict, out_path: str = "") -> Dict:
             }],
             "properties": {"confidence": str(v.get("confidence", "") or ""),
                            "cvss": v.get("cvss", 0) or 0, "type": vtype,
-                           # SP14.3: OOB 回调证据（平行字段，未触发 OOB 时为 None）
                            "oob_evidence": v.get("oob_evidence"),
-                           # G 组: 五档证据规范字段（与网关 SARIF 同语义）
                            "rule_hit": bool(v.get("rule_hit")),
                            "response_evidence": bool(v.get("response_evidence")),
                            "verified": bool(v.get("verified")),
@@ -3063,27 +3192,13 @@ def generate_sarif(report_data: Dict, out_path: str = "") -> Dict:
             "results": results,
         }],
     }
-    # SP4: E1 攻击图 -> SARIF 2.1.0 run.graphs + run.graphTraversals
     _ag_sarif = _sarif_graphs(report_data)
     if _ag_sarif and _ag_sarif.get("graphs"):
         sarif["runs"][0]["graphs"] = _ag_sarif["graphs"]
         if _ag_sarif.get("traversals"):
             sarif["runs"][0]["graphTraversals"] = _ag_sarif["traversals"]
     # ------------------------------------------------------------------
-    # run.invocations —— SARIF 2.1.0 里「这次到底跑没跑」的**官方**字段。
-    # 2026-10-12 新增（审计报告 AUDIT_clean_claims.md §1.4 列为残留最高危项）。
-    # 为什么最高危：SARIF 是本产品**唯一被下游自动化直接消费**的产物
-    # （GitHub Code Scanning 等）。此前 run 只有 tool+results，`results` 为空时
-    # 下游客观上**没有任何字段**能区分「扫描其实没跑完」与「扫过了没漏洞」
-    # ⇒ 空 results 被读成「干净」。`runs[].invocations[].executionSuccessful`
-    # 正是规范里表达这件事的位置。
     #
-    # 判据与本文件已修好的三处（render_pending_review_section /
-    # render_review_section / generate_markdown_report 空分支）**同源**：
-    # 统一走 `_coverage_evidence()` → `coverage_verdict()`，
-    # 只有 `clean_claim_allowed` 为真才允许 True。拿不到证据一律 False ——
-    # fail-safe 的方向是「少说肯定」而不是「默认干净」。
-    # （`never_ran` 刻意不进该判据，理由见 core/coverage.py::verdict docstring。）
     _cov = _coverage_evidence(report_data)
     _notif: List[Dict] = []
     if _cov is None:
@@ -3099,7 +3214,6 @@ def generate_sarif(report_data: Dict, out_path: str = "") -> Dict:
             _cov_why = "扫描被标记为未完整结束"
         else:
             _cov_why = "覆盖账本存在缺口（存在失败或被策略拦下的引擎）"
-        # failed / blocked 的引擎**逐个点名**（真实账本数据，不编造、不聚合糊弄）
         for _kind, _label in (("failed", "执行失败"), ("blocked", "被策略阻断")):
             for _eng in list(_cov.get(_kind) or []):
                 _notif.append({
@@ -3122,7 +3236,6 @@ def generate_sarif(report_data: Dict, out_path: str = "") -> Dict:
     _invocation: Dict = {"executionSuccessful": bool(_cov_ok)}
     if not _cov_ok:
         _invocation["toolExecutionNotifications"] = _notif
-    # 证据规模随判定一起外带，让下游不必再去猜这份 False 有多可信
     _invocation["properties"] = {
         "coverage_available": bool(_cov.get("available")) if _cov else False,
         "coverage_complete": bool(_cov.get("complete")) if _cov else False,
@@ -3131,31 +3244,43 @@ def generate_sarif(report_data: Dict, out_path: str = "") -> Dict:
         "coverage_blocked": sorted(_cov.get("blocked") or []) if _cov else [],
         "unproven_reason": _cov_why,
     }
-    # 时间戳**刻意不填** startTimeUtc/endTimeUtc：本进程能拿到的只有
-    # `report_data["scan_time"]`（本地时间 "%Y-%m-%d %H:%M:%S"，见
-    # ai/v100/phases/phases_report.py:765），把它当 UTC 写进 startTimeUtc
-    # 是**编造时区**；而账本里的 epoch 时间戳在 core/coverage.py 内部私有，
-    # 且 coverage_verdict() 刻意不返回时间（渲染路径只读判定）⇒ 无 UTC 真值。
-    # 真实墙钟时间照实放在 properties（键名带 _local，不冒充 UTC）。
     _scan_time_local = str(report_data.get("scan_time") or "")
     if _scan_time_local:
         _invocation["properties"]["scan_time_local"] = _scan_time_local
+    # 2026-11-19：SARIF 消费者（CI/缺陷平台）以前只能看到总条数，分不清「确认」与「疑似」。
+    # 把报告侧的口径搬到 invocation.properties：确认/疑似/信息级/未分类 + 队列闸门状态。
+    # 缺失就**不写**（老报告没有这些键 ⇒ 不冒充 0 条）。
+    _nb = report_data.get("noise_breakdown")
+    if isinstance(_nb, dict) and _nb:
+        _invocation["properties"]["noise_breakdown"] = {
+            k: int(_nb.get(k) or 0)
+            for k in ("confirmed", "probe", "info", "other", "total")
+            if isinstance(_nb.get(k, 0), (int, float))
+        }
+    # 2026-11-19：结论出处（tool/builtin/unknown）也要进 SARIF：CI 想知道"这些结论
+    # 有多少条是现成工具下的、多少条是自研判据"，这是从 SARIF 侧验证工具复用率的唯一入口。
+    _jp = report_data.get("judge_provenance")
+    if isinstance(_jp, dict) and _jp.get("total"):
+        _invocation["properties"]["judge_provenance"] = {
+            "total": int(_jp.get("total") or 0),
+            "tool": int(_jp.get("tool") or 0),
+            "builtin": int(_jp.get("builtin") or 0),
+            "unknown": int(_jp.get("unknown") or 0),
+            "tool_share": float(_jp.get("tool_share") or 0.0),
+            "by_tool": dict(_jp.get("by_tool") or {}),
+        }
+    _qa = report_data.get("queue_admission")
+    if isinstance(_qa, dict) and _qa.get("available"):
+        _invocation["properties"]["queue_admission"] = {
+            "closed": bool(_qa.get("closed")),
+            "reason": str(_qa.get("reason") or ""),
+            "rejected": int(_qa.get("rejected") or 0),
+        }
     sarif["runs"][0]["invocations"] = [_invocation]
-    # SARIF 2.1.0 §3.47 notification.descriptor.id 是对 reportingDescriptor 的引用：
-    # 带到的 id 才在 driver 上声明，不留空壳。
     #
-    # ⚠️ 2026-10-13 修缺陷 N-03：**键名与挂载层级原本都是错的**。
-    # `run` 对象（§3.27）`additionalProperties: false`，其属性集合里既没有
-    # `notificationDescriptors` 也没有 `notifications`；正确的声明位置与键名是
     # `runs[0].tool.driver.notifications`（§3.66 toolComponent.notifications，
-    # 数组元素为 reportingDescriptor）。原写法让本函数产物过不了官方 schema 校验：
     #   runs/0 :: Additional properties are not allowed
     #             ('notificationDescriptors' was unexpected)
-    # 后果不是"格式不优雅"：严格校验链（含 GitHub Code Scanning 上传）会拒收
-    # **整份 SARIF**，覆盖告警随之全丢，比"不写"更糟（不写只是 id 悬空）。
-    # 证据：`_runtime_cache/verify/n03_placement_ruling.py` 用官方 errata01 schema
-    # 实测四个变体（A 原写法 / B 挪到 driver.notificationDescriptors /
-    # C driver.notifications / D 不声明）⇒ 只有 C 与 D 为 0 error。
     if _notif:
         sarif["runs"][0]["tool"]["driver"]["notifications"] = [{
             "id": nid,
@@ -3238,7 +3363,6 @@ def _sarif_graphs(report_data: dict) -> dict:
     return {"graphs": graphs, "traversals": traversals}
 
 # ============================================================
-# B5/H3: 代码级修复片段（按漏洞类型给最小加固示例）
 # ============================================================
 def build_fix_snippet(vuln: Dict) -> str:
     """B5/H3: 按漏洞类型返回可落地的代码级修复示例（文本片段，供报告展示）。"""
@@ -3303,7 +3427,6 @@ def _render_lifecycle_block(report: Dict) -> str:
             '<h3 style="margin:0 0 8px;">漏洞治理台账（SP10）</h3>%s%s</div>') % (chips, fixed_html)
 
 # ============================================================
-# B5/H4: 两次扫描结果 diff（新增/已修复/持续存在）
 # ============================================================
 def diff_reports(baseline: Dict, current: Dict) -> Dict:
     """对比两次扫描报告，输出新增 / 已修复 / 持续存在三类差异（含基线回归提示）。"""
@@ -3334,14 +3457,14 @@ def diff_reports(baseline: Dict, current: Dict) -> Dict:
     }
 
 # ============================================================
-# SP17.4.3: 商业交付导出 - CSV / PDF 双格式（A 线）
-#   - export_csv: findings 明细导出 CSV（UTF-8 BOM，Excel 友好），纯 stdlib
-#   - export_pdf: 优先 weasyprint（复用 render_html 产物）或 reportlab（简易表格）；
-#                 可选依赖未装则优雅降级返回 None + logger.warning，绝不抛错
+# If optional dependency is not installed, degrade gracefully to None + logger.warning, never throw an error
 # ============================================================
 _CSV_COLUMNS = (
     "type", "severity", "url", "parameter", "method",
     "source", "remediation_tier", "remediation",
+    # 2026-11-23: 工具背书四列随行（CSV/PDF 复用同一列集）——
+    # 人工复核在表格视图里直接看到该条结论是哪个工具模板下的。
+    "judged_by", "template_id", "tool_severity", "tool_endorsement_scope",
 )
 
 def export_csv(report_data, path):
@@ -3352,9 +3475,6 @@ def export_csv(report_data, path):
     """
     import csv
     enrich_report(report_data)
-    # 2026-10-04：跨格式口径统一。CSV 导出原先用**原始**列表，而 HTML/Markdown/
-    # SARIF/JSON 走 `normalize_vulns()`（去重）⇒ 同一份交付物里CSV 会**多出重复行**，
-    # 客户拿 CSV 做统计/排序时与 HTML 对不上。
     findings = normalize_vulns(report_data.get("vulnerabilities", []) or [])
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=_CSV_COLUMNS)
@@ -3384,7 +3504,6 @@ def _export_pdf_reportlab(report_data, path):
     vulns = normalize_vulns(report_data.get("vulnerabilities", []) or [])
     by_severity = (report_data.get("distribution") or {}).get("by_severity") or {}
     styles = getSampleStyleSheet()
-    # 2026-10-12：只取一次覆盖判定（两次调用理论上可返回不同结果，且账本可能被并发改写）
     _pdf_cov = _coverage_evidence(report_data)
     _pdf_clean = _pdf_cov is not None and _pdf_cov.get("clean_claim_allowed")
     doc = SimpleDocTemplate(path, pagesize=landscape(A4))
@@ -3401,10 +3520,6 @@ def _export_pdf_reportlab(report_data, path):
             styles["Normal"],
         ),
         Spacer(1, 6),
-        # reportlab 兜底后端此前只印「漏洞总数: N」，findings 为 0 时 PDF 上没有任何
-        # 信息能区分「扫过了没发现」与「压根没跑起来」。对照 `_export_pdf_weasyprint`
-        # （:2216-2221）走 `render_html(report_data)`，**自动继承** HTML 的证据门控；
-        # 只有本条兜底路径是裸的。判据与其余格式一致（`_coverage_evidence()`）。
         Paragraph(
             ("结论: ✅ 未发现安全漏洞（本次扫描完整结束且无覆盖缺口）"
              if _pdf_clean else
@@ -3467,6 +3582,8 @@ __all__ = [
     "export_csv",
     "export_pdf",
     "_render_lifecycle_block",
+    "_render_evidence_quality_card",
+    "_render_queue_admission_stop",
     "build_fix_snippet",
     "_build_poc_python",
     "_build_curl_command",

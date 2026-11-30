@@ -54,43 +54,31 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from vulnclaw.paths import RUNTIME_DIR
 
-#: 哈希算法与创世哈希 —— 与 `core/evidence_merkle.py` / `core/audit_receipt.py` 保持一致。
 _ALGO = "sha256"
 GENESIS = "0" * 64
 
 LEDGER_VERSION = "1"
 
-#: 判定类别（`kind` 字段的允许值）。前四类对应散落在四处的原管束点，
-#: `compliance` 是合规模式硬上限的单独归口（被合规拦下 = 没做成的验证，必须留痕）。
-#: 2026-10-16（外部评审缺口 ①②）新增两类执行面判定：
-#:   · `budget` —— 单目标请求预算耗尽（执行点 `core/http_client.py::check_request_budget`，
-#:     httpx/HTTP-2 出站收口；aiohttp 链路的既有执行点在 `core/utils.py:2221`）。
-#:   · `kill`   —— 操作员全局急停（kill switch）。生产者：`core/http_client.py::check_kill_switch`
-#:     （httpx/HTTP-2 出站收口的第一道闸，配置 `settings.kill_switch_file` 文件哨兵）。
+#: 'compliance' is a separate entry point for hard compliance mode limits (blocked by compliance = failed verification, must leave a trace).
 KINDS: Tuple[str, ...] = ("scope", "egress", "ssrf", "danger", "compliance", "budget", "kill")
 
-#: 单文件双闸（行数防一般增长，字节防单行超长撑爆）+ 代数量闸（总占用上界）。
 _MAX_ROWS = 5000
 _MAX_BYTES = 8 * 1024 * 1024
 _MAX_GENERATIONS = 20
 
-#: 单字段截断上限 —— 台账记的是"判定"，不是原文；超长 detail 只留前 N 字符。
 _FIELD_MAX = 300
 _SUBJECT_MAX = 200
 _REASON_MAX = 300
 
-#: 账本目录与文件名（由 RUNTIME_DIR 派生，**不硬编码绝对路径**）。
+#: Ledger directory and filename (derived from RUNTIME_DIR, **do not hardcode absolute paths**).
 LEDGER_DIR = RUNTIME_DIR / "audit"
 LEDGER_NAME = "policy_ledger.jsonl"
 
-#: 进程内串行化：append 是"读尾 → 算哈希 → 写行"，并发写会算出同一条 prev。
 _LOCK = threading.Lock()
 
-#: 每段账本的进程内状态（seq / prev / 行数 / 字节数），键 = 规范化绝对路径。
 _STATE: Dict[str, Dict[str, Any]] = {}
 
 
-# --------------------------------------------------------------------- 路径
 
 
 def ledger_path(path: Optional[Any] = None) -> Path:
@@ -137,7 +125,6 @@ def _key(path: Path) -> str:
     return os.path.abspath(str(path))
 
 
-# ------------------------------------------------------------------ 规范/哈希
 
 
 def _canon(obj: Any) -> str:
@@ -166,7 +153,6 @@ def _row_hash(row: Dict[str, Any]) -> str:
     return _sha(f"{row.get('prev', GENESIS)}|{_sha(_canon(payload))}")
 
 
-# --------------------------------------------------------------------- 读
 
 
 def _read_rows(path: Path) -> List[Dict[str, Any]]:
@@ -181,7 +167,7 @@ def _read_rows(path: Path) -> List[Dict[str, Any]]:
                 continue
             try:
                 obj = json.loads(line)
-            except Exception:  # noqa: BLE001 - 坏行留给 verify_ledger 判定
+            except Exception:  # noqa: BLE001 - Bad line left for verify_ledger to determine
                 rows.append({"__bad__": True, "__raw__": line[:120]})
                 continue
             rows.append(obj if isinstance(obj, dict) else {"__bad__": True})
@@ -210,7 +196,7 @@ def _write_anchor(path: Path, tip_hash: str, next_seq: int, pruned: int) -> None
         }
         with open(anchor_path(path), "w", encoding="utf-8", newline="\n") as handle:
             handle.write(_canon(payload) + "\n")
-    except Exception:  # noqa: BLE001 - 链锚写失败不阻断记录
+    except Exception:  # noqa: BLE001 - Chain anchor write failure does not block logging
         pass
 
 
@@ -224,7 +210,7 @@ def _load_tail(path: Path) -> Dict[str, Any]:
         last = rows[-1]
         try:
             seq = int(last.get("seq") or 0) + 1
-        except Exception:  # noqa: BLE001 - 尾行 seq 被动过时从 0 起，verify 会另行报错
+        except Exception:  # noqa: BLE001 - Tail line seq passively becomes outdated from 0, verify will report an error separately
             seq = 0
         return {"seq": seq, "prev": str(last.get("hash") or GENESIS),
                 "rows": len(rows), "size": _size_of(path)}
@@ -264,7 +250,6 @@ def _state_for(path: Path) -> Dict[str, Any]:
     return state
 
 
-# ------------------------------------------------------------------- 轮转
 
 
 def _prune_generations(path: Path) -> None:
@@ -297,7 +282,6 @@ def _rotate(path: Path) -> None:
     _prune_generations(path)
 
 
-# ------------------------------------------------------------------- 写入
 
 
 def record_decision(
@@ -324,7 +308,7 @@ def record_decision(
     try:
         target = ledger_path(path)
         return _record_row(target, kind, subject, verdict, reason, mode)
-    except Exception:  # noqa: BLE001 - 记录失败绝不影响判定（治理层红线）
+    except Exception:  # noqa: BLE001 - Failure logging does not affect judgment (governance red line)
         return None
 
 
@@ -344,7 +328,6 @@ def _record_row(
     target.parent.mkdir(parents=True, exist_ok=True)
     with _LOCK:
         state = _state_for(target)
-        # 双闸轮转：先看行数，再看字节（单行超长也能兜住）。
         if state["rows"] >= _MAX_ROWS or state["size"] >= _MAX_BYTES:
             _rotate(target)
             state = _load_tail(target)
@@ -371,7 +354,6 @@ def _record_row(
         return row
 
 
-# ------------------------------------------------------------------- 校验
 
 
 def _verify_segment(
@@ -404,7 +386,7 @@ def _verify_segment(
                            f"期望 {prev_hash[:12]}…，实为 {row_prev[:12]}…）{extra}"), prev_hash, expect_seq_value
         try:
             actual_seq = int(row.get("seq") or 0)
-        except Exception:  # noqa: BLE001 - seq 被改成非数字 = 被动过
+        except Exception:  # noqa: BLE001 - seq changed to non-numeric = passively tampered
             return False, f"{where} seq 非法（该行被改动）", prev_hash, expect_seq_value
         if actual_seq != expect_seq_value:
             return False, (f"{where} 序号不连续（期望 {expect_seq_value}，实为 {actual_seq}："
@@ -452,11 +434,10 @@ def verify_ledger(path: Optional[Any] = None) -> Tuple[bool, str]:
             if not ok:
                 return False, reason
         return True, "一致"
-    except Exception as exc:  # noqa: BLE001 - 验不了也要给原因，不往上抛
+    except Exception as exc:  # noqa: BLE001 - Provide a reason even if verification fails, do not pass it up
         return False, f"台账校验失败（{type(exc).__name__}: {exc}）"
 
 
-# --------------------------------------------------------------------- 读口
 
 
 def read_decisions(limit: int = 50, path: Optional[Any] = None) -> List[Dict[str, Any]]:
@@ -468,7 +449,7 @@ def read_decisions(limit: int = 50, path: Optional[Any] = None) -> List[Dict[str
             rows.extend(_read_rows(gen))
         rows.extend(_read_rows(target))
         return [r for r in rows if not r.get("__bad__")][-int(limit):]
-    except Exception:  # noqa: BLE001 - 读取失败不阻断调用方
+    except Exception:  # noqa: BLE001 - Failure in reading does not block the caller
         return []
 
 
@@ -487,7 +468,7 @@ def ledger_stats(path: Optional[Any] = None) -> Dict[str, Any]:
             "anchor": str(anchor_path(target)) if anchor_path(target).exists() else "",
             "rotated": bool(gens),
         }
-    except Exception:  # noqa: BLE001 - 概况读取失败不阻断调用方
+    except Exception:  # noqa: BLE001 - Failure in overview reading does not block the caller
         return {"path": str(ledger_path(path)), "exists": False, "rows": 0, "bytes": 0,
                 "generations": 0, "archive": "", "anchor": "", "rotated": False}
 

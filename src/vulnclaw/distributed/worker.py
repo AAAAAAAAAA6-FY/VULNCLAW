@@ -31,8 +31,6 @@ from vulnclaw.distributed import (
     warn_unsigned_transport,
 )
 
-# 任务 type 别名表（P3-3）：投递端用业务语义命名，NodeType 用枚举值，两边需要一张映射。
-# 提取为模块级函数，供"信封致命校验"与"真正执行"共用，避免两处各写一份而漂移。
 _TASK_TYPE_ALIASES = {
     "recon_sub": "RECON_SUB",
     "recon_alive": "RECON_ALIVE",
@@ -81,11 +79,11 @@ class DistributedWorker:
     从 Redis 任务队列拉取任务，执行 DAG 节点，上报结果。
     """
 
-    HEARTBEAT_INTERVAL = settings.worker_heartbeat_interval_s  # 心跳间隔（秒），需 < Master.HEARTBEAT_TIMEOUT
-    TASK_POLL_INTERVAL = settings.worker_task_poll_interval_s   # 任务轮询间隔
-    TASK_TIMEOUT = 600       # 单任务超时
-    STOP_DRAIN_TIMEOUT = 30.0  # 停机排空上限（秒）：等 in-flight 任务收尾；超时则保持**未 ACK**，交 Master 重分配
-    STOP_DRAIN_POLL = 0.5    # 停机排空轮询间隔（秒）
+    HEARTBEAT_INTERVAL = settings.worker_heartbeat_interval_s
+    TASK_POLL_INTERVAL = settings.worker_task_poll_interval_s
+    TASK_TIMEOUT = 600       # Single task timeout
+    STOP_DRAIN_TIMEOUT = 30.0  # Shutdown drain limit (seconds): Wait for in-flight tasks to complete; if timeout, keep unACKed and hand over to Master for redistribution
+    STOP_DRAIN_POLL = 0.5
 
     def __init__(
         self,
@@ -107,11 +105,10 @@ class DistributedWorker:
         self._redis = None
         self._running = False
         self._current_task: Optional[Dict] = None
-        self._current_msg_id = None  # P3-3: 当前 Stream 消息 ID（完成后 ACK）
+        self._current_msg_id = None
         self._tasks_completed = 0
         self._tasks_failed = 0
 
-        # 2026-10-03：未配置任务签名 key 时**显著告警**（不阻断单机默认用法）。
         warn_unsigned_transport("worker")
 
         logger.info(
@@ -148,7 +145,6 @@ class DistributedWorker:
         master = DistributedMaster(redis_url=self._redis_url, prefix=self._prefix)
         await master.register_worker(self._worker_id, self._capabilities)
 
-        # 初始心跳
         await self._send_heartbeat("idle")
 
         logger.info(f"✅ [Worker:{self._worker_id}] 注册成功")
@@ -168,7 +164,7 @@ class DistributedWorker:
         )
 
     STREAM_KEY_PREFIX = "tasks"      # Stream key: {prefix}:tasks
-    GROUP_NAME_PREFIX = "workers"    # 消费组: {prefix}:workers
+    GROUP_NAME_PREFIX = "workers"
 
     async def _ensure_group(self) -> None:
         """P3-3: 确保任务 Stream 消费组存在（多 worker 共享同一组）。"""
@@ -178,7 +174,7 @@ class DistributedWorker:
             await self._redis.xgroup_create(
                 stream_key, group_name, id="0", mkstream=True
             )
-        except Exception:  # noqa: BLE001 - 组已存在
+        except Exception:  # noqa: BLE001 - Group already exists
             audit_suppressed()
 
     async def _reject_message(
@@ -289,7 +285,7 @@ class DistributedWorker:
                 count=1,
                 block=(timeout * 1000) if timeout and timeout > 0 else 1,
             )
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt main process
             logger.warning(f"⚠️ [Worker:{self._worker_id}] 拉取任务失败: {exc}")
             return None
 
@@ -304,8 +300,6 @@ class DistributedWorker:
         if not task_data:
             await self._redis.xack(stream_key, group_name, msg_id)
             return None
-        # 非法 JSON 同样按"结构不合法"处理：此前直接抛出去，消息**永不 ACK**
-        # ⇒ 每轮轮询都重新投递同一条毒消息（worker 空转 + 日志洪水）。
         try:
             task = json.loads(task_data)
         except Exception as exc:  # noqa: BLE001
@@ -313,21 +307,17 @@ class DistributedWorker:
                 stream_key, group_name, msg_id, None, [f"malformed_json:{exc}"])
             return None
 
-        # P2-19 编排端口协议 + 2026-10-03 安全加固：校验信封，**致命即阻断**。
         fatal = self._task_fatal_errors(task)
         if fatal:
             await self._reject_message(stream_key, group_name, msg_id, task, fatal)
             return None
 
-        # 非致命但要可见：type 解析不出 NodeType（协议层允许不透明 type；执行时会
-        # 收敛成 status=failed 并正常 ACK，不是安全边界，但值得留痕）。
         if resolve_node_type(task.get("type")) is None:
             logger.warning(
                 f"⚠️ [Worker:{self._worker_id}] 未知节点类型 {task.get('type')!r}"
                 f"（task_id={task.get('task_id')}）：执行时将收敛为 status=failed"
             )
 
-        # P3-3: 任务 TTL 检查（过期直接丢弃并 ACK）
         ttl = task.get("ttl") or 0
         submitted_at = task.get("submitted_at") or time.time()
         if ttl and time.time() - submitted_at > ttl:
@@ -337,7 +327,6 @@ class DistributedWorker:
             )
             return None
 
-        # 记录任务分配
         task["assigned_to"] = self._worker_id
         task["assigned_at"] = time.time()
         task["status"] = "running"
@@ -388,7 +377,7 @@ class DistributedWorker:
                 "error": f"Task timeout ({self.TASK_TIMEOUT}s)",
                 "worker_id": self._worker_id,
             }
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt main process
             logger.error(f"❌ [Worker:{self._worker_id}] 任务失败: {exc}")
             self._tasks_failed += 1
             return {
@@ -412,17 +401,14 @@ class DistributedWorker:
 
         task_type = task.get("type", "")
 
-        # 1. 解析 NodeType（与 _task_fatal_errors 共用同一张别名表）
         node_type = resolve_node_type(task_type)
         if node_type is None:
             raise ValueError(f"未知节点类型: {task_type}")
 
-        # 2. 查找执行器
         executor = NODE_EXECUTORS.get(node_type)
         if executor is None:
             raise ValueError(f"节点类型 {task_type} 无对应执行器")
 
-        # 3. 构造 DAGNode 并执行
         node = DAGNode(
             node_id=task.get("task_id", f"task_{task_type}"),
             node_type=node_type,
@@ -431,7 +417,6 @@ class DistributedWorker:
             params=task.get("params", {}),
         )
         context = DAGContext()
-        # P3-3: 携带提交端共享数据（如 recon_sub 的子域名 → recon_alive 使用）
         seed = task.get("context") or {}
         if isinstance(seed, dict):
             for _k, _v in seed.items():
@@ -463,11 +448,9 @@ class DistributedWorker:
                 f"本次为重复投递 → 放弃写入（幂等 no-op）"
             )
 
-        # 删除任务分配记录
         assigned_key = f"{self._prefix}:assigned:{self._worker_id}:{task_id}"
         await self._redis.delete(assigned_key)
 
-        # P3-3: ACK Stream 消息（任务完成，从消费组移除，避免重复投递）
         stream_key = f"{self._prefix}:{self.STREAM_KEY_PREFIX}"
         group_name = f"{self._prefix}:{self.GROUP_NAME_PREFIX}"
         msg_id = getattr(self, "_current_msg_id", None)
@@ -478,7 +461,6 @@ class DistributedWorker:
                 audit_suppressed()
             self._current_msg_id = None
 
-        # 推入结果队列
         await self._redis.rpush(f"{self._prefix}:results", json.dumps({
             "task_id": task_id,
             "worker_id": self._worker_id,
@@ -504,19 +486,15 @@ class DistributedWorker:
                 if task is None:
                     continue
 
-                # 发送忙碌心跳
                 await self._send_heartbeat("busy")
 
-                # 执行任务
                 result = await self.execute_task(task)
 
-                # 上报结果
                 await self.report_result(task["task_id"], result)
 
-                # 恢复空闲心跳
                 await self._send_heartbeat("idle")
 
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt main process
                 logger.error(f"❌ [Worker:{self._worker_id}] 任务循环异常: {exc}")
                 await asyncio.sleep(self.TASK_POLL_INTERVAL)
 
@@ -525,7 +503,6 @@ class DistributedWorker:
         await self.register()
         self._running = True
 
-        # 并行运行心跳和任务循环
         heartbeat_task = asyncio.create_task(self._heartbeat_loop())
         task_task = asyncio.create_task(self._task_loop())
 
@@ -535,15 +512,7 @@ class DistributedWorker:
             await asyncio.gather(heartbeat_task, task_task)
         except asyncio.CancelledError:
             audit_suppressed()
-        except BaseException:  # noqa: BLE001 — 下方原样重抛，只做旁路清理
-            # 2026-10-04：显式回收兄弟任务。gather 默认 return_exceptions=False，
-            # 任一子任务抛错就**立即上抛且不取消其余任务**。此处两侧不对称：
-            # `_task_loop` 自带 `except Exception` 兜底（:519），而 `_heartbeat_loop`
-            # **完全没有**兜底 ⇒ 心跳侧一次 Redis 断连就会让 `start()` 抛出去，
-            # `task_task` 变成无主孤儿：继续 pull_task/执行任务，而 stop() 已够不到它
-            # （stop 只等 `_current_task` 收尾，不会去 cancel 那个循环）
-            # ⇒ 一个"已死"的 worker 仍在悄悄消费 Master 派发的任务且永不上报。
-            # 处置：双向 cancel + 回收后再把原异常抛出去（静默吞掉会让停机无从察觉）。
+        except BaseException:  # noqa: BLE001 - Below, throw as-is, only perform bypass cleanup
             for _t in (heartbeat_task, task_task):
                 if not _t.done():
                     _t.cancel()

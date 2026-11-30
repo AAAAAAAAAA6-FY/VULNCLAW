@@ -5,12 +5,13 @@
 # Licensed under GNU Affero General Public License v3.0 or later.
 
 # engines/web_engines.py
-# ruff: noqa: F401, E402  —— 纯 re-export 兼容壳：未用导入（供外部打桩/引用）与导入顺序规则不适用
-# ⚠️ 自 2026-09-30 起**只是 re-export 兼容壳**：实现已按漏洞家族拆分到
-#   web_xss_engines.py, web_injection_engines.py, web_file_engines.py, web_engines_shared.py
-# 保留本文件是为了让既有 import 路径（src 侧 8 处显式 import、全部测试、
-# 以及 tests/fixtures/engines/*.yaml 的 `module:` 字段——已同步改写）继续可用。
-# ⚠️ 请勿在此添加新逻辑；新引擎请直接写进对应家族模块。
+# ruff: noqa: F401, E402 - pure re-export compatibility shell: unused imports are intentional
+# (external stubs/references) and the import order rule does not apply here.
+# Since 2026-09-30 this file is ONLY a re-export compatibility shell: the implementation
+# was split per vulnerability family into: web_xss_engines.py, web_injection_engines.py, web_file_engines.py, web_engines_shared.py
+# It is kept so the existing import paths keep working (8 explicit src-side imports, all
+# tests, and the `module:` field of tests/fixtures/engines/*.yaml - already rewritten).
+# Do NOT add new logic here; write new engines into the matching family module.
 """合并 Web 漏洞引擎模块
 功能：XSS、SQLi、LFI、CMDI、SSTI、NoSQL
 修复 v2.1：
@@ -32,10 +33,10 @@ from vulnclaw.core.stats import welch_significant, mean_of
 from typing import Dict, List, Optional, Tuple
 
 
-from .web_xss_engines import (  # noqa: F401  兼容再导出
+from .web_xss_engines import (  # noqa: F401 Compatibility with re-export
     XSSEngine as XSSEngine,
 )
-from .web_injection_engines import (  # noqa: F401  兼容再导出
+from .web_injection_engines import (  # noqa: F401 Compatibility with re-export
     CMDIEngine as CMDIEngine,
     NoSQLEngine as NoSQLEngine,
     RFIEngine as RFIEngine,
@@ -44,10 +45,10 @@ from .web_injection_engines import (  # noqa: F401  兼容再导出
     _FINGERPRINT_UNHELPFUL_BAIL as _FINGERPRINT_UNHELPFUL_BAIL,
     _UNSTABLE_BAIL as _UNSTABLE_BAIL,
 )
-from .web_file_engines import (  # noqa: F401  兼容再导出
+from .web_file_engines import (  # noqa: F401 Compatibility for re-export
     LFIEngine as LFIEngine,
 )
-from .web_engines_shared import (  # noqa: F401  兼容再导出
+from .web_engines_shared import (  # noqa: F401 Compatibility for re-export
     _WAF_BLOCK_BAIL as _WAF_BLOCK_BAIL,
 )
 

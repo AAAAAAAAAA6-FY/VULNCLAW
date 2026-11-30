@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from typing import List, Optional
 
 # ============================================================
-# 数据结构
 # ============================================================
 
 _MASKED = "***"
@@ -63,10 +62,9 @@ class Instruction:
 
 
 # ============================================================
-# 正则匹配器（按优先级顺序）
+# Regular expression matcher (sorted by priority)
 # ============================================================
 
-# 1) Strix 风格长句：Login with email: x@x.com, password: Pass123
 _RE_STRIX = re.compile(
     r"\b(?:login|log\s*in)\s+with\s+(?:email|e-?mail|username|user|账号|邮箱)"
     r"\s*[:：]\s*(?P<u>[^\s,，;；]+)\s*[,，]\s*"
@@ -74,16 +72,13 @@ _RE_STRIX = re.compile(
     re.IGNORECASE,
 )
 
-# 2) 中文键值对：账号[:：]u 密码[:：]p（同一行内）
 _RE_ZH_KV = re.compile(
     r"\b(?:账号|用户名|帐号)\s*[:：]\s*(?P<u>[^\s,，;；/]+)"
     r"[\s，,;；/]+(?:密码|口令)\s*[:：]\s*(?P<p>[^\s，,;；]+)",
 )
 
-# 3) email:pass / user:pass（冒号或斜杠分隔）
 _RE_AT_PAIR = re.compile(r"\b(?P<u>[\w.+-]+@[\w.-]+\.[A-Za-z]{2,})\s*[:：/]\s*(?P<p>\S+)")
 
-# 4) 列表项：- 角色: user / pass   或   1. Role Name  user / pass
 _RE_LIST_ITEM = re.compile(
     r"^\s*(?P<bullet>[-*•]|\d+[.)、]|o)\s*(?P<role>[^:：/]{1,24}?)\s*[:：-]\s*"
     r"(?P<u>[\w.@+-]+)\s*[/|]\s*(?P<p>[^\s,，;；]+)"
@@ -91,26 +86,22 @@ _RE_LIST_ITEM = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
-# 5) 登录页提示
 _RE_LOGIN_URL = re.compile(
     r"\b(?:login[_\- ]?url|登录页|登陆页|login\s*page)\s*[:：]\s*(?P<u>https?://\S+)",
     re.IGNORECASE,
 )
 
-# 6) 中文自然语言连写："邮箱 admin@x.com 密码 Pass123"
 _RE_ZH_FREE = re.compile(
     r"\b(邮箱|电子邮箱)\s*(?P<u>[\w.+-]+@[\w.-]+\.[A-Za-z]{2,})"
     r"[\s，,;；]*(?:密码|口令)\s*(?P<p>[^\s，,;；]+)",
 )
 
-# 4b) 英文键值对同行：Email: u Password: p
 _RE_EN_KV = re.compile(
     r"\b(?:email|e-?mail|username|user)\s*[:：]\s*(?P<u>[^\s,，;；]+)[\s]{1,4}"
     r"(?:password|passwd|pwd)\s*[:：]\s*(?P<p>[^\s,，;；]+)",
     re.IGNORECASE,
 )
 
-# 7) focus/exclude 段（行级）
 _RE_FOCUS = re.compile(
     r"\b(?:focus\s*(?:on)?|测试重点|重点测试|重点)\s*[:：]?\s*(?P<rest>.+?)(?=\b(?:out\s*of\s*scope|排除|exclude|$))",
     re.IGNORECASE | re.MULTILINE | re.DOTALL,
@@ -159,7 +150,7 @@ def _extract_accounts(text: str) -> List[Acct]:
         seen.add(key)
         accounts.append(Acct(role=role or "default", username=u, password=p))
 
-    # 1) 列表项（Role: u / p）优先：保留 role
+    # 1) List items (Role: u / p) take priority: retain role
     for m in _RE_LIST_ITEM.finditer(text):
         if m.group("u") is not None:
             role = (m.group("role") or "").strip()
@@ -168,11 +159,9 @@ def _extract_accounts(text: str) -> List[Acct]:
             role, u, p = "", m.group("u2"), m.group("p2")
         push(role, u, p)
 
-    # 2) 英文键值对：Email: u Password: p（同行）
     for m in _RE_EN_KV.finditer(text):
         push("default", m.group("u"), m.group("p"))
 
-    # 3) 全文匹配：Strix 长句 / 中文键值对 / 邮箱连写 / email:pass（重复项被 u+p 去重吞掉）
     for pattern in (_RE_STRIX, _RE_ZH_KV, _RE_ZH_FREE, _RE_AT_PAIR):
         for m in pattern.finditer(text):
             push("default", m.group("u"), m.group("p"))
@@ -182,7 +171,6 @@ def _extract_accounts(text: str) -> List[Acct]:
 
 
 # ============================================================
-# 公开 API
 # ============================================================
 
 

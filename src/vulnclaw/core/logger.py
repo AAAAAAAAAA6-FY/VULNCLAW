@@ -19,26 +19,15 @@ import threading
 import uuid
 from datetime import datetime
 
-# ===== 获取项目根目录 =====
-# src/vulnclaw/core/logger.py → 上溯 **4** 级才是项目根：
-#   core → vulnclaw → src → <项目根>
-# 见 docs/records/incidents/2026-09-18-project-root-wrong-level.md —— 此前只上溯 3 级
-#   ⇒ PROJECT_ROOT 实为 `<项目>/src` ⇒ LOG_DIR 落到 `src/_runtime_cache/logs/`（不在
-#   .gitignore 内、污染仓库），且与 paths.PROJECT_CACHE_DIR 不一致（日志/审计写进两个地方）。
-#   此处不再 import paths（避免底层模块引入循环依赖），直接按 4 级推导。
+# No longer import paths (to avoid circular dependencies in lower-level modules), directly use 4-level derivation.
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(
     os.path.dirname(os.path.abspath(__file__)))))
 
-# ===== 日志目录迁移至 _runtime_cache/logs =====
 LOG_DIR = os.path.join(PROJECT_ROOT, "_runtime_cache", "logs")
 os.makedirs(LOG_DIR, exist_ok=True)
 
-# ===== 日志文件名（2026-09-21：合并为**单一滚动日志**）=====
-# 用户口径："我要完整的过程，只是把这些文件合并就行了"。
-# 历史问题：一轮扫描产 `scan_<ts>.log`（文件日志）+ `scan_<ts>.stdout.log`（控制台重定向），
-#   十几轮就堆出二十多个日志文件。现在**所有轮次按时间顺序追加进同一个 all.log**
-#   （RotatingFileHandler 到 50MB 自动切 all.log.1/.2/.3 ⇒ 单日志上限 200MB），
-#   内容完整不丢，目录里始终只有 1 个（+ 轮转备份）。
+# Historical issue: One round of scan produces `scan_<ts>.log` (file log) + `scan_<ts>.stdout.log` (console redirection),
+# After a dozen rounds, there are more than twenty log files. Now **all rounds are appended in chronological order to the same all.log**
 LOG_FILE = os.path.join(LOG_DIR, "all.log")
 
 
@@ -52,13 +41,12 @@ def _write_session_banner() -> None:
             f.write("===== 轮次开始 %s | pid=%d | argv=%s =====\n"
                     % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), os.getpid(), argv))
             f.write("%s\n" % ("=" * 78))
-    except Exception:  # noqa: BLE001 - 分隔写入失败不得影响扫描
+    except Exception:  # # noqa: BLE001 - Do not affect scanning if write separation fails
         pass
 
 
 _write_session_banner()
 
-# ===== 平台自保护：日志凭据脱敏过滤器（fail-open，脱敏异常绝不影响日志）=====
 class _RedactFilter(logging.Filter):
     """输出前把日志中的明文凭据替换为掩码（Authorization/Cookie/token/私钥等）。
 
@@ -76,12 +64,12 @@ class _RedactFilter(logging.Filter):
         if not isinstance(value, str):
             return value
         try:
-            from vulnclaw.core.utils import redact_secrets  # 延迟导入避免循环依赖
-            out = redact_secrets(value)  # 保守内置规则
+            from vulnclaw.core.utils import redact_secrets  # Delayed import to avoid circular dependencies
+            out = redact_secrets(value)
             if self.extra_pattern is not None:
                 out = self.extra_pattern.sub(self.mask, out)
             return out
-        except Exception:  # noqa: BLE001 - 脱敏失败必须放行日志
+        except Exception:  # # noqa: BLE001 - Log must be allowed if desensitization fails
             return value
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -97,12 +85,11 @@ class _RedactFilter(logging.Filter):
                     record.args = {k: self._redact(v) for k, v in record.args.items()}
                 else:
                     record.args = self._redact(record.args)
-        except Exception:  # noqa: BLE001 - 脱敏失败必须放行日志
+        except Exception:  # # noqa: BLE001 - Log must be allowed if desensitization fails
             pass
         return True
 
 
-# ===== 结构化日志：trace 上下文（thread-local，供 JSON 输出 trace_id）=====
 _LOCAL = threading.local()
 
 
@@ -123,7 +110,6 @@ def new_trace_id() -> str:
     return tid
 
 
-# ===== 结构化日志 JSON formatter（env STRUCTURED_LOG=1 启用）=====
 class _JsonFormatter(logging.Formatter):
     """输出 {ts, level, name, trace_id, message} 的 JSON 行（不引入第三方依赖）。"""
 
@@ -136,11 +122,10 @@ class _JsonFormatter(logging.Formatter):
                 "trace_id": get_trace_context(),
                 "message": record.getMessage(),
             }, ensure_ascii=False)
-        except Exception:  # noqa: BLE001 - 失败回退标准格式
+        except Exception:  # # noqa: BLE001 - Standard format for failure rollback
             return super().format(record)
 
 
-# ===== 配置根日志记录器 =====
 def _memory_capacity() -> int:
     """文件日志缓冲阈值（条）。
 
@@ -159,11 +144,9 @@ def _memory_capacity() -> int:
 
 
 if not logging.getLogger().handlers:
-    # 结构化日志开关：STRUCTURED_LOG=1 → 控制台+文件都用 JSON 格式（含 trace_id）
     _structured = os.environ.get("STRUCTURED_LOG", "0") == "1"
 
-    # 控制台处理器（INFO 级别）
-    # MCP / stdio 协议使用 stdout 传输 JSON-RPC，必须将日志留给 stderr。
+    # MCP / stdio protocol uses stdout for JSON-RPC transmission, logs must be left to stderr.
     console_handler = logging.StreamHandler(sys.stderr)
     console_handler.setLevel(logging.INFO)
     if _structured:
@@ -174,9 +157,8 @@ if not logging.getLogger().handlers:
             datefmt='%H:%M:%S'
         )
     console_handler.setFormatter(console_format)
-    console_handler.addFilter(_RedactFilter())  # 控制台不输出明文凭据
+    console_handler.addFilter(_RedactFilter())
 
-    # 文件处理器（DEBUG 级别，记录所有）
     from logging.handlers import RotatingFileHandler, MemoryHandler
     file_handler = RotatingFileHandler(
         LOG_FILE,
@@ -193,37 +175,25 @@ if not logging.getLogger().handlers:
             datefmt='%Y-%m-%d %H:%M:%S'
         )
     file_handler.setFormatter(file_format)
-    file_handler.addFilter(_RedactFilter())  # 日志文件不落明文凭据
+    file_handler.addFilter(_RedactFilter())
 
     # ============================================================
-    # 瓶颈6：每条日志的 FileHandler.flush 会同步阻塞事件循环
-    #   - 10 worker + 每条请求 3~5 条日志 = ~40-50 logs/s 同步刷盘
-    #   - fsync 对 Windows 机械盘/杀毒软件尤其敏感（>10ms/次）
     #
-    # MemoryHandler 策略：
-    #   capacity=50        ：攒 50 条再 flush（通常 ~1s）
-    #   flushLevel=WARNING ：一旦出现 WARNING/ERROR 立刻 flush，
-    #                        保证严重错误不落"还在 buffer 里进程就崩"的风险
+    # Prevent critical errors from causing process crash while buffer is still in use
     # ============================================================
-    # 2026-09-20：支持**环境变量**覆盖（VS Code 调试用）——设 `PENTEST_LOG_MEMORY_CAPACITY=1`
-    # 则每条日志立即刷盘，配合调试器可以实时看到"代码运行到哪、日志出到哪"；
-    # 生产不设该变量时行为与原来完全一致（默认 50 条一刷）。
     LOG_MEMORY_CAPACITY = _memory_capacity()
     buffered_file_handler = MemoryHandler(
         capacity=LOG_MEMORY_CAPACITY,
         flushLevel=logging.WARNING,
         target=file_handler,
     )
-    # MemoryHandler 等级设为和目标一样：底层真正过滤由 target 承担
     buffered_file_handler.setLevel(logging.DEBUG)
 
-    # 配置根日志记录器（控制台保持同步直出，MemoryHandler 只缓冲到文件）
     logging.basicConfig(
         level=logging.INFO,
         handlers=[console_handler, buffered_file_handler]
     )
 
-# ===== 获取模块日志记录器 =====
 logger = logging.getLogger("pentest_agent")
 
 
@@ -238,33 +208,21 @@ def flush_logs() -> None:
     for handler in logging.getLogger().handlers:
         try:
             handler.flush()
-        except Exception:  # noqa: BLE001 - 刷盘失败绝不影响主流程
+        except Exception:  # noqa: BLE001 - Disk write failure does not affect the main process
             pass
 
 
-# ===== P3-2: 注册到 DI 容器（供测试注入 mock）=====
 try:
     from vulnclaw.core.container import get_container
     get_container().register("logger", logger)
-except Exception:  # noqa: BLE001 - 容器不可用时不影响日志模块本身
+except Exception:  # noqa: BLE001 - Container unavailability does not affect the log module itself
     pass
 
 # ============================================================
-# T15 异常协议第 1 批：统一"被吞异常"审计
 # ============================================================
-# 背景：全项目有 300+ 处 `logger.debug("suppressed exception (core audit)")`，
-# 只有一行固定文本 —— **异常对象完全丢失**（连 type/message 都没有），
-# 排查时只知道"这里吞了异常"，不知道吞了什么、在哪吞的。
 #
-# 本函数把这些点升级为**结构化审计事件**，且**不改 except 绑定**：
-# 用 sys.exc_info() 在 except 块内取回正在处理的异常 —— 因此调用点只需
-# 把原来的字面量 debug 换成 `audit_suppressed()`，零结构性改动。
 #
-# 三件事：
-#   1. 主日志：DEBUG 级输出 [类型] 位置: 消息（控制台不污染，文件日志可查）
-#   2. 结构化落盘：_runtime_cache/logs/suppressed_exceptions.jsonl
-#      （kind/site/caller/type/message/trace_id），供离线统计"哪段代码在吞什么"
-#   3. 绝不抛异常 —— 审计自身失败也 fail-open，不得反过来影响业务
+# 3. Never throw exceptions - audit failure also fail-open, must not affect business
 _SUPPRESSED_AUDIT_PATH = os.path.join(LOG_DIR, "suppressed_exceptions.jsonl")
 _SUPPRESSED_AUDIT_LOCK = threading.Lock()
 
@@ -292,7 +250,7 @@ def audit_suppressed(site: str = "", **extra) -> str:
         try:
             frame = sys._getframe(1)
             caller = f"{os.path.basename(frame.f_code.co_filename)}:{frame.f_lineno}"
-        except Exception:  # noqa: BLE001 - 取不到调用点不影响审计语义
+        except Exception:  # noqa: BLE001 - Failure to retrieve call point does not affect audit semantics
             caller = ""
 
         resolved_site = site or caller
@@ -308,19 +266,18 @@ def audit_suppressed(site: str = "", **extra) -> str:
         for k, v in extra.items():
             event[str(k)] = v
 
-        # 1) 主日志（DEBUG 级，但信息量远超旧的固定文本）
         logger.debug(
             f"suppressed exception [{exc_type or '?'}] {resolved_site}: {exc_msg}")
 
-        # 2) 结构化审计落盘（追加 JSONL；失败静默，不影响业务）
+        # 2) Structured audit logging (append JSONL; silent failure, does not affect business)
         try:
             with _SUPPRESSED_AUDIT_LOCK:
                 with open(_SUPPRESSED_AUDIT_PATH, "a", encoding="utf-8") as fh:
                     fh.write(json.dumps(event, ensure_ascii=False) + "\n")
-        except Exception:  # noqa: BLE001 - 审计落盘失败绝不影响主流程
+        except Exception:  # noqa: BLE001 - Audit logging failure does not affect the main process
             pass
         return resolved_site
-    except Exception:  # noqa: BLE001 - 审计自身也 fail-open
+    except Exception:  # noqa: BLE001 - Audit itself is fail-open
         return ""
 
 
@@ -351,6 +308,5 @@ def read_suppressed_audit(limit: int = 0) -> list:
     return out[-limit:] if limit and limit > 0 else out
 
 
-# ===== 导出 =====
 __all__ = ['logger', 'LOG_DIR', 'LOG_FILE', 'set_trace_context', 'get_trace_context', 'new_trace_id',
            'audit_suppressed', 'read_suppressed_audit']

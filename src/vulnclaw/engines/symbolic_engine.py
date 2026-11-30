@@ -168,11 +168,11 @@ class SymbolicLogicEngine(BaseEngine):
                                     f"{p.steps()} 步 {list(p.transitions)}")
                     elif r.truncated:
                         logger.debug(f"🧠 [符号执行] 路径探索被预算截断：{r.reason}")
-                except Exception:  # noqa: BLE001 - 路径探索失败不影响逐点候选
+                except Exception:  # noqa: BLE001 - path exploration failure does not affect candidate points
                     logger.debug("suppressed exception (symbolic audit)")
 
             logger.info(f"🧠 [符号执行] 产出 {len(findings)} 条候选（needs_verification，交验证层）")
             return findings
-        except Exception as e:  # noqa: BLE001 - 引擎绝不把异常抛进任务链
+        except Exception as e:  # noqa: BLE001 - engine never throws exceptions into the task chain
             logger.debug(f"🧠 [符号执行] 异常（fail-closed）: {e}")
             return []

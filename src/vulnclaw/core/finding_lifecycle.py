@@ -45,23 +45,18 @@ from vulnclaw.core.logger import logger
 from vulnclaw.core.dedupe import findings_fingerprint
 
 # ---------------------------------------------------------------------------
-# 状态机定义
 # ---------------------------------------------------------------------------
-LIFECYCLE_NEW = "new"  # 本次扫描新出现
-LIFECYCLE_RECONFIRMED = "reconfirmed"  # 上次存在、本次仍存在（持续暴露）
-LIFECYCLE_FIXED = "fixed"  # 上次存在、本次消失（判定已修复，证据留存）
-LIFECYCLE_DEPRECATED = "deprecated"  # 检测能力下线/不再适用（显式标注用）
-# 2026-10-13 修缺陷 SP10-D2 新增：基线里存在、本次没看到，**但本次没有覆盖证据**
-# （引擎没跑 / 被拦下 / 超时 / 账本缺失）。此时**不得**断言"已修复"——
-# 参照 `core/baseline.py:652 diff_has_changes` 的降级约定「无法判定 → 必须按
-# "有变化"处理，不可静默判成"无变化"（退出码会骗人）」：这里的对偶是
-# 「无法确认修复 → 不可静默判成已修复（报告会骗人）」。
-LIFECYCLE_UNVERIFIED = "unverified"  # 疑似已修复但**本次未覆盖**，未确认
+LIFECYCLE_NEW = "new"
+LIFECYCLE_RECONFIRMED = "reconfirmed"
+LIFECYCLE_FIXED = "fixed"
+LIFECYCLE_DEPRECATED = "deprecated"
+# (Engine not run / blocked / timed out / ledger missing). At this point, **do not** assert 'Fixed' —
+# Refer to the downgrade agreement in `core/baseline.py:652 diff_has_changes` for 'Unable to determine → Must follow
+LIFECYCLE_UNVERIFIED = "unverified"
 
 VALID_LIFECYCLE = {LIFECYCLE_NEW, LIFECYCLE_RECONFIRMED, LIFECYCLE_FIXED,
                    LIFECYCLE_DEPRECATED, LIFECYCLE_UNVERIFIED}
-# ⚠️ `unverified` 必须进 ORDER：`_group`（:99）把**不在 VALID_LIFECYCLE 的状态
-# 静默折叠成 `new`** ⇒ 若漏登记，一条「未确认」会被渲染成「新增」，比不报更坏。
+# ⚠️ `unverified` must be included in ORDER: `_group` (position: 99) for states not in VALID_LIFECYCLE
 LIFECYCLE_ORDER = [LIFECYCLE_RECONFIRMED, LIFECYCLE_NEW, LIFECYCLE_FIXED,
                    LIFECYCLE_UNVERIFIED, LIFECYCLE_DEPRECATED]
 
@@ -82,7 +77,6 @@ def _strip_internal(v: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 路径一：单次报告（扫描收尾）
 # ---------------------------------------------------------------------------
 def apply_lifecycle(report: Dict[str, Any], ledger_path: Optional[str] = None) -> Dict[str, Any]:
     """给报告注入生命周期分组并更新寿命账本（构建失败不阻塞，直接降级返回原报告）。"""
@@ -99,7 +93,6 @@ def apply_lifecycle(report: Dict[str, Any], ledger_path: Optional[str] = None) -
             out.append(f)
         ledger = _upsert_ledger(ledger, out, target=report.get("target", ""))
         save_lifecycle_ledger(ledger, ledger_path)
-        # 分组视图（内部字段剥离后再入组，避免 _lc_key 泄漏进报告）
         grouped = _group(out)
         report["vulnerabilities"] = [_strip_internal(f) for f in out]
         report["lifecycle_groups"] = grouped
@@ -111,12 +104,7 @@ def apply_lifecycle(report: Dict[str, Any], ledger_path: Optional[str] = None) -
                 report["lifecycle_summary"].get(LIFECYCLE_RECONFIRMED, 0),
             )
     except Exception as exc:  # noqa: BLE001
-        # 2026-10-13 修缺陷 SP10-D1：降级从 debug 提到 **warning**。
-        # 原为 `logger.debug(...)`，而 debug 级在默认日志配置下**根本不会输出** ⇒
-        # 生命周期块在报告里整块消失、且不留任何痕迹（默认 log_level=INFO，
-        # 收尾日志 `SP10 生命周期台账: 新增 %d / 持续 %d` 也不再出现）。
-        # 这正是本仓库头号缺陷族：静默降级无痕迹。
-        # 行为契约**保持不变**：仍返回原报告、不重新抛出（"降级不崩"）。
+        # Behavioral contract **unchanged**: still return the original report, do not re-throw ("degrade without crashing")
         logger.warning(
             "⚠️ [SP10] finding 生命周期合并失败，报告降级跳过（生命周期块已缺失，"
             "「新增/持续/已修复」三项计数不可信）: %s",
@@ -135,10 +123,8 @@ def _group(findings: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
 
 
 # ---------------------------------------------------------------------------
-# 路径二：显式两次扫描对比
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
-# 覆盖证据闸门（2026-10-13 修缺陷 SP10-D2）
 # ---------------------------------------------------------------------------
 def _coverage_gate() -> Dict[str, Any]:
     """本次扫描的覆盖证据是否足以支撑「已修复」这种**否定性断言**。
@@ -185,7 +171,7 @@ def _coverage_gate() -> Dict[str, Any]:
         from vulnclaw.core.coverage import coverage_verdict
 
         verdict = coverage_verdict()
-    except Exception as exc:  # noqa: BLE001 - 读不到证据 != 覆盖良好
+    except Exception as exc:  # noqa: BLE001 - Unavailable evidence != Good coverage
         logger.warning(
             "⚠️ [SP10] 覆盖账本判定不可用（异常: %s）⇒ 本次基线差异**一律记为"
             "「未确认」而非「已修复」**（fail-closed：无法确认覆盖不等于覆盖良好）",
@@ -194,9 +180,6 @@ def _coverage_gate() -> Dict[str, Any]:
         return {"ok": False, "reason": f"coverage_verdict 异常: {exc}"}
 
     if verdict is None:
-        # None = 账本从未创建 = 本进程从未记账 = **没有任何一方就本次覆盖表过态**。
-        # 见 docstring「一个刻意的边界」：不表态的东西无法反驳「已修复」，因此
-        # 不阻断；但 reason 会随条目流转，报告里能看到"本次无覆盖声明"。
         return {"ok": True,
                 "reason": "本次进程无覆盖账本记录（账本从未创建，无覆盖声明可被反驳）"}
 
@@ -205,7 +188,6 @@ def _coverage_gate() -> Dict[str, Any]:
         complete = bool(verdict.get("complete"))
         clean = bool(verdict.get("clean_claim_allowed"))
     except AttributeError as exc:
-        # verdict 不是 dict（上游改签名/改返回值）⇒ 同样 fail-closed。
         logger.warning(
             "⚠️ [SP10] 覆盖判定结果形状异常（%s）⇒ 基线差异记为「未确认」", exc,
         )
@@ -280,13 +262,12 @@ def migrate(baseline_report: Dict[str, Any], current_report: Dict[str, Any]) -> 
     }
     b_keys, c_keys = set(baseline), set(current)
 
-    # ---- 覆盖闸门：本次有没有资格做「否定性断言」 ----
     gate = _coverage_gate()
     try:
         from vulnclaw.core.coverage import coverage_verdict
 
         _verdict = coverage_verdict()
-    except Exception:  # noqa: BLE001 - 已 fail-closed 过一次，此处只取名字，失败即忽略
+    except Exception:  # noqa: BLE001 - Already fail-closed once, here we only take the name, failure is ignored
         _verdict = None
 
     confirmed: List[Dict[str, Any]] = []
@@ -296,15 +277,14 @@ def migrate(baseline_report: Dict[str, Any], current_report: Dict[str, Any]) -> 
         if gate["ok"]:
             confirmed.append(item)
             continue
-        # 证据不足 ⇒ 不说"已修复"，改说"未确认"，并把原因挂在条目上。
+        # Insufficient evidence ⇒ Do not say "Fixed", say "Unconfirmed", and attach the reason to the entry
         detail = _coverage_shortfall_reasons(_verdict)
         reason = gate["reason"] + (f"（{detail}）" if detail else "")
         item["lifecycle"] = LIFECYCLE_UNVERIFIED
         item["unverified_reason"] = reason
         unverified.append(item)
 
-    # `fixed` 键保留两种条目：调用方拿到的仍是"基线有、本次没看到"的全部条目，
-    # 结构与修复前一致；只是 `lifecycle` 字段开始说实话。
+    # `fixed` key retains two entries: the caller still gets all items that were 'baseline present, not seen this time',
     fixed = confirmed + unverified
 
     current_out = []
@@ -320,12 +300,9 @@ def migrate(baseline_report: Dict[str, Any], current_report: Dict[str, Any]) -> 
         "fixed_count": len(confirmed),
     }
     if unverified:
-        # 只有真的出现「未确认」时才增加这两个键：这样证据充分的正常路径
-        # 返回的 summary 仍**恰好**是原来那 5 个键，下游与既有测试无感知
-        # （tests/test_finding_lifecycle.py:74 断言的是整字典相等，不是子集）。
         summary["disappeared_count"] = len(fixed)
         summary["unverified_count"] = len(unverified)
-        # 显式 warning：读日志的人**必须**看到"报告里的已修复数被打了折"。
+        # Explicit warning: the reader must see 'the repaired count in the report is discounted'.
         logger.warning(
             "⚠️ [SP10] 基线差异 %d 条中**只有 %d 条**有覆盖证据支撑「已修复」，"
             "另 %d 条判为「未确认」（%s）⇒ 报告中的「已修复」计数"
@@ -368,7 +345,7 @@ def mark_fixed_in_ledger(current_keys: List[str], ledger_path: Optional[str] = N
         if key in cur:
             continue
         if rec.get("state") == LIFECYCLE_FIXED:
-            continue  # 已是 fixed，不重复写 history（与原逻辑一致）
+            continue
         stamp = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S")
         changed = True
         if gate["ok"]:
@@ -390,7 +367,6 @@ def mark_fixed_in_ledger(current_keys: List[str], ledger_path: Optional[str] = N
 
 
 # ---------------------------------------------------------------------------
-# 寿命账本（_runtime_cache/metrics/）
 # ---------------------------------------------------------------------------
 def _default_ledger_path() -> str:
     return os.path.join(_LEDGER_DIR, LIFECYCLE_FILENAME)
@@ -450,7 +426,7 @@ def _upsert_ledger(ledger: Dict[str, Any], findings: List[Dict[str, Any]],
             rec["last_seen"] = stamp
             cur_state = str(f.get("lifecycle") or LIFECYCLE_NEW)
             if cur_state == LIFECYCLE_RECONFIRMED and rec.get("state") == LIFECYCLE_FIXED:
-                cur_state = LIFECYCLE_RECONFIRMED  # 曾修过又重现 -> 回持续，最坏状态优先
+                cur_state = LIFECYCLE_RECONFIRMED
             rec["state"] = cur_state
             rec["severity"] = rec.get("severity") or str(f.get("severity", "") or "")
             hist = rec.setdefault("history", [])
@@ -462,7 +438,6 @@ def _upsert_ledger(ledger: Dict[str, Any], findings: List[Dict[str, Any]],
 
 
 # ---------------------------------------------------------------------------
-# 报告分组（SP10.3 治理台账视角）
 # ---------------------------------------------------------------------------
 def group_by_lifecycle(report: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
     """按 finding.lifecycle 分组并注入 report.lifecycle_groups / lifecycle_summary。"""

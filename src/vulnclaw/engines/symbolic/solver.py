@@ -49,7 +49,6 @@ __all__ = [
 
 
 # ============================================================
-# 整数算术辅助（Python 的 // 对负数已是 floor，ceil 需换算）
 # ============================================================
 def _floor_div(a: int, b: int) -> int:
     return a // b
@@ -60,7 +59,6 @@ def _ceil_div(a: int, b: int) -> int:
 
 
 # ============================================================
-# 区间传播
 # ============================================================
 def _tighten_linear(doms: Dict[str, Domain], expr: LinExpr, strict: bool) -> Tuple[bool, bool]:
     """按 `expr <= 0`（strict=True 时 `expr < 0`）收紧各变量的整数区间。
@@ -76,7 +74,7 @@ def _tighten_linear(doms: Dict[str, Domain], expr: LinExpr, strict: bool) -> Tup
         ok = (v < 0) if strict else (v <= 0)
         return ok, False
 
-    k = expr.const - (1 if strict else 0)   # 整数域：严格不等 ↔ 常数减 1
+    k = expr.const - (1 if strict else 0)
     items = list(expr.coeffs)
     changed = False
 
@@ -84,7 +82,6 @@ def _tighten_linear(doms: Dict[str, Domain], expr: LinExpr, strict: bool) -> Tup
         dom = doms.get(name)
         if not isinstance(dom, IntInterval) or dom.is_empty():
             continue
-        # 其余变量的"最小贡献"（用于把 RHS 放到最大，得到最紧但**可靠**的界）
         sum_min: Optional[int] = 0
         for n2, c2 in items:
             if n2 == name:
@@ -128,7 +125,6 @@ def propagate(
     cur = dict(doms or {})
     cons = [c for c in (constraints or []) if isinstance(c, Constraint)]
 
-    # 空域直接判死
     for name, d in cur.items():
         if isinstance(d, Domain) and d.is_empty():
             return False, cur
@@ -145,7 +141,7 @@ def propagate(
                     if ok:
                         ok, ch2 = _tighten_linear(cur, -c.expr, strict=False)
                         ch = ch or ch2
-                else:  # ne：无法做区间收紧，只能靠赋值后的叶子判定
+                else:
                     ok, ch = True, False
                 if not ok:
                     return False, cur
@@ -167,7 +163,6 @@ def propagate(
 
 
 # ============================================================
-# 候选值 / 变量序
 # ============================================================
 def _candidates_for(name: str, dom: Domain, constraints: Sequence[Constraint],
                     max_enum: int, window: int) -> List[Any]:
@@ -175,7 +170,7 @@ def _candidates_for(name: str, dom: Domain, constraints: Sequence[Constraint],
     vals: List[Any] = []
     try:
         vals.extend(dom.candidates(max_enum, window))
-    except Exception:  # noqa: BLE001 - 采样异常不影响后续
+    except Exception:  # noqa: BLE001 - Sampling exceptions do not affect subsequent processes
         pass
     for c in constraints:
         if isinstance(c, SetIn) and c.var == name:
@@ -208,13 +203,12 @@ def _var_order(doms: Dict[str, Domain], constraints: Sequence[Constraint]) -> Li
             return s if s is not None else 10 ** 9
         if isinstance(d, EnumDomain):
             return max(1, len(d.values))
-        return 10 ** 8  # 不可枚举（str）放最后
+        return 10 ** 8
 
     return sorted(doms.keys(), key=lambda n: (size(doms[n]), n))
 
 
 # ============================================================
-# 回溯搜索
 # ============================================================
 def solve(
     syms: Sequence[Sym],
@@ -258,7 +252,6 @@ def _search(
     budget[0] -= 1
 
     if idx >= len(order):
-        # 叶子：所有变量已定，逐条判定（ne / SetIn / 非整数域在此收口）
         return dict(assign) if all(_safe_eval(c, assign) for c in cons) else None
 
     name = order[idx]
@@ -293,7 +286,6 @@ def _safe_eval(c: Constraint, assign: Dict[str, Any]) -> bool:
 
 
 # ============================================================
-# 公共查询
 # ============================================================
 def is_satisfiable(
     syms: Sequence[Sym],
@@ -418,7 +410,7 @@ def optimize(
         if b is not None and best[0] is not None:
             lo, hi = b
             if minimize and lo >= best[0][1]:
-                return  # 子树上界也不可能严格更优 → 整枝
+                return  # Subtree upper bound cannot be strictly more optimal → pruning.
             if (not minimize) and hi <= best[0][1]:
                 return
         if i >= len(order):
@@ -444,13 +436,12 @@ def optimize(
 
 
 # ============================================================
-# 可选 z3 后端（交叉验证；缺省静默降级）
 # ============================================================
 def z3_available() -> bool:
     try:
         import z3  # noqa: F401
         return True
-    except Exception:  # noqa: BLE001 - 缺 z3 是常态，不是错误
+    except Exception:  # noqa: BLE001 - Lack of z3 is common, not an error
         return False
 
 
@@ -485,11 +476,11 @@ def z3_check(
             elif isinstance(d, EnumDomain):
                 numeric = [x for x in d.values if isinstance(x, int) and not isinstance(x, bool)]
                 if len(numeric) != len(d.values):
-                    return None      # 非整数枚举不由 z3 复算
+                    return None
                 v = z3.Int(s.name)
                 solver.add(z3.Or([v == int(x) for x in numeric]) if numeric else z3.BoolVal(False))
             else:
-                return None          # 浮点/字符串域不由 z3 复算
+                return None
             vars_[s.name] = v
 
         for c in constraints or ():
@@ -517,5 +508,5 @@ def z3_check(
             else:
                 return None
         return solver.check() == z3.sat
-    except Exception:  # noqa: BLE001 - 交叉验证失败不视为错误
+    except Exception:  # noqa: BLE001 - Cross-validation failure is not considered an error.
         return None

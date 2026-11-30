@@ -42,33 +42,26 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 __all__ = [
-    # 证据强度三档
     "STRENGTH_EXECUTED_REPRODUCIBLE", "STRENGTH_EXECUTED_ONCE", "STRENGTH_STATIC_ONLY",
     "STRENGTHS", "strength_cn", "strength_rank",
-    # 裁决态
     "VERDICT_PROVEN", "VERDICT_DISPROVEN", "VERDICT_INCONCLUSIVE", "VERDICTS",
     "verdict_cn",
-    # 端点身份
     "EndpointRole", "classify_endpoint_role", "is_scanner_own_endpoint",
-    # 上传判据
     "UPLOAD_CLAIMS", "assess_upload_artifact",
     "PROBE_ECHO_MARKER", "build_upload_probe", "extract_artifact_url",
-    # SSRF 判据
     "SSRF_CLAIMS", "assess_ssrf",
-    # 链级降级
+    "REDIS_UNAUTH_CLAIMS", "assess_redis_unauth",
+    "IDENTITY_BINDING_CLAIMS", "assess_identity_binding",
     "CHAIN_DOWNGRADE_RULES", "aggregate_chain_strength", "chain_downgrade_reason",
-    # 通用
     "claim_fingerprint",
 ]
 
 # ============================================================
-# 一、证据强度三档（Astra Q3）
 # ============================================================
 STRENGTH_EXECUTED_REPRODUCIBLE = "executed_reproducible"
 STRENGTH_EXECUTED_ONCE = "executed_once"
 STRENGTH_STATIC_ONLY = "static_only"
 
-#: 由强到弱。**排序即语义**：`aggregate_chain_strength` 取最低档。
 STRENGTHS: Tuple[str, ...] = (
     STRENGTH_EXECUTED_REPRODUCIBLE,
     STRENGTH_EXECUTED_ONCE,
@@ -96,7 +89,6 @@ def strength_rank(value: Any) -> int:
 
 
 # ============================================================
-# 二、裁决态（Astra Q2：proven / disproven / inconclusive）
 # ============================================================
 VERDICT_PROVEN = "proven"
 VERDICT_DISPROVEN = "disproven"
@@ -116,13 +108,12 @@ def verdict_cn(value: Any) -> str:
 
 
 # ============================================================
-# 三、端点身份表（Astra Q1：扫描器自己的监听端口不算"内网目标"）
 # ============================================================
 class EndpointRole:
     """端点身份（**不是**地址字符串的推断，而是显式登记的用途）。"""
 
-    SCANNER_OWN = "scanner_own"        # 本进程的 OOB 监听器 / 测试夹具
-    LOOPBACK = "loopback"              # 127.0.0.0/8（可能是目标自身，也可能是本机）
+    SCANNER_OWN = "scanner_own"
+    LOOPBACK = "loopback"
     PRIVATE = "private"                # RFC1918
     PUBLIC = "public"
     UNKNOWN = "unknown"
@@ -151,7 +142,7 @@ def _scanner_own_authorities() -> frozenset:
 
         return frozenset(str(a).strip().lower()
                          for a in (oob_channel.all_scanner_own_endpoints() or ()))
-    except Exception:  # noqa: BLE001 - 端点表不可用不得阻断判据（按"不知道"处理）
+    except Exception:  # noqa: BLE001 - Endpoint table unavailability must not block the judgment (treated as 'unknown').
         return frozenset()
 
 
@@ -169,7 +160,6 @@ def _split_authority(value: str) -> Tuple[str, Optional[int]]:
             return "", None
     else:
         head = s.split("/", 1)[0].split("?", 1)[0]
-        # IPv6 字面量 [::1]:8080
         if head.startswith("["):
             end = head.find("]")
             if end < 0:
@@ -225,10 +215,9 @@ def classify_endpoint_role(value: str) -> str:
 
 
 # ============================================================
-# 四、上传判据（Astra Q1：分层命题，只报能被观测证明的那一层）
 # ============================================================
-#: 允许报告的命题（由弱到强）。**每一条都必须有它自己的观测**，
-#: 不得用弱层证据去支持强层命题。
+# Allowable propositions (from weak to strong). Each proposition must have its own observation.
+# Do not use weak layer evidence to support strong layer propositions.
 UPLOAD_CLAIMS: Tuple[Dict[str, str], ...] = (
     {
         "claim_id": "url_responds_nonempty_200",
@@ -256,10 +245,9 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(str(text or "").encode("utf-8", "replace")).hexdigest()
 
 
-#: 上传执行探针：**在目标上真实上传一个无害的"计算探针"**。
-#: 为什么必须"上传后生成挑战"：预埋一个固定输出，服务端只要原样回显就能骗过检查；
-#: 挑战必须在**上传之后**才确定，服务端只有真的执行了探针代码才能算出来。
-PROBE_ECHO_MARKER = "VLPROBE"     # 探针产物里可识别的标记（不含答案）
+# Why must 'generate challenge after upload': Pre-embedding a fixed output, the server can easily deceive the check by echoing it back.
+# The challenge must be determined **after the upload**, the server can only calculate it if it truly executes the probe code.
+PROBE_ECHO_MARKER = "VLPROBE"
 _PROBE_URL_RE = re.compile(
     r"(?:https?://[^\s\"'<>]+|/(?:uploads?|files?|media|tmp|assets)/[^\s\"'<>]+)",
     re.I,
@@ -293,16 +281,13 @@ def extract_artifact_url(response_body: Any, *, base_url: str = "") -> str:
         return raw
     if not raw.startswith("/"):
         raw = "/" + raw
-    # 相对路径必须拼 **origin**，不是完整 base_url。
-    # 实测踩过：base_url=`http://h:8080/upload` + `/uploads/x.txt`
-    # 会拼成 `http://h:8080/upload/uploads/x.txt`（多一层 /upload ⇒ 取回的是
-    # 上传表单页而不是产物，把"路径拼错"误表现成"产物取不回"）。
+    # Relative paths must be concatenated with **origin**, not the full base_url.
     origin = ""
     try:
         p = urlparse(str(base_url or ""))
         if p.scheme and p.netloc:
             origin = "%s://%s" % (p.scheme, p.netloc)
-    except Exception:  # noqa: BLE001 - 畸形 base_url ⇒ 当作没有 origin
+    except Exception:  # noqa: BLE001 - Abnormal base_url treated as non-origin
         origin = ""
     if not origin:
         return ""
@@ -340,7 +325,6 @@ def assess_upload_artifact(
     observations: List[Dict[str, Any]] = []
     missing: List[str] = []
 
-    # ---- 第 0 层：纯观测（这一层**永远**不构成漏洞） ----
     try:
         status = int(fetch_status) if fetch_status is not None else 0
     except (TypeError, ValueError):
@@ -362,7 +346,6 @@ def assess_upload_artifact(
         "content_type": _norm_ctype(fetch_content_type),
     })
 
-    # ---- 第 1 层：产物可取回（需要**上传回执绑定**） ----
     locator = str(upload_artifact_locator or "").strip()
     up_hash = str(upload_content_hash or "").strip()
     bound = bool(locator and up_hash)
@@ -377,7 +360,6 @@ def assess_upload_artifact(
     else:
         retrievable = False
         if bound and status == 200 and not hash_match:
-            # 取回内容与上传内容不一致 ⇒ 该 URL 上**不是**本次上传的产物
             return {
                 "claim_id": "uploaded_artifact_retrievable",
                 "verdict": VERDICT_DISPROVEN,
@@ -387,7 +369,6 @@ def assess_upload_artifact(
                 "reason": "取回内容哈希与本次上传内容不一致 ⇒ 该 URL 未承载本次产物",
             }
 
-    # ---- 第 2 层：服务端执行（需要**上传后生成**的挑战 + 排除静态回显） ----
     exp = str(challenge_expected or "")
     obs = str(challenge_observed or "")
     exec_ok = bool(
@@ -396,7 +377,6 @@ def assess_upload_artifact(
         and obs
         and challenge_generated_after_upload
         and exp == obs
-        # 排除"原样反射"：期望值若出现在取回内容里，说明服务端没执行、只是回显
         and exp not in body
     )
     if not bound:
@@ -428,7 +408,6 @@ def assess_upload_artifact(
                       "**未**证明服务端执行",
         }
 
-    # 只有第 0 层观测：**无漏洞含义**
     return {
         "claim_id": "url_responds_nonempty_200",
         "verdict": VERDICT_INCONCLUSIVE,
@@ -441,7 +420,6 @@ def assess_upload_artifact(
 
 
 # ============================================================
-# 五、SSRF 判据（Astra Q1：来源、目的地身份、因果绑定，三者缺一不可）
 # ============================================================
 SSRF_CLAIMS: Tuple[Dict[str, str], ...] = (
     {
@@ -467,7 +445,6 @@ SSRF_CLAIMS: Tuple[Dict[str, str], ...] = (
     },
 )
 
-#: Redis 语义判定（**不用**首字符猜）。`-NOAUTH` 是"要求认证"，与"未授权"相反。
 _REDIS_NOAUTH_RE = re.compile(r"^\s*-(?:NOAUTH|WRONGPASS|ERR\s+Client\s+sent\s+AUTH)", re.I)
 _REDIS_ERR_RE = re.compile(r"^\s*-ERR\b", re.I)
 _REDIS_OK_RE = re.compile(r"^\s*\+(?:OK|PONG)\b")
@@ -527,7 +504,6 @@ def assess_ssrf(
     observations: List[Dict[str, Any]] = []
     missing: List[str] = []
 
-    # ---- 第 1 层：服务端出站（因果绑定） ----
     tok_exp = str(callback_expected_token or "").strip()
     tok_obs = str(callback_observed_token or "").strip()
     src = str(callback_source or "").strip().lower()
@@ -537,7 +513,6 @@ def assess_ssrf(
     elif tok_exp != tok_obs:
         missing.append("causal_binding（回调标记与本次输入不匹配）")
     if src and src in ("scanner", "self", "relay", "browser"):
-        # 接收端自己报告的来源是扫描器/中继/浏览器 ⇒ 不是目标服务端发的
         return {
             "claim_id": "server_side_callback_observed",
             "verdict": VERDICT_DISPROVEN,
@@ -553,12 +528,10 @@ def assess_ssrf(
         observations.append({"kind": "server_side_callback",
                              "token": tok_obs, "source": src or "unknown"})
 
-    # ---- 第 2 层：目的地身份 ----
     dest = str(destination or "").strip()
     role = classify_endpoint_role(dest) if dest else EndpointRole.UNKNOWN
 
     if role == EndpointRole.SCANNER_OWN:
-        # 扫描器自己的监听器：回连成立，但**绝不**等于内网可达
         return {
             "claim_id": "server_side_callback_observed" if callback_ok
                         else "internal_service_reached",
@@ -575,7 +548,6 @@ def assess_ssrf(
     elif not destination_internal_verified:
         missing.append("destination_internal_scope（目的地内网属性未被可信证据绑定）")
 
-    # ---- 第 3 层：Redis 未授权（协议级） ----
     rx = redis_exchange if isinstance(redis_exchange, dict) else {}
     body = str(response_body or "")
     text_for_redis = str(rx.get("raw") or body or "")
@@ -635,7 +607,6 @@ def assess_ssrf(
             "reason": "已证明服务端出站；目的地身份未成立 ⇒ 止步于此，不升级",
         }
 
-    # 仅外层 200 / evidence 文本里的私网地址 ⇒ 什么都没证明
     try:
         status = int(response_status) if response_status is not None else 0
     except (TypeError, ValueError):
@@ -654,9 +625,392 @@ def assess_ssrf(
 
 
 # ============================================================
-# 六、链级降级规则（Astra Q3）
 # ============================================================
-#: (条件, 整链档位, claim_status, reason_code)。顺序即优先级。
+# 新族 1：未授权 Redis（P1-2，2026-11-30）。设计依据：
+# docs/design/CHAIN_PROOF_CONTRACTS.md §3.2 命题分层。
+# 与 assess_ssrf 的 redis_exchange 分支互补：那边评估「经 SSRF 通道」的协议交互，
+# 这里评估**直连观测样本**（报告后处理 / 本地复核输入的响应样本）。纯函数，零网络。
+REDIS_UNAUTH_CLAIMS: Tuple[Dict[str, str], ...] = (
+    {
+        "claim_id": "redis_info_unauth_disclosed",
+        "text": "未认证连接可读取 Redis 服务器信息（INFO 含 redis_version）",
+        "requires": "INFO 响应样本含可核对的 redis_version 字段，且无预先认证观测",
+        "vuln_meaning": "是（存在性：未授权访问成立的最弱档，需行为层升级）",
+    },
+    {
+        "claim_id": "redis_unauth_probe_setget",
+        "text": "未认证连接可完成 SET/GET 探针键往返",
+        "requires": "探针键/值为本次随机生成；SET 后 GET 读回值 == 探针值；无预先认证观测",
+        "vuln_meaning": "是（行为层：未授权读写可复现）",
+    },
+    {
+        "claim_id": "redis_unauth_write_impact",
+        "text": "未认证写入产生服务端可见影响（写 key 提示）",
+        "requires": "行为层成立 + 服务端对写入 key 产生明确提示（提示样本非空且非错误语义）",
+        "vuln_meaning": "是（影响层：未授权可任意写，可致数据破坏/持久化 RCE）",
+    },
+)
+
+_REDIS_VERSION_RE = re.compile(r"redis_version[:=]\s*[0-9A-Za-z.\-]+", re.I)
+
+
+def assess_redis_unauth(
+    *,
+    info_sample: Any = None,
+    set_response: Any = None,
+    probe_key: Any = None,
+    probe_value: Any = None,
+    get_back: Any = None,
+    write_hint: Any = None,
+    no_prior_authentication: bool = False,
+) -> Dict[str, Any]:
+    """评估「未授权 Redis」链的**一条**命题（三层：存在性/行为/影响）。
+
+    纯函数：输入是**响应样本与观测 dict**，零网络请求。缺样本 ⇒ `inconclusive`，
+    永不凭弱信号（首字符/关键词）升级。
+
+    阴性对照（fail-closed）：任何输入样本命中 `-NOAUTH`/`-WRONGPASS`/AUTH 错误
+    语义 ⇒ `disproven` —— 要求认证恰好否证「未授权」命题（实测误报来源）。
+
+    返回字段形状与 `assess_ssrf` 一致。
+    """
+    observations: List[Dict[str, Any]] = []
+    missing: List[str] = []
+
+    # ---- 阴性对照：任何样本呈现「要求认证」语义 ⇒ 否证未授权命题 ----
+    for label, sample in (("info_sample", info_sample), ("set_response", set_response),
+                          ("get_back", get_back), ("write_hint", write_hint)):
+        sem = _redis_semantics(sample)
+        if sem.get("needs_auth"):
+            observations.append({"kind": "redis_needs_auth", "sample": label})
+            return {
+                "claim_id": "redis_info_unauth_disclosed",
+                "verdict": VERDICT_DISPROVEN,
+                "strength": STRENGTH_STATIC_ONLY,
+                "observations": observations,
+                "missing": missing,
+                "reason": "样本 %s 返回 NOAUTH/WRONGPASS ⇒ **要求认证**，"
+                          "与「未授权」语义相反，不得报未授权" % label,
+            }
+
+    info_text = str(info_sample or "")
+    version_ok = bool(_REDIS_VERSION_RE.search(info_text))
+    if info_text:
+        observations.append({"kind": "redis_info_sample",
+                             "redis_version_disclosed": version_ok,
+                             "body_sha256": _sha256_text(info_text)})
+
+    # ---- 第 0 层：存在性（INFO 披露 redis_version + 无预先认证观测） ----
+    if not info_text:
+        missing.append("info_sample（未取得 INFO 响应样本，存在性无法判定）")
+    elif not version_ok:
+        missing.append("redis_version（样本未披露 redis_version，不足以证明对面是 Redis）")
+    if not no_prior_authentication:
+        missing.append("no_prior_authentication（缺「无预先认证」观测，无法绑定『未授权』）")
+    existence_ok = bool(version_ok and no_prior_authentication)
+    if existence_ok:
+        observations.append({"kind": "redis_info_unauth_disclosed"})
+
+    # ---- 第 1 层：行为（SET/GET 探针键往返） ----
+    key = str(probe_key or "")
+    val = str(probe_value or "")
+    back = str(get_back or "")
+    if key and val and back and back != val:
+        # 探针键写读不一致 ⇒ 该键未承载本次写入（明确否证，不是"疑似"）
+        observations.append({"kind": "redis_probe_mismatch"})
+        return {
+            "claim_id": "redis_unauth_probe_setget",
+            "verdict": VERDICT_DISPROVEN,
+            "strength": STRENGTH_STATIC_ONLY,
+            "observations": observations,
+            "missing": missing,
+            "reason": "GET 读回值与探针值不一致 ⇒ 探针键往返不成立，未证明未授权写能力",
+        }
+    set_sem = _redis_semantics(set_response)
+    set_ok = (not str(set_response or "")) or set_sem.get("kind") not in ("error", "needs_auth")
+    if str(set_response or "") and not set_ok:
+        missing.append("set_response（SET 响应为错误语义，写入未成立）")
+    if not (key and val and back):
+        missing.append("probe_exchange（缺 SET/GET 探针键往返观测：probe_key/probe_value/get_back）")
+    behavior_ok = bool(key and val and back == val and no_prior_authentication and set_ok)
+    if behavior_ok:
+        observations.append({"kind": "redis_unauth_probe_setget",
+                             "probe_key_sha256": _sha256_text(key)})
+
+    # ---- 第 2 层：影响（写 key 提示） ----
+    hint_text = str(write_hint or "")
+    hint_sem = _redis_semantics(hint_text)
+    hint_ok = bool(hint_text) and hint_sem.get("kind") not in ("error", "needs_auth")
+    if behavior_ok and not hint_ok:
+        missing.append("write_hint（缺写 key 提示观测，影响层无法升级）")
+    impact_ok = bool(behavior_ok and hint_ok)
+    if impact_ok:
+        observations.append({"kind": "redis_unauth_write_impact"})
+
+    if impact_ok:
+        return {
+            "claim_id": "redis_unauth_write_impact",
+            "verdict": VERDICT_PROVEN,
+            "strength": STRENGTH_EXECUTED_ONCE,
+            "observations": observations,
+            "missing": missing,
+            "reason": "存在性 + SET/GET 探针往返 + 写 key 提示均成立（无预先认证）"
+                      "⇒ 未授权写入影响成立",
+        }
+    if behavior_ok:
+        return {
+            "claim_id": "redis_unauth_probe_setget",
+            "verdict": VERDICT_PROVEN,
+            "strength": STRENGTH_EXECUTED_ONCE,
+            "observations": observations,
+            "missing": missing,
+            "reason": "SET/GET 探针键往返成立 ⇒ 未授权读写行为可复现；"
+                      "**未**取得写 key 提示（影响层止步）",
+        }
+    if existence_ok:
+        return {
+            "claim_id": "redis_info_unauth_disclosed",
+            "verdict": VERDICT_PROVEN,
+            "strength": STRENGTH_EXECUTED_ONCE,
+            "observations": observations,
+            "missing": missing,
+            "reason": "INFO 披露 redis_version 且无预先认证 ⇒ 未授权访问存在性成立；"
+                      "**未**证明读写行为",
+        }
+
+    return {
+        "claim_id": "redis_info_unauth_disclosed",
+        "verdict": VERDICT_INCONCLUSIVE,
+        "strength": STRENGTH_STATIC_ONLY,
+        "observations": observations,
+        "missing": missing or ["info_sample（未取得任何 Redis 响应样本）"],
+        "reason": "样本不全：INFO 样本/无预先认证观测/探针往返任一缺失 ⇒ "
+                  "存在性无法判定（fail-closed）",
+    }
+
+
+# ============================================================
+# ============================================================
+# 新族 2：身份归属绑定（P1-2，2026-11-30）。
+# 影响层复用 core/idor_four_leg.evaluate_four_legs 的结论作输入（鸭式判定，
+# 接受 Verdict 对象或其 to_dict() 形态）；本函数自身仍是纯函数判据层，零网络。
+IDENTITY_BINDING_CLAIMS: Tuple[Dict[str, str], ...] = (
+    {
+        "claim_id": "owner_data_readable",
+        "text": "属主的私有数据可被属主本人读取（基线观测）",
+        "requires": "归属由观测绑定（resource_owner + owner_source）；"
+                    "属主读取取得有效响应且命中私有标记",
+        "vuln_meaning": "无（纯观测：属主能读自己的数据不构成漏洞）",
+    },
+    {
+        "claim_id": "cross_identity_read_observed",
+        "text": "属主数据可被**其他身份**读取（归属边界在行为层被突破）",
+        "requires": "同一资源：属主读命中私有标记 + 另一身份读同一资源成功并读到"
+                    "同一私有数据（跨身份标记命中，或响应体指纹一致）；读取者身份 != 归属",
+        "vuln_meaning": "是（行为层：跨身份可读，归属边界被突破）",
+    },
+    {
+        "claim_id": "identity_binding_ownership_broken",
+        "text": "归属边界越权成立（四腿齐备，可报告）",
+        "requires": "core/idor_four_leg.evaluate_four_legs 结论 reportable"
+                    "（①匿名可读②低权写被拒③高权写成功④低权写高权被拒）",
+        "vuln_meaning": "是（影响层：越权归属边界成立，可进入 finding 流程）",
+    },
+)
+
+
+def _four_legs_view(verdict: Any) -> Dict[str, Any]:
+    """把 evaluate_four_legs 的结论（Verdict 对象或 dict）归一成可读视图。
+
+    None ⇒ 不可用（available=False）。字段缺失按 fail-closed 处理。
+    """
+    if verdict is None:
+        return {"available": False, "reportable": False, "status": "", "missing_legs": []}
+    if isinstance(verdict, dict):
+        reportable = verdict.get("reportable")
+        status = verdict.get("status")
+        missing = verdict.get("missing_legs") or []
+    else:
+        reportable = getattr(verdict, "reportable", None)
+        status = getattr(verdict, "status", None)
+        missing = getattr(verdict, "missing_legs", None) or []
+    return {
+        "available": True,
+        "reportable": bool(reportable),
+        "status": str(status or ""),
+        "missing_legs": [str(m) for m in missing],
+    }
+
+
+def _markers_hit(body: Any, markers: Any) -> bool:
+    """响应体是否命中这批私有标记（dict 形态：{标记名: 匹配值}，命中任一即算）。"""
+    text = str(body or "")
+    if not text or not isinstance(markers, dict):
+        return False
+    for name, value in markers.items():
+        token = str(value) if value not in (None, "") else str(name)
+        if token and token in text:
+            return True
+    return False
+
+
+def assess_identity_binding(
+    *,
+    resource_id: Any = None,
+    resource_owner: Any = None,
+    owner_source: Any = None,
+    owner_read_status: Any = None,
+    owner_read_body: Any = None,
+    cross_identity_identity: Any = None,
+    cross_identity_status: Any = None,
+    cross_identity_body: Any = None,
+    owner_private_markers: Any = None,
+    cross_private_markers: Any = None,
+    four_legs_verdict: Any = None,
+) -> Dict[str, Any]:
+    """评估「身份归属绑定」链的**一条**命题（三层：存在性/行为/影响）。
+
+    纯函数：输入是**各身份的读取观测**与 `evaluate_four_legs` 结论，零网络。
+
+    判定口径：
+      · 第 0 层（存在性/基线）：属主本人能读到自己的私有数据 —— **无漏洞含义**；
+      · 第 1 层（行为）：另一身份读到**同一份**私有数据 ⇒ 归属边界行为层被突破；
+      · 第 2 层（影响）：四腿结论 reportable ⇒ 越权归属成立，可进 finding 流程。
+
+    阴性对照（fail-closed）：属主数据存在且属主可读，而他人读取被**明确拒绝**
+    （status≥400）⇒ `disproven`（归属绑定成立，读不到）；无响应（status=0）
+    只是样本不全 ⇒ `inconclusive`。矛盾输入（四腿 reportable 但直读被拒）按
+    否证优先，保守不升级。
+    """
+    observations: List[Dict[str, Any]] = []
+    missing: List[str] = []
+
+    owner = str(resource_owner or "").strip()
+    owner_src = str(owner_source or "").strip()
+    reader = str(cross_identity_identity or "").strip()
+    rid = str(resource_id or "").strip()
+
+    def _status(v: Any) -> int:
+        try:
+            return int(v) if v is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
+    owner_status = _status(owner_read_status)
+    cross_status = _status(cross_identity_status)
+    owner_body = str(owner_read_body or "")
+    cross_body = str(cross_identity_body or "")
+    owner_markers = owner_private_markers if isinstance(owner_private_markers, dict) else {}
+    cross_markers = cross_private_markers if isinstance(cross_private_markers, dict) else {}
+
+    if owner_status:
+        observations.append({"kind": "owner_read", "status": owner_status,
+                             "body_sha256": _sha256_text(owner_body)})
+    if cross_status:
+        observations.append({"kind": "cross_identity_read", "status": cross_status,
+                             "reader": reader,
+                             "body_sha256": _sha256_text(cross_body)})
+
+    fl = _four_legs_view(four_legs_verdict)
+
+    # ---- 第 0 层：属主数据可读（基线，无漏洞含义） ----
+    if not owner:
+        missing.append("resource_owner（缺归属身份，归属绑定不成立）")
+    if not owner_src:
+        missing.append("owner_source（缺归属来源，归属必须来自观测而非断言）")
+    owner_read_ok = bool(owner_status > 0 and owner_status < 400 and owner and owner_src)
+    owner_private_ok = bool(owner_read_ok and _markers_hit(owner_body, owner_markers))
+    if owner_read_ok and not owner_private_ok:
+        missing.append("owner_private_markers（属主读取未命中私有标记：数据可能是公开壳）")
+    if owner_private_ok:
+        observations.append({"kind": "owner_data_readable", "resource_id": rid})
+
+    # ---- 阴性对照：他人读被明确拒绝 ⇒ 否证（优先于任何升级分支） ----
+    if owner_private_ok and cross_status >= 400:
+        observations.append({"kind": "cross_identity_read_denied"})
+        return {
+            "claim_id": "cross_identity_read_observed",
+            "verdict": VERDICT_DISPROVEN,
+            "strength": STRENGTH_STATIC_ONLY,
+            "observations": observations,
+            "missing": missing,
+            "reason": "属主私有数据可读，而他人读取被明确拒绝（status=%d）⇒ "
+                      "归属绑定成立，未发生跨身份读取" % cross_status,
+        }
+
+    # ---- 第 1 层：跨身份读到同一私有数据 ----
+    if reader and owner and reader == owner:
+        missing.append("cross_identity_identity（读取者与属主相同，不构成跨身份）")
+    elif not reader:
+        missing.append("cross_identity_identity（缺读取者身份）")
+    reader_ok = bool(reader and (not owner or reader != owner))
+
+    same_data = bool(_markers_hit(cross_body, cross_markers)
+                     or (cross_body and owner_body
+                         and _sha256_text(cross_body) == _sha256_text(owner_body)))
+    if cross_status and 0 < cross_status < 400 and reader_ok and not same_data:
+        missing.append("cross_private_markers（跨身份读取成功但未命中同一批私有标记，"
+                       "可能只读到公开壳）")
+    cross_read_ok = bool(owner_private_ok and reader_ok
+                         and 0 < cross_status < 400 and same_data)
+    if cross_read_ok:
+        observations.append({"kind": "cross_identity_read_observed",
+                             "resource_id": rid, "reader": reader})
+
+    # ---- 第 2 层：四腿结论（影响层） ----
+    impact_ok = bool(fl["available"] and fl["reportable"])
+    if impact_ok:
+        observations.append({"kind": "identity_binding_ownership_broken",
+                             "four_legs_status": fl["status"]})
+    elif fl["available"]:
+        for leg in fl["missing_legs"]:
+            missing.append("four_legs:%s（四腿结论未报告：缺该腿）" % leg)
+        if not fl["missing_legs"]:
+            missing.append("four_legs_verdict（四腿结论存在但未达 reportable）")
+
+    if impact_ok:
+        return {
+            "claim_id": "identity_binding_ownership_broken",
+            "verdict": VERDICT_PROVEN,
+            "strength": STRENGTH_EXECUTED_ONCE,
+            "observations": observations,
+            "missing": [],
+            "reason": "四腿齐备（evaluate_four_legs 结论 reportable）⇒ 归属边界越权成立",
+        }
+    if cross_read_ok:
+        return {
+            "claim_id": "cross_identity_read_observed",
+            "verdict": VERDICT_PROVEN,
+            "strength": STRENGTH_EXECUTED_ONCE,
+            "observations": observations,
+            "missing": missing,
+            "reason": "属主私有数据被另一身份读到同一内容 ⇒ 归属边界行为层被突破；"
+                      "**未**取得四腿齐备结论（影响层止步）",
+        }
+    if owner_private_ok:
+        return {
+            "claim_id": "owner_data_readable",
+            "verdict": VERDICT_INCONCLUSIVE,
+            "strength": STRENGTH_STATIC_ONLY,
+            "observations": observations,
+            "missing": missing or ["cross_identity_read"],
+            "reason": "仅确立「属主数据可读」基线观测（无漏洞含义）；跨身份读取证据不足",
+        }
+
+    return {
+        "claim_id": "owner_data_readable",
+        "verdict": VERDICT_INCONCLUSIVE,
+        "strength": STRENGTH_STATIC_ONLY,
+        "observations": observations,
+        "missing": missing or ["owner_read（缺属主读取观测，基线无法建立）"],
+        "reason": "样本不全：归属绑定/属主读取/私有标记任一缺失 ⇒ "
+                  "无法建立任何层（fail-closed）",
+    }
+
+
+# ============================================================
+# ============================================================
+# (Condition, chain level, claim_status, reason_code). The order is the priority.
 CHAIN_DOWNGRADE_RULES: Tuple[Tuple[str, str, str, str], ...] = (
     ("任一必需步骤 verdict != proven",
      STRENGTH_STATIC_ONLY, VERDICT_INCONCLUSIVE, "REQUIRED_STEP_UNPROVEN"),
@@ -706,10 +1060,8 @@ def aggregate_chain_strength(
             "failed_steps": failed,
         }
 
-    # 全部 proven —— 检查是否同一次执行（完整见证）
     runs = [str(s.get("run_id") or "") for s in steps]
     if any(not r for r in runs):
-        # 缺 run_id ⇒ 无法证明是同一次执行 ⇒ 不能拼接
         return {
             "strength": STRENGTH_STATIC_ONLY,
             "claim_status": VERDICT_INCONCLUSIVE,
@@ -760,7 +1112,6 @@ def chain_downgrade_reason(reason_code: Any) -> str:
 
 
 # ============================================================
-# 七、谓词指纹（冻结判据，防止"看到结果后移动球门"）
 # ============================================================
 def claim_fingerprint(claim_id: Any, predicate_version: Any = "1") -> str:
     """**已废弃 —— 覆盖不足，勿用于判据冻结。**

@@ -37,7 +37,6 @@ from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.paths import PROJECT_ROOT
 
 # ============================================================
-# 常量
 # ============================================================
 _DEFAULT_SRC = os.path.join("thirdparty", "nuclei-templates", "cves.json")
 _DEFAULT_OUT = os.path.join("thirdparty", "nuclei-templates", "cve_index")
@@ -52,7 +51,6 @@ def _cve_year(cve_id: str) -> int:
     m = _CVE_YEAR_RE.match(str(cve_id or ""))
     return int(m.group(1)) if m else 0
 
-# 常见「漏洞类型/无信息量」词，做组件抽取时剔除（避免把漏洞类型当成组件）
 _VULN_NOISE = {
     "multiple", "cross-site", "scripting", "xss", "injection", "remote", "code",
     "execution", "arbitrary", "information", "disclosure", "vulnerability",
@@ -101,7 +99,6 @@ _STOPWORDS = {"the", "and", "of", "in", "to", "for", "a", "an", "via", "on", "wi
 
 
 # ============================================================
-# 数据结构
 # ============================================================
 @dataclass
 class CVEEntry:
@@ -116,7 +113,6 @@ class CVEEntry:
 
 
 # ============================================================
-# 解析工具
 # ============================================================
 def _normalize_component(word: str) -> str:
     """组件别名 → 标准名；否则返回小写去空后原词。"""
@@ -134,13 +130,11 @@ def _extract_components(title: str, description: str) -> List[str]:
     text = f"{title} {description}"
     found: Set[str] = set()
 
-    # 1) 别名精确命中（组合词，替代词表）
     low = text.lower()
     for standard, aliases in _COMPONENT_ALIASES.items():
         if any(alias in low for alias in aliases):
             found.add(standard)
 
-    # 2) 从标题分词：去掉漏洞类型噪声 / 版本 / 停用词，剩余词视为产品候选
     for tok in re.split(r"[\s\-/()\[\].]+", title):
         t = tok.strip().lower()
         if not t or t in _VULN_NOISE or t in _STOPWORDS or len(t) < 2:
@@ -156,7 +150,6 @@ def _extract_versions(title: str) -> List[str]:
 
 
 # ============================================================
-# CVE 模板解析（Z1.3 增量入库用）
 # ============================================================
 def parse_cve_template(path: str) -> Optional[CVEEntry]:
     """从单个 nuclei CVE 模板 yaml 解析出 CVEEntry。
@@ -167,12 +160,11 @@ def parse_cve_template(path: str) -> Optional[CVEEntry]:
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             data = yaml.safe_load(f)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  #: # noqa: BLE001 - T15: Fault-tolerant path, single point of failure should not interrupt the main process
         return None
     if not isinstance(data, dict):
         return None
     info = data.get("info") or {}
-    # nuclei CVE 模板的 id 通常在顶层（部分在 info.id），两处都取
     cve_id = data.get("id") or info.get("id") or ""
     if not cve_id or not str(cve_id).upper().startswith("CVE-"):
         return None
@@ -183,7 +175,6 @@ def parse_cve_template(path: str) -> Optional[CVEEntry]:
         cvss = float((info.get("classification") or {}).get("cvss-score") or 0)
     except (TypeError, ValueError):
         cvss = None
-    # 模板相对路径（相对 cve 目录，便于定位）；兼容 Win/Linux 分隔符
     norm = path.replace("\\", "/")
     rel = "http/cves/" + norm.split("http/cves/", 1)[-1] if "http/cves" in norm else norm
     return CVEEntry(
@@ -211,7 +202,6 @@ def _iter_cve_templates(cve_dir: str) -> List[str]:
 
 
 # ============================================================
-# 索引类
 # ============================================================
 class CVEIndex:
     """CVE 情报索引。
@@ -228,13 +218,10 @@ class CVEIndex:
         root = str(PROJECT_ROOT)
         self.index_dir = index_dir or os.path.join(root, _DEFAULT_OUT)
         self.source_path = os.path.join(root, _DEFAULT_SRC)
-        # 增量收录文件：sync 时比对上游新增 CVE 模板写入，load 时与主索引合并
         self.extra_path = os.path.join(self.index_dir, "extra_records.jsonl")
         self.records: List[CVEEntry] = []
-        # by_component: 标准组件名 → [record index]
         self._by_component: Dict[str, List[int]] = {}
 
-    # ---------- 构建 ----------
     def parse_source(self) -> List[CVEEntry]:
         """解析 NDJSON 源文件，返回记录列表（不落盘）。"""
         if not os.path.exists(self.source_path):
@@ -295,7 +282,6 @@ class CVEIndex:
         self._write_meta(self.index_dir)
         return len(self.records)
 
-    # ---------- 落盘 ----------
     def _records_path(self, d): return os.path.join(d, "records.jsonl")
     def _meta_path(self, d): return os.path.join(d, "index_meta.json")
 
@@ -322,7 +308,6 @@ class CVEIndex:
             json.dump(meta, f, ensure_ascii=False, indent=2)
         os.replace(tmp, self._meta_path(d))
 
-    # ---------- 加载 ----------
     def load(self) -> bool:
         """从磁盘加载已构建索引（主索引 + 增量额外记录合并）。成功返回 True。"""
         rec_path = self._records_path(self.index_dir)
@@ -350,7 +335,6 @@ class CVEIndex:
         self._rebuild_internal_index()
         return bool(self.records)
 
-    # ---------- 增量收录（Z1.3） ----------
     def _load_extra_records(self) -> Dict[str, CVEEntry]:
         """读取现有 extra_records.jsonl 为 {cve_id: entry}。"""
         out: Dict[str, CVEEntry] = {}
@@ -405,7 +389,6 @@ class CVEIndex:
                 new_entries.append(rec)
         return self.ingest_records(new_entries)
 
-    # ---------- 查询 ----------
     @property
     def count(self) -> int:
         return len(self.records)
@@ -448,10 +431,7 @@ class CVEIndex:
         version_target = version.strip().lower() if version else None
 
         out = []
-        # 先全量收集通过严重度/版本过滤的候选，再统一排序，最后才截断。
-        # 旧实现在循环内就 `if len(out) >= limit: break`，等于"按索引插入顺序
-        # 取前 N 条再在切片内排序"——高危/新 CVE 会被老 CVE 挤出候选集，
-        # nuclei -id 精扫（phases_executor._execute_cve_scan）因此系统性漏检。
+        #: Previous implementation broke 'if len(out) >= limit: break' within the loop, which is 'insert by index order'
         for i in sorted(candidates):
             rec = self.records[i]
             if _SEVERITY_ORDER.get(rec.severity, -1) < min_rank:
@@ -462,7 +442,6 @@ class CVEIndex:
                                for vt in rec.versions):
                         continue
             out.append(rec)
-        # 排序：严重度降序 → CVE 年份倒序（越新越可能未打补丁）→ ID 稳定兜底
         out.sort(key=lambda r: (
             _SEVERITY_ORDER.get(r.severity, -1),
             _cve_year(r.cve_id),
@@ -491,7 +470,6 @@ def sync_cve_index(index_dir: Optional[str] = None) -> Dict:
     """
     idx = CVEIndex(index_dir=index_dir)
     added = idx.sync_from_templates()
-    # 加载合并（主索引 + 增量）得到可检索总数
     idx.load()
     extra_total = len(idx._load_extra_records())
     return {
@@ -502,9 +480,6 @@ def sync_cve_index(index_dir: Optional[str] = None) -> Dict:
 
 
 # ============================================================
-# A8.4：情报源接入（NVD / ExploitDB / GitHub Advisory）
-# 全部由环境变量开关，未配置则静默跳过（不联网、不影响主流程）。
-# 命中后增量写入 extra_records.jsonl，与主索引合并供 _gen_cve_task 检索。
 # ============================================================
 _NVD_API_KEY = os.environ.get("NVD_API_KEY", "").strip()
 _NVD_API_URL = os.environ.get(
@@ -527,9 +502,13 @@ def _norm_severity(cvss: Optional[float]) -> str:
 
 
 async def _fetch_nvd(days: int = 7) -> List[CVEEntry]:
-    """从 NVD API 拉取近 days 天新增 CVE，归一化为 CVEEntry（需 NVD_API_KEY）。"""
-    if not _NVD_API_KEY:
-        return []
+    """从 NVD API 拉取近 days 天新增 CVE，归一化为 CVEEntry。
+
+    key 优先：配置 NVD_API_KEY 时带 apiKey 头（官方 key 配额 50 req/30s）；
+    无 key 时匿名请求回退（2026-11-25 改：无 key 不再静默 return []——那是
+    F1"假成功"同型风险，匿名请求实测 200 可用）。匿名限速口径（官方）：
+    5 req/30s 无 apiKey 头；限速触发（429/403）时打告警并放弃本轮，不重试。
+    """
     try:
         import aiohttp
         from vulnclaw.core.utils import get_shared_session
@@ -537,14 +516,32 @@ async def _fetch_nvd(days: int = 7) -> List[CVEEntry]:
         start = time.strftime(
             "%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - days * 86400)
         )
-        params = {"pubStartDate": start, "resultsPerPage": 500}
-        headers = {"apiKey": _NVD_API_KEY}
+        # NVD 2.0 API 要求 pubStartDate/pubEndDate 成对出现（单边日期 → 404，
+        # 2026-11-25 匿名实测：no_dates=200 / start_only=404 / paired=200）。
+        # 存量实现只带 start —— key/匿名两种模式都会 404 假失败，此处顺带修复。
+        end = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time()))
+        params = {"pubStartDate": start, "pubEndDate": end, "resultsPerPage": 500}
+        if _NVD_API_KEY:
+            headers = {"apiKey": _NVD_API_KEY}
+        else:
+            headers = {}
+            logger.warning(
+                "[情报源] NVD 未配置 NVD_API_KEY → 匿名模式拉取"
+                "（官方匿名限速 5 req/30s，超限/拒绝即放弃本轮不重试；"
+                "如需更高配额请配置 NVD_API_KEY）"
+            )
         async with session.get(
             _NVD_API_URL, params=params, headers=headers,
             timeout=aiohttp.ClientTimeout(total=60),
         ) as resp:
             if resp.status != 200:
-                logger.warning(f"[情报源] NVD 返回 {resp.status}")
+                if resp.status in (403, 429):
+                    logger.warning(
+                        f"[情报源] NVD 返回 {resp.status}（匿名限速触发）——"
+                        "本轮放弃，配置 NVD_API_KEY 可提升配额"
+                    )
+                else:
+                    logger.warning(f"[情报源] NVD 返回 {resp.status}")
                 return []
             data = await resp.json()
         out: List[CVEEntry] = []
@@ -680,26 +677,18 @@ __all__ = [
 ]
 
 # ============================================================
-# Feed QA：情报源质量门（TP-011）
 # ============================================================
-# 为什么情报源需要「质量门」而不是「能拉就拉」：
-#   情报索引直接驱动 phases_taskgen._gen_cve_task，把 CVE 候选变成 nuclei
-#   专项任务。索引一旦静默劣化（重复条目、组件抽取全空、severity 全塌成
-#   medium、源文件陈旧），产出的是「看起来有结果但不可信」的任务列表 ——
-#   比没有情报更危险，因为它制造了虚假覆盖的错觉。
-#   所以这里把质量做成可测量的检查项 + 可 fail-closed 的门，而不是注释里的期望。
 #
-# 与「拉取失败」的区别（本项目刻意区分的两类事件）：
-#   拉取失败 -> logger.warning + 跳过（不联网/无凭据时的正常路径）
-#   质量劣化 -> logger.error（数据能用但不可信，必须让人知道）
+#: Difference from 'pull failure' (two types of events deliberately distinguished in this project):
+# Pull failure -> logger.warning + skip (normal path when not connected or no credentials)
+# Quality degradation -> logger.error (data can be used but not trusted, must be known to users)
 
-# 质量门阈值。任一项不达标即判定「索引不可用于驱动任务生成」。
-# 取值依据：nuclei 官方 cves.json 为千级条量；低于 500 条基本等于解析失败。
+#: Value basis: nuclei official cves.json has thousands of entries; less than 500 is basically equal to parsing failure.
 _QA_MIN_RECORDS = 500
-_QA_MAX_DUP_RATIO = 0.01             # 重复 cve_id 占比上限 1%
-_QA_MIN_COMPONENT_COVERAGE = 0.30   # 至少 30% 记录能抽出组件（否则倒排索引无意义）
-_QA_MIN_CRITICAL_HIGH_RATIO = 0.05  # critical+high 占比下限，防止严重度整体塌陷
-_QA_MAX_AGE_DAYS = 180               # 索引超过 180 天未重建即判陈旧
+_QA_MAX_DUP_RATIO = 0.01
+_QA_MIN_COMPONENT_COVERAGE = 0.30   #: At least 30% of records can extract components (otherwise, reverse indexing is meaningless)
+_QA_MIN_CRITICAL_HIGH_RATIO = 0.05
+_QA_MAX_AGE_DAYS = 180
 
 
 def feed_qa_report(index_dir: Optional[str] = None) -> Dict:

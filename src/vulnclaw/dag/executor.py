@@ -23,25 +23,10 @@ def _ctx_key(target_prefix: str, key: str) -> str:
 
 
 # ============================================================
-# 节点级 scope 闸门（2026-10-03 安全加固，**fail-closed**）
 #
-# 背景：`task["target"]` / `task["params"]` 原样进 DAGNode，而本文件此前**零处**
-# 出现 url_in_scope / danger_guard / require_approval / compliance_mode
-# ⇒ 谁能往任务队列里投一条 `{"type":"attack_engine","target":"http://任意主机"}`，
-#   worker 就会对越界目标跑全套攻击/验证/侦察节点（exploit_deep 还有 exploit_chain
-#   闸门兜着，但 attack/verify/recon 之前完全没有）。
 #
-# 修法：在**唯一的执行器入口**（NODE_EXECUTORS）统一包一层 scope 校验，
-# 使下列入口全部受益（它们都只认这张表）：
 #   - dag/scheduler.py：DAGScheduler.register_executor → run()
-#   - scan_main.py:543：`scan.py resume` 死信重放
-#   - distributed/worker.py:292：分布式 worker `_execute_node`
-#   - 本文件 `execute_node()`
 #
-# 口径与 `core/http_client.url_in_scope` 完全一致：
-#   - `ALLOWED_SCOPE` **未配置** ⇒ 恒放行（不收紧单机/靶场默认用法）；
-#   - 回环地址放行（与 http_client 一致，本地靶场链路不能被打死）；
-#   - scope 判定本身异常 ⇒ fail-closed（拒绝执行）。
 # ============================================================
 
 
@@ -49,7 +34,6 @@ class NodeScopeViolation(RuntimeError):
     """节点目标越界（不在 ``allowed_scope`` 内）⇒ fail-closed 拒绝执行。"""
 
 
-#: 节点 params 里**真正会被拿去发请求**的字段（只查这几个，避免误伤无关参数）
 _SCOPE_PARAM_KEYS = ("target", "url", "domain")
 
 
@@ -85,18 +69,18 @@ def node_scope_violations(node: Any) -> List[str]:
         from vulnclaw.core.http_client import parse_scope, url_in_scope
 
         entries = parse_scope()
-    except Exception as exc:  # noqa: BLE001 - 判定不可用时必须 fail-closed
+    except Exception as exc:  # noqa: BLE001 - Must fail-closed when determining as unavailable
         logger.error(f"[SCOPE] scope 判定不可用，按越界处理（fail-closed）: {exc}")
         return [f"scope_check_unavailable:{exc}"]
 
     if not entries:
-        return []  # 未配置 scope = 不越界（保持单机默认用法）
+        return []
 
     bad: List[str] = []
     for field, url in probes:
         try:
             ok = bool(url_in_scope(url, entries))
-        except Exception:  # noqa: BLE001 - 单条判定失败按越界处理
+        except Exception:  # noqa: BLE001 - Single failure judgment treated as out-of-bounds
             ok = False
         if not ok:
             bad.append(f"out_of_scope:{field}={url}")
@@ -114,7 +98,7 @@ def _reject_out_of_scope(node: Any, violations: List[str]) -> "NodeScopeViolatio
         f"🚫 [SCOPE] 节点 {node_id}（{node_type}）{detail}"
         f" target={getattr(node, 'target', '')!r}"
     )
-    # error 台账：与调度器写进 node.error 的记录同源可查（DLQ 是本仓唯一的节点级失败台账）
+    # error Ledger: Records in node.error written by scheduler are traceable from the same source (DLQ is the only node-level failure ledger in this warehouse)
     try:
         write_dead_letter("scope_guard", {
             "ts": _time_module.strftime("%Y-%m-%d %H:%M:%S"),
@@ -125,7 +109,7 @@ def _reject_out_of_scope(node: Any, violations: List[str]) -> "NodeScopeViolatio
             "state": "rejected",
             "error": detail,
         })
-    except Exception:  # noqa: BLE001 - 台账失败绝不影响拒绝
+    except Exception:  # noqa: BLE001 - Ledger failure never affects rejection
         audit_suppressed()
     return NodeScopeViolation(detail)
 
@@ -151,7 +135,6 @@ async def execute_recon_sub_node(node: DAGNode, context: DAGContext) -> Dict:
     """子域名收集（支持 P0-4 批量模式：subfinder -dL + 跨目标限并发）"""
     from vulnclaw.modules.recon import get_subdomains_async, get_subdomains_batch_async
 
-    # P0-4: 批量模式 —— 单节点聚合多个目标，结果按 prefix 分发回各槽位
     targets = node.params.get('targets')
     if targets:
         domains = [d for _, d in targets]
@@ -186,13 +169,9 @@ async def execute_recon_alive_node(node: DAGNode, context: DAGContext) -> Dict:
     subdomains = await context.get(_ctx_key(prefix, 'recon_subdomains'), [])
     logger.info(f"🔍 [RECON-ALIVE] 存活探测: {len(subdomains)} 个子域名")
 
-    # 项目硬约束（两种场景，别再混用）：
-    # 1) 同步侦察函数"内部需要 running event loop"（如 modules/recon.py 的 alive_scan）
-    #    → 必须 loop.run_in_executor(None, ...) 卸载；
-    #    禁止 asyncio.to_thread：其子线程内再调用需要 running loop 的接口会触发
+    # → Must unload with loop.run_in_executor(None, ...);
+    # Prohibit asyncio.to_thread: Calling interfaces requiring running loop in its child thread will trigger.
     #    RuntimeError: no running event loop。
-    # 2) 纯 CPU 函数（正则/解码/JSON 解析，全程不碰 event loop）
-    #    → asyncio.to_thread 即可（H.2 热路径隔离的标准用法，见 engines/auth_engines.py 等）。
     try:
         loop = asyncio.get_running_loop()
         alive = await asyncio.wait_for(
@@ -219,10 +198,13 @@ async def execute_recon_nuclei_node(node: DAGNode, context: DAGContext) -> Dict:
     logger.info(f"🔍 [RECON-NUCLEI] Nuclei 扫描: {node.target}")
 
     try:
-        # 2026-10-20: 原硬编码 timeout=120（= run_nuclei_async 自己的默认值），
-        # 调 settings.nuclei_run_timeout 完全无效（配置项死配置，违反 AGENTS.md 第四节）。
-        # 与 phases_recon.recon_nuclei:652 / cve_nuclei.run_nuclei_async:353 同一口径。
-        results = await run_nuclei_async(node.target, timeout=int(settings.nuclei_run_timeout))
+        # 2026-10-20: Originally hardcoded timeout=120 (default of run_nuclei_async),
+        # 2026-11-16 clamp: NUCLEI_RUN_TIMEOUT=20000 is a deep-recon
+        # throughput decision (do not lower the global value); this DAG
+        # recon node must not hold the whole scan wall clock hostage, so
+        # cap it here (recon-aligned ceiling, still overridable via env).
+        _nuc_to = min(int(settings.nuclei_run_timeout or 600), 600)
+        results = await run_nuclei_async(node.target, timeout=_nuc_to)
         prefix = node.params.get('prefix', '')
         await context.update(_ctx_key(prefix, 'recon_nuclei'), results)
         logger.info(f"✅ [RECON-NUCLEI] 完成: {len(results)} 个结果")
@@ -255,7 +237,7 @@ async def execute_recon_js_node(node: DAGNode, context: DAGContext) -> Dict:
                 if js_resp and js_resp[0] == 200:
                     result = await analyze_js_deep(js_resp[1], node.target, js_url)
                     js_endpoints.append(result)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 audit_suppressed()
 
         prefix = node.params.get('prefix', '')
@@ -274,10 +256,7 @@ async def execute_recon_port_node(node: DAGNode, context: DAGContext) -> Dict:
     domain = node.params.get('domain', urlparse(node.target).netloc)
     logger.info(f"🔍 [RECON-PORT] 端口扫描: {domain}")
 
-    # 项目硬约束：port_scan 内部需要独立的 asyncio.run 上下文（ThreadPoolExecutor 线程提供），
-    # 用 asyncio.to_thread 会在 Python 3.12+/某些嵌套场景里遇到 "no current event loop in thread"
-    # 的 RuntimeError。统一改到 loop.run_in_executor(None, ...)，并加 90s 总超时，
-    # 与 modules/recon.py 已经验证通过的修法保持一致。
+    # Moved RuntimeError handling to loop.run_in_executor(None, ...) with 90s total timeout,
     try:
         import socket
         try:
@@ -311,9 +290,7 @@ async def execute_recon_ffuf_node(node: DAGNode, context: DAGContext) -> Dict:
     logger.info(f"🔍 [RECON-FFUF] 目录爆破: {node.target}")
 
     try:
-        # 2026-10-20: 原硬编码 timeout=120（= run_ffuf_async 自己的默认值），
-        # 调 settings.recon_ffuf_timeout_s 完全无效（配置项死配置）。
-        # 与 phases_recon.recon_ffuf:763 同一口径（那里还有 asyncio.wait_for 外层保护）。
+        # 2026-10-20: Originally hardcoded timeout=120 (default of run_ffuf_async),
         dirs = await run_ffuf_async(node.target, timeout=int(settings.recon_ffuf_timeout_s))
         prefix = node.params.get('prefix', '')
         await context.update(_ctx_key(prefix, 'recon_dirs'), dirs)
@@ -326,7 +303,7 @@ async def execute_recon_ffuf_node(node: DAGNode, context: DAGContext) -> Dict:
 
 async def execute_recon_node(node: DAGNode, context: DAGContext) -> Dict:
     """执行侦察节点：调用现有 _deep_recon_internal 逻辑，返回 brief"""
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
     from vulnclaw.core.utils import get_shared_session
 
     prefix = node.params.get('prefix', '')
@@ -366,15 +343,14 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
     logger.info(f"⚔️ [ATTACK] 开始攻击: {node.target}")
 
     orchestrator = await context.get(_ctx_key(prefix, 'orchestrator'))
-    # ★★★ 关键修复：确保 orchestrator 有 rate_limiter（兜底，覆盖未装配完整路径）★★★
     if orchestrator is not None and (
         not hasattr(orchestrator, 'rate_limiter') or orchestrator.rate_limiter is None
     ):
-        from vulnclaw.ai.v100.rate_limiter import get_rate_limiter
+        from vulnclaw.ai.orchestration.rate_limiter import get_rate_limiter
         orchestrator.rate_limiter = get_rate_limiter(getattr(orchestrator, 'initial_qps', 3))
         logger.info("[ATTACK] 兜底创建 rate_limiter (orchestrator 已存在但缺少 limiter)")
     if not orchestrator:
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
         from vulnclaw.core.utils import get_shared_session
         from vulnclaw.core.auth.session_manager import get_session_manager
         from urllib.parse import urlparse as _urlparse
@@ -394,36 +370,38 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
             initial_qps=node.params.get('initial_qps'),
         )
 
-        # run() 路径才会初始化 local_filter / task_queue；DAG 的 attack 装配路径
-        # 直接跳到 _generate_tasks，需要手动补齐这两个依赖，否则 taskgen 第一行
-        # `self.local_filter.should_skip(...)` 就会抛 AttributeError。
+        # Directly jumps to _generate_tasks, manually fill in these two dependencies, otherwise the first line of taskgen
         try:
-            from vulnclaw.ai.v100.local_filter import get_local_filter
+            from vulnclaw.ai.orchestration.local_filter import get_local_filter
             orchestrator.local_filter = get_local_filter()
-        except Exception as _e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as _e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"[ATTACK] local_filter 初始化失败，降级为 noop: {_e}")
-            from vulnclaw.ai.v100.local_filter import LocalFilter
+            from vulnclaw.ai.orchestration.local_filter import LocalFilter
             orchestrator.local_filter = LocalFilter()
         try:
-            from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
-            orchestrator.task_queue = SmartTaskQueue(max_size=2000)
+            from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
+            try:
+                from vulnclaw.core.settings import settings as _sq_settings
+                _sq_budget = (float(_sq_settings.queue_budget_requests)
+                              if _sq_settings.queue_budget_requests else None)
+            except Exception:  # noqa: BLE001 - 配置不可用 ⇒ 预算关闭，行为与历史一致
+                _sq_budget = None
+            orchestrator.task_queue = SmartTaskQueue(
+                max_size=2000,
+                budget_reserve=_sq_budget,
+            )
         except Exception as _e:
             logger.warning(f"[ATTACK] task_queue 初始化失败: {_e}")
             raise
-        # 补齐 run() 路径才会创建的限流/批处理/balancer 客户端资源：
-        # 否则 _run_one_task 首行 self.rate_limiter.acquire 会直接抛
+        # Otherwise, self.rate_limiter.acquire on the first line of _run_one_task will throw directly
         # 'NoneType' object has no attribute 'acquire'。
         try:
-            from vulnclaw.ai.v100.rate_limiter import get_rate_limiter
-            from vulnclaw.ai.v100.batch_processor import BatchProcessor
-            # DAG 模式下不跑 orchestrator.run() 的 _auto_tune()，
-            # 直接读 settings 兜底。避免"llm limit=7 但 QPS=3 → acquired 长期=1"。
-            # 这里把 DAG 专用 QPS floor 提到 6（建议 3：并发抢占窗口 + QPS 抬升），
-            # 但仍受 ResourceGovernor llm=7 的全局上限保护，不会把第三方打爆。
+            from vulnclaw.ai.orchestration.rate_limiter import get_rate_limiter
+            from vulnclaw.ai.orchestration.batch_processor import BatchProcessor
             try:
                 from vulnclaw.core.settings import settings as _settings
                 configured_qps = int(_settings.orchestrator_initial_qps or 0)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 configured_qps = 0
             user_qps = getattr(orchestrator, "_user_initial_qps", None)
             if user_qps and int(user_qps) > 0:
@@ -431,8 +409,8 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
             elif configured_qps > 0:
                 qps = configured_qps
             else:
-                qps = 6  # DAG attack 默认不低于 6；ResourceGovernor 会兜上限
-            # 安全钳制：哪怕用户配置写错也不要冲到离谱值。
+                qps = 6
+            # Safety control: Even if the user's configuration is wrong, do not rush to an absurd value.
             qps = max(3, min(qps, 15))
             max_tasks_default = 200
             try:
@@ -440,17 +418,17 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
                 mt = int(_settings2.orchestrator_max_tasks or 0)
                 if mt > 0:
                     max_tasks_default = mt
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 audit_suppressed()
             user_max = getattr(orchestrator, "_user_max_tasks", None)
             orchestrator.initial_qps = qps
             orchestrator.max_tasks = int(user_max) if user_max and int(user_max) > 0 else max_tasks_default
             orchestrator.rate_limiter = get_rate_limiter(qps)
             orchestrator.batch_processor = BatchProcessor(max_batch_size=5)
-            # ★★★ 关键修复：balancer.init_clients 加异常保护，失败降级为规则模式 ★★★
+            # ★★★ Critical fix: balancer.init_clients adds exception protection, failing downgrades to rule-based mode ★★★
             try:
                 orchestrator.balancer.init_clients(orchestrator.rate_limiter)
-            except Exception as _be:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as _be:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.warning(f"[ATTACK] balancer 初始化失败，降级为规则模式: {_be}")
                 orchestrator.balancer = None
             logger.info(
@@ -463,7 +441,6 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
             logger.warning(f"[ATTACK] rate_limiter/balancer 初始化失败: {_e}")
             raise
 
-        # 1）合并 6 个拆分侦察节点产出的 DAG 槽位
         subdomains = await context.get(_ctx_key(prefix, 'recon_subdomains'), [])
         alive = await context.get(_ctx_key(prefix, 'recon_alive'), [])
         nuclei = await context.get(_ctx_key(prefix, 'recon_nuclei'), [])
@@ -472,12 +449,10 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
         found_dirs = await context.get(_ctx_key(prefix, 'recon_dirs'), [])
 
         domain = node.params.get('domain') or _urlparse(node.target).netloc
-        # 入口静态扫描信息：为 phases_taskgen._generate_tasks 提供 url_params/forms/apis/tech_stack
         status, tech_stack, url_params, forms, apis = await _probe_static_recon(
             node.target, orchestrator, session
         )
 
-        # 2）与 phases_recon._recon 的 skeleton 保持字段名一致
         brief = {
             "target": node.target,
             "domain": domain,
@@ -489,25 +464,23 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
             "apis": apis,
             "subdomains": list(subdomains or []),
             "alive_assets": list(alive or []),
-            # Nuclei/FFUF 在外部是 severity list / [{path, status_code}] 两类，直接保留。
+            # Nuclei/FFUF is severity list / [{path, status_code}] externally, retain directly.
             "nuclei_results": (cap(nuclei, settings.max_nuclei_results) if isinstance(nuclei, list) else []),
             "js_endpoints": cap(js_endpoints or [], settings.max_js_endpoints),
             "open_ports": list(open_ports or []),
             "found_dirs": (cap(found_dirs, settings.max_found_dirs) if isinstance(found_dirs, list) else []),
         }
 
-        # 3）同步会话鉴权状态（与 _recon 末尾逻辑一致）
         session_mgr = get_session_manager()
         if session_mgr:
             try:
                 cookies = session_mgr.get_cookies_for_url(node.target)
                 if cookies:
                     brief["has_auth"] = True
-            except Exception as _e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as _e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug(f"[ATTACK] 获取会话 Cookie 失败（忽略）: {_e}")
             brief["has_auth"] = True
 
-        # 4）绑定到 orchestrator 与 context，保持与 execute_recon_node 同等后续语义
         orchestrator._recon_brief = brief
         await context.set(_ctx_key(prefix, 'orchestrator'), orchestrator)
         await context.set(_ctx_key(prefix, 'session'), orchestrator.session)
@@ -515,12 +488,11 @@ async def execute_attack_node(node: DAGNode, context: DAGContext) -> Dict:
 
     try:
         await orchestrator._generate_tasks()
-        # DAG 装配路径也需要启动流水线验证，让 attack 的 finding 边出边验证。
         try:
             start_sv = getattr(orchestrator, "_start_stream_verify", None)
             if callable(start_sv):
                 start_sv()
-        except Exception as _sv_err:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as _sv_err:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("[ATTACK] 启动 stream-verify 失败（不影响攻击执行）: %s", _sv_err)
         await orchestrator._execute_with_limiting()
 
@@ -552,16 +524,15 @@ async def _probe_static_recon(target: str, orchestrator, session):
     try:
         resp = await async_get(target, session=session, timeout=15)
         status, text, headers = resp
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.warning(f"[ATTACK] 入口静态探测失败（跳过，不阻断攻击）: {e}")
         return status, tech_stack, url_params, forms, apis
 
-    # tech_stack 直接复用 orchestrator 自身的 _detect_tech，保证特征表一致
     try:
         detect = getattr(orchestrator, '_detect_tech', None)
         if callable(detect):
             tech_stack = list(detect(headers, text) or [])[:10]
-    except Exception as _e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as _e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.debug(f"[ATTACK] _detect_tech 异常: {_e}")
 
     if '?' in target:
@@ -584,27 +555,20 @@ async def _probe_static_recon(target: str, orchestrator, session):
                     apis.append(m)
 
     try:
-        # 与原 _recon 同步把缓存写进 orchestrator._normal_responses，
-        # 避免 taskgen 同一页面再发 1 次重复请求。
         normal_cache = getattr(orchestrator, '_normal_responses', None)
         if isinstance(normal_cache, dict):
-            # 2026-09-19 契约修复：与 phases_recon 同因——`_normal_responses` 必须统一为
-            # `(status, text, headers)` 三元组，否则引擎侧 dict 属性访问 TypeError / 空基线。
+            # 2026-09-19 Contract fix: Same reason as phases_recon —— `_normal_responses` must be unified to
+            # `(status, text, headers)` triplet, otherwise TypeError / empty baseline access on the engine side.
             _cache = getattr(orchestrator, '_cache_normal_response', None)
             if callable(_cache):
-                # 2026-10-20（D1）：统一写入口 —— 原来只写响应体不写时间戳，TTL 侧读到 ts=0
-                # ⇒ age≈1.79e9s ⇒ 恒 stale ⇒ 每个任务都重拉同一份基线（R12：1086 条 ♻️ vs 466 条
-                # 正常基线，见 docs/records/incidents/2026-09-21-baseline-ttl-stale.md）。
-                # 由它保证 ts 落库，并清掉该 target 的坏基线负缓存标记。
                 _cache(target, (status, text, headers))
             else:
                 normal_cache[target] = (status, text, headers)
-                # 兜底：测试桩 / 未 bind_phase_methods 的 orchestrator 没有该入口，
-                # 此时至少补上时间戳，避免落进"恒 stale"的老坑。
+                # At least add a timestamp at this time to avoid falling into the old pit of "perpetually stale".
                 ts_map = getattr(orchestrator, '_normal_responses_ts', None)
                 if isinstance(ts_map, dict):
                     ts_map[target] = _time_module.time()
-    except Exception as _e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as _e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.debug(f"[ATTACK] 写入 normal_responses 缓存失败（忽略）: {_e}")
 
     return status, tech_stack, url_params, forms, apis
@@ -620,13 +584,11 @@ async def execute_verify_node(node: DAGNode, context: DAGContext) -> Dict:
         raise ValueError("Orchestrator not found in context, run ATTACK node first")
 
     try:
-        # 先 flush 流水线 verify 剩余 pending，让 attack->verify 之间完全流水化，
-        # verify 节点只等收尾而不再对已流式验过的条目重新 cross-validation。
         stop_sv = getattr(orchestrator, "_stop_stream_verify", None)
         if callable(stop_sv):
             try:
                 await stop_sv(wait_pending=True)
-            except Exception as _sv_err:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as _sv_err:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug("[VERIFY] 收尾 stream-verify 失败（继续走传统 verify）: %s", _sv_err)
         await orchestrator._verify_all_findings()
 
@@ -660,7 +622,7 @@ async def execute_exploit_node(node: DAGNode, context: DAGContext) -> Dict:
             result = await SafeExploit.auto_exploit(vuln, session)
             if result.get('exploitable'):
                 exploited.append({**vuln, 'exploit_result': result})
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"[EXPLOIT] 单个漏洞验证失败: {e}")
 
     await context.update(_ctx_key(prefix, 'exploited_findings'), exploited)
@@ -718,15 +680,13 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
 
     logger.info(f"🔬 [CODE_SCAN] 开始代码扫描: {target} (lang={language})")
 
-    # 1. Clone 仓库
     from vulnclaw.code.repo_manager import get_repo_manager
     repo_mgr = get_repo_manager()
     if repo_url:
         repo_path = await repo_mgr.clone_repo(repo_url)
     else:
-        repo_path = target  # 假设 target 已是本地路径
+        repo_path = target
 
-    # 2. 并行执行 Semgrep + CodeQL + Trivy + Slither
     from vulnclaw.code.engines.semgrep_adapter import SemgrepAdapter
     from vulnclaw.code.engines.codeql_adapter import CodeQLAdapter
     from vulnclaw.code.engines.trivy_adapter import TrivyAdapter
@@ -739,9 +699,8 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
     semgrep_task = asyncio.create_task(semgrep.scan(repo_path, rules=semgrep_rules))
     codeql_task = asyncio.create_task(codeql.scan(repo_path))
 
-    # Trivy / Slither：工具缺失**不是沉默的理由** —— "没扫"必须与
-    # "扫了没发现"可区分，故缺失时显式告警。Slither 自身还会对 0 个 .sol 文件、
-    # 本地无匹配 pragma 的 solc 版本抛带 SKIPPED 原因的异常，由 gather 保留下来。
+    # Trivy / Slither: Tool absence is not a reason for silence - 'Not scanned' must be associated with
+    # Local solc version without matching pragma throws an exception with SKIPPED reason, retained by gather.
     optional_tasks = []
     trivy_bin = get_tool_path("trivy")
     if trivy_bin is None:
@@ -778,7 +737,6 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
     trivy_results = result_map.get("trivy")
     slither_results = result_map.get("slither")
 
-    # 处理异常结果
     all_findings = []
     for engine_name, engine_results in (
         ("Semgrep", semgrep_results),
@@ -796,7 +754,6 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
         "(Semgrep + CodeQL + Trivy + Slither)"
     )
 
-    # 3. AI 审计（过滤误报 + 生成修复建议）
     diffs = []
     if enable_ai and all_findings:
         from vulnclaw.code.ai_auditor import AIAuditor
@@ -805,14 +762,13 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
         stats = auditor.get_stats()
         logger.info(f"🤖 [CODE_SCAN] AI 审计: {stats}")
 
-    # 4. 依赖扫描
+    # Dependency scanning
     dep_findings = []
     if enable_deps:
         from vulnclaw.code.dependency_scanner import DependencyScanner
         dep_scanner = DependencyScanner()
         dep_findings = await dep_scanner.audit_dependencies(repo_path)
 
-    # 5. 合并结果
     total_findings = all_findings + dep_findings
     elapsed = _time.time() - start
 
@@ -832,7 +788,7 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
         },
     }
 
-    # 写入 context（DAGContext.update 为协程方法，必须 await）
+    # Write context (DAGContext.update is an asynchronous method, must await)
     await context.update("code_scan_findings", total_findings)
     await context.update("code_scan_diffs", diffs)
     await context.update("code_scan_stats", result["stats"])
@@ -862,7 +818,7 @@ def resolve_dangerous_flag(node: Any, params: Dict[str, Any]) -> bool:
 
         allowed = bool(guard.require_approval(
             "exploit_chain", f"node={getattr(node, 'node_id', '?')}"))
-    except Exception as exc:  # noqa: BLE001 - 门卫不可用时按拒绝处理
+    except Exception as exc:  # noqa: BLE001 - Handle as rejected when the guard is unavailable
         logger.error(f"[EXPLOIT_DEEP] 危险操作门卫不可用，按拒绝处理: {exc}")
         return False
     if not allowed:
@@ -900,10 +856,9 @@ async def execute_deep_exploit_node(node: DAGNode, context: DAGContext) -> Dict:
         f"(requested={dangerous_requested}) max={max_chains}"
     )
 
-    # 1. 从 context 读取已确认漏洞（DAGContext.get/update 为协程方法，必须 await）
+    # 1. Read confirmed vulnerabilities from context (DAGContext.get/update are asynchronous methods, must await)
     findings = await context.get(findings_key, [])
     if not findings:
-        # 尝试从 verify 阶段结果读取
         findings = await context.get(_ctx_key(prefix, "verify_results"), [])
     if not findings:
         findings = await context.get(_ctx_key(prefix, "findings"), [])
@@ -912,7 +867,6 @@ async def execute_deep_exploit_node(node: DAGNode, context: DAGContext) -> Dict:
         logger.warning("⚠️ [EXPLOIT_DEEP] 无已确认漏洞，跳过")
         return {"status": "skipped", "reason": "no findings", "results": []}
 
-    # 2. 执行利用链
     from vulnclaw.deepsec.exploit_chain import ExploitChain
 
     chain = ExploitChain(
@@ -941,7 +895,6 @@ async def execute_deep_exploit_node(node: DAGNode, context: DAGContext) -> Dict:
         },
     }
 
-    # 写入 context
     await context.update(_ctx_key(prefix, "deep_exploit_results"), results)
     await context.update(_ctx_key(prefix, "deep_exploit_audit"), audit_log)
     await context.update(_ctx_key(prefix, "deep_exploit_stats"), result["stats"])
@@ -953,7 +906,7 @@ async def execute_deep_exploit_node(node: DAGNode, context: DAGContext) -> Dict:
     return result
 
 
-#: 未加 scope 闸门的原始执行器表（保留引用，便于测试与将来"明知越界仍要跑"的显式场景）
+# Original executor table without scope gate (retained for testing and future explicit 'knowingly crossing boundaries' scenarios)
 RAW_NODE_EXECUTORS = {
     NodeType.RECON: execute_recon_node,
     NodeType.RECON_SUB: execute_recon_sub_node,
@@ -971,9 +924,6 @@ RAW_NODE_EXECUTORS = {
     NodeType.EXPLOIT_DEEP: execute_deep_exploit_node,  # Sprint 3
 }
 
-# ★ 对外唯一权威执行器表：**每个入口都先过 fail-closed 的 scope 闸门**。
-#   越界目标 ⇒ 记 error 台账（死信 jsonl）+ 抛 NodeScopeViolation，由调度器标 FAILED。
-#   未配置 ALLOWED_SCOPE 时闸门恒放行 ⇒ 现有单机 / 靶场 / 分布式默认行为**零变化**。
 NODE_EXECUTORS = {
     nt: scope_guarded(fn) for nt, fn in RAW_NODE_EXECUTORS.items()
 }
@@ -987,14 +937,13 @@ async def execute_node(node: DAGNode, context: DAGContext) -> Any:
     return await executor(node, context)
 
 
-# ========== P1-3: 死信队列（DLQ） ==========
 def dead_letter_dir() -> str:
     """死信队列目录：项目根/_runtime_cache/dag_dead_letter"""
     from vulnclaw.paths import PROJECT_ROOT
     d = os.path.join(str(PROJECT_ROOT), "_runtime_cache", "dag_dead_letter")
     try:
         os.makedirs(d, exist_ok=True)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         audit_suppressed()
     return d
 
@@ -1009,10 +958,10 @@ def write_dead_letter(scan_id: str, record: Dict[str, Any]) -> str:
         logger.error(f"💀 [DLQ] 死信已入队: {path}")
         try:
             from vulnclaw.core_modules.metrics import get_metrics
-            get_metrics().inc_dead_letter()  # 工作流8：死信指标
-        except Exception:  # noqa: BLE001 - 指标是增强项，绝不影响 DLQ 写入
+            get_metrics().inc_dead_letter()
+        except Exception:  # noqa: BLE001 - The metric is an enhancement, it never affects DLQ writing
             pass
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.warning(f"💀 [DLQ] 写入死信失败: {e}")
     return path
 
@@ -1030,8 +979,8 @@ def read_dead_letter(scan_id: str) -> List[Dict[str, Any]]:
                     if line:
                         try:
                             records.append(_json.loads(line))
-                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                             continue
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"💀 [DLQ] 读取死信失败: {e}")
     return records

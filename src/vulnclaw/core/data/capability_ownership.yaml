@@ -8,8 +8,8 @@
 # 但**声明 ≠ 接线**。实测（`capability_wiring()` + `registered_handlers()`）：
 #
 #   16 条能力链里，只有 2 条真的有处理函数（且要 import recon 之后才注册）：
-#       liveness   -> ['httpx']            （recon.py:782 注册）
-#       port_scan  -> ['fscan','nmap','rustscan']（recon.py:2109 注册）
+#       liveness   -> ['httpx']            （recon.py:685 注册）
+#       port_scan  -> ['fscan','nmap','rustscan']（recon.py:2040 注册）
 #   其余 14 条 handlers = []，包括 sqli_deep(sqlmap) / xss_deep(dalfox)。
 #
 # 后果（实测数据）：`tool_usage.jsonl` 3817 行真实执行记录里
@@ -66,7 +66,7 @@ capabilities:
     division: fallback
     wiring: wired
     reason: >-
-      recon.py:782 注册 httpx handler；builtin_probe 是工具不可用时的兜底探测。
+      recon.py:685 注册 httpx handler；builtin_probe 是工具不可用时的兜底探测。
       实测 tool_usage 里 httpx 执行 507 次 ⇒ 真的在跑。
 
   port_scan:
@@ -75,7 +75,7 @@ capabilities:
     division: fallback
     wiring: wired
     reason: >-
-      recon.py:2109 为每个候选工具注册 handler；builtin_socket_scan 是兜底。
+      recon.py:2040 为每个候选工具注册 handler；builtin_socket_scan 是兜底。
       实测 rustscan 96 / fscan 96 / nmap 331 次 ⇒ 真的在跑。
 
   # ------------------------------------------------- 声明了但从未接线（待办）
@@ -83,7 +83,7 @@ capabilities:
     candidates: [sqlmap]
     self_engines: [sqli]
     division: staged
-    wiring: declared_only
+    wiring: wired
     reason: >-
       **实测 sqlmap 执行 0 次**。自研 sqli 引擎执行 210 次，是目前唯一在跑的 SQLi 检测。
       正确的分工应是 staged：sqli 引擎快筛出可疑参数 → 只把候选交 sqlmap 深挖确认。
@@ -94,7 +94,7 @@ capabilities:
     candidates: [dalfox]
     self_engines: [xss]
     division: staged
-    wiring: declared_only
+    wiring: wired
     reason: >-
       **实测 dalfox 执行 0 次**。自研 xss 引擎执行 145 次。
       与 sqli_deep 同型：声明了深挖工具但从未接线，自研引擎独自承担全部检测。
@@ -182,7 +182,7 @@ capabilities:
     candidates: [gitleaks, trivy, trufflehog]
     self_engines: []
     division: none
-    wiring: declared_only
+    wiring: wired
     reason: >-
       三个工具实测均 0 次执行。与 subdomain_enum 同型：声明但不可用。
 

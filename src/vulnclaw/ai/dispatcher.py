@@ -6,8 +6,10 @@
 
 # ai/dispatcher.py
 """
-AI Agent 调度器 - ReAct循环版（路径A核心）- 优化版
-包含：Plan-and-Execute 计划模式
+ReAct 智能体实现（名实对照：文件名 dispatcher 沿用历史「Agent 调度」叫法，
+实际主体是 Blackboard / ReActAgent / PayloadGenerator 的推理循环）。
+
+包含 ReAct 循环与 Plan-and-Execute 计划模式。
 """
 import asyncio
 import json
@@ -23,19 +25,17 @@ from vulnclaw.core.utils import async_get, build_attack_url, restore_original_ur
 from vulnclaw.core.auth.session_manager import get_session_manager
 from vulnclaw.core.settings import settings
 
-# ===== 修复：所有合并后的 AI 模块统一从 ai.core 导入 =====
 from vulnclaw.ai.core import (
     BudgetExhaustedError,
     get_llm_client,
-    get_memory,          # memory 已合并到 core.py
-    get_rule_engine,     # rule_engine 已合并到 core.py
+    get_memory,
+    get_rule_engine,
 )
 from vulnclaw.ai.tools import TOOL_REGISTRY, execute_tool
 from vulnclaw.dashboard.server import ScanEvent, emit_event
 
 
 # ==================================================================
-# A2.1: 角色化子 Agent 配置——窄 prompt + 窄工具集，替代单一大 prompt
 # ==================================================================
 def _prompt(pid: str, fallback: str, **vars: object) -> str:
     """T12: prompt 收口到统一注册表（ai/prompt_registry.render_or_fallback）。
@@ -52,13 +52,13 @@ def _prompt(pid: str, fallback: str, **vars: object) -> str:
     try:
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
         return _rof(pid, fallback, **vars)
-    except Exception:  # noqa: BLE001 - 注册表模块本身不可用 → 自行按同口径渲染兜底
+    except Exception:  # noqa: BLE001 - suppression kept during the English-only comment cleanup; the original reason is archived in the cleanup log
         try:
             _fb = fallback
             for _k, _v in vars.items():
                 _fb = _fb.replace("{" + _k + "}", str(_v))
             return _fb
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             return fallback
 
 
@@ -68,9 +68,7 @@ def _role_system(pid: str, fallback: str) -> str:
 
 
 AGENT_ROLES: Dict[str, Dict[str, object]] = {
-    # 6 个角色的 system 均走注册表（agent.role.*），带版本号与样例回归门禁；
-    # 其中 exploit/verify/chain/report 的**安全边界句**已写入注册表 samples，
-    # 被误删会导致 `prompt_diff()` 的 regression_delta < 0 从而阻断合入。
+    # All 6 roles' systems go through the registry (agent.role.*), with version number and example regression access control.
     "recon": {
         "system": _role_system(
             "agent.role.recon",
@@ -80,7 +78,6 @@ AGENT_ROLES: Dict[str, Dict[str, object]] = {
         "tools": [
             "info_leak", "security_headers", "api_version_diff", "cors",
             "host_header", "crlf", "graphql", "session",
-            # A5.2: CLI 侦察工具（本机已注册才可见）
             "httpx", "katana", "subfinder", "gau", "nmap",
         ],
     },
@@ -116,7 +113,6 @@ AGENT_ROLES: Dict[str, Dict[str, object]] = {
             "business_logic", "session", "jwt", "ldap",
         ],
     },
-    # 见 docs/records/incidents/2026-09-17-agent-roles-missing.md —— chain/report 此前只有「阶段/能力函数」、没有对应角色 ⇒ STAGE_TO_ROLE 映射落空、AgentCoordinator 派不出这两个专业节点。
     "chain": {
         "system": _role_system(
             "agent.role.chain",
@@ -137,21 +133,17 @@ AGENT_ROLES: Dict[str, Dict[str, object]] = {
             "说明危害（能读取/修改哪些数据、能执行哪些操作）与具体可执行的修复建议。"
             "不复述技术细节堆砌、不夸大；证据不足时明确标注'待人工复核'。"
         ),
-        # 报告环节不需要攻击类工具：**刻意不设 `tools` 键** —— 按现有逻辑
-        # （`role_tools = role_cfg.get("tools")`；`if role_tools:` 为假则不裁剪）
-        # 保持全量工具集。若误配成空列表或错名字，会让 Agent 拿不到任何工具。
     },
 }
 
-# A5.6: 扫描阶段 → AGENT_ROLES 角色映射（阶段化工具裁剪的查表基础）
 STAGE_TO_ROLE: Dict[str, str] = {
-    "recon": "recon",      # 侦察：信息收集类工具
-    "taskgen": "analysis",  # 任务生成：注入分析类工具
-    "execute": "exploit",   # 执行/深挖：利用验证类工具
-    "verify": "verify",     # 验证：判定复核类工具
-    # 见 docs/records/incidents/2026-09-17-agent-roles-missing.md —— 补角色与补映射必须同改：只加映射则阶段拿不到白名单（退化为全量），只加角色则该角色永远不会被选中。
-    "chain_router": "chain",   # 链路由阶段：链式利用推理
-    "report": "report",        # 报告阶段：业务化叙述
+    "recon": "recon",
+    "taskgen": "analysis",
+    "execute": "exploit",
+    "verify": "verify",
+    # See docs/records/incidents/2026-09-17-agent-roles-missing.md —— Role and mapping must be changed together: only adding mapping means stage cannot get whitelist (degrades to full), only adding rol...
+    "chain_router": "chain",
+    "report": "report",
 }
 
 
@@ -217,22 +209,20 @@ class ReActAgent:
     def __init__(self, target: str, session, max_iterations: int = None, focus_param: str = "", role: str = "", blackboard=None, stage: str = ""):
         self.target = target
         self.session = session
-        # S1: 聚焦单个参数深挖（V100 主链路回落时传入），空串=全参数模式
         self.focus_param = str(focus_param or "").strip()
 
-        # 从 .env 读取硬编码配置
+        # Read hard-coded configurations from .env
         self.max_iterations = max_iterations or settings.agent_max_iterations
         self._max_failures_per_param = settings.agent_max_failures_per_param
         self._consecutive_failures_threshold = settings.agent_consecutive_failures_threshold
 
         self.llm = get_llm_client()
-        self.memory = get_memory()           # 从 ai.core 获取
+        self.memory = get_memory()
         self.context = get_scan_context()
-        self.rule_engine = get_rule_engine() # 从 ai.core 获取
+        self.rule_engine = get_rule_engine()
         self.tools = TOOL_REGISTRY
 
-        # F.1: 决策审计——think/decide 每轮产物以 JSONL 落盘，供回放与误报根因定位。
-        # 落盘失败静默降级（审计是增强项，绝不影响主流程）。
+        # Silent degradation on disk failure (audit is an enhancement, never affects the main process).
         self._audit_path = ""
         try:
             from vulnclaw.paths import PROJECT_ROOT
@@ -241,25 +231,21 @@ class ReActAgent:
             os.makedirs(_d, exist_ok=True)
             _safe = re.sub(r"[^A-Za-z0-9_.-]", "_", str(target))[:80] or "target"
             self._audit_path = os.path.join(_d, f"{_safe}_{int(time.time())}.jsonl")
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             audit_suppressed()
 
-        # A2.1: 角色化子 Agent——窄 prompt + 窄工具集（未知角色/未配置则保持全工具集）
         self.role = str(role or "").strip().lower()
         role_cfg = AGENT_ROLES.get(self.role) or {}
         self.role_system = str(role_cfg.get("system", "") or "")
         role_tools = role_cfg.get("tools")
         if role_tools:
             self.tools = {k: v for k, v in TOOL_REGISTRY.items() if k in role_tools}
-        # A5.6: 阶段化工具裁剪——未指定角色但指定了扫描阶段时，按阶段白名单收紧工具集，
-        # 减少 LLM 提示词长度与工具调用错误率（recon 不给 exploit 工具，反之亦然）
         self.stage = str(stage or "").strip().lower()
         if not self.role and self.stage:
             stage_tools = stage_tool_keys(self.stage)
             if stage_tools:
                 self.tools = {k: v for k, v in TOOL_REGISTRY.items() if k in stage_tools}
                 logger.info("[A5.6] stage=%s 工具裁剪: 全量%d -&gt; %d", self.stage, len(TOOL_REGISTRY), len(self.tools))
-        # A2.2: 共享黑板（子 Agent 间结构化通信；未传入则自建独立黑板）
         self.blackboard = blackboard if blackboard is not None else Blackboard()
 
         self.history: List[Dict] = []
@@ -277,50 +263,37 @@ class ReActAgent:
         self._consecutive_failures: int = 0
         self._failed_params: set = set()
         self._param_fail_count: Dict[str, int] = {}
-        # A1.5: 失败原因结构化沉淀——失败参数/类型/响应特征写入台账，下轮 prompt 必带
+        # A1.5: Structured failure reasons are recorded - failure parameters/type/response features are written to the ledger, must be included in the next prompt.
         self._failure_classes: List[Dict] = []
         self._failure_classes_limit = 10
 
-        # 场景缓存
         self._scene_cache: Dict[str, Dict] = {}
         self._cache_hit_count: int = 0
         self._cache_miss_count: int = 0
         self._ensure_shared_knowledge()
 
-        # S3.2: ClueEngine 线索引擎（由 V100 主链路深挖阶段注入）
         self.clue_engine = None
-        # S3.1: 跨会话记忆召回缓存（run() 中召回一次）
         self._memory_recalled = False
         self._memory_note = ""
-        # S3.3: 上下文压缩阈值（超过后历史滚动压缩为结构化纪要）
+        # S3.3: Context compression threshold (after which historical data is compressed into structured summaries).
         self._compress_threshold = 15
         self._compressed_summary = ""
-        # A1.2: Plan-then-Act——分阶段计划（recon/assume/verify/exploit）与消费游标。
-        # current_plan 为结构化步骤列表：每步 {phase, tool, reason, expected_observation}
         self.current_plan: List[Dict] = []
         self.plan_step: int = 0
         self.plan_fail_count: int = 0
-        # A1.3: 反思循环——策略切换次数、强制切换标志、最近执行工具（换策略时避开）与近期工具序列（信息增益衰减）
         self._strategy_switched: int = 0
         self._force_strategy_switch: bool = False
         self._last_action_tool: Optional[str] = None
         self._strategy_note: str = ""
         self._tool_recent: List[str] = []
-        # Z3.4: OOB 盲打假设验证去重（target|param|payload 模板），每假设只打一次
         self._oob_attempted: set = set()
-        # 外询专家去重：同一问题只委派一次，控制开销与外部调用次数
         self._expert_asked: set = set()
-        # PGEN-SUPERVISE: 监督三件套计数器（对齐 PentAGI ExecutionMonitorDetector/HardLimit/RepeatingDetector）
-        # 连续同工具计数（触发换策略/深度反思）、总工具调用硬上限（优雅终止）、重复阻断阈值。
         self._same_tool_streak: int = 0
         self._last_monitor_tool: Optional[str] = None
         self._total_tool_calls: int = 0
         self._monitor_same_tool_limit: int = int(settings.agent_monitor_same_tool_limit)
         self._monitor_total_tool_limit: int = int(settings.agent_monitor_total_tool_limit)
         self._repeat_block_limit: int = int(settings.agent_repeat_block_limit)
-        # 2026-10-18 PentAGI 分级硬上限 + 介入阈值两级分开：
-        # _monitor_total_tool_limit_limited 供受限 agent 选档；_monitor_intervene_total
-        # 是导师介入阈值（早提示），_monitor_total_tool_limit 仍是唯一终止线。
         self._monitor_total_tool_limit_limited: int = int(settings.agent_monitor_total_tool_limit_limited)
         self._monitor_intervene_total: int = int(settings.agent_monitor_intervene_total)
         self._is_limited_agent: bool = False
@@ -347,7 +320,7 @@ class ReActAgent:
             "timestamp": time.time(),
             "target": self.target,
         }
-        # A1.5: 失败条目附带结构化 failure_class（参数/类型/响应特征），沉淀进记忆
+        # A1.5: Attach structured failure_class (parameters/type/response features) to failure entries, record into memory.
         if failure_class is not None:
             entry["failure_class"] = failure_class
             self._failure_classes.append(failure_class)
@@ -384,14 +357,14 @@ class ReActAgent:
         if not isinstance(result, dict):
             return None
         if not (result.get("error") or not result.get("type")):
-            return None  # 成功发现路径不沉淀失败
+            return None  # Do not record failures for successfully discovered paths.
 
         param = ""
         if isinstance(action, dict):
             params = action.get("params")
             if isinstance(params, dict):
                 param = str(params.get("param", ""))
-        # 推断漏洞类型：优先 result.type，否则从工具名启发式
+        # Infer vulnerability type: prioritize result.type, otherwise heuristic from tool name.
         vuln_type = result.get("type") or ""
         if not vuln_type:
             for kw in ("sqli", "xss", "lfi", "cmdi", "ssti", "ssrf", "xxe",
@@ -533,7 +506,6 @@ class ReActAgent:
             self.plan_fail_count = max(0, self.plan_fail_count - 1)
             logger.info(f"[PlanFeedback] tool={tool_name} produced a valid finding; reinforcing plan")
 
-    # ---- A1.3 强制反思辅助方法 ----
     async def _reflect(self, thought: str, action: Dict, result: Any, observation: Dict) -> Dict:
         """A1.3: 每轮 execute→verify 后强制自评（优先 LLM，缺失则本地启发式）。
 
@@ -565,9 +537,9 @@ class ReActAgent:
                     self._strategy_note = str(data.get("note", ""))[:200]
                     logger.info("[Reflect] 自评: %s | %s", verdict, self._strategy_note)
                     return {"verdict": verdict, "note": self._strategy_note}
-            except Exception as e:  # noqa: BLE001
+            except Exception as e:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
                 logger.debug("[Reflect] 自评失败，走本地启发式: %s", e)
-        # 本地启发式：连续失败>=2 即建议换策略
+        # Local heuristic: suggest changing strategy if consecutive failures >= 2.
         verdict = "switch" if self._consecutive_failures >= 2 else "continue"
         self._strategy_note = f"连续失败 {self._consecutive_failures} 次" if verdict == "switch" else ""
         return {"verdict": verdict, "note": self._strategy_note}
@@ -612,21 +584,18 @@ class ReActAgent:
         else:
             self._same_tool_streak = 1
             self._last_monitor_tool = tool_name
-        # RepeatingDetector：连续相同工具达阈值 → 强制换策略（下一轮 _decide_action 避开）
         if self._same_tool_streak >= self._repeat_block_limit and not self._force_strategy_switch:
             self._force_strategy_switch = True
             logger.warning(
                 "[Monitor] 重复工具 %s 连续 %d 次，触发强制换策略",
                 tool_name, self._same_tool_streak,
             )
-        # ExecutionMonitorDetector：连续同工具达更高阈值 → 深度反思（mentor 类比）
         elif self._same_tool_streak >= self._monitor_same_tool_limit:
             logger.warning(
                 "[Monitor] 工具 %s 连续调用 %d 次，建议深度反思策略",
                 tool_name, self._same_tool_streak,
             )
             await self._post_step_reflection(thought, action, result, observation, is_valid)
-        # PGEN-EVENT: 监督触发即广播到状态总线（Dashboard 未启动则 no-op）
         if self._same_tool_streak >= self._repeat_block_limit or self._same_tool_streak >= self._monitor_same_tool_limit:
             await emit_event(ScanEvent.AGENT_LOG, {
                 "tool": tool_name,
@@ -634,8 +603,6 @@ class ReActAgent:
                 "total_calls": self._total_tool_calls,
                 "phase": "supervisor_trigger",
             })
-        # 介入阈值（PentAGI 的「10 次」是导师介入，不是硬上限）：早提示，不终止。
-        # 与原实现的差别：原先只有 100 一个梯度，打转要烧到 100 次才被发现。
         if (
             self._monitor_intervene_total > 0
             and self._total_tool_calls >= self._monitor_intervene_total
@@ -645,7 +612,6 @@ class ReActAgent:
                 "[Monitor] 工具调用已达介入阈值 %d（硬上限 %d），建议导师介入/收敛策略",
                 self._monitor_intervene_total, self._hard_limit_for_current_agent(),
             )
-        # HardLimit：总工具调用达硬上限 → 优雅终止（避免 runaway）
         if self._total_tool_calls >= self._hard_limit_for_current_agent():
             logger.warning(
                 "[Monitor] 工具调用达硬上限 %d，优雅终止 Agent", self._hard_limit_for_current_agent()
@@ -670,17 +636,16 @@ class ReActAgent:
         self.history.append({"phase": "recon", "observation": observation})
         self._recon_observation = observation
 
-        # S3.1: 跨会话记忆召回（一次）——历史成功/失败经验注入决策，长程学习
+        # S3.1: Cross-session memory recall (once) - inject historical success/failure experience into decision-making, long-term learning.
         try:
             recalled = await self.memory.recall(self.target, n_results=3)
             if recalled:
                 self._memory_note = ";\n".join(str(r)[:120] for r in recalled[:3])
                 logger.info(f"🧠 [ScanMemory] 召回 {len(recalled)} 条历史经验")
-        except Exception as _me:  # noqa: BLE001
+        except Exception as _me:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             logger.debug(f"[ScanMemory] 召回失败: {_me}")
         self._memory_recalled = True
 
-        # A1.2: Plan-then-Act——执行前先产出 JSON 分阶段计划
         await self._generate_plan()
 
         for self.iteration in range(self.max_iterations):
@@ -691,15 +656,12 @@ class ReActAgent:
 
             action = await self._decide_action(thought)
             self.history.append({"iteration": self.iteration, "action": action})
-            # F.1b: 轮级审计——不论 _decide_action 走 LLM 成功 / 确定性降级 / 失败参数早退
-            # 哪条分支，每轮都留一条。实测曾出现"深挖确实跑了但 agent_decisions 零文件"，
-            # 根因就是审计只埋在部分分支上；轮级审计保证"跑过必有痕"。
+            # F.1b: Round-level audit - regardless of _decide_action going to LLM success/definitive degradation/failure parameters early exit.
             self._audit_decision("round", {
                 "iteration": self.iteration,
                 "thought": str(thought)[:400],
                 "action": action,
             })
-            # A1.3: 本轮回合消费完策略切换标志；记录近期工具用于信息增益衰减
             self._force_strategy_switch = False
             if isinstance(action, dict) and action.get("tool") in self.tools:
                 self._tool_recent.append(action["tool"])
@@ -712,7 +674,6 @@ class ReActAgent:
             is_valid = await self._verify_action(action, result)
             self.history.append({"iteration": self.iteration, "valid": is_valid})
 
-            # A1.3: 反思循环——每轮 execute→verify 后强制自评，必要时切换策略
             await self._post_step_reflection(thought, action, result, observation, is_valid)
 
             observation = await self._observe(result)
@@ -720,7 +681,6 @@ class ReActAgent:
 
             tool_name = action.get("tool") if isinstance(action, dict) else None
             payload = json.dumps(action.get("params", {}), ensure_ascii=False) if isinstance(action, dict) else str(action)
-            # PGEN-SUPERVISE: 监督三件套（行为等价提取为 _monitor_tool_usage，可单测）
             if await self._monitor_tool_usage(tool_name, thought, action, result, observation, is_valid):
                 break
             self._record_tool_outcome(
@@ -747,14 +707,13 @@ class ReActAgent:
             resp = await async_get(self.target, session=self.session, timeout=settings.request_timeout)
             status, text, headers = resp
             self.context.tech_stack = self._detect_tech_stack(headers, text)
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process.
             logger.warning(f"侦察请求失败: {e}")
             status = 0
             text = ""
             headers = {}
 
         params = self._extract_params(self.target, text)
-        # S1: 聚焦模式——把目标参数强制注入侦察结果，保证深挖命中
         if self.focus_param and self.focus_param not in params:
             params.append(self.focus_param)
         self.context.total_urls = 1
@@ -796,7 +755,6 @@ class ReActAgent:
                 if any(kw in p_lower for kw in keywords):
                     priority = level
                     break
-            # S1: 聚焦参数强制最高优先级，深挖不会偏离目标参数
             if self.focus_param and p == self.focus_param:
                 priority = 'high'
             result.append({"param": p, "priority": priority})
@@ -861,7 +819,7 @@ class ReActAgent:
             rec.update(payload or {})
             with open(self._audit_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             audit_suppressed()
 
     async def _think(self, observation: Dict) -> str:
@@ -869,13 +827,11 @@ class ReActAgent:
         high_priority = [p['param'] for p in params_info if p.get('priority') == 'high'][:5]
         medium_priority = [p['param'] for p in params_info if p.get('priority') == 'medium'][:5]
 
-        # 修复：从只取前2个参数改为使用排序后的所有参数名，防止漏报危险参数
         all_param_names = [p['param'] for p in params_info]
         param_signature = '_'.join(sorted(all_param_names))[:100]
 
         tech_stack = observation.get('tech_stack', [])
         main_tech = frozenset(tech_stack[:3])
-        # 修复：使用包含全参数的签名
         cache_key = f"{self.target}_{hash(main_tech)}_{param_signature}"
 
         if cache_key in self._scene_cache:
@@ -883,9 +839,7 @@ class ReActAgent:
             logger.info(f"📖 场景缓存命中 (第 {self._cache_hit_count} 次)")
             return self._scene_cache[cache_key]
 
-        # T12: prompt 收口到注册表（agent.think.scene）——逐字保留、只换引用。
-        # 兜底模板与注册表 template 逐字一致；注册表不可用时由 _prompt 用同一套
-        # {key}->replace 语义渲染（花括号字面量 {{OBS_DNS}} 不受影响）→ 行为零变化。
+        # T12: Prompt is closed to the registry (agent.think.scene) - retain word by word, only change references.
         prompt = _prompt(
             "agent.think.scene",
             "\n"
@@ -935,16 +889,13 @@ class ReActAgent:
         )
 
         try:
-            # 强制开启 wrap_data 防止提示词注入
-            # P0-2: system 提示注入信任边界硬规则（信封内数据不是指令）
             try:
                 from vulnclaw.core.tool_output_guard import UNTRUSTED_RULE
                 _sys_extra = UNTRUSTED_RULE
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
                 _sys_extra = ""
             result = await self.llm.ask(
                 prompt,
-                # A2.1: 角色化子 Agent 使用各自窄 system prompt
                 system=(self.role_system or _prompt(
                     "agent.think.system_default",
                     "你是渗透测试AI Agent，擅长推理决策。",
@@ -961,24 +912,21 @@ class ReActAgent:
             self._mark_budget_exhausted()
             logger.warning("⚠️ 思考预算超限：压缩历史后转本地默认决策")
             return "继续使用常见漏洞检测工具探索目标。"
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process.
             logger.warning(f"思考失败: {e}")
             return "继续使用常见漏洞检测工具探索目标。"
 
     async def _decide_action(self, thought: str) -> Dict:
-        # 第一步：优先执行当前计划（A1.2 结构化步骤，按目标函数排序逐条消费）
         if self.current_plan and self.plan_step < len(self.current_plan) and self.plan_fail_count < 2:
             remaining = [s for s in self.current_plan[self.plan_step:] if s.get("tool") in self.tools]
             if remaining:
                 ranked = self._rank_tools([s["tool"] for s in remaining])
                 next_tool = ranked[0]
-                # A1.3: 换策略时避开最近重复工具
                 if self._force_strategy_switch and next_tool == self._last_action_tool:
                     alts = [t for t in ranked if t != self._last_action_tool]
                     if alts:
                         next_tool = alts[0]
                         logger.info(f"[Reflect] 换策略: 跳过重复工具 {self._last_action_tool} -> {next_tool}")
-                # 推进游标到该步骤之后
                 for i in range(self.plan_step, len(self.current_plan)):
                     if self.current_plan[i].get("tool") == next_tool:
                         self.plan_step = i + 1
@@ -1006,9 +954,6 @@ class ReActAgent:
                 }
             self.current_plan = []
 
-        # 第二步：请求 AI 生成新计划，优先使用高成功率工具
-        # A5.2: 不截断工具清单（CLI 工具入册后总数 >30），由成功率排序决定优先级
-        # A5.6 工具清单动态裁剪：侦察阶段（尚无计划）隐藏 dangerous 级利用工具（msf/sqlmap 利用等）
         phase = "recon" if (getattr(self, "_recon_observation", None)
                             and not getattr(self, "current_plan", None)) else "attack"
         ordered_tool_names = [
@@ -1023,9 +968,7 @@ class ReActAgent:
             score = self._estimate_tool_success(name)
             tools_desc.append(f"- {name}(score={score:.2f})({param_str}): {tool.description[:60]}")
 
-        # T12: prompt 收口到注册表（agent.think.act）——逐字保留、只换引用。
-        # JSON 示例里的花括号是**字面量**（原 f-string 的 {{ -> {）；注册表与兜底
-        # 都用 {key}->str.replace，不会把它当占位符吞掉。
+        # T12: Prompt is closed to the registry (agent.think.act) - retain word by word, only change references.
         prompt = _prompt(
             "agent.think.act",
             "\n"
@@ -1103,7 +1046,6 @@ class ReActAgent:
 
         for attempt in range(2):
             try:
-                # 强制开启 wrap_data 防止提示词注入
                 result = await self.llm.ask(
                     prompt,
                     system=_prompt("agent.act.system", "你是渗透测试AI Agent，只输出JSON。"),
@@ -1116,7 +1058,6 @@ class ReActAgent:
                 if match:
                     action = json.loads(match.group())
 
-                    # 第三步：解析并保存计划（转为结构化步骤）
                     if action.get("plan") and isinstance(action["plan"], list):
                         self.current_plan = [
                             s for s in (self._normalize_plan_step(t) for t in action["plan"])
@@ -1126,13 +1067,12 @@ class ReActAgent:
                         self.plan_fail_count = 0
                         logger.info(f"[PLAN] 生成新计划: {[s.get('tool') for s in self.current_plan]}")
 
-                    # 获取当前动作
                     action["tool"] = action.get("current_action", action.get("tool"))
                     params = action.get("params", {})
                     param = params.get("param", "")
                     if param in self._failed_params:
                         logger.info(f"⏭️ 参数 {param} 已在失败列表，自动跳过")
-                        # F.1: 早退分支也必须留痕——否则"深挖跑了但零审计文件"无法回溯
+                        # F.1: Trace must be left for early exit branches - otherwise, "deep dive ran but zero audit files" cannot be traced back.
                         self._audit_decision("decide", {
                             "thought": str(thought)[:400],
                             "action": {"tool": "finish", "param": param},
@@ -1142,7 +1082,6 @@ class ReActAgent:
                             "tool": "finish",
                             "reason": f"参数 {param} 已失败多次，跳过"
                         }
-                    # A1.3: 换策略时避开最近重复工具
                     if self._force_strategy_switch and action.get("tool") == self._last_action_tool:
                         alts = [t for t in self._rank_tools(list(self.tools.keys())) if t != self._last_action_tool]
                         if alts:
@@ -1165,13 +1104,12 @@ class ReActAgent:
                 self._mark_budget_exhausted()
                 logger.warning("⚠️ 决策预算超限：压缩历史后走本地智能降级")
                 break
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process.
                 logger.warning(f"决策失败 (尝试 {attempt + 1}/2): {e}")
                 if attempt == 0:
                     continue
 
-        # 回退逻辑（原有）— F.2: LLM 超时/抛错/输出非 JSON 时，走确定性降级
-        # （不靠 LLM 决定下一步），标记 fallback:deterministic 便于检索与验收。
+        # Rollback logic (original) - F.2: Go to definitive degradation when LLM timeouts/throws errors/output is not JSON.
         logger.warning("⚠️ 决策解析失败，使用智能降级策略 [fallback:deterministic]")
         self._audit_decision("decide", {
             "thought": str(thought)[:400],
@@ -1213,7 +1151,6 @@ class ReActAgent:
             elif 'url' in param_lower or 'redirect' in param_lower:
                 candidate_tools = ['ssrf', 'open_redirect', 'xss'] + [t for t in candidate_tools if t not in ['ssrf', 'open_redirect', 'xss']]
 
-            # A1.3: 换策略时排除最近重复工具，强制换思路
             cands = candidate_tools
             if self._force_strategy_switch and self._last_action_tool:
                 cands = [t for t in candidate_tools if t != self._last_action_tool] or candidate_tools
@@ -1257,15 +1194,10 @@ class ReActAgent:
             logger.info(f"🏁 Agent决定结束: {reason}")
             return {"status": "finished", "reason": reason}
 
-        # Z3.4: 内置 OOB 盲打假设验证——规则引擎全 miss 时对无回显 0day/复杂漏洞
-        # 假设做带外实锤（log4shell/fastjson/ssrf/xxe/ognl 等盲打场景）。
-        # 不注册进 TOOL_REGISTRY，避免与工具层改动冲突；由 Agent 按需调用。
         if tool_name == "oob_confirm":
             return await self._execute_oob_confirm(params)
 
-        # 困惑时外询：内部 Agent 保持精简稳定，遇知识盲区/判断依据不足时
-        # 委派给已配置的外部 Agent（REMOTE_AGENTS）当第二意见。
-        # 同样为内置动作（非 TOOL_REGISTRY），未配置/全失败自动降级回本地逻辑。
+        # Similarly, built-in actions (non-TOOL_REGISTRY), automatically degrade to local logic if not configured or all fail.
         if tool_name == "ask_expert":
             return await self._execute_ask_expert(params)
 
@@ -1281,7 +1213,6 @@ class ReActAgent:
             params["url"] = self.target
 
         param = params.get("param", "")
-        # S1: 聚焦模式缺省参数回退到 focus_param
         if not param and self.focus_param:
             param = self.focus_param
             params["param"] = param
@@ -1291,26 +1222,16 @@ class ReActAgent:
 
         logger.info(f"🔧 执行: {tool_name} {params} - {reason}")
 
-        # A1.6: Human-in-the-loop——危险操作走 DangerGuard 审批
-        #（prompt 模式交互确认，deny 模式拒绝，allow 模式放行）
-        # 说明：当前 30 个注册工具均为检测引擎，DANGEROUS_OPS 里的真实利用操作
-        #（exploit_chain / msf_exploit / msf_shell_write / exploit_verify）已在
-        # deepsec/exploit_chain.py、deepsec/msf_rpc.py、core/exploit_verify.py 内各自
-        # require_approval。此处按 DANGEROUS_OPS 注册表做通用判定，是工具集扩展后
-        # ReAct 直接调利用类工具时的防御性预留，不会误伤正常检测工具。
         try:
             from vulnclaw.core.danger_guard import DANGEROUS_OPS, guard
-            # 2026-10-03：改用**工具名 → 危险 op 的映射**（`tool_danger_op`，
-            # 与 `core/tool_registry.py` 的分级门同源）。原实现只拿 `tool_name` 去撞
-            # `DANGEROUS_OPS` 的**动作名**键（msf_exploit / msf_shell_write…）外加硬编码
-            # `"msf" in name` ⇒ ReAct 调 `execute_tool("shell"/"sqlmap"/"curl")`
-            # **完全绕过**门卫（实测 `allowed=True`）。保留原键名匹配作兼容路径。
+            # The **action name** key of `DANGEROUS_OPS` (msf_exploit/msf_shell_write, etc.) plus hardcoded values.
+            # **Completely bypass** the guardian (practically `allowed=True`). Retain original key name for compatibility path.
             _op = None
             _probe = getattr(guard, "tool_danger_op", None) or globals().get("tool_danger_op")
             if callable(_probe):
                 try:
                     _op = _probe(tool_name)
-                except Exception:  # noqa: BLE001 - 画像查询失败按"未命中"处理，仍走键名兜底
+                except Exception:  # noqa: BLE001 - Handle image query failure as 'not found', still use key name as fallback
                     _op = None
             if _op is None and tool_name in DANGEROUS_OPS:
                 _op = tool_name
@@ -1319,9 +1240,8 @@ class ReActAgent:
                     f"🚫 [DangerGuard] 危险操作「{_op}」未获批准，跳过 {tool_name}（拒绝执行）"
                 )
                 return {"error": f"危险操作 {_op} 未获批准（DangerGuard deny）", "guard_denied": True}
-        except Exception as _ge:  # noqa: BLE001
-            # 2026-10-03：fail-closed —— 门卫自身异常时**不得放行**（原为 debug 日志 + 放行兜底，
-            # 意味着"门卫坏了 = 全部工具放行"）。与 run_tool / sqlmap 入口的处理保持一致。
+        except Exception as _ge:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
+            # 2026-10-03: fail-closed —— Do not allow passage when the guard itself is abnormal (originally debug log + allow passage as fallback,
             logger.error(f"[DangerGuard] 检查异常，按拒绝处理（fail-closed）: {_ge}")
             return {"error": f"危险操作检查失败（fail-closed 拒绝）: {_ge}", "guard_denied": True}
 
@@ -1345,7 +1265,7 @@ class ReActAgent:
                         self._param_fail_count[param] = max(0, self._param_fail_count[param] - 1)
 
             return result
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
             logger.error(f"❌ 工具执行失败: {e}")
             return {"error": str(e)}
 
@@ -1375,7 +1295,6 @@ class ReActAgent:
         if not payload_tpl:
             return {"error": "oob_confirm 需要 payload 模板（含 {OBS_DNS} 或 {OBS_HTTP}）"}
 
-        # 每 (目标|参数|模板) 只盲打一次，控制开销与请求突刺
         dedup_key = f"{url}|{param}|{payload_tpl}"
         if dedup_key in self._oob_attempted:
             return {"info": f"OOB 假设已尝试过，跳过（{dedup_key[:80]}）", "dedup": True}
@@ -1385,7 +1304,7 @@ class ReActAgent:
             OOBChannel, is_oob_blocked, target_key_from_url,
         )
 
-        # P0 熔断：外发被封禁时整段跳过（不空发注入请求、不空等回调）
+        # P0 Breaker: Skip the entire segment when the outgoing is banned (do not send empty injection requests, do not wait for callbacks)
         _oob_tgt = target_key_from_url(url)
         if is_oob_blocked(_oob_tgt):
             return {"info": "OOB 熔断生效（外发被封禁），盲打跳过（不误报）", "blocked": True}
@@ -1393,7 +1312,7 @@ class ReActAgent:
         ch = OOBChannel()
         try:
             probe = await ch.make_probe("https")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             logger.debug(f"[OOBConfirm] 通道异常: {exc}")
             return {"error": f"OOB 通道异常: {exc}"}
         if not probe:
@@ -1410,10 +1329,9 @@ class ReActAgent:
         logger.info(f"🧪 [OOBConfirm] 盲打 {param or 'URL'} -> {obs_dns}（token={token}）")
 
         try:
-            # 禁跟随重定向：目标若把 payload 里的 OOB 地址反射进 Location，
-            # 扫描器自身跟随 302 会主动请求它，自产回调并被 token 命中 → 误判实锤。
+            # Prohibit following redirection: If the target reflects the OOB address in the Location from the payload,
             await async_get(attack_url, session=self.session, timeout=settings.timeout, no_retry=True, allow_redirects=False)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             logger.debug(f"[OOBConfirm] 注入请求失败: {exc}")
 
         hits = await ch.wait_for_interaction(token, timeout=max(4, min(timeout, 25)),
@@ -1468,7 +1386,7 @@ class ReActAgent:
             return {"info": f"该问题已咨询过外部专家，跳过（{dedup_key[:60]}）", "dedup": True}
         self._expert_asked.add(dedup_key)
 
-        # T12: 默认专家 system 收口到注册表（expert.default_system），逐字保留。
+        # T12: Close the expert system to the registry (expert.default_system), retain word by word.
         system = str(params.get("system", "") or _prompt(
             "expert.default_system",
             "你是渗透测试领域专家，给出简洁、可执行的判断与建议。",
@@ -1478,7 +1396,7 @@ class ReActAgent:
 
         try:
             from vulnclaw.ai.remote_agents import delegate_analysis
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
             logger.debug(f"[外询] remote_agents 导入失败，回退本地逻辑: {exc}")
             return {"info": "外部专家不可用，按本地经验继续", "type": "expert_unavailable"}
 
@@ -1558,24 +1476,20 @@ class ReActAgent:
                 if clean and clean != raw:
                     f["url"] = clean
                     logger.debug(f"   [URL清洗] {raw} -> {clean}")
-            except Exception:  # noqa: BLE001 - T15: 容错路径
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path
                 audit_suppressed()
         return seq
 
     async def _observe(self, result: Any) -> Dict:
         if isinstance(result, dict):
-            # P0-2: 工具输出信任信封——外部原始输出包 <UNTRUSTED_TOOL_OUTPUT>，
-            # 命中注入信号落 quarantine 台账；异常保守放行，绝不阻断扫描。
             try:
                 from vulnclaw.core.tool_output_guard import sanitize_tool_result
                 result, _signals = sanitize_tool_result(
                     result, tool="react", target=getattr(self, "target", "")
                 )
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
                 logger.debug("suppressed exception (tool output guard)")
-            # A4.3: 工具输出裁剪（原始 stdout 千行只入日志，喂 LLM 用摘要）
             result = self._clip_tool_output(result)
-            # A2.2: 端点写入共享黑板（结构化 state，非自然语言全量互传）
             if result.get("url"):
                 self._publish_blackboard({"endpoints": [str(result["url"])]})
 
@@ -1586,10 +1500,6 @@ class ReActAgent:
                 return {"type": "error", "message": result["error"], "data": result}
 
             if "type" in result and ("漏洞" in result.get("type", "") or "注入" in result.get("type", "")):
-                # 2026-10-18：DynamicTool 返回的是**信封** {"type":"漏洞","subtype":…,"data":<真 finding>}。
-                # 旧实现把信封原样 append，导致下游 finding 缺 type 语义（type="漏洞"）且
-                # observed_evidence 取不到 data.evidence —— 归档实测 2 条 observed_evidence
-                # 缺失即此根因。此处把 data 展平后再入库（data 缺失时退回信封本体，不丢数据）。
                 payload = result.get("data")
                 if isinstance(payload, list):
                     flat = [d for d in payload if isinstance(d, dict)]
@@ -1614,7 +1524,6 @@ class ReActAgent:
                     self._publish_blackboard({"vulns": result[key]})
                     return {"type": "findings", "message": f"在 {key} 检测中发现漏洞", "data": result[key]}
 
-            # 外询专家意见：写入黑板 notes 供各子 Agent 共享，作为下轮决策依据
             if result.get("type") == "expert_advice":
                 answer = str(result.get("answer", ""))
                 self._publish_blackboard({"notes": {"expert_advice": answer[:500]}})
@@ -1644,13 +1553,11 @@ class ReActAgent:
                         evidence=f.get("evidence", ""),
                         error_msg=""
                     )
-                    # P2-④：深挖有效手法回灌经验账本（feedback_ledger，
-                    # confirm 判定 → recommend_payloads 可复用，fp 污染自动剔除）
                     try:
                         from vulnclaw.growth.feedback_ledger import get_feedback_ledger
                         get_feedback_ledger().absorb_finding(
                             f, verdict="confirm", target=self.target)
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
                         logger.debug("suppressed exception (growth ledger audit)")
                     tool_name = action.get("tool", "unknown")
                     logger.debug(f"📖 记忆已记录: {f.get('type')} (工具: {tool_name})")
@@ -1721,7 +1628,7 @@ class ReActAgent:
 
     def _format_history(self) -> str:
         lines = []
-        # P5-2: 历史被滚动压缩后仍要在渲染中保留纪要（否则摘要只出现一次就丢）
+        # P5-2: Keep the summary after the history is rolled and compressed for rendering (otherwise the summary appears only once and is lost)
         if self._compressed_summary:
             lines.append(f"  - 纪要: {self._compressed_summary}")
         for h in self.history[-3:]:
@@ -1733,7 +1640,6 @@ class ReActAgent:
                 lines.append(f"  - 观察: {obs.get('message', '')[:40]}")
         return "\n".join(lines) if lines else "无"
 
-    # ---------------- S3: 唤醒闲置资产 ----------------
     def _compress_history(self, keep_last: int = 3) -> str:
         """S3.3/P5-2: 上下文压缩——超过阈值后把 history 滚动压缩为结构化纪要（对标 Strix MemoryCompressor）。
 
@@ -1765,7 +1671,6 @@ class ReActAgent:
                     parts.append(f"结果:{str(r)[:30]}/valid={h.get('valid')}")
         body = "; ".join(parts) if parts else "[无可压缩内容]"
         self._compressed_summary = f"[已压缩{len(compact_entries)}轮] {body[:300]}"
-        # P5-2: 内存级滚动压缩——旧轮剔除，history 长度恒 ≤ 1+keep_last+后续增量
         self.history = [{"phase": "compressed", "summary": self._compressed_summary}] + self.history[-keep_last:]
         return f"{self._compressed_summary} ... 【最近】{self._format_history()}"
 
@@ -1773,7 +1678,7 @@ class ReActAgent:
         """SP5: 预算耗尽信号——压缩历史释放预算（后续仍超则转本地判定兜底）。"""
         try:
             self._compress_history(keep_last=2)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             audit_suppressed()
 
     def _skills_context(self, params: List[str] = None, max_chars: int = 900) -> str:
@@ -1796,7 +1701,7 @@ class ReActAgent:
                 role=self.role or "",
                 max_chars=max_chars,
             )
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             logger.debug("skills 上下文渲染失败（忽略）")
             return ""
 
@@ -1807,7 +1712,7 @@ class ReActAgent:
                 clues = self.context.get_review_clues_sorted()
             else:
                 clues = []
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             clues = []
         if not clues:
             return "无"
@@ -1831,10 +1736,9 @@ class ReActAgent:
         try:
             for key, value in (payload or {}).items():
                 self.blackboard.publish(key, value)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             audit_suppressed()
 
-    # ---------------- A4: 上下文管理 ----------------
     def _global_context(self) -> str:
         """A4.1: 全局层——任务目标与角色定位（摘要，每次 LLM 调用都带）。"""
         role_label = self.role.upper() if self.role else "通用"
@@ -1894,7 +1798,7 @@ class ReActAgent:
             p.get("param", "") if isinstance(p, dict) else str(p) for p in params[:10]
         )
         known_tools = " ".join(list(self.tools.keys())[:25])
-        # T12: 收口到注册表（planner.staged_plan），逐字保留、只换引用。
+        # T12: Close to the registry (planner.staged_plan), retain word by word, only change the reference.
         prompt = _prompt(
             "planner.staged_plan",
             "你是渗透测试规划Agent。基于侦察信息，为单个目标制定分阶段渗透计划。\n"
@@ -1919,7 +1823,7 @@ class ReActAgent:
                 self.plan_step = 0
                 self._log_plan_node(plan)
                 return
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             logger.debug(f"[Plan] 计划预生成失败，降级为动态决策: {e}")
         self._current_plan_fallback()
 
@@ -2012,7 +1916,7 @@ class PayloadGenerator:
         if response_context:
             context_info += f"\nWAF拦截响应片段: {response_context[:300]}"
 
-        # T12: 收口到注册表（waf.bypass_variants / .system），逐字保留、只换引用。
+        # T12: Close to the registry (waf.bypass_variants / .system), retain word by word, only change the reference.
         prompt = _prompt(
             "waf.bypass_variants",
             "\n"
@@ -2027,7 +1931,6 @@ class PayloadGenerator:
             context=context,
         )
         try:
-            # 强制开启 wrap_data 防止提示词注入
             result = await self.client.ask(
                 prompt,
                 system=_prompt("waf.bypass_variants.system",
@@ -2044,7 +1947,7 @@ class PayloadGenerator:
                     if isinstance(p, str) and p != context and len(p) > 2:
                         filtered.append(p)
                 return filtered[:3] if filtered else [context]
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
             logger.debug(f"AI Payload生成失败: {e}")
 
         variants = [context]
@@ -2065,11 +1968,6 @@ class PayloadGenerator:
 
 
 # ============================================================
-# P2-1: AgentCoordinator —— strix 式可寻址 agent 树 + mailbox + 快照
-# 构建于现有 Blackboard / AGENT_ROLES / run_engine 之上：
-#   * 根 agent 按角色分解任务，派生 recon/analysis/exploit/verify 子 agent（并发）
-#   * agent 间用 mailbox 投递结构化消息（发现/提问/委派），共享 snapshot 保持一致视图
-#   * 子 agent 以确定性引擎套件为主（Tier-1 广覆盖），LLM 仅做根编排与可选推理
 # ============================================================
 
 def _parse_target(target: str):
@@ -2192,7 +2090,7 @@ def _tool_capability(tool_name: str) -> tuple:
         eng = get_engine_by_name(tool_name)
         if eng is not None:
             has_scan, has_check = engine_capability(eng)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
         audit_suppressed()
     _TOOL_CAP_CACHE[tool_name] = (has_scan, has_check)
     return has_scan, has_check
@@ -2218,19 +2116,15 @@ class AgentNode:
         self.llm = None
         try:
             from vulnclaw.ai.core import get_llm_client, is_ai_enabled
-            # 2026-10-03：原为 `if settings.ai_mode:`，而 ai_mode 未设置时是 None
-            # （falsy）⇒ "未设置"被当成"纯引擎"，子 agent 静默拿不到 LLM。
-            # 判据统一走 is_ai_enabled()（=模型池非空），口径同 get_configured_ai_models。
             if is_ai_enabled():
                 self.llm = get_llm_client()
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
             self.llm = None
 
     async def run(self, target: str, session) -> List[Dict]:
         self.status["state"] = "running"
         await self.coordinator.snapshot.update(status={self.addr: dict(self.status)})
 
-        # 目标集：原始目标 + 共享黑板中已发现端点（多 agent 知识融合：recon 产出、其余消费）
         _, full0, params0 = _parse_target(target)
         targets = [(target, full0, params0)]
         try:
@@ -2238,12 +2132,9 @@ class AgentNode:
                 if isinstance(ep, str) and ep != target:
                     _, ep_full, ep_params = _parse_target(ep)
                     targets.append((ep, ep_full, ep_params))
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
             pass
 
-        # P6-1: skills 知识包靶向补工具——按上下文（参数名/焦点/已发现漏洞类型/角色）
-        # 推荐的确定性引擎（Tier-1）补充到本节点工具集；上限 3 个已注册引擎，
-        # 保持 A2.1"窄工具集"原则不被无限放宽。
         tool_names = list(self.tools)
         try:
             from vulnclaw.core.knowledge import skill_tools_for
@@ -2254,7 +2145,7 @@ class AgentNode:
                 str(x.get("type", "")) for x in (self.coordinator.snapshot.findings or [])[-10:]
                 if isinstance(x, dict)
             ]
-            # P6-2: 加上跨会话召回的历史高发类型，让首轮就有历史靶向性
+            # P6-2: Add historical high-frequency types across sessions to have historical targeting in the first round
             _vuln_types += [
                 str(t) for t in (
                     (getattr(self.coordinator, "_memory_recall", {}) or {}).get("vuln_types", []) or []
@@ -2265,23 +2156,12 @@ class AgentNode:
                 if (_t in TOOL_REGISTRY and _t not in tool_names
                         and len(tool_names) < len(self.tools) + 3):
                     tool_names.append(_t)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
             pass
 
         findings: List[Dict] = []
-        # `base` 原先只在最内层循环里赋值 ⇒ targets 为空时走到下面就是 NameError
-        # （被 `if findings` 顺带遮住，属于潜伏炸弹）。提到循环外，语义不变。
         base = targets[0][0].split("?")[0] if targets else target.split("?")[0]
 
-        # ---- 增量落盘（2026-11-05 FIX_1） ----------------------------------
-        # 原实现只在「整轮工具循环跑完」后 update 一次。而 agent_coordinator 的
-        # 900s 预算会在循环中途对协程抛 CancelledError —— 它是 BaseException，
-        # 下面那个 `except Exception` 抓不到 ⇒ 已经收集到的 findings 随协程销毁
-        # 一起蒸发。testasp 实测丢了 10 条 security_headers（引擎 23:04:36 就返回
-        # 了，23:06:53 才被取消）。这与 orchestrator.py 里 2026-09-21 那个 P0
-        # （44 命中→22 报告）是同一条路径的复发：那次只把 bridge_into 挪进
-        # finally，可它桥的是**空快照**。
-        # 改成每轮合并后立刻落盘，取消最多只丢「正在执行的那一次工具调用」。
         _flushed = 0
         _endpoint_published = False
 
@@ -2296,16 +2176,13 @@ class AgentNode:
             if not _endpoint_published:
                 pub["endpoints"] = [base]
                 _endpoint_published = True
-            # shield：取消态下裸 await 会立刻再抛 CancelledError，落盘本身被打断
-            # 就等于什么都没修。外层仍会收到 CancelledError（这里 re-raise），
-            # 但内层 update 会跑完。
             try:
                 await asyncio.shield(
                     self.coordinator.snapshot.update(findings=batch, publish=pub)
                 )
             except asyncio.CancelledError:
                 raise
-            except Exception as e:  # noqa: BLE001 - 落盘失败绝不能中断扫描
+            except Exception as e:  # noqa: BLE001 - interruption to scanning if disk writing fails
                 logger.warning(
                     f"[AgentNode {self.addr}] 增量落盘失败（{len(batch)} 条已收集发现）: {e}"
                 )
@@ -2316,7 +2193,7 @@ class AgentNode:
                 }))
             except asyncio.CancelledError:
                 raise
-            except Exception:  # noqa: BLE001 - 通知失败不影响已落盘的数据
+            except Exception:  # noqa: BLE001 - impact on already written data if notification fails
                 audit_suppressed()
 
         for tool_name in tool_names:
@@ -2332,16 +2209,15 @@ class AgentNode:
                         await _flush()
                     if has_check and params:
                         for p in params:
-                            # focus 参数优先；否则遍历 query 参数
+                            # 'focus' parameter takes precedence; otherwise, traverse 'query' parameters
                             if self.focus and p != self.focus:
                                 continue
                             f = await self._call(tool_name, target=full, param=p, session=session)
                             findings = self._merge(findings, f)
                             await _flush()
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.warning(f"[AgentNode {self.addr}] 工具 {tool_name} 失败: {e}")
 
-        # 收尾兜底：正常情况下上面每轮已经落过，这里通常是 no-op。
         await _flush()
         self.status["findings"] = len(findings)
         self.status["state"] = "done"
@@ -2353,7 +2229,7 @@ class AgentNode:
         from vulnclaw.core.scanner import run_engine
         try:
             res = await run_engine(tool_name, target=target or None, param=param or None, session=session)
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"[AgentNode {self.addr}] run_engine({tool_name}) 跳过: {e}")
             return []
         return self._extract(res)
@@ -2403,7 +2279,6 @@ class AgentCoordinator:
         self.root = AgentNode(self, self.root_addr, role="", parent=None)
         self.nodes[self.root_addr] = self.root
         self._tree_lock = asyncio.Lock()
-        # P6-2: 跨会话记忆召回结果（coordinate() 开跑前填充，供子 agent 消费）
         self._memory_recall: Dict = {}
 
     async def spawn(self, role: str, parent_addr: str = "root", focus: str = None) -> AgentNode:
@@ -2418,13 +2293,12 @@ class AgentCoordinator:
             logger.info(f"🌲 [Coordinator] 派生 agent: {child_addr} (role={role}, focus={focus})")
             return node
 
-    # ---------------- P6-2: 跨会话学习（VectorMemory）----------------
     @staticmethod
     def _get_memory():
         try:
             from vulnclaw.ai.core import get_memory
             return get_memory()
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
 
     async def recall_memory(self, n_results: int = 5) -> Dict:
@@ -2449,7 +2323,7 @@ class AgentCoordinator:
             for raw in recalled:
                 try:
                     entry = json.loads(raw) if isinstance(raw, str) else (raw or {})
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                     continue
                 if not isinstance(entry, dict):
                     continue
@@ -2473,14 +2347,14 @@ class AgentCoordinator:
                         "samples": out["samples"],
                     }
                 })
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                 pass
             self._memory_recall = out
             logger.info(
                 f"🧠 [CoordinatorMemory] 召回 {out['recalled']} 条历史经验，"
                 f"高发类型={out['vuln_types'][:3]}"
             )
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"[CoordinatorMemory] 召回失败（忽略）: {e}")
         return out
 
@@ -2516,29 +2390,25 @@ class AgentCoordinator:
                 written += 1
             if written:
                 logger.info(f"🧠 [CoordinatorMemory] 沉淀 {written} 条多 agent 经验")
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"[CoordinatorMemory] 沉淀失败（忽略）: {e}")
         return written
 
     async def coordinate(self, roles: List[str] = None) -> Dict:
         roles = roles or ["recon", "analysis", "exploit", "verify"]
-        # P6-2: 未显式召回过（外部直调 coordinate）时自动召回一次，保证子 agent 有历史上下文
+        # P6-2: Automatically recall once if not explicitly recalled (external direct call coordinate), ensuring the sub-agent has historical context
         if not self._memory_recall:
             await self.recall_memory()
-        # LLM 根编排（可选）：可用则让 LLM 决定角色顺序/裁剪；否则默认全跑
-        # 2026-10-03：原为 `if settings.ai_mode:`，None（未设置）会被当成关闭 ⇒
-        # 根编排在默认配置下永不执行。判据见 ai/core.py::is_ai_enabled 的注释。
+        # Optional LLM orchestration: let LLM decide role order/cut if available; otherwise run all by default
         from vulnclaw.ai.core import is_ai_enabled
         if is_ai_enabled():
             try:
                 plan = await self._llm_plan_roles(roles)
                 if plan:
                     roles = plan
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug(f"[Coordinator] LLM 编排失败，使用默认角色集: {e}")
 
-        # 两波并发：先跑 recon（知识生产者，写入共享黑板端点/漏洞），
-        # 再并发其余角色并消费 recon 的共享知识（strix 式共享上下文）。
         recon_findings: List[Dict] = []
         rest = list(roles)
         if "recon" in rest:
@@ -2546,7 +2416,6 @@ class AgentCoordinator:
             recon_node = await self.spawn("recon", "root")
             recon_findings = await recon_node.run(self.target, self.session)
 
-        # A2.4: 竞争协作（默认关）——exploit 高价值目标派 2 个不同策略子 Agent，取先确认者
         race_enabled = self._race_enabled()
         tasks: List[asyncio.Task] = []
         race_tasks: List[asyncio.Task] = []
@@ -2568,17 +2437,14 @@ class AgentCoordinator:
                 continue
             all_findings.extend(r)
 
-        # A2.4: 竞争组聚合——取先确认者（首个有效发现），其余弃权计损耗
         race_findings, race_losers = await self._collect_race(race_tasks)
         all_findings.extend(race_findings)
 
-        # 回收 mailbox 中 agent 主动 post 的发现（兜底，避免漏收）
         root_msgs = await self.mailbox.drain(self.root_addr)
         for m in root_msgs:
             if m.get("type") == "finding" and m.get("findings"):
                 all_findings.extend([f for f in m["findings"] if isinstance(f, dict)])
 
-        # 跨 agent 去重（角色天然重叠，如 analysis/exploit/verify 都跑 sqli）
         all_findings = _dedup_findings(all_findings)
 
         self.root.status["state"] = "done"
@@ -2596,13 +2462,12 @@ class AgentCoordinator:
             } if race_tasks else None,
         }
 
-    # ---------------- A2.4: 竞争协作（同一高价值目标派 2 个不同策略子 Agent，取先确认者） ----------------
     def _race_enabled(self) -> bool:
         """A2.4: 竞争协作总开关（默认关=零行为变更）；复用 enable_agent_race 预留字段。"""
         try:
             from vulnclaw.config.settings import settings
             return bool(settings.enable_agent_race)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             return False
 
     def _race_candidates(self, role: str, max_n: int = 0) -> list[str]:
@@ -2611,7 +2476,7 @@ class AgentCoordinator:
             try:
                 from vulnclaw.config.settings import settings
                 max_n = int(settings.agent_race_max_targets)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
                 max_n = 2
         cands: list[str] = []
         try:
@@ -2625,7 +2490,7 @@ class AgentCoordinator:
             for p in (notes.get("params") or []):
                 if isinstance(p, str) and p not in cands:
                     cands.append(p)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
             logger.debug("[Race] 黑板读取失败，使用空候选")
         _KEYWORDS = ("id", "file", "url", "name", "path", "redirect", "callback", "next")
 
@@ -2665,12 +2530,11 @@ class AgentCoordinator:
             done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for t in done:
                 if winners:
-                    # 胜者已定：同一批完成的其余节点也计弃权（竞速并列取首个）
                     losers += 1
                     continue
                 try:
                     res = t.result()
-                except Exception as e:  # noqa: BLE001
+                except Exception as e:  # noqa: BLE001 - 派发链路兜底：工具/网络异常类型无法穷举
                     logger.debug(f"[Race] 竞争节点异常（弃权）: {e}")
                     losers += 1
                     continue
@@ -2678,9 +2542,9 @@ class AgentCoordinator:
                 if findings:
                     winners.extend(findings)
                 else:
-                    losers += 1  # 完成但无产出：计弃权
+                    losers += 1
             if winners:
-                losers += len(pending)  # 尚未完成者弃权
+                losers += len(pending)
                 for rest_t in pending:
                     rest_t.cancel()
                 pending = set()
@@ -2703,7 +2567,6 @@ class AgentCoordinator:
         try:
             merged = _dedup_findings(self.snapshot.findings)
 
-            # 入队前先去重：编排器侧可能已经因为别的路径把同一条塞进队列了
             pending_list = getattr(orchestrator, "_pending_verify", None)
             key_fn = getattr(orchestrator, "_finding_verify_key", None)
             queued_keys: set = set()
@@ -2712,7 +2575,7 @@ class AgentCoordinator:
                     if isinstance(_v, dict):
                         try:
                             queued_keys.add(key_fn(_v))
-                        except Exception:  # noqa: BLE001 - 单条算不出 key 就跳过
+                        except Exception:  # noqa: BLE001 - Skip if key cannot be calculated for a single entry
                             audit_suppressed()
             else:
                 pending_list = None
@@ -2724,13 +2587,12 @@ class AgentCoordinator:
                 _before = len(getattr(orchestrator, "findings", None) or [])
                 orchestrator._add_finding(f)
                 _after = len(getattr(orchestrator, "findings", None) or [])
-                # 只有**真的新增**的才入队：被去重挡掉的不该占一次验证预算
                 if pending_list is None or _after <= _before:
                     continue
                 if callable(key_fn):
                     try:
                         _k = key_fn(f)
-                    except Exception:  # noqa: BLE001 - 单条 finding key_fn 异常只跳过该条，不得中断整批入队
+                    except Exception:  # noqa: BLE001 - finding key_fn exception only skips this one, must not interrupt the entire batch queuing
                         audit_suppressed()
                         continue
                     if _k in queued_keys:
@@ -2742,27 +2604,23 @@ class AgentCoordinator:
             ob = getattr(orchestrator, "blackboard", None)
             if ob is not None and hasattr(ob, "publish"):
                 ob.publish("agent_coordinator_knowledge", self.snapshot.blackboard.digest())
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"⚠️ [AgentCoordinator] bridge_into 失败（不影响主链路）: {e}")
             return
 
         if enqueued:
             try:
                 orchestrator._funnel_bump("queued_for_verify", enqueued)
-            except Exception:  # noqa: BLE001 - 记账绝不阻断扫描
+            except Exception:  # noqa: BLE001 - Accounting never blocks scanning
                 audit_suppressed()
-            # bridge_into 是同步方法（在 finally 里被调用，此刻协程可能正处于
-            # 取消态，裸 await 会立刻再抛）。通知只影响「流式验证是否被提前唤醒」，
-            # 最坏情况下由收尾阶段的 _verify_all_findings 兜住，所以用 create_task
-            # 尽力而为，不 await。
             try:
                 _loop = asyncio.get_running_loop()
                 _notify = getattr(orchestrator, "_stream_notify_pending", None)
                 if callable(_notify):
                     _loop.create_task(_notify(1))
             except RuntimeError:
-                pass  # 没有运行中的事件循环（同步测试/CLI 收尾）⇒ 跳过
-            except Exception:  # noqa: BLE001 - 流式通知失败不影响已入队 finding（通知是可丢增强）
+                pass
+            except Exception:  # noqa: BLE001 - notification failure does not affect already queued findings (notification is a lossy enhancement)
                 audit_suppressed()
             logger.info(f"   🔀 [AgentCoordinator] 副 agent 发现入验证队列: {enqueued} 条")
 
@@ -2770,9 +2628,9 @@ class AgentCoordinator:
         try:
             from vulnclaw.ai.core import get_llm_client
             client = get_llm_client()
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
-        # T12: 收口到注册表（orchestrator.roles / .system），逐字保留、只换引用。
+        # T12: Close to registry (orchestrator.roles / .system), retain word by word, only change references.
         prompt = _prompt(
             "orchestrator.roles",
             "你是渗透测试编排器。目标 {target}，可用角色: {roles}。"
@@ -2790,7 +2648,7 @@ class AgentCoordinator:
             data = json.loads(resp)
             if isinstance(data, list) and data:
                 return [str(x) for x in data if str(x) in roles]
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
         return None
 

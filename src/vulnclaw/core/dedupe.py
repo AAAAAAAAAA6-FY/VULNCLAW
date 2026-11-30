@@ -17,11 +17,10 @@ import re
 from urllib.parse import urlparse
 from typing import Any, Dict, List, Tuple
 
-# severity 排序权重（越大越严重，合并时保留最强）
+# severity sorting weight (higher is more severe, retain the strongest during merging)
 _SEVERITY_RANK = {"critical": 6, "high": 5, "medium": 3, "low": 2, "info": 1, "": 0}
-# verdict 排序权重（confirm > likely > suspicious，保留更高判定）
+# verdict sorting weight (confirm > likely > suspicious, retain higher judgment)
 _VERDICT_RANK = {"confirm": 3, "likely": 2, "suspicious": 1, "": 0}
-# confidence 数值化（用于合并选优）
 _CONFIDENCE_NUM = {"high": 0.95, "medium": 0.7, "low": 0.35, "": 0.5,
     "高": 0.95, "中": 0.7, "低": 0.35,
     "high rule fallback": 0.7, "medium rule fallback": 0.5, "low rule fallback": 0.35,
@@ -66,9 +65,9 @@ def _conf_of(f: Dict[str, Any]) -> float:
             return 0.9
         if val >= 60:
             return 0.7
-        if val > 1:            # 0-100 尺度低值
+        if val > 1:
             return 0.35
-        if val >= 0.9:         # 0-1 尺度
+        if val >= 0.9:
             return 0.95
         if val >= 0.6:
             return 0.7
@@ -83,8 +82,7 @@ def _strength(f: Dict[str, Any]) -> Tuple[int, int, float]:
     return (sev, ver, _conf_of(f))
 
 
-# 场外证据/实锤字段——同指纹重复项合并时必须并入保留对象，避免证据链断裂
-# 与 sigma 多源证据计数失真（合并时逐键"覆盖"或"整体丢弃"都会丢证据）。
+# Field for off-site evidence/proof—must be merged with the retained object when merging with fingerprint duplicates,
 _EVIDENCE_KEYS = (
     "nuclei_result", "oob_evidence", "cross_tool_evidence",
     "sqlmap_extracted", "confirm_evidence", "exploit_payload", "reproduction_steps",
@@ -139,17 +137,15 @@ def deterministic_dedupe(findings: List[Dict[str, Any]]) -> Tuple[List[Dict[str,
             best_by_key[key] = dict(f)
             kept.append(best_by_key[key])
         elif _strength(f) > _strength(cur):
-            # 更强的后到者接管表征字段；先并入弱者已有证据，update 后再兜底补缺
             _merge_weak_evidence(f, cur)
             best_by_key[key].update(f)
             _merge_weak_evidence(best_by_key[key], cur)
         else:
-            # 同强度：表征保留先到者，但后到者的场外证据/实锤字段不可丢
+            # to avoid breaking the evidence chain
             _merge_weak_evidence(cur, f)
 
-    # 语义疑似组：同 host+path+type、不同指纹（param 或 method 不同）
     by_loc: Dict[str, List[Dict[str, Any]]] = {}
-    url = ""  # noqa: F841 - 赋值用于触发副作用或保留调试线索
+    url = ""  # noqa: F841 - strength: indicates the first to arrive, but the off-site evidence/proof field of the later arrival cannot be discarded
     for f in kept:
         purl = urlparse(str(f.get("url") or ""))
         loc = (purl.scheme + "://" + purl.netloc.lower() + purl.path.rstrip("/"),

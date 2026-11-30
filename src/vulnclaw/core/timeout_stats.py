@@ -21,10 +21,8 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-#: 低于此样本数不做删失感知估计（直接返回"跳过"）
 MIN_SAMPLES = 10
 
-#: 删失比例达到此值时，删失感知的点估计不可信（只给下界，不给点估计）
 HIGH_CENSOR_RATIO = 0.40
 
 
@@ -52,8 +50,8 @@ def censored_quantiles(observed: Sequence[float],
     obs = [float(x) for x in (observed or []) if x is not None and float(x) > 0]
     cen = [float(x) for x in (censored_at or []) if x is not None and float(x) > 0]
     n = len(obs) + len(cen)
-    # **原始删失比例**（在任何预处理之前算）—— 高删失可信度判据必须用它，
-    # 否则离群点处理（把极端观测值移入删失桶）会把自己的判据扭曲。
+    # **Original loss ratio** (calculated before any preprocessing) —— high loss credibility criteria must use it,
+    # otherwise outlier handling (moving extreme observation values into the loss bucket) will distort its criteria.
     _raw_censor_ratio = (len(cen) / n) if n else 0.0
     out: Dict[str, Any] = {
         "ok": False, "n": n, "n_observed": len(obs), "n_censored": len(cen),
@@ -65,10 +63,6 @@ def censored_quantiles(observed: Sequence[float],
             "样本不足（n=%d < %d），删失感知估计在稀疏样本上是噪声，刻意不计算"
             % (n, MIN_SAMPLES))
         return out
-    # 离群点处理：真实样本里存在「跑了 3.7 小时」的极端值（nuclei max=13,415,167ms），
-    # 它会把对数正态的 sigma 撑爆 ⇒ MLE 退化 ⇒ p90 估出上亿秒这种荒谬值。
-    # 办法：把**完全观测**样本里超出 p99.5 的极端尾部**按右删失处理**
-    #（它们的真实耗时未知，但确定 >= 该值）—— 语义上完全正确，不是丢弃数据。
     if obs:
         _s = sorted(obs)
         _cut = _s[min(len(_s) - 1, int(0.995 * (len(_s) - 1)))]
@@ -82,13 +76,11 @@ def censored_quantiles(observed: Sequence[float],
             out["n_observed"] = len(obs)
             out["n_censored"] = len(cen)
             out["censored_ratio"] = (len(cen) / (len(obs) + len(cen))) if (obs or cen) else 0.0
-    # 先给朴素分位数（对比用）
     naive_all = sorted(obs + cen)
     for p in probs:
         idx = int(p * (len(naive_all) - 1))
         out["naive"][str(p)] = naive_all[idx]
     # —— Tobit MLE ——
-    # 对数正态：ln T ~ N(mu, sigma^2)。删失样本的似然贡献是 P(Y >= T)。
     mu, sigma = _fit_lognormal_censored(obs, cen)
     if mu is None or sigma is None or sigma <= 0:
         out["skip_reason"] = "删失感知拟合失败（mu/sigma 不可解）"
@@ -99,11 +91,7 @@ def censored_quantiles(observed: Sequence[float],
         z = _norm_ppf(p)
         out["quantiles"][str(p)] = math.exp(mu + z * sigma)
     out["ok"] = True
-    # —— 可信度判据（2026-10-25 实测踩坑后加）——
-    # 当删失比例很高（>=40%）时，删失点只知道「至少 T」，
-    # 对数正态外推会把 p90 估成天文数字（nuclei 实测 cens_p90=1.4e6 秒 ≈ 16 天）。
-    # 这不是算法错，是**数据信息量不足**：真实耗时可能远大于阈值，也可能就略大于阈值。
-    # 此时给出数字是误导，正确做法是**标为低可信并把上界写清楚**。
+    # —— Credibility criteria (added after encountering a pitfall on October 25, 2026) ——
     out["raw_censored_ratio"] = _raw_censor_ratio
     if _raw_censor_ratio >= HIGH_CENSOR_RATIO:
         out["ok"] = False
@@ -113,7 +101,6 @@ def censored_quantiles(observed: Sequence[float],
             "对数正态外推不可靠（实测 nuclei 会估出上亿秒）。"
             "只能给出下界：真实 p90 >= 删失阈值。"
             % (_raw_censor_ratio * 100, HIGH_CENSOR_RATIO * 100))
-        # 下界仍是有用信息：p90 至少是删失阈值中位数
         if cen:
             _srt = sorted(cen)
             out["lower_bound_p90"] = _srt[min(len(_srt) - 1, int(0.9 * (len(_srt) - 1)))]
@@ -192,7 +179,6 @@ def _neg_log_lik(obs: List[float], cen: List[float], mu: float, sigma: float) ->
         total += 0.5 * z * z + math.log(sigma)
     for t in cen:
         z = (math.log(t) - mu) / sigma
-        # log(1 - Phi(z))，用 log of survival function，避免 1-Phi 精度塌陷
         total -= _log_sf(z)
     return total
 
@@ -200,6 +186,5 @@ def _neg_log_lik(obs: List[float], cen: List[float], mu: float, sigma: float) ->
 def _log_sf(z: float) -> float:
     """log(1 - Phi(z))，大 z 时不塌陷。"""
     if z < -6.0:
-        # 尾部：1-Phi(z) ≈ Phi(-z)
         return math.log(max(1e-300, _norm_cdf(-z)))
     return math.log(max(1e-300, 1.0 - _norm_cdf(z)))

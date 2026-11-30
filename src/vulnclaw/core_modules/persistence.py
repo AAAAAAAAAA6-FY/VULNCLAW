@@ -4,7 +4,6 @@
 # This file is part of VULNCLAW / pentest_platform.
 # Licensed under GNU Affero General Public License v3.0 or later.
 
-# core_modules/persistence.py（R3 迁移自 core/persistence.py）
 """
 数据持久化模块 - 精简版
 修复：Windows 检查点写入失败（增加重试次数 + 指数退避）
@@ -28,11 +27,7 @@ MAX_SAVE_RETRIES = 5
 SAVE_RETRY_BASE_DELAY = 1
 
 # ============================================================
-# 瓶颈5（持久化反压）默认参数：
-#   BATCH_MAX_ITEMS    = 64     ：满 64 次"标记脏"立刻触发刷盘
-#   BATCH_MAX_WAIT_MS  = 200    ：最多攒 200ms 后也必须刷（哪怕不足 64 次）
-# 这组值在"瓶颈3开到10并发 × 每请求 1 次 mark_url_done / set_progress"下，
-# 理论上能把磁盘 fsync 频次从 ~100/s 降到 ≤ 5/s。
+# BATCH_MAX_WAIT_MS = 200 : Must flush after 200ms max (even if less than 64 times)
 # ============================================================
 BATCH_MAX_ITEMS: int = 64
 BATCH_MAX_WAIT_SECONDS: float = 0.2
@@ -47,7 +42,6 @@ def _run_io_save_sync(
     - 避免 json.dump + open + fssync 阻塞事件循环（Windows 下 fsync 尤其慢）。
     """
     tmp_file = target_file.with_suffix('.tmp')
-    # 同步版简单重试（无 asyncio.sleep 指数退避）
     last_exc = None
     for attempt in range(MAX_SAVE_RETRIES):
         try:
@@ -58,7 +52,6 @@ def _run_io_save_sync(
             try:
                 tmp_file.replace(target_file)
             except (PermissionError, OSError):
-                # 降级：直接写原文件
                 with open(target_file, 'w', encoding='utf-8') as f:
                     with open(tmp_file, 'r', encoding='utf-8') as src:
                         f.write(src.read())
@@ -67,20 +60,19 @@ def _run_io_save_sync(
                 if tmp_file.exists():
                     try:
                         tmp_file.unlink()
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                         audit_suppressed()
-            return  # 成功
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            return
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             last_exc = e
             if attempt < MAX_SAVE_RETRIES - 1:
                 delay = SAVE_RETRY_BASE_DELAY * (2 ** attempt)
-                # 同步 sleep 在 worker 线程里没关系
                 time.sleep(delay)
-    # 所有重试失败：清理临时文件 + 抛异常（to_thread 会变成 Future 的异常）
+    # All retry failures: clean up temporary files + throw exception (to_thread will become Future's exception)
     if tmp_file.exists():
         try:
             tmp_file.unlink()
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             audit_suppressed()
     if last_exc is not None:
         raise last_exc  # type: ignore[misc]
@@ -99,45 +91,21 @@ class ScanState:
         self._state: Dict[str, Any] = {}
         self._loaded = False
         self._dirty = False
-        # 写盘锁：保护"真正发起一次落盘"这段临界区，避免并发发起多个写盘任务
-        # 但"脏标记 + 计数器"不被这个锁保护 — 它们走独立的 self._state_lock
         self._flush_lock = asyncio.Lock()
-        # 状态/脏计数/定时器 轻量锁：保护 self._state 更新 & 自增
         self._state_lock = asyncio.Lock()
-        # 文件级写锁：保护"一次落盘事务"（写 tmp → fsync → 原子 replace）。
-        # 2026-10-12 修：save_checkpoint(:282) 的 :299 `async with self._write_lock:`
-        # 一直在用它，但本 __init__ 从未定义 ⇒ AttributeError。
-        #   * 机制（实测缩进）：`async with self._write_lock:` 缩进 8、其体内 `try:` 缩进 12
-        #     ⇒ 属性在**求值 async with 目标时**就抛，`try` 根本没进入，异常**直抛调用方**，
-        #       不是被 :335/:367 吞掉（那两处 except 在 async with 之外，够不着）。
-        #      —— 初版注释写"被吞掉"是错的，已订正。
-        #   * 影响：A4.6 断点续扫的 JSON 版路径从未真正生效。但**功能本身没丢**：
         #     save_checkpoint / load_latest_checkpoint / has_pending_tasks /
-        #     get_pending_urls / get_pending_stages 在 src 内除自身定义外零调用方，
-        #     断点续扫实际由 SqliteCheckpointStore(core_modules/sqlite_persistence.py:45,
-        #     唯一实例化 ai/v100/orchestrator.py:258-261) 承载，其 docstring 明写
-        #     "替代原 JSON 版 ScanState"。故严重度是 P2（隐形），不是 P0。
-        #   * 之所以值得修：无调用方 + 无测试 = 双重隐形，任谁第一次调它都会炸。
-        # 实测证据：_runtime_cache/verify/persist/ckpt_probe.py
         #   AttributeError: 'ScanState' object has no attribute '_write_lock'.
         #   Did you mean: '_state_lock'?
-        # 与 _flush_lock 的区别：_flush_lock 管"要不要发起落盘"，_write_lock 管
-        # "落盘事务本身"（tmp/replace 需要独占，否则并发会互相覆盖 tmp 文件）。
+        # Difference from _flush_lock: _flush_lock manages 'whether to initiate disk writing', _write_lock manages
+        # "Disk transaction itself" (tmp/replace needs exclusive access, otherwise concurrent writes will overwrite each other's tmp files).
         self._write_lock = asyncio.Lock()
         self._dirty_count = 0
         self._last_flush_ts = 0.0
         self._flush_timer_task: Optional[asyncio.Task] = None
 
     # ============================================================
-    # 瓶颈5 攒批异步写盘：
-    #   对外 API update / set_progress / mark_url_done / clear / save(force=True)
-    #   在内部只做两件事：① 更新内存态 ② _schedule_flush(force=...) 调度。
     #
-    #   _schedule_flush 决策：
-    #     - force=True            → 立刻同步发起 _do_flush 并 await
-    #     - dirty_count >= 64     → 立刻触发一次
-    #     - 距离上次 flush >200ms → 已经到期；立刻触发
-    #     - 否则：如果尚未启动 timer，则 create_task(async sleep 200ms 后触发一次)
+    # - Otherwise: If the timer hasn't started yet, create a task to sleep for 200ms and trigger once later)
     # ============================================================
 
     def load(self) -> bool:
@@ -159,17 +127,15 @@ class ScanState:
                 backup = self.state_file.with_suffix('.json.bak')
                 self.state_file.rename(backup)
                 logger.info(f"📂 已备份损坏的状态文件到: {backup}")
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 audit_suppressed()
             return False
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.warning(f"⚠️ 加载状态失败: {e}，将从头开始")
             return False
 
     async def _do_flush(self) -> None:
         """真正执行一次落盘（单写者语义）。"""
-        # 取快照：在 state_lock 内把 _state 深拷贝/浅拷贝出来，立刻释放锁，
-        # 避免 JSON 序列化期间阻塞其他协程的 update。
         async with self._state_lock:
             if not self._dirty:
                 return
@@ -177,16 +143,14 @@ class ScanState:
             self._dirty = False
             self._dirty_count = 0
 
-        # flush_lock 保证"并发调度多份 flush"时，真正写盘也是严格串行的
         async with self._flush_lock:
             try:
-                # 把同步 fsync 丢进线程池，不阻塞事件循环
                 await asyncio.to_thread(_run_io_save_sync, snapshot, self.state_file)
                 async with self._state_lock:
                     self._last_flush_ts = time.time()
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 logger.error(f"❌ ScanState 异步攒批保存失败: {e}")
-                # 写盘失败时恢复 dirty=True & dirty_count，避免下次永不重试
+                # On write failure, restore dirty=True & dirty_count to avoid never retrying next time
                 async with self._state_lock:
                     self._dirty = True
                     self._dirty_count = max(self._dirty_count, 1)
@@ -208,20 +172,16 @@ class ScanState:
     async def _schedule_flush(self, force: bool) -> None:
         """根据攒批策略决定"立刻 flush / 启动 timer / 什么都不做"。"""
         async with self._state_lock:
-            # 只有在 force=True 的情况下，非 dirty 才会跳过；
-            # 其他路径非 dirty 直接跳过。
             if not self._dirty:
                 self._cancel_pending_timer()
                 return
 
             now = time.time()
             if force or self._dirty_count >= BATCH_MAX_ITEMS or (now - self._last_flush_ts) >= BATCH_MAX_WAIT_SECONDS:
-                # 立刻触发：取消 timer 并立即 do_flush
                 self._cancel_pending_timer()
                 need_immediate = True
             else:
                 need_immediate = False
-                # 启动或复用一个 timer：精确在 (200ms - 已等待时间) 后触发
                 wait_for = max(0.0, BATCH_MAX_WAIT_SECONDS - (now - self._last_flush_ts))
                 if self._flush_timer_task is None or self._flush_timer_task.done():
                     self._flush_timer_task = asyncio.create_task(self._run_flush_after(wait_for))
@@ -234,8 +194,7 @@ class ScanState:
         await self._schedule_flush(force=True)
 
     # ============================================================
-    # 兼容 API：旧 API 是 async def save()，继续保留为"强制攒批+落盘"别名，
-    # 这样原调用方 save_checkpoint / 扫描结束的 flush 逻辑不变。
+    # Compatibility with API: The old API is async def save(), keep it as an alias for "force batching + disk write"
     # ============================================================
     async def save(self) -> None:
         await self._schedule_flush(force=True)
@@ -280,11 +239,10 @@ class ScanState:
             self._state.clear()
             self._dirty = True
             self._dirty_count += 1
-        # 删除旧文件可同步执行（只跑一次）
         if self.state_file.exists():
             try:
                 self.state_file.unlink()
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 audit_suppressed()
         logger.info("🧹 已清除扫描状态")
         await self._schedule_flush(force=True)
@@ -308,16 +266,13 @@ class ScanState:
 
         async with self._write_lock:
             try:
-                # 写入检查点文件
                 with open(tmp_file, 'w', encoding='utf-8') as f:
                     json.dump(checkpoint, f, indent=2, default=str)
                     f.flush()
                     os.fsync(f.fileno())
-                # 尝试原子替换
                 try:
                     tmp_file.replace(ckpt_file)
                 except (PermissionError, OSError):
-                    # 降级：直接写入
                     with open(ckpt_file, 'w', encoding='utf-8') as f:
                         f.write(open(tmp_file, 'r', encoding='utf-8').read())
                         f.flush()
@@ -325,7 +280,6 @@ class ScanState:
                     if tmp_file.exists():
                         tmp_file.unlink()
 
-                # 写入最新检查点
                 with open(latest_tmp, 'w', encoding='utf-8') as f:
                     json.dump(checkpoint, f, indent=2, default=str)
                     f.flush()
@@ -342,13 +296,13 @@ class ScanState:
 
                 self._cleanup_old_checkpoints()
                 logger.info(f"💾 检查点已保存: {ckpt_file}")
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 logger.error(f"❌ 保存检查点失败: {e}")
                 for tmp in [tmp_file, latest_tmp]:
                     if tmp.exists():
                         try:
                             tmp.unlink()
-                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                             audit_suppressed()
 
     def load_latest_checkpoint(self) -> Dict:
@@ -374,7 +328,7 @@ class ScanState:
         except json.JSONDecodeError:
             logger.warning("⚠️ 检查点文件损坏，将重新扫描")
             return {}
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"⚠️ 加载检查点失败: {e}")
             return {}
 
@@ -392,7 +346,7 @@ class ScanState:
             if now - f.stat().st_mtime > CHECKPOINT_EXPIRE_DAYS * 86400:
                 try:
                     f.unlink()
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     audit_suppressed()
         remaining = sorted(
             checkpoint_dir.glob("checkpoint_*.json"),
@@ -403,7 +357,7 @@ class ScanState:
             for f in remaining[MAX_CHECKPOINTS:]:
                 try:
                     f.unlink()
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     audit_suppressed()
 
     def has_pending_tasks(self) -> bool:
@@ -420,7 +374,6 @@ class ScanState:
         data = self.load_latest_checkpoint()
         return data.get('pending_stages', [])
 
-    # ===== A4.6 断点续扫 =====
     def resume(self) -> tuple:
         """返回 (should_resume, checkpoint)。
 
@@ -450,28 +403,11 @@ class IncrementalSaver:
         self._loaded = False
         self._state_lock = asyncio.Lock()
         self._flush_lock = asyncio.Lock()
-        # 文件级写锁：保护 clear(:585) 的"删索引文件"事务。2026-10-12 修——与 ScanState 同型缺陷：
-        # clear 的 `async with self._write_lock:`(:585) 一直用它，本 __init__ 从未定义。
-        #   * 机制同 ScanState：`try:` 缩进 12、嵌在 `async with`(缩进 8) 体内
-        #     ⇒ 属性求值时就抛，try 没进 ⇒ 异常**直抛调用方**，不是被 :586-587 的
-        #     audit_suppressed() 吞掉。初版注释写"被吞掉"是错的，已订正。
-        #   * 影响：clear() 一调就炸 ⇒ incremental_index.json 永不删除。
-        #     但本类其余路径是活的（core_modules/asset_profile.py:45 `_SAVER = IncrementalSaver()`，
-        #     消费口 asset_profile.py:154-158/161-162，全仓调用方 3 处：
-        #     scan_main.py:1087-1089 / ai/v100/orchestrator.py:1751-1754 /
-        #     ai/v100/phases/phases_taskgen.py:1001-1005），而 clear() 本身**零调用方**
-        #     ⇒ 这处修复是**预防性**的，不是救火。
-        # 实测证据：_runtime_cache/verify/persist/ckpt_probe.py
+        #     scan_main.py:1087-1089 / ai/orchestration/orchestrator.py:1751-1754 /
         #   AttributeError: 'IncrementalSaver' object has no attribute '_write_lock'.
         #
-        # ⚠️ 已知未修的竞态（2026-10-12 对抗性复核实测，因 clear() 零调用方故当前不可达）：
-        #   真正写盘的 `_run_io_save_sync` 在 `_do_flush`(:504) 里**只用 _flush_lock**，
-        #   与 clear() 用的 _write_lock **不是同一把锁** ⇒ 两者互不串行。
-        #   实测：clear() 返回后文件确实被删，但一个并发 flush 随后把旧内容写了回去，
-        #   **全程无任何日志**（"静默覆盖必须可见"的反例）。
-        #   注：HEAD 上连 clear() 都抛 AttributeError（响亮地坏），所以这个竞态是
-        #   **补上 _write_lock 之后才具备跑起来的前提、从而新暴露的**，不是本次修复引入的。
-        #   真要修：让落盘也受 _write_lock 保护（或让两处复用同一把锁），并补 logger.warning。
+        # **No logs throughout** (counterexample to "Silent overwrite must be visible").
+        # **_write_lock must be added before it can run, thus the newly exposed issue**, not introduced by this fix.
         self._write_lock = asyncio.Lock()
         self._dirty = False
         self._dirty_count = 0
@@ -485,11 +421,10 @@ class IncrementalSaver:
             try:
                 with open(self.index_file, 'r', encoding='utf-8') as f:
                     self._index = json.load(f)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 self._index = {}
         self._loaded = True
 
-    # ===== 攒批调度：和 ScanState 策略一致 =====
     def _cancel_pending_timer(self) -> None:
         t = self._flush_timer_task
         if t is not None and not t.done():
@@ -516,7 +451,7 @@ class IncrementalSaver:
                 await asyncio.to_thread(_run_io_save_sync, snapshot, self.index_file)
                 async with self._state_lock:
                     self._last_flush_ts = time.time()
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.error(f"❌ 保存增量索引失败: {e}")
                 async with self._state_lock:
                     self._dirty = True
@@ -580,7 +515,6 @@ class IncrementalSaver:
         self._load_index()
         return self._index.copy()
 
-    # ===== A3.2 目标画像持久化 =====
     async def save_target_profile(self, target: str, profile: Dict) -> None:
         """持久化目标画像（指纹/资产/上次结论），复用 save_partial 增量合并。"""
         key = f"target_profile::{target}"
@@ -600,7 +534,7 @@ class IncrementalSaver:
             if self.index_file.exists():
                 try:
                     self.index_file.unlink()
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     audit_suppressed()
 
 
@@ -622,7 +556,7 @@ class CorrelationEngine:
         return safe
 
     async def save_scan(self, target: str, vulns: List[Dict], metadata: Dict = None) -> None:
-        # 完全禁用历史记录保存
+        # Disable history record saving completely
         logger.debug("ℹ️ 历史记录保存已禁用（CorrelationEngine.save_scan 被跳过）")
         return
 
@@ -633,7 +567,7 @@ class CorrelationEngine:
                 with open(filepath, 'r', encoding='utf-8') as f:
                     data = json.load(f)
                     scans.append(data)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 audit_suppressed()
         return scans
 
@@ -650,7 +584,7 @@ class CorrelationEngine:
                 if vuln_url:
                     try:
                         historical_patterns.add(vuln_url.split('/')[2] if '://' in vuln_url else '')
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                         audit_suppressed()
         for vuln in current_vulns:
             vuln_type = vuln.get('type', '')

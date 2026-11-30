@@ -27,7 +27,6 @@ from typing import Dict, List, Optional, Set
 from urllib.parse import parse_qs, urldefrag, urlencode, urlparse
 
 
-# 无 emoji 约束（B heap 规则同源，保持全局一致）
 _RESTFUL_ID_RE = re.compile(r"\b(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{16,}|[0-9]{1,})\b", re.I)
 
 
@@ -44,7 +43,7 @@ def normalize_url(url: str, default_scheme: str = "http") -> str:
     url, _ = urldefrag(url)
     parsed = urlparse(url)
     path = parsed.path or "/"
-    # 键序稳定：按参数名排序后重编码（值保留）
+    # Key order stable: Re-encode after sorting by parameter name (values retained).
     params = parse_qs(parsed.query, keep_blank_values=True)
     if params:
         query = urlencode(
@@ -94,7 +93,6 @@ def path_template(url: str) -> str:
     normalized = normalize_url(url)
     parsed = urlparse(normalized)
     path = parsed.path or "/"
-    # 模板带 scheme://host：不同站点各自聚类，不与纯 path 混淆
     return f"{parsed.scheme}://{parsed.netloc}{_RESTFUL_ID_RE.sub(chr(123)+chr(105)+chr(100)+chr(125), path)}"
 
 
@@ -163,9 +161,9 @@ class RequestRecord:
     url: str
     method: str = "GET"
     params: Dict[str, str] = field(default_factory=dict)
-    auth_state: str = ""  # 登录态标识（如会话标签/cookie 摘要），空=未认证
+    auth_state: str = ""
     source: str = ""  # browser | render | passive
-    raw: Dict = field(default_factory=dict)  # 原始报文摘要（保留原始头/体）
+    raw: Dict = field(default_factory=dict)  # Original message digest (header/body preserved).
     ts: float = field(default_factory=time.time)
     dedup_key: str = ""
     path: str = ""
@@ -227,7 +225,6 @@ class RequestFeed:
         self._added += 1
         return True
 
-    # ---- 查询 / 统计 ----
     def records(self, source: Optional[str] = None) -> List[RequestRecord]:
         if not source:
             return list(self._records)

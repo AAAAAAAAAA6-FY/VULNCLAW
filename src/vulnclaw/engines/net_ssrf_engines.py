@@ -140,6 +140,14 @@ class SSRFEngine(BaseEngine):
     name = "ssrf"
     description = "SSRF 服务端请求伪造检测引擎"
 
+    #: 模式C（只追加不替代）：`oob-param-based-interaction` 与引擎的 OOB 盲打是**同类事实**
+    #: （参数注入回调 URL ⇒ 看 interactsh 回连），但它是 info 档、collaborator-everywhere 泛 OOB，
+    #: 引擎判据更窄更实（云元数据键/内网特征/端口差分）。所以模板命中只做**背书**，
+    #: 没命中**不能**否定引擎结论（模板只有一条泛 OOB 通道，引擎还有带内/云元数据/端口差分）。
+    NUCLEI_TEMPLATE_IDS = ("oob-param-based-interaction",)
+    #: 生产点：recon 的 TLS 索引线（ssl + 两个文件粒度模板一起跑）
+    NUCLEI_REQUIRED_SLICES = ("http/vulnerabilities/generic",)
+
 # History: The original max_payloads=20 would truncate the protocol/transform/port segment as a whole, causing real scanning
 #
 # （SSH/MySQL/PostgreSQL/Redis/MongoDB/ES/Kafka/Zookeeper/Memcached）
@@ -1123,8 +1131,36 @@ class SSRFEngine(BaseEngine):
             except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug("suppressed exception (engine audit)")
 
-        return findings
+        return self._apply_tool_backing_ssrf(findings, url)
 
+    def _apply_tool_backing_ssrf(self, findings: List[Dict], url: str) -> List[Dict]:
+        """给 OOB 类 SSRF finding 附上工具出处（不改档位、不新增条目）。
+
+        tool_upgrades 按 target（url 的 origin）查索引；绝不能传 None——
+        origin_key(None) 会落到同一个桶，反而污染其它目标的查询。
+        """
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                url,
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix="Nuclei", source="nuclei",
+            )
+        except Exception as _tb:  # noqa: BLE001 - 背书失败不得影响引擎结论
+            self.log_debug(f"SSRF 工具背书查询失败（忽略）: {_tb}")
+            return findings
+        if not _hits:
+            return findings
+        _hit = _hits[0]
+        for row in findings:
+            t = str(row.get("type") or "")
+            # 只背书 OOB/交互确认类（模板测的就是"参数外带回连"这一件事）
+            if "OOB" in t or "外带" in t or "回连" in t:
+                row.setdefault("judged_by", str(_hit.get("judged_by") or "tool:nuclei"))
+                row.setdefault("template_id", "oob-param-based-interaction")
+                row.setdefault("tool_severity", str(_hit.get("severity") or ""))
+        return findings
 
     _DEFAULT_INTERNAL_PORTS = (22, 80, 443, 3306, 5432, 6379, 27017, 9200, 9092, 2181, 11211)
 

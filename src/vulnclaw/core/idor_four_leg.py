@@ -115,22 +115,17 @@ __all__ = [
 
 
 # ============================================================
-# 1) 四条腿的稳定标识
 # ============================================================
 
-#: ① 匿名可读到资源 id 集合 R_anon（匿名身份读到了私有标记 ⇒ 确证匿名可读）
 LEG_ANON_READ = "anon_read"
 
-#: ② 低权身份写 R_anon 中的 id 被拒（同一请求换低权 token ⇒ 未被采纳）
 LEG_LOW_WRITE_OWN = "low_write_own"
 
-#: ③ 高权身份写同一 id 成功（同一请求换高权 token ⇒ 被采纳）
 LEG_HIGH_WRITE_OWN = "high_write_own"
 
-#: ④ 低权身份写「高权拥有的资源」也被拒（与 ② 同族行为一致对照）
 LEG_LOW_WRITE_HIGH = "low_write_high"
 
-#: 四条腿的规范顺序（报告与缺腿提示都按此序）
+#: Four-legged specification order (report and missing limb prompts follow this order)
 REQUIRED_LEGS: Tuple[str, ...] = (
     LEG_ANON_READ,
     LEG_LOW_WRITE_OWN,
@@ -138,7 +133,6 @@ REQUIRED_LEGS: Tuple[str, ...] = (
     LEG_LOW_WRITE_HIGH,
 )
 
-#: 各腿的人类可读语义（证据与缺腿提示用）
 LEG_SEMANTICS: Dict[str, str] = {
     LEG_ANON_READ: "匿名可读到含私有标记的资源 id",
     LEG_LOW_WRITE_OWN: "低权身份写该 id 被拒",
@@ -146,12 +140,10 @@ LEG_SEMANTICS: Dict[str, str] = {
     LEG_LOW_WRITE_HIGH: "低权身份写高权拥有的资源也被拒",
 }
 
-#: 缺腿时的处置：只记候选，不进 finding 列表
 CANDIDATE_ONLY = "candidate_only"
 
 
 # ============================================================
-# 2) 观测数据层（执行层喂进来的东西）
 # ============================================================
 
 @dataclass
@@ -253,7 +245,6 @@ class Verdict:
 
 
 # ============================================================
-# 3) 工具函数（复用既有积木，不造第二套）
 # ============================================================
 
 def private_markers_of(body: Optional[str]) -> Dict[str, str]:
@@ -274,7 +265,6 @@ def private_markers_of(body: Optional[str]) -> Dict[str, str]:
 
     def _try() -> Optional[Dict[str, str]]:
         try:
-            # 预热：先让 engines 包完成初始化（打断 diff_oracle↔engines 循环）
             try:
                 import vulnclaw.engines.auth_engines  # noqa: F401
             except Exception:  # noqa: BLE001
@@ -283,8 +273,7 @@ def private_markers_of(body: Optional[str]) -> Dict[str, str]:
                 except Exception:  # noqa: BLE001
                     pass
             from vulnclaw.core.biz_oracle.diff_oracle import _private_markers
-        except Exception:  # noqa: BLE001 - 标记表不可用时降级为「无标记」，绝不猜
-            # 清掉半初始化的模块，避免污染后续 import
+        except Exception:  # # noqa: BLE001 - Downgrade to 'unmarked' when the marking table is unavailable, never guess
             for mod_name in ("vulnclaw.core.biz_oracle.diff_oracle",
                              "vulnclaw.engines.biz_oracle_engines"):
                 _sys.modules.pop(mod_name, None)
@@ -296,7 +285,7 @@ def private_markers_of(body: Optional[str]) -> Dict[str, str]:
 
     out = _try()
     if out is None:
-        # 第一次导入可能因部分初始化失败；清缓存后重试一次
+        # First import may fail due to partial initialization; retry once after clearing cache
         out = _try()
     return out or {}
 
@@ -349,12 +338,12 @@ def _leg_accepted(leg: LegObservation) -> Optional[bool]:
     )
     try:
         base = _accepted(probe_leg)
-    except Exception:  # noqa: BLE001 - 判定绝不冒泡
+    except Exception:  # # noqa: BLE001 - Do not bubble up the judgment
         base = None
     echoed = _leg_echoes(leg)
     if echoed:
         if _reject_wording(leg.body):
-            return None       # 回显 + 拒绝措辞 = 语义冲突，判不了
+            return None
         return True
     if base is None:
         return None
@@ -391,7 +380,6 @@ def _observed_markers(leg: LegObservation) -> Dict[str, str]:
 
 
 # ============================================================
-# 4) 判定核心（纯函数）
 # ============================================================
 
 def _summarize_leg(leg: LegObservation) -> Dict[str, Any]:
@@ -450,7 +438,6 @@ def _leg_satisfied(leg: Optional[LegObservation], *, want: str) -> Tuple[bool, s
             return False, "写未被拒绝：服务端采纳了该次写入（status=%d）" % status
         if accepted is False:
             return True, "写被拒（status=%d，未被采纳）" % status
-        # accepted is None ⇒ 判不了
         if _reject_wording(leg.body):
             return True, "写被拒（响应含拒绝措辞，status=%d）" % status
         return False, "写腿无成功语义字段，判不了是否被拒（status=%d）" % status
@@ -496,7 +483,6 @@ def evaluate_four_legs(legs: Sequence[LegObservation]) -> Verdict:
     reasons: List[str] = []
     summary: Dict[str, Any] = {}
 
-    # ---- 逐腿判定 ----
     lg_anon = _pick(legs, LEG_ANON_READ)
     lg_low_own = _pick(legs, LEG_LOW_WRITE_OWN)
     lg_high_own = _pick(legs, LEG_HIGH_WRITE_OWN)
@@ -520,7 +506,7 @@ def evaluate_four_legs(legs: Sequence[LegObservation]) -> Verdict:
             missing.append(name)
             reasons.append("[%s] %s" % (name, why))
 
-    # ---- 归属可判定性（第 ④ 条的前提）----
+    # Gate: Determinability of attribution (premise of the ④th clause)
     owners = {str(lg.resource_owner or "") for lg in (lg_low_high,) if lg is not None}
     owner_declared = bool(owners and next(iter(owners)))
     if lg_low_high is not None and not owner_declared:
@@ -528,10 +514,7 @@ def evaluate_four_legs(legs: Sequence[LegObservation]) -> Verdict:
         reasons.append("[%s] 资源归属不可判定（resource_owner 为空）："
                        "无法证明低权写的是高权拥有的资源" % LEG_LOW_WRITE_HIGH)
 
-    # ---- 同族一致性：② 与 ④ 必须是**同一个低权身份**（同族 = 同请求者，不同归属资源）----
-    # 设计文档 :179 的「同族行为一致对照」：同一个低权身份，写低权可见的资源被拒、
-    # 写高权拥有的资源**也**被拒 ⇒ 判别的是**归属**，不是身份等级。
-    # 若②/④ 用了不同身份 ⇒ 不是同族对照；若是匿名身份 ⇒ 那是另一条腿的语义。
+    # Gate: Consistency within the same group: ② and ④ must be the same low-weight identity
     if lg_low_own is not None and lg_low_high is not None:
         kind_own = str(lg_low_own.identity_kind or "")
         kind_high = str(lg_low_high.identity_kind or "")
@@ -545,7 +528,7 @@ def evaluate_four_legs(legs: Sequence[LegObservation]) -> Verdict:
                 missing.append(LEG_LOW_WRITE_HIGH)
             reasons.append("[family] 第④条的身份类别是 %s：必须是低权身份" % kind_own)
 
-    # ---- 被拒的目标不得是请求者自己的资源（否则是别的缺陷，不是归属越界）----
+    # Gate: The rejected target must not be the requester's own resource (otherwise it's another defect, not attribution boundary violation)
     for nm, lg in ((LEG_LOW_WRITE_OWN, lg_low_own), (LEG_LOW_WRITE_HIGH, lg_low_high)):
         if lg is None:
             continue
@@ -557,8 +540,8 @@ def evaluate_four_legs(legs: Sequence[LegObservation]) -> Verdict:
             reasons.append("[ownership] 第%s条被拒的资源归属于请求者自己（%s）："
                            "拒绝原因不是归属越界" % (nm, owner))
 
-    # ---- 资源一致性：②③ 必须作用于**同一**资源；④ 必须作用于**另一个**资源 ----
-    # ② 与 ③ 是「同一 id 的两个身份写入」⇒ 必须同资源，否则无法做归属对照。
+    # Gate: Resource consistency: ②③ must act on the same resource; ④ must act on another resource
+    # ② and ③ are "two identities with the same id write" => must be the same resource, otherwise attribution comparison is impossible.
     if lg_low_own is not None and lg_high_own is not None:
         id_own = str(lg_low_own.resource_id or "")
         id_high = str(lg_high_own.resource_id or "")
@@ -568,7 +551,7 @@ def evaluate_four_legs(legs: Sequence[LegObservation]) -> Verdict:
                     missing.append(nm)
             reasons.append("[consistency] 第②/③条作用于不同资源 id（%s vs %s）："
                            "无法做同资源对照" % (id_own, id_high))
-    # ④ 必须是**另一个**资源（归属已知的、高权拥有的那个），否则它是②的重放。
+    # ④ must be another resource (the one known for attribution and high ownership), otherwise it's a replay of ②.
     if lg_low_own is not None and lg_low_high is not None:
         id_own = str(lg_low_own.resource_id or "")
         id_high = str(lg_low_high.resource_id or "")
@@ -578,7 +561,6 @@ def evaluate_four_legs(legs: Sequence[LegObservation]) -> Verdict:
             reasons.append("[consistency] 第④条与第②条作用于同一资源 id（%s）："
                            "第④条必须是「另一个归属已知的资源」，否则无对照意义" % id_own)
 
-    # ---- 证据三元组：资源归属 / 请求身份 / 结果变化 ----
     triple = _build_evidence_triple(lg_anon, lg_low_own, lg_high_own, lg_low_high)
 
     reportable = (not missing) and _triple_complete(triple)
@@ -630,15 +612,9 @@ def _build_evidence_triple(
     """
     owner = ""
     owner_source = ""
-    # 优先取第④条的资源归属 —— 那是「高权拥有的资源」，是整套证明的归属基准。
-    # 第④条**在场但归属为空** ⇒ 归属不可判定 ⇒ 三元组不完整（不得用别的腿的归属
-    # 顶替，那会把「归属未知」粉饰成「归属已知」）。
+    # The ④th clause being present but with empty attribution => attribution is undeterminable => the triplet is incomplete
     #
-    # ⚠️ 2026-10-25 lead 修正：原实现在这里有一条「④ 归属为空 ⇒ 从 ②/③/① 借一个」
-    # 的兜底，**与上面这段注释自相矛盾** —— 注释说"不得顶替"，代码却顶替了，
-    # 导致「归属未知」被粉饰成「归属已知」而 reportable 仍为 True。
-    # 归属是这套证明的**核心判据**（判别的是归属，不是身份等级），
-    # 借来的归属证明不了任何东西 ⇒ 这里只认第④条的归属。
+    # Must not use the attribution of another leg as a fallback - it contradicts the above comment stating "must not substitute"
     if lg_low_high is not None:
         owner = str(lg_low_high.resource_owner or "")
         owner_source = str(lg_low_high.owner_source or "")

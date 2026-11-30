@@ -5,7 +5,6 @@
 # Licensed under GNU Affero General Public License v3.0 or later.
 
 # ============================================================
-# 合并自: modules/idor_scanner.py
 # ============================================================
 
 # modules/idor_scanner.py
@@ -80,7 +79,7 @@ class IDORScanner:
 
     def _check_hashids(self) -> bool:
         try:
-            import hashids  # noqa: F401  (可用性探测)
+            import hashids  # noqa: F401 - Availability probe
             return True
         except ImportError:
             return False
@@ -166,7 +165,7 @@ class IDORScanner:
                 mutations.append("999999")
                 mutations.append("0")
                 mutations.append("-1")
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
                 audit_suppressed()
 
         elif re.match(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$', original_id, re.I):
@@ -185,7 +184,6 @@ class IDORScanner:
                 mutations.append(original_id[:len(original_id) // 2])
                 mutations.append(original_id[len(original_id) // 2:])
             try:
-                # 修复：使用 url-safe base64 解码
                 url_safe = original_id.replace('-', '+').replace('_', '/')
                 padding = 4 - (len(url_safe) % 4)
                 if padding != 4:
@@ -195,7 +193,7 @@ class IDORScanner:
                     new_encoded = base64.urlsafe_b64encode(decoded).decode().rstrip('=')
                     if new_encoded != original_id:
                         mutations.append(new_encoded)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
                 audit_suppressed()
 
         elif re.match(r'^[0-9a-f]{32,64}$', original_id, re.I):
@@ -226,9 +224,9 @@ class IDORScanner:
                                 if new_id and new_id != original_id:
                                     mutations.append(new_id)
                             break
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
                         continue
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
                 audit_suppressed()
 
         mutations.append('null')
@@ -248,17 +246,14 @@ class IDORScanner:
         return mutations[:15]
 
     # ============================================================
-    # 结构化 JSON Diff（修复：增加循环引用检测）
     # ============================================================
     def _compute_structured_diff(self, responses: Dict[str, Tuple[int, str, Dict]]) -> Tuple[float, bool]:
         if len(responses) < 2:
             return 0.0, False
 
-        # 2026-10-12 修复：与 engines/auth_idor_engines.py:_compute_diff_score 同款。
-        # status == 0 是「无响应」哨兵（SessionManager 请求失败时的返回值），不是目标的
-        # 真实状态码。旧实现把它当真实 404 计入 status_score 与长度/内容差异，实测一个失败
-        # 角色 + 一个正常 200 得 0.925，远超本文件 :552 的 0.05 触发阈值 ⇒ 我方请求失败
-        # 反而产出 IDOR 候选。这里只统计**真的拿到响应**的角色。
+        # status == 0 is a 'no response' sentinel (return value when SessionManager request fails), not the target
+        # Real status code. The old implementation counted it as a real 404 in status_score and length/content differences, actual failure observed
+        # Role + a normal 200 gets 0.925, far exceeding the 0.05 trigger threshold at :552 ⇒ Our request failed
         measured = {r: v for r, v in responses.items() if v[0] != 0}
         if len(measured) < 2:
             logger.debug(
@@ -278,7 +273,7 @@ class IDORScanner:
                 data = json.loads(text)
                 parsed_jsons.append(data)
                 is_json = True
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 parsed_jsons.append(None)
 
         unique_statuses = len(set(statuses))
@@ -313,7 +308,7 @@ class IDORScanner:
         if lengths and sum(lengths) > 0:
             mean_len = sum(lengths) / len(lengths)
             if mean_len > 0:
-                variance = sum((l - mean_len) ** 2 for l in lengths) / len(lengths)  # noqa: E741 - 沿用既有变量名
+                variance = sum((l - mean_len) ** 2 for l in lengths) / len(lengths)  # noqa: E741 - Continue using the existing variable name
                 cv = (variance ** 0.5) / mean_len
                 length_score = min(1.0, cv * 2)
             else:
@@ -332,7 +327,6 @@ class IDORScanner:
         if seen is None:
             seen = set()
 
-        # 检测循环引用
         obj1_id = id(obj1)
         obj2_id = id(obj2)
         if obj1_id in seen or obj2_id in seen:
@@ -422,7 +416,7 @@ class IDORScanner:
                 f"响应片段: {snippet}\n"
             )
 
-        # T12: 收口到注册表（auth_privilege.idor），逐字保留、只换引用。
+        # T12: Converge to the registry (auth_privilege.idor), retain word by word, only change references.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -472,7 +466,7 @@ class IDORScanner:
                     data['confidence'] = '低'
                     data['evidence'] = '响应几乎无差异'
                 return data
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"AI 验证 IDOR 失败: {e}")
 
         if diff_score > 0.15 and is_private:
@@ -585,7 +579,7 @@ class IDORScanner:
                             logger.warning(f"🚨 发现 IDOR: {test_url} ({param}={mutated_value})")
                             break
 
-                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     logger.debug(f"IDOR 测试异常: {e}")
 
         return findings
@@ -623,16 +617,12 @@ class IDORScanner:
             "/v1/admin", "/v2/admin",
         ]
 
-        # C2-3（2026-10-15）：管理路径探测条数改由 MAX_ADMIN_PATHS 约束（0 = 不限）。
-        # 改动前是硬切片 `admin_paths[:12]` —— 列表共 23 条，只测前 12 条；
-        # 默认 0 ⇒ 全量 23 条。**探测面扩大 ⇒ 请求量随之增加**
-        # （每路径 × 角色数 次 compare_requests，见下方循环体）。
-        # 配置/治理层读取异常一律回落全量，不得中断扫描主流程（项目红线）。
+        # Configuration/governance layer reads all fall back to full volume, must not interrupt the main scanning process (project red line).
         _max_paths = 0
         try:
             from vulnclaw.core.settings import settings as _st
             _max_paths = int(_st.max_admin_paths)
-        except Exception:  # noqa: BLE001 - 配置不可用 ⇒ 回落全量
+        except Exception:  # noqa: BLE001 - Configuration unavailable → fallback to full amount
             _max_paths = 0
 
         base = base_url.rstrip('/')
@@ -650,8 +640,6 @@ class IDORScanner:
                         if score >= 2:
                             admin_roles.append(role)
 
-                # 2026-11-09 恒真放大器收口：len>100 catch-all + 泛词 score>=2 是 SPA/页脚
-                # 兜底页常态，缺高低权限响应差分 ⇒ 任何站点恒报 High。仅降级声称待人工复核。
                 if admin_roles:
                     if len(admin_roles) == len(roles):
                         continue
@@ -667,7 +655,7 @@ class IDORScanner:
                         'accessible_roles': admin_roles,
                         'recommendation': '检查权限中间件配置'
                     })
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug(f"垂直越权检测异常: {e}")
 
         return findings
@@ -704,7 +692,6 @@ __all__ = [
 ]
 
 # ============================================================
-# 合并自: modules/default_cred_checker.py
 # ============================================================
 
 # modules/default_cred_checker.py
@@ -717,12 +704,11 @@ __all__ = [
 4. 支持现代 SPA（React/Vue）的 Token 提取
 """
 
-from urllib.parse import urljoin  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-from typing import Any, Dict, List, Optional, Set, Tuple  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from urllib.parse import urljoin  # noqa: E402 - Deliberate env/sys.path precedence before import
+from typing import Any, Dict, List, Optional, Set, Tuple  # noqa: E402 - Deliberate env/sys.path precedence before import
 
-from vulnclaw.core.scanner import safe_request  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.scanner import safe_request  # noqa: E402 - Deliberate env/sys.path precedence before import
 
-# 常见默认凭证
 DEFAULT_CREDENTIALS = [
     ("admin", "admin"), ("admin", "123456"), ("admin", "password"),
     ("admin", "admin123"), ("root", "root"), ("root", "123456"),
@@ -759,7 +745,6 @@ LOGIN_PATHS = [
 ]
 
 # ============================================================
-# CSRF Token 提取（增强版 - 支持 SPA）
 # ============================================================
 
 
@@ -772,14 +757,12 @@ def _extract_csrf_token_enhanced(html: str) -> Optional[Tuple[str, str]]:
     if not html:
         return None
 
-    # 方法1：查找 input 标签（传统表单）
     input_pattern = r'<input[^>]+name=["\']([^"\']+)["\'][^>]+value=["\']([^"\']+)["\']'
     for match in re.finditer(input_pattern, html, re.IGNORECASE):
         name, value = match.group(1), match.group(2)
         if _is_csrf_field(name):
             return name, value
 
-    # 方法2：查找 meta 标签（常见于 React/Next.js）
     meta_patterns = [
         r'<meta\s+name=["\']csrf-token["\']\s+content=["\']([^"\']+)["\']',
         r'<meta\s+name=["\']_csrf["\']\s+content=["\']([^"\']+)["\']',
@@ -791,7 +774,6 @@ def _extract_csrf_token_enhanced(html: str) -> Optional[Tuple[str, str]]:
         if match:
             return "csrf_token", match.group(1)
 
-    # 方法3：查找 JavaScript 变量（常见于 Vue/React）
     js_patterns = [
         r'window\.csrfToken\s*=\s*["\']([^"\']+)["\']',
         r'window\._csrf\s*=\s*["\']([^"\']+)["\']',
@@ -806,13 +788,11 @@ def _extract_csrf_token_enhanced(html: str) -> Optional[Tuple[str, str]]:
         if match:
             return "csrf_token", match.group(1)
 
-    # 方法4：查找 JSON 数据中的 Token
     json_pattern = r'["\'](csrf_token|csrf-token|_csrf|authenticity_token)["\']\s*[:=]\s*["\']([^"\']+)["\']'
     match = re.search(json_pattern, html, re.IGNORECASE)
     if match:
         return match.group(1), match.group(2)
 
-    # 方法5：查找 data 属性中的 Token
     data_patterns = [
         r'data-csrf-token=["\']([^"\']+)["\']',
         r'data-csrf=["\']([^"\']+)["\']',
@@ -834,7 +814,6 @@ def _is_csrf_field(name: str) -> bool:
 
 
 # ============================================================
-# 表单解析（增强版）
 # ============================================================
 
 def _extract_form_fields_enhanced(html: str, base_url: str) -> Dict[str, Any]:
@@ -865,17 +844,14 @@ def _extract_form_fields_enhanced(html: str, base_url: str) -> Dict[str, Any]:
     if not html:
         return result
 
-    # 检测是否为 SPA (React/Vue/Angular)
     spa_indicators = ['react', 'vue', 'angular', 'ng-', 'data-react', 'v-']
     if any(ind in html.lower() for ind in spa_indicators):
         result['is_spa'] = True
 
-    # 查找所有表单
     form_pattern = r'<form[^>]*>(.*?)</form>'
     forms = re.findall(form_pattern, html, re.IGNORECASE | re.DOTALL)
 
     if not forms:
-        # 无表单，检查是否有独立的登录输入框
         inputs = re.findall(r'<input[^>]+name=["\']([^"\']+)["\'][^>]*>', html, re.IGNORECASE)
         username_field = None
         password_field = None
@@ -888,7 +864,6 @@ def _extract_form_fields_enhanced(html: str, base_url: str) -> Dict[str, Any]:
         if username_field and password_field:
             result['username_field'] = username_field
             result['password_field'] = password_field
-            # 尝试从 meta 或 script 中提取 CSRF Token
             csrf_result = _extract_csrf_token_enhanced(html)
             if csrf_result:
                 result['csrf_field'] = csrf_result[0]
@@ -900,14 +875,12 @@ def _extract_form_fields_enhanced(html: str, base_url: str) -> Dict[str, Any]:
     best_score = -1
 
     for form_html in forms:
-        # 提取表单属性
         action_match = re.search(r'action=["\']([^"\']+)["\']', form_html, re.IGNORECASE)
         method_match = re.search(r'method=["\']([^"\']+)["\']', form_html, re.IGNORECASE)
 
         action = action_match.group(1) if action_match else ''
         method = method_match.group(1).upper() if method_match else 'POST'
 
-        # 提取所有 input 字段
         input_pattern = r'<input[^>]+name=["\']([^"\']+)["\'][^>]*>'
         fields = {}
         username_field = None
@@ -915,7 +888,6 @@ def _extract_form_fields_enhanced(html: str, base_url: str) -> Dict[str, Any]:
         csrf_field = None
         has_file = False
 
-        # 先尝试提取 CSRF Token（从整个页面）
         csrf_result = _extract_csrf_token_enhanced(form_html)
         if csrf_result:
             csrf_field = csrf_result[0]
@@ -925,11 +897,9 @@ def _extract_form_fields_enhanced(html: str, base_url: str) -> Dict[str, Any]:
             input_html = input_match.group(0)
             name = input_match.group(1)
 
-            # 提取 value
             value_match = re.search(r'value=["\']([^"\']+)["\']', input_html, re.IGNORECASE)
             value = value_match.group(1) if value_match else ''
 
-            # 检查类型
             type_match = re.search(r'type=["\']([^"\']+)["\']', input_html, re.IGNORECASE)
             input_type = type_match.group(1).lower() if type_match else 'text'
 
@@ -941,7 +911,6 @@ def _extract_form_fields_enhanced(html: str, base_url: str) -> Dict[str, Any]:
                     fields[name] = value
                 continue
 
-            # 识别字段类型
             name_lower = name.lower()
             if any(p in name_lower for p in ['username', 'user', 'email', 'login', 'user_name', 'userid', 'uid']):
                 username_field = name
@@ -955,7 +924,6 @@ def _extract_form_fields_enhanced(html: str, base_url: str) -> Dict[str, Any]:
             else:
                 fields[name] = value
 
-        # 评分
         score = 0
         if password_field:
             score += 10
@@ -976,14 +944,12 @@ def _extract_form_fields_enhanced(html: str, base_url: str) -> Dict[str, Any]:
                 'has_file_upload': has_file
             }
 
-    # 如果没找到好表单，使用页面级别的 CSRF Token
     if best_form is None or best_score <= 0:
         csrf_result = _extract_csrf_token_enhanced(html)
         if csrf_result:
             result['csrf_field'] = csrf_result[0]
             result['fields'][csrf_result[0]] = csrf_result[1]
 
-        # 尝试从页面中找用户名/密码输入
         inputs = re.findall(r'<input[^>]+name=["\']([^"\']+)["\'][^>]*>', html, re.IGNORECASE)
         for name in inputs:
             name_lower = name.lower()
@@ -996,7 +962,6 @@ def _extract_form_fields_enhanced(html: str, base_url: str) -> Dict[str, Any]:
             return result
         return result
 
-    # 如果 action 是相对路径，拼接 base_url
     if best_form['action'] and not best_form['action'].startswith(('http://', 'https://')):
         best_form['action'] = urljoin(base_url, best_form['action'])
 
@@ -1005,7 +970,6 @@ def _extract_form_fields_enhanced(html: str, base_url: str) -> Dict[str, Any]:
 
 
 # ============================================================
-# 登录页面发现（增强版）
 # ============================================================
 
 async def _smart_discover_login_pages(target_url: str, session, timeout: int = 10) -> List[Dict[str, Any]]:
@@ -1014,7 +978,7 @@ async def _smart_discover_login_pages(target_url: str, session, timeout: int = 1
     get_llm_client()
     base_url = target_url.rstrip('/')
 
-    # 方法1：硬编码路径探测
+    # Method 1: Hardcoded path detection
     for path in LOGIN_PATHS:
         test_url = base_url + path
         try:
@@ -1030,24 +994,39 @@ async def _smart_discover_login_pages(target_url: str, session, timeout: int = 1
                         'status': status
                     })
                     logger.debug(f"发现登录入口: {test_url}")
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             audit_suppressed()
 
-    # 方法2：从首页提取链接（AI 辅助）
     try:
         resp = await safe_request(target_url, session, method="GET", timeout=timeout)
         if resp is not None:
             status, html, headers = resp
             if html and len(html) > 500:
-                # 提取所有包含登录关键词的链接
                 login_links = re.findall(
                     r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>.*?(?:login|signin|sign in|登录|登陆).*?</a>',
                     html, re.IGNORECASE | re.DOTALL
                 )
+                # 2026-11-17 PRODUCTION SCOPE FIX: the homepage footer carries
+                # third-party links (live: https://www.acunetix.com/ was taken as
+                # a "login entry" and the weak-credential engine then POSTed
+                # credential guesses at it). Only same-host links are in scope.
+                try:
+                    from urllib.parse import urlsplit as _urlsplit
+                    _target_host = (_urlsplit(target_url).hostname or "").lower()
+                except Exception:  # noqa: BLE001 - unparsable target ⇒ skip discovery
+                    _target_host = ""
                 for link in login_links:
                     if link.startswith('/'):
                         link = urljoin(target_url, link)
                     if link.startswith(('http://', 'https://')):
+                        try:
+                            _link_host = (_urlsplit(link).hostname or "").lower()
+                        except Exception:  # noqa: BLE001
+                            continue
+                        if not _target_host or _link_host != _target_host:
+                            logger.debug(
+                                f"[弱口令] 跳过越界登录链接（host={_link_host} != {_target_host}）: {link}")
+                            continue
                         if not any(page.get('url') == link for page in login_pages):
                             try:
                                 resp2 = await safe_request(link, session, method="GET", timeout=3)
@@ -1060,16 +1039,15 @@ async def _smart_discover_login_pages(target_url: str, session, timeout: int = 1
                                         'form': form,
                                         'status': status2
                                     })
-                            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                                 audit_suppressed()
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.debug(f"首页链接提取失败: {e}")
 
     return login_pages
 
 
 # ============================================================
-# 凭证生成（增强版）
 # ============================================================
 
 async def _generate_custom_creds(login_url: str, tech_stack: List[str] = None, page_html: str = "", form: Dict = None) -> List[Tuple[str, str]]:
@@ -1083,22 +1061,19 @@ async def _generate_custom_creds(login_url: str, tech_stack: List[str] = None, p
                     creds.extend(tech_creds)
     creds.extend(DEFAULT_CREDENTIALS)
 
-    # AI 辅助生成（增强版）
     if page_html and len(page_html) > 200:
         client = get_llm_client()
 
-        # 提取页面品牌信息
         brand = ''
         title_match = re.search(r'<title>([^<]+)</title>', page_html, re.IGNORECASE)
         if title_match:
             brand = title_match.group(1).strip()
 
-        # 提取可能的 CSRF Token 字段名
         csrf_hint = ''
         if form and form.get('csrf_field'):
             csrf_hint = f"页面上有 CSRF Token 字段: {form['csrf_field']}"
 
-        # T12: 收口到注册表（auth_privilege.weak_cred），逐字保留、只换引用。
+        # T12: Converge to the registry (auth_privilege.weak_cred), retain word by word, only change references.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -1126,10 +1101,9 @@ async def _generate_custom_creds(login_url: str, tech_stack: List[str] = None, p
                     for item in ai_creds:
                         if isinstance(item, list) and len(item) == 2:
                             creds.append((item[0], item[1]))
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"AI 生成凭证失败: {e}")
 
-    # 去重
     seen = set()
     unique = []
     for u, p in creds:
@@ -1141,13 +1115,30 @@ async def _generate_custom_creds(login_url: str, tech_stack: List[str] = None, p
 
 
 # ============================================================
-# 登录成功判定（增强版）
 # ============================================================
 
-def _is_login_success(status: int, text: str, headers: Dict, action_url: str) -> Tuple[bool, str]:
+def _login_page_title(html: str) -> str:
+    """取 <title>（大小写不敏感，取不到返回空串）。只用于基线比对，不做业务判定。"""
+    try:
+        m = re.search(r"<title[^>]*>(.*?)</title>", str(html or ""), re.IGNORECASE | re.DOTALL)
+        return " ".join(m.group(1).split()).lower() if m else ""
+    except Exception:  # noqa: BLE001 - 标题解析失败不影响判定
+        return ""
+
+
+def _is_login_success(status: int, text: str, headers: Dict, action_url: str,
+                      baseline_text: str = "") -> Tuple[bool, str]:
+    """判定「默认凭证是否登录成功」。
+
+    2026-11-18 真实扫描（brokencrystals.com，SPA 站点）：一条 19 × Critical
+    「默认凭证登录」的假阳性 —— SPA 对任意路径都回同一个 index.html，而旧实现里
+    `status==200 且无错误关键词且正文不含 login/sign in ⇒ 成功` 这一条把
+    「页面根本没变」当成了登录成功（/dashboard、/owa、/wp-login.php 全中）。
+    修法：调用方给出**未登录基线**（同一 action_url 的匿名 GET），
+    若认证后的响应与基线同标题且长度差在 2% 内 ⇒ 视为「登录态没变化」，判否。
+    """
     text_lower = text.lower()
 
-    # 1. 重定向检测
     if status in (302, 303, 301):
         location = headers.get('Location', '')
         if location and ('login' in location.lower() or 'signin' in location.lower()):
@@ -1158,9 +1149,16 @@ def _is_login_success(status: int, text: str, headers: Dict, action_url: str) ->
             if '?' in location and ('error' in location.lower() or 'fail' in location.lower()):
                 return False, "重定向包含错误参数"
             return True, f"重定向到 {location}"
-    # 2. 状态码检测
+    if status == 200 and baseline_text:
+        # 先做基线比对：SPA/统一错误页对任何路径都回同一份 HTML，长度与标题完全一致
+        # ⇒ 这不是「登录成功」，是「页面根本没变」。
+        _after_len, _base_len = len(text), len(baseline_text)
+        if _base_len > 0 and abs(_after_len - _base_len) <= max(64, int(0.02 * _base_len)):
+            _t_after, _t_base = _login_page_title(text), _login_page_title(baseline_text)
+            if _t_after == _t_base:
+                return False, "与未登录基线一致（登录态未变化）"
+
     if status == 200:
-        # 检查是否包含错误关键词
         error_keywords = [
             'error', 'invalid', 'incorrect', 'wrong',
             'login', 'sign in', '请登录', '错误', '失败',
@@ -1170,7 +1168,6 @@ def _is_login_success(status: int, text: str, headers: Dict, action_url: str) ->
         has_error = any(kw in text_lower for kw in error_keywords)
 
         if not has_error:
-            # 检查是否包含成功关键词
             success_keywords = [
                 'dashboard', 'welcome', 'profile', 'account', 'settings',
                 'logout', 'signout', '管理后台', '控制台', '个人中心',
@@ -1179,16 +1176,13 @@ def _is_login_success(status: int, text: str, headers: Dict, action_url: str) ->
             if any(kw in text_lower for kw in success_keywords):
                 return True, "页面包含成功关键词"
 
-        # 如果页面没有错误关键词且不是登录页，可能成功
         if not has_error and 'login' not in text_lower and 'sign in' not in text_lower:
             return True, "无错误关键词，非登录页"
 
         return False, "包含错误关键词或仍为登录页"
 
-    # 3. Set-Cookie 检测（包含 session 相关 Cookie）
     set_cookie = headers.get('Set-Cookie', '')
     if set_cookie:
-        # 检查是否设置了 session 相关 Cookie
         session_keywords = ['session', 'sid', 'token', 'auth', 'login', 'user']
         for kw in session_keywords:
             if kw.lower() in set_cookie.lower():
@@ -1198,7 +1192,6 @@ def _is_login_success(status: int, text: str, headers: Dict, action_url: str) ->
 
 
 # ============================================================
-# 主检测函数
 # ============================================================
 
 async def check_default_credentials(
@@ -1234,14 +1227,34 @@ async def check_default_credentials(
         if len(credentials) > max_attempts:
             credentials = credentials[:max_attempts]
 
-        # 构建请求 URL
         action_url = form.get('action') if form.get('action') else login_url
         if not action_url.startswith(('http://', 'https://')):
             action_url = urljoin(login_url, action_url)
+        # 2026-11-17 second scope gate: never POST credentials outside the target host.
+        try:
+            from urllib.parse import urlsplit as _ups
+            _th = (_ups(str(target_url or "")).hostname or "").lower()
+            _ah = (_ups(str(action_url or "")).hostname or "").lower()
+        except Exception:  # noqa: BLE001 - unparsable ⇒ refuse (fail-closed)
+            _th = _ah = ""
+        if not _th or _ah != _th:
+            logger.warning(
+                f"🔒 [弱口令] 拒绝越界提交（action_host={_ah} 目标={_th}）: {action_url}")
+            continue
+
+        # 2026-11-18：先取一份**未登录基线**（同一 action_url 的匿名 GET）。
+        # SPA/统一错误页对任何路径都回同一份 HTML；没有基线就无法区分
+        # 「登录成功」与「页面根本没变」（brokencerts 实测 19 × Critical 假阳性）。
+        _baseline_text = ""
+        try:
+            _base_resp = await safe_request(action_url, session, method="GET", timeout=timeout)
+            if _base_resp is not None:
+                _baseline_text = _base_resp[1] or ""
+        except Exception as _be:  # noqa: BLE001 - 基线失败不阻断检测（退回旧判据）
+            logger.debug(f"默认凭证基线请求失败（{action_url}）: {_be}")
 
         for username, password in credentials:
             try:
-                # 构建表单数据
                 data = {}
 
                 username_field = form.get('username_field')
@@ -1254,7 +1267,6 @@ async def check_default_credentials(
                     data['username'] = username
                     data['password'] = password
 
-                # 添加 CSRF Token
                 csrf_field = form.get('csrf_field')
                 if csrf_field and csrf_field in form.get('fields', {}):
                     data[csrf_field] = form['fields'][csrf_field]
@@ -1265,12 +1277,10 @@ async def check_default_credentials(
                         data[field_name] = token_value
                         logger.debug(f"   从页面提取 CSRF Token: {field_name}={token_value[:10]}...")
 
-                # 添加表单中的其他隐藏字段
                 for field_name, field_value in form.get('fields', {}).items():
                     if field_name not in data and field_name not in [username_field, password_field, csrf_field]:
                         data[field_name] = field_value
 
-                # 发送登录请求
                 resp = await safe_request(
                     action_url,
                     session,
@@ -1284,8 +1294,8 @@ async def check_default_credentials(
 
                 status, text, headers = resp
 
-                # 判断登录成功
-                success, reason = _is_login_success(status, text, headers, action_url)
+                success, reason = _is_login_success(
+                    status, text, headers, action_url, baseline_text=_baseline_text)
 
                 if success:
                     finding = {
@@ -1303,16 +1313,14 @@ async def check_default_credentials(
                     }
                     findings.append(finding)
                     logger.warning(f"🚨 发现默认凭证: {username}/{password} @ {login_url}")
-                    break  # 成功登录后不再测试该入口的其他凭证
+                    break
 
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug(f"尝试 {login_url} 失败: {e}")
 
     return findings
 
 
-# 此处原本是整体重写（`__all__ = [...]`），会把 L685 的 IDOR 三件套整段顶掉；
-# 改为增量后与 L685 取并集，故三个名字在此不再重复（首个站点已声明）。
 __all__ += [
     'check_default_credentials',
 ]

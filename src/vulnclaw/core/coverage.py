@@ -30,6 +30,10 @@ from vulnclaw.core.logger import logger
 COVERAGE_FILENAME = "coverage.json"
 COVERAGE_SCHEMA_VERSION = 1
 
+# 第6条: 入口健康快检（未发起任何模型调用）拦下的未执行，独立成第四因，
+# 与「运行中 provider 熔断」(ai_unavailable) / 门卫拒绝(guard_rejected) / 其他(other) 分桶。
+NOT_EXECUTED_SKIP_LM = "skipped_lm_unavailable"
+
 STATUS_RAN = "ran"
 STATUS_SKIPPED = "skipped"
 STATUS_FAILED = "failed"
@@ -46,14 +50,13 @@ class CoverageLedger:
         self.completed_at: Optional[float] = None
         self.scan_complete: bool = False
         self._rows: List[Dict[str, Any]] = []
-        # 2026-10-25 P1-9 / AGT §6.2 第 6、7 条：降级状态（进 coverage.json）
         self.ai_degraded: bool = False
         self.degraded_phases: List[str] = []
         self.not_executed_by_reason: Dict[str, int] = {}
+        self.skipped_lm_phases: List[str] = []
         self._degrade_reasons: set = set()
         self._quotas: List[Dict[str, Any]] = []
 
-    # ---------- 记录 ----------
     def record(
         self,
         asset: str,
@@ -81,19 +84,12 @@ class CoverageLedger:
     def record_skipped(self, asset: str, engine: str, reason: str) -> None:
         self.record(asset, engine, STATUS_SKIPPED, reason=reason)
 
-    # ===== 降级状态（P1-9 / AGT §6.2 第 6、7 条，2026-10-25）=====
-    # 病灶：LLM 全熔断时「哪些阶段被降级、哪些机会因 AI 不可用而没执行」只活在
-    # orchestrator 的**内存**里 ⇒ 报告出不来、coverage.json 里查不到、
-    # 回归工具还会拿降级扫描当正常基线（污染 FP / 检出率口径）。
+    # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
     #
-    # 这里落三样东西：
-    #   1. ai_degraded：bool —— 本轮是否发生过 AI 降级
-    #   2. degraded_phases：list[str] —— 哪些阶段降级了
-    #   3. not_executed_by_reason：dict —— **按原因分桶**的未执行计数
-    #      （「因 AI 不可用」与「门卫拒绝」必须分开 —— 两者原因完全不同，
-    #        混在一起会让"覆盖率缺口"既看不出是环境问题还是策略问题）
+    # 3. not_executed_by_reason: dict —— **Bucketed by reason** of unexecuted counts
+    # ('AI unavailable' and 'guard refusal' must be separated — the two reasons are completely different,
 
-    #: 未执行原因的分类（决定进哪个桶）
+    # Risk reason classification (decides which bucket to enter)
     NOT_EXECUTED_AI_REASONS = frozenset({
         "ai_unavailable", "ai_degraded", "ai_circuit_open",
         "lm_unavailable", "breaker_open", "no_model_available",
@@ -113,10 +109,21 @@ class CoverageLedger:
             self._degrade_reasons.add(str(reason))
 
     def record_not_executed(self, asset: str, engine: str, reason: str) -> None:
-        """记录一次「未执行」，并按原因分桶（AI 不可用 / 门卫拒绝 / 其他）。"""
+        """记录一次「未执行」，并按原因分桶（AI 不可用 / 门卫拒绝 / LM 快检跳过 / 其他）。
+
+        第6条: `skipped_lm_unavailable` 与 `ai_unavailable` 分开——「入口健康快检
+        拦下（一次模型调用都没发起）」与「运行中 provider 熔断」是两种不同的
+        降级形态，混计会让 §2.2 的空转分析把快检收益错算成损失。
+        """
         rs = str(reason or "")
         bucket = "other"
-        if rs in self.NOT_EXECUTED_AI_REASONS:
+        if rs == NOT_EXECUTED_SKIP_LM:
+            # 第四因：入口快检拦下，独立计数；engine 视作阶段名记入 skipped_lm_phases
+            bucket = NOT_EXECUTED_SKIP_LM
+            ph = str(engine or "")
+            if ph and ph not in self.skipped_lm_phases:
+                self.skipped_lm_phases.append(ph)
+        elif rs in self.NOT_EXECUTED_AI_REASONS:
             bucket = "ai_unavailable"
         elif rs in self.NOT_EXECUTED_GUARD_REASONS:
             bucket = "guard_rejected"
@@ -129,7 +136,6 @@ class CoverageLedger:
     def record_blocked(self, asset: str, engine: str, reason: str) -> None:
         self.record(asset, engine, STATUS_BLOCKED, reason=reason)
 
-    # ---------- 配额消耗遥测（观测第1步：为"静态预算→规模函数"提供数据） ----------
     def record_quota(self, line: str, limit: int, candidates: int, executed: int,
                      findings: int = 0, note: str = "") -> None:
         """计划线配额消耗记账。
@@ -145,8 +151,6 @@ class CoverageLedger:
         executed = max(int(executed or 0), 0)
         truncated = max(0, candidates - executed)
         if candidates <= 0:
-            # 实测教训（rest.vulnweb.com 首扫）：计划线"无候选/无身份"早退若不落账，
-            # 整条线在账本里隐身——那恰恰是配额动态化最该看见的信号。
             verdict = "no_candidates"
         elif candidates > limit:
             verdict = "saturated"
@@ -173,11 +177,9 @@ class CoverageLedger:
         wasted = [q["line"] for q in self._quotas if q["verdict"] == "wasted"]
         return {"lines": self._quotas, "saturated": saturated, "wasted": wasted}
 
-    # ---------- 上下文管理器（异常自动标记 failed） ----------
     def track(self, asset: str, engine: str):
         return _TrackGuard(self, asset, engine)
 
-    # ---------- 聚合 ----------
     def _rollup(self, rows_list: List[Dict[str, Any]]) -> Dict[str, Any]:
         by_engine: Dict[str, Dict[str, Any]] = {}
         by_asset: Dict[str, Dict[str, Any]] = {}
@@ -214,7 +216,6 @@ class CoverageLedger:
                     gaps.append({"engine": e, "issue": "never_ran", "ran": 0})
         return gaps
 
-    # ---------- 只读判定（供报告层区分「证明干净」与「没有证据」） ----------
     def mark_scan_complete(self) -> None:
         """由**调用方**在扫描闸门确认结束时置位（报告落盘前就必须置位）。
 
@@ -281,7 +282,6 @@ class CoverageLedger:
             ),
         }
 
-    # ---------- 输出 ----------
     def snapshot(self, engine_fullset: Optional[List[str]] = None,
                  complete: Optional[bool] = None) -> Dict[str, Any]:
         """导出快照。`complete=None`（默认）表示**不改写**扫描完整性标记。
@@ -290,7 +290,7 @@ class CoverageLedger:
         `if complete is not None: self.scan_complete = bool(complete)` —— 该守卫
         在默认值下**永真**（False 也不是 None）⇒ 任何裸调 `snapshot()` 都会把
         `scan_complete` **静默覆写成 False**。已确认的真实裸调方：
-        `ai/v100/orchestrator.py:1361`（`_funnel_summary()` 里只为读
+        `ai/orchestration/orchestrator.py:1361`（`_funnel_summary()` 里只为读
         `stats.findings_total`）。危害：报告层新增的覆盖证据判定
         （`verdict()` → `clean_claim_allowed`）会在出报告前的漏斗汇总那一步
         被清成"未完整结束"⇒ **每份干净报告都误报**。误报必然整类被忽略。
@@ -299,12 +299,17 @@ class CoverageLedger:
         """
         if complete is not None:
             self.scan_complete = bool(complete)
-        # 2026-10-25 P1-9：降级状态随快照一起落盘（否则报告与回归都看不到）
+        # 2026-10-25 P1-9: Degradation status is written to disk with the snapshot (otherwise reports and regressions cannot be seen)
+        _lm_skipped = int(dict(self.not_executed_by_reason).get(NOT_EXECUTED_SKIP_LM, 0))
         self._degraded_snapshot = {
             "ai_degraded": bool(self.ai_degraded),
             "degraded_phases": list(self.degraded_phases),
             "degrade_reasons": sorted(self._degrade_reasons),
             "not_executed_by_reason": dict(self.not_executed_by_reason),
+            "skipped_lm_phases": list(self.skipped_lm_phases),
+            "skipped_lm_unavailable": _lm_skipped,
+            # 第8条: 回归工具按本键排除退化扫描，防止污染 FP/检出基线。
+            "regression_baseline_exclude": bool(self.ai_degraded or _lm_skipped > 0),
         }
         rollup = self._rollup(self._rows)
         total_ok = sum(m["ran"] for m in rollup["by_engine"].values())
@@ -315,12 +320,14 @@ class CoverageLedger:
             "completed_at": (datetime.fromtimestamp(self.completed_at or time.time())
                              .strftime("%Y-%m-%d %H:%M:%S")),
             "complete": self.scan_complete,
-            # 2026-10-25 P1-9：降级状态随快照落盘（AGT §6.2 第 6、7 条）
             "degradation": {
                 "ai_degraded": bool(self.ai_degraded),
                 "degraded_phases": list(self.degraded_phases),
                 "degrade_reasons": sorted(self._degrade_reasons),
                 "not_executed_by_reason": dict(self.not_executed_by_reason),
+                "skipped_lm_phases": list(self.skipped_lm_phases),
+                "skipped_lm_unavailable": _lm_skipped,
+                "regression_baseline_exclude": bool(self.ai_degraded or _lm_skipped > 0),
             },
             "source": "machine_observed",
             "rows": self._rows,
@@ -347,7 +354,6 @@ class CoverageLedger:
         return path
 
 
-# ---------- P4-2: 进程级账本单例（扫描全程共用；记录仅 append，协程安全） ----------
 _LEDGER: Optional[CoverageLedger] = None
 
 
@@ -382,14 +388,14 @@ def profile_engine_fullset(profile_name: str) -> List[str]:
         return []
     try:
         from vulnclaw.core.scan_profiles import PROFILES
-    except Exception:  # noqa: BLE001 - 取不到档位定义 ⇒ 退化为旧行为
+    except Exception:  # noqa: BLE001 - Unable to retrieve gear definition → Degraded to old behavior
         return []
     prof = PROFILES.get(key)
     if prof is None:
         return []
     try:
         return [str(e) for e in (prof.engines or ()) if str(e)]
-    except Exception:  # noqa: BLE001 - 档位定义形态异常 ⇒ 同上
+    except Exception:  # noqa: BLE001 - Abnormal gear definition form → Same as above
         return []
 
 
@@ -426,7 +432,7 @@ class _TrackGuard:
         dur = round(time.time() - self._start, 3)
         if exc_type is not None:
             self._ledger.record_failed(self._asset, self._engine, "exeception: %s" % (exc or exc_type))
-            return False  # 不吞异常
+            return False
         self._ledger.record_run(self._asset, self._engine, duration=dur)
         return True
 
@@ -467,44 +473,32 @@ __all__ = [
     "profile_engine_fullset",
     "COVERAGE_FILENAME", "COVERAGE_SCHEMA_VERSION",
     "STATUS_RAN", "STATUS_SKIPPED", "STATUS_FAILED", "STATUS_BLOCKED",
-    # 候选→确认转化漏斗（astra 分母指标；2026-10-16）
     "CONFIRMATION_STATES", "CONFIRMATION_FAILURE_REASONS",
     "CONFIRMATION_FUNNEL_PATH",
     "record_confirmation_transition", "confirmation_funnel_summary",
     "confirmation_efficiency",
 ]
-# ---------- P5-x 候选 → 确认转化插桩（astra 分母指标；2026-10-16） ----------
-# 依据 astra 的方法论（原文）：
 #   "Instrument the conversion path before adding more modules: candidate → eligible →
 #    attempted → evidence sufficient → confirmed or refuted. Record why each transition fails."
 #   "Your metric also needs a denominator: optimize independently supported confirmations per
 #    authorized exchange and per operator-hour ... Otherwise, clearing a backlog or relaxing a
 #    classifier can appear to improve confirmation yield without improving evidence."
-# 口径与本模块既有 CoverageLedger 一致：只记**机器事实**（谁卡在哪一步、为什么没过去），
-# 不推断、不补写、不改既有账本。三个公开函数**全部 fail-open**，绝不阻断主流程。
 
-#: 确认转化路径的状态（astra 的六段）
 CONFIRMATION_STATES = ("candidate", "eligible", "attempted", "evidence_sufficient",
                        "confirmed", "refuted")
-#: 失败原因枚举（astra："Record why each transition fails"）
+# Enumeration of failure reasons (astra: "Record why each transition fails")
 CONFIRMATION_FAILURE_REASONS = ("no_verifier", "budget_exhausted", "missing_prerequisite",
                                 "inconclusive_evidence", "duplicate", "channel_unavailable",
                                 "scope_blocked", "compliance_blocked")
 
-#: 终态：到达即"已裁决"
 CONFIRMATION_TERMINAL_STATES = ("confirmed", "refuted")
-#: 「证据不足」桶 —— 推理/证据侧问题（case 可能成立，只是没有证据支撑）
 CONFIRMATION_INCONCLUSIVE_REASONS = ("inconclusive_evidence",)
-#: 「被拦住」桶 —— 管道/授权侧问题（case 既未被证实也未被推翻）
-#: ⚠️ 两者**必须分开**：astra 的 "352/436 待复核" 属后者（未完成的处理管道），
-#:    把它并进前者会被直接读成"这些观测站不住"，是错误结论。
+# ⚠️ Both must be separated: astra's "352/436 pending review" belongs to the latter (incomplete processing pipeline)
 CONFIRMATION_BLOCKED_REASONS = ("scope_blocked", "compliance_blocked")
 
 CONFIRMATION_FUNNEL_FILENAME = "confirmation_funnel.jsonl"
-#: 落盘路径（模块级变量 ⇒ 测试可用 tmp_path monkeypatch 覆盖）
 CONFIRMATION_FUNNEL_PATH = os.path.join("_runtime_cache", "metrics",
                                         CONFIRMATION_FUNNEL_FILENAME)
-#: 未决 case 年龄分桶：(桶名, 上界秒)；上界 None = 无上界
 CONFIRMATION_AGE_BUCKETS = (("lt_1h", 3600.0), ("1h_6h", 21600.0), ("6h_24h", 86400.0),
                             ("1d_3d", 259200.0), ("gte_3d", None))
 
@@ -514,7 +508,7 @@ def _confirmation_funnel_enabled() -> bool:
     try:
         from vulnclaw.core.settings import settings as _settings
         return bool(_settings.confirmation_funnel)
-    except Exception:  # noqa: BLE001 - 配置不可用不改变插桩默认值
+    except Exception:  # noqa: BLE001 - Configuration unavailability does not alter default instrumentation values
         return True
 
 
@@ -537,7 +531,7 @@ def _load_confirmation_events() -> List[Dict[str, Any]]:
                     continue
                 try:
                     row = json.loads(line)
-                except Exception:  # noqa: BLE001 - 单行坏掉不影响其余行
+                except Exception:  # noqa: BLE001 - Single line failure does not affect others
                     continue
                 if not isinstance(row, dict) or not row.get("case_id"):
                     continue
@@ -554,7 +548,7 @@ def _load_confirmation_events() -> List[Dict[str, Any]]:
                 except (TypeError, ValueError):
                     row["ts"] = 0.0
                 events.append(row)
-    except Exception:  # noqa: BLE001 - 只读路径异常 ⇒ 空集
+    except Exception:  # noqa: BLE001 - Read-only path exception → Empty set
         return []
     return events
 
@@ -592,7 +586,7 @@ def _confirmation_case_index(events: List[Dict[str, Any]]) -> Dict[str, Dict[str
             _reason = str(ev.get("reason") or "")
             if _reason:
                 case["reasons"].append(_reason)
-    except Exception:  # noqa: BLE001 - 归并异常 ⇒ 已归并部分照常返回
+    except Exception:  # noqa: BLE001 - Merge exception → Normally return merged parts
         return cases
     return cases
 
@@ -663,7 +657,7 @@ def record_confirmation_transition(case_id, from_state, to_state, *, reason="", 
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(row, ensure_ascii=False) + "\n")
         return True
-    except Exception:  # noqa: BLE001 - 插桩绝不阻断主流程
+    except Exception:  # noqa: BLE001 - Instrumentation never blocks main flow
         return False
 
 
@@ -678,11 +672,14 @@ def confirmation_funnel_summary() -> Dict[str, Any]:
         "path": "",
         "total_events": 0,
         "total_cases": 0,
-        # 迁移到该状态的事件数
         "state_counts": {s: 0 for s in CONFIRMATION_STATES},
-        # 明确到达该状态的 case 数
         "cases_reached": {s: 0 for s in CONFIRMATION_STATES},
         "failure_reasons": {r: 0 for r in CONFIRMATION_FAILURE_REASONS},
+        # 2026-11-17: per-family split. A single unconfigured prerequisite
+        # (e.g. no second identity) produces hundreds of identical blocks; the
+        # flat count reads like hundreds of separate problems (live: 220 of
+        # cross_identity vs 53 of oob_blind). Keep the raw count AND the split.
+        "failure_reasons_by_family": {},
         "unknown_reasons": {},
         "inconclusive": {"count": 0, "reasons": {}},
         "blocked": {"count": 0, "reasons": {}},
@@ -711,6 +708,9 @@ def confirmation_funnel_summary() -> Dict[str, Any]:
                 continue
             if _reason in summary["failure_reasons"]:
                 summary["failure_reasons"][_reason] += 1
+                _fam = str(ev.get("family") or "unknown")
+                _byfam = summary["failure_reasons_by_family"].setdefault(_reason, {})
+                _byfam[_fam] = _byfam.get(_fam, 0) + 1
             else:
                 summary["unknown_reasons"][_reason] = summary["unknown_reasons"].get(_reason, 0) + 1
             if _reason in CONFIRMATION_INCONCLUSIVE_REASONS:
@@ -749,7 +749,7 @@ def confirmation_funnel_summary() -> Dict[str, Any]:
         _span = (max(_tss) - min(_tss)) if _tss else 0.0
         _span = max(_span, sum(float(e.get("duration_s") or 0.0) for e in events))
         summary["observation_span_s"] = round(_span, 6)
-    except Exception:  # noqa: BLE001 - 汇总绝不抛：宁可返回部分结果
+    except Exception:  # noqa: BLE001 - Aggregation never throws: prefer partial results
         return summary
     return summary
 
@@ -780,13 +780,13 @@ def confirmation_efficiency() -> Dict[str, Any]:
         try:
             from vulnclaw.core import utils as _u
             _stats = getattr(_u, "http_budget_stats", None)
-        except Exception:  # noqa: BLE001 - 取不到既有计数 ⇒ 分母留 None
+        except Exception:  # noqa: BLE001 - Unable to retrieve existing count → Leave denominator as None
             _stats = None
         if callable(_stats):
             try:
                 _budget = _stats() or {}
                 out["exchanges"] = sum(int(v or 0) for v in dict(_budget).values())
-            except Exception:  # noqa: BLE001 - 既有计数读失败 ⇒ 分母留 None
+            except Exception:  # noqa: BLE001 - Existing count read failure ⇒ denominator remains None
                 out["exchanges"] = None
         _summary = confirmation_funnel_summary()
         out["confirmed"] = int(_summary.get("confirmed_cases") or 0)
@@ -800,6 +800,6 @@ def confirmation_efficiency() -> Dict[str, Any]:
         if out["operator_hours"]:
             out["confirmed_per_operator_hour"] = round(
                 out["confirmed"] / float(out["operator_hours"]), 6)
-    except Exception:  # noqa: BLE001 - 指标永不阻断主流程
+    except Exception:  # noqa: BLE001 - Metrics never block main flow
         return out
     return out

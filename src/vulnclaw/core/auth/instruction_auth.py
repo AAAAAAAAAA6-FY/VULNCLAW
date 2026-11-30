@@ -35,14 +35,12 @@ from vulnclaw.core.logger import logger
 
 COOKIE_DIR = Path(PROJECT_CACHE_DIR) / "cookies"
 
-# 文件名非法字符（Windows \/:*?"<>| 与空格），角色名入文件名需清洗
 _FILENAME_BAD = re.compile(r'[\\/:*?"<>|\s]+')
 
 _MASKED = "***"
 
 
 # ============================================================
-# Cookie 落盘
 # ============================================================
 
 def _role_suffix(role: str) -> str:
@@ -73,7 +71,6 @@ def _save_cookie(domain: str, cookies: Dict[str, str], suffix: str = "", role_hi
 
 
 # ============================================================
-# 单账号登录
 # ============================================================
 
 class _FormParser(HTMLParser):
@@ -124,23 +121,21 @@ async def _http_form_login(
     async with httpx.AsyncClient(
         follow_redirects=True,
         timeout=15,
-        # 2026-10-04：原硬编码 verify=False。默认仍为 False（自签靶机是本项目主场景），
-        # 但 VULNCLAW_TLS_VERIFY=1 可开启严格校验——此路径**提交用户名密码**，
-        # 校验关闭时凭证可被中间人截获，故提交前会显式告警。
+        # 2026-10-04: Original hardcoded verify=False. Default remains False (self-signed target machine is the main scenario of this project)
         verify=bool(settings.tls_verify),
         headers={"User-Agent": "Mozilla/5.0 (VULNCLAW)"},
         transport=transport,
     ) as client:
         try:
             resp = await client.get(login_url)
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"指令登录降级失败（加载登录页）: {exc}")
             return None
 
         parser = _FormParser()
         parser.feed(resp.text)
 
-        # 只保留同时具备用户名框 + 密码框的表单；无表单则默认 post 到登录页本身
+        # Retain forms with both username and password fields; default to posting to the login page itself if no form is present
         candidates = [
             f for f in parser.forms
             if any(i["type"] in ("text", "email") for i in f["inputs"])
@@ -157,11 +152,10 @@ async def _http_form_login(
                 data[i["name"]] = password
             elif i["type"] in ("text", "email"):
                 data[i["name"]] = username
-            else:  # hidden 及其它：保留页面默认值（如 CSRF token）
+            else:  # hidden and others: Retain the default values of the page (e.g., CSRF token)
                 data[i["name"]] = i.get("value", "")
 
-        # 2026-10-04：提交**凭证**前显式告知证书校验状态（此前硬编码 verify=False 且静默）。
-        # 账号密码会经此信道传输，校验关闭时可被中间人截获。
+        # 2026-10-04: Explicitly inform the certificate verification status before submitting credentials (previously hardcoded verify=False and silent).
         if not bool(settings.tls_verify):
             logger.warning("证书校验已关闭（VULNCLAW_TLS_VERIFY=1 可开启）："
                            "本次表单登录凭证可被中间人截获，仅在授权测试环境使用")
@@ -171,21 +165,18 @@ async def _http_form_login(
                 resp = await client.get(action, params=data)
             else:
                 resp = await client.post(action, data=data)
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions should not interrupt the main process
             logger.warning(f"指令登录降级失败（提交表单）: {exc}")
             return None
 
-        # 用 client.cookies：重定向(302) 下发的 Set-Cookie 会累积进 client 级 jar，
-        # 而最终 resp.cookies 只含最终响应自身，会漏掉登录会话 cookie。
         try:
             cookies = {k: v for k, v in client.cookies.items() if k and v}
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions should not interrupt the main process
             cookies = {k: v for k, v in resp.cookies.items() if k and v}
         if not cookies:
             logger.warning("指令登录降级：目标未下发任何 Cookie")
             return None
 
-        # 成功判据：提交后不再出现密码框，或正文出现用户名
         body = resp.text
         still_form = 'type="password"' in body.lower() or "type='password'" in body.lower()
         looks_logged = username.lower() in body.lower() or username.lower() in str(resp.url).lower()
@@ -208,14 +199,13 @@ async def _login_one(login_url: str, acct: Acct) -> Optional[Dict[str, str]]:
             )
             if cookies:
                 return cookies
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions should not interrupt the main process
             logger.warning(f"Playwright 登录异常，改用 HTTP 降级: {exc}")
 
     return await _http_form_login(login_url, acct.username, acct.password)
 
 
 # ============================================================
-# 多角色会话注册（供 IDOR / 越权引擎消费）
 # ============================================================
 
 async def _register_role_sessions(domain: str, role_cookies) -> None:
@@ -224,7 +214,7 @@ async def _register_role_sessions(domain: str, role_cookies) -> None:
         from vulnclaw.core.auth.session_manager import get_session_manager
 
         sm = get_session_manager()
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions should not interrupt the main process
         logger.warning(f"指令多角色注册跳过（session_manager 不可用）: {exc}")
         return
     for role, cookies in role_cookies:
@@ -235,12 +225,11 @@ async def _register_role_sessions(domain: str, role_cookies) -> None:
                 domain=domain,
             )
             logger.info(f"🔑 指令角色会话已注册: ins:{role or 'user'}（{len(cookies)} 条 Cookie）")
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"指令角色会话注册失败（{role or 'user'}）: {exc}")
 
 
 # ============================================================
-# 对外入口
 # ============================================================
 
 async def try_instruction_login(
@@ -262,11 +251,11 @@ async def try_instruction_login(
 
     n_total = len(ins.accounts)
     n_ok = 0
-    _role_cookies = []  # [(role, cookies)] 成功角色，供多角色越权注册
+    _role_cookies = []
     for idx, acct in enumerate(ins.accounts):
         try:
             cookies = await _login_one(login_url, acct)
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"指令登录异常（{acct.username}:{_MASKED}）: {exc}")
             continue
         if not cookies:

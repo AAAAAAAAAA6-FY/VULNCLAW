@@ -45,24 +45,20 @@ __all__ = [
 ]
 
 
-# 金额类字段名（中英文常见命名）
 _AMOUNT_FIELD_RE = re.compile(
     r"(?:^|[_\-.])(?:price|amount|total|money|fee|cost|sum|pay|payment|"
     r"price_?total|order_?amount|实付|金额|总价|价格|付费)(?:[_\-.]|$)",
     re.IGNORECASE,
 )
-# ID 类字段名
 _ID_FIELD_RE = re.compile(
     r"(?:^|[_\-.])(?:id|uid|user_?id|account_?id|order_?id|member_?id|"
     r"customer_?id|no|num)(?:[_\-.]|$)",
     re.IGNORECASE,
 )
-# "无权限/不存在"关键词：命中即说明服务端有鉴权，不算越权
 _NO_ACCESS_HINTS = (
     "unauthorized", "forbidden", "no permission", "not allowed", "access denied",
     "无权", "未授权", "禁止", "没有权限", "不存在", "not found", "404",
 )
-# 金额篡改候选值（由强到弱，命中即停）
 _TAMPER_VALUES = ("0.01", "0", "-1")
 
 
@@ -94,7 +90,6 @@ class MetamorphicEngine(BaseEngine):
     description = "元orphic 不变量探针 v1.0（金额篡改 / 重放幂等 / ID 越权候选）"
 
     # ------------------------------------------------------------------
-    # 通用参数级入口：不进通用池
     # ------------------------------------------------------------------
     async def check(
         self,
@@ -108,7 +103,6 @@ class MetamorphicEngine(BaseEngine):
         return None
 
     # ------------------------------------------------------------------
-    # 1) 金额篡改：客户端金额字段，服务端应重算
     # ------------------------------------------------------------------
     async def probe_price_tampering(
         self,
@@ -119,14 +113,8 @@ class MetamorphicEngine(BaseEngine):
         requester: Optional[Callable[..., Any]] = None,
         **opts
     ) -> Optional[Dict]:
-        # ⚠️ 2026-10-07（T1-5）：原为 `if not self._enabled() or not self._state_changing_allowed(): return None`
-        # —— 合并条件**静默返回**，产线入口无任何披露 ⇒ 3 个探针里2 个被关
-        # 而外部只看"探针数"⇒ 读起来像"跑过了没发现"。
-        # 实测：metamorphic_enabled=True 但 allow_state_changing=False
-        #   ⇒ probe_price_tampering / probe_replay_idempotency 均返回 None（仅 1/3 存活）。
-        # ⚠️ **门禁本身不是缺陷**（tests/test_metamorphic_engines.py 明确断言
-        #   需显式授权）—— 缺陷是**不可见性**，故只加日志、不改控制流。
-        #拆开两个条件，让日志能指明是哪个门禁挡的。
+        # ⚠️ **The access control itself is not a defect** (asserted explicitly in tests/test_metamorphic_engines.py
+        # Split two conditions to allow logs to specify which access control is blocked.
         if not self._enabled():
             logger.info(
                 "[metamorphic] 跳过探针：元态引擎未启用"
@@ -143,11 +131,11 @@ class MetamorphicEngine(BaseEngine):
         params = dict(params or {})
         fields = detect_amount_fields(params)
         if not fields:
-            return None  # 没有金额字段 -> 不适用本元规则
+            return None
 
         baseline = await self._send(endpoint, params, session, method, requester, **opts)
         if not self._ok(baseline):
-            return None  # 基线就失败，无法比较
+            return None  # Baseline failure, cannot be compared.
 
         for field in fields[:2]:
             original = str(params.get(field, ""))
@@ -160,10 +148,8 @@ class MetamorphicEngine(BaseEngine):
                 if not self._ok(resp):
                     continue
                 status, text = resp[0], resp[1] or ""
-                # 强证据：服务端把篡改值原样回显（说明直接采信了客户端金额）
                 echoed = tamper in text
                 if not echoed:
-                    # 弱证据：响应与基线显著不同且业务成功 -> 仅作候选，需复核
                     try:
                         has_diff, ratio = self.has_response_diff(
                             (baseline[0], baseline[1] or "", {}), (status, text, {}), threshold=0.2
@@ -208,7 +194,6 @@ class MetamorphicEngine(BaseEngine):
         return None
 
     # ------------------------------------------------------------------
-    # 2) 重放幂等：同一请求串行重放，应只产生一个资源
     # ------------------------------------------------------------------
     async def probe_replay_idempotency(
         self,
@@ -219,7 +204,7 @@ class MetamorphicEngine(BaseEngine):
         requester: Optional[Callable[..., Any]] = None,
         **opts
     ) -> Optional[Dict]:
-        # ⚠️ 2026-10-07（T1-5）：同上，拆开合并条件以便日志指明是哪个门禁。
+        # ⚠️ 2026-10-07 (T1-5): As above, split merged conditions for logs to specify which access control.
         if not self._enabled():
             logger.info(
                 "[metamorphic] 跳过探针：元态引擎未启用"
@@ -237,18 +222,18 @@ class MetamorphicEngine(BaseEngine):
 
         first = await self._send(endpoint, params, session, method, requester, **opts)
         if not self._ok(first):
-            return None  # 首次就没成功 -> 端点/参数不对，无法判定幂等
-        # 串行重放第二次（注意：不是并发，副作用可控在 2 次）
+            return None
+        # Serial replay second time (note: not concurrent, side effects are controllable within 2 times).
         second = await self._send(endpoint, params, session, method, requester, **opts)
         if not self._ok(second):
-            return None  # 第二次被拒 -> 存在幂等/去重，正常
+            return None
 
         ids_1 = extract_biz_identifiers(first[1] or "")
         ids_2 = extract_biz_identifiers(second[1] or "")
         if not ids_1 or not ids_2:
-            return None  # 拿不到资源标识 -> 无法证明产生了两个资源，fail-closed
+            return None
         if set(ids_1) & set(ids_2):
-            return None  # 两次是同一资源 -> 幂等正常
+            return None
 
         finding = {
             "url": endpoint,
@@ -282,7 +267,6 @@ class MetamorphicEngine(BaseEngine):
         return enrich_finding(finding, method=method)
 
     # ------------------------------------------------------------------
-    # 3) ID 越权候选（只读探测，零副作用）
     # ------------------------------------------------------------------
     async def probe_idor_candidate(
         self,
@@ -313,7 +297,7 @@ class MetamorphicEngine(BaseEngine):
                     continue
                 status, text = resp[0], resp[1] or ""
                 if self._looks_denied(text):
-                    continue  # 服务端有鉴权 -> 正常
+                    continue
                 try:
                     has_diff, ratio = self.has_response_diff(
                         (baseline[0], baseline[1] or "", {}), (status, text, {}), threshold=0.3
@@ -326,6 +310,7 @@ class MetamorphicEngine(BaseEngine):
                 finding = {
                     "url": self._with_param(endpoint, field, mv),
                     "type": "idor_candidate",
+                    "engine_confidence": "待人工验证", "manual_review": True,
                     "severity": "Medium",
                     "title": "越权候选：修改 ID 参数可获取不同的业务数据",
                     "description": (
@@ -355,7 +340,6 @@ class MetamorphicEngine(BaseEngine):
         return None
 
     # ------------------------------------------------------------------
-    # 批量：一次跑完适用的元规则（编排产线用）
     # ------------------------------------------------------------------
     async def probe_all(
         self,
@@ -369,14 +353,14 @@ class MetamorphicEngine(BaseEngine):
         """按适用性依次执行元规则，返回 findings（去重后）。"""
         out: List[Dict] = []
         for probe in (
-            self.probe_idor_candidate,       # 只读优先，零副作用
+            self.probe_idor_candidate,
             self.probe_price_tampering,
             self.probe_replay_idempotency,
         ):
             try:
                 f = await probe(endpoint, params, session=session, method=method,
                                 requester=requester, **opts)
-            except Exception as exc:  # noqa: BLE001 - 单条元规则失败不阻断其余
+            except Exception as exc:  # noqa: BLE001 - Single rule failure does not block the rest.
                 logger.debug(f"metamorphic {probe.__name__} 失败: {exc}")
                 continue
             if f:
@@ -384,7 +368,6 @@ class MetamorphicEngine(BaseEngine):
         return out
 
     # ------------------------------------------------------------------
-    # 工具方法
     # ------------------------------------------------------------------
     def _enabled(self) -> bool:
         return bool(settings.metamorphic_enabled)
@@ -456,7 +439,6 @@ class MetamorphicEngine(BaseEngine):
         return MetamorphicEngine._with_params(endpoint, {key: value})
 
     # ------------------------------------------------------------------
-    # 新范式入口：基于统一攻击面 ControlledPoint / RequestSpec
     # ------------------------------------------------------------------
     async def _send_spec(self, spec, session=None,
                          requester: Optional[Callable[..., Any]] = None, **opts):
@@ -489,8 +471,6 @@ class MetamorphicEngine(BaseEngine):
             s = str(p.value or "")
             looks_enumerable = (re.fullmatch(r"-?\d{1,18}", s)
                                 or re.fullmatch(r"[A-Za-z0-9_-]{4,32}", s))
-            # 路径段的"名字"就是值本身（如 /user/1001 没有参数名），
-            # 因此 PATH 点只要值可枚举就视为 ID 点。
             loc = getattr(getattr(p, "location", None), "value", str(getattr(p, "location", "")))
             if loc == "path":
                 if looks_enumerable:
@@ -523,13 +503,11 @@ class MetamorphicEngine(BaseEngine):
         pts = list(points) if points is not None else enumerate_points(spec)
         out: List[Dict] = []
 
-        # 1) ID 越权候选：只读，零副作用，默认执行
         for p in self.detect_id_points(pts)[:2]:
             f = await self._idor_on_point(spec, p, session, requester, **opts)
             if f:
                 out.append(f)
                 break
-        # 2) 金额篡改：会创建订单，需显式授权
         if self._state_changing_allowed():
             for p in self.detect_amount_points(pts)[:2]:
                 f = await self._price_on_point(spec, p, session, requester, **opts)
@@ -610,6 +588,7 @@ class MetamorphicEngine(BaseEngine):
             finding = {
                 "url": spec.url,
                 "type": "idor_candidate",
+                    "engine_confidence": "待人工验证", "manual_review": True,
                 "severity": "Medium",
                 "title": "越权候选：修改 ID 类可控点可获取不同的业务数据",
                 "description": (

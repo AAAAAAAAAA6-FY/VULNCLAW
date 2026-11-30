@@ -11,25 +11,23 @@ from typing import Dict, List, Optional
 
 # ============================================================
 
-# 合并自: modules/tools.py
 # ============================================================
 
 
 # modules/tools.py
 """工具调用封装：Arjun、Nuclei、FFUF、Interactsh 等"""
 
-import asyncio  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-import tempfile  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-import os  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-import json  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-import time  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import asyncio  # noqa: E402 - Deliberate env/sys.path precedence before import
+import tempfile  # noqa: E402 - Deliberate env/sys.path precedence before import
+import os  # noqa: E402 - Deliberate env/sys.path precedence before import
+import json  # noqa: E402 - Deliberate env/sys.path precedence before import
+import time  # noqa: E402 - Deliberate env/sys.path precedence before import
 
-from vulnclaw.core.timeout_resolver import resolve_timeout  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-from vulnclaw.core.logger import audit_suppressed, logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.timeout_resolver import resolve_timeout  # noqa: E402 - Deliberately prepend env/sys.path before import
+from vulnclaw.core.logger import audit_suppressed, logger  # noqa: E402 - Deliberately prepend env/sys.path before import
 
 
 # ============================================================
-# Arjun - 隐藏参数发现
 # ============================================================
 def _extract_arjun_params(data) -> List[str]:
     """从 arjun 的 JSON 输出提取参数名（兼容单目标/多目标/裸键多种结构）。
@@ -82,15 +80,12 @@ async def run_arjun(url: str, timeout: int = 30) -> List[str]:
       · 静默是 `-q`（不存在 `--silent`）
       · 结果 JSON 用 `-o <file>` 落盘最稳（stdout 以进度条/表格为主，不是 JSON）
     """
-    # 门禁必须与 run_tool 同口径：arjun 在 thirdparty/arjun/ 下，不在系统 PATH，
-    # 早期用 shutil.which("arjun") 判定会让本函数每次都提前返回空，
-    # 使治理目录声明的 param_discovery 能力（candidates: [arjun]）形同虚设。
+    # Access control must be consistent with run_tool: arjun is under thirdparty/arjun/ and not in the system PATH
     if not tool_available("arjun"):
         logger.warning("⚠️ arjun 未安装，跳过参数发现")
         return []
 
-    # 2026-10-25 P1-2：arjun 的 timeout 下限由**治目**决定（timeout_s=12s）。
-    # 放大倍数 4+60 是历史上为「arjun 要发几百个请求」定的正当放大，不是硬编码地板。
+    # Magnification factor 4+60 is a legitimate magnification set historically for 'arjun to send hundreds of requests', not a hardcoded floor.
     _arjun_auth_s, _arjun_src = resolve_timeout("arjun", None)
     out_fd, out_path = tempfile.mkstemp(suffix=".json", prefix="arjun_")
     os.close(out_fd)
@@ -98,20 +93,14 @@ async def run_arjun(url: str, timeout: int = 30) -> List[str]:
         result = await run_tool(
             "arjun",
             args=["-u", url, "-T", str(timeout), "-q", "-o", out_path],
-            # 见 docs/records/incidents/2026-09-20-arjun-timeout-breaker.md —— 原来 `timeout+30`（默认 60s）对参数爆破**太短**：arjun 要发几百个请求（`-T` 只是**单请求**上限）⇒ pornbox 真扫 `arjun 超时(60s)` ×10 → ToolGov 熔断 600s、全程零产出。故总超时随单请求上限同步放大：timeout × 4 + 60，地板 180s。
-            # 2026-10-25 P1-2：地板不再写死 180s —— 改由治目驱动。
-            # arjun 的放大是**正当的**（要发几百个请求，-T 只是单请求上限），
-            # 但地板值必须来自治目（arjun timeout_s=12s），
-            # 否则 tools.yaml 写 30s 而实际跑 180s，**口径分裂**。
-            # 地板来自治目值 × 放大倍数，**不再有写死的 180s** ——
-            # 写死地板会让 max() 永远取 180，治目的声明就完全失效。
-            # 放大倍数 4+60 保留：arjun 要发几百个请求，-T 只是单请求上限
-            # （见 docs/records/incidents/2026-09-20-arjun-timeout-breaker.md）。
+            # See docs/records/incidents/2026-09-20-arjun-timeout-breaker.md - The default `timeout+30` (60s) is too short for parameter brute force: arjun sends hundreds of requests (-T is just the single req...
+            # But the floor value must come from the system (arjun timeout_s=12s),
+            # Otherwise, tools.yaml writes 30s but runs 180s, **mismatched metrics**.
+            # Magnification factor 4+60 retained: arjun needs to send hundreds of requests, -T is just the single request limit
             timeout=max(_arjun_auth_s * 4 + 60, 30),
         )
 
         params: List[str] = []
-        # 优先读 JSON 落盘文件（最可靠）
         try:
             if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
                 with open(out_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -126,11 +115,8 @@ async def run_arjun(url: str, timeout: int = 30) -> List[str]:
             err = str(result.get("stderr") or result.get("error") or "")
             logger.debug(f"Arjun 执行失败: {err[:200]}")
         return params
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        # ⚠️ 2026-10-09 修（审计 `docs/records/SWALLOW_AUDIT_20261009.md`）：
-        #   原为 `logger.debug` ⇒ 失败只在 debug 级可见，而本函数是**产出型**
-        #   （返回 findings 喂给上层）⇒ Arjun 没跑/崩了，报告上完全看不出来。
-        #   ⚠️ **同文件 `:791 run_nuclei_async` 用的是 `logger.warning`** ⇒ 原本不一致。
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
+        # Originally was 'logger.debug' ⇒ Failure is only visible at debug level, while this function is **output-oriented**
         logger.warning(f"Arjun 运行异常（fail-closed，未产出任何发现）: {e}")
         return []
     finally:
@@ -142,9 +128,7 @@ async def run_arjun(url: str, timeout: int = 30) -> List[str]:
 
 
 # ============================================================
-# Nuclei - 漏洞扫描
 # ============================================================
-# P4-3: 技术栈 → Nuclei tags 映射（按指纹只加载相关模板，避免全量扫描）
 _TECH_TAG_MAP: Dict[str, List[str]] = {
     "spring": ["spring", "springboot"],
     "tomcat": ["tomcat", "apache"],
@@ -248,7 +232,7 @@ def nuclei_template_health(min_count: int = 300) -> tuple:
             count += sum(1 for f in files if f.endswith(('.yaml', '.yml')))
         ok = count >= int(min_count or 0)
         return count, ok
-    except Exception:  # noqa: BLE001 - 健康检查失败按不健康 fail-closed
+    except Exception:  # noqa: BLE001 - Health check failure is considered unhealthy fail-closed
         return 0, False
 
 
@@ -273,29 +257,23 @@ async def collect_line_targets(brief: dict, budget: int = 0) -> list:
     for lst in sources:
         for u in lst:
             if isinstance(u, dict):
-                # alive_assets 可能是 dict 列表（{url,status,...}），必须取 url 字段
+                # alive_assets may be a dict list ({url,status,...}), the url field must be taken
                 u = u.get("url", "")
             if not isinstance(u, str) or not u:
                 continue
             u = u.strip()
-            # 相对路径/非 http(s) scheme 交由调用方/上游处理（此处不拼接，避免双归一）
             if not u.startswith(("http://", "https://")):
                 continue
-            # 2026-10-30：校准端点闸门——/__baseline__ 这类 ground-truth 路由不进
-            # 扫描目标池（与 core/utils.merge_endpoints 的 _is_calibration_endpoint
-            # 同口径）。硬靶 8091 实测：baseline JSON 响应被 CVE 模板关键词弱匹配
-            # （Shellshock/Struts2），AI 复核又按"涉及已知 CVE"误判真实 ⇒ 2 条 FP。
             try:
                 from vulnclaw.core.utils import _is_calibration_endpoint as _is_calib
                 if _is_calib(u):
                     continue
-            except Exception:  # noqa: BLE001 - 导入失败不阻断目标收集
+            except Exception:  # noqa: BLE001 - Import failure does not block target collection
                 pass
             try:
                 p = _up(u)
-                # 端点级扫描目标：剥离 query/fragment，同一路径不同 query 视为同一端点
                 nu = p._replace(fragment="", query="").geturl().rstrip("/")
-            except Exception:  # noqa: BLE001 - 畸形 URL 直接丢弃
+            except Exception:  # noqa: BLE001 - Discard malformed URLs
                 continue
             key = nu.encode("utf-8", "replace")
             if key in seen:
@@ -328,20 +306,17 @@ async def run_nuclei_community_line(
                 f"整线 fail-closed 跳过（不产出、不误报）"
             )
             return []
-    except Exception as e:  # noqa: BLE001 - 健康检查异常按 fail-closed
+    except Exception as e:  # noqa: BLE001 - Health check exceptions fail-closed
         logger.warning(f"🚨 [Nuclei社区线] 模板健康检查异常: {e}（fail-closed）")
         return []
     targets = [str(target or "").rstrip("/")]
     try:
         extra = await collect_line_targets(brief or {}, budget)
         targets += [t for t in extra if t and t.rstrip("/") != (target or "").rstrip("/")]
-    except Exception:  # noqa: BLE001 - 目标收集失败不影响主域根
+    except Exception:  # noqa: BLE001 - Target collection failure does not affect the main domain root
         audit_suppressed()
-    # 见 docs/records/incidents/2026-09-22-nuclei-content-fold.md —— **内容折叠**：
-    # `collect_line_targets` 只做 URL 级去重（剥 query 后按路径），而同内容（body sha256
-    # 相同）的不同路径会全部进清单 ⇒ 11 目标 × 13786 模板 = 对**同一份内容**重复跑 11 遍
-    # （每轮 240s 超时、恒 0 结果）。此处同内容只保留 1 个代表；取不到指纹（非 200/非 HTML/
-    # 超时）的目标**一律保留**（fail-open，绝不误删）。
+    # (Each round 240s timeout, constant 0 results). This content is retained only once; targets that cannot be fingerprinted (non-200/Non-HTML,
+    # Timeout) are all **retained** (fail-open, never delete by mistake).
     try:
         if len(targets) > 2 and bool(int(settings.content_fold_enable or 0)):
             from vulnclaw.core.catch_all import (
@@ -357,27 +332,19 @@ async def run_nuclei_community_line(
                     "🔬 [Nuclei社区线] 内容折叠: %s → %s 个目标（%s 个同内容端点归并到代表）",
                     _before, len(targets), len(_plan),
                 )
-    except Exception:  # noqa: BLE001 - 折叠失败绝不影响扫描
+    except Exception:  # noqa: BLE001 - Collapsed failures do not affect scanning
         audit_suppressed()
 
     logger.info(f"🧬 [Nuclei社区线] 模板健康 OK({count}), 准备扫描 {len(targets)} 个目标(severity={severity}, timeout={timeout}s)")
-    # 审计M：nuclei 在本机/小站点常整体超时（真扫实证：每端点 300s、exit=-1、
-    # 输出 0B、0 结果），逐端点重试会把整轮预算烧光（extras 曾自适应给到 1704s，
-    # 而 nuclei 一条结果都没产出）。对策：
-    #   ① 单端点超时封顶（默认 120s）；
-    #   ② 连续"疑似超时"达阈值即熔断本轮剩余目标，不再逐个白等。
-    # 2026-10-25 P1-2：timeout 的**唯一权威是治目**（core/data/tool_directory.yaml
-    # 的 timeout_s，实测建议 599s = p95 夹逼下界）。
-    # 此前此处用 settings.nuclei_community_timeout_cap=120 硬封顶，
-    # 压过了 yaml 的 600s ⇒ **只改 yaml 永远不生效**（实测 204 条 "Timeout after 120s"）。
+    # Audit M: nuclei often times out on local/mini sites (actual evidence: each endpoint 300s, exit=-1,
+    # ① Single endpoint timeout capped at 120s (default);
+    # ② Continuous 'suspected timeout' reaches threshold to trip this round's remaining targets, no longer wait individually.
     #
-    # 现在：治目值为上限，调用点只能调低（安全阀）不能调高。
-    # 保留封顶的历史理由（逐端点重试会烧光整轮预算）由**熔断**承担，
-    # 而不是靠一个与治目矛盾的硬编码数字。
+    # Retain historical reasons for capping (retrying each endpoint would exhaust the entire round's budget) by **circuit breaking**,
+    # Not by a hardcoded number conflicting with the treatment goal.
     _auth_s, _auth_src = resolve_timeout("nuclei", None)
     _cap = int(settings.nuclei_community_timeout_cap or 0)
     if _cap > 0 and _cap < _auth_s:
-        # 调用点封顶值比治目更短 ⇒ 尊重它（安全阀），但如实标注这不是治目值
         _eff_s, _eff_src = _cap, "caller_safety_cap"
     else:
         _eff_s, _eff_src = _auth_s, _auth_src
@@ -402,7 +369,7 @@ async def run_nuclei_community_line(
             _t0 = time.monotonic()
             try:
                 rs = await run_nuclei_async(url, severity=severity, timeout=timeout)
-            except Exception:  # noqa: BLE001 - 单端点失败单独跳过，不阻断整线
+            except Exception:  # noqa: BLE001 - Skip single endpoint failure individually, do not block the entire line
                 logger.debug(f"[Nuclei社区线] 目标异常跳过: {url}")
                 _fail["n"] += 1
                 if _fail["n"] >= _max_fail:
@@ -412,7 +379,7 @@ async def run_nuclei_community_line(
                     )
                 return
             _elapsed = time.monotonic() - _t0
-            # 无结果且耗时逼近超时上限 → 判为"疑似超时"，而非"目标确实干净"
+            # No result and time close to timeout limit → judged as 'suspected timeout', not 'target is indeed clean'
             if not rs and _elapsed >= timeout * 0.9:
                 _fail["n"] += 1
                 if _fail["n"] >= _max_fail:
@@ -435,10 +402,7 @@ async def run_nuclei_community_line(
                 r["line_target"] = url
                 out.append(r)
 
-    # 2026-09-19：多目标批量路径（NUCLEI_BATCH_TARGETS=1 且目标>1 时启用）。
-    # 逐端点调用的问题不是"并发不够"，而是**每个端点都要重新加载 2.7 万模板元数据**——
-    # 目标一多，固定开销线性叠加；批量 `-l` 让 nuclei 自己并发，启动只付一次。
-    # 零行为变更：默认关闭，关闭时完全走原逐端点路径（保留其熔断语义）。
+    # Zero-behavior change: default off, off goes completely through the original single endpoint path (retaining its circuit breaking semantics)
     _batch_on = bool(settings.nuclei_batch_targets) and len(targets) > 1
     if _batch_on:
         _bto = max(int(timeout), min(int(timeout) * 2, int(settings.nuclei_run_timeout or 600)))
@@ -450,7 +414,7 @@ async def run_nuclei_community_line(
             _brs = await run_nuclei_async(
                 targets[0], severity=severity, timeout=_bto, targets=targets[1:]
             )
-        except Exception as _be:  # noqa: BLE001 - 批量失败按"本轮无结果"处理（不阻断主流程）
+        except Exception as _be:  # noqa: BLE001 - Handle batch failures as 'no results this round' (do not block main process)
             logger.warning(f"🧬 [Nuclei社区线] 批量调用失败: {_be}")
         for r in _brs or []:
             _k = (r.get("template") or "", r.get("matched") or "", r.get("url") or "")
@@ -460,26 +424,20 @@ async def run_nuclei_community_line(
                 continue
             seen_key.add(_kk)
             r = dict(r)
-            # 批量模式下 line_target 取该结果自己的 url（nuclei 结果自带），否则退回首个目标
+            # In batch mode, line_target takes the URL of the result itself (nuclei results include it), otherwise revert to the first target
             r["line_target"] = str(r.get("url") or "").rstrip("/") or targets[0]
             out.append(r)
     else:
         await asyncio.gather(*(_scan_one(u) for u in targets), return_exceptions=True)
 
-    # D 方案补充：Nikto Web 漏洞扫描（声明未接线的 web_probe 能力）。
-    # 仅在主域根跑一次（不摊到端点预算，避免耗时爆炸）；结果与 nuclei 同源去重 +
-    # 走同一 verify_nuclei_with_ai_async 验证（FP 安全）。缺失/超时/崩溃均 fail-closed。
+    # Use the same verify_nuclei_with_ai_async verification (FP security). Missing, timed out, or crashed all fail-closed.
     if tool_available("nikto"):
         try:
-            # 2026-10-25 P1-2 补漏：此处原为 max(60, min(int(timeout or 120), 300))，
-            # 是**同一病灶的最后一处遗漏** —— 治目给 nikto 声明 timeout_s=30，
-            # 但 max(60, ...) 把地板抬到 60s，且 min(..., 300) 又把上限压到 300s
-            # ⇒ 治目声明**两头都失效**（写 30 得 60；写 599 得 300）。
-            # 改法与其他调用点一致：治目是权威，调用点只保留「不高于治目」的安全阀。
+            # Consistent with other call points: the treatment goal is authoritative, the call point retains only 'not higher than treatment goal' security valves.
             _nikto_auth_s, _nikto_src = resolve_timeout("nikto", None)
             _nikto_out_s = int(timeout or 0)
             if _nikto_out_s > 0 and _nikto_out_s < _nikto_auth_s:
-                # 外层（nuclei 批量）给的更紧预算时取更紧者，但**不得反向抬高**
+                # Take the stricter one given by the outer layer (nuclei batch), but **do not raise it in reverse**
                 _nikto_eff_s, _nikto_eff_src = _nikto_out_s, "caller_tighter_budget"
             else:
                 _nikto_eff_s, _nikto_eff_src = _nikto_auth_s, _nikto_src
@@ -504,7 +462,7 @@ async def run_nuclei_community_line(
                 out.append(r)
             if nikto_rs:
                 logger.info(f"🧬 [Nikto补充] 主域根 → {len(nikto_rs)} 条候选并入社区线")
-        except Exception:  # noqa: BLE001 - 补充扫描异常不影响社区线
+        except Exception:  # noqa: BLE001 - Additional scan exceptions do not affect the community line
             logger.debug("[Nikto] 补充扫描异常跳过")
 
     logger.info(f"🧬 [Nuclei社区线] 完成：{len(targets)} 目标 → {len(out)} 条候选")
@@ -531,8 +489,6 @@ def pick_workflow(tech_stack: Optional[List[str]] = None) -> str:
     try:
         from pathlib import Path as _P
         wf_dir = None
-        # 从本文件向上找含 thirdparty/nuclei-templates/workflows 的目录
-        # （不写死 parents[N]，避免目录层级调整后静默失效）
         for base in _P(__file__).resolve().parents:
             cand = base / "thirdparty" / "nuclei-templates" / "workflows"
             if cand.is_dir():
@@ -596,13 +552,12 @@ async def update_nuclei_templates(timeout: int = 300) -> bool:
     except asyncio.TimeoutError:
         logger.warning(f"🧬 [Nuclei] 模板更新超时 ({timeout}s)")
         return False
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.warning(f"🧬 [Nuclei] 模板更新异常: {e}")
         return False
 
 
 # ============================================================
-# P1-5：原生 YAML 模板解释器一致性审计（开关 native_templates_compare，默认关）
 # ============================================================
 async def _native_template_audit(
     target: str,
@@ -625,13 +580,12 @@ async def _native_template_audit(
     if not os.path.isdir(base):
         logger.debug("🧬 [原生模板审计] 模板目录不存在，跳过")
         return
-    # 递归收集体积内的 .yaml/.yml
     files: List[str] = []
     for root, _dirs, names in os.walk(base):
         for n in sorted(names):
             if n.lower().endswith((".yaml", ".yml")):
                 files.append(os.path.join(root, n))
-                if len(files) >= max_templates * 4:  # 预放大：部分会被 MVP 边界跳过
+                if len(files) >= max_templates * 4:
                     break
         if len(files) >= max_templates * 4:
             break
@@ -639,9 +593,11 @@ async def _native_template_audit(
         return
     native_hits: Dict[str, Dict] = {}
     try:
-        import aiohttp
-        to = aiohttp.ClientTimeout(total=max(5, min(timeout, 30)))
-        async with aiohttp.ClientSession(timeout=to) as session:
+        # 2026-11-17 pool convergence (audit #15): shared lane; per-request
+        # timeout lives in run_template (20s kwarg at the call site below).
+        from vulnclaw.core.utils import get_shared_session as _gss
+        session = await _gss()
+        if True:
             attempted = 0
             for path in files:
                 if attempted >= max_templates:
@@ -653,7 +609,7 @@ async def _native_template_audit(
                 res = await run_template(tmpl, target.rstrip("/"), session, timeout=20)
                 if res:
                     native_hits[str(res.get("template_id") or res.get("type") or "?")] = res
-    except Exception as e:  # noqa: BLE001 - 审计绝不影响主链路
+    except Exception as e:  # noqa: BLE001 - Auditing must not affect the main chain
         logger.debug(f"🧬 [原生模板审计] 执行异常（忽略）: {e}")
         return
     if not native_hits:
@@ -692,7 +648,7 @@ def _parse_nuclei_stats(stderr: str) -> List[Dict]:
                 continue
             if isinstance(d, dict) and "percent" in d:
                 out.append(d)
-    except Exception:  # noqa: BLE001 - 统计串坏掉不影响扫描结果
+    except Exception:  # noqa: BLE001 - Statistics failure does not affect the scan results
         audit_suppressed()
     return out
 
@@ -712,9 +668,6 @@ def _nuclei_stats_usage(stats: List[Dict]) -> Dict:
     _cov = _int("percent")
     _req = _int("requests")
     _err = _int("errors")
-    # 裁决口径（实测依据见 _runtime_cache/tmp/stats_probe.txt）：
-    # 死端口也会报 percent=100，所以「不可达」只能靠 errors >= requests 认定；
-    # 反过来 percent<90 说明模板没跑完 —— 这两种都不能被读成「扫完无发现」。
     if _req is None or _req <= 0:
         _verdict = "unknown"
     elif _err is not None and _err >= _req:
@@ -730,7 +683,6 @@ def _nuclei_stats_usage(stats: List[Dict]) -> Dict:
         "request_errors": _err,
         "matched": _int("matched"),
         "templates_loaded": _int("templates"),
-        # complete = 可以当「扫完无发现」用；其余三种一律不能。
         "coverage_verdict": _verdict,
     }
 
@@ -759,7 +711,11 @@ def _parse_nuclei_output(output_file: str) -> List[Dict]:
                     info = data.get('info', {}) or {}
                     results.append({
                         'template': data.get('template-id', ''),
-                        'severity': data.get('severity', ''),
+                        # 2026-11-24 (cve-repro checklist #7) targeted fix: nuclei 3.x
+                        # JSONL puts severity under info.severity; the top-level key
+                        # is absent, so every parsed finding carried severity='' and
+                        # downstream severity attribution broke. Fall back to info.
+                        'severity': data.get('severity', '') or info.get('severity', ''),
                         'info': info.get('description', '') or info.get('name', ''),
                         'matched': data.get('matched-at', ''),
                         'url': data.get('host', ''),
@@ -769,25 +725,17 @@ def _parse_nuclei_output(output_file: str) -> List[Dict]:
                     logger.warning(
                         f"🧬 [Nuclei] JSON 解析失败（L{line_no}）: {e} line[:120]={line[:120]}"
                     )
-    except Exception as e:  # noqa: BLE001 - 解析异常按"返回已解析部分"处理
+    except Exception as e:  # noqa: BLE001 - Parse exceptions are handled as 'return parsed part'
         logger.warning(f"🧬 [Nuclei] 结果解析异常（返回已解析部分 {len(results)} 条）: {e}")
     return results
 
 
 
 
-# ==== 2026-10-25（清单4：单点依赖显式降级）====
-# 事实（实测）：template_scan 能力在 tool_directory.yaml 里 candidates 只有
-# [nuclei]，builtin_fallback: none。run_nuclei_async 在三种情况下 return []：
-#   ① nuclei 不可执行（:630 load_tool_config 为空）→ 只打 warning；
-#   ② 模板目录缺失/不可用（:663 fail-closed）→ 只打 warning；
-#   ③ run_tool 抛异常 / 进程通信超时且 -o 无产出 → warning；
-# 三者返回的 [] 与「nuclei 真跑了、目标确实干净」**完全同形**，上层
-# （phases_recon.recon_nuclei / dag.executor）无法区分 ⇒ 静默漏报。
+# ==== 2026-10-25 (List 4: Explicit downgrade of single-point dependencies) ====
+# ③ run_tool throws exception / process communication timeout and -o no output → warning;
 #
-# 降级目的地刻意**不是**另一个外部工具（没有第二候选），而是**已在跑的**
-# 本地检测引擎池（engines/ 下 100 个 Engine 类，经 phases_executor 的
-# engine_allowlist 调度，零二进制依赖）+ cross_verify 的规则化对照。
+# engine_allowlist scheduling, zero binary dependencies) + cross_verify rules-based comparison.
 _NUCLEI_CAPABILITY = "template_scan"
 _NUCLEI_FALLBACK_PATH = (
     "local_engines: vulnclaw.engines 的本地检测引擎池（engine_allowlist_for 调度，"
@@ -805,6 +753,19 @@ def _nuclei_degrade(reason: str, *, target: str = "", call_site: str = "") -> No
     _NUCLEI_DEGRADED.append({"reason": str(reason)[:200],
                              "target": str(target)[:200],
                              "fallback": _NUCLEI_FALLBACK_PATH})
+    # 2026-11-20 修复（假覆盖来源）：降级路径原来**不写**质量快照，于是调用方
+    # `last_nuclei_quality()` 读到的是**上一次成功运行**留下的 degraded=False
+    # ⇒ record_hits(degraded=False) ⇒ 面板线的"0 命中"被当成"工具说干净" ⇒ 引擎闭嘴。
+    # 超时/异常/二进制缺失/目录缺失都走这里，所以在这里统一把快照置为 degraded=True。
+    try:
+        global _LAST_QUALITY
+        _LAST_QUALITY = {
+            "requests": 0, "errors": 0, "coverage": 0.0, "matched": 0,
+            "degraded": True, "reason": str(reason)[:200],
+            "call_site": str(call_site or ""),
+        }
+    except Exception:  # noqa: BLE001 - 快照写入失败不得影响降级记账
+        pass
     logger.warning(
         f"🧬 [Nuclei] 降级：{reason}"
         f"（能力 {_NUCLEI_CAPABILITY} 无第二候选 ⇒ 本轮模板扫描产出为 0，"
@@ -818,17 +779,29 @@ def _nuclei_degrade(reason: str, *, target: str = "", call_site: str = "") -> No
             target=str(target or ""), source="cve_nuclei",
             call_site=str(call_site or ""),
         )
-    except Exception:  # noqa: BLE001 - 账本故障不得影响扫描
+    except Exception:  # noqa: BLE001 - Account failure must not affect scanning
         audit_suppressed()
 
 
-# 进程内降级记录（诊断/单测用；不参与任何控制流判定）
 _NUCLEI_DEGRADED: List[dict] = []
 
 
 def nuclei_degraded_events() -> List[dict]:
     """返回本进程内 nuclei 的降级记录（只读副本；供诊断与单测断言）。"""
     return [dict(x) for x in _NUCLEI_DEGRADED]
+
+#: 最近一次 nuclei 运行的**质量快照**（run_nuclei_async 每次覆盖写）。
+#: 调用方用它决定命中索引是否可信：degraded=True ⇒ 只登记"跑过"，不许登记"干净"。
+_LAST_QUALITY: Dict = {}
+
+
+def last_nuclei_quality() -> Dict:
+    """返回最近一次 nuclei 运行的质量快照（requests/errors/coverage/degraded/reason）。"""
+    try:
+        return dict(_LAST_QUALITY)
+    except Exception:  # noqa: BLE001 - 快照读取失败按"未知"处理（调用方会按 degraded 兜底）
+        return {}
+
 
 async def run_nuclei_async(
     target: str,
@@ -840,6 +813,8 @@ async def run_nuclei_async(
     template_ids: Optional[List[str]] = None,
     workflow: Optional[str] = None,
     targets: Optional[List[str]] = None,
+    template_dirs: Optional[List[str]] = None,
+    per_call_timeout: Optional[int] = None,
 ) -> List[Dict]:
     """
     异步运行 Nuclei 扫描，返回结果列表。
@@ -861,14 +836,10 @@ async def run_nuclei_async(
         )
         return []
 
-    # P4-3: 按技术栈构建 tags（显式传入 tags 优先级最高）
     tag_list = [str(t).strip() for t in (tags or []) if str(t).strip()]
     if not tag_list and settings.nuclei_tags_from_stack and tech_stack:
         tag_list = build_tags_from_tech(tech_stack)
 
-    # E2: nuclei 模板分档 —— 按 nuclei_template_tier 收窄默认 severity，控制扫描耗时。
-    # 仅当调用方沿用默认全量 severity 时才应用档位；显式指定窄 severity 的调用
-    # （如定向 CVE 复扫 severity="critical,high"）保持原样，不受影响。
     if severity == "critical,high,medium,low":
         _tier_sev = {
             "fast": "critical,high",
@@ -880,7 +851,7 @@ async def run_nuclei_async(
             severity = _tier_sev
             logger.info(f"🧬 [Nuclei] 按模板档位 {settings.nuclei_template_tier} 收窄 severity -> {severity}")
 
-    # 见 docs/records/incidents/2026-09-19-nuclei-missing-template-dir.md —— 此前**从不传 `-t`**，nuclei 乃用默认 `~/nuclei-templates`，而 scan_main 把 HOME/USERPROFILE 重定向到 `_runtime_cache/tools` ⇒ 目录不存在 ⇒ 退化为联网找模板并静默等到被超时杀掉（实测 >75s 零输出、5/5 目标复现）。故显式传 `-t <模板目录>` + `-disable-update-check`，目录不可用则 fail-closed。
+    # See docs/records/incidents/2026-09-19-nuclei-missing-template-dir.md —— Previously never passed `-t`, nuclei used default `~/nuclei-templates`, while scan_main redirected HOME/USERPROFILE to `_ru...
     _tdir = str(settings.nuclei_template_dir or "").strip()
     _tdir_abs = os.path.expanduser(_tdir) if _tdir else ""
     if _tdir_abs and not os.path.isabs(_tdir_abs):
@@ -888,7 +859,7 @@ async def run_nuclei_async(
             from vulnclaw.paths import PROJECT_ROOT as _PROJECT_ROOT_DIR
 
             _tdir_abs = os.path.join(str(_PROJECT_ROOT_DIR), _tdir_abs)
-        except Exception:  # noqa: BLE001 - 解析失败按未配置处理（fail-closed）
+        except Exception:  # noqa: BLE001 - Handle parsing failure as not configured (fail-closed)
             _tdir_abs = ""
     if not _tdir_abs or not os.path.isdir(_tdir_abs):
         _nuclei_degrade(
@@ -898,18 +869,14 @@ async def run_nuclei_async(
         )
         return []
 
-    # 创建临时输出文件
     with tempfile.NamedTemporaryFile(mode='w+', suffix='.json', delete=False) as f:
         output_file = f.name
 
     code = -999
     out = err = ""
-    cmd = ""  # 提前初始化：异常分支（如超时/run_tool 直接抛错）也会引用它
-    target_file = ""  # 批量模式（-l）的临时目标清单；finally 中清理
+    cmd = ""  # Pre-initialization: Exception branches (such as timeout/run_tool throwing errors directly) will also refer to it
+    target_file = ""
     try:
-        # 多目标批量（`-l`）：nuclei 每次启动都要加载 2.7 万模板的元数据（Windows 上数十秒），
-        # 逐目标起进程等于把这份**固定开销重复付 N 次**；批量一次只付一次（内部自带并发）。
-        # 单目标/未传 targets 时保持 `-u` 原行为（零行为变更）。
         _tlist = [str(t).strip() for t in (targets or []) if str(t).strip()]
         if _tlist:
             _base_t = str(target).strip()
@@ -926,33 +893,22 @@ async def run_nuclei_async(
             )
         else:
             _target_arg = ["-u", target]
-        # 见 docs/records/incidents/2026-10-31-nuclei-rate-limit-starves-scan.md ——
-        # `-c` 此前**从不传**，nuclei 只能吃默认并发 25。实测同一端点（critical,high，
-        # 4252 模板 / 10205 请求）：并发 25 ⇒ RPS 38（288s）；并发 50 ⇒ RPS 47（218s）；
-        # 并发 150 且 `-rl 300` ⇒ RPS 95（109s）。限流 `-rl` 是天花板、并发是实际吞吐，
-        # 两个都受制时改任意一个都不动 RPS —— 故此处必须同时显式给 `-c`。
+        # If both are constrained, change neither to modify RPS —— hence both `-c` must be explicitly given here.
         args = _target_arg + [
             "-severity", severity,
             "-o", output_file,
-            "-timeout", str(settings.nuclei_per_host_timeout),
+            # 2026-11-22：per_call_timeout 供"低档/大目录"调用方单独压低单请求超时
+            # （实测：http/miscellaneous 整目录若遇 /security.txt 类挂起，120s 会把整条
+            #  线掐掉且 nuclei -o 只在结束时写盘 ⇒ 结果全丢；15s ⇒ 最坏 36.1s 全部落地）。
+            # 默认 None ⇒ 沿用全局 settings.nuclei_per_host_timeout（不改变既有调用行为）。
+            "-timeout", str(int(per_call_timeout) if per_call_timeout else settings.nuclei_per_host_timeout),
             "-retries", str(settings.nuclei_retries),
             "-rl", str(settings.nuclei_rate_limit),
             "-c", str(max(1, int(settings.nuclei_concurrency or 1))),
         ]
-        # 见 docs/records/incidents/2026-09-20-nuclei-template-not-recursive.md —— `-t <模板库根目录>` **不递归**：根目录下只有协议子目录（实测 top_level_yaml=0）⇒ nuclei 报 `no templates found`、整轮全灭，而平台自检是**递归**统计报 OK(13786)，两套口径不一致长期掩盖了这个 P1。故逐个显式传协议子目录（workflows 走 `-w`；helpers/profiles/cve_index 排除）。
-        # 2026-10-31（第二道瓶颈，实测数据见 docs/records/incidents/
         # 2026-10-31-nuclei-protocol-dirs-collapse-rps.md）：
-        # 原来**无差别**加载 8 个协议子目录，但绝大多数模板与本目标协议无关，
-        # 且无关协议的分支在 HTTP 目标上会**空转到超时**，把整轮 RPS 拖死。
-        #   http 单独          ⇒ 10205 请求 / RPS 206 / 53.7s
-        #   http + ssl         ⇒ 10250 请求 / RPS  28 / 370.9s   （+317s！）
-        #   8 个子目录全挂      ⇒ 10556 请求 / RPS  26 / 401.4s
-        # ⇒ `ssl` 子目录是主要拖累（对 http:// 目标逐个 TLS 握手 + 超时重试），
-        #   其余 dns/network/cloud/headless/javascript/file 同理。
-        # 修法：按目标 scheme 选协议子目录（http 恒选；https 追加 ssl；
-        # 裸主机名才追加 dns/network）。file/cloud/headless/javascript 与
-        # 常规 http(s) 目标无关，默认不加载，需要时用
-        # `NUCLEI_EXTRA_PROTOCOL_DIRS` 显式追加（逗号分隔）。
+        # And branches unrelated to protocols will loop to timeout on HTTP targets, dragging down the entire RPS round.
+        # ⇒ The `ssl` subdirectory is the main drag (individual TLS handshake + timeout retry for http:// targets),
         _tl = str(target or "").strip().lower()
         _want = ["http"]
         if _tl.startswith("https://"):
@@ -969,23 +925,29 @@ async def run_nuclei_async(
             if _e not in _want:
                 _want.append(_e)
         _tpl_subs = [d for d in _want if os.path.isdir(os.path.join(_tdir_abs, d))]
-        # 见 docs/records/incidents/2026-11-01-nuclei-cves-subdir-dominates-runtime.md ——
-        # `http/cves` 独占 4320 条模板，是整轮耗时来源：含 cves 398.7s（平台路径实测，
-        # 超 120s cap 三倍），排除后其余 16 子目录仅 17.7s / 3532 请求 / percent=100。
-        # 故按子目录细化加载：http 拆成它下面的二级目录逐个 `-t`，默认剔除 cves；
-        # CVE 由 `-id` 定向复扫承担（recon 已知组件版本时精确命中）。
         #
-        # 2026-11-05：选择逻辑抽到模块级纯函数 `_select_nuclei_template_dirs()`，
-        # 生产与测试**共用同一份实现**。原因：早先测试只能在源码里 grep 字符串，
-        # 变异（`if not _has_cves` → `if False`）时守卫照样全绿 —— 假通过。
+        # Production and testing use the same implementation. Reason: Early testing could only grep strings in source code,
+        # Variations (`if not _has_cves` → `if False`) still pass all guards green —— false positive.
         _include_cve = bool(settings.nuclei_include_cve_templates)
         _id_list_pre = [str(i).strip() for i in (template_ids or []) if str(i).strip()]
-        # ⚠️ `_wf` 在**后面**（约 :1019）才定义（workflow 优先、与 -id 互斥），
-        # 这里不能引用它 —— 引用了就是 `UnboundLocalError`（本会话刚踩过一次）。
-        # 因此判据只用 `template_ids`：有 id 就一定要让 cves 可见；
-        # 若同时给了 workflow，后面的 `if id_list and not _wf` 会跳过 `-id`，
-        # 此时多加载一个 cves 目录无害（workflow 自带 flow，`-t` 不会生效）。
-        _tpl_paths = _select_nuclei_template_dirs(
+        # 2026-11-19：允许调用方**显式指定模板目录**（相对模板库根的路径，如
+        # "http/exposed-panels"）。用途：暴露面板线要跑 medium/low 档的 panels/exposures，
+        # 而 CVE 线的 critical,high 会把它们全过滤掉。显式目录不存在时退回自动选择，
+        # 绝不静默跑成"整库"或"零模板"（后者会让平台把「没跑」渲染成「没洞」）。
+        _explicit_dirs = []
+        for _d in (template_dirs or []):
+            _rel = str(_d or "").strip().replace("/", os.sep)
+            if not _rel:
+                continue
+            _abs_d = os.path.join(_tdir_abs, _rel)
+            # 2026-11-20：接受**单个模板文件**（nuclei -t 本来就支持文件）。
+            # 只认目录 ⇒ 文件路径被 logger 静默丢弃 ⇒ "定向行"接 technologies/ 这类
+            # 目录外模板时，加载 0 条还看不到异常（假覆盖第三形态）。
+            if os.path.isdir(_abs_d) or os.path.isfile(_abs_d):
+                _explicit_dirs.append(_abs_d)
+            else:
+                logger.warning("🧬 [Nuclei] 指定的模板目录不存在，忽略: %s", _abs_d)
+        _tpl_paths = _explicit_dirs or _select_nuclei_template_dirs(
             _tdir_abs, _tpl_subs, include_cve=_include_cve,
             needs_cve_dir=bool(_id_list_pre),
         )
@@ -998,29 +960,17 @@ async def run_nuclei_async(
             )
         else:
             args.extend(["-t", _tdir_abs])
-        # 见 docs/records/incidents/2026-11-01-nuclei-max-host-error-aborts-scan.md ——
-        # nuclei 默认 `-mhe 30`，命中 30 个请求错误就**跳过整台主机**并正常退出，
-        # 平台只看到 exit=0 + 空 `-o`，误判为"扫完无发现"（实测覆盖只剩 4%）。
-        # 靶场/带 WAF 的目标错误量上千，必须关掉这个熔断，覆盖才完整。
+        # Target field/targets with WAF have thousands of errors, this circuit breaker must be turned off for complete coverage.
         if bool(settings.nuclei_disable_max_host_error):
             args.append("-nmhe")
-        # 见 docs/records/incidents/2026-11-01-nuclei-cves-subdir-dominates-runtime.md ——
-        # `-sj` 让 nuclei 把 {percent, requests, total, errors, matched} 写到 stderr，
-        # 这是平台唯一能判断「模板真的跑完了吗」的信号源。缺了它，
-        # 「覆盖 4% 就 exit 0」与「扫完无发现」在平台侧完全同形。
-        # 实测（_runtime_cache/tmp/stats_probe.txt）：`-silent` 不影响 stderr 输出。
         args.extend(["-sj", "-si", "5"])
         args.append("-disable-update-check")
-        # 见 docs/records/incidents/2026-09-29-nuclei-interactsh-hang.md —— nuclei 启动即向**境外 interactsh OOB** 注册客户端，本环境不可达 ⇒ 卡在 `178.128.212.209:443` 握手：进程活着、CPU 78s 只 +0.7s、**一个目标请求都不发**（平台侧即"卡死"，且让整轮扫描在 recon 阶段白等）。NUCLEI_NO_INTERACTSH=1 ⇒ 传 `-no-interactsh` 跳过注册（代价：放弃 OOB 型模板）。
         if bool(settings.nuclei_no_interactsh):
             args.append("-no-interactsh")
             logger.info("🧬 [Nuclei] 已禁用内置 interactsh OOB 注册"
                         "（NUCLEI_NO_INTERACTSH=1；避免卡在不可达的境外 OOB 服务端）")
-        # 先落一份命令串：异常/超时分支要在 run_tool 返回之前就用到它
+        # First record a command string: Exception/timeout branches must be used before run_tool returns
         cmd = "nuclei " + " ".join(args)
-        # 2026-09-17：workflow 优先 —— `-w` 走 Nuclei 的多步攻击链引擎
-        # （版本探测 → 对应 CVE → 后续利用），而不是"单模板单请求"。
-        # 与 -id/-tags **互斥**：workflow 自带 flow 编排，叠加模板选择逻辑会互相干扰。
         _wf = str(workflow or "").strip()
         if _wf:
             if not os.path.exists(_wf):
@@ -1028,17 +978,9 @@ async def run_nuclei_async(
             else:
                 args.extend(["-w", _wf])
                 logger.info(f"🧬 [Nuclei] 使用 workflow 多步编排: {_wf}")
-        # Z1.2：指定模板 ID 时用 -id 精确命中（覆盖 tags 无法匹配的 CVE 模板）
         id_list = [str(i).strip() for i in (template_ids or []) if str(i).strip()]
         if id_list and not _wf:
-            # 2026-11-05 修（实测 testasp 03:19:51 `[FTL] Could not run nuclei: no templates provided for scan`）：
-            # 按子目录细化加载时**默认剔除 http/cves**（2026-11-01 性能事故的既定取舍），
-            # 但 CVE 定向复扫恰恰是 `-id CVE-xxxx` 指名的那些模板 —— 它们**全在** http/cves 里。
-            # 于是同一份 args 里 `-t …（不含 cves）` + `-id CVE-..` ⇒ nuclei 找不到能匹配的
-            # 模板 ⇒ 立刻 FTL 退出、requests=0、percent 溢出成 2^63。平台侧表现是
-            # 「12 个 CVE 模板均无匹配」——把「没跑」谎报成「没洞」。
-            # 选择逻辑已由 `_select_nuclei_template_dirs(needs_cve_dir=True)` 保证
-            # cves 目录在 `-t` 集合里（见上方调用），这里只需追加 `-id`。
+            # By default, exclude http/cves when loading by subdirectory (2026-11-01 performance incident's established choice),
             logger.info(
                 "🧬 [Nuclei] 指定了 %d 个模板 id ⇒ 模板集合已含 http/cves"
                 "（否则 -id 指向的 CVE 模板不在集合内，工具会 FTL 退出）",
@@ -1048,7 +990,6 @@ async def run_nuclei_async(
         if tag_list and not id_list and not _wf:
             args.extend(["-tags", ",".join(tag_list)])
         if exclude_severity:
-            # P4-3: Info 级模板默认跳过，减少无效噪声
             args.extend(["-exclude-severity", exclude_severity])
         logger.info(
             f"🧬 [Nuclei] 启动: target={target} severity={severity} "
@@ -1060,7 +1001,6 @@ async def run_nuclei_async(
                 f"🧬 [Nuclei] 本次启用 tags: {', '.join(tag_list)}"
                 + (f"（跳过 {exclude_severity} 级模板）" if exclude_severity else "")
             )
-        # 覆盖度只能进程跑完才拿到 ⇒ 传 callable，run_tool 在 finally 里求值。
         def _usage_of(_res):
             try:
                 _r = _res or {}
@@ -1068,14 +1008,12 @@ async def run_nuclei_async(
                     str(_r.get("stderr") or "") + "\n"
                     + str(_r.get("stderr_tail") or "")
                 ))
-            except Exception:  # noqa: BLE001 - 度量失败绝不影响主返回
+            except Exception:  # noqa: BLE001 - Failure metrics do not affect the main return
                 return {}
 
         tool_result = await run_tool("nuclei", args=args, timeout=timeout,
                                      usage_extra=_usage_of)
-        # 2026-10-25（清单4）：run_tool 判失败且 -o 一个字节都没有 ⇒ 工具根本没跑成。
-        # 判据用 file_size==0 而不是 exists()：output_file 已被 NamedTemporaryFile
-        # 预创建，路径恒存在；也不能用 code!=0（nuclei 发现漏洞时本就非 0 退出）。
+        # 2026-10-25 (List 4): run_tool fails and -o results in zero bytes ⇒ The tool did not run at all.
         if not tool_result.get("success") \
                 and not (os.path.exists(output_file) and os.path.getsize(output_file) > 0):
             _nuclei_degrade(
@@ -1086,10 +1024,6 @@ async def run_nuclei_async(
         out = tool_result.get("stdout", "")
         err = tool_result.get("stderr", "")
         cmd = tool_result.get("cmd", "nuclei " + " ".join(args))
-        # ---- 覆盖度裁决（2026-11-01）：把「跑完了吗」和「有发现吗」分开 ----
-        # 判据只认 -sj 的终态快照，不看 -o 字节数（空文件既可能是干净也可能是没跑）。
-        # `stderr` 被 `_STDERR_LIMIT=500` 砍了头部，终态 stats 在 `stderr_tail` 里；
-        # 两段拼起来解析，`_parse_nuclei_stats` 取最后一条即终态快照。
         _stats = _parse_nuclei_stats(
             str(err or "") + "\n" + str(tool_result.get("stderr_tail") or "")
         )
@@ -1097,6 +1031,30 @@ async def run_nuclei_async(
         _cov = _usage.get("coverage_percent")
         _req = _usage.get("requests")
         _errn = _usage.get("request_errors")
+        # 2026-11-19：把本轮「运行质量」记到模块级，供调用方登记进命中索引。
+        # 为什么必须有这道闸：实测 1278 请求 / errors=1025 / matched=0 —— 工具名义上
+        # 「跑过」，实际八成请求失败；若把这种运行当成「覆盖且干净」，下游引擎会闭嘴
+        # ⇒ 假阴性。degraded 的判定口径：拿不到统计(未知)、报错率 >=50%、覆盖 <90%。
+        _degraded = True
+        _reason = ""
+        if not _stats:
+            _reason = "未拿到 -sj 统计（覆盖率未知）"
+        elif _req and _errn is not None and _req > 0 and (_errn / float(_req)) >= 0.5:
+            _reason = "报错率 %.0f%%（%d/%d 请求失败）" % (100.0 * _errn / _req, _errn, _req)
+        elif _cov is not None and _cov < 90:
+            _reason = "覆盖仅 %s%%" % _cov
+        else:
+            _degraded = False
+        global _LAST_QUALITY
+        _LAST_QUALITY = {
+            "target": str(target or ""),
+            "requests": int(_req or 0),
+            "errors": int(_errn or 0),
+            "coverage": _cov,
+            "degraded": _degraded,
+            "reason": _reason,
+            "ts": time.time(),
+        }
         if not _stats:
             logger.warning("🧬 [Nuclei] 未拿到 -sj 统计（stderr 无 stats 行）"
                            "⇒ 本轮无法判断覆盖度，0 命中只能记为「未知」")
@@ -1134,7 +1092,6 @@ async def run_nuclei_async(
             else:
                 results = _parse_nuclei_output(output_file)
         logger.info(f"🧬 [Nuclei] 解析完成，共 {len(results)} 条结果")
-        # P1-5：原生模板一致性审计（开关默认关；只读对比，不影响主结果）
         if settings.native_templates_compare:
             try:
                 await _native_template_audit(
@@ -1144,7 +1101,7 @@ async def run_nuclei_async(
                 logger.debug(f"🧬 [原生模板审计] 未执行: {e}")
         return results
     except asyncio.TimeoutError:
-        # 见 docs/records/incidents/2026-09-19-nuclei-timeout-drop-partial.md —— 超时不再直接丢弃结果：nuclei 的 `-o` 是**增量写**，原先 `return []` 会把已确认的命中一起丢掉（纯漏报，且与模板选择无关）。这里解析已写入的部分结果，模板/severity/tags 一律不动（不漏报、不改误报面）。
+        # See docs/records/incidents/2026-09-19-nuclei-timeout-drop-partial.md —— Timeout no longer directly discards results: nuclei's `-o` is **incremental write**, the original `return []` would discard...
         logger.warning(
             f"🧬 [Nuclei] 进程通信超时 (> {timeout + 30}s)；保留已写入的部分结果"
             f"（-o 为增量写）；cmd={' '.join(cmd)}"
@@ -1152,11 +1109,9 @@ async def run_nuclei_async(
         _partial = _parse_nuclei_output(output_file)
         if _partial:
             logger.warning(f"🧬 [Nuclei] 超时前已写入 {len(_partial)} 条命中，已保留（未丢弃）")
-        # 2026-10-26 P1（体检报告复核）：超时分支原**不落降级事件** ⇒ 超时返回的
-        # []/部分结果与「目标真干净」同形 —— 而超时恰是 nuclei 最常见的失败形态
-        # （历史：光模板元数据加载就可能耗 600s）。这也和 directory_ffuf 的超时分支
-        # **有**落事件不一致。修法：空结果时照常落 `_nuclei_degrade`（有部分结果时
-        # 不落，避免把"跑了一半"记成"整线失效"——与异常分支的语义一致）。
+        # 2026-10-26 P1 (Re-examination of Health Check Report): Timeout branch originally did not log **degradation events** ⇒ Timeout returns
+        # []/partial results are the same as 'target is clean' —— and timeout is the most common failure form of nuclei
+        # (History: just loading template metadata might take 600s). This also applies to the timeout branch of directory_ffuf
         if not _partial:
             _nuclei_degrade(
                 f"进程通信超时 (> {timeout + 30}s) 且无部分结果可保留；"
@@ -1164,12 +1119,12 @@ async def run_nuclei_async(
                 target=target, call_site="cve_nuclei.run_nuclei_async",
             )
         return _partial
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.warning(
             f"🧬 [Nuclei] 运行异常: {e} (exit={code})；stderr[:300]={(err or '')[:300]}"
         )
-        # 2026-10-25（清单4）：异常返回的 [] 与「真跑且干净」同形 —— 必须落降级事件，
-        # 否则模板扫描整段失效在账本/报告里查无此事。
+        # 2026-10-25 (List 4): Exceptional return [] is the same as 'actually ran and clean' —— must log degradation events,
+        # otherwise the template scan fails completely without a trace in the ledger/report.
         _nuclei_degrade(
             f"运行异常 {type(e).__name__}: {e}；stderr[:200]={(err or '')[:200]}",
             target=target, call_site="cve_nuclei.run_nuclei_async",
@@ -1179,21 +1134,18 @@ async def run_nuclei_async(
         if os.path.exists(output_file):
             try:
                 os.unlink(output_file)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 audit_suppressed()
         if target_file and os.path.exists(target_file):
             try:
-                os.unlink(target_file)  # 批量模式临时目标清单
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                os.unlink(target_file)
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 audit_suppressed()
 
 
 # ============================================================
-# Nikto - Web 漏洞扫描补充引擎（web_probe 能力，声明未接线 → 本函数接线）
 # ============================================================
-# 中文 Windows 下 perl 会因 locale(936) 在数值比较处崩（nikto.pl:155 `numeric ne`），
-# 必须给子进程注入 LC_ALL=C 等环境变量（经 run_tool 的 env 参数，仅作用于本次进程、
-# 且与 os.environ 合并不覆盖 PATH，perl 才能被解析到）。
+# Must inject LC_ALL=C and other environment variables into the subprocess (via run_tool's env parameter, only affects this process,
 _NIKTO_ENV = {
     "LC_ALL": "C",
     "LANG": "C",
@@ -1251,7 +1203,7 @@ async def run_nikto(target: str, timeout: int = 180) -> List[Dict]:
                     if not isinstance(v, dict):
                         continue
                     msg = (v.get("msg") or "").strip()
-                    # 连接失败/扫描器自身错误不是漏洞，过滤
+                    # Connection failure/scanner error is not a vulnerability, filter out
                     if not msg or v.get("id") == "FAIL" \
                             or "unable to connect" in msg.lower():
                         continue
@@ -1268,10 +1220,8 @@ async def run_nikto(target: str, timeout: int = 180) -> List[Dict]:
             logger.debug(
                 f"[Nikto] 执行失败: {str(result.get('stderr') or result.get('error'))[:200]}")
         return findings
-    except Exception as e:  # noqa: BLE001 - 补充扫描异常 fail-closed，不影响主流程
-        # ⚠️ 2026-10-09 修（审计 `docs/records/SWALLOW_AUDIT_20261009.md`）：
-        #   原为 `logger.debug` ⇒ 失败只在 debug 级可见（Nikto 是**补充扫描源**，
-        #   崩了之后报告上完全看不出来）。同文件 `:791` 用的是 `logger.warning`。
+    except Exception as e:  # noqa: BLE001 - Supplement scan exceptions fail-closed without affecting the main process
+        # Originally `logger.debug` ⇒ Failure is only visible at debug level (Nikto is a **supplementary scan source**,
         logger.warning(f"[Nikto] 运行异常（fail-closed，未产出任何发现）: {e}")
         return []
     finally:

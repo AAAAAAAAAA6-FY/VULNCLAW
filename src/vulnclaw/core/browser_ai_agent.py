@@ -48,7 +48,14 @@ def _get_timeout() -> int:
 
 def _get_profile_dir(profile_name: str = "chrome_profile_a") -> str:
     """获取跨平台兼容的配置文件目录"""
-    profile_dir = os.path.join(tempfile.gettempdir(), f"pentest_{profile_name}")
+    # 2026-11-19：tempfile 在本机会静默回退到 cwd（TEMP 不可写），Playwright 在该路径上 EPERM。
+    # 优先用项目运行目录（可写、可控），探测失败再退回系统临时目录。
+    try:
+        from vulnclaw.core.utils import _runtime_cache_dir
+        _base = os.path.join(_runtime_cache_dir(), "tmp", "browser")
+    except Exception:  # noqa: BLE001 - 运行目录不可用时退回临时目录
+        _base = tempfile.gettempdir()
+    profile_dir = os.path.join(_base, f"pentest_{profile_name}")
     os.makedirs(profile_dir, exist_ok=True)
     return profile_dir
 
@@ -139,7 +146,7 @@ class BrowserAIAgent:
                 await self.playwright.stop()
             self._started = False
             logger.info("🌐 浏览器代理已停止")
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Error-tolerant path, single-point exception must not interrupt main process
             logger.warning(f"浏览器关闭失败: {e}")
 
     async def _capture_request(self, route):
@@ -154,7 +161,7 @@ class BrowserAIAgent:
                 })
                 if len(self.captured_requests) > 500:
                     self.captured_requests = self.captured_requests[-500:]
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Error-tolerant path, single-point exception must not interrupt main process
             audit_suppressed()
         await route.continue_()
 
@@ -175,7 +182,7 @@ class BrowserAIAgent:
                                                      "application/xml", "text/xml", "text/css",
                                                      "application/javascript", "text/javascript")):
                     body = await response.text()
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Error-tolerant path, single-point exception must not interrupt main process
                 body = ""
             pair = {
                 "url": url,
@@ -189,7 +196,7 @@ class BrowserAIAgent:
             self.captured_pairs.append(pair)
             if len(self.captured_pairs) > 1000:
                 self.captured_pairs = self.captured_pairs[-1000:]
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Error-tolerant path, single-point exception must not interrupt main process
             audit_suppressed()
 
     async def passive_crawl(self, start_url: str, timeout: int = 30) -> List[Dict]:
@@ -206,11 +213,11 @@ class BrowserAIAgent:
             try:
                 await self.page.goto(start_url, wait_until="networkidle",
                                      timeout=min(timeout * 1000, 60000))
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                 try:
                     await self.page.goto(start_url, wait_until="load",
                                          timeout=min(timeout * 1000, 60000))
-                except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                     logger.warning(f"⚠️ [PassiveCrawl] 页面加载超时/失败: {e}")
             await asyncio.sleep(3)
             try:
@@ -218,7 +225,7 @@ class BrowserAIAgent:
                 await asyncio.sleep(2)
                 await self.page.evaluate("window.scrollTo(0, 0)")
                 await asyncio.sleep(1)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 pass
             try:
                 current_url = self.page.url
@@ -247,15 +254,15 @@ class BrowserAIAgent:
                                              timeout=min(timeout * 500, 15000))
                         visited += 1
                         await asyncio.sleep(2)
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                         pass
                 if current_url != start_url:
                     try:
                         await self.page.goto(start_url, wait_until="networkidle",
                                              timeout=min(timeout * 500, 15000))
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                         pass
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 audit_suppressed()
             pairs = list(self.captured_pairs)
             logger.info(f"🕵️ [PassiveCrawl] 完成: {len(pairs)} 个请求/响应对, "
@@ -304,12 +311,12 @@ class BrowserAIAgent:
                 "new_apis": list(set(apis)),
                 "console_errors": [log for log in self.console_logs if log['type'] in ('error', 'warning')]
             }
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"页面分析失败: {e}")
             return {"url": self.page.url, "elements": [], "new_apis": []}
 
     async def decide_action(self, analysis: Dict, history: List[str]) -> Dict:
-        # T12: 收口到注册表（browser.decide_action / .system），逐字保留、只换引用。
+        # T12: Close to registry (browser.decide_action / .system), retain verbatim, only change references.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -339,7 +346,7 @@ class BrowserAIAgent:
             if match:
                 return json.loads(match.group())
             return {"action": "finish", "reasoning": "无法解析"}
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return {"action": "finish", "reasoning": "AI决策失败"}
 
     async def execute_action(self, action: Dict) -> bool:
@@ -361,7 +368,7 @@ class BrowserAIAgent:
             logger.info(f"🖱️ AI 点击: {selector} ({action.get('reasoning', '')})")
             try:
                 await self.page.click(selector, timeout=5000)
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.warning(f"常规点击失败，尝试按文本查找: {e}")
                 reasoning = action.get('reasoning', '')
                 keywords = re.findall(r'[\u4e00-\u9fa5]+', reasoning)
@@ -374,7 +381,7 @@ class BrowserAIAgent:
                             return True
                 try:
                     await self.page.evaluate(f"document.querySelector('{selector}')?.click()")
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     logger.warning("JS点击也失败，跳过")
                     self._consecutive_failures += 1
                     if self._consecutive_failures >= 3:
@@ -399,7 +406,7 @@ class BrowserAIAgent:
 
             try:
                 await self.page.goto(start_url, wait_until="networkidle", timeout=_get_timeout())
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 await self.page.goto(start_url, timeout=_get_timeout())
 
             await asyncio.sleep(3)
@@ -430,7 +437,6 @@ class BrowserAIAgent:
             }
 
         finally:
-            # ===== 修复：确保浏览器被关闭，防止僵尸进程 =====
             await self.stop()
 
     async def _get_current_forms(self):
@@ -442,7 +448,7 @@ class BrowserAIAgent:
                     inputs: Array.from(f.querySelectorAll('input')).map(i => ({name: i.name, type: i.type}))
                 }))
             """)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return []
 
 

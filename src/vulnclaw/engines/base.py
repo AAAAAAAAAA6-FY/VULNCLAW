@@ -29,40 +29,23 @@ from vulnclaw.core.detectors.spa_detector import SpaFingerprintDetector
 from vulnclaw.core.reflective_validator import ReflectiveValidator
 
 
-# P1-15b：WAF 绕过失败记忆的有效期（秒）——超时后允许再试（目标/策略可能已变）
+# P1-15b: Effective duration (seconds) for WAF bypass failure memory——retry allowed after timeout (target/policy may have changed)
 _WAF_BYPASS_FAILED_TTL = 900.0
-# P1-15c：字符级 difflib 的单侧长度上限（difflib 为 O(n·m)，
-# "1MB 基线 vs 短响应" 会把扫描挂死；超长时退化为词集合 Jaccard）
 _DIFFLIB_MAX_CHARS = 20000
-# P1-15c：响应归一化（`_normalize_response`）的体积上限——超过直接跳过归一化
 _NORMALIZE_MAX_CHARS = 100_000
 
-# 2026-11-08（WAF 误判导致真漏洞漏报）：正文侧弱签名的匹配约束。
-# 事故：testaspnet.vulnweb.com/ReadNews.aspx?id=1 是可实锤注入点
-#   · `1 OR 1=1` → 22936B vs 基线 13528B（布尔差分）
-#   · `1;WAITFOR DELAY '0:0:5'--` → +4.8s（MSSQL 堆叠时间注入）
-# 而 sqli 引擎返回 NO HIT。根因不在注入判据，在 WAF 检测：签名 `F5` 只有两个
-# 字符，命中的是响应里一段 base64 中间的 "f5" 子串；`detect_waf()` 因此返回
-# `f5_bigip`，SQLiEngine.check 判"WAF 阻断"，`_note_waf_block` 连续两次达
-# `_WAF_BLOCK_BAIL` 就 `break` 掉该参数**全部**后续检测 —— 放弃的那一刻，真差分
-# 其实已经测出来了。教训：弱签名留在正文侧不是错，缺的是**匹配约束**。
-_WAF_BODY_SIG_MIN_LEN = 4      # 短于此的签名只允许在响应头命中（头是强证据面）
-_WAF_BODY_TOKEN_MIN_LEN = 40   # 命中若被包在这么长的 token 里，忽略（base64 blob）
-_WAF_BODY_TOKEN_SCAN_CAP = 200 # 单侧向 token 边界回溯的最大字符数
+# Incident: testaspnet.vulnweb.com/ReadNews.aspx?id=1 is a confirmed injection point
+_WAF_BODY_SIG_MIN_LEN = 4
+_WAF_BODY_TOKEN_MIN_LEN = 40
+_WAF_BODY_TOKEN_SCAN_CAP = 200
 _B64_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/=_-.")
 
 
-# 2026-11-08（WAF 族级 bail）：WAF 按**语法规则**拦截，不是按参数拦截。
-# 事故：hard_lab 的 /waf_sqli 只拦 " or " 族，但 bail 判定是**参数级**的
-# （同一参数被拦 2 次 ⇒ break 掉该参数全部后续 payload）⇒ 唯一能过的
-# `2 AND 1=1` 根本没发出去 ⇒ 真实布尔盲注漏报
-# （tests/test_detection_line1.py::test_sqli_waf_bypass_boolean_detected 长期红）。
-# 修法：阻断计数下沉到**族**维度 —— 同族被拦达阈值 ⇒ 只放弃该族（后续同族 payload
-# 不再发请求）；多族都被拦（WAF 泛规则而非单规则）才放弃整个参数。
-_WAF_FAMILY_BAIL = 2         # 同族被拦达到该次数 ⇒ 放弃该族
-_WAF_ABANDON_FAMILIES = 2    # 至少这么多族被拦 ⇒ 放弃整个参数
-_WAF_PROTECTED_FAMILIES = ('time',)  # 时间盲注是独立检测面，未尝试过不得放弃参数
-_WAF_GLOBAL_BAIL = 4  # 单参数累计被拦次数硬封顶：族级化后不能对全拦目标逐族无限发包
+# Incident: hard_lab's /waf_sqli blocks only " or " but bail judgment is **parameter-level**
+_WAF_FAMILY_BAIL = 2
+_WAF_ABANDON_FAMILIES = 2
+_WAF_PROTECTED_FAMILIES = ('time',)  # Time-based blind injection is an independent detection aspect; do not give up parameters without trying.
+_WAF_GLOBAL_BAIL = 4
 
 
 def classify_payload_family(payload):
@@ -138,15 +121,8 @@ class WafBlockTracker:
         """
         self._total += 1
         self._counts[family] = self._counts.get(family, 0) + 1
-        # 2026-11-09 修（test_detection_line1.py::test_sqli_waf_bypass_boolean_detected
-        # 随机漏报的真实根因）：旧实现只看累计拦截次数做全局封顶，而混淆变体会系统性
-        # 额外吃配额 —— obfuscate_payload() 把空格换成注释符、大小写混合、OR 换成 ||，
-        # 这类变体既命中 WAF 的注释符规则被 403，又因为不再含 " or " 被
-        # classify_payload_family 归入 other 族 ⇒ 只探测 OR 族就可能产生 or+other
-        # 共 3~4 次拦截 ⇒ total 触顶 ⇒ abandon_param ⇒ AND/quote/time 族一次都没发出
-        # 就被丢弃。是否加混淆由 random.random() 决定 ⇒ 同一用例时红时绿（实测 10 连跑
-        # 有 4 次全无 finding）。封顶本意只是不对全拦目标无限发包，而"全拦"的定义必须是
-        # 剩余族里没有未尝试过的 —— 否则封顶就变成了随机漏报发生器。
+        # There were 4 times with no findings. The intention of the cap is not to block all target packets indefinitely, but the definition of "blocking" must be
+        # There are no untried ones left in the remaining set — otherwise, the cap would become a random false positive generator.
         _untried = self.untried_families(remaining)
         if self._total >= self._global_bail and not _untried:
             self._exhausted.add(family)
@@ -161,9 +137,6 @@ class WafBlockTracker:
     def protected_pending(self, families):
         """受保护族（如时间盲注）是否还没被尝试过。"""
         if self._total >= self._global_bail and not self.untried_families(families):
-            # 全局封顶已触发 **且** 剩余族全都被拦过 ⇒ 受保护族不再续命。
-            # 2026-11-09：旧实现只看 total 就无条件放弃，与 note_block 的新语义打架 ——
-            # 混淆变体在其它族上吃满配额时，时间盲注族（一次都没发过请求）会被一起丢掉。
             return False
         fam_set = set(families or ())
         for _f in self._protected:
@@ -213,17 +186,11 @@ def _body_signature_hits(resp_lower: str, sig: str) -> bool:
         start = idx + 1
 
 
-# 2026-10-18（反射型自证误报修复）：传输层哨兵 / 护栏降级文本的前缀。
-# core/utils.py:_http_request 在失败、去重、熔断、预算、护栏拦截时一律
-# **返回 status=0 且正文是下面这些字符串**（从不抛异常）。这些字符串里常常
-# 含 127.0.0.1 / localhost / egress / 端口号 等 token，注入类引擎若把它当
-# "服务端响应体"，就会把"我自己发出去的 payload"读成漏洞证据
-# （实测 /ldap 响应是 <pre>welcome</pre>，SSRF finding 的 evidence 却写
-#  "响应中包含目标地址: 127.0.0.1"）。
+# In core/utils.py, the _http_request method must handle failure, deduplication, circuit breaking, budget, and guard interception uniformly.
 _TRANSPORT_SENTINEL_PREFIXES = (
     "[REQUEST-",            # [REQUEST-FAILED] / [REQUEST-DEDUPLICATED] / [REQUEST-BREAKER] /
                             # [REQUEST-BUDGET] / [REQUEST-KILLSWITCH] …
-    "Blocked by egress/",   # egress/SSRF guard 降级提示（无 [REQUEST-] 前缀）
+    "Blocked by egress/",
 )
 
 
@@ -250,14 +217,12 @@ def is_transport_sentinel(status, text) -> bool:
     return False
 
 
-# 2026-10-20（R9 实测）：重试策略必须**分档**，不能对哨兵一律退避重试。
-# R9 证据：per-host 预算耗尽后日志出现 187 条 [REQUEST-BUDGET] 哨兵，每条按
-# scan_max_retries=3 各重试 3 次、每次 sleep(1s) ⇒ 约 560s 纯等待，占 scan 阶段
-# 总耗时（602s）的大半，且第 2-4 次必然同样失败（预算/熔断/急停/去重都是**控制面
-# 决策**，重试不会改变结论）。只有**瞬时传输失败**才值得重试。
+# (Tested on 2026-10-20 [R9]): The retry strategy must be **tiered**, not to retreat and retry for sentinels uniformly.
+# Most of the total time (602s) is spent, and the 2nd to 4th attempts are bound to fail as well (budget/circuit breaking/emergency stop/deduplication are all **control surface
+# decisions, and retries will not change the conclusion). Only **instant transmission failure** is worth retrying.
 _RETRYABLE_SENTINEL_PREFIXES = (
-    "[REQUEST-FAILED]",     # 连接被重置 / 超时 / DNS 抖动 —— 瞬时，值得重试
-    "Blocked by egress/",   # 护栏判定依赖运行时状态，重试可能放行
+    "[REQUEST-FAILED]",     # Connection reset/timeout/DNS fluctuation — instant, worth retrying
+    "Blocked by egress/",   # Guard determination depends on runtime status, and retries may allow passage
 )
 
 
@@ -282,7 +247,6 @@ def is_retryable_transport_failure(status, text) -> bool:
             return True
     for prefix in _TRANSPORT_SENTINEL_PREFIXES:
         if body.startswith(prefix):
-            # 非白名单的哨兵 = 控制面决策（去重/熔断/预算/急停），立即放弃
             return False
     return True
 
@@ -303,18 +267,9 @@ def is_server_output(status, text) -> bool:
     return bool(str(text or "").lstrip())
 
 
-# 2026-11-08（70 条报告取证事故）：**反射 ≠ 报错**。
+# (On 2026-11-08 [70 reports of evidence accidents]): **Reflection ≠ Error**. (e.g., "Invalid property class.module..."), it must be recognized.
 #
-# 真实扫描（testaspnet，报告 report_http___testaspnet_vulnweb_com_20261108_045548_*）
-# 产出 70 条，其中 Spring4Shell 16 条 + prototype_pollution 8 条**全部不可复现**。
-# 根因不是签名表长短，是判据方向反了：
-#   if sig in text_lower and sig not in normal_text.lower():  报 High
-# 而 payload 本身就是 `class.module.classLoader...`，目标把 query 原样拼进
-# `<form action>` / 链接 ⇒ **只要反射就 100% 命中**，且必然 `sig not in 基线`。
-# 判据实际证明的是"我把 payload 发出去了并看到了它"，不是"服务端解析了它"。
 #
-# 这类误报比漏报更毒：它稳定复现、每次都报、参数换一个就多一条，
-# 会把报告淹没成噪声（本次 70 条里 34% 属此族）。
 _REFLECT_WINDOW_CHARS = 400
 
 
@@ -329,7 +284,6 @@ def _payload_fragments(payload: str, min_len: int = 6) -> List[str]:
         piece = part.strip()
         if len(piece) >= min_len and piece not in out:
             out.append(piece)
-    # 整串本身也是强反射证据
     if len(raw) >= min_len and raw not in out:
         out.insert(0, raw)
     return out
@@ -388,7 +342,7 @@ def find_signature_outside_payload(body: str, signatures, payload: str) -> str:
     text_l = text.lower()
     payload_l = str(payload or "").lower()
     spans: List[Tuple[int, int]] = []
-    for variant in _payload_variants(payload_l):
+    for variant in (v.lower() for v in _payload_variants(payload_l)):
         _start = 0
         while True:
             _idx = text_l.find(variant, _start)
@@ -400,12 +354,7 @@ def find_signature_outside_payload(body: str, signatures, payload: str) -> str:
         sig_l = str(sig or "").lower()
         if not sig_l:
             continue
-        # 签名是 payload 组成部分时的处置（2026-11-08 二次修正）：
-        #   ① 响应里连 payload 都没找到（spans 空）⇒ 分不清「服务端自己吐的」
-        #      与「以编码/变形形态回显的」⇒ 保守跳过，不放行（误报比漏报毒）；
-        #   ② 响应里确实反射了 payload ⇒ 用区间排除法：落在反射区间内的是回声，
-        #      落在区间外的才是服务端独立输出（例如 Spring 真的抛了
-        #      「Invalid property class.module...」），此时必须认。
+        # ⇒ The fallback pool **must** exclude requires_artifact engines; their calls can only be enqueued by explicit producers.
         if sig_l in payload_l and not spans:
             continue
         pos = text_l.find(sig_l)
@@ -418,7 +367,7 @@ def find_signature_outside_payload(body: str, signatures, payload: str) -> str:
 def build_curl_command(url: str, method: str = "GET", data=None, headers: Optional[Dict] = None) -> str:
     """P2-5: 生成可执行的 curl 复现命令（供各引擎 findings 使用）。"""
     from urllib.parse import urlencode
-    url = ensure_scheme(url, "https")  # 补全 scheme，避免 curl 把无协议 URL 当文件名
+    url = ensure_scheme(url, "https")
     parts = ["curl", "-s", "-i", "-X", method]
     for k, v in (headers or {}).items():
         parts.append(f"-H '{k}: {v}'")
@@ -434,8 +383,8 @@ def enrich_finding(
     finding: Dict,
     method: str = "GET",
     headers: Optional[Dict] = None,
-    normal_resp: Optional[tuple] = None,  # (status, text, headers) 现响应
-    attack_resp: Optional[tuple] = None,  # (status, text, headers) 载荷响应, 非空才回填证据
+    normal_resp: Optional[tuple] = None,
+    attack_resp: Optional[tuple] = None,
 ) -> Dict:
     """P2-5: 为 finding 补充 reproduction_steps 与 curl_command（报告 PoC 复现）。"""
     f = dict(finding)
@@ -450,17 +399,16 @@ def enrich_finding(
             steps.append(f"2. 在参数 {param} 注入恶意载荷，观察响应是否符合漏洞特征（见上方证据）。")
         steps.append("3. 对比正常/恶意请求的响应差异，确认漏洞可复现。")
         f["reproduction_steps"] = "\n".join(steps)
-    # A 方案: 引擎侧证据回填（可选参数攻击响应非空时）——给 AI 验证大脑喂响应侧客观证据
     if attack_resp is not None and len(attack_resp) >= 2 and attack_resp[1]:
         _a_status, _a_text = attack_resp[0], str(attack_resp[1] or "")
         if _a_text.strip():
             try:
-                from vulnclaw.ai.v100.evidence_pack import _smart_truncate
+                from vulnclaw.ai.orchestration.evidence_pack import _smart_truncate
 
                 f["response_preview"] = _smart_truncate(
                     _a_text, budget=2000, markers=("syntax", "root:", "uid=", "<script", "{{", "127.0.0.1")
                 )
-            except Exception:  # noqa: BLE001 - 打包器未就绪不影响旧路径
+            except Exception:  # noqa: BLE001 - Packager not ready does not affect old paths
                 f["response_preview"] = _a_text[:2000]
             if normal_resp is not None and len(normal_resp) >= 2:
                 _b_status = normal_resp[0]
@@ -494,7 +442,7 @@ def _query_oob_via_module(finding: Dict) -> Optional[Dict]:
     """
     try:
         from vulnclaw.core import oob_channel as _oc
-    except Exception:  # noqa: BLE001 - B 侧模块未就绪
+    except Exception:  # noqa: BLE001 - B-side module not ready
         return None
     token = finding.get("oob_token") or finding.get("url") or ""
     getter = getattr(_oc, "get_oob_evidence", None)
@@ -558,19 +506,12 @@ def attach_oob_evidence(finding: Dict) -> Dict:
     return f
 
 
-#: chain_info.http_status 的取值键序：与 core/baseline.py::_STATUS_KEYS 同口径
-#: （status 优先，兼容 http_status / status_code），并补 http_code —— 导入型
-#: finding 可能带该键（全仓目前只有 ai/burp.py 的日志串用它）；不凭空造键名。
 _CHAIN_STATUS_KEYS = ("status", "http_status", "status_code", "http_code")
 
-#: evidence 里的「响应片段」形态：引擎把服务端字节贴进证据时才会出现。
-#: R16 实证："[context=body] <pre>1 row: id=<script>alert(1)</script></pre>"
 _RESPONSE_FRAGMENT_RE = re.compile(
     r"context\s*=\s*[A-Za-z_-]+|<pre\b|<script\b|</script>|<\?php|\{\{.*?\}\}", re.I
 )
 
-#: 引擎自证类布尔字段（键名均真实存在于引擎产出：web_injection_engines.py:899-944、
-#: web_file_engines.py:311）。为 True 即代表引擎已用差分/反射/时间盲注自证过。
 _ECHO_VERIFIED_FLAGS = (
     "ab_verified",
     "reflection_verified",
@@ -579,7 +520,6 @@ _ECHO_VERIFIED_FLAGS = (
     "lfi_verified",
 )
 
-#: 旧判据（向后兼容，不许删）：中文/英文关键词分支
 _ECHO_KEYWORD_RE = re.compile(r"反射|回显|reflect|echo|状态码|差异", re.I)
 
 
@@ -658,10 +598,6 @@ def annotate_chain_info(finding: Dict, url: str, param: str) -> Dict:
         for k in ("ssrf", "ssr", "upload", "上传", "lfi", "文件包含", "cmdi", "rce", "命令执行")
     )
     echo_feature = _evidence_echo_signal(f)
-    # 2026-10-21 R19 修复：phases_verify._technical_signal_present 读的是**顶层**
-    # echo_feature / has_response_diff，而本函数此前只把判定写进 chain_info ⇒
-    # 键位错配使带真实回显证据的 finding（如 Struts2 OGNL 数学回显）在 verify 阶段
-    # 被判「无技术信号」，落到未确认分支后蒸发。chain_info 结构保持不变。
     f["echo_feature"] = bool(echo_feature)
     ratio = f.get("diff_ratio")
     if ratio is not None and not isinstance(ratio, bool):
@@ -717,38 +653,15 @@ class BaseEngine(ABC):
     ab_verify_threshold: float = 0.25
     time_based_threshold: float = 4.5
 
-    # 2026-10-09：**样本型引擎**标记。
-    # 默认 False = 目标型引擎（吃 URL，HTTP 语义）。
-    # 置 True = 只吃**本地样本路径**（PE/ELF/APK/DEX/…），对 URL 无意义。
     #
-    # 为什么需要这个标记：`phases_taskgen` 的覆盖率兜底会**把每个已注册引擎都塞进
-    # 调度池**（见该文件「引擎池 = engine_priority + 全量注册引擎」注释），并用扫描
-    # target（一个 URL）当参数。样本型引擎被这样调起来只会：逐条 WARNING + 零产出，
-    # 且**在覆盖率统计里伪装成"该能力已覆盖"**——即本项目反复出现的「注册 ≠ 接线」。
-    #   ⇒ 兜底池**必须**排除 requires_artifact 引擎；它们的调用只能由显式生产者入队。
-    #   ⇒ 反过来：置 True 的引擎**必须有生产者**，否则它就是"造好但跑不到"。
-    #      2026-10-09 **生产者已落地**（旧注释说"确实没有生产者"已过时）：
-    #        ① 操作者命令行 `--artifact <path>`（可重复）→ `settings.artifact_paths`
+    # Conversely: engines set to True **must** have producers, otherwise they are "ready but unable to run".
+    # Tasks (not hard-coded engine names, new sample engines require no changes);
     #           （`src/vulnclaw/config/settings.py`，alias `ARTIFACT_PATHS`）；
-    #        ② `phases_taskgen` 按**注册表里 requires_artifact=True 的实际引擎集**发
     #           `{"type": "artifact_scan", "engine": …, "artifact": …, "target": …}`
-    #           任务（不硬编码引擎名，新增样本型引擎无需改两处）；
-    #        ③ `phases_executor._execute_artifact_scan` 消费并**委托**
-    #           `_execute_global_scan` 完成去重/记账/账本（不复制记账尾巴）。
-    #      ⚠️ 但"有生产者"**不等于**"该移出 `_known_unscheduled`"：移出的条件是
-    #         **该引擎改吃 URL**。样本型引擎永远不该进 URL 池，所以它同时满足
-    #         "有生产者"和"在 _known_unscheduled 里"，两者不矛盾（旧注释把二者
-    #         写成了互斥，是错的）。该集合的 ⓑ 理由已从"无生产者"改写为
-    #         "生产者在样本池"。
-    #      该现状**不靠注释保证**，而是被两处钉住：
-    #        ① `phases_taskgen._known_unscheduled` 里显式声明「有意不参与目标级调度」
-    #           —— 未声明则 tests/test_engines_core.py::TestEngineSchedulingReachability 直接红；
+    # The coupling "requires_artifact=True ⇒ must be in _known_unscheduled" must be nailed down
     #        ② tests/test_re_static_guard.py::test_sample_engines_are_declared_unscheduled_not_silently_dropped
-    #           把耦合「requires_artifact=True ⇒ 必须已在 _known_unscheduled」钉死
-    #           ⇒ 新增样本型引擎却忘了声明，会在两处同时红。
-    #      ⚠️ 2026-10-09 更正：本注释旧版引用的测试名
-    #         `test_every_artifact_engine_is_declared_unscheduled` **在仓库里不存在**
-    #         （真名见上一行）——"注释引用不存在的守卫"本身就是假保证。
+    # (True name see above line) — the "comment reference to non-existent guard" itself is a false guarantee.
+    # "Response length changed abnormally 100%", wrap **transport layer failure** as "suspicious injection".
     requires_artifact: bool = False
 
     NORMAL_RESP_CACHE_TTL: int = 60
@@ -762,16 +675,12 @@ class BaseEngine(ABC):
         self._waf_bypass_tool = None
         self._normal_resp_cache: Dict[str, Tuple[Tuple[int, str, Dict], float]] = {}
         self._normal_resp_lock = asyncio.Lock()
-        self.spa_detector = spa_detector  # SPA检测器
-        self.reflective_validator = ReflectiveValidator()  # 反射验证器
+        self.spa_detector = spa_detector
+        self.reflective_validator = ReflectiveValidator()
 
     def _normalize_response(self, text: str) -> str:
         if not text:
             return ""
-        # P1-15c：超大响应直接跳过归一化。这里多条正则含"无界量词 + 后续字面量"
-        # （如 `[a-zA-Z0-9-_]+\.(css|js)\?v=`），在 MB 级文本上是 O(n²) 回溯
-        # ——实测 1MB 纯填充响应把扫描挂死数分钟（test_nosql_no_fp_on_1mb_padding）。
-        # 动态 token 只影响中小页面差异判定，大页直接跳过（后续词集合 Jaccard 仍生效）。
         if len(text) > _NORMALIZE_MAX_CHARS:
             return text
         text = re.sub(r'["\']csrf_token["\']?\s*[:=]\s*["\'][a-zA-Z0-9]{16,}["\']', '', text)
@@ -790,8 +699,6 @@ class BaseEngine(ABC):
         text = re.sub(r'"expires_at":\s*\d{13,}', '', text)
         text = re.sub(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', '', text, flags=re.I)
         text = re.sub(r'\b[a-f0-9]{32,64}\b', '', text, flags=re.I)
-        # P1-15c：这两条原本是 `[a-zA-Z0-9-_]+`（无界）→ MB 级文本 O(n²) 回溯。
-        # 双重防护：①字面量前置快检（无 ".css?v=/".js?v=" 直接跳过）②量词设上界。
         if ".css?v=" in text or ".js?v=" in text:
             text = re.sub(r'[a-zA-Z0-9-_]{1,200}\.(css|js)\?v=[a-zA-Z0-9]+', '', text)
         if ".css?ver=" in text or ".js?ver=" in text:
@@ -830,11 +737,6 @@ class BaseEngine(ABC):
                 from html import escape as _html_escape
                 from urllib.parse import quote, unquote
 
-                # 回显形态穷举（漏一种就残留一份"天然差异"→ 幻影 diff 误报）：
-                #   原文 / URL 编码 / 双重 URL 编码 / URL 解码 / HTML 实体转义
-                # HTML 实体转义：绝大多数服务端渲染会把 <、>、'、"、& 转义后回显，
-                # 原实现只剥原文与 URL 两种形态，转义回显会整体残留 → 回显型目标误报。
-                # 长形态优先剥离，避免短形态先命中导致长形态残留。
                 forms = [
                     quote(quote(p, safe=""), safe=""),
                     _html_escape(p, quote=True),
@@ -862,48 +764,28 @@ class BaseEngine(ABC):
         if threshold is None:
             threshold = self.ab_verify_threshold
 
-        # 检测SPA状态，如果是SPA则降低判定阈值
         if hasattr(self, 'spa_detector') and self.spa_detector and self.spa_detector.get_spa_status():
-            threshold = max(0.1, threshold * 0.3)  # SPA下降低判定阈值
+            threshold = max(0.1, threshold * 0.3)
 
         normal_status, normal_text = normal_resp[0], normal_resp[1]
         attack_status, attack_text = attack_resp[0], attack_resp[1]
 
-        # 2026-10-18（纵深防御第二层）：**任一侧是框架控制面哨兵 ⇒ 判无差异**。
-        # 上游引擎只做了 `status in (0,429)` 之类的单侧过滤，而哨兵正文
-        # （"[REQUEST-DEDUPLICATED] 与近期请求完全相同，已跳过" 等 36~44 字节）
-        # 与真实响应天然长度/词集合悬殊 ⇒ 一旦任一侧落到这里，比对只会得出
-        # "响应长度异常变化 100%"，把**传输层失败**包装成"疑似注入"。
-        # 这里只判定"没有可比的真实服务端输出"，不触碰任何阈值/判定口径，
-        # 因此不会放宽任何真实漏洞的判定（两侧都是真实响应时行为完全不变）。
+        # (Historically, it was fed a whole round of bad baselines with "request failure spoofing (200, '', {})").
         if is_transport_sentinel(normal_status, normal_text):
             return False, 0.0
         if is_transport_sentinel(attack_status, attack_text):
             return False, 0.0
 
-        # 2026-09-21（坏基线修复，纵深防御）：**基线为空/缺失时绝不产出 diff**。
-        # 原实现只在 normal_status==200 时兜底，非 200 的空基线会算出
-        # length_diff=|attack|/max(1,0)=巨大 ⇒ total_diff≈1.0 ⇒ 全站"疑似"误报
-        # （历史上还被"请求失败伪造 (200,'',{})"的坏基线喂过一整轮）。
-        # 基线不可用 = 没有可比对象 ⇒ 直接判无差异，交由引擎的其它真信号分支。
+        # Background: the check-only fallback once turned 5xx error pages into (0,"",{})
         if not str(normal_text or "").strip():
             return False, 0.0
 
-        # 双方文本全空且状态码相同：无任何可比内容，直接判无差异。
-        # （下方特例只覆盖 normal_status==200；302/500 等空响应组合会落入
-        #   length_diff = 0/max(1,0) = 1.0 的假差异，导致 CMDi/NoSQL 等引擎
-        #   对"端点本就返回空/重定向"的响应误报疑似。）
         if len(normal_text) == 0 and len(attack_text) == 0 and normal_status == attack_status:
             return False, 0.0
 
-        # 2026-10-31（配套 `_baseline_no_server_bytes` 放行错误页基线）：**非 200 基线
-        # 只在同类状态码之间才参与 diff**。
-        # 背景：check-only 兜底曾把 5xx 报错页基线抹成 (0,"",{})，导致 SSI/EL 这类
-        # "裸 GET 即 5xx 且正文含引擎特征串"的端点拿不到唯一证据源（结构性 FN）。
-        # 放行错误页正文后，diff 侧必须同时收紧，否则"500 报错页 vs 200 攻击响应"
-        # 会算出巨大 length_diff ⇒ 回到历史上那批"疑似"误报（本文件 L596 注释的同一事故）。
-        # 判据只收紧不放宽：状态码不同 ⇒ 无差异；同状态码（含同为 500）仍正常比较，
-        # 因此"注入让错误页内容变化"这类真实信号不受影响。
+        # leading to SSI/EL and similar
+        # After allowing error page content, the diff side must also tighten simultaneously, otherwise "500 error page vs 200 attack response"
+        # Calculates a huge length_diff ⇒ Returns to those "suspected" false positives from history (same incident as comment on L596 of this file).
         if normal_status != 200 and attack_status != normal_status:
             return False, 0.0
 
@@ -942,11 +824,8 @@ class BaseEngine(ABC):
             if (normal_len == 0) != (attack_len == 0):
                 content_diff = 0.8
             else:
-                # 短响应/长度悬殊：词集合 Jaccard 不可靠（短文本词少、易误判无差异），
-                # 改用字符级 difflib 相似度，否则 "1 row: id=1" vs "2 rows returned"
-                # 这类短差异会被漏判为无变化 → 布尔/报错型注入漏检。
-                # P1-15c：difflib 是 O(n·m)，"1MB 基线 vs 短响应"会把扫描挂死
-                # （对抗用例 test_nosql_no_fp_on_1mb_padding 实测无限挂起）→ 超长退化为词集合。
+                # Use character-level difflib similarity; otherwise, "1 row: id=1" vs "2 rows returned"
+                # Such short differences may be incorrectly judged as unchanged → Boolean/error-based injection false positives.
                 if (len(normal_clean) > _DIFFLIB_MAX_CHARS
                         or len(attack_clean) > _DIFFLIB_MAX_CHARS):
                     _nw = set(normal_clean.split())
@@ -1106,15 +985,6 @@ class BaseEngine(ABC):
             result = payloads[:max_count]
         else:
             half = max(3, len(payloads) // 2)
-            # ⚠️ 2026-10-09 修缺陷 I：`max_payloads = None` 是**合法的哨兵值**
-            #   （= 不截断、取全量；`net_ssrf_engines.py:59` 就是这么设的，
-            #    注释写明"勿再改小，会切掉端口扫描段"）。
-            #   但两条分支对它的**容忍度不一致**：
-            #     上一行 `payloads[:None]` 合法（= 全部）
-            #     本行 `min(half, None)` 在 Python 3 ⇒ **TypeError**
-            #   ⇒ 任何**不在 priority_params 里**的参数（乃至不传参数）都会直接崩。
-            #   而缺陷 E（异常被吞成 `[]`）把它捂住 ⇒ negative case 判"健康" ⇒ 假绿。
-            #   修法：None 视为"无上限" —— 与上一行口径统一。
             result = payloads[:half] if max_count is None else payloads[:min(half, max_count)]
             if param and self.priority_params:
                 for item in payloads:
@@ -1180,16 +1050,11 @@ class BaseEngine(ABC):
         向后兼容：`headers` 可选；不传时行为与旧实现**逐字节一致**（只扫正文）。
         """
         if not resp_text or not isinstance(resp_text, str):
-            # 正文为空时仍有意义：有些 WAF 会在空正文 + 特征响应头上自报家门
             if not headers:
                 return None
             return self._detect_waf_sync("", headers=headers)
 
         # ============================================================
-        # 瓶颈4：WAF 签名匹配是纯字符串遍历（30+ WAF × 平均 2~3 条签名），
-        #   - 响应文本 > 64KB → 单次 substring 扫描会阻塞事件循环 ~10ms；
-        #   - 并发 10 条请求 + 每请求 20 payload = 200 次 → 累积 2s。
-        # 策略：text 较长或 payload 场景下，把纯字符串工作扔进 to_thread。
         # ============================================================
         if len(resp_text) >= 20_000:
             return await asyncio.to_thread(self._detect_waf_sync, resp_text, headers)
@@ -1247,12 +1112,11 @@ class BaseEngine(ABC):
         }
 
         # ============================================================
-        # 阶段 1 · 只扫**响应头**（最强证据：边缘设备自己注入，应用难以伪造）
         # ============================================================
         if headers:
             try:
                 _hdr_text = str(dict(headers)).lower()
-            except Exception:  # noqa: BLE001 - 头对象异常不得影响 WAF 检测
+            except Exception:  # noqa: BLE001 - Header object exceptions should not affect WAF detection
                 _hdr_text = ""
                 audit_suppressed()
             if _hdr_text:
@@ -1262,8 +1126,7 @@ class BaseEngine(ABC):
                             return waf_name
 
         # ============================================================
-        # 阶段 2 · 只扫**正文**（弱证据：措辞可被任意页面抄写）
-        # 保留阶段 1 未命中时的旧行为，避免漏检老式 WAF。
+        # Retain the old behavior when stage 1 misses to avoid missing old-style WAFs.
         # ============================================================
         resp_lower = str(resp_text or "").lower()
         for waf_name, signatures in waf_signatures.items():
@@ -1298,7 +1161,7 @@ class BaseEngine(ABC):
             client = get_llm_client()
         except Exception:  # noqa: BLE001
             return {}
-        # T12: 收口到注册表（probe.generate），逐字保留、只换引用；失败回退内嵌原文。
+        # T12: Narrow down to the registry (probe.generate), preserve word by word, only change references; fallback to embedded text on failure.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -1414,7 +1277,6 @@ class BaseEngine(ABC):
             url, param, original_payload, parsed_query, session, waf_type, normal_resp)
         if result is None:
             failed[_key] = time.time()
-            # 防无界增长：条目过多时清掉最老的一半（字典保序）
             if len(failed) > 512:
                 for _k in list(failed)[:256]:
                     failed.pop(_k, None)
@@ -1430,7 +1292,6 @@ class BaseEngine(ABC):
         waf_type: str,
         normal_resp: Tuple[int, str, Dict]
     ) -> Optional[Dict]:
-        # 全局 WAF 绕过开关
         if not settings.enable_waf_bypass:
             return None
 
@@ -1440,24 +1301,40 @@ class BaseEngine(ABC):
         if self._waf_bypass_tool is None:
             self._waf_bypass_tool = WAFBypass()
 
-        # P1-15b：WAF 绕过必须有界（请求数 + 墙钟）。
-        # 绕过链是「经典签名确认 → 静态绕过 → 本地变异 → AI 生成」四段，
-        # 每段都可能发十几个请求；对"一律 403 的硬拦截目标"会退化为无界放大
-        # （对抗性测试请求预算被击穿，且 AI 段无网络时会长时间挂起）。
+        # P1-15b: WAF bypass must be bounded (request count + wall clock).
         budget_left = int(settings.waf_bypass_max_requests or 8)
         deadline = time.monotonic() + float(
             settings.waf_bypass_max_seconds or 15)
-        # 子步骤（_verify_waf_bypass_success）通过 _waf_bypass_take() 共用这份预算
         self._waf_bypass_budget = {"left": budget_left, "deadline": deadline}
+        # 2026-11-16: dedicated mutation-stage pool (Q4: static stages starved the local mutation loop).
+        _mut_left = int(getattr(settings, "mutation_stage_budget_requests", 0) or 0)
+        _mut_deadline = time.monotonic() + float(getattr(settings, "mutation_stage_budget_window_s", 30.0) or 30.0)
+        self._mutation_stage_budget = {"left": _mut_left, "deadline": _mut_deadline} if _mut_left > 0 else None
 
         def _exhausted() -> bool:
             b = self._waf_bypass_budget
-            return b["left"] <= 0 or time.monotonic() >= b["deadline"]
+            mut = self._mutation_stage_budget
+            return (b["left"] <= 0 or time.monotonic() >= b["deadline"]) or (
+                mut is not None and (mut["left"] <= 0 or time.monotonic() >= mut["deadline"])
+            )
 
         def _spend() -> None:
             self._waf_bypass_budget["left"] -= 1
 
-        # 第一阶段：测试经典签名payload是否被拦截
+        def _mutation_exhausted() -> bool:
+            # 2026-11-16: mutation stage honors BOTH pools (shared pool stays authoritative).
+            mut = self._mutation_stage_budget
+            if mut is not None and (mut["left"] <= 0 or time.monotonic() >= mut["deadline"]):
+                return True
+            return _exhausted()
+
+        def _mutation_spend() -> None:
+            # 2026-11-16: charge shared pool (static-stage accounting intact) plus the dedicated pool.
+            _spend()
+            mut = self._mutation_stage_budget
+            if mut is not None:
+                mut["left"] -= 1
+
         classic_payloads = [
             "' OR '1'='1--",
             "' OR '1'='1#",
@@ -1482,8 +1359,7 @@ class BaseEngine(ABC):
                 test_url = build_attack_url(url, param, classic_payload, parsed_query)
                 resp = await safe_request(test_url, session, method="GET", timeout=30, no_retry=True)
                 if resp is None:
-                    # P1-15b：拿不到响应（被限流/封禁/连接失败）→ 无法判定是否被 WAF
-                    # 拦截；连续两次即放弃，不再把预算耗在空转上。
+                    # P1-15b: If response is not received (throttled/banned/connection failed) → Cannot determine if WAF is bypassed
                     _no_resp += 1
                     if _no_resp >= 2:
                         logger.debug("WAF 绕过放弃：目标无响应（限流/封禁），跳过绕过")
@@ -1492,14 +1368,12 @@ class BaseEngine(ABC):
                 
                 attack_status, attack_text = resp[0], resp[1]
                 
-                # 检查是否被WAF拦截（403或特定拦截页面）
                 if attack_status == 403 or (attack_status == 200 and await self._is_waf_block_page(attack_text)):
                     waf_blocked = True
                     break
             except Exception:  # noqa: BLE001
                 continue
         
-        # 如果经典payload未被拦截，直接退出（不是真正的WAF）
         if not waf_blocked:
             logger.info(f"⚠️ WAF {waf_type} 未拦截经典签名，跳过绕过测试")
             return None
@@ -1528,12 +1402,11 @@ class BaseEngine(ABC):
                 if not isinstance(attack_text, str):
                     continue
 
-                # 第二阶段：检测是否仍有WAF拦截特征
                 waf_detected = await self.detect_waf(attack_text)
                 if waf_detected is not None:
                     continue
 
-                # 第三阶段：验证绕过是否成功（反射token/报错/A-B测试）
+                # Third stage: Verify if the bypass is successful (reflected token/error/A-B test)
                 success = await self._verify_waf_bypass_success(
                     url, param, bypass_payload, parsed_query, session, normal_resp
                 )
@@ -1553,29 +1426,39 @@ class BaseEngine(ABC):
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"WAF 绕过测试失败: {e}")
 
-        # 第二阶段增强：本地规则自适应变异（零成本，先于 AI 生成）
         logger.info("🧠 静态绕过未命中，启动本地规则自适应变异...")
         try:
             from vulnclaw.core.payload_mutator import PayloadMutator
             mutator = PayloadMutator()
             seen_local = set(bypass_payloads)
             local_variants: List[str] = []
+            param_meta = None
+            try:
+                from vulnclaw.core.param_semantics import ParamMeta
+                param_meta = None  # infer_param_meta absent in this tree; semantic ops degrade to full dict
+            except Exception:  # noqa: BLE001 - semantic layer must never break the mutation ladder
+                param_meta = None
+            ops = mutator.operators_for(param_meta)
+            block_fp = await self._is_waf_block_page(normal_resp[1] or "")
             for local_attempt in range(3):
-                level = min(5, 1 + local_attempt)
-                for lp in mutator.mutate_combine(original_payload, level=level):
+                if block_fp:
+                    variants_batch = mutator.mutate_waf_adaptive(original_payload, waf_detected=True, attempt=local_attempt, operators=ops)
+                else:
+                    variants_batch = mutator.mutate_combine(original_payload, level=min(5, 1 + local_attempt), operators=ops)
+                for lp in variants_batch:
                     if lp != original_payload and lp not in seen_local:
                         seen_local.add(lp)
                         local_variants.append(lp)
                 if len(local_variants) >= 12:
                     break
-            logger.info(f"🧠 本地规则变异生成 {len(local_variants)} 个变体")
+            logger.info(f"🧠 本地规则变异生成 {len(local_variants)} 个变体 (block_fp={block_fp})")
 
             for local_payload in local_variants:
-                if _exhausted():
+                if _mutation_exhausted():
                     logger.info("🧠 WAF 绕过终止：预算耗尽（本地变异阶段）")
                     return None
                 try:
-                    _spend()
+                    _mutation_spend()
                     test_url = build_attack_url(url, param, local_payload, parsed_query)
                     resp = await safe_request(test_url, session, method="GET", timeout=timeout, no_retry=True)
                     if resp is None:
@@ -1590,7 +1473,6 @@ class BaseEngine(ABC):
                     if waf_detected is not None:
                         continue
 
-                    # 验证本地变异 payload 是否成功绕过
                     success = await self._verify_waf_bypass_success(
                         url, param, local_payload, parsed_query, session, normal_resp
                     )
@@ -1619,7 +1501,7 @@ class BaseEngine(ABC):
 
         logger.info("🧠 本地规则变异未绕过，尝试 AI 动态生成...")
         error_msg = f"WAF {waf_type} 拦截了 Payload: {original_payload}"
-        # P1-15b：AI 段必须限时——无网络/模型不可达时不得把整条扫描挂死
+        # P1-15b: AI segment must be time-limited — Do not hang the entire scan if there is no network or model is unreachable
         _ai_timeout = max(1.0, min(5.0, deadline - time.monotonic()))
         try:
             ai_payloads = await asyncio.wait_for(
@@ -1655,7 +1537,6 @@ class BaseEngine(ABC):
                 if waf_detected is not None:
                     continue
 
-                # 验证AI生成的payload是否成功绕过
                 success = await self._verify_waf_bypass_success(
                     url, param, ai_payload, parsed_query, session, normal_resp
                 )
@@ -1758,25 +1639,22 @@ class BaseEngine(ABC):
         2. 剥离基线后确认token在响应中新出现（反射）
         3. 或出现SQL报错签名，或A/B延时稳定可复现
         """
-        # P1-15b：本方法是 try_waf_bypass 的子步骤，必须共用同一份预算，
-        # 否则"每个绕过 payload × 4 次验证请求"会把总请求量放大 4 倍。
+        # P1-15b: This method is a sub-step of try_waf_bypass, must share the same budget,
+        # Otherwise, "each bypass payload × 4 verification requests" will increase the total request volume by 4 times.
         if not self._waf_bypass_take():
             return False
 
-        # 复用统一反射验证器（12位token + 剥离基线 + body/头/JS 三处检查）
         reflected, _evidence = await self.reflective_validator.validate_reflection(
             url, param, payload, parsed_query, session,
             baseline_resp=normal_resp
         )
-        # 反射即认为绕过成功（WAF未拦截且目标反映了注入点）
         if reflected:
             return True
 
-        # safe_request 需按需局部导入（与本文件其他分支一致）；此前遗漏导致下方
-        # 843/861/867 抛 NameError 被 except Exception 吞掉 → 报错签名/延时二次确认静默失效。
+        # 843/861/867 throw NameError caught by except Exception → Error signature/delayed second confirmation silent failure.
         from vulnclaw.core.scanner import safe_request
         try:
-            # 报错签名二次确认（反射缺失但出现数据库错误 = 注入仍成功）
+            # Second confirmation of error signature (missing reflection but database error = injection still successful)
             if not self._waf_bypass_take():
                 return False
             test_payload = f"{payload} AND 1=2 AND '1'='"
@@ -1797,7 +1675,6 @@ class BaseEngine(ABC):
                 if re.search(pattern, attack_text, re.IGNORECASE):
                     return True
 
-            # A-B延时验证：稳定可复现的延时也算绕过成功
             if not self._waf_bypass_take():
                 return False
             start_time = time.time()
@@ -1815,15 +1692,9 @@ class BaseEngine(ABC):
             elapsed_2 = time.time() - start_time
 
             if elapsed_1 > 3.0 and elapsed_2 > 3.0:
-                # 2026-11-09（同类假确认 · WAF 绕过线的 A-B 延时）：旧口径「两次都 >3s」
-                # 是一个**绝对**阈值 —— 站点本身慢（冷启动 / 限速 / 后端慢）就能同时满足，
-                # 与「WAF 是否被绕过」无关。日志伪造、Log4j 时间差分两条历史假确认都是
-                # 同型缺陷（把绝对耗时当证据）。此处只在**本来就要判成功**的分支补一次
-                # 对照腿：同端点 benign 值连采 2 次。
-                #   · 对照腿也慢（中位数 >3s）或抖动极差 ≥1.5s ⇒ 该站点上延时无判别力
-                #     ⇒ 不判「稳定可复现的延时」，返回 False（结论交回反射/报错两条线）；
-                #   · 对照腿明显快于攻击腿 ⇒ 延时差真由注入造成，保留原语义返回 True。
-                # 只在可疑分支采样，正常路径请求数不变（预算纪律：_waf_bypass_take 共用）。
+                # Not related to whether the WAF is bypassed. Log forgery and Log4j time difference in two historical false confirmations are
+                # ⇒ Do not judge as "stable and reproducible delay", return False (conclusion returned to reflection/error lines);
+                # · The control leg is significantly faster than the attack leg ⇒ The delay difference is truly caused by injection, return True with original meaning.
                 _ctrl_url = build_attack_url(url, param, "1", parsed_query) if param else url
                 _ctrl: List[float] = []
                 for _ci in range(2):
@@ -1884,8 +1755,7 @@ class BaseEngine(ABC):
             status_a, text_a = resp_a[0], resp_a[1]
             status_b, text_b = resp_b[0], resp_b[1]
 
-            # 准确率修复：任一方为 5xx/429/0（服务器不稳定、限流、连接失败）
-            # 时，差异来自错误页而非布尔逻辑 → 不算验证通过
+            # Accuracy fix: If either side is 5xx/429/0 (server instability, throttling, connection failure)
             if status_a in (0, 429) or status_a >= 500 or status_b in (0, 429) or status_b >= 500:
                 return {
                     "verified": False,
@@ -1893,8 +1763,7 @@ class BaseEngine(ABC):
                     "diff_ratio": 0.0
                 }
 
-            # 准确率修复：先剥离各自响应中被回显的 payload，
-            # 回显型目标（httpbin 等）否则 A/B 必然"不同"（回显文本不同）→ 假阳性
+            # Echo-type targets (httpbin, etc.) otherwise A/B must be "different" (echo text different) → False positive
             text_a = self.strip_payload_reflection(text_a, payload_a)
             text_b = self.strip_payload_reflection(text_b, payload_b)
 
@@ -1948,14 +1817,33 @@ class BaseEngine(ABC):
             resp_no_sleep = await async_get(url_no_sleep, session=session, timeout=10, no_retry=True)
             elapsed_no_sleep = time.time() - start_no_sleep
 
-            # 见 docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md —— async_get 超时时是**返回 status=0 + "Timeout after ..."** 而**不是抛异常** ⇒ 原 `except asyncio.TimeoutError` 恒不可达。其原意是「注入请求超时、而对照组可达 ⇒ 强信号」，这里显式复现该语义。
+            # See docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md — When async_get timeouts, it returns status=0 + "Timeout after ..." instead of throwing an exception ⇒ The original `except asyncio.TimeoutError` is never reached. Its original meaning is "injection request timed out, while the control group is reachable ⇒ strong signal", here explicitly reproduce this meaning.
             if is_timeout_result(resp_sleep) and not is_timeout_result(resp_no_sleep) \
                     and not (isinstance(resp_no_sleep, tuple) and resp_no_sleep[0] == 0):
                 return True, float(sleep_seconds + 2)
 
             diff = elapsed_sleep - elapsed_no_sleep
             if diff > 3.0:
-                return True, diff
+                # 2026-11-18 实扫（demo.testfire.net r3）：单次配对把网络抖动判成了时间盲注
+                # —— 报告写「确认延迟 1.8s」，而 curl 复测 search.jsp?query 是 0.55s vs
+                # 基线 0.53s（纯抖动）。延迟必须**可复现**才成立：再发一对，两次都超阈值才算。
+                # 代价只在"已经超过阈值"的候选上多花一对请求，正常参数零额外开销。
+                try:
+                    _s2 = time.time()
+                    await async_get(url_sleep, session=session, timeout=sleep_seconds + 5, no_retry=True)
+                    _e_sleep2 = time.time() - _s2
+                    _s3 = time.time()
+                    await async_get(url_no_sleep, session=session, timeout=10, no_retry=True)
+                    _e_no2 = time.time() - _s3
+                    diff2 = _e_sleep2 - _e_no2
+                except Exception:  # noqa: BLE001 - 复测失败一律按不可复现处理
+                    diff2 = 0.0
+                if diff2 <= 3.0:
+                    logger.info(
+                        "   ⏱️ [时间盲注] 延迟不可复现（首测 %+.2fs > 阈值，复测 %+.2fs）"
+                        "⇒ 判网络抖动，不报", diff, diff2)
+                    return False, min(diff, diff2)
+                return True, min(diff, diff2)
             return False, diff
 
         except Exception as e:  # noqa: BLE001
@@ -2010,8 +1898,7 @@ class BaseEngine(ABC):
                 resp = await async_get(test_url, session=session, timeout=5, no_retry=True)
                 if resp is None:
                     continue
-                # 提前退出只为省掉剩余探针请求；返回值与走完整个循环完全相同（都是 True）。
-                # 保留它以免改变对目标的请求次数（原实现就是 1~3 次可变）。
+                # Preserve it to avoid changing the number of requests to the target (the original implementation is variable from 1 to 3 times).
                 if len(resp[1]) > 100:
                     return True
             except Exception as e:  # noqa: BLE001
@@ -2027,13 +1914,8 @@ class BaseEngine(ABC):
             return payloads
 
         # ============================================================
-        # 瓶颈4：obfuscate_payload 是纯 CPU（字符串替换 + base64 + URL 编码），
-        # payloads 多时 (>50 条) 直接在事件循环里同步跑 100~200 次字符串变换 →
-        # 阻塞 20~80ms，导致瓶颈1/2/3 打开的并发全部被反压。
         #
-        # 注意：这是同步 def 方法，只能在同步上下文或异步上下文里 "明知 payload 少"
-        # 时调用。异步上下文中请改用 obfuscate_payloads_async()，会使用
-        # asyncio.to_thread 把 >50 条的大 payload 计算扔出事件循环。
+        # Note: This is a synchronous def method, which can only be used in synchronous or asynchronous contexts where 'payload is known to be small'.
         # ============================================================
         return self._obfuscate_payloads_sync(payloads, level)
 
@@ -2082,10 +1964,8 @@ class BaseEngine(ABC):
     def get_normal_text(self, normal_resp: Tuple[int, str, Dict]) -> str:
         if isinstance(normal_resp, tuple):
             return normal_resp[1]
-        # 2026-09-19：dict 形态基线必须能取到 text。此前 getattr(dict,'text','') 恒返回 ""
-        # ⇒ 用本方法的十余个引擎（log4shell/fastjson/struts2/spring4shell/xpath 等）
-        # 把「空基线」当真实基线：`not rxo.search(normal_text)` 恒真（守卫形同不存在、易误报），
-        # `normal_status=0` 让布尔盲注分支静默关闭。生产写入点已统一为 tuple，这里兜第三态。
+        # 2026-09-19: The baseline dictionary must be able to retrieve text. Previously, getattr(dict, 'text', '') always returned ""
+        # Treat 'empty baseline' as a real baseline: `not rxo.search(normal_text)` is always true (guard as if non-existent, prone to false positives),
         if isinstance(normal_resp, dict):
             return str(normal_resp.get("text", "") or "")
         return getattr(normal_resp, 'text', '')
@@ -2136,16 +2016,10 @@ async def _parse_response(resp):
     return status, text, headers
 
 
-# P1-15b 状态复位（2026-11-08）：`_waf_blocked_count` / `_waf_bypass_failed` 都是
-# **实例级**可变状态，实例又由 `core.scanner._ENGINES` 进程级缓存持有 ⇒ 同一进程里
-# 每一轮评测/每一次重扫都继承上一轮的计数。后果是实测到的命中率抖动（同目标历史
-# 3/6、4/9）：上一轮被 403 拦两次 ⇒ `_WAF_BLOCK_BAIL=2` 立刻触发 ⇒ 这一轮整个参数
-# 的检测被提前 break，看起来像"引擎不行"。这两个计数描述的是**目标当下**的状态，
-# 不是引擎的固有属性，跨轮必须清零。
+# Each round of evaluation/each rescan inherits the count from the previous round. The consequence is the fluctuation in the hit rate (same as target history)
+# Not an inherent property of the engine, must be reset across rounds.
 #
-# `_WAF_BYPASS_FAILED_TTL=900.0` 设计上就允许 15 分钟内跳过重复绕过，说明它本意是
-# "同一个扫描内省请求"，不是"跨扫描省请求"。
-_WAF_STATE_ATTRS = ("_waf_blocked_count", "_waf_bypass_failed", "_waf_bypass_budget", "_unstable_blocked_count")
+_WAF_STATE_ATTRS = ("_waf_blocked_count", "_waf_bypass_failed", "_waf_bypass_budget", "_mutation_stage_budget", "_unstable_blocked_count")
 
 
 def reset_waf_runtime_state(engines=None) -> int:
@@ -2158,7 +2032,7 @@ def reset_waf_runtime_state(engines=None) -> int:
         try:
             from vulnclaw.core.scanner import get_all_engines
             engines = get_all_engines()
-        except Exception:  # noqa: BLE001 - 探测容错：单个 payload 的请求异常不影响整轮扫描
+        except Exception:  # noqa: BLE001 - Anomaly detection: An abnormal request for a single payload does not affect the entire scan round
             return 0
     cleared = 0
     for _eng in list(engines or []):

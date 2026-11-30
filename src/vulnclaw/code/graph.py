@@ -35,35 +35,25 @@ TREE_SITTER_AVAILABLE = False
 try:
     import tree_sitter  # noqa: F401
     TREE_SITTER_AVAILABLE = True
-except Exception:  # noqa: BLE001 - 可选依赖缺失视为不可用
+except Exception:  # noqa: BLE001 - Missing optional dependencies considered unavailable
     TREE_SITTER_AVAILABLE = False
 
-# 定义行正则（python）：def / async def
 _DEF_RE = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(", re.MULTILINE)
-# 装饰器行（紧邻 def 上方）
 _DECORATOR_RE = re.compile(r"^\s*(@\S+)", re.MULTILINE)
-# 调用点正则：symbol( 出现在文本中
 _CALL_RE = re.compile(r"([A-Za-z_]\w*)\s*\(")
-# 入口形态启发：def 名或装饰器命中以下关键词即视为外部可达入口
 _ENTRY_NAME = re.compile(r"(index|route|handler|handler_hook|view|main|controller|service|callback|api|login|logon|auth|register|send|create|update|delete|post|get|put)", re.IGNORECASE)
 _ENTRY_DECORATOR = re.compile(r"(route|blueprint|router|\.(get|post|put|delete|patch|view|app)\b|Flask|FastAPI|aiohttp)", re.IGNORECASE)
 
 _PY_SUFFIX = (".py",)
 
-# ---- SP17.2 跨文件 import 解析（纯 stdlib 正则）----
-# 不使用 AST 的原因：跨文件场景下 tree-sitter 定义表已足够支撑调用链展开，
-# import 语句本身是简单、规律的语法（import/from ... import），正则即可稳定
-# 解析，且避免对每个文件做 AST 解析的开销与失败分支——保持扫描大代码库的
-# 轻量与零三方依赖原则。
+# The reason not to use AST: In cross-file scenarios, the tree-sitter definition table is sufficient to support call chain expansion.
+# Parse to avoid the overhead and failure branches of AST parsing for each file—maintain scanning large codebases efficiently.
+# Lightweight and zero third-party dependency principles.
 # import X / import X as Y / import a, b as c
 _IMPORT_RE = re.compile(r"^\s*import\s+(.+?)(?:\s*#.*)?$")
-# from X import a   （X 为绝对点分模块，如 core.config）
 _FROM_ABS_RE = re.compile(r"^\s*from\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s+import\s+(.+?)(?:\s*#.*)?$")
-# from . import a / from .. import b / from .mod import name（相对）
 _FROM_REL_RE = re.compile(r"^\s*from\s+(\.[A-Za-z_.]*)\s+import\s+(.+?)(?:\s*#.*)?$")
-# 单条 import 目标中的 "mod as alias"
 _AS_RE = re.compile(r"^([\w.]+)\s+as\s+(\w+)\s*$")
-# 跨文件限定调用形态：module.func(
 _QFUNC_RE = re.compile(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)\s*\(")
 
 
@@ -123,7 +113,7 @@ def _ts_index(paths: list[str]) -> dict[str, dict[str, dict]] | None:
         lang = get_language("python")
         parser = Parser()
         parser.set_language(lang)
-    except Exception:  # noqa: BLE001 - 语法包缺失/失败一律降级
+    except Exception:  # noqa: BLE001 - Syntax package missing/failure will degrade.
         return None
     index: dict[str, dict[str, dict]] = {}
     for abs_path in _walk_py(paths):
@@ -143,7 +133,6 @@ def _ts_index(paths: list[str]) -> dict[str, dict[str, dict]] | None:
             nt = str(node.type)
             if nt not in ("function_definition", "decorated_definition"):
                 continue
-            # decorated_definition 的子节点含 decorator + function_definition
             fn_node = node
             decorators = ""
             if nt == "decorated_definition":
@@ -224,7 +213,6 @@ def _is_entry(name: str, info: dict) -> bool:
     return _ENTRY_DECORATOR.search(d) is not None or _ENTRY_DECORATOR.search(dec) is not None
 
 
-# ======================= SP17.2 跨文件 import 展开 =======================
 
 def _file_module_name(abs_path: str) -> str:
     """从路径推导模块名（含包路径）：helper.py -> helper；pkg/core/config.py -> pkg.core.config。"""
@@ -284,7 +272,7 @@ def _relative_target(rel: str, parts: list[str], dirs: list[str]) -> tuple[str, 
     tail = rel[i:]
     head_len = len(parts) - (dots - 1)
     if head_len < 1 or head_len > len(parts):
-        return None  # 超出包根或向上越界
+        return None
     return ".".join(parts[:head_len]), dirs[head_len - 1], tail
 
 
@@ -366,7 +354,6 @@ def import_index(paths: list[str]) -> dict[str, str]:
                     continue
                 base_mod, base_dir, tail = rt
                 if tail:
-                    # '.mod' 等：记录被导入模块自身
                     tf = _module_file(base_dir, tail)
                     if tf:
                         out.setdefault(f"{base_mod}.{tail}", tf)
@@ -411,7 +398,6 @@ def build_cross_graph(paths: list[str], use_tree_sitter: bool = True) -> dict[st
             for line in body:
                 for modid, fid in _QFUNC_RE.findall(line):
                     target = mods.get(modid)
-                    # 仅当命中已解析模块、模块被索引且目标函数真实存在（跨文件）才记录
                     if target and target in indexed and fid in (index[target] or {}):
                         calls.add(f"{_file_module_name(target)}.{fid}")
             file_graph[name] = calls
@@ -453,7 +439,6 @@ def entry_reachability(finding: dict, index: dict[str, dict[str, dict]], graph: 
         return "unknown"
 
     if cross is None:
-        # ===== legacy 同文件路径（保持完全一致）=====
         if graph is None:
             graph = _call_graph({abs_path: defs})
         file_graph = graph.get(abs_path) or {}
@@ -473,11 +458,8 @@ def entry_reachability(finding: dict, index: dict[str, dict[str, dict]], graph: 
                     frontier.add(caller)
         return "unreachable"
 
-    # ===== 跨文件路径：BFS 节点 (file, def)，支持 module.func 继续展开 =====
-    # 宿主文件不在跨文件图中（跨文件解析不到）-> unknown，不新增误报
     if abs_path not in cross:
         return "unknown"
-    # 规范模块名 -> 文件集：把 "module.func" 反解到具体文件的目标函数
     mod2files: dict[str, set] = {}
     for f2 in cross:
         mod2files.setdefault(_file_module_name(f2), set()).add(f2)
@@ -532,7 +514,7 @@ def enrich_findings(findings: list[dict], paths: list[str], use_tree_sitter: boo
         else:
             graph = _call_graph(index)
             kw = {"graph": graph}
-    except Exception:  # noqa: BLE001 - 索引失败降级为不写字段
+    except Exception:  # noqa: BLE001 - Index failure degrades to not writing fields.
         return list(findings)
     out = []
     for f in findings:

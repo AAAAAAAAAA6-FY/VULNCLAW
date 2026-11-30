@@ -30,7 +30,7 @@ if sys.platform.startswith("win"):
         try:
             if _stream is not None and hasattr(_stream, "reconfigure"):
                 _stream.reconfigure(encoding="utf-8", errors="replace")
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             pass
     os.environ.setdefault("TQDM_DISABLE", "1")
     os.environ.setdefault("FORCE_COLOR", "0")

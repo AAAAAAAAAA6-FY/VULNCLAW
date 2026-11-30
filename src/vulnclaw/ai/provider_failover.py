@@ -21,15 +21,10 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 
-# 熔断阈值/熔断超时的**兜底值**。
-# ✅ 已修（2026-10-05）：`config/settings.py` 已补声明 `provider_circuit_breaker`
-#    （`Dict[str, Dict[str, int]]`，alias `PROVIDER_CIRCUIT_BREAKER`），本函数改为消费它。
-#    此前按 `<provider>_failure_threshold` 动态拼名读取、而 Settings 从未声明 ⇒
-#    `extra="ignore"` 下用户配 `ZHIPU_FAILURE_THRESHOLD=5` 永远读不到（已实测确认）。
-#    选字典而非固定字段的原因：provider 名来自可配的 `PROVIDER_PRIORITY`，
-#    固定字段必然漏掉自定义 provider ⇒ 又变成新的假旋钮。
-# ⚠️ 遗留的**守卫盲区**：`TestSettingsNoGhost` 只匹配字面量 `getattr(settings,"xxx",…)`，
-#    f-string 拼名形态仍匹配不到 ⇒ 本类"动态幽灵"守卫层面尚未覆盖（已记入交接文档）。
+# Fallback threshold/circuit break timeout **fallback value**.
+# Reason for choosing dictionary instead of fixed fields: provider name comes from configurable `PROVIDER_PRIORITY`,
+# ⚠️ Legacy **guard blind spot**: `TestSettingsNoGhost` only matches literal `getattr(settings,"***",…)`,
+# f-string name shape still does not match ⇒ This class's "dynamic ghost" guard level is not covered yet (recorded in handover document).
 DEFAULT_FAILURE_THRESHOLD = 3
 DEFAULT_TIMEOUT_SECONDS = 60
 
@@ -44,13 +39,11 @@ def _new_breaker(provider: str) -> "CircuitBreaker":
     failure_threshold = DEFAULT_FAILURE_THRESHOLD
     timeout_seconds = DEFAULT_TIMEOUT_SECONDS
     try:
-        # **显式属性**读取（不用 getattr 兜底）：字段已在 config/settings.py 正式声明
-        # （alias PROVIDER_CIRCUIT_BREAKER），pydantic 字段一旦声明实例属性恒存在 ⇒
-        # 内联默认值属死代码，用 getattr 反而被 TestNoNewGetattrSettingsFallback
-        # 棘轮守卫拦下（该守卫明写：新增配置读取必须走显式属性）。
-        # 外层 try 仍保留：熔断器是**保护性组件**，配置读取失败不应中断扫描。
+        # Inline default values are dead code, using `getattr` is actually `TestNoNewGetattrSettingsFallback`
+        # Ratchet guard intercepts (this guard explicitly written: new configuration reading must go through explicit properties).
+        # Outer try still retained: circuit breaker is a **protective component**, configuration read failure should not interrupt scanning.
         conf = (settings.provider_circuit_breaker or {}).get(provider) or {}
-        # ⚠️ `int(...)` 可能抛（配了非数字/布尔串）⇒ 各自独立 try，回落默认值而非崩掉扫描
+        # ⚠️ `int(...)` may throw (configured with non-numeric/boolean string) ⇒ Independent try for each, fallback to default value instead of crashing scanning
         try:
             failure_threshold = int(conf.get("failure_threshold", failure_threshold))
         except (TypeError, ValueError):
@@ -61,8 +54,8 @@ def _new_breaker(provider: str) -> "CircuitBreaker":
         except (TypeError, ValueError):
             logger.warning(
                 f"[Failover] {provider}.timeout_seconds 配置非法，回落 {DEFAULT_TIMEOUT_SECONDS}")
-    except Exception as exc:  # noqa: BLE001
-        # 熔断器是"保护性组件"，它的配置读失败不应中断扫描 ⇒ 回落默认
+    except Exception as exc:  # noqa: BLE001 - 熔断配置读取失败须回落默认阈值（保护组件不得阻断扫描）
+        # Circuit breaker is a "protective component", its configuration read failure should not interrupt scanning ⇒ fallback to default
         logger.warning(f"[Failover] 读取 provider_circuit_breaker 失败，用默认阈值: {exc}")
     return CircuitBreaker(
         failure_threshold=failure_threshold,
@@ -225,7 +218,7 @@ class ProviderFailover:
                 self._current_provider = provider
                 logger.debug(f"   [Failover] {provider} 调用成功")
                 return result
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 await breaker.on_failure()
                 last_error = exc
                 logger.warning(
@@ -237,7 +230,6 @@ class ProviderFailover:
         )
 
 
-# --- 全局单例 ---
 _failover: Optional[ProviderFailover] = None
 
 

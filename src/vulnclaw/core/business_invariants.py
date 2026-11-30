@@ -68,7 +68,6 @@ __all__ = [
     "STATUS_HELD",
     "STATUS_INCONCLUSIVE",
     "STATUS_VIOLATED",
-    # 2026-10-26 P1-4-B：可信度分档（三态之外的另一半）
     "CONFIDENCE_HIGH",
     "CONFIDENCE_MEDIUM",
     "CONFIDENCE_LOW",
@@ -90,15 +89,14 @@ __all__ = [
 ]
 
 # ============================================================
-# 判定三态（刻意只有三态：没有"可疑"，可疑不是结论）
 # ============================================================
-STATUS_VIOLATED = "violated"          # 断言被证伪（唯一会产出 finding 的状态）
-STATUS_HELD = "held"                  # 断言成立（服务端正确拒绝/未采纳）
-STATUS_INCONCLUSIVE = "inconclusive"  # 判不了（缺腿/无成功语义/结构不同/未采纳）
+STATUS_VIOLATED = "violated"
+STATUS_HELD = "held"
+STATUS_INCONCLUSIVE = "inconclusive"
 
 
 # ============================================================
-# 1) 不变量定义
+# 1) Constant definition
 # ============================================================
 
 @dataclass(frozen=True)
@@ -110,10 +108,10 @@ class Invariant:
 
     id: str
     name: str
-    claim: str                       # 断言：一条可判定命题（不是建议、不是描述）
-    applies_when: Tuple[str, ...]    # 适用条件（人读版；机器版见 _APPLICABILITY）
-    evidence_shape: Tuple[str, ...]  # 违反时证据必须齐备的字段
-    legs: Tuple[str, ...]            # 需要的观测腿（label 必须与 Plan 一致）
+    claim: str
+    applies_when: Tuple[str, ...]
+    evidence_shape: Tuple[str, ...]  # Fields with evidence must be complete when violated
+    legs: Tuple[str, ...]            # Required observation legs (label must match Plan)
     severity: str
     cwe: Tuple[str, ...]
     remediation: str
@@ -128,9 +126,6 @@ class Invariant:
         }
 
 
-#: 默认订单/凭证状态机（仅当目标未提供自己的状态图时使用）。
-#: 它表达的是**通用电商语义**，不是某个站点的实现；因此只用于"选出明显越级的目标状态"，
-#: 真正的判定仍然要求「A 腿合法转移成功」证明状态机确实存在且可写。
 DEFAULT_STATE_GRAPH: Dict[str, Tuple[str, ...]] = {
     "created": ("pending", "cancelled"),
     "draft": ("submitted", "cancelled"),
@@ -143,7 +138,6 @@ DEFAULT_STATE_GRAPH: Dict[str, Tuple[str, ...]] = {
     "shipped": ("delivered", "returned"),
 }
 
-#: 越级目标的优先候选（终态/资金态优先：跳到这里意味着跨过了前置校验）。
 _SKIP_TARGET_PREFERENCE: Tuple[str, ...] = (
     "completed", "delivered", "paid", "executed", "shipped", "refunded", "used", "approved",
 )
@@ -282,7 +276,6 @@ def describe_table() -> List[Dict[str, Any]]:
 
 
 # ============================================================
-# 2) 观测腿 / 探针计划 / 判定结果
 # ============================================================
 
 @dataclass
@@ -301,7 +294,7 @@ class Leg:
     def signature(self) -> ResponseSignature:
         try:
             return extract_response_signature(self.status, self.body, self.headers)
-        except Exception:  # noqa: BLE001 - 签名提取绝不冒泡
+        except Exception:  # noqa: BLE001 - Signature extraction must not bubble up
             return ResponseSignature(status=int(self.status or 0))
 
     def to_dict(self) -> Dict[str, Any]:
@@ -329,7 +322,7 @@ class LegSpec:
     query: Tuple[Tuple[str, str], ...] = ()
     form: Tuple[Tuple[str, str], ...] = ()
     method: str = "GET"
-    identity_role: str = ""   # ""=当前会话；"owner"/"attacker" = 由身份矩阵路由
+    identity_role: str = ""
     purpose: str = ""
 
 
@@ -382,18 +375,14 @@ class Verdict:
 
 
 # ============================================================
-# 3) 公共工具（全部 fail-closed）
 # ============================================================
 
-#: 拒绝措辞：与 success=True 同时出现 ⇒ 语义冲突 ⇒ 判不了（绝不判违反）。
-#: 这条闸针对的是"某些框架把错误包在 {\"code\":0,...} 里"这一类包装。
 _REJECT_RE = re.compile(
     r"(invalid|illegal|negative|out\s*of\s*range|exceed|not\s*allowed|forbidden|denied|"
     r"rejected|must\s+be|too\s+large|too\s+many|insufficient|"
     r"非法|无效|超出|不允许|拒绝|不足|不能为空|必须)",
     re.I)
 
-#: 「重复/已存在」措辞：幂等重放若明确提示重复 ⇒ held（这是**正确**实现）。
 _DUP_RE = re.compile(
     r"(duplicate|already\s+exists|already\s+processed|idempot|replayed|"
     r"重复|已存在|已处理|幂等)", re.I)
@@ -413,6 +402,17 @@ _TOTAL_KEYS: Tuple[str, ...] = (
 _DISCOUNT_KEYS: Tuple[str, ...] = (
     "discount_total", "discount_amount", "discount", "saved", "save_amount",
     "coupon_discount",
+)
+#: 2026-11-19：优惠叠加判定必须把「应付」与「原价」分开取。
+#: 旧实现只用一个 _TOTAL_KEYS 且 `total` 排在 `payable` 前 ⇒ 「应付<0」这条硬断言
+#: 在「响应里同时有 total 和 payable」时永远拿不到 payable（实测 overdraw 正例被判 held）。
+_PAYABLE_KEYS: Tuple[str, ...] = (
+    "payable", "pay_amount", "amount_due", "total_payable", "final_amount",
+    "final_total", "payable_amount",
+)
+_GROSS_KEYS: Tuple[str, ...] = (
+    "total", "grand_total", "order_total", "subtotal", "original_total",
+    "gross", "list_price",
 )
 _ITEM_KEYS: Tuple[str, ...] = (
     "items", "records", "rows", "results", "list", "data", "content", "edges",
@@ -454,7 +454,7 @@ def _merge(query: Sequence[Tuple[str, str]],
 def _json_body(leg: Leg) -> Any:
     try:
         return json.loads(leg.body or "")
-    except Exception:  # noqa: BLE001 - 非 JSON 一律返回 None（调用方退化为文本判定）
+    except Exception:  # noqa: BLE001 - Non-JSON returns None (caller degrades to text determination)
         return None
 
 
@@ -605,7 +605,7 @@ def _inc(probe: Probe, reason: str, **kw: Any) -> Verdict:
 
 
 # ============================================================
-# 4) 判定器（每条不变量一个；全部只读 Probe，不发请求）
+# 4) Judge (one for each invariant; all read-only Probe, no requests sent)
 # ============================================================
 
 def _judge_amount_domain(p: Probe) -> Verdict:
@@ -834,14 +834,20 @@ def _judge_coupon_stacking(p: Probe) -> Verdict:
         return _inc(p, "叠加腿无成功语义字段")
     if acc is False:
         return _held(p, "叠加被拒绝")
-    total_stacked = _find_number(stacked, _TOTAL_KEYS)
+    payable = _find_number(stacked, _PAYABLE_KEYS)
+    gross = _find_number(stacked, _GROSS_KEYS)
+    total_stacked = payable if payable is not None else gross
     discount = _find_number(stacked, _DISCOUNT_KEYS)
     order_total = _to_float(p.facts.get("order_total"))
     if order_total is None:
-        order_total = total_single
+        order_total = gross
+    if order_total is None and discount is not None and payable is not None:
+        # 2026-11-19：原价未知时**不得**退化成「单券应付额」（已打折金额）——
+        # 自洽推导：应付 + 折扣 = 原价（同一响应内两个数值，不引入新假设）。
+        order_total = payable + discount
     reason = ""
-    if total_stacked is not None and total_stacked < 0:
-        reason = "叠加后应付金额为负（%s）" % total_stacked
+    if payable is not None and payable < 0:
+        reason = "叠加后应付金额为负（%s）" % payable
     elif discount is not None and order_total is not None and discount > order_total:
         reason = "叠加后折扣总额 %s 大于订单原价 %s" % (discount, order_total)
     if not reason:
@@ -969,7 +975,6 @@ def _judge_pagination_cursor(p: Probe) -> Verdict:
     )
 
 
-#: 通用信封词：每个 JSON 响应里几乎都出现，**不能**当"同一副作用"的证据。
 _GENERIC_MARKER_TOKENS = frozenset((
     "success", "status", "result", "results", "message", "msg", "error",
     "errors", "code", "data", "detail", "details", "created", "updated",
@@ -1153,14 +1158,14 @@ def judge(probe: Probe) -> Verdict:
             return Verdict(probe.invariant_id, STATUS_INCONCLUSIVE,
                            probe.endpoint, "判定器返回非法状态")
         return out
-    except Exception as exc:  # noqa: BLE001 - 判定异常不得冒泡（会毁掉整轮扫描）
+    except Exception as exc:  # noqa: BLE001 - Do not bubble up exceptions (it will destroy the entire scan round)
         return Verdict(probe.invariant_id, STATUS_INCONCLUSIVE,
                        getattr(probe, "endpoint", ""),
                        "判定异常: %s" % type(exc).__name__)
 
 
 # ============================================================
-# 5) 事实推导 + 计划生成（纯函数：给定 URL/参数 → 该跑哪些不变量、发什么请求）
+# 5) Fact deduction + plan generation (pure function: given URL/parameters → which invariants to run, what requests to send)
 # ============================================================
 
 _AMOUNT_RE = re.compile(r"(^|_)(price|amount|total|cost|fee|money|amt|subtotal|balance|payable|grand_?total)($|_)", re.I)
@@ -1174,8 +1179,7 @@ _PAGE_RE = re.compile(r"(^|_)(page|pg|offset|start|cursor|after|before)($|_)", r
 _LIMIT_RE = re.compile(r"(^|_)(limit|size|per_?page|page_?size|rows)($|_)", re.I)
 _CONFIRM_RE = re.compile(r"(otp|sms_?code|verify_?code|2fa|mfa|passcode|confirm_?token|password|passwd|pwd|pin)($|_)", re.I)
 
-#: 无上界观测时使用的占位上界（量级明显超出任何真实库存/购买量）。
-#: 注意：**只有服务端把该值回显出来**才算违反（见 _echoes），所以这个常量本身不制造误报。
+#: Note: **Only if the server echoes this value** is it a violation (see _echoes), so the constant itself does not cause false positives.
 _QUANTITY_CEILING_PROBE = "999999999"
 _PAGE_PROBE_LIMIT = "1000"
 
@@ -1207,7 +1211,7 @@ def derive_facts(url: str,
     try:
         pairs = _pairs(query) if query is not None else tuple(
             parse_qsl(urlsplit(str(url or "")).query, keep_blank_values=True))
-    except Exception:  # noqa: BLE001 - URL 解析失败 ⇒ 空 query（后续自然不适用）
+    except Exception:  # noqa: BLE001 - URL parsing failure ⇒ empty query (not applicable later naturally)
         pairs = ()
     form_pairs = _pairs(form)
     all_pairs = tuple(pairs) + form_pairs
@@ -1223,7 +1227,6 @@ def derive_facts(url: str,
         "numeric_targets": (),
     }
 
-    # ---- 数值域（001）----
     targets: List[Dict[str, Any]] = []
     if numeric_targets:
         for item in numeric_targets:
@@ -1249,7 +1252,6 @@ def derive_facts(url: str,
                 break
     facts["numeric_targets"] = tuple(targets)
 
-    # ---- 状态机（003）----
     graph = {str(k).lower(): tuple(str(x).lower() for x in (v or ()))
              for k, v in (state_graph or DEFAULT_STATE_GRAPH).items()}
     sp, sv = _first(pairs, [k for k in names if _STATUS_RE.search(k)])
@@ -1262,25 +1264,21 @@ def derive_facts(url: str,
                 "param": sp, "current": cur, "next": allowed[0], "target": target,
             }
 
-    # ---- 幂等键（004）----
     ip, iv = _first(all_pairs, [k for k in names if _IDEM_RE.search(k)])
     if ip:
         facts["idem_plan"] = {"param": ip, "value": iv or ""}
 
-    # ---- 优惠叠加（005）----
     cp, cv = _first(all_pairs, [k for k in names if _COUPON_RE.search(k)])
     if cp:
         facts["coupon_plan"] = {"param": cp, "primary": cv or "A",
                                 "secondary": "B"}
 
-    # ---- 归属改写（006）----
     op, ov = _first(all_pairs, [k for k in names if _OWNER_RE.search(k)])
     ordp, ordv = _first(all_pairs, [k for k in names if _ORDER_RE.search(k)])
     if op and (ordp or ov):
         facts["owner_plan"] = {"param": op, "order_param": ordp,
                                "order_value": ordv}
 
-    # ---- 分页（007）----
     lp, lv = _first(all_pairs, [k for k in names
                                 if _LIMIT_RE.search(k) and not _QUANTITY_RE.search(k)])
     pp, pv = _first(all_pairs, [k for k in names if _PAGE_RE.search(k)])
@@ -1294,14 +1292,11 @@ def derive_facts(url: str,
             "total": total,
         }
 
-    # ---- 二次确认（008）----
     fp, fv = _first(all_pairs, [k for k in names if _CONFIRM_RE.search(k)])
     if fp:
         facts["confirm_plan"] = {"param": fp, "value": fv}
 
-    # ---- 并发写（009）----
-    # 选取"当前值可被解析为数值、且语义上是一次写入"的参数作为并发写字段：
-    # 金额/数量类最典型（两个不同金额的并发下单必须有一个被拒绝或读回等于其中之一）。
+    # Typical for amount/quantity (concurrent orders with two different amounts must have one rejected or read back as one of them).
     cp, cv = _first(all_pairs, [k for k in names
                                 if _AMOUNT_RE.search(k) or _QUANTITY_RE.search(k)])
     if cp:
@@ -1316,7 +1311,6 @@ def derive_facts(url: str,
                 "base_value": cv,
             }
 
-    # ---- 身份（002）----
     ids = dict(identities or {})
     if ids.get("owner_value") and ids.get("attacker_value"):
         pname = str(ids.get("param") or op or "")
@@ -1350,7 +1344,6 @@ def _pick_skip_target(graph: Mapping[str, Sequence[str]], current: str) -> str:
     return ""
 
 
-# ---- 适用性谓词（机器可判；不满足 ⇒ 不生成探针）----------------------------
 
 def _app_001(f: Mapping[str, Any]) -> Tuple[bool, str]:
     targets = f.get("numeric_targets") or ()
@@ -1422,7 +1415,6 @@ def applicability(invariant_id: str, facts: Mapping[str, Any]) -> Tuple[bool, st
         return False, "适用性判定异常: %s" % type(exc).__name__
 
 
-# ---- 计划生成 --------------------------------------------------------------
 
 def _plan_001(f: Mapping[str, Any]) -> List[Plan]:
     out: List[Plan] = []
@@ -1516,7 +1508,7 @@ def _plan_005(f: Mapping[str, Any]) -> List[Plan]:
     secondary = str(plan.get("secondary") or "B")
     q = f.get("query") or ()
     q_single = _merge(q, {param: primary})
-    q_double = tuple(q_single) + ((param, secondary),)   # 同名参数叠加（HPP 式）
+    q_double = tuple(q_single) + ((param, secondary),)
     return [Plan(
         "BL-INV-005", str(f.get("endpoint") or ""),
         (LegSpec("control", q_single, tuple(f.get("form") or ()), f.get("method") or "GET",
@@ -1550,15 +1542,33 @@ def _plan_007(f: Mapping[str, Any]) -> List[Plan]:
     if not lp:
         return []
     q = f.get("query") or ()
+    # 2026-11-19：`probe_offset` 以前直接取原请求里的 offset 值（通常很小），
+    # 于是 judge 的「offset > total 仍返回数据」分支**几乎永不触发**（等于该判据没实现）。
+    # 这里真的构造一个越界 offset：总数已知 ⇒ total+1；未知 ⇒ 声明上限的 10 倍。
+    pp = str(plan.get("offset_param") or "")
+    _total = plan.get("total")
+    _maxp = plan.get("max_page_size")
+    _maxp = int(_maxp) if isinstance(_maxp, (int, float)) and not isinstance(_maxp, bool) else 20
+    if pp:
+        if isinstance(_total, (int, float)) and not isinstance(_total, bool):
+            _probe_off = int(_total) + 1
+        else:
+            _probe_off = _maxp * 10
+        _q_probe = _merge(q, {lp: plan.get("probe_limit"), pp: _probe_off})
+    else:
+        _probe_off = plan.get("probe_offset")
+        _q_probe = _merge(q, {lp: plan.get("probe_limit")})
     return [Plan(
         "BL-INV-007", str(f.get("endpoint") or ""),
         (LegSpec("control", _merge(q, {lp: plan.get("control_limit")}),
                  tuple(f.get("form") or ()), f.get("method") or "GET", purpose="受限分页"),
-         LegSpec("probe", _merge(q, {lp: plan.get("probe_limit")}),
-                 tuple(f.get("form") or ()), f.get("method") or "GET", purpose="越界分页")),
+         LegSpec("probe", _q_probe,
+                 tuple(f.get("form") or ()), f.get("method") or "GET",
+                 purpose="越界分页（limit=%s%s）" % (
+                     plan.get("probe_limit"), ("、offset=%s" % _probe_off) if pp else ""))),
         {"param": lp, "limit_param": lp,
          "max_page_size": plan.get("max_page_size"),
-         "probe_offset": plan.get("probe_offset"),
+         "probe_offset": _probe_off,
          "total": plan.get("total"),
          "probe_limit": plan.get("probe_limit")},
     )]
@@ -1583,8 +1593,10 @@ def _plan_008(f: Mapping[str, Any]) -> List[Plan]:
 def _plan_009(f: Mapping[str, Any]) -> List[Plan]:
     """并发写三腿：写 A / 写 B（同一资源、载荷不同）→ 读回。
 
-    读回腿复用原始请求（业务方观察到的那次调用），judge 只把读回值与 A/B 比对，
-    不与原值比对，因此读回腿自身带不带写入语义都不影响判定。
+    2026-11-19 修正：读回腿**必须是纯读** —— 旧实现直接复用原始请求（含写入参数/写入 body），
+    等于「把基线值再写一次」，于是把参数正常持久化的应用读回时恒等于基线 ⇒ 恒判违反（FP）。
+    现在从 query 与 form 里**都**去掉写入参数，方法保持不变（有些读接口只允许 POST，
+    去掉 body 里的写字段即可获得纯读语义）。
     """
     plan = dict(f.get("concurrency_plan") or {})
     param = str(plan.get("param") or "")
@@ -1595,14 +1607,18 @@ def _plan_009(f: Mapping[str, Any]) -> List[Plan]:
     q = tuple(f.get("query") or ())
     form = tuple(f.get("form") or ())
     method = f.get("method") or "GET"
+    _read_q = tuple((k, v) for (k, v) in q if str(k) != param)
+    _read_form = tuple((k, v) for (k, v) in form if str(k) != param)
+    _read_q = tuple((k, v) for (k, v) in q if str(k) != param)
+    _read_form = tuple((k, v) for (k, v) in form if str(k) != param)
     return [Plan(
         "BL-INV-009", str(f.get("endpoint") or ""),
         (LegSpec("write_a", _merge(q, {param: va}), form, method,
                  purpose="并发写 A：%s=%s" % (param, va)),
          LegSpec("write_b", _merge(q, {param: vb}), form, method,
                  purpose="并发写 B：%s=%s（与写 A 同资源、不同载荷）" % (param, vb)),
-         LegSpec("read_back", q, form, method,
-                 purpose="读回：观察并发写后该资源的最终字段值")),
+         LegSpec("read_back", _read_q, _read_form, method,
+                  purpose="读回（纯读：query 与 body 都不含写入参数 %s）" % param)),
         {"param": param, "concurrency_param": param,
          "write_value_a": va, "write_value_b": vb},
     )]
@@ -1633,13 +1649,12 @@ def build_plans(facts: Mapping[str, Any], *, max_plans: int = 12) -> List[Plan]:
                 out.append(plan)
                 if len(out) >= max_plans:
                     return out
-        except Exception:  # noqa: BLE001 - 单条计划异常不影响其余
+        except Exception:  # noqa: BLE001 - Single plan exception does not affect others
             continue
     return out
 
 
 # ============================================================
-# 6) 证据成型：verdict → finding（必过 build_evidence_package）
 # ============================================================
 
 def _curl(method: str, url: str, form: Sequence[Tuple[str, str]] = ()) -> str:
@@ -1651,29 +1666,16 @@ def _curl(method: str, url: str, form: Sequence[Tuple[str, str]] = ()) -> str:
 
 
 # ============================================================
-# 6b) 可信度分档（P1-4-B 的「可信度分档」，2026-10-26 补）
 # ============================================================
-# 设计文档 SYNTHESIS_EIGHT_TASKS.md:186 的 P1-4-B 要求「三态 + **可信度分档**」。
-# 三态（violated/held/inconclusive）早已落地；**分档此前是假的**：
-# to_finding() 里 `"confidence": "high"` 是**硬编码字符串**，任何违反判定一律标
-# high —— 与证据实际强度无关。于是「A/B 两腿文本都在、differential 齐备」与
-# 「只靠差分比率勉强过闸」这两种强度完全不同的判定，在报告里长得一模一样。
-# 分档不是新增一套判定，而是把**已经存在的** `Invariant.evidence_shape` 契约
-# 拿来核对：声明要哪些证据字段，实际给了没有。
+# The `"confidence": "high"` in `to_finding()` is a hardcoded string, any violation is marked as such.
+# The categorization is not a new set of judgments but uses the existing `Invariant.evidence_shape` contract.
 #
-# 三档定义（判据是**证据齐备度**，不是"我有多确信"）：
-#   high   —— evidence_shape 声明的字段**全部**齐备，且 A/B 两腿都有 status+body；
-#   medium —— 缺 1 个非核心字段，或 A/B 有一腿缺 body（但状态语义仍可比）；
-#   low    —— 缺 2 个及以上，或 differential 为空（只靠单侧观测下的结论）。
-# 刻意**不设"无证据"档**：那样应该根本不产出 finding（to_finding 只在 violated
-# 时产出，而 violated 本身要求 A/B 观测）。所以最低档是 low 而不是 none。
 
 CONFIDENCE_HIGH = "high"
 CONFIDENCE_MEDIUM = "medium"
 CONFIDENCE_LOW = "low"
 
-#: 判 high 时必须齐备的**核心**字段（缺任一即降档）。
-#: 这些字段的共同点：缺了就无法让人独立复核判定（只能看结论、不能看过程）。
+# The core fields required when judging high (missing any will downgrade).
 _CONFIDENCE_CORE_FIELDS: Tuple[str, ...] = ("control", "probe", "differential")
 
 
@@ -1692,7 +1694,7 @@ def _shape_satisfied(ev: Mapping[str, Any], shape: Sequence[str]) -> Tuple[List[
         value = ev.get(field_name)
         if isinstance(value, Mapping):
             present = bool(value)
-            # 腿字段额外要求 status 有值（否则只是外壳）
+            # The leg field has additional requirements for a non-null status (otherwise it's just a shell).
             if present and field_name in ("control", "probe"):
                 present = value.get("status") is not None
         elif isinstance(value, (str, bytes)):
@@ -1730,7 +1732,6 @@ def grade_confidence(verdict: Verdict) -> Dict[str, Any]:
     satisfied, missing = _shape_satisfied(ev, shape)
     missing_core = [f for f in missing if f in _CONFIDENCE_CORE_FIELDS]
 
-    # A/B 两腿的 body 是否都在（有 status 但没 body ⇒ 只能看状态、看不到内容）
     ctrl = ev.get("control") if isinstance(ev.get("control"), Mapping) else {}
     prb = ev.get("probe") if isinstance(ev.get("probe"), Mapping) else {}
     body_gap = [leg for leg, d in (("control", ctrl), ("probe", prb))
@@ -1775,7 +1776,7 @@ def to_finding(verdict: Verdict) -> Dict[str, Any]:
     prb = ev.get("probe") or {}
     endpoint = str(verdict.endpoint or "")
     if not endpoint:
-        return {}   # 无端点 ⇒ 证据不完整，宁可不产出
+        return {}
     param = str(ev.get("param") or "")
     method = str(prb.get("method") or "GET")
     probe_url = str(prb.get("url") or endpoint)
@@ -1809,10 +1810,8 @@ def to_finding(verdict: Verdict) -> Dict[str, Any]:
         "title": "%s：%s" % (inv.id, inv.name),
         "description": "%s（断言：%s）" % (verdict.reason, inv.claim),
         "evidence": "%s | %s" % (verdict.reason, inv.claim),
-        # 2026-10-26 P1-4-B：原本这里是硬编码 `"confidence": "high"` —— 任何违反
-        # 判定一律标 high，与证据强度无关（"两腿齐备" 与 "只靠差分勉强过闸" 在报告
-        # 里长得一样）。现改为按 `evidence_shape` 契约**实算**分档，并把分档依据
-        # （齐备/缺失字段名）一并写进 finding，便于独立复核。
+        # Originally hardcoded `"confidence": "high"` here — any violation is marked as such.
+        # Now it is calculated based on the `evidence_shape` contract and the categorization criteria.
         "confidence": _grade["level"],
         "confidence_basis": _grade["basis"],
         "confidence_evidence": {

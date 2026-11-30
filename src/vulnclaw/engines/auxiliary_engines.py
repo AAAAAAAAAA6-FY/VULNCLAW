@@ -47,7 +47,6 @@ def _weak7_origin_gate(status, text, headers=None):
 
 
 # ============================================================
-# 1. AntiScanDetector（修复版 - 页面相似度检测蜜罐）
 # ============================================================
 
 def _afn(name, default):
@@ -84,7 +83,7 @@ class AntiScanDetector:
     """反制扫描检测器 - 修复版"""
 
     _page_cache = {}
-    _cache_ttl = 60  # 缓存60秒
+    _cache_ttl = 60
 
     @staticmethod
     def is_honeypot(text: str, headers: Dict) -> Tuple[bool, str]:
@@ -93,16 +92,13 @@ class AntiScanDetector:
         使用页面相似度检测：多次请求返回几乎相同的随机占位符 => 疑似蜜罐
         """
         import re
-        # 2026-09-08: 超大响应（>= 大页门槛）视为完整 SPA 外壳：登录页/首页
-        # 1.6MB 含 35+ UUID 是真实页面而非蜜罐。蜜罐通常是小体量动态页。
-        # 大响应跳过所有正文类判定（UUID/占位符/关键词），仅保留响应头强信号。
+        # Skip all content-based determinations (UUID/placeholder/keywords) in large responses, retain only strong signal headers.
         if len(text) >= _afn("anti_scan_honeypot_big_page", 512000):
             for h in (["X-Honeypot", "Honeypot", "X-Decoy", "X-Canary"]):
                 if h in headers:
                     return True, f"响应头包含蜜罐标识: {h}"
             return False, ""
 
-        # 方法1：检测大量动态UUID（蜜罐常见特征）
         uuid_pattern = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
         uuid_count = len(re.findall(uuid_pattern, text, re.I))
 
@@ -111,30 +107,26 @@ class AntiScanDetector:
         if uuid_count > _uuid_th and len(text) > _min_len:
             return True, f"检测到大量动态UUID ({uuid_count}个)，疑似蜜罐动态生成页面"
 
-        # 方法2：检测随机数占位符（如 {{random}} 或 {{uuid}} 残留）
         random_patterns = [
             r'\{\{[a-zA-Z_][a-zA-Z0-9_]*\}\}',  # {{placeholder}}
             r'__[a-zA-Z0-9]{16,}__',  # __random_id__
             r'data-[a-z]+-id="[a-zA-Z0-9]{16,}"',  # data-xxx-id="random"
-            r'id="[a-zA-Z0-9]{20,}"',  # 超长ID
+            r'id="[a-zA-Z0-9]{20,}"',
         ]
         for pattern in random_patterns:
             matches = re.findall(pattern, text)
             if len(matches) > _resolve_anti("anti_scan_placeholder_threshold", 10, "placeholder_threshold"):
                 return True, f"检测到大量随机占位符 ({len(matches)}个)，疑似蜜罐"
 
-        # 方法3：检测是否有明显的蜜罐指纹
         honeypot_headers = ["X-Honeypot", "Honeypot", "X-Decoy", "X-Canary"]
         for h in honeypot_headers:
             if h in headers:
                 return True, f"响应头包含蜜罐标识: {h}"
 
-        # 方法4：检测过时的关键词（低优先级，仅作辅助）
         legacy_keywords = ["honeypot", "honeyd", "cowrie", "kippo", "dionaea", "glastopf"]
         text_lower = text.lower()
         for kw in legacy_keywords:
             if kw in text_lower:
-                # 只有同时满足其他条件才判定为蜜罐
                 if len(text) > 5000 or uuid_count > 5:
                     return True, f"蜜罐关键词 + 异常特征: {kw}"
 
@@ -149,7 +141,6 @@ class AntiScanDetector:
         if status != 404:
             return False, ""
         n = len(text)
-        # 见 docs/records/incidents/2026-09-08-spa-shell-keyword-false-positives.md —— 基线量级门限（与限流判定同口径：采样峰值 x 0.8）：与正常页同量级 ⇒ 视为 SPA 软 404 外壳，不判假 404。
         try:
             from vulnclaw.core.target_anti_scan_baseline import get_anti_scan_baseline
             _bl = get_anti_scan_baseline()
@@ -159,8 +150,6 @@ class AntiScanDetector:
                     return False, ""
         except Exception:  # noqa: BLE001
             pass
-        # 2026-09-08: 无基线时超大体量 404 同样视为 SPA 软404 外壳（真 404 站点页面小），
-        # 不再按体量判假404。基线存在时上方量级门限已覆盖。
         if n >= _resolve_anti("anti_scan_honeypot_big_page", 512000, "min_text"):
             return False, ""
         if n > _resolve_anti("anti_scan_fake404_min_text", 5000, "min_text"):
@@ -183,9 +172,7 @@ class AntiScanDetector:
 
         rate_limit_text = _afn("anti_scan_rate_limit_keywords", ["rate limit", "too many requests", "429", "slow down", "try again later"])
 
-        # 2026-09-08: 基线量级门限。响应与正常页同量级（>= 采样峰值 x 0.8）
-        # => 完整页面（SPA 外壳/JS 里的裸 "429"、错误文案），正文关键词一律不判
-        # 限流。此前 Audible 全站误判限流 -> 每请求退避 3s/6s/12s -> 任务 240s 超时。
+        # Throttling. Previously, Audible misjudged throttling -> 3s/6s/12s request avoidance -> task timeout after 240s.
         full_page = False
         try:
             from vulnclaw.core.target_anti_scan_baseline import get_anti_scan_baseline
@@ -198,16 +185,12 @@ class AntiScanDetector:
             pass
         if full_page:
             return False, ""
-        # 2026-09-08: 基线未建时兜底——超大响应视为完整页面（SPA 外壳含有
-        # 限流关键词是 JS 文案，非真限流）。与蜜罐 big_page 同口径。
         if len(text or "") >= _resolve_anti("anti_scan_honeypot_big_page", 512000, "min_text"):
             return False, ""
 
         text_lower = text.lower()
         for ind in rate_limit_text:
             if ind == "429":
-                # 裸状态码降级为辅助信号：仅由限流响应头/真实 429 响应兜底，
-                # 正文里的 "429" 大概率是 JS 常量，不再单独判定。
                 continue
             if ind in text_lower:
                 return True, "限流提示"
@@ -299,7 +282,7 @@ class APIVersionDiffEngine(BaseEngine):
                 version_matches = re.findall(r'"version"\s*[:=]\s*"v?(\d+)"', text)
                 if version_matches:
                     current_version = version_matches[0]
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 logger.debug("suppressed exception (engine audit)")
 
         if current_version:
@@ -314,10 +297,6 @@ class APIVersionDiffEngine(BaseEngine):
                     resp = await async_get(test_url, session=session, timeout=5)
                     status, text = self._parse_response(resp)
                     if status == 200 and len(text) > 50:
-                        # SPA / 通配路由兜底页：对任意猜测路径都回 200 + 同一份 HTML，
-                        # 不能据此判定「旧版本 API 仍可访问」(真扫误报根因)。
-                        # catch_all 内部 fail-open：取不到基线 / 基线非 HTML / 状态不同
-                        # 一律返回 False，JSON API 与真实版本端点不受抑制。
                         from vulnclaw.core.catch_all import is_catch_all
                         if await is_catch_all(test_url, status=status, body=text, session=session):
                             continue
@@ -329,7 +308,7 @@ class APIVersionDiffEngine(BaseEngine):
                             'evidence': f'API v{v} 可访问，可能包含未修复漏洞',
                             'method': 'api_version_diff'
                         })
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                     logger.debug("suppressed exception (engine audit)")
 
         logger.info(f"   ✅ APIVersion 完成，发现 {len(findings)} 个问题")
@@ -363,13 +342,13 @@ class HTTP2WebSocketEngine(BaseEngine):
 
         logger.info(f"🔌 [HTTP2/WS] 检测 HTTP/2 与 WebSocket: {target}")
 
-        # 1. 检测 HTTP/2 支持
         try:
-            import aiohttp
-            conn = aiohttp.TCPConnector(ssl=False)
-            async with aiohttp.ClientSession(connector=conn) as sess:
-                async with sess.get(target, timeout=timeout) as resp:
-                    if resp.version == (2, 0):
+            # 2026-11-16 pool convergence (audit #3): reuse the scan session lane;
+            # request-level timeout keeps per-probe semantics.
+            from vulnclaw.core.utils import get_shared_session as _gss
+            _sess = session or await _gss()
+            async with _sess.get(target, timeout=timeout) as resp:
+                if resp.version == (2, 0):
                         findings.append({
                             'url': target,
                             'type': 'HTTP/2 支持',
@@ -378,23 +357,24 @@ class HTTP2WebSocketEngine(BaseEngine):
                             'evidence': '服务器支持 HTTP/2，可能存在 HTTP/2 请求走私风险',
                             'method': 'http2_support'
                         })
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
 
-        # 2. WebSocket 端点发现与安全检测（CSWSH / Accept 校验 / 消息注入）
         ws_paths = ["/ws", "/websocket", "/socket", "/ws/", "/live", "/stream", "/events", "/push", "/realtime"]
         try:
-            import aiohttp
-            async with aiohttp.ClientSession() as sess:
-                for path in ws_paths:
+            # 2026-11-16 pool convergence (audit #4): shared lane instead of a bare
+            # per-engine session; ws probes stay request-level timed.
+            from vulnclaw.core.utils import get_shared_session as _gss
+            sess = session or await _gss()
+            for path in ws_paths:
                     ws_url = base + path
                     try:
                         findings.extend(
                             await self._analyze_ws_endpoint(ws_url, sess, timeout=5)
                         )
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                         continue
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
 
         logger.info(f"   ✅ HTTP2/WS 完成，发现 {len(findings)} 个问题")
@@ -409,7 +389,6 @@ class HTTP2WebSocketEngine(BaseEngine):
             hashlib.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
         ).decode()
 
-        # 1) 握手层：端点发现 + Accept 校验 + 未授权访问
         try:
             headers = {
                 "Connection": "Upgrade",
@@ -442,17 +421,11 @@ class HTTP2WebSocketEngine(BaseEngine):
                         'method': 'websocket_accept_mismatch',
                     })
 
-                # 2026-11-09（70 条报告·恒真放大器）：普通 HTTP 200（SPA fallback /
-                # 软 404 / 登录页）既不是 101 握手、也没有 Upgrade/Sec-WebSocket-Accept，
-                # 不足以证明「WebSocket 端点未授权」。旧判据 len(body)>50 对任意非空
-                # 200 页面恒真 ⇒ /ws 返回首页即报 High。未授权与否交由下面真实
-                # ws_connect 段（CSWSH）证明，握手层只记诊断日志不产该 finding。
                 if resp.status == 200:
                     logger.debug("WS probe got plain HTTP 200 (no upgrade) - not an unauth proof")
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
 
-        # 2) CSWSH：使用恶意 Origin 发起真实 WebSocket 连接
         try:
             async with sess.ws_connect(
                 ws_url,
@@ -468,7 +441,6 @@ class HTTP2WebSocketEngine(BaseEngine):
                     'evidence': '恶意 Origin 成功建立 WebSocket 连接，若端点依赖 Cookie 认证则存在跨站劫持风险',
                     'method': 'websocket_cswsh',
                 })
-                # 3) 消息注入：发送 XSS 帧并检测回显
                 payload = "<script>alert(document.domain)</script>"
                 await ws.send_str(payload)
                 try:
@@ -483,9 +455,9 @@ class HTTP2WebSocketEngine(BaseEngine):
                             'payload': payload,
                             'method': 'websocket_message_injection',
                         })
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     logger.debug("suppressed exception (engine audit)")
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
 
         return findings
@@ -500,6 +472,70 @@ class RequestSmugglingEngine(BaseEngine):
 
     name = "request_smuggling"
     description = "HTTP 请求走私检测"
+    # —— 模式C（2026-11-23 接线 cl-te-http-smuggling，只背书不替代）——
+    NUCLEI_TEMPLATE_IDS = ("cl-te-http-smuggling",)
+    NUCLEI_REQUIRED_SLICES = ("http/vulnerabilities/smuggling",)
+    _TOOL_BACKING_TYPE_PREFIX = 'HTTP请求走私-CL.TE确认'
+
+    @staticmethod
+    def _tool_origin(url: str) -> str:
+        """提取 scheme://netloc（小写），用于同源比对。"""
+        try:
+            from urllib.parse import urlsplit
+            _p = urlsplit(str(url or '').strip())
+            return f'{_p.scheme.lower()}://{_p.netloc.lower()}'
+        except Exception:
+            return ''
+
+    def _apply_tool_backing_smuggling(self, findings: List[Dict], target: str = '') -> List[Dict]:
+        """给 CL.TE 走私确认行补 nuclei 模板出处（模式C：只背书、不替代）。
+
+        2026-11-23 接线 cl-te-http-smuggling（http/vulnerabilities/smuggling/，low，
+        TLS 索引线 + 低档文件线双线放行）：
+        · 模板事实 = POST CL+TE 冲突对 ⇒ 第二响应含 "Unrecognized method GPOST"
+          （CL.TE desync 确认，8 请求）；
+        · 引擎事实 = 走私前缀回显/连接污染确认（CL.TE 同一命题）；
+        · 边缘页 Info 变体同样补出处（模板命中是真实 desync 证据，档位不覆盖）；
+        · 排除：te-cl-http-smuggling（引擎无 TE.CL 探针行）、疑似行（超时推断≠desync
+          确认）、h2c 行（无已加载模板）；
+        · 模板打 BaseURL 根、引擎打 target ⇒ origin 级对齐，范围 same-origin；
+        · 只补出处：不改 severity / type / confidence，不新增条目，零网络请求。
+        """
+        if not findings:
+            return findings
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                target or str(findings[0].get('url') or ''),
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'走私工具背书查询失败: {e}')
+            return findings
+        if not _hits:
+            return findings
+        _tid = str(_hits[0].get('template_id') or '').strip()
+        if _tid != 'cl-te-http-smuggling':
+            return findings
+        _forigin = self._tool_origin(str(findings[0].get('url') or ''))
+        _hit_origin = self._tool_origin(str(_hits[0].get('url') or '') or str(_hits[0].get('parameter') or ''))
+        if not _forigin or _hit_origin != _forigin:
+            return findings
+        _hit_sev = str(_hits[0].get('severity') or '')
+        for _f in findings:
+            if not str(_f.get('type') or '').startswith(self._TOOL_BACKING_TYPE_PREFIX):
+                continue
+            _f['judged_by'] = 'tool:nuclei'
+            _f['template_id'] = _tid
+            _f['tool_severity'] = _hit_sev
+            _f['tool_endorsement_scope'] = 'same-origin'
+            _f['evidence'] = str(_f.get('evidence') or '') + (
+                f"；工具模板 {_tid} 独立命中同一事实（模板档位 {_hit_sev}，"
+                '同主机 CL.TE desync 确认）')
+        return findings
 
     async def check(self, url, param, normal_resp, parsed_query, session, **kwargs):
         return None
@@ -510,11 +546,7 @@ class RequestSmugglingEngine(BaseEngine):
 
         logger.info(f"📦 [Smuggling] 检测 HTTP 请求走私: {target}")
 
-        # CL.TE 走私检测（差分确认版）
-        # 准确率修复：旧版仅凭"服务器对 CL+TE 双头返回 200/403"即报 Critical，
-        # 几乎所有服务器都会误报（含 httpbin.org）。真实走私需要差分信号：
-        # 在 body 中夹带走私前缀（GET /marker），若后端处理了该前缀，
-        # 紧随其后的正常请求会收到针对 /marker 的响应（marker 出现）或连接被污染（超时）。
+        # The following normal requests will receive a response for /marker (marker appears) or connection is corrupted (timeout).
         marker = f"smuggled-{uuid.uuid4().hex[:10]}"
         host = urlparse(target).netloc
         smuggled_prefix = f"0\r\n\r\nGET /{marker} HTTP/1.1\r\nHost: {host}\r\n\r\n"
@@ -530,8 +562,7 @@ class RequestSmugglingEngine(BaseEngine):
             status, text = self._parse_response(resp)
 
             if marker in text:
-                # weak7 来源闸门（层1）：错误页/边缘页回显请求行不算走私确认
-                # （11-01 事故：CDN 409 页回显注入串被误判 High）
+                # (11-01 Incident: CDN 409 page echo injection string misjudged as High)
                 _dg, _src = _weak7_origin_gate(status, text, resp[2] if isinstance(resp, tuple) and len(resp) >= 3 else None)
                 _sev, _typ = 'Critical', 'HTTP请求走私-CL.TE确认'
                 _evid = f'走私前缀 GET /{marker} 被后端直接处理并回显'
@@ -548,13 +579,11 @@ class RequestSmugglingEngine(BaseEngine):
                     'method': 'request_smuggling_confirmed'
                 })
             else:
-                # 差分确认：立即发送一条普通请求，观察连接是否被走私前缀污染
-                # （async_get 超时不抛异常，返回 (0, "Timeout after Ns")）
+                # (async_get timeout does not throw an exception, returns (0, "Timeout after Ns"))
                 try:
                     follow = await async_get(target, session=session, timeout=10, no_retry=True)
                     f_status, f_text = self._parse_response(follow)
                     if marker in f_text:
-                        # weak7 来源闸门（层1）：连接污染腿同样可被错误页污染判定
                         _dg, _src = _weak7_origin_gate(f_status, f_text, follow[2] if isinstance(follow, tuple) and len(follow) >= 3 else None)
                         _sev, _typ = 'Critical', 'HTTP请求走私-CL.TE确认'
                         _evid = f'后续请求收到了走私前缀 GET /{marker} 的响应（连接被污染）'
@@ -580,12 +609,13 @@ class RequestSmugglingEngine(BaseEngine):
                             'evidence': '走私探测后后续请求超时，连接疑似被污染（需手工复核）',
                             'method': 'request_smuggling_suspected'
                         })
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     logger.debug("suppressed exception (engine audit)")
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
 
-        # h2c / HTTP2 降级走私（2026-09-16 新增）：补 HTTP/1.1 CL.TE 之外的协议面
+        findings = self._apply_tool_backing_smuggling(findings, target=str(target or ""))
+
         await self._detect_h2c_upgrade(target, session, timeout, findings)
 
         logger.info(f"   ✅ Smuggling 完成，发现 {len(findings)} 个问题")
@@ -606,7 +636,6 @@ class RequestSmugglingEngine(BaseEngine):
             headers = {
                 "Upgrade": "h2c",
                 "Connection": "Upgrade, HTTP2-Settings",
-                # 合法的 HTTP/2 SETTINGS 帧（空设置）base64url —— 缺它不少实现直接 400
                 "HTTP2-Settings": "AAMAAABkAAQAAP__",
             }
             resp = await async_get(target, headers=headers, session=session,
@@ -631,7 +660,7 @@ class RequestSmugglingEngine(BaseEngine):
                     ),
                     'method': 'h2c_upgrade_accepted',
                 })
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
 
     def _parse_response(self, resp):
@@ -718,7 +747,6 @@ class WAFBypass:
 
 
 # ============================================================
-# 导出
 # ============================================================
 
 __all__ = [

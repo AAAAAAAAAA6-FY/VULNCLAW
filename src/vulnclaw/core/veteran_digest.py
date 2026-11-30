@@ -48,17 +48,14 @@ __all__ = [
 
 _BRIDGE_HISTORY = os.path.join(PROJECT_CACHE_DIR, "flow_history", "proxy_history.jsonl")
 
-#: 对象 ID 形态：纯数字(≥2位) / UUID / 长 hex
 _ID_VALUE_RE = re.compile(
     r"^(?:\d{2,}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}|[0-9a-fA-F]{16,})$"
 )
-#: 私有/管理语义路径词（authz 与"应私有"判定都用它）
 _PRIVATE_PATH_HINTS = (
     "admin", "manage", "internal", "debug", "console", "dashboard",
     "order", "invoice", "payment", "billing", "subscription", "license",
     "account", "profile", "message", "ticket", "coupon", "wallet", "upload",
 )
-#: 参数名可控语义（redirect/SSRF/LFI 候选）
 _CONTROLLABLE_PARAM_HINTS = (
     "url", "callback", "redirect", "next", "target", "dest", "continue",
     "return", "link", "file", "path", "template", "include", "load",
@@ -150,7 +147,7 @@ def load_bridge_history(path: str = "", limit: int = 4000) -> List[Dict[str, Any
                 if not url.startswith(("http://", "https://")) or _looks_static(url):
                     continue
                 if own_ua and own_ua in _headers_get(rec.get("request_headers"), "user-agent").lower():
-                    continue  # 自身扫描流量：自产自销，剔除
+                    continue
                 if not _scope_ok(url):
                     continue
                 out.append({
@@ -235,7 +232,6 @@ def build_cards(digest: List[Dict[str, Any]], max_cards: int = 30) -> List[Dict[
             }[kind],
         })
 
-    # 优先级：私有语义路径 > 带对象 ID 的端点 > 可控参数
     for d in digest:
         if d["private_path"]:
             _add("authz", d, "session:anonymous")
@@ -272,8 +268,7 @@ async def execute_card(card: Dict[str, Any], target: str) -> Optional[Dict[str, 
             canary = f"veteran.{urlsplit(target).netloc or 'canary.invalid'}"
             sep = "&" if "?" in url else "?"
             pname = str(card.get("variable") or "query:url").split(":", 1)[-1]
-            # ⚠️ 必须关掉跟随重定向：否则 302 被自动跟随到 canary 主机（不存在/不可达），
-            # 拿到的将是最终响应而非 3xx ⇒ Location 判据永不成立 ⇒ redirect 卡恒不命中。
+            # ⚠️ Must turn off follow redirects: Otherwise, 302 is automatically followed to the canary host (does not exist/reachable),
             st_o, txt_o, hdr_o = await async_get(
                 f"{url}{sep}{pname}={canary}", session=session, no_retry=True,
                 allow_redirects=False)
@@ -282,12 +277,8 @@ async def execute_card(card: Dict[str, Any], target: str) -> Optional[Dict[str, 
                 return {"kind": kind, "url": url, "parameter": pname,
                         "evidence": f"3xx Location 含外部 canary: {loc[:120]}"}
             return None
-        # idor / authz：登录态 vs 匿名 差分
-        # ⚠️ 匿名侧必须是**全新且无任何 Cookie 的独立会话**。
-        # 见 docs/records/incidents/2026-09-24-veteran-digest-waste.md —— async_get(session=None)
-        #   会复用共享会话（带着登录 Cookie）⇒ 两侧响应恒等 ⇒ 判据"内容一致=公开资源=非洞"
-        #   **永远成立** ⇒ 老手线恒 0 候选（实测：共享会话带 Cookie、session=None 也带 Cookie、
-        #   全新 aiohttp 会话才不带）。基线请求同样必须匿名。
+        # ⚠️ The anonymous side must be a **brand new independent session with no Cookies**.
+        # New aiohttp sessions should not carry over. Baseline requests must also be anonymous.
         st_own, txt_own, _ = await async_get(url, session=session, no_retry=True)
         anon = aiohttp.ClientSession()
         try:
@@ -295,11 +286,11 @@ async def execute_card(card: Dict[str, Any], target: str) -> Optional[Dict[str, 
             if not st_own or not st_ano:
                 return None
             if int(st_own) != 200 or int(st_ano) != 200:
-                return None  # 匿名被拒 = 访问控制有效（好），非洞
+                return None
             if _body_fp(st_own, txt_own) == _body_fp(st_ano, txt_ano):
-                return None  # 匿名与登录态同内容 ⇒ 公开资源，非洞
+                return None
             if await is_catch_all(target, st_ano, txt_ano, session=anon):
-                return None  # 匿名拿到的是兜底壳 ⇒ 路径不存在，非洞
+                return None
         finally:
             if not anon.closed:
                 await anon.close()
@@ -312,7 +303,7 @@ async def execute_card(card: Dict[str, Any], target: str) -> Optional[Dict[str, 
                 return {"kind": kind, "url": url, "parameter": str(card.get("variable")),
                         "evidence": f"匿名 200 非壳且包含对象 ID {vid}（与登录态内容不同）"}
         return None
-    except Exception as exc:  # noqa: BLE001 - 单卡失败不阻断整线
+    except Exception as exc:  # noqa: BLE001 - Single card failure does not interrupt the entire line
         audit_suppressed()
         logger.debug(f"[老手线] 卡执行失败（{kind} {url[:60]}）: {exc}")
         return None
@@ -358,7 +349,7 @@ async def run_veteran_lane(target: str, max_cards: Optional[int] = None,
     return len(cards), findings
 
 
-if __name__ == "__main__":  # 独立演练入口：python -m vulnclaw.core.veteran_digest -t <url>
+if __name__ == "__main__":
     import sys
 
     _t = sys.argv[sys.argv.index("-t") + 1] if "-t" in sys.argv else ""

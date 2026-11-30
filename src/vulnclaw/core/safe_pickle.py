@@ -8,12 +8,10 @@
 "适用于 Redis / DAG 共享上下文的 pickle 兜底分支：JSON 能表达的值优先 JSON，"
 "仅当值无法 JSON 序列化时才走 pickle，且加载时用白名单限制，即使缓存被不可信方写入也无法执行任意代码。"
 
-import io  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-import pickle  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-from typing import Any  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import io  # noqa: E402 - Deliberately prepend env/sys.path before import
+import pickle  # noqa: E402 - Deliberately prepend env/sys.path before import
+from typing import Any  # noqa: E402 - Deliberately prepend env/sys.path before import
 
-# 允许的全局名白名单：模块名 -> 允许的名称集合。
-# 仅放行无 RCE 能力的纯数据类型模块（值对象恢复所需的最小集）。
 _ALLOWED_MODULES = {
     "builtins": {
         "NoneType", "bool", "int", "float", "str", "bytes", "bytearray",
@@ -26,7 +24,7 @@ _ALLOWED_MODULES = {
     "fractions": {"Fraction"},
 }
 
-# 显式黑名单兜底（即使误加白名单模块，也禁止这些危险名）
+# Explicit blacklist as a last resort (even if mistakenly added to whitelist modules, these dangerous names are forbidden).
 _BLOCKED_NAMES = {
     "eval", "exec", "compile", "globals", "locals", "vars", "getattr",
     "setattr", "delattr", "__import__", "open", "input", "breakpoint",
@@ -59,7 +57,7 @@ def safe_pickle_loads(data: bytes, default: Any = None) -> Any:
     "安全反序列化；白名单外全局名 / 解析失败一律返回 default（拒绝污染）。"
     try:
         return SafeUnpickler(io.BytesIO(data)).load()
-    except Exception:  # noqa: BLE001 - 恶意/损坏数据按 default 处理
+    except Exception:  # noqa: BLE001 - Handle malicious/damaged data with default settings
         return default
 
 

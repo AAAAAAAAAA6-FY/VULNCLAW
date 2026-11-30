@@ -58,68 +58,59 @@ from enum import Enum
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 __all__ = [
-    # 枚举
     "HypothesisStatus", "ProvenanceKind", "Controlability", "Outcome",
-    # 数据结构
     "PredicateSpec", "Hypothesis", "TestAttempt", "Observation", "Verdict",
-    # 常量
     "IDOR_OBLIGATIONS", "SSRF_OBLIGATIONS", "UPLOAD_EXEC_OBLIGATIONS",
     "FAMILY_REGISTRY", "REASON_CODES", "LEG_TO_OBLIGATION",
     "COMPETING_EXPLANATIONS", "competing_explanations", "red_obligations",
     "undeclared_alternatives",
     "observations_from_idor_legs",
-    # append-only 事件流 + 投影器（跨轮次累积）
     "EVENT_TYPES", "EVENT_PROPOSED", "EVENT_DECLARED", "EVENT_TEST_BEGUN",
     "EVENT_OBSERVATION", "EVENT_EVALUATED", "ledger_path", "append_event",
     "load_events", "project_hypothesis", "hypothesis_event", "prior_supported",
     "EVENT_CLAIM_ASSESSED", "record_claim_verdict", "replay_claim_verdicts",
-    # 生命周期
     "propose", "declare", "begin_test",
-    # 评估（纯函数）
     "evaluate", "dedupe_key", "fingerprint_predicate",
-    # 只读查询
     "can_transition", "STATUS_ORDER",
 ]
 
 
 # ============================================================
-# 一、枚举
 # ============================================================
 class HypothesisStatus(str, Enum):
     """假设状态。**含 `DECLARED`** —— 缺它就会出现"先看结果后声明实验"。"""
 
-    PROPOSED = "proposed"            # 已提议，实验要素未冻结
-    DECLARED = "declared"            # 实验要素已冻结并通过校验（**必须先过这一态**）
-    TESTING = "testing"              # 已声明且开始取证
-    SUPPORTED = "supported"          # 限定命题得到支持（**不**等于 finding.confirm）
-    FALSIFIED = "falsified"          # 有效反证命中（不可被赞成票恢复）
-    INDETERMINATE = "indeterminate"  # 对照缺失/未执行成功/环境不一致（**不是**反证成立）
+    PROPOSED = "proposed"
+    DECLARED = "declared"            # Experimental elements are frozen and validated (**must pass this state first**)
+    TESTING = "testing"
+    SUPPORTED = "supported"
+    FALSIFIED = "falsified"
+    INDETERMINATE = "indeterminate"
 
 
 class ProvenanceKind(str, Enum):
     """观测来源。**派生材料不得新增事实。**"""
 
-    RAW = "raw"          # 带真实请求/响应/时间/身份/目标状态 ⇒ 可满足执行义务
-    DERIVED = "derived"  # 摘要/改写/模型输出 ⇒ 只能展示，**永不**满足义务
+    RAW = "raw"
+    DERIVED = "derived"
 
 
 class Controlability(str, Enum):
     """该族能否设计出有效阴性对照。"""
 
-    CONTROLLED = "controlled"        # 有有效对照
-    PARTIAL = "partial"              # 只有部分对照 ⇒ 支持有上限
-    UNCONTROLLED = "uncontrolled"    # 无对照 ⇒ 禁止 supported/confirm/finding
+    CONTROLLED = "controlled"
+    PARTIAL = "partial"
+    UNCONTROLLED = "uncontrolled"    # Without reference ⇒ prohibit supported/confirm/finding
 
 
 class Outcome(str, Enum):
     """单条观测的结果。"""
 
-    PASS = "pass"      # 符合该义务的预期
-    FAIL = "fail"      # 违反预期（可能是有效反证，由判据决定）
-    ERROR = "error"    # 没执行成功（超时/环境错/证据损坏）⇒ 一律 indeterminate
+    PASS = "pass"
+    FAIL = "fail"
+    ERROR = "error"    # Not executed successfully (timeout/environment error/evidence damage) ⇒ all indeterminate
 
 
-#: 合法迁移。**没有 DECLARED → TESTING 之外的取证入口。**
 STATUS_ORDER: Tuple[str, ...] = tuple(s.value for s in HypothesisStatus)
 
 _TRANSITIONS: Dict[str, Tuple[str, ...]] = {
@@ -130,15 +121,13 @@ _TRANSITIONS: Dict[str, Tuple[str, ...]] = {
         HypothesisStatus.FALSIFIED.value,
         HypothesisStatus.INDETERMINATE.value,
     ),
-    # 同一 revision 下：新证据改变结论 ⇒ 可直接到 falsified / indeterminate；
-    # 但**不得**回到 testing 原地改写 —— 必须新 attempt（见 begin_test）。
+    # But **must not** return to the original testing state —— must start a new attempt (see begin_test).
     HypothesisStatus.SUPPORTED.value: (
-        HypothesisStatus.FALSIFIED.value,          # 反证判据命中（命题未变）
-        HypothesisStatus.INDETERMINATE.value,      # 暴露环境污染/身份错配
+        HypothesisStatus.FALSIFIED.value,
+        HypothesisStatus.INDETERMINATE.value,
     ),
-    # indeterminate --new attempt--> testing（**新 attempt_id**，不原地改写）
     HypothesisStatus.INDETERMINATE.value: (HypothesisStatus.TESTING.value,),
-    HypothesisStatus.FALSIFIED.value: (),  # 终态：不得被赞成票恢复
+    HypothesisStatus.FALSIFIED.value: (),  # Final state: Must not be restored by positive votes
 }
 
 
@@ -150,53 +139,38 @@ def can_transition(current: Any, target: Any) -> bool:
     return tgt in _TRANSITIONS[cur]
 
 
-#: IDOR 最小闭环的四条义务（与 core/idor_four_leg 的四腿一一对应，
-#: 其中第 ④ 条是**阴性对照**）。
 IDOR_OBLIGATIONS: Tuple[str, ...] = (
-    "anon_read_private",        # ① 匿名读到含私有标记的资源
-    "low_write_own_rejected",   # ② 低权写自己的资源被拒
-    "high_write_own_allowed",   # ③ 高权写同一资源成功
-    "low_write_high_rejected",  # ④ 低权写高权资源也被拒 = **阴性对照**
+    "anon_read_private",
+    "low_write_own_rejected",
+    "high_write_own_allowed",
+    "low_write_high_rejected",
 )
 
-#: SSRF 族的义务（astra 第 2 轮给的形态，**已登记、尚未接线生产**）。
-#: 正向：应用服务器请求攻击者控制的唯一 callback URL，且 callback 收到带 token 的请求。
-#: 阴性：处理一个**不会触发外连**的输入（或访问明确禁止的本地目标），
-#:       callback **不应**收到该 token。
-#: 观测必须能区分网络事件类型 —— 仅凭应用返回"fetch succeeded"不满足支持义务
-#: （要排除"DNS 解析成功但 HTTP 没发出"和"后台重试导致延迟回调"）：
+#: Negative: Handle an input that **will not trigger an external connection** (or access to explicitly prohibited local targets),
+#: Observation must be able to distinguish network event types —— mere application return 'fetch succeeded' does not meet support obligation
 #:   network_event_type ∈ {dns, tcp_connect, http_request}
 #:   callback_token / observed_at
 SSRF_OBLIGATIONS: Tuple[str, ...] = (
-    "server_callback_observed",       # 带唯一 token 的回连被可信接收端观测到
-    "no_callback_on_control_input",   # **阴性对照**：非外连输入不应产生回连
+    "server_callback_observed",
+    "no_callback_on_control_input",
 )
 
-#: 上传执行族的义务（astra 第 2 轮给的形态，**已登记、尚未接线生产**）。
-#: 正向：上传可执行 payload → 访问其 URL → 收到唯一执行 callback。
-#: 阴性：上传**相同格式但不可执行**的内容，或落在明确禁止执行的目录
-#:       → 访问 URL → **不得**收到执行 callback。
-#: 必须分别观测 `file_served` 与 `code_executed` —— 否则无法排除
-#: "只是文件可访问"这一替代解释。
-#: ⚠️ 若服务器把所有扩展名都交给解释器，"改扩展名"就**不是**有效阴性对照
-#:    ⇒ 该族应标 `partial`（不是 controlled）。
+# Negative: Upload **non-executable** content of the same format or in explicitly forbidden execution directories
+# → Access URL → **Do not** receive an execution callback
+# Must separately observe `file_served` and `code_executed` — otherwise, exclusion is impossible
 UPLOAD_EXEC_OBLIGATIONS: Tuple[str, ...] = (
-    "file_served",                    # 产物可通过 URL 取回
-    "code_executed_callback",         # 收到只能由执行产生的唯一 callback
-    "no_exec_on_inexecutable",        # **阴性对照**：不可执行内容不得产生 callback
+    "file_served",
+    "code_executed_callback",
+    "no_exec_on_inexecutable",        # Negative control: Non-executable content must not generate a callback
 )
 
-#: 已登记的族 → (义务元组, 默认可控性)。
-#: 可控性默认值保守：只有已在生产验证过有效对照的 IDOR 才是 `controlled`，
-#: SSRF / 上传执行因**尚未接线生产**，默认 `partial` ⇒ 最高只能到 indeterminate，
-#: 绝不许"登记了就当成能 supported"。
+# Default conservativeness for controllability: Only IDsORs validated effective in production are `controlled`
 FAMILY_REGISTRY: Dict[str, Tuple[Tuple[str, ...], str]] = {
     "idor": (IDOR_OBLIGATIONS, Controlability.CONTROLLED.value),
     "ssrf": (SSRF_OBLIGATIONS, Controlability.PARTIAL.value),
     "upload_exec": (UPLOAD_EXEC_OBLIGATIONS, Controlability.PARTIAL.value),
 }
 
-#: 第 ④ 条缺失时：既不许 supported，也**不许** falsified（没测到 ≠ 推翻）
 _NEGATIVE_CONTROL = "low_write_high_rejected"
 
 REASON_CODES: Dict[str, str] = {
@@ -209,7 +183,6 @@ REASON_CODES: Dict[str, str] = {
     "CONTROL_PARTIAL": "该族对照不完整 ⇒ 支持有上限",
     "FALSIFY_HIT": "有效反证命中",
     "NOT_DECLARED": "实验要素未冻结（必须先过 declared）",
-    # ---- astra 第二轮复审新增（2026-10-28）----
     "TERMINAL_FALSIFIED": "假设已处终态 falsified，不得被新观测复活",
     "OBSERVATION_CONFLICT": "同一语义证据出现相互矛盾的 outcome",
     "CONTEXT_MISMATCH": "观测的环境/目标初态与本次 attempt 声明不一致",
@@ -217,7 +190,6 @@ REASON_CODES: Dict[str, str] = {
 
 
 # ============================================================
-# 二、数据结构（全部 frozen —— 防"看结果后移动判据"）
 # ============================================================
 @dataclass(frozen=True)
 class PredicateSpec:
@@ -280,20 +252,11 @@ class TestAttempt:
     plan_digest: str
     environment_digest: str
     target_state_before: str
-    #: 本次 attempt **声明的身份**摘要（受信任的期望值）。**单身份族**用。
-    #: 为什么必须在这里而不是只在 Observation 上：gpt-6-astra 第二轮明确警告
-    #: "若只是拿观测里的四个字段互相比较，攻击者可以四个字段一起伪造"。
-    #: 期望值必须来自 attempt 声明（实验冻结的一部分），观测只能**被比对**，
-    #: 不能自证。空串 = 未声明 ⇒ 评估时跳过身份校验（向后兼容旧台账）。
+    # Why here instead of just on Observation: gpt-6-astra second round explicit warning
+    # Expected values must come from attempt declaration (part of experimental freeze), observations can only be **compared**
     identity_digest: str = ""
-    #: **按义务**声明的期望身份（多身份族必须用这个，不能用单一字段）。
-    #: 为什么需要：IDOR 四腿本身就是**三个不同身份**做的
-    #: （`anon_read` 用 oracle_anon、`low_*` 用 low_user、`high_*` 用 high_user）。
-    #: 用单一 `identity_digest` 校验会把合法的多身份取证判成 CONTEXT_MISMATCH。
-    #: 键 = obligation_id，值 = 该义务**应当**由哪个身份完成（摘要）。
+    # **Obligatory** declared expected identity (must use for multi-identity groups, not a single field)
     expected_identity_by_obligation: Mapping[str, str] = field(default_factory=dict)
-    #: 本次 attempt 期望的**目标后置状态**（为空则不校验）。
-    #: 用于发现"同一次执行里状态被前一步污染"（astra 复审漏点 4 的完整形态）。
     target_state_after: str = ""
 
 
@@ -315,10 +278,9 @@ class Observation:
     target_state_before: str
     target_state_after: Optional[str]
     outcome: str
-    #: 观测所处环境摘要。必须与 `TestAttempt.environment_digest` 一致，
-    #: 否则过期/别环境的基线可直接穿透（astra 复审漏点 2）。
+    # Summary of the environment where the observation is located. Must match `TestAttempt.environment_digest`
+    # Otherwise, baseline from expired/other environments can directly penetrate (astra review missed point 2)
     environment_digest: str = ""
-    #: 可复用基线事实（跨 run 的**唯一**例外路径）
     reusable_baseline: bool = False
     expires_at: Optional[str] = None
 
@@ -349,7 +311,7 @@ class Verdict:
     reason_code: str
     reason: str
     missing_obligations: Tuple[str, ...] = ()
-    support_count: int = 0                # **去重后**的有效支持观测数
+    support_count: int = 0
     duplicate_observation_count: int = 0
     derived_rejected_count: int = 0
     error_observations: Tuple[str, ...] = ()
@@ -367,7 +329,6 @@ class Verdict:
 
 
 # ============================================================
-# 三、摘要与指纹
 # ============================================================
 def _sha256(text: str) -> str:
     return hashlib.sha256(str(text or "").encode("utf-8", "replace")).hexdigest()
@@ -426,7 +387,6 @@ def dedupe_key(obs: Observation) -> Tuple[str, ...]:
 
 
 # ============================================================
-# 四、生命周期
 # ============================================================
 def propose(
     *,
@@ -477,7 +437,7 @@ def declare(h: Hypothesis) -> Hypothesis:
         raise ValueError("declare 失败：predicate_fingerprint 为空")
     if _NEGATIVE_CONTROL in {str(o) for o in IDOR_OBLIGATIONS} and \
             set(h.required_obligations) & set(IDOR_OBLIGATIONS):
-        # 只要声明了 IDOR 族的义务，阴性对照第 ④ 条就必须在场
+        # If the obligation of the IDOR group is declared, the fourth negative control must be present
         if _NEGATIVE_CONTROL not in h.required_obligations:
             raise ValueError(
                 f"declare 失败：IDOR 族必须含阴性对照 {_NEGATIVE_CONTROL}")
@@ -525,9 +485,7 @@ def begin_test(
 
 
 # ============================================================
-# 四之二、与 idor_four_leg 的桥（**只搬运结论，不重建判据**）
 # ============================================================
-#: idor_four_leg 的腿 → 本模块的义务（一一对应）
 LEG_TO_OBLIGATION: Dict[str, str] = {
     "anon_read": "anon_read_private",
     "low_write_own": "low_write_own_rejected",
@@ -559,7 +517,7 @@ def observations_from_idor_legs(
       · 腿存在但没拿到响应（status==0）      ⇒ `error`  ⇒ indeterminate
       · 成立 ⇒ `pass`；不成立 ⇒ `fail`（对应必需义务时构成有效反证）
     """
-    from vulnclaw.core.chain_proof import _sha256_text  # 复用既有摘要实现
+    from vulnclaw.core.chain_proof import _sha256_text
 
     out: List[Observation] = []
     by_leg: Dict[str, Any] = {}
@@ -570,11 +528,11 @@ def observations_from_idor_legs(
         info = dict((leg_summary or {}).get(leg_name) or {})
         present = bool(info.get("present", lg is not None))
         if lg is None and not present:
-            continue                       # 腿缺失 ⇒ 不造观测（让 missing 如实暴露）
+            continue
         status = int(info.get("status") or getattr(lg, "status", 0) or 0)
         satisfied = bool(info.get("satisfied"))
         if status == 0:
-            outcome = Outcome.ERROR.value   # 没拿到响应 ⇒ indeterminate（不是反证）
+            outcome = Outcome.ERROR.value
         else:
             outcome = Outcome.PASS.value if satisfied else Outcome.FAIL.value
         body = str(getattr(lg, "body", "") or "")
@@ -598,18 +556,8 @@ def observations_from_idor_legs(
 
 
 # ============================================================
-# 四之二·b、RED 竞争解释（astra 五步闭环的第 4 步）
 # ============================================================
-# astra 原话：
-#   "**RED 提交竞争解释与反证实验** —— 优先检验'登录页伪装成功'『缓存返回公共内容』
-#    '对象原本共享'等替代解释。**文字反对本身不算反证。**"
 #
-# 本模块用**族级预置表**而非 LLM 生成竞争解释。三个理由：
-#   ① 确定性：同输入同输出，可重放（LLM 生成每次不同，无法复核）；
-#   ② 可审计：每条替代解释都带"如何证伪它"的具体实验，而不是一段文字；
-#   ③ 防幻觉：LLM 可能生成一个根本不成立的"替代解释"，把真漏洞稀释掉。
-# 缺口（如实）：预置表覆盖不到**目标特有**的替代解释（如该业务本来就把
-#   订单共享给同租户同事）—— 那需要 IR/人工输入，本模块不假装知道。
 COMPETING_EXPLANATIONS: Dict[str, Tuple[Dict[str, str], ...]] = {
     "idor": (
         {
@@ -700,7 +648,6 @@ def undeclared_alternatives(h: Hypothesis, family: str) -> Tuple[str, ...]:
         exp = str(item.get("explanation") or "").strip()
         if not exp:
             continue
-        # 覆盖判定用子串双向包含（替代解释的措辞允许略有差异）
         if any(exp in d or d in exp for d in declared if d):
             continue
         missing.append(exp)
@@ -708,30 +655,15 @@ def undeclared_alternatives(h: Hypothesis, family: str) -> Tuple[str, ...]:
 
 
 # ============================================================
-# 四之三、append-only 事件流 + 投影器（跨轮次累积）
 # ============================================================
-# 为什么需要：`Hypothesis` 是 frozen dataclass，本身不可变；但在此之前
-# 它只是**内存对象** —— 扫描结束即消失 ⇒ 推理层没有记忆，下一轮无法
-# 累积/复用/复核上一轮的假设。gpt-6-astra 要求的正是
-# "append-only 事件流 + 投影出当前状态"。
 #
-# 三条防自欺约束（对应 astra 的反模式②：看到结果后移动判据）：
-#   ① **没有删除/修改事件的 API** —— 一旦写入就只能追加；
-#   ② 投影器**只读**事件流；判据指纹不一致的事件 ⇒ **拒绝整条假设**
-#      （不是跳过那一条继续评估）；
-#   ③ 事件只存**事实**（提案/声明/取证/观测），不存"结论" ——
-#      结论永远由 `evaluate()` 从观测重算，可随时复核。
 EVENT_PROPOSED = "hypothesis_proposed"
 EVENT_DECLARED = "hypothesis_declared"
 EVENT_TEST_BEGUN = "test_begun"
 EVENT_OBSERVATION = "observation_recorded"
 EVENT_EVALUATED = "evaluated"
-#: **判据结论**事件（2026-10-28 新增）：`chain_proof.assess_*` 的返回。
-#: 为什么必须落进同一份台账：`chain_proof` 是**纯函数判据层**（设计上不落盘），
-#: 若判据结论不落盘，就无法"从证据重放结论"——而 astra Q2 明确要求
-#: "唯一事实源 + 派生视图"。故把判据结论作为事件追加到假设台账，
-#: 使「观测 → 判据 → 结论」三者在同一份 append-only 流里可追溯。
-#: 注意：本事件**只记录**判据给的结论，不参与状态恢复（见 project_hypothesis）。
+# Why must be in the same ledger: `chain_proof` is a **pure function criterion layer** (not designed to be written to disk)
+# Note: This event **only records** conclusions given by criteria, does not participate in state recovery (see project_hypothesis)
 EVENT_CLAIM_ASSESSED = "claim_assessed"
 
 EVENT_TYPES: Tuple[str, ...] = (
@@ -761,7 +693,7 @@ def ledger_path(target: str = "") -> str:
         "_runtime_cache", "hypothesis")
     try:
         os.makedirs(base, exist_ok=True)
-    except Exception:  # noqa: BLE001 - 目录创建失败则后续写入报错（fail-loud）
+    except Exception:  # noqa: BLE001 - Directory creation failure results in write error (fail-loud)
         pass
     name = _LEDGER_NAME
     if target:
@@ -791,7 +723,7 @@ def append_event(event: Mapping[str, Any], *, path: str = "") -> bool:
             with open(dst, "a", encoding="utf-8", newline="\n") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
         return True
-    except Exception:  # noqa: BLE001 - 落盘失败如实返回 False
+    except Exception:  # noqa: BLE001 - Disk write failure returns False
         return False
 
 
@@ -811,7 +743,7 @@ def load_events(path: str) -> List[Dict[str, Any]]:
                     continue
                 try:
                     rec = json.loads(line)
-                except Exception:  # noqa: BLE001 - 单行坏数据
+                except Exception:  # # noqa: BLE001 - Bad data in a single line
                     continue
                 if isinstance(rec, dict) and rec.get("event") in EVENT_TYPES:
                     out.append(rec)
@@ -862,7 +794,7 @@ def project_hypothesis(events: Iterable[Mapping[str, Any]]
                         ev, "controlability", Controlability.CONTROLLED.value)),
                     control_gap_reason=_field(ev, "control_gap_reason") or None,
                 )
-            except Exception:  # noqa: BLE001 - 坏事件不推翻已投影状态
+            except Exception:  # # noqa: BLE001 - Do not overturn projected state due to bad event
                 diag["corrupted"] += 1
         elif etype == EVENT_DECLARED and hyp is not None:
             hyp = replace(hyp, status=HypothesisStatus.DECLARED.value)
@@ -877,8 +809,7 @@ def project_hypothesis(events: Iterable[Mapping[str, Any]]
                     plan_digest=str(_field(ev, "plan_digest")),
                     environment_digest=str(_field(ev, "environment_digest")),
                     target_state_before=str(_field(ev, "target_state_before")),
-                    # 期望值必须一起恢复 —— 漏了它们，从台账读回的 attempt
-                    # 就没有期望值，上下文校验形同虚设（实测踩过）。
+                    # Expected values must be restored together — missed them, attempt read from ledger
                     identity_digest=str(_field(ev, "identity_digest")),
                     target_state_after=str(_field(ev, "target_state_after")),
                     expected_identity_by_obligation=dict(
@@ -919,13 +850,12 @@ def project_hypothesis(events: Iterable[Mapping[str, Any]]
             except Exception:  # noqa: BLE001
                 diag["corrupted"] += 1
         elif etype == EVENT_EVALUATED:
-            # 结论事件**只作轨迹**，不参与状态恢复 ——
-            # 状态永远由 evaluate() 从观测重算（否则等于相信历史结论）
+            # State is always recalculated by evaluate() from observations (otherwise, it's equivalent to believing historical conclusions)
             diag.setdefault("past_verdicts", []).append(
                 str(_field(ev, "verdict")))
 
     if hyp is not None and diag["rejected"]:
-        # 判据被移动过 ⇒ 状态封顶在 declared（不得 supported）
+        # Criteria moved ⇒ State capped at declared (not supported)
         hyp = replace(hyp, status=HypothesisStatus.DECLARED.value)
     return hyp, attempts, observations, diag
 
@@ -969,13 +899,13 @@ def prior_supported(
                 return {**empty, "reason": "义务集不一致（判据已变）"}
         if not attempts:
             return {**empty, "reason": "无 attempt"}
-        # 关键：结论必须**从观测重算**得到，不读任何历史 verdict 字段
+        # Critical: Conclusion must be **recalculated** from observations, not read any historical verdict fields
         v = evaluate(hyp, attempts[-1], observations)
         if v.verdict != HypothesisStatus.SUPPORTED.value:
             return {**empty, "reason": "历史结论重算为 %s" % v.verdict}
         return {"reused": True, "hypothesis": hyp.to_dict(),
                 "reason": "历史 supported 且判据/scope 未变"}
-    except Exception as exc:  # noqa: BLE001 - 复用失败一律回到"重测"
+    except Exception as exc:  # noqa: BLE001 - Failure to reuse always returns to "retest"
         return {**empty, "reason": "复用异常（按未复用处理）: %s" % exc}
 
 
@@ -1000,10 +930,6 @@ def record_claim_verdict(
 
     返回 True 表示已落盘；落盘失败如实返回 False。
     """
-    # 输入非法 ⇒ **如实返回 False**，不写空事件。
-    # 为什么不能让 None 变成空 dict 后"成功写入"：那会产生一条
-    # claim_id/verdict 全空的 `claim_assessed`，复核时会看到"判过但没结论"
-    # 的幽灵记录 —— 比不记录更糟（它看起来像有证据）。
     if not isinstance(verdict, Mapping):
         return False
     v = verdict
@@ -1055,7 +981,6 @@ def hypothesis_event(h, **extra) -> Dict[str, Any]:
 
 
 # ============================================================
-# 五、评估（**纯函数** —— 同输入同输出，可重放）
 # ============================================================
 def evaluate(h: Hypothesis, attempt: TestAttempt,
              observations: Iterable[Any]) -> Verdict:
@@ -1072,15 +997,13 @@ def evaluate(h: Hypothesis, attempt: TestAttempt,
     """
     obs_list = [o for o in (observations or ()) if isinstance(o, Observation)]
 
-    # ---- 闸门 0：终态不得复活（astra 复审漏点 1b）----
-    # falsified 是终态。若允许它继续 evaluate，一组新的全 pass 观测会把
-    # 已被推翻的假设"复活"成 supported。evaluate 本身**不得**产生与终态冲突的结论。
+    # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
+    # Overturned assumptions 'revived' to supported. evaluate itself must not produce conclusions conflicting with the final state.
     if str(h.status) == HypothesisStatus.FALSIFIED.value:
         return Verdict(verdict=HypothesisStatus.FALSIFIED.value,
                        reason_code="TERMINAL_FALSIFIED",
                        reason="假设已处终态 falsified，不得被新观测复活")
 
-    # ---- 闸门 1：冻结校验 ----
     if str(h.status) == HypothesisStatus.PROPOSED.value:
         return Verdict(verdict=HypothesisStatus.INDETERMINATE.value,
                        reason_code="NOT_DECLARED",
@@ -1095,21 +1018,17 @@ def evaluate(h: Hypothesis, attempt: TestAttempt,
                        reason_code="NOT_DECLARED",
                        reason="attempt.revision 与假设当前 revision 不一致")
 
-    # ---- 闸门 2：可控性 ----
     if str(h.controlability) == Controlability.UNCONTROLLED.value:
         return Verdict(verdict=HypothesisStatus.INDETERMINATE.value,
                        reason_code="CONTROL_UNCONTROLLED",
                        reason=REASON_CODES["CONTROL_UNCONTROLLED"])
 
-    # ---- 闸门 3：同属本 attempt ----
     if obs_list and any(str(o.attempt_id) != str(attempt.attempt_id) for o in obs_list):
         return Verdict(verdict=HypothesisStatus.INDETERMINATE.value,
                        reason_code="CROSS_BUNDLE",
                        reason="存在不属于本次 attempt 的观测")
 
-    # ---- 闸门 3b：execution_bundle 边界（**跨 bundle 不得拼接**）----
-    # 注：`reusable_baseline` 只豁免**因果 bundle 唯一性**，
-    # **不**豁免后面的上下文有效性校验（astra 复审漏点 2）。
+    # Gate 3b: execution_bundle boundary (must not concatenate across bundles)
     causal = [o for o in obs_list if not o.reusable_baseline]
     if causal and len({str(o.execution_bundle_id) for o in causal}) > 1:
         return Verdict(
@@ -1117,19 +1036,14 @@ def evaluate(h: Hypothesis, attempt: TestAttempt,
             reason_code="CROSS_BUNDLE",
             reason="causal_observations_span_multiple_execution_bundles")
 
-    # ---- 闸门 4：可采纳集（**先分离 admissible，别把 fail 提前丢掉**）----
-    # astra 复审漏点 1（严重）：初版在第 8 步把 outcome != pass 全丢掉，
-    # 导致 FALSIFY 逻辑部分不可达 —— 同时给 pass+fail 会判成 SUPPORTED，
-    # 即"该 falsified 却判 supported"。现改为先整体去重，再分别处理 fail/pass。
     derived_n = 0
     admissible: List[Observation] = []
     for o in obs_list:
         if str(o.provenance_kind) != ProvenanceKind.RAW.value:
-            derived_n += 1                       # 派生材料永不满足义务
+            derived_n += 1
             continue
         admissible.append(o)
 
-    # ---- 闸门 4b：未执行成功 ⇒ indeterminate（**不是** falsified）----
     errored = [o for o in admissible if str(o.outcome) == Outcome.ERROR.value]
     if errored:
         return Verdict(
@@ -1139,10 +1053,8 @@ def evaluate(h: Hypothesis, attempt: TestAttempt,
             error_observations=tuple(str(o.observation_id) for o in errored),
             derived_rejected_count=derived_n)
 
-    # ---- 闸门 4c：同语义键的 outcome 冲突 ⇒ indeterminate ----
-    # astra 复审漏点 3：dedupe_key 不含 outcome ⇒ 同语义的 pass/fail 只留一条，
-    # 结果依赖输入顺序（非确定性）。正确做法：保留语义键做去重，
-    # 同时**检测冲突** —— 同一事实既 pass 又 fail 是矛盾证据，不得采用。
+    # Results depend on input order (non-deterministic). Correct approach: retain semantic keys for deduplication
+    # and detect conflicts - the same fact passing and failing is contradictory evidence, must not be used.
     grouped: Dict[Tuple[str, ...], List[Observation]] = {}
     for o in admissible:
         grouped.setdefault(dedupe_key(o), []).append(o)
@@ -1164,19 +1076,12 @@ def evaluate(h: Hypothesis, attempt: TestAttempt,
             error_observations=tuple(sorted(set(conflicts))),
             duplicate_observation_count=dup, derived_rejected_count=derived_n)
 
-    # ---- 闸门 4d：上下文一致性（astra 复审漏点 4，当前最大漏点）----
-    # `identity_digest` / `target_state_*` 此前**只存不用** ⇒ 状态污染可穿透：
-    # 同一 run 内先高权写（S0→S1）再低权读（S1→S1, pass），
-    # 只看 outcome==pass 会判 supported。现强制每条支持性观测的
-    # 环境/初态必须与本次 attempt 声明的一致。
-    # 诚实边界：期望值来自 `TestAttempt`（受信任的实验声明），
-    # 而不是拿观测自带的字段互相比较（那样四个字段可一起伪造）。
+    # Environment/initial state must be consistent with this attempt's declaration.
     expected_env = str(attempt.environment_digest)
     expected_state = str(attempt.target_state_before)
     expected_identity = str(attempt.identity_digest)
     expected_after = str(attempt.target_state_after)
     if expected_env or expected_state or expected_identity or expected_after:
-        # 按义务声明的期望身份（多身份族用这个；单身份族用 identity_digest）
         expected_by_ob = {
             str(k): str(v) for k, v in
             dict(getattr(attempt, "expected_identity_by_obligation", {}) or {}).items()
@@ -1188,17 +1093,13 @@ def evaluate(h: Hypothesis, attempt: TestAttempt,
                 return True
             if expected_state and str(o.target_state_before) != expected_state:
                 return True
-            # 身份校验（astra 第二轮警告的核心）：
-            # 期望身份来自 attempt 声明，观测只能被比对，不能自证。
-            # ① 按义务声明优先（多身份族，如 IDOR 四腿的三个身份）
+            # Identity verification (core of astra's second round warning):
             want = expected_by_ob.get(str(o.obligation_id))
             if want:
                 if str(o.identity_digest) != want:
                     return True
             elif expected_identity and str(o.identity_digest) != expected_identity:
-                # ② 单身份族：全局声明
                 return True
-            # 后置状态校验：发现"同一次执行里状态被前一步污染"
             if expected_after and str(o.target_state_after or "") != expected_after:
                 return True
             return False
@@ -1222,7 +1123,6 @@ def evaluate(h: Hypothesis, attempt: TestAttempt,
                 error_observations=tuple(str(o.observation_id) for o in mismatch),
                 duplicate_observation_count=dup, derived_rejected_count=derived_n)
 
-    # ---- 闸门 5：反证优先（**在 pass 过滤之前**，fail 才不会被吞掉）----
     required = set(str(o) for o in h.required_obligations)
     fail_hits = {str(o.obligation_id) for o in deduped
                  if str(o.outcome) == Outcome.FAIL.value} & required
@@ -1236,7 +1136,6 @@ def evaluate(h: Hypothesis, attempt: TestAttempt,
                                if str(o.outcome) == Outcome.PASS.value]),
             duplicate_observation_count=dup, derived_rejected_count=derived_n)
 
-    # ---- 闸门 6：义务齐备？ ----
     effective = [o for o in deduped if str(o.outcome) == Outcome.PASS.value]
     satisfied = {str(o.obligation_id) for o in effective}
     missing = tuple(sorted(required - satisfied))
@@ -1252,11 +1151,8 @@ def evaluate(h: Hypothesis, attempt: TestAttempt,
             support_count=len(effective), duplicate_observation_count=dup,
             derived_rejected_count=derived_n)
 
-    # ---- 闸门 6b：`partial` 的支持上限 ----
-    # Astra 定义：partial ⇒ "只能按声明的支持上限输出，通常最高 indeterminate"。
-    # 注意：义务全齐**不等于**可以 supported —— 部分对照只降低了"替代解释"的概率，
-    # 没有排除它们。故必须在这里（而不是只在有缺失时）拦一道。
-    # （初版漏了这一道：partial 族义务全齐会走到下面的 SUPPORTED —— 真缺陷。）
+    # Note: Full obligations do not equal supportability - partial alignment only reduces the probability of "alternative explanations"
+    # without excluding them. Therefore, a barrier must be set here (not just when missing)。
     if str(h.controlability) == Controlability.PARTIAL.value:
         return Verdict(
             verdict=HypothesisStatus.INDETERMINATE.value,

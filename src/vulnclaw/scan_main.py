@@ -6,8 +6,7 @@
 
 #!/usr/bin/env python3
 # ruff: noqa: F401
-# R2 拆分后本文件为兼容存根：保留历史 import 区 + argparse + main()，
-# 实际实现已迁移至 vulnclaw.runners.*_runner，未使用的 import 由转发层承担。
+# R2 Split this file into a compatibility stub: retain historical import area + argparse + main();
 
 
 
@@ -71,7 +70,7 @@ import sys
 
 
 
-# 一、全局字节码缓存禁止（优先级最高）
+# Global bytecode cache prohibition (highest priority);
 
 
 
@@ -79,23 +78,20 @@ import sys
 
 
 
-# 说明：必须放在任import 之前；光sys.dont_write_bytecode 不够 —
+# Note: Must be placed before any import; sys.dont_write_bytecode is not enough —
 
 
 
-#   因为 `python -m py_compile scan.py` scan.py 被作为模import
 
 
 
-#   CPython 在执scan.py 1 行代*之前**就会.pyc
 
 
 
-#   关键：父进程调用 scan.py 之前必须PYTHONDONTWRITEBYTECODE=1 环境变量
+# Key: The parent process must set PYTHONDONTWRITEBYTECODE=1 environment variable before calling scan.py;
 
 
 
-#   这里是对 "scan.py 直接被外python 调用" 的场景兜底
 
 
 
@@ -115,7 +111,7 @@ os.environ.setdefault("PYTHONPYCACHEPREFIX", "")
 
 
 
-# 二、禁止外部工具写 HOME 目录垃圾到项目根（Nuclei / uncover
+# Prohibit external tools from writing garbage to HOME directory in project root (Nuclei / uncover);
 
 
 
@@ -123,19 +119,15 @@ os.environ.setdefault("PYTHONPYCACHEPREFIX", "")
 
 
 
-# 根目录反复出现的 `.config/nuclei/`、`.config/uncover/` 来自 nuclei-cli
 
 
 
-#   nuclei Windows 下如`%HOME%` 没设会把 `$PWD` home
 
 
 
-#   导致$PWD/.config/...。把 nuclei/uncover 的配置和运行目录
 
 
 
-#   全部重定向到 _runtime_cache/tools/ 下
 
 
 
@@ -169,7 +161,7 @@ for _d in (_RUNTIME_TOOLS,
 
 
 
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process;
 
 
 
@@ -205,7 +197,6 @@ os.environ["GITHUB_ACTIONS_FORCE_COLORS"] = "0"
 
 
 
-# 三、stdout/stderr UTF-8 强制（Windows PowerShell 乱码修复
 
 
 
@@ -249,7 +240,7 @@ if sys.platform.startswith("win"):
 
 
 
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process;
 
 
 
@@ -277,7 +268,7 @@ if sys.platform.startswith("win"):
 
 
 
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process;
 
 
 
@@ -290,14 +281,8 @@ if sys.platform.startswith("win"):
 
 
     os.environ.setdefault("FORCE_COLOR", "0")
-    # ⚠️ 2026-10-12 修复：_name / _stream 只在本 win32 分支内绑定（上面 for/_stream），
-    #   而文件末尾那句是**模块级** del ⇒ 非 Windows 上 import vulnclaw.scan_main
-    #   会抛 NameError: name '_name' is not defined（模块级，非某条分支）。
-    #   故这两个名字就地在这里释放：win32 最终状态与原先逐字相同；非 win32 上它们
-    #   本就不存在，无需释放，且不再被触碰。
-    #   实证 A/B（真实模块正文，仅把平台守卫条件改为 False）：
-    #     A 未改守卫 -> IMPORT_OK；B 守卫=False -> NameError: name '_name' is not defined
-    #   探针：_runtime_cache/verify/acc/del_nameerror_probe.py（可复跑）
+    # Empirical A/B (real module content, only change platform guard condition to False):
+    # A unchanged guard -> IMPORT_OK; B guard=False -> NameError: name '_name' is not defined
     del _name, _stream
 
 
@@ -306,14 +291,11 @@ if sys.platform.startswith("win"):
 
 
 
-# 释放临时变量（注意：绝不del os/sys，scan.py 后面大量 os.xxx
+# Release temporary variables (Note: Never del os/sys, there are many os.*** later in scan.py)
 
 
 
-# 释放临时变量（注意：绝不del os/sys，scan.py 后面大量 os.xxx
-# ⚠️ 2026-10-12 修复勘误：这里原先还 del 了 _name / _stream，但这两个名字只在上面
-#   if sys.platform.startswith("win"): 分支内绑定 ⇒ 非 Windows 上本行必然 NameError。
-#   已把它们移到该 win 分支内释放（见上），此处只释放**无条件绑定**的临时变量。
+# Release temporary variables (Note: Never del os/sys, there are many os.*** later in scan.py)
 del _RUNTIME_TOOLS, _d
 
 
@@ -322,39 +304,39 @@ del _RUNTIME_TOOLS, _d
 
 
 
-import asyncio  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import asyncio  # noqa: E402 - Deliberately prepend env/sys.path before import
 
 
 
-import argparse  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import argparse  # noqa: E402 - Deliberately prepend env/sys.path before import
 
 
 
-import datetime  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import datetime  # noqa: E402 - Deliberately prepend env/sys.path before import
 
 
 
-import json  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import json  # noqa: E402 - Deliberately prepend env/sys.path before import
 
 
 
-import re  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import re  # noqa: E402 - Deliberately prepend env/sys.path before import
 
 
 
-import time  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import time  # noqa: E402 - Deliberately prepend env/sys.path before import
 
 
 
-import traceback  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+import traceback  # noqa: E402 - Deliberately prepend env/sys.path before import
 
 
 
-from pathlib import Path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from pathlib import Path  # noqa: E402 - Deliberately prepend env/sys.path before import
 
 
 
-from urllib.parse import urlparse  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from urllib.parse import urlparse  # noqa: E402 - Deliberately prepend env/sys.path before import
 
 
 
@@ -362,10 +344,10 @@ from urllib.parse import urlparse  # noqa: E402 - 刻意的 env/sys.path 前置�
 
 
 
-from dotenv import load_dotenv  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-from pathlib import Path as _P  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-from vulnclaw.cli import _profile_help_text  # noqa: E402 - --profile help 与 PROFILES 同源派生
-load_dotenv(str(_P(__file__).resolve().parent.parent.parent / ".env"))  # 强制项目根 .env，防 cwd 漂移漏加载
+from dotenv import load_dotenv  # noqa: E402 - Deliberately prepend env/sys.path before import
+from pathlib import Path as _P  # noqa: E402 - Deliberately prepend env/sys.path before import
+from vulnclaw.cli import _profile_help_text  # noqa: E402 - --profile help derived from PROFILES
+load_dotenv(str(_P(__file__).resolve().parent.parent.parent / ".env"))
 
 
 
@@ -377,7 +359,6 @@ load_dotenv()
 
 
 
-# 捕获 settings 导入异常，防.env 损坏导致启动崩溃
 
 
 
@@ -389,7 +370,7 @@ try:
 
 
 
-    from vulnclaw.config import settings, PROJECT_CACHE_DIR  # 修改：导PROJECT_CACHE_DIR
+    from vulnclaw.config import settings, PROJECT_CACHE_DIR
 
 
 
@@ -397,7 +378,7 @@ try:
 
 
 
-    from vulnclaw.ai.v100 import run_v100_scan
+    from vulnclaw.ai.orchestration import run_v100_scan
 
 
 
@@ -405,7 +386,7 @@ try:
 
 
 
-except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt main process
 
 
 
@@ -482,22 +463,12 @@ except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得�
 
 
 # ============================================================
-# ⚠️ 死定义已清理（2026-10-04）：本模块下方曾重复定义
 #     COOKIE_DIR = Path(PROJECT_CACHE_DIR) / "cookies"
-#   但**零消费** —— AST 逐符号核实：本模块内无任何读取点（既无函数使用，
-#   也无 from vulnclaw.scan_main import COOKIE_DIR）⇒ 已删除，避免"两处
-#   真相"误导后来人以为改这里就能改 cookie 落盘位置。
-#   cookie 目录的真实读写方是 core/utils.py:254（_get_cookie_file_path /
-#   _cookie_key_path）；runners/scan_runner.py:36 与
-#   core/auth/instruction_auth.py:36 也各自重复推导同一个值（已活体核实四者
-#   恒等，路径中枢见 paths.py:16）。
-# ⚠️ 紧邻的 REPORT_DIR 经同样核实也是**零消费**死定义，属同类残留，
-#   **已一并移除**（见下方 :486 注释）。
 # ============================================================
 
 
 
-# 2026-10-04：此处原有 REPORT_DIR 定义，经 AST 逐符号核实为真死定义（本模块0 读取点、0 字符串引用），已移除；报告落盘真实来源是 paths.REPORT_DIR。⚠️ 本行必须保持 1:1 等行数替换——dag/executor.py:37 按行号引用本文件 :543，docs/THREAT_MODEL.md:31 引用 774-786，任何行数变动都会让这些交叉引用失效。
+# 2026-10-04: The original REPORT_DIR definition here was verified as a dead definition (0 read points, 0 string references) by AST and has been removed; the real source of report disk writing is p...
 
 
 
@@ -558,12 +529,11 @@ def run_resume(scan_id: str) -> int:
             if executor is None:
                 _logger.warning(f"💀 [RESUME] 无执行器，跳过: {nt}")
                 continue
-            # P3-12：run_sync 安全包装（事件循环内调用不再炸）
             from vulnclaw.core.utils import run_sync as _run_sync_resume
             result = _run_sync_resume(executor(node, context))
             succeeded += 1
             _logger.info(f"✅ [RESUME] 重放成功: {node.node_id} → {str(result)[:120]}")
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             failed += 1
             _logger.error(f"❌ [RESUME] 重放失败: {rec.get('node_id')}: {e}")
     _logger.info(f"💀 [RESUME] 完成: {succeeded} 成功 / {failed} 失败")
@@ -580,7 +550,7 @@ def _apply_diff_flag(args) -> bool:
     try:
         settings.incremental_scan = True
         print("[E3.2] 增量扫描已启用（--diff）：只测相对上次目标画像的变化面")
-    except Exception as _de:  # noqa: BLE001 - CLI 启动期设置项失败只告警不中断扫描
+    except Exception as _de:  # noqa: BLE001 - CLI startup option failure only alerts without interrupting the scan
         print(f"⚠️ 启用增量扫描失败（忽略，继续全量扫描）: {_de}")
         return False
     return True
@@ -596,15 +566,12 @@ async def _progress_heartbeat(stop_evt: "asyncio.Event", interval: float = 60.0)
     """
     import time as _time
 
-    # ⚠️ import 也必须进 try（2026-09-30 修）：本函数是 `asyncio.create_task` 起的**后台任务**，
-    # 其契约是"任何异常都静默，绝不影响扫描"。而原实现把三条 import 放在任何 try 之外 ——
-    # 一旦 import 期抛异常（实测长测试会话下出现 `OSError: [WinError 6] 句柄无效`，与
-    # pytest 临时目录/本机清理钩子叠加有关），异常会留在任务里、在事件循环收尾时冒出来，
-    # 污染完全无辜的用例。这里把全部逻辑纳入 try。
+    # ⚠️ Imports must also be in a try (2026-09-30 fix): This function is a **background task** started by `asyncio.create_task`,
+    # its contract is "any exception is silent, never affects the scan". The original implementation placed three imports outside any try -
     try:
         from vulnclaw.core.logger import audit_suppressed, flush_logs, logger
         from vulnclaw.core.utils import seconds_since_last_request
-    except Exception:  # noqa: BLE001 - 心跳连依赖都导不进时静默退出
+    except Exception:  # noqa: BLE001 - Exit silently if heartbeat dependency cannot be loaded
         return
 
     t0 = _time.monotonic()
@@ -614,7 +581,7 @@ async def _progress_heartbeat(stop_evt: "asyncio.Event", interval: float = 60.0)
             return
         except asyncio.TimeoutError:
             pass
-        except Exception:  # noqa: BLE001 - 心跳永不抛
+        except Exception:  # noqa: BLE001 - Heartbeat never throws
             return
         try:
             idle = seconds_since_last_request()
@@ -624,7 +591,7 @@ async def _progress_heartbeat(stop_evt: "asyncio.Event", interval: float = 60.0)
                 f"最近一次网络活动(平台客户端/外部工具): {idle_txt}"
             )
             flush_logs()
-        except Exception:  # noqa: BLE001 - 心跳失败不得影响扫描
+        except Exception:  # noqa: BLE001 - Heartbeat failure should not affect scanning
             audit_suppressed()
 
 
@@ -632,19 +599,19 @@ async def _run_replay_only(args) -> int:
     """SP-REPLAY: `--replay <file.json>` 独立模式——执行外部验证步骤并落盘结果，不跑整轮扫描。
 
     为什么补这个分支（2026-09-29 修「声明≠接线」）：`--replay` 自 2026-09-17 起只有
-    CLI 形参（cli.py）与执行器（ai/v100/replay.py::run_replay），**全仓库无消费点、
+    CLI 形参（cli.py）与执行器（ai/orchestration/replay.py::run_replay），**全仓库无消费点、
     run_replay 零调用**；且 cli.py 的 `scan` 子命令按**白名单**拼转发参数，`--replay`
     不在名单里 ⇒ 即使传了也被静默丢弃。最终表现：handoff 文档教外部 AI 执行的
     `vulnclaw scan --replay <file.json>` **跑不通**。
     接线＝三处齐备：cli.py 转发 + 本模块 parser 声明 + 本函数消费（缺一处即失效）。
 
     语义：重放是**验证**动作（不需要整轮扫描），故执行完直接退出。三道闸门与目标域锁定
-    由 `validate_step` 负责（见 ai/v100/replay.py），本函数只做编排、打印与落盘。
+    由 `validate_step` 负责（见 ai/orchestration/replay.py），本函数只做编排、打印与落盘。
     退出码：0=有步骤执行成功；1=全部被拦/失败；2=用法错误（缺目标或文件不存在）。
     """
     import types as _types
 
-    from vulnclaw.ai.v100.replay import run_replay
+    from vulnclaw.ai.orchestration.replay import run_replay
 
     src = str(getattr(args, "replay", "") or "").strip()
     target = str(getattr(args, "target", "") or "").strip()
@@ -658,7 +625,6 @@ async def _run_replay_only(args) -> int:
 
     print(f"🔁 [replay] 执行验证步骤: {src}")
     print(f"   目标域锁定: {target}（同域/子域才放行）")
-    # run_replay 只用 orch.target 做域校验 ⇒ 给最小 shim 即可，无需整轮扫描实例
     report = await run_replay(_types.SimpleNamespace(target=target), src)
     for r in (report.get("results") or []):
         _resp = r.get("response") if isinstance(r.get("response"), dict) else {}
@@ -676,9 +642,118 @@ async def _run_replay_only(args) -> int:
             encoding="utf-8",
         )
         print(f"📄 [replay] 结果已落盘: {out}")
-    except Exception as _exc:  # noqa: BLE001 - 落盘失败不影响重放本身
+    except Exception as _exc:  # noqa: BLE001 - Disk write failure does not affect replay itself
         print(f"⚠️ [replay] 结果落盘失败（忽略）: {_exc}")
     return 0 if int(report.get("executed") or 0) > 0 else 1
+
+
+def _resolve_hard_wall_s(args) -> float:
+    """整轮**进程级**硬上限（秒）：档位墙钟 + 收尾(25%) + grace 90s；0=不限。
+
+    2026-11-18 实测：即使把 max_scan_time 当墙钟夹进阶段预算，仍有一条路能跑出去——
+    某个阶段内部的 await（ReAct 深挖 / StreamVerify 收尾 flush）不受阶段预算约束，
+    r7（1200s 档）在 13:57:46 之后就再无输出，整轮拖到 30+ 分钟。
+    ⇒ 进程边界必须再兜一层"最后保险"，且超时要**留下部分产出**（见 _dump_hard_wall_snapshot）。
+    """
+    try:
+        from vulnclaw.config.settings import settings
+        from vulnclaw.core.scan_profiles import get_profile
+
+        _wall = 0
+        _name = str(getattr(args, "profile", "") or "")
+        if _name:
+            try:
+                _wall = int(get_profile(_name).scan_timeout_s or 0)
+            except ValueError:
+                _wall = 0
+        _ovr = int(settings.profile_scan_timeout_override or 0)
+        if _ovr > 0:
+            _wall = _ovr
+        if _wall <= 0:
+            _wall = int(settings.max_scan_time or 0)
+        if _wall <= 0:
+            return 0.0
+        _tail = min(600.0, max(120.0, _wall * 0.25))
+        return float(_wall) + float(_tail) + 90.0
+    except Exception:  # noqa: BLE001 - 算不出来就当不限，绝不误杀正常扫描
+        return 0.0
+
+
+def _dump_hard_wall_snapshot(target: str, budget: float) -> str:
+    """硬墙钟到点：把当前已落地/待验证的 finding 落成 partial JSON（不静默丢证据）。"""
+    try:
+        import json as _json
+
+        from vulnclaw.ai.orchestration.orchestrator import snapshot_partial_findings
+        from vulnclaw.core.utils import _runtime_cache_dir
+
+        _finds = snapshot_partial_findings()
+        _dir = os.path.join(_runtime_cache_dir(), "reports")
+        os.makedirs(_dir, exist_ok=True)
+        _host = re.sub(r"[^A-Za-z0-9._-]+", "_", str(target or "unknown"))
+        _path = os.path.join(
+            _dir, f"hardwall_partial_{_host}_{time.strftime('%Y%m%d_%H%M%S')}.json")
+        with open(_path, "w", encoding="utf-8") as fh:
+            _json.dump({
+                "target": str(target or ""),
+                "reason": "hard_wall_clock",
+                "budget_s": budget,
+                "note": "进程级硬上限触发，本轮产出不完整（阶段/验证可能未跑完）；"
+                        "这些是当时已落地或待验证的条目，未经终稿收敛，不能当结论。",
+                "partial_findings": _finds,
+            }, fh, ensure_ascii=False, indent=2)
+        logger.warning(
+            "💾 [硬墙钟] 已落盘部分产出: %s（%d 条，未收敛）", _path, len(_finds))
+        return _path
+    except Exception as _e:  # noqa: BLE001 - 兜底落盘失败不得再抛
+        try:
+            logger.error("💾 [硬墙钟] 部分产出落盘失败: %s", _e)
+        except Exception:  # noqa: BLE001 - 日志收口自身失败时只能吞掉（不得再抛）
+            pass
+        return ""
+
+
+def _ensure_writable_tempdir() -> str:
+    """把进程的临时目录钉到**可写**位置（本机 TEMP 不可写时会静默回退到 cwd）。
+
+    2026-11-19 实测（本机）：`C:/Users/<u>/AppData/Local/Temp` 目录存在，但当前进程**不可写**，
+    于是 Python 的 `tempfile.gettempdir()` 静默回退到**当前工作目录**（仓库根）。后果一串：
+      · pytest 的捕获文件、sqlmap 的 `sqlmapdlp*` 临时目录都落在仓库根 ⇒ layout 守卫变红；
+      · Playwright `launch_persistent_context` 直接 `EPERM` ⇒ **被动爬虫整段失效**（覆盖缺口）。
+    这里在入口处探测一次，不可写就改到 `_runtime_cache/tmp` 并同步改 `tempfile.tempdir`。
+    返回最终使用的目录（便于日志/测试断言）。
+    """
+    import os as _os
+    import tempfile as _tf
+
+    def _writable(path: str) -> bool:
+        try:
+            _os.makedirs(path, exist_ok=True)
+            _probe = _os.path.join(path, '.wc_probe')
+            with open(_probe, 'w', encoding='utf-8') as _fh:
+                _fh.write('x')
+            _os.remove(_probe)
+            return True
+        except Exception:  # noqa: BLE001 - 探测失败即视为不可写（写探测的异常类型无法穷举）
+            return False
+
+    _cur = _tf.gettempdir()
+    if _writable(_cur):
+        return _cur
+    _base = _os.path.join(_os.getcwd(), '_runtime_cache', 'tmp')
+    try:
+        _os.makedirs(_base, exist_ok=True)
+    except Exception:  # noqa: BLE001 - 连运行目录都不可写就只能认了
+        return _cur
+    _os.environ['TMPDIR'] = _os.environ['TEMP'] = _os.environ['TMP'] = _base
+    _tf.tempdir = _base
+    try:
+        logger.warning(
+            '⚠️ [tempdir] 系统临时目录不可写（%s）⇒ 已改用 %s（否则 pytest/sqlmap/Playwright 会往仓库根写垃圾）',
+            _cur, _base)
+    except Exception:  # noqa: BLE001 - 日志降级失败不得影响目录切换结果
+        pass
+    return _base
 
 
 async def _run_scan_with_exit_cleanup(args) -> None:
@@ -699,7 +774,22 @@ async def _run_scan_with_exit_cleanup(args) -> None:
     stop_evt = asyncio.Event()
     heartbeat = asyncio.create_task(_progress_heartbeat(stop_evt))
     try:
-        await main_async(args)
+        _ensure_writable_tempdir()
+    except Exception:  # noqa: BLE001 - 修补失败不得阻断扫描
+        pass
+    _hard = _resolve_hard_wall_s(args)
+    try:
+        if _hard > 0:
+            logger.info(
+                "⛔ [硬墙钟] 进程级上限 %.0fs（档位墙钟 + 收尾 25%% + 90s grace）", _hard)
+            await asyncio.wait_for(main_async(args), timeout=_hard)
+        else:
+            await main_async(args)
+    except asyncio.TimeoutError:
+        logger.error(
+            "⛔ [硬墙钟] 整轮超过 %.0fs 上限 ⇒ 强制收尾（本轮产出不完整，"
+            "已落盘 partial 供人工接续；这是'没跑完'，不是'没漏洞'）", _hard)
+        _dump_hard_wall_snapshot(str(getattr(args, "target", "") or ""), _hard)
     finally:
         stop_evt.set()
         heartbeat.cancel()
@@ -707,20 +797,13 @@ async def _run_scan_with_exit_cleanup(args) -> None:
             from vulnclaw.core.auth.session_manager import get_session_manager
 
             await get_session_manager().close_all()
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception should not interrupt main process
             try:
                 from vulnclaw.core.logger import audit_suppressed
 
                 audit_suppressed()
-            except Exception:  # noqa: BLE001 - 连日志都不可用时彻底静默（收尾绝不能再抛）
+            except Exception:  # noqa: BLE001 - If the log is not available, it must be completely silent (the end must not throw again)
                 pass
-        # --- 2026-09-21 退出级会话兜底：消除 `Unclosed client session`（真扫实证 ×2）---
-        # 为什么还需要这一步：`SessionManager.close_all()` 只管**平台自己的角色会话**，
-        # 而 `modules/recon.py`、`modules/collectors.py`、`ai/v100/replay.py`、
-        # `phases_taskgen.py`（裸会话补爬）等会各自 `aiohttp.ClientSession()`——
-        # 异常路径上提前 return 时 `async with` 覆盖不到 ⇒ GC 时报 Unclosed client session，
-        # 既是噪音，也是**真实的连接/套接字泄漏**。
-        # 这里在事件循环仍存活的退出点做一次兜底收口（gc 扫一遍，一次性，退出后无并发）。
         try:
             import gc
 
@@ -732,30 +815,25 @@ async def _run_scan_with_exit_cleanup(args) -> None:
             for _s in _stray:
                 try:
                     await _s.close()
-                except Exception:  # noqa: BLE001 - 单个会话关不掉不影响其它
+                except Exception:  # noqa: BLE001 - A single session cannot be closed without affecting others
                     pass
             if _stray:
                 _lg.info(f"🔒 退出兜底：已关闭 {len(_stray)} 个残留 aiohttp 会话（防连接泄漏）")
-        except Exception:  # noqa: BLE001 - 兜底清理绝不影响退出码与报告
+        except Exception:  # noqa: BLE001 - Bottom cleaning must not affect the exit code and report
             pass
-        # --- 2026-09-21 退出级**无损合并**（用户："把这些文件合并就行了"）---
-        # 启动时那次合并受 `live_grace_s`（默认 1h）保护，**本轮刚写的**过程文件动不了；
-        # 而进程退出时已无并发写者（抓包桥 / ffuf 缓存不在合并范围内），故此处用
-        # 很短的 60s 保护窗再合一次：本轮 logs/metrics/http_archive/PoC/报告 一并归档 ⇒
-        # 一轮跑完目录立刻收敛，不必等下一轮启动。
-        # 注意：checkpoint DB（`persistence/*.db`）刚才还在写 ⇒ 仍在保护窗内，不会被动，
-        # `--resume-scan` 不受影响。失败一律静默，绝不影响已产出的报告与退出码。
+        # Note: The checkpoint DB (`persistence/*.db`) was still being written just now ⇒ Still within the protection window, will not be passive,
+        # `--resume-scan` is unaffected. Failures are silent, will not affect the generated report or exit code.
         try:
             from vulnclaw.core.logger import flush_logs
 
             flush_logs()
-        except Exception:  # noqa: BLE001 - 退出期 flush 失败无可恢复动作，静默跳过
+        except Exception:  # noqa: BLE001 - Flush failure during exit period has no recoverable action, silently skip
             pass
         try:
             from vulnclaw.core.utils import compact_runtime_artifacts
 
             compact_runtime_artifacts(junk_max_age_h=0.5, live_grace_s=60)
-        except Exception:  # noqa: BLE001 - 退出期工件清理失败不阻塞进程退出
+        except Exception:  # noqa: BLE001 - Failure to clean up workpieces during exit period does not block process exit
             pass
 
 
@@ -783,7 +861,6 @@ def _bounded_asyncio_run(coro, executor_shutdown_timeout: float = 10.0) -> None:
     finally:
         try:
             asyncio.set_event_loop(None)
-            # 1) 取消本 loop 上所有残留任务（含心跳等），给它们一个收尾机会
             pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
             for t in pending:
                 t.cancel()
@@ -791,31 +868,27 @@ def _bounded_asyncio_run(coro, executor_shutdown_timeout: float = 10.0) -> None:
                 loop.run_until_complete(
                     asyncio.gather(*pending, return_exceptions=True)
                 )
-            # 2) 默认 executor：明确关闭点——不再等待卡死的工作线程
             executor = getattr(loop, "_default_executor", None)
             if executor is not None:
                 try:
                     executor.shutdown(wait=False, cancel_futures=True)
                 except TypeError:
-                    # Python<3.9 无 cancel_futures
                     executor.shutdown(wait=False)
-                # 3) 存活工作线程标记 daemon：卡死线程不再阻塞解释器退出
                 for _t in getattr(executor, "_threads", ()):
                     try:
                         _t.daemon = True
-                    except Exception:  # noqa: BLE001 - 线程对象可能已退出，daemon 标记尽力而为
+                    except Exception:  # noqa: BLE001 - Thread objects may have exited, the daemon flag tries its best
                         pass
-            # 4) asyncgens 有界关闭
             try:
                 loop.run_until_complete(asyncio.wait_for(
                     loop.shutdown_asyncgens(), timeout=executor_shutdown_timeout
                 ))
-            except Exception:  # noqa: BLE001 - 收口绝不抛
+            except Exception:  # noqa: BLE001 - The closure must not throw
                 pass
         finally:
             try:
                 loop.close()
-            except Exception:  # noqa: BLE001 - loop.close() 对已停 loop 抛错属正常路径
+            except Exception:  # noqa: BLE001 - loop.close() throwing an error for a stopped loop is a normal path
                 pass
 
 
@@ -830,10 +903,6 @@ def main():
 
     parser.add_argument('-t', '--target', help='目标URL')
 
-    # 2026-10-09：样本型引擎（re_static / mobile_static）的输入 —— 本地样本文件路径。
-    # 可重复指定；离线静态分析（PE/ELF/APK/DEX），**不发任何网络请求**，因此可以与
-    # `-t` 无关地单独使用。解析后写入 `settings.artifact_paths`，由 taskgen 发
-    # artifact_scan 任务、phases_executor._execute_artifact_scan 消费。
     parser.add_argument(
         '--artifact', action='append', default=[], metavar='PATH',
         help='本地样本文件路径（PE/ELF/APK/DEX），可重复；交给离线静态逆向引擎分析',
@@ -851,13 +920,13 @@ def main():
 
     parser.add_argument('--initial-qps', type=int, default=3, help='初始QPS')
     parser.add_argument('--profile', default='',
-                        # ⚠️ 2026-10-07：档位列表改为**从 PROFILES 派生**（复用 cli._profile_help_text），
-                        #   不再手写。原文案列了 fast/standard/deep/low-noise/oob/api
-                        #   —— 漏了 `budget`（`--help` 拼不出来的档位 = 事实不存在）。
-                        #   同源派生后两处 help 文本不可能再各自漂移。
+                        # Two help texts at the same origin cannot drift apart after derivation.
                         help=_profile_help_text())
-    parser.add_argument('--adaptive', action='store_true',
-                        help='启用自适应并发（按目标 RTT/错误率动态调节；默认关闭）')
+    parser.add_argument('--adaptive', dest='adaptive', default=True,
+                        action='store_true',
+                        help='启用自适应并发（**默认已开启**；用 --no-adaptive 关闭）')
+    parser.add_argument('--no-adaptive', dest='adaptive', action='store_false',
+                        help='关闭自适应并发（固定速率）')
 
 
 
@@ -866,7 +935,6 @@ def main():
                         help='本次直连（忽略 .env 的 PROXY；.env 里配了未启动的代理时用）')
     parser.add_argument('--no-passive', dest='no_passive', action='store_true',
                         help='禁用浏览器被动爬虫（不自动启动 Playwright 采集流量）')
-    # 2026-09-29：--replay 接线（此前只有 cli.py 形参 + replay.py 执行器，**无消费点**）
     parser.add_argument('--replay', default='',
                         help='外部验证步骤重放（JSON 文件路径）：逐条执行白名单步骤'
                              '（login/http_request/wait/expect）并落盘结果；执行完即退出，'
@@ -883,7 +951,6 @@ def main():
 
 
 
-    # 认证模式控制
 
 
 
@@ -951,7 +1018,6 @@ def main():
 
 
 
-    # --- Sprint 1: 插件市场 CLI ---
 
 
 
@@ -975,7 +1041,6 @@ def main():
 
 
 
-    # --- Sprint 2: 代码扫描 ---
 
 
 
@@ -995,7 +1060,6 @@ def main():
 
 
 
-    # --- Sprint 3: 深度利用 ---
 
 
 
@@ -1017,7 +1081,6 @@ def main():
 
 
 
-    # --- Sprint 4: 分布式模---
 
 
 
@@ -1043,23 +1106,15 @@ def main():
 
     args = parser.parse_args()
 
-    # --- 危险操作权限门卫：--dangerous 显式放行（默认 deny） ---
-    # H.3 双因子：交互环境直接放行；非交互/CI 环境需第二因子（--dangerous-confirm
-    # 或 DANGEROUS_CONFIRM=1）才真正 allow，否则停留 deny 并打印警告，防止无人值守
-    # 脚本误带 --dangerous 真实攻击目标（安全红线）。
+    # Or DANGEROUS_CONFIRM=1) to truly allow, otherwise stay deny and print a warning to prevent unattended
     if args.dangerous:
-        # 注意：此处绝不能 import os / sys —— 模块顶部已全局导入；
-        # 函数内 import 会把 os/sys 标记为局部变量，导致本函数后续
-        # （如 sys.exit(run_health_check())）抛 UnboundLocalError。
+        # Note: Importing os/sys is strictly prohibited here —— already globally imported at the module top;
         from vulnclaw.core.danger_guard import guard
 
         interactive = bool(sys.stdin and sys.stdin.isatty())
         second_factor = getattr(args, "dangerous_confirm", False) or os.environ.get("DANGEROUS_CONFIRM") == "1"
         if interactive or second_factor:
             guard.set_mode("allow")
-            # 2026-09-20：合规模式默认开（危险动作硬拦截）。`--dangerous` 是**显式退出**：
-            # 语义 = "我知道我在做什么，允许真实执行利用"。没有这一步，--dangerous 会被
-            # 合规上限完全覆盖 ⇒ 变成空开关（用户实测指出）。
             guard.set_compliance(False)
             print("⚠️ [合规模式] 因 --dangerous（+双因子）已退出合规模式："
                   "将真实执行利用验证/利用链/MSF/提权验证/远程载荷 —— 请确认目标在授权范围内。")
@@ -1068,8 +1123,6 @@ def main():
                   "(--dangerous-confirm / DANGEROUS_CONFIRM=1)，已自动保持 deny 模式，"
                   "不会真实执行利用。如需突破只读，请在交互终端运行或显式传递第二因子。")
 
-    # --- 2026-09-20 启动总览：把"边界到底在哪"打在脸上，避免再出现"这个开关到底有没有用"的疑问 ---
-    # 说明：scope（授权范围）与危险模式是**两个独立维度**——dangerous 只解审批门，不解范围门。
     try:
         from vulnclaw.config.settings import settings as _s
         from vulnclaw.core import danger_guard as _dg
@@ -1084,13 +1137,11 @@ def main():
         print(f"    授权范围 : {_scope_txt}")
         print(f"    危险门卫 : mode={_g.mode} | 合规上限={'ON（危险动作一律拒绝）' if _g.compliance else 'OFF（可真实执行利用）'}")
         print(f"    执法动作 : {'仅 PoC/只读验证（安全）' if (_g.compliance or _g.mode != 'allow') else '真实利用执行（需授权！）'}")
-        # 危险能力可用性：Docker 落地（write/destructive 强制隔离）与 MSF RPC。环境不具备时
-        # **明确标"不可用"**，与"被权限拒绝"区分开——前者给权限也做不到（2026-09-20）。
         try:
             from vulnclaw.core.sandbox_runner import docker_available as _dock_ok
 
             _docker_txt = "可用" if _dock_ok() else "不可用（未装 Docker / 未开虚拟化）"
-        except Exception:  # noqa: BLE001 - 探测失败只影响展示
+        except Exception:  # noqa: BLE001 - Detection failure only affects display
             _docker_txt = "探测失败"
         _msf_txt = ("已配置（未探测连通性）"
                     if str(_s.msf_rpc_password or "") else "不可用（未配置 MSF_RPC_PASSWORD）")
@@ -1101,17 +1152,14 @@ def main():
             _un = _unav()
             if _un:
                 print("    已标禁用 : " + "；".join(f"{k}={v}" for k, v in list(_un.items())[:3]))
-        except Exception:  # noqa: BLE001 - 自检信息展示失败不影响扫描主流程
+        except Exception:  # noqa: BLE001 - Failure to display self-check information does not affect main scanning process
             pass
         print("    提示     : 范围门与危险门相互独立 —— 即使 --dangerous 也无法越界扫描；"
               "COMPLIANCE_MODE=0 等价于退出合规上限")
         print("=" * 72)
-    except Exception:  # noqa: BLE001 - 总览打印失败绝不影响扫描
+    except Exception:  # noqa: BLE001 - Failure to print overview does not affect scanning
         pass
 
-    # --- 2026-09-21 过程文件**无损合并**（用户："我要完整的过程，只是把这些文件合并就行了"）---
-    # 语义：同类多个小文件 → 单归档（先写归档成功再删源），**不丢内容**；
-    # 运行中的活文件（抓包桥/当前轮 DB/cookie jar，mtime < RUNTIME_LIVE_GRACE_S）一律不动。
     try:
         from vulnclaw.core.utils import compact_runtime_artifacts
 
@@ -1123,24 +1171,21 @@ def main():
         )
         if any(_merged.values()):
             print(f"🧹 [合并] 过程文件无损归档: {_merged}")
-    except Exception:  # noqa: BLE001 - 合并失败绝不影响扫描
+    except Exception:  # noqa: BLE001 - Failure to merge does not affect scanning
         pass
 
-    # --- S1: --deep 开启 ReAct 深挖（对本地判定模糊的参数做 LLM 多轮深度渗透） ---
     if getattr(args, "deep", False):
         try:
             settings.enable_react_dive = True
-        except Exception as _de:  # noqa: BLE001 - 可选增强开关失败只告警，扫描继续
+        except Exception as _de:  # noqa: BLE001 - Optional enhancement switch failure only alerts, scanning continues
             print(f"⚠️ 启用 ReAct 深挖失败（忽略，继续扫描）: {_de}")
 
-    # --- P2: --agent-coordinator 开启多智能体协调器（strix 式 agent 树 + 共享黑板知识融合） ---
     if getattr(args, "agent_coordinator", False):
         try:
             settings.agent_coordinator_enabled = True
-        except Exception as _ace:  # noqa: BLE001 - 可选协调器开关失败只告警，扫描继续
+        except Exception as _ace:  # noqa: BLE001 - Optional coordinator switch failure only alerts, scanning continues
             print(f"⚠️ 启用多智能体协调器失败（忽略，继续扫描）: {_ace}")
 
-    # --- E3.2: --diff 增量扫描（复用 A3.2 目标画像，只测变化面） ---
     if _apply_diff_flag(args):
         try:
             _tgt = getattr(args, "target", None) or ""
@@ -1149,9 +1194,9 @@ def main():
                 try:
                     if not load_prev_profile(_tgt):
                         print("   [E3.2] 该目标暂无历史画像 → 本次全量扫描并建立基线，二次扫描起生效")
-                except Exception as _dbl:  # noqa: BLE001 - 历史画像读取不可用即按全量扫描降级
+                except Exception as _dbl:  # noqa: BLE001 - Historical image reading unavailable will degrade to full scan
                     print("   [E3.2] 画像读取不可用 → 本次按全量扫描处理")
-        except Exception as _dfe:  # noqa: BLE001 - 增量预检失败回退全量扫描，属设计内降级
+        except Exception as _dfe:  # noqa: BLE001 - Incremental pre-inspection failure rolls back to full scan, designed as a downgrade
             print(f"⚠️ 增量扫描预检失败（忽略，继续扫描）: {_dfe}")
 
 
@@ -1160,7 +1205,6 @@ def main():
 
 
 
-    # 健康检查子命令：不做扫描，直接输出检查结果退
 
 
 
@@ -1176,7 +1220,6 @@ def main():
 
 
 
-    # --- Sprint 4: 分布式模式（Master / Worker，无需 -t 目标---
 
 
 
@@ -1232,7 +1275,7 @@ def main():
 
 
 
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception should not interrupt main process
 
 
 
@@ -1251,7 +1294,6 @@ def main():
     if args.distributed:
 
         if not args.master and not args.worker and getattr(args, "target", None):
-            # P3-3: 分布式提交端（带 -t 目标；小目标自动降级单机）
             exit_code = asyncio.run(run_distributed_scan(args))
             sys.exit(exit_code)
 
@@ -1263,10 +1305,6 @@ def main():
 
 
 
-    # 2026-09-08: 目标 URL 清洗——剥掉聊天/终端复制带来的反引号、引号、首尾空格。
-    # 2026-09-19: 升级为完整归一化（core.utils.normalize_target_url）：无前缀/错协议/
-    # 大小写/多余斜杠/`host:port` 一律吃掉，保证后续 urlparse().hostname 必非空
-    # （此前 `-t pornbox.com` 会得到 hostname=None，Cookie 就绪检查与请求 URL 全废）。
     from vulnclaw.core.utils import normalize_target_url as _normalize_target_url
     if getattr(args, 'target', None):
         try:
@@ -1276,18 +1314,8 @@ def main():
     if getattr(args, 'target_list', None):
         args.target_list = str(args.target_list).strip()
 
-    # 2026-10-09：**样本型引擎的输入接线** —— `--artifact` → `settings.artifact_paths`。
-    # 这是那条"生产者"链路的第 ①环（② taskgen 发 artifact_scan 任务，③
-    # phases_executor._execute_artifact_scan 消费并委托 _execute_global_scan 记账）。
-    # 为什么在这里赋值：CLI 是唯一入口，args 与 settings 之间在本文件没有自动桥接
-    # （--target 等同样是走 args 传递）；settings 的 alias `ARTIFACT_PATHS` 是给
-    # .env / 环境变量留的第二入口。`vulnclaw.core.settings` 与 taskgen 用的是
-    # **同一个单例**（见 core/settings.py 的兼容包装说明）。
-    # ⚠️ 只在**显式给出** `--artifact` 时赋值：不给就保留 settings 原值，否则"没写
-    #    --artifact"会把 .env 里的 ARTIFACT_PATHS 清空 —— "默认值覆盖配置"的经典坑。
-    # ⚠️ 已知边界（如实写在这里，不假装支持）：本轮**仍要求同时给 `-t/--target`**。
-    #    样本分析在扫描轮次内执行（复用调度/去重/账本/凭证）。做"纯离线、无目标"
-    #    的独立子命令需要改 recon/scope 等一整条假设 target 必存在的链路，不在本次范围。
+    # ⚠️ Only assign when **explicitly** given `--artifact`: if not given, retain the original value of settings, otherwise "not written
+    # --artifact" will clear ARTIFACT_PATHS in .env - a classic pitfall of "default value overrides configuration".
     _art_args = [
         str(p).strip() for p in (getattr(args, 'artifact', None) or []) if str(p or '').strip()
     ]
@@ -1297,22 +1325,19 @@ def main():
             from vulnclaw.core.settings import settings as _art_settings
             _art_settings.artifact_paths = _art_args
             _art_logger.info(f"🧬 样本静态分析目标 {len(_art_args)} 个: {_art_args}")
-        except Exception as _art_exc:  # noqa: BLE001 - 接线失败不能让整轮扫描崩，但必须可见
+        except Exception as _art_exc:  # noqa: BLE001 - Failure to connect cannot cause the entire round of scanning to fail, but it must be visible
             from vulnclaw.core.logger import logger as _art_logger
             _art_logger.warning(
                 f"样本路径写入 settings 失败，--artifact 将被忽略: {_art_exc}"
             )
 
-    # P1-3: resume 重放死信队列（不要求 -t，执行完直接退出）
+    # P1-3: Resume message requeueing (optional -t, exit directly after execution)
     if getattr(args, 'resume', False):
         sys.exit(run_resume(getattr(args, 'scan_id', '') or ''))
 
-    # SP-REPLAY: --replay 独立重放模式（2026-09-29 接线）。放在目标归一化之后
-    # （域锁定要的是 normalize 过的 args.target），执行完直接退出、不跑整轮扫描。
     if getattr(args, 'replay', ''):
         sys.exit(asyncio.run(_run_replay_only(args)))
 
-    # 插件市场 CLI 子命令不需要 -t 目标（与 --health 同理豁免）
     _plugin_cli = (
         getattr(args, 'list_plugins', False) or getattr(args, 'update_plugins', False)
         or getattr(args, 'auto_install', False) or getattr(args, 'install', None)
@@ -1329,7 +1354,6 @@ def main():
 
 
 
-    # 如果指定Cookie 文件，复制到目标目录
 
 
 
@@ -1393,7 +1417,7 @@ def main():
 
 
 
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -1417,7 +1441,7 @@ def main():
 
 
 
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -1494,7 +1518,6 @@ def main():
 
 
 
-        # --- Sprint 1: 插件市场 CLI 分支 ---
 
 
 
@@ -1544,7 +1567,7 @@ def main():
 
             try:
                 plugins = list_available_plugins()
-            except Exception as e:  # noqa: BLE001 — 市场源不可达（未发布 Release/网络问题）时友好降级
+            except Exception as e:  # noqa: BLE001 - Graceful degradation when market source is unreachable (unreleased Release/network issue)
                 print(f"⚠️ 插件市场暂不可用: {e}")
                 print("   （市场索引随开源版发布后可用；也可手动放置插件到插件目录）")
                 sys.exit(0)
@@ -1638,7 +1661,6 @@ def main():
 
 
 
-        # --- Sprint 2: 代码扫描分支 ---
 
 
 
@@ -1654,9 +1676,6 @@ def main():
 
 
 
-        # 进程边界收口：主流程 + 会话管理器当前角色会话（见 _run_scan_with_exit_cleanup）。
-        # 2026-10-19：Windows 进程不退出取证修——用有界退出版替代 asyncio.run
-        # （卡点：shutdown_default_executor 对卡死 run_in_executor 线程无限 join）
         _bounded_asyncio_run(_run_scan_with_exit_cleanup(args))
 
 
@@ -1673,7 +1692,7 @@ def main():
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 

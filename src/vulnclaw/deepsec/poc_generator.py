@@ -23,10 +23,8 @@ from vulnclaw.core.settings import settings
 from typing import Dict, Optional
 
 
-# --- 模板目录 ---
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 
-# --- 漏洞类型 → 模板映射 ---
 TEMPLATE_MAP = {
     "sqli": "sqli.py.j2",
     "sql_injection": "sqli.py.j2",
@@ -42,13 +40,9 @@ TEMPLATE_MAP = {
 
 
 # ============================================================
-# A8.2：CVE ↔ PoC 双向索引
-# 命中 CVE 后，按组件/名称映射漏洞类型生成脚本化 PoC，并附 nuclei -id 复现命令；
-# 索引 cve_id -> {vuln_type, nuclei_cmd, poc_script} 同时支持「CVE 查 PoC」与「PoC 溯源 CVE」。
 # ============================================================
 CVE_POC_INDEX: Dict[str, Dict] = {}
 
-# 组件（小写）-> 漏洞类型（对齐 POCGenerator 模板：rce/sqli/lfi/xss/deserialization）
 _COMPONENT_VULN_TYPE: Dict[str, str] = {
     "struts": "rce", "spring": "rce", "log4j": "rce", "log4shell": "rce",
     "fastjson": "rce", "shiro": "rce", "weblogic": "rce", "jboss": "rce",
@@ -74,7 +68,6 @@ def _cve_to_vuln_type(cve_id: str, components=None, name: str = "") -> str:
         return "lfi"
     if "deserial" in low:
         return "deserialization"
-    # 高危 CVE 多数可 RCE，默认 rce 模板
     return "rce"
 
 
@@ -95,7 +88,6 @@ async def build_cve_poc(
             finding.get("url") or finding.get("target")
             or finding.get("matched_at") or ""
         )
-    # nuclei -id 即该 CVE 的权威 PoC 模板
     nuclei_cmd = (
         f"nuclei -id {cve_id} -u {target}" if target
         else f"nuclei -id {cve_id} -u <target>"
@@ -143,7 +135,6 @@ class POCGenerator:
         """
         self.templates_dir = Path(templates_dir) if templates_dir else TEMPLATES_DIR
         self._jinja_env = None
-        # Z3.1: 本次生成来源（template/llm/generic），批量路径据此打 template 字段
         self._last_origin = "template"
         self._last_description = ""
         self._init_jinja()
@@ -176,17 +167,15 @@ class POCGenerator:
         template_name = self._select_template(vuln_type)
 
         if template_name is not None:
-            # 构建模板上下文
             context = self._build_context(finding)
 
-            # 渲染模板
             poc = await self._render(template_name, context)
             self._last_origin = "template"
             self._last_description = template_name
             logger.info(f"📝 [POCGenerator] 生成 POC: {vuln_type} → {template_name}")
             return poc
 
-        # Z3.1: 无匹配模板 → 先走 LLM 动态生成（失败/开关关 → 硬回退静态通用骨架，绝不阻断）
+        # Z3.1: No matching template → proceed with LLM dynamic generation (fail/switch off → hard fallback to static general skeleton, never block)
         self._last_origin = "generic"
         self._last_description = "static generic skeleton"
         llm_poc = await self._generate_llm(finding)
@@ -246,7 +235,6 @@ class POCGenerator:
             template = self._jinja_env.get_template(template_name)
             return template.render(**context)
         else:
-            # 无 Jinja2 时使用简单文件读取 + 字符串替换
             template_path = self.templates_dir / template_name
             if not template_path.exists():
                 return self._generate_generic(context)
@@ -271,9 +259,8 @@ class POCGenerator:
             client = get_llm_client()
             if client is None:
                 return None
-            # T12: 收口到注册表（pocgen.user / pocgen.system），逐字保留、只换引用。
-            # 这两条是 PoC 的**安全边界**（非破坏/最小影响/不外传），已写入样例门禁：
-            # 任何一条约束句被删，prompt_diff 的 regression_delta < 0 → 阻断合入。
+            # T12: Converge to registry (pocgen.user / pocgen.system), retain word by word, only change references.
+            # These two are the **security boundaries** of the PoC (non-destructive/minimal impact/no leakage), already written into the sample access control:
             from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
             prompt = _rof(
@@ -338,7 +325,6 @@ class POCGenerator:
         vuln_type = finding.get("vuln_type") or finding.get("type", "unknown")
         method = str(finding.get("method", "GET") or "GET").upper()
 
-        # SP19: 按漏洞类型生成 verify() 验证判断逻辑（生成代码字符串，不实际执行）
         vt = str(vuln_type).lower()
         if "sql" in vt or "sqli" in vt:
             verify_block = (
@@ -380,7 +366,6 @@ class POCGenerator:
                 '    return False\n'
             )
         else:
-            # 默认兜底：未知类型保持探测型（仅打印 Status/Response）
             verify_block = (
                 '    # 探测型：仅打印响应，交由人工研判\n'
                 '    return True\n'
@@ -437,7 +422,6 @@ if __name__ == "__main__":
             if self._last_origin == "template":
                 template = self._select_template(vuln_type) or "generic"
             else:
-                # llm / generic：批量路径直接沿用本次生成来源标记
                 template = self._last_origin
             results.append({
                 "finding_id": finding.get("id", vuln_type),

@@ -57,7 +57,7 @@ __all__ = [
     "describe",
 ]
 
-# ---- 延迟导入常量，避免模块级循环依赖 ----
+# ---- Delayed import of constants, to avoid module-level cyclic dependency ----
 def _cp():
     from vulnclaw.core import chain_proof
 
@@ -70,30 +70,19 @@ def _fs():
     return finding_schema
 
 
-#: `chain_proof` 证据强度 → `finding_schema` 允许达到的**最高**检测等级。
-#: 为什么是"上限"而不是"等值"：检测等级还受人工复核、OOB 实锤等
-#: **其他**信号影响，判据强度只是其中一条通道 ⇒ 它只能给上界，不能给等值。
 STRENGTH_TO_MAX_STATUS: Dict[str, str] = {
-    # 已执行并复现（≥2 次独立见证）⇒ 最高可到 reproduced
-    # （不到 oob_confirmed：那是"带外回调实锤"这条**独立**通道的事）
     "executed_reproducible": "reproduced",
-    # 已执行验证一次 ⇒ 最高 verified（reproduced 要求"独立重打/重放确认"）
     "executed_once": "verified",
-    # 未形成完整执行证据 ⇒ 最高 suspected（有响应侧证据，但未验证）
     "static_only": "suspected",
 }
 
-#: `chain_proof` 裁决 → `finding_schema` 状态**天花板**，以及是否需要人工治理。
-#: `disproven` 是特殊项：`finding_schema` 里没有"机器判定的否证"这一态
-#: ⇒ 不得自动写 status，必须走 `false_positive` 治理流程。
+#: ⇒ Must not automatically write status, must go through `false_positive` management process.
 VERDICT_TO_STATUS_CEILING: Dict[str, Tuple[Optional[str], bool]] = {
-    "proven": (None, False),          # None = 不额外封顶（由 strength 决定）
-    "inconclusive": ("suspected", False),   # 没测出来 ⇒ 不得高于 suspected
-    "disproven": (None, True),        # 需治理：不得自动入 status
+    "proven": (None, False),
+    "inconclusive": ("suspected", False),   # Not detected ⇒ Must not be higher than suspected.
+    "disproven": (None, True),        # Need to be managed: Must not automatically enter status.
 }
 
-#: `finding_schema` 检测等级的相对高低（用于机械比较）。
-#: 只含**检测**等级；治理态不参与高低比较（它们是人工权威，不是"更可信"）。
 _STATUS_RANK: Dict[str, int] = {
     "candidate": 0,
     "suspected": 1,
@@ -140,14 +129,14 @@ def check_consistency(finding: Any) -> List[Dict[str, Any]]:
         return out
     cp = finding.get("chain_proof")
     if not isinstance(cp, dict):
-        return out                      # 没有判据信息 ⇒ 无从检查（不误报）
+        return out
     status = str(finding.get("status") or "")
     strength = str(cp.get("strength") or "")
     verdict = str(cp.get("verdict") or "")
 
     rank = _rank(status)
     if rank is None:
-        # 治理态：由人工权威决定，**不**与判据强度比较（否则会误报）
+        # Management state: Decided by human authority, **not** compared with criterion strength (otherwise it will cause false positives).
         return out
 
     ceiling = strength_to_status_ceiling(strength) if strength else None

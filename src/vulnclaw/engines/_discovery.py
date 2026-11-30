@@ -46,13 +46,10 @@ import inspect
 import os
 from typing import Any, Dict, List, Optional, Tuple
 
-#: 引擎包目录的绝对路径（本文件所在目录）
 ENGINES_DIR = os.path.dirname(os.path.abspath(__file__))
 
-#: 永不作为引擎模块加载的文件（基类定义 / 包自身）
 _SKIP_MODULES = frozenset({"__init__.py", "base.py"})
 
-#: 本模块自身也不该被当引擎模块
 _SKIP_STEMS = frozenset({"_discovery"})
 
 
@@ -105,7 +102,7 @@ def discover_engine_classes(
         mod_name = f"{package}.{stem}"
         try:
             module = importlib.import_module(mod_name)
-        except Exception as exc:  # noqa: BLE001 - 单模块失败绝不影响整包
+        except Exception as exc:  # noqa: BLE001 - Single module failure does not affect the entire package
             failed.append({"module": stem, "error": f"{type(exc).__name__}: {exc}"})
             if logger is not None:
                 logger.warning(f"⚠️ 引擎模块加载失败 {stem}.py: {exc}")
@@ -128,7 +125,6 @@ def discover_engine_classes(
             if inspect.isabstract(cls):
                 abstract.append({"name": ename, "class": cls.__name__})
                 continue
-            # 同名冲突：先到者胜（目录序固定 ⇒ 结果可复现），并告警
             if ename in registered and registered[ename] is not cls:
                 if logger is not None:
                     logger.warning(

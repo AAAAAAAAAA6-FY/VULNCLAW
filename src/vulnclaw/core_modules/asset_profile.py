@@ -34,7 +34,7 @@ __all__ = [
     "load_prev_profile",
 ]
 
-_SAVER = None  # 进程级单例（惰性创建）
+_SAVER = None
 
 
 def _get_saver():

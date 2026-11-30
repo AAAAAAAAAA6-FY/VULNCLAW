@@ -74,18 +74,14 @@ __all__ = [
     "stats",
 ]
 
-#: 调度池/注册表声明了该引擎，但注册表里查不到实现 —— **唯一**进阻断清单的状态。
 STATE_UNREGISTERED = "unregistered"
-#: 被 profile 白名单 / 业务开关正常关掉（配置意图，不是缺陷）。
 STATE_EXPECTED_DISABLED = "expected_disabled"
-#: 注册了、开着，但生成/派发任务时抛异常（有实现但跑挂了）。
 STATE_EXECUTION_ERROR = "execution_error"
-#: 注册了、开着、没报错，但目标上没有它适用的端点/参数（目标形态，不是缺陷）。
+# Registered, running, no errors reported, but no applicable endpoint/parameter on the target (target form, not a defect).
 STATE_NO_APPLICABLE_ENDPOINT = "no_applicable_endpoint"
-#: 调用方传了未定义的状态名。**刻意独立成桶**：既不阻断，也不冒充任何一种已知状态。
 STATE_INVALID = "invalid_state"
 
-#: 四个**业务**状态（顺序固定：即报告/快照的键顺序，便于逐行 diff）。
+# Four **business** states (fixed order: the order of keys in reports/snapshots, convenient for line-by-line diff)
 STATES = (
     STATE_UNREGISTERED,
     STATE_EXPECTED_DISABLED,
@@ -93,17 +89,16 @@ STATES = (
     STATE_NO_APPLICABLE_ENDPOINT,
 )
 
-#: 可进入阻断清单的状态集合。**只有一个成员**，这是本模块的核心语义。
-#: 改这里等于改「什么算缺陷」——任何新增成员都必须在设计上能被"该有却没有"解释。
+#: Modify here equals to modify 'what is a defect' — any new member must be explainable by 'should have but not'.
 BLOCKING_STATES = frozenset({STATE_UNREGISTERED})
 
-_MAX_RECORDS = 5000          # 上限：单次扫描的引擎记录量级是 10^2，5000 足够且防爆内存
+_MAX_RECORDS = 5000
 _LOCK = threading.Lock()
 _RECORDS: List[Dict[str, Any]] = []
 _WARNED_INVALID: set = set()
 _TRUNCATED = 0
 
-__all__ += ["_reset_for_tests"]  # 供测试隔离（等价于 reset，语义相同，别名保留）
+__all__ += ["_reset_for_tests"]  # For test isolation (equivalent to reset, same semantics, alias retained).
 
 
 def _coerce_text(value: Any, limit: int = 200) -> str:
@@ -114,7 +109,7 @@ def _coerce_text(value: Any, limit: int = 200) -> str:
         if isinstance(value, bytes):
             return value.decode("utf-8", "replace")[:limit]
         text = str(value)
-    except Exception:  # noqa: BLE001 - __str__ 自己炸了也不能传播
+    except Exception:  # noqa: BLE001 - __str__ failure does not propagate
         return "<unstringifiable>"
     return text[:limit]
 
@@ -162,14 +157,13 @@ def record(engine: Any, state: Any, reason: Any = "", **extra: Any) -> Dict[str,
                 _WARNED_INVALID.add(raw_state)
                 _TRUNCATED += 0
             if first:
-                # 打一次就够：同一错字在 60 个引擎上重复刷屏会盖住真实告警。
                 try:
                     from vulnclaw.core.logger import logger
                     logger.warning(
                         f"[reachability] 未定义的引擎状态 {raw_state!r}（engine={eng}）"
                         f" → 记入 {STATE_INVALID} 桶；合法值: {', '.join(STATES)}"
                     )
-                except Exception:  # noqa: BLE001 - 日志失败不得影响采集
+                except Exception:  # noqa: BLE001 - Log failure must not affect collection.
                     pass
         with _LOCK:
             if len(_RECORDS) >= _MAX_RECORDS:
@@ -179,7 +173,7 @@ def record(engine: Any, state: Any, reason: Any = "", **extra: Any) -> Dict[str,
                 return out
             _RECORDS.append(rec)
         return rec
-    except Exception:  # noqa: BLE001 - 采集永不 raise（见模块 docstring 约束 1）
+    except Exception:  # noqa: BLE001 - Collection never raises (see module docstring constraint 1)
         return {"engine": "<unknown>", "state": STATE_INVALID, "reason": "", "detail": {}}
 
 
@@ -241,7 +235,7 @@ def blocking_engines() -> List[str]:
         return sorted(
             {name for st in BLOCKING_STATES for name in snap["engines"].get(st, [])}
         )
-    except Exception:  # noqa: BLE001 - 阻断清单本身不可用时返回空（宁可漏报不漏炸）
+    except Exception:  # noqa: BLE001 - If the blocking list itself is not available, return empty (prefer missing report over explosion)
         return []
 
 
@@ -265,8 +259,6 @@ def reset() -> None:
         pass
 
 
-#: `reset` 的别名，名字显式表达"供测试用"，避免测试代码里出现裸 reset() 被误读成
-#: "重置了生产状态"。二者行为完全一致（同名函数的极薄包装，不是第二条代码路径）。
 _reset_for_tests = reset
 
 

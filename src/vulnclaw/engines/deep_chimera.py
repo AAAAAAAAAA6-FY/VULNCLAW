@@ -50,8 +50,6 @@ from vulnclaw.core.utils import async_get, build_attack_url
 from vulnclaw.engines.base import BaseEngine
 
 
-# 每个载荷族的强语义回显标记（只取"只有剥掉 HTML 实体层才会以字面形式出现"的
-# 结构令牌，纯反射/编码回显中它们永远以 &lt; &quot; 等转义形态存在，不会误命中）。
 MARKERS_BY_FAMILY: Dict[str, List[str]] = {
     "html_event": ["<img", "<svg"],
     "script_break": ["</script>", "<script"],
@@ -63,7 +61,7 @@ MARKERS_BY_FAMILY: Dict[str, List[str]] = {
     "html_comment": ["</script>", "<script", "--><script"],
 }
 
-# 深藏检测载荷族：只保留"语义冲击强、跨解析器"的禁欲主义精选族（宁精勿滥）。
+# Deeply hidden detection payload family: Only retain the asceticism selected group with strong semantic impact and cross-parser (prefer quality over quantity).
 _DEEP_RAW_PAYLOADS: List[Tuple[str, str]] = [
     ("html_event", '<img src=x onerror="alert(1)">'),
     ("script_break", '</script><script>alert(1)</script>'),
@@ -83,7 +81,6 @@ class DeepChimeraEngine(BaseEngine):
     description: str = "深藏复合漏洞引擎：多层编码剥离/复合语义破坏注入深度探测"
     max_payloads: int = 12
 
-    # 严格筛选器：单个变体 diff 独立复核达到此差异才可作为"弱信号"参与聚合
     AGG_DIFF_THRESHOLD: float = 0.5
     AB_VERIFY_THRESHOLD: float = 0.25
 
@@ -103,8 +100,6 @@ class DeepChimeraEngine(BaseEngine):
         """
         variants = self._build_variants()
 
-        # 真实正常基线：用基类缓存接口取实际端点响应，避免外部传入的占位 normal_resp
-        # 与真实响应完全不同导致误报。逐变体 diff 均以它为准。
         normal = await self._get_normal_response(url, session)
         normal_text = normal[1] if isinstance(normal, tuple) else ""
         normal_status = normal[0] if isinstance(normal, tuple) else 0
@@ -114,31 +109,27 @@ class DeepChimeraEngine(BaseEngine):
         residual_diff_seen = False
         normal_has_marker = False
         evidence_parts: List[str] = []
-        # 可观测性：逐信号溯源（family/命中类型/marker 或差异比率），聚合判定后供审计回溯
         signal_trace = []
-        max_len_delta_ratio = 0.0  # 剥壳后与正常响应的长度相对差（滤纯反射编码残差）
+        max_len_delta_ratio = 0.0
         nlen = max(1, len(normal_text))
 
         for family, raw, variant in variants:
             attack_url = build_attack_url(url, param, variant, parsed_query)
             try:
                 resp = await async_get(attack_url, session=session, timeout=10, no_retry=True)
-            except Exception as exc:  # noqa: BLE001 - 网络异常绝不能崩任务链
+            except Exception as exc:  # noqa: BLE001 - Network anomalies must never break the task chain
                 logger.debug(f"[{self.name}] 请求失败: {family}: {exc}")
                 continue
-            await asyncio.sleep(0.05)  # 轻微限速
+            await asyncio.sleep(0.05)
 
             if not isinstance(resp, tuple) or len(resp) < 2:
                 continue
             atk_status, atk_text = resp[0], resp[1] or ""
 
             marker = self._find_semantic_echo(atk_text, family)
-            # 负基线：正常响应若已含该标记，说明是页面固有内容，信号失效
             if marker and marker in normal_text:
                 normal_has_marker = True
 
-            # 剥壳后 A/B：先去掉被回显的编码变体与原始载荷，再与真实基线 diff，
-            # 杜绝 httpbin 类"回显的文本不同 → 天然不同"的假阳性。
             stripped = self.strip_payload_reflection(atk_text, variant, raw)
             _, ratio = self.has_response_diff(
                 (normal_status, normal_text, {}),
@@ -150,7 +141,6 @@ class DeepChimeraEngine(BaseEngine):
                 max_len_delta_ratio = _delta
 
             if marker:
-                # weak7 来源闸门（层1）：边缘/错误页上的语义标记回显不算强回显
                 _dc_headers = resp[2] if len(resp) >= 3 else None
                 try:
                     from vulnclaw.core.response_origin import classify_origin as _dc_origin_fn
@@ -162,7 +152,6 @@ class DeepChimeraEngine(BaseEngine):
                 except Exception as _run_err:
                     logger.debug(f"suppressed exception (response_origin 运行时异常，保守放行): {_run_err}")
                     _dc_edge = False
-                # weak7 转义检查（层3）：标记原样出现次数不多于其 HTML 转义形态 ⇒ 已转义，无害
                 def _dc_escaped(marker_txt: str, body: str) -> bool:
                     import html as _html
                     _esc = _html.escape(marker_txt)
@@ -186,7 +175,6 @@ class DeepChimeraEngine(BaseEngine):
                     residual_diff_seen = True
             elif ratio >= self.AGG_DIFF_THRESHOLD:
                 residual_diff_seen = True
-                # 连续两次独立 A/B 复核（每次都是独立请求）才认可该弱信号
                 try:
                     resp2 = await async_get(
                         attack_url, session=session, timeout=10, no_retry=True
@@ -211,12 +199,10 @@ class DeepChimeraEngine(BaseEngine):
                                     "diff_ratio": round(ratio2, 3),
                                 }
                             )
-                except Exception as exc:  # noqa: BLE001 - 复核异常不影响其他族
+                except Exception as exc:  # noqa: BLE001 - Anomaly review does not affect other groups
                     logger.debug(f"[{self.name}] 二次复核失败: {family}: {exc}")
-            # else: 无强回显且弱信号不达标 —— 该族无信号，跳过
 
         if not strong_families and len(diff_families) < 2:
-            # 无强信号、无足量聚合弱信号：这里没有深藏点，宁缺毋滥
             return None
 
         candidate = self._assemble_finding(
@@ -266,7 +252,6 @@ class DeepChimeraEngine(BaseEngine):
         return findings
 
     # ------------------------------------------------------------------
-    # 内部实现
     # ------------------------------------------------------------------
     def _build_variants(self) -> List[Tuple[str, str, str]]:
         """生成 (family, raw, deep_encoded_variant) 三元组。
@@ -281,16 +266,13 @@ class DeepChimeraEngine(BaseEngine):
 
     def _encode_variant_deep(self, raw: str) -> str:
         v = raw
-        # 第 1 层：JSON 字符串转义（引号/反斜杠）
         v = v.replace("\\", "\\\\").replace('"', '\\"').replace("'", "\\'")
-        # 第 2 层：HTML 实体编码（使纯反射永远呈现 &lt; &quot; 转义形态）
         v = (
             v.replace("&", "&amp;")
             .replace("<", "&lt;")
             .replace(">", "&gt;")
             .replace('"', "&quot;")
         )
-        # 第 3 层：URL 编码（由 URL 承载）
         try:
             v = quote(v, safe="")
         except Exception:  # noqa: BLE001
@@ -348,7 +330,6 @@ class DeepChimeraEngine(BaseEngine):
         )
         if evidence_parts:
             ev += "; ".join(evidence_parts)
-        # 可观测性：汇聚成可读溯源行，保证下游即使裁剪结构化字段仍可审计
         if signal_trace:
             trace_row = "; ".join(
                 (
@@ -381,7 +362,6 @@ class DeepChimeraEngine(BaseEngine):
                 "2. 观察响应是否把载荷还原为可执行形态或出现一致差异方向；"
                 "3. 对照不含载荷的正常请求，确认信号不复现。"
             ),
-            # 内部私有标记，供筛选器使用，返回前剥除
             "_dc_strong_families": strong_count,
             "_dc_signal_families": total_signal,
             "_dc_residual_diff": residual_diff_seen,
@@ -406,24 +386,17 @@ class DeepChimeraEngine(BaseEngine):
         diff = int(finding_like.get("_dc_signal_families", 0) or 0)
         residual = bool(finding_like.get("_dc_residual_diff", False))
 
-        # (a) 证据可复现
         if strong < 1 and diff < 2:
             violations.append("sieve_not_reproducible")
 
-        # (b) 非纯反射：无强回显且剥壳后无本质差异 -> 一票否决
         if strong < 1 and not residual:
             violations.append("sieve_pure_reflection")
-        # 补强：剥壳后残余差异仅是极小长度栅格（minified 页面上 has_response_diff
-        # 的 .split() 会把整页当一个 token，1 字符改动也会算出 0.6 差异）——
-        # 这类纯编码残差长度 δ 极小，视为纯反射拒绝。
         if strong < 1 and finding_like.get("_dc_len_delta_ratio", 1.0) < 0.03:
             violations.append("sieve_pure_reflection")
 
-        # (c) 负基线：正常对照已含强语义标记
         if finding_like.get("_dc_normal_has_marker"):
             violations.append("sieve_negative_baseline")
 
-        # (d) 无害反射一票否决：仅 %27/harmless 形态，无任何执行语义
         if strong < 1 and not residual:
             if re.search(r"%27|&quot;|\\x27", evidence_text or ""):
                 violations.append("sieve_harmless_reflection")

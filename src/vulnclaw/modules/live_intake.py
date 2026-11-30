@@ -33,13 +33,7 @@ def _pick_engines(priority: int = 8) -> list[str]:
         from vulnclaw.core.scan_profiles import PRIORITY_P0
 
         es = [(e, 10 - i) for i, e in enumerate(PRIORITY_P0)]
-        # 而 `max_engines_per_param` 的声明默认是 **0**；`0` 在 `core.utils.cap()` 的
-        # 语义里是"不限制"（taskgen 两处消费点都走 cap），但裸切片 `es[:0]` 得到**空列表**
-        # ⇒ 本函数造出 `"engines": []` 的 bundle 任务，执行侧 `if not engines: return None`
-        # 把它当"成功、零结果"**静默吞掉**（无日志）⇒ live_intake 在默认/fast/strong/
-        # aggressive 档全部失效（只有 safe 档因 `_apply_profile` 设成 3 才幸免）。
-        # 修法：**不**改字段默认值（改了会连带改变 taskgen 的参数级引擎广度），
-        # 改用项目自己的 `cap()`，让两个消费方共用同一套 "0=不限制" 语义。
+        # Modification method: **Do not** change the default field values (changing will also change the parameter-level engine breadth of taskgen)
         from vulnclaw.core.utils import cap
 
         picked = cap([e for e, _ in es], int(settings.max_engines_per_param or 0))
@@ -48,7 +42,7 @@ def _pick_engines(priority: int = 8) -> list[str]:
                 "[live_intake] 引擎集为空（engine_priority 无可选项?）——不再产出空 bundle 任务"
             )
         return picked
-    except Exception as _exc:  # noqa: BLE001 - 引擎选择兜底（缺依赖时返回空集由调用方容错）
+    except Exception as _exc:  # noqa: BLE001 - Engine selection as a last resort (returning an empty set when dependencies are missing, handled by the caller)
         logger.warning(f"[live_intake] _pick_engines 兜底返回空集: {_exc}")
         return []
 
@@ -60,7 +54,7 @@ class LiveIntake:
                  emit: Callable[[dict], None] | None = None):
         self._feed = feed if feed is not None else RequestFeed()
         self._emit = emit
-        self._emitted = set()          # (path, param) 防重
+        self._emitted = set()
         self._emitted_count = 0
         self._rejected_low_score = 0
 
@@ -88,7 +82,7 @@ class LiveIntake:
             prio = settings.live_intake_priority
             _engines = _pick_engines(prio)
             if not _engines:
-                continue  # 引擎集为空 → 不产出空 bundle（执行侧会静默吞掉）
+                continue
             td = {
                 "type": "engine_bundle",
                 "engines": _pick_engines(prio),
@@ -105,7 +99,6 @@ class LiveIntake:
                 self._emit(td)
         return tasks or None
 
-    # ---- 统计 / 测试钩子 ----
     def has_emit(self) -> bool:
         """是否挂了 emit 回调（无回调时任务进全局 pending 等主链路统一入队）。"""
         return self._emit is not None
@@ -119,15 +112,8 @@ class LiveIntake:
 
 
 # ============================================================
-# R2-A S1: 采集点全局回注入口（浏览器 render 流 / Burp 流量流）
 #
-# 背景：SP15.3 只接了 crawler 一源（orchestrator._feed_live_intake 喂
-# crawled_endpoints）。render/burp 两源的采集点拿不到 orchestrator 实例，
-# 故在此提供进程级单例 + 同步可用的 feed_live()：
-#   - 开关关闭 / 无实例 → 立即返回 None（零成本短路，零行为回归）；
-#   - 有 emit 回调 → 任务直接交回调；
-#   - 无 emit（多数同步采集上下文）→ 任务进 pending，由 orchestrator
-#     _feed_live_intake 统一异步入队（本轮即入队，不等下一轮扫描）。
+# - Switch off / no instance → Immediately return None (zero-cost short-circuit, zero behavioral regression);
 # ============================================================
 _LIVE: "LiveIntake | None" = None
 _LIVE_PENDING: list = []
@@ -152,7 +138,7 @@ def feed_live(url: str, method: str = "GET",
         return None
     try:
         tasks = live.hit(url, method=method, params=params, source=source)
-    except Exception:  # noqa: BLE001 - 采集侧回注失败绝不影响采集主流程
+    except Exception:  # noqa: BLE001 - Collection side re-injection failure must not affect the main collection process
         return None
     if not tasks:
         return None

@@ -57,11 +57,11 @@ def run_health_check() -> int:
 
 
 
-    issues = []  # 关键异常项（影响退出码
+    issues = []
 
 
 
-    optional_missing = []  # 可选缺失项（仅提示
+    optional_missing = []
 
 
 
@@ -69,7 +69,6 @@ def run_health_check() -> int:
 
 
 
-    # ---------- 1. 运行环境 ----------
 
 
 
@@ -90,7 +89,7 @@ def run_health_check() -> int:
         )
         if inventory.get("failed"):
             issues.append("存在引擎实例化失败")
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         issues.append(f"引擎能力统计失败: {exc}")
         print(f"   引擎统计失败: {exc}")
 
@@ -100,7 +99,6 @@ def run_health_check() -> int:
 
 
 
-    # ---------- 2. 第三方工具二进制 ----------
 
 
 
@@ -173,7 +171,6 @@ def run_health_check() -> int:
 
 
 
-    # ---------- 3. OOB / interactsh 配置（离线诊断，不验证真实回调） ----------
 
     print("\n[3/6] OOB / interactsh（仅离线配置检查）")
     try:
@@ -193,11 +190,10 @@ def run_health_check() -> int:
             optional_missing.append("interactsh-client（OOB 回调验证）")
             print("   ⚠️ interactsh-client: 未找到（OOB 能力将跳过/降级）")
         print("   网络可达性/真实回调: 未检查（不会伪造 OOB 成功）")
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         issues.append(f"OOB 配置诊断失败: {exc}")
         print(f"   OOB 配置诊断失败: {exc}")
 
-    # ---------- 4. AI Provider 配置 ----------
 
 
 
@@ -229,7 +225,6 @@ def run_health_check() -> int:
 
 
 
-            # provider 检api_key 是否为空
 
 
 
@@ -287,7 +282,7 @@ def run_health_check() -> int:
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -303,7 +298,6 @@ def run_health_check() -> int:
 
 
 
-    # ---------- 4. Nuclei 模板 ----------
 
 
 
@@ -339,7 +333,7 @@ def run_health_check() -> int:
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -355,7 +349,6 @@ def run_health_check() -> int:
 
 
 
-    # ---------- 6. 缓存目录 ----------
 
 
 
@@ -383,7 +376,7 @@ def run_health_check() -> int:
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -399,7 +392,6 @@ def run_health_check() -> int:
 
 
 
-    # ---------- 汇----------
 
 
 

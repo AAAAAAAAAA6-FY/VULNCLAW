@@ -5,12 +5,13 @@
 # Licensed under GNU Affero General Public License v3.0 or later.
 
 # engines/net_engines.py
-# ruff: noqa: F401, E402  —— 纯 re-export 兼容壳：未用导入（供外部打桩/引用）与导入顺序规则不适用
-# ⚠️ 自 2026-09-30 起**只是 re-export 兼容壳**：实现已按漏洞家族拆分到
-#   net_ssrf_engines.py, net_graphql_engines.py, net_tls_dns_engines.py
-# 保留本文件是为了让既有 import 路径（src 侧 8 处显式 import、全部测试、
-# 以及 tests/fixtures/engines/*.yaml 的 `module:` 字段——已同步改写）继续可用。
-# ⚠️ 请勿在此添加新逻辑；新引擎请直接写进对应家族模块。
+# ruff: noqa: F401, E402 - pure re-export compatibility shell: unused imports are intentional
+# (external stubs/references) and the import order rule does not apply here.
+# Since 2026-09-30 this file is ONLY a re-export compatibility shell: the implementation
+# was split per vulnerability family into: net_ssrf_engines.py, net_graphql_engines.py, net_tls_dns_engines.py
+# It is kept so the existing import paths keep working (8 explicit src-side imports, all
+# tests, and the `module:` field of tests/fixtures/engines/*.yaml - already rewritten).
+# Do NOT add new logic here; write new engines into the matching family module.
 """合并网络协议引擎模块
 功能：SSRF、XXE、GraphQL 漏洞检测"""
 
@@ -80,20 +81,19 @@ GraphQL 攻击检测引擎 - 重构版
 """
 
 
-from .net_ssrf_engines import (  # noqa: F401  兼容再导出
+from .net_ssrf_engines import (  # noqa: F401 Compatibility for re-export
     SSRFEngine as SSRFEngine,
     XXEEngine as XXEEngine,
 )
-from .net_graphql_engines import (  # noqa: F401  兼容再导出
+from .net_graphql_engines import (  # noqa: F401 Compatibility for re-export
     GraphQLEngine as GraphQLEngine,
 )
-from .net_tls_dns_engines import (  # noqa: F401  兼容再导出
+from .net_tls_dns_engines import (  # noqa: F401 Compatibility for re-export
     DNS_AVAILABLE as DNS_AVAILABLE,
     DnsRebindingEngine as DnsRebindingEngine,
     DnsSecurityEngine as DnsSecurityEngine,
     TlsSecurityEngine as TlsSecurityEngine,
-    # ⚠️ 必须保留：tests/test_engines_offline_oracle.py 以 `net_mod.dns.resolver` 打桩
-    # （dns 在原文件位于顶层 try/except 内，AST 归属到了 net_tls_dns_engines，此处补 re-export）
+    # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
     dns as dns,
 )
 

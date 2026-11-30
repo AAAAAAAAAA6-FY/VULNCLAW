@@ -15,6 +15,7 @@ from vulnclaw.core.utils import parse_set_cookie_header
 from vulnclaw.engines.base import BaseEngine
 from vulnclaw.core.emitter import emit
 from typing import Dict, List, Optional, Tuple
+import time  # 2026-11-16: monotonic deadline checks for lossless early-exit
 
 def is_shared_cacheable(cache_control: str) -> bool:
     """Cache-Control 是否**真的允许共享缓存**（缓存投毒 / 缓存欺骗的前提条件）。
@@ -85,7 +86,7 @@ def _expires_allows_shared_cache(expires_value: str) -> bool:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=_dt.timezone.utc)
         return dt > _dt.datetime.now(_dt.timezone.utc)
-    except Exception:  # noqa: BLE001 - 解析失败保守按老行为
+    except Exception:  # noqa: BLE001 - On parsing failure, conservatively follow old behavior
         return True
 
 
@@ -101,13 +102,9 @@ def response_allows_shared_cache(headers) -> bool:
     if not isinstance(headers, dict):
         try:
             headers = dict(headers or {})
-        except Exception:  # noqa: BLE001 - 非映射按无头处理
+        except Exception:  # noqa: BLE001 - Non-mapped items are handled as headless
             headers = {}
     cc = headers.get('Cache-Control', '')
-    # RFC 9111 §4.2：Cache-Control 一旦出现即**优先于** Expires —— 两者冲突以
-    # Cache-Control 为准。因此只有「响应根本没给 Cache-Control」时才回落到 Expires。
-    # 旧写法让 no-store + 未来 Expires 也判可缓存，与 is_shared_cacheable 记录的
-    # 2026-11-01 误判是同一枚硬币的两面。
     if str(cc or '').strip():
         return is_shared_cacheable(cc)
     return _expires_allows_shared_cache(headers.get('Expires', ''))
@@ -154,10 +151,6 @@ class SecurityHeadersEngine(BaseEngine):
                 status = getattr(resp, 'status_code', 0) or 0
                 headers = resp.headers
                 text = await resp.text()
-            # 2026-11-08：安全头检查只对 **2xx** 响应做。
-            # 理由：错误页（404/403/5xx）的安全头缺失是**服务端默认错误模板**的
-            # 特征，不代表应用层缺头 ⇒ 旧行为把 HTTP 404 也当正常页面查，
-            # 报出"缺少安全头"的误报（真实扫描里出现 2 条）。
             try:
                 is_2xx = 200 <= int(status) < 300
             except (TypeError, ValueError):
@@ -290,10 +283,6 @@ class SecurityHeadersEngine(BaseEngine):
             if re.search(pattern, text, re.I):
                 findings.extend(_emit_finding(self.name, {'type': f'响应体包含敏感信息: {label}', 'severity': 'Medium', 'evidence': f'响应体包含 {label}', 'recommendation': '移除响应体中的敏感信息'}))
                 break
-        # 2026-11-04：HTML 注释改成**看内容**。原实现把 `('<!--','HTML 注释')` 当成
-        # 敏感词，只要正文出现 `<!--` 就报 Medium。实测 testasp 首页 8 条注释、altoro
-        # 首页 7 条注释、注释里一个敏感词都没有 ⇒ **2/3 靶场是纯误报**。
-        # 判据改成「注释正文里出现可被利用的信息」才算命中。
         leaked = self._comment_leaks_info(text)
         if leaked:
             findings.extend(_emit_finding(self.name, {'type': '响应体包含敏感信息: HTML 注释', 'severity': 'Medium', 'evidence': f'HTML 注释含可能泄露的信息: {leaked[:80]}', 'recommendation': '移除响应体中的敏感注释'}))
@@ -341,6 +330,10 @@ class HostHeaderEngine(BaseEngine):
     """Host 头注入检测引擎"""
     name = 'host_header'
     description = 'Host 头注入检测引擎'
+    # —— 模式C（2026-11-22 接线 host-header-injection，只背书不替代）——
+    NUCLEI_TEMPLATE_IDS = ('host-header-injection',)
+    NUCLEI_REQUIRED_SLICES = ('http/vulnerabilities/generic',)
+    _TOOL_BACKING_TYPE_REFLECTION = 'Host 头反射'
     MALICIOUS_HOSTS = ['evil.com', 'evil.com:8080', 'localhost', 'localhost:8080', '127.0.0.1', '127.0.0.1:8080', 'attacker.com', 'evil.evil.com', 'host-header-injection.com', 'internal-admin.local', 'admin.internal', '172.16.0.1', '192.168.1.1', '10.0.0.1']
     HOST_INJECTION_INDICATORS = ['evil.com', 'attacker.com', 'host-header-injection.com', 'internal-admin.local', 'admin.internal', 'localhost', '127.0.0.1', '172.16.0.1', '192.168.1.1', '10.0.0.1']
     VIRTUAL_HOSTS = ['admin', 'admin.internal', 'internal', 'internal.local', 'intranet', 'intranet.local', 'dev', 'dev.internal', 'staging', 'staging.internal', 'test', 'test.internal', 'beta', 'beta.internal', 'api', 'api.internal', 'auth', 'auth.internal', 'portal', 'portal.internal', 'dashboard', 'dashboard.internal', 'console', 'console.internal', 'manager', 'manager.internal', 'cms', 'cms.internal', 'wp', 'wp.admin']
@@ -348,12 +341,67 @@ class HostHeaderEngine(BaseEngine):
     async def check(self, url: str, param: str, normal_resp: Tuple[int, str, Dict], parsed_query: str, session, **kwargs) -> Optional[Dict]:
         return None
 
+    @staticmethod
+    def _tool_origin(url: str) -> str:
+        """提取 scheme://netloc（小写），用于同源比对。"""
+        try:
+            from urllib.parse import urlsplit
+            _p = urlsplit(str(url or '').strip())
+            return f'{_p.scheme.lower()}://{_p.netloc.lower()}'
+        except Exception:
+            return ''
+
+    def _apply_tool_backing_host(self, finding: Dict, target: str = '') -> Dict:
+        """给 Host 头反射行补 nuclei 模板出处（模式C：只背书、不替代）。
+
+        2026-11-22 接线 host-header-injection（http/vulnerabilities/generic/，info）：
+        · 模板事实 = GET BaseURL 带 Host: {{randstr}}.tld ⇒ 响应体回显注入主机名且 200；
+        · 引擎事实 = X-Forwarded-Host/Host 伪造头 ⇒ 响应体回显注入主机名；
+        · Host 头这一通道与模板同事实 ⇒ 按同源 scheme://netloc 对齐，范围 same-origin；
+        · 模板档位 info ⇒ 不覆盖引擎档位，仅补出处；重定向劫持/vhost/密码重置线不背书；
+        · 本方法只补出处：不改 severity / type / confidence，不新增条目，零网络请求。
+        """
+        if not isinstance(finding, dict) or not finding:
+            return finding
+        if str(finding.get('type') or '') != self._TOOL_BACKING_TYPE_REFLECTION:
+            return finding
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                target or str(finding.get('url') or ''),
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'Host 头工具背书查询失败: {e}')
+            return finding
+        if not _hits:
+            return finding
+        _engine_origin = self._tool_origin(str(finding.get('url') or ''))
+        for _h in _hits:
+            _tid = str(_h.get('template_id') or '').strip()
+            _hit_origin = self._tool_origin(str(_h.get('url') or '') or str(_h.get('parameter') or ''))
+            if not _tid or not _engine_origin or _hit_origin != _engine_origin:
+                continue
+            finding['judged_by'] = 'tool:nuclei'
+            finding['template_id'] = _tid
+            finding['tool_severity'] = _h.get('severity')
+            finding['tool_endorsement_scope'] = 'same-origin'
+            finding['evidence'] = str(finding.get('evidence') or '') + (
+                f"；工具模板 {_tid} 独立命中同一事实（模板档位 {_h.get('severity')}，"
+                '同一主机 Host 头反射）'
+            )
+            return finding
+        return finding
+
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         findings = []
         logger.info(f'🌐 开始 Host 头注入检测: {target}')
         parsed = urlparse(target)
         original_host = parsed.netloc
-        reflection_result = await self._test_host_reflection(target, original_host, session)
+        reflection_result = await self._test_host_reflection(target, original_host, session, deadline=kwargs.get('deadline'))
         if reflection_result:
             findings.extend(_emit_finding(self.name, reflection_result))
         cache_result = await self._test_cache_poisoning(target, original_host, session)
@@ -407,7 +455,7 @@ class HostHeaderEngine(BaseEngine):
             self.log_debug(f'Host 头测试失败 {malicious_host}: {e}')
         return None
 
-    async def _test_host_reflection(self, target: str, original_host: str, session) -> Optional[Dict]:
+    async def _test_host_reflection(self, target: str, original_host: str, session, deadline=None) -> Optional[Dict]:
         test_host = 'reflection-test-123456.com'
         probes = (({'X-Forwarded-Host': test_host}, 'X-Forwarded-Host', '不要信任 X-Forwarded-Host 等客户端可伪造的头并将其反射到响应中'), ({'Host': test_host}, 'Host', '不要将 Host 头值反射到响应中'))
         for probe_headers, label, recommendation in probes:
@@ -423,7 +471,7 @@ class HostHeaderEngine(BaseEngine):
                     self.log_debug(f'{label} 探针命中上游/CDN 错误页（status={status}），不作为应用层回显证据')
                     continue
                 if self._is_host_reflected(text, test_host):
-                    return {'url': target, 'type': 'Host 头反射', 'severity': 'High', 'evidence': f'{label} 头值 "{test_host}" 在响应中反射', 'recommendation': recommendation}
+                    return self._apply_tool_backing_host({'url': target, 'type': 'Host 头反射', 'severity': 'High', 'evidence': f'{label} 头值 "{test_host}" 在响应中反射', 'recommendation': recommendation}, target=target)
             except Exception:
                 logger.debug('suppressed exception (engine audit)')
         return None
@@ -602,6 +650,20 @@ class OpenRedirectEngine(BaseEngine):
     META_REFRESH_PATTERN = '<meta\\s+http-equiv=["\\\']refresh["\\\']\\s+content=["\\\'][^"\\\']*url=([^"\\\']+)["\\\']'
     JS_REDIRECT_PATTERNS = ['window\\.location\\s*=\\s*["\\\']([^"\\\']+)["\\\']', 'window\\.location\\.href\\s*=\\s*["\\\']([^"\\\']+)["\\\']', 'window\\.location\\.replace\\s*\\(\\s*["\\\']([^"\\\']+)["\\\']\\s*\\)', 'window\\.location\\.assign\\s*\\(\\s*["\\\']([^"\\\']+)["\\\']\\s*\\)', 'document\\.location\\s*=\\s*["\\\']([^"\\\']+)["\\\']', 'document\\.location\\.href\\s*=\\s*["\\\']([^"\\\']+)["\\\']', 'location\\.href\\s*=\\s*["\\\']([^"\\\']+)["\\\']', 'location\\.replace\\s*\\(\\s*["\\\']([^"\\\']+)["\\\']\\s*\\)', 'location\\.assign\\s*\\(\\s*["\\\']([^"\\\']+)["\\\']\\s*\\)']
 
+    # 2026-11-22 模式C 接线（nuclei open-redirect-generic）：
+    #   模板 http/vulnerabilities/generic/open-redirect-generic.yaml（severity=medium）
+    #   事实 = 「根路径族 GET /<payload> ⇒ 3xx 且 Location 含 oast.me」；
+    #   引擎事实 = 「recon 端点 + 真实参数 ⇒ Location 含外部域名」。
+    #   两者 payload 域不同（oast.me vs evil.com）⇒ **不能按端点/参数名比对**
+    #   （那会永远 0 背书），只能按「同一主机 + 同一通道（Location 头）」对齐。
+    #   切片取 medium 定向线的目录串（phases_recon.py 的 _med_slices）。
+    NUCLEI_TEMPLATE_IDS = ('open-redirect-generic',)
+    NUCLEI_REQUIRED_SLICES = ('http/vulnerabilities',)
+    _TOOL_BACKING_TYPE_PREFIX = '开放重定向'
+    #: 非 Location 通道（Meta / JS / JSON 回显）与「疑似」档（Low）都不背书：
+    #: 模板只测 Location 头这一条通道，且模板档位 medium 不能覆盖引擎档位。
+    _TOOL_BACKING_EXCLUDED_PAYLOAD_TOKENS = ('javascript:', 'data:', 'localhost', '127.0.0.1', '0.0.0.0')
+
     async def check(self, url: str, param: str, normal_resp: Tuple[int, str, Dict], parsed_query: str, session, **kwargs) -> Optional[Dict]:
         if isinstance(normal_resp, tuple):
             _normal_status, _normal_text = (normal_resp[0], normal_resp[1])
@@ -616,6 +678,10 @@ class OpenRedirectEngine(BaseEngine):
         if is_static:
             payloads = payloads[:10]
         for payload, desc in payloads:
+            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
+            _deadline = kwargs.get('deadline')
+            if _deadline is not None and time.monotonic() >= float(_deadline):
+                break
             if compliant:
                 await asyncio.sleep(0.3)
             attack_url = self._build_redirect_url(url, param, payload, parsed_query)
@@ -632,7 +698,8 @@ class OpenRedirectEngine(BaseEngine):
                 location = headers.get('Location', '')
                 if location:
                     if self._is_malicious_redirect(location, payload):
-                        return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向({desc})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'Location 头包含恶意地址: {location}', 'status_code': status, 'location': location, 'recommendation': '校验重定向地址白名单'}
+                        _hit = {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向({desc})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'Location 头包含恶意地址: {location}', 'status_code': status, 'location': location, 'recommendation': '校验重定向地址白名单'}
+                        return self._apply_tool_backing_redirect(_hit, target=str(kwargs.get('target') or url))
                 meta_url = self._extract_meta_redirect(text)
                 if meta_url and self._is_malicious_redirect(meta_url, payload):
                     return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向-Meta({desc})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'Meta 重定向指向恶意地址: {meta_url}', 'meta_url': meta_url, 'recommendation': '校验重定向地址白名单'}
@@ -649,10 +716,6 @@ class OpenRedirectEngine(BaseEngine):
         return None
 
     _REDIRECT_PARAM_SET = frozenset(p.lower() for p in priority_params)
-    # 2026-11-04：语义太弱的词只做**整名**匹配。`page` / `view` / `target` / `link` /
-    # `href` / `to` 既是跳转目标，也是极常见的修饰语（`pageSize`、`pageCount`、
-    # `view_count`、`target_id`、`linkage`、`tooltip`）⇒ 让它们参与子词匹配必然误报。
-    # `?page=` / `?target=` 这种整名形态仍然命中。
     _WEAK_REDIRECT_WORDS = frozenset({
         'to', 'page', 'view', 'target', 'link', 'href',
         'dest', 'destination', 'referer', 'referrer',
@@ -677,10 +740,6 @@ class OpenRedirectEngine(BaseEngine):
         if param_lower in self._REDIRECT_PARAM_SET:
             return True
         # camelCase / PascalCase：`redirectTo` / `returnUrl` / `nextPage`
-        # 在 Java/Spring、ASP.NET、前端路由里都极常见，按非字母数字切词后是
-        # 一个整词 `redirectto`，落不进集合。按大小写边界再切一次。
-        # 代价：`pageSize` -> `page` + `Size`，`page` 在表里 ⇒ 命中。属于与
-        # `target_id` / `view_count` 同类的有界残余（整词 + 修饰语），不是缺陷。
         _camel = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', ' ', str(param or '').strip())
         for token in self._PARAM_SPLIT_RE.split(_camel.lower()):
             if not token or token in self._WEAK_REDIRECT_WORDS:
@@ -798,9 +857,12 @@ class OpenRedirectEngine(BaseEngine):
     GLOBAL_REDIRECT_PARAMS = ['redirect', 'return', 'next', 'url', 'to', 'goto', 'redir', 'redirect_uri', 'redirect_url', 'return_to', 'callback', 'continue', 'forward', 'target', 'dest', 'link', 'ref']
     GLOBAL_REDIRECT_PROBES = ['//evil.com', 'https://evil.com', 'http://evil.com']
 
-    async def _quick_redirect_test(self, url: str, param: str, session) -> Optional[Dict]:
+    async def _quick_redirect_test(self, url: str, param: str, session, deadline=None) -> Optional[Dict]:
         """单 (端点,参数) 快速探测：发少量高信噪比 payload，命中即返回。"""
         for payload in self.GLOBAL_REDIRECT_PROBES:
+            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
+            if deadline is not None and time.monotonic() >= float(deadline):
+                return None
             attack_url = self._build_redirect_url(url, param, payload, '')
             try:
                 resp = await async_get(attack_url, session=session, timeout=settings.timeout, allow_redirects=False)
@@ -814,6 +876,78 @@ class OpenRedirectEngine(BaseEngine):
             except Exception:
                 continue
         return None
+
+    @staticmethod
+    def _tool_origin(url: str) -> str:
+        """取主机标识（netloc），用于「同一主机」判定。
+
+        只比主机（host[:port]），**不比 scheme**：nuclei 报的 host 可能是 https，
+        引擎侧端点可能是 http，两边同机不同 scheme 不该判成不同主机。
+        """
+        try:
+            from urllib.parse import urlparse
+            _p = urlparse(str(url or '').strip())
+            _netloc = (_p.netloc or '').strip().lower()
+            if not _netloc and '://' not in str(url or ''):
+                _netloc = str(url or '').strip().lower().split('/')[0]
+            return _netloc
+        except Exception:
+            return ''
+
+    def _apply_tool_backing_redirect(self, finding: Dict, target: str = '') -> Dict:
+        """给「开放重定向」Location 通道行补 nuclei 模板出处（模式C：只背书、不替代）。
+
+        2026-11-22 接线 open-redirect-generic（http/vulnerabilities/generic/，medium）：
+        · 模板事实 = 根路径族 GET /<payload> ⇒ 3xx 且 Location 含 oast.me；
+        · 引擎事实 = recon 端点 + 真实参数 ⇒ Location 含外部域名；
+        · 两者 payload 域不同 ⇒ **不能按端点/参数名比对**（那会永远 0 背书），
+        只能按「同一主机 + 同一通道（Location 头）」对齐；
+        · 模板只测 Location 头这一条通道 ⇒ Meta / JS / JSON 回显三通道不背书；
+        · 模板档位 medium ⇒ 不能覆盖引擎档位（Low「疑似」行不背书）；
+        · 本方法**只补出处**：不改 severity / type / confidence，不新增条目，零网络请求。
+        """
+        if not isinstance(finding, dict) or not finding:
+            return finding
+        _ftype = str(finding.get('type') or '')
+        if not _ftype.startswith(self._TOOL_BACKING_TYPE_PREFIX):
+            return finding
+        if 'Meta' in _ftype or '-JS' in _ftype or 'JSON' in _ftype or '疑似' in _ftype:
+            return finding
+        if str(finding.get('severity') or '').strip().lower() != 'medium':
+            return finding
+        _payload = str(finding.get('payload') or '').lower()
+        if any(tok in _payload for tok in self._TOOL_BACKING_EXCLUDED_PAYLOAD_TOKENS):
+            return finding
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                target or str(finding.get('url') or ''),
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'开放重定向工具背书查询失败: {e}')
+            return finding
+        if not _hits:
+            return finding
+        _engine_origin = self._tool_origin(str(finding.get('url') or ''))
+        for _h in _hits:
+            _tid = str(_h.get('template_id') or '').strip()
+            _hit_origin = self._tool_origin(str(_h.get('url') or '') or str(_h.get('parameter') or ''))
+            if not _tid or not _engine_origin or _hit_origin != _engine_origin:
+                continue
+            finding['judged_by'] = 'tool:nuclei'
+            finding['template_id'] = _tid
+            finding['tool_severity'] = _h.get('severity')
+            finding['tool_endorsement_scope'] = 'same-origin'
+            finding['evidence'] = str(finding.get('evidence') or '') + (
+                f"；工具模板 {_tid} 独立命中同一事实（模板档位 {_h.get('severity')}，"
+                '同一主机同一通道（Location 头））'
+            )
+            return finding
+        return finding
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         """目标级扫描：对 recon 发现的每个端点，用常见重定向参数名探测开放重定向。
@@ -829,13 +963,14 @@ class OpenRedirectEngine(BaseEngine):
                 continue
             for param in self.GLOBAL_REDIRECT_PARAMS:
                 try:
-                    r = await asyncio.wait_for(self._quick_redirect_test(ep, param, session), timeout=30)
+                    r = await asyncio.wait_for(self._quick_redirect_test(ep, param, session, deadline=kwargs.get('deadline')), timeout=30)
                 except Exception:
                     r = None
                 if r:
                     key = (r.get('url', '').split('?')[0], r.get('parameter'))
                     if key not in seen:
                         seen.add(key)
+                        r = self._apply_tool_backing_redirect(r, target=str(target or ''))
                         findings.extend(_emit_finding(self.name, r))
                     break
         self.log_info(f'OpenRedirectEngine(全局): {len(findings)} findings / {len(endpoints)} endpoints')
@@ -949,6 +1084,10 @@ class CachePoisonEngine(BaseEngine):
     """缓存投毒/缓存欺骗检测引擎 - 增强版"""
     name = 'cache_poison'
     description = '缓存投毒与缓存欺骗检测引擎'
+    # —— 模式C（2026-11-22 接线 cache-poisoning，只背书不替代）——
+    NUCLEI_TEMPLATE_IDS = ('cache-poisoning',)
+    NUCLEI_REQUIRED_SLICES = ('http/vulnerabilities/generic',)
+    _TOOL_BACKING_TYPE_PREFIX = '缓存投毒-头反射'
     TEST_HEADERS = [('X-Forwarded-Host', 'evil-cache-test.com'), ('X-Forwarded-For', '203.0.113.77'), ('X-Original-URL', '/admin'), ('X-Rewrite-URL', '/admin'), ('X-HTTP-Method-Override', 'PURGE'), ('X-Forwarded-Scheme', 'cacheprobe'), ('X-Real-IP', '203.0.113.77'), ('X-Host', 'evil-cache-test.com'), ('X-Cache-Key', 'evil-cache-test.com'), ('X-Originating-IP', '203.0.113.77'), ('X-Client-IP', '203.0.113.77'), ('X-Forwarded-Host', 'evil.com'), ('X-Forwarded-Proto', 'cacheprobe')]
     EXTRA_POISON_HEADERS = [('X-Cache-Key', 'polluted'), ('X-Cache-Tag', 'polluted'), ('X-Cache-Group', 'polluted'), ('X-Varnish', 'polluted'), ('X-Squid', 'polluted'), ('X-Proxy-Cache', 'polluted')]
     CACHE_HEADERS = ['Cache-Control', 'Pragma', 'Expires', 'Vary', 'Age']
@@ -956,6 +1095,62 @@ class CachePoisonEngine(BaseEngine):
 
     async def check(self, url: str, param: str, normal_resp: Tuple[int, str, Dict], parsed_query: str, session, **kwargs) -> Optional[Dict]:
         return None
+
+    @staticmethod
+    def _tool_origin(url: str) -> str:
+        """提取 scheme://netloc（小写），用于同源比对。"""
+        try:
+            from urllib.parse import urlsplit
+            _p = urlsplit(str(url or '').strip())
+            return f'{_p.scheme.lower()}://{_p.netloc.lower()}'
+        except Exception:
+            return ''
+
+    def _apply_tool_backing_cache(self, finding: Dict, target: str = '') -> Dict:
+        """给 缓存投毒-头反射 行补 nuclei 模板出处（模式C：只背书、不替代）。
+
+        2026-11-22 接线 cache-poisoning（http/vulnerabilities/generic/，low）：
+        · 模板事实 = 两阶段回放：带注入头（X-Forwarded-Host 等）请求后，第二次无注入头
+          请求的响应仍含注入值 ⇒ 头反射进入缓存响应；
+        · 引擎事实 = 同一两阶段回放 ⇒ 第二阶段响应反射注入值 ⇒ 与模板同一事实；
+        · 按同源 scheme://netloc 对齐，范围 same-origin；
+        · 模板档位 low ⇒ 不覆盖引擎档位，仅补出处；响应差异(Info)/缓存欺骗/键污染行不背书；
+        · 本方法只补出处：不改 severity / type / confidence，不新增条目，零网络请求。
+        """
+        if not isinstance(finding, dict) or not finding:
+            return finding
+        if not str(finding.get('type') or '').startswith(self._TOOL_BACKING_TYPE_PREFIX):
+            return finding
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                target or str(finding.get('url') or ''),
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'缓存投毒工具背书查询失败: {e}')
+            return finding
+        if not _hits:
+            return finding
+        _engine_origin = self._tool_origin(str(finding.get('url') or ''))
+        for _h in _hits:
+            _tid = str(_h.get('template_id') or '').strip()
+            _hit_origin = self._tool_origin(str(_h.get('url') or '') or str(_h.get('parameter') or ''))
+            if not _tid or not _engine_origin or _hit_origin != _engine_origin:
+                continue
+            finding['judged_by'] = 'tool:nuclei'
+            finding['template_id'] = _tid
+            finding['tool_severity'] = _h.get('severity')
+            finding['tool_endorsement_scope'] = 'same-origin'
+            finding['evidence'] = str(finding.get('evidence') or '') + (
+                f"；工具模板 {_tid} 独立命中同一事实（模板档位 {_h.get('severity')}，"
+                '同一主机缓存头反射）'
+            )
+            return finding
+        return finding
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         findings = []
@@ -1053,11 +1248,7 @@ class CachePoisonEngine(BaseEngine):
                 status1 = resp1.status
                 text1 = await resp1.text()
                 resp_headers1 = dict(resp1.headers)
-            # 2026-11-09 口径统一：原先此处是自写子串判据
-            # （'no-store' not in ... and 'private' not in ...），漏 must-revalidate /
-            # no-cache，且把 max-age=0 判成可缓存 —— 与 is_shared_cacheable 语义分叉。
-            # test_shared_cacheable_single_entry_point 的 AST 守卫只查 ast.In，
-            # 本处是 ast.NotIn ⇒ 长期漏网；改调响应级共享判据（内部只委托唯一入口）。
+            # The AST guard for test_shared_cacheable_single_entry_point only checks ast.In
             cacheable1 = response_allows_shared_cache(resp_headers1)
             if not cacheable1:
                 return None
@@ -1069,7 +1260,7 @@ class CachePoisonEngine(BaseEngine):
                 text2 = await resp2.text()
                 resp_headers2 = dict(resp2.headers)
             if header_value in text2 or header_value in str(resp_headers2.values()):
-                return {'type': f'缓存投毒-头反射({header_name})', 'url': url, 'severity': 'High', 'evidence': f'第一阶段带注入头请求后，第二阶段响应仍反射注入值 {header_value}', 'payload': f'{header_name}: {header_value}', 'recommendation': '禁止在响应中反射用户可控的头，或确保缓存键安全'}
+                return self._apply_tool_backing_cache({'type': f'缓存投毒-头反射({header_name})', 'url': url, 'severity': 'High', 'evidence': f'第一阶段带注入头请求后，第二阶段响应仍反射注入值 {header_value}', 'payload': f'{header_name}: {header_value}', 'recommendation': '禁止在响应中反射用户可控的头，或确保缓存键安全'})
             if status1 != normal_status or abs(len(text1) - len(normal_text)) > 100:
                 cacheable = response_allows_shared_cache(resp_headers1)
                 if cacheable:
@@ -1096,9 +1287,6 @@ class CachePoisonEngine(BaseEngine):
                 content_type = resp_headers.get('Content-Type', '')
                 if status == 200 and ('html' in content_type.lower() or 'json' in content_type.lower()):
                     if len(text) > 100 and ('<html' in text.lower() or '{' in text):
-                        # 2026-11-09 护栏①：与基线同形的 catch-all 路由不算缓存欺骗。
-                        # SPA / 通配路由对任意路径（含 /test.css）都返回同一个 index.html，
-                        # 旧判据仅凭 "静态后缀 + html 正文" 即报 High，是恒真放大器。
                         _base = (normal_text or '').strip()
                         _cur = (text or '').strip()
                         if _base and _cur:
@@ -1106,10 +1294,8 @@ class CachePoisonEngine(BaseEngine):
                             if _cur == _base or _ratio < 0.1:
                                 logger.debug(f'静态路径 {test_url} 与基线同形（长度比 {_ratio:.0%}），按 catch-all 跳过')
                                 continue
-                        # 护栏②：响应明确禁止共享缓存时，缓存欺骗前提不成立。
-                        # 复用全仓唯一口径 is_shared_cacheable，不在此重写子串判据
-                        # （test_shared_cacheable_single_entry_point 的 AST 守卫会拦独立 Compare）。
-                        # 无 Cache-Control 头时不做判断：缓存代理默认可能缓存静态后缀路径。
+                        # Barrier ②: When the response explicitly prohibits caching, the premise of cache deception does not hold
+                        # (The AST guard for test_shared_cacheable_single_entry_point will block independent Compare)
                         _cc = str(resp_headers.get('Cache-Control') or '').strip()
                         if _cc and not is_shared_cacheable(_cc):
                             logger.debug(f'静态路径 {test_url} 明确禁止共享缓存，跳过')
@@ -1153,10 +1339,6 @@ class CachePoisonEngine(BaseEngine):
                     findings.extend(_emit_finding(self.name, {'url': test_url, 'type': f'缓存键污染-参数反射({param_name})', 'severity': 'Medium', 'evidence': f'参数 {param_name}={param_value} 被反射到响应中', 'param': param_name, 'value': param_value, 'recommendation': '避免将用户输入作为缓存键的一部分'}))
                 cache_control = resp_headers.get('Cache-Control', '')
                 if is_shared_cacheable(cache_control):
-                    # 2026-11-09 加固：响应头分支原先只判「本次响应头里出现了 evil 值」，
-                    # 无基线对照 ⇒ 任何把上游/入参打进调试头（X-Cache-Debug 之类）的站点
-                    # 都会命中 High。基线响应头里本来就有该值 ⇒ 站点头回显是常态，
-                    # 不构成本次注入被缓存的证据。
                     _hdr_echo_in_baseline = bool(baseline_headers) and param_value in str(baseline_headers.values())
                     _body_proof = param_value in text and param_value not in baseline_text
                     _header_proof = (param_value in str(resp_headers) and 'evil' in param_name and not _hdr_echo_in_baseline)

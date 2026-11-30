@@ -8,13 +8,17 @@
 合规优先：检测到二次验证/验证码挑战时**暂停并等待人工干预**，不做自动破解。
 提供 detect_challenge（挑战识别）与 request_human_intervention（人工接管窗口占位），
 可被 A6.2 auto_login 在提交后调用。
+
+待接线：本模块当前零生产调用（包级 __init__ 已再导出，扫描链路调用点未接）。
+设计消费者=扫描中高危操作确认（检测到挑战 → 暂停 → 人工回填 → 继续），
+接线留待 auth 周；接线前行为由 tests/test_human_in_the_loop.py 锁定防回归。
 """
 import json
 import os
 import time
 from typing import Dict, List, Optional
 
-try:  # 软导入：隔离环境也能独立加载
+try:
     from vulnclaw.core.logger import logger
 except Exception:  # noqa: BLE001
     import logging

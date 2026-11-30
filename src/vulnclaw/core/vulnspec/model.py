@@ -13,18 +13,17 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Tuple
 
 
-# oracle 类型
-DETECT_REGEX = "regex"      # 响应文本命中正则
-DETECT_REFLECT = "reflect"  # payload 被原样反射进响应
-DETECT_TIME = "time"        # 相对基线出现显著延时
-DETECT_DIFF = "diff"        # 与基线响应存在显著差异
-DETECT_HEADER = "header"    # 检查**响应头**（CORS / 安全头缺失 / 重定向头等）
-DETECT_COMPONENT = "component"  # 前端组件版本号 → 与已知脆弱阈值/CVE 对照
-DETECT_IDOR = "idor_multisession"  # 多身份/多会话对比（属主 vs 非属主）→ 对象级越权（IDOR）证实
-DETECT_FLOW = "flow"  # 多请求流程（写→读）→ 存储型 XSS / 二次注入等"有状态"漏洞
-DETECT_DOM = "dom_xss"  # 浏览器执行（渲染页面捕获 dialog）→ DOM 型 XSS
-DETECT_BIZ = "biz_logic"  # 业务不变量断言（非法业务值被接受 / 一次性操作可重复）→ 业务逻辑漏洞
-DETECT_OOB = "oob"  # 带外回连（OOB）：注入回调地址 → 目标侧主动回连 → 证实盲漏洞（盲 SSRF/RCE/XXE）
+DETECT_REGEX = "regex"
+DETECT_REFLECT = "reflect"
+DETECT_TIME = "time"
+DETECT_DIFF = "diff"
+DETECT_HEADER = "header"
+DETECT_COMPONENT = "component"
+DETECT_IDOR = "idor_multisession"
+DETECT_FLOW = "flow"
+DETECT_DOM = "dom_xss"
+DETECT_BIZ = "biz_logic"  # Business invariable assertion (illegal business values accepted / one-time operation can be repeated) → Business logic vulnerability
+DETECT_OOB = "oob"
 
 _DETECT_TYPES = (DETECT_REGEX, DETECT_REFLECT, DETECT_TIME, DETECT_DIFF, DETECT_HEADER,
                  DETECT_COMPONENT, DETECT_IDOR, DETECT_FLOW, DETECT_DOM, DETECT_BIZ, DETECT_OOB)
@@ -80,25 +79,19 @@ def _version_in_range(ver: str, introduced: str, fixed: str, last_affected: str 
 
 
 # ------------------------------------------------------------------
-# 正则编译缓存（DetectRule.compiled 用）
 _MISS = object()
 _RE_CACHE: Dict[str, Any] = {}
 
 # ------------------------------------------------------------------
-# POSIX 字符类翻译（[[:alnum:]] → [A-Za-z0-9]）
 # ------------------------------------------------------------------
-# 为什么必须翻译：外部规则集（gitleaks 等）是 **Go/PCRE 语法**，用 POSIX 字符类；
-# Python 的 `re` **不支持**，会把 `[[:alnum:]]` 当成"含 [ : a l n u m ] 这些字面字符"
-# 的字符类 ⇒ **不报错、不抛异常，但静默失配**（只在 3.12+ 给一条 FutureWarning）。
-# 实测（2026-09-18 外部验收暴露）：secret_leak 声明里 gitleaks 的
-# `pat[[:alnum:]]{14}\.[a-f0-9]{64}` 匹配不到真实 Airtable token。
+# Why translation is necessary: External rule sets (gitleaks, etc.) are in **Go/PCRE syntax** using POSIX character classes;
+# Character class for # ⇒ **No error, no exception, but silent mismatch** (only gives a FutureWarning in 3.12+);
 _POSIX_CLASSES: Dict[str, str] = {
     "alnum": "[A-Za-z0-9]", "alpha": "[A-Za-z]", "digit": "[0-9]",
     "xdigit": "[0-9A-Fa-f]", "space": r"\s", "blank": r"[ \t]",
     "upper": "[A-Z]", "lower": "[a-z]", "word": r"\w", "ascii": r"[\x00-\x7F]",
 }
-# POSIX 类在正则里的实际写法是 **[[:xxx:]]**（外层方括号 + 内层的类），
-# 因此必须连外层一起吃掉，否则会产出 `[[A-Za-z0-9]]` 这种嵌套类（语义又错了）。
+# Must consume the outer layer as well, otherwise it will produce nested class `[[A-Za-z0-9]]` (semantics are wrong again).
 _POSIX_RE = re.compile(r"\[\[:([a-z]+):\]\]")
 
 
@@ -111,10 +104,7 @@ def _translate_posix_classes(pattern: str) -> str:
     )
 
 # ------------------------------------------------------------------
-# 组件漏洞知识库（OSV 影响区间；由 scripts/build_component_kb.py 生成）
 # ------------------------------------------------------------------
-# 为什么需要：手写阈值宽度受限于人力且会过期；KB 让宽度 = 数据覆盖面。
-# 缺失/损坏时一律返回空 → 判据自动降级为内置签名（**绝不会因 KB 出错而误报**）。
 _KB_CACHE: Dict[str, Any] = {"path": "", "data": None}
 
 
@@ -135,21 +125,16 @@ def _load_component_kb(path: str) -> Dict[str, Any]:
 def _kb_lookup(eco: str, pkg: str) -> List[Dict[str, str]]:
     """查 KB：生态 + 包名 → 影响区间列表。"""
     try:
-        from vulnclaw.core.settings import settings  # 延迟导入，避免模型层耦合配置
+        from vulnclaw.core.settings import settings
         path = str(settings.component_kb_path or "")
     except Exception:  # noqa: BLE001
         return []
     kb = _load_component_kb(path)
     return ((kb.get("ecosystems") or {}).get(eco) or {}).get(pkg) or []
 
-# 默认适用的注入位置（与 attack_surface.PointLocation 对齐）
 ALL_LOCATIONS = ("query", "path", "header", "cookie", "body_form", "body_json")
 
 
-#: 严重级排序（小写键）。用途：同一包在 KB 里可能落在多个 GHSA 区间上，
-#  每个公告自带 sev；取**最严重那条**，避免宽区间公告把真 RCE 降级成 Medium
-#  （实测 log4j-core 2.14.1：GHSA-3pxv-7cmr-fjr4 宽区间 Medium 会先命中，
-#   把 CVE-2021-44228 的 Critical 盖掉）。与 runner._SEV_ORDER 同口径。
 _SEV_ORDER = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
 
@@ -159,16 +144,12 @@ class DetectRule:
 
     type: str
     patterns: Tuple[str, ...] = ()
-    negative: bool = False      # True：命中 patterns 表示**安全**（如"无权限"页）
-    threshold: float = 0.0      # time: 秒；diff: 差异比
-    header_name: str = ""       # header 型：要检查的响应头（空=检查全部头）
-    header_absent: bool = False # header 型：True 表示该头**缺失**即命中（如安全头缺失）
-    # 上下文约束：非空则要求响应 Content-Type 包含该串才判定。
-    # 例：XSS 只在 HTML 响应中有意义——JSON 里回显 <script> 并不会执行，
-    #     不加此约束会对"原样回显输入的搜索框/echo 接口"大量误报。
+    negative: bool = False
+    threshold: float = 0.0
+    header_name: str = ""
+    header_absent: bool = False
     require_content_type: str = ""
     extra: Dict[str, Any] = field(default_factory=dict)
-    # component 型：已知脆弱组件签名库（版本号 → 脆弱阈值 → CVE 对照）
     signatures: Tuple[Dict[str, Any], ...] = ()
 
     def compiled(self) -> List[re.Pattern]:
@@ -215,35 +196,23 @@ class DetectRule:
                 rx = re.compile(pat, re.IGNORECASE)
             except re.error:
                 continue
-            # 2026-10-17（Go 依赖表）：search -> finditer。
-            # 旧实现只取**第一个**匹配，Go buildinfo 的模块表是多行 dep<TAB>...
-            # 记录，只查第一条等于把其余依赖当不存在（静默漏报）。
-            # finditer 遍历全部匹配；手写阈值/单值签名（HTML 里唯一出现）语义不变，
-            # 因为它们本来就只有一处命中，遍历结果与 search 相同。
+            # 2026-10-17 (Go Dependency Table): search -> finditer.
+            # Record, only checking the first match treats the rest as non-existent (silent false reporting).
             for m in rx.finditer(low):
-                # KB（OSV 影响区间）型：取"包名 + 版本"两个捕获组 -> 查表。
-                # 与手写阈值的区别：宽度 = KB 覆盖的包数量，且可随数据重生成而保鲜。
                 kb_eco = str(sig.get("kb") or "")
                 if kb_eco:
                     pg = int(sig.get("kb_pkg_group") or 0)
                     vg = int(sig.get("kb_ver_group") or 0)
                     gg = int(sig.get("kb_groupid_group") or 0)
-                    # 注意：m.groups() 是**元组**（不是数量），别拿它和整数比较
+                    # Note: m.groups() is a **tuple** (not a count), do not compare it with integers
                     if len(m.groups()) < max(pg, vg, gg or 0):
                         continue
                     pkg, ver = m.group(pg), m.group(vg)
                     gid = m.group(gg) if gg else ""
-                    # Maven 在 OSV 里的包名是 groupId:artifactId；
-                    # 只取 artifactId 会查不到（实测：jackson-databind 必须带 groupId）。
-                    # 因此两个候选名都试：先精确带 groupId，再退化为裸 artifactId。
+                    # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
                     names = [f"{gid}:{pkg}", pkg] if gid else [pkg]
                     for nm in names:
-                        # 命中的公告可能有多条（同一包在一个版本上通常落在多个 GHSA
-                        # 区间里）。旧实现取**第一条**命中的 advisory，实测 log4j-core
-                        # 2.14.1 先被 GHSA-3pxv-7cmr-fjr4 的宽区间（2.0-alpha1~2.25.4，
-                        # sev=Medium）接住，于是把 CVE-2021-44228 这条真正的 Critical
-                        # JNDI RCE 报成 Medium —— 这正是本次 severity 改造要消灭的欠判。
-                        # 现在扫完全部命中，按 sev 取最严重者（同级保留先出现的）。
+                        # Now scan all hits, take the most severe one by sev (retain the first if at the same level).
                         hit_adv = None
                         _best_rank = -1
                         for adv in _kb_lookup(kb_eco, nm):
@@ -265,17 +234,13 @@ class DetectRule:
                                 lib, aid,
                                 f"{lib} {ver} 落在 KB 影响区间 [ {intro or '0'} , {fixed or '未修复'} )"
                                 + (f" [{aid}]" if aid else ""),
-                                # 公告自身的严重度优先（KB 里有数据就该用）：
-                                # 签名级 severity 一条覆盖整个生态，只能给一个统一的数字，
-                                # 而同一份 Maven 清单里 jackson-databind 是 CRITICAL、
-                                # 另一个包可能只是 MODERATE。两者都没有才留空串回落声明级。
                                 adv_sev or str(sig.get("severity") or "")))
                             break
                     continue
                 ver = m.group(1) if m.groups() else ""
                 below = str(sig.get("vulnerable_below") or "")
                 if below and ver and not _version_lt(ver, below):
-                    continue  # 版本 >= 阈值视为已修复，不报
+                    continue
                 lib = str(sig.get("lib") or "component")
                 cve = str(sig.get("cve") or "")
                 snippet = low[max(0, m.start() - 20): m.end() + 20].replace("\n", " ")
@@ -297,7 +262,7 @@ class VulnSpec:
     payloads: Tuple[str, ...]
     detect: DetectRule
     locations: Tuple[str, ...] = ALL_LOCATIONS
-    param_hints: Tuple[str, ...] = ()   # 为空表示不限参数名
+    param_hints: Tuple[str, ...] = ()
     severity: str = "medium"
     cvss: float = 5.0
     confidence: str = "medium"
@@ -305,7 +270,6 @@ class VulnSpec:
     recommendation: str = ""
     max_payloads: int = 5
     enabled: bool = True
-    # 发送请求时附加的请求头（如 CORS 探测需要带 Origin）
     request_headers: Tuple[Tuple[str, str], ...] = ()
 
     def applies_to(self, location: str, param_name: str) -> bool:

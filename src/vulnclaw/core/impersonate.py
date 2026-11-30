@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 try:
     from curl_cffi.requests import AsyncSession
     CURL_CFFI_AVAILABLE = True
-except Exception:  # noqa: BLE001 - 可选依赖缺失视为不可用
+except Exception:  # noqa: BLE001 - Optional dependencies missing considered unusable
     AsyncSession = None  # type: ignore
     CURL_CFFI_AVAILABLE = False
 
@@ -237,14 +237,6 @@ async def impersonate_request(
     sess, pool = await _pick_session()
     if sess is None:
         return None
-    # ===== 出站安全闸门（2026-10-05 补）：本通道原先**零接线** =====
-    # `scanner.safe_request` 的通道排序是 impersonate > http2 > aiohttp，而
-    # HTTP_IMPERSONATE 默认 True + curl_cffi 已安装 ⇒ **非本地目标的全部引擎流量都从本通道出网**。
-    # 但 ALLOWED_SCOPE / EGRESS_ALLOWLIST / SSRF_GUARD 三道门只接在另两条备选通道上
-    # （utils._http_request、http_client._http2_request）⇒ 实测：同一越界 URL
-    # `url_in_scope()` 判 False，`utils.async_get` 抛 ScopeGuardError，而本通道照样发请求并返 200。
-    # 口径与既有两条通道对齐：scope 抛 ScopeGuardError（与 aiohttp 主链路一致，调用方已能处理）；
-    # egress/ssrf 记 warning 并返回 None（与 httpx 通道一致）。闸门不可用 ⇒ fail-closed。
     try:
         from vulnclaw.core.http_client import (
             BudgetExceededError, EgressBlockError, KillSwitchError, ScopeGuardError,
@@ -253,12 +245,8 @@ async def impersonate_request(
         )
         from vulnclaw.core.settings import settings as _settings
 
-        # 执行控制平面两道闸（2026-10-16 补）：本通道此前只接了 egress/ssrf，而
-        # `scanner.safe_request` 的通道排序是 impersonate > http2 > aiohttp
-        # ⇒ 急停与请求预算在这条**实际承载全部非本地引擎流量**的通道上等于不存在。
-        # 顺序与 httpx 出站收口（http_client.py:638-641）**同序**：
+        # Order is the same as httpx outflow closure (http_client.py:638-641): same order
         #   kill -> scope -> egress/ssrf -> budget。
-        # 判定/缓存/落账**全部复用** http_client 的唯一实现，绝不新建第二套。
         check_kill_switch(url)
         if _settings.allowed_scope and not url_in_scope(url):
             raise ScopeGuardError(
@@ -266,13 +254,10 @@ async def impersonate_request(
             )
         check_egress(url)
         check_ssrf(url)
-        # 预算与 aiohttp / httpx 两条通道**共用同一计数器**：
         # check_request_budget -> core.utils.http_budget_exhausted / _count_http_request
-        # （模块级 _HTTP_REQ_COUNT），全平台只有一份预算状态。
         check_request_budget(url)
     except KillSwitchError as _exc:
-        # 与 httpx 路径（http_client.py:645-649）同款：急停单独留痕，
-        # 操作员必须能在日志里一眼看出"是我按的急停"，而不是"目标把我拦了"。
+        # Operators must be able to see 'I pressed the emergency stop' in the logs, not 'The target stopped me'.
         logger.warning("🛑 操作员急停生效，请求已中止（未发出）: %s — %s", url, _exc)
         return None
     except BudgetExceededError as _exc:

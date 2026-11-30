@@ -49,9 +49,6 @@ class AdaptiveConcurrency:
             f"📊 AdaptiveConcurrency 初始化: initial={initial} range=[{min_val}, {max_val}]"
         )
 
-    # 起步值动态化（H.3）：对"已知不会限流"的目标（本机回环/私网/本地靶场），
-    # 从 3 爬到可用并发要浪费好几轮试探；这类目标允许更高的起步值。
-    # 外部目标不受影响（反扫描敏感，起步值保持 settings 默认的保守值）。
     _LOCAL_HOST_MARKERS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 
     @classmethod
@@ -112,14 +109,12 @@ class AdaptiveConcurrency:
             try:
                 resp = await async_get(target, timeout=10)
                 elapsed = time.time() - start
-                # 判断是否错误（4xx/5xx 或异常）
                 status = resp.get("status", 200) if isinstance(resp, dict) else 200
                 is_error = status >= 400
                 return {"rt": elapsed, "error": is_error}
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process
                 return {"rt": 10.0, "error": True}
 
-        # 并发发送探测请求
         tasks = [asyncio.create_task(_single_probe()) for _ in range(probe_count)]
         results = await asyncio.gather(*tasks, return_exceptions=False)
 
@@ -134,8 +129,6 @@ class AdaptiveConcurrency:
         )
 
         async with self._lock:
-            # H.3 起步值动态化：本地/私网目标直接从高起步值开始本轮调整
-            # （外部目标保持跨 probe 持久化的旧值，行为不变）。
             self._current = self._boost_initial_for(target)
             if error_rate >= 0.5:
                 self._current = self.min_val
@@ -170,7 +163,6 @@ class AdaptiveConcurrency:
         return self._current
 
 
-# --- 全局单例 ---
 _instance: Optional[AdaptiveConcurrency] = None
 
 
@@ -178,8 +170,6 @@ def get_adaptive_concurrency() -> AdaptiveConcurrency:
     """获取全局 AdaptiveConcurrency 单例。"""
     global _instance
     if _instance is None:
-        # 修复：原来用 getattr(settings, "ADAPTIVE_CONCURRENCY_INITIAL", 3)——
-        # pydantic 字段名是小写，大写属性不存在 → 环境变量配置被静默无视、永远回退 3。
         _instance = AdaptiveConcurrency(
             initial=settings.adaptive_concurrency_initial,
             min_val=settings.adaptive_concurrency_min,

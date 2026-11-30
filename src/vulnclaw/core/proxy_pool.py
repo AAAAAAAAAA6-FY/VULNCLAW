@@ -21,10 +21,10 @@ from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 
 PROBE_URL = "http://httpbin.org/ip"
-BAN_THRESHOLD = 3       # 连续失败次数 → 临时封禁
-BAN_SECONDS = 300       # 封禁时长：5 分钟
-LOW_SUCCESS_RATE = 0.5  # 累计成功率下限 → 永久下线
-PROBE_TIMEOUT = 10      # 单代理探测超时（秒）
+BAN_THRESHOLD = 3       # Failure count → Temporarily ban
+BAN_SECONDS = 300       # Ban duration: 5 minutes
+LOW_SUCCESS_RATE = 0.5
+PROBE_TIMEOUT = 10      # Timeout for single proxy probe (seconds)
 
 
 class ProxyPool:
@@ -78,7 +78,7 @@ class ProxyPool:
             status = resp[0] if resp and len(resp) > 0 else None
             text = resp[1] if resp and len(resp) > 1 else ""
             ok = status is not None and 200 <= status < 400 and "origin" in (text or "")
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
             ok = False
 
         st["total"] += 1
@@ -88,10 +88,9 @@ class ProxyPool:
         else:
             st["fail_streak"] += 1
 
-        # 连续失败 3 次 → 临时封禁 5 分钟
+        # Ban for 5 minutes after 3 consecutive failures
         if st["fail_streak"] >= BAN_THRESHOLD:
             st["banned_until"] = time.time() + BAN_SECONDS
-        # 累计成功率 < 50% → 本次扫描永久下线
         if st["total"] >= 2 and st["success"] / st["total"] < LOW_SUCCESS_RATE:
             st["dead"] = True
 
@@ -162,7 +161,7 @@ async def init_proxy_pool() -> ProxyPool:
         await asyncio.wait_for(pool.health_check(), timeout=20)
     except asyncio.TimeoutError:
         logger.warning("⏰ [ProxyPool] 健康检查超时（20s），保留未检查代理")
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
         logger.warning(f"⚠️ [ProxyPool] 健康检查异常: {exc}")
     active = pool.active_proxies
     logger.info(
@@ -175,7 +174,7 @@ def get_active_proxy() -> Optional[str]:
     """请求层兜底：settings.proxy 为空时从代理池取最优可用代理。"""
     try:
         return get_proxy_pool().get_next_proxy()
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
         return None
 
 

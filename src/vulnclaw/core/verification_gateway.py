@@ -69,7 +69,7 @@ def normalize_severity(raw: Any) -> str:
         return hit
     try:
         from vulnclaw.core.interop import normalize_severity as _interop_norm
-    except ImportError:  # pragma: no cover - 独立部署退化，保持原行为
+    except ImportError:  # pragma: no cover - Independent deployment degradation, maintain original behavior
         return _SEV_ALIASES.get(s, "info")
     return _interop_norm(raw) or "info"
 
@@ -80,7 +80,6 @@ def _sev_rank(sev: Any) -> int:
 
 
 # ============================================================
-# 归一化：SARIF 2.1 / findings JSON → 规范 finding
 # ============================================================
 def normalize_input(data: Any, source: str = "") -> tuple[list[dict], str]:
     """识别输入格式并归一化。返回 (findings, detected_format)。"""
@@ -137,7 +136,6 @@ def _normalize_plain(items: list[dict], source: str) -> list[dict]:
 
 
 # ============================================================
-# 去重 + 多源佐证
 # ============================================================
 def dedup_and_corroborate(findings: list[dict]) -> list[dict]:
     """(type, url, parameter) 相同的发现合并为一条，记录来源与佐证次数。"""
@@ -165,13 +163,9 @@ def dedup_and_corroborate(findings: list[dict]) -> list[dict]:
 
 
 # ============================================================
-# 证据分诊 + 本地规则 + 可选层
 # ============================================================
 # ============================================================
-# P0-3: finding 证据三分类（RAPTOR 语义，与 confidence 形成二维可信度）
 # ============================================================
-# 证据类型：fact（可验证的具体信号）/ inference（有依据的推断）/
-#           unproven_hypothesis（无证据的假设/推测）
 _EVIDENCE_FACT_MARKERS = (
     "http", "https", "200", "302", "403", "500", "uid=", "root:", "error",
     "syntax", "alert(", "<script", "onerror", "mysql", "postgres", "sqlite",
@@ -192,7 +186,7 @@ def classify_evidence(f: dict) -> str:
         return "unproven_hypothesis"
     low = ev.lower()
     hits = sum(1 for m in _EVIDENCE_FACT_MARKERS if m in low)
-    # 至少两个独立可验证特征才认为构成"实证"，否则仅属推断
+    # At least two independent verifiable features are considered "evidentiary", otherwise it is only an inference.
     if hits >= 2 or any(m in low for m in ("uid=", "root:", "onerror", "dnslog", "callback")):
         return "fact"
     return "inference"
@@ -200,7 +194,6 @@ def classify_evidence(f: dict) -> str:
 
 def static_triage(f: dict) -> dict:
     """证据分诊：无 evidence → 严重级降一档并打标（幻觉抑制语义）。"""
-    # P0-3: 证据三分类（fact/inference/unproven_hypothesis），二维可信度的横轴
     f["evidence_class"] = classify_evidence(f)
     has_ev = bool(str(f.get("evidence", "")).strip())
     f["evidence_present"] = has_ev
@@ -225,7 +218,7 @@ def _rule_verify(f: dict) -> str:
     懒加载 + 失败兜底：任何导入/运行异常都返回 ""（规则层缺席不阻断网关）。
     """
     try:
-        from vulnclaw.ai.v100.phases.phases_verify import _local_rule_verify
+        from vulnclaw.ai.orchestration.phases.phases_verify import _local_rule_verify
 
         return _local_rule_verify(None, f) or ""
     except Exception as exc:  # noqa: BLE001
@@ -251,9 +244,8 @@ async def _llm_prescreen(batch: list[dict]) -> dict[int, dict] | None:
             f"evidence={str(f.get('evidence', ''))[:200]}"
             for i, f in enumerate(batch)
         ]
-        # T12: 收口到注册表（gateway.prescreen），逐字保留、只换引用。
-        # 函数内 import 以避免 core <-> ai 的模块级循环依赖；注册表不可用会走
-        # 外层 except（整层粗筛降级跳过），与原有降级语义一致。
+        # T12: Converge to the registry (gateway.prescreen), retain word-for-word, only replace references.
+        # Imports within the function to avoid module-level cyclic dependencies between core <-> ai; if the registry is unavailable, it will proceed.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -316,10 +308,9 @@ async def multi_agent_verify_batch(batch: list[dict], votes_required: int = 2) -
             for i, f in enumerate(batch)
         ]
         body = "\n".join(lines)
-        # T12: 三个独立视角的定义与单票模板均收口到注册表，逐字保留、只换引用。
-        # 视角差异是"三视角交叉抑制单模型偏好"的基础，故各自单独版本化 + 样例门禁。
-        # 若注册表模块不可用 → 外层 except 使本层返回 None，调用方回退单模型粗筛
-        # （与"全部视角失败即回退"的既有降级语义一致，零回归）。
+        # T12: Three independent perspectives and single ticket template converge to the registry, retain word-for-word, only replace references.
+        # Perspective differences are the basis for "three-perspective cross-inhibition of single model preference", so each has its own versioning + example gate.
+        # (Consistent with the existing downgrade semantics of "all perspectives fail and fallback", zero regression).
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         perspectives = (
@@ -360,8 +351,8 @@ async def multi_agent_verify_batch(batch: list[dict], votes_required: int = 2) -
                             }
                         except (TypeError, ValueError):
                             continue
-                return out  # 解析成功但无标记 = 明确反对票（空 dict）；调用失败才是 None（弃权）
-            except Exception:  # noqa: BLE001 - 单路失败 = 弃权
+                return out  # Successful parsing but no tags = explicit no vote (empty dict); failure to call is None (abstain).
+            except Exception:  # noqa: BLE001 - Noqa: BLE001 - Single path failure = abstain
                 return None
 
         results = await asyncio.gather(*(_one_vote(p) for p in perspectives))
@@ -370,8 +361,6 @@ async def multi_agent_verify_batch(batch: list[dict], votes_required: int = 2) -
             return None
         out: dict[int, dict] = {}
         for i, _f in enumerate(batch):
-            # 每路对该 finding 的表态：有标记=支持误报；无标记=None（反对票）。
-            # 分母含所有成功表态的路（弃权路不计），多数票按此计算。
             votes = [r.get(i) for r in valid]
             false_votes = sum(
                 1 for v in votes
@@ -387,7 +376,6 @@ async def multi_agent_verify_batch(batch: list[dict], votes_required: int = 2) -
 
 
 # ============================================================
-# 执行深度（execution_depth）打标 —— 记录「这条证据是在哪一层跑出来的」
 # ============================================================
 def _depth_from_sandbox(sandbox: Any) -> str:
     """由 SafeExploit.run_in_sandbox 回传的 sandbox 状态字典定档。
@@ -432,7 +420,6 @@ async def _probe_one(f: dict, session) -> dict:
         b_status, b_text, _h = await async_get(
             url, session=session, timeout=15, no_retry=True)
         f["probe_base_status"] = b_status
-        # 基线请求已真实发出并收到响应 ⇒ 证据取得层 = live（对真实目标真跑）
         _mark_execution_depth(f, EXECUTION_DEPTH_LIVE)
         confirmed = False
         if param and payload:
@@ -455,7 +442,6 @@ async def _probe_one(f: dict, session) -> dict:
 
 
 # ============================================================
-# 盲复现验证闸门（Blind Reproduction Gate，L5 级压误报）
 # ============================================================
 """盲复现闸门：验证者不接收发现者的推理与载荷，独立重打目标，打不中不进主台账。
 
@@ -477,10 +463,9 @@ async def _probe_one(f: dict, session) -> dict:
 """
 BLIND_REPRO_VERSION = "1.0.0"
 
-# 盲视图白名单：只有这三项能进入验证器
 _BLIND_VIEW_KEYS = ("url", "parameter", "category")
 
-# 大类 -> SafeExploit 验证器链（按顺序尝试，任一 exploitable 即 confirmed）
+# Class -> SafeExploit validator chain (try in order, any exploitable is confirmed)
 _BLIND_VERIFIER_CHAIN: dict[str, tuple[str, ...]] = {
     "sqli": ("verify_sqli", "verify_sqli_time_based"),
     "cmdi": ("verify_cmdi",),
@@ -491,12 +476,10 @@ _BLIND_VERIFIER_CHAIN: dict[str, tuple[str, ...]] = {
     "idor": ("verify_idor",),
 }
 
-# vuln_category 未覆盖、仅凭原 type 字符串识别的补充路由
 _BLIND_TYPE_EXTRA: tuple[tuple[str, str], ...] = (
     ("idor", "idor"), ("越权", "idor"),
 )
 
-# 沙箱内执行的验证脚本模板：与主流程同一套验证器，只换执行环境（不分叉判定逻辑）
 _BLIND_SANDBOX_SNIPPET = r'''
 import asyncio, json, sys
 sys.path.insert(0, {src!r})
@@ -573,14 +556,13 @@ async def _blind_repro_one(
         f.setdefault("signals", []).append(f"blind_skip:unsupported:{view['category']}")
         return f
 
-    # 权限门：blind_repro 探测级独立权限点（被拒 = inconclusive，不惩罚）
     try:
         from vulnclaw.core.danger_guard import guard
 
         if not guard.require_approval("blind_repro", f"type={f.get('type')} url={view['url']}"):
             f.setdefault("signals", []).append("blind_skip:danger_denied")
             return f
-    except Exception as exc:  # noqa: BLE001 - 门卫异常按 fail-closed 处理：宁可不复现，不可放行
+    except Exception as exc:  # noqa: BLE001 - Guard exception handled as fail-closed: Prefer not to reappear, do not allow passage
         f.setdefault("signals", []).append("blind_skip:danger_unavailable")
         logger.debug(f"[BlindRepro] 权限门卫不可用（按拒绝处理）: {exc}")
         return f
@@ -597,7 +579,6 @@ async def _blind_repro_one(
                 continue
             if isinstance(res, dict) and res.get("exploitable"):
                 f["blind_repro"] = "confirmed"
-                # 验证器真跑出 exploitable ⇒ 按其实际执行层（沙箱隔离/降级/直连）打标
                 _mark_execution_depth(
                     f, res.get("_execution_depth") or EXECUTION_DEPTH_DEFAULT)
                 f["blind_method"] = str(res.get("method") or method)
@@ -623,10 +604,8 @@ async def _run_verifier(method: str, view: dict, session, sandbox: bool) -> dict
     verifier = getattr(SafeExploit, method, None)
     if verifier is None:
         return {"exploitable": False, "reason": f"no_verifier:{method}"}
-    # session 传 None：每次独立会话，不复用主流程连接池/cookie（干净上下文）
     res = await verifier(view["url"], view["parameter"], None)
     if isinstance(res, dict):
-        # 非沙箱分支 = 直接打真实目标 ⇒ 证据取得层 = live
         res.setdefault("_execution_depth", EXECUTION_DEPTH_LIVE)
     return res
 
@@ -693,7 +672,6 @@ async def run_blind_repro_gate(
 
 
 # ============================================================
-# 评分 + SARIF 输出
 # ============================================================
 def score_confidence(f: dict) -> int:
     score = 40
@@ -707,12 +685,11 @@ def score_confidence(f: dict) -> int:
         score -= 15
     if f.get("evidence_missing"):
         score -= 25
-    # 盲复现：独立重打是最强可信信号，确认加分、打不中重扣、不适用不罚
     blind = str(f.get("blind_repro") or "")
     if blind == "confirmed":
         score += 25
         if f.get("blind_method") == "browser_execution":
-            score += 10  # 真实浏览器执行确认（最强实锤）
+            score += 10
     elif blind == "refuted":
         score -= 30
     return max(0, min(100, int(score)))
@@ -742,13 +719,9 @@ def _verification_blocked(f: dict) -> bool:
 
 
 def status_of(f: dict) -> str:
-    # 盲复现打不中 → 不进 verified 台账（降级待复核，不删除：保护凭证链不可变）
     if str(f.get("blind_repro") or "") == "refuted":
         return "needs_review"
-    # 2026-10-05 硬约束（跨口径守卫）：`_verification_blocked` 命中时把 verified
-    # **封顶**为 likely。**只往下压、不往上抬** —— finding 本体与其措辞字段一字不改
-    # （本函数是纯读函数，从不写 f），只是不进"已验证"口径；needs_review / likely /
-    # unverified 三档原有语义完全不变。
+    # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
     _blocked = _verification_blocked(f)
     if f.get("probe_confirmed") or f.get("rule_hit"):
         return "likely" if _blocked else "verified"
@@ -775,9 +748,7 @@ def build_verified_sarif(findings: list[dict], gateway_version: str = GATEWAY_VE
                 "physicalLocation": {"artifactLocation": {"uri": str(f.get("url", ""))}},
             }],
             "properties": {
-                # 见 docs/records/incidents/2026-09-18-duplicate-key-and-all-lint-fixes.md ——
-                #   此处原键名 "verified" 与下方 G 组规范字段重复 ⇒ 一直是后者覆盖前者
-                #   （F601）。派生值改名为 status_verified 予以保留，既有读取方行为不变。
+                # (F601) to `status_verified` to retain, with no change in the behavior of the reading side.
                 "status_verified": f.get("status") == "verified",
                 "status": f.get("status"),
                 "confidence": f.get("confidence"),
@@ -785,21 +756,15 @@ def build_verified_sarif(findings: list[dict], gateway_version: str = GATEWAY_VE
                 "sources": f.get("sources", []),
                 "corroboration": f.get("corroboration", 1),
                 "severity": normalize_severity(f.get("severity")),
-                # 盲复现闸门结论（不参与凭证链哈希：records 只取下方固定字段）
                 "blind_repro": f.get("blind_repro", ""),
                 "blind_method": f.get("blind_method", ""),
                 "blind_evidence": f.get("blind_evidence", ""),
-                # P0-3: 证据三分类（fact/inference/unproven_hypothesis），不参与凭证链哈希
                 "evidence_class": f.get("evidence_class", ""),
-                # G 组: 五档证据规范字段（rule_hit / response_evidence / verified /
-                #       reproduced / oob_success），与主扫描 SARIF 同语义，不参与凭证链哈希
                 "rule_hit": bool(f.get("rule_hit")),
                 "response_evidence": bool(f.get("response_evidence")),
                 "verified": bool(f.get("verified")),
                 "reproduced": bool(f.get("reproduced")),
                 "oob_success": bool(f.get("oob_success")),
-                # 以下四项为凭证链出证字段的**全量原值**——审计反查
-                # （verify_gateway_output）据此重建哈希输入，缺一即链式暴露
                 "parameter": str(f.get("parameter", "")),
                 "payload": str(f.get("payload", "")),
                 "evidence": str(f.get("evidence", "")),
@@ -822,7 +787,6 @@ def build_verified_sarif(findings: list[dict], gateway_version: str = GATEWAY_VE
 
 
 # ============================================================
-# 主入口
 # ============================================================
 async def run_gateway(
     input_path: str,
@@ -864,8 +828,7 @@ async def run_gateway(
             f.setdefault("signals", []).append(f"local_rule:{hit}")
 
     if use_llm:
-        # P3-7：多智能体辩论复核（默认关）。开启且可用时替代单模型粗筛；
-        # 不可用/全失败自动回退 —— 两者输出结构一致，下游零改动。
+        # Unavailable/complete failure automatic fallback——Both outputs have the same structure, no changes downstream.
         verdicts = None
         _debate_on = False
         try:
@@ -890,10 +853,6 @@ async def run_gateway(
                         f.setdefault("signals", []).append("llm_gate_reject")
 
     if probe:
-        # 2026-11-05（Session is closed 翻案）：原代码同步调用 async 的
-        # get_shared_session() 拿到 coroutine（次生 bug），再 finally 一律
-        # close_shared_session()——主扫描同进程时把别人的会话关掉。
-        # mcp_server.py:1335/:2995 已全改租约，这里补齐同一纪律。
         _lease_ctx = None
         try:
             from vulnclaw.core.utils import shared_session_lease
@@ -908,7 +867,7 @@ async def run_gateway(
         if _lease_ctx is not None:
             try:
                 await _lease_ctx.__aexit__(None, None, None)
-            except Exception as exc:  # noqa: BLE001 - 会话清理失败静默降级
+            except Exception as exc:  # noqa: BLE001 - Session cleanup failure silent degradation
                 logger.debug(f"[Gateway] 共享会话关闭失败（忽略）: {exc}")
 
     blind_stats: dict[str, int] = {}
@@ -916,19 +875,17 @@ async def run_gateway(
         try:
             blind_stats = await run_blind_repro_gate(
                 findings, None, sandbox=blind_sandbox, max_targets=blind_max)
-        except Exception as exc:  # noqa: BLE001 - 闸门整体失败不阻断主流程
+        except Exception as exc:  # noqa: BLE001 - Overall gate failure does not block the main process
             logger.warning(f"🛡️ [Gateway] 盲复现闸门异常（跳过该层）: {exc}")
 
     for f in findings:
         f["confidence"] = score_confidence(f)
         f["status"] = status_of(f)
-        # G 组: 五档证据规范字段（rule_hit / response_evidence / verified /
-        # reproduced / oob_success）——与主扫描报告路径（normalize_vulns）同源。
         try:
             from vulnclaw.core.models import apply_evidence_schema
 
             apply_evidence_schema(f)
-        except Exception as exc:  # noqa: BLE001 - 规范层缺席不阻断网关出证
+        except Exception as exc:  # noqa: BLE001 - Absence of the specification layer does not block the gateway certification
             logger.debug(f"[Gateway] 证据规范层不可用（跳过）: {exc}")
 
     out_path = Path(output_path) if output_path else inp.with_name(inp.stem + ".verified.sarif")
@@ -1004,8 +961,7 @@ def verify_gateway_output(
                        .get("artifactLocation", {}).get("uri"),
                 "parameter": props.get("parameter", ""),
                 "payload": props.get("payload", ""),
-                # evidence 必须取 properties 里的**原始全量值**（message 文本带
-                # [status] 前缀且截断，与出证输入不一致会导致哈希不匹配）
+                # The `evidence` must take the **original full value** from properties (message text with
                 "evidence": props.get("evidence", ""),
                 "severity": props.get("severity"),
                 "status": props.get("status"),
@@ -1019,14 +975,11 @@ def verify_gateway_output(
 
 
 __all__ = [
-    # 盲复现闸门
     "BLIND_REPRO_VERSION",
-    # 网关主流程
     "GATEWAY_VERSION",
     "blind_category", "blind_verifier_chain", "blind_view",
     "build_verified_sarif", "dedup_and_corroborate", "normalize_input",
     "normalize_severity", "run_blind_repro_gate", "run_gateway",
     "score_confidence", "static_triage", "status_of", "verify_gateway_output",
-    # 执行深度打标
     "_mark_execution_depth", "_depth_from_sandbox",
 ]

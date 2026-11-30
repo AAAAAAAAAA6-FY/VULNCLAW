@@ -47,7 +47,6 @@ __all__ = [
     "run_upload_probe",
 ]
 
-#: 最常见的 multipart 字段名（绝大多数上传表单用 file / upload / image）。
 PROBE_DEFAULT_FIELD = "file"
 
 
@@ -99,11 +98,10 @@ async def run_upload_probe(
         return out
     try:
         from vulnclaw.core.utils import async_get, async_post
-    except Exception as exc:  # noqa: BLE001 - HTTP 层不可用则不假装上传过
+    except Exception as exc:  # noqa: BLE001 - Do not pretend to have uploaded if HTTP layer is unavailable
         out["reason"] = f"HTTP 层不可用: {exc}"
         return out
 
-    # ---- ① 真实上传 ----
     try:
         form = build_multipart(probe_filename, probe_content, field_name)
         status, text, _hdr = await async_post(
@@ -118,7 +116,6 @@ async def run_upload_probe(
         return out
     out["uploaded"] = True
 
-    # ---- ② 定位产物 ----
     from vulnclaw.core.chain_proof import extract_artifact_url
 
     url = str(artifact_url or "") or extract_artifact_url(
@@ -128,7 +125,6 @@ async def run_upload_probe(
         return out
     out["artifact_url"] = url
 
-    # ---- ③ 取回 ----
     try:
         f_status, f_text, f_hdr = await async_get(
             url, session=session, timeout=timeout, no_retry=True)

@@ -57,38 +57,28 @@ from vulnclaw.config import PROJECT_CACHE_DIR
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 
-# 情报源（KEV / EPSS）
 KEV_URL = (
     "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
 )
-# ⚠️ 2026-10-10 实测：旧域名 epss.cyentia.com 已 **301** 到下方新域名（S3 + CloudFront，
 # ``Location: https://epss.empiricalsecurity.com/epss_scores-current.csv.gz``）。
-# aiohttp 会自动跟随重定向，但 httpx 通道（``_download_bytes``）的 allowed_scope 事件钩子
-# **对重定向落点同样生效** ⇒ 走旧域名时字节通道必抛 ScopeGuardError（实测），EPSS 永远静默降级。
-# 故主用新域名（同时只需在 ALLOWED_SCOPE 里放行这一个 host），旧域名仅作记录。
 EPSS_URL = "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz"
 EPSS_URL_LEGACY = "https://epss.cyentia.com/epss_scores-current.csv.gz"
-# 备用单查（本模块暂不主动调用，留作人工/后续按需单点校验的口径）
 EPSS_API_URL = "https://api.first.org/data/v1/epss?cve={cve}"
 
-# 缓存子目录（必须是子目录，见模块 docstring）
+# Cache subdirectory (must be a subdirectory, see module docstring).
 CACHE_SUBDIR = "intel"
-# 缓存文件名（KEV 存明文 JSON；EPSS 统一存 gzip，体积约 2.7MB）
 KEV_CACHE_NAME = "known_exploited_vulnerabilities.json"
 EPSS_CACHE_NAME = "epss_scores-current.csv.gz"
 
-# gzip 魔数（判定 async_get 的文本通道是否把二进制解坏了）
 _GZIP_MAGIC = b"\x1f\x8b"
-# EPSS 原始字节上限（实测 2.7MB；上限只作"压缩炸弹/异常响应"兜底）
 _MAX_EPSS_BYTES = 32 * 1024 * 1024
 
-# 进程内索引（None = 尚未加载；{} = 已尝试但无数据/失败）
+# In-process index (None = Not yet loaded; {} = Attempted but no data/failure).
 _KEV_MEMO: Optional[Dict[str, dict]] = None
 _EPSS_MEMO: Optional[Dict[str, dict]] = None
 
 
 # ============================================================
-# 缓存路径（测试可 monkeypatch 本模块的 PROJECT_CACHE_DIR）
 # ============================================================
 def _intel_dir() -> str:
     """情报缓存目录：``<PROJECT_CACHE_DIR>/intel``（**子目录**，避免被归档脚本收走）。"""
@@ -135,7 +125,7 @@ def _decompress_text(blob: bytes) -> Optional[str]:
     try:
         return blob.decode("utf-8")
     except UnicodeDecodeError:
-        # 非 UTF-8 文本（理论上不会走到）：保留可读部分而不是整段丢弃
+        # For non-UTF-8 text (theoretically should not reach here): Retain readable parts instead of discarding the entire segment.
         return blob.decode("utf-8", errors="replace")
 
 
@@ -153,7 +143,6 @@ def _read_gzip_text(path: str) -> Optional[str]:
 
 
 # ============================================================
-# 解析（纯函数，便于单测直接喂样例）
 # ============================================================
 def _norm_cve(value: object) -> str:
     """CVE 号归一化：去空白 + 大写（索引键统一形态）。"""
@@ -229,13 +218,12 @@ def _parse_epss_csv(text: str) -> Dict[str, dict]:
             epss = float(str(row.get("epss") or "").strip())
             percentile = float(str(row.get("percentile") or "0").strip() or 0.0)
         except (TypeError, ValueError):
-            continue  # 单行脏数据跳过，不影响其余条目
+            continue
         index[key] = {"epss": epss, "percentile": percentile}
     return index
 
 
 # ============================================================
-# 下载（两条项目既有出口，均 catch-all）
 # ============================================================
 async def _download_text(url: str) -> Optional[str]:
     """项目统一出口 ``async_get`` 包装。
@@ -245,18 +233,18 @@ async def _download_text(url: str) -> Optional[str]:
     （延迟 import：既避免 import 期建会话，也让测试可 monkeypatch
     ``vulnclaw.core.utils.async_get``。）
     """
-    from vulnclaw.core.utils import async_get  # 延迟 import：见 docstring
+    from vulnclaw.core.utils import async_get
 
     try:
         status, text, _ = await async_get(
             url, timeout=settings.intel_timeout, no_retry=True
         )
-    except Exception as exc:  # noqa: BLE001 - T15: 含 ScopeGuardError/网络异常，一律降级
+    except Exception as exc:  # noqa: BLE001 - T15: Include ScopeGuardError/network exceptions, downgrade all cases
         logger.warning(f"🌐 [KEV/EPSS] SKIPPED: 请求异常 {url}: {exc}")
         return None
     if status != 200:
-        # status=0 时 text 是**具体原因**（熔断 / 去重 / 预算 / egress 拦截 / 网络异常），
-        # 不带原因的话日志只有 "HTTP 0"，排查时等于没说（实测踩到）。
+        # When status=0, text is the **specific reason** (circuit breaker / deduplication / budget / egress interception / network exception).
+        # Without a reason, the log only shows "HTTP 0", which is equivalent to no information during troubleshooting (actual experience).
         reason = (text or "").strip().replace("\n", " ")[:200]
         logger.warning(f"🌐 [KEV/EPSS] SKIPPED: {url} 返回 HTTP {status} {reason}")
         return None
@@ -285,12 +273,11 @@ async def _download_bytes(url: str) -> Optional[bytes]:
         if not http2_enabled():
             logger.warning("🌐 [KEV/EPSS] httpx 通道不可用，无法取 EPSS 原始字节（将由调用方统一记 SKIPPED）")
             return None
-        check_egress(url)  # 出站白名单（EGRESS_ALLOWLIST 非空才启用）
-        check_ssrf(url)    # 平台级 SSRF/DNS-rebinding（SSRF_GUARD=1 才启用）
+        check_egress(url)
+        check_ssrf(url)
         client = await get_http2_manager().get_client(url)
-        # ⚠️ 必须显式 follow_redirects：实测 epss.cyentia.com 返回 **301**，而 httpx.AsyncClient
-        # 的默认是"不跟随"（``_http2_request`` 里靠 allow_redirects 参数映射，这里直连 client
-        # 就必须自己传）—— 漏了就是 301 + 空 body ⇒ EPSS 永远静默降级（实测踩到）。
+        # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
+        # Must manually pass it) — Missing it results in 301 + empty body ⇒ EPSS silent downgrade (actual experience).
         resp = await client.get(
             url, follow_redirects=True, headers={"Accept-Encoding": "identity"}
         )
@@ -298,7 +285,7 @@ async def _download_bytes(url: str) -> Optional[bytes]:
             logger.warning(f"🌐 [KEV/EPSS] {url} 原始字节通道返回 HTTP {resp.status_code}")
             return None
         body = resp.content or b""
-    except Exception as exc:  # noqa: BLE001 - T15: 含 ScopeGuardError，一律降级
+    except Exception as exc:  # noqa: BLE001 - T15: Include ScopeGuardError, downgrade all cases
         logger.warning(f"🌐 [KEV/EPSS] 原始字节通道异常 {url}: {exc}")
         return None
     if not body:
@@ -319,18 +306,15 @@ async def _fetch_epss_text() -> Optional[str]:
         return None
     if _looks_like_csv(text):
         return text
-    # 文本通道把 gzip 二进制解坏了（实测常态）⇒ 换原始字节通道
     logger.debug("🌐 [EPSS] 文本通道非 CSV（疑似 gzip 被解码损坏），改走原始字节通道")
     blob = await _download_bytes(EPSS_URL)
     if blob is None:
-        # 单点收口：字节通道自身只打细节 warning，这里给出**唯一一条**决定性 SKIPPED
         logger.warning("🌐 [KEV/EPSS] SKIPPED: EPSS 原始字节通道取数失败，本次跳过")
         return None
     return _decompress_text(blob)
 
 
 # ============================================================
-# 对外 API
 # ============================================================
 async def fetch_kev(force: bool = False) -> Dict[str, dict]:
     """拉取（或读缓存）CISA KEV 目录，返回 ``{CVE 号: KEV 条目}``。

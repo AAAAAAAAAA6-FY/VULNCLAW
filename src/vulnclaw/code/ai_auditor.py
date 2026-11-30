@@ -58,7 +58,6 @@ class AIAuditor:
         filtered: List[Dict] = []
         diffs: List[Dict] = []
 
-        # 分批审计
         for i in range(0, len(findings), self.batch_size):
             batch = findings[i : i + self.batch_size]
             batch_filtered, batch_diffs = await self._audit_batch(batch, source_code_map)
@@ -79,10 +78,9 @@ class AIAuditor:
         self, batch: List[Dict], source_code_map: Optional[Dict[str, str]]
     ) -> Tuple[List[Dict], List[Dict]]:
         """审计一批发现。"""
-        # 构建 LLM prompt
         prompt = self._build_audit_prompt(batch, source_code_map)
 
-        # T12: system 收口到注册表（ai_auditor.system），逐字保留、只换引用。
+        # T12: System encapsulation to registry (ai_auditor.system), retain verbatim, only change references.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         try:
@@ -106,7 +104,7 @@ class AIAuditor:
         except asyncio.TimeoutError:
             logger.warning("⚠️ [AIAuditor] LLM 审计超时，保留全部发现")
             return batch, []
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single point exceptions must not interrupt the main process
             logger.warning(f"⚠️ [AIAuditor] LLM 审计异常: {exc}，保留全部发现")
             return batch, []
 
@@ -126,7 +124,6 @@ class AIAuditor:
                 f"代码片段: {f.get('code_snippet', 'N/A')[:200]}\n"
                 f"CWE: {f.get('cwe', 'N/A')}\n"
             )
-            # 附加上下文代码
             if source_code_map and f.get("file") in source_code_map:
                 lines = source_code_map[f["file"]].splitlines()
                 start = max(0, f.get("line", 0) - 5)
@@ -135,7 +132,7 @@ class AIAuditor:
                 item += f"上下文:\n{context}\n"
             items.append(item)
 
-        # T12: 收口到注册表（ai_auditor.user），逐字保留、只换引用。
+        # T12: Encapsulation to registry (ai_auditor.user), retain verbatim, only change references.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         return _rof(
@@ -180,13 +177,11 @@ class AIAuditor:
                 is_tp = result.get("is_true_positive", True)
 
                 if is_tp:
-                    # 增强 finding
                     finding["ai_confidence"] = result.get("confidence", "MEDIUM")
                     finding["ai_reason"] = result.get("reason", "")
                     finding["ai_audited"] = True
                     filtered.append(finding)
 
-                    # 生成 diff
                     if result.get("suggested_fix"):
                         diffs.append({
                             "file": finding.get("file", ""),

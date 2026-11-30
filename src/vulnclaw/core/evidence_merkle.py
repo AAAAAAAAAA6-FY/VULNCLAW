@@ -32,7 +32,6 @@ MAX_LEAVES = 500
 
 
 def _canon(obj: Any) -> str:
-    # 与 core/audit_receipt.py 的规范化保持一致（sort_keys + ensure_ascii=False）
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, default=str)
 
 
@@ -78,7 +77,7 @@ def merkle_proof(levels: List[List[str]], index: int) -> List[Dict]:
     i = int(index)
     for lvl in levels[:-1]:
         if i % 2 == 0:
-            sib = lvl[i + 1] if i + 1 < len(lvl) else lvl[i]  # 奇数复制情形
+            sib = lvl[i + 1] if i + 1 < len(lvl) else lvl[i]
             side = "right"
         else:
             sib = lvl[i - 1]

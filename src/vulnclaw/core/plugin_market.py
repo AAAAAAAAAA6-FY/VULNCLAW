@@ -71,18 +71,17 @@ import yaml
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 
-# --- 常量 ---
 GITHUB_API = "https://api.github.com/repos/{repo}/releases"
 
-# 插件事件载荷契约版本（见模块 docstring「插件事件载荷契约 v1」）。
-# 新增/删除载荷键 = 破坏性变更 ⇒ 必须 +1。
+# Plugin event payload contract version (see module docstring 'Plugin Event Payload Contract v1').
+# Adding/deleting payload keys = breaking change ⇒ must increment by +1.
 CONTRACT_VERSION = 1
 
-# 三个已定义的事件名（顺序即扫描链路上的调用顺序：起扫 → 命中 → 收尾）。
+# Three predefined event names (order is the call sequence on the scan path: Start → Hit → End).
 PLUGIN_EVENTS = ("on_scan_start", "on_vuln_found", "on_scan_end")
 
-# 契约 v1 的**可执行副本**（模块 docstring 是权威描述，这里是同一份契约的机器可读形式）。
-# 守卫测试直接对它断言；派发路径在有插件时也用它做 warning-only 自检。
+# Executable copy of the contract v1 (**module docstring is the authoritative description**, this is the machine-readable form of the same contract).
+# Assert directly on this in guard tests; use it for warning-only self-checks in dispatch paths with plugins.
 EVENT_PAYLOAD_V1: Dict[str, Dict[str, type]] = {
     "on_scan_start": {
         "target": str,
@@ -102,11 +101,10 @@ EVENT_PAYLOAD_V1: Dict[str, Dict[str, type]] = {
     },
 }
 
-# 契约违规事件只 warning 一次的标记（避免每条 finding 都刷屏）
+# Mark for contract violation events to warn only once (to avoid screen flashing for each finding)
 _CONTRACT_WARNED: list = []
 
 
-# --- 异常类 ---
 
 class ChecksumMismatchError(RuntimeError):
     """下载文件的 SHA256 校验不匹配。"""
@@ -128,7 +126,6 @@ class DownloadError(RuntimeError):
     """插件下载失败（网络错误、限流、超时等）。"""
 
 
-# --- 路径辅助 ---
 
 def _get_plugins_dir() -> Path:
     """获取插件目录（支持 settings.PLUGIN_DIR 动态覆盖）。"""
@@ -151,7 +148,6 @@ def _get_signature_manifest_path() -> Path:
     return _get_plugins_dir() / "plugin_signatures.json"
 
 
-# 签名清单不存在的"一次性"warning 标记（避免每条插件加载都刷屏）
 _SIGNATURE_WARNED: list = []
 
 
@@ -171,7 +167,7 @@ class PluginManager:
         模块级函数是**唯一**派发入口 ⇒ 新增锚点请复用它，不要直接调
         `dispatch_hook`，否则 `has_hooks()` 的零成本短路会被绕过。
       · **扫描链路上的 3 个调用锚点尚未插入**（如实登记，勿再写成已接线）：
-        锚点位于 `ai/v100/orchestrator.py`（起扫 / `_add_finding` / 收尾 return 前），
+        锚点位于 `ai/orchestration/orchestrator.py`（起扫 / `_add_finding` / 收尾 return 前），
         该文件 2026-10-15 属另一 agent 的编辑范围，本次未改动。补丁文本见
         `_runtime_cache/verify/acc/WIRING_DONE.md`。⇒ **当前状态：能力可用、锚点待插**，
         在锚点插入前扫描过程中不会真的产生事件（`has_hooks()` 为假，派发为零成本空操作）。
@@ -213,7 +209,7 @@ class PluginManager:
                 result = func(**payload)
                 if asyncio.iscoroutine(result):
                     await result
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.warning(f"   [PluginManager] 钩子 {event_name} 异常: {exc}")
 
     def list_registered(self) -> List[str]:
@@ -228,7 +224,6 @@ class PluginManager:
         return bool(self._hooks.get(event_name))
 
 
-# --- 全局单例 ---
 _plugin_manager: Optional[PluginManager] = None
 
 
@@ -239,7 +234,7 @@ def get_plugin_manager() -> PluginManager:
     return _plugin_manager
 
 
-# --- 事件派发（唯一入口；契约见模块 docstring「插件事件载荷契约 v1」） ---
+# --- Event dispatch (unique entry point; contract see module docstring 'Plugin Event Payload Contract v1') ---
 
 def _warn_contract_once(event_name: str, payload: Dict[str, Any]) -> None:
     """契约自检：缺键/类型不符只 warning 一次，**绝不**拦派发。
@@ -276,7 +271,7 @@ async def dispatch_plugin_event(event_name: str, **payload: Any) -> None:
             return
         _warn_contract_once(event_name, payload)
         await pm.dispatch_hook(event_name, **payload)
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.debug(f"   [plugin_market] 事件 {event_name} 派发失败（忽略）: {exc}")
 
 
@@ -307,11 +302,10 @@ def dispatch_plugin_event_sync(event_name: str, **payload: Any) -> None:
             return
         _warn_contract_once(event_name, payload)
         loop.create_task(pm.dispatch_hook(event_name, **payload))
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.debug(f"   [plugin_market] 事件 {event_name} 派发失败（忽略）: {exc}")
 
 
-# --- manifest 读写（测试可 patch 的函数名） ---
 
 def _load_installed_manifest() -> Dict:
     """读取本地 plugins_manifest.json。"""
@@ -340,11 +334,9 @@ def _get_plugins_dict(manifest: Dict) -> Dict:
     """
     if "plugins" in manifest and isinstance(manifest["plugins"], dict):
         return manifest["plugins"]
-    # 扁平格式：所有 key 不是元数据的就是插件
     return {k: v for k, v in manifest.items() if k not in ("plugins",)}
 
 
-# --- 内部辅助函数（测试可 patch） ---
 
 def _download_plugin_zip(download_url: str, dest_path: str) -> str:
     """下载插件 zip 到指定路径。
@@ -372,7 +364,7 @@ def _download_plugin_zip(download_url: str, dest_path: str) -> str:
         raise DownloadError(f"下载连接失败: {download_url} - {exc}")
     except DownloadError:
         raise
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         raise DownloadError(f"下载异常: {download_url} - {exc}")
 
 
@@ -505,7 +497,7 @@ def _register_plugin_hooks(plugin_name: str, manifest: Dict) -> bool:
     entry = manifest.get("entry", "main.py")
     entry_path = plugin_dir / entry
 
-    # 本地加载型插件：签名清单校验（fail-closed；缺失/不在清单即警告放行，不破坏下载校验）
+    # Local loading plugins: signature list verification (fail-closed; missing/not on the list = warning pass, do not disrupt download verification)
     _check_local_plugin_signature(plugin_name, entry_path)
 
     spec = importlib.util.spec_from_file_location(f"plugin_{plugin_name}", entry_path)
@@ -520,7 +512,6 @@ def _register_plugin_hooks(plugin_name: str, manifest: Dict) -> bool:
     return True
 
 
-# --- 核心 API（同步，测试直接调用） ---
 
 def list_available_plugins() -> List[Dict]:
     """从 GitHub Releases 拉取可用插件列表。
@@ -549,16 +540,13 @@ def list_available_plugins() -> List[Dict]:
         raise DownloadError("GitHub API 请求超时 (timeout)")
     except DownloadError:
         raise
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         raise DownloadError(f"GitHub API 异常: {exc}")
 
-    # 兼容两种格式：
     # 1. GitHub Releases API: [{"tag_name": "v1.0", "assets": [{"name": "x.zip", ...}]}]
-    # 2. 扁平插件列表: [{"name": "x", "version": "1.0", "download_url": "..."}]
     plugins: List[Dict] = []
     for item in releases:
         if isinstance(item, dict) and "assets" in item:
-            # GitHub Releases 格式
             for asset in item.get("assets", []):
                 plugins.append({
                     "name": asset["name"].replace(".zip", ""),
@@ -568,7 +556,6 @@ def list_available_plugins() -> List[Dict]:
                     "download_url": asset.get("browser_download_url", ""),
                 })
         elif isinstance(item, dict) and "name" in item:
-            # 扁平插件列表格式（测试 mock 或自定义源）
             plugins.append(item)
     return plugins
 
@@ -593,7 +580,6 @@ def install_plugin(name: str, version: str = "latest") -> Dict:
         PluginManifestError: manifest 文件缺失或格式错误。
         PluginLoadError: 动态导入失败。
     """
-    # 1. 检查是否已安装
     manifest = _load_installed_manifest()
     plugins_dict = _get_plugins_dict(manifest)
     if name in plugins_dict:
@@ -601,11 +587,9 @@ def install_plugin(name: str, version: str = "latest") -> Dict:
             "success": True,
             "path": plugins_dict[name]["path"],
             "error": "already_installed",
-            # 已安装早退：未重新下载 ⇒ 无从得知本次是否校验过，如实给 None
             "verified": None,
         }
 
-    # 2. 拉取列表找到下载地址
     available = list_available_plugins()
     target = None
     for p in available:
@@ -615,7 +599,6 @@ def install_plugin(name: str, version: str = "latest") -> Dict:
     if target is None:
         raise PluginNotFoundError(f"插件 {name}@{version} not found in plugin market")
 
-    # 3. 下载 zip
     plugins_dir = _get_plugins_dir()
     plugin_dir = plugins_dir / name
     plugin_dir.mkdir(parents=True, exist_ok=True)
@@ -623,11 +606,6 @@ def install_plugin(name: str, version: str = "latest") -> Dict:
 
     _download_plugin_zip(target["download_url"], zip_path)
 
-    # 4. 校验 SHA256
-    # 2026-10-15：`verified` 直接取自上游响应里 digest 是否存在，**不从
-    # `_verify_sha256` 的返回值推断** —— 后者在“无 digest”时也返回 True（显式
-    # opt-out），不能用来表达“已校验”。这样即使测试 patch 了 `_verify_sha256`
-    # 也不影响该键的语义。
     expected_sha256 = str(target.get("sha256") or "")
     if not _verify_sha256(zip_path, expected_sha256):
         if os.path.exists(zip_path):
@@ -638,22 +616,15 @@ def install_plugin(name: str, version: str = "latest") -> Dict:
         )
     verified = bool(expected_sha256)
 
-    # 5. 解压
     _extract_plugin(zip_path, plugin_dir)
 
-    # 6. 读取 plugin_manifest.yaml
     pmf = _load_plugin_manifest(plugin_dir)
 
-    # 7. 动态导入 entry 模块并注册钩子
     pmf["_plugin_dir"] = str(plugin_dir)
     _register_plugin_hooks(name, pmf)
 
-    # 8. 更新 manifest
     if "plugins" not in manifest:
         manifest["plugins"] = {}
-    # 2026-09-18：datetime.utcnow() 已弃用（py3.12 起告警、未来版本移除）。改用 aware 的
-    # now(timezone.utc)，再把 "+00:00" 归一为 "Z" —— 产出与原先**逐字符同格式**的
-    # naive-UTC 时间戳（既有 manifest 与测试样例均为 "....Z" 形态），零行为变化。
     from datetime import datetime, timezone
     manifest["plugins"][name] = {
         "version": pmf.get("version", "0.0.0"),
@@ -690,7 +661,6 @@ def uninstall_plugin(name: str) -> bool:
     info = plugins_dict.pop(name, None)
     if info is None:
         raise PluginNotFoundError(f"插件 {name} 未安装 (not installed)")
-    # 同步到 manifest 的 plugins 字段
     if "plugins" in manifest:
         manifest["plugins"].pop(name, None)
     else:

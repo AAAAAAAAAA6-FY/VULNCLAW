@@ -5,12 +5,13 @@
 # Licensed under GNU Affero General Public License v3.0 or later.
 
 # engines/input_engines.py
-# ruff: noqa: F401, E402  —— 纯 re-export 兼容壳：未用导入（供外部打桩/引用）与导入顺序规则不适用
-# ⚠️ 自 2026-09-30 起**只是 re-export 兼容壳**：实现已按漏洞家族拆分到
-#   input_injection_engines.py, input_header_engines.py, input_content_engines.py, input_business_engines.py
-# 保留本文件是为了让既有 import 路径（src 侧 8 处显式 import、全部测试、
-# 以及 tests/fixtures/engines/*.yaml 的 `module:` 字段——已同步改写）继续可用。
-# ⚠️ 请勿在此添加新逻辑；新引擎请直接写进对应家族模块。
+# ruff: noqa: F401, E402 - pure re-export compatibility shell: unused imports are intentional
+# (external stubs/references) and the import order rule does not apply here.
+# Since 2026-09-30 this file is ONLY a re-export compatibility shell: the implementation
+# was split per vulnerability family into: input_injection_engines.py, input_header_engines.py, input_content_engines.py, input_business_engines.py
+# It is kept so the existing import paths keep working (8 explicit src-side imports, all
+# tests, and the `module:` field of tests/fixtures/engines/*.yaml - already rewritten).
+# Do NOT add new logic here; write new engines into the matching family module.
 """合并输入验证引擎模块
 功能：EL注入、文件上传、CORS、CRLF、LDAP、业务逻辑、信息泄露、HPP 漏洞检测"""
 
@@ -144,20 +145,20 @@ LDAP 注入检测引擎 - 重构版
 """
 
 
-from .input_injection_engines import (  # noqa: F401  兼容再导出
+from .input_injection_engines import (  # noqa: F401 Compatible re-export
     ELInjectionEngine as ELInjectionEngine,
     LDAPEngine as LDAPEngine,
 )
-from .input_header_engines import (  # noqa: F401  兼容再导出
+from .input_header_engines import (  # noqa: F401 Compatible re-export
     CORSEngine as CORSEngine,
     CRLFEngine as CRLFEngine,
     HPPEngine as HPPEngine,
 )
-from .input_content_engines import (  # noqa: F401  兼容再导出
+from .input_content_engines import (  # noqa: F401 Compatible re-export
     FileUploadEngine as FileUploadEngine,
     InfoLeakEngine as InfoLeakEngine,
 )
-from .input_business_engines import (  # noqa: F401  兼容再导出
+from .input_business_engines import (  # noqa: F401 Compatible re-export
     BATCH_PARAMS as BATCH_PARAMS,
     BUSINESS_FLOW_STAGES as BUSINESS_FLOW_STAGES,
     BUSINESS_KEYWORDS as BUSINESS_KEYWORDS,

@@ -35,12 +35,10 @@ TIMEOUT_SOURCE_AUTHORITY = "authority"
 TIMEOUT_SOURCE_TOOLS_YAML = "tools_yaml"
 TIMEOUT_SOURCE_DEFAULT = "default"
 
-#: 治目未声明、tools.yaml 也没有时的兜底（秒）。
-#: 取 120s —— 宁可慢，不可因超时设置过短而系统性漏检。
-#: 实测：ffuf 现设 120s 而真实 p90 是 812s => 过短造成大面积漏检。
+# Take 120s —— Prefer slower over setting too short due to timeout and missing systematic checks.
 DEFAULT_TIMEOUT_S = 120
 
-#: 治目里 timeout 字段的键名（历史上用过 timeout / timeout_s 两种）
+# Key name for timeout field in Zhi Mu (historically used both timeout and timeout_s).
 _TIMEOUT_KEYS = ("timeout_s", "timeout")
 
 
@@ -50,7 +48,7 @@ def _authority_entry(tool_name: str) -> Optional[Dict[str, Any]]:
         from vulnclaw.core.tool_governance import get_governance
         ent = get_governance().get_tool(str(tool_name or ""))
         return ent if isinstance(ent, dict) else None
-    except Exception:  # noqa: BLE001 - 治目不可用时不阻断调用
+    except Exception:  # noqa: BLE001 - Do not block the call when the treatment goal is unavailable
         return None
 
 
@@ -111,11 +109,9 @@ def resolve_timeout(tool_name: str, requested: Optional[int] = None,
             req = 0
         if req > 0:
             if req < base:
-                # 调用点要求更短：治目是**下限**不是上限 —— 尊重调用点，
-                # 但此时实际生效值来自调用点，来源改标为调用点层。
                 return req, "caller"
             if req > base:
-                # 调用点放大（子任务多）—— 放大倍数必须可见。
+                # Amplify call points (with many subtasks) —— the amplification factor must be visible.
                 return req, src + "+amplified"
 
     if n > 1 and src == TIMEOUT_SOURCE_AUTHORITY:

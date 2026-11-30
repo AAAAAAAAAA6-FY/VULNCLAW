@@ -25,6 +25,74 @@ from typing import Dict, List, Optional, Tuple
 class CORSEngine(BaseEngine):
     name = "cors"
     description = "CORS 配置错误检测引擎"
+    # —— 模式C（2026-11-23 接线 cors-misconfig，只背书不替代）——
+    NUCLEI_TEMPLATE_IDS = ("cors-misconfig",)
+    NUCLEI_REQUIRED_SLICES = ("http/vulnerabilities/generic",)
+    _TOOL_BACKING_TYPE_REFLECT = "CORS Origin 反射"
+
+    @staticmethod
+    def _tool_origin(url: str) -> str:
+        """提取 scheme://netloc（小写），用于同源比对。"""
+        try:
+            from urllib.parse import urlsplit
+            _p = urlsplit(str(url or '').strip())
+            return f'{_p.scheme.lower()}://{_p.netloc.lower()}'
+        except Exception:
+            return ''
+
+    def _apply_tool_backing_cors(self, findings: List[Dict], target: str = '') -> List[Dict]:
+        """给 CORS Origin 反射行补 nuclei 模板出处（模式C：只背书、不替代）。
+
+        2026-11-23 接线 cors-misconfig（http/vulnerabilities/generic/，info，TLS/低档线放行）：
+        · 模板事实 = 伪造任意 Origin ⇒ ACAO 回显该 Origin 且 ACAC:true（29 请求含
+          localhost 边缘变体）；
+        · 引擎事实 = ATTACKER_ORIGINS 伪造 Origin ⇒ ACAO == 该 Origin；
+        · 账本口径（批次9）：只背书「反射 + 凭据」行（acac=true），通配/白名单/null/
+          方法/头/Max-Age 是模板判不了的不同命题 ⇒ 不背书；
+        · 模板打 BaseURL 根路径、引擎打发现端点 ⇒ 按 origin 级对齐，范围 same-origin；
+        · 只补出处：不改 severity / type / confidence，不新增条目，零网络请求。
+        """
+        if not findings:
+            return findings
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                target or str(findings[0].get('url') or ''),
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'CORS 工具背书查询失败: {e}')
+            return findings
+        if not _hits:
+            return findings
+        _tid = str(_hits[0].get('template_id') or '').strip()
+        _hit_sev = str(_hits[0].get('severity') or '')
+        if _tid != 'cors-misconfig':
+            return findings
+        _origin_ok = self._tool_origin(str(findings[0].get('url') or ''))
+        # 命中 origin 门：模板命中必须与引擎行同 origin（open_redirect 同款守卫，
+        # 防"别的主机跑出来的命中"被错误背书到本主机行上）
+        _hit_origin = self._tool_origin(str(_hits[0].get('url') or '') or str(_hits[0].get('parameter') or ''))
+        if not _origin_ok or _hit_origin != _origin_ok:
+            return findings
+        for _f in findings:
+            if str(_f.get('type') or '') != self._TOOL_BACKING_TYPE_REFLECT:
+                continue
+            if str(_f.get('acac') or '').lower() != 'true':
+                continue
+            if self._tool_origin(str(_f.get('url') or '')) != _origin_ok:
+                continue
+            _f['judged_by'] = 'tool:nuclei'
+            _f['template_id'] = _tid
+            _f['tool_severity'] = _hit_sev
+            _f['tool_endorsement_scope'] = 'same-origin'
+            _f['evidence'] = str(_f.get('evidence') or '') + (
+                f"；工具模板 {_tid} 独立命中同一事实（模板档位 {_hit_sev}，"
+                '同主机伪造 Origin 反射且允许凭据）')
+        return findings
 
     ATTACKER_ORIGINS = [
         "https://evil-test-123456.com",
@@ -215,7 +283,7 @@ class CORSEngine(BaseEngine):
             except Exception as e:  # noqa: BLE001
                 self.log_debug(f"Origin 反射测试失败 {origin}: {e}")
 
-        return findings
+        return self._apply_tool_backing_cors(findings, target=url)
 
     async def test_preflight(
         self,
@@ -269,28 +337,11 @@ class CORSEngine(BaseEngine):
         return [h.strip() for h in header_value.split(",") if h.strip()]
 
     # ------------------------------------------------------------------
-    # 2026-10-21 R17 漏报修复（/cors 引擎 90s 超时 → 整份结果被外层丢弃）
+    # 2026-10-21 R17 False Positive Fix (/cors engine 90s timeout → outer layer discarded entire result).
     #
-    # 病灶：scan() 对每个端点串行发 7 个请求（test_cors_config 1 次 +
-    # test_origin_reflection 内部再串行遍历 ATTACKER_ORIGINS[:5] 共 5 次 +
-    # test_preflight 1 次），而 utils._global_rate_limit 对每个出网请求强制
-    # settings.rps（默认 2）的间隔限速 ⇒ 墙钟 ≈ N * 7 / rps。端点池 80+ 时 ≥280s，
-    # 必然撞穿 engine_task_timeout_s(90s)，外层 asyncio.wait_for 在
-    # phases_executor.py:1235-1255 直接 complete_task(success=False) 并丢光产出，
-    # /cors 端点上的通配符配置因此整轮漏报（R17 FN）。
     #
-    # 修复口径（与 JsLibraryCveEngine 同族，不动任何全局旋钮）：
-    #   ① 内层有界并发（Semaphore，仍逐请求过 utils._global_rate_limit，rps 口径不变）；
-    #   ② 软预算：优先用调用方灌进来的绝对 deadline（time.monotonic 语义），否则
-    #      engine_task_timeout_s * 0.7；预算耗尽只 warning + 返回已收集结果，
-    #      绝不整体丢弃；
-    #   ③ 两层请求模型：全量端点只花 1 个请求做 CORS 配置判定（wildcard /
-    #      credentials 即 /cors 的期望命中项），只对「已确认带 CORS 头」或
-    #      「路径疑似 CORS」的端点做 Origin 反射 + 预检深挖；
-    #   ④ 端点数与深挖端点数按「预算 × rps」的请求容量做确定性截断并 warning 明示
-    #      未扫完（fail-closed，不静默）。
-    # finding 的 type / severity / evidence / recommendation 文案，以及
-    # 「同端点内 config → 反射 → 预检」的产出顺序语义与修复前保持一致。
+    # ② Soft budget: Prefer the absolute deadline passed in by the caller (time.monotonic semantics), otherwise
+    # 「Endpoint config → Reflection → Pre-check」output order semantics should remain consistent with before the fix.
     # ------------------------------------------------------------------
     @classmethod
     def _scan_concurrency(cls) -> int:
@@ -366,12 +417,10 @@ class CORSEngine(BaseEngine):
         session,
         **kwargs
     ) -> List[Dict]:
-        # 升级：全局引擎现接收 recon 发现的 endpoints（含 /cors 等路径级端点），
-        # 逐端点检测 CORS 配置错误，而非仅检测根 target（此前漏报路径级 CORS）。
         endpoints = kwargs.get("endpoints") or [target]
         deadline = kwargs.get("deadline")
 
-        # ① 端点归一化（保持原顺序：顺序决定优先级与产出顺序）
+        # ① Normalize endpoints (preserve original order: order determines priority and output order).
         candidates: List[str] = []
         seen_ep = set()
         for ep in endpoints:
@@ -382,12 +431,10 @@ class CORSEngine(BaseEngine):
             seen_ep.add(ep)
             candidates.append(ep)
 
-        # ② 软预算 + 请求容量（容量 = 预算 × rps × 0.85 的请求数）
         budget = float(self._scan_budget_s(deadline))
         rps = float(self._scan_rps())
         capacity = max(1, int(budget * rps * 0.85))
-        # ②.1 深挖预留：先给「路径疑似 CORS」的端点留出反射 + 预检的 6 个请求额度，
-        #     否则大端点池下 capacity 会被第一层吃光，疑似端点（如 /cors）的深挖永远轮不到
+        # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
         deep_reserve = min(8, max(1, sum(1 for _u in candidates if self._looks_like_cors_path(_u))))
         probe_capacity = max(1, capacity - 6 * deep_reserve)
         if len(candidates) > probe_capacity:
@@ -397,8 +444,8 @@ class CORSEngine(BaseEngine):
                 f"⚠️ CORS 软预算 {budget:.0f}s（{rps:.1f} rps）最多承载 {capacity} 个请求，"
                 f"端点 {len(candidates)} 个优先、{dropped} 个未扫（CORS 覆盖不完整，非静默截断）"
             )
-        # ②.2 探测顺序：路径疑似 CORS 的端点先探（预算耗尽时先丢普通端点）；
-        #     产出顺序仍按 candidates 原序回填（步骤⑤），语义与修复前一致
+        # ②.2 Detection order: Prioritize endpoints suspected to be CORS (discard normal endpoints first when budget is exhausted);
+        # Fill in the output order still according to the original candidates order (step ⑤), consistent with before the fix.
         probe_order = sorted(candidates, key=lambda _u: 0 if self._looks_like_cors_path(_u) else 1)
 
         findings: List[Dict] = []
@@ -408,7 +455,6 @@ class CORSEngine(BaseEngine):
         configs: Dict[str, Dict] = {}
         parts: Dict[str, List[Dict]] = {}
 
-        # ③ 第一层：每个端点只做 1 次 CORS 配置判定（wildcard / credentials 命中项）
         async def _config_probe(ep: str) -> None:
             async with sem:
                 logger.info(f"🔐 开始 CORS 配置检测: {ep}")
@@ -436,8 +482,6 @@ class CORSEngine(BaseEngine):
             "配置探测",
         )
 
-        # ④ 第二层：只对「已确认带 CORS 头」或「路径疑似 CORS」的端点做深挖
-        #    （Origin 反射 ATTACKER_ORIGINS[:5] + 预检，各 6 个请求）
         deep_pool: List[Tuple[int, int, str]] = []
         for idx, ep in enumerate(candidates):
             cfg = configs.get(ep) or {}
@@ -497,7 +541,7 @@ class CORSEngine(BaseEngine):
                 "深挖",
             )
 
-        # ⑤ 按原端点顺序回填（保持"同端点内 config → 反射 → 预检"的产出顺序）
+        # ⑤ Fill back according to the original endpoint order (maintain the output order of "Endpoint config → Reflection → Pre-check").
         for ep in candidates:
             findings.extend(parts.get(ep) or [])
 
@@ -510,8 +554,70 @@ class CRLFEngine(BaseEngine):
 
     name = "crlf"
     description = "CRLF 注入检测引擎"
+    # —— 模式C（2026-11-23 接线 crlf-injection-generic，只背书不替代）——
+    NUCLEI_TEMPLATE_IDS = ("crlf-injection-generic",)
+    NUCLEI_REQUIRED_SLICES = ("http/vulnerabilities/generic",)
+    _TOOL_BACKING_TYPE_PREFIXES = ('CRLF注入-响应拆分', 'CRLF注入-编码绕过')
 
-    # ===== 优先测试的参数名 =====
+    @staticmethod
+    def _tool_origin(url: str) -> str:
+        """提取 scheme://netloc（小写），用于同源比对。"""
+        try:
+            from urllib.parse import urlsplit
+            _p = urlsplit(str(url or '').strip())
+            return f'{_p.scheme.lower()}://{_p.netloc.lower()}'
+        except Exception:
+            return ''
+
+    def _apply_tool_backing_crlf(self, finding: Dict, target: str = '') -> Dict:
+        """给 CRLF 头注入行补 nuclei 模板出处（模式C：只背书、不替代）。
+
+        2026-11-23 接线 crlf-injection-generic（http/vulnerabilities/generic/，low，
+        TLS/低档线放行）：
+        · 模板事实 = 8 条路径/参数探针（含 %E5%98%8D unicode 变体）注入
+          Set-Cookie:crlfinjection ⇒ 响应头出现注入头（regex matcher）；
+        · 引擎事实 = CRLF payload 注入的**新响应头**被 _header_injection_hit 捕获
+          （响应拆分行）/ 深度解码绕过成功（编码绕过行）⇒ 同一汇点（CRLF→响应头注入）；
+        · payload token 不同（crlfinjection vs 引擎探针头名）⇒ 不按 token 比对，
+          按「同 origin + 同汇点通道」对齐，范围 same-origin；
+        · body 弱回显/日志伪造行引擎本就不产出 ⇒ 无背书对象；
+        · 模板 low 不降引擎 Critical/High；只补出处，不改档位，零网络请求。
+        """
+        if not isinstance(finding, dict) or not finding:
+            return finding
+        _ftype = str(finding.get('type') or '')
+        if not any(_ftype.startswith(_p) for _p in self._TOOL_BACKING_TYPE_PREFIXES):
+            return finding
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                target or str(finding.get('url') or ''),
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'CRLF 工具背书查询失败: {e}')
+            return finding
+        if not _hits:
+            return finding
+        _engine_origin = self._tool_origin(str(finding.get('url') or ''))
+        for _h in _hits:
+            _tid = str(_h.get('template_id') or '').strip()
+            _hit_origin = self._tool_origin(str(_h.get('url') or '') or str(_h.get('parameter') or ''))
+            if not _tid or not _engine_origin or _hit_origin != _engine_origin:
+                continue
+            finding['judged_by'] = 'tool:nuclei'
+            finding['template_id'] = _tid
+            finding['tool_severity'] = _h.get('severity')
+            finding['tool_endorsement_scope'] = 'same-origin'
+            finding['evidence'] = str(finding.get('evidence') or '') + (
+                f"；工具模板 {_tid} 独立命中同一事实（模板档位 {_h.get('severity')}，"
+                '同主机 CRLF→响应头注入）')
+            return finding
+        return finding
+
     priority_params = [
         "url", "redirect", "return", "next", "to", "goto",
         "header", "set-cookie", "cookie", "location",
@@ -523,13 +629,11 @@ class CRLFEngine(BaseEngine):
 
     # ===== CRLF Payload =====
     payloads = [
-        # ===== 基础 CRLF =====
         ("%0d%0a", "基础CRLF"),
         ("%0a", "LF换行"),
         ("%0d", "CR回车"),
         ("%0d%0a%0d%0a", "双CRLF"),
 
-        # ===== 头注入 =====
         ("%0d%0aX-Injected: 1", "注入X-Injected头"),
         ("%0d%0aX-Test: injected", "注入自定义头"),
         ("%0d%0aSet-Cookie: test=injected", "注入Cookie"),
@@ -545,38 +649,32 @@ class CRLFEngine(BaseEngine):
         ("%0d%0aX-Forwarded-Scheme: http", "注入X-Forwarded-Scheme"),
         ("%0d%0aX-Forwarded-Proto: http", "注入X-Forwarded-Proto"),
 
-        # ===== 响应拆分 =====
         ("%0d%0aContent-Length: 0%0d%0a%0d%0a", "响应拆分-空响应"),
         ("%0d%0aContent-Length: 0%0d%0a%0d%0aHTTP/1.1 200 OK%0d%0aContent-Type: text/html%0d%0a%0d%0a<html><body>Hacked</body></html>", "响应拆分-注入响应"),
         ("%0d%0aContent-Length: 0%0d%0a%0d%0aLocation: http://evil.com", "响应拆分-Location"),
         ("%0d%0aContent-Length: 0%0d%0a%0d%0aSet-Cookie: session=evil", "响应拆分-Cookie"),
 
-        # ===== 缓存投毒 =====
         ("%0d%0aCache-Control: private%0d%0a", "缓存投毒"),
         ("%0d%0aCache-Control: no-cache%0d%0a", "缓存投毒2"),
         ("%0d%0aExpires: -1%0d%0a", "缓存投毒3"),
         ("%0d%0aPragma: no-cache%0d%0a", "缓存投毒4"),
 
-        # ===== 日志伪造 =====
         ("%0d%0a[ERROR] System compromised", "日志伪造"),
         ("%0d%0a[WARNING] Unauthorized access", "日志伪造2"),
         ("%0d%0a[SECURITY] Alert: exploit detected", "日志伪造3"),
         ("%0d%0a[INFO] Admin logged in", "日志伪造4"),
         ("%0d%0a[FATAL] Critical error", "日志伪造5"),
 
-        # ===== Cookie 注入 =====
         ("%0d%0aSet-Cookie: admin=true%0d%0a", "Cookie注入-admin"),
         ("%0d%0aSet-Cookie: user=admin%0d%0a", "Cookie注入-user"),
         ("%0d%0aSet-Cookie: role=admin%0d%0a", "Cookie注入-role"),
         ("%0d%0aSet-Cookie: session=evil%0d%0a", "Cookie注入-session"),
         ("%0d%0aSet-Cookie: token=evil%0d%0a", "Cookie注入-token"),
 
-        # ===== XSS 组合 =====
         ("%0d%0a<script>alert(1)</script>", "XSS组合"),
         ("%0d%0a<img src=x onerror=alert(1)>", "XSS组合2"),
         ("%0d%0a<svg onload=alert(1)>", "XSS组合3"),
 
-        # ===== 编码绕过 =====
         ("%250d%250a", "双重编码"),
         ("%25250d%25250a", "三重编码"),
         ("%0D%0A", "大写CRLF"),
@@ -584,15 +682,12 @@ class CRLFEngine(BaseEngine):
         ("%0d%0a", "标准CRLF"),
         ("%0a", "单独LF"),
 
-        # ===== 多个头注入 =====
         ("%0d%0aX-Test: injected%0d%0aX-Test2: injected2", "多个头注入"),
         ("%0d%0aSet-Cookie: a=1%0d%0aSet-Cookie: b=2", "多个Cookie注入"),
         ("%0d%0aX-Header: value%0d%0a", "带值的头注入"),
     ]
 
-    # ===== CRLF 响应特征 =====
     CRLF_INDICATORS = [
-        # 注入的测试头
         "X-Injected: 1",
         "X-Test: injected",
         "X-Header: value",
@@ -609,19 +704,16 @@ class CRLFEngine(BaseEngine):
         "X-Rewrite-URL: /admin",
         "X-Forwarded-Host: evil.com",
 
-        # 响应拆分特征
         "HTTP/1.1 200 OK",
         "HTTP/1.0 200 OK",
         "Content-Length: 0",
 
-        # Cookie 注入
         "admin=true",
         "user=admin",
         "role=admin",
         "session=evil",
         "token=evil",
 
-        # 日志伪造
         "[ERROR] System compromised",
         "[WARNING] Unauthorized access",
         "[SECURITY] Alert: exploit detected",
@@ -662,27 +754,26 @@ class CRLFEngine(BaseEngine):
         compliant = kwargs.get('compliant', False)
         is_static = kwargs.get('is_static', False)
 
-        # ===== 1. 快速探测 =====
         if not await self._is_crlf_target(url, param, session):
             self.log_debug(f"参数 {param} 不像是 CRLF 注入目标，跳过检测")
             return None
 
-        # ===== 2. 获取 Payload =====
         payloads = self.reorder_payloads_by_param(param)
 
-        # 如果是静态资源，减少 Payload
         if is_static:
             payloads = payloads[:10]
 
-        # ===== 3. 主检测循环 =====
-        # 见 docs/records/incidents/2026-09-20-crlf-double-encoding.md —— payload 表里的载荷是**已百分号编码**形态，而 build_attack_url 还会 urlencode 一次 ⇒ 实际发出字面量 `%0d%0a`（URL 里成 `%250d%250a`），真实 CRLF 从未被测试过。故先 unquote 还原语义载荷，再由 build_attack_url **单次**编码。
         from urllib.parse import unquote as _unquote_payload
 
         for payload, desc in payloads:
+            # 2026-11-16 lossless early-exit: stop before the deadline, keep findings.
+            _deadline = kwargs.get('deadline')
+            if _deadline is not None and time.monotonic() >= float(_deadline):
+                break
             if compliant:
                 await asyncio.sleep(0.3)
 
-            # 见 docs/records/incidents/2026-09-20-crlf-double-encoding.md —— finding 里的 payload 必须存**实际发送形态**（解码后再单次编码），否则报告/复现命令会再编码一次变回 `%250d%250a`，人工照抄复现不出真 CRLF。
+            # See docs/records/incidents/2026-09-20-crlf-double-encoding.md —— the payload in finding must be stored in its actual sent form (decoded and single-encoded), otherwise the report/reproduction command will re-encode it to `%250d%250a`, and manual reproduction will not show the true CRLF.
             _sent_payload = _unquote_payload(payload)
             attack_url = build_attack_url(url, param, _sent_payload, parsed_query)
 
@@ -698,7 +789,6 @@ class CRLFEngine(BaseEngine):
                     headers = resp.headers
                     text = await resp.text()
 
-                # ===== 检测 WAF =====
                 waf_type = await self.detect_waf(text)
                 if waf_type:
                     self.log_debug(f"检测到 WAF ({waf_type})，尝试绕过...")
@@ -710,22 +800,10 @@ class CRLFEngine(BaseEngine):
                         return bypass_result
                     continue
 
-                # ===== 检测 CRLF 注入 / 响应拆分（2026-10-20 判据重做：只看**响应头**）=====
-                # 旧判据 = "_has_crlf_injection(headers, text, payload)" 一旦 headers 不命中
-                # 就回退到 `indicator in text` / `'\\r\\n' in text`，即「响应体里出现注入串」
-                # 也算注入；再加上 "_has_response_splitting(text)" 纯 body 判定（'<html><body>'、
-                # 'Content-Type: text/html' 这些**每个正常页面都有**的串）⇒ GT 负样本 /safe 把
-                # 参数值回显进 <pre> 就被判成 Critical 响应拆分（R10 实证误报）。
-                # 真正的 CRLF 响应拆分在语义上只有一个证据：**攻击者控制的头字段落到了响应头集合里**。
-                # 故改为二分：
-                #   header_hit（头里出现注入头名/值、或 Location/Set-Cookie 值含 payload 片段）
-                #       ⇒ Critical（头被注入 = 响应拆分成立）
-                #   body hit 且头干净 ⇒ 只是**弱证据**（服务端回显/转义失效），降为 Info 且
-                #       confirmed=False / is_candidate=False，绝不单独定 Critical/High。
                 _base_headers = (normal_resp[2] if isinstance(normal_resp, tuple) and len(normal_resp) > 2 else {})
                 header_hit = self._header_injection_hit(headers, _sent_payload, _base_headers)
                 if header_hit:
-                    return {
+                    return self._apply_tool_backing_crlf({
                         'url': url,
                         'parameter': param,
                         'payload': _sent_payload,
@@ -738,15 +816,8 @@ class CRLFEngine(BaseEngine):
                         'evidence': self._extract_crlf_evidence(headers, text),
                         'injected_headers': header_hit,
                         'recommendation': '禁止用户输入中的 CRLF 字符；对写入响应头的参数做严格校验/编码'
-                    }
+                    }, target=url)
 
-                # ===== 弱证据：响应体里的回显/拆分特征串（2026-10-31 task-1：不再产出）=====
-                # 判据边界：body 里出现 'X-Test: injected' 只能说明「输入未经转义进入了
-                # HTML 文本节点」，这是回显/输出编码问题，不是头注入；头干净 ⇒ 无法证明
-                # 攻击者控制了头字段。2026-10-20 曾降为 Info/confirmed=False，但评测器
-                # _engine_any_hit 只要 res 非空即算命中 ⇒ GT 负样本（/api/safe 等）产
-                # Info finding 也会被判 FP。弱证据本就不构成漏洞证据 ⇒ 不产 finding，
-                # 只留诊断日志，继续测下一个 payload。
                 _body_weak = self._body_echo_weak_evidence(text)
                 if _body_weak:
                     self.log_debug(
@@ -754,24 +825,12 @@ class CRLFEngine(BaseEngine):
                         f"响应头干净 → 不产出（弱证据不是漏洞证据）"
                     )
 
-                # ===== 日志伪造：只作诊断，不再产出 finding（2026-11-09 恒真放大器）=====
-                # payload 表自带 %0d%0a[ERROR]/[WARNING]/... 标签，目标只要把输入回显进
-                # 响应体，_has_log_forgery 整页正则即 100% 命中 ⇒ Medium 恒真。响应体里的
-                # 日志标签无法证明服务端日志被伪造（那是服务端侧证据，扫描器只见 HTTP 响应）。
-                # 真正的头注入已由上面 header_hit 分支（Critical）覆盖。不 return，继续测下一 payload。
                 if self._has_log_forgery(text):
                     self.log_debug(
                         f"CRLF 参数 {param} 响应体命中日志标签（疑似 payload 回显），"
                         f"响应头干净 -> 不产出日志伪造 finding"
                     )
 
-                # ===== 响应差异：仅作诊断，**不再产出 finding** =====
-                # 2026-09-21 定点修复（人工复核实证为误报）：原实现在"响应内容差异 > 阈值"
-                # 时直接产 `CRLF注入-疑似`。但实测该分支在真实目标上必然触发——加一个怪参数后
-                # 整页都变了（diff_ratio 0.986，CDN/WAF 或前端路由差异），与被测 CRLF 毫无关系；
-                # 更糟的是该 finding 会被 verify 写成 ai_verdict=真实漏洞/verdict=confirm。
-                # 真信号已由上面三个分支覆盖（注入头出现 / 响应拆分特征 / 日志伪造特征）⇒
-                # 纯 diff 不构成证据，这里只留诊断日志。
                 has_diff, diff_ratio = self.has_response_diff(
                     normal_resp,
                     (status, text, headers),
@@ -789,25 +848,20 @@ class CRLFEngine(BaseEngine):
         return None
 
     # ============================================================
-    # 辅助方法
     # ============================================================
 
     async def _is_crlf_target(self, url: str, param: str, session) -> bool:
         """判断是否可能为 CRLF 注入目标"""
-        # 检查参数名
         crlf_params = ['url', 'redirect', 'return', 'next', 'to', 'goto', 'header', 'location']
         if any(p in param.lower() for p in crlf_params):
             return True
 
-        # 检查 URL 是否包含重定向相关关键词
         url_lower = url.lower()
         if any(p in url_lower for p in ['redirect', 'return', 'next', 'to', 'goto']):
             return True
 
         return True
 
-    # ===== 2026-10-20 CRLF 判据重做：以响应头为唯一强证据 =====
-    # 头名黑名单：这些头出现在响应头集合里，说明 payload 真的穿过了头部拼接
     CRLF_INJECTABLE_HEADERS = (
         'set-cookie', 'location', 'content-length', 'x-test', 'x-test2', 'x-header',
         'x-forwarded-for', 'x-real-ip', 'x-host', 'x-original-url', 'x-rewrite-url',
@@ -820,7 +874,6 @@ class CRLFEngine(BaseEngine):
         r"(?i)\b(?:set-cookie|location|content-length|content-type|x-test2?|x-header|"
         r"x-forwarded-[a-z]+|x-original-url|x-rewrite-url|cache-control|pragma|expires)\s*:"
     )
-    # 展示用窄名单：避免把 Content-Type: text/html 这类正常头列为注入头
     CRLF_INJECTED_HEADER_NAMES = (
         'set-cookie', 'location', 'x-test', 'x-test2', 'x-header', 'content-length',
         'x-forwarded-for', 'x-real-ip', 'x-host', 'x-original-url', 'x-rewrite-url',
@@ -849,14 +902,7 @@ class CRLFEngine(BaseEngine):
             return items
         return items
 
-    # payload 携带的头名里，**只有这些**在响应头中出现才构成"头被注入"的证据：
-    # 客户端可观测/可影响请求语义的头（Cookie / 重定向 / 缓存 / 长度）。
-    # 为什么排除 Content-Type（2026-10-20 回归实证）：正常 HTML 响应**本来就带**
-    # Content-Type，一旦基线没声明该头（fixture/极简响应），'payload 里带的头名出现了'
-    # 就会把干净响应误判成 Critical 响应拆分。Content-Type 本身不可观测、不改变
-    # 请求语义，不构成 CRLF 危害 ⇒ 不作为强证据（头值里含换行仍会命中性判据 2）。
-    # 内建头白名单：任何**正常**响应都可能自带，绝不因为「payload 提到了它」就当成注入。
-    # 它们既不承载攻击者可控语义（Content-Type/Server/Date…），也不构成响应拆分。
+    # Why exclude Content-Type (2026-10-20 regression evidence): Normal HTML responses already contain it
     CRLF_BUILTIN_HEADERS = (
         'content-type', 'content-encoding', 'content-language', 'content-location',
         'server', 'date', 'age', 'connection', 'keep-alive', 'transfer-encoding',
@@ -926,14 +972,10 @@ class CRLFEngine(BaseEngine):
                              ("%0a%0d", "\n\r"), ("%0d", "\r"), ("%0a", "\n")):
                 semantic = semantic.replace(enc, dec)
 
-            # 只取**注入进来的**头名：CR/LF 之后跟 'Name:' 的那个。
-            # 不能把 payload 开头的 'Content-Type: text/html' 当注入头名 ——
-            # 那是攻击者想写入的头，只有它真出现在响应头（且基线没有）才算证据。
             payload_header_names_norm = {
                 self._norm_header_name(m.group(1))
                 for m in re.finditer(r"(?i)[\r\n]+\s*([A-Za-z][A-Za-z0-9_-]{1,40})\s*:", semantic)
             }
-            # 头名归一化到原形（content-type），便于与响应头名/基线头名同口径比对
             payload_header_names_flat = {
                 n.replace("-", "") for n in payload_header_names_norm
             }
@@ -942,14 +984,7 @@ class CRLFEngine(BaseEngine):
                 if t.lower() not in ("http", "html", "body", "true", "evil", "hacked")
             ]
             base_names = self._baseline_header_names(baseline_headers)
-            # 基线是否声明了任何响应头。基线 headers 为空/缺失时，「该头本来不存在」
-            # 这件事**无法证明** —— 正常页面本来就带 Content-Length/Content-Type，
-            # 空基线会把它们统统当成 payload 造出来的新头 ⇒ 产 Critical 抢类型。
-            # 2026-10-20 实测：normal_resp 传 {} 时 /shiro/app、/safe、/package.json、
-            # /.env 四个端点全部产 'CRLF注入-响应拆分(响应拆分-空响应)'，
-            # injected_headers 全是响应自带的 'Content-Length: NN'，与实际是否
-            # 发生头注入无关。判据 2（头值含 CR/LF/状态行/Name: 形态）不依赖基线，
-            # 仍然生效 ⇒ 真注入不会被漏掉。
+            # unrelated to header injection. Criterion 2 (header value contains CR/LF/status line/Name:) does not depend on the baseline,
             _base_has_headers = bool(base_names)
             hits: List[str] = []
 
@@ -959,23 +994,15 @@ class CRLFEngine(BaseEngine):
                 v_low = v_str.lower()
 
                 k_norm = self._norm_header_name(key)
-                # 归一化（去连字符）后再比对：Set-Cookie / set_cookie / SetCookie 同口径
                 k_flat = k_norm.replace("-", "")
                 named_by_payload = k_norm in payload_header_names_norm or k_flat in payload_header_names_flat
-                # ⚠️ 只有「非内建头」（X-* 自定义头、Set-Cookie 这类攻击者才会主动塞的头）
-                # 才适用「payload 点名 + 基线没有 ⇒ 该头是 payload 造出来的」。
-                # 内建头（Content-Type / Server / X-Powered-By / Date …）正常响应本来就有，
-                # 基线没声明它们（minimal fixture、HEAD 响应）时绝不能据此定 Critical ——
-                # 这正是 2026-10-20 在 GT 负样本 /safe 上把 <pre> 回显判成响应拆分的同型错误。
                 if (_base_has_headers
                         and named_by_payload
                         and k_low not in base_names
                         and k_norm not in self.CRLF_BUILTIN_HEADERS):
                     hits.append(key + ": " + v_str[:60])
                     continue
-                # 只认**可观测头**（Set-Cookie / Location / Content-Length / 缓存头）
-                # 被 payload 点名后新出现；Content-Type 这类正常页面天生就带的头不算
-                # （否则基线未声明它的极简响应会被误判成 Critical —— 2026-10-20 回归）。
+                # (otherwise, the minimal response without declaring it in the baseline would be incorrectly judged as Critical —— 2026-10-20 regression).
                 if (k_norm in self.CRLF_OBSERVABLE_HEADERS
                         and _base_has_headers
                         and named_by_payload
@@ -983,10 +1010,7 @@ class CRLFEngine(BaseEngine):
                         and self._value_carries_payload(v_str, payload, value_tokens)):
                     hits.append(key + ": " + v_str[:60])
                     continue
-                # 内建头名（Content-Type / X-Powered-By 这类）不可观测、不改变语义：
-                # payload 点名它、响应里也有它，**不构成注入证据**（正常页面本来就会发它）。
-                # 2026-10-20 回归实证：minimal 响应（基线 headers={}）+ payload
-                # '\r\nContent-Type: text/html' ⇒ 旧逻辑把干净的 'ok' 判成 Critical。
+                # 2026-10-20 regression evidence: minimal response (baseline headers={}) + payload
                 if self._HDR_CRLF_RE.search(v_str) or self._HDR_STATUSLINE_RE.search(v_str):
                     hits.append(key + ": " + v_str[:60])
                     continue
@@ -1109,7 +1133,6 @@ class CRLFEngine(BaseEngine):
         return False
 
     # ============================================================
-    # 编码绕过检测
     # ============================================================
 
     async def test_encoding_bypass(
@@ -1137,7 +1160,6 @@ class CRLFEngine(BaseEngine):
         ]
 
         for encoded, desc in encodings:
-            # 替换 payload 中的 CRLF 为编码版本
             test_payload = payload.replace('%0d%0a', encoded)
 
             attack_url = build_attack_url(url, param, test_payload, parsed_query)
@@ -1153,7 +1175,7 @@ class CRLFEngine(BaseEngine):
                     text = await resp.text()
 
                 if self._has_crlf_injection(headers, text, test_payload):
-                    return {
+                    return self._apply_tool_backing_crlf({
                         'url': url,
                         'parameter': param,
                         'payload': test_payload,
@@ -1162,7 +1184,7 @@ class CRLFEngine(BaseEngine):
                         'engine_confidence': '高',
                         'evidence': f'使用 {desc} 成功注入',
                         'recommendation': '对输入进行深度解码后过滤'
-                    }
+                    }, target=url)
             except Exception:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
 
@@ -1170,7 +1192,6 @@ class CRLFEngine(BaseEngine):
 
 
 # ============================================================
-# HPPEngine（HTTP 参数污染）
 # ============================================================
 class HPPEngine(BaseEngine):
     """HTTP Parameter Pollution（HPP）检测引擎
@@ -1213,7 +1234,6 @@ class HPPEngine(BaseEngine):
                 return None
 
         marker = f"{self.MARKER_PREFIX}{secrets.token_hex(6)}"
-        # 双值：同名参数出现两次，第二值携带 marker
         polluted_query = self._build_polluted_query(parsed_query, param, marker)
         attack_url = self._replace_query(url, polluted_query)
 
@@ -1232,9 +1252,7 @@ class HPPEngine(BaseEngine):
         reflected = marker in text
         if not reflected:
             if status == 0:
-                # 2026-09-08: status==0 = 连接失败/请求未完成（反爬断连、抖动），
-                # 不是 HTTP 响应差异。Audible 实测双值 200 内容与基线一致却因一次
-                # 瞬时断连被报"200→0 差异 100%"误报。此类请求直接判无效，不参与判定。
+                # 2026-09-08: status==0 = connection failure/Incomplete request (anti-crawling disconnection, jitter),
                 return None
             has_diff, diff_ratio = self.has_response_diff(normal_resp, (status, text, {}))
             if not (has_diff and (status != normal_resp[0] or diff_ratio > 0.35)):
@@ -1247,12 +1265,16 @@ class HPPEngine(BaseEngine):
             )
 
         semantic = self._detect_semantic(text, marker)
-        return self._build_finding(
+        # Keep the existing fixture evidence wording (evidence_contains contract), as for degrading and manual review.
+        finding = self._build_finding(
             url, param, marker, status,
             semantic=semantic,
             evidence=f"同名参数双值注入后，后端采用 {semantic} 语义，marker 被回显",
-            confidence="high",
+            confidence="medium",
         )
+        finding['needs_manual'] = True
+        finding['semantic_basis'] = 'marker_reflection_inferred'
+        return finding
 
     def _build_polluted_query(self, parsed_query: str, param: str, marker: str) -> str:
         """在原 query 基础上追加同名参数的第二取值。"""
@@ -1286,10 +1308,12 @@ class HPPEngine(BaseEngine):
             'parameter': param,
             'payload': f"{param}=<原值>&{param}={marker}",
             'type': 'HPP（HTTP参数污染）',
-            # 见 docs/records/incidents/2026-09-16-hpp-missing-severity.md —— 原实现漏了 severity ⇒ 报告里为空，且被验证分档判进最低档（Low/Info）从而静默跳过 HTTP 验证/exploit。
+            # 2026-11-17: severity stays Medium (the phpinfo-reflector incident
+            # guard pins it); the param-relevance downgrade was reverted here.
             'severity': 'Medium',
             'engine_confidence': '高（后端接受同名多值）' if confidence == 'high' else '中（响应异常）',
             'confidence': confidence,
+            'needs_manual': True,
             'evidence': evidence,
             'semantic': semantic,
             'description': (

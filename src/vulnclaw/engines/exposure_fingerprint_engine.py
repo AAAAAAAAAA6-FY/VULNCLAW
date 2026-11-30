@@ -38,7 +38,6 @@ _RULES_PATH = os.path.join(
     "core", "data", "exposure_rules.yaml",
 )
 
-# 进程内缓存（规则是静态数据，无需每次扫描重读）
 _RULES_CACHE: Optional[List[Dict]] = None
 
 
@@ -53,7 +52,7 @@ def load_exposure_rules(path: str = "") -> List[Dict]:
         return _RULES_CACHE
     p = path or _RULES_PATH
     try:
-        import yaml  # 局部导入：本模块被 glob 扫描时不应因缺依赖而炸
+        import yaml  # Local import: This module should not fail due to missing dependencies when scanned by glob
 
         with open(p, encoding="utf-8") as f:
             data = yaml.safe_load(f) or {}
@@ -69,7 +68,7 @@ def load_exposure_rules(path: str = "") -> List[Dict]:
             _RULES_CACHE = rules
         logger.debug(f"[ExposureFingerprint] 已加载 {len(rules)} 条暴露规则")
         return rules
-    except Exception as exc:  # noqa: BLE001 - 规则加载失败只影响本引擎
+    except Exception as exc:  # noqa: BLE001 - Rule loading failure only affects this engine
         logger.warning(f"[ExposureFingerprint] 规则加载失败（该引擎跳过）: {exc}")
         return []
 
@@ -79,27 +78,154 @@ class ExposureFingerprintEngine(BaseEngine):
 
     name = "exposure_fingerprint"
     description = "通用中间件/平台未授权暴露检测（规则驱动）"
+    # —— 模式C（2026-11-23 接线 7 个同事实模板，只背书不替代）——
+    NUCLEI_TEMPLATE_IDS = (
+        "nacos-auth-bypass", "nacos-authentication-bypass", "nacos-info-leak",
+        "solr-admin-query", "solr-panel-exposure",
+        "prometheus-metrics", "prometheus-log",
+    )
+    NUCLEI_REQUIRED_SLICES = ("http/exposed-panels", "http/misconfiguration", "http/exposures")
 
     def __init__(self, *args, **kwargs):
         self._rules_path = kwargs.pop("rules_path", "")
         super().__init__(*args, **kwargs)
 
+    # 同事实判定表：template_id → 路径判定（端点级）。逐 id 收口，防按 id 子串乱背书；
+    # Confluence 两个 type / Solr 版本信息 type 全库无同事实模板 ⇒ 如实缺席（不背书）。
+    _SAME_FACT_BY_TEMPLATE = {
+        'nacos-auth-bypass': lambda p: p in ('/nacos/v1/auth/users', '/v1/auth/users'),
+        'nacos-authentication-bypass': lambda p: p in ('/nacos/v1/auth/users', '/v1/auth/users'),
+        'nacos-info-leak': lambda p: '/v1/cs/configs' in p,
+        'solr-admin-query': lambda p: p.startswith('/solr/admin') or p == '/admin',
+        'solr-panel-exposure': lambda p: p.startswith('/solr'),
+        'prometheus-metrics': lambda p: p in ('/metrics', '/api/metrics'),
+        'prometheus-log': lambda p: p in ('/prometheus', '/actuator/prometheus'),
+    }
+
+    @staticmethod
+    def _norm_path(url: str) -> str:
+        """取 url 的 path（去尾斜杠），用于端点级同事实比对。"""
+        try:
+            from urllib.parse import urlsplit
+            return (urlsplit(str(url or '').strip()).path or '').rstrip('/')
+        except Exception:
+            return ''
+
+    @staticmethod
+    def _tool_origin(url: str) -> str:
+        """提取 scheme://netloc（小写），用于同源比对。"""
+        try:
+            from urllib.parse import urlsplit
+            _p = urlsplit(str(url or '').strip())
+            return f'{_p.scheme.lower()}://{_p.netloc.lower()}'
+        except Exception:
+            return ''
+
+    def _apply_tool_backing(self, findings: List[Dict], target: str = '') -> List[Dict]:
+        """给引擎行补 nuclei 模板出处（模式C：只背书、不替代、不新增条目）。
+
+        2026-11-23 接线 7 个同事实模板（nacos-auth-bypass / nacos-authentication-bypass /
+        nacos-info-leak / solr-admin-query / solr-panel-exposure / prometheus-metrics /
+        prometheus-log）：
+        · require_slices 只写暴露面板线实际请求过的三切片（phases_recon._panel_slices），
+          绝不混入 CVE 线的 severity:critical,high（AND 子集判定，缺席即整引擎退自研）；
+        · 同事实判定 = 同 origin + 端点级路径**相等**（命中路径 == 引擎行路径）
+          + _SAME_FACT_BY_TEMPLATE 逐 id 语义收口；
+        · 模板档位不覆盖引擎档位，只补 judged_by/template_id/tool_severity/证据后缀；
+        · 零网络请求；异常 ⇒ log_debug 后原样返回。
+        """
+        if not findings:
+            return findings
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                target,
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'暴露指纹工具背书查询失败: {e}')
+            return findings
+        if not _hits:
+            return findings
+        for _f in findings:
+            if not isinstance(_f, dict) or not _f:
+                continue
+            _fpath = self._norm_path(str(_f.get('url') or ''))
+            _forigin = self._tool_origin(str(_f.get('url') or ''))
+            if not _fpath or not _forigin:
+                continue
+            for _h in _hits:
+                _tid = str(_h.get('template_id') or '').strip()
+                _checker = self._SAME_FACT_BY_TEMPLATE.get(_tid)
+                if not _checker:
+                    continue
+                _h_url = str(_h.get('url') or '') or str(_h.get('parameter') or '')
+                if self._tool_origin(_h_url) != _forigin:
+                    continue
+                _hpath = self._norm_path(str(_h.get('parameter') or '') or _h_url)
+                # 端点级相等门：命中路径必须与引擎行路径一致（否则是同主机不同端点的事实）
+                if not _hpath or _hpath != _fpath:
+                    continue
+                if not _checker(_hpath):
+                    continue
+                _f['judged_by'] = 'tool:nuclei'
+                _f['template_id'] = _tid
+                _f['tool_severity'] = _h.get('severity')
+                _f['tool_endorsement_scope'] = 'same-endpoint'
+                _f['evidence'] = str(_f.get('evidence') or '') + (
+                f"；工具模板 {_tid} 独立命中同一事实（模板档位 {_h.get('severity')}，"
+                    '同一主机同路径族）'
+                )
+                break
+        return findings
+
+    # —— net 多协议面线（phases_recon._net_slices）的工具结论消费者（2026-11-24 接线）——
+    # 此前 net 线只 record_hits 入索引、无任何 require_slices 使用者（写后不读）。
+    # 本消费者与面板线消费模式同构（三态）：None=net 线没跑过（不产出，覆盖缺席如实）；
+    # []=跑过且该面干净（工具说干净，不自研二猜）；[..]=net 模板结论原样进报告
+    # （judged_by=tool:nuclei + template_id，零自研复核）。require_slices 与
+    # phases_recon._net_slices 逐字一致（守卫 tests/test_net_line.py 钉死漂移）。
+    _NET_REQUIRED_SLICES = ("network/detection", "network/exposures", "network/misconfig",
+                            "network/default-login", "network/enumeration")
+
+    def _net_tool_findings(self, target: str = '') -> List[Dict]:
+        """三态消费 net 线工具结论：None/[] → 不产出；[..] → tool_finding 原样交出。"""
+        if not str(target or '').strip():
+            return []
+        try:
+            from vulnclaw.core.tool_judges import exposure_findings
+            _rows = exposure_findings(
+                target,
+                require_slices=self._NET_REQUIRED_SLICES,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'net 多协议面工具结论查询失败: {e}')
+            return []
+        return [r for r in (_rows or []) if isinstance(r, dict)]
+
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
+        net_rows = self._net_tool_findings(target=str(target or ''))
         rules = load_exposure_rules(self._rules_path)
         if not rules:
-            return []
+            return net_rows
         base = str(target or "").split("?")[0].rstrip("/")
         if not base:
-            return []
+            return net_rows
         findings: List[Dict] = []
         for rule in rules:
             try:
                 findings.extend(await self._scan_rule(base, rule, session))
-            except Exception as exc:  # noqa: BLE001 - 单规则异常不影响其他规则
+            except Exception as exc:  # noqa: BLE001 - Single rule exception does not affect other rules
                 logger.debug(
                     f"[ExposureFingerprint] 规则 {rule.get('id')} 异常（跳过）: {exc}"
                 )
-        return findings
+        findings.extend(net_rows)
+        return self._apply_tool_backing(findings, target=str(target or ""))
 
     async def _scan_rule(self, base: str, rule: Dict, session) -> List[Dict]:
         """单条规则：指纹 →（可选指纹本身即漏洞面）→ probes →（可选降级提示）。"""
@@ -112,7 +238,6 @@ class ExposureFingerprintEngine(BaseEngine):
         if fp_re is None and fp.get("pattern"):
             fp_re = re.compile(fp["pattern"], re.I)
         want_status = int(fp.get("status", 200))
-        # 铁律：指纹未命中直接跳过（防止通用页面误报）
         if not fp_resp or fp_resp[0] != want_status or not (fp_re and fp_re.search(fp_resp[1] or "")):
             return []
 
@@ -121,11 +246,9 @@ class ExposureFingerprintEngine(BaseEngine):
         )
         out: List[Dict] = []
 
-        # 1) 指纹响应本身即构成漏洞面（Solr cores 未授权）
         if isinstance(rule.get("fingerprint_finding"), dict):
             out.append(self._build(base + fp_path, rule["fingerprint_finding"], fp_resp[1]))
 
-        # 2) 漏洞面探测
         hit = False
         for pr in rule.get("probes") or []:
             if not isinstance(pr, dict):
@@ -143,7 +266,6 @@ class ExposureFingerprintEngine(BaseEngine):
                 if rule.get("stop_on_first_hit", True):
                     break
 
-        # 3) 指纹命中但漏洞面均未命中 → 降级提示（Confluence AppLinks）
         if not hit and isinstance(rule.get("fallback_finding"), dict):
             out.append(self._build(base + fp_path, rule["fallback_finding"], fp_resp[1]))
 
@@ -165,7 +287,7 @@ class ExposureFingerprintEngine(BaseEngine):
         rec = str(spec.get("recommendation") or "")
         try:
             desc = desc.format(url=url)
-        except Exception:  # noqa: BLE001 - 占位符异常不阻断出 finding
+        except Exception:  # noqa: BLE001 - Placeholder exception does not block finding
             pass
         return {
             "url": url,

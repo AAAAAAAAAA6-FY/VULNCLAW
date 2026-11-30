@@ -38,7 +38,6 @@ SHODAN_HOST_API = "https://api.shodan.io/shodan/host/{ip}"
 CENSYS_HOST_API = "https://search.censys.io/api/v2/hosts/{ip}"
 MAX_INTEL_IPS = settings.intel_max_ips
 
-# Shodan product / module → 引擎可用的服务类型提示（用于 payload 决策与 Nuclei tags）
 _SERVICE_HINTS: Dict[str, List[str]] = {
     "nginx": ["nginx"],
     "apache": ["apache", "php"],
@@ -265,18 +264,15 @@ async def resolve_ip(host: str) -> Optional[str]:
     if not host:
         return None
     host = host.strip()
-    # netloc 可能带端口（host:port）
     if host.count(":") == 1:
         host = host.split(":")[0]
-    # 已是 IP 直接返回
     try:
         socket.inet_aton(host)
         return host
     except OSError:
         audit_suppressed()
     try:
-        # 协程内必须用 get_running_loop()：get_event_loop() 在 3.12+ 的 running-loop
-        # 上下文已弃用（DeprecationWarning），未来版本在无 running loop 时直接抛错。
+        # Must use get_running_loop() within coroutines: get_event_loop() in 3.12+ running-loop
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, socket.gethostbyname, host)
     except Exception:  # noqa: BLE001
@@ -365,7 +361,6 @@ async def enrich_brief_with_intel(
     else:
         logger.info("🌐 [情报] 未配置 SHODAN/CENSYS 凭据，跳过 IP 反查；FOFA 域名测绘继续")
 
-    # --- FOFA：域名资产测绘（与 IP 反查并列的独立情报源）---
     fofa_assets: List[Dict] = []
     if fofa_on and domain:
         try:
@@ -405,7 +400,6 @@ async def enrich_brief_with_intel(
             merged["ports"] = sorted(set(merged["ports"]) | set(fofa_ports))
     brief["intel"] = merged
 
-    # 情报服务类型并入 tech_stack，供引擎与 Nuclei tags 复用
     for hint in merged["service_hints"]:
         stack = brief.setdefault("tech_stack", [])
         if hint not in stack:

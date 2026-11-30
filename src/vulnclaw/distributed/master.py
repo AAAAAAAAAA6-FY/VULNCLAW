@@ -39,9 +39,9 @@ class DistributedMaster:
     管理任务分发、Worker 监控和故障转移。
     """
 
-    HEARTBEAT_TIMEOUT = settings.master_heartbeat_timeout_s  # 秒
-    HEARTBEAT_CHECK_INTERVAL = settings.master_heartbeat_check_interval_s  # 检查间隔
-    TASK_TIMEOUT = 600  # 单任务超时 10 分钟
+    HEARTBEAT_TIMEOUT = settings.master_heartbeat_timeout_s
+    HEARTBEAT_CHECK_INTERVAL = settings.master_heartbeat_check_interval_s
+    TASK_TIMEOUT = 600  # Single task timeout 10 minutes
 
     def __init__(
         self,
@@ -83,7 +83,6 @@ class DistributedMaster:
 
         return self._redis
 
-    # --- 任务管理 ---
 
     async def _ensure_stream(self) -> None:
         """P3-3: 确保任务 Stream 与消费组存在（Redis Stream 队列）。"""
@@ -93,7 +92,7 @@ class DistributedMaster:
             await self._redis.xgroup_create(
                 stream_key, group_name, id="0", mkstream=True
             )
-        except Exception:  # noqa: BLE001 - 消费组已存在
+        except Exception:  # noqa: BLE001 - Consumer group already exists
             audit_suppressed()
 
     async def submit_task(self, task: Dict) -> str:
@@ -112,20 +111,15 @@ class DistributedMaster:
         task["submitted_at"] = time.time()
         task["status"] = "pending"
 
-        # P2-19 编排端口协议：投递前自检信封。
-        # 仍是"只告警不阻断"——Master 是生产者，`submit_batch` 里单条异常会中断整批；
-        # 真正的 fail-closed 闸门在**消费侧**：worker.pull_task 对同一份判据做致命阻断
-        # （丢弃 + ACK + 记 error 台账）。这里告警是为了让"投出去的东西有问题"可观测。
         fatal = envelope_fatal_errors(
             "task", task, task.get("protocol_version", PROTOCOL_VERSION))
         if fatal:
             logger.warning(
                 f"⚠️ [Master] 任务信封结构不合规（仍投递，worker 将拒收）: {fatal}")
-        # P3-3: 任务 TTL（默认 单任务超时 + 60s 余量）
+        # P3-3: Task TTL (default: single task timeout + 60s buffer)
         if "ttl" not in task:
             task["ttl"] = self.TASK_TIMEOUT + 60
 
-        # 存入任务状态（P0-9：同时写 Redis，Master 重启后仍可查到已提交任务）
         status = {
             "status": "pending",
             "submitted_at": task["submitted_at"],
@@ -136,13 +130,10 @@ class DistributedMaster:
         self._task_status[task_id] = status
         await self._persist_task_status(task_id, status)
 
-        # 任务签名（2026-10-03）：Redis 无认证 ⇒ 配置 DISTRIBUTED_TASK_HMAC_KEY 后
-        # 投递方签名、消费方验签。**未配置时只打显著告警，不阻断**（单机默认用法）。
-        # 必须在所有字段定稿（task_id/submitted_at/status/ttl）之后签名。
+        # Must be signed after all fields (task_id/submitted_at/status/ttl) are finalized.
         warn_unsigned_transport("master")
         sign_task(task)
 
-        # 推入 Stream 队列（多 worker 消费组公平分发）
         await self._ensure_stream()
         await self._redis.xadd(
             f"{self._prefix}:tasks",
@@ -180,7 +171,7 @@ class DistributedMaster:
                 keys.extend(batch or [])
                 if not cursor or cursor == "0":
                     break
-        except Exception as exc:  # noqa: BLE001 - 老服务端无 SCAN → 回退
+        except Exception as exc:  # noqa: BLE001 - Old server lacks SCAN → fallback
             logger.warning(f"⚠️ [Master] SCAN 不可用，回退 KEYS: {exc}")
             keys = await self._redis.keys(pattern)
         return keys
@@ -209,22 +200,16 @@ class DistributedMaster:
 
         start = time.time()
         while time.time() - start < timeout:
-            # P0-9：本地没有（Master 重启过）→ 回源 Redis 持久状态
             status = self._task_status.get(task_id) or await self._load_task_status(task_id)
             if status.get("status") == "completed":
                 return status.get("result")
             if status.get("status") == "failed":
                 return {"error": status.get("error", "unknown")}
 
-            # 从结果队列检查
             result_key = f"{self._prefix}:result:{task_id}"
             result_data = await self._redis.get(result_key)
             if result_data:
                 result = json.loads(result_data)
-                # T14 修复：本地为空（master 重启）时先回源 Redis 再合并。
-                # 旧写法 `setdefault(task_id, {})` 会用"只有 completed 字段"的
-                # 残缺状态**覆写** Redis 里带 submitted_at/assigned_to 的完整状态
-                # —— 状态退化后无法回答"这个任务是谁在什么时候领走的"。
                 entry = self._task_status.get(task_id) \
                     or await self._load_task_status(task_id) or {}
                 entry.update({"status": "completed", "result": result,
@@ -238,7 +223,6 @@ class DistributedMaster:
         logger.warning(f"⚠️ [Master] 任务 {task_id} 等待超时 ({timeout}s)")
         return None
 
-    # --- Worker 管理 ---
 
     async def register_worker(self, worker_id: str, capabilities: List[str]) -> bool:
         """注册 Worker。
@@ -284,10 +268,8 @@ class DistributedMaster:
         now = time.time()
         heartbeat_key = f"{self._prefix}:heartbeat:{worker_id}"
 
-        # 设置心跳，TTL = HEARTBEAT_TIMEOUT
         await self._redis.setex(heartbeat_key, self.HEARTBEAT_TIMEOUT, str(now))
 
-        # 更新 worker 信息
         await self._redis.hset(
             f"{self._prefix}:worker:{worker_id}",
             mapping={
@@ -336,7 +318,7 @@ class DistributedMaster:
                 return None
             task = json.loads(raw)
             return task.get("task_id") if isinstance(task, dict) else None
-        except Exception:  # noqa: BLE001 - 非 JSON / 结构异常 → 视为未知，走 msg_id 去重
+        except Exception:  # noqa: BLE001 - Non-JSON/structure errors treated as unknown, use msg_id for deduplication
             return None
 
     async def handle_dead_worker(self, worker_id: str) -> int:
@@ -352,14 +334,9 @@ class DistributedMaster:
         """
         await self._connect()
 
-        # 查找该 worker 正在执行的任务
-        # P1-13：`KEYS` 会阻塞 Redis 主线程 → 改 SCAN 增量迭代（大集群恢复不再拖垮 Redis）
         pattern = f"{self._prefix}:assigned:{worker_id}:*"
         keys = await self._scan_keys(pattern)
 
-        # P0-10：同一任务可能同时出现在「分配记录」与「消费组 PEL」两处
-        # （worker 拉取后写了 assigned 记录，却在 XACK 前崩溃）。两条路径都重投递
-        # 会造成重复执行，因此按 task_id 全局去重，只投递一次。
         requeued = 0
         delivered: set = set()
         for key in keys:
@@ -368,31 +345,27 @@ class DistributedMaster:
                 task = json.loads(task_data)
                 task_id = task.get("task_id") or key.rsplit(":", 1)[-1]
                 if task_id in delivered:
-                    # 同批次重复记录（同 task_id 多键）→ 只清理不重投
                     await self._redis.delete(key)
                     continue
                 task["status"] = "pending"
                 task["requeued_from"] = worker_id
                 task["requeued_at"] = time.time()
 
-                # 重新入队
                 await self._redis.xadd(
                     f"{self._prefix}:tasks",
                     {"task": json.dumps(task, default=str)},
                 )
-                # 删除原分配记录
                 await self._redis.delete(key)
                 delivered.add(task_id)
                 requeued += 1
 
-        # P3-3: 消费组 pending 重分配（worker 崩溃未 XACK 的消息）
         stream_key = f"{self._prefix}:tasks"
         group_name = f"{self._prefix}:workers"
         try:
             pending = await self._redis.xpending_range(
                 stream_key, group_name, "-", "+", 50, worker_id
             )
-        except Exception:  # noqa: BLE001 - 组/流不存在或语法不支持
+        except Exception:  # noqa: BLE001 - Group/stream does not exist or syntax is not supported
             pending = []
         for entry in pending or []:
             msg_id = entry.get("message_id") if isinstance(entry, dict) else entry[0]
@@ -404,10 +377,8 @@ class DistributedMaster:
                 data = []
             task_id = self._task_id_of_message(data)
             dedupe_key = task_id or f"msg:{msg_id}"
-            # 取回后 ACK 再从队尾重新投递，避免消息卡死在死 worker 名下
             await self._redis.xack(stream_key, group_name, msg_id)
             if dedupe_key in delivered:
-                # 已由分配记录路径重投递 → 仅 ACK，避免二次投递
                 continue
             if data:
                 fields = data[0][1]
@@ -415,13 +386,11 @@ class DistributedMaster:
                 delivered.add(dedupe_key)
                 requeued += 1
 
-        # 从 workers 集合移除
         await self._redis.srem(f"{self._prefix}:workers", worker_id)
 
         logger.warning(f"⚠️ [Master] Worker {worker_id} 离线，重新入队 {requeued} 个任务")
         return requeued
 
-    # --- 监控循环 ---
 
     async def start_monitor(self) -> None:
         """启动 Worker 监控循环。"""
@@ -433,7 +402,7 @@ class DistributedMaster:
                 health = await self.check_workers()
                 for dead_worker in health["dead"]:
                     await self.handle_dead_worker(dead_worker)
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.warning(f"⚠️ [Master] 监控异常: {exc}")
 
             await asyncio.sleep(self.HEARTBEAT_CHECK_INTERVAL)
@@ -445,7 +414,6 @@ class DistributedMaster:
             await self._redis.close()
         logger.info("🛑 [Master] 已停止")
 
-    # --- 状态查询 ---
 
     async def get_cluster_status(self) -> Dict:
         """获取集群状态。"""
@@ -454,7 +422,7 @@ class DistributedMaster:
         health = await self.check_workers()
         try:
             task_queue_len = await self._redis.xlen(f"{self._prefix}:tasks")
-        except Exception:  # noqa: BLE001 - Stream 不存在时视为空队列
+        except Exception:  # noqa: BLE001 - Treat non-existent stream as empty queue
             task_queue_len = 0
         result_queue_len = await self._redis.llen(f"{self._prefix}:results")
 

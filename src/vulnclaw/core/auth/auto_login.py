@@ -11,9 +11,8 @@
 from typing import Dict, List, Optional
 
 
-# 检查 Playwright 是否可用
 try:
-    from playwright.async_api import async_playwright  # noqa: F401  (可用性探测)
+    from playwright.async_api import async_playwright  # noqa: F401 (Availability probe)
     HAS_PLAYWRIGHT = True
 except ImportError:
     HAS_PLAYWRIGHT = False
@@ -49,7 +48,7 @@ async def auto_login_and_get_cookie(
         print("❌ Playwright 导入失败")
         return None
 
-    # 选择器/成功标识：显式参数 > settings 配置 > 默认值（硬编码仅作最后兜底）
+    # Selector/success identifier: explicit parameters > settings configuration > default value (hardcoded as a last resort)
     try:
         from vulnclaw.config.settings import settings as _st
     except Exception:  # noqa: BLE001
@@ -93,11 +92,11 @@ async def auto_login_and_get_cookie(
                     print(f"❌ 登录失败，未检测到成功标识: {success_indicator}")
                     await browser.close()
                     return None
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
                 print(f"❌ 自动登录异常: {e}")
                 await browser.close()
                 return None
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
         print(f"❌ Playwright 启动失败: {e}")
         return None
 
@@ -115,7 +114,7 @@ def _persist_login_cookies(login_url: str, cookie_dict: Dict[str, str]) -> None:
         if host:
             seed_cookie_for_domain(
                 host, "; ".join(f"{k}={v}" for k, v in cookie_dict.items()))
-    except Exception as exc:  # noqa: BLE001 - 落盘失败不影响登录结果返回
+    except Exception as exc:  # noqa: BLE001 - Disk write failure does not affect login result return
         print(f"⚠️ 登录态落盘失败（不影响返回）: {exc}")
 
 
@@ -150,7 +149,6 @@ async def auto_login_multiple_accounts(
             headless=headless,
         )
         if cookies:
-            # 提取域名
             domain = login_url.split("/")[2] if "://" in login_url else login_url
             results.append({
                 "domain": domain,
@@ -161,7 +159,6 @@ async def auto_login_multiple_accounts(
 
 
 # ============================================================
-# 导出
 # ============================================================
 __all__ = [
     'auto_login_and_get_cookie',

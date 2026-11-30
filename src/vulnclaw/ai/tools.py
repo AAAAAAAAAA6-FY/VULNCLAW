@@ -26,7 +26,6 @@ from vulnclaw.core.utils import async_get, get_shared_session
 from typing import Dict, List, Optional
 from vulnclaw.dashboard.server import ScanEvent, emit_event
 
-# ===== 修复：从合并文件导入引擎（而非单文件） =====
 from vulnclaw.engines.web_engines import (
     SQLiEngine, XSSEngine, LFIEngine,
     CMDIEngine, NoSQLEngine, SSTIEngine
@@ -57,12 +56,11 @@ class BaseTool:
         {"name": "url", "type": "string", "required": True, "description": "目标URL"},
         {"name": "param", "type": "string", "required": False, "description": "要测试的参数名（可选，不提供则执行全局检测）"},
     ]
-    # A5.1: 统一 Tool Schema 元数据——参数/危险级/超时/输出裁剪规则/类别
-    #   safe=常规检测 / guarded=主动侦察或注入验证 / dangerous=真实利用（需 DangerGuard）
+    # A5.1: Unify Tool Schema metadata — parameters/danger level/timeout/output truncation rules/category
     danger_level: str = "safe"
-    timeout: int = 60                  # 执行超时（秒）
-    category: str = "engine"           # engine=内置检测引擎 / cli=外部工具
-    clip_fields: tuple = ("stdout", "stderr", "summary")  # 喂 LLM 前需裁剪的字段
+    timeout: int = 60                  # Execution timeout (seconds)
+    category: str = "engine"
+    clip_fields: tuple = ("stdout", "stderr", "summary")
 
     def get_schema(self) -> Dict:
         """A5.1: 声明式统一 Schema——注册即入 Agent 可用清单，新增工具零改 dispatcher。"""
@@ -88,14 +86,13 @@ def create_tool(engine_class, custom_name: str = None, custom_desc: str = None):
     tool_desc = custom_desc or getattr(engine_class, 'description', f'{tool_name} 漏洞检测')
 
     class DynamicTool(BaseTool):
-        # 注意：Python 类体作用域里不能直接读取同名闭包变量 (name=name / desc=desc 会 NameError)，
-        # 因此用不同名字的外层变量显式赋值，避免创建 TOOL_REGISTRY 时模块级导入失败。
+        # Note: Directly reading the same-named closure variable in the scope of a Python class body (name=name / desc=desc will raise NameError)
+        # Therefore, use outer variables with different names to explicitly assign, to avoid module-level import failure when creating TOOL_REGISTRY.
         name = tool_name
         description = tool_desc
         _engine_instance = None
 
         async def execute(self, url: str, param: str = None, **kwargs) -> Dict:
-            # 延迟初始化引擎
             if self._engine_instance is None:
                 self._engine_instance = engine_class()
                 if hasattr(self._engine_instance, 'max_payloads'):
@@ -108,7 +105,7 @@ def create_tool(engine_class, custom_name: str = None, custom_desc: str = None):
                 if param is not None:
                     try:
                         normal_resp = await async_get(url, session=session, timeout=settings.request_timeout)
-                    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                         return {"error": f"获取正常响应失败: {e}"}
 
                     parsed_query = url.split('?')[1] if '?' in url else ''
@@ -133,14 +130,13 @@ def create_tool(engine_class, custom_name: str = None, custom_desc: str = None):
                         return {"type": "漏洞", "subtype": self.name, "data": result}
                     return {"type": "info", "message": f"全局检测未发现 {self.name} 漏洞"}
 
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.error(f"工具 {self.name} 执行异常: {e}")
                 return {"error": str(e)}
 
     return DynamicTool
 
 
-# ===== 注册所有引擎（使用合并后的类） =====
 ENGINE_CONFIGS = [
     (SQLiEngine, None, None),
     (XSSEngine, None, None),
@@ -182,7 +178,6 @@ for engine_class, custom_name, custom_desc in ENGINE_CONFIGS:
     TOOL_REGISTRY[tool_instance.name] = tool_instance
 
 # ==================================================================
-# A5.2: 安全工具全集入册——外部 CLI 工具包装为 Agent 可运行时点选（非固定阶段）
 # ==================================================================
 def _host_of(url: str) -> str:
     """从 URL 提取主机名（供 nmap/naabu/subfinder 等主机级工具）。"""
@@ -196,8 +191,25 @@ def _split_extra(extra: str) -> List[str]:
     return shlex.split(extra) if extra else []
 
 
-# ffuf 的字典文件缓存路径（首次调用时由 settings.common_dirs 生成，进程内复用）
 _FFUF_WORDLIST_PATH: Optional[str] = None
+
+
+def _seclists_lines(filename: str) -> List[str]:
+    """读 SecLists 补充字典 settings.seclists_dir/<filename>（缺失/失败 → []）。
+
+    2026-11-25 SecLists 接入：内置 common_dirs 为基底，SecLists 为补充；
+    文件缺失或读取失败一律返回 []，行为退化为仅内置字典，不引入新崩溃。
+    """
+    try:
+        base = (settings.seclists_dir or "").strip()
+        path = os.path.join(base, filename) if base else ""
+        if not path or not os.path.isfile(path):
+            return []
+        with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+            return [ln.strip() for ln in fh
+                    if ln.strip() and not ln.lstrip().startswith("#")]
+    except Exception:  # noqa: BLE001 - 补充字典失败不得影响工具调用
+        return []
 
 
 def _ffuf_wordlist() -> str:
@@ -205,8 +217,9 @@ def _ffuf_wordlist() -> str:
 
     ⚠️ 2026-09-17：原 lambda 只传 `-u <url>/FUZZ`，实测 ffuf 缺 `-w` 会
     `rc=1` 并回落成打印帮助 → **AI 调用 ffuf 100% 失败**。
-    项目没有 wordlists 目录，唯一现成的目录字典是 `settings.common_dirs`
-    （563 条，与 DNS 爆破同源）。生成一次后在进程内复用；失败返回空串
+    2026-11-25 SecLists 接入（审计分册三 Top5-2）：以 `settings.common_dirs`
+    （563 条，与 DNS 爆破同源）为基底，去重合并 `settings.seclists_dir/common.txt`
+    （文件缺失/读取失败 → 仅内置字典）。生成一次后在进程内复用；失败返回空串
     （调用方退化为不带 `-w`，即与修复前行为一致，不引入新崩溃）。
     """
     global _FFUF_WORDLIST_PATH
@@ -214,6 +227,16 @@ def _ffuf_wordlist() -> str:
         return _FFUF_WORDLIST_PATH
     try:
         words = [str(w).strip() for w in (settings.common_dirs or []) if str(w).strip()]
+        # 2026-11-25 SecLists 接入：与引擎侧同口径——内置表先去重（实测含 31 条内部重复），
+        # 再增量合并补充字典（内置在前，SecLists 在后，全程去重）。
+        words = list(dict.fromkeys(words))
+        _seclists = _seclists_lines("common.txt")
+        if _seclists:
+            _known = set(words)
+            for _x in _seclists:
+                if _x and _x not in _known:
+                    words.append(_x)
+                    _known.add(_x)
         if not words:
             return ""
         fd, path = tempfile.mkstemp(suffix=".txt", prefix="ffuf_words_")
@@ -222,7 +245,7 @@ def _ffuf_wordlist() -> str:
         _FFUF_WORDLIST_PATH = path
         logger.debug(f"[ffuf] 已生成内置字典: {path}（{len(words)} 条）")
         return path
-    except Exception as exc:  # noqa: BLE001 - 字典生成失败不应影响工具调用
+    except Exception as exc:  # noqa: BLE001 - Dictionary generation failure should not affect tool calls
         logger.debug(f"[ffuf] 字典生成失败（将不带 -w 调用）: {exc}")
         return ""
 
@@ -262,8 +285,7 @@ class CLITool(BaseTool):
         from vulnclaw.core.tool_registry import run_tool
 
         extra = str(extra_args or "")
-        # A5.4: 工具+参数级 DangerGuard 审批（deny 拒绝 / prompt 交互确认 / allow 放行）。
-        # 黑名单（_blocked_patterns）是绝对禁止，优先于 guard（guard 可被 DANGEROUS_ALLOW 放行）。
+        # The blacklist (_blocked_patterns) is strictly forbidden, takes precedence over guard (guard can be allowed by DANGEROUS_ALLOW).
         for pat in self._blocked_patterns:
             if pat in extra:
                 logger.warning(f"🚫 [CLITool] {self.name} 拒绝危险参数: {pat}")
@@ -271,7 +293,7 @@ class CLITool(BaseTool):
 
         try:
             args = self._arg_builder(url, extra)
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return {"error": f"构造命令参数失败: {e}"}
 
         try:
@@ -279,9 +301,7 @@ class CLITool(BaseTool):
             if not guard.require_tool_approval(self.name, " ".join(args), f"{self.name} @ {url}"):
                 logger.warning(f"🚫 [DangerGuard] 工具 {self.name} 未获审批（工具级门禁）")
                 return {"error": f"工具 {self.name} 未获审批（DangerGuard 工具级门禁）", "guard_denied": True}
-        except Exception as _ge:  # noqa: BLE001
-            # 2026-10-03：fail-closed —— 原为 `logger.debug("放行兜底")`，等于
-            # "门卫坏了 = 工具直接执行"。与 core/tool_registry.py 的执行前拦截点一致。
+        except Exception as _ge:  # noqa: BLE001 - 门禁自身异常必须按拒绝处理（fail-closed 安全语义）
             logger.error(f"[DangerGuard] 工具级检查失败，按拒绝处理（fail-closed）: {_ge}")
             return {"error": f"工具级危险检查失败（fail-closed 拒绝）: {_ge}", "guard_denied": True}
 
@@ -304,9 +324,7 @@ def _register_cli_tools() -> int:
 
     危险级：nmap/naabu=guarded（主动网络扫描）；sqlmap=guarded（注入利用，危险参数黑名单）。
     """
-    # 2026-10-25 P2-5：本函数的可用性判定统一走治理层公开入口 tool_available。
-    # 见本文件 :418-425 的既有纪律注释：「可用性判定必须走 core.tool_registry.tool_available，
-    # 不能用 utils.get_tool_path」——此前 :341 那一处未执行该纪律，属声明与执行不一致。
+    # See existing discipline comments at :418-425 in this file: availability determination must go through core.tool_registry.tool_available,
     from vulnclaw.core.tool_registry import tool_available
 
     specs = [
@@ -322,9 +340,7 @@ def _register_cli_tools() -> int:
          lambda url, extra: ["url", url] + _split_extra(extra), "safe", 120, ()),
         ("gau", "从公开数据集（Wayback/CommonCrawl）拉取已知 URL",
          lambda url, extra: [_host_of(url)] + _split_extra(extra), "safe", 90, ()),
-        # 2026-10-15：`("waybackurls", "Wayback Machine 历史 URL 收集", …)` 已移除 ——
-        # 该工具与 gau 同能力/同候选链/同解析函数，实测 12.4s 返回 0 行而 gau 返回 7434 行
-        # ⇒ 已从治目、thirdparty 各清单与下载清单退役（见 TOOLS_10_GAP.md §4）。
+        # 2026-10-15: `("waybackurls", "Wayback Machine history URL collection", …)` has been removed ——
         ("subfinder", "子域名被动枚举",
          lambda url, extra: ["-d", _host_of(url)] + _split_extra(extra), "safe", 120, ()),
         ("naabu", "端口快速扫描",
@@ -340,27 +356,20 @@ def _register_cli_tools() -> int:
     ]
     registered = 0
     for name, desc, builder, level, timeout, blocked in specs:
-        # 2026-10-25 P2-5：改用 tool_available 而非 get_tool_path。
-        # 二者底层都是 resolve_tool_path（行为等价），但 tool_available 是**治理层
-        # 唯一公开的可用性判定**（内部 try/except 兜底、docstring 明确禁止 shutil.which）。
-        # AI 层直接调底层函数会让「治理层口径」与「AI 看到的工具状态」产生分歧，
-        # 也是 TOOL 文档所说「声明≠接线」的一处细形态。
+        # The only public availability determination** (internal try/except catch-all, docstring explicitly prohibits shutil.which).
         try:
             if not tool_available(name):
                 continue
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             continue
         TOOL_REGISTRY[name] = CLITool(name, desc, builder, level, timeout, blocked)
         registered += 1
     return registered
 
 
-#: AI 层的危险级词表（`dispatcher.py` 只识别 dangerous 一种，其余不阻断）；
-#: 与其平行的是 `core/danger_guard.py` 的 read/write/destructive 真实分级。
 _AI_LEVEL_FROM_DANGER = {"read": "safe", "write": "guarded", "destructive": "dangerous"}
 
 
-#: 已知的"输出到文件"旗标（用于判断调用方是否**已经**自己给了输出路径）。
 _OUTPUT_FLAG_TOKENS = frozenset({"-o", "--output", "-output", "-out", "--out"})
 
 
@@ -443,7 +452,7 @@ def _register_data_driven_tools() -> int:
         declared = raw.get("tools") or {}
         if not isinstance(declared, dict):
             return 0
-    except Exception as exc:  # noqa: BLE001 - 配置层异常绝不影响 AI 层可用性
+    except Exception as exc:  # noqa: BLE001 - Configuration layer exceptions do not affect AI layer availability
         logger.warning(f"⚠️ AI 工具数据驱动注册失败（沿用内置清单）: {exc}")
         return 0
 
@@ -452,21 +461,19 @@ def _register_data_driven_tools() -> int:
             if not isinstance(_entry, dict):
                 continue
             argv = _entry.get("ai_args")
-            # 无 ai_args = 该工具不适配 URL 模板（stdin 型/子命令型/长驻型），
-            # 见 tools.yaml 头部约定第 4/5 条 —— 如实跳过，不假装支持。
+            # See the 4th/5th agreements at the top of tools.yaml —— skip truthfully, do not pretend to support.
             if not isinstance(argv, list) or not argv:
                 continue
             if not all(isinstance(t, str) for t in argv):
                 continue
             if _name in TOOL_REGISTRY:
-                continue  # 内置 specs 优先，数据不得覆盖
+                continue  # Built-in specs take precedence, data must not override
             if not tool_available(_name):
                 continue
             _level = _AI_LEVEL_FROM_DANGER.get(_danger_level(_name), "safe")
             _timeout = int(_entry.get("timeout") or 120)
-            # `output_file: true` ⇒ builder 必须补 `-o <TMP_DIR 下的绝对路径>`，
-            # 否则工具把产物写进子进程当前目录（实测 fscan 在仓库根生成 result.json）。
-            # 旗标可用 `output_flag` 覆盖（默认 `-o`，本清单内 7 个 output_file 工具都吃 `-o`）。
+            # `output_file: true` ⇒ builder must supplement `-o <absolute path under TMP_DIR>`,
+            # Otherwise, the tool writes the output to the current directory of the subprocess (practically fscan generates result.json in the repository root).
             TOOL_REGISTRY[_name] = CLITool(
                 _name,
                 f"外部 CLI 工具 {_name}（参数模板来自 thirdparty/tools.yaml::ai_args）",
@@ -479,7 +486,7 @@ def _register_data_driven_tools() -> int:
                 _timeout,
             )
             registered += 1
-        except Exception as exc:  # noqa: BLE001 - 单条目隔离
+        except Exception as exc:  # noqa: BLE001 - Isolation of single entry
             logger.debug(f"AI 工具 '{_name}' 数据驱动注册跳过: {exc}")
     return registered
 
@@ -494,8 +501,7 @@ logger.info(
 
 
 # ==================================================================
-# A6.1 / A6.2 / A5.3: 原生 Agent 工具（浏览器 / 登录 / 受控沙箱）
-# 注：playwright 相关工具延迟导入，缺依赖时注册不报错，execute 时优雅降级。
+# Note: Delayed import of playwright-related tools, no error reported when missing dependencies, degrade gracefully during execution.
 # ==================================================================
 class BrowserAgentTool(BaseTool):
     """A6.1: BrowserAIAgent 注册为 Agent 工具——点击/填表/翻页由 LLM 逐步指令驱动。"""
@@ -504,7 +510,7 @@ class BrowserAgentTool(BaseTool):
     description = "AI 驱动的浏览器交互探索：自动点击/填表/翻页，捕获页面与 API 请求。用于 SPA/JS 渲染站点或需交互才能触达的端点。"
     category = "native"
     danger_level = "safe"
-    timeout = 120  # 工具长执行超时（浏览器交互，非子进程），保持原值不接入 subprocess_timeout
+    timeout = 120  # Tool long execution timeout (browser interaction, not subprocess), keep the original value without subprocess_timeout
     parameters = [
         {"name": "url", "type": "string", "required": True, "description": "起始 URL"},
         {"name": "use_profile_b", "type": "string", "required": False,
@@ -520,7 +526,7 @@ class BrowserAgentTool(BaseTool):
             agent = BrowserAIAgent()
             res = await agent.explore(url, use_profile_b=(str(use_profile_b).lower() == "true"))
             return {"type": "browser_result", "success": True, "data": res}
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - 浏览器自动化任何异常都转为结构化 error（工具边界，不向调用方抛栈）
             return {"type": "browser_result", "success": False, "error": str(e)}
 
 
@@ -531,7 +537,7 @@ class LoginAgentTool(BaseTool):
     description = "自动登录目标站点并提取 Cookie 回写会话管理（供后续引擎带认证态探测）。需提供账号密码与登录页选择器。"
     category = "native"
     danger_level = "guarded"
-    timeout = 120  # 工具长执行超时（登录流，非子进程），保持原值不接入 subprocess_timeout
+    timeout = 120  # Tool long execution timeout (login flow, not subprocess), keep the original value without subprocess_timeout
     parameters = [
         {"name": "login_url", "type": "string", "required": True, "description": "登录页 URL"},
         {"name": "username", "type": "string", "required": True, "description": "账号"},
@@ -561,11 +567,11 @@ class LoginAgentTool(BaseTool):
             try:
                 from vulnclaw.core.auth.session_manager import get_session_manager
                 get_session_manager().add_cookies(domain=domain, cookies=cookies)
-            except Exception as se:  # noqa: BLE001
+            except Exception as se:  # noqa: BLE001 - cookie 会话回写失败不阻断登录主流程（登录结果已成立）
                 logger.warning(f"[auto_login] cookie 回写会话管理失败: {se}")
             return {"success": True, "type": "login_result",
                     "domain": domain, "cookies": list(cookies.keys())}
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - 登录工具任何异常转结构化失败结果（工具边界）
             return {"success": False, "error": str(e)}
 
 
@@ -583,14 +589,10 @@ class SandboxTool(BaseTool):
     ]
 
     async def execute(self, command: str, args: str = "", **kwargs) -> Dict:
-        # 2026-10-05 门禁下沉（铁律10：`run_tool` 不含工具级门禁 ⇒ 新增直连点静默失守）。
-        # 背景：本工具此前**自身无门禁**，安全性完全依赖 `ai/dispatcher.py:1290` 的
-        #   fail-closed 兜底。但 `execute_tool` 是公共入口，`core/mcp_server.py:1547/1577`
-        #   会**直连**它 ⇒ 任何新增直调点都会静默绕过 DangerGuard。
-        # 处置：按 `core/tool_registry.py:944` 的同型范本（`remote_task_execution`）
-        #   把门禁放进 execute 自身，dispatcher 那层退化为纵深防御而非唯一防线。
-        # op 名不是硬编码 `"shell_command_exec"` 而是查表：`shell → shell_command_exec`
-        #   （`core/danger_guard.py::TOOL_DANGER_PROFILES` 别名表，单一数据源）。
+        # 2026-10-05 Gate descent (Iron Rule 10: `run_tool` does not contain tool-level gate ⇒ new silent breach at direct connection point).
+        # Background: This tool previously**had no gate**, security was completely dependent on `ai/dispatcher.py:1290`
+        # putting the gate into execute itself, dispatcher level degraded to depth defense rather than the only defense line.
+        # The op name is not hardcoded `"shell_command_exec"` but is looked up: `shell → shell_command_exec`
         try:
             from vulnclaw.core.danger_guard import guard
             _op = guard.tool_danger_op(self.name)
@@ -601,8 +603,8 @@ class SandboxTool(BaseTool):
                     "cmd": command,
                     "guard_denied": True,
                 }
-        except Exception as exc:  # noqa: BLE001
-            # fail-closed：门卫自身异常时**不得放行**（与 dispatcher:1296-1300 同口径）
+        except Exception as exc:  # noqa: BLE001 - 守门人自身异常必须拒绝执行（fail-closed，不得放行）
+            # fail-closed: Do not allow passage when the gatekeeper itself has an exception (in line with dispatcher:1296-1300).
             logger.error(f"[DangerGuard] shell 沙箱审批异常，拒绝执行（fail-closed）: {exc}")
             return {
                 "success": False,
@@ -623,7 +625,7 @@ def _register_native_tools() -> int:
             inst = ToolClass()
             TOOL_REGISTRY[inst.name] = inst
             registered += 1
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - 单工具注册失败不阻断其余工具注册（注册循环隔离）
             logger.warning(f"⚠️ 原生工具 {ToolClass.__name__} 注册失败: {e}")
     return registered
 
@@ -643,7 +645,7 @@ def _fix_tool_args(tool, kwargs: Dict, err: str) -> Optional[Dict]:
             p.get("name") for p in (getattr(tool, "parameters", None) or [])
             if isinstance(p, dict) and p.get("name")
         ]
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 无 parameters 属性的工具视为无 schema（schema 是可选能力）
         return None
     if not schema:
         return None
@@ -661,14 +663,12 @@ async def execute_tool(name: str, **kwargs) -> Dict:
     if name not in TOOL_REGISTRY:
         return {"error": f"未知工具: {name}"}
     tool = TOOL_REGISTRY[name]
-    # PGEN-EVENT: 工具调用前广播（覆盖最广——所有引擎/工具调用都过此入口）
     await emit_event(ScanEvent.TOOL_CALL_LOG, {"phase": "call", "tool": name})
     try:
         result = await tool.execute(**kwargs)
         await emit_event(ScanEvent.TOOL_CALL_LOG, {"phase": "done", "tool": name, "ok": True})
         return result
     except TypeError as e:
-        # PGEN-TCF: 参数类错误 → 按 schema 修复后重试一次（对齐 PentAGI tool_call_fixer）
         fixed = _fix_tool_args(tool, kwargs, str(e))
         if fixed is None:
             logger.error(f"工具 {name} 参数错误（修复失败）: {e}")
@@ -681,11 +681,11 @@ async def execute_tool(name: str, **kwargs) -> Dict:
             result = await tool.execute(**fixed)
             await emit_event(ScanEvent.TOOL_CALL_LOG, {"phase": "done", "tool": name, "ok": True, "fixed": True})
             return result
-        except Exception as e2:  # noqa: BLE001
+        except Exception as e2:  # noqa: BLE001 - 修复参数重试仍失败 ⇒ 结构化错误返回（工具边界）
             logger.error(f"工具 {name} 修复后仍失败: {e2}")
             await emit_event(ScanEvent.TOOL_CALL_LOG, {"phase": "error", "tool": name, "fixed": True})
             return {"error": str(e2)}
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.error(f"工具 {name} 执行异常: {e}")
         await emit_event(ScanEvent.TOOL_CALL_LOG, {"phase": "error", "tool": name})
         return {"error": str(e)}
@@ -712,7 +712,6 @@ class ReactToolLoop:
         )
         self._local_idx = 0
 
-    # ---------------- 工具/开关 ----------------
     @staticmethod
     def _clip(text: object, limit: int) -> str:
         text = str(text or "")
@@ -727,7 +726,7 @@ class ReactToolLoop:
     def _get_llm(self):
         if self.llm is not None:
             return self.llm
-        from vulnclaw.ai.core import get_llm_client  # 局部导入避免模块循环
+        from vulnclaw.ai.core import get_llm_client
 
         return get_llm_client()
 
@@ -745,7 +744,6 @@ class ReactToolLoop:
             return {"action": "finish", "conclusion": str(raw)[:500]}
         return raw
 
-    # ---------------- 核心步骤 ----------------
     async def think(self, llm, tools: List[str], target: Optional[str],
                     context: List[Dict]) -> Dict:
         """决策下一步：取值 tools 清单里尚未耗尽策略的可调用工具（本地启发式），
@@ -761,7 +759,7 @@ class ReactToolLoop:
             f"- 调用 {s.get('tool', '?')}: {ReactToolLoop._clip(s.get('observation'), 500)}"
             for s in context[-6:]
         ) or "(尚无观察)"
-        # T12: 收口到注册表（reacttool.think），逐字保留、只换引用（% 语义 -> {key}）。
+        # T12: Close to registry (reacttool.think), retain characters, replace references only (% semantics -> {key}).
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -801,7 +799,7 @@ class ReactToolLoop:
                 tool, url=target or "", extra_args=extra_args or "", **exec_kwargs
             )
             return result
-        except Exception as e:  # noqa: BLE001 - 工具异常作为可观察失败注入上下文
+        except Exception as e:  # noqa: BLE001 - Use tool exceptions as observable failure injection context
             return {"success": False, "error": str(e)}
 
     def observe(self, context: List[Dict], thought: str, tool: str, result: Dict) -> None:
@@ -822,7 +820,6 @@ class ReactToolLoop:
             dropped = context.pop(0)
             total -= len(str(dropped.get("observation", "")))
 
-    # ---------------- 主循环 ----------------
     async def run(self, tools: List[str], target: Optional[str] = None,
                   **exec_kwargs) -> Dict:
         """ReAct 主循环。开关关闭时原样返回（enabled=False，零行为变更）。"""
@@ -842,7 +839,7 @@ class ReactToolLoop:
                 }
             tool = str(action.get("tool") or "")
             if not tool:
-                continue  # 空动作：不烧步数语义下直接推进（仍受 max_steps 兜底）
+                continue
             result = await self.act(tool, target, action.get("extra_args") or "", **exec_kwargs)
             self.observe(context, str(thought), tool, result)
         return {

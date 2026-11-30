@@ -25,7 +25,6 @@ class APIVersionEngine(BaseEngine):
     name: str = "api_version"
     description: str = "API 版本差异检测（v1/v2/v3 端点对比）"
 
-    # 常见 API 版本模式：(旧版本片段, 新版本片段)
     VERSION_PATTERNS: List[Tuple[str, str]] = [
         ("/v1/", "/v2/"),
         ("/v2/", "/v3/"),
@@ -66,7 +65,6 @@ class APIVersionEngine(BaseEngine):
         old_resp = await self._probe(old_url, session)
         new_resp = await self._probe(base_url, session)
 
-        # 1. 多版本同时暴露（两个版本均存活才有证据）
         if old_resp and new_resp:
             findings.append({
                 "type": "api_multiple_versions",
@@ -85,7 +83,6 @@ class APIVersionEngine(BaseEngine):
                 "cvss": 3.5,
             })
 
-            # 2. 新版本安全控制是否弱于旧版本（安全头对比）
             degradation = self._compare_security_headers(old_resp, new_resp)
             if degradation:
                 findings.append({
@@ -119,7 +116,7 @@ class APIVersionEngine(BaseEngine):
         """探测端点存活，返回 (status, 小写头字典) 或 None。"""
         try:
             resp = await async_get(url, session=session, timeout=8, no_retry=True)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: fault-tolerant path; a single-point exception must not break the main flow
             return None
         if not isinstance(resp, tuple) or len(resp) < 2:
             return None

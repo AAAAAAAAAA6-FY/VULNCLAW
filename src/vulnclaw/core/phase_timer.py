@@ -34,23 +34,12 @@ import time
 from contextlib import contextmanager
 from typing import Dict, List, Optional
 
-#: 阶段名白名单 —— 固定四个，与 `scan_runner` 的真实阶段边界对应。
-#: 刻意**不用枚举自动发现**：阶段划分是业务决定，
-#: 自动推断会随代码重构漂移，反而不可信。
 PHASES = ("recon", "ai_orchestrate", "verify", "report")
 
-#: DAG 节点类型 → 阶段 的映射（`dag/graph.py::NodeType` 的 `.value` 为准）。
 #:
-#: 2026-10-06 实测补：`--dag` 模式下 `scan_runner` 走的是 `if args.dag:` 分支，
-#: 而原先唯一的 `ai_orchestrate` 埋点挂在 **`else`（非 DAG）分支**里
-#: ⇒ **DAG 模式下整个台账恒为全 0**（"看起来有台账，实则一个数都没有"，
-#: 与 2026-10-06 归档事故同型）。
+#: Similar to the archived incident on 2026-10-06).
 #:
-#: DAG 模式的真实数据源是 `dag_profile.nodes[*].duration_ms`（`scheduler._build_profile`
-#: 已按节点记录毫秒耗时 + 类型）⇒ 这里把它折算进对应阶段，**不新增任何计时开销**。
 #:
-#: ⚠️ 未列出的类型（如 `subgraph`）是**结构性容器**、不是工作阶段，
-#: 归入 `unattributed`（这正是"故意暴露"的意义：读者能看到差额）。
 DAG_TYPE_TO_PHASE: Dict[str, str] = {
     "recon": "recon",
     "recon_sub": "recon",
@@ -80,7 +69,6 @@ class PhaseTimer:
     def __init__(self) -> None:
         self._durations: Dict[str, float] = {}
         self._calls: Dict[str, int] = {}
-        #: 计时器自身的错误（**不抛给调用方**，但会被写进台账 ⇒ 不静默）
         self._errors: List[str] = []
         self._t0 = time.time()
 
@@ -94,12 +82,10 @@ class PhaseTimer:
         try:
             yield
         finally:
-            # `finally` ⇒ 即使阶段抛异常也记录耗时
-            #（这正是排障最需要的信息："炸在哪一步、那步花了多久"）
             try:
                 self._durations[name] += time.perf_counter() - start
                 self._calls[name] += 1
-            except Exception as exc:  # noqa: BLE001 - 计时绝不阻断主流程
+            except Exception as exc:  # noqa: BLE001 - Timing never blocks the main process
                 self._errors.append(f"{name}: {type(exc).__name__}: {exc}")
 
     def add_duration(self, name: str, seconds: float) -> None:
@@ -118,8 +104,6 @@ class PhaseTimer:
             self._calls[name] = 0
         try:
             self._durations[name] += max(0.0, float(seconds))
-            # ⚠️ 也计 calls：手工计时同样代表"该阶段执行了一次"，
-            # 不记会让 `calls=0` 与 `duration>0` 并存 ⇒ 读者误以为计时器坏了。
             self._calls[name] += 1
         except (TypeError, ValueError) as exc:
             self._errors.append(f"add_duration({name}): {exc}")
@@ -170,7 +154,6 @@ class PhaseTimer:
             "verify": "verify",
             "report": "report",
         }
-        # 先按阶段聚合（多个编排阶段可能映射到同一台账阶段）
         agg: Dict[str, float] = {}
         counts: Dict[str, int] = {}
         for name, secs in phase_timings.items():
@@ -184,14 +167,12 @@ class PhaseTimer:
             if v <= 0:
                 continue
             if phase == "ai_orchestrate":
-                # 攻击段之间是串行/包含关系不确定 ⇒ 取最大，不相加（防重复计入）
                 agg[phase] = max(agg.get(phase, 0.0), v)
             else:
                 agg[phase] = agg.get(phase, 0.0) + v
             counts[phase] = counts.get(phase, 0) + 1
         for phase, dur in agg.items():
             self._durations[phase] = dur
-            # calls 至少为 1（该阶段确实被计时到了）
             self._calls[phase] = max(self._calls.get(phase, 0), counts.get(phase, 0))
         return len(agg)
 
@@ -219,8 +200,6 @@ class PhaseTimer:
                 phase = DAG_TYPE_TO_PHASE.get(str(info.get("type") or ""))
                 if phase is None:
                     continue
-                # `duration_ms` 为 None 表示该节点从未真正跑完（未开始/被取消）
-                # ⇒ 不能当 0 计入，那会把"没跑"说成"跑了但 0 秒"。
                 raw_ms = info.get("duration_ms")
                 if raw_ms is None:
                     continue
@@ -301,11 +280,6 @@ class PhaseTimer:
         coverage_pct = None
         over_attributed = None
         if total:
-            # ⛔ 2026-10-06 端到端实测打脸：`max(0.0, total - measured)`
-            #   把"阶段耗时超过总耗时"这种**自相矛盾**悄悄夹成 0，
-            #   于是 `unattributed_pct` 报 0.0% ⇒ 读起来像"100% 都解释清了"，
-            #   而真实情况是四阶段里三个**根本没被计时**。
-            #   ⇒ 差额**原样带符号**输出，并单独给出 over_attributed_seconds。
             delta = total - measured
             unattributed = round(delta, 2)
             unattributed_pct = round(delta / total * 100, 1)
@@ -313,9 +287,8 @@ class PhaseTimer:
             if delta < 0:
                 over_attributed = round(-delta, 2)
 
-        # ⛔ 「有几个阶段压根没被计时」必须显式报出来。
-        #   否则 phases 里三项0.0/calls=0 会被读成"这三个阶段确实不耗时"，
-        #   而真实含义是"没埋点"——这正是"未执行"伪装成"已执行但无发现"的同型错误。
+        # ⛔ 'There are some stages that were never timed' must be reported explicitly.
+        # Otherwise, the three items in phases 0.0/calls=0 will be read as 'these three stages do not take time'.
         unmeasured = [n for n in PHASES if self._calls.get(n, 0) == 0]
         return {
             "total_seconds": round(total, 2) if total else None,
@@ -353,5 +326,5 @@ def install_on_report(report: object, timer: PhaseTimer) -> bool:
             float(total) if isinstance(total, (int, float)) else None
         )
         return True
-    except Exception:  # noqa: BLE001 - 台账绝不阻断
+    except Exception:  # noqa: BLE001 - Ledger never blocks
         return False

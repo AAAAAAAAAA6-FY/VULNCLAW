@@ -26,16 +26,14 @@ class RedisCache:
 
     def __init__(self, url: Optional[str] = None, default_ttl: int = 7200):
         try:
-            import redis  # 懒加载：缺失时抛 ImportError → get_cache 回退 memory
+            import redis
         except ImportError as e:
             raise ImportError(
                 "redis 包未安装（pip install redis）；或改用 CACHE_BACKEND=sqlite"
             ) from e
         self._default_ttl = default_ttl
         _url = url or settings.redis_url or "redis://localhost:6379/0"
-        # decode_responses=True：统一拿 str，省去逐处 decode
         self._client = redis.Redis.from_url(_url, decode_responses=True)
-        # 立即探活：连不上就在这里抛错，让 get_cache 回退，而不是扫描中途炸
         self._client.ping()
         logger.info(f"[Cache] Redis 后端已连接: {_url}")
 
@@ -43,14 +41,14 @@ class RedisCache:
         try:
             raw = self._client.get(key)
             return json.loads(raw) if raw is not None else None
-        except Exception as e:  # noqa: BLE001 — 缓存读失败按 miss 处理
+        except Exception as e:  # noqa: BLE001 — Cache read failure treated as miss
             logger.warning(f"[Cache] redis get 失败: {e}")
             return None
 
     def set(self, key: str, value: Any, ttl: int = 7200):
         try:
             self._client.set(key, json.dumps(value, ensure_ascii=False), ex=ttl or self._default_ttl)
-        except Exception as e:  # noqa: BLE001 — 缓存写失败不影响主流程
+        except Exception as e:  # noqa: BLE001 — Cache write failure does not affect the main process
             logger.warning(f"[Cache] redis set 失败: {e}")
 
     def delete(self, key: str):

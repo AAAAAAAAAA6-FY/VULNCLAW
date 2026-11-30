@@ -53,12 +53,10 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 # ============================================================
-# schema 版本
 # ============================================================
 SCHEMA_VERSION = 1
 
 # ============================================================
-# 五级证据等级（detection）
 # ============================================================
 DET_RULE_MATCH = "rule_match"
 DET_RESPONSE_EVIDENCE = "response_evidence"
@@ -66,7 +64,7 @@ DET_VERIFICATION = "verification"
 DET_REPRODUCTION = "reproduction"
 DET_OOB_CONFIRMED = "oob_confirmed"
 
-#: 从低到高（顺序即"证据强度"顺序，用于状态推导与置信度推导）
+# Ordered from low to high (order of 'evidence strength', used for state and confidence derivation)
 DETECTION_LEVELS: Tuple[str, ...] = (
     DET_RULE_MATCH,
     DET_RESPONSE_EVIDENCE,
@@ -78,23 +76,15 @@ DETECTION_LEVELS: Tuple[str, ...] = (
 DETECTION_KEY = "detection"
 
 # ============================================================
-# 执行深度（execution_depth）—— 证据硬度，不是"证据齐不齐"
 # ============================================================
-#: 单条证据是"在哪一层跑出来的"。裁决层此前只看 url/type/
-#: observed_evidence 在不在（"证据齐"），于是把齐手当硬；本枚举补上
-#: "证据硬"这一维。
 EXECUTION_DEPTH_KEY = "execution_depth"
 
-#: 纯静态：模板匹配 / 源码规则 / 无任何执行痕迹
 EXECUTION_DEPTH_STATIC = "static"
-#: 替身：离线推演、mock 服务、伪造回包
 EXECUTION_DEPTH_MOCK = "mock"
-#: 沙箱内真跑：隔离环境（docker 等）里实际执行过 payload/脚本
 EXECUTION_DEPTH_CONTAINER = "container"
-#: 对真实目标真跑：直接打真实目标并收到真实响应
 EXECUTION_DEPTH_LIVE = "live"
 
-#: 从弱到硬（顺序即"证据硬度"顺序）
+# Ordered from weak to strong (order of 'evidence hardness')
 EXECUTION_DEPTHS: Tuple[str, ...] = (
     EXECUTION_DEPTH_STATIC,
     EXECUTION_DEPTH_MOCK,
@@ -102,8 +92,6 @@ EXECUTION_DEPTHS: Tuple[str, ...] = (
     EXECUTION_DEPTH_LIVE,
 )
 
-#: 缺省按最弱处理（fail-safe）：没记录 depth ⇒ 当 static。
-#: 绝不因为"没打标"就默认 live/container 去抬高结论。
 EXECUTION_DEPTH_DEFAULT = EXECUTION_DEPTH_STATIC
 
 
@@ -126,7 +114,6 @@ def execution_depth_rank(value: Any) -> int:
 
 
 # ============================================================
-# 10 态状态机
 # ============================================================
 STATUS_CANDIDATE = "candidate"
 STATUS_SUSPECTED = "suspected"
@@ -139,7 +126,7 @@ STATUS_FIXED = "fixed"
 STATUS_REOPENED = "reopened"
 STATUS_CLOSED = "closed"
 
-#: 10 态枚举（全量，顺序即生命周期推进顺序）
+# 10 state enumerations (full, order of lifecycle progression)
 STATUS_ORDER: Tuple[str, ...] = (
     STATUS_CANDIDATE,
     STATUS_SUSPECTED,
@@ -154,7 +141,6 @@ STATUS_ORDER: Tuple[str, ...] = (
 )
 VALID_STATUSES = frozenset(STATUS_ORDER)
 
-#: 检测等级 -> 由该等级直接推出的状态（单级映射，无跨级推断）
 DETECTION_STATUS = {
     DET_OOB_CONFIRMED: STATUS_OOB_CONFIRMED,
     DET_REPRODUCTION: STATUS_REPRODUCED,
@@ -163,7 +149,6 @@ DETECTION_STATUS = {
     DET_RULE_MATCH: STATUS_CANDIDATE,
 }
 
-#: 状态机允许的迁移（人工/治理状态只能按此推进；false_positive/closed 可 reopen）
 STATUS_TRANSITIONS: Dict[str, frozenset] = {
     STATUS_CANDIDATE: frozenset({STATUS_SUSPECTED, STATUS_FALSE_POSITIVE, STATUS_CLOSED}),
     STATUS_SUSPECTED: frozenset({
@@ -187,34 +172,27 @@ STATUS_TRANSITIONS: Dict[str, frozenset] = {
     STATUS_CLOSED: frozenset({STATUS_REOPENED}),
 }
 
-#: 终态（无对外迁移，只能 reopen）
 TERMINAL_STATUSES = frozenset({STATUS_CLOSED})
 
-#: 治理/人工状态：一旦写入即为权威，不再由检测等级覆盖
 GOVERNANCE_STATUSES = frozenset({
     STATUS_FALSE_POSITIVE, STATUS_ACCEPTED, STATUS_FIXED, STATUS_REOPENED, STATUS_CLOSED,
 })
 
-#: 检测等级可推导状态：可被检测等级单调推进（不降级）
 DETECTION_DERIVED_STATUSES = frozenset(VALID_STATUSES - GOVERNANCE_STATUSES)
 
 # ============================================================
-# 各级原生信号表（互斥归属：一个信号只属于一级）
 # ============================================================
-# --- 1) rule_match：规则命中 ---
 _RULE_MATCH_KEYS: Tuple[str, ...] = (
     "rule_hit", "rule_match", "rule_id", "rule_name", "matched_rule",
     "signature_id", "local_rule",
 )
 _RULE_MATCH_METHOD_TOKENS: Tuple[str, ...] = ("local_rule", "rule_engine", "signature")
 
-# --- 2) response_evidence：响应侧证据文本 ---
 _EVIDENCE_TEXT_KEYS: Tuple[str, ...] = (
     "evidence", "response_evidence", "response_preview", "proof",
     "evidence_chain", "detail", "response",
 )
 
-# --- 3) verification：验证层/外部工具背书 ---
 _VERIFICATION_KEYS: Tuple[str, ...] = (
     "exploited", "exploit_verified",
     "cross_confirmed", "cross_tool_confirmed", "probe_confirmed",
@@ -225,70 +203,54 @@ _VERIFICATION_METHOD_TOKENS: Tuple[str, ...] = (
     "technical", "browser", "sqlmap", "verify",
 )
 _VERIFICATION_VERDICTS = ("confirm", "confirmed", "likely")
-#: ai_verdict 中表示"验证通过"的标记（与 phases_verify 的裁决词一致）
 _VERIFICATION_VERDICT_MARKER = "真实漏洞"
 
-# --- 4) reproduction：独立复现 ---
 _REPRODUCTION_KEYS: Tuple[str, ...] = (
     "reproduction_verified", "repro_confirmed", "repro_verified",
     "exploit_reproduced", "revalidated", "reproduction_success",
 )
-# 刻意**不**按 verification_method 文本判定复现：项目内 "burp_replay_diff" 同时
-# 是验证信号，若按 "replay" 文本命中会让 verification 推出 reproduction（跨级推断）。
 
 
-# --- 5) oob_confirmed：带外回调实锤 ---
 _OOB_KEYS: Tuple[str, ...] = (
     "oob_success", "oob_confirmed", "oob_callback", "collaborator_callback",
     "oob_verified",
 )
-#: OOB 实锤 method 白名单（**精确匹配**，非子串）：只有真正收到回调的确认型 method 才计入。
-#: 否定/待定措辞（oob_no_callback / oob_pending / oob_timeout / oob_none / oob_waiting /
-#: oob_dns / oob_ssrf / oob_http）一律不得升级为 OOB 实锤（见
+# oob_dns / oob_ssrf / oob_http must not be upgraded to OOB confirmation (see
 #: docs/records/incidents/2026-09-20-oob-pending-not-verified.md）。
-#: 与 core.models._OOB_CONFIRMED_METHODS 必须逐字一致（一致性断言见
+# Must be identical to core.models._OOB_CONFIRMED_METHODS (consistency assertion see
 #: tests/test_evidence_schema_consistency.py::test_oob_confirmed_method_set_consistent）。
 _OOB_CONFIRMED_METHODS: Tuple[str, ...] = (
     "oob_callback", "oob_engine_confirmed", "collaborator_callback",
 )
 
-# --- false positive（不是五级之一，而是终态判定）---
 _FALSE_POSITIVE_FLAGS: Tuple[str, ...] = (
     "false_positive", "is_false_positive", "fp_confirmed",
 )
 _FALSE_POSITIVE_VERDICTS = ("refute", "refuted", "false_positive", "fp", "reject", "rejected")
-#: ai_verdict 精确命中（不做子串匹配：避免 "待人工复核（粗筛判误报…）" 被误判为误报）
 _FALSE_POSITIVE_AI_VERDICTS = ("非漏洞", "误报", "幻觉")
 
-#: 人工/治理侧状态键（值命中即视为显式状态，不再由检测等级推导）
 _LIFECYCLE_FIXED = "fixed"
 _LIFECYCLE_DEPRECATED = "deprecated"
 
 # ============================================================
-# finding_id：确定性身份哈希
 # ============================================================
 ID_PREFIX = "f1-"
 _ID_HEX_LEN = 16
-_ID_SEP = "\x1f"  # 不可见于 URL/参数名的分隔符，避免拼接口径歧义
+_ID_SEP = "\x1f"
 
 _WS_RE = re.compile(r"\s+")
 _MULTI_PARAM_RE = re.compile(r"[&,;]+")
 
-#: 报告链路就地补写的"纯新增"键（不含 confidence / evidence：两者是既有渲染字段）
 SCHEMA_ADDITIVE_KEYS: Tuple[str, ...] = (
     "finding_id", "schema_version", DETECTION_KEY, "status",
     "verification", "reproduction", "oob", "evidence_items",
-    # P0-1 在野利用情报（CISA KEV / FIRST EPSS）。**外部源派生 = 不是原生漏洞信号**：
-    # 既不参与 detection 分级，也不参与 verified/status 推导 —— 原生信号是闭集
-    # （见 `_has_native_verification_signal`），KEV/EPSS 刻意不在其中。
-    # 缺数据时恒定给 False / 0.0，与其它附加键同一契约。
+    # Provide False/0.0 when data is missing, consistent with other additional keys.
     "kev_known_exploited", "epss_score",
     "finding_kind",
 )
 
 
 # ============================================================
-# 基础工具
 # ============================================================
 def _as_dict(finding: Any) -> Dict[str, Any]:
     """fail-closed：非 dict 输入一律当空 finding 处理（→ candidate）。"""
@@ -378,7 +340,6 @@ def compute_finding_id(finding: Any) -> str:
 
 
 # ============================================================
-# 五级检测语义（各级独立）
 # ============================================================
 def _method_text(finding: Dict[str, Any]) -> str:
     return str(finding.get("verification_method") or "").strip().lower()
@@ -436,16 +397,7 @@ def _has_native_verification_signal(finding: Dict[str, Any]) -> bool:
 def verification_signals(finding: Any) -> List[str]:
     """verification 级命中信号名（只认原生验证信号 + 裁决词）。"""
     f = _as_dict(finding)
-    # 见 docs/records/incidents/2026-09-20-oob-pending-not-verified.md —— 两条硬约束，
-    # 与 core.models.apply_evidence_schema 同口径（G 组渲染口径早已加，本schema 是后建的
-    # 第二套口径，此前**漏了**这两道约束 ⇒ 同一批 finding 在报告里出现
-    # "G 组 verified=False / schema status=verified" 的自相矛盾双口径）：
-    #   ① OOB 待确认（已注入、未回调）= 证据尚未到位，任何下游派生都不得升级为
-    #      verification。起因：目标零回调的 SSRF 盲打被 verdict=confirm /
-    #      ai_verdict="真实漏洞" 顶成"已验证"（人工复核为误报）。
-    #   ② "疑似"型 finding 在无任何原生信号时，措辞不能替代原生信号。起因：CRLF 纯
-    #      diff 分支（diff_ratio 0.986，加个怪参数后整页都变了）被顶成"已验证"，复核为误报。
-    # 两处都**只往下压、不往上抬**：finding 本体与其措辞字段一字不改，只是不进"已验证"口径。
+    # OOB pending confirmation (injected, no callback) = evidence not yet available, no downstream derivation should be upgraded to
     if bool(f.get("oob_pending") or f.get("oob_waiting")) and not oob_signals(f):
         return []
     _type = str(f.get("type") or "")
@@ -453,9 +405,8 @@ def verification_signals(finding: Any) -> List[str]:
         return []
     hits = sorted(k for k in _VERIFICATION_KEYS if _truthy(f.get(k)))
     method = _method_text(f)
-    # D4（U5 产品决策，lead 拍板保留现状）：此处对 _VERIFICATION_METHOD_TOKENS 采用子串匹配
-    # 作为**肯定性** verification token（命中即上抬为"已验证"）。收紧为精确白名单会引入假阴性
-    # （漏判真实 verified 的 method 写法），风险高于宽松带来的偶发误判，故故意保持宽松、不收紧。
+    # D4 (U5 product decision, lead makes the final decision to retain the status quo): Substring matching is used for _VERIFICATION_METHOD_TOKENS
+    # (missed the actual verified method format), the risk is higher than the occasional misjudgment brought by leniency, so it is intentionally kept lenient and not tightened.
     if any(tok in method for tok in _VERIFICATION_METHOD_TOKENS):
         hits.append("verification_method")
     verdict = _norm_text(f.get("verdict"))
@@ -522,12 +473,10 @@ def is_false_positive(finding: Any) -> bool:
     av = str(f.get("ai_verdict") or "").strip()
     if av in _FALSE_POSITIVE_AI_VERDICTS:
         return True
-    # 只接受"非漏洞"作为整串前缀（"待人工复核（…误报…）" 不命中）
     return av.startswith("非漏洞")
 
 
 # ============================================================
-# 状态机
 # ============================================================
 def is_valid_status(status: Any) -> bool:
     return str(status or "") in VALID_STATUSES
@@ -561,9 +510,6 @@ def advance_status(current: Any, detection: Dict[str, bool]) -> str:
     target = status_for_detection(detection)
     if target == cur:
         return cur
-    # 单调性优先：目标等级低于当前 -> 不降级。
-    # can_transition 允许的"合法降级"（如 verified->suspected）只适用于人工迁移，
-    # 不适用于检测等级的自动推进。
     order = [DETECTION_STATUS[lv] for lv in DETECTION_LEVELS]
     cur_rank = order.index(cur) if cur in order else 0
     tgt_rank = order.index(target) if target in order else cur_rank
@@ -571,7 +517,7 @@ def advance_status(current: Any, detection: Dict[str, bool]) -> str:
         return cur
     if can_transition(cur, target):
         return target
-    # 非法直达：按 DETECTION_LEVELS 顺序逐级推进，取第一个合法落点
+    # Illegal direct access: advance step by step according to the order of DETECTION_LEVELS, take the first legal landing point
     for rank in range(cur_rank + 1, tgt_rank + 1):
         if can_transition(cur, order[rank]):
             cur = order[rank]
@@ -605,7 +551,6 @@ def resolve_status(finding: Any, detection: Optional[Dict[str, bool]] = None) ->
 # ============================================================
 # confidence / evidence[] / verification{} / reproduction{} / oob{}
 # ============================================================
-#: 各检测等级对应的保守置信度（无任何证据 -> ""）
 _DETECTION_CONFIDENCE = {
     DET_OOB_CONFIRMED: "high",
     DET_REPRODUCTION: "high",
@@ -710,7 +655,6 @@ def build_reproduction(finding: Any) -> Dict[str, Any]:
     steps = f.get("reproduction_steps")
     if isinstance(steps, (list, tuple)):
         repro["steps"] = [str(s) for s in steps]
-    # 复现命令（仅当存在可重放要素时生成，避免空壳）
     if url and (payload or param):
         if param:
             target = f"{url}&{param}={payload}" if "?" in url else f"{url}?{param}={payload}"
@@ -744,18 +688,11 @@ def build_oob(finding: Any) -> Dict[str, Any]:
 
 
 # ============================================================
-# finding_kind：真漏洞 vs 配置建议（advisory）—— 唯一真源
 # ============================================================
-#: finding 里承载"这条是漏洞还是配置建议"的键名。
 FINDING_KIND_KEY = "finding_kind"
-#: 真漏洞（默认档）。
 KIND_VULNERABILITY = "vulnerability"
-#: 配置建议 / 加固建议（不是可利用漏洞，报告里单列到 advisories）。
 KIND_ADVISORY = "advisory"
 
-#: 明确属于"配置建议"而非可利用漏洞的 finding 类型（**精确匹配**）。
-#: 刻意不做 category 级判定 —— category="hardening" 这类粗粒度标签会把
-#: 真正的漏洞（例如二进制加固类检查）一并降级成建议。
 ADVISORY_TYPES = frozenset({
     "X-Content-Type-Options 配置错误",
     "Referrer-Policy 配置弱",
@@ -779,7 +716,6 @@ ADVISORY_TYPES = frozenset({
     "missing_security_headers",
 })
 
-#: 同族前缀（安全头族 / 目录与信息文件存在性）。
 ADVISORY_PREFIXES = (
     "缺少安全头: ",
     "建议添加安全头: ",
@@ -817,7 +753,6 @@ def classify_finding_kind(finding: Any) -> str:
     return KIND_VULNERABILITY
 
 # ============================================================
-# 归一化入口
 # ============================================================
 def to_schema_v1(finding: Any) -> Dict[str, Any]:
     """把任意 finding 归一化为 schema v1 视图（返回**新 dict**，不改入参）。
@@ -843,15 +778,13 @@ def to_schema_v1(finding: Any) -> Dict[str, Any]:
     out["verification"] = build_verification(out)
     out["reproduction"] = build_reproduction(out)
     out["oob"] = build_oob(out)
-    # P0-1：在野利用情报**恒定给出**（缺数据 = False / 0.0），与其它附加键同一契约
-    # （`test_finding_schema` 对 SCHEMA_ADDITIVE_KEYS 有完备性断言：每个键都必须存在）。
-    # ⚠️ 只做展示与排序，**不参与** detection/status/confidence 推导。
+    # P0-1: Intelligence on in-the-wild exploitation is **always provided** (missing data = False/0.0), consistent with other additional keys
+    # (`test_finding_schema` has completeness assertions for SCHEMA_ADDITIVE_KEYS: each key must exist).
     out["kev_known_exploited"] = bool(_truthy(out.get("kev_known_exploited")))
     try:
         out["epss_score"] = float(out.get("epss_score") or 0.0)
     except (TypeError, ValueError):
         out["epss_score"] = 0.0
-    # finding_kind：真漏洞 vs 配置建议（判定唯一真源见 classify_finding_kind）
     out[FINDING_KIND_KEY] = classify_finding_kind(out)
     return out
 
@@ -920,7 +853,6 @@ __all__ = [
     "DETECTION_LEVELS", "DETECTION_KEY", "DETECTION_STATUS",
     "DET_RULE_MATCH", "DET_RESPONSE_EVIDENCE", "DET_VERIFICATION",
     "DET_REPRODUCTION", "DET_OOB_CONFIRMED",
-    # 执行深度（证据硬度；刻意**不在** SCHEMA_ADDITIVE_KEYS —— 不进渲染附加键）
     "EXECUTION_DEPTH_KEY", "EXECUTION_DEPTHS", "EXECUTION_DEPTH_DEFAULT",
     "EXECUTION_DEPTH_STATIC", "EXECUTION_DEPTH_MOCK",
     "EXECUTION_DEPTH_CONTAINER", "EXECUTION_DEPTH_LIVE",
@@ -941,28 +873,18 @@ __all__ = [
     "advance_status", "resolve_status",
     "to_schema_v1", "to_schema_v1_many", "apply_schema_inplace",
     "is_schema_v1", "schema_gap_summary",
-    # 合规模式（HackerOne 核心不合格清单）
     "COMPLIANCE_MODE_ENV", "compliance_mode_enabled",
     "classify_core_ineligible", "split_core_ineligible",
-    # finding_kind：真漏洞 vs 配置建议
     "FINDING_KIND_KEY", "KIND_VULNERABILITY", "KIND_ADVISORY",
     "ADVISORY_TYPES", "ADVISORY_PREFIXES", "classify_finding_kind",
 ]
 
 
 # ============================================================
-# HackerOne「核心不合格发现」合规模式（2026-09-20，**默认开启**）
-#   依据：HackerOne Core Ineligible Findings（2025-05-20）—— 以下类别在赏金/VDP 项目里
-#   视为**无效**（除非能证明真实安全影响）：理论性/需罕见交互、可选加固缺失、需危险测试。
-#   做法：报告生成前把这些 finding 移出报告（原始数据不丢，进 compliance_filtered 供复核），
-#   以免"20 条 note 级噪声"淹没真正可提交的漏洞。
-#   关闭：环境变量 COMPLIANCE_MODE=0（或 .env 里设 COMPLIANCE_MODE=0）。
 # ============================================================
 COMPLIANCE_MODE_ENV = "COMPLIANCE_MODE"
 
-# (匹配关键词, 类别, 不合格理由) —— 关键词按"命中 finding 的 type + evidence + url"判定
 CORE_INELIGIBLE_RULES = (
-    # ---- 可选的安全防护步骤 / 缺少最佳实践 ----
     (("tls", "ssl", "certificate", "证书", "https api 未启用", "hsts"),
      "TLS/证书/传输加固", "可选加固缺失（官方明确列为无效）"),
     (("header", "头", "csp", "content-security-policy", "x-frame", "x-content-type",
@@ -975,7 +897,6 @@ CORE_INELIGIBLE_RULES = (
      "Cookie 属性", "缺 HttpOnly/Secure/SameSite 属最佳实践，不计奖金"),
     (("rate limit", "限流", "brute force", "暴力破解", "账号锁定", "ratelimit"),
      "速率限制类", "限流相关问题官方原则性不收"),
-    # ---- 理论性 / 无实际安全影响 ----
     (("version", "banner", "版本", "指纹", "技术栈", "server info", "x-powered-by"),
      "版本/指纹披露", "软件版本、banner 披露属不合格"),
     (("stack trace", "error message", "错误信息", "报错信息", "debug"),
@@ -998,7 +919,7 @@ CORE_INELIGIBLE_RULES = (
      "无敏感操作的 CSRF", "登出等无敏感操作的表单 CSRF 不合格"),
     (("robots.txt", "sitemap", "目录列表", "directory listing"),
      "信息性文件", "robots/目录列举属信息性，不计奖金"),
-    # ---- 需危险测试（默认禁做）----
+    # ---- Requires danger testing (default disabled) ----
     (("dos", "拒绝服务", "压测", "flood", "资源耗尽"),
      "DoS/可用性影响", "官方禁止（可能影响系统可用性），合规模式下不做"),
     (("social engineering", "钓鱼", "社工"),
@@ -1009,7 +930,7 @@ CORE_INELIGIBLE_RULES = (
 def compliance_mode_enabled() -> bool:
     """合规模式开关：**默认开**（``COMPLIANCE_MODE`` 未设置或非 '0'/'false' 时为开）。"""
     try:
-        import os as _os  # 局部导入：避免模块级 `os` 被遮蔽导致恒真（实测踩到）
+        import os as _os
 
         raw = str(_os.environ.get(COMPLIANCE_MODE_ENV, "") or "").strip().lower()
         if raw in ("0", "false", "no", "off"):

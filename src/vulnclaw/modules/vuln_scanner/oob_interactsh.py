@@ -9,7 +9,6 @@ from vulnclaw.core.logger import logger
 from typing import Dict, List, Optional
 
 # ============================================================
-# Interactsh - 带外域名获取
 # ============================================================
 async def get_interactsh_domain_async() -> Optional[str]:
     """获取一个 Interactsh 域名（用于带外测试）。
@@ -20,10 +19,8 @@ async def get_interactsh_domain_async() -> Optional[str]:
     """
     try:
         from vulnclaw.core.oob_channel import OOBChannel
-        # provider=auto：interactsh 优先、dnslog 降级（含审计Q 熔断：
-        # oast 公共服务器不可达时连续失败 2 次→熔断 300s 期间直接走 dnslog，
-        # 不再每次白等 8s）。硬编码 interactsh 会让引擎 OOB 在 oast 不通、
-        # dnslog 可用的环境下完全失效。
+        # If the # oast public server is unreachable, fail consecutively 2 times → circuit break for 300s and directly go to dnslog during
+        # No longer wait for 8s each time). Hardcoding interactsh will cause the engine to OOB when oast is not accessible,
         domain = await OOBChannel(provider="auto").request_domain()
         if domain:
             logger.info(f"📡 [Interactsh] 获取到域名: {domain}")
@@ -36,7 +33,6 @@ async def get_interactsh_domain_async() -> Optional[str]:
 
 
 # ============================================================
-# 其他辅助工具
 # ============================================================
 async def get_interactsh_poll(domain: str, timeout: int = 15,
                               target: str = "") -> List[Dict]:
@@ -56,29 +52,21 @@ async def get_interactsh_poll(domain: str, timeout: int = 15,
             target_key_from_url,
         )
         _tgt = target or target_key_from_url(domain or "")
-        # provider=auto：与申请侧同一降级链（interactsh → dnslog），
-        # 保证 oast 不可达环境下 poll 仍能消费 dnslog 回调。
         ch = OOBChannel(provider="auto")
-        await ch.request_domain()  # 从缓存恢复已注册域名与会话文件
+        await ch.request_domain()
         if is_oob_blocked(_tgt):
-            # 熔断只跳过"等待"，不做"忽略"：先零等待查一次缓冲——若命中，
-            # 说明此前的盲打已真实回连（判定有误），按回调解除熔断。
             items = await ch.poll(timeout=min(6, timeout))
             if not items:
                 logger.debug("📡 [Interactsh poll] OOB 熔断生效，跳过轮询")
                 return []
         else:
             items = await ch.poll(timeout=timeout)
-        # 驱动目标级熔断：命中清零、零回调累加
         record_oob_result(_tgt, bool(items))
         out: List[Dict] = []
         for it in (items or []):
             extra = getattr(it, "extra", None) or {}
             d = dict(extra)
-            # 兼容旧消费者的 kebab-case 键
-            # dnslog 回调的命中标识在 extra["data"]（如 <token>.<domain>），
-            # interactsh 在 raw_request。两者都要接住，否则引擎侧
-            # `scan_id in raw` 判定在 dnslog 通道下永远不命中。
+            # Catch both interactsh in raw_request. Otherwise, the engine side may be affected
             d.setdefault(
                 "raw-request",
                 d.get("raw_request", "") or str(extra.get("data") or ""),
@@ -94,7 +82,6 @@ async def get_interactsh_poll(domain: str, timeout: int = 15,
         return []
 
 
-# 见 docs/records/incidents/2026-09-18-duplicate-key-and-all-lint-fixes.md —— 原 __all__ 误列 run_arjun / run_nuclei_async / run_ffuf_async（这三个不属于本模块，分别在 cve_nuclei / directory_ffuf）⇒ `from oob_interactsh import *` 抛 AttributeError；全仓检索确认无任何调用方引用它们。
 __all__ = [
     'get_interactsh_domain_async',
     'get_interactsh_poll',

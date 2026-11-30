@@ -21,12 +21,12 @@ from typing import Dict, List, Optional, Tuple
 
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get
+from vulnclaw.core.tool_judges import ToolFirstExposureMixin
 from vulnclaw.engines.base import BaseEngine
 
 # ============================================================
-# NacosExposureEngine（Nacos 未授权访问：用户列表 / 配置读取）
 # ============================================================
-class NacosExposureEngine(BaseEngine):
+class NacosExposureEngine(BaseEngine, ToolFirstExposureMixin):
     """Nacos 管理面未授权访问检测（CVE-2021-29441 / 未授权接口泄露）
 
     指纹：/nacos/v1/console/health/readiness 返回 200 且 JSON 含 UP/就绪语义；
@@ -37,17 +37,27 @@ class NacosExposureEngine(BaseEngine):
     name = "nacos_exposure"
     description = "Nacos 未授权访问检测（用户列表/配置读取，CVE-2021-29441 风险面）"
 
-    # 指纹：健康/就绪接口。仅"UP"与 nacos 字样同时解析为指纹命中，防通用页面误判
+    #: **通道级**工具优先（见 docs/ENGINE_TOOL_JUDGE_POLICY.md 4.6）：
+    #: nuclei 的 `nacos-authentication-bypass` 探的是同一个 `/nacos/v1/auth/users`
+    #: （只多一个默认 JWT accessToken 绕过），实测命中 ⇒ 用户列表通道的结论以工具为准。
+    #: 配置中心通道的模板（`nacos-info-leak`）所在目录不在 recon 任何一行，
+    #: 因此它**不被工具覆盖**，仍走自研 —— 接的是通道，不是整类。
+    nuclei_template_ids = ("nacos-authentication-bypass",)
+    nuclei_required_slices = ("http/misconfiguration",)
+    nuclei_slice_name = "nacos_exposure"
+
     _HEALTH_RE = re.compile(r'"UP"|nacos', re.I)
-    # 特征：auth/users 返回的用户列表 JSON
     _USERS_RE = re.compile(r'"username"\s*:', re.I)
-    # 特征：cs/configs 返回的配置列表 JSON
     _CONFIGS_RE = re.compile(r'"totalCount"\s*:', re.I)
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
+        # 三态（core/tool_judges.py）：非空=工具命中→结论以工具为准；[]=工具跑过且该通道
+        # 干净→用户列表那半不再自研二次猜；None=工具没跑→整体走自研兜底。
+        _tool = self._tool_first(target)
+        if _tool:
+            return _tool
         findings: List[Dict] = []
         base = target.split("?")[0].rstrip("/")
-        # 1. 产品指纹：健康/就绪接口
         health_url = base + "/nacos/v1/console/health/readiness"
         health = await self._probe(health_url, session)
         if not health or health[0] != 200 or not self._HEALTH_RE.search(health[1] or ""):
@@ -55,9 +65,9 @@ class NacosExposureEngine(BaseEngine):
         self.log_info(
             f"[Nacos] 指纹命中（{health_url}）→ 探测未授权面"
         )
-        # 2. 未授权用户列表（管理员可用任意用户名+初始口令进入后台）
         users_url = base + "/nacos/v1/auth/users"
-        users = await self._probe(users_url, session)
+        # [] 表示工具已判过这条通道且没有命中 ⇒ 不用自研再判一遍（重复报的来源）
+        users = None if _tool is not None else await self._probe(users_url, session)
         if users and users[0] == 200 and self._USERS_RE.search(users[1] or ""):
             findings.append(self._finding(
                 users_url, "Nacos 未授权访问-用户列表泄露", "Critical", "9.8",
@@ -68,7 +78,6 @@ class NacosExposureEngine(BaseEngine):
                                "将管理面放入内网并加白名单访问控制。",
             ))
             return findings
-        # 3. 未授权配置读取（dataId/group 轮询泄露敏感配置）
         cfg_url = (base + "/nacos/v1/cs/configs"
                    "?search=accurate&dataId=&group=&pageNo=1&pageSize=9")
         cfg = await self._probe(cfg_url, session)
@@ -117,7 +126,6 @@ class NacosExposureEngine(BaseEngine):
 
 
 # ============================================================
-# SolrExposureEngine（Solr Admin 未授权核心信息 / 版本泄露）
 # ============================================================
 class SolrExposureEngine(BaseEngine):
     """Apache Solr Admin 未授权访问检测（CVE-2019-0193 / Config API 风险前置）
@@ -136,7 +144,6 @@ class SolrExposureEngine(BaseEngine):
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         findings: List[Dict] = []
         base = target.split("?")[0].rstrip("/")
-        # 1. 产品指纹 + 漏洞面1：管理核心接口未授权
         cores_url = base + "/solr/admin/cores?indexInfo=false&wt=json"
         cores = await self._probe(cores_url, session)
         if not cores or cores[0] != 200 or not self._CORES_RE.search(cores[1] or ""):
@@ -150,7 +157,6 @@ class SolrExposureEngine(BaseEngine):
             recommendation="为 Solr Admin 添加认证（Basic Auth / 反向代理 SSO），"
                            "仅允许可信网络访问管理接口，升级至已修复版本。",
         ))
-        # 2. 版本/系统信息泄露（同一目标可能同时命中，单独一条）
         sys_url = base + "/solr/admin/info/system?wt=json"
         sys_resp = await self._probe(sys_url, session)
         if sys_resp and sys_resp[0] == 200 and self._SYSTEM_RE.search(sys_resp[1] or ""):
@@ -198,7 +204,6 @@ class SolrExposureEngine(BaseEngine):
 
 
 # ============================================================
-# ConfluenceExposureEngine（Confluence REST API 未授权内容读）
 # ============================================================
 class ConfluenceExposureEngine(BaseEngine):
     """Atlassian Confluence 未授权 REST 内容读取检测
@@ -217,13 +222,11 @@ class ConfluenceExposureEngine(BaseEngine):
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         findings: List[Dict] = []
         base = target.split("?")[0].rstrip("/")
-        # 1. 产品指纹：applinks manifest（Confluence 独有）
         fps_url = base + "/rest/applinks/1.0/manifest"
         fps = await self._probe(fps_url, session)
         if not fps or fps[0] != 200 or not self._LINK_RE.search(fps[1] or ""):
             return findings
         self.log_info(f"[Confluence] 指纹命中（{fps_url}）→ 探测未授权内容读")
-        # 2. 漏洞面：未授权内容列表
         api_url = base + "/rest/api/content?limit=1"
         content = await self._probe(api_url, session)
         if content and content[0] == 200 and self._CONTENT_RE.search(content[1] or ""):
@@ -236,7 +239,6 @@ class ConfluenceExposureEngine(BaseEngine):
                                "将实例置于认证反向代理之后，升级至官方安全版本。",
             ))
             return findings
-        # 仅指纹命中（应用链接暴露）也给出低误报提示
         findings.append(self._finding(
             fps_url, "Confluence 应用链接信息暴露", "Medium", "5.3",
             "Confluence 应用链接清单接口 {url} 可匿名访问，暴露产品实例/内网应用名信息。",

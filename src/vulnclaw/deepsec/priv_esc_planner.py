@@ -24,7 +24,6 @@ from typing import Dict, List
 from vulnclaw.core.danger_guard import guard as _default_guard
 from vulnclaw.core.logger import logger
 
-# 只读枚举命令表（platform=auto 时先 uname 探测，再选对应命令集）
 LINUX_ENUM = [
     "uname -a",
     "id",
@@ -58,7 +57,6 @@ class PrivEscPlanner:
         finding_id: 触发提权规划的依据 finding（链图 vuln 节点）。
     """
 
-    # 提权候选向量分类表：(strategy, 枚举特征正则, 验证命令, 说明)
     VECTORS = [
         ("sudo_nopasswd", r"nopasswd", "sudo -n true",
          "sudo NOPASSWD 条目：当前用户可免密提权执行命令"),
@@ -81,7 +79,6 @@ class PrivEscPlanner:
         self._plan: List[Dict] = []
         self._plan_outputs: Dict[str, str] = {}
 
-    # ---------- 只读枚举 ----------
     async def enumerate(self, platform: str = "auto", timeout: float = 8.0) -> List[Dict]:
         """执行只读枚举，产出结构化候选向量（每条含命令/输出摘要/命中候选）。"""
         if self.channel is None:
@@ -124,7 +121,6 @@ class PrivEscPlanner:
                 hits.append(strategy)
         return hits
 
-    # ---------- 规划 ----------
     def _build_plan(self, results: List[Dict]) -> List[Dict]:
         """枚举结果 → 链图 step 序列（enum 已执行 / attempt 待审批 / verify 校验）。"""
         plan: List[Dict] = []
@@ -185,7 +181,6 @@ class PrivEscPlanner:
             self._plan = self._build_plan(self._enum_results)
         return list(self._plan)
 
-    # ---------- 受控执行 ----------
     async def execute(self) -> Dict:
         """逐步尝试：每个 attempt 先经 DangerGuard 审批，deny → 命令不落地。
 
@@ -253,7 +248,6 @@ class PrivEscPlanner:
             return False
         return bool(str(out or "").strip())
 
-    # ---------- JSON 往返（E1.4 / 持久化） ----------
     def to_json(self) -> str:
         return json.dumps({
             "target": self.target,

@@ -33,7 +33,7 @@ from .values import DEFAULT_WINDOW, Sym
 __all__ = ["Goal", "Path", "ExplorationResult", "explore", "best_path", "render_plan"]
 
 
-Goal = Tuple[str, Tuple[str, ...]]      # (目标 id, 必须成立的事实集)
+Goal = Tuple[str, Tuple[str, ...]]      # (Target ID, must be a set of established facts)
 
 
 @dataclass(frozen=True)

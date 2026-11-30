@@ -23,11 +23,9 @@ def install_numpy_compat_stub_if_needed() -> None:
     )
     if not high_risk:
         return
-    # 如果真实 numpy 已经被加载过（说明之前有人 import 过），没办法挽救了
     if "numpy" in sys.modules:
         return
 
-    # --- 构造空 stub 对象工厂 ---
     class _StubAttr:
         """任意链属性访问都返回自身，调用返回 None。
         这样 `numpy.float32`, `numpy.array([1,2]).reshape(3,1)` 都不会 AttributeError，
@@ -42,7 +40,6 @@ def install_numpy_compat_stub_if_needed() -> None:
             return f"<NumpyStub {self._name}>"
 
         def __getattr__(self, item):  # type: ignore[override]
-            # 拦截 dtype / float32 / int64 / random / array / ndarray 等所有属性
             if item in ("__path__", "__spec__", "__loader__"):
                 raise AttributeError(item)
             return _StubAttr(f"{self._name}.{item}")
@@ -66,9 +63,6 @@ def install_numpy_compat_stub_if_needed() -> None:
             return hash(self._name)
 
         # ---------- container / numeric dunder ----------
-        # pydantic-settings 或第三方会把 numpy stub 当作 array 使用，
-        # 典型用法：np[:, 0]、coef_[i]、X.reshape()[:,k]。
-        # 全部返回 self，保持链式不抛异常。
         def __getitem__(self, item):
             return _StubAttr(f"{self._name}[{item!r}]")
 
@@ -115,9 +109,6 @@ def install_numpy_compat_stub_if_needed() -> None:
         def __trunc__(self): return 0
         def __floor__(self): return 0
         def __ceil__(self): return 0
-        # numpy 常用方法 shape / dtype / tolist / flatten / reshape / T 会走到 __getattr__
-        # 已返回另一个 _StubAttr，所以 x.tolist() 返回可调用对象 → 返回 _StubAttr()
-        # 已经 OK。显式补一个 flatten 让第三方不显式 import numpy 也能操作。
         def flatten(self, *a, **k):
             return self
 
@@ -153,21 +144,17 @@ def install_numpy_compat_stub_if_needed() -> None:
         def T(self):
             return self
 
-    # 顶层 numpy stub 模块
     import types as _types
     _stub_mod = _types.ModuleType("numpy")
     _stub_obj = _StubAttr("numpy")
-    # 这些属性第三方通常 getattr 后直接比较：给一个明确的假值
     _stub_mod.__name__ = "numpy"
-    # 伪装成一个合法的 numpy 版本号（pydantic-settings 会解析 __version__，带 -stub 会报错）
+    # Pretend to be a valid numpy version number (pydantic-settings parses __version__, an error will be reported with -stub)
     _stub_mod.__version__ = "1.26.99"
     _stub_mod.__file__ = None
-    _stub_mod.__path__ = []  # 让它看起来像 package（numpy/core 等子包 fallback 到我们 finder）
+    _stub_mod.__path__ = []
     _stub_mod.__spec__ = None
-    # __getattr__ 拦截整个模块属性
     _stub_mod.__dict__.update(
         {
-            # 常见常用符号显式赋值：避免 getattr(module, ...) 走模块的 __dict__ 查不到抛错
             "ndarray": type("ndarray", (), {}),
             "dtype": type("dtype", (), {}),
             "float32": "float32", "float64": "float64",
@@ -178,7 +165,6 @@ def install_numpy_compat_stub_if_needed() -> None:
             "NaN": float("nan"), "nan": float("nan"),
             "NINF": float("-inf"), "PINF": float("inf"),
             "pi": 3.141592653589793, "e": 2.718281828459045,
-            # 常用函数
             "array": lambda *a, **k: None,
             "asarray": lambda *a, **k: None,
             "zeros": lambda *a, **k: None,
@@ -202,23 +188,14 @@ def install_numpy_compat_stub_if_needed() -> None:
     )
 
     def _stub_mod_getattr(name):  # type: ignore[override]
-        # 模块级 __getattr__：一切未显式赋值属性返回 _stub_obj
         return _stub_obj
 
     _stub_mod.__getattr__ = _stub_mod_getattr  # type: ignore[assignment]
     sys.modules["numpy"] = _stub_mod
 
     # ================================================================
-    # scipy / sklearn 也同样注入顶层 stub。
-    # 原因：sklearn 1.3.x 的依赖链是 scikit-learn → scipy.sparse
-    # scipy 是纯 C 扩展，import scipy.sparse 时会在 C 层调用
-    # PyArray_ImportAPI()，这会要求真实 numpy 的 C-API PyCapsule
-    # 对象存在。我们的 numpy stub 给不出这个对象 → scipy 会抛
-    # "_ARRAY_API is not PyCapsule object"（虽然不是段错误，但也
-    # 会让 VULNCLAW 启动失败）。
-    # 由于 VULNCLAW 的 ML 分支已经在 high-risk 平台主动 disable，
-    # 所以我们同样 stub scipy / sklearn，让第三方"import scipy"
-    # 直接拿到空模块，永远不会去调 numpy C-API。
+    # Reason: The dependency chain of sklearn 1.3.x is scikit-learn → scipy.sparse
+    # Will cause VULNCLAW to fail to start.
     # ================================================================
     def _install_pkg_stub(pkg_name: str) -> None:
         if pkg_name in sys.modules:
@@ -230,13 +207,10 @@ def install_numpy_compat_stub_if_needed() -> None:
         mod.__path__ = []
         mod.__spec__ = None
         so = _StubAttr(pkg_name)
-        # 模块级 __getattr__ 兜底
         def _g(_name, _so=so):  # type: ignore[override]
             return _so
         mod.__getattr__ = _g  # type: ignore[assignment]
         sys.modules[pkg_name] = mod
-        # 常见子包也先放进去（例如 scipy.sparse / sklearn.linear_model）
-        # 我们用同一个 stub 对象就够了
         common_subs = ()
         if pkg_name == "scipy":
             common_subs = (
@@ -277,11 +251,10 @@ def install_numpy_compat_stub_if_needed() -> None:
             sub.__getattr__ = _g  # type: ignore[assignment]
             sys.modules[sub_name] = sub
 
-    # 顺序：先装 scipy（sklearn import scipy），再装 sklearn
+    # Order: Install scipy first (sklearn import scipy), then install sklearn
     _install_pkg_stub("scipy")
     _install_pkg_stub("sklearn")
 
-    # --- 注册 meta path finder：拦截任何 "numpy*" / "scipy*" / "sklearn*" 开头的真实加载 ---
     class _BlockerFinder:
         @classmethod
         def _is_target(cls, name: str) -> bool:
@@ -319,17 +292,13 @@ def install_numpy_compat_stub_if_needed() -> None:
         def exec_module(self, module):  # type: ignore[override]
             return None
 
-    # 把 blocker 放到 sys.meta_path 最前面
     sys.meta_path.insert(0, _BlockerFinder)  # type: ignore[arg-type]
 
-    # --- sklearn / pandas 同级 stub（它们顶层 import numpy，现在 numpy 是 stub 就不会炸了）---
-    # 注意：不需要真造 sklearn stub，因为 numpy=stub 已经在里面了，sklearn 初始化时
-    # import numpy 会直接拿到我们的 stub 而不炸。对于 import sklearn 本身如果后续有报错
-    # 由 vulnclaw.ai.core 的 try/except 正常降级。
+    # Note: No need to create a real sklearn stub, as numpy=stub is already included, during sklearn initialization
+    # import numpy safely fetches our stub without blowing up. For import sklearn, if there are errors later
 
-    # 小提示（不占 stdout，不影响后续 CLI 输出格式）
     try:
         pass  # type: ignore
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Error-tolerant path, single-point exceptions must not interrupt the main process
         pass
 

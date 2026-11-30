@@ -15,6 +15,7 @@ import json
 import asyncio
 import time
 import base64
+import warnings
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from vulnclaw.core.logger import logger
 from vulnclaw.core.payload_pool import PayloadPool
@@ -82,7 +83,7 @@ class JWTEngine(BaseEngine):
         session,
         **kwargs
     ) -> Optional[Dict]:
-        import asyncio  # H.2: top3 热路径线程池隔离——JWT 提取/弱口令爆破等 CPU 密集段走 to_thread
+        import asyncio
         if isinstance(normal_resp, tuple):
             text = normal_resp[1]
             headers = normal_resp[2] if len(normal_resp) > 2 else {}
@@ -150,6 +151,72 @@ class JWTEngine(BaseEngine):
 
         return list(dict.fromkeys(tokens))
 
+    # ============================================================
+    # 2026-11-24 Top5 接线（docs/reports/ADOPTION_INV_ENGINES.md #1）：
+    # JWT 解析 / exp/nbf 判定 / alg(none) 判定 / kid 注入判定改由 PyJWT 承担；
+    # PyJWT 缺失或拒解析时回落原手搓路径（检测面不减）。70 弱密钥表 HS 暴力路径
+    # （_try_weak_secret / _jwt_crack）保持不变。
+    # ============================================================
+    @staticmethod
+    def _get_jwt_lib():
+        try:
+            import jwt as jwt_lib
+            return jwt_lib
+        except ImportError:
+            return None
+
+    def _parse_jwt_claims(self, token: str, parts: List[str]) -> Tuple[Dict, Dict]:
+        """JWT 头/载荷解析：PyJWT 优先（标准 base64url + JSON 语义），异常回落手搓。"""
+        jwt_lib = self._get_jwt_lib()
+        if jwt_lib is not None:
+            try:
+                header = dict(jwt_lib.get_unverified_header(token) or {})
+                payload = dict(jwt_lib.decode(token, options={
+                    'verify_signature': False,
+                    'verify_exp': False,
+                    'verify_nbf': False,
+                    'verify_iat': False,
+                    'verify_aud': False,
+                }) or {})
+                return header, payload
+            except Exception:  # noqa: BLE001 - PyJWT 拒解析时回落手搓路径
+                pass
+        header_padded = parts[0] + '==' * (4 - len(parts[0]) % 4)
+        header_json = base64.urlsafe_b64decode(
+            header_padded).decode('utf-8', errors='ignore')
+        header = json.loads(header_json)
+
+        payload_padded = parts[1] + '==' * (4 - len(parts[1]) % 4)
+        payload_json = base64.urlsafe_b64decode(
+            payload_padded).decode('utf-8', errors='ignore')
+        payload = json.loads(payload_json)
+        return header, payload
+
+    def _pyjwt_claim_verdicts(self, token: str) -> Tuple[bool, bool]:
+        """PyJWT 承担 exp/nbf 判定：返回 (是否已过期, nbf 是否在未来)。
+
+        verify_signature=False 仅做 claim 时间校验（RFC 7519 语义由 PyJWT 实现）；
+        任何异常视为无 verdict（回落手搓时间比较，检测面不减）。
+        """
+        jwt_lib = self._get_jwt_lib()
+        if jwt_lib is None:
+            return (False, False)
+        try:
+            jwt_lib.decode(token, options={
+                'verify_signature': False,
+                'verify_exp': True,
+                'verify_nbf': True,
+                'verify_iat': False,
+                'verify_aud': False,
+            })
+            return (False, False)
+        except jwt_lib.ExpiredSignatureError:
+            return (True, False)
+        except jwt_lib.ImmatureSignatureError:
+            return (False, True)
+        except Exception:  # noqa: BLE001 - 非数值 exp/nbf 等异常回落手搓判定
+            return (False, False)
+
     async def _analyze_jwt(self, token: str, session) -> Dict:
         analysis = {
             'token': token[:20] + '...',
@@ -168,34 +235,32 @@ class JWTEngine(BaseEngine):
                 'severity': 'Info',
                 'detail': 'JWT 不是 3 段格式'
             })
-            # 见 docs/records/incidents/2026-09-30-jwt-missing-evidence.md —— 早退路径同样必须带证据：否则报告里是「有 finding 无证据」，且 `--strict-evidence` 无法把该 finding 归因到本分支（会记 FN）。
+            # See docs/records/incidents/2026-09-30-jwt-missing-evidence.md —— Early exit paths must also have evidence: otherwise, the report is 'finding without evidence', and '--strict-evidence' cannot attr...
             analysis['evidence'] = '发现 1 个问题: Invalid JWT Format'
             return analysis
 
         try:
-            header_padded = parts[0] + '==' * (4 - len(parts[0]) % 4)
-            header_json = base64.urlsafe_b64decode(
-                header_padded).decode('utf-8', errors='ignore')
-            header = json.loads(header_json)
+            header, payload = self._parse_jwt_claims(token, parts)
             analysis['header'] = header
-
-            payload_padded = parts[1] + '==' * (4 - len(parts[1]) % 4)
-            payload_json = base64.urlsafe_b64decode(
-                payload_padded).decode('utf-8', errors='ignore')
-            payload = json.loads(payload_json)
             analysis['payload'] = payload
 
             if header.get('alg') == 'none':
+                # PyJWT 承担 none 判定：2.x 起验签层硬拒绝 none（InvalidSignatureError），
+                # 扫描侧判定 = PyJWT 解析层结构确认 + 签名段为空的结构事实。
+                _none_conf = ''
+                if parts[2] == '':
+                    _none_conf = '；PyJWT 解析确认签名段为空（无签名 JWT，结构有效）'
                 analysis['vulnerabilities'].append({
                     'type': 'alg: none 算法混淆',
                     'severity': 'Critical',
-                    'detail': 'JWT 使用 "none" 算法，可被任意伪造',
+                    'detail': 'JWT 使用 "none" 算法，可被任意伪造'
+                              + _none_conf
+                              + '；PyJWT 2.x 验签层强制拒绝 none（弱实现库仍可能接受）',
                     'exploit': '将 alg 改为 none，去掉签名部分即可伪造 Token'
                 })
                 analysis['severity'] = 'Critical'
 
             alg = header.get('alg', '')
-            # 算法混淆：payload_pool.yaml -> jwt_advanced.alg_confusion
             alg_conf = advanced.get('alg_confusion') or []
             from_algs = {str(c.get('from')) for c in alg_conf if isinstance(c, dict) and c.get('from')}
             if alg == 'HS256' and 'RS256' in from_algs:
@@ -230,7 +295,6 @@ class JWTEngine(BaseEngine):
                         'exploit': '尝试使用 ../../../etc/passwd 作为 KID 读取文件'
                     })
                     analysis['severity'] = 'High'
-                # 高级 payload：payload_pool.yaml -> jwt_advanced.kid_path_traversal
                 if not any(v['type'] == 'KID 路径注入' for v in analysis['vulnerabilities']):
                     kid_pool = advanced.get('kid_path_traversal') or []
                     if any(isinstance(p, str) and p and p.lower() in kid_lower for p in kid_pool):
@@ -249,6 +313,27 @@ class JWTEngine(BaseEngine):
                         'exploit': '尝试使用 ;id 等命令作为 KID'
                     })
                     analysis['severity'] = 'High'
+                # PyJWT 承担的 kid 判定补充（2026-11-24 接线）：弱实现把 kid 直接当
+                # HMAC 密钥——用 kid 字节验签通过即「kid 即密钥」，可任意伪造（实锤级）。
+                if kid and alg in ('HS256', 'HS384', 'HS512'):
+                    _kid_lib = self._get_jwt_lib()
+                    if _kid_lib is not None:
+                        try:
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("ignore")
+                                _kid_lib.decode(
+                                    token, kid.encode('utf-8', errors='ignore'),
+                                    algorithms=[alg])
+                            analysis['vulnerabilities'].append({
+                                'type': 'KID 即密钥（PyJWT 验签确认）',
+                                'severity': 'Critical',
+                                'detail': f'JWT 可用 kid="{kid}" 本身作为 HMAC 密钥通过 PyJWT 验签，'
+                                          '弱实现直接以 kid 取钥时可被任意伪造',
+                                'exploit': '将 kid 字符串作为 HMAC 密钥重签任意 Token'
+                            })
+                            analysis['severity'] = 'Critical'
+                        except Exception:  # noqa: BLE001 - 探测性判定，未命中静默跳过
+                            pass
 
             jku = header.get('jku', '')
             if jku:
@@ -260,7 +345,6 @@ class JWTEngine(BaseEngine):
                         'exploit': '尝试将 JKU 指向攻击者控制的 JWK Set'
                     })
                     analysis['severity'] = 'High'
-                # 高级 payload：payload_pool.yaml -> jwt_advanced.jku_injection
                 jku_host = urlparse(jku).netloc
                 jku_pool = advanced.get('jku_injection') or []
                 if jku_host and any(
@@ -276,14 +360,37 @@ class JWTEngine(BaseEngine):
                         })
                         analysis['severity'] = 'High'
 
-            # JWK 自包含嵌入（header.jwk 直接带公钥；弱库直接用其验证 → 攻击者可自签+自验）
             jwk = header.get('jwk')
             if isinstance(jwk, dict):
                 _jwk_kty = jwk.get('kty', '?')
+                _jwk_conf = ''
+                _jwk_lib = self._get_jwt_lib()
+                if _jwk_lib is not None:
+                    try:
+                        from jwt.algorithms import (
+                            ECAlgorithm,
+                            OKPAlgorithm,
+                            RSAAlgorithm,
+                        )
+                        _algo_cls = {
+                            'RSA': RSAAlgorithm,
+                            'EC': ECAlgorithm,
+                            'OKP': OKPAlgorithm,
+                        }.get(str(jwk.get('kty', '')).upper())
+                        if _algo_cls is not None:
+                            _jwk_key = _algo_cls.from_jwk(json.dumps(jwk))
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("ignore")
+                                _jwk_lib.decode(
+                                    token, _jwk_key,
+                                    algorithms=[alg or _algo_cls.name])
+                            _jwk_conf = '；PyJWT 用内嵌密钥验签通过（自包含注入实锤）'
+                    except Exception:  # noqa: BLE001 - 确认失败不影响既有判定
+                        pass
                 analysis['vulnerabilities'].append({
                     'type': 'JWK 自包含注入',
                     'severity': 'High',
-                    'detail': f'JWT Header 内嵌 JWK（kty={_jwk_kty}），弱库会直接用其验证签名，攻击者可自签 token 并将公钥一并附在 header',
+                    'detail': f'JWT Header 内嵌 JWK（kty={_jwk_kty}），弱库会直接用其验证签名，攻击者可自签 token 并将公钥一并附在 header{_jwk_conf}',
                     'exploit': '用对应私钥签 token，在 header.jwk 放公钥；弱库会用 header.jwk 验签通过'
                 })
                 analysis['severity'] = 'High'
@@ -297,7 +404,6 @@ class JWTEngine(BaseEngine):
                     })
                     analysis['severity'] = 'High'
 
-            # X5U 外部证书链 URL（应为 https 且同源；http/可疑源 → 攻击者可劫持证书）
             x5u = header.get('x5u')
             if isinstance(x5u, str) and x5u:
                 x5u_low = x5u.lower()
@@ -310,7 +416,6 @@ class JWTEngine(BaseEngine):
                     })
                     analysis['severity'] = 'High'
 
-            # X5C 自包含证书链（header.x5c 直接带证书；弱库用其内置公钥验签 → 可伪造）
             x5c = header.get('x5c')
             if isinstance(x5c, list) and x5c:
                 analysis['vulnerabilities'].append({
@@ -355,20 +460,21 @@ class JWTEngine(BaseEngine):
                     analysis['severity'] = 'Medium'
 
             exp = payload.get('exp')
+            _pyjwt_expired, _pyjwt_nbf_future = self._pyjwt_claim_verdicts(token)
             if exp:
-                if isinstance(exp, (int, float)):
-                    if exp < time.time():
-                        analysis['vulnerabilities'].append({
-                            'type': 'Token 已过期',
-                            'severity': 'Info',
-                            'detail': f'JWT 已过期 (exp={time.ctime(exp)})'
-                        })
-                    elif exp > time.time() + 365 * 24 * 3600:
-                        analysis['vulnerabilities'].append({
-                            'type': '过期时间过长',
-                            'severity': 'Low',
-                            'detail': f'JWT 过期时间设置为 {time.ctime(exp)}，超过1年'
-                        })
+                if _pyjwt_expired or (
+                        isinstance(exp, (int, float)) and exp < time.time()):
+                    analysis['vulnerabilities'].append({
+                        'type': 'Token 已过期',
+                        'severity': 'Info',
+                        'detail': f'JWT 已过期 (exp={time.ctime(exp)})'
+                    })
+                elif isinstance(exp, (int, float)) and exp > time.time() + 365 * 24 * 3600:
+                    analysis['vulnerabilities'].append({
+                        'type': '过期时间过长',
+                        'severity': 'Low',
+                        'detail': f'JWT 过期时间设置为 {time.ctime(exp)}，超过1年'
+                    })
             else:
                 analysis['vulnerabilities'].append({
                     'type': '缺少过期时间',
@@ -377,6 +483,15 @@ class JWTEngine(BaseEngine):
                 })
                 if analysis['severity'] == 'Low':
                     analysis['severity'] = 'Medium'
+            nbf = payload.get('nbf')
+            if _pyjwt_nbf_future or (
+                    isinstance(nbf, (int, float)) and nbf > time.time()):
+                analysis['vulnerabilities'].append({
+                    'type': 'Token 尚未生效(nbf 在未来)',
+                    'severity': 'Info',
+                    'detail': 'JWT nbf 在未来（PyJWT ImmatureSignatureError / 时间戳在未来），'
+                              '存在未生效窗口'
+                })
 
             iat = payload.get('iat')
             if iat and isinstance(iat, (int, float)):
@@ -401,14 +516,13 @@ class JWTEngine(BaseEngine):
                 'severity': 'Info',
                 'detail': f'无法解码 JWT: {e}'
             })
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             analysis['vulnerabilities'].append({
                 'type': 'JWT 分析异常',
                 'severity': 'Info',
                 'detail': f'分析异常: {e}'
             })
 
-        # 见 docs/records/incidents/2026-09-30-jwt-missing-evidence.md —— 三条早退/异常 path 都跳过了原先写在 try 末尾的证据汇总 ⇒ 产出「有 finding 但 evidence 为空串」的记录、且 `--strict-evidence` 恒判 FN。故统一挪到 return 前补齐（对正常路径与原逻辑等价）。
         if not analysis['evidence'] and analysis['vulnerabilities']:
             vuln_types = [v['type'] for v in analysis['vulnerabilities']]
             vuln_summary = ", ".join(vuln_types)
@@ -417,17 +531,14 @@ class JWTEngine(BaseEngine):
         return analysis
 
     # ============================================================
-    # 修复：_try_weak_secret 方法（删除末尾多余代码）
     # ============================================================
     async def _try_weak_secret(
         self, token: str, alg: str, parts: List[str]) -> Optional[str]:
         try:
             import jwt as jwt_lib
         except ImportError:
-            # 2026-10-06：此前是**静默 return None** —— 未装 PyJWT 时整项弱密钥
-            # 爆破能力消失（severity=Critical 级检出），不报错、不降级、只少检出，
-            # 连 fixture 都只表现为"4 条 evidence 未命中"，极难归因。
-            # ⇒ 改为显式告警：让"依赖缺失"与"密钥确实不弱"在日志上可区分。
+            # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
+            # ⇒ Change to explicit alert: Distinguish 'dependency missing' and 'key is indeed not weak' in logs.
             logger.warning(
                 "⚠️ [JWT] PyJWT 未安装 ⇒ HS* 弱密钥爆破能力已关闭"
                 "（严重度 Critical 的检出项）。安装：pip install 'vulnclaw[full]'"
@@ -437,14 +548,8 @@ class JWTEngine(BaseEngine):
         secrets_to_test = list(self.WEAK_SECRETS)
         secrets_to_test.extend(getattr(self, '_advanced_weak_secrets', []))
         secrets_to_test = list(dict.fromkeys(secrets_to_test))
-        # 2026-10-06：原为 `[:50]`，把字典从 108 条截到 50 条。
-        # ⇒ **58 条被静默丢弃**，且丢的全是真实场景高频弱密钥
         #   （redis / elastic / kibana / grafana / jenkins / nexus / ...）
-        # 实测：用 `redis` 签的 token 在截断下**检不出**（密钥排在第 50 条之后）。
-        # 离线验签是纯 CPU 的 HMAC-SHA256，108 条实测耗时在毫秒级
-        # ⇒ 没必要为省这点时间砍一半字典（与 SSRF 的max_payloads 同型缺陷：
-        #   一个"看起来像性能调优"的旋钮，实则决定能力有无，且不报错）。
-        # 现按类属性 WEAK_SECRET_TRIES_CAP 控制，留一个显式的预算旋钮。
+        # A 'performance tuning' knob that actually determines capability presence, without error reporting).
         cap = getattr(self, 'WEAK_SECRET_TRIES_CAP', None)
         if cap:
             secrets_to_test = secrets_to_test[:cap]
@@ -458,14 +563,13 @@ class JWTEngine(BaseEngine):
                     decoded = jwt_lib.decode(token, secret, algorithms=[alg])
                     if decoded:
                         return secret
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                     continue
             return None
 
         return await asyncio.to_thread(_decode_sync)
 
     # ============================================================
-    # 高级 payload：从 payload_pool.yaml 的 jwt_advanced 分类加载
     # ============================================================
     def _load_advanced_payloads(self) -> Dict:
         """从 payload_pool.yaml 的 jwt_advanced 分类加载高级攻击 payload。"""
@@ -509,9 +613,8 @@ class JWTEngine(BaseEngine):
             else:
                 status2, text2 = resp2.status, await resp2.text()
 
-            # 2026-11-09 恒真放大器收口：幂等响应一致 ≠ 重放漏洞，见同类 API 引擎口径。
-            # 缺换 Token 对照腿，仅降级声称待人工复核（保 fixture 正例，不动评分器/GT）。
-            if status1 == status2 and text1 == text2:
+            # 2026-11-16 phantom-family fix: 2xx survival gate + non-empty body, mirroring the BOLA gate fix.
+            if 200 <= status1 < 300 and status1 == status2 and text1 == text2 and bool(text1.strip()):
                 return {
                     'url': url,
                     'type': 'JWT 重放攻击',
@@ -521,14 +624,13 @@ class JWTEngine(BaseEngine):
                     'evidence': '相同 Token 两次请求返回相同响应',
                     'recommendation': '建议在 JWT 中添加 jti 字段或过期时间较短'
                 }
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
         return None
 
 
     # ============================================================
-    # A9: JWT 伪造验证（alg=none / 弱密钥） —— 主动提交伪造 Token，验证服务端是否接受
-    # 不依赖 PyJWT，纯标准库实现（base64url + hmac），环境无第三方库也能跑。
+    # Independent of PyJWT, pure standard library implementation (base64url + hmac), can run without third-party libraries in the environment.
     # ============================================================
     @staticmethod
     def _b64url_encode(data: bytes) -> str:
@@ -553,12 +655,11 @@ class JWTEngine(BaseEngine):
         try:
             header = json.loads(self._b64url_decode(parts[0]))
             payload = json.loads(self._b64url_decode(parts[1]))
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
         header["alg"] = "none"
         eh = self._b64url_encode(json.dumps(header, separators=(",", ":")).encode())
         ep = self._b64url_encode(json.dumps(payload, separators=(",", ":")).encode())
-        # 两种常见接受形式：空签名段 / 完全没有第三段
         return [f"{eh}.{ep}.", f"{eh}.{ep}"]
 
     def _jwt_crack(self, token: str) -> Optional[str]:
@@ -570,7 +671,7 @@ class JWTEngine(BaseEngine):
             return None
         try:
             header = json.loads(self._b64url_decode(parts[0]))
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
         alg = (header.get("alg") or "").upper()
         if not alg.startswith("HS"):
@@ -596,7 +697,7 @@ class JWTEngine(BaseEngine):
         try:
             header = json.loads(self._b64url_decode(parts[0]))
             payload = json.loads(self._b64url_decode(parts[1]))
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
         payload.update(claims)
         alg = (header.get("alg") or "HS256").upper()
@@ -626,10 +727,10 @@ class JWTEngine(BaseEngine):
                                            headers={"Authorization": f"Bearer {malformed}"})
             if st_ok < 400 and (st_bad >= 400 or st_mal >= 400):
                 return True
-            if st_ok < 400:  # 弱判定：伪造被接受即可疑（服务端可能完全不校验）
+            if st_ok < 400:
                 return None
             return False
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
@@ -641,7 +742,7 @@ class JWTEngine(BaseEngine):
                 continue
             try:
                 status, text, headers = await async_get(ep, session=session, timeout=8, no_retry=True)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                 continue
             tokens = set(re.findall(self.JWT_PATTERN, text or ""))
             for hname, hval in (headers or {}).items():
@@ -662,8 +763,7 @@ class JWTEngine(BaseEngine):
                         })
                         break
                     if _acc is None:
-                        # 弱判定：伪造被接受但任何 Token 都被放行（服务端可能不校验）。
-                        # 保留为 Medium 疑似，交由 verify 层复核，避免整条漏检。
+                        # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
                         findings.append({
                             'url': ep, 'type': 'JWT-alg=none疑似(服务端泛接受)', 'severity': 'Medium',
                             'engine_confidence': '疑似', 'confidence': 'low',
@@ -720,25 +820,24 @@ class OAuthEngine(BaseEngine):
         "https://evil.com/oauth/callback", "http://localhost:3000/auth/callback",
         "https://attacker.com/callback?x=1", "https://evil.com/%2e%2e/",
         "https://evil.com//", "https://evil.com%2e%2e",
-        # P2-3: 通配符/后缀匹配绕过变体
         "https://evil.com", "https://evil.com/",
         "https://evil.com/?x=", "https://evil.com#@target",
         "https://evil.com.evil.xyz", "https://evil.com%2f%2fcallback",
         "https://evil.com/%2e", "https://evil.com\u002e\u002e/",
-        # P2: redirect_uri 绕过变体增强（保留既有条目，在其后追加）
-        "https://trusted.com@evil.com/callback",   # @混淆:urlparse 取 netloc=evil.com，仅看前缀的服务器会误放行
-        "https://admin@evil.com/callback",         # @混淆(userinfo 变体)
-        "https://trusted.com@evil.com",            # 无路径 @ 变体
-        "https://evil.com%40trusted.com/",         # 编码混淆:%40=@
-        "https://evil.com%252f%252ftrusted.com/",  # 双重编码
-        "https://trusted.com.evil.com",            # 白名单后缀附加:endswith('trusted.com') 前缀匹配可绕过
-        "https://evil.com/\n/callback",            # 换行截断:读取 header 遇换行提前终止
-        "https://evil.com/\r/callback",            # 换行截断(CR)
-        "https://trusted.com/%2e%2e/evil.com",     # 路径穿越
-        "https://trusted.com/..%2fevil.com",       # 路径穿越(编码斜杠)
-        "javascript:alert(1)//trusted.com",        # 非 http scheme 混淆
-        "vbscript:msgbox(1)//trusted.com",         # 非 http scheme 混淆
-        "data:text/html,<script>location='https://evil.com'</script>",  # 非 http scheme 混淆
+        # P2: Enhance redirect_uri bypass variants (retain existing entries and append after them)
+        "https://trusted.com@evil.com/callback",
+        "https://admin@evil.com/callback",
+        "https://trusted.com@evil.com",
+        "https://evil.com%40trusted.com/",
+        "https://evil.com%252f%252ftrusted.com/",
+        "https://trusted.com.evil.com",
+        "https://evil.com/\n/callback",
+        "https://evil.com/\r/callback",
+        "https://trusted.com/%2e%2e/evil.com",
+        "https://trusted.com/..%2fevil.com",
+        "javascript:alert(1)//trusted.com",
+        "vbscript:msgbox(1)//trusted.com",
+        "data:text/html,<script>location='https://evil.com'</script>",
     ]
 
     SCOPE_PAYLOADS = [
@@ -761,6 +860,70 @@ class OAuthEngine(BaseEngine):
         "client_credentials", "refresh_token",
     ]
 
+    # —— 模式C（2026-11-23 接线 oauth-authorization-server-exposure，只背书不替代）——
+    NUCLEI_TEMPLATE_IDS = ("oauth-authorization-server-exposure",)
+    NUCLEI_REQUIRED_SLICES = ("http/miscellaneous",)
+    _TOOL_BACKING_TYPE_DISCOVERY = "OAuth 端点发现"
+
+    @staticmethod
+    def _tool_origin(url: str) -> str:
+        """提取 scheme://netloc（小写），用于同源比对。"""
+        try:
+            from urllib.parse import urlsplit
+            _p = urlsplit(str(url or '').strip())
+            return f'{_p.scheme.lower()}://{_p.netloc.lower()}'
+        except Exception:
+            return ''
+
+    def _apply_tool_backing_oauth(self, finding: Dict, target: str = '') -> Dict:
+        """给 OAuth 端点发现行补 nuclei 模板出处（模式C：只背书、不替代）。
+
+        2026-11-23 接线 oauth-authorization-server-exposure（http/miscellaneous/，info，
+        TLS 线与低档线整目录放行）：
+        · 模板事实 = GET /.well-known/oauth-authorization-server 返回 issuer +
+          authorization_endpoint（RFC 8414 元数据暴露）；
+        · 引擎事实 = authorize/token 路径或 OAuth 参数特征 ⇒ OAuth 端点存在；
+        · 两者路径不同（元数据端点 vs authorize/token）⇒ 按同主机 OAuth 暴露面 origin
+          级对齐（同 graphql「graphiql-exposure 背书端点发现」先例），范围 same-origin；
+        · redirect_uri 绕过/scope/client_id 等授权流攻击行无同事实模板 ⇒ 不背书
+          （账本口径：授权流语义判定仍自研；ssrf-via-oauth-misconfig medium 被两条线
+          severity=low,info 滤掉 ⇒ 刻意不接，防假覆盖）；
+        · 只补出处：不改 severity / type / confidence，不新增条目，零网络请求。
+        """
+        if not isinstance(finding, dict) or not finding:
+            return finding
+        if str(finding.get('type') or '') != self._TOOL_BACKING_TYPE_DISCOVERY:
+            return finding
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                target or str(finding.get('url') or ''),
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'OAuth 工具背书查询失败: {e}')
+            return finding
+        if not _hits:
+            return finding
+        _engine_origin = self._tool_origin(str(finding.get('url') or ''))
+        for _h in _hits:
+            _tid = str(_h.get('template_id') or '').strip()
+            _hit_origin = self._tool_origin(str(_h.get('url') or '') or str(_h.get('parameter') or ''))
+            if not _tid or not _engine_origin or _hit_origin != _engine_origin:
+                continue
+            finding['judged_by'] = 'tool:nuclei'
+            finding['template_id'] = _tid
+            finding['tool_severity'] = _h.get('severity')
+            finding['tool_endorsement_scope'] = 'same-origin'
+            finding['evidence'] = str(finding.get('evidence') or '') + (
+                f"；工具模板 {_tid} 独立命中同一事实（模板档位 {_h.get('severity')}，"
+                '同主机 OAuth 暴露面）')
+            return finding
+        return finding
+
     async def check(
         self,
         url: str,
@@ -771,7 +934,7 @@ class OAuthEngine(BaseEngine):
         **kwargs
     ) -> Optional[Dict]:
         if await self._is_oauth_endpoint(url):
-            return {
+            return self._apply_tool_backing_oauth({
                 'url': url,
                 'type': 'OAuth 端点发现',
                 'engine_confidence': '信息',
@@ -779,7 +942,7 @@ class OAuthEngine(BaseEngine):
                 'evidence': f'发现 OAuth 端点: {url}',
                 'diff_ratio': 0.0,
                 'is_endpoint': True
-            }
+            }, target=url)
         return None
 
     async def _is_oauth_endpoint(self, url: str) -> bool:
@@ -808,7 +971,7 @@ class OAuthEngine(BaseEngine):
                     status = resp.status
                     text = await resp.text()
 
-                # 见 docs/records/incidents/2026-09-21-oauth-false-positives.md —— 一轮 12 条系统性误报的**根因**：原判据 `status in (200,400,405) or 'oauth' in text` 在 SPA 大站上**全中**（12 个猜测路径全返回兜底首页，实测 /oauth/authorize 与 /authorize 响应体 sha256 完全相同、与瞎编路径仅差 1B）⇒ 全被当成"OAuth 授权端点"。现必须**同时**满足：① 响应体出现 OAuth 语义标记；② 不是 SPA 兜底页（与"不存在路径"基线同签名 → catch-all）。
+                # See docs/records/incidents/2026-09-21-oauth-false-positives.md - The root cause of 12 systematic false positives in one round: the original criterion `status in (200,400,405) or 'oauth' in text`...
                 _lower = (text or "").lower()
                 _oauth_marker = any(m in _lower for m in (
                     'response_type', 'client_id', 'redirect_uri', 'grant_type',
@@ -829,7 +992,7 @@ class OAuthEngine(BaseEngine):
                         'status': status
                     })
                     logger.info(f"🎯 发现 OAuth 授权端点: {test_url}")
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug("suppressed exception (engine audit)")
 
         for path in self.TOKEN_PATHS:
@@ -841,8 +1004,6 @@ class OAuthEngine(BaseEngine):
                 else:
                     status, text = resp.status, await resp.text()
 
-                # 2026-09-21：与 authorize 路径同样加"语义 + catch-all"双门
-                # （token 端点被 GET 时通常返回 JSON 错误体：{"error":"invalid_request"}）。
                 _tl = (text or "").lower()
                 _token_marker = ('token' in _tl or '"error"' in _tl or _tl.strip().startswith('{'))
                 if not _token_marker:
@@ -858,7 +1019,7 @@ class OAuthEngine(BaseEngine):
                         'status': status
                     })
                     logger.info(f"🎯 发现 OAuth Token 端点: {test_url}")
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug("suppressed exception (engine audit)")
 
         return endpoints
@@ -878,9 +1039,8 @@ class OAuthEngine(BaseEngine):
             return '编码/双重编码'
         try:
             host = urlparse(payload).hostname or ''
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             host = ''
-        # 白名单后缀附加：合法域被追加攻击者后缀（如 trusted.com.evil.com）
         if host.endswith('.evil.com') and 'trusted.com' in host:
             return '后缀附加'
         return '外域跳转'
@@ -890,7 +1050,6 @@ class OAuthEngine(BaseEngine):
             return None
 
         parsed = urlparse(url)
-        # 基准合法域：调用方传入的是 authorize 端点 url，其 netloc 即合法域
         legit_host = (parsed.hostname or '').lower()
 
         for evil_redirect in self.REDIRECT_URI_PAYLOADS:
@@ -913,10 +1072,10 @@ class OAuthEngine(BaseEngine):
                     status = resp.status
                     try:
                         body = await resp.text()
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                         body = ""
                     headers = resp.headers
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug("suppressed exception (engine audit)")
                 continue
 
@@ -933,7 +1092,6 @@ class OAuthEngine(BaseEngine):
 
             high_types = ('@混淆', '外域跳转')
 
-            # 结构化判定：授权码被发往非授权域（Location/响应 host ≠ 基准 host）
             if has_authcode and loc_host and legit_host and loc_host != legit_host:
                 return {
                     'url': url,
@@ -948,7 +1106,7 @@ class OAuthEngine(BaseEngine):
                     'method': 'redirect_uri_bypass',
                 }
 
-            # 兜底（低风险）：服务端将攻击者 host 反射进 Location 头且跳往外域（含无 code 场景）
+            # Fallback (low risk): The server reflects the attacker's host into the Location header and jumps to an external domain (including no code scenarios)
             evil_host = (urlparse(evil_redirect).hostname or '').lower()
             if (
                 status in (301, 302, 303)
@@ -969,7 +1127,6 @@ class OAuthEngine(BaseEngine):
         return None
 
     async def test_state_missing(self, url: str, params: Dict) -> Optional[Dict]:
-        # 见 docs/records/incidents/2026-09-21-oauth-false-positives.md —— 本轮 12 条误报的**直接产出点**：原实现**只检查 URL 里有没有 state**，于是"任何被误判为端点的 200 猜测路径"都拿到一条 `Medium / confidence=high` 的「OAuth State 参数缺失」（兜底页天然满足"缺 state"）。真实授权请求必然带 response_type 与 client_id，两者都缺 ⇒ 直接不产出 finding（与 discover_endpoints 的语义校验形成双重防护）。
         if not (params.get('response_type') or params.get('client_id')):
             logger.debug(
                 f"⏭️ [OAuth] 非授权请求形状（无 response_type/client_id），跳过 state 判定: {url}")
@@ -1014,9 +1171,6 @@ class OAuthEngine(BaseEngine):
 
                 location = headers.get('Location', '')
 
-                # 2026-11-09 恒真放大器收口：302+Location 含 code= 是 OAuth 正常授权流程，
-                # 不代表「额外 scope 真被授予」；缺「换 token 查实际授予 scope」对照腿，
-                # 任何正常授权服务器恒报 High。仅降级声称待人工复核（保 fixture 正例）。
                 if status in (200, 302) and 'code=' in location and 'error' not in location:
                     return {
                         'url': url,
@@ -1028,7 +1182,7 @@ class OAuthEngine(BaseEngine):
                         'evidence': f'允许添加额外 Scope: {evil_scope}，原 Scope: {orig_scope}',
                         'recommendation': '验证请求的 Scope 是否属于客户端允许的范围'
                     }
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1073,7 +1227,7 @@ class OAuthEngine(BaseEngine):
                         'evidence': f'client_id 可被替换为 {fake_client}，仍返回授权码',
                         'recommendation': '验证 client_id 与回调 URI 的绑定关系'
                     }
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -1117,7 +1271,7 @@ class OAuthEngine(BaseEngine):
         return None
 
     async def ai_analyze_oauth(self, url: str, params: Dict, response_text: str) -> Dict:
-        # T12: 收口到注册表（oauth.analyze），逐字保留、只换引用；失败回退内嵌原文。
+        # T12: Converge to the registry (oauth.analyze), retain word by word, only change the reference; fallback to embedded original text on failure.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -1159,7 +1313,7 @@ class OAuthEngine(BaseEngine):
             json_match = re.search(r'\{.*\}', cleaned, re.DOTALL)
             if json_match:
                 return json.loads(json_match.group())
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"AI OAuth 分析失败: {e}")
 
         return {"issues": [], "severity": "Low", "recommendations": [], "overall_score": 70}
@@ -1250,13 +1404,12 @@ class SessionEngine(BaseEngine):
                     if entropy_finding:
                         findings.append(entropy_finding)
 
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"Session 检测失败: {e}")
 
         logout_findings = await self._test_logout_bypass(target, session)
         findings.extend(logout_findings)
 
-        # P2-3: 会话固定 + 会话不失效检测
         findings.extend(await self._test_session_fixation(target, session))
         findings.extend(await self._test_session_no_expiry(target, session))
 
@@ -1286,8 +1439,6 @@ class SessionEngine(BaseEngine):
 
     def _analyze_cookie_security(self, set_cookie: str, url: str) -> List[Dict]:
         findings = []
-        # 2026-11-04 修复：按 `,` 切分会把 `Expires=Wed, 21 Oct …` 的日期逗号当成
-        # 分隔符，切出的前半段看不到 Secure/HttpOnly/SameSite ⇒ 三条误报。
         cookie_parts = [p.strip() for p in parse_set_cookie_header(set_cookie)]
 
         for cookie in cookie_parts:
@@ -1328,7 +1479,7 @@ class SessionEngine(BaseEngine):
         return findings
 
     def _analyze_session_id_entropy(self, cookie_name: str, cookie_value: str, url: str) -> Optional[Dict]:
-        # 见 docs/records/incidents/2026-09-30-session-id-timestamp-dead-branch.md —— 「时间戳」判据必须**先于**长度判据：`^\d{10}$` 必然满足 len < 16 ⇒ 排在长度早退之后永远不可达（死分支）。10 位纯数字同时是「过短」与「可枚举的时间戳」，报 High 更有价值；非 10 位的短 ID 仍落长度判据，语义无回退。
+        # See docs/records/incidents/2026-09-30-session-id-timestamp-dead-branch.md - The 'timestamp' criterion must be **before** the length criterion: `^\d{10}$` necessarily satisfies len < 16 ⇒ The dead...
         if re.match(r'^\d{10}$', cookie_value):
             return {
                 "type": "Session ID 可能为时间戳",
@@ -1384,7 +1535,7 @@ class SessionEngine(BaseEngine):
                         "recommendation": "手动验证注销后 Session 是否失效"
                     })
                     break
-            except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
+            except Exception:  # noqa: BLE001 (2026-09-18 by bare except narrowed)
                 logger.debug("suppressed exception (engine audit)")
 
         return findings
@@ -1407,7 +1558,6 @@ class SessionEngine(BaseEngine):
             session_name = session_names[0]
             fixed_value = "vulnclaw_fixed_sess_0001"
             custom_cookie = f"{session_name}={fixed_value}"
-            # 携带攻击者指定的固定 Session ID 访问目标
             resp2 = await async_get(
                 target, session=session,
                 headers={"Cookie": custom_cookie},
@@ -1428,7 +1578,6 @@ class SessionEngine(BaseEngine):
                     "recommendation": "登录成功时必须重新生成 Session ID，且不继承登录前会话"
                 })
             elif not new_set_cookie:
-                # 未重新下发 Session Cookie → 可能沿用注入值
                 findings.append({
                     "type": "会话固定疑似（未重新生成 Session）",
                     "url": target,
@@ -1437,7 +1586,7 @@ class SessionEngine(BaseEngine):
                     "evidence": f"注入 '{session_name}={fixed_value}' 后服务器未重新生成会话 Cookie，存在会话固定风险",
                     "recommendation": "登录成功时重新生成 Session ID 并轮换 Cookie 值"
                 })
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.warning(f"会话固定检测失败: {e}")
         return findings
 
@@ -1467,7 +1616,7 @@ class SessionEngine(BaseEngine):
                                 "若注销后会话仍有效则存在'同时登录不失效'风险",
                     "recommendation": "设置合理的会话过期时间；注销时强制服务端使会话失效"
                 })
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
         return findings
 

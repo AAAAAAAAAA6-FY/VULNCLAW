@@ -9,12 +9,12 @@
 ## 为什么需要这一层（先纠正一个前提错误）
 
 设计文档 `docs/design/SYNTHESIS_EIGHT_TASKS.md:156` 把 P2-9 描述为
-「G10 单机串行化 / **去随机性**留痕」。但实测 `src/vulnclaw/ai/v100/smart_queue.py`
+「G10 单机串行化 / **去随机性**留痕」。但实测 `src/vulnclaw/ai/orchestration/smart_queue.py`
 里 `random|shuffle|seed` **零命中**（`grep` 退出码 1）—— 队列自身没有任何随机源。
 把「去随机性」当成病灶去改 sort/tie-break 是想当然。
 
 **但**随机性其实存在，只是不在 smart_queue 而在它的可选挂件
-`ai/v100/bandit.py:156` 的 `random.betavariate(...)`（Thompson 采样）：
+`ai/orchestration/bandit.py:156` 的 `random.betavariate(...)`（Thompson 采样）：
 `SmartTaskQueue.add_task` 会调 `bandit.adjust(priority, key)` 改写 priority，
 而 bandit 用的是 **stdlib 全局 random 模块**（无独立 Random 实例、无 seed 参数）。
 ⇒ 同一个候选集、同一份 bandit state，两次运行的出队顺序**可以不同**。
@@ -87,11 +87,10 @@ __all__ = [
     "FINGERPRINT_VERSION",
 ]
 
-#: 指纹算法标识（写进记录里 ⇒ 换算法后旧记录可比对出"口径变了"）。
 FINGERPRINT_ALGO = "sha256"
 
-#: 指纹口径版本。**改动 fingerprint() 的排序/规范化方式必须 +1**，
-#: 否则新旧记录会被误认为同口径比较（那会造出假"输入不一致"）。
+#: Fingerprint version. **Increment +1** when changing fingerprint() sorting/normalization method
+#: Otherwise, new and old records may be incorrectly considered to be of the same size (which would cause false "input inconsistency").
 FINGERPRINT_VERSION = 1
 
 REPLAY_FILE_NAME = "replay_context.jsonl"
@@ -99,10 +98,9 @@ REPLAY_FILE_NAME = "replay_context.jsonl"
 _lock = threading.Lock()
 _disabled = False
 
-#: 单条记录里候选集明细最多保留多少条（指纹永远算全量，截断只影响"明细可见性"）。
+#: How many details to retain in a single record (fingerprint always calculates full, truncation only affects "visibility of details").
 _MAX_ITEMS_PREVIEW = 50
 
-#: 单个候选 JSON 规范化后的最大字符数；超长项按 sha256 摘要参与指纹并打标记。
 _MAX_ITEM_CHARS = 64_000
 
 
@@ -118,7 +116,7 @@ def _ledger_dir() -> str:
         base = getattr(_tl, "LEDGER_DIR", None)
         if base:
             return str(base)
-    except Exception:  # noqa: BLE001 - task_ledger 不可用时退化为本地默认
+    except Exception:  # noqa: BLE001 - task_ledger unavailable degrades to local default
         pass
     return os.environ.get("VULNCLAW_LEDGER_DIR") or os.path.join("_runtime_cache", "ledger")
 
@@ -139,14 +137,13 @@ def _canonical(value: Any) -> Tuple[str, bool]:
     try:
         txt = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         if len(txt) > _MAX_ITEM_CHARS:
-            # 超长项：只留摘要，避免一次留痕把内存/磁盘吃满
             digest = hashlib.sha256(txt.encode("utf-8", "surrogatepass")).hexdigest()
             return "sha256:" + digest, True
         return txt, False
-    except Exception:  # noqa: BLE001 - 不可序列化：降级不抛
+    except Exception:  # noqa: BLE001 - Unserializable: degrade without throwing
         try:
             return repr(value), True
-        except Exception:  # noqa: BLE001 - repr 也炸 ⇒ 只留类型名
+        except Exception:  # noqa: BLE001 - repr fails too; only keep type name
             try:
                 return "<%s>" % type(value).__name__, True
             except Exception:  # noqa: BLE001
@@ -195,8 +192,7 @@ def fingerprint(items: Any) -> str:
         if items is None:
             seq = []
         elif isinstance(items, (str, bytes, bytearray)):
-            # str/bytes 是"可迭代"但语义上不是候选集 ⇒ 整体当一个元素，
-            # 否则 "abc" 会变成 ['a','b','c'] 三个元素，指纹含义完全错位。
+            #: Otherwise, "abc" will become ['a', 'b', 'c'] three elements, completely misaligning the meaning of the fingerprint.
             seq = [items]
         elif isinstance(items, dict):
             seq = [items]
@@ -207,7 +203,7 @@ def fingerprint(items: Any) -> str:
                 seq = [items]
         pairs = sorted(_item_key(x) for x in seq)
         return _hash_pairs(pairs)
-    except Exception:  # noqa: BLE001 - 指纹永不抛；异常态用固定哨兵值
+    except Exception:  # noqa: BLE001 - Fingerprint never throws; use sentinel value in exception state
         return "error-fingerprint-unavailable"
 
 
@@ -259,7 +255,6 @@ def random_state_fingerprint() -> Dict[str, Any]:
         "fingerprint": hashlib.sha256(payload).hexdigest(),
     }
     try:
-        # version 段（CPython 是 3）与状态长度可帮助判定"换了解释器/换了口径"
         out["state_version"] = int(st[0]) if isinstance(st, tuple) and st else None
         out["state_len"] = len(st) if isinstance(st, tuple) else None
     except Exception:  # noqa: BLE001
@@ -339,7 +334,7 @@ def record_scan_context(candidates: Any = None,
             "fingerprint_algo": FINGERPRINT_ALGO,
             "candidate_count": len(cand_list),
             "candidate_fingerprint": cand_fp,
-            # 有序指纹只用于诊断"顺序确实变了但内容没变"，不参与一致性判定。
+            #: Ordered fingerprints are only used for diagnosing "order changed but content unchanged", not involved in consistency determination.
             "candidate_seq_fingerprint": seq_fingerprint(cand_list),
             "random_state": random_state_fingerprint(),
             "strategy": _safe_snapshot(strategy) if strategy is not None else None,
@@ -350,7 +345,7 @@ def record_scan_context(candidates: Any = None,
             rec["extra"] = _safe_snapshot(extra)
         for k, v in fields.items():
             rec[str(k)] = _safe_snapshot(v)
-    except Exception:  # noqa: BLE001 - 组装失败也要给出一条可落盘的记录
+    except Exception:  # noqa: BLE001 - Even if assembly fails, a record that can be written to disk must be provided
         rec = {"ts": round(time.time(), 3), "kind": "scan_context",
                "assembled": False, "error": "context_assembly_failed"}
 
@@ -362,7 +357,7 @@ def record_scan_context(candidates: Any = None,
         with _lock:
             with open(replay_record_path(), "a", encoding="utf-8") as f:
                 f.write(line + "\n")
-    except Exception:  # noqa: BLE001 - 一次失败后禁用本轮剩余写入（目录只读/磁盘满）
+    except Exception:  # noqa: BLE001 - Disable this round's remaining writes after one failure (directory read-only/disk full)
         _disabled = True
     return rec
 

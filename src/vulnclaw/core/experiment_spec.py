@@ -17,7 +17,7 @@
    模型推断出的"疑似/可能"只能进候选区（derived），不能直接当事实（raw）消费。
 
 本模块只做**契约、注册与验证**，不做任何网络 IO；执行由
-`ai/v100/experiment_loop.py` 驱动，台账状态机由 `core/hypothesis.py` 掌管。
+`ai/orchestration/experiment_loop.py` 驱动，台账状态机由 `core/hypothesis.py` 掌管。
 """
 from __future__ import annotations
 
@@ -50,21 +50,20 @@ class ValidationError(Exception):
 
 
 # ============================================================================
-# 1. 观测层：只有登记过的材料才存在
 # ============================================================================
 
 class ObservationKind(str, Enum):
-    RAW = "raw"          # 采集层产出的原始观测：唯一可满足执行义务的材料
-    DERIVED = "derived"  # 派生材料（摘要/推断/候选）：只可展示，永不满足义务
+    RAW = "raw"
+    DERIVED = "derived"
 
 
 @dataclass(frozen=True)
 class Observation:
     obs_id: str
     kind: ObservationKind
-    bundle_id: str                       # execution_bundle_id 实验边界
-    payload_digest: str                  # 原始字节的 sha256（完整性）
-    source: str                          # 采集器/验证器标识（模型≠采集器）
+    bundle_id: str
+    payload_digest: str
+    source: str
     ts: float
     meta: Mapping[str, Any] = field(default_factory=dict)
 
@@ -127,13 +126,12 @@ class ObservationStore:
             raise KeyError(f"observation 未登记: {obs_id}")
         return obs
 
-    def all(self) -> List[Observation]:  # noqa: A003 - 与 dict.all 风格一致
+    def all(self) -> List[Observation]:  # noqa: A003 - Consistent with dict.all style
         with self._lock:
             return list(self._obs.values())
 
 
 # ============================================================================
-# 2. 规格数据结构
 # ============================================================================
 
 @dataclass(frozen=True)
@@ -151,7 +149,7 @@ class Budget:
       · 这里的 max_requests / max_seconds / max_model_calls 是调度层下发给
         **单个实验**的预估上限；模型只能声明，不能超过调度层上限；
       · **累计语义不在本类**：跨候选的请求总量闸由调度层掌管
-        （`ai/v100/experiment_loop.ExperimentLoop(max_total_requests=...)`），
+        （`ai/orchestration/experiment_loop.ExperimentLoop(max_total_requests=...)`），
         字典级累计用模块级纯函数 `accumulate_budget` 辅助；
       · 本类保持 frozen：改预算 = 改实验边界 = 新规格，不做原地改写。
     """
@@ -187,7 +185,7 @@ class ControlExperiment:
     """对照实验：与主实验同一动作、不同参数（阴性对照）。"""
     action_ref: str
     typed_arguments: Mapping[str, Any]
-    expect: str  # 对照组预期现象（例如 "与主实验响应无差异"）
+    expect: str
 
 
 @dataclass(frozen=True)
@@ -211,17 +209,8 @@ class ExperimentSpec:
     stop_conditions: Tuple[str, ...] = ()
     cleanup_ref: Optional[str] = None
     # ------------------------------------------------------------------
-    # 阶段⑤ 权力锁（2026-11-07，ASTRA_NEXT_PHASE_ROADMAP.md §5）
     # ------------------------------------------------------------------
-    # 路线图原话：『不该交给 LLM 的权力，要在**接口层锁死**。』
-    # 本字段是模型**显式声明**"我这次实验想动哪些策略层权力"。
-    # 值取自 `scheduling_autonomy.FORBIDDEN_TO_LLM` 的 15 条键；
-    # 只要出现其中任意一条，`validate_experiment_spec` 就在**执行前**拒绝。
     #
-    # 为什么用"显式声明 + 校验"而不是"静默忽略"：
-    #   静默忽略会让模型以为权限已下放（它会用这份"权力"去设计后续实验），
-    #   而实际没生效 —— 这正是本项目反复出现的"声明≠接线"自欺形态。
-    #   显式拒绝并在 `reject_reasons` 里归因，模型/复核者都能看见。
     delegated_powers: Tuple[str, ...] = ()
     protocol_version: str = EXPERIMENT_PROTOCOL_VERSION
 
@@ -259,7 +248,7 @@ class ExperimentSpec:
             ),
             "stop_conditions": list(self.stop_conditions),
             "cleanup_ref": self.cleanup_ref,
-            # 阶段⑤：权力声明必须进审计（这样"模型申请过什么权力"可追溯）
+            # Stage ⑤: Power declaration must go through audit (so 'what powers the model has applied for' can be traced).
             "delegated_powers": list(getattr(self, "delegated_powers", ()) or ()),
             "protocol_version": self.protocol_version,
         }
@@ -312,14 +301,13 @@ class ExperimentSpec:
 
 
 # ============================================================================
-# 3. 三个注册表：动作 / 裁决规则 / 反证判据
 # ============================================================================
 
 @dataclass(frozen=True)
 class ActionSpec:
     name: str
-    schema: Mapping[str, str]            # 参数名 -> 类型名（str/int/float/bool/list/dict）
-    fn: Optional[Callable[..., Any]] = None   # 执行器；None=已登记待实现（能力缺口）
+    schema: Mapping[str, str]
+    fn: Optional[Callable[..., Any]] = None
     description: str = ""
     timeout_s: int = 30
 
@@ -328,7 +316,7 @@ class ActionSpec:
 class DecisionRule:
     """裁决规则：先审查后注册；judge 只能读观测，不能改判据。"""
     name: str
-    obligations: Tuple[str, ...]         # supported 必须满足的义务（台账口径）
+    obligations: Tuple[str, ...]         # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
     judge: Optional[Callable[..., Dict[str, Any]]] = None
     description: str = ""
 
@@ -385,7 +373,6 @@ def get_falsify_predicate(name: str) -> Optional[FalsifyPredicate]:
 
 
 # ============================================================================
-# 4. 执行前验证（astra 四类拒绝 + 完整性检查）
 # ============================================================================
 
 _TYPE_CHECKS: Dict[str, Tuple[type, ...]] = {
@@ -397,11 +384,8 @@ _TYPE_CHECKS: Dict[str, Tuple[type, ...]] = {
 def _args_rejects(spec_args: Mapping[str, Any],
                   schema: Mapping[str, str]) -> List[str]:
     out: List[str] = []
-    # 2026-11-07：schema 键名带 `?` 后缀 ⇒ **可选参数**（不传不算缺失）。
-    # 为什么需要：给 `idor_four_leg_probe` 补 `legs` 时，既有调用方（含多个守卫用例）
-    # 都不传它 ⇒ 全被 `missing_argument:legs` 拒绝（实测 6 个既有守卫当场红）。
-    # 但 `legs` 在语义上**天然可选**：没有腿观测时 fn 会如实记 precondition_insufficient。
-    # ⚠️ 既有 schema（不带 `?`）语义**逐字不变** —— 这条只新增能力，不放松任何老校验。
+    # Why needed: When supplementing `idor_four_leg_probe` with `legs`, there are both callers (including multiple guard cases)
+    # If not passed, all are rejected by `missing_argument:legs` (practical test shows 6 guards turn red immediately).
     for k in schema:
         _req = not str(k).endswith("?")
         _base = str(k).rstrip("?")
@@ -420,9 +404,6 @@ def _args_rejects(spec_args: Mapping[str, Any],
     return out
 
 
-#: ⚠️ 2026-11-07：敏感词表已**移出本模块**，统一到
-#: `ai/v100/scheduling_autonomy.POWER_SENSITIVE_HINTS`（唯一真源）。
-#: 此前这里自己复制一份 ⇒ 与 `is_power_forbidden` 构成两套判据。
 
 
 def validate_experiment_spec(
@@ -444,7 +425,7 @@ def validate_experiment_spec(
     if not spec.expected_observations:
         r.append("expected_observations_missing")
 
-    # (a) 证据引用必须真实登记，且至少一条 RAW（派生不得新增事实）
+    # (a) Evidence citations must be registered truthfully, and at least one RAW (derived facts cannot add new information).
     raw_count = 0
     for ref in spec.observation_refs:
         obs = store.get(ref)
@@ -456,7 +437,7 @@ def validate_experiment_spec(
     if spec.observation_refs and raw_count == 0:
         r.append("no_raw_observation")
 
-    # (b) 动作必须已注册（未注册=能力缺口，拒绝执行），参数过 schema
+    # (b) Actions must be registered (unregistered = capability gap, execution is rejected), parameters must conform to schema.
     action = get_action(spec.action_ref)
     if action is None:
         r.append(f"unregistered_action:{spec.action_ref}")
@@ -464,7 +445,6 @@ def validate_experiment_spec(
         r.extend(_args_rejects(spec.typed_arguments, action.schema))
         if action.fn is None:
             r.append(f"action_unimplemented:{spec.action_ref}")
-    # 对照实验同样走注册动作
     if spec.control_experiment is not None:
         caction = get_action(spec.control_experiment.action_ref)
         if caction is None:
@@ -473,57 +453,54 @@ def validate_experiment_spec(
             r.extend(_args_rejects(spec.control_experiment.typed_arguments,
                                    caction.schema))
 
-    # (c) 裁决规则 / 反证判据必须已注册（结果后改判据=拒绝）
+    # (c) Decision rules / rebuttal criteria must be registered (resulting criteria = reject)
     if get_decision_rule(spec.decision_rule_ref) is None:
         r.append(f"unregistered_decision_rule:{spec.decision_rule_ref}")
     if get_falsify_predicate(spec.falsify_predicate) is None:
         r.append(f"unregistered_falsify_predicate:{spec.falsify_predicate}")
 
-    # (d) 前置条件只能引用已知事实（事实来源=采集器/验证器/台账，不是模型）
     if known_facts is not None:
         known = {str(f) for f in known_facts}
         for p in spec.preconditions:
             if p.fact not in known:
                 r.append(f"unknown_precondition_fact:{p.fact}")
 
-    # (d2) 阶段⑤ 权力锁：模型**声明**要动的策略层权力一律拒绝（执行前）。
-    # 路线图 §5：『不该交给 LLM 的权力，要在接口层锁死。』
-    # 覆盖 15 条：目标范围/身份凭据/动作授权/原始证据/状态迁移/反证优先级/
-    # 确认门槛/预算/限速/并发/停止/清理/chain_proof/OOB 绑定/评测真值。
     for _p in (getattr(spec, "delegated_powers", ()) or ()):
         try:
-            from vulnclaw.ai.v100.scheduling_autonomy import (
+            from vulnclaw.ai.orchestration.scheduling_autonomy import (
                 FORBIDDEN_TO_LLM,
             )
-        except Exception:  # noqa: BLE001 - 模块缺席时按"全部视为禁止"的保守口径
+        except Exception:  # noqa: BLE001 - Conservative approach: 'all forbidden' when module is absent
             FORBIDDEN_TO_LLM = {}
         _key = str(_p or "").strip()
         if not _key:
             continue
-        # 判据（精确到"是否锁死"，不把"不认识"当成"锁死"）：
-        #   · 命中 15 条锁死清单 ⇒ 拒绝（forbidden_power）
-        #   · 不在清单、也不形似敏感词 ⇒ **放行**（普通能力，如 tool_choice）
-        #   · 不在清单但形似敏感词（scope/credential/authorization/evidence/
         #     budget/limit/concurrency/cleanup/proof/truth/threshold/priority）
-        #     ⇒ 拒绝并标 unknown_power
-        # 为什么这三分：把一切未知都拒会逼调用方停止声明，反而弱化了这道闸；
-        #   而"形似敏感词"兜底能挡住拼写变体（如 budget_cap / creds）绕过清单。
-        # 2026-11-07：判据统一到 `scheduling_autonomy.classify_power`（单一入口）。
-        # 此前这里自己复制了一份敏感词表 + 自己 `in FORBIDDEN_TO_LLM` ⇒ 与
-        # `is_power_forbidden` 构成**两套判据**（改一处必漏另一处）。
+        # 2026-11-17: single-入口 gate -- the helper is the one semantic entry
+        # for "may this power be delegated"; classify_power only splits the
+        # message below. Conservative default when the module is absent.
+        try:
+            from vulnclaw.ai.orchestration.scheduling_autonomy import (
+                is_power_forbidden as _is_power_forbidden,
+            )
+            _blocked = _is_power_forbidden(_key)
+        except Exception:  # noqa: BLE001 - Module absence ⇒ Treat conservatively as forbidden
+            _blocked = True
+        if not _blocked:
+            continue
         _cls = "forbidden"
         try:
-            from vulnclaw.ai.v100.scheduling_autonomy import (
+            from vulnclaw.ai.orchestration.scheduling_autonomy import (
                 POWER_FORBIDDEN,
                 POWER_SUSPICIOUS,
                 classify_power,
             )
             _cls = classify_power(_key)
-        except Exception:  # noqa: BLE001 - 模块缺席 ⇒ 保守按 forbidden 处理
+        except Exception:  # noqa: BLE001 - Module absence ⇒ Treat conservatively as forbidden
             _cls = POWER_FORBIDDEN
         if _cls == POWER_FORBIDDEN:
             try:
-                from vulnclaw.ai.v100.scheduling_autonomy import assert_not_forbidden_to_llm
+                from vulnclaw.ai.orchestration.scheduling_autonomy import assert_not_forbidden_to_llm
                 assert_not_forbidden_to_llm(_key, where="validate_experiment_spec")
             except Exception:
                 pass
@@ -531,12 +508,12 @@ def validate_experiment_spec(
         elif _cls == POWER_SUSPICIOUS:
             r.append(f"unknown_power:{_key}")
 
-    # (e) 预算必须至少一维为正（调度层硬边界）
+    # (e) Budget must have at least one positive dimension (scheduling layer hard boundary)
     b = spec.budget
     if b.max_requests <= 0 and b.max_seconds <= 0 and b.max_model_calls <= 0:
         r.append("budget_empty")
 
-    # (f) 预期观测中的 predicate_ref 若给出，必须已注册
+    # (f) If predicate_ref is given in the expected observation, it must be registered
     for e in spec.expected_observations:
         if e.predicate_ref and get_falsify_predicate(e.predicate_ref) is None:
             r.append(f"unregistered_falsify_predicate:{e.predicate_ref}")
@@ -561,4 +538,4 @@ def spec_fingerprint(spec: ExperimentSpec) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-__repr_extra__ = replace  # 保留 dataclasses.replace 入口（冻结规格生成新版本用）
+__repr_extra__ = replace  # Preserve `dataclasses.replace` entry (used for generating new versions with frozen specifications)

@@ -6,7 +6,8 @@
 
 # engines/logic_leak_engines_2.py
 """
-复杂逻辑 + 敏感泄露 引擎组（v105 新增，与 leak_logic_engines.py 独立）
+复杂逻辑 + 敏感泄露 引擎组（名实对照：_2 后缀表示第二组同族引擎，
+与 leak_logic_engines.py 并列、由 engines/_discovery.py 按文件名装载）
 BackupFileLeakEngine / SwaggerApiDocEngine / GraphQLIntrospectionEngine /
 RateLimitEngine / VerbTamperingEngine / PrometheusMetricsExposureEngine
 设计原则：
@@ -21,11 +22,11 @@ from urllib.parse import urlparse
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get, async_post, async_options
+from vulnclaw.core.tool_judges import ToolFirstExposureMixin
 from vulnclaw.engines.base import BaseEngine
 
 
 # ============================================================
-# BackupFileLeakEngine（备份 / 源文件 / .env / phpinfo 泄露）
 # ============================================================
 class BackupFileLeakEngine(BaseEngine):
     """敏感文件 / 备份 / 源码 / 环境变量泄露检测（字节魔数 + 固定指纹）"""
@@ -33,12 +34,16 @@ class BackupFileLeakEngine(BaseEngine):
     name = "backup_file_leak"
     description = "备份/源码/.env/phpinfo/SQL 转储泄露检测"
 
-    # path -> (指纹正则或 bytes 前缀, 说明, 严重度)
+    # 【2026-11-19 核对模板后回退，且已确认无同类模板】按 id 子串 backup 命中的实测是
+    # **备份产品登录页**（/login.zul, /mlb/），与「/backup.sql、/.env 泄露」不是一件事。
+    # 进一步枚举本机模板库：http/exposures/{configs,backups} 为空，
+    # 全库也没有 .env / .git-config / dotenv 类模板（只有云厂商的 env 示例与 wordpress 插件）。
+    # ⇒ **不存在测同一件事的模板**，接工具必然是假阴性来源；保留自研判据。
+    # 若将来模板库升级出 configs/*.env 类模板，按 nuclei_template_ids 精确 id 接入即可。
+
     PROBES = [
-        # 环境变量 (.env 类)
         (".env", (r"(?im)^\s*[A-Z][A-Z0-9_]{2,}\s*=\s*\S"), ".env 环境变量泄露", "High"),
         (".env.production", (r"(?im)^\s*[A-Z][A-Z0-9_]{2,}\s*=\s*\S"), ".env.production 泄露", "High"),
-        # PHP 配置 / 源码备份
         ("phpinfo.php", (r"(?i)(php\s*version|<title>phpinfo|phpinfo\(\))"), "phpinfo 配置泄露", "High"),
         ("info.php", (r"(?i)(php\s*version|<title>phpinfo|phpinfo\(\))"), "phpinfo 配置泄露", "High"),
         ("config.php.bak", (r"(?i)<\?php|define\s*\(|db_host|mysql"), "PHP 源码备份泄露", "High"),
@@ -46,15 +51,13 @@ class BackupFileLeakEngine(BaseEngine):
         ("config.phps", (r"(?i)<\?php|class\s+config|db_"), "PHP 源码备份泄露", "Medium"),
         ("index.php.bak", (r"(?i)<\?php"), "PHP 源码备份泄露", "High"),
         ("index.php~", (r"(?i)<\?php"), "PHP 源码备份泄露", "High"),
-        # 数据库转储
         ("database.sql", (r"(?i)create\s+table|insert\s+into|drop\s+table"), "SQL 转储泄露", "High"),
         ("dump.sql", (r"(?i)create\s+table|insert\s+into"), "SQL 转储泄露", "High"),
         ("backup.sql", (r"(?i)create\s+table|insert\s+into"), "SQL 转储泄露", "High"),
-        # 压缩包（PGK 魔数在 utf-8 解码下保留前缀）
+        # Archive (PGK magic number retains the prefix when decoded in utf-8)
         ("backup.zip", ("PK\x03\x04",), "备份压缩包泄露", "High"),
         ("backup.rar", ("Rar!\x1a\x07",), "备份压缩包泄露", "High"),
         ("backup.tar.gz", ("\x1f\x8b\x08",), "备份压缩包泄露", "High"),
-        # 其他元数据
         (".htaccess.bak", (r"(?i)rewriterule|order\s+deny|directoryindex"), ".htaccess 备份泄露", "Medium"),
         ("web.config.bak", (r"(?i)<configuration>|connectionstrings"), "Web.Config 备份泄露", "Medium"),
     ]
@@ -66,7 +69,7 @@ class BackupFileLeakEngine(BaseEngine):
             probe_url = f"{base}/{path}"
             try:
                 resp = await async_get(probe_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 continue
             if not resp or resp[0] != 200:
                 continue
@@ -74,14 +77,17 @@ class BackupFileLeakEngine(BaseEngine):
             if not isinstance(text, str) or not text:
                 continue
             matched = False
-            if sig.startswith(("PK\x03", "Rar!", "\x1f\x8b")):
-                # 二进制魔数
+            # 2026-11-23 修复：归档类探针的 sig 是元组（如 ("PK\x03\x04",)），
+            # 旧代码 sig.startswith ⇒ AttributeError ⇒ 引擎在 backup.zip 条目崩溃、
+            # 此前已收集的全部 finding 被异常丢弃（静默死亡引擎，基线脚本揪出）。
+            if isinstance(sig, tuple):
+                matched = any(text.startswith(_m) for _m in sig)
+            elif sig.startswith(("PK\x03", "Rar!", "\x1f\x8b")):
                 matched = text.startswith(sig)
             else:
                 matched = re.search(sig, text) is not None
             if not matched:
                 continue
-            # 排除"默认 404/共用模板"虚拟匹配：env 类要求至少两个 key=value
             if "环境变量" in title and len(re.findall(r"(?m)^[A-Z][A-Z0-9_]{2,}\s*=", text)) < 2:
                 continue
             findings.append({
@@ -102,13 +108,20 @@ class BackupFileLeakEngine(BaseEngine):
 
 
 # ============================================================
-# SwaggerApiDocEngine（Swagger / OpenAPI 文档暴露）
 # ============================================================
-class SwaggerApiDocEngine(BaseEngine):
+class SwaggerApiDocEngine(BaseEngine, ToolFirstExposureMixin):
     """Swagger UI / OpenAPI / api-docs 文档暴露（API 面测绘）"""
 
     name = "swagger_api_doc"
     description = "Swagger / OpenAPI / api-docs 接口文档暴露检测"
+
+    #: 工具优先切片（2026-11-19）：nuclei 的 swagger/openapi 暴露面板模板
+    nuclei_template_substrings = ("swagger", "openapi", "api-docs")
+    nuclei_slice_name = "swagger_api_doc"
+    # 2026-11-20 纠偏：模板实际在 http/exposures/apis/swagger-api.yaml，
+    # 原来要求 http/exposed-panels 是**错的切片**（只是面板线恰好把三个目录捆在一起跑，
+    # 才碰巧成立）。要求写错不会报错，只会让"覆盖"变成运气。
+    nuclei_required_slices = ("http/exposures",)
 
     JSON_PROBES = ["/v3/api-docs", "/v2/api-docs", "/api-docs", "/swagger-resources", "/openapi.json"]
     HTML_PROBES = ["/swagger-ui/index.html", "/swagger-ui.html", "/swagger-ui/", "/docs", "/api-docs/"]
@@ -116,13 +129,18 @@ class SwaggerApiDocEngine(BaseEngine):
     SWAGGER_HTML_RE = re.compile(r'swagger-ui|swaggerUIBundle|<title>\s*Swagger', re.I)
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
+        # 2026-11-19 工具优先（三态见 core/tool_judges.py）：工具跑过就以工具为准，
+        # 跑过且未命中即返回 []，只有工具没跑过才走下面的自研探针。
+        _tool = self._tool_first(target)
+        if _tool is not None:
+            return _tool
         findings: List[Dict] = []
         base = target.split("?")[0].rstrip("/")
         for path in self.JSON_PROBES:
             probe_url = base + path
             try:
                 resp = await async_get(probe_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 continue
             if not resp or resp[0] != 200:
                 continue
@@ -144,7 +162,7 @@ class SwaggerApiDocEngine(BaseEngine):
             probe_url = base + path
             try:
                 resp = await async_get(probe_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 continue
             if not resp or resp[0] != 200:
                 continue
@@ -169,13 +187,19 @@ class SwaggerApiDocEngine(BaseEngine):
 
 
 # ============================================================
-# GraphQLIntrospectionEngine（GraphQL introspection 是否开启）
 # ============================================================
 class GraphQLIntrospectionEngine(BaseEngine):
-    """GraphQL introspection 探测（__schema 可查询 => 接口边界泄露）"""
+    """GraphQL introspection 探测（__schema 可查询 => 接口边界泄露）
+
+    2026-11-19 工具优先：nuclei 的 graphql 模板若已在本 origin 跑过，结论以工具为准。
+    """
 
     name = "graphql_introspection"
     description = "GraphQL introspection 探测（__schema 查询）"
+
+    # 【2026-11-19 核对模板后回退】全模板库**没有**任何 *introspection* 模板；
+    # 带 graphql 的模板判的是 batching / field-suggestion / get-method 等别的事实。
+    # 本引擎判「__schema 可查」⇒ 工具不覆盖，必须自研。
 
     ENDPOINTS = ["/graphql", "/gql", "/api/graphql", "/v1/graphql", "/graphiql"]
     SCHEMA_QUERY = "{__schema{queryType{name}types{name}}}"
@@ -190,7 +214,7 @@ class GraphQLIntrospectionEngine(BaseEngine):
                     ep, json={"query": self.SCHEMA_QUERY},
                     session=session, timeout=settings.timeout, no_retry=True,
                 )
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 continue
             if not resp:
                 continue
@@ -219,7 +243,6 @@ class GraphQLIntrospectionEngine(BaseEngine):
 
 
 # ============================================================
-# RateLimitEngine（爆破防护缺失，保守）
 # ============================================================
 class RateLimitEngine(BaseEngine):
     """登录接口爆破/速率限制缺失检测（非破坏性：仅用随机不存在的账号）"""
@@ -241,7 +264,7 @@ class RateLimitEngine(BaseEngine):
         for login_url in candidates:
             try:
                 resp = await async_get(login_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 continue
             if not resp:
                 continue
@@ -256,7 +279,7 @@ class RateLimitEngine(BaseEngine):
                         login_url, data={"username": ghost, "password": "vlc_wrong_xyz"},
                         session=session, timeout=settings.timeout, no_retry=True,
                     )
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     break
                 if not r:
                     break
@@ -285,20 +308,23 @@ class RateLimitEngine(BaseEngine):
 
 
 # ============================================================
-# VerbTamperingEngine（TRACE 开启 / 方法篡改）
 # ============================================================
 class VerbTamperingEngine(BaseEngine):
     """HTTP 方法篡改 / TRACE 开启（XST）检测"""
 
     name = "verb_tampering"
     description = "TRACE 开启(XST) / HTTP 方法滥权检测"
+    # —— 模式C（2026-11-22 接线 http-trace，只背书不替代）——
+    NUCLEI_TEMPLATE_IDS = ("http-trace",)
+    NUCLEI_REQUIRED_SLICES = ("http/miscellaneous",)
+    _TOOL_BACKING_TYPE_PREFIX = "TRACE 开启"
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         findings: List[Dict] = []
         base = target.split("?")[0].rstrip("/")
         try:
             resp = await async_options(base, session=session, timeout=settings.timeout)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return findings
         if not resp:
             return findings
@@ -322,6 +348,7 @@ class VerbTamperingEngine(BaseEngine):
                 'status_code': resp[0],
                 'recommendation': '禁用 TRACE 方法（部署层默认 Deny TRACE）',
             })
+            findings[-1] = self._apply_tool_backing_verb(findings[-1], target=target)
         elif methods & {"PUT", "DELETE"}:
             findings.append({
                 'url': base, 'parameter': '',
@@ -334,6 +361,61 @@ class VerbTamperingEngine(BaseEngine):
             })
         return findings
 
+    @staticmethod
+    def _tool_origin(url: str) -> str:
+        """提取 scheme://netloc（小写），用于同源比对。"""
+        try:
+            from urllib.parse import urlsplit
+            _p = urlsplit(str(url or '').strip())
+            return f'{_p.scheme.lower()}://{_p.netloc.lower()}'
+        except Exception:
+            return ''
+
+    def _apply_tool_backing_verb(self, finding: Dict, target: str = '') -> Dict:
+        """给 TRACE 开启行补 nuclei 模板出处（模式C：只背书、不替代）。
+
+        2026-11-22 接线 http-trace（http/miscellaneous/，info）：
+        · 模板事实 = ①TRACE 请求响应体回显 "TRACE / HTTP" ②OPTIONS 响应 Allow 头含 TRACE；
+        · 引擎事实 = OPTIONS 响应 Allow 头含 TRACE ⇒ 与模板②同一事实、同一通道；
+        · 按「同一主机（scheme://netloc）」对齐 ⇒ 背书范围 same-origin；
+        · 模板档位 info ⇒ 不覆盖引擎档位，仅补出处；
+        · 本方法只补出处：不改 severity / type / confidence，不新增条目，零网络请求。
+        """
+        if not isinstance(finding, dict) or not finding:
+            return finding
+        if not str(finding.get('type') or '').startswith(self._TOOL_BACKING_TYPE_PREFIX):
+            return finding
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                target or str(finding.get('url') or ''),
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'TRACE 工具背书查询失败: {e}')
+            return finding
+        if not _hits:
+            return finding
+        _engine_origin = self._tool_origin(str(finding.get('url') or ''))
+        for _h in _hits:
+            _tid = str(_h.get('template_id') or '').strip()
+            _hit_origin = self._tool_origin(str(_h.get('url') or '') or str(_h.get('parameter') or ''))
+            if not _tid or not _engine_origin or _hit_origin != _engine_origin:
+                continue
+            finding['judged_by'] = 'tool:nuclei'
+            finding['template_id'] = _tid
+            finding['tool_severity'] = _h.get('severity')
+            finding['tool_endorsement_scope'] = 'same-origin'
+            finding['evidence'] = str(finding.get('evidence') or '') + (
+                f"；工具模板 {_tid} 独立命中同一事实（模板档位 {_h.get('severity')}，"
+                '同一主机 Allow 头含 TRACE）'
+            )
+            return finding
+        return finding
+
     async def check(
         self,
         url: str, param: str, normal_resp: Tuple[int, str, Dict], parsed_query: str, session, **kwargs
@@ -342,16 +424,32 @@ class VerbTamperingEngine(BaseEngine):
 
 
 # ============================================================
-# PrometheusMetricsExposureEngine（监控指标未授权暴露）
 # ============================================================
 class PrometheusMetricsExposureEngine(BaseEngine):
-    """Prometheus / 指标端点未授权暴露检测"""
+    """Prometheus / 指标端点未授权暴露检测
+
+    【2026-11-19 实测后刻意不接工具优先】（唯一一个回退的引擎）：
+      · 本地模板库里唯一带 prometheus 的模板是 prometheus-exposed-panel，它测的是
+        /graph 页面的 HTML 标题（面板 UI 暴露），不是「未授权 /metrics 抓取」；
+      · 全库 grep 确认没有任何模板请求 BaseURL + /metrics。
+    实测证据：本地 fixture 真在 /metrics 返回 Prometheus 指标，nuclei 面板线跑 1278
+    个请求 matched=0，引擎按「工具跑过且干净」闭嘴 ⇒ 假阴性。
+    结论：保留自研判据；接工具的前提是先有一条「测同一件事」的模板，
+    而不是模板 id 子串长得像。
+    """
 
     name = "prometheus_metrics"
     description = "Prometheus / 指标端点未授权暴露检测"
 
     PROBE_PATHS = ["/metrics", "/prometheus", "/metrics/prometheus", "/actuator/prometheus", "/api/metrics"]
-    METRIC_LINE_RE = re.compile(r"(?m)^\s*(?:#\s*HELP|#\s*TYPE|[a-zA-Z_:][a-zA-Z0-9_:]*\s+\d)")
+    # 2026-11-19 修漏报：真 Prometheus 指标几乎都带标签（如
+    # http_requests_total{method="GET"} 12），旧正则只认「无标签的 name value」，
+    # 于是对**真实** /metrics 正文命中数不足 5 而判"没有暴露"——这是个长期假阴性。
+    # 现在同时接受可选标签集：name{...} value。
+    METRIC_LINE_RE = re.compile(
+        r"(?m)^\s*(?:#\s*HELP|#\s*TYPE"
+        r"|[a-zA-Z_:][a-zA-Z0-9_:]*(?:\{[^}\n]{0,200}\})?\s+\d)"
+    )
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         findings: List[Dict] = []
@@ -360,7 +458,7 @@ class PrometheusMetricsExposureEngine(BaseEngine):
             probe_url = base + path
             try:
                 resp = await async_get(probe_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 continue
             if not resp or resp[0] != 200:
                 continue
@@ -399,7 +497,6 @@ class JsLibraryCveEngine(BaseEngine):
     name = "js_library_cve"
     description = "前端 JS 库版本识别与已知 CVE 匹配（组件漏洞）"
 
-    # (库名, 版本提取正则)
     LIBRARY_PATTERNS = (
         ("jQuery", r"jquery[.-](\d+\.\d+(?:\.\d+)?)"),
         ("jQuery UI", r"jquery[-.]ui[.-](\d+\.\d+(?:\.\d+)?)"),
@@ -413,7 +510,7 @@ class JsLibraryCveEngine(BaseEngine):
         ("D3", r"d3(?:\.min)?[.-](\d+\.\d+(?:\.\d+)?)"),
     )
 
-    # (库名, 受影响最低版本, 受影响最高版本, CVE, 严重度, 风险说明)
+    # (Database name, Minimum affected version, Maximum affected version, CVE, Severity, Risk description)
     KNOWN_VULNERABLE_RANGES = (
         ("jQuery", (1, 0, 0), (3, 5, 0), "CVE-2020-11022 / CVE-2020-11023", "Medium",
          "html() 等方法处理不可信 HTML 时可导致 XSS"),
@@ -430,17 +527,202 @@ class JsLibraryCveEngine(BaseEngine):
         ("Bootstrap", (0, 0, 0), (4, 1, 2), "CVE-2019-8331", "Low",
          "tooltip/popover 的 data 属性可导致 XSS"),
     )
-    # CVE → 严重度微调（vulnspec 表整体 medium；此处仅上调，下限 Low）
     CVE_SEVERITY = {
-        "CVE-2021-23369": "High",   # Handlebars 模板 RCE
-        "CVE-2020-8203": "High",    # lodash 原型污染
-        "CVE-2021-23337": "High",   # lodash 命令注入
+        "CVE-2021-23369": "High",
+        "CVE-2020-8203": "High",
+        "CVE-2021-23337": "High",
         "CVE-2020-7660": "High",    # serialize-javascript RCE
-        "CVE-2024-4367": "High",    # pdf.js 任意 JS 执行
-        "CVE-2018-6341": "Low",     # React 服务端渲染 XSS
-        "CVE-2021-23358": "Low",    # underscore 模板注入
-        "CVE-2024-6783": "Low",     # Vue 原型污染
+        "CVE-2024-4367": "High",
+        "CVE-2018-6341": "Low",
+        "CVE-2021-23358": "Low",
+        "CVE-2024-6783": "Low",
     }
+
+    # ---- retire.js 数据面（2026-11-25 接线，检测面只增不减）----
+    # thirdparty/retirejs/jsrepository.json（RetireJS 官方 JSONC，gh-proxy 落盘验真
+    # 628,849B）：数据驱动判定优先；本文件硬编码 KNOWN_VULNERABLE_RANGES 保留为
+    # 回退（文件缺失/解析失败时），既有检出一条不减。
+    _RETIREJS_PATH = ("thirdparty", "retirejs", "jsrepository.json")
+    _RETIREJS_CACHE: Optional[List[Dict]] = None
+    _RX_CACHE: Dict[str, object] = {}
+
+    @staticmethod
+    def _strip_jsonc(text: str) -> str:
+        """宽松去 JSONC 注释（// 行注释与 /* */ 块注释），保护字符串字面量。
+
+        retire.js 的 jsrepository.json 含大量 /* */ 注释，直接 json.loads 会炸；
+        逐字符扫描跟踪引号/转义状态后剔除注释，避免把字符串里的 "/*" 误删。
+        """
+        out: List[str] = []
+        i, n = 0, len(text)
+        in_str = False
+        while i < n:
+            c = text[i]
+            if in_str:
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(text[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    in_str = False
+                i += 1
+                continue
+            if c == '"':
+                in_str = True
+                out.append(c)
+                i += 1
+                continue
+            if c == "/" and i + 1 < n and text[i + 1] == "/":
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            if c == "/" and i + 1 < n and text[i + 1] == "*":
+                j = text.find("*/", i + 2)
+                i = n if j < 0 else j + 2
+                continue
+            out.append(c)
+            i += 1
+        return "".join(out)
+
+    @staticmethod
+    def _retirejs_signatures_from_text(text: str) -> List[Dict]:
+        """retire.js JSONC 文本 → 引擎签名列表（解析/映射失败向上抛，调用方兜底）。
+
+        retire.js 版本区间结构：libraries[key].vulnerabilities[] =
+        {below, above?, severity, identifiers: {CVE: [...], summary}}。
+        映射到本引擎 finding schema：
+          - below  → vulnerable_below（开上界：pv < below 命中，与既有判定一致）；
+          - above  → vulnerable_above（闭下界：pv >= above 才命中，缺省 0）；
+          - identifiers.CVE → component_cve（无 CVE 编号的条目不进 CVE 型 finding 面）；
+          - severity → High/Medium/Low（info 归 Low，未知归 Medium）。
+        """
+        import json as _json
+        sigs: List[Dict] = []
+        data = _json.loads(JsLibraryCveEngine._strip_jsonc(text))
+        sev_map = {"high": "High", "medium": "Medium", "moderate": "Medium",
+                   "low": "Low", "info": "Low"}
+        for lib_key, lib in (data.items() if isinstance(data, dict) else ()):
+            if not isinstance(lib, dict):
+                continue  # 'dont check' 等非库节点
+            vulns = lib.get("vulnerabilities")
+            if not isinstance(vulns, list):
+                continue
+            key_esc = re.escape(str(lib_key)).replace("\\-", "[-._]")
+            if not key_esc:
+                continue
+            # 库名变体兼容：jquery-ui → jquery[-._]ui；分隔符含 -._@（CDN 的 pkg@ver）与 v 前缀
+            pattern = rf"(?i)(?:^|[^a-z0-9]){key_esc}[-._@]?v?(\d+(?:\.\d+)*)"
+            for v in vulns:
+                if not isinstance(v, dict):
+                    continue
+                below = str(v.get("below") or "").strip()
+                if not below:
+                    continue
+                ident = v.get("identifiers") or {}
+                cves = [str(c).strip() for c in (ident.get("CVE") or []) if str(c).strip()]
+                if not cves:
+                    continue
+                above = str(v.get("above") or "").strip()
+                severity = sev_map.get(str(v.get("severity") or "").strip().lower(), "Medium")
+                summary = str(ident.get("summary") or "")[:200]
+                for cve in cves[:4]:
+                    sigs.append({
+                        "lib": str(lib_key),
+                        "pattern": pattern,
+                        "vulnerable_below": below,
+                        "vulnerable_above": above,
+                        "cve": cve,
+                        "severity": severity,
+                        "summary": summary,
+                        "source": "retirejs",
+                    })
+        return sigs
+
+    @classmethod
+    def _load_retirejs_signatures(cls) -> List[Dict]:
+        """读 retire.js jsrepository.json → 引擎签名列表（类级缓存）。
+
+        文件缺失/解析失败 → []（硬编码表回退，检测面只增不减）。
+        """
+        if cls._RETIREJS_CACHE is not None:
+            return cls._RETIREJS_CACHE
+        sigs: List[Dict] = []
+        try:
+            import os as _os
+            path = _os.path.join(*cls._RETIREJS_PATH)
+            try:
+                # 锚定项目根：扫描进程 cwd 可能不是项目根（服务化/从别处启动）
+                from vulnclaw.paths import PROJECT_ROOT as _root
+                cand = _os.path.join(str(_root), *cls._RETIREJS_PATH)
+                if _os.path.isfile(cand):
+                    path = cand
+            except Exception:  # noqa: BLE001 - T15: paths 不可用时保持相对路径
+                pass
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+            sigs = cls._retirejs_signatures_from_text(raw)
+            logger.info(
+                f"✅ [JsLibCVE] retire.js 数据面加载 {len(sigs)} 条 CVE 签名"
+                f"（thirdparty/retirejs/jsrepository.json）"
+            )
+        except Exception as exc:  # noqa: BLE001 - T15: 数据面失败回退硬编码表，不中断扫描
+            logger.warning(f"[JsLibCVE] retire.js 数据面加载失败（回退内置区间表）: {exc}")
+            sigs = []
+        cls._RETIREJS_CACHE = sigs
+        return sigs
+
+    @classmethod
+    def _match_retirejs(cls, hay: str,
+                        sigs: Optional[List[Dict]] = None) -> List[Tuple[str, str, str, str, str]]:
+        """retire.js 数据签名在 hay 上的匹配（正则按 pattern 缓存编译）。
+
+        sigs 缺省时读类级缓存的数据面（jsrepository.json）；测试可注入小样本。
+        返回与既有 hits 同构的 (lib, version, cve, vulnerable_below, severity)；
+        above 指定时要求 pv >= above（闭下界），pv < below（开上界）才命中。
+        """
+        if not hay:
+            return []
+        if sigs is None:
+            sigs = cls._load_retirejs_signatures()
+        if not sigs:
+            return []
+        hits: List[Tuple[str, str, str, str, str]] = []
+        seen = set()
+        for sig in sigs:
+            pat = str(sig.get("pattern") or "")
+            rx = cls._RX_CACHE.get(pat)
+            if rx is None:
+                try:
+                    rx = re.compile(pat)
+                except re.error:
+                    rx = False
+                cls._RX_CACHE[pat] = rx
+            if rx is False:
+                continue
+            m = rx.search(hay)
+            if not m:
+                continue
+            pv = cls._parse_version(m.group(1))
+            if not pv:
+                continue
+            below = cls._parse_version(sig.get("vulnerable_below") or "")
+            if not below or pv >= below:
+                continue
+            above = cls._parse_version(sig.get("vulnerable_above") or "")
+            if above and pv < above:
+                continue
+            cve = str(sig.get("cve") or "").strip()
+            lib = str(sig.get("lib") or "unknown")
+            version = ".".join(str(x) for x in pv)
+            key = (lib.lower(), version, cve)
+            if key in seen:
+                continue
+            seen.add(key)
+            hits.append((lib, version, cve or "CVE-待标注",
+                         str(sig.get("vulnerable_below") or ""),
+                         str(sig.get("severity") or "Medium")))
+        return hits
 
     async def check(
         self,
@@ -461,7 +743,7 @@ class JsLibraryCveEngine(BaseEngine):
         """
         try:
             base = int(settings.scan_concurrency or 7)
-        except Exception:  # noqa: BLE001 - T15: 配置异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Configuration exceptions must not interrupt the main process
             base = 7
         return max(1, min(8, base))
 
@@ -474,7 +756,7 @@ class JsLibraryCveEngine(BaseEngine):
         """
         try:
             cap = float(settings.engine_task_timeout_s or 90)
-        except Exception:  # noqa: BLE001 - T15: 配置异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Configuration exceptions must not interrupt the main process
             cap = 90.0
         return max(1.0, cap * 0.7)
 
@@ -493,20 +775,12 @@ class JsLibraryCveEngine(BaseEngine):
         findings: List[Dict] = []
         import asyncio
 
-        # 待扫 URL：endpoints 里以 .js 结尾的（去重，按"可识别性"排序后最多 50 个）；
-        # 否则只扫 target。
+        # Otherwise, only scan the target.
         #
-        # 2026-10-20（端点消费链取证）：旧实现是**先到先得的顺序截断**
-        # （遇到第 50 条就 break），而端点池顺序 = 各来源到达顺序，recon 的
-        # well-known 主动探测命中排在一堆 HTML/API 路径之后 ⇒ 50 个名额被
-        # "无版本号、签名也匹配不上的通用 bundle" 占满，真正带库名+版本号的
-        # 组件库被整段截断掉。实测 161 条端点池 / 83 条 .js：纯顺序前 50 只覆盖
-        # 19 条已知组件库 GT 中的 12 条，被挤掉的是 vue / angular / underscore /
-        # serialize-javascript / chart / knockout / pdf 共 7 条 —— 它们恰好都在
-        # vulnspec 权威签名表里，引擎本来就能检出。
-        # 改为：**先全量收集 + 去重，再按"这条 URL 能不能被本引擎的签名表认出"
-        # 排序**（tier0 = basename 命中 vulnspec/内置库正则或带版本号），最后截断。
-        # 同 tier 内保持原顺序（稳定排序），所以不会打乱既有去重/顺序语义。
+        # 2026-10-20 (Endpoint consumption chain evidence): The old implementation was **first come, first served truncation**
+        # Break after the 50th item, while the endpoint pool order = arrival order of each source, recon's
+        # component library is truncated in one piece. Measured 161 endpoint pools / 83 .js: Pure order covers first 50
+        # Maintain original order within the same tier (stable sorting), so it will not disrupt the existing deduplication/order semantics.
         cand: List[str] = []
         for _u in (kwargs.get("endpoints") or []):
             if not isinstance(_u, str):
@@ -514,7 +788,7 @@ class JsLibraryCveEngine(BaseEngine):
             try:
                 if not (urlparse(_u).path or "").lower().endswith(".js"):
                     continue
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 continue
             if _u not in cand:
                 cand.append(_u)
@@ -522,7 +796,6 @@ class JsLibraryCveEngine(BaseEngine):
         if not urls:
             urls = [target]
 
-        # 优先用 vulnspec 权威表（含 OSV 晋升签名）；取不到回退内置表
         sigs = self._load_vulnspec_signatures()
 
         def _match(hay: str) -> List[Tuple[str, str, str, str, str]]:
@@ -530,9 +803,6 @@ class JsLibraryCveEngine(BaseEngine):
             hits: List[Tuple[str, str, str, str, str]] = []
             seen = set()
             if sigs:
-                # vulnspec 表混有两类签名：手写 CVE 阈值（含 cve）与 retire.js 风格
-                # 指纹（cve 为空）。同一 (库, 版本) 可能被多条签名命中 ⇒ 先聚合成
-                # 候选，再按「优先带 CVE」选一条，避免同一组件刷出多条 finding。
                 best: Dict[Tuple[str, str], Tuple[str, str, str, str]] = {}
                 for sig in sigs:
                     try:
@@ -548,8 +818,6 @@ class JsLibraryCveEngine(BaseEngine):
                     pv, pbelow = self._parse_version(version), self._parse_version(below)
                     if not pv or not pbelow or pv >= pbelow:
                         continue
-                    # 版本规范化：retire 风格签名会把文件名尾巴一起捕获（3.3.7.min），
-                    # 直接用原串做 key 会让同一组件重复出洞 ⇒ 用解析后的元组归一化。
                     version = ".".join(str(x) for x in pv)
                     key = (lib.lower(), version)
                     prev = best.get(key)
@@ -561,9 +829,17 @@ class JsLibraryCveEngine(BaseEngine):
                     seen.add(key)
                     hits.append((lib, version, cve or "CVE-待标注", below,
                                   self._severity_for_cve(cve)))
+            # retire.js 数据面（2026-11-25 接线）：与 vulnspec 检出合并，
+            # 键 (lib, version, cve) 去重；数据文件缺失/解析失败 → 空，
+            # 两个数据源都拿不到时才走下方硬编码 KNOWN_VULNERABLE_RANGES 回退。
+            for _t in self._match_retirejs(hay):
+                _key = (_t[0].lower(), _t[1], _t[2])
+                if _key not in seen:
+                    seen.add(_key)
+                    hits.append(_t)
+            if hits:
                 return hits
 
-            # 回退：内置 LIBRARY_PATTERNS + KNOWN_VULNERABLE_RANGES（vulnspec 不可用时）
             for lib_name, pattern in self.LIBRARY_PATTERNS:
                 try:
                     m = re.search(pattern, hay, re.IGNORECASE)
@@ -586,13 +862,7 @@ class JsLibraryCveEngine(BaseEngine):
                     break
             return hits
 
-        # —— 有界并发 + 软时长预算（jslib F3，2026-10-21 修复）——
-        # 旧实现是**串行** for 循环：50 条 URL × ~3s ≈ 150s 墙钟，必然撞穿外层
-        # asyncio.wait_for(ENGINE_TASK_TIMEOUT_S=90)，被取消后 scan() 拿不到 findings，
-        # 全部识别结果静默丢失（r16 现场：27 条命中，落地 0 条）。
-        # 现在：Semaphore 有界并发（复用 SCAN_CONCURRENCY）+ asyncio.wait(软预算)；
-        # 预算用尽只取消未完成的探测并**返回已收集结果**（绝不 return []）；
-        # findings 顺序仍严格等于 urls 顺序（按索引回填），不影响对账/去重语义。
+        # Findings order strictly equals urls order (backfilled by index), does not affect reconciliation/deduplication semantics.
         budget = float(self._scan_budget_s())
         sem = asyncio.Semaphore(int(self._scan_concurrency()))
 
@@ -605,14 +875,14 @@ class JsLibraryCveEngine(BaseEngine):
                         status, text = resp[0], resp[1] or ""
                     else:
                         status, text = resp.status, (await resp.text()) or ""
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     return []
                 if status != 200 or not text:
                     return []
 
                 try:
                     hay = (urlparse(url).path or "") + chr(10) + text
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     hay = text
 
                 hits = await asyncio.to_thread(_match, hay)
@@ -636,8 +906,6 @@ class JsLibraryCveEngine(BaseEngine):
                         'recommendation': f'将 {lib} 升级到 {below} 或更高版本',
                         'remediation': f'升级 {lib} 至 {below}+，锁定依赖版本并用 SCA 持续监控 CVE',
                         'method': 'GET',
-                        # F4：组件事实结构化落库，供验证侧做确定性背书（不靠文本猜），
-                        # 同时为报告/SARIF/SCA 对账提供可直接引用字段。
                         'component_library': lib,
                         'component_version': version,
                         'component_safe_version': below,
@@ -650,9 +918,8 @@ class JsLibraryCveEngine(BaseEngine):
         try:
             done, pending = await asyncio.wait(set(tasks.keys()), timeout=budget)
         except asyncio.CancelledError:
-            # 外层（phases_executor 的 asyncio.wait_for）强制取消：必须把本引擎自建的
-            # 子任务一并收尾，否则遗留孤儿任务会在事件循环里继续发请求
-            # （日志刷 "Task was destroyed but it is pending"），且结果无人消费。
+            # Outer layer (phases_executor's asyncio.wait_for) forced cancellation: Must also complete the child tasks built by this engine
+            # Otherwise, orphaned tasks will continue to make requests in the event loop
             for _t in tasks:
                 _t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -714,6 +981,21 @@ class JsLibraryCveEngine(BaseEngine):
                 pats.append(re.compile(_p))
             except re.error:
                 continue
+        for _s in cls._load_retirejs_signatures():
+            # retire.js 数据面 pattern 也算"本引擎能识别"（2026-11-25 接线），
+            # 带 retire 库名/版本的 URL 优先进请求预算（_RX_CACHE 复用编译结果）。
+            _p = _s.get("pattern") if isinstance(_s, dict) else None
+            if not _p:
+                continue
+            _rx = cls._RX_CACHE.get(_p)
+            if _rx is None:
+                try:
+                    _rx = re.compile(_p)
+                except re.error:
+                    _rx = False
+                cls._RX_CACHE[_p] = _rx
+            if _rx is not False:
+                pats.append(_rx)
         for _pair in cls.LIBRARY_PATTERNS:
             try:
                 pats.append(re.compile(_pair[1]))
@@ -724,7 +1006,7 @@ class JsLibraryCveEngine(BaseEngine):
         def _tier(u: str) -> int:
             try:
                 base = (urlparse(u).path or "").rsplit("/", 1)[-1].lower()
-            except Exception:  # noqa: BLE001 - 容错：解析失败按不可识别处理
+            except Exception:  # noqa: BLE001 - Fault tolerance: Parse failure treated as unrecognized
                 return 1
             if not base:
                 return 1
@@ -732,7 +1014,7 @@ class JsLibraryCveEngine(BaseEngine):
                 return 0
             return 0 if ver_re.search(base) else 1
 
-        return sorted(cand, key=_tier)  # sorted 稳定 ⇒ 同 tier 保原序
+        return sorted(cand, key=_tier)
 
     @staticmethod
     def _load_vulnspec_signatures() -> List[Dict]:
@@ -740,13 +1022,12 @@ class JsLibraryCveEngine(BaseEngine):
         try:
             from vulnclaw.core.vulnspec.builtin import get_spec
             spec = get_spec("component_version_disclosure")
-            # get_spec 返回 VulnSpec 对象（detect 是 DetectRule dataclass），不是 dict。
-            # 两种形态都兼容：否则属性访问异常会被 except 吞掉 → 静默退化成旧表。
+            # Both forms are compatible: Otherwise, attribute access exception will be swallowed by except → silently degraded to the old table.
             det = spec.get("detect") if isinstance(spec, dict) else getattr(spec, "detect", None)
             sigs = (det.get("signatures") if isinstance(det, dict)
                     else getattr(det, "signatures", ())) or ()
             return [s for s in sigs if isinstance(s, dict) and s.get("pattern")]
-        except Exception:  # noqa: BLE001 - T15: 容错路径，取不到则回退内置表
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, fallback to built-in table if not accessible
             return []
 
     @staticmethod
@@ -772,7 +1053,7 @@ class JsLibraryCveEngine(BaseEngine):
             while len(parts) < 3:
                 parts.append(0)
             return tuple(parts[:3])
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return None
 
     @classmethod
@@ -827,9 +1108,7 @@ class JsLibraryCveEngine(BaseEngine):
 
 
 # ============================================================
-# BackendComponentFingerprintEngine（B8：后端组件指纹 + 精简 CVE 匹配）
-# 从响应头(Server/X-Powered-By)与 HTML 中的框架特征识别后端组件版本，
-# 命中内置"过时/高危版本区间"表即报组件漏洞（不依赖 nuclei，闭环自足）。
+# Detects component vulnerabilities when hitting the built-in "outdated/high-risk version range" table (self-contained, does not rely on nuclei).
 # ============================================================
 class BackendComponentFingerprintEngine(BaseEngine):
     """后端组件版本指纹与已知 CVE 匹配（CWE-1104 有漏洞组件）。
@@ -845,7 +1124,6 @@ class BackendComponentFingerprintEngine(BaseEngine):
     name = "backend_component_cve"
     description = "后端组件版本指纹与已知 CVE 匹配（CWE-1104）"
 
-    # (组件名, 版本正则(作用于 headers/html), CVE, 受影响最低版本, 受影响最高版本, 严重度, 说明)
     BACKEND_RULES = (
         ("Apache", r"Apache/(\d+\.\d+(?:\.\d+)?)", "CVE-2021-41773 / CVE-2021-42013",
          (2, 4, 49), (2, 4, 50), "Critical", "Apache 2.4.49/50 路径穿越与 RCE"),
@@ -862,12 +1140,10 @@ class BackendComponentFingerprintEngine(BaseEngine):
         ("Jetty", r"Jetty/(\d+\.\d+\.\d+)", "CVE-2021-28164",
          (9, 4, 0), (9, 4, 37), "High", "Jetty 路径信息泄露"),
     )
-    # HTML generator/meta 特征补充（组件 -> 正则）
     HTML_GENERATOR_RE = re.compile(
         r'<meta[^>]+name=["'']generator["''][^>]+content=["'']([^"'']+)',
         re.I,
     )
-    # 若无版本但组件过度暴露本身即问题（仅框架指纹，属于 Info 提示，非 CVE）
     FRAMEWORK_FINGERPRINTS = (
         ("WordPress", r"/wp-content/|wp-includes"),
         ("Express", r"express global|powered by express"),
@@ -889,16 +1165,14 @@ class BackendComponentFingerprintEngine(BaseEngine):
             else:
                 status, body = resp.status, (await resp.text()) or ""
                 headers = dict(resp.headers)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process.
             return findings
         if status not in (200, 301, 302, 403, 500):
             return findings
 
-        # 收集要匹配的文本（头 + 体）
         header_text = " ".join(f"{k}: {v}" for k, v in (headers or {}).items())
         haystack = header_text + "\n" + body
 
-        # 1) 后端组件版本 CVE 匹配（头）
         for name, pat, cve, low, high, sev, risk in self.BACKEND_RULES:
             m = re.search(pat, haystack, re.I)
             if not m or len(m.groups()) < 1:
@@ -909,13 +1183,11 @@ class BackendComponentFingerprintEngine(BaseEngine):
                 continue
             if low <= pv <= high:
                 findings.append(self._mk(target, f"后端组件漏洞：{name} {ver}", sev, cve, risk, ver))
-                break  # 每组件只报最严重一条，避免重复
+                break
 
-        # 2) HTML generator meta（后端生成框架版本）
         gm = self.HTML_GENERATOR_RE.search(body or "")
         if gm:
             meta_val = gm.group(1).strip()
-            # 尝试抽取其中的版本号
             vm = re.search(r"(\d+\.\d+(?:\.\d+)?)", meta_val)
             if vm:
                 findings.append(self._mk(
@@ -926,14 +1198,12 @@ class BackendComponentFingerprintEngine(BaseEngine):
                     target, f"生成器泄露：{meta_val[:80]}", "Info",
                     "", "", meta_val[:100]))
 
-        # 3) 框架指纹（无版本，仅 Info 暴露提示）
         for fname, fpat in self.FRAMEWORK_FINGERPRINTS:
             if re.search(fpat, body or "", re.I):
                 findings.append(self._mk(
                     target, f"后端框架指纹：{fname}", "Info", "", "", fname))
                 break
 
-        # 去重
         seen = set()
         uniq = []
         for f in findings:
@@ -951,7 +1221,7 @@ class BackendComponentFingerprintEngine(BaseEngine):
             while len(parts) < 3:
                 parts.append(0)
             return tuple(parts[:3])
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process.
             return None
 
     def _mk(self, url: str, title: str, sev: str, cve: str, risk: str, ver: str) -> Dict:

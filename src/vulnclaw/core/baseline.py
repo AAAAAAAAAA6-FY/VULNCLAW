@@ -73,23 +73,16 @@ __all__ = [
     "diff_summary_text",
 ]
 
-#: 指纹结构版本（结构变更时递增；load 侧不认的版本一律当"无基线"）
 FINGERPRINT_SCHEMA_VERSION = 1
-#: 基线文件魔数（用于区分"基线文件"与"扫描报告"）
 BASELINE_MAGIC = "vulnclaw.baseline"
-#: 默认基线目录（调用方可传显式路径覆盖）
-# 2026-10-04：原为相对路径 `_runtime_cache/baselines` ⇒ CWD 依赖（从快捷方式/计划任务/
-# 服务启动会落到意外目录，表现为"基线静默失效"）。`PROJECT_CACHE_DIR` 基于 `PROJECT_ROOT`
-# 的绝对路径，默认值同为 `_runtime_cache` ⇒ 默认行为完全一致。
+# 2026-10-04: Originally relative path `_runtime_cache/baselines` ⇒ CWD dependency (from shortcuts/scheduled tasks
+# absolute path, default value is `_runtime_cache` ⇒ default behavior is completely consistent.
 DEFAULT_BASELINE_DIR = os.path.join(PROJECT_CACHE_DIR, "baselines")
 
-#: 指纹必需键（load 侧结构校验用）
 _REQUIRED_KEYS: Tuple[str, ...] = (
     "assets", "routes", "params", "responses", "engines", "findings",
 )
 
-#: 基线状态为"已处置"时，本次未出现 → removed（不再作为修复候选上报）
-#: 基线状态为"活跃"时，本次未复现 → fixed（修复候选）
 _REOPENABLE_STATUSES = frozenset({
     STATUS_FIXED, STATUS_ACCEPTED, STATUS_FALSE_POSITIVE, STATUS_CLOSED,
 })
@@ -97,17 +90,14 @@ _REOPENABLE_STATUSES = frozenset({
 _SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _WS_RE = re.compile(r"\s+")
 _PARAM_SPLIT_RE = re.compile(r"[&,;]+")
-#: 从 URL query 中提取参数名时忽略的噪声参数（无攻击语义）
 _NOISE_PARAMS = frozenset({"", "utm_source", "utm_medium", "utm_campaign", "fbclid", "gclid"})
 
-#: 响应摘要字段的候选键（按优先级）
 _STATUS_KEYS = ("response_status", "status_code", "http_status", "resp_status", "status")
 _LENGTH_KEYS = ("content_length", "response_length", "body_length", "response_size", "length")
 _BODY_KEYS = ("response_body", "body", "response_text", "response_preview", "evidence", "response")
 
 
 # ============================================================
-# 基础工具（纯函数，无 IO）
 # ============================================================
 def _as_dict(obj: Any) -> Dict[str, Any]:
     """非 dict 一律当空 dict（不编造）。"""
@@ -172,7 +162,6 @@ def _host_of(url: Any) -> str:
         return ""
     if parts.netloc:
         return parts.netloc.lower()
-    # 无 scheme（如 sub.example.com / example.com:8080）
     if "/" not in raw and " " not in raw:
         return raw.lower()
     return ""
@@ -275,7 +264,7 @@ def _finding_status(finding: Dict[str, Any]) -> str:
         return explicit
     try:
         return _text(resolve_status(finding)).lower()
-    except Exception:  # noqa: BLE001  外部字段千奇百怪，推导失败一律 fail-closed
+    except Exception:  # noqa: BLE001 - External fields are varied, failure to deduce defaults to fail-closed
         return ""
 
 
@@ -291,7 +280,6 @@ def _finding_id(finding: Dict[str, Any]) -> str:
 
 
 # ============================================================
-# 指纹（纯函数）
 # ============================================================
 def fingerprint_scan(scan_result: Any) -> Dict[str, Any]:
     """把一次扫描结果（报告 dict）归一为确定性指纹。
@@ -402,7 +390,6 @@ def _coerce_fingerprint(obj: Any) -> Optional[Dict[str, Any]]:
 
 
 # ============================================================
-# IO（唯一碰磁盘的地方）
 # ============================================================
 def default_baseline_path(target: Any) -> str:
     """默认基线路径：``_runtime_cache/baselines/<safe_target>.json``（确定性文件名）。"""
@@ -444,7 +431,6 @@ def load_baseline(path: Any) -> Optional[Dict[str, Any]]:
 
 
 # ============================================================
-# compare（纯函数）
 # ============================================================
 def _empty_diff() -> Dict[str, Any]:
     return {
@@ -654,7 +640,7 @@ def diff_has_changes(diff: Any) -> bool:
     if not isinstance(diff, dict):
         return True
     if diff.get("degraded"):
-        # 无法判定 → 必须按"有变化"处理，不可静默判成"无变化"（退出码会骗人）
+        # Cannot determine → Must treat as "changed", not silently as "unchanged" (exit codes can deceive)
         return True
     summary = diff.get("summary")
     if isinstance(summary, dict) and "has_changes" in summary:

@@ -1,4 +1,4 @@
-"""业务逻辑边界探针引擎（阶段二，2026-10-17）。
+"""业务逻辑边界探针引擎。
 
 WHY（依据 Opus 咨询）：业务逻辑漏洞的本质是"违反应用自身的业务不变量"。
 不硬编码"金额必须大于 0"也能发现它——只要满足三个条件：
@@ -33,10 +33,8 @@ __all__ = [
     "judge_probe_outcome", "BOUNDARY_PROBE_VALUES",
 ]
 
-# ---- 探针序列 --------------------------------------------------------------
 
-#: 边界探针取值（相对观测范围）。只对 AMOUNT/QUANTITY/DISCOUNT 投放。
-#: 顺序刻意从"最可能被忽略"到"最可能被拦截"——先试负向，因为负向校验缺失最常见。
+# The order is deliberately from "most likely to be ignored" to "most likely to be intercepted" — first try negative, as negative validation is most commonly missing.
 BOUNDARY_PROBE_VALUES: Tuple[str, ...] = (
     "-1", "-0.01", "0", "0.01",
     "999999999", "-999999999",
@@ -85,11 +83,7 @@ def build_boundary_probes(meta: ParamMeta, max_probes: int = 6) -> List[Boundary
     """
     if str(meta.inferred_type) not in _NUMERIC_TYPES:
         return []
-    # 2026-10-17（冷启动保护）：观测样本不足时**只投结构性非法值**。
-    # WHY：实测 price 只观测到 (100,100) 一个点，于是 0.01 与 999999999 也被
-    # 判成"越界被接受"——那是过度敏感，不是漏洞。业务区间必须由多个正常样本
-    # 才能推断；单点观测下任何非等值输入都"越界"，判定无意义。
-    # 不足 3 个不同观测值时，只投负数/零/非数值（这些无论区间如何都不该被接受）。
+    # It is judged as "out-of-bounds accepted" — that's over-sensitive, not a vulnerability. The business range must be determined by multiple normal samples.
     _distinct = len(set(str(v) for v in (meta.observed_values or [])))
     _structural_only = _distinct < 3
     _STRUCTURAL = ("-1", "-0.01", "0", "NaN", "inf", "-inf", "")
@@ -113,7 +107,6 @@ def build_boundary_probes(meta: ParamMeta, max_probes: int = 6) -> List[Boundary
     return out
 
 
-# ---- 判定 ------------------------------------------------------------------
 
 
 @dataclass
@@ -177,13 +170,12 @@ def judge_probe_outcome(probe: BoundaryProbe, status: int, body: str,
             out.verdict = "rejected"
             out.reason = "越界值 %s 被正确拒绝（error=%s）" % (
                 probe.label, sig.error_code or "-")
-    except Exception as exc:  # noqa: BLE001 - 边界探针判定失败记 debug，按无结论处理
+    except Exception as exc:  # # noqa: BLE001 - Boundary probe failure is logged as debug, treated as inconclusive.
         logger.debug("boundary probe judge failed: %s", exc)
         out.verdict = "inconclusive"
         out.reason = "判定异常: %s" % type(exc).__name__
     return out
 
-# ---- 执行层（真发请求）----------------------------------------------------
 
 
 async def run_boundary_probes(
@@ -214,7 +206,7 @@ async def run_boundary_probes(
     }
     try:
         from vulnclaw.core.scanner import safe_request
-    except Exception as exc:  # noqa: BLE001 - [default_val] safe_request 异常写入 summary 供复核
+    except Exception as exc:  # noqa: BLE001 - [default_val] Write safe_request exceptions to summary for review
         out["summary"] = "safe_request 不可用: %s" % exc
         return out
 
@@ -247,7 +239,7 @@ async def run_boundary_probes(
                 out["rejected"] += 1
             else:
                 out["inconclusive"] += 1
-        except Exception as exc:  # noqa: BLE001 - 边界探针单参数失败记 debug，继续其余参数
+        except Exception as exc:  # # noqa: BLE001 - Single parameter failure in boundary probe is logged as debug, continue with other parameters.
             logger.debug("boundary probe %s=%r failed: %s", probe.param, probe.value, exc)
             out["inconclusive"] += 1
 

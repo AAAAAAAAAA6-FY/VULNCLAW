@@ -48,17 +48,12 @@ from vulnclaw.engines.base import BaseEngine
 
 __all__ = ["StoredPayloadTrackerEngine"]
 
-#: 各步之间的礼貌间隔（避免被目标限流误判）
 _STEP = 0.2
-#: 回读的消费端点数上限（防请求量爆炸；真实扫描里 endpoints 可能上百）
 _DEFAULT_MAX_CONSUMERS = 6
-#: scan() 路径最多做多少组「注入 + 回读」闭环（每组最坏 1 + max_consumers 个请求）。
-#: 显式压低是为了守住请求预算 —— scan() 没有任务级 URL 上下文，必须自带上限。
+#: Explicitly lowering is to maintain request budget —— scan() lacks task-level URL context, must carry the limit.
 _SCAN_MAX_PAIRS = 4
-#: 消费端点自派生的通用只读路径后缀（行业惯例，非任何具体靶场路径）。
-#: 只在「传入清单 + 同源爬取都拿不到消费端点」时兜底，且仍需正文出现原样标记才报。
 _READ_PATH_SUFFIXES = ("list", "all", "view", "show", "detail", "search", "index")
-#: 数据库报错特征（命中即认为"存储内容进入了 SQL 语句上下文"）
+#: Database error characteristics (hit is considered as "storage content entered the SQL statement context")
 _SQL_ERROR_HINTS = (
     "you have an error in your sql syntax",
     "sql syntax",
@@ -84,7 +79,6 @@ class StoredPayloadTrackerEngine(BaseEngine):
         self.max_payloads = 2
 
     # ------------------------------------------------------------------
-    # 入口
     # ------------------------------------------------------------------
     async def check(
         self,
@@ -112,22 +106,13 @@ class StoredPayloadTrackerEngine(BaseEngine):
 
         endpoints = await self._consumer_endpoints(url, kwargs.get("endpoints"), session)
         token = "vstored" + secrets.token_hex(4)
-        # 带标签的载荷：只有"标签原样出现"才说明 HTML 上下文未转义（XSS）；
-        # 若目标把 <i> 编码成 &lt;i&gt;，tagged 就匹配不上 → 不报（关键防误报线）。
         tagged = f"<i>{token}</i>"
-        # 2026-10-21：载荷尾部追加一个引号（`<i>MARKER</i>'--`）。存储值若在后续
-        # 查询里被字符串拼接，**缺引号就拼不出语法错误** —— 二阶 SQL 注入的典型成因
-        # 正是「写入侧没过滤 + 消费侧拼接」，所以探针必须能自己打破那个引号上下文。
-        # 这是纯词法增量：`tagged` 子串仍原样嵌在载荷里，XSS 判定不受影响。
+        # It's because of 'write side unfiltered + consume side concatenation' that the probe must be able to break that quote context itself.
         probe = f"{tagged}'--"
 
         inject_url = build_attack_url(url, param, probe, parsed_query)
         try:
-            # no_dedup=True：存储型判定的**证据**必须是对目标端的一次全新观测。
-            # core/utils.py:2701-2708 的去重层对「方法+URL+体+头」完全相同的请求会
-            # **回放首次响应**（而非标记跳过），于是同一端点的第二轮注入/回读拿到的是
-            # 上一轮的旧正文 => 标记「不落地」，真实存在漏洞也判不出来。该旁路正是
-            # core/utils.py:2695-2700 注释里写明的证据路径用途。
+            # no_dedup=True: The **evidence** for storage-based determination must be a new observation of the target end.
             resp = await async_get(
                 inject_url, session=session, timeout=10,
                 no_retry=True, no_dedup=True,
@@ -139,7 +124,6 @@ class StoredPayloadTrackerEngine(BaseEngine):
         if not isinstance(resp, tuple) or not resp:
             return None
 
-        # 回读：排除注入页自身（那属反射不属存储），再回读消费端点
         own_path = self._path_of(url)
         candidates: List[str] = []
         for ep in [*endpoints, url]:
@@ -179,12 +163,6 @@ class StoredPayloadTrackerEngine(BaseEngine):
         findings: List[Dict] = []
         seen: set = set()
         pairs = self._writer_pairs(kwargs)
-        # 2026-10-21：调用方给的 endpoints 就是**写入端池本身**（编排层全局池）。
-        # 原样把它当消费端清单传下去 = 拿写入面当回读面：派生出来的兄弟只读路径
-        # 一个都轮不到，max_consumers 全被写入面吃光 -> 恒 0 命中（实测三种 kwargs
-        # 形态 requests=4/7/14 而 findings=0）。
-        # 现在消费端 = 本写入端派生的只读候选在前 + 调用方清单里**非写入端**的条目在后；
-        # 两者都空时传空清单，check() 会退回它自己的派生 + 同源爬取。
         passed = [
             str(e).strip()
             for e in (kwargs.get("endpoints") or [])
@@ -194,10 +172,6 @@ class StoredPayloadTrackerEngine(BaseEngine):
         pools: Dict[str, List[str]] = {}
         probed = 0
         for u, param, pq in pairs:
-            # 预算卡的是**探测组数**而不是命中数：命中数由目标决定，探测组数
-            # 才是请求量的真正上界（每组最坏 1 次注入 + max_consumers 次回读）。
-            # 之前卡命中数 => 一个都没命中的目标会把端点池逐个探完，
-            # 请求量随端点池规模线性膨胀（实测 20 个写入端 = 140 个请求）。
             if probed >= _SCAN_MAX_PAIRS:
                 break
             key = (self._path_of(u), param)
@@ -221,7 +195,7 @@ class StoredPayloadTrackerEngine(BaseEngine):
                 hit = await self.check(
                     u, param, (0, "", {}), pq, session, endpoints=pool
                 )
-            except Exception as exc:  # noqa: BLE001 - 单端点失败不拖垮整轮
+            except Exception as exc:  # noqa: BLE001 - Single-point failure does not bring down the entire round
                 logger.debug(f"[stored_tracker] scan 探测 {u} 失败: {exc}")
                 continue
             if hit:
@@ -264,14 +238,13 @@ class StoredPayloadTrackerEngine(BaseEngine):
         return out
 
     # ------------------------------------------------------------------
-    # 回读与判定
     # ------------------------------------------------------------------
     async def _read_back(
         self, ep: str, token: str, tagged: str, session
     ) -> Optional[Dict]:
         """回读单个消费端点，返回命中信息（未命中返回 None）。"""
         try:
-            # no_dedup=True：回读必须是**这一次**的新鲜观测（理由同注入处）。
+            # no_dedup=True: The readback must be a fresh observation **this time** (reason is the same as injection).
             resp = await async_get(
                 ep, session=session, timeout=10, no_retry=True, no_dedup=True,
             )
@@ -283,28 +256,20 @@ class StoredPayloadTrackerEngine(BaseEngine):
             return None
         status, text = resp[0], str(resp[1] or "")
         if str(status)[:1] == "4":
-            return None  # 4xx 未授权/不存在 -> 不是消费面
+            return None
         is_error_page = str(status)[:1] == "5"
         if token not in text:
-            return None  # 标记没落地到该端点
+            return None
 
-        # 判定 1：标签**原样**出现 → HTML 上下文未转义（存储型 XSS）
-        # 若目标做了 HTML 编码，`<i>` 会变成 `&lt;i&gt;`，`tagged` 子串不可能原样匹配
-        # —— "原样出现"本身就是未转义的充分证据，无需额外的"转义形态"反向判断。
+        # If the target is HTML encoded, `<i>` becomes `&lt;i&gt;`, and the `tagged` substring cannot match exactly
         if tagged in text and not is_error_page:
             return {"kind": "stored_xss", "status": status, "text": text, "target": ep}
-        # 5xx 页面里出现原样标签，多半是错误页把输入反射进模板了（自证不足），
-        # 因此**存储型 XSS 只认 2xx**；5xx 仅继续走下面的 DB 报错判定。
+        # Therefore, **storage XSS** only recognizes 2xx; 5xx only continues with the next DB error judgment.
 
-        # 判定 2：数据库报错特征与标记出现在**同一个响应**里 → 二阶 SQL 注入。
-        #   - 2xx/3xx 仍走 ±400 同窗：保持「报错就在我们这个输入旁边」的原口径，
-        #     页面别处一句无关报错不算我们的证据（tests/test_stored_tracker.py 的
-        #     test_unrelated_sql_error_far_from_marker_not_reported 就是这条防线）。
-        #   - 5xx 错误页改扫整篇：消费端把存储值拼进查询再抛错时，报错句在开头、
-        #     被拼进去的值在末尾（形如 SQLite error: ... WHERE body='<存储值>'
-        #     near syntax error），中间隔着整段回显，固定窗口永远够不着。
-        #     而「本次随机标记出现在这个 5xx 正文里」本身已经证明存储值流到了
-        #     消费端，放宽窗口没有引入新的模糊性。
+        # Judgment 2: Database error features and tags appear in the **same response** → Second-order SQL injection.
+        # - 2xx/3xx still go through ±400 peers: Maintain the original scope of 'error reporting right next to our input',
+        # A non-related error message elsewhere on the page does not count as evidence (from tests/test_stored_tracker.py's
+        # - 5xx error pages scan the entire page: When the consumer concatenates the stored value into the query and throws an error, the error message is at the beginning,
         low = text.lower()
         idx = low.find(token.lower())
         if idx >= 0:
@@ -312,12 +277,9 @@ class StoredPayloadTrackerEngine(BaseEngine):
             if any(h in window for h in _SQL_ERROR_HINTS):
                 return {"kind": "second_order_sqli", "status": status, "text": text, "target": ep}
 
-        # 其余情况（仅裸标记回显）→ 不报：可能是纯文本回显或注入页自身反射，
-        # 不构成"可执行上下文"，报出去就是误报。
         return None
 
     # ------------------------------------------------------------------
-    # 辅助
     # ------------------------------------------------------------------
     async def _consumer_endpoints(self, url: str, passed, session) -> List[str]:
         """取消费端点：调用方传入优先；为空时**自行爬取**（失败则返回空列表，不报）。
@@ -334,16 +296,12 @@ class StoredPayloadTrackerEngine(BaseEngine):
                     out.append(e)
         if out:
             return out
-        # 派生优先于爬取（2026-10-21）：写入端**自己的兄弟路径**正是存储型回显面
-        # 最常见的形态；而爬取同源首页回来的多是导航/写入类链接，命中率低，却会
-        # 先把 max_consumers 的回读预算吃光 -> 真正的消费端排在第 7 位以后，
-        # 永远轮不到。顺序只影响「看不看得见」，不影响「判不判得准」。
+        # It will never be selected. The order only affects 'visibility', not 'accuracy'.
         derived = self._derived_read_urls(url)
         for e in derived:
             if e not in out:
                 out.append(e)
-        # 自行爬取（异常一律吞掉 —— 爬虫失败不该让引擎抛）：排在派生之后，
-        # 作为覆盖非常规命名的补充来源。
+        # Self-crawl (all exceptions are swallowed - crawler failure should not cause the engine to throw): after derivation,
         try:
             from vulnclaw.modules.recon import crawl_same_origin
             crawled = await asyncio.wait_for(

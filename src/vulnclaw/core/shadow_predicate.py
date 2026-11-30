@@ -63,14 +63,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-try:  # 跨进程文件锁：Windows 走 msvcrt，POSIX 走 fcntl
+try:
     import fcntl
-except ImportError:  # pragma: no cover - Windows 上不存在
+except ImportError:  # pragma: no cover - Not available on Windows
     fcntl = None  # type: ignore[assignment]
 
 try:
     import msvcrt
-except ImportError:  # pragma: no cover - POSIX 上不存在
+except ImportError:  # pragma: no cover - Not available on POSIX
     msvcrt = None  # type: ignore[assignment]
 
 __all__ = [
@@ -87,19 +87,17 @@ __all__ = [
 ]
 
 # ---------------------------------------------------------------------------
-# 环境开关（默认开：不可观测的机制等于不存在，但写盘失败绝不影响主流程）
+# Environment switch (default on: unobservable mechanisms are considered non-existent, but write failure does not affect the main process)
 # ---------------------------------------------------------------------------
 ENV_ENABLED = "SHADOW_PREDICATE_ENABLED"
 ENV_DIR = "SHADOW_PREDICATE_DIR"
 
-#: 每观察到 N 次写一条汇总行（采样，防 jsonl 爆炸）
 DEFAULT_SUMMARY_EVERY = 200
 
 RECORD_ALL = "all"
 RECORD_DIVERGENCE = "divergence"
 RECORD_SUMMARY = "summary"
 
-#: 输出上下文片段的最大长度（归因要能重建判断，但不能把整个响应体写进磁盘）
 _CONTEXT_CHARS = 160
 
 
@@ -120,7 +118,6 @@ def ledger_path() -> Path:
 
 
 # ---------------------------------------------------------------------------
-# 数据结构
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class ShadowResult:
@@ -182,13 +179,12 @@ class PredicateAttribution:
 
 
 # ---------------------------------------------------------------------------
-# 输入摘要
 # ---------------------------------------------------------------------------
 def _digest(text: str) -> str:
     """输入摘要：前 12 位 sha256。只用于把同一输入的多条记录关联起来。"""
     try:
         return hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:12]
-    except Exception:  # noqa: BLE001 - 摘要失败不能影响判定
+    except Exception:  # noqa: BLE001 - Summary failure must not affect the judgment
         return "digest_error"
 
 
@@ -201,7 +197,6 @@ def _clip(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# L2：影子执行
 # ---------------------------------------------------------------------------
 def run_shadow(
     predicate_id: str,
@@ -234,12 +229,12 @@ def run_shadow(
         raw = candidate()
         shadow: Optional[bool] = bool(raw) if as_bool is None else bool(as_bool(raw))
         degraded = ""
-    except Exception as exc:  # noqa: BLE001 - 观察者永远不能影响被观察者
+    except Exception as exc:  # noqa: BLE001 - Observers must not affect the observed
         shadow = None
         degraded = f"{type(exc).__name__}: {str(exc)[:200]}"
     elapsed_us = int((time.perf_counter() - started) * 1_000_000)
-    # "没观察到"不等于"没分歧"：shadow 为 None 时 divergence 必须为 False，
-    # 否则降级的候选判据会被统计成"发现了分歧"，离线聚合会被整体污染。
+    # 'Not observed' does not equal 'disagreement': divergence must be False when shadow is None,
+    # Otherwise, degraded candidate criteria will be counted as 'disagreement found', and offline aggregation will be contaminated as a whole.
     divergence = shadow is not None and shadow != bool(primary_value)
     return ShadowResult(
         primary=bool(primary_value),
@@ -252,7 +247,6 @@ def run_shadow(
 
 
 # ---------------------------------------------------------------------------
-# L1：归因落盘
 # ---------------------------------------------------------------------------
 def attribute(
     result: ShadowResult,
@@ -282,15 +276,9 @@ def attribute(
     except Exception:  # noqa: BLE001
         blob = repr(inputs)
 
-    # 构造记录也在 try 里：`result` 不是 ShadowResult 时 `.predicate` 会抛
-    # AttributeError。2026-11-04 实测过这件事 —— 探针传 `None` 进来，
-    # `attribute()` 直接把 AttributeError 抛给了调用方，与「绝不抛异常」的承诺相反。
-    # 当时只有计数/采样/写盘被 try 包住，构造在 try 外面。
     #
-    # 为什么必须吞掉而不是让它红：观察者一旦能抛，调用点就得为它包 try，
-    # 而漏包的后果是**生产判定被观察代码搞崩**——正是这套机制存在的反面。
-    # 代价是调用方传错类型时静默无归因，所以 `tests/test_shadow_predicate.py`
-    # 单独钉一条：传垃圾进来必须返回 None 且不抛（不是静默写脏行）。
+    # Why must it be swallowed instead of throwing red: once an observer can throw, the caller must wrap it in try,
+    # A separate rule: passing garbage in must return None and not throw (not silent dirty write).
     try:
         record = PredicateAttribution(
             predicate=result.predicate,
@@ -303,7 +291,7 @@ def attribute(
             context=_clip(blob),
             extra=dict(extra or {}),
         )
-    except Exception:  # noqa: BLE001 - 归因失败绝不影响判定
+    except Exception:  # noqa: BLE001 - Attribution failure must not affect the judgment
         return None
 
     try:
@@ -324,12 +312,11 @@ def attribute(
             )
         if wanted:
             _append_jsonl(record.as_dict())
-    except Exception:  # noqa: BLE001 - 归因失败绝不影响判定
+    except Exception:  # noqa: BLE001 - Attribution failure must not affect the judgment
         return record
     return record
 
 
-# 同一进程内先互斥，再抢跨进程的文件锁。两层都要，缺一层就会丢行。
 _APPEND_LOCK = threading.Lock()
 _LOCK_SUFFIX = ".lock"
 _LOCK_TIMEOUT_S = 5.0
@@ -417,7 +404,6 @@ def _append_jsonl(payload: Dict[str, Any]) -> None:
                         if time.monotonic() >= deadline:
                             raise
                         time.sleep(0.002)
-                # 锁在手才开数据文件：CRT 的 O_APPEND 偏移是 open 时定的。
                 with open(path, "ab") as fh:
                     fh.write(data)
                     fh.flush()
@@ -427,12 +413,11 @@ def _append_jsonl(payload: Dict[str, Any]) -> None:
                     _unlock_fd(lock_fh.fileno())
                 finally:
                     lock_fh.close()
-    except Exception:  # noqa: BLE001 - 磁盘满/只读盘/权限/抢锁超时：静默放弃观察
+    except Exception:  # noqa: BLE001 - Disk full/read-only disk/permission/lock acquisition timeout: silently give up observation
         return
 
 
 # ---------------------------------------------------------------------------
-# 离线聚合（L3 的入口，只做纯计算：输入文件 → 统计）
 # ---------------------------------------------------------------------------
 def summarize_records(records: Any) -> Dict[str, Any]:
     """把归因记录聚合成「候选判据换成它会怎样」的统计。

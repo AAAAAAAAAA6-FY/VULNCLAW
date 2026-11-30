@@ -25,7 +25,6 @@ import httpx
 
 from vulnclaw.core.interop import export_any, resolve_format, to_unified_dicts
 
-#: 导入侧接受的 webhook 功能格式（与 interop.IMPORTERS 对齐，文档/校验用）
 INGEST_FORMATS = (
     "nuclei_jsonl", "jsonl", "vulnclaw_json",
     "zap_json", "sarif", "csv", "raw_http",
@@ -62,7 +61,6 @@ class DashboardClient:
         """关闭底层 httpx.AsyncClient。"""
         await self._client.aclose()
 
-    # ---------- 请求构造（build-only，可离线断言） ----------
     def build_request(self, method: str, path: str, **kwargs: Any) -> httpx.Request:
         """构造但不发送一个 httpx.Request（便于离线单测 URL/头/body）。
 
@@ -96,11 +94,9 @@ class DashboardClient:
         return await self._send(
             self.build_request("POST", "/api/webhook/ingest", json=body))
 
-    # ---------- 底层发送 ----------
     async def _send(self, request: httpx.Request) -> httpx.Response:
         return await self._client.send(request)
 
-    # ---------- 静态辅助 ----------
     @staticmethod
     def build_payload(fmt: str, findings: Any) -> Dict[str, str]:
         """把 finding 列表序列化为 webhook ingest 可消费的 payload dict（见模块级同名函数）。"""

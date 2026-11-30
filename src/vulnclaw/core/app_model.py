@@ -67,22 +67,16 @@ __all__ = [
     "ApplicationModel",
 ]
 
-#: 主体类别 —— Astra 要求"区分事实、推断关系、操作员断言、未决问题"
 SUBJECT_KINDS: Tuple[str, ...] = ("identity", "resource", "operation", "workflow_state", "transition")
 
-#: 出处类别 —— 同一套清单同时用于事实与解释链
 PROVENANCE_KINDS: Tuple[str, ...] = ("observed", "inferred", "operator_asserted", "unresolved")
 
-#: 判定/策略的效果取值
 EFFECTS: Tuple[str, ...] = ("allowed", "denied")
 
-#: 预测的取值 —— **只有这三种，unknown 是合法答案**
 PREDICTIONS: Tuple[str, ...] = ("allowed", "denied", "unknown")
 
-#: 通配符：仅允许出现在操作员显式声明的策略里（见模块 docstring 边界）
 WILDCARD = "*"
 
-#: 出处 => 非校准的置信标签（只用于解释链的人类可读性，**不可**当作准确率）
 _CONFIDENCE = {
     "operator_asserted": "asserted",
     "observed": "observed",
@@ -184,13 +178,11 @@ class ApplicationModel:
         m.predict_access("role_B", "r2", "read")   # -> "denied"（策略优先，且 r2 从未被观测）
     """
 
-    #: 成员关系传递闭包的最大深度（环保护之外的第二道闸）
     MAX_MEMBERSHIP_DEPTH: int = 8
 
     def __init__(self) -> None:
         self._facts: List[Dict[str, Any]] = []
 
-    # ------------------------------------------------------------------ 写入
     def observe(
         self,
         kind: str,
@@ -264,7 +256,6 @@ class ApplicationModel:
             note=f"operator policy ({source or 'unspecified source'})",
         )
 
-    # ------------------------------------------------------------------ 读取/出证
     def facts(self) -> List[Dict[str, Any]]:
         """全部事实的深拷贝（插入顺序）。"""
         return copy.deepcopy(self._facts)
@@ -276,7 +267,6 @@ class ApplicationModel:
         """仍是未决问题的事实（provenance == "unresolved"）—— 与"事实"分开列出。"""
         return [copy.deepcopy(f) for f in self._facts if f.get("provenance") == "unresolved"]
 
-    # ------------------------------------------------------------------ 预测
     def predict_access(self, identity: str, resource: str, operation: str) -> str:
         """预测：allowed / denied / **unknown**（信息不足就是 unknown，绝不猜）。"""
         return str(self._resolve(identity, resource, operation)["prediction"])
@@ -292,7 +282,6 @@ class ApplicationModel:
         verdict["facts_total"] = len(self._facts)
         return verdict
 
-    # ------------------------------------------------------------------ 持久化
     def to_json(self, *, indent: int = 2) -> str:
         """序列化为 JSON 文本（含事实顺序、provenance、时间戳，逐字可往返）。"""
         payload = {"schema": "vulnclaw.application_model/1", "facts": self._facts}
@@ -332,7 +321,6 @@ class ApplicationModel:
             )
         return model
 
-    # ------------------------------------------------------------------ 内部：索引
     def _policies(self) -> List[Tuple[Dict[str, Any], Tuple[str, str, str, str]]]:
         out = []
         for fact in self._facts:
@@ -411,7 +399,6 @@ class ApplicationModel:
             frontier = nxt
             depth += 1
         return paths
-    # ------------------------------------------------------------------ 内部：判定
     @staticmethod
     def _entry(step: str, provenance: str, ts: str, detail: str, fact: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         entry: Dict[str, Any] = {"step": step, "provenance": provenance, "ts": ts, "detail": detail}
@@ -433,7 +420,6 @@ class ApplicationModel:
     def _resolve(self, identity: str, resource: str, operation: str) -> Dict[str, Any]:
         chain: List[Dict[str, Any]] = []
 
-        # ---- 第 1 层：operator_asserted 策略（权威）
         policy_hits = [
             (fact, triple)
             for fact, triple in self._policies()
@@ -458,7 +444,6 @@ class ApplicationModel:
             prediction, conflicts = self._settle(effects)
             return self._verdict(identity, resource, operation, prediction, "operator_asserted", chain, conflicts)
 
-        # ---- 第 2 层：observed 直接观测
         seen_hits = [
             (fact, triple)
             for fact, triple in self._observed()
@@ -480,7 +465,6 @@ class ApplicationModel:
             prediction, conflicts = self._settle(effects)
             return self._verdict(identity, resource, operation, prediction, "observed", chain, conflicts)
 
-        # ---- 第 3 层：inferred（显式 inferred 事实 + 成员关系 x 组授权传递闭包）
         effects = []
         inferred_links = 0
         for fact, triple in self._inferred_facts():
@@ -529,7 +513,6 @@ class ApplicationModel:
                 )
         if effects:
             prediction, conflicts = self._settle(effects)
-            # 结论步骤**始终**标 inferred —— 不冒充 observed，也不冒充 operator_asserted
             chain.append(
                 self._entry(
                     "conclusion",
@@ -542,7 +525,6 @@ class ApplicationModel:
             )
             return self._verdict(identity, resource, operation, prediction, "inferred", chain, conflicts)
 
-        # ---- 第 4 层：拿不到依据 => unknown（绝不猜 denied）
         chain.append(
             self._entry(
                 "conclusion",

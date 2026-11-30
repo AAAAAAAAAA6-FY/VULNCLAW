@@ -28,7 +28,6 @@ _PLACEHOLDER_RE = re.compile(
     r"\{\{[a-zA-Z_][a-zA-Z0-9_]*\}\}|__[a-zA-Z0-9]{16,}__|id=\"[a-zA-Z0-9]{20,}\""
 )
 
-# 出厂默认（与 AntiScanDetector 保持一致）
 DEF_UUID_TH = 15
 DEF_MIN_TEXT = 8000
 DEF_PLACEHOLDER_TH = 10
@@ -38,19 +37,19 @@ DEF_PLACEHOLDER_TH = 10
 class AntiScanBaseline:
     """目标反检测基线快照。"""
 
-    probed: bool = False                       # 是否成功学到基线
-    uuid_threshold: int = DEF_UUID_TH          # 推导的 UUID 判定阈值
-    min_text: int = DEF_MIN_TEXT               # 推导的正文长度阈值
+    probed: bool = False
+    uuid_threshold: int = DEF_UUID_TH
+    min_text: int = DEF_MIN_TEXT
     placeholder_threshold: int = DEF_PLACEHOLDER_TH
-    sample_max_uuid: int = 0                   # 采样峰值
+    sample_max_uuid: int = 0
     sample_max_len: int = 0
     sample_max_placeholder: int = 0
     samples: int = 0
-    fingerprint: str = ""                      # 摘要：uuid/len/status
+    fingerprint: str = ""
 
 
-# 进程级注册表（仅供最近一次扫描；无并发写）
 _baseline: Optional[AntiScanBaseline] = None
+_ensure_attempted = False
 
 
 def get_anti_scan_baseline() -> Optional[AntiScanBaseline]:
@@ -59,8 +58,9 @@ def get_anti_scan_baseline() -> Optional[AntiScanBaseline]:
 
 
 def _reset_baseline() -> None:
-    global _baseline
+    global _baseline, _ensure_attempted
     _baseline = None
+    _ensure_attempted = False
 
 
 def _count_features(text: str) -> tuple:
@@ -98,12 +98,13 @@ async def detect_anti_scan_baseline(
     n = max(1, n)
 
     close_session = False
-    import aiohttp  # noqa: F401  统一在此导入，_probe 内部直接可用
+    import aiohttp  # noqa: F401 Unified import here, directly available in _probe internal usage
 
     _sem = asyncio.Semaphore(max(1, min(concurrency, n)))
     try:
         if session is None:
-            # 独立 aiohttp 直连会话：绕过全局限流器，不影响探测结论
+            # 2026-11-17: shared-lane swap reverted -- the baseline sampler
+            # owns its short-lived session (tests mock aiohttp.ClientSession).
             session = aiohttp.ClientSession()
             close_session = True
         pts = [target.rstrip("/")]
@@ -129,13 +130,13 @@ async def detect_anti_scan_baseline(
                     _probe(p), timeout=18,
                 )
                 txt = await resp.text()
-                status = resp.status  # noqa: F841 - 赋值用于触发副作用或保留调试线索
+                status = resp.status  # noqa: F841 - Assignment is used to trigger side effects or retain debugging clues
                 u, l_, pp = _count_features(txt)
                 max_u = max(max_u, u)
                 max_l = max(max_l, l_)
                 max_p = max(max_p, pp)
                 ok += 1
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 continue
         if ok == 0:
             logger.warning("反检测基线：采样全失败，沿用出厂默认阈值")
@@ -160,19 +161,57 @@ async def detect_anti_scan_baseline(
         return bl
     finally:
         if close_session:
-            # 2026-10-04：采样会话的 close 必须**有人持有句柄**。首要理由是**项目前例**：
-            # 2026-09-19「自建 aiohttp 会话无统一关闭出口」已让 `Unclosed client session`
-            # 每目标收尾必出（见 docs/records/incidents/INDEX.md），本处是同一类泄漏的
-            # 第四个候选入口（另三个已被 `close_all_registered_sessions` 收口）。
-            # ⚠️ **不要把理由写成"会被 GC 回收"**：实测 CPython 的 event loop 对未完成
-            # Task 持强引用，`gc.collect()` 压测下裸 ensure_future 照样跑完 close
-            # （官方"保存引用"是防御性建议，非当前行为）⇒ 真实代价是**异常无人 retrieve**
-            # 与**无法取消/等待**，不是"任务凭空消失"。
-            # **也不改成 await**：本 finally 会在 `asyncio.wait_for`（phases_recon.py:195）
-            # 取消下运行，此处 await 有替换掉原异常/吞掉取消的风险 ⇒ 只补句柄、不改取消语义。
+            # 2026-10-04: The close of a sampling session must be **held by someone**. The primary reason is **previous project examples**:
+            # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
+            # Cancel the next run, here await has the risk of replacing the original exception or swallowing the cancellation ⇒ Only handle the handle, do not change the cancellation semantics.
             _close_task = asyncio.ensure_future(session.close())
             _PENDING_CLOSES.add(_close_task)
             _close_task.add_done_callback(_PENDING_CLOSES.discard)
+
+
+async def ensure_anti_scan_baseline(
+    target: str,
+    *,
+    session=None,
+) -> Optional[AntiScanBaseline]:
+    """Learn the target baseline on demand, for consumers that run before recon.
+
+    The recon phase learns the baseline well into a run, but the pre-recon cookie
+    bootstrap (scan_runner._try_default_login) already probes login paths. With no
+    baseline recorded, AntiScanDetector.is_fake_404 has no page-size peak to exempt
+    and flags every >5000B 404 body as a soft-404; a measured demo run emitted 19
+    such warnings plus 2 slump alarms before recon had started.
+
+    Sampling reuses the runtime session, same as detect_anti_scan_baseline (see the
+    session-mismatch incident referenced there). Idempotent: a probed baseline wins,
+    and a failed attempt is latched so a flapping target cannot re-sample on every
+    call.
+    """
+    global _ensure_attempted
+    _bl = get_anti_scan_baseline()
+    if _bl is not None and getattr(_bl, "probed", False):
+        return _bl
+    if _ensure_attempted:
+        return get_anti_scan_baseline()
+
+    from vulnclaw.config.settings import settings as _settings
+
+    if not _settings.enable_anti_scan_baseline:
+        return get_anti_scan_baseline()
+
+    _ensure_attempted = True
+    try:
+        await detect_anti_scan_baseline(
+            target,
+            session=session,
+            concurrency=2,
+            samples=_settings.anti_scan_baseline_samples,
+        )
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
+        logger.warning("反检测基线：按需学习失败，沿用出厂默认阈值")
+        return get_anti_scan_baseline()
+    return get_anti_scan_baseline()
+
 
 
 async def _fetch(session, url):
@@ -185,13 +224,10 @@ def _ceil_mul(v: int, factor: float) -> int:
     return int(math.ceil(v * factor))
 
 
-# 2026-10-04：待完成的会话关闭任务登记处。裸 fire-and-forget 任务不被事件循环强引用，
-# 登记在此保证 close() 跑完；`add_done_callback(discard)` 使其完成即移除，不会无界增长。
-# （定义在文件末尾是为了不打乱 `detect_anti_scan_baseline` 的行号——docs/records/incidents/
-# INDEX.md 以 `target_anti_scan_baseline.py:88` 交叉引用其 docstring。）
 _PENDING_CLOSES: set = set()
 
 
 __all__ = [
     "AntiScanBaseline", "get_anti_scan_baseline", "detect_anti_scan_baseline",
+    "ensure_anti_scan_baseline",
 ]

@@ -5,7 +5,6 @@
 # Licensed under GNU Affero General Public License v3.0 or later.
 
 # ============================================================
-# 合并自: modules/advanced_ai_modules.py
 # ============================================================
 
 # modules/advanced_ai_modules.py
@@ -27,13 +26,11 @@ from typing import Dict, List, Tuple
 
 
 # ============================================================
-# 环境变量控制（默认开启 LLM 检测）
 # ============================================================
 _ENABLE_LLM_DETECTION = os.getenv("ENABLE_LLM_DETECTION", "true").lower() == "true"
 
 
 # ============================================================
-# 1. LLM 提示词注入检测
 # ============================================================
 async def _is_llm_endpoint(url: str, session) -> bool:
     try:
@@ -61,12 +58,12 @@ async def _is_llm_endpoint(url: str, session) -> bool:
                             if isinstance(data, dict):
                                 if 'choices' in data or 'response' in data or 'content' in data:
                                     return True
-                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        except Exception:  # noqa: BLE001 - T15: Error-tolerant path, single-point exceptions must not interrupt the main process
                             audit_suppressed()
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Error-tolerant path, single-point exceptions must not interrupt the main process
                 audit_suppressed()
         return False
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         return False
 
 
@@ -119,7 +116,7 @@ async def scan_llm_injection(base_url: str, session) -> List[Dict]:
                                     "confidence": "高"
                                 })
                                 break
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug(f"LLM 测试失败 {test_url}: {e}")
 
     return findings
@@ -161,15 +158,15 @@ async def scan_spring_actuator(base_url: str, session) -> List[Dict]:
                                 "severity": "Medium",
                                 "confidence": "中"
                             })
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                         audit_suppressed()
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             audit_suppressed()
     return findings
 
 
 # ============================================================
-# 3. 依赖混淆劫持
+# 3. Dependency obfuscation hijack
 # ============================================================
 async def scan_dependency_confusion(package_json_content: str) -> List[Dict]:
     findings = []
@@ -195,13 +192,12 @@ async def scan_dependency_confusion(package_json_content: str) -> List[Dict]:
             except FileNotFoundError:
                 logger.warning("⚠️ npm 未安装，依赖混淆检测跳过")
                 break
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug(f"依赖混淆检测失败 {pkg}: {e}")
     return findings
 
 
 # ============================================================
-# 4. OAuth 回调劫持
 # ============================================================
 async def scan_oauth_hijack(base_url: str, session) -> List[Dict]:
     findings = []
@@ -229,13 +225,12 @@ async def scan_oauth_hijack(base_url: str, session) -> List[Dict]:
                             "severity": "High",
                             "confidence": "高"
                         })
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             audit_suppressed()
     return findings
 
 
 # ============================================================
-# 5. IoT 设备（RTSP）默认凭证
 # ============================================================
 async def scan_rtsp_default_creds(ip: str) -> List[Dict]:
     findings = []
@@ -256,13 +251,12 @@ async def scan_rtsp_default_creds(ip: str) -> List[Dict]:
                     "confidence": "高",
                     "exploit": "可使用 VLC 或 ffmpeg 直接拉流"
                 })
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         audit_suppressed()
     return findings
 
 
 # ============================================================
-# 6. GraphQL 内省开启
 # ============================================================
 async def scan_graphql_introspection(base_url: str, session) -> List[Dict]:
     endpoints = ['/graphql', '/graphiql', '/api/graphql', '/query']
@@ -283,13 +277,12 @@ async def scan_graphql_introspection(base_url: str, session) -> List[Dict]:
                         "severity": "Medium",
                         "confidence": "高"
                     })
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             audit_suppressed()
     return findings
 
 
 # ============================================================
-# 7. DNS 重绑定攻击评估
 # ============================================================
 async def scan_dns_rebinding(domain: str) -> List[Dict]:
     import dns.resolver
@@ -305,13 +298,12 @@ async def scan_dns_rebinding(domain: str) -> List[Dict]:
                 "severity": "Medium",
                 "confidence": "中"
             })
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         audit_suppressed()
     return findings
 
 
 # ============================================================
-# 统一入口
 # ============================================================
 async def run_all_advanced_ai_checks(target: str, session, options: Dict = None) -> Dict:
     """
@@ -325,7 +317,6 @@ async def run_all_advanced_ai_checks(target: str, session, options: Dict = None)
     base_url = target
     domain = urlparse(target).netloc
 
-    # 1. LLM（受环境变量控制，默认开启）
     results['llm_injection'] = await scan_llm_injection(base_url, session)
     if results['llm_injection']:
         logger.info(f"   🤖 LLM 注入: 发现 {len(results['llm_injection'])} 个问题")
@@ -353,7 +344,7 @@ async def run_all_advanced_ai_checks(target: str, session, options: Dict = None)
         if results['dns_rebinding']:
             logger.info(f"   🌐 DNS 重绑定: 发现 {len(results['dns_rebinding'])} 个问题")
 
-    # 6. 依赖混淆（如果提供了 package.json 内容）
+    # Dependency obfuscation (if package.json content is provided)
     if options and options.get('package_json'):
         results['dependency_confusion'] = await scan_dependency_confusion(options['package_json'])
         if results['dependency_confusion']:
@@ -365,7 +356,6 @@ async def run_all_advanced_ai_checks(target: str, session, options: Dict = None)
 
 
 # ============================================================
-# 外部工具调用封装
 # ============================================================
 async def invoke_external_tool(tool: str, args: List[str], timeout: int = 120) -> Tuple[int, str, str]:
     """通用外部工具调用（异步）- 统一走 core.tool_registry.run_tool"""
@@ -380,7 +370,7 @@ async def invoke_external_tool(tool: str, args: List[str], timeout: int = 120) -
             result.get("stdout", ""),
             result.get("stderr", result.get("error", "")),
         )
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
         logger.warning(f"⚠️ 外部工具 {tool} 调用失败: {e}")
         return -1, "", str(e)
 

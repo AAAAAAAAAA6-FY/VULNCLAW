@@ -66,44 +66,39 @@ __all__ = [
     "WRITE_FUNCTION_CODES_NEVER_USED",
 ]
 
-#: 本引擎**允许**发出的全部功能码（构造性只读白名单）。
-#: 每一项都必须是"只读取设备状态、绝不改变设备状态"的语义。
-#: 0x01/0x02/0x03/0x04 = 读线圈/离散输入/保持寄存器/输入寄存器；
+# Each item must be the semantics of "only read device status, never change device status"
 #: 0x11 = Report Server ID；0x14 = Read File Record；0x18 = Read FIFO Queue。
 READ_ONLY_FUNCTION_CODES: FrozenSet[int] = frozenset(
     {0x01, 0x02, 0x03, 0x04, 0x11, 0x14, 0x18}
 )
 
-#: 公开别名（便于守卫/外部审计按语义名引用，不必猜 `READ_ONLY_*` 是哪个）。
+# Public alias (for guardians/external audits to reference by semantic name, no need to guess `READ_ONLY_*` which one)
 OT_PROBE_READ_ONLY_FUNCTION_CODES: FrozenSet[int] = READ_ONLY_FUNCTION_CODES
 
-#: **本文件绝不使用**的写功能码 —— 仅作为文档常量列出，供守卫做"不得出现在
-#: `PROBES` 表中"的断言。注意：这些**不是**"会被过滤掉的候选"，
-#: 而是本模块根本未实现的语义。把它们列在这里是为了让守卫有可断言的靶子。
+# **This file never uses** the write function code — Only listed as document constants for guardians to assert that it should not appear in
+# `PROBES` table. Note: These are not "candidates to be filtered out",
+# but semantics that this module never implements. They are listed here to provide guardians with assertable targets.
 WRITE_FUNCTION_CODES_NEVER_USED: FrozenSet[int] = frozenset(
     {
         0x05,  # Write Single Coil
         0x06,  # Write Single Register
-        0x08,  # Diagnostics（可复位计数器 ⇒ 视为写）
+        0x08,
         0x0F,  # Write Multiple Coils
         0x10,  # Write Multiple Registers
         0x15,  # Write File Record
         0x16,  # Mask Write Register
-        0x17,  # Read/Write Multiple Registers（含写 ⇒ 一并不做）
+        0x17,
     }
 )
 
-#: 单次探测的超时（秒）。OT 设备普遍慢，但也不能让引擎被 5 秒 × N 拖死。
+# Timeout for a single probe (seconds). OT devices are generally slow, but the engine cannot be killed by 5 seconds × N.
 PROBE_TIMEOUT_S = 3.0
 
-#: 单目标最多发出的探测报文数（硬上限，防止"协议表膨胀 ⇒ 请求量失控"）。
 MAX_PROBES_PER_TARGET = 12
 
-#: Modbus 读取的起始地址与数量（读 1 个寄存器/线圈，最小读量）。
 _MODBUS_START = 0x0000
 _MODBUS_QUANTITY = 0x0001
 
-#: EtherNet/IP 封装头的固定长度（24 字节，见 _enip_list_identity）。
 _ENIP_HEADER_LEN = 24
 
 
@@ -121,7 +116,6 @@ class OTProbe:
     function_code: int
     payload: bytes
     label: str
-    #: 该探测"证明了什么"——用于生成更诚实的证据文本。
     proves: str = "device presence"
 
 
@@ -195,7 +189,7 @@ def _build_probes() -> Tuple[OTProbe, ...]:
             proves="device identity disclosure",
         )
     )
-    # 构造期自检：只读是**不变量**，不是约定。
+    # Construction period self-check: Read-only is an **invariant**, not an agreement.
     for probe in probes:
         if probe.protocol == "modbus" and probe.function_code not in READ_ONLY_FUNCTION_CODES:
             raise AssertionError(
@@ -210,7 +204,6 @@ def _build_probes() -> Tuple[OTProbe, ...]:
     return tuple(probes)
 
 
-#: 本引擎会发出的**全部**探测报文（公开，可被测试与审计枚举）。
 PROBES: Tuple[OTProbe, ...] = _build_probes()
 
 
@@ -240,13 +233,10 @@ def _split_host_port(raw: Any) -> Tuple[str, Optional[int]]:
     if "://" in text:
         try:
             parsed = urlparse(text)
-        except Exception:  # noqa: BLE001 - 坏输入按"取不到主机"处理，由 _authorize 拦
+        except Exception:  # noqa: BLE001 - Handle bad input as 'cannot retrieve host' by _authorize interceptor
             return "", None
         host = (parsed.hostname or "").lower()
         return host, parsed.port
-    # 无 scheme：可能是 `host` 或 `host:port`。
-    # ⚠️ IPv6 字面量（`[::1]:502`）暂不支持，会被下面按"多个冒号"分支原样当主机名，
-    #    随后 `_authorize` 因解析不出 host 而 fail-closed 并留可见 warning。
     if text.count(":") == 1:
         host_part, _, port_part = text.partition(":")
         try:
@@ -267,7 +257,7 @@ def _parse_authority(entry: Any) -> Tuple[str, Optional[int]]:
         parsed = urlparse(raw)
         host = (parsed.hostname or "").lower().lstrip("*.")
         port = parsed.port
-    except Exception:  # noqa: BLE001 - 坏条目跳过，不影响其余授权
+    except Exception:  # noqa: BLE001 - Skip bad entries, does not affect other authorizations
         return "", None
     return host, port
 
@@ -316,8 +306,7 @@ class OTProbeEngine(BaseEngine):
     def _authorize(self, host: str, port: int, authorities: Optional[Iterable[str]]) -> Tuple[bool, str]:
         """授权 = 上界 ∧ 显式目标。任一步失败即 fail-closed。"""
         if not str(host or "").strip():
-            # 空 target 会让 `_authority_allows` 对空 host 做子域匹配而误放行
-            # （`"".endswith("." + h)` 之类的边界），必须先自己拦。
+            # (e.g., "".endswith("." + h)" for boundaries), must intercept them first.
             reason = "empty target host"
             logger.warning("[OTProbe] refusing empty target: %s", reason)
             return False, reason
@@ -326,7 +315,7 @@ class OTProbeEngine(BaseEngine):
             logger.warning("[OTProbe] refusing %s:%s: %s", host, port, reason)
             return False, reason
         try:
-            # ① 上界：不得越出 ALLOWED_SCOPE（未配置时不生效，但 ② 仍要求显式目标）
+            # ① Upper bound: Must not exceed ALLOWED_SCOPE (not effective if not configured, but ② still requires explicit target)
             from vulnclaw.core.http_client import parse_scope, url_in_scope
 
             endpoint = f"http://{host}:{port}/"
@@ -335,12 +324,12 @@ class OTProbeEngine(BaseEngine):
                 reason = "target is outside the ALLOWED_SCOPE ceiling"
                 logger.warning("[OTProbe] refusing %s:%s: %s", host, port, reason)
                 return False, reason
-            # ② 授权：必须命中显式目标（此处无回环豁免）
+            # ② Authorization: Must hit the explicit target (no loop exemption here)
             if not _authority_allows(host, port, authorities):
                 reason = "target is not among the explicitly authorized targets"
                 logger.warning("[OTProbe] refusing %s:%s: %s", host, port, reason)
                 return False, reason
-        except Exception as exc:  # noqa: BLE001 - 校验异常必须失败关闭
+        except Exception as exc:  # noqa: BLE001 - Exception validation must fail-closed
             reason = f"scope check failed closed: {exc}"
             logger.warning("[OTProbe] refusing %s:%s: %s", host, port, reason)
             return False, reason
@@ -355,7 +344,7 @@ class OTProbeEngine(BaseEngine):
             get_coverage_ledger(target=str(target)).record_blocked(
                 asset=str(target), engine="ot_probe", reason=reason
             )
-        except Exception:  # noqa: BLE001 - 账本不可用不得影响扫描主流程
+        except Exception:  # noqa: BLE001 - Account unavailability must not affect the main scanning process
             logger.debug("[OTProbe] coverage ledger unavailable", exc_info=True)
 
     @staticmethod
@@ -403,7 +392,7 @@ class OTProbeEngine(BaseEngine):
 
         try:
             return await loop.run_in_executor(None, _blocking)
-        except Exception as exc:  # noqa: BLE001 - 本地异常必须留痕，不得静默
+        except Exception as exc:  # noqa: BLE001 - Local exceptions must be logged, must not be silent
             return None, f"probe failed: {exc}"
 
     @staticmethod
@@ -569,7 +558,7 @@ class OTProbeEngine(BaseEngine):
             )
             return []
 
-        # 显式端口 ⇒ 必须能唯一确定协议，否则 fail-closed。
+        # Explicit port ⇒ Must uniquely identify the protocol; otherwise, fail-closed.
         if explicit_port is not None:
             matching = [p for p in selected if p.port == explicit_port]
             if len(matching) == 1:
@@ -585,7 +574,6 @@ class OTProbeEngine(BaseEngine):
                 )
                 return []
             else:
-                # 单协议 + 显式端口 ⇒ 这就是非标准部署，把端口改到操作者指定的那个。
                 selected = [
                     OTProbe(
                         protocol=selected[0].protocol,
@@ -604,7 +592,6 @@ class OTProbeEngine(BaseEngine):
                     PROBES[0].port if selected[0].protocol == "modbus" else OTProbeEngine._std_port(selected[0].protocol),
                 )
 
-        # 逐端口算授权；**至少一个**协议端口被授权即继续（其余在循环里逐个拒）。
         authorized_probes: List[OTProbe] = []
         refusal_reasons: List[str] = []
         for probe in selected:
@@ -637,7 +624,7 @@ class OTProbeEngine(BaseEngine):
             attempted += 1
             data, detail = await self._send(probe.payload, host, probe.port, probe.transport)
             if data is None:
-                # 三态里的"无回包/本地失败"：**都是"没有证据"，不是"没有设备"**。
+                # In the three states, 'no response/local failure': **Both are 'no evidence', not 'no device'.**
                 if detail.startswith(("resolve failed", "probe failed")):
                     errors.append(f"{probe.protocol}: {detail}")
                     logger.warning(
@@ -656,14 +643,14 @@ class OTProbeEngine(BaseEngine):
                 ok, detail, severity = self._modbus_verdict(probe.payload, data)
             elif probe.protocol == "enip":
                 ok, detail, severity = self._enip_verdict(data)
-            else:  # pragma: no cover - 表里目前只有上面两种协议
+            else:  # pragma: no cover - Currently only the above two protocols are implemented
                 ok, detail, severity = False, f"未知协议的解析分支: {probe.protocol}", "Info"
             if ok:
                 findings.append(self._finding(host, probe.port, probe, detail, severity))
             else:
                 logger.warning("[OTProbe] %s @ %s:%s 有回包但无法确认为该协议：%s", probe.label, host, probe.port, detail)
 
-        # 三态收尾：**必须**让"探过无响应"与"根本没探"可区分。
+        # Three-state termination: **Must** distinguish 'probed but unresponsive' from 'not probed at all'.
         if not findings:
             if responded:
                 logger.warning(

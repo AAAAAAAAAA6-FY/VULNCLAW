@@ -50,14 +50,13 @@ from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 
 # ---------------------------------------------------------------------------
-# 披露记录的 schema 版本。**结构变了就要 +1** —— 否则历史快照无法与新记录比较，
-# re_attestation 只能报"无法比较"，那比报错更糟。
+# Disclosure record schema version. **Increment by +1** if the structure changes —— otherwise historical snapshots cannot be compared with new records
+# re_attestation can only report "cannot be compared", which is worse than an error.
 # ---------------------------------------------------------------------------
 DISCLOSURE_SCHEMA_VERSION = "1"
 
-# 哪些字段变化算"实质变更"（material），必须重新签署披露。
-# 判据：这些字段任一变化都会改变"数据发往何处"或"能力依赖什么"这一事实。
-# 反之，描述文案、生成时间戳等不影响事实的字段归为非实质，不触发重新签署。
+# Which field changes count as "material" change, must be re-signed and disclosed.
+# Criterion: Any change in these fields will change the fact of "where the data goes" or "what the capability depends on".
 MATERIAL_FIELDS: Tuple[str, ...] = (
     "provider",
     "api_base_host",
@@ -67,8 +66,6 @@ MATERIAL_FIELDS: Tuple[str, ...] = (
     "task_routing_pool",
 )
 
-# 任务分层路由实际会用到哪些 task_type（披露里给出全集，方便逐条核对）。
-# 与 `ai/core.py::ModelRouter` 的行为对应：mapping.get(task_type, mapping["default"])。
 _TASK_ROUTING_SOURCE = "vulnclaw.ai.core.TASK_MODEL_MAPPING"
 
 
@@ -138,7 +135,7 @@ def _task_routing_rows(pool: List[str]) -> List[Dict[str, Any]]:
     task_type 的 recommended 都不在池内，实际落到全局池 —— 这个事实必须披露，
     否则交付方会以为"分类用的是便宜模型"，实际用的是全局池第一个模型。
     """
-    from vulnclaw.ai.core import TASK_MODEL_MAPPING  # 延迟导入：见模块 docstring
+    from vulnclaw.ai.core import TASK_MODEL_MAPPING
 
     rows: List[Dict[str, Any]] = []
     for task_id in sorted(TASK_MODEL_MAPPING):
@@ -147,7 +144,6 @@ def _task_routing_rows(pool: List[str]) -> List[Dict[str, Any]]:
         fallback = [str(m) for m in (conf.get("fallback") or [])]
         hit = [m for m in recommended if _in_pool(m, pool)]
         if not hit:
-            # 推荐全不在池 ⇒ 真实来源是全局池；把实际会用的那一个写出来
             actual = pool[0] if pool else ""
             source = "global_pool"
         elif hit[0] == recommended[0]:
@@ -212,7 +208,7 @@ def _degradation_ladder() -> List[Dict[str, str]]:
         {
             "condition": "成本熔断触发",
             "effect": "AI_COST_DEGRADE_MODELS 非空 ⇒ 降档到该模型池；为空 ⇒ 直接 ai_mode=0",
-            "source": "ai/v100/orchestrator.py",
+            "source": "ai/orchestration/orchestrator.py",
         },
     ]
 
@@ -317,7 +313,7 @@ def foundation_model_disclosure() -> Dict[str, Any]:
         },
     }
 
-    # 与默认值的偏离单独列一项：交付评审最想看的就是"你这台机器跟文档写的差在哪"。
+    # Deviation from default values is listed separately: The delivery review most wants to see is "where your machine differs from the documentation".
     drifted = []
     if disclosure["api_base_host"] != _host_of(defaults["ai_api_base"]):
         drifted.append("AI_API_BASE")
@@ -384,8 +380,6 @@ def re_attestation(previous: Dict[str, Any], current: Dict[str, Any]) -> Dict[st
     material_fields = [k for k in changed if k in MATERIAL_FIELDS]
     diffs = {k: {"before": previous.get(k), "after": current.get(k)}
              for k in material_fields}
-    # task_routing 展开：pool 变了但 task_routing 表没变 ⇒ 实际用的模型可能变了，
-    # 所以把 pool 变化单列（它在 MATERIAL_FIELDS 里，已覆盖）。
     return {
         "changed": True,
         "material": bool(material_fields),

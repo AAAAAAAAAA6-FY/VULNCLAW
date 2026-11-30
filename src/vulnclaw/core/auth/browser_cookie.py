@@ -44,7 +44,7 @@ def _drop_temp_db(temp_path: Optional[str], conn=None) -> None:
     if conn is not None:
         try:
             conn.close()
-        except Exception:  # noqa: BLE001 - 关连接失败不阻断后续删除尝试
+        except Exception:  # noqa: BLE001 - Connection close failure does not block subsequent delete attempts
             logger.debug("[browser_cookie] 关闭临时 Cookie 库连接失败")
     if temp_path and os.path.exists(temp_path):
         try:
@@ -84,7 +84,7 @@ def get_browser_cookies(domain: str) -> Optional[Dict[str, str]]:
     temp_path = _make_temp_db()
     try:
         shutil.copy(cookie_path, temp_path)
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
         print(f"❌ 复制 Cookie 文件失败: {e}")
         _drop_temp_db(temp_path)
         return None
@@ -100,12 +100,10 @@ def get_browser_cookies(domain: str) -> Optional[Dict[str, str]]:
         )
         for row in cursor.fetchall():
             cookies[row[0]] = row[1]
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
         print(f"❌ 读取 Cookie 失败: {e}")
         return None
     finally:
-        # 2026-10-03：连接在此**无条件**关闭（原先在 try 内，异常时永不执行 ⇒
-        # Windows 上文件删不掉 ⇒ %TEMP% 永久残留明文 Cookie）。见 _drop_temp_db。
         _drop_temp_db(temp_path, conn)
 
     if cookies:
@@ -138,7 +136,7 @@ def get_all_browser_cookies(domain: str) -> Dict[str, Dict[str, str]]:
     temp_path = _make_temp_db()
     try:
         shutil.copy(cookie_path, temp_path)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
         _drop_temp_db(temp_path)
         return {}
 
@@ -154,17 +152,15 @@ def get_all_browser_cookies(domain: str) -> Dict[str, Dict[str, str]]:
         for row in cursor.fetchall():
             host = row[0].lstrip('.')
             result.setdefault(host, {})[row[1]] = row[2]
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         pass
     finally:
-        # 2026-10-03：同上，连接无条件关闭后再删临时库。
         _drop_temp_db(temp_path, conn)
 
     return result
 
 
 # ============================================================
-# 导出
 # ============================================================
 __all__ = [
     'get_browser_cookies',

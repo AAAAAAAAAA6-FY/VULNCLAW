@@ -78,7 +78,7 @@ __all__ = [
     "SIDE_EFFECT_LEVELS",
     "DESTRUCTIVE_SIDE_EFFECTS",
     "DEFAULT_ACTION_OUTCOMES_PATH",
-    # P1-10(b)：八字段动作契约 + 读契约的执行器 + G8 的 blocked_by 取值
+    # P1-10(b): Two-section action contract + executor for reading the contract + G8's blocked_by value
     "ACTION_CONTRACT_FIELDS",
     "BLAST_RADIUS_LEVELS",
     "FORBIDDEN_ACTIONS",
@@ -93,66 +93,44 @@ __all__ = [
     "suggest_actions",
 ]
 
-#: 动作类别 —— astra 点名的三种"简单策略"，**刻意不含 ML**。
-#:   distinguish_explanation —— 挑能**判别领先解释**的动作（信息增益最大的一类）。
-#:   resolve_prerequisite    —— 挑能**解开阻塞性前置条件**的动作（解锁下游一切动作）。
-#:   close_case              —— 证据已足够 ⇒ **收尾**（信息增益最低，但成本也最低）。
 ACTION_KINDS: Tuple[str, ...] = (
     "distinguish_explanation",
     "resolve_prerequisite",
     "close_case",
 )
 
-#: 预测结果与实际结果的对照枚举（记账的取值域，恒有这四项）。
-#:   not_executed 是**显式**的一档：动作被四道闸拦下 ⇒ 没有观测 ⇒ 不能算 miss，
-#:   否则"闸拦得多"会被误读成"预测得差"。
+#: Otherwise, "over-blocking" might be misinterpreted as "poor prediction."
 PREDICTION_OUTCOMES: Tuple[str, ...] = ("hit", "miss", "inconclusive", "not_executed")
 
-#: 副作用等级（orchestrator 第三道闸的取值域）。未知等级 ⇒ **拒绝**（fail-closed）。
 SIDE_EFFECT_LEVELS: Tuple[str, ...] = ("read", "write", "destructive")
 
-#: 默认拒的副作用等级。`validate_proposal` 只有拿到显式 `allow_destructive=True`
-#: 才放行 —— "写"可以接受，"破坏性"必须由人/上层显式承担。
+#: Only allow passage - "write" is acceptable, but "destructive" must be explicitly taken on by humans/upper layers.
 DESTRUCTIVE_SIDE_EFFECTS: Tuple[str, ...] = ("destructive",)
 
-#: 默认落盘：与 policy_ledger / adjudications 同目录（_runtime_cache/audit/）。
 DEFAULT_ACTION_OUTCOMES_PATH: Path = RUNTIME_DIR / "audit" / "action_outcomes.jsonl"
 
-#: 成本比较的浮点容差：cost_estimate 与预算**相等**时应放行（避免 0.1+0.2 的浮点噪声
-#: 把"刚好够"判成"超支"）。
 _COST_EPS: float = 1e-9
 
-#: 门卫自身异常时的 blocked_by 取值（G8）。**不是** "internal_error"：那个词在
-#: record_outcome / proposal_effectiveness 里另有语义（"记账失败"），把两者混成一个
-#: 会让审计分不清「闸坏了」和「账没写成」。G8 要求可定位 ⇒ 单独一档。
+#: record_outcome / proposal_effectiveness has another meaning ("accounting failure"), do not mix the two.
 GUARD_INTERNAL_ERROR: str = "guard_internal_error"
 
 
 # ============================================================
-# 1b) 八字段动作契约（P1-10(b)）
+# 1b) Two-section action contract (P1-10(b))
 # ============================================================
 #
-# 设计依据：docs/design/INTERNAL_AGENT_NECESSITY_AND_REA_PARITY.md §4.3.1
-#   "契约补齐：把 tool_directory.yaml 从三字段扩到八字段"，
-#   且 GPT 的关键补充被采纳：**"安全限制必须由执行器读同一契约强制"**。
+# "Contract completion: expand tool_directory.yaml from three fields to eight fields",
+# and GPT's key supplement is adopted: **"Security restrictions must be enforced by the executor reading the same contract"**.
 #
-# 为什么契约落在**本模块**而不是 tool_directory.yaml：
-#   tool_directory.yaml 描述的是「工具」（nuclei / ffuf …，字段 capability/ver/danger），
-#   这里描述的是「动作」（受控 HTTP 差分 / 模板验证 …，带爆炸半径与调用预算）。
-#   两者是多对多：一个动作可以用一个工具，也可以用一个既有引擎探针。把动作契约塞进
-#   工具清单会让「同一工具在不同动作下预算不同」无法表达。本模块是**动作执行前置门卫**
-#   的所在地（validate_proposal 的宿主），契约与读它的门卫同源 ⇒ 不会出现
-#   "契约写在 A、强制写在 B、两边漂移" 的经典失效。
+# Why the contract is in this **module** instead of tool_directory.yaml:
+# Both are many-to-many: an action can use a tool or an existing engine probe. Placing the action contract in
+# its location (validate_proposal's host) ensures the contract and the guardian reading it are of the same origin ⇒ no issues will arise
+# Classic failure of 'Contract written in A, mandatory in B, drifting on both sides'.
 #
-# 三字段 → 八字段的映射（三字段指 tool_directory.yaml 的 capability/ver/danger）：
-#   capability                     → （由 action_key 自身承担）
 #   danger                         → blast_radius + idempotency + max_calls_per_scan
-#   ver（版本钉定）                 → requires_prerequisite 内的工具版本前提
-#   —— 新增的 5 项（when_to_use / evidence_shape / limitations /
-#      expected_discriminating_result / requires_prerequisite）是"给模型读"的部分，
-#      原来一个都没有。
+# ver (version fixation) → version prerequisite in requires_prerequisite.
 
-#: 契约的八个字段名（**顺序即文档顺序**；守卫按此断言"每个动作都齐"）。
+# Contract's eight field names (**order as in document**; guards assert 'every action is present').
 ACTION_CONTRACT_FIELDS: Tuple[str, ...] = (
     "when_to_use",
     "evidence_shape",
@@ -164,27 +142,17 @@ ACTION_CONTRACT_FIELDS: Tuple[str, ...] = (
     "requires_prerequisite",
 )
 
-#: 爆炸半径四级（设计文档 §4.3.1 原文 `read / probe / write / destructive`）。
-#: 与既有的 SIDE_EFFECT_LEVELS（read/write/destructive）**并存而不合并**：
-#:   - SIDE_EFFECT_LEVELS 是第三道闸的输入域（既有测试与调用点都按它断言，不能动）；
-#:   - BLAST_RADIUS_LEVELS 是**契约**的输入域，多出 `probe` 一档。
-#: 两者由 `_blast_to_side_effect()` 单向映射（probe → read），映射关系写在函数里可测。
+# - BLAST_RADIUS_LEVELS is the input domain of the **contract**, with an extra 'probe' level.
 BLAST_RADIUS_LEVELS: Tuple[str, ...] = ("read", "probe", "write", "destructive")
 
-#: 硬禁止的动作（**不进首批、也不进灰区**）：执行器见到即拒，不提供任何开关。
-#: 理由（设计文档 §4.3.2 分歧裁决）：sqlmap 的行为面无法用白名单参数穷举
-#: （插件 / 注入点枚举 / 并发 / 指纹 / tamper 脚本），而 tool_registry 的
-#: `is_danger_allowed` 只按 danger 字段一刀切 ⇒ `guarded` 级 ≠ 参数级受控。
-#: 将来若要进灰区，前置条件是「参数级契约 + 类型化适配器」先落地。
+# Strict prohibition of actions (not in the first batch, not in the gray area): executor rejects on sight, no switches provided.
+# Future entry into the gray area requires the prior implementation of 'parameter-level contract + typed adapter'.
 FORBIDDEN_ACTIONS: Tuple[str, ...] = ("sqlmap",)
 
-#: 首批 6 个动作的八字段契约。**每一个字段都必须非空**（守卫逐条断言）。
+# First batch of 6 actions' eight-character contract. **Every field must be non-empty** (guards assert each).
 #:
-#: limitations 里的 `severity_cap:...` / `exclude_tag:...` 是**机器可读的安全边界**
-#: （不是散文）：执行器/审计脚本可以按前缀解析，守卫也按它们断言"boundary 真的写进去了"。
-#: 这是把"设计文档说 nuclei 限 info-low-medium 排除 intrusive"从**文档**变成**字段**。
+# (Not prose): Executors/audit scripts can be parsed by prefix, guards also assert 'boundary is really written in'.
 ACTION_CONTRACT: Dict[str, Dict[str, Any]] = {
-    # ---- ① 受控 HTTP 基线/差分请求 ----------------------------------------
     "controlled_http_diff": {
         "when_to_use": (
             "已拿到同一 endpoint 的基线响应，需要一次受控变体来判别两条竞争解释"
@@ -198,27 +166,26 @@ ACTION_CONTRACT: Dict[str, Dict[str, Any]] = {
             "session_dependent",
             "rate_limit_sensitive",
             "waf_aware",
-            "no_redirect_follow",           # 重定向必须显式关掉：跟随会把测量点挪到别的主机
-            "response_truncated",           # 响应截断 ⇒ 长度差分只在截断窗口内可比
+            "no_redirect_follow",           # Redirection must be explicitly disabled: following moves the measurement point to another host.
+            "response_truncated",
         ],
         "blast_radius": "read",
-        "idempotency": True,                # GET/HEAD 型差分：同一输入重放不改服务端状态
-        "max_calls_per_scan": 40,           # read 档不受调用预算硬拦，此值是**审计上限**
+        "idempotency": True,
+        "max_calls_per_scan": 40,
         "expected_discriminating_result": (
             "同一 payload 在 baseline 与 probe 之间的 status/length/echo 至少一项出现"
             "**可复现**差异，且第二次重复观测一致（首轮差异不算：噪声也会产生差异）"
         ),
         "requires_prerequisite": ["host_resolved", "scope_verified"],
     },
-    # ---- ② 有限端点发现（katana） -----------------------------------------
     "endpoint_discovery": {
         "when_to_use": "已有存活站点与初始 endpoint 集，需要二次发现隐藏路径/JS 引用时才用",
         "evidence_shape": "url_set[]（去重后，每条带 discovered_from 与 depth）",
         "limitations": [
             "rate_limit_sensitive",
-            "depth_capped",                 # 深度封顶 ⇒ 「没扫到」不等于「不存在」
-            "external_links_dropped",       # 站外链接一律丢弃，不跟随
-            "js_rendered_partial",          # 不跑 headless 渲染 ⇒ SPA 里的路由可能看不到
+            "depth_capped",
+            "external_links_dropped",
+            "js_rendered_partial",
         ],
         "blast_radius": "probe",
         "idempotency": True,
@@ -228,15 +195,14 @@ ACTION_CONTRACT: Dict[str, Dict[str, Any]] = {
         ),
         "requires_prerequisite": ["host_resolved", "scope_verified"],
     },
-    # ---- ③ 小范围路径枚举（ffuf） -----------------------------------------
     "path_enum": {
         "when_to_use": "需要在一个**已确认存在**的目录下做小范围路径猜测，且先用通配响应校准过",
         "evidence_shape": "hit_list[]{path,status,length,words,lines,calibrated_by}",
         "limitations": [
             "rate_limit_sensitive",
             "waf_aware",
-            "wildcard_response",            # 未校准通配响应 ⇒ 全部命中都是假的
-            "wordlist_dependent",           # 结果强度 = 字典覆盖度，别把「没命中」当「不存在」
+            "wildcard_response",
+            "wordlist_dependent",
             "candidate_capped",
         ],
         "blast_radius": "probe",
@@ -248,15 +214,14 @@ ACTION_CONTRACT: Dict[str, Dict[str, Any]] = {
         ),
         "requires_prerequisite": ["host_resolved", "scope_verified", "wildcard_calibrated"],
     },
-    # ---- ④ 已审核模板验证（nuclei） ---------------------------------------
     "template_scan": {
         "when_to_use": "存在**已审核模板清单**（模板 ID + 摘要固定），需要对已知 CVE/配置类问题做判定时",
         "evidence_shape": "template_hits[]{template_id,template_sha256,severity,matcher,extracted[]}",
         "limitations": [
-            "template_set_fixed",           # 模板集外的问题一律看不到
-            "severity_cap:info,low,medium",  # ← 硬边界：high/critical 模板不在首批
-            "exclude_tag:intrusive",         # ← 硬边界：intrusive tag 一律不发
-            "template_not_finished",         # 「模板没跑完」≠「无漏洞」
+            "template_set_fixed",
+            "severity_cap:info,low,medium",
+            "exclude_tag:intrusive",
+            "template_not_finished",
             "waf_aware",
         ],
         "blast_radius": "probe",
@@ -268,31 +233,29 @@ ACTION_CONTRACT: Dict[str, Dict[str, Any]] = {
         ),
         "requires_prerequisite": ["host_resolved", "scope_verified", "template_whitelist"],
     },
-    # ---- ⑤ 既有引擎受限探针 -----------------------------------------------
     "engine_probe": {
         "when_to_use": "候选 finding 已由引擎给出，需要在**同一判据**下做一次受限复现时才用",
         "evidence_shape": "probe_result{engine,vuln_type,request_digest,response_digest,verdict}",
         "limitations": [
-            "engine_specific",              # 每个引擎的判据不同，不能跨引擎套用结论
+            "engine_specific",
             "session_dependent",
-            "no_payload_escalation",        # 只在既有 payload 上复现，不升级为利用
+            "no_payload_escalation",
         ],
-        "blast_radius": "write",            # 部分引擎探针会改服务端状态（写操作档）
-        "idempotency": False,               # 写档：重放可能叠加状态 ⇒ 不幂等
+        "blast_radius": "write",
+        "idempotency": False,
         "max_calls_per_scan": 2,
         "expected_discriminating_result": (
             "引擎判据在复现请求上**再次成立**，且 response_digest 与首次一致（漂移即 inconclusive）"
         ),
         "requires_prerequisite": ["host_resolved", "scope_verified", "candidate_finding"],
     },
-    # ---- ⑥ OOB 验证（interactsh-client，单独开关） -------------------------
     "oob_verification": {
         "when_to_use": "盲打类候选（SSRF/盲 XSS/XXE）需要**带外回调**才能判别时才用，且必须是单独开关打开的状态",
         "evidence_shape": "callback_record{token,protocol,source_ip,received_at,raw_request_digest}",
         "limitations": [
-            "oob_channel_dependent",        # 通道不通 ⇒ 恒 inconclusive，绝不算 miss
-            "callback_window",              # 超窗口的回调不归属本次动作
-            "attribution_required",         # 必须靠唯一 token 归属，不能凭时间猜
+            "oob_channel_dependent",
+            "callback_window",
+            "attribution_required",         # Must rely on a unique token for attribution, not on time guessing.
             "egress_sensitive",
         ],
         "blast_radius": "probe",
@@ -329,7 +292,7 @@ def contract_for_action(action_key: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(entry, dict):
             return None
         return _deep_copy_json(entry)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process.
         return None
 
 
@@ -341,7 +304,7 @@ def _deep_copy_json(value: Any) -> Any:
     """
     try:
         return json.loads(json.dumps(value, ensure_ascii=False, default=str))
-    except Exception:  # noqa: BLE001 - 兜底：至少给一层浅拷贝
+    except Exception:  # noqa: BLE001 - Bottom-line: At least provide a shallow copy as a fallback.
         try:
             return dict(value) if isinstance(value, dict) else value
         except Exception:  # noqa: BLE001
@@ -392,21 +355,19 @@ class ActionContractExecutor:
     也是本类必须真读 blast_radius 的理由 —— 不是记录一下，而是决定走哪条分支。
     """
 
-    #: 受调用预算约束的爆炸半径档（其余档不计数硬拦，只记录 calls_used 供审计）。
     BUDGETED_BLAST_RADII: Tuple[str, ...] = ("write", "destructive")
 
     def __init__(self, contract: Optional[Dict[str, Dict[str, Any]]] = None):
-        # 构造器 fail-open：契约搬运失败 ⇒ 空契约（于是全部动作被"无契约"拒）。
+        # Constructor fail-open: contract transfer failure ⇒ empty contract (thus all actions are rejected by 'no contract').
         try:
             src = contract if isinstance(contract, dict) else ACTION_CONTRACT
             self._contract: Dict[str, Dict[str, Any]] = {
                 _safe_str(k): _deep_copy_json(v) for k, v in src.items() if isinstance(v, dict)
             }
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process.
             self._contract = {}
         self._calls: Dict[str, int] = {}
 
-    # -- 只读观测面（审计 / 测试用） -------------------------------------
     def calls_used(self, action_key: Any) -> int:
         """该动作本轮已**放行执行**的次数（被拒的不计入 —— 被拒没有执行）。"""
         try:
@@ -425,7 +386,6 @@ class ActionContractExecutor:
         """清空本轮计数（下一次扫描重新开始）。"""
         self._calls = {}
 
-    # -- 执行 ------------------------------------------------------------
     def execute(self, action_key: Any, *, scope_ok=None, prerequisites_met=None,
                 satisfied_prerequisites: Optional[Sequence[Any]] = None,
                 budget_remaining=None, allow_destructive=False,
@@ -453,7 +413,7 @@ class ActionContractExecutor:
             key = _safe_str(action_key)
             out["action_key"] = key
 
-            # ---- 1) 契约存在性（没有契约就没有安全边界 ⇒ 拒） ----
+            # ---- 1) Contract existence (no contract, no security boundary ⇒ reject) ----
             entry = self._contract.get(key)
             if not isinstance(entry, dict):
                 out["blocked_by"] = "contract"
@@ -461,7 +421,7 @@ class ActionContractExecutor:
                 return out
             out["contract"] = dict(entry)
 
-            # ---- 2) 硬禁止动作（sqlmap：不进首批也不进灰区） ----
+            # ---- 2) Strict prohibition of actions (sqlmap: not in the first batch, not in the gray area) ----
             if key in FORBIDDEN_ACTIONS:
                 out["blocked_by"] = "contract"
                 out["reason"] = "action_forbidden:%s" % key
@@ -471,11 +431,11 @@ class ActionContractExecutor:
             out["blast_radius"] = blast
             try:
                 cap = int(entry.get("max_calls_per_scan"))
-            except Exception:  # noqa: BLE001 - 非 int ⇒ 视为无上限（但仍记录）
+            except Exception:  # noqa: BLE001 - Non-integers are considered unlimited (but still logged).
                 cap = 0
             out["max_calls_per_scan"] = cap
 
-            # ---- 3) requires_prerequisite（契约读，不是调用方口头声明） ----
+            # ---- 3) requires_prerequisite (contract read, not declarative by the caller) ----
             need = [str(x) for x in _as_sequence(entry.get("requires_prerequisite")) if str(x)]
             have = {str(x) for x in _as_sequence(satisfied_prerequisites) if str(x)}
             missing = [n for n in need if n not in have]
@@ -485,7 +445,6 @@ class ActionContractExecutor:
                 out["notes"].append("required=%s" % ",".join(need))
                 return out
 
-            # ---- 4) 调用预算：**只对写档强制**（blast_radius 决定走哪条分支） ----
             budgeted = blast in self.BUDGETED_BLAST_RADII
             out["budgeted"] = budgeted
             used = self.calls_used(key)
@@ -503,7 +462,7 @@ class ActionContractExecutor:
                 out["notes"].append(
                     "blast_radius=%s 不受调用预算约束（只读档由 cost 预算而非次数管）" % blast)
 
-            # ---- 5) 四道闸（副作用等级由**契约**推导，不由调用方声明） ----
+            # ---- 5) Four checkpoints (side effect level derived from **contract**, not declared by the caller) ----
             gate = validate_proposal(
                 {"action_id": key, "kind": "distinguish_explanation",
                  "cost_estimate": cost_estimate, "params": dict(params or {})},
@@ -519,13 +478,12 @@ class ActionContractExecutor:
                 out["reason"] = _safe_str(out["gate"].get("reason")) or "gate_denied"
                 return out
 
-            # ---- 6) 全过：计数 +1（**只统计真的被放行的**） ----
             self._calls[key] = used + 1
             out["calls_used"] = used + 1
             out["ok"] = True
             out["reason"] = "executed"
             return out
-        except Exception as exc:  # noqa: BLE001 - G8：门卫自身异常 ⇒ 拒绝执行
+        except Exception as exc:  # noqa: BLE001 - G8: If the guard itself is abnormal, reject execution.
             out["ok"] = False
             out["blocked_by"] = GUARD_INTERNAL_ERROR
             out["reason"] = "guard_internal_error"
@@ -534,7 +492,6 @@ class ActionContractExecutor:
 
 
 # ============================================================
-# 内部工具（全部 fail-open）
 # ============================================================
 
 def _safe_str(value: Any) -> str:
@@ -547,7 +504,7 @@ def _safe_str(value: Any) -> str:
         if isinstance(value, (int, float)):
             return str(value)
         return str(value).strip()
-    except Exception:  # noqa: BLE001 - T15: 搬运层异常不得上传
+    except Exception:  # noqa: BLE001 - T15: Transfer layer exceptions must not be uploaded.
         return ""
 
 
@@ -560,7 +517,7 @@ def _safe_float(value: Any, default: float = 0.0) -> float:
         if out != out or out in (float("inf"), float("-inf")):  # NaN / inf
             return default
         return out
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process.
         return default
 
 
@@ -584,7 +541,7 @@ def _norm_text(value: Any) -> str:
     """
     try:
         return " ".join(_safe_str(value).split()).casefold()
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process.
         return ""
 
 
@@ -599,7 +556,7 @@ def _jsonable(value: Any) -> Any:
     try:
         json.dumps(value, ensure_ascii=False, default=str)
         return value
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions should not interrupt the main process.
         return _safe_str(value)
 
 
@@ -609,7 +566,7 @@ def _prop_get(proposal: Any, field: str, default: Any = "") -> Any:
         if isinstance(proposal, dict):
             return proposal.get(field, default)
         return getattr(proposal, field, default)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions should not interrupt the main process.
         return default
 
 
@@ -622,7 +579,7 @@ def _first_value(case: Any, keys: Sequence[str]) -> Any:
             if key in case and case.get(key) not in (None, "", [], {}, ()):
                 return case.get(key)
         return None
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions should not interrupt the main process.
         return None
 
 
@@ -638,12 +595,11 @@ def _as_sequence(value: Any) -> List[Any]:
         if isinstance(value, dict):
             return list(value.keys())
         return [value]
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions should not interrupt the main process.
         return []
 
 
 # ============================================================
-# 1) 动作提案（动作 + 可证伪预测）
 # ============================================================
 
 class ActionProposal:
@@ -668,27 +624,27 @@ class ActionProposal:
     def __init__(self, action_id, kind, *, target="", params=None, explanation_id="",
                  expected_discriminating_result="", resolves_prerequisite_for="",
                  cost_estimate=0.0):
-        # 构造器同样 fail-open：任何搬运失败都不抛，只是字段退化为默认值。
+        # Constructor also fail-open: Any failed operation does not throw, just fields degrade to default values.
         try:
             self.action_id = _safe_str(action_id)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions should not interrupt the main process.
             self.action_id = ""
         try:
             self.kind = _safe_str(kind)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions should not interrupt the main process.
             self.kind = ""
         self.target = _safe_str(target)
         try:
             self.params: Dict[str, Any] = dict(params) if params is not None else {}
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             self.params = {}
         self.explanation_id = _safe_str(explanation_id)
         self.expected_discriminating_result = _safe_str(expected_discriminating_result)
         self.resolves_prerequisite_for = _safe_str(resolves_prerequisite_for)
         self.cost_estimate = _safe_float(cost_estimate, 0.0)
-        # 以下两项由 suggest_actions 打分时写入（排序依据；手工构造的提案留默认值）。
-        self.info_gain = 0.0    #: 预期信息增益（写死的确定性打分，见 _score_proposal）
-        self.priority = 0.0     #: 排序键 = info_gain / max(cost_estimate, 成本下限)
+        # The following two items are written by suggest_actions during scoring (sorting criteria; default value for manually constructed proposals)
+        self.info_gain = 0.0
+        self.priority = 0.0
 
     @property
     def kind_valid(self) -> bool:
@@ -710,7 +666,7 @@ class ActionProposal:
                 "info_gain": self.info_gain,
                 "priority": self.priority,
             }
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return {"action_id": "", "kind": "", "target": "", "params": {},
                     "explanation_id": "", "expected_discriminating_result": "",
                     "resolves_prerequisite_for": "", "cost_estimate": 0.0,
@@ -720,12 +676,11 @@ class ActionProposal:
         try:
             return ("<ActionProposal %r kind=%r target=%r cost=%s prio=%.4f>"
                     % (self.action_id, self.kind, self.target, self.cost_estimate, self.priority))
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             return "<ActionProposal ?>"
 
 
 # ============================================================
-# 2) orchestrator 四道闸
 # ============================================================
 
 def _validate_proposal_inner(proposal, *, scope_ok=None, prerequisites_met=None,
@@ -773,14 +728,12 @@ def _validate_proposal_inner(proposal, *, scope_ok=None, prerequisites_met=None,
         cost = _safe_float(_prop_get(proposal, "cost_estimate", 0.0), 0.0)
         result["cost_estimate"] = cost
 
-        # ---- 闸 1：scope（范围。未核验 ⇒ 拒） ----
         if scope_ok is not True:
             result["blocked_by"] = "scope"
             result["reason"] = "scope_not_verified" if scope_ok is None else "scope_denied"
             return result
         result["checks"]["scope"] = True
 
-        # ---- 闸 2：prerequisites（前置条件。未核验 ⇒ 拒） ----
         if prerequisites_met is not True:
             result["blocked_by"] = "prerequisites"
             result["reason"] = ("prerequisites_not_verified" if prerequisites_met is None
@@ -788,7 +741,6 @@ def _validate_proposal_inner(proposal, *, scope_ok=None, prerequisites_met=None,
             return result
         result["checks"]["prerequisites"] = True
 
-        # ---- 闸 3：side effects（副作用。破坏性默认拒；未知等级也拒） ----
         level = _safe_str(side_effect_level).lower()
         if level not in SIDE_EFFECT_LEVELS:
             result["blocked_by"] = "side_effects"
@@ -800,7 +752,6 @@ def _validate_proposal_inner(proposal, *, scope_ok=None, prerequisites_met=None,
             return result
         result["checks"]["side_effects"] = True
 
-        # ---- 闸 4：cost（成本。超出任一上限 ⇒ 拒；相等放行，见 _COST_EPS） ----
         budget = None if budget_remaining is None else _safe_float(budget_remaining, 0.0)
         ceiling = None if max_cost is None else _safe_float(max_cost, 0.0)
         if budget is not None and cost > budget + _COST_EPS:
@@ -813,12 +764,11 @@ def _validate_proposal_inner(proposal, *, scope_ok=None, prerequisites_met=None,
             return result
         result["checks"]["cost"] = True
 
-        # 四道全过 —— 唯此一处返回 ok=True（fail-closed：其余路径全部 return 在前面）。
         result["ok"] = True
         result["reason"] = "all_checks_passed"
         return result
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        # 门卫自身异常 ⇒ **不得放行**（与 ai/tools.py 的 DangerGuard fail-closed 同口径）。
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
+        # Gatekeeper's own exception ⇒ **Do not allow passage** (same as ai/tools.py's DangerGuard fail-closed)
         result["ok"] = False
         result["blocked_by"] = result.get("blocked_by") or "internal_error"
         result["reason"] = "internal_error"
@@ -868,7 +818,6 @@ def validate_proposal(proposal, *, scope_ok=None, prerequisites_met=None,
             max_cost=max_cost,
             allow_destructive=allow_destructive,
         )
-        # 畸形返回一律按拒绝处理（并**不**升级成内层异常路径，避免掩盖内层的业务拒绝）。
         if not isinstance(gate, dict):
             return {
                 "ok": False, "blocked_by": GUARD_INTERNAL_ERROR,
@@ -881,7 +830,7 @@ def validate_proposal(proposal, *, scope_ok=None, prerequisites_met=None,
         if gate.get("ok") is not True:
             gate["ok"] = False
         return gate
-    except Exception as exc:  # noqa: BLE001 - G8：门卫自身异常 ⇒ 拒绝执行（fail-closed）
+    except Exception as exc:  # noqa: BLE001 - G8: Gatekeeper's own exception ⇒ Refuse execution (fail-closed)
         return {
             "ok": False,
             "blocked_by": GUARD_INTERNAL_ERROR,
@@ -895,7 +844,6 @@ def validate_proposal(proposal, *, scope_ok=None, prerequisites_met=None,
 
 
 # ============================================================
-# 3) 对照预测记账（append-only）
 # ============================================================
 
 def _judge_outcome(proposal: Any, actual: Dict[str, Any]) -> Tuple[str, str, str]:
@@ -911,26 +859,23 @@ def _judge_outcome(proposal: Any, actual: Dict[str, Any]) -> Tuple[str, str, str
       kind="close_case"                        ⇒ case_closed is True ⇒ hit
       **任何字段缺失 / 类型不对 / 无法判定**     ⇒ "inconclusive"（绝不猜 hit）
     """
-    # 0) 未执行：显式 executed=False ⇒ not_executed（不记 miss：闸拦下不等于预测错）。
     if _strict_bool(actual.get("executed")) is False:
         return ("not_executed",
                 _safe_str(_prop_get(proposal, "expected_discriminating_result", "")), "")
 
     kind = _safe_str(_prop_get(proposal, "kind", ""))
     if kind not in ACTION_KINDS:
-        return "inconclusive", "", ""  # 未知类别 ⇒ 无法判定（不猜）
+        return "inconclusive", "", ""
 
     if kind == "distinguish_explanation":
         expected = _safe_str(_prop_get(proposal, "expected_discriminating_result", ""))
         observed = _safe_str(actual.get("discriminating_result"))
         if not expected or not observed:
-            # 预测空 ⇒ 没有可证伪的判据；观测空 ⇒ 没有实际结果。两端任一缺失都不可判。
             return "inconclusive", expected, observed
         same = _norm_text(expected) == _norm_text(observed)
         return ("hit" if same else "miss"), expected, observed
 
     if kind == "resolve_prerequisite":
-        # 要求字段**存在且为 bool**。缺失 / None / 字符串 ⇒ inconclusive。
         flag = _strict_bool(actual.get("prerequisite_resolved"))
         if flag is None:
             return ("inconclusive",
@@ -977,7 +922,7 @@ def record_outcome(proposal, actual_result, *, path=None) -> dict:
         if raw_requests is not None and not isinstance(raw_requests, bool):
             try:
                 requests_used = max(0, int(raw_requests))
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 requests_used = None
 
         cost_actual: Optional[float] = None
@@ -985,7 +930,7 @@ def record_outcome(proposal, actual_result, *, path=None) -> dict:
         if raw_cost is not None and not isinstance(raw_cost, bool):
             try:
                 cost_actual = _safe_float(raw_cost, 0.0)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 cost_actual = None
 
         record = {
@@ -1004,7 +949,6 @@ def record_outcome(proposal, actual_result, *, path=None) -> dict:
             "requests_used": requests_used,
             "cost_estimate": _safe_float(_prop_get(proposal, "cost_estimate", 0.0), 0.0),
             "cost_actual": cost_actual,
-            # astra 点名的另两个控制变量：额外凭证 / 额外人工介入（如实搬运，不推断）。
             "credentials_extra": _jsonable(actual.get("credentials_extra")) if actual.get("credentials_extra") is not None else None,
             "human_intervention": _jsonable(actual.get("human_intervention")) if actual.get("human_intervention") is not None else None,
             "module": "adaptive_actions",
@@ -1012,19 +956,17 @@ def record_outcome(proposal, actual_result, *, path=None) -> dict:
         target = _target_path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)
-        # mode="a"：只追加（单次 write，行远小于 PIPE_BUF 量级，保证行完整）。
         with open(target, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
         return {"ok": True, "outcome": outcome, "path": str(target),
                 "record": record, "append_only": True}
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         empty["reason"] = "internal_error"
         empty["detail"] = str(exc)
         return empty
 
 
 # ============================================================
-# 4) 聚合：预测准确率 + 控制变量对照（requests_per_hit）
 # ============================================================
 
 def _iter_records(path: Path) -> Tuple[List[Dict[str, Any]], int]:
@@ -1041,14 +983,14 @@ def _iter_records(path: Path) -> Tuple[List[Dict[str, Any]], int]:
                     continue
                 try:
                     obj = json.loads(line)
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                     malformed += 1
                     continue
                 if isinstance(obj, dict):
                     records.append(obj)
                 else:
                     malformed += 1
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         return records, malformed
     return records, malformed
 
@@ -1136,22 +1078,19 @@ def proposal_effectiveness(path=None) -> dict:
         for rec in records:
             outcome = _safe_str(rec.get("prediction_outcome"))
             if outcome not in PREDICTION_OUTCOMES:
-                outcome = "inconclusive"  # 脏值不丢样本，但按最弱档计入
+                outcome = "inconclusive"
             report["totals"][outcome] += 1
             kind = _safe_str(rec.get("kind"))
             if kind in ACTION_KINDS:
                 report["per_kind"][kind][outcome] += 1
                 report["per_kind"][kind]["total"] += 1
-            # 未知 kind 不进 per_kind（只覆盖三条已声明策略），但已计入 totals
-            # —— 聚合不得静默吞掉不属于任何策略的记录。
+            # —— Aggregation must not silently swallow records that do not belong to any strategy.
 
             req = rec.get("requests_used")
             req_val: Optional[int] = None
             if isinstance(req, int) and not isinstance(req, bool) and req >= 0:
                 req_val = req
             if req_val is not None:
-                # 全记录请求数：**含 miss / inconclusive 的浪费**。固定变体表把预算
-                # 花在没判别的变体上，只有这个数看得见（只统计 hits 会把固定表算成"便宜"）。
                 all_records_requests += req_val
             if outcome == "hit":
                 if req_val is not None:
@@ -1192,27 +1131,22 @@ def proposal_effectiveness(path=None) -> dict:
                      "requests / credentials / human intervention"),
         }
         return report
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-        report["ok"] = True          # fail-open：聚合失败也返回空结构，绝不打断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
+        report["ok"] = True          # fail-open: Return empty structure on aggregation failure, never interrupt the main process
         report["reason"] = "internal_error"
         report["detail"] = str(exc)
         return report
 
 
 # ============================================================
-# 5) 简单策略：从待处理 case 生成提案（**无 ML**）
 # ============================================================
 
-#: 各类动作的**基准成本**（量纲 = 预估请求数；调用方可用 case 里的 cost_estimate 覆盖）。
-#: 依据：判别类动作要发对照请求（1.0）；前置条件类通常要凭证/额外握手（1.5）；
-#: 收尾类只做记录/校验（0.4）。
 _DEFAULT_COST_BY_KIND: Dict[str, float] = {
     "distinguish_explanation": 1.0,
     "resolve_prerequisite": 1.5,
     "close_case": 0.4,
 }
 
-#: 排序用的成本下限：cost 为 0 时 ratio 会发散成 inf，用 0.4 兜底（= 最便宜的动作成本）。
 _PRIORITY_COST_FLOOR: float = 0.4
 
 
@@ -1231,7 +1165,7 @@ def _case_prerequisite(case: Any) -> str:
         value = _first_value(case, ("blocking_prerequisite", "prerequisite",
                                     "missing_prerequisite", "blocked_by"))
         return _safe_str(value)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process
         return ""
 
 
@@ -1245,7 +1179,7 @@ def _case_is_closed_or_done(case: Any) -> bool:
         if _strict_bool(case.get("closed")) is True:
             return True
         return _safe_str(case.get("status")).lower() in ("closed", "done", "resolved", "case_closed")
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process
         return True
 
 
@@ -1256,14 +1190,14 @@ def _case_evidence_sufficient(case: Any) -> bool:
         if _strict_bool(case.get("evidence_sufficient")) is True:
             return True
         return _safe_str(case.get("status")).lower() == "evidence_sufficient"
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process
         return False
 
 
 def _case_id(case: Any, index: int) -> str:
     try:
         return _safe_str(_first_value(case, ("case_id", "id", "finding_id"))) or ("case-%d" % index)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process
         return "case-%d" % index
 
 
@@ -1272,7 +1206,7 @@ def _explanation_id(expl: Any) -> str:
         if isinstance(expl, dict):
             return _safe_str(_first_value(expl, ("id", "explanation_id", "name", "label")))
         return _safe_str(expl)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process
         return ""
 
 
@@ -1332,7 +1266,7 @@ def suggest_actions(cases, *, max_proposals=5) -> list:
     try:
         try:
             limit = int(max_proposals)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process
             limit = 5
         if limit <= 0:
             return []
@@ -1349,8 +1283,6 @@ def suggest_actions(cases, *, max_proposals=5) -> list:
                 prereq = _case_prerequisite(case)
                 sufficient = _case_evidence_sufficient(case)
 
-                # ① 多个竞争解释 ⇒ 判别动作。预测来自 case；缺失时由前两条解释合成
-                #    "可观测结果能区分 X 与 Y"（仍是可证伪的表述，绝不是恒真式）。
                 candidates: List[ActionProposal] = []
                 if len(expls) >= 2:
                     exp_id = _explanation_id(expls[0])
@@ -1371,7 +1303,6 @@ def suggest_actions(cases, *, max_proposals=5) -> list:
                         expected_discriminating_result=expected,
                         cost_estimate=cost_d,
                     ))
-                # ② 被前置条件挡住 ⇒ 解锁动作（解锁目标可见 ⇒ 收益可归因）。
                 if prereq:
                     down = (_safe_str(_first_value(case, ("resolves_prerequisite_for", "unblocks",
                                                           "unlock_target")))
@@ -1388,7 +1319,6 @@ def suggest_actions(cases, *, max_proposals=5) -> list:
                         resolves_prerequisite_for=down,
                         cost_estimate=cost_p,
                     ))
-                # ③ 证据已足够 ⇒ 收尾动作（信息增益最低、成本也最低 ⇒ 比值常排前面）。
                 if sufficient:
                     cost_c = _safe_float(case.get("cost_estimate"),
                                          _DEFAULT_COST_BY_KIND["close_case"])
@@ -1407,16 +1337,15 @@ def suggest_actions(cases, *, max_proposals=5) -> list:
                                                 prop.expected_discriminating_result),
                                             cost=prop.cost_estimate)
                     prop.priority = ratio
-                    # 同时留一份"未除以成本"的增益，便于事后解释排序（ratio 相同时看它）。
                     prop.info_gain = ratio * max(_PRIORITY_COST_FLOOR,
                                                  prop.cost_estimate or _PRIORITY_COST_FLOOR)
                 if candidates:
                     candidates.sort(key=lambda p: (-p.priority, p.action_id))
-                    proposals.append(candidates[0])  # 每个 case 只出一条：取比值最高档
-            except Exception:  # noqa: BLE001 - T15: 单条 case 异常不得影响其余 case
+                    proposals.append(candidates[0])
+            except Exception:  # noqa: BLE001 - T15: Single case exception must not affect other cases
                 continue
 
-        proposals.sort(key=lambda p: (-p.priority, p.action_id))  # 全局：增益/成本降序
+        proposals.sort(key=lambda p: (-p.priority, p.action_id))
         return proposals[:limit]
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of exception must not interrupt the main process
         return []

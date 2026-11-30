@@ -19,6 +19,7 @@
 """
 import asyncio
 import re
+import secrets
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from vulnclaw.core.logger import logger
@@ -30,17 +31,87 @@ from vulnclaw.engines.base import BaseEngine, enrich_finding
 __all__ = ["SequenceChainEngine", "default_biz_oracle", "extract_biz_identifiers"]
 
 
-# 业务"成功"信号（宽口径）；失败信号优先命中即否决
-_SUCCESS_HINTS = (
-    "success", '"ok":true', "ok", "领取成功", "下单成功", "提交成功", "支付成功",
-    "order_id", "orderid", "order_no", "orderno", "订单", "coupon", "券",
+# ---- 业务成功/失败判据（2026-11-19 重写）-------------------------------
+# 历史缺陷：成功信号是**裸子串**匹配（"ok" 命中 "cookie"/"booking"，"订单" 命中
+# "订单不存在"），于是"业务正常的前置校验失败"被读成"业务成功" ⇒ 序列链误报。
+# 现在：失败/前置/幂等拒绝**先行**（negation wins），成功只认结构化表征 ——
+#   JSON 键值(success/ok=true) · 状态枚举(status=shipped/paid/…) · 业务标识键
+#   · 中文明确成功短语。纯文本 "ok" 不再算数（fail-closed）。
+_SUCCESS_JSON_RE = re.compile(
+    r'"\s*?(?:success|ok)\s*"?\s*:\s*(?:true|1)\b', re.IGNORECASE
 )
-_FAIL_HINTS = (
-    "fail", "error", "拒绝", "失败", "已领取", "重复", "invalid", "denied",
-    "too many", "限流", "已存在",
+_SUCCESS_STATUS_RE = re.compile(
+    r'"\s*?(?:status|state|result)\s*"?\s*:\s*"?'
+    r'(?:success|ok|done|paid|shipped|completed|created|withdrawn|settled|refunded)"?',
+    re.IGNORECASE,
+)
+_SUCCESS_CODE_RE = re.compile(r'"\s*code\s*"?\s*:\s*"?0"?\b', re.IGNORECASE)
+_SUCCESS_ID_RE = re.compile(
+    r'"\s*?(?:order_id|order_no|trade_no|shipment_id|transaction_id|coupon_code)'
+    r'\s*"?\s*:\s*"?[A-Za-z0-9_-]{4,}',
+    re.IGNORECASE,
+)
+_SUCCESS_ZH_RE = re.compile(
+    r"领取成功|下单成功|提交成功|支付成功|发货成功|提现成功|操作成功|执行成功|重置成功"
+)
+# 失败/前置条件/幂等拒绝：出现即否定"业务成功"（先于成功信号判定）
+_BLOCK_RES = (
+    re.compile(r"已领取|已发货|已支付|已提现|已处理|已存在|已关闭"),
+    re.compile(r"重复|请先|前置(?:步骤|条件)"),
+    re.compile(r"不存在|未找到|未支付|未完成|未登录"),
+    re.compile(r"失败|拒绝|限流|无效"),
+    re.compile(r"\b(?:fail|failed|failing)\b", re.IGNORECASE),
+    re.compile(r"\berror\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:invalid|denied|forbidden|conflict|duplicate|already|replayed|idempotent)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\btoo many\b", re.IGNORECASE),
 )
 
-# 业务资源标识（订单号/券码/交易号）——竞态强证据来源
+
+_UNICODE_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def _decode_escapes(text: Any) -> str:
+    """把 JSON 里的 \\uXXXX 转义还原成字符，再做词表判定。
+
+    事故背景：aiohttp / 多数 Java·Python 框架默认 ensure_ascii，中文错误信息
+    以 "\\u8ba2\\u5355\\u4e0d\\u5b58\\u5728" 出现；只做字面匹配会漏掉
+    "订单不存在" 这类关键否定词，从而把业务失败读成业务成功。
+    """
+    body = str(text or "")
+    if "\\u" not in body:
+        return body
+    try:
+        return _UNICODE_ESC_RE.sub(lambda m: chr(int(m.group(1), 16)), body)
+    except Exception:  # noqa: BLE001 - 解码失败按原文处理，不影响判定链
+        return body
+
+
+def _is_blocked(text: Any) -> bool:
+    """正文是否含失败/前置条件/幂等拒绝标记（否定业务成功）。"""
+    body = _decode_escapes(text)
+    if not body:
+        return False
+    return any(rx.search(body) for rx in _BLOCK_RES)
+
+
+def _has_success_signal(text: Any) -> bool:
+    """正文是否含**结构化**业务成功表征（不含裸 'ok' 子串）。"""
+    body = _decode_escapes(text)
+    if not body:
+        return False
+    if _SUCCESS_JSON_RE.search(body):
+        return True
+    if _SUCCESS_STATUS_RE.search(body):
+        return True
+    if _SUCCESS_CODE_RE.search(body):
+        return True
+    if _SUCCESS_ID_RE.search(body):
+        return True
+    return bool(_SUCCESS_ZH_RE.search(body))
+
 _ID_RE = re.compile(
     r"(?:order[_-]?id|order[_-]?no|orderid|trade[_-]?no|coupon[_-]?code|code|id)"
     r"[\"']?\s*[:=]\s*[\"']?([A-Za-z0-9_-]{6,})",
@@ -49,10 +120,13 @@ _ID_RE = re.compile(
 
 
 def default_biz_oracle(status: int, text: str) -> bool:
-    """默认业务 oracle：2xx 且含成功信号、且不含失败信号。
+    """默认业务 oracle：2xx 且**结构化**成功表征，且不含失败/前置条件标记。
 
-    复杂漏洞往往不报错，故判据是"业务成功信号"而非错误特征；
-    无法裁决时返回 False（fail-closed）。
+    判定顺序（negation wins）：
+      1. 非 2xx / 空正文                       → False；
+      2. 含失败、前置条件、幂等拒绝标记        → False（"业务正常的前置校验失败"不是成功）；
+      3. 含结构化成功表征（JSON 键值 / 状态枚举 / 业务标识 / 中文成功短语）→ True；
+      4. 其余（含纯文本 "ok"、"订单" 这类裸子串）→ False（fail-closed）。
     """
     try:
         st = int(status or 0)
@@ -60,10 +134,12 @@ def default_biz_oracle(status: int, text: str) -> bool:
         return False
     if not (200 <= st < 300):
         return False
-    low = (text or "").lower()
-    if any(f in low for f in _FAIL_HINTS):
+    body = str(text or "")
+    if not body.strip():
         return False
-    return any(s in low for s in _SUCCESS_HINTS)
+    if _is_blocked(body):
+        return False
+    return _has_success_signal(body)
 
 
 def extract_biz_identifiers(text: str) -> List[str]:
@@ -82,7 +158,6 @@ class SequenceChainEngine(BaseEngine):
     _MAX_STEPS = 5
 
     # ------------------------------------------------------------------
-    # 通用参数级入口：本引擎不参与（多步/并发是端点级动作）
     # ------------------------------------------------------------------
     async def check(
         self,
@@ -96,7 +171,6 @@ class SequenceChainEngine(BaseEngine):
         return None
 
     # ------------------------------------------------------------------
-    # 1) 并发竞态
     # ------------------------------------------------------------------
     async def detect_race(
         self,
@@ -118,16 +192,13 @@ class SequenceChainEngine(BaseEngine):
 
         method = str(method or "POST").upper()
         if method == "GET" and not opts.get("allow_get"):
-            return None  # GET 默认幂等查询，不做竞态（避免误报）
+            return None
 
         conc = int(concurrency or settings.sequence_race_concurrency or 8)
         conc = max(2, min(conc, 20))
         oracle = oracle or default_biz_oracle
         req = requester or (async_post if method != "GET" else async_get)
 
-        # ---- 串行预检：先串行 2 次判断是否已有基础防重 ----
-        # 有防重的正常系统（幂等键/频控/已领取）在这里即被判"无竞态"并返回，
-        # 完全不进入并发：既不放大流量，也不对正常系统造成任何重复提交。
         pre = await self._preflight(req, url, session, method, data, json_body, oracle, **opts)
         if pre is not True:
             return None
@@ -153,12 +224,12 @@ class SequenceChainEngine(BaseEngine):
             except (TypeError, ValueError):
                 continue
             if st in (0, 429) or st >= 500:
-                continue  # 连接失败/限流/服务端错误不算业务成功
+                continue  # Connection failure, throttling, or server error does not count as business success
             try:
                 if oracle(st, text):
                     successes.append((st, text))
             except Exception as exc:  # noqa: BLE001
-                # 见 docs/records/incidents/2026-09-18-oracle-exception-swallowed.md —— oracle 抛异常**不能静默吞掉**：该响应被跳过 ⇒ 成功数 <2 ⇒ 真竞态被报成"无竞态"（真 bug 伪装成 FN）。仍不计为成功（避免误报），但必须留 warning 痕迹并计数上报。
+                # See docs/records/incidents/2026-09-18-oracle-exception-swallowed.md - Oracle exceptions cannot be silently swallowed: This response is skipped ⇒ Success count <2 ⇒ Real race condition reported as 'no race' (real bug disguised as FN). It is still not counted as successful (to avoid false positives), but a warning trace must be left and counted reported.
                 oracle_errors += 1
                 logger.warning(
                     f"sequence_chain: oracle 判定异常（该响应未计入成功数）: "
@@ -167,13 +238,13 @@ class SequenceChainEngine(BaseEngine):
                 continue
 
         if len(successes) < 2:
-            return None  # 幂等正常（<=1 次成功）→ 不报
+            return None
 
         identifiers: List[str] = []
         for _st, text in successes:
             identifiers.extend(extract_biz_identifiers(text))
         uniq = list(dict.fromkeys(identifiers))
-        strong = len(uniq) >= 2  # 多次成功且产出不同业务标识 = 重复发放/超发
+        strong = len(uniq) >= 2
 
         finding = {
             "url": url,
@@ -191,8 +262,7 @@ class SequenceChainEngine(BaseEngine):
                 f"并发 {conc} 次 → {len(successes)} 次业务成功"
                 f"（状态码 {sorted({s for s, _ in successes})}）"
                 + (f"；业务标识样本: {uniq[:3]}" if uniq else "")
-                # 判定异常必须写进证据：否则"oracle 坏了导致成功数偏少"会以
-                # "看起来干净的证据"呈现，正是"真 bug 伪装成 FN"的温床。
+                # Exception judgment must be written into evidence: Otherwise, 'Oracle is down leading to fewer success counts' would be
                 + (f"；⚠️ {oracle_errors} 个响应因判定异常未能裁决" if oracle_errors else "")
             ),
             "remediation": (
@@ -246,11 +316,10 @@ class SequenceChainEngine(BaseEngine):
             return None
         try:
             if not oracle(f_st, first[1] or ""):
-                return None  # 单次都没成功 -> 端点/参数不对，不并发
+                return None
         except Exception as exc:  # noqa: BLE001
-            # oracle 自身抛异常 = **无法裁决**，不能与"判定为否"混同（否则 oracle 有
-            # bug 时整条竞态链永久不触发，真漏洞被静默漏掉）。此处仍不并发（fail-closed
-            # 防误报），但必须把异常打出来，避免"引擎坏了"被读成"目标没有竞态"。
+            # Oracle's own thrown exception = **undecidable**, cannot be confused with 'judged as no' (otherwise Oracle has
+            # Anti-false reporting), but the exception must be printed to avoid 'engine is broken' being read as 'target has no race'.
             logger.warning(
                 f"sequence_chain: 预检1 oracle 判定异常，放弃并发: "
                 f"{type(exc).__name__}: {exc}"
@@ -273,22 +342,16 @@ class SequenceChainEngine(BaseEngine):
             try:
                 ok = bool(oracle(s_st, second[1] or ""))
             except Exception as exc:  # noqa: BLE001
-                # ⚠️ 关键区分（2026-09-18 修）：oracle 抛异常 ≠「判定为否」。
-                # 原实现把异常当成 ok=False ⇒ 落到下方 `return False` = 断言
-                # 「**存在基础防重、无竞态**」—— 一个确定性结论，而真相是"无法裁决"。
-                # 改为返回 None（不可裁决，fail-closed 不并发），不再伪造结论。
                 logger.warning(
                     f"sequence_chain: 预检2 oracle 判定异常（不可裁决，不并发）: "
                     f"{type(exc).__name__}: {exc}"
                 )
                 return None
         if not ok:
-            # 串行第二次即被拒 -> 存在基础防重，无竞态，零并发
             return False
         return True
 
     # ------------------------------------------------------------------
-    # 2) 多步序列
     # ------------------------------------------------------------------
     async def run_sequence(
         self,
@@ -332,7 +395,7 @@ class SequenceChainEngine(BaseEngine):
 
             last_status, last_text, last_url = resp[0], resp[1] or "", url
 
-            # 变量提取：正则命名组优先 group(1)，否则整匹配
+            # Variable extraction: Regular expression named group is preferred group(1), otherwise whole match
             for var, pattern in (step.get("extract") or {}).items():
                 try:
                     m = re.search(str(pattern), last_text)
@@ -348,6 +411,10 @@ class SequenceChainEngine(BaseEngine):
         except (TypeError, ValueError):
             return None
         if st in (0, 429) or st >= 500:
+            return None
+        # 前置条件/幂等拒绝标记优先于业务成功信号：否则"业务正常的前置校验失败"
+        # （200 + code=403 / 订单不存在）会被判成"序列可达"（历史误报形态）。
+        if _is_blocked(last_text):
             return None
         try:
             if not oracle(st, last_text):
@@ -387,7 +454,150 @@ class SequenceChainEngine(BaseEngine):
         return enrich_finding(finding, method="GET")
 
     # ------------------------------------------------------------------
-    # 工具方法
+    # 序列重放（幂等键失效 ⇒ 重复业务动作）
+    # ------------------------------------------------------------------
+    async def detect_replay(
+        self,
+        url: str,
+        session=None,
+        method: str = "POST",
+        data: Any = None,
+        json_body: Any = None,
+        headers: Any = None,
+        idempotency_key: Optional[str] = None,
+        key_field: str = "idempotency_key",
+        key_header: str = "Idempotency-Key",
+        oracle: Optional[Callable[[int, str], bool]] = None,
+        requester: Optional[Callable[..., Any]] = None,
+        repeat: int = 2,
+        **opts
+    ) -> Optional[Dict]:
+        """同一幂等键重复提交，判定服务端是否**真的**幂等。返回 finding 或 None。
+
+        与 detect_race 的分工：竞态靠并发争抢；重放靠**顺序重复**同一幂等键——
+        幂等实现下第 2 次必须不产生新副作用，否则就是"重复发货/重复提现"。
+
+        证据规则（强证据优先，其余一律 fail-closed）：
+          1. 第 1 次必须被业务判定成功（否则链路不成立）；
+          2. 第 2 次必须同为 2xx 且业务成功，且**不含**失败/前置/幂等拒绝标记
+             （409 conflict / already_shipped / "replayed": true 都不算重放）；
+          3. 第 2 次必须产出**新的业务标识**（新发货单/订单/交易号）——
+             同一标识 = 幂等回放；拿不到标识 = 不可裁决，不报。
+        """
+        if not settings.sequence_chain_enabled:
+            return None
+        if not str(url or "").startswith(("http://", "https://")):
+            return None
+
+        method = str(method or "POST").upper()
+        if method == "GET" and not opts.get("allow_get"):
+            return None
+        oracle = oracle or default_biz_oracle
+        req = requester or (async_post if method != "GET" else async_get)
+        attempts = max(2, min(int(repeat or 2), 4))
+
+        key = str(idempotency_key or ("idem_" + secrets.token_hex(8)))
+        body = json_body
+        if isinstance(body, dict) and key_field and key_field not in body:
+            body = dict(body)
+            body[key_field] = key
+        hdrs: Dict[str, str] = dict(headers or {})
+        if key_header:
+            hdrs.setdefault(key_header, key)
+
+        responses: List[Tuple[int, str]] = []
+        for _ in range(attempts):
+            try:
+                resp = await self._fire(
+                    req, url, session, method, data, body, headers=hdrs, **opts
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"sequence_chain 重放请求失败: {exc}")
+                return None
+            if not isinstance(resp, tuple) or len(resp) < 2:
+                return None
+            try:
+                st = int(resp[0] or 0)
+            except (TypeError, ValueError):
+                return None
+            responses.append((st, str(resp[1] or "")))
+
+        first_st, first_text = responses[0]
+        if first_st in (0, 429) or first_st >= 500:
+            return None
+        if not self._oracle_ok(oracle, first_st, first_text):
+            return None
+
+        last_st, last_text = responses[-1]
+        if last_st in (0, 429) or last_st >= 500:
+            return None
+        if 400 <= last_st < 500:
+            logger.debug(f"sequence_chain 重复提交被拒（HTTP {last_st}）⇒ 幂等生效")
+            return None
+        if _is_blocked(last_text):
+            logger.debug("sequence_chain 重复提交响应含幂等/前置拒绝标记 ⇒ 不判重放")
+            return None
+        if not self._oracle_ok(oracle, last_st, last_text):
+            return None
+
+        first_ids = extract_biz_identifiers(first_text)
+        last_ids = extract_biz_identifiers(last_text)
+        new_ids = [i for i in last_ids if i not in first_ids]
+        if not new_ids:
+            # 同一业务标识 = 幂等回放；没有标识 = 不可裁决 —— 都不构成重放证据
+            logger.debug("sequence_chain 重复提交未产生新业务标识 ⇒ 不判重放")
+            return None
+
+        finding = {
+            "url": url,
+            "type": "sequence_replay",
+            "severity": "High",
+            "title": "序列重放：幂等键失效导致重复业务动作",
+            "description": (
+                f"对 {url} 使用**同一幂等键** {key} 重复提交 {attempts} 次 {method} 请求："
+                f"第 1 次（HTTP {first_st}）与第 {attempts} 次（HTTP {last_st}）均被业务判定"
+                f"成功，并在后续响应中出现新的业务标识 {new_ids[:3]}，说明服务端未按幂等键"
+                f"去重，同一个业务动作被重复执行（典型危害：重复发货/重复提现/重复扣减）。"
+            ),
+            "evidence": (
+                f"同一 Idempotency-Key={key} 重复 {attempts} 次 {method} {url}；"
+                f"状态码 {[st for st, _ in responses]}；"
+                f"首次业务标识 {first_ids[:3] or '∅'} → 后续新增 {new_ids[:3]}"
+                f"（同一动作被重复执行 {len(new_ids)} 次）"
+            ),
+            "remediation": (
+                "以幂等键（Idempotency-Key）+ 业务唯一键做服务端去重：首次请求写入"
+                "（键 → 结果）记录，重复请求直接返回原结果且不产生新副作用；"
+                "数据库层面加唯一约束保证幂等。"
+            ),
+            "recommendation": (
+                "把幂等键与业务唯一键落库并在事务内抢占；重复请求返回 200 + 原结果"
+                "（或 409 conflict），且禁止再次调用发放/扣减逻辑。"
+            ),
+            "parameter": "",
+            "method": method,
+            "confidence": "high",
+            "cvss": 8.1,
+            "replay_idempotency_key": key,
+            "replay_attempts": attempts,
+            "replay_statuses": [st for st, _ in responses],
+            "replay_new_identifiers": new_ids[:5],
+        }
+        return enrich_finding(finding, method=method)
+
+    @staticmethod
+    def _oracle_ok(oracle: Callable[[int, str], bool], status: int, text: str) -> bool:
+        """oracle 裁决；异常一律视为**不可裁决**（fail-closed）并留痕。"""
+        try:
+            return bool(oracle(status, text))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"sequence_chain: oracle 判定异常（按不可裁决处理）: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            return False
+
+    # ------------------------------------------------------------------
     # ------------------------------------------------------------------
     async def _fire(
         self,
@@ -397,14 +607,22 @@ class SequenceChainEngine(BaseEngine):
         method: str,
         data: Any = None,
         json_body: Any = None,
+        headers: Any = None,
         **opts
     ):
-        """统一发请求：屏蔽 GET/写方法在 async_get/async_post 上的签名差异。"""
+        """统一发请求：屏蔽 GET/写方法在 async_get/async_post 上的签名差异。
+
+        headers 用于承载幂等键（Idempotency-Key）；重放探测必须带同一键，
+        否则"两次都被接受"只证明接口开放，不证明幂等失效。
+        """
         timeout = opts.get("timeout", 10)
         if method == "GET":
-            return await req(url, session=session, timeout=timeout, no_retry=True)
+            return await req(
+                url, session=session, headers=headers, timeout=timeout, no_retry=True
+            )
         return await req(
-            url, data=data, json=json_body, session=session, timeout=timeout, no_retry=True
+            url, data=data, json=json_body, session=session, headers=headers,
+            timeout=timeout, no_retry=True
         )
 
     @staticmethod

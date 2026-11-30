@@ -41,16 +41,15 @@ from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 
 # ---------------------------------------------------------------------------
-# 常量
 # ---------------------------------------------------------------------------
 AUDIT_CACHE_FILENAME = "static_audit_cache.json"
 AUDIT_COVERAGE_FILENAME = "static_audit_coverage.json"
 AUDIT_REPORT_FILENAME = "static_audit_report.json"
 AUDIT_SCHEMA_VERSION = 1
 
-DEFAULT_MAX_COST_USD = 20.0          # 预算硬顶（发版前置型默认，防失控）
-DEFAULT_USD_PER_MT = 3.0             # 中档模型每百万 token 估算单价（预算估算用）
-DEFAULT_INCLUDE_PATTERNS = [         # 高价值目录白名单（预算裁减时优先保留）
+DEFAULT_MAX_COST_USD = 20.0
+DEFAULT_USD_PER_MT = 3.0
+DEFAULT_INCLUDE_PATTERNS = [         # High-value directory whitelist (priority retention during budget reduction)
     "admin", "auth", "account", "payment", "checkout", "upload", "cart",
     "api", "login", "signup", "booking", "order",
 ]
@@ -59,9 +58,8 @@ DEFAULT_EXCLUDE_DIRS = {
     "vendor", "test", "tests", "__pycache__", ".next", ".nuxt", "coverage",
     "htmlcov", ".pytest_cache", "thirdparty", ".deepsec",
 }
-_TOKEN_PER_LINE = 1.3                 # 每行代码平均 token 估算
+_TOKEN_PER_LINE = 1.3
 
-# Apache-2.0 聚合合规说明（不新建文件，随审计产物落 notice 字段）
 APACHE2_NOTICE = (
     "Static code audit channel powered by DeepSec "
     "(https://github.com/vercel-labs/deepsec), Copyright 2026 Vercel, Inc. and "
@@ -84,12 +82,11 @@ class StaticAuditConfig:
     usd_per_mt: float = DEFAULT_USD_PER_MT
     deepsec_bin: str = "deepsec"
     cli_timeout: int = 600
-    model_key_env: Optional[str] = None      # 显式指定模型 key 环境变量名（BYOK）
+    model_key_env: Optional[str] = None
     extra_env: Dict[str, str] = field(default_factory=dict)
 
 
 # ---------------------------------------------------------------------------
-# C2：覆盖账本（与 SP3 CoverageLedger 同 row schema，可合并；独立落盘）
 # ---------------------------------------------------------------------------
 class AuditLedger:
     """静态审计通道的机器事实覆盖账本。"""
@@ -173,7 +170,6 @@ class AuditLedger:
 
 
 # ---------------------------------------------------------------------------
-# 运行时探测
 # ---------------------------------------------------------------------------
 _COMMON_MODEL_KEY_ENVS = ("DEEPSEC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY",
                           "DEEPSEEK_API_KEY", "MOONSHOT_API_KEY" , "ARK_API_KEY")
@@ -208,13 +204,12 @@ def detect_runtime(config: Optional[StaticAuditConfig] = None) -> Dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
-# 候选收集（git 感知，无损降本第 2/5 条）
 # ---------------------------------------------------------------------------
 def _blob_hash(path: str) -> str:
     """git blob 语义哈希：小文件的快速近似（内容 sha1 前缀），作为指纹缓存键。"""
     try:
         with open(path, "rb") as f:
-            data = f.read(1 << 20)  # 上限 1MB，避免大二进制拖慢
+            data = f.read(1 << 20)
         return "sha1:" + __import__("hashlib").sha1(data).hexdigest()[:16]
     except OSError:
         return "missing"
@@ -239,13 +234,10 @@ class GitCommandError(RuntimeError):
         self.repo_path = str(repo_path or "")
 
 
-#: 本进程内发生的 git 失败（P2-8）—— 显式留痕，供报告/账本消费。
-#: 用模块级列表而不是全局单例账本：静态审计的账本是局部实例，
-#: 而 git 失败可能发生在 collect_candidates 阶段（账本建立之前）。
+# - Git failures within this process (P2-8) - Explicitly leave a trace for reporting/bookkeeping consumption.
+# - Git failures may occur in the collect_candidates stage (before the ledger is established).
 _GIT_FAILURES = []
 
-#: 本进程内「确实调用过 git」的次数（P2-8）—— 供 git_status 区分
-#: 「跑了且成功」与「压根没问 git」。
 _GIT_ATTEMPTS = [0]
 
 
@@ -260,7 +252,7 @@ def _mark_git_attempted() -> None:
     """
     try:
         _GIT_ATTEMPTS[0] += 1
-    except Exception:  # noqa: BLE001 - 计数失败不得影响审计
+    except Exception:  # noqa: BLE001 - Count failure must not affect the audit
         pass
 
 
@@ -280,7 +272,7 @@ def _note_git_failure(exc, repo_path: str, phase: str = "") -> None:
     }
     try:
         _GIT_FAILURES.append(rec)
-    except Exception:  # noqa: BLE001 - 留痕失败也不能吞掉异常本体
+    except Exception:  # noqa: BLE001 - Trace failure must not swallow the original exception
         pass
     logger.warning("[static_audit] git 失败（%s）: %s", rec["phase"], rec["error"])
 
@@ -301,7 +293,7 @@ def _git_failure_snapshot(since: int) -> List[Dict[str, Any]]:
     """
     try:
         return [dict(r) for r in _GIT_FAILURES[int(since):]]
-    except Exception:  # noqa: BLE001 - 取快照失败按空处理（不得影响审计）
+    except Exception:  # noqa: BLE001 - Snapshot failure must be treated as empty (must not affect the audit)
         return []
 
 def _git_run(repo_path: str, *args: str) -> Optional[str]:
@@ -319,11 +311,9 @@ def _git_run(repo_path: str, *args: str) -> Optional[str]:
             + (p.stderr or "").strip()[:300],
             cmd=["git"] + list(args), returncode=p.returncode,
             stderr=(p.stderr or ""), repo_path=repo_path)
-        # 2026-10-25 P2-8：留痕放在 _git_run **内部** ——
-        # 放在调用方的话，任何新增调用点漏了处理就会再次静默（声明≠接线的老问题）。
         try:
             _note_git_failure(_exc, repo_path, phase="git_run")
-        except Exception:  # noqa: BLE001 - 留痕失败不得掩盖原始失败
+        except Exception:  # noqa: BLE001 - Trace failure must not cover the original failure
             pass
         raise _exc
     return p.stdout
@@ -360,11 +350,10 @@ def collect_candidates(repo_path: str, config: Optional[StaticAuditConfig] = Non
     if changed_only_files is not None:
         names = list(changed_only_files)
     elif cfg.diff_only:
-        # 2026-10-25 P2-8：标记「本轮确实问了 git」—— 供 git_status 区分
-        # 「git 跑了且成功」与「压根没问 git」（两者都不是失败，但也不能混同）。
+        # 'Git ran and succeeded' and 'Never asked Git' (neither is a failure, but they cannot be equated).
         _mark_git_attempted()
         src = set()
-        # 2026-10-25 P2-8：每条 git 查询单独处理失败 —— 失败记事件、不静默。
+        # 2026-10-25 P2-8: Each git query is processed individually for failure —— log as incidents, not silently.
         for _args in (("diff", "--name-only"),
                       ("diff", "--cached", "--name-only"),
                       ("ls-files", "--others", "--exclude-standard")):
@@ -377,23 +366,15 @@ def collect_candidates(repo_path: str, config: Optional[StaticAuditConfig] = Non
                 if frag:
                     src.add(frag)
         if src:
-            # 2026-10-18：git 结果必须先过「该 repo 下真实存在」校验再采用。
-            # 为什么（实测红）：repo_path 常常只是 git **外层仓库**里的一个子目录
-            # （如 pytest tmp 落在仓库内 _runtime_cache/tmp/...，或被审计的子项目目录）。
-            # `git diff --name-only` 没有显式 repo 根时会命中外层仓库，返回的相对路径
-            # （src/...、tests/...）指向**外层**仓库的文件——在 repo_path 下 isfile 全 False。
-            # 原实现只判 src 非空就采用，候选全被过滤成空集，walk fallback 永不触发；
-            # 下游预算估算 tokens=0，永不截断（test_walk_fallback_filters /
-            # test_budget_truncation_drops_low_priority 两条因此红）。
-            # 语义：git 输出对**这个** repo 无效 = git 不可用，回退全量 walk
-            # （与「无 git/无变更」同一 fallback 语义，不放宽任何守卫）。
+            # 2026-10-18: Git results must pass the 'exists in this repo' check before being adopted.
+            # (Same fallback semantics as 'no Git/no changes', do not relax any guards).
             valid = sorted(
                 v for v in src
                 if os.path.isfile(os.path.join(repo_path, v)) and _is_source_file(v)
             )
             names = valid if valid else sorted(_walk_source_files(repo_path, cfg))
         else:
-            names = sorted(_walk_source_files(repo_path, cfg))  # 无 git/无变更 -> 全量
+            names = sorted(_walk_source_files(repo_path, cfg))
     else:
         names = sorted(_walk_source_files(repo_path, cfg))
     out = []
@@ -434,7 +415,6 @@ def _match_include(rel: str, cfg: StaticAuditConfig) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 指纹缓存（无损降本第 3 条）
 # ---------------------------------------------------------------------------
 def _cache_path() -> str:
     return os.path.join(_METRICS_DIR, AUDIT_CACHE_FILENAME)
@@ -463,7 +443,6 @@ def _save_cache(cache: Dict[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 预算估算（无损降本第 4 条）
 # ---------------------------------------------------------------------------
 def _estimate_cost(candidates: List[Dict[str, str]], cfg: StaticAuditConfig) -> Dict[str, Any]:
     tokens = 0
@@ -479,7 +458,7 @@ def _estimate_cost(candidates: List[Dict[str, str]], cfg: StaticAuditConfig) -> 
 
 
 # ---------------------------------------------------------------------------
-# 符号裁剪（无损降本第 6 条；.py 用 ast，失败降级全文件）
+# Symbol pruning (6th cost reduction; use ast for .py, degrade to full file on failure).
 # ---------------------------------------------------------------------------
 def _trim_python_slices(content: str, changed_lines: List[tuple]) -> str:
     """仅保留：与变更行相交的函数/类 + 顶层（缩进 0）非函数代码。
@@ -505,7 +484,7 @@ def _trim_python_slices(content: str, changed_lines: List[tuple]) -> str:
     wanted: set = set()
     for lo, hi in ranges:
         wanted.update(range(lo - 1, hi))
-    # 顶层保留规则：缩进 0 的行保留；但"无关"函数的头（def/class 且不在 wanted）剔除
+    # Top-level retention rule: Lines with indentation 0 are retained; but headers of 'irrelevant' functions (def/class not in wanted) are removed.
     for i, ln in enumerate(lines):
         if i in wanted:
             continue
@@ -513,7 +492,7 @@ def _trim_python_slices(content: str, changed_lines: List[tuple]) -> str:
             continue
         stripped = ln.strip()
         if (stripped.startswith(("def ", "async def ", "class "))):
-            continue  # 无关函数/类头：整体裁剪
+            continue
         wanted.add(i)
     return "\n".join(lines[i] for i in sorted(wanted))
 
@@ -526,11 +505,10 @@ def _trim_symbols(path: str, content: str, changed_lines: List[tuple]) -> str:
             return _trim_python_slices(content, changed_lines)
         except Exception:  # noqa: BLE001
             return content
-    return content  # 非 py 无副作用裁剪，整文件送审
+    return content
 
 
 # ---------------------------------------------------------------------------
-# DeepSec 子进程聚合调用（可 mock；不可用时降级）
 # ---------------------------------------------------------------------------
 def _invoke_deepsec(repo_path: str, candidate_files: List[str], cfg: StaticAuditConfig):
     """subprocess 调用 deepsec CLI。返回 CompletedProcess；调用方负责解析。"""
@@ -565,14 +543,13 @@ def _normalize_finding(raw: Dict[str, Any], rel_path: str) -> Dict[str, Any]:
         "confidence": str(raw.get("confidence") or "medium"),
         "cvss": float(raw.get("cvss") or 0.0),
         "source": "deepsec",
-        "verdict": "likely",  # 静态检出为疑似，需 C3 动态闭环验证升级
+        "verdict": "likely",
         "lifecycle": "new",
         "rule_id": str(raw.get("rule_id") or ""),
     }
 
 
 # ---------------------------------------------------------------------------
-# 主入口
 # ---------------------------------------------------------------------------
 def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
                      out_json: Optional[str] = None, dry_run: bool = False,
@@ -584,13 +561,12 @@ def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
     runtime = detect_runtime(cfg)
     t0 = time.time()
 
-    # 2026-10-25 P2-8：本轮 git 失败的起始索引 —— 只把**本轮新增**的失败算进结果。
-    # _GIT_FAILURES 是进程级列表（长驻进程跨轮累积），全量取会把上一轮的失败
-    # 算到这一轮头上 ⇒ 报告与本轮无关（另一种「失败被降级为噪音」）。
+    # 2026-10-25 P2-8: Starting index of this round's git failures —— only count**newly added**failures in the results.
+    # _GIT_FAILURES is a process-level list (accumulated across rounds in long-running processes), full retrieval will count the failures from the previous round
+    # to this round's head ⇒ report incidents unrelated to this round (another 'failure downgraded to noise').
     _git_fails_before = len(_GIT_FAILURES)
     _git_attempts_before = _GIT_ATTEMPTS[0]
 
-    # 环境事实
     ledger.record("env", "env.node", "ran" if runtime["node_ok"] else "skipped",
                   reason="node<22 或缺失" if not runtime["node_ok"] else runtime["node_version"])
     ledger.record("env", "env.deepsec_cli", "ran" if runtime["deepsec_ok"] else "skipped",
@@ -601,7 +577,6 @@ def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
     candidates = collect_candidates(repo_path, cfg, changed_only_files=changed_only_files)
     est = _estimate_cost(candidates, cfg)
 
-    # 指纹缓存：未变文件跳过
     cached_hits, to_audit = 0, []
     if cfg.fingerprint_cache and not dry_run:
         cache = _load_cache()
@@ -614,7 +589,6 @@ def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
     else:
         to_audit = list(candidates)
 
-    # 预算硬顶：按 include 白名单优先级截断
     truncated: List[str] = []
     if est["over_budget"] and cfg.max_cost_usd > 0:
         scored = sorted(to_audit, key=lambda c: (-_match_include(c["path"], cfg), c["path"]))
@@ -635,7 +609,6 @@ def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
         truncated = dropped
         to_audit = kept
 
-    # 符号裁剪（diff 行切片）与执行
     findings: List[Dict[str, Any]] = []
     usable = runtime["usable"] and not dry_run and bool(to_audit)
     for c in to_audit:
@@ -647,8 +620,7 @@ def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
                     try:
                         with open(c["abs"], "r", encoding="utf-8", errors="replace") as f:
                             content = f.read()
-                        trimmed = _trim_symbols(rel, content, changed_lines)  # noqa: F841 - 赋值用于触发副作用或保留调试线索
-                        # 裁剪产物走 stdin 临时文件场景省略：仅作成本提示，送审仍用整文件
+                        trimmed = _trim_symbols(rel, content, changed_lines)  # noqa: F841 - Assignment used to trigger side effects or retain debugging clues
                     except OSError:
                         pass
                 proc = _invoke_deepsec(repo_path, [rel], cfg)
@@ -667,19 +639,16 @@ def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
                                   "dry_run" if dry_run else "runtime_unavailable")
     for rel in truncated:
         ledger.record_skipped(rel, "deepsec.cli", "budget_truncated")
-    # SP16.3 调用链上下文增强（全量审计完成后统一 enrich，符号索引只建一次）
     if settings.scan_callgraph and findings:
         try:
             from vulnclaw.code.graph import enrich_findings
             for _f in findings:
                 _f["abs_path"] = os.path.join(repo_path, _f.get("file", "").replace("/", os.sep))
-            # SP17.2 二期：scan_callgraph 开启时走跨文件 import 调用图（缺省 use_cross=False 保持同文件语义）
             findings = enrich_findings(findings, [repo_path], use_cross=True)
-        except Exception:  # noqa: BLE001 - 增强失败不阻断审计主流程
+        except Exception:  # noqa: BLE001 - Enhance failure without interrupting the audit main process
             logger.debug("[SP16.3] enrich_findings 失败，跳过调用链增强")
 
 
-    # 缓存写回（含 hash 与命中计数）
     cache_updated = False
     if cfg.fingerprint_cache and not dry_run:
         cache = _load_cache()
@@ -689,16 +658,13 @@ def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
         _save_cache(cache)
         cache_updated = True
 
-    # 2026-10-25 P2-8：git 失败**显式化**到结果与账本。
+    # 2026-10-25 P2-8: Explicitly propagate git failure to results and ledger.
     #
-    # 为什么必须落到 result（而不是只留进程级日志）：
-    #   改动前 git 失败与「git 成功但确实没变更」在结果里**逐字相同**
-    #   （findings_count=0、无任何失败标记）⇒ 调用方无法区分
-    #   「审计没发现问题」与「审计根本没跑起来」。这是 CT-4 家族的核心病灶。
-    #   现在：git_failed / git_failures / git_status 三个字段把这件事写进结果，
-    #   且账本里有一行 status="failed" 的 git 事件 —— 报告与账本两处都能看见。
+    # Why must it fall to result (not just leave process-level logs):
+    # Before the change, git failure and 'git successful but no actual change' are **word-for-word identical** in the results
+    # (findings_count=0, no failure markers) ⇒ Caller cannot distinguish
     git_fails = _git_failure_snapshot(_git_fails_before)
-    # 本轮是否真的调用过 git（与失败无关）—— git_status 三态的判据。
+    # Whether this round actually called git (irrelevant to failure) —— criterion for git_status's three states.
     _git_attempted = _GIT_ATTEMPTS[0] > _git_attempts_before
     if git_fails:
         for rec in git_fails:
@@ -730,20 +696,15 @@ def run_static_audit(repo_path: str, config: Optional[StaticAuditConfig] = None,
         "budget": {**est, "truncated_files": truncated},
         "findings": findings,
         "findings_count": len(findings),
-        # ---- 2026-10-25 P2-8：git 失败的显式传播 ----
-        # 三个字段各司其职，缺一个就留一个「失败被当成空」的缺口：
-        #   git_failed   —— 布尔判定：调用方**一眼**能分「失败」与「无问题」；
-        #   git_failures —— 结构化明细（returncode + stderr + phase）；
-        #   git_status   —— 三态字符串（ok / failed / not_attempted），
-        #                   用于「git 压根没跑」与「git 跑了但失败」也分得开。
+        # ---- 2026-10-25 P2-8: Explicit propagation of git failure ----
+        # Each of the three fields has its own role, and a gap of 'failure treated as empty' is left if one is missing:
+        # git_failed —— Boolean judgment: Caller can **immediately** tell 'failure' from 'no issue'
+        # Differentiates between 'git never ran' and 'git ran but failed'.
         "git_failed": bool(git_fails),
         "git_failures": git_fails,
-        # git_status 三态：
-        #   failed        —— git 跑了，但失败了（**必须与「无问题」分开**）；
-        #   ok            —— git 跑了且成功（无论有没有变更）；
-        #   not_attempted —— 本轮压根没调 git（diff_only=False 或调用方直接给了
-        #                   changed_only_files）⇒ 「没问 git」与「问了 git 且失败」
-        #                   也分得开（否则又是一种静默降级）。
+        # failed —— git ran but failed (must be separated from 'no issue');
+        # changed_only_files) ⇒ 'not checked git' and 'checked git but failed'
+        # Separates clearly (otherwise it would be another silent degradation).
         "git_status": (
             "failed" if git_fails
             else ("ok" if _git_attempted else "not_attempted")
@@ -808,6 +769,6 @@ __all__ = [
     "collect_candidates", "detect_runtime", "_trim_python_slices",
     "AUDIT_CACHE_FILENAME", "AUDIT_COVERAGE_FILENAME", "APACHE2_NOTICE",
     "DEFAULT_MAX_COST_USD",
-    # ---- 2026-10-25 P2-8：git 失败的显式传播 ----
+    # ---- 2026-10-25 P2-8: Explicit propagation of git failures ----
     "GitCommandError", "git_failures",
 ]

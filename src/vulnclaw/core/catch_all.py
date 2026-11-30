@@ -38,8 +38,6 @@ _BASELINES: Dict[str, Dict[str, Any]] = {}
 _TTL_S = 600.0
 _HTML_HINTS = ("text/html", "application/xhtml")
 
-# 被 catch-all 抑制的记录（供报告"待复核台账"汇总 —— 抑制不能是静默的；
-# 复核 AI 需要知道"哪些路径因为被判兜底页而没产出"，才能判断是否误抑制）。
 _SUPPRESSED: Dict[str, List[str]] = {}
 
 
@@ -78,7 +76,7 @@ def _html_like(headers: Any) -> bool:
                     break
         return any(h in ct for h in _HTML_HINTS)
     except Exception:  # noqa: BLE001
-        return True  # 判不出就当 HTML（严格模式），由调用方决定是否用
+        return True
 
 
 async def get_baseline(base_url: str, session=None, ttl_s: float = _TTL_S) -> Optional[Dict[str, Any]]:
@@ -98,7 +96,7 @@ async def get_baseline(base_url: str, session=None, ttl_s: float = _TTL_S) -> Op
         if isinstance(resp, tuple) and len(resp) >= 2:
             status, text = resp[0], resp[1] or ""
             headers = resp[2] if len(resp) > 2 else {}
-        else:  # pragma: no cover - 兼容非元组返回
+        else:  # pragma: no cover - Compatibility with non-tuple returns
             status, text, headers = resp.status, await resp.text(), resp.headers
         body = str(text or "").encode("utf-8", "replace")
         base = {
@@ -116,7 +114,7 @@ async def get_baseline(base_url: str, session=None, ttl_s: float = _TTL_S) -> Op
             key, base["status"], base["len"], base["sha256"][:12], base["html"],
         )
         return base
-    except Exception:  # noqa: BLE001 - fail-open：取不到基线就不做判定
+    except Exception:  # noqa: BLE001 - Fail-open: Do not make determination if baseline is not accessible
         return None
 
 
@@ -150,9 +148,6 @@ async def is_catch_all(base_url: str, status: Any = None, body: Any = None,
     任何异常返回 False（fail-open，绝不误杀）。
     """
     try:
-        # 保险：**站点根路径**永不判为兜底页。SPA 的兜底页往往就是首页本体（实测该目标
-        # 首页与"不存在路径"响应同为 ~3497B / 同一份 HTML），若对 `/` 也判 catch-all，
-        # 会把根 URL 上的正常检测一起压掉。本判定只服务"猜测路径是否真存在"这一种问法。
         try:
             _p = (urlparse(base_url).path or "/").strip() or "/"
             if _p == "/":
@@ -184,21 +179,13 @@ def invalidate(base_url: str = "") -> None:
 
 
 # ============================================================
-# 内容指纹 / 同内容端点折叠（2026-09-22）
 # ------------------------------------------------------------
-# 实测动机（用户质疑"为什么每次扫描这么多数据 + nuclei 是否重复检测"）：
-#   该目标对任意路径返回**同一份 SPA 骨架**（catch-all 基线即实证：`/oauth/authorize`
-#   与 `/zzz-not-exist-99431` 响应逐字节一致）。而爬虫/端点池只做 **URL 级**去重
-#   （`crawl_key`/`endpoint_key`），**没有内容级**去重 ⇒ 同一份内容的不同 URL 各自
-#   生成参数级任务、各自被 85 个引擎检测、各自进 nuclei 目标清单（11 目标 × 13786
-#   模板匹配 = 对同一内容重复跑 11 遍，每轮 240s 超时恒 0）。
+# Template matching = runs the same content 11 times, each round 240s timeout constant 0).
 #
-# **保守红线**：同内容 ≠ 同攻击面（登录态下 `/a` 与 `/b` 可能共用 HTML 骨架但 IDOR/
-#   越权面完全不同）⇒ 折叠只用于"把非代表端点**降级**到与 body 无关的检查"，代表端点
-#   仍跑全量；且取不到指纹（非 HTML/超时/非 200）的 URL 一律**不参与折叠**（fail-open）。
+# Still run in full; and URLs that cannot be fingerprinted (non-HTML, timeout, non-200) are always **not involved in collapsing** (fail-open).
 # ============================================================
 
-_FP_MIN_BODY = 64        # 太短的 body 不作为折叠依据（避免空页/重定向体误折叠）
+_FP_MIN_BODY = 64
 
 
 async def fingerprint_urls(urls, session=None, limit: int = 64, concurrency: int = 4,
@@ -223,7 +210,7 @@ async def fingerprint_urls(urls, session=None, limit: int = 64, concurrency: int
                 if isinstance(resp, tuple) and len(resp) >= 2:
                     status, text = resp[0], resp[1] or ""
                     headers = resp[2] if len(resp) > 2 else {}
-                else:  # pragma: no cover - 兼容非元组返回
+                else:  # pragma: no cover - Compatibility with non-tuple returns
                     status, text, headers = resp.status, await resp.text(), resp.headers
                 if int(status or 0) != 200 or not _html_like(headers):
                     return
@@ -231,7 +218,7 @@ async def fingerprint_urls(urls, session=None, limit: int = 64, concurrency: int
                 if len(body) < _FP_MIN_BODY:
                     return
                 out[u] = hashlib.sha256(body).hexdigest()
-            except Exception:  # noqa: BLE001 - fail-open：取不到指纹就不参与折叠
+            except Exception:  # noqa: BLE001 - Fail-open: Do not participate in folding if fingerprint is not accessible
                 return
 
     await asyncio.gather(*[_one(u) for u in todo], return_exceptions=True)

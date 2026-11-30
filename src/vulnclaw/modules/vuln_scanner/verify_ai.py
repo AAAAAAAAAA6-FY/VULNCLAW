@@ -23,7 +23,6 @@ from typing import Dict, List, Optional
 
 
 # ============================================================
-# AI 验证限流器（统一走 ai.v100.rate_limiter.AdaptiveRateLimiter，懒加载避免循环导入）
 # ============================================================
 class VulnAIRateLimiter:
     def __init__(self, max_calls_per_second: float = 0.33):
@@ -39,13 +38,11 @@ class VulnAIRateLimiter:
         async with self._init_lock:
             if self._impl is not None:
                 return
-            # ★ 懒加载：避免 modules/vuln_scanner.verify_ai 早期 import 造成循环 ★
-            from vulnclaw.ai.v100.rate_limiter import AdaptiveRateLimiter
+            from vulnclaw.ai.orchestration.rate_limiter import AdaptiveRateLimiter
             self._impl = AdaptiveRateLimiter(max(1, int(self.rate * 2) or 1))
 
     async def acquire(self):
         await self._ensure_impl()
-        # 按原语义：极低频率 ≈ 每秒 0.33 次。若自适应 impl 速率过高，这里手动额外 sleep 兜底
         await self._impl.acquire()
         if self.rate and self.rate < 1.0:
             extra_sleep = (1.0 / self.rate) - 0.5
@@ -57,7 +54,6 @@ _vuln_limiter = VulnAIRateLimiter(max_calls_per_second=0.33)
 
 
 # ============================================================
-# AI 验证状态管理
 # ============================================================
 _AI_VERIFY_FAILED = False
 _VULN_LLM_FAIL_COUNT = 0
@@ -66,7 +62,6 @@ _vuln_llm_client = None
 _last_fail_time = 0
 _RECOVERY_SECONDS = 120
 
-# 重试队列（修复：增加尝试次数计数器）
 _pending_retry_verifications: List[Dict] = []
 _pending_retry_lock = asyncio.Lock()
 _RETRY_EXPIRE_SECONDS = settings.verify_retry_expire_s
@@ -96,7 +91,7 @@ def safe_extract_json(text: str) -> Optional[Dict]:
         return None
     try:
         return json.loads(text)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         audit_suppressed()
     cleaned = re.sub(r'```json\s*|\s*```', '', text)
     cleaned = re.sub(r'```\s*|\s*```', '', cleaned)
@@ -104,13 +99,13 @@ def safe_extract_json(text: str) -> Optional[Dict]:
     if match:
         try:
             return json.loads(match.group(1))
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             audit_suppressed()
     match = re.search(r'(\[.*\])', cleaned, re.DOTALL)
     if match:
         try:
             return json.loads(match.group(1))
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             audit_suppressed()
     return None
 
@@ -133,7 +128,6 @@ def normalize_response(text: str) -> str:
 
 
 # ============================================================
-# 规则降级验证
 # ============================================================
 def _rule_based_verify(request: str, response: str) -> Dict:
     if not response:
@@ -181,7 +175,6 @@ def _rule_based_verify(request: str, response: str) -> Dict:
 
 
 # ============================================================
-# 清理过期重试项
 # ============================================================
 async def _clean_expired_retries():
     """清理过期重试项。
@@ -196,7 +189,6 @@ async def _clean_expired_retries():
     valid_items = []
     for item in _pending_retry_verifications:
         if now - item.get('timestamp', 0) < _RETRY_EXPIRE_SECONDS:
-            # 检查尝试次数
             if item.get('attempts', 0) < _MAX_RETRY_ATTEMPTS:
                 valid_items.append(item)
             else:
@@ -233,7 +225,6 @@ async def verify_with_ai(request: str, response: str) -> Dict:
             rule_result['evidence'] = f"{rule_result['evidence']} (AI 熔断中，剩余冷切 {remaining}s)"
             async with _pending_retry_lock:
                 await _clean_expired_retries()
-                # 查找是否有已存在的相同任务
                 exists = False
                 for item in _pending_retry_verifications:
                     if item.get('request') == request and item.get('response') == response:
@@ -257,12 +248,11 @@ async def verify_with_ai(request: str, response: str) -> Dict:
         rule_result['evidence'] = f"{rule_result['evidence']} (未配置 AI 模型，使用规则降级)"
         return rule_result
 
-    # 见 docs/records/incidents/2026-09-27-ai-verify-truncation.md —— 截断上限改为可配置：原硬编码 1500 字符，而 SPA 页面可达 24 万字符 ⇒ AI 只看到约千分之一的片段，"看不出来"多源于此。
+    # See docs/records/incidents/2026-09-27-ai-verify-truncation.md —— Changed truncation limit to configurable: originally hard-coded 1500 characters, while SPA pages can reach 240,000 characters ⇒ AI...
     compressed = limit_response_size(
         response, int(settings.ai_verify_response_chars or 4000))
 
-    # T12: 收口到注册表（verify_ai.single / .system），逐字保留、只换引用；
-    # 注册表不可用 → 回退内嵌原文（同口径渲染）→ 行为零变化。
+    # T12: Converge to the registry (verify_ai.single / .system), retain word by word, only replace references;
     from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
     prompt = _rof(
@@ -310,7 +300,7 @@ async def verify_with_ai(request: str, response: str) -> Dict:
                 rule_result = _rule_based_verify(request, response)
                 rule_result['evidence'] = f"{rule_result['evidence']} (AI 返回格式异常，使用规则兜底)"
                 return rule_result
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"⚠️ 模型 {model} 验证失败: {e}")
             last_error = e
             _VULN_LLM_FAIL_COUNT += 1
@@ -357,7 +347,6 @@ async def batch_verify_with_ai(suspects: List[Dict]) -> List[Dict]:
 
     client = get_vuln_llm_client()
     if client is None:
-        # 纯引擎模式：逐条用规则降级，不打 AI
         for s in suspects:
             rule_result = _rule_based_verify(s.get('request', ''), s.get('response', ''))
             rule_result['evidence'] = f"{rule_result['evidence']} (未配置 AI 模型，使用规则降级)"
@@ -412,7 +401,7 @@ async def batch_verify_with_ai(suspects: List[Dict]) -> List[Dict]:
             resp = limit_response_size(s.get('response', ''), int(settings.ai_verify_batch_response_chars or 1500))
             parts.append(f"## 样本{idx + 1}\n请求: {req}\n响应片段: {resp}\n")
 
-        # T12: 收口到注册表（verify_ai.batch / .system），逐字保留、只换引用。
+        # T12: Converge to the registry (verify_ai.batch / .system), retain word by word, only replace references.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -476,7 +465,7 @@ async def batch_verify_with_ai(suspects: List[Dict]) -> List[Dict]:
                     continue
                 else:
                     raise ValueError("AI 返回不是有效的 JSON 数组")
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"批量验证失败: {e}")
             for s in batch:
                 attempts = s.get('_attempts', 0)
@@ -491,7 +480,7 @@ async def batch_verify_with_ai(suspects: List[Dict]) -> List[Dict]:
                     try:
                         result = await verify_with_ai(s.get('request', ''), s.get('response', ''))
                         s['ai_result'] = result
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                         s['ai_result'] = {"vuln_type": "可疑", "confidence": "低", "evidence": "批量验证降级"}
             results.extend(batch)
 
@@ -515,7 +504,7 @@ async def verify_nuclei_with_ai_async(
     if evidence is None:
         try:
             evidence = bool(settings.nuclei_ai_evidence)
-        except Exception:  # noqa: BLE001 - settings 不可用时默认开启
+        except Exception:  # noqa: BLE001 - Default to enabled when settings are unavailable
             evidence = True
 
     global _AI_VERIFY_FAILED, _last_fail_time
@@ -545,7 +534,6 @@ async def verify_nuclei_with_ai_async(
             matched_raw = (item.get('matched') or item.get('url') or '')
             desc = (item.get('info') or '')
             if evidence:
-                # C 方案证据增强：附上匹配原文与描述（裁剪），对齐 A 方案证据型裁决
                 findings_str.append(f"""
 【发现 {idx + 1}】
 - 模板: {item.get('template', '未知')}
@@ -562,7 +550,7 @@ async def verify_nuclei_with_ai_async(
 - 匹配位置: {item.get('matched', '')}
 """)
 
-        # T12: 收口到注册表（verify_ai.nuclei / .system），逐字保留、只换引用。
+        # T12: Close to registry (verify_ai.nuclei / .system), retain characters, only change references
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -651,7 +639,7 @@ async def verify_nuclei_with_ai_async(
                     item['ai_reason'] = 'AI 分析未返回有效结果'
                 verified_results.extend(batch)
 
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"Nuclei AI 验证失败: {e}")
             for item in batch:
                 item['ai_verdict'] = '待复核（验证异常）'
@@ -663,7 +651,6 @@ async def verify_nuclei_with_ai_async(
 
 
 # ============================================================
-# 其他辅助函数
 # ============================================================
 async def is_waf_block(resp_text: str) -> bool:
     keywords = ['blocked', 'security', 'waf', 'access denied', 'forbidden',
@@ -712,7 +699,7 @@ async def extract_params_from_html(html: str, base_url: str) -> Dict[str, List]:
                     if keys:
                         result['json_keys'].append({"url": path, "params": keys})
         return result
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.debug(f"HTML 参数提取失败: {e}")
         return result
 
@@ -751,7 +738,7 @@ async def test_post_json(url: str, json_params: List[str], session, compliant: b
                             'diff_ratio': 0.5
                         })
                         break
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug(f"POST JSON 测试失败 {param}: {e}")
     return vulns
 

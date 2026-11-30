@@ -17,7 +17,6 @@ import shutil
 import zipfile
 from urllib.parse import urlparse
 
-# report_data 中可能携带的"已生成报告文件"候选键（任一命中且文件存在即归档）
 _REPORT_FILE_KEYS = {
     "html": ("html_file", "report_html", "html_path"),
     "csv": ("csv_file", "report_csv", "csv_path"),
@@ -80,18 +79,15 @@ def build_scan_archive(scan_id, report_data, out_dir):
     """
     archive_dir = os.path.join(os.fspath(out_dir), str(scan_id))
     os.makedirs(archive_dir, exist_ok=True)
-    # 1. 报告 JSON：始终从 report_data 写入
     with open(os.path.join(archive_dir, "report.json"), "w", encoding="utf-8") as fh:
         json.dump(report_data, fh, ensure_ascii=False, indent=2, default=str)
-    # 2. HTML / CSV：存在才复制，缺失跳过
     for fmt, out_name in _REPORT_OUT_NAMES.items():
         src = _pick_existing_file(report_data, fmt)
         if src:
             try:
                 shutil.copy2(src, os.path.join(archive_dir, out_name))
             except OSError:
-                pass  # 单文件复制失败不影响归档整体
-    # 3. ARCHIVE.md 清单
+                pass  # Non-JSON string ⇒ No record to export
     _write_archive_md(scan_id, report_data, archive_dir)
     return os.path.abspath(archive_dir)
 

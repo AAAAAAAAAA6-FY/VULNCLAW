@@ -23,7 +23,7 @@ import struct
 import sys
 import time
 
-try:  # Windows 控制台按键检测
+try:
     import msvcrt
 
     def _kbhit() -> bool:
@@ -58,7 +58,6 @@ class WsClient:
         self._w, self._h = shutil.get_terminal_size((80, 24))
 
     # ----------------------------------------------------------
-    # 连接与握手
     # ----------------------------------------------------------
     def connect(self) -> None:
         self.sock = socket.create_connection((self.host, self.port), timeout=5)
@@ -82,7 +81,6 @@ class WsClient:
             raise RuntimeError(f"WS 握手失败: {first_line}")
 
     # ----------------------------------------------------------
-    # 帧解析（RFC6455）
     # ----------------------------------------------------------
     def _try_parse(self):
         buf = self.buf
@@ -135,7 +133,6 @@ class WsClient:
             pass
 
     # ----------------------------------------------------------
-    # 事件处理
     # ----------------------------------------------------------
     def _on_text(self, payload: bytes) -> None:
         try:
@@ -168,7 +165,6 @@ class WsClient:
         return f" {ts}  {etype:<16} {s}"
 
     def _pet(self) -> str:
-        # 桌宠决策：官方不做任何设计，仅渲染无角色纯色占位块
         block = "\u2588" * max(8, min(self._w - 30, 24))
         return f" {block}  [chenge companion · skin placeholder]"
 
@@ -193,7 +189,6 @@ class WsClient:
             self._stop = True
 
     # ----------------------------------------------------------
-    # 主循环
     # ----------------------------------------------------------
     def run(self) -> None:
         self.connect()

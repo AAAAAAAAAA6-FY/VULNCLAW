@@ -1,14 +1,16 @@
 # rules/mobile_weak_auth.yaml
-# 移动端 API 弱认证规则库（v105）
+# 移动端 API 弱认证规则库（v106：差分判定）
 #
 # 由 engines/mobile_engines.py 的 MobileAPIEngine 加载。
-# 结构：mobile_weak_auth -> section -> [{id, name, severity, description, ...}]
-# 新增 / 调整规则只需编辑本文件，无需改动引擎代码。
+# 结构：mobile_weak_auth -> section -> [{id, name, severity, description, remediation}]
+# 引擎按 (section, id) 取规则；finding.rule_id 直接写这里的 id，报告/去重可反查。
+#
+# 每条规则必须齐备：id / name / severity / description / remediation
 #
 # sections:
-#   weak_auth          弱认证
-#   cleartext          明文传输
-#   broken_object_auth 越权（对象级授权）
+#   weak_auth          弱认证（URL 令牌 / 匿名可达 / JWT 未签名 / UA 依赖）
+#   cleartext          明文传输（http 明文 API / https 缺 HSTS）
+#   broken_object_auth 越权（对象级授权，差分判定）
 
 mobile_weak_auth:
   weak_auth:
@@ -16,8 +18,12 @@ mobile_weak_auth:
       name: "API 匿名可达"
       severity: high
       description: >-
-        移动端 API 端点无需任何认证即可访问并返回 JSON 业务数据，
-        攻击者可未授权枚举/调用业务接口。
+        移动端 API 端点无需任何认证即可访问并返回**业务 JSON**（长度过阈值且
+        含 id/email/price 等业务字段）。空壳 JSON（{} / {"ok":true}）与 401/404
+        错误页不在此列——那是历史误报来源。
+      remediation: >-
+        对移动端 API 统一接入认证网关，匿名请求一律 401；公开接口显式白名单并
+        裁剪响应字段。
       indicators:
         - "application/json"
         - "HTTP 200"
@@ -28,14 +34,46 @@ mobile_weak_auth:
       description: >-
         API 依赖 X-API-Key / client_secret / apikey 等弱令牌，未采用
         OAuth2 / JWT / mTLS 等标准认证机制，令牌易被泄露与伪造。
+      remediation: >-
+        迁移到短期令牌（OAuth2 + 刷新令牌）或 mTLS；弱令牌全部轮换并加作用域限制。
+
+    - id: token_in_url
+      name: "认证令牌出现在 URL"
+      severity: medium
+      description: >-
+        api_key / token / access_token / session 等凭据放在 URL query。凭据会
+        进入服务端访问日志、Referer 头、代理与 CDN 缓存，等同明文扩散。
+      remediation: >-
+        令牌改放 Authorization 头；服务端拒绝从 query 读取凭据；历史链接与
+        已泄露令牌全部轮换。
+
+    - id: jwt_alg_none
+      name: "JWT 未签名（alg=none）"
+      severity: high
+      description: >-
+        响应中的 JWT 头部声明 alg=none，或签名段为空。服务端若按令牌自带算法
+        验签，攻击者可自行伪造任意载荷（含 role=admin）通过认证。
+      remediation: >-
+        服务端固定允许的签名算法白名单（RS256/ES256），显式拒绝 alg=none 与
+        空签名段；升级 JWT 库并禁用动态算法协商。
+
+    - id: mobile_ua_auth_bypass
+      name: "认证依赖 User-Agent"
+      severity: medium
+      description: >-
+        同一接口在移动端 UA 下返回 401、在桌面 UA 下返回 2xx：服务端把
+        User-Agent 当成认证/授权依据，改一个请求头即可绕过访问控制。
+      remediation: >-
+        禁止以 User-Agent 作为认证/授权依据；鉴权只认会话、令牌与对象归属校验。
 
   cleartext:
     - id: http_transport
       name: "移动端明文传输"
       severity: high
       description: >-
-        API 使用 http 明文协议。若移动端未禁用 iOS ATS /
-        Android usesCleartextTraffic，应用流量可被中间人窃听、篡改。
+        API 端点是真实 http:// 且响应为业务 JSON，说明明文承载业务数据。若移动端
+        未禁用 iOS ATS / Android usesCleartextTraffic，流量可被中间人窃听、篡改。
+        仅凭 scheme=http 不判（跳转页/静态首页不算），必须是真实业务 API。
       remediation: >-
         服务端全站升级 HTTPS 并返回 301/308 重定向；客户端开启
         NSAllowsArbitraryLoads=false / usesCleartextTraffic=false。
@@ -44,8 +82,8 @@ mobile_weak_auth:
       name: "移动端 API 缺少 HSTS"
       severity: low
       description: >-
-        HTTPS API 响应未携带 Strict-Transport-Security 头，客户端
-        无法被强制仅使用 HTTPS，存在降级中间人风险。
+        HTTPS API 响应未携带 Strict-Transport-Security 头，客户端无法被强制仅
+        使用 HTTPS，存在降级中间人风险。单列为 Low，不升级为"明文传输"。
       remediation: "响应头添加 Strict-Transport-Security: max-age=31536000; includeSubDomains"
 
   broken_object_auth:
@@ -53,11 +91,25 @@ mobile_weak_auth:
       name: "对象级越权"
       severity: high
       description: >-
-        相邻对象 ID 返回相同资源内容，说明服务端未校验当前用户与
-        资源归属关系，存在 BOLA / IDOR 对象级越权。
+        差分证明的对象级越权（BOLA/IDOR）：(a) 两个不同对象 ID 都返回 2xx；
+        (b) 两个响应体的归属/标识字段（owner_id / user_id / email / tenant_id 等）
+        取值不同；(c) 响应体不是空壳/模板（长度过阈值且含业务字段）。三条同时
+        成立 => 两个不同实体都被读到，判定越权；归属字段差异 => Critical，
+        仅 id 差异 => High。
       id_pattern: >-
         (users?|accounts?|orders?|items?|profiles?|posts?|messages?|
         files?|devices?|tickets?)/(\d{1,10}|uuid)
       remediation: >-
-        服务端基于会话校验对象归属（当前用户 ID 与资源 owner_id 比对），
-        拒绝越权访问；统一使用 UUID 并禁止枚举型自增 ID。
+        服务端基于会话校验对象归属（当前用户 ID 与资源 owner_id 比对），拒绝
+        越权访问；统一使用 UUID 并禁止枚举型自增 ID。
+
+    - id: object_id_enumerable
+      type: "mobile_object_id_enumerable"
+      name: "对象 ID 可枚举"
+      severity: info
+      description: >-
+        多个对象 ID 都返回 2xx 且响应体同形（归属字段无差异）：只证明 ID 可枚举 /
+        路由忽略 ID，**不能**证明越权。按 Info 记录，由人工确认响应是否含他人数据。
+      remediation: >-
+        改用不可枚举 UUID 并加访问频控；确认同形响应不含他人数据。
+

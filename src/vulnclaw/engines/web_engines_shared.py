@@ -13,8 +13,6 @@
 
 
 
-# P1-15b：同参数被 WAF 阻断（403/406）达到该次数且绕过未成功 → 停止后续 payload。
-# 只留一次"换 payload 再试"的余地（防单个 payload 被特定规则拦就误停）。
 _WAF_BLOCK_BAIL = 2
 
 

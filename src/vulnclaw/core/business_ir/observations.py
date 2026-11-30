@@ -22,8 +22,8 @@ from urllib.parse import parse_qsl, urlparse
 
 __all__ = ["collect_observations", "MAX_ENDPOINTS"]
 
-MAX_ENDPOINTS = 300          # 端点上限（IR 不追求全量，追求可建模）
-_SAMPLE_MAX = 400            # 响应样本截断
+MAX_ENDPOINTS = 300
+_SAMPLE_MAX = 400
 
 
 def _base_of(brief: Dict[str, Any], target: str = "") -> str:
@@ -107,11 +107,11 @@ def collect_observations(brief: Optional[Dict[str, Any]] = None,
                               "response_sample": (sample or "")[:_SAMPLE_MAX]}
         else:
             names = {p["name"] for p in cur["params"]}
-            for p in params:                      # 合并参数（不同来源可能各带一部分）
+            for p in params:
                 if p["name"] not in names:
                     cur["params"].append(p)
                     names.add(p["name"])
-                else:                             # 同名参数：合并观测样本（值域推断的原料）
+                else:
                     tgt = next(x for x in cur["params"] if x["name"] == p["name"])
                     bucket = tgt.setdefault("samples", [])
                     for s in (p.get("samples") or []):

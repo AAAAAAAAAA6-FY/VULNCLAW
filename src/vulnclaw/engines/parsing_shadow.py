@@ -36,17 +36,14 @@ from vulnclaw.engines.base import BaseEngine
 __all__ = ['ParsingShadowEngine']
 
 
-# 鉴权/状态类参数关键字（命中即视为"具鉴权语义"）
 _AUTH_KEYWORDS = (
     "admin", "isadmin", "is_admin", "role", "privilege", "super", "permission",
     "level", "verified", "active", "approved", "status", "type", "access",
     "visible", "owner", "auth", "grant", "flag",
 )
 
-# 布尔形态取值
 _BOOL_VALUE_RE = re.compile(r'^(true|false|0|1|yes|no)$', re.IGNORECASE)
 
-# 错误/拒绝页常见关键词
 _ERROR_WORDS = (
     "forbidden", "access denied", "not found", "unauthorized", "blocked",
     "invalid request", "error 403", "error 404", "access denied by policy",
@@ -68,7 +65,6 @@ class ParsingShadowEngine(BaseEngine):
     REQUESTS_PER_URL_MAX: int = 5
 
     # ------------------------------------------------------------
-    # 公共接口
     # ------------------------------------------------------------
     async def check(
         self,
@@ -87,7 +83,7 @@ class ParsingShadowEngine(BaseEngine):
             return await self._check_auth_semantic(url, param, parsed_query, session)
         except asyncio.CancelledError:
             raise
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.debug(f"[parsing_shadow] check 异常: {e}")
             return None
 
@@ -101,12 +97,11 @@ class ParsingShadowEngine(BaseEngine):
                     findings.append(each)
         except asyncio.CancelledError:
             raise
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.debug(f"[parsing_shadow] scan 异常: {e}")
         return findings
 
     # ------------------------------------------------------------
-    # A. 鉴权参数语义分歧
     # ------------------------------------------------------------
     def _is_auth_param(self, param: str, parsed_query: str) -> bool:
         pname = (param or "").strip().lower()
@@ -120,7 +115,7 @@ class ParsingShadowEngine(BaseEngine):
             qs = parse_qs(query or "")
             vals = qs.get(param)
             return vals[0] if vals else ""
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             return ""
 
     async def _check_auth_semantic(self, url, param, parsed_query, session) -> Optional[Dict]:
@@ -128,30 +123,26 @@ class ParsingShadowEngine(BaseEngine):
 
         try:
             other = parse_qs(parsed_query or "")
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             other = {}
         other_pairs = [(k, v) for k, v in self._flatten(other) if k != param]
 
-        # 1. 正向基线：param=true -> 期待 2xx 业务页
         pos = await self._fetch(base_path, [(param, "true")] + other_pairs, session)
         if not pos or not (200 <= pos[0] < 400):
             return None
-        # 2. 显式否定值：param=false -> 期待 4xx 拒绝
         neg = await self._fetch(base_path, [(param, "false")] + other_pairs, session)
         if not neg:
             return None
         if not (neg[0] and neg[0] >= 400):
-            # 目标不区分真假值（全部 2xx/一致）-> 不报
             return None
 
         await asyncio.sleep(self.PAUSE)
 
-        # 3. 分歧变体：同名多值 / 大小写 / 类型
         variants = [
-            [(param, "true"), (param, "false")],   # 肯定在前、尾部否定被忽略
-            [(param, "false"), (param, "true")],   # 否定在前
-            [(param, "TRUE")],                     # 大小写
-            [(param, "0")],                        # 类型强转（数字 0）
+            [(param, "true"), (param, "false")],
+            [(param, "false"), (param, "true")],
+            [(param, "TRUE")],
+            [(param, "0")],
         ][: self.MAX_PARAM_VARIANTS]
 
         for pairs in variants:
@@ -169,7 +160,6 @@ class ParsingShadowEngine(BaseEngine):
         pos_status = pos[0]
         neg_status, neg_text = neg[0], neg[1]
 
-        # 变体与正向均须为可访问业务响应，否定须为拒绝
         if not (200 <= vstatus < 400):
             return False
         if not (200 <= pos_status < 400):
@@ -182,13 +172,12 @@ class ParsingShadowEngine(BaseEngine):
         try:
             diff_neg, _ = self.has_response_diff(neg, (vstatus, vtext, {}), threshold=0.20)
             diff_pos, _ = self.has_response_diff(pos, (vstatus, vtext, {}), threshold=0.25)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.debug("[parsing_shadow] 差异计算异常（suppressed）")
             diff_neg = diff_pos = False
 
         len_neg = abs(len(vtext) - len(neg_text or "")) / max(1, len(neg_text or " "))
 
-        # 与"显式否定"明显不同（状态 + 内容/长度），且与"显式肯定"一致
         differs_neg = diff_neg or len_neg > self.LENGTH_DIFF_THRESHOLD
         consistent_pos = vstatus == pos_status and not diff_pos
         return differs_neg and consistent_pos
@@ -224,7 +213,6 @@ class ParsingShadowEngine(BaseEngine):
         }
 
     # ------------------------------------------------------------
-    # B. 路径解析分歧
     # ------------------------------------------------------------
     async def _check_path_normalization(self, target, session) -> Optional[Dict]:
         parsed = urlparse(target)
@@ -236,7 +224,6 @@ class ParsingShadowEngine(BaseEngine):
         if not baseline:
             return None
         base_status, base_text = baseline[0], baseline[1] or ""
-        # 仅当基线为 403/404 等拒绝才判定
         if not (base_status and base_status >= 400):
             return None
 
@@ -252,12 +239,11 @@ class ParsingShadowEngine(BaseEngine):
                 continue
             if vs == base_status:
                 continue
-            # 内容非错误页且足够有意义（业务页）
             if self._looks_like_error(vt):
                 continue
             if len(vt) < self.MIN_MEANINGFUL_LEN:
                 continue
-            # 2026-11-02 severity 收口：写点统一标准 Title 档位（canonical_severity 契约）
+            # 2026-11-02 severity closure: Write unified standards for Title level (canonical_severity contract)
             severity = "Medium" if (base_status in (401, 403, 404) and self._looks_like_error(base_text)) else "Low"
             return self._build_path_finding(target, vpath, baseline, resp, severity)
         return None
@@ -298,7 +284,6 @@ class ParsingShadowEngine(BaseEngine):
         }
 
     # ------------------------------------------------------------
-    # 工具
     # ------------------------------------------------------------
     def _looks_like_error(self, text: str) -> bool:
         t = (text or "").lower()
@@ -323,7 +308,7 @@ class ParsingShadowEngine(BaseEngine):
             resp = await async_get(full, session=session, timeout=10, no_retry=True)
         except asyncio.CancelledError:
             raise
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.debug(f"[parsing_shadow] 请求异常 {full}: {e}")
             return None
         if not isinstance(resp, tuple) or len(resp) < 2:

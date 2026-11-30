@@ -26,10 +26,16 @@ Everything here is opt-in: DEEP_DIVE_ENABLED plus a backend selection. Feedback
 is first class: an agent that spots a scanner defect (a missed engine, an
 over-wide predicate, a timeout) reports it through record_feedback and it lands
 in the same review ledger a human reviewer uses.
+
+未实现（显式声明，勿当已具备）：evidence 自动核对——把 finding 的 reproduce_cmd
+真跑一遍再收——需要沙箱执行器隔离副作用；当前仅靠 output_contract.must_include
+要求 agent 自带证据，真实性由 emitter 契约 + 人工复核台账兜底。见
+DEEP_DIVE_LAYER.md §9。
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -38,6 +44,8 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from vulnclaw.config import settings
+
+logger = logging.getLogger("pentest_agent")
 
 # --------------------------------------------------------------------------- #
 # constants
@@ -124,7 +132,7 @@ def _load(name: str) -> List[Dict[str, Any]]:
                     continue
     except FileNotFoundError:
         pass
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
         pass
     return out
 
@@ -269,7 +277,7 @@ def _which(binary: str) -> str:
     try:
         import shutil
         return shutil.which(binary) or ""
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
         return ""
 
 
@@ -430,13 +438,13 @@ class ModelBackend(DeepDiveBackend):
                 for agent in get_remote_agents() or []:
                     if getattr(agent, "name", "") == self.proxy:
                         return True, "proxy " + self.proxy
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
                 return False, "remote bridge unavailable: %s" % exc
             return False, "agent %r not configured" % self.proxy
         try:
             from vulnclaw.ai.core import get_configured_ai_models
             pool = get_configured_ai_models()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
             return False, "model pool unreadable: %s" % exc
         if not pool:
             return False, "empty model pool (pure-engine mode)"
@@ -482,9 +490,52 @@ class ModelBackend(DeepDiveBackend):
             m = _re.search(r"\{.*\}", str(text), _re.S)
             try:
                 data = json.loads(m.group(0)) if m else {"raw": str(text)[:2000]}
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
                 data = {"raw": str(text)[:2000]}
         return data if isinstance(data, dict) else {"raw": str(data)[:2000]}
+
+
+class SessionInboxBackend(DeepDiveBackend):
+    """TIER 2: hand the brief to an interactive session (a human or this very agent).
+
+    Why: the cheapest coder on this machine today is *the operator's own session*.
+    It has tools, it can read the code, and its marginal cost is zero. The platform
+    cannot call into a running GUI session, so the hand-off is a durable file:
+    run() writes the brief to the inbox, the session picks it up, works, and calls
+    deep_dive.submit / .feedback / .finish. That keeps one contract for every coder.
+    """
+
+    kind = "coder"
+    tier = 2
+    framework = "session"
+    id = "coder:session"
+
+    def available(self):
+        return True, "operator session (inbox hand-off)"
+
+    def inbox_path(self, task_id: str) -> str:
+        path = os.path.join(_dir(), "inbox")
+        try:
+            os.makedirs(path, exist_ok=True)
+        except Exception:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
+            pass
+        return os.path.join(path, "%s.json" % (task_id or "unknown"))
+
+    async def run(self, target: str, context: Dict[str, Any],
+                  max_turns: int) -> Optional[Dict[str, Any]]:
+        brief = (context or {}).get("brief") or {}
+        task_id = str((context or {}).get("task_id") or brief.get("task_id") or "unknown")
+        record = {"task_id": task_id, "target": target, "max_turns": int(max_turns),
+                  "brief": brief, "created_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        with _LOCK:
+            with open(self.inbox_path(task_id), "w", encoding="utf-8") as fh:
+                json.dump(record, fh, ensure_ascii=False, indent=2)
+        _append("ledger.jsonl", {"event": "handoff", "task_id": task_id,
+                                 "target": str(target), "backend": self.id,
+                                 "ts": time.time()})
+        logger.info("deep_dive: 任务书已投递到会话收件箱 %s", self.inbox_path(task_id))
+        return {"status": "queued", "task_id": task_id, "inbox": self.inbox_path(task_id),
+                "note": "operator session picks this up and submits via deep_dive.submit"}
 
 
 class PanelBackend(DeepDiveBackend):
@@ -520,7 +571,7 @@ class PanelBackend(DeepDiveBackend):
         try:
             from vulnclaw.ai.core import get_configured_ai_models
             return list(get_configured_ai_models() or [])
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
             return []
 
     def available(self):
@@ -616,7 +667,7 @@ class LocalReActBackend(DeepDiveBackend):
         try:
             from vulnclaw.ai.core import get_configured_ai_models
             models = get_configured_ai_models()
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
             return False, "model pool unreadable: %s" % exc
         if not models:
             return False, "empty model pool (pure-engine mode)"
@@ -646,7 +697,7 @@ def describe_coders() -> List[Dict[str, Any]]:
     declared = []
     try:
         declared = list(settings.deep_dive_coders or [])
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
         declared = []
     seen = set()
     for raw in declared:
@@ -675,6 +726,11 @@ def describe_coders() -> List[Dict[str, Any]]:
                     "framework": backend.framework, "model": "",
                     "available": ok, "detail": detail,
                     "command": backend.command_line()})
+    session = SessionInboxBackend()
+    ok, detail = session.available()
+    out.append({"id": session.id, "kind": session.kind, "tier": session.tier,
+                "framework": session.framework, "model": "", "available": ok,
+                "detail": detail, "command": "(file hand-off to an operator session)"})
     local = LocalReActBackend()
     ok, detail = local.available()
     out.append({"id": local.id, "kind": local.kind, "tier": local.tier,
@@ -694,7 +750,7 @@ def describe_models() -> List[Dict[str, Any]]:
             out.append({"id": backend.id, "kind": backend.kind, "tier": backend.tier,
                         "framework": backend.framework, "model": name,
                         "available": ok, "detail": detail})
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
         pass
     panel = PanelBackend()
     ok, detail = panel.available()
@@ -710,7 +766,7 @@ def describe_models() -> List[Dict[str, Any]]:
             out.append({"id": backend.id, "kind": backend.kind, "tier": backend.tier,
                         "framework": backend.framework, "model": backend.model,
                         "available": ok, "detail": detail})
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
         pass
     return out
 
@@ -729,7 +785,7 @@ def selected_backends() -> List[str]:
     """
     try:
         configured = [str(x).strip() for x in (settings.deep_dive_backends or []) if str(x).strip()]
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
         configured = []
     if configured:
         return configured
@@ -745,6 +801,8 @@ def build_backend(identifier: str) -> Optional[DeepDiveBackend]:
     key = str(identifier or "").strip()
     if not key or key == "local":
         return LocalReActBackend()
+    if key in ("coder:session", "session"):
+        return SessionInboxBackend()
     if key.startswith("coder:"):
         parts = key.split(":")
         framework = parts[1] if len(parts) > 1 else ""
@@ -883,9 +941,16 @@ async def run_task(target: str, backend: str = "", focus: Optional[Dict[str, Any
         except Exception as exc:  # noqa: BLE001 - a backend failure is data, not a crash
             attempts.append({"name": name, "error": str(exc)[:200]})
             return {"name": name, "error": str(exc)}
-        turns = int((report or {}).get("turns") or
-                    (max_turns if getattr(impl, "kind", "") == "coder" else 2))
-        usd = float((report or {}).get("usd") or estimate_usd(turns))
+        _queued = str((report or {}).get("status") or "").lower() == "queued"
+        if _queued:
+            # A hand-off spends nothing yet: the operator session reports its real
+            # turns/cost through deep_dive.progress. Charging an estimate here would
+            # bill the invoice for work that has not happened.
+            turns, usd = 0, 0.0
+        else:
+            turns = int((report or {}).get("turns") or
+                        (max_turns if getattr(impl, "kind", "") == "coder" else 2))
+            usd = float((report or {}).get("usd") or estimate_usd(turns))
         _append("ledger.jsonl", {"event": "charge", "task_id": task_id,
                                  "target": str(target), "backend": name,
                                  "turns": turns, "usd": round(usd, 4), "ts": time.time()})
@@ -985,7 +1050,12 @@ def _park_rejected(task_id: str, draft: Dict[str, Any], reason: str) -> None:
 
 
 def submit_finding(task_id: str, draft: Dict[str, Any], backend: str = "agent") -> Dict[str, Any]:
-    """Agent findings enter the report only through the emitter contract."""
+    """Agent findings enter the report only through the emitter contract.
+
+    未实现：evidence 自动核对（把 draft 的 reproduce_cmd 真跑一遍再收）——需要
+    沙箱执行器隔离副作用，见 DEEP_DIVE_LAYER.md §9；当前只做 emitter 契约校验，
+    evidence 真实性由 must_include 契约 + 人工复核台账兜底。
+    """
     if not isinstance(draft, dict):
         return {"status": "rejected", "reason": "draft must be an object"}
     missing = [k for k in REQUIRED_FINDING_FIELDS if not str(draft.get(k) or "").strip()]
@@ -997,7 +1067,7 @@ def submit_finding(task_id: str, draft: Dict[str, Any], backend: str = "agent") 
     try:
         from vulnclaw.core.emitter import emit
         result = emit("deep_dive:%s" % backend, payload)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 深挖链路兜底：LLM/网络异常类型无法穷举
         return {"status": "rejected", "reason": "emitter error: %s" % exc}
     status = getattr(result, "status", "REJECTED")
     if status == "REJECTED":

@@ -33,15 +33,11 @@ THIRDPARTY_PATH = TOOLS_CONFIG_PATH.parent
 CONFIG_TTL = 60
 _CONFIG_CACHE: Dict[str, Any] = {}
 _PATH_CACHE: Dict[str, Optional[str]] = {}
-#: `_PATH_CACHE` 的新鲜度指纹（2026-10-14 平台化改造，扩展性）。
-#: 与 `utils._TOOL_CACHE` 同因同治：`_PATH_CACHE` 同样是**永久缓存且记住负结果**，
-#: 只靠 `get_tool_path` 自我失效**不够** —— 它返回 None 时，`resolve_tool_path` 会把
-#: 这个 None 永久钉进 `_PATH_CACHE`，此后即使 `get_tool_path` 已能解析到新拷入的工具，
-#: 这里仍直接命中缓存的 None ⇒ `tool_available` 恒为假。必须在**本层**也按指纹失效。
+# Here we still hit the cached None directly ⇒ `tool_available` is always false. Must also invalidate at **this level** by fingerprint.
 _PATH_CACHE_STAMP: Any = None
 _CAPABILITY_CACHE: Dict[str, Dict[str, Any]] = {}
 
-# A5.5: 工具失败替代链——主工具缺失/失败时附降级路径（信息性，不改变 success 语义）
+# A5.5: Tool failure alternative chain - when the main tool is missing/failing, append degradation path (informative, does not change success semantics)
 _TOOL_FALLBACKS: Dict[str, str] = {
     "nuclei": "本地规则引擎（vulnclaw 30 检测引擎）",
     "ffuf": "本地目录枚举（engines 目录引擎）",
@@ -52,23 +48,11 @@ _TOOL_FALLBACKS: Dict[str, str] = {
     "katana": "本地爬虫（aiohttp 链接提取）",
     "dalfox": "本地 XSS 引擎（xss_echo 规则）",
 }
-# 工具调用统计（成功/失败/降级）。写入方是 `record_tool_result`（run_tool 全路径），
-# 读取方**只有**本文件的 `get_tool_stats`；全仓暂无消费者（2026-10-04 复核：grep 零命中，
-# 无动态访问），即"Agent 成功率排序"尚未接线——别把它当成已接线的排序依据。
+# Tool call statistics (success/failure/demotion). Written by `record_tool_result` (full path of run_tool)
 _TOOL_CALL_STATS: Dict[str, Dict[str, int]] = {}
 
-# G5: 危险操作三级分级（read 只读 / write 写 / destructive 破坏性）
-# 单一数据源在 `core/danger_guard.py::TOOL_DANGER_PROFILES`（2026-10-03 G-04 合并）；
-# 本文件**不再持有分级表**，分级一律经 `danger_guard.tool_danger_level()` 现查。
-# 为什么必须合并：此前分级表在本文件、参数黑名单与工具名→危险 op 别名表在 danger_guard，
-# **两处各写一份且语义不一致** —— 旧表只列了 4 个 msf 系名字，于是 sqlmap/nmap/curl/
-# nikto/nuclei/EHole/interactsh-client 一律被分级为 `read` ⇒ `is_danger_allowed=True`
-# ⇒ `run_tool` 的执行前拦截点形同虚设（实测 `_run_tool_impl` 里 `compliance` 零命中）。
-# 现在"某工具危不危险、危到什么级别、有哪些越界参数"只有一处定义。
-# 未在画像表里登记的工具 = read（不阻断正常扫描）。
-# 向后兼容面是 `grade_danger_op()`（调用方唯一入口，签名不变）+ danger_guard 侧的
-# `DANGEROUS_TOOL_PARAMS`；旧的 `_DANGER_LEVELS` 派生视图零消费，已于 2026-10-04 删除。
-try:  # pragma: no cover - 导入失败时退化为"全部 read"，绝不让工具层崩在导入期
+# Why must merge: the previous grading table in this file, parameter blacklist, and tool name -> dangerous op alias table in danger_guard
+try:  # pragma: no cover - Degraded to "all read" on import failure, never let the tool layer collapse during import
     from vulnclaw.core.danger_guard import tool_danger_level as _tool_danger_level
 except Exception:  # noqa: BLE001
     def _tool_danger_level(_name: str) -> str:
@@ -82,7 +66,7 @@ def grade_danger_op(op_name: str) -> str:
     """G5: 返回操作危险级别（read/write/destructive）。未知工具默认 read（不阻断扫描）。"""
     try:
         level = _tool_danger_level((op_name or "").lower())
-    except Exception:  # noqa: BLE001 - 分级绝不影响工具执行
+    except Exception:  # noqa: BLE001 - Grading does not affect tool execution
         level = "read"
     if level not in _LEVEL_RANK:
         level = "read"
@@ -109,7 +93,7 @@ def _compliance_blocks_writes() -> bool:
     try:
         from vulnclaw.core.danger_guard import guard
         return bool(guard.compliance)
-    except Exception:  # noqa: BLE001 - 拿不到运行时状态：fail-closed
+    except Exception:  # noqa: BLE001 - Failure to obtain runtime status: fail-closed
         return True
 
 
@@ -123,7 +107,6 @@ def is_danger_allowed(level: str) -> bool:
     if level == "read":
         return True
     if level in ("write", "destructive"):
-        # 合规上限先行（fail-closed）
         if _compliance_blocks_writes():
             return False
         if settings.dangerous_mode == "allow":
@@ -158,22 +141,14 @@ def _attach_fallback(name: str, result: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
-#: 这些 flag 的**取值不是被扫目标**，而是基础设施地址或文件路径。
-#: `_infer_usage_target()` 必须先把它们的取值剔掉，否则代理 URL（形如
-#: `http://127.0.0.1:8080`）会被当成 target 计入 target_class 计数
-#: （体检反馈 #3 实测：`-proxy http://127.0.0.1:1` 被当成了目标）。
+# `_infer_usage_target()` must first remove their values, otherwise the proxy URL (like
 #:
-#: 键一律**小写、不含前导横线**（`--proxy` 与 `-proxy` 都归一成 `proxy`）。
-#: 注意：查表时 token 已 `.lower()`，所以这里**不得**出现大写键
-#: （`-oN` 归一后是 `on`，不是 `oN`）。
+# Note: The token is already `.lower()` when looking up the table, so uppercase keys **must not** appear here
 _NON_TARGET_VALUE_FLAGS = frozenset({
-    # 代理 / 隧道（最危险的一族：取值本身就是合法 URL，会被当成目标）
     "proxy", "http-proxy", "https-proxy", "socks", "socks5", "x",
-    # 字典 / 目标列表 / 输出 / 模板 / 配置 —— 取值是文件路径
     "w", "wordlist", "o", "output", "out", "oj", "ox", "on", "og",
     "t", "templates", "template", "l", "list", "targets", "target-file",
     "config", "c",
-    # 请求修饰 —— 取值是头/Cookie，不是目标
     "h", "header", "headers", "cookie", "user-agent", "ua",
 })
 
@@ -239,9 +214,6 @@ def _infer_usage_target(args, kwargs) -> str:
     except Exception:  # noqa: BLE001
         return ""
 
-    # --- 剔除"非目标 flag 的取值"（体检反馈 #3）---
-    # 代理/字典/输出/模板/头 的取值都不是被扫目标。不剔的话
-    # `-proxy http://127.0.0.1:1` 会被当成 target（实测原实现正是如此）。
     candidates: list = []
     _skip_next = False
     for tok in tokens:
@@ -251,12 +223,10 @@ def _infer_usage_target(args, kwargs) -> str:
             continue
         low = s.lower()
         if low.startswith("-"):
-            # 内联写法 `--proxy=http://x`：flag 与值同一个 token
             if "=" in s:
                 flag_part, _, val_part = s.partition("=")
                 if flag_part.lstrip("-").lower() in _NON_TARGET_VALUE_FLAGS:
                     continue
-            # 分离写法 `--proxy http://x`：下一个 token 是它的值
             if low.lstrip("-").split("=", 1)[0] in _NON_TARGET_VALUE_FLAGS:
                 _skip_next = True
             continue
@@ -267,19 +237,10 @@ def _infer_usage_target(args, kwargs) -> str:
         if low.startswith("http://") or low.startswith("https://"):
             return s
     for s in candidates:
-        # host:port —— host 部分非空、port 纯数字，且**不得**是 Windows 路径。
+        # host:port - host part must not be empty, port must be all digits, and **must not** be a Windows path.
         #
-        # 2026-10-27 修（体检反馈 #4）：这里原本写成 `"\\\\" not in s`。
-        # Python 源码里 `"\\\\"` 是**两个**反斜杠字符，而 Windows 路径
-        # `C:\path:80` 只有**一个**反斜杠 ⇒ 条件永远为真、防护等于没写
-        # （实测 `_infer_usage_target(["C:\\path:80"], {})` 直接返回原串）。
-        # 现在用单字符 `"\\"`（源码两字符 = 运行时一个反斜杠）。
-        # 同时补 `"//"` 之外的 UNC 前缀判定：`\\srv\share` 走 rpartition 会得到
-        # head=`\\srv\share`（无冒号时不会进来），但 `\\srv\share:445` 会 ⇒ 也要拦。
         if ":" in s and "\\" not in s and "\x00" not in s:
             head, _, tail = s.rpartition(":")
-            # head 里再出现 ":" ⇒ 是 IPv6 字面量（`[::1]:8080`）或畸形串，交给
-            # 上层 _split_target_host_port 归一化，这里只认最朴素的 host:port。
             if head and tail.isdigit() and ":" not in head:
                 return s
     return ""
@@ -296,13 +257,12 @@ def _finalize_failure(name: str, error: str, returncode: int = -1, cmd: str = ""
     """
     record_tool_result(name, False)
     result = {"success": False, "error": error, "returncode": returncode, "cmd": cmd}
-    # 三态：失败路径必是 failed（超时/异常都没有产出，不是"跑了但干净"）。
+    # Tri-state: the failure path must be failed (timeout/exception without output, not "ran clean").
     try:
         result["outcome"] = classify_tool_outcome(returncode, "", "", name)
-    except Exception:  # noqa: BLE001 - 分类失败不得影响失败语义本身
+    except Exception:  # noqa: BLE001 - Categorization failure must not affect the failure semantics itself
         result["outcome"] = _TOOL_OUTCOME_FAILED
-    # 证据来源：失败的工具调用对目标**没有产出新证据**，但它仍是工具输出通道
-    # （区分 kb_lookup/http_probe/tool_output/ai_inference 四类口径时不可缺）。
+    # Evidence source: The failing tool call does not produce new evidence for the target **at all**, but it is still the output channel of the tool
     try:
         result["evidence_source"] = classify_evidence_source(name)
     except Exception:  # noqa: BLE001
@@ -337,14 +297,9 @@ def _executable_candidates(path: Path) -> bool:
     return path.suffix == "" and os.access(path, os.X_OK)
 
 
-# 自动发现允许的最大相对路径深度：thirdparty/<tool>.exe（1 层）
-# 或 thirdparty/<dir>/<tool>.exe（2 层，目录型分发）。
 _AUTO_DISCOVERY_MAX_DEPTH = 2
 
-# 明确排除的顶层目录前缀：这些是"人工交互式套件"而非可编排的扫描工具，
-# 其内部/启动脚本被登记只会污染 Agent 工具表（实测曾出现
-# 各类启动器 .bat / .VBS 等）。
-_AUTO_DISCOVERY_EXCLUDE_PREFIXES = ()  # 2026-10-27：Burp 目录已移除，前缀排除表清空
+_AUTO_DISCOVERY_EXCLUDE_PREFIXES = ()
 
 
 def _auto_discovery_included(executable: Path) -> bool:
@@ -361,7 +316,7 @@ def _auto_discovery_included(executable: Path) -> bool:
         return False
     try:
         rel_parts = executable.relative_to(THIRDPARTY_PATH).parts
-    except ValueError:  # 不在 thirdparty 下（理论不可达）
+    except ValueError:
         return False
     if len(rel_parts) > _AUTO_DISCOVERY_MAX_DEPTH:
         return False
@@ -379,8 +334,7 @@ def discover_auto_tools() -> Dict[str, Any]:
     configured = _read_yaml(TOOLS_CONFIG_PATH).get("tools", {})
     changed = False
 
-    # 剪枝 1：历史遗留的越界条目（旧版 rglob 无深度限制写入的 JRE/子依赖噪音）
-    # 剪枝 2：二进制已不存在的失效条目
+    # Pruning 1: Historical legacy out-of-bounds entries (noise from old version rglob without depth limit writing JRE/sub-dependencies)
     for stale in list(auto_tools.keys()):
         recorded = str((auto_tools.get(stale) or {}).get("executable") or "")
         if not recorded or not _auto_discovery_included(Path(recorded)):
@@ -412,23 +366,8 @@ def discover_auto_tools() -> Dict[str, Any]:
     return auto_tools
 
 
-# 自动发现改为**惰性**（2026-10-14）：原先这里在 import 时无条件执行
-# discover_auto_tools()，即每次 `python -c "import vulnclaw..."` / `scan.py --help`
-# 都要 rglob 整个 thirdparty/（实测 13,177 个条目 + 每项 stat() ≈ 2.7 s），
-# 使 `scan.py scan --help` 的冷启耗时长期贴在 8~14 s。而该结果唯一消费者是
-# thirdparty/tools_auto.yaml，且只在**真正要用工具路径时**才有意义 —— 纯 CLI 解析、
-# 纯 --help、纯 import 完全不需要它。
 #
-# 语义保持不变：
-#   • `_load_config_file(TOOLS_AUTO_CONFIG_PATH)` 第一次被调用时先补一次发现
-#     ⇒ 凡是读 tools_auto.yaml 的路径（load_tool_config / resolve_tool_path /
-#     tool_available / list_tools / discover_auto_tools 自身）行为与之前完全一致；
-#   • 发现是幂等的（实测二次调用 entries 相同、tools_auto.yaml 不变），
-#     所以「提前」或「延后」执行不影响结果；
-#   • 依旧只执行一次：用模块级哨兵防止并发/重复触发。
 #
-# 影响：`scan.py scan --help` 不再为不需要的扫盘付 2.7 s（tests/test_sprint3.py:257
-# 的 10 s 子进程预算由此不再处于临界）。
 _AUTO_DISCOVERY_DONE = False
 
 
@@ -440,7 +379,7 @@ def _ensure_auto_discovery() -> None:
     _AUTO_DISCOVERY_DONE = True
     try:
         discover_auto_tools()
-    except Exception:  # noqa: BLE001 - 发现是增强项，任何异常都不得影响主流程
+    except Exception:  # noqa: BLE001 - Any exception must not affect the main process when discovery is an enhancement item
         logger.warning("⚠️ [Tool] 自动发现执行失败（已忽略，不影响工具执行）")
 
 
@@ -477,7 +416,7 @@ def is_tool_denied(name: str) -> bool:
     """
     try:
         _raw = str(settings.tool_denylist or "")
-    except Exception:  # noqa: BLE001 - 配置异常按不禁用处理（保持旧行为）
+    except Exception:  # noqa: BLE001 - Configuration exceptions are treated as not disabled (maintain old behavior)
         return False
     if not _raw.strip():
         return False
@@ -505,7 +444,7 @@ def reap_orphan_tools() -> int:
     """
 
     try:
-        import psutil  # 本地导入：无 psutil 时直接跳过
+        import psutil
     except ImportError:
         return 0
     names: set = set()
@@ -521,7 +460,7 @@ def reap_orphan_tools() -> int:
                 _p = resolve_tool_path(_n)
                 if _p:
                     names.add(os.path.basename(str(_p)).lower())
-            except Exception:  # noqa: BLE001 - 单个工具解析失败不影响其它
+            except Exception:  # noqa: BLE001 - Individual tool parsing failure does not affect others
                 continue
     except Exception:  # noqa: BLE001
         return 0
@@ -536,10 +475,10 @@ def reap_orphan_tools() -> int:
                     continue
                 _ppid = int(_p.info.get("ppid") or 0)
                 if _ppid and psutil.pid_exists(_ppid):
-                    continue  # 父进程仍在 → 归属活跃扫描，跳过
+                    continue
                 _p.kill()
                 killed += 1
-            except Exception:  # noqa: BLE001 - 单个进程失败继续
+            except Exception:  # noqa: BLE001 - Continue with a single process failure
                 continue
     except Exception:  # noqa: BLE001
         return killed
@@ -548,7 +487,7 @@ def reap_orphan_tools() -> int:
     return killed
 
 
-_JOB_HANDLE = None  # 保持句柄存活到进程结束（句柄关闭 = 触发 kill-on-close）
+_JOB_HANDLE = None
 
 
 class _ChildJobHandle:
@@ -585,7 +524,7 @@ class _ChildJobHandle:
                 return bool(k32.AssignProcessToJobObject(self._handle, h))
             finally:
                 k32.CloseHandle(h)
-        except Exception as exc:  # noqa: BLE001 - 入组失败不影响工具执行
+        except Exception as exc:  # noqa: BLE001 - Grouping failure does not affect tool execution
             logger.debug(f"[JobObject] 子进程入组失败（退回进程树清理）: {exc}")
             return False
 
@@ -651,7 +590,7 @@ class _ChildJobHandle:
                         ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
         info = _EXT_LIMIT()
-        info.BasicLimitInformation.LimitFlags = 0  # 清标志
+        info.BasicLimitInformation.LimitFlags = 0
         self._k32.SetInformationJobObject(
             self._handle, 9, ctypes.byref(info), ctypes.sizeof(info)
         )
@@ -755,7 +694,7 @@ def _child_job_object() -> Optional["_ChildJobHandle"]:
             k32.CloseHandle(h_job)
             return None
         return _ChildJobHandle(h_job, k32)
-    except Exception as exc:  # noqa: BLE001 - 建组失败绝不影响工具执行
+    except Exception as exc:  # noqa: BLE001 - Group creation failure never affects tool execution
         logger.debug(f"[JobObject] 为子进程建组失败（退回进程树清理）: {exc}")
         return None
 
@@ -853,7 +792,7 @@ def install_kill_on_exit_job() -> bool:
         ):
             return False
         if not k32.AssignProcessToJobObject(h_job, k32.GetCurrentProcess()):
-            # 已在别的 Job 里（旧系统不允许嵌套）→ 静默降级，靠 reap/超时清理兜底
+            # Silent downgrade in another Job (old system does not allow nesting) → Bottom-up cleanup via reap/timeout
             return False
         _JOB_HANDLE = h_job
         logger.info(
@@ -861,7 +800,7 @@ def install_kill_on_exit_job() -> bool:
             "将自动带走全部工具子进程"
         )
         return True
-    except Exception as exc:  # noqa: BLE001 - 失败静默，绝不影响扫描
+    except Exception as exc:  # noqa: BLE001 - Failure is silent, never affects scanning
         logger.debug(f"[JobObject] 启用失败（忽略）: {exc}")
         return False
 
@@ -922,7 +861,7 @@ def tool_available(name: str) -> bool:
     """
     try:
         return bool(resolve_tool_path(name))
-    except Exception:  # noqa: BLE001 - 可用性判定绝不抛错
+    except Exception:  # noqa: BLE001 - Availability determination does not throw an error
         return False
 
 
@@ -978,8 +917,6 @@ async def _discover_tool(name: str) -> Optional[Dict[str, Any]]:
     tool_path = resolve_tool_path(name)
     if not tool_path:
         return None
-    # 无损加速：-help/-version 探针是同步 subprocess（最坏 3×5s），
-    # 直接在 async 上下文里跑会阻塞整个事件循环，这里扔进线程池。
     capabilities = await asyncio.to_thread(_probe_capabilities, tool_path)
     if capabilities is None:
         return None
@@ -998,23 +935,17 @@ async def _discover_tool(name: str) -> Optional[Dict[str, Any]]:
     return config
 
 
-#: 2026-10-25 P1-1「失败即失败」：工具执行的三态。
-#: 病灶：全局判据是 success = (returncode == 0)，于是「rc=0 但一行输出都没有」
-#: 与「真的跑出结果」被记成同一件事 ⇒ 下游把「工具没跑出东西」当「扫过且没漏洞」。
-#: 这正是 CT-4「失败被降级为『空』」的最底层形态。
-#: 现在三态显式区分，且**不改 success 字段语义**（既有 32 个调用点零变化）：
-#:   ok      : rc == 0 且确有输出
-#:   empty   : rc == 0 但零输出（可疑：可能是静默失败 / 参数不适用 / 真的无结果）
-#:   failed  : rc != 0，或超时/OSError
+#: 2026-10-25 P1-1 'Failure is failure': Three states of tool execution.
+#: This is the lowest form of CT-4 'Failure degraded to empty'.
+#: empty : rc == 0 but no output (suspicious: may be silent failure / parameters not applicable / truly no result)
+#: failed : rc != 0, or timeout/OSError
 _TOOL_OUTCOME_OK = "ok"
 _TOOL_OUTCOME_EMPTY = "empty"
 _TOOL_OUTCOME_FAILED = "failed"
 
-#: 允许「rc=0 且空输出」算正常的工具（stdin 型 / 副作用型：正常时本来就不打印）。
-#: 依据：MEMORY 已记「stdin 型工具 opt-out」，此处落地成显式白名单，不靠猜。
 _EMPTY_OUTPUT_OK_TOOLS = frozenset({
-    "interactsh-client",   # 常驻监听，正常时无 stdout
-    "mitmdump",            # 常驻代理
+    "interactsh-client",
+    "mitmdump",
 })
 
 
@@ -1034,19 +965,14 @@ def _emit_outcome_degraded(tool_name: str, outcome: str) -> None:
         ledger_tool_degraded(
             tool=tool_name or "unknown",
             capability="",
-            fallback="",  # 本层不知道降级到哪，留空好过编造
+            fallback="",
             reason=("empty_output" if outcome == _TOOL_OUTCOME_EMPTY else "nonzero_rc"),
             outcome=outcome,
         )
-    except Exception:  # noqa: BLE001 - 账本不得阻断工具调用
+    except Exception:  # noqa: BLE001 - Account cannot block tool call
         pass
 
 
-#: 2026-10-25 P0-2：当前正在执行的工具名（contextvar）。
-#: 为什么用 contextvar 而不给每个函数加参数：底层执行层（`_sandbox_local`）需要知道
-#: 「是哪个工具被取消了」，但 `sandbox_run` 的签名是既有公共接口（`exploit_verify.py`
-#: 在用，且 `tests/test_tool_wiring_regressions.py` 用替身函数替换了它）
-#: ⇒ 改签名会打破既有调用点/替身。contextvar 零签名变更，且随 task 上下文自动隔离。
 _CURRENT_TOOL: ContextVar[Optional[str]] = ContextVar("vulnclaw_current_tool", default=None)
 
 
@@ -1087,7 +1013,7 @@ def _emit_tool_cancelled(tool_name: str, cmd: str = "", exc: Optional[BaseExcept
                 "cmd": str(cmd or "")[:500],
             },
         )
-    except Exception:  # noqa: BLE001 - 账本不得阻断工具执行
+    except Exception:  # noqa: BLE001 - Account cannot block tool execution
         pass
 
 
@@ -1105,11 +1031,6 @@ def classify_tool_outcome(returncode, stdout, stderr, tool_name: str = "") -> st
     return _TOOL_OUTCOME_EMPTY
 
 
-#: 2026-10-25 P0-2：正在跑的**同步**（线程内）工具子进程注册表。
-#: 为什么需要：`_raw_command` 走 `asyncio.to_thread` ⇒ 取消协程只是让 await 立刻
-#: 返回 CancelledError，**线程里的子进程继续跑到底**（实测 PROBE F：取消 0.000s 返回，
-#: 而 sleep(3600) 的子进程 2 秒后仍存活 ⇒ 取消一次泄漏一批进程）。
-#: 把 Popen 对象登记到这里，取消线程就能真正 kill 掉它。
 _RAW_PROCS: "Dict[int, Any]" = {}
 _RAW_PROCS_LOCK = threading.Lock()
 
@@ -1122,7 +1043,7 @@ def _register_raw_process(proc: Any) -> None:
     try:
         with _RAW_PROCS_LOCK:
             _RAW_PROCS[int(pid)] = proc
-    except Exception:  # noqa: BLE001 - 登记失败不影响工具执行
+    except Exception:  # noqa: BLE001 - Registration failure does not affect tool execution
         pass
 
 
@@ -1152,7 +1073,7 @@ def _kill_sync_process_tree(proc: Any) -> None:
             try:
                 _parent = psutil.Process(pid)
                 _kids = _parent.children(recursive=True)
-            except Exception:  # noqa: BLE001 - 进程可能已自行退出
+            except Exception:  # noqa: BLE001 - Process may have exited on its own
                 _parent, _kids = None, []
             for _k in _kids:
                 try:
@@ -1169,11 +1090,10 @@ def _kill_sync_process_tree(proc: Any) -> None:
                 except Exception:  # noqa: BLE001
                     pass
         except ImportError:
-            # 2026-10-26：契约 1（test_env_selfcheck）——「缺依赖 ⇒ 静默 return/pass」
-            # 会让能力凭空消失且无人知晓。这里不可用只是**收尾清理降级**（不影响
-            # 取消语义本身），但必须说出来，否则出问题时无从判断是没杀干净。
+            # 2026-10-26: Contract 1 (test_env_selfcheck) - 'Missing dependency ⇒ Silent return/pass'
+            # Cancel semantic itself), but it must be said, otherwise it's hard to judge if it's not cleaned up when there's a problem.
             logger.warning("⚠️ [tool_registry] psutil 未安装 ⇒ 子进程树等待降级为直接 kill")
-        except Exception:  # noqa: BLE001 - 清理失败不影响异常语义
+        except Exception:  # noqa: BLE001 - Cleanup failure does not affect exceptional semantics
             pass
     try:
         proc.kill()
@@ -1229,21 +1149,16 @@ async def _raw_command_async(name: str, args: List[str], timeout: int) -> Dict[s
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        # 取消：线程不可取消 ⇒ 必须由**取消方**主动杀线程里的子进程。
-        # 两道保险：
-        #   ① slot 置位 ⇒ 线程内若尚未 spawn 就别 spawn；spawn 后自查也会自杀；
-        #   ② 立即杀掉注册表里在跑的同步子进程（覆盖"已 spawn 且正在跑"的情形）。
+        # Cancel: Thread cannot be canceled ⇒ Must be actively killed by the **canceller** in the thread's subprocess.
         slot["cancelled"] = True
         killed = _cancel_active_raw_processes()
-        # 让线程里的任务收尾（communicate 会因进程被杀而返回）
         with contextlib_suppress_cancel():
             await asyncio.wait_for(asyncio.shield(task), timeout=10)
         if killed:
             logger.warning(
                 f"⛔ [Tool] {name} 被取消：已强制杀掉 {killed} 个在跑的同步子进程"
             )
-        # 取消必须**在账本里可见**（原先零结构化记录 ⇒ 报告/对账器无法区分
-        # 「工具没跑」与「跑了但被取消」）
+        # Cancel must be **visible in the account** (formerly zero-structured records ⇒ Report/ledger cannot distinguish
         _emit_tool_cancelled(name, "", asyncio.CancelledError())
         raise
 
@@ -1276,18 +1191,11 @@ def _raw_command(name: str, args: List[str], timeout: int,
     tool_path = resolve_tool_path(name) or shutil.which(name)
     cmd = _build_command(tool_path or name, args)
     cmd_str = " ".join(cmd)
-    # 2026-10-25 P0-2：取消已到达 ⇒ 根本不 spawn（否则"取消后凭空多一个进程"）
+    # 2026-10-25 P0-2: Cancel reached ⇒ Do not spawn at all (otherwise "a process appears out of nowhere after cancellation")
     if _slot is not None and _slot.get("cancelled"):
         raise asyncio.CancelledError()
-    # 2026-10-25 P0-2：本函数原先用 subprocess.run（同步）⇒ 调用方只能
-    # asyncio.to_thread 兜（:1412 / :1427）。而**线程无法被取消**：取消协程只是
-    # 让 await 立刻返回 CancelledError，底层线程里的 subprocess.run 继续跑到底
-    # ⇒ 子进程在取消后**继续占用 CPU/句柄**（实测 PROBE F：取消返回 0.000s，
-    # 而 sleep(3600) 的子进程 2 秒后仍存活）。这正是 P0-2「扫描整轮作废」的
-    # 一条真实泄漏路径。
     #
-    # 改法：用 Popen + 自己管超时与清理，让**取消信号能真正抵达子进程**。
-    # Popen 对象跨线程可见 ⇒ 取消线程可以在 CancelledError 里 kill 掉它。
+    # Change method: Use Popen + manage timeouts and cleanup yourself, so that the **cancel signal can truly reach the subprocess**.
     proc = None
     try:
         _spawn_kwargs: Dict[str, Any] = {}
@@ -1298,16 +1206,12 @@ def _raw_command(name: str, args: List[str], timeout: int,
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             **_spawn_kwargs,
         )
-        # 取消信号要能抵达子进程 ⇒ Popen 对象登记到**线程局部**注册表，
-        # 取消线程（见 _cancel_active_raw_processes）据此 kill 掉它。
         _register_raw_process(proc)
         if _slot is not None:
             try:
                 _slot.setdefault("pids", set()).add(int(proc.pid))
             except Exception:  # noqa: BLE001
                 pass
-            # 竞态窗口关闭：取消可能发生在 spawn 与上面登记之间 ⇒ 本线程自查一次，
-            # 已被取消就**自己**把刚生出来的进程杀掉（不留"取消后的孤儿"）。
             if _slot.get("cancelled"):
                 _kill_sync_process_tree(proc)
                 raise asyncio.CancelledError()
@@ -1322,9 +1226,7 @@ def _raw_command(name: str, args: List[str], timeout: int,
         _emit_outcome_degraded(name, _outcome)
         return {
             "success": proc.returncode == 0,
-            # 2026-10-25 P1-1：三态结果（不改 success 语义，只增字段）
             "outcome": _outcome,
-            # 2026-10-25 P0-5：证据来源分类（不改 success 语义，只增字段）
             "evidence_source": classify_evidence_source(name),
             "returncode": proc.returncode,
             "stdout": out_s,
@@ -1343,10 +1245,6 @@ def _raw_command(name: str, args: List[str], timeout: int,
 
 
 # ============================================================
-# P3-1: 沙箱执行层（strix 式 run_in_sandbox）—— 高危动作隔离执行
-# 默认 local 后端（等同原 run_tool 行为，零隔离但集中审计）；配置
-# sandbox_backend=docker 且 Docker 可用时，write/destructive 工具改走容器隔离执行。
-# 默认关闭，开启即生效；docker 后端不可用时明确告警并降级 local。
 # ============================================================
 
 class SandboxUnavailableError(RuntimeError):
@@ -1366,12 +1264,12 @@ async def _kill_process_tree(proc, tool_name: str = "") -> None:
     pid = getattr(proc, "pid", None)
     if pid:
         try:
-            import psutil  # 本地导入；不用外挂 taskkill —— 项目守卫禁止直连 subprocess 增长
+            import psutil  # Local import; no need for external taskkill - Project guardian prohibits direct subprocess connection to grow
 
             try:
                 _parent = psutil.Process(pid)
                 _kids = _parent.children(recursive=True)
-            except Exception:  # noqa: BLE001 - 进程可能已自行退出
+            except Exception:  # noqa: BLE001 - Process may have exited on its own
                 _parent, _kids = None, []
             for _k in _kids:
                 try:
@@ -1389,7 +1287,7 @@ async def _kill_process_tree(proc, tool_name: str = "") -> None:
                     pass
         except ImportError:
             logger.warning("⚠️ [Tool] 无 psutil，无法清理工具进程树（仅 kill 本体）")
-        except Exception:  # noqa: BLE001 - 清理失败不影响异常语义
+        except Exception:  # noqa: BLE001 - Cleanup failure does not affect exception semantics
             pass
     try:
         proc.kill()
@@ -1402,7 +1300,6 @@ async def _kill_process_tree(proc, tool_name: str = "") -> None:
     logger.debug(f"🧹 [Tool] {tool_name or 'child'} 进程树已清理 (pid={pid})")
 
 
-#: 工具子进程固定工作目录的进程内缓存（见 `_tool_scratch_cwd`）。
 _TOOL_SCRATCH_DIR: Optional[str] = None
 
 
@@ -1450,7 +1347,7 @@ def _tool_child_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     try:
         os.makedirs(os.path.join(_tools_home, "nuclei"), exist_ok=True)
         os.makedirs(os.path.join(_tools_home, "uncover"), exist_ok=True)
-    except OSError:  # 建目录失败不得阻断工具执行
+    except OSError:  # Directory creation failure must not interrupt tool execution
         pass
     _pins = {
         "HOME": _tools_home,
@@ -1461,8 +1358,6 @@ def _tool_child_env(env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     for _key, _val in _pins.items():
         if not child.get(_key):
             child[_key] = _val
-    # TEMP/TMP/TMPDIR **无条件**覆盖：本机它们是"已设置但不可写"，`if not` 判断会漏掉，
-    # 而工具/其孙进程一旦写不进去就会静默回退到当前目录（仓库根）。
     child["TEMP"] = _scratch
     child["TMP"] = _scratch
     child["TMPDIR"] = _scratch
@@ -1479,8 +1374,6 @@ async def _sandbox_local(cmd: List[str], timeout: int, stdin_text: Optional[str]
     等导致工具自身依赖（如 perl）解析失败。仅用于规避特定工具的运行时环境问题
     （如 Nikto/perl 在中文 locale 下数值比较崩溃，需注入 LC_ALL=C）。
     """
-    # 2026-10-25 P0-2：Windows 上把工具放进**自己的进程组**（CREATE_NEW_PROCESS_GROUP）
-    # —— 既有 spawn 只传 CREATE_NO_WINDOW（只管不弹黑框），没有任何组边界。
     _creationflags = _child_creation_flags()
     _spawn_kwargs: Dict[str, Any] = {}
     if _creationflags:
@@ -1494,16 +1387,12 @@ async def _sandbox_local(cmd: List[str], timeout: int, stdin_text: Optional[str]
         cwd=_tool_scratch_cwd(),
         **_spawn_kwargs,
     )
-    # 2026-10-25 P0-2：给子进程建一个**独立进程组**（Windows Job Object，kill-on-close）。
-    # 为什么必须做（实测 PROBE G）：_kill_process_tree 走 psutil.children(recursive=True)，
-    # 它只能杀掉**当下还是本子进程后代**的进程。若工具自己 spawn 的孙进程在工具退出后
-    # 被 reparent 到别处，它就不再是后代 ⇒ psutil 够不着 ⇒ 取消后继续在后台跑（孤儿）。
-    # Job Object 的成员关系由**创建时的父子关系**确定，reparent 不影响 ⇒ 组内成员必被杀。
+    # Why it must be done (measured PROBE G): _kill_process_tree uses psutil.children(recursive=True),
     _job = _child_job_object()
     if _job is not None:
         try:
             _job.assign(getattr(proc, "pid", 0) or 0)
-        except Exception:  # noqa: BLE001 - 入组失败不影响工具执行
+        except Exception:  # noqa: BLE001 - Group entry failure does not affect tool execution
             pass
     try:
         if stdin_text is not None:
@@ -1513,22 +1402,18 @@ async def _sandbox_local(cmd: List[str], timeout: int, stdin_text: Optional[str]
         else:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError:
-        # 修复：超时必须先杀掉进程树再抛出（否则工具在后台继续跑 = 孤儿进程）
+        # Fix: Timeout must kill the process tree first before throwing (otherwise the tool continues running in the background = orphan process)
         await _kill_process_tree(proc)
         _close_child_job(_job, kill=True)
         raise
     except BaseException:
-        # 取消/其它异常路径同样要清理，否则取消一次就泄漏一批工具进程（重新抛出保持语义）
+        # Cancel/other exception paths must also be cleaned up, otherwise one cancellation leaks a batch of tool processes (re-throw to maintain semantics)
         await _kill_process_tree(proc)
-        # 2026-10-25 P0-2：先杀进程树，再**杀掉整个进程组** —— 树外孤儿（reparent）
-        # 只有 Job Object 能收。顺序不能反：关 Job 会连带杀掉已在树内的成员。
+        # Only Job Object can receive. The order cannot be reversed: closing the Job will also kill members already in the tree.
         _close_child_job(_job, kill=True)
-        # 2026-10-25 P0-2：取消必须**在账本里可见**（原先零结构化记录 ⇒
-        # 报告/对账器无法区分「工具没跑」与「跑了但被取消」）。
+        # 2026-10-25 P0-2: Cancellation must be **visible in the ledger** (previously zero-structured records ⇒
         _emit_tool_cancelled(_current_tool_name(), " ".join(cmd), sys.exc_info()[1])
         raise
-    # 正常结束：工具可能自己 spawn 了**该继续活着的**常驻进程 ⇒ 只放弃进程组，
-    # **不杀组内进程**（detach 会先清 KILL_ON_CLOSE 再关句柄）。
     _close_child_job(_job, kill=False)
     return proc.returncode, stdout.decode("utf-8", errors="ignore"), stderr.decode("utf-8", errors="ignore")
 
@@ -1543,7 +1428,7 @@ async def _sandbox_docker(cmd: List[str], timeout: int, stdin_text: Optional[str
     try:
         client = docker.from_env()
         client.ping()
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
         raise SandboxUnavailableError(f"Docker 守护进程不可用: {exc}")
     image = image or settings.sandbox_image
     try:
@@ -1563,20 +1448,16 @@ async def _sandbox_docker(cmd: List[str], timeout: int, stdin_text: Optional[str
         return exit_status, stdout, stderr
     except SandboxUnavailableError:
         raise
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
         raise SandboxUnavailableError(f"Docker 执行失败: {exc}")
     finally:
         try:
             client.containers.get(container.id).remove(force=True)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             pass
 
 
-# ===== 能力可用性登记（2026-09-20）=====
-# 背景：Docker 落地（write/destructive 危险动作强制 docker 隔离）与 MSF RPC 这类依赖外部
-# 环境的**危险能力**，过去在环境不具备时是"告警一句 + 静默降级 local"。问题是 local 后端
-# **零隔离**，等于把"危险动作"降级成"无隔离真跑"，使用者还会以为隔离生效了。
-# 现在：环境不具备 ⇒ 显式登记 unavailable 并**拒绝执行**（不再静默降级），启动总览直接列出。
+# Background: Docker landing (write/destructive actions force Docker isolation) and MSF RPC dependencies on external
 _UNAVAILABLE_CAPS: Dict[str, str] = {}
 
 
@@ -1638,15 +1519,10 @@ async def sandbox_run(cmd: List[str], timeout: int, stdin_text: Optional[str] = 
     return await _sandbox_local(cmd, timeout, stdin_text, env=env)
 
 
-#: stdout / stderr 的截断上限（与截断标记配套；改动须同步 `_truncate_with_marks`）
 _STDOUT_LIMIT = 5000
 _STDERR_LIMIT = 500
 
-#: 尾部保留长度（2026-11-01 加）：`_STDERR_LIMIT` 砍的是**头部**，
-#: 而很多工具把「终态」写在最后一行 —— nuclei 的 `-sj` 每隔 -si 秒追加一行
-#: stats 快照，最终快照永远在尾部，头部截断会把它整段丢掉（实测同一目标
-#: 一次读不到 stats、一次只读到 75% 的早期快照，两者都不是终态）。
-#: 加 `stderr_tail` 纯属**加字段**，不改 `stderr` 既有语义。
+#: Retain tail length (added on 2026-11-01): `_STDERR_LIMIT` cuts the **head**,
 _STDERR_TAIL_LIMIT = 2000
 
 
@@ -1674,7 +1550,6 @@ def _truncate_with_marks(stdout_text: str, stderr_text: str) -> Dict[str, object
     return {
         "stdout": stdout_text[:_STDOUT_LIMIT] if out_trunc else stdout_text,
         "stderr": stderr_text[:_STDERR_LIMIT] if err_trunc else stderr_text,
-        # 尾部切片：给需要「终态行」的消费者（nuclei -sj 等）用。
         "stderr_tail": (stderr_text[-_STDERR_TAIL_LIMIT:] if err_tail_trunc
                         else stderr_text),
         "stdout_truncated": out_trunc,
@@ -1740,7 +1615,7 @@ def _judge_tool_success(
         （成功且走默认路径，或失败且走默认路径），供上层日志/降级文案使用。
     """
     cfg = config or {}
-    # 声明了失败标记 ⇒ 先看标记（优先于返回码：rc==0 但有 [error] 也算失败）
+    # Declared failure flag ⇒ Check the flag first (priority over return code: rc==0 but with [error] also counts as failure)
     markers = cfg.get("fail_output_markers") or []
     if markers:
         combined = f"{stdout_text or ''}\n{stderr_text or ''}".lower()
@@ -1748,14 +1623,13 @@ def _judge_tool_success(
             marker = str(m).strip().lower()
             if marker and marker in combined:
                 return False, f"输出命中失败标记 {m!r}（rc={returncode}）"
-    # 可接受返回码集合（缺省 [0] ⇒ 与历史判据完全一致）
+    # Acceptable return code set (default [0] ⇒ consistent with historical criteria)
     raw_ok = cfg.get("ok_returncodes")
     if raw_ok is None:
         return (returncode == 0), ""
     try:
         ok_set = {int(v) for v in raw_ok}
     except (TypeError, ValueError):
-        # 配置写坏时 fail-closed 回默认判据，绝不因为 YAML 错误放宽成功语义
         logger.warning(f"⚠️ [Tool] {name} 的 ok_returncodes 配置非法，回退默认判据 rc==0")
         return (returncode == 0), ""
     if returncode in ok_set:
@@ -1787,13 +1661,12 @@ async def run_tool(
     import time
 
     started = time.time()
-    # 2026-09-20：外部工具（katana/httpx/nuclei…）同样是对目标的真实网络活动，
-    # 计入进度心跳；否则心跳会把"工具在跑"显示成"尚未发出请求"。
+    # Count into progress heartbeat; otherwise, the heartbeat will show 'tool is running' as 'request not yet sent'.
     try:
         from vulnclaw.core.utils import mark_network_activity
 
         mark_network_activity()
-    except Exception:  # noqa: BLE001 - 打点失败绝不影响工具执行
+    except Exception:  # noqa: BLE001 - Marking failure does not affect tool execution
         pass
     gov = None
     try:
@@ -1805,7 +1678,7 @@ async def run_tool(
         gov = None
 
     ok = False
-    _cancelled = False  # 2026-11-05：预算取消不是工具失败，不得计入治理健康
+    _cancelled = False  # 2026-11-05: Budget cancellation is not tool failure, must not be counted in governance health
     error = ""
     result: Optional[Dict[str, Any]] = None
     try:
@@ -1814,26 +1687,19 @@ async def run_tool(
             stdin_text=stdin_text, env=env, **kwargs
         )
         ok = bool(result.get("success"))
-        # 2026-10-15：把可判定的失败原因（如「输出命中失败标记 '[error]'」）带上，
-        # 让 tool_usage.jsonl 里不再出现 error="" 的无信息失败行（EHole 曾如此）。
+        # 2026-10-15: Include identifiable failure reasons (such as 'output hit failure marker [error]') with
+        # Remove error="" failure lines with no information from tool_usage.jsonl (EHole did that).
         error = str(result.get("error") or result.get("success_reason") or "")
         return result
     except asyncio.CancelledError:
-        # 2026-11-05（ffuf 连败 31 次翻案）：phases_recon 组时间片 wait_for 取消
-        # 是预算管理，不是工具失败——CancelledError 是 BaseException 穿透 except
-        # Exception，ok 恒 False ⇒ 每次取消 = ToolGov 连败+1，结构性永久毒化
-        # （ffuf cf=31，degraded 600s 反复触发）。取消时跳过 post_run。
+        # It's budget management, not tool failure - CancelledError leaks through except
         _cancelled = True
         raise
     finally:
         if gov is not None and not _cancelled:
-            # 2026-11-01：`usage_extra` 让调用方把**只有它才知道**的度量
-            # （nuclei 的 `-sj` 覆盖率/请求数/错误数）带进审计行。
-            # 传 callable 时在 finally 里对 result 求值 —— 覆盖率只有进程跑完
-            # 才拿得到，调用前无从得知。
             try:
                 _ue = usage_extra(result) if callable(usage_extra) else usage_extra
-            except Exception:  # noqa: BLE001 - 度量失败绝不影响主返回
+            except Exception:  # noqa: BLE001 - Failure to measure does not affect the main return
                 _ue = None
             try:
                 gov.post_run(
@@ -1874,9 +1740,6 @@ async def _run_passthrough(
     creationflags = 0
     if _os.name == "nt":
         creationflags = getattr(_sp, "CREATE_NO_WINDOW", 0)
-    # 2026-10-25 P0-2：Windows 上补 CREATE_NEW_PROCESS_GROUP —— 原先这里**只有**
-    # CREATE_NO_WINDOW（只管"不弹黑框"），没有任何进程组边界 ⇒ 工具无法按组收尾，
-    # 且 Ctrl+C 广播会同时打到工具与主进程。
     creationflags |= _child_creation_flags()
     fh = None
     if stdout_path:
@@ -1895,13 +1758,11 @@ async def _run_passthrough(
                         "stdout": "", "stderr": "", "cmd": name}
             _out_s = (out or b"").decode("utf-8", "replace")
             _err_s = (err or b"").decode("utf-8", "replace")
-            # 2026-10-25 P1-1：异步路径同样给三态（success 语义不变）
             _outcome = classify_tool_outcome(proc.returncode, _out_s, _err_s, name)
             _emit_outcome_degraded(name, _outcome)
             return {
                 "success": proc.returncode == 0,
                 "outcome": _outcome,
-                # 2026-10-25 P0-5：证据来源分类（不改 success 语义，只增字段）
                 "evidence_source": classify_evidence_source(name),
                 "returncode": proc.returncode,
                 "stdout": _out_s,
@@ -1916,26 +1777,20 @@ async def _run_passthrough(
                 creationflags=creationflags, **proc_kwargs)
             return {"success": True, "returncode": None, "process": proc, "cmd": name}
     except BaseException:
-        # 2026-10-25：取消/其它异常路径必须清理 —— asyncio.CancelledError 自 Py3.8
-        # 起继承 **BaseException**，现场惯用的 except Exception: 捕不到它
-        # ⇒ 阶段 timebox / Ctrl+C 时子进程继续在后台跑并占住管道与输出文件句柄。
-        # 与同文件 _sandbox_local（:802）同口径：先杀进程树，再原样抛出保持取消语义。
-        # capture=False 分支的 proc 是**故意返回给调用方持有**的（持久会话），
-        # 只有这里真的抛异常时它才无人接管，故同样清理。
+        # 2026-10-25: Cancel/other exception paths must be cleaned up - asyncio.CancelledError since Py3.8
         if proc is not None:
             try:
                 await _kill_process_tree(proc)
-            except Exception:  # noqa: BLE001 - 清理失败不得掩盖原始异常
+            except Exception:  # noqa: BLE001 - Cleanup failure must not mask original exception
                 pass
-        # 2026-10-25 P0-2：取消必须**在账本里可见**（原先零结构化记录 ⇒
-        # 报告/对账器无法区分「工具没跑」与「跑了但被取消」）。
+        # 2026-10-25 P0-2: Cancellation must be **visible in the ledger** (from zero-structured records to
         _emit_tool_cancelled(name, " ".join(argv), sys.exc_info()[1])
         raise
     finally:
         if fh is not None:
             try:
                 fh.close()
-            except Exception:  # noqa: BLE001 - [cleanup] 关闭临时文件句柄失败不得覆盖工具调用结果
+            except Exception:  # noqa: BLE001 - [cleanup] Failure in closing temporary file handles must not override tool call results
                 pass
 
 
@@ -1971,16 +1826,10 @@ async def _run_tool_impl(
     """
     config = load_tool_config(name)
 
-    # ===== G5: 危险操作三级分级（read/write/destructive）+ COMPLIANCE_MODE 硬上限 =====
-    # write/destructive 在 deny 模式下默认拦截，需对应开关或 DANGEROUS_MODE=allow 放行。
     _op_level = grade_danger_op(name)
     if not is_danger_allowed(_op_level):
-        # ⚠️ 2026-10-11 修诊断信息退化：`is_danger_allowed()` 纳入合规硬上限后，
-        #   **本层会抢在下面的 `require_tool_approval` 合规层之前拦下**
-        #   （原先是：本层放行 → 走到合规层 → 由它给出含 `COMPLIANCE_MODE` 的提示）。
-        #   若两条路径共用一条消息，被合规拦时只会显示"需开启 DANGER_LEVEL_*"，
-        #   **把真正的拦截原因藏起来了** —— 而运维排障第一眼要看的正是"为什么被拦"。
-        #   ⇒ 这里按**实际原因**分叉出两条消息，行为不变、诊断信息不丢。
+        # **Hides the real intercept reason** - which is what operations troubleshooting should first look at, "why it was blocked".
+        # ⇒ Branches out into two messages based on **actual reasons**, behavior unchanged, diagnostic info retained.
         if _compliance_blocks_writes():
             _reason = (
                 "（合规模式下危险动作是硬上限，与分级开关无关；"
@@ -1996,26 +1845,11 @@ async def _run_tool_impl(
             "guard_denied": True,
         }
 
-    # ===== 2026-10-03 G-04：这里是 run_tool 唯一的"执行前拦截点" =====
-    # 修复前该函数对 `compliance` 零命中 ⇒ 即便 DANGER_LEVEL_WRITE_ALLOW=1 + DANGEROUS_MODE=allow
-    # （把上面的 G5 分级门打开），COMPLIANCE_MODE 默认 ON 也**完全管不到工具层** ——
-    # 合规模式成了"只对 require_approval 调用点生效"的假闸门。
-    # 现在补上：write/destructive 级工具在合规模式下必须再过一次 DangerGuard
-    # （`require_tool_approval` 会查 danger_guard 的工具画像 + 参数黑名单，
-    #   合规 ON ⇒ 一律拒绝，即"用户显式放行分级门也绕不过合规硬上限"）。
-    # 为什么**分级门**只对 level != read 生效：read 级工具（recon 的 nmap 端口扫描、EHole、
-    # nuclei/katana/httpx…）是**默认档正常扫描能力本身**，对它们整体拦截等于把产品打死；
-    # 它们的越界用法由参数黑名单逐条拦（2026-10-05：read 级同样纳入，见下方 `_needs_approval`）。
+    # Now add: write/destructive tools must pass DangerGuard again in compliance mode
     _args_text = " ".join([
         *(str(a) for a in (args or [])),
         *(str(a) for a in (extra_args or [])),
     ])
-    # 2026-10-05 补：read 级工具**也要**过参数黑名单。
-    # 原判据是 `_op_level != "read"` ⇒ `nmap`（level=read、params=(--script,-sC)）的黑名单
-    # 在本"唯一执行前拦截点"上**从未被查过**（实测：打桩 `require_tool_approval` 后
-    # `run_tool("nmap", ["--script", ...])` 的调用数为 0）⇒ 上面"read 级的越界用法由参数
-    # 黑名单逐条拦"这句此前是不成立的。`require_tool_approval` 对"未登记工具 + 未命中参数"
-    # 恒返回 True ⇒ 纳入 read 级不会误伤 nuclei/katana 这类纯只读工具。
     _needs_approval = _op_level != "read"
     if not _needs_approval:
         try:
@@ -2025,7 +1859,7 @@ async def _run_tool_impl(
             _needs_approval = any(
                 p and p in _args_text for p in (_prof.get("params") or ())
             )
-        except Exception as exc:  # noqa: BLE001 - 画像不可用：维持原判据，与 grade_danger_op 同型降级
+        except Exception as exc:  # noqa: BLE001 - Image is unavailable: maintain original criteria, degrade to the same type as grade_danger_op
             logger.error(f"[Tool] 危险参数画像不可用，{name} 退回分级判据: {exc}")
             _needs_approval = False
     if _needs_approval:
@@ -2044,7 +1878,7 @@ async def _run_tool_impl(
                     "returncode": -1,
                     "guard_denied": True,
                 }
-        except ImportError:  # pragma: no cover - danger_guard 缺失不该静默放行危险动作
+        except ImportError:  # pragma: no cover - danger_guard missing should not silently allow dangerous actions
             logger.error(
                 f"🚫 [Tool] danger_guard 不可用，拒绝执行 {_op_level} 级工具 {name}（fail-closed）"
             )
@@ -2055,7 +1889,7 @@ async def _run_tool_impl(
                 "returncode": -1,
                 "guard_denied": True,
             }
-        except Exception as exc:  # noqa: BLE001 - 审批异常按 fail-closed 处理危险动作
+        except Exception as exc:  # noqa: BLE001 - Handle approval exceptions with fail-closed for dangerous actions
             logger.error(f"🚫 [Tool] DangerGuard 审批异常，拒绝执行 {name}: {exc}")
             return {
                 "success": False,
@@ -2065,9 +1899,7 @@ async def _run_tool_impl(
                 "guard_denied": True,
             }
 
-    # ===== 远程任务委派路由 =====
-    # 若 .env 里 REMOTE_TASK_ROUTING 配置了该工具，优先尝试交给远程 AI Agent 执行。
-    # 远程 Agent 执行等同于本地执行危险载荷，必须显式过 DangerGuard（默认 deny）。
+    # Remote Agent execution equals local execution of dangerous payloads, must explicitly pass DangerGuard (default deny).
     remote_agent_name = settings.remote_task_routing.get(name)
     if remote_agent_name is not None:
         from vulnclaw.core.danger_guard import guard
@@ -2095,13 +1927,8 @@ async def _run_tool_impl(
             return remote_result
         logger.info(f"🔁 [Tool] {name} 远程委派失败，回退本地执行")
 
-    # ===== 2026-10-18：本地直通名（脚本基准框架专用）=====
-    # scripts/ctf_benchmark.py 起本地 fixture / 调本仓扫描器，此前直连 subprocess，
-    # 被治理守卫（test_direct_subprocess_calls_do_not_grow）拦下后改走 run_tool。
-    # 这两个名不在 tools.yaml 治目里（它们不是外置工具，是本仓自身的执行面），
-    # 但必须同样过治理三件事（pre_run 完整性抽检/post_run 健康/调用审计）——
-    # 上方 gov.pre_run/post_run 对任意 name 都生效，无需豁免。执行细节：
-    # cwd / env / capture 是脚本基准的既有时序需求，直通分支在此统一收口。
+    # Redirected after intercepted by governance guard (test_direct_subprocess_calls_do_not_grow) to run_tool.
+    # But it must also pass three governance checks (pre_run integrity check/post_run health/call audit) -
     if name in ("__ctf_fixture__", "__ctf_scanner__"):
         return await _run_passthrough(name, args or [], timeout or 60,
                                       cwd=kwargs.get("cwd"),
@@ -2113,23 +1940,18 @@ async def _run_tool_impl(
     if config is None:
         config = await _discover_tool(name)
     if not config:
-        # A5.5: 无配置（工具未安装）→ 附降级说明
-        # 2026-10-25 P0-2：改走**可取消**封装（原 to_thread 版取消后子进程继续跑 ⇒ 泄漏）
         return _attach_fallback(name, await _raw_command_async(name, args or [], timeout or 60))
 
-    # 解析工具路径（「配置 executable → 注册名」两段回退，见 resolve_configured_tool）
     tool_path = resolve_configured_tool(name, config)
     if not tool_path:
-        # A5.5: 工具缺失 → 统一失败构造（记录统计 + 降级说明）
+        # A5.5: Missing tool → unified failure construction (record statistics + downgrade explanation)
         return _finalize_failure(name, f"未找到工具: {name}")
 
-    # 自动扫描得到的条目在首次调用时补充能力指纹（offload 线程池，不阻塞事件循环）。
     if primary_config is None and "capabilities" not in config:
         capabilities = await asyncio.to_thread(_probe_capabilities, tool_path)
         if capabilities is None:
             return _attach_fallback(
                 name,
-                # 2026-10-25 P0-2：改走**可取消**封装（见 _raw_command_async）
                 await _raw_command_async(
                     name, (args or []) + (extra_args or []), timeout or 60
                 ),
@@ -2142,7 +1964,6 @@ async def _run_tool_impl(
         _write_auto_config(auto_tools)
         _CONFIG_CACHE.pop(str(TOOLS_AUTO_CONFIG_PATH), None)
 
-    # 合并参数
     default_args = config.get("default_args", "").split()
     if args is None:
         args = default_args.copy()
@@ -2156,15 +1977,11 @@ async def _run_tool_impl(
     output_format = config.get("output_format", "text")
     output_file_enabled = config.get("output_file", False)
 
-    # 构建命令
     cmd = _build_command(tool_path, args)
     cmd_str = " ".join(cmd)
 
     logger.debug(f"🔧 [Tool] {name}: {cmd_str}")
 
-    # 2026-10-25 P0-2：登记「当前工具名」到 contextvar —— 底层执行层（_sandbox_local）
-    # 需要知道是哪个工具被取消了，但 sandbox_run 是既有公共接口（exploit_verify 在用）
-    # ⇒ 改签名会打破既有调用点 ⇒ 用 contextvar 零签名变更。
     _tool_token = _CURRENT_TOOL.set(name)
 
     try:
@@ -2175,14 +1992,8 @@ async def _run_tool_impl(
             logger.warning(f"⏰ [Tool] {name} 超时 ({timeout}s)")
             return _finalize_failure(name, f"Timeout after {timeout}s", -1, cmd_str)
 
-        # ⚠️ 2026-10-09 修缺陷 C（Medium）：原先截断是**静默**的 ——
-        #   消费者拿到 5000 字符残片，无法区分「工具只输出了这么多」和
-        #   「被我们砍了」；而 `output_file` 默认又是 False（:219）
-        #   ⇒ 完整输出既不进 stdout（被砍）也不落文件（没开）⇒ **彻底丢失**。
-        #   加截断标记后至少可识别（落盘与否是另一项独立决策）。
-        # 2026-10-15：成功判据改为可配置（见 _judge_tool_success 的长注释）。
-        # 未声明 ok_returncodes / fail_output_markers 的工具走历史路径 rc==0，行为不变。
-        # ⚠️ 必须传**截断前**的 stdout_text/stderr_text：失败标记有可能落在 5000 字符之后。
+        # Tools without declared ok_returncodes/fail_output_markers follow historical path rc==0, behavior unchanged.
+        # ⚠️ Must pass **pre-truncated** stdout_text/stderr_text: failure markers may fall after 5000 characters.
         _success, _success_reason = _judge_tool_success(
             name, returncode, stdout_text, stderr_text, config)
         result = {
@@ -2192,35 +2003,28 @@ async def _run_tool_impl(
             "output": None,
             "output_file": None
         }
-        # 2026-10-26（体检报告 P1 收口）：生产主路径的**成功/跑完**返回也必须带
-        # outcome 三态与 evidence_source 归属 —— 此前只接在 _raw_command /
-        # _run_passthrough 兜底分支 ⇒ P0-3「失败即失败」（rc==0 且空 ⇒ failed）
-        # 与 P0-5「证据来源」在真实工具调用上从不生效（实测 keys 无此二字段）。
-        # 注意顺序：用**截断前**的 stdout_text/stderr_text 判 empty（截断标记
-        # 本身会写进 stdout，会让"空输出"误判成 ok）。
+        # 2026-10-26 (closing report P1): Main path production returns must also include success/completion
+        # _run_passthrough fallback branch ⇒ P0-3 'Failure is failure' (rc==0 and empty ⇒ failed)
+        # Note the order: Use **pre-truncated** stdout_text/stderr_text to judge empty (truncation marker
         try:
             result["outcome"] = classify_tool_outcome(
                 returncode, stdout_text, stderr_text, name)
-        except Exception:  # noqa: BLE001 - 分类失败不得影响主返回
+        except Exception:  # noqa: BLE001 - Categorization failure must not affect main return
             result["outcome"] = classify_tool_outcome(returncode, "", "", name)
         try:
             result["evidence_source"] = classify_evidence_source(name)
-        except Exception:  # noqa: BLE001 - 证据来源分类失败回落默认值，不得影响主返回
+        except Exception:  # noqa: BLE001 - Fallback to default value for evidence source classification without affecting main return
             result["evidence_source"] = _EVIDENCE_SOURCE_FALLBACK
         if _success_reason:
             result["success_reason"] = _success_reason
-        # 截断 + 标记（抽成独立函数以便**行为测试**直接调用 ——
-        # 若内联在此，测试只能做源码文本匹配，而文本匹配拦不住"删字段"这类变异）
         result.update(_truncate_with_marks(stdout_text, stderr_text))
-        # A5.5: 统一记录调用结果；失败时附降级路径
+        # A5.5: Record call results uniformly; include fallback path on failure
         record_tool_result(name, result["success"])
         if not result["success"]:
             _attach_fallback(name, result)
 
-        # 解析输出
         if output_format == "json" and stdout_text.strip():
             try:
-                # 支持多行 JSON（每行一个 JSON 对象）
                 if "\n" in stdout_text.strip():
                     result["output"] = [json.loads(line) for line in stdout_text.strip().split("\n") if line.strip()]
                 else:
@@ -2232,23 +2036,21 @@ async def _run_tool_impl(
         elif output_format == "text":
             result["output"] = stdout_text
 
-        # 如果输出文件模式，尝试从 stderr 或命令行提取文件路径
         if output_file_enabled and not result["success"]:
-            # 某些工具会把输出文件路径打印到 stderr
             file_match = re.search(r'[A-Za-z]:\\.+\.(json|txt|log)', stderr_text)
             if file_match:
                 result["output_file"] = file_match.group(0)
 
         return result
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt main process
         logger.error(f"❌ [Tool] {name} 执行失败: {e}")
         return _finalize_failure(name, str(e), cmd=cmd_str)
     finally:
-        # 2026-10-25 P0-2：复位 contextvar（否则下一个工具会读到上一个的名字）
+        # 2026-10-25 P0-2: Reset contextvar (otherwise the next tool will read the previous name)
         try:
             _CURRENT_TOOL.reset(_tool_token)
-        except Exception:  # noqa: BLE001 - contextvar 复位失败不能污染主返回路径
+        except Exception:  # noqa: BLE001 - contextvar reset failure must not pollute main return path
             pass
 
 
@@ -2259,23 +2061,9 @@ def list_tools() -> List[str]:
     return list(tools.keys())
 
 
-# 自动发现改为**惰性**（2026-10-14）。
 #
-# 原先 L1218 在 import 时无条件执行 discover_auto_tools()，即每次
-# `python -c "import vulnclaw..."` / `scan.py --help` 都要 rglob 整个 thirdparty/
-# （实测 13,177 个条目 + 每项 stat() ≈ 2.7 s），使 `scan.py scan --help` 冷启长期
-# 贴在 8~14 s，测试里 10 s 的子进程预算（tests/test_sprint3.py:257、
-# tests/test_sprint2.py:891）长期处于临界、随机打红。
 #
-# 语义保持不变：
-#   • `_load_config_file(TOOLS_AUTO_CONFIG_PATH)` 首次被调用时先补一次发现
-#     ⇒ 凡是读 tools_auto.yaml 的路径（load_tool_config / resolve_tool_path /
-#     tool_available / list_tools）行为与之前完全一致；
-#   • 发现幂等（实测二次调用 entries 相同、tools_auto.yaml 内容不变）
-#     ⇒ 「提前」与「延后」执行结果无差别；
-#   • 依旧只执行一次（模块级哨兵），且异常绝不影响主流程。
 #
-# 收益：纯 CLI 解析 / 纯 --help / 纯 import 不再为不需要的扫盘付 ~2.7 s。
 _AUTO_DISCOVERY_DONE = False
 
 
@@ -2287,31 +2075,21 @@ def _ensure_auto_discovery() -> None:
     _AUTO_DISCOVERY_DONE = True
     try:
         discover_auto_tools()
-    except Exception:  # noqa: BLE001 - 发现是增强项，任何异常都不得影响主流程
+    except Exception:  # noqa: BLE001 - If discovered as an enhancement item, any exception must not affect main process
         logger.warning("⚠️ [Tool] 自动发现执行失败（已忽略，不影响工具执行）")
 
 
-# ===== 证据来源分类（P0-5，2026-10-25） =====
-# 为什么必须有这个字段：CAP 文档的核心分歧「95.83% 与 7/72 哪个是真实能力」
-# 之所以无法收敛，是因为「这条 finding 是靠知识库查出来的，还是靠主动探测出来的」
-# **没有字段可区分**。有了它，能力隔离才是可计算而不是可争论。
+# Why this field is necessary: Core disagreement in CAP document '95.83% vs 7/72 which is the real capability'
 #
-# 四类（封闭集合，不允许自由文本 —— 自由文本会让口径无法统计）：
-#   kb_lookup     知识库/签名匹配：nuclei 模板、CVE 索引、组件版本比对
-#   http_probe    主动 HTTP 探测：差分/回显/时间盲注，直接对目标发请求
-#   tool_output   外部工具输出：nmap/ffuf/sqlmap 跑完的结果
-#   ai_inference  AI 推断：agent 提议、LLM 判定
 #
-# 分类依据是 **capability**（治目 tool_directory.yaml 的声明），不是工具名硬编码表：
-# 能力是稳定语义，换个二进制名分类不变；硬编码工具名会在新增工具时立刻漂移。
+# Classification is based on **capability** (statement in tool_directory.yaml), not hard-coded tool name table:
+# Capability is a stable semantics, changing binary name does not change classification; hard-coded tool name will drift immediately when adding new tools.
 _EVIDENCE_SOURCE_BY_CAPABILITY = {
-    # —— 知识库 / 签名匹配 ——
     "template_scan": "kb_lookup",
     "dependency_manifest": "kb_lookup",
     "component_cve": "kb_lookup",
     "sast": "kb_lookup",
     "secret_scan": "kb_lookup",
-    # —— 主动 HTTP 探测 ——
     "sqli": "http_probe",
     "sqli_deep": "http_probe",
     "xss": "http_probe",
@@ -2327,7 +2105,6 @@ _EVIDENCE_SOURCE_BY_CAPABILITY = {
     "open_redirect": "http_probe",
     "idor": "http_probe",
     "file_upload": "http_probe",
-    # —— 外部工具输出 ——
     "port_scan": "tool_output",
     "dir_brute": "tool_output",
     "endpoint_discovery": "tool_output",
@@ -2340,17 +2117,21 @@ _EVIDENCE_SOURCE_BY_CAPABILITY = {
     "param_discovery": "tool_output",
     "fingerprint": "tool_output",
     "java_deser_payload": "tool_output",
+    "dotnet_deser_payload": "tool_output",
+    # 2026-11-26 P2 数据面旁路（promptfoo/gatus）+ 存量补齐
+    # （守卫 test_every_registered_tool_is_classified：ysoserial_net/kics/osv-scanner）
+    "prompt_regression": "tool_output",
+    "asset_monitoring": "tool_output",
+    "iac_scan": "tool_output",
+    "dep_vuln_scan": "tool_output",
     "host_forensics": "tool_output",
     "local_fixture": "tool_output",
     "ctf_scan_wrapper": "tool_output",
-    # —— AI 推断 ——
     "ai_orchestrator": "ai_inference",
     "llm_verify": "ai_inference",
     "agent_dive": "ai_inference",
 }
 
-#: 未知能力的兜底：显式标注为 tool_output（外部工具默认口径），
-#: **不许静默返回空串** —— 空串会让统计口径出现无法解释的缺口。
 _EVIDENCE_SOURCE_FALLBACK = "tool_output"
 
 
@@ -2362,18 +2143,11 @@ def classify_evidence_source(tool_name: str, capability: str = "") -> str:
     """
     cap = str(capability or "").strip()
     if not cap:
-        # 权威是 **治目** core/data/tool_directory.yaml（不是 thirdparty/tools.yaml
-        # —— 那是运行配置，没有 capability 字段，用它会全部落到 fallback）。
         try:
-            # 2026-10-26 P1（体检报告复核）：原 `ToolGovernance()` 每次调用都新建
-            # 实例 ⇒ `_dir_cache` 为空 ⇒ 每次都重新 yaml.safe_load 治目（实测
-            # 23.9 ms/次）。本函数被设计成"每次工具调用都带"的执行面字段，
-            # 批量调用（nuclei 批量、ffuf 循环）下是可观的固定开销。
-            # 改用进程级单例 `get_governance()`（tool_governance.py:456 本就有）。
             from vulnclaw.core.tool_governance import get_governance
             ent = get_governance().get_tool(str(tool_name or "")) or {}
             cap = str(ent.get("capability") or "")
-        except Exception:  # noqa: BLE001 - 分类失败不得影响工具调用
+        except Exception:  # noqa: BLE001 - Classification failure must not affect tool invocation
             cap = ""
     if cap:
         src = _EVIDENCE_SOURCE_BY_CAPABILITY.get(cap)

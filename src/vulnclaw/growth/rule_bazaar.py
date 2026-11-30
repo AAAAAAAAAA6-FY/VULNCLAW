@@ -30,12 +30,11 @@ import yaml
 
 from vulnclaw.core.logger import logger
 
-# 跨进程文件锁（可选依赖）：索引的「读-改-写」与追加写必须互斥 —— 否则并发时
-# record_outcome 的整表重写会截断并覆盖 import_rules 刚追加的行（2026-09-18 修）。
+# Inter-process file lock (optional dependency): Index's 'read-modify-write' and append write must be mutually exclusive —— otherwise concurrent
 try:
     import portalocker
     _HAS_PORTALOCKER = True
-except ImportError:  # pragma: no cover - 依赖缺失时退化为"仅原子替换"（不撕裂，但不互斥）
+except ImportError:  # pragma: no cover - Degraded to 'only atomic replacement' (not torn, but not mutually exclusive) when dependencies are missing
     portalocker = None
     _HAS_PORTALOCKER = False
 
@@ -46,11 +45,6 @@ _VALID_SEVERITY = {"info", "low", "medium", "high", "critical"}
 _SOURCE_REPUTATION = {"github_verified": 3, "community": 2, "local": 1}
 
 
-# 指纹只允许由"规则内容"决定。以下字段随**导入时刻/来源/成长统计**变化，一旦纳入指纹：
-#   · 生产：同一规则跨秒再导入会算出不同指纹 ⇒ 去重失效、池内重复堆积；
-#   · 测试：test_duplicate_skipped 在"两次导入跨秒"时随机变红（全量并行下 IO 压力大
-#     更容易跨秒，表现为"单独跑绿、全量随机红"）。
-# 2026-09-18 修复：原先指纹对**整个 rule dict**（含 added_ts）做 SHA256。
 _VOLATILE_FINGERPRINT_FIELDS = (
     "added_ts", "success_hits", "fp_hits", "source", "reputation", "fingerprint",
 )
@@ -127,7 +121,6 @@ class RuleBazaar:
         os.makedirs(self.pool_dir, exist_ok=True)
         self.index_path = os.path.join(self.pool_dir, "pool_index.jsonl")
 
-    # ---------------- 导入 ----------------
     def import_rules(self, pattern: str, source: str = "local") -> Dict[str, Any]:
         """导入匹配 glob 的规则文件入池（校验 + 去重指纹）。"""
         files = sorted(glob.glob(pattern, recursive=True))
@@ -178,7 +171,6 @@ class RuleBazaar:
                     continue
         return False
 
-    # ---------------- 读取 ----------------
     def rows(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         if not os.path.exists(self.index_path):
@@ -223,10 +215,7 @@ class RuleBazaar:
             replaced = True
         if not replaced:
             return False
-        # 2026-09-18：整表重写必须**原子**且与追加写互斥。原实现直接 open(index_path,"w")
-        # 覆盖，而 import_rules() 用 open(...,"a") 追加写同一文件 ⇒ 两者并发时
-        # 「读-改-写」会截断并覆盖对方刚追加的行（TOCTOU + 非原子写）⇒ 已导入规则 /
-        # 成长计数被静默抹掉（去重指纹随行消失，后续重复入库）。
+        # 2026-09-18: Table rewrite must be **atomic** and mutually exclusive with append write. Original implementation directly open(index_path,"w")
         self._rewrite_index(rows)
         return True
 
@@ -243,7 +232,7 @@ class RuleBazaar:
                 if _HAS_PORTALOCKER:
                     try:
                         portalocker.lock(fh, portalocker.LOCK_EX)
-                    except Exception as exc:  # noqa: BLE001 - 锁不可用不阻断写入
+                    except Exception as exc:  # noqa: BLE001 - Write not blocked if lock is unavailable
                         logger.debug(f"rule_bazaar: 索引写锁不可用（继续原子替换）: {exc}")
                 fh.write(payload)
                 fh.flush()
@@ -253,10 +242,9 @@ class RuleBazaar:
             if os.path.exists(tmp):
                 try:
                     os.remove(tmp)
-                except OSError as exc:  # noqa: BLE001 - 残留 tmp 无害
+                except OSError as exc:  # noqa: BLE001 - Leftover tmp files are harmless
                     logger.debug(f"rule_bazaar: 清理临时索引失败（忽略）: {exc}")
 
-    # ---------------- 复用池 ----------------
     def export_pool(self, out_dir: Optional[str] = None, top_k: int = 50) -> Dict[str, Any]:
         """把排名靠前的规则落为 nuclei 可加载的 YAML 文件（供 -t 目录复用）。"""
         out_dir = os.path.abspath(out_dir or os.path.join(self.pool_dir, "export"))

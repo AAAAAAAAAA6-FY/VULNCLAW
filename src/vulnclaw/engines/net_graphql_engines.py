@@ -20,31 +20,20 @@ from vulnclaw.core.logger import logger
 from vulnclaw.engines.base import BaseEngine
 from typing import Dict, List, Optional, Tuple
 
-# 2026-10-31 fixer8791net（线2 根因②）：内省查询需要走 GET query-string 变体
-# （见 test_introspection 内注释），这里需要 URL 编码。
 from urllib.parse import urlencode as _urlencode
 
 
 # ---------------------------------------------------------------------------
-# 2026-11-09（GraphQL 端点判据副本统一）：本模块此前自带一份与
-# api_security_engines._graphql_probe_positive 语义不一致的判据副本
-# （裸 'data' in text / 'graphql' in text.lower() 子串 + 路径子串零请求判真）。
-# 探针实证（_probe_gql_fix）：/search?q=query 与 /graph 在 HTML 404 响应下仍判 True。
-# 统一修法：本文件只保留一份判据实现 _graphql_response_is_graphql，语义与
-# api_security_engines._graphql_probe_positive 逐条对齐（status 200/400、
-# __typename 子串、JSON 顶层 data/errors 键），并带两处有意差异（超集）：
-#   ① JSON 数组（HTTP JSON batch）任一元素为含 data/errors 键的 dict 也判 True
-#      —— 旧判据靠裸子串 'data' in text 恰好覆盖批量世界，收紧后必须显式保留，
-#      否则 graphql_http_batch_supported 等 scan 正例在发现阶段即 FN；
-#   ② 路径零请求判真收窄为「URL 路径段 == 候选端点名」精确匹配
-#      （见 _is_graphql_endpoint 注释），不再接受参数区/子串碰撞。
+# Unified approach: This file retains only one implementation of the criterion _graphql_response_is_graphql, with the same semantics and
+# —— Old criteria relied on the bare string 'data' in text to cover a batch of worlds, after tightening it must be explicitly retained.
+# Otherwise, scans like graphql_http_batch_supported will be FN in the discovery phase.
 # ---------------------------------------------------------------------------
 def _graphql_response_is_graphql(status: int, text: str) -> bool:
     """GraphQL 探针应答判定（与 api_security_engines._graphql_probe_positive 对齐）。
 
     判据：status 为 200/400，且（含 __typename 子串，或整体可解析为 JSON 且
     顶层为 dict 含 data/errors 键，或顶层为 list 且任一元素为含 data/errors
-    键的 dict —— HTTP JSON batch）。刻意保留 data:null 为 True（合法 GraphQL
+    键的 dict —— HTTP JSON batch）。2026-11-16 残留修复：裸 data:null 无 errors 判 False；data:null 且有 errors 仍 True（合法 GraphQL
     响应，要求非 null 会引入假阴性，与 api_security 侧产品决策一致）。
     """
     if status not in (200, 400):
@@ -53,18 +42,108 @@ def _graphql_response_is_graphql(status: int, text: str) -> bool:
         return True
     try:
         obj = json.loads(text)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         return False
+    def _elem_is_graphql(e):
+        if not isinstance(e, dict):
+            return False
+        if "errors" in e:
+            return True
+        # 2026-11-16 residual fix (aligned with api_security side): bare
+        # data:null without errors is rejected; errors keep True.
+        return "data" in e and e["data"] is not None
+
     if isinstance(obj, dict):
-        return "data" in obj or "errors" in obj
+        return _elem_is_graphql(obj)
     if isinstance(obj, list):
-        return any(isinstance(e, dict) and ("data" in e or "errors" in e) for e in obj)
+        return any(_elem_is_graphql(e) for e in obj)
     return False
 
 
 class GraphQLEngine(BaseEngine):
     name = "graphql"
     description = "GraphQL 攻击检测引擎"
+
+    # —— 模式C（2026-11-23 接线 graphql 批量/建议/面板族，只背书不替代）——
+    NUCLEI_TEMPLATE_IDS = (
+        "graphql-alias-batching", "graphql-array-batching", "graphql-field-suggestion",
+        "graphiql-exposure", "graphql-voyager", "apollo-sandbox-ui-exposed",
+    )
+    NUCLEI_REQUIRED_SLICES = ("http/misconfiguration",)
+    _TOOL_BACKING_TYPES_BY_TEMPLATE = {
+        "graphql-alias-batching": ("GraphQL 别名碰撞攻击",),
+        "graphql-array-batching": ("GraphQL 请求级批量",),
+        "graphql-field-suggestion": ("GraphQL 字段建议泄漏",),
+        "graphiql-exposure": ("GraphQL 端点发现",),
+        "graphql-voyager": ("GraphQL 端点发现",),
+        "apollo-sandbox-ui-exposed": ("GraphQL 端点发现",),
+    }
+
+    @staticmethod
+    def _tool_origin(url: str) -> str:
+        """提取 scheme://netloc（小写），用于同源比对。"""
+        try:
+            from urllib.parse import urlsplit
+            _p = urlsplit(str(url or '').strip())
+            return f'{_p.scheme.lower()}://{_p.netloc.lower()}'
+        except Exception:
+            return ''
+
+    def _apply_tool_backing_graphql(self, findings: List[Dict], target: str = '') -> List[Dict]:
+        """给 GraphQL 限流面/发现行补 nuclei 模板出处（模式C：只背书、不替代）。
+
+        2026-11-23 接线（inject-audit-r2 审计结论）：
+        · alias/请求级批量 ← graphql-alias-batching / graphql-array-batching（info，面板线）；
+        · 字段建议泄漏 ← graphql-field-suggestion（matcher "Did you mean" 与引擎同 token）；
+        · 端点发现 ← graphiql-exposure / graphql-voyager / apollo-sandbox-ui-exposed（low，
+          暴露事实背书，仿 dependency_manifest 先例）；
+        · 模板恒打 /graphql、/api/graphql 固定路径，引擎端点是真实发现端点
+          ⇒ 只能按 origin 级对齐，范围 same-origin；
+        · 内省开启/递归查询/敏感字段/IDOR 行无同事实模板 ⇒ 如实不背书；
+        · graphql-playground severity=unknown ⇒ 任何线都不可达，不接（防假覆盖）；
+        · 只补出处：不改 severity / type / confidence，不新增条目，零网络请求。
+        """
+        if not findings:
+            return findings
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                target,
+                template_any=self.NUCLEI_TEMPLATE_IDS,
+                require_slices=self.NUCLEI_REQUIRED_SLICES,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'GraphQL 工具背书查询失败: {e}')
+            return findings
+        if not _hits:
+            return findings
+        for _f in findings:
+            if not isinstance(_f, dict) or not _f:
+                continue
+            _ftype = str(_f.get('type') or '')
+            _forigin = self._tool_origin(str(_f.get('url') or ''))
+            if not _ftype or not _forigin:
+                continue
+            for _h in _hits:
+                _tid = str(_h.get('template_id') or '').strip()
+                _prefixes = self._TOOL_BACKING_TYPES_BY_TEMPLATE.get(_tid)
+                if not _prefixes or not any(_ftype.startswith(_p) for _p in _prefixes):
+                    continue
+                _h_url = str(_h.get('url') or '') or str(_h.get('parameter') or '')
+                if self._tool_origin(_h_url) != _forigin:
+                    continue
+                _f['judged_by'] = 'tool:nuclei'
+                _f['template_id'] = _tid
+                _f['tool_severity'] = _h.get('severity')
+                _f['tool_endorsement_scope'] = 'same-origin'
+                _f['evidence'] = str(_f.get('evidence') or '') + (
+                f"；工具模板 {_tid} 独立命中同一事实（模板档位 {_h.get('severity')}，"
+                    '同主机 GraphQL 面）'
+                )
+                break
+        return findings
 
     GRAPHQL_PATHS = [
         "/graphql", "/graphiql", "/playground", "/gql",
@@ -127,11 +206,6 @@ class GraphQLEngine(BaseEngine):
         return None
 
     async def _is_graphql_endpoint(self, url: str, session) -> bool:
-        # 2026-11-09 终态：路径一律不做零请求判真 —— 判真只来自真实 POST 探针
-        # 的响应（status 200/400 且 __typename / JSON data|errors 键）。
-        # 理由：路径名只回答「像不像 GraphQL 端点」，不回答「是不是」；
-        # 恰好同名的普通页面（如某静态 /graph 页返回 JSON data 字段）会构成
-        # 事实 FP 面，探针多花 1 次请求换 FP 清零是划算交易。
 
         try:
             resp = await async_post(
@@ -149,7 +223,7 @@ class GraphQLEngine(BaseEngine):
 
             if _graphql_response_is_graphql(status, text):
                 return True
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
         return False
 
@@ -161,34 +235,19 @@ class GraphQLEngine(BaseEngine):
         endpoints = []
         base = base_url.rstrip('/')
 
-        # 2026-10-31 fixer8791net（poc_meta_lab 8791 归因，线2 根因①）：
-        # V100 的 global_scan 会把**子页 URL** 当 target 喂进来
         # （phases_taskgen.py:3452-3460，`/graphql` → global_scan(target=_etarget)）。
-        # 而本方法原实现是 `base + path` 硬拼 ⇒ target=http://…/api/graphql 时探测的是
-        # /api/graphql/graphql、/api/graphql/graphiql …（靶场实测全 404）
         # ⇒ endpoints=[] ⇒ net_graphql_engines.py:789 `if not endpoints: return findings`
-        # ⇒ 复扫 graphql 在 /api/graphql 上 ran 但 findings=0（duration 仅 0.075s）。
-        # 实测：discover_endpoints(BASE) → [BASE+/api/graphql]；
         #       discover_endpoints(BASE+/api/graphql) → []。
-        # 修法（与 engines/leak_logic_engines.py:24-50 的 origin 兜底同构）：
-        #   ① 先判「target 自身是不是 GraphQL 端点」（_is_graphql_endpoint，自带
-        #      GRAPHQL_PATHS 子串短路 + __typename 探测），是就直接采纳；
-        #   ② 否则回退到 origin（scheme://host[:port]）再遍历 GRAPHQL_PATHS。
-        # 只增不删：原遍历逻辑与返回语义一字未改。
+        # ② Otherwise, fallback to origin (scheme://host[:port]) and traverse GRAPHQL_PATHS again.
         try:
             if await self._is_graphql_endpoint(base, session):
                 logger.info(f"🎯 发现 GraphQL 端点（target 自身）: {base}")
                 return [base]
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
 
-        # ② origin 兜底（**只在 origin 自身确实是 GraphQL 端点时才采纳**）。
-        # 刻意**不改** base：实测踩过 —— 无条件 `base = _origin` 会让任意子页
-        # （如 http://host/safe）都在 origin 上找到 /graphql 并判定内省开启，
-        # 直接打破 tests/test_engines_core.py:1809
-        # `assert eng.scan(f"{lab_base}/safe") == []`（该断言守的就是"非 GraphQL
-        # 目标不得报 GraphQL"）。① 已覆盖 8791 这条线（target 自身就是 /api/graphql），
-        # 因此 ② 只保留"origin 自证为真"这条窄路径，行为与原实现一致地保守。
+        # The target must not report GraphQL"). ① The line 8791 is already covered (the target itself is /api/graphql),
+        # Therefore, only retain the narrow path "origin proves to be true", consistent with the original implementation in behavior.
         _parts = base.split('/')
         _origin = '/'.join(_parts[:3]) if len(_parts) >= 3 and base.startswith('http') else base
         if _origin and _origin != base:
@@ -196,7 +255,7 @@ class GraphQLEngine(BaseEngine):
                 if await self._is_graphql_endpoint(_origin, session):
                     logger.info(f"🎯 发现 GraphQL 端点（origin）: {_origin}")
                     return [_origin]
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug("suppressed exception (engine audit)")
 
         for path in self.GRAPHQL_PATHS:
@@ -227,7 +286,7 @@ class GraphQLEngine(BaseEngine):
                     if _graphql_response_is_graphql(test_status, test_text):
                         endpoints.append(test_url)
                         logger.info(f"🎯 发现 GraphQL 端点: {test_url}")
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug("suppressed exception (engine audit)")
         return endpoints
 
@@ -260,21 +319,13 @@ class GraphQLEngine(BaseEngine):
         }
 
         for query in self._introspection_queries():
-            # 2026-10-31 fixer8791net（线2 根因②）：
-            # 原实现**只**发 POST json={"query": ...}。但大量 GraphQL 端点（含
             # poc_meta_lab /api/graphql，scripts/poc_meta_lab.py:299 `q = p.get("query")`）
-            # **只读 query-string 的 query 参数、不解析 JSON body** ⇒ POST 恒回
-            # {"data":{}} ⇒ `__schema` 判据永不成立 ⇒ 内省开启检测整轮零命中
-            # （实测：POST json → 200 {"data":{}}；GET ?query=<urlencoded> →
             #  200 {"data":{"__schema":{"queryType":{"name":"Query"}}}}）。
-            # 修法：同一条 query 先试 POST，未命中再试 GET ?query=（GET 是 GraphQL
-            # 规范里的标准传输方式，且只读端点不会因 GET 产生副作用）。
             for _mk in self._introspection_responses(endpoint, query, session):
                 try:
-                    # 用**零参协程工厂**而不是裸协程对象：命中即 break 时未取用的
-                    # 那个协程根本还没被创建，不会留下 "never awaited" 警告。
+                    # The coroutine hasn't been created yet, so no "never awaited" warning will be left.
                     resp = await _mk()
-                except Exception:  # noqa: BLE001 - T15: 单个传输失败不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Single transmission failure must not interrupt the main process
                     logger.debug("suppressed exception (engine audit)")
                     continue
 
@@ -327,16 +378,13 @@ class GraphQLEngine(BaseEngine):
 
                             logger.info(f"   📊 内省开启: {result['type_count']} 个类型, {result['field_count']} 个查询字段")
                             break
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                         logger.debug("suppressed exception (engine audit)")
                 if result["enabled"]:
                     break
         return result
 
-    # 2026-10-31 fixer8791net：GraphQL 规范要求的**完整内省查询**（`__schema` 下必须
-    # 带子选择集，裸 `query { __schema }` 是非法查询）。靶场 poc_meta_lab /api/graphql
-    # （scripts/poc_meta_lab.py:299）只判 `"__schema" in q` ⇒ 用这个规范串既能过真实
-    # GraphQL 服务、也能过只读 query-string 的简化靶点；`__typename` 同理。
+    # 2026-10-31 fixer8791net: The complete introspection query required by the GraphQL specification (`__schema` must)
     _INTROSPECTION_PROBE_QUERY = (
         'query { __schema { queryType { name } mutationType { name } '
         'subscriptionType { name } types { name kind } } }'
@@ -358,13 +406,11 @@ class GraphQLEngine(BaseEngine):
             out.append(lambda: async_get(
                 f"{endpoint}{sep}{_urlencode({'query': query})}",
                 session=session, timeout=10, no_dedup=True))
-            # 追加**规范完整内省串**的 GET 变体：既满足真实 GraphQL 服务的子选择集要求，
-            # 也能命中「只判 __schema 子串」的简化靶点（见 _INTROSPECTION_PROBE_QUERY 注释）。
             if self._INTROSPECTION_PROBE_QUERY != query:
                 out.append(lambda: async_get(
                     f"{endpoint}{sep}{_urlencode({'query': self._INTROSPECTION_PROBE_QUERY})}",
                     session=session, timeout=10, no_dedup=True))
-        except Exception:  # noqa: BLE001 - 构造失败就只发 POST，行为与改前一致
+        except Exception:  # noqa: BLE001 - If construction fails, only send POST, consistent with the behavior before the change
             logger.debug("suppressed exception (engine audit)")
         return out
 
@@ -394,10 +440,8 @@ class GraphQLEngine(BaseEngine):
                 status = resp.status
                 text = await resp.text()
 
-            # 超时判定（2026-09-30）：async_post 超时会**返回** status=0 +
-            # "[REQUEST-FAILED] Timeout after Ns" 而**不是抛异常** ⇒ 原先的
-            # `except asyncio.TimeoutError` 恒不可达，且真实超时时 status=0 会让下面
-            # 的 `if status == 200` 直接跳过 ⇒ 目标挂死时这条 High 级 DoS 面静默零发现。
+            # Timeout judgment (2026-09-30): async_post timeout will return status=0 +
+            # `except asyncio.TimeoutError` is always unreachable, and a real timeout with status=0 will let the following
             if is_timeout_result((status, text)):
                 return {
                     'url': endpoint,
@@ -427,8 +471,8 @@ class GraphQLEngine(BaseEngine):
                         'elapsed': elapsed,
                         'recommendation': '启用查询复杂度限制'
                     }
-        # 见 docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md —— 原 `except asyncio.TimeoutError:` 分支恒不可达（async_post 超时是**返回值**而非异常，见 `core/utils.is_timeout_result`）；该语义已上移到本函数开头的 `is_timeout_result` 判定，删除死代码避免误导。
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        # See docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md —— The original `except asyncio.TimeoutError:` branch is always unreachable (async_post timeout is a **return value** rather than an exception, see `core/utils.is_timeout_result`); this semantics has been moved up to the `is_timeout_result` judgment at the beginning of this function, and dead code has been deleted to avoid misdirection.
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -455,7 +499,7 @@ class GraphQLEngine(BaseEngine):
                 return None
             try:
                 data = json.loads(text)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 return None
             if not isinstance(data, dict):
                 return None
@@ -475,7 +519,7 @@ class GraphQLEngine(BaseEngine):
                         ),
                         'recommendation': '限制单请求 alias 数量或启用查询复杂度分析 + 基于 token 的限流',
                     }
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -500,7 +544,7 @@ class GraphQLEngine(BaseEngine):
                 return None
             try:
                 data = json.loads(text)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 return None
             if (isinstance(data, list) and len(data) >= 2
                     and all(isinstance(x, dict) and 'data' in x for x in data)):
@@ -513,7 +557,7 @@ class GraphQLEngine(BaseEngine):
                     'evidence': f'GraphQL 请求级批量(限流绕过面) — POST JSON 数组 [{len(data)} 个查询] 全部被执行；响应：{text[:120]}',
                     'recommendation': '限制请求级批量或启用基于 token/复杂度的限流'
                 }
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -547,8 +591,7 @@ class GraphQLEngine(BaseEngine):
                 status = resp.status
                 text = await resp.text()
 
-            # 超时判定（2026-09-30）：同 test_alias_collision —— 超时是返回值
-            # status=0 而非异常，原先靠 `except asyncio.TimeoutError` 恒不可达。
+            # Timeout determination (2026-09-30): Timeout is a return value, same as test_alias_collision
             if is_timeout_result((status, text)):
                 return {
                     'url': endpoint,
@@ -587,8 +630,8 @@ class GraphQLEngine(BaseEngine):
                         'elapsed': elapsed,
                         'recommendation': '限制查询深度'
                     }
-        # 见 docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md —— 原 `except asyncio.TimeoutError:` 恒不可达（超时是返回值 status=0），语义已上移到本函数开头的 `is_timeout_result` 判定。
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        # See docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md - The original `except asyncio.TimeoutError:` is always unreachable (timeout is a return value status=0), the semantics have been moved up to the `is_timeout_result` determination at the beginning of this function.
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -648,7 +691,7 @@ class GraphQLEngine(BaseEngine):
                             'fields': fields[:10],
                             'recommendation': '限制单次查询返回字段数量，使用查询复杂度分析'
                         }
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -708,7 +751,7 @@ class GraphQLEngine(BaseEngine):
                                 'fields': returned_sensitive,
                                 'recommendation': '禁止查询敏感字段，使用权限控制'
                             }
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -736,9 +779,7 @@ class GraphQLEngine(BaseEngine):
             )
             elapsed = asyncio.get_running_loop().time() - start_time
 
-            # 超时判定（2026-09-30）：超时是返回值 status=0 而非异常，原
-            # `except asyncio.TimeoutError` 恒不可达。顺带删掉原先 `resp[0]` / `pass`
-            # 这两行什么都不做的死代码。
+            # Timeout determination (2026-09-30): Timeout is a return value status=0, not an exception, originally
             if is_timeout_result(resp):
                 return {
                     'url': endpoint,
@@ -757,8 +798,8 @@ class GraphQLEngine(BaseEngine):
                     'elapsed': elapsed,
                     'recommendation': '设置最大查询深度限制'
                 }
-        # 见 docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md —— 原 `except asyncio.TimeoutError:` 恒不可达（超时是返回值 status=0），语义已上移到本函数中的 `is_timeout_result(resp)` 判定。
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        # See docs/records/incidents/2026-09-30-async-get-timeout-status-zero.md - The original `except asyncio.TimeoutError:` is always unreachable (timeout is a return value status=0), the semantics have been moved up to the `is_timeout_result(resp)` determination in this function.
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -802,7 +843,7 @@ class GraphQLEngine(BaseEngine):
                         'evidence': f'未知字段报错包含字段建议提示: {message[:120]}',
                         'recommendation': '关闭 GraphQL 错误中的字段建议（禁止回显 suggestions/Did you mean）',
                     }
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -851,7 +892,7 @@ class GraphQLEngine(BaseEngine):
                     'evidence': f'单次请求内两个 alias 复用 mutation `{target}` 均被执行，存在批量操作/限流绕过面，需人工确认授权',
                     'recommendation': '对 mutation 做单请求操作数限制与逐操作授权校验',
                 }
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug("suppressed exception (engine audit)")
         return None
 
@@ -883,11 +924,10 @@ class GraphQLEngine(BaseEngine):
                 if status != 200 or not isinstance(text, str):
                     continue
                 data = json.loads(text)
-                # 无 data 键(内省关闭返回) 或 data 为 null 都不是可访问字段
                 node = (data.get("data") or {}).get(field)
                 if isinstance(node, dict) and node.get("__typename"):
                     probes.append(field)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 continue
         if not probes:
             return None
@@ -976,6 +1016,6 @@ class GraphQLEngine(BaseEngine):
                     findings.append(result)
 
         logger.info(f"✅ GraphQL 扫描完成，发现 {len(findings)} 个问题")
-        return findings
+        return self._apply_tool_backing_graphql(findings, target=str(target or ""))
 
 

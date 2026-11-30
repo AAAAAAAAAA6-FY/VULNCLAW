@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-  # noqa: UP009 - 平台统一文件头约定
+# -*- coding: utf-8 -*- # noqa: UP009 - Platform unified file header agreement
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """自动修复补丁链路（对标 Strix auto-fix，但不自动 push：默认只产出补丁文件，零风险）。
 
@@ -20,12 +20,11 @@ import sys
 
 try:
     from vulnclaw.core.logger import logger
-except Exception:  # noqa: BLE001 - 独立运行场景不强制依赖平台日志
+except Exception:  # noqa: BLE001 - Independent running scenarios do not strictly depend on platform logs
     import logging as _logging
 
     logger = _logging.getLogger("vulnclaw.autofix")
 
-# ===== 类型元信息：tier / 基础 confidence / 补丁模板 =====
 _TYPE_INFO = {
     "sql_injection": {
         "tier": "critical",
@@ -83,7 +82,6 @@ _TYPE_INFO = {
 
 _TIER_DOWNGRADE = {"critical": "high", "high": "medium", "medium": "low", "low": "low"}
 
-# 从 evidence / description 里提取源码文件路径的启发式正则
 _FILE_RE = re.compile(
     r"[A-Za-z0-9_./\\-]+\.(?:py|js|ts|jsx|tsx|java|go|php|rb|c|cc|cpp|hpp|h|cs|sql|html|htm|sh|ps1|bat|ini|conf|cfg|yml|yaml|json)",
     re.IGNORECASE,
@@ -340,7 +338,7 @@ def write_patch_files(plan, out_dir):
         with open(os.path.join(out_dir, "autofix_manifest.json"), "w", encoding="utf-8", newline="\n") as fh:
             json.dump(manifest, fh, ensure_ascii=False, indent=2, default=str)
     except OSError:
-        pass  # manifest 写失败不阻断（补丁文件已产出）
+        pass  # Manifest write failure does not block (patch file has been produced)
     return written
 
 
@@ -422,7 +420,7 @@ def apply_patches(plan, repo_root, dry_run=True):
         patch_text = str(item.get("patch") or "")
         finding_id = item.get("finding_id")
         if not file_rel or not patch_text.startswith("--- a/"):
-            continue  # 建议文本类，无法机械应用
+            continue
         result["total"] += 1
         target = _resolve_target(file_rel, repo_root)
         if not os.path.isfile(target):
@@ -430,14 +428,8 @@ def apply_patches(plan, repo_root, dry_run=True):
             continue
         try:
             with open(target, "r", encoding="utf-8") as fh:
-                # 2026-10-04：此处**故意保持 `utf-8` 而不是 `utf-8-sig`**，与上方
-                # 读报告处**故意不同**。原因：源码文件的 BOM 是**有语义**的
-                # （部分解释器/工具要求文件以 BOM 开头标识编码）。用 `utf-8-sig` 读会把
-                # BOM **吃掉**，随后 `write(target, encoding="utf-8")` 写回时
-                # BOM 就**丢了** ⇒ `--apply` 可能破坏用户源码的编码约定。
-                # 代价是带 BOM 的源码会被记 `read error` 而跳过（有记录、非静默）。
-                # 🔑 **两处都是 `open(..., encoding=...)`，但"该不该容错 BOM"的答案相反**
-                # ——判断依据是"BOM 在该文件里是否承载语义"，不是"写法是否一致"。
+                # Read report intentionally different. Reason: The BOM of source code files is semantically meaningful
+                # BOM lost ⇒ `--apply` may disrupt user source code encoding conventions.
                 text = fh.read()
         except OSError as exc:
             result["skipped"].append({"finding_id": finding_id, "file": file_rel, "reason": f"read error: {exc}"})
@@ -488,13 +480,7 @@ def main(argv=None):
         print(_USAGE)
         return 2
     try:
-        # 2026-10-04：`utf-8` → `utf-8-sig`（**仅限本处读报告**）。
-        # 实测（E2E）：报告 JSON 带 UTF-8 BOM 时，`json.load` 抛
-        # `Unexpected UTF-8 BOM`，此处按空报告降级 ⇒ CLI 输出
-        # `plan=0 patches=0`，**用户会误读成"没有需要修复的漏洞"**，
-        # 而真实原因是"文件没读进来"。带 BOM 的报告很常见：PowerShell
-        # `Out-File`/`Set-Content`、Excel 导出、各类 JSON 工具链都会加。
-        # `utf-8-sig` 对无 BOM 文件行为完全一致，对有 BOM 文件自动跳过 BOM。
+        # Actual reason is "file not read in". Reports with BOM are common: PowerShell
         with open(report_path, "r", encoding="utf-8-sig") as fh:
             report_data = json.load(fh)
     except (OSError, ValueError) as exc:

@@ -38,13 +38,11 @@ from typing import Any, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
-# 后端优先级：patchright（隐身，借鉴 Scrapling 的选型）> playwright（标准）
 _BACKEND_CANDIDATES = (
     ("patchright.async_api", "patchright"),
     ("playwright.async_api", "playwright"),
 )
 
-# 渲染页 UA：与 curl_cffi 默认 chrome 指纹保持同一代次，避免 TLS 层与 JS 层自相矛盾。
 _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -58,7 +56,7 @@ def _load_backend() -> Tuple[Optional[Any], Optional[str]]:
     for module_path, name in _BACKEND_CANDIDATES:
         try:
             return importlib.import_module(module_path), name
-        except Exception:  # noqa: BLE001 - 可选依赖缺失视为不可用
+        except Exception:  # noqa: BLE001 - Optional dependency missing is considered unavailable
             continue
     return None, None
 
@@ -68,7 +66,7 @@ def _scrapling_available() -> bool:
     try:
         importlib.import_module("scrapling.fetchers")
         return True
-    except Exception:  # noqa: BLE001 - 可选依赖缺失视为不可用
+    except Exception:  # noqa: BLE001 - Optional dependency missing is considered unavailable
         return False
 
 
@@ -107,14 +105,12 @@ class RenderSession:
         self._sem: Optional[asyncio.Semaphore] = None
         self._stealth: Optional[Any] = None
 
-    # ---- 生命周期 ----
     async def __aenter__(self) -> Optional["RenderSession"]:
         return self if await self.start() else None
 
     async def __aexit__(self, *_exc: Any) -> None:
         await self.close()
 
-    # ---- 环境自愈（仅驱动子进程作用域）----
     @staticmethod
     def _redirect_driver_temp() -> None:
         """把 TMP/TEMP/TMPDIR 指到项目运行时 tmp（playwright 驱动子进程继承）。
@@ -132,13 +128,8 @@ class RenderSession:
             os.makedirs(target, exist_ok=True)
             for var in ("TMP", "TEMP", "TMPDIR"):
                 os.environ[var] = target
-        except Exception:  # noqa: BLE001 - 环境自愈失败按原样继续
+        except Exception:  # noqa: BLE001 - Continue as is on environment self-healing failure
             pass
-        # 2026-10-30：本机 %LOCALAPPDATA%\ms-playwright 只有别的 python 装的
-        # chromium_headless_shell-1243，venv playwright 1.61 要 1228 且 install
-        # 因驱动 mkdtemp EPERM 装不进默认目录 ⇒ 项目内已通过
-        # PLAYWRIGHT_BROWSERS_PATH=_runtime_cache/pw_browsers 装好 1228。
-        # 这里做无环境变量兜底：默认目录缺该版本时指到项目内目录（已存在则跳过）。
         try:
             if not os.environ.get("PLAYWRIGHT_BROWSERS_PATH"):
                 import shutil
@@ -149,7 +140,7 @@ class RenderSession:
                     _proj = _Path(__file__).resolve().parents[3] / "_runtime_cache" / "pw_browsers"
                     if (_proj / "chromium_headless_shell-1228").exists():
                         os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(_proj)
-        except Exception:  # noqa: BLE001 - 兜底失败按原样继续
+        except Exception:  # noqa: BLE001 - Continue as is on fallback failure
             pass
 
     @staticmethod
@@ -173,20 +164,17 @@ class RenderSession:
 
         后端优先级（fetch 路径）：scrapling(AsyncStealthySession) → patchright/playwright。
         dialog/evaluate 路径只用 playwright/patchright（scrapling 不暴露底层 Page 句柄）。
-        """        # 1) 隐身 fetch 后端（scrapling），独立于 playwright/patchright
+        """
+        # TEMP 重导提前到任何子进程型后端（scrapling/playwright）之前——scrapling 的
+        # mkdtemp 也会落在系统 %TEMP%（EPERM 修复，e2e 发现 B 的次序问题）。
+        self._redirect_driver_temp()
         self._stealth = await self._try_start_scrapling()
 
-        # 2) playwright/patchright：用于 dialog/evaluate 与 fetch 兜底
-        module, name = _load_backend()
-        if module is not None:
-            # 2026-10-30：playwright 的 **Node 驱动子进程**对系统 %TEMP% 不可写
-            #（本机实测 mkdtemp 'C:\Users\39624\AppData\Local\Temp\playwright-artifacts-XXXXXX'
-            # → EPERM；同一目录 pwsh 可写 ⇒ 是子进程令牌属性，与
-            # vulnclaw/config/settings.py:1897 记录的"工具子进程 TEMP 不可写"同源）。
-            # settings 只钉了 Python 进程内的 tempfile.tempdir，**不会传给驱动子进程**
-            # ⇒ 在 launch 前把 TMP/TEMP/TMPDIR 显式指到项目运行时 tmp（子进程继承环境）。
-            # 只在 start() 里做、不污染全局环境；失败（目录建不出来）则保持原样。
-            self._redirect_driver_temp()
+        for _module_path, _name in _BACKEND_CANDIDATES:
+            try:
+                module = importlib.import_module(_module_path)
+            except Exception:  # noqa: BLE001 - Optional dependency missing is considered unavailable
+                continue
             try:
                 self._pw_ctx = module.async_playwright()
                 pw = await self._pw_ctx.__aenter__()
@@ -194,16 +182,22 @@ class RenderSession:
                     headless=self.headless,
                     args=self._launch_args(),
                 )
-                self.backend = name or ""
+                self.backend = _name or ""
                 self._sem = asyncio.Semaphore(self.max_pages)
                 logger.debug(f"渲染会话已启动（后端={self.backend}, 页池={self.max_pages}）")
-            except Exception as exc:  # noqa: BLE001 - 仅 dialog/evaluate 受影响
-                logger.debug(f"playwright/patchright 启动失败（dialog/evaluate 不可用）: {exc}")
+                break
+            except Exception as exc:  # noqa: BLE001 - 启动失败回退下一候选（此前只吞 debug，可用后端被遮蔽）
+                logger.debug(f"{_name} 启动失败，尝试下一候选后端: {exc}")
+                try:
+                    if self._pw_ctx is not None:
+                        await self._pw_ctx.__aexit__(None, None, None)
+                except Exception:
+                    pass
                 self._pw_ctx = None
                 self._browser = None
                 self._sem = None
+                continue
 
-        # 任一后端可用即算成功（scrapling 单独也能完成 fetch）
         if self._stealth is None and self._browser is None:
             return False
         if self.backend == "" and self._stealth is not None:
@@ -218,14 +212,14 @@ class RenderSession:
         """
         try:
             from scrapling.fetchers import AsyncStealthySession
-        except Exception:  # noqa: BLE001 - 可选依赖缺失视为不可用
+        except Exception:  # noqa: BLE001 - Optional dependency missing is considered unavailable
             return None
         try:
             sess = AsyncStealthySession(headless=self.headless)
             await sess.__aenter__()
             logger.debug("scrapling 隐身 fetch 后端已启动")
             return sess
-        except Exception as exc:  # noqa: BLE001 - 启动失败一律降级
+        except Exception as exc:  # noqa: BLE001 - All failures in startup should be degraded
             logger.debug(f"scrapling 隐身后端不可用（回退 playwright/patchright）: {exc}")
             return None
 
@@ -257,7 +251,6 @@ class RenderSession:
                 pass
             self._pw_ctx = None
 
-    # ---- 页池 ----
     @asynccontextmanager
     async def _page(self):
         """从池中取一个 page（池空则新建），用完归还。
@@ -277,8 +270,7 @@ class RenderSession:
                     break
             if page is None:
                 page = await self._browser.new_page(user_agent=self.user_agent)
-                # P3-10：JS 运行时监控 hook（每个新 page 注入一次；池复用不重复）。
-                # 失败静默 —— hook 是增强项，绝不影响渲染主流程。
+                # Silent failure — hooks are enhancements, never affect the main rendering process.
                 try:
                     from vulnclaw.core.js_hooks import JS_HOOK
                     await page.add_init_script(JS_HOOK)
@@ -294,7 +286,6 @@ class RenderSession:
                     pass
             self._sem.release()
 
-    # ---- 取数 ----
     async def fetch(self, url: str, wait_until: str = "networkidle",
                     timeout_ms: Optional[int] = None) -> Optional[Tuple[int, str]]:
         """渲染 URL，返回 (状态码, HTML)；失败返回 None（调用方回退 HTTP）。
@@ -309,13 +300,11 @@ class RenderSession:
                 )
                 if page is not None:
                     status = int(getattr(page, "status", 200) or 200)
-                    # scrapling 的 Response 用 html_content 承载原始 HTML；
-                    # .text 是选择器文本（整页响应时恒为空），.html 不存在 —— 不可按后者取。
                     html = getattr(page, "html_content", None)
                     if not html:
                         html = getattr(page, "text", "") or ""
                     return int(status), (html or "")
-            except Exception as exc:  # noqa: BLE001 - scrapling 失败落到 playwright 分支
+            except Exception as exc:  # noqa: BLE001 - Scraping failure falls under the playwright branch
                 logger.debug(f"scrapling fetch 失败 {url}: {exc}")
         if self._browser is not None:
             timeout = int(timeout_ms or self.timeout_ms)
@@ -325,7 +314,7 @@ class RenderSession:
                     status = resp.status if resp is not None else 200
                     html = await page.content()
                     return int(status), (html or "")
-            except Exception as exc:  # noqa: BLE001 - 单页失败不影响会话/其他页
+            except Exception as exc:  # noqa: BLE001 - Single-page failure does not affect session/other pages
                 logger.debug(f"渲染失败 {url}: {exc}")
                 return None
         return None
@@ -366,17 +355,17 @@ class RenderSession:
                 page.on("dialog", _on_dialog)
                 try:
                     await page.goto(url, timeout=timeout, wait_until="domcontentloaded")
-                except Exception:  # noqa: BLE001 - 导航异常不阻断判定
+                except Exception:  # noqa: BLE001 - Navigation anomaly does not block judgment
                     pass
                 try:
                     await page.wait_for_timeout(wait_ms)
                 except Exception:  # noqa: BLE001
                     pass
                 try:
-                    page.remove_listener("dialog", _on_dialog)  # 归还页池前摘监听
+                    page.remove_listener("dialog", _on_dialog)
                 except Exception:  # noqa: BLE001
                     pass
-                # P3-10：读回 JS 运行时命中（hook 注入见 _page）；失败=空列表
+                # P3-10: JS runtime hits on readback (hooks see _page); failure = empty list
                 hits = []
                 try:
                     hits = await page.evaluate("window.__vulnclaw_hits || []") or []
@@ -403,7 +392,7 @@ class RenderSession:
             async with self._page() as page:
                 try:
                     await page.goto(url, timeout=timeout, wait_until="domcontentloaded")
-                except Exception:  # noqa: BLE001 - 导航异常不阻断求值
+                except Exception:  # noqa: BLE001 - Navigation exceptions do not interrupt evaluation
                     pass
                 try:
                     await page.wait_for_timeout(wait_ms)
@@ -411,7 +400,7 @@ class RenderSession:
                     pass
                 try:
                     return await page.evaluate(expr)
-                except Exception:  # noqa: BLE001 - 求值失败≠渲染故障
+                except Exception:  # noqa: BLE001 - Evaluation failure ≠ rendering failure
                     return ""
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"evaluate 渲染失败 {url}: {exc}")

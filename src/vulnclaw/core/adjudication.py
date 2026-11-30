@@ -75,7 +75,7 @@ __all__ = [
     "SOURCE_ORIGIN_EXTERNAL",
     "EXTERNAL_AGENT_PROVENANCE_KEY",
     "EXTERNAL_FIELD_MAP",
-    # 执行深度门禁（证据硬度；刻意**不在** RECONSTRUCTABILITY_FIELDS）
+    # Execute deep access control (evidence hardness; deliberately **not** in RECONSTRUCTABILITY_FIELDS)
     "EXECUTION_DEPTH_GATE_SEVERITY_MIN",
     "WEAK_EXECUTION_DEPTHS",
     "DOWNGRADED_VERDICT_LABEL",
@@ -89,10 +89,9 @@ __all__ = [
 ]
 
 # ============================================================
-# 枚举与常量
 # ============================================================
 
-#: 裁决结论枚举。**刻意不含 auto_***：机器不得代替独立复核者下结论。
+#: Enumerated decision conclusion. Deliberately **without** auto_***: Machines must not replace independent reviewers' conclusions.
 ADJUDICATION_VERDICTS: Tuple[str, ...] = (
     "confirmed",
     "rejected",
@@ -100,23 +99,11 @@ ADJUDICATION_VERDICTS: Tuple[str, ...] = (
     "insufficient_evidence",
 )
 
-#: 证据包"可重建性"检查项（Astra 的 falsifier 依据）。
 #:
-#: 2026-10-17 扩展：按检测类型补两类此前缺失、却决定"能否独立复核"的字段。
 #:
-#:   · reflection_location —— 反射型（XSS/Open Redirect）的必要证据。
-#:     没有它就无法区分"载荷在 HTML body 里被原样回显"（可能真 XSS）与
-#:     "载荷出现在 JSON 字符串/注释里"（无害回显）。缺此字段时复核方只能盲信。
 #:
-#:   · cross_identity_evidence —— 越权型（IDOR/水平垂直越权）的必要证据。
-#:     越权**本质上是对比**：单个请求"返回了数据"证明不了越权，必须同时给出
-#:     身份 A 的正常请求与身份 B 的越权请求、两个身份的角色、以及 B 拿到 A 资源
-#:     的响应片段。这也是 cross_identity 候选族全部 blocked(missing_prerequisite)
-#:     时无法自证的根因——不是验证器不work，是证据结构里根本没有位置放它。
+#: Unauthorized access is fundamentally a comparison: A single request "returning data" does not prove unauthorized access, it must be proven with both.
 #:
-#: 两者都**不进入 CRITICAL 集**：缺失只记 missing，不否定可重建性（与既有口径一致）；
-#: 且**只对适用的检测类型**进 missing（反射型 / 越权型，判定表见下方 _FIELD_APPLICABILITY，
-#: 2026-10-18 落成代码 —— 此前无条件全列，等于给每条 SQLi 永久挂两个补不上的缺口）。
 RECONSTRUCTABILITY_FIELDS: Tuple[str, ...] = (
     "url",
     "type",
@@ -129,8 +116,6 @@ RECONSTRUCTABILITY_FIELDS: Tuple[str, ...] = (
     "cross_identity_evidence",
 )
 
-#: **关键项**：有这三项才可能重建"最小 case"（在哪个点、是什么问题、看到了什么）。
-#: 缺任一项 ⇒ reconstructable=False（其余四项缺失只记 missing，不否定可重建性）。
 CRITICAL_RECONSTRUCTABILITY_FIELDS: Tuple[str, ...] = (
     "url",
     "type",
@@ -138,19 +123,16 @@ CRITICAL_RECONSTRUCTABILITY_FIELDS: Tuple[str, ...] = (
 )
 
 # ============================================================
-# 执行深度门禁（execution_depth gate）—— 「证据齐」≠「证据硬」
+# Execute deep access control (execution_depth gate) - 'Evidence complete' ≠ 'Evidence hard'
 # ============================================================
-#: 门禁的最低严重度：Medium 及以上才触发（Low/Info 不受影响，避免噪音）。
+#: The minimum severity of access control: Triggered by Medium and above (Low/Info is unaffected, to avoid noise).
 EXECUTION_DEPTH_GATE_SEVERITY_MIN = "Medium"
 
-#: 视为「未在实际执行层取得证据」的深度档（纯静态 / 替身推演）。
 WEAK_EXECUTION_DEPTHS: Tuple[str, ...] = (EXECUTION_DEPTH_STATIC, "mock")
 
-#: 被门禁降级后的标记。**不是** ADJUDICATION_VERDICTS 的一员 —— reviewer 的原始
-#: verdict 一字不改，本模块只给出降级标签与理由（呼应红线①「绝不产出裁决」）。
+#: Mark after access control downgrade. **Not** a member of ADJUDICATION_VERDICTS - the original of the reviewer.
 DOWNGRADED_VERDICT_LABEL = "suspected"
 
-#: why_downgraded 固定文案（口径单一，便于跨条对比与统计）。
 _WHY_DOWNGRADED_TEMPLATE = (
     "证据未在实际执行层取得（execution_depth={depth}，severity={severity}）："
     "该结论的证据只来自{weak_desc}，未在隔离沙箱或真实目标上实际执行取得，故 Medium 及以上降级为 suspected"
@@ -208,41 +190,10 @@ def _execution_depth_gate(verdict: Any, severity: Any, execution_depth: Any) -> 
         "effective_verdict": DOWNGRADED_VERDICT_LABEL,
     }
 
-#: **字段适用性表**：哪些检测类型才"该有"某一项重建字段（missing **只在这些字段上**算）。
 #:
-#: 2026-10-18 修正：2026-10-17 把 reflection_location / cross_identity_evidence 加进
-#: RECONSTRUCTABILITY_FIELDS 时是**无条件**算 missing 的 —— 等于给每一条 SQLi / RCE /
-#: 信息泄露 finding 永久挂上「缺 reflection_location + 缺 cross_identity_evidence」。
-#: 而 missing 的唯一用途是"告诉采集侧该补什么"：恒挂的两项会把真实缺口淹没成噪音，
-#: 信号彻底失效。模块 docstring 的口径本来就是**按检测类型**的，本表把那句话落成代码。
 #:
-#: 判定规则（判定输入 = 证据包自己报出的 type 文本，见 _resolve_field("type")，
-#: 大小写不敏感的子串匹配）：
-#:   · 命中某字段的关键词 ⇒ 该字段对该 type **适用**，缺了就进 missing。
-#:     "适用"取**从宽**口径：宁可多报一个缺口，绝不漏报 —— 漏报会让复核者以为
-#:     证据齐备，比噪音贵得多。
-#:   · 未命中、且 type 文本**非空** ⇒ 该字段**不适用**，不因它计入 missing。
-#:   · type **缺失 / 为空**（含非 dict 输入）⇒ 类型未知 ⇒ **fail-open**：全部 9 项
-#:     都可适用（判不出类型时绝不因为"判不出"就少报缺口）。
-#:   · 本表**没有**的字段 = 全类型适用：其余 6 项（url / type / payload_or_poc /
-#:     observed_evidence / baseline_comparison / reproduce_command）是任何 case 都该有
-#:     的重建要素；parameter 已按**参数型**检测类型收进本表（2026-10-18，实测归档
-#:     671 条缺失里 (a) 无参数语义类型占绝对主导，见表内注释）。
 #:
-#: 每条规则的依据（"凭什么这些类型才要这项"）：
-#:   · reflection_location —— 只有"载荷会出现在**响应体文本**里"的缺陷才需要区分
-#:     「原样回显进 HTML body」（可能真 XSS）与「出现在 JSON 字符串/注释里」（无害回显）。
-#:     故取：反射型 XSS / DOM XSS / HTML 注入 / 开放重定向 / CRLF(响应头注入) /
-#:     SSTI（模板注入同样是"渲染回显"）。反向排除：SQLi 靠报错与布尔差分自证、
-#:     RCE 靠命令回显自证、信息泄露靠响应内容自证 —— 与"回显在页面哪个位置"无关。
-#:   · cross_identity_evidence —— 只有"本质是对比"的缺陷才需要两个身份：
-#:     IDOR / 越权（水平·垂直）/ BOLA·BFLA / 未授权访问 / 访问控制失效。
-#:     反向排除：SQLi 是单身份、单请求即可复现的缺陷，**没有"另一个身份"可给** ——
-#:     要它等于要求证据里出现一个不存在的东西。
-#:   · 关键词刻意**只放具体词**（"html injection" / "crlf" / "idor" …），**不放**
-#:     "injection" / "注入" / "权限" 这类泛词：泛词会立刻把 "SQL Injection" / "SQL注入" /
-#:     主机提权吸进来，正是本表要修掉的毛病（裸 "privilege"/"权限提升" 刻意不收：
-#:     主机层提权不是"身份对比型"缺陷；Web 垂直越权已由"垂直越权"等词覆盖）。
+#: SSTI (template injection is also 'rendered echo'). Reverse exclusion: SQLi proves itself through error reporting and boolean difference.
 _FIELD_APPLICABILITY: Dict[str, Tuple[str, ...]] = {
     "reflection_location": (
         "xss", "cross site scripting", "跨站脚本", "跨站", "反射型", "反射",
@@ -255,123 +206,60 @@ _FIELD_APPLICABILITY: Dict[str, Tuple[str, ...]] = {
         "authz", "authorization", "access control", "访问控制",
         "unauthorized", "未授权",
     ),
-    # 2026-10-18：parameter 从"全类型通用"改为**按类型适用**。
-    # WHY（实测归档 1003 条 / unique case 347）：此前 parameter 无条件算 missing，
-    # 671 条缺失里 (a) 合理缺失占绝对主导 —— 安全头/信息泄露/DNS/CORS 等类型
-    # 的检测目标本来就无"请求参数"语义（87 条 Strict-Transport-Security、70 条
-    # Frameable、各 19 条 agent 安全头……），复核者重放它们根本不需要参数名；
-    # 真正参数化的类型（SQLi/SSRF/SSTI/EL/IDOR候选等）实测 **273 条全部带
-    # parameter、0 缺失**（引擎本来就会写）。逼无参数类型写参数只会把真信号
-    # （"这条 SQLi 缺参数名，PoC 不可重放"）淹没在噪音里。
-    # 判定输入仍是证据包自己报出的 type 文本（_resolve_field("type")），大小写
-    # 不敏感子串匹配；先过 _FIELD_INAPPLICABILITY 黑名单（类型名含关键词但语义
-    # 明确无参数，如 "X-XSS-Protection" 字面含 "xss"），再查本白名单。
     "parameter": (
-        # 参数级注入族（中英文 + 缩写）：注入点=请求参数
         "sql", "nosql", "ldap", "inject", "注入", "ssti", "模板注入",
-        # 反射/DOM 型：载荷落在哪个位置是复核必读（从宽：路径/DOM sink 位置也是"参数"）
         "xss", "reflected", "反射", "dom",
-        # 重定向/SSRF/XXE/LFI/RFI/RCE/上传/文件读取/路径遍历
         "redirect", "重定向", "ssrf", "xxe", "lfi", "rfi", "文件读取", "文件包含",
         "路径遍历", "目录遍历", "traversal", "upload", "上传", "rce", "command",
-        # 越权/对象级：REST 路径对象 ID 也是"参数"（复核重放必须知道改哪个 ID）
+        # Unauthorized access/object level: REST path object ID is also a 'parameter' (review replay must know which ID to change).
         "idor", "bola", "越权", "object level",
-        # 业务参数滥用：短信/OTP/验证码/口令重置
         "sms", "短信", "otp", "验证码", "captcha", "password reset", "密码重置",
-        # 外部扫描器字面 "… in parameter"
         "parameter",
     ),
 }
 
-#: **字段不适用黑名单**（2026-10-18）：类型名**字面命中白名单关键词**、但语义明确
-#: 无参数的排除表。优先级高于 _FIELD_APPLICABILITY 白名单。
-#: WHY：实测归档里 "建议添加安全头: X-XSS-Protection"（19 条）字面含 "xss"、
-#: "缓存键污染" 族含 "反射"（已带 param 键不受影响）、DNS/CORS/信息泄露类含
-#: 各白名单泛词 —— 只靠白名单它们仍会被误挂 parameter 缺口。黑名单关键词刻意
-#: 只放**具体头名/具体措辞**，不放 "cookie"/"缓存" 这类会被真参数型（DOM Cookie
-#: 操纵、缓存键参数反射）反向误伤的裸词。
 _FIELD_INAPPLICABILITY: Dict[str, Tuple[str, ...]] = {
     "parameter": (
-        # 安全头 / 传输层 / 缓存策略（响应头问题，无请求参数语义）
         "安全头", "security headers", "综合评分", "strict transport", "hsts",
         "content security policy", "x-frame", "content-type-options",
         "referrer-policy", "permissions-policy", "x-xss-protection",
         "cache-control", "pragma", "明文传输", "缺少 hsts",
         "缓存策略", "cacheable", "缓存欺骗", "缓存键包含",
-        # 帧/CORS/响应元数据
         "clickjacking", "frameable", "cors", "跨域", "max-age",
-        # 信息泄露 / 暴露面（响应内容问题，无注入点）
         "信息泄露", "日志文件", "配置文件", "环境变量泄露", "敏感信息泄露",
         "源码", "source code", "email addresses", "js miner", "subdomains",
         "hidden http", "content type", "referer-dependent",
-        # 白名单短词的字面误伤排除（实测归档逐条复核得出）：
-        #   "cross-domain script include" 字面含 "dom"（domain ≠ DOM sink）；
-        #   "Cookie manipulation (DOM-based)" 的注入点是页面 JS 里的 cookie 读写，
-        #    外部扫描器样本不记录参数名（(a) 类）；"cross-origin resource sharing"
-        #     字面含 "rce"（resou-rce 子串）；三者都是泛词子串假命中。
         "cross-domain", "cross-domain script",
         "cookie manipulation",
         "cross-origin resource sharing",
-        # 资产发现 / DNS / 邮件 / WebSocket（端点与协议层，无参数）
         "graphql endpoint", "端点发现", "endpoint discovered", "endpoint found",
         "websocket", "spf", "dnssec", "dns_", "重绑定", "rebinding", "tls", "ssl",
-        # Cookie 标志/属性（排除裸 "cookie" 以免误伤 DOM Cookie 操纵等真参数型）
         "cookie 标志", "cookie security", "cookie 属性",
     ),
 }
 
-#: 默认落盘：与 policy_ledger 同目录（_runtime_cache/audit/）。可注入覆盖（测试用 tmp_path）。
 DEFAULT_ADJUDICATIONS_PATH: Path = RUNTIME_DIR / "audit" / "adjudications.jsonl"
 
 # ============================================================
-# 产出方标记（source origin）—— 2026-10-18，外部 agent 入站桥的地基
 # ============================================================
-# WHY 必须有这一层（否则 CP / ECR 指标被外部产出污染）：
-#   裁决层的两个公开指标 —— ECR（scripts/judgment_metrics.py:evidence_completeness
-#   直接调 build_evidence_package）与 CP（人工确认真漏洞 / 总 finding）—— 的**分母**
-#   都来自"我方引擎产出的 finding 集合"。外部 agent（PentAGI 类）回流的候选点一旦
-#   与自产 finding 混在同一张表里，就会出现两种必然的错误：
-#     · 外部产出**证据很全** ⇒ ECR 被抬高，看起来"引擎证据质量提升"，实则只是
-#       外部 agent 把证据写全了；
-#     · 外部产出**证据很烂** ⇒ ECR 被压低，我方引擎被外部 agent 的贫证据拖累。
-#   两种情况都不是"我方引擎变好/变坏"，却都会写进同一个分数。
-#   ⇒ 产出方是 finding 的**属性**，必须在证据包里可读、可分组，指标才能按组算。
+# WHY this layer is necessary (otherwise CP / ECR indicators are polluted by external output):
+# ⇒ The output party is the **attribute** of the finding, it must be readable and groupable in the evidence package for indicators to be calculated by group.
 #
-# 语义（刻意只有两档 + 未知档）：
-#   · internal —— 我方确定性引擎 / 内置 AI Agent 产出（默认，无标记即此档）；
-#   · external —— 外部 agent 回流的产出（**必须**带 provenance 键才算，见下）；
-#   · unknown  —— 只在 split_by_source_origin 里出现，表示"读不出标记"。
-#   默认值是 internal 而不是 external：既有全部调用点（报告接线 / 指标脚本 /
-#   历史 finding）都不带标记，改成默认 external 会把历史数据整体误判。
+# · external —— Output from external agents (must include provenance key, see below);
+# Default is internal, not external: all calling points (reporting line / metric script /
+# historical findings) do not have tags. Changing to default external would misjudge historical data.
 SOURCE_ORIGIN_INTERNAL = "internal"
 SOURCE_ORIGIN_EXTERNAL = "external_agent"
 SOURCE_ORIGINS: Tuple[str, ...] = (SOURCE_ORIGIN_INTERNAL, SOURCE_ORIGIN_EXTERNAL)
 
-#: 入站桥写入的 provenance 键名。证据包 context 下挂同名字段，供裁决层/统计区分。
 EXTERNAL_AGENT_PROVENANCE_KEY = "external_agent_provenance"
 
-#: 外部 agent 产出的**字段映射表**（外部字段名 → 我方 canonical 重建字段）。
-#: 与 _FIELD_ALIASES 的关系：这里是"外部世界怎么叫"，那边是"我方历史怎么叫"。
-#: 入站桥**先按本表归一，再交给 build_evidence_package**，因此 external 侧字段名
-#: 永远不与内部别名混用 —— 外部 agent 就算交来一个叫 "evidence_chain" 的键，
-#: 也不会被当成本方语义的历史别名（见 import_external_finding 的 staged 两段式）。
+#: Relationship with _FIELD_ALIASES: This is 'how the external world calls it', that is 'how we call it historically'.
+#: It will not be treated as a historical alias of our own semantics (see import_external_finding's staged two-part style).
 #:
-#: 刻意**只收外部 agent 生态里真实出现过的键名**（PentAGI / 通用 LLM JSON 产出），
-#: 不收我方别名表的键 —— 收了就等于让外部产出冒充内部字段。
 #:
-#: 两条刻意的**拒收**（对应任务书"不信任输入 / 不做推断补全"，宁可报 missing）：
-#:   · **title / name / category 不收进 type**：任务书点名"不从 title 猜 type"。
-#:     外部 agent 的 title 常常是 "Login page" / "Interesting endpoint" 这类描述，
-#:     把它提升成 type 会**凭空造出一个关键字段**，让一条本该 missing 的记录变成
-#:     reconstructable —— 这正是"推断补全"污染可重建性的入口。
-#:     这些键改落 aux_text（**记录但不提升**）：复核者照样能看到原文，只是它不参与
-#:     可重建性判定。
-#:   · **description / summary 同理**：它们是叙述，不是缺陷类型。
-#: 代价（已知、接受）：只给 title 不给 type 的 PentAGI 产出会被如实判 missing=type。
-#: 这是正确的方向 —— 让外部 agent 的集成方去补字段，而不是让裁决层替它猜。
 EXTERNAL_FIELD_MAP: Dict[str, Tuple[str, ...]] = {
     "url": ("url", "target", "target_url", "host", "endpoint", "affected_url", "location"),
-    # 只收**显式声明类型**的键；title/name/category 见上（落 aux_text）
     "type": ("vuln_type", "vulnerability_type", "vulnerability", "type",
              "finding_type", "issue_type", "check", "rule"),
     "parameter": ("parameter", "param", "params", "injection_point", "input", "argument"),
@@ -387,17 +275,13 @@ EXTERNAL_FIELD_MAP: Dict[str, Tuple[str, ...]] = {
     "severity": ("severity", "risk", "severity_level", "cvss_severity"),
     "confidence": ("confidence", "confidence_score", "score", "likelihood"),
     "agent_name": ("agent", "agent_name", "source_agent", "tool", "tool_name", "model"),
-    # **非 canonical**：只留档给复核者读，绝不参与可重建性判定（见 build_evidence_package
-    # 只解析 RECONSTRUCTABILITY_FIELDS 里的名字 ⇒ aux_text 天然是惰性的）。
     "aux_text": ("title", "name", "category", "claim", "description", "summary",
                  "impact", "detail", "rationale"),
 }
 
-#: 入站输入里**声明产出方**的键。若显式声明为 internal（或任何非 external 的值），
-#: 导入器**不**打 external 标记 —— 否则任何外部 JSON 都能靠伪造声明污染统计。
+#: The importer does NOT mark as external —— otherwise any external JSON could be polluted by forged declarations.
 _EXTERNAL_ORIGIN_DECLARATION_KEYS: Tuple[str, ...] = ("source_origin", "producer", "origin")
 
-#: 归一后的严重度秩（与 report_generator.SEVERITY_RANK 同口径；未知/空按 Info 处理）。
 _SEVERITY_RANK: Dict[str, int] = {
     "critical": 4,
     "high": 3,
@@ -413,7 +297,7 @@ _SEVERITY_CANON: Dict[str, str] = {
     "info": "Info",
 }
 
-#: 字段别名表：**只搬运已记录字段**，不推断。（顺序即优先级）
+# Field alias table: Only transfers recorded fields, no inference. (Order is priority)
 _FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
     "url": ("url", "target_url", "target", "endpoint", "uri", "host", "location"),
     "type": ("type", "vuln_type", "vulnerability_type", "name", "title", "category", "check", "rule"),
@@ -427,10 +311,6 @@ _FIELD_ALIASES: Dict[str, Tuple[str, ...]] = {
                           "curl_command", "replay_command"),
 }
 
-# 2026-10-17: 嵌套字段回填路径（外部扫描器导入类 finding 的 url 只在 reproduction.url 里）。
-# WHY: 实测归档 506 条中 129 条缺顶层 url，全部是安全头类；它们有 reproduction.url
-# 与 curl_command，只是没回填顶层。别名表只读顶层键，读不到嵌套 => ECR 被这 129 条
-# 压住（66.2% 上不去 90%）。这不是缺证据，是取值路径不全。
 _NESTED_URL_PATHS: Tuple[Tuple[str, str], ...] = (
     ("reproduction", "url"),
     ("reproduction", "request_url"),
@@ -438,12 +318,10 @@ _NESTED_URL_PATHS: Tuple[Tuple[str, str], ...] = (
     ("context", "url"),
 )
 
-#: insufficient_evidence 的缺失字段 Top N 长度（"证据采集要修哪里"的答案条目数）。
 _MISSING_TOP_N = 10
 
 
 # ============================================================
-# 内部工具
 # ============================================================
 
 def _as_text(value: Any) -> str:
@@ -465,7 +343,7 @@ def _as_text(value: Any) -> str:
         if isinstance(value, dict):
             return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
         return str(value).strip()
-    except Exception:  # noqa: BLE001 - T15: 搬运层异常不得上传
+    except Exception:  # noqa: BLE001 - T15: Transfer layer exceptions must not be uploaded
         return ""
 
 
@@ -473,21 +351,21 @@ def _norm_severity(value: Any) -> str:
     try:
         key = str(value or "").strip().lower()
         return _SEVERITY_CANON.get(key, "Info")
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt main process
         return "Info"
 
 
 def _severity_rank(value: Any) -> int:
     try:
         return _SEVERITY_RANK.get(_norm_severity(value).lower(), 0)
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt main process
         return 0
 
 
 def _norm_verdict(value: Any) -> str:
     try:
         return str(value or "").strip().lower()
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt main process
         return ""
 
 
@@ -528,8 +406,6 @@ def _resolve_field(finding: Dict[str, Any], field: str,
             text = _as_text(source.get(alias))
             if text:
                 return text
-    # 2026-10-17: url 专属嵌套回填（只对 url，避免其他字段过度猜测）。
-    # 外部扫描器导入的安全头/配置类 finding 把 url 放在 reproduction.url 里，顶层没有。
     if field == "url" and not isinstance(staged_keys, dict):
         for outer, inner in _NESTED_URL_PATHS:
             sub = finding.get(outer)
@@ -570,14 +446,14 @@ def _applicable_reconstructability_fields(type_text: Any) -> List[str]:
         for field in RECONSTRUCTABILITY_FIELDS:
             inapplicable = _FIELD_INAPPLICABILITY.get(field)
             if inapplicable and any(k in low for k in inapplicable):
-                continue                           # 黑名单：字面像但语义无参数
+                continue
             keywords = _FIELD_APPLICABILITY.get(field)
-            if not keywords:                       # 通用项：全类型适用
+            if not keywords:
                 out.append(field)
             elif any(k in low for k in keywords):
                 out.append(field)
         return out
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt main process
         return list(RECONSTRUCTABILITY_FIELDS)
 
 
@@ -602,7 +478,7 @@ def resolve_source_origin(finding: Any) -> str:
             if origin == SOURCE_ORIGIN_EXTERNAL:
                 return SOURCE_ORIGIN_EXTERNAL
         return SOURCE_ORIGIN_INTERNAL
-    except Exception:  # noqa: BLE001 - 标记读取失败 ⇒ 最保守的内部档（绝不反向误判）
+    except Exception:  # noqa: BLE001 - Mark read failure → Most conservative internal file (never misjudge in reverse)
         return SOURCE_ORIGIN_INTERNAL
 
 
@@ -629,7 +505,7 @@ def split_by_source_origin(findings: Sequence[Any]) -> Dict[str, List[Dict[str, 
                 continue
             out[resolve_source_origin(item)].append(item)
         return out
-    except Exception:  # noqa: BLE001 - 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - Fault-tolerant path, single point exception must not interrupt main process
         return out
 
 
@@ -652,7 +528,7 @@ def _iter_records(path: Path) -> Tuple[List[Dict[str, Any]], int]:
                 continue
             try:
                 obj = json.loads(line)
-            except Exception:  # noqa: BLE001 - 坏行跳过，不中断聚合
+            except Exception:  # noqa: BLE001 - Bad line skipped, does not interrupt aggregation
                 malformed += 1
                 continue
             if isinstance(obj, dict) and obj.get("case_id"):
@@ -663,7 +539,6 @@ def _iter_records(path: Path) -> Tuple[List[Dict[str, Any]], int]:
 
 
 # ============================================================
-# 1) 证据包
 # ============================================================
 
 def build_evidence_package(finding: dict, *, staged_keys: Optional[Dict[str, Any]] = None) -> dict:
@@ -708,8 +583,6 @@ def build_evidence_package(finding: dict, *, staged_keys: Optional[Dict[str, Any
         src = finding if isinstance(finding, dict) else {}
         _staged = staged_keys if isinstance(staged_keys, dict) else None
         evidence = {f: _resolve_field(src, f, _staged) for f in RECONSTRUCTABILITY_FIELDS}
-        # 2026-10-18: missing 只在**该类型适用**的字段上算（见 _FIELD_APPLICABILITY）。
-        # 判定吃的是 evidence["type"]（已记录、别名解析后）——不另外猜类型；type 空 ⇒ 全列。
         applicable = _applicable_reconstructability_fields(evidence.get("type") or "")
         missing = [f for f in applicable if not evidence.get(f)]
         why = [f for f in CRITICAL_RECONSTRUCTABILITY_FIELDS if not evidence.get(f)]
@@ -728,7 +601,7 @@ def build_evidence_package(finding: dict, *, staged_keys: Optional[Dict[str, Any
                 "severity": sev,
                 "source": _as_text(src.get("source")) or _as_text(src.get("engine")),
                 "engine_verdict": _as_text(src.get("verdict")) or _as_text(src.get("engine_confidence")),
-                # 只搬标志位原文，**不作**为前提下结论（给人看的复核提示，不是裁决）。
+                # Only transfer flag text, **not** as a premise for conclusion (review reminder, not judgment)
                 "recorded_flags": {k: src.get(k) for k in (
                     "rule_hit", "verified", "reproduced", "oob_success",
                     "cross_confirmed", "response_evidence", "confidence") if k in src},
@@ -739,30 +612,27 @@ def build_evidence_package(finding: dict, *, staged_keys: Optional[Dict[str, Any
             "expected_fields": list(RECONSTRUCTABILITY_FIELDS),
             "critical_fields": list(CRITICAL_RECONSTRUCTABILITY_FIELDS),
             "applicable_fields": list(applicable),
-            # 产出方标记（2026-10-18）：**只搬运已记录的标记**，绝不按启发式猜产出方
-            # （"URL 长得像外部扫的"之类全是推断，会污染分组口径）。见 resolve_source_origin。
             "source_origin": resolve_source_origin(src),
             "external_agent_provenance": (
                 dict(src.get(EXTERNAL_AGENT_PROVENANCE_KEY))
                 if isinstance(src.get(EXTERNAL_AGENT_PROVENANCE_KEY), dict) else None
             ),
         }
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt main process
         empty_with_origin = dict(empty)
-        # 异常路径也必须如实标产出方：外部产出**不得**因为异常而退回 internal
-        # （那等于异常一发生就把外部数据洗成内部数据）。标记只依赖已记录的键，不依赖推断。
+        # Exception path must also truthfully mark the producer: External output must not be returned to internal due to exception
+        # That is equivalent to washing external data into internal data upon the occurrence of an exception). Mark depends only on recorded keys, not on inference.
         try:
             empty_with_origin["source_origin"] = resolve_source_origin(
                 finding if isinstance(finding, dict) else {})
             empty_with_origin["external_agent_provenance"] = None
-        except Exception:  # noqa: BLE001 - 兜底：连标记都算不出时退回最保守的内部档
+        except Exception:  # noqa: BLE001 - Bottom line: Return to the most conservative internal file if even the mark cannot be calculated
             empty_with_origin["source_origin"] = SOURCE_ORIGIN_INTERNAL
             empty_with_origin["external_agent_provenance"] = None
         return empty_with_origin
 
 
 # ============================================================
-# 2) 裁决记录（append-only）
 # ============================================================
 
 def record_adjudication(case_id, verdict, *, reviewer="", note="", unsupported_severity=False,
@@ -797,13 +667,12 @@ def record_adjudication(case_id, verdict, *, reviewer="", note="", unsupported_s
                     "allowed": list(ADJUDICATION_VERDICTS), "got": vd}
         rev = str(reviewer or "").strip()
         if not rev:
-            # 无署名 ⇒ 无法归因 ⇒ 一致性指标无从计算 ⇒ 拒绝落盘（不是"降级记录"）。
             return {"ok": False, "reason": "reviewer_required"}
         missing: List[str] = []
         if missing_fields:
             try:
                 missing = [str(x).strip() for x in list(missing_fields) if str(x).strip()]
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt main process
                 missing = []
         sev_val = severity
         if sev_val is None and isinstance(finding, dict):
@@ -818,7 +687,7 @@ def record_adjudication(case_id, verdict, *, reviewer="", note="", unsupported_s
             "note": str(note or ""),
             "unsupported_severity": bool(unsupported_severity),
             "missing_fields": missing,
-            # 执行深度门禁产物（verdict 一字不改，只附加降级标记与理由）
+            # Execute depth access control product (verdict unchanged, only add downgrade mark and reason)
             "severity": _norm_severity(sev_val),
             "execution_depth": depth_val,
             "effective_verdict": gate["effective_verdict"],
@@ -829,16 +698,14 @@ def record_adjudication(case_id, verdict, *, reviewer="", note="", unsupported_s
         target = _target_path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
         line = json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)
-        # mode="a"：只追加。单次 write（行远小于 PIPE_BUF 量级）保证行完整。
         with open(target, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
         return {"ok": True, "record": record, "path": str(target), "append_only": True}
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt main process
         return {"ok": False, "reason": "internal_error", "detail": str(exc)}
 
 
 # ============================================================
-# 3) 聚合视图
 # ============================================================
 
 def adjudication_report(path=None) -> dict:
@@ -895,7 +762,7 @@ def adjudication_report(path=None) -> dict:
 
         per_verdict = report["per_verdict"]
         reviewers = set()
-        latest: Dict[str, Dict[str, Any]] = {}   # case_id -> 最后一条记录
+        latest: Dict[str, Dict[str, Any]] = {}
         confirmed_cases = set()
         unsupported = 0
         insufficient = 0
@@ -931,7 +798,7 @@ def adjudication_report(path=None) -> dict:
             for k, v in sorted(missing_counter.items(), key=lambda kv: (-kv[1], kv[0]))[:_MISSING_TOP_N]
         ]
 
-        # 每 case 每 reviewer 的最后一条（文件顺序 = 追加顺序）
+        # Last entry for each case and reviewer (file order = append order)
         by_case_reviewer: Dict[str, Dict[str, str]] = {}
         for rec in records:
             cid = str(rec.get("case_id") or "").strip()
@@ -945,7 +812,7 @@ def adjudication_report(path=None) -> dict:
         for cid in sorted(by_case_reviewer):
             votes = by_case_reviewer[cid]
             if len(votes) < 2:
-                continue          # 单人（含同一人重复）不构成跨人一致，**不计**
+                continue
             multi += 1
             if len(set(votes.values())) == 1:
                 consistent += 1
@@ -969,14 +836,13 @@ def adjudication_report(path=None) -> dict:
         report["case_verdicts"] = {cid: str(rec.get("verdict") or "").strip()
                                    for cid, rec in sorted(latest.items())}
         return report
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt main process
         report["ok"] = False
         report["error"] = str(exc)
         return report
 
 
 # ============================================================
-# 4) 待裁决清单（全部 high-consequence + 分层抽样）
 # ============================================================
 
 def cases_needing_adjudication(cases: list, *, high_consequence_min_severity="Medium",
@@ -1013,7 +879,7 @@ def cases_needing_adjudication(cases: list, *, high_consequence_min_severity="Me
                     "reconstructable": pkg["reconstructable"],
                     "missing": pkg["missing"],
                 })
-            except Exception:  # noqa: BLE001 - T15: 单条坏输入跳过，不得中断整表
+            except Exception:  # noqa: BLE001 Skip bad input for each entry, must not interrupt the entire table
                 continue
 
         threshold = _severity_rank(high_consequence_min_severity)
@@ -1031,48 +897,32 @@ def cases_needing_adjudication(cases: list, *, high_consequence_min_severity="Me
             strata.setdefault(row["severity"] + "|" + (row["verdict"] or "unjudged"), []).append(row)
         try:
             cap = max(0, int(sample_per_stratum))
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             cap = 5
         for key in sorted(strata):
             for row in sorted(strata[key], key=lambda r: r["case_id"])[:cap]:
                 out.append({**row, "reason": "stratified_sample", "stratum": key})
         return out
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
         return out
 
 # ============================================================
-# 5) 入站桥：外部 agent 产出导入器（2026-10-18）
 # ============================================================
-# 契约级对接（第一阶段，不做代码级 fork）：
-#   外部 agent（PentAGI 类）产出的 JSON **形状不固定** —— 不同框架的字段名各自为政。
-#   本导入器的职责只有一条：把外部产出**如实**摊成我方证据包，并回答"它可重建吗"。
+# Contract-level connection (Phase 1, no code-level fork):
 #
-# 三条不可商量的设计（对应任务书的关键设计）：
 #
-# (1) **不信任输入**：缺字段 / 类型不对 / 容器坏掉 ⇒ 一律走 build_evidence_package 的
-#     fail-open 路径，以 missing 如实报缺口。**不做任何推断补全**：不从 URL 抠 parameter、
-#     不从 title 猜 type、不把 evidence 里的片段当 baseline、不挑最长的字符串当证据。
-#     唯一允许的"加工"是**名字归一**（EXTERNAL_FIELD_MAP：外部键名 → 我方 canonical 键），
-#     那是映射而非推断 —— 值一个字节都不改。
 #
-# (2) **必须打标记**：产出 finding 带 source="external_agent" 与 provenance 键，证据包
-#     的 source_origin 因此为 external_agent。裁决层 / 统计脚本用 split_by_source_origin
-#     分组后，CP、ECR 的分子分母都不会把外部产出并进我方引擎口径。
+# (2) **Must mark**: Output finding with source="external_agent" and provenance key, evidence package
 #
-# (3) **外部键与内部别名隔离**：外部值归一后走 build_evidence_package(staged_keys=...)，
-#     **不**走 _FIELD_ALIASES。否则外部 JSON 里随手写的 "title" / "command" 会被当成本方
-#     历史 finding 的 type / reproduce_command（外部产出冒充内部字段），且事后无法分辨。
+# **Do not** go through _FIELD_ALIASES. Otherwise, "title"/"command" casually written in external JSON
+# will be treated as our side's, and the type/reproduce_command (external output pretending to be internal field)
 #
-# 另外记录"哪些东西被丢掉了"（malformed_fields / unmapped_keys / rejected），
-# 因为"输入坏了"与"输入本来就没有"必须分得开：前者是集成缺陷，后者是采集缺口。
+# of historical findings, which cannot be distinguished later.
 
-#: 外部产出里可以直接当"信封"包裹 findings 的容器键（首次出现即采用，不合并多个）。
 _ENVELOPE_KEYS: Tuple[str, ...] = (
     "findings", "vulnerabilities", "results", "issues", "report", "data", "output",
 )
 
-#: 单条 finding 里形如标量的字段：**只接受 str/int/float**。dict/list/bool ⇒ 视为
-#: 畸形并记 malformed —— 不做"从 dict 里挑 name 字段"这类推断（那正是污染 type 的入口）。
 _EXTERNAL_SCALAR_FIELDS: Tuple[str, ...] = ("url", "type", "parameter", "severity")
 
 
@@ -1104,7 +954,7 @@ def _external_normalize(raw: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
                 continue
             value = raw.get(orig)
             if value is None or (isinstance(value, str) and not value.strip()):
-                continue                      # 显式 null / 空串 = 没记录，交给 missing 报
+                continue
             if field in _EXTERNAL_SCALAR_FIELDS:
                 if isinstance(value, bool) or isinstance(value, (dict, list, tuple)):
                     malformed[field] = (
@@ -1119,7 +969,7 @@ def _external_normalize(raw: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, 
                 if isinstance(value, bool):
                     malformed[field] = "boolean_is_a_flag_not_evidence（布尔不算证据文本）"
                     continue
-                staged[field] = value           # str/int/list/tuple/dict 都可如实搬运
+                staged[field] = value
             used.append(orig)
             break
 
@@ -1148,7 +998,7 @@ def _external_select_records(payload: Any) -> Tuple[List[Any], str]:
                     return [env], "envelope:" + key
             return [payload], "single_object"
         return [], "unsupported_payload_type"
-    except Exception:  # noqa: BLE001 - 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 Because 'input is broken' and 'input was never there' must be distinguished: the former is an integration defect
         return [], "payload_read_error"
 
 
@@ -1209,7 +1059,7 @@ def _import_one(raw: Any, *, agent_default: str = "", index: int = 0) -> Dict[st
             base["input_sha256"] = hashlib.sha256(
                 json.dumps(raw, ensure_ascii=False, sort_keys=True,
                            default=str).encode("utf-8", "replace")).hexdigest()
-        except Exception:  # noqa: BLE001 - 摘要失败不影响判定
+        except Exception:  # noqa: BLE001 and the latter is a collection gap.
             base["input_sha256"] = ""
 
         staged, malformed, unmapped, used = _external_normalize(raw)
@@ -1219,8 +1069,6 @@ def _import_one(raw: Any, *, agent_default: str = "", index: int = 0) -> Dict[st
         base["accepted_fields"] = [f for f in RECONSTRUCTABILITY_FIELDS if f in staged]
         base["absent_fields"] = [f for f in RECONSTRUCTABILITY_FIELDS if f not in staged]
 
-        # 外部自述的产出方：**只当原始记录留档**，不作为标记依据。本入口的语境就是
-        # "导入外部产出"，允许自述改写标记等于给外部数据一个洗白自己的开关。
         declared = ""
         low_index = _external_pick_index(raw)
         for key in _EXTERNAL_ORIGIN_DECLARATION_KEYS:
@@ -1230,22 +1078,14 @@ def _import_one(raw: Any, *, agent_default: str = "", index: int = 0) -> Dict[st
                 if declared:
                     break
 
-        # aux_text：叙述性字段（title/description…）只留档，**不**进 canonical 键
-        # ⇒ 它不可能让任何重建字段"从缺失变成有值"（见 EXTERNAL_FIELD_MAP 注释）。
+        # note archived during the English-only comment cleanup; the original Chinese text is kept in the archive
         aux = staged.get("aux_text")
 
         finding: Dict[str, Any] = {
             "url": staged.get("url", ""),
             "type": staged.get("type", ""),
             "parameter": staged.get("parameter", ""),
-            # 我方 canonical 键：让 build_evidence_package 里读 finding 自身的地方
-            # （severity → context、verdict → engine_verdict）照常工作。
-            # 重建字段的**权威取值**仍走 staged_keys（见下），这里不构成第二个来源。
             "severity": staged.get("severity", ""),
-            # confidence 是**标志位**不是证据（与 response_evidence=True 同口径）：
-            # 搬进 finding 只是让证据包的 context.recorded_flags 如实显示"外部自评有多自信"，
-            # 它绝不参与 reconstructable 判定。外部 agent 写 confidence=0.99 并不能
-            # 让一条没有证据的记录变得可重建。
             "confidence": staged.get("confidence", ""),
             "source": SOURCE_ORIGIN_EXTERNAL,
         }
@@ -1263,16 +1103,8 @@ def _import_one(raw: Any, *, agent_default: str = "", index: int = 0) -> Dict[st
             "record_index": index,
         }
 
-        # 归一后的**标准 finding**（只含 canonical 键）：给下游当普通 finding 用 ——
-        # 可以进 case 表、进 split_by_source_origin、进 adjudications 队列，
-        # 用 build_evidence_package(finding) 复算必得同一结论（见测试里的往返断言）。
         #
-        # 没有它，外部产出就只能在"导入回执"里活着：回执本身不是 finding（没有顶层
-        # url/type），直接喂 build_evidence_package 会得到 url 缺失的假结论 ——
-        # 那样的"入站桥"等于只能看不能算。
         #
-        # 写入的键全部是 canonical 名（来自 EXTERNAL_FIELD_MAP 的名字归一，值一字未改），
-        # 绝不回填任何内部别名键（title/command 之类）⇒ 不与内部字段空间混用。
         canonical_finding: Dict[str, Any] = {
             "case_id": finding["case_id"],
             "url": staged.get("url", ""),
@@ -1300,12 +1132,10 @@ def _import_one(raw: Any, *, agent_default: str = "", index: int = 0) -> Dict[st
             "applicable_fields": list(pkg.get("applicable_fields") or []),
             "source_origin": pkg.get("source_origin", SOURCE_ORIGIN_EXTERNAL),
             "external_agent_provenance": pkg.get("external_agent_provenance"),
-            # 叙述性字段：给人看，不参与可重建性判定（证据包也只从 staged 的 canonical
-            # 键取值，aux_text 不是 canonical 名 ⇒ 不会溜进 evidence）。
             "aux_text": _as_text(aux),
         })
         return base
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - Summary failure does not affect judgment
         base.update({"ok": False, "reconstructable": False,
                      "reject_reason": "internal_error:" + str(exc)})
         return base
@@ -1359,12 +1189,10 @@ def import_external_finding(payload, *, agent_default: str = "",
         if isinstance(data, str):
             try:
                 data = json.loads(data)
-            except Exception:  # noqa: BLE001 - 非 JSON 字符串 ⇒ 无记录可导
+            except Exception:  # noqa: BLE001 ⇒ It cannot make any reconstructed field 'from missing to having a value' (see EXTERNAL_FIELD_MAP comments).
                 out["payload_shape"] = "unparsable_string"
                 out["rejected_count"] = 1
                 out["ok"] = not strict
-                # 结构与正常条目**同形**（缺键会让调用方被迫写 if-分支，
-                # 而"外部数据坏了"恰恰是最需要统一形状的时刻）。
                 out["items"] = [{
                     "ok": False, "rejected": True, "reject_reason": "payload_not_json",
                     "reconstructable": False, "source_origin": "unknown",
@@ -1412,7 +1240,7 @@ def import_external_finding(payload, *, agent_default: str = "",
         if strict and out["rejected_count"]:
             out["ok"] = False
         return out
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
         out["ok"] = False
         out["error"] = str(exc)
         return out

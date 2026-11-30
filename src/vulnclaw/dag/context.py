@@ -15,7 +15,6 @@ class DAGContext:
     def __init__(self):
         self._data: Dict[str, Any] = {}
         self._lock = asyncio.Lock()
-        # P1-3: 节点重试计数（可观测 / 报告）
         self.node_retries: Dict[str, int] = {}
 
     async def set(self, key: str, value: Any) -> None:

@@ -111,7 +111,7 @@ P3-1 的原始目标是「按 `target_class` 分层」。2026-10-26 重新把所
 - `1` / `true` / `yes` / `on` ⇒ 返回分层档（带 `n` / `source` / `method`）。
 
 刻意用环境变量而不是 `config/settings.py` 的新字段：本项写域只覆盖
-`ai/v100/smart_queue.py` + 新建文件，**不动 settings**；而 settings 侧的
+`ai/orchestration/smart_queue.py` + 新建文件，**不动 settings**；而 settings 侧的
 「幽灵引用 / 死配置」守卫（`tests/test_core_imports.py`）会拦下"声明了但没人读"的字段。
 环境变量在开关关闭时对生产行为零影响，符合「避免改变基线」。
 
@@ -149,19 +149,16 @@ __all__ = [
     "target_class_field_gaps",
 ]
 
-#: 表结构版本（改字段语义必须 +1）
+#: Table structure version (must increment by 1 when changing field semantics)
 TABLE_VERSION = 1
 
-#: 少于这个样本数的档**不得**用于决策，只能沿用全局默认（与 timeout_stats.MIN_SAMPLES 同值）。
+#: Samples less than this number are **not** to be used for decision-making, only follow the global default (same as timeout_stats.MIN_SAMPLES).
 MIN_SAMPLES = 30
 
-#: 分层开关的环境变量名（默认关闭）。
 LAYERED_ENV = "VULNCLAW_COLD_START_LAYERED"
 
-#: 关掉分层时的返回值 —— 语义是「没有分层表时的口径」。
-#: 刻意与 `core/timeout_resolver.py::DEFAULT_TIMEOUT_S` 保持同值（120s），
-#: 但这里**不 import** 它：数据模块 import 解析器会制造循环依赖风险，
-#: 而两者都需要独立可测。守卫里断言这两个常量相等。
+#: But here **do not import** it: the data module's import of the parser creates a cyclic dependency risk,
+#: And both need to be independently testable. Assert these constants are equal in the guard.
 LEGACY_PRIOR: Dict[str, Any] = {
     "source": "legacy_global_default",
     "layered": False,
@@ -170,7 +167,6 @@ LEGACY_PRIOR: Dict[str, Any] = {
     "n": None,
 }
 
-#: 实测快照元信息（哪来的、多少行、什么时候测的）。
 MEASUREMENT: Dict[str, Any] = {
     "measured_at": "2026-10-25",
     "source": "_runtime_cache/metrics/tool_usage.jsonl",
@@ -181,10 +177,8 @@ MEASUREMENT: Dict[str, Any] = {
     "hard_formula": "clamp(soft*1.5, 10, 600)",
 }
 
-#: 按 capability（工具行为类别）分层。
 #:
-#: 每档必带：n（样本数）/ source（数据来源）/ method（分位数口径）/ soft_s / hard_s。
-#: `insufficient=True` 的档**不得**用于决策（n < MIN_SAMPLES），必须沿用 LEGACY_PRIOR。
+#: Files with `insufficient=True` **are not** to be used for decision-making (n < MIN_SAMPLES), must follow LEGACY_PRIOR.
 CAPABILITY_LAYER: Dict[str, Dict[str, Any]] = {
     "template_scan": {
         "n": 589, "n_timeout": 284, "censored_ratio": 0.482,
@@ -280,21 +274,12 @@ CAPABILITY_LAYER: Dict[str, Dict[str, Any]] = {
     },
 }
 
-#: 按 target_class 分层 —— **实测数据不足，不提供数值**。
 #:
-#: 保留这一段的目的：把「为什么没做」变成可断言、可复算的证据，而不是一句口头说明。
-#: 每档的 n 是**独立 target 数**（归一化 scheme://host:port 去重后的个数），
-#: `snapshots` 是含伪重复的快照数；`tiers` 是 identity 的身份分级明细。
+#: The purpose of retaining this section is to turn "why not done" into assertable, calculable evidence, not just a verbal explanation.
 #:
-#: 复核日期：2026-10-26（全量扫 `_runtime_cache/`，不再只看 tool_usage.jsonl）。
-#: 重算入口：`describe_insufficient_layers()`（返回可复算报表）。
 TARGET_CLASS_LAYER: Dict[str, Dict[str, Any]] = {
     "_meta": {
-        # 2026-10-27 修（体检反馈 #2 的直接病灶）：这里原本写死
-        # `"status": "insufficient"` + 「实测每档只有 10~22 个」，而下面三档
-        # 已经是 40/52/40 且 `insufficient: False` —— **同一张表里两处真相**。
-        # 下一个人读 _meta 会去补一个已经补好的东西。
-        # 现在由三档实际数字推出，并有守卫钉住不得手改回常量：
+        # Now derived from three actual numbers and guarded so that they cannot be manually changed back to constants:
         # `tests/test_queue_determinism.py::test_target_class_status_matches_threshold_not_hardcoded`
         "status": "ok",
         "reason": "按 target_class 分层需要每档 >= %d 个独立目标；2026-10-26 补采后"
@@ -313,8 +298,6 @@ TARGET_CLASS_LAYER: Dict[str, Dict[str, Any]] = {
             "ledger/task_events.jsonl: 3136 个 distinct target 字符串归一化后只剩 1 个 host"
         ),
         "hygiene_rejected": 57267,
-        # 达标 ≠ 有外部效度。补采的 90 个目标全是 loopback 空服务，
-        # 只证明「独立目标计数够」，不证明耗时数值可信（见 _measurement_caveat）。
         "measurement_scope": "loopback_only",
         "external_validity": False,
     },
@@ -351,7 +334,6 @@ TARGET_CLASS_LAYER: Dict[str, Dict[str, Any]] = {
                 "见 _measurement_caveat。",
     },
     # ------------------------------------------------------------------
-    # 2026-10-26 补采的**方法与边界**（不写清楚 = 让"达标"掩盖样本性质）
     # ------------------------------------------------------------------
     "_measurement_caveat": {
         "why_measurement_not_fabrication": (
@@ -377,9 +359,8 @@ TARGET_CLASS_LAYER: Dict[str, Dict[str, Any]] = {
     },
 }
 
-#: identity 卫生规则 —— 显式写出来，便于审计「为什么这些 target 不算数」。
 #:
-#: 键是拒绝原因，值是说明。命中规则的目标**不计入独立 target 数**。
+#: Key is the reason for refusal, value is the explanation. Targets that match the rule are NOT counted as independent targets.
 TARGET_IDENTITY_HYGIENE: Dict[str, str] = {
     "empty_host": "URL 里没有 host（如 `http://`），不是目标",
     "corrupted_host": "host 字段被 finding 文本污染（含 `|`、空格或 `/`），"
@@ -391,9 +372,7 @@ TARGET_IDENTITY_HYGIENE: Dict[str, str] = {
     "urlsplit_failed": "URL 无法解析",
 }
 
-#: 身份分级 —— 用来区分「真实扫描过的站点」和「夹具/占位域名」。
 #:
-#: 计数达标不代表数据可用：夹具域名不会产生真实的耗时分布。
 TARGET_IDENTITY_TIERS: Dict[str, str] = {
     "loopback": "回环地址（127.0.0.1/localhost/::1/0.0.0.0）—— 本机靶场，唯一有真实耗时数据的域",
     "real_external": "真实外部站点（pornbox / ticketmaster / natas / testfire 等）",
@@ -401,9 +380,6 @@ TARGET_IDENTITY_TIERS: Dict[str, str] = {
     "ip_literal": "非回环 IP 字面量",
 }
 
-#: **数据源接入检查** —— 要补齐 target_class 这一层，缺哪个源的哪个字段。
-#: 每项都实测过「该字段当前确实不存在」，evidence 里的行号/计数可复算。
-#: 这个清单非空 = 本层仍然做不出来；清单空了才轮到实现数值层。
 TARGET_CLASS_FIELD_GAPS: Tuple[Dict[str, Any], ...] = (
     {
         "source": "_runtime_cache/metrics/tool_usage.jsonl",
@@ -450,51 +426,27 @@ TARGET_CLASS_FIELD_GAPS: Tuple[Dict[str, Any], ...] = (
 
 
 
-#: **源侧实测基线** —— 从数据源**当场复算**出来的独立 target 数。
 #:
-#: 用途：`describe_insufficient_layers()` 会把表里自报的 `n` 与这里的复算值对比。
-#: 两者不一致 ⇒ 表被判 `invalid`（有人改了表里的数字却没重跑复核，或者直接编了数）。
 #:
-#: 这就是 RED 对照能生效的机理：伪造者可以同时改表里的 `n` 和 `status`，
-#: 但改不动这里的复算基线（除非连数据源一起改，那才是真的复核过了）。
 #:
-#: 复算口径（可重跑，见 docstring §4）：
-#:   - 扫 `_runtime_cache/` 下所有 jsonl/json 的 target/url/target_url/origin 字段；
-#:   - 归一化到 scheme://host:port；同一 host:port 的不同 path **不算**新目标；
-#:   - 过 identity 卫生（TARGET_IDENTITY_HYGIENE），剔除占位/污染 host；
-#:   - 互斥分档（/login => has_login > 有 query/非根 path => has_param > static_root）。
 RECOMPUTED_TARGET_CLASS: Dict[str, int] = {
-    # 2026-10-26 更新：10/22/10 → **40/52/40**。
-    # 增量来自**真实测量**（不是改数字）：本轮建好 `tool_usage.jsonl` 的 target 侧
-    # 采集管线后，起了 90 个本地服务（三档各 30 个端口）并用 httpx 对每个发了真实
-    # 请求 ⇒ 每档各补 30 个独立 (host,port)。复算命令见 TARGET_CLASS_LAYER
     # ["_measurement_caveat"]["recount_command"]。
     #
-    # ⚠️ 这里的数是「数据源里**存在**的独立目标总数」，表里 n 不得大于它
-    # （大于 = 编数，会被 describe_insufficient_layers 判 invalid）。
-    # 补采的 30/档全是 loopback 空服务，外部效度有限 —— 见 _measurement_caveat。
+    # ⚠️ Here, the number is the total number of independent targets existing in the data source, and n in the table must not exceed it
     "static_root": 40,
     "has_param": 52,
     "has_login": 40,
 }
 
-#: capability 层的源侧复算基线（2026-10-26 补）。
 #:
-#: 为什么需要它：`describe_insufficient_layers()` 对 capability 层原本只校验
-#: `n >= MIN_SAMPLES` 与 `n_timeout <= n` —— 这两个都是**表内自洽性**，不是源侧证据。
-#: 于是「把某档 n 改成 5000 并标 ok」能直接通过（实测由守卫
-#: `test_capability_forgery_also_caught` 抓到：报 "RED 失败：capability:template_scan
-#: 的伪造 n=5000/ok 未拒绝"）。这与 target_class 层已有的 `RECOMPUTED_TARGET_CLASS`
-#: 是同一个机理：伪造者能改表，改不动复算基线。
+# note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
+#: `test_capability_forgery_also_caught` caught: reported 'RED failure: capability:template_scan'
 #:
-#: 规则：表里 `n` **不得大于**这里的值（声称的样本比数据源里存在的还多 = 编数）。
-#: 小于等于都合法：表是某个时点的快照，数据源只增不减。
+#: Rule: The 'n' inside and outside the table **must not be greater than** this value (more samples than data source exists = enumeration)
 #:
-#: 复算命令（仓库根；2026-10-26 实测 **3477 行**）：
 #:     python -c "import json,collections;print(collections.Counter(json.loads(l)['capability'] for l in open('_runtime_cache/metrics/tool_usage.jsonl',encoding='utf-8') if l.strip()))"
 RECOMPUTED_CAPABILITY: Dict[str, int] = {
-    # 注意：这些是**当前文件全量行数**，不是表里的 n（表里 n 是 2026-10-25 快照，
-    # 因删失处理而小于总行数）。两者不相等是正常的，只要 n <= 这里的值。
+    #: Note: These are the **total number of lines in the current file** not the 'n' in the table ('n' in the table is the 2026-10-25 snapshot)
     "template_scan": 688,
     "web_probe": 649,
     "port_scan": 508,
@@ -511,19 +463,18 @@ RECOMPUTED_CAPABILITY: Dict[str, int] = {
     "web_scan": 1,
 }
 
-#: 复算时**看到的**数据源清单（哪些文件参与了这个数字）。
 RECOMPUTE_PROVENANCE: Dict[str, Any] = {
     "measured_at": "2026-10-26",
     "scanned_root": "_runtime_cache/",
     "files_considered": "所有 *.jsonl / *.json（跳过 tools/__pycache__/vectordb/apts/baseline）",
     "participating_sources": [
-        "_runtime_cache/http_archive/all.jsonl",            # url + elapsed_ms（单请求级）
+        "_runtime_cache/http_archive/all.jsonl",
         "_runtime_cache/metrics/all.jsonl",                 # data.target + scan_duration_s
         "_runtime_cache/metrics/confirmation_funnel.jsonl",  # target + duration_s
-        "_runtime_cache/metrics/finding_funnel.jsonl",       # target（无耗时）
-        "_runtime_cache/metrics/finding_lifecycle.json",     # url（无耗时）
-        "_runtime_cache/audit/action_outcomes.jsonl",        # target（cost_actual 全 null）
-        "_runtime_cache/ledger/task_events.jsonl",           # target（无耗时）
+        "_runtime_cache/metrics/finding_funnel.jsonl",
+        "_runtime_cache/metrics/finding_lifecycle.json",
+        "_runtime_cache/audit/action_outcomes.jsonl",
+        "_runtime_cache/ledger/task_events.jsonl",
     ],
     "rejected_identities": {
         "placeholder_host": 56502,
@@ -542,7 +493,7 @@ def layered_enabled() -> bool:
     """分层开关（默认关闭）。非法值一律当关闭 —— fail-closed 到旧行为。"""
     try:
         raw = os.environ.get(LAYERED_ENV, "")
-    except Exception:  # noqa: BLE001 - 取环境变量失败不得炸调用方
+    except Exception:  #: # noqa: BLE001 - Failure to retrieve environment variable should not crash the caller
         return False
     return str(raw).strip().lower() in ("1", "true", "yes", "on")
 
@@ -564,13 +515,6 @@ def cold_start_prior(capability: Optional[str] = None, *,
     try:
         if target_class:
             tc = TARGET_CLASS_LAYER.get(str(target_class))
-            # 2026-10-26：补采后三档独立目标**已达阈值**（40/52/40），
-            # 但**耗时数值仍没有** —— 表里 target_class 档只有计数（n），
-            # 没有 soft_s/hard_s。区分这两种"不足"很重要：
-            #   ① 目标数不够 ⇒ 该档根本没资格出数值；
-            #   ② 目标数够但没测耗时 ⇒ 该档有资格，只是还没做。
-            # 把它们都报成「数据不足」会让下一个人误以为还差目标数，
-            # 于是继续补目标而不是去测耗时 —— 那是把工作量投错地方。
             if not isinstance(tc, dict):
                 out["insufficient_reason"] = (
                     "未知 target_class=%s，沿用全局默认" % target_class)
@@ -625,7 +569,7 @@ def cold_start_prior(capability: Optional[str] = None, *,
             "layer": "capability",
             "capability": key,
         }
-    except Exception:  # noqa: BLE001 - 取先验失败不得影响调用方
+    except Exception:  #: # noqa: BLE001 - Failure to retrieve prior should not affect the caller
         return dict(LEGACY_PRIOR)
 
 
@@ -657,19 +601,17 @@ def describe_insufficient_layers() -> List[Dict[str, Any]]:
     def _n(row: Dict[str, Any]) -> int:
         try:
             return int(row.get("n") or 0)
-        except Exception:  # noqa: BLE001 - 表被写坏时不得炸调用方
+        except Exception:  #: # noqa: BLE001 - Failure to write to the table should not crash the caller
             return -1
 
-    # --- capability 层：n 必须与源侧复算基线一致 ---
+    #: --- Capability layer: 'n' must match the recalculated baseline on the source side ---
     for key, row in CAPABILITY_LAYER.items():
         n = _n(row)
         declared_ok = not bool(row.get("insufficient"))
-        # 2026-10-26：加源侧复算基线校验（此前只查表内自洽 ⇒ 伪造 n=5000 能通过）
-        # 规则是"声称的 n 不得**大于**数据源里实际存在的行数"，不是相等：
-        # 表是 2026-10-25 的时点快照，数据源之后还会继续增长，n < 复算值是正常的。
+        #: The rule is 'the claimed 'n' must **not be greater than** the actual number of lines in the data source', not equal:
         n_re = RECOMPUTED_CAPABILITY.get(key)
         within_source = (n_re is None) or (n <= n_re)
-        # capability 层额外的表内自洽：n_timeout 不得大于 n
+        #: Additional consistency in capability layer: 'n_timeout' must not be greater than 'n'
         n_to = row.get("n_timeout")
         consistent = True
         try:
@@ -710,14 +652,14 @@ def describe_insufficient_layers() -> List[Dict[str, Any]]:
             "reason": reason,
         })
 
-    # --- target_class 层：n 不得大于源侧复算基线 ---
+    #: --- Target_class layer: 'n' must not be greater than the recalculated baseline on the source side ---
     for key, row in TARGET_CLASS_LAYER.items():
         if key.startswith("_"):
             continue
         n = _n(row)
         n_re = RECOMPUTED_TARGET_CLASS.get(key)
         declared_ok = row.get("status") == "ok" or row.get("insufficient") is False
-        # 规则同 capability：声称的 n 不得**大于**源侧复算值（大于 = 编数）。
+        #: The rule is the same as capability: the claimed 'n' must **not be greater than** the recalculated value on the source side (greater = enumeration)
         within_source = (n_re is None) or (n <= n_re)
         ok = n >= MIN_SAMPLES and within_source
         if ok and declared_ok:
@@ -774,7 +716,7 @@ def insufficient_layers() -> Dict[str, int]:
             continue
         try:
             n = int(v.get("n") or 0)
-        except Exception:  # noqa: BLE001 - 先验计数脏数据按 0 处理，随后走样本不足分支
+        except Exception:  #: # noqa: BLE001 - Treat dirty prior count data as 0 and then proceed with the insufficient sample branch
             n = 0
         if n < MIN_SAMPLES or v.get("insufficient"):
             out["target_class:" + k] = n

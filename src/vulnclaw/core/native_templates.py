@@ -90,7 +90,7 @@ def _match_one(m: Dict[str, Any], status: int, text: str, headers: str = "") -> 
         flags = re.IGNORECASE if "i" in str(m.get("condition") or "").lower() else 0
         found = any(_safe_search(r, subject, flags) for r in rxs)
     else:
-        return False  # dsl/其他类型：MVP 不解释（交 nuclei 二进制兜底）
+        return False
     return (not found) if neg else found
 
 
@@ -101,7 +101,7 @@ async def run_template(
     """执行单请求模板：命中返回 finding dict（与引擎同结构），否则 None。"""
     try:
         if not isinstance(tmpl, dict) or tmpl.get("flow") or tmpl.get("workflows"):
-            return None  # MVP 边界：多步 flow 不解释
+            return None
         requests = tmpl.get("http") or tmpl.get("requests") or []
         if not requests or not isinstance(requests[0], dict):
             return None
@@ -120,7 +120,16 @@ async def run_template(
         body = req.get("body")
         info = tmpl.get("info") or {}
         for p in list(paths)[:3]:
-            url = base_url.rstrip("/") + "/" + str(p).lstrip("/")
+            # 2026-11-24 (cve-repro checklist #7) targeted fix: nuclei community
+            # templates start their path with the {{BaseURL}} placeholder. The
+            # interpreter used to concatenate it literally, so every external
+            # template request went out against a literal '{{BaseURL}}/...' path
+            # and 404'd - a false-negative gap in the template chain. Substitute
+            # the variable first; use the result directly when it already is a
+            # full URL; plain relative paths keep the original join.
+            _path = str(p).replace("{{BaseURL}}", base_url.rstrip("/"))
+            url = _path if _path.startswith(("http://", "https://")) else (
+                base_url.rstrip("/") + "/" + _path.lstrip("/"))
             try:
                 import aiohttp
                 to = aiohttp.ClientTimeout(total=int(timeout))
@@ -136,7 +145,7 @@ async def run_template(
                         status = resp.status
                         raw = await resp.text(errors="replace")
                         hdrs = "\n".join(f"{k}: {v}" for k, v in resp.headers.items())
-            except Exception:  # noqa: BLE001 - 单路径失败继续下一路径
+            except Exception:  # noqa: BLE001 - Single path failure continues to the next path
                 continue
             verdicts = [_match_one(m, int(status), raw or "", hdrs) for m in matchers]
             hit = all(verdicts) if condition == "and" else any(verdicts)

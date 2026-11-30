@@ -33,12 +33,10 @@ from typing import Any, Dict, List, Optional
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 
-#: FOFA 资产搜索接口（v1）。
 FOFA_SEARCH_API = "https://fofa.info/api/v1/search/all"
-#: 请求字段；顺序即 ``results[]`` 中元素的顺序（解析依赖此顺序）。
+# Request fields; order is the same as the elements in `results[]` (parsing depends on this order).
 FOFA_FIELD_NAMES = ("host", "ip", "port", "title", "domain")
 FOFA_FIELDS = ",".join(FOFA_FIELD_NAMES)
-#: 单页条数（FOFA 免费版上限 100）。
 FOFA_PAGE_SIZE = 100
 
 
@@ -75,7 +73,7 @@ class FofaClient:
         self.timeout = timeout or settings.intel_timeout
         self._cache: Dict[str, List[Dict[str, Any]]] = {}
         self._disabled = False
-        #: 凭据缺失只提示一次，避免每次查询都刷屏（原因不变）。
+        # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
         self._skip_logged = False
 
     @property
@@ -119,8 +117,7 @@ class FofaClient:
                 url, timeout=self.timeout, no_retry=True
             )
         except Exception as exc:  # noqa: BLE001
-            # ScopeGuardError（allowed_scope 非空）/ 网络异常 / DNS 失败等一律降级：
-            # 情报补全不是关键路径，绝不能因它中断扫描主流程。
+            # ScopeGuardError (allowed_scope non-empty) / Network exception / DNS failure, etc., all downgrade:
             logger.debug(f"🌐 [FOFA] 请求异常，降级跳过: {exc}")
             return []
 
@@ -147,7 +144,6 @@ class FofaClient:
             return []
 
         if raw.get("error"):
-            # FOFA 用 200 + error=true 表达业务错误（账号未认证 / 语法错误等）
             logger.warning(f"🌐 [FOFA] API 报错: {raw.get('errmsg') or raw.get('message') or '未知错误'}")
             return []
 
@@ -178,7 +174,7 @@ class FofaClient:
                 for k, v in item.items()
             }
             if not any(item.values()):
-                continue  # 全空行属噪声
+                continue
             assets.append(item)
 
         ports = sorted(

@@ -53,6 +53,13 @@ class XSSEngine(BaseEngine):
     """XSS 检测引擎"""
     name = "xss"
     description = "XSS（跨站脚本）检测引擎"
+    # —— 模式C（2026-11-23 接线 top-xss-params / xss-fuzz，只背书不替代）——
+    NUCLEI_TEMPLATE_IDS = ("top-xss-params", "xss-fuzz", "xss-uri-reflected")
+    NUCLEI_REQUIRED_SLICES_REFLECT = ("severity:critical,high",)
+    NUCLEI_REQUIRED_SLICES_JSEXEC = ("http/vulnerabilities",)
+    NUCLEI_REQUIRED_SLICES_SUSPECT = ("http/vulnerabilities/generic",)
+    _TOOL_BACKING_TYPE_REFLECT = "XSS-反射型"
+    _TOOL_BACKING_TYPE_JSEXEC = "XSS-JS执行"
 
     priority_params = [
         "q", "search", "query", "s", "keyword", "name", "text",
@@ -139,6 +146,90 @@ class XSSEngine(BaseEngine):
         r'appendChild\s*\(',
         r'insertAdjacentHTML\s*\(',
     ]
+
+    @staticmethod
+    def _tool_origin(url: str) -> str:
+        """提取 scheme://netloc（小写），用于同源比对。"""
+        try:
+            from urllib.parse import urlsplit
+            _p = urlsplit(str(url or '').strip())
+            return f'{_p.scheme.lower()}://{_p.netloc.lower()}'
+        except Exception:
+            return ''
+
+    @staticmethod
+    def _norm_path(url: str) -> str:
+        """取 url 的 path（去 query/尾斜杠），用于端点级同事实比对。"""
+        try:
+            from urllib.parse import urlsplit
+            return (urlsplit(str(url or '').strip()).path or '').rstrip('/')
+        except Exception:
+            return ''
+
+    def _apply_tool_backing_xss(self, finding: Dict, target: str = '') -> Dict:
+        """给 XSS 强证据行补 nuclei 模板出处（模式C：只背书、不替代）。
+
+        2026-11-23 接线（inject-audit-r2 审计结论）：
+        · 反射型行（High/Critical，引擎自证回显）← top-xss-params（generic/ high，CVE 线）；
+        · JS 执行行（Medium，引擎自证执行特征）← xss-fuzz（generic/ medium，中危线）；
+        · 参数级不可行（模板一次塞 38/60 个参数，matched-at 无法映射单参数行）；
+          payload token 门控不可行（模板 confirm 参数占位 vs 引擎 alert(1)）
+          ⇒ 只按「同源 + 端点级路径相等」对齐，范围 same-endpoint；
+        · 疑似行 ← xss-uri-reflected（generic/ low，TLS/低档线放行；路径注入标记反射
+          = 疑似档弱反射同事实）；DOM 型行不背书（模板判不同事实）；
+        · 只补出处：不改 severity / type / confidence，不新增条目，零网络请求。
+        """
+        if not isinstance(finding, dict) or not finding:
+            return finding
+        _ftype = str(finding.get('type') or '')
+        _is_reflect = _ftype.startswith(self._TOOL_BACKING_TYPE_REFLECT)
+        _is_jsexec = _ftype.startswith(self._TOOL_BACKING_TYPE_JSEXEC)
+        _is_suspect = (not _is_reflect and not _is_jsexec
+                       and _ftype.startswith('XSS-疑似'))
+        if 'DOM' in _ftype:
+            return finding
+        if not (_is_reflect or _is_jsexec or _is_suspect):
+            return finding
+        _slices = (self.NUCLEI_REQUIRED_SLICES_REFLECT if _is_reflect
+                   else self.NUCLEI_REQUIRED_SLICES_JSEXEC if _is_jsexec
+                   else self.NUCLEI_REQUIRED_SLICES_SUSPECT)
+        _tpl = ('top-xss-params',) if _is_reflect else (
+            ('xss-fuzz',) if _is_jsexec else ('xss-uri-reflected',))
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(
+                target or str(finding.get('url') or ''),
+                template_any=_tpl,
+                require_slices=_slices,
+                type_prefix='Nuclei',
+                source='nuclei',
+            )
+        except Exception as e:
+            self.log_debug(f'XSS 工具背书查询失败: {e}')
+            return finding
+        if not _hits:
+            return finding
+        _engine_origin = self._tool_origin(str(finding.get('url') or ''))
+        _engine_path = self._norm_path(str(finding.get('url') or ''))
+        for _h in _hits:
+            _tid = str(_h.get('template_id') or '').strip()
+            _h_url = str(_h.get('url') or '') or str(_h.get('parameter') or '')
+            if not _tid or self._tool_origin(_h_url) != _engine_origin:
+                continue
+            _hpath = self._norm_path(str(_h.get('parameter') or '') or _h_url)
+            # 端点级相等门：命中路径必须与引擎行路径一致
+            if not _hpath or _hpath != _engine_path:
+                continue
+            finding['judged_by'] = 'tool:nuclei'
+            finding['template_id'] = _tid
+            finding['tool_severity'] = _h.get('severity')
+            finding['tool_endorsement_scope'] = 'same-endpoint'
+            finding['evidence'] = str(finding.get('evidence') or '') + (
+                f"；工具模板 {_tid} 独立命中同一事实（模板档位 {_h.get('severity')}，"
+                '同一主机同路径注入反射）'
+            )
+            return finding
+        return finding
 
     async def check(
         self,
@@ -338,10 +429,10 @@ class XSSEngine(BaseEngine):
                     result['severity'] = 'Critical'
                     result['evidence'] += "；浏览器执行验证命中（弹窗/事件触发），已确认可执行"
                     result['engine_confidence'] = '极高'
-                return result
+                return self._apply_tool_backing_xss(result, target=url)
 
             if self._has_js_execution(attack_text, payload):
-                return {
+                return self._apply_tool_backing_xss({
                     'url': url,
                     'parameter': param,
                     'payload': payload,
@@ -350,7 +441,7 @@ class XSSEngine(BaseEngine):
                     'engine_confidence': '中',
                     'confidence': 'medium',
                     'evidence': f"检测到JS执行特征: {self._extract_js_evidence(attack_text, payload)}",
-                }
+                }, target=url)
 
             # 2026-11-17: a length delta alone is a ALWAYS-TRUE criterion on any
             # echoing form page (real run: 82% on every parameter of

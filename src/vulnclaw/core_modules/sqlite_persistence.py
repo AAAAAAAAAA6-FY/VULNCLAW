@@ -28,7 +28,7 @@ from vulnclaw.core.settings import PROJECT_CACHE_DIR
 CHECKPOINT_VERSION = 1
 CHECKPOINT_EXPIRE_DAYS = 7
 
-_KEY_SEP = "\x00"  # 三元组分隔符（参数值可能含逗号/空格，用不可见分隔）
+_KEY_SEP = "\x00"
 
 
 def safe_target_key(target: str) -> str:
@@ -58,7 +58,6 @@ class SqliteCheckpointStore:
         self._ensure_schema()
 
     # ============================================================
-    # 连接 / Schema
     # ============================================================
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
@@ -123,7 +122,6 @@ class SqliteCheckpointStore:
         )
 
     # ============================================================
-    # meta（键值）
     # ============================================================
     def set_meta(self, key: str, value: Any) -> None:
         with self._lock:
@@ -145,7 +143,6 @@ class SqliteCheckpointStore:
                 return default
 
     # ============================================================
-    # 阶段检查点（stage 级断点）
     # ============================================================
     def save_stage_start(self, index: int, name: str) -> None:
         with self._lock:
@@ -197,7 +194,6 @@ class SqliteCheckpointStore:
             return out
 
     # ============================================================
-    # task_done（E1 增量集的 SQLite 版，细粒度续扫）
     # ============================================================
     def mark_task_done(self, engine: str, target: str, param: str) -> None:
         key = f"{engine}{_KEY_SEP}{target}{_KEY_SEP}{param}"
@@ -224,7 +220,6 @@ class SqliteCheckpointStore:
             return {(r["engine"], r["target"], r["param"]) for r in rows}
 
     # ============================================================
-    # findings（增量发现，kill -9 不丢）
     # ============================================================
     @staticmethod
     def _finding_id(finding: Dict) -> str:
@@ -287,7 +282,6 @@ class SqliteCheckpointStore:
             return out
 
     # ============================================================
-    # agent 记忆 / shared_knowledge（A4.6：含 agent 记忆）
     # ============================================================
     def save_agent_memory(self, key: str, data: Any) -> None:
         with self._lock:
@@ -312,7 +306,6 @@ class SqliteCheckpointStore:
                 return None
 
     # ============================================================
-    # 生命周期
     # ============================================================
     def init_scan(self, scan_id: str, target: str) -> None:
         self.set_meta("version", CHECKPOINT_VERSION)

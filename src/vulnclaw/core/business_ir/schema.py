@@ -32,7 +32,6 @@ __all__ = [
 IR_VERSION = "ir-1"
 PARAM_IN = ("query", "body", "path", "header", "cookie")
 DOMAIN_KINDS = ("int", "float", "enum", "str", "bool")
-# 认证角色归一：未识别一律 None（不猜）
 AUTH_ROLES = ("anonymous", "user", "admin", "owner")
 
 _ENDPOINT_KEYS = ("id", "method", "path", "params", "auth", "effects", "idempotent")
@@ -162,7 +161,7 @@ def normalize_ir(ir: Dict[str, Any]) -> Dict[str, Any]:
 
     eps = [_norm_endpoint(e) for e in (ir.get("endpoints") or []) if isinstance(e, dict)]
     eps = [e for e in eps if e["id"] and e["path"]]
-    # 去重键：(method, path)；同键保留参数更全的那条
+    # Duplicate key: (method, path); retain the one with more complete parameters for the same key
     best: Dict[Any, Dict[str, Any]] = {}
     for e in eps:
         key = (e["method"], e["path"])
@@ -191,7 +190,7 @@ def normalize_ir(ir: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(t, dict):
             continue
         if t.get("via_endpoint") and ep_ids and t["via_endpoint"] not in ep_ids:
-            continue                                  # 悬空引用直接丢（fail-closed）
+            continue
         trs.append({
             "from_state": str(t.get("from_state") or ""),
             "to_state": str(t.get("to_state") or ""),

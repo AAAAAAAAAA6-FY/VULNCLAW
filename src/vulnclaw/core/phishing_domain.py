@@ -78,7 +78,6 @@ __all__ = [
 ]
 
 # =============================================================================
-# 数据加载（进程内缓存 + 线程安全；读不到 -> 空数据 + 记日志，绝不抛）
 # =============================================================================
 
 _DATA_PATH = Path(__file__).parent / "data" / "phishing_brands.yaml"
@@ -88,7 +87,7 @@ _KIND_ORDER = {"punycode": 0, "homoglyph": 1, "typosquat": 2}
 _LOCK = threading.Lock()
 _CACHE: Dict[str, Any] = {}
 
-# 注意：这里是**配置骨架**，不含任何品牌数据（品牌一律来自 YAML，禁止硬编码进代码）
+# Note: This is a **configuration skeleton** and does not contain any brand data (brands all come from YAML, hardcoding into code is prohibited).
 _EMPTY_CONFIG: Dict[str, Any] = {
     "defaults": {},
     "brands": [],
@@ -116,7 +115,7 @@ def _load_config() -> Dict[str, Any]:
                     val = loaded.get(key)
                     if val:
                         cfg[key] = val
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.warning("钓鱼品牌数据加载失败 %s: %s", _DATA_PATH.name, exc)
         _CACHE = cfg
         return cfg
@@ -250,7 +249,6 @@ def _as_bool(value: Any, fallback: bool) -> bool:
 
 
 # =============================================================================
-# 纯字符串 / Unicode 运算原语
 # =============================================================================
 
 
@@ -280,7 +278,7 @@ def normalize_domain(domain: Any) -> Optional[str]:
         return None
     try:
         ipaddress.ip_address(host)
-        return None  # 纯 IP（v4/v6）不是域名
+        return None
     except ValueError:
         pass
     host = host.rstrip(".")
@@ -288,7 +286,7 @@ def normalize_domain(domain: Any) -> Optional[str]:
         host = host[2:]
     labels = host.split(".")
     if len(labels) < 2:
-        return None  # 至少要有一级 TLD
+        return None
     for label in labels:
         if not label or len(label) > 63:
             return None
@@ -317,7 +315,7 @@ def decode_punycode(label: Any) -> Optional[str]:
         return None
     try:
         return body.encode("ascii").decode("punycode")
-    except Exception:  # noqa: BLE001 - 非法 ACE 视为不可解码
+    except Exception:  # noqa: BLE001 - Illegal ACE is considered undecodable
         return None
 
 
@@ -327,7 +325,7 @@ def to_ace(label: Any) -> Optional[str]:
         return None
     try:
         ace = label.encode("idna").decode("ascii")
-    except Exception:  # noqa: BLE001 - idna 编码器对超长/非法标签报错
+    except Exception:  # noqa: BLE001 - idna encoder errors on long/invalid labels
         return None
     return ace if ace.lower().startswith(_ACE_PREFIX) else None
 
@@ -460,7 +458,7 @@ def _explain_ops(
                 ca = src[k] if k < len(src) else None
                 cb = dst[k] if k < len(dst) else None
                 if ca is None or cb is None:
-                    signature = True  # 长度不等的替换块，实质是增删
+                    signature = True
                     extra = "（增删）"
                 elif frozenset((ca.lower(), cb.lower())) in keyboard:
                     signature = True
@@ -487,7 +485,6 @@ def _typo_limit(label: str, brand: str, defaults: Dict[str, Any]) -> int:
 
 
 # =============================================================================
-# 三种仿冒手法的判定
 # =============================================================================
 
 
@@ -541,7 +538,7 @@ def _match_punycode(
     if distance > _as_int(defaults.get("homoglyph_max_distance"), 1):
         return None
     if not subs and decoded.isascii():
-        return None  # 纯 ASCII 又被 punycode 编码且不含同形字：证据不足，不报
+        return None
     parts = ["punycode 伪装：ACE 标签 `%s` 解码为 `%s`" % (label, decoded)]
     parts.extend(sub["text"] for sub in subs)
     if not subs:
@@ -577,7 +574,7 @@ def _match_homoglyph(
     brand = rec["brand"]
     folded, subs = fold_confusables(label, table)
     if not subs:
-        return None  # 没有任何可解释的码点替换 => 不给"相似度分数"式的猜测
+        return None
     distance = edit_distance(folded, brand)
     if distance > _as_int(defaults.get("homoglyph_max_distance"), 1):
         return None
@@ -637,7 +634,7 @@ def _typosquat_core(
     subs = subs or []
     raw = source or label
     if label == brand and not subs:
-        return None  # 正品主体（形近折叠后恰等于品牌时由 subs 证据驱动命中）
+        return None
     if _as_bool(defaults.get("require_same_initial"), True) and label[:1] != brand[:1]:
         return None
     distance = edit_distance(label, brand)
@@ -650,7 +647,7 @@ def _typosquat_core(
         if limit <= 0 or distance > limit:
             return None
         reasons, signature = _explain_ops(brand, label, _diff_ops(brand, label), keyboard)
-        if not signature:  # 无"打字错误签名"（如非相邻键位的通用英文单词）=> 不报
+        if not signature:
             return None
     if subs and label != raw:
         head = "打字错误仿冒：标签 `%s` 与品牌词干 `%s` 原始编辑距离 %d" % (raw, brand, edit_distance(raw, brand))
@@ -691,7 +688,7 @@ def _match_label(
     defaults: Dict[str, Any],
 ) -> Optional[Dict[str, Any]]:
     if label in rec["genuine"]:
-        return None  # 完全相等 = 正品（不得把自家品牌报成仿冒）
+        return None  # Exact equality = genuine product (do not report own brand as counterfeit)
     if label.startswith(_ACE_PREFIX):
         return _match_punycode(label, rec, table, defaults)
     if not label.isascii():
@@ -700,7 +697,6 @@ def _match_label(
 
 
 # =============================================================================
-# 对外主入口
 # =============================================================================
 
 
@@ -714,7 +710,7 @@ def detect_impersonation(domain: str, brands: Iterable[str] | None = None) -> Li
     """
     try:
         return _detect(domain, brands)
-    except Exception as exc:  # noqa: BLE001 - 判定通道不得把异常抛给主链路
+    except Exception as exc:  # noqa: BLE001 - Anomaly judgment does not throw exception to main chain
         logger.debug("detect_impersonation 异常，按不命中处理: %s", exc)
         return []
 

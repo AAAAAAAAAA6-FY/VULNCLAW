@@ -53,6 +53,7 @@ import asyncio
 import json
 import os
 import re
+from dataclasses import dataclass, field
 from typing import List, Dict
 
 from vulnclaw.core.logger import logger
@@ -60,7 +61,6 @@ from vulnclaw.core.settings import settings, TMP_DIR
 from vulnclaw.core.utils import get_tool_path, kill_subprocess_on_timeout
 
 
-# --- 标准化漏洞数据模型（与 semgrep_adapter / codeql_adapter 同一口径）---
 # {
 #     "id": "trivy:DS-0002",
 #     "engine": "trivy",
@@ -69,19 +69,49 @@ from vulnclaw.core.utils import get_tool_path, kill_subprocess_on_timeout
 #     "confidence": "HIGH",          # HIGH / MEDIUM / LOW
 #     "file": "Dockerfile",
 #     "line": 2,
-#     "column": 0,                   # trivy 不提供列号
 #     "end_line": 2,
 #     "message": "Last USER command in Dockerfile should not be 'root'",
 #     "code_snippet": "USER root",
 #     "cwe": "",
 #     "owasp": ""
 # }
+#
+# ⚠️ 2026-11-19 增补：**覆盖结论**与**修复建议**走两条并行通道，不改 13 字段契约
+# ---------------------------------------------------------------------------
+# 13 字段（含键名与集合）被 `tests/test_sprint2.py::TestTrivyAdapter::
+# test_normalized_fields_match_sibling_adapters` 钉死为「与 semgrep 适配器完全一致」，
+# 往这个字典里加键 = 悄悄打破兄弟适配器契约 ⇒ 本条目的 13 键**保持原样不动**，
+# 需要的新信息改由返回值携带：
+#   · `scan_report()` → `TrivyScanResult`：`findings` 仍是 13 字段列表，另带
+#     `resolutions`（与 findings **同序等长**，取 trivy `Misconfigurations[].Resolution`
+#     原文，缺失即空串）、`scanned_files` / `hit_count`（口径见 `_coverage_of`）、
+#     `executed`（stdout 是否真的解析成了 JSON 对象）；
+#   · `scan()` 保留原签名与「只返回列表」语义，等价于 `scan_report().findings`，
+#     供 `runners/code_audit_runner.py:452` 这类既有调用点继续 `extend()`。
+# 两个入口共享**同一份执行体**：命令行参数与退出码判定只有一处，不存在行为漂移。
+
+
+@dataclass
+class TrivyScanResult:
+    """一次 trivy 扫描的**完整**回传（`scan()` 只取其中的 `findings`）。
+
+    `resolutions` 与 `findings` **同序等长**：用索引配对，而不是把修复建议塞进
+    13 字段契约（理由见模块顶部 2026-11-19 增补）。
+    `executed=False` ⇒ trivy 没有产出可解析结果（stdout 空 / 非 JSON / 顶层非对象），
+    此时 `scanned_files` 恒为 0，调用方必须按「没执行」处理，不能按「扫了 0 个文件」。
+    """
+
+    findings: List[Dict] = field(default_factory=list)
+    resolutions: List[str] = field(default_factory=list)
+    scanned_files: int = 0
+    hit_count: int = 0
+    executed: bool = False
+    note: str = ""
 
 
 class TrivyAdapter:
     """Trivy 配置 / IaC 扫描适配器。"""
 
-    #: trivy severity → 标准化 severity
     _SEVERITY_MAP = {
         "CRITICAL": "ERROR",
         "HIGH": "ERROR",
@@ -91,7 +121,6 @@ class TrivyAdapter:
         "": "INFO",
     }
 
-    #: trivy severity → 标准化 confidence
     _CONFIDENCE_MAP = {
         "CRITICAL": "HIGH",
         "HIGH": "HIGH",
@@ -146,7 +175,11 @@ class TrivyAdapter:
             )
 
     async def scan(self, path: str, scanners: str = None) -> List[Dict]:
-        """执行 Trivy 配置 / IaC 扫描。
+        """执行 Trivy 配置 / IaC 扫描（**既有列表 API**，签名与语义不变）。
+
+        2026-11-19：执行体下沉到 `scan_report`，本方法 = 取其中的 findings。
+        这样 `runners/code_audit_runner.py:452` 等既有调用点一行都不用改；
+        需要「扫了几个文件 / 修复建议」的调用方请用 `scan_report`。
 
         Args:
             path: 要扫描的目录（或文件）路径。
@@ -160,9 +193,31 @@ class TrivyAdapter:
             ValueError: scanners 含 vuln（拒绝引入网络依赖）。
             asyncio.TimeoutError: 扫描超时。
         """
+        return (await self.scan_report(path, scanners=scanners)).findings
+
+    async def scan_report(self, path: str, scanners: str = None) -> TrivyScanResult:
+        """执行 Trivy 扫描，并返回**可分辨的覆盖信息**（`scan()` 的超集）。
+
+        `executed=False` 的三种情况（stdout 空 / 非 JSON / 顶层非对象）都意味着 trivy
+        **没有产出可解析结果**，此时 `scanned_files` 为 0；调用方必须把它们当作
+        「没执行」，而**不是**「扫了 0 个文件」也不是「扫过且干净」。
+
+        Args:
+            path: 要扫描的目录（或文件）路径。
+            scanners: 需要限制的 scanner 集合（覆盖 config），如 "misconfig"。
+
+        Returns:
+            `TrivyScanResult`：findings / resolutions / scanned_files / hit_count /
+            executed / note。
+
+        Raises:
+            RuntimeError: trivy 未安装 / 二进制缺失。
+            ValueError: scanners 含 vuln（拒绝引入网络依赖）。
+            asyncio.TimeoutError: 扫描超时。
+        """
         if not settings.enable_sast:
             logger.info("  [~] SAST 已关闭（ENABLE_SAST=0），跳过 Trivy 配置扫描")
-            return []
+            return TrivyScanResult(executed=False, note="SAST 已关闭（ENABLE_SAST=0）")
 
         scanner_set = scanners or self.config
         if scanner_set and scanner_set != "auto":
@@ -170,21 +225,14 @@ class TrivyAdapter:
 
         trivy = self._get_trivy_path()
 
-        # 2026-10-14 实测订正①：`--scanners` 只属 `fs`，`config` 不认识它。
         #   `trivy config --scanners X` ⇒ `FATAL unknown flag: --scanners`（rc=1）
-        #   ⇒ stdout 空 ⇒ 判「非 JSON」⇒ 返回 []，与「扫了但没发现」不可区分。
-        # 订正②：`config` 不跑 secret scanner ⇒ 含 secret 的组合必须换到
-        #   `fs --scanners <set>`；`fs` 不带 `--scanners` 会去拉漏洞库
-        #   （`FATAL DB error: failed to download`），故该分支**必带** --scanners。
+        # Corrected②: `config` does not run secret scanner ⇒ Combinations with secrets must be changed
         _parts = [s.strip().lower() for s in str(scanner_set or "").split(",") if s.strip()]
         if "secret" in _parts:
             cmd = [trivy, "fs", "--skip-check-update", "-q", "-f", "json",
                    "--exit-code", "0", "--scanners", ",".join(_parts)]
             subcommand = "fs"
         else:
-            # 钦定命令形状（与 dag/executor.py、runners/code_audit_runner.py、
-            # engines/iac_misconfig_engine.py 三处调用点一致）：config 本身就是
-            # misconfig 扫描器，不需要也不接受 --scanners。
             cmd = [trivy, "config", "--skip-check-update", "-q", "-f", "json",
                    "--exit-code", "0"]
             subcommand = "config"
@@ -197,18 +245,10 @@ class TrivyAdapter:
 
         process = None
         try:
-            # 2026-10-14 实测订正③：trivy 在做 post-analysis 时要建自己的临时目录，
-            # 走 **系统 TEMP/TMP**。本机 `%TEMP%`（`C:\Users\...\AppData\Local\Temp`）
-            # 不可写时直接 FATAL：
             #   `unable to create temporary directory: failed to create temp dir:
-            #    mkdir C:\Users\...\trivy-123456: Access is denied` ⇒ rc=1 ⇒ 返回 []
-            # （又一次把「没跑成」伪装成「0 个发现」）。
-            # 改用 `settings.TMP_DIR`（`config/settings.py:1695` 自建、atexit 清理）：
-            # 它是项目自己保证可写的目录，实测同一命令 rc=0 且有 Results。
             _env = os.environ.copy()
             _tmp = str(TMP_DIR)
             _env["TEMP"] = _env["TMP"] = _env["TMPDIR"] = _tmp
-            # 避免 trivy 每次启动去查新版本（离线/弱网会挂住，与 --skip-check-update 同族）
             _env["TRIVY_SKIP_VERSION_CHECK"] = "true"
 
             process = await asyncio.create_subprocess_exec(
@@ -236,26 +276,26 @@ class TrivyAdapter:
                     f"（不是「无漏洞」）。\n"
                     f"   目标：{path}\n   stderr: {err[:200]}"
                 )
-                return []
+                return TrivyScanResult(
+                    executed=False, note="stdout 为空：没有任何文件被分析"
+                )
 
             try:
                 raw = json.loads(text)
             except ValueError as exc:
                 logger.warning(f"⚠️ [Trivy] stdout 不是合法 JSON ⇒ 结果不可信: {exc}")
-                return []
+                return TrivyScanResult(executed=False, note="stdout 不是合法 JSON")
             if not isinstance(raw, dict):
                 logger.warning("⚠️ [Trivy] JSON 顶层不是对象 ⇒ 结果不可信")
-                return []
+                return TrivyScanResult(executed=False, note="JSON 顶层不是对象")
 
-            findings = self._normalize(raw)
+            findings, resolutions, meta = self._normalize_with_meta(raw)
 
-            # 2026-10-10：**禁止「0 个文件被分析」也打 ✅**。
-            # trivy 目录扫描对每个真正分析过的文件产出一条 `Results[]`
-            # （Target=相对路径），故 `len(Results)==0` 与 semgrep 的
-            # `paths.scanned==0` 完全同义。「扫了但没发现」与「一个文件都没扫」
-            # 必须可区分 —— 后者是 json:NO_RESULTS / 路径写错 / 目标不是受支持
-            # 的 IaC 类型（.yaml 里全是普通配置时 trivy 也不会出 Result）。
-            analyzed = len(raw.get("Results") or [])
+            # 2026-10-10: **Do not mark ✅ when '0 files analyzed'**.
+            # Must be distinguishable —— the latter is json:NO_RESULTS / wrong path / unsupported target
+            # 2026-11-19：`analyzed` 与 `scanned_files` 同源（`_coverage_of` 口径），
+            # 并且**随返回值交给调用方**，不再只是一句日志。
+            analyzed = meta["scanned_files"]
             if analyzed == 0 and not findings:
                 files_on_disk = self._count_files(path)
                 logger.warning(
@@ -267,8 +307,7 @@ class TrivyAdapter:
                     f" ③ trivy 版本与检查包不匹配"
                 )
             elif analyzed == 0 and findings:
-                # 有发现却无 Results 条目：只可能来自非 Results 结构的版本差异，
-                # 属于解析口径异常，必须显式告警而不是当作成功。
+                # It's an abnormal parsing scope, must trigger an explicit alert instead of treating it as successful
                 logger.warning(
                     f"⚠️ [Trivy] 有 {len(findings)} 个发现但 Results 为空 ⇒ "
                     f"输出结构与预期不符，结果需人工复核"
@@ -278,17 +317,23 @@ class TrivyAdapter:
                     f"✅ [Trivy] 扫描完成: {len(findings)} 个发现"
                     f"（已分析 {analyzed} 个文件）"
                 )
-            return findings
+            return TrivyScanResult(
+                findings=findings,
+                resolutions=resolutions,
+                scanned_files=meta["scanned_files"],
+                hit_count=meta["hit_count"],
+                executed=True,
+            )
 
         except asyncio.TimeoutError:
             logger.error(f"❌ [Trivy] 扫描超时 ({self.timeout}s)")
-            # 2026-10-03：wait_for 超时**不会**杀子进程 ⇒ 进程继续跑并持有管道，
-            # 且在 Windows 上会让后续清理必然失败（WinError 32）。
+            # 2026-10-03: wait_for timeout **does not** kill child processes ⇒ Process continues running and holds the pipe
+            # And will cause subsequent cleanup to fail on Windows (WinError 32).
             await kill_subprocess_on_timeout(process)
             raise
         except asyncio.CancelledError:
-            # 2026-10-04：取消路径（阶段 timebox / Ctrl+C）同样必须杀，
-            # CancelledError 不是 Exception 子类，必须单独接。裸 raise 保语义。
+            # 2026-10-04: Cancelled paths (timebox / Ctrl+C) must also be killed
+            # CancelledError is not a subclass of Exception, must be caught separately. Raise bare to preserve semantics
             await kill_subprocess_on_timeout(process)
             raise
         except FileNotFoundError:
@@ -311,25 +356,87 @@ class TrivyAdapter:
         return n
 
     def _normalize(self, raw: Dict) -> List[Dict]:
-        """将 Trivy 原始 JSON 转为标准化漏洞格式。
+        """将 Trivy 原始 JSON 转为标准化漏洞格式（**13 字段列表，契约不变**）。
+
+        `tests/test_sprint2.py::TestTrivyAdapter::test_normalized_fields_match_sibling_adapters`
+        钉住「与 semgrep_adapter 字段完全一致（13 个）」⇒ 修复建议
+        (`Resolution`) 与覆盖统计**不走这条返回通道**，而由 `_normalize_with_meta`
+        的「同序并行列表 + meta」给出；本方法就是它的列表投影，历史调用点
+        （含那条契约测试）行为完全不变。
 
         兼容两类结果条目：`Misconfigurations`（配置/IaC 检查）与
         `Secrets`（仅当走 `fs --scanners ...,secret` 分支时才会出现；
         2026-10-14 实测：`trivy config` 子命令**不跑** secret scanner，
         原注释「config 默认也会跑 secret」已被证伪并订正）。
         """
-        findings: List[Dict] = []
+        return self._normalize_with_meta(raw)[0]
+
+    @staticmethod
+    def _iter_entries(raw: Dict):
+        """按 trivy 原始顺序产出 `(entry, target, kind)`；findings 与 resolutions 共用一遍。"""
         for result in (raw.get("Results") or []):
             if not isinstance(result, dict):
                 continue
             target = result.get("Target", "") or ""
             for entry in (result.get("Misconfigurations") or []):
                 if isinstance(entry, dict):
-                    findings.append(self._normalize_entry(entry, target, "misconfig"))
+                    yield entry, target, "misconfig"
             for entry in (result.get("Secrets") or []):
                 if isinstance(entry, dict):
-                    findings.append(self._normalize_entry(entry, target, "secret"))
-        return findings
+                    yield entry, target, "secret"
+
+    @staticmethod
+    def _resolution_of(entry: Dict, kind: str) -> str:
+        """取 trivy 的修复建议原文（**原样透传，不编造**）。
+
+        只有 misconfig 条目带 `Resolution`（2026-10-10 实测 trivy v0.74.0
+        `config -f json` 的字段形状）；secret 条目没有该字段 ⇒ 空串。
+        `None` / 缺失一律归一为 `""`，让调用方拿到「没有建议」而不是 `"None"`
+        这种伪文本。文本不做翻译、改写、截断（截断由报告层决定）。
+        """
+        if kind != "misconfig":
+            return ""
+        val = entry.get("Resolution")
+        return "" if val is None else str(val)
+
+    @staticmethod
+    def _coverage_of(raw: Dict) -> Dict[str, int]:
+        """统计「扫了几个文件 / 命中几条」——**口径只写在这一处**。
+
+        口径（与既有 `analyzed = len(raw.get("Results") or [])` 告警完全一致）：
+          · `result_entries` / `scanned_files` = `Results[]` 的条目数。trivy 目录扫描
+            时**每个被真正分析的目标文件对应一条 Results**（`Target` 为相对路径，
+            子目录各自成条）⇒ 它就是「扫了几个文件」，与 semgrep 的
+            `paths.scanned` 同口径。空 `Target` 的条目**仍然计入**：条目存在本身
+            就证明该目标被分析过，`Target` 只是路径字段，不能因为路径缺失就否认
+            分析发生过（非 dict 的脏条目不计入，因为它无法证明任何目标被分析）。
+          · `hit_count` = 所有 Results 下 `Misconfigurations` + `Secrets` 的条目数。
+            按**原始条目**计数（含非 dict 脏条目）⇒ 可能与归一后的 findings 数量
+            不等（归一化会跳过非 dict）；两者都保留，**不互相校正**。
+        """
+        results = [r for r in (raw.get("Results") or []) if isinstance(r, dict)]
+        hit_count = 0
+        for result in results:
+            hit_count += len(result.get("Misconfigurations") or [])
+            hit_count += len(result.get("Secrets") or [])
+        return {
+            "result_entries": len(raw.get("Results") or []),
+            "scanned_files": len(results),
+            "hit_count": hit_count,
+        }
+
+    def _normalize_with_meta(self, raw: Dict):
+        """归一化 + 覆盖统计：返回 `(findings, resolutions, meta)`。
+
+        `resolutions[i]` 恒对应 `findings[i]`（同一次遍历、同序），调用方按索引取
+        修复建议即可；长度不等只可能是调用方自己截断过。
+        """
+        findings: List[Dict] = []
+        resolutions: List[str] = []
+        for entry, target, kind in self._iter_entries(raw):
+            findings.append(self._normalize_entry(entry, target, kind))
+            resolutions.append(self._resolution_of(entry, kind))
+        return findings, resolutions, self._coverage_of(raw)
 
     def _normalize_entry(self, entry: Dict, target: str, kind: str) -> Dict:
         """把单条 trivy 发现（misconfig / secret）归一化为 13 字段模型。"""
@@ -339,10 +446,8 @@ class TrivyAdapter:
 
         if kind == "secret":
             rule_id = entry.get("RuleID") or entry.get("ID") or "secret"
-            # 秘密的行号记在条目**顶层**（不一定有 CauseMetadata）
             start_line = entry.get("StartLine") or meta.get("StartLine") or 0
             end_line = entry.get("EndLine") or meta.get("EndLine") or 0
-            # secret 条目没有 Message，用 Title + matched rule 名兜底
             message = entry.get("Title") or ""
             code = meta.get("Code") or entry.get("Code") or {}
         else:

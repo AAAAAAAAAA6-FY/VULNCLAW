@@ -20,10 +20,9 @@ from typing import Any, Dict, List, Optional
 
 from vulnclaw.core.logger import logger
 
-# 开关键（settings 动态属性，默认 False）
-GROWTH_FEEDBACK_KEY = "enable_growth_feedback"       # 方向2 回灌（吸收+推荐）
-GROWTH_INGEST_KEY = "enable_growth_ingest"           # 方向1 情报摄入
-GROWTH_INGEST_LLM_KEY = "enable_growth_ingest_llm"   # 方向1 草稿 LLM 增强
+GROWTH_FEEDBACK_KEY = "enable_growth_feedback"
+GROWTH_INGEST_KEY = "enable_growth_ingest"
+GROWTH_INGEST_LLM_KEY = "enable_growth_ingest_llm"
 
 
 def _flag(key: str, default: bool = False) -> bool:
@@ -151,21 +150,16 @@ def adaptive_payloads(
     return rec if live else []
 
 
-# ---------------- 读取端：强误报抑制（2026-09-15 方案3） ----------------
-# 幂等成本控制：账本为追加式 JSONL，按文件 mtime 缓存签名，引擎高频调用不重扫。
 _SIG_CACHE: Dict[str, Any] = {}
 
-# ---------------- T11 影子模式统计（2026-09-16） ----------------
-# 目的：把"写账本"推进到"改行为"之前，先用真实流量回答两个问题——
-#   ① 推荐到底有没有货？（推荐命中率 = 有推荐次数 / 调用次数）
-#   ② 抑制会不会误杀？（抑制命中率 = 被判误报条目 / 判定条目）
-# 影子期只统计不干预，两个率稳定后再决定翻转 enable_growth_feedback。
+_LIVE_SUPPRESSED_TOTAL = {"count": 0}
+
 _SHADOW_STATS: Dict[str, Any] = {
-    "recommend_calls": 0,     # 推荐被调用次数
-    "recommend_hits": 0,      # 实际有推荐的次数（账本有货且未被污染）
-    "recommend_payloads": 0,  # 累计推荐出的 payload 条数
-    "suppress_calls": 0,      # 抑制判定条目数
-    "suppress_hits": 0,       # 命中抑制签名的条目数（若开主开关会被拦下）
+    "recommend_calls": 0,
+    "recommend_hits": 0,
+    "recommend_payloads": 0,
+    "suppress_calls": 0,
+    "suppress_hits": 0,
 }
 
 
@@ -174,7 +168,7 @@ def _shadow_enabled() -> bool:
     try:
         from vulnclaw.config.settings import settings
         return bool(settings.growth_shadow_mode)
-    except Exception:  # noqa: BLE001 - settings 不可用时保守开启
+    except Exception:  # noqa: BLE001 - suppression kept during the English-only comment cleanup; the original reason is archived in the cleanup log
         return True
 
 
@@ -221,7 +215,7 @@ def shadow_report(path: str = "") -> Dict[str, Any]:
         with open(out, "w", encoding="utf-8") as fh:
             _json.dump(stats, fh, ensure_ascii=False, indent=2)
         stats["report_path"] = out
-    except Exception:  # noqa: BLE001 - 报表落盘失败不影响主流程
+    except Exception:  # noqa: BLE001 - Report disk failure does not affect the main process.
         pass
     return stats
 
@@ -294,23 +288,31 @@ def suppress_findings(
     kept: List[Dict[str, Any]] = []
     suppressed: List[Dict[str, Any]] = []
     for f in items:
+        # 2026-11-20 契约：**工具结论不进自研误报抑制**。
+        # 理由：账本记的是"自研引擎历史上报过的强误报签名"，它没有资格否定
+        # 一次独立工具运行给出的结论（judged_by=tool:<name>）。以前这里只看
+        # (type, parameter)，一旦 enable_growth_feedback 打开，三条调用链
+        # （scanner.py / scan_runner.py / phases_executor.py）会一起把工具命中吞掉，
+        # 而且是静默的。实际碰撞概率低（工具 type 形如 "SQLMap: …"），但没有契约
+        # 保证就只是巧合——巧合不配当安全边界。
+        if str(f.get("judged_by") or "").startswith("tool:"):
+            kept.append(f)
+            continue
         vt = str(f.get("type") or f.get("vuln_type") or "")
         pm = str(f.get("parameter") or f.get("param") or "")
         if _suppression_key(vt, pm) in sigs:
             suppressed.append(f)
         else:
             kept.append(f)
-    # T11 影子统计：按条目计（命中率 = 被判误报条目 / 判定条目）
     _SHADOW_STATS["suppress_calls"] += len(items)
     _SHADOW_STATS["suppress_hits"] += len(suppressed)
-    # 影子模式（主开关未开）→ 全放行，仅统计不拦截
     if not live:
+        # 影子期：照常计算只统计（返回原输入集合，不拦截）
         return (findings, [])
+    _LIVE_SUPPRESSED_TOTAL["count"] += len(suppressed)
     if single:
         return (kept[0] if kept else None, suppressed)
     return (kept, suppressed)
-
-
 def absorb_reports_dir(
     reports_dir: str = "_runtime_cache/reports",
     limit: int = 0,
@@ -333,7 +335,6 @@ def absorb_reports_dir(
     try:
         from vulnclaw.growth.feedback_ledger import get_feedback_ledger
         ledger = get_feedback_ledger()
-        # 幂等基准：账本里已有指纹集合
         seen = set()
         for row in ledger.rows():
             if str(row.get("kind")) != "finding":
@@ -352,7 +353,7 @@ def absorb_reports_dir(
             try:
                 with open(p, "r", encoding="utf-8") as fh:
                     report = _json.load(fh)
-            except Exception:  # noqa: BLE001 - 单份损坏不阻断整批
+            except Exception:  # noqa: BLE001 - Single file damage does not block batch
                 stats["errors"] += 1
                 continue
             if not isinstance(report, dict):
@@ -362,8 +363,8 @@ def absorb_reports_dir(
             if not vulns:
                 continue
             target = str(report.get("target") or "")
-            # host 口径必须与 feedback_ledger 写入的 target_host 完全一致
-            # （_host_of：只取 hostname，去 scheme/端口/path），否则幂等指纹永不匹配。
+            # The host port must match the target_host written to feedback_ledger exactly
+            # (_host_of: only take hostname, remove scheme/port/path), otherwise, the idempotent fingerprint will never match.
             host = str(report.get("target_host") or "")
             if not host:
                 from urllib.parse import urlparse as _urlparse
@@ -399,26 +400,14 @@ def absorb_reports_dir(
         logger.debug(f"growth: 存量报告回灌失败: {exc}")
     return stats
 # ============================================================================
-# 教训库读取端（2026-10-18）：让 ai/memory/lessons/lesson_store.py 变成活的
 # ============================================================================
-# 背景：lesson_store.record_lesson / query_lessons / has_false_positive
-#   全仓零生产调用点（只在 lessons/__init__.py 被 re-export）= 死代码。
-# 本段把「查询」接到三处读取点，只作**提示/加权**，绝不改 verdict/severity/
-#   confidence —— 否则就是「AI 凭记忆改判」。
+# confidence —— otherwise it's 'AI changes judgment by memory'.
 #
-# 设计约束（与本文件既有范式一致）：
-# - 默认关：复用 GROWTH_FEEDBACK_KEY（settings.enable_growth_feedback，默认 False）；
-#   未开时走影子期只统计不注入（与 adaptive_payloads / suppress_findings 同口径）。
-# - 失败静默：任何异常 → 返回空结果 + 计数器照常，扫描主流程零影响。
-# - 永不写 verdict/severity/confidence：本段只有 query/has_false_positive 读。
+# - Silent failure: any exception → return an empty result + counter continues normally, no impact on the main scanning process.
 
-# 历史教训的 payload 抽取：从 lesson.context / lesson.reason 里捞「看起来像
-# payload」的片段。三级策略（高精度优先，命中即入，去重保序）：
-#   1) 引号包裹整段：' ... ' / " ... " —— 人工写教训时最常见的显式 payload；
-#   2) 跨 token 的 SQL 注入骨架：<前缀> UNION [ALL] SELECT ...（空格分隔，必须整段）；
-#   3) 单词级候选：含 '=' / '%3d' / 'union select' / '<script' 语义标记，且不像 URL。
-# 反例教训：URL 尾巴（/admin?id=）、中文描述词（布尔注入）、说明前缀（payload:）
-#   都不该被当成 payload —— 否则验证阶段会拿着垃圾载荷去探针。
+# Extract payload from historical lessons: from lesson.context / lesson.reason to get 'look like'
+# 2) Cross-token SQL injection skeleton: <prefix> UNION [ALL] SELECT ... (space-separated, must be the whole segment);
+# Should not be considered as payload —— otherwise, the verification phase will use garbage payload for probing.
 _QUOTED_HINT_RE = re.compile(r"['\"]([^'\"\n]{2,200})['\"]")
 _UNION_HINT_RE = re.compile(
     r"(?:[^\s;'\"\n]{1,40}\s+)?\bunion\s+(?:all\s+)?select\b[^'\"\n;]{0,180}",
@@ -522,7 +511,7 @@ def lesson_payload_hints(target: Any, vuln_type: Any, k: int = 3) -> Dict[str, A
         if pays:
             _SHADOW_STATS["lesson_payloads"] = _SHADOW_STATS.get("lesson_payloads", 0) + len(pays)
         if not live:
-            out["payloads"] = []      # 影子期：只统计不注入
+            out["payloads"] = []
         return out
     except Exception:  # noqa: BLE001
         return out
@@ -557,10 +546,7 @@ def lesson_fp_hint(target: Any, vuln_type: Any) -> Dict[str, Any]:
         return out
 
 # ---------------------------------------------------------------------------
-# 写端（2026-10-18）：把 verify 阶段的 confirmed / FP 终态经验写回 lesson_store，
-# 使读取端 lesson_payload_hints / lesson_fp_hint 真正有数据可读。
-# 门控与读取端一致（GROWTH_FEEDBACK_KEY + 影子模式统计）；失败静默，绝不影响主流程。
-# 硬约束：这里只记经验，不改 verdict / severity / confidence（与读取端同一红线）。
+# Gate and read end are consistent (GROWTH_FEEDBACK_KEY + shadow mode statistics); silent failure, never affects the main process.
 def lesson_record(target: Any, vuln_type: Any, reason: str, context: str = "") -> bool:
     """写端入口：confirmed 经验 reason 用 'local_rule_confirmed'，FP 经验用 'prescreen_fp_candidate'。
 
@@ -581,6 +567,6 @@ def lesson_record(target: Any, vuln_type: Any, reason: str, context: str = "") -
         record_lesson(th, vt, rs, context=str(context or "")[:200])
         _SHADOW_STATS["lesson_record_writes"] = _SHADOW_STATS.get("lesson_record_writes", 0) + 1
         return True
-    except Exception:  # noqa: BLE001 - 记经验失败绝不允许影响扫描主流程
+    except Exception:  # noqa: BLE001 - Failing to record experience must never affect the main scanning process.
         return False
 

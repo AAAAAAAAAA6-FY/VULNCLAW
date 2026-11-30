@@ -59,11 +59,9 @@ __all__ = [
     "VULN_TYPES",
 ]
 
-# 参数名 → 语义类（业务参数命名千变万化，这里只做保守归类）
-#: 表级不变式：每个 key 必须**自含**（出现在自己的 value 元组里）。
-#: 否则该字面名两头落空：精确阶段 low in words 不成立，包含阶段受 len(w)>=4 阈值
-#: 限制（该阈值是为了不让短词 id 吞掉 valid），于是 classify_param('identity') 静默
-#: 返回 None，authz 推导对该参数完全不可见。由表级守卫测试守着。
+#: Table-level invariants: each key must be self-contained (appear in its own value tuple).
+#: Otherwise, the literal name is empty at both ends: the precise stage 'low in words' does not hold, and the inclusive stage is below the len(w)>=4 threshold
+# Returns None, as authz derivation is completely invisible to this parameter. Guarded by table-level guards.
 PARAM_SYNONYMS: Dict[str, Tuple[str, ...]] = {
     "amount": ("amount", "total", "price", "fee", "cost", "money", "balance",
                "pay", "payment", "subtotal", "sum", "discount", "coupon_value"),
@@ -94,7 +92,6 @@ def classify_param(name: str) -> Optional[str]:
     if not isinstance(name, str) or not name:
         return None
     low = name.strip().lower()
-    # 先精确匹配，再做包含匹配（精确优先，避免 "id" 吞掉 "valid"）
     for kind, words in PARAM_SYNONYMS.items():
         if low in words:
             return kind
@@ -128,13 +125,11 @@ def admin_values_for(domain: Any,
       * 其它（字符串域等）：用 fallback
     """
     if isinstance(domain, EnumDomain) and domain.values:
-        # 只保留**确实是高权限**的值。一个都没有时返回空元组（目标不可满足）——
-        # 早期实现退回"取最大值"，会让 role∈{0} 这种情形把目标变成 role=0（平凡可满足）
-        # → 直接制造误报。宁可不报，绝不退化。
+        # Retain only values that are **truly high privileges**. Return an empty tuple if none are found (target cannot be satisfied).
         return tuple(sorted((v for v in domain.values if _looks_privileged(v)), key=sort_key))
     if isinstance(domain, IntInterval):
         if domain.hi is None:
-            return tuple(fallback)          # 无界：交由 evaluate 的"值域无约束力"闸拦截
+            return tuple(fallback)
         return (domain.hi,) if domain.hi >= 1 else ()
     return tuple(fallback)
 
@@ -195,7 +190,6 @@ def _mk(kind: str, params: Sequence[str], goal: Sequence[Constraint],
 
 
 # ============================================================
-# 六类目标构造器
 # ============================================================
 def authz_objective(param: str,
                     admin_values: Sequence[Any] = ("admin", "administrator", "1", True),
@@ -226,7 +220,7 @@ def amount_objective(unit_price: int, *, price_name: Optional[str] = None,
         pname = price_name or "price"
         params.append(pname)
         goal.append(LinCmp.lt(LinExpr.var(pname) - int(unit_price)))
-        if qty_name:                      # 有数量参数时补 qty>0，贴近真实下单语义
+        if qty_name:
             params.append(qty_name)
             goal.append(LinCmp.gt(LinExpr.var(qty_name)))
     else:
@@ -311,7 +305,6 @@ def objectives_for(params: Sequence[str], *, unit_price: Optional[int] = None,
 
 
 # ============================================================
-# 判定
 # ============================================================
 def _uninformative(dom: Any) -> bool:
     """值域是否"无约束力"（无法对目标构成真正约束）。
@@ -326,7 +319,7 @@ def _uninformative(dom: Any) -> bool:
         return dom.lo is None or dom.hi is None
     if isinstance(dom, EnumDomain):
         return len(dom.values) == 0
-    return True                      # StrDomain / 未知类型：不可枚举 → 无约束力
+    return True
 
 
 def _missing_domains(syms: Sequence[Sym], constraints: Sequence[Constraint]) -> List[str]:
@@ -360,7 +353,6 @@ def evaluate(objective: Objective, syms: Sequence[Sym],
         return ObjectiveResult(objective, False, None, (), True,
                                f"缺少值域定义: {','.join(miss)}")
 
-    # 值域无约束力（无界区间 / 纯字符串域）→ 目标可满足是空洞的，不构成校验缺失证据
     dom_map = {s.name: s.domain for s in syms or () if isinstance(s, Sym)}
     goal_vars: set = set()
     for c in goal:
@@ -375,13 +367,13 @@ def evaluate(objective: Objective, syms: Sequence[Sym],
 
     try:
         witness = solve(syms, all_cons, max_enum=max_enum, window=window)
-    except Exception as exc:  # noqa: BLE001 - 求解异常按"不产出"处理
+    except Exception as exc:  # noqa: BLE001 - Handle solution exceptions as 'no output'
         return ObjectiveResult(objective, False, None, (), True, f"求解异常: {exc}")
 
     if witness is not None:
         return ObjectiveResult(objective, True, witness, (), False, "目标可行（需验证层确认）")
 
-    # 不可行 → 诊断哪条不变量挡住了它（用于报告解释 + 低置信不变量转人工复核）
+    # Not feasible → diagnose which invariant is blocking it (for report explanation + low confidence invariant for manual review).
     blockers: List[str] = []
     for idx, (iid, _c) in enumerate(inv):
         rest = goal + [cc for j, (_, cc) in enumerate(inv) if j != idx]

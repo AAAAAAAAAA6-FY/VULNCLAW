@@ -1,4 +1,4 @@
-"""资源生命周期追踪（业务逻辑阶段四 / Opus 路线收尾，2026-10-17）。
+"""资源生命周期追踪（业务逻辑的有状态探针基础）。
 
 WHY（Opus 批评原话）：现有持久应用模型记的是「结构」不是「状态」——
 它知道接口长什么样，不知道「这个优惠券 ID 已经被用过」。
@@ -21,7 +21,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 __all__ = ["ResourceLifecycle", "ResourceStore", "get_store"]
 
-#: 生命周期状态（有序：用于判断非法回退）
 LIFECYCLE_STATES: Tuple[str, ...] = (
     "CREATED", "APPLIED", "USED", "EXPIRED", "REJECTED",
 )
@@ -32,7 +31,7 @@ class ResourceLifecycle:
     """单个业务资源的生命周期轨迹。"""
 
     resource_type: str                 # COUPON / ORDER / BALANCE / USER
-    resource_id: str                   # 业务主键（优惠券码、订单号…）
+    resource_id: str
     observed_states: List[str] = field(default_factory=list)
     transitions: List[Dict[str, Any]] = field(default_factory=list)
     invariant_candidates: List[str] = field(default_factory=list)
@@ -62,7 +61,6 @@ class ResourceStore:
         self._resources: Dict[Tuple[str, str], ResourceLifecycle] = {}
         self._load()
 
-    # ---- 持久化 ----
     def _load(self) -> None:
         """读盘；坏文件/不存在一律空集（fail-open）。"""
         try:
@@ -75,7 +73,7 @@ class ResourceStore:
                     lc = ResourceLifecycle.from_dict(row)
                     if lc.resource_id:
                         self._resources[(lc.resource_type, lc.resource_id)] = lc
-        except Exception:  # noqa: BLE001 - [probe] 台账读失败即视为空台账（首次运行）
+        except Exception:  # noqa: BLE001 - [probe] Account read failure is considered as an empty account (first run)
             pass
 
     def _save(self) -> None:
@@ -89,10 +87,9 @@ class ResourceStore:
             }
             with open(self._path, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, ensure_ascii=False, indent=2)
-        except Exception:  # noqa: BLE001 - [cleanup] 资源台账落盘失败不得中断扫描
+        except Exception:  # noqa: BLE001 - [cleanup] Resource account disk failure must not interrupt scanning
             pass
 
-    # ---- 追踪 ----
     def observe(self,
                 resource_type: str,
                 resource_id: str,
@@ -155,7 +152,6 @@ class ResourceStore:
         return len(self._resources)
 
 
-# ---- 模块级单例（可注入路径覆盖，测试用 tmp_path）----------------------------
 STORE: ResourceStore = ResourceStore()
 
 

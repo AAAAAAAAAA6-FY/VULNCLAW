@@ -121,8 +121,7 @@ def infer_domain(values: Sequence[Any]) -> Dict[str, Any]:
         return {"kind": "float", "lo": uniq[0], "hi": uniq[-1]}
     strs = [str(v) for v in vals]
     uniq_s = sorted(set(strs))
-    # 枚举只适用于"少且短"的取值（如 method=GET/POST、status=paid/pending）；
-    # 长文本（40/50 字符那种）归 str + max_len，否则值域会被当成无意义的枚举集
+    # Long text (40/50 characters) is converted to str + max_len, otherwise the value range will be treated as a meaningless enum set
     if len(uniq_s) <= 10 and all(0 < len(s) <= 24 for s in uniq_s):
         return {"kind": "enum", "values": uniq_s}
     return {"kind": "str", "max_len": max(len(s) for s in strs)}
@@ -207,7 +206,6 @@ def _merge_form_fields(obs: Dict[str, Any], endpoints: List[Dict[str, Any]]) -> 
             if not name or name in have:
                 continue
             have.add(name)
-            # 表单字段只有"名字"这一项观测（没有取值样本）→ 同样不给值域
             target["params"].append({"name": name, "in": "body", "required": True,
                                      "domain": None})
         target["params"].sort(key=lambda x: x["name"])
@@ -281,8 +279,6 @@ def build_ir_skeleton(obs: Dict[str, Any], target: str = "") -> Dict[str, Any]:
                 "name": name,
                 "in": p.get("in") or guess_param_in(name, method),
                 "required": False,
-                # 无观测样本 → 不给值域（**绝不凭参数名臆造**）：A1 会据此判 undecidable，
-                # 避免"role 是 int → 那 role=1 一定可行"这类空洞推断变成批量误报。
                 "domain": dom,
             })
         params.sort(key=lambda x: x["name"])
@@ -317,7 +313,6 @@ def build_ir_skeleton(obs: Dict[str, Any], target: str = "") -> Dict[str, Any]:
     ir["entities"] = [{"name": entities[k]["name"], "key": "id", "fields": entities[k]["fields"]}
                       for k in sorted(entities)]
 
-    # transitions：仅用"步骤类关键词"的端点做粗序（精确 pre/post 交 LLM）
     steps = [(i, e) for i, e in enumerate(endpoints)
              if any(w in e["path"].lower() for w in _STEP_WORDS)]
     transitions = []

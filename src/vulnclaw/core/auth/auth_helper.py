@@ -5,7 +5,6 @@
 # Licensed under GNU Affero General Public License v3.0 or later.
 
 # core/auth_helper.py
-# 合并 interactive.py + login.py
 
 import sys
 import re
@@ -18,14 +17,10 @@ from bs4 import BeautifulSoup
 from typing import Dict, List
 
 LOGIN_TIMEOUT = settings.auth_login_timeout
-# 2026-10-04：TLS 证书校验开关（见 config/settings.py::tls_verify）。默认 False = 维持
-# 历史行为（面向自签名靶机）；VULNCLAW_TLS_VERIFY=1 可开启严格校验。
-# 在模块加载时读一次，避免每次请求都解析环境变量。
-# ⚠️ 直接读 settings.tls_verify（不用 getattr 兜底）——字段遗漏应当**响亮失败**，
-# 静默回落 False 会让"用户开了严格校验"变成"没开"，且无人察觉。
+# Historical behavior (for self-signed targets); VULNCLAW_TLS_VERIFY=1 can enable strict verification.
+# ⚠️ Directly read settings.tls_verify (do not use getattr as a fallback) — missing fields should loudly fail.
 TLS_VERIFY = bool(settings.tls_verify)
 
-# ---------- 原 interactive.py ----------
 
 
 def parse_cookie_string(cookie_str: str) -> Dict[str, str]:
@@ -61,7 +56,7 @@ def verify_cookie_sync(domain: str, cookies: Dict[str, str]) -> bool:
             text = resp.text.lower()
             if 'login' not in text and 'sign in' not in text and '请登录' not in text:
                 return True
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
             continue
     return False
 
@@ -145,7 +140,6 @@ def get_accounts_interactive(default_domain: str) -> List[Dict]:
     return accounts
 
 
-# ---------- 原 login.py ----------
 def auto_login(target, username, password, login_url=None):
     if not username or not password:
         print("❌ 用户名或密码为空")
@@ -163,7 +157,7 @@ def auto_login(target, username, password, login_url=None):
                     login_url = test_url
                     print(f"[+] 发现登录页面: {login_url}")
                     break
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
                 continue
         if login_url is None:
             print("❌ 未自动检测到登录页面，请手动指定 --login-url")
@@ -174,11 +168,7 @@ def auto_login(target, username, password, login_url=None):
 
     print(f"[*] 登录目标: {login_url}")
 
-    # 2026-10-04：修复 Session 泄漏。原先 `session = requests.Session()` 建在 try 内，
-    # 而本函数有 **4 条 return 路径**（无法访问登录页 / 登录失败 / 无 Cookie / 成功）
-    # 且**从不 close()**，也没走 `with` ⇒ 每调用一次自动登录就**泄漏一个连接池**
-    # （含keep-alive socket）。多目标批量扫描时线性累积。
-    # 用 finally 兜住所有返回路径；`session` 提到 try 外，保证 except 时也已定义。
+    # This function has **4 return paths** (unreachable login page / login failure / no Cookie / success)
     session = None
     try:
         session = requests.Session()
@@ -212,10 +202,7 @@ def auto_login(target, username, password, login_url=None):
 
         print(f"[*] 提交登录请求至: {login_url}")
 
-        # 2026-10-04：提交**凭证**前显式告知证书校验状态。
-        # 此前这里硬编码 verify=False 且**静默**——用户无从得知用户名/密码
-        # 是在一条可被中间人劫持的信道上传输的。默认仍为 False（自签靶机是本项目
-        # 主场景，改 True 会让内网靶机直接连不上），但可通过 VULNCLAW_TLS_VERIFY=1 收紧。
+        # Previously here, verify=False was hardcoded and**silent** — users could not know the username/password
         if not TLS_VERIFY:
             print("⚠️  证书校验已关闭（VULNCLAW_TLS_VERIFY=1 可开启）："
                   "本次登录凭证可被中间人截获，仅在授权测试环境使用")
@@ -246,15 +233,14 @@ def auto_login(target, username, password, login_url=None):
         print(f"    Cookie 条目数: {len(cookies)}")
         return temp_path
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
         print(f"❌ 自动登录异常: {e}")
         return None
     finally:
-        # 见上方说明：覆盖全部 4 条 return 路径
         if session is not None:
             try:
                 session.close()
-            except Exception:  # noqa: BLE001 -关闭失败绝不能盖掉真实返回值/异常
+            except Exception:  # noqa: BLE001 - Closing failure must not mask the actual return value/exception
                 pass
 
 
@@ -263,12 +249,11 @@ def cleanup_temp_file(filepath):
         try:
             os.unlink(filepath)
             print(f"[✓] 已清理临时 Cookie 文件: {filepath}")
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
             print(f"⚠️  清理临时文件失败: {e}")
 
 
 # ============================================================
-# 导出
 # ============================================================
 __all__ = [
     'parse_cookie_string',

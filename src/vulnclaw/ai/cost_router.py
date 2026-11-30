@@ -33,7 +33,7 @@ def _parse_fp_indices(raw, batch_len: int) -> set:
         from vulnclaw.modules.vuln_scanner import safe_extract_json
 
         data = safe_extract_json(raw)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 成本路由兜底：计价/网络异常类型无法穷举
         return set()
     if isinstance(data, dict):
         data = data.get("false_positives") or data.get("fp") or data.get("indices")
@@ -62,16 +62,16 @@ async def _tier_ask_ai(orch, tier, prompt, system, temperature, max_tokens, usag
                 prompt, system=system, temperature=temperature,
                 max_tokens=max_tokens, task_type="filter", usage_site=usage_site,
             )
-        from vulnclaw.ai.v100.provider_balancer import get_tier_client
+        from vulnclaw.ai.orchestration.provider_balancer import get_tier_client
 
         client, _provider_key, _model = await get_tier_client(tier)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 成本路由兜底：计价/网络异常类型无法穷举
         logger.debug(f"[A4.4] 档位客户端不可用，回退 orch._ask_ai: {exc}")
         return await orch._ask_ai(
             prompt, system=system, temperature=temperature,
             max_tokens=max_tokens, task_type="filter", usage_site=usage_site,
         )
-    # 档位直调：与 orchestrator._ask_ai 同口径的 90s 硬超时，失败回退原路径
+    # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
     try:
         return await asyncio.wait_for(
             client.ask(
@@ -86,7 +86,7 @@ async def _tier_ask_ai(orch, tier, prompt, system, temperature, max_tokens, usag
             ),
             timeout=float(settings.ai_router_timeout),
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 成本路由兜底：计价/网络异常类型无法穷举
         logger.debug(f"[A4.4] 档位直调失败，回退 orch._ask_ai: {exc}")
         return await orch._ask_ai(
             prompt, system=system, temperature=temperature,
@@ -121,7 +121,7 @@ async def pre_screen_candidates(orch, candidates: list, batch_size: int = 40, ti
                 f"url={v.get('url', '')} | param={v.get('parameter') or v.get('param', '')} | "
                 f"evidence={str(v.get('evidence', ''))[:200]}"
             )
-        # T12: 收口到注册表（cost_router.prescreen），逐字保留、只换引用。
+        # T12: Converge to registry (cost_router.prescreen), retain word by word, only change references.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -138,7 +138,7 @@ async def pre_screen_candidates(orch, candidates: list, batch_size: int = 40, ti
             items="\n".join(lines),
         )
         try:
-            calls += 1  # 尝试即计数（含失败调用，便于量化粗筛开销）
+            calls += 1  # Count attempts (including failed calls, for quantifying rough screening costs).
             raw = await _tier_ask_ai(
                 orch,
                 tier,
@@ -148,7 +148,7 @@ async def pre_screen_candidates(orch, candidates: list, batch_size: int = 40, ti
                 max_tokens=400,
                 usage_site=PRESCREEN_SITE,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 成本路由兜底：计价/网络异常类型无法穷举
             logger.debug(f"[A4.4] 粗筛调用失败，剩余候选全量进 verify: {exc}")
             break
         for j in _parse_fp_indices(raw, len(batch)):

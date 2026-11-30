@@ -30,20 +30,14 @@ __all__ = [
     "symbolic_from_playbooks",
 ]
 
-# 参数语义类 → 可能值域形态（A1 的 domain_from_dict 消费；保守取宽区间，
-# 具体端点参数若受服务端校验则由不变量目标裁决，多解交给验证层过滤）
+# Endpoint parameters are decided by the invariant target if validated by the server, and multiple solutions are filtered by the validation layer.
 PARAM_DOMAINS: dict[str, dict[str, Any]] = {
-    # 金额类：允许负值与大值（负价/大额篡改在建模域内必须可表达）
+    # For monetary values: allows negative and high values (negative price/large amount tampering must be expressible in the modeling domain).
     "amount": {"kind": "int", "lo": -100000, "hi": 100000},
-    # 数量类：允许越界（0 / 负值 / 超上限）
     "quantity": {"kind": "int", "lo": 0, "hi": 10000},
-    # 角色类：高低权限双值（水平/垂直越权建模）
     "role": {"kind": "enum", "values": ["admin", "administrator", "1", "user", "0"]},
-    # 流程类：前置/终态若干（状态跳跃建模；explore 路径日志用）
     "step": {"kind": "enum", "values": ["init", "pending", "paid", "done", "shipped"]},
-    # 布尔开关类（is_admin / verified / paid）
     "flag": {"kind": "enum", "values": [True, False]},
-    # 身份类：凑几档可对照值（水平 IDOR 目标用；具体值由差分层裁决）
     "identity": {"kind": "enum", "values": ["1", "2", "1001", "admin"]},
 }
 
@@ -84,7 +78,7 @@ def _classify(name: str) -> str | None:
         from vulnclaw.engines.symbolic.objectives import classify_param
 
         return classify_param(str(name or ""))
-    except Exception:  # noqa: BLE001 - 桥依赖异常不得阻断
+    except Exception:  # noqa: BLE001 - Bridge dependency exceptions should not block.
         logger.debug(f"[PLAYBOOK-IR] classify_param 不可用: {name}")
         return None
 
@@ -131,12 +125,10 @@ def playbooks_to_ir(
                         "method": method,
                         "path": path,
                         "params": [],
-                        # 状态机建模：绑定后置写（auth.role 由抽取的参数注入）
                         "auth": {"required": True, "role": "user"},
                         "effects": [],
                     }
                     ep_map[key] = ep
-                # 注入参数（语义类归类成功才给 domain；重复参数去重）
                 for pname in (getattr(act, "params", {}) or {}):
                     if any(p.get("name") == pname for p in ep["params"]):
                         continue
@@ -146,12 +138,10 @@ def playbooks_to_ir(
                         continue
                     ep["params"].append({"name": str(pname), "domain": dict(dom)})
                 if ep["params"] and not ep["effects"]:
-                    # 动作端点默认“写”其业务实体（符号机需要可区分的转移）
                     ep["effects"] = [{"op": "write", "entity": path.strip("/").split("/")[-1] or "state"}]
-            # unit_price：取首个可观测金额类参数值
             if unit_price is None:
                 unit_price = _extract_unit_price(acts)
-            # state 剧本 → 路径探索目标（requires_facts 给出其不变量期望）
+            # state script → path exploration target (requires_facts specify its invariant expectations).
             inv = getattr(book, "invariant", "")
             if inv == "state" and getattr(book, "id", ""):
                 goals[f"goal:{book.id}"] = {
@@ -171,7 +161,7 @@ def playbooks_to_ir(
             "invariants": [],
             "goals": list(goals.values()),
         }
-    except Exception as exc:  # noqa: BLE001 - 桥失败绝不阻断上游
+    except Exception as exc:  # noqa: BLE001 - Bridge failure should never block the upstream process.
         logger.debug(f"[PLAYBOOK-IR] IR 生成失败（降级为空 IR）: {exc}")
         return empty
 

@@ -23,9 +23,8 @@ from typing import Any, Dict, Optional
 
 from vulnclaw.core.logger import logger
 
-# 账本文件名必须与 FeedbackLedger 实际写入一致（growth/feedback_ledger._default_path
-# 写的是 "feedback.jsonl"）。历史值 "feedback_ledger.jsonl" 与生产者不一致，
-# 导致蒸馏管线永远 FileNotFoundError（断链修复 2026-09-14）。
+# The account file name must match the actual write of FeedbackLedger (growth/feedback_ledger._default_path
+# Wrote "feedback.jsonl". Historical value "feedback_ledger.jsonl" does not match the producer
 _DEFAULT_LEDGER = os.path.join("_runtime_cache", "growth", "feedback.jsonl")
 _VERDICT_OK = {"confirm", "confirmed", "fixed", "reconfirmed"}
 _CONFIDENCE_OK = {"high", "confirmed", "verify", "true"}
@@ -93,11 +92,10 @@ def _to_record(fact: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
     evidence = str(fact.get("evidence") or "")[:500]
     param = str(fact.get("param") or "")
-    # T12: system 收口到注册表（distill_data.system），逐字保留、只换引用。
+    # T12: Converge system to registry (distill_data.system), retain verbatim, only change references.
     from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
     result = {
-        # 稳定去重指纹（落盘一并保存，供 export_training_data 跨运行去重；见其说明）
         "fingerprint": _record_fingerprint(fact),
         "messages": [
             {"role": "system", "content": _rof(
@@ -146,8 +144,8 @@ def export_training_data(
     out_path = os.path.abspath(out_path or _default_out_path())
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
-    seen = set()          # 新记录（带 fingerprint）：按稳定结构化指纹去重
-    seen_legacy = set()   # 升级前的历史行（无 fingerprint）：按原渲染文本键去重
+    seen = set()
+    seen_legacy = set()   # Historical lines before upgrade (no fingerprint): Deduplicate by original rendering text key
     if os.path.exists(out_path):
         with open(out_path, "r", encoding="utf-8") as fh:
             for line in fh:
@@ -160,9 +158,7 @@ def export_training_data(
                     if fp:
                         seen.add(fp)
                         continue
-                    # 历史行无法反算新指纹（文本里的 evidence 是被截断过的），
-                    # 但它的 messages 渲染文本与新记录**逐字一致**（本次改动只新增
-                    # fingerprint 字段、未改渲染）⇒ 用原文本键仍可正确去重，不会重复导出。
+                    # Historical lines cannot be recalculated to new fingerprints (evidence in text is truncated),
                     msg = _old.get("messages", [])
                     if msg:
                         seen_legacy.add(str(msg[-1]["content"]))
@@ -179,7 +175,7 @@ def export_training_data(
             skipped += 1
             continue
         fp = rec["fingerprint"]
-        # 新 vs 新 按指纹；新 vs 历史 按渲染文本键（两把钥匙各管一段，互不混淆）
+        # New vs New by fingerprint; New vs Historical by rendering text key (two keys manage different segments, no confusion)
         if fp in seen or rec["messages"][-1]["content"] in seen_legacy:
             continue
         seen.add(fp)
@@ -223,7 +219,7 @@ def train_lor_a(dataset_path: Optional[str] = None, epochs: int = 2) -> Dict[str
         from peft import LoraConfig, get_peft_model  # noqa: F401
     except Exception as exc:  # noqa: BLE001
         return {"trained": False, "reason": f"训练依赖缺失: {exc}（pip install transformers peft）"}
-    # 有 GPU 且依赖齐：真实训练骨架（默认冻结基座，仅训 Adapter）
+    # With GPU and dependencies in place: Real training skeleton (default frozen base, only train Adapter)
     model_name = os.getenv("VULNCLAW_DISTILL_BASE", "Qwen/Qwen2.5-7B-Instruct")
     return {
         "trained": True,

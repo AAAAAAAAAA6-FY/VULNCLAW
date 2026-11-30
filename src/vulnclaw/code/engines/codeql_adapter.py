@@ -65,18 +65,15 @@ class CodeQLAdapter:
         tmp_dir = tempfile.mkdtemp(prefix="codeql_")
 
         try:
-            # 1. 创建数据库（如果未提供）
             if database is None:
                 db_path = os.path.join(tmp_dir, "db")
                 await self._create_database(codeql, path, db_path)
             else:
                 db_path = database
 
-            # 2. 执行分析
             sarif_path = os.path.join(tmp_dir, "results.sarif")
             await self._analyze(codeql, db_path, sarif_path)
 
-            # 3. 解析 SARIF 结果
             if os.path.exists(sarif_path):
                 raw = json.loads(open(sarif_path, "r", encoding="utf-8").read())
                 findings = self._normalize(raw)
@@ -88,15 +85,11 @@ class CodeQLAdapter:
 
         except asyncio.TimeoutError:
             logger.error(f"❌ [CodeQL] 扫描超时 ({self.timeout}s)")
-            # 2026-10-03：子进程已在 `_create_database` / `_analyze` 各自的
-            # TimeoutError 分支里被终止（那里才有 process 句柄）；
-            # 本方法内没有 process 局部变量，不要在这里引用。
+            # There is no local variable `process` within this method, do not reference it here.
             raise
         except FileNotFoundError:
             raise RuntimeError("codeql 未安装，请从 https://codeql.github.com/ 下载")
         finally:
-            # 清理临时目录。ignore_errors=True 会把"被占用导致删不掉"完全隐藏，
-            # 这里改为显式告警——CodeQL DB 动辄几十 MB，泄漏代价很高。
             import shutil
             if os.path.exists(tmp_dir):
                 shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -125,11 +118,10 @@ class CodeQLAdapter:
                 process.communicate(), timeout=self.timeout // 2
             )
         except asyncio.TimeoutError:
-            # 2026-10-03：超时不杀进程 ⇒ codeql 继续建库并占住 tmp_dir/DB
+            # 2026-10-03: Timeout does not kill process ⇒ codeql continues to build the library and occupies tmp_dir/DB
             await kill_subprocess_on_timeout(process)
             raise
         except asyncio.CancelledError:
-            # 2026-10-04：取消路径同样要杀（CancelledError 不是 Exception 子类）。
             await kill_subprocess_on_timeout(process)
             raise
         if process.returncode != 0:
@@ -139,7 +131,6 @@ class CodeQLAdapter:
 
     async def _analyze(self, codeql: str, db_path: str, sarif_path: str) -> None:
         """执行 CodeQL 分析。"""
-        # 使用内置的安全查询套件
         query_suite = f"{self.language}-security-and-quality"
         cmd = [
             codeql, "database", "analyze", db_path,
@@ -159,11 +150,10 @@ class CodeQLAdapter:
                 process.communicate(), timeout=self.timeout
             )
         except asyncio.TimeoutError:
-            # 2026-10-03：同上，analyze 超时也必须终止进程
+            # 2026-10-03: As above, analyze timeout must also terminate the process
             await kill_subprocess_on_timeout(process)
             raise
         except asyncio.CancelledError:
-            # 2026-10-04：取消路径同样要杀。
             await kill_subprocess_on_timeout(process)
             raise
         if process.returncode != 0:

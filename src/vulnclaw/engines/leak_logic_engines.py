@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Tuple
 
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get, async_post
+from vulnclaw.core.tool_judges import ToolFirstExposureMixin, tool_upgrades
 from vulnclaw.engines.base import BaseEngine
 
 
@@ -25,9 +26,6 @@ class _ProbeEngine(BaseEngine):
         base = target.split("?")[0].rstrip("/")
         hit = await self._probe_base(base, session)
         if hit is None:
-            # 2026-10-30 hard_lab(8090) 归因：taskgen 的 global_scan 任务可能以深层端点
-            # （如 /actuator/env、/.git/config）为 target，直接拼接 PROBE_PATHS 会得到
-            # /actuator/env/actuator/env 这类 404 双拼 URL。此时回退到 origin 根重试一遍。
             origin = "/".join(base.split("/", 3)[:3]) if base.count("/") >= 3 else base
             if origin and origin != base:
                 hit = await self._probe_base(origin, session)
@@ -44,16 +42,24 @@ class _ProbeEngine(BaseEngine):
                 if status == 200:
                     headers = resp[2] if len(resp) > 2 else {}
                     return probe_url, text or "", headers, path
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - Fault-tolerant path, single exception must not interrupt the main process
                 continue
         return None
 
 
 # ============================================================
-# SpringActuatorEngine（Spring Boot Actuator 端点暴露）
 # ============================================================
 class SpringActuatorEngine(_ProbeEngine):
-    """Spring Boot 未授权 Actuator 端点暴露检测"""
+    """Spring Boot 未授权 Actuator 端点暴露检测
+
+    **2026-11-20 回退工具优先（假覆盖）**：曾接 `nuclei_required_slices=("http/exposed-panels",)`，
+    但实测该目录（1458 个模板）里**没有任何** actuator 模板——真正的
+    `http/technologies/springboot-actuator.yaml`（severity=info）既不在面板线的三个目录内，
+    也会被 CVE 线的 `-severity critical,high` 滤掉。于是切片"满足"但模板永不加载：
+    `lookup` 返回 `[]` ⇒ 引擎闭嘴 ⇒ **静默漏报**，且日志看不出任何异常。
+    这正是"死要求"的镜像：死要求让引擎永远回退（安全），假覆盖让引擎永远闭嘴（危险）。
+    重接前置：recon 必须有一条**以模板文件为单位**的定向线（见 4.6.1），并能记录该文件为切片。
+    """
 
     name = "spring_actuator"
     description = "Spring Boot Actuator 未授权端点暴露检测"
@@ -85,7 +91,6 @@ class SpringActuatorEngine(_ProbeEngine):
         text_lower = (text or "").lower()
         ctype = str(headers.get("content-type", "") or "").lower()
 
-        # heapdump：二进制魔数或 octet-stream 且体积不小
         is_binary = text_lower.encode("utf-8", "ignore").startswith(b"\xca\xfe\xba\xbe") if text_lower else False
         if path in ("actuator/heapdump", "heapdump") and (is_binary or ("octet-stream" in ctype and len(text) > 1000)):
             findings.append({
@@ -146,7 +151,6 @@ class SpringActuatorEngine(_ProbeEngine):
 
 
 # ============================================================
-# SourceCodeLeakEngine（Git/SVN/.DS_Store 源码泄露）
 # ============================================================
 class SourceCodeLeakEngine(_ProbeEngine):
     """Git / SVN / .DS_Store 源码泄露检测"""
@@ -164,12 +168,26 @@ class SourceCodeLeakEngine(_ProbeEngine):
         ".idea/workspace.xml",
     ]
 
+    #: 模式C（只追加不替代，见 core/tool_judges.tool_upgrades 与规范 4.6.2）。
+    #: **必须精确列 id**：子串 "git" 会撞 exposed-gitmodules/.gitmodules、git-logs-exposure、
+    #: git-config-nginxoffbyslash（不同文件/不同路径）；"idea" 会撞 jetbrains-datasource。
+    NUCLEI_TEMPLATE_IDS = (
+        "git-config", "exposed-gitignore", "exposed-svn",
+        "svn-wc-db", "ds-store-file", "idea-folder-exposure",
+    )
+    #: 切片只写面板线**实际请求过**的那一条；写成 CVE 线的 severity:critical,high 就是假覆盖
+    #: （medium/low/info 的 exposures 模板在那条线永远不加载）。
+    NUCLEI_REQUIRED_SLICES = ("http/exposures",)
+
+    @staticmethod
+    def _norm_url(url: str) -> str:
+        """同 URL 去重键：保留 path/query（svn-wc-db 还会报 /wc.db，与 /.svn/wc.db 是两条事实）。"""
+        return str(url or "").strip().split("?")[0].split("#")[0].rstrip("/")
+
     GIT_CONFIG_RE = __import__("re").compile(r'\[(core|remote|branch)\]|repositoryformatversion', __import__("re").I)
     GIT_HEAD_RE = __import__("re").compile(r'ref:\s*refs/heads/', __import__("re").I)
     SVN_ENTRIES_RE = __import__("re").compile(r'^(?:dir|file)($|\t)', __import__("re").M)
     DS_STORE_MAGIC = b"\x00\x00\x00\x01Bud1"
-    # .gitignore 判定的排除/命中特征：真 .gitignore 是纯文本模式表，
-    # 200 兜底的 HTML 页（SPA/网关把未知路径回落到首页）不是。
     _HTML_FALLBACK_RE = __import__("re").compile(
         r"(?i)<!doctype|<html|<head|<body|<script|<div|<title")
     _GITIGNORE_LINE_RE = __import__("re").compile(
@@ -191,6 +209,21 @@ class SourceCodeLeakEngine(_ProbeEngine):
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         findings: List[Dict] = []
         base = target.split("?")[0].rstrip("/")
+        # 2026-11-20 模式C：工具命中只做**背书/追加**，工具跑过但没命中**照旧**跑自研。
+        # 为什么不能替代：模板档位普遍低于引擎（git-config=medium、ds-store-file=low、
+        # exposed-gitignore/idea=info），替代会把 .gitignore 从 High 降到 Info，直接少报；
+        # 而模板判据有的更严（要 text/plain / accept-ranges / <project version），
+        # 工具干净更不能否定引擎。.git/HEAD 全库无模板，只能靠自研。
+        _tool = tool_upgrades(
+            target,
+            template_any=self.NUCLEI_TEMPLATE_IDS,
+            require_slices=self.NUCLEI_REQUIRED_SLICES,
+            type_prefix="源码/版本控制泄露",
+            source="nuclei",
+        )
+        _tool_by_url: Dict[str, List[Dict]] = {}
+        for _tf in _tool:
+            _tool_by_url.setdefault(self._norm_url(_tf.get("url")), []).append(_tf)
         for path in self.PROBE_PATHS:
             probe_url = f"{base}/{path}"
             try:
@@ -199,7 +232,7 @@ class SourceCodeLeakEngine(_ProbeEngine):
                     continue
                 status, text = resp[0], resp[1] or ""
                 raw = (text or "").encode("utf-8", "ignore")
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single exception must not interrupt the main process
                 self.log_debug(f"源码泄露探测异常 {path}: {e}")
                 continue
 
@@ -222,14 +255,28 @@ class SourceCodeLeakEngine(_ProbeEngine):
                 severity = "Medium"
 
             if evidence:
-                findings.append({
+                _row = {
                     'url': probe_url, 'parameter': '',
                     'payload': path,
                     'type': f'源码/版本控制泄露({path})',
                     'severity': severity, 'engine_confidence': '高', 'confidence': 'high',
                     'evidence': f'{probe_url} 可未授权访问：{evidence}',
                     'recommendation': '生产移除 .git/.svn/.DS_Store/.idea 等元数据目录，或在 Web 服务器/WAF 拦截点(.)开头路径',
-                })
+                }
+                # 同一 URL 上工具也命中 ⇒ 只落一条，**保留自研档位**并附工具出处（背书）。
+                # 不 write 工具 severity：模板档位低于引擎，替换即少报（见文件头 2026-11-20 注）。
+                _tfs = _tool_by_url.pop(self._norm_url(probe_url), [])
+                if _tfs:
+                    _row['judged_by'] = str(_tfs[0].get('judged_by') or 'tool:nuclei')
+                    _row['template_id'] = str(_tfs[0].get('template_id') or '')
+                    _row['tool_severity'] = str(_tfs[0].get('severity') or '')
+                    _row['evidence'] = (
+                        f"{_row['evidence']}；工具模板 {_row['template_id']} 独立命中"
+                        f"（模板档位 {_row['tool_severity']}，matcher {len(_tfs)} 条）")
+                findings.append(_row)
+        # 引擎路径之外的工具命中（例如 svn-wc-db 的 /wc.db）如实追加，不冒充引擎路径
+        for _rest in _tool_by_url.values():
+            findings.extend(_rest)
         return findings
 
     async def check(
@@ -245,7 +292,6 @@ class SourceCodeLeakEngine(_ProbeEngine):
 
 
 # ============================================================
-# AuthEnumerationEngine（用户枚举 / 认证逻辑，保守证据）
 # ============================================================
 class AuthEnumerationEngine(BaseEngine):
     """登录/注册用户枚举检测（scan 型：存在/不存在用户响应差异，保守标注）"""
@@ -275,7 +321,7 @@ class AuthEnumerationEngine(BaseEngine):
         for login_url in candidates:
             try:
                 resp = await async_get(login_url, session=session, timeout=settings.timeout, no_retry=True)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - Fault-tolerant path, single exception must not interrupt the main process
                 continue
             if resp is None:
                 continue
@@ -329,7 +375,7 @@ class AuthEnumerationEngine(BaseEngine):
                 data={"username": username, "password": "vlc_incorrect_xyz"},
                 session=session, timeout=settings.timeout, no_retry=True,
             )
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single exception must not interrupt the main process
             return None
 
     async def check(

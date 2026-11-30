@@ -20,8 +20,7 @@ from .graph import (
 from .resources import ResourceGovernor
 
 
-# C1: 失败原因分类。分类只决定"是否值得重试"，不改变节点最终是否失败：
-# permanent（参数/逻辑/环境错）与 cancelled 重试无意义 → 直接终结，不再空烧退避窗口。
+# C1: Classification of failure reasons. Classification only determines 'whether it is worth retrying', does not change whether the node ultimately fails:
 _PERMANENT_EXC = (
     ValueError, TypeError, KeyError, AttributeError, IndexError,
     NotImplementedError, AssertionError, ImportError,
@@ -99,13 +98,12 @@ class DAGScheduler:
                  max_lease_reclaims: int = 2):
         self.dag = dag
         self.max_concurrent = max_concurrent
-        self.scan_id = scan_id  # P1-3: 死信队列归属（resume 用）
+        self.scan_id = scan_id
         self._agent_pool = AgentPool(max_agents=max_concurrent)
         self._results: Dict[str, Any] = {}
         self._status_lock = asyncio.Lock()
         self._running_tasks: Dict[str, asyncio.Task] = {}
         self._node_executors: Dict[NodeType, Callable] = {}
-        # Sprint 1: 支持 Redis 后端的多目标上下文
         if context is not None:
             self._context = context
         elif context_backend == "redis":
@@ -117,16 +115,12 @@ class DAGScheduler:
         self._run_start: Optional[float] = None
         self._run_end: Optional[float] = None
         self._dashboard_task: Optional[asyncio.Task] = None
-        # C1: 节点级 lease（内存实现；跨进程 / Redis lease 属 blocked 项，
-        # 见 docs/DAG_STATE_MACHINE.md）。lease_ttl<=0 = 关闭 lease 语义，
-        # 投递行为与 P1-3 之前完全一致（默认值，避免内存模式的无谓开销）。
+        # Submission behavior is identical to P1-3 before (default, to avoid unnecessary overhead in memory mode).
         self._lease_ttl = float(lease_ttl or 0.0)
         self._lease_owner = lease_owner or f"sched-{id(self):x}"
         self._max_lease_reclaims = max(0, int(max_lease_reclaims))
         self._lease_reclaims: Dict[str, int] = {}
-        # C1: 每节点实际执行次数（幂等/重复投递的机器可证事实）
         self._exec_counts: Dict[str, int] = {}
-        # C1: 本调度器写入的死信条数（部分成功报告的账本口径）
         self._dlq_written = 0
 
     def register_executor(self, node_type: NodeType, executor: Callable) -> None:
@@ -157,18 +151,16 @@ class DAGScheduler:
         pending: Dict[str, asyncio.Task] = {}
 
         while True:
-            # C1: 先回收 lease 过期且无活跃任务的节点（无 lease 时为空操作），
-            # 让"上一个调度器领取后崩溃"的节点自动回到 PENDING 重新可调度。
             self.recover_expired_leases()
             ready_nodes = self.get_ready_nodes()
             if not ready_nodes and not pending:
                 break
 
             for node_id in ready_nodes:
-                if node_id in pending:  # 调度审计C: 已在跑/退避中的节点不再重复提交
+                if node_id in pending:
                     continue
                 if not self.acquire_lease(node_id):
-                    # C1: lease 未过期且非本调度器持有 → 重复投递，必须丢弃
+                    # C1: If lease is not expired and not held by this scheduler → Duplicate submission, must be discarded
                     continue
                 task = asyncio.create_task(
                     self._agent_pool.submit(self.execute_node(node_id))
@@ -194,7 +186,7 @@ class DAGScheduler:
                             task.result()
                         except asyncio.CancelledError:
                             logger.debug("node task cancelled (C1)")
-                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
                             audit_suppressed()
                         break
 
@@ -221,8 +213,8 @@ class DAGScheduler:
         for node in self.dag.nodes.values():
             s = node.status.value
             status_counts[s] = status_counts.get(s, 0) + 1
-        # C1: 部分成功语义——失败/取消的节点单列台账，成功节点的结果照常可用，
-        # 不因个别节点失败而把整份报告判为不可用（也不静默丢失失败事实）。
+        # C1: Partial success semantics——Failed/canceled nodes in a single ledger, results of successful nodes are normally available,
+        # Not to declare the entire report as unavailable due to individual node failure (nor to silently lose the failure fact).
         failures = [
             {
                 "node_id": node_id,
@@ -269,7 +261,6 @@ class DAGScheduler:
         try:
             while True:
                 await asyncio.sleep(5)
-                # C1: 心跳续租，长任务不会因为 lease 过期被误判为"已死"而回收
                 self._renew_active_leases()
                 self._print_dashboard()
         except asyncio.CancelledError:
@@ -329,8 +320,6 @@ class DAGScheduler:
                 and self.dag.nodes[dep_id].status == NodeStatus.CANCELLED
             ]
             if cancelled_deps:
-                # C1: 上游被取消 → 下游一并取消（取消传播的兜底：即便节点是在
-                # 取消之后才加入 DAG 的，也不会静默滞留 PENDING）
                 node.status = NodeStatus.CANCELLED
                 node.completed_at = time.time()
                 node.failure_reason = "cancelled"
@@ -351,7 +340,6 @@ class DAGScheduler:
                 ready.append(node_id)
         return ready
 
-    # ========== C1: lease（领取 / 续租 / 回收） ==========
     def acquire_lease(self, node_id: str) -> bool:
         """尝试取得节点执行权（投递权）。
 
@@ -439,7 +427,6 @@ class DAGScheduler:
                 )
         return reclaimed
 
-    # ========== C1: 取消传播 ==========
     def _descendants(self, node_id: str) -> List[str]:
         """返回依赖该节点的所有下游节点（传递闭包，按发现顺序去重）。"""
         out: List[str] = []
@@ -474,7 +461,7 @@ class DAGScheduler:
             self._results[nid] = None
             task = self._running_tasks.get(nid)
             if task is not None and not task.done():
-                task.cancel()  # 协程回收：CancelledError 由 execute_node 收敛为终态
+                task.cancel()
             cancelled.append(nid)
             logger.warning("🚫 [Agent-%s] 已取消（%s）", nid, reason)
             self._write_dlq(node, skipped_by="cancelled")
@@ -489,7 +476,7 @@ class DAGScheduler:
             cancelled.extend(self.cancel_node(nid, reason, propagate=False))
         return cancelled
 
-    # ========== C1: 死信落账 / 统一失败路径 ==========
+    # ========== C1: Dead-letter accounting / Unified failure path ==========
     def _write_dlq(self, node: DAGNode, skipped_by: Optional[str] = None) -> None:
         """C1: 统一死信落账。
 
@@ -516,7 +503,7 @@ class DAGScheduler:
                 record["skipped_by"] = skipped_by
             write_dead_letter(self.scan_id, record)
             self._dlq_written += 1
-        except Exception as _dlq_err:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as _dlq_err:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
             logger.warning(f"💀 [DLQ] 写入死信失败: {_dlq_err}")
 
     async def _handle_failure(self, node: DAGNode, node_id: str,
@@ -526,13 +513,13 @@ class DAGScheduler:
             node.failure_reason = reason
             if node.retry_count < node.max_retries and is_retryable(reason):
                 node.retry_count += 1
-                node.status = NodeStatus.RETRYING  # 调度审计C: 退避期间挂起，杜绝被重复提交
+                node.status = NodeStatus.RETRYING
                 node.error = str(exc)
                 logger.warning(
                     f"⚠️ [Agent-{node_id}] 重试 ({node.retry_count}/{node.max_retries})"
                     f"[{reason}]: {exc}"
                 )
-                retry_delay = 2 ** (node.retry_count - 1)  # P1-3: 指数退避 2s、4s
+                retry_delay = 2 ** (node.retry_count - 1)
             else:
                 node.status = NodeStatus.FAILED
                 node.error = str(exc)
@@ -540,16 +527,14 @@ class DAGScheduler:
                 retry_delay = 0.0
 
         if node.status == NodeStatus.RETRYING:
-            # 退避期间让渡 lease（本任务仍在，不会被误回收；但允许换手重排）
             self.release_lease(node_id)
-            # 调度审计C: 指数退避后回到 PENDING 重新可调度（期间不占 pending 额外槽位）
             await asyncio.sleep(retry_delay)
             async with self._status_lock:
                 node.status = NodeStatus.PENDING
             if self._context is not None:
                 try:
                     await self._context.record_node_retry(node_id)
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
                     audit_suppressed()
             return
 
@@ -559,7 +544,6 @@ class DAGScheduler:
             logger.error(f"❌ [Agent-{node_id}] 失败: {exc}")
         self._results[node_id] = None
         self.release_lease(node_id)
-        # P1-3: 超限节点写入死信队列 _runtime_cache/dag_dead_letter/{scan_id}.jsonl
         self._write_dlq(node)
 
     async def execute_node(self, node_id: str) -> Any:
@@ -567,7 +551,6 @@ class DAGScheduler:
         if not node:
             return None
 
-        # C1: 幂等闸门（同一把锁内判定 + 置位，杜绝并发双执行）
         async with self._status_lock:
             if node.status in TERMINAL_STATUSES:
                 logger.debug("⏭ [Agent-%s] 已是终态(%s)，重复投递忽略",
@@ -622,8 +605,6 @@ class DAGScheduler:
             return result
 
         except asyncio.CancelledError:
-            # C1: 节点被显式取消（或上游取消传播）。终态 CANCELLED，不重试；
-            # 不再上抛——调度主循环把取消当作一次状态迁移，避免整轮 run() 被中断。
             async with self._status_lock:
                 node.status = NodeStatus.CANCELLED
                 node.failure_reason = "cancelled"
@@ -636,7 +617,7 @@ class DAGScheduler:
 
         except asyncio.TimeoutError as e:
             if timed_out:
-                # C1: 节点级超时 → TIMEOUT 终态，不重试（重试只会再烧一个超时窗口）
+                # C1: Node-level timeout → TIMEOUT terminal state, do not retry (retry will only burn another timeout window)
                 async with self._status_lock:
                     node.status = NodeStatus.TIMEOUT
                     node.failure_reason = "timeout"
@@ -647,11 +628,11 @@ class DAGScheduler:
                 logger.error("⏱ [Agent-%s] 节点超时 %ss，已强制回收", node_id, node_timeout)
                 self._write_dlq(node)
                 return None
-            # 执行器自身抛出的超时（非节点级超时）：按可重试失败处理
+            # Executor's own timeout (not node-level timeout): treat as retryable failure
             await self._handle_failure(node, node_id, e, "timeout")
             return None
 
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
             await self._handle_failure(node, node_id, e, classify_failure(e))
             return None
 

@@ -13,14 +13,12 @@ import os
 from dataclasses import asdict, dataclass
 from typing import List
 
-try:  # 软导入：隔离环境也能独立加载，不硬绑完整 vulnclaw 包
+try:
     from vulnclaw.core.logger import logger
 except Exception:  # noqa: BLE001
     import logging
     logger = logging.getLogger("vulnclaw.lessons")
 
-# 2026-10-18 存储路径改到运行时目录：包目录只放代码，运行时数据归 _runtime_cache/。
-# （原默认 os.path.dirname(__file__) 会把 lessons.jsonl 写进源码树，污染仓库。）
 LESSON_DIR = os.environ.get(
     "VULNCLAW_LESSON_DIR",
     os.path.join(os.getcwd(), "_runtime_cache", "lessons"),
@@ -52,7 +50,7 @@ class LessonStore:
         lesson = Lesson(target_hash=target_hash, vuln_type=vuln_type,
                         reason=reason, context=context)
         try:
-            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)  # 首写前建目录（lesson_record 静默吞 OSError，缺目录=永远写不进）
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
             with open(self.path, "a", encoding="utf-8") as fh:
                 fh.write(lesson.to_line() + "\n")
         except OSError as exc:
@@ -80,10 +78,9 @@ class LessonStore:
 
     def has_false_positive(self, target_hash: str, vuln_type: str) -> bool:
         return any("误报" in l.reason or "false_positive" in l.reason or "fp_" in l.reason
-                   for l in self.query(target_hash, vuln_type))  # noqa: E741 - 沿用既有变量名
+                   for l in self.query(target_hash, vuln_type))  # noqa: E741 - Continue using existing variable name
 
 
-# 便捷单例
 _default_store = LessonStore()
 
 

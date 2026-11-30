@@ -19,12 +19,10 @@ from vulnclaw.core.utils import get_tool_path, kill_subprocess_on_timeout
 from vulnclaw.core.vulnspec.loader import canonical_severity
 
 
-# --- 支持的依赖文件模式 ---
+# --- Supported dependency file patterns ---
 DEPENDENCY_FILES = {
-    # 2026-10-06 补 pyproject.toml / uv.lock：
-    # 此前白名单里**没有** pyproject.toml ⇒ 凡是只用 pyproject 声明依赖的
-    # 现代 Python 项目（含**本项目自己**）会被整条跳过
-    # ⇒ 依赖 CVE 扫描**结构性失效**，且日志只打 debug（默认看不见）。
+    # Previously, there was no pyproject.toml in the whitelist ⇒ Any project declaring dependencies only with pyproject
+    # ⇒ Dependency CVE scanning structurally fails, and logs only print debug (default not visible).
     "python": [
         "requirements.txt", "pyproject.toml", "uv.lock", "Pipfile",
         "Pipfile.lock", "poetry.lock", "setup.py",
@@ -53,10 +51,9 @@ class DependencyScanner:
         （又一处✅ 型静默失能）。
         """
         if not timeout:
-            # ⚠️ 必须用**显式属性**访问，不用 getattr 兜底 ——
-            #   项目守卫 test_no_new_getattr_settings_fallback 明令：
-            #   getattr 兜底会在字段漏声明时**静默失效**（用户配了也不生效）。
-            #   该守卫在本轮首次跑就抓到了这里的违规（2026-10-06）。
+            # ⚠️ Must access with **explicit properties**, do not use getattr as a fallback ——
+            # The project guard test_no_new_getattr_settings_fallback explicitly states:
+            # This guard caught the violation here in the first run of this round (2026-10-06).
             from vulnclaw.core.settings import settings
 
             timeout = int(settings.dependency_scan_timeout_s or 300)
@@ -90,13 +87,12 @@ class DependencyScanner:
         """
         logger.info(f"📦 [DependencyScanner] 扫描依赖: {path}")
 
-        # 1. 检测依赖文件
+        # 1. Detect dependency files
         dep_files = self._detect_dependency_files(path)
         if not dep_files:
             logger.info("ℹ️ [DependencyScanner] 未找到依赖文件，跳过")
             return []
 
-        # 2. 根据语言选择扫描工具
         all_findings: List[Dict] = []
         for language, files in dep_files.items():
             if language == "python":
@@ -133,12 +129,7 @@ class DependencyScanner:
         """使用 pip-audit 扫描 Python 依赖。"""
         pip_audit = get_tool_path("pip-audit")
         if not pip_audit:
-            # 2026-10-06：原先是 `get_tool_path(...) or "pip-audit"`，
-            # 工具缺失时**回退到裸名** ⇒ create_subprocess_exec 抛
-            # FileNotFoundError ⇒ 被_run_tool 的 except 吞成 `return []`
-            # ⇒ 报告上只显示「依赖 CVE: 0」，与"扫过没发现"无法区分。
-            # 而本机pip-audit 只装在系统 Python（venv 里没有），
-            # **这条路径是常态而非例外**。
+            # ⇒ Only 'Dependency CVE: 0' is displayed in the report, indistinguishable from 'scanned but not found'.
             logger.warning(
                 "⚠️ [DependencyScanner] pip-audit 不可用 ⇒ "
                 "**Python 依赖 CVE 扫描未执行**（不是「无漏洞」）。"
@@ -147,9 +138,6 @@ class DependencyScanner:
             )
             return []
 
-        # 2026-10-06：原先只认 requirements.txt ⇒ pyproject.toml 项目
-        # （含本项目）直接 return []，连工具都没调。
-        # pip-audit 对 lock 类文件用 `--locked <path>`，对 requirements 用 `-r`。
         req = next((f for f in files if f.endswith("requirements.txt")), None)
         locked = next(
             (f for f in files
@@ -158,20 +146,13 @@ class DependencyScanner:
             None,
         )
         if req:
-            # ⚠️ 2026-10-06：必须用**绝对路径**。
-            # 原先传的是files 里的裸文件名（如 "requirements.txt"），
-            # 而 `_run_tool` 的 `cwd` 参数是 None ⇒ 子进程继承 pytest/扫描器的
-            # CWD，不是项目根 ⇒ pip-audit 报
+            # ⚠️ 2026-10-06: Must use **absolute paths**.
             #   `invalid requirements input: requirements.txt`
-            # ⇒ returncode=1 且 stdout 为空 ⇒ 被当成"失败"吞成 []。
-            # 而"扫过没发现"与"根本没扫"在报告上完全一样。
+            # ⇒ returncode=1 and empty stdout ⇒ Considered as 'failed' and swallowed as [].
             req_abs = req if os.path.isabs(req) else os.path.join(path, req)
             cmd = [pip_audit, "-r", req_abs, "-f", "json"]
         elif locked:
-            # `--locked` 要求目录里真有 lock 文件，没有会报
-            # "no lockfiles found"。此时**回退**：把 pyproject 里的
-            # 直接依赖导出成 requirements 再扫 —— 否则「只有 pyproject
-            # 无 lock」的项目（现代项目的主流形态）会恒为 0 条。
+            # Export direct dependencies to requirements and scan them —— otherwise 'only pyproject'
             cmd = [pip_audit, "--locked", path, "-f", "json"]
             fallback = self._export_pyproject_requirements(path)
             if fallback:
@@ -179,7 +160,7 @@ class DependencyScanner:
                     f"   [DependencyScanner] 无 lock 文件，回退到导出 "
                     f"pyproject 直接依赖（{len(fallback)} 条）"
                 )
-                cmd = [pip_audit, "-r", fallback, "-f", "json"]  # 已是绝对路径
+                cmd = [pip_audit, "-r", fallback, "-f", "json"]
         else:
             logger.debug(
                 "   [DependencyScanner] Python: 无 requirements.txt / "
@@ -207,7 +188,7 @@ class DependencyScanner:
             return ""
         try:
             data = tomllib.loads(open(src, "r", encoding="utf-8").read())
-        except Exception as exc:  # noqa: BLE001 - 配置异常不应中断主流程
+        except Exception as exc:  # noqa: BLE001 - Configuration exceptions should not interrupt the main process
             logger.warning(
                 f"⚠️ [DependencyScanner] 解析 pyproject.toml 失败: {exc}"
             )
@@ -218,7 +199,6 @@ class DependencyScanner:
         fd, out = tempfile.mkstemp(suffix=".txt", prefix="pyproject_deps_")
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             for d in deps:
-                # 去掉环境标记（`; python_version < "3.9"`）与内 extras 标记
                 line = str(d).split(";")[0].strip()
                 if line:
                     fh.write(line + "\n")
@@ -282,9 +262,8 @@ class DependencyScanner:
             return normalizer(raw_json)
 
         except asyncio.TimeoutError:
-            # 2026-10-04：wait_for 超时不杀子进程 ⇒ pip-audit / npm audit 继续在后台
-            # 解析整棵依赖树（孤儿进程）；取消路径（阶段 timebox / Ctrl+C）同理，
-            # 且 `except FileNotFoundError` 捕不到 CancelledError。
+            # 2026-10-04: Do not kill child processes on wait_for timeout ⇒ pip-audit / npm audit continues in the background
+            # Parse the entire dependency tree (orphaned processes); cancel path (timebox / Ctrl+C) similarly,
             await kill_subprocess_on_timeout(process)
             logger.warning(f"⚠️ [DependencyScanner] {tool_name} 超时 ({self.timeout}s)")
             return []

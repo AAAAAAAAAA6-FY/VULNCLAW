@@ -43,7 +43,7 @@ def _ensure_crypto():
             from Crypto.Protocol.KDF import EVP_BytesToKey
             from Crypto.Util.Padding import pad, unpad
             _EVP = (AES, EVP_BytesToKey, pad, unpad)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 可选加密依赖缺失 ⇒ 签名能力降级（能力探测，非错误路径）
             _EVP = False
     return _EVP
 
@@ -76,7 +76,7 @@ def _cryptojs_aes_iv_decrypt(token: str, key: str, iv: str) -> str | None:
         key_b, iv_b = EVP_BytesToKey(key.encode(), salt, 32, 16, 1)
         pt = unpad(AES.new(key_b, AES.MODE_CBC, iv_b).decrypt(ct), 16)
         return pt.decode("utf-8", "replace")
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 解密失败返回 None（签名值不可读即视为无效）
         return None
 
 
@@ -104,7 +104,6 @@ class SignerPool:
         self.audit_dir = Path(str(audit_dir))
         self._budget = int(settings.js_signer_max_gen_per_target or 20)
 
-    # -- 注册 ---------------------------------------------------------------
     def register(self, endpoint_pattern: str, recipe: dict) -> bool:
         """endpoint_pattern：端点子串匹配（如 '/sign/get_info'）。
 
@@ -116,7 +115,7 @@ class SignerPool:
                 from vulnclaw.ai.js_retriever.triage import detect_anti_bot_features
 
                 feats = detect_anti_bot_features(recipe["js"])
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 反调试特征探测失败按无特征处理（不阻断注册流）
                 feats = []
             if feats:
                 logger.warning("[K.4] signer 拒绝注册（反调试特征 %s）: %s",
@@ -130,7 +129,6 @@ class SignerPool:
         with self._lock:
             self._recipes.pop(endpoint_pattern.strip(), None)
 
-    # -- 查询 ---------------------------------------------------------------
     def recipe_for(self, url: str) -> dict | None:
         with self._lock:
             for pattern, recipe in self._recipes.items():
@@ -152,7 +150,7 @@ class SignerPool:
             self._gen_count[url] = count + 1
         try:
             value = self._gen_value(recipe, ts)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 单次签名生成失败返回 None（不向调用方扩散异常）
             logger.debug("[K.3] 签名生成失败(%s): %s", recipe.get("mode"), exc)
             return None
         if value is None:
@@ -167,8 +165,7 @@ class SignerPool:
         signed = self.signed_for(url, ts)
         if signed is None:
             return None
-        param = [k for k in signed if k in ("sign",) or k == signed.get("param")] or ["sign"]  # noqa: F841 - 赋值用于触发副作用或保留调试线索
-        # signed 结构：{param_name: value, "ts":..., "mode":...} —— 提取实际签名参数
+        param = [k for k in signed if k in ("sign",) or k == signed.get("param")] or ["sign"]  # noqa: F841 - Assignment for triggering side effects or retaining debugging clues
         sign_kv = {k: v for k, v in signed.items() if k not in ("ts", "mode")}
         pairs = []
         for key, val in sign_kv.items():
@@ -177,7 +174,6 @@ class SignerPool:
         sep = "&" if "?" in url else "?"
         return f"{url}{sep}{'&'.join(pairs)}"
 
-    # -- 生成 ---------------------------------------------------------------
     def _gen_value(self, recipe: dict, ts: int) -> str | None:
         mode = recipe.get("mode")
         if mode == "aes_iv":
@@ -209,7 +205,6 @@ class SignerPool:
 
         if not safe_for_sandbox(js):
             return None
-        # 包装：最小 DOM stub + 调用 func(ts) 打印纯字符串结果
         wrapper = (
             f"const __sb__={{document:{{}},window:{{}},navigator:{{userAgent:'vulnclaw'}},"
             f"location:{{href:''}},console:console}};globalThis.window=__sb__.window;"
@@ -239,7 +234,7 @@ class SignerPool:
                 value = out.split(marker, 1)[1].strip().splitlines()
                 return value[0] if value else None
             return None
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 沙箱执行产物解析失败返回 None（不伪造签名值）
             return None
         finally:
             try:
@@ -247,7 +242,6 @@ class SignerPool:
             except OSError:
                 pass
 
-    # -- 审计 ---------------------------------------------------------------
     def _audit(self, url: str, signed: dict) -> None:
         try:
             self.audit_dir.mkdir(parents=True, exist_ok=True)
@@ -255,7 +249,7 @@ class SignerPool:
             path = self.audit_dir / (f"{stamp}_{int(time.time() * 1000) % 1000000}.json")
             with open(path, "w", encoding="utf-8") as fh:
                 json.dump({"url": url, "signed": signed}, fh, ensure_ascii=False, indent=2)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 审计落盘失败不影响签名生成（旁路记账）
             logger.debug("[K.3] signer 审计落盘失败(不影响生成): %s", exc)
 
 
@@ -265,5 +259,4 @@ def _uquote(value: str) -> str:
     return quote(value, safe="")
 
 
-# 进程级单例（taskgen/executor 共用注册表）
 signer_pool = SignerPool()

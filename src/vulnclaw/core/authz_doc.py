@@ -92,26 +92,20 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-#: 文档版本与签名算法标识（都参与签名，改了就验不过）。
 DOC_VERSION = "1"
 ALGO = "hmac-sha256"
 
-#: HMAC 密钥所在的环境变量名。密钥**不落盘、不进代码**。
 KEY_ENV = "AUTHZ_HMAC_KEY"
 
-#: 签名字段名（规范化时被排除，其余字段全部参与签名）。
 SIGNATURE_FIELD = "signature"
 
-#: 必填字段（缺任一 ⇒ fail-closed）。
 REQUIRED_FIELDS: Tuple[str, ...] = (
     "issuer", "subject", "targets", "not_before", "not_after", "nonce",
 )
 
-#: 单份授权书的 targets 上限（防一份巨型文档把 scope 撑爆；超限 fail-closed）。
 MAX_TARGETS = 2000
 
 
-# ------------------------------------------------------------------ 规范化
 
 
 def _canon(obj: Any) -> str:
@@ -156,7 +150,6 @@ def key_from_env(name: str = KEY_ENV) -> str:
     return str(os.environ.get(str(name or KEY_ENV), "") or "").strip()
 
 
-# ------------------------------------------------------------------ 时间
 
 
 def _utcnow() -> datetime:
@@ -207,7 +200,6 @@ def check_validity(doc: Any, now: Optional[datetime] = None) -> Tuple[bool, str]
     return True, "ok"
 
 
-# ------------------------------------------------------------------ 加载 / 验签
 
 
 def load_document(path: Any) -> Tuple[Optional[Dict[str, Any]], str]:
@@ -226,7 +218,7 @@ def load_document(path: Any) -> Tuple[Optional[Dict[str, Any]], str]:
         return None, f"授权书不是 UTF-8 编码: {p}"
     except OSError as exc:
         return None, f"授权书读取失败: {exc}"
-    except Exception as exc:  # noqa: BLE001 - 加载失败必须给出 (None, 原因)，绝不抛
+    except Exception as exc:  # noqa: BLE001 - Must return (None, reason) on load failure, never throw
         return None, f"授权书读取异常: {exc}"
     try:
         doc = json.loads(text)
@@ -286,7 +278,6 @@ def load_and_verify(
     return ok, reason, doc
 
 
-# ------------------------------------------------------------------ 摘要 / 目标匹配
 
 
 def summary(doc: Any) -> Dict[str, Any]:
@@ -317,7 +308,7 @@ def _scope_helpers():
         from vulnclaw.core.http_client import _normalize_scope_entry, url_in_scope
 
         return _normalize_scope_entry, url_in_scope
-    except Exception:  # noqa: BLE001 - 口径不可用 ⇒ 由调用方 fail-closed
+    except Exception:  # noqa: BLE001 - If the diameter is unavailable, fail-closed by the caller
         return None, None
 
 
@@ -371,14 +362,12 @@ def target_in_authorization(
     target = str(url_or_host or "").strip()
     if not target:
         return False
-    # 裸 host / 裸 IP 必须补协议：url_in_scope 用 urlparse().hostname 取 host，
-    # 对 "sub.example.com"（无协议）会得到 hostname=None ⇒ 直接返回 True（fail-open！）。
-    # 授权书调用方完全可能传裸域，故此处先补齐再委派。
+    # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
     if "://" not in target:
         target = "http://" + target
     try:
         return bool(matcher(target, entries))
-    except Exception:  # noqa: BLE001 - 判定异常一律视为"不在授权范围"
+    except Exception:  # noqa: BLE001 - All exceptions are considered 'not within the authorized scope'
         return False
 
 
@@ -392,7 +381,6 @@ def targets_cover(doc: Any, urls: Any) -> Tuple[bool, List[str]]:
     return (not misses), misses
 
 
-# ------------------------------------------------------------------ 自签（运维/测试）
 
 
 def build_document(

@@ -29,7 +29,6 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Tuple
 
-#: severity → 种子基分（与 attack_graph._SEVERITY_WEIGHT 同口径量级）
 _SEVERITY_SCORE: Dict[str, float] = {
     "critical": 10.0,
     "high": 8.0,
@@ -38,7 +37,6 @@ _SEVERITY_SCORE: Dict[str, float] = {
     "info": 1.0,
 }
 
-#: 视为"已确认"的 verdict（与 finding_schema 状态机对齐；大小写不敏感）
 _CONFIRMED_VERDICTS = {
     "verified", "confirmed", "true_positive", "tp", "oob_confirmed",
 }
@@ -87,16 +85,14 @@ def propagate_risk(
         ``{"params", "sources", "node_scores", "asset_scores", "top_assets", "note"}``
         全部浮点已 ``round(..., 4)``，可直接 JSON 序列化做字节级比对。
     """
-    # 解析入参（顺序很关键）：nx.DiGraph **自带** ``.graph`` 属性（graph attribute dict），
-    # 因此绝不能先 getattr("graph") 兜底——那会拿到空 dict 导致后续 AttributeError
-    # （报告链路接线实测踩坑）。先按 networkx 图接口特征判定，再走 AttackGraph 的 property。
-    if hasattr(graph, "is_directed"):  # networkx 图接口特征
+    # Parse input parameters (order is crucial): nx.DiGraph **has** a `.graph` attribute (graph attribute dict).
+    # (Report link wiring practical pitfall). First judge by networkx graph interface features, then go through AttackGraph's property.
+    if hasattr(graph, "is_directed"):
         g = graph
     else:
         _raw = getattr(graph, "graph", graph)
         g = _raw() if callable(_raw) else _raw
 
-    # ---------- 1. 种子：漏洞节点 ----------
     sources: List[Tuple[str, float]] = []
     for nid in sorted(g.nodes()):
         meta = g.nodes[nid]
@@ -120,7 +116,6 @@ def propagate_risk(
             "sources": [], "node_scores": {}, "asset_scores": {}, "top_assets": [], "note": note,
         }
 
-    # ---------- 2. 传播：取"最强路径"（可回溯），逐轮推进 ----------
     score: Dict[str, float] = {nid: s for nid, s in sources}
     parent: Dict[str, Optional[str]] = {nid: None for nid, _ in sources}
     depth: Dict[str, int] = {nid: 0 for nid, _ in sources}
@@ -131,7 +126,7 @@ def propagate_risk(
         for u in sorted(frontier):
             for v in sorted(g.successors(u)):
                 if g.nodes[v].get("kind") == "asset":
-                    continue  # 资产分在聚合阶段算，不做点对点传播
+                    continue
                 edge = g.edges[u, v]
                 try:
                     prob = float(edge.get("prob") if edge.get("prob") is not None else 0.5)
@@ -147,7 +142,6 @@ def propagate_risk(
             break
         frontier = nxt
 
-    # ---------- 3. 资产聚合：资产分 = Σ(其后继 vuln 分) + 自身被传播分（上限 100） ----------
     asset_scores: Dict[str, float] = {}
     for nid in sorted(g.nodes()):
         if g.nodes[nid].get("kind") != "asset":
@@ -160,7 +154,6 @@ def propagate_risk(
         if total > 0:
             asset_scores[nid] = round(min(total, _MAX_SCORE), 4)
 
-    # ---------- 4. top 资产 + 传播来源链（回溯 parent） ----------
     def _path_to(nid: str) -> List[str]:
         chain: List[str] = []
         cur: Optional[str] = nid

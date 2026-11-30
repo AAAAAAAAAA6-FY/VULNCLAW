@@ -42,14 +42,12 @@ class SpaFingerprintDetector:
         抛 AttributeError 被静默吞掉，且泄漏未 await 协程）——SPA 检测形同虚设。
         """
         try:
-            # 获取首页内容作为基线
             async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                 if resp.status != 200:
                     return False
                 self.homepage_content = await resp.text()
             homepage_fingerprint = self._extract_fingerprint(self.homepage_content)
 
-            # 随机路径探测（3个不同路径）
             random_paths = [
                 f"/{_get_random_path_token(8)}",
                 f"/api/{_get_random_path_token(6)}",
@@ -66,7 +64,6 @@ class SpaFingerprintDetector:
                     ) as resp:
                         if resp.status == 200:
                             test_fingerprint = self._extract_fingerprint(await resp.text())
-                            # 如果指纹与首页相同，判定为SPA
                             if test_fingerprint == homepage_fingerprint:
                                 self.is_spa = True
                                 return True

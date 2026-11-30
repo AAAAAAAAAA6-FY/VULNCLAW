@@ -25,7 +25,6 @@ from enum import Enum
 from vulnclaw.core.settings import PROJECT_CACHE_DIR, settings
 from vulnclaw.core.interop import import_any, to_native_findings, resolve_format
 
-#: 入站 webhook payload 上限（字节）
 _WEBHOOK_PAYLOAD_MAX = 5 * 1024 * 1024
 
 
@@ -97,9 +96,7 @@ class DashboardServer:
         self._redis_url = redis_url
         self._prefix = prefix
         self._app = None
-        self._ws_clients: Set[Any] = set()  # WebSocket 客户端集合
-        # P1-14：每客户端有界队列 + 后台泵，广播不再阻塞扫描主链路
-        # （慢客户端只会丢自己的事件，不会把背压传导到 emit_event 调用方）
+        self._ws_clients: Set[Any] = set()
         self._ws_queues: Dict[Any, Any] = {}
         self._ws_pumps: Dict[Any, Any] = {}
         self._ws_queue_size = int(settings.dashboard_ws_queue_size or 256)
@@ -107,9 +104,8 @@ class DashboardServer:
         self._broadcast_task = None
         self._redis = None
         self._token = settings.dashboard_token or ""
-        # 合规收口（fail-closed）：非回环绑定必须配置 token，否则**拒绝启动**——
-        # 无鉴权对外暴露 = 局域网内任何主机都可查看结果并远程发起扫描。
-        # 回环绑定保持无鉴权放行（本地便利，零行为回归），仅提示。
+        # Compliance closure (fail-closed): Non-loopback binding must be configured with a token, otherwise **reject startup**——
+        # Loopback binding maintains unauthenticated pass-through (local convenience, zero behavior regression), only prompts.
         _loopback = host in ("127.0.0.1", "localhost", "::1")
         if not _loopback and not self._token:
             raise RuntimeError(
@@ -125,16 +121,7 @@ class DashboardServer:
         # succeeds, so recovery is still fast.
         self._redis_backoff_until: float = 0.0
         self._redis_backoff_seconds: float = 10.0
-        # 2026-10-04：后台扫描任务的**强引用**。裸 `asyncio.create_task(_run())` 的
-        # Task 没人持有，实际代价有两项（**注意不是"被 GC 回收"**——实测 CPython 的
-        # event loop 在 `_ready` 队列里对未完成 Task 持**强**引用，`gc.collect()` 压测
-        # 下裸调用照样跑完；官方那句"保存引用避免 task 消失"是防御性建议，不是当前行为）：
-        #   (a) **异常无人 retrieve**——`_run` 里的 `except Exception` 捕不到
-        #       CancelledError/BaseException，`finally` 的 `close_shared_session()`
-        #       自身抛出也会逃出 ⇒ 只能等 asyncio 回收时打一句
-        #       "Task exception was never retrieved"，且**异常就此丢失**（无人能处理）；
-        #   (b) **无法取消**——没有 handle 就没有 `task.cancel()` ⇒ 扫描无法被中止。
-        # 处置同 `_ws_pumps`：存集合 + 完成即丢弃，故并发多轮扫描不会互相覆盖。
+        # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
         self._scan_tasks: Set[asyncio.Task] = set()
 
         logger.info(f"📊 [Dashboard] 初始化: {host}:{port}")
@@ -168,7 +155,6 @@ class DashboardServer:
         )
         self._app = app
 
-        # --- 静态文件 ---
         static_dir = Path(__file__).parent / "static"
         if static_dir.exists():
             app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -301,10 +287,6 @@ class DashboardServer:
                 "# TYPE dashboard_redis_up gauge\n"
                 f"dashboard_redis_up {redis_up}\n"
             )
-            # 工作流8 补缺：融合扫描器侧 Prometheus 指标（P50/P95/P99、引擎耗时、
-            # 请求/漏洞/AI 计数等）。扫描器与 dashboard 若同进程（本地单机），直接
-            # 转储其 registry；缺 prometheus_client 或 registry 为空时静默跳过，
-            # 不破坏原有 4 组集群 gauge 输出。
             try:
                 from vulnclaw.core_modules.metrics import get_metrics as _get_metrics
                 from prometheus_client import generate_latest as _gen_latest
@@ -314,7 +296,7 @@ class DashboardServer:
                     _scanner_text = _gen_latest(_metrics.registry).decode("utf-8")
                     if _scanner_text:
                         body += "\n# --- scanner metrics ---\n" + _scanner_text
-            except Exception:  # noqa: BLE001 - 指标融合失败必须静默降级
+            except Exception:  # noqa: BLE001 - Indicator fusion failure must be silently degraded
                 pass
             return _Resp(content=body, media_type="text/plain; charset=utf-8")
 
@@ -329,7 +311,7 @@ class DashboardServer:
                 return JSONResponse({"error": "unauthorized"}, status_code=401)
             try:
                 body = await request.json()
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
                 return JSONResponse({"error": "invalid json body"}, status_code=400)
             if not isinstance(body, dict) or "format" not in body or "payload" not in body:
                 return JSONResponse({"error": "body 需含 format 与 payload"}, status_code=400)
@@ -381,7 +363,6 @@ class DashboardServer:
 
             try:
                 while True:
-                    # 保持连接，接收客户端心跳
                     data = await websocket.receive_text()
                     if data == "ping":
                         await websocket.send_text("pong")
@@ -399,14 +380,14 @@ class DashboardServer:
         pump = self._ws_pumps.pop(websocket, None)
         if queue is not None:
             try:
-                queue.put_nowait(None)  # 哨兵：通知泵退出
-            except Exception:  # noqa: BLE001 - 队列满/已关闭都无需处理
+                queue.put_nowait(None)
+            except Exception:  # noqa: BLE001 - No need to handle when the queue is full or closed
                 pass
         if pump is not None and not pump.done():
-            try:  # 泵自身在 finally 里调用本方法时不自取消
+            try:
                 if pump is not asyncio.current_task():
                     pump.cancel()
-            except RuntimeError:  # 无运行事件循环（同步清理路径）
+            except RuntimeError:
                 pass
 
     async def _ws_pump(self, websocket: Any, queue: "asyncio.Queue") -> None:
@@ -414,12 +395,12 @@ class DashboardServer:
         try:
             while True:
                 message = await queue.get()
-                if message is None:  # 哨兵 → 退出
+                if message is None:
                     return
                 await websocket.send_text(message)
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001 - 客户端异常由 _unregister_ws 收口
+        except Exception:  # noqa: BLE001 - Client exceptions are handled by _unregister_ws
             pass
         finally:
             self._unregister_ws(websocket)
@@ -447,7 +428,6 @@ class DashboardServer:
             try:
                 queue.put_nowait(message)
             except asyncio.QueueFull:
-                # 背压：客户端消费不过来 → 丢弃本条（保主链路），累计计数可观测
                 self._dropped_events += 1
                 overflowed.add(client)
 
@@ -480,12 +460,11 @@ class DashboardServer:
                     "timestamp": time.time(),
                     "data": status,
                 })
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
                 logger.warning(f"⚠️ [Dashboard] 推送异常: {exc}")
 
-            await asyncio.sleep(0.5)  # 500ms 推送间隔，延迟 < 1s
+            await asyncio.sleep(0.5)
 
-    # --- 数据读取 ---
 
     async def _connect_redis(self):
         """连接 Redis。
@@ -515,7 +494,7 @@ class DashboardServer:
                 single_connection_client=True,
             )
             await asyncio.wait_for(self._redis.ping(), timeout=socket_timeout)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
             self._redis = None
             self._redis_backoff_until = now + self._redis_backoff_seconds
             return None
@@ -541,7 +520,7 @@ class DashboardServer:
                 "completed_tasks": result_queue_len,
                 "timestamp": time.time(),
             }
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
             return {"error": str(exc)}
 
     @staticmethod
@@ -583,7 +562,7 @@ class DashboardServer:
             out["hint"] = ("覆盖账本不可读（coverage.json 不存在）：无法判断本次"
                            "实际执行了哪些引擎，不能当作干净结论")
             return out
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt the main process
             out["hint"] = (f"覆盖账本不可读（coverage.json 解析失败：{exc}）："
                            "不能当作干净结论")
             return out
@@ -640,14 +619,11 @@ class DashboardServer:
             try:
                 with open(path, "r", encoding="utf-8") as f:
                     return json.load(f)
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 logger.warning(f"⚠️ [Dashboard] 报告解析失败 {path.name}: {exc}")
                 return None
-        # 2026-10-05：活目录里没有 → 再查归档 zip。
-        # `compact_runtime_artifacts` 每次扫描启动会把冷 `report_*` **全量**收进
-        # `reports_archive*.zip`（活文件窗口默认 1h）⇒ 此后活目录为空，
-        # 面板点进任何历史扫描都会"报告不存在"。这里按 scan_id 子串精确匹配条目，
-        # 取不到仍旧返回 None（**不改变原来的失败语义**，只是扩大查找面）。
+        # When clicking any historical scan on the panel, it will report "not found". Here, match entries by scan_id substring precisely.
+        # If still unable to retrieve, return None (**Does not change the original failure semantics**, just expands the search scope).
         from vulnclaw.core.utils import (list_archived_report_names,
                                          read_archived_report_text)
         for name in sorted(list_archived_report_names(reports_dir), reverse=True):
@@ -674,7 +650,7 @@ class DashboardServer:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(report, f, indent=2, ensure_ascii=False, default=str)
             return path
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.warning(f"⚠️ [Dashboard] 报告保存失败: {exc}")
             return None
 
@@ -693,7 +669,7 @@ class DashboardServer:
             webhook_dir.mkdir(parents=True, exist_ok=True)
             with open(webhook_dir / "feed.jsonl", "a", encoding="utf-8") as f:
                 f.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             logger.warning(f"⚠️ [Dashboard] webhook feed 写入失败: {exc}")
 
     async def _get_scans(self) -> List[Dict]:
@@ -707,8 +683,6 @@ class DashboardServer:
         files += list(reports_dir.glob("web_*.json"))
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
 
-        # task-22（2026-10-13）：四态判定只算一次 —— coverage.json 是目录级
-        # 共享账本，对列表里所有报告是同一份（归属缺陷见 _coverage_outlook 注释）。
         outlook = self._coverage_outlook(reports_dir)
         live_names = set()
         for path in files[:100]:
@@ -731,11 +705,7 @@ class DashboardServer:
                 "report_file": path.name,
             })
 
-        # 2026-10-05：归档里的历史报告也要列出来（标 `archived=True`）。
-        # `compact_runtime_artifacts` 每次扫描启动会把冷 `report_*` **全量**收进
-        # `reports_archive*.zip` ⇒ 活目录清空后面板会显示"一份扫描都没有"，
-        # 用户视角等同于"报告全丢了"。扫描 id 用**条目名去 .json**，
-        # 与 `_load_report()` 的归档分支按子串匹配一致，点进去能正常打开。
+        # 2026-10-05: Historical reports in the archive should also be listed (marked `archived=True`).
         from vulnclaw.core.utils import (list_archived_report_names,
                                          read_archived_report_text)
         added = 0
@@ -775,7 +745,7 @@ class DashboardServer:
         if report is None:
             return {"scan_id": scan_id, "status": "not_found",
                     "error": "报告不存在，扫描可能尚未完成"}
-        # task-22：详情端点同样走四态判定（不再硬编码 completed）。
+        # task-22: The detail endpoint also uses the four-state judgment (no longer hardcoded completed).
         outlook = self._coverage_outlook(self._reports_dir())
         return {
             "scan_id": scan_id,
@@ -859,7 +829,7 @@ class DashboardServer:
         scan_id = f"web_{int(time.time())}"
 
         async def _run():
-            from vulnclaw.ai.v100 import run_v100_scan
+            from vulnclaw.ai.orchestration import run_v100_scan
             from vulnclaw.core.utils import get_shared_session, close_shared_session
             session = await get_shared_session(target=target)
             try:
@@ -869,7 +839,7 @@ class DashboardServer:
                     max_tasks=max_tasks,
                     initial_qps=initial_qps,
                 )
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
                 logger.error(f"❌ [Dashboard] 扫描失败 {scan_id} ({target}): {exc}")
                 return
             finally:
@@ -878,7 +848,7 @@ class DashboardServer:
                 saved = self._save_report(report, target, scan_id)
                 logger.info(f"📄 [Dashboard] 扫描完成: {scan_id} → {saved or '报告保存失败'}")
 
-        # 2026-10-04：必须持强引用 —— 异常才有人 retrieve、扫描才可被 cancel（见 __init__ 注释）
+        # 2026-10-04: Strong reference must be held —— exception must be retrieved by someone, scan must be cancelable (see __init__ comments)
         _scan_task = asyncio.create_task(_run())
         self._scan_tasks.add(_scan_task)
         _scan_task.add_done_callback(self._scan_tasks.discard)
@@ -909,7 +879,7 @@ class DashboardServer:
                     "tasks_completed": info.get("tasks_completed", "0"),
                 })
             return workers
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
             return []
 
     async def start(self) -> None:
@@ -918,7 +888,6 @@ class DashboardServer:
 
         app = self.create_app()
 
-        # 启动推送循环
         self._broadcast_task = asyncio.create_task(self._broadcast_loop())
 
         logger.info(f"📊 [Dashboard] 启动: http://{self.host}:{self.port}")

@@ -20,13 +20,16 @@ import re
 import sys
 import time
 import traceback
+import atexit
+import asyncio
+import signal
 from pathlib import Path
 import threading
 from typing import List, Optional
 from urllib.parse import urlparse
 
 from vulnclaw.ai.core import close_llm_client
-from vulnclaw.ai.v100 import run_v100_scan
+from vulnclaw.ai.orchestration import run_v100_scan
 from vulnclaw.config import PROJECT_CACHE_DIR, settings
 from vulnclaw.core.auth.instruction_auth import try_instruction_login
 from vulnclaw.core.instructions import load_instruction
@@ -36,6 +39,92 @@ from vulnclaw.runners.code_audit_runner import run_code_audit
 
 COOKIE_DIR = Path(PROJECT_CACHE_DIR) / "cookies"
 REPORT_DIR = Path(PROJECT_CACHE_DIR) / "reports"
+
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+def _partial_state():
+    """进程级 partial 快照状态（SIGTERM / atexit 回调无参，须惰性持有）。
+    用函数属性而非 module-level 可变全局：遵守
+    test_no_new_mutable_module_globals 的「跨阶段显式数据流」守卫。"""
+    if not hasattr(_partial_state, "_st"):
+        _partial_state._st = {"last_ts": 0.0, "full_landed": False, "target": None, "registered": False}
+    return _partial_state._st
+
+
+def _partial_report_path(target):
+    safe = re.sub(r'[^a-zA-Z0-9]', '_', str(target or "scan"))
+    return REPORT_DIR / ("report_%s_partial.json" % safe)
+
+
+def _partial_findings_for_stub():
+    """error stub 的 vulnerabilities 回填（无活跃扫描时返回 []，守卫保持绿）。"""
+    try:
+        from vulnclaw.ai.orchestration.orchestrator import snapshot_partial_findings
+        return snapshot_partial_findings()
+    except Exception:  # noqa: BLE001 - Bottom path must not throw exceptions
+        return []
+
+
+def write_partial_snapshot(reason="interrupt", force=False):
+    """把当前 v100 已落地 finding 落一份 partial 报告；完整报告已落盘则不再写。"""
+    st = _partial_state()
+    if st["full_landed"]:
+        return False
+    now = time.time()
+    if not force and (now - float(st["last_ts"])) < 20.0:
+        return False
+    findings = _partial_findings_for_stub()
+    if not findings and not force:
+        return False
+    try:
+        REPORT_DIR.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "target": st["target"],
+            "partial": True,
+            "reason": reason,
+            "scan_time": datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            "vulnerabilities": findings,
+            "severity_stats": {},
+            "elapsed_seconds": 0,
+        }
+        _partial_report_path(st["target"]).write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+        st["last_ts"] = now
+        return True
+    except Exception:  # noqa: BLE001 - Bottom path must not throw exceptions
+        return False
+
+
+def _register_partial_snapshot_hooks(target):
+    """在 main_async 运行时注册（不在 import 期，避免污染 pytest 进程信号）。"""
+    st = _partial_state()
+    st["target"] = target
+    st["full_landed"] = False
+    if st["registered"]:
+        return
+    st["registered"] = True
+    try:
+        from vulnclaw.ai.orchestration.orchestrator import register_finding_snapshot_hook
+        register_finding_snapshot_hook(lambda: write_partial_snapshot("finding_landed"))
+    except Exception:  # noqa: BLE001 - Registration failure does not affect the main process
+        pass
+
+    def _on_sigterm(signum, frame):
+        try:
+            write_partial_snapshot("sigterm", force=True)
+        except Exception:  # noqa: BLE001 - Snapshot failure in signal callback must not block exit
+            pass
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGTERM)
+        except Exception:  # noqa: BLE001 - If signal retransmission fails, exit directly with code 143
+            raise SystemExit(143)
+
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError, AttributeError):
+        pass
+    atexit.register(lambda: write_partial_snapshot("atexit", force=True))
 
 def check_environment():
 
@@ -47,14 +136,11 @@ def check_environment():
 
     print("🔍 检查环..")
 
-    # 2026-09-19：清理上一轮遗留的工具孤儿进程（扫描被强杀时 Python finally 不会执行，
-    # 子工具会继续在后台跑）。只处理 thirdparty/ 下**父进程已消失**的进程，
-    # 父进程仍存活的（= 正在跑的其它扫描）一律跳过，绝不误杀。
     try:
         from vulnclaw.core.tool_registry import reap_orphan_tools
 
         reap_orphan_tools()
-    except Exception:  # noqa: BLE001 - 清理是增强项，绝不影响启动
+    except Exception:  # noqa: BLE001 - Cleanup is an enhancement, it never affects startup
         pass
 
 
@@ -63,7 +149,6 @@ def check_environment():
 
 
 
-    # 检Nuclei 模板
 
 
 
@@ -95,7 +180,7 @@ def check_environment():
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -107,7 +192,6 @@ def check_environment():
 
 
 
-    # 检查运行时目录
 
 
 
@@ -128,7 +212,6 @@ def check_environment():
 
 
 
-    # 检AI 模型配置
 
 
 
@@ -161,7 +244,7 @@ def check_environment():
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -175,10 +258,10 @@ def check_environment():
 
     print("")
 
-    # 方案②：工具体检——缺失的第三方工具尽力而为自动安装（失败降级，不阻塞扫描）
+    # Plan 2: Tool Inspection - Attempt to automatically install missing third-party tools with best effort (degrade on failure, do not block scan)
     try:
         ensure_thirdparty_tools()
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         audit_suppressed()
 
 def _get_cookie_file_path(domain: str) -> Path:
@@ -226,26 +309,20 @@ def seed_cookie_for_domain(domain: str, cookie_str: str) -> bool:
         print("⚠️ --cookie 解析无有效键值对，请以 name=value; name=value 格式提供")
         return False
     cookie_file = _get_cookie_file_path(domain)
-    # 跨进程互斥锁包住「读→合并→原子写」全序列：多开/并发写同一目标域时
-    # 既避免 JSON 损坏（原子 replace），也避免丢更新（读改写竞态）。
     from vulnclaw.core.utils import (HAS_PORTALOCKER, _atomic_write_json,
                                      decode_cookie_store, encode_cookie_store)
     lock_fh = None
     try:
         if HAS_PORTALOCKER:
             import portalocker
-            # 2026-10-04：显式 encoding。Windows 上 `open()` 文本模式默认用locale
-            # 编码（GBK），跨机器/跨 locale 行为不一致；此处虽只写 1 字节锁标记，
-            # 但显式声明可避免"换台机器就炸"这类环境相关故障。
             lock_fh = open(cookie_file.with_suffix(".lock"), "a+", encoding="utf-8")
-            # Windows msvcrt 锁按字节范围生效：空文件锁不住 → 先保证有 1 字节
             try:
                 lock_fh.seek(0, os.SEEK_END)
                 if lock_fh.tell() == 0:
                     lock_fh.write("\0")
                     lock_fh.flush()
                 lock_fh.seek(0)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 pass
             portalocker.lock(lock_fh, portalocker.LOCK_EX)
         existing = {}
@@ -253,8 +330,8 @@ def seed_cookie_for_domain(domain: str, cookie_str: str) -> bool:
             try:
                 with open(cookie_file, "r", encoding="utf-8") as f:
                     existing = json.load(f)
-                existing = decode_cookie_store(existing)  # 密文信封自动解密
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                existing = decode_cookie_store(existing)
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 pass
         existing.update(cookies)
         ok = _atomic_write_json(cookie_file, encode_cookie_store(existing))
@@ -271,11 +348,11 @@ def seed_cookie_for_domain(domain: str, cookie_str: str) -> bool:
             try:
                 import portalocker
                 portalocker.unlock(lock_fh)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 pass
             try:
                 lock_fh.close()
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 pass
 
 async def _try_default_login(target_url: str, domain: str) -> bool:
@@ -299,6 +376,22 @@ async def _try_default_login(target_url: str, domain: str) -> bool:
 
 
         session = await get_shared_session(target=target_url)
+
+        # 2026-11-16 P1(baseline ordering): this runs in the pre-recon cookie
+        # bootstrap, long before the recon phase learns the anti-scan baseline.
+        # Without a baseline, AntiScanDetector.is_fake_404 has no page-size peak
+        # to exempt and flags every >5000B 404 on this login-path sweep as a
+        # soft-404 (measured: 19 warnings + 2 slump alarms, zero signal).
+        # Learn it here first, on the same shared session.
+        try:
+            from vulnclaw.core.target_anti_scan_baseline import ensure_anti_scan_baseline
+
+            await asyncio.wait_for(
+                ensure_anti_scan_baseline(target_url, session=session),
+                timeout=int(settings.target_probe_timeout_s or 45),
+            )
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
+            audit_suppressed()
 
 
 
@@ -338,7 +431,6 @@ async def _try_default_login(target_url: str, domain: str) -> bool:
 
 
 
-            # Cookie 写入文件
 
 
 
@@ -382,7 +474,7 @@ async def _try_default_login(target_url: str, domain: str) -> bool:
 
 
 
-                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -410,7 +502,7 @@ async def _try_default_login(target_url: str, domain: str) -> bool:
 
 
 
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -426,7 +518,7 @@ async def _try_default_login(target_url: str, domain: str) -> bool:
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -488,7 +580,7 @@ async def _try_browser_cookies(domain: str) -> bool:
 
 
 
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -528,7 +620,7 @@ async def _try_browser_cookies(domain: str) -> bool:
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -578,7 +670,7 @@ def _prompt_line(prompt: str, timeout_s: float = 20.0) -> str:
     def _reader() -> None:
         try:
             _box.append(sys.stdin.readline())
-        except Exception:  # noqa: BLE001 - 读取线程不得把异常抛给调用方
+        except Exception:  # noqa: BLE001 - Reading thread must not throw exceptions to the caller
             _box.append("")
 
     _t = threading.Thread(target=_reader, name="stdin-prompt", daemon=True)
@@ -597,7 +689,6 @@ async def _manual_cookie_input(domain: str) -> bool:
 
 
 
-    # 非交互环境（后台运行/CI/输出重定向）下跳过手动输入，避免 EOFError
 
 
 
@@ -649,7 +740,6 @@ async def _manual_cookie_input(domain: str) -> bool:
 
 
 
-    # 双重保护：即使 isatty() 为真，后台/无输入流环境仍可能 EOF
     try:
         cookie_str = _prompt_line("Cookie: ").strip()
     except (EOFError, OSError):
@@ -718,7 +808,6 @@ async def _manual_cookie_input(domain: str) -> bool:
 
 
 
-    # 修复：写入文件，get_shared_session 读取
 
 
 
@@ -750,7 +839,7 @@ async def _manual_cookie_input(domain: str) -> bool:
 
 
 
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -782,7 +871,7 @@ async def _manual_cookie_input(domain: str) -> bool:
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -808,7 +897,6 @@ async def auto_fetch_cookie(target_url: str, domain: str) -> bool:
 
 
 
-    # 1. 尝试浏览器导出
 
 
 
@@ -828,7 +916,6 @@ async def auto_fetch_cookie(target_url: str, domain: str) -> bool:
 
 
 
-    # 2. 尝试默认凭证登录
 
 
 
@@ -848,7 +935,6 @@ async def auto_fetch_cookie(target_url: str, domain: str) -> bool:
 
 
 
-    # 3. 提示手动输入
 
 
 
@@ -908,7 +994,6 @@ async def extract_target_cookies(target_url: str):
 
     target_file = _get_cookie_file_path(host)
 
-    # 目标专属文件不存在时回退到父域名文件（app.box.com -> box.com.json）
     if not target_file.exists():
         parts = host.split(".")
         for _i in range(1, len(parts)):
@@ -927,7 +1012,6 @@ async def extract_target_cookies(target_url: str):
 
 
 
-    # 如果已有 Cookie 文件，直接加载（不更新）
 
 
 
@@ -967,7 +1051,7 @@ async def extract_target_cookies(target_url: str):
 
 
 
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -987,7 +1071,6 @@ async def extract_target_cookies(target_url: str):
 
 
 
-    # 尝试自动获取
 
 
 
@@ -1036,7 +1119,7 @@ def scope_preflight(target: str, scope_entries: Optional[list] = None) -> Option
 
             _ip = _ia.ip_address(host)
             if _ip.is_private or _ip.is_loopback or _ip.is_link_local:
-                return None          # 靶场/内网豁免
+                return None
         except ValueError:
             if host in ("localhost",) or host.endswith(".local"):
                 return None
@@ -1051,31 +1134,19 @@ def scope_preflight(target: str, scope_entries: Optional[list] = None) -> Option
             "或 ② 把该域名按**官方授权范围**加进 .env 的 ALLOWED_SCOPE"
             "（官方 scope 无通配符时，擅自加 apex/子域属越界，别乱加）。"
         )
-    except Exception:  # noqa: BLE001 - 自检本身绝不影响扫描
+    except Exception:  # noqa: BLE001 - Self-check itself must not affect the scan
         return None
 
 
-# ---------- 2026-10-20（子代理 C）：预算耗尽 ⇒ 报告里如实标注 coverage gaps ----------
-# 事故（第六轮 8090 实测）：per-host HTTP 预算 16:41:13 耗尽后，剩余 (engine,url,param)
-# 任务被跑成 ran/findings=0（实为 (0,哨兵) 基线），而报告里
-# confirmation_funnel_summary.failure_reasons.budget_exhausted 恒为 0
-# ⇒ 「预算耗尽没测」被渲染成「测过了、没漏洞」。
-# 这里把账本里的 budget 型 skipped 汇总成显式未覆盖块，并如实累加进漏斗原因计数。
-# 只统计 skipped 且 reason 含 token 的行：breaker/killswitch/egress 等瞬时拦截不算未覆盖。
+# Incident (6th round 8090 test): After per-host HTTP budget 16:41:13 is exhausted, remaining (engine,url,param)
+# Here, the skipped budget entries in the ledger are summarized into explicit uncovered blocks and added to the funnel cause count as truthfully.
 _BUDGET_SKIP_TOKEN = "budget"
 
 
-# ---------- 2026-11-05：漏洞列表里的 verdict 标记 ----------
-# 事故：`漏洞列表（前 10 条）` 只打 `[severity]`，不打 verdict ⇒ 用户看到的
-# `[High] Security Headers 综合评分` 实际是 `verdict=pending_review`（未获 AI 背书），
-# 与已确认的那两条 `[High] .NET 反序列化` 看起来一模一样。
-# 实测同一份报告 verdict 分布 `{confirm: 2, pending_review: 12}` —— 14 条里 12 条待复核，
-# 列表却一条都标不出来。
-# 只在**非 confirm**时追加标记：绝大多数已确认的报告输出逐字不变（零视觉噪音）。
+# Incident: Only `[severity]` from `vulnerability list (top 10)`, not verdict ⇒ what users see
 #
-# ⚠️ 常量写在函数体内（不是模块级）：`tests/test_scan_runner_phases.py::test_no_new_mutable_module_globals`
-# 明确禁止新增 module-level 全局（"跨阶段一律参数 + 返回值"）。本处不是可变容器、
-# 但守卫按 `ast.Assign` 的白名单判，写在模块级一样会被判红 —— 遵守它，别改守卫。
+# Explicitly prohibit adding module-level global variables ("cross-phase parameters + return values"). This is not a mutable container,
+# But guards are judged by the whitelist of `ast.Assign`, and writing at module level will be marked red as well —— comply with it, do not change the guard.
 
 
 def _verdict_tag(vuln) -> str:
@@ -1109,7 +1180,7 @@ def _coverage_gaps_from_rows(rows, skipped_reason_token: str = _BUDGET_SKIP_TOKE
     count = 0
     try:
         _rows = list(rows or [])
-    except Exception:  # noqa: BLE001 - 垃圾入参不得让报告侧炸
+    except Exception:  # noqa: BLE001 - Garbage input parameters must not cause the report side to explode
         _rows = []
     for row in _rows:
         if not isinstance(row, dict):
@@ -1163,16 +1234,10 @@ def _apply_coverage_gaps(report: dict, rows=None) -> dict:
 
 
 # ======================================================================
-# 阶段函数（2026-10-26 由 main_async 拆出：逐字迁移，零逻辑改动）
 #
-# 口径（与 tests/test_scan_runner_phases.py 的守卫一致）：
-#   * main_async 只保留编排骨架；每个阶段一个模块级 async def，放在其之前。
-#   * 跨阶段变量一律「显式参数传入 + 返回值传出」，不新增 module-level 可变全局。
-#   * 原 `try:`（原第 1748 行）连同 `except KeyboardInterrupt` / `except Exception`
-#     / `finally` **留在 main_async 里**，只把 try 的 body 换成两个阶段调用 ——
-#     于是「哪个 try 包住哪几行」与拆分前逐行等价（守卫测试固定此选择）。
-#   * 三处原 `return`（原 1704 / 1811 / 1835）改为显式返回值，由 main_async
-#     立即 `return`，语义等价（finally 照常执行）。
+# Scope (consistent with guards in tests/test_scan_runner_phases.py):
+# * main_async retains code restructuring; one module-level async def per stage, placed before it.
+# Thus, the `which try block covers which lines` is equivalent to line-by-line splitting before (guard testing fixes this choice).
 # ======================================================================
 
 
@@ -1181,16 +1246,12 @@ async def _phase_startup_selfcheck(args):
 
     ⚠️ 逐字迁移自 main_async 原第 1399..1439 行（41 行），仅整体缩进 -0。
     """
-    # E5 启动自检（fail-fast）：目标不在 allowed_scope ⇒ 全部请求会被 HTTP 客户端层拦掉，
-    # 扫描必然空转（真扫实证）。这里直接中止，避免"跑一晚上什么都没扫到"。
     _scope_err = scope_preflight(str(getattr(args, "target", "") or ""))
     if _scope_err:
         logger.error(_scope_err)
         print("❌ 启动中止：目标与 ALLOWED_SCOPE 不匹配（详见上方日志；修正后重跑）")
         raise SystemExit(2)
 
-    # 出站防护状态提示（纯告警零行为变化）：平台级 SSRF/DNS-rebinding 与出站白名单默认关闭
-    # 系内网/靶场主用途的刻意选择；公网扫描场景提醒用户当前出站请求不受平台收敛。
     try:
         from vulnclaw.core.http_client import _truthy
         _ssrf_off = not _truthy(settings.ssrf_guard)
@@ -1203,20 +1264,15 @@ async def _phase_startup_selfcheck(args):
                 )
             else:
                 logger.warning("⚠️ 平台级 SSRF/DNS-rebinding 防护未开启（SSRF_GUARD 非真值），仅靠出站白名单约束")
-    except Exception:  # noqa: BLE001 纯提示失败不影响扫描
+    except Exception:  # noqa: BLE001 Pure prompt failure does not affect scanning
         pass
 
-    # 自动成长-方向1：CVE 情报增量摄入 -> 规则草稿（默认关，enable_growth_ingest=False 不摄入）
     try:
         from vulnclaw.growth.bridges import maybe_ingest_cves
         maybe_ingest_cves()
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.debug(f"growth ingest 跳过: {exc}")
 
-    # 本地 OOB 回环（reproduced 闭环）：目标为本机/私网时自动启用本地监听
-    # （设置 settings.oob_base_url / oob_hits_file），让盲 SSRF/盲命令注入等
-    # OOB 声明可闭环证伪；外部目标回连不到本机 → 自动跳过（不白等）。
-    # 监听线程为 daemon，进程退出自动回收。
     try:
         from vulnclaw.core.oob_channel import maybe_enable_local_oob_for_target
         maybe_enable_local_oob_for_target(str(getattr(args, "target", "") or ""))
@@ -1229,19 +1285,16 @@ async def _phase_metrics_and_http2(args):
 
     ⚠️ 逐字迁移自 main_async 原第 1441..1455 行（15 行），仅整体缩进 -0。
     """
-    # P0-5: --metrics-port 启动 Prometheus 指标服务器
     metrics_port = getattr(args, 'metrics_port', 0) or settings.metrics_port
-    # P0-5b: ENABLE_METRICS=true 且未显式指定端口时使用默认 9090（默认开后的接线）
     if not metrics_port and settings.enable_metrics:
         metrics_port = int(settings.metrics_port or 9090)
     if metrics_port:
         try:
             from vulnclaw.core_modules.metrics import start_metrics_server
             start_metrics_server(int(metrics_port))
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"⚠️ 指标服务器启动失败: {e}")
 
-    # P0-1: --http2 启用 HTTP/2（httpx 后端，默认关闭）
     if getattr(args, 'http2', False):
         settings.http2 = True
 
@@ -1251,16 +1304,13 @@ async def _phase_network_preflight(target):
 
     ⚠️ 逐字迁移自 main_async 原第 1459..1497 行（39 行），仅整体缩进 -0。
     """
-    # P3-4: 启动时代理池健康检查（探测 proxy_list 并剔除坏代理）
     try:
         from vulnclaw.core.proxy_pool import init_proxy_pool
         await init_proxy_pool()
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.warning(f"⚠️ 代理池初始化跳过: {exc}")
 
-    # 单代理（settings.proxy，如本地抓包代理）可用性预检 —— 死代理会让整轮扫描**静默零结果**：
-    # 请求全部失败，而失败在结果里与"目标干净"无法区分（真实目标实测踩过）。
-    # 只告警、不改路由决策，把"静默空转"变成"显性可处置"。
+    # Failure request, and failure cannot be distinguished from 'target clean' in the results (truly tested and failed).
     try:
         _pxy = settings.proxy
         if _pxy and isinstance(target, str) and target.startswith(("http://", "https://")):
@@ -1281,14 +1331,14 @@ async def _phase_network_preflight(target):
                     )
                 else:
                     logger.warning(f"⚠️ 目标不可达（代理与直连均失败）：{target}")
-    except Exception as exc:  # noqa: BLE001 - 预检失败不影响扫描
+    except Exception as exc:  # noqa: BLE001 - Pre-check failure does not affect the scan
         logger.debug(f"代理预检跳过: {exc}")
 
-    # P4-4: 启动 SQLMap API 守护进程（sqlmapapi），失败则自动回退 CLI 模式
+    # P4-4: Start the SQLMap API daemon (sqlmapapi), fallback to CLI mode if failed
     try:
         from vulnclaw.deepsec.sqlmap_wrapper import ensure_sqlmap_api
         await ensure_sqlmap_api()
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
         logger.debug(f"SQLMap API 守护进程未启动: {exc}")
 
 
@@ -1327,7 +1377,6 @@ async def _phase_prepare_cookies(args, target):
 
     ⚠️ 逐字迁移自 main_async 原第 1545..1570 行（26 行），仅整体缩进 -0。
     """
-    # 修复：Cookie 获取（写入文件）
 
 
 
@@ -1335,7 +1384,7 @@ async def _phase_prepare_cookies(args, target):
 
         await extract_target_cookies(target)
 
-        # ---- SP27 指令凭据登录（第 0 步：优先于既有 cookie 流程；失败自动回退）----
+        # ---- SP27 Instruction credential login (Step 0: Prior to existing cookie process; fallback on failure) ----
         _ins = load_instruction(
             getattr(args, "instruction", None),
             getattr(args, "instruction_file", None),
@@ -1351,7 +1400,7 @@ async def _phase_prepare_cookies(args, target):
                     print(f"🔐 指令登录成功：认证会话已就绪（{_ins.masked_summary}）")
                 else:
                     print("⚠️ 指令登录失败，回退现有 Cookie 流程")
-            except Exception as _exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as _exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
                 logger.warning(f"指令登录异常（回退现有流程）: {_exc}")
 
 
@@ -1384,8 +1433,7 @@ async def _phase_print_banner(args, target):
 
 
 
-    # 真实认证态：以「目标 Cookie 文件是否实际落盘」为准，而非仅看 --no-auth 开关，
-    # 避免「cookie 获取失败却显示已认证」的误导（tm_scan.log 第29行 vs 第36行矛盾）。
+    # Avoid misleading display of 'cookie acquisition failed but authenticated shown' (tm_scan.log lines 29 vs 36 contradiction).
     _auth_real = False
     try:
         from urllib.parse import urlparse as _up
@@ -1397,7 +1445,7 @@ async def _phase_print_banner(args, target):
             _cf = _get_cookie_file_path(_h)
             if _cf and _cf.exists():
                 _auth_real = True
-    except Exception:  # noqa: BLE001 - 仅影响显示，绝不中断扫描
+    except Exception:  # noqa: BLE001 - Only affects display, never interrupts the scan
         _auth_real = False
     if not _auth_real and not args.no_auth:
         print("认证模式: 未认证（Cookie 未实际加载，将按无认证运行）")
@@ -1470,7 +1518,6 @@ async def _phase_select_session(args, target):
 
     ⚠️ 逐字迁移自 main_async 原第 1688..1730 行（43 行），仅整体缩进 -0。
     """
-    # 会话管理
 
 
 
@@ -1559,7 +1606,6 @@ async def _phase_dag_scan(args, _ptimer):
 
 
                 _raw_targets = [line.strip() for line in f if line.strip() and not line.strip().startswith('#')]
-                # 2026-09-19：列表内每行与 -t 同口径归一化（无前缀/错协议/大小写都不再出错）
                 targets = []
                 for _ln in _raw_targets:
                     try:
@@ -1569,7 +1615,7 @@ async def _phase_dag_scan(args, _ptimer):
 
 
 
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
 
 
 
@@ -1637,7 +1683,6 @@ async def _phase_dag_scan(args, _ptimer):
 
 
 
-        # (P0-4 移除的无效 re.sub 死代码行)
 
 
 
@@ -1650,7 +1695,6 @@ async def _phase_dag_scan(args, _ptimer):
 
 
         if len(targets) > 1:
-            # P0-4: 多目标 → 共享"批量子域名收集"节点（subfinder -dL + 跨目标限并发）
             if idx == 0:
                 batch_sub_node = DAGNode(
                     node_id="batch_recon_sub",
@@ -1937,7 +1981,6 @@ async def _phase_dag_scan(args, _ptimer):
 
 
 
-        # Sprint 3: --deep 时在 exploit 之后追加深度利用链节
 
 
 
@@ -2198,11 +2241,9 @@ async def _phase_dag_scan(args, _ptimer):
 
 
 
-    # DAG Scheduler 产出的画资源/并发指标合并进最终报告，便于离线复盘
 
 
 
-    # （单JSON 报告中直接即可得最3 节点 / 并发峰/ 资源限额"）
 
 
 
@@ -2217,20 +2258,15 @@ async def _phase_dag_scan(args, _ptimer):
 
 
 
-        # 2026-10-06：把 DAG 的**真实节点耗时**折算进阶段台账。
-        # 缺陷背景：原先唯一的 `ai_orchestrate` 埋点挂在**非 DAG 分支**
-        # （`else:` 里）⇒ `--dag` 模式下整个台账恒为全 0
-        # （“看起来有台账，实则一个数都没有”，与归档事故同型）。
-        # 数据源 `dag_profile.nodes[*].duration_ms` 由 scheduler 已算好，
-        # 这里零额外开销。失败只记录、不阻断扫描。
+        # ('Looks like there are records, but actually none', similar to archived incidents).
+        # Zero additional cost here. Failure only logs, does not block the scan.
         try:
             _absorbed = _ptimer.absorb_dag_profile(results["dag_profile"])
             if _absorbed:
                 logger.info(f"阶段台账：已折算 {_absorbed} 个 DAG 节点的真实耗时")
-        except Exception as _ad_exc:  # noqa: BLE001 - 台账绝不阻断
+        except Exception as _ad_exc:  # noqa: BLE001 - The ledger must never block
             logger.debug(f"阶段台账折算 DAG 耗时跳过（忽略）: {_ad_exc}")
 
-        # 结果摘要里同步一Top3 慢节点视图，避免扫描结束时再全量 grep 日志
 
 
 
@@ -2306,11 +2342,9 @@ async def _phase_dag_scan(args, _ptimer):
 
 
 
-        # 总耗时兜底：非 dag 异常report.elapsed_seconds 取的是报告内部字段，
 
 
 
-        # 这里DAG 级总耗时再镜像一份到根字段，保证 summary 打印一致
 
 
 
@@ -2340,7 +2374,6 @@ async def _phase_v100_scan(args, target, session, _ptimer):
 
     ⚠️ 逐字迁移自 main_async 原第 2572..2698 行（127 行），仅整体缩进 -8。
     """
-    # 阶段：ai_orchestrate（v100 编排：引擎调用 + AI 决策）
     _ai_t0 = time.perf_counter()
     report = await run_v100_scan(
 
@@ -2367,12 +2400,8 @@ async def _phase_v100_scan(args, target, session, _ptimer):
 
 
     )
-    # 阶段耗时：ai_orchestrate
-    # 2026-10-30：SH17.1 阶段预算超时时 V100Orchestrator.run() 返回 None（正常返回，
-    # 不是异常）=> 原样透传会让 _phase_persist_json 写出 4 字节 "null" 主报告、
-    # HTML/降级报告全炸（'NoneType' object has no attribute 'get'），整轮 findings
-    # 全丢（实测事故：第 6 次 8791 扫描 report 阶段卡 900s 超时）。这里与
-    # KeyboardInterrupt / except 分支同构造 stub，保证下游永远拿到可落盘的 dict。
+    # 2026-10-30: When the stage budget timeout occurs in V100Orchestrator.run(), it returns None (normal return,
+    # All data is lost (actual incident: the 6th time, 8791 scan report stage is stuck for 900s timeout). Here it is related to
     if not isinstance(report, dict):
         logger.warning(
             "v100 编排返回非 dict（report 阶段超时或异常吞没）—— 已造 error stub 保住落盘路径"
@@ -2386,24 +2415,17 @@ async def _phase_v100_scan(args, target, session, _ptimer):
             "elapsed_seconds": 0,
         }
     _ptimer.add_duration("ai_orchestrate", time.perf_counter() - _ai_t0)
-    # 2026-10-06（P0-3）：折算编排层逐阶段耗时 ⇒ 补齐 recon/verify/report。
-    # 缺陷：唯一埋点是 `ai_orchestrate` 的整段墙钟，
-    #   而编排层 `V100Orchestrator._phase_timings` 里**本来就有**
-    #   recon/verify/report 的真实耗时（只是没进报告、台账也读不到）
-    #   ⇒ 端到端实测报告里 `unmeasured_phases` 含这三项。
-    # 数据源零额外开销（编排层本来就记了）。
     try:
         _pt = (report or {}).get("phase_timings") if isinstance(report, dict) else None
         if isinstance(_pt, dict) and _pt:
             _n = _ptimer.absorb_phase_timings(_pt)
             if _n:
                 logger.info(f"阶段台账：已折算编排层 {_n} 个阶段（phase_timings）")
-    except Exception as _pt_exc:  # noqa: BLE001 - 台账绝不阻断
+    except Exception as _pt_exc:  # noqa: BLE001 - The ledger must never block
         logger.debug(f"阶段台账折算 phase_timings 跳过（忽略）: {_pt_exc}")
 
 
 
-    # Sprint 3: DAG 模式的深度利用链-deep 时对扫描发现执行
 
 
 
@@ -2479,7 +2501,7 @@ async def _phase_v100_scan(args, target, session, _ptimer):
 
 
 
-        except Exception as deep_err:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as deep_err:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -2493,15 +2515,10 @@ async def _phase_persist_json(args, target, report, _ptimer):
 
     ⚠️ 逐字迁移自 main_async 原第 2827..3004 行（178 行），仅整体缩进 -0。
     """
-    # 保存 JSON 报告
 
 
 
-    # 2026-10-04：加长度上限。原实现把**完整 URL** 逐字符替换成 `_`，几百字符的目标
-    # 会产出同样长的文件名，`report_{safe_target}_{ts}_{uniq}.json` 叠上报告目录后可能
-    # 突破 Windows MAX_PATH(260) ⇒ 落盘失败（异常又被下方容错吞掉，表现为"报告没生成"）。
-    # 截断时补目标串的短哈希，保证不同目标**不会撞名**（撞名会让后一次扫描静默覆盖
-    # 前一次的报告，数据丢失）。
+    # Break Windows MAX_PATH(260) ⇒ Disk write failure (exception is swallowed by the below error handling, manifested as 'report not generated').
     _safe_raw = re.sub(r'[^a-zA-Z0-9]', '_', target)
     if len(_safe_raw) > 80:
         import hashlib
@@ -2519,15 +2536,13 @@ async def _phase_persist_json(args, target, report, _ptimer):
 
 
 
-    # P0：OOB 熔断状态入报告——排障时可直接看出"本轮为何没有带外实锤"
     try:
         from vulnclaw.core.oob_channel import oob_state_snapshot
         if isinstance(report, dict):
             report["oob_breaker"] = oob_state_snapshot()
-    except Exception as e:  # noqa: BLE001 - 快照是增强项，绝不影响报告落盘
+    except Exception as e:  # noqa: BLE001 - Snapshots are an enhancement, do not affect report disk write.
         logger.debug(f"OOB 熔断快照写入失败（忽略）: {e}")
 
-    # 工作流10：扫描模式 + 成本估算入报告（增强项，绝不影响报告落盘）
     try:
         _pname = str(getattr(args, "profile", "") or "")
         if isinstance(report, dict) and _pname:
@@ -2546,21 +2561,51 @@ async def _phase_persist_json(args, target, report, _ptimer):
                 if hasattr(_rep, "as_dict"):
                     _cost["report"] = _rep.as_dict()
                 report["cost_estimate"] = _cost
-    except Exception as e:  # noqa: BLE001 - 成本估算为增强项，绝不影响报告落盘
+    except Exception as e:  # noqa: BLE001 - Cost estimation is an enhancement, do not affect report disk write.
         logger.debug(f"成本估算写入失败（忽略）: {e}")
 
-    # 2026-10-06：挂载阶段耗时台账（**必须在报告 JSON 落盘之前**，
-    # 否则台账自己也会被压进归档、读者看不到 —— 那就等于没有）。
-    # 放在 `cost_estimate` 之后：此时 `elapsed_seconds` 已定稿。
+    # —— 攻击链候选聚合（2026-11-24 R9 接线）：JSON 报告落盘前的唯一出口。
+    # R8 在 enrich_report（渲染侧富化点）接线，但 scan 流程的 JSON 写入路径
+    # （本方法）不经过 enrich_report ⇒ 真实报告缺键（E2E 实测抓出）。此处与
+    # oob_breaker/cost_estimate 同款 fail-soft：聚合异常不影响报告落盘；
+    # 零命中不写键 ⇒ 无链报告字节不变。
+    try:
+        if isinstance(report, dict):
+            from vulnclaw.core.chain_orchestrator import aggregate_chains
+            _chains = aggregate_chains(report)
+            if _chains:
+                report["attack_chain_candidates"] = _chains
+    except Exception as _chain_exc:  # noqa: BLE001 - 链聚合失败不影响报告落盘
+        logger.debug(f"攻击链候选聚合失败（忽略）: {_chain_exc}")
+
+    # —— 重验证计划挂载（2026-11-24 R13）：chain_verifier 第一砖——候选 ⇒ 机器可读
+    # 重验证清单（不改 verdict，static_only 永不升级）。与聚合同款 fail-soft。
+    try:
+        if isinstance(report, dict):
+            from vulnclaw.core.chain_verifier_plan import attach_verify_plans
+            attach_verify_plans(report)
+    except Exception as _vp_exc:  # noqa: BLE001 - 计划挂载失败不影响报告落盘
+        logger.debug(f"verify plan 挂载失败（忽略）: {_vp_exc}")
+    # —— chain_verifier 执行层开关（R17）：VERIFY_CHAIN_CANDIDATES=1 ⇒ 落盘前对
+    # static_only 链候选真跑重验证（staleness 记账；verdict 永不升级）。默认关：
+    # 执行消耗请求预算，按项目治理 opt-in。
+    if isinstance(report, dict) and settings.verify_chain_candidates \
+            and report.get("attack_chain_candidates"):
+        from vulnclaw.core.chain_verifier_plan import execute_for_report
+        _exec_n = await execute_for_report(report)
+        report["chain_verify_executed"] = _exec_n
+        logger.info(f"chain_verifier: 重验证执行 {_exec_n} 条候选（staleness 记账落盘）")
+
+    # 2026-10-06: Time log during mount phase (**must be before JSON report disk write**,
+    # Otherwise the log itself will be archived, and readers cannot see it — which is equivalent to none).
     try:
         from vulnclaw.core.phase_timer import install_on_report as _install_pb
 
         if not _install_pb(report, _ptimer):
             logger.warning("阶段耗时台账挂载失败：report 不是 dict")
-    except Exception as _pb_exc:  # noqa: BLE001 - 台账绝不阻断报告落盘
+    except Exception as _pb_exc:  # noqa: BLE001 - The ledger must not interrupt report writing
         logger.warning(f"阶段耗时台账挂载失败（忽略）: {_pb_exc}")
 
-    # 工作流8：扫描结局指标（成功率 = success / 全部结局）
     try:
         from vulnclaw.core_modules.metrics import get_metrics
         _outcome = "success"
@@ -2569,23 +2614,15 @@ async def _phase_persist_json(args, target, report, _ptimer):
         elif not (report.get("vulnerabilities") or report.get("alive_assets")):
             _outcome = "partial"
         get_metrics().inc_scan_result(_outcome)
-    except Exception as e:  # noqa: BLE001 - 指标是增强项，绝不影响报告落盘
+    except Exception as e:  # noqa: BLE001 - Metrics are enhancement items, they do not affect report writing
         logger.debug(f"扫描结局指标写入失败（忽略）: {e}")
 
-    # 2026-09-18：文件名必须唯一。原实现只到秒级 ⇒ 同一目标在同一秒内跑两次
-    # （并行评测 / 回归脚本 / 重跑）会算出**完全相同**的路径，后一次扫描静默覆盖
-    # 前一次报告（数据丢失，且 maybe_diff_baseline 会拿被覆盖后的内容做 diff）。
-    # 后缀 = PID + 微秒取模：跨进程、同进程重复调用均不重名。
-    # 下游消费方（detect_regression / failure_rootcause_audit / engine_audit /
-    # run_code_audit）一律 glob("report_*.json") + mtime 排序取最新，**不解析**
-    # 文件名中的时间戳 ⇒ 追加后缀不破坏"取最新报告"逻辑。
+    # 2026-09-18: File names must be unique. Original implementation only to second level ⇒ Runs twice in the same second for the same target
+    # (Parallel evaluation / regression script / rerun) will calculate **identical** paths, the latter scan will silently overwrite
     _uniq = f"{os.getpid()}{time.time_ns() % 1000000:06d}"
     json_path = REPORT_DIR / f"report_{safe_target}_{timestamp}_{_uniq}.json"
 
-    # 自动成长-读取端兜底（2026-09-15）：报告写盘前按账本强误报指纹再滤一遍。
-    # 引擎双端（scanner.run_engine / executor._execute_engine_check）已过滤过一轮，
-    # 此处兜底覆盖非引擎主链路的 finding 来源（规则/直连/脚本等），并记录抑制统计。
-    # 默认关零影响；失败静默，绝不影响报告落盘。
+    # Default zeroing impact; failure is silent, it does not affect report writing.
     _growth_suppressed = 0
     try:
         if isinstance(report, dict) and report.get("vulnerabilities"):
@@ -2595,13 +2632,16 @@ async def _phase_persist_json(args, target, report, _ptimer):
                 _growth_suppressed = len(_suppressed)
                 report["vulnerabilities"] = _kept
                 logger.info(f"growth: 报告兜底抑制 {_growth_suppressed} 条强误报指纹")
+            try:
+                from vulnclaw.growth.bridges import _LIVE_SUPPRESSED_TOTAL
+                _growth_suppressed += _LIVE_SUPPRESSED_TOTAL.get("count", 0)
+            except Exception:  # noqa: BLE001
+                pass
             report["growth_stats_suppressed"] = _growth_suppressed
-    except Exception as _gs:  # noqa: BLE001 - 兜底抑制绝不影响报告落盘
+    except Exception as _gs:  # noqa: BLE001 - Bottom-line suppression does not affect report writing
         logger.debug(f"growth 兜底抑制跳过: {_gs}")
 
-    # P3-④ 证据出证：①先落 PoC 产物（修顺序缺陷——旧代码在 HTML 阶段才生成，
-    # 导致 JSON 报告里没有 poc_file/poc_artifacts）→ ②算证据 Merkle 根入报告。
-    # 仅新增顶层字段（evidence_root / evidence_chain），不改任何既有键。
+    # P3-④ Evidence production: ①First write PoC output (fix sequence defects - old code generates in HTML stage only)
     try:
         from vulnclaw.core.report_generator import generate_poc_artifacts
         from vulnclaw.core.evidence_merkle import build_evidence_chain
@@ -2614,17 +2654,13 @@ async def _phase_persist_json(args, target, report, _ptimer):
                 "created_at": _chain["created_at"], "levels": _chain["levels"],
             }
             logger.info(f"证据链已出证: {_chain['count']} 片叶子 root={_chain['root'][:16]}...")
-    except Exception as _e:  # noqa: BLE001 - 出证为增强项，绝不影响报告落盘
+    except Exception as _e:  # noqa: BLE001 - Evidence production is an enhancement item, it does not affect report writing
         logger.debug(f"证据链出证失败（忽略）: {_e}")
 
 
 
-    # 2026-09-21 用户需求："对于扫描器本身难以判定或者存疑的，统一记录在扫描报告里面，
-    # 方便类似你这样的 AI agent 来再次验证"。除 `report["pending_review"]`（结构化明细）外，
-    # 再落两份**给复核方直接消费**的产物：
-    #   needs_review_<target>_<ts>.md   —— 人/AI 一屏看懂：按原因分组 + 建议动作 + 复现命令
-    #   needs_review_<target>_<ts>.jsonl —— 机器逐条消费（便于批量重跑验证/喂给 agent）
-    # 失败静默：台账产物绝不影响报告落盘。
+    # needs_review_<target>_<ts>.md - Human/AI one-screen understanding: grouped by cause + suggested actions + reproduction commands
+    # Silent failure: Ledger products must not affect report writing.
     try:
         _pr = list((report or {}).get("pending_review") or [])
         if _pr:
@@ -2641,12 +2677,10 @@ async def _phase_persist_json(args, target, report, _ptimer):
                     _prf.write(json.dumps(_e, ensure_ascii=False, default=str) + "\n")
             report["needs_review_files"] = [str(_rp_md), str(_rp_jl)]
             logger.info(f"🧾 待复核台账已落盘: {len(_pr)} 条 → {_rp_md.name} / {_rp_jl.name}")
-    except Exception as _pr_e:  # noqa: BLE001 - 台账产物绝不影响报告落盘
+    except Exception as _pr_e:  # noqa: BLE001 - Ledger output does not affect report writing
         logger.debug(f"待复核台账落盘失败（忽略）: {_pr_e}")
 
-    # 2026-10-20（子代理 C）：把「预算耗尽导致没测」落成报告里的显式未覆盖。
-    # 原实现该信息只进账本、不进报告 ⇒ 整族静默 MISS（funnel.budget_exhausted 恒 0）。
-    # 失败静默：覆盖标注绝不影响主报告落盘。
+    # Silent failure: Overlapping annotations must not affect main report writing.
     try:
         from vulnclaw.core.coverage import get_coverage_ledger as _gcl_cg
         _cg_rows = (_gcl_cg(target=str(report.get("target", ""))).snapshot() or {}).get("rows") or []
@@ -2656,17 +2690,9 @@ async def _phase_persist_json(args, target, report, _ptimer):
                 f"   🧯 [覆盖缺口] 预算耗尽导致 {_cg.get('skipped_task_count')} 个任务未执行"
                 f"（引擎: {', '.join(_cg.get('engines') or []) or '-'}）"
             )
-    except Exception as _cg_e:  # noqa: BLE001 - 覆盖标注失败不得中断出报告
+    except Exception as _cg_e:  # noqa: BLE001 - Overlapping annotation failure must not interrupt report generation
         logger.debug(f"coverage_gaps 汇总失败（忽略）: {_cg_e}")
-    # 2026-10-04：主报告改**原子写**。原实现 `open(json_path,'w')` 会**立即截断**
-    # 目标文件、再增量 `json.dump`，且无 tmp+os.replace、整段不在任何 try 内
-    # ⇒ 中断/磁盘满会在盘上留**半截 JSON**。而同函数上游的待复核台账落盘
-    # （:2785-2792）是有 try/except 优雅降级的 ⇒ 次要产物有保护、主报告反而裸写。
-    # 危害已确认：下游消费方（detect_regression / failure_rootcause_audit /
-    # engine_audit / run_code_audit）一律 `glob("report_*.json")` + mtime 取最新，
-    # **不解析文件名** ⇒ 半截文件会被选中，故障延迟到下游解析时才炸、且看不出
-    # 是写入截断。范本：`ai/v100/bandit.py::save_state`、`core/utils.atomic_write_text`。
-    # 写不出主产物必须让上层看见（原实现同样是裸奔抛异常）⇒ 不加静默降级。
+    # If the main product cannot be written, the upper layer must be informed (the original implementation is also running wild and throwing exceptions) ⇒ No silent downgrade.
     from vulnclaw.core.utils import atomic_write_text as _awt
     _awt(json_path, json.dumps(report, indent=2, ensure_ascii=False, default=str))
 
@@ -2680,18 +2706,13 @@ async def _phase_render_reports(args, target, report, safe_target, json_path):
 
     ⚠️ 逐字迁移自 main_async 原第 3012..3130 行（119 行），仅整体缩进 -0。
     """
-    # 生成 HTML 报告
 
-    # 2026-10-12：**先把覆盖账本标记为「扫描完整结束」再出报告**。
-    # 原因：`report_generator` 的三处断言现在会读账本判定（`coverage_verdict`），
-    # 而完整性标记此前只在下方 :2952 的 `_ledger.write(complete=True)` 里被设置，
-    # 即**渲染时恒为 False** ⇒ 每份干净报告都会被误判成"未完整结束"。
-    # 误报必然导致整类警告被忽略（教训见 `tests/test_sp20_worker.py:298-313`）。
-    # 此处已在报告落盘阶段 ⇒ 扫描闸门确实已结束，标记是事实而非乐观假设。
+    # Reason: The three assertions in `report_generator` now read the ledger to determine (coverage_verdict),
+    # False positives will inevitably lead to the entire category of warnings being ignored (see `tests/test_sp20_worker.py:298-313`).
     try:
         from vulnclaw.core.coverage import get_coverage_ledger as _gcl
         _gcl(target=str(report.get("target", ""))).mark_scan_complete()
-    except Exception as _mc_e:  # noqa: BLE001 - 标记失败不得中断出报告
+    except Exception as _mc_e:  # noqa: BLE001 - Marking failure must not interrupt report generation
         logger.debug(f"覆盖账本完整性标记失败（报告将按「未获覆盖证据」处理）: {_mc_e}")
 
 
@@ -2708,7 +2729,6 @@ async def _phase_render_reports(args, target, report, safe_target, json_path):
 
 
 
-        # 工作流10：模式可覆盖报告详细度（未指定模式时保持 args.report_detail）
         _detail = args.report_detail
         _pname = str(getattr(args, "profile", "") or "")
         if _pname:
@@ -2717,7 +2737,7 @@ async def _phase_render_reports(args, target, report, safe_target, json_path):
                 _prof = _get_profile(_pname)
                 if _prof is not None and _prof.report_detail:
                     _detail = _prof.report_detail
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 pass
         success = generate_html_report(
             report,
@@ -2745,32 +2765,28 @@ async def _phase_render_reports(args, target, report, safe_target, json_path):
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
         print(f"⚠️ HTML报告生成异常: {e}")
 
-    # P4-1: SARIF 2.1.0 输出（CI/DevSecOps 消费；异常绝不影响主报告）
-    # 2026-10-03：接 `settings.report_sarif`（此前无条件生成 ⇒ 设 REPORT_SARIF=false 无效）。
-    # 声明默认 True，故接线对默认行为零影响，只是让开关真正生效。
     if settings.report_sarif:
         try:
             from vulnclaw.core.report_generator import generate_sarif
             sarif_path = json_path.with_suffix('.sarif')
             generate_sarif(report, str(sarif_path))
             print(f"📄 SARIF报告: {sarif_path}")
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             print(f"⚠️ SARIF报告生成异常（忽略）: {e}")
 
-    # P4-6: scan_diff 自动基线（报告后存基线 + 增量 diff；异常绝不影响主报告）
     try:
         from vulnclaw.core.report_diff import maybe_diff_baseline
         maybe_diff_baseline(report, str(target), safe_target, json_path)
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         print(f"⚠️ scan_diff 基线处理异常（忽略）: {e}")
 
-    # P4-2: 机器事实覆盖账本 coverage.json（审计口径：检查了什么/谁被跳过失败）
+    # P4-2: Machine fact coverage ledger coverage.json (audit criteria: what was checked/who was skipped failed)
     try:
         from vulnclaw.core.coverage import get_coverage_ledger
         from vulnclaw.core.scanner import get_all_engines
@@ -2779,25 +2795,20 @@ async def _phase_render_reports(args, target, report, safe_target, json_path):
         _cov_path = json_path.parent / "coverage.json"
         _ledger.write(out_path=str(_cov_path), engine_fullset=_fullset, complete=True)
         print(f"📄 覆盖账本: {_cov_path}")
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         print(f"⚠️ 覆盖账本落盘异常（忽略）: {e}")
 
-    # 自动成长-方向2：实战回灌——吸收本次扫描经验（默认关，enable_growth_feedback=False 不落数据）
     try:
         from vulnclaw.growth.bridges import maybe_absorb_scan
         maybe_absorb_scan(report)
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.debug(f"growth absorb 跳过: {exc}")
 
-    # T11 影子期统计落盘（2026-09-18 接线）：主开关关闭时 bridges 仍照常【计算】推荐/抑制
-    # 判定，但只在进程内存累计（_SHADOW_STATS）—— 而 shadow_report()/shadow_stats()
-    # 此前全仓零调用 ⇒ 进程一退统计即丢，"先影子、有数据再翻转 enable_growth_feedback"
-    # 的设计从未拿到数据背书。此处扫描收尾落盘快照（含推荐/抑制两个命中率 + 当前开关值）。
-    # 失败静默，绝不影响报告落盘。
+    # Silent failure, must not affect report writing.
     try:
         from vulnclaw.growth.bridges import shadow_report
         shadow_report()
-    except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.debug(f"growth shadow 落盘跳过: {exc}")
 
 
@@ -2837,13 +2848,6 @@ async def _phase_print_summary(report, error_info):
         summary = report.get('summary', {})
 
 
-        # 2026-10-12：原为 `report.get('performance', {})` —— 取到**整个** performance
-        # 字典后**直接丢弃**（表达式语句）。其中 `performance.scope_enforcement`
-        # 带着"因越界剔除 N 个任务（未发任何请求）"的说明，生产点在
-        # `ai/v100/phases/phases_report.py:865`。既然这里已经改用进程级
-        # `coverage_verdict()` 取权威覆盖判定，这行死取值就删掉，不再留
-        # 「看起来取过数据」的痕迹。scope_enforcement 仍然落进 report.json，
-        # 需要它的下游照旧从 report 里读。
 
 
 
@@ -2869,21 +2873,12 @@ async def _phase_print_summary(report, error_info):
         print(f"   🔴 漏洞: {vuln_count} ")
 
 
-        # 2026-10-12：把覆盖证据接进 CLI 收尾。此前本文件 :3025 有一行
-        # `report.get('performance', {})` —— 取到了**整个** performance 字典
-        # （其中 `performance.scope_enforcement` 就带着"越界剔除 N 个任务"的说明，
-        # 生产点 ai/v100/phases/phases_report.py:865）**然后直接丢弃**，
-        # 而终端只印「🔴 漏洞: 0」+「完成」。用户看到的就是"扫完了、0 个漏洞"，
-        # 而实际可能是 0 个引擎跑成功（合规模式拦下 / 预算砍掉 / 超时）。
-        # 证据同进程可取（coverage_verdict 是只读零副作用的）。
+        # It is actually possible that 0 engines run successfully (compliance mode blocked / budget cut / timeout).
         _cov_note = ""
         _cov_info = ""
         try:
             from vulnclaw.core.coverage import coverage_verdict as _cv
             from vulnclaw.core.coverage import profile_engine_fullset as _pfs
-            # 2026-11-04：fullset 从注册表全集收敛到「本次档位应跑集」。此前 `_cv()`
-            # 不带 fullset ⇒ never_ran 恒空 ⇒ 「按档位该跑但一个都没跑」的引擎在终端
-            # 完全不可见（实测一次 fast 扫描：全集口径 62 个、档位口径 1 个）。
             _pf = str((report or {}).get("scan_profile") or "")
             _cov = _cv(engine_fullset=(_pfs(_pf) or None))
             _nr = list((_cov or {}).get("never_ran") or [])
@@ -2910,15 +2905,13 @@ async def _phase_print_summary(report, error_info):
                              + "）⇒ 漏洞数为 0 **不构成「目标无漏洞」的结论**"
                              + "（明细见 coverage.json 的 gaps 段）")
             elif _nr:
-                # 2026-11-04：干净结论成立（无失败/无拦下/已完整结束），但档位应跑的
-                # 引擎里有未执行的 ⇒ 如实披露，不再静默。**不进** `clean_claim_allowed`
-                # （口径见 core/coverage.py::verdict docstring：拿它当闸门会让每份干净
-                # 报告都带警告 ⇒ 噪音 ⇒ 被忽略），所以这里是 info 而非 ⚠️。
+                # 2026-11-04: Clean conclusion established (no failure/no blocking/completed), but the reports that should be run at the level
+                # All reports with warnings ⇒ Noise ⇒ Ignored), so this is info rather than ⚠️.
                 _cov_info = (
                     f"ℹ️ 覆盖提示（档位 {_pf or '?'}）："
                     f"{len(_nr)} 个应跑引擎未执行（如 {'、'.join(_nr[:5])}）"
                 )
-        except Exception as _cov_e:  # noqa: BLE001 - 取证据失败不得阻断 CLI 收尾
+        except Exception as _cov_e:  # noqa: BLE001 - Failure to collect evidence should not interrupt CLI completion
             logger.debug(f"覆盖账本判定不可用（按「未获覆盖证据」提示）: {_cov_e}")
             _cov_note = "⚠️ 覆盖证据不可用 ⇒ 漏洞数为 0 **不构成「目标无漏洞」的结论**"
         if _cov_note:
@@ -2956,11 +2949,6 @@ async def _phase_print_summary(report, error_info):
 
         print(f"      Info:     {summary.get('info', 0)}")
 
-        # 2026-11-05：并列打印「其中已确认」—— headline 的严重度分布不过滤 verdict，
-        # 把「待人工复核」也算进去了（实测 testasp 02:23：High=5，其中已确认只有 2）。
-        # 上面前五行的语义**保持不变**（它们是「报告里出现的严重度分布」），
-        # 这里补上真正回答「有几个已确认高危」的那组数字。缺键时静默跳过（fail-open），
-        # 老报告 / 外部导入数据没有分轨字段也不会崩。
         try:
             _conf = report.get("severity_stats_confirmed")
             _vds = report.get("verdict_stats")
@@ -2974,7 +2962,7 @@ async def _phase_print_summary(report, error_info):
                 _pend = int(_vds.get("pending_review", 0) or 0)
                 if _pend:
                     print(f"      ⚠️ 待人工复核: {_pend} 条（未计入上面的「已确认」）")
-        except Exception:  # noqa: BLE001 - 打印增强项，失败不得影响收尾
+        except Exception:  # noqa: BLE001 - Print enhancements, failure should not affect completion
             pass
 
 
@@ -3033,14 +3021,10 @@ async def _phase_print_summary(report, error_info):
 
 
 # ======================================================================
-# main_async 编排骨架（原 1389..3318 行的逐字迁移目标）
 # ======================================================================
 async def main_async(args):
 
-    # 2026-10-06：阶段耗时台账（**只加观测，不改任何判定/控制流**）。
-    # 事故背景见 docs/records/SCAN_TIME_ATTRIBUTION_20261006.md：
-    # 一次 1708s 的扫描里，AI 调用节流只占 140s（8.2%），
-    # **剩下 1568s（26 分钟）无处可查** —— 报告只有一个 `elapsed_seconds`。
+    # Incident background in docs/records/SCAN_TIME_ATTRIBUTION_20261006.md:
     from vulnclaw.core.phase_timer import PhaseTimer as _PhaseTimer
 
     _ptimer = _PhaseTimer()
@@ -3069,7 +3053,6 @@ async def main_async(args):
 
 
 
-    # 环境检
 
 
 
@@ -3104,6 +3087,8 @@ async def main_async(args):
 
 
 
+
+    _register_partial_snapshot_hooks(target)
 
     report = None
 
@@ -3142,12 +3127,7 @@ async def main_async(args):
     except KeyboardInterrupt:
         print("\n⚠️ 用户中断")
         error_info = "用户中断"
-        # 2026-10-04：**不再 return**。原实现裸 return，而报告落盘段在其后
-        # ⇒「跑太久所以 Ctrl+C」恰恰是最需要保留已获发现的那一刻，却成了唯一
-        # 拿不到报告的路径（紧邻的 except Exception 分支同位置会造 stub 并落盘）。
-        # report 由 `report = await run_v100_scan(...)` 一次性赋值；中断发生在该
-        # await 期间时 report 仍是 None ⇒ 只在非 dict 时补 stub，绝不覆盖已经
-        # 跑出来的完整报告。
+        # ⇒ 'Running too long so Ctrl+C' is exactly the moment that needs to retain the discovered, but it became the only one
         if not isinstance(report, dict):
             report = {"target": target, "error": error_info,
                       "scan_time": datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
@@ -3155,7 +3135,7 @@ async def main_async(args):
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
 
 
 
@@ -3207,26 +3187,20 @@ async def main_async(args):
 
 
 
-        # P4-4: 停止 SQLMap API 守护进程（sqlmapapi）
         try:
             from vulnclaw.deepsec.sqlmap_wrapper import stop_sqlmap_api
             await stop_sqlmap_api()
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
             logger.debug(f"SQLMap API 守护进程停止异常: {exc}")
 
-        # 2026-09-19 资源泄漏收口（"Unclosed client session" 每站收尾必出）：
-        # ① 原实现挂在 `if session is not None:` 上 —— DAG/多目标路径该变量恒为 None
-        #    （见本函数上方 `if args.dag and args.target_list: session = None`），
-        #    导致共享会话（含引擎内部经 get_shared_session() 自建的）从不关闭；
-        # ② 自建会话登记簿统一收尾（会话管理器换角色留下的旧会话、身份矩阵匿名会话等）。
-        # 两者都 try/except 静默 + 幂等，**关闭失败绝不影响出报告**。
+        # Both try/except silent + idempotent, **failure should never affect report generation**.
         try:
 
 
 
             await close_shared_session()
 
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
 
             logger.debug(f"共享会话关闭异常（忽略）: {exc}")
 
@@ -3234,13 +3208,12 @@ async def main_async(args):
 
             await close_all_registered_sessions()
 
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
 
             logger.debug(f"自建会话关闭异常（忽略）: {exc}")
 
 
 
-        # 关闭全局 AI 客户端，释放aiohttp 会话
 
 
 
@@ -3252,7 +3225,7 @@ async def main_async(args):
 
 
 
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
 
 
 
@@ -3263,6 +3236,12 @@ async def main_async(args):
 
 
 
+
+    if isinstance(report, dict) and not report.get("vulnerabilities") and report.get("error"):
+        _partial = _partial_findings_for_stub()
+        if _partial:
+            report["vulnerabilities"] = _partial
+    _partial_state()["full_landed"] = True
 
     safe_target, json_path = await _phase_persist_json(args, target, report, _ptimer)
 

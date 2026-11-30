@@ -40,7 +40,6 @@ from vulnclaw.core.settings import settings
 from vulnclaw.modules.js_crypto_restore import JSCryptoRestorer
 
 # ---------------------------------------------------------------------------
-# 安全预检：B 路放行闸门（宁可拒、不可放）
 # ---------------------------------------------------------------------------
 _UNSAFE_JAVASCRIPT = re.compile(
     r"eval\s*\(|\bnew\s+Function\b|\bFunction\s*\(|\brequire\s*\(|"
@@ -51,7 +50,6 @@ _UNSAFE_JAVASCRIPT = re.compile(
     r"constructor\s*\[\s*[\"']constructor|__proto__\s*=|prototype\s*\.\s*__proto__"
 )
 
-# node 沙箱包装：最小 DOM stub，仅暴露空壳；用户 JS 嵌入标记处。
 _NODE_WRAPPER = r"""
 const __sb__ = {
   document: {
@@ -88,7 +86,6 @@ def safe_for_sandbox(js: str) -> bool:
 
 
 _ANTI_BOT_PATTERNS = [
-    # (特征名, 正则) —— 命中即标记；强特征会阻断 B 路执行与报告
     ("debugger", re.compile(r"\bdebugger\b")),
     ("webdriver", re.compile(r"navigator\.webdriver|\.webdriver\s*[=)]")),
     ("chrome_fp", re.compile(r"window\.chrome\b|navigator\.userAgentData\b")),
@@ -100,11 +97,6 @@ _ANTI_BOT_PATTERNS = [
 ]
 _STRING_LIT_RE = re.compile(r"([\"'])(?:\\.|(?!\1).)*?\1", re.S)
 
-# 剥字符串字面量时的输入长度上限（ReDoS 护栏，2026-10-03）。
-# `_STRING_LIT_RE` 带 `re.S` + 惰性 `.*?`，对每个引号起始位都要扩到文件尾 ⇒
-# Θ(n·引号数)。压缩 JS 引号密度高（每几十字节一个）⇒ 实测仍是 n² 量级。
-# 目标 JS 全文由攻击者控制且**原先无任何长度上限** ⇒ 可稳定构造 CPU DoS。
-# 2MB 足以覆盖真实前端 bundle 的特征检测需求（特征都在文件头部/模块定义处）。
 _STRIP_LIMIT = 2 * 1024 * 1024
 
 
@@ -166,13 +158,11 @@ class JSTriage:
 
     def __init__(self, restorer=None, llm_ask=None, audit_dir=None):
         self.restorer = restorer or JSCryptoRestorer()
-        # 可注入 LLM 回调（测试替身/后续替换模型档位）；None=默认 cheap 档直调
         self._llm_ask = llm_ask or self._llm_ask_default
         if audit_dir is None:
             audit_dir = settings.js_triage_audit_dir
         self.audit_dir = Path(str(audit_dir))
 
-    # -- 主入口 ------------------------------------------------------------
     async def triage(self, text, param="", is_html=True):
         """text: 响应 HTML 或纯 JS 片段；is_html=False 时按纯 JS 处理。"""
         js = _extract_inline_js(text) if is_html else text
@@ -185,7 +175,6 @@ class JSTriage:
             "anti_bot": feats,
         }
 
-        # 1) A 路：静态规则还原（0 成本）
         static = self._static_restore(text if is_html else js)
         if static is not None:
             result.update(path="A", reason=static["reason"], restorable=True,
@@ -193,10 +182,10 @@ class JSTriage:
             self._audit(result)
             return result
 
-        # 2) LLM 分诊（1 次 cheap，任何失败 → C，绝不让分诊拖垮扫描）
+        # 2) LLM triage (1 cheap, any failure → C, never let triage bring down scanning)
         try:
             verdict = await self._llm_ask(js[:2000])
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - LLM 分诊异常降级 C（分诊不得拖垮扫描主链）
             logger.debug('[K.2] LLM 分诊异常，降级 C: %s', exc)
             verdict = {}
         raw = verdict.get("verdict") if isinstance(verdict, dict) else None
@@ -209,7 +198,6 @@ class JSTriage:
             result["llm_backed"] = True
         elif raw == "EXECUTE":
             if feats:
-                # K.4 反爬/反调试：恶意特征存在则拒绝执行（切换补环境=不冒险）
                 result.update(path="C", reason=f"anti_bot_blocked:{feats[0]}",
                               exec={}, safe=True)
             else:
@@ -226,7 +214,7 @@ class JSTriage:
             result.update(path="C", reason="unknown")
 
         result["llm_backed"] = bool(raw)
-        # K.4 报告守卫输入：把配方可验证性与反调试特征带给下游
+        # K.4 Report guard input: Bring verifiability of recipes and anti-debugging features to downstream
         result["recipe_meta"] = {
             "mode": ("manifest"), "validated": False, "anti_bot": feats,
         }
@@ -235,7 +223,6 @@ class JSTriage:
                                     "validated": bool(result["exec"].get("ok")),
                                     "anti_bot": feats}
         elif result["restorable"]:
-            # 静态规则复现=确定性配方(confirmed)；LLM 算法摘要未落地验证=pending_review
             is_static = result.get("reason") == "static_restore"
             result["recipe_meta"] = {"mode": ("static" if is_static else "llm"),
                                      "validated": is_static,
@@ -249,11 +236,10 @@ class JSTriage:
                      int((time.time() - started) * 1000))
         return result
 
-    # -- A 路 --------------------------------------------------------------
     def _static_restore(self, text):
         try:
             entries = self.restorer.analyze(text)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 静态还原是增强不是依赖（异常忽略继续）
             logger.debug("[K.2] 静态还原异常，忽略: %s", exc)
             return None
         for e in entries:
@@ -263,7 +249,6 @@ class JSTriage:
                                    "iv_source": e.get("iv_source"), "poc": e.get("poc")}}
         return None
 
-    # -- B 路 --------------------------------------------------------------
     async def _sandbox_execute(self, js):
         if not safe_for_sandbox(js):
             return {"ok": False, "safe": False, "reason": "unsafe_features_blocked"}
@@ -271,13 +256,8 @@ class JSTriage:
         if not node:
             return {"ok": False, "safe": True, "reason": "node_unavailable"}
         script = _NODE_WRAPPER.replace("{js}", js)
-        # 见 docs/records/incidents/2026-09-30-js-sandbox-mkstemp-outside-try.md —— mkstemp 必须在 try 之内：否则临时目录/句柄异常会**穿透本函数"返回 dict + reason"的契约**、直接冒到 triage() 兜底 ⇒ B 路静默降级 C，与"沙箱压根没跑起来"无法区分（实证 `reason='exec_exception'`，失败在临时文件层而非 node/判据：裸压 `_sandbox_execute` 20/20 全 exec_ok）。
+        # See docs/records/incidents/2026-09-30-js-sandbox-mkstemp-outside-try.md —— mkstemp must be inside try: Otherwise, temporary directory/handle exceptions will **penetrate this function's contract** of 'return dict + reason', directly rise to triage() fallback ⇒ B silent downgrade C, indistinguishable from 'sandbox did not run at all' (evidence 'reason='exec_exception'', failure at temporary file layer rather than node/judgment: raw pressure '_sandbox_execute' 20/20 full exec_ok).
         #
-        # 有界重试一次，**只对 exec_exception**（瞬时故障：Windows 偶发
-        # `OSError: [WinError 6] 句柄无效`，长会话/外部清理钩子叠加时更易现）。
-        # 安全与确定性结论一律不重试：unsafe_features_blocked 已在上方直接返回；
-        # timeout / exec_error 是确定性结果，重试只浪费时间。重试幂等（每次新临时
-        # 文件、不携带任何外部状态），故不会放大对目标或本机的影响。
         result = None
         for _attempt in range(2):
             fd = tmp = None
@@ -286,8 +266,7 @@ class JSTriage:
                 with io.open(fd, "w", encoding="utf-8") as fh:
                     fh.write(script)
                 try:
-                    # 超时可配置（JS_SANDBOX_TIMEOUT，默认 30s）：原硬编码 10s 在全量测试
-                    # 负载下会被 node 冷启动+调度挤爆 → TimeoutExpired → B 路误降级 C（实测 flaky）。
+                    # Timeout configurable (JS_SANDBOX_TIMEOUT, default 30s): Originally hard-coded 10s in full-scale testing
                     sandbox_timeout = float(settings.js_sandbox_timeout)
                     proc = await asyncio.to_thread(
                         subprocess.run,
@@ -304,11 +283,9 @@ class JSTriage:
                 err = (proc.stderr or "").strip().splitlines()
                 return {"ok": False, "safe": True, "reason": "exec_error",
                         "error": err[-1] if err else "unknown"}
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - node 沙箱执行异常转 exec_error 结构（含原因，不裸抛）
                 logger.debug("[K.2] node 沙箱执行异常: %s", exc)
-                # 与上面 exec_error 分支口径对齐：**带上原因**。此前只写 debug 日志、
-                # 字典里无 error 字段 ⇒ 上层只能看到 "exec_exception" 四个字，
-                # 排查"为什么降级 C"完全无据（本次定位就卡在这里）。
+                # Align with the above exec_error branch: **include the cause**. Previously only wrote debug logs,
                 result = {"ok": False, "safe": True, "reason": "exec_exception",
                           "error": f"{type(exc).__name__}: {exc}"[:200]}
             finally:
@@ -319,17 +296,16 @@ class JSTriage:
                         pass
         return result
 
-    # -- LLM 分诊（默认实现：cheap 档 1 次调用） ---------------------------
     async def _llm_ask_default(self, js_snippet):
         """cheap 档单次调用；一切异常返回 {}（走 C 降级）。"""
         try:
-            from vulnclaw.ai.v100.provider_balancer import get_tier_client
+            from vulnclaw.ai.orchestration.provider_balancer import get_tier_client
 
             client, _key, _model = await get_tier_client("cheap")
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 档位客户端不可用降级 C（客户端是增强依赖）
             logger.debug("[K.2] 档位客户端不可用，降级 C: %s", exc)
             return {}
-        # T12: 收口到注册表（triage.js_signature / triage.system），逐字保留、只换引用。
+        # T12: Close to registry (triage.js_signature / triage.system), retain characters, replace references only.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -371,7 +347,6 @@ class JSTriage:
             return data
         return {}
 
-    # -- 审计落盘 ----------------------------------------------------------
     def _audit(self, result):
         try:
             self.audit_dir.mkdir(parents=True, exist_ok=True)

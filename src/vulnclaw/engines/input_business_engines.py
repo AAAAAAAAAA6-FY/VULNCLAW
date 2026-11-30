@@ -14,6 +14,7 @@ import asyncio
 import json
 import os
 import re
+import time  # 2026-11-16: monotonic deadline checks for lossless early-exit
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlunparse
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
@@ -91,7 +92,6 @@ CLOUD_METADATA = _build_cloud_metadata()
 RACE_KEYWORDS = ["order", "checkout", "purchase", "buy", "claim", "redeem", "withdraw", "transfer", "apply", "submit", "create", "update", "delete", "cancel", "refund", "lottery", "draw", "raffle", "giveaway", "bonus", "reward", "cashback", "discount"]
 
 
-# 业务流程阶段分类（v103 AI 流程分析用）
 BUSINESS_FLOW_STAGES = {
     "登录/认证": ["/login", "/signin", "/signup", "/register", "/auth", "/oauth", "/forgot"],
     "浏览/选品": ["/product", "/catalog", "/search", "/list", "/browse", "/cart"],
@@ -127,11 +127,9 @@ class BusinessLogicEngine(BaseEngine):
         self._api_flow_cache: Dict[str, List[str]] = {}
         self._context_store: Dict[str, str] = {}
         self._param_explorer_results: Set[str] = set()
-        # v103: AI 辅助业务逻辑分析开关（默认开启，可用环境变量 ENABLE_BUSINESS_AI_ANALYSIS=false 关闭）
         self._enable_ai_analysis = os.getenv("ENABLE_BUSINESS_AI_ANALYSIS", "true").lower() == "true"
 
     # ============================================================
-    # 主检测入口（check）
     # ============================================================
 
     async def check(
@@ -144,54 +142,62 @@ class BusinessLogicEngine(BaseEngine):
         **kwargs
     ) -> Optional[Dict]:
         """检测单个参数的业务逻辑漏洞"""
+        # 2026-11-16 lossless early-exit: honor the orchestration deadline so
+        # remaining probes are skipped once expired while already-confirmed
+        # findings are returned (never discarded by the bundle wait_for kill).
+        # NOTE: this check() is a chain of sequential branches, not a for-loop,
+        # so the EL-engine "break" is realized as a guard on each probe call.
+        _deadline = kwargs.get('deadline')
+
+        def _budget_open() -> bool:
+            return _deadline is None or time.monotonic() < float(_deadline)
+
         if not await self._is_business_param(url, param):
             return None
 
         param_lower = param.lower()
         findings = []
 
-        # 各类检测（按优先级排序）
-        if any(p in param_lower for p in PAYMENT_AMOUNT_PARAMS):
+        if _budget_open() and any(p in param_lower for p in PAYMENT_AMOUNT_PARAMS):
             result = await self._check_payment_amount(url, param, normal_resp, parsed_query, session)
             if result:
                 findings.append(result)
 
-        if any(p in param_lower for p in ROLE_PARAMS):
+        if _budget_open() and any(p in param_lower for p in ROLE_PARAMS):
             result = await self._check_role_bypass(url, param, normal_resp, parsed_query, session)
             if result:
                 findings.append(result)
 
-        if any(p in param_lower for p in STATUS_PARAMS):
+        if _budget_open() and any(p in param_lower for p in STATUS_PARAMS):
             result = await self._check_status_manipulation(url, param, normal_resp, parsed_query, session)
             if result:
                 findings.append(result)
 
-        if any(p in param_lower for p in ORDER_PARAMS):
+        if _budget_open() and any(p in param_lower for p in ORDER_PARAMS):
             result = await self._check_order_enumeration(url, param, normal_resp, parsed_query, session)
             if result:
                 findings.append(result)
 
-        if any(p in param_lower for p in COUPON_PARAMS):
+        if _budget_open() and any(p in param_lower for p in COUPON_PARAMS):
             result = await self._check_coupon_abuse(url, param, normal_resp, parsed_query, session)
             if result:
                 findings.append(result)
 
-        if any(p in param_lower for p in BATCH_PARAMS):
+        if _budget_open() and any(p in param_lower for p in BATCH_PARAMS):
             result = await self._check_batch_operation(url, param, normal_resp, parsed_query, session)
             if result:
                 findings.append(result)
 
-        if any(p in param_lower for p in PAYMENT_QTY_PARAMS):
+        if _budget_open() and any(p in param_lower for p in PAYMENT_QTY_PARAMS):
             result = await self._check_qty_overflow(url, param, normal_resp, parsed_query, session)
             if result:
                 findings.append(result)
 
-        # 参数污染
-        result = await self._check_param_pollution(url, param, normal_resp, parsed_query, session)
-        if result:
-            findings.append(result)
+        if _budget_open():
+            result = await self._check_param_pollution(url, param, normal_resp, parsed_query, session)
+            if result:
+                findings.append(result)
 
-        # 返回最高危的发现
         if findings:
             findings.sort(key=lambda x: {"Critical": 0, "High": 1, "Medium": 2, "Low": 3}.get(x.get("severity", "Low"), 4))
             return findings[0]
@@ -199,7 +205,6 @@ class BusinessLogicEngine(BaseEngine):
         return None
 
     # ============================================================
-    # 全局扫描（scan）—— 包含所有增强检测
     # ============================================================
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
@@ -211,12 +216,11 @@ class BusinessLogicEngine(BaseEngine):
 
         logger.info(f"🔐 [BusinessLogic V3] 终极业务逻辑扫描: {target}")
 
-        # ===== 1. 参数检测（基于 URL 参数） =====
         qs = parse_qs(parsed.query)
         if qs:
             try:
                 normal_resp = await async_get(target, session=session, timeout=timeout)
-            except Exception:  # noqa: BLE001 - 基线 GET 失败不得中断参数探测，按 200 空响应继续
+            except Exception:  # noqa: BLE001 - Baseline GET failure must not interrupt parameter probing, continue with 200 empty response
                 normal_resp = (200, "", {})
             for param in qs.keys():
                 result = await self.check(
@@ -230,35 +234,25 @@ class BusinessLogicEngine(BaseEngine):
                     findings.append(result)
 
         else:
-            # 2026-10-31：上面第 1 段只在 URL 自带 query 时才工作。mine_params 是
-            # GET-only（见 modules/recon.py），JSON/form body 端点的金额字段结构性
-            # 挖不到 ⇒ 这类端点连 check 都进不去。此处补"观测式"入口：字段名取自
-            # **端点自身响应**（不是猜测），因此不改 _NOPARAM_PATH_HINTS 也能覆盖。
             findings.extend(await self._scan_client_side_amount(target, session))
 
-        # ===== 2. 流程绕过检测（直接访问成功页/2FA绕过） =====
         flow_results = await self._scan_flow_bypass(base, session)
         findings.extend(flow_results)
 
-        # ===== 3. 竞态条件检测 =====
         if any(kw in target.lower() for kw in RACE_KEYWORDS):
             race_results = await self._scan_race_conditions(target, session)
             findings.extend(race_results)
 
-        # ===== 4. 云环境检测（SSRF到元数据 + S3公开） =====
         cloud_results = await self._scan_cloud_vulns(target, session)
         findings.extend(cloud_results)
 
-        # ===== 5. 状态机检测 =====
         state_results = await self._scan_state_machine(target, session)
         findings.extend(state_results)
 
-        # ===== 6. 参数深度探索（从 HTML/JS 提取） =====
         explorer_results = await self._param_explorer(target, session)
         if explorer_results:
             findings.extend(explorer_results)
 
-        # ===== 7. AI 辅助业务流程分析（v103，默认开启） =====
         if self._get_ai_enabled(kwargs):
             ai_results = await self._ai_flow_analysis(base, session, **kwargs)
             if ai_results:
@@ -268,15 +262,9 @@ class BusinessLogicEngine(BaseEngine):
         return findings
 
     # ============================================================
-    # 各检测方法实现（完整）
     # ============================================================
 
-    # 2026-10-31：客户端金额/数量采信检测（观测式）
-    # 触发面：URL 无 query 的业务端点（参数藏在 JSON/form body，mine_params 是 GET-only
-    # 挖不到）。字段名取自**端点自身响应的顶层键**，只有命中 PAYMENT_AMOUNT_PARAMS /
-    # PAYMENT_QTY_PARAMS 才探测——不猜字段名。
-    # 判据：服务端**原样回显**篡改后的数值。服务端按商品单价重算的实现回显值必 ≠
-    # payload ⇒ 天然不误报；这也是本方法不复用 diff_ratio 相似度判据的原因。
+    # Payload is inherently not a false positive; this is also why this method does not reuse diff_ratio similarity criteria
     AMOUNT_TAMPER_PAYLOADS = (
         ("0", "零"),
         ("-1", "负数"),
@@ -291,13 +279,13 @@ class BusinessLogicEngine(BaseEngine):
         try:
             status, text, _hdr = await async_get(
                 target, session=session, timeout=timeout, no_dedup=True)
-        except Exception:  # noqa: BLE001 - 目标不可达则该检测腿无结论，不能据此判定无漏洞
+        except Exception:  # noqa: BLE001 - Target unreachable results in no conclusion for the test leg, cannot be used to determine no vulnerabilities
             return findings
         if status <= 0 or not text:
             return findings
         try:
             obj = json.loads(text)
-        except Exception:  # noqa: BLE001 - 响应非 JSON 即不构成客户端金额篡改证据
+        except Exception:  # noqa: BLE001 - Non-JSON response does not constitute evidence of client amount tampering
             return findings
         if not isinstance(obj, dict):
             return findings
@@ -318,7 +306,7 @@ class BusinessLogicEngine(BaseEngine):
                 try:
                     st2, txt2, _h2 = await async_get(
                         attack, session=session, timeout=timeout, no_dedup=True)
-                except Exception:  # noqa: BLE001 - 单参数探测失败只跳过该参数，不影响其余探测
+                except Exception:  # noqa: BLE001 - Failure in single parameter detection only skips that parameter, does not affect others
                     continue
                 if st2 != 200 or not txt2:
                     continue
@@ -347,7 +335,7 @@ class BusinessLogicEngine(BaseEngine):
                     'recommendation': '金额一律以服务端商品价格×数量重算；禁止信任客户端提交的 price/total/qty',
                     'method': 'client_side_amount',
                 })
-                break  # 同一字段最多一条，避免多 payload 重复计数
+                break
         return findings
 
     async def _check_payment_amount(self, url, param, normal_resp, parsed_query, session) -> Optional[Dict]:
@@ -448,11 +436,9 @@ class BusinessLogicEngine(BaseEngine):
                 if status == 200:
                     if any(kw in text.lower() for kw in ["success", "updated", "saved"]):
                         if payload in text or payload.lower() in text.lower():
-                            # weak7 层2 基线差分：正常响应已含该词 ⇒ 非注入回显
                             _ib_normal_text = self._get_normal_text(normal_resp) or ""
                             if _ib_normal_text and (payload in _ib_normal_text or payload.lower() in _ib_normal_text.lower()):
                                 continue
-                            # weak7 层1 来源闸门：access-log/错误页整页回显 query 串 ⇒ 降 Info
                             _ib_headers = resp[2] if isinstance(resp, tuple) and len(resp) >= 3 else None
                             try:
                                 from vulnclaw.core.response_origin import classify_origin as _ib_origin_fn
@@ -479,7 +465,7 @@ class BusinessLogicEngine(BaseEngine):
                                 'method': 'status_manipulation'
                             }
             except ImportError as _wire_fail:
-                # 接线错误必须响亮：response_origin 是本仓模块，ImportError=接线写错
+                # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
                 logger.error(f"❌ response_origin 接线错误（不得静默降级）: {_wire_fail}")
                 continue
             except Exception:  # noqa: BLE001
@@ -663,8 +649,6 @@ class BusinessLogicEngine(BaseEngine):
             except Exception:  # noqa: BLE001
                 logger.debug("suppressed exception (engine audit)")
 
-        # 2FA绕过检测 - 三前置条件
-        # 条件1：站点存在2FA迹象（检测常见2FA相关页面/资源）
         two_fa_indicators = ["/login", "/auth", "/signin", "/2fa", "/mfa", "/verify", "/security", "/settings/security"]
         has_two_fa = False
         for indicator in two_fa_indicators:
@@ -673,11 +657,11 @@ class BusinessLogicEngine(BaseEngine):
                 if resp and resp.status == 200:
                     has_two_fa = True
                     break
-            except Exception:  # noqa: BLE001  (2026-09-18 由裸 except 收窄)
+            except Exception:  # noqa: BLE001 (2026-09-18 Narrowed from bare except)
                 continue
         
         if not has_two_fa:
-            return findings  # 无2FA迹象，跳过检测
+            return findings
 
         protected_pages = ["/dashboard", "/profile", "/settings", "/admin"]
         for pp in protected_pages:
@@ -686,14 +670,12 @@ class BusinessLogicEngine(BaseEngine):
                 resp = await async_get(test_url, session=session, timeout=timeout)
                 status, text = self._parse_response(resp)
                 if status == 200:
-                    # 条件2：匿名访问确实越权（非SPA壳）
                     from vulnclaw.core.detectors.spa_detector import SpaFingerprintDetector
                     spa_detector = SpaFingerprintDetector(session)
                     await spa_detector.detect(test_url)
                     if spa_detector.get_spa_status():
-                        continue  # SPA页面跳过
+                        continue
                     
-                    # 条件3：关键词排除导航/模板常亮词
                     exclude_keywords = ["navigation", "template", "layout", "footer", "header", "menu", "sidebar"]
                     if any(kw in text.lower() for kw in exclude_keywords):
                         continue
@@ -703,7 +685,7 @@ class BusinessLogicEngine(BaseEngine):
                         findings.append({
                             'url': test_url,
                             'type': '业务逻辑-2FA绕过',
-                            'severity': 'Medium',  # 降级为Medium，需人工复核
+                            'severity': 'Medium',
                             'engine_confidence': '中',
                             'evidence': f'检测到2FA迹象，匿名访问{pp}页面包含敏感信息，需人工复核',
                             'method': '2fa_bypass',
@@ -729,44 +711,25 @@ class BusinessLogicEngine(BaseEngine):
             responses = await asyncio.gather(*tasks, return_exceptions=True)
             success = sum(1 for r in responses if not isinstance(r, Exception) and self._parse_response(r)[0] == 200)
 
-            # ⚠️⚠️ 2026-11-02 审计修正（H 级，本仓当前最危险的一条判据）：
             #
-            # 原判据是 `if success >= 2:` ⇒ severity=Critical「业务逻辑-竞态条件(库存超卖)」。
-            # 它判的是「**该端点允许并发**」，不是「存在库存超卖」—— 这两件事差了
-            # 十万八千里：
-            #   · 任何正常的无并发保护的 REST 端点，10 个并发 POST 拿到 ≥2 个 200
-            #     是**完全正常**的（电商下单接口本来就该接受订单）；
-            #   · 只有「多个并发请求都成功且**总量超过了库存上限**」才叫超卖。
-            # 而原实现**根本不检查库存总量**，也没有任何基线对照。
             #
-            # 为什么这条比 2026-11-01 那个 Host 头 FP 更严重：
-            #   Host 头那条是 High，这条自评 **Critical** —— 报告里 Critical 会
-            #   直接排在最前面，一条假 Critical 会让整份报告的可信度崩掉。
-            #   而且反代的 200 兜底页（"任意请求都返 200"）会 **100% 命中**这条。
             #
-            # 修法（三层，缺一不可）：
-            #   ① **必须排除边缘/通用错误页**（共享事实层）—— 反代兜底 200 页是
-            #      最常见的触发源，先把它挡掉；
-            #   ② **必须有库存语义证据**：响应里出现库存相关字段（stock/库存/quantity/
-            #      inventory/available），否则无法证明这是库存接口而非任意下单接口；
-            #   ③ **必须超过库存上限**：成功次数 > 解析出的库存量（或库存降到负数），
-            #      只"成功了 2 次"不构成超卖结论。
-            # 三层任一不满足 ⇒ 不产出 Critical，最多降级为 Info 观测线索。
-            # ⚠️ 2026-11-02：本模块导出的是 `SOURCES` 元组而不是单独常量
-            # （`SOURCE_EDGE` 等未导出）⇒ 必须从元组取值，否则 ImportError
-            # （实测：benchmark 直接崩在 import 行）。
+            # ① **Must exclude edge/standard error pages** (shared fact layer) — reverse proxy as a fallback 200 page is
+            # ② **Must have inventory semantic evidence**: Response must contain inventory-related fields (stock/inventory/quantity/
+            # inventory/available), otherwise it cannot be proven that this is an inventory interface rather than any order interface;
+            # ③ **Must exceed inventory limit**: Success count > parsed inventory quantity (or inventory goes negative),
+            # (SOURCE_EDGE etc. not exported) ⇒ Must retrieve values from the tuple, otherwise ImportError
             from vulnclaw.core.response_origin import SOURCES, classify_origin
 
             _APPLICATION, _EDGE, _GENERIC_ERROR, _UNKNOWN = SOURCES
 
-            # ① 边缘/通用错误页排除
             _edge_blocked = False
             for _r in responses:
                 if isinstance(_r, Exception):
                     continue
                 try:
                     _st, _txt = self._parse_response(_r)
-                except Exception:  # noqa: BLE001 - 解析失败按无证据处理
+                except Exception:  # noqa: BLE001 - Parse failure treated as no evidence
                     continue
                 _origin = classify_origin(_st, _txt, None)
                 if _origin.source in (_EDGE, _GENERIC_ERROR):
@@ -779,7 +742,6 @@ class BusinessLogicEngine(BaseEngine):
                 return findings
 
             if success >= 2:
-                # ② 库存语义证据 + ③ 超过库存上限
                 _stock_values: List[int] = []
                 _stock_keywords = ("stock", "库存", "quantity", "inventory",
                                    "available", "remaining", "left")
@@ -795,7 +757,6 @@ class BusinessLogicEngine(BaseEngine):
                     _low = _txt.lower()
                     if not any(k in _low for k in _stock_keywords):
                         continue
-                    # 从响应里抓库存数字（`"stock": 3` / `库存: 3` / `quantity: 3`）
                     import re as _re
                     for _m in _re.finditer(
                         r'(?:stock|库存|quantity|inventory|available|remaining|left)'
@@ -825,9 +786,7 @@ class BusinessLogicEngine(BaseEngine):
                         'method': 'stock_race'
                     })
                 else:
-                    # 只有"并发成功"这一条 ⇒ **不构成超卖结论**，降级为观测线索。
-                    # 为什么保留而不是直接丢：它确实是一个值得人工看一眼的现象
-                    # （某端点完全无并发保护），但绝不是 Critical 漏洞。
+                    # Why retain instead of discarding directly: It is indeed a phenomenon worth a human look
                     self.log_debug(
                         f"并发下单成功 {success} 次，但{'无库存语义证据' if not _has_stock_semantics else '未超过库存上限'}"
                         "⇒ 不作为超卖结论（原实现此处会误报 Critical）"
@@ -839,12 +798,8 @@ class BusinessLogicEngine(BaseEngine):
             responses = await asyncio.gather(*tasks, return_exceptions=True)
             success = sum(1 for r in responses if not isinstance(r, Exception) and "success" in self._parse_response(r)[1].lower())
             if success >= 2:
-                # 2026-11-02 对齐库存分支三层修法：并发成功 ≠ 重复核销成功。
-                # ① 来源闸门：边缘/错误页整页回显 success 字样会 100% 误命中；
-                # ② 券语义证据：成功响应必须含优惠券核销语义，不能只认裸 "success"；
-                # ③ 重复核销证据：≥2 次语义命中 **且** 全程零"已使用/已核销"类拒绝——
-                #    服务端正确拒绝第二次使用的响应同样含 "success" 字样（如
-                #    "coupon applied" 出现在已被消费的历史记录里），零拒绝才构成证据。
+                # ② Coupon semantic evidence: Successful response must contain coupon verification semantics, not just recognize bare "success"
+                # "coupon applied" appears in the consumed historical records), zero rejection constitutes evidence.
                 from vulnclaw.core.response_origin import SOURCES, classify_origin
 
                 _APPLICATION, _EDGE, _GENERIC_ERROR, _UNKNOWN = SOURCES
@@ -854,10 +809,9 @@ class BusinessLogicEngine(BaseEngine):
                         continue
                     try:
                         _parsed.append(self._parse_response(_r))
-                    except Exception:  # noqa: BLE001 - 解析失败按无证据处理
+                    except Exception:  # noqa: BLE001 - Parse failure treated as no evidence
                         continue
 
-                # ① 来源闸门（与库存分支同款）
                 _coupon_edge = any(
                     classify_origin(_st, _txt, None).source in (_EDGE, _GENERIC_ERROR)
                     for _st, _txt in _parsed
@@ -869,7 +823,6 @@ class BusinessLogicEngine(BaseEngine):
                     )
                     return findings
 
-                # ② 券语义证据
                 _coupon_kw = ("coupon", "voucher", "promo", "discount", "redeem",
                               "applied", "优惠券", "优惠", "折扣", "核销", "兑换")
                 _ok_hits = [
@@ -878,7 +831,6 @@ class BusinessLogicEngine(BaseEngine):
                     and any(k in _txt.lower() for k in _coupon_kw)
                 ]
 
-                # ③ 重复核销证据：全程零拒绝
                 _reject_kw = ("already", "used", "redeemed", "claimed",
                               "已使用", "已核销", "已领取", "失效")
                 _has_reject = any(
@@ -1034,7 +986,6 @@ class BusinessLogicEngine(BaseEngine):
         return findings
 
     # ============================================================
-    # 辅助方法
     # ============================================================
 
     async def _is_business_param(self, url: str, param: str) -> bool:
@@ -1082,7 +1033,6 @@ class BusinessLogicEngine(BaseEngine):
         return None
 
     # ============================================================
-    # AI 辅助业务逻辑分析（v103）
     # ============================================================
 
     def _get_ai_enabled(self, kwargs: Dict = None) -> bool:
@@ -1118,7 +1068,6 @@ class BusinessLogicEngine(BaseEngine):
         if context is None:
             return sequence
 
-        # 1. recon 发现的 API
         for api in getattr(context, "discovered_apis", []) or []:
             if isinstance(api, str):
                 _add(api, "recon_api")
@@ -1127,11 +1076,9 @@ class BusinessLogicEngine(BaseEngine):
             else:
                 _add(str(api), "recon_api")
 
-        # 2. 感兴趣端点
         for ep in getattr(context, "interesting_endpoints", set()) or set():
             _add(str(ep), "interesting")
 
-        # 3. url_graph（页面链接关系 → 隐含流程次序）
         url_graph = getattr(context, "url_graph", {}) or {}
         for src, links in url_graph.items():
             if not isinstance(links, set):
@@ -1139,7 +1086,6 @@ class BusinessLogicEngine(BaseEngine):
             for link in list(links)[:20]:
                 _add(str(link), "link")
 
-        # 4. 已存储响应（含状态码/角色，可推断流程状态）
         responses = getattr(context, "responses", {}) or {}
         for url, resp in responses.items():
             if not isinstance(resp, dict):
@@ -1175,7 +1121,6 @@ class BusinessLogicEngine(BaseEngine):
             if any(kw in name_lower for kw in STATUS_PARAMS + ["step", "stage", "phase"]):
                 value = values[0] if isinstance(values, (list, tuple)) and values else values
                 fields.append(f"{name}={value}")
-        # 从路径片段兜底提取（如 /order/paid、/checkout/step2）
         try:
             for seg in urlparse(url).path.split("/"):
                 if seg.lower() in STATUS_PARAMS or seg.lower() in ("paid", "completed", "success", "pending", "verified"):
@@ -1204,7 +1149,7 @@ class BusinessLogicEngine(BaseEngine):
                 "state_fields": state_fields,
             })
 
-        # 按业务阶段排序，突出流程顺序
+        # Sorted by business phase, highlighting the process sequence
         stage_order = {name: i for i, name in enumerate(BUSINESS_FLOW_STAGES)}
         steps.sort(key=lambda s: (stage_order.get(s["stage"], 99), s["path"]))
 
@@ -1233,7 +1178,7 @@ class BusinessLogicEngine(BaseEngine):
         steps_text = json.dumps(steps, ensure_ascii=False, indent=1)
         stage_summary = json.dumps(flow.get("stage_summary", {}), ensure_ascii=False)
 
-        # T12: 收口到注册表（bizflow.anomaly），逐字保留、只换引用；失败回退内嵌原文。
+        # T12: Close to the registry (bizflow.anomaly), retain word by word, only change the reference; fallback to embedded original text on failure.
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(

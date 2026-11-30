@@ -30,10 +30,8 @@ from typing import Any, Dict, Optional
 
 __all__ = ["build_evidence_ref", "engine_source_sha", "normalize_for_hash"]
 
-#: 引擎名 → 源文件路径 的惰性缓存（避免每条 finding 都去 glob 一次）
 _ENGINE_SRC_CACHE: Dict[str, Optional[str]] = {}
 
-#: 引擎源文件所在目录（相对项目根）
 _ENGINE_DIRS = ("src/vulnclaw/engines", "src/vulnclaw/modules", "src/vulnclaw/core")
 
 
@@ -70,14 +68,14 @@ def engine_source_sha(engine_name: str) -> str:
     try:
         with open(path, "rb") as f:
             return hashlib.sha256(f.read()).hexdigest()[:16]
-    except Exception:  # noqa: BLE001 - 读不到就不给锚
+    except Exception:  # noqa: BLE001 - Do not provide anchor if unreadable
         return ""
 
 
 def _locate_engine_source(engine_name: str) -> Optional[str]:
     """按引擎名在已知目录里找源文件（同名文件优先，其次 content 里出现该名字）。"""
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    root = os.path.dirname(root)  # -> 项目根
+    root = os.path.dirname(root)
     target = engine_name.lower().replace("-", "_")
     candidates = []
     for rel in _ENGINE_DIRS:
@@ -90,7 +88,6 @@ def _locate_engine_source(engine_name: str) -> Optional[str]:
                     continue
                 full = os.path.join(d, fn)
                 stem = fn[:-3].lower()
-                # 优先：文件名包含引擎名（如 xss → web_xss_engines.py）
                 if target in stem:
                     return full
                 candidates.append(full)
@@ -108,16 +105,14 @@ def build_evidence_ref(finding: Any, observed_at: str = "") -> Dict[str, Any]:
     if not isinstance(finding, dict):
         return {"engine": None, "request": None, "response": None, "observed_at": str(observed_at or "")}
 
-    # —— 引擎锚 ——
     eng = str(finding.get("engine") or finding.get("source") or finding.get("bundle_engine") or "").strip()
     engine_part = None
     if eng:
         engine_part = {
             "name": eng,
-            "src_sha16": engine_source_sha(eng),  # 空串 = 源码锚缺失（如实标注）
+            "src_sha16": engine_source_sha(eng),
         }
 
-    # —— 请求锚 ——
     url = str(finding.get("url") or "").strip()
     param = str(finding.get("parameter") or "").strip()
     payload = str(finding.get("payload") or finding.get("evidence") or "").strip()
@@ -129,7 +124,6 @@ def build_evidence_ref(finding: Any, observed_at: str = "") -> Dict[str, Any]:
             "payload_sha16": _sha16(normalize_for_hash(payload)) if payload else "",
         }
 
-    # —— 响应锚（有则填）——
     resp_text = str(finding.get("response_evidence") or finding.get("evidence") or "").strip()
     response_part = None
     if resp_text:

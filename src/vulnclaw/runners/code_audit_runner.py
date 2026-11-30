@@ -87,7 +87,6 @@ async def run_code_audit(args):
 
 
 
-    # 兼容 Windows 绝对路径（如 c:\path\to\repo）与 Git URL
 
 
 
@@ -175,7 +174,6 @@ async def run_code_audit(args):
 
 
 
-    # Step 1: 克隆仓库
 
 
 
@@ -199,7 +197,7 @@ async def run_code_audit(args):
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -223,7 +221,6 @@ async def run_code_audit(args):
 
 
 
-    # Step 2: Semgrep 扫描
 
 
 
@@ -231,15 +228,9 @@ async def run_code_audit(args):
 
 
 
-        # 2026-10-06 P0 闭环（第三重）：**能力被配置关闭时必须进 errors**。
+        # 2026-10-06 P0 Closed-loop (third level): **Must enter errors when the capability is configured off**.
         #
-        # 事故：`SemgrepAdapter.scan()` 在 `ENABLE_SAST=0` 时
-        # **正常返回 [] 而不抛异常** ⇒ 下面那个 `except Exception` 根本不触发
-        # => errors 里没有 Semgrep 条目
-        # => 摘要上只显示「Semgrep 发现: 0」，读起来像"扫过了、没发现问题"，
-        #    实际是**根本没扫**
-        # => MCP code.audit 的 partial 判定也拿不到依据
-        #    （对照：CodeQL 未安装时是显式 errors.append，所以它能报出来）
+        # Incident: `SemgrepAdapter.scan()` when `ENABLE_SAST=0`
         from vulnclaw.config.settings import settings as _sast_settings
         if not _sast_settings.enable_sast:
             _msg = "Semgrep 未执行（ENABLE_SAST=0，代码审计能力已关闭）"
@@ -287,7 +278,7 @@ async def run_code_audit(args):
 
 
 
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -303,7 +294,7 @@ async def run_code_audit(args):
 
 
 
-            except Exception as e:  # noqa: BLE001 - T15: 单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Single-point exceptions must not interrupt the main process
                 errors.append(f"Semgrep 扫描失败: {e}")
                 print(f"Semgrep 扫描失败: {e}")
 
@@ -313,7 +304,7 @@ async def run_code_audit(args):
 
 
 
-    # Step 2.5: CodeQL 扫描（二进制缺失时警告并跳过，结果与 Semgrep 合并后统一AI 审计
+    # Step 2.5: CodeQL scan (warn and skip if binary is missing, merge results with Semgrep for unified AI audit)
 
 
 
@@ -373,7 +364,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -385,14 +376,12 @@ async def run_code_audit(args):
 
 
 
-    # Step 2.6: Trivy 配置 / IaC 扫描（第四个「声明了但没接上线」的能力）
 
 
 
-    # ⚠️ 同型铁律（照 Semgrep Step 2 的 P0 闭环）：**「没扫」必须进 errors**。
-    # 否则摘要上只显示「Trivy 发现: 0」，读起来像"扫过了、没发现问题"，
-    # 实际是**根本没扫**——这正是 tests/test_sast_clone_workspace_scan.py
-    # 记录的那类事故（"返回空"必须与"扫过但没发现"可区分）。
+    # ⚠️ Homology iron law (following Semgrep Step 2's P0 closed-loop): **'Not scanned' must enter errors**.
+    # Otherwise, only 'Trivy found: 0' is displayed on the summary, which sounds like 'Scanned, no issues found'
+    # Record such incidents ("Return empty" must be distinguishable from "Scanned but not found").
 
 
 
@@ -472,7 +461,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -504,7 +493,6 @@ async def run_code_audit(args):
 
 
 
-    # Step 2.7: Slither Solidity 静态分析（仅使用本地已有 solc，绝不自动下载）
 
 
 
@@ -594,7 +582,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception as e:  # noqa: BLE001 - 单点异常不得中断主流程；SKIPPED 原因必须进 errors
+        except Exception as e:  # noqa: BLE001 - Single-point exceptions must not interrupt the main process; SKIPPED reasons must go into errors
 
 
 
@@ -608,7 +596,7 @@ async def run_code_audit(args):
 
 
 
-    # Step 3: 依赖扫描
+    # Step 3: Dependency scan
 
 
 
@@ -640,7 +628,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -664,7 +652,6 @@ async def run_code_audit(args):
 
 
 
-    # Step 4: AI 审计
 
 
 
@@ -720,7 +707,7 @@ async def run_code_audit(args):
 
 
 
-                            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -736,7 +723,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -768,7 +755,6 @@ async def run_code_audit(args):
 
 
 
-    # Step 5: 保存 patch
 
 
 
@@ -820,7 +806,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -832,7 +818,6 @@ async def run_code_audit(args):
 
 
 
-    # Step 6: 生成报告
 
 
 
@@ -940,9 +925,7 @@ async def run_code_audit(args):
 
 
 
-    # 2026-09-18：文件名必须唯一。原实现只到秒级 ⇒ 同一仓库在同一秒内并发审计 /
-    # 重跑会算出同一路径，后一次静默覆盖前一次报告（数据丢失）。
-    # 后缀 = PID + 微秒取模，跨进程与同进程重复调用均不重名。
+    # 2026-09-18: File names must be unique. Original implementation only to second level ⇒ Concurrent auditing / within the same second in the same repository
     _uniq = f"{os.getpid()}{time.time_ns() % 1000000:06d}"
     json_path = report_dir / f"code_audit_{target_name}_{timestamp}_{_uniq}.json"
 
@@ -980,7 +963,7 @@ async def run_code_audit(args):
 
 
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -992,7 +975,6 @@ async def run_code_audit(args):
 
 
 
-    # Step 7: 执行报告
 
 
 
@@ -1092,7 +1074,6 @@ async def run_code_audit(args):
 
 
 
-    # 保存完整日志
 
 
 
@@ -1182,7 +1163,6 @@ async def run_code_audit(args):
 
     print("代码审计完成")
 
-    # 结构化摘要落盘：供 MCP / 外部程序读取（CLI 仍返回 exit code，不受影响）
     try:
         summary_path = report_dir / "code_audit_summary.json"
         with open(summary_path, "w", encoding="utf-8") as _sf:
@@ -1228,7 +1208,7 @@ async def run_code_audit(args):
 
 
 
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
 
 
 
@@ -1240,20 +1220,15 @@ async def run_code_audit(args):
 
 
 
-    # 2026-10-04：退出码。此前**恒定 return 0**，即使 `errors` 非空（克隆失败 /
-    # Semgrep 崩/ CodeQL 缺失 / AI 审计异常）也报成功 ⇒ CI 与自动化**无法检出失败**。
+    # 2026-10-04: Exit codes. Previously **always return 0**, even if `errors` is not empty (clone failure /
+    # Semgrep crash/ CodeQL missing / AI audit exception) reported success ⇒ CI and automation **cannot detect failure**.
     #
-    # 为什么不直接改成 `return 1 if errors else 0`：
-    #   `tests/test_scan_main.py::test_semgrep_missing_degrade` 把
-    #   「semgrep 缺失 + errors 非空 => 退出码 0」当作**正常降级路径**断言。
-    #   改默认值等于单方面变更 CLI 契约 ⇒ 必须先有"致命 vs 可降级"的口径定义（产品决策）。
+    # Changing the default value is a unilateral change to the CLI contract ⇒ There must be a definition of "critical vs degradable" (product decision).
     #
-    # 因此采取**渐进式**：默认行为**分毫未变**（仍 return 0，不撞任何现有测试），
-    # 仅在显式开启严格模式时按 `errors` 返回非零，让 CI 能自己选择口径：
     #     python -m vulnclaw.runners.code_audit_runner <repo> --strict-exit
     #     CODE_AUDIT_STRICT_EXIT=1 python -m vulnclaw.runners.code_audit_runner <repo>
-    # 注意 `errors` 本身早已在**三处可见**（报告 dict `errors` 字段、markdown「错误明细」
-    # 章节、控制台 `⚠️ 错误: N`），所以不存在"失败不可见"的问题，缺的只是退出码语义。
+    # Note that `errors` itself is already visible in **three places** (report dict `errors` field, markdown "error details"
+    # section, console `⚠️ Error: N`), so there is no "failure invisible" issue; what is missing is just the semantics of the exit code.
     if _strict_exit_requested() and errors:
         print(f"❌ 严格模式：{len(errors)} 个错误，退出码 1", file=sys.stderr)
         return 1
@@ -1264,6 +1239,5 @@ def _strict_exit_requested() -> bool:
     """是否要求"有错误即非零退出"（默认关闭，保持历史契约不变）。"""
     if os.environ.get("CODE_AUDIT_STRICT_EXIT", "").strip().lower() in ("1", "true", "yes", "on"):
         return True
-    # 命令行开关：宽松匹配，避免 `in` 误伤 argv 里恰好含 "strict" 的仓库名
     return any(str(a).lstrip("-").lower() in ("strict-exit", "strict_exit")
                for a in sys.argv[1:])

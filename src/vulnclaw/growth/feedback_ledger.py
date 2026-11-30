@@ -28,7 +28,7 @@ import uuid
 from typing import Any, Dict, List, Optional
 
 _UUID_LIKE = re.compile(r"[0-9a-f]{8,12}(?:[-_][0-9a-f]{4,16}){0,3}")
-_FEEDBACK_PATH: Optional[str] = None  # 测试可 monkeypatch
+_FEEDBACK_PATH: Optional[str] = None
 _LOCK = threading.Lock()
 
 
@@ -65,7 +65,6 @@ class FeedbackLedger:
         self._path = os.path.abspath(path or _default_path())
         os.makedirs(os.path.dirname(self._path), exist_ok=True)
 
-    # ---------------- 写入 ----------------
     def record(self, fact: Dict[str, Any]) -> None:
         """追加一条经验事实（自动补 ts/id，未提供时）。"""
         fact = dict(fact or {})
@@ -126,8 +125,6 @@ class FeedbackLedger:
             elif f.get("verified") is False or f.get("confirmed") is False:
                 v = "fp"
             else:
-                # 中文 confidence（"高/中/低"）此前不匹配 ("high", 1) → 真实报告
-                # 全被判成 miss（弱证据），飞轮只能收废料。补齐中英口径。
                 _conf = str(f.get("confidence") or "").strip().lower()
                 v = ("confirm" if (f.get("confidence") in (1,)
                                    or _conf in ("high", "confirmed", "verify", "true", "高", "确信"))
@@ -190,7 +187,6 @@ class FeedbackLedger:
         self.record(fact)
         return True
 
-    # ---------------- 读取 ----------------
     def rows(self) -> List[Dict[str, Any]]:
         """读全量事实（追加式账本，MVP 量级线性扫描安全）。"""
         if not os.path.exists(self._path):
@@ -253,7 +249,9 @@ class FeedbackLedger:
         for r in self.rows():
             if str(r.get("kind", "")) != "finding":
                 continue
-            if str(r.get("verdict")) not in ("fp",):
+            # 2026-11-22 P1 修复：verify 的 rejected（AI 判误报）与 fp（人工标记）同语义
+            # ——否则账本"燃料为零"（审计结论：消费侧真实、写侧断裂）
+            if str(r.get("verdict")) not in ("fp", "rejected"):
                 continue
             vt = str(r.get("vuln_type", "")).strip().lower()
             np_ = _norm_param(r.get("param"))
@@ -263,7 +261,6 @@ class FeedbackLedger:
             shadow[key] = shadow.get(key, 0) + 1
         return sorted(key for key, n in shadow.items() if n >= min_shadow)
 
-    # ---------------- 摘要 ----------------
     def snapshot(self) -> Dict[str, Any]:
         rows = self.rows()
         by_verdict: Dict[str, int] = {}

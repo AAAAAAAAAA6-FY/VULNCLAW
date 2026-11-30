@@ -33,15 +33,12 @@ from typing import Any, Dict, List, Optional
 
 from vulnclaw.core.logger import logger
 
-# 进程隔离工作目录根（落盘收敛到 _runtime_cache）
 SBOX_ROOT = os.path.join("_runtime_cache", "sandbox")
-# 默认超时 / 输出上限（可按调用覆盖）
+# Default timeout/output limit (can be overridden by call).
 SBOX_TIMEOUT = int(os.getenv("VULNCLAW_SBOX_TIMEOUT", "30"))
 SBOX_MAX_OUTPUT = int(os.getenv("VULNCLAW_SBOX_MAX_OUTPUT", "8192"))
 
-# 危险命令前缀：PoC 脚本本身可执行任意语言代码（隔离保证安全），但若载荷是
-# 命令行字符串，直接禁止高危外壳命令族（横向/破坏类），仅允许脚本解释器类。
-# 判定时忽略平台扩展名（python.exe / py.exe 与 python 等同）。
+# Command line string, directly prohibit high-risk shell command families (horizontal/destroying), only allow script interpreter class.
 _ALLOWED_SCRIPT_BINS = {"python", "python3", "py", "pythonw", "bash", "sh", "node", "php", "perl", "ruby"}
 
 _docker_cache: Dict[str, Any] = {"checked": False, "ok": None, "ts": 0.0}
@@ -61,8 +58,6 @@ async def _probe_docker_async(docker_bin: str, timeout: int) -> bool:
         await proc.wait()
         return False
     except asyncio.CancelledError:
-        # 2026-10-04：取消路径——`except Exception`（调用方 docker_available）捕不到
-        # CancelledError ⇒ docker version 探测进程继续在后台跑。裸 raise 保持取消语义。
         proc.kill()
         raise
     return proc.returncode == 0 and bool(out and out.strip())
@@ -92,7 +87,7 @@ def docker_available(timeout: int = 5) -> bool:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
                     ok = bool(ex.submit(
                         asyncio.run, _probe_docker_async(docker_bin, timeout)).result())
-        except Exception as exc:  # noqa: BLE001 - 探测失败一律"不可用"，不进主流程
+        except Exception as exc:  # noqa: BLE001 - Mark as 'unavailable' for all detection failures, do not enter the main process.
             logger.debug(f"Docker 探测失败（视为不可用）: {exc}")
             ok = False
     _docker_cache["checked"] = True
@@ -125,7 +120,7 @@ def _target_in_scope(url: str) -> bool:
         return True
     try:
         from vulnclaw.core.http_client import url_in_scope
-        return bool(url_in_scope(url))  # 支持域名/子域/通配/CIDR/IP
+        return bool(url_in_scope(url))
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             f"🚫 [Sandbox] allowed_scope 校验异常 → fail-closed 拒绝执行: "
@@ -186,9 +181,7 @@ async def run_isolated(
                     "error": f"isolated 执行超时 ({timeout}s)", "cmd": " ".join(argv),
                     "duration": round(time.time() - started, 2)}
         except asyncio.CancelledError:
-            # 2026-10-04：取消路径下 `except Exception` 捕不到 CancelledError
-            # （BaseException 子类）⇒ PoC 子进程继续在后台跑并占住 workdir 句柄，
-            # Windows 上后续 rmtree 静默失败。裸 raise 保持取消语义。
+            # Silent failure of rmtree on Windows. Use bare raise to maintain cancellation semantics.
             proc.kill()
             raise
         stdout = out.decode("utf-8", "ignore")

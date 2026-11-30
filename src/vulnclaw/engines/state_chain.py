@@ -18,7 +18,11 @@ StateChainEngine —— 状态链/多步漏洞引擎
   - 二次触发必须用随机唯一标记 + 严格在"非注入页面"检出才算证据；
     拿不到 endpoints 列表时按通用只读路径惯例派生同源候选（仍需正文出现
     本次随机标记才报），而不是直接放弃该分支。
-  - 越序直达必须有 has_response_diff 支持 + 登录词过滤；模糊场景一律不报。
+  - 越序直达必须**服务端真的执行了终态业务动作**（业务提交证据）才算命中；
+    "业务正常的前置校验失败"（403/409/请先完成支付/invalid state/已发货终态）与
+    "2xx 但只有 ack 没有提交证据"都一律不报。登录页对照差异只保留给 HTML 业务页，
+    且必须先通过前置条件/拒绝判定；JSON 响应不再走该启发式。
+    （历史缺陷：只要 2xx + 与登录页差异 >30% 就报 Medium，且只做 GET、不看业务语义。）
   - 异常全部 try/except，只记 debug，不 re-raise。
 """
 import asyncio
@@ -28,48 +32,88 @@ from typing import Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 from vulnclaw.core.logger import logger
-from vulnclaw.core.utils import async_get, build_attack_url
-from vulnclaw.engines.base import BaseEngine
+from vulnclaw.core.utils import async_get, async_post, build_attack_url
+from vulnclaw.engines.base import BaseEngine, is_transport_sentinel
 
 
 __all__ = ['StateChainEngine']
 
 
-# 阶段类端点关键字（越序直达启发）。reset/charge/coupon 同属业务流程阶段词
-# （凭据重置/扣费/优惠券核销），与 pay/checkout 同级；词表只决定"探不探"，
-# 是否判漏洞仍由下方证据门（自证供认串 / 登录页对照）把守。
-_STAGE_KEYWORD_RE = re.compile(
-    r"(?:/|^)(?:step|confirm|pay|checkout|admin|verify|finalize|commit|complete|activate|reset|charge|coupon)(?:/|$|[_-])",
-    re.IGNORECASE,
-)
-# 存储标记：stchain_ + 8 位 hex，精确随机，防止与其他引擎探测串扰
 _MARKER_RE = re.compile(r"stchain_[0-9a-f]{8}\b")
-# 消费端 5xx 时，仅当正文同时带数据库/异常指示物才承认二次触发：
-# 存储内容把后续查询/渲染打破时，消费端往往正是以错误页响应的。
-# 只有错误指示物而没有本次标记，绝不报（防"任意 500 页"被当成漏洞）。
 _ERROR_INDICATORS = (
     "sql", "sqlite", "mysql", "mariadb", "postgres", "syntax error",
     "query", "database", "exception", "traceback", "ora-", "pg_",
     "数据库", "语法错误", "异常",
 )
-#: scan() 路径最多做多少组「注入 + 回读」闭环（守住请求预算）。
 _SCAN_MAX_PAIRS = 4
-#: 无消费端点清单时派生同源只读路径的后缀（行业惯例，非任何具体靶场路径）。
 _READ_PATH_SUFFIXES = ("list", "all", "view", "show", "detail", "search", "index")
-# 登录/未授权关键词（出现即视为受保护，不报越序）
 _LOGIN_KEYWORDS = (
     "login", "signin", "sign in", "请登录", "登录",
     "unauthorized", "unauthenticated", "forbidden access",
 )
-# 服务端自证越序的供认串：正文里明确声明"未校验状态/身份即执行"（如
-# "(impersonated …)"、"(state bypass)"、"as admin"）。这类小响应（纯文本/
-# JSON 型业务端点）不满足 len>200 + 登录页对照的形态假设，但供认串本身
-# 就是状态校验缺失的直接证据，值得单独走一条取证路径。
-# 判据必须锚定括号供认形态或明确的身份越权短语，裸词（"bypass" 出现在
-# 参数回显里、"admin" 出现在导航菜单里）绝不匹配 —— 否则纯回显端点会
-# 被误报成越序。
+# Criteria must be anchored to recognized forms or explicit identity phrases, bare words ("bypass" appearing
+# In parameter echo, "admin" in navigation menu) do not match - otherwise pure echo endpoints would
 _SELF_ATTEST_RE = re.compile(
     r"\(\s*(?:impersonated|state[ _-]*bypass|auth[ _-]*bypass|no[ _-]*session|without[ _-]*session)",
+    re.IGNORECASE,
+)
+
+# ---- 阶段响应裁决（2026-11-19）：区分"业务正常的前置校验失败"与"真的越序执行" ----
+# 终态/资金类阶段：一旦被越序执行即产生不可逆业务后果 ⇒ High；其余阶段页 ⇒ Medium。
+_HIGH_RISK_STAGE_RE = re.compile(
+    r"(?:^|/)(?:pay|payment|charge|ship|shipping|deliver|delivery|withdraw|payout|"
+    r"refund|transfer|settle|settlement|finalize|commit|approve|release)(?:/|$|[_.-])",
+    re.IGNORECASE,
+)
+_STAGE_KEYWORD_RE = re.compile(
+    r"(?:/|^)(?:step|confirm|pay|payment|checkout|ship|shipping|deliver|withdraw|"
+    r"payout|refund|transfer|settle|admin|verify|finalize|commit|complete|activate|"
+    r"reset|charge|coupon)(?:/|$|[_-])",
+    re.IGNORECASE,
+)
+# 前置条件 / 状态拒绝：这些是**正确实现**的表征，出现即不得报绕过。
+_PRECONDITION_RES = (
+    re.compile(r"请\s*先\s*(?:完成|进行|通过)?\s*(?:登录|下单|支付|验证|认证|绑定|签署)"),
+    re.compile(r"前置(?:步骤|条件|流程|校验)"),
+    re.compile(r"未(?:完成)?(?:支付|下单|登录|验证)"),
+    re.compile(r"(?:订单|资源|对象|记录)(?:不存在|未找到)"),
+    re.compile(r"状态(?:不允许|不合法|非法|校验失败|异常)"),
+    re.compile(r"(?:无法|禁止|不能|不允许)(?:发货|提现|支付|退款|下单)"),
+    re.compile(r"已(?:发货|支付|提现|完成|处理|领取|关闭)"),
+    re.compile(r"重复(?:提交|请求)"),
+    re.compile(r"\brequired_step\b"),
+)
+_PRECONDITION_EN_RE = re.compile(
+    r"(?:precondition|previous\s+step|prior\s+step|step\s*\d+\s*required|"
+    r"invalid\s+(?:state|transition|status)|order\s+not\s+found|resource\s+not\s+found|"
+    r"already\s+(?:shipped|paid|processed|completed|withdrawn)|not\s+(?:yet\s+)?paid|"
+    r"missing\s+(?:order|step|token)|illegal\s+state|out\s+of\s+order|"
+    r"\"replayed\"\s*:\s*true|\"idempotent\"\s*:\s*true)",
+    re.IGNORECASE,
+)
+# 业务提交证据：服务端**执行了阶段动作**的结构化/明确表征（不是"页面看起来像"）。
+_COMMIT_RES = (
+    re.compile(
+        r'"\s*?(?:success|ok|shipped|paid|withdrawn|completed|settled)\s*"?\s*:\s*'
+        r'(?:true|1|"(?:true|ok|success|shipped|paid|withdrawn|completed|settled|done)")',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'"\s*?(?:status|state)\s*"?\s*:\s*"'
+        r'(?:shipped|paid|withdrawn|completed|settled|refunded|done|success|ok)"',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'"\s*?(?:shipment_id|trade_no|transaction_id|payout_id|receipt_id|delivery_no)'
+        r'\s*"?\s*:\s*"[^"]{3,}"',
+        re.IGNORECASE,
+    ),
+    re.compile(r"发货成功|提现成功|支付成功|退款成功|执行成功|操作成功"),
+)
+_UNICODE_ESC_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_STAGE_ID_RE = re.compile(
+    r"(?:shipment_id|order_id|order_no|trade_no|transaction_id|payout_id|receipt_id|delivery_no)"
+    r"\"?\s*[:=]\s*\"?([A-Za-z0-9_-]{3,})",
     re.IGNORECASE,
 )
 
@@ -80,17 +124,12 @@ class StateChainEngine(BaseEngine):
     name: str = "state_chain"
     description: str = "状态链/多步漏洞引擎（二次存储触发 / 越序直达）"
 
-    # 每个 URL 最多额外探测请求数（幂等控制，绝不放大流量）
     _MAX_PROBE_PER_URL: int = 3
-    # 消费端点回读上限：调用方给了清单时按 _MAX_PROBE_PER_URL-1 收紧（尊重预算）；
-    # 没有清单、靠 _READ_PATH_SUFFIXES 派生的候选时允许扫完整个派生集，
-    # 否则 7 个后缀里第 6 个之后的只读面（典型 search 类消费端）永远看不到。
-    # 上限仍是常数（_READ_PATH_SUFFIXES 长度），不随目标规模放大。
+    # Otherwise, the read-only surface after the 6th suffix in the 7 suffixes (typical search consumer end) can never be seen.
     _MAX_DERIVED_CONSUMERS: int = len(_READ_PATH_SUFFIXES)
     _STEP: float = 0.05
 
     # ------------------------------------------------------------------
-    # 公共入口
     # ------------------------------------------------------------------
     async def check(
         self,
@@ -104,8 +143,6 @@ class StateChainEngine(BaseEngine):
         """参数级入口：二次存储触发（重点）+ 越序直达。"""
         findings: List[Dict] = []
 
-        # 1) 二次/存储型触发：消费端点清单优先用调用方给的，
-        #    空则由 _detect_second_order 内部按通用只读路径惯例派生同源候选。
         endpoints = kwargs.get("endpoints") or kwargs.get("consumers") or []
         second_order = await self._detect_second_order(
             url, param, parsed_query, endpoints, session
@@ -113,14 +150,19 @@ class StateChainEngine(BaseEngine):
         if second_order:
             findings.append(second_order)
 
-        # 2) 越序直达 / 状态校验缺失
-        bypass = await self._detect_bypass(url, session)
+        bypass = await self._detect_bypass(
+            url,
+            session,
+            method=kwargs.get("method") or "GET",
+            json_body=kwargs.get("json") or kwargs.get("json_body"),
+            data=kwargs.get("data"),
+            headers=kwargs.get("headers"),
+        )
         if bypass:
             findings.append(bypass)
 
         if not findings:
             return None
-        # 参数级入口单条返回（二次触发证据最显著优先）
         return findings[0]
 
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
@@ -140,12 +182,6 @@ class StateChainEngine(BaseEngine):
         findings: List[Dict] = []
 
         pairs = self._writer_pairs(kwargs)
-        # 2026-10-21：编排层给的 endpoints 就是**写入端池本身**
-        # （phases_executor.py:2561-2565 走 _global_scan_endpoints）。把它原样当
-        # 消费端清单 = 拿写入面当回读面：派生的兄弟只读路径一个都轮不到，
-        # 二次触发分支恒 0 命中。现在消费端 = 本写入端派生的只读候选在前 +
-        # 调用方清单里**非写入端**的条目在后；两者都空时传空清单，
-        # _detect_second_order 会退回它自己的派生。
         passed = [
             str(e).strip()
             for e in (kwargs.get("endpoints") or kwargs.get("consumers") or [])
@@ -156,9 +192,6 @@ class StateChainEngine(BaseEngine):
         pools: Dict[str, List[str]] = {}
         probed = 0
         for u, param, pq in pairs:
-            # 预算卡的是**探测组数**而不是命中数：命中数由目标决定，探测组数
-            # 才是请求量的真正上界（每组 1 次注入 + 若干次回读）。之前卡命中数
-            # => 一个都没命中的目标会把端点池逐个探完，请求量随端点池规模膨胀。
             if probed >= _SCAN_MAX_PAIRS:
                 break
             key = (self._path_of(u), param)
@@ -188,14 +221,21 @@ class StateChainEngine(BaseEngine):
                     consumer_budget=self._MAX_DERIVED_CONSUMERS
                     + (self._MAX_PROBE_PER_URL - 1),
                 )
-            except Exception as exc:  # noqa: BLE001 - 单点异常不拖垮整轮
+            except Exception as exc:  # noqa: BLE001 - Single-point exceptions do not bring down the entire round
                 logger.debug(f"state_chain scan 二次触发探测 {u} 失败: {exc}")
                 continue
             if hit:
                 hit.setdefault("engine", self.name)
                 findings.append(hit)
 
-        bypass = await self._detect_bypass(target, session)
+        bypass = await self._detect_bypass(
+            target,
+            session,
+            method=kwargs.get("method") or "GET",
+            json_body=kwargs.get("json") or kwargs.get("json_body"),
+            data=kwargs.get("data"),
+            headers=kwargs.get("headers"),
+        )
         if bypass:
             findings.append(bypass)
         logger.debug(f"StateChainEngine.scan: {len(findings)} findings")
@@ -251,7 +291,6 @@ class StateChainEngine(BaseEngine):
         return out
 
     # ------------------------------------------------------------------
-    # 1) 二次/存储型触发
     # ------------------------------------------------------------------
     async def _detect_second_order(
         self,
@@ -262,15 +301,10 @@ class StateChainEngine(BaseEngine):
         session,
         consumer_budget: Optional[int] = None,
     ) -> Optional[Dict]:
-        # 消费端点清单为空时派生同源只读候选；**候选只是省掉「看不见」的代价，
-        # 判定仍要求正文出现本次随机标记**，所以放行不等于放宽。
         consumers = [e for e in (endpoints or []) if e]
         if not consumers:
             consumers = self._derived_read_urls(url)
-        # 调用方给了清单 → 尊重它给的预算；只读候选是自己派生的 → 扫完整个派生集。
-        # 调用方（scan）显式传了预算就照办：scan() 的消费池 = 派生候选在前 +
-        # 调用方清单里的非写入端在后，两段都要给够额度，否则 search 类只读面
-        # 会被前一段挤掉。上限仍是常数，绝不随目标规模放大。
+        # Non-writable ends in the caller list are at the end, both segments must have enough quota, otherwise the search read-only surface
         if consumer_budget is None:
             consumer_budget = (
                 self._MAX_PROBE_PER_URL - 1
@@ -278,37 +312,28 @@ class StateChainEngine(BaseEngine):
                 else self._MAX_DERIVED_CONSUMERS
             )
         if not consumers:
-            return None  # 连候选都派生不出（无路径/无主机）-> 跳过（宁缺毋滥）
+            return None
 
-        token = "stchain_" + secrets.token_hex(4)  # 精确随机 8 hex
-        # 载荷 = 标记 + 一个引号和一个注释尾巴。裸标记只能验证「原样回显」，
-        # 而二阶注入的典型形态是「存储值被拼进查询」——不带引号的干净值永远
-        # 拼不出语法错误，5xx 报错面永不出现（真靶场 /notes/search 就是这种
-        # 形态：存储值含单引号才回 SQLite 报错）。引号放标记之后，
-        # _MARKER_RE 仍能命中，证据语义不变，误报口径也不变。
+        token = "stchain_" + secrets.token_hex(4)
+        # Cannot compile syntax error, 5xx error surface never appears (true target field /notes/search is like this
+        # Form: Only SQLite reports an error if the stored value contains a single quote. Quotation marks are placed after the tag,
         payload = f"{token}'-- "
         cur_path = self._path_of(url)
         current_paths = {cur_path}
 
-        # 注入标记载荷（单次）
         try:
             inject_url = build_attack_url(url, param, payload, parsed_query)
-            # no_dedup=True：证据必须是**本次**的新鲜观测。core/utils.py:2701-2708
-            # 的去重层对「方法+URL+体+头」相同的请求回放首次响应，于是同一端点
-            # 第二轮的注入/回读拿到的是上一轮旧正文 => 标记「不落地」判不出来；
-            # core/utils.py:2695-2700 注释已把该旁路写成证据路径的用途。
+            # no_dedup=True: Evidence must be a**new observation** this time. core/utils.py:2701-2708
             inject_resp = await async_get(
                 inject_url, session=session, timeout=10, no_retry=True, no_dedup=True,
             )
             await asyncio.sleep(self._STEP)
             if not isinstance(inject_resp, tuple) or not inject_resp:
                 return None
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - tolerant path, single point exception must not interrupt the main process
             logger.debug(f"state_chain 二次注入失败: {exc}")
             return None
 
-        # 消费端点（外部清单 ≤ _MAX_PROBE_PER_URL-1 个 = 2 个；派生候选最多
-        # _MAX_DERIVED_CONSUMERS 个，仍是常数上限）
         consumer_hits: List[Tuple[str, int, str]] = []
         for ep in list(consumers)[:consumer_budget]:
             try:
@@ -316,7 +341,7 @@ class StateChainEngine(BaseEngine):
                     ep, session=session, timeout=10, no_retry=True, no_dedup=True,
                 )
                 await asyncio.sleep(self._STEP)
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - tolerant path, single point exception must not interrupt the main process
                 logger.debug(f"state_chain 消费端点请求失败: {exc}")
                 continue
             if not isinstance(resp, tuple) or len(resp) < 2:
@@ -324,14 +349,11 @@ class StateChainEngine(BaseEngine):
             status = resp[0]
             text = resp[1] or ""
             if str(status)[0] == "4":
-                continue  # 4xx 未授权/不存在 -> 不是消费面
+                continue
             if self._path_of(ep) in current_paths:
-                continue  # 跳过当前注入页面
+                continue
             if not _MARKER_RE.search(text):
-                continue  # 没有本次标记 -> 什么都没证明
-            # 5xx 只有同时带错误/数据库指示物时才算消费证据：存储内容打破下游
-            # 查询时消费端恰以错误页/500 响应，这是二阶注入的典型形态；
-            # 而任意 500 页只要没带本次标记，上面那一步就已经挡掉了。
+                continue
             if str(status)[0] == "5" and not self._has_error_indicator(text):
                 continue
             consumer_hits.append((ep, status, text))
@@ -341,7 +363,6 @@ class StateChainEngine(BaseEngine):
 
         consumer_url, status, text = consumer_hits[0]
         snippet = self._snippet(text, token, 40)
-        # 2xx = 正常回显；5xx = 错误页里也能看到本次标记（下游被打断）
         is_stored = str(status)[0] == "2"
         return {
             "type": "stored_second_order",
@@ -378,76 +399,97 @@ class StateChainEngine(BaseEngine):
         return any(k in low for k in _ERROR_INDICATORS)
 
     # ------------------------------------------------------------------
-    # 2) 越序直达 / 状态校验缺失
+    # 状态机跳过（越序直达）
     # ------------------------------------------------------------------
-    async def _detect_bypass(self, url: str, session) -> Optional[Dict]:
+    async def detect_state_skip(
+        self,
+        url: str,
+        session=None,
+        method: str = "GET",
+        data=None,
+        json_body=None,
+        headers=None,
+        **kwargs
+    ) -> Optional[Dict]:
+        """公开入口：状态机跳过（越序直达）判定，返回 finding 或 None（fail-closed）。
+
+        判定链：
+          1. 只对阶段端点（step/pay/ship/withdraw/finalize…）探测，其它路径不入口；
+          2. 请求必须带**真实方法/表单体**——状态跳过多发生在 POST 业务动作上，
+             只发 GET 会拿到 405/空壳并把"没发对请求"记成"没有漏洞"（历史漏报）；
+          3. 响应先做阶段裁决，而不是"响应不同就报"：
+               denied(3xx/4xx)          → 服务端正确拒绝，不报；
+               server_error(5xx)        → 不可裁决，不报；
+               precondition(前置校验失败)→ **业务正常行为**，不报；
+               committed(业务提交证据)   → 命中（终态/资金类阶段 High，其余 Medium）；
+               inconclusive(2xx 无提交证据) → 仅允许"服务端自证"与
+                                            "HTML 业务页 vs 登录页"两条历史通道，
+                                            JSON 响应不再走启发式。
+        """
+        try:
+            hit = await self._detect_bypass(
+                url,
+                session,
+                method=method,
+                json_body=json_body,
+                data=data,
+                headers=headers,
+            )
+        except Exception as exc:  # noqa: BLE001 - 单点异常不得打断调用方
+            logger.debug(f"state_chain 状态跳过判定失败: {exc}")
+            return None
+        if hit:
+            hit.setdefault("engine", self.name)
+        return hit
+
+    async def _detect_bypass(
+        self,
+        url: str,
+        session,
+        method: str = "GET",
+        json_body=None,
+        data=None,
+        headers=None,
+    ) -> Optional[Dict]:
         path = self._path_of(url)
         if not _STAGE_KEYWORD_RE.search(path):
-            return None  # 非阶段类端点，不做越序探测
-
-        # 直接请求（无前置状态/ Cookie）
-        try:
-            resp = await async_get(url, session=session, timeout=10, no_retry=True)
-            await asyncio.sleep(self._STEP)
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
-            logger.debug(f"state_chain 越序探测失败: {exc}")
-            return None
-        if not isinstance(resp, tuple) or len(resp) < 2:
-            return None
-        status = resp[0]
-        text = resp[1] or ""
-
-        # (b) 非 4xx/3xx 跳转，且为 2xx 业务页
-        if not (200 <= status < 300):
             return None
 
-        # (b+) 服务端自证越序：响应正文明确供认"未校验状态/身份即执行"。
-        # 小响应（纯文本/JSON 型业务端点）不满足"业务页 len>200 + 登录页对照"
-        # 的形态假设，但供认串本身就是状态校验缺失的直接证据 —— 跳过形态门
-        # 直接取证。判据锚定括号供认形态（"(impersonated …)"、"(state bypass)"），
-        # 裸词不匹配（如参数回显里恰好出现 bypass 字样），避免把纯回显当证据；
-        # 守卫用例 test_state_chain_no_fp_on_tiny_reflect 钉住无供认串的小响应仍判 None。
-        if _SELF_ATTEST_RE.search(text):
-            return {
-                "type": "state_order_bypass",
-                "severity": "Medium",
-                "title": "越序直达 / 状态校验缺失（State Chain）",
-                "description": (
-                    f"阶段端点 {url} 可在无前置状态/Cookie 的情况下直接访问并返回 HTTP {status}，"
-                    f"响应正文自证未校验状态即执行业务（供认串 {_SELF_ATTEST_RE.search(text).group(0)!r}），"
-                    f"说明该端点缺少状态校验，攻击者可跳过前置步骤直达关键业务逻辑。"
-                ),
-                "evidence": (
-                    f"直接请求 {url} 返回 HTTP {status}（len={len(text)}），"
-                    f"正文含服务端自证供认串：{text[:120]!r}"
-                ),
-                "remediation": (
-                    "对阶段端点增加会话/状态/权限校验，未经前置流程直接访问时返回 302/403，"
-                    "并校验步骤令牌与角色权限。"
-                ),
-                "recommendation": (
-                    "按业务流程前置条件校验令牌、步骤状态与用户身份，禁止越序直达关键业务端点。"
-                ),
-                "url": url,
-                "parameter": "",
-                "method": "GET",
-                "confidence": "medium",
-                "cvss": 5.0,
-            }
+        probed = await self._stage_probe(url, session, method, json_body, data, headers)
+        if probed is None:
+            return None
+        status, text = probed
+        if is_transport_sentinel(status, text):
+            return None
 
-        # 业务页面形态：非登录/错误页，长度足够
+        verdict = self._classify_stage_response(status, text)
+        if verdict == "committed":
+            return self._build_skip_finding(url, status, text, method)
+        if verdict != "inconclusive":
+            # denied / precondition / server_error 都是**正确实现**或不可裁决，一律不报
+            logger.debug(f"state_chain {url} 阶段裁决={verdict}，不产出")
+            return None
+
+        # 通道 1 · 服务端自证越序：正文自述 impersonated / state bypass…（强证据，与长度无关；
+        # test_state_chain_no_fp_on_tiny_reflect 钉住"无供认串的小响应仍判 None"）
+        attest = _SELF_ATTEST_RE.search(text)
+        if attest:
+            return self._build_self_attest_finding(url, status, text, method, attest.group(0))
+
+        # 通道 2 · HTML 业务页 vs 登录页差异。JSON 响应**不再**参与该启发式：
+        # 历史事故：2xx 的 JSON 软错误信封（code/message）长度 >200、与登录页差异大 ⇒ 直接误报。
+        if self._looks_json(text):
+            return None
         if len(text) <= 200:
             return None
-        # (c) 不含登录关键词
         if self._has_login_keywords(text):
             return None
 
-        # 正常流程首步应为登录/前置页 -> 探测登录端点
         login_url = self._login_url(url)
         try:
             login_resp = await async_get(login_url, session=session, timeout=10, no_retry=True)
             await asyncio.sleep(self._STEP)
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - tolerant path, single point exception must not interrupt the main process
             logger.debug(f"state_chain 登录端点探测失败: {exc}")
             return None
         if not isinstance(login_resp, tuple) or len(login_resp) < 2:
@@ -457,14 +499,13 @@ class StateChainEngine(BaseEngine):
         if not login_status or not self._has_login_keywords(login_text):
             return None
 
-        # (a) 业务页 vs 登录页差异显著
         try:
             has_diff, ratio = self.has_response_diff(
                 (status, text, {}),
                 (login_status, login_text, {}),
                 threshold=0.3,
             )
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.debug(f"state_chain 差异判定失败: {exc}")
             return None
         if not has_diff:
@@ -492,13 +533,194 @@ class StateChainEngine(BaseEngine):
             ),
             "url": url,
             "parameter": "",
-            "method": "GET",
+            "method": str(method or "GET").upper(),
             "confidence": "medium",
             "cvss": 5.0,
+            "state_skip_channel": "html_login_diff",
         }
 
     # ------------------------------------------------------------------
-    # 工具方法
+    # 阶段裁决 / 探测原语
+    # ------------------------------------------------------------------
+    async def _stage_probe(
+        self,
+        url: str,
+        session,
+        method: str = "GET",
+        json_body=None,
+        data=None,
+        headers=None,
+    ) -> Optional[Tuple[int, str]]:
+        """按真实方法发一次阶段请求，返回 (status:int, text:str)；失败返回 None。"""
+        verb = str(method or "GET").upper()
+        try:
+            if verb == "GET":
+                resp = await async_get(
+                    url, session=session, headers=headers, timeout=10,
+                    no_retry=True, no_dedup=True,
+                )
+            else:
+                resp = await async_post(
+                    url, data=data, json=json_body, session=session, headers=headers,
+                    timeout=10, no_retry=True, no_dedup=True,
+                )
+            await asyncio.sleep(self._STEP)
+        except Exception as exc:  # noqa: BLE001 - 容错路径：单点异常不得打断主流程
+            logger.debug(f"state_chain 越序探测失败: {exc}")
+            return None
+        if not isinstance(resp, tuple) or len(resp) < 2:
+            return None
+        try:
+            st = int(resp[0] or 0)
+        except (TypeError, ValueError):
+            return None
+        return st, str(resp[1] or "")
+
+    def _classify_stage_response(self, status: int, text: str) -> str:
+        """阶段响应裁决：denied / server_error / precondition / committed / inconclusive。
+
+        顺序有意义：precondition 必须在 committed 之前判——"已发货/请先完成支付"
+        这类正文常常同时含成功词，先判提交会把**正确的拒绝**读成**绕过**。
+        """
+        body = text or ""
+        if status <= 0:
+            return "denied"
+        if 200 <= status < 300:
+            if self._has_precondition_block(body):
+                return "precondition"
+            if self._has_commit_evidence(body):
+                return "committed"
+            return "inconclusive"
+        if status >= 500:
+            return "server_error"
+        # 3xx（跳登录/跳首步）与 4xx（401/403/409/422 拒绝）= 前置校验生效
+        return "denied"
+
+    @staticmethod
+    def _decode_escapes(text: str) -> str:
+        """还原 JSON 的 \\uXXXX 转义（框架默认 ensure_ascii 时中文否定词不可见）。"""
+        body = str(text or "")
+        if "\\u" not in body:
+            return body
+        try:
+            return _UNICODE_ESC_RE.sub(lambda m: chr(int(m.group(1), 16)), body)
+        except Exception:  # noqa: BLE001 - 解码失败按原文处理
+            return body
+
+    @classmethod
+    def _has_precondition_block(cls, text: str) -> bool:
+        body = cls._decode_escapes(text)
+        if not body:
+            return False
+        if any(r.search(body) for r in _PRECONDITION_RES):
+            return True
+        return bool(_PRECONDITION_EN_RE.search(body))
+
+    @classmethod
+    def _has_commit_evidence(cls, text: str) -> bool:
+        # 结构化键值是 ASCII，但中文成功短语可能以 \uXXXX 转义出现 ⇒ 同样反转义
+        body = cls._decode_escapes(text)
+        if not body:
+            return False
+        return any(r.search(body) for r in _COMMIT_RES)
+
+    @staticmethod
+    def _commit_marker(text: str) -> str:
+        """返回首个命中的业务提交证据原文（用于 evidence 可读化）。"""
+        body = str(text or "")
+        for rx in _COMMIT_RES:
+            m = rx.search(body)
+            if m:
+                return m.group(0)
+        return ""
+
+    @staticmethod
+    def _stage_ids(text: str) -> List[str]:
+        """从响应中提取业务标识（发货单/订单/交易号），用于证明动作真的执行过。"""
+        ids = [m.group(1) for m in _STAGE_ID_RE.finditer(str(text or ""))]
+        return list(dict.fromkeys(ids))
+
+    @staticmethod
+    def _looks_json(text: str) -> bool:
+        head = str(text or "").lstrip()[:1]
+        return head in ("{", "[")
+
+    def _build_skip_finding(
+        self, url: str, status: int, text: str, method: str = "GET"
+    ) -> Dict:
+        """状态机跳过（已确认执行终态动作）的 finding。"""
+        high = bool(_HIGH_RISK_STAGE_RE.search(self._path_of(url)))
+        ids = self._stage_ids(text)
+        marker = self._commit_marker(text)
+        snippet = self._snippet(text, marker, 60) if marker else text[:120]
+        return {
+            "type": "state_order_bypass",
+            "severity": "High" if high else "Medium",
+            "title": "状态机跳过 / 越序直达（State Chain）",
+            "description": (
+                f"未完成前置步骤（无会话状态/未支付/未确认）直接 {str(method).upper()} "
+                f"{url} 即返回 HTTP {status}，响应出现业务提交证据 {marker!r}"
+                + (f"，并产出业务标识 {', '.join(ids[:3])}" if ids else "")
+                + "，且不含任何前置条件/状态拒绝标记（409、请先完成支付、invalid state 等）。"
+                  "说明服务端在执行该阶段业务动作前未校验前置状态，攻击者可跳过流程直达终态动作。"
+            ),
+            "evidence": (
+                f"直接 {str(method).upper()} {url} → HTTP {status}（len={len(text)}）；"
+                f"业务提交证据 {marker!r}"
+                + (f"；业务标识 {ids[:3]}" if ids else "")
+                + f"；响应片段: ...{snippet}...；前置条件拒绝标记: 无"
+            ),
+            "remediation": (
+                "服务端维护流程状态机：执行终态动作前断言前置状态（如订单必须已支付）、"
+                "校验一次性步骤令牌与属主权限；不满足时返回 409/403 并保持状态不变。"
+            ),
+            "recommendation": (
+                "把状态流转写成条件更新（UPDATE ... WHERE stage=<期望前置状态>），"
+                "并让每一步的令牌单次有效；对越序请求记录审计并告警。"
+            ),
+            "url": url,
+            "parameter": "",
+            "method": str(method or "GET").upper(),
+            "confidence": "high" if high else "medium",
+            "cvss": 8.1 if high else 6.5,
+            "state_skip_channel": "commit_executed",
+            "stage_risk": "high" if high else "medium",
+            "biz_identifiers": ids[:5],
+        }
+
+    def _build_self_attest_finding(
+        self, url: str, status: int, text: str, method: str, attest: str
+    ) -> Dict:
+        """服务端自证越序（正文自述未校验状态即执行业务）。"""
+        return {
+            "type": "state_order_bypass",
+            "severity": "Medium",
+            "title": "越序直达 / 状态校验缺失（State Chain）",
+            "description": (
+                f"阶段端点 {url} 可在无前置状态/Cookie 的情况下直接访问并返回 HTTP {status}，"
+                f"响应正文自证未校验状态即执行业务（供认串 {attest!r}），"
+                f"说明该端点缺少状态校验，攻击者可跳过前置步骤直达关键业务逻辑。"
+            ),
+            "evidence": (
+                f"直接 {str(method or 'GET').upper()} {url} 返回 HTTP {status}（len={len(text)}），"
+                f"正文含服务端自证供认串：{text[:120]!r}"
+            ),
+            "remediation": (
+                "对阶段端点增加会话/状态/权限校验，未经前置流程直接访问时返回 302/403，"
+                "并校验步骤令牌与角色权限。"
+            ),
+            "recommendation": (
+                "按业务流程前置条件校验令牌、步骤状态与用户身份，禁止越序直达关键业务端点。"
+            ),
+            "url": url,
+            "parameter": "",
+            "method": str(method or "GET").upper(),
+            "confidence": "medium",
+            "cvss": 5.0,
+            "state_skip_channel": "self_attest",
+        }
+
+    # ------------------------------------------------------------------
     # ------------------------------------------------------------------
     def _path_of(self, url: str) -> str:
         try:

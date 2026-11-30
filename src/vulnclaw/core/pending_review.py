@@ -50,15 +50,13 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 __all__ = [
-    # —— 既有（签名不变）——
     "REASONS", "build_entry", "reason_cn", "to_markdown", "summarize",
-    # —— 生命周期三态（P1-8）——
     "STATUSES", "STATUS_CN", "STATUS_OPEN", "STATUS_RESOLVED", "STATUS_WONTFIX",
     "status_cn", "entry_status", "list_open", "open_by_reason", "residual_unknowns",
     "close_review", "load_ledger", "save_ledger", "ledger_path",
 ]
 
-# 原因枚举 → (中文描述, 给复核 AI 的建议动作)
+# Reason enumeration → (Chinese description, suggested action for review AI).
 REASONS: Dict[str, tuple] = {
     "oob_no_callback": (
         "OOB 盲打已注入但未收到回调",
@@ -80,6 +78,11 @@ REASONS: Dict[str, tuple] = {
     "low_confidence": (
         "置信度低",
         "按证据链补齐最小复现（curl + 期望现象）后再决定是否提升。",
+    ),
+    "no_differential_evidence": (
+        "缺差分证据（无回显/状态差/长度差/回调等可验证证据的断言）",
+        "补做差分实验：正常值 vs 注入值各取样并比对状态码/长度/回显；"
+        "OOB 类对 DNSLog/Interactsh 做 ≥120s 长轮询；拿不到差分证据前不得按已确认处理。",
     ),
     "engine_timeout": (
         "引擎执行超时（结果不完整，可能漏检）",
@@ -116,7 +119,34 @@ REASONS: Dict[str, tuple] = {
         "必须对该链做真实执行取证（见 core/chain_proof 的分层判据），"
         "语义聚合本身不构成执行证据。",
     ),
+    # —— 验证残差三类补全（2026-11-30 · P1-1，audit-doc 二-2）——
+    # REA:166-167 / SYNTHESIS:190 设计要求三类并列（budget_exhausted /
+    # coverage_gap / tool_unavailable），此前只登记了 budget_exhausted ⇒
+    # "预算花完"可见，而"测了没覆盖"与"工具不可用没法验证"两类残差
+    # 掉出台账（降级为不可见）。
+    "coverage_gap": (
+        "覆盖率缺口：预算/调度未覆盖该端点（测了没覆盖 ≠ 测了没问题）",
+        "对该端点单独补测：先确认端点可达与参数面，再针对其形态选引擎定向重跑"
+        "（必要时提高预算或缩小候选集），拿到实锤或明确排除后才可关闭。",
+    ),
+    "tool_unavailable": (
+        "所需外部工具不可用（未安装/被 denylist/解析失败），验证无法进行",
+        "按 tool_directory.yaml 声明并安装/修复该工具（或换等效工具），"
+        "确认 tool_available 通过后重跑同参数验证；修复前不得把该端点当作已验证。",
+    ),
+    # 拒收桶本身也登记：to_markdown 分组标题与"建议动作"对拒收条目可读，
+    # 不再回落成机器 token；逐条原 token 由 build_entry 无损回填进 hint/reason_cn。
+    "__invalid_reason__": (
+        "拒收：reason 未登记进 REASONS（未知原因枚举）",
+        "该条目 reason 不在白名单，已归入拒收桶；原 token 已保留在条目 hint 里，"
+        "先在 core/pending_review.REASONS 补登记该 reason（中文说明+建议动作），"
+        "再复核条目本身是否有效。",
+    ),
 }
+
+# 未知 reason 的拒收桶（2026-11-30 · P1-1）：reason 必须在 REASONS 登记；
+# 未登记值一律归入该桶（不抛异常——模块红线），hint 给出登记指引。
+_INVALID_REASON = "__invalid_reason__"
 
 
 def reason_cn(reason: str) -> str:
@@ -127,6 +157,8 @@ def reason_cn(reason: str) -> str:
 
 
 def _hint_for(reason: str, custom: str = "") -> str:
+    # 未知 reason（不在 REASONS）按"拒收"处理：不抛异常（模块红线），但条目
+    # reason 归入 _INVALID_REASON 桶并给出登记指引 hint，绝不静默放行成盲数据。
     if custom:
         return str(custom)
     try:
@@ -143,14 +175,31 @@ def build_entry(kind: str, reason: str, finding: Optional[Dict] = None,
     2026-10-25（P1-8）：新增 `status` 字段，**默认 open**。签名与既有字段全部不变，
     只是多一个键 ⇒ 老调用方（orchestrator / phases_* / chain_planner / mcp_server）
     零改动；老台账文件里没有该键的条目由 `entry_status()` 统一兜成 open。
+
+    2026-11-30（P1-1）：reason **白名单校验**——reason 必须在 `REASONS` 登记
+    （含 planning/line.py 等运行时 `setdefault` 注册的动态枚举）；未登记值按
+    "拒收"归入 `_INVALID_REASON` 桶（不抛异常，模块红线），hint 给出登记指引。
+    防止新增登记点把机器 token 直接灌进台账造成不可对账的哑数据。
     """
     f = finding if isinstance(finding, dict) else {}
+    # P1-1（2026-11-30）reason 白名单：必须在 REASONS 登记（含运行时 setdefault
+    # 注册的动态枚举）；未登记值按"拒收"归入 _INVALID_REASON 桶——不抛异常
+    # （模块红线），且**原 token 无损保留**（reason_cn/hint 走拒收专用文案 +
+    # 原 token 进 hint，供复核 AI 追溯与后续补登记），绝不静默放行成盲数据。
+    _reason_text = str(reason or "")
+    _reason_key = _reason_text if _reason_text in REASONS else _INVALID_REASON
+    _reason_cn_text = reason_cn(_reason_key)
+    if _reason_key == _INVALID_REASON and _reason_text:
+        # 无损拒收：原 token 回填人读字段（"拒收："前缀），并进 hint 供追溯。
+        _reason_cn_text = "拒收：未登记 reason %r" % _reason_text
+        if not hint:
+            hint = "该条目的 reason 未登记进 REASONS，已按拒收桶 %s 收账；"                    "原 reason=%r —— 请在 core/pending_review.REASONS 补登记后再复跑。"                    % (_INVALID_REASON, _reason_text)
     entry: Dict[str, Any] = {
         "review_id": review_id or "",
         "kind": str(kind or "finding"),
-        "reason": str(reason or ""),
-        "reason_cn": reason_cn(reason),
-        "hint": _hint_for(reason, hint),
+        "reason": _reason_key,
+        "reason_cn": _reason_cn_text,
+        "hint": _hint_for(_reason_key, hint),
         "status": STATUS_OPEN,
     }
     for src, dst in (("url", "url"), ("parameter", "parameter"), ("payload", "payload"),
@@ -244,10 +293,7 @@ def to_markdown(entries: List[Dict], target: str = "", meta: Optional[Dict] = No
     return "\n".join(L)
 
 
-# ===== 生命周期三态（P1-8，2026-10-25） =====
-# 2026-10-25 P1-8：台账原本只能追加、不可关闭（全文无 close/resolve/status）
-# => 降级 finding 进了台账就出不来，下游不闭环（外部评审 P0-2 的直接形态）。
-# 老数据没有 status 字段 => 一律视为 open（entry_status 统一兜底），不追改历史文件。
+# Old data without status field => treated as open (entry_status unified fallback), do not chase historical files.
 STATUS_OPEN = "open"
 STATUS_RESOLVED = "resolved"
 STATUS_WONTFIX = "wontfix"

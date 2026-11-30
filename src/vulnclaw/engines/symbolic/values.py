@@ -42,7 +42,6 @@ __all__ = [
     "sort_key",
 ]
 
-# 搜索窗口：无界域的候选采样范围（避免无界枚举爆炸）
 DEFAULT_WINDOW = 1000
 
 
@@ -56,20 +55,19 @@ def sort_key(v: Any) -> Tuple[int, float, str]:
 
 
 # ============================================================
-# 值域
 # ============================================================
 class Domain:
     """值域基类。所有子类必须保证 contains() 是**纯函数**且无副作用。"""
 
     kind: str = "any"
 
-    def is_empty(self) -> bool:  # pragma: no cover - 抽象
+    def is_empty(self) -> bool:  # pragma: no cover - Abstract
         raise NotImplementedError
 
-    def contains(self, v: Any) -> bool:  # pragma: no cover - 抽象
+    def contains(self, v: Any) -> bool:  # pragma: no cover - Abstract
         raise NotImplementedError
 
-    def intersect(self, other: "Domain") -> "Domain":  # pragma: no cover - 抽象
+    def intersect(self, other: "Domain") -> "Domain":  # pragma: no cover - Abstract
         raise NotImplementedError
 
     def candidates(self, limit: int = 64, window: int = DEFAULT_WINDOW) -> List[Any]:
@@ -134,7 +132,6 @@ class IntInterval(Domain):
             return []
         if hi - lo + 1 <= int(limit):
             return list(range(lo, hi + 1))
-        # 大域：只取"有语义"的点（边界 / 0 / ±1 / 邻界），避免枚举爆炸
         pts = {lo, hi, 0, 1, -1, lo + 1, hi - 1, lo - 1, hi + 1}
         return sorted(v for v in pts if self.contains(v))
 
@@ -281,8 +278,7 @@ def _min_opt(a, b):
     return min(a, b)
 
 
-# 布尔域：业务里的开关型参数（is_admin / verified / enabled）。
-# 注意必须定义在 _same 之后——EnumDomain.__post_init__ 会在构造期调用它。
+# Note that it must be defined after _same —— EnumDomain.__post_init__ is called during construction.
 BOOL_DOMAIN = EnumDomain((False, True))
 
 
@@ -307,7 +303,6 @@ def domain_from_dict(d: Dict[str, Any]) -> Domain:
 
 
 # ============================================================
-# 符号变量
 # ============================================================
 @dataclass(frozen=True)
 class Sym:
@@ -324,7 +319,7 @@ class Sym:
 
 
 # ============================================================
-# 线性表达式（整数系数；业务不变量几乎都是线性形态）
+# Linear expression (integer coefficients; business invariants are almost all linear forms).
 # ============================================================
 @dataclass(frozen=True)
 class LinExpr:
@@ -338,7 +333,6 @@ class LinExpr:
         object.__setattr__(self, "coeffs", norm)
         object.__setattr__(self, "const", int(self.const))
 
-    # ---- 构造器
     @classmethod
     def var(cls, name: str) -> "LinExpr":
         return cls(((str(name), 1),), 0)
@@ -347,7 +341,6 @@ class LinExpr:
     def of_const(cls, k: int) -> "LinExpr":
         return cls((), int(k))
 
-    # ---- 运算
     def __add__(self, other) -> "LinExpr":
         o = other if isinstance(other, LinExpr) else LinExpr.of_const(int(other))
         acc: Dict[str, int] = dict(self.coeffs)
@@ -367,7 +360,6 @@ class LinExpr:
 
     __rmul__ = __mul__
 
-    # ---- 查询
     def vars(self) -> frozenset:
         return frozenset(k for k, _ in self.coeffs)
 
@@ -380,7 +372,7 @@ class LinExpr:
         for k, c in self.coeffs:
             v = assignment.get(k, 0)
             if isinstance(v, bool) or not isinstance(v, (int, float)):
-                return 0  # 非数值参与线性表达式 → 视为 0（该约束交给 eval 侧判定）
+                return 0
             total += c * v
         return int(total)
 
@@ -399,23 +391,22 @@ def _as_expr(x) -> LinExpr:
 
 
 # ============================================================
-# 约束
 # ============================================================
 class Constraint:
     """约束基类。eval() 必须是纯函数；vars() 返回涉及的符号名。"""
 
     op: str = "?"
 
-    def eval(self, assignment: Dict[str, Any]) -> bool:  # pragma: no cover - 抽象
+    def eval(self, assignment: Dict[str, Any]) -> bool:  # pragma: no cover - Abstract
         raise NotImplementedError
 
-    def vars(self) -> frozenset:  # pragma: no cover - 抽象
+    def vars(self) -> frozenset:  # pragma: no cover - Abstract
         return frozenset()
 
-    def to_dict(self) -> Dict[str, Any]:  # pragma: no cover - 抽象
+    def to_dict(self) -> Dict[str, Any]:  # pragma: no cover - Abstract
         raise NotImplementedError
 
-    def __repr__(self) -> str:  # pragma: no cover - 调试
+    def __repr__(self) -> str:  # pragma: no cover - Debug
         return f"<{self.op} {self.to_dict()}>"
 
 
@@ -433,7 +424,6 @@ class LinCmp(Constraint):
         if self.sense not in ("le", "lt", "eq", "ne"):
             object.__setattr__(self, "sense", "le")
 
-    # ---- 便捷构造（语义读起来贴近业务：price*qty >= total 之类）
     @classmethod
     def le(cls, expr) -> "LinCmp":
         return cls(_as_expr(expr), "le")

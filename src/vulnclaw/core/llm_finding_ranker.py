@@ -68,21 +68,16 @@ __all__ = [
     "rank_findings_shadow",
 ]
 
-#: 单次送模型的条目上限。超过则**不送**（降级原序）——一次性塞几百条既超预算，
-#: 也让"顺序"本身的信噪比降到无法解释的程度。
+#: Also reduce the signal-to-noise ratio of 'order' itself to an extent that it cannot be explained.
 MAX_ITEMS = 60
 
-#: 单条解释的长度上限（字符）。超长截断而不是丢弃：截断仍保留"为什么先看"的要点，
-#: 丢弃会让该条解释凭空消失（读者无法区分"没理由"和"被裁掉"）。
+#: Maximum length for a single explanation (characters). Truncate instead of discarding: the truncation still retains the key point of 'why to look first'.
 MAX_REASON_CHARS = 300
 
-#: 低于这个标注量就不给 NDCG 数值（小样本数值是噪声，不给假结论）。
 MIN_LABELED_FOR_NDCG = 50
 
-#: 本层语义标记：**只提建议，不裁决**。出现在返回值里，避免调用方误当权威排序。
 MODE_PROPOSAL_ONLY = "proposal_only"
 
-#: 控制字符（含换行/回车）：解释文本会进报告，换行会破坏表格/列表渲染。
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
 
@@ -116,7 +111,6 @@ class ShadowRankResult:
 
 
 # ---------------------------------------------------------------------------
-# 身份
 # ---------------------------------------------------------------------------
 def finding_id_of(finding: Any) -> str:
     """取 finding 的稳定身份；取不到返回空串（**不编造**）。
@@ -135,13 +129,12 @@ def finding_id_of(finding: Any) -> str:
         from vulnclaw.core.finding_schema import compute_finding_id
 
         return str(compute_finding_id(finding) or "").strip()
-    except Exception as exc:  # noqa: BLE001 - 算不出身份就不给排序，绝不影响主流程
+    except Exception as exc:  # # noqa: BLE001 - Do not sort if identity cannot be calculated, never affect the main process
         logger.debug(f"[T9] finding_id 计算失败，按无身份处理: {exc}")
         return ""
 
 
 # ---------------------------------------------------------------------------
-# 提示词
 # ---------------------------------------------------------------------------
 def build_prompt(findings: Sequence[Any], max_items: int = MAX_ITEMS) -> str:
     """构造**只够排序**的提示词。
@@ -202,7 +195,6 @@ def cache_key(prompt: str, findings: Sequence[Any], model: str = "") -> str:
 
 
 # ---------------------------------------------------------------------------
-# 解析与校验（整批拒绝的唯一入口）
 # ---------------------------------------------------------------------------
 def _strip_fence(text: str) -> str:
     """去掉 ```json ... ``` 围栏（模型很爱加，但这不是 schema 错误）。"""
@@ -247,7 +239,7 @@ def parse_proposal(
 
     try:
         data = json.loads(text)
-    except Exception as exc:  # noqa: BLE001 - 解析失败即降级，不向上抛
+    except Exception as exc:  # noqa: BLE001 - Downgrade on parsing failure, do not throw upwards
         return [], f"模型返回不是合法 JSON：{type(exc).__name__}"
 
     if not isinstance(data, list):
@@ -319,7 +311,6 @@ def apply_proposal(findings: Sequence[Any], proposals: Sequence[RankProposal]) -
 
 
 # ---------------------------------------------------------------------------
-# 主入口
 # ---------------------------------------------------------------------------
 def _degraded(findings: Sequence[Any], reason: str, key: str = "") -> ShadowRankResult:
     source = list(findings or [])
@@ -381,7 +372,7 @@ async def rank_findings_shadow(
             raw = llm_call(prompt)
             if hasattr(raw, "__await__"):
                 raw = await raw
-    except Exception as exc:  # noqa: BLE001 - 模型不可用/超时/预算耗尽都只降级
+    except Exception as exc:  # noqa: BLE001 - Downgrade if the model is unavailable, timed out, or budget exhausted
         return _degraded(source, f"模型调用失败：{type(exc).__name__}: {str(exc)[:160]}", key)
 
     proposals, reject = parse_proposal(raw, ids)
@@ -389,7 +380,7 @@ async def rank_findings_shadow(
         return _degraded(source, f"整批拒绝：{reject}", key)
 
     ranked = apply_proposal(source, proposals)
-    # 100% 保留的**最后一道闸门**：不看模型说了什么，只看重排结果的对象集合。
+    # 100% retained **last gate**: Not looking at what the model says, but only the set of objects in the sorted result.
     if len(ranked) != len(source) or any(
         not any(f is g for g in source) for f in ranked
     ):
@@ -416,7 +407,6 @@ async def rank_findings_shadow(
 
 
 # ---------------------------------------------------------------------------
-# 离线标注评测（诚实版）
 # ---------------------------------------------------------------------------
 def _dcg(gains: Sequence[float], k: int) -> float:
     import math

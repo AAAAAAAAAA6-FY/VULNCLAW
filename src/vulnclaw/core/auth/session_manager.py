@@ -25,7 +25,7 @@ import time
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
-from yarl import URL  # 🔧 修复：aiohttp.CookieJar.update_cookies 的 response_url 必须是 yarl.URL
+from yarl import URL  # 🔧 Fix: The response_url of aiohttp.CookieJar.update_cookies must be a yarl.URL
 
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
@@ -36,17 +36,13 @@ from vulnclaw.core.utils import (  # noqa: E402
 
 
 # ============================================================
-# Cookie 持久化文件枚举（2026-10-27）
 # ============================================================
-# Burp 集成移除后，不再有全局 `burp_cookies.json`（旧实现只读那一个文件）。
-# 现在的 Cookie 落盘形态是**每域一个文件**（`_get_cookie_file_path(domain)`）。
-# 后台重载因此改为枚举这些文件，语义仍是"外部改动可被拾取"。
 def _iter_cookie_store_files():
     """枚举本项目 Cookie 目录下的每域 Cookie 文件（不含备份/加密附属文件）。"""
     try:
         return [f for f in COOKIE_DIR.glob("*.json")
                 if not f.name.endswith((".bak", ".enc", ".tmp"))]
-    except Exception:  # noqa: BLE001 - 枚举失败按"无文件"处理，调用方会安全返回
+    except Exception:  # noqa: BLE001 - Handle failure as 'no file' and safely return to caller
         return []
 
 
@@ -59,7 +55,6 @@ def _safe_mtime(path) -> float:
 
 
 # ============================================================
-# 域名有效性检查
 # ============================================================
 def _is_valid_cookie_domain(domain: str) -> bool:
     """
@@ -69,33 +64,25 @@ def _is_valid_cookie_domain(domain: str) -> bool:
     if not domain:
         return False
 
-    # 去除开头的点（.example.com → example.com）
     clean_domain = domain.lstrip('.')
 
-    # 必须包含至少一个点
+    # Must include at least one dot
     if '.' not in clean_domain:
         return False
 
-    # 检查是否为纯 TLD（如 com、org、net）
     parts = clean_domain.split('.')
     if len(parts) < 2:
         return False
 
-    # 检查是否包含两个部分且第二个是常见 TLD（如 example.com 是有效的，但 com 不是）
-    # 对于 co.uk 这种，至少有3个部分
     if len(parts) == 2:
-        # 检查第二部分是否为常见的顶级域
         common_tlds = {'com', 'org', 'net', 'edu', 'gov', 'mil', 'io', 'co', 'uk', 'cn', 'jp', 'de', 'fr', 'ru', 'au', 'ca', 'in', 'br', 'mx', 'it', 'nl', 'es', 'se', 'no', 'fi', 'dk', 'pl', 'at', 'ch', 'be', 'nz', 'sg', 'hk', 'tw', 'kr', 'za', 'ar', 'cl', 'co'}
         if clean_domain.split('.')[-1] in common_tlds:
-            # 如果第一部分是单字母或数字，可能是 TLD（如 co.uk 实际上是有意义的）
-            # 但对于纯 TLD（如 com），len(parts)==1 已经被上面的检查拦截了
             pass
 
     return True
 
 
 # ============================================================
-# Cookie 管理器
 # ============================================================
 class CookieManager:
     def __init__(self):
@@ -145,11 +132,9 @@ class CookieManager:
         if not domain:
             return self.default_cookies
 
-        # 精确匹配
         if domain in self.cookie_map:
             return self.cookie_map[domain]
 
-        # 子域名匹配（严格：只允许一级子域）
         for mapped_domain, cookies in self.cookie_map.items():
             clean_mapped = mapped_domain.lstrip('.')
             if domain == clean_mapped:
@@ -188,11 +173,9 @@ class CookieManager:
 
 
 # ============================================================
-# 会话管理器（修复版）
 # ============================================================
 class SessionManager:
     def __init__(self):
-        # 每个角色独立的 Cookie Jar
         self.sessions: Dict[str, aiohttp.ClientSession] = {}
         self.cookie_jars: Dict[str, aiohttp.CookieJar] = {}
         self.cookies: Dict[str, Dict[str, str]] = {}
@@ -207,7 +190,6 @@ class SessionManager:
             "User-Agent": settings.user_agent,
             "Accept": "application/json, text/plain, */*",
             "Accept-Language": "en-US,en;q=0.9",
-            # 2026-09-25：指纹型 WAF 对抗——补齐真实浏览器全套请求头（薄头会被判脚本直接 429）。
             "Accept-Encoding": "gzip, deflate, br",
             "Connection": "keep-alive",
             "Upgrade-Insecure-Requests": "1",
@@ -224,8 +206,6 @@ class SessionManager:
         self.auto_refresh: bool = True
         self.refresh_handlers: Dict[str, callable] = {}
 
-        # 2026-09-08: 60s -> settings.CONN_COOKIE_RELOAD_INTERVAL（默认 15s），
-        # 登录态自动保鲜更快生效（cookie 文件 -> 会话加载）。
         self._cookie_reload_interval = int(
             settings.cookie_reload_interval or 15
         )
@@ -248,7 +228,6 @@ class SessionManager:
         同一线程内后续构造仍能成功——这是 Python 3.10+ / 新版 aiohttp 的已知行为）。
         """
         try:
-            # 已经有 async 上下文：直接返回
             asyncio.get_running_loop()
             return
         except RuntimeError:
@@ -260,14 +239,12 @@ class SessionManager:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
 
-        # 确保 loop 至少 "running" 过一次，让 aiohttp 内部的 get_running_loop() 检查通过
-        # （3.12+ 默认策略在没有 running loop 时仍会抛 RuntimeError）
         async def _noop():
             return None
 
         try:
             loop.run_until_complete(_noop())
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception should not interrupt main process
             audit_suppressed()
 
         return loop
@@ -286,12 +263,7 @@ class SessionManager:
             headers.update(extra_headers)
 
         # ============================================================
-        # 🔧 修复：aiohttp>=3.9 / Python 3.12+ 的 CookieJar/ClientSession 构造时
-        # 会调用 asyncio.get_running_loop()，同步入口会抛 "no running event loop"。
-        # 策略：若已在运行中 async 上下文内，直接构造；否则在一个 "临时 loop 上下文"
-        # （loop.run_until_complete(协程)）里完成构造。这样同步脚本调用（例如
-        # 命令行直接 add_session）也能顺利完成，真正发起 request 时再
-        # 由用户进入 asyncio.run(...) 即可。
+        # Strategy: Directly construct if already in an async context; otherwise, in a 'temp loop context'
         # ============================================================
         try:
             asyncio.get_running_loop()
@@ -308,7 +280,6 @@ class SessionManager:
             connector = aiohttp.TCPConnector(ssl=False, limit=50)
             session = aiohttp.ClientSession(headers=headers, connector=connector, cookie_jar=jar)
         else:
-            # 同步入口：借一个临时 loop 去完成 aiohttp 对象构造
             loop = asyncio.new_event_loop()
             try:
                 asyncio.set_event_loop(loop)
@@ -321,8 +292,8 @@ class SessionManager:
 
                 jar, connector, session = loop.run_until_complete(_build())
             finally:
-                # 注意：这里不能 close loop，否则 session/connector 后续真正进入事件循环时可能炸。
-                # Python 3.12 全局策略会在 get_event_loop 时复用 set 过的 loop，因此保留即可。
+                # Caution: Cannot close loop here, otherwise it may explode when session/connector truly enters the event loop
+                # Python 3.12 global strategy will reuse the loop set with get_event_loop, so keep it as is
                 pass
 
         if cookie_dict and domain:
@@ -334,9 +305,6 @@ class SessionManager:
             headers["Cookie"] = cookie_str
             self.cookies[role] = cookie_dict
             if domain:
-                # 🔧 修复：aiohttp >= 3.9 的 jar.update_cookies 要求 response_url 为 yarl.URL
-                # （内部访问 .raw_host），传入 str 会 AttributeError: 'str' object has no
-                # attribute 'raw_host'。统一用 yarl.URL(...) 封装。
                 _resp_url = URL(f"http://{domain}")
                 for key, value in cookie_dict.items():
                     jar.update_cookies({key: value}, response_url=_resp_url)
@@ -353,12 +321,6 @@ class SessionManager:
             self.tokens[role] = token_dict
             logger.debug(f"🔑 角色 {role} 添加 Token: {list(token_dict.keys())}")
 
-        # connector / ClientSession 已在上方 "loop_ok 分支 / 临时 loop 分支" 统一构造
-        # 2026-09-19：角色会话被**就地覆盖**时（多目标/多账号扫描同一进程内重复注册
-        # 同名角色，如 default / ins:*），旧会话变成无人引用的孤儿 → aiohttp
-        # `ClientSession.__del__` 报 "Unclosed client session"（每站收尾必出）。
-        # 只登记"已被顶替、确认无人再使用"的旧会话；**当前**会话仍由本类 close_all()
-        # 管理（不登记，避免同进程内后续扫描拿到已关闭的角色会话）。
         _prev = self.sessions.get(role)
         if _prev is not None and _prev is not session:
             register_session(_prev)
@@ -381,15 +343,11 @@ class SessionManager:
         logger.info(f"👤 添加用户会话: {role}")
 
     # ============================================================
-    # 后台 Cookie 重载
     # ============================================================
     async def _reload_cookies_from_file(self, force: bool = False) -> bool:
         if not self._enabled_reload:
             return False
 
-        # 2026-10-27：Burp 移除后不再有全局 `burp_cookies.json`（原实现读它）。
-        # 改为扫描本项目自己的**每域 Cookie 文件**，语义保持"外部改动可被拾取"：
-        # 取改动最晚的一个文件做 mtime 水位，再逐文件把域合并进 cookie_map。
         _files = sorted(_iter_cookie_store_files(), key=lambda f: _safe_mtime(f), reverse=True)
         if not _files:
             return False
@@ -397,7 +355,7 @@ class SessionManager:
 
         try:
             mtime = os.path.getmtime(cookie_file)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception should not interrupt main process
             return False
 
         if not force and mtime == self._cookie_file_mtime:
@@ -418,12 +376,12 @@ class SessionManager:
                         with open(backup_file, 'r', encoding='utf-8') as f:
                             all_cookies = json.load(f)
                         logger.info("✅ 已从备份恢复 Cookie 文件")
-                    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                    except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception should not interrupt main process
                         logger.warning("⚠️ 备份文件也损坏，跳过加载")
                         return False
                 else:
                     return False
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception should not interrupt main process
                 logger.warning(f"⚠️ 读取 Cookie 文件失败: {e}，跳过加载")
                 return False
 
@@ -431,9 +389,6 @@ class SessionManager:
             for domain, creds in all_cookies.items():
                 if not isinstance(creds, dict):
                     continue
-                # `_meta` 等以 `_` 开头的键是 cookie 文件**自身的元数据**，
-                # 不是域名 —— 静默跳过。
-                # 修因：原实现把它当域名判无效，每 15s 刷一条"纯 TLD"告警（噪声）。
                 if str(domain).startswith("_"):
                     continue
                 if not _is_valid_cookie_domain(domain):
@@ -469,7 +424,6 @@ class SessionManager:
                         session._default_headers["Cookie"] = cookie_str
                         if role in self.cookie_jars:
                             jar = self.cookie_jars[role]
-                            # 🔧 修复：response_url 使用 yarl.URL（见 add_session 同问题说明）
                             _resp_url = URL(f"http://{role_domain}")
                             for key, value in cookies.items():
                                 jar.update_cookies({key: value}, response_url=_resp_url)
@@ -483,7 +437,7 @@ class SessionManager:
                 await self._reload_cookies_from_file()
             except asyncio.CancelledError:
                 break
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception should not interrupt main process
                 logger.debug(f"后台重载异常: {e}")
 
     def start_background_reload(self):
@@ -492,9 +446,6 @@ class SessionManager:
             try:
                 asyncio.get_running_loop()
             except RuntimeError:
-                # 同步入口（如命令行直接调用 add_session）没有现成事件循环，
-                # 调用 asyncio.create_task 会炸 "no running event loop"。
-                # 此处不致命：记录提示并跳过后台重载启动，待真正进入 async 主流程后再启动即可。
                 logger.debug("ℹ️ 无运行中的事件循环，已跳过启动后台 Cookie 重载")
                 return
             self._reload_task = asyncio.create_task(self._background_reload_loop())
@@ -512,7 +463,6 @@ class SessionManager:
             logger.info("🔄 后台 Cookie 重载已停止")
 
     # ============================================================
-    # 请求方法
     # ============================================================
     async def request(
         self,
@@ -576,7 +526,7 @@ class SessionManager:
             if retry_count < 1:
                 return await self.request(role, method, url, timeout, retry_count + 1, **kwargs)
             return 0, "Timeout", {}
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception should not interrupt main process
             self.stats[role]["failures"] += 1
             self.stats[role]["last_error"] = str(e)
             logger.warning(f"⚠️ 角色 {role} 请求失败: {e}")
@@ -613,11 +563,10 @@ class SessionManager:
             cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
             session._default_headers["Cookie"] = cookie_str
             return True
-        except Exception:  # noqa: BLE001 - 轮换失败绝不影响主流程
+        except Exception:  # noqa: BLE001 - failure should not affect the main process
             return False
 
     # ============================================================
-    # 多角色请求对比
     # ============================================================
     async def compare_requests(
         self,
@@ -663,27 +612,19 @@ class SessionManager:
                     await asyncio.sleep(0.5)
                     continue
                 return resp
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception should not interrupt main process
                 if attempt < max_retries - 1:
                     await asyncio.sleep(0.5)
                     continue
                 logger.warning(f"⚠️ 角色 {role} 请求失败 ({max_retries} 次后): {e}，返回无响应哨兵")
-                # 2026-10-12 修复：此处原为 `return 404, "", {}`（伪造占位响应）。
-                # 伪造的 404 与「目标真的返回 404」返回**逐字节相同**的三元组，下游无法区分，
-                # 于是「我们自己没拿到答案」被当成「观察到了状态差异」：
-                #   * engines/auth_idor_engines.py:460 status_score 抬升 ⇒ 实测总分 0.85 > 阈值 0.2
-                #   * modules/vuln_scanner/auth_privilege.py:273 同理 ⇒ 实测 0.925 > 阈值 0.05
-                # 结果是我方请求失败反而产出「IDOR 候选」送进 AI 复核（假阳性来源）。
-                # 改用本类既有的无响应哨兵（同文件 :725 Timeout、:733 异常 都是 0）：
-                # 全仓约定 status == 0 = 无响应（core/utils.py:1058、ai/v100/phases/
+                # The result is that our request fails and produces 'IDOR candidate' for AI review (false positive source)
+                # The warehouse agreement status == 0 = no response (core/utils.py:1058, ai/orchestration/phases/)
                 # phases_executor.py:1747、engines/input_header_engines.py:847 …），
-                # 两个 diff 函数也已同步跳过 status == 0 的角色。
                 return 0, f"请求失败: {e}", {}
 
         return 0, f"请求失败: {role} 重试 {max_retries} 次均无响应", {}
 
     # ============================================================
-    # 原有方法
     # ============================================================
     def get_cookies_for_url(self, url: str) -> Optional[Dict[str, str]]:
         return self.cookie_manager.get_cookies_for_url(url)
@@ -748,12 +689,11 @@ class SessionManager:
         for role, session in self.sessions.items():
             try:
                 await session.close()
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception should not interrupt main process
                 audit_suppressed()
         logger.info("🔒 所有会话已关闭")
 
 # ============================================================
-# 会话健康检查
 # ============================================================
 async def check_session_health_with_ai(
     session_manager: SessionManager,
@@ -778,7 +718,7 @@ async def check_session_health_with_ai(
                 "title": title[:50],
                 "length": len(text)
             })
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception should not interrupt main process
             results.append({"url": url, "status": 0, "error": str(e)})
 
     has_401 = any(r.get("status") in (401, 403) for r in results)
@@ -795,7 +735,6 @@ async def check_session_health_with_ai(
 
 
 # ============================================================
-# 全局单例
 # ============================================================
 _session_manager: Optional[SessionManager] = None
 
@@ -808,7 +747,6 @@ def get_session_manager() -> SessionManager:
 
 
 # ============================================================
-# 导出
 # ============================================================
 __all__ = [
     'CookieManager',

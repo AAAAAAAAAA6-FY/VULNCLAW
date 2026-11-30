@@ -11,11 +11,12 @@
 """
 
 import asyncio
+import time
 import re
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get, build_attack_url
-from vulnclaw.engines.base import BaseEngine, is_server_output
+from vulnclaw.engines.base import BaseEngine, is_server_output, find_signature_outside_payload
 from typing import Dict, List, Optional, Tuple
 
 
@@ -25,7 +26,6 @@ class ELInjectionEngine(BaseEngine):
     name = "el_injection"
     description = "EL 表达式注入检测引擎"
 
-    # 优先测试的参数名
     priority_params = [
         "el", "expr", "expression", "eval", "execute",
         "value", "data", "param", "config", "setting",
@@ -33,9 +33,7 @@ class ELInjectionEngine(BaseEngine):
         "sort", "group", "by", "having", "limit"
     ]
 
-    # ===== EL 表达式 Payload =====
     payloads = [
-        # ===== 算术运算 =====
         ("${7*7}", "49", "基础算术"),
         ("#{7*7}", "49", "基础算术 #{}"),
         ("${7*'7'}", "7777777", "字符串乘法"),
@@ -51,7 +49,6 @@ class ELInjectionEngine(BaseEngine):
         ("${7 >= 7}", "true", "大于等于"),
         ("${7 <= 7}", "true", "小于等于"),
 
-        # ===== 字符串操作 =====
         ("${'test'.length()}", "4", "字符串长度"),
         ("${'test'.concat('ing')}", "testing", "字符串拼接"),
         ("${'test'.toUpperCase()}", "TEST", "转大写"),
@@ -61,19 +58,16 @@ class ELInjectionEngine(BaseEngine):
         ("${'test'.startsWith('te')}", "true", "以...开头"),
         ("${'test'.endsWith('st')}", "true", "以...结尾"),
 
-        # ===== 逻辑运算 =====
         ("${true and true}", "true", "逻辑与"),
         ("${true or false}", "true", "逻辑或"),
         ("${not false}", "true", "逻辑非"),
         ("${!false}", "true", "逻辑非!"),
 
-        # ===== 三元运算符 =====
         ("${7 > 5 ? 'yes' : 'no'}", "yes", "三元运算符"),
         ("${7 < 5 ? 'yes' : 'no'}", "no", "三元运算符"),
         ("${empty ''}", "true", "空判断"),
         ("${empty 'test'}", "false", "空判断"),
 
-        # ===== 变量/属性访问 =====
         ("${pageContext.request.requestURI}", "test", "pageContext"),
         ("${param.x}", "test", "参数访问"),
         ("${header['User-Agent']}", "test", "头访问"),
@@ -82,7 +76,6 @@ class ELInjectionEngine(BaseEngine):
         ("${sessionScope}", "test", "会话范围"),
         ("${requestScope}", "test", "请求范围"),
 
-        # ===== 配置读取 =====
         ("${spring.application.name}", "test", "Spring应用名"),
         ("${spring.profiles.active}", "test", "Spring配置文件"),
         ("${server.port}", "test", "服务器端口"),
@@ -95,14 +88,12 @@ class ELInjectionEngine(BaseEngine):
         ("${user.name}", "test", "用户名"),
         ("${user.dir}", "test", "当前目录"),
 
-        # ===== 调用方法 =====
         ("${''.getClass()}", "class", "获取类"),
         ("${''.getClass().forName('java.lang.Runtime')}", "Runtime", "加载类"),
         ("${''.getClass().forName('java.lang.Runtime').getRuntime()}", "Runtime", "获取Runtime"),
         ("${''.getClass().forName('java.lang.Runtime').getRuntime().exec('id')}", "id", "命令执行"),
         ("${''.getClass().forName('java.lang.System').getProperty('os.name')}", "Windows", "系统属性"),
 
-        # ===== 绕过 =====
         ("${7*7}", "49", "标准EL"),
         ("${7 * 7}", "49", "带空格"),
         ("${7\t* 7}", "49", "带Tab"),
@@ -113,7 +104,6 @@ class ELInjectionEngine(BaseEngine):
         ("%{7*7}", "49", "Struts OGNL"),
     ]
 
-    # ===== EL 响应特征 =====
     EL_INDICATORS = [
         "javax.el",
         "javax.servlet",
@@ -158,21 +148,24 @@ class ELInjectionEngine(BaseEngine):
 
         compliant = kwargs.get('compliant', False)
         is_static = kwargs.get('is_static', False)
+        # 2026-11-16 lossless early-exit: honor the orchestration deadline so the
+        # engine returns partial confirmed findings instead of being killed by
+        # the bundle wait_for (270s sub-timeout was discarding everything).
+        _deadline = kwargs.get('deadline')
 
-        # ===== 1. 快速探测 =====
         if not await self._is_el_target(url, param, normal_text, session):
             self.log_debug(f"参数 {param} 不像是 EL 表达式目标，跳过检测")
             return None
 
-        # ===== 2. 获取 Payload =====
         payloads = self.reorder_payloads_by_param(param)
 
-        # 如果是静态资源，减少 Payload
         if is_static:
             payloads = payloads[:10]
 
-        # ===== 3. 主检测循环 =====
         for payload, expected, desc in payloads:
+            if _deadline is not None and time.monotonic() >= float(_deadline):
+                self.log_debug(f"预算耗尽（{param}），提前收口并返回已确认结果")
+                break
             if compliant:
                 await asyncio.sleep(0.3)
 
@@ -186,7 +179,6 @@ class ELInjectionEngine(BaseEngine):
                 else:
                     status, text = resp.status, await resp.text()
 
-                # ===== 检测 WAF =====
                 waf_type = await self.detect_waf(text)
                 if waf_type:
                     self.log_debug(f"检测到 WAF ({waf_type})，尝试绕过...")
@@ -198,25 +190,13 @@ class ELInjectionEngine(BaseEngine):
                         return bypass_result
                     continue
 
-                # 2026-10-18：**框架控制面哨兵不是服务端输出**。
-                # core/utils.py:_http_request 在去重 / 熔断 / 预算 / 护栏拦截时返回
-                # status=0 + 自述串（实测 2026-10-18 standard 轮：
-                # "[REQUEST-BUDGET] 127.0.0.1 已达单目标请求预算上限 0，跳过"）。
-                # 该串同时含 EL 的 expected（'0'/'1'/'49'…）与 SSRF 的 127.0.0.1，
-                # 历史上被当"响应体"读回 ⇒ 在不回显的端点（/ldap /cors /upload）凭空
-                # 产出 EL 注入。**只收紧"本次无可用证据"，不放宽任何判定口径**。
+                # Historically read as 'response body' ⇒ Empty at non-echo endpoints (/ldap /cors /upload)
                 if not is_server_output(status, text):
                     self.log_debug(f"非服务端响应 (status={status})，跳过 payload: {payload[:30]}")
                     continue
 
-                # ===== 检测 EL 执行结果 =====
-                # 2026-09-21 定点修复：结果串必须**基线里没有**才算"新出现"。原实现只判
-                # `expected in text` —— '49' 这种两位数字在 3.5KB 页面里天然存在（JS 版本号/
-                # 尺寸/随机数），仅"响应里搜到 49"就报 EL 注入=必误报（与 CRLF 的纯 diff
-                # 误报同源：都是"页面里有这个字符"当证据）。
-                # 2026-10-18 再收紧一层：判据从裸子串改为**算术/字符串运算结果的确认**——
-                # 剥掉 payload 自身反射（回显不算求值），且短词型 expected 必须整词出现
-                # （'te' 不再命中 "filter"、"id" 不再命中 "video"）。
+                # Fixed on 2026-09-21: A result string is 'newly appeared' only if it's **absent from the baseline**. The original implementation only judged...
+                # Strip payload self-reflection (echo is not evaluated), and 'expected' must be a whole word for short phrases
                 el_hit = self._el_result_confirmed(text, expected, payload, normal_text)
                 if el_hit:
                     return {
@@ -231,7 +211,6 @@ class ELInjectionEngine(BaseEngine):
                         else 'response_body_word_boundary'
                     }
 
-                # ===== 检测 EL 错误 =====
                 if self._has_el_error(self.strip_payload_reflection(text, payload)):
                     return {
                         'url': url,
@@ -243,9 +222,6 @@ class ELInjectionEngine(BaseEngine):
                         'diff_ratio': 0.5
                     }
 
-                # ===== 响应差异：仅作诊断，**不再产出 finding** =====
-                # 2026-09-21（同 CRLF）：纯 diff 不是证据——加怪参数后整页变化（diff 0.985）
-                # 与 EL 是否可注入无关，却会被 verify 写成"真实漏洞"。真信号只有上面两个分支。
                 has_diff, diff_ratio = self.has_response_diff(
                     normal_resp,
                     (status, text, {}),
@@ -270,12 +246,10 @@ class ELInjectionEngine(BaseEngine):
         session
     ) -> bool:
         """判断目标是否可能支持 EL 表达式"""
-        # 检查 URL 参数名
         el_params = ['el', 'expr', 'expression', 'eval', 'execute']
         if any(p in param.lower() for p in el_params):
             return True
 
-        # 检查页面是否为 Java/JSP 相关
         if normal_text:
             java_indicators = [
                 'javax.servlet', 'org.apache', 'java.lang',
@@ -288,8 +262,7 @@ class ELInjectionEngine(BaseEngine):
 
         return True
 
-    # 判别力下限：expected 短于该长度时必须走整词匹配（'te'/'id'/'no' 这类词天然
-    # 出现在 filter / video / notfound 等正常文本里，裸 `in` 必误报）。
+    # Discrimination threshold: whole word matching is required when 'expected' is shorter than this length (words like 'te'/'id'/'no' are naturally...)
     _EL_EXPECTED_MIN_WORD_LEN = 3
 
     def _el_result_confirmed(
@@ -322,12 +295,6 @@ class ELInjectionEngine(BaseEngine):
         if normal_text and expected in normal_text:
             return False
 
-        # 数字结果：单字符数字不足以充当求值证据 —— 任何页面都天然有 "HTTP/1.1"、
-        # "port 8090"、"version 2" 这类独立数字（实测 2026-10-18 standard 轮里 12 条
-        # EL 误报全部来自 expected='0'/'1' 的 payload ${7-7} / ${7/7}）。
-        # 判据只认 **>= 2 位**的数字结果。这不削减检测能力：同一循环里还有
-        # ${7*7}->49 / ${7*'7'}->7777777 / ${7 + 7}->14 等多位结果 payload，
-        # 真正会求值的端点必然同时满足它们（2026-10-18 实测 fixture 3/3 通过）。
         if expected.isdigit():
             return 'arithmetic' if len(expected) >= 2 else False
 
@@ -356,7 +323,6 @@ class ELInjectionEngine(BaseEngine):
         return text[:200]
 
     # ============================================================
-    # OGNL 表达式检测（Struts 2）
     # ============================================================
 
     async def detect_ognl(
@@ -410,7 +376,6 @@ class LDAPEngine(BaseEngine):
     name = "ldap"
     description = "LDAP 注入检测引擎"
 
-    # 优先测试的参数名
     priority_params = [
         "user", "username", "login", "cn", "uid",
         "mail", "domain", "ou", "dc", "sn",
@@ -419,15 +384,12 @@ class LDAPEngine(BaseEngine):
         "email", "phone", "mobile",
     ]
 
-    # ===== LDAP 注入 Payload =====
     payloads = [
-        # ===== 基础通配符 =====
         ("*", "通配符-全部匹配"),
         ("*)", "通配符-闭合"),
         ("*)(uid=*", "通配符-任意uid"),
         ("*)(|(uid=*))", "通配符-OR"),
 
-        # ===== 逻辑运算 =====
         ("*)(|(cn=admin))", "OR注入-admin"),
         ("*)(|(uid=admin))", "OR注入-uid"),
         ("*)(|(mail=admin@evil.com))", "OR注入-mail"),
@@ -436,18 +398,15 @@ class LDAPEngine(BaseEngine):
         ("*)(uid=*))", "双括号注入"),
         ("*)(|(uid=*", "不完整注入"),
 
-        # ===== 盲注 =====
         ("admin*", "盲注-前缀"),
         ("*admin*", "盲注-包含"),
         ("*)(uid=a*)(|(uid=*", "盲注-字符遍历"),
         ("*)(uid=admin*)(|(uid=*", "盲注-前缀匹配"),
 
-        # ===== 布尔盲注 =====
         ("*)(&(uid=admin)(cn=admin))", "布尔-AND"),
         ("*)(|(uid=admin)(uid=guest))", "布尔-OR"),
         ("*)(&(uid=admin)(!(cn=guest)))", "布尔-NOT"),
 
-        # ===== 特殊字符绕过 =====
         ("admin\\", "反斜杠绕过"),
         ("admin\\*", "反斜杠+通配符"),
         ("admin\\00", "空字节绕过"),
@@ -455,31 +414,26 @@ class LDAPEngine(BaseEngine):
         ("admin%2a", "URL编码*"),
         ("admin%28%29", "URL编码括号"),
 
-        # ===== 大小写绕过 =====
         ("*)(|(UID=admin))", "UID大写"),
         ("*)(|(Cn=admin))", "Cn大写"),
         ("*)(|(MAIL=admin))", "MAIL大写"),
 
-        # ===== 多属性注入 =====
         ("*)(|(cn=admin)(uid=admin)(mail=admin@evil.com))", "多属性OR"),
         ("*)(&(cn=admin)(uid=admin))", "多属性AND"),
         ("*)(&(cn=admin)(!(uid=guest)))", "多属性NOT"),
 
-        # ===== 高级绕过 =====
         ("*)(&(uid=*)(objectClass=*))", "objectClass通配"),
         ("*)(&(uid=*)(sn=*))", "sn通配"),
         ("*)(&(uid=*)(givenName=*))", "givenName通配"),
         ("*)(&(uid=*)(mail=*))", "mail通配"),
 
-        # ===== 身份验证绕过 =====
         ("admin)(|(password=*", "密码绕过"),
         ("admin)(|(userPassword=*", "userPassword绕过"),
         ("admin)(|(userpassword=*", "小写password绕过"),
         ("*)(|(userPassword=*", "任意用户密码绕过"),
     ]
 
-    # ===== LDAP 错误特征 =====
-    # 见 docs/records/incidents/2026-09-20-ldap-short-indicator-false-positive.md —— 原表里的 "AD"/"other"/"busy" 等**短泛词**遇上 `indicator in text_lower` 子串匹配 ⇒ 任何含 "ad" 的文本都命中（实测 "Bad status line" 被报成 LDAP 注入）。现只保留 LDAP 专有特征 + 成对错误码；短词交给 `_has_ldap_error` 的词边界处理。
+    # See docs/records/incidents/2026-09-20-ldap-short-indicator-false-positive.md —— Short generic words like 'AD'/'other'/'busy' in the original table matched with 'indicator in text_lower' substring ⇒ Any text containing 'ad' would hit (practically, 'Bad status line' was reported as LDAP injection). Now only retain LDAP-specific features + paired error codes; short words are handled by '_has_ldap_error' word boundary processing.
     LDAP_ERROR_INDICATORS = [
         "ldap", "Active Directory", "directory service", "LDAPException",
         "javax.naming", "com.sun.jndi", "UnboundID",
@@ -496,7 +450,6 @@ class LDAPEngine(BaseEngine):
         "result code",
     ]
 
-    # ===== LDAP 端口 =====
     LDAP_PORTS = [389, 636, 3268, 3269]
 
     async def check(
@@ -525,21 +478,24 @@ class LDAPEngine(BaseEngine):
 
         compliant = kwargs.get('compliant', False)
         is_static = kwargs.get('is_static', False)
+        # 2026-11-16 lossless early-exit: honor the orchestration deadline so the
+        # engine returns already-confirmed findings instead of being killed by
+        # the bundle wait_for (270s sub-timeout was discarding everything).
+        _deadline = kwargs.get('deadline')
 
-        # ===== 1. 快速探测 =====
         if not await self._is_ldap_param(url, param, session):
             self.log_debug(f"参数 {param} 不像是 LDAP 参数，跳过检测")
             return None
 
-        # ===== 2. 获取 Payload =====
         payloads = self.reorder_payloads_by_param(param)
 
-        # 如果是静态资源，减少 Payload
         if is_static:
             payloads = payloads[:10]
 
-        # ===== 3. 主检测循环 =====
         for payload, desc in payloads:
+            if _deadline is not None and time.monotonic() >= float(_deadline):
+                self.log_debug(f"预算耗尽（{param}），提前收口并返回已确认结果")
+                break
             if compliant:
                 await asyncio.sleep(0.3)
 
@@ -555,13 +511,12 @@ class LDAPEngine(BaseEngine):
                     status = resp.status
                     text = await resp.text()
 
-                # 传输/协议失败（status<=0，正文是 `[REQUEST-FAILED] ...`）**没有服务端输出**：
-                # 一律跳过错误特征与长度差判定。否则异常原文会被当"服务端错误回显"
-                # （实测：一次 "Bad status line" 客户端解析失败被误报成 LDAP 注入）。
+                # No server output for transmission/protocol failure (status<=0, body is '[REQUEST-FAILED] ...')
+                # Skip error features and length difference judgment. Otherwise, the original exception text would be treated as 'server error echo'
+                # (Practical test: A client parsing failure of 'Bad status line' was mistakenly reported as LDAP injection).
                 if not status or int(status) <= 0 or str(text).lstrip().startswith("[REQUEST-FAILED]"):
                     continue
 
-                # ===== 检测 WAF =====
                 waf_type = await self.detect_waf(text)
                 if waf_type:
                     self.log_debug(f"检测到 WAF ({waf_type})，尝试绕过...")
@@ -573,8 +528,12 @@ class LDAPEngine(BaseEngine):
                         return bypass_result
                     continue
 
-                # ===== 检测 LDAP 错误 =====
-                if self._has_ldap_error(text):
+                if (self._has_ldap_error(text) and not self._has_ldap_error(normal_text)
+                        and find_signature_outside_payload(text, self.LDAP_ERROR_INDICATORS, payload)
+                        and re.search(
+                            r"(?i)(exception|invalid\s+(dn|search\s+filter)|bad\s+search\s+filter|"
+                            r"size\s+limit\s+exceeded|time\s+limit\s+exceeded|result\s+code|"
+                            r"unwilling\s+to\s+perform|strong\s+authentication)", text)):
                     evidence = self._extract_ldap_error(text)
                     return {
                         'url': url,
@@ -587,10 +546,6 @@ class LDAPEngine(BaseEngine):
                         'recommendation': '对用户输入进行 LDAP 过滤，使用安全查询函数'
                     }
 
-                # ===== 响应长度异常仅作诊断，不再产出「疑似」finding =====
-                # 纯长度变化是结构恒真判据：任何正常回显页 / 动态内容都能满足
-                # len(text) > 500 且 > baseline*1.5（真扫误报实测 47.5% 即报 Medium）。
-                # LDAP 专有错误特征由上方 _has_ldap_error 独立把关，此处只留线索。
                 has_diff, diff_ratio = self.has_response_diff(
                     normal_resp,
                     (status, text, {}),
@@ -608,7 +563,6 @@ class LDAPEngine(BaseEngine):
         return None
 
     # ============================================================
-    # 辅助方法
     # ============================================================
 
     async def _is_ldap_param(self, url: str, param: str, session) -> bool:
@@ -618,7 +572,6 @@ class LDAPEngine(BaseEngine):
             if p in param_lower:
                 return True
 
-        # 检查 URL 是否包含 LDAP 相关关键词
         url_lower = url.lower()
         ldap_keywords = ['ldap', 'auth', 'login', 'search', 'user', 'admin']
         if any(kw in url_lower for kw in ldap_keywords):
@@ -657,7 +610,6 @@ class LDAPEngine(BaseEngine):
                 if indicator in line:
                     return line[:200]
 
-        # 查找包含 error 或 exception 的行
         for line in lines:
             if 'error' in line.lower() or 'exception' in line.lower():
                 return line[:200]
@@ -665,7 +617,6 @@ class LDAPEngine(BaseEngine):
         return text[:200]
 
     # ============================================================
-    # 端口探测
     # ============================================================
 
     async def probe_ldap_ports(
@@ -690,16 +641,12 @@ class LDAPEngine(BaseEngine):
 
         for port in ports:
             try:
-                # 尝试连接
                 reader, writer = await asyncio.wait_for(
                     asyncio.open_connection(host, port),
                     timeout=3
                 )
 
-                # 发送简单的 LDAP 请求
                 try:
-                    # LDAP 初始请求
-                    # 简单的 LDAP 绑定请求
                     # 0x30 0x0c 0x02 0x01 0x01 0x60 0x07 0x02 0x01 0x03 0x04 0x00 0x80 0x00
                     bind_request = bytes.fromhex('300c020101600702010304008000')
                     writer.write(bind_request)
@@ -707,7 +654,6 @@ class LDAPEngine(BaseEngine):
 
                     response = await asyncio.wait_for(reader.read(1024), timeout=3)
 
-                    # 检查响应是否有效
                     if response and len(response) > 0:
                         is_open = True
                     else:
@@ -734,7 +680,6 @@ class LDAPEngine(BaseEngine):
         return results
 
     # ============================================================
-    # 匿名绑定检测
     # ============================================================
 
     async def test_anonymous_bind(
@@ -753,7 +698,6 @@ class LDAPEngine(BaseEngine):
                 timeout=5
             )
 
-            # LDAP 匿名绑定请求
             # 0x30 0x0c 0x02 0x01 0x01 0x60 0x07 0x02 0x01 0x03 0x04 0x00 0x80 0x00
             bind_request = bytes.fromhex('300c020101600702010304008000')
             writer.write(bind_request)
@@ -763,8 +707,6 @@ class LDAPEngine(BaseEngine):
             writer.close()
             await writer.wait_closed()
 
-            # 检查是否绑定成功
-            # 成功的绑定响应通常以 0x30 0x0c 0x02 0x01 0x01 开头
             if response and len(response) > 5:
                 if response[0] == 0x30 and response[2] == 0x02:
                     return {

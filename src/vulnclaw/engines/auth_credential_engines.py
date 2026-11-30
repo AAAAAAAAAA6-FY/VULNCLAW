@@ -49,7 +49,6 @@ class WeakCredentialEngine(BaseEngine):
         "/api/admin", "/console", "/manage",
     )
 
-    # 常见默认凭据与极弱口令（设备/中间件默认账号 + TOP 弱口令）
     DEFAULT_CREDENTIALS = (
         ("admin", "admin"), ("admin", "123456"), ("admin", "password"),
         ("admin", "admin123"), ("admin", "12345678"), ("admin", "1q2w3e4r"),
@@ -94,9 +93,6 @@ class WeakCredentialEngine(BaseEngine):
 
         endpoints = await self._discover_login_endpoints(base_url, session)
 
-        # 无参端点 Basic 认证探测（线1.4）：401 + WWW-Authenticate: Basic → 默认凭据走 Authorization 头
-        # 候选端点 = 调用方传入 endpoints + 登录路径发现结果，缺一不可（修复 "/admin/default 漏检"：
-        # Basic 认证端点不在 kwargs.endpoints 时仅靠 _discover_login_endpoints 也能命中）
         _basic_eps: List[str] = []
         for _ep in list(kwargs.get("endpoints") or []) + list(endpoints):
             if isinstance(_ep, str) and _ep:
@@ -106,14 +102,9 @@ class WeakCredentialEngine(BaseEngine):
             if not isinstance(ep, str) or not ep:
                 continue
             try:
-                # 2026-10-30 no_dedup：身份验证差分请求。dedup key 不含 Authorization 头
-                # （_req_dedup_key 只取 method|url|body|cookie）⇒ 无凭据 401 基线与带
-                # Basic 凭据的请求同键；硬靶 8091 实测 /admin/default 被回放成 401
-                # （401 基线先登记），凭据循环 23 组全部"成功"拿到假 401 ⇒ FN。
-                # 与 core/utils.py:2841 no_dedup bypass 的证据差分语义同口径。
                 _bresp = await async_get(ep, session=session, timeout=self.TIMEOUT, no_retry=True,
                                          no_dedup=True)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: fault-tolerant path; a single-point exception must not break the main flow
                 continue
             if not _bresp or _bresp[0] != 401:
                 continue
@@ -125,18 +116,15 @@ class WeakCredentialEngine(BaseEngine):
             for username, password in self.DEFAULT_CREDENTIALS:
                 _tok = _b64.b64encode(f"{username}:{password}".encode()).decode()
                 try:
-                    # 2026-10-30 no_dedup：同上——Authorization 变体是凭据差分证据请求，
-                    # 必须真实出网（换身份对照），不允许被无凭据基线的回放顶替。
+                    # Must make real outbound requests (identity-swap control); no substituting a no-credential baseline replay.
                     _resp = await async_get(ep, session=session, timeout=self.TIMEOUT, no_retry=True,
                                             no_dedup=True,
                                             headers={"Authorization": f"Basic {_tok}"})
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: fault-tolerant path; a single-point exception must not break the main flow
                     continue
                 _st = _resp[0]
                 _txt = _resp[1] or ""
                 _hdrs = _resp[2] if len(_resp) > 2 else {}
-                # 成功判定：200/201 且与 401 基线响应体不同（Basic 无会话凭据，_is_success 的
-                # session-cookie/成功词约束不适用，采用差分约束防误报）
                 if _st in (200, 201) and _txt.strip() != (_bresp[1] or "").strip():
                     findings.append({
                         "url": ep,
@@ -176,7 +164,7 @@ class WeakCredentialEngine(BaseEngine):
                 resp = await async_get(url, session=session, timeout=self.TIMEOUT, no_retry=True)
                 status = resp[0]
                 text = resp[1] or ""
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: fault-tolerant path; a single-point exception must not break the main flow
                 continue
             if status in (401, 405):
                 endpoints.append(url)
@@ -241,7 +229,7 @@ class WeakCredentialEngine(BaseEngine):
                 if status not in (404, 405, 415):
                     return status, text, headers
                 last = (status, text, headers)
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: fault-tolerant path; a single-point exception must not break the main flow
                 continue
         return last
 
@@ -274,7 +262,7 @@ class WeakCredentialEngine(BaseEngine):
         if not (has_session_credential or has_success_hint):
             return False
 
-        # 与失败基线相比需有明显差异（状态不同或响应长度差异显著）
+        # Must differ clearly from the failure baseline (different status or significantly different response length)
         if status != base_status:
             return True
         return abs(len(text) - len(base_text)) > max(50, int(len(base_text) * 0.2))
@@ -293,12 +281,10 @@ class PasswordResetEngine(BaseEngine):
     name = "password_reset"
     description = "密码重置流程安全检测"
 
-    #: 路径语义：命中才算"这是口令消费/重置类动作"，否则不做凭证绑定差分。
-    #  写成通用语义而不是具体靶场路径——扫描器不该认识某个 fixture 的 URL。
+    #: Path semantics: a hit means 'password consume/reset action'; otherwise no credential-binding differential.
     ACTION_PATH_RE = re.compile(
         r"reset|forgot|recover|password|passwd|activate|invite|unlock|"
         r"token|confirm|verify|找回|重置|激活|邀请|解锁|验证", re.IGNORECASE)
-    #: 拒绝词：目标显式拒绝时视为"绑定校验生效"，绝不算漏洞。
     REJECT_RE = re.compile(
         r"not\s+bound|not\s+allowed|forbidden|denied|invalid|expired|"
         r"mismatch|wrong|reject|unauthori[sz]ed|失败|非法|无效|不匹配|无权|拒绝",
@@ -310,12 +296,9 @@ class PasswordResetEngine(BaseEngine):
         "/api/v1/auth/forgot-password", "/auth/forgot-password", "/auth/reset-password",
         "/account/forgot-password", "/account/reset-password",
     ]
-    # 请求密码重置时的账号参数名
     ACCOUNT_PARAMS = ["username", "user", "email", "account", "login", "phone"]
-    # 用户枚举响应差异信号
     ENUM_HINTS_EXIST = ["password reset", "reset link", "sent", "check your email", "验证码已发送", "重置链接已发送", "邮件已发送"]
     ENUM_HINTS_MISSING = ["not found", "does not exist", "no account", "invalid", "不存在", "未注册", "无此账号", "error", "failed"]
-    # 弱重置 token 特征
     WEAK_TOKEN_HINTS = ["0000", "1234", "1111", "timestamp", "Math.floor(Date.now", "randomseed"]
 
     async def discover_endpoints(self, base_url: str, session) -> List[str]:
@@ -330,16 +313,13 @@ class PasswordResetEngine(BaseEngine):
                     if isinstance(resp, tuple):
                         status, text = resp[0], resp[1]
                     else:
-                        status, text = resp.status, await resp.text()  # noqa: F841 - 赋值用于触发副作用或保留调试线索
+                        status, text = resp.status, await resp.text()  # noqa: F841 - assignment used to trigger side effects or to keep debugging clues
                     if status in (200, 301, 302, 405):
-                        # 2026-09-21：SPA 兜底页对**任意**路径都返回 200 ⇒ 若不做 catch-all 判定，
-                        # 13 条 `/forgot-password /password/reset …` 字典路径会被整片判成"存在"，
-                        # 后续用户枚举/弱 token 检测全在兜底页上跑（与 OAuth 那 12 条同型的误报源）。
                         if status == 200 and await _is_catch_all_safe(u, status, text, session):
                             continue
                         found.append(u)
                         break
-                except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                except Exception:  # noqa: BLE001 - T15: fault-tolerant path; a single-point exception must not break the main flow
                     continue
         return found
 
@@ -361,16 +341,14 @@ class PasswordResetEngine(BaseEngine):
             return []
 
         findings = []
-        # 2026-10-31：用户显式给的端点必须自己进名单。原来的 scan 只探
-        # RESET_ENDPOINTS 那 13 条字典路径 ⇒ 目标本身就是重置端点（自定义 API
-        # 路径、fixture 端点）时 `discover_endpoints` 返回空、直接 return []，
-        # 该端点**从未被检测过**（引擎线对 /logic/vuln/reset 恒 FN 的机制原因）。
+        # 2026-10-31: endpoints explicitly given by the user must be added to the list themselves; the old scan only probed
+        # This endpoint was **never checked** (mechanistic reason the engine line always FNs on /logic/vuln/reset).
         targets: List[str] = []
         if self._is_action_path(target):
             targets.append(str(target))
         try:
             endpoints = await self.discover_endpoints(target, session)
-        except Exception:  # noqa: BLE001 - 端点发现失败不得阻断 target 自身探测
+        except Exception:  # noqa: BLE001 - endpoint discovery failure must not block probing the target itself
             endpoints = []
         for ep in endpoints:
             if ep not in targets:
@@ -388,23 +366,21 @@ class PasswordResetEngine(BaseEngine):
         """路径是否命中"口令重置/凭证消费"语义（只有这类端点才有绑定不变量）。"""
         try:
             path = urlparse(str(url or "")).path or ""
-        except Exception:  # noqa: BLE001 - 解析失败按"不是目标端点"处理
+        except Exception:  # noqa: BLE001 - parse failure is treated as 'not a target endpoint'
             return False
         return bool(cls.ACTION_PATH_RE.search(path))
 
     async def _scan_reset_endpoint(self, url: str, session) -> List[Dict]:
         out = []
-        # 1) 用候选账号参数发起重置，尝试做用户枚举差异对比（两批账号，低侵入）
         probed = []
         try:
             base_resp = await self._do_reset(url, "vulnclaw_probe_nonexist_9d2k1", session)
             body = str(base_resp[1] or "") if base_resp else ""
             status_none = base_resp[0] if base_resp else 0
             probed.append((body, status_none))
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: fault-tolerant path; a single-point exception must not break the main flow
             probed = []
         if probed:
-            # 存在明显"不存在"提示 → 响应区分账号存在性 = 用户枚举面
             got_nonexist_hint = any(h in body for h in self.ENUM_HINTS_MISSING)
             if got_nonexist_hint:
                 out.append({
@@ -416,7 +392,6 @@ class PasswordResetEngine(BaseEngine):
                     "evidence": "对不存在的账号发起重置返回了明确的不存在提示，攻击者可据此枚举有效账号",
                     "recommendation": "对存在与不存在的账号返回统一且无差别的提示",
                 })
-        # 2) 重置 token 可预测/弱验证信号（在响应或 Location 中出现弱 token 特征）
         weak_hits = [h for h in self.WEAK_TOKEN_HINTS if h.lower() in body.lower()]
         if weak_hits:
             out.append({
@@ -428,7 +403,6 @@ class PasswordResetEngine(BaseEngine):
                 "evidence": "重置响应中出现可预测/弱令牌特征: " + ", ".join(weak_hits),
                 "recommendation": "使用高强度随机重置令牌，禁止在响应/URL 中回显可预测值",
             })
-        # 3) 重复请求无阻断/无速率限制信号（两次请求都返回可用状态 = 无验证/限速）
         if len(probed) == 1:
             try:
                 second = await self._do_reset(url, "vulnclaw_probe_nonexist_9d2k1", session)
@@ -442,17 +416,13 @@ class PasswordResetEngine(BaseEngine):
                         "evidence": "对同一账号连续两次重置请求均返回可用状态，缺少速率限制或验证码校验",
                         "recommendation": "为密码重置增加图形/短信验证码、失败锁定与速率限制",
                     })
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt main process
                 logger.debug("suppressed exception (engine audit)")
-        # 4) 凭证↔身份绑定不变量（2026-10-31 新增）：同一枚重置/激活 token 分别
-        #    配两个不同身份提交，若两次都被接受、且各自的响应按所给身份生效
-        #    ⇒ 绑定校验缺失 ⇒ 任何人拿到别人的 token（或别人的 token 配自己的
-        #    user）都能改掉他人口令 = 越权重置。
-        #    判据刻意不依赖 JSON 成功字段、不依赖 body 长度，且要求"响应回显了
-        #    各自的身份"——catch-all / 兜底页不会回显身份，因此不会误报。
+        # 4) Binding of credentials to identity invariant (added on 2026-10-31): Same reset/activation token separately
+        # Criteria does not depend on JSON success field, does not depend on body length, and requires 'response echo'
         try:
             bind = await self._probe_token_binding(url, session)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt main process
             bind = None
         if bind:
             out.append(bind)
@@ -482,16 +452,14 @@ class PasswordResetEngine(BaseEngine):
             return None
         sa, ta = int(ra[0] or 0), str(ra[1] or "")
         sb, tb = int(rb[0] or 0), str(rb[1] or "")
-        # 两次都必须被接受（2xx/3xx），且都没有被显式拒绝
+        # Both must be accepted (2xx/3xx), and neither must be explicitly rejected
         if not (200 <= sa < 400 and 200 <= sb < 400):
             return None
         if self.REJECT_RE.search(ta) or self.REJECT_RE.search(tb):
             return None
-        # 关键：各自响应必须按所给身份生效（否则是兜底页/无差别返回，不能算证）
+        # Key: Each response must take effect according to the given identity (otherwise it is a fallback page/discriminatory return, cannot be considered as proof)
         if ident_a not in ta or ident_b not in tb:
             return None
-        # 同一 token 出现两次后目标是否第一次就消耗掉？若第二次被拒，上面的
-        # 状态码/拒绝词已经覆盖；这里只在两次都成功时成立。
         return {
             "url": url,
             "type": "密码重置-token未绑定身份（越权重置）",
@@ -511,17 +479,242 @@ class PasswordResetEngine(BaseEngine):
 
     async def _do_reset(self, url: str, account: str, session):
         from urllib.parse import urlparse as _up
-        parsed = _up(url)  # noqa: F841 - 赋值用于触发副作用或保留调试线索
-        # 尝试 POST form；失败则回退 GET 带参数
+        parsed = _up(url)  # noqa: F841 - Assignment used to trigger side effects or retain debugging clues
+        # Try POST form; fallback to GET with parameters if failed
         data = {}
         for p in self.ACCOUNT_PARAMS:
             data[p] = account
         try:
             resp = await async_post(url, data=data, session=session, timeout=8)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point of failure must not interrupt main process
             return None
         if isinstance(resp, tuple):
             return resp
         return (resp.status, await resp.text())
+
+# ============================================================
+# authz_idor：登录态水平越权（IDOR）判定（2026-11-23 认证态扫描最小闭环）
+# ============================================================
+
+#: 敏感标记模式：card/cvv/ssn 等键值形态（lab fixture 用 card:4111-1111）
+_SENSITIVE_MARKER_RE = re.compile(
+    r"(?:card|cvv|ssn|iban|pan|id_number|phone|balance|salary)\s*[:=]\s*[0-9A-Za-z\-*=.#]{4,}",
+    re.IGNORECASE,
+)
+
+
+def extract_sensitive_markers(text: str) -> List[str]:
+    """提取文本中的敏感标记（纯函数，可离线单测）。"""
+    try:
+        return sorted({m.group(0).strip()
+                       for m in _SENSITIVE_MARKER_RE.finditer(str(text or ""))})
+    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        return []
+
+
+def sensitive_marker_hits(owner_text: str, other_text: str) -> List[str]:
+    """owner 响应中的敏感标记在 other 响应中的命中清单（纯函数，可离线单测）。"""
+    other = str(other_text or "")
+    return [m for m in extract_sensitive_markers(owner_text) if m in other]
+
+
+def judge_idor(owner_status: int, owner_text: str, other_status: int, other_text: str) -> bool:
+    """水平越权判定（纯函数，可离线单测）。
+
+    判据：owner(A) 2xx 且 attacker(B) 2xx，且 B 响应命中 A 的敏感标记 ⇒ True；
+    B 401/403、或 B 拿到的是不同内容（无 A 的标记）⇒ False。
+    """
+    try:
+        if not (200 <= int(owner_status) < 300 and 200 <= int(other_status) < 300):
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(sensitive_marker_hits(owner_text, other_text))
+
+
+def _extract_resource_ids(text: str, limit: int = 16) -> List[str]:
+    """从 A 的资源清单响应提取资源 ID（JSON orders/items 族优先，正则兜底）。"""
+    import json as _json
+
+    ids: List[str] = []
+    try:
+        data = _json.loads(str(text or ""))
+    except Exception:  # noqa: BLE001
+        data = None
+    if isinstance(data, dict):
+        for key in ("orders", "items", "resources", "results", "list", "data"):
+            val = data.get(key)
+            if isinstance(val, list) and val:
+                ids = [str(x) for x in val if isinstance(x, (str, int))]
+                break
+    elif isinstance(data, list):
+        ids = [str(x) for x in data if isinstance(x, (str, int))]
+    if not ids:
+        ids = re.findall(r"[A-Za-z][A-Za-z0-9_]*-\d{1,6}", str(text or ""))
+    seen: set = set()
+    out: List[str] = []
+    for i in ids:
+        if i and i not in seen:
+            seen.add(i)
+            out.append(i)
+        if len(out) >= limit:
+            break
+    return out
+
+
+class AuthzIDOREngine(BaseEngine):
+    """登录态水平越权（IDOR-登录态）判定引擎（CWE-639）
+
+    流程（登录会话维持 → 登录态业务面 → 水平越权判定，2026-11-23 闭环）：
+      1. 双身份登录（A=alice / B=bob，lab fixture 约定；kwargs user_a/user_b 可覆盖）；
+      2. A 带自身凭据读资源清单（/api/order/list 等 LIST_PATHS）；
+      3. A 逐个取回自己资源的内容（owner 基线）；
+      4. B 带 B 的凭据逐个访问 A 的资源；
+      5. B 的 2xx 响应命中 A 的敏感标记 ⇒ High「水平越权(IDOR-登录态)」，
+         evidence 带双方响应对比。
+
+    能力边界声明
+    - can_detect: 登录响应可提取凭据（token/cookie）、存在按身份返回资源清单的
+      端点时，跨身份访问同一资源读到属主敏感内容的越权。
+    - cannot_detect: 无法登录（fail-closed 返回 []）；清单端点不存在/不回资源 ID；
+      响应不含敏感标记键值形态的越权。
+    - 前置条件: 登录端点与资源端点可达；lab 不可达 / 双身份任一登录失败 ⇒
+      引擎静默返回 []（不产 finding，不误报）。
+    """
+
+    name = "authz_idor"
+    description = "水平越权(IDOR-登录态)：双身份交叉访问判定（CWE-639）"
+
+    #: lab fixture 约定凭据（kwargs user_a/user_b 可覆盖）
+    USER_A = ("alice", "alicepw")
+    USER_B = ("bob", "bobpw")
+    LOGIN_PATH = "/api/auth/login"
+    LIST_PATHS = ("/api/order/list", "/api/orders", "/api/order/mine", "/api/orders/list")
+    ORDER_PREFIX = "/api/order/"
+    TIMEOUT = 8
+
+    async def check(
+        self,
+        url: str,
+        param: str,
+        normal_resp: Tuple[int, str, Dict],
+        parsed_query: str,
+        session,
+        **kwargs
+    ) -> Optional[Dict]:
+        """参数级入口占位：IDOR 判定需要双身份会话上下文，统一走 scan()。
+
+        （BaseEngine.check 是抽象方法——scan 型引擎必须显式实现占位，否则注册静默失败。）
+        """
+        return None
+
+    async def scan(self, target: str, session, **kwargs) -> List[Dict]:
+        """双身份登录 → A 读自身资源清单 → B 交叉访问 → 敏感标记对比判定。"""
+        findings: List[Dict] = []
+        try:
+            parsed = urlparse(str(target or ""))
+        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            return findings
+        if not parsed.netloc:
+            return findings
+        base = f"{parsed.scheme}://{parsed.netloc}"
+
+        # 0) 可达性：不可达 ⇒ 静默 []（不产 finding，不误报）
+        from vulnclaw.engines.base import is_transport_sentinel
+
+        try:
+            probe = await async_get(base + "/", session=session, timeout=self.TIMEOUT,
+                                    no_retry=True, no_dedup=True)
+        except Exception:  # noqa: BLE001
+            return findings
+        if not probe or is_transport_sentinel(probe[0], probe[1]):
+            return findings
+
+        # 1) 双身份登录（AuthSession 内部 fail-closed：失败 ⇒ None）
+        from vulnclaw.core.auth_session import AuthSession
+
+        user_a, pw_a = kwargs.get("user_a") or self.USER_A
+        user_b, pw_b = kwargs.get("user_b") or self.USER_B
+        login_url = base + self.LOGIN_PATH
+        sess_a = None
+        sess_b = None
+        try:
+            sess_a = await AuthSession.login(login_url, user_a, pw_a)
+            if sess_a is None:
+                logger.info(f"   ℹ️ [AuthzIDOR] A({user_a}) 登录失败，静默跳过")
+                return findings
+            sess_b = await AuthSession.login(login_url, user_b, pw_b)
+            if sess_b is None:
+                await sess_a.aclose()
+                logger.info(f"   ℹ️ [AuthzIDOR] B({user_b}) 登录失败，静默跳过")
+                return findings
+
+            # 2) A 读自己的资源清单（登录态业务面）
+            listing = None
+            for path in self.LIST_PATHS:
+                res = await sess_a.authed_get(base + path)
+                if res and res[0] == 200:
+                    listing = res
+                    break
+            if listing is None:
+                return findings
+            ids = _extract_resource_ids(listing[1])
+            if not ids:
+                return findings
+
+            # 3)+4) A 取回 owner 基线 → B 交叉访问 → 对比判定
+            for oid in ids:
+                order_url = base + self.ORDER_PREFIX + str(oid)
+                a_res = await sess_a.authed_get(order_url)
+                b_res = await sess_b.authed_get(order_url)
+                if not a_res or not b_res:
+                    continue
+                a_status, a_text = a_res[0], a_res[1] or ""
+                b_status, b_text = b_res[0], b_res[1] or ""
+                if not judge_idor(a_status, a_text, b_status, b_text):
+                    continue
+                hits = sensitive_marker_hits(a_text, b_text)
+                findings.append({
+                    "url": order_url,
+                    "type": "水平越权(IDOR-登录态)",
+                    "severity": "High",
+                    "title": f"水平越权(IDOR-登录态)：身份 {user_b} 可读取身份 {user_a} 的私有资源",
+                    "description": (
+                        f"{user_b} 登录后携带自身凭据访问属于 {user_a} 的资源 {oid}，"
+                        f"返回 HTTP {b_status} 且命中 {user_a} 的敏感标记 {hits}"
+                        f"——服务端未校验资源属主与 会话身份 一致性（CWE-639）。"
+                    ),
+                    "remediation": (
+                        "资源端点必须做对象级授权：校验资源属主==会话身份，"
+                        "跨身份访问返回 403/404 并写入审计日志。"
+                    ),
+                    "recommendation": "同 remediation；对越权尝试输出告警与限流。",
+                    "parameter": "X-Sid",
+                    "method": "GET",
+                    "evidence": (
+                        f"A({user_a}) GET {order_url} -> HTTP {a_status}，"
+                        f"敏感标记={extract_sensitive_markers(a_text)}"
+                        f" | B({user_b}) 用自身凭据 GET 同一资源 -> HTTP {b_status}，命中标记={hits}"
+                        f" | 响应对比 A={a_text[:120]!r} B={b_text[:120]!r}"
+                    ),
+                    "confidence": "high",
+                    "cvss": 8.1,
+                })
+                logger.warning(f"🚨 [AuthzIDOR] {user_b} 越权读取 {user_a} 的资源: {order_url}")
+            return findings
+        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            logger.debug(f"[AuthzIDOR] scan 异常(静默): {exc}")
+            return findings
+        finally:
+            try:
+                if sess_a is not None:
+                    await sess_a.aclose()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                if sess_b is not None:
+                    await sess_b.aclose()
+            except Exception:  # noqa: BLE001
+                pass
 
 

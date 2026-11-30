@@ -27,11 +27,8 @@ from typing import Any, Dict
 
 from vulnclaw.core.logger import logger
 
-# SCAN 每批键数（同时作为 MGET 批次大小，控制单次往返与内存）
 _SCAN_BATCH = 500
 
-# WAL 单文件上限（P0-8 补）：降级期写入无限累积会撑爆磁盘 —— 超限后
-# 停止记录（宁可丢尾部写入，也不让磁盘写满拖垮整个节点）。
 _WAL_MAX_BYTES = 8 * 1024 * 1024
 
 
@@ -72,16 +69,15 @@ class RedisContext:
         self._redis_url = redis_url
         self._prefix = f"{prefix}:ctx"
         self._redis = None
-        self._fallback_data: Dict[str, Any] = {}  # Redis 不可用时降级
+        self._fallback_data: Dict[str, Any] = {}
         self._fallback_mode = False
-        self._degraded_reason = ""   # P0-8：降级原因（可观测，不静默）
-        # P0-8：true = Redis 不可用时 fail-stop（抛错），禁止本地内存冒充分布式状态
+        self._degraded_reason = ""   # P0-8: Degradation reason (observable, not silent)
+        # P0-8: true = fail-stop on Redis unavailability (throw error), prevent local memory from becoming distributed state
         self._fail_stop = bool(_FAIL_STOP)
         self._lock = asyncio.Lock()
-        # P0-8 补：降级期 WAL（写入落盘，Redis 恢复后回放）
         self._wal_enabled = False
         self._wal_path = ""
-        self._wal_overflow = False  # WAL 超限后停止记录的标志（可观测）
+        self._wal_overflow = False
 
         self._wal_init()
         logger.info(f"📦 [RedisContext] 初始化: url={redis_url} prefix={prefix}")
@@ -99,12 +95,8 @@ class RedisContext:
                 socket_timeout=5,
                 socket_connect_timeout=3,
             )
-            # 测试连接
             await self._redis.ping()
             logger.info("✅ [RedisContext] Redis 连接成功")
-            # P0-8 补：Redis 可用即尝试回放 WAL。覆盖两种场景：
-            # ①本实例从降级态恢复 ②进程重启后上次降级残留的 WAL。
-            # 仅在 WAL 文件存在时才读盘，正常路径零开销。
             was_degraded = self._fallback_mode
             self._fallback_mode = False
             self._degraded_reason = ""
@@ -116,12 +108,11 @@ class RedisContext:
                         logger.info(f"🔄 [RedisContext] WAL 回放 {n} 条（{origin}）")
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"⚠️ [RedisContext] WAL 回放失败: {exc}")
-        except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerance path, single point of failure must not interrupt main process
             self._fallback_mode = True
             self._redis = None
             self._degraded_reason = f"connect: {type(exc).__name__}: {exc}"
-            # P0-8：降级不再是"静默成功"。fail-stop 模式下直接抛错，
-            # 禁止把"节点本地内存"当作分布式一致状态（两 worker 会看到不同上下文）。
+            # Do not treat 'node local memory' as distributed consistent state (two workers may see different contexts).
             if self._fail_stop:
                 logger.error(
                     f"🚨 [RedisContext] Redis 不可用且 fail_stop=true → 拒绝降级: {exc}")
@@ -167,9 +158,8 @@ class RedisContext:
             return f"j:{json.dumps(value, ensure_ascii=False)}".encode("utf-8")
         else:
             try:
-                # JSON 优先：绝大多数上下文值可 JSON 化，避免产生 pickle
                 return f"j:{json.dumps(value, ensure_ascii=False)}".encode("utf-8")
-            except Exception:  # noqa: BLE001 - 不可 JSON 化的类型才走 pickle
+            except Exception:  # noqa: BLE001 - Only types that cannot be JSON-serialized go through pickle
                 pass
             pickled = pickle.dumps(value)
             b64 = base64.b64encode(pickled)
@@ -194,13 +184,11 @@ class RedisContext:
             from vulnclaw.core.safe_pickle import safe_pickle_loads
             return safe_pickle_loads(base64.b64decode(payload))
         else:
-            # 兼容无前缀的旧数据
             try:
                 return json.loads(data.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError):
                 return data.decode("utf-8", errors="replace")
 
-    # --- P0-8 补：降级期 WAL（写入落盘 + 恢复后回放） ---
 
     def _wal_init(self) -> None:
         """初始化 WAL 开关与路径。
@@ -212,7 +200,7 @@ class RedisContext:
             from vulnclaw.config.settings import settings
             self._wal_enabled = bool(settings.redis_wal_enabled)
             configured = str(settings.redis_wal_path or "").strip()
-        except Exception:  # noqa: BLE001 - settings 不可用时保守开启
+        except Exception:  # noqa: BLE001 - Conservative enablement when settings are unavailable
             self._wal_enabled = True
             configured = ""
 
@@ -249,12 +237,11 @@ class RedisContext:
 
             payload = None
             if value is not None:
-                # 统一走 _serialize → base64，保证任意类型都能进 JSON
                 payload = base64.b64encode(self._serialize(value)).decode("ascii")
             rec = {"op": op, "key": key, "value": payload, "ts": time.time()}
             with open(self._wal_path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        except Exception as exc:  # noqa: BLE001 - WAL 失败不得影响业务
+        except Exception as exc:  # noqa: BLE001 - WAL failure must not affect business
             logger.debug(f"[RedisContext] WAL 写入失败（忽略）: {exc}")
 
     def _fallback_write(self, key: str, value: Any) -> None:
@@ -304,11 +291,10 @@ class RedisContext:
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
-                    continue  # 坏行跳过（断电时尾部半行残留）
+                    continue
                 op = rec.get("op")
                 key = rec.get("key")
                 if op == "clear":
-                    # 回放 clear：删掉本 prefix 下全部键（与 clear() 语义一致）
                     async for raw_keys in self._scan_iter(f"{self._prefix}:*"):
                         if raw_keys:
                             await self._redis.delete(*raw_keys)
@@ -328,7 +314,6 @@ class RedisContext:
                 f"⚠️ [RedisContext] WAL 回放中断（保留 WAL 待下次重试）: {exc}")
             return applied
 
-        # 全部成功 → 清空 WAL
         try:
             with open(self._wal_path, "w", encoding="utf-8"):
                 pass
@@ -338,7 +323,6 @@ class RedisContext:
         logger.info(f"♻️ [RedisContext] WAL 回放完成: {applied} 条写入已回灌 Redis")
         return applied
 
-    # --- DAGContext 兼容接口 ---
 
     async def set(self, key: str, value: Any) -> None:
         """设置键值。"""
@@ -355,7 +339,7 @@ class RedisContext:
             try:
                 serialized = self._serialize(value)
                 await self._redis.set(self._make_key(key), serialized)
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerance path, single point of failure must not interrupt main process
                 logger.warning(f"⚠️ [RedisContext] set 失败，降级: {exc}")
                 self._fallback_write(key, value)
 
@@ -374,7 +358,7 @@ class RedisContext:
                 if data is None:
                     return default
                 return self._deserialize(data)
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerance path, single point of failure must not interrupt main process
                 logger.warning(f"⚠️ [RedisContext] get 失败，降级: {exc}")
                 return self._fallback_data.get(key, default)
 
@@ -395,7 +379,7 @@ class RedisContext:
                 self._update_in_memory(key, value)
                 return
 
-            # 注意：_lock 不可重入，直接操作 Redis，避免嵌套调用 get/set 造成死锁
+            # Note: _lock is non-reentrant, directly operate Redis to avoid nested get/set calls causing deadlock
             try:
                 raw = await self._redis.get(self._make_key(key))
                 current = self._deserialize(raw) if raw is not None else None
@@ -409,7 +393,7 @@ class RedisContext:
                     await self._redis.set(self._make_key(key), self._serialize(current))
                 else:
                     await self._redis.set(self._make_key(key), self._serialize(value))
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerance path, single point of failure must not interrupt main process
                 logger.warning(f"⚠️ [RedisContext] update 失败，降级: {exc}")
                 self._update_in_memory(key, value)
 
@@ -447,7 +431,7 @@ class RedisContext:
                 raw = await self._redis.get(self._make_key(key))
                 await self._redis.delete(self._make_key(key))
                 return self._deserialize(raw)
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerance path, single point of failure must not interrupt main process
                 logger.warning(f"⚠️ [RedisContext] get_and_clear 失败: {exc}")
                 return self._fallback_delete(key)
 
@@ -462,8 +446,6 @@ class RedisContext:
                 return dict(self._fallback_data)
 
             try:
-                # P1-12：KEYS 阻塞 Redis 主线程 + 逐 key GET = O(k) 网络往返
-                # → SCAN 增量迭代 + MGET 批量取回（往返数 k → ceil(k/batch)）
                 result: Dict[str, Any] = {}
                 prefix_len = len(self._prefix) + 1
                 batch: list = []
@@ -475,7 +457,7 @@ class RedisContext:
                 if batch:
                     await self._mget_into(result, batch, prefix_len)
                 return result
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerance path, single point of failure must not interrupt main process
                 logger.warning(f"⚠️ [RedisContext] get_all 失败: {exc}")
                 return dict(self._fallback_data)
 
@@ -499,7 +481,7 @@ class RedisContext:
                     yield batch
                 if not cursor or cursor == "0":
                     break
-        except Exception as exc:  # noqa: BLE001 - 老服务端无 SCAN → 一次性回退
+        except Exception as exc:  # noqa: BLE001 - Old server lacks SCAN → one-time fallback
             logger.warning(f"⚠️ [RedisContext] SCAN 不可用，回退 KEYS: {exc}")
             keys = await self._redis.keys(pattern)
             if keys:
@@ -520,14 +502,13 @@ class RedisContext:
                 return
 
             try:
-                # P1-12：同样改 SCAN 分批删除，避免 KEYS 阻塞 + 超大 delete 参数
                 removed = 0
                 async for raw_keys in self._scan_iter(f"{self._prefix}:*"):
                     if raw_keys:
                         await self._redis.delete(*raw_keys)
                         removed += len(raw_keys)
                 logger.info(f"🧹 [RedisContext] 清空 {removed} 个键")
-            except Exception as exc:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as exc:  # noqa: BLE001 - T15: Fault-tolerance path, single point of failure must not interrupt main process
                 logger.warning(f"⚠️ [RedisContext] clear 失败: {exc}")
                 self._fallback_data.clear()
                 self._wal_append("clear", "*")
@@ -544,5 +525,5 @@ class RedisContext:
 
             try:
                 return await self._redis.exists(self._make_key(key)) > 0
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerance path, single point of failure must not interrupt main process
                 return key in self._fallback_data

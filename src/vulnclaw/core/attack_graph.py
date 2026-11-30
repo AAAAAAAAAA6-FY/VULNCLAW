@@ -35,7 +35,6 @@ from networkx.readwrite import json_graph
 
 from vulnclaw.core.logger import logger
 
-# severity -> 边权重（代价）。权重越低路径成本越低，dijkstra 按此寻优。
 _SEVERITY_WEIGHT: Dict[str, int] = {
     "critical": 25,
     "high": 18,
@@ -44,14 +43,12 @@ _SEVERITY_WEIGHT: Dict[str, int] = {
     "info": 3,
 }
 
-# 终点（sink）漏洞关键词：RCE / 数据读取类。命中则视为可被攻击路径达到的目标。
 _TARGET_KEYWORDS = (
     "rce", "remote code", "command injection", "sqli", "sql injection",
     "arbitrary file", "file read", "file download", "leak",
     "ssrf", "deserialization", "shell", "upload", "metadata", "idor",
 )
 
-# 级联利用规则：(源漏洞 type 包含, (目标漏洞 type 包含, ...))
 _CASCADE_RULES = (
     ("lfi", ("rce", "remote code", "command", "shell")),
     ("file upload", ("rce", "shell")),
@@ -63,7 +60,6 @@ _CASCADE_RULES = (
     ("open redirect", ("xss", "csrf", "phishing")),
 )
 
-# confidence -> 成功概率（路径概率由边概率连乘）
 def _confidence_prob(confidence: Any) -> float:
     """把各种 confidence 表示折算为成功概率。"""
     if confidence is None:
@@ -86,7 +82,6 @@ def _confidence_prob(confidence: Any) -> float:
     return 0.5
 
 
-# ---- 级联边概率校准（数据飞轮接线，2026-09-14）----
 _LEDGER_TYPE_STAT: Optional[Dict[str, Dict[str, int]]] = None
 
 
@@ -122,7 +117,7 @@ def _cascade_observed_prob(src_kw: str, default: float = 0.5) -> float:
         if n >= 10:
             observed = c / n
             return round(min(0.95, max(0.05, 0.7 * default + 0.3 * observed)), 4)
-    except Exception:  # noqa: BLE001 - 校准是增强项，绝不影响图构建
+    except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
         logger.debug("suppressed exception (cascade calibration)")
     return default
 
@@ -142,7 +137,7 @@ def _host_of(url: str) -> str:
     from urllib.parse import urlparse
     try:
         return urlparse(url).hostname or url
-    except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception:  # noqa: BLE001 Single-file copy failure does not affect overall archiving
         return url
 
 
@@ -160,7 +155,6 @@ class AttackGraph:
     def __init__(self) -> None:
         self._g: nx.DiGraph = nx.DiGraph()
 
-    # ---------- 构建 API ----------
     def add_node(self, node_id: str, kind: str, **meta: Any) -> None:
         """追加/更新节点。kind: asset | vuln | gate；node_id 必须全局唯一。"""
         if kind not in ("asset", "vuln", "gate"):
@@ -222,7 +216,6 @@ class AttackGraph:
                 if _host_of(meta_a.get("url", "")) != _host_of(self._g.nodes[node_b].get("url", "")):
                     continue
                 for src_kw, dst_kws in _CASCADE_RULES:
-                    # 概率由经验账本校准（同源类型观察命中率），账本不可用时退回 0.5
                     _p = _cascade_observed_prob(src_kw)
                     if src_kw in type_a and any(k in type_b for k in dst_kws):
                         self.add_edge(node_a, node_b, label="cascade", prob=_p)
@@ -241,7 +234,6 @@ class AttackGraph:
         self.link_cascades()
         return self
 
-    # ---------- E1.2 攻击路径 ----------
     def top_attack_paths(
         self,
         top_k: int = 5,
@@ -275,10 +267,9 @@ class AttackGraph:
             try:
                 results.extend(self._mcts_paths(
                     starts, termini, max_depth=max_depth, use_llm=use_llm))
-            except Exception as _e:  # noqa: BLE001 - MCTS 为增强项，失败退回 dijkstra 结果
+            except Exception as _e:  # noqa: BLE001 - Calibration is an enhancement, never affects graph construction
                 logger.debug(f"[MCTS] 攻击路径搜索失败（忽略）: {_e}")
 
-        # 去重（按路径元组）后统一排序 —— 保证 mcts 与 dijkstra 结果同口径竞争
         seen = set()
         uniq: List[Dict] = []
         for r in results:
@@ -336,8 +327,7 @@ class AttackGraph:
                     break
                 untried = [n for n in nbrs if visits.get((cur, n), 0) == 0]
                 if untried:
-                    # 未访问边优先探索；多个候选时用 LLM 先验排序（可用时；
-                    # 不可用则取图顺序第一个 = 与原行为一致）
+                    # note archived during the English-only comment cleanup; the original Chinese text is kept in the archive
                     llm_scores = None
                     if use_llm:
                         llm_scores = self._llm_edge_scores(cur, untried, llm_budget)
@@ -408,7 +398,6 @@ class AttackGraph:
             return f"{vtype}" if d.get("url") else vtype
         return str(d.get("label", node_id))
 
-    # ---------- 内部：起终点与图副本路径枚举（供反事实分析复用） ----------
     def _starts_termini(self, g) -> tuple:
         termini = [n for n, d in g.nodes(data=True)
                    if d.get("kind") == "vuln" and _is_target_vuln(str(d.get("type", "")))]
@@ -466,7 +455,6 @@ class AttackGraph:
                 })
         return results
 
-    # ---------- P3-③ 反事实分析 ----------
     def counterfactual_impact(self, node_id: str, max_depth: int = 6) -> Dict:
         """反事实分析：移除某节点后攻击面如何变化（"修掉 X 能断掉哪些链"）。
 
@@ -513,7 +501,6 @@ class AttackGraph:
         out["critical"] = bool(removed) and before_total > 0 and (after_total / before_total) < 0.5
         return out
 
-    # ---------- P3-② LLM 启发式（MCTS 先验） ----------
     def _llm_edge_scores(self, node_id: str, candidates: List[str], budget: Dict) -> Optional[Dict[str, float]]:
         """LLM 给"从 node 出发的候选边"打 0-1 先验分（引导 MCTS 探索顺序）。
 
@@ -532,7 +519,7 @@ class AttackGraph:
             import asyncio as _aio
             try:
                 _aio.get_running_loop()
-                return None  # 事件循环中：跳过（防 asyncio 嵌套）
+                return None
             except RuntimeError:
                 pass
             from vulnclaw.ai.core import get_llm_client
@@ -545,7 +532,7 @@ class AttackGraph:
                 lines.append(
                     f"- {n}: kind={d.get('kind')} type={d.get('type', '')} "
                     f"severity={d.get('severity', '')} url={str(d.get('url', ''))[:60]}")
-            # T12: 收口到注册表（graph.mcts_edge_scores / .system），逐字保留、只换引用。
+            # T12: Close to registry (graph.mcts_edge_scores / .system), retain word by word, only change references.
             from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
             prompt = _rof(
@@ -583,7 +570,6 @@ class AttackGraph:
         except Exception:  # noqa: BLE001
             return None
 
-    # ---------- E1.4 ExploitChain 双端消费 ----------
     @classmethod
     def from_chains(cls, chains: List[Dict], target: str = "") -> "AttackGraph":
         """从 ExploitChain 利用结果构建攻击图（E1.4 消费端）。
@@ -612,12 +598,11 @@ class AttackGraph:
                 g.add_edge(host, prev, label="expose", prob=0.5 if success else 0.2)
         return g
 
-    # ---------- 导出 ----------
     def to_json(self) -> Dict:
         """node_link_data + 统计（E1.3 报告 React flow / D3 直接消费）。"""
         data = json_graph.node_link_data(self._g)
         if "links" in data and "edges" not in data:
-            data["edges"] = data.pop("links")  # 兼容 networkx <3.5 的边键
+            data["edges"] = data.pop("links")
         stats = {
             "nodes": self._g.number_of_nodes(),
             "edges": self._g.number_of_edges(),
@@ -635,7 +620,6 @@ class AttackGraph:
         懒加载 numpy，在 numpy<2.0 + Python 3.14 环境存在导入段错误。
         """
         root = ET.Element("graphml", xmlns="http://graphml.graphdrawing.org/xmlns")
-        # key 声明（id 全局唯一；node/edge 的 prob 分开声明为 k_prob / e_prob）
         key_specs = [
             ("k_kind", "node", "kind", "string"),
             ("k_url", "node", "url", "string"),
@@ -687,7 +671,7 @@ class AttackGraph:
             prob = meta.get("prob")
             if prob is not None:
                 ET.SubElement(edge_el, "data", key="e_prob").text = _graphml_val(prob)
-        ET.indent(root)  # 可读性；Python 3.9+
+        ET.indent(root)
         body = ET.tostring(root, encoding="unicode")
         return '<?xml version="1.0" encoding="UTF-8"?>\n' + body
 

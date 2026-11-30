@@ -56,7 +56,7 @@ __all__ = [
 
 TIMELINE_VERSION = "host-timeline-1"
 
-#: 关键 EventID：登录成功 / 登录失败 / 特权分配 / 创建用户
+# Key EventID: Login success / Login failure / Privilege allocation / User creation.
 WIN_SECURITY_EVENT_IDS: Tuple[int, ...] = (4624, 4625, 4672, 4720)
 
 _EVENT_KINDS: Dict[int, str] = {
@@ -66,15 +66,13 @@ _EVENT_KINDS: Dict[int, str] = {
     4720: "user_created",
 }
 
-#: 允许的 wevtutil **查询**子命令（只读）
 WEVTUTIL_READONLY_SUBCOMMANDS: Tuple[str, ...] = ("qe", "gl", "el", "ql", "gli")
-#: 明确禁止的**变更/落盘**子命令（清了日志或导出文件都会改变现场）
+# Explicitly forbidden **change/commit** subcommands (clearing logs or exporting files will change the scene).
 WEVTUTIL_MUTATING_SUBCOMMANDS: Tuple[str, ...] = ("cl", "sl", "im", "ep", "um")
 
 DEFAULT_LINUX_LOG_PATHS: Tuple[str, ...] = ("/var/log/auth.log", "/var/log/secure")
 DEFAULT_WTMP_PATHS: Tuple[str, ...] = ("/var/log/wtmp", "/var/run/utmp")
 
-#: 单次采集的事件上限（有界工作，避免一条 prod 日志把内存吃满）
 MAX_EVENTS = 200
 _WEVTUTIL_TIMEOUT_S = 60
 _MAX_LOG_BYTES = 8 * 1024 * 1024
@@ -83,7 +81,6 @@ _URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]]+", re.IGNORECASE)
 
 
 # ============================================================
-# 工具函数
 # ============================================================
 def _localname(tag: Any) -> str:
     """`{ns}Event` → `Event`（wevtutil 输出带默认命名空间，必须按本地名匹配）。"""
@@ -136,14 +133,13 @@ def _timeline(
         "scan_session_id": session_id,
         "platform": platform,
         "status": status,          # OK / SKIPPED
-        "reason": reason,          # SKIPPED 时必须给出人话原因
+        "reason": reason,          # Must provide a human-readable reason when SKIPPED.
         "counts": {"events": len(events)},
         "events": list(events),
     }
 
 
 # ============================================================
-# Windows：wevtutil 查询 + 事件 XML 解析
 # ============================================================
 def guard_readonly_args(args: Sequence[str]) -> None:
     """**只读闸门**：校验一条 `wevtutil` 命令行没有变更/落盘语义。
@@ -249,7 +245,6 @@ def parse_windows_events_xml(
 
 
 # ============================================================
-# Linux：auth.log / secure 文本解析
 # ============================================================
 _LINUX_PATTERNS: Tuple[Tuple[re.Pattern, str], ...] = (
     (
@@ -314,14 +309,11 @@ def parse_linux_auth_text(
     return out
 
 
-#: Linux x86_64 glibc `struct utmp`：384 字节/条；ut_type(short) / ut_user(offset 44) /
-#: ut_host(offset 76) / ut_tv(offset 340，两个 int32)。**未在真实 wtmp 上验证**（本机 Windows）。
 _UTMP_SIZE = 384
 _UTMP_TYPE_OFF = 0
 _UTMP_USER_OFF = 44
 _UTMP_HOST_OFF = 76
 _UTMP_TV_OFF = 340
-#: ut_type：7=USER_PROCESS（登录会话），8=DEAD_PROCESS（会话结束）
 _UTMP_USER_PROCESS = 7
 
 
@@ -343,7 +335,7 @@ def parse_wtmp(
         rec = data[off:off + _UTMP_SIZE]
         try:
             (ut_type,) = struct.unpack_from("<h", rec, _UTMP_TYPE_OFF)
-        except struct.error:  # pragma: no cover - 长度已校验，防御性保留
+        except struct.error:  # pragma: no cover - Length has been verified, defensive retention.
             break
         if ut_type != _UTMP_USER_PROCESS:
             continue
@@ -367,7 +359,6 @@ def parse_wtmp(
 
 
 # ============================================================
-# 采集入口（唯一对外 async 接口；只读 + 可降级）
 # ============================================================
 def _read_text_bounded(path: str) -> Optional[str]:
     """读取日志文本（有界）。不存在 / 不可读 / 超限 ⇒ None（调用方记 SKIPPED）。"""
@@ -380,7 +371,7 @@ def _read_text_bounded(path: str) -> Optional[str]:
             blob = blob[:_MAX_LOG_BYTES]
             logger.warning(f"[取证] {path} 超过 {_MAX_LOG_BYTES} 字节，只取前段")
         return blob.decode("utf-8", "replace")
-    except Exception as exc:  # noqa: BLE001 - 读不到就是 SKIPPED，不是崩溃
+    except Exception as exc:  # noqa: BLE001 - Unreadable is SKIPPED, not a crash
         logger.warning(f"[取证] 读取 {path} 失败: {exc}")
         return None
 
@@ -399,7 +390,7 @@ async def _collect_windows(*, session_id: str, limit: int) -> Dict[str, Any]:
     args = build_wevtutil_args()
     try:
         result = await run_tool("wevtutil", args=args, timeout=_WEVTUTIL_TIMEOUT_S)
-    except Exception as exc:  # noqa: BLE001 - 采集失败绝不打断扫描
+    except Exception as exc:  # noqa: BLE001 - Do not interrupt scanning if collection fails.
         return _timeline(
             session_id=session_id, platform="windows", status="SKIPPED", events=[],
             reason=f"wevtutil 调用异常: {exc}",
@@ -497,7 +488,7 @@ async def collect_host_timeline(
             session_id=session_id, platform=plat, status="SKIPPED", events=[],
             reason=f"不支持的主机平台：{plat}",
         )
-    except Exception as exc:  # noqa: BLE001 - 兜底：采集永不打断扫描
+    except Exception as exc:  # noqa: BLE001 - Bottom-line: collection never interrupts scanning
         logger.warning(f"[取证] 主机时间线采集异常，降级为 SKIPPED: {exc}")
         return _timeline(
             session_id=session_id, platform=plat, status="SKIPPED", events=[],
@@ -506,7 +497,6 @@ async def collect_host_timeline(
 
 
 # ============================================================
-# 接线：时间线 → playbook_ir（只映射带 URL 的事件）
 # ============================================================
 class _TimelineAction:
     """`playbook_ir` 期望的最小动作契约（`.url` / `.params` / `.seq` / `.verb`）。"""
@@ -563,7 +553,7 @@ def ir_from_timeline(timeline: Dict[str, Any], target: str = "") -> Dict[str, An
     """时间线 → business IR（交给 `engines.playbook_ir`）。
 
     **本模块内**的 `playbooks_to_ir` 调用点；`playbooks_to_ir` 在生产中另有真实
-    调用点（剧本线兜底 IR：`ai/v100/phases/phases_taskgen.py:300-303`），
+    调用点（剧本线兜底 IR：`ai/orchestration/phases/phases_taskgen.py:300-303`），
     故这里**不是**全仓唯一调用点（2026-10-10 更正）。
 
     删掉本函数里那行 `return playbooks_to_ir(...)`，
@@ -578,7 +568,7 @@ def ir_from_timeline(timeline: Dict[str, Any], target: str = "") -> Dict[str, An
         from vulnclaw.engines.playbook_ir import playbooks_to_ir
 
         return playbooks_to_ir(timeline_to_playbooks(timeline), target or "")
-    except Exception as exc:  # noqa: BLE001 - IR 桥异常不得阻断取证采集
+    except Exception as exc:  # noqa: BLE001 - Do not block evidence collection if IR bridge is abnormal.
         logger.debug(f"[取证] 时间线 → IR 桥失败（忽略）: {exc}")
         return {
             "version": "ir-1", "source": "host-forensics",
@@ -587,8 +577,7 @@ def ir_from_timeline(timeline: Dict[str, Any], target: str = "") -> Dict[str, An
         }
 
 
-# 预留：CSV 导出（供人工复核）；当前未接线，故不导出到 __all__
-def _timeline_to_csv(timeline: Dict[str, Any]) -> str:  # pragma: no cover - 预留
+def _timeline_to_csv(timeline: Dict[str, Any]) -> str:  # pragma: no cover - Reserved
     buf = io.StringIO()
     writer = csv.writer(buf)
     writer.writerow(["time", "source", "kind", "event_id", "actor", "detail", "url"])

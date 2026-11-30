@@ -20,7 +20,6 @@ from vulnclaw.runners.distributed_runner import (  # noqa: F401
 from vulnclaw.runners.health_runner import run_health_check
 from vulnclaw.runners.scan_runner import main_async
 
-# 兼容别名：统一扫描入口
 run_scan = main_async
 
 __all__ = [

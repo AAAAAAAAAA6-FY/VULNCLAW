@@ -4,7 +4,6 @@
 # This file is part of VULNCLAW / pentest_platform.
 # Licensed under GNU Affero General Public License v3.0 or later.
 
-# 合并后新增导出
 from .recon import alive_scan, port_scan, get_subdomains, get_subdomains_async, EndpointCollector
 from .collectors import (
     JSDeepAnalyzer, analyze_js_deep,

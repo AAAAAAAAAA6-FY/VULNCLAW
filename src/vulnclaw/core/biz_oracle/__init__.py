@@ -26,7 +26,6 @@ from vulnclaw.core.biz_oracle.identity_matrix import IdentityMatrix
 
 __all__ = ["IdentityMatrix", "dual_session_probe", "oracle_verdict"]
 
-#: 懒加载表：符号名 -> (模块路径, 模块内属性名)
 _LAZY_EXPORTS = {
     "dual_session_probe": ("vulnclaw.core.biz_oracle.diff_oracle", "dual_session_probe"),
     "oracle_verdict": ("vulnclaw.core.biz_oracle.diff_oracle", "oracle_verdict"),

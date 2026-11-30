@@ -81,7 +81,6 @@ def objective_to_finding(
         "ir_ref": dict(ir_ref or {"objective": obj.id, "kind": obj.kind}),
         "evidence": evidence or (
             f"约束求解证明目标可满足：{obj.note}；见证 {payload}"),
-        # 无差分复核 → 需验证层确认；已复核 → 置信度上调
         "confidence": "高" if verified else "中",
         "deterministic": True,
         "needs_verification": not verified,
@@ -115,7 +114,7 @@ def differential_verdict(
     invs = [i for i in (invariants or ()) if isinstance(i, LinExpr)]
     for idx, inv in enumerate(invs):
         if not invariant_holds(baseline_values or {}, inv):
-            continue                      # baseline 不成立 → 不参与
+            continue
         considered += 1
         if not invariant_holds(tampered_values or {}, inv):
             broken.append(idx)

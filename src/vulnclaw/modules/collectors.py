@@ -5,7 +5,6 @@
 # Licensed under GNU Affero General Public License v3.0 or later.
 
 # ============================================================
-# 合并自: modules/js_deep_analyzer.py
 # ============================================================
 
 # modules/js_deep_analyzer.py
@@ -32,9 +31,8 @@ from urllib.parse import urljoin, urlparse
 
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
-from vulnclaw.core.utils import async_get  # N-01：随死簇删除了同段 import，session 扫描仍需它
+from vulnclaw.core.utils import async_get
 
-# 尝试导入 esprima
 try:
     import esprima
     ESPRIMA_AVAILABLE = True
@@ -61,7 +59,6 @@ class JSDeepAnalyzer:
             "frameworks": [],
         }
 
-    # 静态资源黑名单
     STATIC_EXTENSIONS = {
         '.css', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico',
         '.woff', '.woff2', '.ttf', '.eot', '.otf', '.webp', '.bmp',
@@ -88,7 +85,6 @@ class JSDeepAnalyzer:
         '/notification/', '/alert/', '/message/'
     ]
 
-    # 修复：最大递归深度限制
     MAX_RECURSION_DEPTH = settings.collector_max_recursion_depth
 
     async def analyze(self) -> Dict:
@@ -96,13 +92,9 @@ class JSDeepAnalyzer:
             return self.findings
         logger.info(f"📜 分析 JS: {self.source_url or 'inline'} ({len(self.js_content)} 字符)")
 
-        # 1. 检查 SourceMap
-        # 2026-10-03：接 `settings.crawl_js_sourcemap`（此前无条件执行 ⇒ 设 CRAWL_JS_SOURCEMAP=false 无效，
-        # 且 step 4 的下载也会跟着白跑一次网络请求）。声明默认 True，默认行为不变。
         if settings.crawl_js_sourcemap:
             await self._extract_source_map()
 
-        # 2. 尝试 AST 解析（带递归深度保护）
         if ESPRIMA_AVAILABLE and len(self.js_content) < 500000:
             try:
                 self.ast = esprima.parseScript(self.js_content, {"jsx": True})
@@ -110,30 +102,27 @@ class JSDeepAnalyzer:
             except RecursionError as e:
                 logger.warning(f"⚠️ AST 递归深度超限，使用正则降级: {e}")
                 self._analyze_regex()
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception does not interrupt main process
                 logger.debug(f"AST解析失败: {e}，使用正则降级")
                 self._analyze_regex()
         else:
             self._analyze_regex()
 
-        # 3. 增强分析
         self._analyze_enhanced()
 
-        # 3.5 gitleaks 密钥第二意见（增强内置正则；可选，缺失/失败静默跳过）
+        # 3.5 Second opinion for gitleaks key (enhance built-in regex; optional, skip silently on missing/failure)
         try:
             await self._enhance_secrets_gitleaks()
-        except Exception as e:  # noqa: BLE001 - 密钥增强绝不影响主分析
+        except Exception as e:  # noqa: BLE001 - Key enhancement does not affect main analysis
             logger.debug(f"[JS] gitleaks 密钥增强跳过: {e}")
 
-        # 4. 尝试从 SourceMap 中提取更多信息
         if settings.crawl_js_sourcemap and self.findings["source_map_url"]:
             await self._fetch_source_map()
 
-        # 过滤静态资源，只保留 API 路径
+        # Filter static resources, retain only API paths
         self.findings["api_endpoints"] = self._filter_api_endpoints(self.findings["api_endpoints"])
         self.findings["routes"] = self._filter_api_endpoints(self.findings["routes"])
 
-        # 去重和限制数量
         self.findings["api_endpoints"] = list(dict.fromkeys(self.findings["api_endpoints"]))[:200]
         self.findings["subdomains"] = list(dict.fromkeys(self.findings["subdomains"]))[:100]
         self.findings["routes"] = list(dict.fromkeys(self.findings["routes"]))[:100]
@@ -210,7 +199,6 @@ class JSDeepAnalyzer:
 
             ep_lower = ep.lower()
 
-            # 1. 跳过静态资源扩展
             skip = False
             for ext in self.STATIC_EXTENSIONS:
                 if ep_lower.endswith(ext):
@@ -219,18 +207,15 @@ class JSDeepAnalyzer:
             if skip:
                 continue
 
-            # 2. 检查是否包含 API 特征
             is_api = False
             for pattern in self.API_PATTERNS:
                 if pattern in ep_lower:
                     is_api = True
                     break
 
-            # 3. 如果包含 '?' 参数，也可能是 API
             if '?' in ep and '=' in ep:
                 is_api = True
 
-            # 4. 如果路径长度合理且包含常见 API 关键词
             if not is_api:
                 api_keywords = ['get', 'post', 'put', 'delete', 'patch', 'list', 'view', 'detail', 'create', 'update']
                 if any(kw in ep_lower for kw in api_keywords):
@@ -262,7 +247,7 @@ class JSDeepAnalyzer:
             return
         try:
             from vulnclaw.core.utils import active_proxy as _active_proxy
-            _px = _active_proxy()   # 2026-09-20：自建会话不得绕过用户配置的代理
+            _px = _active_proxy()   # 2026-09-20: Self-built sessions must not bypass user-configured proxy
             async with aiohttp.ClientSession() as session:
                 async with session.get(self.findings["source_map_url"], timeout=10, ssl=False, proxy=_px) as resp:
                     if resp.status == 200:
@@ -277,9 +262,9 @@ class JSDeepAnalyzer:
                                     self.findings["api_endpoints"].extend(self._extract_api_from_path(src))
                                 if src.endswith('.js'):
                                     self.findings["dependencies"].append(src)
-                        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+                        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception does not interrupt main process
                             audit_suppressed()
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception does not interrupt main process
             logger.debug(f"SourceMap获取失败: {e}")
 
     def _is_static_resource(self, path: str) -> bool:
@@ -292,7 +277,6 @@ class JSDeepAnalyzer:
     async def _analyze_ast(self):
         if not self.ast:
             return
-        # 修复：使用迭代遍历替代递归，防止栈溢出
         for node in self._walk_ast_iterative(self.ast):
             if node.get('type') == 'Literal' and isinstance(node.get('value'), str):
                 self._extract_from_string(node['value'])
@@ -419,7 +403,6 @@ class JSDeepAnalyzer:
     def _analyze_enhanced(self):
         content = self.js_content
 
-        # 框架检测
         frameworks = {
             "React": ['React', 'react', 'ReactDOM', 'useState', 'useEffect', 'createElement'],
             "Vue": ['Vue', 'vue', 'v-model', 'v-for', 'v-if', 'createApp'],
@@ -432,7 +415,6 @@ class JSDeepAnalyzer:
             if any(ind in content for ind in indicators):
                 self.findings["frameworks"].append(name)
 
-        # GraphQL 内省检测
         graphql_patterns = [
             r'__schema\s*\{',
             r'__typename',
@@ -478,7 +460,6 @@ class JSDeepAnalyzer:
     def _extract_secrets_enhanced(self, content: str) -> List[Dict]:
         secrets = []
 
-        # 先移除常见误报源
         content = re.sub(r'[a-f0-9]{32,64}(?=[;\s\}])', '[HASH]', content, flags=re.I)
         content = re.sub(r'xxxx[0-9a-f]+', '[PLACEHOLDER]', content, flags=re.I)
         content = re.sub(r'v\d+\.\d+\.\d+', '[VERSION]', content)
@@ -571,7 +552,7 @@ async def analyze_js_deep(js_content: str, base_url: str = "", source_url: str =
             f"📜 [JS] analyze_js_deep 内存异常兜底返回空: source={source_url[:120]} err={e}"
         )
         return DEFAULT_RESULT
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception does not interrupt main process
         logger.warning(
             f"📜 [JS] analyze_js_deep 异常兜底返回空: source={source_url[:120]} err={type(e).__name__}:{e}"
         )
@@ -583,37 +564,26 @@ deep_analyze_js = analyze_js_deep
 __all__ = ['JSDeepAnalyzer', 'analyze_js_deep', 'deep_analyze_js']
 
 # ------------------------------------------------------------
-# 已删除段（2026-10-13，缺陷 N-01）：原「Burp 插件能力模拟器」整段
-# （run_all_burp_plugins_checks 及其 10 个只被它调用的子函数）自首次提交
-# 040ef8e 起零生产调用者，其能力已被 engines/ 侧活实现完整覆盖：
 #   CORS                 engines/input_header_engines.py:24 CORSEngine
 #   JWT                  engines/auth_token_engines.py:31 JWTEngine
 #   NoSQL                engines/web_injection_engines.py:1907 NoSQLEngine
-#   原型污染             engines/web_advanced_engines.py:259 PrototypePollutionEngine
 #   Log4jShell           engines/framework_zero_day_engines.py:211 Log4jShellEngine
-#   GraphQL 端点发现     engines/api_security_engines.py:106
-#   403 绕过             parsing_engines/parsing_shadow.py
-#   JS 深分析（活实现）  analyze_js_deep（本文件上方，dag/executor.py:234/:253、
-#                        ai/v100/phases/phases_recon.py:484/:504 调用）
-# 保留「仅有的外部消费者」modules/__init__.py:11 的具名导入是删除时必须
-# 同步处理的硬耦合：若不同步，`import vulnclaw.modules` 直接 ImportError。
+# Preserve the named import of the only external consumer in modules/__init__.py:11 when deleting
 # ------------------------------------------------------------
 
 
 # ============================================================
-# 合并自: modules/browser_collector.py
 # ============================================================
 
 # modules/browser_collector.py
 """
 浏览器收集器 - 从 core/browser_ai_agent.py 分离
 """
-from vulnclaw.core.browser_ai_agent import BrowserAIAgent, create_browser_agent, HAS_PLAYWRIGHT  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.browser_ai_agent import BrowserAIAgent, create_browser_agent, HAS_PLAYWRIGHT  # noqa: E402 - Deliberately prepend env/sys.path before import
 
 __all__ += ['BrowserAIAgent', 'create_browser_agent', 'HAS_PLAYWRIGHT']
 
 # ============================================================
-# 合并自: modules/api_spec_parser.py
 # ============================================================
 
 # modules/api_spec_parser.py
@@ -623,11 +593,11 @@ API 规范解析器 - 修复版 v2.1
 支持 AI 辅助解析（当格式不标准时）。
 修复：懒加载，避免在 __init__ 中执行异步操作导致死锁
 """
-from pathlib import Path  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-from typing import Dict, List  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from pathlib import Path  # noqa: E402 - Deliberately prepend env/sys.path before import
+from typing import Dict, List  # noqa: E402 - Deliberately prepend env/sys.path before import
 
-from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
-from vulnclaw.ai.core import get_llm_client  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.logger import logger  # noqa: E402 - Deliberately prepend env/sys.path before import
+from vulnclaw.ai.core import get_llm_client  # noqa: E402 - Deliberately prepend env/sys.path before import
 
 
 def _safe_json_loads(text: str) -> Optional[Dict]:
@@ -639,7 +609,7 @@ def _safe_json_loads(text: str) -> Optional[Dict]:
         text = re.sub(r',\s*]', ']', text)
         try:
             return json.loads(text)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
             return None
 
 
@@ -658,7 +628,6 @@ class APISpecParser:
         self._load_error = None
 
     # ============================================================
-    # 懒加载：首次访问时加载
     # ============================================================
 
     def _ensure_loaded(self):
@@ -672,14 +641,12 @@ class APISpecParser:
             with open(self.spec_path, 'r', encoding='utf-8') as f:
                 content = f.read()
 
-            # 尝试 JSON 解析
             self.spec_data = _safe_json_loads(content)
             if self.spec_data:
                 logger.info(f"✅ 成功解析 API 规范 (JSON): {self.spec_path.name}")
                 self._loaded = True
                 return
 
-            # 尝试 YAML 解析
             try:
                 import yaml
                 self.spec_data = yaml.safe_load(content)
@@ -689,20 +656,19 @@ class APISpecParser:
                     return
             except ImportError:
                 logger.debug("⚠️ PyYAML 未安装")
-            except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
                 audit_suppressed()
 
-            # 如果都失败，标记为已加载（空数据），不在此处调用 AI
+            # If all fail, mark as loaded (empty data), do not call AI here
             self.spec_data = None
             self._loaded = True
             logger.warning(f"⚠️ 无法解析 API 规范: {self.spec_path.name}，将尝试 AI 辅助解析")
 
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception should not interrupt the main process
             self._load_error = str(e)
             logger.error(f"❌ 加载 API 规范失败: {e}")
 
     # ============================================================
-    # AI 辅助解析（异步，供外部调用）
     # ============================================================
 
     async def ai_parse_async(self, content: str = None) -> bool:
@@ -714,12 +680,12 @@ class APISpecParser:
             try:
                 with open(self.spec_path, 'r', encoding='utf-8') as f:
                     content = f.read()
-            except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
                 logger.error(f"❌ 读取文件失败: {e}")
                 return False
 
         client = get_llm_client()
-        # T12: 收口到注册表（api_spec.parse），逐字保留、只换引用。
+        # T12: Close to the registry (api_spec.parse), retain word by word, only change references
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -750,10 +716,9 @@ class APISpecParser:
                     self._loaded = True
                     logger.info(f"✅ AI 辅助解析成功，提取到 {len(data.get('endpoints', []))} 个端点")
                     return True
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"AI 辅助解析失败: {e}")
 
-        # 降级：正则提取
         self._regex_extract_endpoints(content)
         if self._parsed_endpoints:
             self.spec_data = {"endpoints": self._parsed_endpoints}
@@ -763,7 +728,6 @@ class APISpecParser:
         return False
 
     # ============================================================
-    # 正则提取（降级方案）
     # ============================================================
 
     def _regex_extract_endpoints(self, content: str):
@@ -794,7 +758,6 @@ class APISpecParser:
             self._parsed_endpoints.append({"path": full, "method": method})
 
     # ============================================================
-    # 公开方法
     # ============================================================
 
     def is_valid(self) -> bool:
@@ -1004,7 +967,7 @@ class APISpecParser:
             })
 
         client = get_llm_client()
-        # T12: 收口到注册表（api_spec.security），逐字保留、只换引用。
+        # T12: Close to the registry (api_spec.security), retain word by word, only change references
         from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
         prompt = _rof(
@@ -1037,7 +1000,7 @@ class APISpecParser:
                 data = json.loads(json_match.group())
                 data['endpoint_count'] = len(endpoints)
                 return data
-        except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exceptions must not interrupt the main process
             logger.warning(f"AI 安全性分析失败: {e}")
 
         return {"error": "分析失败", "endpoint_count": len(endpoints)}
@@ -1072,20 +1035,18 @@ class APISpecParser:
 
 
 # ============================================================
-# 导出
 # ============================================================
 
 __all__ += ['APISpecParser', '_safe_json_loads']
 
 # ============================================================
-# 合并自: modules/session_scanner.py
 # ============================================================
 
 # modules/session_scanner.py
 """
 Session 管理深度测试
 """
-from vulnclaw.core.logger import logger  # noqa: E402 - 刻意的 env/sys.path 前置之后再 import
+from vulnclaw.core.logger import logger  # noqa: E402 - Deliberately import after env/sys.path is prefixed
 
 
 async def scan(target: str, session) -> dict:
@@ -1104,25 +1065,21 @@ async def scan(target: str, session) -> dict:
     }
 
     try:
-        # 1. 获取当前会话 Cookie
         resp = await async_get(target, session=session, timeout=10)
         set_cookie = resp[2].get('Set-Cookie', '') if len(resp) > 2 else ''
         if not set_cookie:
             logger.warning("⚠️ 未检测到 Set-Cookie，跳过 Session 测试")
             return results
 
-        # 提取 Session ID 名称
         cookie_name = re.split(r'[=;]', set_cookie)[0].strip()
         if not cookie_name:
             return results
 
-        # 2. 测试 Session ID 是否出现在 URL 中（通过检查历史请求）
-        # 这里简化：检查当前 URL 是否包含 session id 参数
+        # 2. Test if Session ID appears in the URL (by checking historical requests)
         if 'jsessionid' in target.lower() or 'sid' in target.lower():
             results['session_id_in_url'] = True
             results['details'].append("Session ID 出现在 URL 中，可能泄漏")
 
-        # 3. 测试 Session 熵值（简单版本）
         if set_cookie:
             cookie_value = re.search(rf'{cookie_name}=([^;]+)', set_cookie)
             if cookie_value:
@@ -1136,24 +1093,61 @@ async def scan(target: str, session) -> dict:
                 else:
                     results['session_id_entropy'] = True
 
-        # 4. 测试 Session Fixation（简单：登录前后 Session 是否变化）
-        # 需要登录功能，暂时跳过
 
-        # 5. 测试 Session Timeout（需要等待，跳过）
 
-        # 6. 测试 Referer 泄漏（检查历史请求中是否包含 cookie）
-        # 需要 Burp 历史，暂时跳过
+        # Test Referer leakage (check if cookies are included in historical requests)
+        # 2026-11-23：Burp 移除后改用 ZAP 历史接口（tool_directory 已登记 zap/mitmdump
+        # 为 Burp 替代）；ZAP 未运行（8092 不通或 ZAP_API_URL 另配）⇒ 容错跳过，
+        # 不影响其余 Session 测试结论。泄露判定只看「请求行 / Referer 头」里出现
+        # Session ID 值——Cookie 头本身携带属于正常，不算泄露。
+        _zap_base = str(os.environ.get("ZAP_API_URL") or "http://127.0.0.1:8092").rstrip("/")
+        _tgt_origin = str(target or "").rstrip("/")
+        try:
+            _hist = await async_get(
+                _zap_base + "/JSON/core/view/messages/?baseurl=" + _tgt_origin + "&start=0&count=200",
+                session=session, timeout=5, no_retry=True,
+            )
+            _payload = {}
+            if _hist and len(_hist) > 1 and (_hist[1] or "").strip():
+                try:
+                    _payload = json.loads(_hist[1])
+                except ValueError:
+                    _payload = {}
+            _msgs = (_payload.get("messages") or [])[:200]
+            _cv = (cookie_value.group(1) if cookie_value else "") or ""
+            _leak_hits = []
+            for _m in _msgs:
+                if not isinstance(_m, dict):
+                    continue
+                _req_header = str(_m.get("requestHeader") or "")
+                if not _req_header or not _cv:
+                    continue
+                _req_line = _req_header.split("\r\n", 1)[0]
+                _leaky = (_cv in _req_line)
+                for _hl in _req_header.split("\r\n"):
+                    if _hl.lower().startswith("referer:") and _cv in _hl.lower():
+                        _leaky = True
+                        break
+                if _leaky:
+                    _leak_hits.append(_req_line[:120])
+            if _leak_hits:
+                results["session_id_leak"] = True
+                results["details"].append(
+                    "Session ID 出现在其他请求的 URL/Referer 中（ZAP 历史证据）："
+                    + "；".join(_leak_hits[:3])
+                )
+        except Exception as _zap_exc:  # noqa: BLE001 - ZAP 缺席只是少一个检查项
+            logger.debug(f"ZAP 历史不可用（未运行或 ZAP_API_URL 未配），跳过 Referer 泄露检查: {_zap_exc}")
 
         logger.info(f"✅ Session 测试完成，发现 {len(results['details'])} 个问题")
 
-    except Exception as e:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single-point exception must not interrupt the main process
         logger.error(f"❌ Session 测试异常: {e}")
         results['error'] = str(e)
 
     return results
 
 
-# 向后兼容别名：原 modules/session_scanner.py 合并后导出名，merge_tool.py 与 modules/__init__.py 引用
 scan_session_security = scan
 
 

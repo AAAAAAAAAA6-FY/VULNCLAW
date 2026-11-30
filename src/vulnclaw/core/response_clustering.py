@@ -59,65 +59,39 @@ from typing import Any, Dict, Optional
 __all__ = ["template_id", "normalize_body", "TemplateCluster"]
 
 # ---------------------------------------------------------------------------
-# 一、实例变量的抹除规则
 # ---------------------------------------------------------------------------
-# 顺序即语义：每一条都必须在"抹掉实例变量"与"保住模板骨架"之间取平衡。
-# 规则一律作用于**已小写化**的文本，因此这里不需要 re.I（少一层编译开销）。
+# Order is semantics: Each must balance between 'erasing instance variables' and 'keeping the template skeleton'.
 #
-# ⚠️ 为什么不直接"去掉所有数字/所有单词"：
-#   那样会把 Cloudflare 的 409 与自建反代的 409 抹成同一串 ⇒ 错聚 ⇒ 违背上面那条
-#   权重不对称的原则。所以每条规则都只针对**已知会随实例变化的形态**。
 
-# UUID（含版本位与 12 位尾段）：会话 ID / 请求 ID / Ray ID 的常见形态之一。
 _UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
 
-# ISO / 日志时间戳：`2026-11-01T02:24:07.123Z`、`2026-11-01 02:24:07+08:00`。
-# 同一模板在不同时刻被请求，只有这一串会变 —— 必须抹。
+# Must wipe this string as it changes with each template request.
 _DATETIME_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?(?:z|[+-]\d{2}:?\d{2})?\b"
 )
-# 纯日期（`2026-11-01` / `2026/11/01`）。
 _DATE_RE = re.compile(r"\b\d{4}[-/]\d{1,2}[-/]\d{1,2}\b")
-# Apache/Nginx 访问日志形态：`Nov  1 02:24:07`（月份缩写 + 日 + 时刻）。
 _MONTHDAY_RE = re.compile(
     r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\b"
 )
-# 裸时刻 `02:24:07`（误差消息、耗时统计里很常见）。
 _TIME_RE = re.compile(r"\b\d{1,2}:\d{2}:\d{2}(?:[.,]\d{1,6})?\b")
 
-# 邮箱（错误页里的 support@ / abuse@ 是模板的一部分，但**留言者/被回显的邮箱**是实例变量；
-# 二者不可区分，按"宁可拆"的反面处理——邮箱在模板里通常固定，抹掉只损失"同一份模板
-# 的不同站点各自回显自己邮箱"这一种复用，代价可接受）。
 _EMAIL_RE = re.compile(r"\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,24}\b")
 
-# 完整 URL：`https://host:8443/path?q=1`。scheme+host+端口+path+query 全是实例变量
-# （Host 头探测时这几段本来就随探测变化）。
 _URL_RE = re.compile(r"\b(?:https?|ftp):\/\/[^\s\"'<>]+")
 
-# `host:port`（必须带点，避免把 `note:1234` 这类正文误抹成 <host>:<port>）。
+# `host:port` must include a dot to avoid mistaking plain text like `note:1234` as <host>:<port>.
 #
-# ⚠️ 2026-11-02 首轮测试抓到的真缺陷：原先替换成 `<host>:<port>`，导致
-# 「回显 `x.com`」与「回显 `x.com:8443`」得到两份不同骨架（`<host>` vs `<host>:<port>`）
-# ⇒ 同一份边缘错误页因为**端口存在与否**被拆成两簇。端口本来就是实例变量的一部分，
-# 而 `<host>` 已经是一个抹除标记，再保留 `<port>` 只是无意义的差异源 ⇒ 统一抹成 `<host>`。
+# note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
 _PORT_RE = re.compile(r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)+:\d{2,5}\b")
 
-# IPv4 / IPv6：负载均衡后端的回显、X-Forwarded-For 透出、错误页 debug 信息。
 _IPV4_RE = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b")
 _IPV6_RE = re.compile(r"\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b")
 
-# 域名 / 主机名 —— 这一条是「30 个 vhost 拿到同一页」能聚成一簇的关键：
-# Cloudflare 错误页会把请求的 Host 原样写进 <title>（`Error | xxx | Cloudflare`）。
-# 不抹掉，30 份响应就是 30 个指纹。
 #
-# ⚠️ 副作用（已知且接受）：连模板里自带的厂商域名（cloudflare.com）也一起被抹。
-#    因此"仿冒 Cloudflare 错误页、只改了厂商域名"这种差异会被并簇。这与
-#    "回显 host 必须同簇"在文本层不可区分（同一串既可能是回显、也可能是模板常量），
-#    按"宁可拆"的原则这里本应保留，但保留就会让 30-vhost 场景彻底失效 —— 这是本模块
-#    最明确的取舍点，写在报告「最薄弱环节」里。
+# "Echo host must be in the same cluster" is indistinguishable at the text level (the same string could be an echo or a template constant).
+# According to the "prefer to split" principle, it should be retained here, but retention would make the 30-vhost scenario completely ineffective — this is the module's nature.
 #
-# 但**文件名不是主机名**：`index.php` / `style.css` / `app.js` 必须原样保留，否则
-# "Not Found: /index.php" 与 "Not Found: /admin.php" 会被错并成一簇（真实误报源）。
+# But the filename is not the hostname: `index.php` / `style.css` / `app.js` must be retained as is, otherwise...
 _TLD_NOT_HOST = frozenset(
     "css js php html htm xml json txt asp aspx jsp jspx phtml cgi pl py rb do png jpg "
     "jpeg gif svg ico woff woff2 ttf eot map gz zip tar pdf md sh bat ps1 ini conf "
@@ -125,56 +99,34 @@ _TLD_NOT_HOST = frozenset(
 )
 _DOMAIN_RE = re.compile(r"\b(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+([a-z]{2,24})\b")
 
-# 十六进制串 ≥8（Ray ID 16 位、MD5 32 位、sha1 40 位、`0x` 前缀的内存地址）。
 _HEX_RE = re.compile(r"\b0x[0-9a-f]{4,}\b|\b[0-9a-f]{8,}\b")
 
-# 长随机令牌 ≥24（base64 会话、JWT 片段、nonce）。阈值取 24 是为了不误伤正常英文长词
-# （英文单词很少 24 字符且同时混有数字/大写，小写化后更难命中）。
 _BLOB_RE = re.compile(r"\b(?:[a-z0-9+/]{24,}|[a-z0-9_-]{32,})\b")
 
-# `name=value` / `Ray ID: xxx` 形态的易变键值对。键名保留（它是模板骨架的一部分），
-# 只抹值。⚠️ 刻意不含 `state` / `etag`：`state: active` 这类是正文语义，不是令牌。
+# Key-value pairs in the form of `name=value` / `Ray ID: ***`. The key name is retained (it is part of the template skeleton).
 _VOLATILE_KV_RE = re.compile(
     r"((?:ray[ _-]?id|csrf[ _-]?token|authenticity[ _-]?token|session[ _-]?id|"
     r"request[ _-]?id|trace[ _-]?id|span[ _-]?id|nonce)\s*[=:]\s*[\"']?)"
     r"([a-z0-9._~+/=-]{6,})"
 )
 
-# 点分版本号**特意不抹**（`1.18.0` / `2.4.41`）——它是模板骨架（来自服务端配置，
-# 不随请求变化），抹掉等于把"这是哪个实现的 404 页"这一条骨架信息扔掉。
-# 要保住它，只需要让下面的小数规则**不去切它**（见 _FLOAT_RE 的两个 lookaround）。
 
-# 查询串（正文里回显的 `?debug=1` / `?id=42`）。
 _QUERY_RE = re.compile(r"\?[^\s\"'<>]{3,}")
 
-# 小数（`0.0123s`、`99.9%`）。
 #
-# 两个 lookaround 都是 2026-11-02 首轮实测抓出来的真缺陷，理由分别如下：
-#   ① 尾界不能用 `\b`：`0.0123s` 里 `3` 与 `s` 都是单词字符 ⇒ `\b` 在它们之间**不存在**
-#      ⇒ 整条规则匹配失败 ⇒ 耗时原样留在骨架里 ⇒ 同一模板每次请求一个新指纹。
-#      改用 `(?!\d)`（只要求后面不再是数字），`s` / `%` / `,` 都能正常收尾。
-#   ② 必须拒绝"点分版本号的第二段"：否则 `nginx/1.18.0` 被切成 `nginx/<num>.0`
-#      ⇒ `1.25.3` 变成 `<num>.3` ⇒ 半抹状态，两份同模板因**残留尾段**被拆簇。
-#      `(?!\.\d)` 让 `1.18` 这一段在发现后面还有 `.0` 时直接放弃匹配。
+# ⇒ The entire rule match fails ⇒ The original time remains in the skeleton ⇒ A new fingerprint for each template request.
+# ② Must reject the second segment of the dotted version number: otherwise `nginx/1.18.0` would be cut into `nginx/<num>.0`
 _FLOAT_RE = re.compile(r"\b\d+\.\d{2,}(?!\d)(?!\.\d)")
 
-# 纯数字串 ≥4（长度、字节数、耗时、ID）。**阈值 4 是刻意的**：`404` / `200` / `500`
-# 常驻正文（"404 Not Found"），按 3 位切会把状态语义从骨架里抹掉。
 _NUM_RE = re.compile(r"\b\d{4,}\b")
 
 _WS_RE = re.compile(r"\s+")
 
-# 正文上限：单份响应超过这个长度只取前 512K 参与指纹。
-# 取舍：截断会让"前 512K 完全相同、之后才分岔"的两份模板并成一簇。现实里这种页面
-# （同模板同前缀、超长分岔）几乎不存在，而一份 10MB 的响应做十几条正则链更贵。
 _MAX_BODY_CHARS = 512 * 1024
 
-# 抹除规则顺序即执行顺序，顺序错了会互相破坏。两条实测出来的顺序约束：
-#   ① 日期必须先于数字：`_NUM_RE` 是 ≥4 位数字，`2026-11-01` 的年份先被它吃掉的话，
-#      日期规则再也认不出整段 ⇒ 一份带"生成于 2026-11-01"的错误页每天换一次指纹。
-#   ② 域名必须先于数字：`reflection-test-123456.com` 若先被数字规则改成
-#      `reflection-test-<num>.com`，域名规则就认不出来了 ⇒ 回显 host 又变回实例变量
-#      ⇒ 30-vhost 场景整条失效（这正是本模块存在的理由）。
+# note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
+# ① Date must come before numbers: `_NUM_RE` is ≥4 digits, if the year of `2026-11-01` is taken first by it...
+# ② Domain must come before numbers: `reflection-test-123456.com` would be changed to if it is first changed by the number rule...
 _MASK_RULES = (
     (_UUID_RE, "<uuid>"),
     (_DATETIME_RE, "<ts>"),
@@ -227,28 +179,23 @@ def normalize_body(text: Any) -> str:
         if len(raw) > _MAX_BODY_CHARS:
             raw = raw[:_MAX_BODY_CHARS]
         s = raw.lower()
-        # 阶段 1：形态明确的结构化实例变量（UUID / 时间 / URL / IP / 十六进制 / 查询串）。
         for pattern, repl in _MASK_RULES:
             s = pattern.sub(repl, s)
-        # 阶段 2：域名／主机名（带文件名豁免，见 _mask_domain）。
-        #   必须在阶段 1 之后、数字抹除之前 —— 顺序理由见 _MASK_RULES 上方那两条约束。
+        # Must be after stage 1 and before the number wipe — the reason for the order is above in _MASK_RULES.
         s = _DOMAIN_RE.sub(_mask_domain, s)
-        # 阶段 3：`Ray ID: xxx` 这类"键是骨架、值是变量"的键值对。
         s = _VOLATILE_KV_RE.sub(_mask_volatile_kv, s)
-        # 阶段 4：纯量（小数 / 整数）。放在最后，保证标题里的 `404`／`500` 不被
-        #         长度阈值误伤成 `<num>`（3 位数默认保留，见 _NUM_RE）。
+        # Length threshold mistakenly wounding into `<num>` (3 digits are default retained, see _NUM_RE).
         s = _FLOAT_RE.sub("<num>", s)
         s = _NUM_RE.sub("<num>", s)
         return _WS_RE.sub(" ", s).strip()
-    except Exception:  # noqa: BLE001 - 指纹是旁路事实，失败也只能降级不能中断主流程
+    except Exception:  # noqa: BLE001 - Fingerprint is a bypass fact; failure can only be degraded, not interrupt the main process.
         try:
             return _WS_RE.sub(" ", str(text or "")).strip().lower()
-        except Exception:  # noqa: BLE001 - 连降级都失败就返回空串（等价"未聚类"）
+        except Exception:  # noqa: BLE001 - If even degrading fails, return an empty string (equivalent to "not clustered").
             return ""
 
 
 # ---------------------------------------------------------------------------
-# 二、状态码与稳定响应头
 # ---------------------------------------------------------------------------
 def _status_parts(status: Any) -> "tuple[str, str]":
     """把状态码拆成 `(档位, 精确码)`。
@@ -279,13 +226,11 @@ def _header_value(headers: Any, name: str) -> str:
         for key, value in items:
             if str(key).strip().lower() == name:
                 return str(value)
-    except Exception:  # noqa: BLE001 - 头部形态不可信，取不到就当没有
+    except Exception:  # noqa: BLE001 - Untrusted header form; treat as none if not accessible
         return ""
     return ""
 
 
-# 只取**稳定**响应头。白名单而非黑名单：`date` / `cf-ray` / `set-cookie` / `x-request-id`
-# 天然是实例变量，一旦进指纹就会让同一份模板每请求一个新 id（正是要消灭的问题）。
 _STABLE_HEADERS = ("server", "content-type", "x-powered-by")
 
 
@@ -312,7 +257,6 @@ def _header_token(headers: Optional[Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 三、对外主函数
 # ---------------------------------------------------------------------------
 def template_id(status: Any, text: Any, headers: Optional[Any] = None) -> str:
     """返回模板指纹：`<档位>-<sha256 前 16 位>`。
@@ -326,15 +270,13 @@ def template_id(status: Any, text: Any, headers: Optional[Any] = None) -> str:
     bucket, code = _status_parts(status)
     body = normalize_body(text)
     header_token = _header_token(headers)
-    # \x1f（单元分隔符）做字段分隔：正文里不可能出现它，避免"字段边界错位"导致碰撞
-    # （例如 header_token 以 "|" 结尾、body 以 "|" 开头时拼出来的串与另一种切分相同）。
+    # \x1f (unit separator) as field delimiter: it cannot appear in the plain text, to avoid "field boundary misalignment" causing collisions.
     payload = "\x1f".join((bucket, code, header_token, body))
     digest = hashlib.sha256(payload.encode("utf-8", "replace")).hexdigest()[:16]
     return "%s-%s" % (bucket, digest)
 
 
 # ---------------------------------------------------------------------------
-# 四、有界线程安全聚类器
 # ---------------------------------------------------------------------------
 class TemplateCluster:
     """有界、线程安全的模板聚类器。
@@ -363,18 +305,15 @@ class TemplateCluster:
             raise ValueError("capacity 必须 ≥ 1（0 容量等于永不聚类）")
         self._capacity = cap
         self._lock = threading.RLock()
-        # 指纹 -> 命中次数（LRU：move_to_end 表示"最近用过"）
         self._registry: "OrderedDict[str, int]" = OrderedDict()
         self._seen = 0
         self._evicted = 0
 
-    # -- 只读属性 ----------------------------------------------------------
     @property
     def capacity(self) -> int:
         """缓存上限（簇数）。"""
         return self._capacity
 
-    # -- 主流程 ------------------------------------------------------------
     def add(self, status: Any, text: Any, headers: Optional[Any] = None) -> str:
         """记录一份响应，返回它的 `template_id`（首次见到的模板返回新 id）。"""
         tid = template_id(status, text, headers)

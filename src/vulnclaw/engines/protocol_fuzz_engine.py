@@ -36,6 +36,9 @@
 故本模块顶层零 `boofuzz` 引用，只在 `_load_boofuzz()` 里惰性 import。
 
 缺失时的措辞**必须**说清"未执行 ≠ 无风险"（本项目头号缺陷族：把"没跑"说成"没问题"）。
+2026-11-24（清单 #5 实跑收口）：boofuzz 缺席时**降级 stdlib socket 直发**（`_StdlibTarget`），
+出网语义等价（真实 socket、不伪造源地址），闸门/预算/差分判据全部不变，且降级必须 warning 留痕——
+"零发包"只允许出现在"三闸未开"或"基线无响应"，不再出现在"依赖缺席"。
 
 ## 2. 不做空壳：哪些逻辑不依赖 `boofuzz`、且可被独立测试
 
@@ -89,7 +92,7 @@
 
 ### ⚠️ 已知取舍：端口隔离在调用侧被刻意放弃（残留风险，必须知情）
 
-调度层 `ai/v100/phases/phases_executor.py:2197-2202` 传入的 `authorities` 是
+调度层 `ai/orchestration/phases/phases_executor.py:2197-2202` 传入的 `authorities` 是
 `_scan_authorized_hosts(self)`（`:170-206`），条目形如 `https://127.0.0.1:8090/`——
 带的是**扫描端口（HTTP 8090）**，而 fuzzing 要连的是**协议自有端口（DNS 53）**。
 两者语义不同，硬比对会让本引擎 **100% 零产出**（正是 `ad_enum_engine.py:95-118`
@@ -134,7 +137,7 @@ docstring 记的那个"注册了、被调度了、却零产出"形态）。
 | 情形 | 日志 | 覆盖率账本 |
 |---|---|---|
 | 未开启 / 白名单为空 / 不在白名单 / 目标归一失败 | `logger.warning(... 未执行 ...)` | `record_blocked` |
-| `boofuzz` 未安装 | `logger.warning(... fuzzing **未执行**，不等于无风险 ...)` | `record_blocked` |
+| `boofuzz` 未安装 | `logger.warning(... 降级 stdlib socket 直发（闸门/预算/判据不变）...)` | 降级实发，账本照常 `record_run` |
 | 基线无响应 | `logger.warning(... fuzzing **未执行**（目标不可达）...)` | `record_failed` |
 | 语料超预算被截断 / 预算耗尽 | `logger.warning(... 不是完整覆盖 / 不是完成了 ...)` | `record_run`（findings 照实） |
 | 全部用例已发完且无异常 | `logger.info(... 已发完 M 条用例，未观察到异常响应 ...)` | `record_run(findings=0)` |
@@ -154,35 +157,24 @@ from vulnclaw.engines.base import BaseEngine
 __all__ = ["ProtocolFuzzEngine", "MAX_REQUESTS", "MAX_REQUESTS_HARD_CAP"]
 
 # ============================================================================
-# ① 闸门一：默认关
 # ============================================================================
-# ⛔ 不要因为"没人调它"就以为默认关是多余的。本引擎的 `requires_artifact = False`
-# ⇒ 它**会**进 `phases_taskgen` 的覆盖率兜底池，每轮扫描都会被调起一次。
-# 若靠"没人开"来防误触发，第一次有人给 kwargs 塞个 `fuzz_enabled` 就会在生产目标上发畸形包。
+# ⛔ Do not assume that 'no one calls it' makes the default off redundant. This engine's `requires_artifact = False`.
 FUZZ_DEFAULT_ENABLED = False
 
 # ============================================================================
-# ① 闸门二：白名单默认值 = 空（空 ⇒ 一律拒绝）
+# Gate two: whitelist default value = empty (empty ⇒ all are rejected).
 # ============================================================================
 DEFAULT_FUZZ_ALLOWLIST: Tuple[str, ...] = ()
 
 # ============================================================================
-# ① 闸门三：请求预算
 # ============================================================================
-# 默认预算。语料条数通常远超它（见 `_PROTOCOLS` 的字段数）⇒ 预算**常态性生效**，
-# 这样"预算机制是否真的在工作"每次都能从日志观察到，而不是一条永不触发的死代码。
 MAX_REQUESTS = 200
-# 硬上限：调用方传再大的 `max_requests` 也会被夹到这里。
-# ⛔ 不接受"传 0 / 负数 = 不限"：那等于给了一个可被配置项误设成 0 直接拆掉预算闸门的洞。
 MAX_REQUESTS_HARD_CAP = 500
 
-# 单包收发超时（秒）。超时在 §6 口径下是"无响应"证据，不是"没问题"。
+# Single packet send/receive timeout (seconds). Timeout is 'no response' evidence under §6, not 'no problem'.
 REQUEST_TIMEOUT = 5.0
-# 单个 finding 的证据文本上限（防止报文预览把报告撑爆）。
 _EVIDENCE_LIMIT = 500
-# 单目标最多产出多少 finding。超出 ⇒ warning（可见的截断，不是静默丢弃）。
 MAX_FINDINGS = 20
-# 明确排除的协议 + 硬理由（防止后来者"顺手补一个"）。
 EXCLUDED_PROTOCOLS: Dict[str, str] = {
     "modbus": "含写功能码（05/06/15/16），任何授权下都可能造成生产事故（见 GAP_CLOSURE_PLAN P2-1 的 OT 只读纪律）",
     "mqtt": "含 CONNECT/PUBLISH 写操作，且会污染 broker 会话状态",
@@ -194,19 +186,12 @@ EXCLUDED_PROTOCOLS: Dict[str, str] = {
 }
 
 # ============================================================================
-# 变异语料（确定性，不用随机）
 # ============================================================================
-# 数值字段按字节宽度的通用变异集：0 / 全 1 / 符号位 / 边界 / 字节序颠倒样本。
 _NUMERIC_MUTATIONS: Dict[int, Tuple[int, ...]] = {
     1: (0x00, 0xFF),
     2: (0x0000, 0xFFFF, 0x8000, 0x7FFF, 0x00FF, 0xFF00),
     4: (0x00000000, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF),
 }
-# 变长字段（DNS QNAME / NBNS 名字 / OID …）的变异：
-#   b""            → 缺终止符类
-#   b"\x00"        → 根标签
-#   b"\xc0\x0c"    → 压缩指针（指向自身 ⇒ 朴素解析器可能死循环，经典解析面）
-#   63/64/255 字节  → 标签长度边界（>63 即超长标签）
 _TEXT_MUTATIONS: Tuple[bytes, ...] = (
     b"",
     b"\x00",
@@ -216,7 +201,6 @@ _TEXT_MUTATIONS: Tuple[bytes, ...] = (
     b"A" * 255,
 )
 _KIND_WIDTH: Dict[str, int] = {"u8": 1, "u16": 2, "u32": 4}
-# 整包异常：截断 / 追加 / 前置。与字段变异正交。
 _WHOLE_MESSAGE_MUTATIONS: Tuple[Tuple[str, Callable[[bytes], bytes]], ...] = (
     ("truncate_to_0", lambda b: b""),
     ("truncate_to_1", lambda b: b[:1]),
@@ -258,7 +242,7 @@ class FuzzCase:
 class AllowEntry(NamedTuple):
     """白名单条目的归一结果。"""
 
-    scheme: str  # "" = 条目未写 scheme（裸主机 / host:port）
+    scheme: str
     host: str
     port: Optional[int]
     wildcard: bool
@@ -277,7 +261,6 @@ class ProtocolSpec:
 
 
 # ============================================================================
-# 闸门二：白名单归一与判定（纯函数）
 # ============================================================================
 def _normalize_host(raw: Any) -> str:
     """把裸 host 归一成合法形态；**不合法就返回 `""`**（交调用方 fail-closed）。
@@ -290,18 +273,17 @@ def _normalize_host(raw: Any) -> str:
     host = str(raw or "").strip().lower().rstrip(".")
     if not host or len(host) > 253:
         return ""
-    if ":" in host:  # 只可能是 IPv6 字面量（裸 IPv4/主机名不含冒号）
+    if ":" in host:
         body = host.strip("[]")
         if not body or any(ch not in "0123456789abcdef:" for ch in body):
             return ""
-        # 至少要有一个压缩段或满 8 组 16 位，否则不是可用的 IPv6 字面量
+        # At least one compression segment or 8 groups of 16 bits must be full, otherwise it is not a valid IPv6 literal.
         if "::" not in body and len([g for g in body.split(":") if g]) < 8:
             return ""
         return body
     if any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789.-_" for ch in host):
         return ""
     if host.startswith(".") or host.endswith(".") or ".." in host:
-        # 空标签（`a..b` / 前导点 / 尾点）不是合法主机名，也不该进白名单比对
         return ""
     return host
 
@@ -320,7 +302,7 @@ def _split_host_port(raw: str) -> Tuple[str, Optional[int]]:
     text = str(raw or "").strip()
     if not text:
         return "", None
-    if text.startswith("["):  # IPv6 字面量
+    if text.startswith("["):
         end = text.find("]")
         if end < 0:
             return "", None
@@ -334,7 +316,6 @@ def _split_host_port(raw: str) -> Tuple[str, Optional[int]]:
         if port_text.isdigit():
             return host, int(port_text)
         return host, None
-    # 多个冒号且无方括号 ⇒ 裸 IPv6 字面量，无端口
     return text, None
 
 
@@ -352,9 +333,9 @@ def _parse_allowlist_entry(entry: Any) -> Optional[AllowEntry]:
         head, _, tail = raw.partition("://")
         scheme = head.strip().lower()
         raw = tail
-    if "/" in raw:  # 丢掉 path / query
+    if "/" in raw:
         raw = raw.split("/", 1)[0]
-    if "@" in raw:  # 丢掉 userinfo
+    if "@" in raw:
         raw = raw.rsplit("@", 1)[1]
     host, port = _split_host_port(raw)
     wildcard = host.startswith("*.")
@@ -364,7 +345,7 @@ def _parse_allowlist_entry(entry: Any) -> Optional[AllowEntry]:
     if not host:
         return None
     if port is not None and _valid_port(port) is None:
-        return None  # 端口写错的授权条目当没写，不猜也不放行
+        return None
     return AllowEntry(scheme=scheme, host=host, port=port, wildcard=wildcard)
 
 
@@ -416,7 +397,6 @@ def _target_allowed(
 
 
 # ============================================================================
-# 闸门三：预算计数器
 # ============================================================================
 class RequestBudget:
     """硬上限请求预算。`0` / 负数 / 非法值**不表示无限**，而是被夹到 `MAX_REQUESTS`。
@@ -499,7 +479,6 @@ def _resolve_budget(raw: Any) -> Tuple[RequestBudget, str]:
 
 
 # ============================================================================
-# 闸门之外的第四步：目标归一（`ad_enum_engine.py:95-118` 的实测教训）
 # ============================================================================
 def _resolve_fuzz_target(target: Any, spec: ProtocolSpec) -> Tuple[str, int]:
     """把调度层给的 `target` 归一成 `(host, port)`；解析不出 host ⇒ `("", 0)`。
@@ -523,7 +502,6 @@ def _resolve_fuzz_target(target: Any, spec: ProtocolSpec) -> Tuple[str, int]:
         host = _normalize_host(host)
         if not host:
             return "", 0
-        # 显式端口越界 ⇒ 拒绝整个目标（不静默换成 default_port，那等于替用户改目标）
         if port is not None and _valid_port(port) is None:
             return "", 0
         return host, (int(port) if port else fallback)
@@ -532,7 +510,7 @@ def _resolve_fuzz_target(target: Any, spec: ProtocolSpec) -> Tuple[str, int]:
 
     try:
         parsed = urlparse(raw)
-    except Exception:  # noqa: BLE001 - 坏目标既不猜也不放行
+    except Exception:  # noqa: BLE001 - Do not guess or allow bad targets
         return "", 0
     host = _normalize_host(parsed.hostname)
     if not host:
@@ -540,7 +518,7 @@ def _resolve_fuzz_target(target: Any, spec: ProtocolSpec) -> Tuple[str, int]:
     scheme = (parsed.scheme or "").lower()
     try:
         explicit_port = int(parsed.port) if parsed.port else None
-    except ValueError:  # 端口越界（urlparse 只在取值时才抛）
+    except ValueError:
         return "", 0
     if explicit_port is not None and _valid_port(explicit_port) is None:
         return "", 0
@@ -550,7 +528,7 @@ def _resolve_fuzz_target(target: Any, spec: ProtocolSpec) -> Tuple[str, int]:
 
 
 # ============================================================================
-# 基线报文构造（纯 Python，零依赖）
+# Baseline message construction (pure Python, zero dependencies).
 # ============================================================================
 def _dns_like_fields(
     *,
@@ -583,8 +561,7 @@ def _dns_like_fields(
     if not labels:
         labels = [b"\x00"]
     first_label_len = labels[0][:1]
-    # 首个标签只把「长度字节」拆成独立字段，**标签体必须保留**（第一版误写成
-    # b"".join(labels[1:])，等于把 "www" 三个字节丢了，报文只剩 "example\0com\0"）。
+    # The first tag only splits the 'length byte' into an independent field, **the tag body must be retained** (the first version mistakenly wrote it).
     encoded = labels[0][1:] + b"".join(labels[1:]) + b"\x00"
     return [
         Field("header.id", int(tid).to_bytes(2, "big"), "u16", (b"\x00\x00",)),
@@ -617,7 +594,7 @@ def _nbns_fields() -> List[Field]:
     * `question.name_len` 承担那个 0x20 前缀字节，`question.encoded_name` 内**不得**再放一份
       （重复放 ⇒ 51 字节且首字节语义错位）。
     """
-    raw_name = b"VULNCLAW"  # 必须是可编码集：0x20–0x7E 可打印 ASCII
+    raw_name = b"VULNCLAW"  # Must be an encodable set: 0x20–0x7E printable ASCII.
 
     def nb_char(c: int) -> bytes:
         """单个 NetBIOS 字符 → 两个半字节（tuple 形式；`bytes(a, b)` 是「str+编码名」重载，传 int 会 TypeError）。"""
@@ -625,22 +602,18 @@ def _nbns_fields() -> List[Field]:
             raise ValueError("NetBIOS 名只允许可打印 ASCII：%r" % c)
         return bytes(((c >> 4) & 0x0F, c & 0x0F))
 
-    body = (raw_name + b" " * 15)[:15]  # 补到 15 字符（用空格，\x00 不可打印无法编码）
-    first = bytes([(raw_name[0] >> 4) & 0x0F, raw_name[0] & 0x0F])  # 首字符两半字节
+    body = (raw_name + b" " * 15)[:15]
+    first = bytes([(raw_name[0] >> 4) & 0x0F, raw_name[0] & 0x0F])
     encoded_tail = (
         first
-        + b"".join(nb_char(c) for c in body[1:])  # 其余 14 字符 × 2 半字节 = 28
-        + bytes([(ord("P") >> 4) & 0x0F, ord("P") & 0x0F])  # 'P' = 校验位两半字节
-    )  # 合计 2 + 28 + 2 = 32
+        + b"".join(nb_char(c) for c in body[1:])
+        + bytes([(ord("P") >> 4) & 0x0F, ord("P") & 0x0F])
+    )
     assert len(encoded_tail) == 32, len(encoded_tail)
 
-    # ⚠️ 长度前缀 0x20 **只能出现一次** —— 由下面的 `question.name_len` 字段承担，
-    # 所以 `encoded_name` 只有「32 字节编码名 + 1 字节作用域」。若这里再补一份
-    # `bytes([len(encoded_tail)])`，报文就是 51 字节且首字节语义错位 ⇒ 服务端丢弃。
-    encoded_name = encoded_tail + b"\x00"  # 末字节：NB 作用域 ID（根作用域 = 0x00）
+    encoded_name = encoded_tail + b"\x00"
     return [
         Field("header.id", (0x1234).to_bytes(2, "big"), "u16", (b"\x00\x00",)),
-        # NB 标准查询：RD 置位（0x0110）
         Field("header.flags", (0x0110).to_bytes(2, "big"), "u16", (b"\x00\x00", b"\x85\x00")),
         Field("header.qdcount", (1).to_bytes(2, "big"), "u16", (b"\x00\x00",)),
         Field("header.ancount", (0).to_bytes(2, "big"), "u16", (b"\x00\x01",)),
@@ -666,7 +639,7 @@ def _snmp_fields() -> List[Field]:
     """
     oid = b"\x06\x08\x2b\x06\x01\x02\x01\x01\x01\x00"  # 1.3.6.1.2.1.1.1.0 = sysDescr.0
     null_value = b"\x05\x00"
-    community = b"public"  # v1 必需（v2c 才是无 community 的 OID 直查）
+    community = b"public"
 
     def ber_len_bytes(n: int) -> bytes:
         """短式/长式（0x81 前缀）BER **长度字段**的字节形式（编码的是内容长度，不是总长）。"""
@@ -678,13 +651,12 @@ def _snmp_fields() -> List[Field]:
         """
         return bytes([tag]) + ber_len_bytes(len(content)) + content
 
-    # 自底向上组装，每个 level 的长度都取自真实序列化结果，不出现魔数。
     version_tlv = tlv(0x02, b"\x00")
     community_tlv = tlv(0x04, community)
     request_id_tlv = tlv(0x02, (0x00000001).to_bytes(4, "big"))
     err_status_tlv = tlv(0x02, b"\x00")
     err_index_tlv = tlv(0x02, b"\x00")
-    varbind_tlv = tlv(0x30, oid + null_value)  # oid/null_value 本身已是完整 TLV
+    varbind_tlv = tlv(0x30, oid + null_value)
     varbind_list_tlv = tlv(0x30, varbind_tlv)
     pdu_body = request_id_tlv + err_status_tlv + err_index_tlv + varbind_list_tlv
     pdu_tlv = tlv(0xA0, pdu_body)
@@ -735,7 +707,6 @@ def _ntp_fields() -> List[Field]:
         Field("ntp.root_delay", zero4, "u32"),
         Field("ntp.root_dispersion", zero4, "u32"),
         Field("ntp.reference_id", zero4, "u32"),
-        # reference_timestamp 在 reference_id 与 originate 之间 —— 漏掉它整包少 8 字节。
         Field("ntp.reference_timestamp", zero8, "bytes", (b"\xff" * 8,)),
         Field("ntp.orig_timestamp", zero8, "bytes"),
         Field("ntp.recv_timestamp", zero8, "bytes"),
@@ -749,8 +720,6 @@ _PROTOCOLS: Dict[str, ProtocolSpec] = {
     ),
     "mdns": ProtocolSpec(
         "mdns", "mDNS 查询（UDP/5353）", 5353, "udp", ("mdns", "mdns4", "mdns6"),
-        # mDNS 的 QU 类是 0x8001（"缓存未过期"），但 **QTYPE 仍是 0x0001 (A)**；
-        # 第一版写成 qtype=0x8001 ⇒ 对着一个 A 查询的类去问 A 记录，服务端多半丢弃。
         lambda: _dns_like_fields(flags=0x0000, qtype=0x0001, qclass=0x8001, tid=0x0000),
     ),
     "llmnr": ProtocolSpec(
@@ -780,7 +749,7 @@ def _expand_cases(spec: ProtocolSpec, host: str, port: int) -> List[FuzzCase]:
     """
     try:
         fields = list(spec.builder())
-    except Exception as exc:  # noqa: BLE001 - 构造器坏掉 ⇒ 显式失败，不产出空语料
+    except Exception as exc:  # noqa: BLE001 - If the constructor is broken, it should explicitly fail and not produce empty corpus.
         logger.warning(
             "[ProtocolFuzz] %s 的基线报文构造失败（%s）⇒ fuzzing **未执行**，不等于无风险",
             spec.name, exc,
@@ -842,7 +811,6 @@ def _baseline_case(spec: ProtocolSpec, host: str, port: int) -> FuzzCase:
 
 
 # ============================================================================
-# 唯一出网那一步：惰性加载 boofuzz
 # ============================================================================
 def _load_boofuzz() -> Tuple[Optional[Any], str]:
     """惰性 import `boofuzz`。返回 `(module, "")` 或 `(None, 原因)`。
@@ -852,23 +820,82 @@ def _load_boofuzz() -> Tuple[Optional[Any], str]:
     顶层 `import boofuzz` 失败会**炸掉整个引擎表**（而不只是本引擎不可用）。
     """
     try:
-        import boofuzz  # noqa: PLC0415 - 惰性是有意为之，见 docstring §1
+        import boofuzz  # noqa: PLC0415 - The laziness is intentional, see docstring §1
     except ImportError as exc:
         return None, f"ImportError: {exc}"
-    except Exception as exc:  # noqa: BLE001 - 包存在但初始化炸了（版本不兼容等）
+    except Exception as exc:  # noqa: BLE001 - Package exists but initialization failed (version incompatibility, etc.)
         return None, f"{type(exc).__name__}: {exc}"
     return boofuzz, ""
+
+
+class _StdlibTarget:
+    """`boofuzz` 缺席时的最小降级发送器（stdlib socket 直发，2026-11-24 清单 #5）。
+
+    行为面与 `boofuzz.Target(SocketConnection)` 对齐，只承担"出网这一步"：
+    * `send(bytes) -> bytes`：UDP `sendto` 后 `recv`，TCP `sendall` 后 `recv`；
+      超时/无响应 ⇒ 返回 `b""`（零长报文同样按 `b""` 计，交差分判据统一裁决）；
+    * `close()` / `disconnect()` 幂等，供 `_fuzz_one_protocol` 的 finally 收尾；
+    * 经 `getaddrinfo` 解析目标，IPv4/IPv6 字面量与主机名一致对待；
+    * 同样**不伪造源地址**（真实 socket 出网，RFC 4892 放大面约束不变）。
+
+    闸门/预算/差分判据全部留在引擎层——降级只替换传输介质，不降级任何闸门。
+    """
+
+    def __init__(self, host: str, port: int, transport: str, timeout: float) -> None:
+        kind = socket.SOCK_DGRAM if str(transport).lower() == "udp" else socket.SOCK_STREAM
+        info = socket.getaddrinfo(host, int(port), type=kind)[0]
+        self._udp = kind == socket.SOCK_DGRAM
+        self._sock: socket.socket = socket.socket(info[0], kind)
+        self._sock.settimeout(timeout)
+        self._peer: Optional[Tuple[Any, int]] = info[4]
+        if not self._udp:
+            self._sock.connect(info[4])
+            self._peer = None
+        self._closed = False
+
+    def send(self, data: bytes) -> bytes:
+        """发送一份数据报/流段并等待响应；超时/无响应返回 `b""`（无响应证据）。"""
+        if self._peer is not None:
+            self._sock.sendto(data, self._peer)
+        else:
+            self._sock.sendall(data)
+        try:
+            return self._sock.recv(4096)
+        except (socket.timeout, TimeoutError):
+            return b""
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def disconnect(self) -> None:
+        self.close()
 
 
 def _open_transport(
     boofuzz: Any, host: str, port: int, transport: str, timeout: float
 ) -> Tuple[Optional[Any], str]:
-    """建 `boofuzz.Target`，返回 `(target, 警告)`；`target=None` 即不可用。
+    """建 `boofuzz.Target`；`boofuzz=None` 时降级 `_StdlibTarget`（stdlib socket 直发）。
+
+    返回 `(target, 警告)`；`target=None` 即不可用。
 
     boofuzz 各版本的 `SocketConnection` 形参并不一致（`proto` / `recv_timeout` 出现过增删），
     因此逐级降级尝试；**每次降级都产出一条可见 warning**——否则"退化到不带超时的形态"
     会让每个用例都白等默认超时，表现为"扫描极慢"而不是"配置不对"。
     """
+    if boofuzz is None:
+        # boofuzz 缺席 ⇒ stdlib 降级（_StdlibTarget）：出网语义等价（真实 socket、
+        # 不伪造源地址），闸门/预算/差分判据不变；失败必须返回 None 让调用方按
+        # "未执行"留痕，绝不静默放空。
+        try:
+            return _StdlibTarget(host, port, transport, timeout), ""
+        except Exception as exc:  # noqa: BLE001 - 降级失败也要可见，不当成功
+            return None, f"stdlib 直发失败（{type(exc).__name__}: {exc}）"
     proto = socket.IPPROTO_UDP if str(transport).lower() == "udp" else socket.IPPROTO_TCP
     connection = None
     note = ""
@@ -939,27 +966,19 @@ class ProtocolFuzzEngine(BaseEngine):
     danger = "guarded"
     priority_params: List[str] = []
     max_payloads = 0
-    # 目标型引擎（吃 host/端点，不吃本地样本）⇒ 保持 False，进覆盖率兜底池。
-    # 兜底池每轮会调起它一次，但 `_authorize` 要求显式白名单 ⇒ 未授权时 fail-closed 拒绝
-    # （与 `ad_enum` 同一形态，见 `engines/__init__.py:191-194` 的注释）。
     requires_artifact = False
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
-        # 只做转发，不加自己的状态：BaseEngine.__init__ 只有 `spa_detector` 一个注入点，
-        # 而本引擎的闸门全部来自显式 kwargs（由 `scan` 现场读），不依赖实例状态。
-        # 若这里自己存一份"已授权目标"，就会多出第二个真源 —— 与
-        # `phases/__init__.py` 的 phase 绑定是同一类陷阱（getattr 旁路）。
+        # This engine's gates all come from explicit kwargs (read on the spot by `scan`), not dependent on instance state.
         super().__init__(*args, **kwargs)
 
     # ------------------------------------------------------------------
-    # scan 型引擎：没有 HTTP check 面
     # ------------------------------------------------------------------
     async def check(self, url, param, normal_resp, parsed_query, session, **kwargs) -> Optional[Dict]:
         """协议 fuzzing 没有"单参数注入"语义 ⇒ 不参与参数级检查。"""
         return None
 
     # ------------------------------------------------------------------
-    # 闸门辅助
     # ------------------------------------------------------------------
     @staticmethod
     def _enabled(kwargs: Dict[str, Any]) -> Tuple[bool, str]:
@@ -1006,7 +1025,6 @@ class ProtocolFuzzEngine(BaseEngine):
                 rejected.append(f"{name}（按设计排除：{EXCLUDED_PROTOCOLS[name]}）")
             else:
                 rejected.append(f"{name}（未知协议名，勿猜：本引擎只实现 {', '.join(sorted(_PROTOCOLS))}）")
-        # 保序去重
         uniq: List[ProtocolSpec] = []
         seen: set = set()
         for spec in selected:
@@ -1031,16 +1049,14 @@ class ProtocolFuzzEngine(BaseEngine):
                 ledger.record_failed(str(target), self.name, reason)
             else:
                 ledger.record_blocked(str(target), self.name, reason)
-        except Exception:  # noqa: BLE001 - 账本不可用不得影响扫描主流程
+        except Exception:  # noqa: BLE001 - If the ledger is unavailable, it should not affect the main scanning process.
             logger.debug("[ProtocolFuzz] coverage ledger unavailable", exc_info=True)
 
     # ------------------------------------------------------------------
-    # 主流程
     # ------------------------------------------------------------------
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         started = time.monotonic()
 
-        # ---- 闸门一：默认关 ----
         enabled, enabled_src = self._enabled(kwargs)
         if not enabled:
             reason = f"协议 fuzzing 未显式开启（来源：{enabled_src}）"
@@ -1052,7 +1068,6 @@ class ProtocolFuzzEngine(BaseEngine):
             self._record_not_run(target, reason)
             return []
 
-        # ---- 闸门二：目标白名单（空 ⇒ 一律拒绝，无回环豁免）----
         allowlist, allow_src = self._allowlist(kwargs)
         parsed_allow = _parse_allowlist(allowlist)
         if not allowlist or not parsed_allow:
@@ -1067,7 +1082,6 @@ class ProtocolFuzzEngine(BaseEngine):
             self._record_not_run(target, reason)
             return []
 
-        # ---- 闸门三 + 目标归一：协议先归一，再逐协议判白名单 ----
         specs, rejected = self._select_protocols(kwargs)
         for item in rejected:
             logger.warning("[ProtocolFuzz] 跳过协议 %s", item)
@@ -1095,8 +1109,7 @@ class ProtocolFuzzEngine(BaseEngine):
             )
         timeout = max(0.5, min(timeout, 30.0))
 
-        # 逐协议归一 + 授权。⚠️ 归一失败/未授权 ⇒ **该协议不跑**，但其它协议继续
-        # （部分覆盖是可接受状态；只要 warning 说清了哪些没跑）。
+        # Normalize by protocol + authorization. ⚠️ If normalization fails/unauthorized, **this protocol will not run**, but other protocols continue.
         allowed: List[Tuple[ProtocolSpec, str, int]] = []
         for spec in specs:
             host, port = _resolve_fuzz_target(target, spec)
@@ -1125,28 +1138,26 @@ class ProtocolFuzzEngine(BaseEngine):
             self._record_not_run(target, reason)
             return []
 
-        # ---- 授权通过后才碰工具（未授权目标不该触发任何依赖准备）----
+        # ---- Tools are only touched after authorization is passed (unauthorized targets should not trigger any dependency preparation) ----
         boofuzz, load_err = _load_boofuzz()
         if boofuzz is None:
+            # boofuzz 缺席 ⇒ 降级 stdlib socket 直发（_StdlibTarget）：出网语义等价
+            # （真实 socket、不伪造源地址），闸门/预算/差分判据全部不变；降级必须
+            # warning 留痕（静默降级无痕迹 = 本项目头号缺陷族）。
             logger.warning(
-                "[ProtocolFuzz] boofuzz 不可用（%s）⇒ %s 的协议 fuzzing **未执行**，"
-                "不等于无风险；本轮 **0 个畸形请求发出**",
-                load_err, ", ".join(s.name for s, _, _ in allowed),
+                "[ProtocolFuzz] boofuzz 不可用（%s）⇒ 降级 stdlib socket 直发；"
+                "闸门/预算/判据不变，不伪造源地址",
+                load_err,
             )
-            self._record_not_run(target, f"boofuzz unavailable: {load_err}", status="failed")
-            return []
 
-        # ---- 构造确定性语料并套预算 ----
         plan: List[Tuple[FuzzCase, bool]] = []  # (case, is_baseline)
         truncated = 0
         for spec, host, port in allowed:
             cases = _expand_cases(spec, host, port)
             if not cases:
                 continue
-            # 基线报文必须在预算**之外**占位：它是差分判据的参照物，不是一次变异。
-            # 若把它计入预算，语料一超限就可能先被截掉，基线随之消失 ⇒ 差分判据失效
-            # （此时"无响应"会从"疑似挂起"退化成"目标没开这个端口"，两种结论强度不同，
-            #  但日志措辞一样 ⇒ 违反 §6「超时 ≠ 没有漏洞」的口径）。
+            # The baseline message must be placed **outside** the budget: it is the reference for differential criteria, not a single variation.
+            # But the log wording is the same ⇒ Violation of the §6 'timeout ≠ no vulnerability' policy).
             try:
                 baseline = _baseline_case(spec, host, port)
             except Exception as exc:  # noqa: BLE001
@@ -1187,7 +1198,6 @@ class ProtocolFuzzEngine(BaseEngine):
             allow_src,
         )
 
-        # ---- 逐协议：基线 → 畸形用例（boofuzz 是唯一出网通道）----
         for spec, host, port in allowed:
             subset = [item for item in plan if item[0].protocol == spec.name]
             if not subset:
@@ -1220,7 +1230,6 @@ class ProtocolFuzzEngine(BaseEngine):
         return findings
 
     # ------------------------------------------------------------------
-    # 单协议执行（boofuzz 出网 + 基线差分判据）
     # ------------------------------------------------------------------
     async def _fuzz_one_protocol(
         self,
@@ -1257,14 +1266,14 @@ class ProtocolFuzzEngine(BaseEngine):
                 budget.commit(1)
                 try:
                     resp = target_handle.send(case.data)
-                except Exception as exc:  # noqa: BLE001 - 协议层异常就是我们要的信号
+                except Exception as exc:  # noqa: BLE001 - Protocol layer exceptions are the signals we want
                     return "error", b"", f"{type(exc).__name__}: {exc}"
                 body = _as_bytes(resp)
                 return ("responded" if body else "no_response"), body, ""
 
             if baseline_case is not None:
                 outcome, body, err = await loop.run_in_executor(None, _send, baseline_case)
-                budget.commit(-1)  # 基线不是畸形请求，不计入"已发畸形包"
+                budget.commit(-1)
                 if outcome == "responded":
                     baseline_ok = True
                     baseline_len = len(body)
@@ -1305,13 +1314,13 @@ class ProtocolFuzzEngine(BaseEngine):
                 if callable(fn):
                     try:
                         fn()
-                    except Exception:  # noqa: BLE001 - 关连接失败不影响结论
+                    except Exception:  # noqa: BLE001 - Connection failure does not affect the conclusion.
                         logger.debug("[ProtocolFuzz] target %s() failed", closer, exc_info=True)
                     break
         return findings
 
     # ------------------------------------------------------------------
-    # finding 构造（证据必须是真实字段，不许含糊）
+    # finding construction (evidence must be real fields, no ambiguity allowed)
     # ------------------------------------------------------------------
     @staticmethod
     def _finding(
@@ -1338,7 +1347,7 @@ class ProtocolFuzzEngine(BaseEngine):
                 f"（{baseline_len} 字节）⇒ 疑似触发挂起/丢弃路径。"
                 "⚠️ **无响应不等于已确认漏洞**，也可能只是该报文无对应响应，务必人工复核"
             )
-        else:  # pragma: no cover - 调用方只传前两种
+        else:  # pragma: no cover - Caller only passes the first two types
             kind, severity = "protocol_fuzz_anomaly", "Info"
             verdict = "未知结果类型，需人工复核"
 
@@ -1354,7 +1363,6 @@ class ProtocolFuzzEngine(BaseEngine):
             "type": kind,
             "parameter": f"{spec.name}:{case.port}:{case.field}",
             "severity": severity,
-            # 置信度一律 Low：畸形报文下的异常响应是**线索**，不是结论。
             "confidence": "Low",
             "evidence": evidence[:_EVIDENCE_LIMIT],
             "fuzz_protocol": spec.name,

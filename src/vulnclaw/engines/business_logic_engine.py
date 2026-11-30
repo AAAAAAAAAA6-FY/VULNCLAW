@@ -31,6 +31,7 @@ WHY：这是扫描器此前**完全空白**的一类漏洞。业务逻辑的本�
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
@@ -45,16 +46,12 @@ from vulnclaw.engines.base import BaseEngine
 
 __all__ = ["BusinessLogicEngine"]
 
-#: 一次性操作的关键词（命中才做幂等性检测——对普通查询做重复请求毫无意义）
 _ONESHOT_TOKENS = (
     "coupon", "voucher", "redeem", "apply", "claim", "consume",
     "use", "checkin", "sign", "transfer", "pay", "order",
     "优惠", "核销", "领取", "兑换", "支付", "下单", "签到",
 )
 
-#: 路 D 的参数合成表：按 invariant_diff_engine 的 kind 分类补齐"被篡改的参数"。
-#  只补**缺失**的参数，绝不覆盖目标原有参数（合成值都带 invprobe/probe_ 前缀，
-#  便于在证据里回溯是哪次探测）。
 _ACTION_PARAM_SEEDS = {
     "binding": (("token", "invprobe_token"), ("user", "probe_owner")),
     "amount": (("amt", "1"),),
@@ -62,7 +59,27 @@ _ACTION_PARAM_SEEDS = {
     "state": (("oid", "vsp_probe_oid"), ("ok", "1")),
 }
 
+#: 属主语义参数名（决定 BL-INV-002 把"受害者标识"写进哪个参数）。
+_OWNER_PARAM_RE = re.compile(
+    r"(^|_)(user_?id|uid|owner|owner_?id|account|account_?id|customer_?id|member_?id)($|_)",
+    re.I,
+)
+
 _INV_ENGINE = None
+
+
+def _pick_owner_param(pairs, owner_value: str) -> str:
+    """挑出"属主"参数名：值等于属主身份 > 属主语义名 > 第一个参数。"""
+    norm = [(str(k), str(v)) for k, v in (pairs or ()) if k]
+    if not norm:
+        return ""
+    for key, value in norm:
+        if value and value == str(owner_value):
+            return key
+    for key, _value in norm:
+        if _OWNER_PARAM_RE.search(key):
+            return key
+    return norm[0][0]
 
 
 def _inv_engine():
@@ -110,7 +127,7 @@ class BusinessLogicEngine(BaseEngine):
             meta = infer_param_meta(param, self._observed_values(url, param))
             if not meta.numeric and meta.inferred_type not in (
                     "AMOUNT", "QUANTITY", "DISCOUNT"):
-                return None  # 非数值型参数不投边界探针
+                return None
             from vulnclaw.core.business_logic_probe import run_boundary_probes
 
             status, body, headers = (0, "", {})
@@ -119,7 +136,7 @@ class BusinessLogicEngine(BaseEngine):
                 body = str(normal_resp[1] or "")
                 headers = normal_resp[2] if len(normal_resp) > 2 else {}
             if status != 200:
-                return None  # 无可用基线 ⇒ 不做判定（不猜）
+                return None
             res = await run_boundary_probes(
                 url, meta, session,
                 baseline_status=status, baseline_body=body,
@@ -144,7 +161,7 @@ class BusinessLogicEngine(BaseEngine):
                     "probes": res.get("probes", []),
                 },
             }
-        except Exception as exc:  # noqa: BLE001 - check 单次失败记 debug 返回 None，不中断整轮引擎
+        except Exception as exc:  # noqa: BLE001 - Check single failure logs debug return None, do not interrupt the entire round of engine
             logger.debug("business_logic.check failed: %s", exc)
             return None
 
@@ -155,10 +172,9 @@ class BusinessLogicEngine(BaseEngine):
             qs = dict(parse_qsl(urlsplit(url).query, keep_blank_values=True))
             v = qs.get(param)
             return [str(v)] if v is not None else []
-        except Exception:  # noqa: BLE001 - [probe] URL 解析失败即无参数样本
+        except Exception:  # noqa: BLE001 - [probe] URL parsing failure means no parameter sample
             return []
 
-    # ---------------------------------------------------------------- 幂等性
     @staticmethod
     def is_oneshot_candidate(url: str) -> bool:
         """URL/参数是否像"一次性操作"（命中关键词才做幂等检测）。"""
@@ -179,14 +195,20 @@ class BusinessLogicEngine(BaseEngine):
                 return None
             from vulnclaw.core.scanner import safe_request
 
-            r1 = await safe_request(url, session, method="GET", timeout=10)
+            # 两次观测必须是**两次真实请求**，否则"第二次又被放行"根本不可观测：
+            #   · safe_request 有 300s 响应缓存 ⇒ 第二次直接拿到第一次的缓存体；
+            #   · async_get 有请求去重 ⇒ 同 URL 的第二次被跳过（status 0）。
+            # 两条任一存在，服务端的 409 "already used" 都会被洗成"两次都成功"。
+            r1 = await safe_request(url, session, method="GET", timeout=10,
+                                    no_dedup=True, _inv_nonce=uuid4().hex)
             if r1 is None or int(r1[0] or 0) != 200:
                 return None
             sig1 = extract_response_signature(
                 int(r1[0]), str(r1[1] or ""), r1[2] if len(r1) > 2 else {})
             if sig1.success_indicator is not True:
-                return None  # 第一次就没成功，无法测幂等
-            r2 = await safe_request(url, session, method="GET", timeout=10)
+                return None
+            r2 = await safe_request(url, session, method="GET", timeout=10,
+                                    no_dedup=True, _inv_nonce=uuid4().hex)
             if r2 is None or int(r2[0] or 0) != 200:
                 return None
             sig2 = extract_response_signature(
@@ -196,14 +218,21 @@ class BusinessLogicEngine(BaseEngine):
                        and sig2.success_indicator is True)
             if not (same_shape and both_ok):
                 return None
+            # 采纳闸：一次性操作"可重复"的判据是第二次响应里**仍有消耗证据**
+            # （redeemed / applied / redeem_count≥1 …）。只读查询端点（券详情/券校验）
+            # 对同一请求重复多少次都合法，用"两次 200 且同构"当判据必然误报。
+            from vulnclaw.engines.invariant_diff_engine import consume_marker as _consume_marker
+            marker = _consume_marker(str(r2[1] or "")) or _consume_marker(str(r1[1] or ""))
+            if not marker:
+                return None
             return {
                 "type": "业务逻辑-一次性操作可重复",
                 "url": url,
                 "parameter": "",
                 "payload": "",
                 "evidence": (
-                    "同一请求连续两次均返回成功语义（schema=%s），"
-                    "一次性操作未做幂等约束" % sig1.schema_hash),
+                    "同一请求连续两次均返回成功语义（schema=%s），第二次响应仍带消耗证据 %s，"
+                    "一次性操作未做幂等约束" % (sig1.schema_hash, marker)),
                 "severity": "Medium",
                 "confidence": "medium",
                 "method": "idempotency_diff",
@@ -213,11 +242,10 @@ class BusinessLogicEngine(BaseEngine):
                     "same_shape": same_shape,
                 },
             }
-        except Exception as exc:  # noqa: BLE001 - 幂等性判定失败记 debug，按未确认处理
+        except Exception as exc:  # noqa: BLE001 - Idempotence determination failure logs debug, treated as unconfirmed
             logger.debug("idempotency check failed: %s", exc)
             return None
 
-    # ------------------------------------------------- 有状态幂等性（阶段四）
     async def check_idempotency_stateful(self, url: str, session):
         """有状态幂等性：先登记状态，再判别重复。
 
@@ -235,7 +263,6 @@ class BusinessLogicEngine(BaseEngine):
             rid = self._resource_id_of(url)
             if not rid:
                 return None
-            # 若台账里已是 USED 又被观测到生效，直接判违反
             prev = store.get("COUPON", rid)
             if prev is not None and prev.observed_states[-1:] == ["USED"]:
                 return {
@@ -254,7 +281,7 @@ class BusinessLogicEngine(BaseEngine):
                     },
                 }
             return None
-        except Exception as exc:  # noqa: BLE001 - 有状态幂等判定失败记 debug，按未确认处理
+        except Exception as exc:  # noqa: BLE001 - Stateful idempotence determination failure logs debug, treated as unconfirmed
             logger.debug("stateful idempotency failed: %s", exc)
             return None
 
@@ -267,20 +294,16 @@ class BusinessLogicEngine(BaseEngine):
                 if qs.get(k):
                     return str(qs[k])[:80]
             return ""
-        except Exception:  # noqa: BLE001 - [probe] URL 解析失败即无标识值
+        except Exception:  # noqa: BLE001 - [probe] URL parsing failure means no identifier value
             return ""
 
     # ================================================================
-    # 路 C · 业务不变量判定层（core/business_invariants）
+    # Layer C · Business invariants determination (core/business_invariants)
     # ================================================================
-    # 设计契约：
-    #   · 判定逻辑全在 core/business_invariants（纯函数、零网络、可离线测），
-    #     本方法只负责"发请求 + 组装 Probe + 回收 finding"，不复制任何判定逻辑。
-    #   · **不适用的不变量一条请求都不发**（applicability 闸），因此宁可少测。
-    #   · 每一腿都带一个唯一 kwargs（_inv_nonce）绕过 core/scanner.py 的响应缓存
-    #     —— safe_request 对同 URL+method+kwargs 直接回放缓存；幂等重放（004）与
-    #     并发写（009）必须真正重发，否则第二腿拿到的还是第一次的响应。
-    #   · 异常一律吞成 [] 并记 debug：判定层不得打断整轮扫描。
+    # Design contract:
+    # · **Inapplicable invariants send no requests at all** (applicability gate), therefore, it is better to test less.
+    # Concurrent writes (009) must be truly resent, otherwise, the second leg will still receive the first response.
+    # Exception swallowed as [] and debug logged: scan layer must not interrupt the full round.
 
     @staticmethod
     def _inv_url(endpoint: str, query=None, form=None) -> str:
@@ -320,15 +343,26 @@ class BusinessLogicEngine(BaseEngine):
             pairs = tuple(query) if query is not None else tuple(
                 parse_qsl(parts.query, keep_blank_values=True))
             endpoint = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+            # 身份事实必须走 derive_facts(identities=…) 落账：_app_002 读的是
+            # facts["identities"]，旧实现用 facts.update() 贴的是另一套键名 ⇒ 002 恒不适用。
+            ids: Dict[str, Any] = {}
+            if identity_matrix is not None:
+                ids = await self._resolve_identities(identity_matrix, pairs) or {}
             facts = _binv.derive_facts(
                 endpoint or str(url),
                 method=method, query=pairs, form=form,
+                identities=ids or None,
                 state_graph=state_graph, max_page_size=max_page_size, total=total,
             )
-            if identity_matrix is not None:
-                ids = await self._resolve_identities(identity_matrix, pairs)
-                if ids:
-                    facts.update(ids)
+            if ids:
+                facts.update(ids)
+            # 计划里的 identity_role 是字面量 "owner"/"attacker"，而身份矩阵认识的是它
+            # 自己 list_identities() 给的 role 名（真实矩阵是 role_a / ins:… 之类）。
+            # 不做这层映射，矩阵收到未知 role ⇒ 拿不到会话 ⇒ 双身份腿恒失败 ⇒ 002 死代码。
+            role_map: Dict[str, str] = {}
+            _ident = facts.get("identities") or {}
+            if isinstance(_ident.get("roles"), dict):
+                role_map = {str(k): str(v) for k, v in _ident["roles"].items() if v}
             plans = _binv.build_plans(facts, max_plans=max_plans)
             if not plans:
                 return []
@@ -339,7 +373,8 @@ class BusinessLogicEngine(BaseEngine):
                 for spec in plan.legs:
                     leg_url = self._inv_url(plan.endpoint, spec.query, spec.form)
                     resp = await self._inv_fetch(leg_url, spec.method, session,
-                                                 spec, identity_matrix, timeout)
+                                                 spec, identity_matrix, timeout,
+                                                 role_map=role_map)
                     legs[spec.label] = resp
                     if resp is None:
                         break
@@ -359,7 +394,7 @@ class BusinessLogicEngine(BaseEngine):
                         "reproduce_command") or plan.legs[0].purpose
                     findings.append(finding)
             return findings
-        except Exception as exc:  # noqa: BLE001 - 不变量检查失败记 debug，按未确认处理
+        except Exception as exc:  # noqa: BLE001 - Unchanged variable check failure logs debug, treated as unconfirmed.
             logger.debug("check_invariants failed: %s", exc)
             return []
 
@@ -386,7 +421,7 @@ class BusinessLogicEngine(BaseEngine):
                 return None
             probe_url = _seed_action_query(raw, kinds)
             finding = await eng.diagnose(probe_url)
-        except Exception as exc:  # noqa: BLE001 - 单端点差分失败按未确认处理
+        except Exception as exc:  # noqa: BLE001 - Single endpoint differential failure treated as unconfirmed.
             logger.debug("action invariant probe failed for %s: %s", raw, exc)
             return None
         if not finding:
@@ -410,7 +445,6 @@ class BusinessLogicEngine(BaseEngine):
           fail-closed 只跑非身份类不变量（不发猜测性越权 finding）。
         """
         out: List[Dict[str, Any]] = []
-        # 路 A：幂等性（端点级，只对根 target 跑一次，避免重复写副作用）
         try:
             if session is not None:
                 r = await self.check_idempotency_stateful(target, session)
@@ -418,17 +452,17 @@ class BusinessLogicEngine(BaseEngine):
                     out.append(r)
         except Exception as _e:  # noqa: BLE001
             logger.debug("idempotency_stateful failed: %s", _e)
-        # 路 C：业务不变量
+        # Var C: Business unchanged variable.
         endpoints = kwargs.get("endpoints") or [target]
         matrix = None
         try:
             from vulnclaw.core.auth.session_manager import get_session_manager as _gsm
             from vulnclaw.core.biz_oracle import IdentityMatrix as _IM
             matrix = _IM(_gsm())
-        except Exception as _e:  # noqa: BLE001 - fail-closed：无身份矩阵只跑非身份类不变量
+        except Exception as _e:  # noqa: BLE001 - Fail-closed: Only non-identity variables run with no identity matrix.
             logger.debug("identity matrix unavailable for invariants: %s", _e)
         seen: set = set()
-        for ep in list(endpoints)[:64]:  # 上限防风暴
+        for ep in list(endpoints)[:64]:
             try:
                 fnds = await self.check_invariants(
                     ep, session=session, identity_matrix=matrix,
@@ -439,14 +473,13 @@ class BusinessLogicEngine(BaseEngine):
                         continue
                     seen.add(key)
                     out.append(f)
-            except Exception as _e:  # noqa: BLE001 - 单端点失败不影响其余
+            except Exception as _e:  # noqa: BLE001 - Single endpoint failure does not affect others.
                 logger.debug("invariants failed for %s: %s", ep, _e)
-        # 路 D：动作不变量差分（裸端点也能判；session 为 None 时同样有效，
-        # invariant_diff_engine 自带传输层）。放在路 C 之后，只补路 C 判不出的。
+        # Var D: Action unchanged variable differential (bare endpoints can be judged; valid when session is None,
         for ep in [target] + [e for e in list(endpoints)[:32] if e != target]:
             try:
                 act = await self._probe_action_invariants(str(ep))
-            except Exception as _e:  # noqa: BLE001 - 差分失败按未确认处理
+            except Exception as _e:  # noqa: BLE001 - Differential failure treated as unconfirmed.
                 logger.debug("action invariants failed for %s: %s", ep, _e)
                 continue
             if not act:
@@ -459,16 +492,28 @@ class BusinessLogicEngine(BaseEngine):
         return out
 
     async def _inv_fetch(self, leg_url: str, method: str, session, spec,
-                         identity_matrix, timeout: int):
-        """发一条探针腿，返回 business_invariants.Leg；失败返回 None。"""
+                         identity_matrix, timeout: int, role_map=None):
+        """发一条探针腿，返回 business_invariants.Leg；失败返回 None。
+
+        role_map: {"owner": <矩阵 role 名>, "attacker": <矩阵 role 名>}，
+        用来把计划里的字面量角色翻成矩阵认识的身份。
+        """
         try:
-            kwargs = {"_inv_nonce": uuid4().hex}
+            # no_dedup：同一请求重放类不变量（004 幂等键 / 008 二次确认 A-B 同 URL）
+            # 必须让第二条腿真的打到服务端；请求去重会把第二条拦成 status 0 ⇒ 整条判不了。
+            kwargs = {"_inv_nonce": uuid4().hex, "no_dedup": True}
             if method.upper() == "POST" and spec.form:
                 kwargs["data"] = dict(spec.form)
             role = str(spec.identity_role or "")
+            if role and isinstance(role_map, dict):
+                role = str(role_map.get(role) or role)
             if identity_matrix is not None and role:
+                # 矩阵腿直接走会话管理器/aiohttp，没有 utils 的去重层 ⇒ 不能把 no_dedup
+                # 透传下去（真实 IdentityMatrix.request 会把它当 aiohttp 参数）。
+                id_kwargs = dict(kwargs)
+                id_kwargs.pop("no_dedup", None)
                 status, text, headers = await identity_matrix.request(
-                    role, method.upper(), leg_url, timeout=timeout, **kwargs)
+                    role, method.upper(), leg_url, timeout=timeout, **id_kwargs)
             else:
                 status, text, headers = await _scanner.safe_request(
                     leg_url, session, method=method.upper(), timeout=timeout,
@@ -477,46 +522,46 @@ class BusinessLogicEngine(BaseEngine):
                 return None
             return _binv.Leg(spec.label, method.upper(), leg_url, int(status),
                              str(text or ""), dict(headers or {}), role, spec.purpose)
-        except Exception as exc:  # noqa: BLE001 - 单条不变量腿失败记 debug，其余腿继续
+        except Exception as exc:  # noqa: BLE001 - Single unchanged variable leg failure logs debug, other legs continue.
             logger.debug("invariant leg %s failed: %s", leg_url, exc)
             return None
 
-    # 2026-10-20 修（runtime 用例撞出的真 bug）：调用点 :278 只传 (matrix, pairs)，
-    # 而本函数把 endpoint 声明成**必填位置参数** ⇒ 只要 identity_matrix 非 None
-    # （scan() 里 IdentityMatrix 一构造成功就是这种情况），check_invariants 每次进来
-    # 就 TypeError，被 :311 的 `except Exception: return []` 静默吞成「零命中」——
-    # 路 C 在 scan 调度下 100% 不发请求。endpoint 在本函数体内从未被使用
-    # （只用 matrix/pairs），故给默认值即可，不改调用点、不改任何行为。
-    # 原有守卫全是 AST / 源码文本检查，抓不到 arity ⇒ 由
-    # tests/test_business_invariants.py::TestEngineCheckInvariantsRuntime 真跑钉住。
+    # (Only matrix/pairs used), so default values can be given without changing the call point or behavior.
+    # Original guards are all AST/source code text checks, cannot catch arity => handled by
     async def _resolve_identities(self, matrix, pairs, endpoint: str = ""):
-        """向身份矩阵要 owner/attacker 两个身份值；拿不到 ⇒ 空 dict（fail-closed）。"""
+        """向身份矩阵要 owner/attacker 两个身份值 + 本次写哪个属主参数。
+
+        fail-closed：矩阵给不出身份值 ⇒ 空 dict（002 不适用，绝不猜）。
+        返回形状对齐 `derive_facts(identities=…)`：扁平键 role_owner/role_attacker/
+        owner_value/attacker_value/param。旧实现返回 {"roles":…, "identity_write":…}，
+        而 002 的适用性谓词读的是 facts["identities"]（恒为 {}）⇒ 对象级越权判定
+        在生产里从未生效。
+        """
         try:
             roles = matrix.list_identities() or []
             if len(roles) < 2:
                 return {}
             owner_role, attacker_role = roles[0], roles[1]
-            owner_val, attacker_val = "", ""
+            values: Dict[str, str] = {}
             for role in (owner_role, attacker_role):
                 val = getattr(matrix, "identity_value", lambda _r: "")(role)
                 if not val:
                     return {}
-                if role == owner_role:
-                    owner_val = str(val)
-                else:
-                    attacker_val = str(val)
-            param = ""
-            for k, _v in pairs:
-                if k:
-                    param = k
-                    break
-            return {"roles": {"role_owner": owner_role, "role_attacker": attacker_role,
-                              "owner_value": owner_val, "attacker_value": attacker_val},
-                    "identity_write": {"param": param,
-                                       "owner_value": owner_val,
-                                       "attacker_value": attacker_val,
-                                       "request_desc": "A/B 双身份改写同一资源"}}
-        except Exception as exc:  # noqa: BLE001 - 身份解析失败记 debug，按无法确认处理
+                values[role] = str(val)
+            owner_val, attacker_val = values[owner_role], values[attacker_role]
+            param = _pick_owner_param(pairs, owner_val)
+            if not param:
+                return {}
+            # 扁平形状 = derive_facts(identities=…) 的唯一入口形状
+            return {
+                "role_owner": owner_role,
+                "role_attacker": attacker_role,
+                "owner_value": owner_val,
+                "attacker_value": attacker_val,
+                "param": param,
+                "request_desc": "A/B 双身份改写同一资源",
+            }
+        except Exception as exc:  # noqa: BLE001 - Identity parsing failure logs debug, treated as unconfirmed.
             logger.debug("identity resolve failed: %s", exc)
             return {}
 

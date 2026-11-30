@@ -15,10 +15,8 @@ from vulnclaw.core.logger import logger
 
 
 def _default_baseline_path(safe_target: str) -> str:
-    # 2026-10-04：原为相对路径 `_runtime_cache/baseline` ⇒ **CWD 依赖**：
-    # 从快捷方式 / 计划任务 / 服务启动时会落到意外目录（或直接 PermissionError），
-    # 表现为"scan_diff 静默失效"。`PROJECT_CACHE_DIR` 是基于 `PROJECT_ROOT` 的绝对
-    # 路径，且默认值同为 `_runtime_cache` ⇒ 默认行为完全一致，只是不再依赖 CWD。
+    # 2026-10-04: Originally relative path `_runtime_cache/baseline` ⇒ **CWD dependency**:
+    # Path, and the default value is also `_runtime_cache` ⇒ Default behavior is completely consistent, just not dependent on CWD.
     rt = os.path.join(PROJECT_CACHE_DIR, "baseline")
     os.makedirs(rt, exist_ok=True)
     return os.path.join(rt, f"{safe_target}.json")

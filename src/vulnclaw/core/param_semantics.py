@@ -1,4 +1,4 @@
-"""参数语义识别 + 响应签名（业务逻辑检测阶段一，2026-10-17）。
+"""参数语义识别 + 响应签名（业务逻辑检测的前置能力）。
 
 WHY（依据 Opus 咨询）：业务逻辑漏洞的本质是"违反应用自身的业务不变量"。
 不硬编码规则也能发现它，前提是扫描器能回答两个问题：
@@ -6,7 +6,7 @@ WHY（依据 Opus 咨询）：业务逻辑漏洞的本质是"违反应用自身�
   2. 这个接口**正常成功时长什么样**（结构指纹）—— ResponseSignature
 有了这两者，后续才能构造边界探针并判断"接受了异常值却返回成功语义"。
 
-本模块**只做识别与建模，不发请求、不做判定**。判定在阶段二（探针引擎）。
+本模块**只做识别与建模，不发请求、不做判定**。判定在 business_logic_probe 探针引擎。
 """
 from __future__ import annotations
 
@@ -21,9 +21,6 @@ __all__ = [
     "infer_param_meta", "extract_response_signature", "infer_from_response",
 ]
 
-# ---- 参数语义推断 ----------------------------------------------------------
-# 只做**保守推断**：名字匹配不上、响应也无法反推时，标记 UNKNOWN 而不是猜。
-# 猜错会让阶段二对普通文本参数投放金额边界值，制造大量噪音。
 
 _TYPE_PATTERNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("AMOUNT", ("price", "amount", "total", "cost", "fee", "salary", "balance",
@@ -45,11 +42,11 @@ class ParamMeta:
 
     name: str
     inferred_type: str = "UNKNOWN"      # AMOUNT/QUANTITY/DISCOUNT/ID/TIMESTAMP/FLAG/TOKEN/TEXT/UNKNOWN
-    semantic_role: str = ""             # PRICE/COUNT/OWNER/... 更细的业务角色（可为空）
+    semantic_role: str = ""
     observed_values: List[str] = field(default_factory=list)
     observed_range: Tuple[Optional[float], Optional[float]] = (None, None)
     numeric: bool = False
-    confidence: str = "low"             # low/medium/high —— 推断可信度，阶段二据此决定是否投探针
+    confidence: str = "low"
     reason: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
@@ -69,7 +66,6 @@ def infer_param_meta(name: str, values: Optional[List[Any]] = None) -> ParamMeta
     vals = [str(v) for v in (values or [])]
     meta = ParamMeta(name=nm, observed_values=vals[:20])
 
-    # 1) 名字关键词
     for ptype, keys in _TYPE_PATTERNS:
         if any(k in low for k in keys):
             meta.inferred_type = ptype
@@ -77,7 +73,6 @@ def infer_param_meta(name: str, values: Optional[List[Any]] = None) -> ParamMeta
             meta.reason = f"名称含关键词 {next(k for k in keys if k in low)!r}"
             break
 
-    # 2) 观测值形态（仅当名字没命中时）
     if meta.inferred_type == "UNKNOWN" and vals:
         numeric_vals = [v for v in vals if _NUMERIC_RE.match(v)]
         if numeric_vals and len(numeric_vals) == len(vals):
@@ -89,7 +84,6 @@ def infer_param_meta(name: str, values: Optional[List[Any]] = None) -> ParamMeta
             meta.confidence = "low"
             meta.reason = "非数值短文本"
 
-    # 3) 数值范围
     nums = []
     for v in vals:
         if _NUMERIC_RE.match(v):
@@ -104,7 +98,6 @@ def infer_param_meta(name: str, values: Optional[List[Any]] = None) -> ParamMeta
     return meta
 
 
-# ---- 响应签名 --------------------------------------------------------------
 
 _SUCCESS_KEYS = ("success", "ok", "status", "code", "result")
 _CREATED_KEYS = ("id", "order_id", "uuid", "token", "created")
@@ -122,10 +115,10 @@ class ResponseSignature:
     status: int = 0
     content_type: str = ""
     is_json: bool = False
-    success_indicator: Optional[bool] = None   # True/False/None(无法判定)
+    success_indicator: Optional[bool] = None
     resource_created: bool = False
     error_code: str = ""
-    schema_hash: str = ""                      # 键结构指纹（不含值）
+    schema_hash: str = ""
     body_len: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
@@ -162,7 +155,7 @@ def extract_response_signature(status: int, body: str,
             try:
                 parsed = json.loads(text)
                 sig.is_json = True
-            except Exception:  # noqa: BLE001 - [parse_toler] JSON 解析失败按非 JSON 处理
+            except Exception:  # noqa: BLE001 - [parse_toler] JSON parsing failure is handled as non-JSON.
                 parsed = None
         if parsed is not None:
             schema = _schema_of(parsed)
@@ -179,10 +172,6 @@ def extract_response_signature(status: int, body: str,
                         elif isinstance(v, (int, float)):
                             sig.success_indicator = v in (0, 200, 201)
                         elif isinstance(v, str):
-                            # 2026-10-17: 业务接口的"成功"常用状态词而非布尔。
-                            # 实测靶场返回 {"status":"created"}，旧词表只认 ok/success/true，
-                            # 会把成功的下单判成 success=False ⇒ 阶段二无法区分
-                            # "接受了负数"与"拒绝了负数"（两者都 False），判定失效。
                             sig.success_indicator = v.lower() in (
                                 "ok", "success", "true", "0", "200",
                                 "created", "accepted", "applied", "done", "completed",
@@ -194,7 +183,7 @@ def extract_response_signature(status: int, body: str,
                     if k in low and isinstance(low[k], str):
                         sig.error_code = str(low[k])[:80]
                         break
-    except Exception:  # noqa: BLE001 - [parse_toler] 参数语义解析失败返回已积累的部分签名
+    except Exception:  # noqa: BLE001 - [parse_toler] Parameter semantic parsing failure returns accumulated partial signature.
         pass
     return sig
 
@@ -209,7 +198,7 @@ def infer_from_response(param_names: List[str], body: str,
     out: Dict[str, ParamMeta] = {}
     try:
         parsed = json.loads(body or "")
-    except Exception:  # noqa: BLE001 - [parse_toler] JSON 解析失败按非 JSON 处理
+    except Exception:  # noqa: BLE001 - [parse_toler] JSON parsing failure is handled as non-JSON.
         parsed = None
     keys: List[str] = []
     if isinstance(parsed, dict):

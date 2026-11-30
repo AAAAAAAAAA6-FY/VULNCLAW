@@ -32,23 +32,20 @@
 
 from __future__ import annotations
 
-#: 标准五档（Title 形态，大小写敏感契约）。
+# Standard five-tier (Title form, case-sensitive contract)
 SEVERITY_LEVELS = ("Critical", "High", "Medium", "Low", "Info")
 
-#: 归一映射表（键 = ``str(value).strip().upper()`` 后的形态；中文键无大小写
-#: 形态、直接命中）。值恒为标准五档之一。
 _SEVERITY_CANON = {
     "CRITICAL": "Critical",
     "HIGH": "High",
     "MEDIUM": "Medium",
     "LOW": "Low",
     "INFO": "Info",
-    # 行业惯用别名（OSV / trivy / npm audit 等源数据里的形态）
     "INFORMATIONAL": "Info",
     "NONE": "Info",
     "UNKNOWN": "Info",
-    "MODERATE": "Medium",   # npm audit 风格的"中危"
-    # 中文档位（历史报告数据里出现过）
+    "MODERATE": "Medium",
+    # Documented position (appeared in historical report data)
     "严重": "Critical",
     "高": "High",
     "中": "Medium",
@@ -79,6 +76,6 @@ def canonical_severity(value: object) -> str:
     """
     try:
         key = str(value or "").strip().upper()
-    except Exception:  # noqa: BLE001 - 归一化绝不抛异常，垃圾输入归 UNKNOWN
+    except Exception:  # noqa: BLE001 - Normalization never throws exceptions, garbage input is classified as UNKNOWN
         return "UNKNOWN"
     return _SEVERITY_CANON.get(key, "UNKNOWN")

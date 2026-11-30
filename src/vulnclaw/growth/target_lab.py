@@ -26,7 +26,6 @@ from aiohttp import web
 from vulnclaw.core.logger import logger
 
 # ---------------------------------------------------------------------------
-# 最小漏洞靶机模板（v1：确定性、无 OOB、Windows 可跑）
 # ---------------------------------------------------------------------------
 
 
@@ -80,15 +79,14 @@ def _lfi_normalize(raw: str) -> str:
     """
     from urllib.parse import unquote
     p = str(raw or "")
-    for _ in range(2):  # 双重解码覆盖 ..%252f（三重编码变体解两次后仍残 %2f，可接受）
+    for _ in range(2):
         p = unquote(p)
     p = p.replace("\\", "/").lstrip("/")
-    p = re.sub(r"(?i)^([a-z]):", "", p)            # 去盘符
-    p = re.sub(r"\.{2,}/", "", p)                   # 折叠 ../ 与 ...//（双写绕过）
+    p = re.sub(r"(?i)^([a-z]):", "", p)
+    p = re.sub(r"\.{2,}/", "", p)
     return p.lower()
 
 
-# 受控"系统文件"标记内容（含 LFIEngine STRONG 指示器，命中即实锤读取）
 _LFI_MARKER_FILES = {
     "etc/passwd": "root:x:0:0:root:/root:/bin/bash\ndaemon:x:1:1:daemon:/usr/sbin:/bin/sh",
     "etc/hosts": "127.0.0.1 localhost\n::1 localhost",
@@ -97,7 +95,6 @@ _LFI_MARKER_FILES = {
     "system.ini": "[boot loader]\n[386enh]",
     ".env": "DB_PASSWORD=lab_secret\nAPP_KEY=lab_key",
 }
-# 归一化后的子串 → 标记键（命中任一即视为读到该文件）
 _LFI_MATCH_KEYS = {
     "etc/passwd": "etc/passwd", "etc/hosts": "etc/hosts",
     "windows/win.ini": "win.ini", "win.ini": "win.ini",
@@ -111,7 +108,6 @@ async def _lfi_handler(request: web.Request) -> web.Response:
     from urllib.parse import unquote
     raw = request.query.get("file", "")
     if not raw:
-        # 无参数基线页：刻意不含任何 FILE_INCLUDE_INDICATOR 字样（如 localhost/127.0.0.1）
         return web.Response(text="Target Lab Index Page", content_type="text/plain")
     p = _lfi_normalize(unquote(str(raw)))
     for key, marker in _LFI_MATCH_KEYS.items():
@@ -123,7 +119,6 @@ async def _lfi_handler(request: web.Request) -> web.Response:
     return web.Response(text="Target Lab: no such file", content_type="text/plain")
 
 
-# 靶机 -> handler 工厂与说明
 _LAB_FACTORIES = {
     "reflect_sqli": (_sqli_handler, "布尔盲注/报错型 SQL 注入回显靶机"),
     "reflect_xss": (_xss_handler, "反射型 XSS 未转义回显靶机"),
@@ -132,7 +127,6 @@ _LAB_FACTORIES = {
     "lfi_read": (_lfi_handler, "LFI/路径遍历靶机（归一化标记文件，Windows 可确定性复现）"),
 }
 
-# 引擎类名 -> 正主靶机。未映射的引擎在报告中标记 no_lab（未知，不判缺覆盖）。
 ENGINE_LAB_MAP: Dict[str, str] = {
     "SQLiEngine": "reflect_sqli",
     "XSSEngine": "reflect_xss",
@@ -141,7 +135,7 @@ ENGINE_LAB_MAP: Dict[str, str] = {
     "LFIEngine": "lfi_read",
 }
 
-# 正主靶机的注入参数名（check 型引擎 check(url, param, ...) 依赖）
+# Injection parameter name for the main target machine (check-type engine check(url, param, ...) depends on)
 _LAB_PARAM: Dict[str, str] = {
     "reflect_sqli": "id",
     "reflect_xss": "name",
@@ -152,7 +146,6 @@ _LAB_PARAM: Dict[str, str] = {
 
 
 # ---------------------------------------------------------------------------
-# TargetLab：本地靶机生命周期管理
 # ---------------------------------------------------------------------------
 
 class TargetLab:
@@ -174,7 +167,7 @@ class TargetLab:
         app.router.add_get("/vuln", handler)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
-        self._site = web.TCPSite(self._runner, self.bind_host, 0)  # 随机端口
+        self._site = web.TCPSite(self._runner, self.bind_host, 0)
         await self._site.start()
         port = self._site._server.sockets[0].getsockname()[1]  # noqa: W0212
         self.base_url = f"http://{self.bind_host}:{port}"
@@ -196,7 +189,6 @@ class TargetLab:
 
 
 # ---------------------------------------------------------------------------
-# 覆盖度量：调用真实引擎 scan，判定命中/漏检
 # ---------------------------------------------------------------------------
 
 async def _run_engine_scan(engine_cls, base_url: str, param: str = "") -> List[Dict]:
@@ -211,7 +203,7 @@ async def _run_engine_scan(engine_cls, base_url: str, param: str = "") -> List[D
     engine = engine_cls()
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
         url = base_url + "/vuln"
-        # 正常响应预热（部分引擎依赖 normal_resp 基线）
+        # Normal response preheating (part of engines depend on normal_resp baseline)
         try:
             resp = await safe_request(url, session, method="GET", timeout=10)
         except Exception:  # noqa: BLE001
@@ -253,7 +245,7 @@ async def run_coverage(
 
     start = time.time()
     if engine_names is None:
-        engine_names = list(ENGINE_LAB_MAP)  # 默认只测映射表内正主引擎
+        engine_names = list(ENGINE_LAB_MAP)
 
     unmapped: List[str] = []
     plan: List = []
@@ -310,7 +302,6 @@ async def run_coverage(
         ],
         "unmapped_engines": unmapped,
     }
-    # 覆盖分仪表：报告内嵌 score/grade/gauge，随 jsonl 落盘可追踪趋势
     report["score"] = coverage_score(report)
     os.makedirs(os.path.dirname(_report_path()), exist_ok=True)
     with open(_report_path(), "a", encoding="utf-8") as fh:

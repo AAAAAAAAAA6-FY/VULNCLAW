@@ -33,11 +33,10 @@ __all__ = [
     "refine_ir",
 ]
 
-# T12: 收口到 prompt 注册表（business_ir.system）——逐字保留、只换引用。
-# 注册表不可用/未注册/异常 → 回退内嵌原文（同口径 {key}->replace 渲染）→ 行为零变化。
+# T12: Converge to the prompt registration table (business_ir.system) - preserve word-for-word, only change references.
 try:
     from vulnclaw.ai.prompt_registry import render_or_fallback as _prompt
-except Exception:  # noqa: BLE001 - 注册表模块不可用 → 用下面的内嵌兜底
+except Exception:  # noqa: BLE001 - Registry module unavailable → Use the embedded fallback below
     def _prompt(pid: str, fallback: str, **kwargs: object) -> str:  # type: ignore[misc]
         try:
             for _k, _v in kwargs.items():
@@ -141,19 +140,19 @@ def merge_fragment(skeleton: Dict[str, Any], frag: Optional[Dict[str, Any]]) -> 
     """
     if not isinstance(skeleton, dict) or not isinstance(frag, dict):
         return skeleton, 0, 0
-    ir = json.loads(json.dumps(skeleton))       # 深拷贝，避免污染调用方
+    ir = json.loads(json.dumps(skeleton))
     _eps = [e for e in (ir.get("endpoints") or []) if isinstance(e, dict)]
     eps = {e.get("id"): e for e in _eps}
     by_pm = {(str(e.get("method") or "").upper(), e.get("path")): e for e in _eps}
     by_path: Dict[Any, Dict[str, Any]] = {}
-    for e in _eps:                              # 同路径多方法时保留先到者（确定性）
+    for e in _eps:                              # Retain the first one in case of multiple methods on the same path (deterministic)
         by_path.setdefault(e.get("path"), e)
     adopted = dropped = 0
 
     for f in (frag.get("endpoints") or []):
         if not isinstance(f, dict):
             continue
-        # 匹配优先级：id → (method, path) → path（LLM 常只给 path，且同路径多方法时必须靠 method 区分）
+        # Matching priority: id → (method, path) → path (LLM usually only provides path, and multiple methods on the same path must be distinguished by method)
         tgt = eps.get(str(f.get("id") or ""))
         if tgt is None and f.get("path"):
             fm = str(f.get("method") or "").upper()
@@ -161,7 +160,7 @@ def merge_fragment(skeleton: Dict[str, Any], frag: Optional[Dict[str, Any]]) -> 
                 tgt = by_pm.get((fm, f.get("path")))
             tgt = tgt or by_path.get(f.get("path"))
         if tgt is None:
-            dropped += 1                        # 幻觉端点：丢弃（不新增）
+            dropped += 1
             continue
         adopted += 1
         role = f.get("auth_role")
@@ -174,7 +173,7 @@ def merge_fragment(skeleton: Dict[str, Any], frag: Optional[Dict[str, Any]]) -> 
                 continue
             cur = known.get(str(p.get("name") or ""))
             if cur is None:
-                dropped += 1                    # 未观测参数：丢弃
+                dropped += 1
                 continue
             dom = p.get("domain")
             if isinstance(dom, dict) and dom.get("kind") in ("int", "float", "enum", "str", "bool"):
@@ -237,7 +236,7 @@ def merge_fragment(skeleton: Dict[str, Any], frag: Optional[Dict[str, Any]]) -> 
             continue
         via = str(t.get("via_endpoint") or "")
         if via and ep_ids and via not in ep_ids:
-            dropped += 1                        # 悬空引用：丢弃
+            dropped += 1
             continue
         trs.append({
             "from_state": str(t.get("from_state") or ""),
@@ -289,7 +288,7 @@ async def extract_ir_fragment(obs: Dict[str, Any], skeleton: Dict[str, Any],
     except asyncio.TimeoutError:
         logger.info("🧩 [IR] LLM 增强超时，降级为确定性骨架")
         return None
-    except Exception as exc:  # noqa: BLE001 - LLM 失败绝不影响主流程
+    except Exception as exc:  # noqa: BLE001 - LLM failure does not affect the main process
         logger.debug(f"🧩 [IR] LLM 增强失败（降级）: {exc}")
         return None
 

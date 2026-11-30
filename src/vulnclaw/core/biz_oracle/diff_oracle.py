@@ -18,14 +18,13 @@ from typing import Dict, Optional
 from vulnclaw.core.logger import logger
 from vulnclaw.engines.auth_engines import IDOREngine
 
-_BODY_CAP = 20000   # 差分比较/私有标记扫描的正文上限（防 SPA 巨型响应烧内存）
+_BODY_CAP = 20000
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 _LOGIN_PATH_HINTS = ("login", "signin", "logon", "auth")
 
 
 def _norm_body(text: Optional[str]) -> str:
-    # 延迟导入：evidence_pack 位于 ai 层，顶层导入会与 core.scanner→engines→diff_oracle 形成循环。
-    from vulnclaw.ai.v100.evidence_pack import _strip_bloat
+    from vulnclaw.ai.orchestration.evidence_pack import _strip_bloat
     return _strip_bloat(str(text or ""))[:_BODY_CAP]
 
 
@@ -144,7 +143,7 @@ async def single_side_probe(url: str, identities, timeout: int = 10) -> Dict:
         return out
     try:
         status, text, headers = await _single_side_fetch(identities, url, timeout)
-    except Exception:  # noqa: BLE001 - 网络失败 fail-closed
+    except Exception:  # noqa: BLE001 - Network failure: fail-closed
         out["reason"] = "net_failure"
         return out
     out["status"] = int(status or 0)

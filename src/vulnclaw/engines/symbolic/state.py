@@ -122,7 +122,7 @@ class StateMachine:
     def __post_init__(self):
         if not isinstance(self.transitions, tuple):
             self.transitions = tuple(self.transitions or ())
-        # 按 id 排序 → 探索顺序确定（可复现的前提）
+        # Sort by id → determines exploration order (a reproducible premise).
         self.transitions = tuple(sorted(self.transitions, key=lambda t: t.id))
         self._by_id = {t.id: t for t in self.transitions}
 
@@ -154,7 +154,7 @@ class StateMachine:
             if t.preconditions:
                 try:
                     witness = solve(syms, t.preconditions, max_enum=max_enum, window=window)
-                except Exception:  # noqa: BLE001 - 求解异常按"走不通"处理
+                except Exception:  # noqa: BLE001 - Handle solution exceptions as 'unreachable'
                     continue
                 if witness is None:
                     continue

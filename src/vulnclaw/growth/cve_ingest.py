@@ -86,7 +86,6 @@ class CveIngest:
         self._drafts_path = os.path.join(self.growth_dir, "cve_drafts.jsonl")
         self._promoted_path = os.path.join(self.growth_dir, "promoted_rules.json")
 
-    # ---------------- 数据腿读取 ----------------
     def total_count(self) -> int:
         if os.path.exists(self._meta_path):
             try:
@@ -127,7 +126,6 @@ class CveIngest:
                     break
         return out
 
-    # ---------------- 草稿生成 ----------------
     def draft(self, cve: Dict[str, Any], enable_llm: bool = False) -> Dict[str, Any]:
         """CVE 条目 -> 规则草稿（确定性 YAML 骨架 + 可选 LLM 增强描述）。"""
         cve_id = str(cve.get("cve_id") or "").strip()
@@ -161,8 +159,7 @@ class CveIngest:
         """LLM 增强：根据漏洞描述补一个更精准的 matcher 关键词（失败静默回退）。"""
         try:
             from vulnclaw.ai.core import get_llm_client
-            # T12: 收口到注册表（growth.cve_enhance / .system），逐字保留、只换引用
-            # （原为 prompt 两段拼接 + "prompt + 后缀"，现合并为单一模板）。
+            # T12: Converge to registry (growth.cve_enhance / .system), retain verbatim, only change references
             from vulnclaw.ai.prompt_registry import render_or_fallback as _rof
 
             prompt = _rof(
@@ -174,7 +171,6 @@ class CveIngest:
                 name=draft['name'],
                 desc=draft.get('source_file') and draft['cve_id'],
             )
-            # 轻量：只要求返回一个用于 HTTP 响应匹配的关键词/正则短语
             result = None
             client = get_llm_client()
             if client is not None and hasattr(client, "ask"):
@@ -200,7 +196,6 @@ class CveIngest:
             logger.debug(f"growth: CVE 规则 LLM 增强失败（保留骨架）: {exc}")
         return draft
 
-    # ---------------- 验证 / 晋升 ----------------
     def validate(self, draft: Dict[str, Any]) -> Dict[str, Any]:
         """确定性校验：字段完整 + severity 合法 + YAML 骨架含必需段。"""
         problems = []
@@ -227,7 +222,6 @@ class CveIngest:
         with open(self._drafts_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(draft, ensure_ascii=False) + "\n")
 
-    # ---------------- 主流程 ----------------
     def ingest_batch(self, limit: int = 50, enable_llm: bool = False) -> Dict[str, Any]:
         """增量摄入一批：新条目 -> 草稿(骨架/LLM 增强) -> 确定性验证 -> 追加台账。
 
@@ -289,7 +283,6 @@ class CveIngest:
             json.dump(promoted, fh, ensure_ascii=False, indent=2)
         return True
 
-    # ---------------- 查询 ----------------
     def _find_draft(self, rule_id: str) -> Optional[Dict[str, Any]]:
         if not os.path.exists(self._drafts_path):
             return None

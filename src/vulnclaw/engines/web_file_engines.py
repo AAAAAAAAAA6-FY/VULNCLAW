@@ -12,12 +12,13 @@
 
 import re
 import asyncio
+import time  # 2026-11-16: monotonic deadline checks for lossless early-exit
 from vulnclaw.core.logger import logger
 from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import (
     build_attack_url, async_get,
 )
-from vulnclaw.engines.base import BaseEngine, is_server_output
+from vulnclaw.engines.base import BaseEngine, is_server_output, find_signature_outside_payload
 from vulnclaw.engines.base import classify_payload_family, WafBlockTracker
 from typing import Dict, List, Optional, Tuple
 
@@ -33,7 +34,32 @@ class LFIEngine(BaseEngine):
     """文件包含/路径遍历检测引擎"""
     name = "lfi"
     description = "文件包含/路径遍历检测引擎"
-
+    #: 模式C（只追加不替代，2026-11-22 接线）：nuclei generic-linux-lfi /
+    #: generic-windows-lfi / generic-j2ee-lfi 与引擎「真的读到了文件内容」是同一事实
+    #: （模板 matcher：body regex 'root:.*:0:0:' / win.ini 三特征 / WEB-INF/web.xml 结构）。
+    #: 覆盖面窄于引擎：模板只打根路径 + 少数固定参数名，引擎覆盖 80+ payload
+    #: （.env / Base64 / 目录列表 / php://filter / 编码绕过）⇒ 只能背书，不能替代。
+    #: 三条模板都在 http/vulnerabilities/generic/ ⇒ CVE 线（severity=critical,high，
+    #: 无显式 template_dirs ⇒ 展开 http/ 全部二级目录）可放行 ⇒ require_slices 与
+    #: phases_recon.py:945 的 slices=("severity:critical,high",) 逐字一致。
+    NUCLEI_TEMPLATE_IDS = ("generic-linux-lfi", "generic-windows-lfi", "generic-j2ee-lfi")
+    NUCLEI_REQUIRED_SLICES = ("severity:critical,high",)
+    _TOOL_BACKING_TYPE_PREFIX = "文件包含-LFI"
+    #: 模式C 交叉验证：模板 → 被读文件 token（工具与引擎必须读到**同一个文件**）
+    #: generic-linux-lfi 打 etc/passwd、generic-windows-lfi 打 windows/win.ini、
+    #: generic-j2ee-lfi 打 WEB-INF/web.xml。
+    _TOOL_BACKING_FILE_TOKENS = {
+        "generic-linux-lfi": ("etc/passwd",),
+        "generic-windows-lfi": ("win.ini",),
+        "generic-j2ee-lfi": ("web.xml",),
+    }
+    #: 模式C 交叉验证：模板 → 内容特征 token（模板 matcher 的强特征必须出现在
+    #: 引擎证据里，否则模板证的是另一个文件 ⇒ 误背书）。
+    _TOOL_BACKING_FEATURE_TOKENS = {
+        "generic-linux-lfi": ("root:x:0:0:", "root:"),
+        "generic-windows-lfi": ("[extensions]", "bit app support", "fonts"),
+        "generic-j2ee-lfi": ("servlet-name", "web-app", "<?xml"),
+    }
     priority_params = [
         "file", "page", "path", "dir", "view", "include",
         "template", "load", "read", "cat", "doc", "document",
@@ -122,14 +148,6 @@ class LFIEngine(BaseEngine):
         'localhost', '::1', '# /etc/', '#!/bin/',
     ]
 
-    # 2026-10-20（类型错配修复③）：敏感配置文件端点的类型命名。
-    # /.env、/.env.production 这类端点被本引擎命中时，命中的**不是**文件包含（这些 URL
-    # 没有 include/path 参数语义，body 就是 .env 正文）而是「已知敏感文件被直接访问」；
-    # evidence 恰是 DB_PASSWORD=…/API_KEY=…。原 type `文件包含-LFI(Windows win.ini)` 与
-    # 真值 expect ['环境变量泄露','.env'] 双向子串不匹配 ⇒ 对账记成 FN（检出能力其实在）。
-    # 修法：仅当**被测 URL 自身路径 basename** 属于敏感配置家族时改写 type 措辞，如实反映
-    # 证据语义；severity、证据判据、检出能力一律不变，非该家族路径（/download?file=… 等）
-    # 行为完全不变。
     _ENV_CONFIG_BASENAMES = frozenset({
         '.env', '.env.local', '.env.production', '.env.development', '.env.staging',
         '.env.backup', '.env.bak', '.env.old', '.env.save', '.env.example', '.env.sample',
@@ -145,13 +163,17 @@ class LFIEngine(BaseEngine):
             return ''
         return _b if _b in self._ENV_CONFIG_BASENAMES else ''
 
-    # 准确率修复：
-    # 1. 去掉 r'<pre>'（过于泛化，任何含代码示例的页面都会命中，httpbin 主页即误报）；
-    # 2. 去掉未转义的 [DIR]/[TXT]/[SND]（正则字符类，匹配任何含字母 D/T/S 的页面）。
-    DIRECTORY_LISTING_PATTERNS = [
-        r'Index of /', r'Parent Directory',
-        r'<title>Index of', r'\[DIR\]', r'\[TXT\]', r'\[SND\]',
-        r'Directory Listing', r'<a href="[^"]+/">',
+    # 2026-11-29 vulhub 实测两档信号制：solr:8.11.0 Admin UI 的 Angular hash 路由
+    # （href="#/~logging"、href="http://lucene.apache.org/solr/"）全部命中旧版宽模式
+    # <a href="[^"]+/"> ⇒ 「路径遍历-目录列表」High FP。目录列表的真实形态需要
+    # **强信号单独成立**（Apache/Nginx 自动索引的标志性结构），或**弱信号 + 域名锚点**
+    # 组合（锚点必须随参数值变化才算动态列表——静态 UI 的锚点是固定路径）。
+    DIRECTORY_LISTING_STRONG_PATTERNS = [
+        r'<title>Index of\s*/', r'Index of /', r'Parent Directory',
+        r'\[DIR\]', r'\[TXT\]', r'\[SND\]', r'Directory Listing for',
+    ]
+    DIRECTORY_LISTING_WEAK_PATTERNS = [
+        r'<a href="[^"]+/">', r'<a href="[^"]*\.(?:txt|zip|tar|gz|log|cfg|conf|xml|json)"',
     ]
 
     def __init__(self):
@@ -202,6 +224,139 @@ class LFIEngine(BaseEngine):
         self._payload_cache[cache_key] = result
         return result
 
+    @staticmethod
+    def _split_tool_matched(matched: str) -> Tuple[str, str]:
+        """把 nuclei 的 matched-at 拆成（小写 path, 首个 query 参数名）。"""
+        try:
+            from urllib.parse import urlsplit, parse_qsl
+            _sp = urlsplit(str(matched or ""))
+            _qs = parse_qsl(_sp.query, keep_blank_values=True)
+        except Exception:  # noqa: BLE001 - 解析失败按「非同一事实」处理
+            return ("", "")
+        _path = (_sp.path or "/").rstrip("/") or "/"
+        return (_path.lower(), str(_qs[0][0]) if _qs else "")
+
+    @staticmethod
+    def _norm_tool_text(text: str) -> str:
+        """归一化（URL 解码 + 统一反斜杠 + 小写），用于文件/特征 token 比对。"""
+        try:
+            from urllib.parse import unquote
+            _t = unquote(str(text or ""))
+        except Exception:  # noqa: BLE001
+            _t = str(text or "")
+        return _t.replace("\\", "/").lower()
+
+    def _tool_match_scope(self, hit: Dict, url: str, param: str, finding: Dict) -> str:
+        """模式C「同一事实」判定：同源 + 同被读文件 + 同内容特征。
+
+        2026-11-22 放宽（审计结论）：generic-*-lfi 三条模板都是**路径型**
+        （matched-at 多为 http://host/etc/passwd 这种遍历结果），原判据
+        「同路径 + 同参数名」在实践中恒假 ⇒ 事实性死接线。改为两种可背书形态：
+
+        · ``same-endpoint``：工具 matched 的 path == 引擎端点 path（同一端点）；
+        · ``cross-vector-same-file``：工具 matched 是路径型（无 query 参数）且
+          路径与引擎端点不同 —— 这时它证明的是「**另一个向量**也读到了同一个
+          文件」，必须显式标注 scope，不得说成同一端点。
+
+        两种形态都必须先过「同被读文件 token」+「同内容特征 token」交叉验证：
+        模板与引擎若读的不是同一个文件（/etc/shadow vs /etc/passwd），
+        互不背书。返回空串表示不是同一事实。
+        """
+        if not hit:
+            return ""
+        _tid = str(hit.get("template_id") or hit.get("template") or "").strip()
+        if _tid not in self.NUCLEI_TEMPLATE_IDS:
+            return ""
+        _matched_raw = str(hit.get("parameter") or hit.get("matched") or "")
+        if not _matched_raw:
+            return ""
+        _t_path, _t_param = self._split_tool_matched(_matched_raw)
+        if not _t_path:
+            return ""
+        # 1) 同被读文件：工具打的那个文件 == 引擎读的那个文件
+        _file_tokens = self._TOOL_BACKING_FILE_TOKENS.get(_tid) or ()
+        if not _file_tokens:
+            return ""
+        _matched_n = self._norm_tool_text(_matched_raw)
+        if not any(_tok in _matched_n for _tok in _file_tokens):
+            return ""
+        _payload_n = self._norm_tool_text(finding.get("payload"))
+        if not any(_tok in _payload_n for _tok in _file_tokens):
+            return ""
+        # 2) 同内容特征：模板 matcher 的强特征必须出现在引擎证据里
+        _feature_tokens = self._TOOL_BACKING_FEATURE_TOKENS.get(_tid) or ()
+        _ev = self._norm_tool_text(finding.get("evidence"))
+        if not _ev or not any(_tok in _ev for _tok in _feature_tokens):
+            return ""
+        # 3) 同源（索引已按 origin 分桶，这里再断言一次，防跨主机误挂）
+        try:
+            from urllib.parse import urlsplit
+            _m = urlsplit(_matched_raw)
+            _e = urlsplit(str(url or ""))
+            if (_m.scheme.lower(), _m.netloc.lower()) != (_e.scheme.lower(), _e.netloc.lower()):
+                return ""
+            _e_path = (_e.path or "/").rstrip("/").lower() or "/"
+        except Exception:  # noqa: BLE001
+            return ""
+        # 4) 端点级 or 跨向量（同文件同特征）
+        if _t_path == _e_path:
+            return "same-endpoint"
+        if not _t_param:
+            return "cross-vector-same-file"
+        return ""
+
+    def _apply_tool_backing_lfi(
+        self,
+        finding: Optional[Dict],
+        url: str,
+        param: str,
+        target: str = "",
+    ) -> Optional[Dict]:
+        """模式C背书：generic-*-lfi 独立命中同一事实 ⇒ 给引擎强证据行补工具出处。
+
+        口径（与 core/tool_judges.py 三态、docs/ENGINE_TOOL_JUDGE_POLICY.md §4.6.2 一致）：
+        · 只背书，不替代：不改 severity / type / confidence，不新增工具独有条目；
+        · 工具没跑过（None）或没命中同一事实 ⇒ 原样返回（绝不闭嘴）；
+        · Base64 编码通道不背书（模板 matcher 要求明文文件特征）；
+        · 零新增网络请求：只读共享命中索引。
+        """
+        if not finding:
+            return finding
+        _ftype = str(finding.get("type") or "")
+        if not _ftype.startswith(self._TOOL_BACKING_TYPE_PREFIX):
+            return finding
+        if not finding.get("file_read"):
+            # 报错泄露 / 目录列表 / 纯长度差异都不是「读到了文件内容」这一事实。
+            return finding
+        if finding.get("base64_encoded") or "Base64" in _ftype:
+            return finding
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(target or url,
+                                  template_any=self.NUCLEI_TEMPLATE_IDS,
+                                  require_slices=self.NUCLEI_REQUIRED_SLICES,
+                                  type_prefix="Nuclei", source="nuclei")
+        except Exception as _tb:  # noqa: BLE001 - 背书失败不得影响引擎结论
+            self.log_debug(f"LFI 工具背书查询失败（忽略）: {_tb}")
+            return finding
+        for _hit in _hits or []:
+            _scope = self._tool_match_scope(_hit, url, param, finding)
+            if not _scope:
+                continue
+            finding["judged_by"] = str(_hit.get("judged_by") or "tool:nuclei")
+            finding["template_id"] = str(_hit.get("template_id") or "generic-linux-lfi")
+            finding["tool_severity"] = str(_hit.get("severity") or "")
+            finding["tool_endorsement_scope"] = _scope
+            _scope_note = ("同一端点同文件内容回显" if _scope == "same-endpoint"
+                           else "另一向量读到同一文件同特征（跨向量）")
+            finding["evidence"] = (
+                str(finding.get("evidence") or "")
+                + f"；工具模板 {finding['template_id']} 独立命中同一事实"
+                  f"（模板档位 {finding['tool_severity']}，{_scope_note}）"
+            )
+            break
+        return finding
+
     async def check(
         self,
         url: str,
@@ -228,6 +383,10 @@ class LFIEngine(BaseEngine):
 
         compliant = kwargs.get('compliant', False)
         is_static = kwargs.get('is_static', False)
+        # 2026-11-16 lossless early-exit: honor the orchestration deadline so the
+        # engine returns already-confirmed findings instead of being killed by
+        # the bundle wait_for (270s sub-timeout was discarding everything).
+        _deadline = kwargs.get('deadline')
 
         if not await self._is_file_param(url, param, parsed_query, session):
             self.log_debug(f"参数 {param} 不像文件参数，跳过 LFI 检测")
@@ -237,11 +396,13 @@ class LFIEngine(BaseEngine):
         if is_static:
             payloads = payloads[:8]
 
-        # 2026-11-09：WAF 阻断按 payload 族跟踪（同族被拦只放弃该族）。
         _waf_tracker = WafBlockTracker(family_bail=_WAF_BLOCK_BAIL)
         _payload_families = [classify_payload_family(_p) for _p, _ in payloads]
 
         for _idx, (payload, desc) in enumerate(payloads):
+            if _deadline is not None and time.monotonic() >= float(_deadline):
+                self.log_debug(f"预算耗尽（{param}），提前收口并返回已确认结果")
+                break
             _fam = _payload_families[_idx]
             if _waf_tracker.exhausted(_fam):
                 continue
@@ -258,14 +419,11 @@ class LFIEngine(BaseEngine):
                 else:
                     attack_status, attack_text = attack_resp.status, await attack_resp.text()
 
-                # 准确率修复：服务器错误/限流/连接失败与 payload 无关，跳过
+                # Accuracy repair: Server errors/limiting/connection failures are irrelevant to the payload, skip
                 if attack_status in (0, 429) or attack_status >= 500:
                     self.log_debug(f"攻击响应不稳定 (状态码 {attack_status})，跳过 payload: {payload[:30]}")
                     continue
 
-                # 2026-10-18：status>0 但正文是**框架控制面哨兵**（egress 护栏降级串等，
-                # 见 base._TRANSPORT_SENTINEL_PREFIXES）——不是服务端输出，不能当文件内容
-                # 特征、也不能进 diff 比对。**只收紧不放宽**。
                 if not is_server_output(attack_status, attack_text):
                     self.log_debug(f"非服务端响应 (status={attack_status})，跳过 payload: {payload[:30]}")
                     continue
@@ -278,7 +436,6 @@ class LFIEngine(BaseEngine):
                     )
                     if bypass_result:
                         return bypass_result
-                    # 2026-11-09：族级 bail —— 同族被拦达阈值只放弃该族；多族被拦才放弃参数。
                     _action = _waf_tracker.note_block(_fam, _payload_families[_idx + 1:])
                     if _action == 'skip_family':
                         self.log_debug(f"WAF 阻断族 {_fam} 已达阈值，仅放弃该族后续 payload")
@@ -304,16 +461,15 @@ class LFIEngine(BaseEngine):
                         break
                     continue
 
-                if self._is_file_included(attack_text, payload):
+                if (self._is_file_included(attack_text, payload)
+                        and find_signature_outside_payload(attack_text, self.FILE_INCLUDE_INDICATORS, payload)):
                     evidence = self._extract_file_evidence(attack_text, payload)
                     verified = self._is_strong_system_evidence(attack_text)
                     _env_base = self._env_config_basename(url)
-                    return {
+                    _hit_finding = {
                         'url': url,
                         'parameter': param,
                         'payload': payload,
-                        # 敏感配置端点（.env 家族）如实命名为「环境变量泄露」，
-                        # 其余路径保持既有 `文件包含-LFI(…)` 措辞（见类常量注释）。
                         'type': (f'环境变量泄露: {_env_base}（敏感文件内容泄露）'
                                  if _env_base else f'文件包含-LFI({desc})'),
                         'severity': 'Critical' if verified else 'High',
@@ -324,6 +480,10 @@ class LFIEngine(BaseEngine):
                         'file_read': True,
                         'lfi_verified': verified,
                     }
+                    return self._apply_tool_backing_lfi(
+                        _hit_finding, url, param,
+                        target=str(kwargs.get("target") or url),
+                    )
 
                 if self._is_error_disclosure(attack_text):
                     return {
@@ -353,9 +513,8 @@ class LFIEngine(BaseEngine):
                         'base64_encoded': True
                     }
 
-                # 准确率修复：目录列表特征必须是"注入后新出现"的，
-                # 正常响应中已存在（如首页自带 <pre>/链接列表）则不算
-                if self._has_directory_listing(attack_text) and not self._has_directory_listing(normal_text):
+                # Accuracy repair: The directory list features must be "newly appeared" after injection,
+                if self._has_directory_listing(attack_text, payload) and not self._has_directory_listing(normal_text):
                     return {
                         'url': url,
                         'parameter': param,
@@ -374,10 +533,7 @@ class LFIEngine(BaseEngine):
                     (attack_status, self.strip_payload_reflection(attack_text, payload), {}),
                     threshold=0.3
                 )
-                # 2026-11-09（恒真放大器）：原「响应变长 >1.2x 即报 文件包含-疑似
-                # Medium」是纯长度判据 —— 普通回显页/CSP nonce/CSRF token 让响应稍长
-                # 即命中（实测 47.5%），与是否读到文件无关。7 个 fixture 正例无一走此
-                # 分支（全走文件内容/报错/目录列表实锤）。降级为诊断日志，不产疑似 finding。
+                # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
                 if has_diff and len(attack_text) > len(normal_text) * 1.2:
                     self.log_debug(
                         f"LFI 参数 {param} 响应长度变化 {diff_ratio:.1%}（纯长度，"
@@ -420,10 +576,6 @@ class LFIEngine(BaseEngine):
         return True
 
     def _is_file_included(self, text: str, payload: str = "") -> bool:
-        # 2026-11-09（恒真放大器）：RFI payload 自带 127.0.0.1/localhost/::1 等
-        # 指标同义词，目标只要把 URL 回显就命中 ⇒ High 恒真。先用完整 payload
-        # 变形剥掉反射区间再判文件内容特征；apache_access_log 等正例的
-        # '127.0.0.1 - - [...]' 日志正文不含完整 payload 形态 ⇒ 指标仍命中（TP 保住）。
         _clean = self.strip_payload_reflection(text, payload) if payload else text
         for indicator in self.FILE_INCLUDE_INDICATORS:
             if indicator in _clean:
@@ -466,13 +618,33 @@ class LFIEngine(BaseEngine):
                     return True
         return False
 
-    def _has_directory_listing(self, text: str) -> bool:
-        for pattern in self.DIRECTORY_LISTING_PATTERNS:
-            if re.search(pattern, text, re.I):
+    def _has_directory_listing(self, text: str, payload: str = "") -> bool:
+        """两档信号制（2026-11-29）：强信号单独成立；弱信号需 payload 锚点组合。
+
+        payload 锚点语义：自动索引页会把当前目录名（即注入的路径 payload 片段）
+        写进 <h1>Index of /xxx</h1> 或标题——锚点随 payload 变化才证明这是
+        跟随注入值的动态列表；静态 SPA 的固定导航锚点（#/login 等）不满足。
+        """
+        low = (text or "")
+        for pattern in self.DIRECTORY_LISTING_STRONG_PATTERNS:
+            if re.search(pattern, low, re.I):
                 return True
+        if payload:
+            frag = payload.rstrip("/").split("/")[-1]
+            if frag and len(frag) >= 3:
+                anchor_rx = (
+                    r'(?:<title>[^<]*|<h1[^>]*>[^<]*)'
+                    + re.escape(frag)
+                )
+                if re.search(anchor_rx, low, re.I):
+                    for pattern in self.DIRECTORY_LISTING_WEAK_PATTERNS:
+                        if re.search(pattern, low, re.I):
+                            return True
         return False
 
     def _extract_file_evidence(self, text: str, payload: str) -> str:
+        # 2026-11-12 (phpinfo family amplifier): Evidence must not reference the indicator lines in the payload reflection string.
+        text = self.strip_payload_reflection(text, payload) if payload else text
         for indicator in self.FILE_INCLUDE_INDICATORS:
             if indicator in text:
                 lines = text.split('\n')

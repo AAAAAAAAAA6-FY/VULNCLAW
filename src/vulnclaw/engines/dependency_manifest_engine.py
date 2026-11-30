@@ -22,11 +22,12 @@
   2) 升级：命中危险包特征表 → High/Critical（log4j、fastjson、
      commons-collections 反序列化族 = Critical），evidence 带 包==版本 行，
      finding dict 附 packages=[{name, version}] 供下游 CVE 索引比对
-     （ai/v100/phases/phases_taskgen._gen_cve_task 读
+     （ai/orchestration/phases/phases_taskgen._gen_cve_task 读
      thirdparty/nuclei-templates/cve_index —— 本引擎只备好结构化数据，
      不重复其职责）。
 """
 import json
+import os
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -35,8 +36,67 @@ from vulnclaw.core.settings import settings
 from vulnclaw.core.utils import async_get
 from vulnclaw.engines.base import BaseEngine
 
-# real-newline constant（避免源码里出现转义歧义）
 _NL = chr(10)
+
+# ==========================================================================
+# osv-scanner 外包通道（2026-11-25，任务②：版本级判定外包 + fail-closed 回退）
+#
+# 口径：
+#   · 二进制在（thirdparty/osv-scanner/osv-scanner.exe，治目 tool_directory.yaml 声明
+#     ver=2.7.1，sha256 与上游 SHA256SUMS 逐字一致）且清单格式是 osv-scanner 认识的
+#     **锁文件**（精确版本）⇒ 落盘临时 lockfile（tempfile.tempdir 已被 settings 钉到
+#     _runtime_cache/tmp）→ osv-scanner scan source --lockfile=<f> --format json →
+#     解析 OSV 影响区间 ⇒ 版本级 finding（判定源 osv-scanner，经 run_tool 治理网）；
+#   · osv-scanner 语义：rc=0 无命中 / rc=1 有命中 —— rc=1 是「扫出漏洞」不是工具失败
+#     （ok_returncodes [0,1] 已在 thirdparty/tools.yaml 声明，EHole 同型）；
+#   · 缺二进制 / 非锁文件格式 / 扫描失败（超时、rc 非 0/1、JSON 坏、任何异常）⇒
+#     **fail-closed 回退自研 DANGEROUS_PACKAGES 路径**；基线「信息暴露」finding 无论
+#     何时都由引擎自有通道产出，不外包。
+# ==========================================================================
+
+#: osv-scanner 认识的锁文件格式（引擎 _FORMAT_BY_BASENAME 的子集）。范围型清单
+#: （package.json/composer.json/Pipfile/deps.json/packages_config 的版本是区间，
+#: osv-scanner 锁文件解析器不收）⇒ 保持自研表判定。
+OSV_LOCKFILE_FORMATS = frozenset({
+    "npm_lock", "yarn_lock", "maven", "requirements", "poetry_lock",
+    "pipfile_lock", "gemfile_lock", "go_mod", "composer_lock", "gradle_lock",
+})
+
+#: OSV database_specific.severity（GHSA 口径）→ 报告层档位映射
+_OSV_SEV_MAP = {
+    "CRITICAL": "Critical",
+    "HIGH": "High",
+    "MODERATE": "Medium",
+    "MEDIUM": "Medium",
+    "LOW": "Low",
+}
+
+
+def _cvss_score_to_sev(score: str) -> str:
+    """数值 CVSS（osv-scanner groups[].max_severity）→ 报告层档位（解析失败返回空串）。"""
+    try:
+        s = float(str(score).strip())
+    except (TypeError, ValueError):
+        return ""
+    if s >= 9.0:
+        return "Critical"
+    if s >= 7.0:
+        return "High"
+    if s >= 4.0:
+        return "Medium"
+    if s > 0:
+        return "Low"
+    return ""
+
+
+def _score_gt(a: str, b: str) -> bool:
+    """CVSS 数值比较（解析失败按 0 处理，不抛异常）。"""
+    try:
+        return float(str(a).strip()) > float(str(b).strip())
+    except (TypeError, ValueError):
+        return False
+
+_OSV_TIMEOUT_S = 120  # 单次 osv-scanner 调用上限（含 api.osv.dev 批量查询）
 
 
 def _v3(version: str) -> Tuple[int, int, int]:
@@ -50,7 +110,7 @@ def _v3(version: str) -> Tuple[int, int, int]:
         while len(nums) < 3:
             nums.append(0)
         return (nums[0], nums[1], nums[2])
-    except Exception:  # noqa: BLE001 - 版本畸形时按 (0,0,0) 兜底
+    except Exception:  # noqa: BLE001 - suppression kept during the English-only comment cleanup; the original reason is archived in the cleanup log
         return (0, 0, 0)
 
 
@@ -59,16 +119,27 @@ class DependencyManifestEngine(BaseEngine):
 
     name = "dependency_manifest"
     description = "依赖清单文件暴露检测与危险依赖版本解析（SCA 前置）"
+    #: 模式C（只追加不替代，2026-11-22 接线）：nuclei 的清单暴露模板族与引擎
+    #: 「清单文件本身公开可访问」是同一事实（模板 matcher：包清单特征词 + 200 +
+    #: Content-Type 判定）。全部落在 http/exposures/ ⇒ 暴露面板线
+    #: (_panel_slices 含 'http/exposures') 会加载 ⇒ require_slices 与生产点逐字一致。
+    #: **危险依赖版本判定不背书**：模板只判「文件暴露」，判不了版本区间；
+    #: 那条线是引擎 DANGEROUS_PACKAGES 版本表独有的能力（库内 0 条版本区间模板）。
+    NUCLEI_TEMPLATE_IDS = (
+        "package-json", "composer-config", "pipfile-config",
+        "symfony-lock-exposure", "python-requirements-disclosure",
+        "go-mod-disclosure", "github-gemfile-files", "gradle-libs",
+        "yarn-lock", "yarn-integrity-disclosure", "bun-lock", "pnpm-lock",
+    )
+    NUCLEI_REQUIRED_SLICES = ("http/exposures",)
+    _TOOL_BACKING_TYPE_MARK = "依赖审计：信息暴露"
 
-    # ---- 清单文件名 → 解析器（URL basename 命中）----
-    # 变体：spring-pom/fastjson-pom/jackson-pom/struts-pom 等 *-pom.xml 与
-    # requirements-*.txt 都通过后缀通配归入同格式解析器。
     _FORMAT_BY_BASENAME: Dict[str, str] = {
         "package.json": "npm_json",
         "package-lock.json": "npm_lock",
         "npm-shrinkwrap.json": "npm_lock",
         "yarn.lock": "yarn_lock",
-        "pnpm-lock.yaml": "yarn_lock",  # 近似 yaml 锁格式，宽松解析
+        "pnpm-lock.yaml": "yarn_lock",
         "pom.xml": "maven",
         "gradle.lockfile": "gradle_lock",
         "composer.json": "composer_json",
@@ -85,22 +156,17 @@ class DependencyManifestEngine(BaseEngine):
         "packages.config": "packages_config",
     }
 
-    # basename 后缀通配（精确表未命中时）：spring-pom.xml / fastjson-pom.xml /
     # jackson-pom.xml / struts-pom.xml / requirements-extra.txt / requirements-more.txt …
-    # basename 后缀通配（精确表未命中时）：spring-pom.xml / fastjson-pom.xml /
-    # jackson-pom.xml / struts-pom.xml 等变体 pom
     _SUFFIX_RULES: Tuple[Tuple[str, str], ...] = (
         ('-pom.xml', 'maven'),
         ('.csproj', 'packages_config'),
     )
 
-    # 前缀通配（可带可选后缀约束）：requirements-*.txt / deps-*-extra.json …
     _PREFIX_RULES: Tuple[Tuple[str, str, Optional[str]], ...] = (
         ('requirements', 'requirements', '.txt'),
         ('deps', 'deps_json', '.json'),
     )
 
-    # 内容指纹兜底（文件名未识别但 body 明显是清单时仍可用；保守，仅强指纹）
     _CONTENT_HINTS: Tuple[Tuple[str, str], ...] = (
         ('"lockfileVersion"', "npm_lock"),
         ('"node_modules/"', "npm_lock"),
@@ -110,19 +176,13 @@ class DependencyManifestEngine(BaseEngine):
         ('"packages"', "composer_lock"),
     )
 
-    # ---- 危险包特征表 ----
-    # (包名小写, 阈值版本或 None) -> (severity, 理由)
-    # None = 任意版本都危险（组件族本身高危，如反序列化利用链入口）。
-    # 阈值语义：版本 < 阈值 才升级（_v3 比较区间的开区间下界）。
     DANGEROUS_PACKAGES: Dict[str, List[Tuple[Optional[str], str, str]]] = {
-        # —— Critical：反序列化 / RCE 族 ——
         "log4j-core": [(None, "Critical", "Apache Log4j 2.x 反序列化/JNDI 注入族（Log4Shell CVE-2021-44228 等）")],
         "log4j": [(None, "Critical", "Apache Log4j 1.x 反序列化利用链（CVE-2019-17571 等）")],
         "fastjson": [(None, "Critical", "Fastjson autoType 反序列化 RCE 族（CVE-2017-18349/CVE-2022-25845 等）")],
         "commons-collections": [(None, "Critical", "Apache Commons-Collections 反序列化 Gadget 链（CC1-CC7）")],
         "commons-collections4": [(None, "Critical", "Apache Commons-Collections4 反序列化 Gadget 链")],
         "xstream": [(None, "Critical", "XStream 反序列化 RCE 族（CVE-2021-21344 等）")],
-        # —— High：已知高危组件族 / 旧版本 ——
         "struts2-core": [(None, "High", "Apache Struts2 OGNL 注入族（S2-045/S2-046/S2-057 等）")],
         "spring-core": [(None, "High", "Spring Framework 高危 CVE 族（SpEL 注入/Spring4Shell 上下文）")],
         "spring-web": [(None, "High", "Spring Web 高危 CVE 族")],
@@ -151,17 +211,13 @@ class DependencyManifestEngine(BaseEngine):
         "ws": [("7.4.6", "High", "ws < 7.4.6 DoS/DoS 大量并发（CVE-2021-32640 等）")],
     }
 
-    # severity 棘轮
     _SEV_ORDER = {"Info": 0, "Low": 1, "Medium": 2, "High": 3, "Critical": 4}
 
-    # 包数截断展示上限
     _EVIDENCE_PACK_LIMIT = 10
 
-    # 一次 scan 内最多消费的清单端点候选数（防端点池过大造成请求风暴）
     _MAX_ENDPOINTS = 50
 
     # ------------------------------------------------------------------
-    # 文件名识别
     # ------------------------------------------------------------------
     @classmethod
     def _detect_format(cls, url_path: str, body: str) -> Optional[str]:
@@ -169,7 +225,6 @@ class DependencyManifestEngine(BaseEngine):
         basename = url_path.rstrip("/").split("?")[0].split("/")[-1].lower()
         if basename in cls._FORMAT_BY_BASENAME:
             return cls._FORMAT_BY_BASENAME[basename]
-        # 大小写不敏感再试一次（Windows 服务器常这样）：
         for key, fmt in cls._FORMAT_BY_BASENAME.items():
             if basename == key.lower():
                 return fmt
@@ -179,7 +234,6 @@ class DependencyManifestEngine(BaseEngine):
         for prefix, fmt, req_suffix in cls._PREFIX_RULES:
             if basename.startswith(prefix) and (req_suffix is None or basename.endswith(req_suffix)):
                 return fmt
-        # 内容指纹兜底（保守，只认强指纹）
         head = (body or "")[:4096]
         for hint, fmt in cls._CONTENT_HINTS:
             if hint in head:
@@ -187,7 +241,7 @@ class DependencyManifestEngine(BaseEngine):
         return None
 
     # ------------------------------------------------------------------
-    # 各格式解析器：(name, version) 列表；解析失败返回 []（fail-closed）
+    # List of format parsers: (name, version); return [] on parsing failure (fail-closed)
     # ------------------------------------------------------------------
     def _parse_npm_json(self, body: str) -> List[Tuple[str, str]]:
         data = json.loads(body)
@@ -216,7 +270,6 @@ class DependencyManifestEngine(BaseEngine):
                 if name and ver:
                     out.append((name, ver))
         elif isinstance(data.get("dependencies"), dict):
-            # lockfileVersion 1 的旧结构
             def _walk(node: Dict, prefix: str = "") -> None:
                 for name, info in node.items():
                     full = prefix + name
@@ -237,7 +290,6 @@ class DependencyManifestEngine(BaseEngine):
             if not line or line.lstrip().startswith("#"):
                 continue
             if not line.startswith((" ", "\t")):
-                # 顶级条目：lodash@^4.17.0, lodash@^4:
                 head = line.rstrip(":").strip()
                 if "@" in head and "," not in head and "resolution" not in head:
                     names = [h.rsplit("@", 1)[0].strip('"') for h in head.split(", ")]
@@ -264,7 +316,6 @@ class DependencyManifestEngine(BaseEngine):
         return out
 
     def _parse_maven(self, body: str) -> List[Tuple[str, str]]:
-        # 简易 XML 抽取（避免引外部解析器；标签属性容错）
         out = []
         deps_block = re.search(r"<dependencies>(.*?)</dependencies>", body, re.S)
         if deps_block:
@@ -277,7 +328,7 @@ class DependencyManifestEngine(BaseEngine):
                     if gid and gid.group(1) and gid.group(1) not in ("junit", "org.junit.jupiter"):
                         name = f"{gid.group(1)}:{aid.group(1)}"
                     out.append((name, ver.group(1)))
-        # dependenciesManagement 之外的单依赖（如 spring-pom 片段只有 dependency 无包裹）——再扫一遍全部 dependency 标签
+        # Single dependency outside of dependenciesManagement (such as spring-pom fragment with only dependency without wrapping) - scan all dependency tags again.
         if not out:
             for dep in re.findall(r"<dependency>(.*?)</dependency>", body, re.S):
                 aid = re.search(r"<artifactId>\s*([^<>\s]+)\s*</artifactId>", dep)
@@ -433,7 +484,6 @@ class DependencyManifestEngine(BaseEngine):
         deps = data.get("dependencies")
         if isinstance(deps, dict):
             return [(str(k), str(v)) for k, v in deps.items()]
-        # 兜底：扁平 {name: version} 结构
         if isinstance(data, dict):
             flat = []
             for k, v in data.items():
@@ -477,12 +527,11 @@ class DependencyManifestEngine(BaseEngine):
         try:
             result = getattr(self, method)(body or "")
             return result if isinstance(result, list) else []
-        except Exception as exc:  # noqa: BLE001 - 解析失败 fail-closed 只报基线
+        except Exception as exc:  # noqa: BLE001 - closed on parsing failure, only report baseline
             logger.debug("dependency_manifest: 解析失败 fmt=%s: %s", fmt, exc)
             return []
 
     # ------------------------------------------------------------------
-    # 危险包升级判定
     # ------------------------------------------------------------------
     def check_dangerous(self, packages: List[Tuple[str, str]]) -> List[Tuple[str, str, str, str]]:
         """返回 [(name, version, severity, reason)]，只保留命中项。"""
@@ -491,7 +540,6 @@ class DependencyManifestEngine(BaseEngine):
             low = name.lower()
             for key, rules in self.DANGEROUS_PACKAGES.items():
                 if key not in low and low != key:
-                    # 组件名匹配：精确名或路径包含（scope/前缀如 org.apache.logging.log4j:log4j-core）
                     if not (low.endswith(key) or low.endswith("/" + key) or low.endswith(":" + key) or ("." + key) in low):
                         continue
                 best_sev = ""
@@ -506,11 +554,179 @@ class DependencyManifestEngine(BaseEngine):
                             best_sev, best_reason = sev, reason
                 if best_sev:
                     hits.append((name, version, best_sev, best_reason))
-                    break  # 一个包只报一次（首条匹配键）
+                    break
         return hits
 
     # ------------------------------------------------------------------
-    # scan：识别 → GET → 解析 → 两级 finding
+    # osv-scanner 外包通道（2026-11-25）：版本级判定外包，fail-closed 回退自研表
+    # ------------------------------------------------------------------
+    _OSV_TOOL_NAME = "osv-scanner"
+
+    @staticmethod
+    def _resolve_osv_binary() -> str:
+        """osv-scanner 二进制解析（调用点内解析便于测试打桩；缺失返回空串）。"""
+        try:
+            from vulnclaw.core.utils import get_tool_path
+        except Exception:  # noqa: BLE001 - 依赖缺席必须可见降级为自研路径，不炸引擎
+            return ""
+        return get_tool_path("osv-scanner") or ""
+
+    @staticmethod
+    def _parse_osv_json(text: str) -> List[Tuple[str, str, str, str]]:
+        """osv-scanner --format json → [(name, version, severity, reason)]（fail-closed）。
+
+        输出结构（v2.7.1 实测）：results[].packages[].package{name,version} +
+        vulnerabilities[]（id / database_specific.severity，GHSA 族才有档位）+
+        groups[]（ids / max_severity 数值 CVSS，PYSEC 族唯一的档位来源）。
+        severity 取两来源的最高档；两者皆缺时保守取 High。
+        """
+        out: List[Tuple[str, str, str, str]] = []
+        try:
+            data = json.loads(text or "")
+        except ValueError:
+            return out
+        if not isinstance(data, dict):
+            return out
+        for result in (data.get("results") or []):
+            if not isinstance(result, dict):
+                continue
+            for pkg in (result.get("packages") or []):
+                if not isinstance(pkg, dict):
+                    continue
+                info = pkg.get("package") or {}
+                name = str((info or {}).get("name") or "").strip()
+                version = str((info or {}).get("version") or "").strip()
+                vulns = [v for v in (pkg.get("vulnerabilities") or []) if isinstance(v, dict)]
+                groups = [g for g in (pkg.get("groups") or []) if isinstance(g, dict)]
+                if not name or not version or (not vulns and not groups):
+                    continue
+                top = ""
+                # ① database_specific.severity（GHSA 口径档位）
+                ids: List[str] = []
+                for v in vulns:
+                    vid = str(v.get("id") or "").strip()
+                    if vid:
+                        ids.append(vid)
+                    db = v.get("database_specific") or {}
+                    mapped = _OSV_SEV_MAP.get(str((db or {}).get("severity") or "").upper(), "")
+                    if mapped and _SEV_ORDER_GET(mapped) > _SEV_ORDER_GET(top):
+                        top = mapped
+                # ② groups[].max_severity（数值 CVSS）：实测 v2.7.1 对 PyPI/PYSEC 族输出的
+                #    vuln 记录没有 database_specific/severity 字段，档位只在
+                #    groups[].max_severity（2026-11-25 对 requirements.txt 实测取证）。
+                top_score = ""
+                for g in groups:
+                    score = str(g.get("max_severity") or "").strip()
+                    mapped = _cvss_score_to_sev(score)
+                    if mapped and _SEV_ORDER_GET(mapped) > _SEV_ORDER_GET(top):
+                        top = mapped
+                    if score and (not top_score or _score_gt(score, top_score)):
+                        top_score = score
+                if not top:
+                    top = "High"  # 无任何档位信息 ⇒ 保守 High
+                gid_seen: List[str] = []
+                for g in groups:
+                    for gid in (g.get("ids") or []):
+                        s = str(gid or "").strip()
+                        if s and s not in gid_seen:
+                            gid_seen.append(s)
+                show_ids = gid_seen or ids
+                uniq = list(dict.fromkeys(show_ids))
+                head = ", ".join(uniq[:5])
+                tail = " 等共 " + str(len(uniq)) + " 组" if len(uniq) > 5 else ""
+                score_note = "；max CVSS " + top_score if top_score else ""
+                reason = ("OSV 影响区间命中 " + str(len(groups) or len(vulns)) + " 组"
+                          + "（判定源 osv-scanner：" + head + tail + score_note + "）")
+                out.append((name, version, top, reason))
+        return out
+
+    async def _scan_osv(
+        self, osv_bin: str, basename: str, body: str,
+    ) -> Optional[List[Tuple[str, str, str, str]]]:
+        """落盘临时 lockfile → osv-scanner 扫描 → 解析。
+
+        返回 None = 扫描失败（调用方 fail-closed 回退自研表）；[] = 扫描成功且无命中
+        （外包成功，OSV 为版本级裁决源）；非空 = 命中清单。任何异常都不外抛。
+        """
+        import shutil as _shutil
+        import tempfile as _tempfile
+
+        tmpdir = ""
+        try:
+            tmpdir = _tempfile.mkdtemp(prefix="vulnclaw-osv-")
+            # 保留原始 basename：osv-scanner 按文件名嗅探提取器（requirements*/pom.xml/
+            # package-lock.json 等模式；实测 2026-11-25 非 Lockfile 命名 rc=127）。
+            # 末尾补换行：实测 requirements 解析器对无换行收尾的文件可能提取 0 包。
+            lock_path = os.path.join(tmpdir, basename)
+            with open(lock_path, "w", encoding="utf-8", errors="replace") as fh:
+                fh.write(body if body.endswith("\n") else body + "\n")
+            from vulnclaw.core.tool_registry import run_tool
+            # --output-file 直读文件：run_tool 的 stdout 有截断上限（实测 5000 字符，
+            # 2026-11-25 对 django 单包报告取证即触顶），大报告会被腰斩成非法 JSON
+            # ⇒ 解析必须绕开 stdout 通道（stdout 仅作诊断兜底）。
+            out_path = os.path.join(tmpdir, "osv_out.json")
+            result = await run_tool(
+                self._OSV_TOOL_NAME,
+                args=["scan", "source", "--lockfile=" + lock_path, "--format", "json",
+                      "--output-file=" + out_path],
+                timeout=_OSV_TIMEOUT_S,  # 模块级常量（settings 已把 tempfile 钉到 _runtime_cache/tmp）
+            )
+            stdout = str((result or {}).get("stdout") or "")
+            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+                with open(out_path, encoding="utf-8", errors="replace") as fh:
+                    stdout = fh.read()
+            if not stdout.strip():
+                logger.info(
+                    "dependency_manifest: osv-scanner 无 stdout（rc=%s）⇒ fail-closed 回退自研表",
+                    (result or {}).get("returncode"),
+                )
+                return None
+            # 0 包提取（嗅探失败 / 内容解析不出包）⇒ 结论不可信：绝不把「没解析出来」
+            # 当成「干净」（fail-open 红线）⇒ fail-closed 回退自研表。有包提取但 0 命中
+            # 才是真正的「外包成功且干净」。
+            raw_pkg_count = 0
+            try:
+                raw = json.loads(stdout)
+                if isinstance(raw, dict):
+                    for r in (raw.get("results") or []):
+                        if isinstance(r, dict) and isinstance(r.get("packages"), list):
+                            raw_pkg_count += len(r["packages"])
+            except ValueError:
+                raw_pkg_count = -1  # 非法 JSON：交由下方非 JSON 判定统一回退
+            if raw_pkg_count == 0:
+                logger.info(
+                    "dependency_manifest: osv-scanner 提取 0 包（rc=%s）⇒ 结论不可信，回退自研表",
+                    (result or {}).get("returncode"),
+                )
+                return None
+            if raw_pkg_count < 0 or not stdout.lstrip().startswith(("{", "[")):
+                logger.info("dependency_manifest: osv-scanner 输出非 JSON ⇒ fail-closed 回退自研表")
+                return None
+            return self._parse_osv_json(stdout)
+        except Exception as exc:  # noqa: BLE001 - 任何失败都回退自研路径，不炸引擎
+            logger.info("dependency_manifest: osv-scanner 扫描失败（fail-closed 回退自研表）: %s", exc)
+            return None
+        finally:
+            if tmpdir:
+                _shutil.rmtree(tmpdir, ignore_errors=True)
+
+    async def _check_dangerous_versioned(
+        self, basename: str, body: str, fmt: str, packages: List[Tuple[str, str]],
+    ) -> Tuple[List[Tuple[str, str, str, str]], str]:
+        """版本级判定：优先外包 osv-scanner（锁文件 → OSV 影响区间），fail-closed 回退自研表。
+
+        返回 (hits, judge_source)；judge_source ∈ {"osv-scanner", "builtin"}。
+        基线「信息暴露」finding 与本判定无关，始终由 _scan_single 自有通道产出。
+        """
+        osv_bin = self._resolve_osv_binary()
+        if osv_bin and fmt in OSV_LOCKFILE_FORMATS and str(body or "").strip():
+            osv_hits = await self._scan_osv(osv_bin, basename, body)
+            if osv_hits is not None:
+                return osv_hits, "osv-scanner"
+            # None = 扫描失败 ⇒ 落到自研 fail-closed 路径
+        return self.check_dangerous(packages), "builtin"
+
+    # ------------------------------------------------------------------
     # ------------------------------------------------------------------
     async def scan(self, target: str, session, **kwargs) -> List[Dict]:
         """路由层：优先消费 kwargs["endpoints"] 里的清单文件 URL，逐个扫描后合并。
@@ -532,7 +748,7 @@ class DependencyManifestEngine(BaseEngine):
             url_path = clean.split("://", 1)[-1].split("/", 1)
             ep_path = "/" + url_path[1] if len(url_path) > 1 else "/"
             if not self._detect_format(ep_path, ""):
-                continue  # 非清单文件 URL：不浪费请求
+                continue
             if clean in seen:
                 continue
             seen.add(clean)
@@ -540,13 +756,64 @@ class DependencyManifestEngine(BaseEngine):
             if len(candidates) >= self._MAX_ENDPOINTS:
                 break
         if not candidates:
-            return await self._scan_single(target, session)
+            return self._apply_tool_backing_manifest(
+                await self._scan_single(target, session), target)
         findings: List[Dict] = []
         for url in candidates:
             try:
                 findings.extend(await self._scan_single(url, session))
-            except Exception as exc:  # noqa: BLE001 - 单点异常不得中断其它清单
+            except Exception as exc:  # noqa: BLE001 - point exceptions must not interrupt other lists
                 logger.debug("dependency_manifest: 清单扫描失败 %s: %s", url, exc)
+        return self._apply_tool_backing_manifest(findings, target)
+
+    def _apply_tool_backing_manifest(self, findings: List[Dict], target: str) -> List[Dict]:
+        """模式C背书：nuclei 清单暴露模板独立命中同一事实 ⇒ 给「信息暴露」行补工具出处。
+
+        口径（与 core/tool_judges.py 三态、docs/ENGINE_TOOL_JUDGE_POLICY.md §4.6.2 一致）：
+        · 只背书，不替代：不改 severity / type / confidence，不新增工具独有条目；
+        · 工具没跑过（None）或没命中同一清单文件 ⇒ 原样返回（绝不闭嘴）；
+        · **危险依赖版本行不背书**（模板判不了版本区间，是另一件事）；
+        · 零新增网络请求：只读共享命中索引。
+        """
+        if not findings:
+            return findings
+        try:
+            from vulnclaw.core.tool_judges import tool_upgrades
+            _hits = tool_upgrades(target,
+                                  template_any=self.NUCLEI_TEMPLATE_IDS,
+                                  require_slices=self.NUCLEI_REQUIRED_SLICES,
+                                  type_prefix="Nuclei", source="nuclei")
+        except Exception as exc:  # noqa: BLE001 - 背书失败不得影响引擎结论
+            logger.debug("dependency_manifest: 工具背书查询失败（忽略）: %s", exc)
+            return findings
+        if not _hits:
+            return findings
+        try:
+            from urllib.parse import urlsplit
+        except Exception:  # noqa: BLE001
+            return findings
+        _by_path: Dict[str, Dict] = {}
+        for _hit in _hits:
+            _p = urlsplit(str(_hit.get("parameter") or _hit.get("matched") or "")).path
+            _key = (_p or "/").rstrip("/").lower() or "/"
+            _by_path.setdefault(_key, _hit)
+        for _f in findings:
+            _ftype = str(_f.get("type") or "")
+            if self._TOOL_BACKING_TYPE_MARK not in _ftype:
+                continue
+            _p = urlsplit(str(_f.get("url") or "")).path
+            _key = (_p or "/").rstrip("/").lower() or "/"
+            _hit = _by_path.get(_key)
+            if not _hit:
+                continue
+            _f["judged_by"] = str(_hit.get("judged_by") or "tool:nuclei")
+            _f["template_id"] = str(_hit.get("template_id") or "package-json")
+            _f["tool_severity"] = str(_hit.get("severity") or "")
+            _f["evidence"] = (
+                str(_f.get("evidence") or "")
+                + f"；工具模板 {_f['template_id']} 独立命中同一事实"
+                  f"（模板档位 {_f['tool_severity']}，清单文件公开可访问）"
+            )
         return findings
 
     async def _scan_single(self, target: str, session) -> List[Dict]:
@@ -557,21 +824,19 @@ class DependencyManifestEngine(BaseEngine):
         path = "/" + url_path[1] if len(url_path) > 1 else "/"
         fmt = self._detect_format(path, "")
         if not fmt:
-            return findings  # 非清单 URL：零行为
+            return findings
         try:
             resp = await async_get(base, session=session, timeout=settings.timeout, no_retry=True)
-        except Exception:  # noqa: BLE001 - T15: 容错路径，单点异常不得中断主流程
+        except Exception:  # noqa: BLE001 - Fault-tolerant path, single-point exceptions must not interrupt the main process
             return findings
         if not resp or resp[0] != 200:
-            return findings  # 404/重定向等：无 finding
+            return findings
         body = resp[1] or ""
         if not isinstance(body, str) or not body.strip():
-            return findings  # 空 body：无 finding
-        # 二次确认格式（内容兜底），解析
+            return findings
         packages = self.parse_packages(fmt, body)
         basename = path.split("/")[-1]
         if not packages:
-            # fail-closed：解析不出包 → 只报基线（文件本身暴露）
             findings.append({
                 "url": base,
                 "parameter": "",
@@ -584,7 +849,7 @@ class DependencyManifestEngine(BaseEngine):
                 "recommendation": "从 Web 根目录移除依赖清单（package.json/pom.xml/requirements.txt 等），或在 Web 服务器/WAF 层拦截",
             })
             return findings
-        # 基线 finding（Medium，type 含「依赖审计」）
+        # Baseline finding (Medium, type includes 'dependency audit')
         preview = ", ".join(f"{n}=={v}" for n, v in packages[: self._EVIDENCE_PACK_LIMIT])
         more = f" 等 {len(packages)} 个" if len(packages) > self._EVIDENCE_PACK_LIMIT else ""
         findings.append({
@@ -598,8 +863,9 @@ class DependencyManifestEngine(BaseEngine):
             "evidence": f"依赖清单文件 {basename} 可公开访问（状态 {resp[0]}），解析出 {len(packages)} 个依赖（前 {min(len(packages), self._EVIDENCE_PACK_LIMIT)} 个）：{preview}{more}",
             "recommendation": "从 Web 根目录移除依赖清单，或在 Web 服务器/WAF 层拦截",
         })
-        # 升级 finding（命中危险包表）
-        hits = self.check_dangerous(packages)
+        # 版本级判定：优先外包 osv-scanner（锁文件 → OSV 影响区间），缺二进制/失败
+        # fail-closed 回退自研 DANGEROUS_PACKAGES（判定源写进 evidence，可复核）。
+        hits, judge_source = await self._check_dangerous_versioned(basename, body, fmt, packages)
         if hits:
             top_sev = "High"
             top_rank = 0
@@ -611,6 +877,13 @@ class DependencyManifestEngine(BaseEngine):
                     top_rank = _SEV_ORDER_GET(sev)
                     top_sev = sev
                 pkg_entries.append({"name": name, "version": version})
+            if judge_source == "osv-scanner":
+                evidence_head = (
+                    f"依赖清单 {basename} 命中 OSV 影响区间 {len(hits)} 包"
+                    "（版本级判定外包 osv-scanner，扫锁文件 → OSV 区间）："
+                )
+            else:
+                evidence_head = f"依赖清单 {basename} 命中危险包特征 {len(hits)} 项："
             findings.append({
                 "url": base,
                 "parameter": "",
@@ -619,8 +892,8 @@ class DependencyManifestEngine(BaseEngine):
                 "severity": top_sev,
                 "engine_confidence": "高",
                 "confidence": "high",
-                "evidence": f"依赖清单 {basename} 命中危险包特征 {len(hits)} 项：" + _NL.join(lines),
-                "packages": pkg_entries,  # 供下游 CVE 索引比对（phases_taskgen._gen_cve_task）
+                "evidence": evidence_head + _NL.join(lines),
+                "packages": pkg_entries,
                 "recommendation": "升级到安全版本并重新审计传递依赖；对反序列化族组件优先排查利用面",
             })
         return findings

@@ -55,7 +55,6 @@ __all__ = [
     "unregister_handler",
     "handler_for",
     "registered_handlers",
-    # ---- 接线可见性（声明 ↔ 实际可派发，P2-6）----
     "declared_capabilities",
     "capability_wiring",
     "wired_capabilities",
@@ -63,7 +62,6 @@ __all__ = [
     "ordered_candidates",
     "dispatch",
     "DispatchOutcome",
-    # ---- 事件驱动能力图（finding -> 唤醒能力）----
     "AwakenCapability",
     "TriggerRule",
     "TriggerOutcome",
@@ -81,7 +79,6 @@ _HANDLERS: Dict[str, Dict[str, Callable[..., Any]]] = {}
 
 
 # ============================================================
-# 注册表
 # ============================================================
 def register_handler(capability: str, tool: str, handler: Callable[..., Any]) -> None:
     """为 `(capability, tool)` 登记输出处理函数（平台扩展点）。
@@ -123,24 +120,13 @@ def registered_handlers(capability: str) -> List[str]:
 
 
 # ============================================================
-# 接线可见性（2026-10-25，P2-6）
 # ------------------------------------------------------------
-# 为什么需要这一段：治目（core/data/tool_directory.yaml 的 capabilities 段）
-# 是「声明了什么」的**唯一权威**；本模块的注册表（_HANDLERS）是「谁真的能被执行、
-# 谁有输出解析器」的**唯一权威**。两侧脱钩就是本项目反复出现的那类事故 ——
-# 「声明 ≠ 接线」（docs/records/incidents/2026-09-11-declared-not-wired.md）。
+# The only authoritative source for the question 'Who has the output parser?'
 #
-# 改造前这两侧**无法同时观测**：治目里 16 条能力链里只有 1 条（port_scan）真被
-# 派发，其余全是 YAML 里的死数据，而**没有任何机制能证明这件事**（守卫缺失）。
-# 本段把两侧摊开成可比对的结构，供守卫机械断言：
-#   · declared_capabilities() —— 治目声明了什么（含候选清单）；
-#   · capability_wiring()   —— 每条声明能力的接线状态；
-#   · wired/unwired_capabilities() —— 已接线 / 未接线能力名清单。
+# Dispatching, all else is dead data in YAML, and there is no mechanism to prove this (guard is missing).
+# This section expands both sides into a comparable structure for guard mechanical assertions:
 #
-# 口径说明（重要）：「已接线」= **本模块注册表里该能力至少有一个工具名登记了
-# 处理函数**。这是「能否真被派发」的唯一判据 —— 注册表为空 ⇒ 无论治目写多少
-# 候选，dispatch() 都会因 require_handler 把整条链排空（见 ordered_candidates）。
-# 治理层不可用时一律返回空（不抛），由守卫自己的「非空下限」断言兜住退化。
+# When the governance layer is unavailable, always return empty (do not throw), and the guard's 'non-empty lower bound' assertion handles degradation.
 # ============================================================
 def declared_capabilities() -> Dict[str, List[str]]:
     """治目声明的能力 → 候选工具名列表（**原样**，不做可用性过滤）。
@@ -152,7 +138,7 @@ def declared_capabilities() -> Dict[str, List[str]]:
         from vulnclaw.core.tool_governance import get_governance
 
         caps = get_governance().directory().get("capabilities") or {}
-    except Exception:  # noqa: BLE001 - 治理层不可用时返回空（绝不抛）
+    except Exception:  # noqa: BLE001 - Return empty when governance layer is unavailable (never throw)
         caps = {}
     out: Dict[str, List[str]] = {}
     for cap, spec in (caps or {}).items():
@@ -214,7 +200,7 @@ def unwired_capabilities() -> List[str]:
 
 
 # ============================================================
-# 候选顺序（治理目录驱动）
+# Candidate order (driven by governance directory)
 # ============================================================
 def ordered_candidates(
     capability: str,
@@ -251,21 +237,13 @@ def ordered_candidates(
         if not key or key in order:
             return
         if source == "explicit":
-            # 显式候选也要过可用性门 —— 与 `resolve_capability` 用同一个解析函数，
-            # 口径一致。理由：调用方（如 `PortScanner.tool`）可能来自设置项，
-            # 指向一个本机并没有的工具；直接派发会得到又一次「执行不存在」的
-            # 尝试，与既有 `_port_scan_order` 的 `tool_available` 前置判定不符。
             try:
                 from vulnclaw.core.tool_registry import tool_available
 
                 if not tool_available(key):
-                    # ⚠️ 必须显式告警，不得静默跳过。这是本项目已固化的守卫
+                    # ⚠️ Explicit alert is required, must not be silently skipped. This is a solidified guard in this project.
                     # （`tests/test_env_selfcheck.py::test_unavailable_capability_never_returns_silently`，
-                    # "工具/能力不可用 ⇒ 静默 return" = ✅ 型静默失能）。
-                    # 注意 `tool_available` 会查 `TOOL_DENYLIST`（`settings.tool_denylist`
-                    # 里被显式关闭的工具在这里就会是被拒绝的）—— 那正是操作者
-                    # **有意**关闭的结果，所以这条日志是"解释为何某个候选没跑"的
-                    # 唯一线索，缺了它用户只会看到"该工具什么都没扫出来"。
+                    # Note that `tool_available` checks `TOOL_DENYLIST` (`settings.tool_denylist`)
                     logger.warning(
                         "⚠️ [能力派发] 候选 %s 不可用（未安装 / 已被 TOOL_DENYLIST 关闭），跳过（能力=%s）",
                         key,
@@ -273,7 +251,7 @@ def ordered_candidates(
                     )
                     skipped.append({"tool": key, "reason": "unavailable", "source": source})
                     return
-            except Exception:  # noqa: BLE001 - 判定失败按"不可用"处理（fail-closed）
+            except Exception:  # # noqa: BLE001 - Handle failure as 'unavailable' (fail-closed).
                 logger.warning(
                     "⚠️ [能力派发] 候选 %s 可用性判定异常，按不可用处理（fail-closed，能力=%s）",
                     key,
@@ -283,14 +261,9 @@ def ordered_candidates(
                 return
         if require_handler:
             try:
-                # `probe` 允许两种形态，都按"返回真值 = 有处理函数"判定：
-                #   ① 取值器 —— 返回处理函数本身或 None（如本模块 `handler_for`）；
-                #   ② 谓词   —— 直接返回 bool（如调用方的反射探测）。
-                # ⚠️ 早期实现写成 `probe(key) is not None`，于是谓词返回 False 时
-                # `False is not None` 为真 ⇒ **所有候选都被放行**（实测 4/4 全通过，
-                # 守卫形同虚设）。此处用 bool() 统一，两种形态都对。
+                # The guard is as good as non-existent. Use bool() to unify, both forms are acceptable.
                 has = bool(probe(key))
-            except Exception:  # noqa: BLE001 - 判定器异常按"无处理函数"处理
+            except Exception:  # noqa: BLE001 - Handler exceptions are treated as 'no handler function'
                 has = False
             if not has:
                 skipped.append({"tool": key, "reason": "no_handler", "source": source})
@@ -314,14 +287,13 @@ def ordered_candidates(
                                 "source": "capability_chain"})
                 continue
             _admit(name, source="capability_chain")
-    except Exception as exc:  # noqa: BLE001 - 治理不可用绝不阻断调度
+    except Exception as exc:  # noqa: BLE001 - Unavailable governance does not block scheduling
         logger.debug(f"  [~] 能力链 {cap} 解析失败（走调用方内置兜底）: {exc}")
 
     return order, skipped
 
 
 # ============================================================
-# 派发
 # ============================================================
 class DispatchOutcome:
     """一次能力派发的结果。
@@ -346,7 +318,7 @@ class DispatchOutcome:
     def __bool__(self) -> bool:
         return self.tool != ""
 
-    def __repr__(self) -> str:  # pragma: no cover - 仅诊断用
+    def __repr__(self) -> str:  # pragma: no cover - Diagnostic use only
         return (f"DispatchOutcome(tool={self.tool!r}, value={self.value!r}, "
                 f"trace={self.trace!r}, skipped={self.skipped!r})")
 
@@ -387,7 +359,7 @@ def _shadow_record_candidates(capability: str, order: List[str],
                 "skipped": dict(list((skipped or {}).items())[:8]),
             },
         )
-    except Exception:  # noqa: BLE001 - 账本不得影响派发
+    except Exception:  # # noqa: BLE001 - Ledger must not affect dispatch
         pass
 
 
@@ -423,7 +395,7 @@ def _shadow_record_outcome(capability: str, tool: str, ok: bool,
                 "n_skipped": len(skipped),
             },
         )
-    except Exception:  # noqa: BLE001 - 账本不得影响派发
+    except Exception:  # noqa: BLE001 - Account must not affect distribution
         pass
 
 
@@ -464,10 +436,7 @@ async def dispatch(
     for name in order:
         try:
             handler = resolver(name)
-        except Exception as exc:  # noqa: BLE001 - 解析器异常按"不可解析"处理
-            # 稳定性红线：解析器由调用方提供（可能是反射探测），它抛异常绝不能
-            # 冒泡出去 —— 那会把「某个候选取不到处理函数」升级成整轮扫描中断，
-            # 连调用方的内置兜底都跑不到。
+        except Exception as exc:  # noqa: BLE001 - Parser exceptions are treated as 'unparseable'
             trace.append((name, False, "resolver_error"))
             logger.warning(
                 f"  [!] 能力 {capability} 候选 {name} 的处理器解析异常"
@@ -478,9 +447,7 @@ async def dispatch(
             trace.append((name, False, "no_handler"))
             continue
         if not callable(handler):
-            # 解析器返回了真值但不是可调用对象（例如调用方误传了**谓词**而非取值器）。
-            # 不抛异常、也不当作成功 —— 记明理由后跳过，避免把配置错误伪装成
-            # 「候选执行失败」这种误导性的故障信号。
+            # Misleading fault signal like 'Candidate Execution Failed'.
             trace.append((name, False, "unresolvable"))
             logger.warning(
                 f"  [!] 能力 {capability} 候选 {name} 的处理器不可调用"
@@ -491,7 +458,7 @@ async def dispatch(
             result = handler(**kwargs)
             if inspect.isawaitable(result):
                 result = await result
-        except Exception as exc:  # noqa: BLE001 - 单候选失败降级到下一候选
+        except Exception as exc:  # noqa: BLE001 - Single candidate failure degrades to next candidate
             logger.warning(f"  [!] 能力 {capability} 候选 {name} 执行失败，降级下一候选: {exc}")
             trace.append((name, False, f"{type(exc).__name__}: {exc}"))
             continue
@@ -506,39 +473,16 @@ async def dispatch(
     return DispatchOutcome(trace=trace, skipped=skipped)
 
 # ============================================================
-# 事件驱动能力图：finding 落地 -> 唤醒关联能力（第 3 阶段核心）
 # ============================================================
-# 为什么放在本模块（而不是新建独立触发器模块）
 # ----------------------------------------------------
-# 本模块已经是「能力 -> 候选 -> 执行」这条链的唯一承载点（见文件头 docstring）。
-# 第 3 阶段要补的是同一条链的**另一半**：能力图原先只在阶段开始时被静态读一次
-# （ai/v100/planning/capabilities.py 的泛化链），finding 落地之后**没有任何事件**
-# 把它接回能力图 —— 于是"链式推理"只发生在报告里，不发生在调度里。
-# 放在这里的好处：能力是否存在（引擎在不在）与派发层是**同一份真相**，
-# 不会出现"触发器认为某能力可用、派发层却调度不到"。
 #
-# 与既有调度的关系（刻意不推翻）
 # ------------------------------
-# · 只**追加**任务，不改任何既有阶段的顺序；
-# · 复用既有 SmartTaskQueue（不新建调度器、不新建 worker）；
-# · 与 phases_executor._run_chain_router（阶段末一次性串链）互补：本触发器在
-#   finding 落地**当刻**唤醒，chain_router 仍是阶段末兜底，两者互不替代。
+# Only **append** tasks, do not change the order of any existing stages;
 #
-# 三条硬约束（逐条对应需求，缺一条即不可上线）
 # ------------------------------------------
-# ① 防风暴：FindingTriggerState 用「能力 id + finding 去重四元组」双键去重，
-#    叠加**每轮任务预算**（settings.capability_trigger_max_tasks）与
-#    **单条 finding 上限**（settings.capability_trigger_max_per_finding）。
-#    预算耗尽后**停止投递并记账**（不是静默丢弃）。
-# ② 在 scope 内：投递前走平台既有 core.http_client.url_in_scope（与 taskgen 的
-#    预过滤、HTTP 层 E5 ScopeGuardError **同一口径**），越界能力**直接拒**并计数。
-# ③ 可关闭：settings.capability_trigger_enabled，关闭时调用方在第一行短路。
 #
-# 稳定性红线（与模块既有红线一致）
 # --------------------------------
-# 触发器运行在 _add_finding 里 —— 那是**每一条 finding 的必经收口点**。
-# 因此本段所有公开函数 **fail-open**：任何异常都吞掉并返回结构完整的空结果，
-# 绝不把"触发器坏了"升级成"finding 入库失败"（那是漏报的直接来源）。
+# note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
 # ============================================================
 
 
@@ -589,30 +533,25 @@ class TriggerRule:
     note: str = ""
 
 
-#: 能力目录：能力 ID -> 落成任务时的形态。
-#: 加一条唤醒能力 = 在这里加一行 + 在 TRIGGER_RULES 里引用它，**不改流程代码**。
 AWAKEN_CAPABILITIES: Dict[str, AwakenCapability] = {
-    # --- SSRF 命中且证据显示"打到了内网端口/连接失败" -> 内网端口/服务探测 ---
+    # --- SSRF hit and evidence shows 'Hit internal network port/Connection Failed' -> Internal Network Port/Service Probing ---
     "intranet_service_probe": AwakenCapability(
         id="intranet_service_probe", mode="param", engines=("ssrf",),
         priority=9, payload_limit=16,
         note="SSRF 已有内网回显 -> 同一注入点加深内网端口/服务枚举",
     ),
-    # SSRF 说明应用服务器能替我们出网 -> 该资产自身的暴露面值得再测一轮
     "exposure_surface_probe": AwakenCapability(
         id="exposure_surface_probe", mode="target",
         engines=("prometheus_metrics", "spring_actuator", "admin_console_exposure"),
         priority=7, payload_limit=8,
         note="SSRF 确认出网能力 -> 同资产暴露面（指标/执行器/管理台）复核",
     ),
-    # --- 任意文件读取/LFI -> 敏感文件读取链 ---
     "file_read_chain": AwakenCapability(
         id="file_read_chain", mode="param",
         engines=("lfi", "rfi", "backup_file_leak"),
         priority=9, payload_limit=16,
         note="LFI 确认 -> 敏感文件读取（.env / 源码备份）与远程包含",
     ),
-    # --- 信息泄露含凭据/密钥特征 -> 认证绕过/凭据复用 ---
     "credential_reuse": AwakenCapability(
         id="credential_reuse", mode="param",
         engines=("weak_credential", "jwt", "session"),
@@ -625,26 +564,22 @@ AWAKEN_CAPABILITIES: Dict[str, AwakenCapability] = {
         priority=7, payload_limit=8,
         note="泄露凭据 -> 认证面枚举（账号枚举/管理台）",
     ),
-    # --- SQLi 确认 -> 数据提取 ---
     "sqli_data_extraction": AwakenCapability(
         id="sqli_data_extraction", mode="param", engines=("sqli", "idor"),
         priority=10, payload_limit=20,
         note="SQLi 确认 -> 加深数据提取，并顺带做对象级取数（idor）",
     ),
-    # --- 目录遍历/备份泄露 -> 源码审计 ---
     "source_audit_chain": AwakenCapability(
         id="source_audit_chain", mode="target",
         engines=("source_code_leak", "backup_file_leak", "swagger_api_doc"),
         priority=8, payload_limit=10,
         note="备份/源码泄露 -> 源码与接口清单收集（供审计链消费）",
     ),
-    # --- 上传 -> 产物可达性与解析执行 ---
     "upload_exec_chain": AwakenCapability(
         id="upload_exec_chain", mode="param", engines=("file_upload", "lfi"),
         priority=9, payload_limit=12,
         note="上传确认 -> 产物可达性 + 本地包含（解析执行链）",
     ),
-    # --- XSS 确认 -> 会话/CSRF 链 ---
     "xss_session_chain": AwakenCapability(
         id="xss_session_chain", mode="param", engines=("csrf", "session", "cors"),
         priority=7, payload_limit=10,
@@ -653,9 +588,6 @@ AWAKEN_CAPABILITIES: Dict[str, AwakenCapability] = {
 }
 
 
-#: 凭据/密钥特征（信息泄露类 finding 的 evidence 判定）。
-#: 与 engines/input_content_engines.py 的密钥指纹同族写法（AKIA/AIza/sk-/gh_/PEM），
-#: 但**不 import 它** —— 触发器只处理字符串，不绑定任何引擎实现（模块红线 1）。
 _CREDENTIAL_PATTERNS: Tuple[str, ...] = (
     r"AKIA[0-9A-Z]{16}",
     r"ASIA[0-9A-Z]{16}",
@@ -667,7 +599,7 @@ _CREDENTIAL_PATTERNS: Tuple[str, ...] = (
     r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.",
 )
 
-#: 内网可达/连接失败特征（SSRF 证据判定）。
+#: Internal network accessibility/connection failure characteristics (SSRF evidence determination).
 _INTRANET_EVIDENCE: Tuple[str, ...] = (
     r"(?:^|[^\d])(?:127\.0\.0\.1|0\.0\.0\.0|10\.\d{1,3}\.\d{1,3}\.\d{1,3}"
     r"|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})",
@@ -676,7 +608,6 @@ _INTRANET_EVIDENCE: Tuple[str, ...] = (
     r"(?:port|端口)\s*[:=]?\s*\d{2,5}",
 )
 
-#: 源码/备份泄露特征（目录遍历/备份类 finding 的证据判定）。
 _SOURCE_BACKUP_EVIDENCE: Tuple[str, ...] = (
     r"\.(?:zip|tar|gz|tgz|rar|7z|bak|old|orig|swp|sql|env|git|svn)\b",
     r"/\.git/|/\.svn/|/\.env\b",
@@ -686,7 +617,6 @@ _SOURCE_BACKUP_EVIDENCE: Tuple[str, ...] = (
 
 
 _TRIGGER_RULES: Tuple[TriggerRule, ...] = (
-    # ① SSRF -> 内网端口探测（需求点名的链路）
     TriggerRule(
         id="ssrf_intranet",
         capabilities=("intranet_service_probe", "exposure_surface_probe"),
@@ -696,7 +626,6 @@ _TRIGGER_RULES: Tuple[TriggerRule, ...] = (
         cascade_source="ssrf",
         note="SSRF 响应含连接失败/端口/内网地址 -> 唤醒内网端口与服务探测",
     ),
-    # ② 任意文件读取 / LFI -> 敏感文件读取链（需求点名的链路）
     TriggerRule(
         id="lfi_file_read",
         capabilities=("file_read_chain",),
@@ -706,7 +635,6 @@ _TRIGGER_RULES: Tuple[TriggerRule, ...] = (
         cascade_source="lfi",
         note="LFI/路径遍历确认 -> 唤醒敏感文件读取与远程包含",
     ),
-    # ③ 信息泄露含凭据/密钥 -> 认证绕过/凭据复用（需求点名的链路）
     TriggerRule(
         id="leak_credentials",
         capabilities=("credential_reuse", "auth_surface_probe"),
@@ -716,7 +644,6 @@ _TRIGGER_RULES: Tuple[TriggerRule, ...] = (
         cascade_source="auth bypass",
         note="信息泄露证据含密钥/口令/JWT -> 唤醒凭据复用与认证面枚举",
     ),
-    # ④ SQLi 确认 -> 数据提取（需求点名的链路）
     TriggerRule(
         id="sqli_confirmed",
         capabilities=("sqli_data_extraction",),
@@ -725,7 +652,6 @@ _TRIGGER_RULES: Tuple[TriggerRule, ...] = (
         cascade_source="sqli",
         note="SQLi 高危确认 -> 唤醒数据提取（加深注入 + 对象级取数）",
     ),
-    # ⑤ 目录遍历/备份泄露 -> 源码审计（需求点名的链路）
     TriggerRule(
         id="backup_source_leak",
         capabilities=("source_audit_chain",),
@@ -736,7 +662,6 @@ _TRIGGER_RULES: Tuple[TriggerRule, ...] = (
         cascade_source="lfi",
         note="备份/源码泄露证据 -> 唤醒源码与接口清单收集（供审计链消费）",
     ),
-    # ⑥ 上传 -> 产物可达/解析执行
     TriggerRule(
         id="upload_artifact",
         capabilities=("upload_exec_chain",),
@@ -745,7 +670,6 @@ _TRIGGER_RULES: Tuple[TriggerRule, ...] = (
         cascade_source="file upload",
         note="上传确认 -> 唤醒产物可达性与本地包含（解析执行）",
     ),
-    # ⑦ XSS -> 会话/CSRF/CORS
     TriggerRule(
         id="xss_session",
         capabilities=("xss_session_chain",),
@@ -776,13 +700,10 @@ def _severity_rank(value: Any) -> int:
     return 1
 
 
-# finding 里"等级"可能藏在哪些键里：severity 是规范字段，但引擎实际长期用
-# engine_confidence 表意（中文 高/中/信息 + 括号后缀变体），confidence 是最后兜底。
-# 注意：ai_verdict 是 AI 独占字段（AI 未表态时为空），**不得**参与等级回落。
+# Note: ai_verdict is an exclusive field for AI (empty when AI does not express an opinion), **must not** participate in level fallback.
 _SEVERITY_KEYS: Tuple[str, ...] = ("severity", "engine_confidence", "confidence")
 
 
-#: 严格等级前缀表：与 _severity_rank 同口径，但**识别不出就返回 None**
 _GRADE_PREFIXES: Tuple[Tuple[str, int], ...] = (
     ("严重", 4), ("critical", 4),
     ("高", 3), ("high", 3),
@@ -890,12 +811,11 @@ def match_rules(finding: Dict) -> List[TriggerRule]:
                         re.search(p, blob, re.I) for p in rule.evidence_any):
                     continue
             except re.error:
-                # 规则写坏了不许连累整条 finding：按"不命中"处理并告警
                 logger.warning("⚠️ [能力触发] 规则 %s 的正则无效，本条按不命中处理", rule.id)
                 continue
             out.append(rule)
         return out
-    except Exception as exc:  # noqa: BLE001 - 触发器绝不影响 finding 入库
+    except Exception as exc:  # noqa: BLE001 - suppression kept during the English-only comment cleanup; the original reason is archived in the cleanup log
         logger.debug("[能力触发] 规则匹配异常（按不命中处理）: %s", exc)
         return []
 
@@ -916,10 +836,10 @@ def engine_exists(name: str) -> bool:
         return _ENGINE_PRESENCE[key]
     ok = False
     try:
-        from vulnclaw.engines import ENGINE_REGISTRY  # 延迟导入：触发器不在导入期拖起重依赖
+        from vulnclaw.engines import ENGINE_REGISTRY  # Delayed import: Trigger not in import period dragging heavy dependencies
 
         ok = key in ENGINE_REGISTRY
-    except Exception as exc:  # noqa: BLE001 - 引擎表不可用按"不存在"处理（fail-closed）
+    except Exception as exc:  # noqa: BLE001 - Handle unavailable engine table as 'non-existent' (fail-closed)
         logger.debug("[能力触发] 引擎表不可用，按不存在处理: %s", exc)
         ok = False
     _ENGINE_PRESENCE[key] = ok
@@ -954,7 +874,6 @@ class FindingTriggerState:
         self.suppressed: Dict[str, int] = {}
         self.error = ""
 
-    # ---- 记账 ----
     def note(self, action: str, **detail: Any) -> None:
         rec = {"action": action}
         rec.update(detail)
@@ -996,7 +915,7 @@ class TriggerOutcome:
     def __bool__(self) -> bool:
         return bool(self.tasks)
 
-    def __repr__(self) -> str:  # pragma: no cover - 诊断用
+    def __repr__(self) -> str:  # pragma: no cover - Diagnostic use only
         return (f"TriggerOutcome(rules={self.rules!r}, tasks={len(self.tasks)}, "
                 f"suppressed={self.suppressed!r}, budget_left={self.budget_left}, "
                 f"error={self.error!r})")
@@ -1014,22 +933,19 @@ def _task_for(capability: AwakenCapability, finding: Dict,
         "priority": int(capability.priority),
         "payload_limit": int(capability.payload_limit),
         "created_at": time.time(),
-        # source 刻意不复用 "live:"（那是 live_intake 的语义），
-        # 避免两类动态任务在执行统计/保护策略里混淆。
         "source": "capability_trigger",
         "trigger_capability": capability.id,
         "trigger_rule": str(finding.get("type") or ""),
     }
     if capability.mode == "target":
-        # 目标级任务一次只跑一个引擎（既有 global_scan 契约）；
-        # 多引擎由调用方逐条展开（见 trigger_finding）。
+        # Target-level task runs one engine at a time (existing global_scan contract);
         if len(engines) != 1:
             return None
         base.update({"type": "global_scan", "engine": engines[0]})
         return base
     param = str(finding.get("parameter") or finding.get("param") or "").strip()
     if not param:
-        # 参数级能力没有注入点 = 无可执行内容（与 live_intake 的空 bundle 同型失败模式）
+        # Parameter-level capability has no injection point = no executable content (similar failure mode to live_intake's empty bundle)
         return None
     base.update({"type": "engine_bundle", "engines": list(engines), "param": param})
     return base
@@ -1075,7 +991,7 @@ def trigger_finding(
         url = str(finding.get("url") or "")
         in_scope = bool(scope_check(url)) if url else False
         if not in_scope:
-            # ⚠️ 必须显式告警：静默跳过会让读者以为"这条链路没有后续能力"
+            # ⚠️ Must explicitly alert: Silent skipping makes the reader think 'This link has no subsequent capabilities'
             logger.warning(
                 "   [能力触发] 越界拒绝唤醒（超出 allowed_scope）: %s type=%s",
                 url[:120] or "(空 url)", finding.get("type"),
@@ -1100,7 +1016,6 @@ def trigger_finding(
                     out.suppressed.append({"reason": "duplicate", "capability": capability.id})
                     continue
                 if state.enqueued >= state.max_tasks:
-                    # 预算耗尽：**停止投递并记录**（需求 ① 的硬要求）
                     state.note("suppressed:budget", capability=capability.id, key=fkey)
                     out.suppressed.append({"reason": "budget", "capability": capability.id})
                     logger.info(
@@ -1126,21 +1041,13 @@ def trigger_finding(
 
                 tasks: List[Dict[str, Any]] = []
                 if capability.mode == "target":
-                    # ⚠️ 只投**首个**引擎，不逐引擎展开。实测过两种写法：
-                    #   · 逐引擎展开（旧写法）⇒ 一条 finding 连投 2~3 条同能力任务打
-                    #     同一 target（source_audit_chain 三个引擎 = 3 条），且直接吃满
-                    #     max_per_finding（默认 3），后续真正的 param 能力反而投不出去；
-                    #   · 在任务循环里查 dedup_key ⇒ 第一条成功即把同能力后续全判重，
-                    #     等价于"只投 1 条"，但会白记一堆 duplicate 噪声。
-                    # 取首个引擎与既有契约一致：_task_for 对 target 模式本就要求
-                    # len(engines)==1（一条 global_scan 只跑一个引擎），而引擎元组
-                    # 的书写顺序即优先级顺序（如 source_audit_chain 把 source_code_leak
-                    # 排首位），取首位即取最高价值者，不丢链路。
+                    # Take the first engine consistent with the existing contract: _task_for requires target mode
+                    # Writing order is priority order (e.g., source_audit_chain for source_code_leak
                     task = _task_for(capability, finding, (engines[0],))
                     if task is not None:
                         tasks.append(task)
                     if len(engines) > 1:
-                        # 保留可观测性：不静默丢弃，记账说明哪些引擎本轮未展开
+                        # Maintain observability: Do not silently discard, accounting explains which engines did not expand this round
                         state.note("deferred_engines", capability=capability.id,
                                    engines=list(engines[1:]))
                 else:
@@ -1161,9 +1068,7 @@ def trigger_finding(
                                                "capability": capability.id})
                         break
                     if per_finding >= state.max_per_finding:
-                        # 单条 finding 的任务上限：能力在 target 模式下会展开成多引擎任务，
-                        # 故 per_finding 计的是**投递任务数**（不是能力数）——
-                        # 否则 max_per_finding=1 仍可能一次投出 N 条（实测 2 条）。
+                        # Otherwise, max_per_finding=1 may still send N messages at once (practically 2).
                         state.note("suppressed:per_finding",
                                    capability=capability.id, key=fkey)
                         out.suppressed.append({"reason": "per_finding",
@@ -1171,7 +1076,7 @@ def trigger_finding(
                         break
                     try:
                         enqueue(task, int(task.get("priority") or 8))
-                    except Exception as exc:  # noqa: BLE001 - 投递失败不得连累主流程
+                    except Exception as exc:  # noqa: BLE001 - Delivery failure must not affect the main process
                         logger.warning("   [能力触发] 投递失败（%s）: %s", capability.id, exc)
                         state.note("suppressed:enqueue_error",
                                    capability=capability.id, error=str(exc))
@@ -1196,7 +1101,7 @@ def trigger_finding(
                     )
         out.budget_left = state.budget_left
         return out
-    except Exception as exc:  # noqa: BLE001 - fail-open：触发器故障绝不阻断 finding 入库
+    except Exception as exc:  # noqa: BLE001 - suppression kept during the English-only comment cleanup; the original reason is archived in the cleanup log
         out.error = type(exc).__name__ + ": " + str(exc)
         if state is not None:
             state.error = out.error
