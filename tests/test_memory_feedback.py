@@ -14,9 +14,9 @@
 import asyncio
 import json
 
-from vulnclaw.ai.v100.phases import phases_recon as rm
-from vulnclaw.ai.v100.phases import phases_taskgen as tm
-from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+from vulnclaw.ai.orchestration.phases import phases_recon as rm
+from vulnclaw.ai.orchestration.phases import phases_taskgen as tm
+from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
 
 class _FakeMemory:

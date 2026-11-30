@@ -127,7 +127,7 @@ class _ScanEngine(BaseEngine):
 
 def _drive(monkeypatch, *, results, brief=None, orch=None, starve=None):
     """用**真的** `_execute_global_scan` 跑一轮；替换外部依赖，不打网络。"""
-    from vulnclaw.ai.v100.phases import phases_executor as ex
+    from vulnclaw.ai.orchestration.phases import phases_executor as ex
     from vulnclaw.core import coverage as coverage_mod
 
     orch = orch or _StubOrch(_TARGET, brief or {"crawled_endpoints": [_TARGET + "search?q=1"]})
@@ -164,7 +164,7 @@ class TestGlobalFindingEnqueued:
 
     def test_single_finding_is_enqueued(self, monkeypatch):
         """修复前：_add_finding 后无 append ⇒ `_pending_verify` 恒空（红）。"""
-        from vulnclaw.ai.v100.phases import phases_executor as ex
+        from vulnclaw.ai.orchestration.phases import phases_executor as ex
         from vulnclaw.core import coverage as coverage_mod
 
         result = _scan_result(0)
@@ -206,7 +206,7 @@ class TestGlobalFindingEnqueued:
 
     def test_check_only_fallback_findings_are_enqueued(self, monkeypatch):
         """check()-only 兜底路径（无 scan 覆写）产出的 finding 同样必须入队。"""
-        from vulnclaw.ai.v100.phases import phases_executor as ex
+        from vulnclaw.ai.orchestration.phases import phases_executor as ex
         from vulnclaw.core import coverage as coverage_mod
 
         class _CheckOnly(BaseEngine):
@@ -278,7 +278,7 @@ class TestGlobalEnqueueSourceGuard:
     """源码级静态守卫：防止入队语句被后续重构整块删掉（历史事故：整段静默丢失）。"""
 
     def test_enqueue_present_after_add_finding(self):
-        from vulnclaw.ai.v100.phases import phases_executor as ex
+        from vulnclaw.ai.orchestration.phases import phases_executor as ex
 
         src = inspect.getsource(ex._execute_global_scan)
         i_add = src.find("self._add_finding(r, engine_name)")

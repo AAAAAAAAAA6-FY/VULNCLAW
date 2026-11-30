@@ -13,7 +13,7 @@
        恒真 ⇒ 无限重验。
     B. 调用侧：真实 LLM 调用失败**没有连击计数器** ⇒ 没人能说"第 N 次失败后该降级"。
 
-修复（src/vulnclaw/ai/v100/phases/phases_verify.py:368-611）：
+修复（src/vulnclaw/ai/orchestration/phases/phases_verify.py:368-611）：
     · _note_ai_call_result()   —— 每次真实 LLM 调用后置更新失败连击；
     · _ai_call_fail_streak_limit_degraded() —— 连击 >= settings.verify_ai_fail_streak_limit；
     · _ai_degrade_exit()       —— 达阈值的显式降级出口（写 ai_unavailable_static
@@ -38,7 +38,7 @@ from types import MethodType
 
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_verify as pv
+from vulnclaw.ai.orchestration.phases import phases_verify as pv
 
 
 # ---------------------------------------------------------------------------
@@ -466,7 +466,7 @@ def test_static_downgrade_keeps_marker_when_channel_healthy(monkeypatch):
 # ---------------------------------------------------------------------------
 def _orchestrator_cls():
     try:
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
     except Exception as exc:  # pragma: no cover - 缺依赖时跳过  # noqa: BLE001 - [probe] 引擎不可导入时 skip 而非 fail（环境缺依赖）
         pytest.skip(f"V100Orchestrator 无法导入: {exc}")
     return V100Orchestrator
@@ -504,7 +504,7 @@ def test_ai_dead_batch_closes_recheck_loop_in_one_round(monkeypatch):
     # 2026-10-26：orchestrator_stream/orchestrator_models 两个 mixin 已删除
     # （16/19 与 orchestrator.py 逐字相同、3 份陈旧、0 份独有 ⇒ 纯死代码；
     #   详情见 .codebuddy/memory/2026-10-25.md 体检复核段）。
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
     _set_limit(monkeypatch, 3)
     orch = _stream_orch(_orchestrator_cls())
@@ -550,7 +550,7 @@ def test_sticky_marker_batch_still_rechecks_when_channel_healthy():
     # 2026-10-26：orchestrator_stream/orchestrator_models 两个 mixin 已删除
     # （16/19 与 orchestrator.py 逐字相同、3 份陈旧、0 份独有 ⇒ 纯死代码；
     #   详情见 .codebuddy/memory/2026-10-25.md 体检复核段）。
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
     orch = _stream_orch(_orchestrator_cls())
     orch._stream_recheck_counts = {}
@@ -576,7 +576,7 @@ def test_sticky_marker_batch_still_rechecks_when_channel_healthy():
 
 def test_degrade_exit_is_bound_on_orchestrator_instance():
     """契约守卫：helper 必须登记进 __all__，否则 bind_phase_methods 绑不上。"""
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
     for name in _BOUND:
         assert hasattr(pv, name), f"{name} 未定义在 phases_verify 模块"

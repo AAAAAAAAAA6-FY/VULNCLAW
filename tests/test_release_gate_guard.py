@@ -228,7 +228,7 @@ class TestWorktree:
 
     def test_src_change_fails(self):
         ok, dirty = rg.gate_worktree([
-            " M src/vulnclaw/ai/v100/phases/phases_recon.py",
+            " M src/vulnclaw/ai/orchestration/phases/phases_recon.py",
             " M thirdparty/nikto",
         ])
         assert ok is False
@@ -316,7 +316,7 @@ class TestGateIntegration:
         assert cov.passed is False
 
     def test_dirty_worktree_fails(self, all_go_env, monkeypatch):
-        fake = [" M src/vulnclaw/ai/v100/phases/phases_recon.py"]
+        fake = [" M src/vulnclaw/ai/orchestration/phases/phases_recon.py"]
         monkeypatch.setattr(rg, "git_porcelain", lambda root: fake)
         results, overall = rg.run_gate(all_go_env["log_dir"], all_go_env["coverage"],
                                        all_go_env["neg"], DECLARED_MIN_CASES, False)

@@ -44,7 +44,7 @@ import pytest
 
 import vulnclaw.ai.dispatcher as _disp
 from vulnclaw.ai.dispatcher import AgentCoordinator, AgentNode
-from vulnclaw.ai.v100.orchestrator import finding_dedup_key as _finding_dedup_key
+from vulnclaw.ai.orchestration.orchestrator import finding_dedup_key as _finding_dedup_key
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 

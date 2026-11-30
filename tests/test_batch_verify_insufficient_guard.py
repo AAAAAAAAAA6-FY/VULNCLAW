@@ -48,7 +48,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PV_PATH = REPO_ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_verify.py"
+PV_PATH = REPO_ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_verify.py"
 
 
 # ---------------------------------------------------------------------------
@@ -57,7 +57,7 @@ PV_PATH = REPO_ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_ve
 def _parse_batch_output(items, group_size):
     """直接调用生产解析逻辑（不复制一份等价物 —— 那是本会话已经踩过的坑）。"""
     from vulnclaw.modules.vuln_scanner import safe_extract_json  # noqa: F401  仅确认依赖可用
-    import vulnclaw.ai.v100.phases.phases_verify as pv
+    import vulnclaw.ai.orchestration.phases.phases_verify as pv
 
     src = PV_PATH.read_text(encoding="utf-8")
     tree = ast.parse(src)
@@ -82,7 +82,7 @@ def _batch_parse_via_real_function(monkeypatch, items, group_size):
     这是**唯一**可靠的方式：复制一份解析逻辑去测，测的是复制品不是产品
     （本会话 2026-11-05 在 `_FakeOrch` 上已经因此制造过一次假红）。
     """
-    import vulnclaw.ai.v100.phases.phases_verify as pv
+    import vulnclaw.ai.orchestration.phases.phases_verify as pv
 
     group = [{"type": "xss", "url": "http://t/", "parameter": "id",
               "severity": "High", "evidence": "e%d" % i} for i in range(group_size)]

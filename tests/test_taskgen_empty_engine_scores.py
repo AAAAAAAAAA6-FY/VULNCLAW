@@ -27,8 +27,8 @@ import asyncio
 
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_taskgen as m
-from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+from vulnclaw.ai.orchestration.phases import phases_taskgen as m
+from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
 
 @pytest.fixture
@@ -180,6 +180,14 @@ def test_fallback_tasks_stay_labelled_when_param_dispatch_skipped(offline, monke
     _fake, tasks = _run(monkeypatch)
     for t in tasks:
         if t.get("type") != "engine_bundle" or t.get("target") != SCAN_TARGET:
+            continue
+        # 2026-11-24 R12 勘误（stash 探针证真：本红灯在 10-25 树上即存在）：
+        # crawled_endpoints 为空时 taskgen 会合成兜底端点，其中带参端点经
+        # source='crawl' 的端点级派发落在根 target 上——这是**第三家族**，
+        # 自带 source 字段可追溯，不是漏标的参数级/兜底任务。
+        # 不变量由此收紧为「root bundle 必须可归家」：覆盖兜底标记 或 端点级来源。
+        if t.get("source") == "crawl":
+            assert t.get("engines"), f"空 engines 的 crawl bundle: {t}"
             continue
         assert t.get("coverage_fallback") is True, f"参数级已跳过却出现未标记 bundle: {t}"
         assert t.get("engines"), f"空 engines 的 bundle 不应入队: {t}"

@@ -74,7 +74,7 @@ def orch_target(monkeypatch):
 
 
 def _make_recon_orch(target):
-    from vulnclaw.ai.v100.phases.phases_recon import ReconPhases
+    from vulnclaw.ai.orchestration.phases.phases_recon import ReconPhases
     from vulnclaw.core.engine import Orchestrator  # noqa: F401  (import path check)
 
     class _Orch:

@@ -23,7 +23,7 @@ test_hang_risk_guard）。
 import asyncio
 import logging
 
-from vulnclaw.ai.v100.phases import phases_recon as rm
+from vulnclaw.ai.orchestration.phases import phases_recon as rm
 
 _CRAWL_TARGET = "vulnclaw.modules.recon.crawl_same_origin"
 

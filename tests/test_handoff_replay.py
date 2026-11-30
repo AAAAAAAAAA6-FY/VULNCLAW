@@ -5,8 +5,8 @@
 ----
 查证结论：verdict 三档分级、待人工复核桶、线索桶（含 WAF 线索）**都早已存在**，
 但**从来没有把它们打包成自解释文档的组件**；`core/review_exporter.export_review_manifest`
-写好了却零调用，且**本身有 async/await bug**（本轮已修）。本轮补 `ai/v100/handoff.py`
-（打包出口）与 `ai/v100/replay.py`（回传执行），接成"打包 → 交外部 AI → 回传 → 重放"闭环。
+写好了却零调用，且**本身有 async/await bug**（本轮已修）。本轮补 `ai/orchestration/handoff.py`
+（打包出口）与 `ai/orchestration/replay.py`（回传执行），接成"打包 → 交外部 AI → 回传 → 重放"闭环。
 
 本测试钉死的不变量
 ------------------
@@ -28,12 +28,12 @@ replay（安全最关键）：
 import json
 
 
-from vulnclaw.ai.v100.handoff import (
+from vulnclaw.ai.orchestration.handoff import (
     build_handoff_document,
     collect_handoff_items,
     write_handoff,
 )
-from vulnclaw.ai.v100.replay import load_steps, parse_curl, validate_step
+from vulnclaw.ai.orchestration.replay import load_steps, parse_curl, validate_step
 
 
 class _Ctx:
@@ -101,7 +101,7 @@ class TestHandoffDocument:
     def test_truncation_is_reported_not_silent(self, monkeypatch):
         """超限必须如实标注 —— 静默丢弃会让外部 AI 误以为"就这些"。"""
         monkeypatch.setattr(
-            "vulnclaw.ai.v100.handoff.settings.handoff_max_clues", 2, raising=False)
+            "vulnclaw.ai.orchestration.handoff.settings.handoff_max_clues", 2, raising=False)
         doc = build_handoff_document(_Orch([_f() for _ in range(5)]))
         assert doc["summary"]["total"] == 2
         assert doc["summary"]["truncated"] == 3

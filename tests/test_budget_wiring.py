@@ -51,7 +51,7 @@ class TestReconBudgetFloor:
         )
 
     def test_single_target_uses_configured_floor(self, monkeypatch):
-        from vulnclaw.ai.v100 import orchestrator as _om
+        from vulnclaw.ai.orchestration import orchestrator as _om
 
         monkeypatch.setattr(_om.settings, "recon_budget_floor_s", 900, raising=False)
         # 2026-09-22：同步 09-21 的"代码强制外层≥内层+300"修正 —— floor 取
@@ -62,7 +62,7 @@ class TestReconBudgetFloor:
         ) == 900.0
 
     def test_default_floor_is_480(self, monkeypatch):
-        from vulnclaw.ai.v100 import orchestrator as _om
+        from vulnclaw.ai.orchestration import orchestrator as _om
 
         monkeypatch.setattr(_om.settings, "recon_budget_floor_s", 480, raising=False)
         # 内层钉到 100s（450 < 480）⇒ floor 由 recon_budget_floor_s 决定 = 480；
@@ -75,7 +75,7 @@ class TestReconBudgetFloor:
     def test_floor_enforced_above_inner_budget(self, monkeypatch):
         """09-21 修正的回归守卫：内层(1200)+300 > floor_seed ⇒ 外层必须被顶到 1500，
         杜绝"深度侦察 1200s 预算永远用不满"（实测代理侧 3048 条流量入池被 900s 外层掐断）。"""
-        from vulnclaw.ai.v100 import orchestrator as _om
+        from vulnclaw.ai.orchestration import orchestrator as _om
 
         monkeypatch.setattr(_om.settings, "recon_budget_floor_s", 480, raising=False)
         monkeypatch.setattr(_om.settings, "deep_recon_timeout_s", 1200, raising=False)
@@ -84,7 +84,7 @@ class TestReconBudgetFloor:
         ) == 1500.0
 
     def test_multi_target_never_below_floor(self, monkeypatch):
-        from vulnclaw.ai.v100 import orchestrator as _om
+        from vulnclaw.ai.orchestration import orchestrator as _om
 
         monkeypatch.setattr(_om.settings, "recon_budget_floor_s", 900, raising=False)
         monkeypatch.setattr(_om.settings, "deep_recon_timeout_s", 600, raising=False)
@@ -253,7 +253,7 @@ class TestAutoTuneLatencyFeedback:
 
     @staticmethod
     def _mk_orch(target="http://t.example.com", max_tasks=None, initial_qps=None):
-        from vulnclaw.ai.v100 import orchestrator as orch_mod
+        from vulnclaw.ai.orchestration import orchestrator as orch_mod
         o = orch_mod.V100Orchestrator.__new__(orch_mod.V100Orchestrator)
         o.target = target
         o.session = None

@@ -32,9 +32,9 @@ MIGRATED_FILES = ("http_engines.py",)
 # 由 _runtime_cache/tmp/gen_whitelist.py 生成）。逐批迁移后从此处删除对应条目。
 NOT_YET_MIGRATED: dict[str, int] = {
     "ad_enum_engine.py": 5,
-    "api_security_engines.py": 4,
+    "api_security_engines.py": 5,
     "api_version.py": 2,
-    "auth_credential_engines.py": 2,
+    "auth_credential_engines.py": 3,
     "auth_idor_engines.py": 3,
     "auth_token_engines.py": 18,
     "auxiliary_engines.py": 11,

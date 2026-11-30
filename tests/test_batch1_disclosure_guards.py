@@ -37,7 +37,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 RECON = ROOT / "src" / "vulnclaw" / "modules" / "recon.py"
-BALANCER = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "provider_balancer.py"
+BALANCER = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "provider_balancer.py"
 PROBE = ROOT / "src" / "vulnclaw" / "core" / "target_capacity_probe.py"
 META = ROOT / "src" / "vulnclaw" / "engines" / "metamorphic_engines.py"
 
@@ -292,7 +292,7 @@ def test_tier_unavailable_log_is_actionable_at_runtime():
     import sys
     if str(ROOT / "src") not in sys.path:
         sys.path.insert(0, str(ROOT / "src"))
-    from vulnclaw.ai.v100.provider_balancer import get_balancer
+    from vulnclaw.ai.orchestration.provider_balancer import get_balancer
 
     b = get_balancer()
     b.init_clients()

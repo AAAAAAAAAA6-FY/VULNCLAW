@@ -22,7 +22,7 @@
 
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_taskgen as T
+from vulnclaw.ai.orchestration.phases import phases_taskgen as T
 
 
 def test_root_path_has_no_path_hint():
@@ -112,7 +112,7 @@ def test_self_target_is_always_an_endpoint():
     """
     import inspect
 
-    from vulnclaw.ai.v100.phases import phases_taskgen as TG
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as TG
 
     src = inspect.getsource(TG._generate_tasks)
     # 断言"目标自身入池"这一动作存在于端点池构造处（行为级守卫见下一条）
@@ -123,7 +123,7 @@ def test_self_target_is_always_an_endpoint():
 
 def test_body_hint_module_exports_probe():
     """探测实现必须真的存在（否则第二证据源永远拿不到正文）。"""
-    from vulnclaw.ai.v100.phases import phases_taskgen as TG
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as TG
 
     assert callable(getattr(TG, "_probe_noparam_body", None))
     assert callable(getattr(TG, "_noparam_body_hint_matches", None))

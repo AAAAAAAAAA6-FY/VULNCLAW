@@ -30,7 +30,7 @@ cost; executes; then records the result against that prediction."
 import asyncio
 import types
 
-from vulnclaw.ai.v100.phases import phases_verify as pv
+from vulnclaw.ai.orchestration.phases import phases_verify as pv
 from vulnclaw.core import adaptive_actions as aa
 from vulnclaw.core import coverage as cov
 from vulnclaw.core import exploit_verify as ev

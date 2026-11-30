@@ -112,6 +112,6 @@ class TestScanOverrideWiring:
         assert has_inv, "scan() 覆写缺业务不变量（路C）调用"
 
     def test_executor_passes_endpoint_pool(self):
-        src = _pl_bl.Path("src/vulnclaw/ai/v100/phases/phases_executor.py").read_text(encoding="utf-8")
+        src = _pl_bl.Path("src/vulnclaw/ai/orchestration/phases/phases_executor.py").read_text(encoding="utf-8")
         assert "endpoints=_global_scan_endpoints(self)" in src, (
             "executor 未向 BusinessLogicEngine.scan 传端点池 ⇒ 不变量只在根 target 跑")

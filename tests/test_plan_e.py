@@ -209,14 +209,14 @@ class _FakeTd:
 # ---------- 证据链 / 审核门消费 ----------
 
 def test_sigma_cross_tool_confirmed():
-    from vulnclaw.ai.v100.phases.phases_report import _sigma_score
+    from vulnclaw.ai.orchestration.phases.phases_report import _sigma_score
     v = _v("SSTI", ai_verdict="真实漏洞", cross_tool_confirmed=True)
     score, _ = _sigma_score(v)
     assert score >= 4  # 交叉实锤(+2) + AI 背书(+2)
 
 
 def test_evidence_chain_includes_cross_tool():
-    from vulnclaw.ai.v100.phases.phases_report import _build_evidence_chain
+    from vulnclaw.ai.orchestration.phases.phases_report import _build_evidence_chain
     v = _v("SSTI", cross_tool_evidence="[Nuclei(ssti) 独立判定命中] 模板 x @ url")
     chain = _build_evidence_chain(v)
     assert any("开源对照" in p for p in chain)

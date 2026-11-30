@@ -493,14 +493,66 @@ def test_impersonate_kill_switch_does_not_consume_budget(imp_stub, tmp_path, mon
     assert imp_stub.calls == []
 
 
-def test_curl_cffi_absence_is_the_documented_boundary():
-    """如实记录边界：本机 curl_cffi 未安装 ⇒ 真实传输路径无法真跑。
+def test_curl_cffi_real_transport_smoke(monkeypatch, tmp_path):
+    """真实传输冒烟（R12）：curl_cffi 可用 ⇒ impersonate 通道对本地真 HTTP 服务真跑。
 
-    该断言把"边界"钉住：一旦环境装上 curl_cffi，本用例会红，提醒把 F 组升级为
-    真实传输真跑（而不是让"桩会话"悄悄冒充成真实验证）。
+    取代旧的「未安装边界钉」：边界翻转后的升级方式不是改断言，而是补真跑用例——
+    本机起线程 HTTP 服务，真实 curl_cffi 会话发出 GET/POST，服务端回显校验 ⇒
+    桩从此不能冒充真实验证。未安装 ⇒ skip（「没跑」绝不冒充「没问题」）。
     """
-    assert IMP.CURL_CFFI_AVAILABLE is False, (
-        "curl_cffi 已可用 ⇒ 请把 impersonate 组升级为真实传输真跑（当前为桩传输）")
+    if not IMP.CURL_CFFI_AVAILABLE:
+        pytest.skip("curl_cffi 未安装 ⇒ 真实传输冒烟不可执行（如需覆盖请安装 curl_cffi）")
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    monkeypatch.setattr(_settings, "http_max_requests_per_target", 10)
+    monkeypatch.setattr(_settings, "http_budget_auto_enabled", False)
+    monkeypatch.setattr(_settings, "kill_switch_file", str(tmp_path / "NO_KILL_SWITCH"))
+    HC.reset_kill_switch_cache()
+    U.reset_http_budget()
+
+    seen = {}
+
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = ("impersonate-ok " + self.path).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            seen["post_body"] = self.rfile.read(n).decode("utf-8", "replace")
+            seen["post_ua"] = self.headers.get("User-Agent", "")
+            body = b"post-ok"
+            self.send_response(201)
+            self.send_header("Content-Length", "7")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a, **k):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        pool = IMP.get_impersonate_pool()
+        assert len(pool) > 0, "指纹池为空 ⇒ curl_cffi 会话构建失败（真实通道不可用）"
+        res_get = asyncio.run(IMP.impersonate_request("GET", f"http://127.0.0.1:{port}/probe?x=1"))
+        assert res_get is not None, "真实 curl_cffi 通道返回 None（会话构建失败或闸门误拦）"
+        status, text, _headers = res_get
+        assert status == 200 and "impersonate-ok /probe" in text, (status, text[:120])
+        res_post = asyncio.run(IMP.impersonate_request("POST", f"http://127.0.0.1:{port}/submit", data="k=v"))
+        assert res_post is not None and res_post[0] == 201, res_post
+        assert seen.get("post_body") == "k=v", seen
+        assert (seen.get("post_ua") or "").strip(), "真实通道应携带 UA（impersonate 指纹语义）"
+    finally:
+        srv.shutdown()
+        srv.server_close()
 
 
 # ============================================================ G 静态接线守卫

@@ -16,7 +16,7 @@ param_mining 回灌…），任何低档任务都会永远排在队尾。本测�
 """
 import pytest
 
-from vulnclaw.ai.v100.smart_queue import (
+from vulnclaw.ai.orchestration.smart_queue import (
     _STARVATION_AGING_CAP,
     _STARVATION_AGING_STEP,
     SmartTaskQueue,

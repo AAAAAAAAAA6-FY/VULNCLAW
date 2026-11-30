@@ -242,3 +242,68 @@ def test_weak_admin_oracle_excludes_the_credential_literal():
         )
     for pat in decl.detect.compiled():
         assert pat.search("<pre>auth failed</pre>") is None
+
+
+# ---------------------------------------------------------------- 5. 错误页字面量回显降级守卫（2026-11-29 vulhub 实测）
+# 背景：vulhub struts2:2.3.30 / solr:8.11.0 路径注入 → Jetty 4xx/5xx 错误页同时含
+# 框架栈指纹（regex 命中）与 payload 字面量（被 URL 解码后）→ struts2_ognl Critical FP
+# + xss_reflect High FP。守卫：_judge 在 status>=400 且响应体含 payload 原文时降级不判。
+import asyncio as _asyncio
+
+from vulnclaw.core.vulnspec import get_spec as _get_spec
+from vulnclaw.core.vulnspec.runner import SpecRunner as _SpecRunner
+
+
+def _judge_err_page(spec_id: str, err_page: str, payload: str, status: int = 500):
+    """直接喂 _judge：错误页（含 payload 字面量 + 框架指纹）必须不判命中。"""
+    decl = _get_spec(spec_id)
+    runner = _SpecRunner()
+    hit, _evidence = runner._judge(
+        decl, payload, (status, err_page), (200, "ok"), 0.0, {},
+    )
+    return hit
+
+
+JETTY_STRUTS_500 = (
+    "<html><head><title>Error 500 Action [3] does not match allowed action"
+    " names pattern [[a-zA-Z0-9._!/\\-]*]!</title></head>"
+    "<body><h2>HTTP ERROR 500</h2><pre>    Action [3] does not match allowed"
+    " action names pattern [[a-zA-Z0-9._!/\\-]*]!</pre>"
+    "<h3>Caused by:</h3><pre>org.apache.struts2.dispatcher.mapper.DefaultActionMapper"
+    " at org.apache.struts2...</pre></body></html>"
+)
+
+JETTY_404_URI_TABLE = (
+    "<html><head><title>Error 404 Not Found</title></head>"
+    '<body><h2>HTTP ERROR 404</h2><table><tr><th>URI:</th><td>/%22%3E%3Cscript%3Ealert(1)%3C/script%3E</td></tr>'
+    "</table></body></html>"
+)
+
+
+def test_error_page_literal_echo_kills_ognl_regex_hit():
+    """真值锚点：OGNL 求值成功时表达式被替换成结果，错误页里不会再有 payload 字面量。"""
+    assert _judge_err_page("struts2_ognl", JETTY_STRUTS_500, "3", 500) is False
+
+
+def test_error_page_literal_echo_kills_reflect_hit():
+    """Jetty 404 URI 表格回显 alert(1)（URL 解码后）⇒ xss_reflect 不得判 High。"""
+    assert _judge_err_page("xss_reflect", JETTY_404_URI_TABLE,
+                           '"><script>alert(1)</script>', 404) is False
+
+
+def test_error_page_guard_keeps_true_positive_on_2xx():
+    """守卫只降级 4xx/5xx：真实求值回显（200 + 求值结果、无 payload 字面量）必须仍命中。"""
+    decl = _get_spec("struts2_ognl")
+    runner = _SpecRunner()
+    real_page = 'ognl.OgnlException: Source is null for getProperty(null, "x")'
+    hit, _ = runner._judge(decl, "3", (500, real_page), (200, "ok"), 0.0, {})
+    assert hit is True, "真实 OGNL 异常页（无 payload 字面量）被误杀 ⇒ 守卫过宽"
+
+
+def test_error_page_guard_not_triggered_on_baseline_payload_free():
+    """payload 不在错误页里（纯框架指纹）⇒ 原判据行为保持（真 OGNL 异常仍可命中）。"""
+    assert _judge_err_page(
+        "struts2_ognl",
+        'ognl.OgnlException: ...\n at org.apache.struts2.components.Component.getValue',
+        "3", 500,
+    ) is True

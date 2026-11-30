@@ -53,7 +53,7 @@ async def test_iterative_explorer_bypasses_http_dedup(monkeypatch):
     """_iterative_api_explorer 把 status!=200 直接丢弃：去重返回的 0 会让整页消失。"""
     from types import SimpleNamespace
 
-    from vulnclaw.ai.v100.phases import phases_recon as pr
+    from vulnclaw.ai.orchestration.phases import phases_recon as pr
 
     calls = []
 

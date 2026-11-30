@@ -558,14 +558,14 @@ class TestPluginEventAnchorsWired:
     """锚点守卫：钉住「3 个扫描链路锚点真的插上了」这一事实。
 
     背景：派发侧（`dispatch_plugin_event` / `_sync`）早就实现并有契约守卫，
-    但 `ai/v100/orchestrator.py` 的 3 个调用锚点长期缺失 ⇒ **扫描过程中一个事件都不会产生**。
+    但 `ai/orchestration/orchestrator.py` 的 3 个调用锚点长期缺失 ⇒ **扫描过程中一个事件都不会产生**。
     `WIRING_DONE.md` 因此把插件派发判为 PARTIAL；本类把「锚点已插」变成机械事实，
     防止再次回退成「能力可用、锚点待插」的静默失能形态。
 
     用 AST 而非文本 grep：避免把注释/字符串/docstring 里的提及当成真实调用。
     """
 
-    _ORCH = "src/vulnclaw/ai/v100/orchestrator.py"
+    _ORCH = "src/vulnclaw/ai/orchestration/orchestrator.py"
     _EVENTS = ("on_scan_start", "on_vuln_found", "on_scan_end")
 
     def _dispatch_calls(self):
@@ -635,7 +635,9 @@ class TestPluginEventAnchorsWired:
         """
         root = Path(__file__).resolve().parents[1]
         src = (root / self._ORCH).read_text(encoding="utf-8")
-        anchor3 = src[src.index("插件事件 #3"):]
+        # 2026-11-17: anchor updated to the English comment (comment cleanup
+        # translated the plugin-event markers; the anchor ③ semantics are intact).
+        anchor3 = src[src.index("Plugin event #3"):]
         anchor3 = anchor3[: anchor3.index("return report") if "return report" in anchor3 else len(anchor3)]
         assert "coverage_verdict" in anchor3 or "get_coverage_ledger" in anchor3, (
             "锚点③ 未从覆盖账本取 complete ⇒ 会伪造扫描完成度"

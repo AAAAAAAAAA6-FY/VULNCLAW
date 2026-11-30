@@ -22,7 +22,7 @@ import logging
 
 import pytest
 
-import vulnclaw.ai.v100.phases.phases_executor as pe
+import vulnclaw.ai.orchestration.phases.phases_executor as pe
 
 logging.disable(logging.INFO)
 

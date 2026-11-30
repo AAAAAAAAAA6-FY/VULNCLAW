@@ -71,7 +71,7 @@ class TestQueueDeterminism:
         ]
 
     async def _drain(self, bandit, priority=5):
-        from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+        from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
         q = SmartTaskQueue(max_size=1000, bandit=bandit)
         for t in self._tasks():
@@ -90,7 +90,7 @@ class TestQueueDeterminism:
     def test_candidate_fingerprint_identical_across_two_queues(self):
         """同输入两次构造候选集 ⇒ 指纹相同（回放的前提）。"""
         async def go():
-            from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+            from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
             fps = []
             for _ in range(2):
@@ -108,7 +108,7 @@ class TestQueueDeterminism:
     def test_candidate_fingerprint_ignores_enqueue_order(self):
         """入队顺序颠倒 ⇒ 候选集指纹仍相同（集合语义）。"""
         async def go():
-            from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+            from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
             out = []
             for seq in (self._tasks(), list(reversed(self._tasks()))):
@@ -135,7 +135,7 @@ class TestQueueDeterminism:
     def test_replay_note_does_not_touch_priority(self):
         """留痕只读：候选明细里的 priority 是**副本**，改它不得影响队列内任务对象。"""
         async def go():
-            from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+            from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
             q = SmartTaskQueue(max_size=100, bandit=None)
             for t in self._tasks():
@@ -152,7 +152,7 @@ class TestQueueDeterminism:
     def test_flush_is_idempotent_and_one_line(self):
         """`flush_replay_record` 幂等：重复触发只落一条。"""
         async def go():
-            from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+            from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
             q = SmartTaskQueue(max_size=100, bandit=None)
             for t in self._tasks():
@@ -174,7 +174,7 @@ class TestQueueDeterminism:
     def test_production_done_flushes_once(self):
         """封板即落记录，且候选数 = 实际入队数（两次封板不得落两条）。"""
         async def go():
-            from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+            from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
             q = SmartTaskQueue(max_size=100, bandit=None)
             for t in self._tasks():
@@ -199,7 +199,7 @@ class TestQueueDeterminism:
         """
         import ast
 
-        path = os.path.join(_SRC, "vulnclaw", "ai", "v100", "smart_queue.py")
+        path = os.path.join(_SRC, "vulnclaw", "ai", "orchestration", "smart_queue.py")
         with open(path, encoding="utf-8") as f:
             src = f.read()
         tree = ast.parse(src)
@@ -222,7 +222,7 @@ class TestQueueDeterminism:
         assert not bad, f"smart_queue.py 出现随机 API 调用 {bad} —— 需重新评估 P2-9"
 
         # 反向确认：非确定性确实来自 bandit（仓库里 betavariate 的调用点）
-        with open(os.path.join(_SRC, "vulnclaw", "ai", "v100", "bandit.py"),
+        with open(os.path.join(_SRC, "vulnclaw", "ai", "orchestration", "bandit.py"),
                   encoding="utf-8") as f:
             bandit_src = f.read()
         assert "betavariate" in bandit_src, (
@@ -242,7 +242,7 @@ class TestQueueDeterminism:
           · 不同 seed ⇒ 不同 p ⇒ 不同出队序（证明它真的在影响调度）
         不写"跑两次看是否不同"（那会 flaky）。
         """
-        from vulnclaw.ai.v100.bandit import ContextualBandit, key_from_task
+        from vulnclaw.ai.orchestration.bandit import ContextualBandit, key_from_task
 
         async def order_with_seed(seed):
             b = ContextualBandit(influence=2, seed=seed)
@@ -266,7 +266,7 @@ class TestQueueDeterminism:
         导致同目标三轮扫出三个候选优先级集合（vulns 极差 15、发现集波动 17.4%）。
         现在改为按 (key, hits, fails) 派生确定性子种子 ⇒ 生产扫描默认可复现。
         """
-        from vulnclaw.ai.v100.bandit import ContextualBandit, key_from_task
+        from vulnclaw.ai.orchestration.bandit import ContextualBandit, key_from_task
 
         def _fresh():
             b = ContextualBandit(influence=2)   # 不传 seed
@@ -281,10 +281,10 @@ class TestQueueDeterminism:
 
     def test_bandit_strategy_snapshot_recorded(self):
         """有 bandit 时策略快照必须带 state 指纹（回放要判断"策略是否同一份"）。"""
-        from vulnclaw.ai.v100.bandit import ContextualBandit, key_from_task
+        from vulnclaw.ai.orchestration.bandit import ContextualBandit, key_from_task
 
         async def go():
-            from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+            from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
             b = ContextualBandit(influence=2)
             for t in self._tasks():
@@ -303,10 +303,10 @@ class TestQueueDeterminism:
 
     def test_bandit_state_change_changes_strategy_fingerprint(self):
         """策略内容变了（同 key 再记一次 fail）⇒ 策略指纹必须变。"""
-        from vulnclaw.ai.v100.bandit import ContextualBandit, key_from_task
+        from vulnclaw.ai.orchestration.bandit import ContextualBandit, key_from_task
 
         async def snap(extra_fail: bool):
-            from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+            from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
             b = ContextualBandit(influence=2)
             for t in self._tasks():

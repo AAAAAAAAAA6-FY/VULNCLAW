@@ -111,7 +111,7 @@ def test_budget_gate_semantics():
 # ==========================================================================
 def test_tier_codes_resolve_to_real_providers():
     """每个档位的模型码都必须匹配到 provider 条目（不得静默回退全量池）。"""
-    from vulnclaw.ai.v100.provider_balancer import ProviderBalancer
+    from vulnclaw.ai.orchestration.provider_balancer import ProviderBalancer
 
     balancer = ProviderBalancer()
     pool_models = sorted(str(c.get("model", "")).strip()
@@ -131,7 +131,7 @@ def test_every_enabled_model_is_in_provider_pool():
     这是比上一条更强的断言：它直接在"配置启用"与"路由可见"之间建等式，
     任何一边新增模型而另一边没跟上，立刻红。
     """
-    from vulnclaw.ai.v100.provider_balancer import ProviderBalancer
+    from vulnclaw.ai.orchestration.provider_balancer import ProviderBalancer
 
     balancer = ProviderBalancer()
     pool_models = {str(c.get("model", "")).strip()

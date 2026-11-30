@@ -49,9 +49,9 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-REPORT_PY = REPO_ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_report.py"
+REPORT_PY = REPO_ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_report.py"
 GEN_PY = REPO_ROOT / "src" / "vulnclaw" / "core" / "report_generator.py"
-VERIFY_PY = REPO_ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_verify.py"
+VERIFY_PY = REPO_ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_verify.py"
 RUNNER_PY = REPO_ROOT / "src" / "vulnclaw" / "runners" / "scan_runner.py"
 
 
@@ -94,7 +94,7 @@ def _run_split(monkeypatch, vulns):
     `exec`，结果 `IndentationError: unindent does not match any outer indentation level`
     —— 嵌套 try 块的源码切片不保证可独立编译。教训：**测生产函数，不要切生产源码**。
     """
-    from vulnclaw.ai.v100.phases.phases_report import split_severity_by_verdict
+    from vulnclaw.ai.orchestration.phases.phases_report import split_severity_by_verdict
 
     sc_conf, vs = split_severity_by_verdict(vulns)
     return {"severity_stats_confirmed": sc_conf, "verdict_stats": vs,
@@ -102,7 +102,7 @@ def _run_split(monkeypatch, vulns):
 
 
 def _all_stats(vulns):
-    from vulnclaw.ai.v100.phases.phases_report import _norm_severity, _SEVERITY_BUCKETS
+    from vulnclaw.ai.orchestration.phases.phases_report import _norm_severity, _SEVERITY_BUCKETS
 
     out = dict.fromkeys(_SEVERITY_BUCKETS, 0)
     for v in vulns:

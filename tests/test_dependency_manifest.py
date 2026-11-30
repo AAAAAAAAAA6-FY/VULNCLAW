@@ -94,6 +94,10 @@ def _stop(srv):
 
 def _run_scan(routes, path):
     srv = _serve(routes)
+    # 本套件聚焦自研 DANGEROUS_PACKAGES 判定路径（零网络口径）：osv-scanner 二进制
+    # 探测打桩为缺失；外包分支专项单测见下方 _run_scan_with_osv 组（2026-11-25 接线）。
+    _orig_resolve = DependencyManifestEngine._resolve_osv_binary
+    DependencyManifestEngine._resolve_osv_binary = staticmethod(lambda: "")
     try:
         base = "http://127.0.0.1:%d" % srv.server_address[1]
         eng = DependencyManifestEngine()
@@ -106,6 +110,7 @@ def _run_scan(routes, path):
 
         return asyncio.run(_go())
     finally:
+        DependencyManifestEngine._resolve_osv_binary = _orig_resolve
         _stop(srv)
 
 
@@ -185,3 +190,169 @@ def test_malformed_json_baseline_survives():
     assert all("依赖清单泄露" in f.get("type", "") for f in findings), findings
     assert all(not f.get("packages") for f in findings), findings
     assert all(f.get("severity") == "Medium" for f in findings), findings
+
+
+# ────────────────── osv-scanner 外包分支（2026-11-25，mock 零网络零进程）──────────────────
+
+_OSV_JSON_HIT = json.dumps({
+    "results": [{
+        "source": {"path": "/tmp/requirements.txt", "type": "lockfile"},
+        "packages": [{
+            "package": {"name": "django", "version": "3.0.0"},
+            "vulnerabilities": [
+                {"id": "GHSA-test-0001", "database_specific": {"severity": "HIGH"}},
+                {"id": "CVE-2022-28346"},
+                {"id": "CVE-2022-28347"},
+            ],
+            "groups": [],
+        }],
+    }],
+})
+
+# 外包成功且真正扫到包但 0 命中 ⇒ 权威干净（packages 里必须有实际提取的包）
+_OSV_JSON_CLEAN = json.dumps({"results": [{"packages": [
+    {"package": {"name": "flask", "version": "99.0"}, "vulnerabilities": [], "groups": []},
+]}]})
+
+
+def _run_scan_with_osv(routes, path, fake_run_tool=None, resolve=None):
+    """_run_scan 变体：可注入 osv 二进制解析与 run_tool 假实现（零网络、零进程）。
+
+    resolve=None ⇒ 打桩为假二进制路径（激活外包分支但绝不真跑）；resolve 返回空串
+    ⇒ 外包分支关闭（模拟缺二进制）。fake_run_tool 必须提供，否则真 run_tool 会被调到。
+    """
+    srv = _serve(routes)
+    try:
+        base = "http://127.0.0.1:%d" % srv.server_address[1]
+        eng = DependencyManifestEngine()
+        _orig_resolve = DependencyManifestEngine._resolve_osv_binary
+        DependencyManifestEngine._resolve_osv_binary = staticmethod(
+            (lambda: "fake-osv-scanner.exe") if resolve is None else resolve)
+        import vulnclaw.core.tool_registry as _tr
+        _orig_run_tool = _tr.run_tool
+        if fake_run_tool is not None:
+            _tr.run_tool = fake_run_tool
+        try:
+            import aiohttp
+            async def _go():
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+                    return await eng.scan(base + path, session=session)
+            return asyncio.run(_go())
+        finally:
+            DependencyManifestEngine._resolve_osv_binary = _orig_resolve
+            _tr.run_tool = _orig_run_tool
+    finally:
+        _stop(srv)
+
+
+def test_parse_osv_json_severity_and_reason():
+    d = DependencyManifestEngine._parse_osv_json(_OSV_JSON_HIT)
+    assert len(d) == 1
+    name, version, sev, reason = d[0]
+    assert (name, version, sev) == ("django", "3.0.0", "High")
+    assert "GHSA-test-0001" in reason and "OSV" in reason
+    assert DependencyManifestEngine._parse_osv_json(_OSV_JSON_CLEAN) == []
+    assert DependencyManifestEngine._parse_osv_json("not json at all") == []
+    assert DependencyManifestEngine._parse_osv_json("") == []
+
+
+def test_parse_osv_json_groups_max_severity_path():
+    """实测结构回归（2026-11-25 对真实 v2.7.1 输出取证）：PYSEC 族 vuln 记录无
+    database_specific/severity 字段，档位只在 groups[].max_severity（数值 CVSS）。"""
+    raw = json.dumps({
+        "results": [{
+            "packages": [{
+                "package": {"name": "django", "version": "3.0.0"},
+                "groups": [
+                    {"ids": ["PYSEC-2020-31", "GHSA-wpjr-j57x-wxfw"], "max_severity": "9.8"},
+                    {"ids": ["PYSEC-2020-32"], "max_severity": "3.1"},
+                ],
+                "vulnerabilities": [{"id": "PYSEC-2020-31"}, {"id": "PYSEC-2020-32"}],
+            }],
+        }],
+    })
+    d = DependencyManifestEngine._parse_osv_json(raw)
+    assert len(d) == 1
+    name, version, sev, reason = d[0]
+    assert (name, version) == ("django", "3.0.0")
+    assert sev == "Critical", f"groups max_severity 9.8 ⇒ Critical，实际 {sev}"
+    assert "PYSEC-2020-31" in reason and "9.8" in reason
+    assert "2 组" in reason, reason
+
+
+def test_osv_branch_mock_hit():
+    """外包命中：假 run_tool 喂 OSV JSON ⇒ 版本级 finding 以 osv-scanner 为判定源。"""
+    captured = {}
+
+    async def _fake_run_tool(name, args=None, timeout=None, **kw):
+        captured["name"] = name
+        captured["args"] = list(args or [])
+        return {"success": True, "returncode": 1, "stdout": _OSV_JSON_HIT, "stderr": ""}
+
+    findings = _run_scan_with_osv({"/requirements.txt": (200, "django==3.0.0\n", "text/plain")},
+                                  "/requirements.txt", fake_run_tool=_fake_run_tool)
+    danger = [f for f in findings if f.get("packages")]
+    assert danger and len(danger) == 1, findings
+    f0 = danger[0]
+    assert f0["severity"] == "High"
+    assert any(p["name"] == "django" and p["version"] == "3.0.0" for p in f0["packages"])
+    assert "osv-scanner" in (f0.get("evidence") or "")
+    # 治理网契约：run_tool("osv-scanner") + scan source --lockfile=<tmp> --format json
+    assert captured["name"] == "osv-scanner"
+    assert captured["args"][:2] == ["scan", "source"]
+    assert any(a.startswith("--lockfile=") for a in captured["args"])
+    assert "--format" in captured["args"] and "json" in captured["args"]
+    # 临时 lockfile 已清理
+    lock = [a for a in captured["args"] if a.startswith("--lockfile=")][0].split("=", 1)[1]
+    import os as _os
+    assert not _os.path.exists(lock), f"临时 lockfile 未清理: {lock}"
+
+
+def test_osv_missing_binary_falls_back_builtin():
+    """缺二进制 ⇒ 维持自研 DANGEROUS_PACKAGES 路径（fail-closed 铁律）。"""
+    findings = _run_scan_with_osv({"/requirements.txt": (200, "django==3.0.0\n", "text/plain")},
+                                  "/requirements.txt", resolve=lambda: "")
+    danger = [f for f in findings if f.get("packages")]
+    assert danger, "自研表必须兜底（django<3.2.12 ⇒ High）"
+    assert "危险包特征" in (danger[0].get("evidence") or ""), danger[0].get("evidence")
+
+
+def test_osv_scan_failure_falls_back_builtin():
+    """osv 扫描失败（rc=2 无输出）⇒ fail-closed 回退自研表，绝不空转。"""
+
+    async def _fake_run_tool(name, args=None, timeout=None, **kw):
+        return {"success": False, "returncode": 2, "stdout": "", "stderr": "boom"}
+
+    findings = _run_scan_with_osv({"/requirements.txt": (200, "django==3.0.0\n", "text/plain")},
+                                  "/requirements.txt", fake_run_tool=_fake_run_tool)
+    danger = [f for f in findings if f.get("packages")]
+    assert danger and "危险包特征" in (danger[0].get("evidence") or "")
+
+
+def test_osv_clean_lockfile_is_authoritative():
+    """外包成功且 OSV 无命中 ⇒ 以 OSV 精确区间为准（版本级判定外包语义）。"""
+
+    async def _fake_run_tool(name, args=None, timeout=None, **kw):
+        return {"success": True, "returncode": 0, "stdout": _OSV_JSON_CLEAN, "stderr": ""}
+
+    findings = _run_scan_with_osv({"/requirements.txt": (200, "django==3.0.0\n", "text/plain")},
+                                  "/requirements.txt", fake_run_tool=_fake_run_tool)
+    # 基线「信息暴露」仍在（引擎保清单暴露检测），但版本级 finding 无
+    assert any("信息暴露" in f.get("type", "") for f in findings)
+    assert not [f for f in findings if f.get("packages")]
+
+
+def test_osv_zero_packages_inconclusive_falls_back_builtin():
+    """扫描器提取 0 包（格式嗅探失败/内容解析不出包）⇒ 结论不可信 ⇒ fail-closed 回退自研表。
+
+    fail-open 红线：绝不把「没解析出来」当成「干净」去压制自研 DANGEROUS_PACKAGES 判定。
+    """
+
+    async def _fake_run_tool(name, args=None, timeout=None, **kw):
+        return {"success": True, "returncode": 0, "stdout": json.dumps({"results": []}), "stderr": ""}
+
+    findings = _run_scan_with_osv({"/requirements.txt": (200, "django==3.0.0\n", "text/plain")},
+                                  "/requirements.txt", fake_run_tool=_fake_run_tool)
+    danger = [f for f in findings if f.get("packages")]
+    assert danger and "危险包特征" in (danger[0].get("evidence") or ""), \
+        "0 包提取必须回退自研表产出 django 命中"

@@ -176,7 +176,7 @@ class TestDbmsInference:
     """recon 指纹 → sqlmap `--dbms`（原先从不传指纹）。"""
 
     def test_common_dbms(self):
-        from vulnclaw.ai.v100.phases.phases_executor import _dbms_from_tech
+        from vulnclaw.ai.orchestration.phases.phases_executor import _dbms_from_tech
 
         assert _dbms_from_tech(["MySQL 8.0.32"]) == "mysql"
         assert _dbms_from_tech(["mariadb"]) == "mysql"
@@ -187,7 +187,7 @@ class TestDbmsInference:
 
     def test_non_sql_and_unknown_return_empty(self):
         """非 SQL 数据（MongoDB）与识别不出时返回空串 —— 不能给 sqlmap 传错方言。"""
-        from vulnclaw.ai.v100.phases.phases_executor import _dbms_from_tech
+        from vulnclaw.ai.orchestration.phases.phases_executor import _dbms_from_tech
 
         assert _dbms_from_tech(["MongoDB"]) == ""
         assert _dbms_from_tech(["nginx", "PHP"]) == ""

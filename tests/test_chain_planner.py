@@ -13,7 +13,7 @@
 """
 import pytest
 
-from vulnclaw.ai.v100.planning import (
+from vulnclaw.ai.orchestration.planning import (
     CHAIN_VULN_TYPE,
     Capability,
     build_capabilities,
@@ -269,7 +269,7 @@ class _Stub:
 @pytest.mark.asyncio
 async def test_line_default_not_reported(monkeypatch):
     """默认（auto=False）⇒ **不进报告**，但**不静默消失**：必须进待复核台账。"""
-    monkeypatch.setattr("vulnclaw.ai.v100.planning.line._flag",
+    monkeypatch.setattr("vulnclaw.ai.orchestration.planning.line._flag",
                         lambda name, default: default)          # 全部默认（auto=False）
     stub = _Stub({**_ir(), "target": "http://t"})
     stub._recon_brief = {"target": "http://t", "business_ir": _ir()}
@@ -294,7 +294,7 @@ async def test_line_auto_report_and_fail_closed(monkeypatch):
             return True
         return default
 
-    monkeypatch.setattr("vulnclaw.ai.v100.planning.line._flag", _flag)
+    monkeypatch.setattr("vulnclaw.ai.orchestration.planning.line._flag", _flag)
     stub = _Stub(None)
     stub._recon_brief = {"target": "http://t", "business_ir": _ir()}
     stub.findings = [{"type": "信息泄露", "url": "http://t/api/role"}]
@@ -352,7 +352,7 @@ def test_default_flag_returns_false_for_auto_report():
     用 `default=True` 调用 ⇒ 断言的是 settings 的真实值，而不是兜底参数
     （否则默认值被改回 True 时用例仍会绿）。
     """
-    from vulnclaw.ai.v100.planning.line import _flag
+    from vulnclaw.ai.orchestration.planning.line import _flag
     assert _flag("chain_planner_auto_report", True) is False
 
 
@@ -360,7 +360,7 @@ def test_env_knob_still_can_enable(monkeypatch):
     """旋钮仍可**打开**（默认 False 不是硬编码，必须可被 env/设置覆盖）。"""
     from vulnclaw.core.settings import settings
     monkeypatch.setattr(settings, "chain_planner_auto_report", True, raising=False)
-    from vulnclaw.ai.v100.planning.line import _flag
+    from vulnclaw.ai.orchestration.planning.line import _flag
     assert _flag("chain_planner_auto_report", False) is True
 
 
@@ -390,7 +390,7 @@ async def test_auto_off_chains_go_to_pending_review_not_findings(monkeypatch):
             return False                                        # 显式关掉自动入账
         return default
 
-    monkeypatch.setattr("vulnclaw.ai.v100.planning.line._flag", _flag)
+    monkeypatch.setattr("vulnclaw.ai.orchestration.planning.line._flag", _flag)
     stub = _Stub(None)
     stub._recon_brief = {"target": "http://t", "business_ir": _ir()}
     made = await run_chain_planner_line(stub)

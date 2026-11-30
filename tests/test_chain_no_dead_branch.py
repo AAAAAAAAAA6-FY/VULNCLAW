@@ -10,7 +10,7 @@
 ----------------------------------------
 本仓库反复长出「写得很好、测试全绿、生产永不调用」的模块。攻击链这块实测到 2 例：
 
-  ① `ai/v100/correlate.py::correlate_findings` —— AI 语义关联层。模块 300+ 行、
+  ① `ai/orchestration/correlate.py::correlate_findings` —— AI 语义关联层。模块 300+ 行、
      自带 `tests/test_correlate.py`（6 个用例全绿），但 `src/` 内除自身
      `__all__` 与 `def` 外**零引用** ⇒ 整层从未跑过。
   ② `planning/chain_verifier.execute_chain` —— 真执行通路。只被
@@ -42,18 +42,18 @@ SRC = os.path.join(REPO_ROOT, "src")
 #: 新增链模块时**必须**在这里登记，否则它就是一出生就死。
 #: 只登记**对外入口**：模块内部的辅助函数不该在这里（否则会假红）。
 CHAIN_SYMBOLS: Dict[str, str] = {
-    "correlate_findings": "vulnclaw/ai/v100/correlate.py",
-    "run_chain_planner_line": "vulnclaw/ai/v100/planning/line.py",
-    "plan_chains": "vulnclaw/ai/v100/planning/planner.py",
-    "verify_chain": "vulnclaw/ai/v100/planning/chain_verifier.py",
-    "execute_chain": "vulnclaw/ai/v100/planning/chain_verifier.py",
-    "dry_run": "vulnclaw/ai/v100/planning/chain_verifier.py",
-    "parse_chain_paths": "vulnclaw/ai/v100/planning/capabilities.py",
-    "path_is_evidence_backed": "vulnclaw/ai/v100/planning/capabilities.py",
-    "build_capabilities": "vulnclaw/ai/v100/planning/capabilities.py",
-    "_run_chain_router": "vulnclaw/ai/v100/phases/phases_executor.py",
-    "_chain_ssrf": "vulnclaw/ai/v100/phases/phases_executor.py",
-    "_chain_upload": "vulnclaw/ai/v100/phases/phases_executor.py",
+    "correlate_findings": "vulnclaw/ai/orchestration/correlate.py",
+    "run_chain_planner_line": "vulnclaw/ai/orchestration/planning/line.py",
+    "plan_chains": "vulnclaw/ai/orchestration/planning/planner.py",
+    "verify_chain": "vulnclaw/ai/orchestration/planning/chain_verifier.py",
+    "execute_chain": "vulnclaw/ai/orchestration/planning/chain_verifier.py",
+    "dry_run": "vulnclaw/ai/orchestration/planning/chain_verifier.py",
+    "parse_chain_paths": "vulnclaw/ai/orchestration/planning/capabilities.py",
+    "path_is_evidence_backed": "vulnclaw/ai/orchestration/planning/capabilities.py",
+    "build_capabilities": "vulnclaw/ai/orchestration/planning/capabilities.py",
+    "_run_chain_router": "vulnclaw/ai/orchestration/phases/phases_executor.py",
+    "_chain_ssrf": "vulnclaw/ai/orchestration/phases/phases_executor.py",
+    "_chain_upload": "vulnclaw/ai/orchestration/phases/phases_executor.py",
 }
 
 #: 模块内部辅助函数 → 由哪个**已接线入口**覆盖。
@@ -61,8 +61,8 @@ CHAIN_SYMBOLS: Dict[str, str] = {
 #: ② 入口一旦消失，它们一起进 ALLOWED_DEAD 审查。
 INTERNAL_HELPERS: Dict[str, Tuple[str, str]] = {
     # 辅助函数: (定义文件, 覆盖它的已接线入口)
-    "build_chain_finding": ("vulnclaw/ai/v100/correlate.py", "correlate_findings"),
-    "parse_chains": ("vulnclaw/ai/v100/correlate.py", "correlate_findings"),
+    "build_chain_finding": ("vulnclaw/ai/orchestration/correlate.py", "correlate_findings"),
+    "parse_chains": ("vulnclaw/ai/orchestration/correlate.py", "correlate_findings"),
 }
 
 #: 允许"当前无生产调用点"的符号 → **必须**说明理由与恢复条件。
@@ -221,11 +221,11 @@ class TestNoChainDeadBranch:
         """
         import inspect
 
-        import vulnclaw.ai.v100.orchestrator as orch
+        import vulnclaw.ai.orchestration.orchestrator as orch
 
-        src = io.open(os.path.join(SRC, "vulnclaw/ai/v100/orchestrator.py"),
+        src = io.open(os.path.join(SRC, "vulnclaw/ai/orchestration/orchestrator.py"),
                       encoding="utf-8", errors="replace").read()
-        from vulnclaw.ai.v100 import phases
+        from vulnclaw.ai.orchestration import phases
 
         exported = set()
         for mod in phases._PHASES:
@@ -263,17 +263,17 @@ class TestNoChainDeadBranch:
         这条对应实测到的真实缺陷：correlate 层写了 300+ 行、单元测试 6 个全绿，
         但生产零调用点。这里一次性钉住三个环节，缺任一环即红。
         """
-        import vulnclaw.ai.v100.orchestrator as orch
-        from vulnclaw.ai.v100 import phases
+        import vulnclaw.ai.orchestration.orchestrator as orch
+        from vulnclaw.ai.orchestration import phases
 
-        src = io.open(os.path.join(SRC, "vulnclaw/ai/v100/orchestrator.py"),
+        src = io.open(os.path.join(SRC, "vulnclaw/ai/orchestration/orchestrator.py"),
                       encoding="utf-8", errors="replace").read()
         assert "self._run_ai_correlate()" in src, "orchestrator 必须调用 ai_correlate 线"
         assert "_run_ai_correlate" in phases._taskgen.__all__, (
             "必须在 phases_taskgen.__all__ 里，否则 bind_phase_methods 不绑定")
 
         # 该方法内部必须真的调用 correlate_findings（不是空壳）
-        tsrc = io.open(os.path.join(SRC, "vulnclaw/ai/v100/phases/phases_taskgen.py"),
+        tsrc = io.open(os.path.join(SRC, "vulnclaw/ai/orchestration/phases/phases_taskgen.py"),
                        encoding="utf-8", errors="replace").read()
         body = tsrc.split("async def _run_ai_correlate", 1)[1][:4000]
         assert "correlate_findings(self)" in body, (
@@ -418,7 +418,7 @@ class TestChainExecutionWiring:
 
     def test_step_runner_reports_unregistered_step_as_not_run(self):
         """未登记执行器的步骤必须记 not_run —— **绝不**假装成功。"""
-        from vulnclaw.ai.v100.planning import line as L
+        from vulnclaw.ai.orchestration.planning import line as L
 
         class _Step:
             capability_id = "chain:no_such_step"
@@ -435,14 +435,14 @@ class TestChainExecutionWiring:
         assert "no_executor_for_step" in str(r.get("reason"))
 
     def test_unexecuted_chain_is_never_proven(self):
-        from vulnclaw.ai.v100.planning import line as L
+        from vulnclaw.ai.orchestration.planning import line as L
 
         r = L._adjudicate_execution(object(), {"executed": False, "reason": "x"})
         assert r["strength"] == "static_only"
         assert r["claim_status"] == "inconclusive", "未执行 ⇒ 绝不 proven"
 
     def test_all_steps_proven_same_run_is_proven(self):
-        from vulnclaw.ai.v100.planning import line as L
+        from vulnclaw.ai.orchestration.planning import line as L
 
         class _C:
             id = "chain1"
@@ -456,7 +456,7 @@ class TestChainExecutionWiring:
 
     def test_step_error_does_not_count_as_proven(self):
         """单步报错必须如实记为未证明，不能被当成成功。"""
-        from vulnclaw.ai.v100.planning import line as L
+        from vulnclaw.ai.orchestration.planning import line as L
 
         class _C:
             id = "chain1"
@@ -470,7 +470,7 @@ class TestChainExecutionWiring:
 
     def test_step_seed_never_invents_evidence(self):
         """步骤→finding 种子的投影**不得**凭空造证据（否则执行器会被假证据喂出 finding）。"""
-        from vulnclaw.ai.v100.planning import line as L
+        from vulnclaw.ai.orchestration.planning import line as L
 
         class _Step:
             capability_id = "chain:x"
@@ -485,7 +485,7 @@ class TestChainExecutionWiring:
 
     def test_executor_table_is_not_empty(self):
         """注册表为空 ⇒ 整条真执行通路静默空转（又一类死分支）。"""
-        from vulnclaw.ai.v100.planning import line as L
+        from vulnclaw.ai.orchestration.planning import line as L
 
         assert L._registered_step_executors(), (
             "执行器注册表为空 ⇒ 真执行没有任何步可跑，却仍会报 executed=True")
@@ -503,7 +503,7 @@ class TestPlannerSeesChainCapabilities:
     """
 
     def test_build_capabilities_includes_chain_capabilities(self):
-        from vulnclaw.ai.v100.planning.capabilities import (
+        from vulnclaw.ai.orchestration.planning.capabilities import (
             CHAIN_CAPABILITIES,
             build_capabilities,
         )
@@ -516,8 +516,8 @@ class TestPlannerSeesChainCapabilities:
 
     def test_planner_produces_real_chain_steps(self):
         """端到端：给定 SSRF finding，必须规划出含 chain:* 步骤的可行链。"""
-        from vulnclaw.ai.v100.planning.capabilities import build_capabilities
-        from vulnclaw.ai.v100.planning.planner import plan_chains
+        from vulnclaw.ai.orchestration.planning.capabilities import build_capabilities
+        from vulnclaw.ai.orchestration.planning.planner import plan_chains
 
         findings = [{"type": "SSRF", "url": "http://t/f?u=1", "parameter": "u"}]
         goals = [{"id": "internal_access",
@@ -537,8 +537,8 @@ class TestPlannerSeesChainCapabilities:
 
         这条把"修复前是什么样"钉成断言，防止有人以为这个开关可有可无。
         """
-        from vulnclaw.ai.v100.planning.capabilities import build_capabilities
-        from vulnclaw.ai.v100.planning.planner import plan_chains
+        from vulnclaw.ai.orchestration.planning.capabilities import build_capabilities
+        from vulnclaw.ai.orchestration.planning.planner import plan_chains
 
         findings = [{"type": "SSRF", "url": "http://t/f?u=1", "parameter": "u"}]
         goals = [{"id": "internal_access",
@@ -554,7 +554,7 @@ class TestPlannerSeesChainCapabilities:
 
     def test_chain_capabilities_survive_dedup(self):
         """链能力不得被 IR/ findings 动作覆盖（同 id 保留先到者）。"""
-        from vulnclaw.ai.v100.planning.capabilities import (
+        from vulnclaw.ai.orchestration.planning.capabilities import (
             CHAIN_CAPABILITIES,
             Capability,
             build_capabilities,
@@ -577,8 +577,8 @@ class TestChainCapabilitiesHaveExecutors:
     """
 
     def test_every_impact_capability_has_executor(self):
-        from vulnclaw.ai.v100.phases.phases_executor import _CHAIN_EXECUTORS
-        from vulnclaw.ai.v100.planning.capabilities import (
+        from vulnclaw.ai.orchestration.phases.phases_executor import _CHAIN_EXECUTORS
+        from vulnclaw.ai.orchestration.planning.capabilities import (
             CHAIN_CAPABILITIES,
             _IMPACT_PREFIXES,
         )
@@ -594,8 +594,8 @@ class TestChainCapabilitiesHaveExecutors:
             % missing)
 
     def test_every_executor_targets_a_real_capability(self):
-        from vulnclaw.ai.v100.phases.phases_executor import _CHAIN_EXECUTORS
-        from vulnclaw.ai.v100.planning.capabilities import CHAIN_CAPABILITIES
+        from vulnclaw.ai.orchestration.phases.phases_executor import _CHAIN_EXECUTORS
+        from vulnclaw.ai.orchestration.planning.capabilities import CHAIN_CAPABILITIES
 
         ids = {c.id for c in CHAIN_CAPABILITIES}
         for cap_id in _CHAIN_EXECUTORS:
@@ -605,7 +605,7 @@ class TestChainCapabilitiesHaveExecutors:
 
     def test_executor_methods_are_exported(self):
         """执行器必须真被绑定（在 `__all__` 里），否则 getattr 拿不到。"""
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
         for cap_id, method in pe._CHAIN_EXECUTORS.items():
             assert method in pe.__all__, (

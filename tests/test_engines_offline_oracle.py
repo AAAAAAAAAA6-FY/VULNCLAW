@@ -503,3 +503,117 @@ class TestIdorDualSession:
         self._patch_enforced(monkeypatch)
         found = self._diagnose("http://127.0.0.1:8080/api/profile?id=1", "1")
         assert found is None, "身份B 被拦（授权已强制）→ fail-closed 不报"
+
+
+# ============================================================
+# WebSocketSecurityEngine —— websockets 库客户端接线（2026-11-24 Top5 接线一）
+# 真实库内握手/帧层：进程内起 websockets 服务器，探测语义逐项验证。
+# ============================================================
+class TestWebSocketSecurity:
+    def test_cswsh_and_echo_via_library_client(self):
+        """CSWSH + 消息层回显：websockets 库客户端真实握手语义（101+Accept 由库校验）。"""
+        import websockets
+
+        from vulnclaw.engines.websocket_security import WebSocketSecurityEngine
+
+        async def _scenario():
+            async def handler(connection):
+                try:
+                    msg = await connection.recv()
+                    await connection.send(msg)
+                except Exception:
+                    pass
+
+            server = await websockets.serve(handler, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            eng = WebSocketSecurityEngine()
+            try:
+                finding = await eng._probe_ws_endpoint(f"ws://127.0.0.1:{port}/ws", None)
+                assert finding and finding["type"] == "websocket_cswsh", finding
+                echo = await eng._test_message_layer_injection(f"ws://127.0.0.1:{port}/ws", None)
+                assert echo and echo["type"] == "websocket_message_echo", echo
+                dead = await eng._probe_ws_endpoint("ws://127.0.0.1:1/ws", None)
+                assert dead is None, dead
+            finally:
+                server.close()
+                await server.wait_closed()
+
+        _run(_scenario())
+
+    def test_scan_fail_closed_on_plain_http_target(self, monkeypatch):
+        """非 WS 目标（HTTP 200 / 连接拒绝）必须零产出——adversarial fail-closed 语义。"""
+        import vulnclaw.engines.websocket_security as ws_mod
+        from vulnclaw.engines.websocket_security import WebSocketSecurityEngine
+
+        async def fake_get(url, **kw):
+            return (200, "static page", {})
+
+        monkeypatch.setattr(ws_mod, "async_get", fake_get)
+        eng = WebSocketSecurityEngine()
+        findings = _run(eng.scan("http://127.0.0.1:1/static", None))
+        assert findings == [], findings
+
+
+# ============================================================
+# TlsSecurityEngine —— sslyze cipher suite 精确枚举接线（2026-11-24 Top5 接线一）
+# ============================================================
+class TestTlsSecuritySslyze:
+    def test_weak_cipher_fallback_keeps_keyword_semantics(self, monkeypatch):
+        """sslyze 枚举为空（缺失/失败）⇒ 回落协商套件关键词分类（既有桩测试语义不变）。"""
+        from vulnclaw.engines.net_engines import TlsSecurityEngine
+
+        async def fake_handshake(self, host, port):
+            return {"version": "TLSv1", "cipher": "ECDHE-RSA-RC4-SHA"}
+
+        async def fake_probe(self, host, port):
+            return "TLSv1", ["TLSv1"]
+
+        async def fake_enum(self, host, port):
+            return []
+
+        monkeypatch.setattr(TlsSecurityEngine, "_handshake", fake_handshake)
+        monkeypatch.setattr(TlsSecurityEngine, "_probe_protocol_support", fake_probe)
+        monkeypatch.setattr(TlsSecurityEngine, "_enumerate_weak_suites", fake_enum)
+        found = _run(TlsSecurityEngine().scan("https://127.0.0.1:8443/app", None))
+        assert found, "回落路径必须保住弱套件检出"
+        joined = " ".join(str(f) for f in found).lower()
+        assert "rc4" in joined, found
+
+    def test_sslyze_enum_drives_weak_cipher_finding(self, monkeypatch):
+        """sslyze 枚举命中弱套件 ⇒ tls_weak_cipher 由精确枚举驱动（Critical 套件升档 High）。"""
+        from vulnclaw.engines.net_engines import TlsSecurityEngine
+
+        async def fake_handshake(self, host, port):
+            return {"version": "TLSv1.2", "cipher": "ECDHE-RSA-AES128-GCM-SHA256"}
+
+        async def fake_probe(self, host, port):
+            return "TLSv1.2", []
+
+        async def fake_enum(self, host, port):
+            return [
+                {"suite": "TLS_RSA_WITH_3DES_EDE_CBC_SHA", "version": "TLSv1.2", "critical": False},
+                {"suite": "TLS_NULL_WITH_NULL_NULL", "version": "TLSv1.0", "critical": True},
+            ]
+
+        monkeypatch.setattr(TlsSecurityEngine, "_handshake", fake_handshake)
+        monkeypatch.setattr(TlsSecurityEngine, "_probe_protocol_support", fake_probe)
+        monkeypatch.setattr(TlsSecurityEngine, "_enumerate_weak_suites", fake_enum)
+        found = _run(TlsSecurityEngine().scan("https://t.example/app", None))
+        weak = [f for f in found if f.get("type") == "tls_weak_cipher"]
+        assert weak, found
+        assert weak[0]["severity"] == "High", weak
+        assert "3DES" in str(weak[0]["evidence"]) and "NULL" in str(weak[0]["evidence"]), weak
+
+    def test_classify_weak_suite_patterns(self):
+        """OpenSSL 与 IANA 两种命名下的弱套件特征判定。"""
+        from vulnclaw.engines.net_tls_dns_engines import TlsSecurityEngine
+
+        cls = TlsSecurityEngine
+        assert cls._classify_weak_suite("TLS_NULL_WITH_NULL_NULL") is True
+        assert cls._classify_weak_suite("TLS_RSA_EXPORT_WITH_RC4_40_MD5") is True
+        assert cls._classify_weak_suite("TLS_DH_anon_WITH_AES_128_CBC_SHA") is True
+        assert cls._classify_weak_suite("ADH-AES128-SHA") is True
+        assert cls._classify_weak_suite("TLS_RSA_WITH_RC4_128_SHA") is False
+        assert cls._classify_weak_suite("TLS_RSA_WITH_3DES_EDE_CBC_SHA") is False
+        assert cls._classify_weak_suite("DES-CBC3-SHA") is False
+        assert cls._classify_weak_suite("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384") is None

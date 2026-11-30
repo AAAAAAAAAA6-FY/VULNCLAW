@@ -13,7 +13,7 @@ import asyncio
 import random
 import time
 
-from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 from vulnclaw.dag.graph import DAG, DAGNode, NodeStatus, NodeType
 from vulnclaw.dag.scheduler import DAGScheduler
 
@@ -193,7 +193,7 @@ class TestQueueFullDropLogged:
     """D: 队列满丢弃必须打警告，不再静默丢失。"""
 
     def test_low_priority_drop_logs_warning(self, monkeypatch):
-        import vulnclaw.ai.v100.smart_queue as sq
+        import vulnclaw.ai.orchestration.smart_queue as sq
 
         captured = []
         monkeypatch.setattr(

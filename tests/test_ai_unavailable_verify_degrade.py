@@ -16,7 +16,7 @@ import pytest
 
 sys.path.insert(0, "src")
 
-from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
 
 def _stats(items):

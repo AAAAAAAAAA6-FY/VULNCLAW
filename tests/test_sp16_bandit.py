@@ -18,13 +18,13 @@ import json
 
 import pytest
 
-from vulnclaw.ai.v100.bandit import (
+from vulnclaw.ai.orchestration.bandit import (
     ContextualBandit,
     bandit_key,
     key_from_finding,
     key_from_task,
 )
-from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
 _E = "sqli"
 

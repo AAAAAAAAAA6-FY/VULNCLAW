@@ -24,7 +24,7 @@
 
 `asyncio.CancelledError` 自 Py3.8 起继承 **BaseException** 而非 Exception，
 所以现场那句 `except Exception:` **捕不到它**。本项目里取消不是理论：
-- `ai/v100/orchestrator.py::_run_phase_timeboxed` 给每个阶段套 `wait_for`，
+- `ai/orchestration/orchestrator.py::_run_phase_timeboxed` 给每个阶段套 `wait_for`，
   阶段超预算（timebox 本来就是设计成会超时）⇒ 在途子进程被取消；
 - `phases_recon.py:349` 的深度侦察 600s 预算同理，内部是 gather 并发拉起
   subfinder / nuclei / ffuf / ports；

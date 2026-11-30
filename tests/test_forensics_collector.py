@@ -369,7 +369,7 @@ def test_report_phase_is_a_real_production_call_site():
     import ast
     from pathlib import Path
 
-    from vulnclaw.ai.v100.phases import phases_report as pr
+    from vulnclaw.ai.orchestration.phases import phases_report as pr
 
     src = Path(pr.__file__).read_text(encoding="utf-8")
     tree = ast.parse(src)
@@ -419,7 +419,7 @@ def test_report_wiring_surfaces_timeline_and_never_swallows(monkeypatch):
     import asyncio
     from types import SimpleNamespace
 
-    from vulnclaw.ai.v100.phases import phases_report as pr
+    from vulnclaw.ai.orchestration.phases import phases_report as pr
     from vulnclaw.modules.forensics import host_collector as hc
 
     seen_sessions: list = []

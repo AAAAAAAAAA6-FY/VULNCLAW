@@ -16,6 +16,10 @@
 4. D8：预算类超时不得写粘滞墓碑（否则「预算不足」被固化成「引擎不可用」= 系统性漏检）。
 5. D9：pending_count() 必须计入「已被取走仍在执行」的任务（分母偏小 ⇒ 单任务上限被
    放大 ⇒ 整段 attack 预算提前吃光，后续任务全判 deadline_exhausted）。
+6. 2026-11-11 超时根治：min_executable_bundle_outer_s() 是最小可运行外层墙钟的
+   唯一计算点；外层 < 它时 clamp 下限击穿「外层 >= 内层 + 余量」且引擎兜底
+   (9s) 顶穿内层 wait_for ⇒ 必然反复超时。唯一注入门 + 唯一出口 + 全区间
+   不变量 + 源码级单定义守卫把这个区间彻底关死。
 """
 
 import asyncio
@@ -26,8 +30,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import vulnclaw.ai.v100.phases.phases_executor as pe
-from vulnclaw.ai.v100.smart_queue import (
+import vulnclaw.ai.orchestration.phases.phases_executor as pe
+from vulnclaw.ai.orchestration.smart_queue import (
     DONE_SENTINEL_TASK_ID,
     SmartTaskQueue,
 )
@@ -39,6 +43,11 @@ PARAM = "id"
 #: 三种**真实发生过的外层墙钟取值**（与 test_sqli_deadline_budget 同源口径，
 #: 但本文件关心的是「引擎兜底 vs bundle 内层」这一对，不是「内层 vs 外层」）。
 REAL_OUTER_TIMEOUTS = (240.0, 270.0, 60.0)
+
+#: 最小可运行值 = margin + floor。运行时探针（_budget_invariant_probe）全区间
+#: 扫描 1.0→600.0 步长 0.5 实证：outer >= 20 全部满足两条不变量，
+#: outer < 20 共 74 组「引擎兜底顶穿内层」+ 40 组「内层倒挂外层」。
+_MIN_OUTER = pe.min_executable_bundle_outer_s()
 
 _SRC = Path(pe.__file__)
 
@@ -93,8 +102,7 @@ def test_engine_budget_strictly_below_bundle_inner(outer):
     """引擎预算必须**严格小于** bundle 内层 wait_for（等号同样会顶穿）。"""
     bundle_inner = pe.clamp_bundle_inner_budget(
         pe.bundle_inner_budget_s(["sqli"]), outer)
-    # 使用侧兜底压低（_execute_engine_bundle 里的第二道 min）
-    bundle_inner = min(bundle_inner, max(1.0, outer - pe._BUNDLE_OUTER_MARGIN_S))
+    # 2026-11-11：使用侧第二道 min 已删（clamp 是内层预算唯一出口）。
     engine_budget = pe.engine_inner_budget_s("sqli", outer_s=outer)
     assert engine_budget < bundle_inner, (
         f"外层 {outer}s：引擎预算 {engine_budget}s 必须严格小于 bundle 内层 "
@@ -310,3 +318,99 @@ async def test_pending_count_ignores_done_sentinel():
     second = await q.get_next_full()
     assert second is not None and second[0] == DONE_SENTINEL_TASK_ID
     assert q.pending_count() == 1, "sentinel 不计入，仍在执行的普通任务必须计入"
+
+# ---------------------------------------------------------------------------
+# 5. 2026-11-11 超时根治：唯一注入门 / 唯一出口 / 最小可运行值
+# ---------------------------------------------------------------------------
+
+def test_min_executable_bundle_outer_is_single_source():
+    """最小可运行值 = margin + floor，且模块里不得出现第二份相加公式。
+
+    事故：三条外层分支各写一份 _outer_floor = margin + floor，使用侧又写一份 min，
+    「唯一计算点」名不副实；任一处漂移就放 outer<20 进生产 ⇒ 必然反复超时。
+    """
+    assert _MIN_OUTER == pytest.approx(pe._BUNDLE_OUTER_MARGIN_S + pe._BUNDLE_INNER_FLOOR_S)
+    src = _SRC.read_text(encoding="utf-8", errors="replace")
+    assert len(re.findall(r"^def min_executable_bundle_outer_s", src, re.M)) == 1
+    adds = [ln for ln in src.splitlines()
+            if re.search(r"_BUNDLE_OUTER_MARGIN_S\s*\+\s*_BUNDLE_INNER_FLOOR_S", ln)
+            and not ln.strip().startswith("#")]
+    assert len(adds) == 1, f"margin+floor 只能在唯一计算点出现一次，实测 {len(adds)} 处"
+
+
+@pytest.mark.parametrize("outer", [20.0, 20.5, 30.0, 60.0, 240.0, 270.0, 320.0])
+def test_full_range_invariants_hold_above_min_outer(outer):
+    """outer >= 最小可运行值：两条不变量在全区间必须成立（零例外）。
+
+    ① 外层 >= clamp 内层 + margin；② 引擎兜底 wait_for 严格小于内层 wait_for。
+    """
+    assert outer >= _MIN_OUTER
+    inner = pe.clamp_bundle_inner_budget(pe.bundle_inner_budget_s(["sqli"]), outer)
+    assert outer >= inner + pe._BUNDLE_OUTER_MARGIN_S - 1e-9
+    eng = pe.engine_inner_budget_s("sqli", outer_s=outer)
+    kill = max(4.0, min(20.0, eng * 0.15))
+    eng_wait = max(1.0, eng - kill) + pe._ENGINE_FALLBACK_GRACE_S
+    assert eng_wait < inner, (
+        f"外层 {outer}s：引擎兜底 {eng_wait}s 必须严格小于内层 {inner}s")
+
+
+def test_below_min_outer_is_rejected_by_clamp_contract():
+    """outer < 最小可运行值：clamp 下限语义被既有守卫钉死（返回 floor），
+    直接跑必然倒挂 ⇒ 只能由唯一注入门 / 使用侧 fail-closed 拦在跑之前。
+    """
+    for outer in (1.0, 10.0, 15.0, 19.5):
+        inner = pe.clamp_bundle_inner_budget(pe.bundle_inner_budget_s(["sqli"]), outer)
+        assert inner == pe._BUNDLE_INNER_FLOOR_S  # 下限语义不变
+        assert outer < inner + pe._BUNDLE_OUTER_MARGIN_S  # 必然倒挂 ⇒ 不得硬跑
+
+
+def test_single_injection_point_and_single_exit():
+    """_bundle_outer_timeout_s 只在一处注入；内层预算只有 clamp 一个出口。"""
+    src = _SRC.read_text(encoding="utf-8", errors="replace")
+    injects = [ln for ln in src.splitlines()
+              if '_bundle_outer_timeout_s"] = float(timeout)' in ln]
+    assert len(injects) == 1, f"外层注入必须收口到唯一注入门，实测 {len(injects)} 处"
+    second_min = [ln for ln in src.splitlines()
+                  if re.search(r"min\(\s*_per_engine", ln)]
+    assert not second_min, "clamp 之后不得再有第二道内层 min（唯一出口）"
+    assert "min_executable_bundle_outer_s()" in src
+
+
+@pytest.mark.asyncio
+async def test_three_branches_never_emit_below_min_outer(monkeypatch):
+    """三条外层分支算出的 timeout < 20 时：普通任务判败（无 started、注入 None），
+    动态补测任务抬到 20 保必跑；绝不把 <20 的值灌给 bundle。
+    """
+    cases = [
+        (5.0, False, None, "有预算但不足 20"),
+        (5.0, True, 20.0, "动态补测抬到最小值"),
+        (-1.0, False, None, "预算耗尽普通任务"),
+    ]
+    for budget_s, protected, expected, why in cases:
+        orch = _BundleOrch(budget_s=budget_s)
+        orch._bundle_engine_semaphore = None
+        outer = await _inject_outer(
+            monkeypatch, orch,
+            {"type": "engine_bundle", "engines": ["sqli"], "target": TARGET},
+            protected=protected)
+        if expected is None:
+            assert outer is None, f"{why}：必须直接判败、不得注入外层"
+        else:
+            assert outer is not None and float(outer) == expected, (
+                f"{why}：注入值应为 {expected}，实测 {outer}")
+            assert float(outer) >= _MIN_OUTER
+
+
+@pytest.mark.asyncio
+async def test_bundle_direct_call_below_min_outer_fails_closed(monkeypatch):
+    """绕过调度器直调 _execute_engine_bundle 且 outer<20 ⇒ fail-closed 返回 None。"""
+    orch = _BundleOrch()
+    orch._bundle_engine_semaphore = None
+    emitted = []
+    monkeypatch.setattr(pe, "ledger_emit", lambda *a, **k: emitted.append((a, k)))
+    task = {"engines": ["sqli"], "target": TARGET, "param": PARAM,
+            "_bundle_outer_timeout_s": 10.0, "type": "engine_bundle"}
+    result = await pe._execute_engine_bundle(orch, task)
+    assert result is None, "低于最小可运行值必须判败，不得硬跑"
+    assert any(k.get("detail", {}).get("reason") == "deadline_exhausted"
+               for _, k in emitted), "fail-closed 必须落 skipped(deadline_exhausted) 账本"

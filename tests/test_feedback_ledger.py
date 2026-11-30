@@ -258,6 +258,29 @@ class TestVerifyFeedback:
         assert r["payload_reproduced"] is True
         assert r["verify_reason"] == "echo 复现"
 
+# ============================================================
+# T12 工具结论豁免（2026-11-20）
+# ============================================================
+def test_tool_findings_are_exempt_from_growth_suppression(monkeypatch):
+    """工具结论不进自研误报抑制。
+
+    账本记的是"自研引擎历史强误报签名"，它没有资格否定一次独立工具运行
+    （judged_by=tool:<name>）。以前只看 (type, parameter)：一旦
+    enable_growth_feedback 打开，scanner / scan_runner / phases_executor
+    三条链会一起把工具命中静默吞掉。
+    """
+    monkeypatch.setattr(bridges, "_flag", lambda *_a, **_k: True)
+    monkeypatch.setattr(
+        bridges, "_active_signatures",
+        lambda **_k: [bridges._suppression_key("SQLMap: 注入", "id")],
+    )
+    tool_row = {"type": "SQLMap: 注入", "parameter": "id", "judged_by": "tool:sqlmap"}
+    builtin_row = {"type": "SQLMap: 注入", "parameter": "id"}
+    kept, suppressed = bridges.suppress_findings([tool_row, builtin_row])
+    assert tool_row in kept, "带 judged_by=tool:* 的结论不许被自研账本吞掉"
+    assert builtin_row in suppressed, "自研同签名结论仍应被抑制（豁免不得扩大成全都不吞）"
+
+
     def test_idempotent_same_verdict_skipped(self, ledger):
         assert ledger.absorb_verify(_f(payload="/etc/passwd"), verdict="confirm") is True
         assert ledger.absorb_verify(_f(payload="/etc/passwd"), verdict="confirm") is False

@@ -5,7 +5,7 @@
 - P3-② 图上 MCTS 攻击路径（core.attack_graph）
 - P3-⑤ RL bandit 可迁移键 + 跨扫描状态持久化（ai.v100.bandit）
 """
-from vulnclaw.ai.v100.bandit import ContextualBandit, bandit_key_v2, key_from_task
+from vulnclaw.ai.orchestration.bandit import ContextualBandit, bandit_key_v2, key_from_task
 from vulnclaw.core.attack_graph import AttackGraph
 from vulnclaw.core.evidence_merkle import (
     build_evidence_chain,

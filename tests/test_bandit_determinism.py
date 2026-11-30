@@ -3,7 +3,7 @@
 
 ## 病灶（实测，不是推测）
 
-`ai/v100/bandit.py` 原用 **stdlib 全局 `random.betavariate`**（无独立实例、无 seed）。
+`ai/orchestration/bandit.py` 原用 **stdlib 全局 `random.betavariate`**（无独立实例、无 seed）。
 同目标/同 profile/同 commit 连扫三轮的后果（`docs/reports/RUN_TO_RUN_VARIANCE.md`）：
 
 | 指标 | bandit ON | bandit OFF |
@@ -41,9 +41,9 @@ _SRC = os.path.join(_ROOT, "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from vulnclaw.ai.v100.bandit import ContextualBandit  # noqa: E402
+from vulnclaw.ai.orchestration.bandit import ContextualBandit  # noqa: E402
 
-MODULE_PATH = os.path.join(_SRC, "vulnclaw", "ai", "v100", "bandit.py")
+MODULE_PATH = os.path.join(_SRC, "vulnclaw", "ai", "orchestration", "bandit.py")
 
 
 def _make(hits: int, fails: int, key: str = "k1"):

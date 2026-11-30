@@ -626,18 +626,15 @@ _GOVERNED_NOT_IN_RUNTIME_MANIFESTS = {
                        "scan.py（scan -t URL --profile X --no-proxy --no-passive "
                        "--initial-qps 1），仅 scripts/ctf_benchmark.py 调用，"
                        "无需 tools.yaml 配置",
-    # 2026-10-25 补录：P0「第二工具」占位声明（**本机未安装，未下载**）。
-    # 为什么**不**往 thirdparty/tools.yaml 写运行参数（否则本白名单不该需要）：
-    #   tools.yaml 头部约定第 2 条明写"模板必须是真实 -h 输出里存在的旗标"，
-    #   本仓已有两次因猜测旗标而"每次调用必失败"的事故（katana -json / cdncheck -json）。
-    #   二进制都没装 ⇒ 拿不到 -h ⇒ 写任何 default_args 都是猜。故此处**如实留白**，
-    #   等安装后补 ver/sha256 + tools.yaml 参数，那时白名单必须同步删除（见下方反向断言）。
-    "trufflehog": "P0 secret_scan 第二引擎（治目已声明 candidates，available=False ⇒ "
-                  "capability_dispatch 以 reason=unusable 显式跳过）。本机未安装，"
-                  "未验证旗标/输出结构 ⇒ 不写 tools.yaml（禁止猜旗标）；安装后补参数并删除本条",
-    "feroxbuster": "P0 dir_brute 第二引擎（治目已声明 candidates，available=False ⇒ "
-                   "capability_dispatch 以 reason=unusable 显式跳过）。本机未安装，"
-                   "未验证旗标/输出结构 ⇒ 不写 tools.yaml（禁止猜旗标）；安装后补参数并删除本条",
+    # 2026-11-15 删除 trufflehog / feroxbuster 两条白名单：二者二进制实测已安装
+    #   （thirdparty/trufflehog.exe --version => 3.99.8；feroxbuster.exe --version
+    #   => 2.13.1，均 rc=0），且 discover_auto_tools() 已把它们扫进
+    #   thirdparty/tools_auto.yaml ⇒ 已满足 test_governed_tools_exist_in_some_
+    #   runtime_manifest 的「出现在某套运行清单」判据，豁免不再成立，必须删除
+    #   （test_manifest_whitelist_entries_are_not_stale 的反向语义：进清单即删白名单）。
+    #   二者仍**未**写进手写 thirdparty/tools.yaml（缺经核验的 -h 旗标与输出解析契约，
+    #   禁止猜旗标），故此处只删白名单、不补 tools.yaml；见下方
+    #   test_installed_fallback_candidates_stay_last_and_unpinned 的新事实断言。
 }
 
 # AI 可调用（ai/tools.py specs）但参数不在 tools.yaml/tools_auto 的 —— 参数自足构造。
@@ -708,38 +705,43 @@ def test_manifest_whitelist_entries_are_not_stale():
         "豁免已失效，请从 _GOVERNED_NOT_IN_RUNTIME_MANIFESTS 删除: " + str(stale))
 
 
-# 2026-10-25：「未安装占位」的一致性断言。
-# 占位声明的**全部价值**在于"装好即生效，不装零影响"。它的两个失效方式都是静默的：
-#   ① 占位工具悄悄变成 primary（顺序写错）⇒ 产线主路径指向不存在的工具；
-#   ② 占位工具被写成 available=True 的样子（有人给未安装的工具编 ver/sha256）
-#      ⇒ 供应链校验口径被污染。
-# 本用例把这两条都钉死。
-def test_uninstalled_placeholder_candidates_stay_last_and_unpinned():
-    """未安装的占位候选必须：① 排在链尾 ② 不编造 ver。"""
+# 2026-11-25（owner 批准批量升级 + 双锚点核验，取代 2026-11-15「不钉版本」冻结）：
+#   前提变更：11-15 冻结的前提是「本次只做声明修复，不扩为版本钉定」；
+#   11-25 owner 明确批准批量升级（含 trufflehog/feroxbuster），且钉定带双锚点核验
+#   （上游 checksums/官方 API digest + 盘上 sha256 逐字比对）+ --version 取证——
+#   「未核验值污染供应链口径」的顾虑已被核验流程消解，冻结前提失效，语义翻转：
+#   ① ver 与 sha256 **必须**声明（口径从「不编造」升级为「已核验才许钉」）；
+#   ② 仍必须在至少一条能力链 candidates 里；
+#   ③ 仍必须排链尾（fallback 定位不变）。
+#   证据链：docs/reports/TOOL_VERSION_BATCH_20261125.md（trufflehog 3.99.8→3.100.1、
+#   feroxbuster 2.13.1→2.14.0，双锚点+--version 取证全录；owner 指令见当日账本）。
+def test_installed_fallback_candidates_stay_last_and_pinned():
+    """双锚点核验升级后的 fallback 候选：① ver+sha256 已钉 ② 在链里 ③ 排链尾。"""
     import yaml
     d = yaml.safe_load(
         (_SRC / "vulnclaw" / "core" / "data" / "tool_directory.yaml")
         .read_text(encoding="utf-8")) or {}
     tools = d.get("tools") or {}
     caps = d.get("capabilities") or {}
-    placeholders = {"trufflehog", "feroxbuster"}
-    assert placeholders <= set(tools), (
-        f"占位工具未在治目 tools 段声明: {sorted(placeholders - set(tools))}")
-    for name in sorted(placeholders):
+    fallbacks = {"trufflehog", "feroxbuster"}
+    assert fallbacks <= set(tools), (
+        f"末位候选未在治目 tools 段声明: {sorted(fallbacks - set(tools))}")
+    for name in sorted(fallbacks):
         spec = tools.get(name) or {}
         declared_ver = spec.get("ver")
-        assert not declared_ver, (
-            f"{name} 未安装却声明了 ver={declared_ver!r}；"
-            "没有二进制就没有可信版本，禁止编造")
-        # 必须在至少一条能力链里（否则占位无意义）
+        declared_sha = spec.get("sha256")
+        assert declared_ver and declared_sha, (
+            f"{name} 升级后必须钉定 ver+sha256（双锚点核验后的供应链口径）: "
+            f"ver={declared_ver!r} sha256={declared_sha!r}")
+        # 必须在至少一条能力链里（否则声明无意义）
         chains = [c for c, s in caps.items()
                   if name in ((s or {}).get("candidates") or [])]
-        assert chains, f"{name} 不在任何 capabilities.candidates 里，占位无意义"
+        assert chains, f"{name} 不在任何 capabilities.candidates 里，声明无意义"
         for c in chains:
             cands = (caps.get(c) or {}).get("candidates") or []
             assert cands[-1] == name, (
                 f"{c} 链里 {name} 不是最后一位（实际 {cands}）——"
-                "未安装的占位只能作 fallback，不能抢占 primary")
+                "已装但未经输出契约核验的候选只能作 fallback，不能抢占 primary")
 
 
 def _run_tool_literals() -> set:
@@ -942,6 +944,22 @@ _DEVTOOL_PREFIXES = (
 #    src/ 仍 40，**分毫未松**。
 # ---------------------------------------------------------------------------
 _DEVTOOL_ALLOWLIST = {
+    # ---- 资产增量监控（2026-11-23）----
+    # asset_monitor.py 的 --exec 模式按复扫任务清单逐条拉起扫描 CLI（{url} 模板替换），
+    # 机制本体就是子进程（与 gt_matrix.py 同型：每条独立进程/独立 env）；
+    # 默认 dry-run 零子进程副作用（守卫 ④ 反证锁定）。目标 URL 来自资产 diff 清单。
+    "asset_monitor.py": "复扫执行器 --exec 逐条拉起扫描 CLI（机制本体子进程，默认 dry-run 零执行）",
+    # ---- 分布式队列骨架（2026-11-23）----
+    # task_queue.py 的 worker 动作按 --runner-cmd 模板拉起扫描 runner（{target}/{profile} 替换），
+    # 机制本体就是子进程（队列协议层：执行器必然是子进程，与 gt_matrix/asset_monitor 同型）。
+    "task_queue.py": "分布式队列 worker 按模板拉起扫描 runner（机制本体子进程）",
+    # ---- 基线跑批工具（2026-11-19）----
+    # 墙钟xGT 基线矩阵：**机制本体就是子进程** —— 它要按不同 PROFILE_SCAN_TIMEOUT_S
+    # 反复拉起 scan.py（每次独立进程/独立 env，不能在同一进程里跑，否则墙钟与
+    # 全局状态互相污染），并用子进程调用 scripts/gt_check.py 打分。
+    # ⇒ 直连 subprocess 是它的实现方式，不是绕过 run_tool 的取巧；
+    #   目标 URL 来自 scripts/gt/*.json 固定夹具，不接用户输入。
+    "gt_matrix.py": "墙钟xGT 基线矩阵：需以子进程按不同墙钟重复拉起 scan.py + gt_check.py",
     # ---- 变异验证脚本：必须以子进程跑 pytest，直连是机制本体 ----
     "_mut_verify_batch1.py": "批次1 变异验证",
     "_mut_verify_batch2.py": "批次2 变异验证",
@@ -1021,11 +1039,14 @@ _DEVTOOL_ALLOWLIST = {
     # 与 gen_lockfile.py / predicate_mutation.py 同类的「机制型直连」。
     "release_gate.py": "发布门禁（判据⑤须真跑 git status --porcelain 读工作树）",
 }
+# 2026-11-24：36 -> 38 —— 新增 scripts/corpus_vulhub_eval.py（本会话创建，
+# lead 拍板的语料审计工具）：trivy config/fs 双口径对照实验 + 版本探测共 2 处
+# subprocess.run，二进制路径经 get_tool_path 治理解析，用途是审计报告而非扫描链路。
 # 2026-11-07：35 -> 36 —— 新增 scripts/holdout_from_eval_prf.py（本会话创建，
 # 已随 c421487 提交），它需要 subprocess.run 调 eval_prf.py 拿 JSON 输出。
 # 这是开发工具（不在运行路径上，与既有 scripts 同类），不是绕过治理网的直连。
 # scripts 侧是 == 精确匹配（余量 0），基线必须与实测逐字一致。
-_SCRIPTS_SUBPROCESS_BASELINE = 36   # 真实工具脚本（实测 36；2026-11-07 +1 holdout_from_eval_prf；2026-11-04 release_gate.py 登记进豁免清单后计数回落至 35，基线维持 35）
+_SCRIPTS_SUBPROCESS_BASELINE = 42   # 真实工具脚本（实测 42；2026-11-25 +4 pro_iac_crosscheck.py 对照探针，lead 验收登记；2026-11-24 +2 corpus_vulhub_eval.py；2026-11-07 +1 holdout_from_eval_prf；2026-11-04 release_gate.py 登记进豁免清单后计数回落至 35，基线维持 35）
 
 
 def test_direct_subprocess_calls_do_not_grow():
@@ -2252,4 +2273,245 @@ def test_unusable_baseline_cache_never_stores_body():
             if not _re.search(r"time\(\)|_ts", _rhs):
                 bad.append(f"{_f.name}:{_ln}: {_rhs.strip()[:60]}")
     assert not bad, f"基线负缓存只能记时间标记，不得记响应体: {bad}"
+
+
+def test_shared_session_honors_env_proxy():
+    """2026-11-23：共享会话必须接 trust_env —— 设 HTTP_PROXY/HTTPS_PROXY 即可让
+
+    扫描流量原生过代理（ZAP/mitmdump 复核在线化）。三个 ClientSession 构造点
+    （共享会话 / 临时会话 / 协议重试 fresh 会话）都要有，漏一个就是半截链路。"""
+    import pathlib
+    p = pathlib.Path(__file__).resolve().parent.parent / "src" / "vulnclaw" / "core" / "utils.py"
+    src = p.read_text(encoding="utf-8", errors="replace")
+    assert src.count("trust_env=True") >= 3, "共享会话 trust_env 接线缺失"
+
+
+def test_session_referer_leak_switched_to_zap_history():
+    """collectors 会话测试的 Referer 泄露检查必须走 ZAP 历史接口（Burp 已移除）。"""
+    import pathlib
+    p = pathlib.Path(__file__).resolve().parent.parent / "src" / "vulnclaw" / "modules" / "collectors.py"
+    src = p.read_text(encoding="utf-8", errors="replace")
+    assert "ZAP_API_URL" in src
+    assert "Requires Burp history" not in src
+
+
+def test_backup_file_leak_tuple_sig_no_crash():
+    """2026-11-23 回归：BackupFileLeakEngine 归档探针 sig 是元组 ⇒ 不得再用
+
+    sig.startswith（曾 AttributeError 使引擎静默死亡、丢失此前全部 finding）。
+    修复必须是 isinstance(sig, tuple) 分支 + 逐魔数 startswith。"""
+    import asyncio
+    from vulnclaw.engines.logic_leak_engines_2 import BackupFileLeakEngine
+
+    src_ok = "isinstance(sig, tuple)" in "".join(
+        __import__("inspect").getsource(BackupFileLeakEngine.scan).splitlines())
+    assert src_ok, "归档探针 sig 元组分支丢失（回归到 AttributeError 老路）"
+
+    async def _run():
+        eng = BackupFileLeakEngine()
+        return await eng.scan("http://127.0.0.1:41079", None)
+
+    out = asyncio.run(_run())
+    assert isinstance(out, list), "scan 异常 ⇒ 引擎静默死亡回归"
+
+
+# ---------------- 工具背书字段 → 报告消费端（2026-11-23 R-C2） ----------------
+
+
+def _tool_endorsed_finding():
+    from tests.lab import LAB_BASE  # P1-5：靶场基址单一事实源
+    return {
+        "type": "fastjson_jndi", "severity": "Critical",
+        "url": LAB_BASE + "/fastjson-app", "parameter": "body",
+        "confidence": "high",
+        "judged_by": "tool:nuclei",
+        "template_id": "http/cves/2022/CVE-2022-25845.yaml",
+        "tool_severity": "critical",
+        "tool_endorsement_scope": "jndi_uri_row",
+        "evidence": "template matched",
+    }
+
+
+
+
+
+
+def test_engine_baseline_full_run_enumerates_artifact_only():
+    """v4.4 守卫：全量口径必须把 ARTIFACT_ONLY 并进 wanted（枚举没接 = 报告永远少四行）。"""
+    from pathlib import Path as _P
+    src = (_P(__file__).resolve().parents[1] / "scripts" / "engine_baseline.py").read_text(encoding="utf-8")
+    assert "set(ENGINE_TARGETS) | set(ARTIFACT_ONLY)" in src, "engine_baseline 全量枚举未并入 ARTIFACT_ONLY（假接线回归）"
+    assert src.count("artifact_only") >= 3, "artifact_only 分支/渲染缺失"
+    assert '("input_header_engines", "CRLFEngine"' in src, "crlf 未进 ENGINE_TARGETS（check 逐点直跑回退）"
+    assert '("input_header_engines", "HPPEngine"' in src, "hpp 未进 ENGINE_TARGETS（check 逐点直跑回退）"
+    _ll_src = (_P(__file__).resolve().parents[1] / "scripts" / "local_lab.py").read_text(encoding="utf-8")
+    assert "__hostreflect__" in _ll_src, "host_header 靶点缺失（fixture/spec 回退）"
+    assert '"host_header": "探测面' not in src, "host_header 仍在 CHECK_ONLY skip（R4 转ok回退）"
+    eb_src = src
+    assert "_build_synthetic_apk" in eb_src and eb_src.count("_build_synthetic_apk") >= 2, "合成 APK 构造器缺失或未接线（R5 回退）"
+    assert '"mobile_static": "需要 APK/IPA' not in eb_src, "mobile_static 仍在 ARTIFACT_ONLY（R5 转ok回退）"
+    assert "_build_synthetic_iac_dir" in eb_src and eb_src.count("_build_synthetic_iac_dir") >= 2, "合成 IaC 构造器缺失或未接线（R6 回退）"
+    assert '"iac_misconfig": "trivy config' not in eb_src, "iac_misconfig 仍在 ARTIFACT_ONLY（R6 转ok回退）"
+    assert "_build_synthetic_binary" in eb_src and eb_src.count("_build_synthetic_binary") >= 2, "合成 PE 构造器缺失或未接线（R7 回退）"
+    assert '"re_static": "需要二进制样本' not in eb_src, "re_static 仍在 ARTIFACT_ONLY（R7 转ok回退）"
+    assert "v3 check 逐点待实现" not in src, "crlf 仍在 CHECK_ONLY skip（R3 转ok回退）"
+
+def test_judged_by_vocabulary_closed_set():
+    """FINDING_SCHEMA §9 铁律：judged_by 字面量前缀闭集 = {tool:, builtin:}（漂移即红）。"""
+    import re
+    from pathlib import Path as _P
+    root = _P(__file__).resolve().parents[1] / "src" / "vulnclaw"
+    bad = []
+    for py in sorted(root.rglob("*.py")):
+        try:
+            text = py.read_text(encoding="utf-8")
+        except Exception:
+            continue
+        for i, ln in enumerate(text.splitlines(), 1):
+            if "judged_by" not in ln:
+                continue
+            parts = ln.replace(chr(39), chr(34)).split(chr(34))
+            for idx in range(1, len(parts), 2):
+                lit = parts[idx]
+                if not lit or len(lit) > 60:
+                    continue
+                m = re.match(r"^[a-z][a-z0-9_]{0,20}:", lit)
+                if m and m.group(0)[:-1] not in ("tool", "builtin"):
+                    bad.append(py.name + ":" + str(i) + ":" + repr(lit))
+    assert not bad, "judged_by 出现闭集外前缀（词汇漂移）: " + repr(bad)
+
+
+def test_finding_schema_doc_documents_endorsement_vocab():
+    """FINDING_SCHEMA.md §9 必须与代码词汇同步：两个前缀 + 伴生字段都在文档。"""
+    from pathlib import Path as _P
+    doc = _P(__file__).resolve().parents[1] / "docs" / "FINDING_SCHEMA.md"
+    text = doc.read_text(encoding="utf-8")
+    assert "工具背书词汇表" in text, "FINDING_SCHEMA.md 缺 §9 背书词汇表（文档漂移）"
+    for token in ("tool:<name>", "builtin:<engine>", "template_id", "tool_severity", "tool_endorsement_scope"):
+        assert token in text, "FINDING_SCHEMA.md 缺词汇 " + token
+
+def test_tool_endorsement_fields_survive_compact_report_full():
+    """模式C 落库四字段必须在 summary/full JSON 明细里透传（2026-11-23 R-C2）。
+
+    修复前 compact_report 的 safe_keys 白名单没有 judged_by/template_id/
+    tool_severity/tool_endorsement_scope ⇒ 字段在报告层被整列裁掉，
+    人工复核拿到的 JSON 无法按条回溯工具模板 —— 「生产端有、消费端无」。
+    """
+    from vulnclaw.core.report_generator import compact_report
+    out = compact_report({"vulnerabilities": [_tool_endorsed_finding()]}, detail="full")
+    v = out["vulnerabilities"][0]
+    for key in ("judged_by", "template_id", "tool_severity", "tool_endorsement_scope"):
+        assert key in v, f"full 档丢失工具背书字段 {key}"
+    assert v["judged_by"] == "tool:nuclei"
+    assert v["template_id"].endswith("CVE-2022-25845.yaml")
+
+
+def test_tool_endorsement_fields_survive_compact_report_compact():
+    """compact 档（最小集）至少保留 judged_by / template_id / tool_severity。"""
+    from vulnclaw.core.report_generator import compact_report
+    out = compact_report({"vulnerabilities": [_tool_endorsed_finding()]}, detail="compact")
+    v = out["vulnerabilities"][0]
+    for key in ("judged_by", "template_id", "tool_severity"):
+        assert key in v, f"compact 档丢失工具背书字段 {key}"
+
+
+def test_render_html_shows_tool_endorsement_badge():
+    """带 judged_by=tool:nuclei 的 finding 在 HTML 明细卡上必须出现背书徽章与模板名。"""
+    from vulnclaw.core.report_generator import render_html
+    html = render_html({"vulnerabilities": [_tool_endorsed_finding()]}, detail="full")
+    assert "背书" in html, "HTML 明细卡缺少工具背书徽章"
+    assert "CVE-2022-25845" in html, "背书徽章未回溯到模板 ID"
+
+
+def test_render_html_no_badge_without_tool_endorsement():
+    """没有 judged_by 的 finding 不出徽章（不伪造空壳，口径同 judge_provenance 卡）。"""
+    from vulnclaw.core.report_generator import render_html
+    plain = {"type": "xss_reflected", "severity": "Medium", "url": "http://x/", "evidence": "e"}
+    html = render_html({"vulnerabilities": [plain]}, detail="full")
+    assert "背书" not in html
+
+
+def test_csv_export_includes_tool_endorsement_columns():
+    """CSV/PDF 共用的 _CSV_COLUMNS 必须包含工具背书四列（表格式复核消费端）。"""
+    import csv as _csv
+    import tempfile
+    from pathlib import Path
+    from vulnclaw.core.report_generator import export_csv
+    data = {"vulnerabilities": [_tool_endorsed_finding()]}
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "out.csv"
+        export_csv(data, str(p))
+        with open(p, "r", encoding="utf-8-sig") as fh:
+            header = next(_csv.reader(fh))
+    for col in ("judged_by", "template_id", "tool_severity", "tool_endorsement_scope"):
+        assert col in header, f"CSV 缺工具背书列 {col}"
+
+
+# ---------------- 契约驱动 fuzzing（2026-11-23 R-C3：schema_fuzz 引擎） ----------------
+
+
+def test_schema_fuzz_pure_functions_offline():
+    """R-C3 纯函数离线单测：文档判定 + 500 分级（低误报铁律：4xx 绝不报）。"""
+    from vulnclaw.engines.api_security_engines import (
+        _looks_like_openapi_doc, _schema_fuzz_severity)
+    doc = json.dumps({"openapi": "3.0.1", "paths": {"/a": {"post": {}}}})
+    assert _looks_like_openapi_doc(200, doc)
+    assert not _looks_like_openapi_doc(404, doc), "404 文档不得判真"
+    assert not _looks_like_openapi_doc(200, "not json"), "非 JSON 不得判真"
+    no_paths = json.dumps({"openapi": "3.0.1"})
+    assert not _looks_like_openapi_doc(200, no_paths), "无 paths 不得判真（防误当契约）"
+    assert _schema_fuzz_severity(500, "Traceback (most recent call last):\nTypeError: x") == "High"
+    assert _schema_fuzz_severity(500, "") == "Medium", "裸 500 ⇒ Medium（保守）"
+    assert _schema_fuzz_severity(400, "bad request") == "", "4xx=正确校验 ⇒ 绝不报"
+    assert _schema_fuzz_severity(200, "ok") == "", "2xx ⇒ 绝不报"
+
+
+def test_schema_fuzz_engine_registered_and_cased():
+    """R-C3 注册与用例生成守卫：引擎进注册表、__all__、用例顺序=类型混淆在前。"""
+    from vulnclaw.core.scanner import get_all_engines
+    from vulnclaw.engines import api_security_engines as m
+    names = [e.name for e in get_all_engines()]
+    assert "schema_fuzz" in names, "schema_fuzz 未进引擎注册表（自动发现失效）"
+    assert "SchemaFuzzEngine" in m.__all__
+    schema = {"type": "object", "properties": {"page": {"type": "integer"},
+                                              "name": {"type": "string"},
+                                              "mode": {"type": "string", "enum": ["fast", "slow"]}},
+              "required": ["page"]}
+    cases = m.SchemaFuzzEngine._build_cases(schema)
+    assert 1 <= len(cases) <= 3
+    descs = " | ".join(str(c[1].get("desc")) for c in cases)
+    assert "类型混淆" in descs, "类型混淆用例缺失"
+    assert "必填缺失" in descs, "必填缺失用例缺失"
+    assert "枚举外值" in descs, "枚举外值用例缺失"
+    first_desc = str(cases[0][1].get("desc"))
+    assert "类型混淆" in first_desc, "类型混淆用例不在最前（负向验证顺序纪律）"
+    base = m.SchemaFuzzEngine._baseline_body(schema)
+    assert base == {"page": 1}, "基线 body 必须按 required+类型 生成"
+
+
+def test_schema_fuzz_e2e_on_lab():
+    """R-C3 E2E（8090 存活时）：scan 直跑，必填缺失用例实锤 High 异常泄露。
+
+    断言：正确校验用例不产出 finding；必填缺失实锤 High 带 traceback 证据；
+    低噪纪律（该端点 ≤1 条 finding）。
+    """
+    from tests.lab import LAB_BASE, lab_url
+    try:
+        import urllib.request
+        urllib.request.urlopen(lab_url("/__baseline__"), timeout=4)
+    except Exception:
+        pytest.skip("local_lab 8090 未运行，E2E 跳过（离线守卫已覆盖判定逻辑）")
+    import asyncio
+    from vulnclaw.engines.api_security_engines import SchemaFuzzEngine
+
+    async def _run():
+        return await SchemaFuzzEngine().scan(LAB_BASE, None)
+
+    out = asyncio.run(_run())
+    assert isinstance(out, list) and len(out) >= 1, "8090 靶场在，schema_fuzz 零检出 ⇒ 判定链断裂"
+    f = out[0]
+    assert "SchemaFuzz" in str(f.get("type")), "type 命名不含 SchemaFuzz: " + str(f.get("type"))
+    assert f.get("severity") == "High", "必填缺失+堆栈应 High，实得 " + str(f.get("severity"))
+    assert "traceback" in str(f.get("evidence", "")).lower(), "evidence 必须带堆栈片段"
+    assert "/api/schema-fuzz-target" in str(f.get("url"))
 

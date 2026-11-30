@@ -48,8 +48,8 @@ import types
 
 import pytest
 
-from vulnclaw.ai.v100.orchestrator import finding_dedup_key
-from vulnclaw.ai.v100.phases import phases_verify as pv
+from vulnclaw.ai.orchestration.orchestrator import finding_dedup_key
+from vulnclaw.ai.orchestration.phases import phases_verify as pv
 
 URL = "http://fixture.local/api/deser/1"
 

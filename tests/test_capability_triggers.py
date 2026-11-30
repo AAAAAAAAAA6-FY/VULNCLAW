@@ -5,7 +5,7 @@
 
 - 实现：src/vulnclaw/core/capability_dispatch.py（trigger_finding / match_rules /
   FindingTriggerState / _TRIGGER_RULES / AWAKEN_CAPABILITIES）
-- 接线：src/vulnclaw/ai/v100/orchestrator.py::_add_finding ->
+- 接线：src/vulnclaw/ai/orchestration/orchestrator.py::_add_finding ->
   _trigger_capabilities_for_finding（**只在真正新增**的分支里）
 
 ## 用例分工（与需求逐条对应）
@@ -40,7 +40,7 @@ _ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
 
-_ORCH = _ROOT / "src" / "vulnclaw" / "ai" / "v100" / "orchestrator.py"
+_ORCH = _ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "orchestrator.py"
 _CAP = _ROOT / "src" / "vulnclaw" / "core" / "capability_dispatch.py"
 
 
@@ -582,7 +582,7 @@ class _FakeQueue:
 
 
 def _mk_orch():
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
     o = V100Orchestrator.__new__(V100Orchestrator)
     o.target = "http://t.example"
@@ -656,7 +656,7 @@ class TestWiring:
             f"（会重复唤醒）：{calls[0].col_offset} vs {plugin[0].col_offset}")
 
     def test_trigger_method_exists(self):
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
         assert hasattr(V100Orchestrator, "_trigger_capabilities_for_finding"), (
             "_add_finding 调用了不存在的方法 ⇒ 每次入库都会走 except 分支（静默失效）")

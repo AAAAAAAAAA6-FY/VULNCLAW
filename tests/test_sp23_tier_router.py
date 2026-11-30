@@ -12,7 +12,7 @@
 import pytest
 
 from vulnclaw.ai.cost_router import PRESCREEN_SITE, pre_screen_candidates
-from vulnclaw.ai.v100.provider_balancer import ProviderBalancer, get_tier_client
+from vulnclaw.ai.orchestration.provider_balancer import ProviderBalancer, get_tier_client
 from collections import deque
 
 from vulnclaw.core.settings import settings
@@ -49,7 +49,7 @@ def _add_sibling(b: ProviderBalancer, base_key: str, model: str) -> str:
     """为 `base_key` 造一条 `<base_key>::<model>` 兄弟条目（路由语义自备 fixture）。
 
     2026-10-20（本机 .env 换模后暴露）：本守卫原先**依赖运行环境恰好展开出兄弟条目**。
-    而 `_expand_enabled_models`（src/vulnclaw/ai/v100/provider_balancer.py:135）
+    而 `_expand_enabled_models`（src/vulnclaw/ai/orchestration/provider_balancer.py:135）
     在 `ProviderBalancer.__init__` 内读 `settings.ai_models` / `ai_model_aliases`，
     **发生在任何 monkeypatch 之前** ⇒ 测试无法事后注入，
     只有 `pytest.skip` 那条假保险兜着 ⇒ `.env` 的 AI_MODELS 一换模型
@@ -224,7 +224,7 @@ async def test_unknown_tier_falls_back(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_get_tier_client_module_helper(monkeypatch):
-    import vulnclaw.ai.v100.provider_balancer as pb
+    import vulnclaw.ai.orchestration.provider_balancer as pb
 
     b = _enable_tier(monkeypatch, _make_balancer())
     monkeypatch.setattr(pb, "_balancer", b)
@@ -256,7 +256,7 @@ async def test_prescreen_off_switch_uses_original_path(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_prescreen_uses_cheap_tier_when_enabled(monkeypatch):
-    import vulnclaw.ai.v100.provider_balancer as pb
+    import vulnclaw.ai.orchestration.provider_balancer as pb
 
     monkeypatch.setattr(settings, "model_tier_routing", True)
     captured = {}
@@ -291,7 +291,7 @@ async def test_prescreen_uses_cheap_tier_when_enabled(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_prescreen_tier_failure_falls_back_to_orch(monkeypatch):
-    import vulnclaw.ai.v100.provider_balancer as pb
+    import vulnclaw.ai.orchestration.provider_balancer as pb
 
     monkeypatch.setattr(settings, "model_tier_routing", True)
 
@@ -324,7 +324,7 @@ def test_init_clients_skips_undeclared_provider(monkeypatch):
     client=None / available=False / get_llm_client 从未收到 qwen-plus」——
     防的是只看名字不查值的静态守卫。
     """
-    import vulnclaw.ai.v100.provider_balancer as pb
+    import vulnclaw.ai.orchestration.provider_balancer as pb
 
     monkeypatch.setattr(settings, "ai_model_configs", {"zhipu": {"models": "[]"}})
     calls = []
@@ -346,3 +346,105 @@ def test_init_clients_skips_undeclared_provider(monkeypatch):
     assert b.providers["zhipu"]["client"] is not None
     assert b.providers["zhipu"]["available"] is True
     assert ["qwen-plus"] not in calls, "qwen-plus 仍被建成客户端（空壳没清干净）"
+
+def test_init_clients_skips_declared_but_undeployed_model(monkeypatch):
+    """2026-11-16 Patch C: adding an aliyun declaration must NOT revive qwen-plus.
+
+    The hardcoded pool still names qwen-plus (provider_balancer.py:55-68) while the
+    single ai_api_base cannot serve it (400 code 1211). Guard the deployed-pool
+    filter so a future AI_MODEL_CONFIGS edit cannot silently re-enable it.
+    """
+    import vulnclaw.ai.orchestration.provider_balancer as pb
+
+    pool = ["glm-4-flash", "glm-5.3-flashx", "glm-5.3-flash"]
+    monkeypatch.setattr(settings, "ai_model_configs", {"zhipu": {"models": "[]"}, "aliyun": {"models": "[]"}})
+    monkeypatch.setattr(pb, "get_configured_ai_models", lambda: list(pool))
+    calls = []
+
+    class _F:
+        def __init__(self, model):
+            self.model = model
+
+    def _fake_get_llm_client(force_new=False, models=None):
+        calls.append(list(models or []))
+        return _F((models or ["?"])[0])
+
+    monkeypatch.setattr(pb, "get_llm_client", _fake_get_llm_client)
+    b = ProviderBalancer()
+    b.init_clients()
+
+    assert b.providers["aliyun"]["client"] is None
+    assert b.providers["aliyun"]["available"] is False
+    assert ["qwen-plus"] not in calls, "qwen-plus was revived by declaring aliyun"
+    assert b.providers["zhipu"]["available"] is True
+
+
+def test_recommend_primary_model_never_returns_undeployed_model(monkeypatch):
+    """2026-11-16 Patch E: recommend_primary_model must use the deployed-pool filter.
+
+    Raw TASK_MODEL_MAPPING still lists qwen-plus as recommended[0] for several
+    tasks; returning it handed an unreachable name to orchestrator.py:723.
+    """
+    import vulnclaw.ai.core as ai_core
+
+    pool = ["glm-4-flash", "glm-5.3-flashx", "glm-5.3-flash"]
+    monkeypatch.setattr(ai_core, "get_configured_ai_models", lambda: list(pool))
+    monkeypatch.setattr(ai_core.LLMClient, "_blocked_models", set())
+    router = ai_core.ModelRouter()
+    for task in ("plan", "strategy_decision", "red_blue_judge", "multi_ai_negotiate", "verify", "default"):
+        primary = router.recommend_primary_model(task)
+        assert primary in pool, f"{task} primary={primary!r} is not in the deployed pool"
+
+
+def test_init_clients_skips_undeclared_gateway_model(monkeypatch):
+    """2026-11-16: a gateway name alone must not exempt an unreachable model.
+
+    _r2_main.log logged 45x HTTP 400 code 1211 for openrouter/z-ai/glm-5.3-flash:
+    AI_MODEL_CONFIGS declares no openrouter section and the model is absent from
+    AI_MODELS, so _resolve_provider_for_models cannot select a working endpoint.
+    """
+    import vulnclaw.ai.orchestration.provider_balancer as pb
+
+    monkeypatch.setattr(settings, "ai_model_configs", {"zhipu": {"models": "[]"}})
+    monkeypatch.setattr(pb, "get_configured_ai_models", lambda: ["glm-4-flash"])
+    calls = []
+
+    class _F:
+        def __init__(self, model):
+            self.model = model
+
+    def _fake_get_llm_client(force_new=False, models=None):
+        calls.append(list(models or []))
+        return _F((models or ["?"])[0])
+
+    monkeypatch.setattr(pb, "get_llm_client", _fake_get_llm_client)
+    b = ProviderBalancer()
+    b.init_clients()
+
+    assert b.providers["openrouter"]["client"] is None
+    assert b.providers["openrouter"]["available"] is False
+    assert ["z-ai/glm-5.3-flash"] not in calls
+    assert b.providers["zhipu"]["available"] is True
+
+
+def test_gateway_model_in_deployed_pool_is_allowed(monkeypatch):
+    """Counter-check: a gateway model that IS deployed must still get a client.
+
+    The filter is about reachability, not about the provider label.
+    """
+    import vulnclaw.ai.orchestration.provider_balancer as pb
+
+    monkeypatch.setattr(settings, "ai_model_configs", {
+        "zhipu": {"models": "[]"},
+        "openrouter": {"models": "[]"},
+    })
+    monkeypatch.setattr(pb, "get_configured_ai_models", lambda: ["z-ai/glm-5.3-flash"])
+    class _F:
+        def __init__(self, model):
+            self.model = model
+
+    monkeypatch.setattr(pb, "get_llm_client", lambda force_new=False, models=None: _F((models or ["?"])[0]))
+    b = ProviderBalancer()
+    b.init_clients()
+    assert b.providers["openrouter"]["available"] is True
+    assert b.providers["openrouter"]["client"] is not None

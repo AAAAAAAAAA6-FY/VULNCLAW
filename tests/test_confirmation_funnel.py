@@ -231,3 +231,30 @@ def test_bad_inputs_and_corrupt_lines_never_raise(funnel):
     assert isinstance(eff["exchanges"], (int, type(None)))
     for k in ("state_counts", "failure_reasons", "inconclusive", "blocked"):
         assert k in s
+
+
+def test_failure_reasons_are_split_by_family(tmp_path, monkeypatch):
+    """2026-11-17: a flat reason count hides that ONE prerequisite caused all of
+    them (live: missing_prerequisite=220 cross_identity + 53 oob_blind). The
+    summary must expose the per-family split next to the raw count."""
+    import json
+
+    from vulnclaw.core import coverage as cov
+
+    log = tmp_path / "funnel.jsonl"
+    rows = [
+        {"case_id": "c1", "family": "cross_identity", "reason": "missing_prerequisite",
+         "from_state": "attempted", "to_state": "blocked", "ts": 1.0},
+        {"case_id": "c2", "family": "cross_identity", "reason": "missing_prerequisite",
+         "from_state": "attempted", "to_state": "blocked", "ts": 2.0},
+        {"case_id": "c3", "family": "oob_blind", "reason": "missing_prerequisite",
+         "from_state": "attempted", "to_state": "blocked", "ts": 3.0},
+    ]
+    log.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    monkeypatch.setattr(cov, "_confirmation_funnel_path", lambda: str(log))
+    monkeypatch.setattr(cov, "_load_confirmation_events", lambda: rows)
+
+    summary = cov.confirmation_funnel_summary()
+    assert summary["failure_reasons"]["missing_prerequisite"] == 3
+    split = summary["failure_reasons_by_family"]["missing_prerequisite"]
+    assert split == {"cross_identity": 2, "oob_blind": 1}, split

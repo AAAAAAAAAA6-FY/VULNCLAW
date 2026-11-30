@@ -21,7 +21,9 @@ cases:
     responses:
       /api/home:
         status: 200
-        body: "{}"
+        # 2026-11-19：明文判定收紧为「http + 业务 JSON（长度>40 且含业务字段）」，
+        # 旧 body 是空壳 "{}" ⇒ 按新口径不再命中，会把正例判成 BAD。
+        body: '{"user_id":1,"email":"alice@x.com","sku":"SKU-1","price":19.9}'
     evidence_contains: "明文传输"
     reproduction: "mobile app 走 http 明文 API：curl -s 'http://127.0.0.1:8080/api/home'"
 

@@ -107,7 +107,7 @@ async def test_profile_roundtrip(tmp_path):
 # 无条件执行 → 默认路径 UnboundLocalError → 任务生成整体崩溃 → 0 引擎调用。
 # 全量回归因无 taskgen 端到端用例而漏检，本用例补上这道防线。
 # ============================================================
-import vulnclaw.ai.v100.phases.phases_taskgen as phases_taskgen  # noqa: E402
+import vulnclaw.ai.orchestration.phases.phases_taskgen as phases_taskgen  # noqa: E402
 
 
 class _StubQueue:

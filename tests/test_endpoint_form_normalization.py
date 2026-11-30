@@ -43,13 +43,13 @@ _SRC = os.path.join(_ROOT, "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from vulnclaw.ai.v100.phases.phases_taskgen import (  # noqa: E402
+from vulnclaw.ai.orchestration.phases.phases_taskgen import (  # noqa: E402
     _collect_idor_candidates,
     _endpoint_norm_key,
 )
 from vulnclaw.core.replay_record import fingerprint  # noqa: E402
 
-MODULE_PATH = os.path.join(_SRC, "vulnclaw", "ai", "v100", "phases", "phases_taskgen.py")
+MODULE_PATH = os.path.join(_SRC, "vulnclaw", "ai", "orchestration", "phases", "phases_taskgen.py")
 
 
 def _src() -> str:

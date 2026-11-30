@@ -176,7 +176,16 @@ def test_execute_produces_findings_with_shape():
             assert any(t["family"] == "playbook" for t in f["evidence_trace"])
             assert f["playbook"]["source"] == "local"
             kinds.update(t["kind"] for t in f["evidence_trace"])
-        assert {"binding", "amount", "once", "state"} <= kinds, f"kinds={kinds}"
+        # 2026-11-19 修正（原本把假阳当验收）：本文件 _Srv 对 `amt<0` 返回 **403**
+        # （见 :53-54 `403 if amt < 0 else 200`）⇒ 这是**正确拒绝**的实现。
+        # 旧引擎把 `200 vs 403` 的差异当漏洞（判据只比状态码），于是 `amount` 一直被
+        # 产出——那条断言实际上在给 FP 背书。invariant_diff_engine 收紧为
+        # 「2xx + 采纳确认（回显 -1）」后，这里**必须不再出 amount**。
+        # amount 的正例改由 tests/test_bizlogic_fixture_proof.py
+        # （`diff_amount_negative_accepted_is_hit`：服务端采纳并回显 -1）覆盖。
+        assert {"binding", "once", "state"} <= kinds, f"kinds={kinds}"
+        assert "amount" not in kinds, (
+            f"负金额被 403 拒绝却被判成漏洞（FP 回归）：kinds={kinds}")
 
 
 def test_execute_fail_closed_bad_action():

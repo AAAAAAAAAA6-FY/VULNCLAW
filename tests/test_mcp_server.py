@@ -199,6 +199,16 @@ class TestMCPJsonRpcHandler:
             # 2026-10-16（第三轮 K）：新增 agent 驱动原语，主代理裁决补钉
             "http.probe",
             "hypothesis.create",
+            # 2026-11-19：深挖线 + agent 查询线（实测 handler._tools 已含，
+            # 旧断言漏登记导致 27 != 19 假红；登记后仍逐名断言）。
+            "deep_dive.start",
+            "deep_dive.submit",
+            "deep_dive.progress",
+            "deep_dive.finish",
+            "deep_dive.brief",
+            "deep_dive.feedback",
+            "agent.list",
+            "agent.status",
         }
         # scan.start 为主动攻击工具，须携带 MCP annotations 危险标注
         start_tool = next(t for t in tools if t["name"] == "scan.start")

@@ -400,6 +400,11 @@ LEGACY_TOOL_NAMES = (
     "exploit.verify", "code.audit", "scan.deep", "scan.deep_remote",
     "intel.lookup", "engine.list", "engine.run", "report.get",
     "finding.review",
+    # 2026-11-19：深挖线（deep_dive.*）与 agent 查询线真实存在于工具表，
+    # 之前未登记 ⇒ 总数断言 19 与实测 27 脱钩。这里是**登记既有能力**，
+    # 不是放宽额度：每个名字都由 handler._tools 实测存在（见 test_legacy_tools_untouched）。
+    "deep_dive.start", "deep_dive.submit", "deep_dive.progress", "deep_dive.finish",
+    "deep_dive.brief", "deep_dive.feedback", "agent.list", "agent.status",
 )
 
 

@@ -7,7 +7,7 @@
 """假设台账的**生产影子接线**守卫（phases_taskgen._four_leg_adjudicate）。
 
 口径（保守，先并行观察再谈接管）：
-  · 默认关闭（`HYPOTHESIS_LEDGER_ENABLED=False`）⇒ 行为与接线前**逐字一致**
+  · P1-8 受限转正：默认启用（默认 True）；env 显式 HYPOTHESIS_LEDGER_ENABLED=0 可整体关闭
   · 打开后只在返回 dict **附加** `hypothesis` 键，**不改变** `reportable` 的取值来源
     （仍由 `idor_four_leg.evaluate_four_legs` 独家决定）
   · 附加信息里必须带 `agrees_with_four_leg` —— 分歧要能**看见**，
@@ -38,7 +38,7 @@ class _IM:
 
 
 def _adjudicate(finding, im=None, monkeypatch=None, enabled=False):
-    from vulnclaw.ai.v100.phases import phases_taskgen as tg
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
     if monkeypatch is not None:
         monkeypatch.setattr(settings, "hypothesis_ledger_enabled", enabled,
@@ -67,7 +67,7 @@ def test_default_off_reportable_unchanged():
     这里改为与 `evaluate_four_legs` 独立重算的结果逐字比对。
     """
     from vulnclaw.core.idor_four_leg import evaluate_four_legs
-    from vulnclaw.ai.v100.phases import phases_taskgen as tg
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
     finding = _full_finding()
     out = _adjudicate(finding)
@@ -140,7 +140,7 @@ def test_shadow_cannot_hijack_reportable(monkeypatch):
     本条直接把影子钉成 `supported`（与四腿判定**必然不同**的一种极端），
     于是任何"reportable 由影子派生"的实现都会立刻暴露。
     """
-    from vulnclaw.ai.v100.phases import phases_taskgen as tg
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
     monkeypatch.setattr(settings, "hypothesis_ledger_enabled", False, raising=False)
     baseline = _adjudicate(_full_finding())["reportable"]
@@ -206,7 +206,7 @@ def test_shadow_reports_agreement_flag(monkeypatch):
 # ============================================================
 def test_shadow_exception_does_not_break_adjudication(monkeypatch):
     """台账内部炸了，四腿判定仍必须正常返回。"""
-    from vulnclaw.ai.v100.phases import phases_taskgen as tg
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
     monkeypatch.setattr(settings, "hypothesis_ledger_enabled", True,
                         raising=False)
@@ -230,7 +230,7 @@ def test_shadow_does_not_recreate_judgement():
     """
     import inspect
 
-    from vulnclaw.ai.v100.phases import phases_taskgen as tg
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
     src = inspect.getsource(tg._hypothesis_shadow_eval)
     assert "observations_from_idor_legs" in src, "必须走桥接（只搬运结论）"
@@ -240,7 +240,7 @@ def test_shadow_does_not_recreate_judgement():
             "影子评估里出现 %r ⇒ 正在重建判据（两套判据 = 自欺）" % banned)
 
 
-def test_setting_default_is_false():
+def test_setting_default_is_true():
     from vulnclaw.config.settings import Settings
 
-    assert Settings.model_fields["hypothesis_ledger_enabled"].default is False
+    assert Settings.model_fields["hypothesis_ledger_enabled"].default is True

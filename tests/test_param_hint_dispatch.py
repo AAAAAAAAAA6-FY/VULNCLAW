@@ -13,7 +13,7 @@ import asyncio
 
 import pytest
 
-import vulnclaw.ai.v100.phases.phases_taskgen as phases_taskgen
+import vulnclaw.ai.orchestration.phases.phases_taskgen as phases_taskgen
 
 
 class _StubQueue:

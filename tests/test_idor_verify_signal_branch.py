@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from vulnclaw.ai.v100.phases.phases_verify import (
+from vulnclaw.ai.orchestration.phases.phases_verify import (
     _local_rule_verify,
     _technical_signal_present,
 )

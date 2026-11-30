@@ -100,8 +100,14 @@ class _FakeHttp:
 
 
 @pytest.fixture()
-def engine():
-    return DependencyManifestEngine()
+def engine(monkeypatch):
+    # 本套件守「端点路由契约」（docstring 零网络零端口口径）：osv-scanner 二进制探测
+    # 打桩为缺失 ⇒ 版本级判定走自研表；外包分支专项单测见 tests/test_dependency_manifest.py
+    # （2026-11-25 osv-scanner 接线后二进制在本机真实存在，不打桩会引入真实子进程+网络）。
+    eng = DependencyManifestEngine()
+    monkeypatch.setattr(DependencyManifestEngine, "_resolve_osv_binary",
+                        staticmethod(lambda: ""))
+    return eng
 
 
 @pytest.mark.asyncio

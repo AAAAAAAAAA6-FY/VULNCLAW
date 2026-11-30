@@ -180,22 +180,39 @@ def _http_code(path):
         return None
 
 
+def _lab_or_fastjson():
+    """P2-5② 环境冲突探测（2026-12-01）：8090 被 vulhub-fastjson 容器占用时，
+    slug 集成目标被挤掉——显式 skip（端口冲突显式化，非静默）。"""
+    try:
+        with urllib.request.urlopen(LAB_BASE + "/", timeout=5) as r:
+            body = (r.read(2048) or b"").decode("utf-8", "replace")
+            if body.lstrip().startswith("{"):
+                return "fastjson"  # JSON 响应 = vulhub fastjson demo 占用 8090
+            return "lab" if "<html>" in body.lower() else "unknown"
+    except Exception:
+        return "down"
+
+
 @pytest.mark.integration
 def test_real_lab_serves_every_ground_truth_static_file():
+    if _lab_or_fastjson() == "fastjson":
+        pytest.skip("SKIPPED_ENV_MARKER: 8090 被 vulhub-fastjson 容器占用（端口冲突显式化）")
     codes = {row[3]: _http_code(row[3]) for row in SLUG_TABLE}
     if all(v is None for v in codes.values()):
-        pytest.skip("靶场未启动: %s" % LAB_BASE)
+        pytest.skip("SKIPPED_ENV_MARKER: 靶场未启动: %s" % LAB_BASE)
     bad = {p: c for p, c in codes.items() if c != 200}
     assert bad == {}, "靶场未返回 200: %s" % bad
 
 
 @pytest.mark.integration
 def test_lab_prefix_matching_proves_200_alone_is_not_evidence():
+    if _lab_or_fastjson() == "fastjson":
+        pytest.skip("SKIPPED_ENV_MARKER: 8090 被 vulhub-fastjson 容器占用（端口冲突显式化）")
     """>=200 一条 404 的伪造路径，证明靶场是前缀匹配、单看状态码会自欺。"""
     fake = "/static/pdfzzz-not-a-real-file.js"
     code = _http_code(fake)
     if code is None:
-        pytest.skip("靶场未启动: %s" % LAB_BASE)
+        pytest.skip("SKIPPED_ENV_MARKER: 靶场未启动: %s" % LAB_BASE)
     assert code == 200, (
         "预期靶场对 %s 返回 200（前缀匹配）—— 这个断言本身就是「200 不等于文件存在」的证据" % fake
     )
@@ -203,8 +220,10 @@ def test_lab_prefix_matching_proves_200_alone_is_not_evidence():
 
 @pytest.mark.integration
 def test_unknown_static_lib_is_really_404():
+    if _lab_or_fastjson() == "fastjson":
+        pytest.skip("SKIPPED_ENV_MARKER: 8090 被 vulhub-fastjson 容器占用（端口冲突显式化）")
     """反面对照：一个不在任何前缀里的库名必须 404（证明靶场不是全 200）。"""
     code = _http_code("/static/nosuchlib-zzz.js")
     if code is None:
-        pytest.skip("靶场未启动: %s" % LAB_BASE)
+        pytest.skip("SKIPPED_ENV_MARKER: 靶场未启动: %s" % LAB_BASE)
     assert code == 404, code

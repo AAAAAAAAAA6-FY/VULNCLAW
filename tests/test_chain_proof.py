@@ -324,7 +324,7 @@ class _Stub:
 
 @pytest.mark.asyncio
 async def test_chain_upload_no_finding_for_plain_html(monkeypatch):
-    from vulnclaw.ai.v100.phases import phases_executor as pe
+    from vulnclaw.ai.orchestration.phases import phases_executor as pe
     from vulnclaw.core.settings import settings
 
     async def _get(url, **kw):
@@ -340,7 +340,7 @@ async def test_chain_upload_no_finding_for_plain_html(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_chain_ssrf_skips_own_oob_port(monkeypatch):
-    from vulnclaw.ai.v100.phases import phases_executor as pe
+    from vulnclaw.ai.orchestration.phases import phases_executor as pe
     from vulnclaw.core import oob_channel
     from vulnclaw.core.settings import settings
 
@@ -364,7 +364,7 @@ async def test_chain_ssrf_skips_own_oob_port(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_chain_ssrf_noauth_not_reported_as_unauthorized(monkeypatch):
-    from vulnclaw.ai.v100.phases import phases_executor as pe
+    from vulnclaw.ai.orchestration.phases import phases_executor as pe
     from vulnclaw.core.settings import settings
 
     async def _get(url, **kw):
@@ -445,7 +445,7 @@ class TestMiddleStepExecutor:
     """
 
     def test_registered_and_exported(self):
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
         assert "chain:ssrf_reach_intranet" in pe._CHAIN_EXECUTORS
         assert pe._CHAIN_EXECUTORS["chain:ssrf_reach_intranet"] == "_chain_ssrf_reach"
@@ -454,7 +454,7 @@ class TestMiddleStepExecutor:
     def test_is_coroutine_with_same_signature(self):
         import inspect
 
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
         fn = pe._chain_ssrf_reach
         assert inspect.iscoroutinefunction(fn)
@@ -463,7 +463,7 @@ class TestMiddleStepExecutor:
     def test_missing_url_or_param_returns_zero(self):
         import asyncio
 
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
         class _S:
             session = None
@@ -477,7 +477,7 @@ class TestMiddleStepExecutor:
         """OOB 通道不可用 ⇒ 该步不成立（**不**用"外层 200"顶替）。"""
         import asyncio
 
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
         class _OOB:
             def __init__(self, *a, **k):
@@ -500,7 +500,7 @@ class TestMiddleStepExecutor:
         """OOB 有通道但没回连 ⇒ 不成立（"没测出来" ≠ "成立"）。"""
         import asyncio
 
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
         class _OOB:
             def __init__(self, *a, **k):
@@ -532,7 +532,7 @@ class TestMiddleStepExecutor:
         """正对照：OOB 回连命中 ⇒ 该步成立（且不产 finding）。"""
         import asyncio
 
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
         class _OOB:
             def __init__(self, *a, **k):
@@ -571,7 +571,7 @@ class TestMiddleStepExecutor:
         """源码级：不得把外层响应状态当作"服务端出站"的证据。"""
         import inspect
 
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
         src = inspect.getsource(pe._chain_ssrf_reach)
         assert "wait_for_interaction" in src, "必须靠 OOB 回连判定"

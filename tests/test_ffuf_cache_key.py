@@ -94,6 +94,8 @@ def _install_fake(monkeypatch, tmp_path, calls):
     - _ffuf_cache：换到 tmp_path 下的独立 SQLite（绝不污染真实缓存库）
     """
     monkeypatch.setattr(D.settings, "common_dirs", list(_WORDLIST_A), raising=False)
+    # 2026-11-25 SecLists 接入：隔离仓库本机字典，保住 _expected_key 的 wl_hash 口径
+    monkeypatch.setattr(D.settings, "seclists_dir", "", raising=False)
     monkeypatch.setattr(D.settings, "directory_dict_path", None, raising=False)
     monkeypatch.setattr(D.settings, "ffuf_concurrency", 10, raising=False)
     monkeypatch.setattr(D.settings, "ffuf_rate", 0, raising=False)

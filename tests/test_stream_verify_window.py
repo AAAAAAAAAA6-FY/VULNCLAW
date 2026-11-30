@@ -18,7 +18,7 @@ import asyncio
 import pytest
 
 try:
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 except (ImportError, AttributeError) as exc:  # pragma: no cover - 缺依赖时跳过
     pytest.skip(f"V100Orchestrator 无法导入: {exc}", allow_module_level=True)
 

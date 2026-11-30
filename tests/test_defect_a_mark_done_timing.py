@@ -46,7 +46,7 @@ _ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
 
-_EXEC = _ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_executor.py"
+_EXEC = _ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_executor.py"
 
 
 def _fn_node(name: str) -> ast.AST:
@@ -400,7 +400,7 @@ _P0_ENGINE = "p0_probe_engine"
 def _drive_global_scan(monkeypatch, scan_impl, *, incremental=False, resume=False,
                        checkpoint=None, scanned=(), target=_P0_TARGET):
     """用**真的** `_execute_global_scan` 跑一轮，只替换外部依赖（引擎/端点/账本/开关）。"""
-    from vulnclaw.ai.v100.phases import phases_executor as ex
+    from vulnclaw.ai.orchestration.phases import phases_executor as ex
     from vulnclaw.config.settings import settings
 
     monkeypatch.setattr(settings, "incremental_scan", incremental, raising=False)

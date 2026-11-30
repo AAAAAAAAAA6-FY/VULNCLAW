@@ -38,7 +38,7 @@ import sys
 import pytest
 
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
-TASKGEN = _ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_taskgen.py"
+TASKGEN = _ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_taskgen.py"
 
 
 @pytest.fixture(scope="module")
@@ -168,7 +168,7 @@ class TestRuntimeLogReportsActual:
     def _call(sub_targets, sub_engines, total_cap, tasks_added=0):
         """用最小替身驱动 `_enqueue_subdomain_tasks`（不构造完整 orchestrator）。"""
         import asyncio
-        from vulnclaw.ai.v100.phases import phases_taskgen as tg
+        from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
         added = []
 

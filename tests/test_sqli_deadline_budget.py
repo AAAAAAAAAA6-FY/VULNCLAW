@@ -38,7 +38,7 @@ import pytest
 
 import vulnclaw.engines.base as be
 import vulnclaw.engines.web_injection_engines as wie
-import vulnclaw.ai.v100.phases.phases_executor as pe
+import vulnclaw.ai.orchestration.phases.phases_executor as pe
 import vulnclaw.core.coverage as _cov
 from vulnclaw.core.settings import settings
 from vulnclaw.engines.web_injection_engines import SQLiEngine
@@ -203,8 +203,13 @@ async def test_green_deadline_vs_none_elapsed_comparison(monkeypatch):
     t_dl = time.monotonic() - t0
 
     # (c) 有 deadline 且预算覆盖确认点：finding 必须回到编排器（修复的核心收益）。
+    # 相对墙钟标定必须与引擎入口绝对门取 max：SQLiEngine.check 在剩余预算
+    # < wie._BUDGET_MIN_VIABLE_S 时一发不发直接 return None（2026-11-11 实测
+    # 快机 t_none≈0.33s ⇒ 1.15×t_none≈0.38s < 0.5s ⇒ HEAD 既有 flaky：
+    # 负载重才过、单跑必挂）。断言不削弱，只补物理下限。
     h_keep = _Harness(cost=cost).install(monkeypatch)
-    budget_keep = per_call * confirmed_at * 1.15
+    budget_keep = max(per_call * confirmed_at * 1.15,
+                      wie._BUDGET_MIN_VIABLE_S * 1.15)
     t0 = time.monotonic()
     res_keep = await asyncio.wait_for(_run(_engine(), deadline=t0 + budget_keep),
                                       timeout=budget_keep + 5.0)
@@ -280,10 +285,13 @@ async def test_green_main_loop_break_still_returns_confirmed_finding(monkeypatch
     confirmed_at = len(h_ok.calls)
     assert res_ok is not None and res_ok["method"] == "error_based"
 
-    # 预算覆盖到确认点（按墙钟标定 + 15% 余量吸收调度抖动）⇒ 引擎仍须把 finding 带回编排器
+    # 预算覆盖到确认点（墙钟标定 + 15% 余量吸收调度抖动）⇒ 引擎仍须把 finding 带回编排器。
+    # 同 test_green_deadline_compare：相对标定必须越过 check 入口绝对可行下限
+    # wie._BUDGET_MIN_VIABLE_S，否则快机上 1.15×_t_ok < 0.5s 直接一发不发。
     per_call = _t_ok / confirmed_at  # 墙钟单发成本（含引擎 CPU 开销）
     h_2 = _Harness(cost=cost).install(monkeypatch)
-    budget = per_call * confirmed_at * 1.15
+    budget = max(per_call * confirmed_at * 1.15,
+                 wie._BUDGET_MIN_VIABLE_S * 1.15)
     res_2 = await asyncio.wait_for(_run(_engine(), deadline=time.monotonic() + budget),
                                    timeout=budget + 5.0)
     assert res_2 is not None, "已确认的 finding 不得因提前收口而丢失"
@@ -376,7 +384,10 @@ def _orchestrator(target):
             return None
 
     class _LocalFilter:
-        def quick_rule_check(self, param, evidence, target):
+        # 2026-11-19：生产调用契约已扩展为
+        # quick_rule_check(param, response, url, payload=...)，本桩必须跟随，
+        # 否则 TypeError 会被 engine 异常兜底吞掉 ⇒ finding 归零（假绿/假红都会发生）。
+        def quick_rule_check(self, param, response, url="", payload="", **kwargs):
             return None
 
     async def _next_model():

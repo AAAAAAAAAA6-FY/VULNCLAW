@@ -11,7 +11,7 @@
   * 报错注入：`SQL错误特征(新出现): : SELECT * FROM users WHERE id='1'1'`
 
 payload 明明白白回显在响应片段里，`echo_feature` 却是 False ⇒ 下游
-`ai/v100/phases/phases_verify.py::_downgrade_unconfirmed_verdict` 的
+`ai/orchestration/phases/phases_verify.py::_downgrade_unconfirmed_verdict` 的
 `no_evidence = (http_status in (None, "", 0)) or (echo is False)` 命中，
 把引擎已证明的漏洞降级成「待人工复核（无回显/无响应证据）」。
 
@@ -213,7 +213,7 @@ def test_status_alone_does_not_imply_echo():
 def test_r16_findings_survive_downgrade_gate(finding):
     """验输入侧修好后，phases_verify 的降级判据不再命中（不改它的逻辑）。"""
     try:
-        from vulnclaw.ai.v100.phases import phases_verify as pv
+        from vulnclaw.ai.orchestration.phases import phases_verify as pv
     except (ImportError, AttributeError) as exc:  # pragma: no cover - 缺依赖时跳过
         pytest.skip(f"phases_verify 无法导入: {exc}")
     vuln = annotate_chain_info(dict(finding, status_code=200), _URL, "q")

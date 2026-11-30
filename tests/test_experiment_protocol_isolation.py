@@ -18,7 +18,7 @@ import ast
 from pathlib import Path
 
 TASKGEN = (Path(__file__).resolve().parent.parent
-           / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_taskgen.py")
+           / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_taskgen.py")
 _HOST_FN = "_run_idor_single_side_line"
 
 

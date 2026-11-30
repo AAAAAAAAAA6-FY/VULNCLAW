@@ -12,7 +12,7 @@ import asyncio
 
 import pytest
 
-from vulnclaw.ai.v100.smart_queue import (
+from vulnclaw.ai.orchestration.smart_queue import (
     SmartTaskQueue,
     is_protected_task,
 )

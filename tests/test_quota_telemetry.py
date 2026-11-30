@@ -8,7 +8,7 @@ import asyncio
 import types
 
 import vulnclaw.core.coverage as cov
-from vulnclaw.ai.v100.phases import phases_taskgen as ptg
+from vulnclaw.ai.orchestration.phases import phases_taskgen as ptg
 
 
 def _reset_ledger():

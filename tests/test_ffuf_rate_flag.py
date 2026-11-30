@@ -37,6 +37,8 @@ def capture(monkeypatch):
     monkeypatch.setattr(D, "load_tool_config", lambda _n: True)
     monkeypatch.setattr(D, "run_tool", _fake_run_tool)
     monkeypatch.setattr(settings, "common_dirs", ["admin", "api", "backup", "dev", "test"])
+    # 2026-11-25 SecLists 接入：隔离仓库本机 thirdparty 字典，钉死 dict_len=5 的预算口径
+    monkeypatch.setattr(settings, "seclists_dir", "", raising=False)
     monkeypatch.setattr(settings, "directory_dict_path", None)
     monkeypatch.setattr(settings, "ffuf_concurrency", 10)
     monkeypatch.setattr(settings, "ffuf_rate", 2)

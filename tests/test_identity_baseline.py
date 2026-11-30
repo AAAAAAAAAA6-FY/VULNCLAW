@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vulnclaw.ai.v100.phases.phases_taskgen import resolve_identity_baseline
+from vulnclaw.ai.orchestration.phases.phases_taskgen import resolve_identity_baseline
 
 
 def _im(a=None, b=None, anon=False):

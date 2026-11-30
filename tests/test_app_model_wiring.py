@@ -24,7 +24,7 @@ get_session_manager 全被换成本地记录器，不发任何网络请求、不
 import asyncio
 import types
 
-from vulnclaw.ai.v100.phases import phases_verify as pv
+from vulnclaw.ai.orchestration.phases import phases_verify as pv
 from vulnclaw.core import app_model as app_model_mod
 from vulnclaw.core import coverage as cov
 from vulnclaw.core import exploit_verify as ev

@@ -210,9 +210,10 @@ def test_guard_actually_catches_removed_wiring(tmp_path):
     """
     good = (ROOT / CLI_REL).read_text(encoding="utf-8")
     # 破坏 1：删 dispatch 分支
+    # 2026-11-17: anchor updated to the current two-line dispatch (the inline
+    # T9 comment was translated away during the English-only comment cleanup).
     broken = good.replace(
         '    elif args.command == "rank":\n'
-        '        # T9 影子排序：唯一的可达入口（此前模块零生产调用点，见 _run_rank docstring）\n'
         '        sys.exit(_run_rank(args))\n',
         "",
     )

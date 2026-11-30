@@ -21,7 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_executor as pex
+from vulnclaw.ai.orchestration.phases import phases_executor as pex
 
 
 def _table(bundle_results, findings):

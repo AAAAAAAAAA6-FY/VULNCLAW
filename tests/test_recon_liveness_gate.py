@@ -33,7 +33,7 @@ import pytest
 
 from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 
-from vulnclaw.ai.v100.phases import phases_recon as _pr
+from vulnclaw.ai.orchestration.phases import phases_recon as _pr
 from vulnclaw.config.settings import settings
 
 
@@ -304,11 +304,62 @@ async def test_reachable_target_runs_nuclei_unchanged(monkeypatch, stub_tools):
 
     await _pr._deep_recon_internal(orch, brief, 't.example')
 
-    assert len(nuclei_calls) == 1, f'nuclei 调用次数异常: {nuclei_calls}'
-    call = nuclei_calls[0]
+    # 2026-11-19 起 recon 有**两条** nuclei 线，职责不同（旧断言写死 1 次已不成立）：
+    #   ① CVE 线：severity=critical,high，,不许收窄；预算受 deep_recon_nuclei_timeout_s 约束；
+    #   ② 暴露面板线：只跑 panels/misconfiguration/exposures，且**必须带 info**（面板多为 info 级），
+    #      否则引擎会看到「覆盖了但没命中」⇒ 闭嘴 ⇒ 假干净。
+    # 2026-11-22：recon 实际有**三条** nuclei 线（第三条按协议分支），
+    # 断言停在 2 次是守卫过期于代码（实测 3 次：CVE/面板/低档）。
+    # 2026-11-22（medium 档定向线）：recon 现在有**四条** nuclei 线 ⇒ 断言 4 次：
+    #   ④ medium 定向线：severity=medium（单 token ⇒ 不被档位收窄逻辑改写），目录固定为
+    #      http/vulnerabilities / default-logins / iot / cnvd / fuzzing / takeovers
+    #      ⇒ 这些 medium 档模板今天**没有任何一条线覆盖**（CVE 线只有 critical,high，
+    #      面板线只有三个暴露目录，低档线只有 low,info）⇒ 属于「工具从没看过这一类」。
+    # 2026-11-24（R11 守卫更新）：2026-11-23 落地的 **net 多协议面线**是第 ⑤ 条
+    # （severity 五档全量 + target=origin host:port、预算下限 45）⇒ 断言 5 次。
+    assert len(nuclei_calls) == 5, f'nuclei 调用次数异常（应为 CVE 线 + 面板线 + medium 线 + 低档/TLS 线 + net 线各 1）: {nuclei_calls}'
+    # spy 只记录 target/severity/timeout/tech_stack ⇒ 用 severity **精确**区分各线；
+    #   ① CVE 线      severity=critical,high
+    #   ② 暴露面板线   severity=critical,high,medium,low,info 且 target 是 http(s) URL
+    #   ③ medium 线   severity=medium
+    #   ④ 低档/TLS 线  severity=low,info（http 目标走低档文件线，https 目标走 TLS 索引线）
+    #   ⑤ net 线      severity 五档全量 且 target 是 **host:port**（无 scheme）
+    # ⚠ 面板线与 net 线的 severity 相同 ⇒ 必须再按 target 形态区分，否则互相拿错 ⇒ 假红/假绿。
+    cve_calls = [c for c in nuclei_calls if str(c.get('severity')) == 'critical,high']
+    panel_calls = [c for c in nuclei_calls if str(c.get('severity')) == 'critical,high,medium,low,info'
+                   and str(c.get('target', '')).startswith('http')]
+    net_calls = [c for c in nuclei_calls if str(c.get('severity')) == 'critical,high,medium,low,info'
+                 and not str(c.get('target', '')).startswith('http')]
+    med_calls = [c for c in nuclei_calls if str(c.get('severity')) == 'medium']
+    low_calls = [c for c in nuclei_calls if str(c.get('severity')) == 'low,info']
+    assert (len(cve_calls) == 1 and len(panel_calls) == 1 and len(med_calls) == 1
+            and len(low_calls) == 1 and len(net_calls) == 1), nuclei_calls
+    net = net_calls[0]
+    assert net['target'] == 't.example:80', net  # net 线吃 origin host:port（非 URL）
+    assert net['timeout'] == 45, net  # net 线预算下限 max(45, min(0.3*nuc_to, 120))
+
+    call = cve_calls[0]
     assert call['target'] == target
     assert call['severity'] == 'critical,high', call
     assert isinstance(call['timeout'], int) and call['timeout'] > 0, call
+
+    panel = panel_calls[0]
+    assert panel['target'] == target, panel
+    assert 'info' in str(panel['severity']), ('面板线必须含 info，否则 info 级面板被过滤成假干净', panel)
+
+    # 第四条线（medium 定向线）：必须真的以单 token 'medium' 跑一次（否则 medium 档仍是盲区）。
+    med = med_calls[0]
+    assert med['target'] == target, med
+    assert str(med['severity']) == 'medium', (
+        'medium 线必须是单 token medium：多 token 会被档位收窄逻辑改写（cve_nuclei.py:839-848）', med)
+    assert isinstance(med['timeout'], int) and med['timeout'] > 0, med
+
+    # 第三线（低档文件线 / TLS 索引线）：http 目标走低档文件线。
+    low = low_calls[0]
+    assert low['target'] == target, low
+    assert str(low['severity']) == 'low,info', ('低档/TLS 线必须带 info，否则 info 级事实被滤掉', low)
+    # spy 未记录 template_dirs（见 _nuclei_spy），面板线的目录断言由
+    # tests/test_tool_hit_index.py::test_producers_pass_degraded 与索引切片用例覆盖。
     assert call['timeout'] <= int(settings.deep_recon_nuclei_timeout_s or 600), call
     assert spy.has('Nuclei CVE 扫描'), '可达路径的 nuclei 启动日志丢了'
     assert not spy.has('跳过 Nuclei'), '可达目标被误判成不可达'

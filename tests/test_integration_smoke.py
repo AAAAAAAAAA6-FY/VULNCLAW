@@ -24,7 +24,7 @@ class TestEngineLoading:
 
 class TestPhasesBinding:
     def test_all_phase_methods_bound(self):
-        from vulnclaw.ai.v100.phases import (
+        from vulnclaw.ai.orchestration.phases import (
             bind_phase_methods,
             phases_executor,
             phases_recon,
@@ -74,7 +74,7 @@ class TestModulesFacade:
 
 class TestTaskDispatch:
     def test_phase2_placeholders_skip_cleanly(self):
-        from vulnclaw.ai.v100.phases import phases_executor
+        from vulnclaw.ai.orchestration.phases import phases_executor
 
         class DummyQueue:
             async def complete_task(self, *a, **k):
@@ -92,7 +92,7 @@ class TestTaskDispatch:
             assert asyncio.run(run_one(placeholder)) is None
 
     def test_unknown_type_returns_none(self):
-        from vulnclaw.ai.v100.phases import phases_executor
+        from vulnclaw.ai.orchestration.phases import phases_executor
 
         class FakeOrchestrator:
             pass

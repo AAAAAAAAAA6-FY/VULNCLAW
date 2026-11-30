@@ -12,7 +12,7 @@ https://xss-attr —— 把路径当主机名，注入类引擎必然打空。
 from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import pytest
 
-from vulnclaw.ai.v100.phases.phases_taskgen import _absolutize_crawled_item
+from vulnclaw.ai.orchestration.phases.phases_taskgen import _absolutize_crawled_item
 
 BASE = LAB_BASE + "/"
 

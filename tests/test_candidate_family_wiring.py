@@ -23,7 +23,7 @@
 import asyncio
 import types
 
-from vulnclaw.ai.v100.phases import phases_verify as pv
+from vulnclaw.ai.orchestration.phases import phases_verify as pv
 from vulnclaw.core import coverage as cov
 from vulnclaw.core import exploit_verify as ev
 from vulnclaw.core import oob_channel as oc
@@ -227,7 +227,7 @@ def test_single_role_still_calls_verifier(monkeypatch):
 
 def test_funnel_reason_mapper_prefers_state_over_keywords():
     """state 是硬事实，优先于 reason 文本里的关键词（2026-10-17 主代理回归钉）。"""
-    from vulnclaw.ai.v100.phases.phases_verify import _cf_funnel_reason
+    from vulnclaw.ai.orchestration.phases.phases_verify import _cf_funnel_reason
 
     # ① unavailable 必须先判：理由文本里即便含"重复"也必须是 no_verifier
     #    （实测踩过：timing 的"未做任何重复试验"被裸"重复"误判成 duplicate）

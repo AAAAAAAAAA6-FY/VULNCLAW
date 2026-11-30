@@ -25,7 +25,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
 SCAN_PROFILES = SRC / "vulnclaw" / "core" / "scan_profiles.py"
-ORCH = SRC / "vulnclaw" / "ai" / "v100" / "orchestrator.py"
+ORCH = SRC / "vulnclaw" / "ai" / "orchestration" / "orchestrator.py"
 CLI = SRC / "vulnclaw" / "cli.py"
 SCAN_MAIN = SRC / "vulnclaw" / "scan_main.py"
 
@@ -354,6 +354,291 @@ def _targets_of(node: ast.AST) -> list[ast.expr]:
     return []
 
 
+# ============================================================
+# 2026-11-18 真实扫描实测：档位墙钟被 env 静默覆盖
+# ============================================================
+def _wall_stub(left_s: float, reserve: float = 60.0):
+    """最小 stub：只带全局墙钟两个字段（其余方法用真实实现）。"""
+    import time as _t
+
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
+
+    o = object.__new__(V100Orchestrator)
+    o._wall_deadline_ts = (_t.time() + left_s) if left_s is not None else 0.0
+    o._wall_report_reserve_s = reserve
+    return o
+
+
+def test_override_raises_recon_ceiling_not_only_lowers_it(monkeypatch):
+    """PROFILE_SCAN_TIMEOUT_S 是运维给的总墙钟：它抬预算时 recon 上界/内层必须跟着抬。
+
+    2026-11-19 实测：--profile fast（档位 300s）+ override 1800 ⇒ 墙钟 1800s，
+    但 recon 上界仍被 min() 压回 300s ⇒ 内层深侦察只剩 60s、短预算模式跳过
+    subdomains/nuclei/ffuf。min() 只能收紧、不会放宽，这就是那次的根因。
+    """
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
+    import vulnclaw.ai.orchestration.orchestrator as om
+
+    class _E:
+        def __init__(self, name):
+            self.name = name
+
+    orch = object.__new__(V100Orchestrator)
+    orch.scan_profile_name = LIGHT_PROFILE
+    orch.engines = [_E("sqli"), _E("cmdi")]
+    orch.engine_map = {}
+
+    for k, v in (("max_scan_time", om.settings.max_scan_time),
+                 ("deep_recon_timeout_s", om.settings.deep_recon_timeout_s),
+                 ("profile_scan_timeout_override", 1800),
+                 ("scan_completeness_mode", False),
+                 ("scan_drain_hard_cap_s", 0)):
+        monkeypatch.setattr(om.settings, k, v, raising=False)
+
+    V100Orchestrator._apply_scan_profile(orch)
+    assert orch._recon_budget_ceiling_s == 1800, orch._recon_budget_ceiling_s
+    # 内层只会被"收紧"（旧值 600 < 上限 1500 ⇒ 保持 600）；真正的不变量是
+    # 「外层 ≥ 内层 + 300」，即内层必须 ≤ 1500，且不能低于下限 60。
+    _inner = int(om.settings.deep_recon_timeout_s)
+    # recon 阶段只拿总预算的 40% ⇒ 内层必须 ≤ 0.4*ceiling − 300，否则又是「内层 > 外层」
+    _recon_outer = int(orch._recon_budget_ceiling_s * 0.40)
+    assert 60 <= _inner <= max(60, _recon_outer - 300), (_inner, _recon_outer)
+    assert _inner + 300 <= _recon_outer, (_inner, _recon_outer)
+
+
+def test_drain_mode_scan_still_reserves_the_tail(monkeypatch):
+    """完整性模式（队列 drain）不是"无限跑"：必须让出收尾留白给 verify/report。
+
+    2026-11-19 实测（testasp，2400s 硬墙 + drain）：recon 960 + scan 938 吃光时间，verify 只剩 27.6s
+    ⇒ 3 条真 finding 全进待复核，正文 0 条、召回 0。
+    """
+    import asyncio
+    import time as _t
+
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
+
+    o = object.__new__(V100Orchestrator)
+    o._scan_drain_mode = True
+    o._wall_deadline_ts = _t.time() + 100
+    o._wall_tail_s = 60.0
+    o._phase_budgets = {}
+    o._phase_timeouts_hit = []
+    o._pending_review_add = lambda **kw: None
+    o._recompute_phase_budget = lambda name: 500  # noqa: ARG005
+
+    async def _coro():
+        return "done"
+
+    asyncio.run(V100Orchestrator._run_phase_timeboxed(o, 'scan', _coro()))
+    _budget = o._phase_budgets.get('scan')
+    assert _budget is not None, 'drain 模式下没有把预算写回'
+    assert 30 <= _budget <= 45, _budget  # 剩余 100 − 留白 60 ≈ 40
+
+
+def test_clamp_is_noop_without_global_wall():
+    o = _wall_stub(None)
+    assert o._clamp_to_global_wall("scan", 900) == 900
+
+
+def test_clamp_limits_phase_to_remaining_minus_reserve():
+    """剩 100s、收尾留 60s ⇒ 阶段最多 40s（不是原来的 900s）。"""
+    o = _wall_stub(100, 60)
+    assert o._clamp_to_global_wall("extras", 900) == pytest.approx(40, abs=1.5)
+
+
+def test_deep_recon_plan_skips_expensive_steps_on_short_budget():
+    """短预算（fast 档内层 60s）必须跳过 subdomains/nuclei/ffuf，把切片让给 js/ports。
+
+    2026-11-19 实测：组1 切片 36s 里塞 5 个并发步骤 ⇒ 已完成 ['js','ports','alive']，
+    未完成 ['subdomains','nuclei','ffuf','collaborator'] —— 三个昂贵步骤既跑不完，
+    又把 js/ports 的带宽挤掉。跳过并记账比"挤在一起谁都跑不完"更诚实。
+    """
+    from vulnclaw.ai.orchestration.phases.phases_recon import _deep_recon_plan
+
+    cheap = _deep_recon_plan(60)
+    assert cheap["cheap"] is True
+    assert cheap["subdomains"] is False and cheap["nuclei"] is False and cheap["ffuf"] is False
+    assert cheap["js"] is True and cheap["ports"] is True
+
+    full = _deep_recon_plan(600)
+    assert full["cheap"] is False
+    assert all(full[k] for k in ("subdomains", "nuclei", "ffuf", "js", "ports"))
+
+    # 阈值边界：299.9 跳过、300 不跳（standard/deep 档行为逐位不变）
+    assert _deep_recon_plan(299.9)["cheap"] is True
+    assert _deep_recon_plan(300)["cheap"] is False
+
+
+def test_hard_wall_budget_includes_tail_and_grace(monkeypatch):
+    """进程级硬上限 = 档位墙钟 + 收尾(25%) + 90s grace。
+
+    没有这层兜底时，阶段内部不受预算约束的 await（ReAct 深挖 / 收尾 flush）
+    能把整轮拖到 30 分钟以上（r7 实测）。
+    """
+    from vulnclaw.config import settings as st   # 这个符号就是 Settings 实例
+    from vulnclaw.scan_main import _resolve_hard_wall_s
+
+    class _A:
+        profile = "fast"
+
+    monkeypatch.setattr(st, "profile_scan_timeout_override", 0, raising=False)
+    monkeypatch.setattr(st, "max_scan_time", 3600, raising=False)
+    assert _resolve_hard_wall_s(_A()) == pytest.approx(300 + 120 + 90, abs=1.0)
+
+    monkeypatch.setattr(st, "profile_scan_timeout_override", 900, raising=False)
+    assert _resolve_hard_wall_s(_A()) == pytest.approx(900 + 225 + 90, abs=1.0)
+
+
+def test_hard_wall_is_unlimited_when_nothing_declares_a_budget(monkeypatch):
+    from vulnclaw.config import settings as st
+    from vulnclaw.scan_main import _resolve_hard_wall_s
+
+    class _A:
+        profile = ""
+
+    monkeypatch.setattr(st, "profile_scan_timeout_override", 0, raising=False)
+    monkeypatch.setattr(st, "max_scan_time", 0, raising=False)
+    assert _resolve_hard_wall_s(_A()) == 0.0
+
+
+def test_snapshot_includes_pending_review_rows(monkeypatch):
+    """硬墙钟落盘必须带上待复核桶（实测两次 dump 都是 0 条，因为条目已被阶段超时搬过去）。"""
+    import vulnclaw.ai.orchestration.orchestrator as orch_mod
+
+    class _O:
+        findings = [{"url": "http://t/a", "type": "XSS", "parameter": "q"}]
+        _pending_verify = []
+        _pending_review = [
+            {"reason": "phase_timeout",
+             "finding": {"url": "http://t/b", "type": "SQL注入", "parameter": "uid"}},
+            {"reason": "global_wall_clock"},  # 没有 finding 的行必须被跳过
+        ]
+
+    monkeypatch.setattr(orch_mod, "_ACTIVE_ORCHESTRATOR", _O())
+    out = orch_mod.snapshot_partial_findings()
+    keys = {(f["url"], f["type"]) for f in out}
+    assert ("http://t/a", "XSS") in keys, out
+    assert ("http://t/b", "SQL注入") in keys, out
+
+
+def test_hard_wall_snapshot_keeps_partial_findings(monkeypatch, tmp_path):
+    """超时也必须留下部分产出（否则等于静默丢弃已命中的东西）。"""
+    import json
+
+    import vulnclaw.ai.orchestration.orchestrator as orch_mod
+    import vulnclaw.core.utils as utils_mod
+    from vulnclaw.scan_main import _dump_hard_wall_snapshot
+
+    monkeypatch.setattr(
+        orch_mod, "snapshot_partial_findings",
+        lambda: [{"url": "http://t/search.jsp", "type": "XSS", "parameter": "query"}])
+    monkeypatch.setattr(utils_mod, "_runtime_cache_dir", lambda: str(tmp_path))
+
+    path = _dump_hard_wall_snapshot("http://t", 510.0)
+    assert path, "硬墙钟触发却没落盘"
+    data = json.load(open(path, encoding="utf-8"))
+    assert data["reason"] == "hard_wall_clock"
+    assert data["partial_findings"], data
+    assert data["budget_s"] == 510.0
+
+
+def test_verify_and_report_share_the_tail_budget():
+    """900s 档实测只给 verify 60s ⇒ 10 条 finding 全进待复核、正文 0 条。
+
+    收尾要按预算比例分配：verify 占尾巴 60%、report 占 40%，不得都被压到 60s。
+    """
+    o = _wall_stub(200, 120)
+    o._wall_tail_s = 240.0
+    assert o._clamp_to_global_wall("verify", 900) == pytest.approx(144, abs=1.5)
+    assert o._clamp_to_global_wall("report", 900) == pytest.approx(96, abs=1.5)
+    # 前置阶段必须把整条尾巴让出来，不能挤占验证时间
+    assert o._clamp_to_global_wall("extras", 900) == pytest.approx(80, abs=1.5)
+
+
+def test_clamp_zero_when_wall_clock_is_gone():
+    """剩 10s、收尾要留 60s ⇒ 给 0，调用方跳过该阶段。"""
+    o = _wall_stub(10, 60)
+    assert o._clamp_to_global_wall("extras", 900) == 0
+
+
+def test_clamp_never_starves_report():
+    """报告阶段必须能跑：墙钟耗尽也要给 ≥60s。"""
+    o = _wall_stub(-5, 60)
+    assert o._clamp_to_global_wall("report", 900) >= 60
+
+
+def test_timeboxed_skips_phase_after_wall_clock_and_leaves_trace(monkeypatch, caplog):
+    """墙钟到点：阶段不执行，且必须写进待复核台账（不静默）。"""
+    import asyncio
+    import logging
+
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
+
+    caplog.set_level(logging.INFO, logger="pentest_agent")
+    o = _wall_stub(-5, 60)
+    o._phase_budgets = {}
+    o._phase_timeouts_hit = []
+    gaps = []
+    o._pending_review_add = lambda **kw: gaps.append(kw)
+    o._recompute_phase_budget = lambda name: 300  # noqa: ARG005
+
+    ran = {"v": False}
+
+    async def _coro():
+        ran["v"] = True
+
+    coro = _coro()
+    asyncio.run(V100Orchestrator._run_phase_timeboxed(o, "extras", coro))
+    coro.close()  # 被跳过的阶段不会 await，显式关闭避免 RuntimeWarning
+    assert ran["v"] is False, "墙钟已到却仍然跑了该阶段"
+    assert gaps and gaps[0]["reason"] == "global_wall_clock", gaps
+    assert any("全局墙钟已到" in r.getMessage() for r in caplog.records)
+
+
+def test_profile_wall_clock_override_is_announced(monkeypatch, caplog):
+    """`--profile fast` 承诺 300s 墙钟，testaspnet 真实扫描实测跑了 2256s。
+
+    原因不是引擎慢，而是两层静默覆盖：
+      ① `PROFILE_SCAN_TIMEOUT_S=7200`（env 优先于档位）⇒ 档位的 300s 从未生效；
+      ② `SCAN_COMPLETENESS_MODE=1` + `SCAN_DRAIN_HARD_CAP_S=0` ⇒ 攻击阶段 drain 到空。
+    运维看日志只看到「耗时: 2256s」，看不到"档位根本没被采纳" ⇒ 必须明写。
+    """
+    import logging
+
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
+    import vulnclaw.ai.orchestration.orchestrator as om
+
+    class _E:
+        def __init__(self, name):
+            self.name = name
+
+    orch = object.__new__(V100Orchestrator)
+    orch.scan_profile_name = LIGHT_PROFILE
+    orch.engines = [_E("sqli"), _E("cmdi")]
+    orch.engine_map = {}
+
+    # 用 monkeypatch 注册原值：函数内部直接写 settings.max_scan_time，测后必须还原，
+    # 否则同一进程里后续用例会带着 7200 跑（静默串味）。
+    monkeypatch.setattr(om.settings, "max_scan_time", om.settings.max_scan_time, raising=False)
+    monkeypatch.setattr(om.settings, "profile_scan_timeout_override", 7200, raising=False)
+    monkeypatch.setattr(om.settings, "scan_completeness_mode", True, raising=False)
+    monkeypatch.setattr(om.settings, "scan_drain_hard_cap_s", 0, raising=False)
+    caplog.set_level(logging.INFO, logger="pentest_agent")
+
+    V100Orchestrator._apply_scan_profile(orch)
+
+    msgs = [r.getMessage() for r in caplog.records]
+    warns = [m for m in msgs if "档位墙钟" in m and "覆盖" in m]
+    assert warns, f"档位墙钟被 env 覆盖却没有任何告警：{msgs}"
+    msg = warns[0]
+    assert "7200" in msg and "900" in msg, msg
+    assert "SCAN_COMPLETENESS_MODE=0" in msg, (
+        f"告警没有给出可执行的解法（档位墙钟需 SCAN_COMPLETENESS_MODE=0）：{msg}")
+
+    notes = [m for m in msgs if "SCAN_COMPLETENESS_MODE=1" in m and "drain" in m.lower()]
+    assert notes, f"完整性模式会取消丢弃式截止，这个事实没有任何留痕：{msgs}"
+
+
 def _enclosing_if_tests(fn: ast.AST, target: ast.AST) -> list[ast.expr]:
     """返回**所有**包住 `target` 的 `if` 的 test（由外到内）。
 
@@ -446,7 +731,7 @@ def _recon_floor(inner: float, floor_cfg: float, ceiling: int | None,
 
     from vulnclaw.config import settings as _st
 
-    mod = importlib.import_module("vulnclaw.ai.v100.orchestrator")
+    mod = importlib.import_module("vulnclaw.ai.orchestration.orchestrator")
     fn = mod.V100Orchestrator._recompute_phase_budget
     old = (_st.deep_recon_timeout_s, _st.recon_budget_floor_s)
     try:

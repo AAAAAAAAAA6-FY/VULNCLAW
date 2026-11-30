@@ -155,6 +155,15 @@ _REPRODUCIBLE = (
         "argv": ["--json-out", "{tmp}"],
         "regen": "python scripts/export_mcp_manifest.py --json-out docs/reports/MCP_TOOL_EXPORT.json",
     },
+    # 2026-11-11 补登记：引擎验证状态表。脚本自证「幂等可重跑：输出只由仓库当前状态决定」，
+    # 无时间戳、无本机运行时输入 ⇒ 真 A 类。守卫用 MD_PATH 常量重定向 + --md 产文件。
+    {
+        "name": "ENGINE_VERIFICATION.md",
+        "module": "engine_verification_registry",
+        "out_global": "MD_PATH",
+        "argv": ["--md"],
+        "regen": "python scripts/engine_verification_registry.py --md",
+    },
 )
 
 # --- B 类：机器状态快照 —— 不入库（理由必须非空且 >= 40 字符，由测试强制） ----
@@ -209,7 +218,12 @@ _HANDWRITTEN = frozenset({
     # 2026-11-07 补登记：eval_holdout.py 生成的留出集评测报告（含手工编辑的归因分析）
     "HOLDOUT_EVAL.md",                      # 留出集评测（脚本生成+手工编辑归因）
     "SESSION_VERIFICATION_20261107.md",     # 本会话交付验证记录（人写）
-    "COMMIT_PENDING_20261107_experiment_loop.md",  # experiment_loop 未提交改动说明（人写）
+    # 2026-11-16: removed pin for COMMIT_PENDING_20261107_experiment_loop.md.
+    # The pin encoded the pre-dedup state where docs/reports/ held a copy;
+    # on 2026-11-16 that copy was confirmed an exact sha256 duplicate of the
+    # docs/records/ copy and deleted (git rm --cached), so the classification
+    # entry goes with it -- keeping the pin would fail this very guard's
+    # test_classification_entries_point_at_real_files filesystem probe.
     "CAPABILITY_ISOLATION_MEASURED.md",     # 能力隔离实测阶梯（denylist 口径修正版）
     "TIMEOUT_SUGGESTIONS.md",               # 超时建议表（删失感知聚合，未自动生效）
     # 2026-10-26 补登记：lead 的 run-to-run 波动实验报告（3+3+3 轮三组对照 + bandit 修复）
@@ -229,6 +243,14 @@ _HANDWRITTEN = frozenset({
     "real_scan_mega_v2.json",
     "real_scan_mega_v3.json",
     "real_scan_v3_summary.md",
+    # 2026-11-11 补登记：人写的外部审计逐条验伪/验真复核（无生成脚本，带代码行号证据）。
+    "EXTERNAL_AUDIT_REVIEW_20261106.md",
+    # 2026-11-11 补登记：react_funnel_audit.py 产出，但输出编码了 gitignored 的
+    # _runtime_cache 运行时日志与历史扫描报告，且源码 AST 命中行号会随重构漂移 ⇒
+    # 干净克隆上无法单命令字节再生（与 HOLDOUT_EVAL / PREDICATE_COVERAGE 同口径）。
+    # 归 A 类会跨机恒红；归 B 类要求 git rm --cached，但该文件已 tracked 且本轮不改索引。
+    # 按 C 类既有先例登记：不参与逐行比对，头部「脚本生成」标注保留作为来源说明。
+    "AGENT_FUNNEL.md",
 })
 # ⚠️ 2026-10-11 文档整理：原在此处的 4 个条目
 #   FIXTURE_HEALTH_1.md / _2.md / _3.md / FIXTURE_HEALTH_TPL.md 已删除。

@@ -12,9 +12,9 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src" / "vulnclaw"
 
 _WATCH = [
-    SRC / "ai" / "v100" / "scheduling_autonomy.py",
-    SRC / "ai" / "v100" / "planning" / "capability_verifiers.py",
-    SRC / "ai" / "v100" / "planning" / "capabilities.py",
+    SRC / "ai" / "orchestration" / "scheduling_autonomy.py",
+    SRC / "ai" / "orchestration" / "planning" / "capability_verifiers.py",
+    SRC / "ai" / "orchestration" / "planning" / "capabilities.py",
     SRC / "core" / "experiment_spec.py",
 ]
 

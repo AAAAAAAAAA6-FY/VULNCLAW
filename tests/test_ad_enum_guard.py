@@ -176,7 +176,7 @@ def test_ad_enum_is_target_driven_not_sample_driven():
 
 def test_ad_enum_is_in_a_real_coverage_pool():
     """目标型引擎必须出现在**真**兜底池里（与 re_static 的断言方向相反）。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import _coverage_fallback_pool
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _coverage_fallback_pool
 
     pool = _coverage_fallback_pool([], ENGINE_REGISTRY)
     assert "ad_enum" in pool
@@ -629,7 +629,7 @@ def _dispatcher_scan_calls():
     import pathlib
 
     p = (pathlib.Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
-         / "ai" / "v100" / "phases" / "phases_executor.py")
+         / "ai" / "orchestration" / "phases" / "phases_executor.py")
     tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
     found = []
     for node in ast.walk(tree):
@@ -669,7 +669,7 @@ def test_dispatcher_authorities_comes_from_the_explicit_target_set():
     import pathlib
 
     p = (pathlib.Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
-         / "ai" / "v100" / "phases" / "phases_executor.py")
+         / "ai" / "orchestration" / "phases" / "phases_executor.py")
     src = p.read_text(encoding="utf-8", errors="replace")
     tree = ast.parse(src)
 
@@ -698,7 +698,7 @@ def test_ad_enum_is_statically_scheduled():
     import pathlib
 
     p = (pathlib.Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
-         / "ai" / "v100" / "phases" / "phases_taskgen.py")
+         / "ai" / "orchestration" / "phases" / "phases_taskgen.py")
     tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
     glob = set()
     for node in ast.walk(tree):
@@ -1057,11 +1057,30 @@ def test_clean_principal_produces_no_path():
     assert out == [], f"干净主体不该产出路径，实际 {out}"
 
 
-def test_path_methods_are_exactly_five():
-    """实测产出的 method 集合 == PATH_METHODS（防有人悄悄加第 6 种而不加反向对照）。
+def test_path_methods_are_all_implemented():
+    """PATH_METHODS 的每一项都必须在产出代码里真的出现，且既有 5 项行为不回归。
 
-    构造一个"五毒俱全"的主体，让五种路径全部触发。
+    ⚠️ 2026-11-19：判据从 5 项扩到 9 项（域口令策略 / sIDHistory / LAPS / krbtgt 陈旧），
+    后 4 项的输入是 domain 对象 / computer 对象 / krbtgt 主体，**单个用户主体无法全触发**
+    ⇒ 原来「产出的 method 集合 == PATH_METHODS」的断言在结构上已不可能成立。
+    改为三段（更强，不是放宽）：
+      ① 源码级：每个 method 名字都必须出现在 ad_attack_path.py 的产出代码里
+         （防「只加名字不加实现」——旧断言在扩表后连这种情况都测不出来）；
+      ② 行为级：既有 5 项仍能被一个「五毒俱全」主体同时触发（防扩判据改坏老路径）；
+      ③ 新增 4 项的正反例由 tests/test_ad_enum_new_paths.py 覆盖（构造 domain/LAPS/krbtgt 事实）。
     """
+    _LEGACY_FIVE = frozenset({
+        "AD-PATH-ASREP",
+        "AD-PATH-KERBEROAST",
+        "AD-PATH-UNCONSTRAINED-DELEG",
+        "AD-PATH-PROTOCOL-TRANSITION",
+        "AD-PATH-ADMINCOUNT-ORPHAN",
+    })
+    assert _LEGACY_FIVE <= set(PATH_METHODS), "既有 5 项不得从 PATH_METHODS 消失"
+    src = (ENGINES_DIR / "ad_attack_path.py").read_text(encoding="utf-8")
+    for method in PATH_METHODS:
+        assert f'"{method}"' in src, f"{method} 只在 PATH_METHODS 里出现，没有实现"
+
     full = _entry(
         distinguishedName="CN=full,DC=corp,DC=local", sAMAccountName="full",
         userAccountControl=[0x00400000 | 0x00080000 | 0x01000000],
@@ -1073,9 +1092,9 @@ def test_path_methods_are_exactly_five():
     )
     found = _run_paths({_USERS_FLT: [full, orphan]})
     got = {f["method"] for f in found if str(f["method"]).startswith("AD-PATH-")}
-    assert got == set(PATH_METHODS), (
-        f"产出的路径 method 集合与 PATH_METHODS 不符：\n"
-        f"  多出={got - set(PATH_METHODS)}\n  缺少={set(PATH_METHODS) - got}"
+    assert _LEGACY_FIVE <= got, (
+        f"既有 5 项路径必须仍能全部触发：\n"
+        f"  缺少={sorted(_LEGACY_FIVE - got)}"
     )
 
 

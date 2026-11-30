@@ -1,5 +1,5 @@
 """单元测试：bundle AI 批量判定的 JSON 解析兜底（_safe_parse_bundle_json）。"""
-from vulnclaw.ai.v100.phases.phases_executor import _safe_parse_bundle_json
+from vulnclaw.ai.orchestration.phases.phases_executor import _safe_parse_bundle_json
 
 
 class TestJsonParsing:

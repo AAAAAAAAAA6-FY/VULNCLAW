@@ -13,7 +13,7 @@
 """
 import time
 
-from vulnclaw.ai.v100.experiment_loop import CandidateExperiment, ExperimentLoop
+from vulnclaw.ai.orchestration.experiment_loop import CandidateExperiment, ExperimentLoop
 from vulnclaw.core.experiment_spec import accumulate_budget
 
 

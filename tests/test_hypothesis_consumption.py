@@ -27,7 +27,7 @@ import asyncio
 import json
 import types
 
-from vulnclaw.ai.v100.phases import phases_report as pr
+from vulnclaw.ai.orchestration.phases import phases_report as pr
 from vulnclaw.core import exploit_verify as ev
 
 CANONICAL_STATES = ["submitted", "triaged", "confirmation_planned", "executing", "adjudicated"]

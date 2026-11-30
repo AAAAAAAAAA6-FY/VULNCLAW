@@ -129,7 +129,7 @@ async def test_recon_nuclei_passes_settings_timeout(monkeypatch):
     import time as _time
     from types import MethodType
 
-    from vulnclaw.ai.v100.phases import phases_recon as pr
+    from vulnclaw.ai.orchestration.phases import phases_recon as pr
     from vulnclaw.modules import recon as rc
 
     monkeypatch.setattr(settings, "nuclei_run_timeout", 900)
@@ -147,8 +147,10 @@ async def test_recon_nuclei_passes_settings_timeout(monkeypatch):
 
     await pr._deep_recon_internal(orch, brief, "t.example")
 
-    assert len(sink) == 1, f"nuclei 调用次数异常: {sink}"
-    call = sink[0]
+    # 同上：四条线（CVE/面板/medium/低档）⇒ 按 severity **精确**取 CVE 线再验预算收敛。
+    cve = [c for c in sink if str(c.get("severity")) == "critical,high"]
+    assert len(cve) == 1, f"CVE 线应恰好 1 次调用（四条线共 {len(sink)} 次）: {sink}"
+    call = cve[0]
     assert call["timeout"] is not None, (
         "run_nuclei_async 没收到 timeout —— 工具会退回自己的默认值，"
         "settings.deep_recon_nuclei_timeout_s / nuclei_run_timeout 全部失效")
@@ -166,7 +168,7 @@ async def test_recon_nuclei_timeout_follows_deep_recon_setting(monkeypatch):
     import time as _time
     from types import MethodType
 
-    from vulnclaw.ai.v100.phases import phases_recon as pr
+    from vulnclaw.ai.orchestration.phases import phases_recon as pr
     from vulnclaw.modules import recon as rc
 
     monkeypatch.setattr(settings, "nuclei_run_timeout", 5000)
@@ -184,10 +186,15 @@ async def test_recon_nuclei_timeout_follows_deep_recon_setting(monkeypatch):
 
     await pr._deep_recon_internal(orch, brief, "t.example")
 
-    assert len(sink) == 1, sink
-    assert sink[0]["timeout"] == 123, (
+    # 2026-11-19：recon 有两条 nuclei 线（CVE 线 + 暴露面板线）。本条只钉 CVE 线：
+    # 它的 timeout 必须由 deep_recon_nuclei_timeout_s 决定。面板线预算另有口径（≤ 一半）。
+    # 2026-11-22：recon 现有**四条线**（CVE/面板/medium/低档）⇒ 必须按 severity 精确匹配；
+    # 旧判据「不含 info」会把 medium 线（severity=medium）一起收进来 ⇒ CVE 线变成 2 次。
+    cve = [c for c in sink if str(c.get("severity")) == "critical,high"]
+    assert len(cve) == 1, f'CVE 线应恰好 1 次调用（四条线共 {len(sink)} 次）: {sink}'
+    assert cve[0]["timeout"] == 123, (
         f'deep_recon_nuclei_timeout_s=123 没有传导到 run_nuclei_async'
-        f'（实际 {sink[0]["timeout"]}）—— 配置项死配置')
+        f'（实际 {cve[0]["timeout"]}）—— 配置项死配置')
 
 
 # --------------------------------------------------------------------------- #
@@ -265,9 +272,12 @@ async def test_recon_nuclei_node_reads_settings_timeout(monkeypatch):
     await _exec_mod.execute_recon_nuclei_node(node, DAGContext())
 
     assert len(calls) == 1, calls
-    assert calls[0].get("timeout") == 8765, (
-        f'nuclei_run_timeout=8765 未传导到 run_nuclei_async（实际 {calls[0].get("timeout")}）'
-        " —— 硬编码 120 = 配置项死配置")
+    # 2026-11-16 clamp contract: the DAG recon node caps the env value at 600s
+    # (NUCLEI_RUN_TIMEOUT=20000 is a deep-recon decision that must NOT leak
+    # into this node's wall clock); min(env, 600) is the expected passthrough.
+    assert calls[0].get("timeout") == min(8765, 600), (
+        f'nuclei_run_timeout=8765 未按 min(env,600) 传导到 run_nuclei_async（实际 {calls[0].get("timeout")}）'
+        " —— 钳制丢失 = DAG 节点挂死面回归")
 
 
 def test_executor_nuclei_node_no_hardcoded_120():

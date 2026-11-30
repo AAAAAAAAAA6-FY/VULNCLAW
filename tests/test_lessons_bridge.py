@@ -26,9 +26,9 @@ import types
 
 from vulnclaw.ai.memory.lessons import lesson_store as ls
 from vulnclaw.ai.memory.lessons.lesson_store import Lesson
-from vulnclaw.ai.v100.phases import phases_taskgen as tm
-from vulnclaw.ai.v100.phases import phases_verify as pv
-from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+from vulnclaw.ai.orchestration.phases import phases_taskgen as tm
+from vulnclaw.ai.orchestration.phases import phases_verify as pv
+from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 from vulnclaw.config.settings import settings
 from vulnclaw.growth import bridges
 from tests.test_verify_double_count import (  # noqa: F401  复用既有离线夹具

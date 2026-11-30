@@ -84,7 +84,7 @@ async def test_cancelled_task_is_recorded_in_ledger(tmp_path, monkeypatch):
     ledger_file = str(tmp_path / "ledger.jsonl")
     monkeypatch.setattr(task_ledger, "LEDGER_PATH", ledger_file)
 
-    from vulnclaw.ai.v100.phases import phases_executor as pe
+    from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
     calls = []
     monkeypatch.setattr(pe, "ledger_emit", lambda *a, **k: calls.append((a, k)))
@@ -109,7 +109,7 @@ async def test_cancelled_task_is_recorded_in_ledger(tmp_path, monkeypatch):
 
 def test_skip_reasons_include_cancelled():
     """枚举里必须有 cancelled（否则对账器认不出）。"""
-    from vulnclaw.ai.v100.phases.phases_executor import _SKIP_REASONS
+    from vulnclaw.ai.orchestration.phases.phases_executor import _SKIP_REASONS
     assert "cancelled" in _SKIP_REASONS
     assert "deadline_exhausted" in _SKIP_REASONS
 
@@ -120,7 +120,7 @@ def test_red_cancellation_was_invisible():
     用源码断言证明「落账本」是本轮新增的。
     """
     import inspect
-    from vulnclaw.ai.v100.phases import phases_executor as pe
+    from vulnclaw.ai.orchestration.phases import phases_executor as pe
     src = inspect.getsource(pe)
     assert "task_cancelled" in src
     # 取消的日志文案仍在（不能把可观测性改没了）

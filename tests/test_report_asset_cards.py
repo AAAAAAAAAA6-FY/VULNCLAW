@@ -2,12 +2,12 @@
 
 **缺陷背景（grep 全仓实证）**：HTML/Markdown 报告的"存活资产"卡片读
 `report.get('alive', 0)`，而**报告里从来没有 `alive` 这个键**——真实字段是
-`alive_assets`（`ai/v100/phases/phases_report.py:630` 从 recon 黑洞板
+`alive_assets`（`ai/orchestration/phases/phases_report.py:630` 从 recon 黑洞板
 `brief["alive_assets"]` 透传）⇒ **卡片恒为 0**，即使扫到几百个存活主机。
 
 全仓 grep 确认：**0 处**写入 `report["alive"]` / `report["high_value"]`。
 
-"高价值资产"卡片同样无数据源，且项目未定义该口径（`ai/v100/narrate.py` 里的
+"高价值资产"卡片同样无数据源，且项目未定义该口径（`ai/orchestration/narrate.py` 里的
 `high_value` 指的是"高价值**漏洞**"= `("Critical","High")`，与资产不是一回事）
 ⇒ 本守卫**不为它编造数据**，只钉住"存活资产"接真实字段。
 """

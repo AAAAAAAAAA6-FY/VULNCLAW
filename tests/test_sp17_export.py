@@ -64,8 +64,11 @@ class TestExportCsv:
         assert out.stat().st_size > 0
         with io.open(str(out), encoding="utf-8-sig", newline="") as fh:
             rows = list(csv.reader(fh))
+        # 2026-11-23: 列集扩到 12 列 —— 工具背书四列随行（与 _CSV_COLUMNS 同源口径）
         assert rows[0] == ["type", "severity", "url", "parameter", "method",
-                           "source", "remediation_tier", "remediation"]
+                           "source", "remediation_tier", "remediation",
+                           "judged_by", "template_id", "tool_severity",
+                           "tool_endorsement_scope"]
         assert len(rows) == 1 + len(report["vulnerabilities"])
         row0 = dict(zip(rows[0], rows[1]))
         assert row0["type"] == "SQL注入"

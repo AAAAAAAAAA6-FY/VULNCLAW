@@ -169,7 +169,7 @@ class TestProductionWiring:
     def test_chain_ssrf_records_verdict(self):
         import inspect
 
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
         src = inspect.getsource(pe._chain_ssrf)
         assert "record_claim_verdict" in src, (
@@ -178,7 +178,7 @@ class TestProductionWiring:
     def test_chain_upload_records_verdict(self):
         import inspect
 
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
         src = inspect.getsource(pe._chain_upload)
         assert "record_claim_verdict" in src, (
@@ -188,7 +188,7 @@ class TestProductionWiring:
         """留痕失败不得影响判定（源码里必须有 try/except 包裹）。"""
         import inspect
 
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
         for fn in (pe._chain_ssrf, pe._chain_upload):
             src = inspect.getsource(fn)

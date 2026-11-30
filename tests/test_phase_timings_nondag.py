@@ -59,8 +59,8 @@ def _fns_with_root(tree, root_name="main_async"):
     return _reachable_phase_fns(tree, root_name)
 
 ROOT = Path(__file__).resolve().parent.parent
-ORCH = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "orchestrator.py"
-REPORT = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_report.py"
+ORCH = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "orchestrator.py"
+REPORT = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_report.py"
 RUNNER = ROOT / "src" / "vulnclaw" / "runners" / "scan_runner.py"
 TIMER = ROOT / "src" / "vulnclaw" / "core" / "phase_timer.py"
 

@@ -22,10 +22,10 @@ import ast
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BAL = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "provider_balancer.py"
-ORCH = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "orchestrator.py"
-RATE = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "rate_limiter.py"
-REPORT = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_report.py"
+BAL = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "provider_balancer.py"
+ORCH = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "orchestrator.py"
+RATE = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "rate_limiter.py"
+REPORT = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_report.py"
 
 
 # ============================================================
@@ -296,7 +296,7 @@ def test_provider_key_writeback_never_blocks_main_flow():
 # ============================================================
 # T2-3 verify（最大 LLM 消费者）必须回写健康
 # ============================================================
-VERIFY = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_verify.py"
+VERIFY = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_verify.py"
 
 
 def test_verify_writes_health_feedback():

@@ -105,7 +105,7 @@ async def fixture_server():
 @pytest.mark.asyncio
 async def test_real_http_observations_yield_reportable_true(fixture_server):
     """判定器的**第一个真实目标正例**：观测全部来自真实 HTTP 往返。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import _four_leg_observations
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _four_leg_observations
     from vulnclaw.core.idor_four_leg import evaluate_four_legs
 
     base = str(fixture_server.make_url("/api/res/"))
@@ -186,7 +186,7 @@ async def test_same_real_observations_without_leg4_is_not_reported(fixture_serve
     做法：把 ② 的写入目标换成**匿名可读的同一个 r1**、并去掉 ④ 的观测
     （等价于「只做到三条腿的探测」）⇒ 缺 low_write_high ⇒ 不得报。
     """
-    from vulnclaw.ai.v100.phases.phases_taskgen import _four_leg_observations
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _four_leg_observations
     from vulnclaw.core.idor_four_leg import evaluate_four_legs
 
     base = str(fixture_server.make_url("/api/res/"))
@@ -234,7 +234,7 @@ async def test_correct_hierarchical_acl_on_real_http_is_not_reported(fixture_ser
     **alpha 自己拥有**的 r3 ⇒ 写入成功 ⇒ ②「被拒」不成立 ⇒ 四腿缺一条
     ⇒ 只记候选。若判定器把「写自己成功」也算越权，这条会红。
     """
-    from vulnclaw.ai.v100.phases.phases_taskgen import _four_leg_observations
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _four_leg_observations
     from vulnclaw.core.idor_four_leg import evaluate_four_legs
 
     base = str(fixture_server.make_url("/api/res/"))

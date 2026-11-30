@@ -16,10 +16,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from vulnclaw.ai.v100.orchestrator import V100Orchestrator as Orchestrator  # noqa: E402
+from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator as Orchestrator  # noqa: E402
 # H 组拆分后 _apply_final_review_gate 迁至 phases/phases_verify.py（经 bind_phase_methods 绑定到实例），
 # 空壳测试直接调用实现函数，语义与旧 `V100_apply_final_review_gate(o)`（unbound）一致。
-from vulnclaw.ai.v100.phases.phases_verify import _apply_final_review_gate  # noqa: E402
+from vulnclaw.ai.orchestration.phases.phases_verify import _apply_final_review_gate  # noqa: E402
 
 
 def _mk(**kw):
@@ -81,6 +81,17 @@ def test_gate_local_rule_endorsed_not_downgraded():
     o = _gate_apply([f])
     _apply_final_review_gate(o)
     assert f.get("verdict") != "pending_review"
+
+
+def test_gate_technical_confirmed_echo_not_downgraded():
+    """2026-11-18：引擎亲眼看见 payload 原样回显（technical_confirmed）时，
+    即使 LLM 侧降级/放弃重验，终稿也不得把真反射降成 Info/待复核。"""
+    f = _mk(ai_verdict="待人工复核", severity="High",
+            type="XSS-反射型(基础script标签(混淆))", technical_confirmed=True)
+    o = _gate_apply([f])
+    _apply_final_review_gate(o)
+    assert f.get("verdict") != "pending_review", f
+    assert f.get("severity") == "High", f
 
 
 def test_gate_hard_proof_not_downgraded():
@@ -199,7 +210,7 @@ def test_gate_empty_findings_noop():
 # pending_review（真扫实证 R4/R6：全量 pending、cross_confirmed=0、CP 0%）。
 _PHASES_VERIFY_PY = (
     Path(__file__).resolve().parent.parent
-    / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_verify.py"
+    / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_verify.py"
 )
 
 
@@ -317,7 +328,7 @@ def _verify_stub(specs):
 def _patch_models(monkeypatch):
     """固定可用模型集合 = stub balancer 的提供方，避免真实 provider 探测。"""
     import vulnclaw.ai.core as ai_core
-    from vulnclaw.ai.v100.phases import phases_verify as pv
+    from vulnclaw.ai.orchestration.phases import phases_verify as pv
 
     monkeypatch.setattr(pv, "get_llm_client",
                         lambda **kw: _StubClient('{"confirmed": "是"}'))
@@ -335,7 +346,7 @@ async def test_verify_cross_model_failure_is_abstention_not_negative_vote(monkey
     `multi_agent_verify_batch` 的既定纪律（无标记=反对票，**调用失败=弃权**）自相矛盾：
     2 路里挂 1 路会被记成"两路分歧"，而不是"只有 1 路给出了判定"。
     """
-    from vulnclaw.ai.v100.phases import phases_verify as pv
+    from vulnclaw.ai.orchestration.phases import phases_verify as pv
 
     _patch_models(monkeypatch)
     o = _verify_stub({
@@ -358,7 +369,7 @@ async def test_verify_cross_model_failure_is_abstention_not_negative_vote(monkey
 @pytest.mark.asyncio
 async def test_verify_cross_majority_unchanged(monkeypatch):
     """弃权修正不得削弱正常多数票：两路都有效且同判"是" → 照常确认。"""
-    from vulnclaw.ai.v100.phases import phases_verify as pv
+    from vulnclaw.ai.orchestration.phases import phases_verify as pv
 
     _patch_models(monkeypatch)
     o = _verify_stub({"m1": '{"confirmed": "是"}', "m2": '{"confirmed": "是"}'})
@@ -371,7 +382,7 @@ async def test_verify_cross_majority_unchanged(monkeypatch):
 @pytest.mark.asyncio
 async def test_verify_cross_two_valid_denials_not_insufficient(monkeypatch):
     """两路都有效且都判"否" = 验证**已完成**并判否，不得标成"未能验证"。"""
-    from vulnclaw.ai.v100.phases import phases_verify as pv
+    from vulnclaw.ai.orchestration.phases import phases_verify as pv
 
     _patch_models(monkeypatch)
     o = _verify_stub({"m1": '{"confirmed": "否"}', "m2": '{"confirmed": "否"}'})

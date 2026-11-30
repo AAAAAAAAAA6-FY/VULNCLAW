@@ -23,7 +23,7 @@ if _SCRIPTS not in sys.path:
 
 bench = importlib.import_module("bench_ai_batch")
 
-from vulnclaw.ai.v100.batch_processor import BatchProcessor  # noqa: E402
+from vulnclaw.ai.orchestration.batch_processor import BatchProcessor  # noqa: E402
 
 
 def _task(i: int, target: str = "http://t/?q=1") -> dict:

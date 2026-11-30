@@ -25,7 +25,7 @@
 """
 import pytest
 
-from vulnclaw.ai.v100.phases.phases_taskgen import _apply_ai_skip
+from vulnclaw.ai.orchestration.phases.phases_taskgen import _apply_ai_skip
 from vulnclaw.engines.web_engines import XSSEngine
 
 #: 与生产同源：P0 由 `core.scan_profiles.PRIORITY_P0` 定义（测试里显式列几个代表项，

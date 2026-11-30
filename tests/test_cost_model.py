@@ -179,7 +179,10 @@ class TestProfiles:
     def test_priority_mapping(self):
         assert engine_priority("sqli") == 2
         assert engine_priority("xxe") == 1
-        assert engine_priority("deep_chimera") == 0
+        # 2026-11-16: deep_chimera moved to PRIORITY_P1 -- it was registered and
+        # wired into global_engines/cost_model but absent from every profile
+        # allowlist (registry=97 vs standard=88 structural coverage hole).
+        assert engine_priority("deep_chimera") == 1
 
     def test_payload_depth_override(self):
         prof = get_profile("fast")

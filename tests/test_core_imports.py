@@ -160,8 +160,8 @@ class TestMainChainSmoke:
         # 2026-10-26：orchestrator_models / orchestrator_stream 两个 mixin 已删除
         # （死代码收口，见 memory 2026-10-25 体检复核段），故不再要求可导入。
         for mod in (
-            "vulnclaw.ai.v100.orchestrator",
-            "vulnclaw.ai.v100.orchestrator_findings",
+            "vulnclaw.ai.orchestration.orchestrator",
+            "vulnclaw.ai.orchestration.orchestrator_findings",
         ):
             importlib.import_module(mod)
 
@@ -171,7 +171,7 @@ class TestMainChainSmoke:
         注意：`compress_prompt` 是**模块级函数**（拆分时迁到 orchestrator_models
         并在 orchestrator 里再导出以保兼容），不是类方法 —— 它单独断言。
         """
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator, compress_prompt
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator, compress_prompt
         for name in ("run", "_add_finding", "_ask_ai"):
             assert hasattr(V100Orchestrator, name), f"主链路方法缺失: {name}"
         assert callable(compress_prompt), "模块级 compress_prompt 再导出丢失"
@@ -181,7 +181,7 @@ class TestMainChainSmoke:
         import ast
         import pathlib
         base = pathlib.Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
-        targets = [base / "core" / "scanner.py"] + sorted((base / "ai" / "v100").glob("orchestrator*.py"))
+        targets = [base / "core" / "scanner.py"] + sorted((base / "ai" / "orchestration").glob("orchestrator*.py"))
         assert targets, "主链路模块定位失败"
         for p in targets:
             try:
@@ -512,7 +512,19 @@ class TestNoNewGetattrSettingsFallback:
     # 冻结基线：2026-10-01 扫描得到的 304 个字段名（原样快照，逐条可回溯）。
     # 维护规则：**只许删**（名字从代码中消失后顺手删掉）；**新增一律失败** ——
     # 正确做法是把 `getattr(settings, "x", d)` 改写成显式属性读取。
-    _BASELINE_NAMES = frozenset()  # 2026-10-03：全仓 getattr 兜底读取已收敛为显式属性
+    # 2026-11-16 q3: two documented exemptions added. engines/base.py:1310-1311
+    # reads mutation_stage_budget_requests / mutation_stage_budget_window_s via
+    # getattr(settings, ...) inside the WAF-bypass budget setup -- deliberate
+    # optional-feature reads: absent fields mean the mutation-stage pool stays
+    # disabled (0/30s defaults), identical semantics to the try/except import
+    # resilience entries in _BASELINE_ALIAS_NAMES below. Per the ratchet rule
+    # ("new reads must state a reason and sync the baseline"), they are recorded
+    # here instead of forcing explicit attributes that would silently change
+    # disable-behavior into hard-fail behavior.
+    _BASELINE_NAMES = frozenset({
+        "mutation_stage_budget_requests",   # engines/base.py:1310 optional pool
+        "mutation_stage_budget_window_s",   # engines/base.py:1311 optional pool
+    })
     # （原 304 名字基线全部作废：pydantic 字段一旦声明，实例属性恒存在 ⇒ 内联默认值是死代码，
     #   getattr(settings, "x", D) 与 settings.x 运行时**完全等价**，故可无损收敛。
     #   现在任何新增 getattr 兜底都落在基线之外 ⇒ 直接失败，守卫反而更硬。）
@@ -541,7 +553,7 @@ class TestNoNewGetattrSettingsFallback:
         "login_submit_selector",      # core/auth/auto_login.py:64
         "login_success_indicator",    # core/auth/auto_login.py:67
         "metrics_bind_addr",          # core_modules/metrics.py:333（配置不可用 ⇒ 127.0.0.1）
-        "queue_dedup_enable",         # ai/v100/smart_queue.py:116（配置不可用 ⇒ 保持去重）
+        "queue_dedup_enable",         # ai/orchestration/smart_queue.py:116（配置不可用 ⇒ 保持去重）
         "tool_download_mirrors",      # core/utils.py:2651（局部导入；空 ⇒ 走默认源）
         "tool_download_retries",      # core/utils.py:2950（局部导入；配置不可用 ⇒ 重试 3 次）
     })
@@ -840,13 +852,13 @@ class TestNoGhostViaDynamicName:
     # 在册动态读取站点：{归一化键: 理由}。键 = "<相对路径>::<ast.unparse(调用)>"，
     # 用unparse 而非行号，这样代码挪行不会误报，改了拼名逻辑则必须重新登记。
     _KNOWN_DYNAMIC = {
-        "src/vulnclaw/ai/v100/orchestrator.py::getattr(settings, f'phase_timeout_{_n}_s', 0)":
+        "src/vulnclaw/ai/orchestration/orchestrator.py::getattr(settings, f'phase_timeout_{_n}_s', 0)":
             "阶段预算族：__init__ 遍历类常量 _STAGES（9 项）读 phase_timeout_<stage>_s，"
             "族形状校验通过（9 项均已声明）。名字在运行时拼装，只能按族校验。",
-        "src/vulnclaw/ai/v100/orchestrator.py::getattr(settings, f'phase_timeout_{name}_s', 120)":
+        "src/vulnclaw/ai/orchestration/orchestrator.py::getattr(settings, f'phase_timeout_{name}_s', 120)":
             "同族：_recompute_phase_budget(name) 的 name 取自 _STAGES 及 _per 字典的 "
             "fallback 键，phase_timeout_fallback_s 亦已声明（见 _KNOWN_DEAD 备注）。",
-        "src/vulnclaw/ai/v100/provider_balancer.py::getattr(settings, key, None)":
+        "src/vulnclaw/ai/orchestration/provider_balancer.py::getattr(settings, key, None)":
             "局部变量名：_tier_codes 内 if/else 各赋一个字符串字面量，可静态枚举为 "
             "tier_cheap_codes / tier_expensive_codes，两项均已声明。",
         "scripts/metamorphic_e2e.py::setattr(settings, attr, True)":
@@ -1065,12 +1077,12 @@ class TestPhaseBinding:
 
     @staticmethod
     def _phases():
-        import vulnclaw.ai.v100.phases as P
+        import vulnclaw.ai.orchestration.phases as P
         return P._PHASES
 
     def test_every_all_name_binds_to_orchestrator(self):
         """各 phases 模块 __all__ 里的每个名字，bind 后必须可访问。"""
-        from vulnclaw.ai.v100.phases import bind_phase_methods
+        from vulnclaw.ai.orchestration.phases import bind_phase_methods
 
         class _Dummy:
             pass
@@ -1117,7 +1129,7 @@ class TestPhaseBinding:
         """phases 里的 self.<name>() 私有名，必须在 __all__ 或 V100Orchestrator 成员里。"""
         import ast
         from pathlib import Path
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
         bound = set()
         for phase in self._phases():
@@ -1156,10 +1168,10 @@ class TestMainChainLiveSmoke:
 
     @pytest.mark.asyncio
     async def test_taskgen_produces_tasks(self, monkeypatch):
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
-        from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
-        from vulnclaw.ai.v100.phases import bind_phase_methods
-        from vulnclaw.ai.v100.phases import phases_taskgen as tg
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
+        from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
+        from vulnclaw.ai.orchestration.phases import bind_phase_methods
+        from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
         class _StubFilter:
             def should_skip(self, *a, **k):
@@ -1453,7 +1465,7 @@ class TestEngineErrorAttribution:
 
     @staticmethod
     def _classify():
-        from vulnclaw.ai.v100.phases.phases_executor import _looks_like_provider_error
+        from vulnclaw.ai.orchestration.phases.phases_executor import _looks_like_provider_error
         return _looks_like_provider_error
 
     def test_pure_function_table(self):
@@ -1524,7 +1536,7 @@ class TestEngineErrorAttribution:
         from types import SimpleNamespace
 
         import vulnclaw.core.coverage as _cov
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
         class _BoomEngine:
             name = "xss"
@@ -1741,7 +1753,7 @@ class TestBundleEngineConcurrency:
     async def test_semaphore_limit_follows_setting(self, monkeypatch):
         from types import SimpleNamespace
 
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
         from vulnclaw.config.settings import settings
 
         monkeypatch.setattr(settings, "bundle_engine_concurrency", 7, raising=False)
@@ -1764,7 +1776,7 @@ class TestBundleEngineConcurrency:
         """同一 orchestrator 内**复用**同一闸门（全局闸门语义，防止越改越松）。"""
         from types import SimpleNamespace
 
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
         from vulnclaw.config.settings import settings
 
         monkeypatch.setattr(settings, "bundle_engine_concurrency", 3, raising=False)
@@ -1788,7 +1800,7 @@ class TestBundleEngineConcurrency:
     async def test_wait_for_wraps_semaphore_acquisition(self, monkeypatch):
         """wait_for 的 awaitable 必须是『含等锁』的 _run_one，而不是锁内的裸 check。"""
 
-        from vulnclaw.ai.v100.phases import phases_executor as pe
+        from vulnclaw.ai.orchestration.phases import phases_executor as pe
         from vulnclaw.config.settings import settings
 
         monkeypatch.setattr(settings, "bundle_engine_concurrency", 1, raising=False)
@@ -1926,7 +1938,7 @@ class TestHackerOneComplianceMode:
 
     def test_bad_baseline_never_produces_diff(self):
         """坏基线（空/非 200）绝不能被当成"差异巨大"⇒ 这是 5 条误报的共同根因。"""
-        from vulnclaw.ai.v100.phases.phases_executor import _baseline_unusable
+        from vulnclaw.ai.orchestration.phases.phases_executor import _baseline_unusable
         from vulnclaw.engines.base import BaseEngine
 
         assert _baseline_unusable((0, '', {})) is True
@@ -1961,7 +1973,7 @@ class TestHackerOneComplianceMode:
         新口径拆成两个问题：`_baseline_unusable` = 能不能参与 diff（保持非 200 不可比），
         `_baseline_no_server_bytes` = 有没有服务端输出（非 200 有正文 ⇒ False）。
         """
-        from vulnclaw.ai.v100.phases.phases_executor import (
+        from vulnclaw.ai.orchestration.phases.phases_executor import (
             _baseline_no_server_bytes, _baseline_unusable,
         )
 
@@ -2162,7 +2174,7 @@ class TestHackerOneComplianceMode:
         """深度侦察超时告警要能点名未完成步骤 ⇒ 每步完成必须记账（含异常路径）。"""
         import asyncio
 
-        from vulnclaw.ai.v100.phases import phases_recon as pr
+        from vulnclaw.ai.orchestration.phases import phases_recon as pr
 
         class _Stub:
             pass
@@ -2218,7 +2230,7 @@ class TestHackerOneComplianceMode:
 
     def test_repro_url_injects_payload_for_engine_method(self):
         """引擎检测手法（oob_ssrf 等）不是 HTTP 动词，也必须注入 payload（否则 curl 无法复现）。"""
-        from vulnclaw.ai.v100.orchestrator_findings import FindingEvidenceMixin
+        from vulnclaw.ai.orchestration.orchestrator_findings import FindingEvidenceMixin
 
         class _Stub(FindingEvidenceMixin):
             target = 'https://www.pornbox.com/'
@@ -2461,7 +2473,7 @@ class TestFindingUrlContract:
         """单点收口真的生效（不依赖逐引擎改造）。"""
         from types import SimpleNamespace
 
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator as Orchestrator
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator as Orchestrator
 
         fake = SimpleNamespace(
             _finding_keys=set(), findings=[], _seen_ut=set(),
@@ -2493,7 +2505,7 @@ class TestFindingUrlContract:
         """
         from types import SimpleNamespace
 
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator as Orchestrator
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator as Orchestrator
 
         fake = SimpleNamespace(
             _finding_keys=set(), findings=[], _seen_ut=set(),
@@ -2782,8 +2794,8 @@ class TestFullProfileGuard:
         want = set(prof.engines)
         keep = [n for n in registry if (not want or n in want)]
         assert set(keep) == set(registry), "空元组展开语义被破坏"
-        assert len(registry) == 96, (
-            f"ENGINE_REGISTRY 应为 96 个（2026-10-19 快照，新增 business_probe + dependency_manifest），实际 {len(registry)}；"
+        assert len(registry) == 101, (
+            f"ENGINE_REGISTRY 应为 101 个（2026-11-23 快照，schema_fuzz/authz_idor 认证态冲刺 +2），实际 {len(registry)}；"
             "若引擎新增，请同步更新本断言与 full 档 description"
         )
 
@@ -2869,12 +2881,18 @@ class TestFullProfileGuard:
         assert PROFILES["budget"].engines is _sp._GENERIC_ENGINES, (
             "budget.engines 不再引用 _GENERIC_ENGINES 常量"
         )
-        # len 钉在 88（2026-10-20 快照）。此前是 91：P0/P1 曾同时登记 nosql /
-        # open_redirect / struts2_ognl（10-19 提级时 P1 旧行未删），_GENERIC_ENGINES
-        # 里因此有 3 条重复项，91 项只有 88 个唯一引擎。删掉 P1 残留后
-        # len == 唯一数 == 88，test_engine_priority_registration 的 disjoint 守卫同步转绿。
-        assert len(_sp._GENERIC_ENGINES) == 88, (
-            f"_GENERIC_ENGINES 应为 88（2026-10-20 去重后快照），实际 {len(_sp._GENERIC_ENGINES)}"
+        # len 钉在 90（2026-11-16 q3 fix-2 快照）。此前是 89（deep_chimera 收编后）：
+        # 2026-11-16 q3 fix-2: cross_subdomain 补进 PRIORITY_P1 —— L2 producer
+        # （子域任务路径）已产出其 evidence bundle，执行器窄透传已接线 ⇒
+        # standard/deep/budget 的 _GENERIC_ENGINES 必须包含它，否则档位白名单
+        # 会把它裁掉（同 deep_chimera 的结构性覆盖洞家族）⇒ 89 → 90。
+        # 再此前是 88（2026-10-20 去重后快照）：P0/P1 曾同时登记 nosql /
+        # open_redirect / struts2_ognl（10-19 提级时 P1 旧行未删），
+        # _GENERIC_ENGINES 里因此有 3 条重复项，91 项只有 88 个唯一引擎。
+        # 2026-11-17: 90 -> 91 (form_post_probe) -> 92 (form_stored_xss); both
+        # POST-chain engines are registered in PRIORITY_P1 and covered here.
+        assert len(_sp._GENERIC_ENGINES) == 92, (
+            f"_GENERIC_ENGINES 应为 92（2026-11-17 POST 链两引擎收编后快照），实际 {len(_sp._GENERIC_ENGINES)}"
         )
         _SNAPSHOT = {
             # fast 档 2026-10-20 扩表：P0 13 项 + FAST_COVERAGE_ENGINES 7 项 = 20 项；
@@ -2900,7 +2918,10 @@ class TestFullProfileGuard:
                      # 本地靶场(8090) 归因扩容（shiro_rememberme/source_code_leak/
                      # spring_actuator），均只在 PRIORITY_P1、纯调度侧结构性漏报。
                      "weak_credential", "shiro_rememberme",
-                     "source_code_leak", "spring_actuator"},
+                     "source_code_leak", "spring_actuator",
+                     # 2026-11-17：POST 表单链两引擎进 fast 覆盖集（GT 实弹：
+                     # 存储型 XSS 与登录认证绕过都只在 POST 面，GET 链结构性够不着）。
+                     "form_post_probe", "form_stored_xss"},
             "low-noise": {"sqli", "cmdi", "lfi", "ssrf", "deserialization",
                           "jwt", "xxe", "log4shell"},
             "oob": {"ssrf", "xxe", "log4shell", "fastjson_deserialization"},
@@ -3080,7 +3101,7 @@ class TestAiCostBreakerDegrade:
     def test_no_degrade_pool_keeps_legacy_behavior(self, monkeypatch):
         """(1) 未配置降档池（默认）⇒ 走旧路径：ai_mode=0 全关，池与预算不动。"""
         from vulnclaw.config.settings import settings
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
         monkeypatch.setattr(settings, "ai_cost_circuit_breaker", True, raising=False)
         monkeypatch.setattr(settings, "ai_cost_degrade_models", [], raising=False)
@@ -3097,7 +3118,7 @@ class TestAiCostBreakerDegrade:
     def test_degrade_pool_swaps_models_and_keeps_ai_alive(self, monkeypatch):
         """(2) 配置了降档池且当前模型不在池内 ⇒ 降档：换池+预算×3，ai_mode 不动。"""
         from vulnclaw.config.settings import settings
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
         monkeypatch.setattr(settings, "ai_cost_circuit_breaker", True, raising=False)
         monkeypatch.setattr(settings, "ai_cost_degrade_models", ["1"], raising=False)
@@ -3114,7 +3135,7 @@ class TestAiCostBreakerDegrade:
     def test_second_overshoot_after_degrade_shuts_ai_off(self, monkeypatch):
         """(3) 已在降档池上再次超预算 ⇒ 走旧 ai_mode=0 全关。"""
         from vulnclaw.config.settings import settings
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
         monkeypatch.setattr(settings, "ai_cost_circuit_breaker", True, raising=False)
         monkeypatch.setattr(settings, "ai_cost_degrade_models", ["1"], raising=False)
@@ -3166,14 +3187,14 @@ class TestHandoffWiring:
     def _run(self, monkeypatch, tmp_path, orch, enabled=True):
         import pathlib
 
-        from vulnclaw.ai.v100.phases import phases_report
+        from vulnclaw.ai.orchestration.phases import phases_report
 
         monkeypatch.setattr(
-            "vulnclaw.ai.v100.phases.phases_report.settings",
+            "vulnclaw.ai.orchestration.phases.phases_report.settings",
             type("S", (), {"handoff_enabled": enabled})(),
         )
         monkeypatch.setattr(
-            "vulnclaw.ai.v100.handoff.settings",
+            "vulnclaw.ai.orchestration.handoff.settings",
             type("S", (), {"handoff_enabled": enabled, "handoff_max_clues": 30})(),
         )
         # 锁定落盘目录到 tmp_path/reports（守住真实 reports 目录的干净）
@@ -3224,8 +3245,8 @@ class TestHandoffWiring:
 
     def test_d_write_handoff_failure_does_not_break_report(self, monkeypatch, tmp_path):
         """(d) write_handoff 抛异常 ⇒ 函数吞掉、报告 dict 无键（fail-open 纪律）。"""
-        import vulnclaw.ai.v100.handoff as handoff_mod
-        from vulnclaw.ai.v100.phases import phases_report
+        import vulnclaw.ai.orchestration.handoff as handoff_mod
+        from vulnclaw.ai.orchestration.phases import phases_report
 
         orch = self._orch(pending=[self._pr_entry()],
                           findings=[{"type": "sqli", "url": "https://guard.example.com/a?x=1",
@@ -3236,7 +3257,7 @@ class TestHandoffWiring:
 
         monkeypatch.setattr(handoff_mod, "write_handoff", _boom)
         monkeypatch.setattr(
-            "vulnclaw.ai.v100.phases.phases_report.settings",
+            "vulnclaw.ai.orchestration.phases.phases_report.settings",
             type("S", (), {"handoff_enabled": True})(),
         )
         monkeypatch.setattr(
@@ -3253,7 +3274,7 @@ class TestHandoffWiring:
         import ast
         import inspect
 
-        from vulnclaw.ai.v100.phases import phases_report
+        from vulnclaw.ai.orchestration.phases import phases_report
 
         src = inspect.getsource(phases_report._generate_report)
         tree = ast.parse(src)
@@ -3285,7 +3306,7 @@ class TestReviewManifestFileWiring:
     def test_registers_fresh_manifest_file(self, monkeypatch, tmp_path):
         """本轮 120s 内刚写出的 manual_review_*.json ⇒ 路径进 report。"""
         import time
-        from vulnclaw.ai.v100.phases import phases_report
+        from vulnclaw.ai.orchestration.phases import phases_report
 
         d = tmp_path / "reports" / "review_clues"
         d.mkdir(parents=True)
@@ -3300,7 +3321,7 @@ class TestReviewManifestFileWiring:
             context = _Ctx()
 
         monkeypatch.setattr(
-            "vulnclaw.ai.v100.phases.phases_report.settings",
+            "vulnclaw.ai.orchestration.phases.phases_report.settings",
             type("S", (), {"handoff_enabled": True})(),
         )
         monkeypatch.setattr(
@@ -3313,7 +3334,7 @@ class TestReviewManifestFileWiring:
     def test_no_clues_no_registration(self, monkeypatch, tmp_path):
         """无线索 ⇒ 不登记（与 export_review_manifest 的空跳出口径一致，
         防止把上一轮的陈旧文件当本轮产物）。"""
-        from vulnclaw.ai.v100.phases import phases_report
+        from vulnclaw.ai.orchestration.phases import phases_report
 
         class _Ctx:
             review_clues = []
@@ -3323,7 +3344,7 @@ class TestReviewManifestFileWiring:
             context = _Ctx()
 
         monkeypatch.setattr(
-            "vulnclaw.ai.v100.phases.phases_report.settings",
+            "vulnclaw.ai.orchestration.phases.phases_report.settings",
             type("S", (), {"handoff_enabled": True})(),
         )
         report = {}
@@ -3334,7 +3355,7 @@ class TestReviewManifestFileWiring:
         """陈旧文件（mtime 超 120s 窗口）⇒ 不登记。"""
         import os
         import time
-        from vulnclaw.ai.v100.phases import phases_report
+        from vulnclaw.ai.orchestration.phases import phases_report
 
         d = tmp_path / "reports" / "review_clues"
         d.mkdir(parents=True)
@@ -3351,7 +3372,7 @@ class TestReviewManifestFileWiring:
             context = _Ctx()
 
         monkeypatch.setattr(
-            "vulnclaw.ai.v100.phases.phases_report.settings",
+            "vulnclaw.ai.orchestration.phases.phases_report.settings",
             type("S", (), {"handoff_enabled": True})(),
         )
         monkeypatch.setattr(
@@ -3367,7 +3388,7 @@ class TestReviewManifestFileWiring:
         import ast
         import inspect
 
-        from vulnclaw.ai.v100.phases import phases_report
+        from vulnclaw.ai.orchestration.phases import phases_report
 
         src = inspect.getsource(phases_report._build_review_manifest_safe)
         assert "export_review_manifest" in src

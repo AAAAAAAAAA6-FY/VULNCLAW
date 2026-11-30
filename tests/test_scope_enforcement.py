@@ -39,8 +39,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-EXEC = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_executor.py"
-REPORT = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_report.py"
+EXEC = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_executor.py"
+REPORT = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_report.py"
 
 #: ⛔ 真实事故 URL（原样，含 payload）—— 阳性对照，禁止改写
 ACCIDENT_URL = "https://signup.ticketmaster.com/_next/image?q=%27+OR+%271%27%3D%271--"

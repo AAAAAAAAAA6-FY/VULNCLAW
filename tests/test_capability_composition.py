@@ -19,7 +19,7 @@
 
 import pytest
 
-from vulnclaw.ai.v100.planning import capabilities as capmod
+from vulnclaw.ai.orchestration.planning import capabilities as capmod
 
 
 def _fresh() -> None:
@@ -32,7 +32,7 @@ def _fresh() -> None:
     capmod._CAPABILITY_VERIFIERS.clear()
     capmod._BUILTINS_ENSURED = False
     try:
-        from vulnclaw.ai.v100.planning.capability_verifiers import reset_registration_state
+        from vulnclaw.ai.orchestration.planning.capability_verifiers import reset_registration_state
         reset_registration_state()
     except Exception:  # noqa: BLE001 - 模块缺席时不影响其它用例
         pass
@@ -218,8 +218,8 @@ def test_ssrf_to_oob_listener_itself_is_rejected():
 
 
 def _ssrf_chain():
-    from vulnclaw.ai.v100.planning.capabilities import build_capabilities
-    from vulnclaw.ai.v100.planning.planner import plan_goal
+    from vulnclaw.ai.orchestration.planning.capabilities import build_capabilities
+    from vulnclaw.ai.orchestration.planning.planner import plan_goal
 
     ssrf = {"type": "SSRF(localhost)", "severity": "High",
             "url": "http://t/", "parameter": "url"}
@@ -233,7 +233,7 @@ def test_line_adjudicate_rejects_wrong_oob_token():
 
     对应路线图验收判据『插入……错误 OOB token，链条必须在对应步骤停止』。
     """
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     ch = _ssrf_chain()
     assert ch.feasible, "前置：该 finding 应能规划出 internal_service 目标"
@@ -251,7 +251,7 @@ def test_line_adjudicate_accepts_scalar_self_proof():
 
     这条是**防误拦**：把 `test_real_execute_chain_into_adjudicate` 的语义单独钉住。
     """
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     ch = _ssrf_chain()
     res = {"executed": True, "results": [
@@ -265,7 +265,7 @@ def test_line_adjudicate_accepts_receipt_dict_without_evidence():
 
     这条同样是**防误拦**：证明能力级验证器只对"带原始证据"的返回值二次裁决。
     """
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     ch = _ssrf_chain()
     res = {"executed": True, "results": [
@@ -311,7 +311,7 @@ def test_identity_binding_rejects_without_legs():
 def test_identity_binding_delegates_to_four_legs():
     """验证器必须**委托** idor_four_leg，不得自造判据（与 SSRF 链同一条纪律）。"""
     import inspect
-    from vulnclaw.ai.v100.planning.capability_verifiers import verify_identity_binding
+    from vulnclaw.ai.orchestration.planning.capability_verifiers import verify_identity_binding
 
     src = inspect.getsource(verify_identity_binding)
     assert "evaluate_four_legs" in src, "必须复用四腿判据"
@@ -321,7 +321,7 @@ def test_identity_binding_delegates_to_four_legs():
 def test_all_chain_capabilities_count_and_verifiers():
     """能力扩展后总数与验证器数必须同步（防加链漏加验证器）。"""
     capmod._ensure_builtin_verifiers()
-    assert len(capmod.CHAIN_CAPABILITIES) == 5
+    assert len(capmod.CHAIN_CAPABILITIES) == 7  # 2026-12-01 P1-7 补全 +2（redis_unauth_exec/cross_role_exec）
     for c in capmod.CHAIN_CAPABILITIES:
         assert c.has_verifier, f"{c.id} 缺 verifier"
         assert capmod.get_capability_verifier(c.verifier) is not None, (

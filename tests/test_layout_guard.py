@@ -48,12 +48,27 @@ ALLOWED_ROOT_ITEMS = {
     # 未登记曾致 root_is_clean 变红（实证：根目录出现未登记条目 .dsh-ops）。
     # 它不是项目数据，不要往里提交。
     ".dsh-ops",
+    # DSH「Git 工作树」插件的脚手架目录（工具产物，与 .archify / viz / .agent-teams 同类）。
+    # 2026-11-19 登记：启用该插件后它会在根目录建 .agents/worktrees/.gitignore（用于隔离工作树），
+    # 未登记曾致 root_is_clean 变红（实证：`根目录出现未登记条目: ['.agents', 'profile.err']`）。
+    # 它不是项目数据，不要往里提交。
+    ".agents",
     # core/sandbox.py:41 SANDBOX_WORKDIR 的**相对路径变体**（工具产物，与 .archify 同类）。
     # 2026-10-26 登记：run_sandboxed() 以 tempfile.gettempdir() 取沙箱工作目录，
     # 但 Windows 上 TMPDIR 不可解析/权限被拒时（实测 NtCreateDirectoryObject 0xC0000022）
     # 会在 CWD 下落一个空目录。它不是项目数据，已在 .gitignore 登记。
     # 注意：登记的是**目录名**，不是 sqlmap*/tmp* 那类真实泄漏 —— 后者仍须变红。
     "vulnclaw_sandbox",
+    # nuclei / uncover **绕过 scan_main/tool_registry 直接调用**时落在仓库根的配置与缓存
+    # （工具产物，与 .archify / viz / .agent-teams 同类）。2026-11-22 登记：
+    # 实测根目录出现 ['.nuclei-cache', '.nuclei-config', '.uncover-config', 'nuclei']
+    # （.nuclei-cache/nuclei/index.gob、.nuclei-config/nuclei/*.json|yaml、nuclei/config.yaml）。
+    # 已加入 .gitignore；主链路（scan_main.py:140-184、core/tool_registry.py:1352-1361、
+    # bootstrap.py:19-24）已把 HOME/NUCLEI_CONFIG_DIR/UNCOVER_CONFIG_DIR 钉到 _runtime_cache/tools。
+    ".nuclei-cache",
+    ".nuclei-config",
+    ".uncover-config",
+    "nuclei",
     # ⛔ 2026-10-16：用户明确不再使用 Trae / WorkBuddy，登记项一并移除
     #    （.trae 已从上方 IDE 组移除，.workbuddy 整目录已删除）。
     #    若这两个目录再次出现，应当变红（test_root_is_clean 报「根目录出现未登记条目」），

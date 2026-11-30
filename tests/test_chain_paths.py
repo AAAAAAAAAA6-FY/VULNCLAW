@@ -18,8 +18,8 @@ import inspect
 
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_executor as pe
-from vulnclaw.ai.v100.planning.capabilities import (
+from vulnclaw.ai.orchestration.phases import phases_executor as pe
+from vulnclaw.ai.orchestration.planning.capabilities import (
     CHAIN_CAPABILITIES,
     Capability,
     ChainStep,
@@ -165,7 +165,7 @@ def test_fail_open_on_bad_input():
 # ============================================================
 @pytest.mark.asyncio
 async def test_dispatch_switches_to_dependency_paths(monkeypatch):
-    from vulnclaw.ai.v100.planning import capabilities as capmod
+    from vulnclaw.ai.orchestration.planning import capabilities as capmod
     from vulnclaw.core.settings import settings
 
     monkeypatch.setattr(settings, "enable_chain_router", True, raising=False)

@@ -36,7 +36,7 @@ _SRC = pathlib.Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-_TASKGEN = _SRC / "vulnclaw" / "ai" / "v100" / "phases" / "phases_taskgen.py"
+_TASKGEN = _SRC / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_taskgen.py"
 
 
 def _tree():
@@ -120,7 +120,7 @@ def test_behavior_equivalent_to_legacy_inline():
 
     这是**唯一可信的等价基准**：重构是否安全，不能靠"我看了一遍觉得对"。
     """
-    from vulnclaw.ai.v100.phases.phases_taskgen import _ensure_all_engines_reachable
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _ensure_all_engines_reachable
 
     known = {"graphql_introspection", "symbolic_logic", "re_static", "mobile_static", "iac_misconfig"}
     universe = sorted(known) + ["sqli", "xss", "ssrf", "idor", "lfi", "rfi"]
@@ -151,7 +151,7 @@ def test_behavior_equivalent_to_legacy_inline():
 
 def test_default_fallback_still_works():
     """不传排除集时回落到模块级常量（兼容既有直接调用本函数的测试）。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import (
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import (
         _ensure_all_engines_reachable, _KNOWN_UNSCHEDULED_ENGINES,
     )
 

@@ -42,9 +42,9 @@ _ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
 
-_ORCH = _ROOT / "src" / "vulnclaw" / "ai" / "v100" / "orchestrator.py"
-_EXEC = _ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_executor.py"
-_VERIFY = _ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_verify.py"
+_ORCH = _ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "orchestrator.py"
+_EXEC = _ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_executor.py"
+_VERIFY = _ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_verify.py"
 
 
 class TestDedupKeySingleSource:
@@ -102,7 +102,7 @@ class TestDedupKeySingleSource:
 
     def test_key_is_four_tuple(self):
         """唯一真源必须返回**四元组**（含 parameter 与 method）。"""
-        from vulnclaw.ai.v100.orchestrator import finding_dedup_key
+        from vulnclaw.ai.orchestration.orchestrator import finding_dedup_key
         k = finding_dedup_key({"url": "u", "parameter": "id", "type": "sqli", "method": "POST"})
         assert isinstance(k, tuple) and len(k) == 4, f"键必须是四元组，实际 {k!r}"
         assert k[1] == "id", f"第 2 位必须是 parameter，实际 {k[1]!r}"
@@ -119,7 +119,7 @@ class TestDedupBehaviour:
     @staticmethod
     def _mk_orch():
         """造一个只够跑 `_add_finding` 的最小 orchestrator。"""
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
         o = V100Orchestrator.__new__(V100Orchestrator)
         o.findings = []
         o._finding_keys = set()
@@ -169,7 +169,7 @@ class TestDedupBehaviour:
 
         变异 M7（让 `_norm_evidence` 恒等 / 判据失效⇒全部合并）必须被这条抓住。
         """
-        from vulnclaw.ai.v100.orchestrator import _norm_evidence
+        from vulnclaw.ai.orchestration.orchestrator import _norm_evidence
         # 前提：两条证据归一后确实相同（带不同随机 token）
         ev_a = "resp 200 body=abcdef1234567890deadbeef"
         ev_b = "resp 200 body=99887766554433221100fedcba"

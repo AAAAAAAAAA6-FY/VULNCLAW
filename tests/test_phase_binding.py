@@ -9,8 +9,8 @@
 """
 from types import SimpleNamespace
 
-from vulnclaw.ai.v100.phases import bind_phase_methods
-from vulnclaw.ai.v100.phases import (phases_recon, phases_report,
+from vulnclaw.ai.orchestration.phases import bind_phase_methods
+from vulnclaw.ai.orchestration.phases import (phases_recon, phases_report,
                                      phases_taskgen, phases_verify,
                                      phases_executor)
 
@@ -48,7 +48,7 @@ class TestGlobalScanFindingArity:
 
     @staticmethod
     def _stub():
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
         stub = SimpleNamespace(
             _finding_keys=set(), findings=[], _seen_ut=set(),
@@ -94,7 +94,7 @@ class TestGlobalScanFindingArity:
         """调用点守卫：phases_executor 的 `_add_finding(r, engine_name)` 必须与签名兼容。"""
         import inspect
 
-        from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+        from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
         params = list(inspect.signature(V100Orchestrator._add_finding).parameters.values())
         # self + 至少两个可传位置参数（finding、source）
@@ -181,7 +181,7 @@ _KNOWN_CALLABLE_INSTANCE_ATTRS: frozenset = frozenset()
 def _phases_dir():
     import pathlib
 
-    from vulnclaw.ai.v100 import phases as _phases_pkg
+    from vulnclaw.ai.orchestration import phases as _phases_pkg
 
     return pathlib.Path(_phases_pkg.__file__).resolve().parent
 
@@ -239,7 +239,7 @@ def _bound_universe() -> set:
 
 
 def _class_surface() -> set:
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
     out: set = set()
     for klass in V100Orchestrator.__mro__:

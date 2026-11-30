@@ -543,3 +543,74 @@ class TestFeedQaGuards:
             assert hasattr(b, name), "阈值常量 %s 缺失" % name
         assert "feed_qa_report" in b.__all__
         assert "assert_feed_quality" in b.__all__
+
+
+class TestNvdAnonFallback:
+    """NVD 匿名回退（2026-11-25）：无 key 不再静默 return []，匿名请求可拉数据；key 优先。"""
+
+    PAYLOAD = {"vulnerabilities": [{"cve": {
+        "id": "CVE-2026-99999",
+        "descriptions": [{"lang": "en", "value": "synthetic test vuln"}],
+        "metrics": {"cvssMetricV31": [{"cvssData": {"baseScore": 7.5}}]},
+    }}]}
+
+    class _FakeResp:
+        def __init__(self, payload, status=200):
+            self._payload, self._status = payload, status
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        @property
+        def status(self):
+            return self._status
+
+        async def json(self):
+            return self._payload
+
+    class _FakeSession:
+        def __init__(self, payload, status=200):
+            self._payload, self._status = payload, status
+            self.sent_headers = None
+            self.sent_url = None
+            self.sent_params = None
+
+        def get(self, url, params=None, headers=None, timeout=None):
+            self.sent_headers = headers or {}
+            self.sent_url = url
+            self.sent_params = params
+            return TestNvdAnonFallback._FakeResp(self._payload, self._status)
+
+    def _run_fetch(self, fake, api_key, monkeypatch):
+        import asyncio
+        import vulnclaw.core.data.cve_index_builder as b
+        import vulnclaw.core.utils as cu
+
+        async def _fake_session():
+            return fake
+
+        monkeypatch.setattr(b, "_NVD_API_KEY", api_key)
+        monkeypatch.setattr(cu, "get_shared_session", _fake_session)
+        return asyncio.run(b._fetch_nvd(7))
+
+    def test_anonymous_fallback_without_key(self, monkeypatch):
+        fake = self._FakeSession(self.PAYLOAD)
+        out = self._run_fetch(fake, "", monkeypatch)
+        assert fake.sent_headers == {}, "无 key 不得带 apiKey 头"
+        assert [e.cve_id for e in out] == ["CVE-2026-99999"]
+        assert out[0].severity == "high"
+
+    def test_key_preferred_when_configured(self, monkeypatch):
+        fake = self._FakeSession(self.PAYLOAD)
+        out = self._run_fetch(fake, "K-123", monkeypatch)
+        assert fake.sent_headers == {"apiKey": "K-123"}
+        assert [e.cve_id for e in out] == ["CVE-2026-99999"]
+
+    def test_anon_rate_limit_is_reported_not_silent(self, monkeypatch):
+        fake = self._FakeSession({}, status=429)
+        out = self._run_fetch(fake, "", monkeypatch)
+        assert out == []
+        assert fake.sent_headers == {}

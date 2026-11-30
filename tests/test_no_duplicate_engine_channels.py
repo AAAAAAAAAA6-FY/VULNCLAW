@@ -33,9 +33,9 @@ from pathlib import Path
 import pytest
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
-_ORCH = _SRC / "vulnclaw" / "ai" / "v100" / "orchestrator.py"
-_EX = _SRC / "vulnclaw" / "ai" / "v100" / "phases" / "phases_executor.py"
-_TG = _SRC / "vulnclaw" / "ai" / "v100" / "phases" / "phases_taskgen.py"
+_ORCH = _SRC / "vulnclaw" / "ai" / "orchestration" / "orchestrator.py"
+_EX = _SRC / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_executor.py"
+_TG = _SRC / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_taskgen.py"
 
 #: 五条专项通道方法名（phases_executor.py 保留实现，只是不应再被 orchestrator 直调）
 _DODGED_METHODS = (
@@ -102,10 +102,10 @@ class TestNoDirectSpecialChannel:
 @pytest.fixture(scope="module")
 def global_scan_engines():
     """真跑一次 taskgen，返回实际排进 global_scan 队列的引擎名集合。"""
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
-    from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
-    from vulnclaw.ai.v100.phases import bind_phase_methods
-    from vulnclaw.ai.v100.phases import phases_taskgen as tg
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
+    from vulnclaw.ai.orchestration.phases import bind_phase_methods
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
     class _StubFilter:
         def should_skip(self, *a, **k):
@@ -243,7 +243,7 @@ class _ScanEngine:
 
 def _drive_global_scan(monkeypatch, engine_name, target="https://dup-channel.example.com/"):
     """用真实的 _execute_global_scan 跑一轮（不打网络）。"""
-    from vulnclaw.ai.v100.phases import phases_executor as ex
+    from vulnclaw.ai.orchestration.phases import phases_executor as ex
 
     orch = _StubOrch(target)
     calls = []
@@ -297,7 +297,7 @@ def test_global_scan_maintains_counter(monkeypatch, engine_name, counter):
 
 def test_dedup_second_hit_does_not_double_count(monkeypatch):
     """同一 (url,type) 二次命中不计入 —— 防「双跑双计数」以另一种形式回来。"""
-    from vulnclaw.ai.v100.phases import phases_executor as ex
+    from vulnclaw.ai.orchestration.phases import phases_executor as ex
 
     target = "https://dup-channel.example.com/"
     orch = _StubOrch(target)

@@ -107,7 +107,7 @@ def test_powers_roundtrip_through_dict():
 
 def test_sensitive_hints_defined_only_in_scheduling_autonomy():
     """敏感词表**只能**在 scheduling_autonomy 定义（不得有第二份副本）。"""
-    import vulnclaw.ai.v100.scheduling_autonomy as sa
+    import vulnclaw.ai.orchestration.scheduling_autonomy as sa
     import vulnclaw.core.experiment_spec as es
 
     assert hasattr(sa, "POWER_SENSITIVE_HINTS"), "唯一真源缺失"
@@ -119,7 +119,7 @@ def test_sensitive_hints_defined_only_in_scheduling_autonomy():
 
 def test_classify_power_three_states():
     """三态判定：锁死 / 形似敏感 / 普通。"""
-    from vulnclaw.ai.v100.scheduling_autonomy import (
+    from vulnclaw.ai.orchestration.scheduling_autonomy import (
         POWER_ALLOWED, POWER_FORBIDDEN, POWER_SUSPICIOUS, classify_power,
     )
 
@@ -144,7 +144,7 @@ def test_experiment_spec_uses_unified_classifier():
 
 def test_is_power_forbidden_counts_suspicious():
     """`is_power_forbidden` 语义包含 suspicious（问"能不能给"时也回答不能）。"""
-    from vulnclaw.ai.v100.scheduling_autonomy import is_power_forbidden
+    from vulnclaw.ai.orchestration.scheduling_autonomy import is_power_forbidden
 
     assert is_power_forbidden("budget_limit") is True
     assert is_power_forbidden("budget_cap") is True    # suspicious 也算禁止

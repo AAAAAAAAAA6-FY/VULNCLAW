@@ -243,12 +243,12 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
         "guard": "tests/test_hang_risk_guard.py::TestNoUnboundedWaits",
         "why": "无 timeout 的 ClientSession 吃 aiohttp 默认 300s，挂住时没有任何输出",
     },
-    # ---------------- 限流器 acquire() 的等待上界（src/vulnclaw/ai/v100/rate_limiter.py，全 CRLF） ----
+    # ---------------- 限流器 acquire() 的等待上界（src/vulnclaw/ai/orchestration/rate_limiter.py，全 CRLF） ----
     # 这里守的不是「加 timeout」，而是「等待本来就有上界」这条结构性事实。
     # 给 14 处调用点包 asyncio.wait_for 反而会掩盖「限流器本来就该等」的语义。
     {
         "id": "rl_drop_min_cap",
-        "target": "src/vulnclaw/ai/v100/rate_limiter.py",
+        "target": "src/vulnclaw/ai/orchestration/rate_limiter.py",
         "needle": "        slept = min(wait, self._max_wait_time)",
         "broken": "        slept = wait  # NEGATIVE CONTROL",
         "guard": (
@@ -259,7 +259,7 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
     },
     {
         "id": "rl_sleep_inside_lock",
-        "target": "src/vulnclaw/ai/v100/rate_limiter.py",
+        "target": "src/vulnclaw/ai/orchestration/rate_limiter.py",
         "needle": "            wait = max(0.0, slot - now)",
         "broken": (
             "            wait = max(0.0, slot - now)\n"
@@ -273,7 +273,7 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
     },
     {
         "id": "rl_cap_becomes_zero",
-        "target": "src/vulnclaw/ai/v100/rate_limiter.py",
+        "target": "src/vulnclaw/ai/orchestration/rate_limiter.py",
         "needle": "        self._max_wait_time = settings.rate_limiter_max_wait",
         "broken": (
             "        self._max_wait_time = settings.rate_limiter_max_wait"
@@ -293,7 +293,7 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
         "id": "shadow_exception_becomes_primary",
         "target": "src/vulnclaw/core/shadow_predicate.py",
         "needle": (
-            "    except Exception as exc:  # noqa: BLE001 - 观察者永远不能影响被观察者\n"
+            "    except Exception as exc:  # noqa: BLE001 - Observers must not affect the observed\n"
             "        shadow = None\n"
         ),
         "broken": (
@@ -360,7 +360,7 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
     {
         "id": "shadow_attribute_raises_on_garbage",
         "target": "src/vulnclaw/core/shadow_predicate.py",
-        "needle": "    except Exception:  # noqa: BLE001 - 归因失败绝不影响判定\n        return None\n",
+        "needle": "    except Exception:  # noqa: BLE001 - Attribution failure must not affect the judgment\n        return None\n",
         "broken": "    except ZeroDivisionError:  # NEGATIVE CONTROL：只剩这一种异常被吞\n        return None\n",
         "guard": (
             "tests/test_shadow_predicate.py::"
@@ -434,10 +434,7 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
     {
         "id": "dedup_replay_downgrades_headers",
         "target": "src/vulnclaw/core/utils.py",
-        "needle": (
-            "        return int(status), str(text), _CIHeaders(hdrs or {})"
-            "   # headers 拷贝，防调用方改写\n"
-        ),
+        "needle": "        return int(status), str(text), _CIHeaders(hdrs or {})\n",
         "broken": (
             "        return int(status), str(text), dict(hdrs or {})"
             "   # NEGATIVE CONTROL：回放时再降级一次\n"
@@ -590,7 +587,7 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
     },
     {
         "id": 'crawler_single_retry_regression',
-        "target": 'src/vulnclaw/ai/v100/phases/phases_recon.py',
+        "target": 'src/vulnclaw/ai/orchestration/phases/phases_recon.py',
         "needle": '            for _attempt, _wait in enumerate((0,) + _retry_waits, start=1):\n',
         "broken": '            for _attempt, _wait in enumerate((0,), start=1):  # NEGATIVE CONTROL: 退回单次重试\n',
         "guard": 'tests/test_crawler_retry_guard.py::test_retry_count_is_three',
@@ -598,7 +595,7 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
     },
     {
         "id": 'dedup_ignores_channel',
-        "target": 'src/vulnclaw/ai/v100/bandit.py',
+        "target": 'src/vulnclaw/ai/orchestration/bandit.py',
         "needle": '    channel = str(task_data.get("source") or task_data.get("type") or "")\n',
         "broken": '    channel = ""  # NEGATIVE CONTROL: 忽略 channel 维度\n',
         "guard": 'tests/test_dedup_channel_guard.py::test_channel_differs_on_source',
@@ -607,7 +604,7 @@ CASES: tuple[dict, str] = (  # type: ignore[assignment]
     {
         "id": 'budget_floor_removed',
         "target": 'src/vulnclaw/core/utils.py',
-        "needle": '    if _HTTP_REQ_COUNT.get(host, 0) >= budget:\n        if (\n            str(engine or "").strip().lower() in _CORE_ATTACK_ENGINES\n            and _budget_floor_applies(url)\n            and _HTTP_FLOOR_COUNT.get(host, 0) < _budget_floor_limit(budget)\n        ):\n            return False  # 保底池尚有份额 ⇒ 核心引擎放行\n        return True\n    return False\n',
+        "needle": '    if _HTTP_REQ_COUNT.get(host, 0) >= budget:\n        if (\n            _eff_engine in _CORE_ATTACK_ENGINES\n            and _budget_floor_applies(url)\n            and _HTTP_FLOOR_COUNT.get(host, 0) < _budget_floor_limit(budget)\n        ):\n            return False\n        return True\n    return False\n',
         "broken": '    if _HTTP_REQ_COUNT.get(host, 0) >= budget:  # NEGATIVE CONTROL: 去掉保底池\n        return True\n    return False\n',
         "guard": 'tests/test_budget_floor_guard.py::test_core_engine_passes_when_regular_budget_exhausted',
         "why": '去掉保底池后常规预算一耗尽就全拦，核心引擎（sqli/xss/cmdi/weak_credential/idor/log4shell/deserialization）在预算 2000 的 fast 档尾部直接 ran=0。',

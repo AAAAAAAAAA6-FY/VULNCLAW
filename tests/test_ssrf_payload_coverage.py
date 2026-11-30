@@ -142,7 +142,7 @@ def test_no_payload_is_silently_truncated(ssrf_engine):
 #: 无上界 ⇒ 继续增长会**静默放大 HTTP 请求量**。
 #:
 #: 为什么这些路径没有自动兜底：主链路有界
-#: （`ai/v100/phases/phases_executor.py:2265` 运行时用整数覆写
+#: （`ai/orchestration/phases/phases_executor.py:2265` 运行时用整数覆写
 #: `engine.max_payloads = payload_limit`），但**非主链路**没有：
 #: `scripts/benchmark.py`、MCP `engine.run`、直接调用 —— 全量 89 条。
 #: `HTTP_MAX_REQUESTS_PER_TARGET`（settings.py:1499）与 breaker

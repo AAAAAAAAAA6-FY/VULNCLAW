@@ -116,3 +116,55 @@ class TestNoDuplicateRegistration:
         from vulnclaw.core.scan_profiles import PRIORITY_P0, PRIORITY_P1
         both = set(PRIORITY_P0) & set(PRIORITY_P1)
         assert not both, f"同时出现在 P0 与 P1 的引擎：{sorted(both)}"
+
+class TestEveryRegisteredEngineHasProfileSlotOrExplicitExclusion:
+    """2026-11-16 coverage-hole guard: registry minus standard must be fully accounted.
+
+    Measured 2026-11-16 (_coverage_probe.py): registry=97 but standard=88;
+    `deep_chimera` was registered, wired into global_engines and cost_model, yet
+    absent from PRIORITY_P1 -- so _GENERIC_ENGINES never contained it and
+    engine_allowlist_for() silently filtered it out of every scan. Nine engines
+    outside standard are legitimate (2 opt-in, 3 artifact, 3 evidence-bundle-
+    gated, plus the probe-registry delta); anything else in that delta without a
+    reason here is a silent structural miss, exactly the "declaration != wiring" family.
+    """
+
+    _EXPLICIT_NON_STANDARD = frozenset({
+        # opt-in profiles only (ot-readonly / fuzz-optin), by design
+        "ot_probe", "protocol_fuzz",
+        # requires_artifact=True: fed by _artifact_scan_tasks, never by URL dispatch
+        "iac_misconfig", "mobile_static", "re_static",
+        # sample/symbolic engines excluded from URL pools per _known_unscheduled
+        "graphql_introspection", "symbolic_logic",
+        # 2026-11-24 R11：契约/IDOR 端点级引擎——由 taskgen 目标级池
+        # （phases_taskgen.global_engines）驱动 + baseline ROOT_MODE 直跑，
+        # 不进 standard URL 池（端点级契约语义）。
+        "authz_idor", "schema_fuzz",
+        # 2026-11-16 q3 fix-2: cross_subdomain removed from this exclusion --
+        # it is registered in PRIORITY_P1 (so _GENERIC_ENGINES covers it) and
+        # the L2 producer at the subdomain-task path enqueues its bundle;
+        # bare dispatch stays fail-closed (cross_subdomain_engines.py:113-120).
+    })
+
+    def test_registry_minus_standard_is_fully_accounted(self):
+        from vulnclaw.engines import ENGINE_REGISTRY
+        from vulnclaw.core.scan_profiles import PROFILES
+
+        reg = set(ENGINE_REGISTRY)
+        std = set(PROFILES["standard"].engines)
+        missing = sorted((reg - std) - self._EXPLICIT_NON_STANDARD)
+        assert not missing, (
+            "These registered engines are outside the standard profile without a "
+            f"declared reason: {missing}. Either register them in PRIORITY_P0/P1 "
+            " (so _GENERIC_ENGINES picks them up), or add an explicit entry with a "
+            " reason to _EXPLICIT_NON_STANDARD in this guard."
+        )
+
+    def test_standard_engines_all_registered(self):
+        from vulnclaw.engines import ENGINE_REGISTRY
+        from vulnclaw.core.scan_profiles import PROFILES
+
+        reg = set(ENGINE_REGISTRY)
+        std = set(PROFILES["standard"].engines)
+        ghosts = sorted(std - reg)
+        assert not ghosts, f"standard 档位含未注册引擎（幽灵清单）: {ghosts}"

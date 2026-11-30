@@ -44,8 +44,8 @@ from vulnclaw.core.business_invariants import (  # noqa: E402
 #      （held/inconclusive 绝不产 finding —— 误报控制的根）。
 # ============================================================
 
-_TASKGEN_PATH = os.path.join(SRC, "vulnclaw", "ai", "v100", "phases", "phases_taskgen.py")
-_EXECUTOR_PATH = os.path.join(SRC, "vulnclaw", "ai", "v100", "phases", "phases_executor.py")
+_TASKGEN_PATH = os.path.join(SRC, "vulnclaw", "ai", "orchestration", "phases", "phases_taskgen.py")
+_EXECUTOR_PATH = os.path.join(SRC, "vulnclaw", "ai", "orchestration", "phases", "phases_executor.py")
 _BLE_PATH = os.path.join(SRC, "vulnclaw", "engines", "business_logic_engine.py")
 
 
@@ -151,8 +151,8 @@ class TestInvariantsProductionWiring:
         桩只填 _generate_tasks 需要的 orchestrator 状态（沿用 tests/test_coverage_fallback.py
         的 _FakeSelf 体型），不触网、不调 LLM。
         """
-        from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
-        from vulnclaw.ai.v100.phases import phases_taskgen as tg
+        from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
+        from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
         class _StubFilter:
             def should_skip(self, *a, **kw):

@@ -64,7 +64,7 @@ def test_a_class_manifest_candidates_cover_all_20_ground_truth():
 
 def test_a_class_reuses_taskgen_basename_table_exactly():
     """A 类的名字来源必须与 phases_taskgen.DEPENDENCY_MANIFEST_BASENAMES 精确同集。"""
-    from vulnclaw.ai.v100.phases import phases_taskgen as TG
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as TG
     assert R.DEPENDENCY_MANIFEST_BASENAMES == TG.DEPENDENCY_MANIFEST_BASENAMES
     assert len(R.DEPENDENCY_MANIFEST_BASENAMES) == 20
     # 每个名字都能拼成 /<name>

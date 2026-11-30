@@ -262,3 +262,86 @@ def test_structure_guard_has_teeth():
             if len(node.orelse) == 1 and isinstance(node.orelse[0], ast.Continue):
                 hit = True
     assert hit, "结构判据没能识别出「else: continue」这一事故形态（守卫是假的）"
+
+
+# ============================================================
+# 2026-11-18 真实扫描：GET 表单的 action 从来没有变成端点
+# ============================================================
+# 事故（demo.testfire.net，实扫 + curl 双向自证）：
+#   首页搜索表单 method=get action=/search.jsp，而端点池里只有「当前页 + query」
+#   （index.jsp?content=.. 顺带 query）⇒ /search.jsp 一次都没被请求 ⇒ 该页 query
+#   参数从未被任何引擎测过。而 GET /search.jsp?query=<script>alert(1)</script>
+#   是 curl 复现的真反射型 XSS ⇒ GT 漏报。旧实现只把 action 喂给「表单 POST 引擎」
+#   当 form_pages，GET 表单的 action 永远停在 form_actions 里、不进端点池。
+_TF_HOME = (
+    '<html><body>'
+    '<form id="frmSearch" method="get" action="/search.jsp">'
+    '  <input type="text" name="query" id="query" />'
+    '  <input type="submit" name="btnSubmit" value="Go" />'
+    '</form></body></html>'
+)
+
+_LOGIN_PAGE = (
+    '<form action="doLogin" method="post" name="login">'
+    '<input id="uid" name="uid" type="text" />'
+    '<input id="password" name="passw" type="password" />'
+    '<input type="submit" name="btnSubmit" value="Login" />'
+    '</form>'
+)
+
+
+def _brief():
+    return {
+        "crawled_endpoints": [{"url": "http://demo.testfire.net/", "params": ["query"]}],
+        "form_specs": [],
+        "form_actions": [],
+    }
+
+
+def test_get_form_action_becomes_endpoint_with_its_inputs():
+    """GET 表单的 action 必须**进端点池且带上自己的输入名**（不是只进 form_pages）。"""
+    from vulnclaw.ai.orchestration.phases import phases_recon as pr
+
+    specs = pr._extract_form_specs(_TF_HOME, "http://demo.testfire.net")
+    assert specs == [{
+        "action": "http://demo.testfire.net/search.jsp",
+        "method": "get",
+        "inputs": ["query"],
+    }], specs
+
+    brief = _brief()
+    assert pr._merge_form_specs(brief, specs) == 1
+    pool = {e["url"]: e["params"] for e in brief["crawled_endpoints"]}
+    assert pool["http://demo.testfire.net/search.jsp"] == ["query"], pool
+    # 重复并入必须去重（否则每轮都往池里加一条同样的端点）
+    assert pr._merge_form_specs(brief, specs) == 0
+
+
+def test_relative_post_action_resolves_to_form_pages_but_not_param_pool():
+    """相对 action（altoro 的 action=doLogin）要 urljoin 成绝对地址；
+
+    但 **POST 不进参数池** —— 挖参会往里拼 query 参数，对 POST-only 端点只是空转。
+    它只作为 form_pages 交给表单 POST 引擎（这样 /doLogin 才有可能被测）。
+    """
+    from vulnclaw.ai.orchestration.phases import phases_recon as pr
+
+    specs = pr._extract_form_specs(_LOGIN_PAGE, "http://demo.testfire.net/login.jsp")
+    assert specs and specs[0]["action"] == "http://demo.testfire.net/doLogin", specs
+    assert specs[0]["method"] == "post", specs
+    # submit 按钮不是参数，必须剔掉
+    assert specs[0]["inputs"] == ["uid", "passw"], specs
+
+    brief = _brief()
+    assert pr._merge_form_specs(brief, specs) == 0
+    assert "http://demo.testfire.net/doLogin" in brief["form_actions"], brief
+    urls = {e["url"] for e in brief["crawled_endpoints"]}
+    assert "http://demo.testfire.net/doLogin" not in urls, urls
+
+
+def test_javascript_form_action_is_skipped():
+    """action=javascript:... 不是端点（历史上这类假 URL 会污染端点池）。"""
+    from vulnclaw.ai.orchestration.phases import phases_recon as pr
+
+    html = '<form action="javascript:void(0)" method="get"><input name="q" /></form>'
+    assert pr._extract_form_specs(html, "http://x.test/") == []
+

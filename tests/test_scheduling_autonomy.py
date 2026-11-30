@@ -19,7 +19,7 @@
 
 import pytest
 
-from vulnclaw.ai.v100.scheduling_autonomy import (
+from vulnclaw.ai.orchestration.scheduling_autonomy import (
     FORBIDDEN_TO_LLM,
     ForbiddenToLLM,
     SchedulingTier,
@@ -193,7 +193,7 @@ def test_settings_expose_scheduling_tier():
 def test_executor_records_autonomy_decision():
     """派发点必须真的调用判定（不是只加了函数没人调）。"""
     import inspect
-    from vulnclaw.ai.v100.phases import phases_executor as pe
+    from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
     src = inspect.getsource(pe._execute_task)
     assert "classify_task_autonomy" in src, "_execute_task 未接判定 ⇒ 观测永远为空"
@@ -203,7 +203,7 @@ def test_executor_records_autonomy_decision():
 def test_report_emits_scheduling_summary():
     """报告必须产出三组对照可用的分母。"""
     import inspect
-    from vulnclaw.ai.v100.phases import phases_report as pr
+    from vulnclaw.ai.orchestration.phases import phases_report as pr
 
     src = inspect.getsource(pr)
     assert "summarize_autonomy" in src, "报告未接统计 ⇒ 三组对照缺分母"

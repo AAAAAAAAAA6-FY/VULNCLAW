@@ -15,8 +15,8 @@ c) bandit.py 策略加载：加载策略后 adjust() 在命中组合按 action �
 """
 import json
 
-from vulnclaw.ai.v100 import bandit_report, bandit_train
-from vulnclaw.ai.v100.bandit import ContextualBandit, bandit_key
+from vulnclaw.ai.orchestration import bandit_report, bandit_train
+from vulnclaw.ai.orchestration.bandit import ContextualBandit, bandit_key
 
 # ---------- a) bandit_report ----------
 

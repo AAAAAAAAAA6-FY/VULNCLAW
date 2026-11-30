@@ -342,7 +342,7 @@ def test_soft_refusal_not_cached_but_text_still_returned():
 
 def test_compress_prompt_short_passthrough():
     """短 prompt 不触发压缩，原样返回。"""
-    from vulnclaw.ai.v100.orchestrator import compress_prompt
+    from vulnclaw.ai.orchestration.orchestrator import compress_prompt
 
     short = "请判断 http://x/?id=1 是否存在 SQL 注入"
     assert compress_prompt(short, max_len=16000) == short
@@ -350,7 +350,7 @@ def test_compress_prompt_short_passthrough():
 
 def test_compress_prompt_long_keeps_key_lines():
     """超长 prompt 被压缩：长度下降、保留含 url/param/engine 的关键行。"""
-    from vulnclaw.ai.v100.orchestrator import compress_prompt
+    from vulnclaw.ai.orchestration.orchestrator import compress_prompt
 
     filler = "\n".join(f"无关填充行 {i}" for i in range(2000))  # 远超 16000 字符
     key_block = "url=http://x/a\nparam=id\nengine=nuclei\n"

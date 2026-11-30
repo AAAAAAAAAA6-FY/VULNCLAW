@@ -196,7 +196,7 @@ def test_baseline_fetch_bypasses_request_dedup():
     no_dedup 进入 scanner._build_cache_key ⇒ 基线走独立缓存槽，属于"重新观测"，
     不改变任何判定阈值。
     """
-    from vulnclaw.ai.v100.phases import phases_executor
+    from vulnclaw.ai.orchestration.phases import phases_executor
 
     src = inspect.getsource(phases_executor._fetch_normal_response)
     assert "no_dedup=True" in src, (

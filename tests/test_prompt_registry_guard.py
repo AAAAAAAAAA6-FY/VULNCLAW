@@ -76,7 +76,8 @@ def _collect_calls():
             a0 = n.args[0]
             pid = a0.value if isinstance(a0, ast.Constant) and isinstance(a0.value, str) else None
             # pid 必须像 "a.b" 这样的注册表键（排除 render(变量) 这类动态调用）
-            if not pid or "." not in pid:
+            # R11：URL 形态首参不是注册表键（crawler.render(url) 会让 http://... 误判成 pid）
+            if not pid or "." not in pid or pid.startswith(("http://", "https://")):
                 continue
             if fn in FACTORIES and len(n.args) >= 2 and isinstance(n.args[1], ast.Constant) \
                     and isinstance(n.args[1].value, str):

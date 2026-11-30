@@ -42,7 +42,7 @@ except Exception:  # pragma: no cover - 环境缺 yaml 时守卫应报错而非�
 _ROOT = pathlib.Path(__file__).resolve().parents[1]
 _SRC = _ROOT / "src"
 _YAML = _SRC / "vulnclaw" / "core" / "data" / "tool_directory.yaml"
-_TASKGEN = _SRC / "vulnclaw" / "ai" / "v100" / "phases" / "phases_taskgen.py"
+_TASKGEN = _SRC / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_taskgen.py"
 
 
 # ------------------------------------------------------------------
@@ -97,7 +97,7 @@ def _load_section():
 
 
 def _resolve(tech_lower: str, apis_text: str) -> dict:
-    from vulnclaw.ai.v100.phases import phases_taskgen as tg
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
     spec, why = tg._load_engine_priority_spec()
     assert spec is not None, f"taskgen 读不到治目 engine_priority 段: {why}"
     return tg.resolve_engine_priority(
@@ -157,7 +157,7 @@ class TestRegistryDeclaresField:
         顺序有意义：`_score_param_engines` 用**稳定排序**，同分引擎的出队序等于池的
         声明顺序 ⇒ 重排会改变实际执行顺序（等价性守卫会红，这里提前给出定位信息）。
         """
-        from vulnclaw.ai.v100.phases import phases_taskgen as tg
+        from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
         registry_keys = list(_load_section()["engines"].keys())
         mirror = list(tg._ENGINE_PRIORITY_KEYS)
         assert registry_keys == mirror, (
@@ -169,7 +169,7 @@ class TestRegistryDeclaresField:
 
     def test_fallback_spec_mirrors_registry(self):
         """内置兜底 spec 必须与治目**同键同顺序**（兜底不能偷偷少几个引擎）。"""
-        from vulnclaw.ai.v100.phases import phases_taskgen as tg
+        from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
         registry_keys = list(_load_section()["engines"].keys())
         fallback_keys = list(tg._FALLBACK_ENGINE_PRIORITY_SPEC["engines"].keys())
         assert fallback_keys == registry_keys, (
@@ -274,7 +274,7 @@ class TestNoHardcodedScoreTable:
         判据落在日志字符串上就没法被机器读，也不可被报告引用 —— 本仓库对
         "用文本当判据"有过多次教训（MEMORY 铁律 A5）。
         """
-        from vulnclaw.ai.v100.phases import phases_taskgen as tg
+        from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
         table = tg.load_engine_priority_table(tech_lower="php", apis_text="")
         info = tg._ENGINE_PRIORITY_SCORE_SOURCE
         assert info.get("source") == "tool_directory", (
@@ -296,7 +296,7 @@ class TestRedControlMutationDetected:
 
     def test_value_mutation_breaks_snapshot(self):
         import copy
-        from vulnclaw.ai.v100.phases import phases_taskgen as tg
+        from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
         spec, why = tg._load_engine_priority_spec()
         assert spec is not None, why
@@ -314,7 +314,7 @@ class TestRedControlMutationDetected:
     def test_condition_mutation_breaks_snapshot(self):
         """篡改**条件规则**（而不是基线分）同样必须被抓住。"""
         import copy
-        from vulnclaw.ai.v100.phases import phases_taskgen as tg
+        from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
         spec, why = tg._load_engine_priority_spec()
         assert spec is not None, why
@@ -330,7 +330,7 @@ class TestRedControlMutationDetected:
     def test_key_removal_breaks_snapshot(self):
         """删掉一个引擎（键缺失）也必须被抓住（否则兜底少引擎无人发现）。"""
         import copy
-        from vulnclaw.ai.v100.phases import phases_taskgen as tg
+        from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
         spec, why = tg._load_engine_priority_spec()
         assert spec is not None, why
@@ -362,7 +362,7 @@ class TestRedControlMutationDetected:
 class TestMirrorActuallyDrivesRuntime:
     def test_runtime_pool_keys_equal_mirror(self):
         """运行时 `engine_priority` 的键 == 镜像元组 == 治目键（三者同源）。"""
-        from vulnclaw.ai.v100.phases import phases_taskgen as tg
+        from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
         src = _TASKGEN.read_text(encoding="utf-8", errors="replace")
         literal = _generate_tasks_engine_priority_literal()
         ast_keys = [k.value for k in literal.keys if isinstance(k, ast.Constant)]

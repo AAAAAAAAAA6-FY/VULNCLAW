@@ -21,7 +21,7 @@ import pytest
 
 
 def _hit(url, neg):
-    from vulnclaw.ai.v100.orchestrator import _negative_endpoint_hit
+    from vulnclaw.ai.orchestration.orchestrator import _negative_endpoint_hit
     return _negative_endpoint_hit(url, neg)
 
 
@@ -81,7 +81,7 @@ def test_h3_unparsable_url_returns_false():
 @pytest.fixture
 def orch_with_neg(monkeypatch):
     """造一个只够跑 ``_add_finding`` 的最小 orchestrator，并把负样本清单设为 ``/safe``。"""
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
     from vulnclaw.core.settings import settings
 
     monkeypatch.setattr(settings, "negative_endpoints", "/safe", raising=False)

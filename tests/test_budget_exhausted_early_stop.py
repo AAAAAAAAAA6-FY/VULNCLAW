@@ -42,8 +42,8 @@ _ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
 
-from vulnclaw.ai.v100.orchestrator import V100Orchestrator as _OrchCls  # noqa: E402
-from vulnclaw.ai.v100.phases import phases_executor as _pe  # noqa: E402
+from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator as _OrchCls  # noqa: E402
+from vulnclaw.ai.orchestration.phases import phases_executor as _pe  # noqa: E402
 from vulnclaw.core import coverage as _cov  # noqa: E402
 from vulnclaw.runners import scan_runner as _sr  # noqa: E402
 
@@ -597,7 +597,7 @@ def test_executor_source_bumps_every_pending_verify_append():
     这守住 orchestrator.py:1455 的 gap 告警 —— 少一处 bump 就让 gap 算成负数、
     永不告警（本次修的就是 phases_executor.py 直接入队那条漏账）。
     """
-    src = (_ROOT / "src/vulnclaw/ai/v100/phases/phases_executor.py").read_text(
+    src = (_ROOT / "src/vulnclaw/ai/orchestration/phases/phases_executor.py").read_text(
         encoding="utf-8", errors="replace")
     lines = src.splitlines()
     appends = [i for i, ln in enumerate(lines) if "_pending_verify.append(" in ln]

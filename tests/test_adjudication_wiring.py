@@ -23,7 +23,7 @@ import ast
 import inspect
 from pathlib import Path
 
-from vulnclaw.ai.v100.phases import phases_report as wiring
+from vulnclaw.ai.orchestration.phases import phases_report as wiring
 from vulnclaw.core import adjudication as adj
 
 

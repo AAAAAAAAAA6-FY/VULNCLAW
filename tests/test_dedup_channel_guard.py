@@ -17,12 +17,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from vulnclaw.ai.v100.bandit import (
+from vulnclaw.ai.orchestration.bandit import (
     bandit_key,
     bandit_key_v2,
     key_from_task,
 )
-from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
 
 # ---------------------------------------------------------------------------
@@ -166,7 +166,7 @@ def test_endpoint_and_param_tasks_coexist(monkeypatch):
     单一事实源 + 带 query 端点触发端点级 bundle 路径）。
     """
     from tests.lab import LAB_BASE  # 靶场基址单一事实源
-    from vulnclaw.ai.v100.phases import phases_taskgen as m
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as m
     from vulnclaw.config import settings as _settings
 
     monkeypatch.setattr(_settings, "content_fold_enable", 0, raising=False)

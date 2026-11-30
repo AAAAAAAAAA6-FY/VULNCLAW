@@ -194,7 +194,7 @@ def _restore_coverage_ledger():
 #    在此统一重定向，任何会触达 _funnel_summary 的用例都不必各自处理。
 @pytest.fixture(autouse=True)
 def _isolate_funnel_ledger(tmp_path):
-    from vulnclaw.ai.v100 import orchestrator as _orch
+    from vulnclaw.ai.orchestration import orchestrator as _orch
 
     saved = _orch.FUNNEL_LEDGER_PATH
     _orch.FUNNEL_LEDGER_PATH = str(tmp_path / "finding_funnel.jsonl")

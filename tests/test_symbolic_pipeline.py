@@ -68,7 +68,7 @@ async def test_llm_widened_domain_yields_verified_candidate():
 @pytest.mark.asyncio
 async def test_symbolic_line_builds_ir_lazily_and_attaches_to_brief():
     """A1 产线在 brief 无 IR 时惰性触发 A2，并把结果挂回 brief（供后续 A3 复用）。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import _run_symbolic_line
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _run_symbolic_line
 
     class _Stub:
         def __init__(self):
@@ -92,7 +92,7 @@ async def test_symbolic_line_builds_ir_lazily_and_attaches_to_brief():
 @pytest.mark.asyncio
 async def test_symbolic_line_fail_closed_on_broken_brief():
     """brief 畸形 / 构建失败 → 产线返回 0 且不抛（绝不阻断 extras）。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import _run_symbolic_line
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _run_symbolic_line
 
     class _Stub:
         def __init__(self, brief):

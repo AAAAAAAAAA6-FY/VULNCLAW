@@ -50,7 +50,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
-VERIFY_SRC = ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_verify.py"
+VERIFY_SRC = ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_verify.py"
 
 #: 顺序依赖的两端（名字即契约，改名时本守卫必须一起红）
 _DEGRADE_EXIT = "_ai_degrade_exit"

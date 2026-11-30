@@ -14,8 +14,8 @@ import logging
 
 import pytest
 
-from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
-from vulnclaw.ai.v100.phases import phases_taskgen as m
+from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
+from vulnclaw.ai.orchestration.phases import phases_taskgen as m
 
 
 class _StubFilter:
@@ -358,3 +358,76 @@ async def test_crawl_side_params_gate_drops_template_names():
     crawl_tasks = [t for t in _queued_tasks(s) if t.task_data.get("source") == "crawl"]
     params = {t.task_data.get("param") for t in crawl_tasks}
     assert params == {"o2v", "ok_param"}, params
+
+def test_is_framework_state_param_is_exact_and_case_insensitive():
+    """State-token detection must be exact (not substring) and case-insensitive."""
+    assert m._is_framework_state_param("__VIEWSTATE") is True
+    assert m._is_framework_state_param("__eventvalidation") is True
+    assert m._is_framework_state_param("__RequestVerificationToken") is True
+    assert m._is_framework_state_param("eventTarget") is True
+    assert m._is_framework_state_param("") is False
+    assert m._is_framework_state_param("viewstate_hint") is False
+    assert m._is_framework_state_param("id") is False
+
+
+@pytest.mark.asyncio
+async def test_all_params_gate_drops_framework_state_tokens():
+    """Hidden WebForms fields must never reach the generic injection queue."""
+    brief = _brief_with_mining([])
+    brief["url_params"] = ["__VIEWSTATE", "__EVENTVALIDATION", "id", "q"]
+    brief["forms"] = ["__VIEWSTATEGENERATOR"]
+    s, _ = await _run(brief)
+    params = {str(t.task_data.get("param") or "") for t in _queued_tasks(s)}
+    assert not any(p.lower().startswith("__") for p in params), params
+    assert "id" in params, params
+    assert "q" in params, params
+
+
+@pytest.mark.asyncio
+async def test_all_state_token_pool_falls_back_to_defaults():
+    """An all-hidden-field pool must fall back to sane probes, not dispatch none."""
+    brief = _brief_with_mining([])
+    brief["url_params"] = ["__VIEWSTATE", "__EVENTVALIDATION", "__VIEWSTATEGENERATOR"]
+    s, _ = await _run(brief)
+    params = {str(t.task_data.get("param") or "") for t in _queued_tasks(s)}
+    assert not any(p.lower().startswith("__") for p in params), params
+    assert "id" in params, params
+    assert "page" in params, params
+
+
+@pytest.mark.asyncio
+async def test_param_mining_consumer_gate_drops_framework_state_tokens():
+    """Persisted state tokens revived via brief.param_mining must be dropped."""
+    brief = _brief_with_mining([
+        {"url": "http://t/a", "param": "__VIEWSTATE", "signal": "reflected", "base_len": 100},
+        {"url": "http://t/b", "param": "__EVENTVALIDATION", "signal": "reflected", "base_len": 100},
+        {"url": "http://t/c", "param": "good_p", "signal": "reflected", "base_len": 130},
+    ])
+    s, pm = await _run(brief)
+    params = {t.task_data.get("param") for t in pm}
+    assert params == {"good_p"}, params
+
+
+@pytest.mark.asyncio
+async def test_crawl_side_gate_drops_framework_state_tokens():
+    """Endpoint param lists are a fifth revival path and must use the same gate."""
+    brief = _brief_with_mining([])
+    brief["crawled_endpoints"] = [
+        {"url": "http://t/x", "params": ["__VIEWSTATE", "__EVENTTARGET", "ok_param"]},
+    ]
+    s, _ = await _run(brief)
+    crawl_tasks = [t for t in _queued_tasks(s) if t.task_data.get("source") == "crawl"]
+    params = {t.task_data.get("param") for t in crawl_tasks}
+    assert params == {"ok_param"}, params
+
+
+@pytest.mark.asyncio
+async def test_framework_state_gate_is_not_vacuous(monkeypatch):
+    """Disabling the predicate must make __VIEWSTATE reappear in the queue."""
+    monkeypatch.setattr(m, "_is_framework_state_param", lambda _p: False)
+    brief = _brief_with_mining([
+        {"url": "http://t/a", "param": "__VIEWSTATE", "signal": "reflected", "base_len": 100},
+    ])
+    s, pm = await _run(brief)
+    params = {t.task_data.get("param") for t in pm}
+    assert "__VIEWSTATE" in params, params

@@ -30,7 +30,7 @@ _SRC = os.path.join(_ROOT, "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-TASKGEN = os.path.join(_SRC, "vulnclaw", "ai", "v100", "phases", "phases_taskgen.py")
+TASKGEN = os.path.join(_SRC, "vulnclaw", "ai", "orchestration", "phases", "phases_taskgen.py")
 
 
 def _src() -> str:
@@ -44,7 +44,7 @@ def _src() -> str:
 
 def test_adjudicate_never_returns_none():
     """三种「判不了」都必须返回不可报 dict，而不是 None。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import _four_leg_adjudicate
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _four_leg_adjudicate
 
     finding = {
         "url": "http://t/api/order?id=1",
@@ -80,7 +80,7 @@ def test_adjudicate_returns_reportable_true_when_four_legs_complete():
       · ④ 必须是**另一个资源 id**（与②不同）—— 否则它是②的重放，
         判定器的 [consistency] 闸会判它不成立。
     """
-    from vulnclaw.ai.v100.phases.phases_taskgen import _four_leg_observations
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _four_leg_observations
     from vulnclaw.core.idor_four_leg import evaluate_four_legs
 
     finding = {
@@ -161,7 +161,7 @@ def test_no_fabricated_write_legs():
     `_four_leg_observations` 只从 finding 的 `four_leg_write_obs` 取写腿；
     没有该字段时**不给假腿**（⇒ 判定器判四腿不齐 ⇒ 天然 fail-closed）。
     """
-    from vulnclaw.ai.v100.phases.phases_taskgen import _four_leg_observations
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _four_leg_observations
 
     class _IM:
         identity_a = "alpha"

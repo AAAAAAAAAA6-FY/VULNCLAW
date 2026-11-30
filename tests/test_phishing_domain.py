@@ -632,7 +632,7 @@ def test_custom_brands_parameter():
 ENGINE_NAME = "phishing_domain"
 FINDING_PREFIX = "钓鱼域名仿冒"
 _TASKGEN_PATH = (
-    Path(__file__).resolve().parents[1] / "src" / "vulnclaw" / "ai" / "v100"
+    Path(__file__).resolve().parents[1] / "src" / "vulnclaw" / "ai" / "orchestration"
     / "phases" / "phases_taskgen.py"
 )
 
@@ -783,6 +783,10 @@ def test_engine_scan_never_uses_session_or_network(monkeypatch):
             sys, "meta_path",
             [_NetworkImportGuard(FORBIDDEN_NETWORK_IMPORTS)] + list(sys.meta_path),
         )
+        # 2026-11-24 Top5-接线二：live DNS 维度显式关闸 —— 本测试口径是 scan() 零网络不变；
+        # dnspython UDP 走 sendto 不经 connect 闸门，已缓存的 dnstwist 在封网下仍可能真出网，
+        # 故显式关闭（live 维度的降级/富化行为由闸门 8 独立用例覆盖）。
+        monkeypatch.setattr(pde, "_LIVE_DNS_ENABLED", False)
         findings = loop.run_until_complete(
             pde.PhishingDomainEngine().scan(
                 "https://" + HOMOGLYPH_PAYPAL + "/login", _ExplodingSession()
@@ -806,4 +810,146 @@ def test_engine_module_has_no_network_imports():
     assert "vulnclaw.core.phishing_domain" in imported, (
         "引擎必须真的 import 判定模块（否则就是又一个孤岛）"
     )
+
+
+# =============================================================================
+# 闸门 8（2026-11-24 Top5-接线二）：dnstwist live 维度 —— DNS 注册态/MX/NS 富化
+# 口径：schema 不变（不加键、不加发射点）；dnstwist 缺失 / DNS 不可达 / 开关关闭
+# ⇒ 优雅降级回纯静态（evidence 原样）。全部离线：_live_dns_state 一律 monkeypatch。
+# =============================================================================
+
+EXPECTED_ENGINE_FINDING_KEYS = frozenset({
+    "url", "method", "type", "parameter", "severity", "confidence", "evidence",
+    "host", "impersonated_brand", "brand_name", "brand_category", "match_kind",
+    "match_label", "match_domain", "match_distance", "match_confidence",
+    "substitutions", "recommendation",
+})
+
+
+def _fake_live(registered, mx=(), ns=()):
+    return {"registered": registered, "mx": list(mx), "ns": list(ns), "source": "dnstwist"}
+
+
+def test_engine_finding_schema_unchanged_with_live_dimension(monkeypatch):
+    """发现 schema 不变：live 维度只富化 evidence 文本，键集合必须与纯静态一致。"""
+    monkeypatch.setattr(pde, "_live_dns_state", lambda domains: {})
+    findings = _engine_scan("https://" + HOMOGLYPH_PAYPAL + "/login")
+    assert findings, "前置条件失效：同形字域名应有静态命中"
+    for f in findings:
+        assert set(f.keys()) == EXPECTED_ENGINE_FINDING_KEYS, (
+            "live 维度改动了 finding schema: %s"
+            % sorted(set(f.keys()) ^ EXPECTED_ENGINE_FINDING_KEYS)
+        )
+
+
+def test_live_annotation_registered_with_mx_enriches_evidence(monkeypatch):
+    state = {"gogle.com": _fake_live(True, mx=["mx1.evil.example."], ns=["ns1.evil.example."])}
+    monkeypatch.setattr(pde, "_live_dns_state", lambda domains: state)
+    findings = _engine_scan("https://gogle.com/")
+    hit = next(f for f in findings if f["match_kind"] == "typosquat")
+    assert "DNS live（dnstwist）：已注册" in hit["evidence"]
+    assert "MX=mx1.evil.example" in hit["evidence"]
+    assert "U+" in hit["evidence"], "live 富化不得替换掉原有码点证据"
+
+
+def test_live_annotation_unregistered_marks_nxdomain(monkeypatch):
+    state = {"appple.com": _fake_live(False)}
+    monkeypatch.setattr(pde, "_live_dns_state", lambda domains: state)
+    findings = _engine_scan("https://appple.com/")
+    hit = next(f for f in findings if f["match_kind"] == "typosquat")
+    assert "未注册（NXDOMAIN）" in hit["evidence"]
+
+
+def test_live_unknown_state_keeps_evidence_untouched(monkeypatch):
+    """registered=None（解析器不可达等）⇒ evidence 原样，不追加任何 live 文本。"""
+    monkeypatch.setattr(pde, "_live_dns_state", lambda domains: {})
+    plain = _engine_scan("https://appple.com/")
+    monkeypatch.setattr(pde, "_live_dns_state", lambda domains: {"appple.com": {"registered": None}})
+    enriched = _engine_scan("https://appple.com/")
+    assert [f["evidence"] for f in plain] == [f["evidence"] for f in enriched]
+
+
+def test_live_annotation_ignores_unknown_shapes():
+    assert pde._live_annotation(None) == ""
+    assert pde._live_annotation("gogle.com") == ""
+    assert pde._live_annotation({"registered": None}) == ""
+
+
+def test_live_env_switch_disables_dimension(monkeypatch):
+    monkeypatch.setenv("VULNCLAW_PHISHING_DNS_LIVE", "0")
+    assert pde._live_dns_state(["gogle.com"]) == {}
+
+
+def test_probe_degrades_when_dnstwist_missing(monkeypatch):
+    """dnstwist 缺失（sys.modules 占位 None）⇒ 探测返回 {} 且不抛异常。"""
+    monkeypatch.setitem(sys.modules, "dnstwist", None)
+    assert pde._probe_via_dnstwist(["gogle.com"]) == {}
+
+
+def test_probe_degrades_when_scanner_explodes(monkeypatch):
+    import types as _types
+
+    def _boom(_queue):
+        raise RuntimeError("boom")
+
+    monkeypatch.setitem(sys.modules, "dnstwist", _types.SimpleNamespace(Scanner=_boom, REQUEST_TIMEOUT_DNS=2.5))
+    assert pde._probe_via_dnstwist(["gogle.com"]) == {}
+
+
+class _FakeDnstwistScanner:
+    """替身 Scanner：start() 同步消费队列并按场景写入任务 dict（离线，零网络）。"""
+
+    scenario = "servfail"  # servfail / nxdomain / registered
+
+    def __init__(self, queue):
+        self._queue = queue
+
+    def start(self):
+        while True:
+            try:
+                task = self._queue.get_nowait()
+            except Exception:
+                break
+            if _FakeDnstwistScanner.scenario == "servfail":
+                task["dns_ns"] = ["!ServFail"]
+            elif _FakeDnstwistScanner.scenario == "registered":
+                task["dns_a"] = ["93.184.216.34"]
+                task["dns_mx"] = ["mx1.example.com."]
+                task["dns_ns"] = ["ns1.example.com."]
+
+    def join(self, timeout=None):
+        return None
+
+    def stop(self):
+        return None
+
+
+def _fake_dnstwist_module(monkeypatch, scenario):
+    import types as _types
+
+    _FakeDnstwistScanner.scenario = scenario
+    monkeypatch.setitem(sys.modules, "dnstwist", _types.SimpleNamespace(Scanner=_FakeDnstwistScanner, REQUEST_TIMEOUT_DNS=2.5))
+
+
+def test_probe_servfail_maps_to_unknown(monkeypatch):
+    """解析器不可达（!ServFail）≠ 未注册：判定 registered=None（不硬说）。"""
+    _fake_dnstwist_module(monkeypatch, "servfail")
+    out = pde._probe_via_dnstwist(["appple.com"])
+    assert out["appple.com"]["registered"] is None
+
+
+def test_probe_nxdomain_maps_to_unregistered(monkeypatch):
+    _fake_dnstwist_module(monkeypatch, "nxdomain")
+    out = pde._probe_via_dnstwist(["appple.com"])
+    assert out["appple.com"]["registered"] is False
+
+
+def test_probe_registered_maps_ns_mx_fields(monkeypatch):
+    _fake_dnstwist_module(monkeypatch, "registered")
+    out = pde._probe_via_dnstwist(["gogle.com"])
+    st = out["gogle.com"]
+    assert st["registered"] is True
+    assert st["mx"] == ["mx1.example.com"]      # 尾点被剥掉
+    assert st["ns"] == ["ns1.example.com"]
+    assert "93.184.216.34" in st["a"]
 

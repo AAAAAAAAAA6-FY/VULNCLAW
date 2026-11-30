@@ -394,3 +394,18 @@ def test_dsh_prefers_the_node_entry(ledger, monkeypatch):
     monkeypatch.setattr(dd, "_dsh_entry", lambda: "")
     fallback = dd.CoderBackend("dsh").command_line()
     assert fallback.split()[0].lower().endswith("dsh") or "dsh" in fallback
+
+def test_session_backend_hands_the_brief_to_an_inbox(ledger):
+    """The operator session is a real coder: the hand-off must be durable on disk."""
+    backend = dd.build_backend("coder:session")
+    assert isinstance(backend, dd.SessionInboxBackend)
+    assert backend.available()[0] is True
+
+    out = asyncio.run(backend.run("http://t/login", {"task_id": "ddTEST",
+                                                     "brief": {"target": "http://t/login"}}, 5))
+    assert out["status"] == "queued"
+    path = out["inbox"]
+    assert os.path.exists(path), path
+    with open(path, encoding="utf-8") as fh:
+        record = json.loads(fh.read())
+    assert record["task_id"] == "ddTEST" and record["target"] == "http://t/login"

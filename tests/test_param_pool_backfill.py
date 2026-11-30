@@ -12,7 +12,7 @@ import asyncio
 import json
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_recon as m
+from vulnclaw.ai.orchestration.phases import phases_recon as m
 from vulnclaw.core.settings import settings
 
 
@@ -200,7 +200,7 @@ def test_produce_resolves_path_shaped_endpoints(tmp_path, monkeypatch):
     produce 必须拼 target 成完整 URL 再挖（2026-10-30 8791 漏报根因之一）。"""
     import asyncio
     import vulnclaw.modules.recon as rc
-    import vulnclaw.ai.v100.phases.phases_recon as pr
+    import vulnclaw.ai.orchestration.phases.phases_recon as pr
     from vulnclaw.config import settings
     prev_pool, prev_on = rc.param_pool_path, settings.enable_param_mining
     monkeypatch.setattr(rc, "param_pool_path", str(tmp_path / "pool.jsonl"))

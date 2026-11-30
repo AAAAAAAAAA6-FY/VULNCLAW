@@ -22,7 +22,7 @@
 import json
 
 from vulnclaw.ai.dispatcher import ReActAgent
-from vulnclaw.ai.v100.phases import phases_executor as pe
+from vulnclaw.ai.orchestration.phases import phases_executor as pe
 
 
 class _Stub:

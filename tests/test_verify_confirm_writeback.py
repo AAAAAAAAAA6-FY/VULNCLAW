@@ -28,8 +28,8 @@ import asyncio
 import pytest
 
 try:
-    from vulnclaw.ai.v100.orchestrator_stream import StreamVerifyMixin
-    from vulnclaw.ai.v100.phases import phases_verify as pv
+    from vulnclaw.ai.orchestration.orchestrator_stream import StreamVerifyMixin
+    from vulnclaw.ai.orchestration.phases import phases_verify as pv
 except (ImportError, AttributeError) as exc:  # pragma: no cover - 缺依赖时跳过
     pytest.skip(f"verify 写回相关模块无法导入: {exc}", allow_module_level=True)
 

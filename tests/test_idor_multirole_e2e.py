@@ -76,7 +76,7 @@ def test_correct_mode_no_false_positive():
 def test_build_multi_role_sessions_closes_gap():
     """build_multi_role_sessions 装载 ≥2 个独立会话（closure 于 _init_multi_role 的缺口）。"""
     from vulnclaw.core.auth.session_manager import SessionManager
-    from vulnclaw.ai.v100.orchestrator import build_multi_role_sessions
+    from vulnclaw.ai.orchestration.orchestrator import build_multi_role_sessions
     sm = SessionManager()
     n = build_multi_role_sessions(sm, {
         "alice": {"authorization": mod.TOKENS["alice"]},
@@ -94,7 +94,7 @@ def test_build_multi_role_sessions_closes_gap():
 def test_scan_with_roles_runs_and_detects_with_verifier():
     """scan_with_roles 多角色链路：≥2 角色可跑，配验证器可产 finding。"""
     from vulnclaw.core.auth.session_manager import SessionManager
-    from vulnclaw.ai.v100.orchestrator import build_multi_role_sessions
+    from vulnclaw.ai.orchestration.orchestrator import build_multi_role_sessions
     base, server = _ctx(correct=False)
     try:
 
@@ -145,11 +145,11 @@ def test_scan_with_roles_needs_two_roles():
 
 def test_init_multi_role_single_session_semantics_unchanged():
     """验证新增 helper 不改动 _init_multi_role 单会话默认行为（方法仍存在且未改签名）。"""
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
     assert hasattr(V100Orchestrator, "_init_multi_role")
     # 单角色参数只装载 1 个会话
     from vulnclaw.core.auth.session_manager import SessionManager
-    from vulnclaw.ai.v100.orchestrator import build_multi_role_sessions
+    from vulnclaw.ai.orchestration.orchestrator import build_multi_role_sessions
     sm = SessionManager()
     n = build_multi_role_sessions(sm, {"alice": {"authorization": mod.TOKENS["alice"]}})
     assert n == 1
@@ -182,7 +182,7 @@ def test_init_multi_role_loads_role_cookie_files(tmp_path, monkeypatch):
         json.dumps({domain: {"sid": "main-sid"}}), encoding="utf-8")
 
     from vulnclaw.core.auth.session_manager import SessionManager
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
     class _Orch:
         target = f"http://{domain}/"
@@ -210,7 +210,7 @@ def test_init_multi_role_no_role_files_is_noop(tmp_path, monkeypatch):
 
     monkeypatch.setattr(ia, "COOKIE_DIR", tmp_path)
     from vulnclaw.core.auth.session_manager import SessionManager
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
     class _Orch:
         target = "http://idor-empty.local/"
@@ -236,7 +236,7 @@ def test_init_multi_role_tolerates_broken_cookie_file(tmp_path, monkeypatch):
     (tmp_path / f"{domain}@bad.json").write_text("{ not json", encoding="utf-8")
 
     from vulnclaw.core.auth.session_manager import SessionManager
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
     class _Orch:
         target = f"http://{domain}/"
@@ -262,7 +262,7 @@ def test_init_multi_role_calls_role_loader_before_browser_branch():
     import ast as _ast
     import textwrap
 
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
     # inspect.getsource 返回的是**带方法体缩进**的源码，直接 parse 会
     # IndentationError；必须先 dedent。

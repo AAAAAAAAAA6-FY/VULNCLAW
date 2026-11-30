@@ -175,9 +175,17 @@ class TestNoNewBareInterpolation:
     后来人照着邻近代码写就会再次引入。
     """
     def test_generate_markdown_report_has_no_bare_field_interpolation(self):
-        import inspect
+        # 读**文件**而不是 inspect.getsource：全量套件里本用例曾顺序相关失败
+        # （隔离跑即绿）—— 有别的用例泄漏地替换了模块属性。守卫要看磁盘实现。
+        import pathlib
         from vulnclaw.core import report_generator as rg
-        src = inspect.getsource(rg.generate_markdown_report)
+        path = pathlib.Path(rg.__file__)
+        full_src = path.read_text(encoding="utf-8")
+        file_tree = ast.parse(full_src, filename=str(path))
+        target = next((n for n in file_tree.body
+                       if isinstance(n, ast.FunctionDef) and n.name == "generate_markdown_report"), None)
+        assert target is not None, "report_generator 里找不到 generate_markdown_report"
+        src = ast.get_source_segment(full_src, target) or ""
         tree = ast.parse(src)
         bad = []
         for node in ast.walk(tree):

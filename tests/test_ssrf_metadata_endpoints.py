@@ -52,8 +52,8 @@ _CLASSIFIED_SITES = {
     "core/report_generator.py": ("text", "修复建议展示文案"),
     "core/vulnspec/builtin.py": ("text", "声明式漏洞描述与修复建议文本"),
     "core/data/payload_pool.yaml": ("data", "payload 数据文件"),
-    "ai/v100/evidence_pack.py": ("text", "证据截取命中关键词"),
-    "ai/v100/phases/phases_report.py": ("text", "报告修复建议文案"),
+    "ai/orchestration/evidence_pack.py": ("text", "证据截取命中关键词"),
+    "ai/orchestration/phases/phases_report.py": ("text", "报告修复建议文案"),
 }
 
 # 权威清单之外的元数据主机：Oracle Cloud / AWS IMDS IPv6。

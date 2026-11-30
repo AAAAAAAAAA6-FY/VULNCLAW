@@ -988,7 +988,7 @@ def test_leg_labels_are_stable():
 # ============================================================
 
 TASKGEN_PATH = os.path.join(
-    PROJECT_ROOT, "src", "vulnclaw", "ai", "v100", "phases", "phases_taskgen.py")
+    PROJECT_ROOT, "src", "vulnclaw", "ai", "orchestration", "phases", "phases_taskgen.py")
 
 
 def _read_taskgen() -> str:

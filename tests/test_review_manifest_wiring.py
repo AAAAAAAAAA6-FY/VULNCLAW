@@ -26,21 +26,21 @@ def _iso(monkeypatch, tmp_path):
 
 class TestReviewManifestWiring:
     def test_built_from_context(self, tmp_path, monkeypatch):
-        from vulnclaw.ai.v100.phases import phases_report as pr
+        from vulnclaw.ai.orchestration.phases import phases_report as pr
         _iso(monkeypatch, tmp_path)
         m = pr._build_review_manifest_safe(_Orch(CLUES))
         assert m["total_clues"] == 2
         assert {c["type"] for c in m["clues"]} == {"sqli", "xss"}
 
     def test_empty_context(self, tmp_path, monkeypatch):
-        from vulnclaw.ai.v100.phases import phases_report as pr
+        from vulnclaw.ai.orchestration.phases import phases_report as pr
         _iso(monkeypatch, tmp_path)
         m = pr._build_review_manifest_safe(_Orch([]))
         assert m["total_clues"] == 0 and m["clues"] == []
 
     def test_fail_safe_no_context(self):
         """无 context 降级为空，**不得抛**（它在报告 dict 字面量里被调用）。"""
-        from vulnclaw.ai.v100.phases import phases_report as pr
+        from vulnclaw.ai.orchestration.phases import phases_report as pr
 
         class _NoCtx:
             target = "https://e.com"
@@ -48,7 +48,7 @@ class TestReviewManifestWiring:
 
     def test_fail_safe_exporter_raises(self, tmp_path, monkeypatch):
         """导出器抛异常必须被吞掉（收尾路径绝不能中断出报告）。"""
-        from vulnclaw.ai.v100.phases import phases_report as pr
+        from vulnclaw.ai.orchestration.phases import phases_report as pr
         import vulnclaw.core.review_exporter as rex
         _iso(monkeypatch, tmp_path)
 
@@ -60,7 +60,7 @@ class TestReviewManifestWiring:
 
     def test_files_land_in_dedicated_subdir(self, tmp_path, monkeypatch):
         """落盘进专用子目录，不混进报告根目录（会被"按 mtime 取最新报告"扫到）。"""
-        from vulnclaw.ai.v100.phases import phases_report as pr
+        from vulnclaw.ai.orchestration.phases import phases_report as pr
         _iso(monkeypatch, tmp_path)
         pr._build_review_manifest_safe(_Orch(CLUES))
         reports = tmp_path / "reports"

@@ -201,7 +201,7 @@ def test_both_get_model_stats_expose_token_totals():
 
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     targets = [
-        os.path.join(root, "src", "vulnclaw", "ai", "v100", "orchestrator.py"),
+        os.path.join(root, "src", "vulnclaw", "ai", "orchestration", "orchestrator.py"),
     ]
     missing = []
     for path in targets:

@@ -16,7 +16,7 @@
 """
 import pytest
 
-from vulnclaw.ai.v100.phases.phases_taskgen import (
+from vulnclaw.ai.orchestration.phases.phases_taskgen import (
     _COVERAGE_FALLBACK_PRIORITY,
     _GT_DIRECT_GLOBAL_ENGINES,
     _GLOBAL_ENGINE_PRIORITY_DIRECT_GT,
@@ -132,7 +132,7 @@ def test_queue_lt_reversal_still_matches_contract():
     """
     import time
 
-    from vulnclaw.ai.v100.smart_queue import PrioritizedTask
+    from vulnclaw.ai.orchestration.smart_queue import PrioritizedTask
 
     _now = time.time()
     hi = PrioritizedTask(

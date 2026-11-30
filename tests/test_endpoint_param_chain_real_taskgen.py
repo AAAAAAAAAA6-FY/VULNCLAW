@@ -9,8 +9,8 @@ fast 扫描实测态：url_params/forms 全空），断言：
 from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_taskgen as m
-from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+from vulnclaw.ai.orchestration.phases import phases_taskgen as m
+from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
 
 class _StubFilter:

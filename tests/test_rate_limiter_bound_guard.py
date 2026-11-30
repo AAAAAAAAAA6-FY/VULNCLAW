@@ -8,7 +8,7 @@
 
 **查完源码，结论是这 14 处不需要加 `timeout=`** —— 给它们包 `asyncio.wait_for`
 反而会掩盖"限流器本来就该等"的语义，把正常的节流写成偶发失败。理由是
-`src/vulnclaw/ai/v100/rate_limiter.py:113` 早就封了顶：
+`src/vulnclaw/ai/orchestration/rate_limiter.py:113` 早就封了顶：
 
     slept = min(wait, self._max_wait_time)
     if slept > 0:
@@ -39,7 +39,7 @@ docstring 里有（`:73` 就写着"受 _max_wait_time 封顶"）、把 sleep 参
 
 ## 边界
 
-- 只管 `src/vulnclaw/ai/v100/rate_limiter.py` 的 `acquire`。别处调用 `acquire()` 的
+- 只管 `src/vulnclaw/ai/orchestration/rate_limiter.py` 的 `acquire`。别处调用 `acquire()` 的
   代码不需要各自加超时——上界在限流器内部，重复设防只会制造假失败。
 - 不管 `set_qps` / `record_failure` 等其它方法：它们不 sleep。
 - 上限的**取值合理性**（60s 是不是太宽）不在守卫范围。守卫只管"有且为正"。
@@ -55,11 +55,11 @@ from pathlib import Path
 
 import pytest
 
-from vulnclaw.ai.v100.rate_limiter import AdaptiveRateLimiter
+from vulnclaw.ai.orchestration.rate_limiter import AdaptiveRateLimiter
 from vulnclaw.config.settings import settings
 
 ROOT = Path(__file__).resolve().parents[1]
-LIMITER_SRC = ROOT / "src/vulnclaw/ai/v100/rate_limiter.py"
+LIMITER_SRC = ROOT / "src/vulnclaw/ai/orchestration/rate_limiter.py"
 
 # 实测单次封顶等待 + 调度抖动的余量
 _EPS = 1e-6
@@ -68,7 +68,7 @@ _EPS = 1e-6
 def _read_source(path: Path) -> str:
     """按字节读并归一化换行。
 
-    本仓 `src/vulnclaw/ai/v100/rate_limiter.py` 与 `scripts/predicate_mutation.py`
+    本仓 `src/vulnclaw/ai/orchestration/rate_limiter.py` 与 `scripts/predicate_mutation.py`
     都是全文 CRLF。之前写负向对照时用 `\\n` 拼锚点，在 CRLF 文件上永远匹配不上，
     脚本却只打一行日志就 `continue` —— 看起来跑过、实际什么都没验证。
     """
@@ -183,7 +183,7 @@ class TestAcquireWaitIsBounded:
         tree = ast.parse(_read_source(LIMITER_SRC))
         fn = _find_acquire(tree)
         assert fn is not None, (
-            "`src/vulnclaw/ai/v100/rate_limiter.py` 里找不到 `async def acquire`。"
+            "`src/vulnclaw/ai/orchestration/rate_limiter.py` 里找不到 `async def acquire`。"
             " 要么它被改名/搬走了，要么守卫的观察对象没了 —— 两种情况都必须先修守卫，"
             " 不能当成「没有风险」。"
         )

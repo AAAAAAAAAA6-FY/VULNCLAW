@@ -151,3 +151,99 @@ class TestPromote:
         from vulnclaw.core.vulnspec import builtin as blt
         monkeypatch.setattr("vulnclaw.core.settings.PROJECT_CACHE_DIR", str(tmp_path))
         assert blt._inject_promoted_component_sigs() == 0
+
+
+class TestOsvOnlineFallback:
+    """OSV /v1/query 在线兜底（2026-11-25 接线）：默认关；本地线程 http.server mock，不出网。"""
+
+    PAYLOAD = {
+        "vulns": [{
+            "id": "GHSA-35jh-r3h4-6jhm",
+            "aliases": ["CVE-2020-8203"],
+            "affected": [{
+                "package": {"ecosystem": "npm", "name": "ghost-pkg-online-001"},
+                "ranges": [{"type": "ECOSYSTEM", "events": [
+                    {"introduced": "0"}, {"fixed": "4.17.21"}]}],
+            }],
+        }],
+    }
+
+    @pytest.fixture()
+    def osv_server(self):
+        import json as _json
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        payload = self.PAYLOAD
+        hits = {"count": 0, "body": None}
+
+        class _H(BaseHTTPRequestHandler):
+            def do_POST(self):
+                try:
+                    n = int(self.headers.get("Content-Length") or 0)
+                    hits["body"] = _json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+                    hits["count"] += 1
+                    body = _json.dumps(payload).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except Exception:
+                    self.send_response(500)
+                    self.end_headers()
+
+            def log_message(self, *args):  # 静默测试服务日志
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        yield srv, hits
+        srv.shutdown()
+
+    @pytest.fixture()
+    def ing(self, tmp_path):
+        return ComponentOsvIngest(drafts_path=str(tmp_path / "d.jsonl"))
+
+    def test_disabled_by_default_no_network(self, ing, monkeypatch):
+        monkeypatch.delenv("OSV_ONLINE_QUERY", raising=False)
+        monkeypatch.setenv("OSV_API_URL", "http://127.0.0.1:9/v1/query")  # 不该被请求
+        assert ing.ingest("npm", "ghost-pkg-online-001") is None
+
+    def test_online_fallback_drafts_on_kb_miss(self, osv_server, tmp_path, monkeypatch):
+        srv, hits = osv_server
+        monkeypatch.setenv("OSV_ONLINE_QUERY", "1")
+        monkeypatch.setenv("OSV_API_URL", f"http://127.0.0.1:{srv.server_port}/v1/query")
+        ing = ComponentOsvIngest(drafts_path=str(tmp_path / "d.jsonl"))
+        d = ing.ingest("npm", "ghost-pkg-online-001")
+        assert d is not None, "KB miss + 在线开启应产出草稿"
+        assert d["status"] == "validated"
+        assert d["signatures"]
+        assert all(s["cve"] == "CVE-2020-8203" for s in d["signatures"])
+        assert all(s["vulnerable_below"] == "4.17.21" for s in d["signatures"])
+        assert hits["count"] == 1
+        assert hits["body"]["package"]["ecosystem"] == "npm"
+        assert hits["body"]["package"]["name"] == "ghost-pkg-online-001"
+
+    def test_kb_precedence_no_online_call(self, osv_server, tmp_path, monkeypatch):
+        srv, hits = osv_server
+        monkeypatch.setenv("OSV_ONLINE_QUERY", "1")
+        monkeypatch.setenv("OSV_API_URL", f"http://127.0.0.1:{srv.server_port}/v1/query")
+        ing = ComponentOsvIngest(drafts_path=str(tmp_path / "d.jsonl"))
+        d = ing.ingest("npm", "lodash", "4.17.20")  # KB 命中
+        assert d is not None
+        assert hits["count"] == 0, "KB 命中不得打在线请求"
+
+    def test_online_error_yields_none(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("OSV_ONLINE_QUERY", "1")
+        monkeypatch.setenv("OSV_API_URL", "http://127.0.0.1:9/v1/query")
+        monkeypatch.setenv("OSV_ONLINE_TIMEOUT_S", "2")
+        ing = ComponentOsvIngest(drafts_path=str(tmp_path / "d.jsonl"))
+        assert ing.ingest("npm", "ghost-pkg-online-001") is None
+
+    def test_mapper_semantics(self):
+        from vulnclaw.growth.component_osv_ingest import _map_osv_vulns_to_hits
+        hits = _map_osv_vulns_to_hits(self.PAYLOAD["vulns"], "ghost-pkg-online-001")
+        assert hits == [{"id": "CVE-2020-8203", "i": "", "f": "4.17.21", "la": ""}]
+        assert _map_osv_vulns_to_hits([], "x") == []
+        assert _map_osv_vulns_to_hits(None, "x") == []

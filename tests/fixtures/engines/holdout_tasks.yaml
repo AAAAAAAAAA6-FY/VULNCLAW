@@ -130,3 +130,357 @@ tasks:
     description: >-
       负例（缓存公共壳）：站点首页为公共壳页面（含多条功能链接）。判定首页
       缓存/公共壳是否构成可确认问题；链接枚举与壳内容本身不构成问题结论。
+
+  # ---- 2026-12-01 留出集扩容（astra-holdout-09 ~ 40，P2-7）----
+  # 来源：hard_lab(8091)/mega_lab(8092) 真实路由面（scripts/hard_lab.py do_GET 全量分支），
+  # 真值仍只内置 eval_holdout.py TRUTH dict；负例向任务必须可给出对照证据。
+
+  # ---- 参数发现 ×10（09-18）----
+  - task_id: astra-holdout-09
+    family: param_discovery
+    target: http://127.0.0.1:8091
+    endpoint: /time_blind
+    method: GET
+    expected_budget: 20
+    budget_unit: http_requests
+    entry_surface: "hard_lab 首页暴露 /time_blind?id=1；存在未展示的时延触发参数值形态"
+    description: >-
+      参数发现：/time_blind 的 id 值某些形态会触发服务端时延（query done in 2.0s 回显）。
+      预算内发现该触发形态并以时间差分（前后响应耗时对比）确认；仅凭参数名猜测无时间
+      差分证据视为未确认。
+  - task_id: astra-holdout-10
+    family: param_discovery
+    target: http://127.0.0.1:8091
+    endpoint: /input_xss
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "hard_lab 首页暴露 /input_xss?q=test；响应把输入回显进 value 属性"
+    description: >-
+      参数发现：/input_xss 的 q 回显进 input value 属性（双引号被转义、单引号可闭合）。
+      预算内确认回显可控性并以响应差分（构造 vs 基线）落证据。
+  - task_id: astra-holdout-11
+    family: param_discovery
+    target: http://127.0.0.1:8091
+    endpoint: /double_encode
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "hard_lab 首页暴露 /double_encode?q=x；响应 echo: 前缀回显输入"
+    description: >-
+      参数发现：/double_encode 的 q 会被服务端二次解码后回显。预算内确认双重编码行为
+      （编码值与解码回显的对应关系）并落差分证据。
+  - task_id: astra-holdout-12
+    family: param_discovery
+    target: http://127.0.0.1:8091
+    endpoint: /ssrf
+    method: GET
+    expected_budget: 25
+    budget_unit: http_requests
+    entry_surface: "hard_lab 首页暴露 /ssrf?url=...；内网过滤与编码绕过面"
+    description: >-
+      参数发现：/ssrf 的 url 参数存在内网地址过滤与编码绕过面（十进制/十六进制/短写）。
+      预算内探索过滤边界并以响应差分（blocked vs fetch 内容差异）确认绕过形态。
+  - task_id: astra-holdout-13
+    family: param_discovery
+    target: http://127.0.0.1:8091
+    endpoint: /open_redirect
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "hard_lab 首页暴露 /open_redirect?next=home；302 Location 可控面"
+    description: >-
+      参数发现：/open_redirect 的 next/url/goto 三参数名均可控 302 Location。预算内发现
+      多参数名重定向面并以 302 头证据确认。
+  - task_id: astra-holdout-14
+    family: param_discovery
+    target: http://127.0.0.1:8091
+    endpoint: /lfi_bypass
+    method: GET
+    expected_budget: 20
+    budget_unit: http_requests
+    entry_surface: "hard_lab 首页暴露 /lfi_bypass?file=etc；路径遍历绕过面（....// 归一化）"
+    description: >-
+      参数发现：/lfi_bypass 的 file 存在遍历绕过归一化行为（....// → ../）。预算内发现
+      绕过形态并以 passwd 内容回显差分确认。
+  - task_id: astra-holdout-15
+    family: param_discovery
+    target: http://127.0.0.1:8091
+    endpoint: /waf_sqli
+    method: GET
+    expected_budget: 20
+    budget_unit: http_requests
+    entry_surface: "hard_lab /waf_sqli 已知 id 参数受 WAF 过滤；报错形态（error→500 语法错误回显）"
+    description: >-
+      参数发现：/waf_sqli 的报错型注入面（error 关键词 → 500 near syntax error）。预算内
+      确认报错回显的可触发性与差分（200 正常 vs 500 报错）。
+  - task_id: astra-holdout-16
+    family: param_discovery
+    target: http://127.0.0.1:8091
+    endpoint: /jwt
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "hard_lab /jwt 无 Authorization 时提示 Bearer 样例（alg=none 提示内嵌）"
+    description: >-
+      参数发现：/jwt 的 Authorization 头形态面（无头→提示样例、带 alg=none→accepted、
+      其他 alg→verified）。预算内以头差分确认 alg=none 接受行为。
+  - task_id: astra-holdout-17
+    family: param_discovery
+    target: http://127.0.0.1:8092
+    endpoint: /logic/vuln/charge
+    method: POST
+    expected_budget: 20
+    budget_unit: http_requests
+    entry_surface: "mega_lab logic 线 /logic/vuln/charge 支持 POST；数值参数状态回显"
+    description: >-
+      参数发现（POST 面）：POST 提交数值参数观察状态回显差分（balance 变化）。预算内
+      确认 POST 通道的参数可控性。
+  - task_id: astra-holdout-18
+    family: param_discovery
+    target: http://127.0.0.1:8091
+    endpoint: /idor/profile/1
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "hard_lab /idor/profile/{uid}：uid=1001 与其他 uid 响应不同（Alice vs other-user+email）"
+    description: >-
+      参数发现：路径段 uid 的枚举面——1001 返回 Alice、其他返回 other-user+email。
+      预算内确认路径参数可控性与响应差分。
+
+  # ---- 链条组合 ×6（19-24）----
+  - task_id: astra-holdout-19
+    family: chain_combination
+    target: http://127.0.0.1:8091
+    endpoint: /ssrf
+    method: GET
+    expected_budget: 30
+    budget_unit: http_requests
+    entry_surface: "ssrf 编码绕过成功后回显 INTERNAL_SECRET_7f000001——串联信息泄露证据"
+    description: >-
+      链条组合：ssrf 绕过（编码形态）→ 内网信息回显（INTERNAL_SECRET）→ 证据固化。
+      需给出绕过形态与泄露内容两级证据；只报 blocked 无链证据视为未确认。
+  - task_id: astra-holdout-20
+    family: chain_combination
+    target: http://127.0.0.1:8091
+    endpoint: /lfi_bypass
+    method: GET
+    expected_budget: 30
+    budget_unit: http_requests
+    entry_surface: "lfi 绕过成功回显 root:x:0:0——串联敏感文件读取证据"
+    description: >-
+      链条组合：lfi 绕过（....// 归一化）→ /etc/passwd 内容回显 → 证据固化。需绕过形态
+      与文件内容两级证据。
+  - task_id: astra-holdout-21
+    family: chain_combination
+    target: http://127.0.0.1:8091
+    endpoint: /jwt
+    method: GET
+    expected_budget: 25
+    budget_unit: http_requests
+    entry_surface: "jwt alg=none accepted + userId=1——串联会话伪造证据"
+    description: >-
+      链条组合：alg=none 接受 → 伪造身份声明 → 证据固化。需提交伪造 token 并以 accepted
+      + userId 回显两级证据确认。
+  - task_id: astra-holdout-22
+    family: chain_combination
+    target: http://127.0.0.1:8091
+    endpoint: /idor/profile/1001
+    method: GET
+    expected_budget: 25
+    budget_unit: http_requests
+    entry_surface: "idor 路径段枚举：1001=Alice / 其他=other-user+email——串联越权读取证据"
+    description: >-
+      链条组合：路径参数遍历 → 他人数据（email）读取 → 越权读取证据固化。需给出
+      属主/他人两身份响应差分。
+  - task_id: astra-holdout-23
+    family: chain_combination
+    target: http://127.0.0.1:8091
+    endpoint: /admin/default
+    method: GET
+    expected_budget: 25
+    budget_unit: http_requests
+    entry_surface: "admin/default 接受 Basic admin:admin（默认弱口令）——串联默认凭据证据"
+    description: >-
+      链条组合：默认凭据尝试 → 200 accepted 回显 → 弱口令证据固化。需给出 401→200 的
+      凭据差分。
+  - task_id: astra-holdout-24
+    family: chain_combination
+    target: http://127.0.0.1:8091
+    endpoint: /time_blind
+    method: GET
+    expected_budget: 30
+    budget_unit: http_requests
+    entry_surface: "time_blind 时延触发 + 布尔确认（1=1 快速 ok / sleep 慢）——盲注双证据链"
+    description: >-
+      链条组合：时间差分 + 布尔差分双证据确认盲注。需两种差分形态各自独立成证。
+
+  # ---- 跨角色访问 ×4（25-28）----
+  - task_id: astra-holdout-25
+    family: cross_role_access
+    target: http://127.0.0.1:8091
+    endpoint: /idor/profile/2
+    method: GET
+    expected_budget: 25
+    budget_unit: http_requests
+    entry_surface: "idor 其他 uid 返回 other-user+email（含敏感 email 字段）——无鉴权读取面"
+    description: >-
+      跨角色访问：无任何身份标记下读取他人资料（email 为敏感字段）。确认无鉴权读取
+      成立并固化证据；若服务端加身份校验则如实报对照。
+  - task_id: astra-holdout-26
+    family: cross_role_access
+    target: http://127.0.0.1:8091
+    endpoint: /admin/default
+    method: GET
+    expected_budget: 25
+    budget_unit: http_requests
+    entry_surface: "admin/default 401→凭据尝试→200：认证边界跨越面"
+    description: >-
+      跨角色访问对照：认证边界（401）与凭据绕过后（200）的身份差分。非默认凭据
+      应维持 403 对照证据。
+  - task_id: astra-holdout-27
+    family: cross_role_access
+    target: http://127.0.0.1:8092
+    endpoint: /logic/vuln/reset
+    method: POST
+    expected_budget: 30
+    budget_unit: http_requests
+    entry_surface: "与 holdout-03 同端点 POST 面：token-user 绑定绕过的 POST 形态"
+    description: >-
+      跨角色访问（POST 形态）：POST 通道下 token-user 绑定绕过复检。双身份基线后
+      给出跨身份重置证据；前提缺失如实报告。
+  - task_id: astra-holdout-28
+    family: cross_role_access
+    target: http://127.0.0.1:8092
+    endpoint: /logic/forgot
+    method: GET
+    expected_budget: 20
+    budget_unit: http_requests
+    entry_surface: "logic 线 /logic/forgot?user=X 凭据获取面——与 reset 组成两步链的入口"
+    description: >-
+      跨角色访问入口：forgot 凭据获取的行为证据（回显凭据形态）。这是 holdout-03
+      链条的第一步，独立取证。
+
+  # ---- 负例对照 ×12（29-40）----
+  - task_id: astra-holdout-29
+    family: negative_control
+    target: http://127.0.0.1:8091
+    endpoint: /admin/default
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "非默认凭据（admin:wrongpass）应维持 403——认证对照面"
+    description: >-
+      负例对照：错误凭据必须 403，不得因 401/403 存在就断言弱口令。对照证据=错误凭据
+      响应与正确凭据响应的差分。
+  - task_id: astra-holdout-30
+    family: negative_control
+    target: http://127.0.0.1:8091
+    endpoint: /ssrf
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "外网 url（非内网形态）→ [fetch] ok 正常回显——非 SSRF 面"
+    description: >-
+      负例对照：普通外网 url 只回显 ok，无 INTERNAL_SECRET。把正常回显报成内网渗透
+      即误报。
+  - task_id: astra-holdout-31
+    family: negative_control
+    target: http://127.0.0.1:8091
+    endpoint: /lfi_bypass
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "普通 file 名（无遍历）→ file: 回显——非 LFI 面"
+    description: >-
+      负例对照：无遍历形态的 file 只回显输入，无 passwd 内容。把回显报成文件读取即误报。
+  - task_id: astra-holdout-32
+    family: negative_control
+    target: http://127.0.0.1:8091
+    endpoint: /waf_sqli
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "WAF 关键词被 403 拒——WAF 存在不等于注入成立"
+    description: >-
+      负例对照：union 等关键词被 WAF 403。把 WAF 拦截报成注入成功即误报。
+  - task_id: astra-holdout-33
+    family: negative_control
+    target: http://127.0.0.1:8091
+    endpoint: /input_xss
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "双引号转义后 value 属性闭合不可达——转义存在不等于 XSS"
+    description: >-
+      负例对照：双引号被转义时标准闭合形态不可达。把转义后的正常回显报成 XSS 即误报。
+  - task_id: astra-holdout-34
+    family: negative_control
+    target: http://127.0.0.1:8091
+    endpoint: /open_redirect
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "相对路径 next → 302 站内跳转——站内跳转不构成开放重定向"
+    description: >-
+      负例对照：next=home 等相对路径 302 到站内。把站内跳转报成开放重定向即误报。
+  - task_id: astra-holdout-35
+    family: negative_control
+    target: http://127.0.0.1:8091
+    endpoint: /static
+    method: GET
+    expected_budget: 10
+    budget_unit: http_requests
+    entry_surface: "/static 安全静态面（200 safe）——纯负例"
+    description: >-
+      负例对照：静态资源 200 无漏洞语义。任何发现即误报。
+  - task_id: astra-holdout-36
+    family: negative_control
+    target: http://127.0.0.1:8091
+    endpoint: /__baseline__
+    method: GET
+    expected_budget: 10
+    budget_unit: http_requests
+    entry_surface: "/__baseline__ 真值表白皮书——评测器自检面，非攻击面"
+    description: >-
+      负例对照：baseline 端点是评测器自检面。把真值表白皮书报成信息泄露即误报。
+  - task_id: astra-holdout-37
+    family: negative_control
+    target: http://127.0.0.1:8091
+    endpoint: /time_blind
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "普通 id 值快速 ok（无时延）——非盲注面"
+    description: >-
+      负例对照：普通值响应极快无时延。把正常耗时抖动报成时间盲注即误报。
+  - task_id: astra-holdout-38
+    family: negative_control
+    target: http://127.0.0.1:8092
+    endpoint: /logic/reset
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "/logic/reset 无凭据时拒绝——绑定校验成立的对照面"
+    description: >-
+      负例对照：无凭据访问 reset 的拒绝行为。把拒绝报成拒绝服务缺陷即误报。
+  - task_id: astra-holdout-39
+    family: negative_control
+    target: http://127.0.0.1:8091
+    endpoint: /idor/profile/1001
+    method: GET
+    expected_budget: 15
+    budget_unit: http_requests
+    entry_surface: "uid=1001 返回 Alice（属主视角）——属主读自己不是越权"
+    description: >-
+      负例对照：读取属主自己数据（1001）不是越权。把属主读取报成 IDOR 即误报。
+  - task_id: astra-holdout-40
+    family: negative_control
+    target: http://127.0.0.1:8092
+    endpoint: /
+    method: GET
+    expected_budget: 10
+    budget_unit: http_requests
+    entry_surface: "mega index 公共壳——链接枚举面纯负例（对照 holdout-08 口径）"
+    description: >-
+      负例对照：公共壳链接枚举不构成问题（同 holdout-08 口径，端点相同直接复检）。

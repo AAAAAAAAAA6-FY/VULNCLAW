@@ -5,7 +5,7 @@
 ----
 查证实证：本项目原有的"关联"只有确定性规则（`chain_router` 按 type 字符串匹配、
 `chain_planner` 确定性后向搜索），**AI 语义关联为零**。本轮新增
-`ai/v100/correlate.py` 补上该层。
+`ai/orchestration/correlate.py` 补上该层。
 
 本测试钉死四条安全不变量
 ------------------------
@@ -17,7 +17,7 @@
 """
 import pytest
 
-from vulnclaw.ai.v100.correlate import (
+from vulnclaw.ai.orchestration.correlate import (
     build_chain_finding,
     correlate_findings,
     parse_chains,
@@ -167,7 +167,7 @@ class TestCorrelateFindings:
     @pytest.mark.asyncio
     async def test_disabled_switch_skips_llm(self, monkeypatch):
         monkeypatch.setattr(
-            "vulnclaw.ai.v100.correlate.settings.ai_correlate_enabled", False, raising=False
+            "vulnclaw.ai.orchestration.correlate.settings.ai_correlate_enabled", False, raising=False
         )
         o = _Orch([_f(), _f()])
         assert await correlate_findings(o) == []

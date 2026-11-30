@@ -20,7 +20,7 @@ ASTRA 第③阶段 [astra③-1] 参数权限上下文数据层 —— 单测。
 
 import pytest
 
-from vulnclaw.ai.v100.param_context import (
+from vulnclaw.ai.orchestration.param_context import (
     ERROR_PAGE_PATTERNS,
     PUBLIC_RESOURCE_PATTERNS,
     SHARED_CACHE_MARKERS,

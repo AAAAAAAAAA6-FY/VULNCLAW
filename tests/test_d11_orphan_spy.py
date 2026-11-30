@@ -21,10 +21,10 @@ subprocess 的管道读取协程（``subprocess.py:181``）、aiohttp 内部任�
 """
 from types import SimpleNamespace
 
-from vulnclaw.ai.v100.phases.phases_executor import _orphan_leak_locations
+from vulnclaw.ai.orchestration.phases.phases_executor import _orphan_leak_locations
 
 
-def _mk_task(loc="C:\\proj\\src\\vulnclaw\\ai\\v100\\phases\\phases_executor.py",
+def _mk_task(loc="C:\\proj\\src\\vulnclaw\\ai\\orchestration\\phases\\phases_executor.py",
              lineno=799, done=False):
     """构造最小假 Task：只需 ``done()`` 与 ``get_coro().cr_frame``。"""
     frame = SimpleNamespace(

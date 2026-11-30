@@ -30,7 +30,7 @@ from vulnclaw.engines import ENGINE_REGISTRY  # noqa: E402
 from vulnclaw.engines.base import BaseEngine  # noqa: E402
 
 _TASKGEN_PATH = (
-    _ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_taskgen.py"
+    _ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_taskgen.py"
 )
 
 

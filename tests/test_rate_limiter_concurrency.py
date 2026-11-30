@@ -16,7 +16,7 @@
 import asyncio
 import time
 
-from vulnclaw.ai.v100.rate_limiter import AdaptiveRateLimiter
+from vulnclaw.ai.orchestration.rate_limiter import AdaptiveRateLimiter
 
 
 def run(coro):

@@ -1,5 +1,9 @@
 """`mobile_static` 引擎守卫。
 
+2026-11-19 范围补充：引擎现在**同时吃 IPA**（iOS Info.plist：ATS/UIFileSharing/debug），
+不再只是「Android APK」。本文件的历史用例仍以 APK 为主（它们守的是解析与去重口径），
+iOS 侧的新判据由 `tests/test_mobile_static_depth.py` 覆盖。
+
 ## 为什么这个文件被重写
 
 Codex 交回的初版守卫 **4/4 全绿**，而引擎的核心能力在**真 APK 上 100% 死掉**：
@@ -159,7 +163,7 @@ def test_base_engine_default_is_target_driven():
 
 
 def test_mobile_static_is_not_in_a_real_coverage_pool():
-    from vulnclaw.ai.v100.phases.phases_taskgen import _coverage_fallback_pool
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _coverage_fallback_pool
     from vulnclaw.engines import ENGINE_REGISTRY
 
     assert "mobile_static" in ENGINE_REGISTRY, "前置条件失效：mobile_static 未注册"

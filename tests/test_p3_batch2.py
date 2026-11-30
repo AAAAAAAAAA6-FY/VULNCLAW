@@ -231,7 +231,7 @@ class TestDecisionLayers:
     """P3-8 三层决策：战略/战术层（确定性启发式路径）。"""
 
     def test_strategic_from_tech(self):
-        from vulnclaw.ai.v100.decision_layers import strategic_plan
+        from vulnclaw.ai.orchestration.decision_layers import strategic_plan
         plan = strategic_plan({"tech_stack": ["PHP/7.4", "nginx"]})
         assert plan["source"] == "heuristic"
         paths = [t["path"] for t in plan["targets"]]
@@ -239,18 +239,18 @@ class TestDecisionLayers:
         assert any("php" in t["reason"] or "nginx" in t["reason"] for t in plan["targets"])
 
     def test_strategic_generic_fallback(self):
-        from vulnclaw.ai.v100.decision_layers import strategic_plan
+        from vulnclaw.ai.orchestration.decision_layers import strategic_plan
         assert strategic_plan({})["targets"]  # 空输入也有通用兜底
 
     def test_tactical_by_path_semantics(self):
-        from vulnclaw.ai.v100.decision_layers import tactical_plan
+        from vulnclaw.ai.orchestration.decision_layers import tactical_plan
         t = tactical_plan("http://x/upload?file=1")
         assert "upload" in t["engines"] and "lfi" in t["engines"]
         t2 = tactical_plan("http://x/api/user?id=1")
         assert "idor" in t2["engines"] or "api_version" in t2["engines"]
 
     def test_inject_strategic_fields_only_adds_new_key(self):
-        from vulnclaw.ai.v100.decision_layers import inject_strategic_fields
+        from vulnclaw.ai.orchestration.decision_layers import inject_strategic_fields
 
         class _T:
             def __init__(self, url):
@@ -263,7 +263,7 @@ class TestDecisionLayers:
         assert "strategic_priority" not in tasks[1].task_data
 
     def test_three_layer_off_by_default(self):
-        from vulnclaw.ai.v100.decision_layers import three_layer_enabled
+        from vulnclaw.ai.orchestration.decision_layers import three_layer_enabled
         assert three_layer_enabled() is False  # settings 未声明 → 默认关
 
 

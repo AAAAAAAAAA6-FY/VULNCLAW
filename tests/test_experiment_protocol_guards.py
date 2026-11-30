@@ -16,7 +16,7 @@ docs/design/ASTRA_NEXT_PHASE_ROADMAP.md 第②节验收判据（原文）：
 被测契约（只读，禁改 src/）：
   · src/vulnclaw/core/experiment_spec.py —— validate_experiment_spec / spec_fingerprint /
     ACTION、DECISION_RULE、PREDICATE 三注册表 / ObservationStore
-  · src/vulnclaw/ai/v100/experiment_loop.py —— ExperimentLoop.run_candidate 六路径
+  · src/vulnclaw/ai/orchestration/experiment_loop.py —— ExperimentLoop.run_candidate 六路径
 
 纪律：**拒绝路径是正确行为** —— 每条用例钉的是"必须拒绝 + 原因可归因"，
 任何为了让断言变绿而放宽被测判据的改动都会在这里红。全部离线：
@@ -27,7 +27,7 @@ from dataclasses import replace
 
 import pytest
 
-from vulnclaw.ai.v100.experiment_loop import (
+from vulnclaw.ai.orchestration.experiment_loop import (
     CandidateExperiment,
     ExperimentLoop,
     register_default_action,
@@ -487,7 +487,7 @@ def test_protocol_switch_disabled_rejects_attributably(ledger_dir, monkeypatch):
     """settings.experiment_protocol_enabled=False（生产默认）⇒ 所有候选在
     L0.5 被拒绝，原因可归因；force_enabled=True 的显式构造方可绕过
     （测试/离线授权，模型侧无此入口）。"""
-    from vulnclaw.ai.v100.experiment_loop import ExperimentLoop as _EL
+    from vulnclaw.ai.orchestration.experiment_loop import ExperimentLoop as _EL
 
     monkeypatch.setattr(settings, "experiment_protocol_enabled", False)
     loop = _EL()  # 不传 force_enabled ⇒ 开关权威生效

@@ -23,7 +23,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from tests.lab import LAB_BASE, lab_url  # noqa: E402
 
-from vulnclaw.ai.v100.phases import phases_taskgen as m  # noqa: E402
+from vulnclaw.ai.orchestration.phases import phases_taskgen as m  # noqa: E402
 
 
 def _all_engines():

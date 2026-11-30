@@ -13,7 +13,7 @@
 
 import pytest
 
-from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
 
 def _ident_ok(q):
@@ -104,7 +104,7 @@ async def test_default_off_behavior_unchanged():
 def test_red_queue_had_no_budget_concept():
     """RED 对照：改动前队列没有预算预留概念（四本账都不存在）。"""
     import inspect
-    from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+    from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
     src = inspect.getsource(SmartTaskQueue)
     for name in ("budget_reserve", "budget_settle", "budget_release", "budget_snapshot"):
         assert ("def %s(" % name) in src, name

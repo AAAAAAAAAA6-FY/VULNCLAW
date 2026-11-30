@@ -15,8 +15,8 @@ import inspect
 
 import pytest
 
-import vulnclaw.ai.v100.orchestrator as v100
-from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+import vulnclaw.ai.orchestration.orchestrator as v100
+from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
 
 def _bare_orchestrator():

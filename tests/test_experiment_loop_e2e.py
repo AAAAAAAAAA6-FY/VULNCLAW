@@ -21,7 +21,7 @@ funnel 全程：triggered -> inputs_ok -> proposed -> accepted -> executed
 import tempfile
 
 import vulnclaw.core.hypothesis as hyp
-from vulnclaw.ai.v100.experiment_loop import CandidateExperiment, ExperimentLoop
+from vulnclaw.ai.orchestration.experiment_loop import CandidateExperiment, ExperimentLoop
 from vulnclaw.core.idor_four_leg import (
     LEG_ANON_READ, LEG_HIGH_WRITE_OWN, LEG_LOW_WRITE_HIGH, LEG_LOW_WRITE_OWN,
 )
@@ -40,7 +40,7 @@ def _isolate_globals():
     导致本文件的实验在别人的实现上跑（以前一种形态表现为假红）。
     处理：每个用例前后都重置到"登记 + 补实现"的干净态。
     """
-    from vulnclaw.ai.v100.experiment_loop import (
+    from vulnclaw.ai.orchestration.experiment_loop import (
         ensure_default_actions,
         ensure_executor_actions,
     )

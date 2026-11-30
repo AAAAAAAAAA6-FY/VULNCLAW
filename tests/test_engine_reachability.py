@@ -28,7 +28,7 @@ import pytest
 from vulnclaw.core import engine_reachability as er
 
 _TASKGEN = (pathlib.Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
-            / "ai" / "v100" / "phases" / "phases_taskgen.py")
+            / "ai" / "orchestration" / "phases" / "phases_taskgen.py")
 
 
 @pytest.fixture(autouse=True)
@@ -321,9 +321,9 @@ class TestEndToEndRealTaskgen:
         """
         from types import SimpleNamespace  # noqa: F401 - 供 profile 分支使用
 
-        from vulnclaw.ai.v100.phases import bind_phase_methods
-        from vulnclaw.ai.v100.phases import phases_taskgen as tg
-        from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+        from vulnclaw.ai.orchestration.phases import bind_phase_methods
+        from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
+        from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
         class _StubFilter:
             def should_skip(self, *_a, **_k):
@@ -367,9 +367,9 @@ class TestEndToEndRealTaskgen:
         """profile 裁剪 ⇒ 一批 expected_disabled，且阻断清单仍为空。"""
         from types import SimpleNamespace
 
-        from vulnclaw.ai.v100.phases import bind_phase_methods
-        from vulnclaw.ai.v100.phases import phases_taskgen as tg
-        from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+        from vulnclaw.ai.orchestration.phases import bind_phase_methods
+        from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
+        from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
         class _StubFilter:
             def should_skip(self, *_a, **_k):

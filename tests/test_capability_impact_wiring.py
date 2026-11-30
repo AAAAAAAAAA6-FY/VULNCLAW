@@ -16,9 +16,9 @@
 · 未到达的步也要报告 impact：审批方要知道"这一步本来会写什么"。
 """
 
-from vulnclaw.ai.v100.planning.capabilities import build_capabilities
-from vulnclaw.ai.v100.planning.chain_verifier import verify_chain
-from vulnclaw.ai.v100.planning.planner import plan_goal
+from vulnclaw.ai.orchestration.planning.capabilities import build_capabilities
+from vulnclaw.ai.orchestration.planning.chain_verifier import verify_chain
+from vulnclaw.ai.orchestration.planning.planner import plan_goal
 
 _SSRF = {"type": "SSRF", "severity": "High",
          "url": "http://t/fetch?u=1", "parameter": "u"}
@@ -73,9 +73,9 @@ def test_impact_does_not_change_ok_verdict():
 · 未到达的步也要报告 impact：审批方要知道"这一步本来会写什么"。
 """
 
-from vulnclaw.ai.v100.planning.capabilities import build_capabilities
-from vulnclaw.ai.v100.planning.chain_verifier import verify_chain
-from vulnclaw.ai.v100.planning.planner import plan_goal
+from vulnclaw.ai.orchestration.planning.capabilities import build_capabilities
+from vulnclaw.ai.orchestration.planning.chain_verifier import verify_chain
+from vulnclaw.ai.orchestration.planning.planner import plan_goal
 
 _SSRF = {"type": "SSRF", "severity": "High",
          "url": "http://t/fetch?u=1", "parameter": "u"}

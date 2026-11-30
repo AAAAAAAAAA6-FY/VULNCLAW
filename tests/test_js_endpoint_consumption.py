@@ -2,7 +2,7 @@
 
 取证结论（本文件锁死的就是这两条实测缺口）：
 
-  A. src/vulnclaw/ai/v100/phases/phases_taskgen.py 的 crawled 主循环原先是
+  A. src/vulnclaw/ai/orchestration/phases/phases_taskgen.py 的 crawled 主循环原先是
      `for _item in cap(_crawled, settings.max_crawl_endpoints)` + 循环内
      `if not _ep_url or _is_static_resource_url(_ep_url): continue`
      —— **cap 先截断、过滤后发生**。静态资源（.js/图片/css）自己产不出任何
@@ -26,10 +26,10 @@
 from tests.lab import LAB_BASE  # noqa: E402  靶场基址单一事实源（P2-1）
 import pytest
 
-from vulnclaw.ai.v100.orchestrator import V100Orchestrator
-from vulnclaw.ai.v100.phases import bind_phase_methods
-from vulnclaw.ai.v100.phases import phases_taskgen as tg
-from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
+from vulnclaw.ai.orchestration.phases import bind_phase_methods
+from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
+from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 from vulnclaw.engines.logic_leak_engines_2 import JsLibraryCveEngine
 
 import vulnclaw.engines.logic_leak_engines_2 as mod

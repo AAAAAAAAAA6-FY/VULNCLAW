@@ -14,8 +14,8 @@ d) 与 bandit_train.train 判定一致：boost/penalty 数>0 时摘要如实。
 """
 import json
 
-from vulnclaw.ai.v100 import bandit_train
-from vulnclaw.ai.v100.bandit_flywheel import run_flywheel
+from vulnclaw.ai.orchestration import bandit_train
+from vulnclaw.ai.orchestration.bandit_flywheel import run_flywheel
 
 
 def _write_feed(feed_dir, lines, name="bandit_feedback.jsonl"):

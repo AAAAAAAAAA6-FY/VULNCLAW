@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """C4-C10 三档分级单测：verdict = confirm / likely / suspicious。"""
 
-from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
 
 def grad(finding):

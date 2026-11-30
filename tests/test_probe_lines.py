@@ -5,7 +5,7 @@
 """
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_taskgen as p
+from vulnclaw.ai.orchestration.phases import phases_taskgen as p
 from vulnclaw.config.settings import settings
 
 

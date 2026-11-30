@@ -33,8 +33,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_taskgen as m
-from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+from vulnclaw.ai.orchestration.phases import phases_taskgen as m
+from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 from vulnclaw.config import settings as _settings
 
 

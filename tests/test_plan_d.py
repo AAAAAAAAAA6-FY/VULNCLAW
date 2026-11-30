@@ -12,8 +12,8 @@ from tests.lab import LOOPBACK_BASE  # noqa: E402  靶场基址单一事实源�
 import asyncio
 
 
-from vulnclaw.ai.v100.phases import phases_executor as pe
-from vulnclaw.ai.v100.phases import phases_report as pr
+from vulnclaw.ai.orchestration.phases import phases_executor as pe
+from vulnclaw.ai.orchestration.phases import phases_report as pr
 from vulnclaw.core.settings import settings
 
 

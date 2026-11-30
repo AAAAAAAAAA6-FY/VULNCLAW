@@ -33,7 +33,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SETTINGS_PY = REPO_ROOT / "src" / "vulnclaw" / "config" / "settings.py"
-VERIFY_PY = REPO_ROOT / "src" / "vulnclaw" / "ai" / "v100" / "phases" / "phases_verify.py"
+VERIFY_PY = REPO_ROOT / "src" / "vulnclaw" / "ai" / "orchestration" / "phases" / "phases_verify.py"
 
 
 # ---------------------------------------------------------------------------

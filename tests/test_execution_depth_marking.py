@@ -4,7 +4,7 @@
 缺陷（2026-11-07 复核修）
 -----------------------
 `execution_depth` 全仓 41 处引用只落在 finding_schema / verification_gateway /
-adjudication；`ai/v100` 下**零**引用 ⇒ 主扫描链路的 finding 从来没有这个键。
+adjudication；`ai/orchestration` 下**零**引用 ⇒ 主扫描链路的 finding 从来没有这个键。
 后果被限定在人工裁决侧（不是"报告被污染"）：`adjudication._execution_depth_gate`
 只在 `record_adjudication` 生效，`_resolve_execution_depth` 缺键时 fail-safe 落 static，
 于是**所有 Medium+ 条目在裁决时都被降级成 suspected**，理由却写"证据只来自纯静态模板匹配"
@@ -22,7 +22,7 @@ import contextlib
 
 import pytest
 
-from vulnclaw.ai.v100.orchestrator_findings import (
+from vulnclaw.ai.orchestration.orchestrator_findings import (
     infer_execution_depth,
     _HTTP_PIPELINE_SOURCES,
 )
@@ -76,7 +76,7 @@ def test_non_dict_is_safe():
 ])
 def test_mark_reaches_the_finding(payload, expect):
     """接线验证：_enrich_finding 必须真的写入（不是只加了个没人调的函数）。"""
-    from vulnclaw.ai.v100.orchestrator_findings import FindingEvidenceMixin
+    from vulnclaw.ai.orchestration.orchestrator_findings import FindingEvidenceMixin
 
     class _F(FindingEvidenceMixin):
         _REPRO_EXPECTATION = {}

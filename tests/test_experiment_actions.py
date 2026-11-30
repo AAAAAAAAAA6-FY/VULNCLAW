@@ -19,7 +19,7 @@ import inspect
 
 import pytest
 
-from vulnclaw.ai.v100.experiment_loop import (
+from vulnclaw.ai.orchestration.experiment_loop import (
     ensure_default_actions,
     ensure_executor_actions,
 )

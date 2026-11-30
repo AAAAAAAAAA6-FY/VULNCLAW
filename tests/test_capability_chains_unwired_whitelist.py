@@ -83,13 +83,7 @@ _UNWIRED_WHITELIST: dict = {
         "同型 —— 有真实调用点但走硬编码分支；接线要先决定「谁拥有这条链的"
         "调用时机」（CVE 流程 vs 通用侦察流程），属需单独设计的接线。"
     ),
-    "secret_scan": (
-        "候选 gitleaks/trivy/trufflehog。gitleaks 由 modules/collectors.py 经 "
-        "run_tool 直调（JS 收集器里的密钥第二意见）；trivy 由 code/engines/"
-        "trivy_adapter.py **直连 subprocess**（不经 run_tool）；trufflehog 本机未安装"
-        "（治目已声明为有意的占位）。未接线理由：三者**执行位置与形态完全不同**，"
-        "并成一条「首个真值胜出」的链会掩盖三者各自的语义边界。"
-    ),
+    # secret_scan 已于 2026-12-01 接线（gitleaks handler，recon.py:766）——移出白名单。
     "sast": (
         "候选 trivy/slither/semgrep/codeql。**四个候选全部由 code/engines/ 下的"
         "适配器直调 CLI**（不经 run_tool —— 治目 sast 段注释明写），其中 "
@@ -97,12 +91,7 @@ _UNWIRED_WHITELIST: dict = {
         "子系统（含 AST 符号索引、调用图 enrich），与 modules/recon 的能力链"
         "不是同一条流程；接线属跨子系统改造。"
     ),
-    "sqli_deep": (
-        "候选 sqlmap。由 deepsec/sqlmap_wrapper.py 与 ai/v100/phases/"
-        "phases_executor.py 使用，**直连 subprocess**（不经 run_tool），且带危险参数黑名单。"
-        "未接线理由：sqlmap 是 guarded 级利用工具，通用派发层没有承载"
-        "「危险参数黑名单 + 深度利用会话」的位置；接线需先补派发层的危险级语义。"
-    ),
+    # sqli_deep 已于 2026-12-01 接线（sqlmap handler 走 deepsec 铁律封装，recon.py:745）——移出白名单。
     "oob": (
         "候选 interactsh-client。由 core/oob_channel.py 经 resolve_tool_path + "
         "run_tool 驱动，自带 **DNSLog 兜底通道**（治目 builtin_fallback）。"
@@ -112,7 +101,7 @@ _UNWIRED_WHITELIST: dict = {
     # --- 候选会产生副作用 / 吃预算（本次刻意不选）---
     "template_scan": (
         "候选 nuclei。**副作用/预算档**：跑模板扫描要拉模板库、吃大量请求预算，"
-        "且 nuclei 在本平台的真实入口是 ai/v100/phases/phases_executor.py 的 "
+        "且 nuclei 在本平台的真实入口是 ai/orchestration/phases/phases_executor.py 的 "
         "CVE 专项扫描（按 CVE 索引定向跑模板 id，不是全量模板扫描）。未接线理由："
         "把「定向 CVE 专项扫描」和「全量模板扫描」并成一条链会改变现有触发语义。"
     ),
@@ -123,18 +112,12 @@ _UNWIRED_WHITELIST: dict = {
         "未接线理由：dir_brute 是**有副作用的高预算**能力，接线必须先想清楚"
         "「谁给它字典、谁给它并发上限、谁给它去重」—— 不是最小缺口能承载的。"
     ),
-    "xss_deep": (
-        "候选 dalfox。dalfox 在本平台的执行面是 ai/tools.py 的 AI 可调用工具"
-        "（CLITool.execute -> run_tool）+ core/tool_registry._TOOL_FALLBACKS 的"
-        "「本地 XSS 引擎」兜底。未接线理由：XSS 深度扫描带**载荷投递**"
-        "（payload 验证），与「只读探测」不同性质；且真接入需要确定"
-        "「谁负责把回显判成漏洞」，那是引擎层的活。"
-    ),
+    # xss_deep 已于 2026-12-01 接线（dalfox handler 经 run_tool，recon.py:755）——移出白名单。
 }
 
 
 #: 已接线能力（注册表里真有处理函数）—— 与白名单互补。
-_WIRED_EXPECTED = ("liveness", "port_scan")
+_WIRED_EXPECTED = ("liveness", "port_scan", "sqli_deep", "xss_deep", "secret_scan")
 
 
 def _pristine_wiring() -> dict:

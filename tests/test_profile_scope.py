@@ -49,7 +49,10 @@ class TestNarrowedProfileIsDisclosed:
     """R1+R2：收窄必须被明说。"""
 
     @pytest.mark.parametrize("profile,expected_sel", [
-        ("oob", 4), ("low-noise", 8), ("api", 12), ("fast", 32),
+        # 2026-11-19：fast 从 32 → 34。新增的两个是 `form_post_probe` 与
+        # `form_stored_xss`（POST 表单线；testfire 的 /doLogin、/search.jsp 全靠它们），
+        # 属于**有意扩集**，不是收窄声明失效 ⇒ 同步快照值（台账本身仍逐条披露）。
+        ("oob", 4), ("low-noise", 8), ("api", 12), ("fast", 34),
     ])
     def test_selected_count_matches_profile(self, profile, expected_sel):
         led = _led(profile)

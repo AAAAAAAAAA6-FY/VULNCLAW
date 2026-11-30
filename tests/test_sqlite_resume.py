@@ -12,7 +12,7 @@
 import time
 
 
-from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 from vulnclaw.core_modules.sqlite_persistence import (
     CHECKPOINT_EXPIRE_DAYS,
     CHECKPOINT_VERSION,

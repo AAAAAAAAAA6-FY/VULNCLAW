@@ -2,7 +2,7 @@
 """CORSEngine 软预算 / 有界并发回归测试（永久守卫，对应 R17 的 /cors 漏报事故）。
 
 2026-10-21 事故背景（R17 扫描对账 23 条 FN 之一）：
-  src/vulnclaw/ai/v100/phases/phases_executor.py 的
+  src/vulnclaw/ai/orchestration/phases/phases_executor.py 的
   ``asyncio.wait_for(_lifecycle(), timeout=engine_task_timeout_s)``（默认 90s）
   到点后走 ``except asyncio.TimeoutError`` → ``complete_task(success=False)``
   + ``return None``，于是该任务的**全部产出被丢弃**。

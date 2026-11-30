@@ -17,7 +17,7 @@ import logging
 
 import pytest
 
-from vulnclaw.ai.v100.smart_queue import (
+from vulnclaw.ai.orchestration.smart_queue import (
     _STARVATION_AGING_CAP,
     DONE_SENTINEL_TASK_ID,
     PrioritizedTask,
@@ -157,5 +157,55 @@ def test_retried_task_does_not_return_with_inflated_rank():
         nxt = await q.get_next_full()
         assert nxt is not None and nxt[0] == c_id, (
             "带虚高 boost 复入队的任务压过了新任务（饥饿只是转移了受者）")
+
+    asyncio.run(_run())
+
+
+# ============================================================
+# 2026-11-18 实扫：残留 sentinel 让「drain 到空」永远等不到
+# ============================================================
+# 实测（ginandjuice.shop，真实扫描）：
+#   07:30:21 三个 worker 各收到一个 sentinel 后退出；
+#   之后 10 分钟一直是 `queue=1 pending=0 drained=False workers_alive=0
+#   stale=300s:__SMART_TASK_QUEUE_DONE__` —— 堆里剩的 sentinel 被 len(self._queue)
+#   当成「还有 1 个任务」，而 SCAN_COMPLETENESS_MODE=1 的攻击阶段等的是「队列 drain 到空」，
+#   于是扫描挂到墙钟（MAX_SCAN_TIME）才结束。sentinel 不是活，不能进任何盈亏口径。
+def test_leftover_sentinel_does_not_block_drain():
+    """worker 全退出后，堆里只剩 sentinel ⇒ 必须判定为已 drain。"""
+
+    async def _run():
+        q = SmartTaskQueue(max_size=100)
+        await q.add_task({"engine": "sqli", "target": "http://t/"}, priority=5)
+        # 生产端封板，塞的 sentinel 比实际消费的多一个（历史实测的残留形态）
+        await q.mark_production_done(num_consumers=2)
+        assert await q.is_drained() is False, "还有真任务时不该判 drain"
+
+        # 一个 worker 先干完真任务
+        real = await q.get_next_full()
+        assert real is not None and real[0] != DONE_SENTINEL_TASK_ID, real
+        await q.complete_task(real[0])
+        # 只有一个 worker 取到 sentinel 退出 ⇒ 堆里**剩一个** sentinel（正是线上形态）
+        got = await q.get_next_full()
+        assert got is not None and got[0] == DONE_SENTINEL_TASK_ID, got
+
+        assert q.pending_count() == 0, (
+            f"真任务已被取走，pending_count 必须为 0，实测 {q.pending_count()}"
+            "（残留 sentinel 被当成任务 ⇒ 预算分母与 drain 判据都被污染）")
+        assert await q.is_drained() is True, (
+            "worker 全部退出且无真任务，堆里剩下的 sentinel 不得让 is_drained 恒 False"
+            "（否则完整性模式永远等不到 drain，扫描挂到墙钟）")
+
+    asyncio.run(_run())
+
+
+def test_sentinel_only_queue_is_drained_from_the_start():
+    """只有 sentinel、没有任何真任务的空跑场景同样必须判 drain（防止反向回归）。"""
+
+    async def _run():
+        q = SmartTaskQueue(max_size=100)
+        await q.mark_production_done(num_consumers=1)
+        assert q.pending_count() == 0, q.pending_count()
+        assert await q.is_drained() is True
+        assert (await q.get_next_full())[0] == DONE_SENTINEL_TASK_ID
 
     asyncio.run(_run())

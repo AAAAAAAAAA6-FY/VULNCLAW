@@ -7,7 +7,7 @@
 `v.setdefault("remediation", list(suggestions))`），且**完全没有 `impact` 字段**；
 危害描述散落在各引擎硬编码的中文串里、跨引擎口径不一、不含业务语义。
 
-本轮新增 `ai/v100/narrate.py` 为**高价值发现**生成 `impact` / `remediation_ai` / `narrative`。
+本轮新增 `ai/orchestration/narrate.py` 为**高价值发现**生成 `impact` / `remediation_ai` / `narrative`。
 
 本测试钉死的安全不变量
 ----------------------
@@ -22,7 +22,7 @@
 """
 import pytest
 
-from vulnclaw.ai.v100.narrate import (
+from vulnclaw.ai.orchestration.narrate import (
     HIGH_VALUE_SEVERITIES,
     apply_narratives,
     narrate_findings,
@@ -152,7 +152,7 @@ class TestNarrateFindings:
     @pytest.mark.asyncio
     async def test_disabled_switch_skips_llm(self, monkeypatch):
         monkeypatch.setattr(
-            "vulnclaw.ai.v100.narrate.settings.ai_narrate_enabled", False, raising=False
+            "vulnclaw.ai.orchestration.narrate.settings.ai_narrate_enabled", False, raising=False
         )
         o = _Orch([_f()])
         assert await narrate_findings(o) == 0
@@ -161,7 +161,7 @@ class TestNarrateFindings:
     @pytest.mark.asyncio
     async def test_clusters_capped(self, monkeypatch):
         """类型簇有上限，防止 prompt 过长与被滥用。"""
-        import vulnclaw.ai.v100.narrate as nr
+        import vulnclaw.ai.orchestration.narrate as nr
 
         monkeypatch.setattr(nr, "MAX_TYPE_CLUSTERS", 2, raising=False)
         o = _Orch([_f(type_=f"T{i}") for i in range(6)], raw='{"items": []}')

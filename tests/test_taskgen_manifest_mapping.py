@@ -29,8 +29,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_taskgen as m
-from vulnclaw.ai.v100.smart_queue import SmartTaskQueue
+from vulnclaw.ai.orchestration.phases import phases_taskgen as m
+from vulnclaw.ai.orchestration.smart_queue import SmartTaskQueue
 
 
 # GT 口径的 20 个依赖清单文件名（大小写按真实文件名）

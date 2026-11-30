@@ -245,3 +245,87 @@ def test_detect_stack_requires_frame_shape(engine, blob, expected):
     """栈判定要求栈帧/异常形态，裸字样不得成立。"""
     got = "java" in engine._detect_stack(blob)
     assert got is expected, f"栈判定异常：{blob!r} -> {engine._detect_stack(blob)}"
+
+
+# ============================================================
+# ysoserial.net 维度（2026-11-24 Top5-接线二）：.NET BinaryFormatter 真载荷
+# 全部离线：run_tool / tool_available / async_get / safe_request 全 mock；
+# 载荷只并入主动探测列表，findings.append 发射点数量不变（emitter 账本口径）。
+# ============================================================
+
+import asyncio
+
+YSO_PAYLOAD = (
+    "AAEAAAD/////AQAAAAAAAAAEAQAAAClTeXN0ZW0uV2luZG93cy5EYXRhLk9iamVjdERhdGFQcm92aWRlcgEAAAA="
+)
+
+
+def _fresh_dotnet_engine():
+    from vulnclaw.engines.dotnet_deserialization import DotNetDeserializationEngine
+
+    DotNetDeserializationEngine._YSOSERIAL_PROBED = False
+    DotNetDeserializationEngine._YSOSERIAL_CACHE[:] = []
+    return DotNetDeserializationEngine()
+
+
+def test_ysoserial_unavailable_returns_empty(monkeypatch):
+    """二进制缺失 ⇒ DEBUG 回退手搓特征判定：维度载荷为 []，不抛异常。"""
+    import vulnclaw.core.tool_registry as tr
+
+    E = _fresh_dotnet_engine()
+    monkeypatch.setattr(tr, "tool_available", lambda name: False)
+    payloads = asyncio.run(E._ysoserial_net_payloads())
+    assert payloads == []
+    assert E.PAYLOADS, "手搓 PAYLOADS 特征判定集必须保留"
+
+
+def test_ysoserial_parses_stdout_into_payloads(monkeypatch):
+    import vulnclaw.core.tool_registry as tr
+
+    E = _fresh_dotnet_engine()
+    calls = []
+
+    async def fake_run_tool(name, args=None, timeout=None, **kwargs):
+        calls.append((name, list(args or [])))
+        return {"stdout": "\n" + YSO_PAYLOAD + "\n", "stderr": "", "returncode": 0}
+
+    monkeypatch.setattr(tr, "tool_available", lambda name: True)
+    monkeypatch.setattr(tr, "run_tool", fake_run_tool)
+    payloads = asyncio.run(E._ysoserial_net_payloads())
+    assert len(payloads) == 2
+    assert all(p.startswith("AAEAAAD") for p, _ in payloads)
+    assert "ysoserial.net" in payloads[0][1]
+    assert calls and calls[0][0] == "ysoserial_net"
+    assert "-f" in calls[0][1] and "BinaryFormatter" in calls[0][1]
+    # 进程内只探测/生成一次：第二次直接吃类级缓存（run_tool 调用数不涨）
+    again = asyncio.run(E._ysoserial_net_payloads())
+    assert again == payloads
+    assert len(calls) == 2
+
+
+def test_dotnet_scan_merges_ysoserial_payload_and_reports(monkeypatch):
+    """scan 主动探测使用 ysoserial.net 真载荷并命中既有错误签名判据（不新增发射点）。"""
+    from vulnclaw.engines import dotnet_deserialization as mod
+    import vulnclaw.core.scanner as scanner
+
+    E = _fresh_dotnet_engine()
+    E.PAYLOADS = []  # 隔离手搓集：确保命中的就是 ysoserial.net 载荷
+    E._YSOSERIAL_PROBED = True
+    E._YSOSERIAL_CACHE[:] = [
+        (YSO_PAYLOAD, "ysoserial.net TextFormattingRunProperties (BinaryFormatter)")
+    ]
+
+    async def fake_async_get(target, session=None, timeout=None, **kwargs):
+        return (200, "<html><body>welcome</body></html>", {})
+
+    sent = []
+
+    async def fake_safe_request(url, session, method="GET", timeout=None, **kwargs):
+        sent.append(url)
+        return (500, "System.Runtime.Serialization.SerializationException: boom", {})
+
+    monkeypatch.setattr(mod, "async_get", fake_async_get)
+    monkeypatch.setattr(scanner, "safe_request", fake_safe_request)
+    findings = asyncio.run(E.scan("http://127.0.0.1:8080/api/import?data=x", None))
+    assert any("ysoserial.net" in str(f.get("type")) for f in findings), findings
+    assert any("AAEAAAD" in str(u) for u in sent)

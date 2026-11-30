@@ -97,7 +97,7 @@ class _FakeLedger:
 
 def _drive(monkeypatch, *, engine_cls, brief, settings_overrides=None, orch_cls=_StubOrch):
     """用真的 _execute_global_scan 跑一轮；替换外部依赖，不打网络。"""
-    from vulnclaw.ai.v100.phases import phases_executor as ex
+    from vulnclaw.ai.orchestration.phases import phases_executor as ex
     from vulnclaw.config.settings import settings
 
     for k, v in (settings_overrides or {}).items():
@@ -372,7 +372,7 @@ class TestEvidenceStarveAccounting:
 
     @staticmethod
     def _executor():
-        from vulnclaw.ai.v100.phases import phases_executor as ex
+        from vulnclaw.ai.orchestration.phases import phases_executor as ex
         return ex
 
     def _healthy_judge(self, monkeypatch):
@@ -571,7 +571,7 @@ def _bind_wrap_up(orch):
     """按生产路径（phases/__init__.py::bind_phase_methods）把新方法绑到替身上。"""
     from types import MethodType
 
-    from vulnclaw.ai.v100.phases import phases_executor as ex
+    from vulnclaw.ai.orchestration.phases import phases_executor as ex
 
     for _name in ("_mark_budget_exhausted", "_sweep_budget_exhausted_tasks"):
         setattr(orch, _name, MethodType(getattr(ex, _name), orch))
@@ -582,7 +582,7 @@ class TestBudgetExhaustedWrapUp:
     """命中 _STARVE_BUDGET ⇒ 提前收尾；瞬时哨兵 ⇒ 照常派发。"""
 
     def _ex(self):
-        from vulnclaw.ai.v100.phases import phases_executor as ex
+        from vulnclaw.ai.orchestration.phases import phases_executor as ex
 
         return ex
 
@@ -793,7 +793,7 @@ class TestGlobalScanVerifyQueue:
     @staticmethod
     def _healthy(monkeypatch):
         """把饥饿判据的外部输入钉成健康；判据本体仍是真的。"""
-        from vulnclaw.ai.v100.phases import phases_executor as ex
+        from vulnclaw.ai.orchestration.phases import phases_executor as ex
         monkeypatch.setattr(ex, "http_budget_exhausted", lambda _u: False)
         monkeypatch.setattr(ex, "http_breaker_tripped", lambda _u: False)
 
@@ -844,7 +844,7 @@ class TestGlobalScanVerifyQueue:
 
     def test_starved_scan_never_queues(self, monkeypatch):
         """证据饥饿 ⇒ finding 仍入库（既有不变式），但不得入队、不得通知。"""
-        from vulnclaw.ai.v100.phases import phases_executor as ex
+        from vulnclaw.ai.orchestration.phases import phases_executor as ex
         monkeypatch.setattr(ex, "http_budget_exhausted", lambda _u: True)
 
         orch, ledger, calls = _drive(monkeypatch, engine_cls=_ScanOverrideEngine,
@@ -857,6 +857,63 @@ class TestGlobalScanVerifyQueue:
         assert orch._notify_calls == [], f"未入队就不得通知验证器，实收 {orch._notify_calls}"
         assert ledger.skipped == [(_TARGET, _ENGINE, "evidence_starved:budget")], \
             f"饥饿仍须记 skipped（下轮重扫），实收 {ledger.skipped}"
+def test_tool_first_producer_is_wired_before_workers():
+    """sqlmap 工具优先生产者：门控 → try/except → reset < prefetch < workers。
+
+    为什么用 AST 而不是真跑：_execute_with_limiting 一起来就要 task_queue / rate_limiter /
+    自适应并发探测，真跑等于把整个攻击阶段搬进单测；而这类缺陷的历史形态恰恰是
+    "顺序错了但日志干净"（接线了却从未生效）。静态锚点 + 顺序断言正好钉住它。
+    """
+    import ast
+    import pathlib
+
+    root = pathlib.Path(__file__).resolve().parent.parent
+    src = (root / "src" / "vulnclaw" / "ai" / "orchestration" / "phases"
+           / "phases_executor.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    fn = next(n for n in ast.walk(tree)
+              if isinstance(n, ast.AsyncFunctionDef) and n.name == "_execute_with_limiting")
+
+    calls = {}
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Call):
+            f = node.func
+            name = f.id if isinstance(f, ast.Name) else (f.attr if isinstance(f, ast.Attribute) else "")
+            if name:
+                calls.setdefault(name, []).append(node)
+
+    assert "reset_sqli_tool_budget" in calls, "缺生产者：每轮起点没 reset（预算/锁跨轮复用）"
+    assert "prefetch_sqli_verdicts" in calls, "缺生产者：worker 创建前没有 URL 级预取"
+
+    reset_node = calls["reset_sqli_tool_budget"][0]
+    pref_node = calls["prefetch_sqli_verdicts"][0]
+    workers_line = None
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Assign) and isinstance(node.value, (ast.ListComp, ast.List)):
+            if any(isinstance(tg, ast.Name) and tg.id == "workers" for tg in node.targets):
+                workers_line = node.lineno
+    assert workers_line, "workers 创建行未找到（锚点漂移，请同步本守卫）"
+    assert reset_node.lineno < pref_node.lineno < workers_line, (
+        "顺序错：reset@%s prefetch@%s workers@%s —— reset 必须先于预取（否则清掉本轮已用预算），"
+        "预取必须先于 worker（否则消费者全部 None = 功能静默失效）"
+        % (reset_node.lineno, pref_node.lineno, workers_line))
+
+    for label, node in (("reset", reset_node), ("prefetch", pref_node)):
+        try_node = None
+        gate_texts = []
+        for cand in ast.walk(fn):
+            if node not in list(ast.walk(cand)):
+                continue
+            if isinstance(cand, ast.Try) and cand.handlers:
+                if try_node is None or cand.lineno > try_node.lineno:
+                    try_node = cand
+            if isinstance(cand, ast.If):
+                gate_texts.append(ast.unparse(cand.test))
+        assert try_node is not None, f"{label} 未被 try/except 包住：异常会中断整个攻击阶段"
+        # 允许嵌套 if（外层是 settings.sqli_tool_first，内层是"有 pairs 且上限>0"）
+        assert any("sqli_tool_first" in x for x in gate_texts), (
+            f"{label} 未受 settings.sqli_tool_first 门控（默认必须关闭，生产行为不变）；"
+            f"包住它的 if 条件: {gate_texts}")
 
 
 

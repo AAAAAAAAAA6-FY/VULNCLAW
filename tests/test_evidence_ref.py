@@ -82,7 +82,7 @@ def test_normalize_collapses_whitespace():
 def test_red_no_evidence_ref_before():
     """RED 对照：证明 evidence_ref 是本轮新增的（改动前 _add_finding 不写它）。"""
     import inspect
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
     src = inspect.getsource(V100Orchestrator._add_finding)
     assert "evidence_ref" in src, "本轮新增了 evidence_ref"
     # 旧字段仍在（不能把既有可观测性改没了）

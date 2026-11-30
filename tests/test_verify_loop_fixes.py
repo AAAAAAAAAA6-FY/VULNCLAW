@@ -24,9 +24,9 @@ import logging
 import pytest
 
 try:
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
-    from vulnclaw.ai.v100 import orchestrator_findings as of
-    from vulnclaw.ai.v100.phases import phases_verify as pv
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration import orchestrator_findings as of
+    from vulnclaw.ai.orchestration.phases import phases_verify as pv
 except (ImportError, AttributeError) as exc:  # pragma: no cover - 缺依赖时跳过
     pytest.skip(f"verify 修复相关模块无法导入: {exc}", allow_module_level=True)
 
@@ -184,6 +184,48 @@ def test_touched_filter_log_is_warning_not_info(monkeypatch, caplog):
 
 def _messages(caplog):
     return [r.getMessage() for r in caplog.records]
+
+
+def test_all_touched_message_does_not_claim_verification_never_ran(monkeypatch, caplog):
+    """2026-11-18 实测（testaspnet fast, 真实扫描）：24 条全被 touched 跳过时旧日志断言
+    「收尾验证实际空转，交叉验证未执行」，但同一轮漏斗明写「流式已验 24 / 入库 24」——
+    这 24 条**已经在流式批次跑过同一套 _verify_all_findings 流水线**，收尾跳过正是去重，
+    不是覆盖缺口。日志是运维归因的唯一入口，不能把"做完了"写成"没做"。
+    """
+    _wire_verify_light(monkeypatch)
+    caplog.set_level(logging.INFO, logger="pentest_agent")
+    pending = [_vuln(1)]
+    phase = _FunnelPhase(pending, [_key(v) for v in pending])
+
+    asyncio.run(pv._verify_all_findings(phase))
+
+    msgs = [m for m in _messages(caplog) if "StreamVerify" in m and "全被 touched" in m]
+    assert msgs, _messages(caplog)
+    msg = msgs[0]
+    assert "交叉验证未执行" not in msg, msg
+    assert "已在流式批次" in msg, msg
+    # 已验证的条目仍要记账，且不得混进"放弃重验"
+    assert phase._funnel["stream_verified"] == 1, phase._funnel
+    assert phase._funnel["dropped"].get("stream_recheck_gave_up", 0) == 0, phase._funnel
+
+
+def test_all_touched_reports_recheck_abandoned_separately(monkeypatch, caplog):
+    """AI 整窗降级 ⇒ 重验达上限被放弃的那批**确实**没交叉验证，必须单独计数并明写。"""
+    _wire_verify_light(monkeypatch)
+    caplog.set_level(logging.INFO, logger="pentest_agent")
+    pending = [_vuln(1)]
+    phase = _FunnelPhase(pending, [_key(v) for v in pending])
+    phase._stream_gave_up_keys = {_key(pending[0])}
+
+    asyncio.run(pv._verify_all_findings(phase))
+
+    msgs = [m for m in _messages(caplog) if "StreamVerify" in m and "全被 touched" in m]
+    assert msgs, _messages(caplog)
+    msg = msgs[0]
+    assert "确实" in msg and "放弃" in msg, msg
+    assert phase._funnel["dropped"].get("stream_recheck_gave_up", 0) == 1, phase._funnel
+    assert phase._funnel["stream_verified"] == 0, (
+        "被放弃的条目没有经过交叉验证，不得记进 stream_verified: %s" % (phase._funnel,))
 
 
 async def _fake_cross(vuln, model_count=3, preferred_model=None):  # noqa: ARG001

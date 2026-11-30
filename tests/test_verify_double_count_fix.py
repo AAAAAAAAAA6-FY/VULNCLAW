@@ -5,7 +5,7 @@
 
 """P0-1 审计用例：一次 verify 输入 => _add_finding 只落库一次。
 
-## 被审计的控制流（src/vulnclaw/ai/v100/phases/phases_verify.py::_verify_all_findings）
+## 被审计的控制流（src/vulnclaw/ai/orchestration/phases/phases_verify.py::_verify_all_findings）
 
 差分**明确否证**的降级分支落库一次后必须 continue，否则控制流继续落到同一个
 「已确认」判定块末尾的通用落库块，造成：
@@ -33,8 +33,8 @@ import logging
 import re
 import types
 
-from vulnclaw.ai.v100.orchestrator import finding_dedup_key
-from vulnclaw.ai.v100.phases import phases_verify as pv
+from vulnclaw.ai.orchestration.orchestrator import finding_dedup_key
+from vulnclaw.ai.orchestration.phases import phases_verify as pv
 
 URL = "http://audit-fixture.local/product/detail"
 URL2 = "http://audit-fixture.local/order/list"

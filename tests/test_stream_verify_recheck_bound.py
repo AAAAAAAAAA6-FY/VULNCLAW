@@ -6,7 +6,7 @@ StreamVerify 空转 36 分钟 —— 增量批次 95 个，其中 #93/#94/#95 �
 间隔 10s；verify 去重后只有 **5 个唯一 finding**，却被反复验证 **817 次**。同一时段智谱
 LLM 连续失败 781 次（冷却 60s）。
 
-根因闭环（Fix-3a 引入，见 src/vulnclaw/ai/v100/orchestrator.py）：
+根因闭环（Fix-3a 引入，见 src/vulnclaw/ai/orchestration/orchestrator.py）：
   1. _stream_flush_pending 收集批次时把 key 加进 _stream_touched_keys；
   2. _stream_verify_batch 验证前把 batch_keys 摘掉，验证后按 _batch_ok and not
      _recheck_needed **决定要不要回写**；
@@ -27,7 +27,7 @@ import asyncio
 # 只提供被测方法真正读到的状态；_verify_all_findings 被替换成「给这批打上降级标记」。
 # ---------------------------------------------------------------------------
 def _make_orch():
-    from vulnclaw.ai.v100.orchestrator import V100Orchestrator
+    from vulnclaw.ai.orchestration.orchestrator import V100Orchestrator
 
     class _Stub:
         # 被 _stream_flush_pending / _stream_verify_batch / _stream_budget 读到的状态
@@ -83,7 +83,7 @@ _DEGRADED = {
 
 def _set_max_recheck(monkeypatch, n):
     """设置重验上限；配置项尚未声明时静默跳过（让红测暴露真正的缺陷而非 pydantic 报错）。"""
-    from vulnclaw.ai.v100 import orchestrator as orch_mod
+    from vulnclaw.ai.orchestration import orchestrator as orch_mod
 
     try:
         monkeypatch.setattr(orch_mod.settings, "stream_verify_max_recheck", n, raising=False)

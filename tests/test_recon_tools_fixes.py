@@ -284,7 +284,7 @@ async def test_iterative_explorer_skips_urls_already_crawled_by_us(monkeypatch):
     """迭代探索器**不得重复抓取**本仓已抓过的页面（消除多爬虫无用功）。"""
     from types import SimpleNamespace
 
-    from vulnclaw.ai.v100.phases import phases_recon as pr
+    from vulnclaw.ai.orchestration.phases import phases_recon as pr
     from vulnclaw.modules.recon import crawl_key as _ck
 
     calls = []
@@ -319,7 +319,7 @@ async def test_iterative_explorer_keeps_discovered_beyond_batch(monkeypatch):
     """
     from types import SimpleNamespace
 
-    from vulnclaw.ai.v100.phases import phases_recon as pr
+    from vulnclaw.ai.orchestration.phases import phases_recon as pr
 
     links = "".join(f'<a href="/p{i}">p{i}</a>' for i in range(1, 6))
     calls = []
@@ -359,7 +359,7 @@ async def test_iterative_explorer_keeps_discovered_beyond_batch(monkeypatch):
 import ast as _ast
 import pathlib as _pl
 
-from vulnclaw.ai.v100.phases import phases_recon as _pr_mod
+from vulnclaw.ai.orchestration.phases import phases_recon as _pr_mod
 
 _PR_SRC = _pl.Path(_pr_mod.__file__)
 

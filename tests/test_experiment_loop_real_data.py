@@ -6,14 +6,14 @@ import os
 import tempfile
 
 import vulnclaw.core.chain_proof as cp
-from vulnclaw.ai.v100.experiment_loop import CandidateExperiment, ExperimentLoop
+from vulnclaw.ai.orchestration.experiment_loop import CandidateExperiment, ExperimentLoop
 
 import pytest
 
 @pytest.fixture(autouse=True)
 def _isolate_globals():
     from vulnclaw.core.experiment_spec import ACTION_REGISTRY as _REG
-    from vulnclaw.ai.v100.experiment_loop import ensure_default_actions, ensure_executor_actions
+    from vulnclaw.ai.orchestration.experiment_loop import ensure_default_actions, ensure_executor_actions
     _REG.clear()
     ensure_default_actions()
     ensure_executor_actions(None)

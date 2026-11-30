@@ -1,0 +1,8 @@
+{
+  "metric": "Unique (relative Python file, source line) pairs containing CJK in a COMMENT token or an AST-recognized module, class, or function docstring. Ordinary string literals are excluded; each docstring is assigned to its opening expression line.",
+  "cjk_comment_lines": 22902,
+  "scanned_files": 327,
+  "comment_total": 27594,
+  "comment_line_total": 27594,
+  "measured_at": "2026-11-15 pre-cleanup measurement (before scripts/comment_i18n.py apply pass)"
+}

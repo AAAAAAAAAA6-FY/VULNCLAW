@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import pytest
 
-from vulnclaw.ai.v100 import evidence_pack as ep
+from vulnclaw.ai.orchestration import evidence_pack as ep
 
 
 def _min_finding():

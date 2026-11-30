@@ -22,7 +22,7 @@ _verify_candidate_families / 两身份观测）全部换成本地替身，绝不
 import asyncio
 import types
 
-from vulnclaw.ai.v100.phases import phases_verify as pv
+from vulnclaw.ai.orchestration.phases import phases_verify as pv
 from vulnclaw.core import exploit_verify as ev
 from vulnclaw.core.adjudication import build_evidence_package
 

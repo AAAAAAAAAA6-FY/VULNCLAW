@@ -22,6 +22,56 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from vulnclaw.deepsec.sqlmap_wrapper import SQLMapWrapper
 
 
+def _client():
+    from vulnclaw.deepsec.sqlmap_wrapper import SQLMapAPIClient
+    c = SQLMapAPIClient(base_url='http://127.0.0.1:8775', timeout=5, poll_interval=0.0)
+    c.delete = AsyncMock(return_value=True)
+    return c
+
+
+def test_run_with_status_no_task():
+    """new_task 拿不到 id ⇒ executed=False / reason=no_task（不是"没有注入"）。"""
+    c = _client()
+    c.new_task = AsyncMock(return_value='')
+    data, status = asyncio.run(c.run_with_status('http://t/a?id=1', {}))
+    assert data == {} and status == {'executed': False, 'reason': 'no_task'}
+
+
+def test_run_with_status_start_failed():
+    c = _client()
+    c.new_task = AsyncMock(return_value='tid')
+    c.start_scan = AsyncMock(return_value=False)
+    data, status = asyncio.run(c.run_with_status('http://t/a?id=1', {}))
+    assert data == {} and status['executed'] is False and status['reason'] == 'start_failed'
+
+
+def test_run_with_status_timeout():
+    """轮询一直 running ⇒ executed=False / reason=timeout（不能当成"跑完没洞"）。"""
+    c = _client()
+    c.new_task = AsyncMock(return_value='tid')
+    c.start_scan = AsyncMock(return_value=True)
+    c.scan_status = AsyncMock(return_value={'status': 'running'})
+    c.scan_data = AsyncMock(return_value={'data': []})
+    data, status = asyncio.run(c.run_with_status('http://t/a?id=1', {}, timeout=0))
+    assert data == {} and status['reason'] == 'timeout'
+
+
+def test_run_with_status_success_and_run_delegates():
+    """执行完成 ⇒ executed=True 且 data 原样返回；run() 仍只返回 data（15 处调用点零改动）。"""
+    c = _client()
+    c.new_task = AsyncMock(return_value='tid')
+    c.start_scan = AsyncMock(return_value=True)
+    c.scan_status = AsyncMock(return_value={'status': 'terminated'})
+    c.scan_data = AsyncMock(return_value={'data': [{'type': 'boolean-based blind'}]})
+
+    data, status = asyncio.run(c.run_with_status('http://t/a?id=1', {}))
+    assert status == {'executed': True, 'reason': ''}
+    assert data['data'], data
+
+    legacy = asyncio.run(c.run('http://t/a?id=1', {}))
+    assert legacy == data, 'run() 必须仍然只返回 data（向后兼容）'
+
+
 def _make_wrapper() -> SQLMapWrapper:
     """构造封装器实例（不触发任何真实 sqlmap 子进程）。"""
     return SQLMapWrapper(target="http://test.local")
@@ -269,3 +319,99 @@ class TestCheckWaf:
         assert result["has_waf"] is False
         assert result["waf_type"] == ""
         assert result["error"] == "check failed"
+
+
+# ============================================================
+# 2026-11-22：sqlmap logs 表取回（肯定式"干净"结论的唯一载体）
+#   · data 表只有 TECHNIQUES 结构化命中行；"does not seem to be injectable"
+#     / "all tested parameters do not appear to be injectable." 只在 logs 表。
+#   · run_with_status 的 finally 会 delete(taskid) ⇒ 必须在删之前取 logs。
+# ============================================================
+
+
+class _FakeResp:
+    """最小 aiohttp 响应替身（只需 json() 与 async with 协议）。"""
+
+    def __init__(self, payload):
+        self._payload = payload
+
+    async def json(self, content_type=None):
+        return self._payload
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeSession:
+    def __init__(self, payload):
+        self.payload = payload
+        self.urls = []
+
+    def get(self, url, timeout=None):
+        self.urls.append(url)
+        return _FakeResp(self.payload)
+
+
+def test_scan_log_returns_log_messages():
+    c = _client()
+    session = _FakeSession({"success": True, "log": [
+        {"time": "10:00:00", "level": "WARNING",
+         "message": "parameter 'id' does not seem to be injectable"}]})
+    c._session = AsyncMock(return_value=session)
+    logs = asyncio.run(c.scan_log("tid"))
+    assert logs == ["parameter 'id' does not seem to be injectable"]
+    assert session.urls == ["http://127.0.0.1:8775/scan/tid/log"]
+
+
+def test_scan_log_invalid_task_returns_empty_list():
+    """taskid 不存在 ⇒ sqlmap 返回 success=False ⇒ 取不到日志（不是崩溃）。"""
+    c = _client()
+    c._session = AsyncMock(return_value=_FakeSession(
+        {"success": False, "message": "Invalid task ID"}))
+    assert asyncio.run(c.scan_log("nope")) == []
+
+
+def test_scan_log_transport_error_returns_empty_list():
+    c = _client()
+
+    async def _boom():
+        raise RuntimeError("api down")
+
+    c._session = _boom
+    assert asyncio.run(c.scan_log("tid")) == []
+
+
+def test_run_with_status_attaches_logs_before_delete():
+    """logs 必须在 delete(taskid) **之前**取（取不到就永远丢）。"""
+    c = _client()
+    c.new_task = AsyncMock(return_value='tid')
+    c.start_scan = AsyncMock(return_value=True)
+    c.scan_status = AsyncMock(return_value={'status': 'terminated'})
+    c.scan_data = AsyncMock(return_value={'data': []})
+    order = []
+    c.scan_log = AsyncMock(side_effect=lambda tid: order.append('log') or
+                           ["all tested parameters do not appear to be injectable."])
+    c.delete = AsyncMock(side_effect=lambda tid: order.append('delete') or True)
+
+    data, status = asyncio.run(c.run_with_status('http://t/a?id=1', {}))
+    assert status == {'executed': True, 'reason': ''}
+    assert data['_logs'] == ["all tested parameters do not appear to be injectable."]
+    assert order == ['log', 'delete'], order
+
+
+def test_run_with_status_without_logs_keeps_data_shape():
+    """取不到日志时 data 形状不变（不塞空的 _logs，避免污染下游解析）。"""
+    c = _client()
+    c.new_task = AsyncMock(return_value='tid')
+    c.start_scan = AsyncMock(return_value=True)
+    c.scan_status = AsyncMock(return_value={'status': 'terminated'})
+    c.scan_data = AsyncMock(return_value={'data': [{'type': 1}]})
+    c.scan_log = AsyncMock(return_value=[])
+
+    data, status = asyncio.run(c.run_with_status('http://t/a?id=1', {}))
+    assert status == {'executed': True, 'reason': ''}
+    assert '_logs' not in data
+    assert data['data']

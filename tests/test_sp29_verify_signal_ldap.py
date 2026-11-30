@@ -5,7 +5,7 @@
 另含 P0-④（2026-10-15）：验证档位判据不得只看自评严重度，
 带客观技术证据的 finding 必须拿到完整验证深度。
 """
-from vulnclaw.ai.v100.phases.phases_verify import (
+from vulnclaw.ai.orchestration.phases.phases_verify import (
     _local_rule_verify,
     _severity_verify_plan,
     _technical_signal_present,
@@ -211,7 +211,7 @@ class TestVerifyDepthFromTechnicalSignal:
         import pathlib
 
         src = pathlib.Path(__file__).resolve().parents[1] / "src" / "vulnclaw" / "ai" / \
-            "v100" / "phases" / "phases_verify.py"
+            "orchestration" / "phases" / "phases_verify.py"
         tree = ast.parse(src.read_text(encoding="utf-8"))
         calls = [
             node for node in ast.walk(tree)

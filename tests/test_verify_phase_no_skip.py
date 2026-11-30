@@ -33,7 +33,7 @@ import asyncio
 
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_verify as pv
+from vulnclaw.ai.orchestration.phases import phases_verify as pv
 
 
 IDOR_TYPE = "IDOR候选参数"

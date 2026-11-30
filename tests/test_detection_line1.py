@@ -217,7 +217,7 @@ async def test_weak_credential_basic_probe(hard_lab, session):
 # 线1.2 _global_scan_endpoints dict 端点遍历
 # ============================================================
 def test_global_scan_endpoints_dict_items():
-    from vulnclaw.ai.v100.phases.phases_executor import _global_scan_endpoints
+    from vulnclaw.ai.orchestration.phases.phases_executor import _global_scan_endpoints
 
     class _FakeOrch:
         target = "http://127.0.0.1:8091/"
@@ -239,7 +239,7 @@ def test_global_scan_endpoints_idor_probes_missing_query():
     """R23：crawled_endpoints 里 /idor 恒为裸相对 + 空 params，IDOREngine.scan() 的
     _extract_id_params 只从 query/路径数字提取参数 => 不补 query 则参数级 IDOR 整体丢失。
     补丁只对 keep_query=True 且调用方显式给出 id_param 时生效，默认行为逐字不变。"""
-    from vulnclaw.ai.v100.phases.phases_executor import _global_scan_endpoints
+    from vulnclaw.ai.orchestration.phases.phases_executor import _global_scan_endpoints
 
     class _FakeOrch:
         target = lab_url("/")
@@ -274,7 +274,7 @@ def test_global_scan_endpoints_idor_probes_missing_query():
 def test_idor_global_scan_passes_id_param():
     """R23：调用处必须给 idor 传 id_param，否则 _global_scan_endpoints 的补探针永远不触发。"""
     import asyncio
-    import vulnclaw.ai.v100.phases.phases_executor as _px
+    import vulnclaw.ai.orchestration.phases.phases_executor as _px
 
     captured = {}
 

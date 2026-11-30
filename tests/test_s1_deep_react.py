@@ -16,8 +16,8 @@ import pytest
 from vulnclaw.ai import dispatcher as disp
 from vulnclaw.ai import tools as aitools
 from vulnclaw.ai.core import _MemoryFallback
-from vulnclaw.ai.v100 import orchestrator as v100
-from vulnclaw.ai.v100.phases import phases_executor as pex
+from vulnclaw.ai.orchestration import orchestrator as v100
+from vulnclaw.ai.orchestration.phases import phases_executor as pex
 from vulnclaw.dashboard import server as srv
 
 

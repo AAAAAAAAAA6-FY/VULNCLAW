@@ -904,7 +904,7 @@ def test_base_engine_defaults_to_target_driven():
 
 def test_coverage_fallback_pool_excludes_artifact_engines():
     """行为断言：样本型引擎不得进兜底池；同时证明**其余引擎照旧全在**（没有误伤）。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import _coverage_fallback_pool
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _coverage_fallback_pool
 
     class _UrlEngine:
         name = "url_engine"
@@ -933,7 +933,7 @@ def test_coverage_fallback_pool_excludes_artifact_engines():
 
 def test_re_static_is_not_in_a_real_coverage_pool():
     """端到端：用**真注册表**算一次池，re_static 必须不在里面。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import _coverage_fallback_pool
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _coverage_fallback_pool
     from vulnclaw.engines import ENGINE_REGISTRY
 
     assert "re_static" in ENGINE_REGISTRY, "前置条件失效：re_static 没注册，本断言就没意义了"
@@ -946,7 +946,7 @@ def test_re_static_is_not_in_a_real_coverage_pool():
 
 def test_coverage_fallback_pool_degrades_safely_on_bad_registry():
     """注册表形态异常时**退化**为"只跑参数级池"，绝不因新机制少跑核心引擎。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import _coverage_fallback_pool
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _coverage_fallback_pool
 
     class _Boom:
         @property
@@ -964,7 +964,7 @@ def _static_pools():
     import pathlib
 
     p = (pathlib.Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
-         / "ai" / "v100" / "phases" / "phases_taskgen.py")
+         / "ai" / "orchestration" / "phases" / "phases_taskgen.py")
     tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
     prio, glob, known = set(), set(), set()
     for node in ast.walk(tree):
@@ -1063,7 +1063,7 @@ def test_sample_engines_are_declared_unscheduled_not_silently_dropped():
 
 
 def _real_artifact_engines():
-    from vulnclaw.ai.v100.phases.phases_taskgen import _artifact_engines_from_registry
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _artifact_engines_from_registry
     from vulnclaw.engines import ENGINE_REGISTRY
 
     return _artifact_engines_from_registry(ENGINE_REGISTRY)
@@ -1097,7 +1097,7 @@ def test_artifact_engine_lookup_handles_both_registry_shapes():
 
     as_dict = {"sample_x": _Sample(), "url_x": _Url(), "legacy_x": _Legacy()}
     as_iter = [_Sample(), _Url(), _Legacy()]
-    from vulnclaw.ai.v100.phases.phases_taskgen import _artifact_engines_from_registry
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _artifact_engines_from_registry
 
     assert _artifact_engines_from_registry(as_dict) == ["sample_x"]
     assert _artifact_engines_from_registry(as_iter) == ["sample_x"]
@@ -1107,7 +1107,7 @@ def test_artifact_engine_lookup_handles_both_registry_shapes():
 
 def test_artifact_engine_lookup_degrades_visibly_not_silently():
     """形态异常 / 空注册表 ⇒ 必须返回 []（由调用方打可见告警），绝不抛。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import _artifact_engines_from_registry
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _artifact_engines_from_registry
 
     class _Boom:
         @property
@@ -1121,7 +1121,7 @@ def test_artifact_engine_lookup_degrades_visibly_not_silently():
 
 
 def test_artifact_scan_tasks_are_the_cartesian_product():
-    from vulnclaw.ai.v100.phases.phases_taskgen import _artifact_scan_tasks
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _artifact_scan_tasks
 
     tasks = _artifact_scan_tasks(["C:/s/a.apk", "C:/s/b.exe"], ["re_static", "mobile_static"])
     assert len(tasks) == 4, f"2 样本 × 2 引擎应为 4 个任务，实收 {len(tasks)}"
@@ -1137,7 +1137,7 @@ def test_artifact_task_target_equals_the_sample_path_never_a_url():
     `task.get("target", self.target)` 会回落到 URL，等于拿离线静态引擎去解析一个
     URL —— 引擎会逐条告警 + 零产出，而覆盖率统计里却记成"已覆盖"。
     """
-    from vulnclaw.ai.v100.phases.phases_taskgen import _artifact_scan_tasks
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _artifact_scan_tasks
 
     tasks = _artifact_scan_tasks(["C:/s/a.apk"], ["re_static"])
     assert len(tasks) == 1
@@ -1149,7 +1149,7 @@ def test_artifact_task_target_equals_the_sample_path_never_a_url():
 
 def test_artifact_scan_tasks_empty_inputs_produce_nothing():
     """反向对照：空路径 / 空引擎集 / 空白串 ⇒ 零任务（默认行为完全不变）。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import _artifact_scan_tasks
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _artifact_scan_tasks
 
     assert _artifact_scan_tasks([], ["re_static"]) == []
     assert _artifact_scan_tasks(None, ["re_static"]) == []
@@ -1174,9 +1174,9 @@ def test_settings_exposes_artifact_paths_defaulting_to_empty():
 
 def test_executor_dispatches_artifact_scan_to_the_artifact_executor():
     """分发点必须走 `_execute_artifact_scan`（结构断言 + 反向对照）。"""
-    from vulnclaw.ai.v100.phases import phases_executor as ex
+    from vulnclaw.ai.orchestration.phases import phases_executor as ex
 
-    src = (SRC_ROOT / "ai" / "v100" / "phases" / "phases_executor.py").read_text(encoding="utf-8")
+    src = (SRC_ROOT / "ai" / "orchestration" / "phases" / "phases_executor.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     disp = None
     for node in ast.walk(tree):
@@ -1204,7 +1204,7 @@ def test_artifact_executor_delegates_instead_of_copying_the_accounting_tail():
     复制会造出"两处必须同步改"的新缺陷面 —— 本仓库已有双调用点不同步、
     被外层 except 吞成"全局扫描 xxx 失败"的事故（2026-09-19）。
     """
-    src = (SRC_ROOT / "ai" / "v100" / "phases" / "phases_executor.py").read_text(encoding="utf-8")
+    src = (SRC_ROOT / "ai" / "orchestration" / "phases" / "phases_executor.py").read_text(encoding="utf-8")
     tree = ast.parse(src)
     fn = None
     for node in ast.walk(tree):
@@ -1237,7 +1237,7 @@ def test_artifact_tasks_pass_the_url_scope_gate_via_the_no_host_branch():
     那个豁免因此是**死代码**，且有害（见下一条测试）。本测试把真实行为钉住，
     这样将来谁把 `:278` 改成 fail-closed，会立刻红，而不是让样本任务悄悄全部消失。
     """
-    from vulnclaw.ai.v100.phases.phases_executor import _engine_task_target_allowed
+    from vulnclaw.ai.orchestration.phases.phases_executor import _engine_task_target_allowed
 
     class _Orch:
         target = "https://scan.example.com/"
@@ -1265,7 +1265,7 @@ def test_d2_still_rejects_a_url_target_on_an_artifact_task():
     构造一个"样本任务却带着外域 URL"的畸形任务 —— 必须被拒。
     若当初保留了我那个 artifact 豁免，这条会挂：畸形任务会整个绕过 D2。
     """
-    from vulnclaw.ai.v100.phases.phases_executor import _engine_task_target_allowed
+    from vulnclaw.ai.orchestration.phases.phases_executor import _engine_task_target_allowed
 
     class _Orch:
         target = "https://scan.example.com/"
@@ -1350,7 +1350,7 @@ class _Ledger:
 
 
 def _wire_artifact_scan(monkeypatch, engine):
-    from vulnclaw.ai.v100.phases import phases_executor as ex
+    from vulnclaw.ai.orchestration.phases import phases_executor as ex
     from vulnclaw.core.settings import settings as _settings
 
     ledger = _Ledger()
@@ -1503,7 +1503,7 @@ def _artifact_registry():
 
 
 def _emit(stub):
-    from vulnclaw.ai.v100.phases import phases_taskgen
+    from vulnclaw.ai.orchestration.phases import phases_taskgen
 
     return asyncio.run(phases_taskgen._emit_artifact_tasks(stub))
 
@@ -1521,7 +1521,7 @@ def test_emit_artifact_tasks_is_called_as_a_module_function_not_a_bound_method()
     import ast as _ast
     from pathlib import Path as _Path
 
-    from vulnclaw.ai.v100.phases import phases_taskgen
+    from vulnclaw.ai.orchestration.phases import phases_taskgen
 
     assert "_emit_artifact_tasks" not in phases_taskgen.__all__, (
         "它必须**不进** __all__：进了就会被 bind_phase_methods 绑成方法，"

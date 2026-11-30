@@ -1930,7 +1930,7 @@ def test_header_only_engines_are_body_independent():
     判据（人工核对后钉死）：这些引擎只看响应头/状态/协议行为。若将来有人把
     参数注入类（sqli/xss/ssti…）塞进这个集合，本用例会立刻变红。
     """
-    from vulnclaw.ai.v100.phases import phases_taskgen as tg
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as tg
 
     banned = {"sqli", "xss", "ssti", "cmdi", "lfi", "rfi", "xxe", "ssrf", "idor",
               "deserialization", "log4shell", "el_injection", "nosql", "crlf"}
@@ -1960,7 +1960,7 @@ class TestEngineSchedulingReachability:
         from vulnclaw.engines import ENGINE_REGISTRY
 
         p = (pathlib.Path(__file__).resolve().parents[1] / "src" / "vulnclaw"
-             / "ai" / "v100" / "phases" / "phases_taskgen.py")
+             / "ai" / "orchestration" / "phases" / "phases_taskgen.py")
         tree = ast.parse(p.read_text(encoding="utf-8", errors="replace"))
         prio, glob, known = set(), set(), set()
         for node in ast.walk(tree):
@@ -1987,6 +1987,22 @@ class TestEngineSchedulingReachability:
         reg, _prio, _glob, known = self._pools()
         assert known, "_known_unscheduled 为空：请确认「有意不独立调度」的引擎是否被漏声明"
         assert known <= reg, f"_known_unscheduled 含未注册引擎名: {sorted(known - reg)}"
+
+    def test_cross_subdomain_is_wired_with_evidence_bundle(self):
+        reg, prio, glob, known = self._pools()
+        # 2026-11-16 q3 fix-2: scan() remains evidence-bundle gated
+        # (cross_subdomain_engines.py:113-120), but the L2 producer at the
+        # subdomain-task path now enqueues a bundle-bearing global_scan task
+        # and the executor forwards cross_subdomain_evidence, so the engine
+        # is schedulable end-to-end. Bare dispatch stays fail-closed ([]).
+        assert "cross_subdomain" in reg
+        assert "cross_subdomain" in glob, (
+            "registered but not statically scheduled; the bundle-producing L2"
+            " path must keep it in global_engines, or move it back to"
+            " _known_unscheduled with reason"
+        )
+        assert "cross_subdomain" not in prio
+        assert "cross_subdomain" not in known
 
 
 class TestMergeEndpointsCalibrationGate:
@@ -2031,3 +2047,127 @@ class TestMergeEndpointsCalibrationGate:
         )
         assert len(out) == 2, f"正常端点被误杀: {out}"
         assert all("__baseline__" not in (e.get("url") or "") for e in out)
+
+
+# ============================================================
+# 11. retire.js 数据面单测（2026-11-25 接线）：小样本内联，不依赖 lab / 外网
+# ============================================================
+class TestRetirejsDataDriven:
+    """js_library_cve retire.js 数据驱动判定（jsrepository.json JSONC）。
+
+    小样本内联验证 JSONC 解析 → 签名映射 → 版本区间匹配；真数据文件存在时
+    额外断言加载规模；文件缺失/解析失败必须回退硬编码表（检测面只增不减）。
+    """
+
+    SAMPLE = '''{
+  // line comment: retire.js JSONC 样本
+  "jquery": {
+    "identifiers": {"packageName": "jquery"},
+    "vulnerabilities": [
+      {"below": "1.9.0", "severity": "medium",
+       "identifiers": {"CVE": ["CVE-2012-6708"], "summary": "Selector interpreted as HTML"}},
+      {"below": "3.5.0", "severity": "medium",
+       "identifiers": {"CVE": ["CVE-2020-11022", "CVE-2020-11023"], "summary": "XSS"}}
+    ]
+  },
+  "jquery-ui": { /* block comment */
+    "vulnerabilities": [
+      {"below": "1.12.2", "severity": "high",
+       "identifiers": {"CVE": ["CVE-2021-41184"], "summary": "XSS"}}
+    ]
+  },
+  "dont check": {"references": []}
+}'''
+
+    def _engine(self):
+        from vulnclaw.engines.logic_leak_engines_2 import JsLibraryCveEngine
+        return JsLibraryCveEngine
+
+    def test_strip_jsonc_removes_comments(self):
+        E = self._engine()
+        import json as _json
+        data = _json.loads(E._strip_jsonc(self.SAMPLE))
+        assert set(data) == {"jquery", "jquery-ui", "dont check"}
+
+    def test_strip_jsonc_keeps_string_comment_lookalikes(self):
+        E = self._engine()
+        import json as _json
+        raw = '{"a": "http://x /* keep */"}'
+        assert _json.loads(E._strip_jsonc(raw))["a"].endswith("keep */")
+
+    def test_signature_mapping(self):
+        E = self._engine()
+        sigs = E._retirejs_signatures_from_text(self.SAMPLE)
+        by_cve = {s["cve"]: s for s in sigs}
+        assert set(by_cve) == {"CVE-2012-6708", "CVE-2020-11022",
+                               "CVE-2020-11023", "CVE-2021-41184"}
+        assert by_cve["CVE-2012-6708"]["lib"] == "jquery"
+        assert by_cve["CVE-2012-6708"]["vulnerable_below"] == "1.9.0"
+        assert by_cve["CVE-2012-6708"]["severity"] == "Medium"
+        assert by_cve["CVE-2021-41184"]["lib"] == "jquery-ui"
+        assert by_cve["CVE-2021-41184"]["severity"] == "High"
+        assert by_cve["CVE-2020-11023"]["vulnerable_below"] == "3.5.0"
+        # 'dont check' 非库节点不产签名
+        assert not any("dont check" in s["lib"] for s in sigs)
+
+    def test_match_version_bounds_and_variants(self):
+        E = self._engine()
+        sigs = E._retirejs_signatures_from_text(self.SAMPLE)
+        hit = E._match_retirejs("/static/jquery-1.8.3.min.js", sigs)
+        assert {h[2] for h in hit} == {"CVE-2012-6708", "CVE-2020-11022", "CVE-2020-11023"}
+        assert {h[1] for h in hit} == {"1.8.3"}
+        # 开上界：3.5.0 不低于 below=3.5.0 → 不命中
+        assert E._match_retirejs("/static/jquery-3.5.0.min.js", sigs) == []
+        # 库名变体：jquery.ui → jquery[-._]ui
+        ui = E._match_retirejs("/static/jquery.ui-1.12.1.min.js", sigs)
+        assert any(h[0] == "jquery-ui" and h[1] == "1.12.1"
+                   and h[2] == "CVE-2021-41184" for h in ui)
+        # 干净文本零误报
+        assert E._match_retirejs("/safe", sigs) == []
+
+    def test_real_data_file_loads(self):
+        import os as _os
+        E = self._engine()
+        E._RETIREJS_CACHE = None
+        try:
+            sigs = E._load_retirejs_signatures()
+            if _os.path.exists(_os.path.join("thirdparty", "retirejs", "jsrepository.json")):
+                assert len(sigs) >= 500, "真数据面加载规模异常"
+                assert any(s["lib"] == "jquery" for s in sigs)
+            else:
+                assert sigs == [], "文件缺失必须回退空列表"
+        finally:
+            E._RETIREJS_CACHE = None
+
+    def test_missing_file_falls_back_empty(self, tmp_path, monkeypatch):
+        E = self._engine()
+        monkeypatch.setattr(E, "_RETIREJS_PATH", ("definitely", "missing", "nope.json"))
+        E._RETIREJS_CACHE = None
+        try:
+            assert E._load_retirejs_signatures() == []
+        finally:
+            E._RETIREJS_CACHE = None
+
+    def test_data_driven_extends_hardcoded_detection(self):
+        """数据驱动只增不减：jquery 1.8.3 硬编码 1 条，数据面额外报出 2020-7656 等新 CVE。"""
+        import re as _re
+        E = self._engine()
+        hard = set()
+        for lib_name, pattern in E.LIBRARY_PATTERNS:
+            m = _re.search(pattern, "/static/jquery-1.8.3.min.js", _re.IGNORECASE)
+            if not m:
+                continue
+            pv = E._parse_version(m.group(1))
+            if not pv:
+                continue
+            for (name, low, high, cve, _sev, _r) in E.KNOWN_VULNERABLE_RANGES:
+                if name == lib_name and low <= pv <= high:
+                    hard.add(cve)
+                    break
+        assert hard, "硬编码回退表应命中 jquery 1.8.3"
+        rjs = E._match_retirejs("/static/jquery-1.8.3.min.js")
+        if not rjs:
+            pytest.skip("retire.js 数据文件缺失（thirdparty/retirejs/）")
+        rjs_cves = {h[2] for h in rjs}
+        assert len(rjs_cves) > len(hard), "数据驱动未扩展检出面"
+        assert "CVE-2020-7656" in rjs_cves

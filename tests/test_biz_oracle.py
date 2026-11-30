@@ -14,7 +14,7 @@ import asyncio
 import json
 
 from vulnclaw.engines.biz_oracle_engines import DualSessionOracleEngine
-from vulnclaw.ai.v100.phases import phases_taskgen
+from vulnclaw.ai.orchestration.phases import phases_taskgen
 from vulnclaw.config.settings import settings
 from vulnclaw.core.biz_oracle.diff_oracle import dual_session_probe, oracle_verdict
 from vulnclaw.core.biz_oracle.identity_matrix import IdentityMatrix

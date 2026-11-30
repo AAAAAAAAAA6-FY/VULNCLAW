@@ -247,7 +247,7 @@ def test_default_oracle_rules():
 
 def test_write_candidates_keeps_only_reversible_by_default(monkeypatch):
     """默认只保留可逆动作（领券）；不可逆（下单/支付）全部排除。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import _collect_write_candidates
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _collect_write_candidates
 
     monkeypatch.setattr(settings, "sequence_endpoint_allowlist", "", raising=False)
     monkeypatch.setattr(settings, "sequence_allow_financial", False, raising=False)
@@ -268,7 +268,7 @@ def test_write_candidates_keeps_only_reversible_by_default(monkeypatch):
 
 def test_write_candidates_respects_allowlist(monkeypatch):
     """白名单非空时只跑显式指定的端点。"""
-    from vulnclaw.ai.v100.phases.phases_taskgen import _collect_write_candidates
+    from vulnclaw.ai.orchestration.phases.phases_taskgen import _collect_write_candidates
 
     monkeypatch.setattr(settings, "sequence_endpoint_allowlist", "coupon/claim", raising=False)
     out = _collect_write_candidates({

@@ -35,7 +35,7 @@ import re
 
 import pytest
 
-from vulnclaw.ai.v100.phases import phases_executor as pe
+from vulnclaw.ai.orchestration.phases import phases_executor as pe
 from vulnclaw.engines import input_content_engines as ice
 
 PAYLOAD = "VL_UPLOAD_RECEIPT_PAYLOAD_20261105"

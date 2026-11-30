@@ -25,6 +25,24 @@ def _report(*vulns):
     return {"target": "http://t.local", "vulnerabilities": list(vulns)}
 
 
+def test_payload_carries_judge_provenance_when_present(capsys):
+    """验收口径要能回答「这些结论是工具下的还是自研猜的」——召回单独看会误导。"""
+    rep = _report(_vuln("存储型XSS"))
+    rep["judge_provenance"] = {"total": 4, "tool": 3, "builtin": 1, "unknown": 0,
+                               "tool_share": 0.75, "by_tool": {"nuclei": 3}}
+    gt_check.score(rep, _GT, min_recall=0.0, as_json=True)
+    payload = gt_check._last_payload["payload"]
+    jp = payload["judge_provenance"]
+    assert (jp["tool"], jp["builtin"], jp["tool_share"]) == (3, 1, 0.75), jp
+    assert jp["by_tool"] == {"nuclei": 3}
+
+
+def test_payload_omits_judge_provenance_when_absent():
+    """老报告没有该字段 ⇒ 不得凭空写入 0（会把「没统计」读成「全是自研」）。"""
+    gt_check.score(_report(_vuln("存储型XSS")), _GT, min_recall=0.0, as_json=True)
+    assert "judge_provenance" not in gt_check._last_payload["payload"]
+
+
 def _vuln(type_name, severity="High", url="http://t.local/a", param="p"):
     return {"type": type_name, "severity": severity, "url": url, "parameter": param}
 

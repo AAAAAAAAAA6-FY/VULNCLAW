@@ -375,3 +375,64 @@ def test_both_paths_agree_on_same_secret(engine):
             f"密钥 {sec!r}: check 路径={via_check!r} / scan 路径={via_scan!r}"
             f" ⇒ 两条路径结论不一致，其中一条已失效"
         )
+
+
+# ============================================================
+# 5. PyJWT 接线（2026-11-24 Top5 接线一，docs/reports/ADOPTION_WIRING_LIBS.md）：
+#    解析 / exp/nbf / alg none / kid 注入判定由 PyJWT 承担；70 弱密钥表暴力路径不变。
+# ============================================================
+def _run(coro):
+    """本文件本节专用：asyncio.run 包装（与 offline_oracle 文件的 _run 同形）。"""
+    import asyncio
+    return asyncio.run(coro)
+def test_analyze_jwt_alg_none_via_pyjwt(engine):
+    """alg=none 判定走 PyJWT 解析层：结构确认 + 签名段为空（PyJWT 2.x 验签层硬拒 none）。"""
+    import jwt as jwt_lib
+
+    tok = jwt_lib.encode({"sub": "1"}, None, algorithm="none")
+    analysis = _run(engine._analyze_jwt(tok, None))
+    types = [v["type"] for v in analysis["vulnerabilities"]]
+    assert "alg: none 算法混淆" in types, types
+    assert analysis["header"].get("alg") == "none", analysis["header"]
+
+
+def test_analyze_jwt_expired_and_nbf_via_pyjwt(engine):
+    """exp 过期 / nbf 未生效判定由 PyJWT claim 校验承担（ImmatureSignatureError 语义）。"""
+    import time as _time
+    import jwt as jwt_lib
+
+    now = int(_time.time())
+    tok_exp = jwt_lib.encode({"sub": "1", "exp": now - 3600}, "secret", algorithm="HS256")
+    a1 = _run(engine._analyze_jwt(tok_exp, None))
+    assert any("已过期" in v["type"] for v in a1["vulnerabilities"]), a1["vulnerabilities"]
+
+    tok_nbf = jwt_lib.encode({"sub": "1", "nbf": now + 3600}, "secret", algorithm="HS256")
+    a2 = _run(engine._analyze_jwt(tok_nbf, None))
+    assert any("nbf" in v["type"] for v in a2["vulnerabilities"]), a2["vulnerabilities"]
+
+    assert engine._pyjwt_claim_verdicts(tok_exp) == (True, False)
+    assert engine._pyjwt_claim_verdicts(tok_nbf) == (False, True)
+
+
+def test_analyze_jwt_kid_as_key_confirmed_by_pyjwt(engine):
+    """kid 注入 PyJWT 判定：kid 直接作为 HMAC 密钥验签通过 ⇒ Critical 实锤（新增检测面）。"""
+    import jwt as jwt_lib
+
+    kid = "topsecretkid"
+    tok = jwt_lib.encode({"sub": "1"}, kid, algorithm="HS256", headers={"kid": kid})
+    analysis = _run(engine._analyze_jwt(tok, None))
+    types = [v["type"] for v in analysis["vulnerabilities"]]
+    assert "KID 即密钥（PyJWT 验签确认）" in types, types
+
+
+def test_analyze_jwt_parse_fallback_without_pyjwt(engine):
+    """PyJWT 缺失（_get_jwt_lib 注入 None）⇒ 回落手搓解析，弱密钥判定不丢（检测面不减）。"""
+    tok = _hs256_token_stdlib("redis")
+    engine._get_jwt_lib = staticmethod(lambda: None)
+    try:
+        analysis = _run(engine._analyze_jwt(tok, None))
+        types = [v["type"] for v in analysis["vulnerabilities"]]
+        assert "弱密钥爆破" in types, types
+        assert analysis["header"].get("alg") == "HS256", analysis["header"]
+    finally:
+        del engine._get_jwt_lib  # 恢复类级 staticmethod

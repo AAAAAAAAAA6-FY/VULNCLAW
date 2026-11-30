@@ -302,7 +302,7 @@ def test_verify_contract_keys_present(monkeypatch):
 # ---------------- 5. 开关回滚 ----------------
 
 def test_community_line_switch_off(monkeypatch):
-    from vulnclaw.ai.v100.phases import phases_taskgen as _ptg
+    from vulnclaw.ai.orchestration.phases import phases_taskgen as _ptg
     monkeypatch.setattr(settings, "nuclei_community_line", False)
     h = _ptg._run_nuclei_community_line
     async def _stub(self):

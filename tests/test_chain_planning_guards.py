@@ -29,15 +29,15 @@ import hashlib
 
 import pytest
 
-from vulnclaw.ai.v100.planning.capabilities import (
+from vulnclaw.ai.orchestration.planning.capabilities import (
     Capability,
     canonical_facts,
     build_capabilities,
     parse_chain_paths,
     seed_is_usable,
 )
-from vulnclaw.ai.v100.planning.chain_verifier import execute_chain, verify_chain
-from vulnclaw.ai.v100.planning.planner import AttackChain, ChainStep, plan_goal
+from vulnclaw.ai.orchestration.planning.chain_verifier import execute_chain, verify_chain
+from vulnclaw.ai.orchestration.planning.planner import AttackChain, ChainStep, plan_goal
 
 SSRF = {"type": "SSRF", "url": "http://t/f?u=1", "parameter": "u",
         "evidence": "回显 http://127.0.0.1:6379/"}
@@ -86,7 +86,7 @@ def test_planner_and_verifier_share_one_fact_dialect():
 def test_blocking_facts_does_not_misreport_reachable_facts():
     """可达闭包也必须归一：否则会把"其实可达"的事实报成阻塞项（原因与事实相反）。"""
     caps = build_capabilities(None, [SSRF])
-    from vulnclaw.ai.v100.planning.planner import blocking_facts
+    from vulnclaw.ai.orchestration.planning.planner import blocking_facts
 
     blockers = blocking_facts(["access:internal_service"], ["finding:SSRF"], caps)
     assert blockers == [], "SSRF finding 已确立前置 ⇒ 目标不应被报成封锁"
@@ -141,7 +141,7 @@ def test_adjudicate_reads_wrapped_result_shape():
     修复前只读扁平 `r["executed"]` ⇒ 真执行路径下每一步都读不到 ⇒ 全判 inconclusive
     ⇒ 整链永不 proven（"接上了却永远证明不了"）。
     """
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     res = {"executed": True, "results": [
         {"capability": "a", "result": {"executed": True}},
@@ -154,7 +154,7 @@ def test_adjudicate_reads_wrapped_result_shape():
 
 def test_adjudicate_wrapped_failure_is_not_proven():
     """包裹形态里某步为假 ⇒ 不得 proven，且失败步要能被点名。"""
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     res = {"executed": True, "results": [
         {"capability": "a", "result": {"executed": True}},
@@ -167,7 +167,7 @@ def test_adjudicate_wrapped_failure_is_not_proven():
 
 
 def test_adjudicate_error_inside_result_counts_as_failure():
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     res = {"executed": True, "results": [
         {"capability": "a", "result": {"executed": True, "error": "boom"}},
@@ -177,7 +177,7 @@ def test_adjudicate_error_inside_result_counts_as_failure():
 
 def test_adjudicate_flat_shape_still_supported():
     """扁平形态（既有测试/外部调用方）不得被这次修复破坏。"""
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     res = {"executed": True, "results": [
         {"capability": "a", "executed": True},
@@ -201,7 +201,7 @@ def test_runner_zero_result_is_not_success():
 
     修复前：只要没抛异常就 `executed=True` ⇒ "什么都没证明"被记成"执行成功"。
     """
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     class _O:
         async def _chain_ssrf(self, f):
@@ -213,7 +213,7 @@ def test_runner_zero_result_is_not_success():
 
 
 def test_runner_positive_result_is_success():
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     class _O:
         async def _chain_ssrf(self, f):
@@ -231,7 +231,7 @@ def test_runner_positive_result_is_success():
 ])
 def test_outcome_predicate_is_fail_closed(value, expect):
     """判据必须 fail-closed：执行器没明确表态 ⇒ 一律不算成立。"""
-    from vulnclaw.ai.v100.planning.line import _outcome_is_proven
+    from vulnclaw.ai.orchestration.planning.line import _outcome_is_proven
 
     assert _outcome_is_proven(value) is expect
 
@@ -298,7 +298,7 @@ async def test_auto_report_but_unproven_chain_goes_to_pending(monkeypatch):
 
     这是 P0-1b 的行为级断言：`proven_ids` 算出后必须真的参与裁决。
     """
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     monkeypatch.setattr(L, "_flag", _all_on_flags)
     # runner 全部返回 0（执行器无法证明任何一步）
@@ -325,7 +325,7 @@ async def _zero_runner(step):
 @pytest.mark.asyncio
 async def test_proven_chain_still_reports(monkeypatch):
     """正对照：执行器真的证明每步 ⇒ auto 分支照旧入报告（闸不能把对的也拦掉）。"""
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     monkeypatch.setattr(L, "_flag", _all_on_flags)
     monkeypatch.setattr(L, "_make_step_runner",
@@ -352,7 +352,7 @@ async def _one_runner(step):
 # ============================================================
 def test_seed_forwards_origin_finding_values():
     """有 origin finding ⇒ 转发其真实取值；没有 ⇒ 留空（绝不编造）。"""
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     seed = {"url": "http://t/f?u=1", "parameter": "u", "evidence": "回显 127.0.0.1:6379"}
     got = L._step_to_finding_seed(_Step(), seed)
@@ -366,7 +366,7 @@ def test_seed_forwards_origin_finding_values():
 
 def test_seed_lookup_finds_origin_by_requires():
     """链首步 requires 由哪条 finding 确立 ⇒ 那就是 origin（找不到就 None）。"""
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     ch = AttackChain(id="c", goal="g", steps=[
         ChainStep(capability_id="chain:ssrf_internal_access",
@@ -395,7 +395,7 @@ def _chain_with(produces):
     (("token:session",), "Medium"),
     (("visited:/x",), "Low"),])
 def test_severity_reflects_demonstrated_impact(produces, expect):
-    from vulnclaw.ai.v100.planning.line import chains_to_findings
+    from vulnclaw.ai.orchestration.planning.line import chains_to_findings
 
     f = chains_to_findings([_chain_with(produces)], target="http://t")[0]
     assert f["severity"] == expect
@@ -405,7 +405,7 @@ def test_severity_reflects_demonstrated_impact(produces, expect):
 
 def test_severity_is_title_five_tier():
     """存储约定：必须是 Title 五档之一（`tests/test_severity_hygiene.py` 同口径）。"""
-    from vulnclaw.ai.v100.planning.line import chains_to_findings
+    from vulnclaw.ai.orchestration.planning.line import chains_to_findings
 
     TITLE5 = {"Critical", "High", "Medium", "Low", "Info"}
     for produces in (("access:webshell",), ("role=admin",), ("visited:/x",)):
@@ -418,7 +418,7 @@ def test_severity_is_title_five_tier():
 @pytest.mark.asyncio
 async def test_ssrf_final_step_without_oob_token_yields_nothing(monkeypatch):
     """无已确认回连标记 ⇒ 因果绑定缺 ⇒ **不得**产出 finding（fail-closed）。"""
-    import vulnclaw.ai.v100.phases.phases_executor as pe
+    import vulnclaw.ai.orchestration.phases.phases_executor as pe
 
     async def _get(url, **kw):
         return (200, "redis_version:7.0.0", {})
@@ -442,7 +442,7 @@ async def test_ssrf_final_step_without_oob_token_yields_nothing(monkeypatch):
 @pytest.mark.asyncio
 async def test_ssrf_final_step_consumes_confirmed_oob_token(monkeypatch):
     """有已确认 token ⇒ 判据拿到因果绑定 ⇒ 才允许产出（且严重性按已证命题）。"""
-    import vulnclaw.ai.v100.phases.phases_executor as pe
+    import vulnclaw.ai.orchestration.phases.phases_executor as pe
 
     async def _get(url, **kw):
         return (200, "redis_version:7.0.0", {})
@@ -470,7 +470,7 @@ async def test_ssrf_final_step_consumes_confirmed_oob_token(monkeypatch):
 @pytest.mark.asyncio
 async def test_ssrf_unconfirmed_flag_alone_is_not_enough(monkeypatch):
     """只置了 confirmed 标志但没有 token ⇒ 仍不得产出（缺 token 就是缺绑定）。"""
-    import vulnclaw.ai.v100.phases.phases_executor as pe
+    import vulnclaw.ai.orchestration.phases.phases_executor as pe
 
     async def _get(url, **kw):
         return (200, "redis_version:7.0.0", {})
@@ -497,8 +497,8 @@ async def test_ssrf_unconfirmed_flag_alone_is_not_enough(monkeypatch):
 @pytest.mark.asyncio
 async def test_fallback_dispatch_applies_evidence_gate(monkeypatch):
     """能力图解析不出路径 ⇒ 走兜底；兜底**也**必须跳过不可用种子。"""
-    from vulnclaw.ai.v100.planning import capabilities as capmod
-    from vulnclaw.ai.v100.phases import phases_executor as pe
+    from vulnclaw.ai.orchestration.planning import capabilities as capmod
+    from vulnclaw.ai.orchestration.phases import phases_executor as pe
     from vulnclaw.core.settings import settings
 
     monkeypatch.setattr(settings, "enable_chain_router", True, raising=False)
@@ -577,7 +577,7 @@ async def test_real_execute_chain_into_adjudicate(monkeypatch):
 
     这条是 P0-1a 的集成版守卫：单测各自绿、接起来断掉，是这类缺陷的典型形态。
     """
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     caps = build_capabilities(None, [SSRF])
     ch = plan_goal("internal", ["access:internal_service"], caps,
@@ -601,7 +601,7 @@ async def test_real_execute_chain_into_adjudicate(monkeypatch):
 @pytest.mark.asyncio
 async def test_real_execute_chain_zero_runner_never_proven(monkeypatch):
     """执行器全返回 0 ⇒ 整链绝不 proven（P0-1c + P0-1a 的联合守卫）。"""
-    from vulnclaw.ai.v100.planning import line as L
+    from vulnclaw.ai.orchestration.planning import line as L
 
     caps = build_capabilities(None, [SSRF])
     ch = plan_goal("internal", ["access:internal_service"], caps,
@@ -623,7 +623,7 @@ async def test_real_execute_chain_zero_runner_never_proven(monkeypatch):
 
 def test_public_exports_intact():
     """导出面不得缩水（既有调用方按名导入）。"""
-    import vulnclaw.ai.v100.planning as P
+    import vulnclaw.ai.orchestration.planning as P
 
     for name in ("Capability", "build_capabilities", "produce_index",
                  "read_capabilities", "ChainStep", "AttackChain", "plan_goal",
@@ -631,7 +631,7 @@ def test_public_exports_intact():
                  "execute_chain", "CHAIN_VULN_TYPE", "chains_to_findings",
                  "initial_facts_for", "run_chain_planner_line"):
         assert name in P.__all__, "%s 从导出面消失" % name
-    from vulnclaw.ai.v100.planning.capabilities import __all__ as cap_all
+    from vulnclaw.ai.orchestration.planning.capabilities import __all__ as cap_all
 
     for name in ("canonical_facts", "seed_is_usable", "CHAIN_CAPABILITIES",
                  "parse_chain_paths", "path_is_evidence_backed"):
