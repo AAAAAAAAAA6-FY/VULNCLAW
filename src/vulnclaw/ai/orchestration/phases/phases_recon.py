@@ -1169,14 +1169,20 @@ async def _deep_recon_internal(self, brief: dict, domain: str):
                         "      ⚠️ [低档文件线] 未完成（crlf/takeover 引擎走自研兜底）: %s", _lo_exc)
             if results:
                 logger.info(f"      🔬 AI正在过滤 {len(results)} 条nuclei结果...")
+                from vulnclaw.modules.vuln_scanner.verify_ai import attach_leak_content_evidence, leak_gate_blocks
                 from vulnclaw.core.tool_triage import should_land, tool_finding
-                for item in await verify_nuclei_with_ai_async(results, self.target):
+                for item in await attach_leak_content_evidence(
+                        await verify_nuclei_with_ai_async(results, self.target), self.target):
                     # 2026-11-19：不再按 ai_verdict == "真实漏洞" 丢弃工具命中。
                     # 旧判据在 AI 降级/未配置时（verify_ai.py:512-525 写「待复核（…）」）
                     # 会把全部 nuclei 命中丢光；反向又给 AI 幻觉盖章。现在一律落库，
                     # 带 judged_by="tool:nuclei" + template_id，AI 表态进 ai_triage
                     # （口径见 core/tool_triage.py）。AI 说疑似误报 ⇒ 降档 + noise_reason，不消失。
                     if not should_land(item):
+                        continue
+                    # P2-7 G4（fp_gate）：泄露类命中须有内容取证，纯路径枚举不落漏洞账。
+                    if leak_gate_blocks(item):
+                        logger.debug(f"[leak-gate] 跳过纯枚举泄露命中: {item.get('template')}")
                         continue
                     self._add_finding(tool_finding(item, self.target, source="nuclei"))
                     self._nuclei_findings += 1

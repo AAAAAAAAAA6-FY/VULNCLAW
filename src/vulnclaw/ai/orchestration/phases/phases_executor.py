@@ -2799,10 +2799,15 @@ async def _execute_cve_scan(self, task: Dict) -> Optional[Dict]:
             logger.info(f"🎯 [CVE任务] 未命中（{len(cve_ids)} 个 CVE 模板均无匹配）")
             return None
         from vulnclaw.core.tool_triage import should_land, tool_finding
-        for item in await verify_nuclei_with_ai_async(results, target):
+        from vulnclaw.modules.vuln_scanner.verify_ai import attach_leak_content_evidence, leak_gate_blocks
+        for item in await attach_leak_content_evidence(
+                await verify_nuclei_with_ai_async(results, target), target):
             # 工具命中一律落库（口径见 core/tool_triage.py）：AI 表态只改 ai_triage/severity，
             # 不决定是否入报告。旧实现按 ai_verdict != "真实漏洞" 丢弃，AI 缺席即全丢。
             if not should_land(item):
+                continue
+            # P2-7 G4（fp_gate）：泄露类命中须有内容取证，纯路径枚举不落漏洞账。
+            if leak_gate_blocks(item):
                 continue
             finding = tool_finding(
                 item, target, source="cve_index_nuclei", type_prefix="CVE")
