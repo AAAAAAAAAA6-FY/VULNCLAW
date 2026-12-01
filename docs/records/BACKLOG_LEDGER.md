@@ -140,3 +140,8 @@
 | 项 | 状态 | 证据 |
 |---|---|---|
 | Natas 链 natas19 | **已结（sid=119 首段命中）** | PHPSESSID 1-640 顺序爆破（1.05s 间隔合规，233s 内命中 sid=119 "You are an admin"）→ **AUTH19=200，密码 qvwtMqAcVSBlf7HE3sw9pljhqqPF9MMT**；v1 的 admin 判定误匹配页面文案已修正为精确匹配。CTF 计划已回填 natas18/19（剩余 natas20-33 为会话定时攻击类，留下窗）。链进度：**natas0-19 全解（20 关）**。 |
+
+### 附4 追记5（21:00，natas20/21 破关）
+| 项 | 状态 | 证据 |
+|---|---|---|
+| Natas 链 natas20/21 | **已结（会话文件换行注入）** | natas20 密码经 natas19 会话 hex(id+'-admin') 爆破 n=281 命中（573s 合规）；natas21 经自定义会话存储换行注入 name="x\nadmin 1"（源码 file_get_contents 按 \n 切行、空格切 key/value）→ "You are an admin" → **AUTH21=200，密码 7meHZ1l2zPoK2v1qfTUxq4Ydfja4UlmU**。链进度：**natas0-21 全解（22 关）**；CTF 计划回填 natas20/21（剩余 natas22-33）。 |
