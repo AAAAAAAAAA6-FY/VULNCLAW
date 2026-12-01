@@ -17,7 +17,7 @@ from urllib.parse import urljoin
 
 from vulnclaw.core.logger import audit_suppressed, logger
 from vulnclaw.core.settings import settings
-from vulnclaw.core.utils import async_post, limit_response_size
+from vulnclaw.core.utils import async_get, async_post, limit_response_size
 from vulnclaw.ai.core import get_llm_client, get_configured_ai_models, LLMClient
 from typing import Dict, List, Optional
 
@@ -648,6 +648,79 @@ async def verify_nuclei_with_ai_async(
             verified_results.extend(batch)
 
     return verified_results
+
+
+# ============================================================
+# ============================================================
+# P2-7 G4（fp_gate，2026-12-01）：泄露类命中内容取证门 —— 回显/枚举 ≠ 漏洞。
+# nuclei 泄露类模板（.env/credentials/backup…）命中只证明「路径存在/被引用」，
+# 不证明「真实敏感内容可取」。attach_leak_content_evidence 对泄露类命中 GET
+# matched URL 一次：200 且响应含凭据型 KEY=value 赋值（口径与
+# engines/input_content_engines._ENV_CREDENTIAL_NAME_SEGMENTS 同族）或备份魔数
+# ⇒ 补 leak_content_evidence；取不到 ⇒ 纯路径枚举，leak_gate_blocks 在落库点
+# 跳过。t08/t40 实证：codeigniter-env 命中以「路径命中」直接落 High，无内容取证。
+# ============================================================
+_LEAK_TEMPLATE_TOKEN_RE = re.compile(
+    r"(env|credentials|credential|backup|dump|secret|passwd|password|creds|db_config|database_conf)", re.I)
+
+_CRED_ASSIGN_RE = re.compile(
+    r"(?im)^[A-Za-z_][A-Za-z0-9_]*("
+    r"KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|CREDENTIAL|PRIVATE|"
+    r"DB_PASS|API_KEY|ACCESS_KEY)[A-Za-z0-9_]*\s*=\s*\S")
+
+_BACKUP_MAGIC_RE = re.compile(r"(^PK\x03\x04|INSERT INTO\s|CREATE TABLE\s|DROP TABLE\s)")
+
+
+def is_leak_finding(item):
+    """泄露类命中识别：模板 id / info 含泄露类结构 token（非 CVE 编号形态）。"""
+    if not isinstance(item, dict):
+        return False
+    blob = " ".join(str(item.get(k) or "") for k in ("template", "info"))
+    return bool(_LEAK_TEMPLATE_TOKEN_RE.search(blob))
+
+
+def _looks_like_leak_content(text: str) -> bool:
+    """响应体含真实敏感内容形态（凭据型赋值 / 备份魔数），而非引用文案。"""
+    if not text:
+        return False
+    return bool(_CRED_ASSIGN_RE.search(text) or _BACKUP_MAGIC_RE.search(text))
+
+
+async def attach_leak_content_evidence(results: List[Dict], target_url: str) -> List[Dict]:
+    """对泄露类命中补内容取证（只读 GET matched URL 一次，取证写 leak_content_evidence）。
+
+    fail-closed：取不到（异常/非 200/无敏感形态）⇒ leak_content_evidence=""，
+    由 leak_gate_blocks 在落库点判定跳过。非泄露类命中原样通过（零改动零请求）。
+    """
+    if not results:
+        return results
+    for item in results:
+        if not is_leak_finding(item):
+            continue
+        matched = str(item.get("matched") or item.get("url") or "").strip()
+        excerpt = ""
+        if matched.lower().startswith(("http://", "https://")):
+            try:
+                resp = await async_get(matched, session=None, timeout=10, no_retry=True)
+                if isinstance(resp, tuple):
+                    status = resp[0] if len(resp) > 0 else 0
+                    text = str(resp[1] or "") if len(resp) > 1 else ""
+                else:
+                    status = getattr(resp, "status", 0)
+                    text = ""
+                if status == 200 and _looks_like_leak_content(text):
+                    excerpt = text[:200]
+            except Exception as _lc:  # noqa: BLE001 - 取证失败 = 无证据，如实留痕
+                logger.debug(f"[leak-gate] 内容取证失败: {_lc}")
+        item["leak_content_evidence"] = excerpt
+    return results
+
+
+def leak_gate_blocks(item) -> bool:
+    """泄露类命中且无内容取证 ⇒ 纯路径枚举，落库点应跳过（不产漏洞结论）。"""
+    if not is_leak_finding(item):
+        return False
+    return not str(item.get("leak_content_evidence") or "").strip()
 
 
 # ============================================================

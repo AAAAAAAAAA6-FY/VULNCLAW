@@ -150,14 +150,18 @@ class FileUploadEngine(BaseEngine):
         param_hit = str(param or '').strip().lower() in upload_param_names
         if not (path_hit or param_hit):
             return None
-        if path_hit and not param_hit:
-            body_text = normal_resp[1] if isinstance(normal_resp, tuple) and len(normal_resp) > 1 and isinstance(normal_resp[1], str) else ''
-            has_upload_form = bool(
-                re.search(r'(?i)<form[^>]+enctype\s*=\s*["\']?multipart/form-data', body_text)
-                or re.search(r'(?i)<input[^>]+type\s*=\s*["\']?file', body_text)
-            )
-            if not has_upload_form:
-                return None
+        # P2-7 负例 FP 判别门（2026-12-01，fp_gate）：纯枚举 ≠ 漏洞。
+        # 参数名命中 upload_param_names（param=file 巧合）不构成上传面证据——
+        # 8092 首页实测只有 <a href="/upload"> 链接、无任何表单，param 命名巧合
+        # 曾让「文件上传端点发现」绕过表单校验落报告（t08/t40）。表单证据改为
+        # 无条件要求：无 multipart 表单/file 输入框 ⇒ 不产出。
+        body_text = normal_resp[1] if isinstance(normal_resp, tuple) and len(normal_resp) > 1 and isinstance(normal_resp[1], str) else ''
+        has_upload_form = bool(
+            re.search(r'(?i)<form[^>]+enctype\s*=\s*["\']?multipart/form-data', body_text)
+            or re.search(r'(?i)<input[^>]+type\s*=\s*["\']?file', body_text)
+        )
+        if not has_upload_form:
+            return None
         return {
             'url': url,
             'type': '文件上传端点发现',

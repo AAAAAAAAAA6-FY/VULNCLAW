@@ -412,6 +412,21 @@ class XSSEngine(BaseEngine):
                 self.log_debug(f"攻击响应来源判定 {_attack_origin.source}，错误页回显不算可执行反射: {payload[:30]}")
                 return None
             if self._is_xss_reflected(attack_text, payload):
+                # P2-7 负例 FP 判别门（2026-12-01，fp_gate）：回显 ≠ 漏洞。
+                # 非 HTML 响应（text/plain 等）中的回显不构成可执行 XSS：浏览器不会按
+                # HTML 解析该响应，payload 只是落在凭据展示块/文案里。t28 实证：
+                # mega_lab._forgot 以 text/plain 回显 <pre>reset_token=<SCRipt>…</pre>。
+                _ct = ""
+                if isinstance(attack_resp, tuple) and len(attack_resp) > 2 and isinstance(attack_resp[2], dict):
+                    _ct = str(attack_resp[2].get("Content-Type") or attack_resp[2].get("content-type") or "").lower()
+                else:
+                    try:
+                        _ct = str(attack_resp.headers.get("Content-Type") or "").lower()
+                    except Exception:
+                        _ct = ""
+                if "text/html" not in _ct and not _looks_like_html_document(attack_text):
+                    self.log_debug(f"非 HTML 响应中的回显不构成可执行 XSS: {payload[:30]}")
+                    return None
                 evidence = self._extract_reflected_evidence(attack_text, payload)
                 result = {
                     'url': url,

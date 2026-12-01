@@ -2476,12 +2476,19 @@ async def _run_nuclei_community_line(self) -> int:
             logger.info("ℹ️ [Nuclei社区线] 无候选产出（模板健康失败或零命中，fail-closed）")
             return 0
         verified = await verify_nuclei_with_ai_async(results, self.target)
+        # P2-7 G4（fp_gate）：泄露类命中先补内容取证；纯路径枚举由落库点跳过。
+        from vulnclaw.modules.vuln_scanner.verify_ai import attach_leak_content_evidence, leak_gate_blocks
+        verified = await attach_leak_content_evidence(verified, self.target)
         made = 0
         from vulnclaw.core.tool_triage import should_land, tool_finding
         for item in verified:
             # 工具命中一律落库（口径见 core/tool_triage.py）：AI 只影响 ai_triage/severity，
             # 不决定「进不进报告」。旧实现按 ai_verdict != "真实漏洞" 丢弃，AI 缺席即全丢。
             if not should_land(item):
+                continue
+            # G4：泄露类命中无内容取证 ⇒ 纯枚举，不落漏洞账（如实留 debug 留痕）。
+            if leak_gate_blocks(item):
+                logger.debug(f"[leak-gate] 社区线跳过纯枚举泄露命中: {item.get('template')}")
                 continue
             finding = tool_finding(
                 item, self.target, source="nuclei_community", type_prefix="Nuclei社区",

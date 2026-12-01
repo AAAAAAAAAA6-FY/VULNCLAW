@@ -2515,30 +2515,32 @@ class SSTIEngine(BaseEngine):
                             'template_engine': engine,
                         }
                     elif not is_in_normal_response and len(text) < 500:
-                        # Currently: honestly mark context_verified=False, and **must** perform a different calculation once.
+                        # P2-7 负例 FP 判别门（2026-12-01，fp_gate）：单次数字巧合不是证据。
+                        # 二次复核（1337*2→2674）未命中 ⇒ 引擎自己已认定"可能是无关数字"，
+                        # 落 finding 只会把随机 token 撞值类巧合（t28 实证）送进报告。
+                        # 复核命中才算模板计算；未命中如实记日志后不产出。
                         calc_verified = await self._verify_calc(
                             payload, url, param, parsed_query, session, compliant,
                             _deadline=_deadline,
                         )
+                        if not calc_verified:
+                            self.log_debug(f"SSTI-L1 单次巧合（二次复核未命中），尝试下一 payload: {payload}")
+                            continue
                         _ev = f"响应中出现 '{expected}'（{payload} 的算术结果），原响应不包含此值"
-                        if calc_verified:
-                            _ev += "；二次复核 {{1337*2}}→2674 同样命中，排除数字巧合"
-                        else:
-                            _ev += "；二次复核未命中，可能只是页面上的无关数字，需人工确认"
+                        _ev += "；二次复核 {{1337*2}}→2674 同样命中，排除数字巧合"
                         return {
                             'url': url,
                             'parameter': param,
                             'payload': payload,
                             'type': f'SSTI-L1算术检测({engine})',
-                            'severity': 'Medium' if calc_verified else 'Low',
-                            'engine_confidence': '高' if calc_verified else '低',
-                            'confidence': 'high' if calc_verified else 'low',
+                            'severity': 'Medium',
+                            'engine_confidence': '高',
+                            'confidence': 'high',
                             'evidence': _ev,
                             'diff_ratio': 0.5,
                             'engine': engine,
-                            'calc_verified': calc_verified,
+                            'calc_verified': True,
                             'context_verified': False,
-                            'needs_manual': not calc_verified,
                         }
                     else:
                         logger.debug(f"⏭️ SSTI L1 疑似误报: {expected} 在原始响应中已存在或出现在HTML属性中")
