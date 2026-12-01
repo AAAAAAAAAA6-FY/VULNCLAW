@@ -155,3 +155,8 @@
 | 项 | 状态 | 证据 |
 |---|---|---|
 | Natas 链 natas27/28 | **已结** | 26→27：PHP 对象注入（Logger 私有属性 \0Logger\0 序列化 cookie → __destruct 写 img/pwn.php webshell → GET 执行拿 natas27）；27→28：SQL 截断攻击（注册 "natas28"+57空格+"x" 超 varchar(64) 截断 → 用截断行登录 → dumpData(trim) 命中真 natas28 行 → 真密码 Hy5wZLfV... 落账）。**AUTH27/28 逐级 200**。链进度：**natas0-28 全解（29 关）**；剩余 natas29-33（padding oracle/存储型 RCE 等重 crypto 类，留专项时间盒）。CTF 计划回填 natas27/28。 |
+
+### 附4 追记8（21:40，natas28 时间盒暂停）
+| 项 | 状态 | 证据 |
+|---|---|---|
+| Natas 链 natas28（CBC bit-flip） | **时间盒暂停（27 级已解，28 级专项）** | 加密搜索参数确认（AES-CBC base64，plaintext 包裹长度 W+S=52 精确边界）；三版 flip 攻击（单字节扫/定点扫/对齐注入）均未触发可见差异（服务端对损坏块静默容忍，len=970 恒定）——需要精确复刻 published 方法（pad 对齐 + 正确 block 索引 + 错误可见性探测）。已落 checkpoint：_runtime_cache/natas28_cbc_state.json（7 块基线）+ flip 结果 JSON。链进度：**natas0-27 全解（28 关）+ natas28 参数面侦察完毕**；natas28-33 留专项时间盒（每关需 30-60min 精攻）。 |
