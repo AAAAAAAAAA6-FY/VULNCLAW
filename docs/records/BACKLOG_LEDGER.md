@@ -135,3 +135,8 @@
 | 项 | 状态 | 证据 |
 |---|---|---|
 | Natas 链 natas18 | **已结（ORD 语义双通道破关）** | LIKE 前缀通道 pos20 起失效 → 切换 ORD(SUBSTRING(pos,1))=N 二进制搜索语义（每字符 ~7 查询，双确认+三重确认）；全 32 位逐位验证修复（pos16-19/21/25 四处 BINARY-walk 假阳性被 ORD 等值复核纠正）；**AUTH18=200，密码 fDGn2A6Gsc0BUp3bZw0RNXpg0PZt40op**。natas19（session brute 1-640）后台进行中。证据：_runtime_cache/natas18_ord_progress.json + natas18_brute2.log |
+
+### 附4 追记4（20:42，natas19 破关）
+| 项 | 状态 | 证据 |
+|---|---|---|
+| Natas 链 natas19 | **已结（sid=119 首段命中）** | PHPSESSID 1-640 顺序爆破（1.05s 间隔合规，233s 内命中 sid=119 "You are an admin"）→ **AUTH19=200，密码 qvwtMqAcVSBlf7HE3sw9pljhqqPF9MMT**；v1 的 admin 判定误匹配页面文案已修正为精确匹配。CTF 计划已回填 natas18/19（剩余 natas20-33 为会话定时攻击类，留下窗）。链进度：**natas0-19 全解（20 关）**。 |
