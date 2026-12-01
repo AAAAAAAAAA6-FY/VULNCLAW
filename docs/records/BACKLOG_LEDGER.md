@@ -125,3 +125,8 @@
 | 项 | 状态 | 证据 |
 |---|---|---|
 | fp-criteria（回显≠漏洞 4 道门） | **已结（静态重判 FP 3→0）** | G1 XSS 执行上下文门（web_xss_engines.py:414-431 text/plain 不报）/ G2 SSTI 二次复核门（web_injection_engines.py:2517-2534）/ G3 上传表单证据门（input_content_engines.py:141-168）/ G4 泄露内容取证门（verify_ai.py + 三落库点接线）；评测器零改动；11 用例全绿 + 守卫 GUARDS_EXIT=0（test_tool_triage 曾红已修）；静态重判 t08/t28/t40 全转 correct_no_finding + t31 同门转正，**PASS 18→21/40**；实弹边界如实：8092 /.env 真实回凭据时 G4 仍落账（converter "/" 通配归属收窄为 follow-up）。commit ce631fc。 |
+
+### 附4 追记2（20:18，reach-gap 收口）
+| 项 | 状态 | 证据 |
+|---|---|---|
+| P2-7 触达缺口（t18/t25 no_probe_sent） | **已结（归因 + 最小修复建议）** | t18 = engine-not-applicable：挖参只有 query append/replace 两形态（recon.py:3285/3331），path-segment 枚举缺失；t25 = taskgen-drop：hard_lab.py:94 索引只链 profile/1；队列/预算/白名单全部证伪（55/55 任务、idor 在 P0、idor_findings=0 是跑了没中）；附带挖出转换器 probe 口径把「触达零 finding」压成 not_run 的系统性偏差（holdout_from_report.py:200-209）。修复三件套（fixture 1 行 / recon 第三形态另案 / 转换器口径另案）+ 复跑命令在报告。证据：_runtime_cache/reach_gap_report.md |
