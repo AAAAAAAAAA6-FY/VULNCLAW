@@ -97,3 +97,17 @@
 
 > 其余 28 例（corpus_vulhub/gatus/js_library×3/lib_slug/noqa_ble001/risk_propagation/fscan 等）
 > 保持「待 owner RCA」状态——归因方法已验证可复制（分组独立复跑法）。
+
+## 附3：夜间自动推进结算（2026-12-01 05:00–08:40，lead + 7 子代理）
+
+> 用户授权口径：「不要询问我了…能够做的你全部去做」（goal-c80f0bc6）。全程无 commit 红线违反（commit 为用户默认授权的既定决策点）。
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| P1-6 interactsh 公网 E2E | **已结（翻转为 LOOPBACK-OK）** | 真公网 oast.pro 12 轮回环全通 + F1-F5 wire 缺陷钉死 → lead 接管修复 oob_interactsh.py（PEM 注册/单标签 payload/secret poll/CTR 解密/响应级 aes_key），18 用例全绿 + core_imports 守卫绿。证据：_runtime_cache/{p16_e2e_report,interactsh_fix_report}.md |
+| P2-6 CTF 补件 | **已结（归因修正）** | __ctf_scanner__ 非可下载插件（本仓 scan.py 直通执行面）；before MISS 真因 = standard 档 1461+ 任务 QPS=1 撞 1500s 硬超时；fast 档复测批次执行。证据：_runtime_cache/pico_retest/pico_retest_result.md |
+| P2-6 Natas 密码链 | **重大进展（0-17 全解）** | 全链爬取（≤1req/s 合规）：natas16 布尔盲注+BINARY 大小写修正、natas17 SFI 盲注；data_retention 轮转损毁后全链重建+逐级验证；17 项密码已回填 CTF_BENCHMARK_PLAN.md auth 字段；natas18+（会话定时攻击）留待下窗。 |
+| P2-7 40 任务留出集 | **已结（首实弹）** | 命中率 20%（8/40）+ 三杠杆归因；converter-fix 落地后负例 FP 12→1（归档口径）/3（重建口径）、总命中 20%→40%；anchor-inject 静态重判 confirmed 4→18、FP 18→4（诚实边界：5 例触达缺口不伪造）。证据：_runtime_cache/{holdout_eval_result,converter_fix_report,anchor_fix_report}.md |
+| P1-7 尾巴 | **已结** | credential_bridge → auth_session 会话池接线（build_sessions_from_findings），12 新用例 + 存量合跑 20 绿 + 守卫 141 绿。证据：_runtime_cache/auth_wiring_report.md |
+| 全量回归（7 批 commit 后） | **已结（零新增回归）** | exit=1 仅 4 失败 = spa_render×3（浏览器环境）+ jQuery 3.5.0 边界 FP，全部预归因（附2）。前轮 34 失败其余 30 例已随批次消失。 |
+
