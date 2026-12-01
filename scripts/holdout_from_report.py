@@ -118,9 +118,22 @@ def _host_of(url: Any) -> str:
 
 
 def _path_matches(endpoint: str, url_path: str) -> bool:
-    """路径归属：前缀相等（端点 `/logic/vuln/reset` ⊂ finding 的该路径）。"""
+    """路径归属：前缀相等（端点 `/logic/vuln/reset` ⊂ finding 的该路径）。
+
+    2026-12-01 根路径语义钉死（fp-gate follow-up，遗留 1）：端点 "/"
+    只吃根路径发现。修复前该语义只是表达式形状的**巧合**（ep="/" 时
+    `p.startswith(ep + "/")` 恒 False），无任何测试钉住；本行把它变成
+    显式规则。venv 探针实证（归档 finding 形态）：旧表达式对 /.env、
+    /pom.xml 等深层路径本就返回 False——t08/t40 吃到的 .env/上传发现
+    url 形态本就是根路径（"127.0.0.1" 裸主机 / "http://127.0.0.1:8092"），
+    实弹负例拦截由引擎侧 G4 泄露取证门完成（fp_gate_report.md §2）。
+    本收窄保证**未来**任何深层路径发现（/.env、/upload…）都不会落到
+    "/" 任务；其余端点前缀匹配不变（/login 仍吃 /login/xxx）。
+    """
     ep = (endpoint or "/").rstrip("/") or "/"
     p = url_path or "/"
+    if ep == "/":
+        return p == "/"
     return p == ep or p.startswith(ep + "/")
 
 

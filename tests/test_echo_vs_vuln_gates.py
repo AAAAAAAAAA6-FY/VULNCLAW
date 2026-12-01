@@ -220,3 +220,78 @@ def test_file_upload_yaml_negatives_stay_silent():
     for cid in ids:
         assert cid in res, f"缺 case: {cid}"
         assert not res[cid], f"{cid}: 负例被误报 {[f.get('type') for f in res[cid]]}"
+
+# ---------------- fp-gate follow-up: converter "/" attribution narrow ----------------
+
+def _load_holdout_converter():
+    """按文件路径导入 scripts/holdout_from_report.py（与 test_holdout_adapters 同法）。"""
+    import importlib.util
+
+    p = ROOT / "scripts" / "holdout_from_report.py"
+    spec = importlib.util.spec_from_file_location("holdout_from_report", p)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)  # type: ignore
+    return m
+
+
+def test_converter_root_task_never_eats_deep_paths():
+    """"/" 任务不吃深层路径发现：/.env、/upload 的归属必须为 False。
+
+    fp_gate_report.md §6 遗留 1 的收窄：首页负例任务（t08/t40）不得吃到
+    深层路径（/.env 等）的发现——/ 端点只归属根路径。
+    """
+    m = _load_holdout_converter()
+    assert m._path_matches("/", "/.env") is False
+    assert m._path_matches("/", "/upload") is False
+    assert m._path_matches("/", "/pom.xml") is False
+
+
+def test_converter_prefix_task_still_eats_subpaths():
+    """"/login" 仍吃 /login/xxx：收窄只作用于根端点，其余前缀匹配不变。"""
+    m = _load_holdout_converter()
+    assert m._path_matches("/login", "/login/ok") is True
+    assert m._path_matches("/login", "/login") is True
+    assert m._path_matches("/logic/vuln/reset", "/logic/vuln/reset") is True
+
+
+def test_converter_root_path_finding_still_attributed_to_root_task():
+    """根路径发现（裸主机名 "127.0.0.1" / "http://127.0.0.1:8092"）仍归属 "/" 任务。
+
+    t08/t40 归档里两条发现的 url 形态就是根路径；收窄不得改变这一归属。
+    """
+    m = _load_holdout_converter()
+    tasks = [{"task_id": "t_root", "endpoint": "/", "target": "http://127.0.0.1:8092"}]
+    report = {
+        "target": "http://127.0.0.1:8092",
+        "vulnerabilities": [
+            {"url": "127.0.0.1", "type": "Nuclei: Codeigniter .env file was discovered.",
+             "severity": "High",
+             "evidence": "template=codeigniter-env; matched=http://127.0.0.1:8092/.env"},
+            {"url": "http://127.0.0.1:8092", "type": "文件上传端点发现", "severity": "Info",
+             "evidence": "发现文件上传端点: http://127.0.0.1:8092", "parameter": "file"},
+        ],
+    }
+    payload = m.build_from_report(report, tasks)
+    t = payload["tasks"]["t_root"]
+    assert t["status"] == "completed"
+    assert len(t["findings"]) == 2
+    assert t["findings"][0]["type"] == "Nuclei: Codeigniter .env file was discovered."
+
+
+def test_converter_deep_env_finding_not_attributed_to_root_task():
+    """t08/t40 实弹形态回归：url 为 http://host/.env 的发现不得进 "/" 任务。"""
+    m = _load_holdout_converter()
+    tasks = [{"task_id": "t_root", "endpoint": "/", "target": "http://127.0.0.1:8092"}]
+    report = {
+        "target": "http://127.0.0.1:8092",
+        "vulnerabilities": [
+            {"url": "http://127.0.0.1:8092/.env", "type": "环境变量泄露", "severity": "Critical",
+             "evidence": "APP_KEY=..."},
+        ],
+    }
+    payload = m.build_from_report(report, tasks)
+    t = payload["tasks"]["t_root"]
+    assert t["status"] == "not_run"
+    assert t["findings"] == []
+    assert t["probes"] == []
+
