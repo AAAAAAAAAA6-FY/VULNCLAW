@@ -130,3 +130,8 @@
 | 项 | 状态 | 证据 |
 |---|---|---|
 | P2-7 触达缺口（t18/t25 no_probe_sent） | **已结（归因 + 最小修复建议）** | t18 = engine-not-applicable：挖参只有 query append/replace 两形态（recon.py:3285/3331），path-segment 枚举缺失；t25 = taskgen-drop：hard_lab.py:94 索引只链 profile/1；队列/预算/白名单全部证伪（55/55 任务、idor 在 P0、idor_findings=0 是跑了没中）；附带挖出转换器 probe 口径把「触达零 finding」压成 not_run 的系统性偏差（holdout_from_report.py:200-209）。修复三件套（fixture 1 行 / recon 第三形态另案 / 转换器口径另案）+ 复跑命令在报告。证据：_runtime_cache/reach_gap_report.md |
+
+### 附4 追记3（20:30，natas18 破关）
+| 项 | 状态 | 证据 |
+|---|---|---|
+| Natas 链 natas18 | **已结（ORD 语义双通道破关）** | LIKE 前缀通道 pos20 起失效 → 切换 ORD(SUBSTRING(pos,1))=N 二进制搜索语义（每字符 ~7 查询，双确认+三重确认）；全 32 位逐位验证修复（pos16-19/21/25 四处 BINARY-walk 假阳性被 ORD 等值复核纠正）；**AUTH18=200，密码 fDGn2A6Gsc0BUp3bZw0RNXpg0PZt40op**。natas19（session brute 1-640）后台进行中。证据：_runtime_cache/natas18_ord_progress.json + natas18_brute2.log |
