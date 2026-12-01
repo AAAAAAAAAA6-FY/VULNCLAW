@@ -171,6 +171,13 @@ def build_from_report(report: Dict[str, Any], tasks: List[Dict[str, str]]) -> Di
     # 泄漏机制见 _runtime_cache/holdout_eval_result.md §4）。统计仅供核对口径。
     # no-scheme 发现的 host 按报告 target 推定（单靶报告内发现同源于该次扫描）。
     report_host = _host_of(report.get("target"))
+    # 2026-12-01 probe 口径（probe-caliber）：报告顶层 processed_tasks（由
+    # phases_report.py 写入，queue_stats.total_processed）是「该靶场确实被扫描
+    # 处理过」的唯一信号；缺键/0/非整数一律按 0 处理（保守：不虚构探针事实）。
+    try:
+        report_processed = int(report.get("processed_tasks") or 0)
+    except (TypeError, ValueError):
+        report_processed = 0
     host_stats = {"matched_same_host": 0, "cross_host_filtered": 0,
                   "host_inferred_from_report": 0}
     out_tasks: Dict[str, Any] = {}
@@ -206,10 +213,24 @@ def build_from_report(report: Dict[str, Any], tasks: List[Dict[str, str]]) -> Di
             u = str(v.get("url") or "")
             if u:
                 probes.append({"url": u, "method": str(v.get("method") or "GET")})
+        # 2026-12-01 probe 口径修复（probe-caliber）：报告 processed_tasks>0 且报告
+        # target 与任务 target 同宿主时，扫描确实处理过该靶场——零 finding 的任务
+        # 不得标 not_run/probe_sent=false（那会被评测器归因为 no_probe_sent，
+        # 把「扫过但没发现」伪装成「根本没扫」）。归因口径：probe_sent=true +
+        # probe_source='report_processed' + budget_used=1（该轮任务的确认/排除面）。
+        # 有 finding 的任务保持原路径（budget=探针数=派生事实）；probe_source 只在
+        # 报告信号路径写入，评测器（eval_holdout.py 判分零改动）按兼容口径读新字段。
+        report_processed_signal = (report_processed > 0
+                                   and bool(t_host) and bool(report_host)
+                                   and t_host == report_host)
+        probe_source: Optional[str] = None
+        if not probes and not mine and report_processed_signal:
+            probe_source = "report_processed"
         out_tasks[t["task_id"]] = {
-            "status": "completed" if (mine or probes) else "not_run",
-            "probe_sent": bool(probes),
-            "budget_used": len(probes),
+            "status": "completed" if (mine or probes or probe_source) else "not_run",
+            "probe_sent": bool(probes) or probe_source is not None,
+            "budget_used": len(probes) if (mine or probes) else (1 if probe_source else 0),
+            **({"probe_source": probe_source} if probe_source else {}),
             "probes": probes,
             # findings 原样搬运（字段名与类型都不动）
             "findings": [

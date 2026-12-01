@@ -295,3 +295,64 @@ def test_converter_deep_env_finding_not_attributed_to_root_task():
     assert t["findings"] == []
     assert t["probes"] == []
 
+
+# ---------------- probe caliber: report-processed 信号（2026-12-01） ----------------
+
+
+def test_converter_processed_signal_marks_zero_finding_tasks_completed():
+    """报告 processed_tasks>0 且 target 匹配：零 finding 任务标 probe_sent=true。"""
+    m = _load_holdout_converter()
+    tasks = [
+        {"task_id": "t_a", "endpoint": "/waf_sqli", "target": "http://127.0.0.1:8091"},
+        {"task_id": "t_b", "endpoint": "/logic/vuln/charge", "target": "http://127.0.0.1:8091"},
+    ]
+    report = {"target": "http://127.0.0.1:8091", "processed_tasks": 9, "vulnerabilities": []}
+    payload = m.build_from_report(report, tasks)
+    for tid in ("t_a", "t_b"):
+        t = payload["tasks"][tid]
+        assert t["status"] == "completed", (tid, t)
+        assert t["probe_sent"] is True, (tid, t)
+        assert t["budget_used"] > 0, (tid, t)
+        assert t["probe_source"] == "report_processed", (tid, t)
+        assert t["probes"] == [] and t["findings"] == [], (tid, t)
+
+
+def test_converter_without_processed_signal_keeps_not_run():
+    """无 processed 信号（缺键或 =0）：零 finding 任务保持 not_run 原样。"""
+    m = _load_holdout_converter()
+    tasks = [{"task_id": "t_a", "endpoint": "/waf_sqli", "target": "http://127.0.0.1:8091"}]
+    for report in ({'target': 'http://127.0.0.1:8091', 'vulnerabilities': []},
+                   {'target': 'http://127.0.0.1:8091', 'processed_tasks': 0, 'vulnerabilities': []}):
+        payload = m.build_from_report(report, tasks)
+        t = payload["tasks"]["t_a"]
+        assert t["status"] == "not_run", (report.get("processed_tasks"), t)
+        assert t["probe_sent"] is False, t
+        assert t["budget_used"] == 0, t
+        assert "probe_source" not in t, t
+
+
+def test_converter_processed_signal_never_crosses_host():
+    """host-aware 不回退：报告 target 与任务 target 宿主不一致时零 finding 任务保持 not_run。"""
+    m = _load_holdout_converter()
+    tasks = [{"task_id": "t_91", "endpoint": "/waf_sqli", "target": "http://127.0.0.1:8091"}]
+    payload = m.build_from_report(
+        {"target": "http://127.0.0.1:8092", "processed_tasks": 30, "vulnerabilities": []}, tasks)
+    t = payload["tasks"]["t_91"]
+    assert t["status"] == "not_run", t
+    assert t["probe_sent"] is False, t
+    assert t["budget_used"] == 0, t
+    assert "probe_source" not in t, t
+
+
+def test_converter_identity_established_passthrough_with_probe_signal():
+    """identity_established 传递不受 probe 口径影响：报告顶层布尔原样进任务。"""
+    m = _load_holdout_converter()
+    tasks = [{"task_id": "t_a", "endpoint": "/waf_sqli", "target": "http://127.0.0.1:8091"}]
+    for flag in (True, False):
+        payload = m.build_from_report(
+            {"target": "http://127.0.0.1:8091", "processed_tasks": 4,
+             "identity_established": flag, "vulnerabilities": []}, tasks)
+        t = payload["tasks"]["t_a"]
+        assert t["identity_established"] is flag, (flag, t)
+        assert t["probe_source"] == "report_processed", t
+
