@@ -145,3 +145,8 @@
 | 项 | 状态 | 证据 |
 |---|---|---|
 | Natas 链 natas20/21 | **已结（会话文件换行注入）** | natas20 密码经 natas19 会话 hex(id+'-admin') 爆破 n=281 命中（573s 合规）；natas21 经自定义会话存储换行注入 name="x\nadmin 1"（源码 file_get_contents 按 \n 切行、空格切 key/value）→ "You are an admin" → **AUTH21=200，密码 7meHZ1l2zPoK2v1qfTUxq4Ydfja4UlmU**。链进度：**natas0-21 全解（22 关）**；CTF 计划回填 natas20/21（剩余 natas22-33）。 |
+
+### 附4 追记6（21:00，natas22-26 破关 + 全链重建）
+| 项 | 状态 | 证据 |
+|---|---|---|
+| Natas 链 natas22-26 | **已结（五连破）** | 21→22 experimenter 同源会话共享（main 先建会话文件 + experimenter 注 admin=1 + main ?debug 读取）；22→23 revelio 302 body 泄露（header() 后脚本继续执行）；23→24 松散比较 1000iloveyou>10；24→25 strcmp 数组绕过 ?passwd[]=x；25→26 日志文件 LFI（UA 写 PHP payload + 语言路径 ....//logs/<sid>.log include）。**AUTH22-26 逐级 200 验证**；data_retention 轮转损毁 json 后全链重建（natas0-26 = 27 级全量在盘，AUTH7/26 抽检 200）。CTF 计划 1-26 已回填，仅剩 natas27-33（会话定时攻击/源码审计类）。 |
