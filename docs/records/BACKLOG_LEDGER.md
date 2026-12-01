@@ -120,3 +120,8 @@
 | P2-6 pico 收口 | **已结（92.9%）** | local-authority 翻盘 HIT_STRICT（5210 findings，快照字节级 MATCH）；3 MISS 全部 engine-gap（判据对齐零 gap）：LFI 语料缺 flag 载荷 / nosql 联合门控参数缺 / deserialization 被动特征缺 pickle 词。证据：_runtime_cache/pico_miss_analysis.md |
 | Natas 链 natas18 | **进行中（26/32 位）** | SLEEP(3) timing blind + BINARY 大小写恢复至 fDGn2A6Gsc0BUp3byuXd；pos20 起服务端限流假阳性 → 冷却后 v4（阈值1.8+三重确认+冷却）续跑；ORD(SUBSTRING) 语义为备选。证据：_runtime_cache/natas18_checkpoint.md |
 | fp-criteria（回显≠漏洞 4 道门） | 进行中 | 子代理已钉死 3 FP 机制（text/plain 凭据回显当 XSS + SSTI token_hex 随机撞复核 + env 模板/上传表单无内容取证），G1-G4 门设计定稿，ETA 落盘+测试 |
+
+### 附4 追记（19:55，fp-criteria 收口）
+| 项 | 状态 | 证据 |
+|---|---|---|
+| fp-criteria（回显≠漏洞 4 道门） | **已结（静态重判 FP 3→0）** | G1 XSS 执行上下文门（web_xss_engines.py:414-431 text/plain 不报）/ G2 SSTI 二次复核门（web_injection_engines.py:2517-2534）/ G3 上传表单证据门（input_content_engines.py:141-168）/ G4 泄露内容取证门（verify_ai.py + 三落库点接线）；评测器零改动；11 用例全绿 + 守卫 GUARDS_EXIT=0（test_tool_triage 曾红已修）；静态重判 t08/t28/t40 全转 correct_no_finding + t31 同门转正，**PASS 18→21/40**；实弹边界如实：8092 /.env 真实回凭据时 G4 仍落账（converter "/" 通配归属收窄为 follow-up）。commit ce631fc。 |
