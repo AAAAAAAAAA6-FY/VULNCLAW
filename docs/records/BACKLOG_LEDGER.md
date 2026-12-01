@@ -165,3 +165,8 @@
 | 项 | 状态 | 证据 |
 |---|---|---|
 | P2-7 probe 口径（触达 ≠ 未触达混淆） | **已结** | 转换器 processed_tasks>0 且 host 匹配 → 零 finding 任务标 probe_sent=true/probe_source=report_processed/budget_used=1（保守记法）；RED 先行（2 FAILED）→ GREEN（27 用例独立复验绿 + 148 守卫绿）；eval_holdout.py 零改动（git diff 铁证）；静态重判 no_probe_sent 7→4（t05/t18/t25 从"没扫"翻"扫了没打中"，行动点=补打对应探针）。commit 待填。 |
+
+### 附4 追记10（22:35，t18 path-segment 收口）
+| 项 | 状态 | 证据 |
+|---|---|---|
+| P2-7 t18 触达缺口（engine-not-applicable） | **已结（第三形态落地）** | recon.py 新增 path-segment 枚举形态：IDENTITY_PATH_RE 命中 + 末位数字段替换（1001/1002/999999）内容差分 → param=uid/order_id 候选 + path_seg 信号（池白名单/rank 扩容）；IDOREngine._pathseg_adjacency 接线（差分取证复用 _idor_other_user，无差分不产出诚实红线）。测试 9 用例 + core_imports 全绿（PYTEST_EXIT=0；前轮 2 失败为测试自身桩问题已修：param_pool_path lambda + order-pollution 隔离）。实现点：recon.py:3233-3335/3477-3484/3521-3524，engines:120-145/422-470。commit 本批。t18 下轮实弹复测按 reach_gap_report §5 命令。 |
