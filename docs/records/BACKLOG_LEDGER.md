@@ -105,7 +105,7 @@
 | 项 | 状态 | 证据 |
 |---|---|---|
 | P1-6 interactsh 公网 E2E | **已结（翻转为 LOOPBACK-OK）** | 真公网 oast.pro 12 轮回环全通 + F1-F5 wire 缺陷钉死 → lead 接管修复 oob_interactsh.py（PEM 注册/单标签 payload/secret poll/CTR 解密/响应级 aes_key），18 用例全绿 + core_imports 守卫绿。证据：_runtime_cache/{p16_e2e_report,interactsh_fix_report}.md |
-| P2-6 CTF 补件 | **已结（归因修正）** | __ctf_scanner__ 非可下载插件（本仓 scan.py 直通执行面）；before MISS 真因 = standard 档 1461+ 任务 QPS=1 撞 1500s 硬超时；fast 档复测批次执行。证据：_runtime_cache/pico_retest/pico_retest_result.md |
+| P2-6 CTF 补件 | **已结（归因修正 + fast 档终版复测）** | __ctf_scanner__ 非可下载插件（本仓 scan.py 直通执行面，治理提示文案是误报）；before MISS 真因 = standard 档 1461+ 任务 QPS=1 撞 1500s 硬超时。**fast 档终版：pico 本地 14 题严格命中 12/14 = 75%**（before 口径 37.5%）：4 题 MISS→HIT_STRICT、5 题首扫即中、2 题 HIT 守住、3 题 MISS 属判据/引擎覆盖（非插件）、local-authority 超时、2 题保留 before 不回退；CTF_BENCHMARK_RESULT 快照→恢复字节级校验 MATCH。证据：_runtime_cache/pico_retest/pico_retest_result.md |
 | P2-6 Natas 密码链 | **重大进展（0-17 全解）** | 全链爬取（≤1req/s 合规）：natas16 布尔盲注+BINARY 大小写修正、natas17 SFI 盲注；data_retention 轮转损毁后全链重建+逐级验证；17 项密码已回填 CTF_BENCHMARK_PLAN.md auth 字段；natas18+（会话定时攻击）留待下窗。 |
 | P2-7 40 任务留出集 | **已结（首实弹）** | 命中率 20%（8/40）+ 三杠杆归因；converter-fix 落地后负例 FP 12→1（归档口径）/3（重建口径）、总命中 20%→40%；anchor-inject 静态重判 confirmed 4→18、FP 18→4（诚实边界：5 例触达缺口不伪造）。证据：_runtime_cache/{holdout_eval_result,converter_fix_report,anchor_fix_report}.md |
 | P1-7 尾巴 | **已结** | credential_bridge → auth_session 会话池接线（build_sessions_from_findings），12 新用例 + 存量合跑 20 绿 + 守卫 141 绿。证据：_runtime_cache/auth_wiring_report.md |
