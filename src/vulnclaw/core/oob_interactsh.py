@@ -193,13 +193,31 @@ def _load_or_create_private_key():
         return key
 
 
-def _public_key_der_b64(private_key) -> str:
+def _public_key_pem_b64(private_key) -> str:
+    """F1（P1-6 wire 校准）：/register 的 public-key 必须是 b64(PEM)。
+
+    官方服务端用 PEM 块解析公钥（DER 会 400 "failed to parse PEM block
+    containing the key"）；mock 不挑格式，因此单测此前未暴露。
+    """
     pub = private_key.public_key()
-    der = pub.public_bytes(
-        encoding=serialization.Encoding.DER,
+    pem = pub.public_bytes(
+        encoding=serialization.Encoding.PEM,
         format=serialization.PublicFormat.SubjectPublicKeyInfo,
     )
-    return _b64encode(der)
+    return _b64encode(pem)
+
+
+_ZBASE32_ALPHABET = "ybndrfg8ejkmcpqxot1uwisza345h769"
+_XID_ALPHABET = "0123456789abcdefghijklmnopqrstuv"
+
+
+def _random_token(alphabet: str, length: int) -> str:
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def _zbase32_nonce(length: int = 13) -> str:
+    """F2：官方 payload 单标签 = correlation(20, xid) + nonce(13, zbase32)。"""
+    return _random_token(_ZBASE32_ALPHABET, length)
 
 
 # ----------------------------------------------------------
@@ -251,16 +269,19 @@ class InteractshClient:
         if not chk.get("valid"):
             logger.warning(f"[OOB][itsh-http] 服务端 URL 非法，跳过注册: {chk.get('error')}")
             return False
-        correlation = secrets.token_hex(8)
+        correlation = _random_token(_XID_ALPHABET, 20)
         try:
             import aiohttp
             if self.crypto_enabled:
-                aes_key = secrets.token_bytes(16)
-                blob = aes_key + correlation.encode("utf-8")
+                # 官方 wire：secret-key = b64(OAEP-SHA256(52B 随机 blob))，
+                # blob 本身与服务端无关，poll 时原样回传做认证（F3）。
+                blob = secrets.token_bytes(52)
+                secret_b64 = _b64encode(
+                    _oaep_encrypt(self._private_key.public_key(), blob))
+                self._secret_b64 = secret_b64
                 payload = {
-                    "public-key": _public_key_der_b64(self._private_key),
-                    "secret-key": _b64encode(
-                        _oaep_encrypt(self._private_key.public_key(), blob)),
+                    "public-key": _public_key_pem_b64(self._private_key),
+                    "secret-key": secret_b64,
                     "correlation-id": correlation,
                 }
             else:
@@ -293,12 +314,23 @@ class InteractshClient:
             return False
 
     # --- 载荷构造 ------------------------------------------------
-    def build_payload_host(self, token: str) -> Optional[str]:
-        """<token>.<domain>；未注册返回 None。"""
-        token = str(token or "").strip().strip(".")
-        if not self.domain or not token:
+    def build_payload_host(self, token: str = "") -> Optional[str]:
+        """F2：官方单标签 payload = correlation(20,xid) + nonce(13,zbase32)。
+
+        服务端按 33 字符滑窗解析交互子域；<token>.<domain> 多标签结构
+        （或长度超限）的交互会被静默丢弃。token 参数保留兼容旧调用：
+        传入时作为 correlation 前缀替换，但整体仍保持单标签 ≤33 字符。
+        """
+        if not self.domain:
             return None
-        return f"{token}.{self.domain}"
+        token = str(token or "").strip().strip(".")
+        corr = token if token else self.correlation_id
+        if not corr:
+            return None
+        host = f"{corr}{_zbase32_nonce(13)}.{self.domain}"
+        if len(host.split(".")[0]) > 33:
+            logger.debug("[OOB][itsh-http] payload 标签超 33 字符，交互可能被服务端丢弃")
+        return host
 
     # --- poll ----------------------------------------------------
     async def poll(self, timeout: int = 15) -> List[Dict]:
@@ -315,7 +347,14 @@ class InteractshClient:
             return []
         try:
             import aiohttp
-            url = f"{self.server_url}/poll?id={self.correlation_id}"
+            from urllib.parse import urlencode
+            params: Dict[str, str] = {"id": self.correlation_id}
+            # F3：poll 必须带 secret=（注册时 secret-key 原样回传做认证；
+            # b64 里的 "+" 必须 URL 编码，否则服务端 400）
+            secret = getattr(self, "_secret_b64", "") or ""
+            if secret:
+                params["secret"] = secret
+            url = f"{self.server_url}/poll?{urlencode(params)}"
             async with aiohttp.ClientSession() as session:
                 async with session.get(
                         url, timeout=aiohttp.ClientTimeout(
@@ -332,23 +371,30 @@ class InteractshClient:
 
     # --- 解密 / 归一 ------------------------------------------------
     def _decode_records(self, data) -> List[Dict]:
-        """/poll 响应 → 交互字典列表（加密解密 + 明文兼容）。"""
+        """/poll 响应 → 交互字典列表（加密解密 + 明文兼容）。
+
+        F5：官方 wire 是响应级 aes_key（b64 RSA-OAEP(AES-256 key)）+
+        data = b64 记录数组（每条 iv=payload[:16] AES-256-CTR，F4）；
+        逐记录自带 aes_key 的 mock 形状仍兼容。
+        """
         if isinstance(data, dict):
             records = data.get("data")
             if records is None:
                 records = data.get("interactions") or []
+            session_key_b64 = str(data.get("aes_key") or data.get("aesKey") or "").strip()
         elif isinstance(data, list):
             records = data
+            session_key_b64 = ""
         else:
             return []
         out: List[Dict] = []
         for rec in (records or []):
-            it = self._decode_one(rec)
+            it = self._decode_one(rec, session_key_b64=session_key_b64)
             if it is not None:
                 out.append(it)
         return out
 
-    def _decode_one(self, rec):
+    def _decode_one(self, rec, session_key_b64: str = ""):
         if isinstance(rec, str):
             try:
                 rec = json.loads(rec)
@@ -358,6 +404,8 @@ class InteractshClient:
             return None
         enc_key = str(rec.get("aes_key") or rec.get("aesKey") or "").strip()
         payload_b64 = str(rec.get("data") or "").strip()
+        # F5：响应级 aes_key 优先（官方 wire）；记录级 aes_key（mock 形状）兼容
+        enc_key = enc_key or session_key_b64
         if enc_key and payload_b64:
             plain = self._decrypt_record(enc_key, payload_b64)
             if plain is None:
@@ -397,33 +445,36 @@ class InteractshClient:
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[OOB][itsh-http] payload b64 解码失败: {exc}")
             return None
-        plain: Optional[bytes] = None
-        # 1) AES-GCM（现行 interactsh wire：nonce=payload[:12]）
+        # 解密候选按序尝试（官方 CTR 优先，mock/老变体兼容随后）；
+        # CTR/GCM 无认证标签失败不抛错而是产出乱码，因此逐候选验证 JSON 可解析。
+        candidates: List[bytes] = []
+        if len(secret) in (16, 24, 32) and len(data) > 16:
+            try:
+                dec = Cipher(algorithms.AES(secret), modes.CTR(data[:16])).decryptor()
+                candidates.append(dec.update(data[16:]) + dec.finalize())
+            except Exception:  # noqa: BLE001 - 结构不符
+                pass
         if len(secret) in (16, 24, 32) and len(data) > 12:
             try:
-                plain = AESGCM(secret).decrypt(data[:12], data[12:], None)
-            except Exception:  # noqa: BLE001 - 非 GCM 记录，继续尝试 CFB
-                plain = None
-        # 2/3) AES-CFB8 变体
-        if plain is None:
-            key = secret[:16]
-            if len(key) < 16:
-                return None
+                candidates.append(AESGCM(secret).decrypt(data[:12], data[12:], None))
+            except Exception:  # noqa: BLE001 - 非 GCM 记录
+                pass
+        key = secret[:16]
+        if len(key) == 16:
             for iv in (bytes(16), (secret[16:32] + bytes(16))[:16]):
                 try:
-                    plain = _cfb8_decrypt(data, key, iv)
-                    break
+                    candidates.append(_cfb8_decrypt(data, key, iv))
                 except Exception:  # noqa: BLE001
                     continue
-        if plain is None:
-            return None
-        try:
-            text = plain.decode("utf-8", errors="replace").strip().strip("\x00")
-            decoded = json.loads(text)
-            return decoded if isinstance(decoded, dict) else None
-        except Exception as exc:  # noqa: BLE001 - 单条解密失败不拖垮整批
-            logger.debug(f"[OOB][itsh-http] payload JSON 解析失败: {exc}")
-            return None
+        for plain in candidates:
+            try:
+                text = plain.decode("utf-8", errors="replace").strip().strip("\x00")
+                decoded = json.loads(text)
+                if isinstance(decoded, dict):
+                    return decoded
+            except (ValueError, UnicodeDecodeError):
+                continue
+        return None
 
     @staticmethod
     def _normalize(rec: Dict) -> Dict:

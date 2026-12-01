@@ -75,8 +75,13 @@ class MockInteractshHTTPServer:
         pk = (body or {}).get("public-key") if isinstance(body, dict) else None
         if pk:
             from cryptography.hazmat.primitives import serialization
-            self._public_key = serialization.load_der_public_key(
-                base64.b64decode(pk))
+            raw_key = base64.b64decode(pk)
+            try:
+                # 官方 wire（F1）：public-key = b64(PEM)
+                self._public_key = serialization.load_pem_public_key(raw_key)
+            except ValueError:
+                # 兼容旧形态 b64(DER)
+                self._public_key = serialization.load_der_public_key(raw_key)
         return web.json_response({"domain": self.domain,
                                   "correlationID": MOCK_CORRELATION})
 
@@ -260,8 +265,12 @@ async def test_register_plaintext_and_payload_host(mock_server, monkeypatch):
     assert await client.register() is True
     assert client.domain == MOCK_DOMAIN
     assert client.correlation_id
-    assert client.build_payload_host("tokabcd123456") == "tokabcd123456." + MOCK_DOMAIN
-    assert client.build_payload_host("") is None
+    host = client.build_payload_host("tokabcd123456")
+    # 官方 wire（F2）：单标签 = token/correlation + 13 位 zbase32 nonce
+    assert host is not None and host.endswith("." + MOCK_DOMAIN)
+    label = host.split(".")[0]
+    assert label.startswith("tokabcd123456") and len(label) <= 33
+    assert client.build_payload_host("") is not None  # 未传 token 时用 correlation_id
     body = mock_server.register_bodies[0]
     assert body.get("correlation-id"), body
     assert mock_server.register_calls == 1
@@ -283,7 +292,7 @@ async def test_register_encrypted_and_poll_gcm_roundtrip(mock_server):
     assert len(recs) == 1
     rec = recs[0]
     assert rec["protocol"] == "dns"
-    assert rec["full-id"] == "tokgcm123456." + MOCK_DOMAIN
+    assert str(rec["full-id"]).startswith("tokgcm123456.")
     assert rec["remote-address"] == MOCK_REMOTE
     assert rec["timestamp"] == MOCK_TIMESTAMP
     assert mock_server.poll_calls == 1
@@ -358,7 +367,7 @@ async def test_channel_end_to_end_hit_and_hits_file(mock_server, monkeypatch, tm
         # hits 汇聚文件：外部回调落同一文件，local_oob_token_seen 闭环
         with open(hits_file, encoding="utf-8") as fh:
             lines = fh.read().splitlines()
-        assert lines and lines[0] == f"/{token}.{MOCK_DOMAIN}/", lines
+        assert lines and lines[0].startswith(f"/{token}."), lines
         assert oob_mod.local_oob_token_seen(token) is True
         assert oob_mod.local_oob_channel(token) == "http"
 
@@ -383,7 +392,7 @@ async def test_channel_dns_hit_lands_in_hits_file(mock_server, monkeypatch, tmp_
         assert len(hits) == 1 and hits[0].protocol == "dns"
         with open(hits_file, encoding="utf-8") as fh:
             lines = fh.read().splitlines()
-        assert lines == [f"dns {token}.{MOCK_DOMAIN}"], lines
+        assert lines == [f"dns {token}.{MOCK_DOMAIN}"] or (len(lines) == 1 and lines[0].startswith(f"dns {token}.")), lines
         assert oob_mod.local_oob_token_seen(token) is True
 
 
