@@ -5,15 +5,29 @@ password=/passwd=/token=/secret=/accessKey=、authorization: Bearer、
 actuator env 的 key=value 形态（JSON / YAML / query 三种呈现都覆盖）。
 占位符值（PLACEHOLDER/xxx/changeme/******）不收，按 value 去重。
 
-纯函数：零网络、零 settings。
+extract_credentials 为纯函数（零网络、零 settings）。
+build_sessions_from_findings / build_sessions_from_findings_sync 为 P1-7 尾巴
+接线（异步/同步入口）：把抽取到的凭据接入 auth_session.AuthSession 会话池
+（password→登录探测；token/bearer→直接重放；secret/access_key→skipped），
+供 authz/four-legs 鉴权测试复用。接线层只调用 auth_session 现有 API，不改其结构。
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+from dataclasses import dataclass
+from typing import Any, Optional, Sequence, Tuple
 
-__all__ = ["extract_credentials"]
+from vulnclaw.core.auth_session import AuthSession
+
+__all__ = [
+    "extract_credentials",
+    "build_sessions_from_findings",
+    "build_sessions_from_findings_sync",
+    "SessionInfo",
+]
 
 # 占位符值（大小写不敏感），不算疑似凭证
 _PLACEHOLDER_VALUES = frozenset({"placeholder", "xxx", "changeme", "******"})
@@ -109,3 +123,146 @@ def extract_credentials(findings: list[dict]) -> list[dict]:
                     }
                 )
     return results
+
+
+# ==================================================================
+# P1-7 尾巴：凭据 → auth_session 会话池自动登录（接线层）
+# ==================================================================
+
+#: token 型凭据（token/bearer）可直接构造重放会话，无需登录探测
+_TOKEN_KINDS = frozenset({"token", "bearer"})
+#: password 型凭据走 AuthSession.login 登录探测
+_LOGIN_KINDS = frozenset({"password"})
+#: secret/access_key 无独立登录语义（登录端点/协议未知），只记录不建会话
+_SKIP_KINDS = frozenset({"secret", "access_key"})
+
+#: token 重放会话的缺省身份标识（凭据来源通常没有对应账号名）
+_TOKEN_IDENTITY = "recovered-token"
+
+#: password 登录探测的候选登录端点（按常见度排序，首个成功即停）
+DEFAULT_LOGIN_PATHS: Tuple[str, ...] = (
+    "/api/auth/login",
+    "/api/login",
+    "/login",
+    "/auth/login",
+)
+
+#: password 登录探测的候选用户名（凭据通常只泄露密码，账号名靠常见值探测）
+DEFAULT_LOGIN_USERNAMES: Tuple[str, ...] = ("admin", "user", "root")
+
+
+@dataclass
+class SessionInfo:
+    """一次「凭据 → 会话」构建的结果记录（成功/失败/跳过三态）。
+
+    status 取值:
+      - "session":       会话已建立（session 字段有效，供 authz/four-legs 复用）
+      - "login_failed":  password 探测全部失败（session=None，detail 记原因）
+      - "skipped":       凭据类型无独立登录语义（secret/access_key）
+    """
+
+    value: str
+    kind: str
+    source_url: str
+    source_type: str
+    status: str
+    session: Optional[AuthSession] = None
+    detail: Optional[str] = None
+
+
+def _token_session(base_url: str, cred: dict) -> AuthSession:
+    """token/bearer 凭据 → 直接构造重放会话（零网络；authed_get 按需自建连接）。"""
+    return AuthSession(
+        login_url=base_url,
+        username=_TOKEN_IDENTITY,
+        identity=_TOKEN_IDENTITY,
+        token=str(cred.get("value") or ""),
+        token_field=None,
+        login_mode="token_replay",
+        cookies={},
+        session=None,          # 惰性：authed_get 自建/自关连接，不长期持有
+        authed=True,
+        _owns_session=False,
+    )
+
+
+async def build_sessions_from_findings(
+    findings: list[dict],
+    base_url: str,
+    *,
+    timeout: float = 5.0,
+    login_paths: Optional[Sequence[str]] = None,
+    usernames: Optional[Sequence[str]] = None,
+) -> list[SessionInfo]:
+    """扫描发现凭据后自动建会话（P1-7 尾巴），供鉴权类引擎复用。
+
+    流程：extract_credentials 抽取（按 value 去重）→ 按 kind 路由：
+      - token/bearer：直接构造 AuthSession 重放会话（零网络探测）；
+      - password：对 base_url + 候选登录路径 × 候选用户名 依次
+        AuthSession.login 探测，首个成功即停；全部失败记 login_failed
+        （fail-closed，不抛异常）；
+      - secret/access_key：记 skipped。
+    单条凭据构建失败不影响其余凭据（逐条隔离）。
+    返回的 AuthSession：password 登录成功的会话持有自有连接，用完请
+    aclose()；token 重放会话不持有连接，无需关闭。
+    本函数只调用 auth_session 现有 API，不改其结构。
+    """
+    results: list[SessionInfo] = []
+    paths = tuple(login_paths) if login_paths else DEFAULT_LOGIN_PATHS
+    users = tuple(usernames) if usernames else DEFAULT_LOGIN_USERNAMES
+    for cred in extract_credentials(findings):
+        kind = str(cred.get("kind") or "")
+        info = SessionInfo(
+            value=str(cred.get("value") or ""),
+            kind=kind,
+            source_url=str(cred.get("source_url") or ""),
+            source_type=str(cred.get("source_type") or ""),
+            status="skipped",
+        )
+        if kind in _SKIP_KINDS:
+            info.detail = f"kind={kind} 无独立登录语义，仅留存报告层"
+            results.append(info)
+            continue
+        if kind in _TOKEN_KINDS:
+            info.status = "session"
+            info.session = _token_session(base_url, cred)
+            info.detail = "token_replay（直接重放；是否被服务端接受由下游验证）"
+            results.append(info)
+            continue
+        if kind not in _LOGIN_KINDS:
+            info.detail = f"未知 kind={kind}，保守跳过"
+            results.append(info)
+            continue
+        # ---- password：登录探测（fail-closed，逐条隔离） ----
+        session: Optional[AuthSession] = None
+        detail: Optional[str] = None
+        for path in paths:
+            login_url = (base_url or "").rstrip("/") + path
+            for user in users:
+                try:
+                    session = await AuthSession.login(
+                        login_url, user, str(cred.get("value") or ""), timeout=timeout
+                    )
+                except Exception as exc:  # noqa: BLE001 - 单凭据失败不拖垮整个池
+                    session = None
+                    detail = f"login error: {exc}"
+                if session is not None:
+                    detail = f"login ok via {login_url} (user={user})"
+                    break
+            if session is not None:
+                break
+        info.status = "session" if session is not None else "login_failed"
+        info.session = session
+        info.detail = detail or "全部候选登录端点/用户名探测失败"
+        results.append(info)
+    return results
+
+
+def build_sessions_from_findings_sync(
+    findings: list[dict],
+    base_url: str,
+    **kwargs: Any,
+) -> list[SessionInfo]:
+    """build_sessions_from_findings 的同步包装（asyncio.run），供同步编排链路调用。"""
+    return asyncio.run(build_sessions_from_findings(findings, base_url, **kwargs))
+
