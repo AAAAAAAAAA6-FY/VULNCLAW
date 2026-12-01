@@ -160,3 +160,8 @@
 | 项 | 状态 | 证据 |
 |---|---|---|
 | Natas 链 natas28（CBC bit-flip） | **时间盒暂停（27 级已解，28 级专项）** | 加密搜索参数确认（AES-CBC base64，plaintext 包裹长度 W+S=52 精确边界）；三版 flip 攻击（单字节扫/定点扫/对齐注入）均未触发可见差异（服务端对损坏块静默容忍，len=970 恒定）——需要精确复刻 published 方法（pad 对齐 + 正确 block 索引 + 错误可见性探测）。已落 checkpoint：_runtime_cache/natas28_cbc_state.json（7 块基线）+ flip 结果 JSON。链进度：**natas0-27 全解（28 关）+ natas28 参数面侦察完毕**；natas28-33 留专项时间盒（每关需 30-60min 精攻）。 |
+
+### 附4 追记9（22:05，probe 口径收口）
+| 项 | 状态 | 证据 |
+|---|---|---|
+| P2-7 probe 口径（触达 ≠ 未触达混淆） | **已结** | 转换器 processed_tasks>0 且 host 匹配 → 零 finding 任务标 probe_sent=true/probe_source=report_processed/budget_used=1（保守记法）；RED 先行（2 FAILED）→ GREEN（27 用例独立复验绿 + 148 守卫绿）；eval_holdout.py 零改动（git diff 铁证）；静态重判 no_probe_sent 7→4（t05/t18/t25 从"没扫"翻"扫了没打中"，行动点=补打对应探针）。commit 待填。 |
