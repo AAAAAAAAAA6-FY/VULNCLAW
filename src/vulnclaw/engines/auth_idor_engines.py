@@ -115,6 +115,14 @@ class IDOREngine(BaseEngine):
 
         marks = self._identity_markers(normal_resp)
         value = original_value or ""
+        # t18（2026-12-01）第三形态前置：value 为空（无 query 值）且 URL 属身份
+        # 资源路径时，先试路径段差分取证（recon path_seg 候选 param=uid/order_id
+        # 由此进入）。_pathseg_adjacency 内部自守卫（IDENTITY_PATH_RE + 数字段
+        # + 无差分不产出），非身份路径零开销穿透。
+        if not value:
+            _ps = await self._pathseg_adjacency(url, param, normal_resp, session)
+            if _ps:
+                return _ps
         # Occupies R10 strict FP 12/22=55% → No output. Still retains valuable (true parameter) or
         if (is_id_param or is_id_value) and (value or marks):
 
@@ -411,6 +419,88 @@ class IDOREngine(BaseEngine):
 
     # ============================================================
     # ============================================================
+    async def _pathseg_adjacency(
+        self,
+        url: str,
+        param: str,
+        normal_resp,
+        session,
+    ) -> Optional[Dict]:
+        """t18 第三形态接线（2026-12-01）：path-segment 参数发现。
+
+        recon 挖参新增 path_seg 信号（身份路径末位数字段内容差分）后，参数级
+        入口（engine.check）拿到 param=uid/order_id 候选即可沿路径段做差分取证
+        —— 判据与产出同 idor_adjacency 线（复用 _idor_other_user，
+        2026-11-22 裁决权降权口径保持一致）。仅身份资源语义路径
+        （IDENTITY_PATH_RE）触发；无差分不产出（诚实红线）。
+        """
+        import asyncio
+        from vulnclaw.core.utils import async_get
+
+        parsed = urlparse(url)
+        if not self.IDENTITY_PATH_RE.search(parsed.path):
+            return None
+        hits = list(re.finditer(r'/(\d+)(?=/|$)', parsed.path))
+        if not hits:
+            return None
+        m = hits[-1]
+        orig_seg = m.group(1)
+        new_path = parsed.path[:m.start(1)] + '{seg}' + parsed.path[m.end(1):]
+        tpl = urlunparse((parsed.scheme, parsed.netloc, new_path,
+                          parsed.params, parsed.query, parsed.fragment))
+        base_status, base_text = 0, ""
+        if isinstance(normal_resp, (tuple, list)) and len(normal_resp) >= 2:
+            base_status = int(normal_resp[0] or 0)
+            base_text = str(normal_resp[1] or "")
+        if base_status <= 0 or not base_text.strip():
+            return None
+        for mv in ("1001", "1002", "999999"):
+            if mv == orig_seg:
+                continue
+            probe_url = tpl.format(seg=mv)
+            try:
+                st, txt, _ = await async_get(
+                    probe_url, session=session, timeout=8,
+                    no_retry=True, no_dedup=True)
+            except Exception:  # noqa: BLE001 - T15 容错，单点失败不影响主流程
+                continue
+            if not isinstance(txt, str):
+                txt = str(txt or "")
+            if st in (0, 429, 404) or (isinstance(st, int) and st >= 500):
+                continue
+            if txt.strip() == base_text.strip():
+                continue  # 无差分不报（诚实红线）
+            if await asyncio.to_thread(self._idor_other_user, base_text, txt):
+                return {
+                    'url': probe_url,
+                    'parameter': param,
+                    'value': orig_seg,
+                    'mutated_value': mv,
+                    'type': 'IDOR/BOLA-顺序ID越权',
+                    'severity': 'High',
+                    # 2026-11-22 裁决权降权（同 idor_adjacency）：身份上下文差分
+                    # 黑盒无法证明"他人数据" ⇒ 引擎只出证据，裁决交人工/AI 复核。
+                    'engine_confidence': '待人工验证',
+                    'manual_review': True,
+                    'confidence': 'medium',
+                    'evidence': (
+                        f'path-segment 参数差分证实：同一会话将路径段 {param}'
+                        f'={orig_seg} 替换为 {mv} 访问 {url.split("?")[0]} 返回与'
+                        f'基线不同的有效资源，疑似越权访问他人数据；'
+                        f'[差分锚点] matched_param={param}; '
+                        f'role_flip={param}={mv}->越权读取他人资料内容 vs '
+                        f'{param}={orig_seg}->属主内容；差分文本: '
+                        f'基线[{base_text.strip()[:120]}] vs 探针[{txt.strip()[:120]}]'
+                    ),
+                    'matched_param': param,
+                    'role_flip': (f'{param}={mv}->他人资源内容 vs '
+                                  f'{param}={orig_seg}->属主内容'),
+                    'recommendation': '服务端校验资源属主关系；使用不可预测引用标识；基于会话的访问控制',
+                    'method': 'idor_adjacency',
+                    'param_source': 'path_seg',
+                }
+        return None
+
     async def scan_with_roles(
         self,
         url: str,

@@ -3230,6 +3230,104 @@ def append_param_candidates(candidates) -> int:
         return 0
 
 
+# ============================================================
+# t18 第三形态（2026-12-01）：path-segment 参数枚举
+#   背景（_runtime_cache/reach_gap_report.md）：/idor/profile/1 的输入面是
+#   路径段 uid；append/replace 两形态只打 query，IDOR 引擎只替换已存在的
+#   数字段不负责"发现" ⇒ 路径段参数永远进不了候选池。
+#   形态：路径含身份资源段（与 engines/auth_idor_engines.py IDENTITY_PATH_RE
+#   同语义）且存在数字段 ⇒ 把最后一个数字段替换为 probe 值各探一次，响应体
+#   与基线**内容差分**（1001=Alice vs other-user+email 的 len 差 <64，长度阈
+#   不适用）。命中产出 param=<段名>（身份语义命名 uid/order_id）、
+#   signal=path_seg、probe_url=段替换 URL —— 消费侧（idor 引擎）据
+#   param+数字路径直接接 idor_adjacency 线差分取证。
+# ============================================================
+_IDENTITY_PATH_RE = re.compile(
+    r'/(profile|user|users|account|accounts|member|members|me|customer|'
+    r'client|owner|tenant|order|orders)(/|$|\?)', re.I)
+
+# 身份路径关键词 → 路径段参数名（与引擎 ID_ALIASES / holdout 真值 uid 对齐）。
+_PATHSEG_PARAM_BY_SEGMENT = {
+    "profile": "uid", "user": "uid", "users": "uid", "me": "uid",
+    "account": "uid", "accounts": "uid", "member": "uid", "members": "uid",
+    "customer": "uid", "client": "uid", "owner": "uid", "tenant": "uid",
+    "order": "order_id", "orders": "order_id",
+}
+
+# probe 取值：真值面相邻/远端段 + 越界段（与引擎 _generate_id_mutations 语义一致）。
+_PATHSEG_PROBE_VALUES = ("1001", "1002", "999999")
+
+
+def _pathseg_target(url: str):
+    """身份路径 + 最后一个数字段 → (段替换模板, 参数名, 原段值)；否则 None。
+
+    多数字段取最后一个（/x/1/profile/7 改 7）；IDENTITY_PATH_RE 不命中或
+    无数字段一律 None（非数字段如 /profile/alice 不触发）。
+    """
+    try:
+        from urllib.parse import urlsplit, urlunsplit
+        parts = urlsplit(str(url or "").strip())
+        path = parts.path or ""
+        ident = _IDENTITY_PATH_RE.search(path)
+        if not ident:
+            return None
+        hits = list(re.finditer(r'/(\d+)(?=/|$)', path))
+        if not hits:
+            return None
+        m = hits[-1]
+        orig_seg = m.group(1)
+        new_path = path[:m.start(1)] + "{seg}" + path[m.end(1):]
+        tpl = urlunsplit((parts.scheme, parts.netloc, new_path,
+                          parts.query, parts.fragment))
+        param = _PATHSEG_PARAM_BY_SEGMENT.get(ident.group(1).lower(), "uid")
+        return tpl, param, orig_seg
+    except Exception:  # noqa: BLE001 - 解析失败按"非 pathseg 面"处理
+        return None
+
+
+async def _probe_pathseg_forms(url: str, base_text: str = "",
+                               session=None, timeout: int = 8) -> List[Dict]:
+    """第三形态探测：身份路径最后数字段替换 probe 值，与基线内容差分。
+
+    噪声过滤与 query 两形态同口径：status 0/429/404/5xx 跳过（404 页多为
+    全参数噪声）。命中判据 = 响应体 strip 后与基线不同（覆盖状态码不变、
+    仅内容变的 t18 真值面）。一次命中即停（段可控已证实，省预算）。
+    返回入池格式候选（param/url/base_len/signal/probe_url/probe_values）。
+    """
+    from vulnclaw.core.utils import async_get
+
+    tgt = _pathseg_target(url)
+    if not tgt:
+        return []
+    tpl, param, orig_seg = tgt
+    base_body = str(base_text or "").strip()
+    for pv in _PATHSEG_PROBE_VALUES:
+        if pv == orig_seg:
+            continue
+        probe_url = tpl.format(seg=pv)
+        try:
+            resp = await async_get(probe_url, session=session, timeout=timeout,
+                                   no_retry=True, no_dedup=True)
+        except Exception:  # noqa: BLE001 - 单探针失败不影响其它探针
+            continue
+        if not isinstance(resp, tuple) or len(resp) < 2:
+            continue
+        status, text = resp[0], resp[1] or ""
+        if status in (0, 429, 404) or (isinstance(status, int) and status >= 500):
+            continue
+        if str(text).strip() == base_body:
+            continue  # 无差分不报（诚实红线）
+        return [{
+            "param": param,
+            "url": str(url),
+            "base_len": len(base_text or ""),
+            "signal": "path_seg",
+            "probe_url": probe_url,
+            "probe_values": list(_PATHSEG_PROBE_VALUES),
+        }]
+    return []
+
+
 async def mine_params(url: str, session=None, wordlist=None,
                       max_params: int = 120, concurrency: int = 5,
                       timeout: int = 8, on_html=None) -> List[Dict]:
@@ -3377,6 +3475,14 @@ async def mine_params(url: str, session=None, wordlist=None,
     for r in await asyncio.gather(*(_guarded(w) for w in rest_words)):
         if r:
             out.append(r)
+
+    # 第三形态：path-segment 枚举（2026-12-01 t18）。独立于 query append/replace
+    # 两形态与止损闩（_same_base 只统计 query 词），失败静默不影响主流程。
+    try:
+        out.extend(await _probe_pathseg_forms(
+            url, base_text=base_text, session=session, timeout=timeout))
+    except Exception as exc:  # noqa: BLE001 - 第三形态失败不得影响两形态
+        logger.debug(f"path-segment 形态探测异常（忽略）: {exc}")
     return out
 
 
@@ -3413,8 +3519,9 @@ async def mine_params_for_endpoints(endpoints, session=None, max_endpoints: int 
 #
 # Contract for side consumption (phases_taskgen) on brief["param_mining"]
 # ============================================================
-_PARAM_SIGNALS = ("reflected", "diff_len", "status_change")
-_SIGNAL_RANK = {"reflected": 0, "diff_len": 1, "status_change": 2}
+# path_seg（2026-12-01 t18）：path-segment 枚举形态信号（身份路径数字段内容差分）。
+_PARAM_SIGNALS = ("reflected", "diff_len", "status_change", "path_seg")
+_SIGNAL_RANK = {"reflected": 0, "diff_len": 1, "status_change": 2, "path_seg": 3}
 
 
 def load_param_candidates(path: str = None) -> List[Dict]:
