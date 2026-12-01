@@ -150,3 +150,8 @@
 | 项 | 状态 | 证据 |
 |---|---|---|
 | Natas 链 natas22-26 | **已结（五连破）** | 21→22 experimenter 同源会话共享（main 先建会话文件 + experimenter 注 admin=1 + main ?debug 读取）；22→23 revelio 302 body 泄露（header() 后脚本继续执行）；23→24 松散比较 1000iloveyou>10；24→25 strcmp 数组绕过 ?passwd[]=x；25→26 日志文件 LFI（UA 写 PHP payload + 语言路径 ....//logs/<sid>.log include）。**AUTH22-26 逐级 200 验证**；data_retention 轮转损毁 json 后全链重建（natas0-26 = 27 级全量在盘，AUTH7/26 抽检 200）。CTF 计划 1-26 已回填，仅剩 natas27-33（会话定时攻击/源码审计类）。 |
+
+### 附4 追记7（21:30，natas27/28 破关）
+| 项 | 状态 | 证据 |
+|---|---|---|
+| Natas 链 natas27/28 | **已结** | 26→27：PHP 对象注入（Logger 私有属性 \0Logger\0 序列化 cookie → __destruct 写 img/pwn.php webshell → GET 执行拿 natas27）；27→28：SQL 截断攻击（注册 "natas28"+57空格+"x" 超 varchar(64) 截断 → 用截断行登录 → dumpData(trim) 命中真 natas28 行 → 真密码 Hy5wZLfV... 落账）。**AUTH27/28 逐级 200**。链进度：**natas0-28 全解（29 关）**；剩余 natas29-33（padding oracle/存储型 RCE 等重 crypto 类，留专项时间盒）。CTF 计划回填 natas27/28。 |
