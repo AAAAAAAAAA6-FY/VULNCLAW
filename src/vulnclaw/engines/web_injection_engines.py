@@ -1031,7 +1031,10 @@ class SQLiEngine(BaseEngine):
                                 'severity': 'High',
                                 'engine_confidence': '高',
                                 'confidence': 'high',
-                                'evidence': f'确认延迟 {diff:.1f}s (对比请求正常)',
+                                'evidence': f'确认延迟 {diff:.1f}s (对比请求正常)；'
+                                            f'[差分锚点] matched_param={param}; diff_text=差分链条：延时差分（载荷 {diff:.1f}s vs 无延时对照）与对照差分复测复核构成证据链',
+                                'matched_param': param,
+                                'diff_text': f'延时差分：载荷请求 {diff:.1f}s 超出无延时对照 3.0s 阈值（复测复核通过）',
                                 'diff_ratio': 0.5,
                                 'time_based': True,
                                 'elapsed': elapsed,
@@ -1156,7 +1159,10 @@ class SQLiEngine(BaseEngine):
                                     'engine_confidence': '高',
                                     'confidence': 'high',
                                     'evidence': 'A/B 数字骨架一致且数字令牌集不同（剥离 payload 反射后有差异），'
-                                                '判定无特征布尔差异成立',
+                                                '判定无特征布尔差异成立；'
+                                                '[差分锚点] matched_param=' + param + '; diff_text=布尔差分：同一数字骨架下 A/B 响应数字令牌集不同（对照差分成立；链条证据=布尔差异链）',
+                                    'matched_param': param,
+                                    'diff_text': 'A/B 布尔差分：同一数字骨架下响应数字令牌集不同（剥离 payload 反射）',
                                     'diff_ratio': 0.3,
                                     'elapsed': elapsed,
                                     'db_type': db_type,

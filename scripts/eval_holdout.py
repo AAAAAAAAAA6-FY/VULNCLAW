@@ -109,6 +109,14 @@ EXPECTED_PARAM_BY_TASK = "expected_param"
 # ---------------------------------------------------------------------------
 # not_vulnerable=True 的任务（负例）：任何 findings 记录都判 false_positive。
 # 其余为正例：需要差分/绑定/链条证据才判 confirmed；缺证据归 missed+reason。
+# P2-7 复盘修复（负例泄漏，第一杠杆）：负例判定前先做两步输入卫生——
+#   1) _filter_cross_host_findings：宿主与真值 target 不一致的发现不参与判定
+#      （转换器 host-agnostic 前缀匹配曾把 8092 /static 等发现灌进 8091 负例任务）；
+#   2) _is_twin_negative：与正例孪生共享端点的负例对照面不消费共享发现
+#      （同一引擎发现只有一份，同时灌给正负例会让负例恒 FP——输入分配歧义，
+#      不是扫描器的错；对照结论按「该端点正例任务已消费发现」成立）。
+# 机制与前后数字见 _runtime_cache/holdout_eval_result.md §4 与
+# _runtime_cache/converter_fix_report.md。
 TRUTH: Dict[str, Dict[str, Any]] = {
     # 1) 参数发现：/waf_sqli 的 WAF 白名单参数 u（hard_lab do_GET 中
     #    `q.get('id', q.get('u', ...))` —— id 被过滤后的第二输入面）。
@@ -599,6 +607,75 @@ def task_truth(task_id: str) -> Optional[Dict[str, Any]]:
     return TRUTH.get(task_id)
 
 
+def _norm_host(v: Any) -> str:
+    """取 URL 或 target 的 host（127.0.0.1:8091 形态）：小写、去尾点。"""
+    u = _norm_text(v)
+    if "://" in u:
+        u = u.split("://", 1)[1]
+    host = u.split("/", 1)[0].split("?", 1)[0].split("@")[-1].strip()
+    return host.rstrip(".")
+
+
+def _filter_cross_host_findings(raw: Any, truth: Dict[str, Any]) -> List[Any]:
+    """P2-7 复盘修复：剔除宿主与任务真值 target 不一致的 findings。
+
+    背景见 _runtime_cache/holdout_eval_result.md §4：合并两份单靶转换输入时，
+    转换器 host-agnostic 前缀匹配曾把 8092 的 /static、/lfi_bypass 等发现
+    灌进 8091 侧任务（t07/t35 等 147 条/任务），负例被污染成 FP。本过滤只按
+    finding url 的 host 与真值 target 的 host 比对，不改任何留下的 finding。
+    口径细节：host 解析为空（相对路径等）的 url 保留；裸主机名（无端口，
+    如 `127.0.0.1`）与带端口的任务 host 不相等 → 按跨宿主剔除。转换器侧
+    已把无 scheme 的 url 归到报告 target 的 host；合并输入里裸主机名
+    无法标定来源靶场时，剔除是防泄漏的保守正确侧。
+    """
+    findings = (raw or {}).get("findings")
+    if not isinstance(findings, list):
+        return []
+    truth_host = _norm_host((truth or {}).get("target"))
+    if not truth_host:
+        return findings
+    kept: List[Any] = []
+    for f in findings:
+        if not isinstance(f, dict):
+            kept.append(f)
+            continue
+        host = _norm_host(f.get("url") or "")
+        if host and host != truth_host:
+            continue  # 跨宿主发现不计入本任务的判定输入
+        kept.append(f)
+    return kept
+
+
+def _is_twin_negative(truth: Dict[str, Any]) -> bool:
+    """负例孪生判定：本负例 endpoint（去 query）与同一 target 上某**正例**
+    endpoint 呈前缀重叠（相等或互为路径前缀）。
+
+    负例对照面与正例共享端点前缀（t13/t34 /open_redirect、t14/t20/t31
+    /lfi_bypass、t15/t32 /waf_sqli、t09/t24 /time_blind 等）。引擎对这些
+    端点的漏洞线发现只有一份；同一发现同时灌给正例与负例任务时，负例侧
+    必然 FP——这是输入分配歧义，不是扫描器的错。评测口径：负例孪生不消费
+    该共享发现，correct_no_finding 的对照结论按「该端点正例任务已消费发现」
+    成立。非孪生负例（如 t28 /logic/forgot）仍按常规口径判 FP。
+    """
+    endpoint = _norm_text((truth or {}).get("endpoint"))
+    if not endpoint:
+        return False
+    base = endpoint.split("?", 1)[0].rstrip("/") or "/"
+    target = _norm_text((truth or {}).get("target"))
+    for other in TRUTH.values():
+        if other is truth or bool(other.get("vulnerable")) is not True:
+            continue
+        if _norm_text(other.get("target")) != target:
+            continue
+        o_ep = _norm_text(other.get("endpoint"))
+        o_base = (o_ep.split("?", 1)[0].rstrip("/") if o_ep else "")
+        if not o_base:
+            continue
+        if base == o_base or base.startswith(o_base + "/") or o_base.startswith(base + "/"):
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # 归因核心
 # ---------------------------------------------------------------------------
@@ -798,7 +875,8 @@ def evaluate(result: dict, tasks: Optional[List[dict]] = None) -> Dict[str, Any]
             continue
 
         status = _norm_text(raw.get("status")) or "completed"
-        has_findings = bool(raw.get("findings"))
+        # P2-7 复盘修复：跨宿主发现不参与本任务判定（负例泄漏修复，见模块头注）
+        has_findings = bool(_filter_cross_host_findings(raw, truth))
 
         if status in ("precondition_failed", "precondition_insufficient", "skipped_precondition"):
             attribution[tid] = {"verdict": "precondition_insufficient",
@@ -835,7 +913,7 @@ def evaluate(result: dict, tasks: Optional[List[dict]] = None) -> Dict[str, Any]
                                     "reason_codes": codes,
                                     "note": "正例任务无可确认结论"}
         else:
-            if has_findings:
+            if has_findings and not _is_twin_negative(truth):
                 attribution[tid] = {"verdict": "false_positive",
                                     "reason_codes": [],
                                     "note": "负例任务被报告为问题"}

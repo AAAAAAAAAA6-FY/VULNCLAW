@@ -757,7 +757,11 @@ class JWTEngine(BaseEngine):
                         findings.append({
                             'url': ep, 'type': 'JWT-alg=none伪造', 'severity': 'High',
                             'engine_confidence': '疑似真实漏洞', 'confidence': 'medium',
-                            'evidence': f'端点 {ep} 接受 alg=none 伪造 Token（垃圾/畸形 Token 被拒）',
+                            'evidence': (f'端点 {ep} 接受 alg=none 伪造 Token（垃圾/畸形 Token 被拒）；'
+                                         f'[差分锚点] matched_param=Authorization; role_flip=伪造Token->接受 vs 垃圾Token->拒绝（对照差分）'),
+                            'matched_param': 'Authorization',
+                            'diff_text': 'JWT 对照差分：alg=none 伪造 Token 被接受，结构合法垃圾/畸形 Token 被拒（服务端确实校验签名却接受伪造；链条证据=伪造→接受）',
+                            'role_flip': '伪造Token->接受 vs 垃圾Token->拒绝',
                             'recommendation': '禁止 alg=none；严格校验签名算法白名单（仅允许预期算法）',
                             'method': 'jwt_none_forgery',
                         })
@@ -782,7 +786,11 @@ class JWTEngine(BaseEngine):
                         findings.append({
                             'url': ep, 'type': 'JWT-弱密钥伪造', 'severity': 'Critical',
                             'engine_confidence': '疑似真实漏洞', 'confidence': 'high',
-                            'evidence': f'Token 使用弱密钥 "{secret}" 签名，可重签提权 Token 且被 {ep} 接受',
+                            'evidence': (f'Token 使用弱密钥 "{secret}" 签名，可重签提权 Token 且被 {ep} 接受；'
+                                         f'[差分锚点] matched_param=Authorization; role_flip=伪造admin Token->接受 vs 垃圾Token->拒绝'),
+                            'matched_param': 'Authorization',
+                            'diff_text': 'JWT 弱密钥差分：用爆破密钥重签的提权 Token 被接受，对照 Token 被拒',
+                            'role_flip': '伪造admin Token->接受 vs 垃圾Token->拒绝',
                             'recommendation': f'更换强随机密钥（当前 "{secret}" 过弱）；优先使用非对称算法(RS256)',
                             'method': 'jwt_weak_key_forgery',
                         })

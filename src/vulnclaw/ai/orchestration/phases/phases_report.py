@@ -1043,6 +1043,17 @@ async def _generate_report(self) -> Dict:
     # Task A 差分证据门禁（2026-11-29）：必须在任何统计/排序/台账汇总之前执行，
     # ⇒ severity_count / noise_breakdown / pending_review_summary 读到的都是门禁后的口径。
     # 无差分证据且低确信的发现不进主报告，转入待复核台账（reason=no_differential_evidence）。
+    # P2-7 第二杠杆：报告出口 retro 锚点兜底 —— 引擎已判定 exploitable/ab_verified
+    # 等真实差分观测的 finding，若仍缺锚点字段，从 finding 自身观测补齐
+    # （matched_param 取 parameter；diff_text 引用 verify 方法，绝不编造）。
+    try:
+        from vulnclaw.core.anchor_evidence import inject_anchor_evidence as _inject_anchor
+        for _f in (self.findings or []):
+            if isinstance(_f, dict) and _f.get("differential_confirmed") and not _f.get("diff_text"):
+                _diff = _f.get("differential") if isinstance(_f.get("differential"), dict) else None
+                _inject_anchor(_f, _diff, _f.get("parameter") or _f.get("param"))
+    except Exception as _anchor_exc:  # noqa: BLE001 - 锚点兜底失败不影响出报告
+        logger.debug(f"[差分锚点兜底] 跳过: {_anchor_exc}")
     _gate_stats: Dict = {}
     try:
         _gate_stats = apply_diff_evidence_gate(self)

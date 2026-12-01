@@ -665,7 +665,9 @@ class SpecRunner:
                         ev = (f"业务不变量：一次性操作 {value!r} 连续两次均成功"
                               f"（{path} 参数 {param}）→ 可重复使用，业务逻辑漏洞证实")
                         return self._finding(decl, None, value, spec, 200, ev,
-                                             "<biz-repeatable>")
+                                             "<biz-repeatable>",
+                                             matched_param=param,
+                                             diff_text=f"一次性差分：{param}={value!r} 连续两次提交均被接受（无已使用拒绝）")
             return None
 
         viol = [re.compile(p, re.IGNORECASE)
@@ -682,13 +684,17 @@ class SpecRunner:
                             ev = (f"业务不变量：非法业务值 {payload!r} 被服务端接受"
                                   f"（{path} 命中 {pat.pattern!r}）→ 业务校验缺失")
                             return self._finding(decl, None, payload, spec, resp[0], ev,
-                                                 "<biz-violation>")
+                                                 "<biz-violation>",
+                                                 matched_param=param,
+                                                 diff_text=f"违反差分：{param}={payload!r} 提交后响应命中 {pat.pattern!r}（非法值被服务端接受）")
                     _k = _echo_hit(text, payload)
                     if _k:
                         ev = (f"业务不变量：客户端金额采信 —— 服务端未重算，把提交的 {_k}={payload!r} "
                               f"原样接受并回显（{path}）→ 价格/数量可被客户端篡改")
                         return self._finding(decl, None, payload, spec, resp[0], ev,
-                                             "<biz-violation>")
+                                             "<biz-violation>",
+                                             matched_param=param,
+                                             diff_text=f"采信差分：{param}={payload!r} 被服务端原样回显（字段 {_k}）")
         return None
 
     # ------------------------------------------------------------------
@@ -1027,7 +1033,9 @@ class SpecRunner:
     @staticmethod
     def _finding(decl, point, payload, mutated_spec, status, evidence, loc,
                  severity: Optional[str] = None,
-                 cvss: Optional[float] = None) -> Dict:
+                 cvss: Optional[float] = None,
+                 matched_param: str = "",
+                 diff_text: str = "") -> Dict:
         """把一次 oracle 命中转成 finding。
 
         `severity` / `cvss` 是**本次命中的**覆盖值（默认 None = 沿用声明级）：
@@ -1064,6 +1072,14 @@ class SpecRunner:
             "method": f"vulnspec:{decl.id}",
             "point_location": loc,
         }
+        # P2-7 第二杠杆：oracle 命中时的当场观测（参数名/命中正则）就是真实
+        # 差分观测，整理成评测器可判定的锚点字段追加（只增不改，无观测不写）。
+        if matched_param:
+            out["matched_param"] = str(matched_param)
+        if diff_text:
+            out["diff_text"] = str(diff_text)
+            out["evidence"] = str(out.get("evidence") or "") + " [差分锚点] matched_param=" + str(matched_param) + "; diff_text=" + str(diff_text)
+        return out
 
 
 __all__ = ["SpecRunner"]

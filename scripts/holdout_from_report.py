@@ -12,7 +12,10 @@
 
 映射口径（只做结构转换，**不做任何判定**）
 -------------------------------------
-· 任务归属：按 `task.endpoint` 与 finding 的 `url` 路径匹配（路径前缀相等）；
+· 任务归属：host-aware —— finding 的 host 必须与 task.target 的 host 一致，再按
+  `task.endpoint` 与 finding 的 `url` 路径前缀匹配。（P2-7 复盘修复：修复前不分宿主，
+  8092 的 /static ≈147 条发现泄漏进 8091 侧负例任务，机制见
+  _runtime_cache/holdout_eval_result.md §4）
 · `findings`：原样搬运该任务范围内的 finding（不改 type/severity/evidence）；
 · `probes`：从 finding 的 url 构造（**只记已发生的请求**，不虚构）；
 · `identity_established`：读报告顶层同名字段（由 phases_report 写入）；
@@ -88,7 +91,10 @@ def parse_holdout_tasks(path: Path = HOLDOUT_YAML) -> List[Dict[str, str]]:
 
 
 def _path_of(url: Any) -> str:
-    """取 URL 的路径部分（去掉 scheme/host/query），用于任务归属匹配。"""
+    """取 URL 的路径部分（去掉 scheme/host/query），仅用于路径前缀比对。
+
+    注意：路径相等不代表任务归属成立——host 比对由 _host_of/_task_matches 负责。
+    """
     u = str(url or "")
     if "://" in u:
         u = u.split("://", 1)[1]
@@ -97,11 +103,42 @@ def _path_of(url: Any) -> str:
     return (u[idx:] if idx >= 0 else "/").rstrip("/") or "/"
 
 
-def _task_matches(endpoint: str, url_path: str) -> bool:
-    """任务归属：路径前缀相等（端点 `/logic/vuln/reset` ⊂ finding 的该路径）。"""
+def _host_of(url: Any) -> str:
+    """取 URL 的 host（如 127.0.0.1:8091）；无 scheme 时返回空串。
+
+    P2-7 复盘新增：任务归属必须 host-aware——8091 与 8092 是两个独立靶场，
+    只按路径匹配会把 A 靶的发现灌进 B 靶的任务（负例 FP 泄漏主因，
+    机制见 _runtime_cache/holdout_eval_result.md §4）。
+    """
+    u = str(url or "").strip().lower()
+    if "://" in u:
+        u = u.split("://", 1)[1]
+    host = u.split("/", 1)[0].split("?", 1)[0].split("@")[-1].strip()
+    return host.rstrip(".")
+
+
+def _path_matches(endpoint: str, url_path: str) -> bool:
+    """路径归属：前缀相等（端点 `/logic/vuln/reset` ⊂ finding 的该路径）。"""
     ep = (endpoint or "/").rstrip("/") or "/"
     p = url_path or "/"
     return p == ep or p.startswith(ep + "/")
+
+
+def _task_matches(target: Any, endpoint: str, url_path: str, url_host: str) -> bool:
+    """任务归属（host-aware）：宿主一致 + 路径前缀相等。
+
+    url_host 由调用方推断：无 scheme 的 url（相对路径、nuclei 裸主机名
+    `127.0.0.1` 等）一律按报告 target 的 host 归属——单靶报告内所有发现
+    天然同源于该次扫描的 target，是事实口径不是猜测。url_host 仍为空
+    （报告也无 target）时保守放行，与评测器侧 _filter_cross_host_findings
+    的剔除口径互补：合并输入里裸主机名无法标定来源时，评测器按跨宿主剔除。
+    """
+    if not _path_matches(endpoint, url_path):
+        return False
+    t_host = _host_of(target)
+    if not url_host or not t_host:
+        return True
+    return url_host == t_host
 
 
 def build_from_report(report: Dict[str, Any], tasks: List[Dict[str, str]]) -> Dict[str, Any]:
@@ -117,11 +154,39 @@ def build_from_report(report: Dict[str, Any], tasks: List[Dict[str, str]]) -> Di
     real_vulns = [v for v in vulns
                  if not (isinstance(v, dict)
                          and classify_finding_kind(v) == "advisory")]
+    # P2-7 复盘修复：任务归属 host-aware（跨宿主发现不计入该任务；
+    # 泄漏机制见 _runtime_cache/holdout_eval_result.md §4）。统计仅供核对口径。
+    # no-scheme 发现的 host 按报告 target 推定（单靶报告内发现同源于该次扫描）。
+    report_host = _host_of(report.get("target"))
+    host_stats = {"matched_same_host": 0, "cross_host_filtered": 0,
+                  "host_inferred_from_report": 0}
     out_tasks: Dict[str, Any] = {}
     for t in tasks:
         ep = t["endpoint"]
-        mine = [v for v in real_vulns
-                if isinstance(v, dict) and _task_matches(ep, _path_of(v.get("url")))]
+        t_host = _host_of(t.get("target"))
+        mine: List[Dict[str, Any]] = []
+        for v in real_vulns:
+            if not isinstance(v, dict):
+                continue
+            raw_url = str(v.get("url") or "")
+            url_path = _path_of(raw_url)
+            schemeless = "://" not in raw_url
+            if schemeless:
+                # 无 scheme 的 url（相对路径 / nuclei 裸主机名 `127.0.0.1` 等）
+                # 不是完整 URL：单靶报告内所有发现天然同源于该次扫描的
+                # report.target，按报告归属是事实口径，不是猜测。
+                url_host = report_host
+            else:
+                url_host = _host_of(raw_url)
+            if not _path_matches(ep, url_path):
+                continue
+            if schemeless and url_host:
+                host_stats["host_inferred_from_report"] += 1
+            if url_host and t_host and url_host != t_host:
+                host_stats["cross_host_filtered"] += 1
+                continue
+            host_stats["matched_same_host"] += 1
+            mine.append(v)
         # probes 只从已存在的 finding url 派生（不虚构未发生的请求）
         probes = []
         for v in mine:
@@ -148,6 +213,7 @@ def build_from_report(report: Dict[str, Any], tasks: List[Dict[str, str]]) -> Di
             "caveat": "只做结构转换；不生成 evidence，缺失即如实留空（评测器会判 no_differential_evidence）",
             "report_target": report.get("target"),
             "report_scan_time": report.get("scan_time"),
+            "host_check_stats": host_stats,
             "vulnerabilities_in_report": len(vulns),
             # 真漏洞条数（advisory 已剔除）与建议条数：便于评测时核对口径。
             "vulnerability_findings": len(real_vulns),

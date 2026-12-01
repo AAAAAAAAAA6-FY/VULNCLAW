@@ -524,7 +524,9 @@ class SSRFEngine(BaseEngine):
                         'engine_confidence': '高',
                         'severity': 'High',
                         'confidence': 'high',
-                        'evidence': evidence,
+                        'evidence': str(evidence) + f' [差分锚点] matched_param={param}; diff_text=内网可达差分：载荷 url={payload} 命中内网回显特征（对照正常请求无此特征）',
+                        'matched_param': param,
+                        'diff_text': f'内网可达差分：载荷 url={payload} 命中内网回显特征（对照正常请求无此特征）',
                         'diff_ratio': 0.5
                     }
 

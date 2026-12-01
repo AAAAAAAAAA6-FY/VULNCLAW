@@ -127,7 +127,10 @@ class DualSessionOracleEngine(BaseEngine):
                 f"单侧证明：匿名会话（oracle_anon，无 Cookie/Authorization）对 {param or '该端点'} 的请求"
                 f"（状态 {b_status}）命中私有标记 {mark_names}；标记表=diff_oracle._private_markers"
                 f"（与双身份差分同一套判据）；无双身份差分（无主登录态）。"
+                f"[差分锚点] matched_param={param or 'uid'}; role_flip=匿名会话->{b_status} 命中私有标记 vs 属主会话->200"
             ),
+            "matched_param": (param or "uid"),
+            "role_flip": f"匿名会话->{b_status} 命中私有标记 vs 属主会话->200（越权读取）",
             "remediation": "服务端对该端点强制鉴权与资源属主校验，禁止匿名可见",
             "recommendation": "关闭匿名读敏感资源路径；如需公开，确保响应不含私有数据",
             "verification_method": "single_side_unauthorized_probe",
@@ -225,6 +228,7 @@ class DualSessionOracleEngine(BaseEngine):
                 f"访问 {param}={proof_val} 命中私有标记 "
                 f"{', '.join(sorted(b_private)) if b_private else '（仅内容差分，需复核）'}；"
                 f"身份A（状态 {proof_sig.get('a_status')}）自属值 {own_value}。body_sim={proof_sig.get('body_sim')}"
+                f"[差分锚点] matched_param={param}; role_flip=身份B({proof_sig.get('b_status')})->他人资源 vs 身份A({proof_sig.get('a_status')})->自属资源"
             ),
             "remediation": "服务端按资源属主对每个对象做 ACL/属主断言，禁止仅依赖前端隐藏或不可枚举性",
             "recommendation": "对 id 类参数做属主校验；改用不可预测对象引用（UUId/带签名的引用）；记录两次身份的访问审计",

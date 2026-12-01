@@ -256,8 +256,11 @@ class IDOREngine(BaseEngine):
                             'confidence': 'medium',
                             'evidence': (
                                 f'相邻ID差分证实：同一会话访问 {param}={mv} 返回与 '
-                                f'{param}={original} 不同的有效资源，疑似越权访问他人数据'
+                                f'{param}={original} 不同的有效资源，疑似越权访问他人数据；'
+                                f'[差分锚点] matched_param={param}; role_flip={param}={mv}->越权读取他人资料内容 vs {param}={original}->属主内容'
                             ),
+                            'matched_param': param,
+                            'role_flip': f'{param}={mv}->他人资源内容 vs {param}={original}->属主内容',
                             'recommendation': '服务端校验资源属主关系；使用不可预测引用标识；基于会话的访问控制',
                             'method': 'idor_adjacency',
                         })

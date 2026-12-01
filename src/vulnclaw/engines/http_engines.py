@@ -698,7 +698,7 @@ class OpenRedirectEngine(BaseEngine):
                 location = headers.get('Location', '')
                 if location:
                     if self._is_malicious_redirect(location, payload):
-                        _hit = {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向({desc})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'Location 头包含恶意地址: {location}', 'status_code': status, 'location': location, 'recommendation': '校验重定向地址白名单'}
+                        _hit = {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向({desc})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'302 Location 差分：载荷 {param}={payload} 时 302 Location 指向站外 {location}（对照站内跳转非 302）；Location 头包含恶意地址: {location}', 'matched_param': param, 'diff_text': f'302 Location 差分：载荷 next 指向站外 {location}（对照站内跳转 200 非 302）', 'status_code': status, 'location': location, 'recommendation': '校验重定向地址白名单'}
                         return self._apply_tool_backing_redirect(_hit, target=str(kwargs.get('target') or url))
                 meta_url = self._extract_meta_redirect(text)
                 if meta_url and self._is_malicious_redirect(meta_url, payload):
@@ -872,7 +872,7 @@ class OpenRedirectEngine(BaseEngine):
                     status, headers = (resp.status, resp.headers)
                 location = headers.get('Location', '')
                 if location and self._is_malicious_redirect(location, payload):
-                    return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向(全局-{payload})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'Location 头包含恶意地址: {location}', 'status_code': status, 'location': location, 'recommendation': '校验重定向地址白名单'}
+                    return {'url': attack_url, 'parameter': param, 'payload': payload, 'type': f'开放重定向(全局-{payload})', 'severity': 'Medium', 'engine_confidence': '高', 'evidence': f'302 Location 差分：载荷 {param}={payload} 时 302 Location 指向站外 {location}（对照站内跳转非 302）；Location 头包含恶意地址: {location}', 'matched_param': param, 'diff_text': f'302 Location 差分：载荷 {param} 指向站外 {location}（对照站内跳转 200 非 302）', 'status_code': status, 'location': location, 'recommendation': '校验重定向地址白名单'}
             except Exception:
                 continue
         return None

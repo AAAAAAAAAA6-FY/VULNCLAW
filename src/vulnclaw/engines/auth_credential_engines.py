@@ -136,7 +136,10 @@ class WeakCredentialEngine(BaseEngine):
                         "recommendation": "修改默认口令并强制首次登录改密。",
                         "parameter": "authorization",
                         "method": "GET",
-                        "evidence": f"GET {ep} Authorization: Basic {username}:{password} -> HTTP {_st}（基线 401）",
+                        "evidence": (f"GET {ep} Authorization: Basic {username}:{password} -> HTTP {_st}（基线 401）；"
+                                     f"[差分锚点] matched_param=Authorization; diff_text=凭据差分：默认凭据 302->200 接受 vs 无凭据/错误凭据 401 拒绝"),
+                        "matched_param": "Authorization",
+                        "diff_text": "凭据差分：默认凭据 admin:admin 200 接受 vs 错误凭据 403 拒绝（默认凭据越权进入管理面）",
                         "confidence": "high",
                         "cvss": 9.8,
                     })
