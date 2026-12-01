@@ -111,3 +111,12 @@
 | P1-7 尾巴 | **已结** | credential_bridge → auth_session 会话池接线（build_sessions_from_findings），12 新用例 + 存量合跑 20 绿 + 守卫 141 绿。证据：_runtime_cache/auth_wiring_report.md |
 | 全量回归（7 批 commit 后） | **已结（零新增回归）** | exit=1 仅 4 失败 = spa_render×3（浏览器环境）+ jQuery 3.5.0 边界 FP，全部预归因（附2）。前轮 34 失败其余 30 例已随批次消失。 |
 
+
+## 附4：Round-2 实弹结算（2026-12-01 08:45–13:50，lead + 3 子代理）
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| P2-7 anchor 实弹复测 | **已结（62.5% PASS）** | 子代理被 kill-on-close 连带杀扫描 → lead 重启双靶双扫（exit 0）→ host-aware 合并 → confirmed 10 / FP 13 / missed 2 / correct 15 = **25/40=62.5%**（基线 20%→40%→62.5% 三级收敛）；6 例 confirmed 带实锚 matched_param（id/url/next/file/Authorization）。8092 报告被轮转 → needs_review jsonl 重构（诚实标注口径）。证据：_runtime_cache/holdout_after_anchor_live.md + holdout_eval_anchor_live.log |
+| P2-6 pico 收口 | **已结（92.9%）** | local-authority 翻盘 HIT_STRICT（5210 findings，快照字节级 MATCH）；3 MISS 全部 engine-gap（判据对齐零 gap）：LFI 语料缺 flag 载荷 / nosql 联合门控参数缺 / deserialization 被动特征缺 pickle 词。证据：_runtime_cache/pico_miss_analysis.md |
+| Natas 链 natas18 | **进行中（26/32 位）** | SLEEP(3) timing blind + BINARY 大小写恢复至 fDGn2A6Gsc0BUp3byuXd；pos20 起服务端限流假阳性 → 冷却后 v4（阈值1.8+三重确认+冷却）续跑；ORD(SUBSTRING) 语义为备选。证据：_runtime_cache/natas18_checkpoint.md |
+| fp-criteria（回显≠漏洞 4 道门） | 进行中 | 子代理已钉死 3 FP 机制（text/plain 凭据回显当 XSS + SSTI token_hex 随机撞复核 + env 模板/上传表单无内容取证），G1-G4 门设计定稿，ETA 落盘+测试 |
