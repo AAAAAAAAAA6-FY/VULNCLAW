@@ -456,6 +456,9 @@ class Settings(BaseSettings):
     idor_probes_per_pair: int = Field(0, alias="IDOR_PROBES_PER_PAIR")
     idor_shell_sim_threshold: float = Field(0.85, alias="IDOR_SHELL_SIM_THRESHOLD")
     idor_max_probes: int = Field(40, alias="IDOR_MAX_PROBES")
+    # ===== P1: idor_matrix pipeline wiring (G3 symmetric matrix, opt-in) =====
+    idor_matrix_enabled: bool = Field(False, alias="IDOR_MATRIX_ENABLED")
+    idor_matrix_inventory: str = Field("", alias="IDOR_MATRIX_INVENTORY")
 
     # L4 session reuse / L5 configuration document) authorization and budget. **Step-down failure does not change fail-closed semantics**:
     idor_ladder_enabled: bool = Field(True, alias="IDOR_LADDER_ENABLED")
@@ -632,6 +635,10 @@ class Settings(BaseSettings):
     )  # Ban: response body hits keyword
     anti_scan_backoff_base: float = Field(3.0, alias="ANTI_SCAN_BACKOFF_BASE")
     anti_scan_backoff_max: float = Field(30.0, alias="ANTI_SCAN_BACKOFF_MAX")
+    # 2026-12-06 CF 磨洋工修复：限流(is_rate_limited，非封禁)重试等待次数独立上限。
+    # 原逻辑共用 scan_max_retries=3 → 3s/6s/12s 三连等，CF 大站每请求白烧 21s+。
+    # 默认 1：最多等 1 次即放弃；封禁页(is_ip_blocked)保持直接返回不重试语义不变。
+    anti_scan_rate_limit_retries: int = Field(1, alias="ANTI_SCAN_RATE_LIMIT_RETRIES")
     anti_scan_honeypot_consecutive: int = Field(3, alias="ANTI_SCAN_HONEYPOT_CONSECUTIVE")
     # Three read points always take the fallback value 512000. Default value is consistent with fallback value ⇒ No change in behavior after declaration, only the knob becomes configurable.
     anti_scan_honeypot_big_page: int = Field(512000, alias="ANTI_SCAN_HONEYPOT_BIG_PAGE")
@@ -1019,6 +1026,10 @@ class Settings(BaseSettings):
     redis_wal_enabled: bool = Field(True, alias="REDIS_WAL_ENABLED")
     redis_wal_path: str = Field("", alias="REDIS_WAL_PATH")
     code_audit_allowed_roots: str = Field("", alias="CODE_AUDIT_ALLOWED_ROOTS")
+    # 2026-12-06: A-layer P2 onchain read-only verification. Empty URL = adapter fail-closed skip
+    # (no RPC endpoint configured → no onchain probing, findings stay static-only).
+    onchain_rpc_url: str = Field("", alias="ONCHAIN_RPC_URL")
+    onchain_fork_block: str = Field("", alias="ONCHAIN_FORK_BLOCK")
     sandbox_egress_guard: bool = Field(True, alias="SANDBOX_EGRESS_GUARD")
     native_templates_compare: bool = Field(False, alias="NATIVE_TEMPLATES_COMPARE")
     waf_bypass_max_requests: int = Field(8, alias="WAF_BYPASS_MAX_REQUESTS")

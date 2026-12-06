@@ -163,6 +163,32 @@ ENGINE_COST_PROFILES: Dict[str, EngineCostProfile] = {
     "state_chain": EngineCostProfile(2.0, 3, 6),
     "deep_chimera": EngineCostProfile(3.0, 5, 8),
     "symbolic_logic": EngineCostProfile(1.5, 2, 6),
+    # 2026-12-06：补齐 23 个实测缺失引擎，消除 DEFAULT_ENGINE_COST 回退（成本对账口径）。
+    # 取值参照同类：只读/静态枚举类 hint 低；主动探测类 hint 8-15；
+    # authz_idor/schema_fuzz/sequence_chain 对齐 idor_dual_session / api_version_diff / state_chain 族。
+    "ad_enum": EngineCostProfile(1, 2, 4),
+    "authz_idor": EngineCostProfile(2, 3, 10),
+    "business_probe": EngineCostProfile(2, 3, 8),
+    "cross_subdomain": EngineCostProfile(1, 4, 12),
+    "css_exfiltration": EngineCostProfile(2, 3, 10),
+    "dependency_manifest": EngineCostProfile(1, 2, 5),
+    "dns_rebinding": EngineCostProfile(2, 4, 8),
+    "dom_clobbering": EngineCostProfile(1.5, 2, 8),
+    "exposure_fingerprint": EngineCostProfile(1, 2, 4),
+    "form_post_probe": EngineCostProfile(1.5, 2, 8),
+    "form_stored_xss": EngineCostProfile(1.5, 2, 10),
+    "iac_misconfig": EngineCostProfile(1, 2, 4),
+    "llm_agent_injection": EngineCostProfile(1, 2, 8),
+    "metamorphic": EngineCostProfile(3, 4, 8),
+    "mobile_static": EngineCostProfile(1, 2, 4),
+    "ot_probe": EngineCostProfile(1.5, 2, 8),
+    "phishing_domain": EngineCostProfile(1, 3, 8),
+    "protocol_fuzz": EngineCostProfile(3, 4, 10),
+    "re_static": EngineCostProfile(1, 2, 5),
+    "schema_fuzz": EngineCostProfile(2, 4, 8),
+    "sequence_chain": EngineCostProfile(2, 3, 6),
+    "stored_tracker": EngineCostProfile(1, 2, 8),
+    "subdomain_takeover": EngineCostProfile(1.5, 3, 8),
 }
 
 

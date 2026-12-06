@@ -177,14 +177,14 @@ def collect_handoff_items(orch) -> List[Dict]:
                 continue
             if str(f.get("verdict") or "") in ("likely", "suspicious"):
                 items.append(_finding_item(f, len(items) + 1))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
         logger.debug(f"[handoff] 收集 findings 失败: {exc}")
     try:
         _ctx = getattr(orch, "context", None)
         for c in (list(getattr(_ctx, "review_clues", None) or []) if _ctx else []):
             if isinstance(c, dict):
                 items.append(_clue_item(c, len(items) + 1))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
         logger.debug(f"[handoff] 收集 review_clues 失败: {exc}")
     items.sort(key=lambda x: (_PRIORITY_RANK.get(str(x.get("priority")), 9), str(x.get("item_id"))))
     return items
@@ -202,7 +202,7 @@ def build_handoff_document(orch) -> Dict:
     }
     try:
         items = collect_handoff_items(orch)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
         return base
     if not items:
         return base
@@ -252,7 +252,7 @@ def build_handoff_document(orch) -> Dict:
                 "重放只接受上述白名单步骤类型，且请求目标必须落在本次扫描的目标域内。"
             ),
         }
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
         logger.debug("[handoff] 组装文档失败（返回已收集部分）")
     return base
 
@@ -275,7 +275,7 @@ def write_handoff(orch, out_dir: str = "") -> str:
         return ""
     try:
         doc = build_handoff_document(orch)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
         logger.debug(f"[handoff] 构造失败: {exc}")
         return ""
     if not doc.get("items"):
@@ -295,6 +295,6 @@ def write_handoff(orch, out_dir: str = "") -> str:
             + "）"
         )
         return str(p)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
         logger.debug(f"[handoff] 落盘失败: {exc}")
         return ""

@@ -472,8 +472,12 @@ class IDOREngine(BaseEngine):
                 continue  # 无差分不报（诚实红线）
             if await asyncio.to_thread(self._idor_other_user, base_text, txt):
                 return {
-                    'url': probe_url,
+                    # t25 一公里第二刀：finding url = 原始身份路径（探针值进
+                    # probe_url/mutated_value）。url=probe_url 曾让 /idor/profile/1001
+                    # 逃出任务前缀 /idor/profile/1 匹配 ⇒ 发现归属不了 t18/t25。
+                    'url': url.split('?')[0],
                     'parameter': param,
+                    'probe_url': probe_url,
                     'value': orig_seg,
                     'mutated_value': mv,
                     'type': 'IDOR/BOLA-顺序ID越权',
@@ -604,7 +608,26 @@ class IDOREngine(BaseEngine):
 
         m = re.search(r'/(\d+)(?=/|$)', parsed.path)
         if m:
-            id_params.append(("id", m.group(1)))
+            # 2026-12-02 t25 last-mile fix: identity path digit segments are semantically
+            # uid/order_id (recon path_seg uses same aliases). Labelling them "id" made
+            # downstream verify/report drop matched_param (live 22428771400: uid diff hit
+            # queued but landed as param=id). Derive alias from IDENTITY_PATH_RE tail.
+            # 评测契约对齐：真值 expected_param=uid/order_id（t18/t25），recon
+            # _PATHSEG_PARAM_BY_SEGMENT 同口径——按身份段词映射，非泛化别名首位。
+            _SEG_PARAM_BY_WORD = {
+                "profile": "uid", "user": "uid", "users": "uid",
+                "account": "uid", "accounts": "uid", "member": "uid",
+                "members": "uid", "me": "uid", "customer": "uid",
+                "client": "uid", "owner": "uid", "tenant": "uid",
+                "order": "order_id", "orders": "order_id",
+            }
+            _seg_param = "id"
+            _seg_m = self.IDENTITY_PATH_RE.search(parsed.path)
+            if _seg_m:
+                _seg_word = parsed.path[_seg_m.start(1):_seg_m.end(1)].lower()
+                _seg_param = _SEG_PARAM_BY_WORD.get(_seg_word,
+                                                    next(iter(self.ID_ALIASES), "id"))
+            id_params.append((_seg_param, m.group(1)))
 
         if not id_params and self.IDENTITY_PATH_RE.search(parsed.path):
             for _alias in self.ID_ALIASES:

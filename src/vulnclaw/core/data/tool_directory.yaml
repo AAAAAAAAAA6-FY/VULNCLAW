@@ -373,6 +373,26 @@ tools:
     # `python -m slither` 直调，**不经 run_tool**。编译器仅选择 solc-select 本地已有
     # 版本，扫描时绝不自动下载 solc；真实接线见 code_audit_runner.py Step 2.7 与
     # dag/executor.py 的 code_scan gather 分支。
+  forge:
+    capability: sast
+    evidence_shape: "code_findings[]"
+    when_to_use: "目标是 Foundry 工程且已有 forge test 测试合约"
+    limitations: "只运行已有测试，不为用户生成/修改测试；无 foundry.toml 或 forge 入口缺失时不可用"
+    side_effect: read
+    danger: safe
+    # foundryup 安装 Foundry 工具链（~/.foundry/bin/forge.exe）；由 code/engines/fuzz_adapter.py
+    # 直调 `forge test --json`，**不经 run_tool**。只把失败的 fuzz counterexample /
+    # invariant 违例上报为发现；真实接线见 code_audit_runner.py Step 2.8。
+  cast:
+    capability: sast
+    evidence_shape: "code_findings[]"
+    when_to_use: "配置了 ONCHAIN_RPC_URL 且目标含 0x 合约地址，需只读链上状态实证"
+    limitations: "只读 eth_call（owner/admin/implementation），永不签名或发送交易；无 RPC 端点时 fail-closed 跳过"
+    side_effect: read
+    danger: safe
+    # Foundry 工具链（~/.foundry/bin/cast.exe）；由 code/engines/onchain_adapter.py
+    # 直调 `cast call <addr> <func> --rpc-url`，**不经 run_tool**。2026-12-06 A 层 P2；
+    # 真实接线见 code_audit_runner.py Step 2.9。
   # ---- 2026-09-17 补录（第二批）：实测「二进制存在且可用、但治理目录缺声明」的 4 个 ----
   # 判定依据：用 core/tool_registry.tool_available() 实测为 True（与 run_tool 解析口径一致），
   # 但既不在此目录、也不在 ai/tools.py 的 AI 工具表里 —— 属"可调用但无人调用"的孤儿。

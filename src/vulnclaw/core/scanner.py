@@ -472,6 +472,7 @@ async def safe_request(
 
     start_ts = time.monotonic()
     retry_count = 0
+    _rl_waited = 0  # 2026-12-06 限流独立等待计数（anti_scan_rate_limit_retries）
     max_retries = settings.scan_max_retries
     local_target = _is_local_target(url)
 
@@ -601,18 +602,23 @@ async def safe_request(
                 if anti_result["is_ip_blocked"] and not anti_result["is_rate_limited"]:
                     logger.info(f"🚫 封禁页为固定判定信号，直接返回不重试: {url}")
                     return status, text, headers
-                if retry_count < max_retries:
+                # 2026-12-06 CF 磨洋工修复：限流等待改独立计数（上限
+                # settings.anti_scan_rate_limit_retries，默认 1），不再共用
+                # scan_max_retries=3 导致 3s/6s/12s 三连等。
+                _rl_limit = max(0, int(settings.anti_scan_rate_limit_retries))
+                if _rl_waited < _rl_limit:
                     from vulnclaw.config.settings import settings as _ast
                     wait = min(
                         float(getattr(_ast, "anti_scan_backoff_base", 3.0)) * (2 ** retry_count),
                         float(getattr(_ast, "anti_scan_backoff_max", 30.0)),
                     )
-                    logger.info(f"⏳ 反制等待 {wait}s 后重试（{retry_count + 1}/{max_retries}）")
+                    logger.info(f"⏳ 反制等待 {wait}s 后重试（限流 {_rl_waited + 1}/{_rl_limit}）")
                     await asyncio.sleep(wait)
+                    _rl_waited += 1
                     retry_count += 1
                     continue
                 else:
-                    logger.warning(f"⚠️ 限流/封禁重试 {max_retries} 次失败，放弃请求")
+                    logger.warning(f"⚠️ 限流等待预算耗尽（{_rl_waited}/{_rl_limit}），放弃请求: {url}")
                     return None
 
             # 5xx errors are **determination signals** rather than instantaneous failures (error-injection errors already show up as 500 + database error pages),

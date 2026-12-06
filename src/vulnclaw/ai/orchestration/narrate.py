@@ -202,7 +202,7 @@ async def narrate_findings(orch, *, max_clusters: int = MAX_TYPE_CLUSTERS) -> in
     findings = getattr(orch, "findings", None) or []
     try:
         clusters = _clusters(findings, HIGH_VALUE_SEVERITIES)[:max_clusters]
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
         logger.debug(f"[narrate] 聚簇失败: {exc}")
         return 0
     if not clusters:
@@ -219,7 +219,7 @@ async def narrate_findings(orch, *, max_clusters: int = MAX_TYPE_CLUSTERS) -> in
             task_type="report",
             usage_site="ai_narrate",
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
         logger.debug(f"[narrate] LLM 调用失败（不影响报告）: {exc}")
         return 0
 
@@ -229,7 +229,7 @@ async def narrate_findings(orch, *, max_clusters: int = MAX_TYPE_CLUSTERS) -> in
         return 0
     try:
         n = apply_narratives(findings, mapping)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
         audit_suppressed()
         return 0
     logger.info(f"[narrate] {len(clusters)} 个类型簇 → 增强 {n} 条高价值发现")

@@ -596,6 +596,50 @@ async def run_code_audit(args):
 
 
 
+        # Step 2.8: Forge dynamic fuzz (P1 prototype) —— 与 Slither 同级 fail-closed
+        try:
+            forge_entry = get_tool_path("forge")
+            if forge_entry is None:
+                _forge_msg = (
+                    "Forge 未安装（未找到 forge 入口，需 foundryup 安装 Foundry），"
+                    "已跳过动态 fuzz 分析"
+                )
+                errors.append(_forge_msg)
+                print(f"⚠️ {_forge_msg}")
+            elif not _slither_settings.enable_sast:
+                _forge_msg = "Forge fuzz 未执行（ENABLE_SAST=0，Solidity 审计能力已关闭）"
+                errors.append(_forge_msg)
+                print(f"⚠️ {_forge_msg}")
+            else:
+                from vulnclaw.code.engines.fuzz_adapter import ForgeFuzzAdapter
+
+                fuzz = ForgeFuzzAdapter(timeout=600)
+                fuzz_results = await fuzz.scan(repo_path)
+                findings.extend(fuzz_results)
+                forge_fuzz_findings = fuzz_results
+                print(
+                    f"Forge fuzz 扫描完成: {len(fuzz_results)} 个发现"
+                    f"（累计 {len(findings)} 个）"
+                )
+        except Exception as e:  # noqa: BLE001 - SKIPPED 原因进 errors，不中断主流程
+            errors.append(f"Forge fuzz 扫描跳过/失败: {e}")
+            print(f"⚠️ Forge fuzz 扫描跳过/失败: {e}")
+
+        # Step 2.9: Onchain read-only verification (P2, 2026-12-06) —— cast call 只读，永不签名
+        try:
+            from vulnclaw.code.engines.onchain_adapter import OnchainVerifyAdapter
+
+            oc = OnchainVerifyAdapter(timeout=120)
+            oc_results = await oc.scan(repo_path)
+            findings.extend(oc_results)
+            print(
+                f"Onchain 验证完成: {len(oc_results)} 个只读状态观测"
+                f"（累计 {len(findings)} 个）"
+            )
+        except Exception as e:  # noqa: BLE001 - SKIPPED 原因进 errors，不中断主流程
+            errors.append(f"Onchain 验证跳过/失败: {e}")
+            print(f"⚠️ Onchain 验证跳过/失败: {e}")
+
     # Step 3: Dependency scan
 
 

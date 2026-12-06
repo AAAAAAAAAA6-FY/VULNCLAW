@@ -69,7 +69,7 @@ def strategic_plan(brief: Optional[Dict], findings: Optional[List[Dict]] = None,
             for p in _GENERIC_PATHS:
                 targets.append({"path": p, "reason": "generic"})
         return {"targets": targets[:max(1, int(max_endpoints))], "source": "heuristic"}
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
         return {"targets": [], "source": "error"}
 
 
@@ -94,7 +94,7 @@ async def strategic_plan_llm(brief: Optional[Dict], findings: Optional[List[Dict
                 "strategic.plan_llm",
                 tech=(tech or "未知"), ports=(ports or "未知"), vulns=(vulns or "无"),
             )
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
             prompt = ""
         if not prompt:
             prompt = (
@@ -123,7 +123,7 @@ async def strategic_plan_llm(brief: Optional[Dict], findings: Optional[List[Dict
         if targets:
             return {"targets": targets[:max(1, int(max_endpoints))], "source": "llm"}
         return base
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
         logger.debug(f"[ThreeLayer] 战略层 LLM 增强失败（回退启发式）: {exc}")
         return base
 
@@ -160,7 +160,7 @@ def tactical_plan(endpoint: str, brief: Optional[Dict] = None,
                 seen.add(e)
                 out.append(e)
         return {"endpoint": endpoint, "engines": out[:6], "source": "heuristic"}
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
         return {"endpoint": endpoint, "engines": [], "source": "error"}
 
 
@@ -192,7 +192,7 @@ def inject_strategic_fields(tasks: List[Any], plan: Dict[str, Any]) -> int:
                     n += 1
                     break
         return n
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
         return 0
 
 
@@ -201,7 +201,7 @@ def three_layer_enabled() -> bool:
     try:
         from vulnclaw.core.settings import settings
         return bool(settings.ai_three_layer)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
         return False
 
 

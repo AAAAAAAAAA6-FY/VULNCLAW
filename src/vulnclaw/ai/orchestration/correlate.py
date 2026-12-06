@@ -223,7 +223,7 @@ async def correlate_findings(orch, *, max_findings: int = MAX_FINDINGS_TO_LLM) -
         return []
     try:
         confirmed = _confirmed_findings(orch)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
         logger.debug(f"[correlate] 收集已确认发现失败: {exc}")
         return []
     if len(confirmed) < 2:
@@ -242,7 +242,7 @@ async def correlate_findings(orch, *, max_findings: int = MAX_FINDINGS_TO_LLM) -
             task_type="correlate",
             usage_site="ai_correlate",
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
         logger.debug(f"[correlate] LLM 调用失败（不影响报告）: {exc}")
         return []
 
@@ -254,7 +254,7 @@ async def correlate_findings(orch, *, max_findings: int = MAX_FINDINGS_TO_LLM) -
     for ch in chains:
         try:
             cf = build_chain_finding(ch, items)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
             audit_suppressed()
             continue
         if cf:

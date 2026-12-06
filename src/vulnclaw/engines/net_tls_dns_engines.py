@@ -416,6 +416,9 @@ class TlsSecurityEngine(BaseEngine):
         真正结果在 attempt.result（CipherSuitesScanResult.accepted_cipher_suites）。
         """
         if not SSLYZE_AVAILABLE:
+            logger.warning(
+                "[TlsSecurityEngine] sslyze 不可用 ⇒ 弱套件枚举降级为关键词分类"
+                "（检测面保留、精度下降，非静默失能）")
             return []
 
         def _scan_sync():

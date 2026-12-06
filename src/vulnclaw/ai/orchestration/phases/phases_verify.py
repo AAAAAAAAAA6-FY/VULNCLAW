@@ -2400,13 +2400,41 @@ async def _verify_all_findings(self):
     batch_items = 0
     if settings.verify_batch_ai and len(verify_items) > 1 and not _ai_pool_empty:
         groups: Dict[tuple, list] = {}
+        # UNKNOWN_VULN_DETECTION.md 阶段E（被动语义增强）：响应模板聚类接线。
+        # (url,param) 组不满 2 条时，回退用响应模板指纹（response_clustering.template_id，
+        # 纯函数、零新增请求、确定性契约=SHA256）二次成组——同一模板（同错误页/同壳）
+        # 的判定结论可复用，"同模板判一次、其余复用"，FP 收敛 + 省调用。
+        # 诚实边界：template_id 只承载"响应长得一样"这一事实，不参与打分（契约）；
+        # 复用只在"首个成员真被批量判定"之后发生，判不出（batch=None）则全组照旧逐条。
+        from vulnclaw.core.response_clustering import template_id as _tpl_id
+        _tpl_cache: Dict[int, str] = {}
         for _, vuln in verify_items:
             gkey = (
                 vuln.get('url', ''),
                 vuln.get('parameter', '') or vuln.get('param', ''),
             )
             groups.setdefault(gkey, []).append(vuln)
-        for members in groups.values():
+        _tpl_groups: Dict[str, list] = {}
+        for _gk, _members in list(groups.items()):
+            if len(_members) >= 2:
+                continue
+            _v0 = _members[0]
+            _body = ""
+            _probe = _v0.get("probe") or {}
+            if isinstance(_probe, dict):
+                _body = str(_probe.get("body") or _probe.get("text") or "")
+            if not _body:
+                _body = str(_v0.get("evidence", ""))[:2000]
+            try:
+                _tid = _tpl_id(_v0.get("status", _probe.get("status", 0)), _body, None)
+            except Exception:  # noqa: BLE001 - 聚类失败 ⇒ 该条保持原组，不影响主流程
+                continue
+            _tpl_cache[id(_v0)] = _tid
+            _tpl_groups.setdefault(_tid, []).append(_v0)
+        for _tid, _members in _tpl_groups.items():
+            if len(_members) >= 2:
+                groups.setdefault(("template:" + _tid, ""), []).extend(_members)
+        for gkey0, members in groups.items():
             if len(members) < 2:
                 continue
             if gate is not None and not gate.allow():
@@ -2426,6 +2454,28 @@ async def _verify_all_findings(self):
                 if i in batch:
                     preset_ai[id(member)] = batch[i]
                     batch_items += 1
+            # 阶段E 模板复用：同模板组内未获独立判定序位的成员，复用首判定
+            # （同模板 ⇒ 同一"这份响应是谁生成的"事实；仅当首成员判定成立时传播，
+            #  且传播的是保守结构——confirmed 原样，confidence 降一档，来源标注
+            #  template_reuse，绝不伪造独立观测）。
+            if str(gkey0[0]).startswith("template:"):
+                _first_idx = next((i for i in batch), None)
+                if _first_idx is not None:
+                    _first = dict(batch[_first_idx])
+                    _first_conf = str(_first.get("confidence", "low")).lower()
+                    _ladder = {"high": "medium", "medium": "low", "low": "low"}
+                    for i, member in enumerate(members):
+                        if i in batch:
+                            continue
+                        _reuse = dict(_first)
+                        _reuse["confidence"] = _ladder.get(_first_conf, "low")
+                        _reuse["verification_method"] = "ai_batch+template_reuse"
+                        _reuse["batch_reason"] = (
+                            "同响应模板聚类复用（template_id=" + str(gkey0[0][9:])[:24]
+                            + "）；非独立判定，置信度按复用降一档"
+                        )
+                        preset_ai[id(member)] = _reuse
+                        batch_items += 1
         if batch_groups:
             logger.info(
                 f"🤖 [批量AI] {batch_groups} 组同 (url,param) findings 合并判定，"

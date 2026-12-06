@@ -333,14 +333,14 @@ class JSTriage:
                 ),
                 timeout=float(settings.ai_router_timeout),
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
             logger.debug("[K.2] LLM 分诊调用失败，降级 C: %s", exc)
             return {}
         try:
             from vulnclaw.modules.vuln_scanner import safe_extract_json
 
             data = safe_extract_json(raw)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
             return {}
         if isinstance(data, dict) and data.get("verdict") in (
             "REPRODUCIBLE", "EXECUTE", "UNKNOWN"):
@@ -354,5 +354,5 @@ class JSTriage:
             path = self.audit_dir / ("%s_%d.json" % (stamp, int(time.time() * 1000) % 1000000))
             with io.open(path, "w", encoding="utf-8") as fh:
                 json.dump(result, fh, ensure_ascii=False, indent=2)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
             logger.debug("[K.2] 审计落盘失败(不影响分诊): %s", exc)

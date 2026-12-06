@@ -10,6 +10,10 @@
 """
 from typing import Dict, List, Optional
 
+from vulnclaw.core.auth.browser_session import (
+    AuthTracer, BrowserLaunchError, launch_browser_context, probe_session,
+)
+
 
 try:
     from playwright.async_api import async_playwright  # noqa: F401 (Availability probe)
@@ -66,39 +70,76 @@ async def auto_login_and_get_cookie(
                          or str(getattr(_st, "login_success_indicator", "") or "")
                          or "dashboard")
 
+    from urllib.parse import urlparse
+    domain = urlparse(login_url).netloc.replace(":", "_") or "default"
+    tr = AuthTracer(domain)
+    tr.event("login_start", url=login_url, username=f"{username[:2]}***", headless=headless)
+
     try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=headless)
-            context = await browser.new_context()
-            page = await context.new_page()
-            try:
-                await page.goto(login_url, timeout=timeout)
-                await page.wait_for_load_state("networkidle")
-                await page.fill(username_selector, username)
-                await page.fill(password_selector, password)
-                await page.click(submit_selector)
-                await page.wait_for_load_state("networkidle", timeout=timeout)
-                current_url = page.url
-                page_content = await page.content()
-                if success_indicator in current_url or success_indicator in page_content:
-                    cookies = await context.cookies()
-                    cookie_dict = {c["name"]: c["value"] for c in cookies}
-                    print(f"✅ 自动登录成功，获取到 {len(cookie_dict)} 个 Cookie")
-                    if persist_cookie and cookie_dict:
-                        _persist_login_cookies(login_url, cookie_dict)
-                    await browser.close()
-                    return cookie_dict
-                else:
-                    print(f"❌ 登录失败，未检测到成功标识: {success_indicator}")
-                    await browser.close()
-                    return None
-            except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
-                print(f"❌ 自动登录异常: {e}")
-                await browser.close()
-                return None
-    except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
-        print(f"❌ Playwright 启动失败: {e}")
+        pw, ctx = await launch_browser_context(headless=headless, timeout=timeout)
+    except BrowserLaunchError as exc:
+        print(f"❌ 浏览器启动失败: {exc}")
+        tr.event("abort", reason="launch_error", detail=str(exc)[:200])
         return None
+
+    page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+    try:
+        try:
+            await page.goto(login_url, timeout=timeout)
+            await page.wait_for_load_state("networkidle")
+            # 防护页早检（八点之3）：CF challenge / CAPTCHA 命中即 blocked 停手
+            title = (await page.title()) or ""
+            content = await page.content()
+            from vulnclaw.core.auth.auto_register import _detect_shield
+            shield = _detect_shield(title, content)
+            if shield:
+                print(f"⛔ 防护拦截：{shield}——需 headed/真浏览器或人工过验证")
+                tr.event("blocked", shield=shield, title=title[:60])
+                await tr.screenshot(page, "blocked")
+                return None
+            await page.fill(username_selector, username)
+            await page.fill(password_selector, password)
+            await page.click(submit_selector)
+            await page.wait_for_load_state("networkidle", timeout=timeout)
+            current_url = page.url
+            page_content = await page.content()
+            tr.event("submitted", url=current_url[:150])
+            if success_indicator in current_url or success_indicator in page_content:
+                cookies = await context.cookies()
+                cookie_dict = {c["name"]: c["value"] for c in cookies}
+                print(f"✅ 自动登录成功，获取到 {len(cookie_dict)} 个 Cookie")
+                tr.event("login_ok", cookie_count=len(cookie_dict))
+                await tr.screenshot(page, "logged_in")
+                if persist_cookie and cookie_dict:
+                    _persist_login_cookies(login_url, cookie_dict)
+                # 会话活性探针（八点之5）：登录态立即验证一次，失效如实报 session_expired
+                try:
+                    probe = await probe_session(page, cookie_data=cookies)
+                    tr.event("session_probe", alive=probe.get("alive"),
+                             status=probe.get("status"), detail=probe.get("detail", "")[:120])
+                    if not probe.get("alive"):
+                        print(f"⚠️ 会话探针未确认存活: {probe.get('detail', '')}——扫描闸门将按 session_expired 处理")
+                except Exception as exc:  # noqa: BLE001 - 探针失败不影响登录结果
+                    tr.event("session_probe_error", detail=str(exc)[:120])
+                return cookie_dict
+            else:
+                print(f"❌ 登录失败，未检测到成功标识: {success_indicator}")
+                tr.event("login_failed", indicator=success_indicator, url=current_url[:150])
+                await tr.screenshot(page, "login_failed")
+                return None
+        except Exception as e:  # noqa: BLE001 - T15: Fault-tolerant path, single point exception must not interrupt the main process
+            print(f"❌ 自动登录异常: {e}")
+            tr.event("error", detail=str(e)[:200])
+            return None
+    finally:
+        try:
+            await ctx.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            await pw.stop()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _persist_login_cookies(login_url: str, cookie_dict: Dict[str, str]) -> None:

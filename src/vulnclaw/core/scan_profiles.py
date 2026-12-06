@@ -142,6 +142,63 @@ FAST_COVERAGE_ENGINES: Tuple[str, ...] = (
     # invariant (each item must be in P1) still holds.
     "form_post_probe",
     "form_stored_xss",
+    # 2026-12-06 fast扩容(+16): 全部已在 PRIORITY_P1 且有 cost 条目；
+    # depth=4 追加 ~247 请求 → fast 总计 476/2000 预算，仍为 standard 真子集。
+    "oauth",
+    "session",
+    "password_reset",
+    "verb_tampering",
+    "mass_assignment",
+    "csrf",
+    "auth_enumeration",
+    "rate_limit",
+    "cache_poison",
+    "web_cache_deception",
+    "websocket_security",
+    "hpp",
+    "crlf",
+    "jsonp_hijacking",
+    "prototype_pollution",
+    "race_condition",
+    # 2026-12-06 fast扩容第二批(+24): API面/基础设施/暴露面高价值引擎；
+    # 全部已在 PRIORITY_P1 且有 cost 条目（Round 2 补齐）。
+    # depth=4 追加 ~189 请求 → fast 总计 540/2000。
+    "api_security",
+    "api_version",
+    "api_version_diff",
+    "cross_subdomain",
+    "dns_rebinding",
+    "dns_security",
+    "dom_clobbering",
+    "exposure_fingerprint",
+    "fastjson_deserialization",
+    "http2_ws",
+    "idor_dual_session",
+    "info_leak",
+    "llm_agent_injection",
+    "llm_injection",
+    "request_smuggling",
+    "security_headers",
+    "sequence_chain",
+    "state_chain",
+    "stored_tracker",
+    "subdomain_takeover",
+    "swagger_api_doc",
+    "tls_security",
+    "view_state",
+    "backup_file_leak",
+    # 2026-12-06 fast 扩容第三批(+4): 轻量 info/复合注入补全（css_exfiltration
+    # 3+8req / mobile_api 2+4req / prometheus_metrics 1+4req / deep_chimera 17req，
+    # depth=4 合计追加 ~47 请求，fast 总计 ~587/2000 预算内）。全部在
+    # PRIORITY_P1 且 cost_model 已登记，契约不变式保持。
+    "css_exfiltration",
+    "mobile_api",
+    "prometheus_metrics",
+    "deep_chimera",
+    # 2026-12-06 fast 扩容第四批(+2, 用户放行 opt-in 引擎): ad_enum 1+2*4req /
+    # phishing_domain 1+3*4req，合计追加 ~22 请求，fast 总计 ~609/2000。
+    "ad_enum",
+    "phishing_domain",
 )
 
 _P0_SET = frozenset(PRIORITY_P0)

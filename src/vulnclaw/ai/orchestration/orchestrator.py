@@ -437,7 +437,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             else:
                 self._checkpoint.reset()
                 self._checkpoint.init_scan(scan_id="", target=self.target)
-        except Exception as _e:  # noqa: BLE001
+        except Exception as _e:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.warning(f"⚠️ [P5-1] 检查点存储初始化失败（降级为无持久化）: {_e}")
             self._checkpoint = None
         self._bundle_results: Dict[str, List[Dict]] = {}
@@ -726,7 +726,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             candidates = [m for m in preferred if m in self._model_pool]
             if candidates:
                 return candidates
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.debug(f"任务模型路由失败，使用全局池: {e}")
         return list(self._model_pool)
 
@@ -829,7 +829,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                 if primary and primary in self._model_failures:
                     self._model_failures[primary] = max(self._model_failures.get(primary, 0), 5)
                     logger.warning(f"⏱️ [P2-1] 任务 {task_type} 连续 2 次超时，临时降级主模型 {primary}")
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.debug(f"超时模型降级失败: {e}")
 
     async def _ask_ai(
@@ -1280,7 +1280,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                 await asyncio.wait_for(self._stream_flush_pending(force_all=True, final_flush=True), timeout=_flush_to)
             except asyncio.TimeoutError:
                 logger.warning("⏰ [StreamVerify] 收尾 flush 超时（%.0fs，受全局墙钟约束），强制关闭后台协程", _flush_to)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                 self._stream_errors += 1
                 logger.warning("⚠️ [StreamVerify] 收尾 flush 异常: %s", exc)
         self._stream_stopped = True
@@ -1332,7 +1332,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                     await self._stream_flush_pending(force_all=False, final_flush=False)
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                     self._stream_errors += 1
                     logger.warning("⚠️ [StreamVerify] 批次异常: %s", exc)
         except asyncio.CancelledError:
@@ -1373,7 +1373,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             await self._stream_verify_batch(batch)
         except asyncio.CancelledError:
             raise
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             self._stream_errors += 1
             logger.warning("⚠️ [StreamVerify] 批次 #%s 失败: %s", self._stream_batches, exc)
 
@@ -1394,7 +1394,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             _batch_ok = True
         except asyncio.CancelledError:
             raise
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             raise
         finally:
             async with self._pending_verify_lock:
@@ -1589,7 +1589,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             entries.append(e)
             # Reason ① Reconciliation criteria (count the entire list at one time, entries will not be counted twice); ② catch-all/gap type
             return e
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             audit_suppressed()
             return None
 
@@ -1610,7 +1610,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                     extra={"host": _host, "count": len(_paths), "paths": list(_paths)[:40],
                            "note": "这些路径因与'不存在路径'响应同签名被判为 SPA 兜底页，未产出 finding"},
                 )
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             audit_suppressed()
         try:
             from vulnclaw.core.danger_guard import compliance_blocks
@@ -1622,7 +1622,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                            "danger_mode": _b.get("mode"),
                            "note": "合规模式（COMPLIANCE_MODE）拦截；如需真实验证需 COMPLIANCE_MODE=0"},
                 )
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             audit_suppressed()
 
     def _funnel_summary(self) -> None:
@@ -1641,7 +1641,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                 _cov_hits = int((( _snap.get("stats") or {}).get("findings_total")) or 0)
                 # Residuals like "Engine hits 11 = 3 stored + 5 timed out + 1 duplicate, 2 left unexplained"
                 f["engine_hits"] = max(int(f.get("engine_hits") or 0), _cov_hits)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                 f.setdefault("engine_hits", 0)
             f["report_findings"] = len(getattr(self, "findings", []) or [])
             try:
@@ -1730,7 +1730,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                 _os.makedirs(_os.path.dirname(_p), exist_ok=True)
                 with open(_p, "a", encoding="utf-8") as _w:
                     _w.write(_json.dumps(f, ensure_ascii=False) + "\n")
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                 pass
             _drp = ", ".join(f"{k}={v}" for k, v in sorted((f.get("dropped") or {}).items())) or "无"
             # 2026-11-05: The summary line must also print `stream_verified` / `dedup_dropped`.
@@ -1908,7 +1908,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                                 detail={"kind": "finding",
                                         "reason": "negative_endpoint",
                                         "type": str(finding.get("type") or "")[:80]})
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                     pass
                 try:
                     self._funnel_bump("dropped", 1, "negative_endpoint")
@@ -1917,7 +1917,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                 return
         try:
             finding["verdict"] = self._classify_finding_verdict(finding)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.debug(f"verdict 分级失败，跳过: {exc}")
         # It also floods the report and makes the "pending review ledger" noise. Keep duplicate parameter lists for traceability during merging.
         _ev = _norm_evidence(finding.get("evidence") or "")
@@ -1932,7 +1932,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                         _p = str(finding.get("parameter") or "")
                         if _p and _p not in _dup:
                             _dup.append(_p)
-                    except Exception:  # noqa: BLE001
+                    except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                         pass
                     try:
                         ledger_emit("dropped", task_id=None, kind="finding",
@@ -1942,11 +1942,11 @@ class V100Orchestrator(FindingEvidenceMixin):
                                     detail={"kind": "finding",
                                             "reason": "dedup_evidence_identical",
                                             "type": str(finding.get("type") or "")[:80]})
-                    except Exception:  # noqa: BLE001
+                    except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                         pass
                     try:
                         self._funnel_bump("dedup_dropped", 1, "evidence_identical")
-                    except Exception:  # noqa: BLE001
+                    except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                         pass
                     return
         key = finding_dedup_key(finding)
@@ -1959,13 +1959,13 @@ class V100Orchestrator(FindingEvidenceMixin):
                             detail={"kind": "finding",
                                     "reason": "dedup_key",
                                     "type": str(finding.get("type") or "")[:80]})
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                 pass
         if key not in self._finding_keys:
             self._finding_keys.add(key)
             try:
                 self._enrich_finding(finding)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                 logger.debug(f"finding 后处理跳过: {exc}")
             self.findings.append(finding)
             for _hook in list(_FINDING_SNAPSHOT_HOOKS):
@@ -1993,12 +1993,12 @@ class V100Orchestrator(FindingEvidenceMixin):
             if getattr(self, "_bandit", None) is not None:
                 try:
                     self._bandit.record(self._bandit.key_from_finding(finding), hit=True)
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                     logger.debug("[SP16.1] bandit hit 回注失败，跳过", exc_info=True)
             if getattr(self, "_checkpoint", None) is not None:
                 try:
                     self._checkpoint.add_finding(finding)
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                     audit_suppressed()
             try:
                 if str(finding.get('severity', '')).lower() in ('high', 'critical'):
@@ -2124,7 +2124,7 @@ class V100Orchestrator(FindingEvidenceMixin):
         if settings.metamorphic_line_enabled:
             try:
                 await self._run_metamorphic_line()
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                 audit_suppressed()
 
         if self._enable_idor:
@@ -2378,7 +2378,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             from vulnclaw.core.utils import _atomic_write_json
             _data = [list(k) for k in self._incremental_scanned]
             _atomic_write_json(Path(_ip), _data)
-        except Exception as _e:  # noqa: BLE001
+        except Exception as _e:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.debug(f"   [增量] 状态保存失败（忽略）: {_e}")
 
     async def _save_target_profile_a32(self) -> None:
@@ -2401,7 +2401,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                 f"   🗃️ [A3.2] 目标画像已落库: {len(profile.get('assets', {}))} 个端点指纹"
                 f"（TTL {settings.asset_profile_ttl_hours}h）"
             )
-        except Exception as _e:  # noqa: BLE001
+        except Exception as _e:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.debug(f"   [A3.2] 画像保存失败（忽略）: {_e}")
 
     async def _run_agent_coordinator(self) -> None:
@@ -2540,7 +2540,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                     detail=f"V100 本地 ReAct 探测级深挖 target={getattr(self, 'target', '')}",
                 )
             )
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.debug("[S1] danger_guard 不可用，按 deny 处理（降级本地确定性兜底）")
             return False
 
@@ -2573,7 +2573,7 @@ class V100Orchestrator(FindingEvidenceMixin):
         if self._checkpoint is not None:
             try:
                 self._checkpoint.save_stage_start(idx, name)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                 audit_suppressed()
         try:
             yield True
@@ -2581,7 +2581,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             if self._checkpoint is not None:
                 try:
                     self._checkpoint.save_stage_done(idx, name)
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                     audit_suppressed()
 
     async def _run_phase_timeboxed(self, name: str, coro):
@@ -2817,7 +2817,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                 self._incremental_scanned.update(done)
                 self._resume_skip_done = True
                 logger.info(f"♻️ [P5-1] 已恢复 {len(done)} 个已扫 (engine,target,param)，主循环将跳过")
-        except Exception as _e:  # noqa: BLE001
+        except Exception as _e:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.debug(f"[P5-1] 恢复已扫三元组失败: {_e}")
         try:
             loaded = self._checkpoint.load_findings()
@@ -2834,7 +2834,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                     self._seen_ut.add(finding_dedup_key(f))
             if loaded:
                 logger.info(f"♻️ [P5-1] 已恢复 {len(loaded)} 条历史发现并入 findings")
-        except Exception as _e:  # noqa: BLE001
+        except Exception as _e:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.debug(f"[P5-1] 恢复 findings 失败: {_e}")
         try:
             mem = self._checkpoint.load_agent_memory("shared_knowledge")
@@ -2844,7 +2844,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                 for exp in (mem.get("experiences") or []):
                     shared["experiences"].append(exp)
                 logger.info(f"♻️ [P5-1] 已恢复 agent 记忆（经验 {len(mem.get('experiences') or [])} 条）")
-        except Exception as _e:  # noqa: BLE001
+        except Exception as _e:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.debug(f"[P5-1] 恢复 agent 记忆失败: {_e}")
 
     async def run(self) -> Dict:
@@ -2874,7 +2874,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                 _wall_total, self._wall_report_reserve_s)
         try:
             reset_oob_breaker()
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             logger.debug("reset_oob_breaker 调用失败（不影响扫描）")
         # 2026-11-16 production fix: request the OOB collaborator domain once
         # at scan start. _collaborator_domain was only initialized to None and
@@ -2915,7 +2915,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                     "🚨 当前无可用 AI 模型（AI_MODELS 为空或未配置）——扫描将进入纯引擎模式，"
                     "误报率风险偏高，建议配置 AI_MODELS/AI_API_KEY 后再扫"
                 )
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
             audit_suppressed()
 
         self._nuclei_update_task = None
@@ -2931,7 +2931,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             try:
                 if getattr(self, "_spa_detector", None) is not None:
                     await self._spa_detector.detect(self.target)
-            except Exception as _se:  # noqa: BLE001
+            except Exception as _se:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                 logger.debug(f"SPA 检测失败（不影响扫描）: {_se}")
 
             self.initial_qps = auto_qps
@@ -3094,7 +3094,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             if self._checkpoint is not None:
                 try:
                     self._checkpoint.save_agent_memory("shared_knowledge", self._ensure_shared_knowledge())
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                     audit_suppressed()
             # Masquerade fields and move them to pending_review. Must be executed before the final draft gate, so the gate can see the final state.
             await self._confirm_oob_pending()
@@ -3104,7 +3104,7 @@ class V100Orchestrator(FindingEvidenceMixin):
                     try:
                         for f in self.findings:
                             self._checkpoint.add_finding(f)
-                    except Exception:  # noqa: BLE001
+                    except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                         audit_suppressed()
                 _pt = time.monotonic()
                 # ⇒ Original implementation only records the account if no exception is thrown, completely disappears on timeout
@@ -3120,7 +3120,7 @@ class V100Orchestrator(FindingEvidenceMixin):
             if self._checkpoint is not None:
                 try:
                     self._checkpoint.mark_finished()
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001 - 编排容错路径，单点失败不得中断主链路
                     audit_suppressed()
             # Plugin event #3 (contract v1, anchor ③): Notify plugins at the end of the scan.
             _cov = None

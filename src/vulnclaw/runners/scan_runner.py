@@ -336,6 +336,16 @@ def seed_cookie_for_domain(domain: str, cookie_str: str) -> bool:
         existing.update(cookies)
         ok = _atomic_write_json(cookie_file, encode_cookie_store(existing))
         if ok:
+            # 凭据权限收口（八点之2）：登录态文件收紧到 owner-only。
+            # POSIX 直接 0600；Windows 上 chmod 只影响只读位，实际隔离靠
+            # %USERPROFILE% 目录默认 ACL（仅本用户+SYSTEM+Administrators 可读）。
+            try:
+                os.chmod(cookie_file, 0o600)
+                lock_path = cookie_file.with_suffix(".lock")
+                if lock_path.exists():
+                    os.chmod(lock_path, 0o600)
+            except Exception:  # noqa: BLE001 - 权限收紧失败不阻断保存
+                pass
             print(f"🍪 --cookie 已按目标域 {domain} 保存 {len(cookies)} 个键（{cookie_file}）")
             return True
         print(f"⚠️ 保存 --cookie 失败（原子写入未成功）: {cookie_file}")

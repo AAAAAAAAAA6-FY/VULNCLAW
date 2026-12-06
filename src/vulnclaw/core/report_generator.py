@@ -372,13 +372,14 @@ def ensure_risk_propagation(report_data) -> None:
         from vulnclaw.core.risk_propagation import propagate_risk
 
         data = dict(ag)
-        if "links" in data and "edges" not in data:
-            data["edges"] = data.pop("links")
+        # 2026-12-02 RCA：networkx 2.6.3 的 node_link_graph 没有 edges=/link=
+        # 关键字（那是 3.x API），这里按 2.x 契约用 attrs 指定 link 键，
+        # 并把数据统一回 "links" 键（node_link_graph 2.x 默认读 attrs.link）。
         data.pop("stats", None)
-        try:
-            nxg = json_graph.node_link_graph(data, directed=True, edges="edges")
-        except TypeError:
-            nxg = json_graph.node_link_graph(data, directed=True, link="edges")
+        if "edges" in data and "links" not in data:
+            data["links"] = data.pop("edges")
+        _attrs = {"link": "links", "source": "source", "target": "target"}
+        nxg = json_graph.node_link_graph(data, directed=True, attrs=_attrs)
         result = propagate_risk(nxg)
         if result.get("sources"):
             report_data["risk_propagation"] = result
@@ -3159,8 +3160,8 @@ def generate_sarif(report_data: Dict, out_path: str = "") -> Dict:
                 "id": "VULNCLAW-{:04d}".format(rule_ids[vtype]),
                 "name": vtype,
                 "shortDescription": {"text": vtype[:200]},
-                "fullDescription": {"text": (v.get("description") or v.get("evidence") or "")[:500]},
-                "help": {"text": (v.get("remediation") or "Please review and remediate.")[:500]},
+                "fullDescription": {"text": str(v.get("description") or v.get("evidence") or "")[:500]},
+                "help": {"text": str(v.get("remediation") or "Please review and remediate.")[:500]},
                 "properties": {"severity": str(v.get("severity", "Medium"))},
             })
         results.append({

@@ -512,7 +512,11 @@ class JsLibraryCveEngine(BaseEngine):
 
     # (Database name, Minimum affected version, Maximum affected version, CVE, Severity, Risk description)
     KNOWN_VULNERABLE_RANGES = (
-        ("jQuery", (1, 0, 0), (3, 5, 0), "CVE-2020-11022 / CVE-2020-11023", "Medium",
+        # 2026-12-02 边界 FP 修复：权威阈值 vulnerable_below="3.5.0"（builtin.py:526）
+        # 是**排他上界**——3.5.0 即修复首版不得检出。此处回退区间上界原为闭区间
+        # (3,5,0) ⇒ 3.5.0 误报（test_version_regression_matrix 边界用例红）。
+        # 上界改 (3,4,999) 承载 "3.4.x 全系受影响、3.5.0 排除" 语义。
+        ("jQuery", (1, 0, 0), (3, 4, 999), "CVE-2020-11022 / CVE-2020-11023", "Medium",
          "html() 等方法处理不可信 HTML 时可导致 XSS"),
         ("jQuery UI", (1, 10, 0), (1, 12, 1), "CVE-2021-41184", "Low",
          "对话框 title 选项未转义导致 XSS"),

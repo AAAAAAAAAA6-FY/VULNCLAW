@@ -269,7 +269,7 @@ async def run_promptfoo_eval(
     }
 
 
-def export_gatus_config(targets: List[Dict[str, Any]], out_path: str) -> Dict[str, Any]:
+def export_gatus_config(targets: List[Dict[str, Any]], out_path: str, port_hint: Optional[int] = None) -> Dict[str, Any]:
     """targets → gatus endpoints YAML。
 
     每个 target：url 必填（无 scheme 补 http://）；name/group/
@@ -301,8 +301,11 @@ def export_gatus_config(targets: List[Dict[str, Any]], out_path: str) -> Dict[st
     if not endpoints:
         return {"ok": False, "error": "no_valid_targets"}
     _ensure_parent(out_path)
+    payload: Dict[str, Any] = {"endpoints": endpoints}
+    if port_hint is not None:
+        payload["web"] = {"port": int(port_hint)}
     with open(out_path, "w", encoding="utf-8") as f:
-        yaml.safe_dump({"endpoints": endpoints}, f, allow_unicode=True, sort_keys=False)
+        yaml.safe_dump(payload, f, allow_unicode=True, sort_keys=False)
     return {"ok": True, "path": out_path, "endpoints": len(endpoints)}
 
 

@@ -26,7 +26,7 @@ from typing import Any, Dict, List, Optional, Tuple
 # ============================================================
 DONE_SENTINEL_TASK_ID = "__SMART_TASK_QUEUE_DONE__"
 
-_PROTECTED_SOURCE_PREFIXES = ("param_mining", "live:")
+_PROTECTED_SOURCE_PREFIXES = ("param_mining", "live:", "param_engine_bundle")
 
 # ============================================================
 #

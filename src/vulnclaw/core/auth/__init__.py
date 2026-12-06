@@ -17,6 +17,7 @@ from .auth_helper import (
     auto_login,
 )
 from .auto_login import auto_login_and_get_cookie, auto_login_multiple_accounts
+from .auto_register import auto_register_with_fallback, auto_register_account
 from .browser_cookie import get_browser_cookies, get_all_browser_cookies
 from .session_manager import CookieManager, SessionManager, get_session_manager
 from .human_in_the_loop import (

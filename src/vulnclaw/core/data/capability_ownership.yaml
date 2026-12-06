@@ -187,7 +187,7 @@ capabilities:
       三个工具实测均 0 次执行。与 subdomain_enum 同型：声明但不可用。
 
   sast:
-    candidates: [trivy, slither, semgrep, codeql]
+    candidates: [trivy, slither, forge, semgrep, codeql]
     self_engines: [iac_misconfig]
     division: staged
     wiring: declared_only

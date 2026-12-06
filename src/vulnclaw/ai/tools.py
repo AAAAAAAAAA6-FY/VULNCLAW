@@ -575,6 +575,60 @@ class LoginAgentTool(BaseTool):
             return {"success": False, "error": str(e)}
 
 
+class RegisterAgentTool(BaseTool):
+    """A6.2 扩展：账号自动注册——注册表单识别→自动填写→提交→（可选）自动登录 seed Cookie。"""
+
+    name = "auto_register"
+    description = "自动注册目标站点账号并（可选）自动登录提取 Cookie。适用于扫描前的账号准备（注册态越权/IDOR 测试前置）。"
+    category = "native"
+    danger_level = "guarded"
+    timeout = 180
+    parameters = [
+        {"name": "register_url", "type": "string", "required": True, "description": "注册页 URL"},
+        {"name": "username", "type": "string", "required": True, "description": "账号（邮箱或用户名）"},
+        {"name": "password", "type": "string", "required": True, "description": "密码"},
+        {"name": "username_selector", "type": "string", "required": False, "description": "用户名/邮箱输入框 CSS 选择器（留空自动探测）"},
+        {"name": "password_selector", "type": "string", "required": False, "description": "密码输入框 CSS 选择器（留空自动探测）"},
+        {"name": "confirm_password_selector", "type": "string", "required": False, "description": "确认密码输入框 CSS 选择器（留空自动探测）"},
+        {"name": "submit_selector", "type": "string", "required": False, "description": "提交按钮 CSS 选择器（留空自动探测）"},
+        {"name": "success_indicator", "type": "string", "required": False, "description": "注册成功标识（URL 或页面内容包含）"},
+        {"name": "auto_login_after", "type": "string", "required": False, "description": "注册成功后是否自动登录（true/false，默认 true）"},
+        {"name": "login_url", "type": "string", "required": False, "description": "登录页 URL（与注册页不同时指定；留空复用 register_url）"}
+    ]
+
+    async def execute(self, register_url: str, username: str, password: str,
+                     username_selector: str = "", password_selector: str = "",
+                     confirm_password_selector: str = "", submit_selector: str = "",
+                     success_indicator: str = "", auto_login_after: str = "true",
+                     login_url: str = "", **kwargs) -> Dict:
+        try:
+            from vulnclaw.core.auth.auto_register import auto_register_with_fallback
+            res = await auto_register_with_fallback(
+                register_url, username, password,
+                username_selector=username_selector,
+                password_selector=password_selector,
+                confirm_password_selector=confirm_password_selector,
+                submit_selector=submit_selector,
+                success_indicator=success_indicator,
+                auto_login_after=(str(auto_login_after).lower() != "false"),
+                login_url=login_url,
+            )
+            cookies = res.get("cookies") or {}
+            domain = register_url.split("/")[2] if "://" in register_url else register_url
+            if cookies:
+                try:
+                    from vulnclaw.core.auth.session_manager import get_session_manager
+                    get_session_manager().add_cookies(domain=domain, cookies=cookies)
+                except Exception as se:
+                    logger.warning(f"[auto_register] cookie 回写会话管理失败: {se}")
+            return {"success": res.get("status") in ("registered", "registered_and_logged_in"),
+                    "type": "register_result", "status": res.get("status"),
+                    "domain": domain,
+                    "cookies": list(cookies.keys()), "detail": res.get("detail", "")}
+        except Exception as e:
+            return {"success": False, "error": str(e)}
+
+
 class SandboxTool(BaseTool):
     """A5.3: 受控 shell 沙箱——白名单命令 + 参数校验 + 超时 + 输出截断 + 工作目录隔离。"""
 
@@ -620,7 +674,7 @@ class SandboxTool(BaseTool):
 
 def _register_native_tools() -> int:
     registered = 0
-    for ToolClass in (BrowserAgentTool, LoginAgentTool, SandboxTool):
+    for ToolClass in (BrowserAgentTool, LoginAgentTool, RegisterAgentTool, SandboxTool):
         try:
             inst = ToolClass()
             TOOL_REGISTRY[inst.name] = inst

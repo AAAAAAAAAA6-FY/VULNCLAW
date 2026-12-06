@@ -15,7 +15,7 @@ from typing import List
 
 try:
     from vulnclaw.core.logger import logger
-except Exception:  # noqa: BLE001
+except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
     import logging
     logger = logging.getLogger("vulnclaw.lessons")
 

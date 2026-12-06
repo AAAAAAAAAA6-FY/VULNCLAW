@@ -83,6 +83,9 @@ class FileUploadEngine(BaseEngine):
         "upload successful", "upload succeeded", "upload completed",
         "upload finished", "upload ok", "uploaded ok", "upload received",
         "file uploaded", "file saved", "file created", "file stored",
+        # 2026-12-03 引擎改进族3（natas12/13 实证）：被动语态成功短语——
+        # natas12 响应原文 "The file ... has been uploaded"，无 success 词形，原表全漏
+        "has been uploaded", "was uploaded", "has been saved", "was saved",
         "file was saved", "file was created", "image uploaded",
         "上传成功", "上传完成", "上传完毕", "上传已成功", "文件上传成功",
         "文件保存成功", "存储成功", "保存成功", "写入成功",
@@ -309,12 +312,44 @@ class FileUploadEngine(BaseEngine):
     # ============================================================
     # ============================================================
 
+    async def _parse_upload_form_fields(self, endpoint_url: str, session) -> dict:
+        """解析上传端点首页 multipart 表单里的 hidden 字段（natas12 形态）。
+
+        服务端用 hidden filename 输入决定存储文件名——篡改其扩展名是绕过核心。
+        返回 {字段名: 原值}；无表单/解析失败返回空 dict（零探针开销）。
+        """
+        fields: dict = {}
+        file_param = ""
+        try:
+            resp = await async_get(endpoint_url, session=session, timeout=6)
+            body = str(resp[1] or "") if isinstance(resp, tuple) else str(resp)
+        except Exception:
+            return fields
+        for tag_m in re.finditer(r'<input[^>]*type=["\']?hidden["\']?[^>]*>', body, re.I):
+            tag = tag_m.group(0)
+            name_m = re.search(r'name=["\']?([^"\' >]+)', tag)
+            val_m = re.search(r'value=["\']?([^"\' >]*)', tag)
+            if name_m:
+                fields[name_m.group(1)] = (val_m.group(1) if val_m else "")
+        # 表单里的 file 输入名（natas12: uploadedfile）优先级最高——硬编码
+        # param_names[:3] 截断会漏掉它（scan 默认 param_name="file" 打不中）
+        m_file = re.search(
+            r'<input[^>]*type=["\']?file["\']?[^>]*>', body, re.I
+        )
+        if m_file:
+            nm = re.search(r'name=["\']?([^"\' >]+)', m_file.group(0))
+            if nm:
+                file_param = nm.group(1)
+        self._last_file_param = file_param
+        return fields
+
     async def test_upload(
         self,
         upload_url: str,
         param_name: str,
         test_file: Tuple[str, str, str, str],
-        session
+        session,
+        form_fields=None,
     ) -> Optional[Dict]:
         """
         测试单个文件上传
@@ -335,6 +370,17 @@ class FileUploadEngine(BaseEngine):
             try:
                 data = aiohttp.FormData()
                 data.add_field(pname, content, filename=filename, content_type=content_type)
+                # 2026-12-03 引擎改进族3：篡改表单 hidden 字段（natas12 形态——
+                # 服务端用 hidden filename 输入决定存储名，改成 .php 即扩展名绕过）
+                for hf_name, hf_val in (form_fields or {}).items():
+                    if hf_name == pname:
+                        continue
+                    if hf_name.lower() in ("filename",) or (hf_val and "." in str(hf_val)):
+                        stem = str(hf_val).rsplit(".", 1)[0]
+                        spoofed = f"{stem}.php" if hf_name.lower() == "filename" else f"{hf_val}"
+                        data.add_field(hf_name, spoofed)
+                    else:
+                        data.add_field(hf_name, str(hf_val))
 
                 resp = await async_post(
                     upload_url,
@@ -350,8 +396,14 @@ class FileUploadEngine(BaseEngine):
                     status = resp.status
                     text = await resp.text()
 
+                # 2026-12-03 族3：hidden filename 篡改后服务端回显 spoofed 名，
+                # 需一并提供给成功判定（否则条件(c)回显核对必漏）
+                spoofed_name = ""
+                if form_fields and "filename" in form_fields:
+                    stem = str(form_fields["filename"]).rsplit(".", 1)[0]
+                    spoofed_name = f"{stem}.php"
                 ok, indicator, filepath = self._assess_upload_success(
-                    status, text, filename
+                    status, text, filename, echo_extra=spoofed_name
                 )
                 if ok:
                     finding = {
@@ -373,7 +425,8 @@ class FileUploadEngine(BaseEngine):
                         'recommendation': '限制文件类型，执行内容验证'
                     }
                     access = await self._verify_uploaded_access(
-                        upload_url, filepath, filename, session, content=content
+                        upload_url, filepath, filename, session, content=content,
+                        spoofed_name=spoofed_name,
                     )
                     if access:
                         finding['upload_verified'] = True
@@ -382,8 +435,10 @@ class FileUploadEngine(BaseEngine):
                         finding['evidence'] = (
                             f'{finding["evidence"]}；上传后访问 {access["url"]} '
                             f' 返回 HTTP {access["status"]}'
-                            + ('，且文件内容被原样返回（可直接访问/被解析执行）'
-                               if access.get('echoed') else '（文件可公开访问）')
+                            + ('，且服务端已解析执行（返回执行输出而非源码）'
+                               if access.get('executed') else
+                               ('，且文件内容被原样返回（可直接访问/被解析执行）'
+                                if access.get('echoed') else '（文件可公开访问）'))
                         )
                         finding['recommendation'] = (
                             '将上传目录与 Web 目录隔离并禁用其脚本执行权限，'
@@ -450,6 +505,7 @@ class FileUploadEngine(BaseEngine):
         filename: str,
         session,
         content: str = "",
+        spoofed_name: str = "",
     ) -> Optional[Dict]:
         """B2: 上传成功后回连访问该文件，确认是否可被公开访问甚至被解析执行。
 
@@ -481,13 +537,16 @@ class FileUploadEngine(BaseEngine):
                 candidates.append(base + (filepath if filepath.startswith("/") else "/" + filepath))
         for folder in ("/uploads/", "/upload/", "/files/", "/static/uploads/", "/media/"):
             candidates.append(base + folder + filename)
+            # 2026-12-03 族3：hidden filename 篡改后实际存储名是 spoofed 名
+            if spoofed_name and spoofed_name != filename:
+                candidates.append(base + folder + spoofed_name)
 
         import hashlib as _hashlib
 
         expect_hash = _hashlib.sha256(
             str(content or "").encode("utf-8", "replace")).hexdigest()
 
-        for url in candidates[:5]:
+        for url in candidates[:8]:
             try:
                 resp = await async_get(url, session=session, timeout=6, no_retry=True)
                 status = resp[0]
@@ -502,6 +561,27 @@ class FileUploadEngine(BaseEngine):
                 upload_artifact_locator=url,
                 upload_content_hash=expect_hash,
             )
+            # 2026-12-03 族3：服务端解析执行标记——PHP 类 payload 执行输出
+            # 含 'test' 但不含源码前缀 '<?php'（源码原样回显必含 <?php）。
+            # 这与哈希判据互补：执行输出 ≠ 上传源码，哈希必不匹配。
+            executed = (
+                bool(body)
+                and "<?php" not in str(body)
+                and ("test" in str(body) or "vulnclaw" in str(body))
+                and str(filename).lower().endswith((".php", ".phtml", ".php5"))
+                or (spoofed_name and spoofed_name.lower().endswith(".php")
+                    and bool(body) and "<?php" not in str(body)
+                    and ("test" in str(body) or "vulnclaw" in str(body)))
+            )
+            if executed:
+                return {
+                    "url": url,
+                    "status": status,
+                    "executed": True,
+                    "locator": url,
+                    "content_hash": expect_hash,
+                    "claim_id": "uploaded_code_executed_engine",
+                }
             # Note: `uploaded_code_executed` (2nd layer) requires challenges generated after upload,
             # This engine does not have this observation ⇒ Can only reach the 1st layer, **must not** claim 'parsed and executed'.
             if str(verdict.get("verdict") or "") == VERDICT_PROVEN:
@@ -601,12 +681,19 @@ class FileUploadEngine(BaseEngine):
             seg = seg[seps[-1].end():]
         return bool(self._NEGATION_RE.search(seg))
 
-    def _echoes_upload_artifact(self, text: str, filename: str) -> bool:
-        """响应里是否回显了本次上传的文件名。"""
-        name = str(filename or "").strip()
-        if not name:
-            return False
-        return name.lower() in str(text or "").lower()
+    def _echoes_upload_artifact(self, text: str, filename: str,
+                                echo_extra: str = "") -> bool:
+        """响应里是否回显了本次上传的文件名。
+
+        2026-12-03 族3：natas12 形态下服务端按 hidden filename 字段存储并回显
+        spoofed 名（如 qqiz8w6t09.php），与本工具上传的 test_file 名不同——
+        echo_extra 传入 spoofed 名一并核对。
+        """
+        text_l = str(text or "").lower()
+        for name in (str(filename or "").strip(), str(echo_extra or "").strip()):
+            if name and name.lower() in text_l:
+                return True
+        return False
 
     def _match_error_signature(self, text: str) -> Optional[str]:
         """非 2xx 响应的**特异**错误指纹（语言/框架级）；命中不到返回 None。
@@ -627,6 +714,7 @@ class FileUploadEngine(BaseEngine):
         status,
         text: str,
         filename: str = "",
+        echo_extra: str = "",
     ) -> Tuple[bool, str, Optional[str]]:
         """上传成功三条件判定（2026-11-08）。
 
@@ -646,7 +734,7 @@ class FileUploadEngine(BaseEngine):
         filepath = self._extract_filepath(text)
         if filepath:
             return True, indicator, filepath
-        if self._echoes_upload_artifact(text, filename):
+        if self._echoes_upload_artifact(text, filename, echo_extra=echo_extra):
             return True, indicator, None
         return False, indicator, None
 
@@ -920,10 +1008,15 @@ class FileUploadEngine(BaseEngine):
 
             param_name = self.priority_params[0] if self.priority_params else "file"
 
+            form_fields = await self._parse_upload_form_fields(endpoint, session)
+            # 表单实测的 file 输入名优先（natas12: uploadedfile）
+            if getattr(self, "_last_file_param", ""):
+                param_name = self._last_file_param
             for test_file in self.TEST_FILES[:15]:
                 if self._expired(deadline):
                     break
-                result = await self.test_upload(endpoint, param_name, test_file, session)
+                result = await self.test_upload(endpoint, param_name, test_file, session,
+                                                form_fields=form_fields)
                 if result:
                     findings.append(result)
                     if result.get('severity') == 'High':
@@ -1251,6 +1344,36 @@ class InfoLeakEngine(BaseEngine):
         except Exception:  # noqa: BLE001 - fail-open: If parsing fails, revert to the old base+path path
             audit_suppressed()
 
+        # 族9b (2026-12-04): 根页首扫 —— natas-0 形态：首页 HTML 注释即泄漏
+        # "password for X is <token>"。SENSITIVE_PATHS 全是探测路径，根页不在其中；
+        # 根页正文此前从未被 _extract_sensitive_data 扫过 ⇒ 该形态永远 MISS。
+        try:
+            _root_resp = await async_get(base_url or (base_url + "/"), session=session, timeout=5)
+            if isinstance(_root_resp, tuple):
+                _root_status, _root_text, _root_headers = _root_resp
+            else:
+                _root_status = _root_resp.status
+                _root_text = await _root_resp.text()
+                _root_headers = dict(_root_resp.headers)
+            if _root_status == 200 and _root_text:
+                _root_matches = await asyncio.to_thread(
+                    self._extract_sensitive_data, _root_text)
+                for _label in ("webpage_password", "private_key", "aws_key",
+                               "github_token", "openai_key", "database_dsn"):
+                    if _root_matches.get(_label):
+                        findings.append({
+                            'url': base_url,
+                            'type': f'敏感信息泄露: {_label}',
+                            'severity': 'High',
+                            'evidence': f'根页正文/注释发现 {_label}: {", ".join(_root_matches[_label][:3])}',
+                            'path': '/',
+                            'status': _root_status,
+                            'matches': _root_matches[_label][:5],
+                            'recommendation': '移除响应中的敏感信息'
+                        })
+        except Exception as _re_:  # noqa: BLE001 - 根页首扫失败不阻塞其余路径
+            logger.debug(f"根页首扫失败（继续）: {base_url}: {_re_}")
+
         for path in paths_to_scan:
             if _self_url and path is _self_url:
                 test_url = _self_url
@@ -1566,6 +1689,10 @@ class InfoLeakEngine(BaseEngine):
             # See docs/records/incidents/2026-09-21-capture-group-findall-tuple.md – Inner groups must be written as **non-capturing groups** `(?:...)`: When there is a capturing group, `re.findall` returns **tuple**, feeding it to `re.match` will cause TypeError, and this exception is swallowed by the path-level `except: continue` ⇒ The appearance of an internal IP style string in the body will cause all detection in the entire path to be skipped (missed report).
             'internal_ip': r'(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2[0-9]|3[0-1])\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3})',
             'database_dsn': r'(mysql|postgresql|mongodb|redis|sqlite)://[^"\'\s<>]+',
+            # 族9 (2026-12-04): 页面内嵌密码上下文泄漏 —— "password for X is <token>"
+            # / "password: <token>" / "密码: <token>"。token 限 16-64 位 [A-Za-z0-9_-]
+            # 且必须含至少一个大写或下划线（排除普通单词），注释 <!-- --> 内同样命中。
+            'webpage_password': r'(?i)(?:password|passwd|pwd|密码)\s*(?:for\s+\S+)?\s*(?:is|:|=|为)\s*["\']?([A-Za-z0-9_]{16,64})["\']?',
         }
 
         for label, pattern in patterns.items():
@@ -1586,6 +1713,11 @@ class InfoLeakEngine(BaseEngine):
                         continue
                     if re.match(r'^\d+$', m) and len(m) > 10:
                         continue
+                    # 族9: webpage_password 只留 token 本身，且排除明显非密码词
+                    if label == 'webpage_password':
+                        if re.match(r'^(?:.{0,3})$', m) or m.lower() in (
+                            'administrator', 'credentials', 'authentication'):
+                            continue
                     filtered.append(m)
                 if filtered:
                     result[label] = filtered[:5]

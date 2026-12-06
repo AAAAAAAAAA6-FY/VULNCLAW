@@ -826,6 +826,34 @@ def build_backend(identifier: str) -> Optional[DeepDiveBackend]:
 # brief / task lifecycle
 # --------------------------------------------------------------------------- #
 
+
+
+def _idor_logic_mode(seed_findings: Optional[List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    """G6b（2026-12-06）：越权类 finding 的 logic 模式指令块。
+
+    当任务书携带的 seed_findings 中存在 method=idor_matrix/idor_dual_session 的
+    越权实锤（双向对称/差分证实）时，backend 任务书切换为 IDOR 逻辑模式：
+    重放回读 -> 写变体 -> 有限枚举 -> 英文复现步骤。非越权任务返回 None（通用模板）。
+    """
+    methods = set()
+    for f in (seed_findings or []):
+        if isinstance(f, dict) and str(f.get("method") or "") in ("idor_matrix", "idor_dual_session"):
+            methods.add(str(f.get("method")))
+    if not methods:
+        return None
+    return {
+        "mode": "idor_logic",
+        "trigger_methods": sorted(methods),
+        "instructions": [
+            "1) Replay the unauthorized read as the low-privilege identity and capture the owner data echo (status + response snippet) as hard evidence.",
+            "2) If the endpoint is write-class, probe one write variant (e.g. state change on the foreign resource) to size the impact ceiling; stop at the first observed mutation.",
+            "3) Enumerate at most 5 sibling resource IDs once to characterize enumerability (sequential vs opaque); use it to justify the CVSS PR vector, never as brute force.",
+            "4) Produce an English reproduction report (HackerOne style): affected endpoint, identities used, request/response pairs, impact statement, one vulnerability per report.",
+        ],
+        "budget_note": "enumeration capped at 5 probes; all requests via http.probe inside scope allowlist",
+    }
+
+
 def build_brief(target: str, focus: Optional[Dict[str, Any]] = None,
                 seed_findings: Optional[List[Dict[str, Any]]] = None,
                 endpoints: Optional[List[str]] = None,
@@ -839,8 +867,9 @@ def build_brief(target: str, focus: Optional[Dict[str, Any]] = None,
         "scope": list(scope or []) or [str(target)],
         "focus": focus or {},
         "seed_findings": [
-            {"type": f.get("type"), "url": f.get("url"),
-             "parameter": f.get("parameter"), "evidence": str(f.get("evidence") or "")[:300]}
+            ({"type": f.get("type"), "url": f.get("url"),
+             "parameter": f.get("parameter"), "evidence": str(f.get("evidence") or "")[:300],
+             "method": f.get("method")})  # G6b: method passthrough for logic-mode routing
             for f in (seed_findings or [])[:5] if isinstance(f, dict)
         ],
         "endpoints": [str(e) for e in (endpoints or [])[:20]],
@@ -862,6 +891,11 @@ def build_brief(target: str, focus: Optional[Dict[str, Any]] = None,
                            "rejected and parked in the review ledger",
             "must_include": ["evidence snippet from the response", "reproduce command"],
         },
+        # G6b（2026-12-06）：IDOR 逻辑模式指令块——越权类 finding 的 backend 任务书
+        # 按 method 分流（docs/design/g6_react_logic_mode_design.md 第二段）。
+        # 仅当 seed_findings 携带 idor_matrix/idor_dual_session 时注入；
+        # 其他 finding 不带该键，走通用模板。
+        **(dict(logic_mode=_idor_logic_mode(seed_findings)) if _idor_logic_mode(seed_findings) else {}),
         "feedback": {
             "tool": "deep_dive.feedback",
             "kinds": list(FEEDBACK_KINDS),

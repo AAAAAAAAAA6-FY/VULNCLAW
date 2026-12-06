@@ -4177,6 +4177,20 @@ def get_tool_path(tool_name: str) -> Optional[str]:
         _TOOL_CACHE[tool_name] = path
         return path
 
+    # ②.5 已知安装目录探测（2026-12-06）：foundryup 等自带安装器的工具装在
+    # 用户主目录的固定位置且不进 PATH（DSH job / 服务进程 PATH 与交互 shell
+    # 不同 ⇒ shutil.which 恒 None ⇒ "✅ 型静默失能"重演，见 2026-10-06 P0）。
+    # fail-closed：目录/可执行不存在就继续往下走，不伪造命中。
+    _known_install_dirs = (
+        os.path.join(os.path.expanduser("~"), ".foundry", "bin"),  # foundryup
+    )
+    for _kd in _known_install_dirs:
+        for ext in (".exe", ".cmd", ".bat", ""):
+            _kc = os.path.join(_kd, tool_name + ext)
+            if os.path.exists(_kc):
+                _TOOL_CACHE[tool_name] = _kc
+                return _kc
+
     if scripts_dir:
         for ext in (".exe", ".cmd", ".bat", ""):
             cand = os.path.join(scripts_dir, tool_name + ext)

@@ -143,7 +143,7 @@ class ContextualBandit:
         """加载策略文件（bandit_policy.json）。失败优雅降级为纯 Thompson（返回 False）。"""
         try:
             data = json.loads(Path(policy_path).read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
             logger.debug("[SP17.1] bandit 策略加载失败，保持默认 Thompson", exc_info=True)
             return False
         combos = data.get("combos") or {}
@@ -235,7 +235,7 @@ class ContextualBandit:
                     "hit": bool(hit),
                     **self._stats.get(key, {"hits": 0, "fails": 0}),
                 }, ensure_ascii=False) + "\n")
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
             logger.debug("[SP16.1] bandit 反馈落盘失败，跳过", exc_info=True)
 
     def load_state(self) -> bool:
@@ -244,7 +244,7 @@ class ContextualBandit:
             return False
         try:
             data = json.loads(Path(self._state_path).read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
             logger.debug("[P3-⑤] bandit 状态加载失败，按冷启动处理")
             return False
         stats = data.get("stats") or {}
@@ -271,7 +271,7 @@ class ContextualBandit:
             }, ensure_ascii=False), encoding="utf-8")
             os.replace(str(tmp), str(p))
             return True
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - 容错路径，单点解析/网络失败不得中断编排主流程
             logger.debug("[P3-⑤] bandit 状态落盘失败，跳过", exc_info=True)
             return False
 

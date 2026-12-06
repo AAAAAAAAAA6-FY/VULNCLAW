@@ -975,6 +975,7 @@ def _is_framework_state_param(param: str) -> bool:
 
 async def _scan_idor(self):
     await self._run_idor_dual_session_line()
+    await self._run_idor_matrix_line()
     await self._run_veteran_digest_line()
     await self._run_invariant_diff_line()
     await self._run_playbook_line()
@@ -1902,6 +1903,22 @@ async def _run_idor_dual_session_line(self) -> int:
         session_mgr = _gsm()
         im = IdentityMatrix(session_mgr)
         domain = _up(self.target or "").netloc or ""
+        # P3-tail 接线：扫描发现里带身份声明的 token/bearer 先注册为候选第二身份，
+        # 让 ensure_second_identity 的 L4 阶梯（_lad_reuse）能消费。失败不阻断主链。
+        try:
+            from vulnclaw.core.credential_bridge import (
+                register_credentials_to_session_manager,
+            )
+            _reg = register_credentials_to_session_manager(
+                list(getattr(self, "findings", []) or []),
+                session_mgr, domain=domain)
+            _reg_ok = sum(1 for _s in _reg if _s.status == "session")
+            if _reg_ok:
+                logger.info(
+                    "   🪪 [IDOR-双会话] 凭据桥注册候选第二身份 %s 条（共抽取 %s）",
+                    _reg_ok, len(_reg))
+        except Exception as _rbe:  # noqa: BLE001 - 接线失败不阻断差分线
+            logger.debug(f"[IDOR-双会话] 凭据桥注册跳过: {_rbe}")
         _second = await im.ensure_second_identity(domain, base_url=self.target)
         # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
         try:
@@ -1988,6 +2005,86 @@ async def _run_idor_dual_session_line(self) -> int:
         logger.warning(f"⚠️ [IDOR-双会话] 差分线异常: {e}")
         return 0
 
+
+
+async def _run_idor_matrix_line(self) -> int:
+    """P1 接线（2026-12-06）：端点清单驱动的对称双会话 IDOR 矩阵（core/idor_matrix.run_matrix）。
+
+    与差分线互补：差分线消费 recon 候选（带 ID 参数），矩阵线消费 G2 提取器产物
+    （docs/reports/api_endpoints_<domain>.json，write/read 分级）做双向对称探测 + anon 腿，
+    产出台账 docs/reports/idor_matrix_<domain>.{json,md}。未启用或缺清单文件即静默返回（fail-closed）。
+    """
+    try:
+        from urllib.parse import urlparse as _up
+
+        from vulnclaw.core.auth.session_manager import get_session_manager as _gsm
+        from vulnclaw.core.idor_matrix import run_matrix as _run_matrix
+    except Exception as e:  # noqa: BLE001 - Missing modules should not block extras
+        logger.debug(f"[IDOR-MATRIX] 模块缺失跳过: {e}")
+        return 0
+    if not settings.idor_matrix_enabled:
+        return 0
+    inventory = str(settings.idor_matrix_inventory or "")
+    if not inventory:
+        logger.info("ℹ️ [IDOR-MATRIX] 未配置 idor_matrix_inventory，跳过矩阵线")
+        return 0
+    from pathlib import Path as _Path
+
+    if not _Path(inventory).is_file():
+        logger.info("ℹ️ [IDOR-MATRIX] 清单文件不存在: %s，跳过矩阵线（fail-closed）", inventory)
+        _quota_log("idor_matrix", int(settings.idor_max_probes or 40), 0, 0, note="inventory_missing")
+        return 0
+    try:
+        session_mgr = _gsm()
+        result = await _run_matrix(
+            self.target or "", inventory, session_mgr=session_mgr,
+            out_dir="docs/reports", max_probes=int(settings.idor_max_probes or 40))
+        rec = result.get("reconciled", {}) if isinstance(result, dict) else {}
+        made = len(rec.get("confirmed", []) or [])
+        # G6a（2026-12-06）：confirmed 行（双向对称命中 = 引擎级硬证据）构造 finding 入管线，
+        # technical_confirmed=True 满足 deep_dive HARD_PROOF_KEYS 判据（deep_dive.py:56-65），
+        # verify 通过后可触发 ReAct logic 模式深挖（docs/design/g6_react_logic_mode_design.md）。
+        # candidate 单向命中不进管线（判据纪律：只把对称确认送 verify）。
+        for _row in (rec.get("confirmed", []) or []):
+            try:
+                _sig = dict(getattr(_row, "sig", {}) or {})
+                _finding = {
+                    "url": str(getattr(_row, "endpoint", "") or ""),
+                    "parameter": "resource_id",
+                    "value": str(getattr(_row, "resource_id", "") or ""),
+                    "type": "IDOR/BOLA-水平越权（双会话对称矩阵证实）",
+                    "severity": "High",
+                    "title": "水平越权：对侧身份对称读取属主资源命中（双向确认）",
+                    "description": (
+                        "矩阵线双向对称确认：身份A 与身份B 互读对方资源 "
+                        + str(getattr(_row, "resource_id", "")) + " 均命中私有差分信号（endpoint="
+                        + str(getattr(_row, "endpoint", "")) + ", direction=" + str(getattr(_row, "direction", ""))
+                        + ", body_sim=" + str(_sig.get("body_sim")) + "）。判定为水平越权/BOLA。"),
+                    "evidence": (
+                        "[矩阵对称锚点] owner=" + str(getattr(_row, "owner", ""))
+                        + "; direction=" + str(getattr(_row, "direction", ""))
+                        + "; body_sim=" + str(_sig.get("body_sim"))
+                        + "; b_private=" + str(bool(_sig.get("b_private")))
+                        + "; 正控=双方读自有资源 200 通过"
+                        + "; resource_id=" + str(getattr(_row, "resource_id", ""))),
+                    "remediation": "服务端按资源属主做对象级 ACL 断言，禁止仅依赖前端隐藏或不可枚举性",
+                    "recommendation": "对资源引用做属主校验；改用不可预测/带签名引用；审计双身份访问",
+                    "technical_confirmed": True,
+                    "confidence": "high",
+                    "method": "idor_matrix",
+                    "oracle_diff": _sig,
+                    "identity_pair": ["identity_a", "identity_b"],
+                }
+                self._add_finding(_finding, source="idor_matrix")
+            except Exception as _e:  # noqa: BLE001 - 单行构造失败不拖垮矩阵线
+                logger.debug(f"[IDOR-MATRIX] confirmed 行 finding 构造失败: {_e}")
+        probed = int(result.get("probes", 0) or 0) if isinstance(result, dict) else 0
+        logger.info("🎯 [IDOR-MATRIX] 矩阵线完成：探测 %s，confirmed_idor=%s", probed, made)
+        _quota_log("idor_matrix", int(settings.idor_max_probes or 40), probed, made)
+        return made
+    except Exception as e:  # noqa: BLE001
+        logger.warning("⚠️ [IDOR-MATRIX] 矩阵线异常: %s", e)
+        return 0
 
 async def _run_veteran_digest_line(self) -> int:
     """老手模拟器线（2026-09-24）：读桥 history → 语义清单 → 假设卡 → 单变量差分实验。
@@ -2989,6 +3086,12 @@ async def _generate_tasks(self):
             _payload_limit = 12 if is_business else 10
         task_data = {
                 "type": "engine_bundle",
+                # 2026-12-03 族4修复（natas9/10/16 cmdi MISS）：参数级引擎任务入队时
+                # 无 source 字段 → is_protected_task=False → 总预算被 recon/nuclei/ffuf
+                # 吃光后这些任务被 deadline_exhausted 直接判败出队，cmdi/sqli 等
+                # 注入族引擎根本没轮到执行。挂上受保护前缀 source，纳入 deadline 保护
+                # （单任务仍有 engine_task_timeout_s 上限，不会拖爆全局墙钟）。
+                "source": "param_engine_bundle",
                 "engines": selected_engines,
                 "target": self.target,
                 "param": param,
@@ -4457,5 +4560,5 @@ __all__ = ['_check_default_creds', '_ai_tactical_assessment', '_gen_cve_task', '
                  # **Must** be in __all__ - this is the executor/line method's **binding whitelist**,
                  # (must be in the same constraint as _CHAIN_EXECUTORS).
                  '_run_ai_correlate',
-                 '_run_idor_single_side_line', '_scan_idor']
+                 '_run_idor_single_side_line', '_run_idor_matrix_line', '_scan_idor']
 

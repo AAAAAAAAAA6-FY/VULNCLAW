@@ -691,6 +691,7 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
     from vulnclaw.code.engines.codeql_adapter import CodeQLAdapter
     from vulnclaw.code.engines.trivy_adapter import TrivyAdapter
     from vulnclaw.code.engines.slither_adapter import SlitherAdapter
+    from vulnclaw.code.engines.onchain_adapter import OnchainVerifyAdapter
     from vulnclaw.core.utils import get_tool_path
 
     semgrep = SemgrepAdapter()
@@ -722,6 +723,11 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
         optional_tasks.append((
             "slither", asyncio.create_task(SlitherAdapter().scan(repo_path))))
 
+    # Onchain read-only verification (P2): adapter 内三门 fail-closed（ENABLE_SAST/RPC 配置/cast 存在），
+    # 未配置时 scan 返回 []，不产生「Not scanned」噪音——与 trivy/slither 的缺工具告警语义不同。
+    optional_tasks.append((
+        "onchain", asyncio.create_task(OnchainVerifyAdapter().scan(repo_path))))
+
     named_tasks = [
         ("semgrep", semgrep_task),
         ("codeql", codeql_task),
@@ -736,6 +742,7 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
     codeql_results = result_map["codeql"]
     trivy_results = result_map.get("trivy")
     slither_results = result_map.get("slither")
+    onchain_results = result_map.get("onchain")
 
     all_findings = []
     for engine_name, engine_results in (
@@ -743,6 +750,7 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
         ("CodeQL", codeql_results),
         ("Trivy", trivy_results),
         ("Slither", slither_results),
+        ("Onchain", onchain_results),
     ):
         if isinstance(engine_results, list):
             all_findings.extend(engine_results)
@@ -751,7 +759,7 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
 
     logger.info(
         f"📊 [CODE_SCAN] 原始发现: {len(all_findings)} "
-        "(Semgrep + CodeQL + Trivy + Slither)"
+        "(Semgrep + CodeQL + Trivy + Slither + Onchain)"
     )
 
     diffs = []

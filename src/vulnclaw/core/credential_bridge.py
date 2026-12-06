@@ -266,3 +266,70 @@ def build_sessions_from_findings_sync(
     """build_sessions_from_findings 的同步包装（asyncio.run），供同步编排链路调用。"""
     return asyncio.run(build_sessions_from_findings(findings, base_url, **kwargs))
 
+
+# ---------------------------------------------------------------- P3-tail 接线
+def register_credentials_to_session_manager(
+    findings: list[dict],
+    mgr: Any,
+    *,
+    domain: str = "",
+    role_prefix: str = "credbridge",
+) -> list[SessionInfo]:
+    """把 findings 里带身份声明的 token/bearer 注册为候选第二身份（P3 尾巴接线）。
+
+    接线语义（只复用既有入口，不改 SessionManager / IdentityMatrix 结构）：
+      · extract_credentials 抽取 → 仅取 token/bearer 两类（有重放语义）；
+      · 用 identity_matrix 的 JWT 声明工具验证「带身份声明」——取不到 sub/user
+        等声明的 token 不注册（不凑数，保持 fail-closed 纪律）；
+      · 注册走 SessionManager.add_session(token_dict=...)，role 唯一
+        （role_prefix + 主体摘要）；重复主体不重复注册；
+      · 返回逐条 SessionInfo（status=session / skipped + detail），不抛异常。
+    L4 阶梯（identity_matrix._lad_reuse）随后可自然消费这些角色。
+    """
+    from vulnclaw.core.biz_oracle.identity_matrix import (
+        _lad_identity_claim,
+        _lad_token_claims,
+    )
+
+    results: list[SessionInfo] = []
+    seen_subjects: set = set()
+    for cred in extract_credentials(findings):
+        kind = str(cred.get("kind") or "")
+        value = str(cred.get("value") or "")
+        info = SessionInfo(value=value, kind=kind,
+                           source_url=str(cred.get("source_url") or ""),
+                           source_type=str(cred.get("source_type") or ""),
+                           status="skipped")
+        if kind not in ("token", "bearer"):
+            info.detail = f"kind={kind} 无重放语义，接线层跳过"
+            results.append(info)
+            continue
+        claims = _lad_token_claims(value)
+        subject = _lad_identity_claim(claims) if claims else ""
+        if not subject:
+            info.detail = "token 无身份声明（sub/user/uid…），不注册（不凑数）"
+            results.append(info)
+            continue
+        if subject in seen_subjects:
+            info.detail = f"主体 {subject} 已注册过，去重跳过"
+            results.append(info)
+            continue
+        role = f"{role_prefix}_{_safe_slug(subject)}"
+        token_dict = {"Authorization": f"Bearer {value}"} if kind == "bearer" else {"X-Auth-Token": value}
+        try:
+            mgr.add_session(role=role, token_dict=token_dict, domain=domain or None)
+            seen_subjects.add(subject)
+            info.status = "session"
+            info.detail = f"registered role={role} (subject={subject})"
+        except Exception as exc:  # noqa: BLE001 - 单条注册失败不拖垮其余凭据
+            info.status = "skipped"
+            info.detail = f"add_session failed: {exc}"
+        results.append(info)
+    return results
+
+
+def _safe_slug(text: str, limit: int = 12) -> str:
+    """主体名压成安全 role 片段（与 identity_matrix._lad_slug 同语义，避免循环 import）。"""
+    out = "".join(c for c in str(text or "").lower() if c.isalnum())
+    return out[:limit] or "x"
+
