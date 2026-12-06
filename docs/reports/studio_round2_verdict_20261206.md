@@ -25,3 +25,21 @@
 
 ## 净结论
 studio.arc.io 鉴权面与 WAF 防护表现优异：38 verified findings 经独立复核后 **0 个可升级为 confirmed**，唯一 Critical 为 CF 干扰假阳性。赏金面结论与首轮一致——钱在合约层（A 层）与 preview 多租户业务流，不在 Web 注入面。
+## 附录：el_injection 第三次复核（2026-12-06 14:34）
+
+- preview.studio.arc.io 当前状态：CF 边缘返回 error code 1016（Origin DNS error）——CF 边缘节点都解析不到该子域源站记录，系统 DNS 与 8.8.8.8 同样无 A 记录。子域已从 DNS 撤下（扫描时 12-06 07:10 仍存活）。
+- 结论：el_injection 复核通道永久关闭（目标下线），维持 pending_review 终态，无法升级亦无法证伪。
+- 主域 studio.arc.io 200 正常（72530B 渲染页），?id=${7*7} 直连探测无模板回显——主域无 el 注入面。
+- 本轮判定方法：CF IP 直连（curl --resolve）绕本地 DNS + SNI 保持原域名；1016 是 CF 自己的错误码，证明请求已到达 CF 边缘但源站记录缺失。
+
+## 附录 2：SSRF-OOB 复核（RV-0004，2026-12-06 14:35）
+
+- 同 payload 重发（q=http://sr414260...oast.pro/）：主域 200 正常渲染页 72530B，与基线无差异回显——注入点未见行为变化。
+- OOB 通道验证：oast.pro 本机不可达（interactsh 服务被墙），本机无自建外带服务器，长轮询复核在本机环境无法闭环。
+- 结论：维持 pending_review（oob_no_callback），需外部 OOB 基建（Interactsh 自建/VPS）才能完成真复核。若未来有 VPS：重发 payload + tcpdump/HTTP 日志监听 120s+ 即可终判。
+
+## 附录 3：suppressed SPA 兜底项沙盒子域复核（RV-0029 等 20 项，2026-12-06 14:37）
+
+- 沙盒子域 i9mtkjjppxye46kwxaojm.preview.studio.arc.io：CF 边缘 403 Forbidden (9B) 稳定复现，全浏览器头（UA/Accept/Accept-Language）不变——CF WAF/Access 层硬拒，非 UA 指纹问题。
+- 与 preview.studio.arc.io 主子域 CF 1016（Origin DNS 下线）合并结论：全部 preview 沙盒环境已关闭外部复核通道。
+- studio round2 可本地复核项全部收口：el_injection=子域下线 / SSRF-OOB=本机缺外带基建 / suppressed 沙盒=CF 403。64 项 pending 中无一项可在当前环境升级 confirmed。后续动作需：VPS（OOB 基建）或等待目标方开放沙盒。
