@@ -409,3 +409,33 @@ def test_session_backend_hands_the_brief_to_an_inbox(ledger):
     with open(path, encoding="utf-8") as fh:
         record = json.loads(fh.read())
     assert record["task_id"] == "ddTEST" and record["target"] == "http://t/login"
+
+
+# ---------------------------------------------------------------- G6b logic mode
+
+def test_brief_idor_seed_injects_logic_mode(ledger):
+    """G6b: an IDOR-confirmed seed finding must switch the brief into logic mode."""
+    seeds = [{"type": "idor", "url": "http://t/api/threads", "method": "idor_matrix",
+              "parameter": "appId", "evidence": "200 owner data as foreign identity"}]
+    brief = dd.build_brief("http://t", seed_findings=seeds)
+    assert brief["seed_findings"][0]["method"] == "idor_matrix"
+    lm = brief.get("logic_mode")
+    assert lm and lm["mode"] == "idor_logic"
+    assert "idor_matrix" in lm["trigger_methods"]
+    assert len(lm["instructions"]) == 4
+    assert "5 probes" in lm["budget_note"]
+
+
+def test_brief_plain_seed_has_no_logic_mode(ledger):
+    """G6b: non-IDOR findings must not carry the logic-mode block (generic template)."""
+    seeds = [{"type": "sqli", "url": "http://t/search", "method": "sqli_error",
+              "parameter": "q", "evidence": "unterminated string"}]
+    brief = dd.build_brief("http://t", seed_findings=seeds)
+    # conditional spread: no idor seed -> the block is spread away entirely
+    assert "logic_mode" not in brief
+
+
+def test_brief_no_seeds_no_logic_mode(ledger):
+    """G6b: no seed findings -> brief must not carry logic_mode key at all."""
+    brief = dd.build_brief("http://t")
+    assert "logic_mode" not in brief

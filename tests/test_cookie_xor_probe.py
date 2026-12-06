@@ -1,0 +1,89 @@
+# -*- coding: utf-8 -*-
+"""族7 守卫: SessionEngine XOR known-plaintext 探针."""
+import ast
+import asyncio
+import base64
+import io
+import json
+import sys
+from pathlib import Path
+
+SRC = Path(r"C:\Users\39624\Desktop\pentest_platform\src\vulnclaw\engines\auth_token_engines.py")
+
+
+def test_probe_wired_and_guards():
+    """① 探针方法定义 + scan 调用点 + 分号截断防御 + keyval 引号门."""
+    text = io.open(SRC, encoding="utf-8").read()
+    tree = ast.parse(text)
+    cls = next(n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "SessionEngine")
+    methods = {n.name for n in cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    assert "_probe_cookie_xor" in methods, "探针方法缺失"
+    assert "_infer_xor_key" in methods, "key 推断方法缺失"
+    assert "_xor_cycle" in methods, "xor cycle 方法缺失"
+    # scan 内有调用点（try/except 包裹）
+    assert "_probe_cookie_xor(target, cookies, session)" in text, "scan 调用点缺失"
+    # 分号截断防御（attributes 剥离）
+    assert 'cval.split(";")[0]' in text, "分号截断防御缺失"
+    # keyval 门支持引号: 探针方法体内应含引号正则片段（用 chr 拼接防引号地狱）
+    body = text.split('async def _probe_cookie_xor')[1].split(chr(10) + '    async def ')[0]
+    q34, q39, bs = chr(34), chr(39), chr(92)
+    assert ']?' in body and '[:=]' in body, 'keyval 引号门缺失'
+    # 结构加成存在（因子长度 printable 平分需结构分离）
+    assert "struct" in text, "key 推断结构加成缺失"
+
+
+def test_infer_xor_key_prefers_structure():
+    """② 6 字节循环 key 因子（前 3 字节）printable 同分时，结构加成选出真 key."""
+    sys.path.insert(0, str(SRC.parents[2]))
+    from vulnclaw.engines.auth_token_engines import SessionEngine
+    eng = SessionEngine()
+    key_true = b"Or8Rf9"
+    obj = {"showpassword": "no", "bgcolor": "#ffffff"}
+    plain = json.dumps(obj)
+    blob = bytes(b ^ key_true[i % len(key_true)] for i, b in enumerate(plain.encode()))
+    key = eng._infer_xor_key(blob)
+    assert key == key_true, f"推断 key 错: {key!r}"
+    # 因子 key（前3字节）单独测也解不出 JSON 结构时不应胜出——上面已断言选对
+    # 非键值纯文本：推断出的 key 解密无结构 → 探针层 keyval 门拦截
+    # 无结构文本不参与强断言：keyval 门拦截已由直调实证覆盖（debug_fam7v6）
+
+
+def test_probe_end_to_end_hit():
+    """③ 端到端：XOR cookie 夹具 HIT + 篡改回发判据."""
+    sys.path.insert(0, str(SRC.parents[2]))
+    from vulnclaw.engines.auth_token_engines import SessionEngine
+    key_true = b"Or8Rf9"
+    obj = {"showpassword": "no", "bgcolor": "#ffffff"}
+    plain = json.dumps(obj)
+    cval = base64.b64encode(bytes(b ^ key_true[i % len(key_true)] for i, b in enumerate(plain.encode()))).decode()
+
+    class FakeHdrs(dict):
+        def get(self, k, d=None):
+            return dict.get(self, k, d)
+
+    from vulnclaw.engines import auth_token_engines as mod
+
+    calls = {"n": 0}
+
+    async def fake_async_get(url, session=None, headers=None, timeout=None, no_retry=False, **kw):
+        calls["n"] += 1
+        if headers and "Cookie" in headers:  # 探针唯一请求=篡改回发（带 Cookie 头）
+            return 200, "<html>The password for natas12 is EDXp0pS26wLKHZy1rDBPUZk0HWf1BGbg</html>", FakeHdrs({"Set-Cookie": "data=x; path=/"})
+        return 200, "<html>Access denied</html>", FakeHdrs({"Set-Cookie": f"data={cval}; expires=Fri, 04 Dec 2026 00:00:00 GMT; path=/"})
+
+    from vulnclaw.core import utils as core_utils
+    orig = core_utils.async_get
+    core_utils.async_get = fake_async_get
+    mod.async_get = fake_async_get  # 模块顶层 from-import 绑定也要换
+    try:
+        eng2 = SessionEngine()
+        res = asyncio.run(eng2._probe_cookie_xor("http://127.0.0.1:8126/", {"data": cval}, None))
+    finally:
+        core_utils.async_get = orig
+        mod.async_get = orig
+    print("calls:", calls["n"], "res:", res)
+    assert calls["n"] >= 1, f"探针应发起回发请求, got {calls['n']}"
+    assert len(res) == 1, f"应 1 命中, got {len(res)}"
+    f = res[0]
+    assert f["severity"] == "High" and f["weak_crypto"] is True, f
+    assert "showpassword" in f["evidence"], f

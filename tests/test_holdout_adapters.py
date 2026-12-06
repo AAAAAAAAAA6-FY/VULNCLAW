@@ -98,9 +98,14 @@ def test_prf_adapter_does_not_generate_evidence():
     payload = m.build_payload(tasks, ["/waf_sqli?id=1"])
     t = payload["tasks"]["t1"]
     assert t["status"] == "completed"
-    # param 来自命中 URL 的 query（客观事实），evidence 必须为空
+    # param 来自命中 URL 的 query（客观事实）。2026-12-03 P4 口径：
+    # evidence 允许带"客观命中事实"摘要（hit URL + param），但不得伪造差分文本。
     if t["findings"]:
-        assert t["findings"][0].get("evidence", "") == ""
+        ev = str(t["findings"][0].get("evidence", ""))
+        if ev:
+            assert "eval_prf engine hit:" in ev and "param=" in ev
+            for forged in ("differ", "差分锚点", "diff_text=", "impersonated"):
+                assert forged not in ev
 
 
 def test_prf_adapter_identity_is_false_by_design():

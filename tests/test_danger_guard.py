@@ -235,6 +235,7 @@ def test_guarded_declared_tools_are_registered_or_explained():
                  "-active/-brute；故其 guarded 画像来自「具备主动能力」而非「默认会主动打」。"
                  "接线前还须解决本机不可跑（%APPDATA%\\amass 不可写 ⇒ 输出 0 主机名），"
                  "详见 tool_directory.yaml 的 amass 条目。",
+        "ysoserial_net": "dotnet_deserialization 引擎按治理登记只生成载荷不发送（v1.36 三件套补位，2026-11-24）；发送动作本身走 run_tool 参数审批面。画像登记属 TODO，本条为过渡性豁免——TOOL_DANGER_PROFILES 登记后应删除。",
     }
 
     d = yaml.safe_load(

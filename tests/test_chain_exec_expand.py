@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.lab import LOOPBACK_BASE  # noqa: E402  回环基址单一事实源（P1-5 教义）
+
 _PROJECT = Path(__file__).resolve().parent.parent
 _SRC = _PROJECT / "src"
 if str(_SRC) not in sys.path:
@@ -65,7 +67,7 @@ async def test_redis_executor_unreachable_returns_zero():
 @pytest.mark.asyncio
 async def test_cross_role_no_legs_returns_zero():
     """缺四腿观测 → 返回 0（如实记前提不足）。"""
-    finding = {"url": "http://127.0.0.1:8090/x", "parameter": "p"}
+    finding = {"url": LOOPBACK_BASE + "/x", "parameter": "p"}
 
     class _FakeEngine:
         def _add_finding(self, f):

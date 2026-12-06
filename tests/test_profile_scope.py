@@ -52,7 +52,13 @@ class TestNarrowedProfileIsDisclosed:
         # 2026-11-19：fast 从 32 → 34。新增的两个是 `form_post_probe` 与
         # `form_stored_xss`（POST 表单线；testfire 的 /doLogin、/search.jsp 全靠它们），
         # 属于**有意扩集**，不是收窄声明失效 ⇒ 同步快照值（台账本身仍逐条披露）。
-        ("oob", 4), ("low-noise", 8), ("api", 12), ("fast", 34),
+        # 2026-12-06：fast 从 34 → 50（业务逻辑/会话/API 面高价值引擎 +16，
+        # 见 FAST_EXPANSION_2026_12）；同为有意扩集 ⇒ 同步快照值。
+        # 2026-12-06 第二批：34 → 50 → 74（API 面/基础设施/暴露面 +24）。
+        # 2026-12-06 第三批：74 → 78（轻量 info/复合注入补全 +4，见
+        # FAST_EXPANSION_2026_12 第三批条目）；同为有意扩集 ⇒ 同步快照值。
+        # 2026-12-06 第四批：78 → 80（用户放行 opt-in 引擎 ad_enum/phishing_domain +2）。
+        ("oob", 4), ("low-noise", 8), ("api", 12), ("fast", 80),
     ])
     def test_selected_count_matches_profile(self, profile, expected_sel):
         led = _led(profile)

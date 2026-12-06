@@ -178,7 +178,9 @@ def test_idor_path_id_extraction_and_mutation():
     from vulnclaw.engines.auth_engines import IDOREngine
 
     eng = IDOREngine()
-    assert eng._extract_id_params("/idor/profile/1") == [("id", "1")]
+    # 2026-12-06 对齐 t25 引擎契约：路径身份段的数字节按 IDENTITY_PATH_RE 词映射
+    # （profile→uid），评测真值 expected_param=uid；旧断言 (id,1) 是引擎改动前的漂移。
+    assert eng._extract_id_params("/idor/profile/1") == [("uid", "1")]
     assert eng._idor_url("/idor/profile/1", "id", "1001") == "/idor/profile/1001"
     # 路径型 ID 的相邻变形（scan 单会话差分线核心）
     assert eng._idor_url("/idor/profile/1", "id", "2") == "/idor/profile/2"

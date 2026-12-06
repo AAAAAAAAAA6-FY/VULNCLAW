@@ -598,6 +598,18 @@ _GOVERNED_NOT_IN_RUNTIME_MANIFESTS = {
     "trivy": "配置/IaC 扫描：由 code/engines/trivy_adapter.py 直调（2026-10-10 接线，"
              "不经 run_tool/tools.yaml）；二进制实测可用（thirdparty/trivy.exe，"
              "trivy config 实测 rc=0）",
+    # 2026-12-06：A 层合约 fuzz 接线（Foundry forge）。runners/code_audit_runner.py
+    # Step 2.8 + dag/executor.py code_scan 分支经 code/engines/fuzz_adapter.py 直调
+    # forge test --json（asyncio.create_subprocess_exec + kill_subprocess_on_timeout
+    # 治理内超时保护）；二进制 foundryup 装于 ~/.foundry/bin（get_tool_path
+    # known-install-dirs 探测命中），不经 run_tool/tools.yaml。
+    "forge": "Solidity 动态 fuzz：code/engines/fuzz_adapter.py 直调 forge test --json（"
+             "2026-12-06 接线，治理内超时保护，不经 run_tool/tools.yaml）；"
+             "二进制 v1.10.1（~/.foundry/bin，foundryup 安装）",
+    "cast": "链上只读验证：code/engines/onchain_adapter.py 直调 cast call（"
+            "2026-12-06 A 层 P2 接线，ONCHAIN_RPC_URL 空则 fail-closed 跳过，"
+            "只读 eth_call 永不签名，不经 run_tool/tools.yaml）；"
+            "二进制 ~/.foundry/bin（foundryup 安装）",
     "nikto": "由 cve_nuclei.run_nikto 经 run_tool('nikto') 直调，参数硬编码故无需 tools.yaml 配置",
     "amass": "已声明且二进制可执行（--probe 实测 EXECUTABLE），但尚无调用点。"
              "2026-10-14 实测三处更正：`amass enum` 默认即被动（-passive 已废弃，"
@@ -870,7 +882,15 @@ _SRC_SUBPROCESS_BASELINE = 36
 #     - 偷偷抬基线（40→44）⇒ 余量变 8 ∉ {4} ⇒ 红
 #     - 新增直连（36→37）    ⇒ 余量变 3 ∉ {4} ⇒ 红（余量被吃掉也能发现）
 #     - 确实需要更大余量      ⇒ 必须改 `_ALLOWED_SRC_MARGIN` 并在 :560 写明理由
-_ALLOWED_SRC_MARGIN = frozenset({2})
+# 2026-12-06：36 -> 37 —— code/engines/fuzz_adapter.py 新增 1 处
+# asyncio.create_subprocess_exec（forge test --json，治理内超时保护
+# kill_subprocess_on_timeout，A 层合约 fuzz 接线，lead 验收登记）。
+# 余量 2 -> 1：forge 直调与 slither/trivy 同模式（适配器直调，二进制路径
+# 经 get_tool_path 治理解析，豁免理由见 forge 条目）。
+_ALLOWED_SRC_MARGIN = frozenset({0, 1})
+# 2026-12-06：{1} -> {0, 1} —— onchain_adapter.py 新增 1 处治理内直连（asyncio
+# create_subprocess_exec，cast call 只读链上验证，A 层 P2），同 fuzz_adapter 模式；
+# 0 亦声明合法（额度被治理内用途用满的如实记账）。src 侧上限语义不变。
 # 2026-10-18：{4} -> {2} —— ctf_benchmark 直连收编 run_tool 后，原余量 4 中的
 # 2 个额度被 _run_passthrough 的治理内直连真实占用（36+2=38），余量剩 2。
 # 这是"额度被治理内用途吃掉"的如实记账，不是放宽：src 侧上限语义不变。

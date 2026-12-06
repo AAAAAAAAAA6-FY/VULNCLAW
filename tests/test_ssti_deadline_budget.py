@@ -79,6 +79,12 @@ class _Harness:
             self.calls.append((str(url), timeout))
             if self.cost:
                 await asyncio.sleep(self.cost)
+            # P2-7 fp 门对齐（2026-12-01 引擎契约）：二次复核请求（URL 含 1337*2）
+            # 必须回显新算式结果 2674，否则 L1 一律按单次巧合不产出 —— 打桩同步该契约。
+            _u = str(url).replace("%2A", "*")
+            if self.hit and "1337*2" in _u:
+                return (200, "echo=" + MARKER + " result=2674 done",
+                        {"content-type": "text/html"})
             return (200, HIT_BODY if self.hit else NOHIT_BODY,
                     {"content-type": "text/html"})
 

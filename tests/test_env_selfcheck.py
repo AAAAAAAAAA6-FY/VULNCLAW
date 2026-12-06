@@ -938,6 +938,10 @@ _KNOWN_OK = {
     #   「失败/缺失/超时一律静默跳过，绝不打断主分析」
     # 且 gitleaks 是 JS 密钥提取的**可选增强**（主链路不依赖）⇒ 有意设计。
     "modules/collectors.py",
+    # engines/net_tls_dns_engines.py —— sslyze 缺失分支已有显式 logger.warning
+    # （2026-12-01 lead 补警：弱套件枚举降级为关键词分类，检测面保留精度下降，
+    # 属"说出来"的合规降级，非静默失能）。
+    "engines/net_tls_dns_engines.py",
 }
 
 

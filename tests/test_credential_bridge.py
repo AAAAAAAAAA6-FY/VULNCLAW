@@ -89,3 +89,97 @@ def test_access_key_extracted():
     assert len(out) == 1
     assert out[0]["value"] == "AKIAXXXXXXXXXX"
     assert out[0]["kind"] == "access_key"
+
+# ---- P3-tail: register_credentials_to_session_manager（只测纯逻辑分支，不建真实 SessionManager） ----
+import base64 as _b64
+import json as _json
+
+
+def _make_jwt(sub: str) -> str:
+    header = _b64.urlsafe_b64encode(_json.dumps({"alg": "HS256"}).encode()).decode().rstrip("=")
+    payload = _b64.urlsafe_b64encode(_json.dumps({"sub": sub, "role": "low"}).encode()).decode().rstrip("=")
+    sig = "c2ln"  # 任意可解码段
+    return f"{header}.{payload}.{sig}"
+
+
+class _FakeMgr:
+    def __init__(self):
+        self.calls = []
+
+    def add_session(self, role, cookie_dict=None, token_dict=None, **kw):
+        self.calls.append({"role": role, "token_dict": token_dict, "domain": kw.get("domain")})
+
+
+def test_register_token_with_identity_claim():
+    from vulnclaw.core.credential_bridge import register_credentials_to_session_manager
+    f = {"url": "http://t/", "evidence": "token=" + _make_jwt("alice")}
+    mgr = _FakeMgr()
+    out = register_credentials_to_session_manager([f], mgr, domain="example.com")
+    assert len(out) == 1
+    assert out[0].status == "session"
+    assert "alice" in out[0].detail
+    assert len(mgr.calls) == 1
+    assert mgr.calls[0]["role"].startswith("credbridge_")
+    assert mgr.calls[0]["domain"] == "example.com"
+
+
+def test_register_token_without_claim_not_registered():
+    from vulnclaw.core.credential_bridge import register_credentials_to_session_manager
+    f = {"url": "http://t/", "evidence": "token=opaqueopaquevalue123"}
+    mgr = _FakeMgr()
+    out = register_credentials_to_session_manager([f], mgr)
+    assert len(out) == 1
+    assert out[0].status == "skipped"
+    assert mgr.calls == []  # fail-closed：无身份声明不凑数
+
+
+def test_register_dedup_by_subject():
+    from vulnclaw.core.credential_bridge import register_credentials_to_session_manager
+    # extract_credentials 已按 value 去重 ⇒ 同 token 两条 finding 只产出 1 条凭据
+    t = _make_jwt("bob")
+    fs = [{"url": "http://a/", "evidence": "token=" + t},
+          {"url": "http://b/", "evidence": "token=" + t}]
+    mgr = _FakeMgr()
+    out = register_credentials_to_session_manager(fs, mgr)
+    assert len(out) == 1
+    assert out[0].status == "session"
+    assert "bob" in out[0].detail
+    assert len(mgr.calls) == 1
+
+
+def test_register_different_subjects_both_registered():
+    from vulnclaw.core.credential_bridge import register_credentials_to_session_manager
+    fs = [{"url": "http://a/", "evidence": "token=" + _make_jwt("erin")},
+          {"url": "http://b/", "evidence": "token=" + _make_jwt("frank")}]
+    mgr = _FakeMgr()
+    out = register_credentials_to_session_manager(fs, mgr)
+    assert len(out) == 2
+    assert all(x.status == "session" for x in out)
+    assert len(mgr.calls) == 2
+    roles = {c["role"] for c in mgr.calls}
+    assert len(roles) == 2  # 两个不同主体 → 两个不同 role
+
+
+def test_register_skips_password_kind():
+    from vulnclaw.core.credential_bridge import register_credentials_to_session_manager
+    f = {"url": "http://t/", "evidence": "password=S3cret"}
+    mgr = _FakeMgr()
+    out = register_credentials_to_session_manager([f], mgr)
+    assert out[0].status == "skipped"
+    assert "重放语义" in out[0].detail
+    assert mgr.calls == []
+
+
+def test_register_add_session_failure_isolated():
+    from vulnclaw.core.credential_bridge import register_credentials_to_session_manager
+
+    class _BoomMgr:
+        def add_session(self, *a, **kw):
+            raise RuntimeError("boom")
+
+    t1, t2 = _make_jwt("carol"), _make_jwt("dave")
+    fs = [{"url": "http://a/", "evidence": "token=" + t1},
+          {"url": "http://b/", "evidence": "token=" + t2}]
+    out = register_credentials_to_session_manager(fs, _BoomMgr())
+    assert all(x.status == "skipped" for x in out)
+    assert "boom" in out[0].detail

@@ -23,6 +23,7 @@ from vulnclaw.engines.framework_zero_day_engines import (  # noqa: E402
     FastjsonDeserializationEngine,
 )
 import vulnclaw.core.utils as cutils  # noqa: E402
+from tests.lab import LOOPBACK_BASE  # noqa: E402  回环基址单一事实源（P1-5 教义）
 
 FINGERPRINT = "com.alibaba.fastjson.JSONException: autoType is not support"
 
@@ -63,7 +64,7 @@ async def test_post_body_hit(monkeypatch):
     posts = []
     _patch_post(monkeypatch, posts, _default_handler())
     eng = FastjsonDeserializationEngine()
-    f = await eng._probe_post_body("http://127.0.0.1:8090/json", None)
+    f = await eng._probe_post_body(LOOPBACK_BASE + "/json", None)
     assert f is not None, "指纹命中应产出 finding"
     assert "POST" in str(f.get("type", ""))
     assert len(posts) >= 2, "先探端点再发探针"
@@ -78,7 +79,7 @@ async def test_all_endpoints_404_no_probe_payloads(monkeypatch):
 
     _patch_post(monkeypatch, posts, _h)
     eng = FastjsonDeserializationEngine()
-    f = await eng._probe_post_body("http://127.0.0.1:8090/nope", None)
+    f = await eng._probe_post_body(LOOPBACK_BASE + "/nope", None)
     assert f is None
     assert len(posts) == len(FastjsonDeserializationEngine.POST_PROBE_ENDPOINTS), (
         "全部 404：每端点只发探测请求，零 payload 请求"

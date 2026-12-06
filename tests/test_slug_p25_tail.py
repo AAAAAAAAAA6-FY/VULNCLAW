@@ -21,6 +21,7 @@ if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 import vulnclaw.core.utils as cutils  # noqa: E402
+from tests.lab import LOOPBACK_BASE  # noqa: E402  回环基址单一事实源（P1-5 教义）
 
 
 def test_slug_skip_reasons_are_machine_readable():
@@ -36,7 +37,7 @@ def test_slug_offline_behavior_parity():
     """离线行为级对照：路径不同、响应 evidence 相同 ⇒ 判据产物 severity/type 稳定。""";
     from vulnclaw.core.dedupe import deterministic_dedupe
     def mk(p, sev):
-        return {"url": "http://127.0.0.1:8090/static/" + p, "method": "GET",
+        return {"url": LOOPBACK_BASE + "/static/" + p, "method": "GET",
                 "type": "static_asset", "param": "", "severity": sev,
                 "confidence": "high", "evidence": "identical payload body"}
     kept, ambiguous = deterministic_dedupe([mk("a.js", "Info"), mk("b.js", "Info")])
@@ -51,7 +52,7 @@ def test_slug_offline_behavior_parity():
 def test_slug_judge_stable_across_paths(monkeypatch):
     """slug 覆盖判定的稳定性：同响应内容在两条路径下的真值判定一致。""";
     from vulnclaw.core.dedupe import deterministic_dedupe
-    mk = lambda p: {"url": "http://127.0.0.1:8090/static/" + p, "method": "GET",
+    mk = lambda p: {"url": LOOPBACK_BASE + "/static/" + p, "method": "GET",
                     "type": "static_asset", "param": "", "severity": "Info",
                     "confidence": "high", "evidence": "same body"}
     a, b = mk("a.js"), mk("b.js")

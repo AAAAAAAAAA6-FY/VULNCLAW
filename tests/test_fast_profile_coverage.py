@@ -88,6 +88,52 @@ class TestFastCoverageEngines:
         )
 
 
+#: 2026-12-06 fast扩容(+16)：业务逻辑/会话/API 面高价值引擎显式钉住，防回退。
+#: 全部已在 PRIORITY_P1 且有 cost 条目；depth=4 追加 ~247 请求（fast 总计 476/2000）。
+FAST_EXPANSION_2026_12 = (
+    "oauth", "session", "password_reset", "verb_tampering",
+    "mass_assignment", "csrf", "auth_enumeration", "rate_limit",
+    "cache_poison", "web_cache_deception", "websocket_security",
+    "hpp", "crlf", "jsonp_hijacking", "prototype_pollution", "race_condition",
+    # 2026-12-06 第二批(+24)：API 面/基础设施/暴露面。
+    "api_security", "api_version", "api_version_diff", "cross_subdomain",
+    "dns_rebinding", "dns_security", "dom_clobbering", "exposure_fingerprint",
+    "fastjson_deserialization", "http2_ws", "idor_dual_session", "info_leak",
+    "llm_agent_injection", "llm_injection", "request_smuggling",
+    "security_headers", "sequence_chain", "state_chain", "stored_tracker",
+    "subdomain_takeover", "swagger_api_doc", "tls_security", "view_state",
+    "backup_file_leak",
+    # 2026-12-06 第三批(+4)：轻量 info/复合注入补全（~47 req，总计 ~587/2000）。
+    "css_exfiltration", "mobile_api", "prometheus_metrics", "deep_chimera",
+    "ad_enum", "phishing_domain",
+)
+
+
+class TestFastExpansion2026_12:
+    def test_expansion_engines_in_fast(self):
+        from vulnclaw.core.scan_profiles import PROFILES
+
+        fast = set(PROFILES["fast"].engines)
+        missing = [e for e in FAST_EXPANSION_2026_12 if e not in fast]
+        assert not missing, (
+            f"2026-12 fast 扩容的 16 引擎缺席 fast 档（防回退）：{missing}"
+        )
+
+    def test_expansion_keeps_fast_bounded(self):
+        from vulnclaw.core.cost_model import estimate_scan_cost
+        from vulnclaw.core.scan_profiles import (
+            FAST_COVERAGE_ENGINES, PRIORITY_P0, PROFILES,
+        )
+
+        p = PROFILES["fast"]
+        engines = tuple(PRIORITY_P0) + tuple(FAST_COVERAGE_ENGINES)
+        spec = {e: p.payload_count_for(e) for e in engines}
+        est = estimate_scan_cost(spec, targets=1, concurrency=p.concurrency)
+        assert est.requests <= p.budget_requests, (
+            f"fast 扩容后估算请求 {est.requests} 超出预算 {p.budget_requests}"
+        )
+
+
 class TestFastProfileStillBounded:
     """扩容不得把 fast 变成 standard（否则档位语义失效）。"""
 

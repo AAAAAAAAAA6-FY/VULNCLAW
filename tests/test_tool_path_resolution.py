@@ -218,3 +218,40 @@ def test_no_duplicated_venv_lookup_block():
         f"`get_tool_path` 源码里出现 {interp} 次解释器补查（应为 1 次）"
         f" ⇒ 同样会造成变异验证失真"
     )
+
+
+class TestKnownInstallDirs:
+    """②.5 已知安装目录探测（2026-12-06）：foundryup 装在 ~/.foundry/bin
+    且不进 PATH（服务/job 进程 PATH 与交互 shell 不同）⇒ shutil.which 恒 None
+    ⇒ 适配器 fail-closed raise ⇒ forge 能力恒 0（2026-10-06 ✅ 型静默失能同型）。
+    """
+
+    def test_foundry_bin_hit(self, tmp_path, monkeypatch):
+        """~/.foundry/bin/forge.exe 存在 ⇒ get_tool_path('forge') 必须命中。"""
+        from vulnclaw.core import utils as _u
+
+        fbin = tmp_path / ".foundry" / "bin"
+        fbin.mkdir(parents=True)
+        (fbin / "forge.exe").write_bytes(b"MZ")
+        monkeypatch.setattr(_u.os.path, "expanduser", lambda p: str(tmp_path))
+        assert get_tool_path("forge") == str(fbin / "forge.exe")
+
+    def test_missing_dir_falls_through_to_none(self, tmp_path, monkeypatch):
+        """目录不存在 ⇒ 不得伪造命中（fail-closed），诚实返回 None。"""
+        from vulnclaw.core import utils as _u
+
+        monkeypatch.setattr(_u.os.path, "expanduser", lambda p: str(tmp_path))
+        monkeypatch.setattr(_u.shutil, "which", lambda name: None)
+        assert get_tool_path("definitely_not_installed_tool_xyz") is None
+
+    def test_known_dirs_block_count_guard(self):
+        """源码里 _known_install_dirs 块必须恰好一段（变异验证防假 SURVIVED）。"""
+        import inspect
+
+        from vulnclaw.core import utils as _u
+
+        src = inspect.getsource(_u.get_tool_path)
+        # 定义 1 次 + 循环引用 1 次 = 2；多出来的块意味着有人复制了补丁段
+        assert src.count("_known_install_dirs") == 2, (
+            "`get_tool_path` 源码 _known_install_dirs 引用数异常 ⇒ 补丁块可能被复制粘贴"
+        )

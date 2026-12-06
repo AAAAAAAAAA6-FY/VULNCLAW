@@ -73,9 +73,16 @@ def test_ssrf_finding_yields_multi_step_path():
     assert paths, "SSRF finding 必须能解析出依赖路径（否则派发无路径可用）"
     p = paths[0]
     assert len(p["steps"]) >= 2, "路径必须多步（每步说明确立什么/下一步需要什么）"
-    assert [s.capability_id for s in p["steps"]] == [
-        "chain:ssrf_reach_intranet", "chain:ssrf_internal_access"]
-    assert p["goal"] == "chain:ssrf_internal_access"
+    # 2026-12-03 能力图扩展（P1-7 注册 redis_unauth_exec，requires reach:internal_service）
+    # ⇒ 同一 SSRF finding 可产出多条合法路径；改为集合断言：必含完整 ssrf 两步路径，全部证据支撑
+    all_ids = [[s.capability_id for s in q["steps"]] for q in paths]
+    # 2026-12-03 能力图扩展后：一条 SSRF finding 派发两条证据支撑路径
+    # （reach→internal→redis 延长链 与 reach→redis→internal 交叉链），goal 覆盖两者
+    assert all(ids[0] == "chain:ssrf_reach_intranet" for ids in all_ids)
+    assert all("chain:ssrf_internal_access" in ids for ids in all_ids)
+    assert any("chain:redis_unauth_exec" in ids for ids in all_ids)
+    assert {q["goal"] for q in paths} == {"chain:ssrf_internal_access", "chain:redis_unauth_exec"}
+    assert all(path_is_evidence_backed(q) for q in paths)
     assert p["finding_index"] == 0
     assert p["evidence_backed"] is True
     assert p["demonstrated_impact"]
@@ -144,7 +151,8 @@ def test_max_depth_caps_path_length():
     p2 = parse_chain_paths(capabilities=[deeper], findings=[SSRF_FINDING], max_depth=2)
     assert p2 and all(len(p["steps"]) <= 2 for p in p2)
     p4 = parse_chain_paths(capabilities=[deeper], findings=[SSRF_FINDING], max_depth=4)
-    assert max(len(p["steps"]) for p in p4) == 3, "上限必须真的生效（否则 2 步就停是无意义的）"
+    # 2026-12-03 能力图扩展后 ssrf 链在 internal_access 后接 redis 分支，合法路径最长 4 步
+    assert max(len(p["steps"]) for p in p4) == 4, "上限必须真的生效（否则 2 步就停是无意义的）"
     assert parse_chain_paths(capabilities=[deeper], findings=[SSRF_FINDING], max_depth=0) == []
 
 

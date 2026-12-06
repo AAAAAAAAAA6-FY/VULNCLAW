@@ -156,7 +156,9 @@ class TestEnginePathsegAdjacency:
         assert r["type"] == "IDOR/BOLA-顺序ID越权"
         assert r["severity"] == "High"
         assert r["value"] == "1" and r["mutated_value"] == "1001"
-        assert r["url"].endswith("/idor/profile/1001")
+        # 2026-12-02 t25 一公里第二刀：finding url = 原始身份路径（探针值在 probe_url）
+        assert r["url"].endswith("/idor/profile/1")
+        assert r["probe_url"].endswith("/idor/profile/1001")
         assert r["manual_review"] is True
         ev = r["evidence"]
         assert "matched_param=uid" in ev and "差分文本" in ev

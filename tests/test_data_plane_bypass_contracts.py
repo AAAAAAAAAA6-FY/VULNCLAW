@@ -253,7 +253,14 @@ async def test_run_gatus_smoke_real(tmp_path):
     if not _tool_available_safe("gatus"):
         pytest.skip("gatus binary absent")
     out = tmp_path / "gatus.yaml"
-    export_gatus_config([{"url": "http://127.0.0.1:9", "name": "smoke"}], str(out))
+    # 2026-12-02 RCA：gatus 默认 :8080 与本机常驻服务冲突（bind: Only one usage）
+    # ⇒ 冒烟绑定临时空闲端口（export_gatus_config port_hint 参数）。
+    import socket as _socket
+    _s = _socket.socket()
+    _s.bind(("127.0.0.1", 0))
+    _free = _s.getsockname()[1]
+    _s.close()
+    export_gatus_config([{"url": "http://127.0.0.1:9", "name": "smoke"}], str(out), port_hint=_free)
     r = await run_gatus_smoke(str(out), timeout=8)
     assert r["ok"] is True, r
     assert r["smoke"] == "started_then_killed"
