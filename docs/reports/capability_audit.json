@@ -1,0 +1,820 @@
+{
+ "generated_at": "2026-12-06T00:58:13.200445+00:00",
+ "counts": {
+  "registry_total": 101,
+  "fast_total": 80,
+  "standard_total": 92,
+  "fast_no_cost": 0,
+  "unlisted_engines": 7
+ },
+ "engines": [
+  {
+   "engine": "ad_enum",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "admin_console_exposure",
+   "in_fast": false,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": "容器/中间件暴露面：fast 实扫目标面（Web 应用）罕见"
+  },
+  {
+   "engine": "api_security",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "api_version",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "api_version_diff",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "auth_enumeration",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "authz_idor",
+   "in_fast": false,
+   "in_standard": false,
+   "priority": "unlisted",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "backend_component_cve",
+   "in_fast": false,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": "中间件 CVE 指纹：重负载低命中率，standard 语义"
+  },
+  {
+   "engine": "backup_file_leak",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "business_logic",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "business_probe",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "cache_poison",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "cloud_container_exposure",
+   "in_fast": false,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": "云/容器暴露面：fast 实扫目标面罕见"
+  },
+  {
+   "engine": "cmdi",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "confluence_exposure",
+   "in_fast": false,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": "Confluence 专项：目标面窄"
+  },
+  {
+   "engine": "container_platform_exposure",
+   "in_fast": false,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": "容器平台暴露面：fast 实扫目标面罕见"
+  },
+  {
+   "engine": "container_security",
+   "in_fast": false,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": "容器安全：fast 实扫目标面罕见"
+  },
+  {
+   "engine": "cors",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "crlf",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "cross_subdomain",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "csrf",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "css_exfiltration",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "deep_chimera",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "dependency_manifest",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "deserialization",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "dns_rebinding",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "dns_security",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "dom_clobbering",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "dotnet_deserialization",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "el_injection",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "exposure_fingerprint",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "fastjson_deserialization",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "file_upload",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "form_post_probe",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "form_stored_xss",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "graphql",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "graphql_introspection",
+   "in_fast": false,
+   "in_standard": false,
+   "priority": "unlisted",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "host_header",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "hpp",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "http2_ws",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "iac_misconfig",
+   "in_fast": false,
+   "in_standard": false,
+   "priority": "unlisted",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "idor",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "idor_dual_session",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "info_leak",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "js_library_cve",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "jsonp_hijacking",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "jwt",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "ldap",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "lfi",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "llm_agent_injection",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "llm_injection",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "log4shell",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "mass_assignment",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "metamorphic",
+   "in_fast": false,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": "样本型变异验证引擎，面向评测流水线而非实扫"
+  },
+  {
+   "engine": "mobile_api",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "mobile_static",
+   "in_fast": false,
+   "in_standard": false,
+   "priority": "unlisted",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "nacos_exposure",
+   "in_fast": false,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": "Nacos 专项：目标面窄"
+  },
+  {
+   "engine": "nosql",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "oauth",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "open_redirect",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "ot_probe",
+   "in_fast": false,
+   "in_standard": false,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "parsing_shadow",
+   "in_fast": false,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": "解析器差异影子引擎，面向评测流水线而非实扫"
+  },
+  {
+   "engine": "password_reset",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "phishing_domain",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "prometheus_metrics",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "protocol_fuzz",
+   "in_fast": false,
+   "in_standard": false,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "prototype_pollution",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "race_condition",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "rate_limit",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "re_static",
+   "in_fast": false,
+   "in_standard": false,
+   "priority": "unlisted",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "request_smuggling",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "rfi",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "schema_fuzz",
+   "in_fast": false,
+   "in_standard": false,
+   "priority": "unlisted",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "security_headers",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "sequence_chain",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "session",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "shiro_rememberme",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "solr_exposure",
+   "in_fast": false,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": "Solr 专项：目标面窄"
+  },
+  {
+   "engine": "source_code_leak",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "spring4shell",
+   "in_fast": false,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": "P0 但重负载（高 payload 密度），fast 快档取舍不进"
+  },
+  {
+   "engine": "spring_actuator",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "spring_cloud_gateway",
+   "in_fast": false,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": "SCG 专项：目标面窄"
+  },
+  {
+   "engine": "sqli",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "ssi_injection",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "ssrf",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "ssti",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "state_chain",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "stored_tracker",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "struts2_ognl",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "subdomain_takeover",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "swagger_api_doc",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "symbolic_logic",
+   "in_fast": false,
+   "in_standard": false,
+   "priority": "unlisted",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "tls_security",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "verb_tampering",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "view_state",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "weak_credential",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "web_cache_deception",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "websocket_security",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "xpath_injection",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "xss",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P0",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  },
+  {
+   "engine": "xxe",
+   "in_fast": true,
+   "in_standard": true,
+   "priority": "P1",
+   "cost_registered": true,
+   "not_in_fast_reason": ""
+  }
+ ]
+}

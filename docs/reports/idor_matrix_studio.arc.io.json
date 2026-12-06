@@ -1,0 +1,177 @@
+{
+  "target": "https://studio.arc.io",
+  "generated_at": "2026-12-05T15:35:40.159Z",
+  "session": "acctA(2 threads, own pool) + acctB(5 apps/1+ threads, own pool) - BOTH LIVE, verified distinct identities",
+  "matrix": [
+    {
+      "endpoint": "/api/apps",
+      "method": "GET",
+      "authed": 200,
+      "anon": 401,
+      "verdict": "auth_enforced"
+    },
+    {
+      "endpoint": "/api/threads?appId=<own>",
+      "method": "GET",
+      "authed": 200,
+      "anon": 401,
+      "verdict": "auth_enforced"
+    },
+    {
+      "endpoint": "/api/messages?threadId=<own>",
+      "method": "GET",
+      "authed": 200,
+      "anon": 401,
+      "verdict": "auth_enforced"
+    },
+    {
+      "endpoint": "/api/usage",
+      "method": "GET",
+      "authed": 200,
+      "anon": 401,
+      "verdict": "auth_enforced"
+    },
+    {
+      "endpoint": "/api/feature-flags",
+      "method": "GET",
+      "authed": 200,
+      "anon": 401,
+      "verdict": "auth_enforced"
+    },
+    {
+      "endpoint": "/api/messages?threadId=<foreign-uuid4>",
+      "authed": "n/a",
+      "anon": 404,
+      "verdict": "not_found (uuid4 unguessable)"
+    },
+    {
+      "endpoint": "/api/messages?threadId=<adjacent-mutated>",
+      "authed": "n/a",
+      "anon": 404,
+      "verdict": "not_found"
+    },
+    {
+      "endpoint": "/api/threads?appId=<own>",
+      "anon": 401,
+      "verdict": "auth_enforced"
+    },
+    {
+      "endpoint": "/api/app-share?appId=<own>",
+      "anon": 401,
+      "verdict": "auth_enforced"
+    },
+    {
+      "endpoint": "/api/apps action:update/delete <ghost-uuid>",
+      "authed": "200 silent no-op (not created)",
+      "verdict": "info: silent success semantics"
+    },
+    {
+      "endpoint": "/api/apps action:update <own>",
+      "authed": "200 renamed",
+      "verdict": "ok"
+    },
+    {
+      "endpoint": "/api/threads action:create <client-uuid appId>",
+      "authed": "200 implicit app create",
+      "verdict": "by design (pool path)"
+    },
+    {
+      "endpoint": "/api/threads action:delete <nonexistent threadId>",
+      "authed": "200 idempotent",
+      "verdict": "ok"
+    },
+    {
+      "endpoint": "/api/threads duplicate threadId",
+      "authed": "200 same thread returned (idempotent)",
+      "verdict": "ok"
+    },
+    {
+      "endpoint": "/api/threads empty title + extra field",
+      "authed": "400 invalid_value body.title",
+      "verdict": "fail-closed"
+    },
+    {
+      "endpoint": "/api/apps delete onlyIfEmpty (2 threads)",
+      "authed": "200 deleted:false",
+      "verdict": "guard works"
+    },
+    {
+      "endpoint": "/api/apps delete onlyIfEmpty (1 thread)",
+      "authed": "200 cascade clean",
+      "verdict": "ok"
+    },
+    {
+      "endpoint": "/api/app-share create (undeployed app)",
+      "authed": "404 deploy required",
+      "verdict": "surface unavailable"
+    },
+    {
+      "endpoint": "/api/sandbox-terminal ghost sandboxId",
+      "authed": "403 Sandbox not found",
+      "verdict": "auth_enforced (existence check)"
+    },
+    {
+      "endpoint": "/api/sandbox-file-batch-read ghost",
+      "authed": "403 Sandbox not found",
+      "verdict": "auth_enforced"
+    },
+    {
+      "endpoint": "/api/sandbox-file-write ghost (path pwn.txt)",
+      "authed": "400 Path is outside the allowed directory",
+      "verdict": "path guard fires first; traversal guard present"
+    },
+    {
+      "endpoint": "/api/template-load ghost",
+      "authed": "403 Sandbox not found",
+      "verdict": "auth_enforced"
+    },
+    {
+      "endpoint": "/api/github-clone ghost appId",
+      "authed": "409 No active sandbox",
+      "verdict": "auth_enforced"
+    }
+  ],
+  "confirmed_idor": 0,
+  "notes": [
+    "UUID4 resource ids are unguessable; not-found vs forbidden not distinguishable for enumeration value.",
+    "Dual-session symmetric IDOR (A reads B resources) blocked on acctA re-login - the ONLY remaining strong-signal test.",
+    "Path traversal guard on sandbox-file-write validated pre-auth (path check before sandbox lookup)."
+  ],
+  "dual_session_leg": {
+    "direction_A_to_B": [
+      {
+        "probe": "GET /api/threads?appId=<B app x4>",
+        "result": "200 data:[] (owner-scoped empty)",
+        "verdict": "no_leak"
+      },
+      {
+        "probe": "GET /api/messages?threadId=<B thread>",
+        "result": "404 Thread not found (scoped)",
+        "verdict": "no_leak"
+      }
+    ],
+    "direction_B_to_A": [
+      {
+        "probe": "GET /api/threads?appId=<A app x2>",
+        "result": "200 data:[] (owner-scoped empty)",
+        "verdict": "no_leak"
+      },
+      {
+        "probe": "GET /api/messages?threadId=<A thread x2>",
+        "result": "404 Thread not found (scoped)",
+        "verdict": "no_leak"
+      }
+    ],
+    "positive_controls": [
+      {
+        "probe": "B reads own app 237bacb4",
+        "result": "200 with real thread data"
+      },
+      {
+        "probe": "A reads own app 499389d4",
+        "result": "200 with real thread data"
+      }
+    ],
+    "verdict": "owner-scoped authorization correct on threads+messages; NO IDOR"
+  }
+}

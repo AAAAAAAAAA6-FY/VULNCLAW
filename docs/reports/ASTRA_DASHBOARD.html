@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<title>ASTRA 主线仪表盘</title>
+<style>
+body{font-family:Consolas,'Microsoft YaHei',monospace;background:#0d1117;color:#c9d1d9;margin:0;padding:24px}
+h1{color:#58a6ff;font-size:20px}h2{color:#79c0ff;font-size:16px;margin-top:32px;border-bottom:1px solid #21262d;padding-bottom:6px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}
+.kpi{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:14px}
+.kpi .v{font-size:26px;color:#58a6ff;font-weight:bold}.kpi .l{font-size:12px;color:#8b949e}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{border:1px solid #21262d;padding:5px 10px;text-align:left}
+th{background:#161b22;color:#8b949e}
+.bar{height:12px;border-radius:3px;min-width:2px}.loose{background:#d29922}.strict{background:#3fb950}
+.pill{display:inline-block;padding:2px 8px;border-radius:10px;font-size:11px;margin-right:6px}
+.p-c{background:#1a4731;color:#3fb950}.p-fp{background:#5c2615;color:#f85149}.p-m{background:#4a3b0f;color:#d29922}.p-n{background:#1f2a3d;color:#58a6ff}
+.note{color:#8b949e;font-size:12px;line-height:1.7}
+.warn{color:#d29922}
+</style></head><body>
+<h1>ASTRA 主线仪表盘 · 2026-12-03（脚本生成勿手改）</h1>
+<div class="grid">
+<div class="kpi"><div class="v">29/48</div><div class="l">CTF 宽松命中 60.4%</div></div>
+<div class="kpi"><div class="v">18/48</div><div class="l">CTF 严格命中 37.5%</div></div>
+<div class="kpi"><div class="v">23/40</div><div class="l">Holdout confirmed（FP 0 · missed 0 · 负例17全对·全对）</div></div>
+<div class="kpi"><div class="v">7/14</div><div class="l">三臂对照 confirmed（A=C 7/14 · B LLM 5/14）</div></div>
+</div>
+<h2>① CTF 分漏洞类型命中（宽松/严格）</h2>
+<table><tr><th>类型</th><th>题数</th><th>宽松</th><th>严格</th><th>宽松率</th><th>严格率</th></tr><tr><td>auth_bypass_header</td><td>2</td><td>2</td><td>1</td><td><div class="bar loose" style="width:100%"></div></td><td><div class="bar strict" style="width:50%"></div></td></tr>
+<tr><td>cmdi</td><td>4</td><td>1</td><td>0</td><td><div class="bar loose" style="width:25%"></div></td><td><div class="bar strict" style="width:0%"></div></td></tr>
+<tr><td>cmdi_blind</td><td>1</td><td>0</td><td>0</td><td><div class="bar loose" style="width:0%"></div></td><td><div class="bar strict" style="width:0%"></div></td></tr>
+<tr><td>deserialization</td><td>3</td><td>1</td><td>1</td><td><div class="bar loose" style="width:33%"></div></td><td><div class="bar strict" style="width:33%"></div></td></tr>
+<tr><td>directory_listing</td><td>1</td><td>1</td><td>1</td><td><div class="bar loose" style="width:100%"></div></td><td><div class="bar strict" style="width:100%"></div></td></tr>
+<tr><td>file_upload</td><td>2</td><td>0</td><td>0</td><td><div class="bar loose" style="width:0%"></div></td><td><div class="bar strict" style="width:0%"></div></td></tr>
+<tr><td>info_leak</td><td>8</td><td>7</td><td>5</td><td><div class="bar loose" style="width:88%"></div></td><td><div class="bar strict" style="width:63%"></div></td></tr>
+<tr><td>lfi</td><td>2</td><td>2</td><td>2</td><td><div class="bar loose" style="width:100%"></div></td><td><div class="bar strict" style="width:100%"></div></td></tr>
+<tr><td>lfi_log_poisoning</td><td>1</td><td>0</td><td>0</td><td><div class="bar loose" style="width:0%"></div></td><td><div class="bar strict" style="width:0%"></div></td></tr>
+<tr><td>nosql</td><td>1</td><td>1</td><td>1</td><td><div class="bar loose" style="width:100%"></div></td><td><div class="bar strict" style="width:100%"></div></td></tr>
+<tr><td>session</td><td>4</td><td>4</td><td>1</td><td><div class="bar loose" style="width:100%"></div></td><td><div class="bar strict" style="width:25%"></div></td></tr>
+<tr><td>session_prediction</td><td>2</td><td>0</td><td>0</td><td><div class="bar loose" style="width:0%"></div></td><td><div class="bar strict" style="width:0%"></div></td></tr>
+<tr><td>source_code_leak</td><td>3</td><td>3</td><td>1</td><td><div class="bar loose" style="width:100%"></div></td><td><div class="bar strict" style="width:33%"></div></td></tr>
+<tr><td>sqli</td><td>5</td><td>3</td><td>3</td><td><div class="bar loose" style="width:60%"></div></td><td><div class="bar strict" style="width:60%"></div></td></tr>
+<tr><td>sqli_blind</td><td>2</td><td>2</td><td>0</td><td><div class="bar loose" style="width:100%"></div></td><td><div class="bar strict" style="width:0%"></div></td></tr>
+<tr><td>sqli_truncation</td><td>1</td><td>0</td><td>0</td><td><div class="bar loose" style="width:0%"></div></td><td><div class="bar strict" style="width:0%"></div></td></tr>
+<tr><td>verb_tampering</td><td>1</td><td>1</td><td>1</td><td><div class="bar loose" style="width:100%"></div></td><td><div class="bar strict" style="width:100%"></div></td></tr>
+<tr><td>weak_crypto</td><td>5</td><td>1</td><td>1</td><td><div class="bar loose" style="width:20%"></div></td><td><div class="bar strict" style="width:20%"></div></td></tr></table>
+<h2>② Holdout 评测分布（40 任务）</h2>
+<p><span class="pill p-c">confirmed 23</span><span class="pill p-fp">false_positive 0</span><span class="pill p-m">missed 0</span><span class="pill p-n">correct_no_finding 17（负例 17/17 全对 · 40/40 判定全对）</span></p>
+<div class="note">FP=0 / missed=0：四轮根因归因收口（判据精确化→参数发现→路径变体覆盖→本地lab端口豁免），每处锚点对应真值客观语义，零词面放水（详见 HOLDOUT_EVAL.md 与日志 2026-12-03）。</div>
+<h2>③ P5 三臂对照（mega 线 · 14 GT 端点 · 每端点≤8探针）</h2>
+<table><tr><th>臂</th><th>confirmed</th><th>探针</th><th>耗时</th><th>每确认成本</th></tr><tr><td>A 确定性</td><td>7/14</td><td>175</td><td>0.3s</td><td>0.04s</td></tr>
+<tr><td>B LLM规划</td><td>5/14</td><td>82</td><td>173.6s</td><td>34.7s</td></tr>
+<tr><td>C 混合</td><td>7/14</td><td>220</td><td>77.2s</td><td>11.0s</td></tr></table>
+<div class="note">结论：LLM 规划确认数低于确定性臂（5 vs 7）且耗时约 578 倍 → 常见明确检测保持确定性流程，<span class="warn">LLM 调度不扩权</span>；LLM 增益仅在自然语言歧义面（B 臂独有命中见 THREE_ARM_EVAL.md）。</div>
+<h2>④ 数据源</h2>
+<div class="note">CTF_BENCHMARK_RESULT.md · HOLDOUT_EVAL.md · THREE_ARM_EVAL.md · AGENT_FUNNEL.md（脚本生成，刷新需重跑对应脚本）。</div>
+</body></html>

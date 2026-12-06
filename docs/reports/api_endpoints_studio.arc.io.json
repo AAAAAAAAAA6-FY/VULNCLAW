@@ -1,0 +1,216 @@
+{
+  "target": "https://studio.arc.io/",
+  "domain": "studio.arc.io",
+  "generated_at": "2026-12-05T22:57:48",
+  "bundles_total": 30,
+  "bundles_fetched": 30,
+  "endpoints": {
+    "/api/app-share": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/chat/cancel": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/chat/lease": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/github-clone": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/github-pull": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/github-push": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/github-unlink": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/hfspaces/connect": {
+      "kind": "write",
+      "sources": [
+        "/assets/en_US-Y4ZOVFV4-CntQ16GC.js"
+      ]
+    },
+    "/api/hfspaces/disconnect": {
+      "kind": "write",
+      "sources": [
+        "/assets/en_US-Y4ZOVFV4-CntQ16GC.js"
+      ]
+    },
+    "/api/sandbox-console-write": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/sandbox-dev-server-restart": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/sandbox-file-batch-read": {
+      "kind": "write",
+      "sources": [
+        "/assets/en_US-Y4ZOVFV4-CntQ16GC.js"
+      ]
+    },
+    "/api/sandbox-file-delete": {
+      "kind": "write",
+      "sources": [
+        "/assets/en_US-Y4ZOVFV4-CntQ16GC.js"
+      ]
+    },
+    "/api/sandbox-file-write": {
+      "kind": "write",
+      "sources": [
+        "/assets/en_US-Y4ZOVFV4-CntQ16GC.js"
+      ]
+    },
+    "/api/sandbox-pause": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/sandbox-trace-write": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/template-load": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/vercel/connect": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/vercel/disconnect": {
+      "kind": "write",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/WagmiProvider": {
+      "kind": "unknown",
+      "sources": [
+        "/assets/en_US-Y4ZOVFV4-CntQ16GC.js"
+      ]
+    },
+    "/api/analytics": {
+      "kind": "read",
+      "sources": [
+        "/assets/entry.client-_cOe4xnp.js",
+        "/assets/Spinner-R6Vgfd7E.js"
+      ]
+    },
+    "/api/apps": {
+      "kind": "unknown",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/chat": {
+      "kind": "unknown",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/feature-flags": {
+      "kind": "read",
+      "sources": [
+        "/assets/root-RDyA_CEz.js",
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/feedback": {
+      "kind": "unknown",
+      "sources": [
+        "/assets/en_US-Y4ZOVFV4-CntQ16GC.js",
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/github-repo": {
+      "kind": "unknown",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/github-repos": {
+      "kind": "read",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/plan-increase-request": {
+      "kind": "unknown",
+      "sources": [
+        "/assets/en_US-Y4ZOVFV4-CntQ16GC.js"
+      ]
+    },
+    "/api/plan-status": {
+      "kind": "read",
+      "sources": [
+        "/assets/root-RDyA_CEz.js"
+      ]
+    },
+    "/api/sandbox-terminal": {
+      "kind": "unknown",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/threads": {
+      "kind": "read",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/usage": {
+      "kind": "read",
+      "sources": [
+        "/assets/Chat.client-CmuSUTZH.js"
+      ]
+    },
+    "/api/v2/{X}": {
+      "kind": "unknown",
+      "sources": [
+        "/assets/en_US-Y4ZOVFV4-CntQ16GC.js"
+      ]
+    }
+  },
+  "counts": {
+    "total": 33,
+    "write": 19,
+    "read": 6,
+    "unknown": 8
+  }
+}
