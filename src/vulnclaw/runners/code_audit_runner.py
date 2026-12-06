@@ -640,6 +640,22 @@ async def run_code_audit(args):
             errors.append(f"Onchain 验证跳过/失败: {e}")
             print(f"⚠️ Onchain 验证跳过/失败: {e}")
 
+        # Step 2.10: Solidity source lint (P0, 2026-12-06) —— 纯 regex 源码级扫描，零外部依赖，
+        # 不依赖 slither/solc 可编译（Arc 实战教训：flatten 依赖树成本高）
+        try:
+            from vulnclaw.code.engines.solc_source_lint import SolcSourceLintEngine
+
+            sl = SolcSourceLintEngine()
+            sollint_results = await sl.scan(repo_path)
+            findings.extend(sollint_results)
+            print(
+                f"Solidity 源码 lint 完成: {len(sollint_results)} 个发现"
+                f"（累计 {len(findings)} 个）"
+            )
+        except Exception as e:  # noqa: BLE001 - SKIPPED 原因进 errors，不中断主流程
+            errors.append(f"Solidity 源码 lint 跳过/失败: {e}")
+            print(f"⚠️ Solidity 源码 lint 跳过/失败: {e}")
+
     # Step 3: Dependency scan
 
 

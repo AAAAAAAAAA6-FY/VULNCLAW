@@ -692,6 +692,7 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
     from vulnclaw.code.engines.trivy_adapter import TrivyAdapter
     from vulnclaw.code.engines.slither_adapter import SlitherAdapter
     from vulnclaw.code.engines.onchain_adapter import OnchainVerifyAdapter
+    from vulnclaw.code.engines.solc_source_lint import SolcSourceLintEngine
     from vulnclaw.core.utils import get_tool_path
 
     semgrep = SemgrepAdapter()
@@ -728,6 +729,11 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
     optional_tasks.append((
         "onchain", asyncio.create_task(OnchainVerifyAdapter().scan(repo_path))))
 
+    # Solidity source lint (P0): 纯 regex 源码级扫描零外部依赖，适配器内 ENABLE_SAST 门 +
+    # 无 .sol 时 fail-closed raise（SKIPPED 语义），gather return_exceptions 兜住。
+    optional_tasks.append((
+        "sollint", asyncio.create_task(SolcSourceLintEngine().scan(repo_path))))
+
     named_tasks = [
         ("semgrep", semgrep_task),
         ("codeql", codeql_task),
@@ -743,6 +749,7 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
     trivy_results = result_map.get("trivy")
     slither_results = result_map.get("slither")
     onchain_results = result_map.get("onchain")
+    sollint_results = result_map.get("sollint")
 
     all_findings = []
     for engine_name, engine_results in (
@@ -751,6 +758,7 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
         ("Trivy", trivy_results),
         ("Slither", slither_results),
         ("Onchain", onchain_results),
+        ("SolLint", sollint_results),
     ):
         if isinstance(engine_results, list):
             all_findings.extend(engine_results)
@@ -759,7 +767,7 @@ async def execute_code_scan_node(node: DAGNode, context: DAGContext) -> Dict:
 
     logger.info(
         f"📊 [CODE_SCAN] 原始发现: {len(all_findings)} "
-        "(Semgrep + CodeQL + Trivy + Slither + Onchain)"
+        "(Semgrep + CodeQL + Trivy + Slither + Onchain + SolLint)"
     )
 
     diffs = []
