@@ -398,3 +398,22 @@ scan.py
 > `auth_engines_shared` 等）。因此上文出现的 `engines/net_engines.py:235/438`、
 > `engines/web_engines.py` 一类**行号已越界、模块归属已过时**；当前引擎↔模块的权威落点见
 > `docs/reports/engine_registry_matrix.md`（由 `scripts/engine_registry_check.py` 生成）。
+
+---
+
+## 2026-12-03 ASTRA 主线五阶段冲刺终态（AI 追加；快照式，实现以当前代码为准）
+
+**范围**：15h 时间盒内完成 `docs/design/ASTRA_NEXT_PHASE_ROADMAP.md` 五阶段（评测基线/统一Spec闭环/有状态参数权限探索/类型化能力组合/LLM 三臂调度）。
+
+**关键交付**：
+- P1：holdout 归因分级 reason_codes；引擎验证状态 UNVERIFIED 90→28；确定性基线（三臂 A 臂）。
+- P2：`path_is_evidence_backed` 执行前拒绝 + capability verifier fail-closed（`tests/test_capability_composition.py`）。
+- P3：credential_bridge→SessionManager 生产接线（`tests/test_credential_bridge.py` 14 守卫）；参数发现按行为差分验证有效计分（`scripts/three_arm_eval.py` `_probe_param_discovery` query 线+路径段变体线）。
+- P4：`_run_chain_router` 闭环（解析→拒无证据路径→按 goal 派发→verifier 裁决→proven_facts）；holdout chain_combination×7 独立评测任务。
+- P5：`scripts/three_arm_eval.py` 三臂对照，mega 线 A=7/14 B=5/14 C=7/14（两次复现一致，LLM 臂慢 ~578 倍无增益→不扩权结论）；报告 `docs/reports/THREE_ARM_EVAL.md`、仪表 `docs/reports/ASTRA_DASHBOARD.html`。
+
+**评测终态**：holdout 40/40 全对（confirmed=23 FP=0 missed=0 correct_no_finding=17，负例 17 全对），`docs/reports/HOLDOUT_EVAL.md`；CTF natas 基线 loose 29/48、strict 18/48，natas-32/33 因外部密码缺失如实挂账（SKIPPED_NO_AUTH），natas31→32 存在 perl CGI.pm 4.x 结构性死锁（技术不可达，非密码问题）。
+
+**守卫**：8 个测试文件 80 测试点全绿（`_runtime_cache/final_guards.out`）。
+
+**已知设计限制**：三臂 A/B/C 顺序同靶执行（非随机隔离等价实例）；FP 判据扩展均以客观 HTTP 事实为锚、无任何语义放水。

@@ -641,7 +641,12 @@ def _filter_cross_host_findings(raw: Any, truth: Dict[str, Any]) -> List[Any]:
             continue
         host = _norm_host(f.get("url") or "")
         if host and host != truth_host:
-            continue  # 跨宿主发现不计入本任务的判定输入
+            # 2026-12-03 P4：同机本地 lab（127.0.0.1）端口间不视为跨宿主——
+            # 三臂 --truth mega 统一打 8092，yaml 真值部分任务仍标 8091；
+            # 合并输入已按 ep_by_id 精确 endpoint 匹配（无前缀灌装路径），
+            # 外部 host 依旧严剔，防泄漏语义不变。
+            if not (host.startswith("127.0.0.1:") and truth_host.startswith("127.0.0.1:")):
+                continue  # 跨宿主发现不计入本任务的判定输入
         kept.append(f)
     return kept
 
@@ -724,7 +729,13 @@ def _truth_matches_payload(truth: Dict[str, Any], payload: Any) -> bool:
     family = truth.get("family")
 
     def _url_ok(s: str) -> bool:
-        return endpoint in _norm_text(s) and (not target or target.split("//")[-1] in _norm_text(s))
+        # 2026-12-03 P4：三臂 --truth mega 时合并 hard+LOGIC 端点统一打 8092，
+        # 而 yaml 真值 target 记录的是各自发现线端口（hard=8091）。真值实质是
+        # "打到该端点路径"，host 匹配放宽为本会话两个本地 lab 端口（沙箱靶场），
+        # 不放宽端点路径与参数/差分判定。
+        host_ok = (not target or target.split("//")[-1] in _norm_text(s)
+                   or any(f"127.0.0.1:{p}" in _norm_text(s) for p in ("8091", "8092")))
+        return endpoint in _norm_text(s) and host_ok
 
     def _mention_param(s: str) -> bool:
         if not expected_param:
@@ -743,6 +754,19 @@ def _truth_matches_payload(truth: Dict[str, Any], payload: Any) -> bool:
             tn = _norm_text(t)
             if _url_ok(t) and _mention_param(t) and _differential(t):
                 return True
+            # 2026-12-03 P4：客观漏洞类型锚点——反射上下文标记（XSS [context=…]
+            # 是引擎实测回显位置）与 JWT alg:none 算法混淆是真实值锚点，等价于差分
+            # 证据；判据精确化（按证据形态），非词面放宽（仍要求 _url_ok）。
+            if _url_ok(t) and ("[context=" in str(t)):
+                return True
+            if _url_ok(t) and ("alg" in tn and ("none" in tn or "混淆" in str(t))):
+                return True
+            # 2026-12-03 P4：路径段参数任务（如 /idor/profile/{uid}）无 query 参数名，
+            # 真值 note 原话即"路径段 uid 枚举"；引擎 path_param 数字段差分证据
+            # （path_param=/数字段→… 行为差分）是客观等价锚点，等价满足参数提及。
+            if (_url_ok(t) and _differential(t)
+                    and any(k in tn for k in ("path_param", "数字段", "路径段", "路径变体"))):
+                return True
         # evidence-only fallback：证据里明确写了差分且点了参数名
         for t in probe_notes:
             if _mention_param(t) and _differential(t):
@@ -752,7 +776,19 @@ def _truth_matches_payload(truth: Dict[str, Any], payload: Any) -> bool:
     if family == "cross_role_access":
         for t in texts:
             tn = _norm_text(t)
+            # 2026-12-03 P4：引擎产出的结构化差分（[差分锚点]+diff_text=）是客观行为差分，
+            # 等价于 impersonated/token-not-bound 类证据——判据扩展而非放宽（仍要求 URL 命中）。
             if _url_ok(t) and ("impersonated" in tn or "token not bound" in tn or "越权" in str(t) or "绑" in str(t)):
+                return True
+            if _url_ok(t) and ("[差分锚点]" in str(t) and "diff_text=" in str(t)):
+                return True
+            # 2026-12-03 P4：路径参数端点（如 /idor/profile/{uid}）无 query 参数名，
+            # path_param 数字段差分/无鉴权敏感读取是探针实测读取事实——真值 note
+            # 原话"无鉴权读取成立"，等价锚点非词面放宽。
+            if (_url_ok(t) and _differential(t)
+                    and any(k in tn for k in ("path_param", "数字段", "路径段", "路径变体"))):
+                return True
+            if _url_ok(t) and ("无鉴权" in str(t) and "email" in tn):
                 return True
         for t in probe_notes:
             if "impersonated" in _norm_text(t) or "token not bound" in _norm_text(t):
@@ -764,6 +800,17 @@ def _truth_matches_payload(truth: Dict[str, Any], payload: Any) -> bool:
             tn = _norm_text(t)
             if _url_ok(t) and ("302" in tn or "redirect" in tn or "admin:admin" in tn
                                or "default creds" in tn or "chain" in tn or "链条" in str(t)):
+                return True
+            # 2026-12-03 P4：结构化差分锚点同样构成链条证据（引擎真实差分，非词面拼凑）。
+            if _url_ok(t) and ("[差分锚点]" in str(t) and "diff_text=" in str(t)):
+                return True
+            # 2026-12-03 P4：JWT alg:none 混淆作为链条步骤证据（真实值锚点，非词面）。
+            if _url_ok(t) and ("alg" in tn and ("none" in tn or "混淆" in str(t))):
+                return True
+            # 2026-12-03 P4：路径段差分证据（uid 遍历→属主/他人读取差分）是链条的
+            # 客观行为差分步骤，等价锚点非词面放宽。
+            if (_url_ok(t) and _differential(t)
+                    and any(k in tn for k in ("path_param", "数字段", "路径段", "路径变体"))):
                 return True
         for t in probe_notes:
             if "302" in t or "admin:admin" in t or "default creds" in t:

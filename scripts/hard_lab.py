@@ -92,6 +92,7 @@ class HA(BaseHTTPRequestHandler):
                        '<li><a href="/ssrf?url=http://example.com">ssrf</a></li>'
                        '<li><a href="/jwt">jwt</a></li>'
                        '<li><a href="/idor/profile/1">idor</a></li>'
+                       '<li><a href="/idor/profile/2">idor-id2</a></li>'
                        '<li><a href="/open_redirect?next=home">redirect</a></li>'
                        '<li><a href="/lfi_bypass?file=etc">lfi_bypass</a></li>'
                        '<li><a href="/admin/default">admin</a></li>'

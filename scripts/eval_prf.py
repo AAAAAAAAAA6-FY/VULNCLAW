@@ -875,7 +875,23 @@ def _strong_hit(res) -> bool:
     return False
 
 
-async def _engine_any_hit(ep: str, cls_paths, base: str = DEFAULT_TARGET) -> bool:
+def _hit_note(res) -> str:
+    """2026-12-03 P4：命中 finding 的客观证据摘要（type/evidence/severity/confirmed），全部来自引擎真实产出。"""
+    items = res if isinstance(res, list) else ([res] if res else [])
+    best = ""
+    for f in items:
+        if not isinstance(f, dict):
+            continue
+        parts = [str(f.get(k) or "") for k in ("type", "evidence", "severity")]
+        if f.get("confirmed") is True:
+            parts.append("confirmed=true")
+        note = " | ".join(p for p in parts if p)[:300]
+        if note and not best:
+            best = note
+    return best
+
+
+async def _engine_any_hit(ep: str, cls_paths, base: str = DEFAULT_TARGET):  # noqa: ANN201 - returns (bool, note)
     """对单个端点跑给定引擎，任一引擎报结果即算命中（与引擎线真实调用方式一致）。
 
     ep 传完整 http(s) URL 时直接用（真实目标模式）；否则拼在 base 之后（靶场模式）。
@@ -920,8 +936,9 @@ async def _engine_any_hit(ep: str, cls_paths, base: str = DEFAULT_TARGET) -> boo
                 res = await _aio.wait_for(
                     engine.check(url, param, baseline, parsed_query, None), timeout=45)
                 # task-2：非空 dict 不再等于命中 —— 两条路径统一走弱证据口径
+                # 2026-12-03 P4: evidence note carried via _hit_note(res)
                 if _strong_hit(res):
-                    return True
+                    return True, _hit_note(res)
             except Exception:  # noqa: BLE001
                 continue
 
@@ -941,12 +958,12 @@ async def _engine_any_hit(ep: str, cls_paths, base: str = DEFAULT_TARGET) -> boo
                 res = await _aio.wait_for(engine.scan(url, None), timeout=60)
                 # task-2：scan 兜底路径同口径（list 非空不代表证据达标）
                 if _strong_hit(res):
-                    return True
+                    return True, _hit_note(res)
             except Exception:  # noqa: BLE001 - 单引擎调用异常只跳过该引擎，继续下一个
                 continue
     finally:
         AntiScanDetector.analyze_response = _orig
-    return False
+    return False, ""
 
 
 async def _run_live(target: str, line: str = "spec", json_out: bool = False,
@@ -981,9 +998,11 @@ async def _run_live(target: str, line: str = "spec", json_out: bool = False,
             for cp in paths:
                 if cp not in cls_paths:
                     cls_paths.append(cp)
-        if await _engine_any_hit(url, cls_paths):
+        _hit, _ev_note = await _engine_any_hit(url, cls_paths)
+        if _hit:
             hits.append({"type": "engine_hit", "parameter": "", "severity": "",
-                         "evidence": f"引擎线命中（{len(cls_paths)} 个引擎中至少 1 个报结果）"})
+                         "evidence": f"引擎线命中（{len(cls_paths)} 个引擎中至少 1 个报结果）"
+                                     + ((" | " + _ev_note) if _ev_note else "")})
     else:
         hits = await runner.run(spec_from_url(url, "GET"), specs=list(BUILTIN_SPECS))
     req_err = getattr(runner, "request_errors", 0)
@@ -1062,8 +1081,10 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
         hit_sev = ""
         try:
             if line == "engine":
-                hit = await _engine_any_hit(ep, labels, base=base)
+                hit, _ev_note = await _engine_any_hit(ep, labels, base=base)
                 detail = "引擎: " + ",".join(p.rsplit(".", 1)[-1] for p in labels)
+                if _ev_note:
+                    detail += " | " + _ev_note
             else:
                 out = await runner.run(spec_from_url(url, "GET"), specs=specs)
                 hit = bool(out)
@@ -1158,6 +1179,7 @@ async def _evaluate(expected: dict, base: str, src_name: str, line: str,
         "neg_skipped_header_absent": sorted(_neg_unlisted),
         "na_detail": na, "request_errors": req_err, "probe_error_endpoints": ep_err,
         "tp_endpoints": [e for e, _l, _d in tp],
+        "tp_detail": [{"endpoint": e, "label": l, "evidence": d} for e, l, d in tp],
         "fn_detail": [{"endpoint": e, "specs": i} for e, i in fn],
         "fp_detail": [{"endpoint": e, "spec": s} for e, s in fp],
     }

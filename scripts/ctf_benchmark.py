@@ -546,11 +546,27 @@ def score(ch: dict, report_path):
         vurl = str(v.get("url", "")).lower()
         vdetail = str(v.get("detail", "")).lower()
         out["types_seen"].append(vtype)
-        try:
-            if float(v.get("confidence", 0) or 0) >= 0.8:
-                out["confirms"] += 1
-        except Exception:  # noqa: BLE001 - [best_effort] confidence 非数值时不计 confirm，不中断统计
-            pass
+        # 2026-12-04 族confirm口径修复：报告 JSON 的 confidence 实际是**字符串档位**
+        # （"high"/"medium"/"low"/"中（引擎证据，待人工复核）"），float() 恒抛异常被吞
+        # ⇒ confirm_count 恒 0、自证零确认。修复：档位字符串归一化 + verdict 门控
+        # （pending_review / 非确认判词一律不计，防止"中（待人工复核）"冒充确认）。
+        _conf_raw = str(v.get("confidence", "") or "").strip().lower()
+        _conf_num = {"high": 0.9, "medium": 0.6, "中": 0.6, "low": 0.3, "低": 0.3,
+                     "信息": 0.2, "info": 0.2}.get(_conf_raw, None)
+        if _conf_num is None:
+            try:
+                _conf_num = float(_conf_raw or 0)
+            except Exception:  # noqa: BLE001 - 非数值非档位（如"中（待人工复核）"）不计
+                _conf_num = 0.0
+        _verdict = str(v.get("verdict", "") or "").strip().lower()
+        _ai_verdict = str(v.get("ai_verdict", "") or "")
+        _is_confirmed = (
+            _conf_num >= 0.8
+            and _verdict != "pending_review"
+            and not any(_w in _ai_verdict for _w in ("待人工复核", "待复核", "已跳过验证", "预算已满"))
+        )
+        if _is_confirmed:
+            out["confirms"] += 1
         vt_norm = vtype.lower().replace("_", "").replace("-", "")
         loose = any(a.lower() in vt_norm for a in aliases) or vt_l in vt_norm
         strict = loose and (entry in vurl or entry in vdetail
