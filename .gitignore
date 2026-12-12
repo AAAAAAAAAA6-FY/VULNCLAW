@@ -22,6 +22,12 @@ __pycache__/
 # 2026-10-18 加：该目录在仓库根，不忽略会污染 `git status`。
 .agent-teams/
 
+# DSH 框架运行时目录（ops job 元数据/锁 + Git 工作树脚手架；工具产物，与 .agent-teams 同类）。
+# 2026-12-12 根目录整理：.dsh-ops 曾漏加忽略 ⇒ 4 个 job JSON 被误入库，
+# 本条与 `git rm --cached .dsh-ops` 同批收口；.agents 预防性登记（现仅空 worktrees 脚手架）。
+.dsh-ops/
+.agents/
+
 # ============ pytest / mypy ============
 .pytest_cache/
 .mypy_cache/
