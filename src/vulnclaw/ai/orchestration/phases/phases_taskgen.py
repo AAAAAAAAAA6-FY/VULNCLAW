@@ -1903,22 +1903,39 @@ async def _run_idor_dual_session_line(self) -> int:
         session_mgr = _gsm()
         im = IdentityMatrix(session_mgr)
         domain = _up(self.target or "").netloc or ""
-        # P3-tail 接线：扫描发现里带身份声明的 token/bearer 先注册为候选第二身份，
-        # 让 ensure_second_identity 的 L4 阶梯（_lad_reuse）能消费。失败不阻断主链。
+        # P3-tail 接线 + R14 会话池接线（2026-12-13）：R13 已登录会话池优先收敛
+        # 凭证桥产物（pool_from_findings + borrow/return，复用不重登）；无可建池
+        # 凭证时回退 register_credentials_to_session_manager 旧逻辑（兼容分支保留）。
+        _pool_ok = 0
         try:
-            from vulnclaw.core.credential_bridge import (
-                register_credentials_to_session_manager,
-            )
-            _reg = register_credentials_to_session_manager(
-                list(getattr(self, "findings", []) or []),
-                session_mgr, domain=domain)
-            _reg_ok = sum(1 for _s in _reg if _s.status == "session")
-            if _reg_ok:
-                logger.info(
-                    "   🪪 [IDOR-双会话] 凭据桥注册候选第二身份 %s 条（共抽取 %s）",
-                    _reg_ok, len(_reg))
-        except Exception as _rbe:  # noqa: BLE001 - 接线失败不阻断差分线
-            logger.debug(f"[IDOR-双会话] 凭据桥注册跳过: {_rbe}")
+            from vulnclaw.core.auth_session_pool import pool_from_findings
+            _pool = await pool_from_findings(
+                list(getattr(self, "findings", []) or []), self.target or "",
+                rebuild_window=float(settings.session_pool_rebuild_window),
+                login_timeout=float(settings.session_pool_login_timeout),
+                login_paths=("api", "auth", "login", "signin", "sign-in", "session"),
+                usernames=("admin", "user", "root"))
+            if _pool is not None:
+                _pool_ok = await self._pool_register_second_identity(
+                    _pool, session_mgr, domain)
+        except Exception as _pbe:  # noqa: BLE001 - 接线失败不阻断差分线
+            logger.debug(f"[IDOR-双会话] 会话池接线跳过: {_pbe}")
+        if _pool_ok == 0:
+            # 回退分支：无凭据/无登录态可建池 ⇒ 维持既有 register_credentials 语义。
+            try:
+                from vulnclaw.core.credential_bridge import (
+                    register_credentials_to_session_manager,
+                )
+                _reg = register_credentials_to_session_manager(
+                    list(getattr(self, "findings", []) or []),
+                    session_mgr, domain=domain)
+                _reg_ok = sum(1 for _s in _reg if _s.status == "session")
+                if _reg_ok:
+                    logger.info(
+                        "   🪪 [IDOR-双会话] 凭据桥注册候选第二身份 %s 条（共抽取 %s）",
+                        _reg_ok, len(_reg))
+            except Exception as _rbe:  # noqa: BLE001 - 接线失败不阻断差分线
+                logger.debug(f"[IDOR-双会话] 凭据桥注册跳过: {_rbe}")
         _second = await im.ensure_second_identity(domain, base_url=self.target)
         # note archived during the English-only comment cleanup; the original Chinese text is kept in the cleanup change log
         try:
@@ -2005,6 +2022,48 @@ async def _run_idor_dual_session_line(self) -> int:
         logger.warning(f"⚠️ [IDOR-双会话] 差分线异常: {e}")
         return 0
 
+
+
+async def _pool_register_second_identity(self, pool, session_mgr, domain: str) -> int:
+    """R14 会话池接线（2026-12-13）：池内已登录会话注册为候选第二身份。
+
+    逐次 borrow 池内空闲会话 → add_session 注册 token/Cookie → return_session 归还
+    （identity_matrix 消费的是会话管理器角色，池只负责会话生命周期）。返回注册数。
+    """
+    if pool is None:
+        return 0
+    _made = 0
+    try:
+        _idle = int(getattr(pool.stats(), "idle", 0) or 0)
+    except Exception:
+        _idle = 0
+    for _idx in range(max(_idle, 0)):
+        _ps = None
+        try:
+            _sess = await pool.borrow()
+            if _sess is None:
+                break
+            _ps = _sess
+            _role = "poolcred_%d" % _idx
+            _token = str(getattr(_sess, "token", "") or "")
+            _token_dict = {"Authorization": "Bearer " + _token} if _token else None
+            _cookies = dict(getattr(_sess, "cookies", {}) or {})
+            session_mgr.add_session(role=_role, cookie_dict=(_cookies or None),
+                                    token_dict=_token_dict, domain=domain or None)
+            await pool.return_session(_ps)
+            _ps = None
+            _made += 1
+        except Exception:
+            pass
+        finally:
+            if _ps is not None:
+                try:
+                    await pool.return_session(_ps)
+                except Exception:
+                    pass
+    if _made:
+        logger.info("   🪪 [IDOR-双会话] 会话池注册候选第二身份 %s 条", _made)
+    return _made
 
 
 async def _run_idor_matrix_line(self) -> int:
@@ -4743,7 +4802,7 @@ async def _inject_three_layer_plan(self):
         logger.debug(f"[ThreeLayer] 战略层注入失败（不影响任务生成）: {exc}")
 
 
-__all__ = ['_check_default_creds', '_ai_tactical_assessment', '_gen_cve_task', '_generate_tasks', '_enqueue_subdomain_tasks', '_collect_idor_candidates', '_inject_task_memory_hints', '_run_idor_dual_session_line', '_run_invariant_diff_line', '_run_nuclei_community_line', '_run_sequence_chain_line', '_run_veteran_digest_line', '_collect_write_candidates',
+__all__ = ['_check_default_creds', '_ai_tactical_assessment', '_gen_cve_task', '_generate_tasks', '_enqueue_subdomain_tasks', '_collect_idor_candidates', '_inject_task_memory_hints', '_pool_register_second_identity', '_run_idor_dual_session_line', '_run_invariant_diff_line', '_run_nuclei_community_line', '_run_sequence_chain_line', '_run_veteran_digest_line', '_collect_write_candidates',
                  '_run_vulnspec_line', '_run_metamorphic_line', '_collect_probe_endpoints',
                  '_run_playbook_line', '_run_symbolic_line', '_run_chain_planner_line',
                  # **Must** be in __all__ - this is the executor/line method's **binding whitelist**,

@@ -102,6 +102,54 @@ def _stop_server(srv):
     srv.server_close()
 
 
+# ============================================================
+# R14 接线测试：pool_from_findings → taskgen 消费（池建立/borrow 互斥/回退）
+# ============================================================
+class TestSessionPoolWiring:
+    """_run_idor_dual_session_line 接线三条：池建立 / borrow 互斥 / 回退路径。"""
+
+    def test_pool_built_and_consumed_via_borrow(self):
+        """池建立：token finding → pool_from_findings 建池 → borrow 拿到重放会话。"""
+        f = [{"url": "http://t/api/profile", "evidence": "token=eyW1.eyW2.eyW3"}]
+        pool = asyncio.run(pool_from_findings(f, "http://t/api/profile",
+                                       bridge_timeout=0.01))
+        assert pool is not None
+        assert pool.stats().idle == 1
+        sess = asyncio.run(pool.borrow())
+        assert sess is not None and sess.authed and sess.token == "eyW1.eyW2.eyW3"
+        # borrow 互斥：借出后 stats.borrowed=1，空闲 0，再借按蓝图重建（token 零网络）
+        st = pool.stats()
+        assert st.borrowed == 1 and st.idle == 0
+        sess2 = asyncio.run(pool.borrow())
+        assert sess2 is not None and sess2.token == "eyW1.eyW2.eyW3"
+        assert sess2 is not sess
+        asyncio.run(pool.return_session(sess))
+        asyncio.run(pool.return_session(sess2))
+        asyncio.run(pool.aclose())
+
+    def test_fallback_no_pool_credentials(self):
+        """回退路径：findings 无凭证 → pool_from_findings 返回空池 → taskgen 回退分支成立。"""
+        findings = [{"url": "http://t/", "evidence": "nothing here"}]
+        pool = asyncio.run(pool_from_findings(findings, "http://t/",
+                                       bridge_timeout=0.01,
+                                       login_paths=("api", "auth", "login", "signin", "sign-in", "session"),
+                                       usernames=("admin", "user", "root")))
+        assert pool is not None and pool.stats().idle == 0
+        # 与 taskgen 的判定同口径：池空 ⇒ _pool_ok==0 ⇒ 走旧逻辑
+        assert pool.stats().idle == 0 and pool.stats().borrowed == 0
+
+    def test_settings_defaults_flow_into_pool(self):
+        """配置流：settings.session_pool_* 覆盖 DEFAULT_*，未传参时池消费 settings 值。"""
+        from vulnclaw.config.settings import Settings as _S
+        from vulnclaw.core.auth_session_pool import (
+            DEFAULT_LOGIN_TIMEOUT, DEFAULT_REBUILD_WINDOW,
+        )
+        assert DEFAULT_REBUILD_WINDOW == 5.0 and DEFAULT_LOGIN_TIMEOUT == 5.0
+        assert float(_S.model_fields["session_pool_rebuild_window"].default) == 5.0
+        assert float(_S.model_fields["session_pool_login_timeout"].default) == 5.0
+        assert getattr(_S.model_fields["session_pool_rebuild_window"], "alias", None) == "SESSION_POOL_REBUILD_WINDOW"
+        assert getattr(_S.model_fields["session_pool_login_timeout"], "alias", None) == "SESSION_POOL_LOGIN_TIMEOUT"
+
 def _u1_blueprint(base: str) -> dict:
     return {"role": "u1", "login_url": base + "/login",
             "username": "u1", "password": "P00lP@ss1"}

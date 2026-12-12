@@ -43,6 +43,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
+from vulnclaw.core.settings import settings as _settings
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -112,9 +114,13 @@ class SessionPool:
         credentials: Optional[Sequence[Dict[str, str]]] = None,
         *,
         alive_probe: Optional[Callable[[Any], Awaitable[bool]]] = None,
-        rebuild_window: float = DEFAULT_REBUILD_WINDOW,
-        login_timeout: float = DEFAULT_LOGIN_TIMEOUT,
+        rebuild_window: float = None,
+        login_timeout: float = None,
     ) -> None:
+        if rebuild_window is None:
+            rebuild_window = _settings.session_pool_rebuild_window
+        if login_timeout is None:
+            login_timeout = _settings.session_pool_login_timeout
         self._credentials: List[Dict[str, str]] = [
             dict(c) for c in (credentials or []) if isinstance(c, dict)
         ]

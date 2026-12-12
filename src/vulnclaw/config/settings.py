@@ -1408,6 +1408,10 @@ class Settings(BaseSettings):
     orchestrator_initial_qps: int = Field(0, alias="ORCHESTRATOR_INITIAL_QPS")
     orchestrator_max_tasks: int = Field(0, alias="ORCHESTRATOR_MAX_TASKS")
     auth_login_timeout: int = Field(15, alias="AUTH_LOGIN_TIMEOUT")
+    # 2026-12-13 R14 接线：会话池两参数（pool_from_findings 消费；与 core/auth_session_pool.py
+    # 的 DEFAULT_* 口径一致）。守卫要求：引用必须声明（防幽灵）、声明必须被读（防死配置）。
+    session_pool_rebuild_window: float = Field(5.0, alias="SESSION_POOL_REBUILD_WINDOW")
+    session_pool_login_timeout: float = Field(5.0, alias="SESSION_POOL_LOGIN_TIMEOUT")
     cookie_reload_interval: int = Field(15, alias="COOKIE_RELOAD_INTERVAL")
     dashboard_ws_queue_size: int = Field(256, alias="DASHBOARD_WS_QUEUE_SIZE")
     # Disable browser passive crawling (scan_main.py --no-passive assigns to this field).
