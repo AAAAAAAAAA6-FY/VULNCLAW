@@ -214,3 +214,13 @@
 - **natas32 技术方案（lfi_log_poisoning，密码解锁后执行）**：入口 index.pl Perl LFI（param('file') 直传 open）→ ①发现面：lfi 引擎现有 ../ 变体语料应覆盖初步读入；②Poisoning 链：User-Agent 塞 \<?php/Perl payload → 访问后写 access.log → LFI 读 log 得 RCE。扫描器预期检出路径：lfi 引擎读 /var/log/apache2/access.log 变体（语料需补 access.log/error.log 系）+ OOB 通道（本地回环 9081）确认执行流。风险点：官方环境 rate-limit 1.1s/req ⇒ 日志污染链 3-4 请求有界。
 - **natas33 技术方案（deserialization，密码解锁后执行）**：PHP unserialize 对象注入——session 反序列化（PHP session upload progress + 文件名注入序列化串）或直接参数 unserialize 点。扫描器预期检出路径：deserialization 引擎现有 pickle/pickle server 页面文案判据（R147 附4 追记15 第 4 件 Cookie 向量）+ PHP 对象注入判据需补 POP 链试探（ harmless echo 探针优先）。flag=natas34 密码 32 位正则已内置。
 - **解锁链依赖**：natas32 需 natas31 密码（结构性死亡 ⇒ 无官方路径），natas33 需 natas32 密码。当前在 _runtime_cache/natas_passwords.json 重推导链只到 natas27（附4 追记16 实例重置后），natas28 CBC POA 攻坚后台未回填。**结论：natas32/33 依赖 natas28 POA 突破**（唯一非官方入口：POA forge 注入 → natas28 → …→ natas31），密码链归位后 32/33 方案即可实弹。
+
+### 附4 追记18（2026-12-13 03:40，R13 五任务并行战役：五子代理全撞线入库）
+- **派发与收口**：5 并行子代理（r13a/r13b/r13c/r13d/r13e）全部交付；lead 复验绿后逐一定点 commit，链：20a7ad5 → 38c3f93 → 10e47ab → 320eeec → a73f2fb（工作树只剩 thirdparty 3 条 M）
+- **R13-① turbo profile（10e47ab，5 文件 +430/-1）**：四点收紧=Nuclei 标签白名单（profile_nuclei_tag_whitelist）/重试 8s×2/payload 高命中子集（profile_payload_limit）/复扫门 probe_confirmed（profile_rescan_probe_confirmed_only，消费点 orchestrator._stream_flush_pending）；strong/fast/safe 回归锚点逐位不变；turbo 14 用例 + 守卫 121 全绿
+- **R13-② review_triage（20a7ad5，2 新文件 +676）**：scripts/review_triage.py 显式 RULES 分诊——solr 台账 10 条 → auto 5 / human_only 5；--reprobe 本地实探（内嵌假 solr 服务端实证在线路径）；--out 强制落 _runtime_cache/
+- **R13-③ 签名折叠（a73f2fb，+233）**：跨端点同签名折叠 43→1（dedupe_fold_endpoint_signature / dedupe_fold_signature_min_variants=3 两键已随 10e47ab 的 settings.py 入库）；dedupe 28 用例（R11 既有 21 + 新增 7）全绿；明细层 dedupe_ambiguous 保留全条目零丢失
+- **R13-④ EL deadline 确定化（320eeec，+179/-4）**：主判据 el_max_payload_attempts=48 与信号量/QPS/时钟相位解耦 + cap=0 时 100ms 桶量化兜底 + finding.el_budget_criterion 留痕；轮次检出波动 3/0/2 消除；6 确定性回归 + 邻近套件 143 全绿
+- **R13-⑤ 会话池（38c3f93，2 新文件 +794）**：core/auth_session_pool.py SessionPool（borrow/return_session/invalidate/seed/pool_from_findings）——同会话互斥借出、失效重建 5s 限流窗口、token 蓝图零网络重放；13 单测 + 邻近 26 绿
+- **R14 头号遗留**：_run_idor_dual_session_line（phases_taskgen L1910）接 pool_from_findings + borrow（约 5-8 行，本轮设计边界未动）；LDAP 引擎同款 deadline 抖动复用 R13-④ 三层模式（input_injection_engines L495-498 已探明）；多 pytest 并行下 main-chain smoke 偶发被 timeout 击杀（环境抖动，串行必过）
+- **反馈记录**：~/.pua/feedback.jsonl 追加一条（rating=null 不记评分，仅本机不上传）
