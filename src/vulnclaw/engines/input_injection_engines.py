@@ -162,9 +162,35 @@ class ELInjectionEngine(BaseEngine):
         if is_static:
             payloads = payloads[:10]
 
-        for payload, expected, desc in payloads:
-            if _deadline is not None and time.monotonic() >= float(_deadline):
-                self.log_debug(f"预算耗尽（{param}），提前收口并返回已确认结果")
+
+        # 2026-12-13 (R13-4 EL deadline determinism): legacy criterion was bare wall-clock
+        # (time.monotonic() >= deadline); its cutoff drifted across rounds with bundle
+        # semaphore wait and QPS throttling (observed 3/0/2 round-to-round variance).
+        # New criterion: a DETERMINISTIC attempt cap (el_max_payload_attempts) decides
+        # how many payloads run; the wall-clock deadline is kept only as a fallback and is
+        # quantized to 100ms buckets so identical inputs yield identical cutoff points.
+        # The criterion actually used is recorded in the finding's el_budget_criterion field.
+        _attempt_cap = max(0, int(settings.el_max_payload_attempts or 0))
+        _deadline_quant = (
+            None if _deadline is None else (float(_deadline) // 0.1 + 1.0) * 0.1
+        )
+        _budget_criterion = (
+            f"attempt_cap[{_attempt_cap}]"
+            if _attempt_cap > 0 else "deadline_quantized_100ms"
+        )
+
+        for _payload_idx, (payload, expected, desc) in enumerate(payloads):
+            if _attempt_cap > 0 and _payload_idx >= _attempt_cap:
+                self.log_debug(
+                    f"budget exhausted deterministically ({param}): "
+                    f"{_payload_idx}/{_attempt_cap} payloads attempted"
+                )
+                break
+            if (_attempt_cap <= 0 and _deadline_quant is not None
+                    and time.monotonic() >= _deadline_quant):
+                self.log_debug(
+                    f"wall-clock budget exhausted (100ms-quantized, {param})"
+                )
                 break
             if compliant:
                 await asyncio.sleep(0.3)
@@ -208,7 +234,8 @@ class ELInjectionEngine(BaseEngine):
                         'evidence': f"响应中新出现 '{expected}'（{payload} 的计算结果，基线中不存在）",
                         'diff_ratio': 0.5,
                         'el_confirmed_by': 'response_body' if el_hit == 'arithmetic'
-                        else 'response_body_word_boundary'
+                        else 'response_body_word_boundary',
+                        'el_budget_criterion': _budget_criterion,
                     }
 
                 if self._has_el_error(self.strip_payload_reflection(text, payload)):
