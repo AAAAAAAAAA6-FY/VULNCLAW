@@ -1419,6 +1419,13 @@ class V100Orchestrator(FindingEvidenceMixin):
                 k = self._finding_verify_key(v)
                 if k in self._stream_touched_keys:
                     continue
+                # R13-① turbo 复扫门：复扫批次只放行带 probe_confirmed 的 finding
+                # （AI 降级/超时触发的幂等重扫被挡；probe_confirmed 类仍进重验）。
+                # 默认开关为 False ⇒ 非 turbo 档逐位不变。
+                if bool(settings.profile_rescan_probe_confirmed_only) \
+                        and not bool(v.get("probe_confirmed")):
+                    self._stream_touched_keys.add(k)
+                    continue
                 self._stream_touched_keys.add(k)
                 batch.append(v)
         if not batch:

@@ -523,6 +523,17 @@ def pick_workflow(tech_stack: Optional[List[str]] = None) -> str:
     return ""
 
 
+def turbo_tag_whitelist(raw: Optional[str] = None) -> List[str]:
+    """R13-1 turbo 档 Nuclei 高命中 tag 白名单（纯函数，可单测）。
+
+    解析 ``profile_nuclei_tag_whitelist``（逗号分隔）；空/未配置返回 []
+    （= 不过滤，非 turbo 档恒为空 ⇒ 零行为变化）。白名单只做**交集过滤**，
+    非白名单项不会改变显式 tags 的相对顺序。
+    """
+    src = settings.profile_nuclei_tag_whitelist if raw is None else (raw or "")
+    return [s.strip() for s in str(src or "").split(",") if s.strip()]
+
+
 def build_tags_from_tech(tech_stack: Optional[List[str]], limit: int = 6) -> List[str]:
     """P4-3: 从 reconnaissance 技术栈构建 Nuclei -tags 列表。"""
     if not tech_stack:
@@ -851,6 +862,23 @@ async def run_nuclei_async(
     tag_list = [str(t).strip() for t in (tags or []) if str(t).strip()]
     if not tag_list and settings.nuclei_tags_from_stack and tech_stack:
         tag_list = build_tags_from_tech(tech_stack)
+    # R13-① turbo 模板集减半/高命中子集：配置 profile_nuclei_tag_whitelist
+    # （逗号分隔，空 = 不过滤；该字段默认空串，非 turbo 档恒为空 ⇒ 逐位不变）。
+    # 命中语义：调用方显式传入 tags 时只保留命中白名单的 tag——
+    # 这是 nuclei 模板选择的 tag 级过滤（等效高命中子集，不依赖 -itags）。
+    try:
+        _tag_wl = str(settings.profile_nuclei_tag_whitelist or "").strip()
+        if _tag_wl and tag_list:
+            _wl_set = {t.lower() for t in turbo_tag_whitelist(_tag_wl)}
+            _kept = [t for t in tag_list if t.lower() in _wl_set]
+            if _kept:
+                logger.info(
+                    f"🧬 [Nuclei] turbo 高命中子集: tags {tag_list} -> {_kept}"
+                    f"（白名单={len(_wl)} 项）"
+                )
+                tag_list = _kept
+    except Exception:  # noqa: BLE001 - 白名单故障不改变模板选择
+        pass
 
     if severity == "critical,high,medium,low":
         _tier_sev = {
@@ -1001,6 +1029,20 @@ async def run_nuclei_async(
             args.extend(["-id", ",".join(id_list[:50])])
         if tag_list and not id_list and not _wf:
             args.extend(["-tags", ",".join(tag_list)])
+        else:
+            # R13-① turbo 模板集减半/高命中子集：无显式 tags 且无 -id/-w 时，
+            # 按白名单（profile_nuclei_tag_whitelist，逗号分隔，默认空 = 不过滤）
+            # 注入 -tags —— nuclei 只加载命中 tag 的模板，等效「模板集减半」。
+            # 默认恒空串 ⇒ 非 turbo 档零行为变化；白名单故障 fail-open 不拦截扫描。
+            try:
+                _tag_wl2 = str(settings.profile_nuclei_tag_whitelist or "").strip()
+                if not id_list and not _wf and _tag_wl2:
+                    _wl2 = turbo_tag_whitelist(_tag_wl2)
+                    if _wl2:
+                        args.extend(["-tags", ",".join(_wl2)])
+                        logger.info(f"🧬 [Nuclei] turbo 高命中模板子集: -tags {','.join(_wl2)}（白名单 {len(_wl2)} 项）")
+            except Exception:  # noqa: BLE001 - 白名单故障不改变模板选择
+                pass
         if exclude_severity:
             args.extend(["-exclude-severity", exclude_severity])
         logger.info(

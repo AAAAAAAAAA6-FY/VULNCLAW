@@ -391,6 +391,13 @@ class Settings(BaseSettings):
     # finding 簇折叠为最强 1 条 + variant_paths 清单（struts2 复扫 47 条 CRLF 洪水实证）。
     dedupe_fold_path_variants: bool = Field(True, alias="DEDUPE_FOLD_PATH_VARIANTS")
     dedupe_fold_path_min_variants: int = Field(5, alias="DEDUPE_FOLD_PATH_MIN_VARIANTS")
+    # 2026-12-13 (R13-③): 报告侧跨端点同签名折叠 —— 同一 finding 签名（type+method+
+    # param+description+rule 的端点无关部分）跨多端点重复且达阈值时，主列表折叠为
+    # 1 条代表项（folded_count + folded_endpoints 清单），明细进 dedupe_ambiguous
+    # （fold_reason=signature_variant_cluster）不丢信息。硬墙实测：43 条 CRLF-Cookie
+    # Critical 同描述打散多端点，主报告可读性塌方。
+    dedupe_fold_endpoint_signature: bool = Field(True, alias="DEDUPE_FOLD_ENDPOINT_SIGNATURE")
+    dedupe_fold_signature_min_variants: int = Field(3, alias="DEDUPE_FOLD_SIGNATURE_MIN_VARIANTS")
     # 2026-12-12 R12-①：CRLF 引擎跨任务簇级等价预探开关（true=对同 host+param
     # 路径变体先单发已知命中 payload 预探，复现即抑制重复 check；关掉即回旧行为）。
     crlf_equiv_skip: bool = Field(True, alias="CRLF_EQUIV_SKIP")
@@ -457,6 +464,19 @@ class Settings(BaseSettings):
     port_scan_rate: int = Field(1000, alias="PORT_SCAN_RATE")
 
     scan_profile: str = Field("strong", alias="SCAN_PROFILE")
+    # R13-① turbo 档专用开关（strong/fast/safe 完全不读这些字段 ⇒ 默认行为零变化）。
+    # Nuclei 模板集"减半/高命中子集"：turbo 档在标签级过滤（-tags 逻辑层等价，无 -itags 依赖），
+    # 按官方 tag 热度取高命中子集；消费点 cve_nuclei.run_nuclei_async tag 合并段。
+    profile_nuclei_tag_whitelist: str = Field(
+        "",
+        alias="PROFILE_NUCLEI_TAG_WHITELIST",
+    )
+    # payload 全集 → 高命中子集（engine.max_payloads 等效收紧）。
+    profile_payload_limit: int = Field(0, alias="PROFILE_PAYLOAD_LIMIT")
+    # 复扫门仅限 probe_confirmed（消费点 orchestrator._stream_flush_pending）。
+    profile_rescan_probe_confirmed_only: bool = Field(
+        False, alias="PROFILE_RESCAN_PROBE_CONFIRMED_ONLY"
+    )
     max_url_params: int = Field(0, alias="MAX_URL_PARAMS")
     max_idor_params: int = Field(0, alias="MAX_IDOR_PARAMS")
     max_admin_paths: int = Field(0, alias="MAX_ADMIN_PATHS")
@@ -547,6 +567,12 @@ class Settings(BaseSettings):
     # See docs/records/incidents/2026-09-21-engine-task-timeout-hardcoded.md — Originally **hard-coded 240s**: in practice, when throttled, 13 tasks are stuck at 240s each, and the queue is backed up to 109 and cannot be run out. Tighten to 90s to ensure 'complete the round first', and set ENGINE_TASK_TIMEOUT_S if longer is needed.
     engine_task_timeout_s: int = Field(90, alias="ENGINE_TASK_TIMEOUT_S")
     engine_task_timeout_max_s: int = Field(240, alias="ENGINE_TASK_TIMEOUT_MAX_S")
+    # 2026-12-13 (R13-④ EL deadline determinism): EL family determinism budget. The el_injection payload loop
+    # was previously gated only by wall-clock deadline (the cutoff point is determined by bundle lock waiting + QPS
+    # throttling, drifting between rounds ⇒ round-to-round detection fluctuates 3/0/2). Now changed to a **deterministic attempt cap** as the
+    # primary criterion: 0 = fall back to the old wall-clock semantics (at exhaustion, quantized by 100ms buckets,
+    # ensuring "same input ⇒ same cutoff point").
+    el_max_payload_attempts: int = Field(48, alias="EL_MAX_PAYLOAD_ATTEMPTS")
     # 2026-10-06: dependency scan timeout, previously **hard-coded 120s** (DependencyScanner.__init__).
     # ⇒ Swallowed as `return []`, ⇒ Report 'Dependency CVE: 0' and 'Scanned but not found' cannot be distinguished.
     # Similar to ENGINE_TASK_TIMEOUT_S (hard-coded timeout ⇒ silently truncates results).
@@ -685,6 +711,29 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _apply_profile(self):
+        if self.scan_profile == "turbo":
+            # R13-① turbo：极速档（比 fast 更激进的运行档）——预算减半语义由四个收紧点构成，
+            # 全部走**显式档位开关**（字段本身默认关闭 ⇒ strong/fast/safe 逐位不变）。
+            # ① Nuclei 模板集减半/高命中子集：标签级白名单（官方 tag 热度Top 子集），
+            #    消费点 run_nuclei_async 合并 tags 时过滤（等效减半，不依赖 -itags）。
+            self.profile_nuclei_tag_whitelist = (
+                "cve,rce,sqli,xss,lfi,unauth,weakpwd,tech,panel,config,exposure,misconfig"
+            )
+            # ② 重试收紧 15s×4 → 8s×2（×N = 总尝试次数）：safe_request 重试读
+            #    scan_max_retries（3→1：initial+1 retry = 2 次尝试），
+            #    引擎兜底回读 settings.timeout（30→8）。engine_task_timeout_s / 墙钟不动。
+            self.scan_max_retries = 1
+            self.timeout = 8
+            # ③ payload 全集 → 高命中子集：参数级 payload 深度 10/12 → 6
+            #    （消费点 phases_taskgen payload_limit / phases_executor engine.max_payloads）。
+            self.profile_payload_limit = 6
+            # ④ 复扫门仅限 probe_confirmed：stream verify 复扫只放行带 probe_confirmed 的 finding
+            #    （消费点 orchestrator._stream_flush_pending；_=挡 AI 降级/超时的幂等重扫）。
+            self.profile_rescan_probe_confirmed_only = True
+            # 附带收紧（turbo 专属，不影响其他档）：暴露面车道关闭（省 recon 预算）
+            # 与 oracle 车道保持开放（动数变化的最小集合，见任务规格"等效收紧"）。
+            self.enable_port_scan = False
+            self.enable_subdomain_enum = False
         if self.scan_profile == "safe":
             self.max_url_params = 30
             self.max_idor_params = 10

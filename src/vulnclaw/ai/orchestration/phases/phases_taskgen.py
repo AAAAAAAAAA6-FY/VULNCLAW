@@ -3124,6 +3124,17 @@ async def _generate_tasks(self):
             )
         else:
             _payload_limit = 12 if is_business else 10
+        # R13 turbo payload 收紧：payload 全集 → 高命中子集（10/12 → 6）。
+        # 仅 turbo 档生效（值由 settings._apply_profile 的 profile_payload_limit
+        # 承载，0 = 不收紧）；非 turbo 档此分支短路，行为逐位不变。
+        try:
+            if str(settings.scan_profile or "") == "turbo":
+                _turbo_pl = int(settings.profile_payload_limit)
+                if _turbo_pl > 0 and _payload_limit > _turbo_pl:
+                    _payload_limit = _turbo_pl
+                    logger.info(f"   [turbo] payload 深度收紧 -> {_payload_limit}")
+        except Exception:  # noqa: BLE001 - 档位收紧失败不影响任务生成
+            audit_suppressed()
         # 2026-12-06 CF 预算适配（goal: 资产测绘增强+扫描器适配 CF）：
         # recon 检出 WAF（brief["waf_detected"]）时参数级 payload 深度打半折——
         # 边缘拦截率高，硬闯预算无效，省下额度给直连资产/低噪探测。
