@@ -39,7 +39,8 @@ ysoserial，见 tool_directory.yaml 与 docs/INTEROP.md；引用 Burp 目录存�
 以当前磁盘为准，勿凭记忆断言）。
 4. **测试**：`pytest tests/ -q --tb=short -rfE`。本项目测试量大，长命令请**后台落盘**跑，
 不要阻塞会话。
-5. **提交**：只有用户明确要求时才 `git commit` / `git push`。
+5. **提交**：验证闭环全绿后**默认 `git commit`**（铁律③，2026-12-12 用户定案；消息用 `git commit -F` 文件防转义），无需逐轮请示；push 仍仅在用户明确要求时执行。红线：`_runtime_cache/`、`thirdparty/` 不提交。
+6. **仓库根目录零污染**（铁律④，2026-12-12 用户定案）：不在仓库根新建文件/目录；自有临时产物一律进 `_runtime_cache/`（工具状态进 `_runtime_cache/tools_state/`），用完即删。外部工具落在根的产物：对照 `tests/test_layout_guard.py::ALLOWED_ROOT_ITEMS`，已登记的工具产物目录在零引用实证后迁入 `_runtime_cache/tools_state/`；未登记条目视为泄漏当场清理；功能锚定目录（有真实路径引用，如 interactsh-client/、nuclei/）不迁不删。每轮收尾跑 `test_layout_guard` 复验。
 
 \---
 
